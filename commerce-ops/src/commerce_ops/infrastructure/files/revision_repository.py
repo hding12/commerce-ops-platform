@@ -8,13 +8,17 @@
 - 权威：``revisions/<product_key>/<revision_id>/{product.json, media-manifest.json}``
 - 暂存：``staging/revisions/<payload_ref>/{artifact.json, product.json, media-manifest.json}``
 
-``payload_ref`` 由 ``(product_key, revision_id)`` 稳定派生：
-``stage-`` + sha256(product_key + NUL + revision_id) 的小写 hex。它是合同定义的
-真正不透明 token（不含路径分隔符），因此同一对的 stage 幂等映射同一引用、不同对的
-引用碰撞可忽略。
+``payload_ref`` 由 ``(product_key, revision_id)`` 稳定派生（``plan`` 与 ``stage``
+共用同一规则）：``stage-`` + sha256(product_key + NUL + revision_id) 的小写 hex。
+它是合同定义的真正不透明 token（不含路径分隔符），因此同一对的 plan/stage 幂等映射
+同一引用、不同对的引用碰撞可忽略。
 
 不变量（与合同 files.py 一致；实现细节冻结于本模块）：
 
+- ``plan`` 零 IO / 无副作用地预计算 artifact：不创建/读取/写入任何目录或文件，不
+  调用 ``require_ready``，不要求 data root 已初始化；payload_ref 与哈希完全由已校验
+  snapshot 决定。``stage`` 复用 ``plan`` 作为**唯一 artifact 规则**，返回与
+  ``plan(snapshot)`` 完全相同的 artifact。
 - ``stage`` 只写非权威暂存区，不触碰权威 revisions；同 (product_key, revision_id)
   内容相同幂等返回同 artifact，内容不同 ``ConflictError``。
 - ``get_staged`` 读取并校验 artifact 元数据、两份文档与哈希；不存在返回 None；
@@ -335,25 +339,49 @@ class RevisionFileRepository:
             raise _corrupt_revision() from exc
         return snapshot
 
-    # ------------------------------------------------------------ Port：stage
+    # ------------------------------------------------------------ Port：plan
 
-    def stage(self, snapshot: RevisionSnapshot) -> StagedRevisionArtifact:
-        """把 snapshot 写入非权威暂存区并返回可恢复引用（幂等同内容）。"""
+    def plan(self, snapshot: RevisionSnapshot) -> StagedRevisionArtifact:
+        """零 IO / 无副作用地预计算 snapshot 的 artifact（stage 的唯一 artifact 规则）。
+
+        纯函数：**不创建目录、不读取或写入任何文件、不调用 require_ready、不要求
+        data root 已初始化**，也不触碰任何受管布局；同一 snapshot 重复调用返回
+        严格相等的 artifact（确定性）。payload_ref 由 (product_key, revision_id)
+        稳定派生（product_key + NUL + revision_id 的 SHA-256，``stage-`` 前缀
+        opaque token，不含路径内容），哈希只来自 snapshot 内容。
+        ``stage(snapshot)`` 必须返回与 ``plan(snapshot)`` 完全相同的 artifact。
+        """
         if not isinstance(snapshot, RevisionSnapshot):
             raise TypeError("snapshot must be a RevisionSnapshot")
         product_key = validate_single_component(snapshot.product_key, field="product_key")
         revision_id = validate_single_component(snapshot.revision_id, field="revision_id")
         payload_ref = _derive_payload_ref(product_key, revision_id)
+        return StagedRevisionArtifact(
+            payload_ref=payload_ref,
+            product_key=product_key,
+            revision_id=revision_id,
+            product_sha256=snapshot.product_sha256,
+            media_manifest_sha256=snapshot.media_manifest_sha256,
+        )
+
+    # ------------------------------------------------------------ Port：stage
+
+    def stage(self, snapshot: RevisionSnapshot) -> StagedRevisionArtifact:
+        """把 snapshot 写入非权威暂存区并返回可恢复引用（幂等同内容）。
+
+        复用 ``plan`` 作为唯一 artifact 规则：先零 IO 确定 artifact，再做实际写入，
+        因此返回的 artifact 与 ``plan(snapshot)`` 完全一致（同内容幂等命中时也相同）。
+        """
+        artifact = self.plan(snapshot)
         root = self._paths.require_ready(STAGING_REVISIONS_RELATIVE)
-        target = os.path.join(root, payload_ref)
+        target = os.path.join(root, artifact.payload_ref)
         require_within(self._paths.real_data_root, target)
 
-        existing = self._read_staged(payload_ref)
+        existing = self._read_staged(artifact.payload_ref)
         if existing is not None:
-            artifact = existing.artifact
             if (
-                artifact.product_sha256 == snapshot.product_sha256
-                and artifact.media_manifest_sha256 == snapshot.media_manifest_sha256
+                existing.artifact.product_sha256 == artifact.product_sha256
+                and existing.artifact.media_manifest_sha256 == artifact.media_manifest_sha256
             ):
                 return artifact
             raise ConflictError(
@@ -361,13 +389,6 @@ class RevisionFileRepository:
                 details={"reason": REASON_STAGED_CONFLICT},
             )
 
-        artifact = StagedRevisionArtifact(
-            payload_ref=payload_ref,
-            product_key=product_key,
-            revision_id=revision_id,
-            product_sha256=snapshot.product_sha256,
-            media_manifest_sha256=snapshot.media_manifest_sha256,
-        )
         metadata = {
             "payload_ref": artifact.payload_ref,
             "product_key": artifact.product_key,
@@ -403,7 +424,7 @@ class RevisionFileRepository:
                 remove_private_directory(tmp_dir)
         if not installed:
             # 并发 stage 先落位：重读后按幂等/冲突判定
-            winner = self._read_staged(payload_ref)
+            winner = self._read_staged(artifact.payload_ref)
             if winner is None:
                 raise CommerceOpsError(
                     "concurrent stage did not leave a complete staged revision",
@@ -411,10 +432,10 @@ class RevisionFileRepository:
                     details={"reason": REASON_STAGED_NOT_FOUND},
                 )
             if (
-                winner.artifact.product_sha256 == snapshot.product_sha256
-                and winner.artifact.media_manifest_sha256 == snapshot.media_manifest_sha256
+                winner.artifact.product_sha256 == artifact.product_sha256
+                and winner.artifact.media_manifest_sha256 == artifact.media_manifest_sha256
             ):
-                return winner.artifact
+                return artifact
             raise ConflictError(
                 "a staged revision already exists with different content for this product_key/revision_id",
                 details={"reason": REASON_STAGED_CONFLICT},

@@ -70,6 +70,7 @@ def _artifact(**overrides: object) -> StagedRevisionArtifact:
 class _FakeRevisionSnapshotRepository:
     """仅用于 isinstance 结构性检查的最小桩；不含任何存储语义 / IO。"""
 
+    def plan(self, snapshot: RevisionSnapshot) -> StagedRevisionArtifact: ...
     def stage(self, snapshot: RevisionSnapshot) -> StagedRevisionArtifact: ...
     def get_staged(self, payload_ref: str) -> StagedRevisionArtifact | None: ...
     def promote(self, artifact: StagedRevisionArtifact) -> None: ...
@@ -88,8 +89,19 @@ class _FakeMediaBlobRepository:
 
 
 class _RevisionRepoWithoutPromote:
+    def plan(self, snapshot: RevisionSnapshot) -> StagedRevisionArtifact: ...
     def stage(self, snapshot: RevisionSnapshot) -> StagedRevisionArtifact: ...
     def get_staged(self, payload_ref: str) -> StagedRevisionArtifact | None: ...
+    def discard_staged(self, payload_ref: str) -> None: ...
+    def get(self, product_key: str, revision_id: str) -> RevisionSnapshot | None: ...
+
+
+class _RevisionRepoWithoutPlan:
+    """缺 plan 方法的面：结构性上不是 RevisionSnapshotRepository 实现。"""
+
+    def stage(self, snapshot: RevisionSnapshot) -> StagedRevisionArtifact: ...
+    def get_staged(self, payload_ref: str) -> StagedRevisionArtifact | None: ...
+    def promote(self, artifact: StagedRevisionArtifact) -> None: ...
     def discard_staged(self, payload_ref: str) -> None: ...
     def get(self, product_key: str, revision_id: str) -> RevisionSnapshot | None: ...
 
@@ -419,7 +431,7 @@ def test_artifact_is_immutable() -> None:
 
 
 def test_revision_snapshot_repository_protocol_method_surface_is_frozen() -> None:
-    expected = {"stage", "get_staged", "promote", "discard_staged", "get"}
+    expected = {"plan", "stage", "get_staged", "promote", "discard_staged", "get"}
     assert set(RevisionSnapshotRepository.__protocol_attrs__) >= expected
 
 
@@ -435,10 +447,14 @@ def test_stubs_are_recognized_as_protocol_implementations() -> None:
     assert isinstance(_FakeMediaBlobRepository(), MediaBlobRepository)
     # 缺方法的面 -> 结构上不是实现
     assert not isinstance(_RevisionRepoWithoutPromote(), RevisionSnapshotRepository)
+    assert not isinstance(_RevisionRepoWithoutPlan(), RevisionSnapshotRepository)
     assert not isinstance(_MediaRepoWithoutContains(), MediaBlobRepository)
 
 
 def test_protocols_reference_frozen_dto_types() -> None:
+    plan_hints = get_type_hints(RevisionSnapshotRepository.plan)
+    assert plan_hints["snapshot"] is RevisionSnapshot
+    assert plan_hints["return"] is StagedRevisionArtifact
     stage_hints = get_type_hints(RevisionSnapshotRepository.stage)
     assert stage_hints["snapshot"] is RevisionSnapshot
     assert stage_hints["return"] is StagedRevisionArtifact
@@ -467,6 +483,18 @@ def test_protocol_semantics_documented_stage_promote_get() -> None:
     assert "幂等" in promote_doc
     assert "原子" in promote_doc
     assert "NotFoundError" in promote_doc
+
+
+def test_plan_semantics_documented_zero_io_and_matches_stage() -> None:
+    """plan 合同语义：零 IO / 无副作用 / 未初始化 data root 可用 / 与 stage 完全一致。"""
+    repo_doc = RevisionSnapshotRepository.__doc__ or ""
+    assert "plan" in repo_doc
+    plan_doc = RevisionSnapshotRepository.plan.__doc__ or ""
+    assert "副作用" in plan_doc
+    assert "data root" in plan_doc  # 未初始化同样可用
+    assert "stage(snapshot)" in plan_doc
+    assert "完全相同" in plan_doc  # stage 必须返回与 plan 完全相同的 artifact
+    assert "payload_ref" in plan_doc
 
 
 def test_payload_ref_contract_is_documented_as_opaque_token() -> None:

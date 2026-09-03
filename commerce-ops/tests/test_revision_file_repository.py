@@ -29,6 +29,7 @@ from commerce_ops.application.contracts.errors import (
 )
 from commerce_ops.application.contracts.files import (
     RevisionSnapshot,
+    RevisionSnapshotRepository,
     StagedRevisionArtifact,
 )
 from commerce_ops.config import RuntimeConfig
@@ -96,6 +97,26 @@ def _stage_dir(paths: DataPaths, payload_ref: str) -> str:
 
 def _revision_dir(paths: DataPaths, product_key: str, revision_id: str) -> str:
     return os.path.join(paths.revisions_root, product_key, revision_id)
+
+
+def _tree_snapshot(root: str) -> dict[str, str]:
+    """递归记录 root 下每条目的形态与内容哈希（目录='dir'，符号链接='symlink'）。"""
+    result: dict[str, str] = {}
+    try:
+        entries = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return result
+    for name in entries:
+        path = os.path.join(root, name)
+        if os.path.islink(path):
+            result[path] = "symlink"
+        elif os.path.isdir(path):
+            result[path] = "dir"
+            result.update(_tree_snapshot(path))
+        else:
+            with open(path, "rb") as handle:
+                result[path] = hashlib.sha256(handle.read()).hexdigest()
+    return result
 
 
 # ------------------------------------------------------------ stage
@@ -196,6 +217,118 @@ def test_repo_fails_closed_before_initialize(tmp_path) -> None:
         with pytest.raises(ConfigurationError) as exc_info:
             operation()
         assert exc_info.value.details["reason"] == "not_initialized"
+
+
+# ------------------------------------------------------------ plan（零 IO 预计算）
+
+
+def test_plan_requires_no_initialization_and_has_no_side_effects(tmp_path) -> None:
+    config = RuntimeConfig(
+        data_root=str(tmp_path / "data"),
+        secrets_root=str(tmp_path / "secrets"),
+    )
+    paths = DataPaths(config)  # 未 initialize()
+    repository = RevisionFileRepository(paths)
+    snapshot = _snapshot()
+    artifact = repository.plan(snapshot)
+    assert artifact.payload_ref == "stage-" + _sha(b"cal-0001\x00rev-0001")
+    assert artifact.product_key == "cal-0001"
+    assert artifact.revision_id == "rev-0001"
+    assert artifact.product_sha256 == _sha(PRODUCT_DOC)
+    assert artifact.media_manifest_sha256 == _sha(MANIFEST_DOC)
+    # 零 IO / 零副作用：未创建任何受管目录或文件（data/secrets 根都不存在）
+    assert not os.path.lexists(str(tmp_path / "data"))
+    assert not os.path.lexists(str(tmp_path / "secrets"))
+    # 初始化前后 plan 一致，且与后续 stage 返回的 artifact 完全相同
+    paths.initialize()
+    assert repository.plan(snapshot) == artifact
+    assert repository.stage(snapshot) == artifact
+
+
+def test_plan_does_not_touch_managed_layout(repo) -> None:
+    """plan 前后受管目录结构、文件数与内容哈希完全不变（重复 plan 确定性相等）。"""
+    paths, repository = repo
+    before = _tree_snapshot(paths.data_root)
+    first = repository.plan(_snapshot())
+    second = repository.plan(_snapshot())
+    assert first == second
+    assert _tree_snapshot(paths.data_root) == before
+    # 带 plan 的 RevisionFileRepository 仍满足 runtime_checkable Protocol
+    assert isinstance(repository, RevisionSnapshotRepository)
+
+
+def test_plan_matches_stage_exactly_and_repeats_deterministically(repo) -> None:
+    _, repository = repo
+    snapshot = _snapshot()
+    planned = repository.plan(snapshot)
+    assert repository.plan(snapshot) == planned
+    assert repository.stage(snapshot) == planned  # stage 复用 plan 的唯一 artifact 规则
+    assert repository.stage(snapshot) == planned  # 同内容幂等命中仍相同
+    assert repository.get_staged(planned.payload_ref) == planned
+
+
+def test_plan_stable_across_failed_stage_and_discard(repo) -> None:
+    """异常/冲突 stage 与后续清理都不改变 plan 的确定性结果。"""
+    _, repository = repo
+    v1 = _snapshot()
+    v2 = _snapshot(product_json=PRODUCT_DOC_OTHER)
+    v1_plan = repository.plan(v1)
+    v2_plan = repository.plan(v2)
+    assert v1_plan.payload_ref == v2_plan.payload_ref  # 同身份 → 同 payload_ref
+    repository.stage(v1)
+    with pytest.raises(ConflictError):
+        repository.stage(v2)  # 同 key 不同内容 → 冲突
+    assert repository.plan(v1) == v1_plan
+    assert repository.plan(v2) == v2_plan
+    repository.discard_staged(v1_plan.payload_ref)
+    assert repository.stage(v2) == v2_plan
+    assert repository.plan(v2) == v2_plan
+
+
+def test_plan_same_identity_different_content_changes_only_hashes(repo) -> None:
+    _, repository = repo
+    first = repository.plan(_snapshot())
+    second = repository.plan(_snapshot(product_json=PRODUCT_DOC_OTHER))
+    assert second.payload_ref == first.payload_ref
+    assert second.product_key == first.product_key
+    assert second.revision_id == first.revision_id
+    assert second.product_sha256 == _sha(PRODUCT_DOC_OTHER)
+    assert second.product_sha256 != first.product_sha256
+    assert second.media_manifest_sha256 == first.media_manifest_sha256
+
+
+def test_plan_independent_of_cwd(repo, tmp_path, monkeypatch) -> None:
+    _, repository = repo
+    default = repository.plan(_snapshot())
+    other_cwd = tmp_path / "other-cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    assert repository.plan(_snapshot()) == default
+
+
+def test_plan_rejects_wrong_type(repo) -> None:
+    _, repository = repo
+    with pytest.raises(TypeError):
+        repository.plan(None)  # type: ignore[arg-type]
+
+
+def test_plan_rejects_unsafe_keys_without_writing(repo) -> None:
+    paths, repository = repo
+    before = _tree_snapshot(paths.data_root)
+    for product_key, revision_id in [
+        ("../evil", "rev-0001"),
+        ("a/b", "rev-0001"),
+        ("a\\b", "rev-0001"),
+        ("cal-0001", "../evil"),
+        ("cal-0001", "a" * 201),
+        ("cal-0001", "rev id"),
+    ]:
+        with pytest.raises(InvalidArgumentError) as exc_info:
+            repository.plan(_snapshot(product_key=product_key, revision_id=revision_id))
+        assert exc_info.value.public_code == "invalid_argument"
+        rendered = f"{exc_info.value} {exc_info.value.to_public()}"
+        assert ".." not in rendered
+    assert _tree_snapshot(paths.data_root) == before
 
 
 # ------------------------------------------------------------ get_staged

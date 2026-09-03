@@ -20,6 +20,11 @@ journal / 崩溃恢复执行器）只消费本层抽象合同，二者都不依�
   写入：``stage`` 只创建**非权威**临时产物并返回可恢复引用，``promote`` 才把内容
   原子落为权威 Revision；崩溃后由 S1-04 依 ``MutationJournalRecord.payload_ref``
   恢复（见各方法 docstring 与 ``StagedRevisionArtifact``）。
+- ``plan(snapshot)``（S1-04C1 加法式扩展）：在任何文件写入前**零 IO / 无副作用**
+  地确定 ``StagedRevisionArtifact``（不创建目录、不读取/写入文件、不要求 data
+  root 已初始化）；``stage(snapshot)`` 必须复用同一规则并返回与 ``plan(snapshot)``
+  **完全相同的 artifact**（含同内容幂等命中），使 Mutation 可在写入前获得与 stage
+  一致的 ``payload_ref``。
 
 ``payload_ref`` 约定（本层最重要的安全边界）：
 
@@ -276,7 +281,8 @@ class StagedRevisionArtifact:
 class RevisionSnapshotRepository(Protocol):
     """Revision 内容快照的文件侧存储 Port（S1-03 实现，S1-04 消费）。
 
-    只冻结两阶段写入语义，**不含任何实现 / 路径知识**：正式布局
+    只冻结零 IO 预计算 + 两阶段写入语义（``plan → stage → promote → discard_staged``），
+    **不含任何实现 / 路径知识**：正式布局
     ``revisions/<product_key>/<revision_id>/``、暂存区位置、符号链接防护、原子写
     与 fsync 全部属于 S1-03 实现职责；应用层（S1-04）不得接触路径。
 
@@ -291,6 +297,21 @@ class RevisionSnapshotRepository(Protocol):
       ``discard_staged`` 例外：幂等，不存在视为已清理。
     - sha256 / token 参数非法 → ``InvalidArgumentError``。
     """
+
+    def plan(self, snapshot: RevisionSnapshot) -> StagedRevisionArtifact:
+        """零 IO / 无副作用地预计算 ``snapshot`` 的 artifact（S1-04C1 加法扩展）。
+
+        **不创建目录、不读取或写入任何文件、不要求 data root 已初始化**，也不触碰
+        任何受管布局；同一 snapshot 重复调用返回严格相等的 artifact（确定性）。
+        ``payload_ref`` 由 ``(product_key, revision_id)`` 稳定派生，保持 ``stage-``
+        前缀的 **opaque token**（不含路径内容，不是绝对路径、不可能是目录遍历形态；
+        应用层不得当路径解析），哈希只来自 snapshot 内容。
+
+        ``stage(snapshot)`` 必须复用本方法作为**唯一 artifact 规则**，并返回与
+        ``plan(snapshot)`` **完全相同的 artifact**（含同内容幂等命中）；Mutation
+        可在任何文件写入前获得与 stage 完全一致的 payload_ref/哈希。
+        """
+        ...
 
     def stage(self, snapshot: RevisionSnapshot) -> StagedRevisionArtifact:
         """把 ``snapshot`` 写入**非权威**暂存区并返回可恢复引用。
