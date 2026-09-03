@@ -181,12 +181,17 @@ def _fail(path: str, code: str, message: str) -> None:
                                                    message=message)])
 
 
+def _unknown_field_path(path: str) -> str:
+    """未知 key 的固定安全节点路径：绝不回显任意输入 key 文本。"""
+    return f"{path}.*" if path else ""
+
+
 def _require_exact_keys(node: object, allowed: tuple[str, ...], path: str) -> dict:
     if not isinstance(node, dict):
         _fail(path, "invalid_type", "expected a JSON object")
     extra = [k for k in node if k not in allowed]
     if extra:
-        _fail(f"{path}.{extra[0]}", "unknown_field", "unknown field")
+        _fail(_unknown_field_path(path), "unknown_field", "unknown field")
     missing = [k for k in allowed if k not in node]
     if missing:
         _fail(f"{path}.{missing[0]}", "missing_field", "missing required field")

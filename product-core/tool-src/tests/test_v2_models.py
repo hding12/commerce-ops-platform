@@ -437,22 +437,36 @@ def test_default_variant_must_not_carry_dimensions() -> None:
 
 
 def test_default_variant_requires_single_implicit_product() -> None:
-    # DEFAULT variant 只能出现在 单款式 + 单变体 商品。
+    # DEFAULT variant 必须 dimensions 为空且位于 DEFAULT style；
+    # 同一 DEFAULT style 可同时容纳显式（带 color）variant。
+    p = product(styles=(style(
+        variants=(
+            variant("v-1", DEFAULT_KEY),
+            variant("v-2", "v2", dimensions=dims(color="azul")),
+        ),
+    ),))
+    assert p.styles[0].variants[0].variant_key == DEFAULT_KEY
+    assert len(p.styles[0].variants) == 2
+
+
+def test_default_variant_must_live_under_default_style() -> None:
+    # variant_key=DEFAULT 只能位于 style_key=DEFAULT。
     err = None
     try:
-        product(styles=(style(
-            variants=(
-                variant("v-1", DEFAULT_KEY),
-                variant("v-2", "v2", dimensions=dims(color="azul")),
-            ),
-        ),))
+        product(styles=(
+            style("s-1", DEFAULT_KEY, variants=(
+                variant("v-1", DEFAULT_KEY),)),
+            style("s-2", "din", variants=(
+                variant("v-2", DEFAULT_KEY),)),
+        ))
     except ValidationFailedError as exc:
         err = exc
     assert err is not None
-    assert "default_variant_not_implicit" in issue_codes(err)
+    assert "default_variant_wrong_style" in issue_codes(err)
 
 
-def test_explicit_variant_requires_at_least_one_dimension() -> None:
+def test_default_style_empty_variant_requires_default_key() -> None:
+    # DEFAULT style 的无维度基础 Variant 应使用 variant_key=DEFAULT。
     err = None
     try:
         product(styles=(style(
@@ -461,7 +475,39 @@ def test_explicit_variant_requires_at_least_one_dimension() -> None:
     except ValidationFailedError as exc:
         err = exc
     assert err is not None
-    assert "variant_dimensions_required" in issue_codes(err)
+    assert "default_style_empty_variant_key" in issue_codes(err)
+
+
+def test_non_default_style_allows_empty_dimension_base_variant() -> None:
+    # 图案/型号/材质差异由 Style 表达：非 DEFAULT style 允许无维度基础 Variant。
+    p = product(styles=(
+        style("s-1", DEFAULT_KEY, variants=(
+            variant("v-1", DEFAULT_KEY,
+                    sku_ref=sku("CAL-0001-STD", style_key=DEFAULT_KEY)),
+        ),),
+        style("s-2", "din", variants=(
+            variant("v-2", "v-din-base",
+                    sku_ref=sku("CAL-0001-DIN-STD", style_key="din")),
+        ),),
+    ))
+    assert p.styles[1].style_key == "din"
+    base = p.styles[1].variants[0]
+    assert base.variant_key == "v-din-base"
+    assert base.dimensions.is_empty
+    assert base.sku is not None
+    assert base.sku.basis.style_key == "din"
+
+
+def test_explicit_dimension_variants_still_allowed_under_any_style() -> None:
+    # 任意 style 下仍允许 color/size 显式 Variant。
+    p = product(styles=(
+        style("s-1", DEFAULT_KEY, variants=(
+            variant("v-1", DEFAULT_KEY),)),
+        style("s-2", "din", variants=(
+            variant("v-2", "v-din-azo", dimensions=dims(color="azul",
+                                                           size="m")),),),
+    ))
+    assert p.styles[1].variants[0].dimensions == dims(color="azul", size="m")
 
 
 def test_single_style_with_explicit_variants_is_valid() -> None:
@@ -516,6 +562,38 @@ def test_active_identity_combination_is_unique() -> None:
     assert err is not None
     assert "duplicate_active_identity" in issue_codes(err)
     assert issue_fields(err)[0] == "styles[0].variants[1]"
+
+
+def test_two_active_empty_variants_in_same_style_are_blocked() -> None:
+    # 同一 style 不能有两个活动空维度 Variant（身份组合唯一）。
+    err = None
+    try:
+        product(styles=(
+            style("s-1", DEFAULT_KEY, variants=(
+                variant("v-1", DEFAULT_KEY),)),
+            style("s-2", "din", variants=(
+                variant("v-2", "v-din-a"),
+                variant("v-3", "v-din-b"),
+            ),),
+        ))
+    except ValidationFailedError as exc:
+        err = exc
+    assert err is not None
+    assert "duplicate_active_identity" in issue_codes(err)
+    assert issue_fields(err)[0] == "styles[1].variants[1]"
+
+
+def test_empty_dimension_variants_allowed_across_distinct_styles() -> None:
+    # 不同 style 各自可有一个空维度基础 Variant（身份含 style key）。
+    p = product(styles=(
+        style("s-1", DEFAULT_KEY, variants=(
+            variant("v-1", DEFAULT_KEY),)),
+        style("s-2", "din", variants=(
+            variant("v-2", "v-din-base"),)),
+        style("s-3", "cir", variants=(
+            variant("v-3", "v-cir-base"),)),
+    ))
+    assert len(p.styles) == 3
 
 
 def test_identity_is_per_style_combination() -> None:
@@ -777,11 +855,13 @@ def test_variant_archive_restore_reject_unknown_and_noop() -> None:
         p.restore_variant("v1")  # 仍是活动，禁止无操作恢复
 
 
-def test_archive_style_archives_its_variants() -> None:
+def test_archive_style_keeps_child_variant_states() -> None:
+    # Style 归档只改变 Style.status；子 Variant 的独立归档状态保留。
     p = product(styles=(
         style("s-1", "din", variants=(
             variant("v-1", "v1", dimensions=dims(color="azul")),
-            variant("v-2", "v2", dimensions=dims(color="negro")),
+            variant("v-2", "v2", dimensions=dims(color="negro"),
+                    status=ItemStatus.ARCHIVED),
         ),),
         style("s-2", "cir", variants=(
             variant("v-3", "v3", dimensions=dims(color="blanco")),
@@ -790,7 +870,39 @@ def test_archive_style_archives_its_variants() -> None:
     moved = p.archive_style("din")
     s = moved.styles[0]
     assert s.status is ItemStatus.ARCHIVED
-    assert all(v.status is ItemStatus.ARCHIVED for v in s.variants)
+    # 归档期“有效活动”由父级遮蔽：子状态原样保留（不再强制全部 ARCHIVED）。
+    assert s.variants[0].status is ItemStatus.ACTIVE
+    assert s.variants[1].status is ItemStatus.ARCHIVED
+    # 归档 style 含 ACTIVE child 在模型层面合法。
+    _ = product(styles=(
+        style("s-1", "din", status=ItemStatus.ARCHIVED, variants=(
+            variant("v-1", "v1", dimensions=dims(color="azul")),
+        ),),
+        style("s-2", "cir", variants=(
+            variant("v-2", "v2", dimensions=dims(color="negro")),
+        ),),
+    ))
+
+
+def test_archive_restore_style_preserves_individual_variant_archival() -> None:
+    # ACTIVE + ARCHIVED 混合子项归档/恢复不丢状态（不复活用户已归档 Variant）。
+    p = product(styles=(
+        style("s-1", "din", variants=(
+            variant("v-1", "v1", dimensions=dims(color="azul")),
+            variant("v-2", "v2", dimensions=dims(color="negro"),
+                    status=ItemStatus.ARCHIVED),
+        ),),
+        style("s-2", "cir", variants=(
+            variant("v-3", "v3", dimensions=dims(color="blanco")),
+        ),),
+    ))
+    archived_style = p.archive_style("din")
+    assert archived_style.styles[0].variants[0].status is ItemStatus.ACTIVE
+    assert archived_style.styles[0].variants[1].status is ItemStatus.ARCHIVED
+    restored = archived_style.restore_style("din")
+    assert restored.styles[0].status is ItemStatus.ACTIVE
+    assert restored.styles[0].variants[0].status is ItemStatus.ACTIVE
+    assert restored.styles[0].variants[1].status is ItemStatus.ARCHIVED  # 不复活
 
 
 def test_archive_last_active_style_is_forbidden() -> None:
@@ -812,19 +924,36 @@ def test_archive_style_keeps_legacy_variant_keys() -> None:
     moved = p.archive_style("algodon")
     assert moved.styles[0].variants[0].variant_key == "Azul [T1]"
     assert moved.styles[0].variants[0].legacy_key is True
+    assert moved.styles[0].variants[0].status is ItemStatus.ACTIVE
     restored = moved.restore_style("algodon")
     assert restored.styles[0].status is ItemStatus.ACTIVE
     assert restored.styles[0].variants[0].variant_key == "Azul [T1]"
+    assert restored.styles[0].variants[0].status is ItemStatus.ACTIVE
 
 
-def test_restore_style_restores_variants_and_checks_conflict() -> None:
-    # 同一 style 内两个相同 (color) 身份的归档 variant 不能同时恢复成活动。
+def test_restore_style_requires_at_least_one_active_child() -> None:
+    # 全部子 Variant 均已单独归档的 style 不能整体恢复。
     p = product(styles=(
         style("s-1", "din", status=ItemStatus.ARCHIVED, variants=(
             variant("v-1", "v1", status=ItemStatus.ARCHIVED,
                     dimensions=dims(color="azul")),
-            variant("v-2", "v2", status=ItemStatus.ARCHIVED,
-                    dimensions=dims(color="azul")),
+        ),),
+        style("s-2", "cir", variants=(
+            variant("v-2", "v2", dimensions=dims(color="negro")),
+        ),),
+    ))
+    with pytest.raises(InvalidStateError) as exc:
+        p.restore_style("din")
+    assert exc.value.details["reason"] == "no_active_child"
+
+
+def test_restore_style_checks_duplicates_only_among_active_children() -> None:
+    # 归档 style 可含两个 ACTIVE 子项（父级遮蔽），恢复时对将恢复有效活动的
+    # 子项做重复身份检查并整体拒绝。
+    p = product(styles=(
+        style("s-1", "din", status=ItemStatus.ARCHIVED, variants=(
+            variant("v-1", "v1", dimensions=dims(color="azul")),
+            variant("v-2", "v2", dimensions=dims(color="azul")),
         ),),
         style("s-2", "cir", variants=(
             variant("v-3", "v3", dimensions=dims(color="negro")),
@@ -834,35 +963,21 @@ def test_restore_style_restores_variants_and_checks_conflict() -> None:
         p.restore_style("din")
     assert exc.value.details["reason"] == "duplicate_active_identity"
 
+    # ARCHIVED 子项不参与重复检查，也不被复活。
     ok = product(styles=(
         style("s-1", "din", status=ItemStatus.ARCHIVED, variants=(
-            variant("v-1", "v1", status=ItemStatus.ARCHIVED,
+            variant("v-1", "v1", dimensions=dims(color="azul")),
+            variant("v-2", "v2", status=ItemStatus.ARCHIVED,
                     dimensions=dims(color="azul")),
         ),),
         style("s-2", "cir", variants=(
-            variant("v-2", "v2", dimensions=dims(color="negro")),
+            variant("v-3", "v3", dimensions=dims(color="negro")),
         ),),
     ))
     moved = ok.restore_style("din")
     assert moved.styles[0].status is ItemStatus.ACTIVE
     assert moved.styles[0].variants[0].status is ItemStatus.ACTIVE
-
-
-def test_archived_style_cannot_contain_active_variant() -> None:
-    err = None
-    try:
-        product(styles=(
-            style("s-1", "din", status=ItemStatus.ARCHIVED, variants=(
-                variant("v-1", "v1", dimensions=dims(color="azul")),
-            ),),
-            style("s-2", "cir", variants=(
-                variant("v-2", "v2", dimensions=dims(color="negro")),
-            ),),
-        ))
-    except ValidationFailedError as exc:
-        err = exc
-    assert err is not None
-    assert "archived_style_active_variant" in issue_codes(err)
+    assert moved.styles[0].variants[1].status is ItemStatus.ARCHIVED
 
 
 def test_restore_variant_requires_active_style() -> None:

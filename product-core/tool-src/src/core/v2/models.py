@@ -6,12 +6,17 @@
   ``variant_id/variant_key``、可选只读 ``internal_sku`` 引用（``SkuRef`` +
   ``sku_basis`` 快照）。
 - 层级：每个 Product 至少一个活动 Style；每个活动 Style 至少一个活动 Variant；
-  无显式层级使用 ``DEFAULT``，但 DEFAULT **不自动生成** color/size 事实。
+  图案/型号/材质差异由 Style 表达：任意 Style 都可有（至多一个活动）无维度
+  基础 Variant——DEFAULT style 的无维度基础 Variant 使用 ``variant_key=DEFAULT``，
+  非 DEFAULT style 用非 DEFAULT 且全 Product 唯一的 key；DEFAULT 不自动生成
+  color/size 事实。
 - 生命周期：Product 严格为 ACTIVE/STOPPING/STOPPED/ARCHIVED（显式转换集
-  ``PRODUCT_STATUS_TRANSITIONS``）；Style/Variant 使用活动/归档语义，正式对象
-  不提供物理删除 API；恢复沿用原稳定标识。
+  ``PRODUCT_STATUS_TRANSITIONS``）；Style 归档只改 Style.status、保留子 Variant
+  独立归档状态（父级遮蔽“有效活动”）；正式对象不提供物理删除 API；恢复沿用
+  原稳定标识。
 - Variant 身份维度固定注册表只允许 color/size（``VariantDims``），值规范化且
-  顺序确定；活动身份组合唯一；归档 Variant 不能与活动 Variant 冲突地恢复。
+  顺序确定；**有效活动**身份组合唯一（仅统计 ACTIVE style 内的 ACTIVE variant）；
+  归档 Variant 不能与活动 Variant 冲突地恢复。
 - SKU 只作可选的只读引用：验证既有格式但**禁止生成、拆解推导事实或复用标识**。
 - 字段声明（``fields``，见 fields.py）按作用域 owner 保留原始状态；继承解析值
   对象已冻结在 fields.py，Product Type 规则属 S2-01B，不嵌入本模块。
@@ -762,16 +767,12 @@ class Product:
             raise InvalidStateError(
                 "a product must keep at least one active style",
                 field="styles", details={"reason": "last_active_style"})
+        # Style 归档只改变 Style.status；每个 Variant 的独立归档状态保留，
+        # 归档期子 Variant 的“有效活动”由父级遮蔽。
         replacement = Style(
             style_item.style_id, style_item.style_key,
             status=ItemStatus.ARCHIVED, fields=style_item.fields,
-            variants=tuple(
-                Variant(v.variant_id, v.variant_key,
-                        legacy_key=v.legacy_key,
-                        status=ItemStatus.ARCHIVED,
-                        dimensions=v.dimensions, fields=v.fields, sku=v.sku,
-                        detail_media_refs=v.detail_media_refs)
-                for v in style_item.variants))
+            variants=style_item.variants)
         return self._rebuilt(styles=self._swap_style(self.styles, style_item,
                                                      replacement))
 
@@ -781,28 +782,30 @@ class Product:
             raise InvalidStateError("style is already active",
                                     field="styles",
                                     details={"reason": "already_active"})
-        # 恢复时同一 style 内全部变体回到 ACTIVE：内部存在重复身份则整体拒绝。
+        active_children = [v for v in style_item.variants
+                           if v.status is ItemStatus.ACTIVE]
+        if not active_children:
+            raise InvalidStateError(
+                "a style without any active variant cannot be restored",
+                field="styles", details={"reason": "no_active_child"})
+        # 只对“将恢复有效活动”的子 Variant（原本 ACTIVE）做重复身份检查。
         seen: dict[tuple[str | None, str | None], str] = {}
-        for variant_item in style_item.variants:
-            combo = (variant_item.dimensions.color, variant_item.dimensions.size)
+        for variant_item in active_children:
+            combo = (variant_item.dimensions.color,
+                     variant_item.dimensions.size)
             previous = seen.get(combo)
             if previous is not None:
                 raise ConflictError(
-                    "cannot restore style: restoring its variants would create "
-                    "duplicate active identities",
+                    "cannot restore style: restoring its active variants would "
+                    "create duplicate active identities",
                     field=previous,
                     details={"reason": "duplicate_active_identity"})
             seen[combo] = self._path_of(style_item, variant_item)
+        # 恢复只改 Style.status；子 Variant 状态（含已归档项）原样保留。
         replacement = Style(
             style_item.style_id, style_item.style_key,
             status=ItemStatus.ACTIVE, fields=style_item.fields,
-            variants=tuple(
-                Variant(v.variant_id, v.variant_key,
-                        legacy_key=v.legacy_key,
-                        status=ItemStatus.ACTIVE,
-                        dimensions=v.dimensions, fields=v.fields, sku=v.sku,
-                        detail_media_refs=v.detail_media_refs)
-                for v in style_item.variants))
+            variants=style_item.variants)
         return self._rebuilt(styles=self._swap_style(self.styles, style_item,
                                                      replacement))
 
@@ -903,32 +906,24 @@ def _validate_structure(
 
     # 逐 style/variant 校验。
     for style_index, s in enumerate(styles):
-        is_single_style_product = len(styles) == 1
         for variant_index, v in enumerate(s.variants):
             v_path = f"styles[{style_index}].variants[{variant_index}]"
-            # 层级覆盖。
-            if s.status is ItemStatus.ACTIVE:
-                if not any(x.status is ItemStatus.ACTIVE for x in s.variants):
-                    add(f"{v_path}", "no_active_variant",
-                        "an active style must contain at least one active variant")
-            else:
-                if v.status is ItemStatus.ACTIVE:
-                    add(f"{v_path}.status", "archived_style_active_variant",
-                        "an archived style must not contain active variants")
-            # DEFAULT variant 规则。
+            # DEFAULT variant 规则（V2 7.1/第二轮验收修正）：
+            # - variant_key=DEFAULT 必须 dimensions 为空，且只能位于 DEFAULT style；
+            # - DEFAULT style 的无维度基础 Variant 应使用 variant_key=DEFAULT；
+            # - 非 DEFAULT style 允许空维度基础 Variant（任意非 DEFAULT、全 Product
+            #   唯一 variant_key）；同 style 两个活动空维度由活动身份唯一规则阻止。
             if v.variant_key == DEFAULT_KEY:
                 if not v.dimensions.is_empty:
                     add(f"{v_path}.dimensions", "default_variant_with_dimensions",
                         "DEFAULT variant must not carry color/size facts")
-                implicit = (is_single_style_product
-                            and len(s.variants) == 1)
-                if not implicit:
-                    add(f"{v_path}.variant_key", "default_variant_not_implicit",
-                        "DEFAULT variant is only allowed for a single implicit "
-                        "product variant")
-            elif v.dimensions.is_empty:
-                add(f"{v_path}.dimensions", "variant_dimensions_required",
-                    "an explicit variant must carry at least one dimension")
+                if s.style_key != DEFAULT_KEY:
+                    add(f"{v_path}.variant_key", "default_variant_wrong_style",
+                        "DEFAULT variant may only live under the DEFAULT style")
+            elif v.dimensions.is_empty and s.style_key == DEFAULT_KEY:
+                add(f"{v_path}.variant_key", "default_style_empty_variant_key",
+                    "an empty-dimension base variant of the DEFAULT style must "
+                    "use the DEFAULT variant key")
             # SKU 引用一致性（basis 必须等于身份快照）。
             if v.sku is not None:
                 basis = v.sku.basis
@@ -941,10 +936,19 @@ def _validate_structure(
                 if basis.size != v.dimensions.size:
                     add(f"{v_path}.sku.basis.size", "sku_basis_mismatch",
                         "sku basis size must match the variant dimension")
+        # 层级覆盖：活动 Style 必须有 ≥1 活动 Variant；归档 Style 的子状态由
+        # 父级遮蔽，不受此约束。
+        if (s.status is ItemStatus.ACTIVE and s.variants
+                and not any(x.status is ItemStatus.ACTIVE for x in s.variants)):
+            add(f"styles[{style_index}].variants", "no_active_variant",
+                "an active style must contain at least one active variant")
 
-    # 活动身份组合唯一（同 style 内 color/size 组合）。
+    # 有效活动身份组合唯一（仅统计 ACTIVE style 内的 ACTIVE variant；
+    # 归档 style 的子项被父级遮蔽，不参与可售身份）。
     active_combos: dict[tuple[str, str | None, str | None], tuple[int, int]] = {}
     for style_index, s in enumerate(styles):
+        if s.status is not ItemStatus.ACTIVE:
+            continue
         for variant_index, v in enumerate(s.variants):
             if v.status is not ItemStatus.ACTIVE:
                 continue

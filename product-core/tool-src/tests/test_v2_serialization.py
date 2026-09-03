@@ -290,10 +290,15 @@ def test_field_value_canonical_never_contains_raw_input() -> None:
     assert list(marca) == ["state", "value"]
     raw_doc = dict(marca)
     raw_doc["raw_input"] = "耐克 nike 尼龙"  # 旧 schema 不允许
+    fields_doc = {k: v for k, v in d["fields"].items() if k != "marca"}
+    fields_doc["marca"] = raw_doc
     with pytest.raises(ValidationFailedError) as exc:
-        product_from_dict({**d, "fields": {"marca": raw_doc, **{
-            k: v for k, v in d["fields"].items() if k != "marca"}}})
-    assert ("fields.marca.raw_input", "unknown_field") in issue_list(exc.value)
+        product_from_dict({**d, "fields": fields_doc})
+    # 只断言 unknown_field，且公开输出不泄露淘汰字段值/键文本。
+    assert any(code == "unknown_field" for _, code in issue_list(exc.value))
+    rendered = "\n".join((str(exc.value), repr(exc.value),
+                          json.dumps(exc.value.to_public())))
+    assert "耐克" not in rendered and "nike" not in rendered
     # 模型对象与 JSON 均无 raw_input。
     assert not hasattr(p.fields["marca"], "raw_input")
     assert "raw_input" not in product_to_json(p)
@@ -554,3 +559,99 @@ def test_sku_is_passthrough_reference_not_parsed() -> None:
     sku_d = d["styles"][0]["variants"][0]["sku"]
     assert sku_d["internal_sku"] == "CAL-0001-AZO-UNI"
     assert "parsed" not in sku_d and "parts" not in sku_d
+
+
+# --------------------------------------------------------------------------
+# 第二轮验收：多 Style 无 color/size 商品 / 长多段 es-CL 文本 / 未知 key 不泄露
+# --------------------------------------------------------------------------
+
+
+def multi_style_no_dims_product() -> Product:
+    """多 Style（DEFAULT 基础款 + Dinosaurio 款式），均无 color/size，
+    各有基础 SKU 引用。"""
+    return Product(
+        product_id="p-3001",
+        product_key="alfombra-dinosaurio",
+        product_type_key="alfombras",
+        adapter_version="2",
+        name="Alfombra dinosaurio",
+        styles=(
+            Style(style_id="s-3001", style_key=DEFAULT_KEY, variants=(
+                Variant(variant_id="v-3001", variant_key=DEFAULT_KEY,
+                        sku=SkuRef(internal_sku="ALF-0001-STD",
+                                   basis=SkuBasis(style_key=DEFAULT_KEY,
+                                                  color=None, size=None))),
+            ),),
+            Style(style_id="s-3002", style_key="din", variants=(
+                Variant(variant_id="v-3002", variant_key="v-din-base",
+                        sku=SkuRef(internal_sku="ALF-0001-DIN-STD",
+                                   basis=SkuBasis(style_key="din",
+                                                  color=None, size=None))),
+            ),),
+        ),
+    )
+
+
+def test_multi_style_without_color_size_roundtrip() -> None:
+    p = multi_style_no_dims_product()
+    assert len(p.styles) == 2
+    assert p.styles[0].style_key == DEFAULT_KEY
+    assert p.styles[0].variants[0].variant_key == DEFAULT_KEY
+    assert p.styles[0].variants[0].dimensions.is_empty
+    assert p.styles[1].style_key == "din"
+    assert p.styles[1].variants[0].dimensions.is_empty
+    assert p.styles[1].variants[0].sku is not None
+    d = product_to_dict(p)
+    assert d["styles"][1]["variants"][0]["dimensions"] == {"color": None,
+                                                           "size": None}
+    assert product_from_dict(d) == p
+    assert product_from_json(product_to_json(p)) == p
+
+
+def test_long_multiline_es_cl_text_survives_roundtrip() -> None:
+    paragraph = "Tejido de algodón suave y transpirable, ideal para el día a día.\n\n" * 25
+    assert len(paragraph) > 300
+    p = Product(
+        product_id="p-3002",
+        product_key="descripcion-larga",
+        product_type_key="leggings",
+        adapter_version="1",
+        name="Leggings deportivos",
+        fields={"descripcion": fv(FieldState.VALUE, FormalText(paragraph))},
+        styles=(Style(style_id="s-3002", style_key=DEFAULT_KEY, variants=(
+            Variant(variant_id="v-3002", variant_key=DEFAULT_KEY),
+        ),),),
+    )
+    assert len(p.fields["descripcion"].value.value) > 300  # type: ignore[union-attr]
+    assert "\n" in p.fields["descripcion"].value.value  # type: ignore[union-attr]
+    restored = product_from_json(product_to_json(p))
+    assert restored == p
+    assert restored.fields["descripcion"].value == p.fields["descripcion"].value
+
+
+def test_unknown_key_error_never_echoes_input() -> None:
+    sensitive = "workspace/secrets/.env-AKIAIOSFODNN7EXAMPLE-token-0123456789"
+    d = product_to_dict(rich_product())
+    d[sensitive] = "x"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    err = exc.value
+    assert any(code == "unknown_field" for _, code in issue_list(err))
+    rendered = "\n".join((str(err), repr(err), err.message,
+                          json.dumps(err.to_public())))
+    assert sensitive not in rendered
+    assert "AKIA" not in rendered
+    assert "workspace/secrets" not in rendered
+
+    # 嵌套节点同样不泄露任意未知 key。
+    nested_sensitive = "config/credentials-token-value"
+    d2 = product_to_dict(rich_product())
+    d2["styles"][0][nested_sensitive] = 1
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d2)
+    err2 = exc.value
+    rendered2 = "\n".join((str(err2), repr(err2), err2.message,
+                           json.dumps(err2.to_public())))
+    assert nested_sensitive not in rendered2
+    assert "credentials" not in rendered2
+    assert any(code == "unknown_field" for _, code in issue_list(err2))

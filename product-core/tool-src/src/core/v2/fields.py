@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import math
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -34,7 +35,9 @@ SCOPE_CHAIN: Final[tuple[FieldScope, ...]] = (
     FieldScope.VARIANT,
 )
 
-_FORMAL_TEXT_MAX: Final[int] = 300
+# FormalText 通用 TEXT 正式值：仅设防滥用上限；具体字段长度由 S2-01B
+# Product Type Validator 约束。列表 token 走短单行清洗。
+_FORMAL_TEXT_MAX: Final[int] = 20000
 _LIST_TOKEN_MAX: Final[int] = 64
 
 # CJK 判定范围：Han（含扩展）与常见中文标点/全角形式。es-CL 正式值不得含之。
@@ -59,37 +62,70 @@ def _has_control(text: str) -> bool:
 
 
 def clean_es_cl_text(value: object, *, field: str, max_length: int) -> str:
-    """es-CL 正式文本清洗：trim、拒绝控制字符与 CJK、压缩内部空白。
+    """es-CL 正式文本清洗（通用 TEXT 值，含段落详情描述）。
 
-    失败统一抛 ``InvalidArgumentError``（field/code/message，不回显大文本）。
+    规则：Unicode NFC；CRLF/CR 规范为 LF；trim 整体首尾；保留 LF（段落）与
+    普通空格；拒绝 NUL 与其他控制字符（\t 等）；继续拒绝 CJK；仅设防滥用上限
+    ``max_length``（具体字段长度留给 S2-01B Product Type Validator）。
+    失败统一抛 ``InvalidArgumentError``（不回显大文本）。
     """
     if not isinstance(value, str):
         raise InvalidArgumentError("formal text must be a string",
                                    field=field, details={"reason": "invalid_type"})
-    if _has_control(value):
-        raise InvalidArgumentError("formal text must not contain control characters",
-                                   field=field, details={"reason": "control_chars"})
-    normalized = " ".join(value.split())
-    if not normalized:
+    normalized = unicodedata.normalize("NFC", value)
+    normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
+    if any((ord(ch) < 0x20 or ord(ch) == 0x7F) and ch != "\n"
+           for ch in normalized):
+        raise InvalidArgumentError(
+            "formal text must not contain control characters other than LF",
+            field=field, details={"reason": "control_chars"})
+    trimmed = normalized.strip()
+    if not trimmed:
         raise InvalidArgumentError("formal text must not be empty",
                                    field=field, details={"reason": "empty"})
-    if contains_cjk(normalized):
+    if contains_cjk(trimmed):
         raise InvalidArgumentError(
             "formal value must be Spanish (es-CL); Chinese is only allowed as "
             "explanation metadata",
             field=field, details={"reason": "non_es_cl_text"})
-    if len(normalized) > max_length:
+    if len(trimmed) > max_length:
         raise InvalidArgumentError("formal text is too long",
                                    field=field, details={"reason": "too_long"})
-    return normalized
+    return trimmed
+
+
+def _clean_single_line_token(value: object, *, field: str, max_length: int) -> str:
+    """列表 token / enum 候选项清洗：短单行（拒绝任意控制字符含 LF/TAB），
+    压缩内部空白为单空格。不套用多段 FormalText 规则。"""
+    if not isinstance(value, str):
+        raise InvalidArgumentError("list token must be a string",
+                                   field=field, details={"reason": "invalid_type"})
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise InvalidArgumentError("list token must be a single line",
+                                   field=field, details={"reason": "control_chars"})
+    normalized = unicodedata.normalize("NFC", value)
+    collapsed = " ".join(normalized.split())
+    if not collapsed:
+        raise InvalidArgumentError("list token must not be empty",
+                                   field=field, details={"reason": "empty"})
+    if contains_cjk(collapsed):
+        raise InvalidArgumentError(
+            "list token must be Spanish (es-CL) content",
+            field=field, details={"reason": "non_es_cl_text"})
+    if len(collapsed) > max_length:
+        raise InvalidArgumentError("list token is too long",
+                                   field=field, details={"reason": "too_long"})
+    return collapsed
 
 
 @dataclass(frozen=True, slots=True)
 class FormalText:
     """正式文本值：locale 固定标记为 es-CL（当前唯一允许的语言）。
 
-    用于正式商品名称与 ``FieldValue`` 的文本 VALUE；``value`` 为规范 es-CL 文本。
-    中文只能作为 explanation_zh 等说明元数据，不能出现在本对象中。
+    用于正式商品名称与 ``FieldValue`` 的文本 VALUE（通用 TEXT 值，含多段
+    详情描述）；``value`` 为规范 es-CL 文本：Unicode NFC、CRLF/CR→LF、保留
+    LF 段落与内部空格，仅设防滥用上限（20000）；字段级长度约束留给 S2-01B
+    Product Type Validator。中文只能作为 explanation_zh 等说明元数据。
     """
 
     value: str
@@ -156,8 +192,8 @@ def _normalize_declared_value(value: object, *, field: str) -> object:
                                                details={"reason": "non_finite"})
                 result.append(item)
             elif isinstance(item, str):
-                token = clean_es_cl_text(item, field=field,
-                                         max_length=_LIST_TOKEN_MAX)
+                token = _clean_single_line_token(item, field=field,
+                                                 max_length=_LIST_TOKEN_MAX)
                 result.append(token)
             else:
                 raise InvalidArgumentError(
@@ -298,6 +334,13 @@ def resolve_field_chain(
             raise InvalidArgumentError("scopes must contain FieldScope members",
                                        field="", details={"reason": "invalid_type"})
     chain = tuple(scopes)
+    # 只允许 SCOPE_CHAIN 的非空前缀：拒绝空链、重复、乱序、跳级、起点非
+    # PRODUCT 与超长；避免空链 IndexError 与乱序歧义。
+    if not chain or chain != SCOPE_CHAIN[:len(chain)]:
+        raise InvalidArgumentError(
+            "inheritance scopes must be a non-empty prefix of SCOPE_CHAIN "
+            "starting at PRODUCT",
+            field="", details={"reason": "invalid_chain"})
     chain_set = frozenset(chain)
     outside = [scope.value for scope in declared if scope not in chain_set]
     if outside:

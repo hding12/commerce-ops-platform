@@ -151,12 +151,14 @@ def test_scopes_and_statuses_are_stable() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_formal_text_es_cl_normalization() -> None:
+def test_formal_text_normalization_and_preservation() -> None:
+    # trim 整体首尾；保留内部空格与 LF；不做 300 字单行压缩。
     ft = FormalText("  Leggings   Deportivos  ")
-    assert ft.value == "Leggings Deportivos"
+    assert ft.value == "Leggings   Deportivos"
     assert ft.locale is Locale.ES_CL
     assert FormalText("Algodón transpirable") == FormalText("Algodón transpirable")
     assert ft != FormalText("Otra cosa")
+    assert FormalText("  Línea 1\n  Línea 2\n").value == "Línea 1\n  Línea 2"
 
 
 def test_formal_text_accepts_spanish_characters() -> None:
@@ -170,17 +172,43 @@ def test_formal_text_rejects_non_es_cl_locale() -> None:
     assert exc.value.field == "locale"
 
 
-def test_formal_text_rejects_chinese_and_control_and_empty() -> None:
+def test_formal_text_normalizes_nfc_and_newlines() -> None:
+    # NFC 合成（e + 组合重音 → é）；CRLF/CR 统一为 LF。
+    assert FormalText("polie\u0301ster").value == "poliéster"
+    assert FormalText("a\r\nb\rc\n").value == "a\nb\nc"
+
+
+def test_formal_text_accepts_long_multiline_descriptions() -> None:
+    # 通用 TEXT 正式值：详情描述可远超 300 字并保留换行（段落）。
+    paragraph = "Tejido de algodón suave y transpirable.\n\n" * 30
+    assert len(paragraph) > 300
+    ft = FormalText(paragraph)
+    assert ft.value == paragraph.rstrip("\n")
+    assert "\n" in ft.value
+
+
+def test_formal_text_rejects_abuse_over_cap() -> None:
+    with pytest.raises(InvalidArgumentError) as exc:
+        FormalText("a" * 20001)
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+    assert exc.value.details["reason"] == "too_long"
+
+
+def test_formal_text_rejects_chinese_and_bad_control_and_empty() -> None:
     with pytest.raises(InvalidArgumentError):
         FormalText("Poliéster 聚酯纤维")
     with pytest.raises(InvalidArgumentError):
-        FormalText("Linea1\nLinea2")
+        FormalText("Linea1\tLinea2")  # TAB 属其他控制字符
+    with pytest.raises(InvalidArgumentError):
+        FormalText("contiene\x00nul")
+    with pytest.raises(InvalidArgumentError):
+        FormalText("con\x7fdel")
     with pytest.raises(InvalidArgumentError):
         FormalText("   ")
     with pytest.raises(InvalidArgumentError):
-        FormalText("")
+        FormalText("\n\n")
     with pytest.raises(InvalidArgumentError):
-        FormalText("contiene\x00nul")
+        FormalText("")
     with pytest.raises(InvalidArgumentError):
         FormalText(123)  # 类型漂移
 
@@ -428,19 +456,60 @@ def test_resolve_inherit_at_root_is_forbidden() -> None:
 
 
 def test_resolve_chain_honours_explicit_scope_subset() -> None:
+    # 合法的非空前缀链：(PRODUCT,) 与 (PRODUCT, STYLE)。
     eff = resolve_field_chain(
-        {FieldScope.VARIANT: _fv(FieldState.VALUE, FormalText("Leggings"))},
-        scopes=(FieldScope.VARIANT,),
+        {FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("Leggings"))},
+        scopes=(FieldScope.PRODUCT,),
     )
     assert eff.value == FormalText("Leggings")
-    assert eff.origin_scope is FieldScope.VARIANT
+    assert eff.origin_scope is FieldScope.PRODUCT
+
+    eff = resolve_field_chain(
+        {FieldScope.STYLE: _fv(FieldState.VALUE, FormalText("Adidas"))},
+        scopes=(FieldScope.PRODUCT, FieldScope.STYLE),
+    )
+    assert eff.value == FormalText("Adidas")
+    assert eff.origin_scope is FieldScope.STYLE
+
+
+def test_resolve_chain_scopes_must_be_nonempty_prefix_of_scope_chain() -> None:
+    product_scope = FieldScope.PRODUCT
+    style_scope = FieldScope.STYLE
+    variant_scope = FieldScope.VARIANT
+    # 非法链一律 fail-closed（DomainError，非 IndexError/歧义）。
+    for bad in (
+        (),  # 空链
+        (style_scope,),  # 起点非 PRODUCT
+        (variant_scope,),  # 起点非 PRODUCT
+        (style_scope, variant_scope),  # 起点非 PRODUCT
+        (product_scope, variant_scope),  # 跳级（缺 STYLE）
+        (product_scope, product_scope),  # 重复
+        (product_scope, style_scope, style_scope),  # 重复
+        (product_scope, style_scope, variant_scope, product_scope),  # 超长+乱序
+        (variant_scope, style_scope, product_scope),  # 逆序
+        (product_scope, variant_scope, style_scope),  # 乱序
+    ):
+        with pytest.raises(InvalidArgumentError) as exc:
+            resolve_field_chain({}, scopes=bad)  # type: ignore[arg-type]
+        assert exc.value.details["reason"] == "invalid_chain"
+
+
+def test_resolve_chain_valid_prefixes_work() -> None:
+    empty = {}
+    assert resolve_field_chain(empty, scopes=(FieldScope.PRODUCT,)).state \
+        is EffectiveState.UNSET
+    assert resolve_field_chain(empty, scopes=(FieldScope.PRODUCT,
+                                              FieldScope.STYLE)).state \
+        is EffectiveState.UNSET
+    assert resolve_field_chain(empty, scopes=SCOPE_CHAIN).state \
+        is EffectiveState.UNSET
 
 
 def test_resolve_chain_rejects_out_of_chain_scopes() -> None:
     with pytest.raises(InvalidArgumentError):
         resolve_field_chain(
-            {FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("x"))},
-            scopes=(FieldScope.VARIANT,),
+            {FieldScope.STYLE: _fv(FieldState.VALUE, FormalText("x"))},
+            scopes=(FieldScope.PRODUCT,),
         )
 
 
