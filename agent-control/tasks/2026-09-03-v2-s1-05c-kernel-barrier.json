@@ -1,0 +1,43 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-05c-kernel-barrier",
+  "project_dir": "commerce-ops",
+  "objective": "实现 S1-05C Stage 1 内核集成屏障测试：以真实临时 SQLite、Files、全局锁、维护门禁、Mutation 执行与恢复验证 Web/CLI/Worker ExecutionContext 共用同一合同，所有写权限和维护模式均不可绕过，失败公开输出不泄密。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_stage1_kernel_barrier.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "walmart-ops",
+    "ripley-ops",
+    "falabella-ops"
+  ],
+  "verification_commands": [
+    ["pytest", "-q", "tests/test_stage1_kernel_barrier.py", "tests/test_mutation_fault_matrix.py", "tests/test_mutation_concurrency.py", "tests/test_maintenance_write_gate.py"]
+  ],
+  "acceptance_criteria": [
+    "测试必须组合真实 tmp_path DataPaths/RevisionFileRepository、SQLiteDatabase/migrations、SQLite Journal/Intent/Revision/Audit/System Repository、SQLiteMutationUnitOfWork、GlobalWriteLock、MaintenanceWriteGate、MutationExecutor 与 MutationRecoveryService；除确定性 clock 和业务 precondition checker 外不得用 fake 替换核心边界",
+    "分别构造 Source.WEB、Source.CLI、Source.WORKER 的有效 ExecutionContext，并在隔离商品/修订上执行语义等价 Mutation；三者必须走同一 MutationExecutor/UoW/锁/门禁合同并产生 completed journal、immutable intent、完整 authority/metadata、确定性 completion audit。worker 必须使用 system: actor 与 triggered_by，审计身份按合同保留",
+    "Viewer 的 Web/CLI context 即使构造完整 MutationRequest 也必须稳定 forbidden，且在 journal、intent、staging、authority、metadata、audit 全部零副作用；Viewer 的 channel.sync 能力不得被误当 product.write",
+    "默认/重启后的 MAINTENANCE_READ_ONLY 必须阻止 Editor/Publisher 的普通 Mutation 写入且零副作用；只有 Admin + 全部确定性 preconditions 才能持久 enable writes，服务重建后仍为 write_enabled；重新进入 maintenance 后普通写再次被拒绝",
+    "启动恢复不得注入或调用维护写门禁：先构造真实 pending+staged 可恢复状态，再处于 MAINTENANCE_READ_ONLY 下运行 MutationRecoveryService，必须在全局锁内安全完成；不得借恢复服务暴露普通写语义",
+    "覆盖幂等重放与冲突公开错误，断言 public_code/details 为稳定机器字段；构造包含伪路径、SQL、token、snapshot 内容等动态敏感文本的底层 cause/错误时，to_public/str/repr 与屏障输出不得包含这些动态值",
+    "验证失败后锁可重新获取、SQLite integrity/foreign_key_check 正常、无半 Revision、无未预期 pending；所有测试使用显式有界等待，不用 sleep 猜时序、条件 skip 或 except Exception/pass",
+    "测试只使用 tmp_path 和确定性内存 JSON，不读取正式 data root、state、secrets、日志、订单、买家或媒体，不访问网络/渠道 API，不启用生产写",
+    "只修改 allowlist；定向与 commerce-ops 全量测试全绿；报告实际修改、命令退出码、越界检查、已知风险及敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}
