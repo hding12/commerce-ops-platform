@@ -20,6 +20,11 @@ S1-04A 只冻结**纯 Application Mutation 合同**：无 IO、无锁、无执�
 - 内容快照（product.json/media-manifest 原始字节）只存在于 ``RevisionSnapshot``；
   ``MutationRequest`` 持有快照引用但不提供公开序列化，``MutationIntent`` 只携带
   由内容计算的小写 SHA-256，**不含内容字节 / 路径 / Repository**。
+- 恢复时间锚：``MutationIntent`` **不重复保存** ``created_at`` —— pending
+  ``MutationJournalRecord.created_at`` 是恢复可重建的 revision 创建时间；存在
+  metadata 时 ``RevisionMetadata.created_at`` 必须等于 ``journal.created_at``。
+  intent + journal 合起来才覆盖恢复重建 RevisionMetadata / Audit 所需的全部
+  确定性信息（含时间）。
 - ``MutationRequest`` / ``MutationIntent`` / ``MutationResult`` 的 ``repr``
   **不含任何动态调用方输入或内容**（标识、自由文本、时间、数值一律不进 repr），
   便于安全记日志。
@@ -259,8 +264,14 @@ class MutationIntent:
     operation / 执行上下文（actor、source、request_id、idempotency_key）/
     product-revision 身份与序号 / Revision 链 / 内容哈希 / 变更原因。
 
+    时间不在此重复：pending journal 已持久保存 ``created_at``，恢复时以
+    journal.created_at 作为 revision 创建时间（存在 metadata 时要求
+    ``RevisionMetadata.created_at == journal.created_at``，见 recovery.decide_recovery
+    冻结规则）。intent + journal 合起来才覆盖恢复所需的确定性时间。
+
     **不含**：内容字节（product_json / media_manifest_json）、文件路径、
-    Repository 实例、任意异常对象或秘密值。``repr`` 不含任何动态输入或内容。
+    Repository 实例、任意异常对象、秘密值或 ``created_at``。``repr`` 不含任何动态
+    输入或内容。
     """
 
     mutation_id: str

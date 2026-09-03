@@ -19,9 +19,15 @@ S1-04A 只冻结**纯恢复决策合同**：本模块无 IO、无锁、无执行
 restored_from；没有 intent，``resume_commit``（重跑 promote + 写 Revision 元数据 +
 审计）无法确定性重建 ``RevisionMetadata`` / Audit。因此只有 **journal ↔ intent ↔
 staged ↔ authority / metadata** 的 mutation / operation / idempotency / 身份 /
-hash 证据**全部一致**时才允许 ``resume_commit`` 或 ``mark_completed``；缺 intent
-或任一证据缺失 / 冲突 / 未知组合一律 ``mark_needs_review``。相同输入恒得相同决策
-（不读时钟、不依赖调用次数）。
+hash / 元数据内容字段全部一致时才允许 ``resume_commit`` 或 ``mark_completed``；缺
+intent 或任一证据缺失 / 冲突 / 未知组合一律 ``mark_needs_review``。相同输入恒得
+相同决策（不读时钟、不依赖调用次数）。
+
+**恢复时间锚（冻结规则）**：``MutationIntent`` 不保存 ``created_at`` —— pending
+``MutationJournalRecord.created_at`` 是恢复可重建的 revision 创建时间；存在
+metadata 时要求 ``RevisionMetadata.created_at == journal.created_at``（后续执行器
+落 Revision 元数据时必须使用 journal 的创建时间）。intent + journal 合起来才覆盖
+恢复重建 RevisionMetadata / Audit 所需的全部确定性信息（含时间）。
 
 决策前提：``facts.journal`` 必须存在且为 PENDING（恢复服务只扫描 pending；非
 pending 输入视为调用越界，抛 ``InvalidStateError``）。
@@ -42,6 +48,11 @@ pending 输入视为调用越界，抛 ``InvalidStateError``）。
   ``authority_hash_conflict``、``metadata_hash_conflict``、
   ``metadata_mutation_mismatch``（元数据 mutation_id 与 intent/journal 不一致）、
   ``metadata_revision_mismatch``（元数据 revision_number 与 intent 不一致）、
+  ``metadata_parent_mismatch``（元数据 parent_revision_id 与 intent 不一致）、
+  ``metadata_actor_mismatch``（元数据 changed_by 与 intent.context.actor 不一致）、
+  ``metadata_reason_mismatch``（元数据 change_reason 与 intent 不一致）、
+  ``metadata_restore_mismatch``（元数据 restored_from_revision_id 与 intent 不一致）、
+  ``metadata_created_at_mismatch``（元数据 created_at 与 journal.created_at 不一致）、
   ``authority_missing``（元数据存在但权威内容缺失）。
 """
 
@@ -159,14 +170,20 @@ def decide_recovery(facts: RecoveryFacts) -> RecoveryDecision:
 
     证据链：journal → intent（mutation/operation/idempotency 一致）→ intent →
     staged（payload 身份 + product/revision 身份 + 内容哈希一致）→ staged/intent →
-    authority / metadata（product/revision 身份 + 哈希一致）。intent 是恢复时重建
+    authority / metadata（product/revision 身份 + 哈希 + mutation / revision_number /
+    parent / actor / reason / restore / created_at 逐项一致）。intent 是恢复时重建
     RevisionMetadata / Audit 的唯一确定性来源：intent 缺失时即使其余证据看似完整
-    也无法安全 resume 或 complete。
+    也无法安全 resume 或 complete；metadata 的任意字段与 intent/journal 冲突同样只
+    能 mark_needs_review，不得标记 durable_complete。
+
+    恢复时间锚（冻结规则）：metadata.created_at 必须等于 journal.created_at；执行器
+    以 pending journal 的创建时间作为恢复可重建的 revision 创建时间。
 
     判定顺序固定（确定性）：journal 缺失/非 pending 抛错 → 缺 payload_ref →
     缺 intent → journal↔intent（mutation/operation/idempotency）→ 缺 staged →
     payload_ref 不一致 → staged↔intent（身份、哈希）→ authority/metadata 身份与
-    哈希 → metadata mutation/revision_number → 组合分派（见模块 docstring）。
+    哈希 → metadata 逐字段核对（mutation / revision_number / parent / actor /
+    reason / restore / created_at）→ 组合分派（见模块 docstring）。
     """
     journal = facts.journal
     if journal is None:
@@ -233,6 +250,17 @@ def decide_recovery(facts: RecoveryFacts) -> RecoveryDecision:
             return _review("metadata_mutation_mismatch")
         if metadata.revision_number != intent.revision_number:
             return _review("metadata_revision_mismatch")
+        if metadata.parent_revision_id != intent.parent_revision_id:
+            return _review("metadata_parent_mismatch")
+        if metadata.changed_by != intent.context.actor:
+            return _review("metadata_actor_mismatch")
+        if metadata.change_reason != intent.change_reason:
+            return _review("metadata_reason_mismatch")
+        if metadata.restored_from_revision_id != intent.restored_from_revision_id:
+            return _review("metadata_restore_mismatch")
+        if metadata.created_at != journal.created_at:
+            # 恢复时间锚：Revision 创建时间必须等于 pending journal 的创建时间。
+            return _review("metadata_created_at_mismatch")
 
     if metadata is not None and authority is None:
         # 元数据声称已提交但权威内容缺失：正常执行顺序（先 promote 文件后写

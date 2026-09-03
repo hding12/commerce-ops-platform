@@ -63,6 +63,11 @@ _STABLE_REASONS = frozenset(
         "metadata_hash_conflict",
         "metadata_mutation_mismatch",
         "metadata_revision_mismatch",
+        "metadata_parent_mismatch",
+        "metadata_actor_mismatch",
+        "metadata_reason_mismatch",
+        "metadata_restore_mismatch",
+        "metadata_created_at_mismatch",
         "authority_missing",
     }
 )
@@ -513,6 +518,61 @@ def _case_authority_missing_with_metadata() -> RecoveryFacts:
     )
 
 
+def _case_metadata_parent_mismatch() -> RecoveryFacts:
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged, parent_revision_id="rev-0000"),
+    )
+
+
+def _case_metadata_actor_mismatch() -> RecoveryFacts:
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged, changed_by="bob"),
+    )
+
+
+def _case_metadata_reason_mismatch() -> RecoveryFacts:
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged, change_reason="otro motivo"),
+    )
+
+
+def _case_metadata_restore_mismatch() -> RecoveryFacts:
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged, restored_from_revision_id="rev-0001"),
+    )
+
+
+def _case_metadata_created_at_mismatch() -> RecoveryFacts:
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged, created_at=_fixed_time(seconds=9)),
+    )
+
+
 _TRUTH_TABLE = [
     ("ready_to_commit", _case_ready_to_commit, RecoveryAction.RESUME_COMMIT, "ready_to_commit"),
     ("metadata_pending", _case_metadata_pending, RecoveryAction.RESUME_COMMIT, "metadata_pending"),
@@ -621,6 +681,36 @@ _TRUTH_TABLE = [
         "metadata_revision_mismatch",
     ),
     (
+        "metadata_parent_mismatch",
+        _case_metadata_parent_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "metadata_parent_mismatch",
+    ),
+    (
+        "metadata_actor_mismatch",
+        _case_metadata_actor_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "metadata_actor_mismatch",
+    ),
+    (
+        "metadata_reason_mismatch",
+        _case_metadata_reason_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "metadata_reason_mismatch",
+    ),
+    (
+        "metadata_restore_mismatch",
+        _case_metadata_restore_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "metadata_restore_mismatch",
+    ),
+    (
+        "metadata_created_at_mismatch",
+        _case_metadata_created_at_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "metadata_created_at_mismatch",
+    ),
+    (
         "authority_missing_with_metadata",
         _case_authority_missing_with_metadata,
         RecoveryAction.MARK_NEEDS_REVIEW,
@@ -653,6 +743,41 @@ def test_recovery_reasons_are_stable_machine_tokens_across_table() -> None:
         decision = decide_recovery(builder())  # type: ignore[operator]
         assert _REASON_RE.fullmatch(decision.reason_code) is not None
         assert decision.reason_code in _STABLE_REASONS
+
+
+# 任一 metadata 重建字段冲突都只能 mark_needs_review；完整一致才 durable_complete。
+_METADATA_FIELD_CONFLICT_CASES = [
+    ("parent", _case_metadata_parent_mismatch, "metadata_parent_mismatch"),
+    ("actor", _case_metadata_actor_mismatch, "metadata_actor_mismatch"),
+    ("reason", _case_metadata_reason_mismatch, "metadata_reason_mismatch"),
+    ("restore", _case_metadata_restore_mismatch, "metadata_restore_mismatch"),
+    ("created_at", _case_metadata_created_at_mismatch, "metadata_created_at_mismatch"),
+    ("revision_number", _case_metadata_revision_mismatch, "metadata_revision_mismatch"),
+    ("mutation", _case_metadata_mutation_mismatch, "metadata_mutation_mismatch"),
+    ("hash", _case_metadata_hash_conflict, "metadata_hash_conflict"),
+]
+
+
+@pytest.mark.parametrize(
+    ("field", "builder", "reason_code"),
+    _METADATA_FIELD_CONFLICT_CASES,
+    ids=[row[0] for row in _METADATA_FIELD_CONFLICT_CASES],
+)
+def test_any_single_metadata_field_conflict_only_mark_needs_review(
+    field: str, builder: object, reason_code: str
+) -> None:
+    decision = decide_recovery(builder())  # type: ignore[operator]
+    assert decision.action is RecoveryAction.MARK_NEEDS_REVIEW
+    assert decision.reason_code == reason_code
+    # 同形态下唯一区别是该字段值：翻转该字段后不再可能 durable_complete。
+    assert decision != _decision(RecoveryAction.MARK_COMPLETED, "durable_complete")
+
+
+def test_full_metadata_consistency_is_required_for_durable_complete() -> None:
+    # 完全一致（含 parent/actor/reason/restore/created_at）→ durable_complete
+    assert decide_recovery(_case_durable_complete()) == _decision(
+        RecoveryAction.MARK_COMPLETED, "durable_complete"
+    )
 
 
 # ---------------------------------------------------------------------------
