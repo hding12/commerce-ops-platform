@@ -1,0 +1,506 @@
+"""S1-04A 确定性恢复决策测试（RecoveryFacts / RecoveryAction / decide_recovery）。
+
+覆盖：RecoveryAction 冻结枚举；RecoveryFacts 只收已校验持久证据 DTO（拒绝路径 /
+Repository / 任意对象）；decide_recovery 无 IO 纯函数的前提（journal 缺失抛错、
+非 pending 抛错）；参数化真值表覆盖 staged/authority/metadata 的存在、缺失、
+身份冲突、哈希冲突、mutation 冲突、payload 引用冲突与重复恢复确定性。
+
+本测试只用内存对象，不读取或写入任何正式 data root、workspace、state、secrets
+或媒体文件；不执行任何 IO。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from commerce_ops.application.contracts import (
+    MutationJournalRecord,
+    MutationStatus,
+    RevisionMetadata,
+    RevisionSnapshot,
+    StagedRevisionArtifact,
+)
+from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError
+from commerce_ops.application.mutation import (
+    RecoveryAction,
+    RecoveryDecision,
+    RecoveryFacts,
+    decide_recovery,
+)
+
+_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+# decide_recovery 唯一可能返回的稳定 reason code（追加须 Codex 审核）。
+_STABLE_REASONS = frozenset(
+    {
+        "ready_to_commit",
+        "metadata_pending",
+        "durable_complete",
+        "missing_payload_ref",
+        "staged_missing",
+        "payload_ref_mismatch",
+        "authority_identity_mismatch",
+        "metadata_identity_mismatch",
+        "authority_hash_conflict",
+        "metadata_hash_conflict",
+        "mutation_mismatch",
+        "authority_missing",
+    }
+)
+
+
+def _fixed_time(seconds: int = 0) -> dt.datetime:
+    base = dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
+    return base + dt.timedelta(seconds=seconds)
+
+
+def _product_doc(product_key: str = "cal-0001", title: str = "Calcetines algodón") -> bytes:
+    return json.dumps(
+        {"product_key": product_key, "title": title, "price": 5990},
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+_MANIFEST_DOC = json.dumps({"schema_version": 1, "media": []}).encode("utf-8")
+
+
+def _snapshot(
+    product_key: str = "cal-0001",
+    revision_id: str = "rev-0002",
+    title: str = "Calcetines algodón",
+) -> RevisionSnapshot:
+    return RevisionSnapshot(
+        product_key=product_key,
+        revision_id=revision_id,
+        product_json=_product_doc(product_key, title),
+        media_manifest_json=_MANIFEST_DOC,
+    )
+
+
+def _artifact(
+    payload_ref: str = "stage-0001",
+    product_key: str = "cal-0001",
+    revision_id: str = "rev-0002",
+    product_sha256: str | None = None,
+    media_manifest_sha256: str | None = None,
+) -> StagedRevisionArtifact:
+    source = _snapshot(product_key=product_key, revision_id=revision_id)
+    return StagedRevisionArtifact(
+        payload_ref=payload_ref,
+        product_key=product_key,
+        revision_id=revision_id,
+        product_sha256=product_sha256 if product_sha256 is not None else source.product_sha256,
+        media_manifest_sha256=(
+            media_manifest_sha256
+            if media_manifest_sha256 is not None
+            else source.media_manifest_sha256
+        ),
+    )
+
+
+def _journal(**overrides: object) -> MutationJournalRecord:
+    defaults: dict[str, object] = {
+        "mutation_id": "mut-0001",
+        "operation": "product.apply",
+        "status": MutationStatus.PENDING,
+        "idempotency_key": "idem-0001",
+        "payload_ref": "stage-0001",
+        "created_at": _fixed_time(),
+        "updated_at": _fixed_time(),
+    }
+    defaults.update(overrides)
+    return MutationJournalRecord(**defaults)  # type: ignore[arg-type]
+
+
+def _metadata(
+    staged: StagedRevisionArtifact,
+    *,
+    mutation_id: str = "mut-0001",
+    product_sha256: str | None = None,
+    media_manifest_sha256: str | None = None,
+    **overrides: object,
+) -> RevisionMetadata:
+    defaults: dict[str, object] = {
+        "revision_id": staged.revision_id,
+        "product_key": staged.product_key,
+        "revision_number": 2,
+        "parent_revision_id": "rev-0001",
+        "product_sha256": product_sha256 if product_sha256 is not None else staged.product_sha256,
+        "media_manifest_sha256": (
+            media_manifest_sha256
+            if media_manifest_sha256 is not None
+            else staged.media_manifest_sha256
+        ),
+        "mutation_id": mutation_id,
+        "changed_by": "alice",
+        "change_reason": "actualizar precio",
+        "restored_from_revision_id": None,
+        "created_at": _fixed_time(),
+    }
+    defaults.update(overrides)
+    return RevisionMetadata(**defaults)  # type: ignore[arg-type]
+
+
+def _facts(
+    journal: MutationJournalRecord | None = None,
+    staged: StagedRevisionArtifact | None = None,
+    authority: RevisionSnapshot | None = None,
+    metadata: RevisionMetadata | None = None,
+) -> RecoveryFacts:
+    return RecoveryFacts(journal=journal, staged=staged, authority=authority, metadata=metadata)
+
+
+def _decision(action: RecoveryAction, reason_code: str) -> RecoveryDecision:
+    return RecoveryDecision(action=action, reason_code=reason_code)
+
+
+# ---------------------------------------------------------------------------
+# RecoveryAction / RecoveryDecision / RecoveryFacts 基础
+# ---------------------------------------------------------------------------
+
+
+def test_recovery_action_values_are_frozen() -> None:
+    assert {action.value for action in RecoveryAction} == {
+        "resume_commit",
+        "mark_completed",
+        "mark_needs_review",
+    }
+
+
+def test_recovery_decision_is_frozen_and_validates_fields() -> None:
+    decision = RecoveryDecision(action=RecoveryAction.RESUME_COMMIT, reason_code="ready_to_commit")
+    assert decision.action is RecoveryAction.RESUME_COMMIT
+    assert decision.reason_code == "ready_to_commit"
+    with pytest.raises(FrozenInstanceError):
+        decision.action = RecoveryAction.MARK_COMPLETED  # type: ignore[misc]
+    with pytest.raises(InvalidArgumentError):
+        RecoveryDecision(action="resume_commit", reason_code="ready_to_commit")  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        RecoveryDecision(action=RecoveryAction.RESUME_COMMIT, reason_code="Bad Reason!")
+    with pytest.raises(InvalidArgumentError):
+        RecoveryDecision(action=RecoveryAction.RESUME_COMMIT, reason_code="")
+
+
+def test_recovery_facts_accepts_validated_dtos_or_none() -> None:
+    facts = _facts(
+        journal=_journal(),
+        staged=_artifact(),
+        authority=_snapshot(),
+        metadata=_metadata(_artifact()),
+    )
+    assert facts.journal is not None
+    assert facts.staged is not None
+    assert facts.authority is not None
+    assert facts.metadata is not None
+
+
+def test_recovery_facts_rejects_paths_and_arbitrary_objects() -> None:
+    from pathlib import Path
+
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        RecoveryFacts(journal=Path("/tmp/journal"))  # type: ignore[arg-type]
+    assert exc_info.value.details == {"field": "journal", "reason": "invalid_type"}
+    with pytest.raises(InvalidArgumentError):
+        RecoveryFacts(staged=object())  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        RecoveryFacts(authority={"product_key": "x"})  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        RecoveryFacts(metadata="meta")  # type: ignore[arg-type]
+
+
+def test_recovery_facts_repr_does_not_leak_authority_content() -> None:
+    marker = "LEAKMARK-9b1e77"
+    facts = _facts(
+        journal=_journal(),
+        staged=_artifact(),
+        authority=_snapshot(title=marker),
+        metadata=_metadata(_artifact()),
+    )
+    text = repr(facts)
+    assert marker not in text
+    assert "RecoveryFacts(" in text
+
+
+# ---------------------------------------------------------------------------
+# decide_recovery：前提（journal 缺失 / 非 pending）
+# ---------------------------------------------------------------------------
+
+
+def test_decide_requires_journal_evidence() -> None:
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        decide_recovery(_facts(journal=None, staged=_artifact()))
+    assert exc_info.value.details == {"field": "journal", "reason": "missing"}
+
+
+@pytest.mark.parametrize("status", [MutationStatus.COMPLETED, MutationStatus.NEEDS_REVIEW])
+def test_decide_rejects_non_pending_journal(status: MutationStatus) -> None:
+    journal = _journal()
+    if status is MutationStatus.COMPLETED:
+        journal = journal.mark_completed(completed_at=_fixed_time(seconds=5))
+    else:
+        journal = journal.mark_needs_review(reason="previous review", at=_fixed_time(seconds=5))
+    with pytest.raises(InvalidStateError) as exc_info:
+        decide_recovery(_facts(journal=journal, staged=_artifact()))
+    assert exc_info.value.details == {"field": "journal.status", "reason": "not_pending"}
+
+
+# ---------------------------------------------------------------------------
+# decide_recovery：参数化真值表
+# ---------------------------------------------------------------------------
+
+# 每个场景：staged / authority / metadata 证据形态 → 期望动作 + 稳定 reason。
+# authority 使用 _snapshot()（与 staged 同 key、同内容哈希）或覆盖后的形态；
+# metadata 使用 _metadata(staged)（默认与 staged 全一致）。
+
+
+def _case_staged_missing() -> RecoveryFacts:
+    return _facts(journal=_journal(), staged=None)
+
+
+def _case_staged_missing_but_durable() -> RecoveryFacts:
+    staged = _artifact()
+    return _facts(journal=_journal(), staged=None, authority=_snapshot(), metadata=_metadata(staged))
+
+
+def _case_payload_ref_mismatch() -> RecoveryFacts:
+    staged = _artifact(payload_ref="stage-9999")
+    return _facts(
+        journal=_journal(),
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged),
+    )
+
+
+def _case_ready_to_commit() -> RecoveryFacts:
+    return _facts(journal=_journal(), staged=_artifact())
+
+
+def _case_metadata_pending() -> RecoveryFacts:
+    return _facts(journal=_journal(), staged=_artifact(), authority=_snapshot())
+
+
+def _case_durable_complete() -> RecoveryFacts:
+    staged = _artifact()
+    return _facts(journal=_journal(), staged=staged, authority=_snapshot(), metadata=_metadata(staged))
+
+
+def _case_authority_identity_product_mismatch() -> RecoveryFacts:
+    staged = _artifact()
+    return _facts(
+        journal=_journal(),
+        staged=staged,
+        authority=_snapshot(product_key="cal-9999"),
+        metadata=_metadata(staged),
+    )
+
+
+def _case_authority_identity_revision_mismatch() -> RecoveryFacts:
+    staged = _artifact()
+    return _facts(
+        journal=_journal(),
+        staged=staged,
+        authority=_snapshot(revision_id="rev-9999"),
+        metadata=_metadata(staged),
+    )
+
+
+def _case_metadata_identity_mismatch() -> RecoveryFacts:
+    staged = _artifact()
+    return _facts(
+        journal=_journal(),
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged, revision_id="rev-8888"),
+    )
+
+
+def _case_authority_hash_conflict() -> RecoveryFacts:
+    staged = _artifact()
+    return _facts(
+        journal=_journal(),
+        staged=staged,
+        authority=_snapshot(title="Otra versión"),
+        metadata=None,
+    )
+
+
+def _case_authority_hash_conflict_with_metadata() -> RecoveryFacts:
+    staged = _artifact()
+    return _facts(
+        journal=_journal(),
+        staged=staged,
+        authority=_snapshot(title="Otra versión"),
+        metadata=_metadata(staged),
+    )
+
+
+def _case_metadata_hash_conflict() -> RecoveryFacts:
+    staged = _artifact()
+    return _facts(
+        journal=_journal(),
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged, product_sha256="f" * 64),
+    )
+
+
+def _case_metadata_mutation_mismatch() -> RecoveryFacts:
+    staged = _artifact()
+    return _facts(
+        journal=_journal(),
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged, mutation_id="mut-9999"),
+    )
+
+
+def _case_authority_missing_with_metadata() -> RecoveryFacts:
+    staged = _artifact()
+    return _facts(journal=_journal(), staged=staged, authority=None, metadata=_metadata(staged))
+
+
+def _case_journal_without_payload_ref() -> RecoveryFacts:
+    return _facts(journal=_journal(payload_ref=None), staged=_artifact())
+
+
+_TRUTH_TABLE = [
+    ("staged_missing", _case_staged_missing, RecoveryAction.MARK_NEEDS_REVIEW, "staged_missing"),
+    (
+        "staged_missing_but_durable_looking",
+        _case_staged_missing_but_durable,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "staged_missing",
+    ),
+    (
+        "payload_ref_mismatch",
+        _case_payload_ref_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "payload_ref_mismatch",
+    ),
+    ("ready_to_commit", _case_ready_to_commit, RecoveryAction.RESUME_COMMIT, "ready_to_commit"),
+    ("metadata_pending", _case_metadata_pending, RecoveryAction.RESUME_COMMIT, "metadata_pending"),
+    ("durable_complete", _case_durable_complete, RecoveryAction.MARK_COMPLETED, "durable_complete"),
+    (
+        "authority_identity_product_mismatch",
+        _case_authority_identity_product_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "authority_identity_mismatch",
+    ),
+    (
+        "authority_identity_revision_mismatch",
+        _case_authority_identity_revision_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "authority_identity_mismatch",
+    ),
+    (
+        "metadata_identity_mismatch",
+        _case_metadata_identity_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "metadata_identity_mismatch",
+    ),
+    (
+        "authority_hash_conflict",
+        _case_authority_hash_conflict,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "authority_hash_conflict",
+    ),
+    (
+        "authority_hash_conflict_with_metadata",
+        _case_authority_hash_conflict_with_metadata,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "authority_hash_conflict",
+    ),
+    (
+        "metadata_hash_conflict",
+        _case_metadata_hash_conflict,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "metadata_hash_conflict",
+    ),
+    (
+        "metadata_mutation_mismatch",
+        _case_metadata_mutation_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "mutation_mismatch",
+    ),
+    (
+        "authority_missing_with_metadata",
+        _case_authority_missing_with_metadata,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "authority_missing",
+    ),
+    (
+        "journal_without_payload_ref",
+        _case_journal_without_payload_ref,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "missing_payload_ref",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("label", "builder", "expected_action", "expected_reason"),
+    _TRUTH_TABLE,
+    ids=[row[0] for row in _TRUTH_TABLE],
+)
+def test_decide_recovery_truth_table(
+    label: str,
+    builder: object,
+    expected_action: RecoveryAction,
+    expected_reason: str,
+) -> None:
+    facts = builder()  # type: ignore[operator]
+    decision = decide_recovery(facts)
+    assert decision.action is expected_action
+    assert decision.reason_code == expected_reason
+    assert expected_reason in _STABLE_REASONS
+    assert _REASON_RE.fullmatch(expected_reason) is not None
+
+
+def test_recovery_reasons_are_stable_machine_tokens_across_table() -> None:
+    for _label, builder, _action, _reason in _TRUTH_TABLE:
+        decision = decide_recovery(builder())  # type: ignore[operator]
+        assert _REASON_RE.fullmatch(decision.reason_code) is not None
+        assert decision.reason_code in _STABLE_REASONS
+
+
+# ---------------------------------------------------------------------------
+# decide_recovery：确定性 / 重复恢复
+# ---------------------------------------------------------------------------
+
+
+def test_decision_is_deterministic_and_pure() -> None:
+    facts = _case_durable_complete()
+    first = decide_recovery(facts)
+    second = decide_recovery(facts)
+    assert first == second
+    assert first.action is RecoveryAction.MARK_COMPLETED
+    assert first.reason_code == "durable_complete"
+    # 相同证据的不同实例也得到相同决策
+    rebuilt = _facts(
+        journal=_journal(),
+        staged=_artifact(),
+        authority=_snapshot(),
+        metadata=_metadata(_artifact()),
+    )
+    assert decide_recovery(rebuilt) == first
+
+
+def test_duplicate_recovery_on_pending_window_stays_deterministic() -> None:
+    facts = _case_metadata_pending()
+    first = decide_recovery(facts)
+    second = decide_recovery(facts)
+    assert first == second == _decision(RecoveryAction.RESUME_COMMIT, "metadata_pending")
+
+
+def test_decide_returns_fresh_decision_objects_without_mutating_facts() -> None:
+    facts = _case_durable_complete()
+    before_journal = facts.journal
+    decide_recovery(facts)
+    assert facts.journal == before_journal
+    assert facts.staged is not None and facts.authority is not None and facts.metadata is not None
