@@ -1,9 +1,9 @@
-"""V2 Application Mutation 包（S1-04A + S1-04C0 + S1-04C2A，V2 设计 4.1 / 6.2 / 6.3）。
+"""V2 Application Mutation 包（S1-04A + S1-04C0/C1 + S1-04C2A + S1-04C，V2 设计 4.1 / 6.2 / 6.3）。
 
 S1-04A 冻结**纯 Mutation 应用合同与确定性恢复决策**；S1-04C0 追加**完成态 Audit
 恢复证据桥**；S1-04C2A 追加 **Mutation UoW / Intent 只读存储 Port**（纯合同，无
-实现）。本包当前**不包含**执行器、锁、存储实现或入口（分别属 S1-04B/C/D、
-S1-04C2C、S1-05 与后续阶段）。
+实现）；S1-04C 落地**唯一正常提交执行器**（``MutationExecutor``）。本包**不包含**
+锁、存储实现或入口（分别属 S1-04B、S1-04C2C、S1-05 与后续阶段）。
 
 公共符号：
 
@@ -24,6 +24,12 @@ S1-04C2C、S1-05 与后续阶段）。
   ``finalize_success`` 两个单事务原子合同；artifact 必须是 Files Port
   ``plan(snapshot)`` 的结果，UoW 不自行派生 payload_ref；completed_at 由调用方
   显式提供，合同不读取时钟）。
+- ``executor`` 子模块（S1-04C）：``MutationExecutor`` —— 唯一正常提交执行器，
+  把 Capability、维护门禁、全局写锁、线性 Revision 乐观并发、幂等重放、Files
+  两阶段写入与 Mutation UoW 串成固定可恢复流程；四个最小 runtime_checkable 注入
+  Port（``MutationWriteLock`` / ``MutationWriteGate`` /
+  ``MutationPreconditionChecker`` / ``MutationClock``）只在本包定义，executor 不
+  导入任何锁/门禁/存储具体实现。
 
 依赖纪律：只用 Python 标准库与既有 ``application.contracts`` / S1-05A
 ``application.audit`` 公共合同/内部清洗规则；**不导入** infrastructure / SQLite /
@@ -35,6 +41,13 @@ from __future__ import annotations
 
 from .audit import build_completion_audit_event
 from .contracts import MutationIntent, MutationRequest, MutationResult
+from .executor import (
+    MutationClock,
+    MutationExecutor,
+    MutationPreconditionChecker,
+    MutationWriteGate,
+    MutationWriteLock,
+)
 from .recovery import RecoveryAction, RecoveryDecision, RecoveryFacts, decide_recovery
 from .storage import MutationIntentRepository, MutationUnitOfWork
 
@@ -49,4 +62,9 @@ __all__ = [
     "decide_recovery",
     "MutationIntentRepository",
     "MutationUnitOfWork",
+    "MutationExecutor",
+    "MutationWriteLock",
+    "MutationWriteGate",
+    "MutationPreconditionChecker",
+    "MutationClock",
 ]
