@@ -1,0 +1,46 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04d0b-sqlite-recovery-uow",
+  "project_dir": "commerce-ops",
+  "objective": "在既有 SQLiteMutationUnitOfWork 上实现 S1-04D0A 冻结的 MutationRecoveryUnitOfWork，使合法 pending 恢复窗口能在单一 SQLite 事务内幂等补齐 Revision metadata / completion Audit 并完成 journal，同时保留正常 finalize_success 的严格 INSERT 语义。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/mutation_uow.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_sqlite_mutation_recovery_uow.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src/commerce_ops/application",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/database.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/repositories.py",
+    "commerce-ops/src/commerce_ops/infrastructure/audit",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    ["pytest", "-q", "tests/test_sqlite_mutation_recovery_uow.py", "tests/test_sqlite_mutation_uow.py"]
+  ],
+  "acceptance_criteria": [
+    "SQLiteMutationUnitOfWork 结构性满足 MutationRecoveryUnitOfWork，并新增 resume_success(metadata,audit_event,completed_at)；不新增第二个数据库类，不改 migration/schema",
+    "resume_success 在一个且仅一个 SQLiteDatabase.transaction 内读取 pending journal 与 immutable intent，复用既有逐字段 metadata/audit 确定性校验，再按现状执行：metadata 缺失则 INSERT、存在则严格解码并要求等于预期；audit 缺失则 INSERT、存在则严格解码并要求等于预期；最后原子 pending->completed",
+    "合法恢复窗口覆盖：metadata/audit 均缺失、仅 metadata 已存在、metadata/audit 均已存在；匹配既有记录不得重复 INSERT 或 UPDATE。audit 已存在但 metadata 缺失属于非法证据顺序，必须 fail-closed 且不得补写 metadata 或完成 journal",
+    "现有 metadata 或 audit 任一字段冲突、损坏行、错误 mutation 归属、journal/intent 缺失或不一致、journal 非 pending、completed_at 非 datetime/naive/早于 created_at，均抛既有稳定错误且公开信息不含 SQL、路径、动态 token 或输入 repr",
+    "任一 metadata INSERT、audit INSERT、journal UPDATE 注入失败均整体回滚到调用前状态；BEGIN IMMEDIATE 并发恢复同一 mutation 时只有一个成功，另一方稳定失败，不重复数据",
+    "正常 finalize_success 的代码路径和严格 INSERT 冲突语义保持不变；新增测试必须同时证明 finalize_success 在 metadata/audit 已存在时仍冲突，不得因恢复实现而放宽",
+    "现有行解码必须严格复用或等价于既有 Revision/Audit Repository 规则，包括规范时间、枚举、change_summary 重复键/非有限数/规范 token；禁止用 INSERT OR IGNORE、INSERT OR REPLACE、REPLACE、UPSERT 覆盖证据，禁止解析 SQLite 错误文本分类",
+    "测试使用 tmp_path 临时数据库并覆盖成功、三种合法窗口、非法 audit-before-metadata、现有证据冲突/损坏、类型与时间边界、故障回滚、并发、Protocol 与公共导出；不得 except Exception/pass 或条件 skip 掩盖失败",
+    "只修改 allowlist；定向和 commerce-ops 全量测试全绿；报告实际修改、命令退出码、已知风险及敏感路径未读取/未修改声明"
+  ]
+}
