@@ -128,6 +128,13 @@ def test_append_rejects_non_audit_event(repo) -> None:
     assert exc_info.value.details == {"field": "event", "reason": "invalid_type"}
 
 
+def test_constructor_requires_sqlite_database(tmp_path) -> None:
+    for bad in (None, str(tmp_path / "audit.db"), 42, object()):
+        with pytest.raises(InvalidArgumentError) as exc_info:
+            SQLiteAuditEventRepository(bad)  # type: ignore[arg-type]
+        assert exc_info.value.details == {"field": "database", "reason": "invalid_type"}
+
+
 def test_events_survive_restart(repo, tmp_path) -> None:
     database, audit = repo
     audit.append(_event(event_id="evt-persist", occurred_at=_at(3)))
@@ -324,6 +331,9 @@ def _raw_insert_event(conn: sqlite3.Connection, *, event_id: str, **values: str 
     [
         {"change_summary": "{not json"},  # type: ignore[dict-item]
         {"change_summary": '{"n": Infinity}'},  # type: ignore[dict-item]
+        {"change_summary": '{"n": NaN}'},  # type: ignore[dict-item]
+        {"change_summary": '{"a": 1, "a": 2}'},  # type: ignore[dict-item]  # 重复键不得 last-key-wins
+        {"change_summary": '{"n": 1e999}'},  # type: ignore[dict-item]
         {"actor": "ali\nce"},
         {"action": "Product Apply"},
         {"request_id": " req-1 "},

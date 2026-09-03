@@ -42,6 +42,11 @@ class SQLiteSystemStateRepository:
     """``SystemStateRepository`` 的 SQLite 实现（单行原子替换）。"""
 
     def __init__(self, database: SQLiteDatabase) -> None:
+        if not isinstance(database, SQLiteDatabase):
+            raise InvalidArgumentError(
+                "system state repository requires a SQLiteDatabase",
+                details={"field": "database", "reason": "invalid_type"},
+            )
         self._database = database
 
     # ------------------------------------------------------------ get

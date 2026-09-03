@@ -102,6 +102,7 @@ def test_mode_accepts_token_string_and_normalizes() -> None:
         mode=_WRITE_ENABLED,
         updated_at=_at(1),
         updated_by="admin-1",
+        reason="gates passed",
     )
     assert state.mode is SystemRuntimeMode.WRITE_ENABLED
     assert not state.is_read_only
@@ -123,8 +124,35 @@ def test_write_enabled_requires_update_metadata() -> None:
             mode=SystemRuntimeMode.WRITE_ENABLED,
             updated_at=_at(1),
             updated_by=None,
+            reason="gates passed",
         )
     assert exc_info.value.details == {"field": "updated_by", "reason": "missing"}
+
+
+def test_write_enabled_requires_non_empty_reason() -> None:
+    # reason 缺失（None）
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        SystemRuntimeState(
+            mode=SystemRuntimeMode.WRITE_ENABLED,
+            updated_at=_at(1),
+            updated_by="admin-1",
+        )
+    assert exc_info.value.details == {"field": "reason", "reason": "missing"}
+    # reason 显式空白同样被拒（empty）
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        SystemRuntimeState(
+            mode=SystemRuntimeMode.WRITE_ENABLED,
+            updated_at=_at(1),
+            updated_by="admin-1",
+            reason="   ",
+        )
+    assert exc_info.value.details == {"field": "reason", "reason": "empty"}
+    # maintenance_read_only 无需 reason
+    assert SystemRuntimeState(
+        mode=SystemRuntimeMode.MAINTENANCE_READ_ONLY,
+        updated_at=_at(1),
+        updated_by="admin-1",
+    ).reason is None
 
 
 def test_metadata_must_be_all_present_or_all_absent() -> None:
@@ -287,6 +315,13 @@ def test_usage_before_migration_fails_closed(tmp_path) -> None:
     assert exc_info.value.code is ErrorCode.CONFIGURATION
 
 
+def test_constructor_requires_sqlite_database(tmp_path) -> None:
+    for bad in (None, str(tmp_path / "state.db"), 42, object()):
+        with pytest.raises(InvalidArgumentError) as exc_info:
+            SQLiteSystemStateRepository(bad)  # type: ignore[arg-type]
+        assert exc_info.value.details == {"field": "database", "reason": "invalid_type"}
+
+
 # ------------------------------------------------------------ 损坏值 fail-closed
 
 
@@ -310,7 +345,7 @@ def _raw_replace_row(conn: sqlite3.Connection, **values: str | None) -> None:
         # 非法 mode / 元数据不配对 / 空 reason 由数据库 CHECK 直接拒绝（见
         # test_database_requires_single_row_and_valid_values）；此处覆盖能通过 DB
         # CHECK、但在 DTO 解码阶段 fail-closed 的损坏形态。
-        {"mode": "write_enabled", "updated_at": "not-a-time", "updated_by": "admin-1"},
+        {"mode": "write_enabled", "updated_at": "not-a-time", "updated_by": "admin-1", "reason": "garbage"},
         {"mode": "maintenance_read_only", "updated_at": "2026-01-01", "updated_by": "admin-1"},
         {"mode": "maintenance_read_only", "updated_at": "2026-01-01T00:00:00.000000+00:00", "updated_by": "adm in"},
         {"mode": "maintenance_read_only", "updated_at": "2026-01-01T00:00:00.000000+00:00", "updated_by": "admin-1", "reason": " "},
@@ -353,12 +388,6 @@ def test_database_requires_single_row_and_valid_values(repo) -> None:
                 "INSERT INTO system_state (id, mode, updated_at, updated_by, reason)"
                 " VALUES (1, 'read_write', NULL, NULL, NULL)"
             )
-        # write_enabled 必须带更新元数据
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                "INSERT INTO system_state (id, mode, updated_at, updated_by, reason)"
-                " VALUES (1, 'write_enabled', NULL, NULL, NULL)"
-            )
         # 元数据必须成对出现
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
@@ -371,10 +400,27 @@ def test_database_requires_single_row_and_valid_values(repo) -> None:
                 "INSERT INTO system_state (id, mode, updated_at, updated_by, reason)"
                 " VALUES (1, 'maintenance_read_only', NULL, NULL, '')"
             )
-        # 合法维护行
+        # write_enabled 必须带更新元数据
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO system_state (id, mode, updated_at, updated_by, reason)"
+                " VALUES (1, 'write_enabled', NULL, NULL, NULL)"
+            )
+        # write_enabled 必须带非空 reason（元数据齐全但 reason 缺失/为空文本）
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO system_state (id, mode, updated_at, updated_by, reason)"
+                " VALUES (1, 'write_enabled', '2026-01-01T00:00:00.000000+00:00', 'admin-1', NULL)"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO system_state (id, mode, updated_at, updated_by, reason)"
+                " VALUES (1, 'write_enabled', '2026-01-01T00:00:00.000000+00:00', 'admin-1', '')"
+            )
+        # 合法 write_enabled 行（含非空 reason）
         conn.execute(
             "INSERT INTO system_state (id, mode, updated_at, updated_by, reason)"
-            " VALUES (1, 'maintenance_read_only', NULL, NULL, NULL)"
+            " VALUES (1, 'write_enabled', '2026-01-01T00:00:00.000000+00:00', 'admin-1', 'gates passed')"
         )
         # 单行：第二次 id=1 直接冲突
         with pytest.raises(sqlite3.IntegrityError):

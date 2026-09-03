@@ -62,7 +62,7 @@ def test_audit_event_is_frozen_with_slots_and_no_dict() -> None:
     with pytest.raises(FrozenInstanceError):
         event.actor = "bob"  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
-        event.change_summary = {}  # type: ignore[misc]
+        event.request_id = "other"  # type: ignore[misc]
 
 
 def test_audit_event_has_required_fields() -> None:
@@ -243,13 +243,33 @@ def test_invalid_source_token_rejected() -> None:
 
 def test_source_normalizes_token_string() -> None:
     assert _event(source="cli").source is Source.CLI
-    assert _event(source=Source.WORKER, triggered_by="bob").source is Source.WORKER
+    worker = _event(source="worker", actor="system:product.apply", triggered_by="bob")
+    assert worker.source is Source.WORKER
+
+
+def test_worker_event_requires_system_actor_shape() -> None:
+    # worker 的 actor 必须以 system: 开头且带非空 job_type
+    for bad_actor in ("alice", "system:", "system:job:extra"):
+        with pytest.raises(InvalidArgumentError) as exc_info:
+            _event(source=Source.WORKER, actor=bad_actor, triggered_by="bob")
+        assert exc_info.value.details == {
+            "field": "actor",
+            "reason": "invalid_worker_actor",
+        }
 
 
 def test_worker_event_requires_triggered_by() -> None:
+    # actor 形状合法但缺 triggered_by
     with pytest.raises(InvalidArgumentError) as exc_info:
-        _event(source=Source.WORKER)
+        _event(source=Source.WORKER, actor="system:publish")
     assert exc_info.value.details == {"field": "triggered_by", "reason": "missing"}
+
+
+def test_worker_event_accepts_clean_job_types() -> None:
+    for actor in ("system:publish", "system:channel.publish", "system:publish_worker-2"):
+        event = _event(source=Source.WORKER, actor=actor, triggered_by="bob")
+        assert event.source is Source.WORKER
+        assert event.triggered_by == "bob"
 
 
 def test_non_worker_event_may_omit_triggered_by() -> None:
@@ -342,14 +362,121 @@ def test_change_summary_is_deep_copied_on_construction() -> None:
     summary["items"].append("b")
     summary["inner"]["v"] = 99
     summary["extra"] = True
+    # 调用方输入的任何后续修改都不影响事件内部值
     assert event.change_summary == {"items": ["a"], "inner": {"v": 1}}
-    # 读取方修改也不得影响内部状态
-    event.change_summary["items"].append("hacked")  # type: ignore[index]
-    assert _event(change_summary={"items": ["a"], "inner": {"v": 1}}).change_summary == {
-        "items": ["a"],
-        "inner": {"v": 1},
+    assert event.to_public()["change_summary"] == {"items": ["a"], "inner": {"v": 1}}
+
+
+def test_change_summary_read_returns_independent_mutable_copy() -> None:
+    """事件属性读取返回独立可变副本；对副本修改（含嵌套）不影响内部值。"""
+    event = _event(change_summary={"items": ["a"], "inner": {"v": 1}})
+    first = event.change_summary
+    first["items"].append("hacked")  # type: ignore[index]
+    first["inner"]["v"] = 99  # type: ignore[index]
+    first["extra"] = True  # type: ignore[index]
+    # 再次读取/公开输出仍是原始内容（读取副本是隔离的）
+    assert event.change_summary == {"items": ["a"], "inner": {"v": 1}}
+    assert event.to_public()["change_summary"] == {"items": ["a"], "inner": {"v": 1}}
+
+
+def test_change_summary_copies_do_not_share_nested_mutation() -> None:
+    event = _event(change_summary={"nested": {"list": [1, 2]}})
+    nested_list = event.change_summary["nested"]["list"]  # type: ignore[index]
+    nested_list.append(3)
+    assert event.change_summary == {"nested": {"list": [1, 2]}}
+    assert event.to_public()["change_summary"] == {"nested": {"list": [1, 2]}}
+    assert event == _event(change_summary={"nested": {"list": [1, 2]}})
+
+
+# ------------------------------------------------------------ 敏感键递归拒绝
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        {"token": "t"},
+        {"access_token": "t"},
+        {"ACCESS-TOKEN": "t"},
+        {"refreshToken": "t"},
+        {"authorization": "Bearer x"},
+        {"Authorization": "Bearer x"},
+        {"authentication": "x"},
+        {"cookie": "x"},
+        {"set_cookie": "x"},
+        {"Set-Cookie": "x"},
+        {"secret": "x"},
+        {"client_secret": "x"},
+        {"api_key": "x"},
+        {"API-KEY": "x"},
+        {"password": "x"},
+        {"credential": "x"},
+        {"nested": {"user": {"password": "p"}}},
+        {"items": [{"access-token": "t"}]},
+    ],
+)
+def test_change_summary_rejects_sensitive_keys_at_any_depth(summary: dict[str, object]) -> None:
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        _event(change_summary=summary)
+    error = exc_info.value
+    assert error.details == {"field": "change_summary", "reason": "sensitive_key"}
+    # 错误不得回显被拒的键名或键值
+    import json
+
+    blob = f"{error} | {error!r} | {json.dumps(error.to_public())}"
+    for token in ("token", "password", "secret", "Bearer", "access"):
+        assert token not in blob
+
+
+def test_change_summary_allows_benign_keys_similar_to_sensitive_ones() -> None:
+    summary = {
+        "tokens": ["a"],
+        "secret_notes": "内部备注",
+        "notes": {"key": "v"},
+        "credential_ref": "cred-1",
     }
-    assert event.change_summary == {"items": ["a", "hacked"], "inner": {"v": 1}}
+    assert _event(change_summary=summary).change_summary == summary
+
+
+# ------------------------------------------------------------ repr 安全
+
+
+def test_repr_omits_dynamic_content() -> None:
+    event = _event(
+        reason="price correction 42",
+        request_id="req-1",
+        change_summary={"price": 100, "list": [1, 2]},
+    )
+    text = repr(event)
+    assert text.startswith("AuditEvent(")
+    assert "evt-0001" in text
+    for forbidden in (
+        "alice",
+        "var-0001",
+        "req-1",
+        "price correction 42",
+        "price",
+        "change_summary",
+        "reason",
+        "actor",
+        "object_id",
+    ):
+        assert forbidden not in text
+
+
+# ------------------------------------------------------------ from_context 门禁
+
+
+def test_from_context_rejects_non_execution_context() -> None:
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        AuditEvent.from_context(  # type: ignore[arg-type]
+            "alice",
+            event_id="evt-1",
+            action="product.apply",
+            object_type="variant",
+            object_id="var-1",
+            result=AuditResult.SUCCESS,
+        )
+    assert exc_info.value.details == {"field": "context", "reason": "invalid_type"}
 
 
 # ------------------------------------------------------------ to_public

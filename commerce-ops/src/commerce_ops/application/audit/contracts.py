@@ -15,11 +15,22 @@
   ``change_summary``、``result``、``reason`` 与 ``occurred_at``。
 - ``change_summary`` 只接受严格 JSON 安全结构（dict/list/str/int/bool/None/
   有限 float；dict 键必须为 str；任意嵌套不得含 bytes/datetime/set/自定义
-  对象/非有限数值/元组），构造时**深拷贝**。审计数据不得保存异常 repr、
-  路径、SQL、token、cookie、认证头或 secret（V2 18.3/18.4）。
+  对象/非有限数值/元组）。构造时先深拷贝隔离调用方，再做递归校验并
+  **递归冻结**（dict -> 只读映射视图、list -> tuple）存储：内部深度不可变，
+  外部无法取得内部引用。``change_summary`` 属性与 ``to_public`` 每次返回
+  **独立可变 JSON 副本**（thaw），对副本的任何修改都不影响事件内部值。
+- 递归拒绝敏感键名：任何层级的 dict 键经归一化（小写、去除非字母数字，等价
+  忽略大小写/连字符/下划线）命中黑名单即拒绝，黑名单至少含 token /
+  access_token / refresh_token / authorization / authentication / cookie /
+  set_cookie / secret / client_secret / api_key / password / credential。
+  错误稳定且**不回显被拒的键或值**。审计数据不得保存异常 repr、路径、SQL、
+  token、cookie、认证头或 secret（V2 18.3/18.4）。
+- ``repr`` 只输出稳定标识（``event_id``），**不输出** actor / object_id /
+  request_id / reason / change_summary 等动态内容。
 - ``AuditResult`` 固定 ``success`` / ``failure`` / ``denied``。
-- 身份类 token 一律清洗：strip、拒绝空/控制字符/内部空白；``source`` 为
-  worker 时必须有 ``triggered_by``（与 ExecutionContext 规则一致）。
+- 身份类 token 一律清洗：strip、拒绝空/控制字符/内部空白。``source`` 为
+  worker 时：``actor`` 必须符合 ``system:<job_type>`` 形态（``<job_type>``
+  非空且不含冒号/空白/控制字符）且必须携带 ``triggered_by``。
 - ``reason`` 可选但显式给出时不得为空；``occurred_at`` 缺省为 ``utc_now()``，
   只接受 timezone-aware datetime。
 - ``AuditEventRepository`` 排序契约：``list`` 返回最新在前
@@ -36,6 +47,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 
 from commerce_ops.application.contracts import ExecutionContext, Source
@@ -47,6 +59,29 @@ _MACHINE_TOKEN_RE = re.compile(r"^[a-z][a-z0-9]*(?:\.[a-z0-9_-]+)*$")
 # 控制字符（含 \x7f DEL）；不包含普通空白（\s 单独处理，允许 reason 内部空格）。
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _WHITESPACE_RE = re.compile(r"\s")
+
+# 敏感键黑名单（归一化形态：小写 + 去除非字母数字，等价忽略大小写/连字符/下划线）。
+_SENSITIVE_KEY_NORMALIZED = frozenset(
+    {
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "authorization",
+        "authentication",
+        "cookie",
+        "setcookie",
+        "secret",
+        "clientsecret",
+        "apikey",
+        "password",
+        "credential",
+    }
+)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", key.lower())
+    return normalized in _SENSITIVE_KEY_NORMALIZED
 
 
 def _require_machine_token(value: object, *, field: str) -> str:
@@ -191,7 +226,7 @@ def _normalize_occurred_at(value: object) -> datetime:
 
 
 def _validate_json_safe(value: object) -> None:
-    """递归校验严格 JSON 安全结构；失败抛 InvalidArgumentError（not_json_safe）。"""
+    """递归校验严格 JSON 安全结构；失败抛 InvalidArgumentError（不回显键/值）。"""
     if value is None or isinstance(value, (str, bool)):
         return
     if isinstance(value, int):
@@ -210,6 +245,12 @@ def _validate_json_safe(value: object) -> None:
                     "invalid change_summary",
                     details={"field": "change_summary", "reason": "not_json_safe"},
                 )
+            if _is_sensitive_key(key):
+                # 错误不回显键名/键值（V2 18.3/18.4）
+                raise InvalidArgumentError(
+                    "invalid change_summary",
+                    details={"field": "change_summary", "reason": "sensitive_key"},
+                )
             _validate_json_safe(item)
         return
     if isinstance(value, list):
@@ -222,6 +263,24 @@ def _validate_json_safe(value: object) -> None:
     )
 
 
+def _freeze_json(value: object) -> object:
+    """把 JSON 结构递归冻结为不可变形态（dict -> 只读映射，list -> tuple）。"""
+    if isinstance(value, dict):
+        return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_json(item) for item in value)
+    return value
+
+
+def _thaw_json(value: object) -> object:
+    """把冻结形态还原为独立可变 JSON 结构（每次调用产生全新容器）。"""
+    if isinstance(value, MappingProxyType):
+        return {key: _thaw_json(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_json(item) for item in value]
+    return copy.deepcopy(value)
+
+
 class AuditResult(StrEnum):
     """审计结果固定 token：success / failure / denied。"""
 
@@ -230,12 +289,13 @@ class AuditResult(StrEnum):
     DENIED = "denied"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False, repr=False)
 class AuditEvent:
     """追加式审计事件（frozen+slots 不可变 DTO）。
 
-    身份字段由 ExecutionContext 派生；``change_summary`` 构造时深拷贝。
-    详见模块 docstring。
+    身份字段由 ExecutionContext 派生；``change_summary`` 构造时深拷贝、递归
+    校验（含敏感键拒绝）并递归冻结存储。``change_summary`` 属性与 ``to_public``
+    返回独立可变 JSON 副本。详见模块 docstring。
     """
 
     event_id: str
@@ -245,50 +305,85 @@ class AuditEvent:
     object_type: str
     object_id: str
     result: AuditResult
-    request_id: str | None = None
-    triggered_by: str | None = None
-    change_summary: object = None
-    reason: str | None = None
-    occurred_at: datetime | None = None
+    request_id: str | None
+    triggered_by: str | None
+    reason: str | None
+    occurred_at: datetime
+    _change_summary: object
 
-    def __post_init__(self) -> None:
-        event_id = _require_clean_token(self.event_id, field="event_id")
-        actor = _require_clean_token(self.actor, field="actor")
-        source = _normalize_source(self.source)
-        action = _require_machine_token(self.action, field="action")
-        object_type = _require_machine_token(self.object_type, field="object_type")
-        object_id = _require_clean_token(self.object_id, field="object_id")
-        result = _normalize_result(self.result)
-        request_id = _clean_optional_token(self.request_id, field="request_id")
-        triggered_by = _clean_optional_token(self.triggered_by, field="triggered_by")
-        if source is Source.WORKER and triggered_by is None:
-            raise InvalidArgumentError(
-                "worker audit events must record triggered_by",
-                details={"field": "triggered_by", "reason": "missing"},
-            )
-        reason = _clean_reason(self.reason)
-        occurred_at = _normalize_occurred_at(self.occurred_at)
-        summary = self.change_summary
-        if summary is not None:
-            _validate_json_safe(summary)
-            summary = copy.deepcopy(summary)
-        object.__setattr__(self, "event_id", event_id)
-        object.__setattr__(self, "actor", actor)
-        object.__setattr__(self, "source", source)
-        object.__setattr__(self, "action", action)
-        object.__setattr__(self, "object_type", object_type)
-        object.__setattr__(self, "object_id", object_id)
-        object.__setattr__(self, "result", result)
-        object.__setattr__(self, "request_id", request_id)
-        object.__setattr__(self, "triggered_by", triggered_by)
-        object.__setattr__(self, "change_summary", summary)
-        object.__setattr__(self, "reason", reason)
-        object.__setattr__(self, "occurred_at", occurred_at)
+    def __init__(
+        self,
+        event_id: str,
+        actor: str,
+        source: object,
+        action: str,
+        object_type: str,
+        object_id: str,
+        result: object,
+        request_id: str | None = None,
+        triggered_by: str | None = None,
+        change_summary: object = None,
+        reason: str | None = None,
+        occurred_at: datetime | None = None,
+    ) -> None:
+        cleaned_event_id = _require_clean_token(event_id, field="event_id")
+        cleaned_actor = _require_clean_token(actor, field="actor")
+        normalized_source = _normalize_source(source)
+        cleaned_action = _require_machine_token(action, field="action")
+        cleaned_object_type = _require_machine_token(object_type, field="object_type")
+        cleaned_object_id = _require_clean_token(object_id, field="object_id")
+        normalized_result = _normalize_result(result)
+        cleaned_request_id = _clean_optional_token(request_id, field="request_id")
+        cleaned_triggered_by = _clean_optional_token(triggered_by, field="triggered_by")
+        if normalized_source is Source.WORKER:
+            # worker 事件：actor 必须符合 system:<job_type>（job 非空且不含冒号/
+            # 空白/控制字符——空白与控制字符已被 token 清洗拒绝）。
+            job_type = cleaned_actor[len("system:"):] if cleaned_actor.startswith("system:") else ""
+            if not job_type or ":" in job_type:
+                raise InvalidArgumentError(
+                    "worker audit events must use a system:<job_type> actor",
+                    details={"field": "actor", "reason": "invalid_worker_actor"},
+                )
+            if cleaned_triggered_by is None:
+                raise InvalidArgumentError(
+                    "worker audit events must record triggered_by",
+                    details={"field": "triggered_by", "reason": "missing"},
+                )
+        cleaned_reason = _clean_reason(reason)
+        normalized_occurred_at = _normalize_occurred_at(occurred_at)
+        if change_summary is not None:
+            isolated = copy.deepcopy(change_summary)
+            _validate_json_safe(isolated)
+            frozen_summary = _freeze_json(isolated)
+        else:
+            frozen_summary = None
+        object.__setattr__(self, "event_id", cleaned_event_id)
+        object.__setattr__(self, "actor", cleaned_actor)
+        object.__setattr__(self, "source", normalized_source)
+        object.__setattr__(self, "action", cleaned_action)
+        object.__setattr__(self, "object_type", cleaned_object_type)
+        object.__setattr__(self, "object_id", cleaned_object_id)
+        object.__setattr__(self, "result", normalized_result)
+        object.__setattr__(self, "request_id", cleaned_request_id)
+        object.__setattr__(self, "triggered_by", cleaned_triggered_by)
+        object.__setattr__(self, "reason", cleaned_reason)
+        object.__setattr__(self, "occurred_at", normalized_occurred_at)
+        object.__setattr__(self, "_change_summary", frozen_summary)
+
+    @property
+    def change_summary(self) -> object:
+        """返回独立可变 JSON 副本；对副本的任何修改不影响事件内部值。"""
+        return _thaw_json(self._change_summary)
+
+    def __repr__(self) -> str:
+        # repr 只输出稳定标识，不输出 actor/object_id/reason/change_summary 等
+        # 动态内容（防日志/PII 泄漏）。
+        return f"{type(self).__name__}(event_id={self.event_id!r})"
 
     @classmethod
     def from_context(
         cls,
-        context: ExecutionContext,
+        context: object,
         *,
         event_id: str,
         action: str,
@@ -300,6 +395,11 @@ class AuditEvent:
         occurred_at: datetime | None = None,
     ) -> AuditEvent:
         """由 ExecutionContext 派生身份字段构造审计事件（V2 2.2/18.4）。"""
+        if not isinstance(context, ExecutionContext):
+            raise InvalidArgumentError(
+                "from_context requires an ExecutionContext",
+                details={"field": "context", "reason": "invalid_type"},
+            )
         return cls(
             event_id=event_id,
             actor=context.actor,
@@ -316,7 +416,7 @@ class AuditEvent:
         )
 
     def to_public(self) -> dict[str, object]:
-        """确定性 JSON 安全公开结构（深拷贝，不含内部引用）。"""
+        """确定性 JSON 安全公开结构（每次返回独立可变副本）。"""
         return {
             "event_id": self.event_id,
             "actor": self.actor,
@@ -327,7 +427,7 @@ class AuditEvent:
             "result": self.result.value,
             "request_id": self.request_id,
             "triggered_by": self.triggered_by,
-            "change_summary": copy.deepcopy(self.change_summary),
+            "change_summary": self.change_summary,
             "reason": self.reason,
             "occurred_at": to_iso8601(self.occurred_at),
         }

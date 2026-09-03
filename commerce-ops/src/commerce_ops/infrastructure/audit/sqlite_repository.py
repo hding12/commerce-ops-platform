@@ -77,10 +77,30 @@ def _storage_error() -> ConfigurationError:
     )
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """JSON 解码 object_pairs_hook：重复键直接失败，不做 last-key-wins。"""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key in stored audit change_summary")
+        result[key] = value
+    return result
+
+
+def _reject_json_nonfinite(value: str) -> None:
+    """JSON 解码 parse_constant：拒绝 Infinity/-Infinity/NaN 字面量。"""
+    raise ValueError("non-finite constant in stored audit change_summary")
+
+
 class SQLiteAuditEventRepository:
     """``AuditEventRepository`` 的 SQLite 实现（追加式日志）。"""
 
     def __init__(self, database: SQLiteDatabase) -> None:
+        if not isinstance(database, SQLiteDatabase):
+            raise InvalidArgumentError(
+                "audit repository requires a SQLiteDatabase",
+                details={"field": "database", "reason": "invalid_type"},
+            )
         self._database = database
 
     # ------------------------------------------------------------ append
@@ -182,7 +202,16 @@ class SQLiteAuditEventRepository:
                     raise ValueError("non-canonical stored token")
             occurred_at = decode_datetime(str(row["occurred_at"]))
             raw_summary = row["change_summary"]
-            change_summary = json.loads(raw_summary) if raw_summary is not None else None
+            if raw_summary is not None:
+                # 严格解码：重复键拒绝（不 last-key-wins）；非有限常量（Infinity/
+                # -Infinity/NaN）拒绝；解码产物再经 DTO 校验（含非有限 1e999 形态）。
+                change_summary = json.loads(
+                    raw_summary,
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                    parse_constant=_reject_json_nonfinite,
+                )
+            else:
+                change_summary = None
             return AuditEvent(
                 event_id=row["event_id"],
                 actor=row["actor"],

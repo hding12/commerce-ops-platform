@@ -14,7 +14,7 @@
 - ``SystemRuntimeState.default()`` 表示「从未显式写入」：maintenance_read_only
   且无更新元数据。存储层在状态缺失（无行）时返回该默认状态。
 - 更新元数据（``updated_at`` / ``updated_by``）必须全有或全无；
-  ``write_enabled`` 必须携带元数据与原因语义（谁在何时开启，原因可空）。
+  ``write_enabled`` 必须携带更新元数据**及非空 reason**（谁在何时为何开启写入）。
 - 本任务只提供存储 Port；Admin 授权、Capability 校验、迁移报告哈希等
   precondition 门禁由 S1-05B ``application.system.write_gate`` 实现。
 - 本模块无任何存储实现；实现位于 ``infrastructure.system``（S1-05A）。
@@ -148,6 +148,11 @@ class SystemRuntimeState:
             raise InvalidArgumentError(
                 "write_enabled requires update metadata",
                 details={"field": "updated_at", "reason": "missing"},
+            )
+        if mode is SystemRuntimeMode.WRITE_ENABLED and reason is None:
+            raise InvalidArgumentError(
+                "write_enabled requires a non-empty reason",
+                details={"field": "reason", "reason": "missing"},
             )
         object.__setattr__(self, "mode", mode)
         object.__setattr__(self, "updated_at", updated_at)

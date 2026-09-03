@@ -187,9 +187,14 @@ CREATE TABLE system_state (
                CHECK (updated_by IS NULL OR updated_by <> ''),
     reason     TEXT
                CHECK (reason IS NULL OR reason <> ''),
-    -- 更新元数据必须成对出现；write_enabled 必须记录谁在何时开启。
+    -- 更新元数据必须成对出现；write_enabled 必须记录谁在何时、为何开启。
     CHECK ((updated_at IS NULL) = (updated_by IS NULL)),
-    CHECK (mode <> 'write_enabled' OR (updated_at IS NOT NULL AND updated_by IS NOT NULL))
+    CHECK (
+        mode <> 'write_enabled'
+        OR (updated_at IS NOT NULL
+            AND updated_by IS NOT NULL
+            AND reason IS NOT NULL AND reason <> '')
+    )
 )
 """
 
