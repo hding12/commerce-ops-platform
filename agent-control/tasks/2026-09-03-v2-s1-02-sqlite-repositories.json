@@ -1,0 +1,63 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-02-sqlite-repositories",
+  "project_dir": "commerce-ops",
+  "objective": "实现 S1-01 已冻结的 SQLite 基础设施：版本化 schema、事务助手、Mutation Journal 与 Revision Metadata Repository、完整性检查；不提前实现 Files、Mutation 编排、Audit 业务合同或其他领域表。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite",
+    "commerce-ops/tests/test_sqlite_database.py",
+    "commerce-ops/tests/test_sqlite_mutation_repository.py",
+    "commerce-ops/tests/test_sqlite_revision_repository.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env",
+    "commerce-ops/src/commerce_ops/application",
+    "commerce-ops/src/commerce_ops/config.py",
+    "commerce-ops/src/commerce_ops/infrastructure/files",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "ripley-ops",
+    "walmart-ops",
+    "falabella-ops",
+    "mercado-oauth-callback"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "tests/test_sqlite_database.py",
+      "tests/test_sqlite_mutation_repository.py",
+      "tests/test_sqlite_revision_repository.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；只使用 Python 标准库 sqlite3，不改合同、配置、Files 或既有项目",
+    "提供显式 SQLite database/connection factory 与事务助手；每个连接启用 foreign_keys、busy_timeout，并由事务上下文保证异常 rollback、成功 commit；禁止吞异常和隐式跨线程共享连接",
+    "首个幂等 migration 创建 schema_migrations、mutation_journal、product_revisions；migration 有稳定版本、名称、checksum 与 applied_at，重复执行不重复写，未知更高版本或 checksum 漂移 fail-closed",
+    "mutation_journal 完整映射 MutationJournalRecord；mutation_id 主键，非空 idempotency_key 使用唯一约束；状态只允许 pending/completed/needs_review；时间线和跨字段约束由 DTO 与数据库共同防御",
+    "product_revisions 完整映射 RevisionMetadata（含 restored_from_revision_id）；revision_id 主键，(product_key, revision_number) 唯一，parent/restored_from 为可空外键，sha256 长度/格式和正 revision_number 有约束",
+    "SQLiteMutationJournalRepository 与 SQLiteRevisionMetadataRepository 实现既有 Protocol；写入冲突映射为稳定 ConflictError/IdempotencyConflictError，缺失与非法状态迁移映射为既有 NotFoundError/InvalidStateError，不泄漏 SQL、数据库路径或输入 repr",
+    "mark_completed/mark_needs_review 使用带 status=pending 条件的原子 UPDATE；并发或重复终态迁移不能静默成功；同一幂等键并发只能保留一条记录",
+    "list_pending 按 created_at、mutation_id 稳定升序；list_for_product 按 revision_number 降序并校验 limit 为正整数；latest 语义与 Protocol 一致",
+    "提供 integrity_check 与 foreign_key_check 的结构化只读结果；不自动修复、不创建备份、不执行 VACUUM，不虚构尚未冻结的 Audit 表",
+    "数据库路径由调用方显式传入且测试只使用 tmp_path；本任务不读取环境变量、不创建正式数据根、不读取 state/secrets/媒体",
+    "测试覆盖 migration 幂等/checksum 漂移/更高版本拒绝、rollback、唯一约束、外键、Repository roundtrip、排序、limit、并发幂等冲突、原子状态迁移、完整性检查和安全错误",
+    "定向测试与 commerce-ops 全量测试全绿，compileall 通过；不得生成或修改 allowlist 外源码"
+  ]
+}

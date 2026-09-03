@@ -1,0 +1,57 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-01b-files-contracts",
+  "project_dir": "commerce-ops",
+  "objective": "补齐 S1-01 遗漏的文件侧 Application Port：冻结不可变 RevisionSnapshot、StagedRevisionArtifact，以及 RevisionSnapshotRepository、MediaBlobRepository Protocol，使 S1-03 与后续 Mutation 层依赖抽象合同而不是具体文件实现。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/contracts/__init__.py",
+    "commerce-ops/src/commerce_ops/application/contracts/files.py",
+    "commerce-ops/tests/test_file_contracts.py",
+    "commerce-ops/tests/test_public_surface.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env",
+    "commerce-ops/src/commerce_ops/config.py",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "ripley-ops",
+    "walmart-ops",
+    "falabella-ops",
+    "mercado-oauth-callback"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "tests/test_file_contracts.py",
+      "tests/test_public_surface.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；不实现文件 IO、路径解析、SQLite、锁、journal 执行器或入口",
+    "RevisionSnapshot 为不可变 DTO，至少携带 product_key、revision_id、product_json、media_manifest_json；两个文档使用不可变 bytes，构造时校验为 UTF-8 JSON object，并提供由内容计算的小写 SHA-256，不接受调用方提供或覆盖哈希",
+    "StagedRevisionArtifact 为不可变恢复引用，至少携带 payload_ref、product_key、revision_id、product_sha256、media_manifest_sha256；所有 token 与 sha256 使用既有安全校验规则",
+    "RevisionSnapshotRepository 仅为 runtime_checkable Protocol，冻结 stage、get_staged、promote、discard_staged、get 方法；stage 只创建非权威临时产物，promote 必须由实现保证原子、幂等同内容、冲突拒绝，get 不存在返回 None",
+    "MediaBlobRepository 仅为 runtime_checkable Protocol，冻结 put、get、contains 方法；Blob 以 SHA-256 内容寻址，put 接受 bytes 并返回计算出的哈希，同内容幂等，本阶段不提供 delete",
+    "Protocol docstring 明确 payload_ref 是不透明相对引用而非绝对路径，应用层不得解析路径；S1-04 可把它写入 MutationJournalRecord.payload_ref 用于崩溃恢复",
+    "新 DTO/Protocol 从 commerce_ops.application.contracts 公共面显式导出；合同层仍只依赖标准库",
+    "测试覆盖 DTO 不可变性、JSON object/UTF-8/空文档拒绝、确定性哈希、Protocol 结构性检查、方法面冻结、无文件系统副作用和公共面",
+    "测试不得读取或创建正式数据根、state、secrets、媒体；仅使用内存值和 tmp_path（若确有必要）",
+    "定向测试与 commerce-ops 全量测试全绿，compileall 通过；不得生成或修改 allowlist 外源码"
+  ]
+}
