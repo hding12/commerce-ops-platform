@@ -19,8 +19,8 @@
   ``infrastructure/paths.py`` + ``infrastructure/files/``（见 §2）；S1-04A/B 已落地
   Mutation 合同、确定性恢复决策与全局跨进程写锁；S1-04C/D 已落地正常提交执行器、
   恢复 UoW 与 pending journal 启动恢复；S1-05A/B 已落地追加式审计、持久 runtime
-  mode 存储与维护只读门禁。当前只剩 S1-04E 故障矩阵与 S1-05C Stage 1 Barrier，
-  Web/CLI/Worker/渠道调用尚未接入。
+  mode 存储与维护只读门禁；S1-04E 已用真实 SQLite/Files/全局锁验证故障恢复与双进程
+  并发。当前只剩 S1-05C Stage 1 Barrier，Web/CLI/Worker/渠道调用尚未接入。
 
 ## 2. 目录形态与阶段状态
 
@@ -78,7 +78,8 @@ S1-03 文件布局与安全边界（真实 data_root 下；``DataPaths`` 只从�
 
 - S1-04A/B/C/D 已落地：`src/commerce_ops/application/mutation/` 与
   `src/commerce_ops/infrastructure/locking/` 已接入 intent/journal、Revision、Audit、
-  正常提交与启动恢复；S1-04E 只补真实基础设施故障矩阵，不改变冻结合同。
+  正常提交与启动恢复；S1-04E 已补真实基础设施故障矩阵与双进程并发矩阵，未改变冻结
+  合同。
 - S1-05A/B 已落地：`.../infrastructure/audit/`、`.../infrastructure/system/`、
   migration 2 与 `.../application/system/write_gate.py` 的 MAINTENANCE_READ_ONLY
   持久门禁；S1-05C 负责 Stage 1 集成屏障。
