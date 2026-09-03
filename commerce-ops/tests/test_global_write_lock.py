@@ -1,10 +1,12 @@
 """全局跨进程写锁测试（S1-04B；V2 6.2 全局写锁）。
 
 覆盖：单进程互斥与对象复用、异常释放（业务回调抛错 / 获取失败 / 上下文退出 /
-进程被杀均不遗留锁）、同实例重入 fail-closed、锁文件权限收紧、符号链接 / 目录
-占位 / 获取期间不安全替换拒绝、父目录形态拒绝、等待时间有限非负、真实子进程竞争
-（第二进程持锁期间不能进入、释放后进入；等待超时；两进程串行无死锁无僵尸）、
-公开错误不泄漏路径与底层异常 repr。测试只用 tmp_path，不访问任何正式运行态。
+进程被杀均不遗留锁）、同实例重入 fail-closed、相对 lock_path 拒绝（不回显路径）、
+timeout 超大整数/inf/nan 归一为稳定 invalid_timeout、wait_seconds 有限非负不变量
+（时钟异常防御性归零）、锁文件权限收紧、符号链接 / 目录占位 / 获取期间不安全替换
+拒绝、父目录形态拒绝、等待时间有限非负、真实子进程竞争（第二进程持锁期间不能
+进入、释放后进入；等待超时；两进程串行无死锁无僵尸）、公开错误不泄漏路径与底层
+异常 repr。测试只用 tmp_path，不访问任何正式运行态。
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from commerce_ops.infrastructure.locking.global_write_lock import (
     REASON_LOCK_OPERATION_FAILED,
     REASON_LOCK_PARENT_MISSING,
     REASON_LOCK_PARENT_NOT_DIRECTORY,
+    REASON_LOCK_PATH_NOT_ABSOLUTE,
     REASON_NOT_HELD,
     REASON_REENTRANT,
     REASON_SYMLINK_LOCK_FILE,
@@ -169,6 +172,64 @@ def test_construction_has_no_side_effects_and_validates_arguments(tmp_path) -> N
     assert not lock_path.exists()
 
 
+def test_relative_lock_path_rejected_without_echoing_value(tmp_path) -> None:
+    """相对 lock_path 会随 cwd 落到不同文件、破坏全局互斥，构造必须拒绝。"""
+    relatives = [
+        pathlib.Path("global.lock"),
+        pathlib.Path("sub") / "global.lock",
+        pathlib.Path(".") / "relative.lock",
+    ]
+    for relative in relatives:
+        with pytest.raises(InvalidArgumentError) as exc_info:
+            GlobalWriteLock(relative)
+        error = exc_info.value
+        assert error.code == ErrorCode.INVALID_ARGUMENT
+        assert error.details == {"reason": REASON_LOCK_PATH_NOT_ABSOLUTE}
+        shown = str(relative)
+        # 公开输出不回显路径值（含 "global.lock" / "relative.lock" 字样）
+        assert shown not in str(error)
+        assert shown not in repr(error)
+        assert shown not in error.to_public()["message"]
+        for word in ("global.lock", "relative.lock"):
+            assert word not in error.to_public()["message"]
+    # 拒绝发生在任何文件系统访问之前（cwd 不产生锁文件等副作用）
+    assert not pathlib.Path("global.lock").exists()
+    # 绝对路径构造不受影响
+    assert GlobalWriteLock(tmp_path / "ok.lock").wait_seconds == 0.0
+
+
+def test_timeout_rejects_overflowing_and_non_finite_values(tmp_path) -> None:
+    """超大整数 / inf / nan / 非正值必须归一为稳定 invalid_timeout。"""
+    lock_path = tmp_path / "global.lock"
+    huge = 10**10000
+    bad_values: list[object] = [
+        huge,
+        -huge,
+        10**400,  # 超出 float 最大可表示范围
+        -10**400,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        0,
+        0.0,
+        -0.5,
+        True,
+        "5",
+    ]
+    for bad in bad_values:
+        with pytest.raises(InvalidArgumentError) as exc_info:
+            GlobalWriteLock(lock_path, timeout=bad)  # type: ignore[arg-type]
+        error = exc_info.value
+        assert error.code == ErrorCode.INVALID_ARGUMENT
+        assert error.details == {"field": "timeout", "reason": "invalid_timeout"}
+    # 巨大但可表示的正值合法，且内部归一为有限 float（绝不抛 OverflowError）
+    assert GlobalWriteLock(lock_path, timeout=10**100).wait_seconds == 0.0
+    assert GlobalWriteLock(lock_path, timeout=sys.maxsize).wait_seconds == 0.0
+    assert GlobalWriteLock(lock_path, timeout=1.5).wait_seconds == 0.0
+    # 非法超时构造不产生文件副作用
+    assert not lock_path.exists()
+
+
 def test_uncontended_acquire_release_and_object_reuse(tmp_path) -> None:
     lock_path = tmp_path / "global.lock"
     lock = GlobalWriteLock(lock_path)
@@ -200,6 +261,46 @@ def test_enter_returns_self_with_finite_non_negative_wait_seconds(tmp_path) -> N
     # 退出后仍可读，且为上次获取的值（有限非负）
     assert lock.wait_seconds == first
     assert 0.0 <= lock.wait_seconds < 1.0
+
+
+def test_wait_seconds_clamped_when_monotonic_regresses(tmp_path, monkeypatch) -> None:
+    """时钟负增量（结束早于开始）不得产生负 wait_seconds：防御性归零。"""
+    lock_path = tmp_path / "global.lock"
+    calls = {"n": 0}
+
+    def fake_monotonic() -> float:
+        calls["n"] += 1
+        return 100.0 if calls["n"] == 1 else 99.0  # 结束时刻早于开始时刻
+
+    monkeypatch.setattr(
+        "commerce_ops.infrastructure.locking.global_write_lock.time.monotonic",
+        fake_monotonic,
+    )
+    lock = GlobalWriteLock(lock_path)
+    with lock:
+        assert lock.wait_seconds == 0.0  # 不变量：非负
+        assert math.isfinite(lock.wait_seconds)  # 不变量：有限
+
+
+def test_wait_seconds_clamped_when_monotonic_returns_nan(tmp_path, monkeypatch) -> None:
+    """monotonic 返回 nan 不得让 wait_seconds 成为 nan：防御性归零。"""
+    lock_path = tmp_path / "global.lock"
+    calls = {"n": 0}
+
+    def fake_monotonic() -> float:
+        calls["n"] += 1
+        return 100.0 if calls["n"] == 1 else float("nan")
+
+    monkeypatch.setattr(
+        "commerce_ops.infrastructure.locking.global_write_lock.time.monotonic",
+        fake_monotonic,
+    )
+    with GlobalWriteLock(lock_path) as lock:
+        assert lock.wait_seconds == 0.0
+        assert math.isfinite(lock.wait_seconds)
+    # 真实时钟恢复后成功路径仍满足有限非负不变量
+    with GlobalWriteLock(lock_path) as lock:
+        assert math.isfinite(lock.wait_seconds) and lock.wait_seconds >= 0.0
 
 
 def test_reentrant_same_instance_fails_closed(tmp_path) -> None:
