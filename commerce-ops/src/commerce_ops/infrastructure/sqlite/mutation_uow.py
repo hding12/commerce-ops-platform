@@ -1,14 +1,21 @@
-"""SQLite Mutation Unit-of-Work 实现（S1-04C2C）。
+"""SQLite Mutation Unit-of-Work 实现（S1-04C2C + S1-04D0B）。
 
 单一 SQLite 类 ``SQLiteMutationUnitOfWork`` 同时满足 S1-04C2A 冻结的两个
-runtime_checkable Port：
+runtime_checkable Port，并新增 S1-04D0A 冻结的启动恢复专用 Port：
 
 - ``MutationIntentRepository``（``application/mutation/storage.py``）：只读
   ``get(mutation_id)`` —— immutable ``MutationIntent`` 不允许脱离 UoW 单独创建/
   更新/删除（migration 3 的 immutable trigger + 本类不公开写方法双重保证）。
 - ``MutationUnitOfWork``：``create_pending(intent, journal, artifact)`` 与
-  ``finalize_success(metadata, audit_event, completed_at)`` —— 两个写边界各自
-  定义在**同一个 ``SQLiteDatabase.transaction``** 内，任一步失败整体回滚。
+  ``finalize_success(metadata, audit_event, completed_at)`` —— 正常提交的两个写边界
+  各自定义在**同一个 ``SQLiteDatabase.transaction``** 内，任一步失败整体回滚。
+- ``MutationRecoveryUnitOfWork``（``application/mutation/recovery_storage.py``）：
+  ``resume_success(metadata, audit_event, completed_at)`` —— 启动恢复专用写边界，
+  同样在**一个事务**内把「metadata / audit 可能已部分落库」的 pending mutation
+  幂等补齐到 durable 终态（缺失则 INSERT、已存在则严格解码并逐字段核对确定性预期，
+  既有匹配记录不重复 INSERT、不被改写/覆盖；audit 已存在但 metadata 缺失属非法
+  证据顺序，fail-closed）。恢复边界**不修改、不放宽**正常 ``finalize_success`` 的
+  严格 INSERT 语义。
 
 本类只消费 Files Port ``plan(snapshot)`` 的 ``StagedRevisionArtifact``（只核对并
 持久化，**不复制** payload 派生算法）；不读取时钟（``completed_at`` 由调用方显式
@@ -29,6 +36,11 @@ reason ``corrupt_stored_record`` / ``missing_intent``），公开错误不泄漏
   一致、audit 与 ``build_completion_audit_event(intent, journal)`` 完全一致，再
   INSERT Revision metadata → INSERT completion Audit → 原子 UPDATE journal
   pending→completed；任一步失败整体回滚（旧 pending / 无 metadata / 无 audit）。
+- ``resume_success``：同一事务内读 pending journal + intent，核对调用方
+  metadata/audit 与确定性预期逐字段一致，按现状补齐 metadata/audit（缺失则
+  INSERT；已存在则严格解码并逐字段核对，匹配则不重复插入、不 UPDATE/覆盖），
+  最后原子 pending→completed；metadata/audit 任一 INSERT 或 journal UPDATE 注入
+  失败整体回滚；audit 已存在而 metadata 缺失属非法证据顺序，拒绝且不补写。
 
 确定性 capabilities 编码：按 ``capability.value`` 升序、无多余空白的 JSON array
 （``json.dumps(..., separators=(",", ":"))``）；``get`` 对存储文本做严格解码 ——
@@ -107,6 +119,37 @@ _JOURNAL_COLUMNS = (
 )
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# product_revisions 行列（严格解码既有 Revision 证据用）。
+_METADATA_COLUMNS = (
+    "revision_id",
+    "product_key",
+    "revision_number",
+    "parent_revision_id",
+    "product_sha256",
+    "media_manifest_sha256",
+    "mutation_id",
+    "changed_by",
+    "change_reason",
+    "restored_from_revision_id",
+    "created_at",
+)
+
+# audit_events 行列（严格解码既有 Audit 证据用）。
+_AUDIT_ROW_COLUMNS = (
+    "event_id",
+    "actor",
+    "source",
+    "request_id",
+    "triggered_by",
+    "action",
+    "object_type",
+    "object_id",
+    "change_summary",
+    "result",
+    "reason",
+    "occurred_at",
+)
 
 
 def _storage_error() -> CommerceOpsError:
@@ -277,12 +320,101 @@ def _parse_intent_row(row: sqlite3.Row) -> MutationIntent:
         raise _corrupt_record() from exc
 
 
+def _parse_metadata_row(row: sqlite3.Row) -> RevisionMetadata:
+    """把 product_revisions 行严格解码回 RevisionMetadata；损坏/篡改 fail-closed。
+
+    解码规则等价于既有 Revision Repository（规范时间文本、sha256/枚举/清洗形态由
+    DTO 构造再校验），并叠加本模块与 intent/journal 行同一严格度的规范文本前置
+    检查（首尾空白、sha256 小写 64 位形态、revision_number 整数非 bool），使外部
+    篡改值不会被 DTO 构造器静默归一化后误判为与确定性预期一致。
+    """
+    try:
+        for column in _METADATA_COLUMNS:
+            _require_canonical_text(row[column])
+        for sha_column in ("product_sha256", "media_manifest_sha256"):
+            if _SHA256_RE.fullmatch(str(row[sha_column])) is None:
+                raise ValueError("non-canonical stored sha256")
+        revision_number = row["revision_number"]
+        if isinstance(revision_number, bool) or not isinstance(revision_number, int):
+            raise ValueError("non-canonical stored revision_number")
+        return RevisionMetadata(
+            revision_id=str(row["revision_id"]),
+            product_key=str(row["product_key"]),
+            revision_number=revision_number,
+            parent_revision_id=row["parent_revision_id"],
+            product_sha256=str(row["product_sha256"]),
+            media_manifest_sha256=str(row["media_manifest_sha256"]),
+            mutation_id=str(row["mutation_id"]),
+            changed_by=str(row["changed_by"]),
+            change_reason=row["change_reason"],
+            restored_from_revision_id=row["restored_from_revision_id"],
+            created_at=decode_datetime(str(row["created_at"])),
+        )
+    except (TypeError, ValueError, InvalidArgumentError) as exc:
+        raise _corrupt_record() from exc
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """JSON object_pairs_hook：change_summary 解码时重复键直接失败（不 last-key-wins）。"""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key in stored audit change_summary")
+        result[key] = value
+    return result
+
+
+def _reject_json_nonfinite(value: str) -> None:
+    """JSON parse_constant：拒绝 Infinity/-Infinity/NaN 字面量。"""
+    raise ValueError("non-finite constant in stored audit change_summary")
+
+
+def _parse_audit_row(row: sqlite3.Row) -> AuditEvent:
+    """把 audit_events 行严格解码回 AuditEvent；损坏/篡改 fail-closed。
+
+    解码规则等价于既有 Audit Repository（``_decode``）：规范 token 文本（首尾空白
+    即损坏）、定宽 UTC 时间文本、change_summary 严格 JSON（重复键/非有限常量/非有限
+    溢出形态拒绝），再经 ``AuditEvent`` 构造器校验枚举与敏感键等全部语义。
+    """
+    try:
+        for column in _AUDIT_ROW_COLUMNS:
+            _require_canonical_text(row[column])
+        occurred_at = decode_datetime(str(row["occurred_at"]))
+        raw_summary = row["change_summary"]
+        if raw_summary is not None:
+            change_summary = json.loads(
+                raw_summary,
+                object_pairs_hook=_reject_duplicate_json_keys,
+                parse_constant=_reject_json_nonfinite,
+            )
+        else:
+            change_summary = None
+        return AuditEvent(
+            event_id=row["event_id"],
+            actor=row["actor"],
+            source=row["source"],
+            request_id=row["request_id"],
+            triggered_by=row["triggered_by"],
+            action=row["action"],
+            object_type=row["object_type"],
+            object_id=row["object_id"],
+            change_summary=change_summary,
+            result=row["result"],
+            reason=row["reason"],
+            occurred_at=occurred_at,
+        )
+    except (TypeError, ValueError, InvalidArgumentError) as exc:
+        raise _corrupt_record() from exc
+
+
 class SQLiteMutationUnitOfWork:
-    """``MutationIntentRepository`` + ``MutationUnitOfWork`` 的单一 SQLite 实现。
+    """``MutationIntentRepository`` + ``MutationUnitOfWork`` + ``MutationRecoveryUnitOfWork``
+    的单一 SQLite 实现。
 
     前置条件：数据库已通过 ``SQLiteDatabase.migrate()`` 初始化到版本 3（未迁移时
     所有公开方法 fail-closed 抛 configuration 错误，不泄漏底层 'no such table'
-    细节）。每个公开方法独占一个新连接，写操作经 ``SQLiteDatabase.transaction``。
+    细节）。每个公开方法独占一个新连接，写操作经 ``SQLiteDatabase.transaction``；
+    ``resume_success`` 只供启动恢复服务在确定性决策后调用，正常提交路径不得使用。
     """
 
     def __init__(self, database: SQLiteDatabase) -> None:
@@ -699,6 +831,172 @@ class SQLiteMutationUnitOfWork:
             "revision references another revision that does not exist",
             details={"reason": "invalid_revision_reference"},
         )
+
+    # ------------------------------------------------------------ resume_success
+
+    def resume_success(
+        self,
+        metadata: RevisionMetadata,
+        audit_event: AuditEvent,
+        completed_at: datetime,
+    ) -> MutationJournalRecord:
+        """原子恢复完成一次 pending mutation（同一事务），返回最终 completed journal。
+
+        S1-04D0A ``MutationRecoveryUnitOfWork.resume_success`` 的 SQLite 落地：只适用
+        于仍为 **pending** 且 immutable intent 完整匹配的 mutation。在**同一事务**内
+        读 pending journal + intent，核对调用方 ``metadata`` / ``audit_event`` 与由
+        intent + journal 派生的确定性预期逐字段一致，随后按现状补齐：metadata /
+        audit **缺失则 INSERT、已存在则严格解码并要求与预期逐字段精确一致**（既有
+        匹配记录不重复 INSERT、不 UPDATE/覆盖），最后原子 pending→completed。
+
+        非法证据顺序 fail-closed：audit 已存在但 metadata 缺失（审计早到，正常
+        promote → metadata → audit 顺序不可能产生）一律拒绝且**不补写 metadata、不
+        完成 journal**。既有 metadata/audit 与预期不一致（含错误 mutation 归属、同
+        mutation 名下错误修订身份）或解码损坏亦整体拒绝，不覆盖、不猜测、不静默跳过。
+
+        与正常 ``finalize_success`` 的严格 INSERT 语义分离（finalize 在
+        metadata/audit 已存在时仍按 INSERT-only 冲突）；本方法只供恢复服务在确定性
+        决策（``decide_recovery``）后调用。调用前提与冲突语义见
+        ``MutationRecoveryUnitOfWork.resume_success`` docstring；错误类型全部为既有
+        稳定错误，不回显输入值。
+        """
+        if not isinstance(metadata, RevisionMetadata):
+            raise InvalidArgumentError(
+                "metadata must be a validated RevisionMetadata",
+                details={"field": "metadata", "reason": "invalid_type"},
+            )
+        if not isinstance(audit_event, AuditEvent):
+            raise InvalidArgumentError(
+                "audit_event must be a validated AuditEvent",
+                details={"field": "audit_event", "reason": "invalid_type"},
+            )
+        if not isinstance(completed_at, datetime):
+            raise InvalidArgumentError(
+                "completed_at must be a timezone-aware datetime",
+                details={"field": "completed_at", "reason": "invalid_type"},
+            )
+        if completed_at.tzinfo is None or completed_at.utcoffset() is None:
+            raise InvalidArgumentError(
+                "completed_at must be timezone-aware",
+                details={"field": "completed_at", "reason": "naive_datetime"},
+            )
+        completed_at = ensure_aware_datetime(completed_at, field="completed_at")
+
+        conn = self._database.connect()
+        try:
+            _require_schema(
+                conn,
+                ("mutation_journal", "mutation_intents", "product_revisions", "audit_events"),
+            )
+            with self._database.transaction(conn):
+                journal_row = conn.execute(
+                    "SELECT * FROM mutation_journal WHERE mutation_id = ?",
+                    (metadata.mutation_id,),
+                ).fetchone()
+                if journal_row is None:
+                    raise NotFoundError(
+                        "mutation journal record not found",
+                        details={"reason": "missing_record"},
+                    )
+                pending = _parse_journal_row(journal_row)
+                if pending.status is not MutationStatus.PENDING:
+                    raise InvalidStateError(
+                        "only pending journal records can be resumed",
+                        details={"field": "status", "reason": "not_pending"},
+                    )
+                intent = self._read_intent_locked(conn, pending)
+                # 确定性预期核对：调用方输入必须与 intent/journal 派生预期逐字段一致，
+                # 一致后缺失项才允许插入（恢复不写入与意图冲突的内容）。
+                self._require_metadata_matches_pending(metadata, intent, pending)
+                self._require_completion_audit(audit_event, intent, pending)
+                completed = pending.mark_completed(completed_at=completed_at)
+
+                # 按现状处理 metadata：缺失 → INSERT；已存在 → 严格解码并要求与预期
+                # 逐字段精确一致（既有匹配记录不重复 INSERT、不被改写/覆盖）。
+                metadata_row = conn.execute(
+                    "SELECT * FROM product_revisions WHERE revision_id = ?",
+                    (metadata.revision_id,),
+                ).fetchone()
+                metadata_present = metadata_row is not None
+                if metadata_present:
+                    if _parse_metadata_row(metadata_row) != metadata:
+                        raise ConflictError(
+                            "existing revision metadata conflicts with the deterministic"
+                            " expectation",
+                            details={"reason": "metadata_conflict"},
+                        )
+                elif self._mutation_has_revision_evidence(conn, metadata.mutation_id):
+                    # 同 mutation 名下已存在修订身份不符的 metadata（确定性流程不可能
+                    # 产生的形态）：错误归属证据，不得补插第二条、不得完成。
+                    raise ConflictError(
+                        "existing revision metadata conflicts with the deterministic"
+                        " expectation",
+                        details={"reason": "metadata_conflict"},
+                    )
+
+                # 按现状处理 audit：缺失 → INSERT；已存在 → 严格解码并要求与确定性
+                # 完成事件逐字段精确一致。
+                audit_row = conn.execute(
+                    "SELECT * FROM audit_events WHERE event_id = ?",
+                    (audit_event.event_id,),
+                ).fetchone()
+                audit_present = audit_row is not None
+                if audit_present and _parse_audit_row(audit_row) != audit_event:
+                    raise ConflictError(
+                        "existing audit event conflicts with the deterministic completion"
+                        " event",
+                        details={"reason": "audit_conflict"},
+                    )
+
+                if audit_present and not metadata_present:
+                    # 审计早到（audit 无 metadata）：非法证据顺序，不补写 metadata、
+                    # 不完成 journal（正常顺序 promote → metadata → audit）。
+                    raise ConflictError(
+                        "audit event exists without matching revision metadata",
+                        details={"reason": "audit_without_metadata"},
+                    )
+
+                if not metadata_present:
+                    self._insert_metadata(conn, metadata)
+                if not audit_present:
+                    self._insert_audit(conn, audit_event)
+                cursor = conn.execute(
+                    "UPDATE mutation_journal SET status = 'completed', updated_at = ?,"
+                    " completed_at = ? WHERE mutation_id = ? AND status = 'pending'",
+                    (
+                        encode_datetime(completed.updated_at),
+                        encode_datetime(completed.completed_at),
+                        pending.mutation_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise InvalidStateError(
+                        "mutation journal record was changed concurrently",
+                        details={"reason": "concurrent_transition"},
+                    )
+            return self._read_journal(conn, metadata.mutation_id)
+        except sqlite3.IntegrityError as exc:
+            raise self._classify_finalize_conflict(
+                conn, metadata, audit_event
+            ) from exc
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _mutation_has_revision_evidence(
+        conn: sqlite3.Connection, mutation_id: str
+    ) -> bool:
+        """目标 mutation 名下是否已存在任何 product_revisions 证据行（存在性探测）。"""
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM product_revisions WHERE mutation_id = ? LIMIT 1",
+                (mutation_id,),
+            ).fetchone()
+            return row is not None
+        except sqlite3.Error:
+            return False
 
     # ------------------------------------------------------------ get
 
