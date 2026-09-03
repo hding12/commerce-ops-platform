@@ -1,0 +1,54 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04d1-recovery-service",
+  "project_dir": "commerce-ops",
+  "objective": "实现 S1-04D pending journal 启动恢复 Application Service：按稳定顺序逐条持全局写锁重读证据，调用既有纯恢复决策，安全恢复可证明状态、把冲突状态标记 needs_review，并返回不会静默漏项的结构化汇总。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/mutation/recovery_service.py",
+    "commerce-ops/src/commerce_ops/application/mutation/__init__.py",
+    "commerce-ops/tests/test_mutation_recovery_service.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src/commerce_ops/application/contracts",
+    "commerce-ops/src/commerce_ops/application/audit",
+    "commerce-ops/src/commerce_ops/application/system",
+    "commerce-ops/src/commerce_ops/application/mutation/contracts.py",
+    "commerce-ops/src/commerce_ops/application/mutation/audit.py",
+    "commerce-ops/src/commerce_ops/application/mutation/recovery.py",
+    "commerce-ops/src/commerce_ops/application/mutation/recovery_storage.py",
+    "commerce-ops/src/commerce_ops/application/mutation/storage.py",
+    "commerce-ops/src/commerce_ops/application/mutation/executor.py",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    ["pytest", "-q", "tests/test_mutation_recovery_service.py", "tests/test_mutation_recovery_decisions.py", "tests/test_mutation_audit_evidence.py"]
+  ],
+  "acceptance_criteria": [
+    "新增纯 Application 的 MutationRecoveryService 及深度不可变结构化结果 DTO；从 commerce_ops.application.mutation 公共面显式导出。汇总至少准确给出 scanned/completed/needs_review/skipped/failed/cleanup_warning 计数、逐项结果和 requires_attention；计数必须由 items 确定性派生，不接受调用方伪造",
+    "构造函数只注入 Application Protocol：MutationWriteLock、MutationJournalRepository、MutationIntentRepository、RevisionMetadataRepository、RevisionSnapshotRepository、AuditEventRepository、MutationRecoveryUnitOfWork、MutationClock；模块不得导入 infrastructure、SQLite、具体 Files/锁/门禁实现、Web/CLI/Worker/渠道代码",
+    "recover_pending() 首先调用 list_pending 一次；按 Repository 冻结的 created_at ASC、mutation_id ASC 顺序处理，不自行读取数据根或时钟。每个候选使用独立全局写锁区间，并在锁内按 mutation_id 重读 journal；已由其他合规执行者转为终态的记录计 skipped/already_resolved，不重复写",
+    "锁内对仍 pending 的记录读取 intent、journal.payload_ref 对应 staged、intent 身份对应 authority/metadata，以及可安全重建 event_id 时的 completion Audit，构造 RecoveryFacts 并且必须调用 decide_recovery；journal/intent 基础关联冲突时不得为了查 Audit 强行调用会抛错的 builder，应让纯决策给出稳定冲突 reason",
+    "RecoveryAction.RESUME_COMMIT：仅当 authority 缺失时调用 snapshot_repository.promote(staged)，随后由 intent+journal 确定性构造 RevisionMetadata 与 build_completion_audit_event，并以显式 aware clock 调用 recovery_uow.resume_success；authority 已存在时不得重复 promote",
+    "RecoveryAction.MARK_COMPLETED：不 promote、不直接调用 journal_repository.mark_completed，必须用同一 recovery_uow.resume_success 复核既有 metadata/audit 并原子完成 journal；RESUME_COMMIT 与 MARK_COMPLETED 的完成返回值必须严格核对 mutation_id/status/completed_at，不接受错误 UoW 返回",
+    "RecoveryAction.MARK_NEEDS_REVIEW：使用纯决策 reason_code 和显式 aware clock 调用 journal_repository.mark_needs_review；不得删除 staged/authority/metadata/audit 冲突证据。只有 completed 后才允许锁外 best-effort discard_staged；清理失败不回滚 completed，但必须在对应 item 和汇总中记录 cleanup warning",
+    "恢复服务明确不注入、不调用 MaintenanceWriteGate：启动恢复是维护只读期间的一致性修复，但仍必须持全局写锁。模块 docstring 和测试冻结此边界，禁止普通写入口借此绕过门禁",
+    "读取/决策/恢复过程中出现可预期 CommerceOpsError 时，若目标 journal 仍可证明 pending，则在同一锁区间尝试以稳定 recovery_processing_error 标记 needs_review并继续后续候选；若无法标记则记录 failed 并继续。不得把错误详情、异常 repr、路径、SQL、snapshot bytes 或动态敏感值放入结构化结果。非 CommerceOpsError 的未知编程异常不得吞掉，必须传播 fail-fast",
+    "时钟返回非 datetime、naive、早于 journal.created_at 或抛错必须转换为稳定 CommerceOpsError；不能伪造 completed/needs_review。list_pending 自身失败或未知编程异常直接传播；锁退出必须释放",
+    "测试使用纯内存 fake，覆盖空扫描、稳定顺序、全部三种动作、ready_to_commit/metadata_pending/audit_pending/durable_complete、重入幂等、锁内重读竞态、各证据冲突、单条可预期损坏后继续、标记失败后继续、未知异常 fail-fast、promote/UoW/clock/cleanup 故障、错误 UoW/Repository 返回、清理仅在完成后发生、Protocol 注入与公共导出；禁止 except Exception/pass 或条件 skip 掩盖核心失败",
+    "只修改 allowlist；定向和 commerce-ops 全量测试全绿；报告实际修改、命令退出码、已知风险、越界检查及敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}
