@@ -75,19 +75,22 @@ class SQLiteSystemStateRepository:
             )
         conn = self._database.connect()
         try:
-            conn.execute(
-                "INSERT INTO system_state (id, mode, updated_at, updated_by, reason)"
-                " VALUES (1, ?, ?, ?, ?)"
-                " ON CONFLICT(id) DO UPDATE SET mode = excluded.mode,"
-                " updated_at = excluded.updated_at, updated_by = excluded.updated_by,"
-                " reason = excluded.reason",
-                (
-                    state.mode.value,
-                    encode_datetime(state.updated_at) if state.updated_at is not None else None,
-                    state.updated_by,
-                    state.reason,
-                ),
-            )
+            # 写操作必须经 database.transaction（S1-02 冻结不变量）；异常时事务
+            # 整体回滚，旧状态保持不变、不留半写。
+            with self._database.transaction(conn):
+                conn.execute(
+                    "INSERT INTO system_state (id, mode, updated_at, updated_by, reason)"
+                    " VALUES (1, ?, ?, ?, ?)"
+                    " ON CONFLICT(id) DO UPDATE SET mode = excluded.mode,"
+                    " updated_at = excluded.updated_at, updated_by = excluded.updated_by,"
+                    " reason = excluded.reason",
+                    (
+                        state.mode.value,
+                        encode_datetime(state.updated_at) if state.updated_at is not None else None,
+                        state.updated_by,
+                        state.reason,
+                    ),
+                )
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:

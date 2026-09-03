@@ -440,27 +440,40 @@ def test_change_summary_allows_benign_keys_similar_to_sensitive_ones() -> None:
 # ------------------------------------------------------------ repr 安全
 
 
-def test_repr_omits_dynamic_content() -> None:
+def test_repr_is_static_redacted_marker_without_any_dynamic_values() -> None:
     event = _event(
+        event_id="evt-0001",
         reason="price correction 42",
         request_id="req-1",
         change_summary={"price": 100, "list": [1, 2]},
     )
     text = repr(event)
-    assert text.startswith("AuditEvent(")
-    assert "evt-0001" in text
-    for forbidden in (
+    # 只允许类名 + 静态 redacted 标记
+    assert text == "AuditEvent(<redacted>)"
+    assert "<redacted>" in text  # marker 证明采用了脱敏输出
+    # 任何动态调用方值（event_id/actor/object_id/request_id/reason/occurred_at/
+    # change_summary 内容与字段名）都不得出现
+    for dynamic in (
+        "evt-0001",
         "alice",
         "var-0001",
         "req-1",
         "price correction 42",
-        "price",
+        "100",
+        "product.apply",
+        "variant",
+        "web",
+        "success",
+        "2026-01-01",
         "change_summary",
-        "reason",
+        "event_id",
         "actor",
         "object_id",
+        "request_id",
+        "reason",
+        "occurred_at",
     ):
-        assert forbidden not in text
+        assert dynamic not in text
 
 
 # ------------------------------------------------------------ from_context 门禁

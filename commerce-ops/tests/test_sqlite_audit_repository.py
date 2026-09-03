@@ -78,6 +78,51 @@ def _assert_public_safe(error: CommerceOpsError, database: SQLiteDatabase) -> No
         assert forbidden not in blob
 
 
+def test_append_writes_inside_database_transaction(repo, monkeypatch) -> None:
+    """写操作必须经 database.transaction（S1-02 冻结不变量，非 autocommit 第二套语义）。"""
+    database, audit = repo
+    counter: dict[str, int] = {"calls": 0}
+    real_transaction = type(database).transaction
+
+    def counting_transaction(self, conn):
+        counter["calls"] += 1
+        return real_transaction(self, conn)
+
+    monkeypatch.setattr(type(database), "transaction", counting_transaction)
+    audit.append(_event(event_id="evt-tx", occurred_at=_at(1)))
+    assert counter["calls"] == 1
+    assert audit.get("evt-tx") == _event(event_id="evt-tx", occurred_at=_at(1))
+
+
+def test_append_conflict_rolls_back_leaving_no_partial_state(repo) -> None:
+    database, audit = repo
+    audit.append(
+        _event(event_id="evt-1", occurred_at=_at(1), change_summary={"v": 1})
+    )
+    with pytest.raises(ConflictError):
+        audit.append(
+            _event(event_id="evt-1", occurred_at=_at(2), change_summary={"v": 2})
+        )
+    # 失败整体回滚：表只有首次事件，冲突写入未留下任何部分/新行
+    conn = _raw(database)
+    try:
+        rows = conn.execute(
+            "SELECT event_id, change_summary, occurred_at FROM audit_events"
+        ).fetchall()
+        assert [(str(row[0]), str(row[1])) for row in rows] == [
+            ("evt-1", '{"v": 1}')
+        ]
+        assert not conn.in_transaction  # 无悬挂事务
+    finally:
+        conn.close()
+    assert audit.get("evt-1") == _event(
+        event_id="evt-1", occurred_at=_at(1), change_summary={"v": 1}
+    )
+    # 失败后同一数据库可继续正常写入（无残留锁/半状态）
+    audit.append(_event(event_id="evt-2", occurred_at=_at(3)))
+    assert audit.get("evt-2") == _event(event_id="evt-2", occurred_at=_at(3))
+
+
 # ------------------------------------------------------------ append / get
 
 

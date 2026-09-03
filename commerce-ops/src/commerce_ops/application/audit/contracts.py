@@ -25,8 +25,9 @@
   set_cookie / secret / client_secret / api_key / password / credential。
   错误稳定且**不回显被拒的键或值**。审计数据不得保存异常 repr、路径、SQL、
   token、cookie、认证头或 secret（V2 18.3/18.4）。
-- ``repr`` 只输出稳定标识（``event_id``），**不输出** actor / object_id /
-  request_id / reason / change_summary 等动态内容。
+- ``repr`` 只输出静态 ``类型名(<redacted>)`` 标记，**不输出任何动态调用方值**
+  （event_id / actor / object_id / request_id / reason / change_summary /
+  occurred_at 等一律不出现）。
 - ``AuditResult`` 固定 ``success`` / ``failure`` / ``denied``。
 - 身份类 token 一律清洗：strip、拒绝空/控制字符/内部空白。``source`` 为
   worker 时：``actor`` 必须符合 ``system:<job_type>`` 形态（``<job_type>``
@@ -376,9 +377,10 @@ class AuditEvent:
         return _thaw_json(self._change_summary)
 
     def __repr__(self) -> str:
-        # repr 只输出稳定标识，不输出 actor/object_id/reason/change_summary 等
-        # 动态内容（防日志/PII 泄漏）。
-        return f"{type(self).__name__}(event_id={self.event_id!r})"
+        # repr 只输出类名 + 静态 redacted 标记，不输出任何动态调用方值
+        # （event_id/actor/object_id/request_id/reason/change_summary/occurred_at
+        # 等），防止经日志/PII 泄漏（V2 18.3/18.4）。
+        return f"{type(self).__name__}(<redacted>)"
 
     @classmethod
     def from_context(

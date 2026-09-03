@@ -303,6 +303,46 @@ def test_environment_variables_never_enable_writes(tmp_path, monkeypatch) -> Non
     assert system.get().is_read_only
 
 
+def test_replace_writes_inside_database_transaction(repo, monkeypatch) -> None:
+    """写操作必须经 database.transaction（S1-02 冻结不变量，非 autocommit 第二套语义）。"""
+    database, system = repo
+    counter: dict[str, int] = {"calls": 0}
+    real_transaction = type(database).transaction
+
+    def counting_transaction(self, conn):
+        counter["calls"] += 1
+        return real_transaction(self, conn)
+
+    monkeypatch.setattr(type(database), "transaction", counting_transaction)
+    target = _write_enabled_state()
+    system.replace(target)
+    assert counter["calls"] == 1
+    assert system.get() == target
+
+
+def test_replace_failure_rolls_back_leaving_no_partial_state(tmp_path) -> None:
+    """replace 在存储失败时整体回滚：不留下任何 system_state 行/半写状态。"""
+    path = str(tmp_path / "state.db")
+    database = SQLiteDatabase(path)  # 未 migrate：system_state 表不存在
+    system = SQLiteSystemStateRepository(database)
+    with pytest.raises(CommerceOpsError) as exc_info:
+        system.replace(_write_enabled_state())
+    assert exc_info.value.code is ErrorCode.CONFIGURATION
+    # 迁移后再读：失败的写入没有留下任何部分状态
+    database.migrate()
+    assert system.get() == SystemRuntimeState.default()
+    conn = _raw(database)
+    try:
+        count = conn.execute("SELECT count(*) FROM system_state").fetchone()[0]
+        assert count == 0
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+    # 失败后同一数据库可正常替换
+    system.replace(_write_enabled_state())
+    assert system.get() == _write_enabled_state()
+
+
 def test_usage_before_migration_fails_closed(tmp_path) -> None:
     database = SQLiteDatabase(str(tmp_path / "not-migrated.db"))
     system = SQLiteSystemStateRepository(database)

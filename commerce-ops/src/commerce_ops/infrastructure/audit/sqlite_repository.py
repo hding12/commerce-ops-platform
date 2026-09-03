@@ -123,26 +123,30 @@ class SQLiteAuditEventRepository:
             summary_text = None
         conn = self._database.connect()
         try:
-            conn.execute(
-                "INSERT INTO audit_events (event_id, actor, source, request_id,"
-                " triggered_by, action, object_type, object_id, change_summary, result,"
-                " reason, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    event.event_id,
-                    event.actor,
-                    event.source.value,
-                    event.request_id,
-                    event.triggered_by,
-                    event.action,
-                    event.object_type,
-                    event.object_id,
-                    summary_text,
-                    event.result.value,
-                    event.reason,
-                    encode_datetime(event.occurred_at),
-                ),
-            )
+            # 写操作必须经 database.transaction（S1-02 冻结不变量）；异常时事务
+            # 整体回滚，不留半写状态。
+            with self._database.transaction(conn):
+                conn.execute(
+                    "INSERT INTO audit_events (event_id, actor, source, request_id,"
+                    " triggered_by, action, object_type, object_id, change_summary, result,"
+                    " reason, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        event.event_id,
+                        event.actor,
+                        event.source.value,
+                        event.request_id,
+                        event.triggered_by,
+                        event.action,
+                        event.object_type,
+                        event.object_id,
+                        summary_text,
+                        event.result.value,
+                        event.reason,
+                        encode_datetime(event.occurred_at),
+                    ),
+                )
         except sqlite3.IntegrityError as exc:
+            # 事务已回滚；探测唯一主键冲突以稳定分类（追加式日志不做幂等重放）。
             exists = conn.execute(
                 "SELECT 1 FROM audit_events WHERE event_id = ?", (event.event_id,)
             ).fetchone()
