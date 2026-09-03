@@ -1,0 +1,39 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04e2-concurrency",
+  "project_dir": "commerce-ops",
+  "objective": "为 S1-04E 新增真实双进程 Mutation 并发矩阵，证明共享 GlobalWriteLock 下正常提交、幂等重放与冲突请求串行化且无半写、死锁或静默数据丢失。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_mutation_concurrency.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    ["pytest", "-q", "tests/test_mutation_concurrency.py", "tests/test_global_write_lock.py", "tests/test_mutation_executor.py"]
+  ],
+  "acceptance_criteria": [
+    "至少两个真实 Python 子进程共享同一个绝对 lock file、SQLite database 与 Files data root；每个进程独立构造 SQLite/Files Repository、Mutation UoW、GlobalWriteLock 和 MutationExecutor，不得用线程或内存锁冒充跨进程验证",
+    "覆盖两个进程同时提交完全相同 idempotency key/Mutation 请求：恰好一个执行真实提交，另一个只允许得到符合冻结合同的幂等重放；最终只有一条 journal/intent/revision metadata/completion audit 和一份完整权威 Revision",
+    "覆盖相同 idempotency key 但不同 mutation/payload 的竞争：只能一个成功，另一个得到稳定 idempotency_conflict；失败方不得留下 journal、intent、staging、authority、metadata 或 audit 半产物",
+    "覆盖同一商品基线上的两个不同变更竞争或等价线性 Revision 冲突：全局锁内重校验后只能一个合法提交，另一个得到稳定 conflict/precondition 结果；最终 revision_number/parent 链线性且权威文件完整",
+    "使用确定性进程同步原语或 ready/start barrier 触发竞争，使用有界 join/queue timeout 防死锁；禁止裸 sleep 猜时序、条件 skip、except Exception/pass 或把子进程异常吞成成功",
+    "每个 case 必须校验两个子进程退出码和结构化结果，并从父进程重新打开真实 SQLite/Files 检查 journal、intent、metadata、audit、authority/staging 数量及内容一致性；不得只验证锁等待时间",
+    "测试仅使用 tmp_path 与确定性输入，不读取正式 data root、state、secrets、日志或媒体，不访问网络/渠道 API，并清理全部子进程",
+    "只修改 allowlist；定向与 commerce-ops 全量测试全绿；报告实际修改、命令退出码、越界检查、已知风险及敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}

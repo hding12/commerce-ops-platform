@@ -1,0 +1,39 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04e1-fault-matrix",
+  "project_dir": "commerce-ops",
+  "objective": "为 S1-04E 新增真实 SQLite + Files + 全局写锁 + MutationRecoveryService 的持久化故障矩阵，证明每个可观察中断点最终只形成旧完整、新完整或明确 needs_review，不出现半 Revision 或静默数据丢失。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_mutation_fault_matrix.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    ["pytest", "-q", "tests/test_mutation_fault_matrix.py", "tests/test_mutation_recovery_service.py", "tests/test_sqlite_mutation_recovery_uow.py"]
+  ],
+  "acceptance_criteria": [
+    "测试必须组合真实临时 DataPaths、RevisionFileRepository、SQLiteDatabase/migrations、SQLiteMutationUnitOfWork、SQLite Journal/Metadata/Audit Repository、GlobalWriteLock 与 MutationRecoveryService；不得用内存 fake 替换核心 Files/SQLite/锁/恢复 UoW",
+    "以明确持久化状态或只在测试中的故障注入覆盖：pending 前、pending journal+intent 后但 stage 前、stage 后、promote 前、promote 后、metadata/audit/completed 原子事务边界前后、completed 后但 staging 清理前；不得声称 SQLite 同事务内部存在外部可观察的半 metadata/audit/completed 状态",
+    "覆盖 ready_to_commit、metadata_pending、audit_pending、durable_complete 的恢复或等价真实持久化状态，重复执行恢复不重复 Revision/Audit；completed 记录重启后不被重复处理",
+    "覆盖 staged、authority、metadata 中至少三类身份或哈希冲突，冲突只能进入带稳定 reason 的 needs_review，并保留冲突证据；不得覆盖权威内容或清理证据",
+    "每个 case 必须断言 journal、intent、authority snapshot、revision metadata、completion audit 与 staging 的最终状态；允许的业务终态只有旧完整、新完整或 needs_review，禁止只断言异常类型",
+    "故障注入只能位于测试包装器/显式事务测试中，不修改生产实现，不使用 except Exception/pass、条件 skip、sleep 猜时序或 monkeypatch 掉核心不变量",
+    "测试仅使用 tmp_path 和确定性内存输入，不读取正式 data root、state、secrets、日志或媒体，不执行网络/渠道 API",
+    "只修改 allowlist；定向与 commerce-ops 全量测试全绿；报告实际修改、命令退出码、越界检查、已知风险及敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}
