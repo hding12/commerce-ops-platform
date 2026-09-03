@@ -1,14 +1,15 @@
-"""确定性恢复决策（S1-04A，V2 设计 4.1 / 6.2）。
+"""确定性恢复决策（S1-04A + S1-04C0，V2 设计 4.1 / 6.2）。
 
-S1-04A 只冻结**纯恢复决策合同**：本模块无 IO、无锁、无执行器、无时钟、无路径知识。
-崩溃恢复的「读取持久事实」由后续 S1-04D 恢复服务完成；本模块只对一次性收集到的
-事实做确定性分类。
+S1-04A 冻结**纯恢复决策合同**，S1-04C0 追加**完成态 Audit 恢复证据**：本模块无
+IO、无锁、无执行器、无时钟、无路径知识。崩溃恢复的「读取持久事实」由后续 S1-04D
+恢复服务完成；本模块只对一次性收集到的事实做确定性分类。
 
 - ``RecoveryFacts``：一次恢复扫描的持久证据 —— journal 记录、**MutationIntent**
   （与 pending journal 一并持久化的确定性意图快照）、暂存 artifact、权威 Revision
-  快照、Revision 元数据（复用 S1-01 / S1-01b 已校验冻结 DTO 与本包的
-  ``MutationIntent``，缺失为 None）。只表达「存在性与身份/哈希/关联」事实，不执行
-  任何 IO；构造拒绝路径 / Repository / 任意对象。
+  快照、Revision 元数据，以及**完成 Audit 事件**（S1-04C0；复用 S1-01 / S1-01b
+  已校验冻结 DTO、本包 ``MutationIntent`` 与 S1-05A ``AuditEvent``，缺失为 None）。
+  只表达「存在性与身份/哈希/关联」事实，不执行任何 IO；构造拒绝路径 /
+  Repository / 任意对象。
 - ``RecoveryAction``：可证明的有限恢复动作（``resume_commit`` /
   ``mark_completed`` / ``mark_needs_review``）。
 - ``RecoveryDecision``：决策结果 = 动作 + 稳定、非敏感的 reason code。
@@ -17,17 +18,26 @@ S1-04A 只冻结**纯恢复决策合同**：本模块无 IO、无锁、无执行
 **为什么需要 intent**：``StagedRevisionArtifact`` 只携带 payload_ref / 身份 / 哈希，
 不携带 revision_number、parent、actor/source/request_id、change_reason、
 restored_from；没有 intent，``resume_commit``（重跑 promote + 写 Revision 元数据 +
-审计）无法确定性重建 ``RevisionMetadata`` / Audit。因此只有 **journal ↔ intent ↔
-staged ↔ authority / metadata** 的 mutation / operation / idempotency / 身份 /
-hash / 元数据内容字段全部一致时才允许 ``resume_commit`` 或 ``mark_completed``；缺
-intent 或任一证据缺失 / 冲突 / 未知组合一律 ``mark_needs_review``。相同输入恒得
-相同决策（不读时钟、不依赖调用次数）。
+审计）无法确定性重建 ``RevisionMetadata`` / 完成 Audit。因此只有 **journal ↔
+intent ↔ staged ↔ authority / metadata ↔ audit** 的 mutation / operation /
+idempotency / 身份 / hash / 元数据内容字段 / 完成审计事件全部一致时才允许
+``resume_commit`` 或 ``mark_completed``；缺 intent 或任一证据缺失 / 冲突 / 未知
+组合一律 ``mark_needs_review``。相同输入恒得相同决策（不读时钟、不依赖调用次数）。
+
+**完成态边界（S1-04C0 冻结）**：一次 Mutation 只有权威 Revision、Revision 元数据
+与完成 Audit 事件三者齐备且逐字段一致才算 durable；``metadata`` 完整但完成
+Audit 缺失时只能 ``resume_commit/audit_pending``（恢复服务依
+``build_completion_audit_event`` 补齐审计后完成），**绝不直接
+``mark_completed``**。完成 Audit 出现在 authority/metadata 之前（审计早到）或与
+intent/journal 确定性重建不一致均属冲突证据，只能 ``mark_needs_review``。完成
+Audit 的确定性重建规则见 ``.audit.build_completion_audit_event``（本包 S1-04C0）。
 
 **恢复时间锚（冻结规则）**：``MutationIntent`` 不保存 ``created_at`` —— pending
 ``MutationJournalRecord.created_at`` 是恢复可重建的 revision 创建时间；存在
 metadata 时要求 ``RevisionMetadata.created_at == journal.created_at``（后续执行器
-落 Revision 元数据时必须使用 journal 的创建时间）。intent + journal 合起来才覆盖
-恢复重建 RevisionMetadata / Audit 所需的全部确定性信息（含时间）。
+落 Revision 元数据时必须使用 journal 的创建时间），完成 Audit 的 ``occurred_at``
+同样固定等于 ``journal.created_at``。intent + journal 合起来才覆盖恢复重建
+RevisionMetadata / Audit 所需的全部确定性信息（含时间）。
 
 决策前提：``facts.journal`` 必须存在且为 PENDING（恢复服务只扫描 pending；非
 pending 输入视为调用越界，抛 ``InvalidStateError``）。
@@ -35,9 +45,10 @@ pending 输入视为调用越界，抛 ``InvalidStateError``）。
 稳定 reason code（追加须 Codex 审核）：
 
 - ``resume_commit``：``ready_to_commit``（intent/staged 就绪，尚无权威产物）、
-  ``metadata_pending``（权威内容已一致，Revision 元数据尚未落库）。
-- ``mark_completed``：``durable_complete``（intent/staged/authority/metadata 全部
-  一致，mutation 关联成立，只差 journal 标记）。
+  ``metadata_pending``（权威内容已一致，Revision 元数据尚未落库）、
+  ``audit_pending``（authority/metadata 已一致，完成 Audit 尚未落库）。
+- ``mark_completed``：``durable_complete``（intent/staged/authority/metadata/audit
+  全部一致，mutation 关联成立，只差 journal 标记）。
 - ``mark_needs_review``：``intent_missing``、``missing_payload_ref``、
   ``mutation_mismatch``（journal↔intent mutation_id 不一致）、
   ``operation_mismatch``（journal↔intent operation 不一致）、
@@ -53,7 +64,18 @@ pending 输入视为调用越界，抛 ``InvalidStateError``）。
   ``metadata_reason_mismatch``（元数据 change_reason 与 intent 不一致）、
   ``metadata_restore_mismatch``（元数据 restored_from_revision_id 与 intent 不一致）、
   ``metadata_created_at_mismatch``（元数据 created_at 与 journal.created_at 不一致）、
-  ``authority_missing``（元数据存在但权威内容缺失）。
+  ``authority_missing``（元数据存在但权威内容缺失）、
+  ``audit_without_authority``（完成 Audit 出现在权威内容之前）、
+  ``audit_without_metadata``（完成 Audit 出现在 Revision 元数据之前）、
+  ``audit_event_id_mismatch``（审计 event_id 与确定性派生不一致）、
+  ``audit_identity_mismatch``（审计 actor/request_id/triggered_by 与
+  intent.context 不一致）、``audit_source_mismatch``（审计 source 与
+  intent.context 不一致）、``audit_action_mismatch``（审计 action 与
+  intent.operation 不一致）、``audit_object_mismatch``（审计
+  object_type/object_id 与固定 mutation 身份不一致）、
+  ``audit_result_mismatch``（审计 result/reason 不是完成态）、
+  ``audit_time_mismatch``（审计 occurred_at 与 journal.created_at 不一致）、
+  ``audit_summary_mismatch``（审计变更摘要与确定性重建不一致）。
 """
 
 from __future__ import annotations
@@ -62,6 +84,7 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
+from ..audit import AuditEvent
 from ..contracts import (
     InvalidArgumentError,
     InvalidStateError,
@@ -71,6 +94,7 @@ from ..contracts import (
     RevisionSnapshot,
     StagedRevisionArtifact,
 )
+from .audit import build_completion_audit_event
 from .contracts import MutationIntent
 
 # reason code 机器 token：小写字母开头，仅含 [a-z0-9_]，总长 <= 64。
@@ -101,6 +125,7 @@ class RecoveryFacts:
     staged: StagedRevisionArtifact | None = None
     authority: RevisionSnapshot | None = None
     metadata: RevisionMetadata | None = None
+    audit: AuditEvent | None = None
 
     def __post_init__(self) -> None:
         expected = (
@@ -109,6 +134,7 @@ class RecoveryFacts:
             ("staged", StagedRevisionArtifact),
             ("authority", RevisionSnapshot),
             ("metadata", RevisionMetadata),
+            ("audit", AuditEvent),
         )
         for field, expected_type in expected:
             value = getattr(self, field)
@@ -119,7 +145,8 @@ class RecoveryFacts:
                 )
 
     def __repr__(self) -> str:
-        # 只表达存在性；authority 携带内容字节，绝不进入 repr（避免内容泄漏）。
+        # 只表达存在性；authority 携带内容字节，audit 携带摘要，绝不进入 repr
+        # （避免内容/身份泄漏）。
         present = []
         for field, expected_type in (
             ("journal", MutationJournalRecord),
@@ -127,6 +154,7 @@ class RecoveryFacts:
             ("staged", StagedRevisionArtifact),
             ("authority", RevisionSnapshot),
             ("metadata", RevisionMetadata),
+            ("audit", AuditEvent),
         ):
             value = getattr(self, field)
             present.append(f"{field}=<{expected_type.__name__}>" if value is not None else f"{field}=None")
@@ -171,19 +199,28 @@ def decide_recovery(facts: RecoveryFacts) -> RecoveryDecision:
     证据链：journal → intent（mutation/operation/idempotency 一致）→ intent →
     staged（payload 身份 + product/revision 身份 + 内容哈希一致）→ staged/intent →
     authority / metadata（product/revision 身份 + 哈希 + mutation / revision_number /
-    parent / actor / reason / restore / created_at 逐项一致）。intent 是恢复时重建
+    parent / actor / reason / restore / created_at 逐项一致）→ 完成 Audit 证据
+    （S1-04C0：存在性 + 与确定性重建逐字段一致）。intent 是恢复时重建
     RevisionMetadata / Audit 的唯一确定性来源：intent 缺失时即使其余证据看似完整
     也无法安全 resume 或 complete；metadata 的任意字段与 intent/journal 冲突同样只
     能 mark_needs_review，不得标记 durable_complete。
 
-    恢复时间锚（冻结规则）：metadata.created_at 必须等于 journal.created_at；执行器
-    以 pending journal 的创建时间作为恢复可重建的 revision 创建时间。
+    完成态边界（S1-04C0 冻结）：authority/metadata 一致但**完成 Audit 缺失**只能
+    ``resume_commit/audit_pending``，绝不直接 durable_complete；完成 Audit 出现在
+    authority/metadata 之前（审计早到）或与 ``build_completion_audit_event`` 确定性
+    重建不一致均只能 mark_needs_review。
+
+    恢复时间锚（冻结规则）：metadata.created_at 与完成 Audit 的 occurred_at 都必须
+    等于 journal.created_at；执行器以 pending journal 的创建时间作为恢复可重建的
+    revision 创建时间。
 
     判定顺序固定（确定性）：journal 缺失/非 pending 抛错 → 缺 payload_ref →
     缺 intent → journal↔intent（mutation/operation/idempotency）→ 缺 staged →
     payload_ref 不一致 → staged↔intent（身份、哈希）→ authority/metadata 身份与
     哈希 → metadata 逐字段核对（mutation / revision_number / parent / actor /
-    reason / restore / created_at）→ 组合分派（见模块 docstring）。
+    reason / restore / created_at）→ metadata 无 authority → 完成审计证据核对
+    （无 authority / 无 metadata → event_id / 身份 / source / action / object /
+    result / time / summary 逐字段）→ 组合分派（见模块 docstring）。
     """
     journal = facts.journal
     if journal is None:
@@ -267,6 +304,41 @@ def decide_recovery(facts: RecoveryFacts) -> RecoveryDecision:
         # 元数据）不会产生该状态 —— 不变量被破坏，交人工复核。
         return _review("authority_missing")
 
+    audit = facts.audit
+    if audit is not None:
+        # 完成审计是证据链最后一个落库产物：正常顺序 promote → metadata → audit，
+        # 因此审计不可能先于权威内容 / Revision 元数据存在（早到即冲突）。
+        if authority is None:
+            return _review("audit_without_authority")
+        if metadata is None:
+            return _review("audit_without_metadata")
+        # authority/metadata/audit 齐备：审计必须与 intent+journal 的确定性重建
+        # 逐字段一致才 durable；任一字段时间/身份冲突都只能 needs_review。
+        expected = build_completion_audit_event(intent, journal)
+        if audit.event_id != expected.event_id:
+            return _review("audit_event_id_mismatch")
+        if (
+            audit.actor != expected.actor
+            or audit.request_id != expected.request_id
+            or audit.triggered_by != expected.triggered_by
+        ):
+            return _review("audit_identity_mismatch")
+        if audit.source != expected.source:
+            return _review("audit_source_mismatch")
+        if audit.action != expected.action:
+            return _review("audit_action_mismatch")
+        if audit.object_type != expected.object_type or audit.object_id != expected.object_id:
+            return _review("audit_object_mismatch")
+        if audit.result != expected.result or audit.reason != expected.reason:
+            return _review("audit_result_mismatch")
+        if audit.occurred_at != expected.occurred_at:
+            return _review("audit_time_mismatch")
+        if audit.change_summary != expected.change_summary:
+            return _review("audit_summary_mismatch")
+        # intent/staged/authority/metadata/audit 全部存在且一致、mutation 关联成立：
+        # 只差把 pending journal 标记为 completed，不再写任何正式数据。
+        return _completed()
+
     if authority is None:
         # intent/staged 就绪、权威侧尚无任何产物：可安全 resume（promote + 依
         # intent 重建元数据与审计 + journal 完成）。metadata 必为 None（上方已拦截
@@ -275,6 +347,6 @@ def decide_recovery(facts: RecoveryFacts) -> RecoveryDecision:
     if metadata is None:
         # 权威内容已一致、元数据尚未落库：resume 依 intent 幂等补齐元数据后完成。
         return _resume("metadata_pending")
-    # intent/staged/authority/metadata 全部存在且一致、mutation 关联成立：
-    # 只差把 pending journal 标记为 completed，不再写任何正式数据。
-    return _completed()
+    # authority/metadata 已一致但完成审计缺失：只能 resume 依 intent 补齐审计后
+    # 完成（resume_commit/audit_pending），绝不直接 mark_completed。
+    return _resume("audit_pending")

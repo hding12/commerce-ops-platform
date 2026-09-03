@@ -19,6 +19,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
+from commerce_ops.application.audit import AuditEvent, AuditResult
 from commerce_ops.application.contracts import (
     Capability,
     ExecutionContext,
@@ -35,6 +36,7 @@ from commerce_ops.application.mutation import (
     RecoveryAction,
     RecoveryDecision,
     RecoveryFacts,
+    build_completion_audit_event,
     decide_recovery,
 )
 
@@ -46,6 +48,7 @@ _STABLE_REASONS = frozenset(
         # resume_commit / mark_completed
         "ready_to_commit",
         "metadata_pending",
+        "audit_pending",
         "durable_complete",
         # mark_needs_review
         "intent_missing",
@@ -69,6 +72,16 @@ _STABLE_REASONS = frozenset(
         "metadata_restore_mismatch",
         "metadata_created_at_mismatch",
         "authority_missing",
+        "audit_without_authority",
+        "audit_without_metadata",
+        "audit_event_id_mismatch",
+        "audit_identity_mismatch",
+        "audit_source_mismatch",
+        "audit_action_mismatch",
+        "audit_object_mismatch",
+        "audit_result_mismatch",
+        "audit_time_mismatch",
+        "audit_summary_mismatch",
     }
 )
 
@@ -189,6 +202,7 @@ def _facts(
     staged: StagedRevisionArtifact | None = None,
     authority: RevisionSnapshot | None = None,
     metadata: RevisionMetadata | None = None,
+    audit: AuditEvent | None = None,
 ) -> RecoveryFacts:
     return RecoveryFacts(
         journal=journal,
@@ -196,6 +210,7 @@ def _facts(
         staged=staged,
         authority=authority,
         metadata=metadata,
+        audit=audit,
     )
 
 
@@ -329,6 +344,72 @@ def _case_durable_complete() -> RecoveryFacts:
         staged=staged,
         authority=_snapshot(),
         metadata=_metadata(staged),
+        audit=build_completion_audit_event(intent, journal),
+    )
+
+
+def _case_audit_pending() -> RecoveryFacts:
+    """metadata 已一致但完成 Audit 缺失：只能 resume，不得 durable_complete。"""
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged),
+    )
+
+
+def _case_audit_without_authority() -> RecoveryFacts:
+    """完成 Audit 出现在权威内容之前（早到）：冲突证据，需人工复核。"""
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        audit=build_completion_audit_event(intent, journal),
+    )
+
+
+def _case_audit_without_metadata() -> RecoveryFacts:
+    """完成 Audit 出现在 Revision 元数据之前（早到）：冲突证据，需人工复核。"""
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=_snapshot(),
+        audit=build_completion_audit_event(intent, journal),
+    )
+
+
+def _case_audit_conflict(**audit_overrides: object) -> RecoveryFacts:
+    """durable 形态 + 单个审计字段被篡改（其余证据全部一致）。"""
+    journal, intent, staged = _journal_intent_staged()
+    base = build_completion_audit_event(intent, journal)
+    fields: dict[str, object] = {
+        "event_id": base.event_id,
+        "actor": base.actor,
+        "source": base.source,
+        "request_id": base.request_id,
+        "triggered_by": base.triggered_by,
+        "action": base.action,
+        "object_type": base.object_type,
+        "object_id": base.object_id,
+        "result": base.result,
+        "reason": base.reason,
+        "change_summary": base.change_summary,
+        "occurred_at": base.occurred_at,
+    }
+    fields.update(audit_overrides)
+    tampered = AuditEvent(**fields)  # type: ignore[arg-type]
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged),
+        audit=tampered,
     )
 
 
@@ -716,6 +797,84 @@ _TRUTH_TABLE = [
         RecoveryAction.MARK_NEEDS_REVIEW,
         "authority_missing",
     ),
+    (
+        "audit_pending_metadata_durable",
+        _case_audit_pending,
+        RecoveryAction.RESUME_COMMIT,
+        "audit_pending",
+    ),
+    (
+        "audit_without_authority",
+        _case_audit_without_authority,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_without_authority",
+    ),
+    (
+        "audit_without_metadata",
+        _case_audit_without_metadata,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_without_metadata",
+    ),
+    (
+        "audit_event_id_mismatch",
+        lambda: _case_audit_conflict(event_id="evt-" + "a" * 64),
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_event_id_mismatch",
+    ),
+    (
+        "audit_actor_mismatch",
+        lambda: _case_audit_conflict(actor="bob"),
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_identity_mismatch",
+    ),
+    (
+        "audit_request_id_mismatch",
+        lambda: _case_audit_conflict(request_id="req-9999"),
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_identity_mismatch",
+    ),
+    (
+        "audit_source_mismatch",
+        lambda: _case_audit_conflict(source=Source.CLI),
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_source_mismatch",
+    ),
+    (
+        "audit_action_mismatch",
+        lambda: _case_audit_conflict(action="product.delete"),
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_action_mismatch",
+    ),
+    (
+        "audit_object_type_mismatch",
+        lambda: _case_audit_conflict(object_type="variant"),
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_object_mismatch",
+    ),
+    (
+        "audit_object_id_mismatch",
+        lambda: _case_audit_conflict(object_id="mut-9999"),
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_object_mismatch",
+    ),
+    (
+        "audit_result_mismatch",
+        lambda: _case_audit_conflict(result=AuditResult.FAILURE, reason="fail"),
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_result_mismatch",
+    ),
+    (
+        "audit_time_mismatch",
+        lambda: _case_audit_conflict(occurred_at=_fixed_time(seconds=99)),
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_time_mismatch",
+    ),
+    (
+        "audit_summary_mismatch",
+        lambda: _case_audit_conflict(change_summary={"product_key": "cal-9999"}),
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "audit_summary_mismatch",
+    ),
 ]
 
 
@@ -793,12 +952,14 @@ def test_decision_is_deterministic_and_pure() -> None:
     assert first.action is RecoveryAction.MARK_COMPLETED
     assert first.reason_code == "durable_complete"
     # 相同证据的不同实例也得到相同决策
+    journal, intent, staged = _journal_intent_staged()
     rebuilt = _facts(
-        journal=_journal(),
-        intent=_intent(),
-        staged=_artifact(),
+        journal=journal,
+        intent=intent,
+        staged=staged,
         authority=_snapshot(),
         metadata=_metadata(_artifact()),
+        audit=build_completion_audit_event(intent, journal),
     )
     assert decide_recovery(rebuilt) == first
 
