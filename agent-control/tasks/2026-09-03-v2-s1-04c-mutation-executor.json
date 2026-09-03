@@ -1,0 +1,51 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04c-mutation-executor",
+  "project_dir": "commerce-ops",
+  "objective": "实现唯一的 Application Mutation 正常提交执行器，把 Capability、持久维护门禁、全局写锁、Revision 乐观并发、幂等、Files 两阶段提交与 SQLite UoW 串成可恢复且 fail-closed 的固定流程。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/mutation/executor.py",
+    "commerce-ops/src/commerce_ops/application/mutation/__init__.py",
+    "commerce-ops/tests/test_mutation_executor.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src/commerce_ops/application/contracts",
+    "commerce-ops/src/commerce_ops/application/audit",
+    "commerce-ops/src/commerce_ops/application/system",
+    "commerce-ops/src/commerce_ops/application/mutation/contracts.py",
+    "commerce-ops/src/commerce_ops/application/mutation/audit.py",
+    "commerce-ops/src/commerce_ops/application/mutation/recovery.py",
+    "commerce-ops/src/commerce_ops/application/mutation/storage.py",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    ["pytest", "-q", "tests/test_mutation_executor.py"]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；executor.py 只依赖 Application DTO/Protocol 与标准库，不导入任何 SQLite、Files、锁或门禁具体实现；通过最小 runtime_checkable Port 注入写锁上下文、维护门禁、业务前置检查和显式时钟",
+    "MutationExecutor.execute(request) 只接受已校验 MutationRequest，固定要求 Capability.PRODUCT_WRITE；缺少能力抛 PermissionDeniedError；所有授权、维护模式、source revision 与业务前置条件检查都在持有全局写锁后执行",
+    "锁外只允许 RevisionSnapshotRepository.plan(request.snapshot) 的零 IO 计算；锁等待秒数取持锁对象 wait_seconds 并写入 MutationResult；锁在任何失败路径释放",
+    "锁内调用 MaintenanceWriteGate 等价 Port 的 require_write_allowed(context, operation)，随后用 RevisionMetadataRepository 重查线性 Revision：首版要求 latest=None；非首版要求 latest 的 product_key/revision_id/revision_number 分别与请求 product_key/parent_revision_id/revision_number-1 一致；再调用注入式业务 precondition checker，任一失败不得产生 pending 或文件写入",
+    "幂等检查同时覆盖 mutation_id 与非空 idempotency_key；既有记录必须有 immutable intent 且与请求持久语义完全一致，否则按冲突来源抛 ConflictError 或 IdempotencyConflictError；completed/needs_review 返回 replayed=True 的终态 MutationResult；pending 明确抛 InvalidStateError 并留给恢复服务，不重复 stage/promote/finalize",
+    "新请求用显式 clock 生成 aware created_at，构造 pending MutationJournalRecord；调用 unit_of_work.create_pending(intent,journal,planned_artifact) 后才允许任何文件写入，保证 intent+journal 先于 recoverable staged state",
+    "stage(request.snapshot) 返回值必须与 plan artifact 严格相等，否则抛稳定 InvalidStateError/ConfigurationError 且不 promote；随后 promote；再由 intent+pending journal 构造 RevisionMetadata 与 build_completion_audit_event，并以显式 aware completed_at 调用 unit_of_work.finalize_success",
+    "stage/promote/clock/finalize 任一步失败均原样保留足够恢复证据，不伪造 completed、不主动删除 staging；只有 finalize_success 返回 completed 后才生成 replayed=False 结果，并在释放全局锁后 best-effort discard_staged；清理异常不得把已完成结果改成失败，也不得重写 journal/audit",
+    "显式时钟返回非 datetime、naive、早于 created_at 或抛错均 fail-closed；错误公开结构不得包含动态 token、路径、SQL、snapshot bytes、异常 repr 或敏感值",
+    "测试使用纯内存 fake，按调用序列断言成功链；覆盖 Web/CLI/Worker、Capability/maintenance/最新 Revision/业务 precondition 失败零写、mutation/idempotency 冲突与终态重放、pending、plan-stage 不一致、stage/promote/finalize/cleanup 故障、时钟边界、锁等待与释放、Protocol/公共导出；禁止 except Exception/pass 或条件 skip 掩盖失败",
+    "定向测试和 commerce-ops 全量测试全绿；无越界文件和生成物；报告真实命令、退出码、已知风险及敏感路径未读取/未修改声明"
+  ]
+}
