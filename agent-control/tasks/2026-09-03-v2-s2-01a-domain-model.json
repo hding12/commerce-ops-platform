@@ -1,0 +1,56 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s2-01a-domain-model",
+  "project_dir": "product-core",
+  "objective": "实现 S2-01A 渠道无关纯领域模型：冻结 Product/Style/Variant/SKU 只读引用、字段四态、声明值、生命周期、补充事实与确定性序列化，不接触持久化、SKU 分配、旧模型或渠道字段。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "product-core/tool-src/src/core/v2/__init__.py",
+    "product-core/tool-src/src/core/v2/errors.py",
+    "product-core/tool-src/src/core/v2/enums.py",
+    "product-core/tool-src/src/core/v2/fields.py",
+    "product-core/tool-src/src/core/v2/models.py",
+    "product-core/tool-src/src/core/v2/serialization.py",
+    "product-core/tool-src/tests/test_v2_fields.py",
+    "product-core/tool-src/tests/test_v2_models.py",
+    "product-core/tool-src/tests/test_v2_serialization.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "commerce-ops",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core/app-src",
+    "product-core/tool-src/src/runtime",
+    "product-core/tool-src/src/core/catalog_model.py",
+    "product-core/tool-src/src/core/catalog_structure.py",
+    "product-core/tool-src/src/core/inventory",
+    "product-core/tool-src/src/core/media_control",
+    "product-core/tool-src/pyproject.toml"
+  ],
+  "verification_commands": [
+    ["../.venv/bin/python", "-m", "pytest", "-q", "tests/test_v2_fields.py", "tests/test_v2_models.py", "tests/test_v2_serialization.py"]
+  ],
+  "acceptance_criteria": [
+    "只使用 Python 标准库与不可变 dataclass/Enum 等纯领域结构；core.v2 不导入 runtime、CLI、FastAPI、commerce-ops、SQLite、文件系统或网络模块",
+    "FieldValue 明确表达 UNSET/INHERIT/VALUE/NOT_APPLICABLE 四态；只有 VALUE 可携带值和原始输入，其余状态拒绝业务值；禁止以 None、空字符串或魔法文本替代状态",
+    "字段声明保留 scope owner 与原始状态；有效值解析结果与声明分离，本任务只提供确定性继承所需值对象，不嵌入 Product Type 规则",
+    "Product/Style/Variant 使用稳定 id 与 key；单款式/无显式变体可使用 DEFAULT key，但 DEFAULT 不自动生成 color/size；Variant 维度键只允许 color/size，维度值非空、规范且顺序确定",
+    "同一 Product 内 style key/id、variant key/id 均唯一；活动 Variant 的 style+color+size 身份组合唯一；归档 Variant 不允许与另一个活动 Variant 同时恢复成重复身份",
+    "Product 生命周期严格为 ACTIVE/STOPPING/STOPPED/ARCHIVED，只有 ACTIVE→STOPPING→STOPPED→ARCHIVED、STOPPING→ACTIVE、STOPPED→ACTIVE、ARCHIVED→STOPPED 等设计允许的显式转换；归档不是删除，模型不提供正式对象物理删除 API",
+    "SKU 在本任务中仅表示可选的已分配只读 internal_sku 引用和 sku_basis 快照；验证既有 SKU 格式但禁止生成 SKU、分配序号、拆解 SKU 推导事实或复用标识",
+    "正式商品名称与 FieldValue 文本 VALUE 标记 locale=es-CL；中文只允许作为 explanation_zh 等说明，不进入正式值；supplementary_facts 含西语名称/值、中文解释、来源、置信度但不进入 Variant 身份或 SKU basis",
+    "确定性 canonical dict/JSON 序列化与严格反序列化保留层级、声明态、维度、生命周期、媒体稳定引用和 supplementary_facts；映射/集合输出稳定排序，未知字段、坏 enum、重复键和类型漂移 fail-closed",
+    "错误仅暴露稳定 code、field path 与安全 message，不包含任意异常 repr、文件路径、SQL、token 或输入大文本",
+    "测试覆盖全部四态正反例、继承值对象边界、DEFAULT 层级、重复身份、生命周期允许/拒绝转换、SKU 只读格式、es-CL 正式值、补充事实、canonical 往返/确定性/未知字段拒绝；禁止条件 skip、sleep、网络、文件 I/O 或 except Exception/pass",
+    "只修改 allowlist；定向与 product-core tool 全量测试全绿；报告实际修改、命令退出码、已知风险、越界检查及敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}
