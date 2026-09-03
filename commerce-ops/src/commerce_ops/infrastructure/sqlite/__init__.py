@@ -6,9 +6,15 @@
   版本化迁移（``migrate()``）与只读完整性检查。
 - ``SQLiteMutationJournalRepository`` / ``SQLiteRevisionMetadataRepository``：
   S1-01 ``application.contracts.repositories`` 两个 Port 的实现。
+- ``SQLiteMutationUnitOfWork``（S1-04C2C）：migration 3 immutable ``mutation_intents``
+  之上的单一 SQLite 实现，同时满足 S1-04C2A ``MutationIntentRepository``（只读
+  ``get``）与 ``MutationUnitOfWork``（``create_pending`` / ``finalize_success``）
+  两个 runtime Protocol；两个写边界各自在同一 ``SQLiteDatabase.transaction`` 内
+  原子完成（pending intent+journal 单事务；Revision metadata + 完成 Audit +
+  journal pending→completed 单事务），损坏/篡改行 fail-closed。
 
 本模块只使用 Python 标准库 ``sqlite3``；不提前实现 Files（S1-03）、Mutation 执行器
-（S1-04）、Audit 或任何尚未冻结的 V2 领域表。
+（S1-04C/D）、恢复服务（S1-04D）或任何尚未冻结的 V2 领域表。
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ from .migrations import (
     current_schema_version,
     get_migrations,
 )
+from .mutation_uow import SQLiteMutationUnitOfWork
 from .repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
@@ -32,6 +39,7 @@ __all__ = [
     "SQLiteDatabase",
     "SQLiteMutationJournalRepository",
     "SQLiteRevisionMetadataRepository",
+    "SQLiteMutationUnitOfWork",
     "SchemaMigration",
     "IntegrityIssue",
     "ForeignKeyViolation",
