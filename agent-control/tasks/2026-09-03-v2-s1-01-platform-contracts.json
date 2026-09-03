@@ -1,0 +1,55 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-01-platform-contracts",
+  "project_dir": "commerce-ops",
+  "objective": "创建 V2 组合根和纯 Application 合同层，冻结 Python 3.12、ExecutionContext、Role/Capability、稳定错误模型、DTO、Revision/Mutation Journal 元数据、Repository Protocol 与统一数据根配置；不得提前实现基础设施或入口。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/AGENTS.md",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/src/commerce_ops/__init__.py",
+    "commerce-ops/src/commerce_ops/config.py",
+    "commerce-ops/src/commerce_ops/application/__init__.py",
+    "commerce-ops/src/commerce_ops/application/contracts",
+    "commerce-ops/tests"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "ripley-ops",
+    "walmart-ops",
+    "falabella-ops",
+    "mercado-oauth-callback"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q"
+    ]
+  ],
+  "acceptance_criteria": [
+    "仅创建 allowlist 内文件；不修改既有项目、根架构合同或运行态",
+    "pyproject requires-python 为 >=3.12,<3.13，合同层只使用标准库，pytest 作为开发依赖",
+    "Capability 固定为 read、product.write、pricing.write、ai.invoke、channel.sync、channel.publish、admin；Viewer、Editor、Publisher、Admin 映射单调且 Viewer 不可发布",
+    "ExecutionContext 为不可变 DTO，包含 actor、source、capabilities、request_id、idempotency_key、triggered_by，并拒绝空身份或非法来源",
+    "错误模型使用稳定机器码、中文无关的结构化 details 和安全公开 message，不把 Domain Model 直接序列化给入口",
+    "冻结 RevisionMetadata 的设计必填字段和 restored_from_revision_id；MutationStatus 只包含 pending、completed、needs_review",
+    "Repository 仅定义 typing.Protocol/DTO，不包含 SQLite、文件 IO、shell 或渠道实现",
+    "RuntimeConfig 只从 COMMERCE_OPS_DATA_ROOT 与 COMMERCE_OPS_SECRETS_ROOT 解析；缺失、相同根或非法路径 fail-closed；默认 MAINTENANCE_READ_ONLY；不得创建或读取正式目录",
+    "测试全部使用 tmp_path/monkeypatch，不读取 workspace、state、secrets、媒体或生产数据",
+    "uv run --project commerce-ops pytest -q 全绿；Codex 另行运行 compile 与全量回归"
+  ]
+}
