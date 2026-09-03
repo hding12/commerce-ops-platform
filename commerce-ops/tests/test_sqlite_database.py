@@ -62,6 +62,17 @@ def _tables(path: str) -> set[str]:
         conn.close()
 
 
+def _triggers(path: str) -> set[str]:
+    conn = _raw(path)
+    try:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+    finally:
+        conn.close()
+
+
 def _ledger(path: str) -> list[tuple[int, str, str]]:
     conn = _raw(path)
     try:
@@ -187,20 +198,33 @@ def test_transaction_rejects_nesting_and_leaves_no_open_transaction(db_path) -> 
 def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
     db = SQLiteDatabase(db_path)
     assert db.schema_version() == 0
-    assert db.migrate() == (1,)
-    assert db.schema_version() == 1
-    # 只创建本阶段冻结的三张表；不虚构 Audit 等其他 V2 领域表
-    assert _tables(db_path) == {"schema_migrations", "mutation_journal", "product_revisions"}
+    assert db.migrate() == (1, 2)
+    assert db.schema_version() == 2
+    # S1-02 三张表 + S1-05A 两张表；audit 追加式 trigger 不属于 table
+    assert _tables(db_path) == {
+        "schema_migrations",
+        "mutation_journal",
+        "product_revisions",
+        "audit_events",
+        "system_state",
+    }
+    assert _triggers(db_path) == {"audit_events_no_update", "audit_events_no_delete"}
     assert db.migrate() == ()  # 幂等：重复执行不重复写
     ledger = _ledger(db_path)
-    assert len(ledger) == 1
+    assert len(ledger) == 2
     version, name, checksum = ledger[0]
     assert version == 1
     assert name == "create-mutation-journal-and-product-revisions"
-    registered = get_migrations()[0]
-    assert registered.version == 1
-    assert checksum == registered.checksum
-    assert name == registered.name
+    registered = get_migrations()
+    assert registered[0].version == 1
+    assert checksum == registered[0].checksum
+    assert name == registered[0].name
+    version, name, checksum = ledger[1]
+    assert version == 2
+    assert name == "create-audit-and-system-state"
+    assert registered[1].version == 2
+    assert checksum == registered[1].checksum
+    assert name == registered[1].name
 
     conn = _raw(db_path)
     try:
@@ -231,7 +255,7 @@ def test_migrate_fails_closed_on_unknown_higher_version(db_path) -> None:
     assert str(db_path) not in str(error)
     assert str(db_path) not in repr(error)
     # fail-closed：台账保持原状，没有部分写入
-    assert [row[0] for row in _ledger(db_path)] == [1, 99]
+    assert [row[0] for row in _ledger(db_path)] == [1, 2, 99]
 
 
 def test_migrate_fails_closed_on_checksum_drift(db_path) -> None:
@@ -262,17 +286,16 @@ def test_migrate_fails_closed_on_ledger_gap(db_path, monkeypatch) -> None:
     db = SQLiteDatabase(db_path)
     db.migrate()
     real = get_migrations()
-    patched = (
-        real[0],
-        SchemaMigration(version=2, name="fake-v2", statements=("SELECT 1",)),
-        SchemaMigration(version=3, name="fake-v3", statements=("SELECT 1",)),
+    fake = lambda version: SchemaMigration(  # noqa: E731
+        version=version, name=f"fake-v{version}", statements=("SELECT 1",)
     )
+    patched = (real[0], real[1], fake(3), fake(4))
     monkeypatch.setattr(migrations_module, "MIGRATIONS", patched)
-    third = patched[2]
+    fourth = patched[3]
     conn = _raw(db_path)
     conn.execute(
         "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
-        (3, third.name, third.checksum, _FIXED_TS),
+        (4, fourth.name, fourth.checksum, _FIXED_TS),
     )
     conn.close()
     with pytest.raises(ConfigurationError) as exc_info:
@@ -322,7 +345,7 @@ def test_migrate_rolls_back_failed_version(db_path, monkeypatch) -> None:
     assert _ledger(db_path) == []
     monkeypatch.undo()
     # 恢复真实注册表后可正常迁移（不残留半版状态）
-    assert db.migrate() == (1,)
+    assert db.migrate() == (1, 2)
     assert "partial_mig_test" not in _tables(db_path)
 
 
@@ -356,11 +379,90 @@ def test_concurrent_migrate_is_idempotent_and_both_succeed(db_path) -> None:
         thread.join(timeout=30)
 
     assert errors == []
-    assert sorted(results) == [(), (1,)]
-    # 台账只有一行，schema 就绪；再次 migrate 仍幂等
-    assert len(_ledger(db_path)) == 1
-    assert database_a.schema_version() == 1
+    assert sorted(results) == [(), (1, 2)]
+    # 台账只有两行，schema 就绪；再次 migrate 仍幂等
+    assert len(_ledger(db_path)) == 2
+    assert database_a.schema_version() == 2
     assert SQLiteDatabase(db_path).migrate() == ()
+
+
+# ------------------------------------------------------------ migration 2（S1-05A）
+
+
+def test_v1_ledger_upgrades_to_v2_without_reapplying_v1(db_path, monkeypatch) -> None:
+    """旧软件（只认识 version 1）迁移到 version 1 后，升级版软件只追加 version 2。"""
+    real = get_migrations()
+    v1 = real[0]
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", (v1,))
+    db = SQLiteDatabase(db_path)
+    assert db.migrate() == (1,)
+    assert db.schema_version() == 1
+    monkeypatch.undo()
+    # 升级到当前软件：只应用 version 2，不重放 version 1
+    assert db.migrate() == (2,)
+    assert db.schema_version() == 2
+    ledger = _ledger(db_path)
+    assert [row[0] for row in ledger] == [1, 2]
+    # version 1 的名称与 checksum 未变（已发布 migration 不被改写）
+    assert ledger[0][1] == real[0].name
+    assert ledger[0][2] == real[0].checksum
+    assert ledger[1][1] == "create-audit-and-system-state"
+    assert ledger[1][2] == real[1].checksum
+    assert _tables(db_path) == {
+        "schema_migrations",
+        "mutation_journal",
+        "product_revisions",
+        "audit_events",
+        "system_state",
+    }
+
+
+def test_migrate_fails_closed_on_v2_checksum_drift(db_path) -> None:
+    db = SQLiteDatabase(db_path)
+    db.migrate()
+    conn = _raw(db_path)
+    conn.execute(
+        "UPDATE schema_migrations SET checksum = ? WHERE version = 2", ("d" * 64,)
+    )
+    conn.close()
+    with pytest.raises(ConfigurationError) as exc_info:
+        db.migrate()
+    assert exc_info.value.details == {"reason": "checksum_drift", "version": 2}
+    # 台账未被部分改写
+    assert len(_ledger(db_path)) == 2
+
+
+def test_migrate_rolls_back_failed_v2_as_whole_batch(db_path, monkeypatch) -> None:
+    """version 2 失败时整批回滚：v1 的 DDL 与台账登记都不残留。"""
+    real = get_migrations()
+    v1 = SchemaMigration(
+        version=1,
+        name=real[0].name,
+        statements=real[0].statements,
+    )
+    broken_v2 = SchemaMigration(
+        version=2,
+        name="create-audit-and-system-state",
+        statements=(
+            "CREATE TABLE partial_v2_table (v INTEGER)",
+            "THIS IS NOT VALID SQL;",
+        ),
+    )
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", (v1, broken_v2))
+    db = SQLiteDatabase(db_path)
+    with pytest.raises(ConfigurationError):
+        db.migrate()
+    # 整批回滚：无半版表、无任何台账登记
+    assert "partial_v2_table" not in _tables(db_path)
+    assert "audit_events" not in _tables(db_path)
+    assert "system_state" not in _tables(db_path)
+    assert _ledger(db_path) == []
+    monkeypatch.undo()
+    # 恢复真实注册表后可完整迁移到 2
+    assert db.migrate() == (1, 2)
+    assert "partial_v2_table" not in _tables(db_path)
+    assert {"audit_events", "system_state"} <= _tables(db_path)
+    assert [row[0] for row in _ledger(db_path)] == [1, 2]
 
 
 # ------------------------------------------------------------ 完整性检查（只读）
@@ -424,8 +526,8 @@ def test_schema_version_does_not_create_missing_database(db_path) -> None:
     # 已迁移库仍返回正确版本（经只读连接查询）
     db.migrate()
     assert target.exists()
-    assert db.schema_version() == 1
-    assert SQLiteDatabase(db_path).schema_version() == 1
+    assert db.schema_version() == 2
+    assert SQLiteDatabase(db_path).schema_version() == 2
 
 
 def test_schema_version_reads_existing_unmigrated_database(db_path) -> None:

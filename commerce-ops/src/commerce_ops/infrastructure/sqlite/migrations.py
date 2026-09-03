@@ -15,9 +15,13 @@
   - 台账版本号不连续（缺失中间版本）；
   - 已应用版本的 name/checksum 与注册表不一致（checksum 漂移）。
 
-版本 1（``create-mutation-journal-and-product-revisions``）创建：
-``mutation_journal`` 与 ``product_revisions`` 两张领域表。审计、Files 等 V2 领域表
-尚未冻结，本阶段**不创建**。
+版本 1（``create-mutation-journal-and-product-revisions``）创建
+``mutation_journal`` 与 ``product_revisions`` 两张领域表。版本 2
+（``create-audit-and-system-state``，S1-05A）在末尾连续追加 ``audit_events``
+（含拒绝 UPDATE/DELETE 的 append-only trigger）与单行 ``system_state``。
+
+版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
+注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
 """
 
 from __future__ import annotations
@@ -121,6 +125,75 @@ CREATE TABLE product_revisions (
 )
 """
 
+# ---------------------------------------------------------------- 版本 2 DDL（S1-05A）
+
+_AUDIT_EVENTS_DDL = """
+CREATE TABLE audit_events (
+    event_id       TEXT PRIMARY KEY NOT NULL
+                   CHECK (event_id <> ''),
+    actor          TEXT NOT NULL
+                   CHECK (actor <> ''),
+    source         TEXT NOT NULL
+                   CHECK (source IN ('web', 'cli', 'worker')),
+    request_id     TEXT
+                   CHECK (request_id IS NULL OR request_id <> ''),
+    -- worker 事件必须记录触发者（与 ExecutionContext 合同一致）。
+    triggered_by   TEXT
+                   CHECK (triggered_by IS NULL OR triggered_by <> ''),
+    action         TEXT NOT NULL
+                   CHECK (action <> ''),
+    object_type    TEXT NOT NULL
+                   CHECK (object_type <> ''),
+    object_id      TEXT NOT NULL
+                   CHECK (object_id <> ''),
+    -- 确定性变更摘要（严格 JSON 文本，DTO 层保证；NULL 表示无摘要）。
+    change_summary TEXT,
+    result         TEXT NOT NULL
+                   CHECK (result IN ('success', 'failure', 'denied')),
+    reason         TEXT
+                   CHECK (reason IS NULL OR reason <> ''),
+    -- 定宽 UTC 文本（文本比较即时间比较，配合 ORDER BY 排序确定性）。
+    occurred_at    TEXT NOT NULL,
+    CHECK (source <> 'worker' OR triggered_by IS NOT NULL)
+)
+"""
+
+# append-only：数据库层拒绝 UPDATE/DELETE（审计只允许 INSERT）。
+_AUDIT_EVENTS_NO_UPDATE_DDL = """
+CREATE TRIGGER audit_events_no_update
+BEFORE UPDATE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events are append-only');
+END
+"""
+
+_AUDIT_EVENTS_NO_DELETE_DDL = """
+CREATE TRIGGER audit_events_no_delete
+BEFORE DELETE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events are append-only');
+END
+"""
+
+_SYSTEM_STATE_DDL = """
+CREATE TABLE system_state (
+    -- 单行表：id 固定为 1（新系统首启只读；写入仅由 Admin 显式门禁进入）。
+    id         INTEGER PRIMARY KEY
+               CHECK (id = 1),
+    mode       TEXT NOT NULL
+               CHECK (mode IN ('maintenance_read_only', 'write_enabled')),
+    updated_at TEXT,
+    updated_by TEXT
+               CHECK (updated_by IS NULL OR updated_by <> ''),
+    reason     TEXT
+               CHECK (reason IS NULL OR reason <> ''),
+    -- 更新元数据必须成对出现；write_enabled 必须记录谁在何时开启。
+    CHECK ((updated_at IS NULL) = (updated_by IS NULL)),
+    CHECK (mode <> 'write_enabled' OR (updated_at IS NOT NULL AND updated_by IS NOT NULL))
+)
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -159,6 +232,16 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _MUTATION_JOURNAL_DDL,
             _UQ_MUTATION_JOURNAL_IDEMPOTENCY_KEY_DDL,
             _PRODUCT_REVISIONS_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=2,
+        name="create-audit-and-system-state",
+        statements=(
+            _AUDIT_EVENTS_DDL,
+            _AUDIT_EVENTS_NO_UPDATE_DDL,
+            _AUDIT_EVENTS_NO_DELETE_DDL,
+            _SYSTEM_STATE_DDL,
         ),
     ),
 )
