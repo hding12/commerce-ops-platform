@@ -20,8 +20,10 @@ S1-04C2C、S1-05 与后续阶段）。
   决策函数）。
 - ``storage`` 子模块（S1-04C2A）：``MutationIntentRepository``（immutable intent
   只读 Port：只暴露 ``get``，禁止公开 create/update/delete 以免绕过 UoW）与
-  ``MutationUnitOfWork``（``create_pending`` / ``finalize_success`` 两个单事务原子
-  合同；completed_at 由调用方显式提供，合同不读取时钟）。
+  ``MutationUnitOfWork``（``create_pending(intent, journal, artifact)`` /
+  ``finalize_success`` 两个单事务原子合同；artifact 必须是 Files Port
+  ``plan(snapshot)`` 的结果，UoW 不自行派生 payload_ref；completed_at 由调用方
+  显式提供，合同不读取时钟）。
 
 依赖纪律：只用 Python 标准库与既有 ``application.contracts`` / S1-05A
 ``application.audit`` 公共合同/内部清洗规则；**不导入** infrastructure / SQLite /

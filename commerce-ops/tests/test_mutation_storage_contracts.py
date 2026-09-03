@@ -2,15 +2,17 @@
 
 覆盖：``MutationIntentRepository``（runtime_checkable Protocol，只暴露
 ``get(mutation_id)``，禁止公开 create/update/delete 以免绕过 UoW）与
-``MutationUnitOfWork``（固定 ``create_pending(intent, journal)`` /
+``MutationUnitOfWork``（固定 ``create_pending(intent, journal, artifact)`` /
 ``finalize_success(metadata, audit_event, completed_at)``）的公共导出、精确
 协议属性集、方法签名与类型引用、runtime 结构性 conform / non-conform、docstring
-冻结语义（同事务原子、journal 必须 pending、payload_ref 非空且与
-``RevisionSnapshotRepository.plan`` 一致、mutation/operation/idempotency 一致、
-冲突用既有稳定错误类型；finalize_success 的 metadata 目标 mutation、完成 Audit
-必须为该 mutation 的 success 完成事件、任一步失败整体回滚、completed_at 由调用方
-显式提供 timezone-aware、合同不读取时钟、不定义路径/SQL/序列化），以及模块只含
-标准库与既有 Application DTO/Protocol 导入、没有任何实现代码或调用。
+冻结语义（同事务原子、journal 必须 pending、artifact 必须是 Files Port
+``RevisionSnapshotRepository.plan(snapshot)`` 的结果、
+``journal.payload_ref == artifact.payload_ref``、artifact 的 product/revision
+身份与两份内容哈希同 intent、mutation/operation/idempotency 一致、冲突用既有
+稳定错误类型；finalize_success 的 metadata 目标 mutation、完成 Audit 必须为该
+mutation 的 success 完成事件、任一步失败整体回滚、completed_at 由调用方显式提供
+timezone-aware、合同不读取时钟、不定义路径/SQL/序列化），以及模块只含标准库与
+既有 Application DTO/Protocol 导入、没有任何实现代码或调用。
 
 本测试只用内存对象与模块源码 AST 静态检查，不执行任何 IO；不读取或写入任何正式
 data root、workspace、state、secrets、日志或媒体文件。
@@ -34,6 +36,7 @@ from commerce_ops.application.contracts import (
     MutationJournalRecord,
     MutationStatus,
     RevisionMetadata,
+    StagedRevisionArtifact,
 )
 from commerce_ops.application.mutation import (
     MutationIntent,
@@ -218,7 +221,10 @@ class _NoGetRepository:
 
 class _FakeUnitOfWork:
     def create_pending(
-        self, intent: MutationIntent, journal: MutationJournalRecord
+        self,
+        intent: MutationIntent,
+        journal: MutationJournalRecord,
+        artifact: StagedRevisionArtifact,
     ) -> MutationJournalRecord:
         return journal
 
@@ -243,7 +249,10 @@ class _UnitOfWorkMissingCreate:
 
 class _UnitOfWorkMissingFinalize:
     def create_pending(
-        self, intent: MutationIntent, journal: MutationJournalRecord
+        self,
+        intent: MutationIntent,
+        journal: MutationJournalRecord,
+        artifact: StagedRevisionArtifact,
     ) -> MutationJournalRecord:
         return journal
 
@@ -290,12 +299,13 @@ def test_create_pending_signature() -> None:
     hints = get_type_hints(MutationUnitOfWork.create_pending)
     assert hints["intent"] is MutationIntent
     assert hints["journal"] is MutationJournalRecord
+    assert hints["artifact"] is StagedRevisionArtifact
     assert hints["return"] is MutationJournalRecord
     params = inspect.signature(MutationUnitOfWork.create_pending).parameters
-    assert list(params) == ["self", "intent", "journal"]
-    # 两个参数都必须由调用方提供（无缺省）
-    assert params["intent"].default is inspect.Parameter.empty
-    assert params["journal"].default is inspect.Parameter.empty
+    assert list(params) == ["self", "intent", "journal", "artifact"]
+    # 三个参数都必须由调用方提供（无缺省）
+    for name in ("intent", "journal", "artifact"):
+        assert params[name].default is inspect.Parameter.empty
 
 
 def test_finalize_success_signature() -> None:
@@ -331,8 +341,15 @@ def test_create_pending_docstring_freezes_atomic_semantics() -> None:
         "原子",
         "pending",
         "PENDING",
+        "artifact",
+        "StagedRevisionArtifact",
         "payload_ref",
         "plan",
+        "product_key",
+        "revision_id",
+        "product_sha256",
+        "media_manifest_sha256",
+        "相同",
         "mutation_id",
         "operation",
         "idempotency",
@@ -343,6 +360,41 @@ def test_create_pending_docstring_freezes_atomic_semantics() -> None:
         "InvalidStateError",
     ):
         assert token in doc, f"create_pending docstring must freeze: {token}"
+
+
+def test_create_pending_docstring_freezes_plan_artifact_invariants() -> None:
+    """Codex 收紧合同：create_pending 必须显式接收 Files Port plan 的 artifact。
+
+    docstring 必须冻结：artifact 出自 ``RevisionSnapshotRepository.plan(snapshot)``
+    （本层不自行派生 payload_ref）；``journal.payload_ref == artifact.payload_ref``；
+    artifact 的 product_key/revision_id/两份 sha256 与 intent 相同；
+    journal/intent 的 mutation_id/operation/idempotency 一致。
+    """
+    doc = MutationUnitOfWork.create_pending.__doc__ or ""
+    # artifact 出处：Files Port plan(snapshot) 的结果，UoW 不复制 Files 派生算法
+    assert "RevisionSnapshotRepository.plan" in doc
+    assert "plan(snapshot)" in doc
+    assert "不自行派生" in doc
+    # payload_ref 一致性：journal.payload_ref == artifact.payload_ref（且非空）
+    assert "journal.payload_ref" in doc
+    assert "artifact.payload_ref" in doc
+    # artifact 与 intent 的身份/哈希一致：product_key / revision_id / 两份 sha256
+    for token in (
+        "``product_key``",
+        "``revision_id``",
+        "``product_sha256``",
+        "``media_manifest_sha256``",
+        "相同",
+    ):
+        assert token in doc
+    # journal/intent 幂等键与 mutation 身份一致
+    assert "mutation_id" in doc
+    assert "operation" in doc
+    assert "idempotency_key" in doc
+    assert "一致" in doc
+    # 冲突仍用既有稳定错误类型
+    assert "ConflictError" in doc
+    assert "IdempotencyConflictError" in doc
 
 
 def test_finalize_success_docstring_freezes_atomic_semantics() -> None:
