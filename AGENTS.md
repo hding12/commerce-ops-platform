@@ -4,7 +4,7 @@
 
 本仓库将收敛为 **commerce-ops-platform** 私有 monorepo（GitHub 私有仓库名 `commerce-ops-platform`）；本地目录名暂仍为 `mercado-ops`，重命名推迟到 Git 基线、路径解耦与正式运行态迁移完成后。
 
-Git 根位于本文件所在目录。Git 初始化仍受 Stage 0 门禁约束，未通过前不得假设可用 branch、worktree、commit 或 `git diff` 回滚。
+Git 根位于本文件所在目录。Stage 0 Git 门禁已经通过；代理任务仍必须使用独立 branch/worktree 或经批准的隔离副本，不能直接在正式工作树实施普通代码修改。
 
 V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威设计合同）与 `plans/2026-09-02-commerce-ops-platform-v2-implementation.md`（分阶段实施计划）。任何对 V2 架构决策的改动都必须由 Codex 主代理审核并避免与用户已确认决策冲突；本文档只作执行/协作约束，不替代 V2 架构决策。
 
@@ -69,7 +69,7 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 - 负责复杂 Debug、风险判断、任务合同和最终验收。
 - 决定是否把代理生成的补丁应用到正式源码；正式应用补丁由 Codex 单独完成并再次测试。
 - 不把未经审核的代理输出直接视为完成。
-- 管理 pi-web 替代执行链路的隔离副本与验收（见下）。
+- 管理 pi-web 执行链路的任务拆分、隔离 worktree、Session 生命周期与验收（见下）。
 
 ### Luna 协作代理
 
@@ -83,37 +83,33 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 - 用户明确选择 Luna 平替 Pi 时，可以承担拆解后的普通代码修改；写入范围仍须由 Codex 预先限定，最终补丁仍由 Codex 审查和验收。
 - 未被明确授权为代码执行者时，禁止修改源码、商品库、缓存、state 和 secrets。
 
-### Pi + DeepSeek 代码代理（scripts/agents/pi-task 隔离链路，保留）
+### Pi + DeepSeek 代码代理（pi-web 唯一启动链路）
 
 - 使用全局 Pi Coding Agent，provider 为 `deepseek`，普通代码模型为 `deepseek-v4-flash`。
 - 负责明确拆解后的普通代码修改、搜索、测试、格式化、批处理和简单重构。
-- 必须通过 `scripts/agents/pi-task <task-contract.json>` 在隔离源码副本中工作。
+- 所有 Pi + DeepSeek 子代理必须通过 pi-web 启动；当前服务与 API 基地址固定为 `http://localhost:8505/`（等价回环地址 `http://127.0.0.1:8505/`）。不得绕过 pi-web 直接启动 Pi 代码 Session。
+- 每个 Session 必须在 Codex 预先创建的独立 Git worktree 或等价隔离副本中工作；不得把正式工作树作为 Session `cwd`。
 - 只能修改任务合同 `allowed_write_paths` 中的文件。
 - 不得直接在正式源码、正式商品库或生产运行态中写入。
 - 不得自行改变架构合同、认证、生产 gate 或依赖版本，除非任务合同明确授权。
-- **本链路继续保留，不可删除**；仍是经隔离副本 + 文件指纹门禁的执行通道之一。
 
-### Codex DeepSeek Custom Subagent
+### 任务拆分与并行调度
 
-- 使用 Codex 原生 custom agent 和 `deepseek-v4-flash`，通过用户级 DeepSeek provider 运行，不经过 Pi。
-- 可选档位为 `deepseek_flash_low`、`deepseek_flash_medium`、`deepseek_flash_high`；分别用于机械搜索/格式化/简单测试、普通实现与调试、较复杂但边界明确的实现与排障。
-- 用户选择 DeepSeek custom subagent 但未指定档位时，默认使用 `deepseek_flash_medium`；Codex 可建议其他档位，但不得无故提高推理强度。
-- 该链路继承父线程 sandbox 和权限，可在当前工作区直接执行任务，不具备 Pi 隔离副本与任务运行器的额外文件门禁。Codex 必须先限定写入范围、禁止路径和验收标准，再生成子代理。
-- 不得读取或修改 secrets、生产 state、订单/买家数据和生产日志，不得执行生产 API 写入；不得自行改变架构合同、认证、生产 gate 或依赖版本。
-- 不承担架构决策、风险决策或最终验收；所有修改必须由 Codex 复查并运行相关验证。
+- Codex 在派发前必须把任务尽可能拆成边界明确、写集不重叠、可独立验收的最小子任务；不得把本可解耦的工作捆绑成单一长 Session。
+- 依赖已冻结且写集不重叠的子任务应直接并行启动，不需要等待前一个 Session 完成；共享接口、同一文件或未冻结合同之间设置串行屏障。
+- Pi + DeepSeek 的最大并行数量为 **6 个 Session**。有足够独立任务时应尽量利用并行容量；不足 6 个时不得为凑数制造重复任务或拆出无验收价值的任务。
+- 每个并行 Session 必须有独立任务合同、独立隔离 worktree、独立 `allowed_write_paths`，并由 Codex 分别验收后再按依赖顺序合并。
 
 ### 执行代理选择
 
-- Pi、Luna、Codex DeepSeek custom subagent 与 pi-web 是可选执行链路，但都不是最终验收者。
-- 用户已经指定其中一条链路时，Codex 按用户选择调度；用户选择 DeepSeek custom subagent 时按指定档位运行，未指定档位则使用 `deepseek_flash_medium`。
+- 普通代码实施统一使用 pi-web 启动的 Pi + DeepSeek；Luna 仅按上文承担只读检查、事实核对与测试，Codex 负责方案、复杂 Debug 和最终验收。
 - 委派 Luna 时，Codex 必须在委托说明中写明档位选择的理由（low/medium/high/max），不得无故抬高或默认 max。Luna 仍不承担最终验收。
 - 用户未指定时，小型只读或局部任务可由 Codex 自行处理。
-- 大规模任务开始前，如果用户未选择执行链路，必须询问用户选择 Pi、Luna、Codex DeepSeek custom subagent 或 pi-web，不得自动决定或默认选择。
-- 大规模任务包括任一情形：预计修改超过 3 个文件、跨项目或跨层合同变化、批量数据处理、预计执行超过 30 分钟，或需要运行多个项目全量测试。
+- 大规模任务默认按本文件的 pi-web 链路拆分执行，不再询问其他 DeepSeek 接入方式。大规模任务包括任一情形：预计修改超过 3 个文件、跨项目或跨层合同变化、批量数据处理、预计执行超过 30 分钟，或需要运行多个项目全量测试。
 
-## Pi / 隔离代理任务合同
+## Pi-web / 隔离代理任务合同
 
-每个隔离任务（pi-task 或 pi-web Session）必须声明：
+每个 pi-web Session 必须声明：
 
 - `task_id`
 - `project_dir`
@@ -126,20 +122,17 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 
 任务目标必须具体，修改路径必须最小化。不存在明确验收标准时，不得委派写任务。
 
-`scripts/agents/pi-task` 链路的 baseline/worktree 位于 `/private/tmp/mercado-ops-pi-work/<task_id>/`，审计报告位于 `workspace/agent-runs/pi/<task_id>/`。Pi 使用 macOS 文件系统沙箱、临时 HOME 和净化环境，不开放 `bash`。验证命令在独立无网络沙箱中执行，当前只接受受限形态的 `pytest` 和 `ruff`。
+隔离 worktree 默认位于 `/private/tmp/mercado-ops-worktrees/<task-id>/`。Session 只接收该 worktree 作为 `cwd`；正式补丁由 Codex 审查后通过本地 Git 合并，并在正式工作树再次执行验证。
 
-## pi-web 替代执行链路（用户已明确批准）
-
-适用于 pi-web 环境的普通代码执行。该链路替代/并行于 scripts/agents/pi-task，二者均按同样合同纪律执行，pi-task 链路不删除。
+## pi-web Session 生命周期
 
 生命周期与纪律：
 
 - **隔离副本**：Codex 在派发前先创建**不含敏感/运行态**的隔离副本（不含 secrets、正式 state、日志、媒体、生产数据、`.env`）。pi-web 代理只在该副本中工作。
-- **Session ↔ Project 一对一登记**：每个 pi-web Session 必须先在副本中登记**一对一**的 Project（一个 Session 只对应一个 Project），不得多 Session 共享同一写集。
-- **Project 注册必须串行且读回确认**（已实测约束）：Project 注册 API 必须串行执行，并在创建 Session 前读取项目列表确认已持久化。实测曾发生并发 `POST /projects` 返回成功却丢失两个项目；不得依赖并发注册的返回结果。
+- **直接创建 Session**：当前 pi-web 已提供 Session Monitor，直接以隔离 worktree 的 `cwd` 创建 Session；不创建、不关联 Project。
 - **写路径与禁止路径锁定**：`allowed_write_paths` 与 `forbidden_paths` 必须在 prompt 中显式锁定并传予 Session。
-- **验收后关闭/归档**：Codex 审查并验收该 Session 的输出后，关闭/归档对应 Session，再删除对应 Project；验收不通过不得关闭归档为“完成”，应让 Session 修正或终止。
-- **并行边界**：**Session 执行**可并行；但多个 pi-web Session 只有在写集**不重叠**且各自任务合同**冻结**时才可并行，共享接口/同一文件设串行屏障；**Project 注册一律串行**，不并行。
+- **验收后关闭/归档**：Codex 审查并验收该 Session 的输出后关闭/归档 Session，再删除对应隔离 worktree 与临时 branch；验收不通过应让原 Session 修正或明确终止，不能表述为最终完成。
+- **并行边界**：最多并行 6 个 Session；写集不重叠且合同冻结的任务直接并行，共享接口/同一文件设置串行屏障。
 - **写约束**：pi-web 代理只能修改合同 `allowed_write_paths` 内的文件；**不能直接写正式源码**，不能修改 secrets/正式 state/生产运行态；**不能做最终验收**（最终验收仅由 Codex 执行）。
 - **不能自行改变架构合同、认证、生产 gate 或依赖版本**，除非任务合同明确授权。
 - 任务完成后交付：实际修改文件清单与补丁、执行命令与退出码、定向测试与相关全量测试结果、不变量与越界写入检查、已知风险与未完成项、未读取/未修改敏感路径声明。
@@ -164,11 +157,11 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 5. Web 改动经过真实浏览器交互验证，不能只检查 HTML 字符串。
 6. 写操作具备失败回滚、幂等性和路径越权测试。
 
-`scripts/agents/pi-task` 运行器的 `ready_for_codex_review` 仅表示机器门禁通过，其 `final_acceptance` 固定为 `false`，不得表述为任务最终完成。pi-web **没有** `final_acceptance` 等固定状态字段；pi-web 的完成状态不等于 Codex 最终验收——验收仍须由 Codex 审查后另行给出。
+pi-web 的 Session 完成状态不等于 Codex 最终验收；只有 Codex 完成补丁审查、越界检查和正式环境回归后才能给出通过结论。
 
 ## 当前基础设施限制
 
-当前工作区没有可依赖的 Git 根目录；Git 初始化受 Stage 0 门禁约束。不得假设可以使用 branch、worktree、commit 或 `git diff` 回滚。写任务采用隔离副本和文件指纹检查；正式应用补丁由 Codex 单独完成并再次测试。
+当前工作区已建立可用的本地 Git 根并通过 Stage 0 门禁。Pi 写任务仍采用独立 branch/worktree；正式应用补丁由 Codex 单独完成并再次测试。远端私有仓库与远程推送仍须用户另行明确授权。
 
 ## 文档语言
 
