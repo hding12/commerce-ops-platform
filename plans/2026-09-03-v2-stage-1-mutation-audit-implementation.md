@@ -110,10 +110,10 @@ Wave 2 中，S1-04C 先冻结执行器公开面；随后 S1-04D 与 S1-05B 可�
 
 **合同：**
 
-- `AuditEvent` 为不可变 DTO，至少包含 event id、actor/source/request id、action、对象类型/ID、确定性变更摘要、结果、原因、发生时间及 worker 的 `triggered_by`。
+- `AuditEvent` 为深度不可变 DTO，至少包含 event id、actor/source/request id、action、对象类型/ID、确定性变更摘要、结果、原因、发生时间及 worker 的 `triggered_by`；worker 的 actor 必须为 `system:<job_type>`。
 - 审计 Repository 只允许 append/get/list；SQLite 对 `audit_events` 的 UPDATE/DELETE 用 trigger 拒绝，普通浏览不在本阶段写审计。
-- 变更摘要只接收 JSON 安全结构并在构造时深拷贝；不得保存异常 `repr`、路径、SQL、token 或任意 secret。
-- `SystemRuntimeState` 默认 `maintenance_read_only`；系统状态表持久化当前模式、更新时间、操作者和原因。本任务只提供存储 Port，不实现 Admin 授权或迁移验收门禁。
+- 变更摘要只接收 JSON 安全结构并递归冻结；公开读取/序列化返回独立副本；递归拒绝 token、authorization、cookie、secret、password、credential 等敏感键，不得保存异常 `repr`、路径或 SQL。
+- `SystemRuntimeState` 默认 `maintenance_read_only`；系统状态表持久化当前模式、更新时间、操作者和原因，`write_enabled` 必须带非空原因。本任务只提供存储 Port，不实现 Admin 授权或迁移验收门禁。
 - migration 2 同时创建 `audit_events`、append-only triggers 和 `system_state`；迁移版本连续、checksum 稳定、失败整体回滚。
 
 **TDD Steps:**

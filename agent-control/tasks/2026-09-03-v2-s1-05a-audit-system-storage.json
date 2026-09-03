@@ -59,11 +59,13 @@
   ],
   "acceptance_criteria": [
     "只修改 allowlist；migration/schema 写入仅发生在本任务，且 migration 2 连续追加，绝不修改已发布 migration 1 的名称、SQL 或 checksum",
-    "AuditEvent 为 frozen+slots DTO，至少包含 event_id、ExecutionContext 派生身份、action、object_type/object_id、JSON 安全 change_summary、result、reason、occurred_at；构造时深拷贝可变输入并拒绝非有限数值/非法嵌套",
+    "AuditEvent 为 frozen+slots 且递归深度不可变 DTO，至少包含 event_id、ExecutionContext 派生身份、action、object_type/object_id、JSON 安全 change_summary、result、reason、occurred_at；构造时冻结可变输入，公开读取/序列化返回独立副本，并拒绝非有限数值/非法嵌套",
+    "worker 审计必须同时满足 actor=system:<job_type> 与 triggered_by 非空；change_summary 递归拒绝 token/access_token/refresh_token/authorization/cookie/secret/client_secret/api_key/password/credential 等敏感键；repr 不输出动态摘要、原因或身份值",
     "审计 Port 只提供 append/get/list；audit_events 表及 trigger 拒绝 UPDATE/DELETE，事件排序确定，重复 event_id 冲突，损坏行 fail-closed",
     "审计数据不得自动捕获异常 repr、路径、SQL、token、cookie、认证头或 secret；公开存储错误沿用稳定 CommerceOpsError 且不泄漏底层细节",
-    "SystemRuntimeState 只允许 maintenance_read_only 和 write_enabled；状态缺失时 Repository 返回 maintenance_read_only，不因环境变量或重启自动启用写入",
-    "system_state 持久化模式、updated_at、updated_by、reason；Repository 提供确定读取与原子替换，但本任务不做 Capability/Admin/迁移报告校验，这些由 S1-05B Application gate 实现",
+    "SystemRuntimeState 只允许 maintenance_read_only 和 write_enabled；状态缺失时 Repository 返回 maintenance_read_only，不因环境变量或重启自动启用写入；write_enabled 必须携带更新时间、操作者和非空原因",
+    "system_state 持久化模式、updated_at、updated_by、reason，数据库 CHECK 同步强制 write_enabled 原因；Repository 提供确定读取与原子替换，但本任务不做 Capability/Admin/迁移报告校验，这些由 S1-05B Application gate 实现",
+    "存储 JSON 解码拒绝重复键与非有限值；Audit/System Repository 构造校验 SQLiteDatabase 类型，损坏/篡改行统一 fail-closed",
     "migration 2 创建 audit_events、append-only triggers 和 system_state；测试覆盖新库直达 2、1 到 2、重复 migrate、并发 migrate、checksum 漂移、未知高版本和失败整体回滚",
     "测试只使用 tmp_path SQLite，不读取或写入正式 data root、workspace、state、secrets、日志或媒体",
     "定向测试和 commerce-ops 全量测试全绿；报告实际命令/退出码、改动文件、越界检查、风险及敏感路径未读取声明"
