@@ -2,7 +2,7 @@
   "schema_version": "1",
   "task_id": "2026-09-03-v2-s1-04a-mutation-contracts",
   "project_dir": "commerce-ops",
-  "objective": "实现 Stage 1 的纯 Application Mutation 合同与确定性恢复决策：冻结 MutationRequest/MutationResult/RecoveryFacts/RecoveryAction，使用无 IO 真值表决定 resume_commit、mark_completed 或 mark_needs_review；不实现锁、Repository、执行器、审计或入口。",
+  "objective": "实现 Stage 1 的纯 Application Mutation 合同与确定性恢复决策：冻结 MutationRequest/MutationIntent/MutationResult/RecoveryFacts/RecoveryAction，使用无 IO 真值表决定 resume_commit、mark_completed 或 mark_needs_review；不实现锁、Repository、执行器、审计或入口。",
   "mode": "write",
   "thinking": "high",
   "allowed_write_paths": [
@@ -47,9 +47,11 @@
   "acceptance_criteria": [
     "只修改 allowlist；新包只依赖 Python 标准库和既有 application.contracts，不导入 infrastructure、SQLite、Files 实现、Web、CLI、Worker 或渠道代码",
     "MutationRequest 和 MutationResult 为 frozen+slots DTO；组合既有 ExecutionContext/RevisionSnapshot，校验 mutation_id、operation、revision_number、父修订/回滚源、有限非负 lock_wait_seconds 与跨字段不变量",
+    "MutationIntent 为 frozen+slots 可持久恢复意图，由 MutationRequest 纯转换产生；包含重建 Revision/Audit 所需 context、身份、revision 序号/父链、内容哈希与原因，但不含 snapshot bytes、路径或 Repository",
     "DTO 不存储文件路径、Repository 实例、任意异常对象或秘密值；公开 repr/错误不得泄漏调用方输入、路径或底层异常",
-    "RecoveryFacts 只表达 journal/staged/authority/metadata 的持久事实、身份和哈希一致性，不执行 IO；RecoveryAction 为有限枚举并携带稳定非敏感 reason code",
-    "decide_recovery 是无副作用纯函数；只有 product/revision/mutation/payload/hash 证据一致时允许 resume_commit 或 mark_completed，缺失关键证据、冲突或未知组合一律 mark_needs_review",
+    "RecoveryFacts 只表达 journal/intent/staged/authority/metadata 的持久事实、身份和哈希一致性，不执行 IO；RecoveryAction 为有限枚举并携带稳定非敏感 reason code",
+    "decide_recovery 是无副作用纯函数；只有 intent 存在且 journal→intent→staged→authority/metadata 的 operation/idempotency/mutation/product/revision/payload/hash 证据一致时允许 resume_commit 或 mark_completed，缺失关键证据、冲突或未知组合一律 mark_needs_review",
+    "MutationRequest/MutationIntent/MutationResult 的 repr 不包含动态调用方输入、自由文本或 snapshot 内容；超大整数等边界输入必须转换为稳定应用错误，不泄漏 OverflowError",
     "参数化真值表覆盖 staged/authority/metadata 的存在、缺失、匹配、身份冲突、哈希冲突和重复恢复；相同输入结果确定",
     "测试只用内存对象，不读取或写入正式 data root、workspace、state、secrets 或媒体",
     "定向测试和 commerce-ops 全量测试全绿；报告实际命令/退出码、改动文件、越界检查、风险及敏感路径未读取声明"

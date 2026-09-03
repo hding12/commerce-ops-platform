@@ -54,10 +54,11 @@ Wave 2 中，S1-04C 先冻结执行器公开面；随后 S1-04D 与 S1-05B 可�
 **合同：**
 
 - `MutationRequest` 为不可变 DTO，组合 `ExecutionContext`、`RevisionSnapshot` 与 revision 元数据输入；`mutation_id`、`operation`、`revision_number`、`parent_revision_id`、`change_reason`、`restored_from_revision_id` 在构造时校验。
+- `MutationIntent` 是可持久化恢复意图：保存重建 Revision/Audit 所需的 context、身份、序号、父链、内容哈希和原因，但不保存 snapshot bytes、路径或 Repository；由 `MutationRequest` 纯转换产生。
 - `MutationResult` 至少返回 `mutation_id`、`revision_id`、终态、是否幂等重放和锁等待秒数；等待值必须有限且非负。
-- `RecoveryFacts` 只表达持久事实：journal、staged artifact、权威 snapshot、revision metadata 是否存在及其身份/哈希是否一致。
+- `RecoveryFacts` 只表达持久事实：journal、mutation intent、staged artifact、权威 snapshot、revision metadata 是否存在及其身份/哈希是否一致。
 - `RecoveryAction` 固定为可证明的有限动作，例如 `resume_commit`、`mark_completed`、`mark_needs_review`；不得把路径或 Repository 放入 DTO。
-- `decide_recovery(facts)` 为无 IO 纯函数。只有身份、哈希与 mutation 关联全部一致时才允许继续或完成；缺失关键证据、冲突、未知组合一律 `mark_needs_review` 并返回稳定 reason code。
+- `decide_recovery(facts)` 为无 IO 纯函数。只有 intent 存在，且 journal→intent→staged→authority/metadata 的 operation、idempotency、mutation、身份、哈希全部一致时才允许继续或完成；缺失 intent/关键证据、冲突、未知组合一律 `mark_needs_review` 并返回稳定 reason code。
 
 **TDD Steps:**
 
@@ -76,7 +77,7 @@ Wave 2 中，S1-04C 先冻结执行器公开面；随后 S1-04D 与 S1-05B 可�
 
 **合同：**
 
-- `GlobalWriteLock` 构造时接收明确 lock file 路径；不读取环境变量，不修改 `DataPaths`。
+- `GlobalWriteLock` 构造时只接收绝对 lock file 路径，避免 CLI/Worker 不同 cwd 获得不同锁；不读取环境变量，不修改 `DataPaths`。
 - 使用 `fcntl.flock(LOCK_EX)` 实现跨进程互斥；上下文管理器返回有限、非负的 `wait_seconds`。
 - 锁文件使用限制性权限并拒绝符号链接；异常和业务回调失败必须释放锁。
 - 同线程/同实例的重入语义必须明确并测试，首版优先 fail-closed 拒绝重入。
@@ -137,10 +138,11 @@ Wave 2 中，S1-04C 先冻结执行器公开面；随后 S1-04D 与 S1-05B 可�
 2. 获取全局写锁并记录等待时间。
 3. 在锁内执行 Capability、维护模式、source revision 与业务 precondition 重校验。
 4. 先处理 idempotency key：相同请求返回既有结果；相同 key 不同 mutation/payload 抛 `idempotency_conflict`。
-5. stage Revision，创建 pending journal 并保存不透明 `payload_ref`。
-6. promote 权威 Revision；在 SQLite 事务语义允许范围内追加 Revision metadata 与 Audit。
-7. journal 标记 completed；成功后再尽力清理 staging，清理失败不得把已完成事务改成失败。
-8. 任一步失败保留足够恢复证据，不伪造 completed。
+5. 在同一 SQLite 事务内持久化 immutable Mutation Intent 与 pending journal；intent 必须先于任何可恢复文件状态存在，journal 保存不透明 `payload_ref`。
+6. stage Revision，并校验 intent 与 staged artifact 的身份/哈希一致。
+7. promote 权威 Revision；在 SQLite 事务语义允许范围内追加 Revision metadata 与 Audit。
+8. journal 标记 completed；成功后再尽力清理 staging，清理失败不得把已完成事务改成失败。
+9. 任一步失败保留足够恢复证据，不伪造 completed。
 
 测试用内存 fake/临时 SQLite/临时 Files 注入每一个边界；不得 monkeypatch 掉核心不变量。
 
@@ -150,7 +152,7 @@ Wave 2 中，S1-04C 先冻结执行器公开面；随后 S1-04D 与 S1-05B 可�
 - Create: `commerce-ops/src/commerce_ops/application/mutation/recovery_service.py`
 - Test: `commerce-ops/tests/test_mutation_recovery_service.py`
 
-- 按 `created_at` 顺序扫描 pending；逐条读取 staged、authority 和 metadata，调用 S1-04A 纯决策。
+- 按 `created_at` 顺序扫描 pending；逐条读取 intent、staged、authority 和 metadata，调用 S1-04A 纯决策。
 - 恢复必须幂等；重复启动不得创建重复 Revision/Audit。
 - 无法证明安全时标 `needs_review`，稳定 reason code 写入 journal；不删除冲突证据。
 - 单条损坏不得让后续条目被静默跳过；返回结构化恢复汇总。
