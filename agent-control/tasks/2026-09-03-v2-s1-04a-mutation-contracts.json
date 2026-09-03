@@ -1,0 +1,57 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04a-mutation-contracts",
+  "project_dir": "commerce-ops",
+  "objective": "实现 Stage 1 的纯 Application Mutation 合同与确定性恢复决策：冻结 MutationRequest/MutationResult/RecoveryFacts/RecoveryAction，使用无 IO 真值表决定 resume_commit、mark_completed 或 mark_needs_review；不实现锁、Repository、执行器、审计或入口。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/mutation",
+    "commerce-ops/tests/test_mutation_application_contracts.py",
+    "commerce-ops/tests/test_mutation_recovery_decisions.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env",
+    "commerce-ops/src/commerce_ops/application/contracts",
+    "commerce-ops/src/commerce_ops/config.py",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "ripley-ops",
+    "walmart-ops",
+    "falabella-ops",
+    "mercado-oauth-callback"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "tests/test_mutation_application_contracts.py",
+      "tests/test_mutation_recovery_decisions.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；新包只依赖 Python 标准库和既有 application.contracts，不导入 infrastructure、SQLite、Files 实现、Web、CLI、Worker 或渠道代码",
+    "MutationRequest 和 MutationResult 为 frozen+slots DTO；组合既有 ExecutionContext/RevisionSnapshot，校验 mutation_id、operation、revision_number、父修订/回滚源、有限非负 lock_wait_seconds 与跨字段不变量",
+    "DTO 不存储文件路径、Repository 实例、任意异常对象或秘密值；公开 repr/错误不得泄漏调用方输入、路径或底层异常",
+    "RecoveryFacts 只表达 journal/staged/authority/metadata 的持久事实、身份和哈希一致性，不执行 IO；RecoveryAction 为有限枚举并携带稳定非敏感 reason code",
+    "decide_recovery 是无副作用纯函数；只有 product/revision/mutation/payload/hash 证据一致时允许 resume_commit 或 mark_completed，缺失关键证据、冲突或未知组合一律 mark_needs_review",
+    "参数化真值表覆盖 staged/authority/metadata 的存在、缺失、匹配、身份冲突、哈希冲突和重复恢复；相同输入结果确定",
+    "测试只用内存对象，不读取或写入正式 data root、workspace、state、secrets 或媒体",
+    "定向测试和 commerce-ops 全量测试全绿；报告实际命令/退出码、改动文件、越界检查、风险及敏感路径未读取声明"
+  ]
+}

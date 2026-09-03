@@ -1,0 +1,56 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04b-global-write-lock",
+  "project_dir": "commerce-ops",
+  "objective": "实现 Stage 1 全局跨进程写锁：基于 fcntl.flock 的短时提交互斥、锁等待时间、异常释放、符号链接与权限防护；不实现 Mutation、审计、SQLite migration 或业务工作。",
+  "mode": "write",
+  "thinking": "medium",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/locking",
+    "commerce-ops/tests/test_global_write_lock.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env",
+    "commerce-ops/src/commerce_ops/application",
+    "commerce-ops/src/commerce_ops/config.py",
+    "commerce-ops/src/commerce_ops/infrastructure/paths.py",
+    "commerce-ops/src/commerce_ops/infrastructure/files",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "ripley-ops",
+    "walmart-ops",
+    "falabella-ops",
+    "mercado-oauth-callback"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "tests/test_global_write_lock.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；实现不读取环境变量，不修改 DataPaths，不包含 AI、上传、渠道 API、业务校验或其他耗时工作",
+    "GlobalWriteLock 接收明确 pathlib.Path，使用 fcntl.flock(LOCK_EX) 提供真实跨进程互斥，上下文进入结果包含有限非负 wait_seconds",
+    "锁文件以限制性权限创建并验证为普通文件；拒绝符号链接、目录和不安全替换，公开错误不回显路径或底层异常 repr",
+    "业务回调抛错、获取过程抛错、上下文退出和对象重复使用均不会遗留本进程锁；同实例重入 fail-closed 且有稳定错误",
+    "测试包含真实子进程竞争，证明第二进程在首进程持锁时不能进入、释放后进入；测试有有限超时和可靠清理，不产生僵尸进程",
+    "测试覆盖单进程、异常释放、权限、符号链接、目录替代、重入、等待时间和并发；只使用 tmp_path，不访问正式运行态",
+    "定向测试和 commerce-ops 全量测试全绿；报告实际命令/退出码、改动文件、越界检查、风险及敏感路径未读取声明"
+  ]
+}

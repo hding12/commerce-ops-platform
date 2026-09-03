@@ -1,0 +1,71 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-05a-audit-system-storage",
+  "project_dir": "commerce-ops",
+  "objective": "实现 Stage 1 审计与系统状态存储基础：冻结 Audit/System DTO 与 Port，新增唯一 migration 2，落地 append-only SQLite 审计 Repository 与持久 runtime mode Repository；不实现 Admin enable-writes、Mutation 执行器、Web/CLI/Worker。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/audit",
+    "commerce-ops/src/commerce_ops/application/system",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/audit",
+    "commerce-ops/src/commerce_ops/infrastructure/system",
+    "commerce-ops/tests/test_audit_contracts.py",
+    "commerce-ops/tests/test_sqlite_audit_repository.py",
+    "commerce-ops/tests/test_sqlite_system_state_repository.py",
+    "commerce-ops/tests/test_sqlite_database.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env",
+    "commerce-ops/src/commerce_ops/application/contracts",
+    "commerce-ops/src/commerce_ops/application/mutation",
+    "commerce-ops/src/commerce_ops/config.py",
+    "commerce-ops/src/commerce_ops/infrastructure/files",
+    "commerce-ops/src/commerce_ops/infrastructure/locking",
+    "commerce-ops/src/commerce_ops/infrastructure/paths.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/database.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/repositories.py",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "ripley-ops",
+    "walmart-ops",
+    "falabella-ops",
+    "mercado-oauth-callback"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "tests/test_audit_contracts.py",
+      "tests/test_sqlite_audit_repository.py",
+      "tests/test_sqlite_system_state_repository.py",
+      "tests/test_sqlite_database.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；migration/schema 写入仅发生在本任务，且 migration 2 连续追加，绝不修改已发布 migration 1 的名称、SQL 或 checksum",
+    "AuditEvent 为 frozen+slots DTO，至少包含 event_id、ExecutionContext 派生身份、action、object_type/object_id、JSON 安全 change_summary、result、reason、occurred_at；构造时深拷贝可变输入并拒绝非有限数值/非法嵌套",
+    "审计 Port 只提供 append/get/list；audit_events 表及 trigger 拒绝 UPDATE/DELETE，事件排序确定，重复 event_id 冲突，损坏行 fail-closed",
+    "审计数据不得自动捕获异常 repr、路径、SQL、token、cookie、认证头或 secret；公开存储错误沿用稳定 CommerceOpsError 且不泄漏底层细节",
+    "SystemRuntimeState 只允许 maintenance_read_only 和 write_enabled；状态缺失时 Repository 返回 maintenance_read_only，不因环境变量或重启自动启用写入",
+    "system_state 持久化模式、updated_at、updated_by、reason；Repository 提供确定读取与原子替换，但本任务不做 Capability/Admin/迁移报告校验，这些由 S1-05B Application gate 实现",
+    "migration 2 创建 audit_events、append-only triggers 和 system_state；测试覆盖新库直达 2、1 到 2、重复 migrate、并发 migrate、checksum 漂移、未知高版本和失败整体回滚",
+    "测试只使用 tmp_path SQLite，不读取或写入正式 data root、workspace、state、secrets、日志或媒体",
+    "定向测试和 commerce-ops 全量测试全绿；报告实际命令/退出码、改动文件、越界检查、风险及敏感路径未读取声明"
+  ]
+}

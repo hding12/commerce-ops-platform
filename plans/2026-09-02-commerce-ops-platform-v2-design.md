@@ -22,8 +22,9 @@
 
 ### 0.3 当前真实执行基础设施限制
 
-- 桌面端 `spawn_agent` 的混合 provider 链路当前失效（ChatGPT 主线程不能混用第三方 DeepSeek provider），不作为可依赖的执行通道。
-- 本机本地 DeepSeek 进程可用；后续实施通过本机 Codex 启动独立 DeepSeek Custom Agent 进程的方式执行 DeepSeek 链路（沿用 `deepseek_flash_low / medium / high` 档位与 AGENTS.md 分工），不再依赖桌面端原生 `spawn_agent` 混合 provider。
+- DeepSeek 实现代理统一通过本机 Pi-web Session Monitor 调度，当前 API 地址为 `http://localhost:8505/`；不再使用 Codex 原生 Custom Agent 或独立 Codex DeepSeek 进程链路。
+- Codex 负责架构、任务合同、复杂排障和严格验收；Pi + `deepseek-v4-flash` 只在隔离 Git worktree 内执行边界明确的实现；Luna 仅承担简单只读核对和辅助测试。
+- 可解耦任务必须按互斥写集直接并行，当前最多同时运行 6 个 Pi Session；同一合同、migration、schema、模板或兼容入口必须设置串行屏障。
 
 ## 1. 版本范围与非目标
 
@@ -719,7 +720,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - 每阶段须有独立任务合同、临时数据根、自动测试与 Codex 严格验收；未通过不进下一阶段。
 - 增量模块化重构：保留已通过验证且符合 V2 合同的确定性内核；新增统一 Application Layer 与组合根、SQLite 实体和 V2 页面；替换冲突旧 UI/状态机/路径逻辑；旧 CLI 仅作兼容壳。
 - 每阶段先写失败测试再实现；Codex 审查补丁、越界写入、全量测试与真实浏览器交互。
-- 执行链路按 0.3 条：不依赖桌面 `spawn_agent` 混合 provider；使用本机本地 DeepSeek 进程驱动的 Codex Custom Agent（`deepseek_flash_low / medium / high`）；不耦合任务可拆解并行，共享接口/同一文件设串行屏障；Luna 在 Codex 调度下承担简单检索/事实核对/批量只读检查/辅助测试，不承担严格验收。
+- 执行链路按 0.3 条：通过 Pi-web 启动 Pi + `deepseek-v4-flash` 隔离 Session；不耦合任务拆解并行，共享接口/同一文件设串行屏障；Luna 在 Codex 调度下承担简单检索、事实核对、批量只读检查和辅助测试，不承担严格验收。
 
 ## 18. AI、审计与安全
 

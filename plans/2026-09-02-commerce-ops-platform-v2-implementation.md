@@ -4,7 +4,9 @@
 >
 > 本计划负责实施顺序、任务边界和验收门禁，不改变权威设计。与 V2 冲突的旧 Pi 计划及旧 Task 12/13/14 执行说明由本计划覆盖，但历史文件保留供审计。
 >
-> 执行原则：DeepSeek Custom Agent 负责边界明确的实现；Luna 只做简单只读核对和辅助测试；Codex 负责合同、风险、补丁审查、浏览器验证和最终验收。当前桌面原生 DeepSeek `spawn_agent` 若仍受账户路由限制，允许使用已验证的本机 DeepSeek Codex 独立进程，但每次必须限定写入范围并由 Codex复核。
+> 执行原则：Pi-web 启动的 Pi + `deepseek-v4-flash` 隔离 Session 负责边界明确的实现；Luna 只做简单只读核对和辅助测试；Codex 负责合同、风险、补丁审查、浏览器验证和最终验收。当前 Pi 并发上限为 6；可解耦任务按互斥写集直接并行，同一合同、migration、schema、模板或兼容入口设置串行屏障。
+>
+> 全局进度：以 `plans/evidence/v2-global-progress.md` 为唯一进度台账。只有 Codex 严格验收并合入主线的子项才计为完成，Pi Session 显示完成不等于项目完成。
 
 ## 1. 总体路线
 
@@ -160,15 +162,21 @@ Codex 按顺序验证：临时 fixture 测试通过 → 预计跟踪清单不含
 - 写入：`commerce-ops/src/commerce_ops/infrastructure/files/`、`.../paths.py` 及对应 tests。
 - 统一解析两个环境变量；真实路径必须位于允许根内；原子临时文件+fsync+rename；拒绝符号链接逃逸。
 
-**S1-04 Mutation、锁与 journal（DeepSeek high）**
+**S1-04 Mutation、锁与 journal**
 
-- 依赖 S1-02/S1-03 接口；写入：`commerce-ops/src/commerce_ops/application/mutation/`、`.../infrastructure/journal/`、`.../locking/` 及 tests。
-- 流程固定为锁定、校验、pending journal、原子文件写、SQLite Revision/Audit、completed；实现启动恢复和人工待处理状态。
+- S1-04A Mutation 合同与故障决策（Pi high）：纯 Application DTO/Protocol/决策函数，不做 IO。
+- S1-04B 全局写锁（Pi medium）：跨进程文件锁、等待时间、异常释放；耗时工作不得持锁。
+- S1-04C 正常提交执行器（Pi high）：依赖 A/B/S1-02/S1-03，固定顺序为锁定、重校验、pending journal、stage/promote、Revision/Audit、completed。
+- S1-04D 启动恢复（Pi high）：对 pending journal 做确定性恢复；无法证明完成或安全重试时进入 `needs_review`。
+- S1-04E 集成与故障矩阵（Pi high）：覆盖幂等、并发、文件/SQLite/journal 各中断点以及旧完整或新完整不变量。
 
-**S1-05 审计与维护只读门禁（DeepSeek medium）**
+**S1-05 审计与维护只读门禁**
 
-- 写入：`.../infrastructure/audit/`、`.../application/system/`、测试。
-- `MAINTENANCE_READ_ONLY` 默认且持久；除 Doctor/备份等明确只读命令外，所有写 Use Case fail-closed。
+- S1-05A 审计与系统状态存储基础（Pi medium）：冻结 DTO/Port，新增单一 migration 与 SQLite Repository；该任务独占 migration/schema 写集。
+- S1-05B 维护只读门禁（Pi medium）：默认且持久 `MAINTENANCE_READ_ONLY`，所有写 Use Case fail-closed；只读 Doctor/备份能力走显式 allowlist。
+- S1-05C Stage 1 集成与 Barrier（Pi high）：接通审计、门禁和 Mutation；执行全故障矩阵、跨项目回归和安全扫描。
+
+S1-04A、S1-04B、S1-05A 在 S1-02/S1-03 通过后可并行；S1-04C/S1-04D/S1-05B 必须在前置项合入后开始；S1-04E/S1-05C 为末轮集成屏障。详细合同见 `plans/2026-09-03-v2-stage-1-mutation-audit-implementation.md`。
 
 ### 4.2 验收
 
@@ -432,4 +440,4 @@ Stage 7 Barrier 即 V2 最终验收：任何一项不通过，不执行 `enable-
 
 ## 12. 立即下一步
 
-从 S0-01 开始，只建立根 Git 忽略规则、安全扫描器和临时 fixture 测试。未通过预计跟踪清单验收前不执行 `git init`；未获得正式运行态专项授权前，不对其做清单或 hash。
+Stage 0、S1-01、S1-01B、S1-02、S1-03 已通过 Codex 严格验收。下一步启动 Stage 1 首轮并行：S1-04A Mutation 合同与故障决策、S1-04B 全局写锁、S1-05A 审计与系统状态存储基础。三项分别使用独立 Git worktree 和互斥 allowlist；未通过 Codex 审查与合入前，不启动依赖它们的 S1-04C/S1-04D/S1-05B。
