@@ -1,0 +1,21 @@
+{
+  "case_id": "leggings-copy-010",
+  "product_type": "leggings",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "unisex",
+      "main_material": "cotton",
+      "likely_product_form": "leggings",
+      "pattern": "striped",
+      "shape": "ankle",
+      "color": "gray"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "calza"
+    ]
+  }
+}

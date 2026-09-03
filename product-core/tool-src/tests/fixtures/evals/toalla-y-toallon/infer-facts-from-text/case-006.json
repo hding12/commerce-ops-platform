@@ -1,0 +1,17 @@
+{
+  "case_id": "toalla-text-constraint-001",
+  "product_type": "toalla-y-toallon",
+  "task_id": "infer-facts-from-text",
+  "input": {
+    "source_language": "zh-CN",
+    "user_description": "灰色纯棉浴巾套装，两条装，柔软吸水。"
+  },
+  "constraint_checks": {
+    "sale_format": {
+      "dictionary": "sale_formats"
+    },
+    "main_material": {
+      "dictionary": "materials"
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s0-01-git-boundary-high-entropy-r3",
+  "project_dir": "scripts",
+  "objective": "只修复 security/git_boundary.py 的一个明确回归：现有 test_high_entropy_assignment_is_reported 使用非凭据名称 session_fingerprint 直接赋值高熵字符串，扫描器当前错误返回 0。恢复对任意变量名直接高熵单引号或双引号字符串赋值的 high-entropy-assignment 检测，同时保持现有凭据检测、占位值、文档与非直接表达式过滤行为。不要重构，不新增功能，不修改测试。",
+  "mode": "write",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "security/git_boundary.py"
+  ],
+  "forbidden_paths": [
+    "agents",
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env*"
+  ],
+  "verification_commands": [
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "security/tests/test_git_boundary.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 security/git_boundary.py",
+    "security/tests/test_git_boundary.py 的现有 20 个测试全部通过",
+    "通用高熵检测不得依赖变量名包含 token、secret、password 等词",
+    "扫描输出不得包含匹配到的字符串原值",
+    "不读取或修改 scripts 之外的文件及任何敏感或运行态目录"
+  ]
+}

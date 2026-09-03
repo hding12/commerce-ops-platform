@@ -1,0 +1,13 @@
+{
+  "source_url": "https://developer.walmart.com/cl-marketplace/docs/set-up-and-manage-items",
+  "source_name": "Walmart Chile Marketplace — MP_ITEM_INTL",
+  "retrieved_at": "2026-05-27",
+  "feed_type": "MP_ITEM_INTL",
+  "raw": true,
+  "vendored_sha256": "6a22c808738f703271d0f17037365ce63039e0c914147bd0c1656c6a0b043eed",
+  "notes": [
+    "Byte-for-byte vendored from Walmart Developer Portal. Do NOT edit.",
+    "Source: https://developer.walmart.com/file/mp/cl/CL_MP_ITEM_INTL_SPEC.json"
+  ],
+  "size_bytes": 3959642
+}

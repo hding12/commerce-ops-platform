@@ -1,0 +1,41 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-pi-runner-seeded-revision-low-r2",
+  "project_dir": "agent-control",
+  "thinking": "low",
+  "objective": "为 Pi 写任务增加可选的、可审计的隔离候选续修能力，避免失败后从正式基线重写大型补丁。合同可选 base_task_id 和 base_worktree_sha256；二者必须同时出现，只允许 write 模式，base task 不得等于当前 task，ID 继续使用 TASK_ID_RE。execute_task 在运行 Pi 前必须读取同一 runs_root/execution_root 下 base task 的 report、task-contract、baseline、worktree，要求 base status 仅为 verification_failed 或 ready_for_codex_review、同 project_dir、base 报告无 policy/formal/protected 变化；要求当前正式 source 指纹与 base baseline（排除 .pi-control-system-prompt.md）完全一致；要求 base worktree 当前完整 manifest sha256 等于合同 trust anchor；要求相对正式 baseline 的所有 inherited changes 均在新合同 allowlist 且不命中 forbidden。新任务 baseline 始终从当前正式 source 新建，worktree 从已验证 base worktree 复制并覆盖为当前控制提示；Pi 阶段前记录 seeded manifest。报告分别给出 inherited_changed_paths、agent_changed_paths（seed 到 Pi 后）、changed_paths（正式 baseline 到最终），最终 policy 和 patch 仍按正式 baseline 计算；seeded write task 若 Pi 没有产生任何实际 agent change，必须 no_changes，不能因继承补丁误报 ready。provenance 记录 base_task_id、base_report_sha256、base_worktree_manifest_sha256。无 base 字段时行为和报告兼容，inherited_changed_paths 为空。不得放宽 sandbox、敏感路径、正式指纹、verification、状态码或 allowlist 门禁。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "pi_task_runner.py",
+    "tests/test_pi_task_runner.py"
+  ],
+  "forbidden_paths": [
+    "tasks",
+    "workspace",
+    "secrets",
+    "state",
+    ".env*"
+  ],
+  "verification_commands": [
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tests/test_pi_task_runner.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "无 base 字段的现有合同、隔离复制、报告状态和测试保持兼容",
+    "base_task_id 与 base_worktree_sha256 必须成对、仅 write、ID 安全且不能自引用",
+    "只有同项目且机器门禁清洁的 verification_failed/ready_for_codex_review 候选可作为 seed",
+    "正式 source 与 base baseline 不一致、base worktree 被篡改或 inherited change 越界时在 Pi 启动前拒绝",
+    "正式 baseline、seed、Pi 后和最终三组指纹职责清楚，报告能区分 inherited、agent、final changes",
+    "seeded 任务 Pi 未实际改动时返回 no_changes，最终 patch 和 policy 始终相对正式 baseline",
+    "provenance 具备 base task、report 和 worktree cryptographic fingerprint，不泄露绝对敏感路径",
+    "覆盖成功续修、hash 不匹配、正式漂移、越界继承、base 状态/项目错误、无 agent change 和旧合同兼容测试",
+    "运行器测试全量通过，正式源码、正式运行态和敏感目录在代理阶段保持不变"
+  ]
+}

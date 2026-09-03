@@ -1,0 +1,68 @@
+[
+  {
+    "code": "rectangular",
+    "labels": {
+      "zh-CN": [
+        "长方形"
+      ],
+      "es-CL": [
+        "rectangular"
+      ],
+      "en": [
+        "rectangular"
+      ]
+    },
+    "aliases": [
+      "rectangular",
+      "square",
+      "长方形",
+      "方形",
+      "tight",
+      "ajustado"
+    ]
+  },
+  {
+    "code": "circular",
+    "labels": {
+      "zh-CN": [
+        "环形"
+      ],
+      "es-CL": [
+        "circular"
+      ],
+      "en": [
+        "circular"
+      ]
+    },
+    "aliases": [
+      "circular",
+      "环形",
+      "tight",
+      "ajustado"
+    ]
+  },
+  {
+    "code": "full_length",
+    "labels": {
+      "zh-CN": [
+        "长裤型"
+      ],
+      "es-CL": [
+        "largo completo"
+      ],
+      "en": [
+        "full length"
+      ]
+    },
+    "aliases": [
+      "full_length",
+      "full length",
+      "largo completo",
+      "长裤型",
+      "legging",
+      "leggings",
+      "tight",
+      "ajustado"
+    ]
+  }
+]

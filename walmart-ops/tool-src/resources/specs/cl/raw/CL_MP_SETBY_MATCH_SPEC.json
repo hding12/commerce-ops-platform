@@ -1,0 +1,359 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#", 
+    "type": "object", 
+    "title": "MPItemFeed", 
+    "properties": {
+        "MPItemFeedHeader": {
+            "$schema": "http://json-schema.org/draft-07/schema#", 
+            "type": "object", 
+            "properties": {
+                "requestId": {
+                    "type": "string", 
+                    "title": "ID de solicitud", 
+                    "description": "ID del socio del feed, ID del socio para correlacionar el feed y la respuesta del feed.", 
+                    "minLength": 1, 
+                    "maxLength": 64
+                }, 
+                "requestBatchId": {
+                    "type": "string", 
+                    "title": "ID de Lote", 
+                    "description": "Representa la identificaci\u00f3n del lote de generaci\u00f3n externa", 
+                    "minLength": 1, 
+                    "maxLength": 64
+                }, 
+                "feedDate": {
+                    "type": "string", 
+                    "title": "Fecha T\u00e9rmino Oferta", 
+                    "description": "Fecha a partir de la cual la oferta deja de ser v\u00e1lida. La fecha y hora se especifica en el siguiente formato \"DD-MM-AAAAThh: mm: ss\" donde: AAAA indica el a\u00f1o, MM indica el mes, DD indica el d\u00eda. T indica el inicio de la secci\u00f3n de tiempo requerida; hh indica la hora; mm indica el minuto; ss indica el segundo. Nota: \u00a1Todos los componentes son obligatorios!", 
+                    "format": "date-time"
+                }, 
+                "processMode": {
+                    "type": "string", 
+                    "title": "Process Mode", 
+                    "description": "Indicate if full or partial update request", 
+                    "enum": [
+                        "MERGE", 
+                        "REPLACE"
+                    ]
+                }, 
+                "subset": {
+                    "type": "string", 
+                    "title": "Subset", 
+                    "enum": [
+                        "EXTERNAL"
+                    ]
+                }, 
+                "sellingChannel": {
+                    "type": "string", 
+                    "title": "Selling Channel", 
+                    "enum": [
+                        "mpsetupbymatch"
+                    ]
+                }, 
+                "version": {
+                    "type": "string", 
+                    "title": "Versi\u00f3n de especificaciones", 
+                    "description": "Esto indica la versi\u00f3n del esquema asociado con la carga \u00fatil XML.", 
+                    "enum": [
+                        "1.08"
+                    ]
+                }, 
+                "locale": {
+                    "type": "string", 
+                    "title": "Locale", 
+                    "examples": "EN", 
+                    "enum": [
+                        "es"
+                    ]
+                }, 
+                "mart": {
+                    "type": "string", 
+                    "title": "Mart", 
+                    "description": "Where the item would be listed (Please select a value from the drop-down below)", 
+                    "examples": "WALMART_US; ASDA_GM; WALMART_CA", 
+                    "enum": [
+                        "WALMART_CHILE"
+                    ]
+                }
+            }, 
+            "required": [
+                "subset", 
+                "locale", 
+                "sellingChannel", 
+                "processMode", 
+                "version"
+            ], 
+            "additionalProperties": false
+        }, 
+        "MPItem": {
+            "$schema": "http://json-schema.org/draft-07/schema#", 
+            "type": "array", 
+            "title": "MPItem", 
+            "items": {
+                "$schema": "http://json-schema.org/draft-07/schema#", 
+                "type": "object", 
+                "properties": {
+                    "Item": {
+                        "$schema": "http://json-schema.org/draft-07/schema#", 
+                        "type": "object", 
+                        "properties": {
+                            "sku": {
+                                "type": "string", 
+                                "title": "SKU", 
+                                "description": "La cadena de letras y/o n\u00fameros que un asociado utiliza para identificar el producto. Los usuarios EDI no deben superar los 15 caracteres de este campo. Walmart incluye este valor en todas las comunicaciones con respecto a la informaci\u00f3n del art\u00edculo, como los pedidos.", 
+                                "examples": "TRVAL28726", 
+                                "minLength": 1, 
+                                "maxLength": 50
+                            }, 
+                            "productIdentifiers": {
+                                "$schema": "http://json-schema.org/draft-07/schema#", 
+                                "type": "object", 
+                                "title": " Identificadores Producto", 
+                                "properties": {
+                                    "productIdType": {
+                                        "type": "string", 
+                                        "title": "Tipo ID Producto", 
+                                        "description": "UPC: GTIN-12, el n\u00famero de 12 d\u00edgitos que incluye el d\u00edgito de control. Si tiene menos de 12 d\u00edgitos, como UPC-E, que tiene 8 d\u00edgitos, agregue ceros a la izquierda hasta 12 d\u00edgitos .; GTIN: GTIN-14, el n\u00famero de 14 d\u00edgitos incluido el d\u00edgito de control. Si tiene menos de 14 d\u00edgitos, agregue ceros a la izquierda hasta 14 d\u00edgitos. ISBN-10 o ISBN-13: N\u00famero de libro est\u00e1ndar internacional, el n\u00famero de 10 o 13 d\u00edgitos incluido el d\u00edgito de control .; EAN: GTIN-13, el n\u00famero de 13 d\u00edgitos que incluye el d\u00edgito de control. Si tiene menos de 13 d\u00edgitos, agregue ceros a la izquierda hasta 13 d\u00edgitos.", 
+                                        "examples": "UPC; GTIN; ISBN; EAN", 
+                                        "enum": [
+                                            "ISBN", 
+                                            "GTIN", 
+                                            "UPC", 
+                                            "EAN"
+                                        ]
+                                    }, 
+                                    "productId": {
+                                        "type": "string", 
+                                        "title": "ID Producto", 
+                                        "description": "ID alfanum\u00e9rico que identifica de forma exclusiva el producto. Se utiliza junto con \"Tipo de ID de producto\". NOTA: Para GTIN-14 o UPC, incluya el d\u00edgito de control.", 
+                                        "examples": "00123456781011", 
+                                        "minLength": 1, 
+                                        "maxLength": 14
+                                    }
+                                }, 
+                                "required": [
+                                    "productIdType", 
+                                    "productId"
+                                ], 
+                                "additionalProperties": false
+                            }, 
+                            "price": {
+                                "type": "number", 
+                                "title": "Precio de Venta", 
+                                "description": "El precio que el cliente paga por el producto. Por favor, no utilice comas o s\u00edmbolos de moneda.", 
+                                "examples": "100.33", 
+                                "minimum": 0, 
+                                "maximum": 1000000000, 
+                                "multipleOf": 0.01
+                            }, 
+                            "productCategory": {
+                                "type": "string", 
+                                "title": "Categor\u00eda de Producto", 
+                                "description": "Por favor selecciona la Categor\u00eda de Producto de la lista desplegable. La categor\u00eda del producto es usada para organizar y definir productos. Agregar esta categor\u00eda mejorar\u00e1 la experiencia para la configuraci\u00f3n de cat\u00e1logo por coincidencia", 
+                                "examples": "Beleza, Cuidado e Higiene; Computadoras", 
+                                "enum": [
+                                    "Accesorios para mascotas", 
+                                    "Disfraces", 
+                                    "Muebles", 
+                                    "Ropa de cama", 
+                                    "Gift cards", 
+                                    "Muebles beb\u00e9s", 
+                                    "Libros y revistas", 
+                                    "Farmacia y suplementos", 
+                                    "Pel\u00edculas", 
+                                    "Partes y accesorios autom\u00f3vil", 
+                                    "Oficina", 
+                                    "Otros mascotas", 
+                                    "Video juegos", 
+                                    "Impresoras, scanners y fax (no toner)", 
+                                    "Ferreter\u00eda", 
+                                    "Plomer\u00eda y HVAC", 
+                                    "Primeros auxilios", 
+                                    "Herramientas", 
+                                    "Vestuario", 
+                                    "Regalos y premios", 
+                                    "Cuidado, pa\u00f1ales para beb\u00e9s y otros", 
+                                    "Alimentaci\u00f3n y bebestibles", 
+                                    "Art\u00edculos fiestas y celebraciones", 
+                                    "Electricidad", 
+                                    "Telefon\u00eda", 
+                                    "Proyectores de v\u00eddeo", 
+                                    "Bolsos y mochilas", 
+                                    "Otros ferreter\u00eda", 
+                                    "Bebidas alcoh\u00f3licas", 
+                                    "Discos duros, memorias y componentes computaci\u00f3n", 
+                                    "Comida para mascotas", 
+                                    "Art\u00edculos para la construcci\u00f3n", 
+                                    "Accesorios para instrumentos musicales", 
+                                    "Estuches y bolsos de m\u00fasica", 
+                                    "Salud y aseo para mascotas", 
+                                    "Vestuario beb\u00e9", 
+                                    "Almacenamiento y bodega", 
+                                    "Relojes", 
+                                    "Seguridad y emergencia", 
+                                    "Cuidado personal", 
+                                    "Jard\u00edn y terraza", 
+                                    "Arte y manualidades", 
+                                    "Transporte beb\u00e9", 
+                                    "Otros Electr\u00f3nica", 
+                                    "\u00d3ptica", 
+                                    "Ciclismo", 
+                                    "Equipos de audio, sonido y grabaci\u00f3n", 
+                                    "Veh\u00edculos", 
+                                    "Trajes formales y accesorios", 
+                                    "C\u00e1maras y lentes", 
+                                    "Accesorios Electr\u00f3nicos", 
+                                    "Instrumentos musicales", 
+                                    "Series de televisi\u00f3n", 
+                                    "Software y aplicaciones", 
+                                    "Computadores", 
+                                    "Telescopios y otros", 
+                                    "Calzado", 
+                                    "Juguetes", 
+                                    "M\u00fasica", 
+                                    "Autom\u00f3vil otros", 
+                                    "Parrillas y cocina al aire libre", 
+                                    "Deportes y Otros Recreaci\u00f3n", 
+                                    "Accesorios fotograf\u00eda", 
+                                    "Llantas y componentes neum\u00e1ticos", 
+                                    "Juguetes y recreaci\u00f3n beb\u00e9", 
+                                    "Maletas y accesorios", 
+                                    "Belleza y salud", 
+                                    "Alimentaci\u00f3n beb\u00e9", 
+                                    "Equipos n\u00e1uticos", 
+                                    "Limpieza y productos qu\u00edmicos dom\u00e9sticos e industriales", 
+                                    "Televisores y monitores", 
+                                    "L\u00ednea blanca y electrodom\u00e9sticos", 
+                                    "Neum\u00e1ticos", 
+                                    "Decoraci\u00f3n de hogar, cocina y otros", 
+                                    "Cables", 
+                                    "Joyer\u00eda", 
+                                    "Combustibles y lubricantes"
+                                ]
+                            }, 
+                            "ShippingWeight": {
+                                "type": "number", 
+                                "title": "Peso de Env\u00edo (kg)", 
+                                "description": "Ingrese el peso de la unidad de venta individual.", 
+                                "examples": "4 kg", 
+                                "minimum": 0, 
+                                "maximum": 10000000000000000, 
+                                "multipleOf": 0.01
+                            }, 
+                            "ShippingDimensionsHeight": {
+                                "$schema": "http://json-schema.org/draft-07/schema#", 
+                                "type": "object", 
+                                "title": "Alto Dimensiones de Env\u00edo (cm)", 
+                                "properties": {
+                                    "measure": {
+                                        "type": "number", 
+                                        "title": "Medida", 
+                                        "description": "Medidas de la unidad de venta. La medida m\u00e1s larga (lateral) siempre debe ingresarse como \"profundidad\" y las medidas restantes deben ingresarse como ancho o alto.", 
+                                        "examples": "20 cm", 
+                                        "minimum": 0, 
+                                        "maximum": 10000000000000000, 
+                                        "multipleOf": 0.01
+                                    }, 
+                                    "unit": {
+                                        "type": "string", 
+                                        "title": "Unidad", 
+                                        "description": "Medidas de la unidad de venta. La medida m\u00e1s larga (lateral) siempre debe ingresarse como \"profundidad\" y las medidas restantes deben ingresarse como ancho o alto.", 
+                                        "examples": "20 cm", 
+                                        "enum": [
+                                            "cm"
+                                        ]
+                                    }
+                                }, 
+                                "required": [
+                                    "unit", 
+                                    "measure"
+                                ], 
+                                "additionalProperties": false
+                            }, 
+                            "ShippingDimensionsDepth": {
+                                "$schema": "http://json-schema.org/draft-07/schema#", 
+                                "type": "object", 
+                                "title": "Profundidad Dimensiones de Env\u00edo (cm)", 
+                                "properties": {
+                                    "measure": {
+                                        "type": "number", 
+                                        "title": "Medida", 
+                                        "description": "Medidas de la unidad de venta. La medida m\u00e1s larga (lateral) siempre debe ingresarse como \"profundidad\" y las medidas restantes deben ingresarse como ancho o alto.", 
+                                        "examples": "30 cm", 
+                                        "minimum": 0, 
+                                        "maximum": 10000000000000000, 
+                                        "multipleOf": 0.01
+                                    }, 
+                                    "unit": {
+                                        "type": "string", 
+                                        "title": "Unidad", 
+                                        "description": "Medidas de la unidad de venta. La medida m\u00e1s larga (lateral) siempre debe ingresarse como \"profundidad\" y las medidas restantes deben ingresarse como ancho o alto.", 
+                                        "examples": "30 cm", 
+                                        "enum": [
+                                            "cm"
+                                        ]
+                                    }
+                                }, 
+                                "required": [
+                                    "unit", 
+                                    "measure"
+                                ], 
+                                "additionalProperties": false
+                            }, 
+                            "ShippingDimensionsWidth": {
+                                "$schema": "http://json-schema.org/draft-07/schema#", 
+                                "type": "object", 
+                                "title": "Ancho Dimensiones de Env\u00edo (cm)", 
+                                "properties": {
+                                    "measure": {
+                                        "type": "number", 
+                                        "title": "Medida", 
+                                        "description": "Medidas de la unidad de venta. La medida m\u00e1s larga (lateral) siempre debe ingresarse como \"profundidad\" y las medidas restantes deben ingresarse como ancho o alto.", 
+                                        "examples": "10 cm", 
+                                        "minimum": 0, 
+                                        "maximum": 10000000000000000, 
+                                        "multipleOf": 0.01
+                                    }, 
+                                    "unit": {
+                                        "type": "string", 
+                                        "title": "Unidad", 
+                                        "description": "Medidas de la unidad de venta. La medida m\u00e1s larga (lateral) siempre debe ingresarse como \"profundidad\" y las medidas restantes deben ingresarse como ancho o alto.", 
+                                        "examples": "10 cm", 
+                                        "enum": [
+                                            "cm"
+                                        ]
+                                    }
+                                }, 
+                                "required": [
+                                    "unit", 
+                                    "measure"
+                                ], 
+                                "additionalProperties": false
+                            }
+                        }, 
+                        "required": [
+                            "sku", 
+                            "ShippingDimensionsHeight", 
+                            "ShippingDimensionsWidth", 
+                            "price", 
+                            "ShippingDimensionsDepth", 
+                            "ShippingWeight", 
+                            "productIdentifiers"
+                        ], 
+                        "additionalProperties": false
+                    }
+                }, 
+                "required": [
+                    "Item"
+                ], 
+                "additionalProperties": false
+            }, 
+            "minItems": 1
+        }
+    }, 
+    "required": [
+        "MPItem", 
+        "MPItemFeedHeader"
+    ], 
+    "additionalProperties": false
+}

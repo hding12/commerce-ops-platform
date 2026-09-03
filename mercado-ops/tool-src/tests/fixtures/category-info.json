@@ -1,0 +1,80 @@
+{
+  "category_id": "MLC412051",
+  "name": "Ponchos",
+  "domain_id": "MLC-PONCHOS",
+  "path_from_root": [
+    "Vestuario y Calzado",
+    "Abrigos",
+    "Chalecos, Sweaters y Cardigans",
+    "Ponchos"
+  ],
+  "settings": {
+    "max_pictures_per_item": 12,
+    "max_variations_allowed": 100,
+    "min_price": 1100
+  },
+  "attributes": {
+    "required": [
+      {
+        "id": "BRAND",
+        "name": "Marca"
+      },
+      {
+        "id": "MODEL",
+        "name": "Modelo"
+      },
+      {
+        "id": "GENDER",
+        "name": "Género"
+      }
+    ],
+    "variation": [
+      {
+        "id": "COLOR",
+        "name": "Color"
+      },
+      {
+        "id": "SIZE",
+        "name": "Talla"
+      }
+    ],
+    "optional": [
+      {
+        "id": "COMPOSITION",
+        "name": "Composición"
+      },
+      {
+        "id": "FABRIC_DESIGN",
+        "name": "Diseño de la tela"
+      }
+    ],
+    "non_modifiable": [
+      {"id": "IS_EMERGING_BRAND", "name": "Es marca emergente"},
+      {"id": "WITH_VIRTUAL_TRY_ON", "name": "Con probador virtual"},
+      {"id": "HAZMAT_TRANSPORTABILITY", "name": "Transportabilidad Hazmat"}
+    ]
+  },
+  "color_values": [
+    {
+      "value_id": "51993",
+      "name": "Rojo"
+    },
+    {
+      "value_id": "52049",
+      "name": "Negro"
+    },
+    {
+      "value_id": "283160",
+      "name": "Turquesa"
+    },
+    {
+      "value_id": "52028",
+      "name": "Azul"
+    },
+    {
+      "value_id": "283161",
+      "name": "Azul marino"
+    }
+  ],
+  "requires_size_chart": true
+}

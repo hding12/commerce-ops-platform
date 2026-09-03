@@ -1,0 +1,40 @@
+{
+  "profile": "local-quality",
+  "label": "Quality: best quality for manual review and sample outputs",
+  "text_facts_model_candidates": [
+    "gemma-4-4b",
+    "gemma-4-2b",
+    "qwen3-vl-4b-instruct"
+  ],
+  "image_facts_model_candidates": [
+    "qwen3-vl-4b-instruct",
+    "gemma-4-4b",
+    "gemma-4-2b"
+  ],
+  "copy_model_candidates": [
+    "gemma-4-4b",
+    "gemma-4-2b",
+    "qwen3-vl-4b-instruct"
+  ],
+  "detail_model_candidates": [
+    "gemma-4-4b",
+    "gemma-4-2b",
+    "qwen3-vl-4b-instruct"
+  ],
+  "polish_model_candidates": [
+    "gemma-4-4b",
+    "gemma-4-2b",
+    "qwen3-vl-4b-instruct"
+  ],
+  "task_timeouts_seconds": {
+    "text": 120,
+    "image": 180,
+    "copy": 120,
+    "detail": 600,
+    "polish": 120
+  },
+  "vision_model_ids": [
+    "qwen3-vl-4b-instruct"
+  ],
+  "detail_non_blocking": true
+}

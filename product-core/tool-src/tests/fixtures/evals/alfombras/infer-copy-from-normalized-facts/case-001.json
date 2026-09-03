@@ -1,0 +1,23 @@
+{
+  "case_id": "alfombras-copy-001",
+  "product_type": "alfombras",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "main_material": "pvc_sintetico",
+      "likely_product_form": "mat",
+      "pattern": "illustrated",
+      "size_scheme_hint": "40x60cm",
+      "color": "mat1",
+      "brand": "Genérica",
+      "model": "Alfombra Fiestas Patrias"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "alfombra",
+      "pvc"
+    ]
+  }
+}

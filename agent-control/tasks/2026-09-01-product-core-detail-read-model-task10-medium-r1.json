@@ -1,0 +1,81 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-detail-read-model-task10-medium-r1",
+  "project_dir": "product-core",
+  "thinking": "medium",
+  "objective": "按已批准计划 Task 10 实现商品详情页只读聚合模型。新增 InventoryReadModelService，从 app.state 已装配的 InventoryRepository/InventoryService 只读生成初始化状态、canonical 总库存、变体余额和最近流水预览；未初始化必须显示未初始化语义，读取失败必须返回可恢复错误状态，不能创建数据库或伪造零库存。扩展 product_read_model_service，输出清晰的 identity、inventory、gallery、attributes、diagnostics，同时完整保留既有 hero_versions 视图。管理封面和每变体库存缩略图必须按 canonical 顺序和明确角色优先级，从已注册且本地文件存在的素材中确定性选择；Gallery 在服务层统计 hero_version_sets 对每个素材的引用次数，模板不得推导。routes_pages 只组装模型与安全 media URL，不执行 SQLite 写入。普通 identity/gallery/inventory 不暴露 product_key、asset_key、绝对路径或 DB path；内部字段只允许 diagnostics 使用。所有逻辑只读，不修改 product.json。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "app-src/src/product_core_app/services/inventory_read_model_service.py",
+    "app-src/src/product_core_app/services/product_read_model_service.py",
+    "app-src/src/product_core_app/web/routes_pages.py",
+    "app-src/tests/test_product_detail_read_model.py"
+  ],
+  "forbidden_paths": [
+    ".env*",
+    "*.env",
+    "backups",
+    "logs",
+    "node_modules",
+    "secrets",
+    "state",
+    "tmp",
+    "workspace",
+    "tool-src/**",
+    "docs/**",
+    "design/**",
+    "app-src/src/product_core_app/main.py",
+    "app-src/src/product_core_app/api/**",
+    "app-src/src/product_core_app/web/templates/**",
+    "app-src/src/product_core_app/web/static/**",
+    "app-src/tests/test_inventory_api.py",
+    "app-src/tests/test_media_*.py",
+    "app-src/tests/test_hero_*.py",
+    "uv.lock",
+    "pyproject.toml",
+    "app-src/pyproject.toml",
+    "**/*.egg-info/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "-o",
+      "pythonpath=src ../tool-src/src",
+      "app-src/tests/test_product_detail_read_model.py"
+    ],
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "-o",
+      "pythonpath=src ../tool-src/src",
+      "app-src/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "新服务只使用 InventoryRepository 的只读方法和 InventoryService.get_canonical_total；未初始化读取不创建 inventory 目录、SQLite、WAL、SHM 或 lock",
+    "页面聚合模型稳定提供 identity、inventory、gallery、attributes、diagnostics，并保持既有 summary/styles/texts/detail_content/hero_versions 消费契约可用",
+    "管理封面先用合法显式 management_cover_asset_key；否则按 canonical style sort_order、variant sort_order，再按 hero、detail、size_chart/other 与素材 sort_order 确定性选择",
+    "显式封面或 fallback 中未注册、文件不存在、不是文件的素材都不可选择；无可用素材返回中文占位状态，management_cover 标明仅后台识别",
+    "每变体库存缩略图优先使用 active 且 compatible_with_current 的 hero version 映射，其次 canonical variant hero、detail、size_chart/other；仍只允许已注册且文件存在素材，否则中文占位",
+    "Gallery 由服务层生成卡片并统计每个 asset 被 hero versions 引用次数；统计包含历史版本但不改变版本状态，模板无需读取 hero_version_sets",
+    "identity 使用标题/状态/类型/款式数/canonical 变体数/素材数/库存总数或未初始化；普通 identity/gallery/inventory 不含 product_key、asset_key、source_path、绝对路径或 inventory_db_path",
+    "diagnostics 可保留既有 title/detail debug、source refs 与必要内部识别信息；产品标题、类型、style、variant、属性和素材原语言不被翻译或重写",
+    "inventory initialized=true 时输出 canonical balances、total、有库存数、缺货数和最近流水；initialized=false 时 total 不得为 0 而是空值并提供中文未初始化状态",
+    "routes_pages 从 request.app.state 注入共享 inventory repository/service，并只构建 context/media URL；不得 initialize、reconcile、adjust、写缓存或执行 SQL",
+    "测试覆盖多 style/variant/role/sort_order 的精确 fallback、显式封面、缺失/未注册素材、active hero version 缩略图、未初始化零副作用、错误状态、字段隔离、hero view 回归和 product.json SHA256 不变",
+    "定向测试与 app-src 全量测试通过；只使用临时 workspace，不读取或修改正式 state、secrets、商品媒体内容"
+  ],
+  "base_task_id": null,
+  "base_worktree_sha256": null
+}

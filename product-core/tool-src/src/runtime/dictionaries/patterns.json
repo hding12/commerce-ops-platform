@@ -1,0 +1,53 @@
+[
+  {
+    "code": "solid",
+    "labels": {
+      "zh-CN": ["纯色"],
+      "es-CL": ["liso"],
+      "en": ["solid"]
+    },
+    "aliases": ["solid", "liso", "纯色", "素色"]
+  },
+  {
+    "code": "geometric",
+    "labels": {
+      "zh-CN": ["几何图案"],
+      "es-CL": ["geométrico"],
+      "en": ["geometric"]
+    },
+    "aliases": ["geometric", "geométrico", "几何图案", "几何", "geometric lines", "linear geometric", "geometric pattern"]
+  },
+  {
+    "code": "striped",
+    "labels": {
+      "zh-CN": ["条纹"],
+      "es-CL": ["rayas"],
+      "en": ["striped"]
+    },
+    "aliases": ["striped", "rayas", "条纹"]
+  },
+  {
+    "code": "zigzag",
+    "labels": {
+      "zh-CN": ["锯齿纹", "人字纹", "之字形"],
+      "es-CL": ["zigzag", "diente de sierra"],
+      "en": ["zigzag"]
+    },
+    "aliases": ["zigzag", "zig zag", "diente de sierra", "锯齿纹", "人字纹", "之字形", "chevrón"]
+  },
+  {
+    "code": "ethnic",
+    "labels": {
+      "zh-CN": ["民族花纹", "民族图案", "民俗图案"],
+      "es-CL": ["étnico", "patrón étnico", "diseño folclórico"],
+      "en": ["ethnic", "folk", "ethnic pattern"]
+    },
+    "aliases": [
+      "ethnic", "folk", "ethnic pattern", "folk pattern",
+      "étnico", "patrón étnico", "diseño folclórico",
+      "民族花纹", "民族图案", "民俗图案",
+      "traditional", "indigenous", "tribal", "folkloric",
+      "andino", "andina"
+    ]
+  }
+]

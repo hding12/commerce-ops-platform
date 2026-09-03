@@ -1,0 +1,29 @@
+{
+  "draft_id": "fixture-strict-unmapped",
+  "field_suggestions": {
+    "main_material": {
+      "value": "acrylic",
+      "source": "user",
+      "confidence": 1.0,
+      "raw_value": "acrylic",
+      "normalized_code": "acrylic",
+      "normalization_status": "mapped"
+    },
+    "target_gender": {
+      "value": "female",
+      "source": "user",
+      "confidence": 1.0,
+      "raw_value": "female",
+      "normalized_code": "female",
+      "normalization_status": "mapped"
+    },
+    "thermal_hint": {
+      "value": "warm_providing",
+      "source": "llm-text",
+      "confidence": null,
+      "raw_value": "warm_providing",
+      "normalized_code": null,
+      "normalization_status": "unmapped"
+    }
+  }
+}

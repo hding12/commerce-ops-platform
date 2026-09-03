@@ -1,0 +1,36 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-pi-runner-thinking-metrics",
+  "project_dir": "agent-control",
+  "objective": "让 Pi 任务合同可以显式选择 DeepSeek 推理强度，并为可审计的模式比较记录分阶段耗时。修改 validate_contract：可选 thinking 字段仅接受字符串 low、medium、high，缺省保持 high 以兼容既有合同，拒绝其他类型和值，并把默认值写入规范化合同。修改 run_pi：命令中的 --thinking 必须使用规范化合同值，不再写死 high。修改 execute_task：provenance 至少记录 provider、model、thinking；成功和 runner_failed 报告都记录非负的 timing_seconds，至少含 pi、verification、total，其中未开始阶段为 0；计时使用单调时钟，不输出密钥或原始环境。补充测试覆盖缺省、显式值、非法值、Pi 命令参数、报告 provenance 与耗时字段。保持既有隔离、指纹、状态码和合同兼容行为不变。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "pi_task_runner.py",
+    "tests/test_pi_task_runner.py"
+  ],
+  "forbidden_paths": [
+    "tasks",
+    "workspace",
+    "secrets",
+    "state",
+    ".env*"
+  ],
+  "verification_commands": [
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tests/test_pi_task_runner.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "未指定 thinking 的既有合同规范化为 high，行为向后兼容",
+    "thinking 仅接受 low、medium、high 三个字符串值，非法值被稳定拒绝",
+    "Pi 子进程命令使用合同中的 thinking 值而非硬编码 high",
+    "成功和异常报告均记录 provider、model、thinking 以及非负 pi、verification、total 秒数",
+    "运行器测试全量通过，正式源码、正式运行态与敏感目录不被代理修改"
+  ]
+}

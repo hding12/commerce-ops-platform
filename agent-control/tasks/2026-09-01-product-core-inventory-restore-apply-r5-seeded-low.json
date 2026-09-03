@@ -1,0 +1,60 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-inventory-restore-apply-r5-seeded-low",
+  "project_dir": "product-core",
+  "thinking": "low",
+  "base_task_id": "2026-09-01-product-core-inventory-restore-apply-r3-medium",
+  "base_worktree_sha256": "38b8558ff291f438cc9084316db4fec00350c1d797729ca08c6cbab116a708a2",
+  "objective": "对已审查的 R3 restore apply 隔离候选做最小续修，不重写整体实现。仅完成两项根因修正：第一，在 InventoryRepository._snapshot_copy_to 创建 rollback 目标 sqlite connection 后、调用 _validate_schema_version 前设置 target.row_factory = sqlite3.Row，确保 schema validator 可以按列名读取；第二，修复 rollback double failure 测试，不能在 restore 前用普通 sqlite3.connect/_db_state 读取 portable snapshot，因为会生成 -wal/-shm 并被严格 manifest 目录校验正确拒绝。增加一个仅测试使用的 immutable + mode=ro + PRAGMA query_only=ON 逻辑状态读取 helper（或等价最小实现），用它读取 source snapshot，并断言该读取不生成 sidecar；live DB 的既有 _db_state 行为不改。不得修改 R3 的 prebackup、exclusive lock、replace/fsync、rollback、日志顺序、错误映射或其他测试语义。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "tool-src/src/core/inventory/backup.py",
+    "tool-src/src/runtime/inventory_repository.py",
+    "tool-src/tests/test_inventory_backup.py"
+  ],
+  "forbidden_paths": [
+    "app-src/**",
+    "docs/**",
+    "design/**",
+    "tool-src/src/cli/**",
+    "tool-src/src/core/inventory/__init__.py",
+    "tool-src/tests/test_inventory_cli.py",
+    "tool-src/tests/test_infer_models.py",
+    "uv.lock",
+    "pyproject.toml",
+    "tool-src/pyproject.toml",
+    "**/*.egg-info/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tool-src/tests/test_inventory_backup.py"
+    ],
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tool-src/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "继承 R3 的三个 allowlist 内文件，正式 product-core 源码与 R3 baseline 完全一致且候选 hash 匹配",
+    "agent_changed_paths 仅包含实际续修的 repository 和 backup test；backup.py 若无需修改不得触碰",
+    "rollback snapshot 目标 connection 在 schema 校验前启用 sqlite3.Row，四个既有 rollback 失败用例恢复通过",
+    "double-failure fixture 以 immutable/query-only 方式读取 portable snapshot，不生成 WAL/SHM，仍真实触发 primary 与 rollback 两次 fsync 失败",
+    "双重失败返回 inventory_integrity_error，details 同时含 primary 和 rollback，live 保持 staging 内容且无 applied 日志",
+    "不改变严格 manifest 目录只允许 inventory.sqlite3 与 manifest.json 的生产约束",
+    "inventory backup 定向测试与 tool-src 全量测试无排除通过",
+    "最终 patch 相对正式 baseline 仍只含 Task 7C2 三文件，正式源码、正式 state、secrets 和生产数据在代理阶段不变"
+  ]
+}

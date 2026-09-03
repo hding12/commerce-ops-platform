@@ -1,0 +1,19 @@
+{
+  "case_id": "stress-copy-007",
+  "product_type": "stress",
+  "task_id": "infer-copy-format-stress",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "female",
+      "main_material": "acrylic",
+      "likely_product_form": "shawl",
+      "color": "red"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "chal"
+    ]
+  }
+}

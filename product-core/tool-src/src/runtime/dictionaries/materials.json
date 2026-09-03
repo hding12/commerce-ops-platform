@@ -1,0 +1,88 @@
+[
+  {
+    "code": "spandex",
+    "labels": {
+      "zh-CN": ["氨纶"],
+      "es-CL": ["elastano", "spandex"],
+      "en": ["spandex"]
+    },
+    "aliases": ["spandex", "elastano", "氨纶"]
+  },
+  {
+    "code": "acrylic",
+    "labels": {
+      "zh-CN": ["腈纶", "仿羊绒"],
+      "es-CL": ["acrílico"],
+      "en": ["acrylic"]
+    },
+    "aliases": ["acrylic", "acrílico", "腈纶", "仿羊绒", "imitation cashmere", "imitación cashmere", "imitacion cashmere"]
+  },
+  {
+    "code": "polyester",
+    "labels": {
+      "zh-CN": ["聚酯纤维"],
+      "es-CL": ["poliéster"],
+      "en": ["polyester"]
+    },
+    "aliases": ["polyester", "poliéster", "聚酯纤维", "涤纶"]
+  },
+  {
+    "code": "cotton",
+    "labels": {
+      "zh-CN": ["棉", "全棉", "纯棉"],
+      "es-CL": ["algodón"],
+      "en": ["cotton"]
+    },
+    "aliases": ["cotton", "algodón", "棉", "全棉", "纯棉"]
+  },
+  {
+    "code": "pvc_sintetico",
+    "labels": {
+      "zh-CN": ["混纺合成", "PVC合成"],
+      "es-CL": ["pvc sintético", "material sintético"],
+      "en": ["synthetic pvc", "blended synthetic"]
+    },
+    "aliases": [
+      "pvc_sintetico", "pvc sintético", "pvc sintetico",
+      "material sintético", "material sintetico",
+      "sintético", "sintetico", "synthetic",
+      "混纺合成", "pvc合成"
+    ]
+  },
+  {
+    "code": "polar",
+    "labels": {
+      "zh-CN": ["双面绒", "摇粒绒"],
+      "es-CL": ["polar"],
+      "en": ["polar fleece", "fleece"]
+    },
+    "aliases": ["polar", "polar fleece", "fleece", "双面绒", "摇粒绒"]
+  },
+  {
+    "code": "peva",
+    "labels": {
+      "zh-CN": ["PEVA", "聚乙烯醋酸乙烯酯"],
+      "es-CL": ["peva"],
+      "en": ["peva"]
+    },
+    "aliases": ["peva", "PEVA", "聚乙烯醋酸乙烯酯"]
+  },
+  {
+    "code": "eva",
+    "labels": {
+      "zh-CN": ["EVA", "乙烯-醋酸乙烯酯"],
+      "es-CL": ["eva"],
+      "en": ["eva"]
+    },
+    "aliases": ["eva", "EVA", "乙烯-醋酸乙烯酯"]
+  },
+  {
+    "code": "peva_eva",
+    "labels": {
+      "zh-CN": ["PEVA/EVA"],
+      "es-CL": ["peva eva"],
+      "en": ["peva and eva"]
+    },
+    "aliases": ["peva_eva", "peva y eva", "peva eva"]
+  }
+]

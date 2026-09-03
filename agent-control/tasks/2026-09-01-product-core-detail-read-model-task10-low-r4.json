@@ -1,0 +1,33 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-detail-read-model-task10-low-r4",
+  "project_dir": "product-core",
+  "thinking": "low",
+  "objective": "基于通过测试的 Task10 low-r2 做唯一根因明确的缓存修复：build_product_read_model 在 inventory_service 或 media_url_builder 存在时既不得读缓存，也不得写缓存，防止动态库存和请求级 URL 污染静态 read-model cache。同步修正文档注释，并在 test_product_detail_read_model.py 增加 spy/fake cache 回归，分别证明动态调用 read_count=0/write_count=0，纯 legacy 静态调用仍保持既有缓存读写行为。不要改其他逻辑。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "app-src/src/product_core_app/services/inventory_read_model_service.py",
+    "app-src/src/product_core_app/services/product_read_model_service.py",
+    "app-src/src/product_core_app/web/routes_pages.py",
+    "app-src/tests/test_product_detail_read_model.py"
+  ],
+  "forbidden_paths": [
+    ".env*", "*.env", "backups", "logs", "node_modules", "secrets", "state", "tmp", "workspace",
+    "tool-src/**", "docs/**", "design/**", "app-src/src/product_core_app/main.py", "app-src/src/product_core_app/api/**",
+    "app-src/src/product_core_app/web/templates/**", "app-src/src/product_core_app/web/static/**",
+    "app-src/tests/test_inventory_api.py", "app-src/tests/test_media_*.py", "app-src/tests/test_hero_*.py",
+    "uv.lock", "pyproject.toml", "app-src/pyproject.toml", "**/*.egg-info/**", "**/__pycache__/**", "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "pythonpath=src ../tool-src/src", "app-src/tests/test_product_detail_read_model.py"],
+    ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "pythonpath=src ../tool-src/src", "app-src/tests"]
+  ],
+  "acceptance_criteria": [
+    "uses_dynamic_sections=true 时 cache.read_product_read_model 与 cache.write_product_read_model 均不调用",
+    "无 inventory_service 且无 media_url_builder 的 legacy 调用保持原缓存命中和未命中写入语义",
+    "agent_changed_paths 只包含 product_read_model_service.py 和 test_product_detail_read_model.py；继承的另 2 个 allowlist 文件不产生新修改",
+    "定向与 app-src 全量测试通过，formal source/workspace/protected data 不变"
+  ],
+  "base_task_id": "2026-09-01-product-core-detail-read-model-task10-low-r2",
+  "base_worktree_sha256": "f8f115f8795fcda32152706cf01a2d922adb931c3638e82b64419c64e5d23d55"
+}

@@ -1,0 +1,41 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-inventory-cli-task8-r2-seeded-low",
+  "project_dir": "product-core",
+  "thinking": "low",
+  "base_task_id": "2026-09-01-product-core-inventory-cli-task8-low",
+  "base_worktree_sha256": "30f584b32d9804376f7c2682affb05114230b4eaf19bde3f836336721daf792f",
+  "objective": "对 Task 8 CLI 候选做最小续修，不重写命令树。修复测试 stdout 污染：reconcile dry-run 若解析 JSON必须显式传 --json；增加仅测试用 quiet setup 调用（redirect stdout/stderr 或等价），让 _init_inventory、_seed_three_movements、_published_manifest 等准备步骤不污染随后 capsys，但直接测试 adjust/reconcile 输出时仍保留真实输出。修复生产语义：inventory show 与 movements 在查询 repository 前必须通过同 workspace CatalogRepository 验证 product_key；unknown product 返回既有 ProductStoreError/InventoryError 路径的退出码2且不创建 inventory storage。show total 必须使用 InventoryService.get_canonical_total 或等价 service canonical 汇总，不能把非 canonical orphan active balance计入；handler仍不得执行SQL。补测试覆盖 unknown product 与 orphan total。其他 parser、输出、backup/restore 语义不改。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "tool-src/src/cli/main.py",
+    "tool-src/tests/test_inventory_cli.py"
+  ],
+  "forbidden_paths": [
+    "app-src/**",
+    "docs/**",
+    "design/**",
+    "tool-src/src/core/**",
+    "tool-src/src/runtime/**",
+    "tool-src/tests/test_media_*.py",
+    "uv.lock",
+    "pyproject.toml",
+    "tool-src/pyproject.toml",
+    "**/*.egg-info/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tool-src/tests/test_inventory_cli.py"],
+    ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tool-src/tests"]
+  ],
+  "acceptance_criteria": [
+    "继承候选 hash 与正式 baseline 均匹配，agent 只续修 CLI main 与其测试",
+    "所有 JSON 测试只捕获当前被测命令输出，setup helper 不泄漏中文/JSON 到 capsys",
+    "默认非 --json 中文输出仍有独立断言，不为修测试而把生产默认改成 JSON",
+    "show/movements unknown product 退出2且不创建 inventory目录、DB、WAL、SHM、lock",
+    "show total 只汇总 current canonical active balance，orphan active 不计入",
+    "CLI 源码无 sqlite3.connect/SQL，旧命令和其余 inventory 语义不变",
+    "定向与 tool-src 全量测试无排除通过，正式源码/state/secrets 在代理阶段不变"
+  ]
+}

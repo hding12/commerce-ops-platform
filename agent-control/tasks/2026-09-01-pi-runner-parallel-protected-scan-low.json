@@ -1,0 +1,28 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-pi-runner-parallel-protected-scan-low",
+  "project_dir": "agent-control",
+  "thinking": "low",
+  "objective": "修复 Pi 并行任务的 protected metadata 假阳性。execute_task 的 protected_before/protected_after 必须忽略当前调用实际使用的整个 runs_root（runs_root 参数或默认 RUNS_ROOT），而不是只忽略自己的 run_dir；这样另一个并发任务在其 verification-tmp 内创建 workspace/state fixture 不会污染本任务审计。不得扩大到忽略正式项目 workspace/state/secrets。新增测试覆盖：同一 runs_root 下当前 run 和另一个 run 的嵌套 state 都被忽略；runs_root 外正式 project/workspace/state 的新增/修改仍被 protected_metadata 检测；自定义 runs_root 参数也正确生效。保持 formal source fingerprint、allowlist、seed、sandbox 和报告契约不变。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "pi_task_runner.py",
+    "tests/test_pi_task_runner.py"
+  ],
+  "forbidden_paths": [
+    "tasks", "workspace", "secrets", "state", ".env*", "README.md"
+  ],
+  "verification_commands": [
+    ["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_pi_task_runner.py"]
+  ],
+  "acceptance_criteria": [
+    "execute_task 前后 protected_metadata 使用 resolved effective runs_root 作为 ignored root，不只使用 run_dir",
+    "任意并发 run_dir 内 verification fixture 的 workspace/state 或 secrets 元数据不进入审计",
+    "runs_root 外的正式 workspace/state、workspace/secrets、env/token/credential 元数据仍完整检测",
+    "自定义 runs_root 与默认 RUNS_ROOT 行为一致，路径解析不允许借此忽略其他目录",
+    "不修改 formal fingerprints、source checks、allowlist、forbidden、sandbox、seeded revision 或报告状态语义",
+    "runner 全量测试通过，正式 source/workspace/protected data 无变化且只改 allowlist 两文件"
+  ],
+  "base_task_id": null,
+  "base_worktree_sha256": null
+}

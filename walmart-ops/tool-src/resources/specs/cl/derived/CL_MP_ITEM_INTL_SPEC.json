@@ -1,0 +1,87 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://developer.walmart.com/cl-marketplace/schemas/MP_ITEM_INTL/2026-05",
+  "title": "Walmart Chile MP_ITEM_INTL Item Spec",
+  "description": "Official Walmart Chile Marketplace item spec for new item creation via MP_ITEM_INTL feed. Defines the XML elements and attributes per product type.",
+  "type": "object",
+  "required": ["sku", "productName"],
+  "properties": {
+    "sku": {
+      "type": "string",
+      "description": "Unique SKU identifier for the item",
+      "maxLength": 50
+    },
+    "productName": {
+      "type": "string",
+      "description": "Item title / product name",
+      "maxLength": 200
+    },
+    "productId": {
+      "type": "string",
+      "description": "Global product identifier (GTIN, UPC, EAN, ISBN)"
+    },
+    "productIdType": {
+      "type": "string",
+      "enum": ["GTIN", "UPC", "EAN", "ISBN"],
+      "description": "Type of product identifier"
+    },
+    "shortDescription": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "longDescription": {
+      "type": "string",
+      "description": "Full item description, plain text (CDATA in XML)",
+      "maxLength": 5000
+    },
+    "keyFeatures": {
+      "type": "array",
+      "items": {"type": "string", "maxLength": 2000},
+      "maxItems": 10,
+      "description": "Up to 10 key features / bullet points"
+    },
+    "category": {
+      "type": "object",
+      "properties": {
+        "path": {"type": "string", "description": "Full category path, e.g. Home > Home Decor"}
+      }
+    },
+    "price": {
+      "type": "object",
+      "required": ["amount", "currency"],
+      "properties": {
+        "amount": {"type": "number", "description": "Price amount"},
+        "currency": {"type": "string", "default": "CLP", "description": "ISO currency code"}
+      }
+    },
+    "shippingWeight": {
+      "type": "object",
+      "properties": {
+        "value": {"type": "number"},
+        "unit": {"type": "string", "enum": ["KG", "LB", "G"]}
+      }
+    },
+    "images": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "imageName": {"type": "string"},
+          "imageIsHero": {"type": "string", "enum": ["Yes", "No"]}
+        }
+      },
+      "maxItems": 20
+    },
+    "attributes": {
+      "type": "array",
+      "description": "Product-specific attributes from item spec per productType",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "value": {"type": "string"}
+        }
+      }
+    }
+  }
+}

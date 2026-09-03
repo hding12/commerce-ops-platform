@@ -1,0 +1,13 @@
+{
+  "source_url": "https://developer.walmart.com/cl-marketplace/docs/set-up-and-manage-items",
+  "source_name": "Walmart Chile Marketplace — MP_MAINTENANCE",
+  "retrieved_at": "2026-05-27",
+  "feed_type": "MP_MAINTENANCE",
+  "raw": true,
+  "vendored_sha256": "40aa5eb4dfef2c47876214d466c6e03858793709d3fac7ea70e589953be8e9a2",
+  "notes": [
+    "Byte-for-byte vendored from Walmart Developer Portal. Do NOT edit.",
+    "Source: https://developer.walmart.com/file/mp/cl/CL_MP_MAINTENANCE_SPEC.json"
+  ],
+  "size_bytes": 3901245
+}

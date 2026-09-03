@@ -1,0 +1,11 @@
+{
+  "date": "2026-05-03",
+  "fetched_at": "2026-05-04T08:00:00+08:00",
+  "orders": { "today": 1, "today_amount_clp": 4990 },
+  "questions": { "unanswered": 0 },
+  "reputation": { "level": "NEWBIE", "claims_rate": 0, "delayed_handling_rate": 0, "cancellations_rate": 0 },
+  "items": {
+    "MLC001": { "title": "Producto A", "status": "active", "available_qty": 10, "price_clp": 4990, "visits": 15 },
+    "MLC002": { "title": "Producto B", "status": "active", "available_qty": 5, "price_clp": 5990, "visits": 10 }
+  }
+}

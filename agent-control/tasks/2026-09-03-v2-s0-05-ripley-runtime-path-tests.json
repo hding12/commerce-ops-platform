@@ -1,0 +1,46 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s0-05-ripley-runtime-path-tests",
+  "project_dir": "ripley-ops/tool-src",
+  "objective": "修复 Ripley runtime path 测试对进程当前工作目录的依赖，使测试无论从根目录或 tool-src 执行，都验证项目级 ripley-ops/workspace 合同；不得修改生产路径实现。",
+  "mode": "write",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "tests/test_runtime_paths.py"
+  ],
+  "forbidden_paths": [
+    "src",
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env"
+  ],
+  "verification_commands": [
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tests/test_runtime_paths.py"
+    ],
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider"
+    ]
+  ],
+  "acceptance_criteria": [
+    "仅修改 tests/test_runtime_paths.py",
+    "测试期望路径从测试文件位置推导，不依赖 os.getcwd 或 Path(...).resolve 的当前目录副作用",
+    "保持默认运行态位于 ripley-ops/workspace，显式 workspace_dir 覆盖行为不变",
+    "定向测试与 Ripley 全量离线测试均通过",
+    "不读取或修改 workspace、secrets、state、媒体、订单、买家或生产日志"
+  ]
+}

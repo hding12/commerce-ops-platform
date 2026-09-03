@@ -1,0 +1,107 @@
+[
+  {
+    "code": "one_size",
+    "labels": {
+      "zh-CN": [
+        "均码",
+        "通码"
+      ],
+      "es-CL": [
+        "talla única"
+      ],
+      "en": [
+        "one size"
+      ]
+    },
+    "aliases": [
+      "one_size",
+      "one size",
+      "one_size_fits_all",
+      "one size fits all",
+      "talla única",
+      "talla unica",
+      "均码",
+      "通码"
+    ]
+  },
+  {
+    "code": "bath_towel_set",
+    "labels": {
+      "zh-CN": [
+        "浴巾套装尺寸",
+        "70×140/35×70"
+      ],
+      "es-CL": [
+        "tamaño juego toalla baño",
+        "70×140/35×70"
+      ],
+      "en": [
+        "bath towel set size",
+        "70x140/35x70"
+      ]
+    },
+    "aliases": [
+      "bath_towel_set",
+      "large_towel_70CM×140CM_small_towel_35CM×70CM",
+      "70x140/35x70",
+      "70×140/35×70",
+      "70CM×140CM/35CM×70CM",
+      "tamaño toalla baño"
+    ]
+  },
+  {
+    "code": "large_small_set",
+    "labels": {
+      "zh-CN": [
+        "大小套装",
+        "一大一小"
+      ],
+      "es-CL": [
+        "tamaño grande y pequeño"
+      ],
+      "en": [
+        "large and small set"
+      ]
+    },
+    "aliases": [
+      "large_small_set",
+      "large+small",
+      "large and small",
+      "grande y pequeño"
+    ]
+  },
+  {
+    "code": "m_to_xxl",
+    "labels": {
+      "zh-CN": [
+        "M-XXL"
+      ],
+      "es-CL": [
+        "M-XXL"
+      ],
+      "en": [
+        "M-XXL"
+      ]
+    },
+    "aliases": [
+      "m_to_xxl",
+      "M-XXL",
+      "M到XXL",
+      "M-XXL (with specific height/waist/hip ranges provided)"
+    ]
+  },
+  {
+    "code": "40x60cm",
+    "labels": {
+      "zh-CN": ["40x60cm"],
+      "es-CL": ["40x60 cm"],
+      "en": ["40x60cm"]
+    },
+    "aliases": [
+      "40x60cm",
+      "40x60 cm",
+      "40×60cm",
+      "40×60 cm"
+    ]
+  }
+]

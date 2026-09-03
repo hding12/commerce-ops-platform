@@ -1,0 +1,132 @@
+updated_at: 2026-06-03
+
+sandbox_persistence_policy: transport_only
+sandbox_note: >
+  Sandbox 写入（submit-feed / inventory / price / orders acknowledge）
+  只用于 transport 验证。business persistence 不保证。
+  Production pilot 需通过 --environment production --confirm-live-write 双重确认。
+
+auth:
+  token_endpoint:
+    path: /v3/token
+    status: verified
+    verified_at: 2026-05-26
+    environment_results:
+      sandbox: 200
+      production: 200
+    headers:
+      - Authorization: Basic Base64Encode(clientId:clientSecret)
+      - Accept: application/json
+      - Content-Type: application/x-www-form-urlencoded
+      - WM_SVC.NAME: Walmart Marketplace
+      - WM_MARKET: cl
+      - WM_QOS.CORRELATION_ID: <uuid>
+    notes:
+      - client_id/client_secret are stripped before encoding
+      - WM_CONSUMER.CHANNEL.TYPE is not currently required for token success
+
+business_api_headers:
+  status: verified
+  verified_at: 2026-05-26
+  mode: basic_plus_wm_sec_access_token
+  accepted_headers:
+    - Authorization: Basic Base64Encode(clientId:clientSecret)
+    - WM_SEC.ACCESS_TOKEN: <oauth_access_token>
+    - Accept: application/json
+    - WM_SVC.NAME: Walmart Marketplace
+    - WM_MARKET: cl
+    - WM_QOS.CORRELATION_ID: <uuid>
+  rejected_modes:
+    - bearer_only
+
+taxonomy:
+  endpoint:
+    path: /v3/items/taxonomy
+    status: unresolved
+    last_live_result: 404
+    last_live_code: CONTENT_NOT_FOUND.GMP_ITEM_QUERY_API
+    attempted_params:
+      version: v3
+      feedType: MP_ITEM_INTL
+  rejected_paths:
+    - /v3/taxonomy
+
+spec:
+  live_endpoint:
+    path: /v3/items/item-spec/{product_type}/{spec_version}
+    status: rejected
+    last_live_result: 404
+  rejected_paths:
+    - /v3/items/item-spec/{product_type}/{spec_version}
+    - /v3/items/walmart/item-spec/{product_type}/{spec_version}
+    - POST /v3/items/spec
+  local_registry:
+    status: active
+    path: resources/specs/cl/
+    schemas:
+      - CL_MP_ITEM_INTL_SPEC.json
+      - CL_MP_MAINTENANCE_SPEC.json
+      - CL_MP_SETBY_MATCH_SPEC.json
+    feed_type_mapping:
+      MP_ITEM_INTL: CL_MP_ITEM_INTL_SPEC.json
+      MP_MAINTENANCE: CL_MP_MAINTENANCE_SPEC.json
+      MP_ITEM_MATCH: CL_MP_SETBY_MATCH_SPEC.json
+    current_state: official_raw_plus_derived
+
+feed:
+  status: local_implemented
+  live_status: "sandbox transport reachable; business closure unresolved"
+  lookup_modes:
+    - direct: GET /v3/feeds?feedId={feedId}
+    - fallback: GET /v3/feeds?feedType={feedType} + scan match
+  monitor_state:
+    - not_found: triggers fallback scan
+    - by_feed_id: direct hit
+    - by_feed_type_scan: found via scan
+    - submitted_unverified_timeout: polling timed out without convergence
+    - item_found_untracked: feed untracked but item exists
+  operability: "sandbox transport only; production pilot required"
+
+inventory:
+  status: local_implemented
+  live_status: "sandbox sample-sku readback reachable; business-sku unresolved"
+  readback_status: "reachable for sample sku via /v3/inventory; persistence not guaranteed"
+  operability: "not ready for operations — production pilot required"
+
+price:
+  status: local_implemented
+  live_status: "sandbox transport success; item-level readback adopted"
+  readback_status: "v3/price rejected; item-level readback does not prove persistence in sandbox"
+  operability: "not ready for operations — production pilot required"
+
+orders:
+  status: local_implemented
+  live_status: "pull verified (0 results); acknowledge negative path only"
+
+production_pilot:
+  gate_status: not_implemented_in_cli
+  required_controls:
+    - --environment production
+    - --confirm-live-write
+
+listing_draft_readiness:
+  status: implemented
+  fields:
+    - submission_readiness.price_ready
+    - submission_readiness.category_spec_ready
+    - submission_readiness.image_set_ready
+    - submission_readiness.blocking_reasons
+    - category_spec_candidates.status
+    - category_spec_candidates.candidates
+    - category_spec_candidates.confirmed
+    - image_selection_plan.status
+    - image_selection_plan.max_images
+    - image_selection_plan.selected_asset_keys
+    - image_selection_plan.dropped_asset_keys
+  build_feed_gating:
+    - price_ready: hard_block
+    - category_spec_ready: requires operator confirm
+    - image_set_ready: auto_trim_to_20
+  operator_commands:
+    - "walmart-ops category candidates --store-key <key> --product-key <pk>"
+    - "walmart-ops category confirm --store-key <key> --product-key <pk> --candidate-index <N>"

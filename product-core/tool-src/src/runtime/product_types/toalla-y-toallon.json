@@ -1,0 +1,353 @@
+{
+  "product_type": "toalla-y-toallon",
+  "labels": {
+    "zh-CN": "浴巾套巾俩件套",
+    "es-CL": "JUEGO DE TOALLA BAÑO"
+  },
+  "required_slots": [
+    "sale_format",
+    "units_per_pack",
+    "images",
+    "main_material",
+    "color_or_colors",
+    "raw_user_description"
+  ],
+  "optional_slots": [
+    "brand",
+    "model",
+    "size_hint",
+    "package_dimensions",
+    "package_weight",
+    "warranty_notes"
+  ],
+  "llm_inference_focus": {
+    "text": [
+      "usage_hint",
+      "absorbency_hint",
+      "softness_hint",
+      "care_instructions"
+    ],
+    "image": [
+      "pattern",
+      "color",
+      "style",
+      "likely_product_form"
+    ]
+  },
+  "allowed_text_fields": [
+    "sale_format",
+    "units_per_pack",
+    "main_material",
+    "brand",
+    "model",
+    "usage_hint",
+    "size_scheme_hint",
+    "softness_hint",
+    "likely_product_form"
+  ],
+  "allowed_image_fields": [
+    "color",
+    "pattern",
+    "style",
+    "likely_product_form"
+  ],
+  "review_required_fields": [
+    "localized_texts.title.es-CL",
+    "color",
+    "pattern",
+    "brand",
+    "model"
+  ],
+  "default_media_roles": [
+    "hero",
+    "detail",
+    "folded",
+    "size_chart"
+  ],
+  "default_variant_strategy": "color_variants",
+  "copy_profile": {
+    "title_must_include": [
+      "product_type",
+      "main_material",
+      "quantity_hint"
+    ],
+    "es_title_preferred_label": "JUEGO DE TOALLA BAÑO",
+    "es_title_should_include_if_present": [
+      "main_material",
+      "color",
+      "size"
+    ],
+    "es_title_avoid_terms": [
+      "sábana",
+      "edredón",
+      "ropa de cama",
+      "cortina",
+      "mantel"
+    ],
+    "description_focus": [
+      "material",
+      "size",
+      "set_contents",
+      "softness",
+      "absorbency"
+    ],
+    "title_template": [
+      "P",
+      "M",
+      "Q"
+    ],
+    "title_slot_mapping": {
+      "P": {
+        "source": "product_type_label",
+        "locale": "es-CL"
+      },
+      "M": {
+        "source": "field",
+        "field": "main_material",
+        "dictionary": "materials",
+        "locale": "es-CL"
+      },
+      "Q": {
+        "source": "derived",
+        "rules": [
+          {
+            "when_field": "units_per_pack",
+            "when_gt": 1,
+            "text_template": "({n} piezas)"
+          }
+        ]
+      }
+    }
+  },
+  "field_policies": {
+    "sale_format": {
+      "mode": "strict"
+    },
+    "thermal_hint": {
+      "mode": "strict"
+    },
+    "main_material": {
+      "mode": "reference"
+    },
+    "likely_product_form": {
+      "mode": "reference"
+    },
+    "season_usage": {
+      "mode": "reference"
+    },
+    "size_scheme_hint": {
+      "mode": "reference"
+    }
+  },
+  "image_prompt_rules": [],
+  "copy_prompt_rules": [],
+  "detail_page_profile": {
+    "version": "v2",
+    "semantic_clusters": {
+      "material_positioning": [
+        "main_material",
+        "softness_hint",
+        "absorbency_hint"
+      ],
+      "season_scene_cluster": [
+        "likely_product_form"
+      ],
+      "visual_style_cluster": [
+        "color",
+        "pattern"
+      ],
+      "bundle_value_cluster": [
+        "units_per_pack",
+        "brand",
+        "model"
+      ]
+    },
+    "required_sections": [
+      "summary",
+      "cotton_touch_and_absorbency",
+      "set_composition",
+      "size_and_daily_use"
+    ],
+    "optional_sections": [
+      "bath_use_scene",
+      "care"
+    ],
+    "faq_intents": [
+      "daily_bath_use",
+      "set_usage",
+      "touch_absorbency",
+      "washing_frequency"
+    ],
+    "seo_focus_fields": [
+      "main_material",
+      "color",
+      "brand",
+      "model",
+      "units_per_pack"
+    ],
+    "geo_focus_fields": [
+      "main_material",
+      "color",
+      "units_per_pack",
+      "softness_hint"
+    ],
+    "forbidden_claims": [
+      "medical",
+      "certified",
+      "antibacterial"
+    ],
+    "tone_rules": [
+      "factual",
+      "non-medical",
+      "non-overclaiming"
+    ],
+    "keyword_hints": [
+      "toalla",
+      "toallon",
+      "baño",
+      "juego de toallas",
+      "algodón"
+    ],
+    "section_order": [
+      "summary",
+      "cotton_touch_and_absorbency",
+      "set_composition",
+      "size_and_daily_use",
+      "bath_use_scene",
+      "care",
+      "faq"
+    ],
+    "block_priority_desc": [
+      "summary",
+      "cotton_touch_and_absorbency",
+      "set_composition",
+      "size_and_daily_use",
+      "bath_use_scene",
+      "care",
+      "faq"
+    ],
+    "must_keep_blocks": [
+      "summary",
+      "cotton_touch_and_absorbency",
+      "set_composition"
+    ],
+    "compressible_blocks": [
+      "care",
+      "faq",
+      "bath_use_scene"
+    ],
+    "forbidden_drop_facts": [
+      "main_material",
+      "units_per_pack",
+      "likely_product_form"
+    ],
+    "channel_projection_order": [
+      "summary",
+      "feature_bullets",
+      "cotton_touch_and_absorbency",
+      "set_composition",
+      "size_and_daily_use",
+      "bath_use_scene",
+      "care",
+      "faq"
+    ],
+    "seo_projection_rules": {
+      "focus_term_pairs": [
+        [
+          "main_material",
+          "likely_product_form"
+        ],
+        [
+          "color",
+          "pattern"
+        ],
+        [
+          "brand",
+          "units_per_pack"
+        ]
+      ],
+      "meta_description_blocks": [
+        "summary",
+        "cotton_touch_and_absorbency"
+      ]
+    },
+    "geo_projection_rules": {
+      "answer_source_blocks": [
+        "summary",
+        "cotton_touch_and_absorbency"
+      ],
+      "quote_fact_pairs": [
+        [
+          "main_material",
+          "softness_hint"
+        ],
+        [
+          "units_per_pack",
+          "brand"
+        ],
+        [
+          "color",
+          "size_scheme_hint"
+        ]
+      ]
+    },
+    "block_responsibility_map": {
+      "summary": {
+        "primary_facts": [
+          "likely_product_form",
+          "main_material",
+          "units_per_pack"
+        ],
+        "secondary_facts": [
+          "color",
+          "brand"
+        ],
+        "must_not_repeat_full_specs": true
+      },
+      "feature_bullets": {
+        "mode": "hard_fact_scan"
+      },
+      "cotton_touch_and_absorbency": {
+        "mode": "material_story"
+      },
+      "set_composition": {
+        "mode": "spec_only"
+      },
+      "size_and_daily_use": {
+        "mode": "spec_only"
+      },
+      "bath_use_scene": {
+        "mode": "use_scene"
+      },
+      "faq": {
+        "mode": "buyer_questions_only"
+      }
+    },
+    "buyer_question_patterns": {
+      "daily_bath_use": [
+        {
+          "trigger_fact": "likely_product_form",
+          "pattern": "¿{value} es para uso diario?"
+        }
+      ],
+      "set_usage": [
+        {
+          "trigger_fact": "units_per_pack",
+          "pattern": "¿Viene en set?"
+        }
+      ],
+      "touch_absorbency": [
+        {
+          "trigger_fact": "main_material",
+          "pattern": "¿{value} absorbe bien?"
+        }
+      ],
+      "washing_frequency": [
+        {
+          "trigger_fact": "main_material",
+          "pattern": "¿Cómo se cuida?"
+        }
+      ]
+    }
+  }
+}

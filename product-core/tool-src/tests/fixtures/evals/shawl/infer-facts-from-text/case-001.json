@@ -1,0 +1,16 @@
+{
+  "case_id": "shawl-text-001",
+  "product_type": "shawl",
+  "task_id": "infer-facts-from-text",
+  "input": {
+    "source_language": "zh-CN",
+    "user_description": "仿羊绒女士披肩，黑色，均码，适合秋冬。"
+  },
+  "expected": {
+    "sale_format": "unit",
+    "units_per_pack": 1,
+    "main_material": "acrylic",
+    "target_gender": "female",
+    "season_usage": "autumn_winter"
+  }
+}

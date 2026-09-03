@@ -1,0 +1,39 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s0-07-runtime-ignore-alignment",
+  "project_dir": "scripts/security",
+  "objective": "使 Git 边界扫描器与 mercado-oauth-callback/runtime/.gitignore 对齐：runtime 目录只允许 .gitignore 与 README.md 成为候选，config 等其余后代不得被打开或列出。",
+  "mode": "write",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "git_boundary.py",
+    "tests/test_git_boundary.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env"
+  ],
+  "verification_commands": [
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tests/test_git_boundary.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "仅修改 git_boundary.py 与 tests/test_git_boundary.py",
+    "mercado-oauth-callback/runtime/.gitignore 与 README.md 仍是候选",
+    "mercado-oauth-callback/runtime/config 及其他后代整棵排除且不打开",
+    "其他项目源码中的 runtime 包和目录不受影响",
+    "既有 45 项与新增回归测试全部通过",
+    "不读取或修改任何正式 runtime、workspace、secrets、state 或生产数据"
+  ]
+}

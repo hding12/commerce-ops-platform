@@ -1,0 +1,23 @@
+{
+  "case_id": "toalla-detail-001",
+  "product_type": "toalla-y-toallon",
+  "task_id": "infer-detail-page-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "main_material": "cotton",
+      "color": "blue",
+      "brand": "MiCasa",
+      "model": "MC-200",
+      "units_per_pack": 2,
+      "size_scheme_hint": "70x140",
+      "softness_hint": true,
+      "absorbency_hint": true,
+      "likely_product_form": "toalla_y_toallon"
+    }
+  },
+  "expected": {
+    "locale": "es-CL",
+    "required_sections": ["summary", "material_use", "size_spec", "set_content"],
+    "forbidden_claims": ["medical", "certified", "antibacterial"]
+  }
+}

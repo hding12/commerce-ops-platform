@@ -1,0 +1,15 @@
+{
+  "case_id": "leggings-image-005",
+  "product_type": "leggings",
+  "task_id": "infer-facts-from-image",
+  "input": {
+    "images": [
+      "workspace-eval://leggings/WhatsApp Image 2026-01-10 at 22.34.11.jpeg"
+    ]
+  },
+  "expected": {
+    "likely_product_form": "leggings",
+    "shape": "full_length",
+    "pattern": "solid"
+  }
+}

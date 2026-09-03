@@ -1,0 +1,11 @@
+{
+  "source_url": "https://developer.walmart.com/cl-marketplace/docs/set-up-and-manage-items",
+  "source_name": "Walmart Chile Marketplace — Set up and manage items",
+  "retrieved_at": "2026-05-26",
+  "feed_type": "MP_ITEM_INTL",
+  "notes": [
+    "Schema derived from Walmart Chile MP_ITEM_INTL feed XML specification.",
+    "Product-type-specific attribute constraints are defined per productType in the official spec v4.X.",
+    "Replace with official downloadable JSON schema when available from Walmart developer portal."
+  ]
+}

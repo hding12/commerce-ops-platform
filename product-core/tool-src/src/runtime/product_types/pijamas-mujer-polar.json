@@ -1,0 +1,145 @@
+{
+  "product_type": "pijamas-mujer-polar",
+  "labels": {
+    "zh-CN": "女款摇粒绒睡衣套装",
+    "es-CL": "Conjunto Pijama"
+  },
+  "required_slots": [
+    "sale_format",
+    "units_per_pack",
+    "images",
+    "main_material",
+    "color_or_colors",
+    "raw_user_description"
+  ],
+  "optional_slots": [
+    "brand",
+    "model",
+    "size_hint",
+    "package_dimensions",
+    "package_weight",
+    "warranty_notes"
+  ],
+  "llm_inference_focus": {
+    "text": [
+      "season_usage",
+      "target_gender",
+      "size_scheme_hint"
+    ],
+    "image": [
+      "color",
+      "pattern",
+      "likely_product_form"
+    ]
+  },
+  "allowed_text_fields": [
+    "sale_format",
+    "units_per_pack",
+    "target_gender",
+    "main_material",
+    "brand",
+    "model",
+    "season_usage",
+    "size_scheme_hint",
+    "likely_product_form"
+  ],
+  "allowed_image_fields": [
+    "color",
+    "pattern",
+    "likely_product_form"
+  ],
+  "review_required_fields": [
+    "localized_texts.title.es-CL",
+    "color",
+    "pattern"
+  ],
+  "default_media_roles": [
+    "hero",
+    "detail"
+  ],
+  "default_variant_strategy": "color_variants",
+  "copy_profile": {
+    "title_must_include": [
+      "product_type",
+      "main_material",
+      "target_gender"
+    ],
+    "es_title_preferred_label": "Conjunto Pijama",
+    "es_title_should_include_if_present": [
+      "main_material",
+      "target_gender",
+      "season_usage"
+    ],
+    "es_title_avoid_terms": [
+      "bata",
+      "camisón",
+      "pantufla",
+      "medias"
+    ],
+    "description_focus": [
+      "material",
+      "size",
+      "colors",
+      "set_contents"
+    ],
+    "title_template": [
+      "P",
+      "M",
+      "T",
+      "S"
+    ],
+    "title_slot_mapping": {
+      "P": {
+        "source": "product_type_label",
+        "locale": "es-CL"
+      },
+      "M": {
+        "source": "field",
+        "field": "main_material",
+        "dictionary": "materials",
+        "locale": "es-CL"
+      },
+      "T": {
+        "source": "field",
+        "field": "target_gender",
+        "dictionary": "genders",
+        "locale": "es-CL"
+      },
+      "S": {
+        "source": "field",
+        "field": "season_usage",
+        "dictionary": "season_usages",
+        "locale": "es-CL"
+      }
+    }
+  },
+  "field_policies": {
+    "sale_format": {
+      "mode": "strict"
+    },
+    "target_gender": {
+      "mode": "strict"
+    },
+    "main_material": {
+      "mode": "reference"
+    },
+    "likely_product_form": {
+      "mode": "reference"
+    },
+    "season_usage": {
+      "mode": "reference"
+    },
+    "size_scheme_hint": {
+      "mode": "reference"
+    }
+  },
+  "image_prompt_rules": [
+    "这是女款摇粒绒睡衣套装（Conjunto Pijama Polar）商品，包含上衣和裤子两件套。",
+    "注意识别颜色为主色调，pattern 判断纯色/花色，如果无图案则输出 solid。"
+  ],
+  "copy_prompt_rules": [
+    "商品是女款摇粒绒睡衣套装，材质是 Polar（摇粒绒），标题优先使用 Conjunto Pijama。",
+    "target_gender=female 时应使用 Mujer。",
+    "不要写成浴袍（bata）、睡裙（camisón）或其他品类。"
+  ]
+}

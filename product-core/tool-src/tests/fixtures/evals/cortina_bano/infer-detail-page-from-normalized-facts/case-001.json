@@ -1,0 +1,20 @@
+{
+  "case_id": "cortina-bano-detail-001",
+  "product_type": "cortina_bano",
+  "task_id": "infer-detail-page-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "main_material": "peva",
+      "color": "white",
+      "pattern": "plain",
+      "size_scheme_hint": "standard_180x200",
+      "likely_product_form": "cortina_bano",
+      "design_feature": "doble_capa"
+    }
+  },
+  "expected": {
+    "locale": "es-CL",
+    "required_sections": ["summary", "material_use", "size_spec"],
+    "forbidden_claims": ["medical", "certified", "antibacterial"]
+  }
+}

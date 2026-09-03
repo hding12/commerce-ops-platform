@@ -1,0 +1,119 @@
+[
+  {
+    "code": "black",
+    "labels": {
+      "zh-CN": ["黑色"],
+      "es-CL": ["negro", "negra"],
+      "en": ["black"]
+    },
+    "aliases": ["black", "negro", "negra", "黑色"]
+  },
+  {
+    "code": "gray",
+    "labels": {
+      "zh-CN": ["灰色"],
+      "es-CL": ["gris"],
+      "en": ["gray", "grey"]
+    },
+    "aliases": ["gray", "grey", "gris", "灰色"]
+  },
+  {
+    "code": "dark_blue",
+    "labels": {
+      "zh-CN": ["深蓝"],
+      "es-CL": ["azul oscuro"],
+      "en": ["dark blue"]
+    },
+    "aliases": ["dark_blue", "dark blue", "azul oscuro", "深蓝"]
+  },
+  {
+    "code": "dark_gray",
+    "labels": {
+      "zh-CN": ["深灰"],
+      "es-CL": ["gris oscuro"],
+      "en": ["dark gray", "dark grey"]
+    },
+    "aliases": ["dark_gray", "dark gray", "dark grey", "gris oscuro", "深灰"]
+  },
+  {
+    "code": "pink",
+    "labels": {
+      "zh-CN": ["粉色", "粉红"],
+      "es-CL": ["rosado", "rosa"],
+      "en": ["pink"]
+    },
+    "aliases": ["pink", "rosado", "rosa", "粉色", "粉红"]
+  },
+  {
+    "code": "purple",
+    "labels": {
+      "zh-CN": ["紫色"],
+      "es-CL": ["púrpura", "morado"],
+      "en": ["purple"]
+    },
+    "aliases": ["purple", "púrpura", "morado", "紫色"]
+  },
+  {
+    "code": "yellow",
+    "labels": {
+      "zh-CN": ["黄色"],
+      "es-CL": ["amarillo"],
+      "en": ["yellow"]
+    },
+    "aliases": ["yellow", "amarillo", "黄色"]
+  },
+  {
+    "code": "dark_red",
+    "labels": {
+      "zh-CN": ["深红", "暗红"],
+      "es-CL": ["rojo oscuro"],
+      "en": ["dark red"]
+    },
+    "aliases": ["dark_red", "darkred", "dark red", "rojo oscuro", "深红", "暗红"]
+  },
+  {
+    "code": "light_blue",
+    "labels": {
+      "zh-CN": ["浅蓝", "淡蓝"],
+      "es-CL": ["azul claro"],
+      "en": ["light blue"]
+    },
+    "aliases": ["light_blue", "lightblue", "light blue", "azul claro", "浅蓝", "淡蓝"]
+  },
+  {
+    "code": "red",
+    "labels": {
+      "zh-CN": ["红色"],
+      "es-CL": ["rojo", "roja"],
+      "en": ["red"]
+    },
+    "aliases": ["red", "rojo", "roja", "红色"]
+  },
+  {
+    "code": "blue",
+    "labels": {
+      "zh-CN": ["蓝色"],
+      "es-CL": ["azul"],
+      "en": ["blue"]
+    },
+    "aliases": ["blue", "azul", "蓝色"]
+  },
+  {
+    "code": "navy",
+    "labels": {
+      "zh-CN": ["藏蓝", "海军蓝"],
+      "es-CL": ["azul marino"],
+      "en": ["navy", "navy blue"]
+    },
+    "aliases": ["navy", "navy blue", "azul marino", "藏蓝", "海军蓝"]
+  },
+  {
+    "code": "darkpurple",
+    "labels": {
+      "zh-CN": ["深紫", "暗紫"],
+      "es-CL": ["púrpura oscuro", "morado oscuro"],
+      "en": ["dark purple"]
+    },
+    "aliases": ["darkpurple", "dark_purple", "dark purple", "púrpura oscuro", "morado oscuro", "深紫", "暗紫"]
+  }
+]

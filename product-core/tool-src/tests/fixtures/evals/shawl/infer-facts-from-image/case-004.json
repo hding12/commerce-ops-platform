@@ -1,0 +1,15 @@
+{
+  "case_id": "shawl-image-004",
+  "product_type": "shawl",
+  "task_id": "infer-facts-from-image",
+  "input": {
+    "images": [
+      "workspace-eval://shawl/WhatsApp Image 2026-01-10 at 22.39.41.jpeg"
+    ]
+  },
+  "expected": {
+    "with_fringes": true,
+    "pattern": "geometric",
+    "likely_product_form": "shawl"
+  }
+}

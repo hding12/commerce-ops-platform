@@ -1,0 +1,10 @@
+{
+  "source_url": "https://developer.walmart.com/cl-marketplace/docs/set-up-and-manage-items",
+  "source_name": "Walmart Chile Marketplace — Set up and manage items",
+  "retrieved_at": "2026-05-26",
+  "feed_type": "MP_ITEM_MATCH",
+  "notes": [
+    "MP_ITEM_MATCH requires productId + productIdType (GTIN/UPC/EAN/ISBN) plus the new SKU.",
+    "Replace with official downloadable JSON schema when available."
+  ]
+}

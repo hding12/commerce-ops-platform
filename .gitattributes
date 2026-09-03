@@ -1,0 +1,123 @@
+# 规范文本换行
+* text=auto
+
+# 文本文件使用 LF；PowerShell 脚本保留 CRLF
+*.py text eol=lf
+*.pyi text eol=lf
+*.md text eol=lf
+*.rst text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.json5 text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.toml text eol=lf
+*.ini text eol=lf
+*.cfg text eol=lf
+*.conf text eol=lf
+*.sh text eol=lf
+*.bash text eol=lf
+*.zsh text eol=lf
+*.ps1 text eol=crlf
+*.csv text eol=lf
+*.tsv text eol=lf
+*.xml text eol=lf
+*.html text eol=lf
+*.htm text eol=lf
+*.css text eol=lf
+*.scss text eol=lf
+*.js text eol=lf
+*.jsx text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.vue text eol=lf
+*.sql text eol=lf
+*.gitignore text eol=lf
+*.gitattributes text eol=lf
+Dockerfile text eol=lf
+Makefile text eol=lf
+
+# 图片与媒体
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.jfif binary
+*.gif binary
+*.bmp binary
+*.tif binary
+*.tiff binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.avif binary
+*.heic binary
+*.heif binary
+*.psd binary
+*.ai binary
+*.eps binary
+*.raw binary
+*.cr2 binary
+*.cr3 binary
+*.nef binary
+*.arw binary
+*.dng binary
+*.mp3 binary
+*.wav binary
+*.flac binary
+*.aac binary
+*.m4a binary
+*.ogg binary
+*.oga binary
+*.opus binary
+*.wma binary
+*.mp4 binary
+*.mov binary
+*.mkv binary
+*.avi binary
+*.webm binary
+*.m4v binary
+*.flv binary
+*.wmv binary
+*.mpg binary
+*.mpeg binary
+*.3gp binary
+*.3g2 binary
+
+# 数据库与凭据载体
+*.db binary
+*.db3 binary
+*.sqlite binary
+*.sqlite3 binary
+*.sqlitedb binary
+*.mdb binary
+*.accdb binary
+*.pem binary
+*.key binary
+*.p12 binary
+*.pfx binary
+*.jks binary
+*.keystore binary
+
+# 归档与办公文档（若需跟踪，按二进制处理）
+*.zip binary
+*.tar binary
+*.gz binary
+*.bz2 binary
+*.xz binary
+*.7z binary
+*.rar binary
+*.pdf binary
+*.doc binary
+*.docx binary
+*.xls binary
+*.xlsx binary
+*.ppt binary
+*.pptx binary
+*.odt binary
+*.ods binary
+*.odp binary
+*.eot binary
+*.otf binary
+*.ttf binary
+*.woff binary
+*.woff2 binary

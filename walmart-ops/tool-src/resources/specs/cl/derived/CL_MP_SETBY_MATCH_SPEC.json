@@ -1,0 +1,28 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://developer.walmart.com/cl-marketplace/schemas/MP_ITEM_MATCH/2026-05",
+  "title": "Walmart Chile MP_ITEM_MATCH Item Spec",
+  "description": "Official Walmart Chile Marketplace item spec for matching existing items via MP_ITEM_MATCH feed. Used to link a new SKU to an existing item by GTIN/UPC.",
+  "type": "object",
+  "required": ["sku", "productId", "productIdType"],
+  "properties": {
+    "sku": {
+      "type": "string",
+      "description": "New SKU to associate with the matched item",
+      "maxLength": 50
+    },
+    "productName": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "productId": {
+      "type": "string",
+      "description": "Global product identifier of the existing item"
+    },
+    "productIdType": {
+      "type": "string",
+      "enum": ["GTIN", "UPC", "EAN", "ISBN"],
+      "description": "Type of product identifier"
+    }
+  }
+}

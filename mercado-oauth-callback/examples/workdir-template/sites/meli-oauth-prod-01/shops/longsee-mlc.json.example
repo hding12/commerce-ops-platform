@@ -1,0 +1,8 @@
+{
+  "shop_key": "longsee-mlc",
+  "shop_name": "Longsee",
+  "site_id": "MLC",
+  "enabled": true,
+  "redirect_path": "/callbacks/meli/longsee-mlc",
+  "expected_state": "replace-before-auth"
+}

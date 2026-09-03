@@ -1,0 +1,34 @@
+{# 固定身份栏：只消费 read model 的 identity 与 management_cover 安全字段，
+   不显示内部键、绝对路径或数据库路径。 #}
+<header class="product-identity-bar">
+  <div class="product-identity-cover">
+    {% if model.management_cover.available %}
+    <img class="management-cover-image" src="{{ model.management_cover.media_url|e }}"
+         alt="{{ (model.management_cover.label or model.identity.title)|e }}">
+    {% else %}
+    <div class="management-cover-placeholder" role="img" aria-label="无可用封面素材">无封面</div>
+    {% endif %}
+    <span class="management-cover-note">仅后台识别</span>
+  </div>
+  <div class="product-identity-main">
+    <h1 class="product-identity-title">{{ model.identity.title|e }}</h1>
+    <div class="product-identity-facts">
+      <span class="identity-fact"><span class="identity-label">状态</span>{{ model.identity.status|e }}</span>
+      <span class="identity-fact"><span class="identity-label">类型</span>{{ model.identity.product_type|e }}</span>
+      <span class="identity-fact"><span class="identity-label">款式数</span>{{ model.identity.style_count }}</span>
+      <span class="identity-fact"><span class="identity-label">变体数</span>{{ model.identity.canonical_variant_count }}</span>
+      <span class="identity-fact"><span class="identity-label">素材数</span>{{ model.identity.media_count }}</span>
+      <span class="identity-fact">
+        <span class="identity-label">库存总数</span>
+        {% if model.identity.inventory_initialized %}
+        <span class="inventory-total">{{ model.identity.inventory_total }}</span>
+        {% else %}
+        <span class="inventory-uninitialized">未初始化</span>
+        {% endif %}
+      </span>
+    </div>
+    {% if model.management_cover.available and model.management_cover.role_label %}
+    <p class="management-cover-caption">后台管理封面：{{ model.management_cover.role_label|e }}{% if model.management_cover.style_label %} · {{ model.management_cover.style_label|e }}{% endif %}{% if model.management_cover.variant_label %} · {{ model.management_cover.variant_label|e }}{% endif %}</p>
+    {% endif %}
+  </div>
+</header>

@@ -1,0 +1,216 @@
+"""Paris PIM BFF Client for seller-center operations.
+
+Endpoints:
+- GET /api/products/search       — search PIM products (seller-center truth source)
+- POST /api/medias/upload-temp   — upload temp media
+- PATCH /api/products/{id}       — update product (BFF path)
+- GET /api/attribute-options/attribute/{id} — attribute options search
+
+Headers required:
+- Authorization: Bearer <accessToken>
+- apikey: <pim_bff_apikey>
+- sellerid: <seller_id>
+- country: cl
+- brand: mkp
+"""
+
+from typing import Any, Optional
+
+from paris_ops.clients.http import ApiResult, HttpClient
+from paris_ops.runtime.env import (
+    get_pim_bff_apikey,
+    get_pim_bff_base_url,
+    get_paris_api_key,
+    get_paris_base_url,
+)
+
+
+class PimBffClient:
+    """Client for Paris PIM BFF (seller-center) API."""
+
+    def __init__(self, store: str, seller_id: Optional[str] = None, save_raw_dir: Optional[str] = None, http_timeout: int = 30):
+        self.store = store
+        self.base_url = get_pim_bff_base_url(store)
+        self.pim_apikey = get_pim_bff_apikey(store)
+        self._save_raw_dir = save_raw_dir
+        self._http_timeout = http_timeout
+        self._http: Optional[HttpClient] = None
+        self._token: Optional[str] = None
+        self._seller_id = seller_id
+
+        # We also need the public API client for initial auth
+        self._public_token: Optional[str] = None
+
+    @property
+    def http(self) -> HttpClient:
+        """Lazy-initialized HTTP client."""
+        if self._http is None:
+            self._http = HttpClient(base_url=self.base_url, save_raw_dir=self._save_raw_dir, timeout=self._http_timeout)
+        return self._http
+
+    def set_token(self, token: str):
+        """Set bearer token directly (from PublicApiClient auth)."""
+        self._token = token
+
+    def set_seller_id(self, seller_id: str):
+        """Set seller ID."""
+        self._seller_id = seller_id
+
+    def _headers(self, extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+        """Get PIM BFF headers with auth."""
+        if self._token is None:
+            raise RuntimeError(
+                "PIM BFF not authenticated. Call set_token() first."
+            )
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "apikey": self.pim_apikey,
+            "sellerid": self._seller_id or "",
+            "country": "cl",
+            "brand": "mkp",
+            "Content-Type": "application/json",
+        }
+        if extra:
+            headers.update(extra)
+        return headers
+
+    # ── Products ──────────────────────────────────────────────────────
+
+    def search_products(
+        self,
+        params: Optional[dict[str, str]] = None,
+    ) -> ApiResult:
+        """GET /api/products/search
+
+        Common params:
+        - sellerId=<seller_id>
+        - sort=-createdAt
+        - statusApproval=rejected|pending|approved
+        - statusApprovalVariant=rejected|pending
+        - limit=50
+        - offset=0
+        """
+        qs = _build_query_string(params or {})
+        return self.http.get(
+            f"/api/products/search{qs}",
+            headers=self._headers(),
+        )
+
+    def get_product_search_by_sku(
+        self,
+        seller_sku: str,
+        seller_id: str,
+    ) -> ApiResult:
+        """Search PIM products by seller SKU."""
+        return self.search_products({
+            "sellerId": seller_id,
+            "search": seller_sku,
+        })
+
+    # ── Media ─────────────────────────────────────────────────────────
+
+    def upload_temp_media(
+        self,
+        image_data: bytes,
+        filename: str = "image.jpg",
+    ) -> ApiResult:
+        """POST /api/medias/upload-temp — single file.
+
+        Delegates to upload_temp_medias for consistent multipart handling.
+        """
+        return self.upload_temp_medias(
+            [(filename, image_data, _mime_from_ext(filename))]
+        )
+
+    def upload_temp_medias(
+        self,
+        files: list[tuple[str, bytes, str]],
+    ) -> ApiResult:
+        """POST /api/medias/upload-temp — batch upload.
+
+        Uploads multiple files in a single multipart/form-data request.
+        Each file part uses the same field name ``file``.
+
+        Args:
+            files: List of (filename, file_bytes, mime_type) tuples.
+
+        Returns:
+            ApiResult with list of temp URLs in data (list[str] or {\"results\": [...]})
+        """
+        import uuid
+        boundary = f"----ParisOpsBoundary{uuid.uuid4().hex}"
+        chunks: list[bytes] = []
+        for filename, file_bytes, mime_type in files:
+            chunks.append(b"--%b\r\n" % boundary.encode("utf-8"))
+            header = (
+                'Content-Disposition: form-data; name="file"; filename="%s"\r\n'
+                'Content-Type: %s\r\n\r\n'
+            ) % (filename, mime_type)
+            chunks.append(header.encode("utf-8"))
+            chunks.append(file_bytes)
+            chunks.append(b"\r\n")
+        chunks.append(b"--%b--\r\n" % boundary.encode("utf-8"))
+
+        body = b"".join(chunks)
+        headers = self._headers({
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        })
+        return self.http.post(
+            "/api/medias/upload-temp",
+            headers=headers,
+            body=body,
+        )
+
+    # ── PATCH product (BFF) ──────────────────────────────────────────
+
+    def patch_product(self, product_id: str, payload: dict) -> ApiResult:
+        """PATCH /api/products/{id} — BFF product update.
+
+        Args:
+            product_id: PIM product ID (numeric string)
+            payload: Full product update payload
+
+        Returns:
+            ApiResult — note that HTTP 200 may mask business errors
+        """
+        return self.http.patch(
+            f"/api/products/{product_id}",
+            headers=self._headers(),
+            body=payload,
+        )
+
+    # ── Attribute options ─────────────────────────────────────────────
+
+    def search_attribute_options(
+        self,
+        attribute_id: str,
+        query: str = "",
+    ) -> ApiResult:
+        """GET /api/attribute-options/attribute/{attributeId}?q={query}"""
+        qs = f"?q={query}" if query else ""
+        return self.http.get(
+            f"/api/attribute-options/attribute/{attribute_id}{qs}",
+            headers=self._headers(),
+        )
+
+
+def _build_query_string(params: dict[str, str]) -> str:
+    """Build URL query string from params dict."""
+    if not params:
+        return ""
+    parts = [f"{k}={v}" for k, v in params.items()]
+    return "?" + "&".join(parts)
+
+
+def _mime_from_ext(filename: str) -> str:
+    """Detect MIME type from filename extension."""
+    ext = filename.lower()
+    if ext.endswith(".jpg") or ext.endswith(".jpeg"):
+        return "image/jpeg"
+    if ext.endswith(".png"):
+        return "image/png"
+    if ext.endswith(".gif"):
+        return "image/gif"
+    if ext.endswith(".webp"):
+        return "image/webp"
+    return "image/jpeg"

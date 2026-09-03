@@ -1,0 +1,18 @@
+{
+  "case_id": "stress-copy-008",
+  "product_type": "stress",
+  "task_id": "infer-copy-format-stress",
+  "input": {
+    "normalized_facts": {
+      "main_material": "cotton",
+      "likely_product_form": "towel_set",
+      "color": "white"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "toalla"
+    ]
+  }
+}

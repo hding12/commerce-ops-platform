@@ -1,0 +1,2 @@
+[tool.uv.workspace]
+members = ["tool-src", "app-src"]

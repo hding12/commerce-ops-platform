@@ -1,0 +1,56 @@
+[
+  {
+    "code": "autumn_winter",
+    "labels": {
+      "zh-CN": [
+        "秋冬",
+        "秋冬季"
+      ],
+      "es-CL": [
+        "otoño invierno"
+      ],
+      "en": [
+        "autumn winter"
+      ]
+    },
+    "aliases": [
+      "autumn_winter",
+      "autumn winter",
+      "autumn, winter",
+      "fall winter",
+      "秋冬",
+      "秋冬季",
+      "all_seasons",
+      "all-season",
+      "all season",
+      "全年",
+      "四季"
+    ]
+  },
+  {
+    "code": "winter",
+    "labels": {
+      "zh-CN": [
+        "冬季",
+        "冬天"
+      ],
+      "es-CL": [
+        "invierno"
+      ],
+      "en": [
+        "winter"
+      ]
+    },
+    "aliases": [
+      "winter",
+      "invierno",
+      "冬季",
+      "冬天",
+      "all_seasons",
+      "all-season",
+      "all season",
+      "全年",
+      "四季"
+    ]
+  }
+]

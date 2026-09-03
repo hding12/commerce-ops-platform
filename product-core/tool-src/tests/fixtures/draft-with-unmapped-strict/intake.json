@@ -1,0 +1,16 @@
+{
+  "draft_id": "fixture-strict-unmapped",
+  "product_type": "leggings",
+  "sale_format": "unit",
+  "units_per_pack": 1,
+  "source_language": "zh-CN",
+  "hard_facts": {
+    "main_material": "acrylic",
+    "target_gender": "female"
+  },
+  "media_inputs": [],
+  "input_text": {
+    "name": "leggings",
+    "user_description": "leggings"
+  }
+}

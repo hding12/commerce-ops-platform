@@ -1,0 +1,50 @@
+[
+  {
+    "code": "true",
+    "labels": {
+      "zh-CN": [
+        "保暖",
+        "适合冬季"
+      ],
+      "es-CL": [
+        "térmico"
+      ],
+      "en": [
+        "thermal",
+        "warm"
+      ]
+    },
+    "aliases": [
+      "true",
+      "thermal",
+      "warm",
+      "térmico",
+      "保暖",
+      "适合冬季",
+      "warmth_providing",
+      "warmth providing",
+      "warm/insulating (due to 'three protection' and faux cashmere padding)",
+      "high (due to 'three protection' and faux cashmere lining)"
+    ]
+  },
+  {
+    "code": "false",
+    "labels": {
+      "zh-CN": [
+        "非保暖"
+      ],
+      "es-CL": [
+        "no térmico"
+      ],
+      "en": [
+        "not thermal"
+      ]
+    },
+    "aliases": [
+      "false",
+      "not thermal",
+      "no térmico",
+      "非保暖"
+    ]
+  }
+]

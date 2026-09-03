@@ -1,0 +1,14 @@
+{
+  "black": ["negro", "black", "ebano", "obsidiana", "carbon"],
+  "blue": ["azul", "marino", "navy", "azul oscuro", "celeste", "turquesa", "calipso"],
+  "brown": ["cafe", "marron", "brown", "canela", "caramelo", "cognac", "nogal", "miel"],
+  "gold": ["dorado", "gold", "oro"],
+  "gray": ["gris", "ceniza", "grafito", "marengo", "perla", "plateado", "plata"],
+  "green": ["verde", "green", "olivo", "menta", "pistacho", "esmeralda", "militar"],
+  "orange": ["naranjo", "naranja", "orange", "naranjo claro", "naranjo oscuro", "salmon"],
+  "pink": ["rosado", "rosa", "palo rosa", "fucsia", "coral", "salmon", "nude", "rose"],
+  "purple": ["morado", "purpura", "purple", "lavanda", "lila", "malva", "uva", "berenjena"],
+  "red": ["rojo", "red", "rubi", "carmesi", "granate", "guinda", "burdeo", "ladrillo"],
+  "white": ["blanco", "white", "marfil", "crema", "beige", "champana", "lino"],
+  "yellow": ["amarillo", "yellow", "mostaza", "miel"]
+}

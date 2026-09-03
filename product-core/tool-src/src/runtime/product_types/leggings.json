@@ -1,0 +1,168 @@
+{
+  "product_type": "leggings",
+  "labels": {
+    "zh-CN": "打底裤",
+    "es-CL": "calza"
+  },
+  "required_slots": [
+    "sale_format",
+    "units_per_pack",
+    "images",
+    "target_gender",
+    "main_material",
+    "color_or_colors",
+    "raw_user_description",
+    "brand",
+    "model"
+  ],
+  "optional_slots": [
+    "size_hint",
+    "body_fit_range",
+    "secondary_material",
+    "package_dimensions",
+    "package_weight",
+    "warranty_notes"
+  ],
+  "llm_inference_focus": {
+    "text": [
+      "season_usage",
+      "secondary_material",
+      "size_scheme_hint",
+      "thermal_hint"
+    ],
+    "image": [
+      "waist_rise",
+      "shape",
+      "pattern",
+      "has_pockets"
+    ]
+  },
+  "allowed_text_fields": [
+    "sale_format",
+    "units_per_pack",
+    "target_gender",
+    "main_material",
+    "secondary_material",
+    "season_usage",
+    "size_scheme_hint",
+    "thermal_hint",
+    "likely_product_form",
+    "brand",
+    "model"
+  ],
+  "allowed_image_fields": [
+    "color",
+    "pattern",
+    "shape",
+    "has_pockets",
+    "waist_rise"
+  ],
+  "review_required_fields": [
+    "localized_texts.title.es-CL",
+    "waist_rise",
+    "shape",
+    "pattern"
+  ],
+  "default_media_roles": [
+    "hero",
+    "detail"
+  ],
+  "default_variant_strategy": "color_variants",
+  "copy_profile": {
+    "title_must_include": [
+      "product_type",
+      "target_gender",
+      "thermal_hint",
+      "size_scheme_hint"
+    ],
+    "es_title_preferred_label": "calza",
+    "es_title_should_include_if_present": [
+      "target_gender",
+      "color",
+      "thermal_hint"
+    ],
+    "es_title_avoid_terms": [
+      "hot pants",
+      "pantalón",
+      "ropa interior",
+      "guía de tallas",
+      "one size",
+      "ajuste único"
+    ],
+    "description_focus": [
+      "material",
+      "fit_range",
+      "thermal_usage",
+      "colors"
+    ],
+    "title_template": [
+      "P",
+      "T",
+      "K",
+      "D"
+    ],
+    "title_slot_mapping": {
+      "P": {
+        "source": "product_type_label",
+        "locale": "es-CL"
+      },
+      "T": {
+        "source": "field",
+        "field": "target_gender",
+        "dictionary": "genders",
+        "locale": "es-CL"
+      },
+      "K": {
+        "source": "derived",
+        "rules": [
+          {
+            "when_field": "thermal_hint",
+            "when_value": true,
+            "text": "Térmica"
+          }
+        ]
+      },
+      "D": {
+        "source": "derived",
+        "rules": [
+          {
+            "when_field": "secondary_material",
+            "when_value": "acrylic",
+            "text": "Con Almohadillas Rodillas y Caderas"
+          }
+        ]
+      }
+    }
+  },
+  "field_policies": {
+    "sale_format": {
+      "mode": "strict"
+    },
+    "target_gender": {
+      "mode": "strict"
+    },
+    "thermal_hint": {
+      "mode": "strict"
+    },
+    "main_material": {
+      "mode": "reference"
+    },
+    "secondary_material": {
+      "mode": "reference"
+    },
+    "likely_product_form": {
+      "mode": "reference"
+    },
+    "season_usage": {
+      "mode": "reference"
+    },
+    "size_scheme_hint": {
+      "mode": "reference"
+    },
+    "shape": {
+      "mode": "reference"
+    }
+  },
+  "image_prompt_rules": [],
+  "copy_prompt_rules": []
+}

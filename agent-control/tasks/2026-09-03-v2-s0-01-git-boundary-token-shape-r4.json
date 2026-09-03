@@ -1,0 +1,40 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s0-01-git-boundary-token-shape-r4",
+  "project_dir": "scripts",
+  "objective": "修复当前通用高熵赋值检测过宽的问题。现状：20 个单元测试通过，但任意长字符串仅凭 entropy>=3.5 会误报自然语言、包名、URL、十六进制 lockfile 哈希、模板值。请在不读取 scripts 之外真实文件的前提下，将通用高熵判定收紧为明显的 token 形态：直接单/双引号赋值、无空白、长度足够、熵足够，并具有合理的大小写/数字字符类别组合；保留任意变量名能力。将随机测试改为分段构造的确定性 token，新增临时 fixture 证明普通长句、包名、URL、纯十六进制哈希和仅字母高多样性字符串不误报。现有凭据名直接字面量仍必须报告 credential-pattern。不要改变路径、symlink、大小、二进制、UTF-8 和输出脱敏行为。",
+  "mode": "write",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "security/git_boundary.py",
+    "security/tests/test_git_boundary.py"
+  ],
+  "forbidden_paths": [
+    "agents",
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env*"
+  ],
+  "verification_commands": [
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "security/tests/test_git_boundary.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 security/git_boundary.py 和 security/tests/test_git_boundary.py",
+    "所有原有测试和新增 token 形态正反例测试通过且不使用随机性",
+    "任意变量名的明显高熵 token 直接赋值产生 high-entropy-assignment",
+    "自然语言、包名、URL、十六进制哈希和仅字母高多样性字符串不产生 high-entropy-assignment",
+    "凭据名直接字面量、private key、URL credential、AWS access key 和 JWT 检测不弱化",
+    "不读取或修改 scripts 之外文件及任何敏感或运行态目录"
+  ]
+}

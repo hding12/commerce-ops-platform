@@ -1,0 +1,132 @@
+{
+  "product_type": "pantalla-touch",
+  "labels": {
+    "zh-CN": "触摸屏电视",
+    "es-CL": "Pantalla Táctil Interactiva"
+  },
+  "required_slots": [
+    "sale_format",
+    "units_per_pack",
+    "images",
+    "raw_user_description"
+  ],
+  "optional_slots": [
+    "color_or_colors",
+    "main_material",
+    "size_hint",
+    "package_dimensions",
+    "package_weight",
+    "operating_system"
+  ],
+  "llm_inference_focus": {
+    "text": [
+      "usage_hint",
+      "size_scheme_hint",
+      "likely_product_form",
+      "technical_specs"
+    ],
+    "image": [
+      "color",
+      "likely_product_form"
+    ]
+  },
+  "allowed_text_fields": [
+    "sale_format",
+    "units_per_pack",
+    "brand",
+    "model",
+    "display_size",
+    "main_material",
+    "usage_hint",
+    "size_scheme_hint",
+    "likely_product_form",
+    "technical_specs",
+    "operating_system"
+  ],
+  "allowed_image_fields": [
+    "color",
+    "likely_product_form"
+  ],
+  "review_required_fields": [
+    "localized_texts.title.es-CL",
+    "brand",
+    "model",
+    "display_size"
+  ],
+  "default_media_roles": [
+    "hero"
+  ],
+  "default_variant_strategy": "single_item",
+  "title_policy": {
+    "slot_priority_asc": [
+      "P",
+      "Q",
+      "M",
+      "Sz",
+      "C"
+    ],
+    "protected_slots": [
+      "P"
+    ],
+    "abbreviation_strategies": {}
+  },
+  "field_policies": {
+    "sale_format": {
+      "mode": "strict"
+    },
+    "brand": {
+      "mode": "reference"
+    },
+    "display_size": {
+      "mode": "reference"
+    }
+  },
+  "copy_profile": {
+    "title_must_include": [
+      "likely_product_form",
+      "display_size"
+    ],
+    "es_title_preferred_label": "Pantalla Táctil Interactiva",
+    "es_title_should_include_if_present": [
+      "display_size",
+      "brand"
+    ],
+    "es_title_avoid_terms": [
+      "televisor",
+      "monitor",
+      "computador"
+    ],
+    "description_focus": [
+      "pantalla",
+      "touch",
+      "android",
+      "uso"
+    ],
+    "title_template": [
+      "P",
+      "Sz",
+      "M",
+      "C"
+    ],
+    "title_slot_mapping": {
+      "P": {
+        "source": "product_type_label",
+        "locale": "es-CL"
+      },
+      "Sz": {
+        "source": "field",
+        "field": "display_size",
+        "dictionary": "display_sizes"
+      },
+      "M": {
+        "source": "field",
+        "field": "brand",
+        "dictionary": "brands"
+      },
+      "C": {
+        "source": "intake_text",
+        "field": "color_display_text"
+      }
+    }
+  }
+}

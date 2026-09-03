@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Product Structure Error{% endblock %}
+{% block content %}
+<div style="text-align: center; padding: 60px 20px;">
+  <h2>Catalog Structure Not Available</h2>
+  <p style="color: #86868b; margin: 16px 0;">
+    This product does not have a valid <code>catalog_structure</code>.
+  </p>
+  <p style="color: #86868b; margin: 16px 0;">
+    The product structure must be rebuilt before it can be viewed in the browser.
+  </p>
+  <div style="background: #fafafa; border-radius: 8px; padding: 16px; display: inline-block; text-align: left; font-size: 13px; margin-top: 8px;">
+    <p style="margin: 0 0 8px;"><strong>To fix this:</strong></p>
+    <pre style="margin: 0; background: #f0f0f5; padding: 8px; border-radius: 6px; font-size: 12px;">product structure rebuild --product-key {{ product_key }}</pre>
+  </div>
+  <p style="margin-top: 24px;">
+    <a href="/" style="color: #0071e3;">← Back to catalog</a>
+  </p>
+</div>
+{% endblock %}

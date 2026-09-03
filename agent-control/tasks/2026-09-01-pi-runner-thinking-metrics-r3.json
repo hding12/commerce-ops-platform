@@ -1,0 +1,36 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-pi-runner-thinking-metrics-r3",
+  "project_dir": "agent-control",
+  "objective": "最小实现合同级 DeepSeek thinking 与准确阶段耗时。validate_contract 的可选 thinking 仅接受 low、medium、high，缺省 high 并写入规范化合同；提取最小 Pi 命令组装函数，使 run_pi 的 --thinking 使用合同值。provenance 记录 provider、model、thinking。execute_task 使用 time.monotonic；agent_runner 和 verification_runner 分别用 try/finally，确保已启动阶段即使抛异常也记录非零耗时，未启动阶段为 0，成功和 runner_failed 报告都包含 pi、verification、total。测试用确定性时钟覆盖正常、Pi 非零退出、agent 异常、verification 异常。特别注意：成功路径 fake agent 必须写入与 _make_e2e_project 基线不同的内容，例如函数名 test_timing_success，不能再次写入完全相同的 def test_ok(): assert True，否则运行器按设计返回 no_changes(7)。不要重构 verification 命令组装，不改其他现有行为。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "pi_task_runner.py",
+    "tests/test_pi_task_runner.py"
+  ],
+  "forbidden_paths": [
+    "tasks",
+    "workspace",
+    "secrets",
+    "state",
+    ".env*"
+  ],
+  "verification_commands": [
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tests/test_pi_task_runner.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "合同 thinking 缺省 high，显式 low/medium/high 生效，其他类型和值被拒绝",
+    "Pi --thinking 使用规范化合同值，报告 provenance 记录实际 thinking",
+    "Pi 和验证阶段正常或异常结束都具有准确的非负耗时，未启动阶段为零",
+    "所有成功路径测试都产生真实 allowlist 内变更，不误触 no_changes 状态",
+    "不做 verification 命令重构，运行器全量测试通过且正式工作区和受保护数据不变"
+  ]
+}

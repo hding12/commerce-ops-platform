@@ -1,0 +1,40 @@
+{
+  "profile": "local-fast",
+  "label": "Fast: quick regression and contract testing",
+  "text_facts_model_candidates": [
+    "gemma-4-2b",
+    "gemma-4-4b",
+    "qwen3-vl-4b-instruct"
+  ],
+  "image_facts_model_candidates": [
+    "qwen3-vl-4b-instruct",
+    "gemma-4-4b",
+    "gemma-4-2b"
+  ],
+  "copy_model_candidates": [
+    "gemma-4-2b",
+    "gemma-4-4b",
+    "qwen3-vl-4b-instruct"
+  ],
+  "detail_model_candidates": [
+    "gemma-4-2b",
+    "gemma-4-4b",
+    "qwen3-vl-4b-instruct"
+  ],
+  "polish_model_candidates": [
+    "gemma-4-2b",
+    "gemma-4-4b",
+    "qwen3-vl-4b-instruct"
+  ],
+  "task_timeouts_seconds": {
+    "text": 30,
+    "image": 60,
+    "copy": 45,
+    "detail": 120,
+    "polish": 30
+  },
+  "vision_model_ids": [
+    "qwen3-vl-4b-instruct"
+  ],
+  "detail_non_blocking": true
+}

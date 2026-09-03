@@ -1,0 +1,17 @@
+{
+  "case_id": "leggings-image-001",
+  "product_type": "leggings",
+  "task_id": "infer-facts-from-image",
+  "input": {
+    "images": [
+      "workspace-eval://leggings/b.png"
+    ]
+  },
+  "expected": {
+    "color": "dark_blue",
+    "pattern": "solid",
+    "shape": "full_length",
+    "waist_rise": "high",
+    "has_pockets": false
+  }
+}

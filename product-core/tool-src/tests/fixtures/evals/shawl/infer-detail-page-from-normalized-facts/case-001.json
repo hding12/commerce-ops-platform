@@ -1,0 +1,24 @@
+{
+  "case_id": "shawl-detail-001",
+  "product_type": "shawl",
+  "task_id": "infer-detail-page-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "main_material": "acrylic",
+      "color": "black",
+      "pattern": "geometric",
+      "target_gender": "female",
+      "size_scheme_hint": "one_size",
+      "season_usage": "autumn_winter",
+      "thermal_hint": true,
+      "likely_product_form": "shawl",
+      "with_fringes": true,
+      "shape": "rectangular"
+    }
+  },
+  "expected": {
+    "locale": "es-CL",
+    "required_sections": ["summary", "material_use", "size_spec"],
+    "forbidden_claims": ["medical", "certified", "antibacterial", "surgical"]
+  }
+}

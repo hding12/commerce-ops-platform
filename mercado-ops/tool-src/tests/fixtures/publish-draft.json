@@ -1,0 +1,100 @@
+{
+  "store_key": "jingjing-mlc",
+  "channel": "mercado-libre",
+  "product_key": "poncho-acrylic-ethnic-pattern-001",
+  "site_id": "MLC",
+  "product_type": "poncho",
+  "category_id": "MLC412051",
+  "listing_type_id": null,
+  "price_strategy": null,
+  "shipping_strategy": null,
+  "localized_texts": {
+    "title": {
+      "zh-CN": "男士仿羊绒民族披风",
+      "es-CL": "Poncho Nacional Hombre Acrílico Imitación Cashmere"
+    },
+    "short_description": {
+      "zh-CN": "这款披风采用亚克力材质，适合秋冬季节穿着，提供多种智利民族花纹选择。",
+      "es-CL": "Poncho nacional de acrilico para hombre, ideal para otoño e invierno con diseños étnicos."
+    }
+  },
+  "facts": {
+    "sale_format": "unit",
+    "units_per_pack": 1,
+    "main_material": "acrylic",
+    "target_gender": "male",
+    "brand": "Genérica",
+    "model": "Poncho Nacional",
+    "color": "red,black,navy,blue",
+    "season_usage": "autumn_winter",
+    "size_scheme_hint": "m_to_xxl",
+    "thermal_hint": true,
+    "likely_product_form": "poncho",
+    "pattern": "geometric"
+  },
+  "media_assets": [
+    {
+      "asset_key": "img-1",
+      "source_path": "/tmp/test/v1/main.jpeg",
+      "variant_key": "rojo",
+      "sub_role": "hero"
+    },
+    {
+      "asset_key": "img-2",
+      "source_path": "/tmp/test/v1/detail.png",
+      "variant_key": "rojo",
+      "sub_role": "detail"
+    },
+    {
+      "asset_key": "img-3",
+      "source_path": "/tmp/test/v2/main.jpeg",
+      "variant_key": "negro",
+      "sub_role": "hero"
+    },
+    {
+      "asset_key": "img-4",
+      "source_path": "/tmp/test/v2/detail.png",
+      "variant_key": "negro",
+      "sub_role": "detail"
+    },
+    {
+      "asset_key": "img-5",
+      "source_path": "/tmp/test/v3/main.jpeg",
+      "variant_key": "negro_turquesa",
+      "sub_role": "hero"
+    },
+    {
+      "asset_key": "img-6",
+      "source_path": "/tmp/test/v3/detail.png",
+      "variant_key": "negro_turquesa",
+      "sub_role": "detail"
+    },
+    {
+      "asset_key": "img-7",
+      "source_path": "/tmp/test/v4/main.jpeg",
+      "variant_key": "azul",
+      "sub_role": "hero"
+    },
+    {
+      "asset_key": "img-8",
+      "source_path": "/tmp/test/v4/detail.png",
+      "variant_key": "azul",
+      "sub_role": "detail"
+    },
+    {
+      "asset_key": "img-9",
+      "source_path": "/tmp/test/v5/main.jpeg",
+      "variant_key": "azul_marino",
+      "sub_role": "hero"
+    },
+    {
+      "asset_key": "img-10",
+      "source_path": "/tmp/test/v5/detail.png",
+      "variant_key": "azul_marino",
+      "sub_role": "detail"
+    }
+  ],
+  "attribute_cache": null,
+  "picture_uploads": [],
+  "size_chart": null
+}

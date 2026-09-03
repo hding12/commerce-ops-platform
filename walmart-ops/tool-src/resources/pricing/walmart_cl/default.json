@@ -1,0 +1,12 @@
+{
+  "label": "walmart_cl_default",
+  "commission_rate": 0.15,
+  "payment_fee_rate": 0.035,
+  "ad_reserve_rate": 0.05,
+  "return_reserve_rate": 0.02,
+  "fixed_marketplace_fee_clp": 300,
+  "shipping_subsidy_clp": 0,
+  "packaging_cost_clp": 500,
+  "ops_overhead_clp": 300,
+  "rounding_increment_clp": 100
+}

@@ -1,0 +1,152 @@
+{
+  "product_type": "gloves-kids",
+  "labels": {
+    "zh-CN": "儿童手套",
+    "es-CL": "guantes"
+  },
+  "required_slots": [
+    "sale_format",
+    "units_per_pack",
+    "images",
+    "main_material",
+    "color_or_colors",
+    "raw_user_description"
+  ],
+  "optional_slots": [
+    "size_hint",
+    "package_dimensions",
+    "package_weight",
+    "warranty_notes"
+  ],
+  "llm_inference_focus": {
+    "text": [
+      "season_usage",
+      "target_gender",
+      "size_scheme_hint"
+    ],
+    "image": [
+      "color",
+      "pattern",
+      "likely_product_form"
+    ]
+  },
+  "allowed_text_fields": [
+    "sale_format",
+    "units_per_pack",
+    "target_gender",
+    "main_material",
+    "season_usage",
+    "size_scheme_hint",
+    "likely_product_form"
+  ],
+  "allowed_image_fields": [
+    "color",
+    "pattern",
+    "likely_product_form"
+  ],
+  "review_required_fields": [
+    "localized_texts.title.es-CL",
+    "color",
+    "pattern"
+  ],
+  "default_media_roles": [
+    "hero",
+    "detail"
+  ],
+  "default_variant_strategy": "color_variants",
+  "copy_profile": {
+    "title_must_include": [
+      "product_type",
+      "main_material"
+    ],
+    "es_title_preferred_label": "guantes",
+    "es_title_should_include_if_present": [
+      "target_gender",
+      "main_material"
+    ],
+    "es_title_avoid_terms": [
+      "manoplas",
+      "mitones"
+    ],
+    "description_focus": [
+      "material",
+      "size",
+      "colors"
+    ],
+    "title_template": [
+      "P",
+      "M",
+      "T"
+    ],
+    "title_slot_mapping": {
+      "P": {
+        "source": "product_type_label",
+        "locale": "es-CL"
+      },
+      "M": {
+        "source": "derived",
+        "rules": [
+          {
+            "when_field": "main_material",
+            "when_value": "acrylic",
+            "text": "Acrílico"
+          }
+        ]
+      },
+      "T": {
+        "source": "derived",
+        "rules": [
+          {
+            "when_field": "target_gender",
+            "when_value": "baby",
+            "text": "para Bebé"
+          },
+          {
+            "when_field": "target_gender",
+            "when_value": "kid",
+            "text": "para Niño"
+          },
+          {
+            "when_field": "target_gender",
+            "when_value": "girl",
+            "text": "para Niña"
+          },
+          {
+            "when_field": "target_gender",
+            "when_value": "boy",
+            "text": "para Niño"
+          }
+        ]
+      }
+    }
+  },
+  "field_policies": {
+    "sale_format": {
+      "mode": "strict"
+    },
+    "target_gender": {
+      "mode": "strict"
+    },
+    "main_material": {
+      "mode": "reference"
+    },
+    "likely_product_form": {
+      "mode": "reference"
+    },
+    "season_usage": {
+      "mode": "reference"
+    },
+    "size_scheme_hint": {
+      "mode": "reference"
+    }
+  },
+  "image_prompt_rules": [
+    "这是儿童手套（guantes）商品，注意特征包括五指分开手套、针织或编织面料。",
+    "pattern 优先判断纯色/花色，如果无图案则输出 solid."
+  ],
+  "copy_prompt_rules": [
+    "商品是儿童手套，材质以 Acrílico 为主，标题优先使用 Guantes。",
+    "target_gender 为 baby/kid 时标题简洁，不需要加 T 槽位也能通过裁剪保留。",
+    "不要写成成人手套、连指手套（manoplas）或其他品类。"
+  ]
+}

@@ -1,0 +1,415 @@
+{
+  "product_type": "cojin",
+  "labels": {
+    "zh-CN": "坐垫",
+    "es-CL": "Cojín"
+  },
+  "required_slots": [
+    "sale_format",
+    "units_per_pack",
+    "images",
+    "main_material",
+    "color_or_colors",
+    "raw_user_description"
+  ],
+  "optional_slots": [
+    "brand",
+    "model",
+    "size_hint",
+    "package_dimensions",
+    "package_weight"
+  ],
+  "llm_inference_focus": {
+    "text": [
+      "usage_hint",
+      "size_scheme_hint",
+      "likely_product_form"
+    ],
+    "image": [
+      "pattern",
+      "color",
+      "style",
+      "likely_product_form"
+    ]
+  },
+  "allowed_text_fields": [
+    "sale_format",
+    "units_per_pack",
+    "main_material",
+    "brand",
+    "model",
+    "usage_hint",
+    "size_scheme_hint",
+    "likely_product_form"
+  ],
+  "allowed_image_fields": [
+    "color",
+    "pattern",
+    "style",
+    "likely_product_form"
+  ],
+  "review_required_fields": [
+    "localized_texts.title.es-CL",
+    "color",
+    "pattern",
+    "brand",
+    "model"
+  ],
+  "default_media_roles": [
+    "hero",
+    "detail"
+  ],
+  "default_variant_strategy": "color_variants",
+  "copy_profile": {
+    "title_must_include": [
+      "product_type",
+      "main_material",
+      "model"
+    ],
+    "es_title_preferred_label": "Cojín",
+    "es_title_should_include_if_present": [
+      "main_material",
+      "color",
+      "model"
+    ],
+    "es_title_avoid_terms": [
+      "sábana",
+      "cortina",
+      "toalla",
+      "alfombra",
+      "cubre wc"
+    ],
+    "description_focus": [
+      "material",
+      "size",
+      "uso",
+      "diseño"
+    ],
+    "title_template": [
+      "P",
+      "M",
+      "S",
+      "T"
+    ],
+    "title_slot_mapping": {
+      "P": {
+        "source": "product_type_label",
+        "locale": "es-CL"
+      },
+      "M": {
+        "source": "field",
+        "field": "main_material",
+        "dictionary": "materials",
+        "locale": "es-CL"
+      },
+      "S": {
+        "source": "intake_text",
+        "field": "size_scheme_hint"
+      },
+      "T": {
+        "source": "intake_text",
+        "field": "model"
+      }
+    }
+  },
+  "field_policies": {
+    "sale_format": {
+      "mode": "strict"
+    },
+    "thermal_hint": {
+      "mode": "strict"
+    },
+    "main_material": {
+      "mode": "reference"
+    },
+    "likely_product_form": {
+      "mode": "reference"
+    },
+    "season_usage": {
+      "mode": "reference"
+    },
+    "size_scheme_hint": {
+      "mode": "reference"
+    },
+    "pattern": {
+      "mode": "reference"
+    },
+    "care_instructions": {
+      "mode": "reference"
+    }
+  },
+  "image_prompt_rules": [
+    "这是坐垫（cojín），不是地毯或毛巾。"
+  ],
+  "copy_prompt_rules": [
+    "这是坐垫（cojín），不是地毯或毛巾。"
+  ],
+  "section_fact_map": {
+    "summary": [
+      "main_material",
+      "color",
+      "pattern",
+      "likely_product_form",
+      "units_per_pack",
+      "brand",
+      "model"
+    ],
+    "material_and_use": [
+      "main_material",
+      "usage_hint",
+      "design_feature",
+      "pattern"
+    ],
+    "design_detail": [
+      "pattern",
+      "color",
+      "design_feature",
+      "style"
+    ],
+    "care": [
+      "main_material",
+      "care_instructions"
+    ]
+  },
+  "faq_intent_fact_map": {
+    "material_care": [
+      "main_material",
+      "care_instructions"
+    ],
+    "color_pattern": [
+      "color",
+      "pattern"
+    ]
+  },
+  "channel_conflict_rules": {
+    "color_variants": {
+      "forbidden_phrases": [
+        "备注款式",
+        "随机发送"
+      ],
+      "forbidden_phrase_patterns": [
+        "elige.*(?:color|diseño|modelo).*mensaje",
+        "nota.*color",
+        "escribir.*mensaje"
+      ],
+      "bundle_facts_priority": [
+        "usage_hint",
+        "units_per_pack",
+        "size_scheme_hint"
+      ]
+    }
+  },
+  "readiness_level": "L1",
+  "detail_page_profile": {
+    "version": "v2",
+    "semantic_clusters": {
+      "material_positioning": [
+        "main_material",
+        "design_feature"
+      ],
+      "season_scene_cluster": [
+        "likely_product_form"
+      ],
+      "visual_style_cluster": [
+        "color",
+        "pattern"
+      ],
+      "bundle_value_cluster": [
+        "units_per_pack",
+        "brand"
+      ]
+    },
+    "required_sections": [
+      "summary",
+      "material_and_use"
+    ],
+    "optional_sections": [
+      "design_detail",
+      "care"
+    ],
+    "faq_intents": [
+      "bathroom_fit",
+      "size_pieces",
+      "material_care",
+      "color_pattern"
+    ],
+    "seo_focus_fields": [
+      "main_material",
+      "color",
+      "likely_product_form"
+    ],
+    "geo_focus_fields": [
+      "main_material",
+      "color",
+      "size_scheme_hint"
+    ],
+    "forbidden_claims": [
+      "medical",
+      "certified",
+      "antibacterial",
+      "impermeable"
+    ],
+    "tone_rules": [
+      "factual",
+      "non-medical",
+      "non-overclaiming"
+    ],
+    "keyword_hints": [
+      "cubre WC",
+      "baño",
+      "set baño",
+      "alfombra baño",
+      "poliéster"
+    ],
+    "section_order": [
+      "summary",
+      "material_and_use",
+      "size_and_three_pieces",
+      "bathroom_fit_scene",
+      "design_detail",
+      "care",
+      "faq"
+    ],
+    "block_priority_desc": [
+      "summary",
+      "material_and_use",
+      "size_and_three_pieces",
+      "bathroom_fit_scene",
+      "design_detail",
+      "care",
+      "faq"
+    ],
+    "must_keep_blocks": [
+      "summary",
+      "material_and_use"
+    ],
+    "compressible_blocks": [
+      "care",
+      "faq",
+      "design_detail",
+      "bathroom_fit_scene"
+    ],
+    "forbidden_drop_facts": [
+      "main_material",
+      "size_scheme_hint",
+      "likely_product_form"
+    ],
+    "channel_projection_order": [
+      "summary",
+      "feature_bullets",
+      "material_and_use",
+      "size_and_three_pieces",
+      "bathroom_fit_scene",
+      "design_detail",
+      "care",
+      "faq"
+    ],
+    "seo_projection_rules": {
+      "focus_term_pairs": [
+        [
+          "main_material",
+          "likely_product_form"
+        ],
+        [
+          "color",
+          "pattern"
+        ],
+        [
+          "size_scheme_hint",
+          "units_per_pack"
+        ]
+      ],
+      "meta_description_blocks": [
+        "summary",
+        "material_and_use"
+      ]
+    },
+    "geo_projection_rules": {
+      "answer_source_blocks": [
+        "summary",
+        "material_and_use"
+      ],
+      "quote_fact_pairs": [
+        [
+          "main_material",
+          "units_per_pack"
+        ],
+        [
+          "size_scheme_hint",
+          "likely_product_form"
+        ]
+      ]
+    },
+    "block_responsibility_map": {
+      "summary": {
+        "primary_facts": [
+          "likely_product_form",
+          "main_material",
+          "color"
+        ],
+        "secondary_facts": [
+          "pattern",
+          "units_per_pack"
+        ],
+        "must_not_repeat_full_specs": true
+      },
+      "feature_bullets": {
+        "mode": "hard_fact_scan"
+      },
+      "material_and_use": {
+        "mode": "material_story"
+      },
+      "design_detail": {
+        "mode": "texture_story"
+      },
+      "faq": {
+        "mode": "buyer_questions_only"
+      }
+    },
+    "buyer_question_patterns": {
+      "bathroom_fit": [
+        {
+          "trigger_fact": "likely_product_form",
+          "pattern": "¿{value} es adecuado para mi baño?"
+        }
+      ],
+      "size_pieces": [
+        {
+          "trigger_fact": "size_scheme_hint",
+          "pattern": "¿Qué medidas tiene cada pieza?"
+        }
+      ],
+      "material_care": [
+        {
+          "trigger_fact": "main_material",
+          "pattern": "¿{value} es fácil de lavar?"
+        }
+      ],
+      "color_pattern": [
+        {
+          "trigger_fact": "color",
+          "pattern": "¿De qué colores hay disponible?"
+        },
+        {
+          "trigger_fact": "pattern",
+          "pattern": "¿Tiene algún diseño?"
+        }
+      ]
+    }
+  },
+  "required_sections": [
+    "summary",
+    "material_and_use"
+  ],
+  "optional_sections": [
+    "design_detail",
+    "care"
+  ],
+  "section_order": [
+    "summary",
+    "material_and_use",
+    "design_detail",
+    "care",
+    "faq"
+  ]
+}

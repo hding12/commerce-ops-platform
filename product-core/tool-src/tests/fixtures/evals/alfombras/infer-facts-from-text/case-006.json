@@ -1,0 +1,17 @@
+{
+  "case_id": "alfombras-text-constraint-001",
+  "product_type": "alfombras",
+  "task_id": "infer-facts-from-text",
+  "input": {
+    "source_language": "zh-CN",
+    "user_description": "智利国庆图案PVC地垫，40x60cm，门口用。"
+  },
+  "constraint_checks": {
+    "sale_format": {
+      "dictionary": "sale_formats"
+    },
+    "main_material": {
+      "dictionary": "materials"
+    }
+  }
+}

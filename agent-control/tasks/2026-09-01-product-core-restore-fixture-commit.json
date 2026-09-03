@@ -1,0 +1,39 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-restore-fixture-commit-retry1",
+  "project_dir": "product-core",
+  "objective": "修正 test_inventory_backup.py 中语义损坏快照 fixture：UPDATE 后先提交事务，再执行 wal_checkpoint，确保测试进入 restore 生产逻辑；不得修改生产代码或其他测试。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "tool-src/tests/test_inventory_backup.py"
+  ],
+  "forbidden_paths": [
+    "tool-src/src/**",
+    "app-src/**",
+    "docs/**",
+    "design/**",
+    "*.lock"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--frozen",
+      "--package",
+      "product-core",
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "tool-src/tests/test_inventory_backup.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 tool-src/tests/test_inventory_backup.py。",
+    "在 UPDATE inventory_balances 后显式 connection.commit()，随后才运行 PRAGMA wal_checkpoint(TRUNCATE)。",
+    "不改变 restore 生产实现、测试预期、manifest 重算或 live DB 不变断言。",
+    "focused test_inventory_backup.py 全部通过。",
+    "隔离任务报告无 allowlist 越界、无正式源码变化、无受保护运行态变化。",
+    "未读取或修改 workspace/secrets、workspace/state、token、env、订单、生产日志或媒体内容。"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "case_id": "stress-copy-005",
+  "product_type": "stress",
+  "task_id": "infer-copy-format-stress",
+  "input": {
+    "normalized_facts": {
+      "main_material": "pvc_sintetico",
+      "likely_product_form": "mat",
+      "pattern": "illustrated",
+      "color": "mat1"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "alfombra"
+    ]
+  }
+}

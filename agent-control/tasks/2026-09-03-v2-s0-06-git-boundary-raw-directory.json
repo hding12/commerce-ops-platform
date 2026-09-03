@@ -1,0 +1,40 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s0-06-git-boundary-raw-directory",
+  "project_dir": "scripts/security",
+  "objective": "修复 Git 边界扫描器把目录名 raw 或带媒体后缀词的目录误判为媒体文件的问题，同时保持真实媒体文件、危险双后缀文件和全部既有 deny 规则 fail-closed。",
+  "mode": "write",
+  "thinking": "medium",
+  "allowed_write_paths": [
+    "git_boundary.py",
+    "tests/test_git_boundary.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env"
+  ],
+  "verification_commands": [
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tests/test_git_boundary.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "仅修改 git_boundary.py 与 tests/test_git_boundary.py",
+    "目录 raw、images.jpg、assets.png 可以遍历，其内部安全文本或 JSON 可进入候选",
+    "上述目录中的真实 .raw、.jpg、.png 及危险双后缀媒体文件仍被排除且不打开",
+    "任意层级 .egg-info、workspace、state、secrets 与显式 Mercado 快照 deny 行为不回归",
+    "正式全仓 preview 应包含 Walmart resources/specs/cl/raw 下 6 个受控 JSON/meta 文件",
+    "既有 42 项与新增回归测试全部通过",
+    "不读取或修改 workspace、secrets、state、媒体、订单、买家或生产日志"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "case_id": "toalla-copy-001",
+  "product_type": "toalla-y-toallon",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "main_material": "cotton",
+      "likely_product_form": "towel_set",
+      "pattern": "solid",
+      "size_scheme_hint": "bath_towel_set",
+      "color": "gray",
+      "brand": "Genérica",
+      "model": "Juego Toalla Baño Algodón"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "toalla",
+      "algodón"
+    ]
+  }
+}

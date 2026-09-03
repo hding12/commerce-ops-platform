@@ -1,0 +1,71 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-inventory-restore-apply-r2",
+  "project_dir": "product-core",
+  "objective": "基于正式源码中已通过的 Task 7C1 restore dry-run，从零实现 Task 7C2 restore apply。不得复制或依赖任何失败 worktree。吸收 r1 审查结论：SQLite/文件替换原语下沉 repository；修正空库 WAL 测试时序；结果对象在 applied 日志之前构造；当前 operation/tmp cleanup 在 applied 日志之前完成；保留 replace 状态、目录 fsync、日志回滚、TOCTOU、跨设备、双重失败诊断和全部故障注入。Pi 仅编辑三个 allowlist 文件，验证由 runner 执行。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "tool-src/src/core/inventory/backup.py",
+    "tool-src/src/runtime/inventory_repository.py",
+    "tool-src/tests/test_inventory_backup.py"
+  ],
+  "forbidden_paths": [
+    "app-src/**",
+    "docs/**",
+    "design/**",
+    "tool-src/src/cli/**",
+    "tool-src/src/core/inventory/__init__.py",
+    "tool-src/tests/test_inventory_cli.py",
+    "tool-src/tests/test_infer_models.py",
+    "uv.lock",
+    "pyproject.toml",
+    "tool-src/pyproject.toml",
+    "**/*.egg-info/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tool-src/tests/test_inventory_backup.py"
+    ],
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--ignore=tool-src/tests/test_infer_models.py",
+      "tool-src/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "保持 restore(apply=False) 的 Task 7C1 行为、JSON 输出、错误码和既有定向测试兼容；apply 参数继续严格要求原生 bool。",
+    "restore(apply=True) 必须依次完成 portable manifest 验证、SQLite Backup API staging、staging schema/逻辑读取、全 product Doctor gate，再获取现有 inventory.lock 的 exclusive operation lock；replace 后不得调用会重复获取 shared lock 的 Doctor。",
+    "分层必须清晰：backup.py facade 只编排 manifest、Doctor、日志、结果和回滚决策；live DB 的 same-filesystem 检查、WAL checkpoint、sidecar 处理、os.replace、directory fsync、空库删除和从 snapshot 回滚等 SQLite/文件系统原语必须由 inventory_repository.py 的 exclusive-lock private methods 承担。本任务三个 allowlist 文件都应有必要修改。",
+    "普通 repository shared holder 存在时，exclusive lock 按既有固定 timeout 返回 concurrency_conflict；不得创建 prebackup、checkpoint、删除 sidecar或改变 live/product/source。",
+    "live DB 存在时，在 exclusive lock 内通过 _backup_to_assuming_lock/SQLite Backup API 创建恢复前备份，验证 manifest/size/sha/schema 后原子发布并记录 purpose=pre_restore；失败时不得替换 live DB，成功结果返回安全且不冲突的 pre_restore_backup_id。",
+    "live DB 不存在时允许显式初始化，pre_restore_backup_id 为 null；安装 staging 前必须处理同名旧 -wal/-shm。确定性测试应在空目标手工创建非空 sentinel sidecar，restore 返回后、任何 repository 读取之前断言旧 sentinel 已消失；之后读取允许 SQLite 创建新的正常 WAL，不得错误断言读取后永远没有 -wal。",
+    "任何 checkpoint、sidecar 删除或替换前先验证 staging 与 inventory_dir 的 st_dev 相同；跨文件系统返回稳定 inventory_integrity_error，且 live DB、sidecar、product 和 source 原状。",
+    "live DB 存在时先执行 PRAGMA wal_checkpoint(TRUNCATE)，严格要求 busy=0 并关闭连接，再处理旧 sidecar；不得复制 live WAL/SHM，也不得使用 shutil/copy/copyfile/copy2 复制 SQLite 数据库。",
+    "live 替换、空库安装、回滚替换和 prebackup 目录发布都使用 os.replace，并对目标父目录执行 fsync；sidecar 删除/隔离和 DB 删除后也必须持久化父目录元数据。",
+    "replace 提交状态必须在 os.replace 返回后、后续 directory fsync 或日志步骤前可被 facade 识别；可采用 repository 分离 replace 与 fsync 原语或带 replaced 状态的明确异常，禁止 helper 在 os.replace 后 fsync 失败却让 facade 误判未替换。",
+    "replace、directory fsync、严格 current operation/tmp cleanup、结果构造或 applied 日志失败时：原先有 live DB 必须从已验证 prebackup 通过 SQLite Backup API 回滚，原先无 live DB 必须恢复为 DB 与 sidecar 均不存在；不得返回或留下最终 applied 状态。",
+    "成功路径必须先严格清理本次 operation_dir 及由本次创建且可安全删除的 tmp_root，再构造 InventoryRestoreResult，最后追加 applied 日志；结果构造不得发生在 applied 日志之后。applied 日志成功后到 return 之间不得再有可能失败的 I/O。",
+    "applied 与 pre_restore 日志追加必须可回滚：记录原文件存在性和长度；实际 write/flush 已发生但 fsync 失败时恢复原字节长度并持久化，不能留下完整或部分假 success/applied JSONL。",
+    "若 primary failure 后 rollback 自身失败，稳定 InventoryError details 同时保留 primary 与 rollback 的非敏感 code/message；不得静默覆盖原失败，不得假报 applied。cleanup 失败也不得被 finally 静默吞掉或无诊断覆盖既有 primary failure。",
+    "source snapshot 复制前 digest、复制后 digest和 staging digest都必须与已验证 manifest 的 file_size/sha256 一致；验证后 source 被稳定替换为另一合法 SQLite 文件时必须拒绝。",
+    "InventoryRestoreResult 保持 frozen；apply_requested 必须等于 applied，非 applied 结果禁止携带 pre_restore_backup_id；成功 apply 返回 apply_requested=true、applied=true，live 原先存在时 pre_restore_backup_id 非空。",
+    "正常 apply、并发拒绝和故障回滚测试中，source manifest/snapshot bytes、sha、mtime 与 product JSON bytes、sha、mtime保持不变，source 不生成 sidecar；任何成功或失败都不得留下本次 operation staging。",
+    "测试必须真实覆盖：旧快照恢复余额/流水、prebackup 包含更新状态、空目标初始化、shared lock 冲突、prebackup 失败、replace 前失败、replace 已成功后 directory fsync 失败回滚、applied 日志实际写后 fsync 失败且日志字节恢复、结果构造失败且无 applied 日志、空库日志失败移除 DB、rollback failure 双重诊断、跨设备预检、空库 sentinel sidecar、source 稳定替换 TOCTOU、operation/prebackup collision、result 不变量和 cleanup failure。",
+    "不得新增 except Exception 或 except BaseException；新失败处理仅捕获 InventoryError 与明确的 OSError/sqlite3.DatabaseError/TypeError/ValueError。不得把绝对 DB/product 路径或产品内容写入 result、manifest、日志或异常 details。",
+    "第二条验证命令暂时忽略既有 test_infer_models.py，因为它硬编码正式源码绝对路径而被新版验证沙箱正确拒绝；不得修改该文件。交付报告必须把这项既有测试可移植性问题列为独立未完成项，不能表述为全量零排除通过。",
+    "不得访问原工作区、workspace/state、workspace/secrets、env、token、credential、生产日志、订单或媒体，不得调用生产 API；交付说明列出修改文件、回滚语义、测试、风险和敏感路径未访问声明。"
+  ]
+}

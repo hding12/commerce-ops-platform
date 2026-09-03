@@ -1,0 +1,22 @@
+{
+  "case_id": "shawl-copy-012",
+  "product_type": "shawl",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "unisex",
+      "main_material": "polyester",
+      "likely_product_form": "scarf",
+      "pattern": "solid",
+      "shape": "rectangular",
+      "color": "black"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "bufanda",
+      "negro"
+    ]
+  }
+}

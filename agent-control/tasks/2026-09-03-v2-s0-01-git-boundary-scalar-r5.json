@@ -1,0 +1,39 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s0-01-git-boundary-scalar-r5",
+  "project_dir": "scripts",
+  "objective": "收口 credential-pattern 对未加引号标量的误报，只使用合成 fixture，不读取 scripts 之外真实命中文件。剩余误报结构包括：Markdown 内联代码或 curl header 中 apiKey 指向环境变量/占位符；Python 中 token = response.access_token 这类点号属性引用；文档/YAML 中 SEC.access_token 指向限定名或符号引用；类型标注 Optional[str]。这些非直接值不得报告。直接单/双引号凭据字面量仍报告；无引号但呈明显 token 形态（无空白、不是 $/尖括号/反引号/括号/点号限定引用，且具有合理字符类别和长度）仍报告。不要按文件路径硬编码白名单，不读取真实候选行，不改变通用高熵、private key、URL credential、AWS key、JWT、路径和输出脱敏行为。",
+  "mode": "write",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "security/git_boundary.py",
+    "security/tests/test_git_boundary.py"
+  ],
+  "forbidden_paths": [
+    "agents",
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env*"
+  ],
+  "verification_commands": [
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "security/tests/test_git_boundary.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 security/git_boundary.py 和 security/tests/test_git_boundary.py",
+    "新增确定性合成测试覆盖环境变量、占位符、点号属性引用、限定名引用和类型标注不误报",
+    "新增或保留测试证明直接加引号凭据与明显无引号 token 仍报告 credential-pattern",
+    "不使用真实路径白名单或读取 scripts 之外命中文件",
+    "所有安全扫描器测试通过且输出不包含匹配原值"
+  ]
+}

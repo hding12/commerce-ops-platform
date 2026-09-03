@@ -1,0 +1,130 @@
+{
+  "product_type": "alfombras",
+  "labels": {
+    "zh-CN": "地垫",
+    "es-CL": "ALFOMBRA LIMPIA PIE"
+  },
+  "required_slots": [
+    "sale_format",
+    "units_per_pack",
+    "images",
+    "main_material",
+    "color_or_colors",
+    "raw_user_description"
+  ],
+  "optional_slots": [
+    "brand",
+    "model",
+    "size_hint",
+    "package_dimensions",
+    "package_weight",
+    "warranty_notes"
+  ],
+  "llm_inference_focus": {
+    "text": [
+      "usage_hint",
+      "size_scheme_hint",
+      "likely_product_form"
+    ],
+    "image": [
+      "pattern",
+      "color",
+      "style",
+      "likely_product_form"
+    ]
+  },
+  "allowed_text_fields": [
+    "sale_format",
+    "units_per_pack",
+    "main_material",
+    "brand",
+    "model",
+    "usage_hint",
+    "size_scheme_hint",
+    "likely_product_form"
+  ],
+  "allowed_image_fields": [
+    "color",
+    "pattern",
+    "style",
+    "likely_product_form"
+  ],
+  "review_required_fields": [
+    "localized_texts.title.es-CL",
+    "color",
+    "pattern",
+    "brand",
+    "model"
+  ],
+  "default_media_roles": [
+    "hero",
+    "detail"
+  ],
+  "default_variant_strategy": "color_variants",
+  "copy_profile": {
+    "title_must_include": [
+      "product_type",
+      "main_material"
+    ],
+    "es_title_preferred_label": "ALFOMBRA LIMPIA PIE",
+    "es_title_should_include_if_present": [
+      "main_material",
+      "color",
+      "size"
+    ],
+    "es_title_avoid_terms": [
+      "sábana",
+      "cortina",
+      "toalla",
+      "tapete de baño"
+    ],
+    "description_focus": [
+      "material",
+      "size",
+      "usage",
+      "design",
+      "care_instructions"
+    ],
+    "title_template": [
+      "P",
+      "M"
+    ],
+    "title_slot_mapping": {
+      "P": {
+        "source": "product_type_label",
+        "locale": "es-CL"
+      },
+      "M": {
+        "source": "field",
+        "field": "main_material",
+        "dictionary": "materials",
+        "locale": "es-CL"
+      }
+    }
+  },
+  "field_policies": {
+    "sale_format": {
+      "mode": "strict"
+    },
+    "thermal_hint": {
+      "mode": "strict"
+    },
+    "main_material": {
+      "mode": "reference"
+    },
+    "likely_product_form": {
+      "mode": "reference"
+    },
+    "season_usage": {
+      "mode": "reference"
+    },
+    "size_scheme_hint": {
+      "mode": "reference"
+    },
+    "pattern": {
+      "mode": "reference"
+    }
+  },
+  "image_prompt_rules": [],
+  "copy_prompt_rules": []
+}

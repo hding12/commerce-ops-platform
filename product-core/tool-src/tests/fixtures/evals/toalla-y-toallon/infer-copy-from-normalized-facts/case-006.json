@@ -1,0 +1,22 @@
+{
+  "case_id": "toalla-copy-006",
+  "product_type": "toalla-y-toallon",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "main_material": "microfiber",
+      "likely_product_form": "towel_set",
+      "pattern": "solid",
+      "size_scheme_hint": "bath_towel_set",
+      "color": "purple",
+      "brand": "Genérica"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "toalla",
+      "microfibra"
+    ]
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "case_id": "stress-copy-002",
+  "product_type": "leggings",
+  "task_id": "infer-copy-format-stress",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "female",
+      "main_material": "spandex",
+      "likely_product_form": "leggings",
+      "pattern": "solid",
+      "shape": "full_length",
+      "color": "black"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "calza"
+    ]
+  }
+}

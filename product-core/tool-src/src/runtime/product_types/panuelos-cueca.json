@@ -1,0 +1,96 @@
+{
+    "product_type": "panuelos-cueca",
+    "labels": {
+        "zh-CN": "智利Cueca舞手帕三件套",
+        "es-CL": "Pañuelo Cueca"
+    },
+    "required_slots": [
+        "sale_format",
+        "units_per_pack",
+        "images",
+        "main_material",
+        "color_or_colors",
+        "raw_user_description"
+    ],
+    "optional_slots": [
+        "brand",
+        "model",
+        "size_hint",
+        "package_dimensions",
+        "package_weight",
+        "warranty_notes"
+    ],
+    "llm_inference_focus": {
+        "text": [
+            "target_gender",
+            "size_scheme_hint"
+        ],
+        "image": [
+            "color",
+            "pattern",
+            "likely_product_form"
+        ]
+    },
+    "allowed_text_fields": [
+        "sale_format",
+        "units_per_pack",
+        "target_gender",
+        "main_material",
+        "brand",
+        "model",
+        "size_scheme_hint",
+        "likely_product_form"
+    ],
+    "allowed_image_fields": [
+        "color",
+        "pattern",
+        "likely_product_form"
+    ],
+    "review_required_fields": [
+        "localized_texts.title.es-CL",
+        "color",
+        "pattern"
+    ],
+    "default_media_roles": [
+        "hero",
+        "detail"
+    ],
+    "default_variant_strategy": "pattern_variants",
+    "copy_profile": {
+        "title_must_include": [
+            "product_type"
+        ],
+        "es_title_preferred_label": "Pañuelo Cueca",
+        "es_title_should_include_if_present": [
+            "main_material",
+            "pattern"
+        ],
+        "es_title_avoid_terms": [
+            "bata",
+            "bufanda",
+            "chalina"
+        ],
+        "description_focus": [
+            "material",
+            "size",
+            "pattern",
+            "set_contents"
+        ],
+        "title_template": [
+            "P",
+            "M"
+        ],
+        "title_slot_mapping": {
+            "P": {
+                "source": "product_type_label",
+                "locale": "es-CL"
+            },
+            "M": {
+                "source": "field",
+                "field": "main_material",
+                "dictionary": "materials",
+                "locale": "es-CL"
+            }
+        }
+    }
+}

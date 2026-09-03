@@ -1,0 +1,57 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-inventory-cli-task8-low",
+  "project_dir": "product-core",
+  "thinking": "low",
+  "objective": "按已批准计划 Task 8 实现 inventory argparse CLI。只在现有 build_parser/_command_path/main dispatch 体系增加顶层 inventory 及 reconcile、show、adjust、movements、doctor、backup、restore 七个子命令，并创建完整测试。所有 inventory 依赖统一从 PRODUCT_CORE_WORKSPACE_DIR 派生 products、inventory.sqlite3、backups/logs/tmp；禁止接受或静默混用全局 --products-root。handler 只装配 CatalogRepository、InventoryRepository、InventoryService、InventoryDoctor、InventoryBackupService 并调用它们，不直接执行 SQL、不复制事务/Doctor/backup/restore 逻辑。默认中文输出，每个子命令支持 --json 稳定结构；reconcile 默认 dry-run，--apply 才写，blocking 返回 2；doctor blocking 返回 2；backup 全库无 product-key；restore 必填 --manifest 且默认预演，--apply 才替换。movements 支持 style/variant、limit 默认50且1..200、offset>=0、UTC --from/--to，复用 repository 稳定排序。adjust 强制 product/style/variant/delta/direction/reason/actor/idempotency-key/expected-revision，expected revision 正整数，note 可选。保持所有旧 CLI 行为不变。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "tool-src/src/cli/main.py",
+    "tool-src/tests/test_inventory_cli.py"
+  ],
+  "forbidden_paths": [
+    "app-src/**",
+    "docs/**",
+    "design/**",
+    "tool-src/src/core/**",
+    "tool-src/src/runtime/**",
+    "tool-src/tests/test_media_*.py",
+    "uv.lock",
+    "pyproject.toml",
+    "tool-src/pyproject.toml",
+    "**/*.egg-info/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tool-src/tests/test_inventory_cli.py"
+    ],
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tool-src/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "_command_path、parser、dispatch 和异常映射同时支持 inventory，不破坏旧命令",
+    "reconcile/show/movements/doctor 必填 product-key；adjust 必填全部调整字段；backup 不接受 product-key；restore 必填 manifest",
+    "inventory 命令拒绝 --products-root 半覆盖，且 products、DB、backup/log/tmp 全部来自同一 PRODUCT_CORE_WORKSPACE_DIR",
+    "所有只读和 dry-run 命令在未初始化时不创建目录、DB、WAL、SHM 或 lock；apply 才允许写",
+    "movements 分页、variant/style、UTC 范围和 occurred_at DESC/movement_id DESC 排序稳定，非法参数退出 2",
+    "adjust 输出 movement_id、前后数量、revision、replayed；同 key 同请求 replay，不同请求冲突且不新增流水",
+    "退出码固定为成功0、无子命令帮助1、argparse/领域错误/阻断/restore拒绝2，错误输出不暴露 DB 绝对路径",
+    "CLI handler 源码不含 sqlite3.connect 或余额 SQL，所有写入均调用既有 service/facade",
+    "测试只使用临时 workspace，正式 product/state/secrets 不读不写；定向和 tool-src 全量测试无排除通过"
+  ]
+}

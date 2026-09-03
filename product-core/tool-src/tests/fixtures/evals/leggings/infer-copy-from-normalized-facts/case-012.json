@@ -1,0 +1,23 @@
+{
+  "case_id": "leggings-copy-012",
+  "product_type": "leggings",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "female",
+      "main_material": "polyester",
+      "likely_product_form": "leggings",
+      "pattern": "zigzag",
+      "shape": "full_length",
+      "thermal_hint": true,
+      "color": "black"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "calza",
+      "térmica"
+    ]
+  }
+}

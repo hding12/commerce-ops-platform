@@ -1,0 +1,29 @@
+{
+  "case_id": "leggings-copy-008",
+  "product_type": "leggings",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "female",
+      "main_material": "spandex",
+      "secondary_material": "acrylic",
+      "likely_product_form": "leggings",
+      "pattern": "solid",
+      "shape": "full_length",
+      "thermal_hint": true,
+      "size_scheme_hint": "m_to_xxl",
+      "color": "purple",
+      "brand": "Nike",
+      "model": "Calza deportiva"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "calza"
+    ],
+    "title_avoid_terms": [
+      "Genérica"
+    ]
+  }
+}

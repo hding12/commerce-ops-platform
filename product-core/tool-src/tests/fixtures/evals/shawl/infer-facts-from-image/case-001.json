@@ -1,0 +1,17 @@
+{
+  "case_id": "shawl-image-001",
+  "product_type": "shawl",
+  "task_id": "infer-facts-from-image",
+  "input": {
+    "images": [
+      "workspace-eval://shawl/o.png"
+    ]
+  },
+  "expected": {
+    "color": "black",
+    "pattern": "geometric",
+    "shape": "rectangular",
+    "with_fringes": true,
+    "likely_product_form": "shawl"
+  }
+}

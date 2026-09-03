@@ -1,0 +1,61 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-inventory-api-task9-low",
+  "project_dir": "product-core",
+  "thinking": "low",
+  "objective": "按已批准计划 Task 9 完成 App inventory 装配与 API。create_app 必须从 AppConfig.workspace_dir/products_dir/inventory_db_path 构造共享 CatalogRepository、InventoryRepository、InventoryService 并放入 app.state，注册独立 routes_inventory；启动与 GET 未初始化检查不得创建 inventory 目录、DB、WAL、SHM 或 lock。实现 GET /api/products/{product_key}/inventory/summary、GET /api/products/{product_key}/inventory/movements、POST /api/products/{product_key}/inventory/adjustments。summary 汇总当前 canonical active balance，未初始化 200 initialized=false；movements 未初始化 200 initialized=false/items=[]，支持 style_key、variant_key、limit默认50最大200、offset、UTC from/to，沿用 repository 稳定排序；POST 仅 application/json，完整传给 InventoryService.adjust，expected_revision 必须正整数。router 只做 HTTP 参数、JSON/content-type、响应和稳定错误映射，不包含 SQL或复制事务。保持现有 media/catalog/page API 行为。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "app-src/src/product_core_app/main.py",
+    "app-src/src/product_core_app/api/routes_inventory.py",
+    "app-src/tests/test_inventory_api.py"
+  ],
+  "forbidden_paths": [
+    "tool-src/**",
+    "docs/**",
+    "design/**",
+    "app-src/src/product_core_app/config.py",
+    "app-src/src/product_core_app/api/routes_media.py",
+    "app-src/src/product_core_app/web/**",
+    "app-src/tests/test_media_*.py",
+    "app-src/tests/test_hero_*.py",
+    "uv.lock",
+    "pyproject.toml",
+    "app-src/pyproject.toml",
+    "**/*.egg-info/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "app-src/tests/test_inventory_api.py"
+    ],
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "app-src/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "AppConfig 不修改；create_app 为每个临时 workspace 装配隔离且共享的 catalog/inventory repository/service，并注册 router",
+    "App 启动、summary 和 movements 未初始化读取均不创建 inventory storage；summary 返回 initialized=false，movements 返回 initialized=false/items=[]",
+    "summary 只汇总 canonical active balance 并返回变体余额、revision/更新时间，不读取 product JSON 旧库存字段",
+    "movements 校验 limit 1..200、offset>=0、UTC from/to、style/variant 过滤，排序与 repository 一致",
+    "POST 只接受 JSON object，必填 style_key、variant_key、delta、direction、reason、actor、idempotency_key、expected_revision，note可选；bool 不冒充整数",
+    "POST 结果含 movement_id、quantity_before、quantity_after、revision、replayed，幂等 replay 与冲突语义由 service 保持",
+    "HTTP 映射为 422 invalid_request/invalid_delta/invalid_reason，404 unknown_product/unknown_variant，409 negative_inventory/idempotency_conflict/concurrency_conflict/inventory_not_initialized，500 inventory_integrity_error/internal_error",
+    "稳定错误 payload 含 code/message/details 且不暴露数据库绝对路径；错误映射不改变 InventoryError 原始 code/message",
+    "routes_inventory 和 main 不含 sqlite3.connect 或 SQL写入；所有库存写操作经 API->InventoryService->InventoryRepository 单事务链路",
+    "现有 media/catalog/page API 回归通过，测试只用临时 workspace；定向和 app-src 全量测试无排除通过，正式 state/secrets 不读不写"
+  ]
+}

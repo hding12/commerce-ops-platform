@@ -1,0 +1,351 @@
+{
+  "product_type": "cortina_bano",
+  "labels": {
+    "zh-CN": "浴帘",
+    "es-CL": "Cortina de Baño"
+  },
+  "required_slots": [
+    "sale_format",
+    "units_per_pack",
+    "images",
+    "main_material",
+    "color_or_colors",
+    "raw_user_description"
+  ],
+  "optional_slots": [
+    "width",
+    "length",
+    "package_dimensions",
+    "package_weight"
+  ],
+  "llm_inference_focus": {
+    "text": [],
+    "image": [
+      "likely_product_form"
+    ]
+  },
+  "allowed_text_fields": [
+    "sale_format",
+    "units_per_pack",
+    "main_material",
+    "size_scheme_hint",
+    "likely_product_form"
+  ],
+  "allowed_image_fields": [
+    "color",
+    "likely_product_form"
+  ],
+  "review_required_fields": [
+    "localized_texts.title.es-CL"
+  ],
+  "default_media_roles": [
+    "hero"
+  ],
+  "default_variant_strategy": "single_item",
+  "copy_profile": {
+    "title_must_include": [
+      "likely_product_form",
+      "main_material"
+    ],
+    "es_title_preferred_label": "Cortina de Baño",
+    "es_title_should_include_if_present": [
+      "main_material"
+    ],
+    "es_title_avoid_terms": [
+      "toalla",
+      "alfombra",
+      "sabana"
+    ],
+    "description_focus": [
+      "material",
+      "size"
+    ],
+    "title_template": [
+      "P",
+      "M",
+      "Sz",
+      "D"
+    ],
+    "title_slot_mapping": {
+      "P": {
+        "source": "product_type_label",
+        "locale": "es-CL"
+      },
+      "M": {
+        "source": "field",
+        "field": "main_material",
+        "dictionary": "materials",
+        "locale": "es-CL"
+      },
+      "Sz": {
+        "source": "intake_text",
+        "field": "size_display_text"
+      },
+      "D": {
+        "source": "derived",
+        "rules": [
+          {
+            "when_field": "design_feature",
+            "when_value": "doble_capa",
+            "text": "Doble Capa"
+          }
+        ]
+      }
+    }
+  },
+  "title_policy": {
+    "slot_priority_asc": [
+      "Pt",
+      "Q",
+      "D",
+      "Sz",
+      "C",
+      "M",
+      "K",
+      "T",
+      "P"
+    ],
+    "protected_slots": [
+      "P"
+    ],
+    "abbreviation_strategies": {}
+  },
+  "field_policies": {
+    "sale_format": {
+      "mode": "strict"
+    },
+    "main_material": {
+      "mode": "reference"
+    },
+    "likely_product_form": {
+      "mode": "reference"
+    },
+    "size_scheme_hint": {
+      "mode": "reference"
+    },
+    "care_instructions": {
+      "mode": "reference"
+    }
+  },
+  "image_prompt_rules": [
+    "浴帘是平面产品，展示完整图案"
+  ],
+  "copy_prompt_rules": [
+    "必须严格尊重标准化事实中的商品形态，不要把浴帘写成毛巾、地垫等其他品类。"
+  ],
+  "section_fact_map": {
+    "summary": ["main_material", "color", "pattern", "likely_product_form", "design_feature", "brand"],
+    "material_and_water_use": ["main_material", "design_feature", "pattern"],
+    "size_and_coverage": ["size_scheme_hint", "shape", "width", "length"],
+    "bathroom_fit_scene": ["likely_product_form", "size_scheme_hint", "color", "pattern"],
+    "structure_feature": ["design_feature", "main_material"],
+    "care": ["main_material", "care_instructions"]
+  },
+  "faq_intent_fact_map": {
+    "bathroom_fit": ["likely_product_form", "size_scheme_hint", "color"],
+    "water_use": ["main_material", "design_feature"],
+    "size_fit": ["size_scheme_hint", "shape", "width", "length"],
+    "minimal_style_match": ["color", "pattern"]
+  },
+  "channel_conflict_rules": {},
+  "readiness_level": "L2",
+  "detail_page_profile": {
+    "version": "v2",
+    "semantic_clusters": {
+      "material_positioning": [
+        "main_material",
+        "design_feature"
+      ],
+      "season_scene_cluster": [
+        "likely_product_form"
+      ],
+      "visual_style_cluster": [
+        "color",
+        "pattern"
+      ]
+    },
+    "required_sections": [
+      "summary",
+      "material_and_water_use",
+      "size_and_coverage"
+    ],
+    "optional_sections": [
+      "bathroom_fit_scene",
+      "structure_feature",
+      "care"
+    ],
+    "faq_intents": [
+      "bathroom_fit",
+      "water_use",
+      "size_fit",
+      "minimal_style_match"
+    ],
+    "seo_focus_fields": [
+      "main_material",
+      "color",
+      "pattern"
+    ],
+    "geo_focus_fields": [
+      "main_material",
+      "color",
+      "likely_product_form"
+    ],
+    "forbidden_claims": [
+      "medical",
+      "certified",
+      "antibacterial"
+    ],
+    "tone_rules": [
+      "factual",
+      "non-medical",
+      "non-overclaiming"
+    ],
+    "keyword_hints": [
+      "cortina de baño",
+      "baño",
+      "ducha",
+      "impermeable"
+    ],
+    "section_order": [
+      "summary",
+      "material_and_water_use",
+      "size_and_coverage",
+      "bathroom_fit_scene",
+      "structure_feature",
+      "care",
+      "faq"
+    ],
+    "block_priority_desc": [
+      "summary",
+      "material_and_water_use",
+      "size_and_coverage",
+      "bathroom_fit_scene",
+      "structure_feature",
+      "care",
+      "faq"
+    ],
+    "must_keep_blocks": [
+      "summary",
+      "material_and_water_use"
+    ],
+    "compressible_blocks": [
+      "care",
+      "faq",
+      "structure_feature",
+      "bathroom_fit_scene"
+    ],
+    "forbidden_drop_facts": [
+      "main_material",
+      "size_scheme_hint",
+      "likely_product_form"
+    ],
+    "channel_projection_order": [
+      "summary",
+      "feature_bullets",
+      "material_and_water_use",
+      "size_and_coverage",
+      "bathroom_fit_scene",
+      "structure_feature",
+      "care",
+      "faq"
+    ],
+    "seo_projection_rules": {
+      "focus_term_pairs": [
+        [
+          "main_material",
+          "likely_product_form"
+        ],
+        [
+          "color",
+          "pattern"
+        ],
+        [
+          "size_scheme_hint",
+          "design_feature"
+        ]
+      ],
+      "meta_description_blocks": [
+        "summary",
+        "material_and_water_use"
+      ]
+    },
+    "geo_projection_rules": {
+      "answer_source_blocks": [
+        "summary",
+        "material_and_water_use"
+      ],
+      "quote_fact_pairs": [
+        [
+          "main_material",
+          "design_feature"
+        ],
+        [
+          "size_scheme_hint",
+          "likely_product_form"
+        ]
+      ]
+    },
+    "block_responsibility_map": {
+      "summary": {
+        "primary_facts": [
+          "likely_product_form",
+          "main_material",
+          "color"
+        ],
+        "secondary_facts": [
+          "pattern",
+          "design_feature"
+        ],
+        "must_not_repeat_full_specs": true
+      },
+      "feature_bullets": {
+        "mode": "hard_fact_scan"
+      },
+      "material_and_water_use": {
+        "mode": "material_story"
+      },
+      "size_and_coverage": {
+        "mode": "spec_only"
+      },
+      "bathroom_fit_scene": {
+        "mode": "use_scene"
+      },
+      "structure_feature": {
+        "mode": "spec_only"
+      },
+      "faq": {
+        "mode": "buyer_questions_only"
+      }
+    },
+    "buyer_question_patterns": {
+      "bathroom_fit": [
+        {
+          "trigger_fact": "likely_product_form",
+          "pattern": "¿{value} es adecuada para mi baño?"
+        }
+      ],
+      "water_use": [
+        {
+          "trigger_fact": "main_material",
+          "pattern": "¿{value} es resistente al agua?"
+        }
+      ],
+      "size_fit": [
+        {
+          "trigger_fact": "size_scheme_hint",
+          "pattern": "¿Qué medidas tiene?"
+        }
+      ],
+      "minimal_style_match": [
+        {
+          "trigger_fact": "color",
+          "pattern": "¿De qué color hay?"
+        },
+        {
+          "trigger_fact": "pattern",
+          "pattern": "¿Tiene algún diseño?"
+        }
+      ]
+    }
+  }
+}

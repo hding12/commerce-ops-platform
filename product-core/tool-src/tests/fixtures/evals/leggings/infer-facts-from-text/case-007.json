@@ -1,0 +1,24 @@
+{
+  "case_id": "leggings-text-constraint-002",
+  "product_type": "leggings",
+  "task_id": "infer-facts-from-text",
+  "input": {
+    "source_language": "zh-CN",
+    "user_description": "女士健身裤，灰色，透气面料，春夏款。"
+  },
+  "expected": {
+    "target_gender": "female",
+    "thermal_hint": false
+  },
+  "constraint_checks": {
+    "sale_format": {
+      "dictionary": "sale_formats"
+    },
+    "target_gender": {
+      "dictionary": "genders"
+    },
+    "thermal_hint": {
+      "dictionary": "thermal_hints"
+    }
+  }
+}

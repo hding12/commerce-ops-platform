@@ -1,0 +1,26 @@
+{
+  "case_id": "stress-copy-001",
+  "product_type": "leggings",
+  "task_id": "infer-copy-format-stress",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "female",
+      "main_material": "spandex",
+      "secondary_material": "acrylic",
+      "likely_product_form": "leggings",
+      "pattern": "solid",
+      "shape": "full_length",
+      "thermal_hint": true,
+      "size_scheme_hint": "m_to_xxl",
+      "color": "pink,purple,black,gray,dark_blue,red",
+      "brand": "Genérica",
+      "model": "Calza almohadillas"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "calza"
+    ]
+  }
+}

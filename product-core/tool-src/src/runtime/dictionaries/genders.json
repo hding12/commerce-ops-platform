@@ -1,0 +1,65 @@
+[
+  {
+    "code": "female",
+    "labels": {
+      "zh-CN": ["女士", "女款"],
+      "es-CL": ["mujer"],
+      "en": ["female", "women"]
+    },
+    "aliases": ["female", "women", "mujer", "女士", "女款"]
+  },
+  {
+    "code": "male",
+    "labels": {
+      "zh-CN": ["男士", "男款"],
+      "es-CL": ["hombre"],
+      "en": ["male", "men"]
+    },
+    "aliases": ["male", "men", "hombre", "男士", "男款"]
+  },
+  {
+    "code": "unisex",
+    "labels": {
+      "zh-CN": ["中性", "男女通用"],
+      "es-CL": ["unisex"],
+      "en": ["unisex"]
+    },
+    "aliases": ["unisex", "中性", "男女通用"]
+  },
+  {
+    "code": "baby",
+    "labels": {
+      "zh-CN": ["婴儿", "婴幼儿"],
+      "es-CL": ["bebé"],
+      "en": ["baby"]
+    },
+    "aliases": ["baby", "bebé", "婴幼儿", "babies"]
+  },
+  {
+    "code": "kid",
+    "labels": {
+      "zh-CN": ["儿童", "小孩"],
+      "es-CL": ["niño"],
+      "en": ["kid", "child"]
+    },
+    "aliases": ["kid", "child", "niño", "niña", "儿童", "小孩"]
+  },
+  {
+    "code": "girl",
+    "labels": {
+      "zh-CN": ["女童", "女孩"],
+      "es-CL": ["niña"],
+      "en": ["girl"]
+    },
+    "aliases": ["girl", "niña", "女童"]
+  },
+  {
+    "code": "boy",
+    "labels": {
+      "zh-CN": ["男童", "男孩"],
+      "es-CL": ["niño"],
+      "en": ["boy"]
+    },
+    "aliases": ["boy", "niño", "男童"]
+  }
+]

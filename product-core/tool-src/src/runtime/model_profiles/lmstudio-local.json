@@ -1,0 +1,30 @@
+{
+  "profile": "lmstudio-local",
+  "label": "LM Studio with qwen3-vl-4b-instruct only",
+  "text_facts_model_candidates": [
+    "qwen3-vl-4b-instruct"
+  ],
+  "image_facts_model_candidates": [
+    "qwen3-vl-4b-instruct"
+  ],
+  "copy_model_candidates": [
+    "qwen3-vl-4b-instruct"
+  ],
+  "detail_model_candidates": [
+    "qwen3-vl-4b-instruct"
+  ],
+  "polish_model_candidates": [
+    "qwen3-vl-4b-instruct"
+  ],
+  "task_timeouts_seconds": {
+    "text": 120,
+    "image": 180,
+    "copy": 180,
+    "detail": 300,
+    "polish": 120
+  },
+  "vision_model_ids": [
+    "qwen3-vl-4b-instruct"
+  ],
+  "detail_non_blocking": false
+}

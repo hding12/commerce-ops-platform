@@ -1,0 +1,22 @@
+{
+  "case_id": "leggings-copy-011",
+  "product_type": "leggings",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "female",
+      "main_material": "spandex",
+      "likely_product_form": "leggings",
+      "pattern": "solid",
+      "shape": "full_length",
+      "color": "pink"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "calza",
+      "rosada"
+    ]
+  }
+}

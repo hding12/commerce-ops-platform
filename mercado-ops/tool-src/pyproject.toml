@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mercado-ops"
+version = "0.1.0"
+description = "CLI-first Mercado Libre internal operations tool"
+requires-python = ">=3.10"
+
+[project.scripts]
+mercado-ops = "mercado_ops.cli.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

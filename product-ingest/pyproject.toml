@@ -1,0 +1,12 @@
+[project]
+name = "product-ingest"
+version = "0.1.0"
+description = "Raw product directory ingest, media normalization, and manifest output pipeline"
+requires-python = ">=3.10"
+dependencies = [
+    "Pillow",
+    "numpy",
+    "scipy",
+    "PyYAML",
+    "python-docx",
+]

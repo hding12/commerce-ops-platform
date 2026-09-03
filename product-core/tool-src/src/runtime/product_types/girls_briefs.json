@@ -1,0 +1,138 @@
+{
+  "product_type": "girls_briefs",
+  "labels": {
+    "zh-CN": "女童三角内裤",
+    "es-CL": "calzón niña"
+  },
+  "required_slots": [
+    "sale_format",
+    "units_per_pack",
+    "images",
+    "main_material",
+    "color_or_colors",
+    "raw_user_description"
+  ],
+  "optional_slots": [
+    "brand",
+    "model",
+    "size_hint",
+    "package_dimensions",
+    "package_weight",
+    "warranty_notes"
+  ],
+  "llm_inference_focus": {
+    "text": [
+      "season_usage",
+      "size_scheme_hint"
+    ],
+    "image": [
+      "color",
+      "pattern",
+      "likely_product_form"
+    ]
+  },
+  "allowed_text_fields": [
+    "sale_format",
+    "units_per_pack",
+    "main_material",
+    "brand",
+    "model",
+    "season_usage",
+    "size_scheme_hint",
+    "likely_product_form"
+  ],
+  "allowed_image_fields": [
+    "color",
+    "pattern",
+    "likely_product_form"
+  ],
+  "review_required_fields": [
+    "localized_texts.title.es-CL",
+    "color",
+    "pattern"
+  ],
+  "default_media_roles": [
+    "hero",
+    "detail"
+  ],
+  "default_variant_strategy": "color_variants",
+  "copy_profile": {
+    "title_must_include": [
+      "product_type",
+      "main_material"
+    ],
+    "es_title_preferred_label": "Calzón Niña",
+    "es_title_should_include_if_present": [
+      "main_material",
+      "color"
+    ],
+    "es_title_avoid_terms": [
+      "boxer",
+      "hombre",
+      "mujer"
+    ],
+    "description_focus": [
+      "material",
+      "size",
+      "colors",
+      "pack"
+    ],
+    "title_template": [
+      "P",
+      "M",
+      "Q"
+    ],
+    "title_slot_mapping": {
+      "P": {
+        "source": "product_type_label",
+        "locale": "es-CL"
+      },
+      "M": {
+        "source": "derived",
+        "rules": [
+          {
+            "when_field": "main_material",
+            "when_value": "cotton",
+            "text": "Algodón"
+          }
+        ]
+      },
+      "Q": {
+        "source": "derived",
+        "rules": [
+          {
+            "when_field": "sale_format",
+            "when_value": "pack",
+            "text": "Pack de 3"
+          }
+        ]
+      }
+    }
+  },
+  "field_policies": {
+    "sale_format": {
+      "mode": "strict"
+    },
+    "main_material": {
+      "mode": "reference"
+    },
+    "likely_product_form": {
+      "mode": "reference"
+    },
+    "season_usage": {
+      "mode": "reference"
+    },
+    "size_scheme_hint": {
+      "mode": "reference"
+    }
+  },
+  "image_prompt_rules": [
+    "这是女童内裤商品，注意特征包括三角裤形态、弹性腰带、纯棉面料质感。",
+    "pattern 优先判断纯色/花色，如果无图案则输出 solid。"
+  ],
+  "copy_prompt_rules": [
+    "商品是女童内裤，不要写成男女通用或男性商品。",
+    "如果 likely_product_form=girls_briefs，标题优先使用 Calzón Niña。",
+    "商品是三件套装（Pack de 3），标题和描述中要体现。"
+  ]
+}

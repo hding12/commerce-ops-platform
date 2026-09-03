@@ -1,0 +1,15 @@
+{
+  "case_id": "leggings-text-004",
+  "product_type": "leggings",
+  "task_id": "infer-facts-from-text",
+  "input": {
+    "source_language": "zh-CN",
+    "user_description": "女士长款打底裤，弹力面料，适合秋冬，单条装。"
+  },
+  "expected": {
+    "sale_format": "unit",
+    "units_per_pack": 1,
+    "target_gender": "female",
+    "season_usage": "autumn_winter"
+  }
+}

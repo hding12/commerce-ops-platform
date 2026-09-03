@@ -1,0 +1,36 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-pi-runner-thinking-metrics-r2",
+  "project_dir": "agent-control",
+  "objective": "实现合同级 DeepSeek 推理强度和准确的阶段耗时观测。可选 thinking 仅接受字符串 low、medium、high，缺省 high，并写入规范化合同；run_pi 的 --thinking 使用合同值。provenance 记录 provider、model、thinking。成功和 runner_failed 报告都记录 timing_seconds.pi、verification、total，使用 time.monotonic，未启动阶段为 0。关键纠正：agent_runner 或 verification_runner 即使抛异常，也必须通过 try/finally 记录该已启动阶段的真实非零耗时，不能因赋值位于正常返回之后而错误记 0；测试必须使用 monkeypatch 的单调时钟序列或等价确定性方法，断言 agent_runner 异常时 pi > 0、verification == 0，verification_runner 异常时 pi > 0、verification > 0，并断言落盘 runner_failed 报告一致。命令组装提取为可测试纯函数。保持既有隔离、指纹、状态码、敏感信息脱敏和合同兼容行为不变。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "pi_task_runner.py",
+    "tests/test_pi_task_runner.py"
+  ],
+  "forbidden_paths": [
+    "tasks",
+    "workspace",
+    "secrets",
+    "state",
+    ".env*"
+  ],
+  "verification_commands": [
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tests/test_pi_task_runner.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "既有合同缺省 high，显式 low、medium、high 生效，非法值被拒绝",
+    "Pi 命令不再硬编码 high，报告 provenance 明确记录实际 thinking",
+    "正常返回、Pi 非零退出、agent_runner 抛异常、verification_runner 抛异常的耗时语义均有确定性测试",
+    "已启动后抛异常的阶段耗时严格大于零，未启动阶段严格为零，总耗时不小于各阶段",
+    "运行器测试全量通过，代理改动未越过 allowlist，正式源码和受保护数据不变"
+  ]
+}

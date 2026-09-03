@@ -1,0 +1,15 @@
+{
+  "case_id": "leggings-text-003",
+  "product_type": "leggings",
+  "task_id": "infer-facts-from-text",
+  "input": {
+    "source_language": "zh-CN",
+    "user_description": "女款保暖裤袜，深灰色，M到XXL可穿，适合冷天。"
+  },
+  "expected": {
+    "target_gender": "female",
+    "thermal_hint": true,
+    "season_usage": "autumn_winter",
+    "size_scheme_hint": "one_size"
+  }
+}

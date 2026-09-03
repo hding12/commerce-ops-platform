@@ -1,0 +1,23 @@
+{
+  "case_id": "shawl-copy-006",
+  "product_type": "shawl",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "female",
+      "main_material": "acrylic",
+      "likely_product_form": "shawl",
+      "pattern": "zigzag",
+      "shape": "rectangular",
+      "size_scheme_hint": "50x180",
+      "color": "purple"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "chal",
+      "púrpura"
+    ]
+  }
+}

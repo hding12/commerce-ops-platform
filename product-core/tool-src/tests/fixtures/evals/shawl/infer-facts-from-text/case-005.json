@@ -1,0 +1,15 @@
+{
+  "case_id": "shawl-text-005",
+  "product_type": "shawl",
+  "task_id": "infer-facts-from-text",
+  "input": {
+    "source_language": "zh-CN",
+    "user_description": "女款保暖披肩，仿羊绒，均码，适合秋冬通勤。"
+  },
+  "expected": {
+    "target_gender": "female",
+    "main_material": "acrylic",
+    "thermal_hint": true,
+    "size_scheme_hint": "one_size"
+  }
+}

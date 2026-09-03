@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oauth-callback-deployer"
+version = "0.1.0"
+description = "Deployment CLI for the Mercado OAuth callback service"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.scripts]
+oauth-callback-deploy = "oauth_callback_deployer.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,41 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-inventory-api-task9-r2-low",
+  "project_dir": "product-core",
+  "thinking": "low",
+  "objective": "对正式源码中已应用的 Pi Task 9 API 候选做局部修正，不重写 router。修复测试 helper：_make_app 接受 extra 并传给 _write_product；有效 +00:00 查询通过 params 或 %2B 编码，不能把未编码 + 当成服务器错误；text/plain 测试使用 content= 避免新增 httpx warning。修复生产语义：movements 在判断 inventory initialized 前先用同 workspace catalog/canonical reader验证 product_key，unknown product 无论 DB 是否初始化都404且不创建 storage；Content-Type 取分号前 media type 后必须精确等于 application/json，接受 charset，拒绝 application/json-patch+json/application/jsonfoo；移除 create_inventory_adjustment 的 except Exception，只捕获明确且合理的 OSError/TypeError/ValueError（若实际 service 契约保证全为 InventoryError则可不加兜底），未知异常交由框架500，不得暴露细节。保留既有 InventoryError code/status/message/details 映射、summary canonical 汇总、App state装配和现有API。补测试覆盖这些边界。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "app-src/src/product_core_app/main.py",
+    "app-src/src/product_core_app/api/routes_inventory.py",
+    "app-src/tests/test_inventory_api.py"
+  ],
+  "forbidden_paths": [
+    "tool-src/**",
+    "docs/**",
+    "design/**",
+    "app-src/src/product_core_app/config.py",
+    "app-src/src/product_core_app/api/routes_media.py",
+    "app-src/src/product_core_app/web/**",
+    "uv.lock",
+    "pyproject.toml",
+    "app-src/pyproject.toml",
+    "**/*.egg-info/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "pythonpath=app-src/src tool-src/src", "app-src/tests/test_inventory_api.py"],
+    ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "pythonpath=app-src/src tool-src/src", "app-src/tests"]
+  ],
+  "acceptance_criteria": [
+    "只修改 Task 9 三个 allowlist 文件，AppConfig/tool/media/web 均不变",
+    "API 测试 fixture 正确支持 legacy inventory 字段且 URL + 使用标准编码，不为通过测试放宽 UTC 校验",
+    "movements unknown product 在 initialized/uninitialized 两种状态都404且不创建 inventory storage",
+    "Content-Type application/json 与带 charset 接受，近似或其他类型返回422 invalid_request",
+    "routes_inventory 不含 except Exception/BaseException、sqlite3.connect 或 SQL，写入只经 InventoryService.adjust",
+    "HTTP code/message/details 与状态映射保持稳定，不输出DB绝对路径或内部异常文本",
+    "正确候选 pythonpath 下 inventory API 定向与 app-src 全量测试通过，仅保留既有 Starlette warning且不新增httpx warning",
+    "正式源码/state/secrets 在代理阶段保持不变"
+  ]
+}

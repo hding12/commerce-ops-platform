@@ -1,0 +1,27 @@
+{
+  "case_id": "leggings-copy-003",
+  "product_type": "leggings",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "female",
+      "main_material": "polyester",
+      "likely_product_form": "leggings",
+      "pattern": "solid",
+      "shape": "full_length",
+      "thermal_hint": true,
+      "size_scheme_hint": "m_to_xxl",
+      "color": "gray,dark_blue",
+      "brand": "Genérica",
+      "model": "Calza polar"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "calza",
+      "polar",
+      "gris"
+    ]
+  }
+}

@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block title %}{{ model.identity.title|e }}{% endblock %}
+{% block content %}
+<div class="detail-layout product-detail-page" data-product-key="{{ product_key|e }}">
+  {% include "product_detail/_product_identity.html" %}
+
+  <nav role="tablist" class="product-section-tabs" data-product-tabs aria-label="商品详情分区">
+    <button type="button" role="tab" id="tab-product-data" data-product-tab="product-data" aria-controls="panel-product-data" aria-selected="true">商品资料</button>
+    <button type="button" role="tab" id="tab-inventory" data-product-tab="inventory" aria-controls="panel-inventory" aria-selected="false" tabindex="-1">库存管理</button>
+    <button type="button" role="tab" id="tab-hero-versions" data-product-tab="hero-versions" aria-controls="panel-hero-versions" aria-selected="false" tabindex="-1">主图版本</button>
+    <button type="button" role="tab" id="tab-detail-media" data-product-tab="detail-media" aria-controls="panel-detail-media" aria-selected="false" tabindex="-1">详情图管理</button>
+    <button type="button" role="tab" id="tab-attributes" data-product-tab="attributes" aria-controls="panel-attributes" aria-selected="false" tabindex="-1">商品属性</button>
+    <button type="button" role="tab" id="tab-diagnostics" data-product-tab="diagnostics" aria-controls="panel-diagnostics" aria-selected="false" tabindex="-1">诊断</button>
+  </nav>
+
+  <section role="tabpanel" class="product-section-panel" data-product-panel="product-data" id="panel-product-data" aria-labelledby="tab-product-data">
+    {% include "product_detail/_product_data.html" %}
+  </section>
+
+  <section role="tabpanel" class="product-section-panel" data-product-panel="inventory" id="panel-inventory" aria-labelledby="tab-inventory" hidden>
+    <div class="info-panel card">
+      <h2>库存管理</h2>
+      <p class="zone-placeholder">库存按 canonical 变体维护实体总库存，余额调整、流水与幂等控制将在库存接入阶段提供。</p>
+      {% if model.inventory and model.inventory.status_message %}
+      <p class="inventory-status">{{ model.inventory.status_message|e }}</p>
+      {% endif %}
+    </div>
+  </section>
+
+  <section role="tabpanel" class="product-section-panel" data-product-panel="hero-versions" id="panel-hero-versions" aria-labelledby="tab-hero-versions" hidden>
+    <div class="info-panel card">
+      <h2>主图版本</h2>
+      <p class="zone-placeholder">主图版本的三步创建、重命名、激活与归档管理将在主图版本接入阶段提供。</p>
+    </div>
+  </section>
+
+  <section role="tabpanel" class="product-section-panel" data-product-panel="detail-media" id="panel-detail-media" aria-labelledby="tab-detail-media" hidden>
+    <div class="info-panel card">
+      <h2>详情图管理</h2>
+      <p class="zone-placeholder">详情图的选择替换与排序将在详情图接入阶段提供。</p>
+    </div>
+  </section>
+
+  <section role="tabpanel" class="product-section-panel" data-product-panel="attributes" id="panel-attributes" aria-labelledby="tab-attributes" hidden>
+    <div class="info-panel card">
+      <h2>商品属性</h2>
+      {% if model.attributes %}
+      <div class="info-section">
+        <table>
+          {% for key, attr in model.attributes.items() %}
+          <tr><td>{{ key|e }}</td><td>{{ attr.get('value', attr)|e }}</td></tr>
+          {% endfor %}
+        </table>
+      </div>
+      {% else %}
+      <p class="empty-note">暂无属性数据。</p>
+      {% endif %}
+    </div>
+  </section>
+
+  <section role="tabpanel" class="product-section-panel" data-product-panel="diagnostics" id="panel-diagnostics" aria-labelledby="tab-diagnostics" hidden>
+    <div class="info-panel card">
+      <h2>诊断</h2>
+      <div class="info-section">
+        <h3>商品内部标识</h3>
+        <table>
+          <tr><td>商品标识（内部）</td><td>{{ model.product_key|e }}</td></tr>
+          <tr><td>数据源文件</td><td>{{ model.source_refs.product_path|e }}</td></tr>
+          <tr><td>来源</td><td>{{ model.source_refs.origin | tojson }}</td></tr>
+        </table>
+      </div>
+      <div class="info-section">
+        <h3>目录状态</h3>
+        <table>
+          <tr><td>映射状态</td><td>{{ (model.catalog.mapping_status if model.catalog else "")|e }}</td></tr>
+          <tr><td>Schema</td><td>{{ (model.catalog.schema_version if model.catalog else "")|e }}</td></tr>
+        </table>
+      </div>
+      {% if model.hero_versions is defined %}
+      <div class="info-section">
+        <h3>主图版本校验</h3>
+        <table>
+          <tr><td>有效</td><td>{{ model.hero_versions.valid }}</td></tr>
+          {% if model.hero_versions.code %}<tr><td>错误码</td><td>{{ model.hero_versions.code|e }}</td></tr>{% endif %}
+        </table>
+        {% if model.hero_versions.errors %}
+        <ul class="diagnostic-errors">
+          {% for error in model.hero_versions.errors %}<li>{{ error|e }}</li>{% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+      {% endif %}
+      {% if model.diagnostics.title_debug or model.diagnostics.detail_debug %}
+      <div class="info-section">
+        <h3>调试载荷</h3>
+        {% if model.diagnostics.title_debug %}
+        <div class="folded"><span>▶ title_debug</span><pre>{{ model.diagnostics.title_debug | tojson(indent=2) }}</pre></div>
+        {% endif %}
+        {% if model.diagnostics.detail_debug %}
+        <div class="folded"><span>▶ detail_debug</span><pre>{{ model.diagnostics.detail_debug | tojson(indent=2) }}</pre></div>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}<script defer src="/static/product_detail.js?v=20260902-task11"></script>{% endblock %}

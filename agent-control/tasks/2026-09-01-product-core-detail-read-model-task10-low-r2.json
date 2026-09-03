@@ -1,0 +1,79 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-detail-read-model-task10-low-r2",
+  "project_dir": "product-core",
+  "thinking": "low",
+  "objective": "基于 Task 10 medium-r1 的隔离补丁做定点修复，不重写整体实现。修复现有 3 个测试失败：_standard_style_product 允许调用方覆盖 assets；diagnostics 内包含 source_refs 同时保留 legacy 顶层 source_refs；页面安全 URL 测试按 HTML 属性转义后的 &amp; 断言。补齐 Codex 审查发现的遗漏：管理封面和库存缩略图在 hero/detail/size_chart 后支持与 canonical style+variant 明确关联的 other 注册可用素材，管理封面在所有 canonical variant 后才考虑 listing/global remaining other；显式封面标签查找按 canonical 顺序而非 dict 偶然顺序；identity.media_count 统计注册 media_assets 数量而 legacy summary.media_count 保持原绑定素材语义；当 inventory_service 或 request-specific media_url_builder 存在时绕过旧 read-model cache，避免 identity/inventory/gallery/cover 或 URL 过期；移除 active hero version helper 中无必要的 broad Exception。补充对应回归测试后跑定向和 app 全量测试。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "app-src/src/product_core_app/services/inventory_read_model_service.py",
+    "app-src/src/product_core_app/services/product_read_model_service.py",
+    "app-src/src/product_core_app/web/routes_pages.py",
+    "app-src/tests/test_product_detail_read_model.py"
+  ],
+  "forbidden_paths": [
+    ".env*",
+    "*.env",
+    "backups",
+    "logs",
+    "node_modules",
+    "secrets",
+    "state",
+    "tmp",
+    "workspace",
+    "tool-src/**",
+    "docs/**",
+    "design/**",
+    "app-src/src/product_core_app/main.py",
+    "app-src/src/product_core_app/api/**",
+    "app-src/src/product_core_app/web/templates/**",
+    "app-src/src/product_core_app/web/static/**",
+    "app-src/tests/test_inventory_api.py",
+    "app-src/tests/test_media_*.py",
+    "app-src/tests/test_hero_*.py",
+    "uv.lock",
+    "pyproject.toml",
+    "app-src/pyproject.toml",
+    "**/*.egg-info/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "-o",
+      "pythonpath=src ../tool-src/src",
+      "app-src/tests/test_product_detail_read_model.py"
+    ],
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "-o",
+      "pythonpath=src ../tool-src/src",
+      "app-src/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "原 3 个失败测试修复且不是删除或弱化断言；页面 URL 按实际 HTML 转义契约验证",
+    "other fallback 只选择已注册、文件存在且 asset.style_key/variant_key 与当前 canonical variant 精确匹配的素材；不把另一变体素材误用为缩略图",
+    "管理封面顺序严格为 canonical style/variant -> hero/detail/size_chart/other -> listing -> remaining usable registered asset，角色内按 sort_order/asset_key",
+    "显式管理封面的 style/variant label 在同一素材多重引用时按 canonical 顺序稳定选择",
+    "identity.media_count 等于合法 media_assets 记录数；legacy summary.media_count 行为不变",
+    "diagnostics.source_refs 可供诊断页使用，legacy 顶层 source_refs 仍存在；普通 identity/gallery/inventory 不泄露内部字段",
+    "有 inventory_service 或 media_url_builder 时不返回可能过期的缓存聚合；纯 legacy 无动态依赖调用保持既有缓存行为",
+    "active hero version 校验不捕获 broad Exception；已知无效版本按稳定返回处理",
+    "新增测试覆盖 other 精确关联/跨变体隔离、管理封面全顺序、identity 注册素材数与动态缓存绕过",
+    "定向与 app-src 全量测试通过，formal source/workspace/protected data 不变，无越界写入"
+  ],
+  "base_task_id": "2026-09-01-product-core-detail-read-model-task10-medium-r1",
+  "base_worktree_sha256": "e3ea9655d0f55dd32b9b7e1717c41583b595303fc6f94528be97d77877701186"
+}

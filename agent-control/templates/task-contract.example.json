@@ -1,0 +1,34 @@
+{
+  "schema_version": "1",
+  "task_id": "agent-pilot-001",
+  "project_dir": "product-core/tool-src",
+  "objective": "新增一条 product model validate 的 CLI 回归测试，不修改业务数据。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "tests/test_catalog_model_cli.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env"
+  ],
+  "verification_commands": [
+    [
+      "python3",
+      "-m",
+      "pytest",
+      "tests/test_catalog_model_cli.py",
+      "-q",
+      "-p",
+      "no:cacheprovider"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 tests/test_catalog_model_cli.py",
+    "定向测试通过",
+    "没有读取或修改 workspace、secrets 和 state"
+  ]
+}

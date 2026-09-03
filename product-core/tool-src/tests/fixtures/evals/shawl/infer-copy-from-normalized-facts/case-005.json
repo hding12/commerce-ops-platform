@@ -1,0 +1,22 @@
+{
+  "case_id": "shawl-copy-005",
+  "product_type": "shawl",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "female",
+      "main_material": "acrylic",
+      "likely_product_form": "shawl",
+      "pattern": "solid",
+      "shape": "rectangular",
+      "color": "pink"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "chal",
+      "rosada"
+    ]
+  }
+}

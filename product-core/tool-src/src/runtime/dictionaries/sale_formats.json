@@ -1,0 +1,73 @@
+[
+  {
+    "code": "unit",
+    "labels": {
+      "zh-CN": [
+        "单件",
+        "单品",
+        "单件出售"
+      ],
+      "es-CL": [
+        "unidad"
+      ],
+      "en": [
+        "unit"
+      ]
+    },
+    "aliases": [
+      "unit",
+      "single",
+      "single_item",
+      "unidad",
+      "单件",
+      "单件出售",
+      "单品",
+      "multiple_colors",
+      "multi-color/single-item",
+      "multi-color single-item",
+      "unidades individuales",
+      "individual",
+      "unidades"
+    ]
+  },
+  {
+    "code": "pack",
+    "labels": {
+      "zh-CN": [
+        "多件装",
+        "套包",
+        "组合装"
+      ],
+      "es-CL": [
+        "pack"
+      ],
+      "en": [
+        "pack"
+      ]
+    },
+    "aliases": [
+      "pack",
+      "多件装",
+      "组合装",
+      "套包"
+    ]
+  },
+  {
+    "code": "set",
+    "labels": {
+      "zh-CN": [
+        "套装"
+      ],
+      "es-CL": [
+        "set"
+      ],
+      "en": [
+        "set"
+      ]
+    },
+    "aliases": [
+      "set",
+      "套装"
+    ]
+  }
+]

@@ -1,0 +1,56 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-inventory-restore-apply",
+  "project_dir": "product-core",
+  "objective": "在现有 Task 7C1 dry-run 基础上实现库存 restore apply：exclusive operation lock、恢复前一致备份、WAL checkpoint/sidecar 隔离、同文件系统原子替换、失败回滚和严格测试；保持 dry-run 与 backup 契约不变。Pi 只编辑，不自行运行 uv/pytest或清理构建产物，验证由任务 runner 执行。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "tool-src/src/core/inventory/backup.py",
+    "tool-src/src/core/inventory/__init__.py",
+    "tool-src/src/runtime/inventory_repository.py",
+    "tool-src/tests/test_inventory_backup.py"
+  ],
+  "forbidden_paths": [
+    "app-src/**",
+    "docs/**",
+    "design/**",
+    "tool-src/src/cli/**",
+    "tool-src/tests/test_inventory_cli.py",
+    "uv.lock",
+    "pyproject.toml",
+    "tool-src/pyproject.toml",
+    "**/*.egg-info/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--frozen",
+      "--package",
+      "product-core",
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "tool-src/tests/test_inventory_backup.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "restore(apply=False) 的现有 7C1 行为、输出与测试保持兼容；apply 参数仍严格要求 bool。",
+    "restore(apply=True) 先完成 portable manifest、SQLite staging 和 Doctor gate，再获取现有 inventory.lock 的 exclusive operation lock；普通读写 shared holder 存在时按固定 timeout 返回 concurrency_conflict。",
+    "目标 live DB 存在时，在 exclusive lock 内通过 SQLite Backup API 创建并发布恢复前备份，manifest/hash/日志有效；该备份失败时不得替换 live DB。",
+    "恢复前备份使用安全且可追踪、不会与 source backup 同名冲突的 backup_id；结果返回 pre_restore_backup_id。目标 DB 原先不存在时该字段为 null。",
+    "repository 在 exclusive lock 内 checkpoint live WAL，确认 busy=0 后关闭连接，隔离或移除旧 live -wal/-shm，再以 os.replace 在同文件系统原子替换 staging DB；不得复制 live WAL/SHM。",
+    "替换前的 staging DB 已通过 schema、逻辑读取和全 product Doctor；不得在 replace 后通过会重复获取 shared lock 的 Doctor 造成嵌套锁。",
+    "replace、restore success log 或 replace 后步骤失败时，原先有 live DB 则从恢复前备份通过 SQLite Backup API 回滚，原先无 live DB 则恢复为 DB 不存在；不得假报 applied。",
+    "成功结果 apply_requested=true、applied=true；原先 live DB 存在时 pre_restore_backup_id 非空。结果、manifest和日志不包含绝对 DB/product 路径或产品内容。",
+    "任何成功或失败都清理本次 tmp/inventory/<operation_id> staging；source manifest/snapshot bytes与mtime不变且不生成source sidecar；product JSON bytes/hash/mtime不变。",
+    "测试覆盖：恢复旧快照并校验余额/流水、恢复前备份包含新状态、空目标显式初始化、shared lock冲突、prebackup失败、replace失败、success-log失败回滚、旧sidecar不重放、operation collision、result不变量。",
+    "现有 backup、Doctor、repository、service、reconcile 测试契约不得削弱，错误码继续复用现有 ERROR_CODES。",
+    "不得使用 shutil/copy复制SQLite数据库，不得使用 except Exception，不得执行 production API 或访问 workspace/state、workspace/secrets、env、token、生产日志、订单或媒体。",
+    "Pi 代理不得自行执行 uv、pytest、pip、rm或清理任何构建产物；仅编辑 allowlist 文件并由 runner 执行 verification_commands。",
+    "交付说明必须列出实际修改文件、关键回滚语义、未完成项与敏感路径未访问声明。"
+  ]
+}

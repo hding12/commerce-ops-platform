@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://developer.walmart.com/cl-marketplace/schemas/MP_MAINTENANCE/2026-05",
+  "title": "Walmart Chile MP_MAINTENANCE Item Spec",
+  "description": "Official Walmart Chile Marketplace item spec for updating existing items via MP_MAINTENANCE feed. Subset of MP_ITEM_INTL — SKU is the only required field.",
+  "type": "object",
+  "required": ["sku"],
+  "properties": {
+    "sku": {
+      "type": "string",
+      "description": "SKU of the item to update",
+      "maxLength": 50
+    },
+    "productName": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "shortDescription": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "longDescription": {
+      "type": "string",
+      "maxLength": 5000
+    },
+    "keyFeatures": {
+      "type": "array",
+      "items": {"type": "string", "maxLength": 2000},
+      "maxItems": 10
+    },
+    "price": {
+      "type": "object",
+      "properties": {
+        "amount": {"type": "number"},
+        "currency": {"type": "string", "default": "CLP"}
+      }
+    },
+    "shippingWeight": {
+      "type": "object",
+      "properties": {
+        "value": {"type": "number"},
+        "unit": {"type": "string", "enum": ["KG", "LB", "G"]}
+      }
+    }
+  }
+}

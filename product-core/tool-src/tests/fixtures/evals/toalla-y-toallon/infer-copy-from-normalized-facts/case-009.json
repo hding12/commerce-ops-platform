@@ -1,0 +1,20 @@
+{
+  "case_id": "toalla-copy-009",
+  "product_type": "toalla-y-toallon",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "main_material": "microfiber",
+      "likely_product_form": "towel_set",
+      "pattern": "solid",
+      "color": "white",
+      "brand": "Genérica"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "toalla"
+    ]
+  }
+}

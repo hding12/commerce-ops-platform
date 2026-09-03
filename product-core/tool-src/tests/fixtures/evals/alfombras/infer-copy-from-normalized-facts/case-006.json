@@ -1,0 +1,21 @@
+{
+  "case_id": "alfombras-copy-006",
+  "product_type": "alfombras",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "main_material": "pvc_sintetico",
+      "likely_product_form": "mat",
+      "pattern": "geometric",
+      "size_scheme_hint": "60x90cm",
+      "color": "blue"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "alfombra",
+      "pvc"
+    ]
+  }
+}

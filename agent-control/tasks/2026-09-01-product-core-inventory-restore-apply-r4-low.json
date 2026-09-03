@@ -1,0 +1,65 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-inventory-restore-apply-r4-low",
+  "project_dir": "product-core",
+  "thinking": "low",
+  "objective": "从正式 Task 7C1 基线实现完整 restore apply，不读取或复制失败 worktree。沿用经验证的架构：Doctor 后获取 exclusive lock；same-filesystem 预检；live 存在时先用 _backup_to_assuming_lock 发布并记录 prebackup，再 checkpoint/remove sidecar；os.replace 后独立 fsync；严格 cleanup、构造 result、最后 applied 日志；替换后失败回滚。已定位的关键根因必须避免：repository 用 SQLite Backup API 从 snapshot 生成 rollback staging 时，target sqlite3 connection 必须在调用 _validate_schema_version 之前设置 row_factory=sqlite3.Row，否则 validator 用字符串列名访问 tuple 会导致 rollback 失败并留下旧 snapshot。所有 rollback/cleanup 失败都保留 primary+rollback 诊断。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "tool-src/src/core/inventory/backup.py",
+    "tool-src/src/runtime/inventory_repository.py",
+    "tool-src/tests/test_inventory_backup.py"
+  ],
+  "forbidden_paths": [
+    "app-src/**",
+    "docs/**",
+    "design/**",
+    "tool-src/src/cli/**",
+    "tool-src/src/core/inventory/__init__.py",
+    "tool-src/tests/test_inventory_cli.py",
+    "tool-src/tests/test_infer_models.py",
+    "uv.lock",
+    "pyproject.toml",
+    "tool-src/pyproject.toml",
+    "**/*.egg-info/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tool-src/tests/test_inventory_backup.py"
+    ],
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tool-src/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "apply=False 现有行为、日志、JSON、错误码和测试保持兼容；apply 严格要求原生 bool。",
+    "apply=True 在 portable manifest/digest/TOCTOU、staging schema/逻辑读取和全 product Doctor 通过后才请求 exclusive operation lock；replace 后不再调用 shared-lock Doctor。",
+    "exclusive lock 内先 same-filesystem 预检；live 存在时先 SQLite Backup API prebackup，验证 manifest/size/sha 后 os.replace 发布、fsync backup_root、写 purpose=pre_restore；此后才 checkpoint/remove sidecar。",
+    "prebackup 捕获 restore 调用前包括 WAL 在内的最新余额/流水；成功 apply 将 live 恢复为旧 snapshot；prebackup 与失败回滚后的 live 均通过稳定 SQLite logical dump/行数证明等于恢复前状态。",
+    "live DB 安装和 rollback 安装使用 os.replace，replace 返回后 facade 立即标记 replaced，再单独 fsync inventory_dir；文件系统原语位于 repository，facade 只编排。",
+    "repository 从 snapshot 生成 rollback staging 的 target sqlite3.Connection 必须设置 sqlite3.Row row_factory 后再调用使用字符串列名的 schema validator；新增直接 repository rollback 回归测试或等价故障测试，防止 tuple row TypeError 复发。",
+    "replace 后 post-fsync、strict cleanup、result 构造或 applied 日志失败：live 原存在则从 prebackup 经 Backup API 回滚，原不存在则 DB/WAL/SHM 全部移除；primary 成功回滚后原 primary message 保留，含 fsync 的错误不得变成笼统回滚失败。",
+    "rollback 自身失败时 details 同时包含 primary 和 rollback 的稳定非敏感 code/message；rollback staging 的清理不得静默吞掉新 cleanup 失败，既有 primary/rollback 不得被覆盖。",
+    "成功顺序为 replace+fsync、严格清理 operation_dir/本次创建的空 tmp_root、构造 frozen result、最后追加 applied 日志；applied 日志成功后到 return 无可能失败 I/O。",
+    "日志追加保存原存在性和长度，write/flush/fsync 失败时 truncate 回原长度并持久化；失败路径无完整或部分假 applied，已成功的真实 pre_restore 事件允许保留。",
+    "InventoryRestoreResult 满足 apply_requested == applied；非 applied 不带 prebackup id；applied 且原 live 存在时有 prebackup id，空目标时为 null；to_dict/to_json 稳定。",
+    "source manifest 与 source snapshot 的 bytes/sha/mtime 分开保存比较，product JSON bytes/sha/mtime不变，source 不生成 sidecar；空目标 sentinel sidecar 在任何 repository 读取前断言被删除。",
+    "TOCTOU fixture 的备用库存 reconcile 后 adjust 使用 expected_revision=2；跨设备、shared lock、prebackup失败、checkpoint失败、replace后fsync失败、日志失败、result失败、cleanup失败、rollback双失败、collision、空目标和不变量均有真实测试。",
+    "不得新增 except Exception/BaseException；只捕获明确异常。不得用 shutil/copy 系列复制 SQLite DB，不得在 result/log/details 暴露绝对路径、产品内容或敏感信息。",
+    "两个验证命令必须无排除通过；仅修改三个 allowlist 文件，正式 workspace/state、secrets、env、token、生产数据和生产 API 均不得访问或改变。"
+  ]
+}

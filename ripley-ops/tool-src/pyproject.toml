@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ripley-ops"
+version = "0.1.0"
+description = "CLI-first Ripley Marketplace internal operations tool"
+requires-python = ">=3.11"
+
+[project.scripts]
+ripley-ops = "ripley_ops.__main__:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

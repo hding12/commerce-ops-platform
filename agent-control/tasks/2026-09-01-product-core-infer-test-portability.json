@@ -1,0 +1,50 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-01-product-core-infer-test-portability",
+  "project_dir": "product-core",
+  "objective": "修复 tool-src/tests/test_infer_models.py 中硬编码正式源码绝对路径的问题，使测试只从当前隔离 worktree 解析 shawl.json，并能在新版 Pi 无网络验证沙箱运行。只修改测试，不改变 infer 业务代码或断言语义。",
+  "mode": "write",
+  "allowed_write_paths": [
+    "tool-src/tests/test_infer_models.py"
+  ],
+  "forbidden_paths": [
+    "app-src/**",
+    "docs/**",
+    "design/**",
+    "tool-src/src/**",
+    "tool-src/tests/test_inventory_backup.py",
+    "uv.lock",
+    "pyproject.toml",
+    "tool-src/pyproject.toml",
+    "**/*.egg-info/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**"
+  ],
+  "verification_commands": [
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tool-src/tests/test_infer_models.py"
+    ],
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tool-src/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "删除 /Users/huangweiding/Documents/CodexProject/mercado-ops/product-core 及任何用户目录绝对路径依赖。",
+    "测试通过 __file__、pathlib.Path 或等价的当前 worktree 相对解析定位 tool-src/src/runtime/product_types/shawl.json。",
+    "保持原测试输入、skip_es_cl_title 行为和断言语义不变，不修改业务源码。",
+    "不得读取原工作区、workspace/state、workspace/secrets、env、token、credential、生产日志、订单或媒体，不得调用生产 API。",
+    "定向 test_infer_models.py 和 tool-src/tests 全量测试在独立无网络沙箱通过；交付报告列出修改、测试和敏感路径未访问声明。"
+  ]
+}

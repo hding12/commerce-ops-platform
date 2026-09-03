@@ -1,0 +1,16 @@
+{
+  "case_id": "leggings-text-002",
+  "product_type": "leggings",
+  "task_id": "infer-facts-from-text",
+  "input": {
+    "source_language": "zh-CN",
+    "user_description": "女士黑色打底裤，仿羊绒内里，均码，秋冬穿，单件出售。"
+  },
+  "expected": {
+    "sale_format": "unit",
+    "units_per_pack": 1,
+    "target_gender": "female",
+    "thermal_hint": true,
+    "size_scheme_hint": "one_size"
+  }
+}

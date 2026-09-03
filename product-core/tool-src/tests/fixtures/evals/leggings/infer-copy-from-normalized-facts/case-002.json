@@ -1,0 +1,26 @@
+{
+  "case_id": "leggings-copy-002",
+  "product_type": "leggings",
+  "task_id": "infer-copy-from-normalized-facts",
+  "input": {
+    "normalized_facts": {
+      "target_gender": "female",
+      "main_material": "spandex",
+      "likely_product_form": "leggings",
+      "pattern": "solid",
+      "shape": "full_length",
+      "thermal_hint": false,
+      "size_scheme_hint": "one_size",
+      "color": "black",
+      "brand": "Genérica",
+      "model": "Calza básica"
+    }
+  },
+  "expected_rules": {
+    "language": "es-CL",
+    "title_must_include": [
+      "calza",
+      "negra"
+    ]
+  }
+}

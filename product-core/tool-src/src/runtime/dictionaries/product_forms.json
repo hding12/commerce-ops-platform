@@ -1,0 +1,233 @@
+[
+  {
+    "code": "shawl",
+    "labels": {
+      "zh-CN": [
+        "披肩"
+      ],
+      "es-CL": [
+        "chal"
+      ],
+      "en": [
+        "shawl"
+      ]
+    },
+    "aliases": [
+      "shawl",
+      "chal",
+      "披肩"
+    ]
+  },
+  {
+    "code": "scarf",
+    "labels": {
+      "zh-CN": [
+        "围巾"
+      ],
+      "es-CL": [
+        "bufanda"
+      ],
+      "en": [
+        "scarf"
+      ]
+    },
+    "aliases": [
+      "scarf",
+      "bufanda",
+      "围巾"
+    ]
+  },
+  {
+    "code": "leggings",
+    "labels": {
+      "zh-CN": [
+        "打底裤"
+      ],
+      "es-CL": [
+        "calza"
+      ],
+      "en": [
+        "leggings"
+      ]
+    },
+    "aliases": [
+      "leggings",
+      "calza",
+      "calzas",
+      "打底裤"
+    ]
+  },
+  {
+    "code": "towel_set",
+    "labels": {
+      "zh-CN": [
+        "浴巾套装",
+        "毛巾套装",
+        "浴巾套巾"
+      ],
+      "es-CL": [
+        "juego de toallas",
+        "set de toallas",
+        "toalla de baño"
+      ],
+      "en": [
+        "towel set",
+        "bath towel set"
+      ]
+    },
+    "aliases": [
+      "towel_set",
+      "towel",
+      "towel-set",
+      "bath towel",
+      "bath_towel",
+      "bath_towel_and_face_towel_set",
+      "toalla",
+      "juego de toallas",
+      "set de toallas",
+      "浴巾",
+      "浴巾套装",
+      "浴巾套巾"
+    ]
+  },
+  {
+    "code": "mat",
+    "labels": {
+      "zh-CN": [
+        "地垫",
+        "门口垫",
+        "脚垫"
+      ],
+      "es-CL": [
+        "alfombra",
+        "limpie pie",
+        "limpie pies"
+      ],
+      "en": [
+        "doormat",
+        "mat"
+      ]
+    },
+    "aliases": [
+      "mat",
+      "doormat",
+      "door_mat",
+      "door-mat",
+      "alfombra",
+      "limpie pie",
+      "limpie pies",
+      "alfombra de entrada",
+      "alfombra de entrada/pasillera",
+      "地垫",
+      "门口垫",
+      "脚垫"
+    ]
+  },
+  {
+    "code": "poncho",
+    "labels": {
+      "zh-CN": [
+        "披风",
+        "斗篷"
+      ],
+      "es-CL": [
+        "poncho"
+      ],
+      "en": [
+        "poncho"
+      ]
+    },
+    "aliases": [
+      "poncho",
+      "披风",
+      "民族披风",
+      "斗篷",
+      "poncho nacional"
+    ]
+  },
+  {
+    "code": "girls_briefs",
+    "labels": {
+      "zh-CN": [
+        "女童三角内裤"
+      ],
+      "es-CL": [
+        "calzón niña",
+        "calzon niña"
+      ],
+      "en": [
+        "girls briefs"
+      ]
+    },
+    "aliases": [
+      "girls_briefs",
+      "girls briefs",
+      "calzon nina",
+      "calzón niña",
+      "braguita niña"
+    ]
+  },
+  {
+    "code": "pijamas",
+    "labels": {
+      "zh-CN": [
+        "睡衣",
+        "睡衣套装"
+      ],
+      "es-CL": [
+        "conjunto pijama",
+        "pijama"
+      ],
+      "en": [
+        "pajamas",
+        "pajama set"
+      ]
+    },
+    "aliases": [
+      "pajamas",
+      "pijamas",
+      "pijama",
+      "conjunto pijama",
+      "睡衣",
+      "睡衣套装"
+    ]
+  },
+  {
+    "code": "cortina_bano",
+    "labels": {
+      "zh-CN": [
+        "浴帘",
+        "浴帘布"
+      ],
+      "es-CL": [
+        "cortina de baño"
+      ],
+      "en": [
+        "shower curtain",
+        "bath curtain"
+      ]
+    },
+    "aliases": [
+      "cortina_bano",
+      "cortina de baño",
+      "shower curtain",
+      "bath curtain",
+      "浴帘"
+    ]
+  },
+  {
+    "code": "cubre_wc",
+    "labels": {
+      "zh-CN": [
+        "马桶垫"
+      ],
+      "es-CL": [
+        "Cubre WC"
+      ]
+    },
+    "aliases": [
+      "cubre wc",
+      "cubrewc"
+    ]
+  }
+]

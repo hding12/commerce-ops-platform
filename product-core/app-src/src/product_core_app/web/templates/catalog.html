@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Product Browser — Catalog{% endblock %}
+{% block content %}
+<div class="filters">
+  <form method="get" action="/">
+    <input type="text" name="q" placeholder="Search by product key or title..." value="{{ query or '' }}" autofocus>
+  </form>
+  {% if facets.product_types %}
+  <div style="margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap;">
+    {% for pt in facets.product_types %}
+    <a href="/?product_type={{ pt }}" class="badge">{{ pt }}</a>
+    {% endfor %}
+    {% if query or selected_type %}
+    <a href="/" style="font-size: 12px; color: #86868b;">clear</a>
+    {% endif %}
+  </div>
+  {% endif %}
+</div>
+
+{% if items %}
+<div class="grid">
+  {% for item in items %}
+  <a href="/products/{{ item.product_key }}" style="text-decoration: none; color: inherit;">
+    <div class="card product-card">
+      <div class="thumb">
+        {% if item.hero_asset_path %}
+        <img src="{{ media_url(item.hero_asset_path) }}" alt="" onerror="this.style.display='none';this.parentElement.textContent='no image'">
+        {% else %}
+        no image
+        {% endif %}
+      </div>
+      <div class="info">
+        <h3>{{ item.primary_title }}</h3>
+        <p>{{ item.product_key }}</p>
+        <p>{{ item.product_type }} · {{ item.style_count }} style(s) · {{ item.variant_count }} variant(s)</p>
+      </div>
+    </div>
+  </a>
+  {% endfor %}
+</div>
+{% else %}
+<p style="text-align: center; color: #86868b; padding: 40px;">No products found.</p>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,100 @@
+{# 商品资料：基础信息 + 只读商品素材库 Gallery。Gallery 仅浏览，不含
+   上传、替换、删除、排序、激活或归档控件。 #}
+<div class="product-data-panel">
+  <div class="info-panel card">
+    <h2>商品资料</h2>
+    <dl class="identity-facts-list">
+      <dt>商品标题</dt><dd>{{ model.identity.title|e }}</dd>
+      <dt>类型</dt><dd>{{ model.identity.product_type|e }}</dd>
+      <dt>状态</dt><dd>{{ model.identity.status|e }}</dd>
+      {% if model.summary.short_description %}
+      <dt>描述摘要</dt><dd>{{ model.summary.short_description|e }}</dd>
+      {% endif %}
+      <dt>款式数</dt><dd>{{ model.identity.style_count }}</dd>
+      <dt>变体数</dt><dd>{{ model.identity.canonical_variant_count }}</dd>
+      <dt>素材数</dt><dd>{{ model.identity.media_count }}</dd>
+    </dl>
+  </div>
+
+  <div class="gallery-panel" data-gallery>
+    <h2>商品素材库</h2>
+    <p class="gallery-help">素材仅用于后台识别与浏览；编辑操作请到对应管理分区。</p>
+    {% set gallery_options = namespace(styles=[], variants=[]) %}
+    {% for card in model.gallery %}
+      {% if card.style_label and card.style_label not in gallery_options.styles %}
+        {% set gallery_options.styles = gallery_options.styles + [card.style_label] %}
+      {% endif %}
+      {% if card.variant_label and card.variant_label not in gallery_options.variants %}
+        {% set gallery_options.variants = gallery_options.variants + [card.variant_label] %}
+      {% endif %}
+    {% endfor %}
+    <div class="gallery-filters" data-gallery-filters>
+      <label class="gallery-filter">用途
+        <select data-gallery-filter="role" aria-label="按用途筛选素材">
+          <option value="">全部素材</option>
+          <option value="hero">主图素材</option>
+          <option value="detail">详情素材</option>
+          <option value="size_chart">尺码图</option>
+          <option value="other">其他素材</option>
+          <option value="listing">Listing 素材</option>
+        </select>
+      </label>
+      <label class="gallery-filter">款式
+        <select data-gallery-filter="style" aria-label="按款式筛选素材">
+          <option value="">全部款式</option>
+          {% for style_label in gallery_options.styles %}
+          <option value="{{ style_label|e }}">{{ style_label|e }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="gallery-filter">变体
+        <select data-gallery-filter="variant" aria-label="按变体筛选素材">
+          <option value="">全部变体</option>
+          {% for variant_label in gallery_options.variants %}
+          <option value="{{ variant_label|e }}">{{ variant_label|e }}</option>
+          {% endfor %}
+        </select>
+      </label>
+    </div>
+    {% if model.gallery %}
+    <ul class="gallery-grid">
+      {% for card in model.gallery %}
+      <li class="gallery-card" data-gallery-card
+          data-gallery-role="{{ card.role|e }}"
+          data-gallery-style="{{ card.style_label|e }}"
+          data-gallery-variant="{{ card.variant_label|e }}">
+        <button type="button" class="gallery-open" data-gallery-open>查看大图</button>
+        <img class="gallery-thumbnail" src="{{ card.media_url|e }}" alt="{{ card.label|e }}" loading="lazy">
+        <div class="gallery-card-meta">
+          <span class="gallery-role">{{ card.role_label|e }}</span>
+          <span class="gallery-style">{{ card.style_label|e }}</span>
+          <span class="gallery-variant">{{ card.variant_label|e }}</span>
+          <span class="gallery-refs">主图版本引用：{{ card.hero_version_refs }}</span>
+          {% if card.is_management_cover %}
+          <span class="gallery-cover-badge">后台管理封面</span>
+          {% endif %}
+        </div>
+        <dialog class="gallery-dialog" data-gallery-dialog>
+          <img class="gallery-dialog-image" src="{{ card.media_url|e }}" alt="{{ card.label|e }}">
+          <dl class="gallery-dialog-meta">
+            <dt>用途</dt><dd>{{ card.role_label|e }}</dd>
+            <dt>款式</dt><dd>{{ card.style_label|e }}</dd>
+            <dt>变体</dt><dd>{{ card.variant_label|e }}</dd>
+            <dt>主图版本引用</dt><dd>{{ card.hero_version_refs }}</dd>
+            {% if card.is_management_cover %}
+            <dt>后台管理封面</dt><dd>仅后台识别</dd>
+            {% endif %}
+          </dl>
+          <form method="dialog">
+            <button type="submit" class="gallery-dialog-close">关闭</button>
+          </form>
+        </dialog>
+      </li>
+      {% endfor %}
+    </ul>
+    <p class="gallery-empty" data-gallery-empty hidden>没有符合筛选条件的素材。</p>
+    {% else %}
+    <p class="gallery-empty" data-gallery-empty>暂无可用素材。请先通过素材管理接入素材。</p>
+    {% endif %}
+  </div>
+</div>
