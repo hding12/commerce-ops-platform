@@ -440,4 +440,4 @@ Stage 7 Barrier 即 V2 最终验收：任何一项不通过，不执行 `enable-
 
 ## 12. 立即下一步
 
-Stage 0、S1-01、S1-01B、S1-02、S1-03 已通过 Codex 严格验收。下一步启动 Stage 1 首轮并行：S1-04A Mutation 合同与故障决策、S1-04B 全局写锁、S1-05A 审计与系统状态存储基础。三项分别使用独立 Git worktree 和互斥 allowlist；未通过 Codex 审查与合入前，不启动依赖它们的 S1-04C/S1-04D/S1-05B。
+Stage 0 与 Stage 1 已通过 Codex 严格验收，累计能力进度为 22%。Stage 1 已完成统一数据根、Files + SQLite、Mutation 正常提交与启动恢复、全局写锁、追加式审计、持久维护只读门禁、真实故障矩阵和双进程并发矩阵。下一步进入 Stage 2，先冻结 S2-01 领域模型与 Product Type Registry；Stage 2 的任务拆分、互斥写集和验收标准须在启动代理前另行细化，不得越过商品模型合同直接实现迁移或入口。
