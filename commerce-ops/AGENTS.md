@@ -1,0 +1,110 @@
+# Commerce Ops Platform V2 组合根协作说明（commerce-ops）
+
+> 文档角色：`commerce-ops/`（V2 组合根，模块化单体）的协作入口。权威架构与实施依据是根工作区 `plans/2026-09-02-commerce-ops-platform-v2-design.md`（V2 权威设计合同）与 `plans/2026-09-02-commerce-ops-platform-v2-implementation.md`（分阶段实施计划）。与本文冲突的表述以 V2 权威设计与实施计划为准；本文档不替代任务合同与 Codex 最终验收。
+
+## 0. 读取顺序
+
+- 任何代理先读根 `AGENTS.md`，再读本文件；本目录若有指定任务合同，以任务合同为准。
+- 涉及 V2 边界判断时，回读根目录 `plans/` 下两份 V2 文档（设计合同 §2.2/§5.2/§6、实施计划 §4 Stage 1）。
+- 跨项目字段合同变化必须同步更新根说明与受影响项目说明。
+
+## 1. 定位与全景
+
+- 本目录是 V2 **平台组合根（模块化单体）**：统一 Application Layer / Infrastructure / Web / CLI / Worker / Adapters（V2 2.1、实施计划 1.2）。直接导入各包（product-core / product-ingest / 渠道包），不经 shell 调旧 CLI。
+- Web / CLI / Worker 三个入口共用同一套 Application 校验、Mutation、Revision、审计、幂等逻辑，均不得直接操作 Repository、product.json 或平台 API（V2 2.2）。
+- 分层总览：Browser → Caddy（Basic Auth + 覆盖身份 Header）→ FastAPI（仅监听 127.0.0.1）→ Authorization → Application Layer → Product/Channel/AI Service → Domain / Adapter / Model Provider → Files + SQLite。
+- 本目录当前处于 **Stage 1（平台内核）起点**：S1-01 只冻结「纯 Application 合同层 + 统一数据根配置 + 合同测试」；SQLite、Files、journal、锁、审计、Web、CLI、Worker、渠道调用均为后续阶段（S1-02~S7）范围，**不在本目录当前源码中实现**。
+
+## 2. 目录形态与阶段状态
+
+```text
+commerce-ops/
+  pyproject.toml              # 组合根项目；requires-python >=3.12,<3.13；dev 依赖 pytest
+  src/commerce_ops/
+    __init__.py               # 包根（版本号）
+    config.py                 # S1-01：RuntimeMode/RuntimeConfig，仅解析两个数据根环境变量
+    application/
+      __init__.py
+      contracts/              # S1-01：纯合同层（只用 Python 标准库）
+        capabilities.py       # Capability/Role 与四角色→能力映射（V2 5.2）
+        context.py            # ExecutionContext / Source（V2 2.2）
+        errors.py             # 稳定机器错误码与安全公开错误模型
+        dto.py                # DTO 公开序列化与时间约定
+        revisions.py          # RevisionMetadata（V2 6.3）
+        mutations.py          # MutationStatus / MutationJournalRecord（V2 4.1/6.2）
+        repositories.py       # Repository Port（仅 typing.Protocol，无实现）
+        _tokens.py            # 内部字段清洗工具（非公共面）
+  tests/                      # S1-01 合同测试（只使用 tmp_path/monkeypatch）
+```
+
+后续阶段写入约定（以实施计划为准，写入前必须冻结/确认合同）：
+
+- S1-02：`src/commerce_ops/infrastructure/sqlite/`（实现本文 contracts 的 Repository Port）。
+- S1-03：`src/commerce_ops/infrastructure/files/`、`.../paths.py`（数据根真实路径/符号链接/原子写）。
+- S1-04：`src/commerce_ops/application/mutation/`、`.../infrastructure/journal/`、`.../locking/`。
+- S1-05：`.../infrastructure/audit/`、`.../application/system/`（MAINTENANCE_READ_ONLY 持久门禁）。
+- S7-01：`src/commerce_ops/cli/`（统一 `commerce-ops` 命令）。
+
+## 3. S1-01 已冻结合同清单（只读，修改须 Codex 审核）
+
+### 3.1 Capability 与角色（V2 5.2）
+
+- Capability 固定 7 个字符串值：`read`、`product.write`、`pricing.write`、`ai.invoke`、`channel.sync`、`channel.publish`、`admin`。
+- 角色固定 4 个（等级单调）：`viewer` → `editor` → `publisher` → `admin`。
+- 能力映射（`capabilities_for_role`，集合严格单调递增）：
+  - viewer = `{read, channel.sync}`（Viewer 可浏览并可只读同步/查看渠道状态，**不可发布**）。
+  - editor = viewer ∪ `{product.write, pricing.write, ai.invoke}`。
+  - publisher = editor ∪ `{channel.publish}`。
+  - admin = publisher ∪ `{admin}`（全部 7 项）。
+- 注：`channel.sync` 归属 Viewer 的取舍记录于 `capabilities.py` 模块 docstring（备选：仅 Editor+），Codex 验收时可复核；任何变更不得破坏「Viewer 不可 channel.publish」。
+
+### 3.2 ExecutionContext（V2 2.2）
+
+- 不可变 DTO；字段：`actor`、`source`、`capabilities`、`request_id`、`idempotency_key`、`triggered_by`。
+- `source` ∈ `{web, cli, worker}`；`actor` 非空；拒绝控制字符/非法来源；worker 的 `actor` 必须以 `system:` 开头且必须携带 `triggered_by`。
+- 未显式提供 capabilities 时 fail-closed 取 viewer 集合。
+
+### 3.3 错误模型
+
+- `ErrorCode` 为稳定字符串枚举：`internal_error`、`invalid_argument`、`unauthorized`、`forbidden`、`not_found`、`conflict`、`invalid_state`、`validation_failed`、`idempotency_conflict`、`configuration_error`。
+- 异常公开输出（`to_public()`/`str()`/`repr()`）只含开发者提供的安全 message + 中文无关的结构化 `details`（JSON 安全标量，构造时深拷贝）；**永不自动携带 repr、路径或秘密值**；`__cause__` 不进入公开输出。
+
+### 3.4 Revision / Mutation Journal 元数据
+
+- `RevisionMetadata` 必填字段（V2 6.3）：`revision_id`、`product_key`、`revision_number`、`parent_revision_id`、`product_sha256`、`media_manifest_sha256`、`mutation_id`、`changed_by`、`change_reason`、`created_at`；外加回滚链 `restored_from_revision_id`。sha256 统一小写 64 位十六进制。
+- `MutationStatus` 只含：`pending`、`completed`、`needs_review`。
+- `MutationJournalRecord` 不可变：`mutation_id`、`operation`、`status`、`idempotency_key`、`payload_ref`、`created_at`、`updated_at`、`completed_at`、`needs_review_reason`；状态迁移返回新实例。
+
+### 3.5 Repository Port
+
+- `MutationJournalRepository`、`RevisionMetadataRepository` 仅 `typing.Protocol` + DTO 签名（见 `repositories.py` docstring 的排序/冲突/错误约定），**无 SQLite/文件 IO/shell/渠道实现**。实现分别由 S1-02（SQLite）与 S1-04（Mutation 执行器）落地。
+
+### 3.6 数据根配置（V2 4.2 / 16.2）
+
+- `RuntimeConfig.from_env()` 只解析 `COMMERCE_OPS_DATA_ROOT` 与 `COMMERCE_OPS_SECRETS_ROOT`；缺失、空值、非绝对路径、两值相同、相互嵌套、含控制字符一律 fail-closed（`configuration_error`）。
+- 只做词法解析：**不创建目录、不读取目录内容、不触碰符号链接**；公开错误不含路径值。
+- 模式默认 `RuntimeMode.MAINTENANCE_READ_ONLY`（新系统首启只读；`write_enabled` 仅可由 S1-05 的 Admin 持久门禁显式进入，**不由任何环境变量解析**）。
+
+## 4. 数据根、运行态与敏感边界
+
+- 所有开发与自动测试显式设置临时 `COMMERCE_OPS_DATA_ROOT` 与 `COMMERCE_OPS_SECRETS_ROOT`；测试只用 `tmp_path`/`monkeypatch`。
+- 禁止读取/复制/修改/输出：任意 `workspace/secrets/`、token/credential/`.env`/认证缓存/符号链接目标、订单/买家信息、生产日志、正式 `workspace/state/` 业务数据、原始商品媒体（除非任务明确指定）。
+- 文档与交付物不得出现真实店铺、凭据、密钥或生产值。
+- 不执行生产 API 写入；正式写入以 `MAINTENANCE_READ_ONLY` 起始，仅 Admin 显式 `commerce-ops system enable-writes`（S1-05/S7）后开放。
+
+## 5. 写操作 / 确定性边界（V2）
+
+- 合同层只用 Python 标准库；不提前实现 SQLite、文件写入、journal 执行器、锁、Web、CLI、Worker、渠道调用或生产写。
+- 确定性代码优先；AI 只产出 Proposal 与 Derived Data；AI 永不直接修改成本/售价/库存、删除商品、执行平台 Publish/Resubmit/Update（V2 18.2）。
+- Repository/DTO 只描述合同，不把 Domain Model 直接序列化给入口（V2 5.4）。
+
+## 6. 测试入口与验收
+
+- 包测试：`uv run --project commerce-ops pytest -q`（在含完整源码与依赖的 checkout 中执行）。
+- S1-01 验证：`pytest` 全绿 + `python -m compileall` 编译检查；Codex 另行执行全量回归与越界检查。
+- 真实浏览器/CLI/API 能力在相应阶段（S3/S7 等）验收，不在 S1-01 承诺。
+
+## 7. 交付与验收提示
+
+- 交付需含：实际修改文件与补丁、执行命令与退出码、定向/全量测试结果、越界写入检查、已知风险与未完成项、敏感路径未读取/未修改声明。
+- 本文件不构成最终验收；严格验收由根工作区 Codex 主代理执行。

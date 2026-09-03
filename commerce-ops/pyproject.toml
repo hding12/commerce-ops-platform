@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "commerce-ops"
+version = "0.1.0"
+description = "Commerce Ops Platform V2 组合根（模块化单体）：Application/Infrastructure/Web/CLI/Worker 的统一源码包"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3",
+]
+
+[project.scripts]
+# V2 统一 CLI 面在后续阶段落地（见 plans/2026-09-02-commerce-ops-platform-v2-implementation.md S7-01）；
+# S1-01 只冻结合同层与配置，不暴露可执行命令。
+# commerce-ops = "commerce_ops.cli.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
