@@ -198,20 +198,26 @@ def test_transaction_rejects_nesting_and_leaves_no_open_transaction(db_path) -> 
 def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
     db = SQLiteDatabase(db_path)
     assert db.schema_version() == 0
-    assert db.migrate() == (1, 2)
-    assert db.schema_version() == 2
-    # S1-02 三张表 + S1-05A 两张表；audit 追加式 trigger 不属于 table
+    assert db.migrate() == (1, 2, 3)
+    assert db.schema_version() == 3
+    # S1-02 三张表 + S1-05A 两张表 + S1-04C2B 一张表；trigger 不属于 table
     assert _tables(db_path) == {
         "schema_migrations",
         "mutation_journal",
         "product_revisions",
         "audit_events",
         "system_state",
+        "mutation_intents",
     }
-    assert _triggers(db_path) == {"audit_events_no_update", "audit_events_no_delete"}
+    assert _triggers(db_path) == {
+        "audit_events_no_update",
+        "audit_events_no_delete",
+        "mutation_intents_no_update",
+        "mutation_intents_no_delete",
+    }
     assert db.migrate() == ()  # 幂等：重复执行不重复写
     ledger = _ledger(db_path)
-    assert len(ledger) == 2
+    assert len(ledger) == 3
     version, name, checksum = ledger[0]
     assert version == 1
     assert name == "create-mutation-journal-and-product-revisions"
@@ -225,6 +231,12 @@ def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
     assert registered[1].version == 2
     assert checksum == registered[1].checksum
     assert name == registered[1].name
+    version, name, checksum = ledger[2]
+    assert version == 3
+    assert name == "create-mutation-intents"
+    assert registered[2].version == 3
+    assert checksum == registered[2].checksum
+    assert name == registered[2].name
 
     conn = _raw(db_path)
     try:
@@ -255,7 +267,7 @@ def test_migrate_fails_closed_on_unknown_higher_version(db_path) -> None:
     assert str(db_path) not in str(error)
     assert str(db_path) not in repr(error)
     # fail-closed：台账保持原状，没有部分写入
-    assert [row[0] for row in _ledger(db_path)] == [1, 2, 99]
+    assert [row[0] for row in _ledger(db_path)] == [1, 2, 3, 99]
 
 
 def test_migrate_fails_closed_on_checksum_drift(db_path) -> None:
@@ -282,21 +294,12 @@ def test_migrate_fails_closed_on_name_drift(db_path) -> None:
     assert exc_info.value.details["reason"] == "checksum_drift"
 
 
-def test_migrate_fails_closed_on_ledger_gap(db_path, monkeypatch) -> None:
+def test_migrate_fails_closed_on_ledger_gap(db_path) -> None:
     db = SQLiteDatabase(db_path)
     db.migrate()
-    real = get_migrations()
-    fake = lambda version: SchemaMigration(  # noqa: E731
-        version=version, name=f"fake-v{version}", statements=("SELECT 1",)
-    )
-    patched = (real[0], real[1], fake(3), fake(4))
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", patched)
-    fourth = patched[3]
+    # 制造台账空洞（删除 version 2 登记行，表结构保留）：运行器必须拒绝而非重放
     conn = _raw(db_path)
-    conn.execute(
-        "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
-        (4, fourth.name, fourth.checksum, _FIXED_TS),
-    )
+    conn.execute("DELETE FROM schema_migrations WHERE version = 2")
     conn.close()
     with pytest.raises(ConfigurationError) as exc_info:
         db.migrate()
@@ -345,7 +348,7 @@ def test_migrate_rolls_back_failed_version(db_path, monkeypatch) -> None:
     assert _ledger(db_path) == []
     monkeypatch.undo()
     # 恢复真实注册表后可正常迁移（不残留半版状态）
-    assert db.migrate() == (1, 2)
+    assert db.migrate() == (1, 2, 3)
     assert "partial_mig_test" not in _tables(db_path)
 
 
@@ -379,18 +382,18 @@ def test_concurrent_migrate_is_idempotent_and_both_succeed(db_path) -> None:
         thread.join(timeout=30)
 
     assert errors == []
-    assert sorted(results) == [(), (1, 2)]
-    # 台账只有两行，schema 就绪；再次 migrate 仍幂等
-    assert len(_ledger(db_path)) == 2
-    assert database_a.schema_version() == 2
+    assert sorted(results) == [(), (1, 2, 3)]
+    # 台账只有三行，schema 就绪；再次 migrate 仍幂等
+    assert len(_ledger(db_path)) == 3
+    assert database_a.schema_version() == 3
     assert SQLiteDatabase(db_path).migrate() == ()
 
 
 # ------------------------------------------------------------ migration 2（S1-05A）
 
 
-def test_v1_ledger_upgrades_to_v2_without_reapplying_v1(db_path, monkeypatch) -> None:
-    """旧软件（只认识 version 1）迁移到 version 1 后，升级版软件只追加 version 2。"""
+def test_v1_ledger_upgrades_to_current_version_without_reapplying_v1(db_path, monkeypatch) -> None:
+    """旧软件（只认识 version 1）迁移到 version 1 后，升级版软件只追加缺失版本。"""
     real = get_migrations()
     v1 = real[0]
     monkeypatch.setattr(migrations_module, "MIGRATIONS", (v1,))
@@ -398,22 +401,25 @@ def test_v1_ledger_upgrades_to_v2_without_reapplying_v1(db_path, monkeypatch) ->
     assert db.migrate() == (1,)
     assert db.schema_version() == 1
     monkeypatch.undo()
-    # 升级到当前软件：只应用 version 2，不重放 version 1
-    assert db.migrate() == (2,)
-    assert db.schema_version() == 2
+    # 升级到当前软件：只应用缺失的 version 2/3，不重放 version 1
+    assert db.migrate() == (2, 3)
+    assert db.schema_version() == 3
     ledger = _ledger(db_path)
-    assert [row[0] for row in ledger] == [1, 2]
-    # version 1 的名称与 checksum 未变（已发布 migration 不被改写）
+    assert [row[0] for row in ledger] == [1, 2, 3]
+    # version 1/2 的名称与 checksum 未变（已发布 migration 不被改写）
     assert ledger[0][1] == real[0].name
     assert ledger[0][2] == real[0].checksum
     assert ledger[1][1] == "create-audit-and-system-state"
     assert ledger[1][2] == real[1].checksum
+    assert ledger[2][1] == "create-mutation-intents"
+    assert ledger[2][2] == real[2].checksum
     assert _tables(db_path) == {
         "schema_migrations",
         "mutation_journal",
         "product_revisions",
         "audit_events",
         "system_state",
+        "mutation_intents",
     }
 
 
@@ -429,7 +435,7 @@ def test_migrate_fails_closed_on_v2_checksum_drift(db_path) -> None:
         db.migrate()
     assert exc_info.value.details == {"reason": "checksum_drift", "version": 2}
     # 台账未被部分改写
-    assert len(_ledger(db_path)) == 2
+    assert len(_ledger(db_path)) == 3
 
 
 def test_migrate_rolls_back_failed_v2_as_whole_batch(db_path, monkeypatch) -> None:
@@ -458,11 +464,403 @@ def test_migrate_rolls_back_failed_v2_as_whole_batch(db_path, monkeypatch) -> No
     assert "system_state" not in _tables(db_path)
     assert _ledger(db_path) == []
     monkeypatch.undo()
-    # 恢复真实注册表后可完整迁移到 2
-    assert db.migrate() == (1, 2)
+    # 恢复真实注册表后可完整迁移到 3
+    assert db.migrate() == (1, 2, 3)
     assert "partial_v2_table" not in _tables(db_path)
+    assert {"audit_events", "system_state", "mutation_intents"} <= _tables(db_path)
+    assert [row[0] for row in _ledger(db_path)] == [1, 2, 3]
+
+
+# ------------------------------------------------------------ migration 3（S1-04C2B）
+
+
+_INTENT_COLUMNS = (
+    "mutation_id",
+    "operation",
+    "actor",
+    "source",
+    "capabilities_json",
+    "request_id",
+    "idempotency_key",
+    "triggered_by",
+    "product_key",
+    "revision_id",
+    "revision_number",
+    "parent_revision_id",
+    "product_sha256",
+    "media_manifest_sha256",
+    "change_reason",
+    "restored_from_revision_id",
+)
+
+
+_ILLEGAL_INTENT_ROWS: list[tuple[str, dict[str, object]]] = [
+    ("empty_mutation_id", {"mutation_id": ""}),
+    ("empty_operation", {"operation": ""}),
+    ("empty_actor", {"actor": ""}),
+    ("invalid_source", {"source": "root"}),
+    ("empty_capabilities_json", {"capabilities_json": ""}),
+    ("null_capabilities_json", {"capabilities_json": None}),
+    ("empty_request_id", {"request_id": ""}),
+    ("empty_idempotency_key", {"idempotency_key": ""}),
+    ("empty_triggered_by", {"triggered_by": ""}),
+    ("empty_product_key", {"product_key": ""}),
+    ("empty_revision_id", {"revision_id": ""}),
+    ("empty_change_reason", {"change_reason": ""}),
+    ("empty_parent_revision_id", {"parent_revision_id": ""}),
+    ("empty_restored_from_revision_id", {"restored_from_revision_id": ""}),
+    ("zero_revision_number", {"revision_number": 0}),
+    ("negative_revision_number", {"revision_number": -3}),
+    ("text_real_revision_number", {"revision_number": "2.5"}),
+    ("real_revision_number", {"revision_number": 1.5}),
+    ("short_product_sha256", {"product_sha256": "a" * 63}),
+    ("long_product_sha256", {"product_sha256": "a" * 65}),
+    ("uppercase_product_sha256", {"product_sha256": "A" + "a" * 63}),
+    ("nonhex_product_sha256", {"product_sha256": "z" + "a" * 63}),
+    ("short_media_sha256", {"media_manifest_sha256": "b" * 63}),
+    ("uppercase_media_sha256", {"media_manifest_sha256": "B" + "b" * 63}),
+    ("nonhex_media_sha256", {"media_manifest_sha256": "g" + "b" * 63}),
+    ("worker_without_triggered_by", {"source": "worker", "triggered_by": None}),
+    ("self_parent_revision", {"parent_revision_id": "rev-2"}),
+    ("self_restored_from_revision", {"restored_from_revision_id": "rev-2"}),
+]
+
+
+def _valid_intent_row(**overrides: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "mutation_id": "mut-1",
+        "operation": "product.apply",
+        "actor": "alice@example.com",
+        "source": "web",
+        "capabilities_json": '["read","product.write"]',
+        "request_id": "req-intent-1",
+        "idempotency_key": "idem-intent-1",
+        "triggered_by": None,
+        "product_key": "cal-0001",
+        "revision_id": "rev-2",
+        "revision_number": 2,
+        "parent_revision_id": "rev-1",
+        "product_sha256": _HEX64,
+        "media_manifest_sha256": "b" * 64,
+        "change_reason": "import corrected style",
+        "restored_from_revision_id": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def _insert_intent(conn: sqlite3.Connection, row: dict[str, object]) -> None:
+    columns = ", ".join(row)
+    placeholders = ", ".join("?" for _ in row)
+    conn.execute(
+        f"INSERT INTO mutation_intents ({columns}) VALUES ({placeholders})",
+        tuple(row.values()),
+    )
+
+
+def _seed_journal_pending(
+    conn: sqlite3.Connection, mutation_id: str, idempotency_key: object
+) -> None:
+    conn.execute(
+        "INSERT INTO mutation_journal (mutation_id, operation, status, idempotency_key,"
+        " payload_ref, created_at, updated_at, completed_at, needs_review_reason)"
+        " VALUES (?, 'product.apply', 'pending', ?, NULL, ?, ?, NULL, NULL)",
+        (mutation_id, idempotency_key, _FIXED_TS, _FIXED_TS),
+    )
+
+
+def _intent_count(path: str) -> int:
+    conn = _raw(path)
+    try:
+        row = conn.execute("SELECT count(*) FROM mutation_intents").fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    return int(row[0])
+
+
+def test_migration_3_registry_is_contiguous_and_frozen() -> None:
+    registered = get_migrations()
+    assert [migration.version for migration in registered] == [1, 2, 3]
+    assert len({migration.name for migration in registered}) == 3
+    # checksum 只由语句决定：同语句重建得到的 checksum 与注册表一致（稳定性契约）
+    rebuilt = tuple(
+        SchemaMigration(version=m.version, name=m.name, statements=m.statements)
+        for m in registered
+    )
+    assert [r.checksum for r in rebuilt] == [m.checksum for m in registered]
+
+
+def test_migration_3_intent_columns_pk_and_fk(db_path) -> None:
+    SQLiteDatabase(db_path).migrate()
+    conn = _raw(db_path)
+    try:
+        info = {
+            str(row[1]): {"type": str(row[2]), "notnull": bool(row[3]), "pk": int(row[5])}
+            for row in conn.execute("PRAGMA table_info(mutation_intents)")
+        }
+        fks = conn.execute("PRAGMA foreign_key_list(mutation_intents)").fetchall()
+    finally:
+        conn.close()
+    assert list(info) == list(_INTENT_COLUMNS)
+    assert info["mutation_id"]["pk"] == 1
+    assert sum(column["pk"] for column in info.values()) == 1  # 单一主键
+    assert info["mutation_id"]["type"] == "TEXT"
+    assert info["revision_number"]["type"] == "INTEGER"
+    for name in (
+        "mutation_id",
+        "operation",
+        "actor",
+        "source",
+        "capabilities_json",
+        "product_key",
+        "revision_id",
+        "revision_number",
+        "product_sha256",
+        "media_manifest_sha256",
+    ):
+        assert info[name]["notnull"] is True, name
+    for name in (
+        "request_id",
+        "idempotency_key",
+        "triggered_by",
+        "parent_revision_id",
+        "change_reason",
+        "restored_from_revision_id",
+    ):
+        assert info[name]["notnull"] is False, name
+    # 仅一个外键：mutation_id -> mutation_journal；不提供级联删除/清理
+    assert len(fks) == 1
+    fk = fks[0]
+    assert str(fk[2]) == "mutation_journal"
+    assert str(fk[3]) == "mutation_id"
+    assert str(fk[4]) == "mutation_id"
+    assert str(fk[5]).upper() == "NO ACTION"
+    assert str(fk[6]).upper() == "NO ACTION"
+
+
+def test_v2_ledger_upgrades_to_v3_without_reapplying_earlier(db_path, monkeypatch) -> None:
+    """旧软件（只认识 version 1/2）迁移到 version 2 后，升级版软件只追加 version 3。"""
+    real = get_migrations()
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", (real[0], real[1]))
+    db = SQLiteDatabase(db_path)
+    assert db.migrate() == (1, 2)
+    assert db.schema_version() == 2
+    monkeypatch.undo()
+    assert db.migrate() == (3,)
+    assert db.schema_version() == 3
+    ledger = _ledger(db_path)
+    assert [row[0] for row in ledger] == [1, 2, 3]
+    # 已发布版本 1/2 的名称与 checksum 未被改写；version 3 与注册表一致
+    assert ledger[0][1:] == (real[0].name, real[0].checksum)
+    assert ledger[1][1:] == (real[1].name, real[1].checksum)
+    assert ledger[2][1:] == (real[2].name, real[2].checksum)
+    assert "mutation_intents" in _tables(db_path)
+
+
+def test_mutation_intents_accepts_valid_rows_referencing_journal(db_path) -> None:
+    SQLiteDatabase(db_path).migrate()
+    web = _valid_intent_row(mutation_id="mut-web")
+    worker = _valid_intent_row(
+        mutation_id="mut-worker",
+        actor="system:nightly-import",
+        source="worker",
+        product_key="cal-0002",
+        revision_id="rev-1",
+        revision_number=1,
+        parent_revision_id=None,
+        idempotency_key="idem-worker-1",
+        triggered_by="alice@example.com",
+        restored_from_revision_id=None,
+    )
+    conn = _raw(db_path, foreign_keys=True)
+    try:
+        for mutation_id, row in (("mut-web", web), ("mut-worker", worker)):
+            _seed_journal_pending(conn, mutation_id, row["idempotency_key"])
+            _insert_intent(conn, row)
+    finally:
+        conn.close()
+    # 全部字段原样读回（外键关联 + 列往返）
+    conn = _raw(db_path)
+    try:
+        for mutation_id, row in (("mut-web", web), ("mut-worker", worker)):
+            stored = conn.execute(
+                f"SELECT {', '.join(_INTENT_COLUMNS)} FROM mutation_intents"
+                " WHERE mutation_id = ?",
+                (mutation_id,),
+            ).fetchone()
+            assert tuple(stored) == tuple(row.values())
+    finally:
+        conn.close()
+    assert _intent_count(db_path) == 2
+
+
+def test_mutation_intents_rejects_orphan_without_journal_row(db_path) -> None:
+    SQLiteDatabase(db_path).migrate()
+    row = _valid_intent_row(mutation_id="mut-orphan")
+    conn = _raw(db_path, foreign_keys=True)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_intent(conn, row)
+    finally:
+        conn.close()
+    assert _intent_count(db_path) == 0
+
+
+@pytest.mark.parametrize(("case_id", "overrides"), _ILLEGAL_INTENT_ROWS)
+def test_mutation_intents_rejects_illegal_rows(
+    db_path, case_id: str, overrides: dict[str, object]
+) -> None:
+    del case_id  # 仅用于参数化可读 id
+    SQLiteDatabase(db_path).migrate()
+    row = _valid_intent_row(**overrides)
+    conn = _raw(db_path)  # 关闭外键：隔离验证表级约束
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_intent(conn, row)
+    finally:
+        conn.close()
+    assert _intent_count(db_path) == 0
+
+
+def test_mutation_intents_rejects_duplicate_mutation_id(db_path) -> None:
+    SQLiteDatabase(db_path).migrate()
+    row = _valid_intent_row(mutation_id="mut-dup")
+    conn = _raw(db_path)
+    try:
+        _insert_intent(conn, row)
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_intent(conn, row)
+    finally:
+        conn.close()
+    assert _intent_count(db_path) == 1
+
+
+def test_mutation_intents_rejects_update_and_delete_via_triggers(db_path) -> None:
+    SQLiteDatabase(db_path).migrate()
+    row = _valid_intent_row(mutation_id="mut-immutable")
+    conn = _raw(db_path, foreign_keys=True)
+    try:
+        _seed_journal_pending(conn, "mut-immutable", row["idempotency_key"])
+        _insert_intent(conn, row)
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE mutation_intents SET change_reason = 'tampered'"
+                " WHERE mutation_id = 'mut-immutable'"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "DELETE FROM mutation_intents WHERE mutation_id = 'mut-immutable'"
+            )
+    finally:
+        conn.close()
+    # immutable：UPDATE/DELETE 均被拒，行原样保留
+    conn = _raw(db_path)
+    try:
+        stored = conn.execute(
+            "SELECT change_reason FROM mutation_intents"
+            " WHERE mutation_id = 'mut-immutable'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert tuple(stored) == ("import corrected style",)
+    assert _intent_count(db_path) == 1
+
+
+def test_mutation_intents_journal_reference_is_not_cascade_deleted(db_path) -> None:
+    SQLiteDatabase(db_path).migrate()
+    row = _valid_intent_row(mutation_id="mut-fk")
+    conn = _raw(db_path, foreign_keys=True)
+    try:
+        _seed_journal_pending(conn, "mut-fk", row["idempotency_key"])
+        _insert_intent(conn, row)
+        # 无级联清理：删除被引用的 journal 行必须被外键拒绝
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM mutation_journal WHERE mutation_id = 'mut-fk'")
+    finally:
+        conn.close()
+    assert _intent_count(db_path) == 1
+    conn = _raw(db_path)
+    try:
+        journal_rows = conn.execute(
+            "SELECT count(*) FROM mutation_journal WHERE mutation_id = 'mut-fk'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert journal_rows is not None
+    assert int(journal_rows[0]) == 1
+
+
+def test_migrate_fails_closed_on_v3_checksum_drift(db_path) -> None:
+    db = SQLiteDatabase(db_path)
+    db.migrate()
+    conn = _raw(db_path)
+    conn.execute(
+        "UPDATE schema_migrations SET checksum = ? WHERE version = 3", ("d" * 64,)
+    )
+    conn.close()
+    with pytest.raises(ConfigurationError) as exc_info:
+        db.migrate()
+    assert exc_info.value.details == {"reason": "checksum_drift", "version": 3}
+    # 台账未被部分改写
+    assert len(_ledger(db_path)) == 3
+
+
+def test_migrate_rolls_back_failed_v3_as_whole_batch(db_path, monkeypatch) -> None:
+    """version 3 失败时整批回滚：此前版本的 DDL 与台账登记都不残留。"""
+    real = get_migrations()
+    broken_v3 = SchemaMigration(
+        version=3,
+        name="create-mutation-intents",
+        statements=(
+            "CREATE TABLE partial_v3_table (v INTEGER)",
+            "THIS IS NOT VALID SQL;",
+        ),
+    )
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", (real[0], real[1], broken_v3))
+    db = SQLiteDatabase(db_path)
+    with pytest.raises(ConfigurationError):
+        db.migrate()
+    assert "partial_v3_table" not in _tables(db_path)
+    assert "mutation_intents" not in _tables(db_path)
+    assert "audit_events" not in _tables(db_path)
+    assert _ledger(db_path) == []
+    monkeypatch.undo()
+    # 恢复真实注册表后可完整迁移到 3（不残留半版状态）
+    assert db.migrate() == (1, 2, 3)
+    assert "partial_v3_table" not in _tables(db_path)
+    assert "mutation_intents" in _tables(db_path)
+    assert [row[0] for row in _ledger(db_path)] == [1, 2, 3]
+
+
+def test_upgrade_to_v3_failure_keeps_v2_state_intact(db_path, monkeypatch) -> None:
+    """已有 version 2 的库在 version 3 失败时整批回滚，台账与表结构回到升级前。"""
+    real = get_migrations()
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", (real[0], real[1]))
+    db = SQLiteDatabase(db_path)
+    assert db.migrate() == (1, 2)
+    ledger_v2 = _ledger(db_path)
+    broken_v3 = SchemaMigration(
+        version=3,
+        name="create-mutation-intents",
+        statements=(
+            "CREATE TABLE partial_v3_table (v INTEGER)",
+            "THIS IS NOT VALID SQL;",
+        ),
+    )
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", (real[0], real[1], broken_v3))
+    with pytest.raises(ConfigurationError):
+        db.migrate()
+    monkeypatch.undo()
+    # 台账与既有 v2 表原样保留；v3 DDL 无半版残留
+    assert _ledger(db_path) == ledger_v2
+    assert [row[0] for row in ledger_v2] == [1, 2]
+    assert "partial_v3_table" not in _tables(db_path)
+    assert "mutation_intents" not in _tables(db_path)
     assert {"audit_events", "system_state"} <= _tables(db_path)
-    assert [row[0] for row in _ledger(db_path)] == [1, 2]
+    # 恢复真实注册表后只追加 version 3
+    assert db.migrate() == (3,)
+    assert "mutation_intents" in _tables(db_path)
 
 
 # ------------------------------------------------------------ 完整性检查（只读）
@@ -526,8 +924,8 @@ def test_schema_version_does_not_create_missing_database(db_path) -> None:
     # 已迁移库仍返回正确版本（经只读连接查询）
     db.migrate()
     assert target.exists()
-    assert db.schema_version() == 2
-    assert SQLiteDatabase(db_path).schema_version() == 2
+    assert db.schema_version() == 3
+    assert SQLiteDatabase(db_path).schema_version() == 3
 
 
 def test_schema_version_reads_existing_unmigrated_database(db_path) -> None:

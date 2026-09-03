@@ -18,7 +18,10 @@
 版本 1（``create-mutation-journal-and-product-revisions``）创建
 ``mutation_journal`` 与 ``product_revisions`` 两张领域表。版本 2
 （``create-audit-and-system-state``，S1-05A）在末尾连续追加 ``audit_events``
-（含拒绝 UPDATE/DELETE 的 append-only trigger）与单行 ``system_state``。
+（含拒绝 UPDATE/DELETE 的 append-only trigger）与单行 ``system_state``。版本 3
+（``create-mutation-intents``，S1-04C2B）在末尾连续追加 immutable
+``mutation_intents``（含拒绝 UPDATE/DELETE 的 trigger），持久化恢复所需的
+MutationIntent 标量与 ExecutionContext（capabilities 为确定性 JSON 文本）。
 
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
@@ -199,6 +202,81 @@ CREATE TABLE system_state (
 """
 
 
+# ---------------------------------------------------------------- 版本 3 DDL（S1-04C2B）
+
+_MUTATION_INTENTS_DDL = """
+CREATE TABLE mutation_intents (
+    -- immutable MutationIntent 标量 + ExecutionContext（恢复依据，只允许 INSERT）。
+    -- 不提供清理或级联删除：intent 一经写入不可改写、不可移除。
+    mutation_id              TEXT PRIMARY KEY NOT NULL
+                             REFERENCES mutation_journal (mutation_id)
+                             CHECK (mutation_id <> ''),
+    operation                TEXT NOT NULL
+                             CHECK (operation <> ''),
+    actor                    TEXT NOT NULL
+                             CHECK (actor <> ''),
+    source                   TEXT NOT NULL
+                             CHECK (source IN ('web', 'cli', 'worker')),
+    -- capabilities 为确定性 JSON 文本；完整语义（集合内容/确定性序列化）由
+    -- DTO/UoW 校验，数据库层只保证非空。
+    capabilities_json        TEXT NOT NULL
+                             CHECK (capabilities_json <> ''),
+    request_id               TEXT
+                             CHECK (request_id IS NULL OR request_id <> ''),
+    idempotency_key          TEXT
+                             CHECK (idempotency_key IS NULL OR idempotency_key <> ''),
+    -- worker 意图必须记录触发者（与 ExecutionContext 合同一致）。
+    triggered_by             TEXT
+                             CHECK (triggered_by IS NULL OR triggered_by <> ''),
+    product_key              TEXT NOT NULL
+                             CHECK (product_key <> ''),
+    revision_id              TEXT NOT NULL
+                             CHECK (revision_id <> ''),
+    revision_number          INTEGER NOT NULL
+                             CHECK (typeof(revision_number) = 'integer')
+                             CHECK (revision_number >= 1),
+    -- 同商品修订链（父修订/回滚源）：intent 先于权威 Revision 持久化，不能外键
+    -- 引用 product_revisions；数据库层拒绝空 token 与自引用，链的跨行一致性由
+    -- DTO/UoW 在写入前校验。
+    parent_revision_id           TEXT
+                                 CHECK (parent_revision_id IS NULL
+                                        OR parent_revision_id <> ''),
+    product_sha256               TEXT NOT NULL
+                                 CHECK (length(product_sha256) = 64
+                                        AND product_sha256 NOT GLOB '*[^0-9a-f]*'),
+    media_manifest_sha256        TEXT NOT NULL
+                                 CHECK (length(media_manifest_sha256) = 64
+                                        AND media_manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
+    change_reason                TEXT
+                                 CHECK (change_reason IS NULL OR change_reason <> ''),
+    restored_from_revision_id    TEXT
+                                 CHECK (restored_from_revision_id IS NULL
+                                        OR restored_from_revision_id <> ''),
+    CHECK (source <> 'worker' OR triggered_by IS NOT NULL),
+    CHECK (parent_revision_id IS NULL OR parent_revision_id <> revision_id),
+    CHECK (restored_from_revision_id IS NULL
+           OR restored_from_revision_id <> revision_id)
+)
+"""
+
+# immutable：数据库层拒绝 UPDATE/DELETE（intent 只允许 INSERT）。
+_MUTATION_INTENTS_NO_UPDATE_DDL = """
+CREATE TRIGGER mutation_intents_no_update
+BEFORE UPDATE ON mutation_intents
+BEGIN
+    SELECT RAISE(ABORT, 'mutation_intents are immutable');
+END
+"""
+
+_MUTATION_INTENTS_NO_DELETE_DDL = """
+CREATE TRIGGER mutation_intents_no_delete
+BEFORE DELETE ON mutation_intents
+BEGIN
+    SELECT RAISE(ABORT, 'mutation_intents are immutable');
+END
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -247,6 +325,15 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _AUDIT_EVENTS_NO_UPDATE_DDL,
             _AUDIT_EVENTS_NO_DELETE_DDL,
             _SYSTEM_STATE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=3,
+        name="create-mutation-intents",
+        statements=(
+            _MUTATION_INTENTS_DDL,
+            _MUTATION_INTENTS_NO_UPDATE_DDL,
+            _MUTATION_INTENTS_NO_DELETE_DDL,
         ),
     ),
 )
