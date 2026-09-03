@@ -1,9 +1,10 @@
 """S1-04A 确定性恢复决策测试（RecoveryFacts / RecoveryAction / decide_recovery）。
 
-覆盖：RecoveryAction 冻结枚举；RecoveryFacts 只收已校验持久证据 DTO（拒绝路径 /
-Repository / 任意对象）；decide_recovery 无 IO 纯函数的前提（journal 缺失抛错、
-非 pending 抛错）；参数化真值表覆盖 staged/authority/metadata 的存在、缺失、
-身份冲突、哈希冲突、mutation 冲突、payload 引用冲突与重复恢复确定性。
+覆盖：RecoveryAction 冻结枚举；RecoveryFacts 只收已校验持久证据 DTO（journal /
+intent / staged / authority / metadata；拒绝路径 / Repository / 任意对象）；
+decide_recovery 无 IO 纯函数的前提（journal 缺失抛错、非 pending 抛错）；参数化
+真值表覆盖 intent / staged / authority / metadata 的存在、缺失、mutation /
+operation / idempotency / 身份 / 哈希冲突与重复恢复确定性。
 
 本测试只用内存对象，不读取或写入任何正式 data root、workspace、state、secrets
 或媒体文件；不执行任何 IO。
@@ -19,14 +20,18 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from commerce_ops.application.contracts import (
+    Capability,
+    ExecutionContext,
     MutationJournalRecord,
     MutationStatus,
     RevisionMetadata,
     RevisionSnapshot,
+    Source,
     StagedRevisionArtifact,
 )
 from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError
 from commerce_ops.application.mutation import (
+    MutationIntent,
     RecoveryAction,
     RecoveryDecision,
     RecoveryFacts,
@@ -38,17 +43,26 @@ _REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 # decide_recovery 唯一可能返回的稳定 reason code（追加须 Codex 审核）。
 _STABLE_REASONS = frozenset(
     {
+        # resume_commit / mark_completed
         "ready_to_commit",
         "metadata_pending",
         "durable_complete",
+        # mark_needs_review
+        "intent_missing",
         "missing_payload_ref",
+        "mutation_mismatch",
+        "operation_mismatch",
+        "idempotency_mismatch",
         "staged_missing",
         "payload_ref_mismatch",
+        "staged_identity_mismatch",
+        "staged_hash_conflict",
         "authority_identity_mismatch",
         "metadata_identity_mismatch",
         "authority_hash_conflict",
         "metadata_hash_conflict",
-        "mutation_mismatch",
+        "metadata_mutation_mismatch",
+        "metadata_revision_mismatch",
         "authority_missing",
     }
 )
@@ -79,6 +93,16 @@ def _snapshot(
         revision_id=revision_id,
         product_json=_product_doc(product_key, title),
         media_manifest_json=_MANIFEST_DOC,
+    )
+
+
+def _context(idempotency_key: str = "idem-0001") -> ExecutionContext:
+    return ExecutionContext(
+        actor="alice",
+        source=Source.WEB,
+        capabilities=[Capability.READ, Capability.PRODUCT_WRITE],
+        request_id="req-0001",
+        idempotency_key=idempotency_key,
     )
 
 
@@ -117,26 +141,34 @@ def _journal(**overrides: object) -> MutationJournalRecord:
     return MutationJournalRecord(**defaults)  # type: ignore[arg-type]
 
 
-def _metadata(
-    staged: StagedRevisionArtifact,
-    *,
-    mutation_id: str = "mut-0001",
-    product_sha256: str | None = None,
-    media_manifest_sha256: str | None = None,
-    **overrides: object,
-) -> RevisionMetadata:
+def _intent(**overrides: object) -> MutationIntent:
+    source = _snapshot()
+    defaults: dict[str, object] = {
+        "mutation_id": "mut-0001",
+        "operation": "product.apply",
+        "context": _context(),
+        "product_key": "cal-0001",
+        "revision_id": "rev-0002",
+        "revision_number": 2,
+        "parent_revision_id": "rev-0001",
+        "product_sha256": source.product_sha256,
+        "media_manifest_sha256": source.media_manifest_sha256,
+        "change_reason": "actualizar precio",
+        "restored_from_revision_id": None,
+    }
+    defaults.update(overrides)
+    return MutationIntent(**defaults)  # type: ignore[arg-type]
+
+
+def _metadata(staged: StagedRevisionArtifact, **overrides: object) -> RevisionMetadata:
     defaults: dict[str, object] = {
         "revision_id": staged.revision_id,
         "product_key": staged.product_key,
         "revision_number": 2,
         "parent_revision_id": "rev-0001",
-        "product_sha256": product_sha256 if product_sha256 is not None else staged.product_sha256,
-        "media_manifest_sha256": (
-            media_manifest_sha256
-            if media_manifest_sha256 is not None
-            else staged.media_manifest_sha256
-        ),
-        "mutation_id": mutation_id,
+        "product_sha256": staged.product_sha256,
+        "media_manifest_sha256": staged.media_manifest_sha256,
+        "mutation_id": "mut-0001",
         "changed_by": "alice",
         "change_reason": "actualizar precio",
         "restored_from_revision_id": None,
@@ -148,11 +180,23 @@ def _metadata(
 
 def _facts(
     journal: MutationJournalRecord | None = None,
+    intent: MutationIntent | None = None,
     staged: StagedRevisionArtifact | None = None,
     authority: RevisionSnapshot | None = None,
     metadata: RevisionMetadata | None = None,
 ) -> RecoveryFacts:
-    return RecoveryFacts(journal=journal, staged=staged, authority=authority, metadata=metadata)
+    return RecoveryFacts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=authority,
+        metadata=metadata,
+    )
+
+
+# 一致证据组合（journal ↔ intent ↔ staged ↔ authority/metadata 全一致）
+def _journal_intent_staged() -> tuple[MutationJournalRecord, MutationIntent, StagedRevisionArtifact]:
+    return _journal(), _intent(), _artifact()
 
 
 def _decision(action: RecoveryAction, reason_code: str) -> RecoveryDecision:
@@ -189,11 +233,13 @@ def test_recovery_decision_is_frozen_and_validates_fields() -> None:
 def test_recovery_facts_accepts_validated_dtos_or_none() -> None:
     facts = _facts(
         journal=_journal(),
+        intent=_intent(),
         staged=_artifact(),
         authority=_snapshot(),
         metadata=_metadata(_artifact()),
     )
     assert facts.journal is not None
+    assert facts.intent is not None
     assert facts.staged is not None
     assert facts.authority is not None
     assert facts.metadata is not None
@@ -206,6 +252,10 @@ def test_recovery_facts_rejects_paths_and_arbitrary_objects() -> None:
         RecoveryFacts(journal=Path("/tmp/journal"))  # type: ignore[arg-type]
     assert exc_info.value.details == {"field": "journal", "reason": "invalid_type"}
     with pytest.raises(InvalidArgumentError):
+        RecoveryFacts(intent=Path("/tmp/intent"))  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        RecoveryFacts(intent={"mutation_id": "m"})  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
         RecoveryFacts(staged=object())  # type: ignore[arg-type]
     with pytest.raises(InvalidArgumentError):
         RecoveryFacts(authority={"product_key": "x"})  # type: ignore[arg-type]
@@ -217,6 +267,7 @@ def test_recovery_facts_repr_does_not_leak_authority_content() -> None:
     marker = "LEAKMARK-9b1e77"
     facts = _facts(
         journal=_journal(),
+        intent=_intent(),
         staged=_artifact(),
         authority=_snapshot(title=marker),
         metadata=_metadata(_artifact()),
@@ -224,6 +275,7 @@ def test_recovery_facts_repr_does_not_leak_authority_content() -> None:
     text = repr(facts)
     assert marker not in text
     assert "RecoveryFacts(" in text
+    assert "intent=<MutationIntent>" in text
 
 
 # ---------------------------------------------------------------------------
@@ -233,7 +285,7 @@ def test_recovery_facts_repr_does_not_leak_authority_content() -> None:
 
 def test_decide_requires_journal_evidence() -> None:
     with pytest.raises(InvalidArgumentError) as exc_info:
-        decide_recovery(_facts(journal=None, staged=_artifact()))
+        decide_recovery(_facts(journal=None, intent=_intent(), staged=_artifact()))
     assert exc_info.value.details == {"field": "journal", "reason": "missing"}
 
 
@@ -245,7 +297,7 @@ def test_decide_rejects_non_pending_journal(status: MutationStatus) -> None:
     else:
         journal = journal.mark_needs_review(reason="previous review", at=_fixed_time(seconds=5))
     with pytest.raises(InvalidStateError) as exc_info:
-        decide_recovery(_facts(journal=journal, staged=_artifact()))
+        decide_recovery(_facts(journal=journal, intent=_intent(), staged=_artifact()))
     assert exc_info.value.details == {"field": "journal.status", "reason": "not_pending"}
 
 
@@ -253,47 +305,120 @@ def test_decide_rejects_non_pending_journal(status: MutationStatus) -> None:
 # decide_recovery：参数化真值表
 # ---------------------------------------------------------------------------
 
-# 每个场景：staged / authority / metadata 证据形态 → 期望动作 + 稳定 reason。
-# authority 使用 _snapshot()（与 staged 同 key、同内容哈希）或覆盖后的形态；
-# metadata 使用 _metadata(staged)（默认与 staged 全一致）。
+
+def _case_ready_to_commit() -> RecoveryFacts:
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(journal=journal, intent=intent, staged=staged)
 
 
-def _case_staged_missing() -> RecoveryFacts:
-    return _facts(journal=_journal(), staged=None)
+def _case_metadata_pending() -> RecoveryFacts:
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(journal=journal, intent=intent, staged=staged, authority=_snapshot())
 
 
-def _case_staged_missing_but_durable() -> RecoveryFacts:
-    staged = _artifact()
-    return _facts(journal=_journal(), staged=None, authority=_snapshot(), metadata=_metadata(staged))
-
-
-def _case_payload_ref_mismatch() -> RecoveryFacts:
-    staged = _artifact(payload_ref="stage-9999")
+def _case_durable_complete() -> RecoveryFacts:
+    journal, intent, staged = _journal_intent_staged()
     return _facts(
-        journal=_journal(),
+        journal=journal,
+        intent=intent,
         staged=staged,
         authority=_snapshot(),
         metadata=_metadata(staged),
     )
 
 
-def _case_ready_to_commit() -> RecoveryFacts:
-    return _facts(journal=_journal(), staged=_artifact())
+def _case_intent_missing() -> RecoveryFacts:
+    journal, _intent_, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=None,
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged),
+    )
 
 
-def _case_metadata_pending() -> RecoveryFacts:
-    return _facts(journal=_journal(), staged=_artifact(), authority=_snapshot())
+def _case_journal_without_payload_ref() -> RecoveryFacts:
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(journal=_journal(payload_ref=None), intent=intent, staged=staged)
 
 
-def _case_durable_complete() -> RecoveryFacts:
-    staged = _artifact()
-    return _facts(journal=_journal(), staged=staged, authority=_snapshot(), metadata=_metadata(staged))
+def _case_staged_missing() -> RecoveryFacts:
+    journal, intent, _staged = _journal_intent_staged()
+    return _facts(journal=journal, intent=intent, staged=None)
+
+
+def _case_staged_missing_but_durable() -> RecoveryFacts:
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=None,
+        authority=_snapshot(),
+        metadata=_metadata(staged),
+    )
+
+
+def _case_payload_ref_mismatch() -> RecoveryFacts:
+    journal, intent, _staged = _journal_intent_staged()
+    staged = _artifact(payload_ref="stage-9999")
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged),
+    )
+
+
+def _case_staged_identity_mismatch() -> RecoveryFacts:
+    journal, intent, _staged = _journal_intent_staged()
+    return _facts(journal=journal, intent=intent, staged=_artifact(revision_id="rev-9999"))
+
+
+def _case_staged_hash_conflict() -> RecoveryFacts:
+    journal, intent, _staged = _journal_intent_staged()
+    return _facts(journal=journal, intent=intent, staged=_artifact(product_sha256="f" * 64))
+
+
+def _case_mutation_mismatch() -> RecoveryFacts:
+    journal, _intent_, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=_intent(mutation_id="mut-9999"),
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged),
+    )
+
+
+def _case_operation_mismatch() -> RecoveryFacts:
+    journal, _intent_, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=_intent(operation="product.delete"),
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged),
+    )
+
+
+def _case_idempotency_mismatch() -> RecoveryFacts:
+    journal, _intent_, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=_intent(context=_context(idempotency_key="idem-9999")),
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged),
+    )
 
 
 def _case_authority_identity_product_mismatch() -> RecoveryFacts:
-    staged = _artifact()
+    journal, intent, staged = _journal_intent_staged()
     return _facts(
-        journal=_journal(),
+        journal=journal,
+        intent=intent,
         staged=staged,
         authority=_snapshot(product_key="cal-9999"),
         metadata=_metadata(staged),
@@ -301,9 +426,10 @@ def _case_authority_identity_product_mismatch() -> RecoveryFacts:
 
 
 def _case_authority_identity_revision_mismatch() -> RecoveryFacts:
-    staged = _artifact()
+    journal, intent, staged = _journal_intent_staged()
     return _facts(
-        journal=_journal(),
+        journal=journal,
+        intent=intent,
         staged=staged,
         authority=_snapshot(revision_id="rev-9999"),
         metadata=_metadata(staged),
@@ -311,9 +437,10 @@ def _case_authority_identity_revision_mismatch() -> RecoveryFacts:
 
 
 def _case_metadata_identity_mismatch() -> RecoveryFacts:
-    staged = _artifact()
+    journal, intent, staged = _journal_intent_staged()
     return _facts(
-        journal=_journal(),
+        journal=journal,
+        intent=intent,
         staged=staged,
         authority=_snapshot(),
         metadata=_metadata(staged, revision_id="rev-8888"),
@@ -321,9 +448,10 @@ def _case_metadata_identity_mismatch() -> RecoveryFacts:
 
 
 def _case_authority_hash_conflict() -> RecoveryFacts:
-    staged = _artifact()
+    journal, intent, staged = _journal_intent_staged()
     return _facts(
-        journal=_journal(),
+        journal=journal,
+        intent=intent,
         staged=staged,
         authority=_snapshot(title="Otra versión"),
         metadata=None,
@@ -331,9 +459,10 @@ def _case_authority_hash_conflict() -> RecoveryFacts:
 
 
 def _case_authority_hash_conflict_with_metadata() -> RecoveryFacts:
-    staged = _artifact()
+    journal, intent, staged = _journal_intent_staged()
     return _facts(
-        journal=_journal(),
+        journal=journal,
+        intent=intent,
         staged=staged,
         authority=_snapshot(title="Otra versión"),
         metadata=_metadata(staged),
@@ -341,9 +470,10 @@ def _case_authority_hash_conflict_with_metadata() -> RecoveryFacts:
 
 
 def _case_metadata_hash_conflict() -> RecoveryFacts:
-    staged = _artifact()
+    journal, intent, staged = _journal_intent_staged()
     return _facts(
-        journal=_journal(),
+        journal=journal,
+        intent=intent,
         staged=staged,
         authority=_snapshot(),
         metadata=_metadata(staged, product_sha256="f" * 64),
@@ -351,25 +481,54 @@ def _case_metadata_hash_conflict() -> RecoveryFacts:
 
 
 def _case_metadata_mutation_mismatch() -> RecoveryFacts:
-    staged = _artifact()
+    journal, intent, staged = _journal_intent_staged()
     return _facts(
-        journal=_journal(),
+        journal=journal,
+        intent=intent,
         staged=staged,
         authority=_snapshot(),
         metadata=_metadata(staged, mutation_id="mut-9999"),
     )
 
 
+def _case_metadata_revision_mismatch() -> RecoveryFacts:
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=_snapshot(),
+        metadata=_metadata(staged, revision_number=3),
+    )
+
+
 def _case_authority_missing_with_metadata() -> RecoveryFacts:
-    staged = _artifact()
-    return _facts(journal=_journal(), staged=staged, authority=None, metadata=_metadata(staged))
-
-
-def _case_journal_without_payload_ref() -> RecoveryFacts:
-    return _facts(journal=_journal(payload_ref=None), staged=_artifact())
+    journal, intent, staged = _journal_intent_staged()
+    return _facts(
+        journal=journal,
+        intent=intent,
+        staged=staged,
+        authority=None,
+        metadata=_metadata(staged),
+    )
 
 
 _TRUTH_TABLE = [
+    ("ready_to_commit", _case_ready_to_commit, RecoveryAction.RESUME_COMMIT, "ready_to_commit"),
+    ("metadata_pending", _case_metadata_pending, RecoveryAction.RESUME_COMMIT, "metadata_pending"),
+    ("durable_complete", _case_durable_complete, RecoveryAction.MARK_COMPLETED, "durable_complete"),
+    (
+        "intent_missing",
+        _case_intent_missing,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "intent_missing",
+    ),
+    (
+        "journal_without_payload_ref",
+        _case_journal_without_payload_ref,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "missing_payload_ref",
+    ),
     ("staged_missing", _case_staged_missing, RecoveryAction.MARK_NEEDS_REVIEW, "staged_missing"),
     (
         "staged_missing_but_durable_looking",
@@ -383,9 +542,36 @@ _TRUTH_TABLE = [
         RecoveryAction.MARK_NEEDS_REVIEW,
         "payload_ref_mismatch",
     ),
-    ("ready_to_commit", _case_ready_to_commit, RecoveryAction.RESUME_COMMIT, "ready_to_commit"),
-    ("metadata_pending", _case_metadata_pending, RecoveryAction.RESUME_COMMIT, "metadata_pending"),
-    ("durable_complete", _case_durable_complete, RecoveryAction.MARK_COMPLETED, "durable_complete"),
+    (
+        "staged_identity_mismatch",
+        _case_staged_identity_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "staged_identity_mismatch",
+    ),
+    (
+        "staged_hash_conflict",
+        _case_staged_hash_conflict,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "staged_hash_conflict",
+    ),
+    (
+        "journal_intent_mutation_mismatch",
+        _case_mutation_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "mutation_mismatch",
+    ),
+    (
+        "journal_intent_operation_mismatch",
+        _case_operation_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "operation_mismatch",
+    ),
+    (
+        "journal_intent_idempotency_mismatch",
+        _case_idempotency_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "idempotency_mismatch",
+    ),
     (
         "authority_identity_product_mismatch",
         _case_authority_identity_product_mismatch,
@@ -426,19 +612,19 @@ _TRUTH_TABLE = [
         "metadata_mutation_mismatch",
         _case_metadata_mutation_mismatch,
         RecoveryAction.MARK_NEEDS_REVIEW,
-        "mutation_mismatch",
+        "metadata_mutation_mismatch",
+    ),
+    (
+        "metadata_revision_mismatch",
+        _case_metadata_revision_mismatch,
+        RecoveryAction.MARK_NEEDS_REVIEW,
+        "metadata_revision_mismatch",
     ),
     (
         "authority_missing_with_metadata",
         _case_authority_missing_with_metadata,
         RecoveryAction.MARK_NEEDS_REVIEW,
         "authority_missing",
-    ),
-    (
-        "journal_without_payload_ref",
-        _case_journal_without_payload_ref,
-        RecoveryAction.MARK_NEEDS_REVIEW,
-        "missing_payload_ref",
     ),
 ]
 
@@ -484,6 +670,7 @@ def test_decision_is_deterministic_and_pure() -> None:
     # 相同证据的不同实例也得到相同决策
     rebuilt = _facts(
         journal=_journal(),
+        intent=_intent(),
         staged=_artifact(),
         authority=_snapshot(),
         metadata=_metadata(_artifact()),
@@ -503,4 +690,15 @@ def test_decide_returns_fresh_decision_objects_without_mutating_facts() -> None:
     before_journal = facts.journal
     decide_recovery(facts)
     assert facts.journal == before_journal
+    assert facts.intent is not None
     assert facts.staged is not None and facts.authority is not None and facts.metadata is not None
+
+
+def test_staged_or_metadata_only_evidence_never_resumes_without_intent() -> None:
+    # staged-only（无 intent）
+    staged_only = _facts(journal=_journal(), intent=None, staged=_artifact())
+    assert decide_recovery(staged_only) == _decision(RecoveryAction.MARK_NEEDS_REVIEW, "intent_missing")
+    # metadata-pending 形态（authority 已一致）但无 intent
+    journal, _intent_, staged = _journal_intent_staged()
+    no_intent = _facts(journal=journal, intent=None, staged=staged, authority=_snapshot())
+    assert decide_recovery(no_intent) == _decision(RecoveryAction.MARK_NEEDS_REVIEW, "intent_missing")
