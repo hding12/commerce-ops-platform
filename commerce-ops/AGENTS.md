@@ -17,9 +17,10 @@
   Port（``contracts/files.py``）；S1-02 已落地 ``infrastructure/sqlite/``（Migration /
  事务 / Revision Metadata / Mutation Journal Repository）；S1-03 已落地
   ``infrastructure/paths.py`` + ``infrastructure/files/``（见 §2）；S1-04A/B 已落地
-  Mutation 合同、确定性恢复决策与全局跨进程写锁；S1-05A 已落地追加式审计和持久
-  runtime mode 存储。S1-04C/D/E（执行器、启动恢复、故障矩阵）与 S1-05B/C（只读
-  门禁、Stage 1 Barrier）仍待实施，Web/CLI/Worker/渠道调用尚未接入。
+  Mutation 合同、确定性恢复决策与全局跨进程写锁；S1-04C/D 已落地正常提交执行器、
+  恢复 UoW 与 pending journal 启动恢复；S1-05A/B 已落地追加式审计、持久 runtime
+  mode 存储与维护只读门禁。当前只剩 S1-04E 故障矩阵与 S1-05C Stage 1 Barrier，
+  Web/CLI/Worker/渠道调用尚未接入。
 
 ## 2. 目录形态与阶段状态
 
@@ -41,12 +42,17 @@ commerce-ops/
         mutations.py          # MutationStatus / MutationJournalRecord（V2 4.1/6.2）
         repositories.py       # Repository Port（仅 typing.Protocol，无实现）
         _tokens.py            # 内部字段清洗工具（非公共面）
+      mutation/               # S1-04：合同、执行器、恢复决策/服务与 UoW Port
+      system/                 # S1-05：系统状态合同与维护写门禁
     infrastructure/
       paths.py                # S1-03：DataPaths 真实布局 / 符号链接防护 / 原子写原语
       files/                  # S1-03：文件侧 Port 实现
         revision_repository.py    # RevisionFileRepository（两阶段 stage/promote/discard + get）
         media_blob_repository.py  # MediaBlobFileRepository（内容寻址 blob；无 delete）
       sqlite/                 # S1-02：SQLiteDatabase/迁移/事务与两个 Repository 实现
+      locking/                # S1-04B：全局跨进程写锁
+      audit/                  # S1-05A：追加式 SQLite Audit Repository
+      system/                 # S1-05A：持久 runtime mode Repository
   tests/                      # 合同与各基础设施测试（只使用 tmp_path/monkeypatch）
 ```
 
@@ -68,14 +74,14 @@ S1-03 文件布局与安全边界（真实 data_root 下；``DataPaths`` 只从�
   恢复窗口由 get_staged + get 判定）；discard 只删三个已知文件与空目录、幂等、拒绝
   符号链接/未知条目；get 只返回完整且按内容计算哈希自洽的快照，损坏 fail-closed。
 
-后续阶段写入约定（以实施计划为准，写入前必须冻结/确认合同）：
+当前阶段写入约定（以实施计划为准，修改冻结合同前必须由 Codex 审核）：
 
-- S1-04A/B 已落地：`src/commerce_ops/application/mutation/` 与
-  `src/commerce_ops/infrastructure/locking/`；S1-04C/D 继续在 Application 层接入
-  intent/journal、Revision、Audit 与恢复服务。
-- S1-05A 已落地：`.../infrastructure/audit/`、`.../infrastructure/system/` 与
-  migration 2；S1-05B 继续实现 `.../application/system/write_gate.py` 的
-  MAINTENANCE_READ_ONLY 持久门禁。
+- S1-04A/B/C/D 已落地：`src/commerce_ops/application/mutation/` 与
+  `src/commerce_ops/infrastructure/locking/` 已接入 intent/journal、Revision、Audit、
+  正常提交与启动恢复；S1-04E 只补真实基础设施故障矩阵，不改变冻结合同。
+- S1-05A/B 已落地：`.../infrastructure/audit/`、`.../infrastructure/system/`、
+  migration 2 与 `.../application/system/write_gate.py` 的 MAINTENANCE_READ_ONLY
+  持久门禁；S1-05C 负责 Stage 1 集成屏障。
 - S7-01：`src/commerce_ops/cli/`（统一 `commerce-ops` 命令）。
 
 ## 3. S1-01/01b 已冻结合同清单（只读，修改须 Codex 审核）
@@ -141,7 +147,7 @@ MediaBlob put/get/contains，不依赖具体文件实现或路径。
 
 ## 5. 写操作 / 确定性边界（V2）
 
-- 合同层只用 Python 标准库；基础设施按阶段落地：S1-02 已实现 SQLite 存储，S1-03 已实现文件写入（原子写/fync/路径防护）；尚未到期的 journal 执行器、锁、审计、Web、CLI、Worker、渠道调用与生产写不提前实现。
+- 合同层只用 Python 标准库；S1-02 至 S1-05B 已实现 SQLite、Files、全局锁、Mutation 执行/恢复、审计与维护写门禁。Web、CLI、Worker、渠道调用与生产写仍未接入，不得提前绕过 Application Layer。
 - 确定性代码优先；AI 只产出 Proposal 与 Derived Data；AI 永不直接修改成本/售价/库存、删除商品、执行平台 Publish/Resubmit/Update（V2 18.2）。
 - Repository/DTO 只描述合同，不把 Domain Model 直接序列化给入口（V2 5.4）。
 
