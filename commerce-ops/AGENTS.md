@@ -13,7 +13,11 @@
 - 本目录是 V2 **平台组合根（模块化单体）**：统一 Application Layer / Infrastructure / Web / CLI / Worker / Adapters（V2 2.1、实施计划 1.2）。直接导入各包（product-core / product-ingest / 渠道包），不经 shell 调旧 CLI。
 - Web / CLI / Worker 三个入口共用同一套 Application 校验、Mutation、Revision、审计、幂等逻辑，均不得直接操作 Repository、product.json 或平台 API（V2 2.2）。
 - 分层总览：Browser → Caddy（Basic Auth + 覆盖身份 Header）→ FastAPI（仅监听 127.0.0.1）→ Authorization → Application Layer → Product/Channel/AI Service → Domain / Adapter / Model Provider → Files + SQLite。
-- 本目录当前处于 **Stage 1（平台内核）起点**：S1-01 只冻结「纯 Application 合同层 + 统一数据根配置 + 合同测试」；SQLite、Files、journal、锁、审计、Web、CLI、Worker、渠道调用均为后续阶段（S1-02~S7）范围，**不在本目录当前源码中实现**。
+- 阶段状态：S1-01 冻结纯 Application 合同层 + 统一数据根配置；S1-01b 冻结文件侧
+  Port（``contracts/files.py``）；S1-02 已落地 ``infrastructure/sqlite/``（Migration /
+ 事务 / Revision Metadata / Mutation Journal Repository）；S1-03 已落地
+  ``infrastructure/paths.py`` + ``infrastructure/files/``（见 §2）。S1-04（Mutation /
+ 锁 / journal 执行器）、S1-05（审计 / 只读门禁）与 Web/CLI/Worker/渠道调用为后续阶段。
 
 ## 2. 目录形态与阶段状态
 
@@ -35,13 +39,35 @@ commerce-ops/
         mutations.py          # MutationStatus / MutationJournalRecord（V2 4.1/6.2）
         repositories.py       # Repository Port（仅 typing.Protocol，无实现）
         _tokens.py            # 内部字段清洗工具（非公共面）
-  tests/                      # S1-01 合同测试（只使用 tmp_path/monkeypatch）
+    infrastructure/
+      paths.py                # S1-03：DataPaths 真实布局 / 符号链接防护 / 原子写原语
+      files/                  # S1-03：文件侧 Port 实现
+        revision_repository.py    # RevisionFileRepository（两阶段 stage/promote/discard + get）
+        media_blob_repository.py  # MediaBlobFileRepository（内容寻址 blob；无 delete）
+      sqlite/                 # S1-02：SQLiteDatabase/迁移/事务与两个 Repository 实现
+  tests/                      # 合同与各基础设施测试（只使用 tmp_path/monkeypatch）
 ```
+
+S1-03 文件布局与安全边界（真实 data_root 下；``DataPaths`` 只从已校验 RuntimeConfig 构造）：
+
+- 真实布局固定：``db/commerce-ops.sqlite3``、``revisions/``、``media-blobs/``、
+  ``staging/revisions/``；权威 Revision = ``revisions/<product_key>/<revision_id>/
+  {product.json, media-manifest.json}``；暂存 = ``staging/revisions/<payload_ref>/
+  {artifact.json, product.json, media-manifest.json}``；媒体 Blob = ``media-blobs/<sha256>``。
+- ``DataPaths`` 构造与只读属性**零写副作用**，目录由显式 ``initialize()`` 创建（幂等、
+  限制性权限、fsync 父目录）；绝不创建或写入 secrets_root。
+- 真实路径/符号链接防护：data_root 与 secrets_root 解析 realpath 后相同/嵌套
+  fail-closed；受管根与后代不得是符号链接；解析结果保持在真实 data_root 内。
+- ``payload_ref`` 为不透明 token，由 (product_key, revision_id) 稳定派生
+  （``stage-`` + sha256），不含路径内容；应用层不得当路径解析。
+- 原子写：目标同目录 O_EXCL 临时文件 + fsync 文件与父目录 + ``os.replace``，异常清理
+  临时文件；promote 为完整临时目录原子 rename，故障后只有旧完整或新完整状态。
+- stage 只写非权威暂存区；promote 幂等同内容、冲突拒绝、成功后**保留**暂存（崩溃
+  恢复窗口由 get_staged + get 判定）；discard 只删三个已知文件与空目录、幂等、拒绝
+  符号链接/未知条目；get 只返回完整且按内容计算哈希自洽的快照，损坏 fail-closed。
 
 后续阶段写入约定（以实施计划为准，写入前必须冻结/确认合同）：
 
-- S1-02：`src/commerce_ops/infrastructure/sqlite/`（实现本文 contracts 的 Repository Port）。
-- S1-03：`src/commerce_ops/infrastructure/files/`、`.../paths.py`（数据根真实路径/符号链接/原子写；实现 `contracts/files.py` 冻结的 `RevisionSnapshotRepository`/`MediaBlobRepository`）。
 - S1-04：`src/commerce_ops/application/mutation/`、`.../infrastructure/journal/`、`.../locking/`。
 - S1-05：`.../infrastructure/audit/`、`.../application/system/`（MAINTENANCE_READ_ONLY 持久门禁）。
 - S7-01：`src/commerce_ops/cli/`（统一 `commerce-ops` 命令）。
@@ -86,16 +112,17 @@ commerce-ops/
 - 只做词法解析：**不创建目录、不读取目录内容、不触碰符号链接**；公开错误不含路径值。
 - 模式默认 `RuntimeMode.MAINTENANCE_READ_ONLY`（新系统首启只读；`write_enabled` 仅可由 S1-05 的 Admin 持久门禁显式进入，**不由任何环境变量解析**）。
 
-### 3.7 文件侧 Revision / 媒体 Blob Port（S1-01b，V2 6.3 / 10.1）
+### 3.7 文件侧 Revision / 媒体 Blob Port（S1-01b 冻结合同，S1-03 已实现，V2 6.3 / 10.1）
 
-S1-01b 补齐文件侧 Application Port（`files.py`）：S1-03 实现本层抽象，S1-04
-（Mutation / journal / 崩溃恢复执行器）只消费 Application Port；**仍无任何文件
-IO / 路径解析 / 符号链接 / 原子写实现**。
+S1-01b 冻结文件侧 Application Port（``files.py``）；S1-03 已在其下的
+``infrastructure/paths.py`` / ``infrastructure/files/`` 落地实现（§2）。S1-04（Mutation /
+journal / 崩溃恢复执行器）**只消费 Application Port**：stage/promote/discard/get 与
+MediaBlob put/get/contains，不依赖具体文件实现或路径。
 
 - `RevisionSnapshot` 不可变内容 DTO（V2 6.3 完整 JSON 快照 + Blob Manifest）：`product_key`/`revision_id` + `product_json`/`media_manifest_json`（不可变 bytes，构造时做**严格** UTF-8 JSON object 校验；空文档/非 UTF-8/非法 JSON/顶层非 object、非有限常量 `NaN`/`Infinity`/`-Infinity`（含 `1e999` 溢出形态）与**任意层级重复键**一律拒绝）。SHA-256 为**由内容计算**的只读属性（`product_sha256`/`media_manifest_sha256`，小写 64 位十六进制）；构造参数中不存在哈希字段，**不接受调用方提供或覆盖哈希**。
 - `StagedRevisionArtifact` 不可变恢复引用：`payload_ref`/`product_key`/`revision_id`/`product_sha256`/`media_manifest_sha256`；sha256 走既有校验规则。`payload_ref` 冻结为**真正不透明 token**（模式 `^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$`）：不含 `/`、`\`、`:`、空白，拒绝绝对路径与目录遍历形态，**应用层不得当路径解析**；示例 `stage-rev-0001`。
-- `RevisionSnapshotRepository` 仅 runtime_checkable Protocol（无实现）：`stage`/`get_staged`/`promote`/`discard_staged`/`get`。`stage` 只创建**非权威**临时产物；`promote` 由实现保证**原子 + 幂等同内容 + 冲突拒绝**（内容不同抛 `ConflictError`、暂存缺失抛 `NotFoundError`）；`get` 不存在返回 None。
-- `MediaBlobRepository` 仅 runtime_checkable Protocol（无实现）：`put`/`get`/`contains`。Blob 以内容 SHA-256 寻址，`put` 接受 bytes 并返回计算出的哈希，同内容幂等；**本阶段不提供 delete**。
+- `RevisionSnapshotRepository` 仅 runtime_checkable Protocol：`stage`/`get_staged`/`promote`/`discard_staged`/`get`（实现见 `infrastructure.files.RevisionFileRepository`）。`stage` 只创建**非权威**临时产物；`promote` 由实现保证**原子 + 幂等同内容 + 冲突拒绝**（内容不同抛 `ConflictError`、暂存缺失抛 `NotFoundError`）；`get` 不存在返回 None。
+- `MediaBlobRepository` 仅 runtime_checkable Protocol：`put`/`get`/`contains`（实现见 `infrastructure.files.MediaBlobFileRepository`）。Blob 以内容 SHA-256 寻址，`put` 接受 bytes 并返回计算出的哈希，同内容幂等；**本阶段不提供 delete**。
 - 崩溃恢复桥接：S1-04 把 `artifact.payload_ref` 原样写入 `MutationJournalRecord.payload_ref`；恢复时经 `get_staged(payload_ref)` 取回 artifact，再按内容哈希与权威侧 `get` 结果决定 promote 或判定已完成（幂等，不重复写正式数据）。
 - 四个符号已从 `commerce_ops.application.contracts` 公共面显式导出；语义细节以 `files.py` docstring 为准。快照/引用是 Application↔Infrastructure 内部合同值，不经 Web/CLI 公开序列化（不提供 `to_public`）。
 
@@ -108,14 +135,14 @@ IO / 路径解析 / 符号链接 / 原子写实现**。
 
 ## 5. 写操作 / 确定性边界（V2）
 
-- 合同层只用 Python 标准库；不提前实现 SQLite、文件写入、journal 执行器、锁、Web、CLI、Worker、渠道调用或生产写。
+- 合同层只用 Python 标准库；基础设施按阶段落地：S1-02 已实现 SQLite 存储，S1-03 已实现文件写入（原子写/fync/路径防护）；尚未到期的 journal 执行器、锁、审计、Web、CLI、Worker、渠道调用与生产写不提前实现。
 - 确定性代码优先；AI 只产出 Proposal 与 Derived Data；AI 永不直接修改成本/售价/库存、删除商品、执行平台 Publish/Resubmit/Update（V2 18.2）。
 - Repository/DTO 只描述合同，不把 Domain Model 直接序列化给入口（V2 5.4）。
 
 ## 6. 测试入口与验收
 
-- 包测试：`uv run --project commerce-ops pytest -q`（在含完整源码与依赖的 checkout 中执行）。
-- S1-01 验证：`pytest` 全绿 + `python -m compileall` 编译检查；Codex 另行执行全量回归与越界检查。
+- 包测试：`uv run --project commerce-ops pytest -q`（在含完整源码与依赖的 checkout 中执行；本工作区以正式只读 Python + `PYTHONDONTWRITEBYTECODE=1` + `-p no:cacheprovider` 运行）。
+- 阶段验证：`pytest` 全绿 + `python -m compileall` 编译检查（S1-01 ~ S1-03 均执行）；Codex 另行执行全量回归与越界检查。
 - 真实浏览器/CLI/API 能力在相应阶段（S3/S7 等）验收，不在 S1-01 承诺。
 
 ## 7. 交付与验收提示
