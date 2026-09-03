@@ -1,11 +1,12 @@
-"""V2 Application Mutation 包（S1-04A + S1-04C0/C1 + S1-04C2A + S1-04C + S1-04D0A，V2 设计 4.1 / 6.2 / 6.3）。
+"""V2 Application Mutation 包（S1-04A + S1-04C0/C1 + S1-04C2A + S1-04C + S1-04D0A + S1-04D，V2 设计 4.1 / 6.2 / 6.3）。
 
 S1-04A 冻结**纯 Mutation 应用合同与确定性恢复决策**；S1-04C0 追加**完成态 Audit
 恢复证据桥**；S1-04C2A 追加 **Mutation UoW / Intent 只读存储 Port**（纯合同，无
 实现）；S1-04C 落地**唯一正常提交执行器**（``MutationExecutor``）；S1-04D0A 追加
 **启动恢复专用 UoW Port**（``MutationRecoveryUnitOfWork``，纯合同，与正常提交
-UoW 分离、不放松其严格 INSERT 语义）。本包**不包含**锁、存储实现或入口（分别属
-S1-04B、S1-04C2C、S1-05 与后续阶段）。
+UoW 分离、不放松其严格 INSERT 语义）；S1-04D 追加 **pending journal 启动恢复
+服务**（``MutationRecoveryService``，见下）。本包**不包含**锁、存储实现或入口（分
+别属 S1-04B、S1-04C2C、S1-05 与后续阶段）。
 
 公共符号：
 
@@ -33,6 +34,12 @@ S1-04B、S1-04C2C、S1-05 与后续阶段）。
   预期逐字段精确一致**（不重复插入 / 不改写），最后 journal pending→completed；
   与正常提交 ``MutationUnitOfWork`` 分离，**不修改、不放松** storage.py 的严格
   INSERT 语义（正常提交路径不得经恢复 Port 放宽）。
+- ``recovery_service`` 子模块（S1-04D）：``MutationRecoveryService`` —— 启动恢复
+  Application Service（``recover_pending()``）：只依赖 Application Protocol、不
+  注入维护写门禁，逐条独立全局写锁区间内重读证据并调用 ``decide_recovery``，经
+  ``resume_success`` 安全恢复可证明状态、把冲突状态标记 needs_review，产出深度
+  不可变、计数由 items 派生的结构化汇总（``MutationRecoverySummary`` /
+  ``MutationRecoveryItemResult`` / ``MutationRecoveryStatus``）。
 - ``executor`` 子模块（S1-04C）：``MutationExecutor`` —— 唯一正常提交执行器，
   把 Capability、维护门禁、全局写锁、线性 Revision 乐观并发、幂等重放、Files
   两阶段写入与 Mutation UoW 串成固定可恢复流程；四个最小 runtime_checkable 注入
@@ -58,6 +65,12 @@ from .executor import (
     MutationWriteLock,
 )
 from .recovery import RecoveryAction, RecoveryDecision, RecoveryFacts, decide_recovery
+from .recovery_service import (
+    MutationRecoveryItemResult,
+    MutationRecoveryService,
+    MutationRecoveryStatus,
+    MutationRecoverySummary,
+)
 from .recovery_storage import MutationRecoveryUnitOfWork
 from .storage import MutationIntentRepository, MutationUnitOfWork
 
@@ -73,6 +86,10 @@ __all__ = [
     "MutationIntentRepository",
     "MutationUnitOfWork",
     "MutationRecoveryUnitOfWork",
+    "MutationRecoveryService",
+    "MutationRecoverySummary",
+    "MutationRecoveryItemResult",
+    "MutationRecoveryStatus",
     "MutationExecutor",
     "MutationWriteLock",
     "MutationWriteGate",
