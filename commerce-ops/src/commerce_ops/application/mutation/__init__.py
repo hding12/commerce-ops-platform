@@ -1,8 +1,9 @@
-"""V2 Application Mutation 包（S1-04A + S1-04C0，V2 设计 4.1 / 6.2 / 6.3）。
+"""V2 Application Mutation 包（S1-04A + S1-04C0 + S1-04C2A，V2 设计 4.1 / 6.2 / 6.3）。
 
 S1-04A 冻结**纯 Mutation 应用合同与确定性恢复决策**；S1-04C0 追加**完成态 Audit
-恢复证据桥**。本包当前**不包含**执行器、锁、Repository 或入口（分别属 S1-04B/C/D、
-S1-05 与后续阶段）。
+恢复证据桥**；S1-04C2A 追加 **Mutation UoW / Intent 只读存储 Port**（纯合同，无
+实现）。本包当前**不包含**执行器、锁、存储实现或入口（分别属 S1-04B/C/D、
+S1-04C2C、S1-05 与后续阶段）。
 
 公共符号：
 
@@ -17,6 +18,10 @@ S1-05 与后续阶段）。
   含 intent 与完成审计证据）、``RecoveryAction``（有限恢复动作）、
   ``RecoveryDecision``（动作 + 稳定 reason code）与 ``decide_recovery``（无 IO 纯
   决策函数）。
+- ``storage`` 子模块（S1-04C2A）：``MutationIntentRepository``（immutable intent
+  只读 Port：只暴露 ``get``，禁止公开 create/update/delete 以免绕过 UoW）与
+  ``MutationUnitOfWork``（``create_pending`` / ``finalize_success`` 两个单事务原子
+  合同；completed_at 由调用方显式提供，合同不读取时钟）。
 
 依赖纪律：只用 Python 标准库与既有 ``application.contracts`` / S1-05A
 ``application.audit`` 公共合同/内部清洗规则；**不导入** infrastructure / SQLite /
@@ -29,6 +34,7 @@ from __future__ import annotations
 from .audit import build_completion_audit_event
 from .contracts import MutationIntent, MutationRequest, MutationResult
 from .recovery import RecoveryAction, RecoveryDecision, RecoveryFacts, decide_recovery
+from .storage import MutationIntentRepository, MutationUnitOfWork
 
 __all__ = [
     "MutationRequest",
@@ -39,4 +45,6 @@ __all__ = [
     "RecoveryDecision",
     "RecoveryFacts",
     "decide_recovery",
+    "MutationIntentRepository",
+    "MutationUnitOfWork",
 ]
