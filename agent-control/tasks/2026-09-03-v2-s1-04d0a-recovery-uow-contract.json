@@ -1,0 +1,49 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04d0a-recovery-uow-contract",
+  "project_dir": "commerce-ops",
+  "objective": "冻结 S1-04D 启动恢复专用的 Application Unit-of-Work 合同，使 metadata/audit 已部分持久化的 pending mutation 能在单一事务内按存在则精确核对、缺失则补齐，并最终完成 journal；不得放宽正常提交 MutationUnitOfWork 的严格 INSERT 语义。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/mutation/recovery_storage.py",
+    "commerce-ops/src/commerce_ops/application/mutation/__init__.py",
+    "commerce-ops/tests/test_mutation_recovery_storage_contracts.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src/commerce_ops/application/contracts",
+    "commerce-ops/src/commerce_ops/application/audit",
+    "commerce-ops/src/commerce_ops/application/system",
+    "commerce-ops/src/commerce_ops/application/mutation/contracts.py",
+    "commerce-ops/src/commerce_ops/application/mutation/audit.py",
+    "commerce-ops/src/commerce_ops/application/mutation/recovery.py",
+    "commerce-ops/src/commerce_ops/application/mutation/storage.py",
+    "commerce-ops/src/commerce_ops/application/mutation/executor.py",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    ["pytest", "-q", "tests/test_mutation_recovery_storage_contracts.py", "tests/test_mutation_storage_contracts.py"]
+  ],
+  "acceptance_criteria": [
+    "新增纯 Application runtime_checkable Protocol MutationRecoveryUnitOfWork，公共面只暴露 resume_success(metadata, audit_event, completed_at) -> MutationJournalRecord；从 commerce_ops.application.mutation 显式导出",
+    "恢复 UoW 与正常 MutationUnitOfWork 分离；不得修改 storage.py 或放宽 finalize_success 对 metadata/audit 已存在时冲突的严格正常提交语义",
+    "resume_success 只适用于仍为 pending 且 immutable intent 完整匹配的 mutation；metadata 与 audit 都采用缺失则插入、已存在则要求与确定性预期逐字段完全一致的语义；冲突、损坏、错误归属或非 pending 必须 fail-closed",
+    "metadata 补齐、audit 补齐及 journal pending 到 completed 必须在同一存储事务中完成，任一步失败整体回滚；既有匹配记录不得重复插入",
+    "completed_at 必须由调用方显式提供 timezone-aware datetime，合同不读取时钟；返回值必须是最终 completed journal",
+    "合同模块只含标准库与既有 Application DTO/Protocol 导入，不包含 SQLite、文件、锁、路径、SQL、序列化、Web、CLI、Worker 或渠道实现",
+    "测试冻结公共导出、精确协议属性集、方法签名、runtime structural conformance、纯合同 AST 边界、docstring 的原子/幂等/回滚/冲突语义；不得使用 except Exception/pass 或条件 skip 掩盖失败",
+    "只修改 allowlist；定向测试全绿；报告实际修改、命令退出码、已知风险及敏感路径未读取/未修改声明"
+  ]
+}
