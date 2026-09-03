@@ -155,9 +155,10 @@ S1-04C 在严格审查中识别出两个必须先冻结的恢复不变量，因�
 
 - `MutationIntentRepository` 只暴露 `get(mutation_id)`，禁止脱离 UoW 单独创建、
   更新或删除 immutable intent。
-- `MutationUnitOfWork.create_pending(intent, journal)` 原子持久化 intent + pending
-  journal；journal 必须含与 `RevisionSnapshotRepository.plan` 一致的非空
-  `payload_ref`，且 mutation/operation/idempotency 与 intent 一致。
+- `MutationUnitOfWork.create_pending(intent, journal, artifact)` 原子持久化 intent +
+  pending journal；显式接收 `RevisionSnapshotRepository.plan` 的 artifact，并核对
+  journal.payload_ref、product/revision 身份与两份内容哈希，避免 SQLite 层复制 Files
+  Port 的 payload 派生算法；mutation/operation/idempotency 与 intent 必须一致。
 - `MutationUnitOfWork.finalize_success(metadata, audit_event, completed_at)` 原子写
   Revision metadata + completion Audit + journal completed；任何一步失败整体回滚。
 - 合同层不含 SQLite、文件、锁、时钟或入口依赖。

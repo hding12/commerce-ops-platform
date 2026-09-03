@@ -37,8 +37,8 @@
   "acceptance_criteria": [
     "只修改 allowlist；合同层只使用标准库和既有 Application DTO/Protocol，不导入 infrastructure、SQLite、Files 实现、Web、CLI、Worker 或渠道代码",
     "MutationIntentRepository 为 runtime_checkable Protocol，只提供 get(mutation_id)->MutationIntent|None，禁止公开 create/update/delete 以防绕过 UoW",
-    "MutationUnitOfWork 为 runtime_checkable Protocol，固定 create_pending(intent,journal)->MutationJournalRecord 与 finalize_success(metadata,audit_event,completed_at)->MutationJournalRecord",
-    "create_pending docstring 冻结：intent+journal 同事务，journal 必须 pending、payload_ref 非空，mutation_id/operation/idempotency 一致；冲突使用既有稳定错误类型",
+    "MutationUnitOfWork 为 runtime_checkable Protocol，固定 create_pending(intent,journal,artifact)->MutationJournalRecord 与 finalize_success(metadata,audit_event,completed_at)->MutationJournalRecord",
+    "create_pending docstring 冻结：intent+journal 同事务；artifact 必须是 Files Port plan(snapshot) 的结果，journal 必须 pending 且 payload_ref 与 artifact 相同，artifact 的 product/revision 身份和两份哈希与 intent 相同，mutation_id/operation/idempotency 一致；冲突使用既有稳定错误类型",
     "finalize_success docstring 冻结：metadata、完成 Audit、journal pending→completed 同事务；metadata.mutation_id 为目标，Audit 必须是该 mutation 的 success completion event；任一步失败整体回滚",
     "合同不读取时钟；completed_at 必须由调用方显式提供 timezone-aware 值；不定义路径、SQL 或序列化实现",
     "Protocol 属性集、签名、runtime conformance、无实现依赖和公共导出均有测试",
