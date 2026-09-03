@@ -137,12 +137,50 @@ S1-04C 在严格审查中识别出两个必须先冻结的恢复不变量，因�
 - **S1-04C1 无副作用 staging plan**：Files Port 在任何文件写入前即可确定
   `StagedRevisionArtifact/payload_ref`；`plan(snapshot)` 零 IO，后续 `stage(snapshot)`
   必须返回完全相同的 artifact。
-- **S1-04C2 Mutation Unit-of-Work**：等待 C0/C1 合入后，新增 migration 3 持久化
-  immutable intent，并提供 Application Port，把 pending intent+journal 与最终
-  Revision/Audit/journal transition 分别放在明确的原子 SQLite 事务内。
+- **S1-04C2 Mutation Unit-of-Work**：C0/C1 合入后，先并行冻结 C2A Application
+  UoW/Intent 读取合同与 C2B migration 3 immutable intent schema；再由 C2C 实现
+  SQLite UoW。pending intent+journal 与最终 Revision/Audit/journal transition
+  分别放在明确的原子 SQLite 事务内。
 
-可并行关系：C0、C1 与 S1-05B 写集不重叠，可并行；C2 依赖 C0/C1，正常提交
-执行器依赖 C2 与 S1-05B。不得为占满 Session 上限而越过该屏障。
+可并行关系：C0、C1 与 S1-05B 写集不重叠，可并行；C2A/C2B 依赖 C0/C1 且彼此
+写集不重叠，可并行；C2C 依赖 C2A/C2B。正常提交执行器依赖完整 C2 与 S1-05B。
+不得为占满 Session 上限而越过该屏障。
+
+### Task S1-04C2A: Mutation UoW Application 合同
+
+**Files:**
+- Create: `commerce-ops/src/commerce_ops/application/mutation/storage.py`
+- Modify: `commerce-ops/src/commerce_ops/application/mutation/__init__.py`
+- Test: `commerce-ops/tests/test_mutation_storage_contracts.py`
+
+- `MutationIntentRepository` 只暴露 `get(mutation_id)`，禁止脱离 UoW 单独创建、
+  更新或删除 immutable intent。
+- `MutationUnitOfWork.create_pending(intent, journal)` 原子持久化 intent + pending
+  journal；journal 必须含与 `RevisionSnapshotRepository.plan` 一致的非空
+  `payload_ref`，且 mutation/operation/idempotency 与 intent 一致。
+- `MutationUnitOfWork.finalize_success(metadata, audit_event, completed_at)` 原子写
+  Revision metadata + completion Audit + journal completed；任何一步失败整体回滚。
+- 合同层不含 SQLite、文件、锁、时钟或入口依赖。
+
+### Task S1-04C2B: migration 3 immutable intent schema
+
+**Files:**
+- Modify: `commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py`
+- Modify: `commerce-ops/tests/test_sqlite_database.py`
+
+- migration 3 只追加 `mutation_intents` 及拒绝 UPDATE/DELETE 的 immutable triggers，
+  不改写版本 1/2 的名称、SQL 或 checksum。
+- 表完整保存恢复所需的 MutationIntent 标量与 ExecutionContext（capabilities 使用
+  确定性 JSON 文本）；`mutation_id` 外键关联 journal，哈希/来源/revision_number/
+  worker triggered_by 等数据库约束 fail-closed。
+- 覆盖全新库、2→3 升级、重复 migrate、checksum、非法行、UPDATE/DELETE 拒绝与
+  迁移失败回滚。
+
+### Task S1-04C2C: SQLite Mutation UoW
+
+等待 C2A/C2B 验收合入后启动；实现两个 Port 的单一 SQLite 类，复用
+`SQLiteDatabase.transaction`，为 create_pending 与 finalize_success 分别提供真正
+的单事务原子性，并补注入失败、重复/冲突、损坏行、并发与回滚测试。
 
 ### Task S1-04C0: 完成态审计恢复证据桥
 

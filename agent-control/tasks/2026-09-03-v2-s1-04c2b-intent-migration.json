@@ -1,0 +1,44 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04c2b-intent-migration",
+  "project_dir": "commerce-ops",
+  "objective": "只追加 SQLite migration 3：持久化 immutable MutationIntent 标量与 ExecutionContext，并在数据库层拒绝 UPDATE/DELETE。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/tests/test_sqlite_database.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src/commerce_ops/application",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/database.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/repositories.py",
+    "commerce-ops/src/commerce_ops/infrastructure/files",
+    "commerce-ops/src/commerce_ops/infrastructure/audit",
+    "commerce-ops/src/commerce_ops/infrastructure/system",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    ["pytest", "-q", "tests/test_sqlite_database.py"]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；版本 1/2 的名称、SQL、语句顺序和 checksum 不变，只在 MIGRATIONS 末尾连续追加版本 3",
+    "migration 3 创建 mutation_intents：mutation_id 主键并外键关联 mutation_journal；保存 operation、actor、source、capabilities_json、request_id、idempotency_key、triggered_by、product_key、revision_id、revision_number、parent_revision_id、两份 sha256、change_reason、restored_from_revision_id",
+    "schema 对非空 token、source 枚举、revision_number>=1、64 位小写 sha256、worker 必须 triggered_by、自引用 revision 链进行 fail-closed 约束；capabilities_json 为非空确定性 JSON 文本，完整语义由 DTO/UoW 校验",
+    "为 mutation_intents 创建拒绝 UPDATE 和 DELETE 的 immutable triggers；不提供清理或级联删除",
+    "覆盖全新库直达 3、已有版本 2 升级到 3、重复 migrate、注册表连续/checksum 不漂移、合法行、关键非法行、UPDATE/DELETE 拒绝、外键关联和失败整体回滚",
+    "测试只用 tmp_path SQLite，不读写正式 data root、workspace、state、secrets、日志或媒体",
+    "定向测试与 commerce-ops 全量测试全绿；无越界文件和生成物；报告真实命令、退出码、风险及敏感路径声明"
+  ]
+}

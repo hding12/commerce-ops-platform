@@ -1,0 +1,47 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04c2a-mutation-uow-contracts",
+  "project_dir": "commerce-ops",
+  "objective": "冻结 Mutation Intent 只读 Repository 与 Mutation Unit-of-Work 的纯 Application 合同，为后续 SQLite 原子实现和恢复服务提供唯一边界。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/mutation/storage.py",
+    "commerce-ops/src/commerce_ops/application/mutation/__init__.py",
+    "commerce-ops/tests/test_mutation_storage_contracts.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src/commerce_ops/application/contracts",
+    "commerce-ops/src/commerce_ops/application/audit",
+    "commerce-ops/src/commerce_ops/application/system",
+    "commerce-ops/src/commerce_ops/application/mutation/contracts.py",
+    "commerce-ops/src/commerce_ops/application/mutation/audit.py",
+    "commerce-ops/src/commerce_ops/application/mutation/recovery.py",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    ["pytest", "-q", "tests/test_mutation_storage_contracts.py"]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；合同层只使用标准库和既有 Application DTO/Protocol，不导入 infrastructure、SQLite、Files 实现、Web、CLI、Worker 或渠道代码",
+    "MutationIntentRepository 为 runtime_checkable Protocol，只提供 get(mutation_id)->MutationIntent|None，禁止公开 create/update/delete 以防绕过 UoW",
+    "MutationUnitOfWork 为 runtime_checkable Protocol，固定 create_pending(intent,journal)->MutationJournalRecord 与 finalize_success(metadata,audit_event,completed_at)->MutationJournalRecord",
+    "create_pending docstring 冻结：intent+journal 同事务，journal 必须 pending、payload_ref 非空，mutation_id/operation/idempotency 一致；冲突使用既有稳定错误类型",
+    "finalize_success docstring 冻结：metadata、完成 Audit、journal pending→completed 同事务；metadata.mutation_id 为目标，Audit 必须是该 mutation 的 success completion event；任一步失败整体回滚",
+    "合同不读取时钟；completed_at 必须由调用方显式提供 timezone-aware 值；不定义路径、SQL 或序列化实现",
+    "Protocol 属性集、签名、runtime conformance、无实现依赖和公共导出均有测试",
+    "定向测试与 commerce-ops 全量测试全绿；无越界文件和生成物；报告真实命令、退出码、风险及敏感路径声明"
+  ]
+}
