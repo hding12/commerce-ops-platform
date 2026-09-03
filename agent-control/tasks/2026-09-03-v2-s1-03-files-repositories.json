@@ -1,0 +1,69 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-03-files-repositories",
+  "project_dir": "commerce-ops",
+  "objective": "实现 S1-01B 冻结的 Files Repository Port 与统一数据根路径层：安全布局、Revision staging/promote、内容寻址媒体 Blob、原子写与 fsync、路径越权和符号链接防护；不实现 Mutation/SQLite/Audit/入口。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/AGENTS.md",
+    "commerce-ops/src/commerce_ops/infrastructure/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/paths.py",
+    "commerce-ops/src/commerce_ops/infrastructure/files",
+    "commerce-ops/tests/test_infrastructure_paths.py",
+    "commerce-ops/tests/test_revision_file_repository.py",
+    "commerce-ops/tests/test_media_blob_repository.py",
+    "commerce-ops/tests/test_atomic_file_io.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env",
+    "commerce-ops/src/commerce_ops/application",
+    "commerce-ops/src/commerce_ops/config.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite",
+    "commerce-ops/pyproject.toml",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "ripley-ops",
+    "walmart-ops",
+    "falabella-ops",
+    "mercado-oauth-callback"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "tests/test_infrastructure_paths.py",
+      "tests/test_revision_file_repository.py",
+      "tests/test_media_blob_repository.py",
+      "tests/test_atomic_file_io.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；实现既有 RevisionSnapshotRepository 与 MediaBlobRepository Protocol，不改合同、SQLite、Mutation、Audit、Web/CLI/Worker 或既有项目",
+    "DataPaths 只从已校验 RuntimeConfig 构造，真实布局固定为 data_root/db/commerce-ops.sqlite3、revisions、media-blobs、staging/revisions；不得创建或写入 secrets_root",
+    "DataPaths 显式 initialize() 才创建 data_root 及受管目录；构造和只读属性无文件系统写副作用；创建目录后 fsync 父目录并使用限制性权限，重复 initialize 幂等",
+    "对 data_root 与 secrets_root 做真实路径再次校验，解析后相同或相互嵌套 fail-closed；受管根和受管后代不得是符号链接；所有解析结果必须保持在真实 data_root 内",
+    "product_key/revision_id 作为单路径组件时允许安全旧标识，但拒绝空值、点段、正反斜杠、NUL/控制字符和超出单组件长度；payload_ref 使用合同中的不透明 token；公开错误不得回显路径或输入值",
+    "原子文件原语在目标同目录创建 O_EXCL 临时文件，拒绝跟随符号链接，完整写入、flush/fsync、原子 os.replace、fsync 父目录；异常清理临时文件且不覆盖旧完整目标",
+    "RevisionFileRepository.stage 在非权威 staging 创建 product.json、media-manifest.json 与内部 artifact 元数据；同 product_key/revision_id+同内容幂等返回同 artifact，不同内容冲突；不得触碰权威 revisions",
+    "payload_ref 根据 product_key/revision_id 稳定派生为安全不透明 token，不包含路径内容；get_staged 必须读取并校验元数据、两份文档和哈希，损坏/缺失 fail-closed，不把绝对路径暴露给 Application",
+    "promote 先验证传入 artifact 与暂存内容完全一致，再在权威目标同级构造完整临时目录并 fsync，最后原子 rename；目标已存在且内容相同幂等成功，内容不同 ConflictError，任何失败不得留下可见半 Revision",
+    "promote 成功后 staging 及 artifact 元数据继续保留，使 promote 成功但 journal 未 completed 的恢复窗口可由 get_staged+get 判定；discard_staged 仅删除该实现创建的三个已知文件与空目录，幂等且拒绝符号链接/未知文件，不做任意递归删除",
+    "RevisionFileRepository.get 只返回两份完整且哈希自洽的 RevisionSnapshot；不存在返回 None；部分目录、额外/缺失文件、符号链接或非法 JSON 作为存储损坏 fail-closed，不静默返回半内容",
+    "MediaBlobRepository.put 只接受 bytes，哈希由内容计算；同内容幂等；同 hash 路径存在但内容不符视为存储损坏且不得覆盖；get/contains 校验参数和实际内容哈希；本阶段不提供 delete",
+    "测试覆盖所有 Protocol 语义、路径 traversal/绝对路径/符号链接逃逸、真实根别名、权限与无副作用、stage/promote/discard/get、Blob 幂等/损坏、并发同内容写和故障注入；故障后只能看到旧完整状态或新完整状态",
+    "测试只使用 tmp_path，不读取或写入正式数据根、state、secrets、媒体；不得创建项目 .venv 或 allowlist 外缓存",
+    "定向测试与 commerce-ops 全量测试全绿，compileall 与 Git 安全扫描通过；更新 commerce-ops/AGENTS.md 简述 S1-01B/S1-02 已落地及 S1-03 文件布局/边界"
+  ]
+}
