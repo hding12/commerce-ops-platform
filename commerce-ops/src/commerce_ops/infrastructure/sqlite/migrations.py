@@ -1,0 +1,286 @@
+"""版本化 schema 迁移（S1-02）。
+
+约定（V2 4.4「SQLite/文件迁移统一版本化」的 SQLite 侧落地）：
+
+- ``schema_migrations`` 台账表由运行器幂等创建（``CREATE TABLE IF NOT EXISTS``），
+  本身不占用迁移版本；版本化迁移的读取校验与逐版应用发生在**同一个 IMMEDIATE
+  事务**内，失败整批回滚、不留半版；并发 ``migrate()`` 因此串行化且幂等——
+  两个并发调用都成功，只有一个返回新应用的版本。
+- 每个迁移带稳定 ``version``、``name`` 与 ``checksum``。checksum 为语句规范化文本
+  （语句按注册顺序以换行连接）的 SHA-256，用于检测「已应用迁移与当前软件不一致」。
+- 幂等：已登记版本一律跳过，重复执行不重复写。
+- fail-closed（抛 ``ConfigurationError``，消息不含 SQL/路径/值）：
+  - 注册迁移版本本身非法（空、不从 1 开始、不连续、重复）；
+  - 台账出现当前软件不认识的版本（含由更新软件写入的**更高版本**）；
+  - 台账版本号不连续（缺失中间版本）；
+  - 已应用版本的 name/checksum 与注册表不一致（checksum 漂移）。
+
+版本 1（``create-mutation-journal-and-product-revisions``）创建：
+``mutation_journal`` 与 ``product_revisions`` 两张领域表。审计、Files 等 V2 领域表
+尚未冻结，本阶段**不创建**。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
+
+from commerce_ops.application.contracts.dto import utc_now
+from commerce_ops.application.contracts.errors import ConfigurationError
+
+from ._time import encode_datetime
+
+# ---------------------------------------------------------------- 台账表
+
+_SCHEMA_MIGRATIONS_DDL = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    INTEGER PRIMARY KEY
+               CHECK (version >= 1),
+    name       TEXT    NOT NULL CHECK (name <> ''),
+    checksum   TEXT    NOT NULL CHECK (checksum <> ''),
+    applied_at TEXT    NOT NULL
+)
+"""
+
+# ---------------------------------------------------------------- 版本 1 DDL
+
+_MUTATION_JOURNAL_DDL = """
+CREATE TABLE mutation_journal (
+    mutation_id          TEXT PRIMARY KEY NOT NULL
+                         CHECK (mutation_id <> ''),
+    operation            TEXT NOT NULL
+                         CHECK (operation <> ''),
+    status               TEXT NOT NULL
+                         CHECK (status IN ('pending', 'completed', 'needs_review')),
+    idempotency_key      TEXT
+                         CHECK (idempotency_key IS NULL OR idempotency_key <> ''),
+    payload_ref          TEXT
+                         CHECK (payload_ref IS NULL OR payload_ref <> ''),
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL,
+    completed_at         TEXT,
+    needs_review_reason  TEXT
+                         CHECK (needs_review_reason IS NULL OR needs_review_reason <> ''),
+    -- 时间线与跨字段约束由 DTO 与数据库共同防御（文本比较基于定宽 UTC 格式）。
+    CHECK (completed_at IS NULL OR status = 'completed'),
+    CHECK (status <> 'completed' OR completed_at IS NOT NULL),
+    CHECK (completed_at IS NULL OR completed_at >= created_at),
+    CHECK (needs_review_reason IS NULL OR status = 'needs_review'),
+    CHECK (status <> 'needs_review' OR needs_review_reason IS NOT NULL),
+    CHECK (updated_at >= created_at)
+)
+"""
+
+# 非空 idempotency_key 使用唯一约束（NULL 不参与，允许多条无幂等键的 pending 记录）。
+_UQ_MUTATION_JOURNAL_IDEMPOTENCY_KEY_DDL = """
+CREATE UNIQUE INDEX uq_mutation_journal_idempotency_key
+    ON mutation_journal (idempotency_key)
+    WHERE idempotency_key IS NOT NULL
+"""
+
+_PRODUCT_REVISIONS_DDL = """
+CREATE TABLE product_revisions (
+    revision_id           TEXT PRIMARY KEY NOT NULL
+                          CHECK (revision_id <> ''),
+    product_key           TEXT NOT NULL
+                          CHECK (product_key <> ''),
+    revision_number       INTEGER NOT NULL
+                          CHECK (typeof(revision_number) = 'integer')
+                          CHECK (revision_number >= 1),
+    -- 父修订 / 回滚源必须属于同一 product_key（可空复合外键，见文件底部表级
+    -- FOREIGN KEY 与 UNIQUE (product_key, revision_id)）；禁止 self-reference。
+    parent_revision_id        TEXT,
+    product_sha256            TEXT NOT NULL
+                              CHECK (length(product_sha256) = 64
+                                     AND product_sha256 NOT GLOB '*[^0-9a-f]*'),
+    media_manifest_sha256     TEXT NOT NULL
+                              CHECK (length(media_manifest_sha256) = 64
+                                     AND media_manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
+    -- Revision -> Mutation 审计链：每个修订必须引用一条存在的 journal 记录。
+    mutation_id               TEXT NOT NULL
+                              REFERENCES mutation_journal (mutation_id)
+                              CHECK (mutation_id <> ''),
+    changed_by                TEXT NOT NULL
+                              CHECK (changed_by <> ''),
+    change_reason             TEXT
+                              CHECK (change_reason IS NULL OR change_reason <> ''),
+    restored_from_revision_id TEXT,
+    created_at                TEXT NOT NULL,
+    UNIQUE (product_key, revision_number),
+    -- 复合外键父键：同一商品内 revision_id 唯一。
+    UNIQUE (product_key, revision_id),
+    FOREIGN KEY (product_key, parent_revision_id)
+        REFERENCES product_revisions (product_key, revision_id),
+    FOREIGN KEY (product_key, restored_from_revision_id)
+        REFERENCES product_revisions (product_key, revision_id),
+    CHECK (parent_revision_id IS NULL OR parent_revision_id <> revision_id),
+    CHECK (restored_from_revision_id IS NULL OR restored_from_revision_id <> revision_id)
+)
+"""
+
+# ---------------------------------------------------------------- 注册表
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaMigration:
+    """一个版本化 schema 迁移（版本、名称、语句与稳定 checksum）。"""
+
+    version: int
+    name: str
+    statements: tuple[str, ...]
+    checksum: str = field(init=False, repr=True)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 1:
+            raise ValueError("migration version must be a positive integer")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("migration name must be a non-empty string")
+        if not isinstance(self.statements, tuple) or not self.statements:
+            raise ValueError("migration statements must be a non-empty tuple")
+        for statement in self.statements:
+            if not isinstance(statement, str) or not statement.strip():
+                raise ValueError("migration statements must be non-empty SQL strings")
+        object.__setattr__(self, "name", self.name.strip())
+        object.__setattr__(
+            self,
+            "checksum",
+            hashlib.sha256("\n".join(self.statements).encode("utf-8")).hexdigest(),
+        )
+
+
+MIGRATIONS: tuple[SchemaMigration, ...] = (
+    SchemaMigration(
+        version=1,
+        name="create-mutation-journal-and-product-revisions",
+        statements=(
+            _MUTATION_JOURNAL_DDL,
+            _UQ_MUTATION_JOURNAL_IDEMPOTENCY_KEY_DDL,
+            _PRODUCT_REVISIONS_DDL,
+        ),
+    ),
+)
+
+
+def get_migrations() -> tuple[SchemaMigration, ...]:
+    """返回注册表（运行时读取，便于测试注入受控迁移集）。"""
+    return MIGRATIONS
+
+
+def current_schema_version() -> int:
+    """返回当前软件已知的最高 schema 版本（无迁移时为 0）。"""
+    migrations = get_migrations()
+    return migrations[-1].version if migrations else 0
+
+
+def _validate_migration_registry(migrations: Sequence[SchemaMigration]) -> None:
+    """注册表必须从版本 1 起连续、无重复、非空；异常 fail-closed。"""
+    if not migrations:
+        raise ConfigurationError(
+            "schema migration registry is empty",
+            details={"reason": "registry_empty"},
+        )
+    versions = [migration.version for migration in migrations]
+    if len(set(versions)) != len(versions):
+        raise ConfigurationError(
+            "schema migration registry contains duplicate versions",
+            details={"reason": "registry_duplicate_version"},
+        )
+    if versions[0] != 1:
+        raise ConfigurationError(
+            "schema migration registry versions must start at 1",
+            details={"reason": "registry_versions_must_start_at_one"},
+        )
+    if versions != list(range(1, len(versions) + 1)):
+        raise ConfigurationError(
+            "schema migration registry versions must be contiguous",
+            details={"reason": "registry_versions_not_contiguous"},
+        )
+
+
+# ---------------------------------------------------------------- 运行器
+
+_TransactionFactory = Callable[[sqlite3.Connection], AbstractContextManager[None]]
+
+
+def run_migrations(
+    conn: sqlite3.Connection,
+    *,
+    transaction: _TransactionFactory,
+) -> tuple[int, ...]:
+    """在给定连接上执行待应用迁移，返回本次新应用的版本元组（幂等、并发安全）。
+
+    并发安全策略：在 IMMEDIATE 写事务内**重新读取并校验**台账后逐版应用，事务外
+    只做幂等 bootstrap 与纯内存的注册表校验。两个并发 ``migrate()`` 因此串行化：
+    先到者应用并登记，后到者在锁内看到已应用版本后直接成功返回空元组。
+    任何 ``sqlite3.Error`` 被转换为不泄漏 SQL/路径的 ``ConfigurationError``
+    （保留原因为 ``__cause__`` 供受控日志）。
+    """
+    migrations = get_migrations()
+    _validate_migration_registry(migrations)
+    try:
+        # bootstrap：台账表幂等创建，不占迁移版本；置于事务外使失败回滚不抹掉台账。
+        conn.execute(_SCHEMA_MIGRATIONS_DDL)
+    except sqlite3.Error as exc:
+        raise ConfigurationError(
+            "schema migration failed",
+            details={"reason": "migration_failed"},
+        ) from exc
+
+    by_version: dict[int, SchemaMigration] = {m.version: m for m in migrations}
+    newly_applied: list[int] = []
+    try:
+        with transaction(conn):
+            rows = conn.execute(
+                "SELECT version, name, checksum FROM schema_migrations ORDER BY version"
+            ).fetchall()
+            applied: dict[int, tuple[str, str]] = {}
+            for row in rows:
+                applied[int(row[0])] = (str(row[1]), str(row[2]))
+
+            unknown = sorted(set(applied) - set(by_version))
+            if unknown:
+                raise ConfigurationError(
+                    "database schema was migrated by a version this software does not support",
+                    details={"reason": "unknown_schema_version", "version": unknown[0]},
+                )
+
+            versions = sorted(applied)
+            if versions != list(range(1, len(versions) + 1)):
+                raise ConfigurationError(
+                    "schema migration ledger is missing intermediate versions",
+                    details={"reason": "migration_gap"},
+                )
+
+            for version, (name, checksum) in applied.items():
+                registered = by_version[version]
+                if registered.name != name or registered.checksum != checksum:
+                    raise ConfigurationError(
+                        "applied schema migration no longer matches this software",
+                        details={"reason": "checksum_drift", "version": version},
+                    )
+
+            for migration in migrations:
+                if migration.version in applied:
+                    continue
+                for statement in migration.statements:
+                    conn.execute(statement)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, checksum, applied_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (
+                        migration.version,
+                        migration.name,
+                        migration.checksum,
+                        encode_datetime(utc_now()),
+                    ),
+                )
+                newly_applied.append(migration.version)
+        return tuple(newly_applied)
+    except sqlite3.Error as exc:
+        raise ConfigurationError(
+            "schema migration failed",
+            details={"reason": "migration_failed"},
+        ) from exc
