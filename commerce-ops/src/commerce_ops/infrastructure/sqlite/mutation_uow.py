@@ -925,9 +925,18 @@ class SQLiteMutationUnitOfWork:
                             " expectation",
                             details={"reason": "metadata_conflict"},
                         )
-                elif self._mutation_has_revision_evidence(conn, metadata.mutation_id):
+                elif (
+                    conn.execute(
+                        "SELECT 1 FROM product_revisions WHERE mutation_id = ? LIMIT 1",
+                        (metadata.mutation_id,),
+                    ).fetchone()
+                    is not None
+                ):
                     # 同 mutation 名下已存在修订身份不符的 metadata（确定性流程不可能
-                    # 产生的形态）：错误归属证据，不得补插第二条、不得完成。
+                    # 产生的形态）：错误归属证据，不得补插第二条、不得完成。证据存在性
+                    # SELECT 直接执行：读取失败（sqlite3.Error）一律向外传播，由外层
+                    # 稳定翻译为 storage error 并整体回滚，绝不把“读取失败”伪装成
+                    # “证据不存在”。
                     raise ConflictError(
                         "existing revision metadata conflicts with the deterministic"
                         " expectation",
@@ -983,20 +992,6 @@ class SQLiteMutationUnitOfWork:
             raise _storage_error() from exc
         finally:
             conn.close()
-
-    @staticmethod
-    def _mutation_has_revision_evidence(
-        conn: sqlite3.Connection, mutation_id: str
-    ) -> bool:
-        """目标 mutation 名下是否已存在任何 product_revisions 证据行（存在性探测）。"""
-        try:
-            row = conn.execute(
-                "SELECT 1 FROM product_revisions WHERE mutation_id = ? LIMIT 1",
-                (mutation_id,),
-            ).fetchone()
-            return row is not None
-        except sqlite3.Error:
-            return False
 
     # ------------------------------------------------------------ get
 

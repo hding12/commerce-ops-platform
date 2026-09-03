@@ -1041,6 +1041,38 @@ def test_resume_missing_parent_revision_is_conflict(uow_db) -> None:
     assert _count(database, "audit_events") == 0
 
 
+def test_resume_reverse_evidence_read_failure_fails_closed(
+    uow_db, fail_sql, monkeypatch
+) -> None:
+    """同 mutation 名下证据存在性 SELECT 读取失败必须 fail-closed。
+
+    目标 revision_id 查询返回缺失（窗口 A）后，对 ``SELECT 1 FROM product_revisions
+    WHERE mutation_id`` 注入 sqlite3.OperationalError：不得把“证据读取失败”伪装成
+    “证据不存在”而补插第二条 metadata —— 必须整体回滚并稳定翻译为 storage error。
+    断言不依赖错误文本分类（只查稳定 code/details）。
+    """
+    database, uow = uow_db
+    intent, journal, artifact = _intent(), _journal(), _artifact()
+    uow.create_pending(intent, journal, artifact)
+    metadata, audit, at = _resume_parts(intent, journal)
+    fail_sql(database, "SELECT 1 FROM product_revisions WHERE mutation_id")
+    with pytest.raises(CommerceOpsError) as exc_info:
+        uow.resume_success(metadata, audit, at)
+    assert exc_info.value.code is ErrorCode.INTERNAL_ERROR
+    assert exc_info.value.details == {"reason": "storage_failure"}
+    _assert_public_safe(exc_info.value, database)
+    monkeypatch.undo()
+    # 整体回滚：journal 仍 pending、metadata/audit 均未新增（不得误插第二条证据）
+    assert _journal_status(database, "mut-0001") is MutationStatus.PENDING
+    assert _count(database, "product_revisions") == 0
+    assert _count(database, "audit_events") == 0
+    # 失败后无残留，可重放成功
+    uow.resume_success(metadata, audit, at)
+    assert _journal_status(database, "mut-0001") is MutationStatus.COMPLETED
+    assert _count(database, "product_revisions") == 1
+    assert _count(database, "audit_events") == 1
+
+
 # ------------------------------------------------------------------
 # 并发
 # ------------------------------------------------------------------
