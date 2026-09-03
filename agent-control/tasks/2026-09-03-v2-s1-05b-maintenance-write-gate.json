@@ -1,0 +1,61 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-05b-maintenance-write-gate",
+  "project_dir": "commerce-ops",
+  "objective": "实现持久 MAINTENANCE_READ_ONLY Application 门禁及原子状态+审计写入：未知操作在只读态 fail-closed；只有 CLI Admin 且全部命名 precondition 通过才能显式 enable writes。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/system/write_gate.py",
+    "commerce-ops/src/commerce_ops/application/system/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/system/write_gate_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/system/__init__.py",
+    "commerce-ops/tests/test_maintenance_write_gate.py",
+    "commerce-ops/tests/test_sqlite_write_gate_repository.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src/commerce_ops/application/contracts",
+    "commerce-ops/src/commerce_ops/application/audit",
+    "commerce-ops/src/commerce_ops/application/mutation",
+    "commerce-ops/src/commerce_ops/application/system/contracts.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite",
+    "commerce-ops/src/commerce_ops/infrastructure/audit",
+    "commerce-ops/src/commerce_ops/infrastructure/locking",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "tests/test_maintenance_write_gate.py",
+      "tests/test_sqlite_write_gate_repository.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；不改 System/Audit/ExecutionContext 既有合同、migration/schema、SQLiteDatabase、依赖或入口",
+    "WriteEnablePreconditions 为 frozen+slots 命名 DTO，至少明确 migration_complete、合法 migration_report_sha256、schema_current、data_root_verified、write_lock_verified；任一 false 阻止 enable，公开错误不含路径或报告内容",
+    "MaintenanceWriteGate 每次 require_write_allowed 都实时读取持久 SystemStateRepository；maintenance 下仅精确允许 system.status/system.doctor/system.backup，未知 token 和任意前缀/后缀伪装均 fail-closed；write_enabled 只解除维护门禁，Capability 授权仍由 Use Case 负责",
+    "enable_writes 只接受 Source.CLI 且含 Capability.ADMIN 的 ExecutionContext、非空 reason、显式 event_id/aware at 与全部通过 preconditions；环境变量、服务重启或普通 Repository replace 不能绕过 Application gate",
+    "enter_maintenance 同样要求 CLI Admin，但不依赖 enable preconditions；紧急进入只读不得被当前只读/可写状态阻塞",
+    "每次切换都生成不含路径/secret 的确定性 AuditEvent；成功切换必须通过 SystemStateAuditRepository.replace_with_audit 在同一 SQLiteDatabase.transaction 内原子写 system_state 与 audit_events，任一步失败旧状态保持且无成功审计",
+    "未授权、来源错误和 precondition 失败保持原状态，并通过注入 AuditEventRepository 追加 denied/failure 事件；审计存储失败时仍不得开放写入",
+    "重复 enable/maintenance 请求的语义明确且幂等；并发切换最终只有一个完整持久状态，每次成功状态都存在对应审计，不出现状态/审计半写",
+    "测试只使用 tmp_path SQLite 与内存 fake，不读取或写入正式 data root、workspace、state、secrets、日志或媒体",
+    "定向测试和 commerce-ops 全量测试全绿；报告命令/退出码、改动文件、越界检查、风险及敏感路径未读取声明"
+  ]
+}

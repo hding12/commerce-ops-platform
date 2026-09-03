@@ -126,6 +126,55 @@ Wave 2 中，S1-04C 先冻结执行器公开面；随后 S1-04D 与 S1-05B 可�
 
 ## 4. Wave 2：执行与门禁
 
+### Wave 2 前置合同拆分
+
+S1-04C 在严格审查中识别出两个必须先冻结的恢复不变量，因此内部拆成前置合同与
+执行器两个串行批次，但在全局进度中仍计为一个 S1-04C 子项：
+
+- **S1-04C0 审计恢复证据桥**：完成态必须同时具备与 intent/journal 确定性一致的
+  Audit 事件；metadata 已存在但 Audit 缺失时只能 `resume_commit/audit_pending`，
+  不得直接 `mark_completed`。
+- **S1-04C1 无副作用 staging plan**：Files Port 在任何文件写入前即可确定
+  `StagedRevisionArtifact/payload_ref`；`plan(snapshot)` 零 IO，后续 `stage(snapshot)`
+  必须返回完全相同的 artifact。
+- **S1-04C2 Mutation Unit-of-Work**：等待 C0/C1 合入后，新增 migration 3 持久化
+  immutable intent，并提供 Application Port，把 pending intent+journal 与最终
+  Revision/Audit/journal transition 分别放在明确的原子 SQLite 事务内。
+
+可并行关系：C0、C1 与 S1-05B 写集不重叠，可并行；C2 依赖 C0/C1，正常提交
+执行器依赖 C2 与 S1-05B。不得为占满 Session 上限而越过该屏障。
+
+### Task S1-04C0: 完成态审计恢复证据桥
+
+**Files:**
+- Create: `commerce-ops/src/commerce_ops/application/mutation/audit.py`
+- Modify: `commerce-ops/src/commerce_ops/application/mutation/__init__.py`
+- Modify: `commerce-ops/src/commerce_ops/application/mutation/recovery.py`
+- Test: `commerce-ops/tests/test_mutation_audit_evidence.py`
+- Modify: `commerce-ops/tests/test_mutation_recovery_decisions.py`
+
+- `build_completion_audit_event(intent, journal)` 是无 IO 纯函数；事件 ID、时间、身份、
+  action、对象和摘要完全由持久 intent+journal 决定，不读取时钟。
+- `RecoveryFacts` 增加 Audit 证据；缺失 Audit、Audit 字段冲突、Audit 早于
+  authority/metadata 出现都必须走稳定、非敏感的恢复 reason。
+- 只有 staged/authority/metadata/Audit 全部存在且一致时才允许
+  `mark_completed/durable_complete`。
+
+### Task S1-04C1: 无副作用 staging plan
+
+**Files:**
+- Modify: `commerce-ops/src/commerce_ops/application/contracts/files.py`
+- Modify: `commerce-ops/src/commerce_ops/infrastructure/files/revision_repository.py`
+- Modify: `commerce-ops/tests/test_files_contracts.py`
+- Modify: `commerce-ops/tests/test_revision_file_repository.py`
+
+- `RevisionSnapshotRepository.plan(snapshot)` 返回确定性 `StagedRevisionArtifact`，
+  不创建目录、不读取/写入文件，也不要求 data root 已初始化。
+- `stage(snapshot)` 必须复用同一 plan 规则并返回严格相同 artifact；同一
+  product/revision 的 payload_ref 稳定，不把路径内容写入 token。
+- 这是对 S1-01B Files Port 的唯一加法式扩展；不得改变既有 stage/promote/get/
+  discard 行为和错误码。
+
 ### Task S1-04C: Mutation 正常提交执行器
 
 **Files:**
@@ -143,6 +192,9 @@ Wave 2 中，S1-04C 先冻结执行器公开面；随后 S1-04D 与 S1-05B 可�
 7. promote 权威 Revision；在 SQLite 事务语义允许范围内追加 Revision metadata 与 Audit。
 8. journal 标记 completed；成功后再尽力清理 staging，清理失败不得把已完成事务改成失败。
 9. 任一步失败保留足够恢复证据，不伪造 completed。
+
+实施顺序：先完成 C0/C1/C2 前置合同，再实现本节执行器；不得在缺少预计算
+payload_ref、Audit 恢复证据或原子 intent 持久化时提前编码执行器。
 
 测试用内存 fake/临时 SQLite/临时 Files 注入每一个边界；不得 monkeypatch 掉核心不变量。
 

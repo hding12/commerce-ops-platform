@@ -1,0 +1,56 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04c0-audit-recovery-evidence",
+  "project_dir": "commerce-ops",
+  "objective": "补齐 Mutation 完成态的审计恢复证据：新增确定性 completion Audit 构造器，把 AuditEvent 纳入 RecoveryFacts 与恢复真值表；只有 authority、metadata、audit 全部一致时才能 durable_complete。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/mutation/audit.py",
+    "commerce-ops/src/commerce_ops/application/mutation/__init__.py",
+    "commerce-ops/src/commerce_ops/application/mutation/recovery.py",
+    "commerce-ops/tests/test_mutation_audit_evidence.py",
+    "commerce-ops/tests/test_mutation_recovery_decisions.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src/commerce_ops/application/contracts",
+    "commerce-ops/src/commerce_ops/application/audit",
+    "commerce-ops/src/commerce_ops/application/system",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "tests/test_mutation_audit_evidence.py",
+      "tests/test_mutation_recovery_decisions.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist，不修改 AuditEvent/RevisionMetadata/Journal 既有合同、基础设施、依赖或架构文档",
+    "build_completion_audit_event 为标准库纯函数且不读时钟；只接受已校验 MutationIntent 与 pending MutationJournalRecord，并校验 mutation/operation/idempotency 一致",
+    "completion Audit 的 event_id 由 mutation_id 与固定 purpose 经 SHA-256 稳定派生，不直接拼接动态标识；actor/source/request_id/triggered_by 来自 intent.context，action 等于 intent.operation，object_type 固定 mutation，object_id 等于 mutation_id",
+    "completion Audit 的 occurred_at 固定等于 journal.created_at；result 固定 success；change_summary 只含 product/revision 身份、revision_number 与内容哈希等非敏感确定性字段；repr 不泄漏动态值",
+    "RecoveryFacts 增加 AuditEvent 或 None 且 repr 只显示存在性；只有 staged/authority/metadata/audit 全部存在并与 intent/journal 逐字段一致时 durable_complete",
+    "metadata 完整但 audit 缺失返回 resume_commit/audit_pending；audit 字段冲突、audit 无 authority、audit 无 metadata 分别进入稳定非敏感 needs_review reason，绝不直接 mark_completed",
+    "真值表覆盖 audit 缺失、身份/来源/action/object/result/time/summary 冲突、早到与完整一致；相同事实重复决策完全确定",
+    "测试只使用内存对象，不读取或写入正式 data root、workspace、state、secrets、日志或媒体",
+    "定向测试和 commerce-ops 全量测试全绿；报告命令/退出码、改动文件、越界检查、风险及敏感路径未读取声明"
+  ]
+}

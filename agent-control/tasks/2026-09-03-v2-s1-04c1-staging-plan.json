@@ -1,0 +1,57 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04c1-staging-plan",
+  "project_dir": "commerce-ops",
+  "objective": "为 Files Port 增加无副作用、确定性的 Revision staging plan，使 Mutation 在任何文件写入前获得与 stage 完全一致的 opaque payload_ref/artifact。",
+  "mode": "write",
+  "thinking": "medium",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/contracts/files.py",
+    "commerce-ops/src/commerce_ops/infrastructure/files/revision_repository.py",
+    "commerce-ops/tests/test_files_contracts.py",
+    "commerce-ops/tests/test_revision_file_repository.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src/commerce_ops/application/mutation",
+    "commerce-ops/src/commerce_ops/application/audit",
+    "commerce-ops/src/commerce_ops/application/system",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite",
+    "commerce-ops/src/commerce_ops/infrastructure/locking",
+    "commerce-ops/src/commerce_ops/infrastructure/paths.py",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "tests/test_files_contracts.py",
+      "tests/test_revision_file_repository.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；这是对冻结 Files Port 的单一加法式扩展，不改已有方法签名、异常类型、错误码或物理布局",
+    "RevisionSnapshotRepository 新增 plan(snapshot)->StagedRevisionArtifact；runtime_checkable Protocol 属性集和合同测试同步更新",
+    "RevisionFileRepository.plan 构造零文件系统副作用，不调用 require_ready，不创建/读取/写入目录或文件；data root 未 initialize 时仍可从已校验 snapshot 计算 artifact",
+    "plan 的 payload_ref 继续由 product_key+NUL+revision_id 稳定 SHA-256 派生，保持 stage-前缀 opaque token，不含路径内容；哈希只能来自 snapshot 内容",
+    "stage 内部复用 plan 结果作为唯一 artifact 规则；plan(snapshot)==stage(snapshot)，重复 plan 确定相等，异常 stage 不改变 plan",
+    "测试证明 plan 前后受管目录、文件数和内容 hash 不变，并覆盖不同 cwd、未初始化根、同身份不同内容、类型错误、重复调用与 protocol conformance",
+    "既有 stage/promote/get/discard 及路径越权、symlink、原子写测试全部保持通过",
+    "测试只使用 tmp_path，不读取或写入正式 data root、workspace、state、secrets、日志或媒体",
+    "定向测试和 commerce-ops 全量测试全绿；报告命令/退出码、改动文件、越界检查、风险及敏感路径未读取声明"
+  ]
+}
