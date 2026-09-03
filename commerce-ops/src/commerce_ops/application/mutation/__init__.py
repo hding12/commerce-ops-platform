@@ -1,9 +1,11 @@
-"""V2 Application Mutation 包（S1-04A + S1-04C0/C1 + S1-04C2A + S1-04C，V2 设计 4.1 / 6.2 / 6.3）。
+"""V2 Application Mutation 包（S1-04A + S1-04C0/C1 + S1-04C2A + S1-04C + S1-04D0A，V2 设计 4.1 / 6.2 / 6.3）。
 
 S1-04A 冻结**纯 Mutation 应用合同与确定性恢复决策**；S1-04C0 追加**完成态 Audit
 恢复证据桥**；S1-04C2A 追加 **Mutation UoW / Intent 只读存储 Port**（纯合同，无
-实现）；S1-04C 落地**唯一正常提交执行器**（``MutationExecutor``）。本包**不包含**
-锁、存储实现或入口（分别属 S1-04B、S1-04C2C、S1-05 与后续阶段）。
+实现）；S1-04C 落地**唯一正常提交执行器**（``MutationExecutor``）；S1-04D0A 追加
+**启动恢复专用 UoW Port**（``MutationRecoveryUnitOfWork``，纯合同，与正常提交
+UoW 分离、不放松其严格 INSERT 语义）。本包**不包含**锁、存储实现或入口（分别属
+S1-04B、S1-04C2C、S1-05 与后续阶段）。
 
 公共符号：
 
@@ -24,6 +26,13 @@ S1-04A 冻结**纯 Mutation 应用合同与确定性恢复决策**；S1-04C0 追
   ``finalize_success`` 两个单事务原子合同；artifact 必须是 Files Port
   ``plan(snapshot)`` 的结果，UoW 不自行派生 payload_ref；completed_at 由调用方
   显式提供，合同不读取时钟）。
+- ``recovery_storage`` 子模块（S1-04D0A）：``MutationRecoveryUnitOfWork`` ——
+  启动恢复专用 UoW Port，公共面只暴露
+  ``resume_success(metadata, audit_event, completed_at)``：同一事务内读 pending
+  journal + immutable intent，metadata / audit **缺失则插入、已存在则与确定性
+  预期逐字段精确一致**（不重复插入 / 不改写），最后 journal pending→completed；
+  与正常提交 ``MutationUnitOfWork`` 分离，**不修改、不放松** storage.py 的严格
+  INSERT 语义（正常提交路径不得经恢复 Port 放宽）。
 - ``executor`` 子模块（S1-04C）：``MutationExecutor`` —— 唯一正常提交执行器，
   把 Capability、维护门禁、全局写锁、线性 Revision 乐观并发、幂等重放、Files
   两阶段写入与 Mutation UoW 串成固定可恢复流程；四个最小 runtime_checkable 注入
@@ -49,6 +58,7 @@ from .executor import (
     MutationWriteLock,
 )
 from .recovery import RecoveryAction, RecoveryDecision, RecoveryFacts, decide_recovery
+from .recovery_storage import MutationRecoveryUnitOfWork
 from .storage import MutationIntentRepository, MutationUnitOfWork
 
 __all__ = [
@@ -62,6 +72,7 @@ __all__ = [
     "decide_recovery",
     "MutationIntentRepository",
     "MutationUnitOfWork",
+    "MutationRecoveryUnitOfWork",
     "MutationExecutor",
     "MutationWriteLock",
     "MutationWriteGate",
