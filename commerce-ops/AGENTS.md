@@ -25,11 +25,12 @@ commerce-ops/
     config.py                 # S1-01：RuntimeMode/RuntimeConfig，仅解析两个数据根环境变量
     application/
       __init__.py
-      contracts/              # S1-01：纯合同层（只用 Python 标准库）
+      contracts/              # S1-01/01b：纯合同层（只用 Python 标准库）
         capabilities.py       # Capability/Role 与四角色→能力映射（V2 5.2）
         context.py            # ExecutionContext / Source（V2 2.2）
         errors.py             # 稳定机器错误码与安全公开错误模型
         dto.py                # DTO 公开序列化与时间约定
+        files.py              # S1-01b：文件侧 Port（RevisionSnapshot/MediaBlob 等）
         revisions.py          # RevisionMetadata（V2 6.3）
         mutations.py          # MutationStatus / MutationJournalRecord（V2 4.1/6.2）
         repositories.py       # Repository Port（仅 typing.Protocol，无实现）
@@ -40,12 +41,12 @@ commerce-ops/
 后续阶段写入约定（以实施计划为准，写入前必须冻结/确认合同）：
 
 - S1-02：`src/commerce_ops/infrastructure/sqlite/`（实现本文 contracts 的 Repository Port）。
-- S1-03：`src/commerce_ops/infrastructure/files/`、`.../paths.py`（数据根真实路径/符号链接/原子写）。
+- S1-03：`src/commerce_ops/infrastructure/files/`、`.../paths.py`（数据根真实路径/符号链接/原子写；实现 `contracts/files.py` 冻结的 `RevisionSnapshotRepository`/`MediaBlobRepository`）。
 - S1-04：`src/commerce_ops/application/mutation/`、`.../infrastructure/journal/`、`.../locking/`。
 - S1-05：`.../infrastructure/audit/`、`.../application/system/`（MAINTENANCE_READ_ONLY 持久门禁）。
 - S7-01：`src/commerce_ops/cli/`（统一 `commerce-ops` 命令）。
 
-## 3. S1-01 已冻结合同清单（只读，修改须 Codex 审核）
+## 3. S1-01/01b 已冻结合同清单（只读，修改须 Codex 审核）
 
 ### 3.1 Capability 与角色（V2 5.2）
 
@@ -84,6 +85,19 @@ commerce-ops/
 - `RuntimeConfig.from_env()` 只解析 `COMMERCE_OPS_DATA_ROOT` 与 `COMMERCE_OPS_SECRETS_ROOT`；缺失、空值、非绝对路径、两值相同、相互嵌套、含控制字符一律 fail-closed（`configuration_error`）。
 - 只做词法解析：**不创建目录、不读取目录内容、不触碰符号链接**；公开错误不含路径值。
 - 模式默认 `RuntimeMode.MAINTENANCE_READ_ONLY`（新系统首启只读；`write_enabled` 仅可由 S1-05 的 Admin 持久门禁显式进入，**不由任何环境变量解析**）。
+
+### 3.7 文件侧 Revision / 媒体 Blob Port（S1-01b，V2 6.3 / 10.1）
+
+S1-01b 补齐文件侧 Application Port（`files.py`）：S1-03 实现本层抽象，S1-04
+（Mutation / journal / 崩溃恢复执行器）只消费 Application Port；**仍无任何文件
+IO / 路径解析 / 符号链接 / 原子写实现**。
+
+- `RevisionSnapshot` 不可变内容 DTO（V2 6.3 完整 JSON 快照 + Blob Manifest）：`product_key`/`revision_id` + `product_json`/`media_manifest_json`（不可变 bytes，构造时做**严格** UTF-8 JSON object 校验；空文档/非 UTF-8/非法 JSON/顶层非 object、非有限常量 `NaN`/`Infinity`/`-Infinity`（含 `1e999` 溢出形态）与**任意层级重复键**一律拒绝）。SHA-256 为**由内容计算**的只读属性（`product_sha256`/`media_manifest_sha256`，小写 64 位十六进制）；构造参数中不存在哈希字段，**不接受调用方提供或覆盖哈希**。
+- `StagedRevisionArtifact` 不可变恢复引用：`payload_ref`/`product_key`/`revision_id`/`product_sha256`/`media_manifest_sha256`；sha256 走既有校验规则。`payload_ref` 冻结为**真正不透明 token**（模式 `^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$`）：不含 `/`、`\`、`:`、空白，拒绝绝对路径与目录遍历形态，**应用层不得当路径解析**；示例 `stage-rev-0001`。
+- `RevisionSnapshotRepository` 仅 runtime_checkable Protocol（无实现）：`stage`/`get_staged`/`promote`/`discard_staged`/`get`。`stage` 只创建**非权威**临时产物；`promote` 由实现保证**原子 + 幂等同内容 + 冲突拒绝**（内容不同抛 `ConflictError`、暂存缺失抛 `NotFoundError`）；`get` 不存在返回 None。
+- `MediaBlobRepository` 仅 runtime_checkable Protocol（无实现）：`put`/`get`/`contains`。Blob 以内容 SHA-256 寻址，`put` 接受 bytes 并返回计算出的哈希，同内容幂等；**本阶段不提供 delete**。
+- 崩溃恢复桥接：S1-04 把 `artifact.payload_ref` 原样写入 `MutationJournalRecord.payload_ref`；恢复时经 `get_staged(payload_ref)` 取回 artifact，再按内容哈希与权威侧 `get` 结果决定 promote 或判定已完成（幂等，不重复写正式数据）。
+- 四个符号已从 `commerce_ops.application.contracts` 公共面显式导出；语义细节以 `files.py` docstring 为准。快照/引用是 Application↔Infrastructure 内部合同值，不经 Web/CLI 公开序列化（不提供 `to_public`）。
 
 ## 4. 数据根、运行态与敏感边界
 

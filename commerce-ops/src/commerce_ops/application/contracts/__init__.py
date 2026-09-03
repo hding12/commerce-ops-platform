@@ -35,6 +35,12 @@ from .errors import (
     UnauthenticatedError,
     ValidationFailedError,
 )
+from .files import (
+    MediaBlobRepository,
+    RevisionSnapshot,
+    RevisionSnapshotRepository,
+    StagedRevisionArtifact,
+)
 from .mutations import MutationJournalRecord, MutationStatus
 from .repositories import MutationJournalRepository, RevisionMetadataRepository
 from .revisions import RevisionMetadata
@@ -76,6 +82,11 @@ __all__ = [
     # mutations
     "MutationStatus",
     "MutationJournalRecord",
+    # files（S1-01b：文件侧 Port）
+    "RevisionSnapshot",
+    "StagedRevisionArtifact",
+    "RevisionSnapshotRepository",
+    "MediaBlobRepository",
     # repositories
     "MutationJournalRepository",
     "RevisionMetadataRepository",
