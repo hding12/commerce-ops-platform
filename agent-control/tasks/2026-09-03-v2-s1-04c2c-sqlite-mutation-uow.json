@@ -1,0 +1,47 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-03-v2-s1-04c2c-sqlite-mutation-uow",
+  "project_dir": "commerce-ops",
+  "objective": "实现 MutationIntentRepository 与 MutationUnitOfWork 的单一 SQLite 实现，保证 pending intent+journal 和成功 finalize 两个事务边界各自原子、可恢复、fail-closed。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/mutation_uow.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_sqlite_mutation_uow.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "commerce-ops/src/commerce_ops/application",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/database.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/repositories.py",
+    "commerce-ops/src/commerce_ops/infrastructure/files",
+    "commerce-ops/src/commerce_ops/infrastructure/audit",
+    "commerce-ops/src/commerce_ops/infrastructure/system",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/AGENTS.md",
+    "plans",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops"
+  ],
+  "verification_commands": [
+    ["pytest", "-q", "tests/test_sqlite_mutation_uow.py"]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist；实现类同时满足 MutationIntentRepository 与 MutationUnitOfWork runtime Protocol，不修改任何已冻结 Application、migration、SQLiteDatabase 或既有 Repository",
+    "create_pending 严格校验 intent/journal/artifact 类型与合同全部关联字段；经单一 SQLiteDatabase.transaction 插入 pending journal 与 immutable intent，任一步失败整体回滚，不留下单侧记录",
+    "capabilities_json 以按 capability.value 排序、无多余空白的 JSON array 确定性编码；get 对 JSON 形状、排序、重复、未知能力、DTO 字段和关联行损坏 fail-closed，公开错误不泄漏 SQL、路径或动态值",
+    "finalize_success 在事务内先读取并校验 pending journal+intent；metadata 必须与 intent/journal 的身份、序号、父链、哈希、actor、reason、restore 和 created_at 全部一致；audit_event 必须与 build_completion_audit_event(intent,journal) 完全一致",
+    "finalize_success 使用同一 SQLiteDatabase.transaction 写 product_revisions、audit_events 并原子更新 journal pending→completed；completed_at 显式 aware 且不早于 journal.created_at；任一步失败旧 pending/无 metadata/无 audit",
+    "冲突分类至少覆盖 mutation_id、idempotency_key、revision_id/序号、重复 event_id、缺失/非 pending journal；使用既有 ConflictError、IdempotencyConflictError、NotFoundError、InvalidStateError 或稳定 ConfigurationError，不解析 SQLite 错误文本",
+    "测试覆盖成功读写、Web/CLI/Worker context roundtrip、Unicode token、确定性 capability 编码、每个写边界注入失败回滚、损坏行、重复/冲突、并发 create/finalize、无时钟读取和 protocol conformance",
+    "测试只用 tmp_path SQLite；定向与 commerce-ops 全量测试全绿；无越界文件和生成物；报告真实命令、退出码、风险及敏感路径声明"
+  ]
+}
