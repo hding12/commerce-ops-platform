@@ -1,13 +1,17 @@
-"""core.v2 确定性 canonical 序列化与严格反序列化（S2-01A）。
+"""core.v2 确定性 canonical 序列化与严格反序列化（S2-01A，验收修正版）。
 
 合同要点：
 
 - ``product_to_dict`` 输出 canonical dict；映射/集合输出稳定排序
   （字段声明按 key 排序、facts 按 key 排序、维度按固定 color→size 顺序）。
+  Product 正式身份含 product_id/product_key/legacy_key/product_type_key/
+  adapter_version；Variant 含 legacy_key。
 - ``product_to_json`` 输出紧凑、键排序、无多余空白的确定性 JSON 文本。
 - ``product_from_dict`` / ``product_from_json`` 严格反序列化：未知字段、
   缺失必填键、坏 enum、重复键（JSON 层用 object_pairs_hook 检测）、类型漂移
   与内容非法一律 fail-closed，抛出带稳定 code/字段路径的安全 ``DomainError``。
+  duplicate_key 错误使用**固定安全 message**，绝不回显任意输入键文本。
+- FieldValue 不保存 raw_input：Revision 只含最终 es-CL 规范值与声明状态。
 - 不读取文件/网络/SQLite；SKU 字符串只透传校验，不拆解推导事实。
 """
 
@@ -16,6 +20,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from typing import Final
+
 from .enums import (
     Confidence,
     FieldState,
@@ -41,19 +46,20 @@ from .models import (
 )
 
 _PRODUCT_KEYS: Final[tuple[str, ...]] = (
-    "product_id", "product_key", "name", "status", "fields",
-    "styles", "supplementary_facts")
+    "product_id", "product_key", "legacy_key", "product_type_key",
+    "adapter_version", "name", "status", "fields", "styles",
+    "supplementary_facts")
 _STYLE_KEYS: Final[tuple[str, ...]] = ("style_id", "style_key", "status",
                                        "fields", "variants")
 _VARIANT_KEYS: Final[tuple[str, ...]] = (
-    "variant_id", "variant_key", "status", "dimensions", "sku", "fields",
-    "detail_media_refs")
+    "variant_id", "variant_key", "legacy_key", "status", "dimensions", "sku",
+    "fields", "detail_media_refs")
 _DIMS_KEYS: Final[tuple[str, ...]] = ("color", "size")
 _SKU_KEYS: Final[tuple[str, ...]] = ("internal_sku", "basis")
 _BASIS_KEYS: Final[tuple[str, ...]] = ("style_key", "color", "size")
 _MEDIA_KEYS: Final[tuple[str, ...]] = ("sha256", "filename")
 _FORMAL_TEXT_KEYS: Final[tuple[str, ...]] = ("locale", "value")
-_FIELD_VALUE_KEYS: Final[tuple[str, ...]] = ("state", "value", "raw_input")
+_FIELD_VALUE_KEYS: Final[tuple[str, ...]] = ("state", "value")
 _FACT_KEYS: Final[tuple[str, ...]] = (
     "key", "name_es", "value_es", "explanation_zh", "source", "confidence")
 
@@ -82,8 +88,7 @@ def field_value_to_dict(value: FieldValue) -> dict[str, object]:
         encoded = list(value.value)
     else:
         encoded = value.value
-    return {"state": value.state.value, "value": encoded,
-            "raw_input": value.raw_input}
+    return {"state": value.state.value, "value": encoded}
 
 
 def sku_ref_to_dict(value: SkuRef | None) -> dict[str, object] | None:
@@ -120,6 +125,7 @@ def variant_to_dict(value: Variant) -> dict[str, object]:
     return {
         "variant_id": value.variant_id,
         "variant_key": value.variant_key,
+        "legacy_key": value.legacy_key,
         "status": value.status.value,
         "dimensions": dims_to_dict(value.dimensions),
         "sku": sku_ref_to_dict(value.sku),
@@ -146,6 +152,9 @@ def product_to_dict(value: Product) -> dict[str, object]:
     return {
         "product_id": value.product_id,
         "product_key": value.product_key,
+        "legacy_key": value.legacy_key,
+        "product_type_key": value.product_type_key,
+        "adapter_version": value.adapter_version,
         "name": formal_text_to_dict(value.name),
         "status": value.status.value,
         "fields": {key: field_value_to_dict(fv)
@@ -193,6 +202,18 @@ def _parse_enum(node: object, path: str, lookup: Mapping[str, object]) -> object
     return member
 
 
+def _parse_bool(node: object, path: str) -> bool:
+    if not isinstance(node, bool):
+        _fail(path, "invalid_type", "expected a boolean value")
+    return node
+
+
+def _parse_str(node: object, path: str) -> str:
+    if not isinstance(node, str):
+        _fail(path, "invalid_type", "expected a string value")
+    return node
+
+
 def _parse_formal_text(node: object, path: str) -> FormalText:
     obj = _require_exact_keys(node, _FORMAL_TEXT_KEYS, path)
     locale = _parse_enum(obj["locale"], f"{path}.locale", _LOCALES)
@@ -218,9 +239,8 @@ def _parse_field_value(node: object, path: str) -> FieldValue:
         value = _parse_declared_value(obj["value"], f"{path}.value")
     else:
         value = obj["value"]
-    raw_input = obj["raw_input"]
     try:
-        return FieldValue(state, value=value, raw_input=raw_input)  # type: ignore[arg-type]
+        return FieldValue(state, value=value)  # type: ignore[arg-type]
     except InvalidArgumentError:
         _fail(path, "invalid_value", "invalid field value declaration")
 
@@ -280,6 +300,7 @@ def _parse_media_refs(node: object, path: str) -> tuple[MediaRef, ...]:
 
 def _parse_variant(node: object, path: str) -> Variant:
     obj = _require_exact_keys(node, _VARIANT_KEYS, path)
+    legacy_key = _parse_bool(obj["legacy_key"], f"{path}.legacy_key")
     status = _parse_enum(obj["status"], f"{path}.status", _ITEM_STATUSES)
     dims = _parse_dims(obj["dimensions"], f"{path}.dimensions")
     sku_ref = _parse_sku(obj["sku"], f"{path}.sku")
@@ -290,6 +311,7 @@ def _parse_variant(node: object, path: str) -> Variant:
         return Variant(
             variant_id=obj["variant_id"],
             variant_key=obj["variant_key"],
+            legacy_key=legacy_key,
             status=status,
             dimensions=dims,
             fields=fields,
@@ -341,6 +363,9 @@ def product_from_dict(mapping: Mapping[str, object]) -> Product:
     obj = _require_exact_keys(mapping, _PRODUCT_KEYS, "")
     name = _parse_formal_text(obj["name"], "name")
     status = _parse_enum(obj["status"], "status", _PRODUCT_STATUSES)
+    legacy_key = _parse_bool(obj["legacy_key"], "legacy_key")
+    product_type_key = _parse_str(obj["product_type_key"], "product_type_key")
+    adapter_version = _parse_str(obj["adapter_version"], "adapter_version")
     fields = _parse_fields(obj["fields"], "fields")
     if not isinstance(obj["styles"], list):
         _fail("styles", "invalid_type", "expected a JSON array")
@@ -350,15 +375,24 @@ def product_from_dict(mapping: Mapping[str, object]) -> Product:
         _fail("supplementary_facts", "invalid_type", "expected a JSON array")
     facts = tuple(_parse_fact(item, f"supplementary_facts[{index}]")
                   for index, item in enumerate(obj["supplementary_facts"]))
-    return Product(
-        product_id=obj["product_id"],
-        product_key=obj["product_key"],
-        name=name,
-        status=status,
-        fields=fields,
-        styles=styles,
-        supplementary_facts=facts,
-    )
+    try:
+        return Product(
+            product_id=obj["product_id"],
+            product_key=obj["product_key"],
+            product_type_key=product_type_key,
+            adapter_version=adapter_version,
+            legacy_key=legacy_key,
+            name=name,
+            status=status,
+            fields=fields,
+            styles=styles,
+            supplementary_facts=facts,
+        )
+    except ValidationFailedError:
+        raise  # 语义不变量（重复身份等）保持其聚合 issue 原样上抛
+    except InvalidArgumentError as exc:
+        _fail(exc.field or "", "invalid_value",
+              "invalid product document value")
 
 
 # ---------------------------------------------------------------------------
@@ -374,7 +408,7 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, object]]) -> dict[str, object
     result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
-            raise _DuplicateKeyError(key)
+            raise _DuplicateKeyError
         result[key] = value
     return result
 
@@ -382,16 +416,18 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, object]]) -> dict[str, object
 def product_from_json(text: str) -> Product:
     """strict canonical JSON → Product。
 
-    对 JSON 文本使用 object_pairs_hook 拒绝**任意层级**重复键；语法错误只暴露
-    安全消息（msg + 位置数字），不回显输入正文。
+    对 JSON 文本使用 object_pairs_hook 拒绝**任意层级**重复键；duplicate_key
+    与 malformed_json 错误只暴露固定安全 message（不回显键名、输入正文或
+    位置附带的正文片段），杜绝泄露超长/敏感输入。
     """
     if not isinstance(text, str):
         raise InvalidArgumentError("JSON document must be a string",
                                    field="", details={"reason": "invalid_type"})
     try:
         document = json.loads(text, object_pairs_hook=_reject_duplicate_pairs)
-    except _DuplicateKeyError as exc:
-        _fail("", "duplicate_key", f"JSON object contains duplicate key {exc.args[0]!r}")
+    except _DuplicateKeyError:
+        _fail("", "duplicate_key",
+              "JSON object contains a duplicate key")
     except json.JSONDecodeError as exc:
         _fail("", "malformed_json",
               f"invalid JSON document at character {exc.pos}")

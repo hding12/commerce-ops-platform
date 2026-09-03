@@ -57,6 +57,10 @@ _FIELD_KEY_MAX: Final[int] = 64
 _EXPLANATION_MAX: Final[int] = 2000
 _FILENAME_MAX: Final[int] = 255
 _FACT_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_PRODUCT_TYPE_KEY_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[a-z][a-z0-9_-]{0,63}$")
+_ADAPTER_VERSION_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SKU_RE: Final[re.Pattern[str]] = re.compile(
     r"^[A-Z]{2,5}-[0-9]{4,}-(?:[A-Z0-9]{1,5}-)*[A-Z0-9]{1,5}$")
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
@@ -116,6 +120,56 @@ def _clean_field_key(value: object, *, field: str) -> str:
     if not _FACT_KEY_RE.fullmatch(stripped):
         raise InvalidArgumentError("field key must match lowercase snake_case",
                                    field=field, details={"reason": "invalid_format"})
+    return stripped
+
+
+def _clean_legacy_key(value: object, *, field: str, max_length: int) -> str:
+    """旧标识原样保留（legacy_key=True）：不 trim、不大小写转换。
+
+    旧 product_key/variant_key 是逻辑标识而非文件路径，允许空格/括号等
+    逻辑字符；仍拒绝空值（含纯空白）、控制字符与超长。
+    """
+    if not isinstance(value, str):
+        raise InvalidArgumentError(f"{field} must be a string",
+                                   field=field, details={"reason": "invalid_type"})
+    if not value.strip():
+        raise InvalidArgumentError(f"{field} must not be empty",
+                                   field=field, details={"reason": "empty"})
+    if _has_control(value):
+        raise InvalidArgumentError(
+            f"{field} must not contain control characters",
+            field=field, details={"reason": "control_chars"})
+    if len(value) > max_length:
+        raise InvalidArgumentError(f"{field} is too long",
+                                   field=field, details={"reason": "too_long"})
+    return value
+
+
+def _clean_product_type_key(value: object) -> str:
+    """product_type_key：稳定小写 slug（``^[a-z][a-z0-9_-]{0,63}$``）。"""
+    if not isinstance(value, str):
+        raise InvalidArgumentError("product_type_key must be a string",
+                                   field="product_type_key",
+                                   details={"reason": "invalid_type"})
+    stripped = value.strip()
+    if not _PRODUCT_TYPE_KEY_RE.fullmatch(stripped):
+        raise InvalidArgumentError(
+            "product_type_key must be a stable lowercase slug",
+            field="product_type_key", details={"reason": "invalid_format"})
+    return stripped
+
+
+def _clean_adapter_version(value: object) -> str:
+    """adapter_version：非空稳定字符串（字母/数字/点/横线/下划线）。"""
+    if not isinstance(value, str):
+        raise InvalidArgumentError("adapter_version must be a string",
+                                   field="adapter_version",
+                                   details={"reason": "invalid_type"})
+    stripped = value.strip()
+    if not _ADAPTER_VERSION_RE.fullmatch(stripped):
+        raise InvalidArgumentError(
+            "adapter_version must be a stable non-empty version string",
+            field="adapter_version", details={"reason": "invalid_format"})
     return stripped
 
 
@@ -363,12 +417,13 @@ class SupplementalFact:
 
 @dataclass(frozen=True, slots=True, init=False)
 class Variant:
-    """商品内变体：稳定标识、活动/归档状态、身份维度、字段声明、
-    可选只读 SKU 引用、有序详情图引用列表。
+    """商品内变体：稳定标识、legacy 标记、活动/归档状态、身份维度、
+    字段声明、可选只读 SKU 引用、有序详情图引用列表。
     """
 
     variant_id: str
     variant_key: str
+    legacy_key: bool
     status: ItemStatus
     dimensions: VariantDims
     fields: Mapping[str, FieldValue]
@@ -376,6 +431,7 @@ class Variant:
     detail_media_refs: tuple[MediaRef, ...]
 
     def __init__(self, variant_id: str, variant_key: str, *,
+                 legacy_key: bool = False,
                  status: ItemStatus = ItemStatus.ACTIVE,
                  dimensions: VariantDims | None = None,
                  fields: Mapping[str, FieldValue] | None = None,
@@ -383,8 +439,16 @@ class Variant:
                  detail_media_refs: Sequence[MediaRef] = ()) -> None:
         cleaned_id = _clean_identity_token(variant_id, field="variant_id",
                                            max_length=_ID_MAX)
-        cleaned_key = _clean_identity_token(variant_key, field="variant_key",
+        if not isinstance(legacy_key, bool):
+            raise InvalidArgumentError("legacy_key must be a bool",
+                                       field="legacy_key",
+                                       details={"reason": "invalid_type"})
+        if legacy_key:
+            cleaned_key = _clean_legacy_key(variant_key, field="variant_key",
                                             max_length=_KEY_MAX)
+        else:
+            cleaned_key = _clean_identity_token(variant_key, field="variant_key",
+                                                max_length=_KEY_MAX)
         if not isinstance(status, ItemStatus):
             raise InvalidArgumentError("variant status must be an ItemStatus member",
                                        field="status",
@@ -407,6 +471,7 @@ class Variant:
             media_items.append(item)
         object.__setattr__(self, "variant_id", cleaned_id)
         object.__setattr__(self, "variant_key", cleaned_key)
+        object.__setattr__(self, "legacy_key", legacy_key)
         object.__setattr__(self, "status", status)
         object.__setattr__(self, "dimensions", resolved_dims)
         object.__setattr__(self, "fields",
@@ -456,12 +521,18 @@ class Style:
 class Product:
     """商品聚合体（渠道无关，S2-01A 纯领域模型）。
 
+    正式身份 = product_id + product_key + product_type_key + adapter_version
+    （Revision 需按 (product_type_key, adapter_version) 精确定位历史校验）。
     构造即完整校验结构不变量；实例不可变；生命周期转换/归档/恢复均为返回新
-    实例的纯函数。正式对象不提供物理删除 API。
+    实例的纯函数。正式对象不提供物理删除 API。legacy_key=True 时 product_key
+    原样保留（不 trim/不转换大小写，允许空格/括号等逻辑字符）。
     """
 
     product_id: str
     product_key: str
+    legacy_key: bool
+    product_type_key: str
+    adapter_version: str
     name: FormalText
     status: ProductStatus
     fields: Mapping[str, FieldValue]
@@ -469,14 +540,26 @@ class Product:
     supplementary_facts: tuple[SupplementalFact, ...]
 
     def __init__(self, product_id: str, product_key: str, name: str | FormalText,
-                 *, status: ProductStatus = ProductStatus.ACTIVE,
+                 *, product_type_key: str, adapter_version: str,
+                 legacy_key: bool = False,
+                 status: ProductStatus = ProductStatus.ACTIVE,
                  fields: Mapping[str, FieldValue] | None = None,
                  styles: Sequence[Style] | None = None,
                  supplementary_facts: Sequence[SupplementalFact] = ()) -> None:
         cleaned_id = _clean_identity_token(product_id, field="product_id",
                                            max_length=_ID_MAX)
-        cleaned_key = _clean_identity_token(product_key, field="product_key",
+        if not isinstance(legacy_key, bool):
+            raise InvalidArgumentError("legacy_key must be a bool",
+                                       field="legacy_key",
+                                       details={"reason": "invalid_type"})
+        if legacy_key:
+            cleaned_key = _clean_legacy_key(product_key, field="product_key",
                                             max_length=_KEY_MAX)
+        else:
+            cleaned_key = _clean_identity_token(product_key, field="product_key",
+                                                max_length=_KEY_MAX)
+        cleaned_type_key = _clean_product_type_key(product_type_key)
+        cleaned_adapter_version = _clean_adapter_version(adapter_version)
         if isinstance(name, str):
             formal_name = FormalText(name)
         elif isinstance(name, FormalText):
@@ -506,11 +589,15 @@ class Product:
             fact_items.append(item)
         # 声明映射：PRODUCT 作用域 INHERIT 由 _validate_structure 收集 issue。
         field_map = _build_field_map(fields, base_field="fields")
-        issues = _validate_structure(field_map, tuple(style_items), fact_items)
+        issues = _validate_structure(field_map, tuple(style_items), fact_items,
+                                     product_legacy=legacy_key)
         if issues:
             raise ValidationFailedError(issues=issues)
         object.__setattr__(self, "product_id", cleaned_id)
         object.__setattr__(self, "product_key", cleaned_key)
+        object.__setattr__(self, "legacy_key", legacy_key)
+        object.__setattr__(self, "product_type_key", cleaned_type_key)
+        object.__setattr__(self, "adapter_version", cleaned_adapter_version)
         object.__setattr__(self, "name", formal_name)
         object.__setattr__(self, "status", status)
         object.__setattr__(self, "fields", field_map)
@@ -525,6 +612,9 @@ class Product:
         return Product(
             product_id=self.product_id,
             product_key=self.product_key,
+            product_type_key=self.product_type_key,
+            adapter_version=self.adapter_version,
+            legacy_key=self.legacy_key,
             name=self.name,
             status=self.status if status is None else status,
             fields=self.fields,
@@ -548,21 +638,26 @@ class Product:
 
     def _locate_variant(self, variant_key: str
                         ) -> tuple[Style, Variant]:
-        key = _clean_identity_token(variant_key, field="variant_key",
-                                    max_length=_KEY_MAX)
+        # 按存储 key 精确匹配（legacy key 可能含空格/括号，不能走严格 token 清洗）。
+        if not isinstance(variant_key, str):
+            raise InvalidArgumentError("variant key must be a string",
+                                       field="variant_key",
+                                       details={"reason": "invalid_type"})
         for style_item in self.styles:
             for variant_item in style_item.variants:
-                if variant_item.variant_key == key:
+                if variant_item.variant_key == variant_key:
                     return style_item, variant_item
         raise InvalidArgumentError("unknown variant key",
                                    field="variant_key",
                                    details={"reason": "unknown_variant"})
 
     def _locate_style(self, style_key: str) -> Style:
-        key = _clean_identity_token(style_key, field="style_key",
-                                    max_length=_KEY_MAX)
+        if not isinstance(style_key, str):
+            raise InvalidArgumentError("style key must be a string",
+                                       field="style_key",
+                                       details={"reason": "invalid_type"})
         for style_item in self.styles:
-            if style_item.style_key == key:
+            if style_item.style_key == style_key:
                 return style_item
         raise InvalidArgumentError("unknown style key",
                                    field="style_key",
@@ -620,6 +715,7 @@ class Product:
                 field="variants", details={"reason": "last_active_variant"})
         replacement = Variant(
             variant_item.variant_id, variant_item.variant_key,
+            legacy_key=variant_item.legacy_key,
             status=ItemStatus.ARCHIVED, dimensions=variant_item.dimensions,
             fields=variant_item.fields, sku=variant_item.sku,
             detail_media_refs=variant_item.detail_media_refs)
@@ -646,6 +742,7 @@ class Product:
                 details={"reason": "duplicate_active_identity"})
         replacement = Variant(
             variant_item.variant_id, variant_item.variant_key,
+            legacy_key=variant_item.legacy_key,
             status=ItemStatus.ACTIVE, dimensions=variant_item.dimensions,
             fields=variant_item.fields, sku=variant_item.sku,
             detail_media_refs=variant_item.detail_media_refs)
@@ -669,7 +766,9 @@ class Product:
             style_item.style_id, style_item.style_key,
             status=ItemStatus.ARCHIVED, fields=style_item.fields,
             variants=tuple(
-                Variant(v.variant_id, v.variant_key, status=ItemStatus.ARCHIVED,
+                Variant(v.variant_id, v.variant_key,
+                        legacy_key=v.legacy_key,
+                        status=ItemStatus.ARCHIVED,
                         dimensions=v.dimensions, fields=v.fields, sku=v.sku,
                         detail_media_refs=v.detail_media_refs)
                 for v in style_item.variants))
@@ -698,7 +797,9 @@ class Product:
             style_item.style_id, style_item.style_key,
             status=ItemStatus.ACTIVE, fields=style_item.fields,
             variants=tuple(
-                Variant(v.variant_id, v.variant_key, status=ItemStatus.ACTIVE,
+                Variant(v.variant_id, v.variant_key,
+                        legacy_key=v.legacy_key,
+                        status=ItemStatus.ACTIVE,
                         dimensions=v.dimensions, fields=v.fields, sku=v.sku,
                         detail_media_refs=v.detail_media_refs)
                 for v in style_item.variants))
@@ -734,6 +835,8 @@ def _validate_structure(
     product_fields: Mapping[str, FieldValue],
     styles: tuple[Style, ...],
     facts: list[SupplementalFact],
+    *,
+    product_legacy: bool,
 ) -> tuple[FieldIssue, ...]:
     issues: list[FieldIssue] = []
 
@@ -748,14 +851,22 @@ def _validate_structure(
         add("styles", "no_active_style",
             "a product must contain at least one active style")
 
-    # DEFAULT style 规则。
-    if len(styles) == 1 and styles[0].style_key != DEFAULT_KEY:
+    # DEFAULT style 规则（V2 7.1/验收修正）：
+    # - 新商品（非 legacy）只有一个 Style 时必须是 DEFAULT；
+    # - 多 Style 商品允许且最多一个 DEFAULT（首个基础 Style 保持基础身份）；
+    # - legacy 商品单 Style 可保留原 Style key，不强求 DEFAULT。
+    if (not product_legacy and len(styles) == 1
+            and styles[0].style_key != DEFAULT_KEY):
         add("styles[0].style_key", "default_style_required",
-            "a single-style product must use the DEFAULT style key")
+            "a single-style new product must use the DEFAULT style key")
+    seen_default_style = False
     for index, s in enumerate(styles):
-        if s.style_key == DEFAULT_KEY and len(styles) != 1:
-            add(f"styles[{index}].style_key", "default_style_single_only",
-                "DEFAULT style key is only allowed in a single-style product")
+        if s.style_key == DEFAULT_KEY:
+            if seen_default_style:
+                add(f"styles[{index}].style_key", "duplicate_default_style",
+                    "a product must contain at most one DEFAULT style")
+            else:
+                seen_default_style = True
 
     # 唯一性（style key/id、variant key/id 均在 Product 内唯一）。
     seen_style_keys: dict[str, int] = {}

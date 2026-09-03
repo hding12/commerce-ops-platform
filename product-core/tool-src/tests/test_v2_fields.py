@@ -1,7 +1,8 @@
-"""S2-01A core.v2 字段/错误/枚举定向测试（先写后实现，红→绿）。
+"""S2-01A core.v2 字段/错误/枚举定向测试（验收修正版，先写后实现）。
 
-覆盖：稳定错误模型、四态 FieldValue 正反例、es-CL 正式文本、
-EffectiveFieldValue/确定性继承链、以及 core.v2 纯领域导入边界。
+覆盖：稳定错误模型、四态 FieldValue 正反例（无 raw_input）、es-CL 正式文本、
+EffectiveFieldValue/确定性继承链（UNSET≠INHERIT，目标缺失/UNSET 不透传）、
+以及 core.v2 纯领域导入边界。
 测试不使用条件 skip/sleep/网络/文件 I/O，不使用 except Exception/pass。
 """
 
@@ -13,7 +14,6 @@ import inspect
 import pytest
 
 import core.v2
-from core.v2 import errors as err_mod
 from core.v2.enums import (
     Confidence,
     DimensionKey,
@@ -191,10 +191,9 @@ def test_formal_text_rejects_chinese_and_control_and_empty() -> None:
 
 
 def test_value_state_positive() -> None:
-    fv = FieldValue(FieldState.VALUE, value=FormalText("Nike"), raw_input="nike")
+    fv = FieldValue(FieldState.VALUE, value=FormalText("Nike"))
     assert fv.state is FieldState.VALUE
     assert fv.value == FormalText("Nike")
-    assert fv.raw_input == "nike"
     # 标量值与列表值（稳定代码/候选项）也允许。
     assert FieldValue(FieldState.VALUE, value=6).value == 6
     assert FieldValue(FieldState.VALUE, value=True).value is True
@@ -208,7 +207,6 @@ def test_empty_states_positive() -> None:
         fv = FieldValue(state)
         assert fv.state is state
         assert fv.value is None
-        assert fv.raw_input is None
 
 
 def test_value_state_rejects_business_value_on_other_states() -> None:
@@ -217,8 +215,6 @@ def test_value_state_rejects_business_value_on_other_states() -> None:
             FieldValue(state, value=FormalText("Nike"))
         with pytest.raises(InvalidArgumentError):
             FieldValue(state, value=1)
-        with pytest.raises(InvalidArgumentError):
-            FieldValue(state, raw_input="nike")
 
 
 def test_value_requires_value_and_forbids_none_empty_text() -> None:
@@ -255,8 +251,8 @@ def test_value_domain_rejects_untyped_and_unsafe_values() -> None:
 def test_value_domain_rejects_non_state_instances() -> None:
     with pytest.raises(InvalidArgumentError):
         FieldValue("value", value=FormalText("x"))  # 裸字符串状态
-    with pytest.raises(InvalidArgumentError):
-        FieldValue(FieldState.VALUE, value=FormalText("x"), raw_input=3)
+    with pytest.raises(TypeError):
+        FieldValue(FieldState.VALUE, value=FormalText("x"), raw_input=3)  # type: ignore[call-arg]
 
 
 def test_list_tokens_are_formal_es_values() -> None:
@@ -268,14 +264,20 @@ def test_list_tokens_are_formal_es_values() -> None:
         FieldValue(FieldState.VALUE, value=["ok\ncontrol"])
 
 
-def test_raw_input_free_text_allows_zh_but_no_control() -> None:
-    # raw_input 是审核用原始输入，可含中文/西语混合自然语言。
-    fv = FieldValue(FieldState.VALUE, value=FormalText("Nike"), raw_input="耐克 nike")
-    assert fv.raw_input == "耐克 nike"
-    with pytest.raises(InvalidArgumentError):
-        FieldValue(FieldState.VALUE, value=FormalText("Nike"), raw_input="  ")
-    with pytest.raises(InvalidArgumentError):
-        FieldValue(FieldState.VALUE, value=FormalText("Nike"), raw_input="a\x00b")
+def test_formal_product_never_holds_raw_user_input() -> None:
+    # 正式 Product 只保存最终 es-CL 规范值与声明状态；无 raw_input 槽位，
+    # 传入自然语言原文直接拒绝（不能“换个字段”偷偷保留）。
+    fv = FieldValue(FieldState.VALUE, value=FormalText("Nike"))
+    assert not hasattr(fv, "raw_input")
+    assert not hasattr(fv, "raw")
+    assert not hasattr(fv, "user_input")
+    with pytest.raises(TypeError):
+        FieldValue(FieldState.VALUE, value=FormalText("Nike"),
+                   raw_input="耐克 尼龙材质")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        FieldValue(FieldState.UNSET, raw_input="nike")  # type: ignore[call-arg]
+    # repr/公开视图不含任何原始输入字段。
+    assert "raw_input" not in repr(fv)
 
 
 def test_field_value_frozen() -> None:
@@ -304,51 +306,99 @@ def test_effective_field_value_invariants() -> None:
         EffectiveFieldValue(EffectiveState.VALUE, origin_scope=FieldScope.STYLE)
     with pytest.raises(InvalidArgumentError):
         EffectiveFieldValue(EffectiveState.VALUE, value=FormalText("x"))
-    # 非 VALUE 状态拒绝值/raw_input。
+    # 非 VALUE 状态拒绝值。
     with pytest.raises(InvalidArgumentError):
         EffectiveFieldValue(EffectiveState.NOT_APPLICABLE, value=FormalText("x"),
                             origin_scope=FieldScope.STYLE)
     with pytest.raises(InvalidArgumentError):
         EffectiveFieldValue(EffectiveState.UNSET, origin_scope=FieldScope.PRODUCT)
-    # raw_input 只允许出现在 VALUE。
-    with pytest.raises(InvalidArgumentError):
-        EffectiveFieldValue(EffectiveState.NOT_APPLICABLE, origin_scope=FieldScope.STYLE,
-                            raw_input="x")
     # 不允许任何形式的 INHERIT 渗入有效值（解析结果与声明分离）。
     with pytest.raises(InvalidArgumentError):
         EffectiveFieldValue(FieldState.INHERIT)  # type: ignore[arg-type]
 
 
-def _fv(state: FieldState, value: object = None, raw: str | None = None) -> FieldValue:
-    return FieldValue(state, value=value, raw_input=raw)
+def _fv(state: FieldState, value: object = None) -> FieldValue:
+    return FieldValue(state, value=value)
 
 
 def test_scope_chain_constant_orders_root_to_leaf() -> None:
     assert SCOPE_CHAIN == (FieldScope.PRODUCT, FieldScope.STYLE, FieldScope.VARIANT)
 
 
-def test_resolve_chain_leaf_first_explicit_wins() -> None:
-    # 最近显式层（叶子优先）生效：style 覆盖 product。
+def test_resolve_target_value_returns_directly() -> None:
     eff = resolve_field_chain({
-        FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("Nike")),
-        FieldScope.STYLE: _fv(FieldState.INHERIT),
-        FieldScope.VARIANT: _fv(FieldState.UNSET),
+        FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("Puma")),
+        FieldScope.STYLE: _fv(FieldState.VALUE, FormalText("Nike")),
+        FieldScope.VARIANT: _fv(FieldState.VALUE, FormalText("Adidas")),
     })
     assert eff.state is EffectiveState.VALUE
-    assert eff.value == FormalText("Nike")
-    assert eff.origin_scope is FieldScope.PRODUCT
-    assert eff.raw_input is None
+    assert eff.value == FormalText("Adidas")
+    assert eff.origin_scope is FieldScope.VARIANT
 
+
+def test_resolve_inherit_looks_up_to_parent() -> None:
+    # VARIANT INHERIT → STYLE VALUE。
     eff = resolve_field_chain({
         FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("Nike")),
         FieldScope.STYLE: _fv(FieldState.VALUE, FormalText("Adidas")),
         FieldScope.VARIANT: _fv(FieldState.INHERIT),
     })
+    assert eff.state is EffectiveState.VALUE
     assert eff.value == FormalText("Adidas")
     assert eff.origin_scope is FieldScope.STYLE
 
+    # 双层 INHERIT：父级再次 INHERIT 才继续到 PRODUCT。
+    eff = resolve_field_chain({
+        FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("Nike")),
+        FieldScope.STYLE: _fv(FieldState.INHERIT),
+        FieldScope.VARIANT: _fv(FieldState.INHERIT),
+    })
+    assert eff.value == FormalText("Nike")
+    assert eff.origin_scope is FieldScope.PRODUCT
 
-def test_resolve_chain_not_applicable_is_terminal() -> None:
+
+def test_resolve_target_unset_never_falls_through_to_parent() -> None:
+    # UNSET = 未填写：目标层 UNSET 必须得到 Effective UNSET，不得穿透父 VALUE。
+    eff = resolve_field_chain({
+        FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("Nike")),
+        FieldScope.STYLE: _fv(FieldState.VALUE, FormalText("Adidas")),
+        FieldScope.VARIANT: _fv(FieldState.UNSET),
+    })
+    assert eff.state is EffectiveState.UNSET
+    assert eff.value is None
+    assert eff.origin_scope is None
+    # 父层同样规则：INHERIT 之后父层 UNSET 也会中断，不再向上。
+    eff = resolve_field_chain({
+        FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("Nike")),
+        FieldScope.STYLE: _fv(FieldState.UNSET),
+        FieldScope.VARIANT: _fv(FieldState.INHERIT),
+    })
+    assert eff.state is EffectiveState.UNSET
+
+
+def test_resolve_missing_target_never_falls_through_to_parent() -> None:
+    # 目标声明缺失 = 未填写：同样不得穿透父 VALUE。
+    eff = resolve_field_chain({
+        FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("Nike")),
+        FieldScope.STYLE: _fv(FieldState.VALUE, FormalText("Adidas")),
+    })
+    assert eff.state is EffectiveState.UNSET
+    assert resolve_field_chain({
+        FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("Nike")),
+    }).state is EffectiveState.UNSET
+    assert resolve_field_chain({}).state is EffectiveState.UNSET
+
+
+def test_resolve_target_not_applicable_is_terminal() -> None:
+    eff = resolve_field_chain({
+        FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("Nike")),
+        FieldScope.STYLE: _fv(FieldState.VALUE, FormalText("Adidas")),
+        FieldScope.VARIANT: _fv(FieldState.NOT_APPLICABLE),
+    })
+    assert eff.state is EffectiveState.NOT_APPLICABLE
+    assert eff.origin_scope is FieldScope.VARIANT
+
+    # INHERIT 命中父层 NOT_APPLICABLE 同样终止。
     eff = resolve_field_chain({
         FieldScope.PRODUCT: _fv(FieldState.VALUE, FormalText("Nike")),
         FieldScope.STYLE: _fv(FieldState.NOT_APPLICABLE),
@@ -358,20 +408,23 @@ def test_resolve_chain_not_applicable_is_terminal() -> None:
     assert eff.origin_scope is FieldScope.STYLE
 
 
-def test_resolve_chain_unset_when_no_terminal() -> None:
-    eff = resolve_field_chain({
-        FieldScope.VARIANT: _fv(FieldState.INHERIT),
-    })
-    assert eff.state is EffectiveState.UNSET
-    assert eff.value is None
-    assert eff.origin_scope is None
-    assert resolve_field_chain({}).state is EffectiveState.UNSET
-    # 全 UNSET 视同无显式值。
-    eff = resolve_field_chain({
-        FieldScope.PRODUCT: _fv(FieldState.UNSET),
-        FieldScope.VARIANT: _fv(FieldState.UNSET),
-    })
-    assert eff.state is EffectiveState.UNSET
+def test_resolve_inherit_at_root_is_forbidden() -> None:
+    # 链根（默认 PRODUCT）INHERIT 非法——没有可继承的父级。
+    with pytest.raises(InvalidArgumentError) as exc:
+        resolve_field_chain({
+            FieldScope.PRODUCT: _fv(FieldState.INHERIT),
+            FieldScope.STYLE: _fv(FieldState.INHERIT),
+            FieldScope.VARIANT: _fv(FieldState.INHERIT),
+        })
+    assert exc.value.details["reason"] == "inherit_at_root"
+    with pytest.raises(InvalidArgumentError):
+        resolve_field_chain({FieldScope.PRODUCT: _fv(FieldState.INHERIT)},
+                            scopes=(FieldScope.PRODUCT,))
+    # PRODUCT INHERIT 未被子层 INHERIT 触达时是死声明；模型层禁止落库，
+    # 解析层对孤立声明返回目标 UNSET 而不回显。
+    assert resolve_field_chain({
+        FieldScope.PRODUCT: _fv(FieldState.INHERIT),
+    }).state is EffectiveState.UNSET
 
 
 def test_resolve_chain_honours_explicit_scope_subset() -> None:

@@ -1,7 +1,8 @@
-"""S2-01A core.v2 确定性 canonical 序列化/严格反序列化测试（红→绿）。
+"""S2-01A core.v2 确定性 canonical 序列化/严格反序列化测试（验收修正版）。
 
-覆盖：canonical dict/JSON 往返、层级/声明态/维度/生命周期/媒体引用/补充事实保留、
-输入顺序无关确定性、未知字段/坏 enum/重复键/类型漂移 fail-closed。
+覆盖：正式身份（product_type_key/adapter_version/legacy_key）往返、层级/声明态/
+维度/生命周期/媒体引用/补充事实保留、输入顺序无关确定性、未知字段/坏 enum/
+重复键/类型漂移 fail-closed、duplicate_key 不回显输入、FieldValue 无 raw_input。
 测试不使用条件 skip/sleep/网络/文件 I/O，不使用 except Exception/pass。
 """
 
@@ -45,8 +46,8 @@ from core.v2.serialization import (
 )
 
 
-def fv(state: FieldState, value: object = None, raw: str | None = None) -> FieldValue:
-    return FieldValue(state, value=value, raw_input=raw)
+def fv(state: FieldState, value: object = None) -> FieldValue:
+    return FieldValue(state, value=value)
 
 
 def media(sha: str, filename: str | None = None) -> MediaRef:
@@ -93,10 +94,12 @@ def rich_product() -> Product:
     return Product(
         product_id="p-1001",
         product_key="leggings-deportivos",
+        product_type_key="leggings",
+        adapter_version="1.2.0",
         name=FormalText("Leggings deportivos"),
         status=ProductStatus.STOPPING,
         fields={
-            "marca": fv(FieldState.VALUE, FormalText("Nike"), raw="nike"),
+            "marca": fv(FieldState.VALUE, FormalText("Nike")),
             "temporada": fv(FieldState.UNSET),
             "genero": fv(FieldState.NOT_APPLICABLE),
         },
@@ -131,9 +134,35 @@ def single_default() -> Product:
     return Product(
         product_id="p-2",
         product_key="bufanda-algodon",
+        product_type_key="shawl",
+        adapter_version="1",
         name="Bufanda de algodón",
         styles=(Style(style_id="s-2", style_key=DEFAULT_KEY, variants=(
             Variant(variant_id="v-2", variant_key=DEFAULT_KEY),
+        ),),),
+    )
+
+
+def legacy_product() -> Product:
+    """legacy 商品：key 原样保留（空格/括号），单 Style 保留原 key。"""
+    return Product(
+        product_id="p-2001",
+        product_key="Toalla de playa [2024-verano]",
+        legacy_key=True,
+        product_type_key="toalla-y-toallon",
+        adapter_version="2024.1",
+        name="Toalla de playa",
+        fields={"detalle": fv(FieldState.VALUE, FormalText("Estampado clásico"))},
+        supplementary_facts=(fact("uso", "Uso", "Playa"),),
+        styles=(Style(style_id="s-2001", style_key="playa", variants=(
+            Variant(variant_id="v-2001", variant_key="Azul [Talla única]",
+                    legacy_key=True,
+                    dimensions=VariantDims(color="azul"),
+                    fields={"borde": fv(FieldState.VALUE,
+                                        FormalText("Flecos"))}),
+            Variant(variant_id="v-2002", variant_key="Verde",
+                    legacy_key=True,
+                    dimensions=VariantDims(color="verde")),
         ),),),
     )
 
@@ -150,8 +179,12 @@ def issue_list(err: ValidationFailedError) -> list[tuple[str, str]]:
 def test_rich_product_dict_roundtrip() -> None:
     p = rich_product()
     d = product_to_dict(p)
-    assert set(d) == {"product_id", "product_key", "name", "status", "fields",
-                      "styles", "supplementary_facts"}
+    assert set(d) == {"product_id", "product_key", "legacy_key",
+                      "product_type_key", "adapter_version", "name", "status",
+                      "fields", "styles", "supplementary_facts"}
+    assert d["product_type_key"] == "leggings"
+    assert d["adapter_version"] == "1.2.0"
+    assert d["legacy_key"] is False
     assert d["name"] == {"locale": "es-CL", "value": "Leggings deportivos"}
     assert d["status"] == "stopping"
     restored = product_from_dict(d)
@@ -159,13 +192,29 @@ def test_rich_product_dict_roundtrip() -> None:
     assert product_to_dict(restored) == d
 
 
+def test_product_identity_and_legacy_roundtrip() -> None:
+    p = legacy_product()
+    assert p.legacy_key is True
+    assert p.styles[0].style_key == "playa"  # legacy 单 Style 保留原 key
+    d = product_to_dict(p)
+    assert d["legacy_key"] is True
+    assert d["product_key"] == "Toalla de playa [2024-verano]"
+    assert d["styles"][0]["variants"][0]["variant_key"] == "Azul [Talla única]"
+    assert d["styles"][0]["variants"][0]["legacy_key"] is True
+    restored = product_from_dict(d)
+    assert restored == p
+    assert product_from_json(product_to_json(p)) == p
+    # 非 legacy 变体/商品显式携带 false。
+    d2 = product_to_dict(single_default())
+    assert d2["legacy_key"] is False
+    assert d2["styles"][0]["variants"][0]["legacy_key"] is False
+
+
 def test_canonical_preserves_hierarchy_states_and_refs() -> None:
     d = product_to_dict(rich_product())
-    assert d["fields"]["marca"]["state"] == "value"
-    assert d["fields"]["marca"]["value"] == {"locale": "es-CL", "value": "Nike"}
-    assert d["fields"]["marca"]["raw_input"] == "nike"
-    assert d["fields"]["temporada"] == {"state": "unset", "value": None,
-                                        "raw_input": None}
+    assert d["fields"]["marca"] == {"state": "value",
+                                    "value": {"locale": "es-CL", "value": "Nike"}}
+    assert d["fields"]["temporada"] == {"state": "unset", "value": None}
     style = d["styles"][0]
     assert style["style_key"] == "din"
     assert style["variants"][0]["dimensions"] == {"color": "azul", "size": "m"}
@@ -188,6 +237,8 @@ def test_roundtrip_is_stable_under_input_order_changes() -> None:
     p2 = Product(
         product_id="p-1001",
         product_key="leggings-deportivos",
+        product_type_key="leggings",
+        adapter_version="1.2.0",
         name=FormalText("Leggings deportivos"),
         status=ProductStatus.STOPPING,
         fields={k: p.fields[k] for k in reversed(list(p.fields))},
@@ -209,11 +260,11 @@ def test_json_output_is_deterministic_compact() -> None:
     assert product_to_json(product_from_dict(product_to_dict(p))) == s
 
 
-def test_json_roundtrip_for_default_and_archived_products() -> None:
+def test_json_roundtrip_for_default_archived_and_legacy_products() -> None:
     archived = (rich_product()
                 .transition_status(ProductStatus.STOPPED)
                 .transition_status(ProductStatus.ARCHIVED))
-    for p in (single_default(), archived):
+    for p in (single_default(), archived, legacy_product()):
         s = product_to_json(p)
         restored = product_from_json(s)
         assert restored == p
@@ -222,8 +273,6 @@ def test_json_roundtrip_for_default_and_archived_products() -> None:
 
 def test_inherit_and_unset_and_not_applicable_survive_roundtrip() -> None:
     p = rich_product()
-    style_fields = p.styles[0].fields
-    assert style_fields["descripcion"].state is FieldState.VALUE
     assert p.styles[0].variants[0].fields["color_heredado"].state is FieldState.INHERIT
     for _ in range(2):  # 两次往返幂等
         p = product_from_dict(product_to_dict(p))
@@ -232,6 +281,22 @@ def test_inherit_and_unset_and_not_applicable_survive_roundtrip() -> None:
     assert p.styles[0].variants[1].fields["not_applicable_ejemplo"].state is \
         FieldState.NOT_APPLICABLE
     assert p.styles[0].variants[0].fields["color_heredado"].state is FieldState.INHERIT
+
+
+def test_field_value_canonical_never_contains_raw_input() -> None:
+    p = rich_product()
+    d = product_to_dict(p)
+    marca = d["fields"]["marca"]
+    assert list(marca) == ["state", "value"]
+    raw_doc = dict(marca)
+    raw_doc["raw_input"] = "耐克 nike 尼龙"  # 旧 schema 不允许
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict({**d, "fields": {"marca": raw_doc, **{
+            k: v for k, v in d["fields"].items() if k != "marca"}}})
+    assert ("fields.marca.raw_input", "unknown_field") in issue_list(exc.value)
+    # 模型对象与 JSON 均无 raw_input。
+    assert not hasattr(p.fields["marca"], "raw_input")
+    assert "raw_input" not in product_to_json(p)
 
 
 # --------------------------------------------------------------------------
@@ -268,6 +333,9 @@ def test_unknown_fields_are_rejected(case: dict) -> None:
 
 _MISSING_CASES = [
     ("product_id", lambda d: d.pop("product_id")),
+    ("product_type_key", lambda d: d.pop("product_type_key")),
+    ("adapter_version", lambda d: d.pop("adapter_version")),
+    ("legacy_key", lambda d: d.pop("legacy_key")),
     ("name", lambda d: d.pop("name")),
     ("fields", lambda d: d["styles"][0].pop("fields")),
     ("variant sku", lambda d: d["styles"][0]["variants"][0].pop("sku")),
@@ -329,6 +397,9 @@ def test_type_drift_is_rejected() -> None:
     cases: list[tuple[str, object]] = [
         ("name string", lambda d: d.update({"name": "Leggings"})),
         ("status int", lambda d: d.update({"status": 3})),
+        ("legacy_key str", lambda d: d.update({"legacy_key": "yes"})),
+        ("product_type_key int", lambda d: d.update({"product_type_key": 3})),
+        ("adapter_version int", lambda d: d.update({"adapter_version": 3})),
         ("fields list", lambda d: d.update({"fields": []})),
         ("styles str", lambda d: d.update({"styles": "x"})),
         ("dims str", lambda d: d["styles"][0]["variants"][0]
@@ -357,6 +428,20 @@ def test_type_drift_is_rejected() -> None:
         assert "invalid_type" in codes or "invalid_value" in codes, name
 
 
+def test_product_identity_content_validation_on_input() -> None:
+    d = product_to_dict(rich_product())
+    d["product_type_key"] = "Leggings Deportivos"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("product_type_key", "invalid_value") in issue_list(exc.value)
+
+    d = product_to_dict(rich_product())
+    d["adapter_version"] = ""
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("adapter_version", "invalid_value") in issue_list(exc.value)
+
+
 def test_formal_text_content_validation_on_input() -> None:
     d = product_to_dict(rich_product())
     d["name"] = {"locale": "es-CL", "value": "紧身裤 中文"}
@@ -380,6 +465,11 @@ def test_duplicate_keys_in_json_are_rejected() -> None:
         product_from_json(dup)
     issues = issue_list(exc.value)
     assert any(code == "duplicate_key" for _, code in issues)
+    # 固定安全 message：不回显被复制的键名或值。
+    rendered = "\n".join((str(exc.value), repr(exc.value),
+                          json.dumps(exc.value.to_public())))
+    assert "p-3" not in rendered
+    assert "product_id" not in exc.value.message
 
     # 嵌套对象内重复键同样拒绝。
     d = product_to_dict(single_default())
@@ -388,6 +478,23 @@ def test_duplicate_keys_in_json_are_rejected() -> None:
                                 '"style_id": "s-2", "style_id": "s-3"', 1)
     with pytest.raises(ValidationFailedError):
         product_from_json(dup_nested)
+
+
+def test_duplicate_key_error_never_echoes_sensitive_input() -> None:
+    # 重复键含 token/路径形态的超长/敏感输入：str/repr/to_public 一律不得回显。
+    sensitive = "workspace/secrets/.env-AKIAIOSFODNN7EXAMPLE-token-0123456789"
+    key_json = json.dumps(sensitive)
+    doc = "{" + key_json + ":\"x\"," + key_json + ":\"y\"}"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_json(doc)
+    err = exc.value
+    assert err.code is ErrorCode.VALIDATION_FAILED
+    rendered = "\n".join((str(err), repr(err), err.message,
+                          json.dumps(err.to_public())))
+    assert sensitive not in rendered
+    assert "AKIA" not in rendered
+    assert "workspace/secrets" not in rendered
+    assert issue_list(err) == [("", "duplicate_key")]
 
 
 def test_malformed_json_and_bad_root_input() -> None:
@@ -413,6 +520,17 @@ def test_semantic_validation_surfaces_on_import() -> None:
     assert any(code == "duplicate_active_identity" for _, code in issue_list(exc.value))
 
 
+def test_legacy_duplicate_identity_on_import() -> None:
+    # legacy 变体 key 原样进入反序列化与唯一性校验（含空格/括号 key）。
+    d = product_to_dict(legacy_product())
+    dup = dict(d["styles"][0]["variants"][0])
+    dup["variant_id"] = "v-dup"
+    d["styles"][0]["variants"].append(dup)  # 相同 identity (azul, None)
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert any(code == "duplicate_active_identity" for _, code in issue_list(exc.value))
+
+
 # --------------------------------------------------------------------------
 # canonical 结构不变量
 # --------------------------------------------------------------------------
@@ -428,6 +546,7 @@ def test_canonical_mapping_outputs_are_sorted_and_dim_order_fixed() -> None:
                                                  "confidence"]
     assert list(d["styles"][0]["variants"][0]["sku"]["basis"]) == [
         "style_key", "color", "size"]
+    assert list(d["fields"]["marca"]) == ["state", "value"]
 
 
 def test_sku_is_passthrough_reference_not_parsed() -> None:

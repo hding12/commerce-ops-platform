@@ -1,14 +1,18 @@
-"""core.v2 字段系统纯值对象与确定性继承链（S2-01A）。
+"""core.v2 字段系统纯值对象与确定性继承链（S2-01A，验收修正版）。
 
-冻结内容（依据任务合同与 V2 设计 8.2/8.3、9.4）：
+冻结内容（依据任务合同、V2 设计 8.2/8.3、9.4 与 Codex 首轮验收修正）：
 
 - ``FormalText``：locale 固定为 es-CL 的正式文本；中文只允许作为 explanation_zh
   等说明元数据，绝不进入正式值（Han/CJK 字符被确定性拒绝）。
 - ``FieldValue``：四态（UNSET/INHERIT/VALUE/NOT_APPLICABLE）声明值。只有
-  ``VALUE`` 可携带值（``value``）与审核用原始输入（``raw_input``）；其余状态
-  拒绝业务值；禁止以 None、空字符串或魔法文本替代状态。
+  ``VALUE`` 携带最终 es-CL 规范值；其余状态拒绝业务值；禁止以 None、空字符串
+  或魔法文本替代状态。**不保存 raw_input**：用户自然语言/AI 原始建议属于
+  Proposal/AI Run，Apply 后 Product Revision 只保存最终规范值与声明状态。
 - ``EffectiveFieldValue`` 与 ``resolve_field_chain``：解析后的有效值对象与纯
-  确定性继承解析（叶子→根 最近显式层生效）。本任务**不嵌入 Product Type 规则**
+  确定性继承解析。语义：UNSET=未填写、INHERIT=显式继承，二者**不等价**——
+  目标作用域 VALUE/NOT_APPLICABLE 直接返回；INHERIT 才向父级查找；目标缺失或
+  UNSET 得到 Effective UNSET，不穿透到父 VALUE；父级再次 INHERIT 才继续；
+  链根（默认 PRODUCT）INHERIT 非法。本任务**不嵌入 Product Type 规则**
   （字段类型/必填/允许状态等由 S2-01B Registry 提供），只提供其依赖的纯值对象。
 - 本模块只使用 Python 标准库。
 """
@@ -31,7 +35,6 @@ SCOPE_CHAIN: Final[tuple[FieldScope, ...]] = (
 )
 
 _FORMAL_TEXT_MAX: Final[int] = 300
-_RAW_INPUT_MAX: Final[int] = 2000
 _LIST_TOKEN_MAX: Final[int] = 64
 
 # CJK 判定范围：Han（含扩展）与常见中文标点/全角形式。es-CL 正式值不得含之。
@@ -81,28 +84,6 @@ def clean_es_cl_text(value: object, *, field: str, max_length: int) -> str:
     return normalized
 
 
-def _clean_raw_input(value: object, *, field: str) -> str:
-    """原始输入（审核用）：允许换行/制表符，拒绝其余控制字符与过短/过长文本。
-
-    原始输入可含中文/西语混合自然语言（V2 设计 9.4），因此不做语言限制。
-    """
-    if not isinstance(value, str):
-        raise InvalidArgumentError("raw input must be a string",
-                                   field=field, details={"reason": "invalid_type"})
-    stripped = value.strip()
-    if not stripped:
-        raise InvalidArgumentError("raw input must not be empty",
-                                   field=field, details={"reason": "empty"})
-    if any((ord(ch) < 0x20 or ord(ch) == 0x7F) and ch not in "\t\n\r"
-           for ch in stripped):
-        raise InvalidArgumentError("raw input must not contain control characters",
-                                   field=field, details={"reason": "control_chars"})
-    if len(stripped) > _RAW_INPUT_MAX:
-        raise InvalidArgumentError("raw input is too long",
-                                   field=field, details={"reason": "too_long"})
-    return stripped
-
-
 @dataclass(frozen=True, slots=True)
 class FormalText:
     """正式文本值：locale 固定标记为 es-CL（当前唯一允许的语言）。
@@ -133,15 +114,13 @@ class FormalText:
 # 声明值 FieldValue
 # ---------------------------------------------------------------------------
 
-_SCALAR_TYPES: Final[tuple[type, ...]] = (bool, int, float, str)
-
 
 def _normalize_declared_value(value: object, *, field: str) -> object:
     """规范化 ``VALUE`` 声明值并做严格类型/内容校验。
 
-    允许域（S2-01A 冻结）：``FormalText``（正式文本，自带 es-CL 标记）、
-    JSON 安全标量（bool/int/finite-float）、以及由标量组成的非空列表
-    （列表元素为规范 token/候选项；字符串元素同样必须是 es-CL 正式内容）。
+    允许域（S2-01A 冻结；字段类型/单位系统属 S2-01B 串行扩展）：
+    ``FormalText``（正式文本，自带 es-CL 标记）、JSON 安全标量
+    （bool/int/finite-float）、以及由标量组成的非空列表。
     dict/嵌套容器/None/任意对象一律 fail-closed。
     """
     if isinstance(value, FormalText):
@@ -194,19 +173,18 @@ def _normalize_declared_value(value: object, *, field: str) -> object:
 class FieldValue:
     """字段声明值（四态）。
 
-    - ``VALUE``：本层填写。``value`` 为规范值（文本必须经 ``FormalText``，
-      标记 locale=es-CL）；``raw_input`` 可选，保存用户原始输入供审核。
-    - ``UNSET`` / ``INHERIT`` / ``NOT_APPLICABLE``：**不得携带业务值**；
-      INHERIT 语义为“本层显式继承上层”，仅非 PRODUCT 作用域可用（模型层校验）。
+    - ``VALUE``：本层填写。``value`` 为最终规范值（文本必须经 ``FormalText``，
+      标记 locale=es-CL）。正式 Product **不保存** raw_input：用户自然语言输入
+      与 AI 原始建议属于 Proposal/AI Run，不进 Revision。
+    - ``UNSET`` / ``INHERIT`` / ``NOT_APPLICABLE``：**不得携带业务值**。
+      INHERIT = 本层显式继承上层；链根（PRODUCT 作用域）INHERIT 非法。
     """
 
     state: FieldState
     value: object | None
-    raw_input: str | None
 
     def __init__(self, state: FieldState, *,
-                 value: object | None = None,
-                 raw_input: str | None = None) -> None:
+                 value: object | None = None) -> None:
         if not isinstance(state, FieldState):
             raise InvalidArgumentError("state must be a FieldState member",
                                        field="state",
@@ -217,22 +195,14 @@ class FieldValue:
                     "VALUE state requires a business value",
                     field="value", details={"reason": "required"})
             normalized = _normalize_declared_value(value, field="value")
-            normalized_raw = (_clean_raw_input(raw_input, field="raw_input")
-                              if raw_input is not None else None)
         else:
             if value is not None:
                 raise InvalidArgumentError(
                     f"{state.value} state must not carry a business value",
                     field="value", details={"reason": "not_allowed_for_state"})
-            if raw_input is not None:
-                raise InvalidArgumentError(
-                    f"{state.value} state must not carry raw input",
-                    field="raw_input", details={"reason": "not_allowed_for_state"})
             normalized = None
-            normalized_raw = None
         object.__setattr__(self, "state", state)
         object.__setattr__(self, "value", normalized)
-        object.__setattr__(self, "raw_input", normalized_raw)
 
 
 # ---------------------------------------------------------------------------
@@ -244,18 +214,17 @@ class FieldValue:
 class EffectiveFieldValue:
     """确定性继承解析后的有效值对象（与声明分离，结果无 INHERIT）。
 
-    ``origin_scope`` 是提供该有效值的声明作用域；``VALUE``/``NOT_APPLICABLE``
-    必须带来源作用域，``UNSET`` 不得携带任何值/来源。
+    ``origin_scope`` 是实际提供该有效值的声明作用域（可经多层 INHERIT 指向
+    祖先）；``VALUE``/``NOT_APPLICABLE`` 必须带来源作用域，``UNSET`` 不得
+    携带任何值/来源。
     """
 
     state: EffectiveState
     value: object | None
-    raw_input: str | None
     origin_scope: FieldScope | None
 
     def __init__(self, state: EffectiveState, *,
                  value: object | None = None,
-                 raw_input: str | None = None,
                  origin_scope: FieldScope | None = None) -> None:
         if not isinstance(state, EffectiveState):
             raise InvalidArgumentError(
@@ -268,30 +237,18 @@ class EffectiveFieldValue:
                     "VALUE state requires an effective value",
                     field="value", details={"reason": "required"})
             normalized = _normalize_declared_value(value, field="value")
-            normalized_raw = (_clean_raw_input(raw_input, field="raw_input")
-                              if raw_input is not None else None)
         elif state is EffectiveState.NOT_APPLICABLE:
             if value is not None:
                 raise InvalidArgumentError(
                     "NOT_APPLICABLE must not carry a value",
                     field="value", details={"reason": "not_allowed_for_state"})
-            if raw_input is not None:
-                raise InvalidArgumentError(
-                    "NOT_APPLICABLE must not carry raw input",
-                    field="raw_input", details={"reason": "not_allowed_for_state"})
             normalized = None
-            normalized_raw = None
         else:  # UNSET
             if value is not None:
                 raise InvalidArgumentError(
                     "UNSET must not carry a value",
                     field="value", details={"reason": "not_allowed_for_state"})
-            if raw_input is not None:
-                raise InvalidArgumentError(
-                    "UNSET must not carry raw input",
-                    field="raw_input", details={"reason": "not_allowed_for_state"})
             normalized = None
-            normalized_raw = None
         if state is EffectiveState.UNSET:
             if origin_scope is not None:
                 raise InvalidArgumentError(
@@ -306,7 +263,6 @@ class EffectiveFieldValue:
             resolved_origin = origin_scope
         object.__setattr__(self, "state", state)
         object.__setattr__(self, "value", normalized)
-        object.__setattr__(self, "raw_input", normalized_raw)
         object.__setattr__(self, "origin_scope", resolved_origin)
 
 
@@ -316,9 +272,15 @@ def resolve_field_chain(
 ) -> EffectiveFieldValue:
     """确定性继承解析（不嵌入 Product Type 规则）。
 
-    沿 ``scopes``（根→叶，默认 PRODUCT→STYLE→VARIANT）从**叶子向上**找到最近
-    的显式声明（VALUE/NOT_APPLICABLE），UNSET/INHERIT 一律穿透；无任何显式
-    声明时结果为 UNSET。``declared`` 中出现链外的作用域键视为 fail-closed 错误。
+    语义（UNSET 与 INHERIT 不等价）：
+
+    - 从目标/叶作用域（``scopes[-1]``）开始：
+      * 声明为 VALUE / NOT_APPLICABLE → 直接返回该值（origin=该作用域）；
+      * 声明为 INHERIT → 向父级继续查找；父级再次 INHERIT 才继续向上；
+      * 声明缺失或 UNSET → Effective UNSET，**不穿透**到父 VALUE；
+    - 链根（默认 PRODUCT）出现 INHERIT → 非法（没有可继承的父级）。
+
+    ``declared`` 中出现链外作用域键视为 fail-closed 错误。
     """
     if not isinstance(declared, Mapping):
         raise InvalidArgumentError("declared must be a mapping of scope to FieldValue",
@@ -335,26 +297,34 @@ def resolve_field_chain(
         if not isinstance(scope, FieldScope):
             raise InvalidArgumentError("scopes must contain FieldScope members",
                                        field="", details={"reason": "invalid_type"})
-    chain_set = frozenset(scopes)
+    chain = tuple(scopes)
+    chain_set = frozenset(chain)
     outside = [scope.value for scope in declared if scope not in chain_set]
     if outside:
         raise InvalidArgumentError(
             "declaration contains a scope outside the inheritance chain",
             field="", details={"reason": "scope_out_of_chain"})
-    for scope in reversed(tuple(scopes)):
+    index = len(chain) - 1
+    while True:
+        scope = chain[index]
         declaration = declared.get(scope)
-        if declaration is None:
-            continue
-        if declaration.state in (FieldState.UNSET, FieldState.INHERIT):
-            continue
-        terminal = {
-            FieldState.VALUE: EffectiveState.VALUE,
-            FieldState.NOT_APPLICABLE: EffectiveState.NOT_APPLICABLE,
-        }[declaration.state]
-        return EffectiveFieldValue(
-            terminal, value=declaration.value, raw_input=declaration.raw_input,
-            origin_scope=scope)
-    return EffectiveFieldValue(EffectiveState.UNSET)
+        if declaration is None or declaration.state is FieldState.UNSET:
+            # 缺失/UNSET 均表示“本层未填写”：不再向父级穿透。
+            return EffectiveFieldValue(EffectiveState.UNSET)
+        if declaration.state is FieldState.VALUE:
+            return EffectiveFieldValue(EffectiveState.VALUE,
+                                       value=declaration.value,
+                                       origin_scope=scope)
+        if declaration.state is FieldState.NOT_APPLICABLE:
+            return EffectiveFieldValue(EffectiveState.NOT_APPLICABLE,
+                                       origin_scope=scope)
+        # INHERIT：显式继承父级；父级再次 INHERIT 才继续。
+        if index == 0:
+            raise InvalidArgumentError(
+                "INHERIT is not allowed at the root of an inheritance chain "
+                "(nothing to inherit from)",
+                field=scope.value, details={"reason": "inherit_at_root"})
+        index -= 1
 
 
 __all__ = [

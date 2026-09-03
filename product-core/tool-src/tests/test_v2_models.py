@@ -1,8 +1,9 @@
-"""S2-01A core.v2 领域模型定向测试（先写后实现，红→绿）。
+"""S2-01A core.v2 领域模型定向测试（验收修正版，先写后实现）。
 
-覆盖：稳定标识/层级、DEFAULT 规则、维度规范与唯一身份、SKU 只读引用、
-Product 生命周期显式转换、Style/Variant 活动与归档语义、supplementary_facts、
-媒体稳定引用、无物理删除 API。
+覆盖：正式身份（product_type_key/adapter_version/legacy_key）、稳定标识/层级、
+DEFAULT 规则（多 Style 最多一个 DEFAULT；legacy 单 Style 保留原 key）、
+维度规范与唯一身份、SKU 只读引用、Product 生命周期显式转换、Style/Variant
+活动与归档语义、supplementary_facts、媒体稳定引用、无物理删除 API。
 测试不使用条件 skip/sleep/网络/文件 I/O，不使用 except Exception/pass。
 """
 
@@ -66,10 +67,11 @@ def variant(variant_id: str = "v-1", variant_key: str = "v1",
             dimensions: VariantDims | None = None,
             fields: dict[str, FieldValue] | None = None,
             sku_ref: SkuRef | None = None,
-            media: tuple[MediaRef, ...] = ()) -> Variant:
-    return Variant(variant_id=variant_id, variant_key=variant_key, status=status,
-                   dimensions=dimensions, fields=fields, sku=sku_ref,
-                   detail_media_refs=media)
+            media: tuple[MediaRef, ...] = (),
+            legacy: bool = False) -> Variant:
+    return Variant(variant_id=variant_id, variant_key=variant_key,
+                   legacy_key=legacy, status=status, dimensions=dimensions,
+                   fields=fields, sku=sku_ref, detail_media_refs=media)
 
 
 def style(style_id: str = "s-1", style_key: str = DEFAULT_KEY,
@@ -82,6 +84,9 @@ def style(style_id: str = "s-1", style_key: str = DEFAULT_KEY,
 
 def product(product_id: str = "p-1", product_key: str = "pk-1",
             name: str | FormalText = "Leggings deportivos",
+            product_type_key: str = "leggings",
+            adapter_version: str = "1",
+            legacy_key: bool = False,
             status: ProductStatus = ProductStatus.ACTIVE,
             fields: dict[str, FieldValue] | None = None,
             styles: tuple[Style, ...] | None = None,
@@ -90,6 +95,8 @@ def product(product_id: str = "p-1", product_key: str = "pk-1",
         # 便捷默认：单款式/无显式变体合法结构。
         styles = (style(variants=(variant(variant_key=DEFAULT_KEY),)),)
     return Product(product_id=product_id, product_key=product_key, name=name,
+                   product_type_key=product_type_key,
+                   adapter_version=adapter_version, legacy_key=legacy_key,
                    status=status, fields=fields, styles=styles,
                    supplementary_facts=facts)
 
@@ -127,6 +134,56 @@ def media(sha: str = "a" * 64, filename: str | None = "foto.jpg") -> MediaRef:
 
 
 # --------------------------------------------------------------------------
+# 正式身份：product_type_key / adapter_version / legacy_key
+# --------------------------------------------------------------------------
+
+
+def test_product_identity_includes_type_and_adapter_version() -> None:
+    p = single_default_product(product_type_key="toalla-y-toallon",
+                               adapter_version="2026.1.0")
+    assert p.product_type_key == "toalla-y-toallon"
+    assert p.adapter_version == "2026.1.0"
+    assert p.legacy_key is False
+    # 身份字段不可变。
+    with pytest.raises(FrozenInstanceError):
+        p.product_type_key = "shawl"  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        p.adapter_version = "2"  # type: ignore[misc]
+
+
+def test_product_identity_requires_nonempty_stable_strings() -> None:
+    # 直接构造 Product：product_type_key/adapter_version 为必填关键字。
+    with pytest.raises(TypeError):
+        Product(product_id="p-1", product_key="pk-1",
+                name="Leggings deportivos", adapter_version="1")
+    with pytest.raises(TypeError):
+        Product(product_id="p-1", product_key="pk-1",
+                name="Leggings deportivos", product_type_key="leggings")
+    with pytest.raises(InvalidArgumentError):
+        product(product_type_key="", adapter_version="1")
+    with pytest.raises(InvalidArgumentError):
+        product(product_type_key="Leggings!", adapter_version="1")
+    with pytest.raises(InvalidArgumentError):
+        product(product_type_key="con espacio", adapter_version="1")
+    with pytest.raises(InvalidArgumentError):
+        product(product_type_key="leggings", adapter_version="")
+    with pytest.raises(InvalidArgumentError):
+        product(product_type_key="leggings", adapter_version="v 1")
+    with pytest.raises(InvalidArgumentError):
+        product(product_type_key="leggings", adapter_version="1/2")
+    # 合法形态。
+    assert product(adapter_version="1.2.3").adapter_version == "1.2.3"
+    assert product(adapter_version="2026.1").adapter_version == "2026.1"
+
+
+def test_product_legacy_key_flag() -> None:
+    assert product(legacy_key=True).legacy_key is True
+    assert single_default_product(legacy_key=True).legacy_key is True
+    with pytest.raises(InvalidArgumentError):
+        product(legacy_key="yes")  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------
 # 稳定标识与层级
 # --------------------------------------------------------------------------
 
@@ -135,6 +192,8 @@ def test_minimal_default_product_is_valid() -> None:
     p = single_default_product()
     assert p.product_id == "p-1"
     assert p.product_key == "pk-1"
+    assert p.product_type_key == "leggings"
+    assert p.adapter_version == "1"
     assert p.name == FormalText("Leggings deportivos")
     assert p.status is ProductStatus.ACTIVE
     assert len(p.styles) == 1
@@ -145,6 +204,7 @@ def test_minimal_default_product_is_valid() -> None:
     assert v.variant_key == DEFAULT_KEY
     assert v.dimensions == VariantDims()
     assert v.status is ItemStatus.ACTIVE
+    assert v.legacy_key is False
 
 
 def test_identity_tokens_are_trimmed_and_reject_whitespace() -> None:
@@ -258,11 +318,64 @@ def test_variant_key_and_id_unique_across_styles() -> None:
 
 
 # --------------------------------------------------------------------------
+# legacy key：原样保留（不 trim/不转换大小写，允许空格/括号）
+# --------------------------------------------------------------------------
+
+
+def test_legacy_product_key_is_preserved_verbatim() -> None:
+    p = product(product_key="  Leggings 2024 [promo]  ", legacy_key=True)
+    assert p.product_key == "  Leggings 2024 [promo]  "
+    assert p.legacy_key is True
+
+
+def test_legacy_variant_key_is_preserved_verbatim() -> None:
+    v = variant("v-1", "Azul [Talla 1]", legacy=True,
+                dimensions=dims(color="azul", size="1"))
+    assert v.variant_key == "Azul [Talla 1]"
+    assert v.legacy_key is True
+    # legacy 变体原样进入 Product 校验与唯一性比较（带括号/空格的精确串）。
+    p = product(legacy_key=True, product_key="Chaqueta antigua", styles=(
+        style(style_key="chaqueta", variants=(
+            variant("v-1", "Azul [Talla 1]", legacy=True,
+                    dimensions=dims(color="azul", size="1")),
+        ),),
+    ))
+    assert p.styles[0].variants[0].variant_key == "Azul [Talla 1]"
+
+
+def test_legacy_keys_reject_empty_control_and_overlong() -> None:
+    with pytest.raises(InvalidArgumentError):
+        product(product_key="   ", legacy_key=True)
+    with pytest.raises(InvalidArgumentError):
+        product(product_key="", legacy_key=True)
+    with pytest.raises(InvalidArgumentError):
+        product(product_key="key\x00", legacy_key=True)
+    with pytest.raises(InvalidArgumentError):
+        product(product_key="x" * 201, legacy_key=True)
+    with pytest.raises(InvalidArgumentError):
+        variant("v-1", "Azul\n[1]", legacy=True,
+                dimensions=dims(color="azul"))
+    # 非 legacy 新 key 继续严格：拒绝空格/括号等。
+    with pytest.raises(InvalidArgumentError):
+        variant("v-1", "Azul [Talla 1]", dimensions=dims(color="azul"))
+    with pytest.raises(InvalidArgumentError):
+        product(product_key="Leggings 2024 [promo]")
+
+
+def test_legacy_keys_are_logical_not_file_paths() -> None:
+    # 旧 key 含路径形态字符不用于文件路径，允许保留。
+    p = product(product_key="coleccion/2024-verano", legacy_key=True)
+    assert p.product_key == "coleccion/2024-verano"
+    v = variant("v-1", "Azul/Verde", legacy=True, dimensions=dims(color="azul"))
+    assert v.variant_key == "Azul/Verde"
+
+
+# --------------------------------------------------------------------------
 # DEFAULT 语义
 # --------------------------------------------------------------------------
 
 
-def test_default_style_required_for_single_style_product() -> None:
+def test_default_style_required_for_single_style_new_product() -> None:
     err = None
     try:
         product(styles=(style(style_key="din",
@@ -274,17 +387,41 @@ def test_default_style_required_for_single_style_product() -> None:
     assert issue_fields(err) == ["styles[0].style_key"]
 
 
-def test_default_style_forbidden_in_multi_style_product() -> None:
+def test_legacy_product_single_style_keeps_original_key() -> None:
+    # legacy 商品单 Style 可保留原 Style key，不强求 DEFAULT。
+    p = product(legacy_key=True, product_key="Chaqueta antigua", styles=(
+        style(style_key="chaqueta", variants=(
+            variant("v-1", "v1", dimensions=dims(color="azul")),),),
+    ))
+    assert p.styles[0].style_key == "chaqueta"
+    assert p.legacy_key is True
+
+
+def test_multi_style_allows_single_default_style() -> None:
+    # 首个基础 DEFAULT Style 在新增第二个 Style 后仍保持基础身份。
+    p = product(styles=(
+        style("s-1", DEFAULT_KEY, variants=(
+            variant("v-1", "v1", dimensions=dims(color="azul")),)),
+        style("s-2", "cir", variants=(
+            variant("v-2", "v2", dimensions=dims(color="negro")),)),
+    ))
+    assert [s.style_key for s in p.styles] == [DEFAULT_KEY, "cir"]
+
+
+def test_duplicate_default_style_rejected() -> None:
     err = None
     try:
         product(styles=(
-            style("s-1", DEFAULT_KEY, variants=(variant("v-1", "v1", dimensions=dims(color="azul")),)),
-            style("s-2", "cir", variants=(variant("v-2", "v2", dimensions=dims(color="negro")),)),
+            style("s-1", DEFAULT_KEY, variants=(
+                variant("v-1", "v1", dimensions=dims(color="azul")),)),
+            style("s-2", DEFAULT_KEY, variants=(
+                variant("v-2", "v2", dimensions=dims(color="negro")),)),
         ))
     except ValidationFailedError as exc:
         err = exc
     assert err is not None
-    assert "default_style_single_only" in issue_codes(err)
+    assert "duplicate_default_style" in issue_codes(err)
+    assert issue_fields(err)[0] == "styles[1].style_key"
 
 
 def test_default_variant_must_not_carry_dimensions() -> None:
@@ -560,6 +697,22 @@ def test_product_transition_keeps_structure_and_item_status() -> None:
     assert stopped.styles[0].variants[1].status is ItemStatus.ARCHIVED
 
 
+def test_product_transition_preserves_identity_and_legacy() -> None:
+    p = product(product_type_key="toalla-y-toallon", adapter_version="2",
+                legacy_key=True, product_key="Toalla [2024]",
+                styles=(style(style_key="algodon", variants=(
+                    variant("v-1", "Azul [T1]", legacy=True,
+                            dimensions=dims(color="azul", size="1")),),),))
+    stopped = (p.transition_status(ProductStatus.STOPPING)
+               .transition_status(ProductStatus.STOPPED))
+    assert stopped.product_type_key == "toalla-y-toallon"
+    assert stopped.adapter_version == "2"
+    assert stopped.legacy_key is True
+    assert stopped.product_key == "Toalla [2024]"
+    assert stopped.styles[0].variants[0].variant_key == "Azul [T1]"
+    assert stopped.styles[0].variants[0].legacy_key is True
+
+
 # --------------------------------------------------------------------------
 # Style/Variant 活动与归档语义（无物理删除）
 # --------------------------------------------------------------------------
@@ -579,6 +732,21 @@ def test_archive_variant_is_not_delete_and_keeps_data() -> None:
     assert len(moved.styles[0].variants) == 2  # 归档不是删除
     assert p.styles[0].variants[0].status is ItemStatus.ACTIVE
     restored = moved.restore_variant("v1")
+    assert restored.styles[0].variants[0].status is ItemStatus.ACTIVE
+
+
+def test_archive_legacy_variant_keeps_legacy_flag() -> None:
+    p = product(legacy_key=True, product_key="Toalla [2024]", styles=(style(
+        style_key="algodon", variants=(
+            variant("v-1", "Azul [T1]", legacy=True,
+                    dimensions=dims(color="azul", size="1")),
+            variant("v-2", "Negro", legacy=True,
+                    dimensions=dims(color="negro")),
+        ),),))
+    moved = p.archive_variant("Azul [T1]")
+    assert moved.styles[0].variants[0].legacy_key is True
+    assert moved.styles[0].variants[0].variant_key == "Azul [T1]"
+    restored = moved.restore_variant("Azul [T1]")
     assert restored.styles[0].variants[0].status is ItemStatus.ACTIVE
 
 
@@ -631,6 +799,22 @@ def test_archive_last_active_style_is_forbidden() -> None:
     ),))
     with pytest.raises(InvalidStateError):
         p.archive_style(DEFAULT_KEY)
+
+
+def test_archive_style_keeps_legacy_variant_keys() -> None:
+    p = product(legacy_key=True, product_key="Toalla [2024]", styles=(
+        style("s-1", "algodon", variants=(
+            variant("v-1", "Azul [T1]", legacy=True,
+                    dimensions=dims(color="azul", size="1")),),),
+        style("s-2", "cir", variants=(
+            variant("v-2", "v2", dimensions=dims(color="negro")),),),
+    ))
+    moved = p.archive_style("algodon")
+    assert moved.styles[0].variants[0].variant_key == "Azul [T1]"
+    assert moved.styles[0].variants[0].legacy_key is True
+    restored = moved.restore_style("algodon")
+    assert restored.styles[0].status is ItemStatus.ACTIVE
+    assert restored.styles[0].variants[0].variant_key == "Azul [T1]"
 
 
 def test_restore_style_restores_variants_and_checks_conflict() -> None:
@@ -717,7 +901,7 @@ def test_product_scope_fields_reject_inherit() -> None:
     assert "product_scope_inherit" in issue_codes(err)
 
 
-def test_style_and_variant_scope_fields_keep_raw_states() -> None:
+def test_style_and_variant_scope_fields_keep_declared_states() -> None:
     p = product(fields={
         "marca": fv(FieldState.VALUE, FormalText("Nike")),
         "temporada": fv(FieldState.NOT_APPLICABLE),
@@ -853,5 +1037,4 @@ def test_model_constructors_reject_type_drift() -> None:
     with pytest.raises(InvalidArgumentError):
         variant(dimensions="azul")  # type: ignore[arg-type]
     with pytest.raises(InvalidArgumentError):
-        sku("CAL-0001-STD") if False else SkuRef(internal_sku="CAL-0001-STD",
-                                                 basis="x")  # type: ignore[arg-type]
+        SkuRef(internal_sku="CAL-0001-STD", basis="x")  # type: ignore[arg-type]
