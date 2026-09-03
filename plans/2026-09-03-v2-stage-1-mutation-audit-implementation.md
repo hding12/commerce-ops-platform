@@ -165,7 +165,7 @@ S1-04C 在严格审查中识别出两个必须先冻结的恢复不变量，因�
 **Files:**
 - Modify: `commerce-ops/src/commerce_ops/application/contracts/files.py`
 - Modify: `commerce-ops/src/commerce_ops/infrastructure/files/revision_repository.py`
-- Modify: `commerce-ops/tests/test_files_contracts.py`
+- Modify: `commerce-ops/tests/test_file_contracts.py`
 - Modify: `commerce-ops/tests/test_revision_file_repository.py`
 
 - `RevisionSnapshotRepository.plan(snapshot)` 返回确定性 `StagedRevisionArtifact`，

@@ -8,7 +8,7 @@
   "allowed_write_paths": [
     "commerce-ops/src/commerce_ops/application/contracts/files.py",
     "commerce-ops/src/commerce_ops/infrastructure/files/revision_repository.py",
-    "commerce-ops/tests/test_files_contracts.py",
+    "commerce-ops/tests/test_file_contracts.py",
     "commerce-ops/tests/test_revision_file_repository.py"
   ],
   "forbidden_paths": [
@@ -39,7 +39,7 @@
       "commerce-ops",
       "pytest",
       "-q",
-      "tests/test_files_contracts.py",
+      "tests/test_file_contracts.py",
       "tests/test_revision_file_repository.py"
     ]
   ],
