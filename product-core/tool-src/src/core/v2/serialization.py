@@ -1,0 +1,406 @@
+"""core.v2 确定性 canonical 序列化与严格反序列化（S2-01A）。
+
+合同要点：
+
+- ``product_to_dict`` 输出 canonical dict；映射/集合输出稳定排序
+  （字段声明按 key 排序、facts 按 key 排序、维度按固定 color→size 顺序）。
+- ``product_to_json`` 输出紧凑、键排序、无多余空白的确定性 JSON 文本。
+- ``product_from_dict`` / ``product_from_json`` 严格反序列化：未知字段、
+  缺失必填键、坏 enum、重复键（JSON 层用 object_pairs_hook 检测）、类型漂移
+  与内容非法一律 fail-closed，抛出带稳定 code/字段路径的安全 ``DomainError``。
+- 不读取文件/网络/SQLite；SKU 字符串只透传校验，不拆解推导事实。
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from typing import Final
+from .enums import (
+    Confidence,
+    FieldState,
+    ItemStatus,
+    Locale,
+    ProductStatus,
+)
+from .errors import (
+    FieldIssue,
+    InvalidArgumentError,
+    ValidationFailedError,
+)
+from .fields import FieldValue, FormalText
+from .models import (
+    MediaRef,
+    Product,
+    SkuBasis,
+    SkuRef,
+    Style,
+    SupplementalFact,
+    Variant,
+    VariantDims,
+)
+
+_PRODUCT_KEYS: Final[tuple[str, ...]] = (
+    "product_id", "product_key", "name", "status", "fields",
+    "styles", "supplementary_facts")
+_STYLE_KEYS: Final[tuple[str, ...]] = ("style_id", "style_key", "status",
+                                       "fields", "variants")
+_VARIANT_KEYS: Final[tuple[str, ...]] = (
+    "variant_id", "variant_key", "status", "dimensions", "sku", "fields",
+    "detail_media_refs")
+_DIMS_KEYS: Final[tuple[str, ...]] = ("color", "size")
+_SKU_KEYS: Final[tuple[str, ...]] = ("internal_sku", "basis")
+_BASIS_KEYS: Final[tuple[str, ...]] = ("style_key", "color", "size")
+_MEDIA_KEYS: Final[tuple[str, ...]] = ("sha256", "filename")
+_FORMAL_TEXT_KEYS: Final[tuple[str, ...]] = ("locale", "value")
+_FIELD_VALUE_KEYS: Final[tuple[str, ...]] = ("state", "value", "raw_input")
+_FACT_KEYS: Final[tuple[str, ...]] = (
+    "key", "name_es", "value_es", "explanation_zh", "source", "confidence")
+
+#: enum 值（JSON 字符串）→ 成员 的只读映射；坏值统一按 invalid_enum 拒绝。
+_FIELD_STATES: Final[dict[str, FieldState]] = {s.value: s for s in FieldState}
+_PRODUCT_STATUSES: Final[dict[str, ProductStatus]] = {
+    s.value: s for s in ProductStatus}
+_ITEM_STATUSES: Final[dict[str, ItemStatus]] = {s.value: s for s in ItemStatus}
+_LOCALES: Final[dict[str, Locale]] = {s.value: s for s in Locale}
+_CONFIDENCES: Final[dict[str, Confidence]] = {s.value: s for s in Confidence}
+
+
+# ---------------------------------------------------------------------------
+# canonical 输出
+# ---------------------------------------------------------------------------
+
+
+def formal_text_to_dict(value: FormalText) -> dict[str, str]:
+    return {"locale": value.locale.value, "value": value.value}
+
+
+def field_value_to_dict(value: FieldValue) -> dict[str, object]:
+    if isinstance(value.value, FormalText):
+        encoded: object = formal_text_to_dict(value.value)
+    elif isinstance(value.value, tuple):
+        encoded = list(value.value)
+    else:
+        encoded = value.value
+    return {"state": value.state.value, "value": encoded,
+            "raw_input": value.raw_input}
+
+
+def sku_ref_to_dict(value: SkuRef | None) -> dict[str, object] | None:
+    if value is None:
+        return None
+    basis = value.basis
+    return {
+        "internal_sku": value.internal_sku,
+        "basis": {"style_key": basis.style_key, "color": basis.color,
+                  "size": basis.size},
+    }
+
+
+def media_ref_to_dict(value: MediaRef) -> dict[str, str | None]:
+    return {"sha256": value.sha256, "filename": value.filename}
+
+
+def dims_to_dict(value: VariantDims) -> dict[str, str | None]:
+    return {"color": value.color, "size": value.size}
+
+
+def fact_to_dict(value: SupplementalFact) -> dict[str, object]:
+    return {
+        "key": value.key,
+        "name_es": formal_text_to_dict(value.name_es),
+        "value_es": formal_text_to_dict(value.value_es),
+        "explanation_zh": value.explanation_zh,
+        "source": value.source,
+        "confidence": value.confidence.value,
+    }
+
+
+def variant_to_dict(value: Variant) -> dict[str, object]:
+    return {
+        "variant_id": value.variant_id,
+        "variant_key": value.variant_key,
+        "status": value.status.value,
+        "dimensions": dims_to_dict(value.dimensions),
+        "sku": sku_ref_to_dict(value.sku),
+        "fields": {key: field_value_to_dict(fv)
+                   for key, fv in value.fields.items()},
+        "detail_media_refs": [media_ref_to_dict(ref)
+                              for ref in value.detail_media_refs],
+    }
+
+
+def style_to_dict(value: Style) -> dict[str, object]:
+    return {
+        "style_id": value.style_id,
+        "style_key": value.style_key,
+        "status": value.status.value,
+        "fields": {key: field_value_to_dict(fv)
+                   for key, fv in value.fields.items()},
+        "variants": [variant_to_dict(v) for v in value.variants],
+    }
+
+
+def product_to_dict(value: Product) -> dict[str, object]:
+    """Product → canonical dict（确定性；facts 已按 key 排序存储）。"""
+    return {
+        "product_id": value.product_id,
+        "product_key": value.product_key,
+        "name": formal_text_to_dict(value.name),
+        "status": value.status.value,
+        "fields": {key: field_value_to_dict(fv)
+                   for key, fv in value.fields.items()},
+        "styles": [style_to_dict(s) for s in value.styles],
+        "supplementary_facts": [fact_to_dict(f)
+                                for f in value.supplementary_facts],
+    }
+
+
+def product_to_json(value: Product) -> str:
+    """Product → 确定性紧凑 JSON（键排序、紧凑分隔符、保留非 ASCII 正式值）。"""
+    return json.dumps(product_to_dict(value), ensure_ascii=False,
+                      sort_keys=True, separators=(",", ":"))
+
+
+# ---------------------------------------------------------------------------
+# 严格反序列化：错误助手与结构解析
+# ---------------------------------------------------------------------------
+
+
+def _fail(path: str, code: str, message: str) -> None:
+    raise ValidationFailedError(issues=[FieldIssue(field=path, code=code,
+                                                   message=message)])
+
+
+def _require_exact_keys(node: object, allowed: tuple[str, ...], path: str) -> dict:
+    if not isinstance(node, dict):
+        _fail(path, "invalid_type", "expected a JSON object")
+    extra = [k for k in node if k not in allowed]
+    if extra:
+        _fail(f"{path}.{extra[0]}", "unknown_field", "unknown field")
+    missing = [k for k in allowed if k not in node]
+    if missing:
+        _fail(f"{path}.{missing[0]}", "missing_field", "missing required field")
+    return node
+
+
+def _parse_enum(node: object, path: str, lookup: Mapping[str, object]) -> object:
+    if not isinstance(node, str):
+        _fail(path, "invalid_type", "expected a string value")
+    member = lookup.get(node)
+    if member is None:
+        _fail(path, "invalid_enum", "unknown enum value")
+    return member
+
+
+def _parse_formal_text(node: object, path: str) -> FormalText:
+    obj = _require_exact_keys(node, _FORMAL_TEXT_KEYS, path)
+    locale = _parse_enum(obj["locale"], f"{path}.locale", _LOCALES)
+    if not isinstance(obj["value"], str):
+        _fail(f"{path}.value", "invalid_type", "expected a string")
+    try:
+        return FormalText(obj["value"], locale=locale)  # type: ignore[arg-type]
+    except InvalidArgumentError:
+        _fail(path, "invalid_value", "invalid formal es-CL text")
+
+
+def _parse_declared_value(node: object, path: str) -> object:
+    """VALUE 值解析：FormalText dict（{locale, value}）→ FormalText，其余原样。"""
+    if isinstance(node, dict) and set(node) == set(_FORMAL_TEXT_KEYS):
+        return _parse_formal_text(node, path)
+    return node
+
+
+def _parse_field_value(node: object, path: str) -> FieldValue:
+    obj = _require_exact_keys(node, _FIELD_VALUE_KEYS, path)
+    state = _parse_enum(obj["state"], f"{path}.state", _FIELD_STATES)
+    if state is FieldState.VALUE:
+        value = _parse_declared_value(obj["value"], f"{path}.value")
+    else:
+        value = obj["value"]
+    raw_input = obj["raw_input"]
+    try:
+        return FieldValue(state, value=value, raw_input=raw_input)  # type: ignore[arg-type]
+    except InvalidArgumentError:
+        _fail(path, "invalid_value", "invalid field value declaration")
+
+
+def _parse_fields(node: object, path: str) -> dict[str, FieldValue]:
+    if not isinstance(node, dict):
+        _fail(path, "invalid_type", "expected a JSON object of field values")
+    return {key: _parse_field_value(raw, f"{path}.{key}")
+            for key, raw in node.items()}
+
+
+def _parse_dims(node: object, path: str) -> VariantDims:
+    obj = _require_exact_keys(node, _DIMS_KEYS, path)
+    try:
+        color = None if obj["color"] is None else obj["color"]
+        size = None if obj["size"] is None else obj["size"]
+        return VariantDims(color=color, size=size)
+    except InvalidArgumentError:
+        _fail(path, "invalid_value", "invalid dimension value")
+
+
+def _parse_basis(node: object, path: str) -> SkuBasis:
+    obj = _require_exact_keys(node, _BASIS_KEYS, path)
+    try:
+        color = None if obj["color"] is None else obj["color"]
+        size = None if obj["size"] is None else obj["size"]
+        return SkuBasis(style_key=obj["style_key"], color=color, size=size)
+    except InvalidArgumentError:
+        _fail(path, "invalid_value", "invalid sku basis snapshot")
+
+
+def _parse_sku(node: object, path: str) -> SkuRef | None:
+    if node is None:
+        return None
+    obj = _require_exact_keys(node, _SKU_KEYS, path)
+    try:
+        return SkuRef(internal_sku=obj["internal_sku"],
+                      basis=_parse_basis(obj["basis"], f"{path}.basis"))
+    except InvalidArgumentError:
+        _fail(path, "invalid_value", "invalid sku reference")
+
+
+def _parse_media_ref(node: object, path: str) -> MediaRef:
+    obj = _require_exact_keys(node, _MEDIA_KEYS, path)
+    try:
+        return MediaRef(sha256=obj["sha256"], filename=obj["filename"])
+    except InvalidArgumentError:
+        _fail(path, "invalid_value", "invalid media reference")
+
+
+def _parse_media_refs(node: object, path: str) -> tuple[MediaRef, ...]:
+    if not isinstance(node, list):
+        _fail(path, "invalid_type", "expected a JSON array")
+    return tuple(_parse_media_ref(item, f"{path}[{index}]")
+                 for index, item in enumerate(node))
+
+
+def _parse_variant(node: object, path: str) -> Variant:
+    obj = _require_exact_keys(node, _VARIANT_KEYS, path)
+    status = _parse_enum(obj["status"], f"{path}.status", _ITEM_STATUSES)
+    dims = _parse_dims(obj["dimensions"], f"{path}.dimensions")
+    sku_ref = _parse_sku(obj["sku"], f"{path}.sku")
+    fields = _parse_fields(obj["fields"], f"{path}.fields")
+    media_refs = _parse_media_refs(obj["detail_media_refs"],
+                                   f"{path}.detail_media_refs")
+    try:
+        return Variant(
+            variant_id=obj["variant_id"],
+            variant_key=obj["variant_key"],
+            status=status,
+            dimensions=dims,
+            fields=fields,
+            sku=sku_ref,
+            detail_media_refs=media_refs,
+        )
+    except InvalidArgumentError:
+        _fail(path, "invalid_value", "invalid variant")
+
+
+def _parse_style(node: object, path: str) -> Style:
+    obj = _require_exact_keys(node, _STYLE_KEYS, path)
+    status = _parse_enum(obj["status"], f"{path}.status", _ITEM_STATUSES)
+    fields = _parse_fields(obj["fields"], f"{path}.fields")
+    if not isinstance(obj["variants"], list):
+        _fail(f"{path}.variants", "invalid_type", "expected a JSON array")
+    variants = tuple(_parse_variant(item, f"{path}.variants[{index}]")
+                     for index, item in enumerate(obj["variants"]))
+    try:
+        return Style(style_id=obj["style_id"], style_key=obj["style_key"],
+                     status=status, fields=fields, variants=variants)
+    except InvalidArgumentError:
+        _fail(path, "invalid_value", "invalid style")
+
+
+def _parse_fact(node: object, path: str) -> SupplementalFact:
+    obj = _require_exact_keys(node, _FACT_KEYS, path)
+    name_es = _parse_formal_text(obj["name_es"], f"{path}.name_es")
+    value_es = _parse_formal_text(obj["value_es"], f"{path}.value_es")
+    confidence = _parse_enum(obj["confidence"], f"{path}.confidence",
+                             _CONFIDENCES)
+    explanation = obj["explanation_zh"]
+    if explanation is not None and not isinstance(explanation, str):
+        _fail(f"{path}.explanation_zh", "invalid_type", "expected a string or null")
+    try:
+        return SupplementalFact(
+            key=obj["key"], name_es=name_es, value_es=value_es,
+            explanation_zh=explanation, source=obj["source"],
+            confidence=confidence)
+    except InvalidArgumentError:
+        _fail(path, "invalid_value", "invalid supplementary fact")
+
+
+def product_from_dict(mapping: Mapping[str, object]) -> Product:
+    """strict canonical dict → Product；任何形状/内容/语义问题 fail-closed。"""
+    if not isinstance(mapping, Mapping):
+        raise InvalidArgumentError("product document must be a JSON object",
+                                   field="", details={"reason": "invalid_type"})
+    obj = _require_exact_keys(mapping, _PRODUCT_KEYS, "")
+    name = _parse_formal_text(obj["name"], "name")
+    status = _parse_enum(obj["status"], "status", _PRODUCT_STATUSES)
+    fields = _parse_fields(obj["fields"], "fields")
+    if not isinstance(obj["styles"], list):
+        _fail("styles", "invalid_type", "expected a JSON array")
+    styles = tuple(_parse_style(item, f"styles[{index}]")
+                   for index, item in enumerate(obj["styles"]))
+    if not isinstance(obj["supplementary_facts"], list):
+        _fail("supplementary_facts", "invalid_type", "expected a JSON array")
+    facts = tuple(_parse_fact(item, f"supplementary_facts[{index}]")
+                  for index, item in enumerate(obj["supplementary_facts"]))
+    return Product(
+        product_id=obj["product_id"],
+        product_key=obj["product_key"],
+        name=name,
+        status=status,
+        fields=fields,
+        styles=styles,
+        supplementary_facts=facts,
+    )
+
+
+# ---------------------------------------------------------------------------
+# JSON 文本入口（重复键检测 + 语法错误安全包装）
+# ---------------------------------------------------------------------------
+
+
+class _DuplicateKeyError(ValueError):
+    pass
+
+
+def _reject_duplicate_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateKeyError(key)
+        result[key] = value
+    return result
+
+
+def product_from_json(text: str) -> Product:
+    """strict canonical JSON → Product。
+
+    对 JSON 文本使用 object_pairs_hook 拒绝**任意层级**重复键；语法错误只暴露
+    安全消息（msg + 位置数字），不回显输入正文。
+    """
+    if not isinstance(text, str):
+        raise InvalidArgumentError("JSON document must be a string",
+                                   field="", details={"reason": "invalid_type"})
+    try:
+        document = json.loads(text, object_pairs_hook=_reject_duplicate_pairs)
+    except _DuplicateKeyError as exc:
+        _fail("", "duplicate_key", f"JSON object contains duplicate key {exc.args[0]!r}")
+    except json.JSONDecodeError as exc:
+        _fail("", "malformed_json",
+              f"invalid JSON document at character {exc.pos}")
+    return product_from_dict(document)
+
+
+__all__ = [
+    "product_from_dict",
+    "product_from_json",
+    "product_to_dict",
+    "product_to_json",
+]

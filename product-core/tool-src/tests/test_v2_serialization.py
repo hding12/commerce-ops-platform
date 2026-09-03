@@ -1,0 +1,437 @@
+"""S2-01A core.v2 确定性 canonical 序列化/严格反序列化测试（红→绿）。
+
+覆盖：canonical dict/JSON 往返、层级/声明态/维度/生命周期/媒体引用/补充事实保留、
+输入顺序无关确定性、未知字段/坏 enum/重复键/类型漂移 fail-closed。
+测试不使用条件 skip/sleep/网络/文件 I/O，不使用 except Exception/pass。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from core.v2.enums import (
+    Confidence,
+    DimensionKey,
+    FieldScope,
+    FieldState,
+    ItemStatus,
+    Locale,
+    ProductStatus,
+)
+from core.v2.errors import (
+    ErrorCode,
+    InvalidArgumentError,
+    ValidationFailedError,
+)
+from core.v2.fields import FieldValue, FormalText
+from core.v2.models import (
+    DEFAULT_KEY,
+    MediaRef,
+    Product,
+    SkuBasis,
+    SkuRef,
+    Style,
+    SupplementalFact,
+    Variant,
+    VariantDims,
+)
+from core.v2.serialization import (
+    product_from_dict,
+    product_from_json,
+    product_to_dict,
+    product_to_json,
+)
+
+
+def fv(state: FieldState, value: object = None, raw: str | None = None) -> FieldValue:
+    return FieldValue(state, value=value, raw_input=raw)
+
+
+def media(sha: str, filename: str | None = None) -> MediaRef:
+    return MediaRef(sha256=sha, filename=filename)
+
+
+def fact(key: str, name_es: str, value_es: str,
+         explanation_zh: str | None = None) -> SupplementalFact:
+    return SupplementalFact(key=key, name_es=name_es, value_es=value_es,
+                            explanation_zh=explanation_zh, source="user",
+                            confidence=Confidence.MEDIUM)
+
+
+def rich_variant_azul() -> Variant:
+    return Variant(
+        variant_id="v-1001",
+        variant_key="v-azul",
+        dimensions=VariantDims(color="azul", size="m"),
+        fields={
+            "etiqueta_cuidado": fv(FieldState.VALUE,
+                                   FormalText("Lavar a máquina")),
+            "color_heredado": fv(FieldState.INHERIT),
+        },
+        sku=SkuRef(internal_sku="CAL-0001-AZO-UNI",
+                   basis=SkuBasis(style_key="din", color="azul", size="m")),
+        detail_media_refs=(media("a" * 64, "detalle-azul-1.jpg"),
+                           media("b" * 64, "detalle-azul-2.jpg")),
+    )
+
+
+def rich_variant_negro_archived() -> Variant:
+    return Variant(
+        variant_id="v-1002",
+        variant_key="v-negro",
+        status=ItemStatus.ARCHIVED,
+        dimensions=VariantDims(color="negro"),
+        fields={"not_applicable_ejemplo": fv(FieldState.NOT_APPLICABLE)},
+        sku=SkuRef(internal_sku="CAL-0002-NEG-UNI",
+                   basis=SkuBasis(style_key="din", color="negro", size=None)),
+    )
+
+
+def rich_product() -> Product:
+    return Product(
+        product_id="p-1001",
+        product_key="leggings-deportivos",
+        name=FormalText("Leggings deportivos"),
+        status=ProductStatus.STOPPING,
+        fields={
+            "marca": fv(FieldState.VALUE, FormalText("Nike"), raw="nike"),
+            "temporada": fv(FieldState.UNSET),
+            "genero": fv(FieldState.NOT_APPLICABLE),
+        },
+        supplementary_facts=(
+            fact("etiqueta", "Etiqueta", "Tejido suave", "柔软面料"),
+            fact("uso", "Uso", "Deportivo"),
+        ),
+        styles=(
+            Style(
+                style_id="s-1001",
+                style_key="din",
+                fields={"descripcion": fv(FieldState.VALUE,
+                                          FormalText("Dinosaurio"))},
+                variants=(rich_variant_azul(), rich_variant_negro_archived()),
+            ),
+            Style(
+                style_id="s-1002",
+                style_key="cir",
+                fields={"estado": fv(FieldState.UNSET)},
+                variants=(Variant(
+                    variant_id="v-1003",
+                    variant_key="v-circulo",
+                    dimensions=VariantDims(color="blanco", size="one_size"),
+                    fields={"contorno": fv(FieldState.VALUE, value=2.5)},
+                ),),
+            ),
+        ),
+    )
+
+
+def single_default() -> Product:
+    return Product(
+        product_id="p-2",
+        product_key="bufanda-algodon",
+        name="Bufanda de algodón",
+        styles=(Style(style_id="s-2", style_key=DEFAULT_KEY, variants=(
+            Variant(variant_id="v-2", variant_key=DEFAULT_KEY),
+        ),),),
+    )
+
+
+def issue_list(err: ValidationFailedError) -> list[tuple[str, str]]:
+    return [(i.field, i.code) for i in err.issues]
+
+
+# --------------------------------------------------------------------------
+# canonical dict 往返与确定性
+# --------------------------------------------------------------------------
+
+
+def test_rich_product_dict_roundtrip() -> None:
+    p = rich_product()
+    d = product_to_dict(p)
+    assert set(d) == {"product_id", "product_key", "name", "status", "fields",
+                      "styles", "supplementary_facts"}
+    assert d["name"] == {"locale": "es-CL", "value": "Leggings deportivos"}
+    assert d["status"] == "stopping"
+    restored = product_from_dict(d)
+    assert restored == p
+    assert product_to_dict(restored) == d
+
+
+def test_canonical_preserves_hierarchy_states_and_refs() -> None:
+    d = product_to_dict(rich_product())
+    assert d["fields"]["marca"]["state"] == "value"
+    assert d["fields"]["marca"]["value"] == {"locale": "es-CL", "value": "Nike"}
+    assert d["fields"]["marca"]["raw_input"] == "nike"
+    assert d["fields"]["temporada"] == {"state": "unset", "value": None,
+                                        "raw_input": None}
+    style = d["styles"][0]
+    assert style["style_key"] == "din"
+    assert style["variants"][0]["dimensions"] == {"color": "azul", "size": "m"}
+    assert style["variants"][0]["sku"]["internal_sku"] == "CAL-0001-AZO-UNI"
+    assert style["variants"][0]["sku"]["basis"] == {
+        "style_key": "din", "color": "azul", "size": "m"}
+    assert style["variants"][0]["status"] == "active"
+    assert style["variants"][1]["status"] == "archived"
+    assert [r["sha256"] for r in style["variants"][0]["detail_media_refs"]] == [
+        "a" * 64, "b" * 64]
+    facts = d["supplementary_facts"]
+    assert [f["key"] for f in facts] == ["etiqueta", "uso"]  # 稳定排序
+    assert facts[0]["name_es"] == {"locale": "es-CL", "value": "Etiqueta"}
+    assert facts[0]["explanation_zh"] == "柔软面料"
+
+
+def test_roundtrip_is_stable_under_input_order_changes() -> None:
+    p = rich_product()
+    # 字段 dict 插入顺序、facts 顺序变化不影响模型与 canonical 输出。
+    p2 = Product(
+        product_id="p-1001",
+        product_key="leggings-deportivos",
+        name=FormalText("Leggings deportivos"),
+        status=ProductStatus.STOPPING,
+        fields={k: p.fields[k] for k in reversed(list(p.fields))},
+        supplementary_facts=tuple(reversed(p.supplementary_facts)),
+        styles=p.styles,
+    )
+    assert p2 == p
+    assert product_to_dict(p2) == product_to_dict(p)
+    assert product_to_json(p2) == product_to_json(p)
+
+
+def test_json_output_is_deterministic_compact() -> None:
+    p = rich_product()
+    s = product_to_json(p)
+    assert "\n" not in s
+    assert s == product_to_json(product_from_json(s))
+    assert json.loads(s) == product_to_dict(p)
+    # 再次序列化稳定。
+    assert product_to_json(product_from_dict(product_to_dict(p))) == s
+
+
+def test_json_roundtrip_for_default_and_archived_products() -> None:
+    archived = (rich_product()
+                .transition_status(ProductStatus.STOPPED)
+                .transition_status(ProductStatus.ARCHIVED))
+    for p in (single_default(), archived):
+        s = product_to_json(p)
+        restored = product_from_json(s)
+        assert restored == p
+        assert product_to_json(restored) == s
+
+
+def test_inherit_and_unset_and_not_applicable_survive_roundtrip() -> None:
+    p = rich_product()
+    style_fields = p.styles[0].fields
+    assert style_fields["descripcion"].state is FieldState.VALUE
+    assert p.styles[0].variants[0].fields["color_heredado"].state is FieldState.INHERIT
+    for _ in range(2):  # 两次往返幂等
+        p = product_from_dict(product_to_dict(p))
+    assert p.fields["temporada"].state is FieldState.UNSET
+    assert p.fields["genero"].state is FieldState.NOT_APPLICABLE
+    assert p.styles[0].variants[1].fields["not_applicable_ejemplo"].state is \
+        FieldState.NOT_APPLICABLE
+    assert p.styles[0].variants[0].fields["color_heredado"].state is FieldState.INHERIT
+
+
+# --------------------------------------------------------------------------
+# 未知字段 / 缺失字段 fail-closed
+# --------------------------------------------------------------------------
+
+_UNKNOWN_CASES = [
+    {"path": "top-level", "edit": lambda d: d.update({"unknown": 1})},
+    {"path": "style", "edit": lambda d: d["styles"][0].update({"extra": 1})},
+    {"path": "variant", "edit": lambda d: d["styles"][0]["variants"][0].update({"x": 1})},
+    {"path": "product field", "edit": lambda d: d["fields"]["marca"].update({"zzz": 1})},
+    {"path": "fact", "edit": lambda d: d["supplementary_facts"][0].update({"zz": 1})},
+    {"path": "media", "edit": lambda d: d["styles"][0]["variants"][0]
+        ["detail_media_refs"][0].update({"zz": 1})},
+    {"path": "sku", "edit": lambda d: d["styles"][0]["variants"][0]["sku"].update({"zz": 1})},
+    {"path": "basis", "edit": lambda d: d["styles"][0]["variants"][0]["sku"]
+        ["basis"].update({"zz": 1})},
+    {"path": "dims", "edit": lambda d: d["styles"][0]["variants"][0]
+        ["dimensions"].update({"talla": "xl"})},
+    {"path": "formal-text", "edit": lambda d: d["name"].update({"zz": 1})},
+]
+
+
+@pytest.mark.parametrize("case", _UNKNOWN_CASES, ids=[c["path"] for c in _UNKNOWN_CASES])
+def test_unknown_fields_are_rejected(case: dict) -> None:
+    d = product_to_dict(rich_product())
+    case["edit"](d)  # type: ignore[operator]
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    issues = issue_list(exc.value)
+    assert any(code == "unknown_field" for _, code in issues)
+    assert all(code in {"unknown_field", "duplicate_key"} for _, code in issues)
+
+
+_MISSING_CASES = [
+    ("product_id", lambda d: d.pop("product_id")),
+    ("name", lambda d: d.pop("name")),
+    ("fields", lambda d: d["styles"][0].pop("fields")),
+    ("variant sku", lambda d: d["styles"][0]["variants"][0].pop("sku")),
+    ("dims", lambda d: d["styles"][0]["variants"][0].pop("dimensions")),
+    ("media sha", lambda d: d["styles"][0]["variants"][0]
+        ["detail_media_refs"][0].pop("sha256")),
+    ("fact key", lambda d: d["supplementary_facts"][0].pop("key")),
+    ("fieldvalue state", lambda d: d["fields"]["marca"].pop("state")),
+]
+
+
+@pytest.mark.parametrize("case", _MISSING_CASES, ids=[c[0] for c in _MISSING_CASES])
+def test_missing_required_keys_are_rejected(case: tuple[str, object]) -> None:
+    d = product_to_dict(rich_product())
+    case[1](d)  # type: ignore[operator]
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert any(code == "missing_field" for _, code in issue_list(exc.value))
+
+
+# --------------------------------------------------------------------------
+# 坏 enum / 类型漂移 fail-closed
+# --------------------------------------------------------------------------
+
+
+def test_bad_enums_are_rejected() -> None:
+    d = product_to_dict(rich_product())
+    d["status"] = "zombie"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("status", "invalid_enum") in issue_list(exc.value)
+
+    d = product_to_dict(rich_product())
+    d["name"]["locale"] = "fr-FR"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert any(code == "invalid_enum" for _, code in issue_list(exc.value))
+
+    d = product_to_dict(rich_product())
+    d["styles"][0]["variants"][0]["status"] = "stopped"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("styles[0].variants[0].status", "invalid_enum") in issue_list(exc.value)
+
+    d = product_to_dict(rich_product())
+    d["fields"]["marca"]["state"] = "maybe"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("fields.marca.state", "invalid_enum") in issue_list(exc.value)
+
+    d = product_to_dict(rich_product())
+    d["supplementary_facts"][0]["confidence"] = "very"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("supplementary_facts[0].confidence", "invalid_enum") in issue_list(exc.value)
+
+
+def test_type_drift_is_rejected() -> None:
+    cases: list[tuple[str, object]] = [
+        ("name string", lambda d: d.update({"name": "Leggings"})),
+        ("status int", lambda d: d.update({"status": 3})),
+        ("fields list", lambda d: d.update({"fields": []})),
+        ("styles str", lambda d: d.update({"styles": "x"})),
+        ("dims str", lambda d: d["styles"][0]["variants"][0]
+            .update({"dimensions": "azul"})),
+        ("sku int", lambda d: d["styles"][0]["variants"][0]
+            .update({"sku": 123})),
+        ("basis style int", lambda d: d["styles"][0]["variants"][0]["sku"]
+            ["basis"].update({"style_key": 1})),
+        ("sha int", lambda d: d["styles"][0]["variants"][0]
+            ["detail_media_refs"][0].update({"sha256": 7})),
+        ("fieldvalue value list-of-dict", lambda d: d["fields"]["marca"]
+            .update({"value": [{"a": 1}]})),
+        ("fact explanation int", lambda d: d["supplementary_facts"][0]
+            .update({"explanation_zh": 9})),
+        ("fact name int", lambda d: d["supplementary_facts"][0]
+            .update({"name_es": 9})),
+        ("variant list item str", lambda d: d["styles"][0]
+            .update({"variants": ["v"]})),
+    ]
+    for name, mutate in cases:
+        d = product_to_dict(rich_product())
+        mutate(d)  # type: ignore[operator]
+        with pytest.raises(ValidationFailedError) as exc:
+            product_from_dict(d)
+        codes = {code for _, code in issue_list(exc.value)}
+        assert "invalid_type" in codes or "invalid_value" in codes, name
+
+
+def test_formal_text_content_validation_on_input() -> None:
+    d = product_to_dict(rich_product())
+    d["name"] = {"locale": "es-CL", "value": "紧身裤 中文"}
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("name", "invalid_value") in issue_list(exc.value)
+
+    d = product_to_dict(rich_product())
+    d["fields"]["marca"]["value"] = {"locale": "es-CL", "value": ""}
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("fields.marca.value", "invalid_value") in issue_list(exc.value)
+
+
+def test_duplicate_keys_in_json_are_rejected() -> None:
+    doc = product_to_json(single_default())
+    # 在顶层复制 "product_id" 键（compact 分隔符：冒号后无空格）。
+    dup = doc.replace('"product_id":"p-2"',
+                      '"product_id":"p-2","product_id":"p-3"', 1)
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_json(dup)
+    issues = issue_list(exc.value)
+    assert any(code == "duplicate_key" for _, code in issues)
+
+    # 嵌套对象内重复键同样拒绝。
+    d = product_to_dict(single_default())
+    nested = json.dumps(d)
+    dup_nested = nested.replace('"style_id": "s-2"',
+                                '"style_id": "s-2", "style_id": "s-3"', 1)
+    with pytest.raises(ValidationFailedError):
+        product_from_json(dup_nested)
+
+
+def test_malformed_json_and_bad_root_input() -> None:
+    with pytest.raises(ValidationFailedError):
+        product_from_json('{"product_id": 1,')
+    with pytest.raises(InvalidArgumentError):
+        product_from_json(123)  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        product_from_dict(["not", "a", "dict"])  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        product_from_json("[]")
+
+
+def test_semantic_validation_surfaces_on_import() -> None:
+    # 语义级不变量（如重复活动身份）在反序列化末端同样 fail-closed。
+    d = product_to_dict(rich_product())
+    dup = dict(d["styles"][0]["variants"][0])
+    dup["variant_id"] = "v-dup"
+    dup["variant_key"] = "v-dup"
+    d["styles"][0]["variants"].append(dup)
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert any(code == "duplicate_active_identity" for _, code in issue_list(exc.value))
+
+
+# --------------------------------------------------------------------------
+# canonical 结构不变量
+# --------------------------------------------------------------------------
+
+
+def test_canonical_mapping_outputs_are_sorted_and_dim_order_fixed() -> None:
+    d = product_to_dict(rich_product())
+    assert list(d["fields"]) == sorted(d["fields"])
+    assert list(d["styles"][0]["fields"]) == sorted(d["styles"][0]["fields"])
+    assert [k for k in d["styles"][0]["variants"][0]["dimensions"]] == ["color", "size"]
+    assert list(d["supplementary_facts"][0]) == ["key", "name_es", "value_es",
+                                                 "explanation_zh", "source",
+                                                 "confidence"]
+    assert list(d["styles"][0]["variants"][0]["sku"]["basis"]) == [
+        "style_key", "color", "size"]
+
+
+def test_sku_is_passthrough_reference_not_parsed() -> None:
+    d = product_to_dict(rich_product())
+    sku_d = d["styles"][0]["variants"][0]["sku"]
+    assert sku_d["internal_sku"] == "CAL-0001-AZO-UNI"
+    assert "parsed" not in sku_d and "parts" not in sku_d
