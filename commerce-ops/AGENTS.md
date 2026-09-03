@@ -16,8 +16,10 @@
 - 阶段状态：S1-01 冻结纯 Application 合同层 + 统一数据根配置；S1-01b 冻结文件侧
   Port（``contracts/files.py``）；S1-02 已落地 ``infrastructure/sqlite/``（Migration /
  事务 / Revision Metadata / Mutation Journal Repository）；S1-03 已落地
-  ``infrastructure/paths.py`` + ``infrastructure/files/``（见 §2）。S1-04（Mutation /
- 锁 / journal 执行器）、S1-05（审计 / 只读门禁）与 Web/CLI/Worker/渠道调用为后续阶段。
+  ``infrastructure/paths.py`` + ``infrastructure/files/``（见 §2）；S1-04A/B 已落地
+  Mutation 合同、确定性恢复决策与全局跨进程写锁；S1-05A 已落地追加式审计和持久
+  runtime mode 存储。S1-04C/D/E（执行器、启动恢复、故障矩阵）与 S1-05B/C（只读
+  门禁、Stage 1 Barrier）仍待实施，Web/CLI/Worker/渠道调用尚未接入。
 
 ## 2. 目录形态与阶段状态
 
@@ -68,8 +70,12 @@ S1-03 文件布局与安全边界（真实 data_root 下；``DataPaths`` 只从�
 
 后续阶段写入约定（以实施计划为准，写入前必须冻结/确认合同）：
 
-- S1-04：`src/commerce_ops/application/mutation/`、`.../infrastructure/journal/`、`.../locking/`。
-- S1-05：`.../infrastructure/audit/`、`.../application/system/`（MAINTENANCE_READ_ONLY 持久门禁）。
+- S1-04A/B 已落地：`src/commerce_ops/application/mutation/` 与
+  `src/commerce_ops/infrastructure/locking/`；S1-04C/D 继续在 Application 层接入
+  intent/journal、Revision、Audit 与恢复服务。
+- S1-05A 已落地：`.../infrastructure/audit/`、`.../infrastructure/system/` 与
+  migration 2；S1-05B 继续实现 `.../application/system/write_gate.py` 的
+  MAINTENANCE_READ_ONLY 持久门禁。
 - S7-01：`src/commerce_ops/cli/`（统一 `commerce-ops` 命令）。
 
 ## 3. S1-01/01b 已冻结合同清单（只读，修改须 Codex 审核）
