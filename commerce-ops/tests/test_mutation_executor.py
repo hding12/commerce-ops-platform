@@ -17,12 +17,16 @@
   latest(product_key/revision_id/revision_number) == 请求(product_key/
   parent_revision_id/revision_number-1)；冲突零写。
 - 幂等与终态重放：mutation_id 与非空 idempotency_key 同时覆盖；既有记录必须有
-  immutable intent 且与请求持久语义完全一致，否则按冲突来源抛
-  ``ConflictError`` / ``IdempotencyConflictError``；completed/needs_review 返回
+  immutable intent 且与请求持久语义完全一致（含 record 的 mutation_id /
+  operation / idempotency_key 与 intent 一致、payload_ref 非空且等于
+  planned.payload_ref），否则按冲突来源 fail-closed（``ConflictError`` /
+  ``ConfigurationError``）；completed/needs_review 返回
   ``replayed=True`` 终态；pending 明确抛 ``InvalidStateError`` 留给恢复服务；
   重放不重复 stage/promote/finalize、不读时钟；重放早于线性 Revision 检查
   （头部已被后继修订占据时重放仍成功）。
-- 阶段故障证据保留：stage 与 plan 不一致 → 不 promote；promote/finalize/clock
+- 阶段故障证据保留：stage 与 plan 不一致 → 不 promote；create_pending 返回的
+  pending 必须与调用时 journal 完全相等（字段被改写一律 ``InvalidStateError``
+  ``invalid_pending_result``，不得 stage）；promote/finalize/clock
   失败 → 保留 pending + staged 证据、不伪造 completed、不主动删除 staging；
   create_pending 成功后才 stage；cleanup 失败不得把已完成结果改成失败、不重写
   journal/audit。
@@ -45,6 +49,8 @@ import hashlib
 import importlib
 import json
 import sys
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -337,6 +343,7 @@ class _FakeUnitOfWork:
         self.finalize_error: CommerceOpsError | None = None
         self.bad_create_result = False
         self.bad_finalize_result = False
+        self.pending_rewrite: Callable[[MutationJournalRecord], MutationJournalRecord] | None = None
         self.create_calls: list[tuple[MutationIntent, MutationJournalRecord, StagedRevisionArtifact, bool]] = []
         self.finalize_calls: list[tuple[RevisionMetadata, AuditEvent, dt.datetime, bool]] = []
         self.metadata_written: list[RevisionMetadata] = []
@@ -360,6 +367,10 @@ class _FakeUnitOfWork:
         self.store[journal.mutation_id] = journal
         if self.bad_create_result:
             return journal.mark_completed(completed_at=journal.created_at)
+        if self.pending_rewrite is not None:
+            rewritten = self.pending_rewrite(journal)
+            self.store[rewritten.mutation_id] = rewritten
+            return rewritten
         return journal
 
     def finalize_success(
@@ -536,6 +547,29 @@ def _build_rig() -> tuple[MutationExecutor, SimpleNamespace]:
         trace=trace,
     )
     return executor, rig
+
+
+def _stored_journal(
+    request: MutationRequest,
+    *,
+    status: MutationStatus = MutationStatus.COMPLETED,
+    **field_overrides: object,
+) -> MutationJournalRecord:
+    """构造与 request 持久语义一致的存储记录（用于幂等预置）。"""
+    created = _fixed_time(seconds=5)
+    completed = _fixed_time(seconds=6)
+    values: dict[str, object] = {
+        "mutation_id": request.mutation_id,
+        "operation": request.operation,
+        "status": status,
+        "idempotency_key": request.context.idempotency_key,
+        "payload_ref": _payload_ref(request.snapshot),
+        "created_at": created,
+        "updated_at": completed,
+        "completed_at": completed if status is MutationStatus.COMPLETED else None,
+    }
+    values.update(field_overrides)
+    return _journal_record(**values)  # type: ignore[arg-type]
 
 
 def _seed(rig: SimpleNamespace, journal: MutationJournalRecord, intent: MutationIntent | None) -> None:
@@ -966,7 +1000,10 @@ def test_replay_of_needs_review_returns_terminal_needs_review_result() -> None:
     intent = request.to_intent()
     journal = _journal_record(
         mutation_id="mut-0001",
+        operation="product.apply",
         status=MutationStatus.NEEDS_REVIEW,
+        idempotency_key=None,
+        payload_ref=_payload_ref(request.snapshot),
         needs_review_reason="conflicting_evidence",
         created_at=_fixed_time(seconds=5),
         updated_at=_fixed_time(seconds=6),
@@ -982,7 +1019,14 @@ def test_replay_of_needs_review_returns_terminal_needs_review_result() -> None:
 def test_pending_record_raises_invalid_state_for_recovery_service() -> None:
     _, rig = _build_rig()
     request = _request()
-    journal = _journal_record(created_at=_fixed_time(seconds=5))
+    journal = _journal_record(
+        mutation_id="mut-0001",
+        operation="product.apply",
+        status=MutationStatus.PENDING,
+        idempotency_key=None,
+        payload_ref=_payload_ref(request.snapshot),
+        created_at=_fixed_time(seconds=5),
+    )
     _seed(rig, journal, request.to_intent())
     with pytest.raises(InvalidStateError) as exc:
         rig.executor.execute(request)
@@ -1042,6 +1086,107 @@ def test_journal_without_intent_is_configuration_failure() -> None:
         rig.executor.execute(_request())
     assert exc.value.details == {"reason": "missing_intent"}
     _no_stage_or_promote(rig)
+
+
+# ---------------------------------------------------------------------------
+# 4b. 既有记录 journal 持久语义核对（任何终态重放 / pending 分派之前）
+# ---------------------------------------------------------------------------
+
+
+def _assert_replay_failure_side_effects(rig: SimpleNamespace) -> None:
+    """journal 一致性失败：零文件写、零时钟、零 UoW 写、锁已释放。"""
+    assert rig.files.stages == []
+    assert rig.files.promoted == []
+    assert rig.files.discarded == []
+    assert rig.clock.calls == []
+    assert rig.uow.create_calls == []
+    assert rig.uow.finalize_calls == []
+    assert rig.lock.enters == 1 and rig.lock.exits == 1 and rig.lock.held is False
+
+
+def test_existing_completed_journal_operation_mismatch_fails_closed() -> None:
+    _, rig = _build_rig()
+    request = _request()
+    journal = _stored_journal(request, operation="product.publish")
+    _seed(rig, journal, request.to_intent())
+    with pytest.raises(ConfigurationError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"field": "operation", "reason": "journal_operation_mismatch"}
+    _assert_replay_failure_side_effects(rig)
+
+
+def test_existing_completed_journal_idempotency_key_mismatch_fails_closed() -> None:
+    _, rig = _build_rig()
+    request = _request(context=_context(idempotency_key="ik-0001"))
+    journal = _stored_journal(request, idempotency_key="ik-0002")
+    _seed(rig, journal, request.to_intent())
+    with pytest.raises(ConfigurationError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"field": "idempotency_key", "reason": "journal_idempotency_mismatch"}
+    _assert_replay_failure_side_effects(rig)
+
+
+def test_existing_completed_journal_mutation_id_mismatch_fails_closed() -> None:
+    """记录被按错误 mutation_id 存放到本 mutation 名下（存储损坏）→ fail-closed。"""
+    _, rig = _build_rig()
+    request = _request()
+    journal = _stored_journal(request, mutation_id="mut-0099")
+    rig.journal.store[request.mutation_id] = journal
+    rig.uow.intents[request.mutation_id] = request.to_intent()
+    with pytest.raises(ConfigurationError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"field": "mutation_id", "reason": "journal_mutation_mismatch"}
+    _assert_replay_failure_side_effects(rig)
+
+
+def test_existing_completed_journal_missing_payload_ref_fails_closed() -> None:
+    _, rig = _build_rig()
+    request = _request()
+    journal = _stored_journal(request, payload_ref=None)
+    _seed(rig, journal, request.to_intent())
+    with pytest.raises(ConfigurationError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"reason": "missing_payload_ref"}
+    _assert_replay_failure_side_effects(rig)
+
+
+def test_existing_completed_journal_payload_ref_conflict_fails_closed() -> None:
+    _, rig = _build_rig()
+    request = _request()
+    journal = _stored_journal(request, payload_ref="stage-other-0001")
+    _seed(rig, journal, request.to_intent())
+    with pytest.raises(ConfigurationError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"reason": "payload_ref_mismatch"}
+    _assert_replay_failure_side_effects(rig)
+
+
+def test_pending_journal_consistency_check_precedes_pending_dispatch() -> None:
+    """journal 语义核对先于 pending 分派：payload_ref 冲突的 pending 不得落入
+    InvalidStateError(pending)，必须先 fail-closed 为存储不一致。"""
+    _, rig = _build_rig()
+    request = _request()
+    journal = _stored_journal(request, status=MutationStatus.PENDING, payload_ref="stage-other-0001")
+    _seed(rig, journal, request.to_intent())
+    with pytest.raises(ConfigurationError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"reason": "payload_ref_mismatch"}
+    _assert_replay_failure_side_effects(rig)
+
+
+def test_identical_completed_replay_still_succeeds_with_full_journal_consistency() -> None:
+    """回归锁：与请求持久语义完全一致的 completed 记录仍正常 replayed（含 payload_ref）。"""
+    _, rig = _build_rig()
+    request = _request()
+    journal = _stored_journal(request)
+    _seed(rig, journal, request.to_intent())
+    result = rig.executor.execute(request)
+    assert result.replayed is True
+    assert result.status is MutationStatus.COMPLETED
+    assert rig.files.stages == []
+    assert rig.files.promoted == []
+    assert rig.files.discarded == []
+    assert rig.lock.exits == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1106,6 +1251,41 @@ def test_create_pending_returning_non_pending_is_fail_closed() -> None:
     assert exc.value.details == {"reason": "invalid_pending_result"}
     assert rig.files.stages == []  # 未伪造完成，绝不 stage
     assert rig.journal.store["mut-0001"].status is MutationStatus.PENDING
+
+
+@pytest.mark.parametrize(
+    ("rewrite", "description"),
+    [
+        (lambda j: replace(j, operation="product.publish"), "operation 被改写"),
+        (lambda j: replace(j, idempotency_key="ik-drift"), "idempotency_key 被改写"),
+        (lambda j: replace(j, payload_ref="stage-drift-0001"), "payload_ref 被改写"),
+        (
+            lambda j: replace(
+                j,
+                created_at=j.created_at + dt.timedelta(seconds=1),
+                updated_at=j.updated_at + dt.timedelta(seconds=1),
+            ),
+            "created_at 被改写",
+        ),
+        (lambda j: replace(j, updated_at=j.updated_at + dt.timedelta(seconds=1)), "updated_at 被改写"),
+    ],
+)
+def test_create_pending_returning_rewritten_pending_is_rejected_before_stage(
+    rewrite: Callable[[MutationJournalRecord], MutationJournalRecord], description: str
+) -> None:
+    """create_pending 返回与调用时 journal 不完全相等的记录 → InvalidStateError，
+    不得 stage/promote/finalize/cleanup（只发生一次 created_at 时钟读取）。"""
+    _, rig = _build_rig()
+    rig.uow.pending_rewrite = rewrite
+    with pytest.raises(InvalidStateError) as exc:
+        rig.executor.execute(_request())
+    assert exc.value.details == {"reason": "invalid_pending_result"}, description
+    assert rig.files.stages == [], description
+    assert rig.files.promoted == [], description
+    assert rig.files.discarded == [], description
+    assert rig.uow.finalize_calls == [], description
+    assert len(rig.clock.calls) == 1, description  # 只有 created_at 一次读取
+    assert rig.lock.enters == 1 and rig.lock.exits == 1 and rig.lock.held is False, description
 
 
 def test_finalize_returning_non_completed_is_fail_closed() -> None:

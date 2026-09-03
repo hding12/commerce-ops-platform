@@ -3,7 +3,10 @@
 ``MutationExecutor`` 是平台唯一的 Mutation **正常提交**执行器：把 Capability、
 维护只读门禁、全局写锁、线性 Revision 乐观并发、幂等重放、Files 两阶段写入与
 SQLite Mutation Unit-of-Work 串成固定、可恢复且 fail-closed 的流程。Web / CLI /
-Worker 入口与 S1-04D 恢复服务共用本执行器的全部校验 / 幂等 / 证据规则。
+Worker 三个入口共用本执行器；**S1-04D 启动恢复不调用本执行器** —— 恢复与正常
+提交共用同一批持久合同与不变量（intent + pending journal 证据链、确定性完成
+事件重建、恢复时间锚），但恢复走 ``recovery.decide_recovery`` 纯决策与恢复服务
+自身流程，本模块不涉及。
 
 依赖纪律：
 
@@ -37,7 +40,17 @@ Worker 入口与 S1-04D 恢复服务共用本执行器的全部校验 / 幂等 /
    该修订已被后继修订超出头部）：
    - 按 ``mutation_id`` 已有记录：intent 缺失（存储损坏）→ ``ConfigurationError``
      （``missing_intent``）；intent 与 ``request.to_intent()`` 不一致 →
-     ``ConflictError``（``duplicate_mutation_id``）；pending → ``InvalidStateError``
+     ``ConflictError``（``duplicate_mutation_id``）。
+   - intent 一致后、任何终态重放 / pending 分派**之前**，核对 journal 记录自身
+     的持久语义与 intent / plan 完全一致：``record.mutation_id`` /
+     ``record.operation`` / ``record.idempotency_key`` 必须等于 intent 对应字段
+     （任一不一致 → ``ConfigurationError``：``journal_mutation_mismatch`` /
+     ``journal_operation_mismatch`` / ``journal_idempotency_mismatch``）；
+     ``record.payload_ref`` 必须非空且等于本请求 ``planned.payload_ref``（缺失 →
+     ``ConfigurationError`` ``missing_payload_ref``；冲突 →
+     ``ConfigurationError`` ``payload_ref_mismatch``）。任何不一致都不得返回
+     replayed 结果，也不得 stage/promote/finalize/cleanup。
+   - 核对通过后分派：pending → ``InvalidStateError``
      （``pending_recovery_required``，留给恢复服务，**不**重复 stage/promote/
      finalize）；completed/needs_review → 返回 ``replayed=True`` 终态
      ``MutationResult``（不读时钟、零新写入）。
@@ -56,7 +69,10 @@ Worker 入口与 S1-04D 恢复服务共用本执行器的全部校验 / 幂等 /
 7. 新请求提交：显式时钟 ``created_at``（aware）→ 构造 pending journal →
    ``unit_of_work.create_pending(intent, journal, planned)`` **先于任何文件写入**
    原子持久化 intent + pending journal（恢复不变量：intent + journal 证据先于
-   可恢复 staged 状态）。
+   可恢复 staged 状态）。create_pending **必须返回与调用时 journal 完全相等**的
+   pending 记录：返回被改写的 pending（operation / idempotency_key / payload_ref /
+   created_at / updated_at 任一字段漂移）或非 pending 记录一律以
+   ``InvalidStateError``（``invalid_pending_result``）拒绝，**不得 stage**。
 8. ``stage(snapshot)`` 返回值必须与 ``planned`` **严格相等**，否则抛稳定
    ``InvalidStateError``（``plan_stage_mismatch``）且 **不 promote**（pending 证据
    原样保留，供恢复）。
@@ -190,6 +206,16 @@ _REASON_LOCK_WAIT_UNAVAILABLE = "lock_wait_unavailable"
 _REASON_PRODUCT_WRITE_REQUIRED = "product_write_required"
 #: journal 存在但 immutable intent 缺失（存储损坏）
 _REASON_MISSING_INTENT = "missing_intent"
+#: 既有 journal 的 mutation_id 与 intent 不一致（存储损坏）
+_REASON_JOURNAL_MUTATION_MISMATCH = "journal_mutation_mismatch"
+#: 既有 journal 的 operation 与 intent 不一致（存储损坏）
+_REASON_JOURNAL_OPERATION_MISMATCH = "journal_operation_mismatch"
+#: 既有 journal 的 idempotency_key 与 intent 不一致（存储损坏）
+_REASON_JOURNAL_IDEMPOTENCY_MISMATCH = "journal_idempotency_mismatch"
+#: 既有 journal 缺少 payload_ref（存储损坏）
+_REASON_MISSING_PAYLOAD_REF = "missing_payload_ref"
+#: 既有 journal 的 payload_ref 与当前请求 plan artifact 不一致（存储损坏/派生漂移）
+_REASON_PAYLOAD_REF_MISMATCH = "payload_ref_mismatch"
 #: mutation_id 已被不同请求占用
 _REASON_DUPLICATE_MUTATION_ID = "duplicate_mutation_id"
 #: 幂等键已被另一 mutation 占用
@@ -362,7 +388,7 @@ class MutationExecutor:
         """
         record = self._journal_repository.get(request.mutation_id)
         if record is not None:
-            return self._handle_existing(request, record, lock_wait)
+            return self._handle_existing(request, record, planned, lock_wait)
         idempotency_key = request.context.idempotency_key
         if idempotency_key is not None:
             other = self._journal_repository.get_by_idempotency_key(idempotency_key)
@@ -380,10 +406,16 @@ class MutationExecutor:
         self,
         request: MutationRequest,
         record: MutationJournalRecord,
+        planned: StagedRevisionArtifact,
         lock_wait: float,
     ) -> tuple[MutationResult, None]:
-        """既有 mutation 记录的幂等分派（intent 缺失/冲突 → 错误；pending → 恢复；
-        completed/needs_review → replayed 终态；一律零文件写入）。"""
+        """既有 mutation 记录的幂等分派（零文件写入）。
+
+        intent 缺失/冲突 → 错误；intent 一致后**先**核对 journal 自身持久语义与
+        intent / plan 完全一致（任何不一致 fail-closed 抛 ``ConfigurationError``，
+        不返回 replayed、不 stage/promote/finalize/cleanup）；核对通过后按状态分派：
+        pending → 恢复服务；completed/needs_review → replayed 终态。
+        """
         intent = self._intent_repository.get(request.mutation_id)
         if intent is None:
             raise ConfigurationError(
@@ -395,6 +427,7 @@ class MutationExecutor:
                 "this mutation id is already used by a different request",
                 details={"reason": _REASON_DUPLICATE_MUTATION_ID},
             )
+        self._require_journal_matches_intent_and_plan(intent, record, planned)
         if record.status is MutationStatus.PENDING:
             raise InvalidStateError(
                 "mutation is pending and will be completed by the recovery service",
@@ -412,6 +445,46 @@ class MutationExecutor:
             completed_at=completed_at,
         )
         return result, None
+
+    @staticmethod
+    def _require_journal_matches_intent_and_plan(
+        intent: MutationIntent,
+        record: MutationJournalRecord,
+        planned: StagedRevisionArtifact,
+    ) -> None:
+        """终态重放 / pending 分派前的 journal 持久语义核对（fail-closed）。
+
+        共享字段 ``mutation_id`` / ``operation`` / ``idempotency_key`` 必须与
+        intent 一致；``payload_ref`` 必须非空且等于当前请求 ``planned.payload_ref``
+        （同请求 → 同 plan，确定性派生）。任一不一致均视为存储不一致，抛稳定、非
+        敏感的 ``ConfigurationError``，绝不返回 replayed 结果。
+        """
+        pairs = (
+            ("mutation_id", intent.mutation_id),
+            ("operation", intent.operation),
+            ("idempotency_key", intent.context.idempotency_key),
+        )
+        reasons = {
+            "mutation_id": _REASON_JOURNAL_MUTATION_MISMATCH,
+            "operation": _REASON_JOURNAL_OPERATION_MISMATCH,
+            "idempotency_key": _REASON_JOURNAL_IDEMPOTENCY_MISMATCH,
+        }
+        for field, expected in pairs:
+            if getattr(record, field) != expected:
+                raise ConfigurationError(
+                    "the stored journal record is inconsistent with its immutable intent",
+                    details={"field": field, "reason": reasons[field]},
+                )
+        if record.payload_ref is None:
+            raise ConfigurationError(
+                "the stored journal record is missing its payload reference",
+                details={"reason": _REASON_MISSING_PAYLOAD_REF},
+            )
+        if record.payload_ref != planned.payload_ref:
+            raise ConfigurationError(
+                "the stored journal payload reference does not match the planned artifact",
+                details={"reason": _REASON_PAYLOAD_REF_MISMATCH},
+            )
 
     def _require_revision_chain(
         self, request: MutationRequest, latest: RevisionMetadata | None
@@ -462,9 +535,9 @@ class MutationExecutor:
             created_at=created_at,
         )
         pending = self._unit_of_work.create_pending(intent, journal, planned)
-        if pending.status is not MutationStatus.PENDING or pending.mutation_id != request.mutation_id:
+        if pending != journal:
             raise InvalidStateError(
-                "create_pending must return a pending journal for this mutation",
+                "create_pending must return the persisted pending journal unchanged",
                 details={"reason": _REASON_INVALID_PENDING_RESULT},
             )
         staged = self._snapshot_repository.stage(request.snapshot)
