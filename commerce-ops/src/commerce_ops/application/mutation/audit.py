@@ -65,9 +65,15 @@ def _completion_event_id(mutation_id: str) -> str:
 
     不直接拼接动态标识：把 mutation_id 作为 sha256 输入的一部分，输出固定
     ``evt-`` 前缀 + 小写 64 位十六进制摘要；同一 mutation 恒得同一事件 ID。
+
+    编码规则：固定 purpose + NUL + mutation_id 按 **UTF-8** 编码后哈希。
+    ``clean_required_token`` 允许合法 Unicode（如中文）mutation_id，ASCII 编码
+    会对非 ASCII 输入抛裸 ``UnicodeEncodeError``；UTF-8 对纯 ASCII 输入与 ASCII
+    编码逐字节相同（因此既有 ASCII ID 的派生结果不变），对非 ASCII 输入稳定
+    确定性派生、绝不抛编码异常。
     """
     digest = hashlib.sha256(
-        f"{_COMPLETION_AUDIT_PURPOSE}\0{mutation_id}".encode("ascii")
+        f"{_COMPLETION_AUDIT_PURPOSE}\0{mutation_id}".encode("utf-8")
     ).hexdigest()
     return f"{_EVENT_ID_PREFIX}{digest}"
 

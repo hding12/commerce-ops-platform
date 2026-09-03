@@ -152,9 +152,9 @@ def _metadata(staged: StagedRevisionArtifact, journal: MutationJournalRecord) ->
     )
 
 
-def _durable_facts(*, audit: AuditEvent | None) -> RecoveryFacts:
+def _durable_facts(*, audit: AuditEvent | None, mutation_id: str = "mut-0001") -> RecoveryFacts:
     """authority/metadata 已一致、mutation 关联成立的 durable 形态事实。"""
-    journal, intent = _journal(), _intent()
+    journal, intent = _journal(mutation_id=mutation_id), _intent(mutation_id=mutation_id)
     staged = _artifact()
     return RecoveryFacts(
         journal=journal,
@@ -225,6 +225,51 @@ def test_event_id_varies_only_with_mutation_identity_material() -> None:
     # 相同 mutation_id（与 purpose 一起派生 event_id），其它字段变化不影响 event_id
     changed_reason = build_completion_audit_event(_intent(change_reason="otro"), _journal())
     assert changed_reason.event_id == base.event_id
+
+
+def test_event_id_ascii_result_is_unchanged_by_utf8_derivation() -> None:
+    """回归锁：UTF-8 派生对纯 ASCII mutation_id 与旧 ASCII 派生逐字节同构。
+
+    旧实现对同一 ASCII mutation_id 派生的事件 ID 记录于 S1-04C0 首轮验收；UTF-8
+    是 ASCII 的超集编码，纯 ASCII 输入下两者字节完全相同，因此既有 ASCII 事件
+    ID 必须保持不变。
+    """
+    legacy = "evt-cf3e693daf83c1eda4a7bdcbeae1d9bdd1c9ac07cd9234d012275085cfa43b05"
+    event = build_completion_audit_event(_intent(), _journal())
+    assert event.event_id == legacy
+
+
+def test_unicode_mutation_id_builds_without_bare_encoding_error() -> None:
+    """非 ASCII（中文）mutation_id 合法；构造不得抛裸 UnicodeEncodeError。"""
+    journal = _journal(mutation_id="突变-0001")
+    intent = _intent(mutation_id="突变-0001")
+    event = build_completion_audit_event(intent, journal)
+    assert _EVENT_ID_RE.fullmatch(event.event_id) is not None
+    assert event.object_id == "突变-0001"
+    assert event.occurred_at == journal.created_at
+
+
+def test_unicode_mutation_id_is_deterministic_across_rebuilds() -> None:
+    journal = _journal(mutation_id="突变-0001")
+    intent = _intent(mutation_id="突变-0001")
+    first = build_completion_audit_event(intent, journal)
+    rebuilt = build_completion_audit_event(_intent(mutation_id="突变-0001"), _journal(mutation_id="突变-0001"))
+    assert rebuilt == first
+    assert rebuilt.event_id == first.event_id
+
+
+def test_unicode_mutation_ids_distinguish_different_identifiers() -> None:
+    ids = ["突变-0001", "突变-0002", "Ümlaut-0001", "mutation-变动"]
+    event_ids = [
+        build_completion_audit_event(
+            _intent(mutation_id=mid), _journal(mutation_id=mid)
+        ).event_id
+        for mid in ids
+    ]
+    assert len(set(event_ids)) == len(ids)
+    # 与 ASCII 同形 ID 也互不相同（不同 ID 恒得不同摘要）
+    ascii_id = build_completion_audit_event(_intent(), _journal()).event_id
+    assert ascii_id not in event_ids
 
 
 # ---------------------------------------------------------------------------
@@ -380,3 +425,33 @@ def test_metadata_and_audit_consistent_marks_completed() -> None:
     )
     assert decision.action is RecoveryAction.MARK_COMPLETED
     assert decision.reason_code == "durable_complete"
+
+
+def test_unicode_mutation_id_recovery_matches_with_audit() -> None:
+    """非 ASCII mutation_id 的恢复真值：一致审计 → durable_complete。"""
+    journal = _journal(mutation_id="突变-0001")
+    intent = _intent(mutation_id="突变-0001")
+    audit = build_completion_audit_event(intent, journal)
+    facts = _durable_facts(audit=audit, mutation_id="突变-0001")
+    decision = decide_recovery(facts)
+    assert decision.action is RecoveryAction.MARK_COMPLETED
+    assert decision.reason_code == "durable_complete"
+
+
+def test_unicode_mutation_id_metadata_without_audit_cannot_complete() -> None:
+    facts = _durable_facts(audit=None, mutation_id="突变-0001")
+    decision = decide_recovery(facts)
+    assert decision.action is RecoveryAction.RESUME_COMMIT
+    assert decision.reason_code == "audit_pending"
+
+
+def test_unicode_mutation_id_foreign_audit_is_reviewed() -> None:
+    """用其它 mutation 的审计冒充非 ASCII mutation 的完成证据 → needs_review。"""
+    journal = _journal(mutation_id="突变-0001")
+    foreign = build_completion_audit_event(
+        _intent(mutation_id="突变-0002"), _journal(mutation_id="突变-0002")
+    )
+    facts = _durable_facts(audit=foreign, mutation_id="突变-0001")
+    decision = decide_recovery(facts)
+    assert decision.action is RecoveryAction.MARK_NEEDS_REVIEW
+    assert decision.reason_code == "audit_event_id_mismatch"
