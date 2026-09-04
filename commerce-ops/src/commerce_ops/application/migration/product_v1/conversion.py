@@ -40,9 +40,9 @@ internal_sku，不写 Revision；调用方显式提供全部旧数据解释（Pr
 - ``MediaConversionPlan``/``ProductConversionReport`` 构造即校验内部一致性：
   绑定 asset_key 必须存在且每个 asset 至少被绑定一次（跨 Variant/角色复用合法）；
   READY 报告交叉校验 product_key/product_id/product_type_key/legacy 标记、Product
-  全 Variant (id,key) 与 sku_request 完全一致、media bindings 恰好覆盖全部 Variant、
-  detail 绑定 asset→sha 顺序与 ``Product.detail_media_refs`` 逐位一致；不一致的
-  直接构造稳定拒绝。
+  全 Variant (id,key) 与 sku_request 完全一致且逐 Variant legacy 标记一致、media
+  bindings 恰好覆盖全部 Variant、detail 绑定 asset→sha 顺序与
+  ``Product.detail_media_refs`` 逐位一致；不一致的直接构造稳定拒绝。
 - 业务事实容器 = 顶层 ``attributes``：每个键必须恰被一条字段规则或补充事实规则
   显式覆盖，否则 ``unmapped_attribute`` blocked（**不提供** ignored/丢弃逃生口）；
   规则冲突/重复/目标字段或作用域不存在/owner 缺失 → blocked。字段值按目标受控
@@ -982,7 +982,8 @@ class ProductConversionReport:
 
     READY 构造即做交叉校验（不一致稳定拒绝）：report/Product/SKU 的
     product_key、product_id、product_type_key 与 legacy 标记一致；Product 全部
-    Variant 的 (variant_id, variant_key) 与 sku_request 完全一致；
+    Variant 的 (variant_id, variant_key) 与 sku_request 完全一致，且逐 Variant 的
+    ``Variant.legacy_key`` 与对应 ``SkuVariantRequest.variant_legacy_key`` 相同；
     media_plan.variant_bindings 恰好覆盖 Product 全部 Variant；且每个 binding 的
     detail 绑定 asset→sha **顺序**与 Product 对应 Variant 的 ``detail_media_refs``
     逐位一致。partial / 类型错 / 交叉不一致一律拒绝。
@@ -1084,6 +1085,24 @@ class ProductConversionReport:
             raise InvalidArgumentError(
                 "sku request variants must exactly match all product variants",
                 details={"field": "product", "reason": "variant_mismatch"})
+        # 逐 Variant 交叉校验：Product Variant.legacy_key 必须与对应
+        # SkuVariantRequest.variant_legacy_key 相同（(id,key) 一致之外的另一维度）。
+        sku_variants_by_id = {item.variant_id: item for item in sku.variants}
+        for style_item in product.styles:
+            for variant in style_item.variants:
+                request_item = sku_variants_by_id.get(variant.variant_id)
+                if request_item is None:
+                    raise InvalidArgumentError(
+                        "sku request variants must exactly match all product "
+                        "variants",
+                        details={"field": "sku_request",
+                                 "reason": "variant_mismatch"})
+                if variant.legacy_key is not request_item.variant_legacy_key:
+                    raise InvalidArgumentError(
+                        "ready variant legacy flag must match the sku request "
+                        "variant legacy flag",
+                        details={"field": "sku_request",
+                                 "reason": "variant_legacy_mismatch"})
         product_variant_keys = {variant_key for _id, variant_key
                                 in product_variants}
         binding_keys = {binding.variant_key

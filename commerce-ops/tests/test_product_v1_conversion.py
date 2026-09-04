@@ -34,11 +34,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
-from commerce_ops.application.contracts import InvalidArgumentError
+from commerce_ops.application.contracts import ErrorCode, InvalidArgumentError
 from commerce_ops.application.migration.product_v1 import (
     ConversionIssue,
     ConversionIssuePhase,
@@ -2370,3 +2370,51 @@ class TestCanonicalDimensionCodeConflicts:
         report = convert_product(request)
         assert report.status is ConversionStatus.BLOCKED
         assert "dimension_code_conflict" in _codes(report)
+
+
+class TestReadyVariantLegacyCrossCheck:
+    """Codex 终审补：READY 报告除 (variant_id, variant_key) 集合一致外，逐 Variant
+    校验 Product Variant.legacy_key 与 SkuVariantRequest.variant_legacy_key 相同；
+    篡改单个 variant legacy flag 的直接构造被稳定拒绝（稳定 reason）。"""
+
+    def test_tampered_variant_legacy_flag_rejected(self) -> None:
+        good = convert_product(_request(_model_doc()))
+        assert good.status is ConversionStatus.READY
+        assert good.product is not None and good.sku_request is not None
+        sku = good.sku_request
+        # 篡改第一个 variant 的 legacy 标记（其余保持不变）
+        tampered_variants = tuple(
+            replace(item, variant_legacy_key=not item.variant_legacy_key)
+            if index == 0 else item
+            for index, item in enumerate(sku.variants)
+        )
+        tampered_sku = replace(sku, variants=tampered_variants)
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            ProductConversionReport(
+                product_key=good.product_key,
+                status=ConversionStatus.READY,
+                issues=(),
+                product=good.product,
+                media_plan=good.media_plan,
+                sku_request=tampered_sku,
+            )
+        public = excinfo.value.to_public()
+        assert public["code"] == ErrorCode.INVALID_ARGUMENT.value
+        assert public["details"]["reason"] == "variant_legacy_mismatch"
+        assert public["details"]["field"] == "sku_request"
+
+    def test_all_product_variants_match_request_legacy_flags(self) -> None:
+        # 转换产物本身恒一致：Product 全 Variant legacy_key == 请求 variant_legacy_key。
+        good = convert_product(_request(_model_doc()))
+        assert good.product is not None and good.sku_request is not None
+        product_flags = {
+            variant.variant_id: variant.legacy_key
+            for style_item in good.product.styles
+            for variant in style_item.variants
+        }
+        request_flags = {
+            item.variant_id: item.variant_legacy_key
+            for item in good.sku_request.variants
+        }
+        assert product_flags == request_flags
+        assert all(flag is True for flag in product_flags.values())
