@@ -21,6 +21,10 @@
     排序去重后的非空 basename 列表（无 filename 的引用不产生文件名，允许空表）。
   - 同一 sha256 在多个 Style/Variant（含归档 Variant）的 ``detail_media_refs``
     中多次出现只生成一个 blob 项；不同 filename 合并进同一 ``filenames``。
+  - decode 校验时每个 blob 的 ``filenames`` 集合必须与 product.json 中该
+    sha256 的全部引用（排序去重）精确一致：缺失/多余/改名分别以固定 reason
+    ``filename_missing`` / ``filename_extra`` / ``filename_mismatch`` 拒绝，
+    不回显文件名正文；角色/顺序/重复仍只在 product.json 表达。
   - canonical 序列化：紧凑 JSON、键排序、``ensure_ascii=False``、分隔符
     ``(",", ":")``，与 ``core.v2 product_to_json`` 风格一致。
 - ``referenced_blob_sha256s``：与 manifest blobs 严格一致的排序元组，由
@@ -34,10 +38,11 @@
   不落 SQLite——这些属后续存储层。
 - 构造即严格验证：非 bytes、非 UTF-8、坏 JSON、重复键、非 object、未知/缺失
   字段、非有限数、错误 schema_version、product_key 不一致、sha/filename 非
-  规范、重复/未排序 blob、manifest 缺失/多余 Product 引用、非 canonical
-  文档、referenced 不一致，一律 fail-closed 抛 ``core.v2`` 安全
-  ``DomainError``（``InvalidArgumentError`` / ``ValidationFailedError``），
-  固定 reason/field、不回显文档正文，绝不静默修复或重排外部输入。
+  规范、重复/未排序 blob、manifest 缺失/多余 Product 引用、逐 sha filename
+  集合缺失/多余/不同、非 canonical 文档、referenced 不一致，一律 fail-closed
+  抛 ``core.v2`` 安全 ``DomainError``（``InvalidArgumentError`` /
+  ``ValidationFailedError``），固定 reason/field、不回显文档正文，绝不静默
+  修复或重排外部输入。
 - decode 后重编码（encode ∘ decode）字节完全一致；对象不可变且防御复制。
 """
 
@@ -86,6 +91,9 @@ _CANNOT_ENCODE: Final[str] = "cannot_encode"
 _PRODUCT_KEY_MISMATCH: Final[str] = "product_key_mismatch"
 _MANIFEST_MISSING_BLOB: Final[str] = "manifest_missing_blob"
 _MANIFEST_EXTRA_BLOB: Final[str] = "manifest_extra_blob"
+_FILENAME_MISMATCH: Final[str] = "filename_mismatch"
+_FILENAME_MISSING: Final[str] = "filename_missing"
+_FILENAME_EXTRA: Final[str] = "filename_extra"
 _REFERENCED_MISMATCH: Final[str] = "referenced_mismatch"
 
 
@@ -153,11 +161,6 @@ def _collect_product_blob_filenames(
     return grouped
 
 
-def _expected_blob_shas(product: Product) -> list[str]:
-    """product.json 引用的去重排序 sha256（与 manifest blobs 比对基准）。"""
-    return sorted(_collect_product_blob_filenames(product))
-
-
 def _validate_product_document(raw: bytes) -> Product:
     """严格验证 canonical product.json：UTF-8/JSON/结构/canonical 字节一致。"""
     doc = _parse_document(raw, name="product_json")
@@ -178,8 +181,13 @@ def _validate_product_document(raw: bytes) -> Product:
     return product
 
 
-def _validate_manifest_document(raw: bytes) -> tuple[str, list[str]]:
-    """严格验证 media manifest 并返回 (product_key, 升序去重 blob sha 列表)。"""
+def _validate_manifest_document(
+        raw: bytes) -> tuple[str, dict[str, list[str]]]:
+    """严格验证 media manifest；返回 (product_key, sha→有序 filenames 映射)。
+
+    映射键为按升序去重后的 blob sha256；值为每个 blob 已排序去重的
+    basename 列表（受控结构，供与 product 派生集合精确比对）。
+    """
     doc = _parse_document(raw, name="media_manifest_json")
     if not isinstance(doc, dict):
         _reject("media manifest must be a JSON object",
@@ -214,7 +222,7 @@ def _validate_manifest_document(raw: bytes) -> tuple[str, list[str]]:
     if not isinstance(blobs_node, list):
         _reject("media manifest blobs must be an array",
                 field="media_manifest_json.blobs", reason=_INVALID_TYPE)
-    blob_shas: list[str] = []
+    filenames_by_sha: dict[str, list[str]] = {}
     for index, entry in enumerate(blobs_node):
         path = f"media_manifest_json.blobs[{index}]"
         if not isinstance(entry, dict):
@@ -257,14 +265,15 @@ def _validate_manifest_document(raw: bytes) -> tuple[str, list[str]]:
                             field=filename_path, reason=_UNSORTED_FILENAMES)
             previous = filename
 
-        if blob_shas:
-            if sha256 == blob_shas[-1]:
+        if filenames_by_sha:
+            previous_sha = next(reversed(filenames_by_sha))
+            if sha256 == previous_sha:
                 _reject("media manifest contains duplicate blob entries",
                         field=path, reason=_DUPLICATE_BLOB)
-            if sha256 < blob_shas[-1]:
+            if sha256 < previous_sha:
                 _reject("media manifest blobs are not sorted by sha256",
                         field=path, reason=_UNSORTED_BLOBS)
-        blob_shas.append(sha256)
+        filenames_by_sha[sha256] = list(filenames_node)
 
     try:
         canonical = json.dumps(doc, ensure_ascii=False, sort_keys=True,
@@ -275,7 +284,7 @@ def _validate_manifest_document(raw: bytes) -> tuple[str, list[str]]:
     if canonical != raw:
         _reject("media manifest is not in canonical form",
                 field="media_manifest_json", reason=_NON_CANONICAL)
-    return product_key, blob_shas
+    return product_key, filenames_by_sha
 
 
 def _valid_filename(filename: str) -> bool:
@@ -293,27 +302,51 @@ def _valid_filename(filename: str) -> bool:
 
 def _check_cross_consistency(
         product: Product, manifest_product_key: str,
-        blob_shas: list[str],
+        filenames_by_sha: dict[str, list[str]],
         referenced_blob_sha256s: tuple[str, ...]) -> None:
-    """product_key / blob 集合 / referenced 三方严格一致。"""
+    """product_key / blob 集合 / 逐 sha filename 集合 / referenced 四方严格一致。
+
+    ``filenames_by_sha`` 为 manifest 解析出的受控结构（键按升序去重、值为已
+    排序去重的 basename 列表）；与 ``_collect_product_blob_filenames`` 派生的
+    每个 sha 文件名集合精确比较：漏一个（filename_missing）、多一个
+    （filename_extra）、同数量但内容不同（filename_mismatch）一律 fail-closed，
+    固定 reason/field，不回显任何文件名正文。
+    """
     if manifest_product_key != product.product_key:
         _reject("media manifest product_key does not match product document",
                 field="media_manifest_json", reason=_PRODUCT_KEY_MISMATCH)
-    expected = _expected_blob_shas(product)
-    expected_set = set(expected)
-    blob_set = set(blob_shas)
-    missing = [sha for sha in expected if sha not in blob_set]
+    expected_grouped = _collect_product_blob_filenames(product)
+    expected_shas = sorted(expected_grouped)
+    manifest_shas = list(filenames_by_sha)
+    expected_set = set(expected_shas)
+    manifest_set = set(manifest_shas)
+    missing = [sha for sha in expected_shas if sha not in manifest_set]
     if missing:
         _reject("media manifest is missing blobs referenced by the product",
                 field="media_manifest_json", reason=_MANIFEST_MISSING_BLOB)
-    extra = [sha for sha in blob_shas if sha not in expected_set]
+    extra = [sha for sha in manifest_shas if sha not in expected_set]
     if extra:
         _reject("media manifest references blobs absent from the product",
                 field="media_manifest_json", reason=_MANIFEST_EXTRA_BLOB)
-    if list(referenced_blob_sha256s) != blob_shas:
+    if list(referenced_blob_sha256s) != manifest_shas:
         _reject("referenced_blob_sha256s does not match the media manifest "
                 "blobs", field="referenced_blob_sha256s",
                 reason=_REFERENCED_MISMATCH)
+    # 逐 sha 精确 filename 集合比对（manifest 已排序去重；product 派生后排序）。
+    for index, sha in enumerate(manifest_shas):
+        expected = sorted(expected_grouped[sha])
+        actual = filenames_by_sha[sha]
+        if actual == expected:
+            continue
+        path = f"media_manifest_json.blobs[{index}]"
+        if len(actual) == len(expected):
+            _reject("media manifest blob filenames do not match the product "
+                    "document", field=path, reason=_FILENAME_MISMATCH)
+        if len(actual) < len(expected):
+            _reject("media manifest blob is missing filenames present in the "
+                    "product document", field=path, reason=_FILENAME_MISSING)
+        _reject("media manifest blob lists filenames absent from the product "
+                "document", field=path, reason=_FILENAME_EXTRA)
 
 
 def _build_manifest(product: Product) -> tuple[bytes, tuple[str, ...]]:
@@ -366,10 +399,11 @@ class V2ProductRevisionContent:
         copied_product = bytes(product_json)
         copied_manifest = bytes(media_manifest_json)
         copied_referenced = tuple(referenced_blob_sha256s)
-        # 严格验证两份文档 + 三方一致性（fail-closed，不静默修复）。
+        # 严格验证两份文档 + 四方一致性（fail-closed，不静默修复）。
         product = _validate_product_document(copied_product)
-        manifest_key, blob_shas = _validate_manifest_document(copied_manifest)
-        _check_cross_consistency(product, manifest_key, blob_shas,
+        manifest_key, filenames_by_sha = _validate_manifest_document(
+            copied_manifest)
+        _check_cross_consistency(product, manifest_key, filenames_by_sha,
                                  copied_referenced)
         object.__setattr__(self, "product_json", copied_product)
         object.__setattr__(self, "media_manifest_json", copied_manifest)
@@ -398,16 +432,17 @@ def encode_product_revision(product: Product) -> V2ProductRevisionContent:
 def decode_product_revision(content: object) -> Product:
     """V2ProductRevisionContent → Product（防御性重校验两份文档）。
 
-    Product 中媒体角色与顺序完全来自 product.json；manifest 只核对
-    product_key 与 blob 引用集合一致性，不建立第二套关系。
+    Product 中媒体角色与顺序完全来自 product.json；manifest 不建第二套关系，
+    但每个 blob 的 filenames 集合必须与 product.json 派生结果逐 sha 精确一致
+    （缺失/多余/改名一律 fail-closed）。
     """
     if not isinstance(content, V2ProductRevisionContent):
         _reject("revision content must be a V2ProductRevisionContent object",
                 field="content", reason=_INVALID_TYPE)
     product = _validate_product_document(content.product_json)
-    manifest_key, blob_shas = _validate_manifest_document(
+    manifest_key, filenames_by_sha = _validate_manifest_document(
         content.media_manifest_json)
-    _check_cross_consistency(product, manifest_key, blob_shas,
+    _check_cross_consistency(product, manifest_key, filenames_by_sha,
                              content.referenced_blob_sha256s)
     return product
 

@@ -792,6 +792,67 @@ def test_manifest_missing_and_extra_blob_references() -> None:
     assert reason_of(exc.value) == "manifest_extra_blob"
 
 
+def test_manifest_filename_rename_rejected_without_echo() -> None:
+    # 同 sha 改名：长度一致但集合内容不同 → filename_mismatch（不回显文件名）。
+    def rendered(exc: InvalidArgumentError) -> str:
+        return " ".join((exc.message, exc.field,
+                         json.dumps(exc.to_public())))
+
+    with pytest.raises(InvalidArgumentError) as exc:
+        V2ProductRevisionContent(
+            _PRODUCT_DOC,
+            canonical_manifest_bytes(
+                "mallas-deporte",
+                [blob(sha_tag(1), ["detalle-a.jpg", "detalle-z.jpg"]),
+                 blob(sha_tag(2), ["detalle-azul-2.jpg"]),
+                 blob(sha_tag(3), [])]),
+            (sha_tag(1), sha_tag(2), sha_tag(3)))
+    assert exc.value.field == "media_manifest_json.blobs[0]"
+    assert reason_of(exc.value) == "filename_mismatch"
+    assert "detalle-z" not in rendered(exc.value)
+    assert "detalle-a" not in rendered(exc.value)
+
+
+def test_manifest_missing_filename_rejected() -> None:
+    # 漏一个 filename：manifest 的 blob 列表少于 product.json 引用集合。
+    with pytest.raises(InvalidArgumentError) as exc:
+        V2ProductRevisionContent(
+            _PRODUCT_DOC,
+            canonical_manifest_bytes(
+                "mallas-deporte",
+                [blob(sha_tag(1), ["detalle-a.jpg"]),
+                 blob(sha_tag(2), ["detalle-azul-2.jpg"]),
+                 blob(sha_tag(3), [])]),
+            (sha_tag(1), sha_tag(2), sha_tag(3)))
+    assert exc.value.field == "media_manifest_json.blobs[0]"
+    assert reason_of(exc.value) == "filename_missing"
+
+
+def test_manifest_extra_filename_rejected() -> None:
+    # 多一个 filename：manifest 的 blob 列表多于 product.json 引用集合。
+    with pytest.raises(InvalidArgumentError) as exc:
+        V2ProductRevisionContent(
+            _PRODUCT_DOC,
+            canonical_manifest_bytes(
+                "mallas-deporte",
+                [blob(sha_tag(1), ["detalle-a.jpg", "detalle-b.png",
+                                  "detalle-c.jpg"]),
+                 blob(sha_tag(2), ["detalle-azul-2.jpg"]),
+                 blob(sha_tag(3), [])]),
+            (sha_tag(1), sha_tag(2), sha_tag(3)))
+    assert exc.value.field == "media_manifest_json.blobs[0]"
+    assert reason_of(exc.value) == "filename_extra"
+
+
+def test_manifest_filenames_exact_match_roundtrip() -> None:
+    # 同内容同 filename 跨变体复用 + 归档引用：逐 sha 集合与 product 派生一致。
+    content = encode_product_revision(media_product())
+    restored = decode_product_revision(content)
+    assert product_to_json(restored) == product_to_json(media_product())
+    assert content.media_manifest_json == canonical_manifest_bytes(
+        "mallas-deporte", _manifest_media_blobs())
+
+
 def test_referenced_must_match_manifest_blobs() -> None:
     valid = canonical_manifest_bytes("mallas-deporte", _manifest_media_blobs())
     full = (sha_tag(1), sha_tag(2), sha_tag(3))
