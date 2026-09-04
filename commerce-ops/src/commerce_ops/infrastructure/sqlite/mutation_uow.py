@@ -83,9 +83,19 @@ from commerce_ops.application.contracts.errors import (
 from commerce_ops.application.contracts.capabilities import parse_capabilities
 from commerce_ops.application.mutation.audit import build_completion_audit_event
 from commerce_ops.application.mutation.contracts import MutationIntent
+from commerce_ops.application.product import (
+    SkuAllocationRequest,
+    SkuAllocationResult,
+    decode_sku_allocation_request,
+    encode_sku_allocation_request,
+)
 
 from ._time import decode_datetime, encode_datetime
 from .database import SQLiteDatabase
+from .sku_repository import (
+    allocate_batch_in_transaction,
+    fetch_allocation_on_connection,
+)
 
 _INTENT_COLUMNS = (
     "mutation_id",
@@ -174,6 +184,27 @@ def _missing_intent() -> ConfigurationError:
     )
 
 
+def _sku_intent_missing() -> ConflictError:
+    return ConflictError(
+        "the pending journal has no product apply sku intent",
+        details={"reason": "sku_intent_missing"},
+    )
+
+
+def _sku_intent_present() -> ConflictError:
+    return ConflictError(
+        "this mutation carries a product apply sku intent; use the dedicated finalize",
+        details={"reason": "sku_intent_present"},
+    )
+
+
+def _product_already_allocated() -> ConflictError:
+    return ConflictError(
+        "this product is already allocated",
+        details={"reason": "product_already_allocated"},
+    )
+
+
 def _require_schema(conn: sqlite3.Connection, tables: tuple[str, ...]) -> None:
     """写/读前确认数据库已完成迁移（避免向未迁移库泄漏 'no such table' 细节）。"""
     placeholders = ", ".join("?" for _ in (*tables, "schema_migrations"))
@@ -204,6 +235,21 @@ def _require_token(value: object, *, field: str) -> str:
             details={"field": field, "reason": "empty"},
         )
     return stripped
+
+
+# 完整 Product Apply 原子 finalize / resume 需要的表集（含 v4 SKU 表与 v5 SKU intent 表）。
+_ALL_FINALIZE_TABLES = (
+    "mutation_journal",
+    "mutation_intents",
+    "product_revisions",
+    "audit_events",
+    "product_apply_intents",
+    "sku_counters",
+    "sku_product_allocations",
+    "sku_assignments",
+)
+
+_PENDING_TABLES = ("mutation_journal", "mutation_intents", "product_apply_intents")
 
 
 # ------------------------------------------------------------ capabilities JSON
@@ -432,8 +478,43 @@ class SQLiteMutationUnitOfWork:
     ) -> MutationJournalRecord:
         """原子持久化 intent + pending journal（同一事务），返回存储结果。
 
-        调用前提与冲突语义见 ``MutationUnitOfWork.create_pending`` docstring；
-        错误类型全部为既有稳定错误类型，不回显输入值。
+        语义与 S1-04C2C ``MutationUnitOfWork.create_pending`` 完全一致：**不写**
+        ``product_apply_intents`` 行（普通 mutation）。调用前提与冲突语义见
+        ``MutationUnitOfWork.create_pending`` docstring；错误类型全部为既有稳定
+        错误类型，不回显输入值。
+        """
+        return self._persist_pending(intent, journal, artifact, sku_request=None)
+
+    def create_product_pending(
+        self,
+        intent: MutationIntent,
+        journal: MutationJournalRecord,
+        artifact: StagedRevisionArtifact,
+        sku_request: SkuAllocationRequest,
+    ) -> MutationJournalRecord:
+        """原子持久化 intent + pending journal + Product Apply SKU intent（同一事务）。
+
+        S2-04C2 ``ProductApplyUnitOfWork.create_product_pending`` 的 SQLite 落地：
+        journal / immutable intent / ``product_apply_intents``（canonical JSON）三者在
+        同一个 ``SQLiteDatabase.transaction`` 内写入，任一步失败**整体回滚**，不留下
+        单侧记录（恢复不变量：intent + pending journal + SKU intent 完整成对）。
+        ``sku_request`` 的 canonical 文本（``encode_sku_allocation_request``）原样持久
+        化，读取侧严格解码 roundtrip（供崩溃恢复确定性重建 SKU 分配）。
+        """
+        return self._persist_pending(intent, journal, artifact, sku_request=sku_request)
+
+    def _persist_pending(
+        self,
+        intent: MutationIntent,
+        journal: MutationJournalRecord,
+        artifact: StagedRevisionArtifact,
+        *,
+        sku_request: SkuAllocationRequest | None,
+    ) -> MutationJournalRecord:
+        """create_pending / create_product_pending 共享的原子持久化核心。
+
+        ``sku_request`` 为 None 时等价普通 create_pending（不写 SKU intent 行）；
+        非 None 时额外在**同一事务**内写入 product_apply_intents 行。
         """
         if not isinstance(intent, MutationIntent):
             raise InvalidArgumentError(
@@ -449,6 +530,11 @@ class SQLiteMutationUnitOfWork:
             raise InvalidArgumentError(
                 "artifact must be a StagedRevisionArtifact from the files port plan()",
                 details={"field": "artifact", "reason": "invalid_type"},
+            )
+        if sku_request is not None and not isinstance(sku_request, SkuAllocationRequest):
+            raise InvalidArgumentError(
+                "sku_request must be a validated SkuAllocationRequest",
+                details={"field": "sku_request", "reason": "invalid_type"},
             )
         if journal.status is not MutationStatus.PENDING:
             raise InvalidStateError(
@@ -470,10 +556,12 @@ class SQLiteMutationUnitOfWork:
 
         conn = self._database.connect()
         try:
-            _require_schema(conn, ("mutation_journal", "mutation_intents"))
+            _require_schema(conn, _PENDING_TABLES)
             with self._database.transaction(conn):
                 self._insert_journal(conn, journal)
                 self._insert_intent(conn, intent)
+                if sku_request is not None:
+                    self._insert_product_apply_intent(conn, journal.mutation_id, sku_request)
             return self._read_journal(conn, journal.mutation_id)
         except sqlite3.IntegrityError as exc:
             raise self._classify_create_conflict(conn, journal) from exc
@@ -481,6 +569,17 @@ class SQLiteMutationUnitOfWork:
             raise _storage_error() from exc
         finally:
             conn.close()
+
+    @staticmethod
+    def _insert_product_apply_intent(
+        conn: sqlite3.Connection, mutation_id: str, sku_request: SkuAllocationRequest
+    ) -> None:
+        """在同一事务内写入 immutable product_apply_intents 行（canonical JSON）。"""
+        conn.execute(
+            "INSERT INTO product_apply_intents (mutation_id, sku_request_json)"
+            " VALUES (?, ?)",
+            (mutation_id, encode_sku_allocation_request(sku_request)),
+        )
 
     @staticmethod
     def _require_intent_matches_artifact(
@@ -631,7 +730,13 @@ class SQLiteMutationUnitOfWork:
         try:
             _require_schema(
                 conn,
-                ("mutation_journal", "mutation_intents", "product_revisions", "audit_events"),
+                (
+                    "mutation_journal",
+                    "mutation_intents",
+                    "product_revisions",
+                    "audit_events",
+                    "product_apply_intents",
+                ),
             )
             with self._database.transaction(conn):
                 journal_row = conn.execute(
@@ -650,6 +755,11 @@ class SQLiteMutationUnitOfWork:
                         details={"field": "status", "reason": "not_pending"},
                     )
                 intent = self._read_intent_locked(conn, pending)
+                if _sku_intent_row_exists(conn, pending.mutation_id):
+                    # 带 Product Apply SKU intent 的 pending 只能经
+                    # finalize_product_success 完成：普通 finalize 不得产生无 SKU 的
+                    # completed Product（fail-closed）。
+                    raise _sku_intent_present()
                 self._require_metadata_matches_pending(metadata, intent, pending)
                 self._require_completion_audit(audit_event, intent, pending)
                 completed = pending.mark_completed(completed_at=completed_at)
@@ -670,6 +780,113 @@ class SQLiteMutationUnitOfWork:
                         details={"reason": "concurrent_transition"},
                     )
             return self._read_journal(conn, metadata.mutation_id)
+        except sqlite3.IntegrityError as exc:
+            raise self._classify_finalize_conflict(
+                conn, metadata, audit_event
+            ) from exc
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------ finalize_product_success
+
+    def finalize_product_success(
+        self,
+        metadata: RevisionMetadata,
+        audit_event: AuditEvent,
+        completed_at: datetime,
+    ) -> tuple[MutationJournalRecord, SkuAllocationResult]:
+        """原子完成一次 Product Apply（同一事务），返回 completed journal + SKU 结果。
+
+        S2-04C2 ``ProductApplyUnitOfWork.finalize_product_success`` 的 SQLite 落地：
+        在**同一事务**内读 pending journal + immutable intent + immutable
+        ``product_apply_intents`` 行（canonical 解码回 ``SkuAllocationRequest``），
+        核对 metadata / audit 与 intent+journal 派生的确定性预期逐字段一致，随后：
+        分配一个 ``product_number`` 并写入**全量 SKU**（复用
+        ``sku_repository.allocate_batch_in_transaction``，``assigned_at`` 固定等于
+        调用方显式 ``completed_at``）→ 写 Revision metadata → 追加完成 Audit →
+        journal pending→completed。任一步失败（含 SKU 计数器/分配、metadata、
+        audit、journal 更新）**整体回滚**，不留下任何半完成状态。
+
+        fail-closed：目标 mutation 无 product_apply_intent 行（普通 mutation）抛
+        ``ConflictError``（reason ``sku_intent_missing``）——Product Apply 专用
+        finalize 不得把普通 mutation 当作 Product Apply 完成；普通
+        ``finalize_success`` 亦不得完成带 SKU intent 的记录（见上）。
+
+        本方法**不自行决定授权或运行模式**：SKU 写入不携带任何维护门禁判定，授权与
+        新空目标约束由调用方（executor 的 Capability/门禁或 C3 离线迁移编排）负责。
+        """
+        if not isinstance(metadata, RevisionMetadata):
+            raise InvalidArgumentError(
+                "metadata must be a validated RevisionMetadata",
+                details={"field": "metadata", "reason": "invalid_type"},
+            )
+        if not isinstance(audit_event, AuditEvent):
+            raise InvalidArgumentError(
+                "audit_event must be a validated AuditEvent",
+                details={"field": "audit_event", "reason": "invalid_type"},
+            )
+        if not isinstance(completed_at, datetime):
+            raise InvalidArgumentError(
+                "completed_at must be a timezone-aware datetime",
+                details={"field": "completed_at", "reason": "invalid_type"},
+            )
+        if completed_at.tzinfo is None or completed_at.utcoffset() is None:
+            raise InvalidArgumentError(
+                "completed_at must be timezone-aware",
+                details={"field": "completed_at", "reason": "naive_datetime"},
+            )
+        completed_at = ensure_aware_datetime(completed_at, field="completed_at")
+
+        conn = self._database.connect()
+        try:
+            _require_schema(conn, _ALL_FINALIZE_TABLES)
+            with self._database.transaction(conn):
+                journal_row = conn.execute(
+                    "SELECT * FROM mutation_journal WHERE mutation_id = ?",
+                    (metadata.mutation_id,),
+                ).fetchone()
+                if journal_row is None:
+                    raise NotFoundError(
+                        "mutation journal record not found",
+                        details={"reason": "missing_record"},
+                    )
+                pending = _parse_journal_row(journal_row)
+                if pending.status is not MutationStatus.PENDING:
+                    raise InvalidStateError(
+                        "only pending journal records can be finalized",
+                        details={"field": "status", "reason": "not_pending"},
+                    )
+                intent = self._read_intent_locked(conn, pending)
+                sku_request = _read_sku_request_locked(conn, pending.mutation_id)
+                if sku_request is None:
+                    # 普通 mutation 没有 SKU intent：专用 finalize 拒绝完成它。
+                    raise _sku_intent_missing()
+                self._require_metadata_matches_pending(metadata, intent, pending)
+                self._require_completion_audit(audit_event, intent, pending)
+                completed = pending.mark_completed(completed_at=completed_at)
+                # SKU 分配（assigned_at == 显式 completed_at；同事务）。
+                allocation = allocate_batch_in_transaction(
+                    conn, sku_request, completed_at
+                )
+                self._insert_metadata(conn, metadata)
+                self._insert_audit(conn, audit_event)
+                cursor = conn.execute(
+                    "UPDATE mutation_journal SET status = 'completed', updated_at = ?, "
+                    "completed_at = ? WHERE mutation_id = ? AND status = 'pending'",
+                    (
+                        encode_datetime(completed.updated_at),
+                        encode_datetime(completed.completed_at),
+                        pending.mutation_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise InvalidStateError(
+                        "mutation journal record was changed concurrently",
+                        details={"reason": "concurrent_transition"},
+                    )
+            return self._read_journal(conn, metadata.mutation_id), allocation
         except sqlite3.IntegrityError as exc:
             raise self._classify_finalize_conflict(
                 conn, metadata, audit_event
@@ -802,9 +1019,14 @@ class SQLiteMutationUnitOfWork:
     ) -> CommerceOpsError:
         """事务已回滚后按存在性探测稳定分类（不解析 SQLite 错误文本）。
 
-        探测顺序固定（确定性）：revision_id 重复 → 商品内序号重复 → 完成审计
-        event_id 重复 → mutation 缺失 → 父修订/回滚源引用缺失 → 兜底冲突。
+        探测顺序固定（确定性）：SKU Product allocation（product_key）→ revision_id
+        重复 → 商品内序号重复 → 完成审计 event_id 重复 → mutation 缺失 → 兜底冲突。
         """
+        if self._column_exists(conn, "sku_product_allocations", "product_key", metadata.product_key):
+            return ConflictError(
+                "this product is already allocated",
+                details={"reason": "product_already_allocated"},
+            )
         if self._column_exists(conn, "product_revisions", "revision_id", metadata.revision_id):
             return ConflictError(
                 "a revision with this revision id already exists",
@@ -859,6 +1081,13 @@ class SQLiteMutationUnitOfWork:
         决策（``decide_recovery``）后调用。调用前提与冲突语义见
         ``MutationRecoveryUnitOfWork.resume_success`` docstring；错误类型全部为既有
         稳定错误，不回显输入值。
+
+        S2-04C2 Product Apply 识别：目标 pending 若带 immutable
+        ``product_apply_intents`` 行（canonical 解码），本方法在**同一恢复事务**内
+        一并补齐「SKU product_number + 全量 SKU + Revision metadata + 完成 Audit +
+        journal completed」。同 Product 已有 SKU 分配（外部冲突/损坏）→ 稳定
+        ``ConflictError``（``product_already_allocated``），不猜测、不覆盖、保持
+        pending；SKU intent 损坏 → ``ConfigurationError``（``corrupt_stored_record``）。
         """
         if not isinstance(metadata, RevisionMetadata):
             raise InvalidArgumentError(
@@ -884,10 +1113,7 @@ class SQLiteMutationUnitOfWork:
 
         conn = self._database.connect()
         try:
-            _require_schema(
-                conn,
-                ("mutation_journal", "mutation_intents", "product_revisions", "audit_events"),
-            )
+            _require_schema(conn, _ALL_FINALIZE_TABLES)
             with self._database.transaction(conn):
                 journal_row = conn.execute(
                     "SELECT * FROM mutation_journal WHERE mutation_id = ?",
@@ -905,6 +1131,13 @@ class SQLiteMutationUnitOfWork:
                         details={"field": "status", "reason": "not_pending"},
                     )
                 intent = self._read_intent_locked(conn, pending)
+                # Product Apply 识别：持久 SKU intent 存在时，恢复必须一并补齐 SKU。
+                sku_request = _read_sku_request_locked(conn, pending.mutation_id)
+                if sku_request is not None and fetch_allocation_on_connection(
+                    conn, sku_request.product_key
+                ) is not None:
+                    # 同 Product 已有分配（外部先行/损坏）：不猜测、不覆盖。
+                    raise _product_already_allocated()
                 # 确定性预期核对：调用方输入必须与 intent/journal 派生预期逐字段一致，
                 # 一致后缺失项才允许插入（恢复不写入与意图冲突的内容）。
                 self._require_metadata_matches_pending(metadata, intent, pending)
@@ -969,6 +1202,9 @@ class SQLiteMutationUnitOfWork:
                     self._insert_metadata(conn, metadata)
                 if not audit_present:
                     self._insert_audit(conn, audit_event)
+                if sku_request is not None:
+                    # 同一恢复事务内补齐 SKU（assigned_at == 显式 completed_at）。
+                    allocate_batch_in_transaction(conn, sku_request, completed_at)
                 cursor = conn.execute(
                     "UPDATE mutation_journal SET status = 'completed', updated_at = ?,"
                     " completed_at = ? WHERE mutation_id = ? AND status = 'pending'",
@@ -1064,3 +1300,77 @@ class SQLiteMutationUnitOfWork:
             return row is not None
         except sqlite3.Error:
             return False
+
+
+# ---------------------------------------------------------------------------
+# Product Apply SKU intent 行级读取（SQLiteMutationUnitOfWork 内部 + 只读
+# SQLiteProductApplyIntentRepository 共用；S2-04C2）
+# ---------------------------------------------------------------------------
+
+
+def _sku_intent_row_exists(conn: sqlite3.Connection, mutation_id: str) -> bool:
+    """事务内探测 product_apply_intents 行是否存在（不解析内容）。"""
+    row = conn.execute(
+        "SELECT 1 FROM product_apply_intents WHERE mutation_id = ? LIMIT 1",
+        (mutation_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _decode_sku_intent_row(row: sqlite3.Row) -> SkuAllocationRequest:
+    """把 product_apply_intents 行严格解码回 SkuAllocationRequest。
+
+    非 canonical 文本 / 损坏 DTO（canonical roundtrip 失败）一律抛稳定
+    ``ConfigurationError``（reason ``corrupt_stored_record``），不猜测、不归一化。
+    """
+    try:
+        return decode_sku_allocation_request(str(row["sku_request_json"]))
+    except (TypeError, ValueError, InvalidArgumentError) as exc:
+        raise _corrupt_record() from exc
+
+
+def _read_sku_request_locked(
+    conn: sqlite3.Connection, mutation_id: str
+) -> SkuAllocationRequest | None:
+    """事务内按 mutation_id 读取 Product Apply SKU intent；不存在返回 None。"""
+    row = conn.execute(
+        "SELECT * FROM product_apply_intents WHERE mutation_id = ?", (mutation_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    return _decode_sku_intent_row(row)
+
+
+class SQLiteProductApplyIntentRepository:
+    """``ProductApplyIntentRepository`` 的 SQLite 实现（S2-04C2，只读）。
+
+    immutable ``SkuAllocationRequest`` intent 行的持久化只经
+    ``SQLiteMutationUnitOfWork.create_product_pending`` 与 pending journal 同事务
+    完成；本类**只暴露** ``get(mutation_id)``：按 mutation_id 精确解码回
+    ``SkuAllocationRequest``（不存在返回 None）。损坏/非 canonical 行 fail-closed
+    为稳定 ``ConfigurationError``（reason ``corrupt_stored_record``），不静默跳过、
+    不猜测、不归一化，公开错误不回显正文。
+    """
+
+    def __init__(self, database: SQLiteDatabase) -> None:
+        if not isinstance(database, SQLiteDatabase):
+            raise TypeError("database must be a SQLiteDatabase instance")
+        self._database = database
+
+    def get(self, mutation_id: str) -> SkuAllocationRequest | None:
+        """按 mutation_id 精确读取 Product Apply SKU intent；不存在返回 None。"""
+        mutation_id = _require_token(mutation_id, field="mutation_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn, _PENDING_TABLES)
+            row = conn.execute(
+                "SELECT * FROM product_apply_intents WHERE mutation_id = ?",
+                (mutation_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return _decode_sku_intent_row(row)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()

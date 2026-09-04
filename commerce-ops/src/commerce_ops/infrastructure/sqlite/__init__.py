@@ -18,7 +18,17 @@
   之上的 ``application.product.SkuRegistryPort`` 实现；首次分配在单个
   ``SQLiteDatabase.transaction``（BEGIN IMMEDIATE）内完成（未分配检查 + 品类计数器
   原子递增 + allocation/assignments 插入，任一步失败整体回滚、不留空号），构造依赖
-  注入 clock 与 write_guard；读取为无写事务只读查询。
+  注入 clock 与 write_guard；读取为无写事务只读查询。SKU 分配逻辑已提取为同连接/同
+  事务可复用内部函数（``sku_repository`` 模块级），供 Product Apply 原子 finalize /
+  resume 复用。
+- ``SQLiteMutationUnitOfWork`` Product Apply 扩展（S2-04C2，migration 5
+  ``product_apply_intents``）：``create_product_pending``（intent + pending journal +
+  Product Apply SKU intent 同一事务原子写入）、``finalize_product_success``
+  （product_number + 全量 SKU + Revision metadata + 完成 Audit + journal
+  pending→completed 同一事务；普通 finalize 不得完成带 SKU intent 的记录）、
+  ``resume_success`` 识别 Product Apply intent（同一恢复事务补齐 SKU/metadata/audit/
+  completed）；另提供只读 ``SQLiteProductApplyIntentRepository``（按 mutation_id
+  canonical 解码回 ``SkuAllocationRequest``）。
 
 本模块只使用 Python 标准库 ``sqlite3``；不提前实现 Files（S1-03）、Mutation 执行器
 （S1-04C/D）、恢复服务（S1-04D）或任何尚未冻结的 V2 领域表。
@@ -36,7 +46,10 @@ from .migrations import (
     current_schema_version,
     get_migrations,
 )
-from .mutation_uow import SQLiteMutationUnitOfWork
+from .mutation_uow import (
+    SQLiteMutationUnitOfWork,
+    SQLiteProductApplyIntentRepository,
+)
 from .repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
@@ -48,6 +61,7 @@ __all__ = [
     "SQLiteMutationJournalRepository",
     "SQLiteRevisionMetadataRepository",
     "SQLiteMutationUnitOfWork",
+    "SQLiteProductApplyIntentRepository",
     "SQLiteSkuRegistryRepository",
     "SchemaMigration",
     "IntegrityIssue",

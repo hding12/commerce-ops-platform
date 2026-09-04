@@ -26,6 +26,10 @@ MutationIntent 标量与 ExecutionContext（capabilities 为确定性 JSON 文�
 ``sku_counters``、不可变 Product 序号分配 ``sku_product_allocations`` 与不可变
 Variant SKU 注册表 ``sku_assignments``，为后续原子 Repository/UoW 提供数据库
 约束（计数器允许受控 UPDATE，分配/注册表只允许 INSERT）。
+版本 5（``create-product-apply-intents``，S2-04C2）在末尾连续追加 immutable
+``product_apply_intents``（mutation_id 一对一引用 immutable ``mutation_intents``，
+含拒绝 UPDATE/DELETE 的 trigger），持久化一次 Product Apply 的 canonical SKU
+请求（sku_request_json），供 Product Apply 原子 finalize 与启动恢复补齐 SKU。
 
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
@@ -418,6 +422,50 @@ END
 """
 
 
+# ---------------------------------------------------------------- 版本 5 DDL（S2-04C2）
+
+# Product Apply SKU intent（immutable）：mutation_id 一对一引用 immutable
+# mutation_intents（一次 Product Apply 的持久 SKU 请求，崩溃恢复确定性来源）。
+# sku_request_json 必须为严格 canonical JSON object（数据库层最小约束：非空、
+# 无控制字符、json object 形状；canonical 文本语义由应用层严格编解码校验）。
+_PRODUCT_APPLY_INTENTS_DDL = """
+CREATE TABLE product_apply_intents (
+    mutation_id      TEXT PRIMARY KEY NOT NULL
+                     REFERENCES mutation_intents (mutation_id)
+                     CHECK (mutation_id <> ''
+                            AND mutation_id NOT GLOB
+                                '*[' || char(1) || '-' || char(31)
+                                || char(127) || ']*'),
+    sku_request_json TEXT NOT NULL
+                     CHECK (sku_request_json <> '')
+                     CHECK (sku_request_json NOT GLOB
+                                '*[' || char(1) || '-' || char(31)
+                                || char(127) || ']*')
+                     CHECK (CASE WHEN json_valid(sku_request_json)
+                                 THEN json_type(sku_request_json) = 'object'
+                                 ELSE 0 END)
+)
+"""
+
+# immutable：Product Apply SKU intent 一经写入不可改写、不可移除（恢复确定性
+# 与 SKU 不重复分配依赖该约束；不提供清理或级联删除）。
+_PRODUCT_APPLY_INTENTS_NO_UPDATE_DDL = """
+CREATE TRIGGER product_apply_intents_no_update
+BEFORE UPDATE ON product_apply_intents
+BEGIN
+    SELECT RAISE(ABORT, 'product_apply_intents are immutable');
+END
+"""
+
+_PRODUCT_APPLY_INTENTS_NO_DELETE_DDL = """
+CREATE TRIGGER product_apply_intents_no_delete
+BEFORE DELETE ON product_apply_intents
+BEGIN
+    SELECT RAISE(ABORT, 'product_apply_intents are immutable');
+END
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -488,6 +536,15 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _SKU_ASSIGNMENTS_DDL,
             _SKU_ASSIGNMENTS_NO_UPDATE_DDL,
             _SKU_ASSIGNMENTS_NO_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=5,
+        name="create-product-apply-intents",
+        statements=(
+            _PRODUCT_APPLY_INTENTS_DDL,
+            _PRODUCT_APPLY_INTENTS_NO_UPDATE_DDL,
+            _PRODUCT_APPLY_INTENTS_NO_DELETE_DDL,
         ),
     ),
 )

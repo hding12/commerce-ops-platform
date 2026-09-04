@@ -313,6 +313,211 @@ _READ_SELECT = (
 
 # ---------------------------------------------------------------- Repository
 
+# ----------------------------------------------------------------
+# 同连接/同事务可复用 SKU 分配内部函数（S2-04C2）
+#
+# 本组函数假定调用方已持有 **BEGIN IMMEDIATE** 事务（``SQLiteDatabase.transaction``
+# 已进入且尚未提交/回滚）并已校验 sku 表 schema；把「未分配检查 → 品类计数器原子
+# 递增 → 生成 SKU → 插入 Product allocation 与全部 Variant assignment」收敛为可在
+# SQLiteSkuRegistryRepository（standalone）与 SQLiteMutationUnitOfWork
+# （finalize_product_success / resume_success）之间复用的实现，保证两者在同一
+# 连接/同一事务内分配行为逐字节一致。
+# ----------------------------------------------------------------
+
+
+def require_not_allocated_on_connection(
+    conn: sqlite3.Connection, request: SkuAllocationRequest
+) -> None:
+    """首次 Apply 语义：product_key 与 product_id 均必须未分配（同连接探测）。"""
+    row = conn.execute(
+        "SELECT 1 FROM sku_product_allocations WHERE product_key = ? OR product_id = ?"
+        " LIMIT 1",
+        (request.product_key, request.product_id),
+    ).fetchone()
+    if row is not None:
+        raise ConflictError(
+            "this product is already allocated",
+            details={"reason": "product_already_allocated"},
+        )
+
+
+def reserve_product_number_on_connection(
+    conn: sqlite3.Connection, product_type_key: str, encoded_ts: str
+) -> int:
+    """品类计数器原子递增并返回新的 product_number（行缺失起始于 1）。
+
+    读写都在调用方 BEGIN IMMEDIATE 事务内（写锁自事务开始即持有），因此两个并发
+    同品类分配在数据库层串行化，各自读到已提交的最新计数、无空号。计数器行损坏
+    （非整数/负数，理论不可达）fail-closed 为 ConfigurationError。
+    """
+    row = conn.execute(
+        "SELECT last_product_number FROM sku_counters WHERE product_type_key = ?",
+        (product_type_key,),
+    ).fetchone()
+    if row is None:
+        number = 1
+        conn.execute(
+            "INSERT INTO sku_counters (product_type_key, last_product_number, updated_at)"
+            " VALUES (?, ?, ?)",
+            (product_type_key, number, encoded_ts),
+        )
+        return number
+    last = row["last_product_number"]
+    if isinstance(last, bool) or not isinstance(last, int) or last < 0:
+        raise _corrupt_record()
+    number = last + 1
+    conn.execute(
+        "UPDATE sku_counters SET last_product_number = ?, updated_at = ?"
+        " WHERE product_type_key = ?",
+        (number, encoded_ts, product_type_key),
+    )
+    return number
+
+
+def insert_allocation_on_connection(
+    conn: sqlite3.Connection,
+    request: SkuAllocationRequest,
+    product_number: int,
+    encoded_ts: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO sku_product_allocations (product_id, product_key, product_type_key,"
+        " category_code, product_number, legacy_key, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            request.product_id,
+            request.product_key,
+            request.product_type_key,
+            request.category_code,
+            product_number,
+            1 if request.product_legacy_key else 0,
+            encoded_ts,
+        ),
+    )
+
+
+def insert_assignment_on_connection(
+    conn: sqlite3.Connection, assignment: SkuAssignment, encoded_ts: str
+) -> None:
+    conn.execute(
+        "INSERT INTO sku_assignments (internal_sku, product_id, variant_id, variant_key,"
+        " variant_legacy_key, basis_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            assignment.internal_sku,
+            assignment.product_id,
+            assignment.variant_id,
+            assignment.variant_key,
+            1 if assignment.variant_legacy_key else 0,
+            _encode_basis(assignment.basis),
+            encoded_ts,
+        ),
+    )
+
+
+def allocate_batch_in_transaction(
+    conn: sqlite3.Connection,
+    request: SkuAllocationRequest,
+    assigned_at: datetime,
+) -> SkuAllocationResult:
+    """在调用方已持有的 BEGIN IMMEDIATE 事务内完成一次首次分配并返回结果。
+
+    顺序固定：未分配检查 → 品类计数器原子递增（``reserve_product_number_on_connection``）
+    → 逐 Variant 经 ``build_internal_sku`` 生成 internal_sku（不解析 SKU）→ 批内
+    重复 internal_sku 拒绝 → 插入 Product allocation 与全部 Variant assignment。
+    任一步失败整体回滚（含计数器，不留空号）；已分配 / 批内重复等语义冲突抛不回显
+    输入/SQL/路径的 ``ConflictError``。``assigned_at`` 为显式 timezone-aware
+    datetime（同一 Product 全部 assignment 共享，并写入 allocation/assignment 行）。
+    """
+    encoded_ts = encode_datetime(assigned_at)
+    require_not_allocated_on_connection(conn, request)
+    product_number = reserve_product_number_on_connection(
+        conn, request.product_type_key, encoded_ts
+    )
+    skus = tuple(
+        build_internal_sku(request.category_code, product_number, variant.basis)
+        for variant in request.variants
+    )
+    if len(set(skus)) != len(skus):
+        raise ConflictError(
+            "two variants of one product resolve to the same internal sku",
+            details={"reason": "duplicate_internal_sku"},
+        )
+    assignments = tuple(
+        SkuAssignment(
+            internal_sku=sku,
+            product_id=request.product_id,
+            product_key=request.product_key,
+            product_type_key=request.product_type_key,
+            variant_id=variant.variant_id,
+            variant_key=variant.variant_key,
+            category_code=request.category_code,
+            product_number=product_number,
+            basis=variant.basis,
+            product_legacy_key=request.product_legacy_key,
+            variant_legacy_key=variant.variant_legacy_key,
+            assigned_at=assigned_at,
+        )
+        for sku, variant in zip(skus, request.variants)
+    )
+    result = SkuAllocationResult(
+        product_id=request.product_id,
+        product_key=request.product_key,
+        product_type_key=request.product_type_key,
+        category_code=request.category_code,
+        product_number=product_number,
+        product_legacy_key=request.product_legacy_key,
+        assignments=assignments,
+    )
+    insert_allocation_on_connection(conn, request, product_number, encoded_ts)
+    for assignment in assignments:
+        insert_assignment_on_connection(conn, assignment, encoded_ts)
+    return result
+
+
+def expected_internal_skus_on_connection(
+    conn: sqlite3.Connection, request: SkuAllocationRequest
+) -> tuple[str, ...]:
+    """事务已回滚后确定性重建本次分配**会尝试写入**的 internal_sku 集合。
+
+    IntegrityError 分类需要知道哪些 internal_sku 参与了失败写入；由于计数器随事务
+    回滚，``last_product_number + 1``（行缺失起始 1）即本次尝试分配的编号，据此
+    重建 expected SKU 只读探测集（不写数据库）。只在冲突分类路径调用。
+    """
+    row = conn.execute(
+        "SELECT last_product_number FROM sku_counters WHERE product_type_key = ?",
+        (request.product_type_key,),
+    ).fetchone()
+    if row is None or not isinstance(row["last_product_number"], int) or isinstance(
+        row["last_product_number"], bool
+    ) or int(row["last_product_number"]) < 0:
+        number = 1
+    else:
+        number = int(row["last_product_number"]) + 1
+    return tuple(
+        build_internal_sku(request.category_code, number, variant.basis)
+        for variant in request.variants
+    )
+
+
+def fetch_allocation_on_connection(
+    conn: sqlite3.Connection, product_key: str
+) -> SkuAllocationResult | None:
+    """同连接读取某 Product 的整批分配（恢复冲突判定 / 幂等核对用只读）。
+
+    与 ``get_product_allocation`` 语义一致（行序 = 插入序）；Product allocation 存在
+    但零 assignment（损坏半态）或损坏行 fail-closed。
+    """
+    allocation = conn.execute(
+        "SELECT 1 FROM sku_product_allocations WHERE product_key = ? LIMIT 1",
+        (product_key,),
+    ).fetchone()
+    if allocation is None:
+        return None
+    rows = conn.execute(
+        _READ_SELECT + " WHERE p.product_key = ? ORDER BY a.rowid", (product_key,)
+    ).fetchall()
+    return _decode_allocation(list(rows))
+
 
 class SQLiteSkuRegistryRepository:
     """``SkuRegistryPort`` 的 SQLite 实现（S2-02C）。
@@ -365,58 +570,17 @@ class SQLiteSkuRegistryRepository:
             )
         # 2) 显式时钟：门禁通过后恰好调用一次。
         assigned_at = self._read_clock()
-        encoded_ts = encode_datetime(assigned_at)
-        skus: tuple[str, ...] = ()
         conn: sqlite3.Connection | None = None
         try:
             conn = self._database.connect()
             _require_schema(conn)
             # 3) 单个 BEGIN IMMEDIATE 事务：任一步失败整体回滚（含计数器）。
             with self._database.transaction(conn):
-                self._require_not_allocated(conn, request)
-                product_number = self._reserve_product_number(
-                    conn, request.product_type_key, encoded_ts
-                )
-                skus = tuple(
-                    build_internal_sku(request.category_code, product_number, variant.basis)
-                    for variant in request.variants
-                )
-                if len(set(skus)) != len(skus):
-                    raise ConflictError(
-                        "two variants of one product resolve to the same internal sku",
-                        details={"reason": "duplicate_internal_sku"},
-                    )
-                assignments = tuple(
-                    SkuAssignment(
-                        internal_sku=sku,
-                        product_id=request.product_id,
-                        product_key=request.product_key,
-                        product_type_key=request.product_type_key,
-                        variant_id=variant.variant_id,
-                        variant_key=variant.variant_key,
-                        category_code=request.category_code,
-                        product_number=product_number,
-                        basis=variant.basis,
-                        product_legacy_key=request.product_legacy_key,
-                        variant_legacy_key=variant.variant_legacy_key,
-                        assigned_at=assigned_at,
-                    )
-                    for sku, variant in zip(skus, request.variants)
-                )
-                result = SkuAllocationResult(
-                    product_id=request.product_id,
-                    product_key=request.product_key,
-                    product_type_key=request.product_type_key,
-                    category_code=request.category_code,
-                    product_number=product_number,
-                    product_legacy_key=request.product_legacy_key,
-                    assignments=assignments,
-                )
-                self._insert_allocation(conn, request, product_number, encoded_ts)
-                for assignment in assignments:
-                    self._insert_assignment(conn, assignment, encoded_ts)
+                result = allocate_batch_in_transaction(conn, request, assigned_at)
             return result
         except sqlite3.IntegrityError as exc:
+            # 事务已回滚：确定性重建本次分配会尝试写入的 SKU 集用于冲突分类。
+            skus = expected_internal_skus_on_connection(conn, request)
             raise self._classify_allocate_conflict(conn, request, skus) from exc
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -435,95 +599,6 @@ class SQLiteSkuRegistryRepository:
         if value.tzinfo is None or value.utcoffset() is None:
             raise _clock_configuration_error("clock_naive")
         return value
-
-    @staticmethod
-    def _require_not_allocated(
-        conn: sqlite3.Connection, request: SkuAllocationRequest
-    ) -> None:
-        """首次 Apply 语义：product_key 与 product_id 均必须未分配。"""
-        row = conn.execute(
-            "SELECT 1 FROM sku_product_allocations WHERE product_key = ? OR product_id = ?"
-            " LIMIT 1",
-            (request.product_key, request.product_id),
-        ).fetchone()
-        if row is not None:
-            raise ConflictError(
-                "this product is already allocated",
-                details={"reason": "product_already_allocated"},
-            )
-
-    @staticmethod
-    def _reserve_product_number(
-        conn: sqlite3.Connection, product_type_key: str, encoded_ts: str
-    ) -> int:
-        """品类计数器原子递增并返回新的 product_number（行缺失起始于 1）。
-
-        读写都在调用方 BEGIN IMMEDIATE 事务内（写锁自事务开始即持有），因此两个
-        并发同品类分配在数据库层串行化，各自读到已提交的最新计数、无空号。计数器
-        行损坏（非整数/负数，理论不可达）fail-closed 为 ConfigurationError。
-        """
-        row = conn.execute(
-            "SELECT last_product_number FROM sku_counters WHERE product_type_key = ?",
-            (product_type_key,),
-        ).fetchone()
-        if row is None:
-            number = 1
-            conn.execute(
-                "INSERT INTO sku_counters (product_type_key, last_product_number, updated_at)"
-                " VALUES (?, ?, ?)",
-                (product_type_key, number, encoded_ts),
-            )
-            return number
-        last = row["last_product_number"]
-        if isinstance(last, bool) or not isinstance(last, int) or last < 0:
-            raise _corrupt_record()
-        number = last + 1
-        conn.execute(
-            "UPDATE sku_counters SET last_product_number = ?, updated_at = ?"
-            " WHERE product_type_key = ?",
-            (number, encoded_ts, product_type_key),
-        )
-        return number
-
-    @staticmethod
-    def _insert_allocation(
-        conn: sqlite3.Connection,
-        request: SkuAllocationRequest,
-        product_number: int,
-        encoded_ts: str,
-    ) -> None:
-        conn.execute(
-            "INSERT INTO sku_product_allocations (product_id, product_key, product_type_key,"
-            " category_code, product_number, legacy_key, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                request.product_id,
-                request.product_key,
-                request.product_type_key,
-                request.category_code,
-                product_number,
-                1 if request.product_legacy_key else 0,
-                encoded_ts,
-            ),
-        )
-
-    @staticmethod
-    def _insert_assignment(
-        conn: sqlite3.Connection, assignment: SkuAssignment, encoded_ts: str
-    ) -> None:
-        conn.execute(
-            "INSERT INTO sku_assignments (internal_sku, product_id, variant_id, variant_key,"
-            " variant_legacy_key, basis_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                assignment.internal_sku,
-                assignment.product_id,
-                assignment.variant_id,
-                assignment.variant_key,
-                1 if assignment.variant_legacy_key else 0,
-                _encode_basis(assignment.basis),
-                encoded_ts,
-            ),
-        )
 
     def _classify_allocate_conflict(
         self,
