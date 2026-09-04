@@ -1,14 +1,16 @@
-"""core.v2 —— V2 渠道无关纯领域模型（S2-01A + S2-01B1）。
+"""core.v2 —— V2 渠道无关纯领域模型（S2-01A + S2-01B1 + S2-01C1）。
 
 本包是 S2-01A 冻结产物：Product/Style/Variant/SKU 只读引用、字段四态与继承
 值对象、正式 es-CL 文本、supplementary_facts、确定性 canonical 序列化；并随
 S2-01B1 扩展不可变结构化字段值对象（精确小数/受控枚举/多枚举/测量/范围/
-时长/标识码）及固定 kind 的 canonical 序列化。
+时长/标识码）及固定 kind 的 canonical 序列化；S2-01C1 增加旧内核兼容边界
+（LegacyCorePort/LegacyCoreAdapter：显式注入四项纯内存能力的隔离信封）。
 
-边界（S2-01A/B1 合同）：
+边界（S2-01A/B1/C1 合同）：
 
 - 只用 Python 标准库与不可变 dataclass/Enum 纯领域结构；**不导入** runtime、
-  CLI、FastAPI、commerce-ops、SQLite、文件系统或网络模块。
+  CLI、FastAPI、commerce-ops、SQLite、文件系统或网络模块，也不直接导入旧
+  normalize/title/detail/catalog 模块（经 legacy_adapter 的注入信封承接）。
 - 不接触持久化（product.json/Revision/SQLite/媒体 Blob）；不分配或生成
   internal_sku（属 S2-02）；不实现 Product Type Definition/Registry/Validator
   （属 S2-01B2/B3）；不做单位换算。
@@ -18,9 +20,18 @@ S2-01B1 扩展不可变结构化字段值对象（精确小数/受控枚举/多�
 示例：
 
     from core.v2 import DecimalValue, Product, Style, Variant, product_to_json
+    from core.v2 import LegacyCoreAdapter, LegacyCorePort
 """
 
-from . import enums, errors, fields, models, serialization, values
+from . import (
+    enums,
+    errors,
+    fields,
+    legacy_adapter,
+    models,
+    serialization,
+    values,
+)
 from .enums import (
     Confidence,
     DimensionKey,
@@ -46,6 +57,7 @@ from .fields import (
     FormalText,
     resolve_field_chain,
 )
+from .legacy_adapter import LegacyCoreAdapter, LegacyCorePort
 from .models import (
     DEFAULT_KEY,
     PRODUCT_STATUS_TRANSITIONS,
@@ -78,7 +90,8 @@ from .values import (
 
 __all__ = [
     # 子模块（便于显式访问与导入边界检查）
-    "enums", "errors", "fields", "models", "serialization", "values",
+    "enums", "errors", "fields", "legacy_adapter", "models",
+    "serialization", "values",
     # 枚举
     "Confidence", "DimensionKey", "EffectiveState", "FieldScope",
     "FieldState", "ItemStatus", "Locale", "ProductStatus",
@@ -95,6 +108,8 @@ __all__ = [
     "DecimalValue", "DurationValue", "EnumValue", "IdentifierValue",
     "MeasurementValue", "MultiEnumValue", "RangeValue",
     "structured_value_from_dict", "structured_value_to_dict",
+    # S2-01C1 旧内核兼容边界（注入式 Adapter 与端口）
+    "LegacyCoreAdapter", "LegacyCorePort",
     # 序列化
     "product_from_dict", "product_from_json", "product_to_dict",
     "product_to_json",
