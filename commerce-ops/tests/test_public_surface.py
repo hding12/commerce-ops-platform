@@ -97,7 +97,9 @@ def test_pyproject_frozen_runtime_contract(tmp_path: Path) -> None:
     with pyproject_path.open("rb") as handle:
         data = tomllib.load(handle)
     assert data["project"]["requires-python"] == ">=3.12,<3.13"
-    assert data["project"]["dependencies"] == []
+    # S2-03B 已验收的直接 Python 包依赖：仅 product-core（指向 monorepo
+    # product-core/tool-src）。这里精确冻结为等值列表，不放宽为包含关系。
+    assert data["project"]["dependencies"] == ["product-core"]
     dev = data["dependency-groups"]["dev"]
     assert any(str(item).startswith("pytest") for item in dev)
 
