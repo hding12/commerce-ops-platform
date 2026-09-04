@@ -638,6 +638,70 @@ def test_run_cannot_be_completed_while_items_unfinished(db_path) -> None:
         conn.close()
 
 
+def test_run_completed_rejected_when_evidence_row_is_missing(db_path) -> None:
+    """逐商品证据行被删（缺一行）后 run → completed 必须被 trigger 拒绝（行数 != product_count）。"""
+    SQLiteDatabase(db_path).migrate()
+    conn = _raw(db_path, foreign_keys=True)
+    try:
+        _insert(conn, _RUN_TABLE, _valid_run_row(product_count=2))
+        _insert(conn, _ITEM_TABLE, _completed_item_row(product_key="cal-0001", mutation_id="mut-0001", revision_id="rev-0001"))
+        _insert(conn, _ITEM_TABLE, _completed_item_row(product_key="pol-0001", mutation_id="mut-0002", revision_id="rev-0002"))
+        # 模拟“直接 SQL 覆盖缺行”：拆掉证据 no_delete trigger 后删除其中一行。
+        conn.execute("DROP TRIGGER migration_product_evidence_no_delete")
+        conn.execute(
+            "DELETE FROM migration_product_evidence"
+            " WHERE run_id = 'run-0001' AND product_key = 'pol-0001'"
+        )
+        # 剩余一行全部 completed，但行数(1) != product_count(2)：完成必须被拒。
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE migration_run_intents SET status = 'completed', updated_at = ?,"
+                " completed_at = ? WHERE run_id = 'run-0001'",
+                (_LATER_TS, _LATER_TS),
+            )
+    finally:
+        conn.close()
+    # run 仍为 pending，证据行已删（缺行状态不产生伪造 completed）
+    conn = _raw(db_path)
+    try:
+        row = conn.execute(
+            "SELECT status FROM migration_run_intents WHERE run_id = 'run-0001'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert tuple(row) == ("pending",)
+
+
+def test_run_completed_rejected_when_zero_evidence_rows(db_path) -> None:
+    """全部逐商品证据行被删（零行）后 run → completed 必须被 trigger 拒绝。"""
+    SQLiteDatabase(db_path).migrate()
+    conn = _raw(db_path, foreign_keys=True)
+    try:
+        _insert(conn, _RUN_TABLE, _valid_run_row(product_count=1))
+        _insert(conn, _ITEM_TABLE, _completed_item_row())
+        conn.execute("DROP TRIGGER migration_product_evidence_no_delete")
+        conn.execute(
+            "DELETE FROM migration_product_evidence"
+            " WHERE run_id = 'run-0001' AND product_key = 'cal-0001'"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE migration_run_intents SET status = 'completed', updated_at = ?,"
+                " completed_at = ? WHERE run_id = 'run-0001'",
+                (_LATER_TS, _LATER_TS),
+            )
+    finally:
+        conn.close()
+    conn = _raw(db_path)
+    try:
+        row = conn.execute(
+            "SELECT status FROM migration_run_intents WHERE run_id = 'run-0001'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert tuple(row) == ("pending",)
+
+
 def test_terminal_rows_are_immutable_and_delete_is_rejected(db_path) -> None:
     SQLiteDatabase(db_path).migrate()
     conn = _raw(db_path)

@@ -628,15 +628,21 @@ END
 """
 
 # run 只有在全部逐商品证据都 completed 后才允许 completed（数据库层不变量）。
+# 除拒绝任何非 completed 的逐商品证据外，还必须要求逐商品**实际行数**精确等于
+# run 的 product_count：即使把某些证据行删除（缺行/零行）也不能借缺失行绕过
+# 完成判定，任何行数不足都必须 fail-closed。
 _MIGRATION_RUN_INTENTS_REQUIRE_ALL_PRODUCTS_DDL = """
 CREATE TRIGGER migration_run_intents_require_all_products
 BEFORE UPDATE OF status ON migration_run_intents
 FOR EACH ROW
-WHEN NEW.status = 'completed' AND EXISTS (
-    SELECT 1 FROM migration_product_evidence
-    WHERE run_id = NEW.run_id AND status <> 'completed')
+WHEN NEW.status = 'completed' AND (
+    (SELECT count(*) FROM migration_product_evidence
+     WHERE run_id = NEW.run_id) <> NEW.product_count
+    OR EXISTS (
+        SELECT 1 FROM migration_product_evidence
+        WHERE run_id = NEW.run_id AND status <> 'completed'))
 BEGIN
-    SELECT RAISE(ABORT, 'migration run completed with unfinished products');
+    SELECT RAISE(ABORT, 'migration run completed with missing or unfinished products');
 END
 """
 

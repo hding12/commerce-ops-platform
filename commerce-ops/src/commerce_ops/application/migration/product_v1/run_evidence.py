@@ -70,18 +70,18 @@ def _raise_invalid(*, field: str, reason: str) -> None:
 def _normalize_identity(value: object, *, field: str) -> str:
     """标识（run_id/product_key/mutation_id/revision_id）：非空、无空白/控制字符。
 
-    拒绝任意 Unicode 空白与控制字符（``str.isspace`` 覆盖普通空格与非 ASCII
-    空白），并拒绝首尾空白（trim 后取规范值）；错误不回显输入值。
+    拒绝**任意** Unicode 空白与控制字符（``str.isspace`` 覆盖普通空格与非 ASCII
+    空白），含**首尾空白**——不得 strip 后接受，返回原值（不裁剪）；空串拒绝。
+    错误不回显输入值。
     """
     if not isinstance(value, str):
         _raise_invalid(field=field, reason="invalid_type")
-    stripped = value.strip()
-    if not stripped:
+    if not value:
         _raise_invalid(field=field, reason="empty")
-    for ch in stripped:
+    for ch in value:
         if ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F:
             _raise_invalid(field=field, reason="whitespace_or_control")
-    return stripped
+    return value
 
 
 def _normalize_sha256(value: object, *, field: str) -> str:

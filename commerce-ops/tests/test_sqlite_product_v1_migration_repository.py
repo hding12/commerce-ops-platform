@@ -264,6 +264,57 @@ def test_create_run_missing_or_invalid_keys(db_path) -> None:
             repo.list_items(bad)  # type: ignore[arg-type]
 
 
+def test_query_keys_reject_leading_and_trailing_whitespace_with_zero_write(db_path) -> None:
+    """Repository 查询/转换键必须拒绝首尾空白（不得 strip 后接受），且零写入。"""
+    repo = _repo(db_path)
+    repo.create_run(_run(), [_item()])
+    run_before = _row(repo._database, "migration_run_intents", "run_id = ?", ("run-0001",))
+    item_before = _row(
+        repo._database,
+        "migration_product_evidence",
+        "run_id = ? AND product_key = ?",
+        ("run-0001", "cal-0001"),
+    )
+    completions = dict(
+        product_number=1,
+        product_sha256=_H_D,
+        media_manifest_sha256=_H_E,
+        sku_allocation_sha256=_H_F,
+        completed_at=_T1,
+    )
+    for run_key in (" run-0001", "run-0001 ", "\u2003run-0001"):
+        with pytest.raises(InvalidArgumentError) as exc:
+            repo.get_run(run_key)
+        assert exc.value.details["reason"] == "whitespace_or_control"
+        with pytest.raises(InvalidArgumentError):
+            repo.list_items(run_key)
+        with pytest.raises(InvalidArgumentError):
+            repo.mark_run_completed(run_key, completed_at=_T2)
+        with pytest.raises(InvalidArgumentError):
+            repo.mark_run_needs_review(run_key, reason="x", at=_T2)
+        with pytest.raises(InvalidArgumentError):
+            repo.mark_item_completed(run_key, "cal-0001", **completions)
+        with pytest.raises(InvalidArgumentError):
+            repo.mark_item_needs_review(run_key, "cal-0001", reason="x", at=_T2)
+    for product_key in (" cal-0001", "cal-0001 ", "\u2003cal-0001"):
+        with pytest.raises(InvalidArgumentError):
+            repo.mark_item_completed("run-0001", product_key, **completions)
+        with pytest.raises(InvalidArgumentError):
+            repo.mark_item_needs_review("run-0001", product_key, reason="x", at=_T2)
+    # 零写入：run 与逐商品证据行原样保留（仍为 pending、无完成字段）
+    assert _row(repo._database, "migration_run_intents", "run_id = ?", ("run-0001",)) == run_before
+    assert (
+        _row(
+            repo._database,
+            "migration_product_evidence",
+            "run_id = ? AND product_key = ?",
+            ("run-0001", "cal-0001"),
+        )
+        == item_before
+    )
+    assert repo.list_items("run-0001") == (_item(),)
+
+
 def test_repository_implements_port(db_path) -> None:
     repo = _repo(db_path)
     assert isinstance(repo, MigrationEvidenceRepository)

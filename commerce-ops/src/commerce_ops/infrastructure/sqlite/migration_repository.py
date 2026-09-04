@@ -131,25 +131,28 @@ def _require_schema(conn: sqlite3.Connection) -> None:
 
 
 def _clean_key(value: object, *, field: str) -> str:
-    """查询标识（run_id / product_key）：非空、无空白与控制字符。"""
+    """查询标识（run_id / product_key）：非空、无空白/控制字符。
+
+    拒绝**任意** Unicode 空白与控制字符，含**首尾空白**——不得 strip 后接受，
+    返回原值（不裁剪）。
+    """
     if not isinstance(value, str):
         raise InvalidArgumentError(
             f"{field} must be a non-empty string",
             details={"field": field, "reason": "invalid_type"},
         )
-    stripped = value.strip()
-    if not stripped:
+    if not value:
         raise InvalidArgumentError(
             f"{field} must not be empty",
             details={"field": field, "reason": "empty"},
         )
-    for ch in stripped:
+    for ch in value:
         if ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F:
             raise InvalidArgumentError(
                 f"{field} must not contain whitespace or control characters",
                 details={"field": field, "reason": "whitespace_or_control"},
             )
-    return stripped
+    return value
 
 
 def _require_canonical_text(row: sqlite3.Row, column: str) -> str:

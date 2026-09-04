@@ -286,6 +286,32 @@ def test_item_rejects_invalid_identity_fields(
         _item(**kwargs)
 
 
+def test_identity_rejects_leading_and_trailing_whitespace_not_trimmed() -> None:
+    """DTO identity 必须拒绝首尾空白，不得 strip 后接受（含 Unicode 空白）。"""
+    run_bad: list[tuple[str, Any]] = [
+        ("run_id_leading", {"run_id": " run-0001"}),
+        ("run_id_trailing", {"run_id": "run-0001 "}),
+        ("run_id_unicode_leading", {"run_id": "\u2003run-0001"}),
+        ("run_id_unicode_trailing", {"run_id": "run-0001\u00a0"}),
+    ]
+    for case_id, kwargs in run_bad:
+        with pytest.raises(InvalidArgumentError) as exc_info:
+            _run(**kwargs)
+        assert exc_info.value.details["reason"] == "whitespace_or_control", case_id
+    item_bad: list[tuple[str, Any]] = [
+        ("key_leading", {"product_key": " cal-0001"}),
+        ("key_trailing", {"product_key": "cal-0001 "}),
+        ("mutation_leading", {"mutation_id": " mut-0001"}),
+        ("mutation_trailing", {"mutation_id": "mut-0001\t"}),
+        ("revision_leading", {"revision_id": " rev-0001"}),
+        ("revision_trailing", {"revision_id": "rev-0001 "}),
+    ]
+    for case_id, kwargs in item_bad:
+        with pytest.raises(InvalidArgumentError) as exc_info:
+            _item(**kwargs)
+        assert exc_info.value.details["reason"] == "whitespace_or_control", case_id
+
+
 @pytest.mark.parametrize(
     "case_id, kwargs, error",
     [
