@@ -601,6 +601,8 @@ def test_domain_error_raised_inside_legacy_is_rewrapped_safely() -> None:
         "listing_plan_id", "platform_id", "channel_code", "stock_qty",
         "inventory_count", "sku_basis", "sku_category_code",
         "category_id_ml", "price_history",
+        # 复合词末段规范复数（category_id → category_ids）同样 fail-closed。
+        "category_ids", "category_ids_ml",
         # 复数/大小写变体。
         "prices", "stocks", "accounts", "Price", "CHANNEL_CODE",
     ],
@@ -680,6 +682,23 @@ def test_benign_fields_and_text_values_pass_unchanged() -> None:
         "tallas": ["S", "M", "L"],
         "descripcion": "Ver descripción de precios y stock en la tienda.",
         "especificaciones": {"material": "algodón", "cuidado": "lavar frío"},
+    }
+    adapter = build_adapter(normalize=lambda facts: benign)
+    result = adapter.normalize_facts({})
+    assert result == benign
+
+
+def test_category_like_plain_fields_are_not_rejected() -> None:
+    """相近普通字段反例：不扩展词族，category 单段/无 id 段的字段不误报。
+
+    categories 是 category 的复数但非 category+id 复合；category_slug /
+    category_name_es 的末段均非 id 的规范单复数，均须通过。
+    """
+    benign = {
+        "category": "deportes",
+        "categories": ["deportes", "hogar"],
+        "category_slug": "deportes",
+        "category_name_es": "Deportes",
     }
     adapter = build_adapter(normalize=lambda facts: benign)
     result = adapter.normalize_facts({})

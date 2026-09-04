@@ -22,8 +22,8 @@ catalog_model/catalog_structure/runtime 等），本模块只依赖标准库与
 - 返回 Mapping 会递归执行渠道/运营/SKU 字段隔离：字段 key 按 ``_``/``-``/``.``
   切词后命中受控原子词（price/cost/stock/inventory/publish/account/platform/
   channel/listing/sku 及其复数）或受控复合词（category_id/internal_sku/
-  seller_sku）即 fail-closed 抛错，**不静默丢弃**；只匹配字段 key，不检查
-  正文文本内容。
+  seller_sku；复合词末段允许规范单复数，如 category_ids）即 fail-closed 抛错，
+  **不静默丢弃**；只匹配字段 key，不检查正文文本内容。
 - 旧 callable 抛出的任何 Exception 统一包装为安全 ``InvalidStateError``：
   ``details`` 只含固定受控 ``capability``/``reason``，不回显异常 repr、输入
   正文、路径或任意用户 key；``raise ... from None`` 不保留 cause 链。每次
@@ -103,7 +103,8 @@ _FORBIDDEN_ATOMS: Final[frozenset[str]] = frozenset({
     "sku",
     "stock",
 })
-#: 受控复合词：词段序列须连续命中（如 category_id / internal_sku / seller_sku）。
+#: 受控复合词：词段序列须连续命中（如 category_id / internal_sku / seller_sku；
+#: 末段允许规范单复数，如 category_ids 命中 ("category", "id")）。
 _FORBIDDEN_COMPOSITES: Final[tuple[tuple[str, ...], ...]] = (
     ("category", "id"),
     ("internal", "sku"),
@@ -184,12 +185,20 @@ def _bounded_json_copy(root: Any) -> Any:
     return copy_value(root, depth=0)
 
 
+def _segment_matches(segment: str, token: str) -> bool:
+    """词段是否命中受控 token（含规范复数：id → ids）。"""
+    return segment == token or (
+        segment.endswith("s") and segment[:-1] == token
+    )
+
+
 def _key_is_forbidden(key: str) -> bool:
     """判断字段 key 是否命中渠道/运营/SKU 受控词（大小写不敏感）。
 
     规则：key 按 ``_``/``-``/``.`` 切分为词段后，任一词段命中受控原子词
-    （或其复数形式），或词段序列连续命中受控复合词，即视为命中；这同时覆盖
-    精确词（``price``）、受控前缀（``price_clp``）与词内受控段
+    （或其复数形式），或词段序列连续命中受控复合词，即视为命中；复合词
+    末段允许规范单复数（如 ``category_ids`` 命中 ("category", "id")）。
+    这同时覆盖精确词（``price``）、受控前缀（``price_clp``）与词内受控段
     （``seller_account_id``）。
     """
     segments = key.casefold().replace("-", "_").replace(".", "_").split("_")
@@ -202,7 +211,10 @@ def _key_is_forbidden(key: str) -> bool:
     for composite in _FORBIDDEN_COMPOSITES:
         length = len(composite)
         for index in range(len(segments) - length + 1):
-            if tuple(segments[index:index + length]) == composite:
+            window = segments[index:index + length]
+            if window[: length - 1] != list(composite[: length - 1]):
+                continue
+            if _segment_matches(window[length - 1], composite[length - 1]):
                 return True
     return False
 
