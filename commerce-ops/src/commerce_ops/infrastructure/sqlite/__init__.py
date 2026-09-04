@@ -14,6 +14,11 @@
   （pending intent+journal 单事务；Revision metadata + 完成 Audit + journal
   pending→completed 单事务；恢复补齐 metadata/audit + pending→completed 单事务），
   损坏/篡改行 fail-closed。
+- ``SQLiteSkuRegistryRepository``（S2-02C）：migration 4 ``create-sku-registry`` 三张表
+  之上的 ``application.product.SkuRegistryPort`` 实现；首次分配在单个
+  ``SQLiteDatabase.transaction``（BEGIN IMMEDIATE）内完成（未分配检查 + 品类计数器
+  原子递增 + allocation/assignments 插入，任一步失败整体回滚、不留空号），构造依赖
+  注入 clock 与 write_guard；读取为无写事务只读查询。
 
 本模块只使用 Python 标准库 ``sqlite3``；不提前实现 Files（S1-03）、Mutation 执行器
 （S1-04C/D）、恢复服务（S1-04D）或任何尚未冻结的 V2 领域表。
@@ -36,12 +41,14 @@ from .repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
 )
+from .sku_repository import SQLiteSkuRegistryRepository
 
 __all__ = [
     "SQLiteDatabase",
     "SQLiteMutationJournalRepository",
     "SQLiteRevisionMetadataRepository",
     "SQLiteMutationUnitOfWork",
+    "SQLiteSkuRegistryRepository",
     "SchemaMigration",
     "IntegrityIssue",
     "ForeignKeyViolation",
