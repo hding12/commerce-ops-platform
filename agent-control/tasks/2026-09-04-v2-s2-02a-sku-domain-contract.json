@@ -1,0 +1,50 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-02a-sku-domain-contract",
+  "project_dir": "commerce-ops",
+  "objective": "冻结 S2-02A 语义 SKU 的纯 Application 合同：不可变生成依据、批量首次分配请求/结果、只读 Registry Port 与不解析 SKU 的确定性生成规则。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/product/__init__.py",
+    "commerce-ops/src/commerce_ops/application/product/sku.py",
+    "commerce-ops/tests/test_sku_domain.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/src/commerce_ops/application/mutation",
+    "commerce-ops/pyproject.toml"
+  ],
+  "verification_commands": [
+    [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "tests/test_sku_domain.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只用标准库，定义不可变 SkuGenerationBasis、SkuVariantRequest、SkuAllocationRequest、SkuAssignment、SkuAllocationResult 与 runtime-checkable SkuRegistryPort；构造时防御复制 Sequence，不保留调用方可变容器",
+    "SkuGenerationBasis 同时保存事实快照 style_key/color/size 与已确认代码 style_code/color_code/size_code；默认 Style 以 style_code=None 表示并从 SKU 省略，事实值不得从完整 SKU 字符串反推",
+    "category_code 只接受 2–5 位大写 ASCII 字母；特征代码只接受 1–5 位大写 ASCII 字母或数字；拒绝空白、控制字符、小写、分隔符、bool 伪装整数及静默修正",
+    "build_internal_sku(category_code, product_number, basis) 固定按 Style→Color→Size 组合；product_number 为正整数、最少 4 位、超过 9999 自然扩位；无任何特征代码使用 STD；结果无空格并满足与自然扩位一致的完整格式",
+    "同一 SkuAllocationRequest 表示一个 Product 首次 Apply 的全部活动 Variant：product_id/product_key/product_type_key/category_code 非空，variants 非空且 variant_id/variant_key 均唯一；同一 Product 的全部结果共享同一 product_number",
+    "SkuAssignment 保存 internal_sku、稳定 Product/Variant 身份、完整 basis、legacy_key 与 assigned_at；只读且构造时校验 internal_sku 必须等于 category_code/product_number/basis 的确定性结果",
+    "SkuRegistryPort 只暴露 allocate_batch、get_by_internal_sku、get_by_variant、get_product_allocation/list_for_product；不暴露 update/delete/reuse/parse 接口；allocate_batch 的原子性由后续 SQLite 实现承担",
+    "错误统一使用现有 InvalidArgumentError/ConflictError/InvalidStateError 与固定 details.reason，不新增全局 ErrorCode，不回显任意对象 repr 或用户正文",
+    "测试覆盖默认 Style、省略/完整三特征、STD、自然扩位、顺序、大小写/空格/分隔符/长度/bool/重复 Variant、不可变与防御复制；不做 SQLite、锁、Mutation、文件、网络、随机海量输入或 fuzz",
+    "只修改 allowlist；定向测试全绿并报告退出码、越界检查、已知风险和敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}
