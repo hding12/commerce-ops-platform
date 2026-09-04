@@ -1,0 +1,60 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-01b3-product-validator",
+  "project_dir": "product-core",
+  "objective": "实现 S2-01B3 纯确定性 Product Validator：按精确 Product Type Definition 校验 Product/Style/Variant 字段、继承、必填、维度和媒体证据，输出稳定排序问题且不修改 Product。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "product-core/tool-src/src/core/product_types/__init__.py",
+    "product-core/tool-src/src/core/product_types/validator.py",
+    "product-core/tool-src/tests/test_v2_product_validator.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "commerce-ops",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core/app-src",
+    "product-core/tool-src/src/runtime",
+    "product-core/tool-src/src/core/v2",
+    "product-core/tool-src/src/core/product_types/definition.py",
+    "product-core/tool-src/src/core/product_types/registry.py",
+    "product-core/tool-src/src/core/product_types/serialization.py",
+    "product-core/tool-src/pyproject.toml"
+  ],
+  "verification_commands": [
+    [
+      "../.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "tests/test_v2_product_validator.py",
+      "tests/test_v2_product_type_definition.py",
+      "tests/test_v2_product_type_registry.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "新增纯标准库、frozen+slots 的 ProductValidationResult、ImageEvidence、ProductMediaEvidence 等最小只读合同，以及无状态 ProductValidator；不得读取文件、图片、环境、网络、SQLite、旧 Runtime 或 Application",
+    "validate(product, definition, media_evidence) 首先要求 Product 的 product_type_key 与 adapter_version 精确匹配 Definition；不允许 latest/current 回退、隐式升级或按近似 key 选择定义",
+    "Validator 不修改 Product、Definition 或媒体证据；相同输入必须产生逐项相同且按 (field, code, message) 稳定排序的 FieldIssue tuple，结果提供 ok 布尔语义",
+    "只允许 Definition 在对应 PRODUCT/STYLE/VARIANT scope 声明的 field_key；缺失策略、未知字段、非法声明状态均产生稳定 issue；VALUE 恒允许但仍须通过字段类型和约束校验",
+    "必填与继承按 Product→Style→Variant 确定性解析：缺失声明视为 UNSET；UNSET 不穿透父级；INHERIT 才沿父链解析；required 在每个活动实体的最终有效值必须为 VALUE，NOT_APPLICABLE/UNSET 均阻断",
+    "字段值执行精确类型校验：TEXT=FormalText、INTEGER=int 且拒绝 bool、DECIMAL=DecimalValue、BOOLEAN=bool、ENUM=EnumValue、MULTI_ENUM=MultiEnumValue、MEASUREMENT=MeasurementValue、RANGE=RangeValue、DURATION=DurationValue、IDENTIFIER=IdentifierValue；不得隐式转换",
+    "TEXT 校验最大长度；INTEGER/DECIMAL 校验最小最大值；ENUM/MULTI_ENUM 校验 code 存在且 label_es 与定义逐字一致；Measurement/Range/Duration 正式值必须使用定义的标准 unit_code；Identifier 的非空 scheme 若定义了白名单则必须位于白名单",
+    "维度首版只处理 color/size：required 必须存在、not_used 必须不存在、optional 可有可无；UniquenessPolicy.multiple_styles_allowed=false 时活动 Style 不得超过一个；不得创建、修正或猜测维度",
+    "媒体校验只消费显式脱敏证据，不读取文件：每个活动 Variant 恰有 1 个 hero SHA、Product 中有序 detail_media_refs 数量达到定义门槛；所有 hero/detail SHA 必须有唯一 ImageEvidence，格式仅 jpeg/png/webp、宽高为正整数、最小边达到定义门槛、方向满足 square_or_portrait 或 square_only",
+    "媒体证据使用 variant_id 和 sha256 稳定引用；缺证据、重复证据、未知 Variant、缺元数据、解码失败、横图、过小图片、坏格式分别输出稳定问题；归档 Variant 不要求当前 hero/detail 最低数量，但其证据若出现仍不得指向未知 Variant",
+    "公开错误和 issue 不回显 product name、style/variant key、任意字段值、文件名、路径、异常 repr 或媒体正文；field 只使用结构位置与稳定 id 索引，不拼接用户可控正文",
+    "测试用 B2 两个纯内存合成 Product Type 与小规模脱敏 Product/媒体证据，覆盖每类字段类型、三层继承、required/NOT_APPLICABLE、维度三态、单款式策略、媒体所有主分支、精确版本不匹配和稳定 issue 顺序",
+    "不实现 Product Type loader/Registry、Product 修改、单位换算、SKU 分配、持久化、文件扫描、图片解码、渠道字段映射、AI Proposal 或旧 Runtime Adapter；禁止随机海量输入和 fuzz",
+    "测试禁止条件 skip、sleep、网络、正式运行态和 except Exception/pass；只修改 allowlist；定向测试全绿并报告实际修改、退出码、已知风险、越界检查和敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}
