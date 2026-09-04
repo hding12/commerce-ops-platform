@@ -63,8 +63,8 @@ _PRODUCT_KEYS: Final[tuple[str, ...]] = (
 #: canonical 反序列化不做 trim/归一，raw_key 必须本身完整匹配；用于在拼
 #: 路径/解析 value 前安全校验，杜绝任意 key 进公开错误路径或静默覆盖。
 _FIELD_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-_STYLE_KEYS: Final[tuple[str, ...]] = ("style_id", "style_key", "status",
-                                       "fields", "variants")
+_STYLE_KEYS: Final[tuple[str, ...]] = ("style_id", "style_key", "name",
+                                       "status", "fields", "variants")
 _VARIANT_KEYS: Final[tuple[str, ...]] = (
     "variant_id", "variant_key", "legacy_key", "status", "dimensions", "sku",
     "fields", "detail_media_refs")
@@ -154,6 +154,7 @@ def style_to_dict(value: Style) -> dict[str, object]:
     return {
         "style_id": value.style_id,
         "style_key": value.style_key,
+        "name": formal_text_to_dict(value.name),
         "status": value.status.value,
         "fields": {key: field_value_to_dict(fv)
                    for key, fv in value.fields.items()},
@@ -366,6 +367,7 @@ def _parse_variant(node: object, path: str) -> Variant:
 
 def _parse_style(node: object, path: str) -> Style:
     obj = _require_exact_keys(node, _STYLE_KEYS, path)
+    name = _parse_formal_text(obj["name"], f"{path}.name")
     status = _parse_enum(obj["status"], f"{path}.status", _ITEM_STATUSES)
     fields = _parse_fields(obj["fields"], f"{path}.fields")
     if not isinstance(obj["variants"], list):
@@ -374,7 +376,8 @@ def _parse_style(node: object, path: str) -> Style:
                      for index, item in enumerate(obj["variants"]))
     try:
         return Style(style_id=obj["style_id"], style_key=obj["style_key"],
-                     status=status, fields=fields, variants=variants)
+                     name=name, status=status, fields=fields,
+                     variants=variants)
     except InvalidArgumentError:
         _fail(path, "invalid_value", "invalid style")
 

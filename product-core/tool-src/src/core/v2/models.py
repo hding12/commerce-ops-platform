@@ -4,7 +4,9 @@
 
 - 稳定标识：``product_id/product_key``、``style_id/style_key``、
   ``variant_id/variant_key``、可选只读 ``internal_sku`` 引用（``SkuRef`` +
-  ``sku_basis`` 快照）。
+  ``sku_basis`` 快照）。Style 另存显式必填的可编辑 ``es-CL`` 正式名称
+  （``name``，与稳定 ``style_key`` 分离），只经显式不可变 ``rename_style``
+  修改；改名不改写 style_key/SKU basis。
 - 层级：每个 Product 至少一个活动 Style；每个活动 Style 至少一个活动 Variant；
   图案/型号/材质差异由 Style 表达：任意 Style 都可有（至多一个活动）无维度
   基础 Variant——DEFAULT style 的无维度基础 Variant 使用 ``variant_key=DEFAULT``，
@@ -487,15 +489,23 @@ class Variant:
 
 @dataclass(frozen=True, slots=True, init=False)
 class Style:
-    """款式层级：稳定标识、活动/归档状态、款式作用域字段声明、变体列表。"""
+    """款式层级：稳定标识、可编辑 es-CL 正式名称、活动/归档状态、款式作用域
+    字段声明、变体列表。
+
+    ``name`` 为显式必填的业务名称（str 严格转 es-CL ``FormalText``），与稳定
+    ``style_key`` 分离：不得省略、不得按 key/任何默认回退；改名只经显式不可变
+    操作 ``Product.rename_style``，不改写稳定身份。
+    """
 
     style_id: str
     style_key: str
+    name: FormalText
     status: ItemStatus
     fields: Mapping[str, FieldValue]
     variants: tuple[Variant, ...]
 
     def __init__(self, style_id: str, style_key: str, *,
+                 name: str | FormalText,
                  status: ItemStatus = ItemStatus.ACTIVE,
                  fields: Mapping[str, FieldValue] | None = None,
                  variants: Sequence[Variant] = ()) -> None:
@@ -503,6 +513,14 @@ class Style:
                                            max_length=_ID_MAX)
         cleaned_key = _clean_identity_token(style_key, field="style_key",
                                             max_length=_KEY_MAX)
+        if isinstance(name, str):
+            formal_name = FormalText(name)
+        elif isinstance(name, FormalText):
+            formal_name = name
+        else:
+            raise InvalidArgumentError("style name must be es-CL text",
+                                       field="name",
+                                       details={"reason": "invalid_type"})
         if not isinstance(status, ItemStatus):
             raise InvalidArgumentError("style status must be an ItemStatus member",
                                        field="status",
@@ -516,6 +534,7 @@ class Style:
             variant_items.append(item)
         object.__setattr__(self, "style_id", cleaned_id)
         object.__setattr__(self, "style_key", cleaned_key)
+        object.__setattr__(self, "name", formal_name)
         object.__setattr__(self, "status", status)
         object.__setattr__(self, "fields",
                            _build_field_map(fields, base_field="fields"))
@@ -675,6 +694,7 @@ class Product:
             replacement if v.variant_key == variant_item.variant_key else v
             for v in style_item.variants)
         return Style(style_item.style_id, style_item.style_key,
+                     name=style_item.name,
                      status=style_item.status, fields=style_item.fields,
                      variants=new_variants)
 
@@ -768,9 +788,10 @@ class Product:
                 "a product must keep at least one active style",
                 field="styles", details={"reason": "last_active_style"})
         # Style 归档只改变 Style.status；每个 Variant 的独立归档状态保留，
-        # 归档期子 Variant 的“有效活动”由父级遮蔽。
+        # 归档期子 Variant 的“有效活动”由父级遮蔽。name 逐字保留。
         replacement = Style(
             style_item.style_id, style_item.style_key,
+            name=style_item.name,
             status=ItemStatus.ARCHIVED, fields=style_item.fields,
             variants=style_item.variants)
         return self._rebuilt(styles=self._swap_style(self.styles, style_item,
@@ -801,10 +822,36 @@ class Product:
                     field=previous,
                     details={"reason": "duplicate_active_identity"})
             seen[combo] = self._path_of(style_item, variant_item)
-        # 恢复只改 Style.status；子 Variant 状态（含已归档项）原样保留。
+        # 恢复只改 Style.status；子 Variant 状态（含已归档项）原样保留。name
+        # 逐字保留。
         replacement = Style(
             style_item.style_id, style_item.style_key,
+            name=style_item.name,
             status=ItemStatus.ACTIVE, fields=style_item.fields,
+            variants=style_item.variants)
+        return self._rebuilt(styles=self._swap_style(self.styles, style_item,
+                                                     replacement))
+
+    def rename_style(self, style_key: str, name: str | FormalText) -> Product:
+        """显式不可变重命名 Style（纯函数：返回新 Product）。
+
+        ``name`` 为可编辑业务值（es-CL FormalText），与稳定 ``style_key``
+        分离：改名保持 style_id/style_key、Style/Variant 状态与字段、变体、
+        SKU 引用（含 ``sku_basis`` 快照）与其它 Style 逐字不变；不提供按
+        key/默认值的隐式回退。
+        """
+        style_item = self._locate_style(style_key)
+        if isinstance(name, str):
+            formal_name = FormalText(name)
+        elif isinstance(name, FormalText):
+            formal_name = name
+        else:
+            raise InvalidArgumentError("style name must be es-CL text",
+                                       field="name",
+                                       details={"reason": "invalid_type"})
+        replacement = Style(
+            style_item.style_id, style_item.style_key, name=formal_name,
+            status=style_item.status, fields=style_item.fields,
             variants=style_item.variants)
         return self._rebuilt(styles=self._swap_style(self.styles, style_item,
                                                      replacement))

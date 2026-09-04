@@ -75,11 +75,12 @@ def variant(variant_id: str = "v-1", variant_key: str = "v1",
 
 
 def style(style_id: str = "s-1", style_key: str = DEFAULT_KEY,
+          name: str | FormalText = "Base",
           status: ItemStatus = ItemStatus.ACTIVE,
           variants: tuple[Variant, ...] = (),
           fields: dict[str, FieldValue] | None = None) -> Style:
-    return Style(style_id=style_id, style_key=style_key, status=status,
-                 variants=variants, fields=fields)
+    return Style(style_id=style_id, style_key=style_key, name=name,
+                 status=status, variants=variants, fields=fields)
 
 
 def product(product_id: str = "p-1", product_key: str = "pk-1",
@@ -199,6 +200,7 @@ def test_minimal_default_product_is_valid() -> None:
     assert len(p.styles) == 1
     s = p.styles[0]
     assert s.style_key == DEFAULT_KEY
+    assert s.name == FormalText("Base")  # 基款正式名称显式传入，非 key 回退
     assert s.status is ItemStatus.ACTIVE
     v = s.variants[0]
     assert v.variant_key == DEFAULT_KEY
@@ -220,7 +222,7 @@ def test_identity_tokens_are_trimmed_and_reject_whitespace() -> None:
     with pytest.raises(InvalidArgumentError):
         product(product_id="p-1", product_key="pk-1", name="   ")
     with pytest.raises(InvalidArgumentError):
-        Style(style_id="s/1", style_key=DEFAULT_KEY,
+        Style(style_id="s/1", style_key=DEFAULT_KEY, name="Base",
               variants=(variant(variant_key=DEFAULT_KEY),))
     with pytest.raises(InvalidArgumentError):
         variant(variant_id="", variant_key="v1")
@@ -295,8 +297,8 @@ def test_style_variant_must_have_unique_ids_and_keys() -> None:
     err = None
     try:
         product(styles=(
-            style("s-1", "din", variants=(variant("v-1", "v1", dimensions=dims(color="azul")),)),
-            style("s-2", "din", variants=(variant("v-2", "v2", dimensions=dims(color="negro")),)),
+            style("s-1", "din", name="Dinosaurio", variants=(variant("v-1", "v1", dimensions=dims(color="azul")),)),
+            style("s-2", "din", name="Dinosaurio", variants=(variant("v-2", "v2", dimensions=dims(color="negro")),)),
         ))
     except ValidationFailedError as exc:
         err = exc
@@ -308,8 +310,8 @@ def test_variant_key_and_id_unique_across_styles() -> None:
     err = None
     try:
         product(styles=(
-            style("s-1", "din", variants=(variant("v-1", "v1", dimensions=dims(color="azul")),)),
-            style("s-2", "cir", variants=(variant("v-2", "v1", dimensions=dims(color="negro")),)),
+            style("s-1", "din", name="Dinosaurio", variants=(variant("v-1", "v1", dimensions=dims(color="azul")),)),
+            style("s-2", "cir", name="Círculo", variants=(variant("v-2", "v1", dimensions=dims(color="negro")),)),
         ))
     except ValidationFailedError as exc:
         err = exc
@@ -335,7 +337,7 @@ def test_legacy_variant_key_is_preserved_verbatim() -> None:
     assert v.legacy_key is True
     # legacy 变体原样进入 Product 校验与唯一性比较（带括号/空格的精确串）。
     p = product(legacy_key=True, product_key="Chaqueta antigua", styles=(
-        style(style_key="chaqueta", variants=(
+        style(style_key="chaqueta", name="Chaqueta", variants=(
             variant("v-1", "Azul [Talla 1]", legacy=True,
                     dimensions=dims(color="azul", size="1")),
         ),),
@@ -378,7 +380,7 @@ def test_legacy_keys_are_logical_not_file_paths() -> None:
 def test_default_style_required_for_single_style_new_product() -> None:
     err = None
     try:
-        product(styles=(style(style_key="din",
+        product(styles=(style(style_key="din", name="Dinosaurio",
                               variants=(variant("v-1", "v1", dimensions=dims(color="azul")),)),))
     except ValidationFailedError as exc:
         err = exc
@@ -390,7 +392,7 @@ def test_default_style_required_for_single_style_new_product() -> None:
 def test_legacy_product_single_style_keeps_original_key() -> None:
     # legacy 商品单 Style 可保留原 Style key，不强求 DEFAULT。
     p = product(legacy_key=True, product_key="Chaqueta antigua", styles=(
-        style(style_key="chaqueta", variants=(
+        style(style_key="chaqueta", name="Chaqueta", variants=(
             variant("v-1", "v1", dimensions=dims(color="azul")),),),
     ))
     assert p.styles[0].style_key == "chaqueta"
@@ -402,7 +404,7 @@ def test_multi_style_allows_single_default_style() -> None:
     p = product(styles=(
         style("s-1", DEFAULT_KEY, variants=(
             variant("v-1", "v1", dimensions=dims(color="azul")),)),
-        style("s-2", "cir", variants=(
+        style("s-2", "cir", name="Círculo", variants=(
             variant("v-2", "v2", dimensions=dims(color="negro")),)),
     ))
     assert [s.style_key for s in p.styles] == [DEFAULT_KEY, "cir"]
@@ -456,7 +458,7 @@ def test_default_variant_must_live_under_default_style() -> None:
         product(styles=(
             style("s-1", DEFAULT_KEY, variants=(
                 variant("v-1", DEFAULT_KEY),)),
-            style("s-2", "din", variants=(
+            style("s-2", "din", name="Dinosaurio", variants=(
                 variant("v-2", DEFAULT_KEY),)),
         ))
     except ValidationFailedError as exc:
@@ -485,7 +487,7 @@ def test_non_default_style_allows_empty_dimension_base_variant() -> None:
             variant("v-1", DEFAULT_KEY,
                     sku_ref=sku("CAL-0001-STD", style_key=DEFAULT_KEY)),
         ),),
-        style("s-2", "din", variants=(
+        style("s-2", "din", name="Dinosaurio", variants=(
             variant("v-2", "v-din-base",
                     sku_ref=sku("CAL-0001-DIN-STD", style_key="din")),
         ),),
@@ -503,7 +505,7 @@ def test_explicit_dimension_variants_still_allowed_under_any_style() -> None:
     p = product(styles=(
         style("s-1", DEFAULT_KEY, variants=(
             variant("v-1", DEFAULT_KEY),)),
-        style("s-2", "din", variants=(
+        style("s-2", "din", name="Dinosaurio", variants=(
             variant("v-2", "v-din-azo", dimensions=dims(color="azul",
                                                            size="m")),),),
     ))
@@ -571,7 +573,7 @@ def test_two_active_empty_variants_in_same_style_are_blocked() -> None:
         product(styles=(
             style("s-1", DEFAULT_KEY, variants=(
                 variant("v-1", DEFAULT_KEY),)),
-            style("s-2", "din", variants=(
+            style("s-2", "din", name="Dinosaurio", variants=(
                 variant("v-2", "v-din-a"),
                 variant("v-3", "v-din-b"),
             ),),
@@ -588,9 +590,9 @@ def test_empty_dimension_variants_allowed_across_distinct_styles() -> None:
     p = product(styles=(
         style("s-1", DEFAULT_KEY, variants=(
             variant("v-1", DEFAULT_KEY),)),
-        style("s-2", "din", variants=(
+        style("s-2", "din", name="Dinosaurio", variants=(
             variant("v-2", "v-din-base"),)),
-        style("s-3", "cir", variants=(
+        style("s-3", "cir", name="Círculo", variants=(
             variant("v-3", "v-cir-base"),)),
     ))
     assert len(p.styles) == 3
@@ -599,8 +601,8 @@ def test_empty_dimension_variants_allowed_across_distinct_styles() -> None:
 def test_identity_is_per_style_combination() -> None:
     # 不同 style 允许相同的 color/size（款式代码参与身份）。
     p = product(styles=(
-        style("s-1", "din", variants=(variant("v-1", "v1", dimensions=dims(color="azul", size="m")),)),
-        style("s-2", "cir", variants=(variant("v-2", "v2", dimensions=dims(color="azul", size="m")),)),
+        style("s-1", "din", name="Dinosaurio", variants=(variant("v-1", "v1", dimensions=dims(color="azul", size="m")),)),
+        style("s-2", "cir", name="Círculo", variants=(variant("v-2", "v2", dimensions=dims(color="azul", size="m")),)),
     ))
     assert len(p.styles) == 2
 
@@ -778,7 +780,7 @@ def test_product_transition_keeps_structure_and_item_status() -> None:
 def test_product_transition_preserves_identity_and_legacy() -> None:
     p = product(product_type_key="toalla-y-toallon", adapter_version="2",
                 legacy_key=True, product_key="Toalla [2024]",
-                styles=(style(style_key="algodon", variants=(
+                styles=(style(style_key="algodon", name="Algodón", variants=(
                     variant("v-1", "Azul [T1]", legacy=True,
                             dimensions=dims(color="azul", size="1")),),),))
     stopped = (p.transition_status(ProductStatus.STOPPING)
@@ -858,12 +860,12 @@ def test_variant_archive_restore_reject_unknown_and_noop() -> None:
 def test_archive_style_keeps_child_variant_states() -> None:
     # Style 归档只改变 Style.status；子 Variant 的独立归档状态保留。
     p = product(styles=(
-        style("s-1", "din", variants=(
+        style("s-1", "din", name="Dinosaurio", variants=(
             variant("v-1", "v1", dimensions=dims(color="azul")),
             variant("v-2", "v2", dimensions=dims(color="negro"),
                     status=ItemStatus.ARCHIVED),
         ),),
-        style("s-2", "cir", variants=(
+        style("s-2", "cir", name="Círculo", variants=(
             variant("v-3", "v3", dimensions=dims(color="blanco")),
         ),),
     ))
@@ -875,10 +877,10 @@ def test_archive_style_keeps_child_variant_states() -> None:
     assert s.variants[1].status is ItemStatus.ARCHIVED
     # 归档 style 含 ACTIVE child 在模型层面合法。
     _ = product(styles=(
-        style("s-1", "din", status=ItemStatus.ARCHIVED, variants=(
+        style("s-1", "din", name="Dinosaurio", status=ItemStatus.ARCHIVED, variants=(
             variant("v-1", "v1", dimensions=dims(color="azul")),
         ),),
-        style("s-2", "cir", variants=(
+        style("s-2", "cir", name="Círculo", variants=(
             variant("v-2", "v2", dimensions=dims(color="negro")),
         ),),
     ))
@@ -887,12 +889,12 @@ def test_archive_style_keeps_child_variant_states() -> None:
 def test_archive_restore_style_preserves_individual_variant_archival() -> None:
     # ACTIVE + ARCHIVED 混合子项归档/恢复不丢状态（不复活用户已归档 Variant）。
     p = product(styles=(
-        style("s-1", "din", variants=(
+        style("s-1", "din", name="Dinosaurio", variants=(
             variant("v-1", "v1", dimensions=dims(color="azul")),
             variant("v-2", "v2", dimensions=dims(color="negro"),
                     status=ItemStatus.ARCHIVED),
         ),),
-        style("s-2", "cir", variants=(
+        style("s-2", "cir", name="Círculo", variants=(
             variant("v-3", "v3", dimensions=dims(color="blanco")),
         ),),
     ))
@@ -915,10 +917,10 @@ def test_archive_last_active_style_is_forbidden() -> None:
 
 def test_archive_style_keeps_legacy_variant_keys() -> None:
     p = product(legacy_key=True, product_key="Toalla [2024]", styles=(
-        style("s-1", "algodon", variants=(
+        style("s-1", "algodon", name="Algodón", variants=(
             variant("v-1", "Azul [T1]", legacy=True,
                     dimensions=dims(color="azul", size="1")),),),
-        style("s-2", "cir", variants=(
+        style("s-2", "cir", name="Círculo", variants=(
             variant("v-2", "v2", dimensions=dims(color="negro")),),),
     ))
     moved = p.archive_style("algodon")
@@ -934,11 +936,11 @@ def test_archive_style_keeps_legacy_variant_keys() -> None:
 def test_restore_style_requires_at_least_one_active_child() -> None:
     # 全部子 Variant 均已单独归档的 style 不能整体恢复。
     p = product(styles=(
-        style("s-1", "din", status=ItemStatus.ARCHIVED, variants=(
+        style("s-1", "din", name="Dinosaurio", status=ItemStatus.ARCHIVED, variants=(
             variant("v-1", "v1", status=ItemStatus.ARCHIVED,
                     dimensions=dims(color="azul")),
         ),),
-        style("s-2", "cir", variants=(
+        style("s-2", "cir", name="Círculo", variants=(
             variant("v-2", "v2", dimensions=dims(color="negro")),
         ),),
     ))
@@ -951,11 +953,11 @@ def test_restore_style_checks_duplicates_only_among_active_children() -> None:
     # 归档 style 可含两个 ACTIVE 子项（父级遮蔽），恢复时对将恢复有效活动的
     # 子项做重复身份检查并整体拒绝。
     p = product(styles=(
-        style("s-1", "din", status=ItemStatus.ARCHIVED, variants=(
+        style("s-1", "din", name="Dinosaurio", status=ItemStatus.ARCHIVED, variants=(
             variant("v-1", "v1", dimensions=dims(color="azul")),
             variant("v-2", "v2", dimensions=dims(color="azul")),
         ),),
-        style("s-2", "cir", variants=(
+        style("s-2", "cir", name="Círculo", variants=(
             variant("v-3", "v3", dimensions=dims(color="negro")),
         ),),
     ))
@@ -965,12 +967,12 @@ def test_restore_style_checks_duplicates_only_among_active_children() -> None:
 
     # ARCHIVED 子项不参与重复检查，也不被复活。
     ok = product(styles=(
-        style("s-1", "din", status=ItemStatus.ARCHIVED, variants=(
+        style("s-1", "din", name="Dinosaurio", status=ItemStatus.ARCHIVED, variants=(
             variant("v-1", "v1", dimensions=dims(color="azul")),
             variant("v-2", "v2", status=ItemStatus.ARCHIVED,
                     dimensions=dims(color="azul")),
         ),),
-        style("s-2", "cir", variants=(
+        style("s-2", "cir", name="Círculo", variants=(
             variant("v-3", "v3", dimensions=dims(color="negro")),
         ),),
     ))
@@ -982,11 +984,11 @@ def test_restore_style_checks_duplicates_only_among_active_children() -> None:
 
 def test_restore_variant_requires_active_style() -> None:
     p = product(styles=(
-        style("s-1", "din", status=ItemStatus.ARCHIVED, variants=(
+        style("s-1", "din", name="Dinosaurio", status=ItemStatus.ARCHIVED, variants=(
             variant("v-1", "v1", status=ItemStatus.ARCHIVED,
                     dimensions=dims(color="azul")),
         ),),
-        style("s-2", "cir", variants=(
+        style("s-2", "cir", name="Círculo", variants=(
             variant("v-2", "v2", dimensions=dims(color="negro")),
         ),),
     ))
@@ -1153,3 +1155,173 @@ def test_model_constructors_reject_type_drift() -> None:
         variant(dimensions="azul")  # type: ignore[arg-type]
     with pytest.raises(InvalidArgumentError):
         SkuRef(internal_sku="CAL-0001-STD", basis="x")  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------
+# S2-01A2：Style 可编辑 es-CL 正式名称（显式必填，与稳定 key 分离）
+# --------------------------------------------------------------------------
+
+
+def test_style_name_is_required_explicitly() -> None:
+    # name 为必填显式参数：缺省即签名错误；模型层不得按 style_key/DEFAULT/
+    # “Base”隐式回退（Style 构造不存在默认名称）。
+    with pytest.raises(TypeError):
+        Style(style_id="s-1", style_key=DEFAULT_KEY,
+              variants=(variant(variant_key=DEFAULT_KEY),))
+    with pytest.raises(TypeError):
+        Style(style_id="s-1", style_key="din",
+              variants=(variant("v-1", "v1"),))
+    # 夹具默认“Base”是调用方显式传入的业务值，不是模型回退。
+    s = style()
+    assert s.style_key == DEFAULT_KEY and s.name == FormalText("Base")
+
+
+def test_style_name_is_coerced_to_formal_text_and_normalized() -> None:
+    s = style(style_key="din", name="  Dinosaurio  ")
+    assert isinstance(s.name, FormalText)
+    assert s.name.locale is Locale.ES_CL
+    assert s.name.value == "Dinosaurio"  # str → es-CL FormalText；trim/NFC
+    same = style(style_key="din", name=FormalText("Dinosaurio"))
+    assert same.name == s.name
+
+
+def test_style_name_rejects_invalid_content_and_types() -> None:
+    # None/错误类型/容器一律拒绝（无隐式转换）。
+    for bad in (None, 123, ["Dinosaurio"], {"locale": "es-CL",
+                                              "value": "Dino"}):
+        with pytest.raises(InvalidArgumentError):
+            style(style_key="din", name=bad)  # type: ignore[arg-type]
+    # 空值/纯空白/中文/控制字符拒绝。
+    for bad in ("", "   ", "恐龙", "Din\x00saurio"):
+        with pytest.raises(InvalidArgumentError):
+            style(style_key="din", name=bad)
+    # 错误 locale：受控成员但非 es-CL（zh-CN）或非受控类型。
+    with pytest.raises(InvalidArgumentError):
+        style(style_key="din", name=FormalText("Dino", locale=Locale.ZH))
+    with pytest.raises(InvalidArgumentError):
+        style(style_key="din", name=FormalText("Dino",
+                                                locale="es-CL"))  # type: ignore[arg-type]
+
+
+def test_style_name_is_immutable_and_distinct_from_key() -> None:
+    s = style(style_key="din", name="Dinosaurio")
+    assert s.style_key == "din"
+    assert s.name == FormalText("Dinosaurio")
+    assert s.name.value != s.style_key  # 业务名称与稳定 key 分离
+    with pytest.raises(FrozenInstanceError):
+        s.name = FormalText("Dinosaurio Rex")  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        s.style_key = "rex"  # type: ignore[misc]
+
+
+def test_rename_style_returns_new_product_and_keeps_original() -> None:
+    p = product(styles=(
+        style("s-1", DEFAULT_KEY, variants=(
+            variant("v-1", DEFAULT_KEY,
+                    sku_ref=sku("CAL-0001-STD", style_key=DEFAULT_KEY)),),),
+        style("s-2", "din", name="Dinosaurio", variants=(
+            variant("v-2", "v-din-base",
+                    sku_ref=sku("CAL-0001-DIN-STD", style_key="din")),),),
+    ))
+    renamed = p.rename_style("din", "Dinosaurio Rex")
+    assert renamed is not p  # 纯函数：返回新不可变对象
+    assert p.styles[1].name == FormalText("Dinosaurio")  # 原对象不变
+    assert renamed.styles[1].name == FormalText("Dinosaurio Rex")
+
+
+def test_rename_style_preserves_key_children_fields_status_and_sku_basis() -> None:
+    p = product(
+        product_type_key="leggings", adapter_version="2",
+        status=ProductStatus.STOPPING,
+        fields={"marca": fv(FieldState.VALUE, FormalText("Nike"))},
+        styles=(
+            style("s-1", DEFAULT_KEY, name="Base",
+                  fields={"temporada": fv(FieldState.UNSET)},
+                  variants=(variant("v-1", DEFAULT_KEY),),),
+            style("s-2", "din", name="Dinosaurio",
+                  fields={"descripcion": fv(FieldState.VALUE,
+                                             FormalText("Dinosaurio"))},
+                  variants=(variant(
+                      "v-2", "v-din-azo", dimensions=dims(color="azul"),
+                      sku_ref=sku("CAL-0001-AZO-UNI", style_key="din",
+                                  color="azul")),),),
+        ),
+    )
+    old_style = p.styles[1]
+    old_variant = old_style.variants[0]
+    renamed = p.rename_style("din", "Dinosaurio de fuego")
+    s = renamed.styles[1]
+    v = s.variants[0]
+    # 稳定身份与层级：改名不改 style_id/style_key/状态/字段/子对象。
+    assert s.style_id == old_style.style_id
+    assert s.style_key == old_style.style_key == "din"
+    assert s.status is old_style.status
+    assert s.fields == old_style.fields
+    assert s.variants == old_style.variants
+    assert renamed.product_id == p.product_id
+    assert renamed.product_key == p.product_key
+    assert renamed.status is p.status
+    assert renamed.name == p.name
+    assert renamed.styles[0] == p.styles[0]  # 其它 Style 不受影响
+    # SKU 引用与 sku_basis（含 style_key 快照）逐字不变。
+    assert v.sku is not None
+    assert v.sku == old_variant.sku
+    assert v.sku.basis == SkuBasis(style_key="din", color="azul")
+    assert v.dimensions == old_variant.dimensions
+    assert v.variant_key == old_variant.variant_key
+
+
+def test_rename_style_rejects_unknown_key_and_invalid_name() -> None:
+    p = single_default_product()
+    with pytest.raises(InvalidArgumentError) as exc:
+        p.rename_style("ghost", "Fantasma")
+    assert exc.value.details["reason"] == "unknown_style"
+    for bad in ("   ", "新款式", None, 123):
+        with pytest.raises(InvalidArgumentError):
+            p.rename_style(DEFAULT_KEY, bad)  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        p.rename_style(None, "X")  # type: ignore[arg-type]
+
+
+def test_rename_style_works_on_archived_style_keeping_archived_state() -> None:
+    p = product(styles=(
+        style("s-1", DEFAULT_KEY, variants=(variant("v-1", DEFAULT_KEY),),),
+        style("s-2", "din", name="Dinosaurio",
+              status=ItemStatus.ARCHIVED, variants=(
+                  variant("v-2", "v-din-base",
+                          status=ItemStatus.ARCHIVED),),),
+    ))
+    renamed = p.rename_style("din", "Dinosaurio")
+    s = renamed.styles[1]
+    assert s.name == FormalText("Dinosaurio")
+    assert s.status is ItemStatus.ARCHIVED
+    assert s.variants[0].status is ItemStatus.ARCHIVED
+
+
+def test_style_name_survives_archive_restore_and_product_rebuild() -> None:
+    p = product(styles=(
+        style("s-1", DEFAULT_KEY, variants=(
+            variant("v-1", DEFAULT_KEY),),),
+        style("s-2", "din", name="Dinosaurio", variants=(
+            variant("v-2", "v-din-azo", dimensions=dims(color="azul")),
+            variant("v-3", "v-din-negro", dimensions=dims(color="negro")),
+        ),),
+    ))
+    assert p.styles[1].name.value == "Dinosaurio"  # 非 key 文本（防回退断言）
+    # Variant 归档/恢复不改 Style.name。
+    step1 = p.archive_variant("v-din-negro")
+    assert step1.styles[1].name == FormalText("Dinosaurio")
+    step2 = step1.restore_variant("v-din-negro")
+    assert step2.styles[1].name == FormalText("Dinosaurio")
+    # Style 归档/恢复不改 Style.name。
+    archived = step2.archive_style("din")
+    assert archived.styles[1].name == FormalText("Dinosaurio")
+    restored = archived.restore_style("din")
+    assert restored.styles[1].name == FormalText("Dinosaurio")
+    # Product 生命周期 rebuild 逐字保留全部 Style 名称（含基款“Base”）。
+    moved = (restored.transition_status(ProductStatus.STOPPING)
+             .transition_status(ProductStatus.STOPPED)
+             .transition_status(ProductStatus.ARCHIVED)
+             .transition_status(ProductStatus.STOPPED))
+    assert [s.name.value for s in moved.styles] == ["Base", "Dinosaurio"]
+    assert [s.style_key for s in moved.styles] == [DEFAULT_KEY, "din"]

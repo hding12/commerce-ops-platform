@@ -122,6 +122,7 @@ def rich_product() -> Product:
             Style(
                 style_id="s-1001",
                 style_key="din",
+                name="Dinosaurio",
                 fields={"descripcion": fv(FieldState.VALUE,
                                           FormalText("Dinosaurio"))},
                 variants=(rich_variant_azul(), rich_variant_negro_archived()),
@@ -129,6 +130,7 @@ def rich_product() -> Product:
             Style(
                 style_id="s-1002",
                 style_key="cir",
+                name="Círculo",
                 fields={"estado": fv(FieldState.UNSET)},
                 variants=(Variant(
                     variant_id="v-1003",
@@ -149,7 +151,8 @@ def single_default() -> Product:
         product_type_key="shawl",
         adapter_version="1",
         name="Bufanda de algodón",
-        styles=(Style(style_id="s-2", style_key=DEFAULT_KEY, variants=(
+        styles=(Style(style_id="s-2", style_key=DEFAULT_KEY, name="Base",
+                      variants=(
             Variant(variant_id="v-2", variant_key=DEFAULT_KEY),
         ),),),
     )
@@ -166,7 +169,8 @@ def legacy_product() -> Product:
         name="Toalla de playa",
         fields={"detalle": fv(FieldState.VALUE, FormalText("Estampado clásico"))},
         supplementary_facts=(fact("uso", "Uso", "Playa"),),
-        styles=(Style(style_id="s-2001", style_key="playa", variants=(
+        styles=(Style(style_id="s-2001", style_key="playa",
+                      name="Diseño playa", variants=(
             Variant(variant_id="v-2001", variant_key="Azul [Talla única]",
                     legacy_key=True,
                     dimensions=VariantDims(color="azul"),
@@ -272,6 +276,76 @@ def test_json_output_is_deterministic_compact() -> None:
     assert product_to_json(product_from_dict(product_to_dict(p))) == s
 
 
+def test_style_name_is_canonical_and_byte_stable() -> None:
+    p = multi_style_no_dims_product()
+    assert p.styles[0].name == FormalText("Base")
+    assert p.styles[1].name == FormalText("Dinosaurio")
+    d = product_to_dict(p)
+    # Style 节点固定 name 字段且位置在稳定身份之后。
+    assert list(d["styles"][0]) == ["style_id", "style_key", "name",
+                                     "status", "fields", "variants"]
+    assert d["styles"][0]["name"] == {"locale": "es-CL", "value": "Base"}
+    assert d["styles"][1]["name"] == {"locale": "es-CL",
+                                        "value": "Dinosaurio"}
+    restored = product_from_json(product_to_json(p))
+    assert restored == p
+    assert product_to_json(restored) == product_to_json(p)
+    # serialize-deserialize-serialize 逐字稳定。
+    assert product_to_json(product_from_json(product_to_json(p))) == \
+        product_to_json(p)
+
+
+def test_style_name_strict_parse_requires_field_and_rejects_bad_content() -> None:
+    # 缺失 name：missing_field（严格反序列化不按 style_key/任何默认回退）。
+    d = product_to_dict(rich_product())
+    d["styles"][1].pop("name")
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("styles[1].name", "missing_field") in issue_list(exc.value)
+
+    # 裸字符串（非 {locale, value} 对象）→ invalid_type。
+    d = product_to_dict(rich_product())
+    d["styles"][0]["name"] = "Dinosaurio"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("styles[0].name", "invalid_type") in issue_list(exc.value)
+
+    # 非受控 locale → invalid_enum；受控但非 es-CL（zh-CN）→ invalid_value。
+    d = product_to_dict(rich_product())
+    d["styles"][0]["name"]["locale"] = "fr-FR"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("styles[0].name.locale", "invalid_enum") in issue_list(exc.value)
+
+    d = product_to_dict(rich_product())
+    d["styles"][0]["name"]["locale"] = "zh-CN"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("styles[0].name", "invalid_value") in issue_list(exc.value)
+
+    # 中文正文 / 空正文 → invalid_value（公开错误不泄露输入正文）。
+    d = product_to_dict(rich_product())
+    d["styles"][0]["name"]["value"] = "中文款式名"
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("styles[0].name", "invalid_value") in issue_list(exc.value)
+
+    d = product_to_dict(rich_product())
+    d["styles"][0]["name"]["value"] = "   "
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert ("styles[0].name", "invalid_value") in issue_list(exc.value)
+
+
+def test_renamed_style_name_survives_full_roundtrip() -> None:
+    p = multi_style_no_dims_product().rename_style("din", "Dinosaurio Rex")
+    s = product_to_json(p)
+    assert '"value":"Dinosaurio Rex"' in s
+    restored = product_from_json(s)
+    assert restored == p
+    assert product_to_json(restored) == s
+
+
 def test_json_roundtrip_for_default_archived_and_legacy_products() -> None:
     archived = (rich_product()
                 .transition_status(ProductStatus.STOPPED)
@@ -354,6 +428,7 @@ _MISSING_CASES = [
     ("adapter_version", lambda d: d.pop("adapter_version")),
     ("legacy_key", lambda d: d.pop("legacy_key")),
     ("name", lambda d: d.pop("name")),
+    ("style name", lambda d: d["styles"][0].pop("name")),
     ("fields", lambda d: d["styles"][0].pop("fields")),
     ("variant sku", lambda d: d["styles"][0]["variants"][0].pop("sku")),
     ("dims", lambda d: d["styles"][0]["variants"][0].pop("dimensions")),
@@ -620,6 +695,7 @@ def structured_value_product() -> Product:
             Style(
                 style_id="s-4001",
                 style_key=DEFAULT_KEY,
+                name="Base",
                 fields={"elastico_heredado": fv(FieldState.INHERIT)},
                 variants=(
                     Variant(
@@ -960,13 +1036,15 @@ def multi_style_no_dims_product() -> Product:
         adapter_version="2",
         name="Alfombra dinosaurio",
         styles=(
-            Style(style_id="s-3001", style_key=DEFAULT_KEY, variants=(
+            Style(style_id="s-3001", style_key=DEFAULT_KEY, name="Base",
+                  variants=(
                 Variant(variant_id="v-3001", variant_key=DEFAULT_KEY,
                         sku=SkuRef(internal_sku="ALF-0001-STD",
                                    basis=SkuBasis(style_key=DEFAULT_KEY,
                                                   color=None, size=None))),
             ),),
-            Style(style_id="s-3002", style_key="din", variants=(
+            Style(style_id="s-3002", style_key="din", name="Dinosaurio",
+                  variants=(
                 Variant(variant_id="v-3002", variant_key="v-din-base",
                         sku=SkuRef(internal_sku="ALF-0001-DIN-STD",
                                    basis=SkuBasis(style_key="din",
@@ -1002,7 +1080,8 @@ def test_long_multiline_es_cl_text_survives_roundtrip() -> None:
         adapter_version="1",
         name="Leggings deportivos",
         fields={"descripcion": fv(FieldState.VALUE, FormalText(paragraph))},
-        styles=(Style(style_id="s-3002", style_key=DEFAULT_KEY, variants=(
+        styles=(Style(style_id="s-3002", style_key=DEFAULT_KEY, name="Base",
+                      variants=(
             Variant(variant_id="v-3002", variant_key=DEFAULT_KEY),
         ),),),
     )
