@@ -1,0 +1,52 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-01c3-import-isolation-test",
+  "project_dir": "product-core",
+  "objective": "修复 S2-01 全量回归中 Legacy Adapter 导入隔离测试的执行顺序依赖：在全新 Python 子进程验证 import core.v2 不加载旧模块。",
+  "mode": "write",
+  "thinking": "medium",
+  "allowed_write_paths": [
+    "product-core/tool-src/tests/test_v2_legacy_adapter.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "commerce-ops",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core/app-src",
+    "product-core/tool-src/src",
+    "product-core/tool-src/pyproject.toml"
+  ],
+  "verification_commands": [
+    [
+      "../.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "tests/test_v2_legacy_adapter.py"
+    ],
+    [
+      "../.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "tests/test_normalize.py",
+      "tests/test_v2_legacy_adapter.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "测试不得依赖当前 pytest 进程的 sys.modules 初始状态或测试执行顺序",
+    "使用 sys.executable 启动全新 Python 子进程，仅执行 import core.v2 后检查 core.normalize、core.title_engine、core.detail_plan、core.catalog_model、core.catalog_structure、core.runtime 未加载",
+    "子进程使用固定程序文本和 JSON 或固定退出码回传结果；失败信息不得读取或回显环境变量、路径内容、secrets 或业务数据",
+    "不得修改源码、产品数据、依赖、架构合同或其他测试；不得通过预先删除当前进程 sys.modules 项掩盖污染",
+    "覆盖单文件运行和先运行会导入旧模块的代表性测试再运行本文件两种顺序，均须通过；不重复运行 app/security 或无关全量套件",
+    "只修改 allowlist；报告退出码、越界检查、已知风险与敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}
