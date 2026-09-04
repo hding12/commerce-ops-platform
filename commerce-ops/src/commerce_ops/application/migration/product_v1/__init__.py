@@ -9,6 +9,10 @@
 - ``conversion.py``（S2-04B）：旧 product_v1 快照 → V2 Product / 媒体证据与绑定计划 /
   后续批量 SkuAllocationRequest 的确定性 basis 计划的纯转换（消费 S2-04A 快照 +
   调用方显式提供的全部旧数据解释；零 IO、不分配 internal_sku、不写 Revision）。
+- ``run_evidence.py``（S2-04C3A）：不可变 run/item intent（``MigrationRunIntent`` /
+  ``MigrationProductEvidence``）与受控状态转换 Repository Port
+  （``MigrationEvidenceRepository``）的纯合同（零 IO；只保存指纹/身份/受控状态，
+  不回显正文与 SKU basis）。
 
 边界：S2-04A 层不导入旧 ``runtime.product_store`` / infrastructure / adapters；
 S2-04B 转换层只依赖 ``core.v2`` / ``core.product_types`` / S2-02A SKU 纯合同，
@@ -56,6 +60,12 @@ from .conversion import (
     derive_style_id,
     derive_variant_id,
 )
+from .run_evidence import (
+    MigrationEvidenceRepository,
+    MigrationProductEvidence,
+    MigrationRunIntent,
+    MigrationRunStatus,
+)
 from .source_inventory import run_inventory
 
 __all__ = [
@@ -95,4 +105,9 @@ __all__ = [
     "derive_product_id",
     "derive_style_id",
     "derive_variant_id",
+    # S2-04C3A 运行证据（冻结：不可变 run/item intent + 受控转换 Port）
+    "MigrationRunStatus",
+    "MigrationRunIntent",
+    "MigrationProductEvidence",
+    "MigrationEvidenceRepository",
 ]

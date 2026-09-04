@@ -30,6 +30,15 @@ Variant SKU 注册表 ``sku_assignments``，为后续原子 Repository/UoW 提�
 ``product_apply_intents``（mutation_id 一对一引用 immutable ``mutation_intents``，
 含拒绝 UPDATE/DELETE 的 trigger），持久化一次 Product Apply 的 canonical SKU
 请求（sku_request_json），供 Product Apply 原子 finalize 与启动恢复补齐 SKU。
+版本 6（``create-product-v1-migration-evidence``，S2-04C3A）在末尾连续追加
+``migration_run_intents`` 与 ``migration_product_evidence`` 两张表：前者保存离线
+商品迁移一次 run 的不可变指纹（run_id / source_inventory_sha256 /
+source_facts_sha256 / conversion_plan_sha256 / product_count），后者逐商品保存
+（run_id, product_key, source/conversion 指纹, mutation_id, revision_id）与受控
+状态/结果字段；身份/指纹列不可 UPDATE、任意行拒绝 DELETE、只允许 pending →
+completed / needs_review（run 仅在全部逐商品 completed 后才可 completed），
+由数据库 CHECK/UNIQUE/FK/trigger 共同防止孤儿、重复 mutation/revision 与非法
+状态/结果形状。
 
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
@@ -466,6 +475,267 @@ END
 """
 
 
+# ---------------------------------------------------------------- 版本 6 DDL（S2-04C3A）
+
+# 迁移运行证据：run 头部（immutable intent）。identity/指纹列数据库层最小约束：
+# 非空、拒绝控制字符与空格（含 char(32)，见 ``NOT GLOB`` 范围）；时间统一为定宽
+# UTC 文本（文本比较即时间比较，配合时间线 CHECK）。状态只允许三值，终态形状由
+# CHECK 与状态转换 trigger 共同约束。
+_MIGRATION_RUN_INTENTS_DDL = """
+CREATE TABLE migration_run_intents (
+    run_id                  TEXT PRIMARY KEY NOT NULL
+                            CHECK (run_id <> ''
+                                   AND run_id NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*'),
+    source_inventory_sha256 TEXT NOT NULL
+                            CHECK (length(source_inventory_sha256) = 64
+                                   AND source_inventory_sha256
+                                       NOT GLOB '*[^0-9a-f]*'),
+    source_facts_sha256     TEXT NOT NULL
+                            CHECK (length(source_facts_sha256) = 64
+                                   AND source_facts_sha256
+                                       NOT GLOB '*[^0-9a-f]*'),
+    conversion_plan_sha256  TEXT NOT NULL
+                            CHECK (length(conversion_plan_sha256) = 64
+                                   AND conversion_plan_sha256
+                                       NOT GLOB '*[^0-9a-f]*'),
+    product_count           INTEGER NOT NULL
+                            CHECK (typeof(product_count) = 'integer')
+                            CHECK (product_count >= 1),
+    status                  TEXT NOT NULL
+                            CHECK (status IN ('pending', 'completed', 'needs_review')),
+    created_at              TEXT NOT NULL,
+    updated_at              TEXT NOT NULL,
+    completed_at            TEXT
+                            CHECK (completed_at IS NULL OR completed_at <> ''),
+    needs_review_reason     TEXT
+                            CHECK (needs_review_reason IS NULL OR needs_review_reason <> ''),
+    -- 时间线与跨字段形状（completed/needs_review 与对应字段成对出现）。
+    CHECK (completed_at IS NULL OR status = 'completed'),
+    CHECK (status <> 'completed' OR completed_at IS NOT NULL),
+    CHECK (completed_at IS NULL OR completed_at >= created_at),
+    CHECK (needs_review_reason IS NULL OR status = 'needs_review'),
+    CHECK (status <> 'needs_review' OR needs_review_reason IS NOT NULL),
+    CHECK (updated_at >= created_at)
+)
+"""
+
+# 逐商品证据（immutable intent 身份 + 受控状态/结果）。product_key 必须覆盖
+# product_count 个商品且 (run_id, product_key) 主键唯一；mutation_id / revision_id
+# 全局唯一（防止跨 run 重复 mutation/revision 证据）。完成结果列（product_number /
+# product_sha256 / media_manifest_sha256 / sku_allocation_sha256）与 completed_at
+# 只在 completed 行成对出现；needs_review 行必须携带 reason 且不得伪造完成字段。
+_MIGRATION_PRODUCT_EVIDENCE_DDL = """
+CREATE TABLE migration_product_evidence (
+    run_id                  TEXT NOT NULL
+                            REFERENCES migration_run_intents (run_id)
+                            CHECK (run_id <> ''
+                                   AND run_id NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*'),
+    product_key             TEXT NOT NULL
+                            CHECK (product_key <> ''
+                                   AND product_key NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*'),
+    source_sha256           TEXT NOT NULL
+                            CHECK (length(source_sha256) = 64
+                                   AND source_sha256 NOT GLOB '*[^0-9a-f]*'),
+    conversion_sha256       TEXT NOT NULL
+                            CHECK (length(conversion_sha256) = 64
+                                   AND conversion_sha256 NOT GLOB '*[^0-9a-f]*'),
+    mutation_id             TEXT NOT NULL
+                            CHECK (mutation_id <> ''
+                                   AND mutation_id NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*'),
+    revision_id             TEXT NOT NULL
+                            CHECK (revision_id <> ''
+                                   AND revision_id NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*'),
+    status                  TEXT NOT NULL
+                            CHECK (status IN ('pending', 'completed', 'needs_review')),
+    created_at              TEXT NOT NULL,
+    updated_at              TEXT NOT NULL,
+    completed_at            TEXT
+                            CHECK (completed_at IS NULL OR completed_at <> ''),
+    needs_review_reason     TEXT
+                            CHECK (needs_review_reason IS NULL OR needs_review_reason <> ''),
+    product_number          INTEGER
+                            CHECK (product_number IS NULL
+                                   OR (typeof(product_number) = 'integer'
+                                       AND product_number >= 1)),
+    product_sha256          TEXT
+                            CHECK (product_sha256 IS NULL
+                                   OR (length(product_sha256) = 64
+                                       AND product_sha256 NOT GLOB '*[^0-9a-f]*')),
+    media_manifest_sha256   TEXT
+                            CHECK (media_manifest_sha256 IS NULL
+                                   OR (length(media_manifest_sha256) = 64
+                                       AND media_manifest_sha256 NOT GLOB '*[^0-9a-f]*')),
+    sku_allocation_sha256   TEXT
+                            CHECK (sku_allocation_sha256 IS NULL
+                                   OR (length(sku_allocation_sha256) = 64
+                                       AND sku_allocation_sha256 NOT GLOB '*[^0-9a-f]*')),
+    PRIMARY KEY (run_id, product_key),
+    -- 完成结果形状：completed 必须完整，非 completed 必须全部为空。
+    CHECK (status <> 'completed' OR (completed_at IS NOT NULL
+           AND product_number IS NOT NULL AND product_sha256 IS NOT NULL
+           AND media_manifest_sha256 IS NOT NULL
+           AND sku_allocation_sha256 IS NOT NULL)),
+    CHECK (status = 'completed' OR (completed_at IS NULL
+           AND product_number IS NULL AND product_sha256 IS NULL
+           AND media_manifest_sha256 IS NULL AND sku_allocation_sha256 IS NULL)),
+    CHECK (completed_at IS NULL OR completed_at >= created_at),
+    CHECK (needs_review_reason IS NULL OR status = 'needs_review'),
+    CHECK (status <> 'needs_review' OR needs_review_reason IS NOT NULL),
+    CHECK (updated_at >= created_at)
+)
+"""
+
+# 身份/指纹列不可 UPDATE：任何把它们改写成不同值的 UPDATE 一律 ABORT。
+_MIGRATION_RUN_INTENTS_NO_REWRITE_DDL = """
+CREATE TRIGGER migration_run_intents_no_rewrite
+BEFORE UPDATE ON migration_run_intents
+FOR EACH ROW
+WHEN NEW.run_id <> OLD.run_id
+  OR NEW.source_inventory_sha256 <> OLD.source_inventory_sha256
+  OR NEW.source_facts_sha256 <> OLD.source_facts_sha256
+  OR NEW.conversion_plan_sha256 <> OLD.conversion_plan_sha256
+  OR NEW.product_count <> OLD.product_count
+  OR NEW.created_at <> OLD.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'migration run identity is immutable');
+END
+"""
+
+# 状态只允许 pending -> completed / needs_review；反向/终态间迁移一律拒绝。
+_MIGRATION_RUN_INTENTS_STATUS_TRANSITION_DDL = """
+CREATE TRIGGER migration_run_intents_status_transition
+BEFORE UPDATE OF status ON migration_run_intents
+FOR EACH ROW
+WHEN OLD.status <> NEW.status
+BEGIN
+    SELECT CASE
+        WHEN OLD.status = 'pending'
+             AND NEW.status IN ('completed', 'needs_review')
+        THEN NULL
+        ELSE RAISE(ABORT, 'illegal migration run status transition')
+    END;
+END
+"""
+
+# run 只有在全部逐商品证据都 completed 后才允许 completed（数据库层不变量）。
+_MIGRATION_RUN_INTENTS_REQUIRE_ALL_PRODUCTS_DDL = """
+CREATE TRIGGER migration_run_intents_require_all_products
+BEFORE UPDATE OF status ON migration_run_intents
+FOR EACH ROW
+WHEN NEW.status = 'completed' AND EXISTS (
+    SELECT 1 FROM migration_product_evidence
+    WHERE run_id = NEW.run_id AND status <> 'completed')
+BEGIN
+    SELECT RAISE(ABORT, 'migration run completed with unfinished products');
+END
+"""
+
+# 终态 run 行整体不可改写（时间/原因/状态都不允许再动）。
+_MIGRATION_RUN_INTENTS_TERMINAL_IMMUTABLE_DDL = """
+CREATE TRIGGER migration_run_intents_terminal_immutable
+BEFORE UPDATE ON migration_run_intents
+FOR EACH ROW
+WHEN OLD.status <> 'pending'
+ AND (NEW.status <> OLD.status
+      OR NEW.updated_at <> OLD.updated_at
+      OR NEW.completed_at <> OLD.completed_at
+      OR NEW.needs_review_reason <> OLD.needs_review_reason)
+BEGIN
+    SELECT RAISE(ABORT, 'terminal migration runs are immutable');
+END
+"""
+
+_MIGRATION_RUN_INTENTS_NO_DELETE_DDL = """
+CREATE TRIGGER migration_run_intents_no_delete
+BEFORE DELETE ON migration_run_intents
+BEGIN
+    SELECT RAISE(ABORT, 'migration_run_intents are immutable');
+END
+"""
+
+# 逐商品证据：身份/指纹/时间列不可 UPDATE。
+_MIGRATION_PRODUCT_EVIDENCE_NO_REWRITE_DDL = """
+CREATE TRIGGER migration_product_evidence_no_rewrite
+BEFORE UPDATE ON migration_product_evidence
+FOR EACH ROW
+WHEN NEW.run_id <> OLD.run_id
+  OR NEW.product_key <> OLD.product_key
+  OR NEW.source_sha256 <> OLD.source_sha256
+  OR NEW.conversion_sha256 <> OLD.conversion_sha256
+  OR NEW.mutation_id <> OLD.mutation_id
+  OR NEW.revision_id <> OLD.revision_id
+  OR NEW.created_at <> OLD.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'migration product evidence identity is immutable');
+END
+"""
+
+# 逐商品状态只允许 pending -> completed / needs_review。
+_MIGRATION_PRODUCT_EVIDENCE_STATUS_TRANSITION_DDL = """
+CREATE TRIGGER migration_product_evidence_status_transition
+BEFORE UPDATE OF status ON migration_product_evidence
+FOR EACH ROW
+WHEN OLD.status <> NEW.status
+BEGIN
+    SELECT CASE
+        WHEN OLD.status = 'pending'
+             AND NEW.status IN ('completed', 'needs_review')
+        THEN NULL
+        ELSE RAISE(ABORT, 'illegal migration product evidence status transition')
+    END;
+END
+"""
+
+# 终态逐商品行整体不可改写（含完成结果列与时间）。
+_MIGRATION_PRODUCT_EVIDENCE_TERMINAL_IMMUTABLE_DDL = """
+CREATE TRIGGER migration_product_evidence_terminal_immutable
+BEFORE UPDATE ON migration_product_evidence
+FOR EACH ROW
+WHEN OLD.status <> 'pending'
+ AND (NEW.status <> OLD.status
+      OR NEW.updated_at <> OLD.updated_at
+      OR NEW.completed_at <> OLD.completed_at
+      OR NEW.needs_review_reason <> OLD.needs_review_reason
+      OR NEW.product_number <> OLD.product_number
+      OR NEW.product_sha256 <> OLD.product_sha256
+      OR NEW.media_manifest_sha256 <> OLD.media_manifest_sha256
+      OR NEW.sku_allocation_sha256 <> OLD.sku_allocation_sha256)
+BEGIN
+    SELECT RAISE(ABORT, 'terminal migration product evidence is immutable');
+END
+"""
+
+_MIGRATION_PRODUCT_EVIDENCE_NO_DELETE_DDL = """
+CREATE TRIGGER migration_product_evidence_no_delete
+BEFORE DELETE ON migration_product_evidence
+BEGIN
+    SELECT RAISE(ABORT, 'migration_product_evidence are immutable');
+END
+"""
+
+# mutation_id / revision_id 全局唯一：同一次迁移证据中一个 mutation/revision 只允许
+# 一条逐商品证据（防止重复分配/重复证据；app 层幂等判定依赖该约束）。
+_UQ_MIGRATION_EVIDENCE_MUTATION_ID_DDL = """
+CREATE UNIQUE INDEX uq_migration_product_evidence_mutation_id
+    ON migration_product_evidence (mutation_id)
+"""
+
+_UQ_MIGRATION_EVIDENCE_REVISION_ID_DDL = """
+CREATE UNIQUE INDEX uq_migration_product_evidence_revision_id
+    ON migration_product_evidence (revision_id)
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -545,6 +815,25 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _PRODUCT_APPLY_INTENTS_DDL,
             _PRODUCT_APPLY_INTENTS_NO_UPDATE_DDL,
             _PRODUCT_APPLY_INTENTS_NO_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=6,
+        name="create-product-v1-migration-evidence",
+        statements=(
+            _MIGRATION_RUN_INTENTS_DDL,
+            _MIGRATION_PRODUCT_EVIDENCE_DDL,
+            _MIGRATION_RUN_INTENTS_NO_REWRITE_DDL,
+            _MIGRATION_RUN_INTENTS_STATUS_TRANSITION_DDL,
+            _MIGRATION_RUN_INTENTS_REQUIRE_ALL_PRODUCTS_DDL,
+            _MIGRATION_RUN_INTENTS_TERMINAL_IMMUTABLE_DDL,
+            _MIGRATION_RUN_INTENTS_NO_DELETE_DDL,
+            _MIGRATION_PRODUCT_EVIDENCE_NO_REWRITE_DDL,
+            _MIGRATION_PRODUCT_EVIDENCE_STATUS_TRANSITION_DDL,
+            _MIGRATION_PRODUCT_EVIDENCE_TERMINAL_IMMUTABLE_DDL,
+            _MIGRATION_PRODUCT_EVIDENCE_NO_DELETE_DDL,
+            _UQ_MIGRATION_EVIDENCE_MUTATION_ID_DDL,
+            _UQ_MIGRATION_EVIDENCE_REVISION_ID_DDL,
         ),
     ),
 )

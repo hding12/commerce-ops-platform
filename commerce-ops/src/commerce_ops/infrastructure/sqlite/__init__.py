@@ -29,6 +29,12 @@
   ``resume_success`` 识别 Product Apply intent（同一恢复事务补齐 SKU/metadata/audit/
   completed）；另提供只读 ``SQLiteProductApplyIntentRepository``（按 mutation_id
   canonical 解码回 ``SkuAllocationRequest``）。
+- ``SQLiteMigrationEvidenceRepository``（S2-04C3A，migration 6
+  ``create-product-v1-migration-evidence``）：``application.migration.product_v1``
+  ``MigrationEvidenceRepository`` Port 的实现——``create_run(run, items)`` 单事务
+  建档 + 同 intent 幂等重放、``get_run`` / ``list_items``、逐商品与 run 的受控
+  pending → completed / needs_review 转换（终态同内容重放幂等、异内容/反向稳定
+  冲突），损坏/非 canonical 行 fail-closed。
 
 本模块只使用 Python 标准库 ``sqlite3``；不提前实现 Files（S1-03）、Mutation 执行器
 （S1-04C/D）、恢复服务（S1-04D）或任何尚未冻结的 V2 领域表。
@@ -50,6 +56,7 @@ from .mutation_uow import (
     SQLiteMutationUnitOfWork,
     SQLiteProductApplyIntentRepository,
 )
+from .migration_repository import SQLiteMigrationEvidenceRepository
 from .repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
@@ -62,6 +69,7 @@ __all__ = [
     "SQLiteRevisionMetadataRepository",
     "SQLiteMutationUnitOfWork",
     "SQLiteProductApplyIntentRepository",
+    "SQLiteMigrationEvidenceRepository",
     "SQLiteSkuRegistryRepository",
     "SchemaMigration",
     "IntegrityIssue",
