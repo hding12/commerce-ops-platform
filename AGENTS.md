@@ -86,6 +86,12 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 ### Pi + DeepSeek 代码代理（pi-web 唯一启动链路）
 
 - 使用全局 Pi Coding Agent，provider 为 `deepseek`，普通代码模型为 `deepseek-v4-flash`。
+- Pi-web 当前对 DeepSeek 暴露的推理档位**仅**为 `off`、`low`、`high`、`max`；任务合同和 API 请求不得填写 `medium`、`xhigh` 或其它值。派发前应通过 Session 的 `thinking-levels` API 核对可用值，避免依赖旧版本经验。
+  - `off`：无需推理的机械命令、格式化或固定文本操作。
+  - `low`：合同已经冻结的普通实现、定向测试和明确修复。
+  - `high`：迁移、并发、恢复、路径安全等需要系统推演的复杂实现。
+  - `max`：仅用于高风险、高歧义且 `high` 明显不足的任务。
+- 同一 Session 可按阶段调整档位：方案与风险边界尚未收敛时使用 `high`，进入确定性实现后可降为 `low`；不得为了形式固定使用高档位。
 - 负责明确拆解后的普通代码修改、搜索、测试、格式化、批处理和简单重构。
 - 所有 Pi + DeepSeek 子代理必须通过 pi-web 启动；当前服务与 API 基地址固定为 `http://localhost:8505/`（等价回环地址 `http://127.0.0.1:8505/`）。不得绕过 pi-web 直接启动 Pi 代码 Session。
 - 每个 Session 必须在 Codex 预先创建的独立 Git worktree 或等价隔离副本中工作；不得把正式工作树作为 Session `cwd`。
