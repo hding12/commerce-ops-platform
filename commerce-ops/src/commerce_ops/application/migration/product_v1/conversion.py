@@ -24,6 +24,8 @@ internal_sku，不写 Revision；调用方显式提供全部旧数据解释（Pr
   ``structure_both_missing`` blocked。
 - catalog_model 严格解析：styles→colors→sizes 各层 key 唯一；size 必须带
   ``variant_key``；color 无 size → ``structure_color_without_size`` blocked；
+  ``color_label`` 仅在字段**缺失**时才允许按旧兼容语义回退到合法 color_key，字段
+  存在但非 str/空值 → ``structure_malformed``（不静默修复）；
   ``axes``/catalog_structure ``variant_dimensions`` 只允许 color/size（其它维度
   blocked）；尺寸事实只来自显式维度映射（``legacy_label`` 逐字匹配，无映射
   blocked）；无维度 Variant 不伪造 color/size——只有显式 one_size 事实映射才产生
@@ -49,11 +51,13 @@ internal_sku，不写 Revision；调用方显式提供全部旧数据解释（Pr
   每个 snapshot 媒体相对路径必须被恰好一个 media_assets 条目映射（未注册文件 →
   ``media_snapshot_file_unbound`` blocked；同路径被多个条目映射 →
   ``media_snapshot_file_duplicate`` blocked）；内容相同但相对路径不同的真实文件
-  仍按路径独立核对、各自需被各自资产绑定。任何缺失/额外/重复/歧义/hash 不一致/
-  结构引用未知/重复绑定/单 variant 多 hero → blocked。同一 Variant 的同一内容
-  同时作为 hero 与 detail 是合法复用：媒体角色计划原样保留两个角色，但
-  ``ProductMediaEvidence.images`` 按 (variant_id, sha256) 去重（避免 Validator 误报
-  duplicate evidence）。
+  仍按路径独立核对、各自需被各自资产绑定。**媒体复用是已确认需求**：同一内容
+  （同一 asset_key）可同时被多个 Variant 引用，也可在同一 Variant 内同时作为
+  hero 与 detail 出现——角色计划原样保留两个角色，且只拒绝**同一角色有序列表内
+  的重复 asset_key**（``media_duplicate_binding``）；多个不同 hero 资产 →
+  ``media_hero_multiple``。``ProductMediaEvidence.images`` 按 (variant_id, sha256)
+  去重（避免 Validator 误报 duplicate evidence）。结构引用未知/缺失/额外/歧义/
+  hash 不一致 → blocked。
 - SKU：不生成 internal_sku。每个活动 Variant 生成后续批量 ``SkuAllocationRequest``
   的确定性 basis（Style/Color/Size 事实与代码成对、由显式映射提供；缺映射/坏代码
   blocked）；一个 Product 的所有 Variant 同属一次 Apply 的一个批次。命名 Style 的
@@ -1102,10 +1106,17 @@ def _parse_model_block(block: Mapping[str, Any], *, product_key: str,
             if not isinstance(raw_color, Mapping):
                 _add(issues, "structure_malformed")
                 continue
-            color_label = raw_color.get("color_label")
-            if not isinstance(color_label, str):
+            # color_label 兼容回退：仅当字段**缺失**时才允许按旧兼容语义回退到
+            # 合法 color_key；字段存在但非 str/空值 → structure_malformed（不做
+            # 静默修复，不把坏值悄悄换成 color_key）。
+            if "color_label" not in raw_color:
                 color_label = raw_color.get("color_key")
-                if not isinstance(color_label, str):
+                if not isinstance(color_label, str) or not color_label:
+                    _add(issues, "structure_malformed")
+                    continue
+            else:
+                color_label = raw_color["color_label"]
+                if not isinstance(color_label, str) or not color_label:
                     _add(issues, "structure_malformed")
                     continue
             raw_sizes = raw_color.get("sizes")
@@ -1739,14 +1750,20 @@ def _resolve_media(doc: Mapping[str, Any], canonical: _CanonicalStructure,
             _add(issues, "media_unbound_asset")
     if issues:
         return None
-    # 逐 variant 绑定完整性
+    # 逐 variant 绑定完整性：只拒绝**同一角色有序列表内重复的 asset_key**
+    # （media_duplicate_binding）与**多个不同 hero 资产**（media_hero_multiple）。
+    # 跨 Variant 复用同一资产、同一 Variant 的 hero/detail 角色复用同一资产都是
+    # 已确认需求，不在此整体 blocked（role 计划原样保留，evidence 按
+    # (variant_id, sha256) 去重交给 ProductValidator）。
     for variant_key, meta in variant_meta.items():
-        if len(meta.hero_asset_keys) > 1:
-            _add(issues, "media_hero_multiple")
-        if len(set(meta.hero_asset_keys)) != len(meta.hero_asset_keys) \
-                or len(set(meta.detail_asset_keys)) != len(
-                    meta.detail_asset_keys):
+        hero_duplicate = len(set(meta.hero_asset_keys)) != len(
+            meta.hero_asset_keys)
+        detail_duplicate = len(set(meta.detail_asset_keys)) != len(
+            meta.detail_asset_keys)
+        if hero_duplicate or detail_duplicate:
             _add(issues, "media_duplicate_binding")
+        if len(set(meta.hero_asset_keys)) > 1:
+            _add(issues, "media_hero_multiple")
     if issues:
         return None
     return _ResolvedMedia(assets_by_key=asset_by_key, variant_meta=variant_meta)

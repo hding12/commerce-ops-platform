@@ -1504,14 +1504,27 @@ class TestBlockedMedia:
 
     def test_multiple_heroes_per_variant_blocked(self) -> None:
         doc = _model_doc()
-        # size m 绑定两个 hero
+        # size m 绑定两个**不同** hero 资产 → 单 variant 多主图 blocked。
+        doc["catalog_model"]["styles"][0]["colors"][0]["sizes"][0][  # type: ignore[index]
+            "hero_asset_keys"] = ["a1", "a2"]
+        doc["catalog_structure"]["styles"][0]["variants"][0][  # type: ignore[attr-defined]
+            "hero_asset_keys"] = ["a1", "a2"]
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.BLOCKED
+        assert "media_hero_multiple" in _codes(report)
+
+    def test_same_role_duplicate_asset_key_blocked(self) -> None:
+        # 同一角色（hero）有序列表内重复 asset_key → media_duplicate_binding
+        # （不因跨角色/跨 Variant 复用误伤：该复用不受影响）。
+        doc = _model_doc()
         doc["catalog_model"]["styles"][0]["colors"][0]["sizes"][0][  # type: ignore[index]
             "hero_asset_keys"] = ["a1", "a1"]
         doc["catalog_structure"]["styles"][0]["variants"][0][  # type: ignore[attr-defined]
             "hero_asset_keys"] = ["a1", "a1"]
         report = convert_product(_request(doc))
         assert report.status is ConversionStatus.BLOCKED
-        assert "media_hero_multiple" in _codes(report)
+        assert "media_duplicate_binding" in _codes(report)
+        assert "media_hero_multiple" not in _codes(report)
 
     def test_duplicate_detail_binding_blocked(self) -> None:
         doc = _model_doc()
@@ -1982,3 +1995,79 @@ class TestDefaultStyleKeyTranslationExplicit:
         basis = report.sku_request.variants[0].basis
         assert basis.style_key == DEFAULT_STYLE_KEY
         assert product.styles[0].style_key != basis.style_key
+
+
+class TestCatalogModelColorLabelCompatRule:
+    """Codex 补充：color_label 仅在缺失时才允许回退到合法 color_key；字段存在但
+    非 str/空值 → structure_malformed（不做静默修复）。"""
+
+    def test_missing_color_label_falls_back_to_valid_color_key(self) -> None:
+        doc = _model_doc()
+        color = doc["catalog_model"]["styles"][0]["colors"][0]
+        del color["color_label"]
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.READY, report.issues
+
+    def test_missing_color_label_with_bad_color_key_blocked(self) -> None:
+        doc = _model_doc()
+        color = doc["catalog_model"]["styles"][0]["colors"][0]
+        del color["color_label"]
+        color["color_key"] = ""
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.BLOCKED
+        assert "structure_malformed" in _codes(report)
+
+    def test_color_label_wrong_type_blocked_no_silent_fallback(self) -> None:
+        doc = _model_doc()
+        doc["catalog_model"]["styles"][0]["colors"][0]["color_label"] = 7
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.BLOCKED
+        assert "structure_malformed" in _codes(report)
+
+    def test_color_label_empty_string_blocked_no_silent_fallback(self) -> None:
+        doc = _model_doc()
+        doc["catalog_model"]["styles"][0]["colors"][0]["color_label"] = ""
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.BLOCKED
+        assert "structure_malformed" in _codes(report)
+
+    def test_color_label_null_value_blocked_no_silent_fallback(self) -> None:
+        doc = _model_doc()
+        doc["catalog_model"]["styles"][0]["colors"][0]["color_label"] = None
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.BLOCKED
+        assert "structure_malformed" in _codes(report)
+
+
+class TestCrossVariantCrossRoleMediaReuse:
+    """Codex 补充：同一内容跨 Variant 复用与同 Variant hero/detail 角色复用是已
+    确认需求——整体不 blocked；只拒绝同角色列表内重复 asset_key。"""
+
+    def test_same_asset_reused_as_hero_and_detail_across_variants_ready(self) -> None:
+        doc = _model_doc()
+        model_sizes = doc["catalog_model"]["styles"][0]["colors"][0]["sizes"]
+        model_sizes[0]["hero_asset_keys"] = ["a1"]
+        model_sizes[0]["detail_asset_keys"] = ["a1", "a2"]
+        model_sizes[1]["hero_asset_keys"] = ["a1"]
+        model_sizes[1]["detail_asset_keys"] = ["a1", "a3"]
+        structure_variants = doc["catalog_structure"]["styles"][0]["variants"]
+        structure_variants[0]["hero_asset_keys"] = ["a1"]
+        structure_variants[0]["detail_asset_keys"] = ["a1", "a2"]
+        structure_variants[1]["hero_asset_keys"] = ["a1"]
+        structure_variants[1]["detail_asset_keys"] = ["a1", "a3"]
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.READY, report.issues
+        product = report.product
+        assert product is not None
+        # a1 同时是两 Variant 的 hero 与两 Variant 的 detail（跨角色+跨 Variant）。
+        style = product.styles[0]
+        assert [v.detail_media_refs[0].sha256 for v in style.variants] == [
+            _sha256(b"png-a1"), _sha256(b"png-a1")]
+        media = report.media_plan
+        assert media is not None
+        bindings = {b.variant_key: b for b in media.variant_bindings}
+        assert bindings["azul-m"].hero_asset_keys == ("a1",)
+        assert bindings["azul-m"].detail_asset_keys == ("a1", "a2")
+        assert bindings["azul-l"].detail_asset_keys == ("a1", "a3")
+        # 资产→文件映射仍一一对应（复用发生在绑定层，不在文件映射层）。
+        assert [a.asset_key for a in media.assets] == ["a1", "a2", "a3"]
