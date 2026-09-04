@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -43,7 +44,6 @@ from commerce_ops.application.migration.product_v1 import (
     run_inventory,
 )
 import commerce_ops.application.migration.product_v1.source_inventory as source_inventory
-
 _REQUIRE_NON_ROOT = pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0,
     reason="root 不受文件权限门禁限制",
@@ -931,3 +931,63 @@ class TestRootWalkAncestorSwapRace:
         assert sorted(os.listdir(decoy_parent / "target")) == []
         assert sorted(os.listdir(target_dir)) == []
         assert os.fspath(decoy_parent) not in json.dumps(public)
+
+
+# ── Codex 三轮：资源所有权——media=普通文件时 fd 恰好关闭；fstat 异常路径关闭 ──
+
+
+def _proc_fd_count() -> int:
+    """当前进程已打开 fd 数（/dev/fd 计数；读取本身的自增偏移前后一致，可抵消）。"""
+    return len(os.listdir("/dev/fd"))
+
+
+class TestResourceOwnership:
+    @pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="平台无 /dev/fd 可计数")
+    def test_media_regular_file_does_not_leak_fd(self, tmp_path: Path) -> None:
+        # media 是普通文件 → _read_media_dir 走 FILE 分支并记录 MEDIA_INVALID_ENTRY；
+        # 若 FILE 分支带出的 fd 未关闭，每次盘点都会 +1 泄漏（warm 后稳态仍增长）。
+        src = _make_products_root(tmp_path)
+        pdir = _add_product(src, "p1")
+        _write_bytes(pdir / "media", b"i am a regular file, not a directory")
+        target = tmp_path / "target"
+        request = _request(src, target)
+
+        run_inventory(request)  # warm：触发并计入任何懒初始化
+        steady = _proc_fd_count()
+        for _ in range(3):
+            report = run_inventory(request)
+            assert _codes(report, "p1") == ["media_invalid_entry"]
+            assert _proc_fd_count() == steady  # 无泄漏（每次应回到同一稳态）
+
+    def test_step_into_directory_closes_fd_when_fstat_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # openat 成功后 os.fstat 抛异常：fd 必须关闭且恰好一次，不能泄漏/double-close。
+        parent = tmp_path / "parent"
+        parent.mkdir()
+        (parent / "sub").mkdir()
+        opened: list[int] = []
+        closed: list[int] = []
+        real_close = os.close
+
+        def boom_fstat(fd: int, *args: object, **kwargs: object) -> object:
+            opened.append(fd)
+            raise OSError(errno.EIO, "synthetic fstat failure")
+
+        def record_close(fd: int) -> None:
+            closed.append(fd)
+            return real_close(fd)
+
+        monkeypatch.setattr(source_inventory.os, "fstat", boom_fstat)
+        monkeypatch.setattr(source_inventory.os, "close", record_close)
+        parent_fd = os.open(os.fspath(parent), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            status, fd = source_inventory._step_into_directory(parent_fd, "sub")
+        finally:
+            os.close(parent_fd)
+        assert status == source_inventory._WALK_ERROR
+        assert fd is None
+        # fstat 收到的 fd 正是 openat 刚打开的 sub 目录 fd → 已被关闭且恰好一次。
+        assert len(opened) == 1
+        leaked_fd = opened[0]
+        assert closed.count(leaked_fd) == 1

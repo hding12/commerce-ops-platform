@@ -268,7 +268,12 @@ def _step_into_directory(parent_fd: int, part: str) -> tuple[str, int | None]:
                 return _WALK_SYMLINK, None
             return _WALK_NOT_DIRECTORY, None
         return _WALK_ERROR, None
-    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+    try:
+        is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+    except OSError:
+        os.close(fd)  # openat 成功但 fstat 失败：先关 fd 再安全返回，不泄漏、不 double-close
+        return _WALK_ERROR, None
+    if not is_dir:
         os.close(fd)
         return _WALK_NOT_DIRECTORY, None
     return _WALK_OK, fd
@@ -361,7 +366,12 @@ def _resolve_child(dir_fd: int, name: str) -> tuple[str, int | None]:
                 # 返回 ENOTDIR，Linux 返回 ELOOP；此分支覆盖 mac 形态）。
                 return _open_file_flavor(dir_fd, name)
             return _RES_KIND_DIR_ERROR, None
-        if stat.S_ISDIR(os.fstat(fd).st_mode):
+        try:
+            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+        except OSError:
+            os.close(fd)  # openat 成功但 fstat 失败：先关 fd 再安全返回，不泄漏
+            return _RES_KIND_DIR_ERROR, None
+        if is_dir:
             return _RES_KIND_DIR, fd
         os.close(fd)
         return _RES_KIND_DIR_ERROR, None
@@ -377,7 +387,11 @@ def _open_file_flavor(dir_fd: int, name: str) -> tuple[str, int | None]:
         if exc.errno == errno.ELOOP:
             return _RES_KIND_SYMLINK, None
         return _RES_KIND_ERROR, None
-    mode = os.fstat(fd).st_mode
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        os.close(fd)  # open 成功但 fstat 失败：先关 fd 再安全返回，不泄漏
+        return _RES_KIND_ERROR, None
     if stat.S_ISREG(mode):
         return _RES_KIND_FILE, fd
     if stat.S_ISDIR(mode):  # 竞态：条目已变为目录；fd 本身可直接当目录递归
@@ -419,10 +433,12 @@ def _open_candidate_dir(
     root_fd: int, name: str, root_codes: set[MigrationIssueCode]
 ) -> int | None:
     """打开候选商品目录的固定 fd；条目被替换为 symlink/FIFO/不可读 → 记录 root
-    issue 并返回 None（不逃逸、不阻塞）。"""
+    issue 并返回 None（不逃逸、不阻塞）。非 dir 分支带出的任何已打开 fd 先关闭。"""
     kind, fd = _resolve_child(root_fd, name)
     if kind == _RES_KIND_DIR:
         return fd
+    if fd is not None:
+        os.close(fd)
     if kind == _RES_KIND_SYMLINK:
         root_codes.add(MigrationIssueCode.SOURCE_ENTRY_SYMLINK)
     elif kind in (_RES_KIND_ERROR, _RES_KIND_DIR_ERROR):
@@ -525,12 +541,17 @@ def _read_and_identify_product(
 def _read_media_dir(
     product_fd: int, codes: set[MigrationIssueCode]
 ) -> list[SourceMediaEntry]:
-    """解析可选 ``media`` 目录：真实目录 → 递归盘点；其余形态映射稳定 code。"""
+    """解析可选 ``media`` 目录：真实目录 → 递归盘点（``_walk_media_dir`` 接管并
+    关闭该 dir fd）；其余形态一律在返回前把本分支带出的任何已打开 fd 恰好关闭一次。"""
     media_kind, media_fd = _resolve_child(product_fd, "media")
+    if media_kind == _RES_KIND_DIR:
+        # 所有权交 _walk_media_dir（无论成功/异常都会关闭）；本分支不带 fd 返回。
+        return _walk_media_dir(media_fd, "", codes)  # type: ignore[arg-type]
+    # 非 dir：kind=file 会带一个已打开 fd；special/symlink/missing/error 不带 fd。
+    if media_fd is not None:
+        os.close(media_fd)
     if media_kind == _RES_KIND_MISSING:
         return []
-    if media_kind == _RES_KIND_DIR:
-        return _walk_media_dir(media_fd, "", codes)  # type: ignore[arg-type]
     if media_kind == _RES_KIND_SYMLINK:
         codes.add(MigrationIssueCode.MEDIA_INVALID_ENTRY)
         return []
