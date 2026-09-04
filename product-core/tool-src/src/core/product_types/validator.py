@@ -44,8 +44,11 @@
   宽高为正整数、最小边达到定义门槛、方向满足 square_or_portrait 或
   square_only。归档 Variant 不要求当前 hero/detail 最低数量，但其证据若
   出现仍不得指向未知 Variant（metadata 质量校验对出现的证据恒执行）。
+  同一 (variant_id, sha256) 的**重复证据**恒拒绝——即使商品已
+  STOPPED/ARCHIVED（无当前媒体最低数量要求）。
 - 生命周期门：商品 STOPPED/ARCHIVED 时跳过必填/维度/单款式/媒体最低数量
-  与覆盖要求（结构化声明校验仍执行）；归档 Style 遮蔽其 ACTIVE 子 Variant。
+  与覆盖要求（结构化声明校验与证据表质量/重复/未知 Variant 检查仍执行）；
+  归档 Style 遮蔽其 ACTIVE 子 Variant。
 - 本模块不实现 loader/Registry 语义（定义由调用方给定）、Product 修改、
   单位换算、SKU 分配、持久化、文件扫描、图片解码、渠道映射或 AI Proposal；
   不导入 runtime/Application/Infrastructure/SQLite/网络模块。
@@ -113,7 +116,8 @@ from .definition import (
 
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _ID_MAX: Final[int] = 128
-_FORMAT_MAX: Final[int] = 32
+#: 稳定小写代码（image_format 原样合同，与 B1/B2 ``_LOWER_CODE_RE`` 一致）。
+_FORMAT_CODE_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 #: 生命周期内“商品仍具市场有效性”的状态：ACTIVE / STOPPING。
 _LIVE_PRODUCT_STATUSES: Final[frozenset[ProductStatus]] = frozenset(
@@ -126,22 +130,27 @@ def _raise_invalid(reason: str, message: str) -> None:
 
 
 def _clean_variant_id(value: object) -> str:
+    """variant_id 稳定 identity token：**原样**校验，不做 strip/归一。
+
+    variant_id 必须已经满足 core.v2 稳定 identity token 合同（无空白/控制/
+    路径分隔符、非空、限长），因此首尾空白等任何非 canonical 输入直接拒绝，
+    绝不 trim 后静默接受（避免证据与 Product 的 variant_id 静默错配）。
+    """
     if not isinstance(value, str):
         _raise_invalid("invalid_type", "variant_id must be a string")
-    stripped = value.strip()
-    if not stripped:
+    if not value:
         _raise_invalid("empty", "variant_id must not be empty")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped) \
-            or any(ch.isspace() for ch in stripped):
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value) \
+            or any(ch.isspace() for ch in value):
         _raise_invalid("invalid_chars",
-                       "variant_id must not contain whitespace or control "
-                       "characters")
-    if "/" in stripped or "\\" in stripped:
+                       "variant_id must be a canonical identity token "
+                       "without whitespace or control characters")
+    if "/" in value or "\\" in value:
         _raise_invalid("invalid_chars",
                        "variant_id must not contain path separators")
-    if len(stripped) > _ID_MAX:
+    if len(value) > _ID_MAX:
         _raise_invalid("too_long", "variant_id is too long")
-    return stripped
+    return value
 
 
 def _clean_sha256(value: object) -> str:
@@ -154,19 +163,22 @@ def _clean_sha256(value: object) -> str:
 
 
 def _clean_image_format(value: object) -> str | None:
+    """image_format：**原样**稳定小写代码，不做 trim/大小写归一。
+
+    只要求 canonical lowercase code 形态（``^[a-z][a-z0-9_]{0,63}$``）；
+    ``" jpeg "``/``"JPEG"`` 等非 canonical 输入直接拒绝。合法集合
+    （jpeg/png/webp）与具体门槛仍由 Validator 依据 Definition 判断。
+    """
     if value is None:
         return None
     if not isinstance(value, str):
         _raise_invalid("invalid_type", "image format must be a string or null")
-    stripped = value.strip()
-    if not stripped:
-        _raise_invalid("empty", "image format must not be empty")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
-        _raise_invalid("control_chars",
-                       "image format must not contain control characters")
-    if len(stripped) > _FORMAT_MAX:
-        _raise_invalid("too_long", "image format is too long")
-    return stripped
+    if not _FORMAT_CODE_RE.fullmatch(value):
+        _raise_invalid(
+            "invalid_format",
+            "image format must be a canonical lowercase code "
+            "(no trimming or case normalization)")
+    return value
 
 
 def _clean_positive_int(value: object, *, what: str) -> int | None:
@@ -190,9 +202,13 @@ def _clean_positive_int(value: object, *, what: str) -> int | None:
 class ImageEvidence:
     """单张图片的脱敏只读证据（variant_id + sha256 稳定引用 + 声明元数据）。
 
-    只承载脱敏声明事实，不含文件名/路径/媒体二进制/媒体正文；解码失败
-    （``decode_failed``）与缺元数据（format/width/height 为 None）都是合法
-    的可声明状态，由 Validator 依据定义门槛输出稳定 issue。
+    ``variant_id`` 为稳定 identity token，必须**原样**满足 core.v2 合同（无
+    空白/控制/路径分隔符、非空、限长），不做 strip/归一；``image_format``
+    必须为**原样**稳定小写代码（不 trim、不大小写归一），合法格式集合仍由
+    Validator 依据 Definition 判断。只承载脱敏声明事实，不含文件名/路径/
+    媒体二进制/媒体正文；解码失败（``decode_failed``）与缺元数据
+    （format/width/height 为 None）都是合法的可声明状态，由 Validator 依据
+    定义门槛输出稳定 issue。
     """
 
     variant_id: str
@@ -223,7 +239,10 @@ class ImageEvidence:
 
 @dataclass(frozen=True, slots=True, init=False)
 class HeroImageEvidence:
-    """活动 Variant 的 hero 主图指派（variant_id + sha256 稳定绑定）。"""
+    """活动 Variant 的 hero 主图指派（variant_id + sha256 稳定绑定）。
+
+    ``variant_id`` 合同同 ``ImageEvidence``：原样稳定 identity token。
+    """
 
     variant_id: str
     sha256: str
@@ -287,10 +306,12 @@ class ProductValidationResult:
                            "issues must be an iterable of FieldIssue")
         cleaned: list[FieldIssue] = []
         for index, item in enumerate(issues):
-            if not isinstance(item, FieldIssue):
+            # 精确类型：只保存 FieldIssue 本体，绝不保存可携带可变状态/
+            # 覆写行为的子类（长期保存对象必须无副作用面）。
+            if type(item) is not FieldIssue:
                 _raise_invalid(
                     "invalid_type",
-                    f"issues[{index}] must be a FieldIssue")
+                    "issues must contain FieldIssue objects")
             cleaned.append(item)
         cleaned.sort(key=lambda i: (i.field, i.code, i.message))
         object.__setattr__(self, "issues", tuple(cleaned))
@@ -305,10 +326,6 @@ class ProductValidationResult:
 # ---------------------------------------------------------------------------
 
 
-def _is_exact_type(value: object, expected: type) -> bool:
-    return type(value) is expected
-
-
 class ProductValidator:
     """无状态纯确定性 Product Validator（不修改任何输入对象）。"""
 
@@ -318,18 +335,22 @@ class ProductValidator:
         definition: object,
         media_evidence: object,
     ) -> ProductValidationResult:
-        """按 Definition 校验 Product 与媒体证据，返回稳定排序 issue。"""
-        if not isinstance(product, Product):
+        """按 Definition 校验 Product 与媒体证据，返回稳定排序 issue。
+
+        精确类型边界：只接受 exact ``Product`` / ``ProductTypeDefinition`` /
+        ``ProductMediaEvidence`` 本体，拒绝可覆写属性/行为的子类注入。
+        """
+        if type(product) is not Product:
             raise InvalidArgumentError(
-                "product must be a core.v2 Product",
+                "product must be a Product instance",
                 field="", details={"reason": "invalid_type"})
-        if not isinstance(definition, ProductTypeDefinition):
+        if type(definition) is not ProductTypeDefinition:
             raise InvalidArgumentError(
-                "definition must be a ProductTypeDefinition",
+                "definition must be a ProductTypeDefinition instance",
                 field="", details={"reason": "invalid_type"})
-        if not isinstance(media_evidence, ProductMediaEvidence):
+        if type(media_evidence) is not ProductMediaEvidence:
             raise InvalidArgumentError(
-                "media_evidence must be a ProductMediaEvidence",
+                "media evidence must be a ProductMediaEvidence instance",
                 field="", details={"reason": "invalid_type"})
 
         issues: list[FieldIssue] = []
@@ -746,6 +767,18 @@ class ProductValidator:
                 hero_item.variant_id, []).append((hero_index,
                                                   hero_item.sha256))
 
+        # 重复证据（同一 (variant_id, sha256) 出现多次）恒拒绝：即使商品
+        # 已 STOPPED/ARCHIVED（无当前媒体最低要求）也不允许重复证据表。
+        for image_index, image_item in enumerate(media_evidence.images):
+            if image_item.variant_id not in variants_by_id:
+                continue
+            if (image_item.variant_id,
+                    image_item.sha256) in duplicate_pairs:
+                issues.append(FieldIssue(
+                    f"media_evidence.images[{image_index}]",
+                    "media_duplicate_evidence",
+                    "the same image evidence appears more than once"))
+
         if not live:
             return
 
@@ -786,17 +819,6 @@ class ProductValidator:
                         f"{variant_path}.media.detail",
                         "media_missing_evidence",
                         "a referenced detail image has no media evidence"))
-        # 重复证据（同一 (variant_id, sha256) 出现多次）输出稳定 issue；
-        # 位置按 tuple 内顺序确定，结果仍由 ProductValidationResult 排序。
-        for image_index, image_item in enumerate(media_evidence.images):
-            if image_item.variant_id not in variants_by_id:
-                continue
-            if (image_item.variant_id,
-                    image_item.sha256) in duplicate_pairs:
-                issues.append(FieldIssue(
-                    f"media_evidence.images[{image_index}]",
-                    "media_duplicate_evidence",
-                    "the same image evidence appears more than once"))
 
     @staticmethod
     def _check_image_quality(path: str, image_item: object,

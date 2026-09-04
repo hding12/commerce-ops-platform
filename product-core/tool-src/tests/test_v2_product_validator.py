@@ -610,6 +610,105 @@ def test_validate_rejects_wrong_argument_types() -> None:
         VALIDATOR.validate(product, definition, None)  # type: ignore[arg-type]
 
 
+def test_validate_rejects_subclassed_inputs_by_exact_type() -> None:
+    """validate 只接受精确类型：可覆写属性/行为的子类一律拒绝。"""
+
+    class EvilProduct(Product):
+        __slots__ = ("noise",)
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            object.__setattr__(self, "noise", ["mutable"])
+
+    class EvilDefinition(ProductTypeDefinition):
+        __slots__ = ("noise",)
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            object.__setattr__(self, "noise", {})
+
+        def self_check(self) -> None:  # 覆写行为：若被调用即失败
+            raise AssertionError("self_check must never run on a subclass")
+
+    class EvilEvidence(ProductMediaEvidence):
+        __slots__ = ("noise",)
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            object.__setattr__(self, "noise", [])
+
+    definition = make_type_b()
+    product = make_b_product()
+    evidence = evidence_for(product)
+    base_kwargs = dict(
+        product_type_key=definition.product_type_key,
+        sku_category_code=definition.sku_category_code,
+        name_es=definition.name_es, name_zh=definition.name_zh,
+        adapter_version=definition.adapter_version,
+        fields=definition.fields,
+        dimension_policy=definition.dimension_policy,
+        uniqueness=definition.uniqueness,
+        copy_rules=definition.copy_rules,
+        media_requirements=definition.media_requirements)
+
+    evil_product = EvilProduct(
+        product.product_id, product.product_key,
+        name=product.name, product_type_key=product.product_type_key,
+        adapter_version=product.adapter_version, fields=product.fields,
+        styles=product.styles)
+    evil_definition = EvilDefinition(**base_kwargs)
+    evil_evidence = EvilEvidence(hero_images=evidence.hero_images,
+                                 images=evidence.images)
+
+    assert isinstance(evil_product, Product)  # isinstance 会放行
+    assert isinstance(evil_definition, ProductTypeDefinition)
+    assert isinstance(evil_evidence, ProductMediaEvidence)
+    with pytest.raises(InvalidArgumentError):
+        VALIDATOR.validate(evil_product, definition, evidence)
+    with pytest.raises(InvalidArgumentError):
+        VALIDATOR.validate(product, evil_definition, evidence)
+    with pytest.raises(InvalidArgumentError):
+        VALIDATOR.validate(product, definition, evil_evidence)
+    # 覆写的 self_check 绝不执行（精确类型边界发生在任何方法调用之前）。
+    with pytest.raises(InvalidArgumentError):
+        VALIDATOR.validate(product, evil_definition, evidence)
+
+    # 公开错误不回显子类名或正文。
+    for call in (lambda: VALIDATOR.validate(evil_product, definition,
+                                            evidence),
+                 lambda: VALIDATOR.validate(product, evil_definition,
+                                            evidence),
+                 lambda: VALIDATOR.validate(product, definition,
+                                            evil_evidence)):
+        try:
+            call()
+        except InvalidArgumentError as exc:
+            public = repr(exc.to_public())
+            assert "Evil" not in public
+            assert "noise" not in public
+        else:  # pragma: no cover - 测试必须命中
+            pytest.fail("subclassed input was accepted")
+
+
+def test_validation_result_rejects_fieldissue_subclasses() -> None:
+    """ProductValidationResult 只保存精确 FieldIssue，不长期保存子类。"""
+
+    class EvilIssue(FieldIssue):
+        __slots__ = ("noise",)
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            object.__setattr__(self, "noise", {"mutable": True})
+
+    assert isinstance(EvilIssue("f", "c", "m"), FieldIssue)  # isinstance 放行
+    with pytest.raises(InvalidArgumentError):
+        ProductValidationResult(issues=(EvilIssue("f", "c", "m"),))  # type: ignore[arg-type]
+    # 合法精确 FieldIssue 仍可构造。
+    assert ProductValidationResult(
+        issues=(FieldIssue("f", "c", "m"),)).issues == (
+            FieldIssue("f", "c", "m"),)
+
+
 # ---------------------------------------------------------------------------
 # 精确版本匹配（无 latest/current 回退）
 # ---------------------------------------------------------------------------
@@ -1391,9 +1490,80 @@ def test_multiple_styles_forbidden_when_policy_disallows() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_evidence_requires_verbatim_identity_token_and_format() -> None:
+    """证据 variant_id/image_format 必须原样满足稳定合同，不做 strip/归一。"""
+    sha_hex = "a" * 64
+    # variant_id 稳定 identity token：首尾空白不得被 strip 后静默接受。
+    with pytest.raises(InvalidArgumentError):
+        ImageEvidence(variant_id=" v1 ", sha256=sha_hex,
+                      image_format="jpeg", width=800, height=800)
+    with pytest.raises(InvalidArgumentError):
+        HeroImageEvidence(variant_id=" v1 ", sha256=sha_hex)
+    # image_format：不做 trim/大小写归一；" jpeg "/"JPEG" 直接拒绝。
+    with pytest.raises(InvalidArgumentError):
+        ImageEvidence(variant_id="v1", sha256=sha_hex,
+                      image_format=" jpeg ", width=800, height=800)
+    with pytest.raises(InvalidArgumentError):
+        ImageEvidence(variant_id="v1", sha256=sha_hex,
+                      image_format="JPEG", width=800, height=800)
+    # 原样 canonical 输入仍合法（合法格式集合仍由 Validator 判断）。
+    valid = ImageEvidence(variant_id="v1", sha256=sha_hex,
+                          image_format="jpeg", width=800, height=800)
+    assert valid.variant_id == "v1"
+    assert valid.image_format == "jpeg"
+    # 公开错误不回显输入正文。
+    for build in (
+            lambda: ImageEvidence(variant_id=" v1 ", sha256=sha_hex,
+                                  image_format="jpeg", width=800,
+                                  height=800),
+            lambda: ImageEvidence(variant_id="v1", sha256=sha_hex,
+                                  image_format="JPEG", width=800,
+                                  height=800)):
+        try:
+            build()
+        except InvalidArgumentError as exc:
+            public = repr(exc.to_public())
+            assert " v1 " not in public
+            assert "JPEG" not in public
+        else:  # pragma: no cover - 测试必须命中
+            pytest.fail("non-canonical evidence input was accepted")
+
+
 def test_media_positive_case_with_hero_and_details() -> None:
     product = make_b_product()
     evidence = evidence_for(product)
+    result = VALIDATOR.validate(product, make_type_b(), evidence)
+    assert result.ok is True, messages(result)
+
+
+def test_media_handwritten_positive_case_without_helpers() -> None:
+    """手写正向用例（不依赖 evidence_for helper）：
+    1 hero + 1 detail + 两份元数据通过。"""
+    hero_sha = "ab" * 32
+    detail_sha = "cd" * 32
+    variant_item = Variant(
+        "v-manual", "DEFAULT", dimensions=dims(),
+        detail_media_refs=(MediaRef(sha256=detail_sha),))
+    product = Product(
+        product_id="p-manual", product_key="lamina-manual",
+        name="Lámina decorativa", product_type_key="lamina_decorativa",
+        adapter_version="1.0.0",
+        fields={
+            "titulo_obra": fv(FieldState.VALUE, es("Obra manual")),
+            "acabado": fv(FieldState.VALUE, EnumValue("mate", "Mate")),
+            "edicion_limitada": fv(FieldState.VALUE, False),
+        },
+        styles=(Style("s-manual", "DEFAULT", name="Lámina base",
+                      variants=(variant_item,)),))
+    evidence = ProductMediaEvidence(
+        hero_images=(HeroImageEvidence(variant_id="v-manual",
+                                       sha256=hero_sha),),
+        images=(
+            ImageEvidence(variant_id="v-manual", sha256=hero_sha,
+                          image_format="jpeg", width=800, height=800),
+            ImageEvidence(variant_id="v-manual", sha256=detail_sha,
+                          image_format="png", width=1200, height=1200),
+        ))
     result = VALIDATOR.validate(product, make_type_b(), evidence)
     assert result.ok is True, messages(result)
 
@@ -1449,6 +1619,27 @@ def test_media_duplicate_evidence_for_same_pair() -> None:
                 image("detail:lam", "v-lam-1")))
     result = VALIDATOR.validate(product, make_type_b(), evidence)
     assert "media_duplicate_evidence" in codes(result)
+
+
+def test_stopped_or_archived_product_still_rejects_duplicate_evidence() -> None:
+    """回归：STOPPED/ARCHIVED 商品虽跳过当前媒体最低数量，但同一
+    (variant_id, sha256) 的重复证据仍产生稳定 issue。"""
+    duplicate_images = (
+        image("hero-a", "v-lam-1"),
+        image("hero-a", "v-lam-1"),
+        image("detail:lam", "v-lam-1"),
+    )
+    for status in (ProductStatus.STOPPED, ProductStatus.ARCHIVED):
+        product = make_b_product(status=status)
+        evidence = ProductMediaEvidence(
+            hero_images=(hero("v-lam-1", "hero-a"),),
+            images=duplicate_images)
+        result = VALIDATOR.validate(product, make_type_b(), evidence)
+        assert not result.ok
+        assert "media_duplicate_evidence" in codes(result)
+        # 重复证据之外的“最低数量/覆盖”噪音不因 STOPPED/ARCHIVED 出现。
+        assert "media_hero_missing" not in codes(result)
+        assert "media_insufficient_details" not in codes(result)
 
 
 def test_media_missing_metadata_and_decode_failed() -> None:
