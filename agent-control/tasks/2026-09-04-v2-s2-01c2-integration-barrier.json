@@ -1,0 +1,48 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-01c2-integration-barrier",
+  "project_dir": "product-core",
+  "objective": "建立 S2-01C2 商品模型集成屏障：用纯内存合成商品证明 V2 canonical 往返、Product Type Validator、生命周期和旧内核 Adapter 边界协同正确。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "product-core/tool-src/tests/test_v2_s2_01_integration_barrier.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "commerce-ops",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core/app-src",
+    "product-core/tool-src/src",
+    "product-core/tool-src/pyproject.toml"
+  ],
+  "verification_commands": [
+    [
+      "../.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "tests/test_v2_s2_01_integration_barrier.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只新增一份纯内存屏障测试，不修改源码；使用小规模合成 Product Type、Product/Style/Variant、结构化字段值、媒体证据和 fake LegacyCorePort",
+    "正向链路覆盖 Product serialize→deserialize→serialize 字节稳定、Definition 精确版本查找、Validator 全绿、LegacyCoreAdapter 返回候选结果且不修改 Product",
+    "生命周期覆盖合法 ACTIVE→STOPPING→STOPPED→ARCHIVED 与非法跳转；归档/恢复保持稳定 id/key、Style 正式名称、字段声明态、SKU 只读引用与媒体引用",
+    "四态覆盖 UNSET 不穿透、INHERIT 才继承、VALUE、合法 NOT_APPLICABLE；required、错类型、错 enum/label、错标准单位与数值越界均由 Validator 稳定阻断",
+    "维度覆盖 color+size 必填/唯一、无维度 Product Type 与单活动 Style；媒体覆盖恰一主图、至少一详情图、格式/最小边/方或竖方向",
+    "渠道类目、渠道标题/描述/属性、价格、成本、库存、账号、平台 ID 和发布决定不能通过 LegacyCoreAdapter 进入通用 Product 候选；internal_sku 不能被生成或按字符串反推事实",
+    "负向断言只覆盖代表性逻辑分支，不做万级随机输入、fuzz、网络、文件 I/O、sleep 或正式运行态读取",
+    "测试不得通过 monkeypatch 绕过真实 V2 public API，不使用条件 skip 或 except Exception/pass；失败信息可定位到稳定字段/问题码",
+    "完成定向测试后由 Codex 在主线统一运行 product-core tool/app 全量和安全扫描；代理不重复运行这些全量套件",
+    "只修改 allowlist；报告退出码、已知风险、越界检查和敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}

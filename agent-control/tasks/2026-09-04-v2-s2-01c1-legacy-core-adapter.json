@@ -1,0 +1,57 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-01c1-legacy-core-adapter",
+  "project_dir": "product-core",
+  "objective": "实现 S2-01C1 旧内核纯内存兼容边界：以 Protocol 和依赖注入 Adapter 显式承接 normalize/title/detail/catalog 能力，隔离旧实现副作用与不安全错误，不写 V1/V2 Product。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "product-core/tool-src/src/core/v2/__init__.py",
+    "product-core/tool-src/src/core/v2/legacy_adapter.py",
+    "product-core/tool-src/tests/test_v2_legacy_adapter.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "commerce-ops",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core/app-src",
+    "product-core/tool-src/src/runtime",
+    "product-core/tool-src/src/core/product_types",
+    "product-core/tool-src/src/core/catalog_model.py",
+    "product-core/tool-src/src/core/catalog_structure.py",
+    "product-core/tool-src/src/core/normalize.py",
+    "product-core/tool-src/src/core/title_engine.py",
+    "product-core/tool-src/src/core/detail_plan.py",
+    "product-core/tool-src/pyproject.toml"
+  ],
+  "verification_commands": [
+    [
+      "../.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "tests/test_v2_legacy_adapter.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "定义 runtime-checkable LegacyCorePort Protocol，明确 normalize_facts、build_full_title、build_detail_plan、validate_catalog 四个纯内存能力；V2 Product Domain 不直接导入旧模块",
+    "实现 LegacyCoreAdapter，由 Composition 显式注入四个 callable；本任务不提供自动发现、默认实例或路径配置，不在 import 时读取字典/文件/环境",
+    "每个 Adapter 方法只接受 JSON 安全的脱敏内存 Mapping/Sequence/标量并在调用旧能力前深拷贝；旧 callable 原地修改输入不得污染调用者数据",
+    "旧能力返回值必须通过最小固定形状校验并深拷贝后返回；不得返回或接受 Product、Repository、Media 文件、路径、LLM client、平台 credential 或任意可执行对象",
+    "Adapter 不生成、拆解、推断或修改 internal_sku，不写 Product/Revision/store，不调用渠道 API；title 只表示未按渠道裁剪的完整标题，不暴露 trim_title_for_channel",
+    "任何旧 callable 异常统一包装为安全 DomainError，固定 capability/reason，不回显异常 repr、输入正文、路径或任意用户 key；DomainError 可保留其安全公开结构但不得泄露 cause",
+    "对返回 Mapping 执行渠道/运营字段隔离：price/cost/stock/inventory/publish/account/platform/channel/listing/category_id 及其受控前缀不得进入通用 Product 候选结果；命中后 fail-closed，不静默丢弃",
+    "normalize 输出只作为建议/兼容结果，不直接构造正式 FieldValue；title/detail/catalog 输出只作为临时候选或报告，不修改 Product",
+    "测试使用四个内存 fake callable 覆盖成功、输入防修改、输出防修改、坏形状、异常包装、SKU/渠道字段拒绝和并发无共享可变状态；不导入或调用真实旧模块",
+    "不实现 Product Type Validator、Product Repository、SKU、迁移、AI、Web/API、文件读取或旧 Runtime 默认绑定；禁止随机海量输入和 fuzz",
+    "只修改 allowlist；定向测试全绿并报告退出码、已知风险、越界检查和敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}
