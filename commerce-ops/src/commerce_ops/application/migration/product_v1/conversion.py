@@ -42,9 +42,12 @@ internal_sku，不写 Revision；调用方显式提供全部旧数据解释（Pr
   存在于定义；MEASUREMENT/RANGE/DURATION 单位必须等于定义标准单位；补充事实只
   经显式映射且正式名称/值为 es-CL。中文永不进入正式值。
 - 变体旧 key（legacy variant_key）按 core.v2 ``legacy_key=True`` 的**原样规则**
-  接受：只拒绝空/纯空白、控制字符与超长（内部空格与逻辑分隔符保留，不 trim、不
-  slugify、不重命名），Product 与后续 ``SkuVariantRequest.variant_key`` 均原样携带；
-  Style key 仍按 V2 稳定 key 规则严格校验（不满足 → ``style_key_invalid`` blocked）。
+  接受内部空格与逻辑分隔符（如 ``Verde [ 300 ]``），不 trim、不 slugify、不
+  重命名；Product 与后续 ``SkuVariantRequest.variant_key`` 均原样携带。**首尾空白**
+  key fail-closed 拒绝（``variant_key_invalid``，不 trim 后接受）：S2-02A 请求
+  DTO 会 strip 首尾空白，放行将导致请求键与 Product 键静默不一致。空/纯空白、
+  控制字符与超长同样 blocked；Style key 仍按 V2 稳定 key 规则严格校验（不满足
+  → ``style_key_invalid`` blocked）。
 - 媒体绑定只经两个结构块的 hero/detail/listing 资产键列表 + 文档 ``media_assets``
   （asset_key/source_path，可选 sha256）→ ``SourceMediaEntry``（媒体相对路径仅
   允许 ``media/…`` 或 ``…/<product_key>/media/…`` 两种字面形态）**一一对应**：
@@ -799,7 +802,12 @@ def _clean_asset_key(value: object) -> str:
 
 
 def _clean_output_variant_key(value: object) -> str:
-    """输出 DTO 的 legacy variant_key 构造校验（core.v2 legacy 原样规则）。"""
+    """输出 DTO 的 legacy variant_key 构造校验（与转换规则一致）。
+
+    允许内部空格与逻辑分隔符（core.v2 legacy 原样语义），但首尾空白 fail-closed
+    拒绝（下游 SkuVariantRequest 会 strip 首尾空白 → 避免静默改键，不 trim 后
+    接受）；空/纯空白、控制字符、超长同样拒绝。
+    """
     if not isinstance(value, str):
         raise InvalidArgumentError(
             "variant_key must be a string",
@@ -808,6 +816,10 @@ def _clean_output_variant_key(value: object) -> str:
         raise InvalidArgumentError(
             "variant_key must not be empty",
             details={"field": "variant_key", "reason": "empty"})
+    if value != value.strip():
+        raise InvalidArgumentError(
+            "variant_key must not carry leading/trailing whitespace",
+            details={"field": "variant_key", "reason": "invalid_format"})
     if _has_control(value) or len(value) > 200:
         raise InvalidArgumentError(
             "variant_key must be control-free and bounded",
@@ -1421,12 +1433,20 @@ def _is_clean_identity_token(value: str) -> bool:
 
 
 def _is_safe_legacy_variant_key(value: str) -> bool:
-    """legacy variant_key 的 core.v2 ``legacy_key=True`` 原样规则：只拒绝空/纯空白、
-    控制字符与超长；内部空格与逻辑分隔符保留（不 trim、不 slugify、不改名）。
+    """本转换器的 legacy variant_key 规则（核心：绝不让下游静默改键）。
+
+    允许 core.v2 ``legacy_key=True`` 的原样语义：**内部**空格与逻辑分隔符
+    （如 ``Verde [ 300 ]``）保留，不 trim、不 slugify、不改名。但**首尾空白**
+    （``value != value.strip()``）fail-closed 拒绝：S2-02A
+    ``SkuVariantRequest._clean_required_token`` 会对请求键 strip 首尾空白，若放行
+    会导致请求键与 Product 键静默不一致，因此本转换器直接拒绝（不 trim 后接受）。
+    空/纯空白、控制字符、超长仍拒绝。
     """
     if not isinstance(value, str):
         return False
     if not value.strip():
+        return False
+    if value != value.strip():
         return False
     if _has_control(value):
         return False

@@ -2135,3 +2135,67 @@ class TestInvalidDimensionFactBlockedDeterministic:
         assert first == second  # 重复调用一致
         assert first == reversed_report  # 反转输入 → 同一 blocked 与 issue 顺序
         assert _codes(first) == ["dimension_fact_invalid"]
+
+
+class TestVariantKeyWhitespacePrecision:
+    """Codex 四审：legacy variant_key 允许内部空格与逻辑分隔符并原样进入 Product 与
+    SkuVariantRequest；首尾空白因下游 strip 会静默改键 → 本转换器 fail-closed 拒绝
+    （variant_key_invalid，不 trim 后接受）。"""
+
+    @staticmethod
+    def _set_variant_key(doc: dict[str, object], key: str) -> None:
+        model_size = doc["catalog_model"]["styles"][0]["colors"][0]["sizes"][0]
+        model_size["variant_key"] = key
+        doc["catalog_structure"]["styles"][0]["variants"][0][  # type: ignore[attr-defined]
+            "variant_key"] = key
+
+    def test_internal_space_and_logical_separators_ready_preserved(self) -> None:
+        doc = _model_doc()
+        self._set_variant_key(doc, "Verde [ 300 ]")
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.READY, report.issues
+        product = report.product
+        assert product is not None
+        keys = [v.variant_key for v in product.styles[0].variants]
+        assert keys == ["Verde [ 300 ]", "azul-l"]
+        assert all(v.legacy_key is True for v in product.styles[0].variants)
+        sku = report.sku_request
+        assert sku is not None
+        sku_keys = [v.variant_key for v in sku.variants]
+        assert sku_keys == keys  # 原样进入请求，无 trim/改写
+
+    def test_leading_whitespace_blocked_not_trimmed(self) -> None:
+        doc = _model_doc()
+        self._set_variant_key(doc, " azul-m")
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.BLOCKED
+        assert "variant_key_invalid" in _codes(report)
+        assert report.product is None and report.sku_request is None
+
+    def test_trailing_whitespace_blocked_not_trimmed(self) -> None:
+        doc = _model_doc()
+        self._set_variant_key(doc, "azul-m ")
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.BLOCKED
+        assert "variant_key_invalid" in _codes(report)
+
+    def test_control_whitespace_only_and_overlong_still_blocked(self) -> None:
+        for bad in ("azul\x01m", "   ", "x" * 201):
+            doc = _model_doc()
+            self._set_variant_key(doc, bad)
+            report = convert_product(_request(doc))
+            assert report.status is ConversionStatus.BLOCKED
+            assert "variant_key_invalid" in _codes(report)
+        doc = _model_doc()
+        self._set_variant_key(doc, "")
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.BLOCKED
+
+    def test_output_binding_dto_rejects_edge_whitespace(self) -> None:
+        with pytest.raises(InvalidArgumentError):
+            VariantMediaBinding(variant_key=" azul-m", hero_asset_keys=[], detail_asset_keys=[])
+        with pytest.raises(InvalidArgumentError):
+            VariantMediaBinding(variant_key="azul-m ", hero_asset_keys=[], detail_asset_keys=[])
+        # 内部空格在输出 DTO 中原样允许。
+        binding = VariantMediaBinding(variant_key="Verde [ 300 ]", hero_asset_keys=[], detail_asset_keys=[])
+        assert binding.variant_key == "Verde [ 300 ]"
