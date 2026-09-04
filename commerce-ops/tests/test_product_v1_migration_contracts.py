@@ -707,3 +707,159 @@ class TestMigrationReport:
         assert report.products == ()
         assert report.root_issues == ()
         assert report.to_canonical_bytes() == _canonical_bytes(report.to_jsonable())
+
+
+# ── Codex 回归：#5 canonical_json_bytes 拒绝 NaN/Infinity（独立喂入，非复制实现） ──
+
+
+class TestCanonicalJsonRejectsNonFinite:
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_values_are_rejected(self, value: float) -> None:
+        with pytest.raises(ValueError):
+            contracts.canonical_json_bytes({"value": value})
+
+    def test_finite_floats_still_serialize(self) -> None:
+        payload = {"value": 1.5, "nested": [0.0, -2.25]}
+        assert contracts.canonical_json_bytes(payload) == _canonical_bytes(payload)
+
+    def test_report_bytes_never_contain_nan_tokens(self) -> None:
+        # allow_nan=False 是序列化层保证：任何 DTO canonical 字节都只含合法 JSON。
+        raw = contracts.canonical_json_bytes({"a": 1})
+        assert raw == b'{"a":1}'
+
+
+# ── Codex 回归：#4 BLOCKED ≥1 issue；ALREADY_MIGRATED 允许形态明确 ──
+
+
+class TestProductMigrationReportInvariants:
+    def _record(
+        self,
+        *,
+        status: ProductMigrationStatus,
+        source_dir: str,
+        product_key: str | None = None,
+        issues: tuple[MigrationIssue, ...] = (),
+        snapshot: SourceProductSnapshot | None = None,
+    ) -> ProductMigrationReport:
+        return ProductMigrationReport(
+            status=status,
+            source_dir=source_dir,
+            product_key=product_key,
+            issues=issues,
+            snapshot=snapshot,
+        )
+
+    def test_blocked_requires_at_least_one_issue(self) -> None:
+        with pytest.raises(InvalidArgumentError):
+            self._record(status=ProductMigrationStatus.BLOCKED, source_dir="x")
+        with pytest.raises(InvalidArgumentError):
+            self._record(
+                status=ProductMigrationStatus.BLOCKED,
+                source_dir="x",
+                issues=(),
+            )
+
+    def test_blocked_allows_product_key_str_or_none_with_issue(self) -> None:
+        raw = b'{"product_key": "k"}'
+        for key in (None, "k"):
+            record = self._record(
+                status=ProductMigrationStatus.BLOCKED,
+                source_dir="x",
+                product_key=key,
+                issues=(_issue(MigrationIssueCode.PRODUCT_JSON_MISSING),),
+            )
+            assert record.status is ProductMigrationStatus.BLOCKED
+            assert record.snapshot is None
+
+    def test_already_migrated_allowed_shapes(self) -> None:
+        # 允许形态：空 issues、无 snapshot；product_key 可为字符串或 None。
+        with_key = self._record(
+            status=ProductMigrationStatus.ALREADY_MIGRATED,
+            source_dir="done-001",
+            product_key="done-001",
+        )
+        without_key = self._record(
+            status=ProductMigrationStatus.ALREADY_MIGRATED,
+            source_dir="done-002",
+            product_key=None,
+        )
+        for record in (with_key, without_key):
+            assert record.issues == ()
+            assert record.snapshot is None
+            assert record.to_jsonable()["status"] == "already_migrated"
+        assert with_key.product_key == "done-001"
+        assert without_key.product_key is None
+
+    def test_already_migrated_rejects_issues_and_snapshot(self) -> None:
+        with pytest.raises(InvalidArgumentError):
+            self._record(
+                status=ProductMigrationStatus.ALREADY_MIGRATED,
+                source_dir="done-001",
+                issues=(_issue(MigrationIssueCode.PRODUCT_JSON_MISSING),),
+            )
+        raw = b'{"product_key": "done-001"}'
+        snapshot = SourceProductSnapshot(product_key="done-001", product_json=raw, media_entries=())
+        with pytest.raises(InvalidArgumentError):
+            self._record(
+                status=ProductMigrationStatus.ALREADY_MIGRATED,
+                source_dir="done-001",
+                product_key="done-001",
+                snapshot=snapshot,
+            )
+
+
+# ── Codex 回归：#6 MigrationReport 根路径为清洗后 canonical absolute lexical 路径 ──
+
+
+class TestMigrationReportCanonicalLexicalRoots:
+    def _report(self, source: str, target: str) -> MigrationReport:
+        return MigrationReport(
+            source_products_root=source,
+            target_data_root=target,
+            mode=MigrationRunMode.DRY_RUN,
+            root_issues=(),
+            products=(),
+        )
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            None,
+            "",
+            "   ",
+            "relative/source",
+            "/tmp/../source",  # normpath 不等于自身
+            "/tmp/source/",  # 尾斜杠
+            "/tmp//source",  # 重复分隔符
+            "/tmp/a\x00b",
+            "/tmp/a\nb",
+        ],
+    )
+    def test_rejects_non_canonical_source_root(self, bad: object) -> None:
+        with pytest.raises(InvalidArgumentError):
+            self._report(bad, "/tmp/target")  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            None,
+            "",
+            "relative/target",
+            "/tmp/../target",
+            "/tmp/target/",
+            "/tmp/x\x7f",
+        ],
+    )
+    def test_rejects_non_canonical_target_root(self, bad: object) -> None:
+        with pytest.raises(InvalidArgumentError):
+            self._report("/tmp/source", bad)  # type: ignore[arg-type]
+
+    def test_dto_does_no_io_and_accepts_nonexistent_canonical_paths(self) -> None:
+        # DTO 构造零 IO：路径即使不存在也可构造；realpath/存在性只属于 run_inventory。
+        report = self._report("/nonexistent/canonical/source", "/nonexistent/canonical/target")
+        assert report.source_products_root == "/nonexistent/canonical/source"
+        assert report.target_data_root == "/nonexistent/canonical/target"
+
+    def test_canonical_paths_accepted(self) -> None:
+        report = self._report("/tmp/source", "/tmp/target")
+        assert report.to_canonical_bytes() == _canonical_bytes(report.to_jsonable())

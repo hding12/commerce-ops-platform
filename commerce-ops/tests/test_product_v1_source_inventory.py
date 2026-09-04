@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import stat
+import threading
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,7 @@ from commerce_ops.application.migration.product_v1 import (
     ProductMigrationStatus,
     run_inventory,
 )
+import commerce_ops.application.migration.product_v1.source_inventory as source_inventory
 
 _REQUIRE_NON_ROOT = pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0,
@@ -573,3 +575,278 @@ class TestDeterminismAndNoWrites:
         assert report.source_products_root == os.path.realpath(os.fspath(src))
         assert report.target_data_root == os.path.realpath(os.fspath(target))
         assert report.schema_version == 1
+
+
+# ── 竞态注入工具（确定性；非 fuzz） ────────────────────────────────────
+
+
+def _run_inventory_with_watchdog(fn: object, timeout: float = 15.0) -> MigrationReport:
+    """在守护线程中执行 run_inventory；超时即判定阻塞（特殊文件替换不得阻塞）。"""
+    box: dict[str, object] = {}
+
+    def worker() -> None:
+        try:
+            box["report"] = fn()  # type: ignore[operator]
+        except BaseException as exc:  # noqa: BLE001 - 测试需要捕获线程内任意失败
+            box["error"] = exc
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        pytest.fail("run_inventory 阻塞：open 在条目被替换为特殊文件/symlink 时被卡住")
+    if "error" in box:
+        raise box["error"]  # type: ignore[misc]
+    assert isinstance(box.get("report"), MigrationReport)
+    return box["report"]  # type: ignore[return-value]
+
+
+def _swap_name_to_symlink(dir_fd: int, name: str, target: str) -> None:
+    """在固定目录 fd 内把条目替换为指向 target 的符号链接（不跟随）。"""
+    os.rename(name, name + ".swapped", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    os.symlink(target, name, dir_fd=dir_fd)
+
+
+def _swap_name_to_fifo(dir_fd: int, name: str) -> None:
+    """在固定目录 fd 内把条目替换为 FIFO（无写端；O_NONBLOCK 打开不得阻塞）。"""
+    os.rename(name, name + ".swapped", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    os.mkfifo(name, dir_fd=dir_fd)
+
+
+def _swap_on_open(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    dir_inode: int,
+    name: str,
+    directory: bool,
+    swap_fn: object,
+    want_call: int = 1,
+) -> None:
+    """monkeypatch ``_open_child_anchored``：第 ``want_call`` 次匹配的 open 前先替换。"""
+    original = source_inventory._open_child_anchored
+    dir_flavor = directory
+    state: dict[str, object] = {"calls": 0}
+
+    def wrapper(dir_fd: int, entry_name: str, **kwargs: object) -> int:
+        matched = (
+            os.fstat(dir_fd).st_ino == dir_inode
+            and entry_name == name
+            and bool(kwargs.get("directory")) == dir_flavor
+        )
+        if matched:
+            state["calls"] = int(state["calls"]) + 1  # type: ignore[assignment]
+            if int(state["calls"]) == want_call:
+                state["done"] = True  # type: ignore[assignment]
+                swap_fn(dir_fd, entry_name)  # type: ignore[operator]
+        return original(dir_fd, entry_name, **kwargs)
+
+    monkeypatch.setattr(source_inventory, "_open_child_anchored", wrapper)
+
+
+# ── Codex 回归：#7 根路径祖先 symlink 拒绝 ──────────────────────────────
+
+
+class TestAncestorSymlinkRejection:
+    def _make_link_chain(self, tmp_path: Path) -> tuple[Path, Path, Path]:
+        base = tmp_path / "base"
+        base.mkdir()
+        real = tmp_path / "real"
+        real.mkdir()
+        link = base / "link"
+        link.symlink_to(real, target_is_directory=True)
+        return base, real, link
+
+    def test_source_ancestor_symlink_rejected(self, tmp_path: Path) -> None:
+        _base, real, link = self._make_link_chain(tmp_path)
+        products = real / "products"
+        products.mkdir()
+        _add_product(products, "buzo-001")
+        source = link / "products"  # 祖先 link 是 symlink
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_inventory(_request(source, tmp_path / "target"))
+        public = excinfo.value.to_public()
+        assert public["code"] == "invalid_argument"
+        assert public["details"]["reason"] == "source_symlink"
+        assert public["details"]["field"] == "source_products_root"
+
+    def test_existing_target_with_symlink_ancestor_rejected(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path, "products-src")
+        _add_product(src, "buzo-001")
+        _base, real, link = self._make_link_chain(tmp_path)
+        target = real / "target"
+        target.mkdir()
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_inventory(_request(src, link / "target"))
+        public = excinfo.value.to_public()
+        assert public["details"]["reason"] == "target_symlink"
+        assert public["details"]["field"] == "target_data_root"
+
+    def test_nonexistent_target_under_symlink_ancestor_rejected(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path, "products-src")
+        _add_product(src, "buzo-001")
+        _base, real, link = self._make_link_chain(tmp_path)
+        # 最长已有祖先含 symlink（link），target 本身尚不存在 → 仍拒绝且零写入。
+        target = link / "notyet"
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_inventory(_request(src, target))
+        public = excinfo.value.to_public()
+        assert public["details"]["reason"] == "target_symlink"
+        assert not target.exists()
+        assert not (real / "notyet").exists()  # 未沿 symlink 创建任何东西
+
+
+# ── Codex 回归：确定性 TOCTOU（monkeypatch 在 stat/打开间替换） ─────────
+
+
+class TestTOCTOURaceSafety:
+    def test_product_dir_swapped_to_outside_symlink_does_not_escape(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = _make_products_root(tmp_path)
+        _add_product(src, "buzo-001")
+        target = tmp_path / "target"
+        # 源根之外的 decoy：若实现跟随 symlink，会把 decoy 当 READY 商品读入。
+        decoy_parent = tmp_path / "decoy-outside"
+        decoy_parent.mkdir()
+        decoy = decoy_parent / "buzo-001"
+        _add_product(decoy_parent, "buzo-001", media={"secret.jpg": b"outside-secret"})
+        root_inode = os.stat(os.fspath(src)).st_ino
+        _swap_on_open(
+            monkeypatch,
+            dir_inode=root_inode,
+            name="buzo-001",
+            directory=True,
+            swap_fn=lambda fd, n: _swap_name_to_symlink(fd, n, os.fspath(decoy)),
+            want_call=2,  # 第一次 open 是候选分类；第二次是候选目录 open（其间替换）
+        )
+        report = _run_inventory_with_watchdog(lambda: run_inventory(_request(src, target)))
+        # 不逃逸：buzo-001 不是 READY（也没有任何产品记录/快照），只记录 root issue。
+        assert report.products == ()
+        assert [issue.code.value for issue in report.root_issues] == ["source_entry_symlink"]
+        assert not target.exists()
+        # decoy 内容从未进入任何快照。
+        assert b"outside-secret" not in report.to_canonical_bytes()
+
+    def test_product_dir_swapped_to_fifo_does_not_block(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("平台不支持 mkfifo")
+        src = _make_products_root(tmp_path)
+        _add_product(src, "buzo-001")
+        root_inode = os.stat(os.fspath(src)).st_ino
+        _swap_on_open(
+            monkeypatch,
+            dir_inode=root_inode,
+            name="buzo-001",
+            directory=True,
+            swap_fn=lambda fd, n: _swap_name_to_fifo(fd, n),
+            want_call=2,
+        )
+        report = _run_inventory_with_watchdog(lambda: run_inventory(_request(src, tmp_path / "target")))
+        assert report.products == ()
+        assert [issue.code.value for issue in report.root_issues] == ["unexpected_source_entry"]
+
+    def test_media_file_swapped_to_fifo_does_not_block_and_blocks_product(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("平台不支持 mkfifo")
+        src = _make_products_root(tmp_path)
+        _add_product(src, "p1", media={"x.jpg": b"img"})
+        media_inode = os.stat(os.fspath(src / "p1" / "media")).st_ino
+        _swap_on_open(
+            monkeypatch,
+            dir_inode=media_inode,
+            name="x.jpg",
+            directory=False,
+            swap_fn=lambda fd, n: _swap_name_to_fifo(fd, n),
+        )
+        report = _run_inventory_with_watchdog(lambda: run_inventory(_request(src, tmp_path / "target")))
+        record = _record(report, "p1")
+        assert record.status is ProductMigrationStatus.BLOCKED
+        assert record.snapshot is None
+        assert _codes(report, "p1") == ["media_entry_special"]
+        assert not (tmp_path / "target").exists()
+
+    def test_media_dir_swapped_to_outside_symlink_does_not_escape(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = _make_products_root(tmp_path)
+        _add_product(src, "p1", media={"ok.jpg": b"img"})
+        decoy_media = tmp_path / "decoy-media"
+        _write_bytes(decoy_media / "secret.bin", b"outside-media-secret")
+        product_inode = os.stat(os.fspath(src / "p1")).st_ino
+        _swap_on_open(
+            monkeypatch,
+            dir_inode=product_inode,
+            name="media",
+            directory=True,
+            swap_fn=lambda fd, n: _swap_name_to_symlink(fd, n, os.fspath(decoy_media)),
+        )
+        report = _run_inventory_with_watchdog(lambda: run_inventory(_request(src, tmp_path / "target")))
+        record = _record(report, "p1")
+        assert record.status is ProductMigrationStatus.BLOCKED
+        assert record.snapshot is None
+        assert _codes(report, "p1") == ["media_invalid_entry"]
+        assert b"outside-media-secret" not in report.to_canonical_bytes()
+
+    def test_product_json_swapped_to_fifo_does_not_block(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("平台不支持 mkfifo")
+        src = _make_products_root(tmp_path)
+        _add_product(src, "p1")
+        product_inode = os.stat(os.fspath(src / "p1")).st_ino
+        _swap_on_open(
+            monkeypatch,
+            dir_inode=product_inode,
+            name="product.json",
+            directory=False,
+            swap_fn=lambda fd, n: _swap_name_to_fifo(fd, n),
+        )
+        report = _run_inventory_with_watchdog(lambda: run_inventory(_request(src, tmp_path / "target")))
+        record = _record(report, "p1")
+        assert record.status is ProductMigrationStatus.BLOCKED
+        assert record.snapshot is None
+        assert _codes(report, "p1") == ["product_json_not_regular_file"]
+
+
+# ── Codex 回归：P2 平台能力 fail-closed ────────────────────────────────
+
+
+class TestPlatformCapabilityGate:
+    def test_real_platform_has_required_capabilities(self) -> None:
+        assert source_inventory._platform_capability_gaps() == []
+
+    def test_missing_capability_fails_closed_without_path_leak(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(source_inventory, "_platform_capability_gaps", lambda: ["O_NOFOLLOW"])
+        src = _make_products_root(tmp_path)
+        _add_product(src, "buzo-001")
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_inventory(_request(src, tmp_path / "target"))
+        public = excinfo.value.to_public()
+        assert public["code"] == "invalid_argument"
+        assert public["details"]["reason"] == "platform_capability_missing"
+        assert public["details"]["capabilities"] == ["O_NOFOLLOW"]
+        assert os.fspath(src) not in json.dumps(public)
+
+
+# ── Codex 回归：盘点只产出 ready/blocked（already_migrated 由编排使用） ──
+
+
+class TestProducedStatuses:
+    def test_products_are_only_ready_or_blocked(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        _add_product(src, "good-1")
+        pdir = src / "bad-1"
+        pdir.mkdir()  # 缺 product.json
+        report = run_inventory(_request(src, tmp_path / "target"))
+        assert {r.status for r in report.products} <= {
+            ProductMigrationStatus.READY,
+            ProductMigrationStatus.BLOCKED,
+        }
+        assert b"already_migrated" not in report.to_canonical_bytes()

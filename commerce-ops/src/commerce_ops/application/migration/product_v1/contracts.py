@@ -20,9 +20,13 @@
   JSON 正文、异常 repr 或文件内容**；code 与 phase/字段名的映射冻结于
   ``CODE_SPEC``（新增须 Codex 审核）。
 - ``ProductMigrationReport``：单商品盘点结果（状态、受控占位身份 ``source_dir``、
-  可解析时的逻辑 ``product_key``、排序去重 issues、READY 时的 snapshot）。
-- ``MigrationReport``：整树盘点结果（schema 版本、mode、realpath 源/目标根、
-  root issues、按 ``source_dir`` 唯一排序的商品记录）。
+  可解析时的逻辑 ``product_key``、排序去重 issues、READY 时的 snapshot）；状态
+  不变量：READY 必带空 issues + snapshot，BLOCKED 必带 ≥1 issue 且无 snapshot，
+  ALREADY_MIGRATED 必带空 issues 且无 snapshot。
+- ``MigrationReport``：整树盘点结果（schema 版本、mode、清洗后的 canonical
+  absolute lexical 源/目标根、root issues、按 ``source_dir`` 唯一排序的商品记录）。
+  本 DTO 构造不做任何 IO / realpath——realpath 解析只发生在 ``run_inventory``
+  执行期。
 
 公开枚举：
 
@@ -188,6 +192,8 @@ REASON_TARGET_SYMLINK: Final[str] = "target_symlink"
 REASON_TARGET_NOT_DIRECTORY: Final[str] = "target_not_directory"
 REASON_TARGET_NOT_EMPTY: Final[str] = "target_not_empty"
 REASON_TARGET_UNREADABLE: Final[str] = "target_unreadable"
+REASON_PLATFORM_CAPABILITY_MISSING: Final[str] = "platform_capability_missing"
+REASON_NOT_CANONICAL_ABSOLUTE: Final[str] = "not_canonical_absolute"
 
 # legacy key 单路径组件规则：ASCII、首字母/数字、只含 [A-Za-z0-9._-]、1–255 字符。
 _LEGACY_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
@@ -198,6 +204,8 @@ _CANONICAL_KWARGS: Final[dict[str, Any]] = {
     # ensure_ascii=True：任意 str（含 JSON 转义可能引入的 lone surrogate）都能
     # 确定性地编码为 ASCII 字节，canonical 输出永不在 .encode() 阶段崩溃。
     "ensure_ascii": True,
+    # allow_nan=False：NaN/Infinity 不是合法 JSON，确定性序列化必须拒绝而非输出。
+    "allow_nan": False,
     "sort_keys": True,
     "separators": (",", ":"),
 }
@@ -207,7 +215,11 @@ _CANONICAL_KWARGS: Final[dict[str, Any]] = {
 
 
 def canonical_json_bytes(payload: object) -> bytes:
-    """把给定 JSON 安全结构转成确定性字节（紧凑、键排序、ASCII、无尾随换行）。"""
+    """把给定 JSON 安全结构转成确定性字节（紧凑、键排序、ASCII、无尾随换行）。
+
+    ``allow_nan=False``：任何 NaN/Infinity/-Infinity float 都会在此抛
+    ``ValueError``（非法 JSON），保证 canonical 输出永远只含合法 JSON 标量。
+    """
     return json.dumps(payload, **_CANONICAL_KWARGS).encode("ascii")
 
 
@@ -571,13 +583,22 @@ class SourceProductSnapshot:
 class ProductMigrationReport:
     """单商品盘点结果（不可变）。
 
-    - ``status``：``ready`` / ``blocked``（``already_migrated`` 由后续编排表达）。
+    - ``status``：``ready`` / ``blocked`` / ``already_migrated``。
     - ``source_dir``：源根下目录条目名 = 受控占位身份（顶层唯一；名称安全可表示）。
     - ``product_key``：product.json 顶层 ``product_key`` 值（当它解析为字符串时），
       与 ``source_dir`` 精确核对；不一致/缺失/类型错时为 None 或保留原值供人工。
-    - ``issues``：排序（phase, code）且去重的问题；READY 时恒为空。
+    - ``issues``：排序（phase, code）且去重的问题。
     - ``snapshot``：仅 READY 商品携带（其 ``product_key`` 与 ``source_dir`` 严格
-      相等）；BLOCKED / ALREADY_MIGRATED 恒为 None。
+      相等）。
+
+    允许形态（不变量）：
+
+    - READY：issues 为空、snapshot 非空、``product_key == source_dir ==
+      snapshot.product_key``。
+    - BLOCKED：**至少一个 issue**、snapshot 恒为 None（``product_key`` 可空）。
+    - ALREADY_MIGRATED：issues 恒为空、snapshot 恒为 None；``product_key`` 可为
+      字符串（已迁移的 legacy key）或 None（后续编排仅在已确认迁移的上下文中构造
+      本状态，本阶段 ``run_inventory`` 不产出）。
     """
 
     status: ProductMigrationStatus
@@ -626,7 +647,18 @@ class ProductMigrationReport:
                     "ready product_key/snapshot must equal source_dir",
                     details={"field": "product_key", "reason": "key_mismatch"},
                 )
-        elif self.snapshot is not None:
+        elif self.status is ProductMigrationStatus.BLOCKED:
+            if not issues:
+                raise InvalidArgumentError(
+                    "blocked records must carry at least one issue",
+                    details={"field": "issues", "reason": "blocked_without_issue"},
+                )
+        elif issues:
+            raise InvalidArgumentError(
+                "already_migrated records must carry an empty issue list",
+                details={"field": "issues", "reason": "already_migrated_with_issue"},
+            )
+        if self.status is not ProductMigrationStatus.READY and self.snapshot is not None:
             raise InvalidArgumentError(
                 "only ready records may carry a snapshot",
                 details={"field": "snapshot", "reason": "snapshot_on_non_ready"},
@@ -650,8 +682,10 @@ class MigrationReport:
     """整树只读盘点结果（不可变）。
 
     - ``schema_version`` 固定为 ``SCHEMA_VERSION``。
-    - ``mode`` 透传请求运行模式；``source_products_root`` / ``target_data_root``
-      为校验后的 realpath 绝对路径（源一定存在；目标可能尚不存在）。
+    - ``source_products_root`` / ``target_data_root``：**调用方显式提供的清洗后
+      canonical absolute lexical 路径**（非空、绝对、无控制字符、normpath 后等于
+      自身）；本 DTO 构造**不做任何 IO / realpath**（不检查存在性、不解析符号链接）
+      ——``run_inventory`` 在执行时产出其 realpath 结果填入本 DTO。
     - ``root_issues``：顶层非候选条目问题（phase 恒为 root，排序去重）。
     - ``products``：按 ``source_dir`` 严格升序且无重复的单商品记录。
     """
@@ -668,10 +702,20 @@ class MigrationReport:
             raise TypeError("mode must be a MigrationRunMode member")
         for field in ("source_products_root", "target_data_root"):
             value = getattr(self, field)
-            if not isinstance(value, str) or not value or not os.path.isabs(value):
+            if not isinstance(value, str) or not value:
                 raise InvalidArgumentError(
                     "report roots must be absolute non-empty path strings",
                     details={"field": field, "reason": REASON_INVALID_TYPE},
+                )
+            if not os.path.isabs(value) or _has_any_control(value):
+                raise InvalidArgumentError(
+                    "report roots must be clean canonical absolute lexical paths",
+                    details={"field": field, "reason": REASON_NOT_CANONICAL_ABSOLUTE},
+                )
+            if os.path.normpath(value) != value:
+                raise InvalidArgumentError(
+                    "report roots must equal their own normpath",
+                    details={"field": field, "reason": REASON_NOT_CANONICAL_ABSOLUTE},
                 )
         if not isinstance(self.root_issues, tuple):
             object.__setattr__(self, "root_issues", tuple(self.root_issues))
