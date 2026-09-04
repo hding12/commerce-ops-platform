@@ -17,10 +17,13 @@ catalog_model/catalog_structure/runtime）。
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -242,36 +245,82 @@ def test_adapter_requires_explicit_injection_without_defaults() -> None:
 def test_importing_core_v2_does_not_load_legacy_modules() -> None:
     """导入 core.v2（含 legacy_adapter）不得带入真实旧模块。
 
-    在本定向测试进程中真实旧模块从未被导入，因此可同时验证
-    sys.modules 与包/模块命名空间都没有旧模块名。
+    全量回归中其它测试可能先导入旧 core 模块，污染当前 pytest 进程的
+    sys.modules；本测试因此不得依赖当前进程的模块初始状态或测试执行顺序，
+    也不得删除当前进程的 sys.modules 项。改为用 sys.executable 启动一个
+    全新 Python 子进程：仅在其中 import core.v2（含 legacy_adapter），随后
+    检查旧模块未进入该子进程的 sys.modules 与包/模块命名空间。结果以固定
+    的 JSON 正文 + 退出码回传，失败信息不读取或回显环境变量/路径/secrets。
     """
-    legacy_names = (
-        "normalize",
-        "title_engine",
-        "detail_plan",
-        "catalog_model",
-        "catalog_structure",
-        "runtime",
+    # core 包所在源码根（含 core 的父目录）作为子进程 cwd：`python -c` 会从
+    # cwd 解析 `import core`，使探测程序文本保持完全固定、不含任何动态内容。
+    src_root = str(Path(core.__file__).resolve().parent.parent)
+    proc = subprocess.run(
+        [sys.executable, "-c", _IMPORT_ISOLATION_PROBE],
+        cwd=src_root,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
     )
-    for module_name in (
-        "core.normalize",
-        "core.title_engine",
-        "core.detail_plan",
-        "core.catalog_model",
-        "core.catalog_structure",
-        "core.runtime",
-    ):
-        assert module_name not in sys.modules
-    for name in legacy_names:
-        assert not hasattr(core.v2, name)
-    import core.v2.legacy_adapter as mod
+    # 断言信息只回传固定 JSON 中的模块名；不回显 stderr/路径/环境变量。
+    assert proc.returncode == 0, (
+        "导入隔离探测子进程非零退出；导入 core.v2 疑似带回旧模块或子进程异常。"
+    )
+    payload = json.loads(proc.stdout)
+    assert payload.get("ok") is True, (
+        "导入 core.v2 不应加载旧模块，实际报告："
+        + json.dumps(payload, sort_keys=True)
+    )
 
-    for name in legacy_names:
-        assert not hasattr(mod, name)
-    # 不提供默认实例/自动发现表面。
-    assert not hasattr(mod, "default")
-    assert not hasattr(mod, "discover")
-    assert not hasattr(mod, "load")
+
+# 固定探测程序文本：在全新子进程中仅 import core.v2（含 legacy_adapter），
+# 检查旧模块名未进入 sys.modules 与包/模块命名空间；结果以 JSON + 退出码回传。
+# 文本不含任何环境变量/路径/secrets/业务数据引用。
+_IMPORT_ISOLATION_PROBE = """\
+import json
+import sys
+
+import core.v2
+import core.v2.legacy_adapter as mod
+
+_LEGACY_MODULES = (
+    "core.normalize",
+    "core.title_engine",
+    "core.detail_plan",
+    "core.catalog_model",
+    "core.catalog_structure",
+    "core.runtime",
+)
+_LEGACY_SHORT = (
+    "normalize",
+    "title_engine",
+    "detail_plan",
+    "catalog_model",
+    "catalog_structure",
+    "runtime",
+)
+
+loaded_modules = [name for name in _LEGACY_MODULES if name in sys.modules]
+leaked_core_v2 = [name for name in _LEGACY_SHORT if hasattr(core.v2, name)]
+leaked_adapter = [name for name in _LEGACY_SHORT if hasattr(mod, name)]
+surface = [name for name in ("default", "discover", "load") if hasattr(mod, name)]
+
+ok = not (loaded_modules or leaked_core_v2 or leaked_adapter or surface)
+print(
+    json.dumps(
+        {
+            "ok": ok,
+            "loaded_modules": loaded_modules,
+            "leaked_core_v2": leaked_core_v2,
+            "leaked_adapter": leaked_adapter,
+            "surface": surface,
+        },
+        sort_keys=True,
+    )
+)
+sys.exit(0 if ok else 1)
+"""
 
 
 # ---------------------------------------------------------------------------
