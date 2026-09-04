@@ -58,6 +58,7 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 - 所有开发与自动测试显式设置临时 `COMMERCE_OPS_DATA_ROOT` 与 `COMMERCE_OPS_SECRETS_ROOT`。
 - 生产写门禁：见上节；服务重启不能绕过 enable-writes。
 - 测试入口：平台包 `uv run --project commerce-ops pytest -q`；各项目保留既有测试命令并需全量回归；Stage 0 安全扫描测试 `python -m unittest discover -s scripts/security/tests -v`。实施细节以实施计划为准。
+- 涉及界面信息架构、交互流程、组件布局或视觉实现时，必须先使用相关人机交互 Skill `ui-ux-pro-max` 和前端设计 Skill `frontend-design` 完成设计审查，再进入代码实施；不得跳过设计 Skill 直接堆叠页面功能。
 - Web 能力必须经**真实浏览器**点击/输入/上传/拖拽/刷新持久化验证；HTML 字符串断言只能作为低层测试。
 - 每阶段先写失败测试再实现；Codex 审查补丁、越界写入、全量测试与真实浏览器交互。
 
