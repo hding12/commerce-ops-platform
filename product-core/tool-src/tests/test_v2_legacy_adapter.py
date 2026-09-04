@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -121,6 +122,45 @@ def _chain_of_dicts(depth: int) -> dict[str, object]:
         node = child
     node["leaf"] = 1
     return root
+
+
+class _ExplodingItemsMapping(Mapping):
+    """小型爆炸 Mapping：遍历 items() 时抛任意异常（非海量输入）。"""
+
+    def __getitem__(self, key: str) -> object:
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+    def items(self):
+        raise RuntimeError("TOKEN-MAP-ITER-BOOM")
+
+
+class _SelfRecursingItemsMapping(Mapping):
+    """小型爆炸 Mapping：items() 自递归触发 RecursionError。"""
+
+    def __getitem__(self, key: str) -> object:
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+    def items(self):
+        return self.items()
+
+
+class _ExplodingIterSequence(list):
+    """小型爆炸 Sequence：__iter__ 抛任意异常（非海量输入）。"""
+
+    def __iter__(self):
+        raise RuntimeError("TOKEN-SEQ-ITER-BOOM")
 
 
 # ---------------------------------------------------------------------------
@@ -681,3 +721,154 @@ def test_concurrent_calls_share_no_mutable_state() -> None:
     with ThreadPoolExecutor(max_workers=8) as pool:
         outcomes = list(pool.map(run, range(task_count)))
     assert outcomes == [(i, i * i) for i in range(task_count)]
+
+
+# ---------------------------------------------------------------------------
+# 验收补充：每公开方法恰好一次调用 / 失败不重试
+# ---------------------------------------------------------------------------
+
+
+def test_each_public_method_calls_its_callable_exactly_once() -> None:
+    counts: dict[str, int] = {"n": 0, "t": 0, "d": 0, "c": 0}
+
+    def norm(facts: object) -> dict[str, object]:
+        counts["n"] += 1
+        return {"ok": True}
+
+    def titl(facts: object) -> str:
+        counts["t"] += 1
+        return "Título"
+
+    def det(facts: object) -> dict[str, object]:
+        counts["d"] += 1
+        return {"ok": True}
+
+    def cat(catalog: object) -> dict[str, object]:
+        counts["c"] += 1
+        return {"ok": True}
+
+    adapter = LegacyCoreAdapter(
+        normalize_facts=norm,
+        build_full_title=titl,
+        build_detail_plan=det,
+        validate_catalog=cat,
+    )
+    assert counts == {"n": 0, "t": 0, "d": 0, "c": 0}
+    adapter.normalize_facts({})
+    assert counts == {"n": 1, "t": 0, "d": 0, "c": 0}
+    adapter.build_full_title({})
+    adapter.build_detail_plan({})
+    adapter.validate_catalog({})
+    # 每个公开方法只调用一次对应 callable：无重复调用、无额外派发。
+    assert counts == {"n": 1, "t": 1, "d": 1, "c": 1}
+
+
+def test_callable_failure_is_never_retried() -> None:
+    attempts: dict[str, int] = {"n": 0, "t": 0, "d": 0, "c": 0}
+
+    def fail_normalize(facts: object) -> dict[str, object]:
+        attempts["n"] += 1
+        raise RuntimeError("TOKEN-NO-RETRY-N")
+
+    def fail_title(facts: object) -> str:
+        attempts["t"] += 1
+        raise RuntimeError("TOKEN-NO-RETRY-T")
+
+    def fail_detail(facts: object) -> dict[str, object]:
+        attempts["d"] += 1
+        raise RuntimeError("TOKEN-NO-RETRY-D")
+
+    def fail_catalog(catalog: object) -> dict[str, object]:
+        attempts["c"] += 1
+        raise RuntimeError("TOKEN-NO-RETRY-C")
+
+    adapter = LegacyCoreAdapter(
+        normalize_facts=fail_normalize,
+        build_full_title=fail_title,
+        build_detail_plan=fail_detail,
+        validate_catalog=fail_catalog,
+    )
+    calls = (
+        (CAP_NORMALIZE_FACTS, adapter.normalize_facts),
+        (CAP_BUILD_FULL_TITLE, adapter.build_full_title),
+        (CAP_BUILD_DETAIL_PLAN, adapter.build_detail_plan),
+        (CAP_VALIDATE_CATALOG, adapter.validate_catalog),
+    )
+    for _ in range(2):
+        for capability, call in calls:
+            with pytest.raises(InvalidStateError) as exc:
+                call({})
+            assert exc.value.details.get("capability") == capability
+            assert exc.value.details.get("reason") == REASON_CALLABLE_FAILED
+    # 每次调用恰有一次尝试；失败包装后绝不自动重试。
+    assert attempts == {"n": 2, "t": 2, "d": 2, "c": 2}
+
+
+# ---------------------------------------------------------------------------
+# 验收补充：自定义容器遍历异常 / RecursionError 统一安全包装
+# ---------------------------------------------------------------------------
+
+
+def test_custom_container_iteration_errors_are_wrapped_safely() -> None:
+    adapter = build_adapter()
+    # 输入侧：任意异常（Mapping.items / Sequence.__iter__）→ 固定包装。
+    for payload in (
+        {"boom": _ExplodingItemsMapping()},
+        {"boom": _ExplodingIterSequence([1, 2])},
+    ):
+        with pytest.raises(InvalidArgumentError) as exc:
+            adapter.normalize_facts(payload)
+        err = exc.value
+        assert err.code is ErrorCode.INVALID_ARGUMENT
+        assert err.details.get("capability") == CAP_NORMALIZE_FACTS
+        assert err.details.get("reason") == REASON_INPUT_UNSAFE
+        public = repr(err.to_public())
+        assert "BOOM" not in public
+        assert "boom" not in public
+
+    # 输入侧：RecursionError 同样包装（小型自递归 items()，非海量输入）。
+    with pytest.raises(InvalidArgumentError) as exc2:
+        adapter.normalize_facts({"boom": _SelfRecursingItemsMapping()})
+    assert exc2.value.details.get("reason") == REASON_INPUT_UNSAFE
+    assert "boom" not in repr(exc2.value.to_public())
+
+    # 输出侧：旧 callable 返回含爆炸容器的 Mapping → 固定安全包装。
+    out_adapter = build_adapter(
+        normalize=lambda facts: {"boom": _ExplodingItemsMapping()}
+    )
+    with pytest.raises(InvalidStateError) as exc3:
+        out_adapter.normalize_facts({})
+    assert exc3.value.code is ErrorCode.INVALID_STATE
+    assert exc3.value.details.get("reason") == REASON_RESULT_UNSAFE
+    assert "BOOM" not in repr(exc3.value.to_public())
+
+
+# ---------------------------------------------------------------------------
+# 验收补充：构造后不可变
+# ---------------------------------------------------------------------------
+
+
+def test_adapter_is_immutable_after_construction() -> None:
+    adapter = build_adapter()
+    for attr in (
+        "_normalize_impl",
+        "_title_impl",
+        "_detail_impl",
+        "_catalog_impl",
+        "_frozen",
+        "_brand_new_attr",
+    ):
+        with pytest.raises(AttributeError):
+            setattr(adapter, attr, lambda facts: {"hacked": True})  # type: ignore[arg-type]
+    # 原注入 callable 未被替换：行为与错误包装均不变。
+    assert adapter.normalize_facts({}) == {
+        "title": "Calzas deportivas de mujer",
+        "ok": True,
+    }
+    assert adapter.build_full_title({}) == "Calzas deportivas de mujer — pack x2"
+    assert adapter.build_detail_plan({})["ok"] is True
+    assert adapter.validate_catalog({}) == {"ok": True, "issues": []}
+    with pytest.raises(InvalidStateError) as exc:
+        bad = build_adapter(title=lambda facts: None)  # type: ignore[return-value]
+        bad.build_full_title({})
+    assert exc.value.details.get("reason") == REASON_RESULT_MALFORMED

@@ -26,7 +26,11 @@ catalog_model/catalog_structure/runtime 等），本模块只依赖标准库与
   正文文本内容。
 - 旧 callable 抛出的任何 Exception 统一包装为安全 ``InvalidStateError``：
   ``details`` 只含固定受控 ``capability``/``reason``，不回显异常 repr、输入
-  正文、路径或任意用户 key；``raise ... from None`` 不保留 cause 链。
+  正文、路径或任意用户 key；``raise ... from None`` 不保留 cause 链。每次
+  公开方法调用**恰好一次**调用对应注入 callable，失败不自动重试。
+- 输入/输出的有界拷贝期间，自定义 Mapping/Sequence 遍历可能抛出任意异常
+  （含 ``RecursionError``），同样按对应固定 reason 包装为安全错误，不回显
+  异常正文。
 - Adapter 不生成/拆解/推断/修改 ``internal_sku``，不写 Product/Revision/
   store，不调用渠道 API；title 只表示未按渠道裁剪的完整标题，不暴露
   ``trim_title_for_channel``；normalize 输出只作建议/兼容结果，不直接构造
@@ -223,7 +227,11 @@ def _reject_forbidden_fields(value: Any, capability: str) -> None:
 
 
 def _prepare_input(capability: str, value: Any) -> Any:
-    """校验输入根必须是 Mapping 并做有界 JSON 安全拷贝。"""
+    """校验输入根必须是 Mapping 并做有界 JSON 安全拷贝。
+
+    拷贝期间自定义 Mapping/Sequence 的遍历可能抛出任意异常（含
+    RecursionError），统一包装为固定安全 InvalidArgumentError。
+    """
     if not isinstance(value, Mapping):
         raise InvalidArgumentError(
             _MSG_INPUT_ROOT,
@@ -234,7 +242,8 @@ def _prepare_input(capability: str, value: Any) -> Any:
         ) from None
     try:
         return _bounded_json_copy(value)
-    except _UnsafePayload:
+    except Exception:
+        # 含内部 _UnsafePayload 哨兵与任意容器遍历异常/RecursionError。
         raise InvalidArgumentError(
             _MSG_INPUT_UNSAFE,
             details={
@@ -263,10 +272,15 @@ def _invoke_legacy(
 def _finalize_result(
     capability: str, raw: Any, *, expect_mapping: bool
 ) -> Any:
-    """校验旧返回值：有界 JSON 安全拷贝 + 最小固定形状 + 字段隔离。"""
+    """校验旧返回值：有界 JSON 安全拷贝 + 最小固定形状 + 字段隔离。
+
+    拷贝期间自定义 Mapping/Sequence 的遍历可能抛出任意异常（含
+    RecursionError），统一包装为固定安全 InvalidStateError。
+    """
     try:
         copied = _bounded_json_copy(raw)
-    except _UnsafePayload:
+    except Exception:
+        # 含内部 _UnsafePayload 哨兵与任意容器遍历异常/RecursionError。
         raise InvalidStateError(
             _MSG_RESULT_UNSAFE,
             details={
@@ -311,16 +325,25 @@ class LegacyCoreAdapter:
     由 Composition 显式注入四个纯内存 callable（见 ``__init__``）；本类不
     提供默认实现、不自动发现、不读取任何字典/文件/环境。所有方法只接受
     JSON 安全的有界内存 Mapping，并执行输入/输出拷贝、形状校验、异常包装
-    与渠道/运营/SKU 字段隔离。实例只含注入 callable（构造后不再可变），
-    方法调用不共享可变状态，可安全并发使用。
+    与渠道/运营/SKU 字段隔离。实例只含注入 callable，构造后不可变
+    （``__setattr__`` 拒绝后续赋值与新增属性），方法调用不共享可变状态，
+    可安全并发使用。
     """
 
     __slots__ = (
+        "_frozen",
         "_normalize_impl",
         "_title_impl",
         "_detail_impl",
         "_catalog_impl",
     )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if getattr(self, "_frozen", False):
+            raise AttributeError(
+                "LegacyCoreAdapter is immutable after construction"
+            )
+        object.__setattr__(self, name, value)
 
     def __init__(
         self,
@@ -330,18 +353,27 @@ class LegacyCoreAdapter:
         build_detail_plan: _CapabilityCallable,
         validate_catalog: _CapabilityCallable,
     ) -> None:
-        self._normalize_impl = _require_callable(
-            "normalize_facts", normalize_facts
+        object.__setattr__(
+            self,
+            "_normalize_impl",
+            _require_callable("normalize_facts", normalize_facts),
         )
-        self._title_impl = _require_callable(
-            "build_full_title", build_full_title
+        object.__setattr__(
+            self,
+            "_title_impl",
+            _require_callable("build_full_title", build_full_title),
         )
-        self._detail_impl = _require_callable(
-            "build_detail_plan", build_detail_plan
+        object.__setattr__(
+            self,
+            "_detail_impl",
+            _require_callable("build_detail_plan", build_detail_plan),
         )
-        self._catalog_impl = _require_callable(
-            "validate_catalog", validate_catalog
+        object.__setattr__(
+            self,
+            "_catalog_impl",
+            _require_callable("validate_catalog", validate_catalog),
         )
+        object.__setattr__(self, "_frozen", True)
 
     def normalize_facts(
         self, facts: Mapping[str, object]
