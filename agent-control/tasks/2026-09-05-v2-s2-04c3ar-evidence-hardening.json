@@ -1,0 +1,60 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-05-v2-s2-04c3ar-evidence-hardening",
+  "project_dir": "commerce-ops",
+  "objective": "修复 C3A 验收发现：数据库层 run completed 门禁必须同时校验逐商品行数等于 product_count 且全部 completed；迁移证据身份与 Repository 查询键不得静默 trim 首尾空白。",
+  "mode": "write",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/run_evidence.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migration_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/tests/test_product_v1_migration_run_contracts.py",
+    "commerce-ops/tests/test_product_v1_migration_run_schema.py",
+    "commerce-ops/tests/test_sqlite_product_v1_migration_repository.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests/test_product_v1_migration_run_contracts.py",
+      "commerce-ops/tests/test_product_v1_migration_run_schema.py",
+      "commerce-ops/tests/test_sqlite_product_v1_migration_repository.py"
+    ],
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "migration 6 的 run completed trigger 必须要求 migration_product_evidence 行数精确等于 product_count 且每行 status=completed；零行、缺行、多行或任一非 completed 均拒绝，run 保持 pending",
+    "新增直接 SQL schema 测试覆盖 product_count 大于实际 completed 行数时拒绝完成，不能只依赖 Repository 前置检查",
+    "MigrationRunIntent 与 MigrationProductEvidence 的 run_id/product_key/mutation_id/revision_id 输入只要含任意首尾或内部空白就拒绝，不得 trim 后接受；Repository 的所有查询/转换键同样拒绝 padded 值",
+    "新增 DTO 与 Repository 测试覆盖首尾空白拒绝及零写副作用；不改变合法标识、状态机、表列或公开方法",
+    "不得改写 migration 1-5；除修正 migration 6 当前未合入实现及上述测试外不得扩大范围；定向与全量测试退出码 0"
+  ]
+}
