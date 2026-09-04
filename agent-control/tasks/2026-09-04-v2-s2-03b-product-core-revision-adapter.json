@@ -1,0 +1,72 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-03b-product-core-revision-adapter",
+  "project_dir": "commerce-ops",
+  "objective": "实现 S2-03B Product Core Revision Adapter：commerce-ops 直接导入 product-core，将 V2 Product codec 与既有 RevisionSnapshotRepository 两阶段文件持久化组合为稳定 Python 适配层。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "commerce-ops/src/commerce_ops/adapters/__init__.py",
+    "commerce-ops/src/commerce_ops/adapters/product_core/__init__.py",
+    "commerce-ops/src/commerce_ops/adapters/product_core/revision_adapter.py",
+    "commerce-ops/tests/test_product_core_revision_adapter.py",
+    "product-core/tool-src/src/runtime/__init__.py",
+    "product-core/tool-src/src/runtime/v2_product_store.py",
+    "product-core/tool-src/tests/test_v2_product_store.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core/app-src",
+    "product-core/tool-src/src/core",
+    "product-core/tool-src/src/runtime/product_store.py",
+    "commerce-ops/src/commerce_ops/application",
+    "commerce-ops/src/commerce_ops/infrastructure/files",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "lock",
+      "--project",
+      "commerce-ops"
+    ],
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests/test_product_core_revision_adapter.py"
+    ],
+    [
+      "product-core/.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "product-core/tool-src/tests/test_v2_product_store.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "commerce-ops 显式声明对本 monorepo product-core/tool-src 的直接 Python 包依赖并生成可复现 uv.lock；禁止 sys.path 拼接、shell 调 CLI、HTTP 回环或复制 core.v2 模型",
+    "在 product-core runtime.v2_product_store 增加最小 public factory/decoder，可只凭 product_json 与 media_manifest_json 安全重建 V2ProductRevisionContent 并 decode；referenced_blob_sha256s 必须从已严格校验 manifest 派生，不能由 commerce-ops 重复解析或信任调用方",
+    "新增 ProductCoreRevisionAdapter，构造时注入 RevisionSnapshotRepository；提供 make_snapshot(product, revision_id)、plan、stage、promote、discard_staged、get(product_key, revision_id) 的小而明确接口",
+    "make_snapshot 使用 product-core encode_product_revision 生成 canonical product.json/media-manifest，再构造 commerce-ops RevisionSnapshot；product_key 必须来自 Product，不允许调用方覆盖；revision_id 由调用方显式提供",
+    "plan/stage/promote/discard_staged 只委托既有 RevisionSnapshotRepository 两阶段语义；Adapter 不直接读写路径、环境、SQLite 或媒体 Blob，不绕过既有原子/幂等/路径防护",
+    "get 不存在返回 None；存在时通过 product-core public decoder 严格校验两份文档与逐 SHA filename 集合后返回 Product，损坏/不一致内容 fail-closed，不静默修复",
+    "错误沿用 core.v2 与 commerce-ops 既有安全错误，不回显文档正文、路径或对象 repr；不修改旧 runtime.product_store、core.v2 模型、RevisionFileRepository 或 RevisionSnapshot 合同",
+    "测试覆盖 canonical snapshot、fake repository 精确委托、stage/promote/get 往返、同内容幂等、异内容冲突透传、缺失返回 None、坏 manifest/product mismatch 拒绝、无 HTTP/shell/sys.path；只做临时数据根文件集成，不读取正式 workspace",
+    "只修改 allowlist；定向测试全绿并报告退出码、越界检查、锁文件变化、已知风险和敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}
