@@ -1,0 +1,64 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-01b2-product-type-registry",
+  "project_dir": "product-core",
+  "objective": "实现 S2-01B2 声明式 Product Type Definition、严格 JSON 映射加载与不可变 Registry；只校验定义自身一致性，不校验或修改 Product 实例。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "product-core/tool-src/src/core/product_types/__init__.py",
+    "product-core/tool-src/src/core/product_types/definition.py",
+    "product-core/tool-src/src/core/product_types/serialization.py",
+    "product-core/tool-src/src/core/product_types/registry.py",
+    "product-core/tool-src/tests/test_v2_product_type_definition.py",
+    "product-core/tool-src/tests/test_v2_product_type_serialization.py",
+    "product-core/tool-src/tests/test_v2_product_type_registry.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "commerce-ops",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core/app-src",
+    "product-core/tool-src/src/runtime",
+    "product-core/tool-src/src/core/v2",
+    "product-core/tool-src/src/core/catalog_model.py",
+    "product-core/tool-src/src/core/catalog_structure.py",
+    "product-core/tool-src/pyproject.toml"
+  ],
+  "verification_commands": [
+    [
+      "../.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "tests/test_v2_product_type_definition.py",
+      "tests/test_v2_product_type_serialization.py",
+      "tests/test_v2_product_type_registry.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "新增纯标准库、frozen+slots 的 ProductTypeDefinition、FieldDefinition、EnumOptionDefinition、DimensionPolicy、CopyRules、MediaRequirements 及必要受控枚举；所有传入集合固化为 tuple/frozenset/只读映射，构造后不可变",
+    "ProductTypeDefinition 至少保存稳定 product_type_key、2-5 位大写 sku_category_code、es-CL 正式名称、中文界面名称、definition_schema_version、adapter_version、字段定义、color/size 维度策略、Style/Variant 唯一性策略、基础文案规则和媒体最低要求",
+    "字段作用域仅 PRODUCT/STYLE/VARIANT；字段类型仅 TEXT/INTEGER/DECIMAL/BOOLEAN/ENUM/MULTI_ENUM/MEASUREMENT/RANGE/DURATION/IDENTIFIER；每个 FieldDefinition 明确 allowed_states、required、类型专属约束及中西文说明，不以 None 或魔法字符串表达状态",
+    "字段定义 fail-closed：稳定 lowercase snake_case field_key；同一类型内 field_key 唯一；required 字段不能允许以 UNSET/NOT_APPLICABLE 绕过；PRODUCT 作用域不得允许 INHERIT；非 PRODUCT 作用域只有显式允许时才能 INHERIT",
+    "类型专属约束互斥且完整：TEXT 长度；INTEGER/DECIMAL 数值边界；ENUM/MULTI_ENUM 非空且 code 唯一的受控选项；MEASUREMENT/RANGE/DURATION 非空标准单位与允许单位；IDENTIFIER 可选 scheme 白名单；不适用约束出现在错误字段类型时拒绝定义",
+    "数值边界使用 S2-01B1 DecimalValue，不接受 binary float 或隐式字符串小数；最小值不得大于最大值；标准单位必须包含于允许单位且单位只作为稳定代码，不在 B2 做换算",
+    "维度策略只声明首版固定 color/size 的 required/optional/not_used 使用方式；非法维度、重复维度或与 Variant 唯一性引用不一致时拒绝定义，不扩展新维度",
+    "媒体合同不得降低 V2 基础门槛：每个活动 Variant 恰有 1 张主图、至少 1 张详情图，输入图片最小边至少 800px 且只允许方图或竖图；定义只能提高可提高的最低门槛，不能放宽基础规则",
+    "严格 mapping/JSON loader 使用固定 schema 与精确字段集合；拒绝未知/缺失字段、重复 JSON key、坏 enum、坏版本、坏引用、错误类型与非 canonical B1 值；错误统一为既有 DomainError/ValidationFailedError，不回显任意 object key、路径、输入正文或异常 repr",
+    "canonical serializer 输出稳定字段顺序语义；字段、枚举选项、单位和定义输入顺序变化不得改变 canonical JSON；serialize-deserialize-serialize 必须逐字相同",
+    "ProductTypeRegistry 构造后不可变；按 (product_type_key, adapter_version) 精确 get/require；未知版本 fail-closed；同一精确版本、跨版本 sku_category_code 冲突、重复 field/enum code 均拒绝注册；不得自动回退 latest 或静默升级历史 Revision",
+    "Registry 可显式列出某 product_type_key 的版本并按确定性版本键排序，但 B2 不自行解释 semver、不选择 current/latest、不读取目录或环境；文件发现、激活策略与兼容性迁移留给后续 Composition/Application",
+    "测试至少用两个纯内存合成类型：一个使用 color+size 与继承，一个不使用维度并合法允许 NOT_APPLICABLE；覆盖每类字段类型、定义不可变、全部坏引用/冲突/媒体降级、严格错误不泄露和 canonical 往返",
+    "不实现 Product Validator、有效值解析、Product 修改、单位换算、SKU 分配、持久化、文件扫描、正式 Product Type 配置或旧 Runtime Adapter；不导入 runtime/Application/FastAPI/SQLite/网络模块",
+    "测试禁止条件 skip、sleep、网络、文件 I/O 或 except Exception/pass；只修改 allowlist；定向与 product-core tool 全量测试全绿；报告实际修改、命令退出码、已知风险、越界检查及敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}
