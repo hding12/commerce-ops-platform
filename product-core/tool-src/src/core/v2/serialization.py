@@ -1,4 +1,4 @@
-"""core.v2 确定性 canonical 序列化与严格反序列化（S2-01A，验收修正版）。
+"""core.v2 确定性 canonical 序列化与严格反序列化（S2-01A，S2-01B1 扩展）。
 
 合同要点：
 
@@ -11,6 +11,9 @@
   缺失必填键、坏 enum、重复键（JSON 层用 object_pairs_hook 检测）、类型漂移
   与内容非法一律 fail-closed，抛出带稳定 code/字段路径的安全 ``DomainError``。
   duplicate_key 错误使用**固定安全 message**，绝不回显任意输入键文本。
+- S2-01B1：FieldValue 的 VALUE 若携带结构化值对象，canonical JSON 使用固定
+  ``kind`` 判别 + 精确字段集合（见 values.py）；严格反序列化拒绝未知 kind、
+  非 canonical 十进制文本、重复枚举与 float 数字，不产生精度损失。
 - FieldValue 不保存 raw_input：Revision 只含最终 es-CL 规范值与声明状态。
 - 不读取文件/网络/SQLite；SKU 字符串只透传校验，不拆解推导事实。
 """
@@ -43,6 +46,11 @@ from .models import (
     SupplementalFact,
     Variant,
     VariantDims,
+)
+from .values import (
+    STRUCTURED_VALUE_TYPES,
+    structured_value_from_dict,
+    structured_value_to_dict,
 )
 
 _PRODUCT_KEYS: Final[tuple[str, ...]] = (
@@ -84,8 +92,8 @@ def formal_text_to_dict(value: FormalText) -> dict[str, str]:
 def field_value_to_dict(value: FieldValue) -> dict[str, object]:
     if isinstance(value.value, FormalText):
         encoded: object = formal_text_to_dict(value.value)
-    elif isinstance(value.value, tuple):
-        encoded = list(value.value)
+    elif isinstance(value.value, STRUCTURED_VALUE_TYPES):
+        encoded = structured_value_to_dict(value.value)
     else:
         encoded = value.value
     return {"state": value.state.value, "value": encoded}
@@ -231,9 +239,13 @@ def _parse_formal_text(node: object, path: str) -> FormalText:
 
 
 def _parse_declared_value(node: object, path: str) -> object:
-    """VALUE 值解析：FormalText dict（{locale, value}）→ FormalText，其余原样。"""
-    if isinstance(node, dict) and set(node) == set(_FORMAL_TEXT_KEYS):
-        return _parse_formal_text(node, path)
+    """VALUE 值解析：FormalText dict（{locale, value}）→ FormalText；
+    带 ``kind`` 判别 → 结构化值对象；其余原样交给 FieldValue 域校验。"""
+    if isinstance(node, dict):
+        if set(node) == set(_FORMAL_TEXT_KEYS):
+            return _parse_formal_text(node, path)
+        if "kind" in node:
+            return structured_value_from_dict(node, path)
     return node
 
 

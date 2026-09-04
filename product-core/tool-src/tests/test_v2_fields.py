@@ -1,8 +1,9 @@
-"""S2-01A core.v2 字段/错误/枚举定向测试（验收修正版，先写后实现）。
+"""S2-01A/01B1 core.v2 字段/错误/枚举定向测试（先写后实现）。
 
 覆盖：稳定错误模型、四态 FieldValue 正反例（无 raw_input）、es-CL 正式文本、
 EffectiveFieldValue/确定性继承链（UNSET≠INHERIT，目标缺失/UNSET 不透传）、
-以及 core.v2 纯领域导入边界。
+S2-01B1 VALUE 值域（只接受 FormalText/严格 int/严格 bool/结构化值对象，
+移除 float 与裸 list/tuple/dict）、以及 core.v2 纯领域导入边界。
 测试不使用条件 skip/sleep/网络/文件 I/O，不使用 except Exception/pass。
 """
 
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+from decimal import Decimal
 
 import pytest
 
@@ -40,6 +42,15 @@ from core.v2.fields import (
     FieldValue,
     FormalText,
     resolve_field_chain,
+)
+from core.v2.values import (
+    DecimalValue,
+    DurationValue,
+    EnumValue,
+    IdentifierValue,
+    MeasurementValue,
+    MultiEnumValue,
+    RangeValue,
 )
 
 
@@ -222,12 +233,41 @@ def test_value_state_positive() -> None:
     fv = FieldValue(FieldState.VALUE, value=FormalText("Nike"))
     assert fv.state is FieldState.VALUE
     assert fv.value == FormalText("Nike")
-    # 标量值与列表值（稳定代码/候选项）也允许。
-    assert FieldValue(FieldState.VALUE, value=6).value == 6
+    # 标量：严格 int（排除 bool）与严格 bool。
+    int_fv = FieldValue(FieldState.VALUE, value=6)
+    assert int_fv.value == 6
+    assert type(int_fv.value) is int
     assert FieldValue(FieldState.VALUE, value=True).value is True
-    assert FieldValue(FieldState.VALUE, value=2.5).value == 2.5
-    fv_list = FieldValue(FieldState.VALUE, value=["negro", "gris oscuro"])
-    assert fv_list.value == ("negro", "gris oscuro")  # 列表归一为不可变元组
+    # S2-01B1：结构化值必须以类型化值对象出现。
+    dec_fv = FieldValue(FieldState.VALUE,
+                        value=DecimalValue(Decimal("12.50")))
+    assert dec_fv.value == DecimalValue(Decimal("12.5"))
+    assert dec_fv.value.text == "12.5"  # type: ignore[union-attr]
+    enum_fv = FieldValue(FieldState.VALUE,
+                         value=EnumValue("negro", FormalText("Negro")))
+    assert enum_fv.value.code == "negro"  # type: ignore[union-attr]
+    multi = MultiEnumValue([
+        EnumValue("negro", FormalText("Negro")),
+        EnumValue("gris_oscuro", FormalText("Gris oscuro")),
+    ])
+    multi_fv = FieldValue(FieldState.VALUE, value=multi)
+    assert [item.code for item in multi_fv.value.items] == \
+        ["gris_oscuro", "negro"]  # type: ignore[union-attr]
+    meas_fv = FieldValue(
+        FieldState.VALUE,
+        value=MeasurementValue(DecimalValue(Decimal("180")), "g"))
+    assert meas_fv.value.amount == DecimalValue(Decimal("180.00"))  # type: ignore[union-attr]
+    range_fv = FieldValue(
+        FieldState.VALUE,
+        value=RangeValue(DecimalValue(Decimal("60")),
+                         DecimalValue(Decimal("90")), unit_code="cm"))
+    assert range_fv.value.minimum.text == "60"  # type: ignore[union-attr]
+    dur_fv = FieldValue(
+        FieldState.VALUE,
+        value=DurationValue(DecimalValue(Decimal("30")), "min"))
+    assert dur_fv.value.unit_code == "min"  # type: ignore[union-attr]
+    id_fv = FieldValue(FieldState.VALUE, value=IdentifierValue("007"))
+    assert id_fv.value.value == "007"  # type: ignore[union-attr]
 
 
 def test_empty_states_positive() -> None:
@@ -273,7 +313,28 @@ def test_value_domain_rejects_untyped_and_unsafe_values() -> None:
     with pytest.raises(InvalidArgumentError):
         FieldValue(FieldState.VALUE, value=float("inf"))
     with pytest.raises(InvalidArgumentError):
+        FieldValue(FieldState.VALUE, value=float("2.5"))  # binary float 移除
+    with pytest.raises(InvalidArgumentError):
         FieldValue(FieldState.VALUE, value=FormalText("Poliéster 聚酯"))
+    # Decimal/int/str 不得隐式包装成结构化对象。
+    with pytest.raises(InvalidArgumentError):
+        FieldValue(FieldState.VALUE, value=Decimal("2.5"))
+    with pytest.raises(InvalidArgumentError):
+        FieldValue(FieldState.VALUE, value=[DecimalValue(Decimal("1"))])
+
+
+def test_value_domain_rejects_bare_collections_and_nested_shapes() -> None:
+    # S2-01B1：移除裸 list/tuple；多选必须用 MultiEnumValue。
+    with pytest.raises(InvalidArgumentError):
+        FieldValue(FieldState.VALUE, value=["negro", "gris oscuro"])
+    with pytest.raises(InvalidArgumentError):
+        FieldValue(FieldState.VALUE, value=("negro",))
+    with pytest.raises(InvalidArgumentError):
+        FieldValue(FieldState.VALUE, value=[])
+    with pytest.raises(InvalidArgumentError):
+        FieldValue(FieldState.VALUE, value=[1, [2]])
+    with pytest.raises(InvalidArgumentError):
+        FieldValue(FieldState.VALUE, value=[FormalText("Negro")])
 
 
 def test_value_domain_rejects_non_state_instances() -> None:
@@ -283,7 +344,28 @@ def test_value_domain_rejects_non_state_instances() -> None:
         FieldValue(FieldState.VALUE, value=FormalText("x"), raw_input=3)  # type: ignore[call-arg]
 
 
-def test_list_tokens_are_formal_es_values() -> None:
+def test_effective_field_value_supports_structured_values() -> None:
+    eff = EffectiveFieldValue(EffectiveState.VALUE,
+                              value=DecimalValue(Decimal("12.5")),
+                              origin_scope=FieldScope.PRODUCT)
+    assert eff.value == DecimalValue(Decimal("12.50"))  # type: ignore[union-attr]
+    eff_enum = EffectiveFieldValue(
+        EffectiveState.VALUE,
+        value=EnumValue("negro", FormalText("Negro")),
+        origin_scope=FieldScope.STYLE)
+    assert eff_enum.value.code == "negro"  # type: ignore[union-attr]
+    # 有效值同样拒绝 float/裸集合。
+    with pytest.raises(InvalidArgumentError):
+        EffectiveFieldValue(EffectiveState.VALUE, value=2.5,
+                            origin_scope=FieldScope.PRODUCT)
+    with pytest.raises(InvalidArgumentError):
+        EffectiveFieldValue(EffectiveState.VALUE, value=["a"],
+                            origin_scope=FieldScope.PRODUCT)
+
+
+def test_bare_list_values_are_rejected_regardless_of_content() -> None:
+    # S2-01B1：裸 list 不是合法 VALUE（必须用 MultiEnumValue/结构化对象），
+    # 与内容是否 es-CL 无关。
     with pytest.raises(InvalidArgumentError):
         FieldValue(FieldState.VALUE, value=["黑色", "negro"])
     with pytest.raises(InvalidArgumentError):
@@ -518,8 +600,8 @@ def test_resolve_chain_rejects_out_of_chain_scopes() -> None:
 # --------------------------------------------------------------------------
 
 _ALLOWED_IMPORT_ROOTS = frozenset({
-    "__future__", "abc", "collections", "copy", "dataclasses", "enum",
-    "json", "math", "re", "typing", "types", "unicodedata",
+    "__future__", "abc", "collections", "copy", "dataclasses", "decimal",
+    "enum", "json", "math", "re", "typing", "types", "unicodedata",
 })
 _FORBIDDEN_IMPORT_ROOTS = frozenset({
     "os", "sys", "io", "pathlib", "sqlite3", "sqlite", "http", "socket",
@@ -537,6 +619,7 @@ def test_core_v2_modules_only_import_pure_stdlib() -> None:
         core.v2.fields,
         core.v2.models,
         core.v2.serialization,
+        core.v2.values,
     ]
     assert modules[1:]  # 全部子模块均可导入
     for module in modules:

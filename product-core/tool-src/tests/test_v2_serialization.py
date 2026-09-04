@@ -1,14 +1,16 @@
-"""S2-01A core.v2 确定性 canonical 序列化/严格反序列化测试（验收修正版）。
+"""S2-01A/01B1 core.v2 确定性 canonical 序列化/严格反序列化测试（先写后实现）。
 
 覆盖：正式身份（product_type_key/adapter_version/legacy_key）往返、层级/声明态/
 维度/生命周期/媒体引用/补充事实保留、输入顺序无关确定性、未知字段/坏 enum/
-重复键/类型漂移 fail-closed、duplicate_key 不回显输入、FieldValue 无 raw_input。
+重复键/类型漂移 fail-closed、duplicate_key 不回显输入、FieldValue 无 raw_input、
+S2-01B1 结构化值嵌入 Product fields 后的 canonical kind 判别与严格反序列化。
 测试不使用条件 skip/sleep/网络/文件 I/O，不使用 except Exception/pass。
 """
 
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 
 import pytest
 
@@ -43,6 +45,15 @@ from core.v2.serialization import (
     product_from_json,
     product_to_dict,
     product_to_json,
+)
+from core.v2.values import (
+    DecimalValue,
+    DurationValue,
+    EnumValue,
+    IdentifierValue,
+    MeasurementValue,
+    MultiEnumValue,
+    RangeValue,
 )
 
 
@@ -123,7 +134,8 @@ def rich_product() -> Product:
                     variant_id="v-1003",
                     variant_key="v-circulo",
                     dimensions=VariantDims(color="blanco", size="one_size"),
-                    fields={"contorno": fv(FieldState.VALUE, value=2.5)},
+                    fields={"contorno": fv(FieldState.VALUE,
+                                            DecimalValue(Decimal("2.5")))},
                 ),),
             ),
         ),
@@ -559,6 +571,243 @@ def test_sku_is_passthrough_reference_not_parsed() -> None:
     sku_d = d["styles"][0]["variants"][0]["sku"]
     assert sku_d["internal_sku"] == "CAL-0001-AZO-UNI"
     assert "parsed" not in sku_d and "parts" not in sku_d
+
+
+# --------------------------------------------------------------------------
+# S2-01B1：结构化值嵌入 Product fields 的 canonical 往返与确定性
+# --------------------------------------------------------------------------
+
+
+def structured_value_product() -> Product:
+    """字段声明覆盖全部结构化值类型（PRODUCT/STYLE/VARIANT 三级），
+    并携带 UNSET/INHERIT/NOT_APPLICABLE 四态样例。"""
+    return Product(
+        product_id="p-4001",
+        product_key="leggings-tecnicos",
+        product_type_key="leggings",
+        adapter_version="1.0.0",
+        name="Leggings técnicos",
+        fields={
+            "gramaje": fv(FieldState.VALUE,
+                           MeasurementValue(DecimalValue(Decimal("180")),
+                                            "g")),
+            "material_principal": fv(FieldState.VALUE,
+                                      EnumValue("algodon",
+                                                FormalText("Algodón"))),
+            "temporadas": fv(
+                FieldState.VALUE,
+                MultiEnumValue([
+                    EnumValue("verano", FormalText("Verano")),
+                    EnumValue("invierno", FormalText("Invierno")),
+                    EnumValue("primavera", FormalText("Primavera")),
+                ])),
+            "contenido_neto": fv(FieldState.VALUE,
+                                  DecimalValue(Decimal("12.50"))),
+            "talla_faja": fv(
+                FieldState.VALUE,
+                RangeValue(DecimalValue(Decimal("60")),
+                           DecimalValue(Decimal("90")), unit_code="cm")),
+            "tiempo_lavado": fv(FieldState.VALUE,
+                                 DurationValue(DecimalValue(Decimal("30")),
+                                               "min")),
+            "codigo_barras": fv(FieldState.VALUE,
+                                 IdentifierValue("0012345678905",
+                                                 scheme="ean13")),
+            "largo_ignorado": fv(FieldState.UNSET),
+            "genero": fv(FieldState.NOT_APPLICABLE),
+        },
+        styles=(
+            Style(
+                style_id="s-4001",
+                style_key=DEFAULT_KEY,
+                fields={"elastico_heredado": fv(FieldState.INHERIT)},
+                variants=(
+                    Variant(
+                        variant_id="v-4001",
+                        variant_key="v-negro-m",
+                        dimensions=VariantDims(color="negro", size="m"),
+                        fields={
+                            "color_factura": fv(FieldState.VALUE,
+                                                 EnumValue("negro",
+                                                           FormalText("Negro"))),
+                            "rango_contorno": fv(
+                                FieldState.VALUE,
+                                RangeValue(DecimalValue(Decimal("60")),
+                                           DecimalValue(Decimal("90")),
+                                           unit_code="cm")),
+                        },
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def test_structured_values_canonical_dict_shapes_in_product() -> None:
+    d = product_to_dict(structured_value_product())
+    fields = d["fields"]
+    assert fields["gramaje"]["value"] == {
+        "kind": "measurement",
+        "amount": {"kind": "decimal", "text": "180"},
+        "unit_code": "g",
+    }
+    assert fields["material_principal"]["value"] == {
+        "kind": "enum", "code": "algodon",
+        "label_es": {"locale": "es-CL", "value": "Algodón"}}
+    # 多枚举按 code 确定性排序（输入为乱序）。
+    items = fields["temporadas"]["value"]["items"]
+    assert [item["code"] for item in items] == [
+        "invierno", "primavera", "verano"]
+    assert fields["contenido_neto"]["value"] == {
+        "kind": "decimal", "text": "12.5"}
+    assert fields["talla_faja"]["value"] == {
+        "kind": "range",
+        "minimum": {"kind": "decimal", "text": "60"},
+        "maximum": {"kind": "decimal", "text": "90"},
+        "unit_code": "cm",
+    }
+    assert fields["tiempo_lavado"]["value"] == {
+        "kind": "duration",
+        "amount": {"kind": "decimal", "text": "30"},
+        "unit_code": "min",
+    }
+    assert fields["codigo_barras"]["value"] == {
+        "kind": "identifier", "value": "0012345678905", "scheme": "ean13"}
+    # 非 VALUE 状态仍不带业务值。
+    assert fields["largo_ignorado"] == {"state": "unset", "value": None}
+    assert fields["genero"] == {"state": "not_applicable", "value": None}
+    assert d["styles"][0]["fields"]["elastico_heredado"] == {
+        "state": "inherit", "value": None}
+
+
+def test_structured_values_product_roundtrip_and_byte_stability() -> None:
+    p = structured_value_product()
+    d = product_to_dict(p)
+    restored = product_from_dict(d)
+    assert restored == p
+    s = product_to_json(p)
+    assert product_to_json(product_from_json(s)) == s
+    assert product_to_json(product_from_dict(d)) == s
+    # 两次序列化逐字相同。
+    assert product_to_json(product_from_json(s)) == \
+        product_to_json(product_from_json(product_to_json(p)))
+
+
+def test_structured_value_product_canonical_is_order_independent() -> None:
+    p = structured_value_product()
+    # 输入映射/枚举顺序/等值 decimal 表示变化不改变规范输出。
+    p2 = Product(
+        product_id="p-4001",
+        product_key="leggings-tecnicos",
+        product_type_key="leggings",
+        adapter_version="1.0.0",
+        name="Leggings técnicos",
+        fields={k: p.fields[k] for k in reversed(list(p.fields))},
+        supplementary_facts=p.supplementary_facts,
+        styles=p.styles,
+    )
+    assert p2 == p
+    assert product_to_json(p2) == product_to_json(p)
+    # 等值 decimal 文本形态输入（180.00 / 1.8E+2）产出同一 canonical。
+    same = Product(
+        product_id="p-4001",
+        product_key="leggings-tecnicos",
+        product_type_key="leggings",
+        adapter_version="1.0.0",
+        name="Leggings técnicos",
+        fields={
+            "gramaje": fv(FieldState.VALUE,
+                           MeasurementValue(
+                               DecimalValue(Decimal("1.8E+2")), "g")),
+            **{k: v for k, v in p.fields.items() if k != "gramaje"},
+        },
+        supplementary_facts=p.supplementary_facts,
+        styles=p.styles,
+    )
+    assert same == p
+    assert product_to_json(same) == product_to_json(p)
+
+
+def test_structured_value_deep_json_duplicate_keys_rejected() -> None:
+    p = structured_value_product()
+    s = product_to_json(p)
+    dup = s.replace('"code":"verano"', '"code":"verano","code":"x"', 1)
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_json(dup)
+    assert any(i.code == "duplicate_key" for i in exc.value.issues)
+    rendered = "\n".join((str(exc.value), repr(exc.value),
+                           json.dumps(exc.value.to_public())))
+    assert "verano" not in rendered
+
+
+def test_product_structured_strict_parse_rejects_unknown_kind() -> None:
+    d = product_to_dict(structured_value_product())
+    d["fields"]["gramaje"]["value"] = {"kind": "bogus", "x": 1}
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    issues = exc.value.issues
+    assert any(i.code == "unknown_kind" and i.field == "fields.gramaje.value"
+               for i in issues)
+    rendered = "\n".join((str(exc.value), repr(exc.value),
+                           json.dumps(exc.value.to_public())))
+    assert "bogus" not in rendered
+    assert "AKIA" not in rendered
+
+
+def test_product_structured_strict_parse_rejects_bad_content() -> None:
+    d = product_to_dict(structured_value_product())
+    # 非 canonical 十进制文本（含路径/token 形态内容不回显）。
+    d["fields"]["contenido_neto"]["value"] = {
+        "kind": "decimal", "text": "workspace/secrets-token-1.50"}
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    issues = exc.value.issues
+    assert all(i.code in {"invalid_value", "invalid_type"} for i in issues)
+    rendered = "\n".join((str(exc.value), repr(exc.value),
+                           json.dumps(exc.value.to_public())))
+    assert "workspace/secrets" not in rendered
+    assert "1.50" not in rendered
+
+    # 重复枚举 code。
+    d = product_to_dict(structured_value_product())
+    d["fields"]["temporadas"]["value"]["items"].append(
+        {"kind": "enum", "code": "verano",
+         "label_es": {"locale": "es-CL", "value": "Verano largo"}})
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert any(i.code == "duplicate_enum_code" for i in exc.value.issues)
+
+    # float 数字嵌入结构化 decimal 节点。
+    d = product_to_dict(structured_value_product())
+    d["fields"]["gramaje"]["value"]["amount"] = 180.5
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    assert any(i.code == "invalid_type" for i in exc.value.issues)
+
+
+def test_product_float_field_value_is_rejected() -> None:
+    # 正式 Revision 禁止 binary float：裸 float VALUE fail-closed。
+    d = product_to_dict(single_default())
+    d["fields"] = {"tara": {"state": "value", "value": 2.5}}
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(d)
+    issues = exc.value.issues
+    assert any(i.code == "invalid_value" for i in issues)
+    rendered = "\n".join((str(exc.value), repr(exc.value),
+                           json.dumps(exc.value.to_public())))
+    assert "2.5" not in rendered
+
+
+def test_product_identifier_value_preserves_leading_zero_roundtrip() -> None:
+    p = structured_value_product()
+    d = product_to_dict(p)
+    assert d["fields"]["codigo_barras"]["value"]["value"] == \
+        "0012345678905"
+    restored = product_from_dict(d)
+    identifier = restored.fields["codigo_barras"].value
+    assert isinstance(identifier, IdentifierValue)
+    assert identifier.value == "0012345678905"
+    assert identifier.scheme == "ean13"
 
 
 # --------------------------------------------------------------------------

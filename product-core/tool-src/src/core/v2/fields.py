@@ -1,6 +1,6 @@
-"""core.v2 字段系统纯值对象与确定性继承链（S2-01A，验收修正版）。
+"""core.v2 字段系统纯值对象与确定性继承链（S2-01A，S2-01B1 扩展）。
 
-冻结内容（依据任务合同、V2 设计 8.2/8.3、9.4 与 Codex 首轮验收修正）：
+冻结内容（依据任务合同、V2 设计 8.2/8.3、9.4 与两轮验收修正）：
 
 - ``FormalText``：locale 固定为 es-CL 的正式文本；中文只允许作为 explanation_zh
   等说明元数据，绝不进入正式值（Han/CJK 字符被确定性拒绝）。
@@ -8,6 +8,10 @@
   ``VALUE`` 携带最终 es-CL 规范值；其余状态拒绝业务值；禁止以 None、空字符串
   或魔法文本替代状态。**不保存 raw_input**：用户自然语言/AI 原始建议属于
   Proposal/AI Run，Apply 后 Product Revision 只保存最终规范值与声明状态。
+- S2-01B1 VALUE 值域：只接受 ``FormalText``、严格 int（排除 bool）、严格 bool
+  与结构化值对象（DecimalValue/EnumValue/MultiEnumValue/MeasurementValue/
+  RangeValue/DurationValue/IdentifierValue）；**移除 binary float、裸字符串、
+  裸 list/tuple/dict 等歧义值**——正式 Revision 禁止 binary float。
 - ``EffectiveFieldValue`` 与 ``resolve_field_chain``：解析后的有效值对象与纯
   确定性继承解析。语义：UNSET=未填写、INHERIT=显式继承，二者**不等价**——
   目标作用域 VALUE/NOT_APPLICABLE 直接返回；INHERIT 才向父级查找；目标缺失或
@@ -19,7 +23,6 @@
 
 from __future__ import annotations
 
-import math
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -27,6 +30,7 @@ from typing import Final
 
 from .enums import EffectiveState, FieldScope, FieldState, Locale
 from .errors import InvalidArgumentError
+from .values import STRUCTURED_VALUE_TYPES
 
 # 从根作用域到叶子作用域的声明顺序（PRODUCT → STYLE → VARIANT）。
 SCOPE_CHAIN: Final[tuple[FieldScope, ...]] = (
@@ -36,9 +40,8 @@ SCOPE_CHAIN: Final[tuple[FieldScope, ...]] = (
 )
 
 # FormalText 通用 TEXT 正式值：仅设防滥用上限；具体字段长度由 S2-01B
-# Product Type Validator 约束。列表 token 走短单行清洗。
+# Product Type Validator 约束。
 _FORMAL_TEXT_MAX: Final[int] = 20000
-_LIST_TOKEN_MAX: Final[int] = 64
 
 # CJK 判定范围：Han（含扩展）与常见中文标点/全角形式。es-CL 正式值不得含之。
 _CJK_RANGES: Final[tuple[tuple[int, int], ...]] = (
@@ -94,30 +97,6 @@ def clean_es_cl_text(value: object, *, field: str, max_length: int) -> str:
     return trimmed
 
 
-def _clean_single_line_token(value: object, *, field: str, max_length: int) -> str:
-    """列表 token / enum 候选项清洗：短单行（拒绝任意控制字符含 LF/TAB），
-    压缩内部空白为单空格。不套用多段 FormalText 规则。"""
-    if not isinstance(value, str):
-        raise InvalidArgumentError("list token must be a string",
-                                   field=field, details={"reason": "invalid_type"})
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
-        raise InvalidArgumentError("list token must be a single line",
-                                   field=field, details={"reason": "control_chars"})
-    normalized = unicodedata.normalize("NFC", value)
-    collapsed = " ".join(normalized.split())
-    if not collapsed:
-        raise InvalidArgumentError("list token must not be empty",
-                                   field=field, details={"reason": "empty"})
-    if contains_cjk(collapsed):
-        raise InvalidArgumentError(
-            "list token must be Spanish (es-CL) content",
-            field=field, details={"reason": "non_es_cl_text"})
-    if len(collapsed) > max_length:
-        raise InvalidArgumentError("list token is too long",
-                                   field=field, details={"reason": "too_long"})
-    return collapsed
-
-
 @dataclass(frozen=True, slots=True)
 class FormalText:
     """正式文本值：locale 固定标记为 es-CL（当前唯一允许的语言）。
@@ -154,52 +133,36 @@ class FormalText:
 def _normalize_declared_value(value: object, *, field: str) -> object:
     """规范化 ``VALUE`` 声明值并做严格类型/内容校验。
 
-    允许域（S2-01A 冻结；字段类型/单位系统属 S2-01B 串行扩展）：
-    ``FormalText``（正式文本，自带 es-CL 标记）、JSON 安全标量
-    （bool/int/finite-float）、以及由标量组成的非空列表。
-    dict/嵌套容器/None/任意对象一律 fail-closed。
+    允许域（S2-01A + S2-01B1 冻结；字段类型/单位系统属 S2-01B 串行扩展）：
+    ``FormalText``（正式文本，自带 es-CL 标记）、严格 int（排除 bool）、
+    严格 bool、以及结构化值对象（DecimalValue/EnumValue/MultiEnumValue/
+    MeasurementValue/RangeValue/DurationValue/IdentifierValue）。
+    **拒绝** binary float（正式 Revision 禁止）、裸字符串、裸 list/tuple/
+    dict/嵌套容器/None/任意对象——一律 fail-closed，不做隐式转换。
     """
     if isinstance(value, FormalText):
         return value
     if isinstance(value, bool):
         return value
-    if isinstance(value, int):
+    if type(value) is int:
+        return value
+    if isinstance(value, STRUCTURED_VALUE_TYPES):
         return value
     if isinstance(value, float):
-        if not math.isfinite(value):
-            raise InvalidArgumentError("field value must be finite",
-                                       field=field, details={"reason": "non_finite"})
-        return value
-    if isinstance(value, str):
         raise InvalidArgumentError(
-            "top-level text VALUE must use FormalText (locale=es-CL)",
-            field=field, details={"reason": "untagged_text"})
+            "binary float is not allowed as a formal field value; "
+            "exact decimals must use DecimalValue",
+            field=field, details={"reason": "binary_float"})
     if isinstance(value, (list, tuple)):
-        if not value:
-            raise InvalidArgumentError(
-                "empty collection cannot be a VALUE; use UNSET instead",
-                field=field, details={"reason": "empty_collection"})
-        result: list[object] = []
-        for item in value:
-            if isinstance(item, bool):
-                result.append(item)
-            elif isinstance(item, int):
-                result.append(item)
-            elif isinstance(item, float):
-                if not math.isfinite(item):
-                    raise InvalidArgumentError("field value must be finite",
-                                               field=field,
-                                               details={"reason": "non_finite"})
-                result.append(item)
-            elif isinstance(item, str):
-                token = _clean_single_line_token(item, field=field,
-                                                 max_length=_LIST_TOKEN_MAX)
-                result.append(token)
-            else:
-                raise InvalidArgumentError(
-                    "collection VALUE may only contain scalar items",
-                    field=field, details={"reason": "invalid_type"})
-        return tuple(result)
+        raise InvalidArgumentError(
+            "bare collections are not allowed as a formal field value; "
+            "use a structured value object",
+            field=field, details={"reason": "bare_collection"})
+    if isinstance(value, Mapping):
+        raise InvalidArgumentError(
+            "bare mappings are not allowed as a formal field value; "
+            "use a structured value object",
+            field=field, details={"reason": "bare_collection"})
     raise InvalidArgumentError(
         "field value has an unsupported type",
         field=field, details={"reason": "invalid_type"})

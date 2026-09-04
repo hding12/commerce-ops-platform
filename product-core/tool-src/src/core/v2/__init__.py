@@ -1,22 +1,26 @@
-"""core.v2 —— V2 渠道无关纯领域模型（S2-01A）。
+"""core.v2 —— V2 渠道无关纯领域模型（S2-01A + S2-01B1）。
 
 本包是 S2-01A 冻结产物：Product/Style/Variant/SKU 只读引用、字段四态与继承
-值对象、正式 es-CL 文本、supplementary_facts、确定性 canonical 序列化。
+值对象、正式 es-CL 文本、supplementary_facts、确定性 canonical 序列化；并随
+S2-01B1 扩展不可变结构化字段值对象（精确小数/受控枚举/多枚举/测量/范围/
+时长/标识码）及固定 kind 的 canonical 序列化。
 
-边界（S2-01A 合同）：
+边界（S2-01A/B1 合同）：
 
 - 只用 Python 标准库与不可变 dataclass/Enum 纯领域结构；**不导入** runtime、
   CLI、FastAPI、commerce-ops、SQLite、文件系统或网络模块。
 - 不接触持久化（product.json/Revision/SQLite/媒体 Blob）；不分配或生成
-  internal_sku（属 S2-02）；不嵌入 Product Type 规则（属 S2-01B）。
-- 不提供正式对象物理删除 API；归档不是删除。
+  internal_sku（属 S2-02）；不实现 Product Type Definition/Registry/Validator
+  （属 S2-01B2/B3）；不做单位换算。
+- 十进制只接受 decimal.Decimal（DecimalValue 包装），正式 Revision 禁止
+  binary float；正式对象不保存 raw_input、不提供物理删除 API。
 
 示例：
 
-    from core.v2 import Product, Style, Variant, product_to_json
+    from core.v2 import DecimalValue, Product, Style, Variant, product_to_json
 """
 
-from . import enums, errors, fields, models, serialization
+from . import enums, errors, fields, models, serialization, values
 from .enums import (
     Confidence,
     DimensionKey,
@@ -60,10 +64,21 @@ from .serialization import (
     product_to_dict,
     product_to_json,
 )
+from .values import (
+    DecimalValue,
+    DurationValue,
+    EnumValue,
+    IdentifierValue,
+    MeasurementValue,
+    MultiEnumValue,
+    RangeValue,
+    structured_value_from_dict,
+    structured_value_to_dict,
+)
 
 __all__ = [
     # 子模块（便于显式访问与导入边界检查）
-    "enums", "errors", "fields", "models", "serialization",
+    "enums", "errors", "fields", "models", "serialization", "values",
     # 枚举
     "Confidence", "DimensionKey", "EffectiveState", "FieldScope",
     "FieldState", "ItemStatus", "Locale", "ProductStatus",
@@ -76,6 +91,10 @@ __all__ = [
     "DEFAULT_KEY", "PRODUCT_STATUS_TRANSITIONS", "MediaRef", "Product",
     "SkuBasis", "SkuRef", "Style", "SupplementalFact", "Variant",
     "VariantDims",
+    # S2-01B1 结构化值对象与 canonical 助手
+    "DecimalValue", "DurationValue", "EnumValue", "IdentifierValue",
+    "MeasurementValue", "MultiEnumValue", "RangeValue",
+    "structured_value_from_dict", "structured_value_to_dict",
     # 序列化
     "product_from_dict", "product_from_json", "product_to_dict",
     "product_to_json",
