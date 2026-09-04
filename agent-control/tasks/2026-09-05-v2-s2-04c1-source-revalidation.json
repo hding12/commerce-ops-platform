@@ -1,0 +1,57 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-05-v2-s2-04c1-source-revalidation",
+  "project_dir": "commerce-ops",
+  "objective": "实现 S2-04C1 迁移源复核与安全媒体读取：在完全不访问目标根的情况下重扫显式旧 products 源树，并通过 fd 锚定读取指定 READY SourceProductSnapshot 的 product.json 与媒体字节，逐项验证路径、类型、大小和 SHA-256，读取前后快照一致才返回不可变内存 payload。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/source_inventory.py",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/source_payload.py",
+    "commerce-ops/tests/test_product_v1_source_revalidation.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "commerce-ops/src/commerce_ops/cli",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/src/commerce_ops/application/product",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/__init__.py",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/contracts.py",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/conversion.py"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests/test_product_v1_source_revalidation.py",
+      "commerce-ops/tests/test_product_v1_source_inventory.py",
+      "commerce-ops/tests/test_product_v1_migration_contracts.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "先写失败测试再实现；只修改 allowlist；测试只创建 tmp_path 合成旧商品和媒体，不读取正式 workspace/state/secrets/logs/媒体",
+    "新增 target-independent 的源树重扫能力，复用 S2-04A 的根与条目安全规则，返回与既有 MigrationReport 可确定性比较的当前源事实；不得 stat/open/list/read target_data_root，并以测试探针证明目标零访问",
+    "新增不可变内存 payload DTO，包含原样 product.json bytes 与按 relative_path 排序的媒体 bytes/sha/size；媒体正文不得进入 repr、公开 JSON、错误或日志；调用方可变容器不得反向修改 DTO",
+    "读取只能从文件系统根 fd 逐级 openat，所有商品目录、media 子目录和文件使用 O_NOFOLLOW，open 后 fstat；拒绝祖先/商品/媒体 symlink、目录替换、普通文件替换为目录或特殊文件，不允许绝对路径校验后重新打开",
+    "读取前先将当前商品重新盘点并与 expected SourceProductSnapshot 精确比较；逐文件读取时核对 exact size+sha256；读取后再次盘点并精确比较，任何 product.json、媒体内容、条目新增/删除/重命名或类型变化均以稳定安全错误 fail-closed",
+    "源树重扫与 payload 读取零写入、零环境变量、零 SQLite/网络/shell/渠道调用；异常公开 details 只含受控 field/reason，不含源路径、文件名、正文、哈希对应内容或异常 repr",
+    "覆盖正常无媒体/多层媒体、目标不存在/不可访问仍可重扫、源新增删除变化、product.json 变化、媒体 hash/size 变化、各层 symlink/竞态替换、特殊文件与重复调用确定性；不做 fuzz 或海量随机测试",
+    "交付包含修改文件、定向测试退出码、git diff --check、allowlist/forbidden 检查、已知风险和敏感路径未读取/未修改声明；不得修改导出面或宣称 Codex 最终验收"
+  ]
+}

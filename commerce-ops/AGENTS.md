@@ -87,6 +87,45 @@ S1-03 文件布局与安全边界（真实 data_root 下；``DataPaths`` 只从�
   持久门禁；S1-05C Stage 1 集成屏障已通过。
 - S7-01：`src/commerce_ops/cli/`（统一 `commerce-ops` 命令）。
 
+### 2.1 S2-04C 非破坏迁移 Apply 冻结规则
+
+S2-04C 的实施细化与顺序以
+`../plans/2026-09-05-v2-s2-04c-migration-apply.md` 为准。S2-04A 只读源清单与
+S2-04B 确定性转换计划已经完成；后续实现必须遵守以下边界：
+
+- **源只读**：只接受调用方显式提供的旧 `products` 根；Apply 前、媒体读取过程中和
+  Apply 后都必须复核源快照。不得修改、重命名或清理旧商品、旧媒体或旧运行态。
+- **媒体先行但不可见**：媒体字节经 fd 锚定读取并逐项核对路径、大小和 SHA-256 后，
+  在创建 pending mutation 前写入 content-addressed Blob；中断最多留下不可见孤立
+  Blob，不得产生可读 Product 半状态。
+- **Product Apply 原子边界**：Product/首个 Revision/全量 Variant SKU/完成 Audit/
+  completed journal 属同一次首次 Apply。SKU 请求必须与 Mutation intent 和 pending
+  journal 同事务持久化；Revision metadata、SKU、Audit 和 journal 完成状态必须在
+  同一 SQLite 事务提交或整体回滚。
+- **恢复不可绕过 SKU**：Revision 文件 promote 后发生进程中断时，既有启动恢复链路
+  必须读取持久 Product Apply intent，在恢复事务中补齐 SKU/Revision metadata/Audit/
+  completed；普通 Mutation finalize 不得把带 Product Apply intent 的记录完成为无 SKU
+  状态。
+- **幂等与目标根**：首次执行只接受新的空目标根；重复执行只接受同一受控迁移身份、
+  相同源指纹和相同转换计划。相同请求返回 `already_migrated` 且不得增加 Revision、
+  SKU、Audit 或计数器；任何漂移、冲突、损坏或未知 pending 状态 fail-closed。
+- **整树语义**：单商品 Apply 必须原子；整树迁移是可恢复批处理，不宣称跨全部商品
+  单事务。目标在全过程保持 `MAINTENANCE_READ_ONLY`，全部机器门禁与 Stage 7 人工
+  验收前不得开放写入。
+- **维护门禁边界**：不得把迁移写操作加入 `MAINTENANCE_READ_ONLY_ALLOWLIST`，普通
+  Product Apply 在维护只读状态下仍必须拒绝。迁移写入仅允许由不对 Web/Worker/普通
+  Application 入口导出的离线迁移服务，在确认目标为新空根并持有受控迁移身份后调用
+  专用原子 UoW；它不改变运行模式。启动恢复只能完成已有 pending 迁移，不能借恢复
+  链路创建新的迁移或普通业务写入。
+- **CLI 边界**：S2-04C 只落地最小 dry-run CLI；正式 Apply CLI、备份/恢复、正式数据
+  授权迁移和 `enable-writes` 仍属于 Stage 7，不得提前执行。
+- **执行波次**：C1 源复核/媒体读取与 C2 原子 Product Apply 内核写集不重叠，可并行；
+  C3 迁移编排与运行证据必须等待 C1/C2；C4 dry-run CLI 与 Stage 2 Barrier 最后串行
+  收尾。同一 SQLite migration、Mutation UoW、迁移导出面或 CLI 入口禁止并行修改。
+- **测试边界**：只使用 `tmp_path`、合成或脱敏 fixture 和显式临时数据根；覆盖源指纹
+  不变、路径/符号链接拒绝、重复迁移、关键中断恢复及零半状态。不执行 fuzz/万级随机，
+  不读取正式 `workspace/state`、secrets、媒体、日志或调用渠道 API。
+
 ## 3. S1-01/01b 已冻结合同清单（只读，修改须 Codex 审核）
 
 ### 3.1 Capability 与角色（V2 5.2）
