@@ -1,0 +1,56 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-01b1-typed-values",
+  "project_dir": "product-core",
+  "objective": "实现 S2-01B1 正式商品字段的不可变结构化值对象与 canonical 序列化：精确小数、受控枚举、多枚举、测量、范围、时长和标识码；保持四态声明，不引入 Product Type 规则或持久化。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "product-core/tool-src/src/core/v2/__init__.py",
+    "product-core/tool-src/src/core/v2/fields.py",
+    "product-core/tool-src/src/core/v2/values.py",
+    "product-core/tool-src/src/core/v2/serialization.py",
+    "product-core/tool-src/tests/test_v2_fields.py",
+    "product-core/tool-src/tests/test_v2_values.py",
+    "product-core/tool-src/tests/test_v2_serialization.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "commerce-ops",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core/app-src",
+    "product-core/tool-src/src/runtime",
+    "product-core/tool-src/src/core/product_types",
+    "product-core/tool-src/src/core/catalog_model.py",
+    "product-core/tool-src/src/core/catalog_structure.py",
+    "product-core/tool-src/src/core/v2/models.py",
+    "product-core/tool-src/src/core/v2/enums.py",
+    "product-core/tool-src/src/core/v2/errors.py",
+    "product-core/tool-src/pyproject.toml"
+  ],
+  "verification_commands": [
+    ["../.venv/bin/python", "-m", "pytest", "-q", "tests/test_v2_values.py", "tests/test_v2_fields.py", "tests/test_v2_serialization.py"]
+  ],
+  "acceptance_criteria": [
+    "新增纯标准库、frozen+slots 的 DecimalValue、EnumValue、MultiEnumValue、MeasurementValue、RangeValue、DurationValue、IdentifierValue；构造后不得通过传入容器或属性赋值改变",
+    "所有十进制数只接受 decimal.Decimal，拒绝 bool/int/float/string 隐式转换、NaN、Infinity；canonical decimal 使用不含指数的稳定最简十进制文本，负零规范为 0，等值输入产生相同输出",
+    "EnumValue 保存稳定小写代码与 es-CL FormalText 显示值；MultiEnumValue 非空、按 code 确定性排序且拒绝重复代码；不得只保存自由文本而丢失稳定代码",
+    "MeasurementValue 保存 DecimalValue amount 与标准 unit_code；RangeValue 保存 minimum/maximum 与可选 unit_code并要求 minimum<=maximum；DurationValue 保存 amount 与 unit_code；具体允许单位和数值边界留给 B2/B3，不在值对象中猜品类规则",
+    "IdentifierValue 保留前导零，保存可选 scheme 稳定代码；拒绝空值、控制字符、超长和非字符串，不把标识码当数字；不得生成或推断 GTIN/EAN",
+    "FieldValue VALUE 只接受 FormalText、严格 int（排除 bool）、严格 bool、上述结构化值对象；移除 float、裸字符串、裸 list/tuple 等歧义值，UNSET/INHERIT/NOT_APPLICABLE 仍不得带 value，正式对象仍无 raw_input",
+    "canonical JSON 为每种结构化值使用固定 kind 判别与精确字段集合；严格反序列化拒绝未知 kind、未知/缺失字段、错误嵌套类型、重复枚举、非 canonical 十进制文本和 float 数字，不产生精度损失",
+    "现有 Product canonical 往返保持稳定；所有新值类型嵌入 Product/Style/Variant fields 后两次 product_to_json 输出逐字相同，输入映射/枚举顺序变化不改变规范输出",
+    "错误使用既有 DomainError/ValidationFailedError 稳定安全公开面，不回显标识码正文、未知 kind、任意 object key、路径形态输入或异常 repr",
+    "不实现 Product Type Definition/Registry/Validator、单位换算、SKU、持久化、旧 Runtime Adapter；core.v2 不新增文件/网络/SQLite/Application 依赖",
+    "测试覆盖每类值正反例、不可变、Decimal 边界、前导零、字段四态、完整 Product 往返、严格未知输入与公开错误不泄露；禁止条件 skip、sleep、网络、文件 I/O 或 except Exception/pass",
+    "只修改 allowlist；定向与 product-core tool 全量测试全绿；报告实际修改、命令退出码、已知风险、越界检查及敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}

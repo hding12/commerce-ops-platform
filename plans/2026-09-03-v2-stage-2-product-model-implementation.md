@@ -38,6 +38,12 @@ S2-01 只冻结纯领域模型与 Product Type 校验合同，不负责：
 
 依赖 S2-01A。写集：`core/product_types/` 与对应测试/脱敏 fixture。
 
+为缩小单次变更与验收面，S2-01B 内部继续串行拆分：
+
+- **B1 结构化字段值**：先在 `core/v2/` 冻结精确小数、枚举、测量值、范围、时长与标识码的不可变值对象及 canonical 序列化；禁止 binary float 进入正式 Revision。
+- **B2 定义与 Registry**：基于 B1 值类型建立声明式 Product Type Definition、严格 JSON loader、版本索引和注册时一致性检查。
+- **B3 Product Validator**：按 Definition 对 Product/Style/Variant 声明值、四态继承、必填、维度与媒体合同执行确定性校验；输出稳定排序问题，不修改 Product。
+
 冻结内容：
 
 - 版本化声明式定义：稳定类型 key、2–5 位大写 SKU 品类代码、中西文名称、Schema/Adapter 版本、字段定义、维度策略、唯一性规则、基础文案规则和媒体最低要求。
@@ -78,4 +84,3 @@ S2-01 只冻结纯领域模型与 Product Type 校验合同，不负责：
 6. 渠道类目、渠道标题/描述/属性、价格、发布库存、账号与平台 ID 不能进入 Product 正式字段。
 7. 定向测试、product-core tool 全量测试、product-core app 全量测试及安全扫描通过。
 8. Codex 检查 allowlist、敏感边界、依赖方向、公开错误与确定性；Pi Session 完成不等于验收通过。
-
