@@ -1,0 +1,83 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-05-v2-s2-04c3a-migration-evidence",
+  "project_dir": "commerce-ops",
+  "objective": "实现 S2-04C3A 离线商品迁移的持久运行证据：冻结不可变 run/item intent 与受控状态转换 Port，追加 SQLite migration 6 和 Repository，使后续 C3B 可在崩溃后按相同运行与逐商品证据确定性续跑、对账并完成整树迁移。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/run_evidence.py",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migration_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_product_v1_migration_run_contracts.py",
+    "commerce-ops/tests/test_product_v1_migration_run_schema.py",
+    "commerce-ops/tests/test_sqlite_product_v1_migration_repository.py",
+    "commerce-ops/tests/test_sqlite_database.py",
+    "commerce-ops/tests/test_sku_schema_migration.py",
+    "commerce-ops/tests/test_product_apply_schema_migration.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "commerce-ops/src/commerce_ops/cli",
+    "commerce-ops/src/commerce_ops/web",
+    "commerce-ops/src/commerce_ops/worker",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/conversion.py",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/source_inventory.py",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/source_payload.py",
+    "commerce-ops/src/commerce_ops/application/product",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/mutation_uow.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/sku_repository.py"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests/test_product_v1_migration_run_contracts.py",
+      "commerce-ops/tests/test_product_v1_migration_run_schema.py",
+      "commerce-ops/tests/test_sqlite_product_v1_migration_repository.py",
+      "commerce-ops/tests/test_sqlite_database.py",
+      "commerce-ops/tests/test_sku_schema_migration.py",
+      "commerce-ops/tests/test_product_apply_schema_migration.py"
+    ],
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "先写失败测试再实现；只使用显式临时 SQLite/data/secrets 根和合成脱敏数据，不读取正式运行态、媒体或凭证",
+    "application 层新增 frozen+slots 证据 DTO 与 runtime_checkable Repository Port，不导入 SQLite/Files/CLI/Web/Worker；公开 repr/error 不回显路径、商品内容、SKU basis 或哈希对应正文",
+    "MigrationRunStatus 只允许 pending/completed/needs_review；run intent 至少固定 run_id、source_inventory_sha256、source_facts_sha256、conversion_plan_sha256、product_count、created_at；MigrationProductEvidence 至少固定 run_id、product_key、source_sha256、conversion_sha256、mutation_id、revision_id、状态与可选完成结果 product_number/product_sha256/media_manifest_sha256/sku_allocation_sha256、时间和受控 reason",
+    "DTO 不变量：run 初建必须 pending；逐商品初建必须 pending 且无完成字段；completed 必须有 product_number、三类完成哈希和 completed_at；needs_review 必须有受控 reason 且无伪造完成字段；所有时间 timezone-aware，SHA-256 为小写 64 hex，标识无空白/控制字符，product_number 为正整数",
+    "Repository Port 至少提供 create_run(run, items) 原子建档、get_run、list_items、mark_item_completed、mark_item_needs_review、mark_run_completed、mark_run_needs_review；create_run 必须一次事务写 run+全量 items，items 必须严格覆盖 product_count、run_id 一致、product_key 唯一排序",
+    "追加且只追加 schema migration 6 create-product-v1-migration-evidence；不得改写 migration 1-5 的名称、SQL 或 checksum；迁移表以 DB CHECK/UNIQUE/FK 防止孤儿、重复 mutation/revision 和非法状态/结果形状，拒绝 DELETE，身份与 source/conversion 指纹列不可 UPDATE，只有受控状态/结果列可转换",
+    "状态转换只允许 pending->completed 或 pending->needs_review；终态同内容重放幂等且不改 updated/completed 时间，终态不同内容/反向转换稳定冲突；run 只有全部 items completed 才可 completed，任一 item needs_review 时 run 只能 needs_review，不能伪造 completed",
+    "create_run 同一完整 intent 重放返回已存证据且零重复写；相同 run_id 对应不同指纹/商品集合稳定冲突；Repository 读到损坏或非 canonical 行 fail-closed，不猜测、不修复",
+    "迁移 v1-v5 历史测试只更新当前尾版本预期，必须继续逐项校验旧版本连续性、名称/checksum 不改写、旧版本失败回滚；新增 v5->v6 升级、v6 重跑幂等、v6 失败整批回滚测试",
+    "故障注入覆盖 create_run 中途失败、单 item 转换失败、run 完成前置失败、SQLite 写失败；事务后不得留下半 run/半 item 或终态字段半写；不做 fuzz/万级随机",
+    "定向测试和 commerce-ops/tests 全量测试退出码 0；交付修改清单、命令退出码、git diff --check、allowlist/forbidden 检查、风险及敏感路径未读写声明；不得宣称 Codex 最终验收"
+  ]
+}
