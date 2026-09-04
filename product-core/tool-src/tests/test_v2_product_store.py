@@ -35,7 +35,9 @@ from core.v2 import (
 from runtime.v2_product_store import (
     V2ProductRevisionContent,
     decode_product_revision,
+    decode_product_revision_documents,
     encode_product_revision,
+    revision_content_from_documents,
 )
 
 
@@ -910,3 +912,179 @@ def test_error_surface_never_echoes_document_content() -> None:
             (sha_tag(1), sha_tag(2), sha_tag(3)))
     assert reason_of(exc.value) == "duplicate_filename"
     assert "leak-here" not in rendered(exc.value)
+
+
+# --------------------------------------------------------------------------
+# S2-03B：存储读取 public factory/decoder（只凭两份文档重建）
+# --------------------------------------------------------------------------
+
+
+def test_revision_content_from_documents_rebuilds_equal_content() -> None:
+    """合法 canonical 文档 → 与 encode 产物逐字段相等的不可变内容。"""
+    for product in (no_media_product(), golden_product(), media_product(),
+                    legacy_no_media_product()):
+        content = encode_product_revision(product)
+        rebuilt = revision_content_from_documents(
+            content.product_json, content.media_manifest_json)
+        assert rebuilt == content
+        # 不可变与防御复制：改外部列表/字节不影响实例。
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            rebuilt.product_json = b"x"  # type: ignore[misc]
+
+
+def test_revision_content_from_documents_derives_referenced_from_manifest() -> None:
+    """referenced 由已严格校验 manifest 的 blob 键派生，不接受调用方注入。"""
+    for product in (no_media_product(), golden_product(), media_product()):
+        content = encode_product_revision(product)
+        manifest_blob_shas = tuple(
+            entry["sha256"]
+            for entry in json.loads(content.media_manifest_json)["blobs"])
+        rebuilt = revision_content_from_documents(
+            content.product_json, content.media_manifest_json)
+        assert rebuilt.referenced_blob_sha256s == manifest_blob_shas
+        assert rebuilt.referenced_blob_sha256s == \
+            content.referenced_blob_sha256s
+
+
+def test_decode_product_revision_documents_roundtrip() -> None:
+    """文档 → Product：decode 后重编码字节完全一致（存储读取路径稳定）。"""
+    for product in (no_media_product(), golden_product(), media_product(),
+                    legacy_no_media_product()):
+        content = encode_product_revision(product)
+        restored = decode_product_revision_documents(
+            content.product_json, content.media_manifest_json)
+        assert product_to_json(restored) == product_to_json(product)
+        again = encode_product_revision(restored)
+        assert again.product_json == content.product_json
+        assert again.media_manifest_json == content.media_manifest_json
+        assert again.referenced_blob_sha256s == \
+            content.referenced_blob_sha256s
+
+
+def test_decode_documents_no_media_empty_referenced() -> None:
+    content = encode_product_revision(no_media_product())
+    assert content.referenced_blob_sha256s == ()
+    restored = decode_product_revision_documents(
+        content.product_json, content.media_manifest_json)
+    assert restored == no_media_product()
+
+
+def test_documents_api_rejects_non_bytes_inputs() -> None:
+    content = encode_product_revision(media_product())
+    # factory 先严格解析 manifest：坏 manifest 报 field=media_manifest_json。
+    for bad_manifest in ("text", bytearray(b"x"), [b"x"], 1, None):
+        with pytest.raises(InvalidArgumentError) as exc:
+            revision_content_from_documents(
+                content.product_json, bad_manifest)  # type: ignore[arg-type]
+        assert exc.value.field == "media_manifest_json"
+        assert reason_of(exc.value) == "invalid_type"
+    # product 非 bytes（manifest 合法）由构造器拒绝。
+    for bad_product in ("text", bytearray(b"x"), [b"x"], 1, None):
+        with pytest.raises(InvalidArgumentError) as exc:
+            revision_content_from_documents(
+                bad_product, content.media_manifest_json)  # type: ignore[arg-type]
+        assert exc.value.field == "product_json"
+        assert reason_of(exc.value) == "invalid_type"
+
+
+def test_documents_factory_rejects_bad_manifest_shape() -> None:
+    content = encode_product_revision(media_product())
+    # 非 canonical（追加换行）与重复顶层键。
+    with pytest.raises(InvalidArgumentError) as exc:
+        revision_content_from_documents(
+            content.product_json, content.media_manifest_json + b"\n")
+    assert exc.value.field == "media_manifest_json"
+    assert reason_of(exc.value) == "non_canonical"
+
+    text = content.media_manifest_json.decode("utf-8").replace(
+        '"product_key":"mallas-deporte"',
+        '"product_key":"mallas-deporte","product_key":"FRAUD-dup"')
+    with pytest.raises(InvalidArgumentError) as exc:
+        revision_content_from_documents(
+            content.product_json, text.encode("utf-8"))
+    assert exc.value.field == "media_manifest_json"
+    assert reason_of(exc.value) == "duplicate_key"
+
+    # 未排序 blobs（structural，factory 阶段直接拒绝）。
+    doc = json.loads(content.media_manifest_json)
+    doc["blobs"] = list(reversed(doc["blobs"]))
+    with pytest.raises(InvalidArgumentError) as exc:
+        revision_content_from_documents(
+            content.product_json,
+            canonical_dumps(doc).encode("utf-8"))
+    assert exc.value.field == "media_manifest_json.blobs[1]"
+    assert reason_of(exc.value) == "unsorted_blobs"
+
+
+def test_documents_factory_rejects_cross_mismatches() -> None:
+    content = encode_product_revision(media_product())
+    manifest_doc = json.loads(content.media_manifest_json)
+
+    # product_key mismatch。
+    bad_key = dict(manifest_doc)
+    bad_key["product_key"] = "FRAUD-key"
+    with pytest.raises(InvalidArgumentError) as exc:
+        revision_content_from_documents(
+            content.product_json, canonical_dumps(bad_key).encode("utf-8"))
+    assert exc.value.field == "media_manifest_json"
+    assert reason_of(exc.value) == "product_key_mismatch"
+
+    # 额外 blob：manifest 列出 product.json 未引用的 sha。
+    extra = dict(manifest_doc)
+    blobs = list(manifest_doc["blobs"]) + [
+        {"sha256": sha_tag(8), "filenames": []}]
+    extra["blobs"] = sorted(blobs, key=lambda entry: entry["sha256"])
+    with pytest.raises(InvalidArgumentError) as exc:
+        revision_content_from_documents(
+            content.product_json, canonical_dumps(extra).encode("utf-8"))
+    assert exc.value.field == "media_manifest_json"
+    assert reason_of(exc.value) == "manifest_extra_blob"
+
+    # 漏一个 filename：manifest 的 blob filenames 少于 product 派生集合。
+    missing = dict(manifest_doc)
+    blobs = [dict(entry) for entry in manifest_doc["blobs"]]
+    blobs[0]["filenames"] = ["detalle-a.jpg"]
+    missing["blobs"] = sorted(blobs, key=lambda entry: entry["sha256"])
+    with pytest.raises(InvalidArgumentError) as exc:
+        revision_content_from_documents(
+            content.product_json, canonical_dumps(missing).encode("utf-8"))
+    assert exc.value.field == "media_manifest_json.blobs[0]"
+    assert reason_of(exc.value) == "filename_missing"
+
+
+def test_decode_documents_rejects_bad_product_semantics() -> None:
+    content = encode_product_revision(media_product())
+    # 未知字段 → core.v2 ValidationFailedError（issue code 固定，不回显正文）。
+    doc = product_to_dict(media_product())
+    doc["unknown_field"] = "FRAUD-leak"
+    with pytest.raises(ValidationFailedError) as exc:
+        decode_product_revision_documents(
+            canonical_dumps(doc).encode("utf-8"),
+            content.media_manifest_json)
+    assert "unknown_field" in [issue.code for issue in exc.value.issues]
+    rendered = " ".join((exc.value.message,
+                          json.dumps(exc.value.to_public())))
+    assert "FRAUD-leak" not in rendered
+    # 非 canonical product 字节。
+    with pytest.raises(InvalidArgumentError) as exc:
+        decode_product_revision_documents(
+            content.product_json + b"\n", content.media_manifest_json)
+    assert exc.value.field == "product_json"
+    assert reason_of(exc.value) == "non_canonical"
+
+
+def test_documents_error_surface_never_echoes_content() -> None:
+    def rendered(exc: InvalidArgumentError) -> str:
+        return " ".join((exc.message, exc.field,
+                         json.dumps(exc.to_public())))
+
+    content = encode_product_revision(media_product())
+    manifest_doc = json.loads(content.media_manifest_json)
+    bad_key = dict(manifest_doc)
+    bad_key["product_key"] = "FRAUD-key"
+    with pytest.raises(InvalidArgumentError) as exc:
+        revision_content_from_documents(
+            content.product_json, canonical_dumps(bad_key).encode("utf-8"))
+    assert reason_of(exc.value) == "product_key_mismatch"
+    assert "FRAUD" not in rendered(exc.value)
+    assert "mallas-deporte" not in rendered(exc.value)

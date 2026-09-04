@@ -7,7 +7,14 @@ name = "commerce-ops"
 version = "0.1.0"
 description = "Commerce Ops Platform V2 组合根（模块化单体）：Application/Infrastructure/Web/CLI/Worker 的统一源码包"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "product-core",
+]
+
+[tool.uv.sources]
+# S2-03B：对 monorepo product-core/tool-src 的直接 Python 包依赖（不走 sys.path/
+# shell/HTTP/复制模型）；uv 据此生成可复现的 commerce-ops/uv.lock。
+product-core = { path = "../product-core/tool-src" }
 
 [dependency-groups]
 dev = [
