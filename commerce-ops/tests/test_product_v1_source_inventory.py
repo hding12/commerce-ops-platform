@@ -1,0 +1,575 @@
+"""S2-04A product_v1 只读源清单集成测试（先写后实现；只用 tmp_path 合成源/目标）。
+
+覆盖：
+
+- 根级校验 fail-closed：源缺失/非目录/符号链接、目标符号链接/非目录/非空、
+  两根 realpath 相同/互相嵌套一律立即抛 ``InvalidArgumentError``（稳定 reason，
+  不回显路径值）；目标不存在或为已存在空目录合法，但**本任务绝不创建目标**。
+- 源根只把**直接子目录**当作商品候选；顶层符号链接/普通文件/不可安全命名条目
+  收集为 root issue；逐商品错误不中断其他商品盘点。
+- 每个商品目录：必须含普通文件 ``product.json``；可选 ``media/`` 必须为真实目录；
+  任何层级符号链接、FIFO/socket/device、不安全相对路径、无法稳定读取都使该商品
+  ``blocked``，不跟随链接；媒体不转换、不写目标。
+- 旧 key 逻辑：product.json 顶层 ``product_key`` 与目录名精确核对；不安全 legacy
+  key 以 ``unsafe_legacy_key`` 阻断，不 trim/slugify/改名。
+- 坏 UTF-8/坏 JSON/重复键/非 object/缺 product_key/类型错/不一致/缺 product.json/
+  坏媒体入口 → 固定 issue code；一个商品可收集多个独立问题（去重后排序）。
+- 盘点确定性/幂等：同一输入两次盘点 canonical JSON 字节完全一致；源树内容、
+  mtime、权限在盘点前后不变；目标根零写入。
+- 公开 issue 与错误不回显路径/JSON 正文/异常 repr/文件内容。
+
+不读取正式 workspace/state/secrets/媒体/日志；不设置/读取数据根环境变量。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from commerce_ops.application.contracts import ErrorCode, InvalidArgumentError
+from commerce_ops.application.migration.product_v1 import (
+    MigrationIssueCode,
+    MigrationReport,
+    MigrationRequest,
+    MigrationRunMode,
+    ProductMigrationReport,
+    ProductMigrationStatus,
+    run_inventory,
+)
+
+_REQUIRE_NON_ROOT = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root 不受文件权限门禁限制",
+)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(data)
+
+
+def _write_product_json(path: Path, payload: dict[str, object]) -> None:
+    _write_bytes(
+        path,
+        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+    )
+
+
+def _make_products_root(tmp_path: Path, name: str = "products") -> Path:
+    root = tmp_path / name
+    root.mkdir()
+    return root
+
+
+def _add_product(
+    src: Path,
+    dirname: str,
+    *,
+    product_key: str | None = None,
+    media: dict[str, bytes] | None = None,
+) -> Path:
+    """写入一个常规可盘点商品目录；product_key 缺省等于 dirname；media 键为
+    相对 ``media/`` 的路径（无 ``media/`` 前缀）。"""
+    pdir = src / dirname
+    pdir.mkdir()
+    body: dict[str, object] = {"schema_version": "1"}
+    if product_key is not None:
+        body["product_key"] = product_key
+    elif "product_key" not in body:
+        body["product_key"] = dirname
+    _write_product_json(pdir / "product.json", body)
+    for rel, data in (media or {}).items():
+        _write_bytes(pdir / "media" / rel, data)
+    return pdir
+
+
+def _request(src: Path, target: Path) -> MigrationRequest:
+    return MigrationRequest(source_products_root=os.fspath(src), target_data_root=os.fspath(target))
+
+
+def _tree_fingerprint(root: Path) -> tuple[tuple[str, int, str, int, int], ...]:
+    """递归快照：相对路径、size、sha256、mode、mtime_ns（不跟随符号链接）。"""
+    rows: list[tuple[str, int, str, int, int]] = []
+    for base, _dirs, files in os.walk(root, followlinks=False):
+        for name in sorted(files):
+            path = os.path.join(base, name)
+            st = os.lstat(path)
+            with open(path, "rb") as handle:
+                digest = _sha256(handle.read())
+            rel = os.path.relpath(path, root)
+            rows.append((rel, st.st_size, digest, stat.S_IMODE(st.st_mode), st.st_mtime_ns))
+    return tuple(sorted(rows))
+
+
+def _issues_of(report: MigrationReport, source_dir: str) -> list[dict[str, object]]:
+    for record in report.products:
+        if record.source_dir == source_dir:
+            return [issue.to_jsonable() for issue in record.issues]
+    raise AssertionError(f"no record for {source_dir!r}")
+
+
+def _codes(report: MigrationReport, source_dir: str) -> list[str]:
+    return [str(issue["code"]) for issue in _issues_of(report, source_dir)]
+
+
+def _record(report: MigrationReport, source_dir: str) -> ProductMigrationReport:
+    for record in report.products:
+        if record.source_dir == source_dir:
+            return record
+    raise AssertionError(f"no record for {source_dir!r}")
+
+
+# ── 根级校验（fail-closed；不回显路径） ────────────────────────────────
+
+
+class TestRootValidation:
+    def _run_raises(self, src: Path, target: Path, *, reason: str) -> None:
+        request = _request(src, target)
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_inventory(request)
+        public = excinfo.value.to_public()
+        assert public["code"] == ErrorCode.INVALID_ARGUMENT.value
+        assert public["details"]["reason"] == reason
+        assert public["details"]["field"] in {"source_products_root", "target_data_root"}
+
+    def test_source_missing(self, tmp_path: Path) -> None:
+        missing = tmp_path / "no-such-products"
+        self._run_raises(missing, tmp_path / "target", reason="source_missing")
+
+    def test_source_is_file(self, tmp_path: Path) -> None:
+        source_file = tmp_path / "products.txt"
+        _write_bytes(source_file, b"x")
+        self._run_raises(source_file, tmp_path / "target", reason="source_not_directory")
+
+    def test_source_is_symlink(self, tmp_path: Path) -> None:
+        real = _make_products_root(tmp_path, "real-products")
+        link = tmp_path / "products-link"
+        link.symlink_to(real, target_is_directory=True)
+        self._run_raises(link, tmp_path / "target", reason="source_symlink")
+
+    def test_target_is_symlink(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        real_target = tmp_path / "real-target"
+        real_target.mkdir()
+        link = tmp_path / "target-link"
+        link.symlink_to(real_target, target_is_directory=True)
+        self._run_raises(src, link, reason="target_symlink")
+
+    def test_target_is_file(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        target_file = tmp_path / "target-file"
+        _write_bytes(target_file, b"x")
+        self._run_raises(src, target_file, reason="target_not_directory")
+
+    def test_target_not_empty(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        target = tmp_path / "target"
+        target.mkdir()
+        _write_bytes(target / "stale.bin", b"x")
+        self._run_raises(src, target, reason="target_not_empty")
+
+    def test_roots_identical(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        self._run_raises(src, src, reason="roots_identical")
+
+    def test_roots_nested(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        target_inside = src / "nested-target"
+        self._run_raises(src, target_inside, reason="roots_nested")
+        # 反向嵌套（target 是 source 祖先；source 尚不存在也先拒绝嵌套）。
+        outer = tmp_path / "outer"
+        self._run_raises(outer / "products", outer, reason="roots_nested")
+
+    def test_root_error_never_echoes_paths(self, tmp_path: Path) -> None:
+        secret = tmp_path / "very-secret-marker"
+        _write_bytes(secret, b"x")
+        target = tmp_path / "secret-target"
+        target.mkdir()
+        _write_bytes(target / "keep.bin", b"x")
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_inventory(_request(secret, target))
+        payload = json.dumps(excinfo.value.to_public())
+        assert "very-secret-marker" not in payload
+        assert "secret-target" not in payload
+
+
+# ── 常规盘点（ready / blocked / 排序 / 快照） ──────────────────────────
+
+
+class TestInventoryBasics:
+    def test_single_ready_product_with_media(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        target = tmp_path / "target"
+        media_bytes = {
+            "z-last.jpg": b"zzz",
+            "a-first.png": b"aaa",
+            "nested/x.bin": b"xyz",
+        }
+        _add_product(src, "buzo-001", media=media_bytes)
+        report = run_inventory(_request(src, target))
+        assert report.mode is MigrationRunMode.DRY_RUN
+        assert report.root_issues == ()
+        assert len(report.products) == 1
+        record = _record(report, "buzo-001")
+        assert record.status is ProductMigrationStatus.READY
+        assert record.product_key == "buzo-001"
+        assert record.issues == ()
+        assert record.snapshot is not None
+        # product.json 原始字节原样保留（不被重序列化/规范化）。
+        raw_pj = (src / "buzo-001" / "product.json").read_bytes()
+        assert record.snapshot.product_json == raw_pj
+        # 媒体条目按相对路径升序，sha/size 与实际内容一致，且严格位于 media/ 内。
+        entries = [(e.relative_path, e.sha256, e.size) for e in record.snapshot.media_entries]
+        expected = sorted(
+            ("media/" + rel, _sha256(data), len(data)) for rel, data in media_bytes.items()
+        )
+        assert entries == expected
+        for rel, data in media_bytes.items():
+            assert (src / "buzo-001" / "media" / rel).read_bytes() == data
+        # 目标不存在且未被创建。
+        assert not target.exists()
+
+    def test_target_empty_existing_dir_is_allowed_and_untouched(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        target = tmp_path / "target"
+        target.mkdir()
+        _add_product(src, "socks-001")
+        report = run_inventory(_request(src, target))
+        assert len(report.products) == 1
+        assert sorted(os.listdir(target)) == []
+
+    def test_products_sorted_by_source_dir(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        for name in ("zeta-9", "alpha-1", "mike-5"):
+            _add_product(src, name)
+        report = run_inventory(_request(src, tmp_path / "target"))
+        assert [r.source_dir for r in report.products] == ["alpha-1", "mike-5", "zeta-9"]
+
+    def test_blocked_product_does_not_stop_others(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        _add_product(src, "good-1")
+        pdir = src / "broken-1"
+        pdir.mkdir()  # 缺 product.json
+        _add_product(src, "good-2")
+        report = run_inventory(_request(src, tmp_path / "target"))
+        names = [r.source_dir for r in report.products]
+        assert names == ["broken-1", "good-1", "good-2"]
+        assert _codes(report, "broken-1") == ["product_json_missing"]
+        assert _codes(report, "good-1") == []
+        assert _codes(report, "good-2") == []
+
+    def test_empty_source_root_yields_empty_report(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        report = run_inventory(_request(src, tmp_path / "target"))
+        assert report.products == ()
+        assert report.root_issues == ()
+        assert report.schema_version == 1
+
+    def test_single_issue_codes_per_product_json_failure(self, tmp_path: Path) -> None:
+        cases: list[tuple[bytes, str]] = [
+            (b"\xff\xfe", "product_json_invalid_utf8"),
+            (b"", "product_json_invalid_syntax"),
+            (b"{oops", "product_json_invalid_syntax"),
+            (b'{"product_key": "a", "product_key": "b"}', "product_json_duplicate_key"),
+            (b'{"product_key": "a", "v": NaN}', "product_json_non_finite_number"),
+            (b"[1, 2]", "product_json_not_object"),
+            (b'{"schema": 1}', "product_key_missing"),
+            (b'{"product_key": 5}', "product_key_invalid_type"),
+        ]
+        for index, (raw, expected_code) in enumerate(cases):
+            src = _make_products_root(tmp_path, f"products-{index}")
+            dirname = "target-dir"
+            pdir = src / dirname
+            pdir.mkdir()
+            _write_bytes(pdir / "product.json", raw)
+            report = run_inventory(_request(src, tmp_path / f"target-{index}"))
+            codes = _codes(report, dirname)
+            assert expected_code in codes, (index, raw, codes)
+            record = _record(report, dirname)
+            assert record.status is ProductMigrationStatus.BLOCKED
+            assert record.snapshot is None
+
+    def test_unsafe_legacy_key_blocks_without_renaming(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        # 空格 key：product_key 与目录名一致 → 只报 unsafe_legacy_key（不 trim/改名）。
+        _add_product(src, "cafe loco", product_key="cafe loco")
+        # 非 ASCII key
+        _add_product(src, "café", product_key="café")
+        report = run_inventory(_request(src, tmp_path / "target"))
+        for dirname in ("cafe loco", "café"):
+            assert _codes(report, dirname) == ["unsafe_legacy_key"], dirname
+            record = _record(report, dirname)
+            assert record.status is ProductMigrationStatus.BLOCKED
+            assert record.snapshot is None
+
+    def test_overlong_legacy_key_blocks(self, tmp_path: Path) -> None:
+        # 超长 key：目录名最长 255 字节（APFS），超长只可能出现在 product.json 值中
+        # （与目录名不一致 → 同时收集 mismatch 与 unsafe_legacy_key 两个独立问题）。
+        src = _make_products_root(tmp_path)
+        long_key = "x" * 256
+        pdir = src / "short-dir"
+        pdir.mkdir()
+        _write_product_json(pdir / "product.json", {"product_key": long_key})
+        report = run_inventory(_request(src, tmp_path / "target"))
+        assert _codes(report, "short-dir") == ["product_key_mismatch", "unsafe_legacy_key"]
+        record = _record(report, "short-dir")
+        assert record.product_key == long_key
+        assert record.status is ProductMigrationStatus.BLOCKED
+        assert record.snapshot is None
+
+    def test_product_key_mismatch_with_dirname(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        pdir = src / "dir-name-001"
+        pdir.mkdir()
+        _write_product_json(pdir / "product.json", {"product_key": "other-name-001"})
+        report = run_inventory(_request(src, tmp_path / "target"))
+        assert _codes(report, "dir-name-001") == ["product_key_mismatch"]
+        record = _record(report, "dir-name-001")
+        assert record.product_key == "other-name-001"
+        assert record.status is ProductMigrationStatus.BLOCKED
+
+    def test_multiple_independent_issues_collected_and_deduped(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        dirname = "multi"
+        pdir = src / dirname
+        pdir.mkdir()
+        _write_bytes(pdir / "product.json", b"{bad json")
+        media = pdir / "media"
+        media.mkdir()
+        for name in ("a.jpg", "b.jpg"):
+            (media / name).symlink_to(pdir / "product.json")
+        report = run_inventory(_request(src, tmp_path / "target"))
+        codes = _codes(report, dirname)
+        # 坏 JSON 与两个同类的媒体符号链接：独立问题全收集，同 code 去重。
+        assert sorted(codes) == ["media_entry_symlink", "product_json_invalid_syntax"]
+        issues = _issues_of(report, dirname)
+        assert len(issues) == 2
+
+
+# ── media 子树的坏入口 ──────────────────────────────────────────────────
+
+
+class TestMediaProblems:
+    def test_missing_media_is_fine(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        _add_product(src, "no-media-1")
+        report = run_inventory(_request(src, tmp_path / "target"))
+        record = _record(report, "no-media-1")
+        assert record.status is ProductMigrationStatus.READY
+        assert record.snapshot is not None
+        assert record.snapshot.media_entries == ()
+
+    def test_media_not_a_directory_blocks(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        pdir = _add_product(src, "bad-media-1")
+        _write_bytes(pdir / "media", b"i am a file")
+        report = run_inventory(_request(src, tmp_path / "target"))
+        assert _codes(report, "bad-media-1") == ["media_invalid_entry"]
+
+    def test_media_dir_is_symlink_blocks(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        pdir = _add_product(src, "bad-media-2")
+        outside = tmp_path / "outside-media"
+        outside.mkdir()
+        _write_bytes(outside / "x.jpg", b"x")
+        (pdir / "media").symlink_to(outside, target_is_directory=True)
+        report = run_inventory(_request(src, tmp_path / "target"))
+        assert _codes(report, "bad-media-2") == ["media_invalid_entry"]
+
+    def test_symlink_inside_media_blocks_and_is_not_followed(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        pdir = _add_product(src, "sym-media-1")
+        media = pdir / "media"
+        media.mkdir()
+        _write_bytes(pdir / "secret.txt", b"secret-content")
+        (media / "evil.jpg").symlink_to(pdir / "secret.txt")
+        _write_bytes(media / "ok.jpg", b"ok")
+        report = run_inventory(_request(src, tmp_path / "target"))
+        codes = _codes(report, "sym-media-1")
+        assert codes == ["media_entry_symlink"]
+        record = _record(report, "sym-media-1")
+        assert record.status is ProductMigrationStatus.BLOCKED
+        assert record.snapshot is None
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="平台不支持 mkfifo")
+    def test_special_file_inside_media_blocks(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        pdir = _add_product(src, "fifo-media-1")
+        media = pdir / "media"
+        media.mkdir()
+        os.mkfifo(os.fspath(media / "pipe.bin"))
+        report = run_inventory(_request(src, tmp_path / "target"))
+        assert _codes(report, "fifo-media-1") == ["media_entry_special"]
+
+    def test_unsafe_media_name_blocks(self, tmp_path: Path) -> None:
+        # 注：APFS 不允许非 UTF-8 文件名字节，故以「控制字符文件名」作为不安全名称
+        # 的代表（同属不安全相对路径；非 UTF-8 名称在允许的平台走同一 issue code）。
+        src = _make_products_root(tmp_path)
+        pdir = _add_product(src, "bad-name-media-1")
+        media = pdir / "media"
+        media.mkdir()
+        _write_bytes(media / "bad\nname.jpg", b"x")
+        report = run_inventory(_request(src, tmp_path / "target"))
+        codes = _codes(report, "bad-name-media-1")
+        assert codes == ["media_entry_unsafe_name"]
+        record = _record(report, "bad-name-media-1")
+        assert record.status is ProductMigrationStatus.BLOCKED
+
+    def test_control_char_product_dir_name_is_root_issue(self, tmp_path: Path) -> None:
+        # 同上：顶层目录名含控制字符 → 不可安全命名条目 → root issue（不泄露名称）。
+        src = tmp_path / "products"
+        src.mkdir()
+        (src / "bad\nname-dir").mkdir()
+        report = run_inventory(_request(src, tmp_path / "target"))
+        assert report.products == ()
+        codes = [issue.code.value for issue in report.root_issues]
+        assert codes == ["unsafe_source_entry"]
+
+    @_REQUIRE_NON_ROOT
+    def test_unreadable_media_file_blocks(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        pdir = _add_product(src, "unread-media-1")
+        media = pdir / "media"
+        media.mkdir()
+        locked = media / "locked.jpg"
+        locked.write_bytes(b"secret")
+        locked.chmod(0o000)
+        try:
+            report = run_inventory(_request(src, tmp_path / "target"))
+            assert _codes(report, "unread-media-1") == ["media_entry_unreadable"]
+        finally:
+            locked.chmod(0o600)
+
+    @_REQUIRE_NON_ROOT
+    def test_unreadable_media_dir_blocks(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        pdir = _add_product(src, "unread-media-dir")
+        media = pdir / "media"
+        media.mkdir()
+        _write_bytes(media / "a.jpg", b"a")
+        media.chmod(0o000)
+        try:
+            report = run_inventory(_request(src, tmp_path / "target"))
+            assert _codes(report, "unread-media-dir") == ["media_dir_unreadable"]
+        finally:
+            media.chmod(0o700)
+
+    @_REQUIRE_NON_ROOT
+    def test_unreadable_product_json_blocks(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        pdir = _add_product(src, "unread-pj-1")
+        locked = pdir / "product.json"
+        locked.chmod(0o000)
+        try:
+            report = run_inventory(_request(src, tmp_path / "target"))
+            assert _codes(report, "unread-pj-1") == ["product_json_unreadable"]
+        finally:
+            locked.chmod(0o600)
+
+    def test_product_json_symlink_is_not_regular(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        pdir = src / "pj-symlink-1"
+        pdir.mkdir()
+        outside = tmp_path / "outside-pj.json"
+        _write_bytes(outside, b'{"product_key": "pj-symlink-1"}')
+        (pdir / "product.json").symlink_to(outside)
+        report = run_inventory(_request(src, tmp_path / "target"))
+        assert _codes(report, "pj-symlink-1") == ["product_json_not_regular_file"]
+
+
+# ── 顶层非候选条目 → root issues ───────────────────────────────────────
+
+
+class TestRootLevelEntries:
+    def test_stray_file_and_symlink_at_root_are_root_issues(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        _write_bytes(src / "leeme.txt", b"not a product")
+        real = tmp_path / "real-holder"
+        real.mkdir()
+        _write_bytes(real / "x.txt", b"x")
+        (src / "linked").symlink_to(real, target_is_directory=True)
+        _add_product(src, "good-1")
+        report = run_inventory(_request(src, tmp_path / "target"))
+        assert [r.source_dir for r in report.products] == ["good-1"]
+        codes = [issue.code.value for issue in report.root_issues]
+        assert codes == ["source_entry_symlink", "unexpected_source_entry"]
+        # root issue 的公开结构只有受控字段，无条目名/路径。
+        for issue in report.root_issues:
+            public = issue.to_jsonable()
+            assert public["field"] is None
+            assert public["phase"] == "root"
+
+
+# ── 确定性 / 幂等 / 零写入 ─────────────────────────────────────────────
+
+
+class TestDeterminismAndNoWrites:
+    def test_repeat_inventory_canonical_bytes_identical(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        target = tmp_path / "target"
+        target.mkdir()
+        _add_product(src, "good-1", media={"media/foto.jpg": b"img", "media/v/x.png": b"p"})
+        pdir = src / "bad-1"
+        pdir.mkdir()
+        (pdir / "media").mkdir()
+        (pdir / "media" / "evil.jpg").symlink_to(target)
+        _write_bytes(pdir / "product.json", b'{"product_key": "bad-1", "product_key": "dup"}')
+        _write_bytes(src / "stray.txt", b"stray")
+
+        first = run_inventory(_request(src, target))
+        second = run_inventory(_request(src, target))
+        assert first.to_canonical_bytes() == second.to_canonical_bytes()
+        assert first.to_canonical_bytes() == first.to_canonical_bytes()
+        # 两次运行的逐记录快照也一致。
+        first_ready = _record(first, "good-1")
+        second_ready = _record(second, "good-1")
+        assert first_ready.snapshot is not None
+        assert second_ready.snapshot is not None
+        assert (
+            first_ready.snapshot.to_canonical_bytes()
+            == second_ready.snapshot.to_canonical_bytes()
+        )
+
+    def test_source_tree_unchanged_and_target_zero_writes(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        target = tmp_path / "target"
+        _add_product(src, "buzo-1", media={"media/a.jpg": b"data-a", "media/sub/b.png": b"data-b"})
+        pdir = src / "rotos"
+        pdir.mkdir()
+        _write_bytes(pdir / "product.json", b"[1,2,3]")
+        before_source = _tree_fingerprint(src)
+        run_inventory(_request(src, target))
+        assert _tree_fingerprint(src) == before_source
+        assert not target.exists()  # 目标从未被创建
+        # product.json 原字节未被改写。
+        assert (src / "buzo-1" / "product.json").read_bytes().startswith(b"{")
+
+    def test_run_never_creates_target_directory(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        _add_product(src, "a-1")
+        target = tmp_path / "deeply" / "nested" / "target"
+        run_inventory(_request(src, target))
+        assert not target.exists()
+
+    def test_report_reflects_realpath_and_no_env_dependency(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for var in ("COMMERCE_OPS_DATA_ROOT", "COMMERCE_OPS_SECRETS_ROOT"):
+            monkeypatch.delenv(var, raising=False)
+        src = _make_products_root(tmp_path)
+        target = tmp_path / "target"
+        _add_product(src, "env-free-1")
+        report = run_inventory(_request(src, target))
+        assert report.source_products_root == os.path.realpath(os.fspath(src))
+        assert report.target_data_root == os.path.realpath(os.fspath(target))
+        assert report.schema_version == 1
