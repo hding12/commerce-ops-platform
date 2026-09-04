@@ -810,6 +810,94 @@ def test_product_identifier_value_preserves_leading_zero_roundtrip() -> None:
     assert identifier.scheme == "ean13"
 
 
+def test_invalid_field_keys_never_leak_on_any_scope() -> None:
+    """Product/Style/Variant 三层任意 field mapping key 不得进入公开错误路径。
+
+    非法 key（非 lowercase snake_case）必须在拼入路径或解析 value 前被拒绝，
+    错误路径固定为对应层级的 ``*.fields.*``，str/repr/to_public 均不含恶意
+    key/路径/token。
+    """
+    malicious = "workspace/secrets/AKIAIOSFODNN7EXAMPLE-token"
+    # value 选择“若被解析必然失败”的形态，用于证明 key 校验先于 value 解析。
+    bad_value = {"state": "value", "value": 2.5}
+
+    def rendered(err: Exception) -> str:
+        return "\n".join((str(err), repr(err),
+                          json.dumps(err.to_public())))
+
+    # Product 作用域。
+    doc = product_to_dict(single_default())
+    doc["fields"][malicious] = bad_value
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(doc)
+    issues = exc.value.issues
+    assert any(i.code == "invalid_field_key" and i.field == "fields.*"
+               for i in issues)
+    text = rendered(exc.value)
+    assert malicious not in text and "AKIA" not in text
+    assert "workspace/secrets" not in text
+
+    # Style 作用域。
+    doc = product_to_dict(single_default())
+    doc["styles"][0]["fields"][malicious] = bad_value
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(doc)
+    issues = exc.value.issues
+    assert any(i.code == "invalid_field_key"
+               and i.field == "styles[0].fields.*" for i in issues)
+    text = rendered(exc.value)
+    assert malicious not in text and "AKIA" not in text
+    assert "workspace/secrets" not in text
+
+    # Variant 作用域。
+    doc = product_to_dict(single_default())
+    doc["styles"][0]["variants"][0]["fields"][malicious] = bad_value
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(doc)
+    issues = exc.value.issues
+    assert any(i.code == "invalid_field_key"
+               and i.field == "styles[0].variants[0].fields.*"
+               for i in issues)
+    text = rendered(exc.value)
+    assert malicious not in text and "AKIA" not in text
+    assert "workspace/secrets" not in text
+
+
+def test_invalid_field_key_shapes_are_rejected_safely() -> None:
+    # 各类非法 key 形态：大写、控制/空白、超长、非字符串。
+    for bad_key in ("Marca", "marca name", "marca\x00name",
+                    "m" * 65, "1marca", "a/b", "a.b"):
+        doc = product_to_dict(single_default())
+        doc["fields"][bad_key] = {"state": "value", "value": 1}
+        with pytest.raises(ValidationFailedError) as exc:
+            product_from_dict(doc)
+        assert any(i.code == "invalid_field_key" and i.field == "fields.*"
+                   for i in exc.value.issues)
+        text = "\n".join((str(exc.value), repr(exc.value),
+                          json.dumps(exc.value.to_public())))
+        assert bad_key not in text
+
+    # 非字符串 key（Python 层直接构造 dict）。
+    doc = product_to_dict(single_default())
+    doc["fields"][12345] = {"state": "value", "value": 1}
+    with pytest.raises(ValidationFailedError) as exc:
+        product_from_dict(doc)  # type: ignore[dict-item]
+    assert any(i.code == "invalid_field_key" and i.field == "fields.*"
+               for i in exc.value.issues)
+    assert "12345" not in str(exc.value)
+
+
+def test_valid_field_keys_with_surrounding_whitespace_normalize_like_models() -> None:
+    # 首尾空白 key 与 models._clean_field_key 一致：strip 后若为合法 snake
+    # 则接受并归一（不泄露原始 key，路径只含安全归一结果）。
+    doc = product_to_dict(single_default())
+    doc["fields"] = {"  marca  ": {"state": "value", "value": 1}}
+    restored = product_from_dict(doc)
+    assert set(restored.fields) == {"marca"}
+    assert product_to_dict(restored)["fields"]["marca"] == {
+        "state": "value", "value": 1}
+
+
 # --------------------------------------------------------------------------
 # 第二轮验收：多 Style 无 color/size 商品 / 长多段 es-CL 文本 / 未知 key 不泄露
 # --------------------------------------------------------------------------

@@ -75,22 +75,59 @@ _LOCALES: Final[dict[str, Locale]] = {s.value: s for s in Locale}
 
 
 # ---------------------------------------------------------------------------
-# Decimal canonical 文本助手
+# Decimal canonical 文本助手（基于 as_tuple 的纯 tuple 规范化）
 # ---------------------------------------------------------------------------
 
 
-def _fixed_text_length_bound(value: Decimal) -> int:
-    """固定点（无指数）展开文本长度的保守上界（不实际构造文本）。"""
+def _split_decimal_parts(value: Decimal
+                         ) -> tuple[int, tuple[int, ...], int] | None:
+    """规范化有效数字/指数：去除系数无意义尾零并补偿到指数。
+
+    基于 ``Decimal.as_tuple()`` 的纯 tuple 运算：不展开文本、不调用会受
+    decimal context 舍入影响的方法（如 ``normalize()``）。返回 ``(sign,
+    digits, exponent)``；零（含 -0、0.000… 等大量尾零）返回 ``None``
+    （canonical 文本为 ``0``）。
+    """
     sign, digits, exponent = value.as_tuple()
+    # 从尾部扫描首个非零位：只做元组切片，不复制整条 digits 列表。
+    significant = len(digits)
+    while significant and digits[significant - 1] == 0:
+        significant -= 1
+    if significant == 0:
+        return None
+    exponent += len(digits) - significant
+    return sign, digits[:significant], exponent
+
+
+def _parts_canonical_length(sign: int, digits: tuple[int, ...],
+                            exponent: int) -> int:
+    """规范化 parts 的 canonical 固定点文本精确长度（不实际构造文本）。
+
+    exponent 可为任意大（正负）：只做整数运算，不产生中间文本，因此巨大
+    指数可在此被快速判定超限。
+    """
     digit_count = len(digits)
-    if digit_count == 0:
-        return 1
     if exponent >= 0:
-        total = digit_count + int(exponent)
-    else:
-        integer_digits = max(digit_count + int(exponent), 1)
-        total = integer_digits + 1 + (-int(exponent))
-    return total + (1 if sign else 0)
+        return digit_count + exponent + (1 if sign else 0)
+    integer_digits = max(digit_count + exponent, 1)
+    return integer_digits + 1 + (-exponent) + (1 if sign else 0)
+
+
+def _parts_to_canonical_text(sign: int, digits: tuple[int, ...],
+                             exponent: int) -> str:
+    """规范化 parts → 无指数最简固定点文本（调用方须已保证长度受控）。
+
+    规范化后系数末位非零，因此结果无尾零；digits 无前导零，整数部分按需
+    补 ``0``/小数点。纯字符串拼接，不依赖 decimal context。
+    """
+    sign_prefix = "-" if sign else ""
+    digits_text = "".join(str(digit) for digit in digits)
+    if exponent >= 0:
+        return sign_prefix + digits_text + "0" * exponent
+    cut = len(digits_text) + exponent  # 小数点前的有效位数
+    if cut > 0:
+        return sign_prefix + digits_text[:cut] + "." + digits_text[cut:]
+    return sign_prefix + "0." + "0" * (-cut) + digits_text
 
 
 def _canonical_decimal_text(value: Decimal, *, field: str) -> str:
@@ -103,22 +140,15 @@ def _canonical_decimal_text(value: Decimal, *, field: str) -> str:
         raise InvalidArgumentError("decimal value must be finite",
                                    field=field,
                                    details={"reason": "non_finite"})
-    if value.is_zero():
+    parts = _split_decimal_parts(value)
+    if parts is None:
         return "0"
-    if _fixed_text_length_bound(value) > _DECIMAL_TEXT_MAX:
+    sign, digits, exponent = parts
+    if _parts_canonical_length(sign, digits, exponent) > _DECIMAL_TEXT_MAX:
         raise InvalidArgumentError(
             "decimal value exceeds the canonical text limit",
             field=field, details={"reason": "too_long"})
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    if text == "-0":  # 防御：is_zero 已把 -0E 系列归零。
-        text = "0"
-    if len(text) > _DECIMAL_TEXT_MAX:
-        raise InvalidArgumentError(
-            "decimal value exceeds the canonical text limit",
-            field=field, details={"reason": "too_long"})
-    return text
+    return _parts_to_canonical_text(sign, digits, exponent)
 
 
 def _clean_lower_code(value: object, *, field: str, what: str) -> str:
@@ -407,7 +437,9 @@ def _parse_decimal_text(raw: object, path: str) -> DecimalValue:
         parsed = Decimal(raw)
     except InvalidOperation:
         _fail(path, "invalid_value", "decimal text is not in canonical form")
-    if _canonical_decimal_text(parsed, field=path) != raw:
+    parts = _split_decimal_parts(parsed)
+    canonical = "0" if parts is None else _parts_to_canonical_text(*parts)
+    if canonical != raw:
         _fail(path, "invalid_value", "decimal text is not in canonical form")
     return DecimalValue(parsed)
 
@@ -465,9 +497,11 @@ def _parse_multi_enum_node(node: object, path: str) -> MultiEnumValue:
     parsed_items: list[EnumValue] = []
     for index, item_node in enumerate(items_raw):
         item_path = f"{path}.items[{index}]"
-        item = structured_value_from_dict(item_node, item_path)
-        if not isinstance(item, EnumValue):
+        # 先验证 item 是精确 enum 节点（dict 且 kind=enum），再解析；
+        # 任意非 enum 结构（含更深 multi 嵌套）立即失败，绝不递归解析。
+        if not isinstance(item_node, dict) or item_node.get("kind") != KIND_ENUM:
             _fail(item_path, "invalid_type", "expected an enum value node")
+        item = _parse_enum_node(item_node, item_path)
         if item.code in seen:
             _fail(_child(item_path, "code"), "duplicate_enum_code",
                   "enum codes must be unique within a multi-enum value")

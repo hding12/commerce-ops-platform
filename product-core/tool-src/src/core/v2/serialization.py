@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import Final
 
@@ -57,6 +58,10 @@ _PRODUCT_KEYS: Final[tuple[str, ...]] = (
     "product_id", "product_key", "legacy_key", "product_type_key",
     "adapter_version", "name", "status", "fields", "styles",
     "supplementary_facts")
+
+#: 字段声明 key 合同（与 models 层一致）：lowercase snake_case、长度 ≤ 64。
+#: 用于反序列化时在拼路径/解析 value 前安全校验，杜绝任意 key 进公开错误路径。
+_FIELD_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _STYLE_KEYS: Final[tuple[str, ...]] = ("style_id", "style_key", "status",
                                        "fields", "variants")
 _VARIANT_KEYS: Final[tuple[str, ...]] = (
@@ -263,10 +268,29 @@ def _parse_field_value(node: object, path: str) -> FieldValue:
 
 
 def _parse_fields(node: object, path: str) -> dict[str, FieldValue]:
+    """fields mapping 严格解析。
+
+    在把 key 拼入错误路径或解析其 value **之前**，先按既有字段 key 合同
+    （lowercase snake_case，``^[a-z][a-z0-9_]{0,63}$``，与 models 层一致）
+    安全验证；非法 key（含非字符串）一律以固定掩码路径 ``<path>.*`` 与
+    ``invalid_field_key`` 拒绝，绝不回显任意输入 key。首尾空白 key 先 strip
+    （与 models 层 strip 行为一致），strip 后合法则归一接受。
+
+    本函数不导入/调用 models 私有助手；key 校验正则在此模块内维护。
+    """
     if not isinstance(node, dict):
         _fail(path, "invalid_type", "expected a JSON object of field values")
-    return {key: _parse_field_value(raw, f"{path}.{key}")
-            for key, raw in node.items()}
+    result: dict[str, FieldValue] = {}
+    for raw_key, raw in node.items():
+        if not isinstance(raw_key, str):
+            _fail(_unknown_field_path(path), "invalid_field_key",
+                  "invalid field key")
+        key = raw_key.strip()
+        if not _FIELD_KEY_RE.fullmatch(key):
+            _fail(_unknown_field_path(path), "invalid_field_key",
+                  "invalid field key")
+        result[key] = _parse_field_value(raw, f"{path}.{key}")
+    return result
 
 
 def _parse_dims(node: object, path: str) -> VariantDims:

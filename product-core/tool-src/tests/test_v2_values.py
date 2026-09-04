@@ -108,6 +108,70 @@ def test_decimal_value_rejects_absurd_magnitude_text_abuse() -> None:
     assert "999999999" not in rendered
 
 
+def test_decimal_value_normalizes_insignificant_trailing_zeros() -> None:
+    # 大量小数尾零不得误报 too_long：先按 as_tuple 规范化有效数字/指数，
+    # canonical 值仍是最简形式，且等值输入产出同一对象/hash。
+    huge_zeros = Decimal("1." + "0" * 3000)
+    dv = DecimalValue(huge_zeros)
+    assert dv.text == "1"
+    assert dv == DecimalValue(Decimal("1"))
+    assert dv == DecimalValue(Decimal("1E+0"))
+    assert hash(dv) == hash(DecimalValue(Decimal("1")))
+    # 非整数带大量尾零。
+    frac = DecimalValue(Decimal("1.23" + "0" * 3000))
+    assert frac.text == "1.23"
+    assert frac == DecimalValue(Decimal("1.2300"))
+    int_like = DecimalValue(Decimal("123." + "0" * 3000))
+    assert int_like.text == "123"
+    neg = DecimalValue(Decimal("-1." + "0" * 3000))
+    assert neg.text == "-1"
+    # 规范化后等值：零尾数不影响相等/序列化输出。
+    assert structured_value_to_dict(dv) == {"kind": "decimal", "text": "1"}
+    assert structured_value_to_dict(frac) == {"kind": "decimal",
+                                              "text": "1.23"}
+
+
+def test_decimal_value_rejects_huge_exponents_fast_without_context_rounding() -> None:
+    # 巨大正/负指数快速拒绝（不展开、不依赖 decimal context 舍入）。
+    for bad in (Decimal("1E+999999999"), Decimal("-1E+999999999"),
+                Decimal("1E-999999999"), Decimal("-1E-999999999")):
+        with pytest.raises(InvalidArgumentError) as exc:
+            DecimalValue(bad)
+        assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+        assert exc.value.details["reason"] == "too_long"
+        rendered = "\n".join((str(exc.value), repr(exc.value),
+                              json.dumps(exc.value.to_public())))
+        assert "999999999" not in rendered
+
+
+def test_decimal_value_exponent_boundaries() -> None:
+    # canonical 文本长度上限 2000（含符号）：1E+1999 恰好通过，1E+2000 拒绝。
+    assert DecimalValue(Decimal("1E+1999")).text == "1" + "0" * 1999
+    assert DecimalValue(Decimal("-1E+1998")).text == "-" + "1" + "0" * 1998
+    # 1E-1998 展开为 2000 字符；1E-1999 为 2001 字符（超上限拒绝）。
+    assert DecimalValue(Decimal("1E-1998")).text == \
+        "0." + "0" * 1997 + "1"
+    assert len(DecimalValue(Decimal("1E-1998")).text) == 2000
+    with pytest.raises(InvalidArgumentError):
+        DecimalValue(Decimal("1E+2000"))
+    with pytest.raises(InvalidArgumentError):
+        DecimalValue(Decimal("1E-1999"))
+
+
+def test_parse_longest_canonical_decimal_text_roundtrips() -> None:
+    # 长度恰好等于上限的 canonical 文本可解析往返；超一字符拒绝。
+    ok_text = "1" + "0" * 1999
+    parsed = structured_value_from_dict({"kind": "decimal", "text": ok_text},
+                                        "field")
+    assert isinstance(parsed, DecimalValue)
+    assert parsed.text == ok_text
+    too_long = "1" + "0" * 2000
+    with pytest.raises(ValidationFailedError) as exc:
+        structured_value_from_dict({"kind": "decimal", "text": too_long},
+                                   "field")
+    assert any(i.code == "invalid_value" for i in exc.value.issues)
+
+
 # --------------------------------------------------------------------------
 # EnumValue：稳定小写 code + es-CL FormalText 显示值
 # --------------------------------------------------------------------------
@@ -497,6 +561,46 @@ def test_parse_rejects_bad_enum_content() -> None:
     rendered = "\n".join((str(exc.value), repr(exc.value),
                           json.dumps(exc.value.to_public())))
     assert "黑色" not in rendered
+
+
+def test_multi_enum_deep_wrong_nesting_fails_fast_with_domain_error() -> None:
+    # 任意深层错误嵌套（multi 内 multi）必须立即抛 ValidationFailedError，
+    # 不能递归解析非 enum 节点直到 RecursionError。
+    marker = "workspace/secrets/deep-nested-token"
+    leaf = {"kind": "multi_enum", "items": [{marker: 1}]}
+    nested: object = leaf
+    for _ in range(1200):
+        nested = {"kind": "multi_enum", "items": [nested]}
+    with pytest.raises(ValidationFailedError) as exc:
+        structured_value_from_dict(nested, "field")
+    issues = exc.value.issues
+    # 顶层 items[0] 的 kind 不是 enum：立即以 invalid_type 拒绝，不递归。
+    assert any(i.code == "invalid_type" and i.field == "field.items[0]"
+               for i in issues)
+    assert exc.value.code is ErrorCode.VALIDATION_FAILED
+    rendered = "\n".join((str(exc.value), repr(exc.value),
+                          json.dumps(exc.value.to_public())))
+    assert "RecursionError" not in rendered
+    assert marker not in rendered
+    assert "workspace/secrets" not in rendered
+
+
+def test_multi_enum_deep_wrong_nesting_via_measurement_fails_fast() -> None:
+    # 其它结构化节点内的 amount/minimum/maximum 同样只接受 decimal 节点：
+    # 深嵌套错误结构不得递归成 RecursionError。
+    nested: object = {"kind": "multi_enum",
+                      "items": [{"kind": "enum", "code": "negro",
+                                 "label_es": {"locale": "es-CL",
+                                               "value": "Negro"}}]}
+    for _ in range(1200):
+        nested = {"kind": "multi_enum", "items": [nested]}
+    node = {"kind": "measurement", "amount": nested, "unit_code": "g"}
+    with pytest.raises(ValidationFailedError) as exc:
+        structured_value_from_dict(node, "field")
+    assert any(i.code == "invalid_type" for i in exc.value.issues)
+    rendered = "\n".join((str(exc.value), repr(exc.value),
+                          json.dumps(exc.value.to_public())))
+    assert "RecursionError" not in rendered
 
 
 def test_parse_multi_enum_rejects_duplicates_empty_and_wrong_kind() -> None:
