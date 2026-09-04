@@ -6,21 +6,28 @@
 
 - 不做任何写入：不创建/修改源与目标任何文件/目录；目标可能尚不存在，**绝不创建**。
 - 根级校验 fail-closed（``InvalidArgumentError`` + 稳定 ``details.reason``，公开
-  错误不回显路径值）：两根 realpath 相同/互相嵌套；source 或 target 路径的**任意
-  已存在组件**是符号链接（含祖先）→ 拒绝；源缺失/非目录、目标符号链接/非目录/
-  非空。
-- **fd 锚定遍历（TOCTOU 防护，P1）**：打开并固定 source root 目录 fd 后，所有
-  子目录、``product.json``、``media`` 目录与递归媒体条目一律以 ``dir_fd``/openat
-  风格打开（``O_NOFOLLOW`` + 按对象类型的 ``O_DIRECTORY``/``O_NONBLOCK``），
-  open 后 ``fstat`` 再验证类型；**绝不**在校验后重新通过未锚定绝对路径读取。
-  目录条目在枚举后被替换只会导致安全失败（ELOOP/ENOTDIR → 固定 issue）或继续读
-  已固定的 inode，不可能逃逸源根。
+  错误不回显路径值）：两根 realpath 相同/互相嵌套；source/target 路径的**任意
+  组件**是符号链接（含祖先）→ 拒绝；源缺失/非目录、目标符号链接/非目录/非空。
+- **从文件系统根目录 fd 逐级 openat（无绝对路径重开，P1）**：先 ``os.open("/")``
+  得到根 fd，再对每个路径组件用 ``dir_fd`` + ``O_DIRECTORY`` + ``O_NOFOLLOW``
+  打开、open 后 ``fstat`` 验证目录、关闭上一级 fd，逐级推进；source 最终返回
+  这样锚定的目录 fd，target 已存在时用同一 walk 并只用最终 fd 做空目录检查。
+  祖先在 nofollow stat 与 openat 之间被替换为 symlink 只会使该步 openat 安全
+  失败（Linux ELOOP；mac 的 ``O_DIRECTORY|O_NOFOLLOW`` 对 symlink 返回 ENOTDIR，
+  由固定父 fd 上的 nofollow stat 重分类为 symlink），**不可能把 fd 锚定到源根外**。
+- **fd 锚定遍历（TOCTOU 防护）**：源根 fd 固定后，所有子目录、``product.json``、
+  ``media`` 目录与递归媒体条目一律以 ``dir_fd``/openat 风格打开
+  （``O_NOFOLLOW`` + 按对象类型的 ``O_DIRECTORY``/``O_NONBLOCK``），open 后
+  ``fstat`` 再验证类型；**绝不**在校验后重新通过未锚定绝对路径读取。目录条目在
+  枚举后被替换只会导致安全失败（ELOOP/ENOTDIR → 固定 issue）或继续读已固定的
+  inode，不可能逃逸源根。
 - **特殊文件不阻塞（P1）**：候选文件以 ``O_NONBLOCK`` 打开；open 后 ``fstat``
   必须是 regular file，否则关闭 fd 并记录稳定 issue；对 regular file 内容读取无
   副作用。
 - **平台能力 fail-closed（P2）**：缺少 ``O_NOFOLLOW``/``O_DIRECTORY``/
-  ``O_NONBLOCK``、``dir_fd``（openat）或 fd 锚定 ``scandir`` 时立即拒绝，不静默
-  降级；公开错误只含 reason 与缺失能力名，不含路径。
+  ``O_NONBLOCK``、``dir_fd``（openat）、fd 锚定 ``scandir`` 或
+  ``os.stat(dir_fd=..., follow_symlinks=False)`` 支持时立即拒绝，不静默降级；
+  公开错误只含 reason 与缺失能力名，不含路径。
 - 只把源根下的**直接子目录**当作商品候选；顶层符号链接/普通文件/特殊文件/无法
   安全命名的条目收集为 ROOT issue；逐商品错误不中断其他商品盘点。
 - 商品级扫描（详见 contracts 的 ``CODE_SPEC``）：``product.json`` 必须是普通文件
@@ -80,6 +87,13 @@ _RES_KIND_MISSING: Final[str] = "missing"
 _RES_KIND_DIR_ERROR: Final[str] = "dir_error"
 _RES_KIND_ERROR: Final[str] = "error"
 
+#: 根路径逐级 fd walk 的稳定状态（不携带路径/内容）。
+_WALK_OK: Final[str] = "ok"
+_WALK_MISSING: Final[str] = "missing"
+_WALK_SYMLINK: Final[str] = "symlink"
+_WALK_NOT_DIRECTORY: Final[str] = "not_directory"
+_WALK_ERROR: Final[str] = "error"
+
 
 def run_inventory(request: MigrationRequest) -> MigrationReport:
     """对 ``request`` 源根做只读盘点并返回确定性报告（从不写源/目标）。"""
@@ -93,14 +107,18 @@ def run_inventory(request: MigrationRequest) -> MigrationReport:
     if _strictly_nested(src_real, tgt_real) or _strictly_nested(tgt_real, src_real):
         _reject_root("source_products_root", REASON_ROOTS_NESTED)
 
-    _validate_source_path_components(src_raw)
-    _validate_target_path_components(tgt_raw)
-
-    root_fd = _open_anchored_dir_by_path(src_raw)
+    # 逐级 fd walk：从 "/" 开始按组件 openat，绝不在组件校验后按绝对路径重开。
+    src_status, root_fd = _walk_open_root(src_raw)
+    _reject_unless_ok("source_products_root", src_status, root_fd)
     try:
-        if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
-            _reject_root("source_products_root", REASON_SOURCE_NOT_DIRECTORY)
-        _validate_target_dir(tgt_raw)
+        tgt_status, tgt_fd = _walk_open_root(tgt_raw)
+        _reject_unless_ok("target_data_root", tgt_status, tgt_fd, missing_allowed=True)
+        if tgt_fd is not None:
+            try:
+                if _list_dir_names(tgt_fd):
+                    _reject_root("target_data_root", REASON_TARGET_NOT_EMPTY)
+            finally:
+                os.close(tgt_fd)
         candidate_names, root_codes = _scan_root_names(root_fd)
         product_records: list[ProductMigrationReport] = []
         for name in candidate_names:
@@ -141,6 +159,10 @@ def _platform_capability_gaps() -> list[str]:
         gaps.append("dir_fd")
     if os.scandir not in os.supports_fd:
         gaps.append("scandir_fd")
+    if os.stat not in os.supports_dir_fd:
+        gaps.append("stat_dir_fd")
+    if os.stat not in os.supports_follow_symlinks:
+        gaps.append("stat_nofollow")
     return gaps
 
 
@@ -156,7 +178,7 @@ def _require_platform_capabilities() -> None:
         )
 
 
-# ── 根级校验（全部 lstat/realpath；无读取、零写入） ─────────────────────
+# ── 根级校验（逐级 fd walk + realpath 词法比对；无读取、零写入） ────────────
 
 
 def _reject_root(field: str, reason: str) -> None:
@@ -174,79 +196,117 @@ def _strictly_nested(ancestor: str, descendant: str) -> bool:
     return common == ancestor and ancestor != descendant
 
 
-def _walk_path_components(path: str) -> str:
-    """对每个**已存在**路径组件做不跟随 lstat 校验。
+def _walk_open_root(path: str) -> tuple[str, int | None]:
+    """从文件系统根目录 fd 起逐级 fd walk（无绝对路径重开）。
 
-    返回 ``"ok"`` / ``"symlink"`` / ``"missing"`` / ``"error"``。任一组件的
-    lstat 显示为符号链接即返回 ``"symlink"``（祖先与最终组件一视同仁）；
-    首个不存在组件起停止（更长路径尚不存在，不做无谓检查）。
+    path 必须是绝对、无控制字符、normpath 后等于自身的清洗路径。流程：
+
+    - ``os.open("/")`` 得到根目录 fd（根目录不可能是 symlink，仍 fstat 验证）；
+    - 每个组件：先在固定父 fd 上做 nofollow stat 分类（symlink → 立即拒绝；非目录
+      → ``not_directory``），再 ``os.open(part, O_DIRECTORY|O_NOFOLLOW, dir_fd=父fd)``
+      （安全边界），open 后 ``fstat`` 验证目录，关闭上一级 fd 后推进；
+    - mac 的 ``O_DIRECTORY|O_NOFOLLOW`` 对 symlink 返回 ENOTDIR（Linux 返回
+      ELOOP）：openat 失败时在固定父 fd 上做一次 nofollow stat 重分类，把
+      symlink 稳定映射为 ``symlink``（分类只决定拒绝 reason；安全边界仍是 openat
+      + fstat，失败后绝不继续推进，也绝不按绝对路径重开）。
+
+    返回 ``(status, fd|None)``：
+
+    - ``"ok"``：fd = 锚定的最终目录 fd（所有权交调用方）；
+    - ``"missing"`` / ``"symlink"`` / ``"not_directory"`` / ``"error"``：拒绝
+      （已关闭本 walk 打开的全部 fd，fd=None）。
     """
-    current = "/"
-    for part in path.split("/"):
-        if not part:
-            continue
-        current = "/" + part if current == "/" else current + "/" + part
-        try:
-            st = os.lstat(current)
-        except FileNotFoundError:
-            return "missing"
-        except OSError:
-            return "error"
-        if stat.S_ISLNK(st.st_mode):
-            return "symlink"
-    return "ok"
-
-
-def _validate_source_path_components(src_raw: str) -> None:
-    status = _walk_path_components(src_raw)
-    if status == "symlink":
-        _reject_root("source_products_root", REASON_SOURCE_SYMLINK)
-    if status == "missing":
-        _reject_root("source_products_root", REASON_SOURCE_MISSING)
-    if status == "error":
-        _reject_root("source_products_root", REASON_SOURCE_ROOT_UNREADABLE)
-
-
-def _validate_target_path_components(tgt_raw: str) -> None:
-    status = _walk_path_components(tgt_raw)
-    if status == "symlink":
-        _reject_root("target_data_root", REASON_TARGET_SYMLINK)
-    if status == "error":
-        _reject_root("target_data_root", REASON_TARGET_UNREADABLE)
-    # "missing"：目标可以尚不存在；本任务绝不创建它（且最长已有祖先已验证无 symlink）。
-
-
-def _open_anchored_dir_by_path(path: str) -> int:
-    """打开已校验（无 symlink 组件）目录的固定 fd；失败映射稳定 reason。"""
     try:
-        return os.open(path, _dir_open_flags())
+        current = os.open("/", _dir_open_flags())
+    except OSError:
+        return _WALK_ERROR, None
+    try:
+        for part in path.split("/"):
+            if not part:
+                continue
+            status, next_fd = _step_into_directory(current, part)
+            if status != _WALK_OK:
+                os.close(current)
+                return status, None
+            os.close(current)
+            current = next_fd
+        return _WALK_OK, current
+    except BaseException:
+        os.close(current)
+        raise
+
+
+def _step_into_directory(parent_fd: int, part: str) -> tuple[str, int | None]:
+    """在固定父目录 fd 内推进一个组件（分类 stat → openat → fstat）。"""
+    try:
+        mode = os.stat(part, dir_fd=parent_fd, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return _WALK_MISSING, None
+    except OSError:
+        return _WALK_ERROR, None
+    if stat.S_ISLNK(mode):
+        return _WALK_SYMLINK, None
+    if not stat.S_ISDIR(mode):
+        return _WALK_NOT_DIRECTORY, None
+    try:
+        fd = _open_child_anchored(parent_fd, part, directory=True)
+    except FileNotFoundError:
+        return _WALK_MISSING, None
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            _reject_root("source_products_root", REASON_SOURCE_SYMLINK)
+            return _WALK_SYMLINK, None
+        if exc.errno == errno.ENOENT:
+            return _WALK_MISSING, None
         if exc.errno == errno.ENOTDIR:
-            _reject_root("source_products_root", REASON_SOURCE_NOT_DIRECTORY)
-        _reject_root("source_products_root", REASON_SOURCE_ROOT_UNREADABLE)
+            # mac：O_DIRECTORY|O_NOFOLLOW 对 symlink 返回 ENOTDIR；在固定父 fd 上
+            # nofollow stat 重分类（只决定稳定 reason，失败后绝不推进）。
+            try:
+                again = os.stat(part, dir_fd=parent_fd, follow_symlinks=False).st_mode
+            except OSError:
+                return _WALK_ERROR, None
+            if stat.S_ISLNK(again):
+                return _WALK_SYMLINK, None
+            return _WALK_NOT_DIRECTORY, None
+        return _WALK_ERROR, None
+    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+        os.close(fd)
+        return _WALK_NOT_DIRECTORY, None
+    return _WALK_OK, fd
 
 
-def _validate_target_dir(tgt_raw: str) -> None:
-    status = _walk_path_components(tgt_raw)
-    if status == "missing":
+def _reject_unless_ok(
+    field: str,
+    status: str,
+    fd: int | None,
+    *,
+    missing_allowed: bool = False,
+) -> None:
+    """把逐级 fd walk 状态映射为既有稳定 reason；ok 时 fd 所有权归调用方。"""
+    if status == _WALK_OK:
         return
-    try:
-        tgt_fd = os.open(tgt_raw, _dir_open_flags())
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            _reject_root("target_data_root", REASON_TARGET_SYMLINK)
-        if exc.errno == errno.ENOTDIR:
-            _reject_root("target_data_root", REASON_TARGET_NOT_DIRECTORY)
-        _reject_root("target_data_root", REASON_TARGET_UNREADABLE)
-    try:
-        if not stat.S_ISDIR(os.fstat(tgt_fd).st_mode):
-            _reject_root("target_data_root", REASON_TARGET_NOT_DIRECTORY)
-        if _list_dir_names(tgt_fd):
-            _reject_root("target_data_root", REASON_TARGET_NOT_EMPTY)
-    finally:
-        os.close(tgt_fd)
+    if fd is not None:  # pragma: no cover - walk 失败路径不带 fd；防御
+        os.close(fd)
+    if status == _WALK_SYMLINK:
+        reason = REASON_SOURCE_SYMLINK if field == "source_products_root" else REASON_TARGET_SYMLINK
+        _reject_root(field, reason)
+    if status == _WALK_NOT_DIRECTORY:
+        reason = (
+            REASON_SOURCE_NOT_DIRECTORY
+            if field == "source_products_root"
+            else REASON_TARGET_NOT_DIRECTORY
+        )
+        _reject_root(field, reason)
+    if status == _WALK_MISSING:
+        if missing_allowed:
+            return
+        _reject_root(field, REASON_SOURCE_MISSING)
+    _reject_root(field, _root_unreadable_reason(field))
+
+
+def _root_unreadable_reason(field: str) -> str:
+    if field == "source_products_root":
+        return REASON_SOURCE_ROOT_UNREADABLE
+    return REASON_TARGET_UNREADABLE
 
 
 # ── openat 风格原语（fd 锚定；open 后必 fstat 验证） ────────────────────

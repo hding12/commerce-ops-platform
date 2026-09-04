@@ -850,3 +850,84 @@ class TestProducedStatuses:
             ProductMigrationStatus.BLOCKED,
         }
         assert b"already_migrated" not in report.to_canonical_bytes()
+
+
+# ── Codex 第二轮：#1/#2/#3 祖先组件逐级 openat——在 nofollow stat 与 openat 间替换 ──
+
+
+class TestRootWalkAncestorSwapRace:
+    """逐级 fd walk：祖先组件在 nofollow stat 之后、openat 之前被替换为指向外部
+    目录的 symlink，必须稳定拒绝且绝不把 fd 锚定到源根外/读取外部目录。
+
+    判别器：若实现（错误地）跟随祖先 symlink，source 场景会扫到外部 decoy 商品并
+    返回报告（不抛错），target 场景会因外部空 target 目录继续并返回报告；本类断言
+    ``InvalidArgumentError`` + 稳定 reason，故能区分「拒绝」与「逃逸后继续」。
+    """
+
+    def _make_chain(self, tmp_path: Path, leaf: str) -> tuple[Path, Path, Path]:
+        """返回 (base, link, link/leaf)；base 与 link 均为真实目录。"""
+        base = tmp_path / "base"
+        base.mkdir()
+        link = base / "link"
+        link.mkdir()
+        leaf_dir = link / leaf
+        return base, link, leaf_dir
+
+    def test_source_ancestor_swapped_to_external_symlink_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base, link, products = self._make_chain(tmp_path, "products")
+        products.mkdir()
+        _add_product(products, "real-product")
+        # 外部 decoy：若 walk 跟随了祖先 symlink，会继续打开 decoy/products 并扫描
+        # 出 READY 商品（不抛错），从而与「稳定拒绝」区分。
+        decoy_parent = tmp_path / "decoy-external"
+        decoy_parent.mkdir()
+        _add_product(decoy_parent, "decoy-product")
+        target = tmp_path / "target"
+        base_inode = os.stat(os.fspath(base)).st_ino
+        _swap_on_open(
+            monkeypatch,
+            dir_inode=base_inode,
+            name="link",
+            directory=True,
+            swap_fn=lambda fd, n: _swap_name_to_symlink(fd, n, os.fspath(decoy_parent)),
+        )
+        source = link / "products"
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_inventory(_request(source, target))
+        public = excinfo.value.to_public()
+        assert public["code"] == "invalid_argument"
+        assert public["details"]["reason"] == "source_symlink"
+        assert public["details"]["field"] == "source_products_root"
+        assert not target.exists()  # 零写入
+        assert os.fspath(decoy_parent) not in json.dumps(public)
+
+    def test_existing_target_ancestor_swapped_to_external_symlink_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = _make_products_root(tmp_path, "src-products")
+        _add_product(src, "buzo-001")
+        base, link, target_dir = self._make_chain(tmp_path, "target")
+        target_dir.mkdir()  # link 下真实空 target 目录
+        # 外部 decoy 含空 target 目录：若实现跟随祖先 symlink，会继续 → 返回报告。
+        decoy_parent = tmp_path / "decoy-target-external"
+        decoy_parent.mkdir()
+        (decoy_parent / "target").mkdir()
+        base_inode = os.stat(os.fspath(base)).st_ino
+        _swap_on_open(
+            monkeypatch,
+            dir_inode=base_inode,
+            name="link",
+            directory=True,
+            swap_fn=lambda fd, n: _swap_name_to_symlink(fd, n, os.fspath(decoy_parent)),
+        )
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_inventory(_request(src, link / "target"))
+        public = excinfo.value.to_public()
+        assert public["details"]["reason"] == "target_symlink"
+        assert public["details"]["field"] == "target_data_root"
+        # 外部/原目标均零写入，且外部空 target 从未被当作目标检查（仍为空）。
+        assert sorted(os.listdir(decoy_parent / "target")) == []
+        assert sorted(os.listdir(target_dir)) == []
+        assert os.fspath(decoy_parent) not in json.dumps(public)
