@@ -40,7 +40,7 @@
   ],
   "acceptance_criteria": [
     "只在 MIGRATIONS 末尾追加连续 version=4、稳定名称 create-sku-registry；不得改写 versions 1–3 的名称、SQL、顺序或 checksum",
-    "migration 4 创建 sku_counters(product_type_key PRIMARY KEY,last_product_number>=0,updated_at)、sku_product_allocations(product_id PRIMARY KEY,product_key UNIQUE,product_type_key,category_code,product_number>=1,legacy_key 0/1,created_at,UNIQUE(product_type_key,product_number))、sku_assignments(internal_sku PRIMARY KEY,product_id FK,variant_id,variant_key,basis_json,created_at,UNIQUE(product_id,variant_id),UNIQUE(product_id,variant_key))",
+    "migration 4 创建 sku_counters(product_type_key PRIMARY KEY,last_product_number>=0,updated_at)、sku_product_allocations(product_id PRIMARY KEY,product_key UNIQUE,product_type_key,category_code,product_number>=1,legacy_key 0/1,created_at,UNIQUE(product_type_key,product_number))、sku_assignments(internal_sku PRIMARY KEY,product_id FK,variant_id,variant_key,variant_legacy_key 0/1,basis_json,created_at,UNIQUE(product_id,variant_id),UNIQUE(product_id,variant_key))",
     "category_code 数据库约束为 2–5 位且只含 A–Z；internal_sku/identity token/basis_json 至少数据库层拒绝空文本和控制字符，basis_json 必须为 JSON object；应用层的完整 SKU 格式与字段语义由 S2-02A/Repository 再校验",
     "sku_product_allocations 与 sku_assignments 增加拒绝 UPDATE/DELETE 的 immutable triggers；sku_counters 允许受控 UPDATE，但不得出现负数或非整数",
     "外键开启时 assignment 必须引用已存在 Product allocation；相同 product_type_key+product_number、product_key、internal_sku、Product 内 variant_id/variant_key 冲突由数据库唯一约束拒绝",

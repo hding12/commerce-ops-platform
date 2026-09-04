@@ -42,7 +42,7 @@
     "提供 encode_product_revision(product: Product) -> V2ProductRevisionContent 与 decode_product_revision(content) -> Product；product_json 必须精确使用 product_to_json 的 UTF-8 canonical bytes，decode 后重编码字节必须完全一致",
     "media-manifest.json 冻结 schema_version=1、product_key 与 blobs；blobs 按 sha256 排序且去重，每项保存 sha256 与排序去重后的非空 basename filenames；Product 中媒体角色/顺序仍以 product.json 为权威，不在 manifest 重复建第二套关系",
     "当前显式收集所有 Style/Variant 下 detail_media_refs；同 sha256 多处复用只生成一个 blob 项，同内容不同 filename 合并 filenames；无媒体时 blobs=[]；referenced_blob_sha256s 与 manifest 严格一致且排序稳定",
-    "decode 严格拒绝非 bytes、非 UTF-8、坏 JSON、重复键、非 object、未知/缺失字段、非有限数、错误 schema_version、product_key 不一致、sha/filename 非规范、重复或未排序 blob、manifest 缺失/多余 Product 引用及非 canonical product_json/manifest_json",
+    "decode 严格拒绝非 bytes、非 UTF-8、坏 JSON、重复键、非 object、未知/缺失字段、非有限数、错误 schema_version、product_key 不一致、sha/filename 非规范、重复或未排序 blob、manifest 缺失/多余 Product Blob 或 filename 引用及非 canonical product_json/manifest_json；每个 sha256 的 filenames 集合必须与 Product refs 精确一致",
     "任何失败使用 core.v2 的安全 DomainError（优先 InvalidArgumentError/ValidationFailedError）与固定 reason/field，不回显文档正文、路径、任意对象 repr；不静默修复或重排外部输入",
     "测试覆盖稳定往返、输入对象不变、相同内容字节相同、无媒体/复用/多 filename、坏 product/manifest 与 mismatch；不做真实文件 I/O、Repository、RevisionMetadata、Blob put、Mutation、网络、随机海量输入或 fuzz",
     "只修改 allowlist；定向测试全绿并报告退出码、越界检查、已知风险和敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
