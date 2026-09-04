@@ -17,12 +17,15 @@ from __future__ import annotations
 import copy
 import json
 import os
+from collections import UserDict
+from collections.abc import Mapping
 from decimal import Decimal
+from types import MappingProxyType
 
 import pytest
 
 from core.v2.enums import DimensionKey, FieldScope, FieldState
-from core.v2.errors import ErrorCode, ValidationFailedError
+from core.v2.errors import ErrorCode, InvalidArgumentError, ValidationFailedError
 from core.v2.fields import FormalText
 from core.v2.values import DecimalValue
 from core.product_types import (
@@ -767,6 +770,125 @@ def test_second_synthetic_type_json_roundtrip() -> None:
          "allowed_states": ["not_applicable", "unset"]}]
     text = definition_to_json(parsed)
     assert definition_to_json(definition_from_json(text)) == text
+
+
+def test_mapping_inputs_are_accepted_and_copied_safely() -> None:
+    """definition_from_dict 及嵌套对象接受 collections.abc.Mapping。"""
+    doc = deep(canonical_a())
+    # 顶层 UserDict；各嵌套对象用 UserDict / MappingProxyType 包装。
+    wrapped = UserDict(doc)
+    fields = wrapped["fields"]
+    assert isinstance(fields, list)
+    fields[0] = UserDict(fields[0])
+    node = fields[0]
+    node["label_es"] = MappingProxyType(dict(node["label_es"]))
+    wrapped["name_es"] = UserDict(dict(wrapped["name_es"]))
+    wrapped["copy_rules"] = UserDict(dict(wrapped["copy_rules"]))
+    wrapped["uniqueness"] = MappingProxyType(dict(wrapped["uniqueness"]))
+    wrapped["media_requirements"] = UserDict(
+        dict(wrapped["media_requirements"]))
+    parsed = definition_from_dict(wrapped)
+    assert definition_to_dict(parsed) == canonical_a()
+    # MappingProxyType 顶层同样可用。
+    parsed_proxy = definition_from_dict(MappingProxyType(canonical_a()))
+    assert definition_to_dict(parsed_proxy) == canonical_a()
+
+
+class _BoomMapping(Mapping):
+    """确定性失败样例：迭代/读取即抛（内容不落入公开错误）。"""
+
+    def __getitem__(self, key: object) -> object:
+        raise RuntimeError("TOKEN-MAP-READ-SECRET")
+
+    def __iter__(self):
+        raise RuntimeError("TOKEN-MAP-ITER-SECRET")
+
+    def __len__(self) -> int:
+        return 3
+
+
+def test_mapping_read_errors_are_wrapped_safely() -> None:
+    exc = raise_validation(_BoomMapping())
+    assert any(issue.code == "invalid_mapping" for issue in exc.issues)
+    public = repr(exc.to_public())
+    assert "TOKEN-MAP-READ-SECRET" not in public
+    assert "TOKEN-MAP-ITER-SECRET" not in public
+    assert "RuntimeError" not in public
+
+    doc = deep(canonical_a())
+    field_node(doc, "marca")["label_es"] = _BoomMapping()
+    nested_exc = raise_validation(doc)
+    assert any(issue.code == "invalid_mapping"
+               for issue in nested_exc.issues)
+    assert "TOKEN-MAP" not in repr(nested_exc.to_public())
+
+
+def test_copy_rules_canonical_keys_are_enforced_by_loader() -> None:
+    doc = deep(canonical_a())
+    doc["copy_rules"] = {"name_template_fields": [" marca "],
+                          "description_fields": []}
+    exc = raise_validation(doc)
+    assert any(issue.code == "invalid_value" for issue in exc.issues)
+    assert not any(" marca " in issue.message for issue in exc.issues)
+
+    doc = deep(canonical_a())
+    doc["copy_rules"] = {"name_template_fields": ["Marca"],
+                          "description_fields": []}
+    exc = raise_validation(doc)
+    assert any(issue.code == "invalid_value" for issue in exc.issues)
+
+    doc = deep(canonical_a())
+    doc["copy_rules"] = {"name_template_fields": ["marca", "marca"],
+                          "description_fields": []}
+    exc = raise_validation(doc)
+    assert any(issue.code == "duplicate_copy_reference"
+               for issue in exc.issues)
+
+    doc = deep(canonical_a())
+    doc["copy_rules"] = {"name_template_fields": [],
+                          "description_fields": [" marca"]}
+    exc = raise_validation(doc)
+    assert any(issue.code == "invalid_value" for issue in exc.issues)
+
+
+def test_serializer_rejects_subclassed_definitions_exactly() -> None:
+    class EvilDef(ProductTypeDefinition):
+        __slots__ = ("noise",)
+
+        def self_check(self) -> None:  # 覆写校验入口
+            return None
+
+    base = make_type_a()
+    evil = EvilDef(
+        product_type_key=base.product_type_key,
+        sku_category_code=base.sku_category_code, name_es=base.name_es,
+        name_zh=base.name_zh, adapter_version=base.adapter_version,
+        fields=base.fields, dimension_policy=base.dimension_policy,
+        uniqueness=base.uniqueness, copy_rules=base.copy_rules,
+        media_requirements=base.media_requirements)
+    assert isinstance(evil, ProductTypeDefinition)
+    for serializer in (definition_to_dict, definition_to_json):
+        with pytest.raises(InvalidArgumentError) as exc:
+            serializer(evil)  # type: ignore[arg-type]
+        assert "EvilDef" not in repr(exc.value.to_public())
+
+
+def test_recursion_error_from_json_is_wrapped_safely(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(*args: object, **kwargs: object):
+        raise RecursionError("TOKEN-DEEP-SECRET")
+
+    monkeypatch.setattr(json, "loads", _boom)
+    try:
+        definition_from_json('{"definition_schema_version": "1.0"}')
+    except ValidationFailedError as exc:
+        assert any(issue.code == "nesting_too_deep"
+                   for issue in exc.issues)
+        assert not any("TOKEN-DEEP-SECRET" in issue.message
+                       for issue in exc.issues)
+        assert "TOKEN-DEEP-SECRET" not in repr(exc.to_public())
+    else:  # pragma: no cover
+        pytest.fail("RecursionError was not wrapped")
 
 
 def test_errors_never_echo_arbitrary_keys_or_payload() -> None:

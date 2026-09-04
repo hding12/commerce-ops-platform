@@ -265,6 +265,53 @@ def test_registry_revalidation_of_definitions() -> None:
         second.versions("calzas_deportivas")
 
 
+def test_registry_iteration_exceptions_are_wrapped_safely() -> None:
+    """迭代器异常不得原样泄露：固定 reason，不回显异常正文。"""
+    def exploding():
+        yield make_calzas("1.0.0")
+        raise RuntimeError("TOKEN-ITERATION-SECRET")
+
+    with pytest.raises(InvalidArgumentError) as exc:
+        ProductTypeRegistry(exploding())
+    assert exc.value.details.get("reason") == "invalid_iterable"
+    public = repr(exc.value.to_public())
+    assert "TOKEN-ITERATION-SECRET" not in public
+    assert "RuntimeError" not in public
+    # 首次迭代即抛同样包装。
+    def exploding_first():
+        raise ValueError("TOKEN-ITERATION-SECRET-2")
+        yield  # pragma: no cover
+
+    with pytest.raises(InvalidArgumentError) as exc2:
+        ProductTypeRegistry(exploding_first())
+    assert exc2.value.details.get("reason") == "invalid_iterable"
+    assert "TOKEN-ITERATION-SECRET-2" not in repr(exc2.value.to_public())
+
+
+def test_registry_rejects_subclassed_definitions() -> None:
+    """Registry 只接受精确 ProductTypeDefinition（拒绝子类与 self_check 覆写）。"""
+    class EvilDef(ProductTypeDefinition):
+        def self_check(self) -> None:
+            # 若被 isinstance 放行并调用，这里会产生任意 RuntimeError。
+            raise RuntimeError("TOKEN-SELFCHECK-OVERRIDE")
+
+    base = make_calzas("1.0.0")
+    evil = EvilDef(
+        product_type_key=base.product_type_key,
+        sku_category_code=base.sku_category_code, name_es=base.name_es,
+        name_zh=base.name_zh, adapter_version=base.adapter_version,
+        fields=base.fields, dimension_policy=base.dimension_policy,
+        uniqueness=base.uniqueness, copy_rules=base.copy_rules,
+        media_requirements=base.media_requirements)
+    assert isinstance(evil, ProductTypeDefinition)
+    with pytest.raises(InvalidArgumentError) as exc:
+        ProductTypeRegistry((evil,))
+    assert exc.value.details.get("reason") == "invalid_type"
+    public = repr(exc.value.to_public())
+    assert "TOKEN-SELFCHECK-OVERRIDE" not in public
+    assert "EvilDef" not in public
+
+
 def test_registry_never_touches_filesystem_or_environment() -> None:
     # Registry 不读取目录或环境：给定相同内存定义，结果完全确定。
     definitions = (make_calzas("1.0.0"), make_calzas("2.0.0"), make_lamina())

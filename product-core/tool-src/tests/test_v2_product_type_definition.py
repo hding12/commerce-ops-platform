@@ -23,6 +23,7 @@ import pytest
 
 from core.v2.enums import DimensionKey, FieldScope, FieldState
 from core.v2.errors import (
+    DomainError,
     ErrorCode,
     InvalidArgumentError,
     ValidationFailedError,
@@ -807,6 +808,168 @@ def test_stable_identifier_validation() -> None:
                     identity_dimensions=(),
                     multiple_styles_allowed=False),
                 copy_rules=CopyRules(), media_requirements=MediaRequirements())
+
+
+def test_subclass_injection_is_rejected_by_exact_type_checks() -> None:
+    """frozen+slots 领域对象边界采用精确类型检查（拒绝子类注入）。
+
+    子类（即使可携带额外可变状态或覆写 self_check）一律被 DomainError 拒绝。
+    """
+    class EvilText(TextConstraint):
+        __slots__ = ("noise",)
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            object.__setattr__(self, "noise", ["mutable"])
+
+    class EvilPolicy(ScopeFieldPolicy):
+        __slots__ = ("noise",)
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            object.__setattr__(self, "noise", {})
+
+    class EvilOption(EnumOptionDefinition):
+        __slots__ = ("noise",)
+
+    class EvilFormal(FormalText):
+        __slots__ = ("noise",)
+
+    class EvilField(FieldDefinition):
+        __slots__ = ("noise",)
+
+        def __eq__(self, other: object) -> bool:  # 覆写比较语义
+            return True
+
+    class EvilDims(DimensionPolicy):
+        __slots__ = ("noise",)
+
+    class EvilUniqueness(UniquenessPolicy):
+        __slots__ = ("noise",)
+
+        def __hash__(self) -> int:  # 覆写哈希语义
+            return 0
+
+    class EvilCopyRules(CopyRules):
+        __slots__ = ("noise",)
+
+    class EvilMedia(MediaRequirements):
+        __slots__ = ("noise",)
+
+    good_field = field("marca", FieldType.TEXT,
+                       TextConstraint(max_length=10), label_es="Marca",
+                       label_zh="品牌",
+                       policies=(pol(FieldScope.PRODUCT, True),))
+    evil_field = EvilField(
+        field_key="evil", field_type=FieldType.TEXT,
+        constraints=TextConstraint(max_length=10), label_es=es("Evil"),
+        label_zh="恶意", explanation_zh="e",
+        scope_policies=(pol(FieldScope.PRODUCT, True),))
+    assert isinstance(evil_field, FieldDefinition)  # isinstance 会放行
+
+    # FieldDefinition 边界：constraints / scope_policies / label_es 精确类型。
+    with pytest.raises(DomainError):
+        FieldDefinition(
+            field_key="x", field_type=FieldType.TEXT,
+            constraints=EvilText(max_length=10), label_es=es("X"),
+            label_zh="x", explanation_zh="e",
+            scope_policies=(pol(FieldScope.PRODUCT, True),))
+    with pytest.raises(DomainError):
+        FieldDefinition(
+            field_key="x", field_type=FieldType.TEXT,
+            constraints=TextConstraint(max_length=10),
+            label_es=EvilFormal("X"), label_zh="x", explanation_zh="e",
+            scope_policies=(pol(FieldScope.PRODUCT, True),))
+    with pytest.raises(DomainError):
+        FieldDefinition(
+            field_key="x", field_type=FieldType.TEXT,
+            constraints=TextConstraint(max_length=10), label_es=es("X"),
+            label_zh="x", explanation_zh="e",
+            scope_policies=(EvilPolicy(scope=FieldScope.PRODUCT,
+                                       required=True,
+                                       allowed_states=frozenset()),))
+
+    # 约束内部选项边界：EnumOptionDefinition 子类拒绝。
+    with pytest.raises(DomainError):
+        EnumConstraint(options=(EvilOption("a", "A"),))
+
+    # ProductTypeDefinition 边界：fields/name_es/策略对象全部精确类型。
+    base_dims = dimension_policy(DimensionUsage.NOT_USED,
+                                 DimensionUsage.NOT_USED)
+    base_uniq = UniquenessPolicy(identity_dimensions=(),
+                                 multiple_styles_allowed=False)
+    kwargs = dict(
+        product_type_key="calzas_deportivas", sku_category_code="CZD",
+        name_zh="运动紧身裤", adapter_version="1.0.0",
+        dimension_policy=base_dims, uniqueness=base_uniq,
+        copy_rules=CopyRules(), media_requirements=MediaRequirements())
+    with pytest.raises(DomainError):
+        ProductTypeDefinition(fields=(evil_field,),
+                              name_es="Calzas deportivas", **kwargs)
+    with pytest.raises(DomainError):
+        ProductTypeDefinition(fields=(good_field,),
+                              name_es=EvilFormal("Calzas"), **kwargs)
+    with pytest.raises(DomainError):
+        # 只覆盖维度策略为子类实例，其余用 kwargs 中的合法对象。
+        kwargs_evil_dims = dict(
+            kwargs,
+            dimension_policy=EvilDims(color=DimensionUsage.NOT_USED,
+                                      size=DimensionUsage.NOT_USED))
+        ProductTypeDefinition(fields=(good_field,),
+                              name_es="Calzas deportivas",
+                              **kwargs_evil_dims)
+    with pytest.raises(DomainError):
+        kwargs_evil_uniq = dict(
+            kwargs, uniqueness=EvilUniqueness(identity_dimensions=(),
+                                              multiple_styles_allowed=False))
+        ProductTypeDefinition(fields=(good_field,),
+                              name_es="Calzas deportivas",
+                              **kwargs_evil_uniq)
+    with pytest.raises(DomainError):
+        kwargs_evil_copy = dict(kwargs, copy_rules=EvilCopyRules())
+        ProductTypeDefinition(fields=(good_field,),
+                              name_es="Calzas deportivas",
+                              **kwargs_evil_copy)
+    with pytest.raises(DomainError):
+        kwargs_evil_media = dict(kwargs, media_requirements=EvilMedia())
+        ProductTypeDefinition(fields=(good_field,),
+                              name_es="Calzas deportivas",
+                              **kwargs_evil_media)
+
+    # 公开错误不回显子类名或其它输入正文。
+    for build in (lambda: FieldDefinition(
+            field_key="x", field_type=FieldType.TEXT,
+            constraints=EvilText(max_length=10), label_es=es("X"),
+            label_zh="x", explanation_zh="e",
+            scope_policies=(pol(FieldScope.PRODUCT, True),)),
+            lambda: ProductTypeDefinition(fields=(evil_field,),
+                                          name_es="Calzas deportivas",
+                                          **kwargs)):
+        try:
+            build()
+        except DomainError as exc:
+            public = repr(exc.to_public())
+            assert "Evil" not in public
+            assert "noise" not in public
+        else:  # pragma: no cover - 测试必须命中
+            pytest.fail("subclass injection was accepted")
+
+
+def test_copy_rules_references_must_be_canonical_keys() -> None:
+    """CopyRules 引用必须 canonical lowercase snake_case；不做 strip/归一。"""
+    for bad in (" marca ", "Marca", "marca!", "marca-1", "marca_1 ",
+                "1marca", "", "marca\t", "marca\n"):
+        with pytest.raises(InvalidArgumentError):
+            CopyRules(name_template_fields=(bad,))
+        with pytest.raises(InvalidArgumentError):
+            CopyRules(description_fields=(bad,))
+    with pytest.raises(InvalidArgumentError):
+        # 列表内混入非 canonical 引用 → 整体拒绝（不做静默修正）。
+        CopyRules(name_template_fields=("marca", " marca "))
+    assert CopyRules(name_template_fields=("marca",)).name_template_fields \
+        == ("marca",)
+    assert CopyRules(description_fields=("descripcion",)).description_fields \
+        == ("descripcion",)
 
 
 def test_public_errors_never_echo_payload() -> None:

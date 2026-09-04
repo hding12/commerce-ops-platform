@@ -11,7 +11,10 @@
   ``name_zh``、``definition_schema_version``（首版固定 ``1.0``）、
   ``adapter_version``（Registry 精确查找键，不做 semver 解释）、字段定义、
   color/size 维度策略、Style/Variant 唯一性策略、基础文案规则与媒体最低
-  要求。全部为 frozen+slots；传入集合固化为 tuple/frozenset，构造后不可变。
+  要求。全部为 frozen+slots；传入集合固化为 tuple/frozenset，构造后不可变；
+  边界一律**精确类型检查**（``type(x) is Cls``），拒绝可携带可变状态或覆写
+  ``self_check`` 的子类注入（DomainError 拒绝）；CopyRules 引用必须已是
+  canonical lowercase snake_case，禁止 trim/静默归一。
 - 每个逻辑字段（``field_key`` 在定义内唯一）带字段类型、类型专属约束、
   中西文说明与 ``scope_policies``（每作用域一个策略：``required`` +
   ``allowed_states``）。``VALUE`` 恒隐含允许、不进入 ``allowed_states``；
@@ -279,7 +282,7 @@ class EnumOptionDefinition:
     def __init__(self, code: object, label_es: object) -> None:
         cleaned_code = _clean_lower_code(code, field="code",
                                          what="enum option code")
-        if isinstance(label_es, FormalText):
+        if type(label_es) is FormalText:
             label = label_es
         elif isinstance(label_es, str):
             label = FormalText(label_es)
@@ -304,7 +307,8 @@ def _init_enum_options(target: object, options: object, *, field: str,
                        f"{what} must be a sequence of options")
     cleaned: list[EnumOptionDefinition] = []
     for index, item in enumerate(options):
-        if not isinstance(item, EnumOptionDefinition):
+        # 精确类型检查：拒绝可携带额外可变状态的子类实例注入。
+        if type(item) is not EnumOptionDefinition:
             _raise_invalid(f"{field}[{index}]", "invalid_type",
                            f"{what} must contain option definitions")
         cleaned.append(item)
@@ -552,11 +556,12 @@ class FieldDefinition:
             _raise_invalid("field_type", "invalid_type",
                            "field type must be a FieldType member")
         expected = CONSTRAINTS_BY_FIELD_TYPE[field_type]
-        if not isinstance(constraints, expected):
+        # 精确类型检查：约束子类可能携带额外状态或覆写行为。
+        if type(constraints) is not expected:
             _raise_invalid("constraints", "constraint_type_mismatch",
                            "constraints do not match the declared field "
                            "type")
-        if isinstance(label_es, FormalText):
+        if type(label_es) is FormalText:
             formal_label = label_es
         elif isinstance(label_es, str):
             formal_label = FormalText(label_es)
@@ -576,7 +581,8 @@ class FieldDefinition:
                            "scope policies must be a sequence")
         cleaned_policies: list[ScopeFieldPolicy] = []
         for index, item in enumerate(scope_policies):
-            if not isinstance(item, ScopeFieldPolicy):
+            # 精确类型检查：策略子类可能携带额外状态或覆写行为。
+            if type(item) is not ScopeFieldPolicy:
                 _raise_invalid(f"scope_policies[{index}]", "invalid_type",
                                "scope policies must be ScopeFieldPolicy")
             cleaned_policies.append(item)
@@ -730,15 +736,22 @@ class CopyRules:
 
 
 def _clean_field_refs(refs: object, *, field: str) -> tuple[str, ...]:
+    """文案引用：必须是 canonical lowercase snake_case，禁止 strip/归一。
+
+    引用必须原样匹配字段 key 合同（``^[a-z][a-z0-9_]{0,63}$``）；
+    ``" marca "``、大写、连字符、空串等直接拒绝，绝不做 trim 后接受。
+    """
     if isinstance(refs, (str, bytes)) or not isinstance(refs, Sequence):
         _raise_invalid(field, "invalid_type",
                        "copy rule field references must be a sequence")
     cleaned: list[str] = []
     for index, item in enumerate(refs):
-        if not isinstance(item, str) or not item.strip():
-            _raise_invalid(f"{field}[{index}]", "invalid_type",
-                           "copy rule references must be field keys")
-        cleaned.append(item.strip())
+        if not isinstance(item, str) or not _LOWER_CODE_RE.fullmatch(item):
+            _raise_invalid(
+                f"{field}[{index}]", "invalid_format",
+                "copy rule references must be canonical lowercase "
+                "snake_case field keys")
+        cleaned.append(item)
     seen: set[str] = set()
     for index, item in enumerate(cleaned):
         if item in seen:
@@ -858,8 +871,8 @@ class ProductTypeDefinition:
                            "unsupported_schema_version",
                            "unsupported definition schema version")
 
-        # -- 结构类型校验。
-        if not isinstance(name_es, (str, FormalText)):
+        # -- 结构类型校验（精确类型：拒绝可携带可变状态/覆写行为的子类）。
+        if not (isinstance(name_es, str) or type(name_es) is FormalText):
             raise InvalidArgumentError(
                 "definition name_es must be es-CL text", field="name_es",
                 details={"reason": "invalid_type"})
@@ -875,26 +888,26 @@ class ProductTypeDefinition:
             raise InvalidArgumentError(
                 "definition fields must be a sequence of FieldDefinition",
                 field="fields", details={"reason": "invalid_type"})
-        if not isinstance(dimension_policy, DimensionPolicy):
+        if type(dimension_policy) is not DimensionPolicy:
             raise InvalidArgumentError(
                 "dimension_policy must be a DimensionPolicy",
                 field="dimension_policy", details={"reason": "invalid_type"})
-        if not isinstance(uniqueness, UniquenessPolicy):
+        if type(uniqueness) is not UniquenessPolicy:
             raise InvalidArgumentError(
                 "uniqueness must be a UniquenessPolicy",
                 field="uniqueness", details={"reason": "invalid_type"})
-        if not isinstance(copy_rules, CopyRules):
+        if type(copy_rules) is not CopyRules:
             raise InvalidArgumentError(
                 "copy_rules must be a CopyRules",
                 field="copy_rules", details={"reason": "invalid_type"})
-        if not isinstance(media_requirements, MediaRequirements):
+        if type(media_requirements) is not MediaRequirements:
             raise InvalidArgumentError(
                 "media_requirements must be a MediaRequirements",
                 field="media_requirements",
                 details={"reason": "invalid_type"})
         cleaned_fields: list[FieldDefinition] = []
         for index, item in enumerate(fields):
-            if not isinstance(item, FieldDefinition):
+            if type(item) is not FieldDefinition:
                 raise InvalidArgumentError(
                     "definition fields must contain FieldDefinition objects",
                     field=f"fields[{index}]",

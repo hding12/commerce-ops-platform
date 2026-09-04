@@ -11,6 +11,9 @@
   schema 与精确字段集合；未知/缺失字段、重复 JSON key（object_pairs_hook
   全层级检测）、坏 enum、坏版本、坏引用、错误类型、约束形状与字段类型不
   符、非 canonical B1 十进制文本、float 数字与媒体门槛降低一律 fail-closed。
+  ``definition_from_dict`` 接受 collections.abc.Mapping（含 MappingProxyType/
+  UserDict），每个对象节点先安全复制为普通 dict；Mapping 读取/迭代异常与
+  JSON 极端嵌套（RecursionError）均包装为安全 DomainError，不回显原异常。
 - 错误统一为既有 ``DomainError`` 家族（``ValidationFailedError``）；loader
   结构错误单点失败（稳定 code/掩码路径），定义构造语义错误（重复字段、
   identity 与维度不一致、文案引用）以聚合 issue 原样上抛。公开错误**不回显**
@@ -38,6 +41,7 @@ from core.v2.enums import (
     Locale,
 )
 from core.v2.errors import (
+    DomainError,
     FieldIssue,
     InvalidArgumentError,
     ValidationFailedError,
@@ -148,18 +152,36 @@ def _unknown_path(path: str) -> str:
     return f"{path}.*" if path else "*"
 
 
+def _coerce_mapping(node: object, path: str) -> dict:
+    """把任意 collections.abc.Mapping 安全复制为普通 dict。
+
+    合同：definition_from_dict 及嵌套对象接受 Mapping（含
+    MappingProxyType/UserDict）；读取/迭代异常包装为安全
+    ValidationFailedError（固定 code/message，不回显原异常正文）。
+    复制为浅拷贝——嵌套对象在各自的解析节点再次安全复制。
+    """
+    if not isinstance(node, Mapping):
+        _fail(path, "invalid_type", "expected a JSON object")
+    try:
+        return dict(node)
+    except DomainError:
+        raise  # 领域异常原样上抛，不做二次包装
+    except Exception:
+        _fail(path, "invalid_mapping", "JSON object could not be read")
+    return {}  # pragma: no cover - _fail 恒抛
+
+
 def _require_exact_keys(node: object, allowed: tuple[str, ...],
                         path: str) -> dict:
-    if not isinstance(node, dict):
-        _fail(path, "invalid_type", "expected a JSON object")
-    extra = [key for key in node if key not in allowed]
+    obj = _coerce_mapping(node, path)
+    extra = [key for key in obj if key not in allowed]
     if extra:
         _fail(_unknown_path(path), "unknown_field", "unknown field")
-    missing = [key for key in allowed if key not in node]
+    missing = [key for key in allowed if key not in obj]
     if missing:
         _fail(_child(path, missing[0]), "missing_field",
               "missing required field")
-    return node
+    return obj
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +257,7 @@ def _identity_dimensions_to_list(
 
 def definition_to_dict(value: ProductTypeDefinition) -> dict:
     """定义 → canonical dict（固定 key 集合与稳定顺序语义）。"""
-    if not isinstance(value, ProductTypeDefinition):
+    if type(value) is not ProductTypeDefinition:
         raise InvalidArgumentError(
             "definition_to_dict expects a ProductTypeDefinition",
             field="", details={"reason": "invalid_type"})
@@ -609,12 +631,18 @@ def _parse_definition(obj: Mapping[str, object]) -> ProductTypeDefinition:
 
     copy_node = _require_exact_keys(top["copy_rules"], _COPY_KEYS,
                                     "copy_rules")
-    name_template = _parse_string_list(copy_node["name_template_fields"],
-                                       "copy_rules.name_template_fields")
-    description_fields = _parse_string_list(
-        copy_node["description_fields"], "copy_rules.description_fields")
-    copy_rules = CopyRules(name_template_fields=name_template,
-                           description_fields=description_fields)
+    name_template = _parse_copy_refs(
+        copy_node["name_template_fields"],
+        "copy_rules.name_template_fields")
+    description_fields = _parse_copy_refs(
+        copy_node["description_fields"],
+        "copy_rules.description_fields")
+    try:
+        copy_rules = CopyRules(name_template_fields=name_template,
+                               description_fields=description_fields)
+    except InvalidArgumentError:
+        _fail("copy_rules", "invalid_value",
+              "invalid copy rules")
 
     media_node = _require_exact_keys(top["media_requirements"], _MEDIA_KEYS,
                                      "media_requirements")
@@ -659,10 +687,42 @@ def _parse_definition(obj: Mapping[str, object]) -> ProductTypeDefinition:
               "invalid product type definition value")
 
 
+def _parse_copy_refs(node: object, path: str) -> list[str]:
+    """文案引用列表：必须是 canonical lowercase snake_case，禁止 trim 归一。
+
+    与 CopyRules 构造合同一致：" marca "、大写、连字符、重复引用直接拒绝
+    （精确路径 + 固定错误，不回显引用正文）。
+    """
+    if not isinstance(node, list):
+        _fail(path, "invalid_type", "expected a JSON array")
+    result: list[str] = []
+    seen: set[str] = set()
+    for index, item in enumerate(node):
+        item_path = f"{path}[{index}]"
+        if not isinstance(item, str) or not _LOWER_CODE_RE.fullmatch(item):
+            _fail(item_path, "invalid_value",
+                  "copy rule references must be canonical lowercase "
+                  "snake_case field keys")
+        if item in seen:
+            _fail(item_path, "duplicate_copy_reference",
+                  "copy rules must not repeat a field reference")
+        seen.add(item)
+        result.append(item)
+    return result
+
+
 def definition_from_dict(mapping: Mapping[str, object]
                          ) -> ProductTypeDefinition:
-    """strict canonical dict → 定义；任何形状/内容问题 fail-closed。"""
-    return _parse_definition(mapping)
+    """strict canonical Mapping → 定义；任何形状/内容问题 fail-closed。
+
+    接受 collections.abc.Mapping（含 MappingProxyType/UserDict）；内部把
+    每个对象节点安全复制为普通 dict；读取/迭代异常包装为安全 DomainError。
+    极端深层嵌套触发 RecursionError 时同样包装为安全错误。
+    """
+    try:
+        return _parse_definition(mapping)
+    except RecursionError:
+        _fail("", "nesting_too_deep", "JSON document nesting is too deep")
 
 
 class _DuplicateKeyError(ValueError):
@@ -696,6 +756,8 @@ def definition_from_json(text: str) -> ProductTypeDefinition:
     except json.JSONDecodeError as exc:
         _fail("", "malformed_json",
               f"invalid JSON document at character {exc.pos}")
+    except RecursionError:
+        _fail("", "nesting_too_deep", "JSON document nesting is too deep")
     return definition_from_dict(document)
 
 

@@ -9,6 +9,10 @@
   **不自动回退 latest、不选择 current、不静默升级历史 Revision**。
 - 拒绝注册：同一精确版本重复；同一类型跨版本 ``sku_category_code`` 漂移；
   不同产品类型共用同一 ``sku_category_code``（SKU 前缀全局唯一）。
+- 只接受精确 ``ProductTypeDefinition`` 对象（精确类型检查；拒绝可携带可变
+  状态或覆写 ``self_check`` 的子类）；把 definitions 固化为 tuple 时，迭代
+  异常包装为安全 ``InvalidArgumentError``（固定 ``invalid_iterable`` reason，
+  不回显异常正文）。
 - 可显式列出某 ``product_type_key`` 的版本并按**确定性版本键**排序；B2
   不解释 semver、不比较版本大小；文件发现、激活策略与兼容性迁移留给后续
   Composition/Application。
@@ -30,6 +34,7 @@ from typing import Final
 
 from core.v2.errors import (
     ConflictError,
+    DomainError,
     InvalidArgumentError,
 )
 
@@ -40,6 +45,7 @@ _REASON_DUPLICATE_REGISTRATION: Final[str] = "duplicate_registration"
 _REASON_CODE_DRIFT: Final[str] = "sku_code_drift_across_versions"
 _REASON_CODE_CONFLICT: Final[str] = "sku_code_conflict_across_types"
 _REASON_NOT_REGISTERED: Final[str] = "not_registered"
+_REASON_INVALID_ITERABLE: Final[str] = "invalid_iterable"
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -57,9 +63,18 @@ class ProductTypeRegistry:
                 "registry definitions must be an iterable of "
                 "ProductTypeDefinition",
                 field="", details={"reason": "invalid_type"})
-        items = tuple(definitions)
+        try:
+            items = tuple(definitions)
+        except DomainError:
+            raise  # 领域异常原样上抛，不做二次包装
+        except Exception:
+            # 迭代器异常不得原样泄露：固定 message/reason，不回显异常正文。
+            raise InvalidArgumentError(
+                "registry definitions could not be read", field="",
+                details={"reason": _REASON_INVALID_ITERABLE}) from None
         for index, item in enumerate(items):
-            if not isinstance(item, ProductTypeDefinition):
+            # 精确类型检查：拒绝可携带可变状态或覆写 self_check 的子类。
+            if type(item) is not ProductTypeDefinition:
                 raise InvalidArgumentError(
                     "registry accepts only ProductTypeDefinition objects",
                     field=f"definitions[{index}]",
