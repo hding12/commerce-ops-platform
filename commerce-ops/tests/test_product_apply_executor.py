@@ -1033,6 +1033,7 @@ def test_needs_review_replay_returns_terminal_without_extra_writes() -> None:
 
 
 def test_pending_record_delegates_to_recovery_service() -> None:
+    """与持久 SKU intent 逐字段一致的 pending → 交给恢复服务（pending_recovery_required）。"""
     _, rig = _build_rig()
     request = _apply_request()
     journal = _journal_record(
@@ -1047,6 +1048,54 @@ def test_pending_record_delegates_to_recovery_service() -> None:
     assert rig.files.stages == []
     assert rig.files.promoted == []
     assert rig.files.discarded == []
+
+
+def test_pending_with_different_sku_basis_conflicts_before_dispatch() -> None:
+    """pending 也必须先在状态分派前核对持久 SKU intent：basis 不同 → 稳定冲突
+    （不是 pending_recovery_required），且零文件/时钟/写入副作用。"""
+    _, rig = _build_rig()
+    request = _apply_request()
+    stored_different = replace(
+        request.sku_request,
+        variants=tuple(
+            replace(v, basis=_basis(color="rojo", color_code="ROJ"))
+            for v in request.sku_request.variants
+        ),
+    )
+    journal = _journal_record(
+        idempotency_key=request.context.idempotency_key,
+        payload_ref=_payload_ref(request.snapshot),
+        created_at=_fixed_time(seconds=5),
+    )
+    _seed(rig, journal, request.to_intent(), stored_different)
+    with pytest.raises(ConflictError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"reason": "sku_request_mismatch"}
+    assert rig.files.stages == []
+    assert rig.files.promoted == []
+    assert rig.files.discarded == []
+    assert rig.clock.calls == []
+    assert rig.uow.create_calls == []
+    assert rig.uow.finalize_calls == []
+    assert rig.lock.enters == 1 and rig.lock.exits == 1 and rig.lock.held is False
+
+
+def test_pending_with_missing_sku_intent_fails_closed_before_dispatch() -> None:
+    """pending 也无持久 SKU intent → 状态分派前 fail-closed（不是交给恢复服务）。"""
+    _, rig = _build_rig()
+    request = _apply_request()
+    journal = _journal_record(
+        idempotency_key=request.context.idempotency_key,
+        payload_ref=_payload_ref(request.snapshot),
+        created_at=_fixed_time(seconds=5),
+    )
+    rig.journal.store[journal.mutation_id] = journal
+    rig.intents.intents[journal.mutation_id] = request.to_intent()
+    with pytest.raises(ConfigurationError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"reason": "missing_product_apply_intent"}
+    assert rig.files.stages == []
+    assert rig.clock.calls == []
 
 
 def test_same_mutation_id_with_different_semantics_conflicts() -> None:

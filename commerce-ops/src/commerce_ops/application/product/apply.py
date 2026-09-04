@@ -881,10 +881,12 @@ class ProductApplyExecutor:
         """既有 mutation 记录的幂等分派（零文件写入）。
 
         intent 缺失/冲突 → 错误；intent 一致后先核对 journal 自身持久语义与
-        intent / plan 完全一致（fail-closed）；pending → 留给恢复服务；
-        completed/needs_review → 核对持久 Product Apply SKU intent 与请求逐字段
-        一致后返回 replayed 终态（缺失 → ConfigurationError，不同 SKU basis /
-        Variant 集合 → ConflictError）。
+        intent / plan 完全一致（fail-closed）；随后在**状态分派前**读取并严格核对
+        持久 Product Apply SKU intent（缺失 → ConfigurationError
+        ``missing_product_apply_intent``；与请求不同 basis / Variant 集合 →
+        ConflictError ``sku_request_mismatch``；损坏 → ConfigurationError）。只有
+        与持久 SKU intent 逐字段一致时：pending → ``pending_recovery_required``
+        （留给恢复服务）；completed/needs_review → 返回 replayed 终态。
         """
         intent = self._intent_repository.get(request.mutation_id)
         if intent is None:
@@ -898,21 +900,23 @@ class ProductApplyExecutor:
                 details={"reason": _REASON_DUPLICATE_MUTATION_ID},
             )
         self._require_journal_matches_intent_and_plan(intent, record, planned)
-        if record.status is MutationStatus.PENDING:
-            raise InvalidStateError(
-                "mutation is pending and will be completed by the recovery service",
-                details={"reason": _REASON_PENDING_RECOVERY_REQUIRED},
-            )
+        # 状态分派前的持久 SKU intent 核对：pending/completed/needs_review 一律先
+        # 严格核对，缺失/不同请求在进入分派前 fail-closed。
         stored_sku = self._product_apply_intent_repository.get(request.mutation_id)
         if stored_sku is None:
             raise ConfigurationError(
-                "the stored terminal record has no product apply sku intent",
+                "the stored record has no product apply sku intent",
                 details={"reason": _REASON_MISSING_PRODUCT_APPLY_INTENT},
             )
         if encode_sku_allocation_request(stored_sku) != encode_sku_allocation_request(request.sku_request):
             raise ConflictError(
                 "the stored product apply sku intent conflicts with this request",
                 details={"reason": _REASON_SKU_REQUEST_MISMATCH},
+            )
+        if record.status is MutationStatus.PENDING:
+            raise InvalidStateError(
+                "mutation is pending and will be completed by the recovery service",
+                details={"reason": _REASON_PENDING_RECOVERY_REQUIRED},
             )
         completed_at = record.completed_at if record.status is MutationStatus.COMPLETED else None
         result = ProductApplyResult(
