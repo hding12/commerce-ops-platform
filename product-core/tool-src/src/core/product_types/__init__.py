@@ -19,7 +19,7 @@
     from core.product_types import definition_from_json, ProductTypeRegistry
 """
 
-from . import definition, registry, serialization
+from . import definition, registry, serialization, validator
 from .definition import (
     BASE_HERO_IMAGES_PER_VARIANT,
     BASE_IMAGE_FORMATS,
@@ -58,10 +58,17 @@ from .serialization import (
     definition_to_dict,
     definition_to_json,
 )
+from .validator import (
+    HeroImageEvidence,
+    ImageEvidence,
+    ProductMediaEvidence,
+    ProductValidationResult,
+    ProductValidator,
+)
 
 __all__ = [
     # 子模块（便于显式访问与导入边界检查）
-    "definition", "registry", "serialization",
+    "definition", "registry", "serialization", "validator",
     # 常量
     "BASE_HERO_IMAGES_PER_VARIANT", "BASE_IMAGE_FORMATS",
     "BASE_IMAGE_ORIENTATION", "BASE_MIN_DETAIL_IMAGES",
@@ -78,6 +85,9 @@ __all__ = [
     "UniquenessPolicy",
     # Registry
     "ProductTypeRegistry",
+    # S2-01B3 纯确定性 Validator 与只读证据合同
+    "HeroImageEvidence", "ImageEvidence", "ProductMediaEvidence",
+    "ProductValidationResult", "ProductValidator",
     # 序列化/loader
     "definition_from_dict", "definition_from_json", "definition_to_dict",
     "definition_to_json",
