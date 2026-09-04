@@ -39,6 +39,19 @@
   权限不变；目标零写入。
 - 本阶段不转换商品、不生成 SKU/Revision、不写 SQLite/Files Repository；不导入
   旧 ``runtime.product_store``；不读取环境变量；不调用网络/shell/渠道 API。
+
+S2-04C1 追加（迁移源复核，先于任何 Apply）：
+
+- ``rescan_source_tree``（**target-independent**）：只接受显式源根词法路径（没有
+  target 参数、不 stat/open/list/read 任何目标路径或其后代），从文件系统根 fd
+  逐级 openat 复用本模块全部根/条目安全规则与逐商品盘点，返回不可变
+  ``SourceTreeFacts``——与 ``MigrationReport`` 的源侧事实（root issues / 逐商品
+  记录 / canonical 源根）完全同构；同一源树经 ``run_inventory`` 与
+  ``rescan_source_tree`` 两种入口产出的事实逐项一致。确定性比较见
+  ``report_source_facts_bytes`` / ``source_facts_match``（只含
+  schema_version/source_products_root/root_issues/products，不含 mode/target）。
+- 媒体正文读取、逐文件 size+sha 复核与不可变内存 payload 见 ``source_payload``
+  （S2-04C1 新增模块，不经本子包 ``__init__`` 导出）。
 """
 
 from __future__ import annotations
@@ -47,17 +60,25 @@ import errno
 import hashlib
 import os
 import stat
-from typing import Final
+from dataclasses import dataclass
+from typing import ClassVar, Final
 
 from commerce_ops.application.contracts.errors import InvalidArgumentError
 
 from .contracts import (
+    SCHEMA_VERSION,
     MigrationIssue,
     MigrationIssueCode,
+    MigrationPhase,
     MigrationReport,
     MigrationRequest,
     ProductMigrationReport,
     ProductMigrationStatus,
+    REASON_CONTROL_CHARACTERS,
+    REASON_EMPTY,
+    REASON_INVALID_TYPE,
+    REASON_NOT_ABSOLUTE,
+    REASON_NOT_CANONICAL_ABSOLUTE,
     REASON_PLATFORM_CAPABILITY_MISSING,
     REASON_ROOTS_IDENTICAL,
     REASON_ROOTS_NESTED,
@@ -71,6 +92,7 @@ from .contracts import (
     REASON_TARGET_UNREADABLE,
     SourceMediaEntry,
     SourceProductSnapshot,
+    canonical_json_bytes,
     is_safe_legacy_key,
     is_safe_path_entry_name,
     parse_product_json_document,
@@ -119,28 +141,13 @@ def run_inventory(request: MigrationRequest) -> MigrationReport:
                     _reject_root("target_data_root", REASON_TARGET_NOT_EMPTY)
             finally:
                 os.close(tgt_fd)
-        candidate_names, root_codes = _scan_root_names(root_fd)
-        product_records: list[ProductMigrationReport] = []
-        for name in candidate_names:
-            product_fd = _open_candidate_dir(root_fd, name, root_codes)
-            if product_fd is None:
-                continue  # 该条目已变化为符号链接/特殊/不可读 → 已在 root_codes 记录
-            try:
-                product_records.append(_inventory_product(product_fd, name))
-            finally:
-                os.close(product_fd)
-        root_issues = tuple(
-            sorted(
-                (MigrationIssue(code) for code in root_codes),
-                key=_issue_sort_key,
-            )
-        )
+        root_issues, products = _collect_root_facts(root_fd)
         return MigrationReport(
             source_products_root=src_real,
             target_data_root=tgt_real,
             mode=request.mode,
             root_issues=root_issues,
-            products=tuple(product_records),
+            products=products,
         )
     finally:
         os.close(root_fd)
@@ -637,4 +644,206 @@ def _issue_sort_key(issue: MigrationIssue) -> tuple[str, str]:
     return (issue.phase.value, issue.code.value)
 
 
-__all__ = ["run_inventory"]
+# ── S2-04C1：目标无关源树重扫（target-independent rescan） ──────────────
+
+
+def _has_any_control(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _clean_source_root(value: object) -> str:
+    """源根的词法清洗（同 ``MigrationRequest``：str/非空/无控制字符/绝对路径）。
+
+    只做词法检查、零 IO；存在性/符号链接/嵌套由调用方逐级 fd walk 校验。失败以
+    ``InvalidArgumentError`` + 稳定 reason 拒绝，不回显路径值。
+    """
+    if not isinstance(value, str):
+        _reject_root("source_products_root", REASON_INVALID_TYPE)
+    stripped = value.strip()
+    if not stripped:
+        _reject_root("source_products_root", REASON_EMPTY)
+    if _has_any_control(stripped):
+        _reject_root("source_products_root", REASON_CONTROL_CHARACTERS)
+    if not os.path.isabs(stripped):
+        _reject_root("source_products_root", REASON_NOT_ABSOLUTE)
+    return os.path.normpath(stripped)
+
+
+def _collect_root_facts(
+    root_fd: int,
+) -> tuple[tuple[MigrationIssue, ...], tuple[ProductMigrationReport, ...]]:
+    """盘点已锚定源根 fd → (排序 root issues, 按 source_dir 升序的逐商品记录)。
+
+    供 ``run_inventory``（带目标校验）与 ``rescan_source_tree``（目标无关）共用，
+    保证同一源树的两种入口产出完全一致的逐商品/root 事实。
+    """
+    candidate_names, root_codes = _scan_root_names(root_fd)
+    product_records: list[ProductMigrationReport] = []
+    for name in candidate_names:
+        product_fd = _open_candidate_dir(root_fd, name, root_codes)
+        if product_fd is None:
+            continue  # 该条目已变化为符号链接/特殊/不可读 → 已在 root_codes 记录
+        try:
+            product_records.append(_inventory_product(product_fd, name))
+        finally:
+            os.close(product_fd)
+    root_issues = tuple(
+        sorted(
+            (MigrationIssue(code) for code in root_codes),
+            key=_issue_sort_key,
+        )
+    )
+    return root_issues, tuple(product_records)
+
+
+def _source_facts_payload(
+    source_products_root: str,
+    root_issues: tuple[MigrationIssue, ...],
+    products: tuple[ProductMigrationReport, ...],
+) -> dict[str, object]:
+    """源侧事实的固定 JSON 结构（只含源根/root issues/逐商品；不含 mode/target）。"""
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "source_products_root": source_products_root,
+        "root_issues": [issue.to_jsonable() for issue in root_issues],
+        "products": [record.to_jsonable() for record in products],
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class SourceTreeFacts:
+    """目标无关的当前源树事实（S2-04C1 冻结；不可变）。
+
+    - 与 ``MigrationReport`` 的**源侧事实**同构：``root_issues`` / ``products``
+      与报告逐项同类型，逐 root issue / 逐商品的 canonical 字节与报告完全一致。
+    - ``to_canonical_bytes()`` 的字节定义与 ``report_source_facts_bytes()`` 完全
+      一致（只含 schema_version / source_products_root / root_issues /
+      products），因此「当前源事实」与既有 ``MigrationReport`` 的确定性比较
+      = 两者 canonical 字节相等（``source_facts_match``）。
+    - 本 DTO 构造只做词法/结构校验，零 IO；``source_products_root`` 为
+      ``rescan_source_tree`` 在逐级 fd walk 成功后记录的 canonical realpath。
+    """
+
+    schema_version: ClassVar[int] = SCHEMA_VERSION
+    source_products_root: str
+    root_issues: tuple[MigrationIssue, ...]
+    products: tuple[ProductMigrationReport, ...]
+
+    def __post_init__(self) -> None:
+        value = self.source_products_root
+        if not isinstance(value, str) or not value:
+            raise InvalidArgumentError(
+                "invalid source rescan facts",
+                details={
+                    "field": "source_products_root",
+                    "reason": REASON_INVALID_TYPE,
+                },
+            )
+        if not os.path.isabs(value) or _has_any_control(value):
+            raise InvalidArgumentError(
+                "invalid source rescan facts",
+                details={
+                    "field": "source_products_root",
+                    "reason": REASON_NOT_CANONICAL_ABSOLUTE,
+                },
+            )
+        if os.path.normpath(value) != value:
+            raise InvalidArgumentError(
+                "invalid source rescan facts",
+                details={
+                    "field": "source_products_root",
+                    "reason": REASON_NOT_CANONICAL_ABSOLUTE,
+                },
+            )
+        if not isinstance(self.root_issues, tuple):
+            object.__setattr__(self, "root_issues", tuple(self.root_issues))
+        if not isinstance(self.products, tuple):
+            object.__setattr__(self, "products", tuple(self.products))
+        previous_issue: tuple[str, str] | None = None
+        for issue in self.root_issues:
+            if not isinstance(issue, MigrationIssue) or issue.phase is not MigrationPhase.ROOT:
+                raise InvalidArgumentError(
+                    "invalid source rescan facts",
+                    details={"field": "root_issues", "reason": "invalid_phase"},
+                )
+            key = _issue_sort_key(issue)
+            if previous_issue is not None and key <= previous_issue:
+                raise InvalidArgumentError(
+                    "invalid source rescan facts",
+                    details={"field": "root_issues", "reason": "not_sorted_unique"},
+                )
+            previous_issue = key
+        if not all(isinstance(record, ProductMigrationReport) for record in self.products):
+            raise TypeError("products must contain ProductMigrationReport instances")
+        previous_dir: str | None = None
+        for record in self.products:
+            if previous_dir is not None and record.source_dir <= previous_dir:
+                raise InvalidArgumentError(
+                    "invalid source rescan facts",
+                    details={"field": "products", "reason": "not_sorted_unique"},
+                )
+            previous_dir = record.source_dir
+
+    def to_jsonable(self) -> dict[str, object]:
+        return _source_facts_payload(
+            self.source_products_root, self.root_issues, self.products
+        )
+
+    def to_canonical_bytes(self) -> bytes:
+        return canonical_json_bytes(self.to_jsonable())
+
+
+def rescan_source_tree(source_products_root: object) -> SourceTreeFacts:
+    """目标无关的只读源树重扫（S2-04C1；迁移源复核）。
+
+    - 只接受显式源根词法路径，**完全不涉及任何目标数据根**（没有 target 参数、
+      不 stat/open/list/read 任何目标路径或其祖先/后代）；目标是否存在、是否可
+      访问对本调用毫无影响。
+    - 复用 S2-04A 根/条目安全规则与逐商品盘点：从文件系统根 fd 逐级 openat，
+      祖先/商品/媒体 symlink fail-closed，O_NOFOLLOW + open 后 fstat，不按绝对
+      路径重新打开。
+    - 返回当前源树事实（``SourceTreeFacts``）——与既有 ``MigrationReport`` 的
+      源侧事实同构，确定性比较见 ``source_facts_match``。
+    - 零写入、零环境变量、零 SQLite/网络/shell/渠道调用；公开错误只含受控
+      field/reason。
+    """
+    _require_platform_capabilities()
+    cleaned = _clean_source_root(source_products_root)
+    src_real = os.path.realpath(cleaned)
+    status, root_fd = _walk_open_root(cleaned)
+    _reject_unless_ok("source_products_root", status, root_fd)
+    try:
+        root_issues, products = _collect_root_facts(root_fd)
+    finally:
+        os.close(root_fd)
+    return SourceTreeFacts(
+        source_products_root=src_real,
+        root_issues=root_issues,
+        products=products,
+    )
+
+
+def report_source_facts_bytes(report: MigrationReport) -> bytes:
+    """既有 ``MigrationReport`` 的**源侧事实** canonical 字节。
+
+    与 ``SourceTreeFacts.to_canonical_bytes()`` 同构（只含 schema_version /
+    source_products_root / root_issues / products，不含 mode/target）；源树未
+    变化时两者字节相等，源树任何内容/条目变化时字节不同。
+    """
+    return canonical_json_bytes(
+        _source_facts_payload(report.source_products_root, report.root_issues, report.products)
+    )
+
+
+def source_facts_match(facts: SourceTreeFacts, report: MigrationReport) -> bool:
+    """当前源事实与既有报告是否确定性一致（canonical 字节相等）。"""
+    return facts.to_canonical_bytes() == report_source_facts_bytes(report)
+
+
+__all__ = [
+    "run_inventory",
+    "SourceTreeFacts",
+    "rescan_source_tree",
+    "report_source_facts_bytes",
+    "source_facts_match",
+]
