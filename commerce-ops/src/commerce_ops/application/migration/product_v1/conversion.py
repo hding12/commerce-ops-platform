@@ -34,7 +34,15 @@ internal_sku，不写 Revision；调用方显式提供全部旧数据解释（Pr
   ``media_listing_level_asset`` blocked。
 - 产品正式名称只来自 ``localized_texts.<name_localized_key>.es-CL``（合法 es-CL
   FormalText；缺失/坏类型/中文/控制字符 → blocked）；status 只经显式枚举映射；
-  product_type 只经显式 token→ProductTypeDefinition 映射。
+  product_type 只经显式 token→ProductTypeDefinition 映射。product_key 沿用
+  S2-04A safe legacy key，但 core.v2 Product 只接受 ≤200：超长（201–255）在
+  转换 gate 以 ``product_key_invalid`` 稳定 blocked（不 trim、不中断）。
+- ``MediaConversionPlan``/``ProductConversionReport`` 构造即校验内部一致性：
+  绑定 asset_key 必须存在且每个 asset 至少被绑定一次（跨 Variant/角色复用合法）；
+  READY 报告交叉校验 product_key/product_id/product_type_key/legacy 标记、Product
+  全 Variant (id,key) 与 sku_request 完全一致、media bindings 恰好覆盖全部 Variant、
+  detail 绑定 asset→sha 顺序与 ``Product.detail_media_refs`` 逐位一致；不一致的
+  直接构造稳定拒绝。
 - 业务事实容器 = 顶层 ``attributes``：每个键必须恰被一条字段规则或补充事实规则
   显式覆盖，否则 ``unmapped_attribute`` blocked（**不提供** ignored/丢弃逃生口）；
   规则冲突/重复/目标字段或作用域不存在/owner 缺失 → blocked。字段值按目标受控
@@ -47,7 +55,9 @@ internal_sku，不写 Revision；调用方显式提供全部旧数据解释（Pr
   key fail-closed 拒绝（``variant_key_invalid``，不 trim 后接受）：S2-02A 请求
   DTO 会 strip 首尾空白，放行将导致请求键与 Product 键静默不一致。空/纯空白、
   控制字符与超长同样 blocked；Style key 仍按 V2 稳定 key 规则严格校验（不满足
-  → ``style_key_invalid`` blocked）。
+  → ``style_key_invalid`` blocked）。媒体 detail 的 basename 必须能**原样**进入
+  ``MediaRef.filename``（MediaRef 会 strip → 首尾空白/空/控制/超长的 basename
+  以 ``media_filename_invalid`` 稳定 blocked，原始相对路径始终保留在媒体计划）。
 - 媒体绑定只经两个结构块的 hero/detail/listing 资产键列表 + 文档 ``media_assets``
   （asset_key/source_path，可选 sha256）→ ``SourceMediaEntry``（媒体相对路径仅
   允许 ``media/…`` 或 ``…/<product_key>/media/…`` 两种字面形态）**一一对应**：
@@ -292,6 +302,7 @@ CONVERSION_CODE_SPEC: Final[dict[str, tuple[ConversionIssuePhase, str | None]]] 
     # product
     "source_document_invalid": (ConversionIssuePhase.PRODUCT, None),
     "product_key_mismatch": (ConversionIssuePhase.PRODUCT, "product_key"),
+    "product_key_invalid": (ConversionIssuePhase.PRODUCT, "product_key"),
     "product_type_missing": (ConversionIssuePhase.PRODUCT, "product_type"),
     "product_type_invalid_type": (ConversionIssuePhase.PRODUCT, "product_type"),
     "product_type_unmapped": (ConversionIssuePhase.PRODUCT, "product_type"),
@@ -316,6 +327,7 @@ CONVERSION_CODE_SPEC: Final[dict[str, tuple[ConversionIssuePhase, str | None]]] 
     "style_name_missing": (ConversionIssuePhase.STRUCTURE, "style_name"),
     "style_name_invalid": (ConversionIssuePhase.STRUCTURE, "style_name"),
     "variant_key_invalid": (ConversionIssuePhase.STRUCTURE, "variant_key"),
+    "product_structure_invalid": (ConversionIssuePhase.STRUCTURE, "structure"),
     "size_chart_assets_unsupported": (ConversionIssuePhase.STRUCTURE, "structure"),
     # attributes
     "attributes_invalid_type": (ConversionIssuePhase.ATTRIBUTES, "attributes"),
@@ -344,6 +356,7 @@ CONVERSION_CODE_SPEC: Final[dict[str, tuple[ConversionIssuePhase, str | None]]] 
     "media_evidence_unknown_file": (ConversionIssuePhase.MEDIA, "media"),
     "media_snapshot_file_unbound": (ConversionIssuePhase.MEDIA, "media"),
     "media_snapshot_file_duplicate": (ConversionIssuePhase.MEDIA, "media"),
+    "media_filename_invalid": (ConversionIssuePhase.MEDIA, "media"),
     # sku
     "sku_mapping_conflict": (ConversionIssuePhase.SKU, "sku"),
     "dimension_mapping_missing": (ConversionIssuePhase.SKU, "sku"),
@@ -852,7 +865,9 @@ class VariantMediaBinding:
     """每个 Variant 的有序 hero/detail 旧 asset_key 绑定（顺序原样保留）。
 
     输入接受任意 ``Sequence``（拒绝 str/bytes），构造即防御复制为 tuple：
-    调用方可变列表之后的变化不影响本对象；元素逐条做内容校验。
+    调用方可变列表之后的变化不影响本对象；元素逐条做内容校验；**同一角色
+    列表内不允许重复 asset_key**（跨 Variant / hero-detail 跨角色复用仍合法，
+    各自只在各自有序列表出现一次）。
     """
 
     variant_key: str
@@ -862,12 +877,20 @@ class VariantMediaBinding:
     def __post_init__(self) -> None:
         object.__setattr__(self, "variant_key",
                            _clean_output_variant_key(self.variant_key))
-        object.__setattr__(self, "hero_asset_keys",
-                           _coerce_asset_key_tuple(self.hero_asset_keys,
-                                                   what="hero_asset_keys"))
-        object.__setattr__(self, "detail_asset_keys",
-                           _coerce_asset_key_tuple(self.detail_asset_keys,
-                                                   what="detail_asset_keys"))
+        hero = _coerce_asset_key_tuple(self.hero_asset_keys,
+                                       what="hero_asset_keys")
+        detail = _coerce_asset_key_tuple(self.detail_asset_keys,
+                                         what="detail_asset_keys")
+        if len(set(hero)) != len(hero):
+            raise InvalidArgumentError(
+                "hero asset keys must not repeat within one variant binding",
+                details={"field": "hero_asset_keys", "reason": "duplicate_key"})
+        if len(set(detail)) != len(detail):
+            raise InvalidArgumentError(
+                "detail asset keys must not repeat within one variant binding",
+                details={"field": "detail_asset_keys", "reason": "duplicate_key"})
+        object.__setattr__(self, "hero_asset_keys", hero)
+        object.__setattr__(self, "detail_asset_keys", detail)
 
 
 def _coerce_asset_key_tuple(items: object, *, what: str) -> tuple[str, ...]:
@@ -893,6 +916,9 @@ class MediaConversionPlan:
     输入接受任意 ``Sequence``（拒绝 str/bytes），构造即防御复制为 tuple；成员
     必须为 exact ``LegacyAssetMedia`` / ``VariantMediaBinding``；assets 按
     ``asset_key`` 稳定升序且唯一、bindings 按 ``variant_key`` 稳定升序且唯一。
+    构造即校验计划内部一致性：所有绑定引用的 asset_key 必须存在于 assets；
+    **每个 assets 条目必须至少被一个 binding 引用**（跨 Variant/角色复用合法：
+    同一 asset 可被多个 binding/角色引用，只要各绑定同角色列表自身无重复）。
     """
 
     assets: tuple[LegacyAssetMedia, ...]
@@ -918,6 +944,29 @@ class MediaConversionPlan:
                     "media plan bindings must not repeat a variant_key",
                     details={"field": "variant_bindings",
                              "reason": "duplicate_key"})
+        asset_keys = {item.asset_key for item in ordered_assets}
+        referenced: set[str] = set()
+        for binding in ordered_bindings:
+            for key in binding.hero_asset_keys:
+                if key not in asset_keys:
+                    raise InvalidArgumentError(
+                        "a binding references an asset_key missing from the plan",
+                        details={"field": "variant_bindings",
+                                 "reason": "unknown_asset_key"})
+                referenced.add(key)
+            for key in binding.detail_asset_keys:
+                if key not in asset_keys:
+                    raise InvalidArgumentError(
+                        "a binding references an asset_key missing from the plan",
+                        details={"field": "variant_bindings",
+                                 "reason": "unknown_asset_key"})
+                referenced.add(key)
+        for item in ordered_assets:
+            if item.asset_key not in referenced:
+                raise InvalidArgumentError(
+                    "every media plan asset must be referenced by at least one "
+                    "variant binding",
+                    details={"field": "assets", "reason": "unbound_asset"})
         object.__setattr__(self, "assets", ordered_assets)
         object.__setattr__(self, "variant_bindings", ordered_bindings)
 
@@ -930,8 +979,13 @@ class ProductConversionReport:
       分别为 exact ``Product`` / ``MediaConversionPlan`` /
       ``SkuAllocationRequest``**。
     - BLOCKED ⇔ ≥1 issue 且三者**全部为 None**（不携带任何可 Apply 计划）。
-    构造即校验上述不变量；partial（只填部分字段的 READY / 带计划的 BLOCKED）
-    一律拒绝。
+
+    READY 构造即做交叉校验（不一致稳定拒绝）：report/Product/SKU 的
+    product_key、product_id、product_type_key 与 legacy 标记一致；Product 全部
+    Variant 的 (variant_id, variant_key) 与 sku_request 完全一致；
+    media_plan.variant_bindings 恰好覆盖 Product 全部 Variant；且每个 binding 的
+    detail 绑定 asset→sha **顺序**与 Product 对应 Variant 的 ``detail_media_refs``
+    逐位一致。partial / 类型错 / 交叉不一致一律拒绝。
     """
 
     schema_version: ClassVar[int] = CONVERSION_SCHEMA_VERSION
@@ -983,6 +1037,7 @@ class ProductConversionReport:
                     "ready reports must be issue-free and carry product, "
                     "media and sku plans",
                     details={"field": "status", "reason": "invalid_ready"})
+            self._check_ready_cross_consistency()
         else:
             if not has_issues:
                 raise InvalidArgumentError(
@@ -993,6 +1048,66 @@ class ProductConversionReport:
                 raise InvalidArgumentError(
                     "blocked reports must not carry any applyable plan",
                     details={"field": "status", "reason": "blocked_with_plan"})
+
+    def _check_ready_cross_consistency(self) -> None:
+        assert self.product is not None
+        assert self.media_plan is not None
+        assert self.sku_request is not None
+        product = self.product
+        media = self.media_plan
+        sku = self.sku_request
+        if self.product_key != product.product_key \
+                or product.product_key != sku.product_key:
+            raise InvalidArgumentError(
+                "ready product_key must match product and sku request keys",
+                details={"field": "product_key", "reason": "key_mismatch"})
+        if product.product_id != sku.product_id:
+            raise InvalidArgumentError(
+                "ready product_id must match the sku request product_id",
+                details={"field": "product", "reason": "id_mismatch"})
+        if product.product_type_key != sku.product_type_key:
+            raise InvalidArgumentError(
+                "ready product_type_key must match the sku request",
+                details={"field": "product",
+                         "reason": "product_type_mismatch"})
+        if product.legacy_key is not sku.product_legacy_key:
+            raise InvalidArgumentError(
+                "ready legacy flag must match the sku request legacy flag",
+                details={"field": "product", "reason": "legacy_mismatch"})
+        product_variants = [(variant.variant_id, variant.variant_key)
+                            for style_item in product.styles
+                            for variant in style_item.variants]
+        sku_variants = [(item.variant_id, item.variant_key)
+                        for item in sku.variants]
+        if len(product_variants) != len(sku_variants) \
+                or set(product_variants) != set(sku_variants):
+            raise InvalidArgumentError(
+                "sku request variants must exactly match all product variants",
+                details={"field": "product", "reason": "variant_mismatch"})
+        product_variant_keys = {variant_key for _id, variant_key
+                                in product_variants}
+        binding_keys = {binding.variant_key
+                        for binding in media.variant_bindings}
+        if binding_keys != product_variant_keys:
+            raise InvalidArgumentError(
+                "media plan bindings must cover exactly the product variants",
+                details={"field": "media_plan", "reason": "coverage_mismatch"})
+        assets_by_key = {asset.asset_key: asset for asset in media.assets}
+        variants_by_key: dict[str, Any] = {}
+        for style_item in product.styles:
+            for variant in style_item.variants:
+                variants_by_key[variant.variant_key] = variant
+        for binding in media.variant_bindings:
+            variant = variants_by_key[binding.variant_key]
+            expected = [assets_by_key[key].sha256
+                        for key in binding.detail_asset_keys]
+            actual = [ref.sha256 for ref in variant.detail_media_refs]
+            if expected != actual:
+                raise InvalidArgumentError(
+                    "media detail binding sha order must match product "
+                    "detail_media_refs order",
+                    details={"field": "media_plan",
+                             "reason": "detail_order_mismatch"})
 
 
 # ── 内部 canonical 结构 ────────────────────────────────────────────────
@@ -1322,6 +1437,10 @@ def _check_top_level(doc: Mapping[str, Any], snapshot: SourceProductSnapshot,
             _add(issues, "unknown_top_level_key")
     if doc.get("product_key") != snapshot.product_key:
         _add(issues, "product_key_mismatch")
+    # S2-04A 允许 1-255 的 safe legacy key，而 core.v2 Product 只接受 ≤200：
+    # 超长 key 无法原样进入 Product → 在转换 gate 稳定 blocked（不中断、不 trim）。
+    if len(snapshot.product_key) > 200:
+        _add(issues, "product_key_invalid")
     for key in _TYPE_CHECKED_TOP_LEVEL_KEYS:
         value = doc.get(key)
         if value is None:
@@ -1601,11 +1720,6 @@ def _resolve_variant_meta(canonical: _CanonicalStructure,
                 else:
                     size_fact = entry.fact
                     size_code = entry.code
-                # 同一维度 code 只有映射到同一 canonical fact 才可跨 label 复用；
-                # 不同 fact 复用同 code → 后续 SKU 特征歧义/重复 → blocked。
-                code_facts = dim_code_facts.setdefault((dim_key, entry.code),
-                                                       set())
-                code_facts.add(entry.fact)
             try:
                 dims = VariantDims(color=color_fact, size=size_fact)
             except CoreArgumentError:
@@ -1616,6 +1730,16 @@ def _resolve_variant_meta(canonical: _CanonicalStructure,
                 issues.append(ConversionIssue(
                     "dimension_fact_invalid", ConversionIssuePhase.SKU, "sku"))
                 continue
+            # 同一维度 code 只有在映射到**同一 canonical fact**（VariantDims 规范化
+            # 后的 dims.color/dims.size）时才可跨 label 复用；原文不同但归一相同
+            # （如 "Azul"/"azul"）同 code 允许，不同 canonical fact 同 code →
+            # 后续 SKU 特征歧义/重复 → dimension_code_conflict blocked。
+            if color_code is not None and dims.color is not None:
+                dim_code_facts.setdefault(("color", color_code),
+                                          set()).add(dims.color)
+            if size_code is not None and dims.size is not None:
+                dim_code_facts.setdefault(("size", size_code),
+                                          set()).add(dims.size)
             result[variant.variant_key] = _VariantMeta(
                 dims=dims,
                 color_fact=color_fact,
@@ -2093,6 +2217,29 @@ def _read_measured_value(raw: object, rule: LegacyFieldRule, fd: Any,
 # ── Product 组装（detail refs / DEFAULT / 字段） ───────────────────────
 
 
+def _is_plain_basename(value: str) -> bool:
+    """basename 能否**原样**进入 core.v2 ``MediaRef.filename``。
+
+    MediaRef 构造会 strip 首尾空白并拒绝空/分隔符/控制字符/超长——若放行带首尾
+    空白的文件名会被静默 trim（改文件名）。本转换器要求原样：首尾空白、空、控制
+    字符、超长 → False（转换 gate 以 ``media_filename_invalid`` 稳定 blocked，
+    不 trim 后接受）；原始相对路径始终保留在 ``MediaConversionPlan.assets``。
+    """
+    if not isinstance(value, str) or not value:
+        return False
+    if value != value.strip():
+        return False
+    if _has_control(value):
+        return False
+    if len(value) > 255:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _build_product(*, product_key: str, product_name: FormalText,
                    definition: ProductTypeDefinition,
                    product_status: ProductStatus,
@@ -2102,20 +2249,26 @@ def _build_product(*, product_key: str, product_name: FormalText,
                    variant_meta: dict[str, _VariantMeta],
                    style_codes: dict[str, str],
                    issues: list[ConversionIssue]) -> Product | None:
+    """组装 Product。Style/Variant/MediaRef/Product 构造中的 core 领域异常
+    （CoreArgumentError/ValidationFailedError）全部在此转为受控 issue（确定性
+    blocked），绝不 catch-all：编程错误仍会暴露，预期旧数据错误绝不中断入口。"""
     style_instances: list[Style] = []
     if default_product:
-        style_instances.append(Style(
-            derive_style_id(product_key, DEFAULT_KEY),
-            DEFAULT_KEY,
-            name=product_name,
-            variants=[
-                Variant(derive_variant_id(product_key, DEFAULT_KEY,
-                                          DEFAULT_KEY),
-                        DEFAULT_KEY,
-                        legacy_key=True,
-                        dimensions=VariantDims(),
-                        fields=declarations.variant_fields.get(DEFAULT_KEY, {}),
-                        detail_media_refs=())]))
+        try:
+            default_variant = Variant(
+                derive_variant_id(product_key, DEFAULT_KEY, DEFAULT_KEY),
+                DEFAULT_KEY,
+                legacy_key=True,
+                dimensions=VariantDims(),
+                fields=declarations.variant_fields.get(DEFAULT_KEY, {}),
+                detail_media_refs=())
+            style_instances.append(Style(
+                derive_style_id(product_key, DEFAULT_KEY), DEFAULT_KEY,
+                name=product_name,
+                variants=[default_variant]))
+        except CoreArgumentError:
+            _add(issues, "product_structure_invalid")
+            return None
     else:
         for style in canonical.styles:
             try:
@@ -2129,24 +2282,39 @@ def _build_product(*, product_key: str, product_name: FormalText,
                 detail_refs = []
                 for key in meta.detail_asset_keys:
                     asset = resolved_media.assets_by_key[key]
-                    filename = asset.relative_path.rsplit("/", 1)[-1]
-                    detail_refs.append(MediaRef(sha256=asset.sha256,
-                                                filename=filename))
-                variants.append(Variant(
-                    derive_variant_id(product_key, style.style_key,
-                                      variant.variant_key),
-                    variant.variant_key,
-                    legacy_key=True,
-                    dimensions=meta.dims,
-                    fields=declarations.variant_fields.get(
-                        variant.variant_key, {}),
-                    detail_media_refs=detail_refs))
-            style_instances.append(Style(
-                derive_style_id(product_key, style.style_key),
-                style.style_key,
-                name=style_name,
-                fields=declarations.style_fields.get(style.style_key, {}),
-                variants=variants))
+                    basename = asset.relative_path.rsplit("/", 1)[-1]
+                    if not _is_plain_basename(basename):
+                        _add(issues, "media_filename_invalid")
+                        return None
+                    try:
+                        detail_refs.append(MediaRef(sha256=asset.sha256,
+                                                    filename=basename))
+                    except CoreArgumentError:
+                        _add(issues, "media_filename_invalid")
+                        return None
+                try:
+                    variants.append(Variant(
+                        derive_variant_id(product_key, style.style_key,
+                                          variant.variant_key),
+                        variant.variant_key,
+                        legacy_key=True,
+                        dimensions=meta.dims,
+                        fields=declarations.variant_fields.get(
+                            variant.variant_key, {}),
+                        detail_media_refs=detail_refs))
+                except CoreArgumentError:
+                    _add(issues, "product_structure_invalid")
+                    return None
+            try:
+                style_instances.append(Style(
+                    derive_style_id(product_key, style.style_key),
+                    style.style_key,
+                    name=style_name,
+                    fields=declarations.style_fields.get(style.style_key, {}),
+                    variants=variants))
+            except CoreArgumentError:
+                _add(issues, "product_structure_invalid")
+                return None
     try:
         return Product(
             product_id=derive_product_id(product_key),
@@ -2165,6 +2333,11 @@ def _build_product(*, product_key: str, product_name: FormalText,
             issues.append(ConversionIssue(issue.code,
                                           ConversionIssuePhase.VALIDATION,
                                           field=issue.field))
+        return None
+    except CoreArgumentError:
+        # 结构构造的预期旧数据错误（如超长 key，已在 gate 前置拦截；此处仅防御）
+        # → 确定性 blocked，不抛到转换入口。
+        _add(issues, "product_structure_invalid")
         return None
 
 

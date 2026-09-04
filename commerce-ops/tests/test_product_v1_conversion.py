@@ -1792,9 +1792,77 @@ class TestReportInvariantsAndOutputDtoImmutability:
             MediaConversionPlan(assets=["not-an-asset"], variant_bindings=[])  # type: ignore[list-item]
         # 传入 list 不被保留（防御复制）
         assets = [LegacyAssetMedia("a", "media/raw/a.png", _sha256(b"a"))]
-        plan = MediaConversionPlan(assets=assets, variant_bindings=[])
+        plan = MediaConversionPlan(
+            assets=assets,
+            variant_bindings=[VariantMediaBinding("azul-m", ["a"], [])])
         assets.append(LegacyAssetMedia("b", "media/raw/b.png", _sha256(b"b")))
         assert [asset.asset_key for asset in plan.assets] == ["a"]
+
+    def test_media_plan_rejects_internal_inconsistency(self) -> None:
+        asset_a = LegacyAssetMedia("a", "media/raw/a.png", _sha256(b"a"))
+        asset_b = LegacyAssetMedia("b", "media/raw/b.png", _sha256(b"b"))
+        # 绑定引用了计划外的 asset_key → 拒绝
+        with pytest.raises(InvalidArgumentError):
+            MediaConversionPlan(
+                assets=[asset_a],
+                variant_bindings=[VariantMediaBinding("azul-m", ["a"], ["zzz"])])
+        # 计划内的 asset 未被任何 binding 引用（复用合法但必须 ≥1 次）→ 拒绝
+        with pytest.raises(InvalidArgumentError):
+            MediaConversionPlan(
+                assets=[asset_a, asset_b],
+                variant_bindings=[VariantMediaBinding("azul-m", ["a"], [])])
+        # 同一角色列表重复 asset_key → 拒绝（跨 Variant/角色复用仍合法）
+        with pytest.raises(InvalidArgumentError):
+            VariantMediaBinding("azul-m", ["a", "a"], [])
+        with pytest.raises(InvalidArgumentError):
+            VariantMediaBinding("azul-m", [], ["b", "b"])
+        # 跨角色（hero + detail）与跨 Variant（两个 binding）同 key 合法
+        plan = MediaConversionPlan(
+            assets=[asset_a, asset_b],
+            variant_bindings=[
+                VariantMediaBinding("azul-m", ["a"], ["b"]),
+                VariantMediaBinding("azul-l", ["a"], ["b"]),
+            ],
+        )
+        assert len(plan.assets) == 2
+
+    def test_ready_report_rejects_cross_inconsistency(self) -> None:
+        good = convert_product(_request(_model_doc()))
+        assert good.product is not None and good.media_plan is not None
+        assert good.sku_request is not None
+        base = {"issues": (), "status": ConversionStatus.READY}
+        # report.product_key 与 product/sku 不一致 → 拒绝
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(
+                product_key="other-key", product=good.product,
+                media_plan=good.media_plan, sku_request=good.sku_request, **base)
+        # media bindings 覆盖不完整（缺 azul-l；a1/a2/a3 仍被 azul-m 引用）→ 拒绝
+        partial_plan = MediaConversionPlan(
+            assets=good.media_plan.assets,
+            variant_bindings=[
+                binding for binding in good.media_plan.variant_bindings
+                if binding.variant_key == "azul-m"
+            ])
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(
+                product_key=good.product_key, product=good.product,
+                media_plan=partial_plan, sku_request=good.sku_request, **base)
+        # detail 绑定 sha 顺序与 product.detail_media_refs 不一致 → 拒绝
+        mismatch_bindings = []
+        for binding in good.media_plan.variant_bindings:
+            if binding.variant_key == "azul-m":
+                mismatch_bindings.append(VariantMediaBinding(
+                    "azul-m", list(binding.hero_asset_keys),
+                    list(reversed(binding.detail_asset_keys))))
+            else:
+                mismatch_bindings.append(binding)
+        reordered_plan = MediaConversionPlan(
+            assets=good.media_plan.assets,
+            variant_bindings=mismatch_bindings)
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(
+                product_key=good.product_key, product=good.product,
+                media_plan=reordered_plan, sku_request=good.sku_request, **base)
 
     def test_legacy_asset_media_scalars_validated(self) -> None:
         with pytest.raises(InvalidArgumentError):
@@ -2199,3 +2267,106 @@ class TestVariantKeyWhitespacePrecision:
         # 内部空格在输出 DTO 中原样允许。
         binding = VariantMediaBinding(variant_key="Verde [ 300 ]", hero_asset_keys=[], detail_asset_keys=[])
         assert binding.variant_key == "Verde [ 300 ]"
+
+
+class TestFinalReviewGates:
+    """Codex 终审：1) READY 交叉一致性；3) 超长 product_key（201-255）与带首尾
+    空白 basename 在转换 gate 稳定 blocked，绝不抛未处理 core 异常、不回显。"""
+
+    def test_overlong_product_key_blocked_without_crash(self) -> None:
+        long_key = "k" * 201  # S2-04A safe（≤255）但超出 core.v2 上限 200
+        doc = _model_doc(product_key=long_key)
+        report = convert_product(_request(doc, snapshot_product_key=long_key))
+        assert report.status is ConversionStatus.BLOCKED
+        assert "product_key_invalid" in _codes(report)
+        assert report.product is None and report.sku_request is None
+        public = json.dumps([issue.to_jsonable() for issue in report.issues])
+        assert long_key not in public
+
+    @staticmethod
+    def _basename_blocked_doc(filename: str) -> tuple[dict[str, object],
+                                                       dict[str, bytes]]:
+        doc = _model_doc()
+        doc["media_assets"][2]["source_path"] = (  # type: ignore[index]
+            f"media/raw/{filename}")
+        files = dict(_default_media_files())
+        del files["media/raw/a3.png"]
+        files[f"media/raw/{filename}"] = b"png-a3"
+        return doc, files
+
+    def test_leading_whitespace_basename_blocked_without_crash(self) -> None:
+        filename = " a3.png"
+        doc, files = self._basename_blocked_doc(filename)
+        request = _request(doc, media_files=files,
+                           metadata=_media_metadata_for_files(files))
+        report = convert_product(request)
+        assert report.status is ConversionStatus.BLOCKED
+        assert "media_filename_invalid" in _codes(report)
+        assert report.product is None
+        public = json.dumps([issue.to_jsonable() for issue in report.issues])
+        assert filename not in public
+
+    def test_trailing_whitespace_basename_blocked_without_crash(self) -> None:
+        filename = "a3.png "
+        doc, files = self._basename_blocked_doc(filename)
+        request = _request(doc, media_files=files,
+                           metadata=_media_metadata_for_files(files))
+        report = convert_product(request)
+        assert report.status is ConversionStatus.BLOCKED
+        assert "media_filename_invalid" in _codes(report)
+
+
+class TestCanonicalDimensionCodeConflicts:
+    """Codex 终审 2：dimension_code_conflict 基于 canonical fact（VariantDims 归一
+    后的 dims.color/dims.size）；原文不同但归一相同同 code 允许。"""
+
+    @staticmethod
+    def _style2_label_doc(label: str) -> tuple[dict[str, object], dict[str, bytes]]:
+        doc, files = _two_style_doc()
+        # model 与 structure 双结构必须一致地改用新 color label。
+        doc["catalog_model"]["styles"][1]["colors"][0]["color_label"] = label
+        doc["catalog_model"]["styles"][1]["colors"][0]["sizes"][0][
+            "axes"] = {"color": label, "size": "M"}
+        doc["catalog_structure"]["styles"][1]["variants"][0][  # type: ignore[attr-defined]
+            "variant_dimensions"] = {"color": label, "size": "M"}
+        return doc, files
+
+    def test_same_canonical_fact_different_raw_text_same_code_allowed(self) -> None:
+        # “Azul”（fact azul）与 “AZUL”（fact Azul）归一后同为 canonical “azul”，
+        # 同 code AZU → 允许（不同 style，身份不冲突）。
+        doc, files = self._style2_label_doc("AZUL")
+        request = _request(
+            doc, media_files=files,
+            dims=_dim(
+                ("Azul", DimensionKey.COLOR, "azul", "AZU"),
+                ("AZUL", DimensionKey.COLOR, "Azul", "AZU"),
+                ("M", DimensionKey.SIZE, "m", "M"),
+            ),
+            style_codes=_style_codes(("style-1", "EST"), ("style-2", "EST2")),
+            metadata=_media_metadata_for_files(files),
+        )
+        report = convert_product(request)
+        assert report.status is ConversionStatus.READY, report.issues
+        assert "dimension_code_conflict" not in _codes(report)
+        product = report.product
+        assert product is not None
+        assert [v.dimensions.color for style_item in product.styles
+                for v in style_item.variants] == ["azul", "azul"]
+
+    def test_different_canonical_fact_same_code_blocked(self) -> None:
+        # “AZUL” 映射到 fact “rojo”（canonical rojo）与 style-1 的 canonical azul
+        # 共用 code AZU → dimension_code_conflict blocked（基于 canonical 比较）。
+        doc, files = self._style2_label_doc("AZUL")
+        request = _request(
+            doc, media_files=files,
+            dims=_dim(
+                ("Azul", DimensionKey.COLOR, "azul", "AZU"),
+                ("AZUL", DimensionKey.COLOR, "rojo", "AZU"),
+                ("M", DimensionKey.SIZE, "m", "M"),
+            ),
+            style_codes=_style_codes(("style-1", "EST"), ("style-2", "EST2")),
+            metadata=_media_metadata_for_files(files),
+        )
+        report = convert_product(request)
+        assert report.status is ConversionStatus.BLOCKED
+        assert "dimension_code_conflict" in _codes(report)
