@@ -1,0 +1,43 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-03c-public-surface-baseline",
+  "project_dir": "commerce-ops",
+  "objective": "修正 commerce-ops 公开面冻结测试中过时的运行时依赖断言，使其准确冻结已验收的 S2-03B 直接 Python 包依赖 product-core；不得修改生产代码或依赖声明。",
+  "mode": "write",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_public_surface.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "commerce-ops/src",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests/test_public_surface.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist 中一个测试文件，不修改生产代码、pyproject、lockfile或运行态",
+    "冻结依赖断言精确等于仅含 product-core 的列表，并同步最小必要注释说明这是 S2-03B 已验收的直接包依赖，不放宽为包含关系",
+    "定向测试通过，git diff --check 通过，交付包含退出码、越界检查和敏感路径未读取/未修改声明"
+  ]
+}

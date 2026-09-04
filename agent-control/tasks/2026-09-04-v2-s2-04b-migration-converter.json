@@ -1,0 +1,64 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-04b-migration-converter",
+  "project_dir": "commerce-ops",
+  "objective": "实现 S2-04B 旧 product_v1 快照到 V2 Product 与后续 Apply 输入的纯确定性转换计划：消费 S2-04A SourceProductSnapshot、调用方显式提供的精确 ProductTypeDefinition/旧字段映射/SKU 特征代码映射，严格解析旧 catalog_model 或 catalog_structure，保留 legacy product_key/variant_key、层级、字段、媒体角色与顺序；任何未知、歧义、冲突或不可验证事实必须形成稳定 blocked issue，不猜测、不静默丢失。本任务不做 IO、不分配 SKU、不写 Revision/SQLite/Files、不提供 CLI。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/__init__.py",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/conversion.py",
+    "commerce-ops/tests/test_product_v1_conversion.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "commerce-ops/src/commerce_ops/cli",
+    "commerce-ops/src/commerce_ops/adapters",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/src/commerce_ops/application/product",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/contracts.py",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/source_inventory.py"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests/test_product_v1_conversion.py",
+      "commerce-ops/tests/test_product_v1_migration_contracts.py",
+      "commerce-ops/tests/test_product_v1_source_inventory.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "先写失败测试再实现；只修改 allowlist；测试只构造内存 SourceProductSnapshot 与合成媒体清单，绝不读取正式 workspace/state、媒体、凭证或日志",
+    "公开输入和输出均为 frozen+slots 不可变 DTO；转换函数只依赖显式参数和纯领域对象，不读取文件、环境、时间、随机数、SQLite、网络或旧 runtime；同一语义输入的 canonical 结果和 issue 顺序完全一致",
+    "调用方必须显式提供旧 product_type 到精确 V2 ProductTypeDefinition 的映射；Product 的 product_type_key/adapter_version/category_code 来自该定义且精确匹配，不选择 latest/current、不隐式升级、不按字符串猜品类",
+    "product_id/style_id/variant_id 使用带固定域前缀的完整 SHA-256 确定性派生且不依赖遍历顺序；旧 product_key 与每个旧 variant_key 原样保留并 legacy_key=true；不得 trim、slugify、翻译或重命名旧逻辑键",
+    "旧商品必须有合法 es-CL 正式名称；状态只允许显式枚举映射；未知状态、缺名称、中文进入正式值、坏 schema/类型均 blocked，不使用 product_key/目录名或任意默认文本兜底",
+    "结构优先级不得静默决定：只有 catalog_model 时严格转换，只有 catalog_structure 时严格转换；两者同时存在时必须规范化比较身份、维度、媒体绑定与顺序，任何差异 blocked；两者都缺失时只允许明确的无显式变体商品转换为隐藏 DEFAULT Style + DEFAULT Variant",
+    "DEFAULT Style 的 V2 style_key 使用严格合法的 DEFAULT，名称必须由旧正式商品名称显式构造；显式 Style 的 key 必须已满足 V2 稳定 key 规则，否则 blocked，不静默改名；每个活动 Style 至少一个活动 Variant，空/重复 Style 或 Variant 身份 blocked",
+    "V2 首版只接受 color/size 维度；旧结构其他维度、歧义颜色/尺码或身份冲突 blocked；无维度 Variant 不伪造 color/size，只有明确 one_size 事实才保存 size=one_size",
+    "字段迁移只允许调用方显式提供的旧字段到 V2 field_key/scope/精确类型转换规则，并由给定 ProductTypeDefinition 约束；未知旧属性、目标字段不存在、作用域不匹配、值类型/枚举/单位不精确、重复映射冲突均 blocked，不静默丢弃或塞入 supplementary_facts；Schema 外事实只有显式 supplementary 映射且正式名称/值为 es-CL 时才可迁移",
+    "所有旧 media_assets 必须与 SourceMediaEntry 通过安全相对路径和 sha256 唯一对应；缺失、额外未绑定、重复 asset_key、路径歧义、hash 不一致、结构引用未知 asset 均 blocked；转换计划完整保留每个 Variant 的有序 hero/detail 绑定及旧 asset_key 到内容 sha256 的映射，V2 Product.detail_media_refs 只放详情图，不把 hero 偷换成 detail",
+    "转换器不生成或写入最终 internal_sku；每个可售 Variant 生成后续批量 SkuAllocationRequest 所需的确定性 basis 计划，Style/Color/Size 的事实与代码必须由显式映射提供且成对一致；缺少未知代码 blocked；所有 Variant 在一次 Product Apply 中共享同一待分配批次",
+    "构造出的 Product 必须通过 core.v2 结构不变量，并调用 ProductValidator 对给定定义执行确定性验证；转换计划允许因迁移期尚未复制媒体而使用明确的媒体证据计划完成校验，不允许绕过字段/维度/媒体要求；validator issue 转为稳定且不泄露输入正文的 blocked issue",
+    "预期源数据错误返回 blocked 结果而不是泄露异常；公开 issue 只含受控 code/phase/结构字段位置，不含旧值、JSON 正文、路径、文件名、异常 repr 或媒体内容；blocked 必有至少一个 issue 且不得携带可 Apply Product，ready 必须无 issue且携带完整计划",
+    "覆盖代表性正反例：catalog_model、catalog_structure、双结构一致/冲突、DEFAULT、color+size、多 Style、归档项、字段各支持类型、未知属性、媒体缺失/额外/歧义/hash 冲突、缺特征代码、坏正式文本、重复身份、输入顺序变化与重复调用确定性；不做 fuzz 或万级随机测试",
+    "交付必须包含修改文件、定向测试及退出码、git diff --check、allowlist/forbidden 越界检查、已知风险与未完成项、未读取/未修改敏感路径声明；不得宣称 Codex 最终验收"
+  ]
+}
