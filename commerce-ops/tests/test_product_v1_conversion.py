@@ -44,16 +44,19 @@ from commerce_ops.application.migration.product_v1 import (
     ConversionIssuePhase,
     ConversionRequest,
     ConversionStatus,
+    LegacyAssetMedia,
     LegacyDimensionMapping,
     LegacyFieldRule,
     LegacyProductTypeMapping,
     LegacyStatusMapping,
     LegacyStyleCodeMapping,
     LegacySupplementaryRule,
+    MediaConversionPlan,
     MediaMetadataFact,
     ProductConversionReport,
     SourceMediaEntry,
     SourceProductSnapshot,
+    VariantMediaBinding,
     convert_product,
 )
 import commerce_ops.application.migration.product_v1.conversion as conversion_module
@@ -252,6 +255,79 @@ def _default_media_files() -> dict[str, bytes]:
     }
 
 
+def _two_style_doc() -> tuple[dict[str, object], dict[str, bytes]]:
+    """两个命名 Style 的合成商品（双结构一致；资产 a1/a2/a4/a5）。"""
+    styles: list[dict[str, object]] = [
+        {
+            "style_key": "style-1", "style_label": "Estilo A",
+            "colors": [{
+                "color_key": "azul", "color_label": "Azul",
+                "hero_asset_keys": [], "detail_asset_keys": [],
+                "sizes": [_size("m", "M", "azul-m", "Azul", ["a1"], ["a2"])],
+            }],
+        },
+        {
+            "style_key": "style-2", "style_label": "Estilo B",
+            "colors": [{
+                "color_key": "rojo", "color_label": "Rojo",
+                "hero_asset_keys": [], "detail_asset_keys": [],
+                "sizes": [_size("m", "M", "rojo-m", "Rojo", ["a4"], ["a5"])],
+            }],
+        },
+    ]
+    files = {
+        "media/raw/a1.png": b"p-a1", "media/raw/a2.png": b"p-a2",
+        "media/raw/a4.png": b"p-a4", "media/raw/a5.png": b"p-a5",
+    }
+    assets = [
+        _variant_asset("a1", "raw/a1.png", "hero", "azul-m"),
+        _variant_asset("a2", "raw/a2.png", "detail", "azul-m"),
+        _variant_asset("a4", "raw/a4.png", "hero", "rojo-m"),
+        _variant_asset("a5", "raw/a5.png", "detail", "rojo-m"),
+    ]
+    doc = _model_doc()
+    doc["catalog_model"] = {
+        "schema_version": "2", "category_key": "chal", "product_key": _DOC_KEY,
+        "listing_assets": {"hero_asset_keys": [], "detail_asset_keys": []},
+        "styles": styles,
+    }
+    doc["catalog_structure"] = {
+        "schema_version": "1", "category_key": "chal", "product_key": _DOC_KEY,
+        "styles": [
+            {"style_key": "style-1", "style_label": "Estilo A",
+             "variants": [
+                 {"variant_key": "azul-m", "variant_dimensions": {"color": "Azul", "size": "M"},
+                  "hero_asset_keys": ["a1"], "detail_asset_keys": ["a2"]},
+             ]},
+            {"style_key": "style-2", "style_label": "Estilo B",
+             "variants": [
+                 {"variant_key": "rojo-m", "variant_dimensions": {"color": "Rojo", "size": "M"},
+                  "hero_asset_keys": ["a4"], "detail_asset_keys": ["a5"]},
+             ]},
+        ],
+        "listing_level_asset_keys": [],
+    }
+    doc["media_assets"] = assets
+    return doc, files
+
+
+def _two_style_request(*, style_codes: tuple[LegacyStyleCodeMapping, ...] | None = None,
+                       multiple_styles: bool = True) -> ConversionRequest:
+    doc, files = _two_style_doc()
+    return _request(
+        doc, media_files=files,
+        definition=_definition(multiple_styles=multiple_styles),
+        dims=_dim(
+            ("Azul", DimensionKey.COLOR, "azul", "AZU"),
+            ("Rojo", DimensionKey.COLOR, "rojo", "ROJ"),
+            ("M", DimensionKey.SIZE, "m", "M"),
+        ),
+        style_codes=(_style_codes(("style-1", "EST"), ("style-2", "EST2"))
+                     if style_codes is None else style_codes),
+        metadata=_media_metadata_for_files(files),
+    )
+
+
 def _snapshot(
     doc: dict[str, object],
     media_files: dict[str, bytes] | None = None,
@@ -425,7 +501,6 @@ def _request(
     style_codes: tuple[LegacyStyleCodeMapping, ...] | None = None,
     rules: tuple[LegacyFieldRule, ...] | None = None,
     supplementary: tuple[LegacySupplementaryRule, ...] = (),
-    ignored: tuple[str, ...] = (),
     metadata: tuple[MediaMetadataFact, ...] | None = None,
     name_localized_key: str = "title",
     snapshot_product_key: str | None = None,
@@ -455,7 +530,6 @@ def _request(
         name_localized_key=name_localized_key,
         field_rules=resolved_rules,
         supplementary_rules=supplementary,
-        ignored_attribute_keys=ignored,
         dimension_mappings=(
             _dim(
                 ("Azul", DimensionKey.COLOR, "azul", "AZU"),
@@ -633,7 +707,7 @@ class TestReadyConversions:
             "variants": [],
             "media_assets": [],
         }
-        report = convert_product(_request(doc))
+        report = convert_product(_request(doc, media_files={}))
         assert report.status is ConversionStatus.READY, report.issues
         product = report.product
         assert product is not None
@@ -647,10 +721,33 @@ class TestReadyConversions:
         assert variant.dimensions.is_empty
         sku = report.sku_request
         assert sku is not None
+        # 兼容键翻译：Product style_key 恒为 DEFAULT（原样保留、不被改写），
+        # SKU basis 使用 S2-02A 默认 Style 事实键 "default"（无 style_code）。
+        assert product.styles[0].style_key == "DEFAULT"
+        assert product.styles[0].style_key != sku.variants[0].basis.style_key
         basis = sku.variants[0].basis
         assert basis.style_key == DEFAULT_STYLE_KEY and basis.style_code is None
         assert basis.color is None and basis.size is None
         assert sku.variants[0].variant_key == "DEFAULT"
+
+    def test_legacy_variant_key_with_internal_space_is_preserved(self) -> None:
+        # legacy variant_key 原样规则：内部空格保留进 Product 与 sku_request。
+        doc = _model_doc()
+        model_sizes = doc["catalog_model"]["styles"][0]["colors"][0]["sizes"]
+        model_sizes[0]["variant_key"] = "azul m"
+        structure_variants = doc["catalog_structure"]["styles"][0]["variants"]
+        structure_variants[0]["variant_key"] = "azul m"
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.READY, report.issues
+        product = report.product
+        assert product is not None
+        keys = [v.variant_key for v in product.styles[0].variants]
+        assert keys == ["azul m", "azul-l"]
+        assert all(v.legacy_key is True for v in product.styles[0].variants)
+        sku = report.sku_request
+        assert sku is not None
+        assert [v.variant_key for v in sku.variants] == ["azul m", "azul-l"]
+        assert [v.basis.color_code for v in sku.variants] == ["AZU", "AZU"]
 
     def test_legacy_archived_product_with_structure_converts(self) -> None:
         doc = _model_doc(status="archived")
@@ -661,73 +758,7 @@ class TestReadyConversions:
         assert report.product.styles[0].variants[0].sku is None  # 不生成 internal_sku
 
     def test_multi_style_product_keeps_order_and_names(self) -> None:
-        styles: list[dict[str, object]] = [
-            {
-                "style_key": "style-1",
-                "style_label": "Estilo A",
-                "colors": [{
-                    "color_key": "azul", "color_label": "Azul",
-                    "hero_asset_keys": [], "detail_asset_keys": [],
-                    "sizes": [_size("m", "M", "azul-m", "Azul", ["a1"], ["a2"])],
-                }],
-            },
-            {
-                "style_key": "style-2",
-                "style_label": "Estilo B",
-                "colors": [{
-                    "color_key": "rojo", "color_label": "Rojo",
-                    "hero_asset_keys": [], "detail_asset_keys": [],
-                    "sizes": [_size("m", "M", "rojo-m", "Rojo", ["a4"], ["a5"])],
-                }],
-            },
-        ]
-        files = {
-            "media/raw/a1.png": b"p-a1", "media/raw/a2.png": b"p-a2",
-            "media/raw/a4.png": b"p-a4", "media/raw/a5.png": b"p-a5",
-        }
-        assets = [
-            _variant_asset("a1", "raw/a1.png", "hero", "azul-m"),
-            _variant_asset("a2", "raw/a2.png", "detail", "azul-m"),
-            _variant_asset("a4", "raw/a4.png", "hero", "rojo-m"),
-            _variant_asset("a5", "raw/a5.png", "detail", "rojo-m"),
-        ]
-        doc = _model_doc()
-        del doc["catalog_model"]
-        doc["catalog_model"] = {
-            "schema_version": "2", "category_key": "chal", "product_key": _DOC_KEY,
-            "listing_assets": {"hero_asset_keys": [], "detail_asset_keys": []},
-            "styles": styles,
-        }
-        doc["media_assets"] = assets
-        # 双结构必须一致：显式构造与 model 等价的 compiled catalog_structure。
-        del doc["catalog_structure"]
-        doc["catalog_structure"] = {
-            "schema_version": "1",
-            "category_key": "chal",
-            "product_key": _DOC_KEY,
-            "styles": [
-                {"style_key": "style-1", "style_label": "Estilo A",
-                 "variants": [
-                     {"variant_key": "azul-m", "variant_dimensions": {"color": "Azul", "size": "M"},
-                      "hero_asset_keys": ["a1"], "detail_asset_keys": ["a2"]},
-                 ]},
-                {"style_key": "style-2", "style_label": "Estilo B",
-                 "variants": [
-                     {"variant_key": "rojo-m", "variant_dimensions": {"color": "Rojo", "size": "M"},
-                      "hero_asset_keys": ["a4"], "detail_asset_keys": ["a5"]},
-                 ]},
-            ],
-            "listing_level_asset_keys": [],
-        }
-        request = _request(
-            doc, media_files=files, dims=_dim(
-                ("Azul", DimensionKey.COLOR, "azul", "AZU"),
-                ("Rojo", DimensionKey.COLOR, "rojo", "ROJ"),
-                ("M", DimensionKey.SIZE, "m", "M"),
-            ),
-            style_codes=_style_codes(("style-1", "EST"), ("style-2", "EST2")),
-            metadata=_media_metadata_for_files(files),
-        )
+        request = _two_style_request()
         report = convert_product(request)
         assert report.status is ConversionStatus.READY, report.issues
         product = report.product
@@ -794,13 +825,11 @@ class TestFieldConversion:
             "rango_cm": {"value": {"minimum": "150", "maximum": "200"}},
             "duracion": {"value": "30"},
             "ean": {"value": "7801234567890"},
-            "nota_extra": {"value": "Regalo ideal"},
         })
         return doc
 
     def test_all_field_types_convert_exactly(self) -> None:
         doc = self._typed_doc()
-        ignored = ("nota_extra",)
         request = _request(
             doc,
             definition=_all_types_definition(),
@@ -817,7 +846,6 @@ class TestFieldConversion:
                 _rule("duracion", "duracion", unit_code="dias"),
                 _rule("ean", "ean", identifier_scheme="ean13"),
             ),
-            ignored=ignored,
         )
         report = convert_product(request)
         assert report.status is ConversionStatus.READY, report.issues
@@ -847,8 +875,11 @@ class TestFieldConversion:
         identifier = fields["ean"].value
         assert isinstance(identifier, IdentifierValue)
         assert identifier.value == "7801234567890" and identifier.scheme == "ean13"
-        # 显式忽略的旧属性不回显 issue 也不进字段
-        assert "nota_extra" not in fields
+        # 全部旧属性都经显式规则覆盖（无 ignored 逃生口）
+        assert set(dict(product.fields)) == {
+            "main_material", "color_name", "cantidad", "es_nuevo", "tela",
+            "colores", "peso_kg", "largo_cm", "rango_cm", "duracion", "ean"
+        }
 
     def test_style_scope_rule_with_owner_applies(self) -> None:
         # STYLE 作用域规则显式指定 owner（旧 style_key）；声明 V2 STYLE 字段。
@@ -1041,11 +1072,13 @@ class TestBlockedIdentityAndStatus:
         assert "style_key_invalid" in _codes(report)
 
     def test_bad_variant_key_blocked(self) -> None:
+        # legacy 原样规则只拒绝空/纯空白/控制/超长；控制字符 key → blocked。
         doc = _model_doc()
+        bad_key = "azul\u0001m"
         model_size = doc["catalog_model"]["styles"][0]["colors"][0]["sizes"][0]
-        model_size["variant_key"] = "azul m"
+        model_size["variant_key"] = bad_key
         doc["catalog_structure"]["styles"][0]["variants"][0][  # type: ignore[attr-defined]
-            "variant_key"] = "azul m"
+            "variant_key"] = bad_key
         report = convert_product(_request(doc))
         assert report.status is ConversionStatus.BLOCKED
         assert "variant_key_invalid" in _codes(report)
@@ -1212,7 +1245,25 @@ class TestBlockedAttributeRules:
         assert report.status is ConversionStatus.BLOCKED
         assert "unmapped_attribute" in _codes(report)
 
-    def test_ignored_attribute_is_allowed_and_not_echoed(self) -> None:
+    def test_unmapped_attribute_has_no_escape_hatch(self) -> None:
+        # 不存在 ignored/丢弃逃生口：ConversionRequest 不接受该参数。
+        request = _request(_model_doc())
+        with pytest.raises(TypeError):
+            ConversionRequest(  # type: ignore[call-arg]
+                snapshot=request.snapshot,
+                product_type_mappings=request.product_type_mappings,
+                status_mappings=request.status_mappings,
+                dimension_mappings=request.dimension_mappings,
+                style_code_mappings=request.style_code_mappings,
+                field_rules=request.field_rules,
+                supplementary_rules=request.supplementary_rules,
+                media_metadata=request.media_metadata,
+                ignored_attribute_keys=("extra_attr",),
+            )
+
+    def test_extra_attribute_must_be_mapped_not_dropped(self) -> None:
+        # 未被 field/supplementary 显式映射的旧属性一律 blocked（不能靠任何
+        # ignore/丢弃豁免达到 ready）。
         doc = _model_doc(attributes={
             "main_material": {"value": "lana"},
             "color_name": {"value": "Azul"},
@@ -1222,10 +1273,11 @@ class TestBlockedAttributeRules:
             doc,
             rules=(_rule("main_material", "main_material"),
                    _rule("color_name", "color_name")),
-            ignored=("extra_attr",),
         )
         report = convert_product(request)
-        assert report.status is ConversionStatus.READY, report.issues
+        assert report.status is ConversionStatus.BLOCKED
+        assert "unmapped_attribute" in _codes(report)
+        assert report.product is None
 
     def test_duplicate_legacy_key_rules_blocked(self) -> None:
         request = _request(
@@ -1635,3 +1687,298 @@ class TestDeterminismAndNoLeak:
         # blocked 报告不携带 product/media/sku
         assert report.product is None and report.media_plan is None
         assert report.sku_request is None
+
+
+# ── 验收修复回归（repair round） ────────────────────────────────────────
+
+
+class TestReportInvariantsAndOutputDtoImmutability:
+    """验收 2/3：READY 必须 product/media_plan/sku_request 全非 None 且 exact type；
+    BLOCKED 三者全 None；公开输出 DTO 构造即校验、深度不可变。"""
+
+    @staticmethod
+    def _good_report() -> ProductConversionReport:
+        return convert_product(_request(_model_doc()))
+
+    def test_partial_ready_rejected(self) -> None:
+        good = self._good_report()
+        kwargs = {"product_key": _DOC_KEY, "status": ConversionStatus.READY,
+                  "issues": ()}
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(**kwargs, product=good.product)
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(**kwargs, media_plan=good.media_plan)
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(**kwargs, sku_request=good.sku_request)
+
+    def test_ready_rejects_wrong_plan_types(self) -> None:
+        good = self._good_report()
+        kwargs = {"product_key": _DOC_KEY, "status": ConversionStatus.READY,
+                  "issues": ()}
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(**kwargs, product=object())  # type: ignore[arg-type]
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(**kwargs, media_plan=object())  # type: ignore[arg-type]
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(**kwargs, sku_request=object())  # type: ignore[arg-type]
+
+    def test_blocked_rejects_any_plan(self) -> None:
+        good = self._good_report()
+        issue = ConversionIssue(code="product_name_missing",
+                                phase=ConversionIssuePhase.PRODUCT, field="name")
+        kwargs = {"product_key": _DOC_KEY, "status": ConversionStatus.BLOCKED,
+                  "issues": (issue,)}
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(**kwargs, product=good.product)
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(**kwargs, media_plan=good.media_plan)
+        with pytest.raises(InvalidArgumentError):
+            ProductConversionReport(**kwargs, sku_request=good.sku_request)
+
+    def test_variant_binding_coerces_lists_and_is_deep_immutable(self) -> None:
+        hero = ["a1"]
+        detail = ["a2", "a3"]
+        binding = VariantMediaBinding(variant_key="azul m", hero_asset_keys=hero,
+                                      detail_asset_keys=detail)
+        hero.append("a4")
+        detail.append("a5")
+        assert binding.hero_asset_keys == ("a1",)
+        assert binding.detail_asset_keys == ("a2", "a3")
+        assert type(binding.hero_asset_keys) is tuple
+        with pytest.raises(FrozenInstanceError):
+            binding.variant_key = "other"  # type: ignore[misc]
+        with pytest.raises(InvalidArgumentError):
+            VariantMediaBinding("azul-m", "a1", ())  # str 不是 key 序列
+        with pytest.raises(InvalidArgumentError):
+            VariantMediaBinding("azul-m", ["a/1"], ())  # 路径分隔符
+        with pytest.raises(InvalidArgumentError):
+            VariantMediaBinding("", ["a1"], ())  # 空 key
+        with pytest.raises(InvalidArgumentError):
+            VariantMediaBinding("azul-m", ["a1"], ["a2", 3])  # 类型错
+
+    def test_media_plan_coerces_sorts_and_rejects_duplicates(self) -> None:
+        plan = MediaConversionPlan(
+            assets=[LegacyAssetMedia("b", "media/raw/b.png", _sha256(b"b")),
+                    LegacyAssetMedia("a", "media/raw/a.png", _sha256(b"a"))],
+            variant_bindings=[VariantMediaBinding("azul-m", ["a"], ["b"])],
+        )
+        assert [asset.asset_key for asset in plan.assets] == ["a", "b"]
+        duplicate_assets = [
+            LegacyAssetMedia("a", "media/raw/a.png", _sha256(b"a")),
+            LegacyAssetMedia("a", "media/raw/a2.png", _sha256(b"a2")),
+        ]
+        with pytest.raises(InvalidArgumentError):
+            MediaConversionPlan(assets=duplicate_assets, variant_bindings=[])
+        duplicate_bindings = [
+            VariantMediaBinding("azul-m", [], []),
+            VariantMediaBinding("azul-m", [], []),
+        ]
+        with pytest.raises(InvalidArgumentError):
+            MediaConversionPlan(assets=[], variant_bindings=duplicate_bindings)
+        with pytest.raises(InvalidArgumentError):
+            MediaConversionPlan(assets=["not-an-asset"], variant_bindings=[])  # type: ignore[list-item]
+        # 传入 list 不被保留（防御复制）
+        assets = [LegacyAssetMedia("a", "media/raw/a.png", _sha256(b"a"))]
+        plan = MediaConversionPlan(assets=assets, variant_bindings=[])
+        assets.append(LegacyAssetMedia("b", "media/raw/b.png", _sha256(b"b")))
+        assert [asset.asset_key for asset in plan.assets] == ["a"]
+
+    def test_legacy_asset_media_scalars_validated(self) -> None:
+        with pytest.raises(InvalidArgumentError):
+            LegacyAssetMedia("a/x", "media/raw/a.png", _sha256(b"a"))
+        with pytest.raises(InvalidArgumentError):
+            LegacyAssetMedia("a", "raw/a.png", _sha256(b"a"))  # 不在 media/ 内
+        with pytest.raises(InvalidArgumentError):
+            LegacyAssetMedia("a", "media/../x.png", _sha256(b"a"))
+        with pytest.raises(InvalidArgumentError):
+            LegacyAssetMedia("a", "media/raw/a.png", "not-a-sha")
+        with pytest.raises(InvalidArgumentError):
+            LegacyAssetMedia("", "media/raw/a.png", _sha256(b"a"))
+
+    def test_conversion_request_media_metadata_duplicate_sha_rejected(self) -> None:
+        base = _request(_model_doc())
+        facts = _media_metadata_for_files(_default_media_files())
+        duplicated = (facts[0], facts[1], facts[1])
+        reversed_dup = tuple(reversed(duplicated))
+        for metadata in (duplicated, reversed_dup):
+            with pytest.raises(InvalidArgumentError):
+                _request(_model_doc(), metadata=metadata)
+
+
+class TestSkuCodeConflictBlocked:
+    """验收 9：命名 Style 的 style_code 冲突、同维度 code 映射不同 fact → blocked。"""
+
+    def test_style_code_conflict_between_named_styles_blocked(self) -> None:
+        request = _two_style_request(
+            style_codes=_style_codes(("style-1", "EST"), ("style-2", "EST")))
+        report = convert_product(request)
+        assert report.status is ConversionStatus.BLOCKED
+        assert "style_code_conflict" in _codes(report)
+
+    def test_dimension_code_mapping_different_facts_blocked(self) -> None:
+        doc = _model_doc()
+        # 第二个尺寸改挂不同颜色 label，映射与 azul 同 code AZU 但 fact 不同。
+        model_size = doc["catalog_model"]["styles"][0]["colors"][0]["sizes"][1]
+        model_size["axes"] = {"color": "Azul Claro", "size": "L"}
+        doc["catalog_structure"]["styles"][0]["variants"][1][  # type: ignore[attr-defined]
+            "variant_dimensions"] = {"color": "Azul Claro", "size": "L"}
+        request = _request(doc, dims=_dim(
+            ("Azul", DimensionKey.COLOR, "azul", "AZU"),
+            ("Azul Claro", DimensionKey.COLOR, "azul claro", "AZU"),
+            ("M", DimensionKey.SIZE, "m", "M"),
+            ("L", DimensionKey.SIZE, "l", "L"),
+        ))
+        report = convert_product(request)
+        assert report.status is ConversionStatus.BLOCKED
+        assert "dimension_code_conflict" in _codes(report)
+
+    def test_unused_synonym_mapping_with_same_code_fact_is_not_conflict(self) -> None:
+        # 冲突检查只看本商品实际使用的维度映射：未使用 label 的映射（同 fact 同
+        # code 的同义条目）不触发 dimension_code_conflict。
+        doc = _model_doc()
+        request = _request(doc, dims=_dim(
+            ("Azul", DimensionKey.COLOR, "azul", "AZU"),
+            ("Azul Oscuro", DimensionKey.COLOR, "azul", "AZU"),  # 未在 doc 使用
+            ("M", DimensionKey.SIZE, "m", "M"),
+            ("L", DimensionKey.SIZE, "l", "L"),
+        ))
+        report = convert_product(request)
+        assert report.status is ConversionStatus.READY, report.issues
+        assert "dimension_code_conflict" not in _codes(report)
+
+
+class TestSnapshotMediaFileCoverage:
+    """验收 5：snapshot 每个媒体相对路径必须被且仅被 media_assets 映射。"""
+
+    def test_extra_snapshot_file_without_asset_blocked(self) -> None:
+        files = dict(_default_media_files())
+        files["media/raw/extra.png"] = b"png-extra"
+        request = _request(_model_doc(), media_files=files,
+                           metadata=_media_metadata_for_files(files))
+        report = convert_product(request)
+        assert report.status is ConversionStatus.BLOCKED
+        assert "media_snapshot_file_unbound" in _codes(report)
+
+    def test_same_path_mapped_by_two_assets_blocked(self) -> None:
+        doc = _model_doc()
+        assets = doc["media_assets"]  # type: ignore[attr-defined]
+        # 第二个不同 key 指向同一文件路径 → 同路径被多条目映射 → blocked。
+        twin = dict(assets[2])
+        twin["asset_key"] = "a3b"
+        assets.append(twin)
+        files = dict(_default_media_files())
+        request = _request(doc, media_files=files,
+                           metadata=_media_metadata_for_files(files))
+        report = convert_product(request)
+        assert report.status is ConversionStatus.BLOCKED
+        assert "media_snapshot_file_duplicate" in _codes(report)
+
+    def test_same_sha_different_relative_files_both_bound_ready(self) -> None:
+        # b1.png 与 a2.png 内容相同（同 sha），但路径不同；各自被独立资产绑定。
+        doc = _model_doc()
+        model_sizes = doc["catalog_model"]["styles"][0]["colors"][0]["sizes"]
+        model_sizes[0]["detail_asset_keys"] = ["a2"]
+        model_sizes[1]["detail_asset_keys"] = ["b1"]
+        model_sizes[1]["hero_asset_keys"] = ["a1"]
+        structure_variants = doc["catalog_structure"]["styles"][0]["variants"]
+        structure_variants[0]["detail_asset_keys"] = ["a2"]
+        structure_variants[1]["detail_asset_keys"] = ["b1"]
+        structure_variants[1]["hero_asset_keys"] = ["a1"]
+        assets = doc["media_assets"]  # type: ignore[attr-defined]
+        assets[2]["asset_key"] = "b1"
+        assets[2]["source_path"] = f"/data/products/{_DOC_KEY}/media/raw/b1.png"
+        files = {
+            "media/raw/a1.png": b"png-a1",
+            "media/raw/a2.png": b"png-X",
+            "media/raw/b1.png": b"png-X",
+        }
+        # 内容寻址元数据按 sha 唯一：两个真实文件同 sha 共享同一条元数据事实。
+        unique_shas = sorted({_sha256(data) for data in files.values()})
+        metadata = tuple(
+            MediaMetadataFact(sha256=sha, image_format="png",
+                              width=1200, height=1600)
+            for sha in unique_shas
+        )
+        request = _request(doc, media_files=files, metadata=metadata)
+        report = convert_product(request)
+        assert report.status is ConversionStatus.READY, report.issues
+        media = report.media_plan
+        assert media is not None
+        by_path = {asset.relative_path: asset for asset in media.assets}
+        assert by_path["media/raw/a2.png"].sha256 == _sha256(b"png-X")
+        assert by_path["media/raw/b1.png"].sha256 == _sha256(b"png-X")
+        assert len(media.assets) == 3
+
+
+class TestHeroDetailSameContentReuse:
+    """验收 6：同 Variant 同 sha 同时为 hero/detail 是合法复用；计划原样保留两
+    个角色，ProductMediaEvidence.images 按 (variant_id, sha) 去重。"""
+
+    def test_hero_also_detail_same_sha_is_ready_and_deduplicated(self) -> None:
+        doc = _model_doc()
+        # azul-m 的 hero 与详情第一张都用 a1（内容复用）。
+        model_size = doc["catalog_model"]["styles"][0]["colors"][0]["sizes"][0]
+        model_size["detail_asset_keys"] = ["a1", "a2", "a3"]
+        structure_variant = doc["catalog_structure"]["styles"][0]["variants"][0]
+        structure_variant["detail_asset_keys"] = ["a1", "a2", "a3"]
+        request = _request(doc)
+        report = convert_product(request)
+        assert report.status is ConversionStatus.READY, report.issues
+        product = report.product
+        assert product is not None
+        variant_m = product.styles[0].variants[0]
+        hero_sha = _sha256(b"png-a1")
+        assert [ref.sha256 for ref in variant_m.detail_media_refs] == [
+            hero_sha, _sha256(b"png-a2"), _sha256(b"png-a3")]
+        media = report.media_plan
+        assert media is not None
+        binding = {b.variant_key: b for b in media.variant_bindings}["azul-m"]
+        assert binding.hero_asset_keys == ("a1",)
+        assert binding.detail_asset_keys == ("a1", "a2", "a3")
+        # READY 即证明 Validator 未误报 duplicate evidence（(variant_id, sha) 去重后
+        # 每对只出现一次）。
+
+
+class TestDefaultStyleKeyTranslationExplicit:
+    """验收 7：V2 style_key DEFAULT 与 SKU basis style_key default 是显式键翻译，
+    两者不是同一标识；Product 的 style_key 不被改写。"""
+
+    def test_explicit_translation_constants_are_distinct(self) -> None:
+        from core.v2 import DEFAULT_KEY as core_default_style_key
+        assert core_default_style_key == "DEFAULT"
+        assert DEFAULT_STYLE_KEY == "default"
+        assert core_default_style_key != DEFAULT_STYLE_KEY
+        # 转换模块把 V2 隐藏默认 Style key DEFAULT 显式译为 SKU basis 键 default。
+        assert conversion_module.derive_product_id  # import 面存在（防 lint 误删）
+        assert conversion_module.CONVERSION_SCHEMA_VERSION == 1
+
+    def test_product_key_never_rewritten_by_translation(self) -> None:
+        doc = _model_doc(status="archived")
+        report = convert_product(_request(doc))
+        assert report.status is ConversionStatus.READY, report.issues
+        product = report.product
+        assert product is not None
+        sku = report.sku_request
+        assert sku is not None
+        # 命名 Style 走命名分支：Product style_key == basis style_key（同标识）。
+        assert product.styles[0].style_key == "style-1"
+        assert sku.variants[0].basis.style_key == "style-1"
+        # DEFAULT 仅出现在无显式结构的隐藏默认商品（Product 保留 DEFAULT）。
+        plain: dict[str, object] = {
+            "product_key": _DOC_KEY,
+            "version": 1,
+            "status": "archived",
+            "product_type": "chal",
+            "localized_texts": {"title": {"es-CL": "Chal", "zh-CN": "x"}},
+            "attributes": {},
+            "variants": [],
+            "media_assets": [],
+        }
+        report = convert_product(_request(plain, media_files={}))
+        assert report.status is ConversionStatus.READY, report.issues
+        product = report.product
+        assert product is not None
+        assert product.styles[0].style_key == "DEFAULT"
+        basis = report.sku_request.variants[0].basis
+        assert basis.style_key == DEFAULT_STYLE_KEY
+        assert product.styles[0].style_key != basis.style_key
