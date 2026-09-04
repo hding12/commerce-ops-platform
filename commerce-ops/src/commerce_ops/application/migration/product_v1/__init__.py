@@ -1,16 +1,21 @@
 """``commerce_ops.application.migration.product_v1``：旧 product_v1 商品非破坏迁移。
 
-S2-04A 冻结面 = 本子包的公共符号；只从本子包导入。合同与实现文件：
+本子包冻结面 = 子包公共符号；只从本子包导入。文件分工：
 
-- ``contracts.py``：不可变 DTO / 公开枚举 / 冻结 issue code 词表 / legacy key 安全
-  规则 / 严格 product.json 解析 / canonical JSON（纯 Python 标准库，零 IO）。
-- ``source_inventory.py``：只读源清单执行器 ``run_inventory``（只做 read-only 文件
-  系统盘点：从不写源、从不写目标、不跟随任何符号链接）。
+- ``contracts.py``（S2-04A）：不可变 DTO / 公开枚举 / 冻结 issue code 词表 /
+  legacy key 安全规则 / 严格 product.json 解析 / canonical JSON（纯标准库，零 IO）。
+- ``source_inventory.py``（S2-04A）：只读源清单执行器 ``run_inventory``（read-only
+  文件系统盘点：从不写源、从不写目标、不跟随任何符号链接）。
+- ``conversion.py``（S2-04B）：旧 product_v1 快照 → V2 Product / 媒体证据与绑定计划 /
+  后续批量 SkuAllocationRequest 的确定性 basis 计划的纯转换（消费 S2-04A 快照 +
+  调用方显式提供的全部旧数据解释；零 IO、不分配 internal_sku、不写 Revision）。
 
-边界：不导入旧 ``runtime.product_store`` / core.v2 / infrastructure / adapters；
-不读取环境变量；不调用网络 / shell / 渠道 API；不生成 SKU/Revision；不写
-SQLite / Files Repository。错误统一沿用 ``commerce_ops.application.contracts.errors``
-既有类型与固定 ``details.reason`` 约定，不新增全局 ErrorCode。新增导出须 Codex 审核。
+边界：S2-04A 层不导入旧 ``runtime.product_store`` / infrastructure / adapters；
+S2-04B 转换层只依赖 ``core.v2`` / ``core.product_types`` / S2-02A SKU 纯合同，
+不导入 infrastructure / adapters / 运行时；整个子包不读取环境变量、不调用网络 /
+shell / 渠道 API、不生成 SKU/Revision、不写 SQLite / Files Repository。错误统一沿用
+``commerce_ops.application.contracts.errors`` 既有类型与固定 ``details.reason`` 约定，
+不新增全局 ErrorCode。新增导出须 Codex 审核。
 """
 
 from __future__ import annotations
@@ -29,10 +34,32 @@ from .contracts import (
     is_safe_legacy_key,
     parse_product_json_document,
 )
+from .conversion import (
+    CONVERSION_CODE_SPEC,
+    ConversionIssue,
+    ConversionIssuePhase,
+    ConversionRequest,
+    ConversionStatus,
+    LegacyAssetMedia,
+    LegacyDimensionMapping,
+    LegacyFieldRule,
+    LegacyProductTypeMapping,
+    LegacyStatusMapping,
+    LegacyStyleCodeMapping,
+    LegacySupplementaryRule,
+    MediaConversionPlan,
+    MediaMetadataFact,
+    ProductConversionReport,
+    VariantMediaBinding,
+    convert_product,
+    derive_product_id,
+    derive_style_id,
+    derive_variant_id,
+)
 from .source_inventory import run_inventory
 
 __all__ = [
-    # 枚举 / 合同 DTO（冻结）
+    # 枚举 / 合同 DTO（S2-04A，冻结）
     "MigrationRunMode",
     "ProductMigrationStatus",
     "MigrationPhase",
@@ -43,8 +70,29 @@ __all__ = [
     "ProductMigrationReport",
     "MigrationReport",
     "MigrationRequest",
-    # 纯函数
+    # 纯函数（S2-04A）
     "is_safe_legacy_key",
     "parse_product_json_document",
     "run_inventory",
+    # S2-04B 转换计划（冻结：公开输入/输出均不可变）
+    "ConversionStatus",
+    "ConversionIssuePhase",
+    "CONVERSION_CODE_SPEC",
+    "ConversionIssue",
+    "ConversionRequest",
+    "LegacyProductTypeMapping",
+    "LegacyStatusMapping",
+    "LegacyDimensionMapping",
+    "LegacyStyleCodeMapping",
+    "LegacyFieldRule",
+    "LegacySupplementaryRule",
+    "MediaMetadataFact",
+    "LegacyAssetMedia",
+    "VariantMediaBinding",
+    "MediaConversionPlan",
+    "ProductConversionReport",
+    "convert_product",
+    "derive_product_id",
+    "derive_style_id",
+    "derive_variant_id",
 ]
