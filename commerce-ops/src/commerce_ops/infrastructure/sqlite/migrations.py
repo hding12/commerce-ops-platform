@@ -22,6 +22,10 @@
 （``create-mutation-intents``，S1-04C2B）在末尾连续追加 immutable
 ``mutation_intents``（含拒绝 UPDATE/DELETE 的 trigger），持久化恢复所需的
 MutationIntent 标量与 ExecutionContext（capabilities 为确定性 JSON 文本）。
+版本 4（``create-sku-registry``，S2-02B）在末尾连续追加 SKU 品类计数器
+``sku_counters``、不可变 Product 序号分配 ``sku_product_allocations`` 与不可变
+Variant SKU 注册表 ``sku_assignments``，为后续原子 Repository/UoW 提供数据库
+约束（计数器允许受控 UPDATE，分配/注册表只允许 INSERT）。
 
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
@@ -277,6 +281,139 @@ END
 """
 
 
+# ---------------------------------------------------------------- 版本 4 DDL（S2-02B）
+
+# SKU 品类计数器：按 product_type_key 记录已分配的最大 Product 序号。
+# 该表允许受控 UPDATE（后续原子 Repository/UoW 在同一 IMMEDIATE 事务内递增），
+# 但任何写入都不得出现负数或非整数。
+_SKU_COUNTERS_DDL = """
+CREATE TABLE sku_counters (
+    product_type_key     TEXT PRIMARY KEY NOT NULL
+                         CHECK (product_type_key <> ''
+                                AND product_type_key NOT GLOB
+                                    '*[' || char(1) || '-' || char(31)
+                                    || char(127) || ']*'),
+    last_product_number  INTEGER NOT NULL
+                         CHECK (typeof(last_product_number) = 'integer')
+                         CHECK (last_product_number >= 0),
+    updated_at           TEXT NOT NULL
+)
+"""
+
+# Product 序号分配（immutable）：product_key 全局唯一；同 product_type_key 内的
+# product_number 唯一（品类计数器与序号分配的分派语义由 S2-02A/Repository 校验，
+# 数据库层只拒绝重复分配与非法序号/编号）。legacy_key 标记该行源自旧 workspace
+# 编号（1）或新计数器分派（0），只允许 0/1。
+_SKU_PRODUCT_ALLOCATIONS_DDL = """
+CREATE TABLE sku_product_allocations (
+    product_id       TEXT PRIMARY KEY NOT NULL
+                     CHECK (product_id <> ''
+                            AND product_id NOT GLOB
+                                '*[' || char(1) || '-' || char(31)
+                                || char(127) || ']*'),
+    product_key      TEXT NOT NULL UNIQUE
+                     CHECK (product_key <> ''
+                            AND product_key NOT GLOB
+                                '*[' || char(1) || '-' || char(31)
+                                || char(127) || ']*'),
+    product_type_key TEXT NOT NULL
+                     CHECK (product_type_key <> ''
+                            AND product_type_key NOT GLOB
+                                '*[' || char(1) || '-' || char(31)
+                                || char(127) || ']*'),
+    -- category_code：2–5 位大写 A–Z（渠道侧品类代码的数据库层最小约束）。
+    category_code    TEXT NOT NULL
+                     CHECK (category_code NOT GLOB '*[^A-Z]*')
+                     CHECK (length(category_code) BETWEEN 2 AND 5),
+    product_number   INTEGER NOT NULL
+                     CHECK (typeof(product_number) = 'integer')
+                     CHECK (product_number >= 1),
+    legacy_key       INTEGER NOT NULL
+                     CHECK (typeof(legacy_key) = 'integer')
+                     CHECK (legacy_key IN (0, 1)),
+    created_at       TEXT NOT NULL,
+    UNIQUE (product_type_key, product_number)
+)
+"""
+
+# immutable：Product 序号分配一经写入不可改写、不可移除（后续 Repository/UoW
+# 的原子性依赖该约束；不提供清理或级联删除）。
+_SKU_PRODUCT_ALLOCATIONS_NO_UPDATE_DDL = """
+CREATE TRIGGER sku_product_allocations_no_update
+BEFORE UPDATE ON sku_product_allocations
+BEGIN
+    SELECT RAISE(ABORT, 'sku_product_allocations are immutable');
+END
+"""
+
+_SKU_PRODUCT_ALLOCATIONS_NO_DELETE_DDL = """
+CREATE TRIGGER sku_product_allocations_no_delete
+BEFORE DELETE ON sku_product_allocations
+BEGIN
+    SELECT RAISE(ABORT, 'sku_product_allocations are immutable');
+END
+"""
+
+# Variant SKU 注册表（immutable）：internal_sku 全局主键；product_id 外键引用已
+# 存在的 Product allocation；同 product 内 variant_id 与 variant_key 各自唯一。
+# identity token（product_id/variant_id/variant_key/internal_sku）数据库层拒绝
+# 空文本与控制字符；basis_json 必须为确定性 JSON object（先 json_valid 短路，
+# 避免对非法文本调用 json_type 时抛错，再要求顶层为 object）。完整 SKU 格式与
+# 字段语义由 S2-02A/Repository 校验，数据库层只做最小不可变约束。
+_SKU_ASSIGNMENTS_DDL = """
+CREATE TABLE sku_assignments (
+    internal_sku TEXT PRIMARY KEY NOT NULL
+                 CHECK (internal_sku <> ''
+                        AND internal_sku NOT GLOB
+                            '*[' || char(1) || '-' || char(31)
+                            || char(127) || ']*'),
+    product_id   TEXT NOT NULL
+                 REFERENCES sku_product_allocations (product_id)
+                 CHECK (product_id <> ''
+                        AND product_id NOT GLOB
+                            '*[' || char(1) || '-' || char(31)
+                            || char(127) || ']*'),
+    variant_id   TEXT NOT NULL
+                 CHECK (variant_id <> ''
+                        AND variant_id NOT GLOB
+                            '*[' || char(1) || '-' || char(31)
+                            || char(127) || ']*'),
+    variant_key  TEXT NOT NULL
+                 CHECK (variant_key <> ''
+                        AND variant_key NOT GLOB
+                            '*[' || char(1) || '-' || char(31)
+                            || char(127) || ']*'),
+    basis_json   TEXT NOT NULL
+                 CHECK (basis_json NOT GLOB
+                            '*[' || char(1) || '-' || char(31)
+                            || char(127) || ']*')
+                 CHECK (CASE WHEN json_valid(basis_json)
+                             THEN json_type(basis_json) = 'object'
+                             ELSE 0 END),
+    created_at   TEXT NOT NULL,
+    UNIQUE (product_id, variant_id),
+    UNIQUE (product_id, variant_key)
+)
+"""
+
+# immutable：SKU 一经分配不可改写、不可移除（不提供清理或级联删除）。
+_SKU_ASSIGNMENTS_NO_UPDATE_DDL = """
+CREATE TRIGGER sku_assignments_no_update
+BEFORE UPDATE ON sku_assignments
+BEGIN
+    SELECT RAISE(ABORT, 'sku_assignments are immutable');
+END
+"""
+
+_SKU_ASSIGNMENTS_NO_DELETE_DDL = """
+CREATE TRIGGER sku_assignments_no_delete
+BEFORE DELETE ON sku_assignments
+BEGIN
+    SELECT RAISE(ABORT, 'sku_assignments are immutable');
+END
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -334,6 +471,19 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _MUTATION_INTENTS_DDL,
             _MUTATION_INTENTS_NO_UPDATE_DDL,
             _MUTATION_INTENTS_NO_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=4,
+        name="create-sku-registry",
+        statements=(
+            _SKU_COUNTERS_DDL,
+            _SKU_PRODUCT_ALLOCATIONS_DDL,
+            _SKU_PRODUCT_ALLOCATIONS_NO_UPDATE_DDL,
+            _SKU_PRODUCT_ALLOCATIONS_NO_DELETE_DDL,
+            _SKU_ASSIGNMENTS_DDL,
+            _SKU_ASSIGNMENTS_NO_UPDATE_DDL,
+            _SKU_ASSIGNMENTS_NO_DELETE_DDL,
         ),
     ),
 )
