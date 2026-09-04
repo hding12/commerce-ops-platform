@@ -358,7 +358,8 @@ END
 # 存在的 Product allocation；同 product 内 variant_id 与 variant_key 各自唯一。
 # identity token（product_id/variant_id/variant_key/internal_sku）数据库层拒绝
 # 空文本与控制字符；basis_json 必须为确定性 JSON object（先 json_valid 短路，
-# 避免对非法文本调用 json_type 时抛错，再要求顶层为 object）。完整 SKU 格式与
+# 避免对非法文本调用 json_type 时抛错，再要求顶层为 object）。variant_legacy_key
+# 与 V2 Variant.legacy_key 布尔语义一致（只接受 0/1 整数）。完整 SKU 格式与
 # 字段语义由 S2-02A/Repository 校验，数据库层只做最小不可变约束。
 _SKU_ASSIGNMENTS_DDL = """
 CREATE TABLE sku_assignments (
@@ -383,6 +384,9 @@ CREATE TABLE sku_assignments (
                         AND variant_key NOT GLOB
                             '*[' || char(1) || '-' || char(31)
                             || char(127) || ']*'),
+    variant_legacy_key INTEGER NOT NULL
+                 CHECK (typeof(variant_legacy_key) = 'integer')
+                 CHECK (variant_legacy_key IN (0, 1)),
     basis_json   TEXT NOT NULL
                  CHECK (basis_json NOT GLOB
                             '*[' || char(1) || '-' || char(31)

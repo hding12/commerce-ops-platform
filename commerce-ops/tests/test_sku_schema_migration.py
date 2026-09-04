@@ -35,6 +35,7 @@ _ASSIGNMENT_COLUMNS = (
     "product_id",
     "variant_id",
     "variant_key",
+    "variant_legacy_key",
     "basis_json",
     "created_at",
 )
@@ -188,7 +189,7 @@ def test_sku_schema_column_shapes_pk_and_fk(db_path) -> None:
     # 主键：每张表恰好一个单列主键
     assert [column[3] for column in counters] == [1, 0, 0]
     assert [column[3] for column in allocations] == [1, 0, 0, 0, 0, 0, 0]
-    assert [column[3] for column in assignments] == [1, 0, 0, 0, 0, 0]
+    assert [column[3] for column in assignments] == [1, 0, 0, 0, 0, 0, 0]
     # 全部列 NOT NULL
     for table, columns in (
         ("sku_counters", counters),
@@ -265,6 +266,7 @@ def _valid_assignment_row(**overrides: object) -> dict[str, object]:
         "product_id": "prod-cal-0001",
         "variant_id": "var-cal-0001-negro-40",
         "variant_key": "NEGRO-40",
+        "variant_legacy_key": 0,
         "basis_json": '{"color":"NEGRO","talle":"40","seller_sku":null}',
         "created_at": _FIXED_TS,
     }
@@ -304,17 +306,20 @@ def test_sku_registry_accepts_valid_rows_and_round_trips(db_path) -> None:
         product_number=1,
         legacy_key=1,
     )
-    # 同一 variant_id / variant_key 允许出现在不同商品下（唯一约束限定在 product 内）
+    # 同一 variant_id / variant_key 允许出现在不同商品下（唯一约束限定在 product 内）；
+    # variant_legacy_key 显式取 0/1（V2 Variant.legacy_key 布尔语义）
     assignment_a = _valid_assignment_row(
         internal_sku="CAL-0001-NEGRO-40",
         variant_key="NEGRO-40",
         variant_id="var-cal-negro-40",
+        variant_legacy_key=0,
     )
     assignment_b = _valid_assignment_row(
         product_id="prod-pol-0001",
         internal_sku="POL-0001-NEGRO-40",
         variant_key="NEGRO-40",
         variant_id="var-cal-negro-40",
+        variant_legacy_key=1,
         basis_json='{"color":"NEGRO","talle":"40","seller_sku":"POL-1"}',
     )
     conn = _raw(db_path, foreign_keys=True)
@@ -570,6 +575,10 @@ _ILLEGAL_ASSIGNMENT_ROWS: list[tuple[str, dict[str, object]]] = [
     ("control_variant_id", {"variant_id": "var-negro\t40"}),
     ("empty_variant_key", {"variant_key": ""}),
     ("control_variant_key", {"variant_key": "NEGRO\n40"}),
+    ("negative_variant_legacy_key", {"variant_legacy_key": -1}),
+    ("out_of_range_variant_legacy_key", {"variant_legacy_key": 2}),
+    ("real_variant_legacy_key", {"variant_legacy_key": 1.5}),
+    ("null_variant_legacy_key", {"variant_legacy_key": None}),
     ("empty_basis_json", {"basis_json": ""}),
     ("array_basis_json", {"basis_json": "[]"}),
     ("string_basis_json", {"basis_json": '"negro-40"'}),
