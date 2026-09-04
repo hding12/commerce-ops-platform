@@ -25,7 +25,7 @@ S2-01 只冻结纯领域模型与 Product Type 校验合同，不负责：
 
 冻结内容：
 
-- 稳定标识：`product_id/product_key`、`style_id/style_key`、`variant_id/variant_key`、可选只读 `internal_sku`。
+- 稳定标识：`product_id/product_key`、`style_id/style_key`、`variant_id/variant_key`、可选只读 `internal_sku`；Style 另存可编辑的 `es-CL` 正式名称，改名不得改写稳定 `style_key`。
 - 层级：每个 Product 至少一个活动 Style；每个活动 Style 至少一个活动 Variant；无显式层级时使用 `DEFAULT`，但不得伪造颜色或尺码事实。
 - 生命周期：正式 Product 为 `ACTIVE/STOPPING/STOPPED/ARCHIVED`；Style/Variant/SKU 使用活动与归档语义，正式对象不能物理删除；恢复沿用原稳定标识。
 - Variant 身份维度首版只允许 `color`、`size`；同一 Product 内活动身份组合唯一；身份事实更改不得原地改写。
@@ -33,6 +33,8 @@ S2-01 只冻结纯领域模型与 Product Type 校验合同，不负责：
 - 正式语言：商品名称与字段 `VALUE` 的文本内容为 `es-CL`；中文只作为说明元数据，不进入可导出的正式值。
 - `supplementary_facts` 只承载 Schema 外补充事实，不参与必填、SKU、库存和渠道自动映射。
 - 纯模型不读取环境、文件、SQLite、网络或旧 Runtime，不导入 Application/Infrastructure。
+
+S2-01A 初次验收后发现 `Style` 只有稳定 key、缺少正式显示名称；在进入 B3 前以 A2 小任务补齐该字段及 canonical 往返，避免把可编辑业务名称塞进稳定身份或自由字段。
 
 ### S2-01B Product Type Registry 与确定性 Validator
 

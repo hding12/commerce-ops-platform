@@ -1,0 +1,57 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-01a2-style-formal-name",
+  "project_dir": "product-core",
+  "objective": "补齐 S2-01A Style 的可编辑 es-CL 正式名称，使业务名称与稳定 style_key 分离，并保持生命周期操作与 canonical 往返不丢失名称。",
+  "mode": "write",
+  "thinking": "medium",
+  "allowed_write_paths": [
+    "product-core/tool-src/src/core/v2/models.py",
+    "product-core/tool-src/src/core/v2/serialization.py",
+    "product-core/tool-src/tests/test_v2_models.py",
+    "product-core/tool-src/tests/test_v2_serialization.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "commerce-ops",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core/app-src",
+    "product-core/tool-src/src/runtime",
+    "product-core/tool-src/src/core/product_types",
+    "product-core/tool-src/src/core/v2/fields.py",
+    "product-core/tool-src/src/core/v2/values.py",
+    "product-core/tool-src/src/core/v2/enums.py",
+    "product-core/tool-src/src/core/v2/errors.py",
+    "product-core/tool-src/src/core/catalog_model.py",
+    "product-core/tool-src/src/core/catalog_structure.py",
+    "product-core/tool-src/pyproject.toml"
+  ],
+  "verification_commands": [
+    [
+      "../.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "tests/test_v2_models.py",
+      "tests/test_v2_serialization.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "Style 新增必填 name: FormalText；构造可接收 str 并严格转成 es-CL FormalText，拒绝空值、中文、错误 locale、None 与错误类型；不得以 style_key 充当默认 name，不提供隐式 Base 回退",
+    "style_id/style_key 继续作为稳定身份；name 是可编辑业务值，允许通过返回新不可变对象的显式 rename_style 操作修改，且改名保持 style_id、style_key、Variant、字段、状态和 SKU basis 不变",
+    "Style 的归档、恢复、Product rebuild 与所有既有纯函数操作必须逐字保留 name；不得因归档/恢复或其他 Style/Variant 操作回退成 style_key",
+    "canonical Style 固定加入 name={locale,value}；严格反序列化要求该字段存在且拒绝未知/缺失/坏 locale/中文/错误类型；serialize-deserialize-serialize 逐字稳定",
+    "更新全部受影响 V2 合成对象，默认 Style 由调用方明确传入西语名称 Base；非默认示例传入真实西语款式名；不修改或迁移任何 V1/正式商品数据",
+    "测试覆盖 Style 名称不可变、显式改名、改名不改 key/SKU、归档恢复保留、Product 完整往返、缺失/非法 name fail-closed 与公开错误不泄露输入正文",
+    "不新增数据库、文件、网络、runtime、Application、AI、SKU 生成或 Product Type 逻辑；不改公开错误码集合、生命周期状态和现有 B1 结构化值语义",
+    "测试禁止条件 skip、sleep、网络、文件 I/O 或 except Exception/pass；只修改 allowlist；定向与 product-core tool 全量测试全绿；报告实际修改、命令退出码、已知风险、越界检查及敏感路径未读取/未修改声明，不宣称 Codex 最终验收"
+  ]
+}
