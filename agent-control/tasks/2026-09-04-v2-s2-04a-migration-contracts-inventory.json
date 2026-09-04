@@ -1,0 +1,58 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-04-v2-s2-04a-migration-contracts-inventory",
+  "project_dir": "commerce-ops",
+  "objective": "实现 S2-04A 非破坏商品迁移的冻结合同与只读源清单：定义稳定请求/报告 DTO、严格校验显式旧 products 源根与全新空目标数据根、确定性盘点旧商品目录和媒体文件，并产出可供后续转换/Apply 复用的源快照；本任务不转换商品、不写目标、不提供 CLI。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/__init__.py",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/__init__.py",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/contracts.py",
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/source_inventory.py",
+    "commerce-ops/tests/test_product_v1_migration_contracts.py",
+    "commerce-ops/tests/test_product_v1_source_inventory.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core",
+    "commerce-ops/src/commerce_ops/cli",
+    "commerce-ops/src/commerce_ops/adapters",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/src/commerce_ops/application/product"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests/test_product_v1_migration_contracts.py",
+      "commerce-ops/tests/test_product_v1_source_inventory.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "先写失败测试再实现；只修改 allowlist，测试仅使用 tmp_path 合成旧 products 根与目标根，绝不读取正式 workspace/state、媒体、凭证或生产日志",
+    "冻结不可变且可确定性 JSON 序列化的 MigrationRequest、SourceProductSnapshot、MigrationIssue、ProductMigrationReport、MigrationReport；公开枚举至少区分 ready、blocked、already_migrated 与 dry_run，字段顺序和排序规则明确",
+    "MigrationRequest 只接受调用方显式提供的绝对 source_products_root 与 target_data_root；两根经 realpath 后相同、互相嵌套、源缺失/非目录/符号链接、目标符号链接/非目录/非空时 fail-closed；目标可以不存在或是已存在空目录，但本任务不得创建它",
+    "根级错误立即拒绝且使用稳定 reason，不回显路径；逐商品错误不终止其他商品盘点，按 product_key/受控占位身份确定性收集到报告，公开 issue 只含受控 code、phase、可选安全字段名，不含路径、JSON 正文、异常 repr 或文件内容",
+    "源 products 根只接受直接子目录作为商品候选；商品目录必须含普通文件 product.json，可选 media/ 必须是真实目录；任何层级符号链接、FIFO/socket/device、路径逃逸、重复/不安全相对路径、无法稳定读取均将该商品标为 blocked，不跟随链接",
+    "旧 product_key 以 product.json 中值为逻辑权威，并与目录名精确核对；可作为当前 Revision 仓储安全单组件的 legacy key 才标为可继续，包含空格、非 ASCII、分隔符、点段或超长等不安全 key 以 unsafe_legacy_key 阻断并留给人工迁移，不静默 trim、slugify 或改名",
+    "SourceProductSnapshot 只保存后续转换必需的不可变 bytes、按相对路径排序的媒体条目与逐文件 sha256/size；媒体相对路径使用 POSIX 形式且严格限定在该商品 media/ 内；同一输入重复盘点结果与 canonical JSON 字节完全一致",
+    "盘点计算稳定 source_sha256，覆盖每个商品 product.json 与媒体文件的相对路径、大小和内容 hash；盘点前后源树内容/mtime/权限不变，dry-run 期间目标根零写入；测试以源树前后 hash 和目标目录清单证明",
+    "坏 UTF-8、坏 JSON、重复 JSON key、非 object 根、product_key 缺失/类型错误/与目录不一致、缺 product.json、坏 media 入口均产生固定 issue code；一个商品可收集多个独立问题，但禁止海量随机/fuzz 测试",
+    "不导入旧 runtime.product_store，不读取环境变量，不自动发现根，不调用网络/shell/渠道 API，不生成 SKU/Revision、不写 SQLite/Files Repository；后续转换器和 Apply 编排只能消费本任务冻结的 snapshot/report 合同",
+    "交付报告必须包含修改文件、定向测试及退出码、git diff --check、allowlist/forbidden 越界检查、已知风险，以及未读取/未修改敏感路径声明；不得宣称 Codex 最终验收"
+  ]
+}
