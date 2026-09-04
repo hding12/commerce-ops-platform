@@ -864,8 +864,10 @@ def test_invalid_field_keys_never_leak_on_any_scope() -> None:
 
 
 def test_invalid_field_key_shapes_are_rejected_safely() -> None:
-    # 各类非法 key 形态：大写、控制/空白、超长、非字符串。
-    for bad_key in ("Marca", "marca name", "marca\x00name",
+    # 各类非法 key 形态：大写、内部/首尾空白、控制、超长、非 snake、非字符串。
+    # canonical 反序列化不做 trim/归一：raw_key 必须本身完整匹配。
+    for bad_key in ("Marca", "marca name", " marca", "marca ",
+                    " marca ", "  marca  ", "marca\x00name",
                     "m" * 65, "1marca", "a/b", "a.b"):
         doc = product_to_dict(single_default())
         doc["fields"][bad_key] = {"state": "value", "value": 1}
@@ -887,15 +889,60 @@ def test_invalid_field_key_shapes_are_rejected_safely() -> None:
     assert "12345" not in str(exc.value)
 
 
-def test_valid_field_keys_with_surrounding_whitespace_normalize_like_models() -> None:
-    # 首尾空白 key 与 models._clean_field_key 一致：strip 后若为合法 snake
-    # 则接受并归一（不泄露原始 key，路径只含安全归一结果）。
-    doc = product_to_dict(single_default())
-    doc["fields"] = {"  marca  ": {"state": "value", "value": 1}}
-    restored = product_from_dict(doc)
-    assert set(restored.fields) == {"marca"}
-    assert product_to_dict(restored)["fields"]["marca"] == {
-        "state": "value", "value": 1}
+def test_non_canonical_whitespace_field_keys_rejected_on_every_scope() -> None:
+    # Product/Style/Variant 三层：首尾空白（strip 后看似合法）的 key 同样
+    # 是非 canonical 输入，必须拒绝，不得在反序列化中归一。
+    for scope_fields_path, fields_parent in (
+        ("fields.*", lambda d: d),
+        ("styles[0].fields.*", lambda d: d["styles"][0]),
+        ("styles[0].variants[0].fields.*",
+         lambda d: d["styles"][0]["variants"][0]),
+    ):
+        for bad_key in (" marca", "marca ", " marca ", "\t marca"):
+            doc = product_to_dict(single_default())
+            fields_parent(doc)["fields"][bad_key] = {
+                "state": "value", "value": 1}
+            with pytest.raises(ValidationFailedError) as exc:
+                product_from_dict(doc)
+            issues = exc.value.issues
+            assert any(i.code == "invalid_field_key"
+                       and i.field == scope_fields_path for i in issues)
+            text = "\n".join((str(exc.value), repr(exc.value),
+                              json.dumps(exc.value.to_public())))
+            assert bad_key not in text
+
+
+def test_whitespace_duplicate_field_key_never_silently_overwritten() -> None:
+    # "marca" 与 " marca " 并存（dict/JSON 均非重复键）必须 fail-closed：
+    # 不得静默覆盖而只保留后值（strict canonical + 禁止无提示数据损失）。
+    for layer in ("product", "style", "variant"):
+        doc = product_to_dict(single_default())
+        if layer == "product":
+            fields_doc = doc["fields"]
+            fields_path = "fields"
+        elif layer == "style":
+            fields_doc = doc["styles"][0]["fields"]
+            fields_path = "styles[0].fields"
+        else:
+            fields_doc = doc["styles"][0]["variants"][0]["fields"]
+            fields_path = "styles[0].variants[0].fields"
+        fields_doc["marca"] = {"state": "value", "value": 1}
+        fields_doc[" marca "] = {"state": "value", "value": 2}
+        with pytest.raises(ValidationFailedError) as exc:
+            product_from_dict(doc)
+        issues = exc.value.issues
+        assert any(i.code == "invalid_field_key"
+                   and i.field == f"{fields_path}.*" for i in issues)
+        text = "\n".join((str(exc.value), repr(exc.value),
+                          json.dumps(exc.value.to_public())))
+        assert " marca " not in text
+
+        # JSON 文本层同样拒绝（object_pairs_hook 只查完全重复键，二者非重复）。
+        json_doc = json.dumps(doc, ensure_ascii=False)
+        with pytest.raises(ValidationFailedError) as exc:
+            product_from_json(json_doc)
+        assert any(i.code == "invalid_field_key"
+                   for i in exc.value.issues)
 
 
 # --------------------------------------------------------------------------

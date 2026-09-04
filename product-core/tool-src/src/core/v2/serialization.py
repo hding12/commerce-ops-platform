@@ -60,7 +60,8 @@ _PRODUCT_KEYS: Final[tuple[str, ...]] = (
     "supplementary_facts")
 
 #: 字段声明 key 合同（与 models 层一致）：lowercase snake_case、长度 ≤ 64。
-#: 用于反序列化时在拼路径/解析 value 前安全校验，杜绝任意 key 进公开错误路径。
+#: canonical 反序列化不做 trim/归一，raw_key 必须本身完整匹配；用于在拼
+#: 路径/解析 value 前安全校验，杜绝任意 key 进公开错误路径或静默覆盖。
 _FIELD_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _STYLE_KEYS: Final[tuple[str, ...]] = ("style_id", "style_key", "status",
                                        "fields", "variants")
@@ -270,11 +271,12 @@ def _parse_field_value(node: object, path: str) -> FieldValue:
 def _parse_fields(node: object, path: str) -> dict[str, FieldValue]:
     """fields mapping 严格解析。
 
-    在把 key 拼入错误路径或解析其 value **之前**，先按既有字段 key 合同
-    （lowercase snake_case，``^[a-z][a-z0-9_]{0,63}$``，与 models 层一致）
-    安全验证；非法 key（含非字符串）一律以固定掩码路径 ``<path>.*`` 与
-    ``invalid_field_key`` 拒绝，绝不回显任意输入 key。首尾空白 key 先 strip
-    （与 models 层 strip 行为一致），strip 后合法则归一接受。
+    V2 canonical 反序列化**不做 trim/归一**：raw_key 必须本身完整匹配既有
+    字段 key 合同（lowercase snake_case，``^[a-z][a-z0-9_]{0,63}$``），否则
+    （含任意空白/控制/路径形态/超长/非字符串）一律以固定掩码路径 ``<path>.*``
+    与 ``invalid_field_key`` 拒绝，绝不回显输入 key。校验发生在拼路径/解析
+    value 之前；因此 ``"marca"`` 与 ``" marca "`` 并存时必失败，绝不静默
+    覆盖（strict canonical + 禁止无提示数据损失）。
 
     本函数不导入/调用 models 私有助手；key 校验正则在此模块内维护。
     """
@@ -285,11 +287,10 @@ def _parse_fields(node: object, path: str) -> dict[str, FieldValue]:
         if not isinstance(raw_key, str):
             _fail(_unknown_field_path(path), "invalid_field_key",
                   "invalid field key")
-        key = raw_key.strip()
-        if not _FIELD_KEY_RE.fullmatch(key):
+        if not _FIELD_KEY_RE.fullmatch(raw_key):
             _fail(_unknown_field_path(path), "invalid_field_key",
                   "invalid field key")
-        result[key] = _parse_field_value(raw, f"{path}.{key}")
+        result[raw_key] = _parse_field_value(raw, f"{path}.{raw_key}")
     return result
 
 
