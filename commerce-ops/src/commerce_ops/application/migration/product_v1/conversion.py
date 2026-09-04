@@ -63,7 +63,11 @@ internal_sku，不写 Revision；调用方显式提供全部旧数据解释（Pr
   blocked）；一个 Product 的所有 Variant 同属一次 Apply 的一个批次。命名 Style 的
   ``style_code`` 在一个 Product 内不得互相冲突（否则 SKU 特征歧义）；同一维度 code
   只有在映射到同一 canonical fact 时才可跨 label 复用（不同 fact 复用同 code →
-  ``dimension_code_conflict`` blocked）。**兼容键翻译**：V2 隐藏默认 Style key
+  ``dimension_code_conflict`` blocked）。维度 ``fact`` 在转换期必须能通过 core.v2
+  维度规范化（受限字符集/限长/归一后非空）：含路径分隔符、控制外非法字符、中文或
+  超长的 fact 无法成为 Variant 身份维度 → ``dimension_fact_invalid`` blocked
+  （不把 core 领域异常抛到转换入口，也不泄露 fact 值；DTO 构造期保持宽松事实文本）。
+  **兼容键翻译**：V2 隐藏默认 Style key
   ``DEFAULT``（Product 内原样保留）在 SKU basis 中翻译为 S2-02A 默认 Style 事实键
   ``"default"``（``style_code=None``，Style 段从 SKU 省略）——这是**显式的键翻译**
   常量映射，不是同一标识：转换从不改写 Product 的 style_key。旧键
@@ -341,6 +345,7 @@ CONVERSION_CODE_SPEC: Final[dict[str, tuple[ConversionIssuePhase, str | None]]] 
     "sku_mapping_conflict": (ConversionIssuePhase.SKU, "sku"),
     "dimension_mapping_missing": (ConversionIssuePhase.SKU, "sku"),
     "dimension_code_conflict": (ConversionIssuePhase.SKU, "sku"),
+    "dimension_fact_invalid": (ConversionIssuePhase.SKU, "sku"),
     "style_code_mapping_missing": (ConversionIssuePhase.SKU, "sku"),
     "style_code_conflict": (ConversionIssuePhase.SKU, "sku"),
     "sku_code_invalid": (ConversionIssuePhase.SKU, "sku"),
@@ -464,6 +469,11 @@ class LegacyDimensionMapping:
     ``legacy_label`` 与结构块内维度值**逐字精确匹配**；``fact`` 为 V2 维度事实
     （basis 事实文本；其规范化结果作为 Variant 身份 token）；``code`` 为已确认
     特征代码（1–5 位大写字母/数字）。事实与代码由本 DTO 结构保证成对出现。
+
+    DTO 构造期对 ``fact`` 只做通用事实文本清洗（非空、无控制字符、限长），不做
+    维度字符集约束；能否成为合法 Variant 身份维度由 core.v2 维度规范化在转换期
+    判定——坏 fact（路径分隔符/控制外非法字符/中文/超长等）确定性映射为
+    ``dimension_fact_invalid`` blocked，不抛未处理 core 异常、不回显 fact 值。
     """
 
     legacy_label: str
@@ -1576,7 +1586,16 @@ def _resolve_variant_meta(canonical: _CanonicalStructure,
                 code_facts = dim_code_facts.setdefault((dim_key, entry.code),
                                                        set())
                 code_facts.add(entry.fact)
-            dims = VariantDims(color=color_fact, size=size_fact)
+            try:
+                dims = VariantDims(color=color_fact, size=size_fact)
+            except CoreArgumentError:
+                # 坏 fact（路径分隔符/控制外非法字符/中文/超长/归一后为空等）无法
+                # 成为合法 Variant 身份维度 → 确定性 blocked；不把 core 领域异常
+                # 抛到转换入口（convert_product 永不因预期源数据中断），也不泄露
+                # fact 值（issue 只有受控 code/phase/field）。
+                issues.append(ConversionIssue(
+                    "dimension_fact_invalid", ConversionIssuePhase.SKU, "sku"))
+                continue
             result[variant.variant_key] = _VariantMeta(
                 dims=dims,
                 color_fact=color_fact,

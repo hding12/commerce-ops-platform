@@ -2071,3 +2071,67 @@ class TestCrossVariantCrossRoleMediaReuse:
         assert bindings["azul-l"].detail_asset_keys == ("a1", "a3")
         # 资产→文件映射仍一一对应（复用发生在绑定层，不在文件映射层）。
         assert [a.asset_key for a in media.assets] == ["a1", "a2", "a3"]
+
+
+class TestInvalidDimensionFactBlockedDeterministic:
+    """Codex 三审：坏 fact 无法通过 core.v2 维度规范化时，convert_product 必须
+    确定性返回 blocked（dimension_fact_invalid），绝不抛未处理 core 领域异常，
+    也不泄露 fact 值。DTO 构造期保持宽松事实文本。"""
+
+    @staticmethod
+    def _blocked_with_fact(fact: str) -> ProductConversionReport:
+        doc = _model_doc()
+        request = _request(doc, dims=_dim(
+            ("Azul", DimensionKey.COLOR, fact, "AZU"),
+            ("M", DimensionKey.SIZE, "m", "M"),
+            ("L", DimensionKey.SIZE, "l", "L"),
+        ))
+        report = convert_product(request)
+        assert report.status is ConversionStatus.BLOCKED
+        assert report.product is None
+        return report
+
+    def test_fact_with_path_separator_blocked(self) -> None:
+        report = self._blocked_with_fact("azul/claro")
+        assert "dimension_fact_invalid" in _codes(report)
+        assert "azul/claro" not in json.dumps(
+            [issue.to_jsonable() for issue in report.issues])
+
+    def test_fact_with_backslash_blocked(self) -> None:
+        report = self._blocked_with_fact("rojo\\claro")
+        assert "dimension_fact_invalid" in _codes(report)
+
+    def test_fact_with_illegal_non_control_chars_blocked(self) -> None:
+        report = self._blocked_with_fact("rojo@claro")
+        assert "dimension_fact_invalid" in _codes(report)
+        assert "rojo@claro" not in json.dumps(
+            [issue.to_jsonable() for issue in report.issues])
+
+    def test_fact_with_chinese_blocked_without_leak(self) -> None:
+        report = self._blocked_with_fact("红色")
+        assert "dimension_fact_invalid" in _codes(report)
+        public = json.dumps([issue.to_jsonable() for issue in report.issues])
+        assert "红色" not in public
+        # ensure_ascii 转义形态也不得出现（值从未进入公开结构）
+        assert "\\u7ea2" not in public
+
+    def test_fact_too_long_blocked(self) -> None:
+        # >64 字符的规范化维度 token 超出 core.v2 边界 → blocked。
+        report = self._blocked_with_fact("a" * 80)
+        assert "dimension_fact_invalid" in _codes(report)
+
+    def test_reversed_mapping_order_and_repeat_are_deterministic(self) -> None:
+        doc = _model_doc()
+        forward = (
+            ("Azul", DimensionKey.COLOR, "azul/bad", "AZU"),
+            ("M", DimensionKey.SIZE, "m", "M"),
+            ("L", DimensionKey.SIZE, "l", "L"),
+        )
+        request_a = _request(doc, dims=_dim(*forward))
+        request_b = _request(doc, dims=_dim(*reversed(forward)))
+        first = convert_product(request_a)
+        second = convert_product(request_a)
+        reversed_report = convert_product(request_b)
+        assert first == second  # 重复调用一致
+        assert first == reversed_report  # 反转输入 → 同一 blocked 与 issue 顺序
+        assert _codes(first) == ["dimension_fact_invalid"]
