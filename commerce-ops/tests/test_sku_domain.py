@@ -20,6 +20,8 @@ import dataclasses
 import datetime as dt
 import json
 import re
+from collections import UserList
+from collections.abc import Sequence as AbcSequence
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from typing import get_type_hints
@@ -166,6 +168,19 @@ class _RegistryWithoutAllocate:
     def get_by_internal_sku(self, internal_sku: str) -> SkuAssignment | None: ...
     def get_by_variant(self, product_key: str, variant_key: str) -> SkuAssignment | None: ...
     def get_product_allocation(self, product_key: str) -> SkuAllocationResult | None: ...
+
+
+class _ItemSequence(AbcSequence):
+    """非 list/tuple 的最小 ``collections.abc.Sequence`` 实现（只实现 ``__getitem__``/``__len__``）。"""
+
+    def __init__(self, items: object) -> None:
+        self._items = list(items)  # type: ignore[arg-type]
+
+    def __getitem__(self, index: int) -> object:
+        return self._items[index]
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 def _assert_clean_error(excinfo: pytest.ExceptionInfo[InvalidArgumentError], field: str, reason: str) -> None:
@@ -566,6 +581,27 @@ def test_request_defensively_copies_variants_sequence() -> None:
     assert _request(variants=tuple(variants)).variants == tuple(variants)
 
 
+def test_request_variants_accept_any_sequence_and_defensively_copy() -> None:
+    # 输入合同接受任意 collections.abc.Sequence（含非 list/tuple 的自定义序列）
+    pair = [_variant(), _variant(variant_id="v-2", variant_key="cal-0001-v-2", basis=_basis(color="negro", color_code="NE"))]
+    assert _request(variants=_ItemSequence(pair)).variants == tuple(pair)
+    user_list = UserList(pair)
+    request = _request(variants=user_list)
+    assert isinstance(request.variants, tuple)
+    # 防御复制：构造后对可变源序列的修改不影响本请求
+    user_list.append(_variant(variant_id="v-3", variant_key="cal-0001-v-3"))
+    assert len(request.variants) == 2
+    assert request.variants[0].variant_id == "v-1"
+
+
+@pytest.mark.parametrize("bad", ["xx", b"xx", bytearray(b"xx")])
+def test_request_variants_reject_text_and_bytes_sequences(bad: object) -> None:
+    # str/bytes/bytearray 是 Sequence 但按合同显式拒绝（文本/字节序列不是 variant 容器）
+    with pytest.raises(InvalidArgumentError) as excinfo:
+        _request(variants=bad)  # type: ignore[arg-type]
+    _assert_clean_error(excinfo, "variants", "invalid_type")
+
+
 def test_request_rejects_non_sequence_or_non_variant_elements() -> None:
     for bad in (None, "x", 7, _basis()):
         with pytest.raises(InvalidArgumentError) as excinfo:
@@ -715,6 +751,28 @@ def test_result_defensive_copy_and_product_level_fields() -> None:
     assert result.category_code == CATEGORY
     assert result.product_number == NUMBER
     assert result.product_legacy_key is False
+
+
+def test_result_assignments_accept_any_sequence_and_defensively_copy() -> None:
+    pair = [
+        _assignment(variant_id="v-1", variant_key="cal-0001-v-1"),
+        _assignment(variant_id="v-2", variant_key="cal-0001-v-2", basis=_basis(color="negro", color_code="NE")),
+    ]
+    assert _result(assignments=_ItemSequence(pair)).assignments == tuple(pair)
+    user_list = UserList(pair)
+    result = _result(assignments=user_list)
+    assert isinstance(result.assignments, tuple)
+    user_list.append(_assignment(variant_id="v-3", variant_key="cal-0001-v-3"))
+    assert len(result.assignments) == 2
+    assert result.assignments[0].variant_id == "v-1"
+
+
+@pytest.mark.parametrize("bad", ["zz", b"zz", bytearray(b"zz")])
+def test_result_assignments_reject_text_and_bytes_sequences(bad: object) -> None:
+    # str/bytes/bytearray 是 Sequence 但按合同显式拒绝
+    with pytest.raises(InvalidArgumentError) as excinfo:
+        _result(assignments=bad)  # type: ignore[arg-type]
+    _assert_clean_error(excinfo, "assignments", "invalid_type")
 
 
 def test_result_requires_non_empty_assignments() -> None:

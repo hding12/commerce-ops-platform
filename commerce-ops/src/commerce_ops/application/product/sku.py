@@ -95,6 +95,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, runtime_checkable
@@ -361,7 +362,14 @@ class SkuVariantRequest:
 
 
 def _normalize_variants(value: object, *, field: str) -> tuple[SkuVariantRequest, ...]:
-    if not isinstance(value, (list, tuple)):
+    """接收任意 ``collections.abc.Sequence`` 并防御复制为 tuple。
+
+    ``str``/``bytes``/``bytearray`` 虽也是 Sequence，但作为文本/字节序列不是
+    variant 容器，显式拒绝（``reason=invalid_type``）。
+    """
+    if isinstance(value, (str, bytes, bytearray)):
+        raise _invalid(field, "invalid_type", f"{field} must be a sequence of variant requests")
+    if not isinstance(value, Sequence):
         raise _invalid(field, "invalid_type", f"{field} must be a sequence of variant requests")
     items = tuple(value)
     if not items:
@@ -383,8 +391,9 @@ class SkuAllocationRequest:
     旧系统迁移/持有旧渠道键。请求**不含** ``product_number``（首次 Apply 尚无编号）；
     分配后同一 Product 的全部结果共享同一 ``product_number``。
 
-    ``variants`` 构造时被**防御复制**为内部 tuple：调用方传入的 list/tuple 在构造
-    之后的变化不影响本请求。
+    ``variants`` 输入接受任意 ``collections.abc.Sequence``（拒绝 ``str``/``bytes``/
+    ``bytearray`` 等文本/字节序列），构造时被**防御复制**为内部 tuple：调用方传入
+    的可变序列在构造之后的变化不影响本请求。
     """
 
     product_id: str
@@ -481,7 +490,14 @@ class SkuAssignment:
 
 
 def _normalize_assignments(value: object) -> tuple[SkuAssignment, ...]:
-    if not isinstance(value, (list, tuple)):
+    """接收任意 ``collections.abc.Sequence`` 并防御复制为 tuple。
+
+    ``str``/``bytes``/``bytearray`` 虽也是 Sequence，但作为文本/字节序列不是
+    assignment 容器，显式拒绝（``reason=invalid_type``）。
+    """
+    if isinstance(value, (str, bytes, bytearray)):
+        raise _invalid("assignments", "invalid_type", "assignments must be a sequence of assignments")
+    if not isinstance(value, Sequence):
         raise _invalid("assignments", "invalid_type", "assignments must be a sequence of assignments")
     items = tuple(value)
     if not items:
@@ -503,7 +519,9 @@ class SkuAllocationResult:
     ``product_number_mismatch``/``legacy_mismatch``）；同一 Product 的**全部
     assignment 共享同一 ``product_number``** 且 ``assigned_at`` **必须完全相同**
     （否则抛 ``assigned_at_mismatch``）；各 assignment 的 ``variant_id``/
-    ``variant_key`` 仍须唯一。构造时防御复制 ``assignments`` 为内部 tuple。
+    ``variant_key`` 仍须唯一。``assignments`` 输入接受任意
+    ``collections.abc.Sequence``（拒绝 ``str``/``bytes``/``bytearray`` 等文本/字节
+    序列），构造时被**防御复制**为内部 tuple。
     """
 
     product_id: str
