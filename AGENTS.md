@@ -94,6 +94,7 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 - 同一 Session 可按阶段调整档位：方案与风险边界尚未收敛时使用 `high`，进入确定性实现后可降为 `low`；不得为了形式固定使用高档位。
 - 负责明确拆解后的普通代码修改、搜索、测试、格式化、批处理和简单重构。
 - 所有 Pi + DeepSeek 子代理必须通过 pi-web 启动；当前服务与 API 基地址固定为 `http://localhost:8505/`（等价回环地址 `http://127.0.0.1:8505/`）。不得绕过 pi-web 直接启动 Pi 代码 Session。
+- Codex 工具运行在网络隔离沙箱中时，沙箱内可能无法访问宿主机回环地址。所有 pi-web API 请求必须显式在沙箱外执行；沙箱内出现 `connection refused`、`couldn't connect` 等连接失败，只能先判定为沙箱网络隔离，**不得**据此认定 pi-web 服务已停止，也不得因此自行启动或重启服务。应改为沙箱外请求再次确认服务状态。
 - 每个 Session 必须在 Codex 预先创建的独立 Git worktree 或等价隔离副本中工作；不得把正式工作树作为 Session `cwd`。
 - 只能修改任务合同 `allowed_write_paths` 中的文件。
 - 不得直接在正式源码、正式商品库或生产运行态中写入。
