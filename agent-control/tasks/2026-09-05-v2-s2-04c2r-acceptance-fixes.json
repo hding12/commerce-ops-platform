@@ -1,0 +1,58 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-05-v2-s2-04c2r-acceptance-fixes",
+  "project_dir": "commerce-ops",
+  "objective": "修复 Codex 对 S2-04C2 的两项验收发现：pending Product Apply 重放必须先核对持久 SKU intent 并对不同 SKU 请求稳定冲突；SQLite schema 既有测试必须显式纳入追加 migration 5，且不得削弱 migration 1-4 的历史断言。",
+  "mode": "write",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/product/apply.py",
+    "commerce-ops/tests/test_product_apply_executor.py",
+    "commerce-ops/tests/test_sqlite_database.py",
+    "commerce-ops/tests/test_sku_schema_migration.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests/test_product_apply_executor.py",
+      "commerce-ops/tests/test_sqlite_database.py",
+      "commerce-ops/tests/test_sku_schema_migration.py"
+    ],
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "ProductApplyExecutor 对既有 pending、completed、needs_review 记录均须在状态分派前读取并严格核对持久 Product Apply SKU intent；缺失 fail-closed，不同 SKU 请求返回 sku_request_mismatch，完全一致的 pending 才返回 pending_recovery_required",
+    "新增定向测试覆盖 pending + 不同 SKU basis 的稳定冲突，且断言零 stage/promote/discard 和零时钟写副作用",
+    "test_sqlite_database.py 与 test_sku_schema_migration.py 更新为 migration 5 现状；仍逐项断言 migration 1-4 连续、不可改写和 v4 历史行为，并新增或保留 v4->v5 升级及 v5 重跑幂等验证",
+    "不得改动 migration 1-5 实现、SKU/UoW 实现或其他文件；不得通过删除/放宽断言掩盖行为回归",
+    "定向测试与 commerce-ops/tests 全量测试均退出码 0；交付补充提交并报告修改文件、测试结果、越界检查和敏感路径未读取/未修改声明"
+  ]
+}
