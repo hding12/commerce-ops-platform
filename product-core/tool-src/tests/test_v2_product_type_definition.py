@@ -546,6 +546,32 @@ def test_decimal_constraint_only_accepts_decimal_value() -> None:
     assert DecimalConstraint(minimum=dec("5"), maximum=dec("5")) is not None
 
 
+def test_decimal_constraint_rejects_decimalvalue_subclasses() -> None:
+    """DecimalConstraint 边界精确类型：DecimalValue 子类不得作边界。"""
+    class EvilDecimal(DecimalValue):
+        __slots__ = ("noise",)
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            object.__setattr__(self, "noise", ["mutable"])
+
+    evil = EvilDecimal(Decimal("1.5"))
+    assert isinstance(evil, DecimalValue)  # isinstance 会放行
+    with pytest.raises(InvalidArgumentError):
+        DecimalConstraint(minimum=evil)  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        DecimalConstraint(maximum=evil)  # type: ignore[arg-type]
+    # 公开错误不回显子类名/状态正文。
+    try:
+        DecimalConstraint(minimum=evil)  # type: ignore[arg-type]
+    except InvalidArgumentError as exc:
+        public = repr(exc.to_public())
+        assert "EvilDecimal" not in public
+        assert "noise" not in public
+    else:  # pragma: no cover - 测试必须命中
+        pytest.fail("DecimalValue subclass was accepted as a bound")
+
+
 def test_enum_and_multi_enum_options() -> None:
     options = (opt("b", "B"), opt("a", "A"))
     constraint = EnumConstraint(options=options)

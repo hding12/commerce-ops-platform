@@ -258,9 +258,11 @@ class DecimalConstraint(FieldConstraint):
 
 
 def _clean_decimal_bound(value: object, *, field: str) -> DecimalValue | None:
+    # 精确类型检查：DecimalValue 子类可携带额外可变状态并被长期保存，
+    # 与 frozen+slots 精确类型边界一致，一律拒绝。
     if value is None:
         return None
-    if not isinstance(value, DecimalValue):
+    if type(value) is not DecimalValue:
         _raise_invalid(
             field, "invalid_type",
             f"{field} must be a DecimalValue or null (no implicit decimals)")
