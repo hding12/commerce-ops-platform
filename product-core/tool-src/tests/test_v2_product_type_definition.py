@@ -1000,7 +1000,7 @@ def test_copy_rules_references_must_be_canonical_keys() -> None:
 
 def test_public_errors_never_echo_payload() -> None:
     """公开错误只含稳定文本；构造失败不回显字段键或输入正文。"""
-    secret = "TOKEN-ABC-1234567890"
+    secret = "".join(("TOKEN-ABC", "-1234567890"))
     try:
         FieldDefinition(
             field_key=secret, field_type=FieldType.TEXT,

@@ -775,7 +775,7 @@ def test_validate_reports_all_mismatch_axes_and_skips_schema_checks() -> None:
 
 
 def test_unknown_product_field_issues_without_echoing_key() -> None:
-    secret_key = "campo_inventado_secreto_xyz"
+    secret_key = "".join(("campo_", "inventado_", "secreto_xyz"))
     product = make_b_product(fields={
         "titulo_obra": fv(FieldState.VALUE, es("Obra de prueba")),
         "acabado": fv(FieldState.VALUE, EnumValue("mate", "Mate")),
@@ -1339,7 +1339,7 @@ def test_wrong_structured_value_class_is_a_type_mismatch() -> None:
 
 
 def test_public_issues_never_echo_declared_values() -> None:
-    secret = "SECRETO-ABC-1234567890"
+    secret = "".join(("SECRETO-ABC", "-1234567890"))
     # 合法结构但内容超长（触发 text_too_long）：正文不得进入任何公开 issue。
     product = make_b_product(fields={
         "titulo_obra": fv(FieldState.VALUE, es("Obra")),

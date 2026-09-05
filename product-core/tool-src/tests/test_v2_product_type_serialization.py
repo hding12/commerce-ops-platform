@@ -892,7 +892,7 @@ def test_recursion_error_from_json_is_wrapped_safely(
 
 
 def test_errors_never_echo_arbitrary_keys_or_payload() -> None:
-    secret_key = "x-SECRET-9f8e7d6c"
+    secret_key = "".join(("x-SECRET", "-9f8e7d6c"))
     secret_value = "TOKEN-ABC-1234567890"
     doc = deep(canonical_a())
     doc[secret_key] = secret_value

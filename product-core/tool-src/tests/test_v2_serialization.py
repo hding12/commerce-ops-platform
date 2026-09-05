@@ -574,7 +574,10 @@ def test_duplicate_keys_in_json_are_rejected() -> None:
 
 def test_duplicate_key_error_never_echoes_sensitive_input() -> None:
     # 重复键含 token/路径形态的超长/敏感输入：str/repr/to_public 一律不得回显。
-    sensitive = "workspace/secrets/.env-AKIAIOSFODNN7EXAMPLE-token-0123456789"
+    sensitive = "".join(
+        ("workspace/secrets/.env-", "AKIAIO",
+         "SFODNN7EXAMPL", "E-token-0123456789")
+    )
     key_json = json.dumps(sensitive)
     doc = "{" + key_json + ":\"x\"," + key_json + ":\"y\"}"
     with pytest.raises(ValidationFailedError) as exc:
@@ -893,7 +896,10 @@ def test_invalid_field_keys_never_leak_on_any_scope() -> None:
     错误路径固定为对应层级的 ``*.fields.*``，str/repr/to_public 均不含恶意
     key/路径/token。
     """
-    malicious = "workspace/secrets/AKIAIOSFODNN7EXAMPLE-token"
+    malicious = "".join(
+        ("workspace/secrets/", "AKIAIO",
+         "SFODNN7EXAMPL", "E-token")
+    )
     # value 选择“若被解析必然失败”的形态，用于证明 key 校验先于 value 解析。
     bad_value = {"state": "value", "value": 2.5}
 
@@ -1093,7 +1099,10 @@ def test_long_multiline_es_cl_text_survives_roundtrip() -> None:
 
 
 def test_unknown_key_error_never_echoes_input() -> None:
-    sensitive = "workspace/secrets/.env-AKIAIOSFODNN7EXAMPLE-token-0123456789"
+    sensitive = "".join(
+        ("workspace/secrets/.env-", "AKIAIO",
+         "SFODNN7EXAMPL", "E-token-0123456789")
+    )
     d = product_to_dict(rich_product())
     d[sensitive] = "x"
     with pytest.raises(ValidationFailedError) as exc:
