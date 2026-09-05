@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-06-v2-s3-03d3-intake-apply-service",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-03d3-intake-apply-service",
+  "objective": "按已冻结 S3-03 细化合同第 7.2/7.3 节实现 IntakeApplyService，将审核稿编译、媒体校验、APPLYING 检查点、既有 ProductApplyExecutor/定向 recovery、APPLIED 与成功后清理连接成完整可恢复应用服务。实现和必要导出、定向测试、真实临时 SQLite/Files 集成测试一并交付，不实现 Web/CLI 或第二套提交内核。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/intake/apply.py",
+    "commerce-ops/src/commerce_ops/application/intake/__init__.py",
+    "commerce-ops/tests/test_intake_apply_service.py",
+    "commerce-ops/tests/test_intake_apply_integration.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**", "**/secrets/**", "**/.env",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/application/product/**",
+    "commerce-ops/src/commerce_ops/application/mutation/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "product-core/**", "product-ingest/**", "plans/**", "AGENTS.md"
+  ],
+  "verification_commands": [
+    "env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s3d3-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s3d3-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_apply_service.py commerce-ops/tests/test_intake_apply_integration.py commerce-ops/tests/test_intake_compile.py commerce-ops/tests/test_intake_review.py commerce-ops/tests/test_sqlite_intake_repository.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读根 AGENTS.md、commerce-ops/AGENTS.md 和 plans/2026-09-05-v2-s3-03-proposal-review-apply-contract.md，尤其第 7.2/7.3 节。根最新分层测试规则适用：本任务运行定向与相关集成测试，不反复运行无关全量；不访问网络、不下载依赖。无法使用现成运行环境时反馈实际命令和错误，不等待网络。",
+    "公开冻结 IntakeApplyCommand、IntakeApplyResult、IntakeTemporaryStorage、IntakeApplyService 和 compute_intake_apply_plan_sha256。服务调用入口 execute(command)。DTO 使用当前不可变严格校验/脱敏异常风格，结果含 session_id、status、product_key、revision_id、hero_version_id、mutation_id、cleanup_warning；不含正文、路径、媒体 bytes 或模型 raw text。",
+    "Application 只依赖既有 Port、compile、executor 和 recovery，加 read_media/cleanup_session 最小 Protocol；不导入基础设施或环境变量。capability PRODUCT_WRITE、缺失幂等键、明显非法输入在任何 Session IO 前拒绝；保留既有维护只读门禁。",
+    "REVIEW: expected_version 检查、纯 compile、采用媒体按 Proposal 顺序去重并且各读取一次、实际 bytes SHA-256 与 MediaFact 严格核对、计算完整 canonical plan hash、begin_apply+CAS、已缓存媒体幂等 put、调用 ProductApplyExecutor。任一媒体预检失败 Session/Blob/Product 均零写入。",
+    "Plan hash 覆盖 schema 标识、snapshot 两项内容哈希、完整 SKU intent、完整 Hero intent、完整 Mutation intent 和 ExecutionContext；复用既有 canonical codecs，不用 repr 或 Python hash；排除时钟、原文、临时路径与清理引用。用代表性字段变动测试证明重要字段改变哈希。",
+    "APPLYING 使用持久 product/revision/hero 身份和固定 product-key allocator 重建同一计划，核对 mutation/idempotency/hash 后才继续写入。纯 compiler 继续只接受 REVIEW；可以在新模块内构造仅供编译的不可变 REVIEW 投影，不持久化退回 REVIEW、不修改既有 compiler/state machine。错误身份/计划漂移拒绝且不调用原 allocator。",
+    "pending_recovery_required 时仅调用既有 recover_one 再由 executor 严格重放；恢复失败或 NEEDS_REVIEW 保留 APPLYING 和临时资料。Product COMPLETED 后 CAS APPLIED，CAS 竞争只接受同 mutation/计划的 APPLIED，不覆盖并发状态。",
+    "APPLIED 重放只核对权限、mutation/idempotency 与持久身份并重试清理，不 compile、不读/写 Blob、不执行 Product Apply、不分配 ID。先单独 CAS clear_input_text 成功再 cleanup_session；文本 CAS 失败不得删除临时资料。清理失败结果仅稳定 cleanup_warning，不回滚正式商品；再次调用可完成清理。",
+    "定向测试覆盖成功、Viewer、版本冲突、缺媒体/哈希不符/错误类型、blob 返回错误哈希、重复调用、检查点前后失败、Product 成功但 Session CAS 失败再恢复、APPLIED 清理失败和重试、错误身份、维护只读拒绝。真实临时 SQLite/Files/lock 集成至少覆盖完整首次入库与同请求重放、pending recovery 后唯一 Revision/SKU/Hero/Audit、APPLIED 持久化失败恢复；只用合成 fixture。",
+    "不新增依赖，不修改已有合同/认证/生产 gate；发现确实需要扩写集时先反馈具体最小变更，不自行越界。交付修改清单、命令退出码、测试证据与简短风险，记录开始/完成时间和返工原因供新规则效果评估。只生成一个 allowlist 范围内提交，提交前 git diff --check，不提交缓存或运行态。"
+  ]
+}

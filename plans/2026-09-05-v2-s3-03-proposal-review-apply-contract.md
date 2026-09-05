@@ -217,6 +217,50 @@ S3-03D 只增加首次入库不可缺少的主图版本持久化，不提前实�
   必须返回稳定 warning；重放 APPLIED Session 时允许再次执行未完成的文本清空和
   临时区清理，但绝不重新编译或创建 Product/SKU/Hero Version。
 
+### 7.3 S3-03D 组合服务合同
+
+S3-03D 提供单一 `IntakeApplyService` Application Service，不增加 HTTP、CLI、Worker
+或 infrastructure 实现。公开输入 `IntakeApplyCommand` 至少携带 `session_id`、
+`expected_version`、`mutation_id`、`ExecutionContext`、`IntakeIdentityPlan`、
+`MediaFact` 集合、`warnings_confirmed` 与可选 `change_reason`；幂等键只取自
+`ExecutionContext.idempotency_key`，缺失即在任何 IO 前拒绝。服务必须在读取/写入
+Session 前检查 `Capability.PRODUCT_WRITE`，Viewer 不得把 Session 推进为 APPLYING。
+
+组合服务只依赖以下既有 Port/服务和一个最小临时区 Port：
+
+- `IntakeSessionRepository`、`ProductApplyExecutor`、`MutationRecoveryService`、
+  `MediaBlobRepository`、显式时钟，以及 S3-03C 的 Product Type、product key、
+  snapshot factory 依赖；不得导入 SQLite、Files 实现或环境变量。
+- `IntakeTemporaryStorage` 只暴露
+  `read_media(session_id, media_id) -> bytes | None` 与幂等
+  `cleanup_session(session_id) -> None`。公开错误不得回显路径、文件名、bytes 或输入正文。
+- `compute_intake_apply_plan_sha256(PreparedIntakeApply)` 使用带 schema 标识的 canonical
+  JSON 计算 64 位小写 SHA-256，覆盖 Product snapshot 内容哈希、完整 SKU canonical
+  intent、完整 Hero canonical intent，以及 Mutation intent/ExecutionContext 的全部
+  确定性字段；不包含媒体 bytes、临时路径、原始自然语言、清理引用或时钟。
+
+首次 REVIEW 路径固定为：读取并核对 `expected_version`；纯编译；按 Proposal 遍历顺序
+去重收集全部已绑定媒体，从临时区各读取一次并以实际 bytes 重算 SHA-256，任一缺失、
+类型违约或哈希不符都在 CAS/Blob/Product 零写入时失败；计算计划哈希；调用
+`begin_apply` 并以原版本执行一次 CAS；随后仅把已验证并缓存的采用媒体 bytes 幂等
+`put` 到统一 Blob Repository，返回哈希必须与事实一致；最后调用既有
+`ProductApplyExecutor`，不得复制其锁、门禁、pending/finalize 或恢复算法。
+
+APPLYING 重试必须先核对 mutation/idempotency 与已保存 product/revision/hero 身份；
+使用已保存 `product_key` 的只读固定 allocator 和同一 Proposal/身份映射重建计划，
+不得再次调用可分配新后缀的 allocator。重建哈希必须逐字节等于检查点，漂移时在任何
+新 Blob/Product 写入前冲突。之后重复媒体验证/幂等 put；Product executor 若报告
+`pending_recovery_required`，只允许调用 `MutationRecoveryService.recover_one` 后再让
+同一 executor 做严格重放，不得自行判断持久证据或伪造完成结果。
+
+只有 Product result 为 COMPLETED 才可把同一 Session CAS 为 APPLIED；并发 CAS 冲突时
+只允许重读并接受已经以同一 mutation/计划身份持久化的 APPLIED，不得覆盖。随后单独
+CAS 清空 `input_text` 并 best-effort 清理整个临时命名空间，任一清理失败只设置稳定
+`cleanup_warning`，不回滚 Product 或 APPLIED。APPLIED 幂等重放只核对 capability、
+mutation/idempotency 与持久身份，然后重试文本/命名空间清理并返回原正式身份；不得
+重新编译、读取/写入媒体 Blob、执行 Product Apply 或分配新身份。Product result 为
+NEEDS_REVIEW、恢复失败、检查点漂移、错误身份或未知异常均保留 APPLYING 与全部临时资料。
+
 ## 8. 验收最小集
 
 - DTO/codec 构造、canonical roundtrip、坏 JSON/未知字段/重复 key/非法值拒绝。
