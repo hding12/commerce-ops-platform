@@ -1,0 +1,72 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-05-v2-s2-barrier-sanitize-test-markers",
+  "project_dir": "commerce-ops-platform",
+  "objective": "消除 Stage 2 新测试夹具触发的 13 条 Git 边界扫描告警：把用于验证错误不泄露的伪凭据/高熵标记改为运行期由低风险短片段确定性拼接，保持原测试仍验证完整敏感标记不进入公开错误；不得修改扫描器或削弱测试语义。",
+  "mode": "write",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_product_v1_migration_contracts.py",
+    "product-core/tool-src/tests/test_v2_product_type_definition.py",
+    "product-core/tool-src/tests/test_v2_product_type_serialization.py",
+    "product-core/tool-src/tests/test_v2_product_validator.py",
+    "product-core/tool-src/tests/test_v2_serialization.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "scripts/security",
+    "commerce-ops/src",
+    "product-core/tool-src/src",
+    "product-core/app-src",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "product-core/pyproject.toml",
+    "product-core/uv.lock"
+  ],
+  "verification_commands": [
+    [
+      "python",
+      "scripts/security/git_boundary.py",
+      "check",
+      ".",
+      "--json"
+    ],
+    [
+      "commerce-ops/.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "commerce-ops/tests/test_product_v1_migration_contracts.py"
+    ],
+    [
+      "../.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tests/test_v2_product_type_definition.py",
+      "tests/test_v2_product_type_serialization.py",
+      "tests/test_v2_product_validator.py",
+      "tests/test_v2_serialization.py"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改 allowlist 中 5 个测试文件，不修改任何产品源码、扫描器、依赖、配置或运行态",
+    "13 条现有告警全部消失；不得新增 Git 边界告警；全仓 git_boundary check 返回 ok=true、violation_count=0",
+    "不得删除泄露防护断言、缩短到失去代表性的普通词、跳过测试或修改扫描器规则；完整测试标记须在运行期由多个低风险短片段确定性拼接，并继续断言该完整标记及敏感路径形态不进入 str/repr/to_public/issue",
+    "commerce-ops 受影响测试、product-core 四个受影响测试文件全部通过；git diff --check 与 allowlist 检查通过，提交当前临时分支",
+    "不读取或修改正式 workspace/state/secrets、日志、媒体或渠道数据；交付报告不得输出任何真实凭据"
+  ]
+}
