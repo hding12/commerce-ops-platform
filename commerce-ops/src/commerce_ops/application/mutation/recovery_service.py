@@ -121,6 +121,7 @@ from ..contracts import (
     ConfigurationError,
     InvalidArgumentError,
     InvalidStateError,
+    NotFoundError,
     MutationJournalRecord,
     MutationJournalRepository,
     MutationStatus,
@@ -396,6 +397,32 @@ class MutationRecoveryService:
         for candidate in candidates:
             items.append(self._recover_candidate(candidate))
         return MutationRecoverySummary(items=tuple(items))
+
+    # ------------------------------------------------------------ recover_one
+
+    def recover_one(self, mutation_id: str) -> MutationRecoveryItemResult:
+        """按 ``mutation_id`` 对单条 journal 做与 ``recover_pending`` 完全一致的
+        确定性恢复，返回该条的 ``MutationRecoveryItemResult``（供 Intake APPLYING
+        重试入口使用）。
+
+        与 ``recover_pending`` 的唯一差别在候选来源：本入口**不**调用
+        ``list_pending``，而是先对 ``mutation_id`` 严格清洗校验（非字符串 / 空 /
+        含控制字符 → ``InvalidArgumentError``），再按 id 直接读取候选；记录缺失
+        → 抛稳定 ``NotFoundError`` 且**不进入**全局写锁。候选存在后复用同一
+        ``_recover_candidate``：独立全局写锁区间、锁内按 id 重读 journal、证据
+        收集 + ``decide_recovery``、``resume_success`` / ``mark_needs_review``
+        动作、锁外 best-effort 暂存清理——**不复制第二套恢复实现**，completed /
+        needs_review / skipped / failed 语义与未知编程异常 fail-fast 语义与
+        ``recover_pending`` 逐条处理完全一致。
+        """
+        cleaned = clean_required_token(mutation_id, field="mutation_id")
+        candidate = self._journal_repository.get(cleaned)
+        if candidate is None:
+            raise NotFoundError(
+                "no mutation journal found for the requested mutation_id",
+                details={"field": "mutation_id", "reason": "not_found"},
+            )
+        return self._recover_candidate(candidate)
 
     # ------------------------------------------------------------ 单条候选
 

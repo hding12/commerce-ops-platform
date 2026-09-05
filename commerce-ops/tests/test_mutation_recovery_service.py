@@ -75,6 +75,7 @@ from commerce_ops.application.contracts import (
     InvalidArgumentError,
     InvalidStateError,
     MutationJournalRecord,
+    NotFoundError,
     MutationStatus,
     RevisionMetadata,
     RevisionSnapshot,
@@ -1685,3 +1686,194 @@ def test_worker_and_cli_contexts_flow_through_completion() -> None:
     assert audit_event.actor == "system:startup-recovery"
     assert audit_event.triggered_by == "bob"
     assert completed_at == _at(100) and held is True
+
+
+# ---------------------------------------------------------------------------
+# 10. recover_one：单条定向恢复入口（复用 _recover_candidate，不另写恢复算法）
+# ---------------------------------------------------------------------------
+
+
+def test_recover_one_completes_ready_to_commit_reusing_candidate_flow() -> None:
+    """recover_one 命中一条 pending 候选时复用 _recover_candidate 的完整流程：
+    独立全局写锁、锁内按 id 重读、证据 + decide_recovery、resume_success、锁外
+    best-effort 清理；绝不调用 list_pending；返回单条 completed item。"""
+    service, rig = _rig(clock_values=[_at(100)])
+    journal, intent, staged = _seed_ready(rig)
+    expected_metadata = _metadata_for(intent, journal)
+    expected_audit = _audit_for(intent, journal)
+
+    item = service.recover_one(journal.mutation_id)
+
+    assert isinstance(item, MutationRecoveryItemResult)
+    assert item.status is MutationRecoveryStatus.COMPLETED
+    assert item.reason_code == "ready_to_commit"
+    assert item.completed_at == _at(100)
+    assert item.cleanup_warning is False
+    # 复用 _recover_candidate：一次锁内重读 + 一次 resume + 锁外 discard
+    assert rig.journal.list_calls == 0  # 定向入口不扫描 list_pending
+    events = [name for name, _ in rig.trace]
+    assert events == [
+        "journal.get",          # 锁外按 id 发现候选
+        "lock.enter",
+        "journal.get",          # 锁内重读 journal
+        "intent.get",
+        "snapshot.get_staged",
+        "snapshot.get",
+        "metadata.get",
+        "audit.get",
+        "promote",
+        "clock.now",
+        "resume",
+        "lock.exit",
+        "discard",
+    ]
+    assert rig.uow.resume_calls == [(expected_metadata, expected_audit, _at(100), True)]
+    assert rig.lock.enters == 1 and rig.lock.exits == 1 and rig.lock.held is False
+    assert rig.journal.store[journal.mutation_id].status is MutationStatus.COMPLETED
+    assert rig.files.discarded == [(journal.payload_ref, False)]
+
+
+def test_recover_one_matches_recover_pending_semantics_for_same_candidate() -> None:
+    """同一 pending 记录经 recover_one 与 recover_pending 得到完全一致的单条结果
+    （保证定向入口与全量恢复共享同一恢复实现与语义）。"""
+    # 两个独立 rig，避免 recover_one 与 recover_pending 相互污染状态
+    one_service, one_rig = _rig(clock_values=[_at(100)])
+    _, one_intent = _seed_durable(one_rig, mutation_id="mut-0001")
+    sweep_service, sweep_rig = _rig(clock_values=[_at(100)])
+    _, sweep_intent = _seed_durable(sweep_rig, mutation_id="mut-0001")
+
+    one_item = one_service.recover_one("mut-0001")
+    (sweep_item,) = sweep_service.recover_pending().items
+
+    assert one_item.status is sweep_item.status is MutationRecoveryStatus.COMPLETED
+    assert one_item.reason_code == sweep_item.reason_code == "durable_complete"
+    assert one_item.completed_at == sweep_item.completed_at == _at(100)
+    assert one_item.cleanup_warning is sweep_item.cleanup_warning is False
+    # 两条路径走同一 resume_success 复核既有 metadata/audit 后完成
+    assert one_rig.uow.resume_calls == sweep_rig.uow.resume_calls
+    assert one_rig.files.discarded == sweep_rig.files.discarded
+
+
+def test_recover_one_not_found_raises_stable_not_found_without_lock() -> None:
+    """记录不存在：抛稳定 NotFoundError，且不进入写锁、不调用 list_pending、
+    不读任何证据。"""
+    service, rig = _rig(clock_values=[])
+    with pytest.raises(NotFoundError) as exc:
+        service.recover_one("mut-does-not-exist")
+    assert exc.value.details == {"field": "mutation_id", "reason": "not_found"}
+    assert rig.lock.enters == 0 and rig.lock.exits == 0 and rig.lock.held is False
+    assert rig.journal.list_calls == 0
+    # 只有一次锁外按 id 的读取尝试；未进入任何恢复动作
+    assert rig.trace == [("journal.get", False)]
+    assert rig.files.promoted == [] and rig.uow.resume_calls == []
+    assert rig.journal.mark_calls == []
+
+
+def test_recover_one_rejects_invalid_mutation_id_before_any_read() -> None:
+    """mutation_id 严格清洗：非字符串 / 空 / 纯空白 / 含控制字符 → InvalidArgumentError，
+    在按 id 读取与写锁之前直接拒绝。"""
+    service, rig = _rig(clock_values=[])
+    for bad in (None, "", "   ", "mut\n0001", "mut\x00x", 123):
+        with pytest.raises(InvalidArgumentError) as exc:
+            service.recover_one(bad)  # type: ignore[arg-type]
+        assert exc.value.details["field"] == "mutation_id"
+    assert rig.lock.enters == 0 and rig.lock.exits == 0 and rig.lock.held is False
+    assert rig.journal.list_calls == 0
+    assert rig.trace == []  # 校验失败 → 零读取、零锁、零写入
+
+
+def test_recover_one_concurrent_terminal_between_discovery_and_lock_is_skipped() -> None:
+    """并发终态代表例：候选在锁外按 id 发现后、锁内重读前已被另一合规执行者转为
+    终态 → skipped/already_resolved，不重读证据、不重复写、零时钟。"""
+    service, rig = _rig(clock_values=[])
+    journal, intent, staged = _seed_ready(rig)
+    resolved = journal.mark_completed(completed_at=_at(5))
+    call = {"count": 0}
+
+    def racing_get(mutation_id: str) -> MutationJournalRecord | None:
+        call["count"] += 1
+        held = rig.lock.held
+        if call["count"] == 1:
+            assert held is False  # 锁外发现
+            result: MutationJournalRecord | None = rig.journal.store.get(mutation_id)  # 仍 pending
+        else:
+            assert held is True  # 锁内重读
+            result = resolved  # 已是另一执行者的终态
+        rig.trace.append(("journal.get", held))
+        return result
+
+    rig.journal.get = racing_get  # type: ignore[method-assign]
+    item = service.recover_one(journal.mutation_id)
+
+    assert item.status is MutationRecoveryStatus.SKIPPED
+    assert item.reason_code == "already_resolved"
+    assert item.completed_at is None
+    assert item.cleanup_warning is False
+    # 锁外按 id 发现一次 + 锁内重读一次；之后直接结束：不重读证据、零时钟
+    assert call["count"] == 2
+    events = [name for name, _ in rig.trace]
+    assert events == ["journal.get", "lock.enter", "journal.get", "lock.exit"]
+    assert "intent.get" not in events and "snapshot.get" not in events
+    assert rig.clock.calls == []
+    assert rig.files.promoted == [] and rig.uow.resume_calls == []
+    assert rig.journal.mark_calls == [] and rig.files.discarded == []
+    # 本服务零写入：终态视图原样保留、存储仍为另一执行者写入前的 pending（本服务未触碰）
+    assert rig.journal.store[journal.mutation_id].status is MutationStatus.PENDING
+
+
+def test_recover_one_terminal_already_persisted_is_skipped_without_rewrite() -> None:
+    """记录已是终态（不再 pending）：skipped/already_resolved，不重读证据、不重复写。"""
+    service, rig = _rig(clock_values=[])
+    journal, intent, staged = _seed_ready(rig)
+    rig.journal.store[journal.mutation_id] = journal.mark_completed(completed_at=_at(5))
+
+    item = service.recover_one(journal.mutation_id)
+
+    assert item.status is MutationRecoveryStatus.SKIPPED
+    assert item.reason_code == "already_resolved"
+    events = [name for name, _ in rig.trace]
+    assert events == [
+        "journal.get",
+        "lock.enter",
+        "journal.get",
+        "lock.exit",
+    ]
+    assert rig.files.promoted == [] and rig.uow.resume_calls == []
+    assert rig.journal.mark_calls == [] and rig.files.discarded == []
+    assert rig.journal.store[journal.mutation_id].status is MutationStatus.COMPLETED  # 原样保留
+
+
+def test_recover_one_needs_review_and_fail_fast_match_recover_pending() -> None:
+    """pending 冲突语义与未知异常 fail-fast 语义与 recover_pending 逐条处理一致。"""
+    # needs_review：staged 内容哈希冲突 → 稳定 reason 标记，冲突证据保留
+    service, rig = _rig(clock_values=[_at(50)])
+    journal, intent, staged = _seed_ready(rig)
+    conflicting = StagedRevisionArtifact(
+        payload_ref=journal.payload_ref,
+        product_key=intent.product_key,
+        revision_id=intent.revision_id,
+        product_sha256="b" * 64,
+        media_manifest_sha256=intent.media_manifest_sha256,
+    )
+    rig.files.staged[journal.payload_ref] = conflicting
+    item = service.recover_one(journal.mutation_id)
+    assert item.status is MutationRecoveryStatus.NEEDS_REVIEW
+    assert item.reason_code == "staged_hash_conflict"
+    stored = rig.journal.store[journal.mutation_id]
+    assert stored.status is MutationStatus.NEEDS_REVIEW
+    assert stored.needs_review_reason == "staged_hash_conflict"
+    assert rig.journal.mark_calls == [(journal.mutation_id, "staged_hash_conflict", _at(50), True)]
+    assert rig.files.discarded == []
+    assert rig.lock.enters == 1 and rig.lock.exits == 1 and rig.lock.held is False
+
+    # fail-fast：未知非 CommerceOpsError 直接传播，锁已释放、不标记不清理
+    service2, rig2 = _rig(clock_values=[])
+    journal2, _intent2, _staged2 = _seed_ready(rig2)
+    rig2.intents.error_for[journal2.mutation_id] = RuntimeError("boom-recover-one")
+    with pytest.raises(RuntimeError) as exc:
+        service2.recover_one(journal2.mutation_id)
+    assert "boom-recover-one" in str(exc.value)
+    assert rig2.journal.store[journal2.mutation_id].status is MutationStatus.PENDING
+    assert rig2.journal.mark_calls == []
+    assert rig2.files.discarded == []
+    assert rig2.lock.enters == 1 and rig2.lock.exits == 1 and rig2.lock.held is False
