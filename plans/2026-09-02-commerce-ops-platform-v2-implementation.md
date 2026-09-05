@@ -440,4 +440,4 @@ Stage 7 Barrier 即 V2 最终验收：任何一项不通过，不执行 `enable-
 
 ## 12. 立即下一步
 
-Stage 0、Stage 1 与 Stage 2 已通过 Codex 严格验收，累计能力进度为 36%。Stage 3 已完成 S3-01 product-ingest 包装化、S3-02 AI Provider/Profile，以及 S3-03A Intake Session/Proposal 纯 Application 合同、canonical codec 与审核编辑状态机；S3-03 整体仍在实施中。恢复实施后先并行推进 S3-03B SQLite 临时态仓储与 S3-03C Proposal 确定性编译，再串行完成 S3-03D 组合服务和集成门禁；不得越过 Proposal/Review/Apply 边界直接让 AI 修改正式商品、成本、价格、库存或发布决定。
+Stage 0、Stage 1 与 Stage 2 已通过 Codex 严格验收，累计 Stage Gate 能力进度为 36%。截至 2026-09-06，S3-01、S3-02、S3-03 已完成，顶层子项 22/39；IntakeApplyService、持久检查点、初始主图原子提交和恢复链路已验收，平台全量 3064 passed。按用户要求完成当前小项后暂停。恢复后推进 S3-04 网页入库与 API，再做 Stage 3 真实浏览器 Barrier；不得让 AI 直接修改正式商品、成本、价格、库存或发布决定。

@@ -59,7 +59,7 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 
 - 所有开发与自动测试显式设置临时 `COMMERCE_OPS_DATA_ROOT` 与 `COMMERCE_OPS_SECRETS_ROOT`。
 - 生产写门禁：见上节；服务重启不能绕过 enable-writes。
-- 测试入口：平台包 `uv run --project commerce-ops pytest -q`；各项目保留既有测试命令；Stage 0 安全扫描测试 `python -m unittest discover -s scripts/security/tests -v`。执行范围和频次统一遵循下文分层门禁，阶段性全量回归按实施计划执行。
+- 测试入口：从仓库根运行平台包测试必须显式限定 `uv run --project commerce-ops pytest -q commerce-ops/tests`；`--project` 不会替 pytest 切换工作目录，禁止省略测试路径而误收集其他项目或旧 workspace。各项目保留既有测试命令；Stage 0 安全扫描测试 `python -m unittest discover -s scripts/security/tests -v`。执行范围和频次统一遵循下文分层门禁，阶段性全量回归按实施计划执行。
 - 新页面、信息架构调整和主要交互设计必须先使用 `ui-ux-pro-max` 与 `frontend-design` 完成设计审查。既有设计内的文案、样式小修复和局部交互缺陷按需使用 Skill，无需重复完整设计流程；涉及 Web 行为仍须真实浏览器验证。
 - Web 能力必须经**真实浏览器**点击/输入/上传/拖拽/刷新持久化验证；HTML 字符串断言只能作为低层测试。
 - 新增业务行为和缺陷修复优先先写能复现问题的失败测试；纯文档、格式或可逆低影响改动无需为形式新增测试。Codex 按分层门禁审查补丁、越界写入、测试证据与相关浏览器交互。

@@ -1,15 +1,15 @@
 # Commerce Ops Platform V2 全局进度
 
-> 更新时间：2026-09-05
+> 更新时间：2026-09-06
 >
 > 统计口径：只有子项经过 Codex 严格验收并合入 `main` 后才记为完成。Pi Session 的 `completed`、任务运行器的 `ready_for_codex_review`、测试代理报告均不直接计入完成。
 
 ## 1. 全局摘要
 
 - Stage Gate 能力进度：`36%`。Stage 0、Stage 1、Stage 2 已完整通过阶段 Barrier。
-- 子项进度：`21/39`。
-- 当前阶段：Stage 3 商品入库与远端 AI，`2/4`；S3-03 正在实施。
-- 当前执行波次：S3-01 product-ingest 包装化、S3-02 AI Provider/Profile 已完成；S3-03A 已冻结 Intake Session/Proposal 合同、canonical codec 与审核编辑状态机。恢复后推进 S3-03B/C，再完成 S3-03D 集成门禁。
+- 子项进度：`22/39`。
+- 当前阶段：Stage 3 商品入库与远端 AI，`3/4`；S3-03 已完成，Stage 3 整体尚未通过浏览器 Barrier。
+- 当前执行波次：审核稿仓储、确定性编译、初始主图原子提交、检查点恢复与 IntakeApplyService 已接通并验收。按用户要求暂停；下一项为 S3-04 网页入库与 API，不自动派发。
 - 并发策略：上限 6 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
@@ -19,7 +19,7 @@
 | 0 | Git 与安全基线 | 3 | 3 | 已通过 Barrier | 无 |
 | 1 | 统一平台内核 | 12 | 12 | 已通过 Barrier | 无 |
 | 2 | 商品模型与迁移器 | 4 | 4 | 已通过 Barrier | 无 |
-| 3 | 商品入库与 AI | 4 | 2 | 进行中 | S3-03A 已完成；下一步 S3-03B/C，随后 S3-03D |
+| 3 | 商品入库与 AI | 4 | 3 | 暂停 | S3-03 已完成；下一步 S3-04 Web/API |
 | 4 | 图片管理 | 3 | 0 | 未开始 | S4-01，等待 Stage 3 Barrier |
 | 5 | 库存与成本 | 3 | 0 | 未开始 | S5-01，等待 Stage 4 Barrier |
 | 6 | 渠道运营 | 5 | 0 | 未开始 | S6-01，等待 Stage 5 Barrier |
@@ -61,8 +61,12 @@ Stage 2 Barrier：commerce-ops `2230 passed`；product-core app `236 passed`；p
 | --- | --- | --- | --- |
 | S3-01 | product-ingest 包装化与确定性 Intake | 已完成 | 已合入 `main`；上传门禁、路径/类型/几何校验、隔离区与 canonical manifest 已通过定向和主线回归 |
 | S3-02 | AI Provider/Profile 与安全调用边界 | 已完成 | 已合入 `main`；LM Studio/OpenAI-compatible、Profile、Schema、敏感边界与无自动重试策略已通过定向和主线回归 |
-| S3-03 | Proposal/Review/Apply | 进行中 | S3-03A 纯 Application 合同、canonical codec 与审核编辑状态机已通过严格验收；S3-03B/C/D 待完成 |
-| S3-04 | Web/API 商品入库 | 未开始 | 等待 S3-03 Barrier |
+| S3-03 | Proposal/Review/Apply | 已完成 | A/B/C/D 已合入；D3 `1eb19a2`、修复 `95c6524`；217 定向/集成，主线 48 入库测试，平台全量 3064 passed |
+| S3-04 | Web/API 商品入库 | 未开始 | S3-03 已验收，等待用户恢复 |
+
+本轮收尾（2026-09-06）：1 个 Pi Session，首轮验收退回 1 次，修复清理失败错误呈现、并发已完成分支及重放身份检查。测试仅使用临时数据根；未调用生产 API。Session 分支与合并后主线 tree 一致，修改范围限于合同 4 个文件。入库网页、真实浏览器验收及 Stage 3 整体 Barrier 尚未完成。
+
+规则效果样本暂为 1 个交付单元，不宣称效率提升。已观察到两项额外成本：受控 merge 不支持多提交（本次由主代理按顺序 cherry-pick，保留修复历史）；旧测试命令未指定目录导致跨项目误收集，退出码 2，修正路径后平台全量通过。已在根 AGENTS.md 修正命令。未获可靠实际审批/用量/暂停时长数据，不估算。
 
 ## 6. 更新规则
 
