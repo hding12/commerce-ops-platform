@@ -1,0 +1,56 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-05-v2-s3-01-product-ingest-package",
+  "project_dir": "product-ingest",
+  "objective": "实现 V2 S3-01 product-ingest 包装化：新增可被 Application 直接导入的 src/product_ingest 包，把网页上传的显式文件内容安全复制到临时隔离区，完成确定性路径、类型、解码、方向、尺寸、去重、元数据清理和 canonical manifest；保留 legacy 根模块兼容，不实现 AI、Web、正式 Apply 或目录文本主入口。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "product-ingest/pyproject.toml",
+    "product-ingest/src/product_ingest/__init__.py",
+    "product-ingest/src/product_ingest/contracts.py",
+    "product-ingest/src/product_ingest/intake.py",
+    "product-ingest/src/product_ingest/media.py",
+    "product-ingest/src/product_ingest/manifest.py",
+    "product-ingest/tests/test_v2_intake_contracts.py",
+    "product-ingest/tests/test_v2_intake_media.py",
+    "product-ingest/tests/test_v2_intake_manifest.py",
+    "product-ingest/tests/test_legacy_import_compatibility.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "commerce-ops",
+    "product-core",
+    "mercado-ops",
+    "paris-ops",
+    "product-ingest/raw_ingest.py",
+    "product-ingest/media_pipeline.py",
+    "product-ingest/manifest_builder.py",
+    "product-ingest/ingest_pipeline.py",
+    "product-ingest/llm_client.py",
+    "product-ingest/product_core_adapter.py",
+    "product-ingest/scripts"
+  ],
+  "verification_commands": [
+    ["uv", "run", "--project", "product-ingest", "pytest", "-q", "product-ingest/tests/test_v2_intake_contracts.py", "product-ingest/tests/test_v2_intake_media.py", "product-ingest/tests/test_v2_intake_manifest.py", "product-ingest/tests/test_legacy_import_compatibility.py"],
+    ["uv", "run", "--project", "product-ingest", "pytest", "-q", "product-ingest/tests"]
+  ],
+  "acceptance_criteria": [
+    "先写失败测试再实现；测试只用 tmp_path 和内存生成的合成图片，不读取正式 workspace/state、secrets、日志或原始商品媒体，不访问网络",
+    "严格遵守 plans/2026-09-05-v2-stage3-intake-ai-interface-contract.md 第 2 节；公开 frozen DTO、枚举、稳定问题码与 canonical manifest，不把绝对 staging 路径或文件 bytes 序列化进 manifest",
+    "调用方传入客户端相对路径、声明 MIME 和 bytes；模块不得遍历用户目录、读取目录文本、调用 shell/CLI/LLM/product-core/commerce-ops 或正式数据根",
+    "路径门禁拒绝绝对路径、dot/dotdot、空段、反斜杠、NUL、重名歧义、staging symlink/非空根和任何 resolved path 逃逸；公开错误不回显服务器绝对路径或 bytes",
+    "只接受完整解码且扩展名、声明 MIME、Pillow 检测格式一致的 JPEG/PNG/WebP；拒绝 GIF/SVG/HEIC/TIFF、截断/伪装/空文件；应用 EXIF 方向后校验 width<=height 且最小边>=800",
+    "生成供 AI 使用的隔离副本时保持应用方向后的像素尺寸，不裁剪、不缩放、不放大、不降分辨率，并剥离 EXIF/ICC/设备/定位等元数据；写文件采用临时文件加原子 replace，失败不留部分文件",
+    "批次限制明确覆盖文件数、单文件大小和总大小；合格与不合格文件可同批返回，拒绝项不写盘；无合格项返回稳定结果而非访问其他数据源",
+    "SHA-256 完全一致素材只存一份并保留 duplicate_of；感知哈希相近只产生 warning 且两份都保留；输出顺序由输入顺序和稳定媒体 ID 决定",
+    "pyproject 增加标准 build-system、src package discovery 和 pytest dev 依赖，但不新增网络/AI/Web 依赖；现有根模块导入与 legacy tests 保持通过",
+    "定向与 product-ingest 全量测试退出码 0；执行 git diff --check 与 allowlist/forbidden 检查；交付修改清单、命令退出码、已知风险和敏感路径未读写声明，不宣称 Codex 最终验收"
+  ]
+}

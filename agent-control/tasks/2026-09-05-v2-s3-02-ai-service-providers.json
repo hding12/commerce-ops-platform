@@ -1,0 +1,59 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-05-v2-s3-02-ai-service-providers",
+  "project_dir": "commerce-ops",
+  "objective": "实现 V2 S3-02 统一 AI Application Service、Profile 快照和 LM Studio/OpenAI-compatible Provider：只接收受控文本、JSON 上下文和媒体 bytes，单次调用、严格结构化输出、禁止字段过滤、credential_ref 延迟解析；不实现 Intake Repository、Web、Worker、正式 Apply 或真实网络测试。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/ai/__init__.py",
+    "commerce-ops/src/commerce_ops/application/ai/contracts.py",
+    "commerce-ops/src/commerce_ops/application/ai/service.py",
+    "commerce-ops/src/commerce_ops/application/ai/validation.py",
+    "commerce-ops/src/commerce_ops/infrastructure/ai/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/ai/openai_compatible.py",
+    "commerce-ops/tests/test_ai_contracts.py",
+    "commerce-ops/tests/test_ai_service.py",
+    "commerce-ops/tests/test_openai_compatible_provider.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-ingest",
+    "product-core",
+    "mercado-ops",
+    "paris-ops",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "commerce-ops/src/commerce_ops/web",
+    "commerce-ops/src/commerce_ops/worker",
+    "commerce-ops/src/commerce_ops/cli",
+    "commerce-ops/src/commerce_ops/application/intake",
+    "commerce-ops/src/commerce_ops/application/product",
+    "commerce-ops/src/commerce_ops/application/mutation",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite",
+    "commerce-ops/src/commerce_ops/infrastructure/files"
+  ],
+  "verification_commands": [
+    ["uv", "run", "--project", "commerce-ops", "pytest", "-q", "commerce-ops/tests/test_ai_contracts.py", "commerce-ops/tests/test_ai_service.py", "commerce-ops/tests/test_openai_compatible_provider.py"],
+    ["uv", "run", "--project", "commerce-ops", "pytest", "-q", "commerce-ops/tests"]
+  ],
+  "acceptance_criteria": [
+    "先写失败测试再实现；严格遵守 plans/2026-09-05-v2-stage3-intake-ai-interface-contract.md 第 3 节；测试使用注入 fake transport/credential resolver，不访问网络、不读取 secrets 或正式数据",
+    "Application 层提供不可变 ProfileSnapshot、AiRunRequest、受控媒体、成功/失败 AiRunResult、Provider/CredentialResolver/OutputValidator Port；公开序列化不得包含媒体 bytes、API key、任意路径或异常 repr",
+    "Profile 固定 profile key、task type、provider kind、base_url、model、JSON-safe 参数、prompt/schema 版本、text/vision 能力和可选 credential_ref；拒绝未知 provider、非 HTTPS remote URL、带 userinfo/query/fragment 的 base URL和非有限参数；LM Studio 只允许显式 loopback HTTP/HTTPS",
+    "AiRunRequest 不接受 Path/文件名/任意文件句柄，只接收显式 bytes、受支持 MIME、SHA-256 和 JSON-safe 上下文；vision 不支持时带媒体必须在调用前失败",
+    "AiService 每个 run 恰调用 Provider 一次；不 retry、不切模型、不降级、不 sleep；Provider/timeout/invalid JSON/schema 失败返回明确终态并保留原始响应文本，不产生 Proposal，不覆盖任何外部状态",
+    "模型响应只接受单个严格 JSON object，拒绝 markdown fence、尾随内容、重复键、NaN/Infinity、非 object；Schema 通过注入的纯 validator 执行并返回稳定字段问题",
+    "在 Schema 验证前递归移除 price/cost/stock/inventory/publish/publish_decision 等禁止决策字段并记录稳定 warning，禁止字段不得出现在 Proposal；不得因大小写或嵌套绕过",
+    "OpenAI-compatible Provider 通过注入 Transport 发送 /chat/completions 请求，支持 text 与 image data URL；显式 timeout 原样传递；Remote 仅在调用瞬间按 credential_ref 解析 Bearer key，LM Studio 无 credential_ref 时不发送 Authorization",
+    "HTTP 请求、Profile 快照、结果和异常中不持久化或公开 API key；CredentialResolver 错误公开为稳定配置失败且不回显 ref/key；Provider 不打开文件、不遍历目录、不导入渠道 adapter、Repository、shell 或数据库",
+    "代表性测试覆盖 LM Studio/Remote、text/vision、能力拒绝、一次调用、timeout、transport error、坏 JSON/Schema、原稿保留、嵌套禁止字段过滤、secret 非泄漏和参数确定性；不做 fuzz/万级随机",
+    "定向与 commerce-ops/tests 全量测试退出码 0；执行 git diff --check 与 allowlist/forbidden 检查；交付修改清单、命令退出码、已知风险和敏感路径未读写声明，不宣称 Codex 最终验收"
+  ]
+}
