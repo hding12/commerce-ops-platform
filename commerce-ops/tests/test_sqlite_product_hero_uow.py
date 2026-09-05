@@ -7,6 +7,11 @@
   SKU intent 在**同一 BEGIN IMMEDIATE 事务**保存 canonical Hero intent
   （``product_initial_hero_intents``），任一写边界注入失败整体回滚（不留下单侧
   记录）；None 保持既有普通 Product Apply / V1 迁移行为（零 Hero 业务行）。
+  写入前（连接数据库前、零 IO）先做输入一致性校验：intent / SKU request /
+  Hero intent 的 product_key 三者一致且 Hero bindings 与 SKU request 的完整
+  Variant 集合完全一致（无缺失/额外/重复）——输入不一致抛稳定
+  ``InvalidArgumentError``（不回显动态值），零写入（不落库成无法 finalize 的
+  pending 记录）。
 - ``SQLiteProductApplyIntentRepository`` 同时满足 ``ProductApplyHeroIntentRepository``
   runtime Protocol：``get_hero_intent`` 按 mutation_id 严格读取 canonical Hero
   intent（不存在返回 None；损坏、非 canonical、缺失配对关系全部 fail-closed 为
@@ -498,6 +503,105 @@ def test_create_product_pending_rejects_invalid_hero_intent(db_path) -> None:
         )
     assert exc.value.details == {"field": "hero_intent", "reason": "invalid_type"}
     assert _count(db_path, _HERO_INTENT_TABLE) == 0
+
+
+def _assert_pending_tables_zero(db_path: str) -> None:
+    """输入一致性校验失败必须发生在任何持久化之前：pending 四联全部为零。"""
+    assert _count(db_path, "mutation_journal") == 0
+    assert _count(db_path, "mutation_intents") == 0
+    assert _count(db_path, "product_apply_intents") == 0
+    assert _count(db_path, _HERO_INTENT_TABLE) == 0
+
+
+def test_create_product_pending_rejects_inconsistent_product_keys_before_write(db_path) -> None:
+    """写入前输入一致性：Hero intent 存在时 intent / SKU request / Hero intent 的
+    product_key 必须三者一致——任一不一致抛稳定 InvalidArgumentError 且零写入
+    （不得伪装成 corrupt_stored_record、不回显动态值）。"""
+    database = _migrated_database(db_path)
+    uow = SQLiteMutationUnitOfWork(database)
+    # SKU request 的 product_key 与 Mutation intent 不一致。
+    with pytest.raises(InvalidArgumentError) as exc:
+        uow.create_product_pending(
+            _intent(),
+            _journal(),
+            _artifact(),
+            _request(product_id="pid-cal-0002", product_key="cal-0002"),
+            hero_intent=_hero_intent(),
+        )
+    assert exc.value.details == {"field": "sku_request", "reason": "product_key_mismatch"}
+    _assert_pending_tables_zero(db_path)
+    # Hero intent 的 product_key 与 Mutation intent 不一致。
+    with pytest.raises(InvalidArgumentError) as exc:
+        uow.create_product_pending(
+            _intent(),
+            _journal(),
+            _artifact(),
+            _request(),
+            hero_intent=_hero_intent(product_key="cal-0002"),
+        )
+    assert exc.value.details == {"field": "hero_intent", "reason": "product_key_mismatch"}
+    _assert_pending_tables_zero(db_path)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "bindings"),
+    [
+        # 缺少 Variant：SKU 有 v-1/v-2 而 Hero 只绑 v-1。
+        ("missing_variant", (_hero_binding("v-1", _SHA_A),)),
+        # 额外 Variant：Hero 多绑 SKU 之外的 v-9。
+        (
+            "extra_variant",
+            (
+                _hero_binding("v-1", _SHA_A),
+                _hero_binding("v-2", _SHA_B),
+                _hero_binding("v-9", _SHA_A),
+            ),
+        ),
+        # 重复绑定：同一 Variant 出现两次（DTO 允许构造，UoW 必须拒绝）。
+        (
+            "duplicate_variant",
+            (
+                _hero_binding("v-1", _SHA_A),
+                _hero_binding("v-1", _SHA_B),
+                _hero_binding("v-2", _SHA_B),
+            ),
+        ),
+    ],
+)
+def test_create_product_pending_rejects_nonmatching_hero_binding_coverage(
+    db_path, case_id: str, bindings: tuple[HeroVersionBinding, ...]
+) -> None:
+    """写入前输入一致性：Hero bindings 的 variant_id 集合必须与 SKU request 的完整
+    Variant 集合完全一致（无缺失、额外、重复）——不一致抛稳定 InvalidArgumentError
+    且四联零写入（不落库成无法 finalize 的 pending）。"""
+    del case_id
+    database = _migrated_database(db_path)
+    uow = SQLiteMutationUnitOfWork(database)
+    with pytest.raises(InvalidArgumentError) as exc:
+        uow.create_product_pending(
+            _intent(),
+            _journal(),
+            _artifact(),
+            _request(),
+            hero_intent=_hero_intent(bindings=bindings),
+        )
+    assert exc.value.details == {"field": "hero_intent", "reason": "variant_coverage_mismatch"}
+    _assert_pending_tables_zero(db_path)
+    rendered = f"{exc.value}"
+    assert "v-9" not in rendered and "v-1" not in rendered
+
+
+def test_create_product_pending_hero_without_sku_request_rejected_before_write(db_path) -> None:
+    """Hero intent 只能随 Product Apply SKU intent 持久化：缺 SKU request 时
+    写入前稳定拒绝且零写入。"""
+    database = _migrated_database(db_path)
+    uow = SQLiteMutationUnitOfWork(database)
+    with pytest.raises(InvalidArgumentError) as exc:
+        uow.create_product_pending(
+            _intent(), _journal(), _artifact(), None, hero_intent=_hero_intent()  # type: ignore[arg-type]
+        )
+    assert exc.value.details == {"field": "sku_request", "reason": "missing"}
+    _assert_pending_tables_zero(db_path)
 
 
 @pytest.mark.parametrize(

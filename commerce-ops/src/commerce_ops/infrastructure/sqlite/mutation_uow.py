@@ -48,7 +48,12 @@ S2-04C2（migration 5 ``product_apply_intents``）Product Apply 扩展与 S3-03D
 - ``create_product_pending(intent, journal, artifact, sku_request,
   hero_intent=None)``：Mutation intent + pending journal + SKU intent +
   （可选）初始 Hero intent 在**同一事务**内原子持久化（None 保持既有普通
-  Product Apply / V1 离线迁移行为——不写任何 Hero 行）。
+  Product Apply / V1 离线迁移行为——不写任何 Hero 行）。带 Hero intent 时在
+  写入前（零 IO）先做输入一致性校验：intent / SKU request / Hero intent 的
+  product_key 三者一致且 Hero bindings 覆盖 SKU request 的完整 Variant 集合
+  （无缺失/额外/重复）；输入不一致抛稳定 ``InvalidArgumentError``（不回显动态
+  值），不落库成永远无法 finalize 的 pending 记录（最终/恢复侧对持久数据的
+  配对漂移仍以 ``corrupt_stored_record`` fail-closed 双重校验）。
 - ``finalize_product_success``：同一事务内读持久 SKU/Hero intent，核对 metadata /
   audit 与确定性预期逐字段一致后，分配 product_number + 全量 SKU + Revision
   metadata + 完成 Audit + journal completed；带 Hero intent 时在**同一事务**内从
@@ -597,7 +602,11 @@ class SQLiteMutationUnitOfWork:
         迁移 Product Apply 无初始主图版本）；非 None 时在同一事务内把 canonical Hero
         intent（``encode_initial_hero_version_intent``）写入 immutable
         ``product_initial_hero_intents`` 行——Hero intent / SKU intent / Mutation
-        intent / pending journal 四者同事务，任一步失败整体回滚。
+        intent / pending journal 四者同事务，任一步失败整体回滚。写入前（连接
+        数据库前、零 IO）先做输入一致性校验：intent / SKU request / Hero intent
+        的 product_key 三者一致且 Hero bindings 覆盖 SKU request 的完整 Variant
+        集合（无缺失/额外/重复）——输入不一致抛稳定 ``InvalidArgumentError``，
+        不落库成永远无法 finalize 的 pending 记录。
         """
         return self._persist_pending(
             intent, journal, artifact, sku_request=sku_request, hero_intent=hero_intent
@@ -661,6 +670,13 @@ class SQLiteMutationUnitOfWork:
             )
         self._require_intent_matches_artifact(intent, artifact)
         self._require_journal_matches_intent(intent, journal)
+        # 写入前（零 IO）输入一致性校验：带初始 Hero intent 的 Product Apply 必须
+        # 在连接数据库/任何写入之前验证 intent/SKU/Hero 三者 product_key 一致且
+        # Hero bindings 覆盖 SKU request 的完整 Variant 集合——输入不一致属调用方
+        # 错误（InvalidArgumentError，稳定 reason，不回显动态值），不得先持久化成
+        # 永远无法 finalize 的 pending 记录。
+        if hero_intent is not None:
+            _require_hero_intent_input_consistent(intent, sku_request, hero_intent)
 
         conn = self._database.connect()
         try:
@@ -1694,6 +1710,54 @@ def _read_hero_version_bindings_locked(
             (hero_version_id,),
         )
     )
+
+
+def _require_hero_intent_input_consistent(
+    intent: MutationIntent,
+    sku_request: SkuAllocationRequest | None,
+    hero_intent: InitialHeroVersionIntent,
+) -> None:
+    """``create_product_pending`` 写入前（连接数据库之前、零 IO）输入一致性校验。
+
+    带初始 Hero intent 的 Product Apply 必须满足：
+
+    - ``sku_request`` 必须存在（Hero intent 只随 Product Apply SKU intent 持久化）；
+    - ``intent.product_key`` / ``sku_request.product_key`` /
+      ``hero_intent.product_key`` 三者一致；
+    - Hero bindings 的 ``variant_id`` 集合与 SKU request 的完整 Variant 集合
+      **完全一致**（无缺失、无额外、无重复——每个 Variant 恰好一条绑定）。
+
+    输入不一致属调用方输入错误：抛稳定 ``InvalidArgumentError``（details 只含
+    固定 ``field`` + ``reason``，**不回显动态值**），不得伪装为存储损坏
+    （``corrupt_stored_record`` 只用于持久化数据的最终/恢复侧双重校验），也不得
+    先落库成永远无法 finalize 的 pending 四联记录。
+    """
+    if sku_request is None:
+        raise InvalidArgumentError(
+            "a product apply with an initial hero intent requires the sku request",
+            details={"field": "sku_request", "reason": "missing"},
+        )
+    if sku_request.product_key != intent.product_key:
+        raise InvalidArgumentError(
+            "sku_request product_key must match the intent product_key",
+            details={"field": "sku_request", "reason": "product_key_mismatch"},
+        )
+    if hero_intent.product_key != intent.product_key:
+        raise InvalidArgumentError(
+            "hero_intent product_key must match the intent product_key",
+            details={"field": "hero_intent", "reason": "product_key_mismatch"},
+        )
+    sku_variant_ids = frozenset(variant.variant_id for variant in sku_request.variants)
+    binding_ids = frozenset(binding.variant_id for binding in hero_intent.bindings)
+    if (
+        len(binding_ids) != len(hero_intent.bindings)
+        or len(sku_variant_ids) != len(sku_request.variants)
+        or binding_ids != sku_variant_ids
+    ):
+        raise InvalidArgumentError(
+            "hero_intent bindings must cover exactly the sku request variants once",
+            details={"field": "hero_intent", "reason": "variant_coverage_mismatch"},
+        )
 
 
 def _require_hero_intent_matches_sku_request(
