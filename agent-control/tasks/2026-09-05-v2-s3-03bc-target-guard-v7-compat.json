@@ -1,0 +1,42 @@
+{
+  "task_id": "2026-09-05-v2-s3-03bc-target-guard-v7-compat",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-05-v2-s3-03bc-target-guard-v7-compat",
+  "objective": "修复 S3-03B migration 7 与既有 Product V1 离线迁移目标守卫的集成兼容：守卫识别 intake_sessions 为当前合法 schema 表，但任何 Intake 业务行在 NEW_EMPTY 或 MATCHING_RUN 目标中仍必须 fail-closed；同步当前 schema 版本断言并恢复全量回归。",
+  "mode": "implementation",
+  "thinking_level": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_service.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_integration.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "**/workspace",
+    "**/secrets",
+    "**/.env",
+    "product-core",
+    "product-ingest",
+    "commerce-ops/src/commerce_ops/application",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite",
+    "commerce-ops/src/commerce_ops/web",
+    "commerce-ops/src/commerce_ops/worker",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "plans",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_product_v1_migration_target_guard.py commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_product_v1_migration_apply_integration.py",
+    "uv run --project commerce-ops python -m compileall -q commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "git diff --check",
+    "git status --short"
+  ],
+  "acceptance_criteria": [
+    "target_guard 的当前 schema 表集合包含 migration 7 新增的 intake_sessions，不再把干净 v7 数据库误判为 schema_mismatch。",
+    "NEW_EMPTY 目标只允许 intake_sessions 为零行；存在任意 Intake 行时稳定拒绝为 unknown_rows，且零写入。",
+    "MATCHING_RUN 续跑目标同样要求 intake_sessions 为零行；混入 Intake 行时稳定拒绝，不能把离线迁移目标与交互入库运行态混用。",
+    "旧 migration 1-6 与 S3-03B migration 7 不被修改；只更新当前版本数量断言和目标守卫测试，不放宽未知表、未知行、路径或维护只读门禁。",
+    "三个 Product V1 migration 相关测试文件全部通过；没有读取或修改正式 state、secrets、媒体和禁止路径。"
+  ]
+}
