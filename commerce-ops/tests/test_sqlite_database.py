@@ -25,11 +25,12 @@ from commerce_ops.infrastructure.sqlite.migrations import SchemaMigration
 _FIXED_TS = "2026-01-01T00:00:00.000000+00:00"
 _HEX64 = "a" * 64
 
-# S3-03B：当前尾部版本为 migration 7（本文件只更新当前尾版本预期，
-# 已发布 v1–v6 的历史断言不改写）。
-_TAIL_MIGRATIONS = (1, 2, 3, 4, 5, 6, 7)
+# S3-03D：当前尾部版本为 migration 8（本文件只更新当前尾版本预期，
+# 已发布 v1–v7 的历史断言不改写）。
+_TAIL_MIGRATIONS = (1, 2, 3, 4, 5, 6, 7, 8)
 _V6_NAME = "create-product-v1-migration-evidence"
 _V7_NAME = "create-intake-sessions"
+_V8_NAME = "create-initial-hero-versions"
 _EVIDENCE_TABLES = {"migration_run_intents", "migration_product_evidence"}
 _EVIDENCE_TRIGGERS = {
     "migration_run_intents_no_rewrite",
@@ -41,6 +42,25 @@ _EVIDENCE_TRIGGERS = {
     "migration_product_evidence_status_transition",
     "migration_product_evidence_terminal_immutable",
     "migration_product_evidence_no_delete",
+}
+
+# S3-03D migration 8 追加的 Hero 表/trigger。
+_HERO_TABLES = {
+    "product_initial_hero_intents",
+    "hero_versions",
+    "hero_version_bindings",
+}
+_HERO_TRIGGERS = {
+    "product_initial_hero_intents_no_update",
+    "product_initial_hero_intents_no_delete",
+    "hero_versions_no_rewrite",
+    "hero_versions_draft_only_insert",
+    "hero_versions_status_transition",
+    "hero_versions_non_draft_frozen",
+    "hero_versions_terminal_no_delete",
+    "hero_version_bindings_draft_parent_insert",
+    "hero_version_bindings_no_update",
+    "hero_version_bindings_draft_parent_delete",
 }
 
 
@@ -217,10 +237,10 @@ def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
     db = SQLiteDatabase(db_path)
     assert db.schema_version() == 0
     assert db.migrate() == _TAIL_MIGRATIONS
-    assert db.schema_version() == 7
+    assert db.schema_version() == 8
     # S1-02 三张表 + S1-05A 两张表 + S1-04C2B 一张表 + S2-02B 三张表
     # + S2-04C2 product_apply_intents + S2-04C3A 迁移运行证据两表
-    # + S3-03B intake_sessions；trigger 不属于 table
+    # + S3-03B intake_sessions + S3-03D 初始 Hero 三表；trigger 不属于 table
     assert _tables(db_path) == {
         "schema_migrations",
         "mutation_journal",
@@ -233,7 +253,7 @@ def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
         "sku_assignments",
         "product_apply_intents",
         "intake_sessions",
-    } | _EVIDENCE_TABLES
+    } | _EVIDENCE_TABLES | _HERO_TABLES
     assert _triggers(db_path) == {
         "audit_events_no_update",
         "audit_events_no_delete",
@@ -245,10 +265,10 @@ def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
         "sku_assignments_no_delete",
         "product_apply_intents_no_update",
         "product_apply_intents_no_delete",
-    } | _EVIDENCE_TRIGGERS
+    } | _EVIDENCE_TRIGGERS | _HERO_TRIGGERS
     assert db.migrate() == ()  # 幂等：重复执行不重复写
     ledger = _ledger(db_path)
-    assert len(ledger) == 7
+    assert len(ledger) == 8
     version, name, checksum = ledger[0]
     assert version == 1
     assert name == "create-mutation-journal-and-product-revisions"
@@ -295,6 +315,13 @@ def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
     assert registered[6].version == 7
     assert checksum == registered[6].checksum
     assert name == registered[6].name
+    # 追加的 migration 8 同样稳定登记（不改写 1-7）。
+    version, name, checksum = ledger[7]
+    assert version == 8
+    assert name == _V8_NAME
+    assert registered[7].version == 8
+    assert checksum == registered[7].checksum
+    assert name == registered[7].name
 
     conn = _raw(db_path)
     try:
@@ -325,7 +352,7 @@ def test_migrate_fails_closed_on_unknown_higher_version(db_path) -> None:
     assert str(db_path) not in str(error)
     assert str(db_path) not in repr(error)
     # fail-closed：台账保持原状，没有部分写入
-    assert [row[0] for row in _ledger(db_path)] == [1, 2, 3, 4, 5, 6, 7, 99]
+    assert [row[0] for row in _ledger(db_path)] == [1, 2, 3, 4, 5, 6, 7, 8, 99]
 
 
 def test_migrate_fails_closed_on_checksum_drift(db_path) -> None:
@@ -441,9 +468,9 @@ def test_concurrent_migrate_is_idempotent_and_both_succeed(db_path) -> None:
 
     assert errors == []
     assert sorted(results) == [(), _TAIL_MIGRATIONS]
-    # 台账只有七行，schema 就绪；再次 migrate 仍幂等
-    assert len(_ledger(db_path)) == 7
-    assert database_a.schema_version() == 7
+    # 台账只有八行，schema 就绪；再次 migrate 仍幂等
+    assert len(_ledger(db_path)) == 8
+    assert database_a.schema_version() == 8
     assert SQLiteDatabase(db_path).migrate() == ()
 
 
@@ -459,14 +486,14 @@ def test_v4_ledger_upgrades_to_v5_and_v5_rerun_is_idempotent(db_path, monkeypatc
     assert db.schema_version() == 4
     assert "product_apply_intents" not in _tables(db_path)
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
-    # v4 -> 当前：只追加缺失的 version 5/6/7，不重放 1-4。
-    assert db.migrate() == (5, 6, 7)
-    assert db.schema_version() == 7
+    # v4 -> 当前：只追加缺失的 version 5/6/7/8，不重放 1-4。
+    assert db.migrate() == (5, 6, 7, 8)
+    assert db.schema_version() == 8
     assert "product_apply_intents" in _tables(db_path)
     assert _EVIDENCE_TABLES <= _tables(db_path)
     ledger = _ledger(db_path)
-    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7]
-    # 已发布 v1-v4 名称/checksum 不改写；v5/v6/v7 登记与注册表一致。
+    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7, 8]
+    # 已发布 v1-v4 名称/checksum 不改写；v5/v6/v7/v8 登记与注册表一致。
     for index, migration in enumerate(real[:4]):
         assert ledger[index][1] == migration.name
         assert ledger[index][2] == migration.checksum
@@ -476,10 +503,12 @@ def test_v4_ledger_upgrades_to_v5_and_v5_rerun_is_idempotent(db_path, monkeypatc
     assert ledger[5][2] == real[5].checksum
     assert ledger[6][1] == real[6].name
     assert ledger[6][2] == real[6].checksum
+    assert ledger[7][1] == real[7].name
+    assert ledger[7][2] == real[7].checksum
     # 重跑幂等：不再新增任何版本，也不写重复台账。
     assert db.migrate() == ()
-    assert len(_ledger(db_path)) == 7
-    assert db.schema_version() == 7
+    assert len(_ledger(db_path)) == 8
+    assert db.schema_version() == 8
 
 
 # ------------------------------------------------------------ migration 2（S1-05A）
@@ -494,12 +523,12 @@ def test_v1_ledger_upgrades_to_current_version_without_reapplying_v1(db_path, mo
     assert db.migrate() == (1,)
     assert db.schema_version() == 1
     monkeypatch.undo()
-    # 升级到当前软件：只应用缺失的 version 2/3/4/5/6/7，不重放 version 1
-    assert db.migrate() == (2, 3, 4, 5, 6, 7)
-    assert db.schema_version() == 7
+    # 升级到当前软件：只应用缺失的 version 2/3/4/5/6/7/8，不重放 version 1
+    assert db.migrate() == (2, 3, 4, 5, 6, 7, 8)
+    assert db.schema_version() == 8
     ledger = _ledger(db_path)
-    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7]
-    # version 1/2/3/4/5/6 的名称与 checksum 未变（已发布 migration 不被改写）
+    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7, 8]
+    # version 1/2/3/4/5/6/7 的名称与 checksum 未变（已发布 migration 不被改写）
     assert ledger[0][1] == real[0].name
     assert ledger[0][2] == real[0].checksum
     assert ledger[1][1] == "create-audit-and-system-state"
@@ -514,6 +543,8 @@ def test_v1_ledger_upgrades_to_current_version_without_reapplying_v1(db_path, mo
     assert ledger[5][2] == real[5].checksum
     assert ledger[6][1] == _V7_NAME
     assert ledger[6][2] == real[6].checksum
+    assert ledger[7][1] == _V8_NAME
+    assert ledger[7][2] == real[7].checksum
     assert _tables(db_path) == {
         "schema_migrations",
         "mutation_journal",
@@ -526,7 +557,7 @@ def test_v1_ledger_upgrades_to_current_version_without_reapplying_v1(db_path, mo
         "sku_assignments",
         "product_apply_intents",
         "intake_sessions",
-    } | _EVIDENCE_TABLES
+    } | _EVIDENCE_TABLES | _HERO_TABLES
 
 
 def test_migrate_fails_closed_on_v2_checksum_drift(db_path) -> None:
@@ -541,7 +572,7 @@ def test_migrate_fails_closed_on_v2_checksum_drift(db_path) -> None:
         db.migrate()
     assert exc_info.value.details == {"reason": "checksum_drift", "version": 2}
     # 台账未被部分改写
-    assert len(_ledger(db_path)) == 7
+    assert len(_ledger(db_path)) == 8
 
 
 def test_migrate_rolls_back_failed_v2_as_whole_batch(db_path, monkeypatch) -> None:
@@ -570,11 +601,11 @@ def test_migrate_rolls_back_failed_v2_as_whole_batch(db_path, monkeypatch) -> No
     assert "system_state" not in _tables(db_path)
     assert _ledger(db_path) == []
     monkeypatch.undo()
-    # 恢复真实注册表后可完整迁移到当前版本（7），不残留半版状态。
+    # 恢复真实注册表后可完整迁移到当前版本（8），不残留半版状态。
     assert db.migrate() == _TAIL_MIGRATIONS
     assert "partial_v2_table" not in _tables(db_path)
     assert {"audit_events", "system_state", "mutation_intents"} <= _tables(db_path)
-    assert [row[0] for row in _ledger(db_path)] == [1, 2, 3, 4, 5, 6, 7]
+    assert [row[0] for row in _ledger(db_path)] == [1, 2, 3, 4, 5, 6, 7, 8]
 
 
 # ------------------------------------------------------------ migration 3（S1-04C2B）
@@ -687,9 +718,9 @@ def _intent_count(path: str) -> int:
 
 def test_migration_registry_is_contiguous_and_frozen() -> None:
     registered = get_migrations()
-    assert [migration.version for migration in registered] == [1, 2, 3, 4, 5, 6, 7]
-    assert len({migration.name for migration in registered}) == 7
-    # v1-v6 历史断言不被削弱：尾部连续追加 v7，前六版保持原样。
+    assert [migration.version for migration in registered] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert len({migration.name for migration in registered}) == 8
+    # v1-v7 历史断言不被削弱：尾部连续追加 v8，前七版保持原样。
     assert registered[3].version == 4
     assert registered[3].name == "create-sku-registry"
     assert registered[4].version == 5
@@ -698,6 +729,8 @@ def test_migration_registry_is_contiguous_and_frozen() -> None:
     assert registered[5].name == _V6_NAME
     assert registered[6].version == 7
     assert registered[6].name == _V7_NAME
+    assert registered[7].version == 8
+    assert registered[7].name == _V8_NAME
     # checksum 只由语句决定：同语句重建得到的 checksum 与注册表一致（稳定性契约）
     rebuilt = tuple(
         SchemaMigration(version=m.version, name=m.name, statements=m.statements)
@@ -764,12 +797,12 @@ def test_v2_ledger_upgrades_to_current_version_without_reapplying_earlier(
     assert db.migrate() == (1, 2)
     assert db.schema_version() == 2
     monkeypatch.undo()
-    # 升级到当前软件：只应用缺失的 version 3/4/5/6/7，不重放 version 1/2
-    assert db.migrate() == (3, 4, 5, 6, 7)
-    assert db.schema_version() == 7
+    # 升级到当前软件：只应用缺失的 version 3/4/5/6/7/8，不重放 version 1/2
+    assert db.migrate() == (3, 4, 5, 6, 7, 8)
+    assert db.schema_version() == 8
     ledger = _ledger(db_path)
-    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7]
-    # 已发布版本 1/2/3/4/5/6 的名称与 checksum 未被改写；version 7 与注册表一致
+    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7, 8]
+    # 已发布版本 1/2/3/4/5/6/7 的名称与 checksum 未被改写；version 8 与注册表一致
     assert ledger[0][1:] == (real[0].name, real[0].checksum)
     assert ledger[1][1:] == (real[1].name, real[1].checksum)
     assert ledger[2][1:] == (real[2].name, real[2].checksum)
@@ -777,6 +810,7 @@ def test_v2_ledger_upgrades_to_current_version_without_reapplying_earlier(
     assert ledger[4][1:] == (real[4].name, real[4].checksum)
     assert ledger[5][1:] == (real[5].name, real[5].checksum)
     assert ledger[6][1:] == (real[6].name, real[6].checksum)
+    assert ledger[7][1:] == (real[7].name, real[7].checksum)
     assert "mutation_intents" in _tables(db_path)
     assert {"sku_counters", "sku_product_allocations", "sku_assignments"} <= _tables(
         db_path
@@ -931,7 +965,7 @@ def test_migrate_fails_closed_on_v3_checksum_drift(db_path) -> None:
         db.migrate()
     assert exc_info.value.details == {"reason": "checksum_drift", "version": 3}
     # 台账未被部分改写
-    assert len(_ledger(db_path)) == 7
+    assert len(_ledger(db_path)) == 8
 
 
 def test_migrate_rolls_back_failed_v3_as_whole_batch(db_path, monkeypatch) -> None:
@@ -958,7 +992,7 @@ def test_migrate_rolls_back_failed_v3_as_whole_batch(db_path, monkeypatch) -> No
     assert db.migrate() == _TAIL_MIGRATIONS
     assert "partial_v3_table" not in _tables(db_path)
     assert "mutation_intents" in _tables(db_path)
-    assert [row[0] for row in _ledger(db_path)] == [1, 2, 3, 4, 5, 6, 7]
+    assert [row[0] for row in _ledger(db_path)] == [1, 2, 3, 4, 5, 6, 7, 8]
 
 
 def test_upgrade_to_v3_failure_keeps_v2_state_intact(db_path, monkeypatch) -> None:
@@ -986,10 +1020,10 @@ def test_upgrade_to_v3_failure_keeps_v2_state_intact(db_path, monkeypatch) -> No
     assert "partial_v3_table" not in _tables(db_path)
     assert "mutation_intents" not in _tables(db_path)
     assert {"audit_events", "system_state"} <= _tables(db_path)
-    # 恢复真实注册表后只追加缺失的 version 3/4/5/6/7（version 3 失败场景仍保持 v2 原状）
-    assert db.migrate() == (3, 4, 5, 6, 7)
-    assert db.schema_version() == 7
-    assert [row[0] for row in _ledger(db_path)] == [1, 2, 3, 4, 5, 6, 7]
+    # 恢复真实注册表后只追加缺失的 version 3/4/5/6/7/8（version 3 失败场景仍保持 v2 原状）
+    assert db.migrate() == (3, 4, 5, 6, 7, 8)
+    assert db.schema_version() == 8
+    assert [row[0] for row in _ledger(db_path)] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert "mutation_intents" in _tables(db_path)
     assert "product_apply_intents" in _tables(db_path)
     assert _EVIDENCE_TABLES <= _tables(db_path)
@@ -1056,8 +1090,8 @@ def test_schema_version_does_not_create_missing_database(db_path) -> None:
     # 已迁移库仍返回正确版本（经只读连接查询）
     db.migrate()
     assert target.exists()
-    assert db.schema_version() == 7
-    assert SQLiteDatabase(db_path).schema_version() == 7
+    assert db.schema_version() == 8
+    assert SQLiteDatabase(db_path).schema_version() == 8
 
 
 def test_schema_version_reads_existing_unmigrated_database(db_path) -> None:

@@ -1342,7 +1342,7 @@ class TestBootstrapExceptionConvergence:
         conn.close()
         result = stack.service().execute(request)
         assert result.status == MigrationApplyStatus.COMPLETED
-        assert _count(stack.database, "schema_migrations") == 7
+        assert _count(stack.database, "schema_migrations") == 8
         assert stack.service().execute(request).status == MigrationApplyStatus.ALREADY_MIGRATED
 
     def test_concurrent_identical_requests_converge(self, stack: Stack) -> None:

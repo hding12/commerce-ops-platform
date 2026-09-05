@@ -109,8 +109,10 @@ _STAGING_FILES: Final[frozenset[str]] = frozenset(
     {"artifact.json", "product.json", "media-manifest.json"}
 )
 
-#: schema_migrations 之外的期望业务表（迁移 1..7 固定词表）。
-#: migration 7 的 ``intake_sessions`` 属交互入库运行态，可被当前软件识别为合法
+#: schema_migrations 之外的期望业务表（迁移 1..8 固定词表）。
+#: migration 7 的 ``intake_sessions`` 与 migration 8 的三张初始主图表
+#: （``product_initial_hero_intents`` / ``hero_versions`` /
+#: ``hero_version_bindings``）属交互入库运行态，可被当前软件识别为合法
 #: schema 表，但不得与离线迁移目标混用（NEW_EMPTY/MATCHING_RUN 均要求零行）。
 _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
     {
@@ -127,6 +129,9 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "migration_run_intents",
         "migration_product_evidence",
         "intake_sessions",
+        "product_initial_hero_intents",
+        "hero_versions",
+        "hero_version_bindings",
     }
 )
 
@@ -605,6 +610,10 @@ class MigrationTargetSqliteFilesGuard:
             "migration_product_evidence",
             # 交互入库运行态：NEW_EMPTY 目标不得携带任何 Intake 行。
             "intake_sessions",
+            # migration 8 初始主图运行态：NEW_EMPTY 目标同样三表零行。
+            "product_initial_hero_intents",
+            "hero_versions",
+            "hero_version_bindings",
         )
         for table in empty_tables:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
@@ -645,11 +654,28 @@ class MigrationTargetSqliteFilesGuard:
         self._require_audit_rows(conn, mutation_ids)
         # MATCHING_RUN 续跑目标同样零 Intake 行：离线迁移目标不得与交互入库运行态混用。
         self._require_no_intake_rows(conn)
+        # MATCHING_RUN 续跑目标同样零初始主图行（migration 8 三表）。
+        self._require_no_hero_rows(conn)
 
     def _require_no_intake_rows(self, conn: sqlite3.Connection) -> None:
         row = conn.execute("SELECT count(*) FROM intake_sessions").fetchone()
         if int(row[0]) != 0:
             _conflict(reason=R_UNKNOWN_ROWS, message="intake sessions must not mix with an offline migration target")
+
+    def _require_no_hero_rows(self, conn: sqlite3.Connection) -> None:
+        """初始主图三表（migration 8）必须零行：初始 Hero intent/版本/绑定属交互
+        入库 Apply 运行态，不得与离线迁移目标混用。"""
+        for table in (
+            "product_initial_hero_intents",
+            "hero_versions",
+            "hero_version_bindings",
+        ):
+            row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+            if int(row[0]) != 0:
+                _conflict(
+                    reason=R_UNKNOWN_ROWS,
+                    message="initial hero rows must not mix with an offline migration target",
+                )
 
     def _require_journal_rows(self, conn: sqlite3.Connection, mutation_ids: set[str]) -> None:
         rows = conn.execute("SELECT mutation_id, operation FROM mutation_journal").fetchall()

@@ -143,6 +143,60 @@ def _count(db: SQLiteDatabase, table: str) -> int:
     return int(row[0])
 
 
+_TS = "2026-01-01T00:00:00.000000+00:00"
+
+
+def _seed_hero_family(db: SQLiteDatabase, kind: str) -> None:
+    """向目标插入一条 migration 8 Hero 族行（version/binding/intent）。
+
+    intent 需要 journal→mutation_intents 祖先链（FK 开）；binding 需要 DRAFT 父版本。
+    """
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            if kind in ("version", "binding"):
+                conn.execute(
+                    "INSERT INTO hero_versions (hero_version_id, product_key,"
+                    " version_name, name_key, status, created_by, created_at,"
+                    " updated_at) VALUES ('hvr-0001', 'cal-0001', '首版主图',"
+                    " '首版主图', 'draft', 'migration-bot', ?, ?)",
+                    (_TS, _TS),
+                )
+            if kind == "binding":
+                conn.execute(
+                    "INSERT INTO hero_version_bindings (hero_version_id, variant_id,"
+                    " sort_order, media_sha256, created_at)"
+                    " VALUES ('hvr-0001', 'var-0001', 0, ?, ?)",
+                    ("a" * 64, _TS),
+                )
+            if kind == "intent":
+                conn.execute(
+                    "INSERT INTO mutation_journal (mutation_id, operation, status,"
+                    " idempotency_key, payload_ref, created_at, updated_at,"
+                    " completed_at, needs_review_reason) VALUES ('mut-hero-0001',"
+                    " 'product.apply', 'pending', NULL, NULL, ?, ?, NULL, NULL)",
+                    (_TS, _TS),
+                )
+                conn.execute(
+                    "INSERT INTO mutation_intents (mutation_id, operation, actor,"
+                    " source, capabilities_json, request_id, idempotency_key,"
+                    " triggered_by, product_key, revision_id, revision_number,"
+                    " parent_revision_id, product_sha256, media_manifest_sha256,"
+                    " change_reason, restored_from_revision_id) VALUES"
+                    " ('mut-hero-0001', 'product.apply', 'alice', 'web',"
+                    " '[\"product.write\"]', NULL, NULL, NULL, 'cal-0001',"
+                    " 'rev-hero-0001', 1, NULL, ?, ?, NULL, NULL)",
+                    ("b" * 64, "c" * 64),
+                )
+                conn.execute(
+                    "INSERT INTO product_initial_hero_intents (mutation_id,"
+                    " hero_intent_json) VALUES ('mut-hero-0001',"
+                    " '{\"hero_version_id\":\"hv-0001\"}')"
+                )
+    finally:
+        conn.close()
+
+
 class TestNewEmptyTargets:
     def test_missing_target_is_new_empty(self, tmp_path: Path, monkeypatch) -> None:
         paths, database = _create_target(tmp_path, monkeypatch)
@@ -262,6 +316,29 @@ class TestUnknownDatabaseContent:
         assert _count(database, "intake_sessions") == 1
         assert _count(database, "migration_run_intents") == 0
 
+    @pytest.mark.parametrize("kind", ["version", "binding", "intent"])
+    def test_hero_row_without_run_rejected(
+        self, tmp_path: Path, monkeypatch, kind: str
+    ) -> None:
+        """NEW_EMPTY：migration 8 三张 Hero 表存在任何行 → unknown_rows。
+
+        离线迁移目标对三张新表同样要求零行（初始 Hero intent/版本/绑定属于交互
+        入库 Apply 运行态，不与离线迁移目标混用）。
+        """
+        tables = {
+            "version": "hero_versions",
+            "binding": "hero_version_bindings",
+            "intent": "product_initial_hero_intents",
+        }
+        paths, database = self._prepared(tmp_path, monkeypatch)
+        _seed_hero_family(database, kind)
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_rows"
+        # 零写：guard 只读复核后仍未触碰任何业务行。
+        assert _count(database, tables[kind]) == 1
+        assert _count(database, "migration_run_intents") == 0
+
 
 class TestMatchingRun:
     def _store_run(self, database: SQLiteDatabase, expectation: TargetExpectation) -> None:
@@ -331,6 +408,24 @@ class TestMatchingRun:
                 )
         finally:
             conn.close()
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    @pytest.mark.parametrize("kind", ["version", "binding", "intent"])
+    def test_matching_run_with_hero_rows_rejected(
+        self, tmp_path: Path, monkeypatch, kind: str
+    ) -> None:
+        """MATCHING_RUN：单 run 目标混入 migration 8 Hero 行 → unknown_rows。
+
+        续跑目标对三张新表同样要求零行：离线迁移目标不得携带任何初始 Hero
+        intent/版本/绑定，即使该 run 的 evidence 完全匹配也必须拒绝。
+        """
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation()
+        self._store_run(database, expectation)
+        _seed_hero_family(database, kind)
         with pytest.raises(ConflictError) as exc:
             _guard(paths, database).inspect(expectation)
         assert exc.value.details["reason"] == "unknown_rows"
@@ -585,5 +680,5 @@ class TestEmptyDatabaseBootstrappable:
         assert inspection.verdict == TargetVerdict.NEW_EMPTY
         # 幂等引导收敛：migrate 后 guard 仍判 NEW_EMPTY（业务零写）。
         MigrationTargetBootstrapperImpl(paths, database).ensure_initialized()
-        assert _count(database, "schema_migrations") == 7
+        assert _count(database, "schema_migrations") == 8
         assert _guard(paths, database).inspect(_expectation()).verdict == TargetVerdict.NEW_EMPTY

@@ -46,6 +46,17 @@ completed / needs_review（run 仅在全部逐商品 completed 后才可 complet
 ``mutation_id``（非空时部分唯一索引 —— Apply 重放身份，禁止两个 Session 记录
 同一 mutation）三个列；时间与状态等其余内容只在文档内，列与文档的一致性由
 Repository 读侧严格复核，损坏/非 canonical 行一律 fail-closed。
+版本 8（``create-initial-hero-versions``，S3-03D）在末尾连续追加初始主图三表：
+immutable ``product_initial_hero_intents``（pending Hero intent，mutation_id 一对一
+引用 immutable ``mutation_intents``，``hero_intent_json`` 为自包含 canonical JSON
+object；拒绝 UPDATE/DELETE）、``hero_versions``（版本基础身份
+hero_version_id/product_key 与创建审计 created_by/created_at 不可改写；版本名由
+应用层 Unicode casefold 派生 name_key 并由数据库强制 ``(product_key, name_key)``
+唯一；状态只允许 draft→ready→archived 单向推进，只能以 draft 创建，READY/ARCHIVED
+后名称不可再改、终态行不可删除）与 ``hero_version_bindings``（每 (版本, Variant)
+一条内容寻址绑定，固定 ``sort_order=0`` 且引用 64 位小写 SHA-256；绑定行不可改写，
+只允许在父版本仍为 draft 时新增/删除——初始 Apply 在同一 finalize 事务内先建立
+DRAFT+绑定再提交为 READY；完整覆盖由编译器/UoW 双重校验）。
 
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
@@ -789,6 +800,225 @@ CREATE UNIQUE INDEX uq_intake_sessions_mutation_id
 """
 
 
+# ---------------------------------------------------------------- 版本 8 DDL（S3-03D）
+
+# 主图版本（每个版本一行）。版本基础身份（hero_version_id/product_key）与创建
+# 审计（created_by/created_at）不可改写；版本名由应用层 Unicode casefold 派生
+# name_key 并由数据库强制 (product_key, name_key) 唯一。identity token/名称列
+# 数据库层拒绝空文本、控制字符与 ASCII 空白（完整 V2 10.3 名称规则由应用层严格
+# 校验，数据库只做最小可防御约束）；状态只允许 draft/ready/archived 三值。
+_HERO_VERSIONS_DDL = """
+CREATE TABLE hero_versions (
+    hero_version_id TEXT PRIMARY KEY NOT NULL
+                    CHECK (hero_version_id <> ''
+                           AND hero_version_id NOT GLOB
+                               '*[' || char(1) || '-' || char(32)
+                               || char(127) || ']*'),
+    product_key     TEXT NOT NULL
+                    CHECK (product_key <> ''
+                           AND product_key NOT GLOB
+                               '*[' || char(1) || '-' || char(32)
+                               || char(127) || ']*'),
+    version_name    TEXT NOT NULL
+                    CHECK (version_name <> ''
+                           AND version_name NOT GLOB
+                               '*[' || char(1) || '-' || char(32)
+                               || char(127) || ']*'),
+    name_key        TEXT NOT NULL
+                    CHECK (name_key <> ''
+                           AND name_key NOT GLOB
+                               '*[' || char(1) || '-' || char(32)
+                               || char(127) || ']*'),
+    status          TEXT NOT NULL
+                    CHECK (status IN ('draft', 'ready', 'archived')),
+    created_by      TEXT NOT NULL
+                    CHECK (created_by <> ''),
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    UNIQUE (product_key, name_key),
+    CHECK (updated_at >= created_at)
+)
+"""
+
+# 版本基础身份与创建审计不可改写：任何把它们改写成不同值的 UPDATE 一律 ABORT。
+_HERO_VERSIONS_NO_REWRITE_DDL = """
+CREATE TRIGGER hero_versions_no_rewrite
+BEFORE UPDATE ON hero_versions
+FOR EACH ROW
+WHEN NEW.hero_version_id <> OLD.hero_version_id
+  OR NEW.product_key <> OLD.product_key
+  OR NEW.created_by <> OLD.created_by
+  OR NEW.created_at <> OLD.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'hero version identity and creation audit are immutable');
+END
+"""
+
+# 版本只能以 DRAFT 创建（初始 Apply 在同一 finalize 事务内先建 DRAFT+绑定，再
+# 以状态迁移提交为 READY；不允许直接写入 READY/ARCHIVED 行绕过绑定顺序）。
+_HERO_VERSIONS_DRAFT_ONLY_INSERT_DDL = """
+CREATE TRIGGER hero_versions_draft_only_insert
+BEFORE INSERT ON hero_versions
+FOR EACH ROW
+WHEN NEW.status <> 'draft'
+BEGIN
+    SELECT RAISE(ABORT, 'hero versions must be created as draft');
+END
+"""
+
+# 状态只允许 draft -> ready / ready -> archived 的单向推进；其余一律拒绝。
+_HERO_VERSIONS_STATUS_TRANSITION_DDL = """
+CREATE TRIGGER hero_versions_status_transition
+BEFORE UPDATE OF status ON hero_versions
+FOR EACH ROW
+WHEN OLD.status <> NEW.status
+BEGIN
+    SELECT CASE
+        WHEN OLD.status = 'draft' AND NEW.status = 'ready' THEN NULL
+        WHEN OLD.status = 'ready' AND NEW.status = 'archived' THEN NULL
+        ELSE RAISE(ABORT, 'illegal hero version status transition')
+    END;
+END
+"""
+
+# READY/ARCHIVED 后不可变：非 draft 行只允许一次 ready -> archived 状态迁移
+# （名称/name_key/身份/创建审计全部保持不变，updated_at 不倒退）；改名只能在
+# DRAFT 期进行，改动 = 克隆新版本。
+_HERO_VERSIONS_NON_DRAFT_FROZEN_DDL = """
+CREATE TRIGGER hero_versions_non_draft_frozen
+BEFORE UPDATE ON hero_versions
+FOR EACH ROW
+WHEN OLD.status <> 'draft'
+ AND NOT (OLD.status = 'ready'
+          AND NEW.status = 'archived'
+          AND NEW.hero_version_id = OLD.hero_version_id
+          AND NEW.product_key = OLD.product_key
+          AND NEW.version_name = OLD.version_name
+          AND NEW.name_key = OLD.name_key
+          AND NEW.created_by = OLD.created_by
+          AND NEW.created_at = OLD.created_at
+          AND NEW.updated_at >= OLD.updated_at)
+BEGIN
+    SELECT RAISE(ABORT, 'hero versions are immutable once ready');
+END
+"""
+
+# 终态（READY/ARCHIVED）版本行不可删除；DRAFT 行在无绑定引用时可删除。
+_HERO_VERSIONS_TERMINAL_NO_DELETE_DDL = """
+CREATE TRIGGER hero_versions_terminal_no_delete
+BEFORE DELETE ON hero_versions
+FOR EACH ROW
+WHEN OLD.status <> 'draft'
+BEGIN
+    SELECT RAISE(ABORT, 'terminal hero versions are immutable');
+END
+"""
+
+# Variant 主图绑定行：每 (版本, Variant) 恰好一条（复合主键；初始 Apply 固定
+# sort_order=0），内容只引用 64 位小写 SHA-256；identity token 数据库层拒绝空
+# 文本/控制字符/空白，顺序为非负整数。完整覆盖（每个活动 Variant 恰好一条）由
+# 编译器与 UoW 双重校验。
+_HERO_VERSION_BINDINGS_DDL = """
+CREATE TABLE hero_version_bindings (
+    hero_version_id TEXT NOT NULL
+                    REFERENCES hero_versions (hero_version_id)
+                    CHECK (hero_version_id <> ''
+                           AND hero_version_id NOT GLOB
+                               '*[' || char(1) || '-' || char(32)
+                               || char(127) || ']*'),
+    variant_id      TEXT NOT NULL
+                    CHECK (variant_id <> ''
+                           AND variant_id NOT GLOB
+                               '*[' || char(1) || '-' || char(32)
+                               || char(127) || ']*'),
+    sort_order      INTEGER NOT NULL
+                    CHECK (typeof(sort_order) = 'integer')
+                    CHECK (sort_order >= 0),
+    media_sha256    TEXT NOT NULL
+                    CHECK (length(media_sha256) = 64
+                           AND media_sha256 NOT GLOB '*[^0-9a-f]*'),
+    created_at      TEXT NOT NULL,
+    PRIMARY KEY (hero_version_id, variant_id)
+)
+"""
+
+# 绑定只能写入仍为 DRAFT 的父版本（READY/ARCHIVED 后绑定不可改；父版本缺失或
+# 非 draft 一律拒绝——初始 Apply 先建 DRAFT 版本再插绑定）。
+_HERO_VERSION_BINDINGS_DRAFT_PARENT_INSERT_DDL = """
+CREATE TRIGGER hero_version_bindings_draft_parent_insert
+BEFORE INSERT ON hero_version_bindings
+FOR EACH ROW
+WHEN (SELECT status FROM hero_versions
+      WHERE hero_version_id = NEW.hero_version_id) <> 'draft'
+BEGIN
+    SELECT RAISE(ABORT, 'hero bindings can only be added to a draft hero version');
+END
+"""
+
+# 绑定行是不可变行：改写一律 ABORT（编辑/重排 = DRAFT 期删除后重建）。
+_HERO_VERSION_BINDINGS_NO_UPDATE_DDL = """
+CREATE TRIGGER hero_version_bindings_no_update
+BEFORE UPDATE ON hero_version_bindings
+BEGIN
+    SELECT RAISE(ABORT, 'hero version bindings are immutable rows');
+END
+"""
+
+# 绑定删除只允许在父版本仍为 DRAFT 时（READY/ARCHIVED 后绑定不可改）。
+_HERO_VERSION_BINDINGS_DRAFT_PARENT_DELETE_DDL = """
+CREATE TRIGGER hero_version_bindings_draft_parent_delete
+BEFORE DELETE ON hero_version_bindings
+FOR EACH ROW
+WHEN (SELECT status FROM hero_versions
+      WHERE hero_version_id = OLD.hero_version_id) <> 'draft'
+BEGIN
+    SELECT RAISE(ABORT, 'hero bindings can only be removed from a draft hero version');
+END
+"""
+
+# 初始 Hero intent（immutable pending）：mutation_id 一对一引用 immutable
+# mutation_intents（一次 Product Apply 的持久初始主图意图，崩溃恢复确定性来源，
+# 与 SKU intent 同一 mutation_id）。hero_intent_json 必须为严格 canonical JSON
+# object（数据库层最小约束：非空、无控制字符、json object 形状；自包含身份/
+# 绑定/名称的 canonical 文本语义由应用层严格编解码校验，数据库只保证形状）。
+_PRODUCT_INITIAL_HERO_INTENTS_DDL = """
+CREATE TABLE product_initial_hero_intents (
+    mutation_id      TEXT PRIMARY KEY NOT NULL
+                     REFERENCES mutation_intents (mutation_id)
+                     CHECK (mutation_id <> ''
+                            AND mutation_id NOT GLOB
+                                '*[' || char(1) || '-' || char(31)
+                                || char(127) || ']*'),
+    hero_intent_json TEXT NOT NULL
+                     CHECK (hero_intent_json <> '')
+                     CHECK (hero_intent_json NOT GLOB
+                                '*[' || char(1) || '-' || char(31)
+                                || char(127) || ']*')
+                     CHECK (CASE WHEN json_valid(hero_intent_json)
+                                 THEN json_type(hero_intent_json) = 'object'
+                                 ELSE 0 END)
+)
+"""
+
+# immutable：初始 Hero intent 一经写入不可改写、不可移除（恢复确定性依赖该约束；
+# 不提供清理或级联删除）。
+_PRODUCT_INITIAL_HERO_INTENTS_NO_UPDATE_DDL = """
+CREATE TRIGGER product_initial_hero_intents_no_update
+BEFORE UPDATE ON product_initial_hero_intents
+BEGIN
+    SELECT RAISE(ABORT, 'product_initial_hero_intents are immutable');
+END
+"""
+
+_PRODUCT_INITIAL_HERO_INTENTS_NO_DELETE_DDL = """
+CREATE TRIGGER product_initial_hero_intents_no_delete
+BEFORE DELETE ON product_initial_hero_intents
+BEGIN
+    SELECT RAISE(ABORT, 'product_initial_hero_intents are immutable');
+END
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -895,6 +1125,25 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         statements=(
             _INTAKE_SESSIONS_DDL,
             _UQ_INTAKE_SESSIONS_MUTATION_ID_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=8,
+        name="create-initial-hero-versions",
+        statements=(
+            _HERO_VERSIONS_DDL,
+            _HERO_VERSIONS_NO_REWRITE_DDL,
+            _HERO_VERSIONS_DRAFT_ONLY_INSERT_DDL,
+            _HERO_VERSIONS_STATUS_TRANSITION_DDL,
+            _HERO_VERSIONS_NON_DRAFT_FROZEN_DDL,
+            _HERO_VERSIONS_TERMINAL_NO_DELETE_DDL,
+            _HERO_VERSION_BINDINGS_DDL,
+            _HERO_VERSION_BINDINGS_DRAFT_PARENT_INSERT_DDL,
+            _HERO_VERSION_BINDINGS_NO_UPDATE_DDL,
+            _HERO_VERSION_BINDINGS_DRAFT_PARENT_DELETE_DDL,
+            _PRODUCT_INITIAL_HERO_INTENTS_DDL,
+            _PRODUCT_INITIAL_HERO_INTENTS_NO_UPDATE_DDL,
+            _PRODUCT_INITIAL_HERO_INTENTS_NO_DELETE_DDL,
         ),
     ),
 )

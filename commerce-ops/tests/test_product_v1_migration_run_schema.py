@@ -225,7 +225,7 @@ def _completed_item_row(**overrides: object) -> dict[str, object]:
 
 def test_migration_6_registry_tail_is_contiguous_and_frozen() -> None:
     registered = get_migrations()
-    assert [migration.version for migration in registered] == [1, 2, 3, 4, 5, 6, 7]
+    assert [migration.version for migration in registered] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert [migration.name for migration in registered] == [
         _V1_NAME,
         _V2_NAME,
@@ -234,13 +234,16 @@ def test_migration_6_registry_tail_is_contiguous_and_frozen() -> None:
         _V5_NAME,
         _V6_NAME,
         "create-intake-sessions",
+        "create-initial-hero-versions",
     ]
-    assert len({migration.name for migration in registered}) == 7
-    # 已发布 migration 1–6 不被改写：注册表对象与语句都不变（checksum 由语句唯一决定）。
+    assert len({migration.name for migration in registered}) == 8
+    # 已发布 migration 1–7 不被改写：注册表对象与语句都不变（checksum 由语句唯一决定）。
     assert registered[5].version == 6
     assert registered[5].name == _V6_NAME
     assert registered[6].version == 7
     assert registered[6].name == "create-intake-sessions"
+    assert registered[7].version == 8
+    assert registered[7].name == "create-initial-hero-versions"
     rebuilt = tuple(
         type(m)(version=m.version, name=m.name, statements=m.statements)
         for m in registered
@@ -251,22 +254,22 @@ def test_migration_6_registry_tail_is_contiguous_and_frozen() -> None:
 # ---------------------------------------------------------------- 迁移与结构
 
 
-def test_fresh_migrate_applies_through_v7_and_is_idempotent(db_path) -> None:
+def test_fresh_migrate_applies_through_v8_and_is_idempotent(db_path) -> None:
     db = SQLiteDatabase(db_path)
-    assert db.migrate() == (1, 2, 3, 4, 5, 6, 7)
-    assert db.schema_version() == 7
+    assert db.migrate() == (1, 2, 3, 4, 5, 6, 7, 8)
+    assert db.schema_version() == 8
     assert _NEW_TABLES <= _tables(db_path)
     assert "intake_sessions" in _tables(db_path)
     assert db.migrate() == ()  # 幂等
     ledger = _ledger(db_path)
-    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7]
+    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7, 8]
     real = get_migrations()
-    # 已发布 v1–v6 断言不改写；v7 登记与注册表一致。
-    for index in range(6):
+    # 已发布 v1–v7 断言不改写；v8 登记与注册表一致。
+    for index in range(7):
         assert ledger[index][1] == real[index].name
         assert ledger[index][2] == real[index].checksum
-    assert ledger[6][1] == real[6].name
-    assert ledger[6][2] == real[6].checksum
+    assert ledger[7][1] == real[7].name
+    assert ledger[7][2] == real[7].checksum
 
 
 def test_migration_6_column_shapes_pk_and_fk(db_path) -> None:
@@ -777,12 +780,12 @@ def test_v5_ledger_upgrades_to_current_and_v6_rerun_is_idempotent(db_path, monke
     assert not (_NEW_TABLES & _tables(db_path))
     ledger_v5 = _ledger(db_path)
     monkeypatch.undo()
-    assert db.migrate() == (6, 7)
-    assert db.schema_version() == 7
+    assert db.migrate() == (6, 7, 8)
+    assert db.schema_version() == 8
     assert _NEW_TABLES <= _tables(db_path)
     assert "intake_sessions" in _tables(db_path)
     ledger = _ledger(db_path)
-    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7]
+    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7, 8]
     # 已发布版本 1–5 的名称与 checksum 未被改写。
     assert ledger[:5] == ledger_v5
     for index, migration in enumerate(real[:5]):
@@ -792,10 +795,12 @@ def test_v5_ledger_upgrades_to_current_and_v6_rerun_is_idempotent(db_path, monke
     assert ledger[5][2] == real[5].checksum
     assert ledger[6][1] == real[6].name
     assert ledger[6][2] == real[6].checksum
+    assert ledger[7][1] == real[7].name
+    assert ledger[7][2] == real[7].checksum
     # 重跑幂等：不新增版本、不重复写。
     assert db.migrate() == ()
-    assert len(_ledger(db_path)) == 7
-    assert db.schema_version() == 7
+    assert len(_ledger(db_path)) == 8
+    assert db.schema_version() == 8
 
 
 def test_v6_failure_rolls_back_whole_batch_without_half_ledger(db_path, monkeypatch) -> None:
@@ -824,9 +829,9 @@ def test_v6_failure_rolls_back_whole_batch_without_half_ledger(db_path, monkeypa
     assert [row[0] for row in _ledger(db_path)] == [1, 2, 3, 4, 5]
     assert "partial_v6_table" not in _tables(db_path)
     assert not (_NEW_TABLES & _tables(db_path))
-    # 修复注册表后干净升级到当前版本（v6/v7）。
-    assert db.migrate() == (6, 7)
-    assert db.schema_version() == 7
+    # 修复注册表后干净升级到当前版本（v6/v7/v8）。
+    assert db.migrate() == (6, 7, 8)
+    assert db.schema_version() == 8
     assert _NEW_TABLES <= _tables(db_path)
     assert "intake_sessions" in _tables(db_path)
     assert "partial_v6_table" not in _tables(db_path)
@@ -844,7 +849,7 @@ def test_v6_checksum_drift_fails_closed(db_path, monkeypatch) -> None:
         name=_V6_NAME,
         statements=(real[5].statements[0] + " -- drift", *real[5].statements[1:]),
     )
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", (*real[:5], drifted, real[6]))
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", (*real[:5], drifted, real[6], real[7]))
     with pytest.raises(ConfigurationError) as exc:
         db.migrate()
     assert exc.value.details["reason"] == "checksum_drift"

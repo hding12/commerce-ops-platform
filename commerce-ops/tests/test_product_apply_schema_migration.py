@@ -104,7 +104,7 @@ def _seed_mutation_rows(path: str) -> None:
 
 def test_migration_5_registry_tail_is_contiguous_and_does_not_rewrite_1_to_4() -> None:
     registered = get_migrations()
-    assert [migration.version for migration in registered] == [1, 2, 3, 4, 5, 6, 7]
+    assert [migration.version for migration in registered] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert [migration.name for migration in registered] == [
         _V1_NAME,
         _V2_NAME,
@@ -113,15 +113,18 @@ def test_migration_5_registry_tail_is_contiguous_and_does_not_rewrite_1_to_4() -
         _V5_NAME,
         _V6_NAME,
         "create-intake-sessions",
+        "create-initial-hero-versions",
     ]
-    assert len({migration.name for migration in registered}) == 7
-    # 已发布 migration 1–6 不被改写：注册表对象与语句都不变（checksum 由语句唯一决定）。
+    assert len({migration.name for migration in registered}) == 8
+    # 已发布 migration 1–7 不被改写：注册表对象与语句都不变（checksum 由语句唯一决定）。
     assert registered[4].version == 5
     assert registered[4].name == _V5_NAME
     assert registered[5].version == 6
     assert registered[5].name == _V6_NAME
     assert registered[6].version == 7
     assert registered[6].name == "create-intake-sessions"
+    assert registered[7].version == 8
+    assert registered[7].name == "create-initial-hero-versions"
     rebuilt = tuple(
         type(m)(version=m.version, name=m.name, statements=m.statements)
         for m in registered
@@ -134,8 +137,8 @@ def test_migration_5_registry_tail_is_contiguous_and_does_not_rewrite_1_to_4() -
 
 def test_migration_5_fresh_migrate_creates_apply_schema_and_is_idempotent(db_path) -> None:
     db = SQLiteDatabase(db_path)
-    assert db.migrate() == (1, 2, 3, 4, 5, 6, 7)
-    assert db.schema_version() == 7
+    assert db.migrate() == (1, 2, 3, 4, 5, 6, 7, 8)
+    assert db.schema_version() == 8
     tables = {
         "schema_migrations",
         "mutation_journal",
@@ -150,6 +153,9 @@ def test_migration_5_fresh_migrate_creates_apply_schema_and_is_idempotent(db_pat
         "migration_run_intents",
         "migration_product_evidence",
         "intake_sessions",
+        "product_initial_hero_intents",
+        "hero_versions",
+        "hero_version_bindings",
     }
     conn = _raw(db_path)
     try:
@@ -164,13 +170,15 @@ def test_migration_5_fresh_migrate_creates_apply_schema_and_is_idempotent(db_pat
     assert tables <= found
     assert db.migrate() == ()  # 幂等
     ledger = _ledger(db_path)
-    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7]
+    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert ledger[4][1] == _V5_NAME
     assert ledger[4][2] == get_migrations()[4].checksum
     assert ledger[5][1] == _V6_NAME
     assert ledger[5][2] == get_migrations()[5].checksum
     assert ledger[6][1] == "create-intake-sessions"
     assert ledger[6][2] == get_migrations()[6].checksum
+    assert ledger[7][1] == "create-initial-hero-versions"
+    assert ledger[7][2] == get_migrations()[7].checksum
     assert "product_apply_intents_no_update" in _triggers(db_path)
     assert "product_apply_intents_no_delete" in _triggers(db_path)
 
@@ -297,10 +305,10 @@ def test_v4_ledger_upgrades_to_v5_without_reapplying(db_path, monkeypatch) -> No
     assert db.migrate() == (1, 2, 3, 4)
     assert db.schema_version() == 4
     monkeypatch.undo()
-    assert db.migrate() == (5, 6, 7)
-    assert db.schema_version() == 7
+    assert db.migrate() == (5, 6, 7, 8)
+    assert db.schema_version() == 8
     ledger = _ledger(db_path)
-    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7]
+    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7, 8]
     # 已应用 1–4 的名称与 checksum 未被改写。
     for index in range(4):
         assert ledger[index][1] == real[index].name
@@ -311,6 +319,8 @@ def test_v4_ledger_upgrades_to_v5_without_reapplying(db_path, monkeypatch) -> No
     assert ledger[5][2] == real[5].checksum
     assert ledger[6][1] == "create-intake-sessions"
     assert ledger[6][2] == real[6].checksum
+    assert ledger[7][1] == "create-initial-hero-versions"
+    assert ledger[7][2] == real[7].checksum
 
 
 def test_v5_failure_rolls_back_the_whole_batch_without_half_ledger(db_path, monkeypatch) -> None:
@@ -350,9 +360,9 @@ def test_v5_failure_rolls_back_the_whole_batch_without_half_ledger(db_path, monk
         conn.close()
     assert "product_apply_intents" not in found
     assert "migration_run_intents" not in found
-    # 修复注册表后干净升级到当前版本（v5/v6/v7）。
-    assert db.migrate() == (5, 6, 7)
-    assert db.schema_version() == 7
+    # 修复注册表后干净升级到当前版本（v5/v6/v7/v8）。
+    assert db.migrate() == (5, 6, 7, 8)
+    assert db.schema_version() == 8
 
 
 def test_v5_checksum_drift_fails_closed(db_path, monkeypatch) -> None:
@@ -368,7 +378,9 @@ def test_v5_checksum_drift_fails_closed(db_path, monkeypatch) -> None:
         name=_V5_NAME,
         statements=(real[4].statements[0] + " -- drift", *real[4].statements[1:]),
     )
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", (*real[:4], drifted, real[5], real[6]))
+    monkeypatch.setattr(
+        migrations_module, "MIGRATIONS", (*real[:4], drifted, real[5], real[6], real[7])
+    )
     with pytest.raises(ConfigurationError) as exc:
         db.migrate()
     assert exc.value.details["reason"] == "checksum_drift"
