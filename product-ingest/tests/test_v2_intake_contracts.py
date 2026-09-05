@@ -362,3 +362,76 @@ def test_process_accepts_tuple_and_list_uploads(tmp_path: Path) -> None:
     assert len(result.results) == 1
     assert result.results[0].status is ItemStatus.REJECTED
     assert result.results[0].problem_code is ProblemCode.TYPE_UNDECODABLE
+
+
+class _Fspath:
+    """自定义 os.PathLike：产出 str 或 bytes（视 value 而定）。"""
+
+    def __init__(self, value) -> None:
+        self._value = value
+
+    def __fspath__(self):
+        return self._value
+
+
+def test_process_accepts_str_and_pathlike_staging_root(tmp_path: Path) -> None:
+    # 统一入口语义：str 与产出 str 的 PathLike 必须安全转成 pathlib.Path 后正常处理。
+    service = IntakeService()
+    item = UploadItem("a.png", "image/png", b"not-an-image")
+    r1 = tmp_path / "r1"
+    r2 = tmp_path / "r2"
+    r3 = tmp_path / "r3"
+    r1.mkdir()
+    r2.mkdir()
+    r3.mkdir()
+    by_path = service.process([item], r1)
+    by_str = service.process([item], str(r2))
+    by_fs = service.process([item], _Fspath(str(r3)))
+    codes = [r.results[0].problem_code for r in (by_path, by_str, by_fs)]
+    assert codes == [ProblemCode.TYPE_UNDECODABLE] * 3
+
+
+@pytest.mark.parametrize(
+    "bad_root",
+    [
+        b"/tmp/iso",  # bytes 拒绝
+        None,
+        123,
+        3.5,
+        "",  # 空串（Path("") == "."，必须显式拒绝）
+        _Fspath(b"/tmp/iso"),  # PathLike 产出 bytes 拒绝
+    ],
+)
+def test_process_rejects_invalid_staging_root_types(
+    tmp_path: Path, bad_root
+) -> None:
+    service = IntakeService()
+    item = UploadItem("a.png", "image/png", b"x")
+    with pytest.raises(TypeError):
+        service.process([item], bad_root)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_root",
+    [
+        "/tmp/some-dir",
+        b"/tmp/some-dir",
+        123,
+        None,
+        _Fspath("/tmp/some-dir"),
+    ],
+)
+def test_validate_staging_root_rejects_non_path_inputs(bad_root) -> None:
+    # 公共入口明确只接受 pathlib.Path；其它类型（含 str/PathLike）稳定 TypeError。
+    with pytest.raises(TypeError):
+        validate_staging_root(bad_root)  # type: ignore[arg-type]
+
+
+def test_intake_service_limits_only_accepts_none_or_batch_limits() -> None:
+    assert IntakeService().limits == BatchLimits()
+    custom = BatchLimits(max_files=3)
+    assert IntakeService(custom).limits is custom
+    # 不得把 falsy 伪对象当默认；非 BatchLimits 一律稳定 TypeError。
+    for bad in (object(), "40", 0, False, [], 5, 5.0):
+        with pytest.raises(TypeError):
+            IntakeService(bad)  # type: ignore[arg-type]

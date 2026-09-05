@@ -93,7 +93,13 @@ def validate_client_path(relative_path: str) -> ProblemCode | None:
 
 
 def validate_staging_root(root: Path) -> None:
-    """隔离根必须是已存在、非符号链接、为空的目录，否则抛 InvalidStagingRootError。"""
+    """隔离根必须是已存在、非符号链接、为空的目录，否则抛 InvalidStagingRootError。
+
+    公共入口明确只接受 pathlib.Path；str/bytes/PathLike/数字等一律稳定 TypeError
+    （str/PathLike 的统一转换发生在 IntakeService.process）。
+    """
+    if not isinstance(root, Path):
+        raise TypeError("staging_root must be a pathlib.Path")
     error = PROBLEM_DETAILS[ProblemCode.STAGING_ROOT_INVALID]
     try:
         if not root.exists():
@@ -108,6 +114,31 @@ def validate_staging_root(root: Path) -> None:
         raise
     except OSError as exc:  # pragma: no cover - 防御性
         raise InvalidStagingRootError(error) from exc
+
+
+def _coerce_staging_root(value: object) -> Path:
+    """把 staging_root 统一安全转换为 pathlib.Path（稳定 TypeError，fail-closed）。
+
+    接受：pathlib.Path、非空 str、产出非空 str 的 os.PathLike。
+    拒绝：bytes、产出 bytes 的 PathLike、None/数字/其它对象、空路径。
+    """
+    if isinstance(value, Path):
+        return value
+    if isinstance(value, str):
+        if value == "":
+            raise TypeError("staging_root must not be an empty string")
+        return Path(value)
+    if isinstance(value, os.PathLike):
+        try:
+            text = os.fspath(value)
+        except TypeError as exc:
+            raise TypeError("staging_root PathLike must expose a str path") from exc
+        if not isinstance(text, str):
+            raise TypeError("staging_root PathLike must expose a str path (bytes rejected)")
+        if text == "":
+            raise TypeError("staging_root PathLike must not expose an empty path")
+        return Path(text)
+    raise TypeError("staging_root must be a path (str or os.PathLike)")
 
 
 def _require_uploads_sequence(uploads: object) -> None:
@@ -270,7 +301,13 @@ class IntakeService:
     """确定性 Intake 批次服务（每批次对应一个空隔离根）。"""
 
     def __init__(self, limits: BatchLimits | None = None) -> None:
-        self.limits = limits or DEFAULT_BATCH_LIMITS
+        if limits is None:
+            self.limits = DEFAULT_BATCH_LIMITS
+        elif isinstance(limits, BatchLimits):
+            self.limits = limits
+        else:
+            # 只允许 None 或 BatchLimits；不把 falsy 伪对象当默认，也不接受其它类型
+            raise TypeError("limits must be a BatchLimits instance or None")
 
     def process(
         self,
@@ -279,9 +316,8 @@ class IntakeService:
     ) -> BatchResult:
         # 入口 fail-closed 类型门禁（稳定 TypeError，不泄露原生异常）
         _require_uploads_sequence(uploads)
-        if not isinstance(staging_root, (str, os.PathLike)):
-            raise TypeError("staging_root must be a path (str or os.PathLike)")
-        validate_staging_root(staging_root)
+        root_path = _coerce_staging_root(staging_root)
+        validate_staging_root(root_path)
 
         # 整批上传门禁：文件数 / 总 bytes（统计所有提交 bytes，含重复与无效文件）
         total_bytes = sum(len(item.content) for item in uploads)
@@ -316,7 +352,7 @@ class IntakeService:
             self._process_item(
                 index=index,
                 item=item,
-                staging_root=staging_root,
+                staging_root=root_path,
                 results=results,
                 kept=kept,
                 sha_to_record=sha_to_record,
@@ -357,7 +393,7 @@ class IntakeService:
         )
         manifest_bytes = manifest_doc.to_json_bytes()
         # canonical manifest 也原子落盘到隔离根，便于后续校验器复核
-        atomic_write_staged(staging_root, (MANIFEST_FILE_NAME,), manifest_bytes)
+        atomic_write_staged(root_path, (MANIFEST_FILE_NAME,), manifest_bytes)
 
         return BatchResult(
             results=tuple(results),
