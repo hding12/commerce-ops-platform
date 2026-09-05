@@ -397,3 +397,147 @@ class TestTargetRootCorrespondence:
         assert exc.value.details["reason"] == "database_path_mismatch"
         public = json.dumps(exc.value.to_public(), sort_keys=True)
         assert "other-root" not in public
+
+
+# ---------------------------------------------------------------------------
+# 回归：SKU 归属 product_key→product_id 精确配对 + 媒体 blob nofollow 读取
+# ---------------------------------------------------------------------------
+
+
+def _two_product_expectation() -> TargetExpectation:
+    """两个期望商品（chal-azul-001/pid-001, chal-azul-002/pid-002）。"""
+    from commerce_ops.application.migration.product_v1.apply_service import (
+        ExpectedProductApply,
+        TargetExpectation,
+    )
+
+    run = MigrationRunIntent(
+        run_id="run-two-0001",
+        source_inventory_sha256=_sha("inv"),
+        source_facts_sha256=_sha("facts"),
+        conversion_plan_sha256=_sha("plan"),
+        product_count=2,
+        created_at=_T0,
+    )
+    items: list[MigrationProductEvidence] = []
+    products: list[ExpectedProductApply] = []
+    for index, (key, pid) in enumerate(
+        (("chal-azul-001", "pid-001"), ("chal-azul-002", "pid-002")), start=1
+    ):
+        item = MigrationProductEvidence(
+            run_id=run.run_id,
+            product_key=key,
+            source_sha256=_sha("source-" + key),
+            conversion_sha256=_sha("conversion-" + key),
+            mutation_id=_sha("mutation-" + key),
+            revision_id=_sha("revision-" + key),
+            created_at=_T0,
+        )
+        items.append(item)
+        products.append(
+            ExpectedProductApply(
+                product_key=key,
+                product_id=pid,
+                product_type_key="chal",
+                mutation_id=item.mutation_id,
+                revision_id=item.revision_id,
+                source_sha256=item.source_sha256,
+                conversion_sha256=item.conversion_sha256,
+                payload_ref=f"stage-payload-{index}",
+                product_sha256=_sha("product-" + key),
+                media_manifest_sha256=_sha("manifest-" + key),
+                sku_category_code="CHA",
+                media_blob_sha256=(),
+            )
+        )
+    return TargetExpectation(
+        run=run,
+        target_data_root=_CURRENT_TARGET_ROOT,
+        items=tuple(items),
+        products=tuple(products),
+    )
+
+
+class TestSkuPairingAndBlobRead:
+    def test_sku_allocation_paired_by_key_and_id(self, tmp_path: Path, monkeypatch) -> None:
+        """反例：product_key 属于期望集合、product_id 也属于期望集合，但**不是同一
+        商品**的配对（key A + id B）→ 精确配对拒绝（独立集合判定会放行）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _two_product_expectation()
+        from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+        SQLiteMigrationEvidenceRepository(database).create_run(
+            expectation.run, expectation.items
+        )
+        conn = database.connect()
+        try:
+            with database.transaction(conn):
+                conn.execute(
+                    "INSERT INTO sku_product_allocations (product_id, product_key,"
+                    " product_type_key, category_code, product_number, legacy_key,"
+                    " created_at) VALUES ('pid-002', 'chal-azul-001', 'chal', 'CHA',"
+                    " 9, 0, '2026-01-01T00:00:00+00:00')"
+                )
+        finally:
+            conn.close()
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_blob_read_helper_rejects_symlink(self, tmp_path: Path) -> None:
+        import commerce_ops.infrastructure.migration.product_v1.target_guard as guard_mod
+
+        secret = tmp_path / "secret.bin"
+        secret.write_bytes(b"secret")
+        link = tmp_path / "blob-link"
+        link.symlink_to(secret)
+        with pytest.raises(ConfigurationError) as exc:
+            guard_mod._read_blob_regular_file(str(link))
+        assert exc.value.details["reason"] == "corrupt_target"
+        # 普通文件可读；目录/缺失同样 fail-closed。
+        regular = tmp_path / "regular.bin"
+        regular.write_bytes(b"data")
+        assert guard_mod._read_blob_regular_file(str(regular)) == b"data"
+        with pytest.raises(ConfigurationError):
+            guard_mod._read_blob_regular_file(str(tmp_path))
+        with pytest.raises(ConfigurationError):
+            guard_mod._read_blob_regular_file(str(tmp_path / "missing.bin"))
+
+    def test_symlink_blob_entry_rejected_in_matching_target(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        content = b"expected-content"
+        blob_sha = hashlib.sha256(content).hexdigest()
+        expectation = _expectation(blob_shas=(blob_sha,))
+        from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+        SQLiteMigrationEvidenceRepository(database).create_run(expectation.run, expectation.items)
+        blob_dir = Path(paths.media_blobs_root)
+        target = blob_dir.parent / "real-blob.bin"
+        target.write_bytes(content)
+        (blob_dir / blob_sha).symlink_to(target)
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] in ("unknown_target_content", "corrupt_target")
+
+
+# ---------------------------------------------------------------------------
+# 回归：尚未迁移的空 SQLite 文件 → NEW_EMPTY（bootstrap 例外，幂等收敛）
+# ---------------------------------------------------------------------------
+
+
+class TestEmptyDatabaseBootstrappable:
+    def test_unmigrated_empty_db_file_is_new_empty(self, tmp_path: Path, monkeypatch) -> None:
+        paths, database = _create_target(tmp_path, monkeypatch)
+        paths.initialize()
+        conn = sqlite3.connect(database.path)  # 创建空 SQLite 文件（无任何表）
+        conn.close()
+        inspection = _guard(paths, database).inspect(_expectation())
+        assert inspection.verdict == TargetVerdict.NEW_EMPTY
+        # 幂等引导收敛：migrate 后 guard 仍判 NEW_EMPTY（业务零写）。
+        MigrationTargetBootstrapperImpl(paths, database).ensure_initialized()
+        assert _count(database, "schema_migrations") == 6
+        assert _guard(paths, database).inspect(_expectation()).verdict == TargetVerdict.NEW_EMPTY

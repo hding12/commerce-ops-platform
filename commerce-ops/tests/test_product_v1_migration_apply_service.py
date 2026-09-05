@@ -59,6 +59,7 @@ from commerce_ops.application.migration.product_v1.apply_service import (
     derive_apply_mutation_id,
     derive_apply_revision_id,
 )
+from commerce_ops.application.product import ProductApplyPreconditionChecker
 from commerce_ops.application.mutation import MutationClock, MutationRecoveryService
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
@@ -243,6 +244,7 @@ class Stack:
     lock: GlobalWriteLock
     system: SQLiteSystemStateRepository
     clock: _TickClock
+    precondition: "_RecordingPrecondition"
 
     def guard(self) -> MigrationTargetSqliteFilesGuard:
         return MigrationTargetSqliteFilesGuard(self.paths, self.database)
@@ -266,6 +268,7 @@ class Stack:
             bootstrapper=self.bootstrapper(),
             write_lock=self.lock,
             system_state_repository=self.system,
+            precondition_checker=self.precondition,
             clock=self.clock,
         )
 
@@ -292,6 +295,22 @@ class _TickClock(MutationClock):
         value = self._current
         self._current = value + dt.timedelta(seconds=1)
         return value
+
+
+class _RecordingPrecondition(ProductApplyPreconditionChecker):
+    """记录调用的允许 checker；可编程拒绝。"""
+
+    def __init__(self, *, deny: bool = False) -> None:
+        self.calls: list[Any] = []
+        self._deny = deny
+
+    def check(self, request: Any, latest: Any) -> None:
+        self.calls.append((request, latest))
+        if self._deny:
+            raise InvalidStateError(
+                "precondition denied this product apply",
+                details={"reason": "precondition_denied"},
+            )
 
 
 def _make_stack(base: Path) -> Stack:
@@ -323,6 +342,7 @@ def _make_stack(base: Path) -> Stack:
         lock=GlobalWriteLock(Path(paths.db_path + ".lock")),
         system=SQLiteSystemStateRepository(database),
         clock=_TickClock(),
+        precondition=_RecordingPrecondition(),
     )
 
 
@@ -969,3 +989,409 @@ class TestContinuationReusesStoredEvidence:
         assert final.status == MigrationApplyStatus.COMPLETED
         assert final.run_id == run_before
         assert stack.evidence.get_run(run_before).created_at == stored_before.created_at
+
+
+# ---------------------------------------------------------------------------
+# 回归：必选 ProductApplyPreconditionChecker（#1）
+# ---------------------------------------------------------------------------
+
+
+class TestRequiredPreconditionChecker:
+    def test_constructor_requires_runtime_checkable_precondition(self, stack: Stack) -> None:
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            ProductV1MigrationApplyService as Svc,
+        )
+
+        base = {
+            "evidence_repository": stack.evidence,
+            "journal_repository": stack.journal,
+            "intent_repository": stack.uow,
+            "product_apply_intent_repository": stack.sku_intents,
+            "revision_metadata_repository": stack.metadata,
+            "audit_event_repository": stack.audit,
+            "snapshot_repository": stack.files,
+            "media_blob_repository": stack.media,
+            "sku_registry": stack.sku_registry,
+            "unit_of_work": stack.uow,
+            "target_guard": stack.guard(),
+            "bootstrapper": stack.bootstrapper(),
+            "write_lock": stack.lock,
+            "system_state_repository": stack.system,
+            "clock": stack.clock,
+        }
+        with pytest.raises(TypeError):
+            Svc(**base)  # precondition_checker 缺省必填
+        with pytest.raises(InvalidArgumentError) as exc:
+            Svc(**base, precondition_checker=None)  # type: ignore[arg-type]
+        assert exc.value.details["reason"] == "invalid_type"
+        with pytest.raises(InvalidArgumentError):
+            Svc(**base, precondition_checker=object())  # type: ignore[arg-type]
+
+    def test_precondition_called_once_per_product_apply(self, stack: Stack) -> None:
+        write_two_products(stack.source)
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001", "chal-azul-002"))
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert len(stack.precondition.calls) == 2
+        # 重放（already_migrated）不触发新业务前置（只读对账）。
+        assert stack.service().execute(request).status == MigrationApplyStatus.ALREADY_MIGRATED
+        assert len(stack.precondition.calls) == 2
+
+    def test_precondition_denial_leads_to_controlled_needs_review(self, stack: Stack) -> None:
+        write_legacy_product(stack.source, "chal-azul-001")
+        deny = _RecordingPrecondition(deny=True)
+        service = ProductV1MigrationApplyService(
+            evidence_repository=stack.evidence,
+            journal_repository=stack.journal,
+            intent_repository=stack.uow,
+            product_apply_intent_repository=stack.sku_intents,
+            revision_metadata_repository=stack.metadata,
+            audit_event_repository=stack.audit,
+            snapshot_repository=stack.files,
+            media_blob_repository=stack.media,
+            sku_registry=stack.sku_registry,
+            unit_of_work=stack.uow,
+            target_guard=stack.guard(),
+            bootstrapper=stack.bootstrapper(),
+            write_lock=stack.lock,
+            system_state_repository=stack.system,
+            precondition_checker=deny,
+            clock=stack.clock,
+        )
+        result = service.execute(
+            migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        )
+        assert result.status == MigrationApplyStatus.NEEDS_REVIEW
+        assert len(deny.calls) == 1
+        by_key = dict(_evidence_items(stack.database))
+        assert by_key == {"chal-azul-001": "needs_review"}
+        assert _count(stack.database, "mutation_journal") == 0
+        assert _count(stack.database, "sku_assignments") == 0
+
+
+# ---------------------------------------------------------------------------
+# 回归：媒体按计划 relative_path 精确匹配（#2）
+# ---------------------------------------------------------------------------
+
+
+class TestMediaExactPathResolution:
+    def _payload(self) -> SourceProductPayload:
+        from commerce_ops.application.migration.product_v1.source_payload import (
+            MediaFilePayload,
+            SourceProductPayload,
+        )
+
+        content = b"identical-bytes"
+        entries = (
+            MediaFilePayload(relative_path="media/raw/a1.png", content=content),
+            MediaFilePayload(relative_path="media/raw/a1dup.png", content=content),
+        )
+        return SourceProductPayload(
+            product_key="chal-azul-001",
+            product_json=json.dumps({"product_key": "chal-azul-001"}).encode("utf-8"),
+            media=entries,
+        )
+
+    def test_exact_path_resolves_content(self) -> None:
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            resolve_payload_media_content,
+        )
+        from commerce_ops.application.migration.product_v1 import LegacyAssetMedia
+
+        content = b"identical-bytes"
+        payload = self._payload()
+        asset = LegacyAssetMedia(
+            asset_key="a1", relative_path="media/raw/a1.png", sha256=_sha256(content)
+        )
+        assert resolve_payload_media_content(payload, asset) == content
+
+    def test_planned_path_missing_rejected_even_with_identical_bytes_elsewhere(self) -> None:
+        """反例：另一路径存在完全相同的字节，但计划路径缺失/错位 → fail-closed。"""
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            resolve_payload_media_content,
+        )
+        from commerce_ops.application.migration.product_v1 import LegacyAssetMedia
+
+        content = b"identical-bytes"
+        payload = self._payload()
+        asset = LegacyAssetMedia(
+            asset_key="a1", relative_path="media/raw/missing.png", sha256=_sha256(content)
+        )
+        with pytest.raises(InvalidStateError) as exc:
+            resolve_payload_media_content(payload, asset)
+        assert exc.value.details["reason"] == "media_path_missing"
+
+    def test_path_present_but_content_mismatch_rejected(self) -> None:
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            resolve_payload_media_content,
+        )
+        from commerce_ops.application.migration.product_v1 import LegacyAssetMedia
+
+        content = b"identical-bytes"
+        payload = self._payload()
+        asset = LegacyAssetMedia(
+            asset_key="a1", relative_path="media/raw/a1.png", sha256=_sha256(b"other-bytes")
+        )
+        with pytest.raises(InvalidStateError) as exc:
+            resolve_payload_media_content(payload, asset)
+        assert exc.value.details["reason"] == "media_path_content_mismatch"
+
+
+# ---------------------------------------------------------------------------
+# 回归：completed journal 对账 / SKU allocation 精确核对（#3/#4）
+# ---------------------------------------------------------------------------
+
+
+def _drop_immutability_triggers(db: SQLiteDatabase) -> sqlite3.Connection:
+    conn = sqlite3.connect(db.path, autocommit=True)
+    conn.row_factory = sqlite3.Row
+    for trigger in (
+        "mutation_intents_no_update",
+        "product_apply_intents_no_update",
+        "sku_product_allocations_no_update",
+        "sku_assignments_no_update",
+    ):
+        conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+    return conn
+
+
+def _complete_journal_with_pending_evidence(stack: Stack, monkeypatch) -> OfflineMigrationRequest:
+    """finalize 后、item evidence 前中断：journal completed + evidence pending。"""
+    request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+    write_legacy_product(stack.source, "chal-azul-001")
+    _one_shot(monkeypatch, stack.evidence, "mark_item_completed")
+    with pytest.raises(CommerceOpsError):
+        stack.service().execute(request)
+    assert _journal_statuses(stack.database) == ["completed"]
+    return request
+
+
+class TestReconcileStrictness:
+    def _tamper_intent_product_hash(self, stack: Stack) -> None:
+        conn = _drop_immutability_triggers(stack.database)
+        try:
+            conn.execute(
+                "UPDATE mutation_intents SET product_sha256 = ?",
+                ("f" * 64,),
+            )
+        finally:
+            conn.close()
+
+    def _tamper_assignment_basis(self, stack: Stack) -> None:
+        """只篡改不影响 internal_sku 派生的 basis 事实（color 标签）：Registry 解码
+        仍成功，从而精确落到 allocation/plan 的 basis 核对。"""
+        conn = _drop_immutability_triggers(stack.database)
+        try:
+            rows = conn.execute(
+                "SELECT basis_json, variant_id FROM sku_assignments"
+            ).fetchall()
+            for row in rows:
+                parsed = json.loads(str(row["basis_json"]))
+                parsed["color"] = "verde"
+                conn.execute(
+                    "UPDATE sku_assignments SET basis_json = ? WHERE variant_id = ?",
+                    (json.dumps(parsed, sort_keys=True, separators=(",", ":")), str(row["variant_id"])),
+                )
+        finally:
+            conn.close()
+
+    def _tamper_product_type(self, stack: Stack) -> None:
+        conn = _drop_immutability_triggers(stack.database)
+        try:
+            conn.execute(
+                "UPDATE sku_product_allocations SET product_type_key = 'zap'"
+            )
+        finally:
+            conn.close()
+
+    def _tamper_category(self, stack: Stack) -> None:
+        """category 参与 internal_sku 派生：同步重算每个 assignment 的 internal_sku，
+        使 Registry 解码仍成功，从而只触发 allocation/plan 级精确核对。"""
+        from commerce_ops.application.product.sku import (
+            SkuGenerationBasis,
+            build_internal_sku,
+        )
+
+        conn = _drop_immutability_triggers(stack.database)
+        try:
+            rows = conn.execute(
+                "SELECT p.product_number, a.internal_sku, a.basis_json, a.variant_id"
+                " FROM sku_assignments AS a"
+                " JOIN sku_product_allocations AS p ON p.product_id = a.product_id"
+                " WHERE p.product_key = 'chal-azul-001'"
+            ).fetchall()
+            conn.execute(
+                "UPDATE sku_product_allocations SET category_code = 'ZZZ'"
+                " WHERE product_key = 'chal-azul-001'"
+            )
+            for row in rows:
+                basis = SkuGenerationBasis(**json.loads(str(row["basis_json"])))
+                new_sku = build_internal_sku("ZZZ", int(row["product_number"]), basis)
+                conn.execute(
+                    "UPDATE sku_assignments SET internal_sku = ? WHERE variant_id = ?",
+                    (new_sku, str(row["variant_id"])),
+                )
+        finally:
+            conn.close()
+
+    def test_pending_reconcile_tampered_intent_goes_needs_review(
+        self, stack: Stack, monkeypatch
+    ) -> None:
+        request = _complete_journal_with_pending_evidence(stack, monkeypatch)
+        self._tamper_intent_product_hash(stack)
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.NEEDS_REVIEW
+        assert _evidence_items(stack.database) == [("chal-azul-001", "needs_review")]
+
+    def test_pending_reconcile_tampered_basis_goes_needs_review(self, stack: Stack, monkeypatch) -> None:
+        request = _complete_journal_with_pending_evidence(stack, monkeypatch)
+        self._tamper_assignment_basis(stack)
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.NEEDS_REVIEW
+        assert _evidence_items(stack.database) == [("chal-azul-001", "needs_review")]
+
+    def test_pending_reconcile_tampered_category_goes_needs_review(self, stack: Stack, monkeypatch) -> None:
+        request = _complete_journal_with_pending_evidence(stack, monkeypatch)
+        self._tamper_category(stack)
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.NEEDS_REVIEW
+        assert _evidence_items(stack.database) == [("chal-azul-001", "needs_review")]
+
+    def test_pending_reconcile_tampered_product_identity_goes_needs_review(
+        self, stack: Stack, monkeypatch
+    ) -> None:
+        request = _complete_journal_with_pending_evidence(stack, monkeypatch)
+        self._tamper_product_type(stack)
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.NEEDS_REVIEW
+        assert _evidence_items(stack.database) == [("chal-azul-001", "needs_review")]
+
+    def test_completed_item_tamper_fails_closed_public_error(self, stack: Stack) -> None:
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        write_legacy_product(stack.source, "chal-azul-001")
+        first = stack.service().execute(request)
+        assert first.status == MigrationApplyStatus.COMPLETED
+        self._tamper_assignment_basis(stack)
+        with pytest.raises(InvalidStateError) as exc:
+            stack.service().execute(request)
+        assert exc.value.details["reason"] == "completed_apply_inconsistent"
+        # 公开错误不回显路径/正文，且不是内部 review 类型。
+        assert "chal-azul-001" not in json.dumps(exc.value.to_public())
+        assert type(exc.value).__name__ not in ("_ProductReview", "_VerifyMismatch")
+
+    def test_completed_item_missing_media_blob_fails_closed(self, stack: Stack) -> None:
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        write_legacy_product(stack.source, "chal-azul-001")
+        assert stack.service().execute(request).status == MigrationApplyStatus.COMPLETED
+        blob = os.listdir(stack.paths.media_blobs_root)[0]
+        os.remove(os.path.join(stack.paths.media_blobs_root, blob))
+        with pytest.raises(InvalidStateError) as exc:
+            stack.service().execute(request)
+        assert exc.value.details["reason"] == "completed_apply_inconsistent"
+
+
+# ---------------------------------------------------------------------------
+# 回归：bootstrap 例外（锁外纯布局/schema 引导）——幂等、二次锁内 guard、
+# 半初始化/并发可重复收敛（#7）
+# ---------------------------------------------------------------------------
+
+
+    def test_completed_item_tamper_category_fails_closed(self, stack: Stack) -> None:
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        write_legacy_product(stack.source, "chal-azul-001")
+        assert stack.service().execute(request).status == MigrationApplyStatus.COMPLETED
+        self._tamper_category(stack)
+        with pytest.raises(InvalidStateError) as exc:
+            stack.service().execute(request)
+        assert exc.value.details["reason"] == "completed_apply_inconsistent"
+
+    def test_completed_run_replay_corrupt_blob_not_already_migrated(self, stack: Stack) -> None:
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        write_legacy_product(stack.source, "chal-azul-001")
+        assert stack.service().execute(request).status == MigrationApplyStatus.COMPLETED
+        blob_dir = Path(stack.paths.media_blobs_root)
+        blob_name = os.listdir(blob_dir)[0]
+        # 覆盖为与文件名不符的内容（内容哈希失效）。
+        (blob_dir / blob_name).write_bytes(b"corrupted-content")
+        with pytest.raises(CommerceOpsError):
+            stack.service().execute(request)
+        # 计数器/evidence 未被新增或改写（重放零写）。
+        assert _count(stack.database, "migration_run_intents") == 1
+        assert _count(stack.database, "migration_product_evidence") == 1
+
+class TestBootstrapExceptionConvergence:
+    def test_partial_layout_without_db_converges(self, stack: Stack) -> None:
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        # 半初始化：只有受管根 + db 目录（无其它目录/无 db 文件）。
+        Path(stack.paths.real_data_root).mkdir()
+        (Path(stack.paths.real_data_root) / "db").mkdir()
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        # 布局已补齐；重复执行幂等收敛到 already_migrated（零新增）。
+        assert os.path.isdir(stack.paths.revisions_root)
+        assert os.path.isdir(stack.paths.media_blobs_root)
+        assert stack.service().execute(request).status == MigrationApplyStatus.ALREADY_MIGRATED
+        assert _count(stack.database, "migration_run_intents") == 1
+
+    def test_empty_unmigrated_db_file_converges(self, stack: Stack) -> None:
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        stack.paths.initialize()
+        conn = sqlite3.connect(stack.database.path)  # 空 SQLite 文件（无表）
+        conn.close()
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert _count(stack.database, "schema_migrations") == 6
+        assert stack.service().execute(request).status == MigrationApplyStatus.ALREADY_MIGRATED
+
+    def test_concurrent_identical_requests_converge(self, stack: Stack) -> None:
+        import threading
+
+        write_two_products(stack.source)
+        request = migration_request(
+            stack.source, stack.target_path, ("chal-azul-001", "chal-azul-002")
+        )
+        lock_path = Path(stack.paths.db_path + ".lock")
+        results: list[str] = []
+
+        def make_service() -> ProductV1MigrationApplyService:
+            return ProductV1MigrationApplyService(
+                evidence_repository=stack.evidence,
+                journal_repository=stack.journal,
+                intent_repository=stack.uow,
+                product_apply_intent_repository=stack.sku_intents,
+                revision_metadata_repository=stack.metadata,
+                audit_event_repository=stack.audit,
+                snapshot_repository=stack.files,
+                media_blob_repository=stack.media,
+                sku_registry=stack.sku_registry,
+                unit_of_work=stack.uow,
+                target_guard=stack.guard(),
+                bootstrapper=stack.bootstrapper(),
+                write_lock=GlobalWriteLock(lock_path),
+                system_state_repository=stack.system,
+                precondition_checker=_RecordingPrecondition(),
+                clock=_TickClock(),
+            )
+
+        def run() -> None:
+            try:
+                outcome = make_service().execute(request)
+                results.append(outcome.status)
+            except CommerceOpsError as exc:  # pragma: no cover - 期望收敛
+                results.append("error:" + str(exc.details.get("reason", "?")))
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert sorted(results) == ["already_migrated", "completed"]
+        # 收敛为单个已完成 run，无重复 SKU/evidence。
+        assert _count(stack.database, "migration_run_intents") == 1
+        assert _count(stack.database, "sku_product_allocations") == 2
+        assert _count(stack.database, "sku_assignments") == 4
+        run_id = _run_id_of(stack)
+        run_row = stack.evidence.get_run(run_id)
+        assert run_row is not None and run_row.status is MigrationRunStatus.COMPLETED

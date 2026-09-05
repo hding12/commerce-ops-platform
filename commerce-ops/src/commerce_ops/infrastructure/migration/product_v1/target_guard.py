@@ -6,15 +6,17 @@
 
 判定（``MigrationTargetSqliteFilesGuard.inspect(expectation)``）：
 
-- ``NEW_EMPTY``：目标根不存在/空目录，或布局已初始化但除 ``schema_migrations``
+- ``NEW_EMPTY``：目标根不存在/空目录，布局已初始化但除 ``schema_migrations``
   与**默认** system state（无行或 maintenance_read_only 默认行）外没有任何
   migration evidence、mutation/intent/product_apply_intent、Revision metadata、
-  SKU、audit、权威/暂存 Revision 或 media Blob；布局中没有未知文件/目录/symlink。
+  SKU、audit、权威/暂存 Revision 或 media Blob；**尚未迁移的空 SQLite 文件
+  （无任何表）同样视为 NEW_EMPTY**（bootstrap 中断可产生，幂等引导收敛）；
+  布局中没有未知文件/目录/symlink。
 - ``MATCHING_RUN``：目标只含**一个** run，且与 ``expectation`` 的 immutable
   intent（run_id、三个整树指纹、product_count）与全部逐商品 intent
   （product_key、source/conversion 哈希、mutation/revision 身份）**时间无关地**
   完全一致；数据库其它行、权威/暂存 Revision、media Blob、staging 全部属于该
-  run 的期望集合。
+  run 的期望集合（SKU 归属按 ``product_key → product_id`` 精确配对校验）。
 
 拒绝（稳定 ``CommerceOpsError``，details.reason 区分；公开错误不含路径/正文）：
 
@@ -28,13 +30,19 @@
 - 损坏状态（行解码/证据 decode 失败、blob 内容与名字不符、残缺 staging/权威
   目录）→ ``corrupt_target``。
 
-``MigrationTargetBootstrapper``：在新空目标上幂等创建受管布局 + 迁移 schema 到
-当前版本（只写空目录与 schema，不写任何业务数据）。
+``MigrationTargetBootstrapperImpl``：**锁外写入的唯一例外（bootstrap 例外）**。
+冻结合同要求所有目标写持全局锁，但锁文件位于 db 目录内，从未初始化目标上无法
+先取锁——因此把**纯受管布局/schema 引导**定义为唯一例外：只写空目录与 schema
+（零业务/evidence/media 写）、幂等、可重复收敛（含半初始化/并发打断）；真正写
+许可仍由 guard 在**锁内二次复核**（服务在锁内再次 inspect + 维护只读复核）后
+才允许 evidence/media/mutation 写入。
 
 安全纪律：本模块所有检查只用 ``lstat``（不跟随符号链接）、只读 SQLite
-（``mode=ro``，不创建文件）、不修改源/目标；公开错误不携带路径/JSON 正文/异常
-repr。本模块只依赖标准库 + 既有 Application 合同/Service 期望类型 + 同一
-infrastructure 的既有 Repository 只读解码。
+（``mode=ro``，不创建文件）、不修改源/目标；媒体 blob 内容校验经
+``O_NOFOLLOW + fstat 常规文件 + fd 内容读取``（拒绝 lstat/open 竞态下的
+symlink/替换）；公开错误不携带路径/JSON 正文/异常 repr。本模块只依赖标准库 +
+既有 Application 合同/Service 期望类型 + 同一 infrastructure 的既有 Repository
+只读解码。
 """
 
 from __future__ import annotations
@@ -228,6 +236,51 @@ def _child_entries(directory: str) -> dict[str, str]:
     return _entries_of(directory)
 
 
+def _read_blob_regular_file(path: str) -> bytes:
+    """O_NOFOLLOW + fstat 常规文件 + fd 内容读取（媒体 blob 只读校验）。
+
+    在 lstat 分类与打开之间条目被替换为 symlink/目录/其它 → open 安全失败
+    （ELOOP/ENOTDIR/...）或 fstat 类型不符，一律 fail-closed
+    （ConfigurationError corrupt_target），绝不跟随链接、绝不重开路径。
+    """
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ConfigurationError(
+            "a media blob could not be opened safely",
+            details={"reason": R_CORRUPT_TARGET},
+        ) from exc
+    try:
+        try:
+            mode = os.fstat(fd).st_mode
+        except OSError as exc:
+            raise ConfigurationError(
+                "a media blob could not be inspected",
+                details={"reason": R_CORRUPT_TARGET},
+            ) from exc
+        if not stat.S_ISREG(mode):
+            raise ConfigurationError(
+                "a media blob is not a regular file",
+                details={"reason": R_CORRUPT_TARGET},
+            )
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    except OSError as exc:
+        raise ConfigurationError(
+            "a media blob could not be read",
+            details={"reason": R_CORRUPT_TARGET},
+        ) from exc
+    finally:
+        os.close(fd)
+
+
 class _TargetContent:
     """一次 inspect 期内的布局/DB 只读事实集合（内部；不暴露路径）。"""
 
@@ -365,6 +418,13 @@ class MigrationTargetSqliteFilesGuard:
         self._require_target_root_matches(expectation)
         content = _TargetContent(self._paths)
         expected_by_key = {product.product_key: product for product in expectation.products}
+        if content.db_exists and self._database_has_no_tables():
+            # 空/尚未迁移的 SQLite 文件（自身 bootstrap 中断可产生）：其中不可能有
+            # 任何业务行；要求文件侧同样为空 → NEW_EMPTY（幂等引导收敛）。
+            self._require_layout_empty(content)
+            return TargetInspection(
+                verdict=TargetVerdict.NEW_EMPTY, run=expectation.run, items=expectation.items
+            )
         if content.db_exists:
             self._inspect_database(content, expectation, expected_by_key)
         else:
@@ -376,6 +436,23 @@ class MigrationTargetSqliteFilesGuard:
                 verdict=TargetVerdict.NEW_EMPTY, run=expectation.run, items=expectation.items
             )
         return self._decide_on_database(content, expectation, expected_by_key)
+
+    def _database_has_no_tables(self) -> bool:
+        """db 文件存在但其中没有任何用户表（未迁移/空 SQLite）。"""
+        conn = _open_read_only(self._database.path)
+        try:
+            try:
+                row = conn.execute(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise ConfigurationError(
+                    "the target database is not a readable sqlite database",
+                    details={"reason": R_CORRUPT_TARGET},
+                ) from exc
+            return int(row[0]) == 0
+        finally:
+            conn.close()
 
     # ------------------------------------------------------------ layout
 
@@ -439,20 +516,8 @@ class MigrationTargetSqliteFilesGuard:
             if name not in expected_blobs:
                 _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="media-blobs contains an unknown blob")
             blob_path = os.path.join(root, "media-blobs", name)
-            try:
-                with open(blob_path, "rb") as handle:
-                    digest = hashlib.sha256()
-                    while True:
-                        chunk = handle.read(1 << 16)
-                        if not chunk:
-                            break
-                        digest.update(chunk)
-            except OSError as exc:
-                raise ConfigurationError(
-                    "a media blob could not be read",
-                    details={"reason": R_CORRUPT_TARGET},
-                ) from exc
-            if digest.hexdigest() != name:
+            data = _read_blob_regular_file(blob_path)
+            if hashlib.sha256(data).hexdigest() != name:
                 _configuration(reason=R_CORRUPT_TARGET, message="a media blob content does not match its name")
         # staging/revisions/<payload_ref>/
         if content.staging_entries and set(content.staging_entries) != {"revisions"}:
@@ -567,13 +632,11 @@ class MigrationTargetSqliteFilesGuard:
             if stored is None or not _same_item_identity(item, stored):
                 _conflict(reason=R_RUN_ITEMS_CONFLICT)
         mutation_ids = {item.mutation_id for item in expectation.items}
-        product_keys = {item.product_key for item in expectation.items}
-        product_ids = {product.product_id for product in expected_by_key.values()}
-        product_type_keys = {product.product_type_key for product in expected_by_key.values()}
         self._require_journal_rows(conn, mutation_ids)
         self._require_intent_rows(conn, mutation_ids)
         self._require_revision_rows(conn, expected_by_key)
-        self._require_sku_rows(conn, product_keys, product_ids, product_type_keys)
+        # SKU 归属：按 product_key → product_id **精确配对**校验（不是独立集合）。
+        self._require_sku_rows(conn, expected_by_key)
         self._require_audit_rows(conn, mutation_ids)
 
     def _require_journal_rows(self, conn: sqlite3.Connection, mutation_ids: set[str]) -> None:
@@ -608,26 +671,26 @@ class MigrationTargetSqliteFilesGuard:
                 _conflict(reason=R_UNKNOWN_ROWS, message="a revision row is not part of this run")
 
     def _require_sku_rows(
-        self,
-        conn: sqlite3.Connection,
-        product_keys: set[str],
-        product_ids: set[str],
-        product_type_keys: set[str],
+        self, conn: sqlite3.Connection, expected_by_key: dict[str, ExpectedProductApply]
     ) -> None:
+        """SKU 表行归属：每个 Product allocation 必须与期望按
+        ``product_key → product_id`` **精确配对**（key 与 id 同属同一期望商品），
+        assignment 的 product_id 必须属于该配对集合。"""
+        by_product_key = {product.product_key: product for product in expected_by_key.values()}
+        allowed_ids = {product.product_id for product in by_product_key.values()}
+        allowed_type_keys = {product.product_type_key for product in by_product_key.values()}
         rows = conn.execute("SELECT product_type_key FROM sku_counters").fetchall()
         for row in rows:
-            if str(row["product_type_key"]) not in product_type_keys:
+            if str(row["product_type_key"]) not in allowed_type_keys:
                 _conflict(reason=R_UNKNOWN_ROWS, message="a sku counter row is not part of this run")
         rows = conn.execute("SELECT product_key, product_id FROM sku_product_allocations").fetchall()
         for row in rows:
-            if (
-                str(row["product_key"]) not in product_keys
-                or str(row["product_id"]) not in product_ids
-            ):
+            product = by_product_key.get(str(row["product_key"]))
+            if product is None or product.product_id != str(row["product_id"]):
                 _conflict(reason=R_UNKNOWN_ROWS, message="a sku allocation row is not part of this run")
         rows = conn.execute("SELECT product_id FROM sku_assignments").fetchall()
         for row in rows:
-            if str(row["product_id"]) not in product_ids:
+            if str(row["product_id"]) not in allowed_ids:
                 _conflict(reason=R_UNKNOWN_ROWS, message="a sku assignment row is not part of this run")
 
     def _require_audit_rows(
@@ -717,8 +780,15 @@ def _open_read_only(path: str) -> sqlite3.Connection:
 class MigrationTargetBootstrapperImpl:
     """``MigrationTargetBootstrapper`` 的真实实现（幂等布局 + schema 引导）。
 
-    只应在 guard 判定 NEW_EMPTY 后调用；在空/不存在目标上创建受管目录并把
-    schema 迁移到当前版本（零业务数据、零 evidence/media）。
+    **锁外写入的唯一例外（bootstrap 例外）**：冻结合同要求所有目标写持全局锁，
+    但锁文件位于 db 目录内——从未初始化的目标上无法先取锁。因此把**纯受管
+    布局/schema 引导**定义为唯一例外：在 guard 判定 NEW_EMPTY（只读）后、取全局
+    写锁前，幂等创建受管空目录并把 schema 迁移到当前版本。约束：
+
+    - 只写空目录与 schema，**零业务/evidence/media 写**；
+    - 幂等、可重复收敛（含半初始化/并发打断后的重复引导）；
+    - 真正写许可仍由 guard 在**锁内**二次复核证明（服务在锁内再次 inspect +
+      维护只读复核后才允许 evidence/media/mutation 写入）。
     """
 
     def __init__(self, paths: object, database: SQLiteDatabase) -> None:
@@ -730,7 +800,13 @@ class MigrationTargetBootstrapperImpl:
         self._database = database
 
     def ensure_initialized(self) -> None:
-        """幂等初始化目标（布局 + schema；失败整体回滚/上抛，不留半态）。"""
+        """幂等初始化目标（布局 + schema）。
+
+        注意：``DataPaths.initialize`` 逐目录创建，中途失败可能留下**部分空目录**
+        （无业务内容）；本方法**不声称**失败整体回滚/不留半态——幂等重复调用
+        （或并发下的另一次引导）会把缺目录补齐并把 schema 原子迁移到当前版本，
+        不存在业务/evidence/media 半态。失败统一上抛稳定错误。
+        """
         try:
             self._paths.initialize()
             self._database.migrate()

@@ -44,25 +44,39 @@ Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标�
   注入 ``DataPaths.real_data_root`` 做 canonical/realpath 精确对应——报告指向
   A 而 guard/依赖指向 B 时，在任何 SQLite/Files/Blob/evidence 写入前以稳定安全
   错误拒绝（错误不回显路径）。
+- **锁顺序与 bootstrap 例外**：guard 判定前**零写**；guard 判定 NEW_EMPTY 后、
+  取全局写锁前只允许**唯一 bootstrap 例外**——幂等创建纯受管布局并迁移 schema
+  （仅空目录与 schema，**零业务/evidence/media 写**）。取锁后再次执行 guard
+  二次复核 + 维护只读复核，通过后才允许 evidence/media/mutation 写入。
 - **执行顺序**：新 run 在任何媒体/Mutation 写入前经
   ``MigrationEvidenceRepository.create_run`` 原子建档 run+全量 pending items；
   逐商品按 ``product_key`` 顺序：fd 锚定前后源快照复核 → 按
-  ``MediaConversionPlan.relative_path`` 精确取媒体字节并核对 → 先 put
-  content-addressed Blob（同内容幂等、无 delete），后创建 pending mutation；
-  随后完整执行与普通 Product Apply 等价的 latest/precondition/idempotency/
-  intent-journal-plan 校验，``plan → create_product_pending → stage(exact) →
-  promote → 同事务 finalize_product_success``（Revision metadata + 全量 SKU +
-  完成 Audit + completed journal 原子，绝无半 Product）。完成后再次复核源商品
-  快照，再以 ``product_number`` + Product/manifest hash + canonical 完整
-  ``SkuAllocationResult`` hash 完成 item evidence。
+  ``MediaConversionPlan.relative_path`` 在 payload 中**精确匹配**并逐项核对
+  路径/size/sha 后 put（计划路径缺失/错位——即使其它路径同字节——一律
+  fail-closed；绝不按 sha256 随意取同内容文件）→ 先 put content-addressed
+  Blob（同内容幂等、无 delete），后创建 pending mutation；随后完整执行与普通
+  Product Apply 等价的 latest/precondition/idempotency/intent-journal-plan
+  校验，``plan → create_product_pending → stage(exact) → promote → 同事务
+  finalize_product_success``（Revision metadata + 全量 SKU + 完成 Audit +
+  completed journal 原子，绝无半 Product）。其中逐商品首次 Apply **无条件调用**
+  ``ProductApplyPreconditionChecker.check``（必选依赖，构造即校验）；完成后再次
+  复核源商品快照，再以 ``product_number`` + Product/manifest hash + canonical
+  完整 ``SkuAllocationResult`` hash 完成 item evidence。
 - **续跑/对账**：run evidence 崩溃后非空目标只有在证据 intent、来源三哈希、
   逐商品 source/conversion hash、mutation/revision 身份与本次计划完全一致时才
   续跑。已 completed Product Apply（journal completed 但 item evidence
-  pending）从 Revision metadata + 权威 snapshot + SKU Registry 重建并核对后
-  **补齐 item evidence**；pending mutation 返回稳定
-  ``pending_recovery_required`` 交给既有启动恢复（不重复 promote/分配）；
-  needs_review 传播到 item/run；completed run 重放返回 ``already_migrated``
-  且 Revision/SKU/Audit/journal/evidence/计数器/文件零新增。
+  pending）先构造当前 ProductApplyRequest/expected intent 并**逐字段核对**
+  stored immutable intent 与 journal（mutation_id/operation/idempotency_key/
+  payload_ref）与 plan，再重建核对 Revision metadata/权威 snapshot/SKU
+  intent/Registry（含 basis/legacy/product 级字段与由实际 product_number 派生
+  internal_sku）/完成 Audit/媒体 Blob 后**补齐 item evidence**；不一致 →
+  pending item 受控 needs_review，completed item/已完成 run 公开 fail-closed
+  为稳定 CommerceOpsError。pending mutation 返回稳定 ``pending_recovery_required``
+  交给既有启动恢复（不重复 promote/分配）；needs_review 传播到 item/run；
+  completed run 重放先逐商品完整只读对账（journal/intent/revision snapshot/
+  SKU/audit/evidence + 全部 MediaConversionPlan blobs 存在且内容哈希有效），
+  损坏/缺失绝不返回 ``already_migrated``；通过后返回 ``already_migrated`` 且
+  Revision/SKU/Audit/journal/evidence/计数器/文件零新增。
 - **公开面**：DTO 均为 frozen+slots；``repr``/结果/错误不携带源/目标路径、JSON/
   媒体正文、SKU basis、异常 repr 或秘密值。
 
@@ -79,7 +93,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
-from core.v2 import ItemStatus, Product
+from core.v2 import Product
 
 from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
 from commerce_ops.application.audit import AuditEventRepository
@@ -126,6 +140,7 @@ from commerce_ops.application.product.sku import (
     SkuAllocationRequest,
     SkuAllocationResult,
     SkuRegistryPort,
+    build_internal_sku,
 )
 from commerce_ops.application.system import SystemRuntimeMode, SystemStateRepository
 
@@ -144,6 +159,7 @@ from .conversion import (
     ConversionIssue,
     ConversionRequest,
     ConversionStatus,
+    LegacyAssetMedia,
     LegacyDimensionMapping,
     LegacyFieldRule,
     LegacyProductTypeMapping,
@@ -161,7 +177,7 @@ from .run_evidence import (
     MigrationRunIntent,
     MigrationRunStatus,
 )
-from .source_payload import read_product_payload
+from .source_payload import SourceProductPayload, read_product_payload
 
 # ---------------------------------------------------------------------------
 # 固定 identity domain（与 S2-04B ``conversion._ID_DOMAIN`` 同一 v2 域前缀）
@@ -937,17 +953,54 @@ class _PendingRecoveryRequired(Exception):
     """内部哨兵：命中 pending mutation，整体返回 pending_recovery_required。"""
 
 
-def _active_variant_ids(product: Product) -> tuple[tuple[str, str], ...]:
-    """按 Product 遍历顺序返回全量活动 Variant 的 (variant_id, variant_key)。"""
-    items: list[tuple[str, str]] = []
-    for style in product.styles:
-        if style.status is not ItemStatus.ACTIVE:
-            continue
-        for variant in style.variants:
-            if variant.status is not ItemStatus.ACTIVE:
-                continue
-            items.append((variant.variant_id, variant.variant_key))
-    return tuple(items)
+class _VerifyMismatch(Exception):
+    """内部只读对账不一致信号（只携带受控 reason token；不携带内容）。
+
+    只允许在本模块内消费：pending item 路径转为受控 needs_review；completed
+    item / 已完成 run 路径必须转成公开稳定 CommerceOpsError（绝不外泄本内部
+    类型或 ``_ProductReview``）。
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def resolve_payload_media_content(
+    payload: SourceProductPayload, asset: LegacyAssetMedia
+) -> bytes:
+    """按 ``MediaConversionPlan`` asset 的 ``relative_path`` **精确**匹配
+    ``SourceProductPayload.media``，逐项核对路径/大小/内容 sha 后返回字节。
+
+    反例：两个文件字节相同但计划路径缺失/错位——只要 asset.relative_path 在
+    payload 中不存在（即使其它路径有相同 sha），或该路径条目 sha/size 与 asset
+    不一致，一律 fail-closed（抛 ``InvalidStateError``，reason ``media_path_*
+    ``），绝不按 sha256 随意取同内容文件。
+    """
+    if not isinstance(payload, SourceProductPayload) or not isinstance(asset, LegacyAssetMedia):
+        _raise_invalid(field="payload", reason=REASON_INVALID_TYPE)
+    entry = None
+    for candidate in payload.media:
+        if candidate.relative_path == asset.relative_path:
+            entry = candidate
+            break
+    if entry is None:
+        raise InvalidStateError(
+            "the planned media path is missing from the source payload",
+            details={"reason": "media_path_missing"},
+        )
+    if entry.sha256 != asset.sha256:
+        raise InvalidStateError(
+            "the media at the planned path does not match the planned content hash",
+            details={"reason": "media_path_content_mismatch"},
+        )
+    content = entry.content
+    if len(content) != entry.size or hashlib.sha256(content).hexdigest() != asset.sha256:
+        raise InvalidStateError(
+            "the media content does not match its recorded size and hash",
+            details={"reason": "media_content_mismatch"},
+        )
+    return content
 
 
 # ---------------------------------------------------------------------------
@@ -1003,7 +1056,7 @@ class ProductV1MigrationApplyService:
         bootstrapper: MigrationTargetBootstrapper,
         write_lock: MutationWriteLock,
         system_state_repository: SystemStateRepository,
-        precondition_checker: ProductApplyPreconditionChecker | None = None,
+        precondition_checker: ProductApplyPreconditionChecker,
         clock: MutationClock | None = None,
     ) -> None:
         self._require(evidence_repository, MigrationEvidenceRepository, "evidence_repository")
@@ -1020,8 +1073,8 @@ class ProductV1MigrationApplyService:
         self._require(bootstrapper, MigrationTargetBootstrapper, "bootstrapper")
         self._require(write_lock, MutationWriteLock, "write_lock")
         self._require(system_state_repository, SystemStateRepository, "system_state_repository")
-        if precondition_checker is not None:
-            self._require(precondition_checker, ProductApplyPreconditionChecker, "precondition_checker")
+        # ProductApplyPreconditionChecker 是必选依赖：逐商品首次 Apply 无条件调用。
+        self._require(precondition_checker, ProductApplyPreconditionChecker, "precondition_checker")
         self._evidence_repository = evidence_repository
         self._journal_repository = journal_repository
         self._intent_repository = intent_repository
@@ -1133,6 +1186,9 @@ class ProductV1MigrationApplyService:
         else:
             stored_run, stored_items = inspection.run, inspection.items
             if stored_run.status is MigrationRunStatus.COMPLETED:
+                # 已 completed run 重放：先对每个商品执行**完整只读对账**，再返回
+                # already_migrated；损坏/缺失绝不返回 already_migrated（重放零写）。
+                self._replay_completed_run(request, planned, stored_items)
                 return MigrationApplyResult(
                     status=MigrationApplyStatus.ALREADY_MIGRATED,
                     run_id=stored_run.run_id,
@@ -1425,7 +1481,7 @@ class ProductV1MigrationApplyService:
         for item in items:
             plan = plans_by_key[item.product_key]
             if item.status is MigrationRunStatus.COMPLETED:
-                self._verify_completed_item(item, plan)
+                self._verify_completed_item(request, plan, item)
                 continue
             if item.status is MigrationRunStatus.NEEDS_REVIEW:
                 continue
@@ -1433,7 +1489,7 @@ class ProductV1MigrationApplyService:
             if journal is None:
                 self._apply_live_product(request, report, plan, item)
             elif journal.status is MutationStatus.COMPLETED:
-                self._reconcile_completed_journal(plan, item)
+                self._reconcile_completed_journal(request, plan, item)
             elif journal.status is MutationStatus.NEEDS_REVIEW:
                 self._evidence_repository.mark_item_needs_review(
                     run.run_id, plan.product_key, reason=ITEM_REASON_JOURNAL_NEEDS_REVIEW, at=self._clock_now()
@@ -1482,20 +1538,23 @@ class ProductV1MigrationApplyService:
             )
 
     def _read_payload_and_put_blobs(self, report: MigrationReport, plan: _PlannedApply) -> None:
-        """fd 锚定读取源 payload 并把全部媒体 Blob 先于 pending mutation 写入。"""
+        """fd 锚定读取源 payload 并把全部媒体 Blob 先于 pending mutation 写入。
+
+        每个媒体必须按 ``MediaConversionPlan`` asset 的 ``relative_path`` 在
+        payload 中**精确匹配**并逐项核对路径/大小/内容 sha 后再 put（见
+        ``resolve_payload_media_content``）；绝不按 sha256 随意取同内容文件。
+        """
         expected = plan.source_snapshot
         if expected is None:
             raise _ProductReview(ITEM_REASON_SOURCE_DRIFT)
         payload = self._read_payload_verified(report.source_products_root, expected)
-        by_sha: dict[str, bytes] = {}
-        for entry in payload.media:
-            if entry.sha256 not in by_sha:
-                by_sha[entry.sha256] = entry.content
         assert plan.outcome.media_plan is not None
         for asset in plan.outcome.media_plan.assets:
-            content = by_sha.get(asset.sha256)
-            if content is None:
-                raise _ProductReview(ITEM_REASON_SOURCE_DRIFT)
+            try:
+                content = resolve_payload_media_content(payload, asset)
+            except InvalidStateError:
+                # 计划路径缺失/错位或内容不一致 → 源漂移受控 review。
+                raise _ProductReview(ITEM_REASON_SOURCE_DRIFT) from None
             stored = self._media_blob_repository.put(content)
             if stored != asset.sha256:
                 # 存储违反 content-addressed 保证（不应发生）：fail-closed 上抛。
@@ -1530,14 +1589,12 @@ class ProductV1MigrationApplyService:
             triggered_by=base.triggered_by,
         )
 
-    def _apply_product_chain(self, request: OfflineMigrationRequest, plan: _PlannedApply) -> None:
-        """与普通 Product Apply 等价的确定性提交链（latest/precondition/idempotency/
-        intent-journal-plan 校验；plan → create_product_pending → stage exact →
-        promote → 同事务 finalize_product_success）。"""
-        expected = plan.source_snapshot
-        if expected is None:
-            raise _ProductReview(ITEM_REASON_SOURCE_DRIFT)
-        apply_request = ProductApplyRequest(
+    def _build_apply_request(
+        self, request: OfflineMigrationRequest, plan: _PlannedApply
+    ) -> ProductApplyRequest:
+        """由当前计划构造已交叉校验的 ProductApplyRequest（live apply 与只读对账
+        共用同一构造，保证 expected intent 完全一致）。"""
+        return ProductApplyRequest(
             mutation_id=plan.mutation_id,
             context=self._product_context(request, plan),
             product=plan.product,
@@ -1545,6 +1602,19 @@ class ProductV1MigrationApplyService:
             sku_request=plan.sku_request,
             change_reason=_CHANGE_REASON,
         )
+
+    def _apply_product_chain(self, request: OfflineMigrationRequest, plan: _PlannedApply) -> None:
+        """与普通 Product Apply 等价的确定性提交链（latest/precondition/idempotency/
+        intent-journal-plan 校验；plan → create_product_pending → stage exact →
+        promote → 同事务 finalize_product_success）。
+
+        ``ProductApplyPreconditionChecker.check`` 对每个商品的首次 Apply **无条件**
+        调用；拒绝按确定性业务冲突映射为受控 needs_review（不绕过、不吞掉）。
+        """
+        expected = plan.source_snapshot
+        if expected is None:
+            raise _ProductReview(ITEM_REASON_SOURCE_DRIFT)
+        apply_request = self._build_apply_request(request, plan)
         intent = apply_request.to_intent()
         existing = self._journal_repository.get(plan.mutation_id)
         if existing is not None:
@@ -1560,14 +1630,14 @@ class ProductV1MigrationApplyService:
         latest = self._revision_metadata_repository.latest(plan.product_key)
         if latest is not None:
             raise _ReviewableApplyFailure(ITEM_REASON_APPLY_CONFLICT)
-        if self._precondition_checker is not None:
-            self._precondition_checker.check(apply_request, latest)
         try:
+            # 业务前置检查：无条件调用（首个 Revision 时 latest=None）。
+            self._precondition_checker.check(apply_request, latest)
             self._commit_product_apply(plan, intent)
         except (_ReviewableApplyFailure, _ProductReview):
             raise
         except (ConflictError, IdempotencyConflictError, NotFoundError, InvalidArgumentError, ValidationFailedError, InvalidStateError):
-            # 确定性目标冲突（如外部先行分配/既有修订）→ 受控 needs_review；
+            # 确定性目标冲突（含前置拒绝、外部先行分配/既有修订）→ 受控 needs_review；
             # 存储/配置级错误（ConfigurationError/CommerceOpsError）不在此列。
             raise _ReviewableApplyFailure(ITEM_REASON_APPLY_CONFLICT) from None
 
@@ -1636,16 +1706,61 @@ class ProductV1MigrationApplyService:
         )
 
     @staticmethod
-    def _require_allocation_matches_plan(allocation: SkuAllocationResult, plan: _PlannedApply) -> None:
-        """分配结果的活动 Variant 集合必须与 Product 活动 Variant 精确一致。"""
-        expected = sorted(_active_variant_ids(plan.product))
-        actual = sorted(
-            (assignment.variant_id, assignment.variant_key) for assignment in allocation.assignments
+    def _allocation_plan_mismatch(allocation: SkuAllocationResult, plan: _PlannedApply) -> str | None:
+        """分配结果与 ``plan.sku_request`` 的**精确逐字段**核对（返回首个不一致的
+        受控 token；None = 完全一致）。
+
+        覆盖：product_id / product_key / product_type_key / category_code /
+        product_legacy_key；以及每个 variant 的 variant_id / variant_key /
+        variant_legacy_key / 完整 basis（六个事实字段）与由**实际分配的
+        product_number** 确定性派生的 internal_sku。时间字段（assigned_at）只
+        验证结构自身（存在且 aware、批内一致由 DTO 保证），不作为计划输入。
+        """
+        request = plan.sku_request
+        product_pairs = (
+            ("product_id", allocation.product_id, request.product_id),
+            ("product_key", allocation.product_key, request.product_key),
+            ("product_type_key", allocation.product_type_key, request.product_type_key),
+            ("category_code", allocation.category_code, request.category_code),
+            ("product_legacy_key", allocation.product_legacy_key, request.product_legacy_key),
         )
-        if expected != actual:
+        for field, actual, expected in product_pairs:
+            if actual != expected:
+                return field + "_mismatch"
+        request_by_id = {variant.variant_id: variant for variant in request.variants}
+        allocation_by_id = {assignment.variant_id: assignment for assignment in allocation.assignments}
+        if len(request.variants) != len(allocation.assignments):
+            return "variant_count_mismatch"
+        basis_fields = ("style_key", "color", "size", "style_code", "color_code", "size_code")
+        for variant in request.variants:
+            assignment = allocation_by_id.get(variant.variant_id)
+            if assignment is None:
+                return "variant_missing"
+            if assignment.variant_key != variant.variant_key:
+                return "variant_key_mismatch"
+            if assignment.variant_legacy_key != variant.variant_legacy_key:
+                return "variant_legacy_mismatch"
+            for field in basis_fields:
+                if getattr(assignment.basis, field) != getattr(variant.basis, field):
+                    return "basis_mismatch"
+            expected_sku = build_internal_sku(
+                category_code=allocation.category_code,
+                product_number=allocation.product_number,
+                basis=variant.basis,
+            )
+            if assignment.internal_sku != expected_sku:
+                return "internal_sku_mismatch"
+        del request_by_id
+        return None
+
+    @staticmethod
+    def _require_allocation_matches_plan(allocation: SkuAllocationResult, plan: _PlannedApply) -> None:
+        """live apply / 对账用：分配结果必须与计划 SKU 请求逐字段一致。"""
+        mismatch = ProductV1MigrationApplyService._allocation_plan_mismatch(allocation, plan)
+        if mismatch is not None:
             raise InvalidStateError(
-                "the allocated sku variants must match the product active variants",
-                details={"reason": "allocation_variant_mismatch"},
+                "the allocated sku result does not match the planned sku request",
+                details={"reason": "allocation_plan_mismatch"},
             )
 
     def _require_allocation(self, plan: _PlannedApply) -> SkuAllocationResult:
@@ -1666,11 +1781,17 @@ class ProductV1MigrationApplyService:
 
     # ------------------------------------------------------------ 续跑对账
 
-    def _reconcile_completed_journal(self, plan: _PlannedApply, item: MigrationProductEvidence) -> None:
-        """journal completed 而 item evidence pending：从 Revision metadata +
-        权威 snapshot + SKU Registry 重建核对后补齐 evidence（不重复 promote/分配）。"""
+    def _reconcile_completed_journal(
+        self, request: OfflineMigrationRequest, plan: _PlannedApply, item: MigrationProductEvidence
+    ) -> None:
+        """journal completed 而 item evidence pending：先构造当前 ProductApplyRequest
+        /expected intent 并逐字段核对 stored immutable intent、journal（mutation_id /
+        operation / idempotency_key / payload_ref）与 plan，再重建核对 Revision
+        metadata / 权威 snapshot / SKU intent/Registry / 完成 Audit / 媒体 Blob 后
+        补齐 evidence（不重复 promote/分配）。任何不一致：pending item 进入受控
+        needs_review，绝不伪造 completed。"""
         try:
-            self._verify_completed_apply(plan, item)
+            self._run_completed_apply_checks(request, plan, item)
             allocation = self._require_allocation(plan)
             completed = self._evidence_repository.mark_item_completed(
                 item.run_id,
@@ -1687,8 +1808,9 @@ class ProductV1MigrationApplyService:
                     details={"reason": R_INTERNAL_INVARIANT},
                 )
             self._best_effort_discard(plan.artifact.payload_ref)
-        except _ProductReview as review:
-            self._mark_item_review(item, plan, review.reason)
+        except _VerifyMismatch:
+            # 受控 needs_review：pending item 不允许伪造 completed。
+            self._mark_item_review(item, plan, ITEM_REASON_EVIDENCE_MISMATCH)
 
     def _mark_item_review(
         self, item: MigrationProductEvidence, plan: _PlannedApply, reason: str
@@ -1702,38 +1824,81 @@ class ProductV1MigrationApplyService:
             # run 已在并发下终态：逐商品不可再转换；fail-closed 上抛（不静默）。
             raise
 
-    def _verify_completed_apply(self, plan: _PlannedApply, item: MigrationProductEvidence) -> None:
-        """读侧核对一次已 completed 的 Product Apply（journal + immutable intent +
-        Revision metadata + 权威 snapshot + SKU intent/Registry + 完成 Audit 与
-        确定性计划逐项一致；不一致 → 受控 needs_review，绝不伪造 completed）。"""
+    # ------------------------------------------------------------ 只读对账（#3/#4/#5）
+
+    def _run_completed_apply_checks(
+        self,
+        request: OfflineMigrationRequest,
+        plan: _PlannedApply,
+        item: MigrationProductEvidence,
+    ) -> None:
+        """一次已 completed Product Apply 的**完整只读对账**（journal / immutable
+        intent / Revision metadata / 权威 snapshot / SKU intent / Registry /
+        完成 Audit / evidence 哈希来源 / 媒体 Blob 全部核对）。
+
+        第一步先构造当前 ``ProductApplyRequest`` 与 expected intent，并把 stored
+        immutable intent 与 expected intent **逐字段**核对；随后等价执行普通
+        ProductApplyExecutor 对 journal 的 mutation_id / operation /
+        idempotency_key / payload_ref 与 plan（planned artifact）精确核对。
+        任何不一致抛内部 ``_VerifyMismatch``（由调用方按 item/run 状态转受控
+        needs_review 或公开稳定 CommerceOpsError；本方法绝不外泄内部异常类型）。
+        """
+
+        def mismatch(reason: str) -> None:
+            raise _VerifyMismatch(reason)
+
         journal = self._journal_repository.get(item.mutation_id)
         if journal is None:
-            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+            mismatch("journal_missing")
         if journal.status is not MutationStatus.COMPLETED:
-            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
-        intent = self._intent_repository.get(item.mutation_id)
-        if intent is None:
-            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+            mismatch("journal_not_completed")
+        apply_request = self._build_apply_request(request, plan)
+        expected_intent = apply_request.to_intent()
+        # ① stored immutable intent == expected intent（逐字段 dataclass 相等）。
+        stored_intent = self._intent_repository.get(item.mutation_id)
+        if stored_intent is None:
+            mismatch("intent_missing")
+        if stored_intent != expected_intent:
+            mismatch("intent_mismatch")
+        # ② journal ↔ intent ↔ plan 精确核对（等价普通 ProductApplyExecutor）。
+        if journal.mutation_id != expected_intent.mutation_id:
+            mismatch("journal_mutation_mismatch")
+        if journal.operation != expected_intent.operation or expected_intent.operation != PRODUCT_APPLY_OPERATION:
+            mismatch("journal_operation_mismatch")
+        if journal.idempotency_key != expected_intent.context.idempotency_key:
+            mismatch("journal_idempotency_mismatch")
+        if journal.payload_ref is None:
+            mismatch("journal_payload_missing")
+        if journal.payload_ref != plan.artifact.payload_ref:
+            mismatch("journal_payload_mismatch")
+        # ③ Revision metadata 与确定性重建逐字段一致。
         stored_metadata = self._revision_metadata_repository.get(plan.revision_id)
-        if stored_metadata != self._build_metadata(intent, journal):
-            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+        if stored_metadata != self._build_metadata(expected_intent, journal):
+            mismatch("metadata_mismatch")
+        # ④ 权威 Revision 快照与计划快照完全一致。
         authoritative = self._snapshot_repository.get(plan.product_key, plan.revision_id)
         if authoritative is None:
-            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
-        if (
-            authoritative.product_key != plan.product_key
-            or authoritative.revision_id != plan.revision_id
-            or authoritative.product_sha256 != plan.revision_snapshot.product_sha256
-            or authoritative.media_manifest_sha256 != plan.revision_snapshot.media_manifest_sha256
-        ):
-            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+            mismatch("revision_missing")
+        if authoritative != plan.revision_snapshot:
+            mismatch("revision_content_mismatch")
+        # ⑤ 持久 Product Apply SKU intent == plan.sku_request（canonical 精确）。
         stored_sku = self._product_apply_intent_repository.get(item.mutation_id)
         if stored_sku is None or encode_sku_allocation_request(stored_sku) != encode_sku_allocation_request(
             plan.sku_request
         ):
-            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
-        allocation = self._require_allocation(plan)
-        self._require_allocation_matches_plan(allocation, plan)
+            mismatch("sku_intent_mismatch")
+        # ⑥ SKU Registry 分配结果与 plan.sku_request 逐字段精确核对（#4）。
+        allocation: SkuAllocationResult | None = None
+        try:
+            allocation = self._require_allocation(plan)
+        except InvalidStateError:
+            mismatch("allocation_missing")
+        if allocation is None:
+            mismatch("allocation_missing")
+        field_mismatch = self._allocation_plan_mismatch(allocation, plan)
+        if field_mismatch is not None:
+            mismatch(field_mismatch)
+        # ⑦ 完成 Audit == 确定性重建（pending clone 保留 journal 时间锚）。
         pending_clone = MutationJournalRecord(
             mutation_id=journal.mutation_id,
             operation=journal.operation,
@@ -1742,15 +1907,44 @@ class ProductV1MigrationApplyService:
             payload_ref=journal.payload_ref,
             created_at=journal.created_at,
         )
-        expected_event = build_completion_audit_event(intent, pending_clone)
+        expected_event = build_completion_audit_event(expected_intent, pending_clone)
         stored_event = self._audit_event_repository.get(expected_event.event_id)
         if stored_event != expected_event:
-            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+            mismatch("audit_mismatch")
+        # ⑧ 全部 MediaConversionPlan blobs 存在且内容哈希有效（#5）。
+        self._verify_media_blobs(plan)
 
-    def _verify_completed_item(self, item: MigrationProductEvidence, plan: _PlannedApply) -> None:
-        """completed item 只读重放核对：与 DB 持久结果一致则零写通过；不一致视为
-        存储损坏（终态证据不可改写，fail-closed 抛错）。"""
-        self._verify_completed_apply(plan, item)
+    def _verify_media_blobs(self, plan: _PlannedApply) -> None:
+        """只读：本商品 MediaConversionPlan 全部 asset blobs 必须存在且内容哈希有效。"""
+        assert plan.outcome.media_plan is not None
+        shas = sorted({asset.sha256 for asset in plan.outcome.media_plan.assets})
+        for sha in shas:
+            try:
+                blob = self._media_blob_repository.get(sha)
+            except CommerceOpsError:
+                raise  # 存储级失败：保持崩溃语义
+            if blob is None:
+                raise _VerifyMismatch("media_blob_missing")
+            if hashlib.sha256(blob).hexdigest() != sha:
+                raise _VerifyMismatch("media_blob_corrupt")
+
+    def _verify_completed_item(
+        self, request: OfflineMigrationRequest, plan: _PlannedApply, item: MigrationProductEvidence
+    ) -> None:
+        """completed item 只读重放核对（含 already_migrated 重放）。
+
+        与持久结果一致则零写通过；任何不一致（journal/intent/revision/SKU/audit/
+        evidence/媒体 Blob）一律**公开 fail-closed 为稳定 CommerceOpsError**
+        （reason ``completed_apply_inconsistent`` / ``evidence_inconsistent``），
+        绝不泄漏内部 ``_ProductReview`` / ``_VerifyMismatch``。
+        """
+        try:
+            self._run_completed_apply_checks(request, plan, item)
+        except _VerifyMismatch as exc:
+            raise InvalidStateError(
+                "a completed product apply is inconsistent with its planned intent",
+                details={"reason": "completed_apply_inconsistent"},
+            ) from exc
         allocation = self._require_allocation(plan)
         expected_sku = sku_allocation_sha256(allocation)
         if (
@@ -1763,6 +1957,24 @@ class ProductV1MigrationApplyService:
                 "completed product evidence is inconsistent with the target state",
                 details={"reason": "evidence_inconsistent"},
             )
+
+    def _replay_completed_run(
+        self,
+        request: OfflineMigrationRequest,
+        planned: tuple[_PlannedApply, ...],
+        stored_items: tuple[MigrationProductEvidence, ...],
+    ) -> None:
+        """已完成 run 重放：返回 already_migrated 前对每个商品执行完整只读对账。
+        任何损坏/缺失都抛稳定错误（绝不返回 already_migrated）；重放零写。"""
+        plans_by_key = {plan.product_key: plan for plan in planned}
+        for item in stored_items:
+            plan = plans_by_key[item.product_key]
+            if item.status is not MigrationRunStatus.COMPLETED:
+                raise InvalidStateError(
+                    "a completed migration run must carry only completed item evidence",
+                    details={"reason": "evidence_inconsistent"},
+                )
+            self._verify_completed_item(request, plan, item)
 
     # ------------------------------------------------------------ 收尾 / 工具
 
