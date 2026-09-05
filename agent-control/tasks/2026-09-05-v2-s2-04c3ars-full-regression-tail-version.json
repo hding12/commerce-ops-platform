@@ -1,0 +1,52 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-05-v2-s2-04c3ars-full-regression-tail-version",
+  "project_dir": "commerce-ops",
+  "objective": "修复 C3A 全量回归中既有 Product Apply 恢复测试仍固定期待 migration 1-5 的测试夹具，使其接受已追加且验收通过的 migration 6。",
+  "mode": "write",
+  "thinking": "off",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_product_apply_recovery.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "commerce-ops/src",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests/test_product_apply_recovery.py"
+    ],
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只把该测试夹具对 database.migrate() 返回值的当前尾版本预期从 migration 1-5 更新为 migration 1-6，不改变任何测试行为、生产代码或迁移 SQL",
+    "test_product_apply_recovery.py 定向测试与 commerce-ops/tests 全量测试退出码 0",
+    "git diff --check 通过且除唯一 allowlist 文件外零修改"
+  ]
+}
