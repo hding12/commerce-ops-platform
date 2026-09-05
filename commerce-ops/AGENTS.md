@@ -21,8 +21,9 @@
   恢复 UoW 与 pending journal 启动恢复；S1-05A/B 已落地追加式审计、持久 runtime
   mode 存储与维护只读门禁；S1-04E 已用真实 SQLite/Files/全局锁验证故障恢复与双进程
   并发；S1-05C 已通过三来源共享执行器、权限、维护门禁、恢复与公开错误的真实内核
-  屏障。Stage 1 已完成并通过 Codex 严格验收，下一阶段为 Stage 2 商品模型与迁移器；
-  Web/CLI/Worker/渠道调用尚未接入。
+  屏障。Stage 2 已完成并通过 Codex 严格验收：Product Type/Validator、SKU Registry、
+  Revision Adapter、非破坏迁移 Apply 编排与最小 dry-run CLI 已落地；下一阶段为
+  Stage 3 商品入库与远端 AI。正式 Apply CLI、Web/Worker 和渠道调用仍未接入。
 
 ## 2. 目录形态与阶段状态
 

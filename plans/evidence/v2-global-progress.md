@@ -6,10 +6,10 @@
 
 ## 1. 全局摘要
 
-- Stage Gate 能力进度：`22%`。Stage 0、Stage 1 已完整通过阶段 Barrier。
-- 子项进度：`18/39`。
-- 当前阶段：Stage 2 商品模型与迁移器，`3/4`。
-- 当前执行波次：S2-01 领域模型、S2-02 SKU Registry、S2-03 Product Repository Adapter 已完成；S2-04 的 C3B 离线迁移编排已通过验收并合入主线，当前执行 C4 dry-run CLI，之后集中执行 Stage 2 Barrier。
+- Stage Gate 能力进度：`36%`。Stage 0、Stage 1、Stage 2 已完整通过阶段 Barrier。
+- 子项进度：`19/39`。
+- 当前阶段：Stage 3 商品入库与远端 AI，`0/4`。
+- 当前执行波次：Stage 2 已完成 Product/Style/Variant/Product Type、SKU Registry、Revision Adapter、非破坏迁移编排与 dry-run CLI；下一步细化并启动 S3-01 `product-ingest` 包装化和 S3-02 AI Provider/Profile。
 - 并发策略：上限 6 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
@@ -18,8 +18,8 @@
 | --- | --- | ---: | ---: | --- | --- |
 | 0 | Git 与安全基线 | 3 | 3 | 已通过 Barrier | 无 |
 | 1 | 统一平台内核 | 12 | 12 | 已通过 Barrier | 无 |
-| 2 | 商品模型与迁移器 | 4 | 3 | 进行中 | S2-04 C4 dry-run CLI；之后 Stage 2 Barrier |
-| 3 | 商品入库与 AI | 4 | 0 | 未开始 | S3-01，等待 Stage 2 Barrier |
+| 2 | 商品模型与迁移器 | 4 | 4 | 已通过 Barrier | 无 |
+| 3 | 商品入库与 AI | 4 | 0 | 未开始 | 细化 S3-01、S3-02 合同与互斥写集 |
 | 4 | 图片管理 | 3 | 0 | 未开始 | S4-01，等待 Stage 3 Barrier |
 | 5 | 库存与成本 | 3 | 0 | 未开始 | S5-01，等待 Stage 4 Barrier |
 | 6 | 渠道运营 | 5 | 0 | 未开始 | S6-01，等待 Stage 5 Barrier |
@@ -44,7 +44,18 @@ Stage 0 和 Stage 1 的子项数量已经冻结。Stage 2 至 Stage 7 的数量�
 | S1-05B | 维护只读门禁 | S1-05A、S1-04B | 已完成 | `3ab2bf2`；59 定向 / 867 主线全量 |
 | S1-05C | Stage 1 集成与 Barrier | S1-04E、S1-05B | 已完成 | `cbe562b`；屏障定向 76 / commerce-ops 1201 / product-core app 236 / product-core tool 869（1 skipped）/ 安全测试 49；compileall、uv lock、1010 文件 Git 边界零违规 |
 
-## 4. 更新规则
+## 4. Stage 2 明细
+
+| 子项 | 内容 | 状态 | 验收证据 |
+| --- | --- | --- | --- |
+| S2-01 | Product/Style/Variant、四态字段与 Product Type Registry/Validator | 已完成 | 已合入 `main`；领域、序列化、Adapter 与集成测试纳入 product-core 全量回归 |
+| S2-02 | 语义 SKU 合同、SQLite Registry 与首次 Apply 原子分配 | 已完成 | 已合入 `main`；SKU、并发唯一性和恢复路径纳入 commerce-ops 全量回归 |
+| S2-03 | Product Revision codec 与 Product Repository Adapter | 已完成 | 已合入 `main`；导入纯度测试改为干净子进程验证，消除全量测试顺序依赖 |
+| S2-04 | 非破坏迁移器、可恢复 Apply 编排和最小 dry-run CLI | 已完成 | C3B `3848956`/`02a14f5`/`721b738`；C4 `1a883c6`/`b4c0b78`；源漂移 fail-closed、目标维护只读、无正式 Apply CLI |
+
+Stage 2 Barrier：commerce-ops `2230 passed`；product-core app `236 passed`；product-core tool `1386 passed, 1 skipped`；安全测试 `49 passed`；compileall 通过；全仓边界扫描 `1106` 个文件、`0` 条违规。
+
+## 5. 更新规则
 
 1. 启动 Session 只更新“当前执行波次”，不增加完成数。
 2. 代理输出后先检查 allowlist、补丁、测试、敏感边界和不变量，再决定是否合入。

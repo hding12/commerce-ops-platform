@@ -2,7 +2,7 @@
 
 > 日期：2026-09-05
 > 上位依据：`2026-09-02-commerce-ops-platform-v2-design.md`、`2026-09-02-commerce-ops-platform-v2-implementation.md`
-> 状态：合同已冻结，待实施；本文件只细化 S2-04C，不改变 V2 架构决策。
+> 状态：已实施并通过 Stage 2 Barrier；本文件只细化 S2-04C，不改变 V2 架构决策。
 
 ## 1. 目标
 

@@ -440,4 +440,4 @@ Stage 7 Barrier 即 V2 最终验收：任何一项不通过，不执行 `enable-
 
 ## 12. 立即下一步
 
-Stage 0 与 Stage 1 已通过 Codex 严格验收，累计能力进度为 22%。Stage 1 已完成统一数据根、Files + SQLite、Mutation 正常提交与启动恢复、全局写锁、追加式审计、持久维护只读门禁、真实故障矩阵和双进程并发矩阵。下一步进入 Stage 2，先冻结 S2-01 领域模型与 Product Type Registry；Stage 2 的任务拆分、互斥写集和验收标准须在启动代理前另行细化，不得越过商品模型合同直接实现迁移或入口。
+Stage 0、Stage 1 与 Stage 2 已通过 Codex 严格验收，累计能力进度为 36%。Stage 2 已完成 Product/Style/Variant/Product Type、SKU Registry、Revision Adapter、非破坏迁移 Apply 编排与最小 dry-run CLI，并通过 commerce-ops/product-core 全量回归、安全扫描和源漂移 fail-closed 验证。下一步进入 Stage 3，先细化 S3-01 product-ingest 包装化与 S3-02 AI Provider/Profile 的接口、依赖和互斥写集；不得越过 Proposal/Review/Apply 边界直接让 AI 修改正式商品、成本、价格、库存或发布决定。
