@@ -50,7 +50,9 @@ Repository 读侧严格复核，损坏/非 canonical 行一律 fail-closed。
 immutable ``product_initial_hero_intents``（pending Hero intent，mutation_id 一对一
 引用 immutable ``mutation_intents``，``hero_intent_json`` 为自包含 canonical JSON
 object；拒绝 UPDATE/DELETE）、``hero_versions``（版本基础身份
-hero_version_id/product_key 与创建审计 created_by/created_at 不可改写；版本名由
+hero_version_id/product_key、来源 Apply mutation ``source_mutation_id``（FK
+``mutation_intents`` 且全局 UNIQUE —— 一个 Apply mutation 最多产生一个正式版本）
+与创建审计 created_by/created_at 不可改写；版本名由
 应用层 Unicode casefold 派生 name_key 并由数据库强制 ``(product_key, name_key)``
 唯一；状态只允许 draft→ready→archived 单向推进，只能以 draft 创建，READY/ARCHIVED
 后名称不可再改、终态行不可删除）与 ``hero_version_bindings``（每 (版本, Variant)
@@ -802,51 +804,64 @@ CREATE UNIQUE INDEX uq_intake_sessions_mutation_id
 
 # ---------------------------------------------------------------- 版本 8 DDL（S3-03D）
 
-# 主图版本（每个版本一行）。版本基础身份（hero_version_id/product_key）与创建
-# 审计（created_by/created_at）不可改写；版本名由应用层 Unicode casefold 派生
-# name_key 并由数据库强制 (product_key, name_key) 唯一。identity token/名称列
-# 数据库层拒绝空文本、控制字符与 ASCII 空白（完整 V2 10.3 名称规则由应用层严格
-# 校验，数据库只做最小可防御约束）；状态只允许 draft/ready/archived 三值。
+# 主图版本（每个版本一行）。版本基础身份（hero_version_id/product_key）、
+# 来源 Apply mutation（source_mutation_id）与创建审计（created_by/created_at）不可
+# 改写；版本名由应用层 Unicode casefold 派生 name_key 并由数据库强制
+# (product_key, name_key) 唯一。source_mutation_id 一对一引用 immutable
+# ``mutation_intents`` 并全局 UNIQUE —— 一个 Product Apply mutation 最多产生一个
+# 正式 Hero Version，保证可审计/崩溃恢复关联；初始 Apply 在同一 finalize 事务内
+# 创建版本时写入同一个 mutation_id。identity token/名称列数据库层拒绝空文本、
+# 控制字符与 ASCII 空白（完整 V2 10.3 名称规则由应用层严格校验，数据库只做最小
+# 可防御约束）；状态只允许 draft/ready/archived 三值。
 _HERO_VERSIONS_DDL = """
 CREATE TABLE hero_versions (
-    hero_version_id TEXT PRIMARY KEY NOT NULL
-                    CHECK (hero_version_id <> ''
-                           AND hero_version_id NOT GLOB
-                               '*[' || char(1) || '-' || char(32)
-                               || char(127) || ']*'),
-    product_key     TEXT NOT NULL
-                    CHECK (product_key <> ''
-                           AND product_key NOT GLOB
-                               '*[' || char(1) || '-' || char(32)
-                               || char(127) || ']*'),
-    version_name    TEXT NOT NULL
-                    CHECK (version_name <> ''
-                           AND version_name NOT GLOB
-                               '*[' || char(1) || '-' || char(32)
-                               || char(127) || ']*'),
-    name_key        TEXT NOT NULL
-                    CHECK (name_key <> ''
-                           AND name_key NOT GLOB
-                               '*[' || char(1) || '-' || char(32)
-                               || char(127) || ']*'),
-    status          TEXT NOT NULL
-                    CHECK (status IN ('draft', 'ready', 'archived')),
-    created_by      TEXT NOT NULL
-                    CHECK (created_by <> ''),
-    created_at      TEXT NOT NULL,
-    updated_at      TEXT NOT NULL,
+    hero_version_id     TEXT PRIMARY KEY NOT NULL
+                        CHECK (hero_version_id <> ''
+                               AND hero_version_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    product_key         TEXT NOT NULL
+                        CHECK (product_key <> ''
+                               AND product_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    version_name        TEXT NOT NULL
+                        CHECK (version_name <> ''
+                               AND version_name NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    name_key            TEXT NOT NULL
+                        CHECK (name_key <> ''
+                               AND name_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    source_mutation_id  TEXT NOT NULL
+                        REFERENCES mutation_intents (mutation_id)
+                        CHECK (source_mutation_id <> ''
+                               AND source_mutation_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    status              TEXT NOT NULL
+                        CHECK (status IN ('draft', 'ready', 'archived')),
+    created_by          TEXT NOT NULL
+                        CHECK (created_by <> ''),
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
     UNIQUE (product_key, name_key),
+    UNIQUE (source_mutation_id),
     CHECK (updated_at >= created_at)
 )
 """
 
-# 版本基础身份与创建审计不可改写：任何把它们改写成不同值的 UPDATE 一律 ABORT。
+# 版本基础身份、来源 mutation 与创建审计不可改写：任何把它们改写成不同值的
+# UPDATE 一律 ABORT。
 _HERO_VERSIONS_NO_REWRITE_DDL = """
 CREATE TRIGGER hero_versions_no_rewrite
 BEFORE UPDATE ON hero_versions
 FOR EACH ROW
 WHEN NEW.hero_version_id <> OLD.hero_version_id
   OR NEW.product_key <> OLD.product_key
+  OR NEW.source_mutation_id <> OLD.source_mutation_id
   OR NEW.created_by <> OLD.created_by
   OR NEW.created_at <> OLD.created_at
 BEGIN

@@ -149,50 +149,50 @@ _TS = "2026-01-01T00:00:00.000000+00:00"
 def _seed_hero_family(db: SQLiteDatabase, kind: str) -> None:
     """向目标插入一条 migration 8 Hero 族行（version/binding/intent）。
 
-    intent 需要 journal→mutation_intents 祖先链（FK 开）；binding 需要 DRAFT 父版本。
+    使用 FK 关闭的裸连接：guard 只按行数判定零行不变量，种子无需满足祖先链
+    （binding 的 draft-parent trigger 仍要求父版本先存在）。
     """
-    conn = db.connect()
+    conn = sqlite3.connect(db.path, autocommit=True)
     try:
-        with db.transaction(conn):
-            if kind in ("version", "binding"):
-                conn.execute(
-                    "INSERT INTO hero_versions (hero_version_id, product_key,"
-                    " version_name, name_key, status, created_by, created_at,"
-                    " updated_at) VALUES ('hvr-0001', 'cal-0001', '首版主图',"
-                    " '首版主图', 'draft', 'migration-bot', ?, ?)",
-                    (_TS, _TS),
-                )
-            if kind == "binding":
-                conn.execute(
-                    "INSERT INTO hero_version_bindings (hero_version_id, variant_id,"
-                    " sort_order, media_sha256, created_at)"
-                    " VALUES ('hvr-0001', 'var-0001', 0, ?, ?)",
-                    ("a" * 64, _TS),
-                )
-            if kind == "intent":
-                conn.execute(
-                    "INSERT INTO mutation_journal (mutation_id, operation, status,"
-                    " idempotency_key, payload_ref, created_at, updated_at,"
-                    " completed_at, needs_review_reason) VALUES ('mut-hero-0001',"
-                    " 'product.apply', 'pending', NULL, NULL, ?, ?, NULL, NULL)",
-                    (_TS, _TS),
-                )
-                conn.execute(
-                    "INSERT INTO mutation_intents (mutation_id, operation, actor,"
-                    " source, capabilities_json, request_id, idempotency_key,"
-                    " triggered_by, product_key, revision_id, revision_number,"
-                    " parent_revision_id, product_sha256, media_manifest_sha256,"
-                    " change_reason, restored_from_revision_id) VALUES"
-                    " ('mut-hero-0001', 'product.apply', 'alice', 'web',"
-                    " '[\"product.write\"]', NULL, NULL, NULL, 'cal-0001',"
-                    " 'rev-hero-0001', 1, NULL, ?, ?, NULL, NULL)",
-                    ("b" * 64, "c" * 64),
-                )
-                conn.execute(
-                    "INSERT INTO product_initial_hero_intents (mutation_id,"
-                    " hero_intent_json) VALUES ('mut-hero-0001',"
-                    " '{\"hero_version_id\":\"hv-0001\"}')"
-                )
+        if kind in ("version", "binding"):
+            conn.execute(
+                "INSERT INTO hero_versions (hero_version_id, product_key,"
+                " version_name, name_key, source_mutation_id, status, created_by,"
+                " created_at, updated_at) VALUES ('hvr-0001', 'cal-0001', '首版主图',"
+                " '首版主图', 'mut-hero-0001', 'draft', 'migration-bot', ?, ?)",
+                (_TS, _TS),
+            )
+        if kind == "binding":
+            conn.execute(
+                "INSERT INTO hero_version_bindings (hero_version_id, variant_id,"
+                " sort_order, media_sha256, created_at)"
+                " VALUES ('hvr-0001', 'var-0001', 0, ?, ?)",
+                ("a" * 64, _TS),
+            )
+        if kind == "intent":
+            conn.execute(
+                "INSERT INTO mutation_journal (mutation_id, operation, status,"
+                " idempotency_key, payload_ref, created_at, updated_at,"
+                " completed_at, needs_review_reason) VALUES ('mut-hero-0001',"
+                " 'product.apply', 'pending', NULL, NULL, ?, ?, NULL, NULL)",
+                (_TS, _TS),
+            )
+            conn.execute(
+                "INSERT INTO mutation_intents (mutation_id, operation, actor,"
+                " source, capabilities_json, request_id, idempotency_key,"
+                " triggered_by, product_key, revision_id, revision_number,"
+                " parent_revision_id, product_sha256, media_manifest_sha256,"
+                " change_reason, restored_from_revision_id) VALUES"
+                " ('mut-hero-0001', 'product.apply', 'alice', 'web',"
+                " '[\"product.write\"]', NULL, NULL, NULL, 'cal-0001',"
+                " 'rev-hero-0001', 1, NULL, ?, ?, NULL, NULL)",
+                ("b" * 64, "c" * 64),
+            )
+            conn.execute(
+                "INSERT INTO product_initial_hero_intents (mutation_id,"
+                " hero_intent_json) VALUES ('mut-hero-0001',"
+                " '{\"hero_version_id\":\"hv-0001\"}')"
+            )
     finally:
         conn.close()
 

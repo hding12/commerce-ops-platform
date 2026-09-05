@@ -42,6 +42,7 @@ _VERSION_COLUMNS = (
     "product_key",
     "version_name",
     "name_key",
+    "source_mutation_id",
     "status",
     "created_by",
     "created_at",
@@ -217,6 +218,9 @@ def _valid_version_row(**overrides: object) -> dict[str, object]:
         "product_key": "cal-0001",
         "version_name": "首版主图",
         "name_key": "首版主图".casefold(),
+        # 来源 Product Apply mutation：FK mutation_intents + 全局 UNIQUE（一个
+        # Apply mutation 最多产生一个正式 Hero Version）。
+        "source_mutation_id": "mut-0001",
         "status": "draft",
         "created_by": "alice@example.com",
         "created_at": _FIXED_TS,
@@ -301,20 +305,22 @@ def test_hero_table_column_shapes_pks_and_fks(db_path) -> None:
         assert all(column[2] for column in columns), table
     # 主键：intent/version 单列主键；binding 复合主键 (hero_version_id, variant_id)。
     assert [column[3] for column in intents] == [1, 0]
-    assert [column[3] for column in versions] == [1, 0, 0, 0, 0, 0, 0, 0]
+    assert [column[3] for column in versions] == [1, 0, 0, 0, 0, 0, 0, 0, 0]
     assert [column[3] for column in bindings] == [1, 2, 0, 0, 0]
-    # 唯一约束：version 的 (product_key, name_key)。
+    # 唯一约束：version 的 (product_key, name_key) 与全局 source_mutation_id
+    # （一个 Product Apply mutation 最多产生一个正式 Hero Version）。
     assert _index_column_sets(db_path, _VERSION_TABLE) == {
         ("hero_version_id",),
         ("product_key", "name_key"),
+        ("source_mutation_id",),
     }
     assert _index_column_sets(db_path, _BINDING_TABLE) == {("hero_version_id", "variant_id")}
     assert _index_column_sets(db_path, _INTENT_TABLE) == {("mutation_id",)}
     # 外键：intent.mutation_id -> mutation_intents；binding.hero_version_id ->
-    # hero_versions（无级联）；version 无外键。
+    # hero_versions（无级联）；version.source_mutation_id -> mutation_intents。
     conn = _raw(db_path)
     try:
-        assert conn.execute(f"PRAGMA foreign_key_list({_VERSION_TABLE})").fetchall() == []
+        version_fks = conn.execute(f"PRAGMA foreign_key_list({_VERSION_TABLE})").fetchall()
         intent_fks = conn.execute(f"PRAGMA foreign_key_list({_INTENT_TABLE})").fetchall()
         binding_fks = conn.execute(f"PRAGMA foreign_key_list({_BINDING_TABLE})").fetchall()
     finally:
@@ -331,6 +337,12 @@ def test_hero_table_column_shapes_pks_and_fks(db_path) -> None:
     assert str(binding_fks[0][4]) == "hero_version_id"
     assert str(binding_fks[0][5]).upper() == "NO ACTION"
     assert str(binding_fks[0][6]).upper() == "NO ACTION"
+    assert len(version_fks) == 1
+    assert str(version_fks[0][2]) == "mutation_intents"
+    assert str(version_fks[0][3]) == "source_mutation_id"
+    assert str(version_fks[0][4]) == "mutation_id"
+    assert str(version_fks[0][5]).upper() == "NO ACTION"
+    assert str(version_fks[0][6]).upper() == "NO ACTION"
 
 
 def test_migration_8_triggers_are_registered(db_path) -> None:
@@ -377,19 +389,22 @@ def test_initial_apply_can_create_draft_bind_then_ready_in_one_transaction(
             )
     finally:
         conn.close()
-    # READY 版本 + 每条活动 Variant 恰好一条绑定（sort_order 固定 0）。
+    # READY 版本 + 每条活动 Variant 恰好一条绑定（sort_order 固定 0）；
+    # 版本可审计关联到来源 Apply mutation（source_mutation_id）。
     assert _row_count(db_path, _VERSION_TABLE) == 1
     assert _row_count(db_path, _BINDING_TABLE) == 2
     conn = _raw(db_path)
     try:
         row = conn.execute(
-            "SELECT status, updated_at FROM hero_versions WHERE hero_version_id = 'hv-0001'"
+            "SELECT status, updated_at, source_mutation_id FROM hero_versions"
+            " WHERE hero_version_id = 'hv-0001'"
         ).fetchone()
     finally:
         conn.close()
     assert row is not None
     assert row["status"] == "ready"
     assert row["updated_at"] == _LATER_TS
+    assert row["source_mutation_id"] == "mut-0001"
 
 
 def test_valid_rows_round_trip_and_intent_read_back(db_path) -> None:
@@ -439,6 +454,7 @@ def test_hero_versions_reject_illegal_status_changes(
     conn = _raw(db_path, foreign_keys=True)
     try:
         # 经合法路径把版本推进到 old_status。
+        _seed_mutation(conn)
         _insert(conn, _VERSION_TABLE, _valid_version_row())
         if old_status in ("ready", "archived"):
             conn.execute(
@@ -496,10 +512,12 @@ def test_version_identity_and_creation_audit_are_immutable(db_path) -> None:
     conn = _raw(db_path)
     try:
         _insert(conn, _VERSION_TABLE, _valid_version_row())
-        # 基础身份与创建审计：任何改写一律 ABORT（即使状态仍是 draft）。
+        # 基础身份、来源 mutation 与创建审计：任何改写一律 ABORT（即使状态仍是
+        # draft；source_mutation_id 属不可改写身份，纳入 no_rewrite）。
         for column, value in (
             ("hero_version_id", "hv-0002"),
             ("product_key", "cal-0002"),
+            ("source_mutation_id", "mut-0002"),
             ("created_by", "mallory@example.com"),
             ("created_at", "2030-01-01T00:00:00.000000+00:00"),
         ):
@@ -514,11 +532,18 @@ def test_version_identity_and_creation_audit_are_immutable(db_path) -> None:
     conn = _raw(db_path)
     try:
         row = conn.execute(
-            "SELECT hero_version_id, product_key, created_by, created_at FROM hero_versions"
+            "SELECT hero_version_id, product_key, source_mutation_id, created_by,"
+            " created_at FROM hero_versions"
         ).fetchone()
     finally:
         conn.close()
-    assert tuple(row) == ("hv-0001", "cal-0001", "alice@example.com", _FIXED_TS)
+    assert tuple(row) == (
+        "hv-0001",
+        "cal-0001",
+        "mut-0001",
+        "alice@example.com",
+        _FIXED_TS,
+    )
     assert _row_count(db_path, _VERSION_TABLE) == 1
 
 
@@ -526,6 +551,7 @@ def test_draft_version_can_be_renamed_but_ready_version_cannot(db_path) -> None:
     SQLiteDatabase(db_path).migrate()
     conn = _raw(db_path, foreign_keys=True)
     try:
+        _seed_mutation(conn)
         _insert(conn, _VERSION_TABLE, _valid_version_row())
         # DRAFT：改名（换 name_key）允许。
         conn.execute(
@@ -561,6 +587,7 @@ def test_ready_version_bindings_are_immutable(db_path) -> None:
     SQLiteDatabase(db_path).migrate()
     conn = _raw(db_path, foreign_keys=True)
     try:
+        _seed_mutation(conn)
         _insert(conn, _VERSION_TABLE, _valid_version_row())
         _insert(conn, _BINDING_TABLE, _valid_binding_row())
         conn.execute(
@@ -644,6 +671,10 @@ def test_archived_version_is_fully_immutable(db_path) -> None:
         ("control_version_name", {"version_name": "Hero\u0001"}),
         ("empty_name_key", {"name_key": ""}),
         ("space_name_key", {"name_key": "hero principal"}),
+        ("empty_source_mutation_id", {"source_mutation_id": ""}),
+        ("space_source_mutation_id", {"source_mutation_id": "mut-0001 "}),
+        ("control_source_mutation_id", {"source_mutation_id": "mut\u00010001"}),
+        ("null_source_mutation_id", {"source_mutation_id": None}),
         ("empty_created_by", {"created_by": ""}),
         ("invalid_status", {"status": "published"}),
         ("null_created_at", {"created_at": None}),
@@ -670,12 +701,16 @@ def test_version_pk_and_name_key_uniqueness(db_path) -> None:
     conn = _raw(db_path)
     try:
         _insert(conn, _VERSION_TABLE, _valid_version_row())
-        # 全局 hero_version_id 主键重复拒绝。
+        # 全局 hero_version_id 主键重复拒绝（换用未占用的 source 隔离约束）。
         with pytest.raises(sqlite3.IntegrityError):
             _insert(
                 conn,
                 _VERSION_TABLE,
-                _valid_version_row(product_key="cal-0002", name_key="otro"),
+                _valid_version_row(
+                    product_key="cal-0002",
+                    name_key="otro",
+                    source_mutation_id="mut-0004",
+                ),
             )
         # 同 product 内 (product_key, name_key) 唯一（不区分大小写由 name_key 表达）。
         with pytest.raises(sqlite3.IntegrityError):
@@ -686,6 +721,7 @@ def test_version_pk_and_name_key_uniqueness(db_path) -> None:
                     hero_version_id="hv-0002",
                     version_name="首版主图",
                     name_key="首版主图".casefold(),
+                    source_mutation_id="mut-0002",
                 ),
             )
         # 不同 product 允许同名（名称唯一性限定在单 Product 内）。
@@ -697,11 +733,78 @@ def test_version_pk_and_name_key_uniqueness(db_path) -> None:
                 product_key="cal-0002",
                 version_name="首版主图",
                 name_key="首版主图".casefold(),
+                source_mutation_id="mut-0003",
             ),
         )
     finally:
         conn.close()
     assert _row_count(db_path, _VERSION_TABLE) == 2
+
+
+# ---------------------------------------------------------------- source_mutation_id
+
+
+def test_version_source_mutation_fk_requires_existing_mutation(db_path) -> None:
+    """正例/反例：source_mutation_id 必须引用一条已存在的 mutation_intents。"""
+    SQLiteDatabase(db_path).migrate()
+    conn = _raw(db_path, foreign_keys=True)
+    try:
+        # 反例：孤儿版本（无对应 Product Apply mutation intent）→ FK 拒绝。
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert(conn, _VERSION_TABLE, _valid_version_row())
+        # 正例：来源 mutation 已建档后版本可创建。
+        _seed_mutation(conn)
+        _insert(conn, _VERSION_TABLE, _valid_version_row())
+    finally:
+        conn.close()
+    assert _row_count(db_path, _VERSION_TABLE) == 1
+
+
+def test_version_source_mutation_unique_limits_one_version_per_apply(db_path) -> None:
+    """UNIQUE(source_mutation_id)：一个 Product Apply mutation 最多产生一个正式
+    Hero Version（可审计/恢复关联不允许同一 mutation 派生两个版本）。"""
+    SQLiteDatabase(db_path).migrate()
+    conn = _raw(db_path, foreign_keys=True)
+    try:
+        _seed_mutation(conn)
+        _insert(conn, _VERSION_TABLE, _valid_version_row())
+        # 反例：同一 source mutation 的第二个版本（不同 id/名称/product）→ UNIQUE 拒绝。
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert(
+                conn,
+                _VERSION_TABLE,
+                _valid_version_row(
+                    hero_version_id="hv-0002",
+                    product_key="cal-0002",
+                    version_name="Segundo",
+                    name_key="segundo",
+                ),
+            )
+        # 正例：不同 Apply mutation 可各自产生版本。
+        _seed_mutation(conn, mutation_id="mut-0002")
+        _insert(
+            conn,
+            _VERSION_TABLE,
+            _valid_version_row(
+                hero_version_id="hv-0003",
+                product_key="cal-0002",
+                version_name="Segundo",
+                name_key="segundo",
+                source_mutation_id="mut-0002",
+            ),
+        )
+    finally:
+        conn.close()
+    assert _row_count(db_path, _VERSION_TABLE) == 2
+    conn = _raw(db_path)
+    try:
+        row = conn.execute(
+            "SELECT hero_version_id, source_mutation_id FROM hero_versions"
+            " WHERE hero_version_id = 'hv-0003'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert tuple(row) == ("hv-0003", "mut-0002")
 
 
 @pytest.mark.parametrize(
@@ -779,6 +882,7 @@ def test_binding_requires_existing_draft_version(db_path) -> None:
         with pytest.raises(sqlite3.IntegrityError):
             _insert(conn, _BINDING_TABLE, _valid_binding_row())
         # 父版本 READY：绑定行拒绝新增/删除（READY 后绑定不可变）。
+        _seed_mutation(conn)
         _insert(conn, _VERSION_TABLE, _valid_version_row())
         conn.execute(
             "UPDATE hero_versions SET status = 'ready', updated_at = ?"
