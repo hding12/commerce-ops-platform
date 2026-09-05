@@ -51,12 +51,20 @@ Revision/Files/SKU/Audit 与重放语义全部由既有执行器与定向 recove
   重试文本/命名空间清理并返回原正式身份；**不重新编译、不读/写媒体 Blob、
   不执行 Product Apply、不分配新身份**。
 - **终态与清理**：只有 Product result 为 COMPLETED 才把同一 Session CAS 为
-  APPLIED（并发 CAS 只接受同 mutation/计划身份的 APPLIED，不覆盖并发状态）；
-  Product result 为 NEEDS_REVIEW、恢复失败、检查点漂移、错误身份或未知异常均
-  保留 APPLYING 与全部临时资料。APPLIED 后**先单独 CAS 清空 ``input_text``**
-  （成功）再 best-effort ``cleanup_session``（整个 Intake 临时命名空间）；文本
-  CAS 失败**不得删除**临时资料；清理失败只设置稳定 ``cleanup_warning``，不回滚
-  正式商品，再次调用（APPLIED 重放）可完成清理。
+  APPLIED（并发 CAS 只接受同 mutation/计划身份 —— **含 ``apply_plan_sha256``**
+  —— 的 APPLIED，不覆盖并发状态）；Product result 为 NEEDS_REVIEW、恢复失败、
+  检查点漂移、错误身份或未知异常均保留 APPLYING 与全部临时资料。APPLIED 后先
+  单独 CAS 清空 ``input_text``（成功）再 best-effort ``cleanup_session`` 整个
+  Intake 临时命名空间；**纯清理阶段（durable APPLIED 已确认后）的任何失败——
+  时钟、状态机构造、文本 CAS 冲突、存储/重读异常——都不把结果变成失败**：统一
+  返回原已确认 APPLIED 身份 + ``cleanup_warning=True``，且未确认文本清空成功前
+  不删除临时资料，再次调用（APPLIED 重放）可完成清理。文本 CAS 竞争时只接受经
+  完整身份核对（session/mutation/idempotency/product/revision/hero/plan hash
+  全部一致）且已清空的持久 APPLIED；不一致时不得清理、不得覆盖、不得返回对方
+  身份。begin CAS 竞争落到已核验的同计划 APPLIED 时直接进入清理收尾（不再执行
+  Blob/executor/mark_applied）。APPLIED 重放先核对 capability、
+  mutation/idempotency 与 identity_plan 的正式 revision/hero 身份（不一致在
+  任何清理前拒绝）。
 
 依赖纪律（与 compile/review/既有执行器一致）：本模块只用 Python 标准库 + 已
 冻结 ``application.contracts`` / ``application.product`` /
@@ -733,8 +741,13 @@ class IntakeApplyService:
         except ConflictError:
             # 并发同请求 CAS：只允许重读并接受同一计划身份的 APPLYING / APPLIED，
             # 不覆盖并发状态。
-            applying = self._adopt_checkpoint_after_conflict(
+            adopted = self._adopt_checkpoint_after_conflict(
                 command, prepared, plan_sha)
+            if adopted.status is IntakeSessionStatus.APPLIED:
+                # 并发写者已把**同计划** Session 落为 APPLIED：不再执行 Blob /
+                # executor / mark_applied，直接进入 APPLIED 清理收尾。
+                return self._applied_cleanup_phase(adopted)
+            applying = adopted
         return self._complete_apply(prepared, media, applying, plan_sha)
 
     def _adopt_checkpoint_after_conflict(
@@ -745,8 +758,9 @@ class IntakeApplyService:
     ) -> IntakeSession:
         """begin CAS 竞争失败后重读并接受同身份检查点（APPLYING）或终态（APPLIED）。
 
-        存储侧必须已以**同一** mutation/计划身份推进；否则原样抛回冲突，绝不
-        覆盖并发状态。
+        返回 APPLYING 会话（供共同提交流程继续）或已核验的 APPLIED 会话（调用方
+        直接进入清理收尾）。存储侧必须已以**同一** mutation/计划身份推进（含
+        ``apply_plan_sha256``）；否则原样抛回冲突，绝不覆盖并发状态。
         """
         stored = self._sessions.get(command.session_id)
         if stored is None:
@@ -763,11 +777,13 @@ class IntakeApplyService:
             return stored
         if stored.status is IntakeSessionStatus.APPLIED:
             self._require_applied_identity(
-                stored, mutation_id=command.mutation_id,
+                stored,
+                mutation_id=command.mutation_id,
                 idempotency_key=command.context.idempotency_key,
                 product_key=prepared.product_key,
                 revision_id=prepared.revision_id,
-                hero_version_id=prepared.hero_version_id)
+                hero_version_id=prepared.hero_version_id,
+                apply_plan_sha256=plan_sha)
             # 已由并发方完成终态；本调用只做 APPLIED 清理收尾。
             return stored
         raise ConflictError(
@@ -787,14 +803,8 @@ class IntakeApplyService:
         固定 allocator + 不可变 REVIEW 投影重建同一计划并逐字节核对检查点哈希。
         """
         self._require_retry_identity(command, session)
-        # 计划身份（revision/hero）必须在调用原 allocator / 编译前与检查点一致。
-        if command.identity_plan.revision_id != session.revision_id \
-                or command.identity_plan.hero_version_id != session.hero_version_id:
-            raise ConflictError(
-                "the apply retry identity must match the frozen plan identity",
-                details={"field": "identity_plan",
-                         "reason": _REASON_APPLY_IDENTITY_MISMATCH},
-            )
+        # 正式计划身份（revision/hero）必须在调用原 allocator / 编译前与检查点一致。
+        self._require_formal_plan_identity(command, session)
         projection = _review_projection(session)
         fixed_keys = _FixedProductKeyAllocator(session.product_key)
         prepared = self._compile(command, projection, product_keys=fixed_keys)
@@ -825,6 +835,20 @@ class IntakeApplyService:
                 "the apply retry must reuse the frozen mutation and "
                 "idempotency identity",
                 details={"reason": _REASON_APPLY_IDENTITY_MISMATCH},
+            )
+
+    @staticmethod
+    def _require_formal_plan_identity(
+        command: IntakeApplyCommand, session: IntakeSession,
+    ) -> None:
+        """重试/重放命令的 identity_plan 正式身份（revision/hero）必须等于持久
+        冻结计划身份；不一致在任何写入/清理前拒绝（APPLIED 重放同样适用）。"""
+        if command.identity_plan.revision_id != session.revision_id \
+                or command.identity_plan.hero_version_id != session.hero_version_id:
+            raise ConflictError(
+                "the apply retry must reuse the frozen plan identity",
+                details={"field": "identity_plan",
+                         "reason": _REASON_APPLY_IDENTITY_MISMATCH},
             )
 
     # ------------------------------------------------------------ 共同完成
@@ -920,16 +944,22 @@ class IntakeApplyService:
                 idempotency_key=prepared.apply_request.context.idempotency_key,
                 product_key=prepared.product_key,
                 revision_id=prepared.revision_id,
-                hero_version_id=prepared.hero_version_id)
+                hero_version_id=prepared.hero_version_id,
+                apply_plan_sha256=plan_sha)
             return stored
         return applied
 
     def _applied_cleanup_phase(self, applied: IntakeSession) -> IntakeApplyResult:
-        """APPLIED 后收尾：先单独 CAS 清空 input_text（失败不得清理临时资料），
-        再 best-effort ``cleanup_session`` 整个 Intake 临时命名空间。
+        """APPLIED 后收尾：先单独 CAS 清空 input_text（成功）再 best-effort
+        ``cleanup_session`` 整个 Intake 临时命名空间。
 
-        清理失败只设置稳定 ``cleanup_warning``，不回滚 Product/APPLIED；再次
-        调用（APPLIED 重放）可完成清理。
+        纯清理阶段（durable APPLIED 已确认后）的任何失败——时钟、状态机构造、
+        文本 CAS 冲突、存储/重读异常——**不把结果变成失败**：统一返回原已确认
+        APPLIED 身份 + ``cleanup_warning=True``，且未确认文本清空成功前**不删除**
+        临时资料；后续重放（APPLIED 重试）可再次清理。文本 CAS 竞争时只接受经
+        完整身份核对（session/mutation/idempotency/product/revision/hero/plan
+        hash 全部一致）且已清空的持久 APPLIED；不一致时不得清理、不得覆盖、
+        不得返回对方身份。
         """
         if applied.status is not IntakeSessionStatus.APPLIED:
             raise InvalidStateError(
@@ -938,24 +968,40 @@ class IntakeApplyService:
             )
         session = applied
         if session.input_text is not None:
-            at = self._clocked_time(at_least=session.updated_at)
-            cleared = clear_input_text(session, at=at)
             try:
+                at = self._clocked_time(at_least=session.updated_at)
+                cleared = clear_input_text(session, at=at)
                 self._sessions.save(cleared, expected_version=session.version)
             except ConflictError:
-                # 并发方已清空：重读后接受同身份 APPLIED（不回滚、不覆盖）。
-                stored = self._sessions.get(session.session_id)
-                if stored is None or stored.status is not IntakeSessionStatus.APPLIED \
-                        or stored.input_text is not None:
-                    raise ConflictError(
-                        "the input text clear conflicted with a concurrent "
-                        "session change",
-                        details={"reason": _REASON_APPLIED_CONFLICT},
-                    )
+                # 文本 CAS 竞争：只接受同完整身份且已清空的持久 APPLIED。
+                stored = self._reread_after_clear_conflict(session)
+                if stored is None:
+                    return self._finalize_result(session, cleanup_warning=True)
                 session = stored
+            except Exception:
+                # 时钟/状态机/存储异常：durable APPLIED 不因纯清理失败变失败。
+                return self._finalize_result(session, cleanup_warning=True)
             else:
                 session = cleared
-        return self._finalize_result(session, self._cleanup_namespace(session.session_id))
+        return self._finalize_result(
+            session, self._cleanup_namespace(session.session_id))
+
+    def _reread_after_clear_conflict(
+        self, original: IntakeSession,
+    ) -> IntakeSession | None:
+        """文本 CAS 冲突后的安全重读：只接受与 ``original`` 完整身份一致
+        （含 plan hash）且已清空的持久 APPLIED；否则返回 None（不清理、不覆盖、
+        不返回对方身份）。"""
+        try:
+            stored = self._sessions.get(original.session_id)
+        except Exception:
+            return None
+        if stored is None \
+                or stored.status is not IntakeSessionStatus.APPLIED \
+                or not self._same_applied_identity(stored, original) \
+                or stored.input_text is not None:
+            return None
+        return stored
 
     def _finalize_result(
         self, applied: IntakeSession, cleanup_warning: bool,
@@ -1013,12 +1059,14 @@ class IntakeApplyService:
     ) -> IntakeApplyResult:
         """APPLIED 幂等重放（§7.2/§7.3）。
 
-        只核对 capability（已前置）、mutation/idempotency 与持久身份；然后重试
-        文本/命名空间清理并返回原正式身份。**不重新编译、不读/写媒体 Blob、
-        不执行 Product Apply、不分配新身份**（本路径不接触 compile/executor/
-        allocator/blob）。
+        只核对 capability（已前置）、mutation/idempotency 与持久正式身份
+        （revision/hero；经 identity_plan 显式携带）然后重试文本/命名空间清理并
+        返回原正式身份。**不重新编译、不读/写媒体 Blob、不执行 Product Apply、
+        不分配新身份**（本路径不接触 compile/executor/allocator/blob）；错误
+        正式身份在任何清理前拒绝。
         """
         self._require_retry_identity(command, session)
+        self._require_formal_plan_identity(command, session)
         return self._applied_cleanup_phase(session)
 
     # ------------------------------------------------------------ 共享门禁
@@ -1080,17 +1128,59 @@ class IntakeApplyService:
         product_key: str,
         revision_id: str,
         hero_version_id: str,
+        apply_plan_sha256: str,
     ) -> None:
-        """并发 CAS 后只接受同一 mutation/计划的持久 APPLIED（不得覆盖并发状态）。"""
-        if stored.mutation_id != mutation_id \
-                or stored.apply_idempotency_key != idempotency_key \
-                or stored.product_key != product_key \
-                or stored.revision_id != revision_id \
-                or stored.hero_version_id != hero_version_id:
+        """并发 CAS 后只接受同一 mutation/计划身份（含 ``apply_plan_sha256``）的
+        持久 APPLIED（不得覆盖并发状态、不得对另一计划清理/返回其身份）。"""
+        if not IntakeApplyService._same_applied_identity_fields(
+            stored,
+            mutation_id=mutation_id,
+            idempotency_key=idempotency_key,
+            product_key=product_key,
+            revision_id=revision_id,
+            hero_version_id=hero_version_id,
+            apply_plan_sha256=apply_plan_sha256,
+        ):
             raise ConflictError(
                 "the persisted applied identity conflicts with this plan",
                 details={"reason": _REASON_APPLIED_CONFLICT},
             )
+
+    @staticmethod
+    def _same_applied_identity(stored: IntakeSession, original: IntakeSession) -> bool:
+        """两个 APPLIED 会话是否携带同一完整冻结身份（含 plan hash）。"""
+        if stored.status is not IntakeSessionStatus.APPLIED \
+                or original.status is not IntakeSessionStatus.APPLIED:
+            return False
+        return IntakeApplyService._same_applied_identity_fields(
+            stored,
+            mutation_id=original.mutation_id or "",
+            idempotency_key=original.apply_idempotency_key or "",
+            product_key=original.product_key or "",
+            revision_id=original.revision_id or "",
+            hero_version_id=original.hero_version_id or "",
+            apply_plan_sha256=original.apply_plan_sha256 or "",
+        ) and stored.session_id == original.session_id
+
+    @staticmethod
+    def _same_applied_identity_fields(
+        stored: IntakeSession,
+        *,
+        mutation_id: str,
+        idempotency_key: str,
+        product_key: str,
+        revision_id: str,
+        hero_version_id: str,
+        apply_plan_sha256: str,
+    ) -> bool:
+        return (
+            stored.mutation_id == mutation_id
+            and stored.apply_idempotency_key == idempotency_key
+            and stored.product_key == product_key
+            and stored.revision_id == revision_id
+            and stored.hero_version_id == hero_version_id
+            and stored.apply_plan_sha256 == apply_plan_sha256
+        )
 
     # ------------------------------------------------------------ 编译 / 媒体
 

@@ -789,6 +789,83 @@ def test_cleanup_failure_returns_warning_and_replay_cleans(tmp_path) -> None:
     _assert_single_durable_apply(stack.database)
 
 
+def test_applied_cleanup_text_cas_storage_failure_warns_and_replay_cleans(
+    tmp_path, monkeypatch,
+) -> None:
+    """durable APPLIED 后文本清空 CAS 遇存储故障 → 不抛错：返回已确认 APPLIED +
+    cleanup_warning=True 且不删除临时资料；APPLIED 重放可完成清理。"""
+    stack = _Stack(tmp_path)
+    session = seed_review(stack)
+    service = stack.service()
+    command = _command(session)
+    # 第 1/2 次 save 为 CAS APPLYING / CAS APPLIED；第 3 次（文本清空）注入故障。
+    original_save = stack.sessions.save
+    state = {"calls": 0}
+
+    def failing_save(target: IntakeSession, expected_version: int) -> None:
+        state["calls"] += 1
+        if state["calls"] == 3:
+            raise CommerceOpsError(
+                "injected text clear storage failure",
+                details={"reason": "injected_save_failure"})
+        return original_save(target, expected_version)
+
+    monkeypatch.setattr(stack.sessions, "save", failing_save)
+    result = service.execute(command)
+    assert result.status is IntakeApplyResultStatus.APPLIED
+    assert result.cleanup_warning is True
+    assert (result.product_key, result.revision_id, result.hero_version_id,
+            result.mutation_id) == ("calzas-rojas", "rev-9001",
+                                    "hero-9001", "mut-9001")
+    stored = _session(stack.database)
+    assert stored is not None and stored.status is IntakeSessionStatus.APPLIED
+    assert stored.input_text is not None  # 文本未清空 → 临时资料未删除
+    assert stack.temp.cleanup_calls == []
+    # 正式数据唯一且不回滚。
+    _assert_single_durable_apply(stack.database)
+    # APPLIED 重放补做文本清空与命名空间清理。
+    result2 = service.execute(_command(stored))
+    assert result2.status is IntakeApplyResultStatus.APPLIED
+    assert result2.cleanup_warning is False
+    final = _session(stack.database)
+    assert final is not None and final.input_text is None
+    assert stack.temp.cleanup_calls == ["isn-0001"]
+    _assert_single_durable_apply(stack.database)
+
+
+def test_applied_replay_rejects_wrong_plan_identity_on_real_stack(tmp_path) -> None:
+    """真实栈上 APPLIED 重放携带错误正式身份（revision/hero）→ 清理前冲突。"""
+    stack = _Stack(tmp_path)
+    session = seed_review(stack)
+    service = stack.service()
+    # 先完成一次 Apply。
+    result = service.execute(_command(session))
+    assert result.status is IntakeApplyResultStatus.APPLIED
+    stored = _session(stack.database)
+    assert stored is not None
+    wrong = IntakeApplyCommand(
+        session_id=stored.session_id,
+        expected_version=stored.version,
+        mutation_id="mut-9001",
+        context=_editor_context(),
+        identity_plan=IntakeIdentityPlan(
+            product_id="p-9001", revision_id="rev-9001",
+            hero_version_id="hero-OTHER",
+            styles=_identity_plan().styles,
+            variants=_identity_plan().variants),
+        media_facts=standard_facts(media_contents()),
+        warnings_confirmed=False,
+        change_reason="x",
+    )
+    with pytest.raises(ConflictError) as exc:
+        service.execute(wrong)
+    assert exc.value.details["reason"] == "apply_identity_mismatch"
+    after = _session(stack.database)
+    assert after is not None and after.input_text is None  # 首次成功已清空
+    assert stack.temp.cleanup_calls == ["isn-0001"]  # 重放未追加清理
+    _assert_single_durable_apply(stack.database)
+
+
 def test_applying_retry_with_wrong_mutation_conflicts_zero_product_write(
     tmp_path, monkeypatch,
 ) -> None:

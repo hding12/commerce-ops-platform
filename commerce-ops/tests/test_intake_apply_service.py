@@ -1470,8 +1470,9 @@ def test_applied_replay_clears_remaining_text_and_retries_cleanup() -> None:
     assert len(harness.temp.reads) == 4
 
 
-def test_input_text_clear_cas_failure_does_not_delete_temp() -> None:
-    """文本清空 CAS 失败（并发冲突且存储仍带文本）→ 稳定冲突且不清理临时区。"""
+def test_input_text_clear_cas_failure_returns_warning_and_keeps_temp() -> None:
+    """文本清空 CAS 失败（并发冲突且存储仍带文本）→ **不抛错**：返回原已确认
+    APPLIED 身份 + cleanup_warning=True，且不删除临时资料；再次调用可完成清理。"""
     harness = _Harness()
     review = review_session()
     harness.sessions.create(review)
@@ -1481,9 +1482,12 @@ def test_input_text_clear_cas_failure_does_not_delete_temp() -> None:
     harness.executor.result = _completed_result(prepared.apply_request)
     # APPLIED 标记 CAS（expected=4）成功后，清空文本 CAS（expected=5）制造冲突。
     harness.sessions.save_expected_conflicts.add(review.version + 2)
-    with pytest.raises(ConflictError) as exc:
-        service.execute(command)
-    assert exc.value.details["reason"] == "applied_conflict"
+    result = service.execute(command)
+    assert result.status is IntakeApplyResultStatus.APPLIED
+    assert result.cleanup_warning is True
+    assert (result.product_key, result.revision_id, result.hero_version_id,
+            result.mutation_id) == ("calzas-rojas", "rev-9001",
+                                    "hero-9001", "mut-9001")
     stored = harness.sessions.get("isn-0001")
     assert stored is not None and stored.status is IntakeSessionStatus.APPLIED
     assert stored.input_text is not None  # 文本未被清除
@@ -1493,6 +1497,7 @@ def test_input_text_clear_cas_failure_does_not_delete_temp() -> None:
                                           contents=harness.contents,
                                           expected_version=stored.version))
     assert result.status is IntakeApplyResultStatus.APPLIED
+    assert result.cleanup_warning is False
     final = harness.sessions.get("isn-0001")
     assert final is not None and final.input_text is None
     assert harness.temp.cleanup_calls == ["isn-0001"]
@@ -1541,6 +1546,228 @@ def test_product_success_but_applied_cas_conflict_accepts_same_identity() -> Non
     assert stored.input_text is None
     assert harness.temp.cleanup_calls == ["isn-0001"]
     assert len(harness.executor.requests) == 1
+
+
+class _BeginConflictAppliedSessions(_FakeSessions):
+    """在 REVIEW→APPLYING 的 begin CAS 时模拟并发写者已提交同计划 APPLIED。"""
+
+    def __init__(self, trigger_expected: int, applied: IntakeSession) -> None:
+        super().__init__()
+        self.trigger_expected = trigger_expected
+        self.applied = applied
+        self.conflict_raised = False
+
+    def save(self, session: IntakeSession, expected_version: int) -> None:
+        if (not self.conflict_raised
+                and session.status is IntakeSessionStatus.APPLYING
+                and expected_version == self.trigger_expected):
+            self.conflict_raised = True
+            self.store_applied(self.applied)
+            raise ConflictError("version mismatch",
+                                details={"reason": "version_mismatch"})
+        super().save(session, expected_version)
+
+
+def _applied_like(harness: _Harness, review: IntakeSession) -> IntakeSession:
+    """构造与 review 同计划的完整 APPLIED 会话（文本未清空；同检查点哈希）。"""
+    from commerce_ops.application.intake import mark_applied as _mark  # noqa: PLC0415
+    command = make_command(session=review, contents=harness.contents)
+    prepared, plan_sha = harness.prepared_and_hash(review, command)
+    applying = harness.applying_session(review, command, at=T2)
+    applied = _mark(applying, product_key=prepared.product_key,
+                    revision_id=prepared.revision_id, at=T3)
+    assert applied.apply_plan_sha256 == plan_sha
+    return applied
+
+
+def test_review_begin_conflict_with_applied_adopts_cleanup_only() -> None:
+    """REVIEW 首次路径的 begin CAS 竞争失败且并发写者已把**同计划** Session 落为
+    APPLIED：只接受持久身份（含 plan hash）后**直接进入清理**，不再执行
+    Blob put / executor / mark_applied（零新调用）。"""
+    harness = _Harness()
+    review = review_session()
+    winner = _applied_like(harness, review)
+    harness.sessions = _BeginConflictAppliedSessions(
+        trigger_expected=review.version, applied=winner)
+    harness.sessions.create(review)
+    # 清理阶段时钟须不早于 winner.updated_at（T3）。
+    harness.clock = _StepClock(T3)
+    service = harness.service()
+    command = make_command(session=review, contents=harness.contents)
+    # executor 未配置结果：若被误调用将直接失败。
+    result = service.execute(command)
+    assert result.status is IntakeApplyResultStatus.APPLIED
+    assert (result.product_key, result.revision_id, result.hero_version_id,
+            result.mutation_id) == ("calzas-rojas", "rev-9001",
+                                    "hero-9001", "mut-9001")
+    # 竞争分支零新调用：Blob/executor 均未执行。
+    assert harness.executor.requests == []
+    assert harness.blobs.puts == []
+    stored = harness.sessions.get("isn-0001")
+    assert stored is not None and stored.status is IntakeSessionStatus.APPLIED
+    assert stored.input_text is None  # 清理收尾只清文本/命名空间
+    assert harness.temp.cleanup_calls == ["isn-0001"]
+    assert stored.version == winner.version + 1
+
+
+def test_applied_replay_rejects_wrong_formal_plan_identity_before_cleanup() -> None:
+    """APPLIED 重放除 mutation/idempotency 外，还必须核对 identity_plan 的正式
+    revision/hero 身份；错误正式身份在任何清理（含文本清空/命名空间删除）前拒绝。"""
+    harness = _Harness()
+    review = review_session()
+    command = make_command(session=review, contents=harness.contents)
+    prepared, plan_sha = harness.prepared_and_hash(review, command)
+    applying = harness.applying_session(review, command, at=T2)
+    applied = mark_applied(applying, product_key=prepared.product_key,
+                           revision_id=prepared.revision_id, at=T3)
+    harness.sessions.create(applied)
+    service = harness.service()
+    # 同一 mutation/idempotency，但正式 hero 身份与检查点不一致。
+    foreign_plan = IntakeIdentityPlan(
+        product_id="p-9001", revision_id="rev-9001",
+        hero_version_id="hero-OTHER",
+        styles=_identity_plan().styles, variants=_identity_plan().variants)
+    wrong = IntakeApplyCommand(
+        session_id=applied.session_id,
+        expected_version=applied.version,
+        mutation_id="mut-9001",
+        context=_editor_context(),
+        identity_plan=foreign_plan,
+        media_facts=standard_facts(harness.contents),
+        warnings_confirmed=False,
+        change_reason="x",
+    )
+    with pytest.raises(ConflictError) as exc:
+        service.execute(wrong)
+    assert exc.value.details["reason"] == "apply_identity_mismatch"
+    stored = harness.sessions.get("isn-0001")
+    assert stored is not None and stored.status is IntakeSessionStatus.APPLIED
+    assert stored.input_text is not None  # 未做任何清理
+    assert harness.temp.cleanup_calls == []
+    assert harness.executor.requests == []
+    assert harness.blobs.puts == []
+
+
+def test_applied_replay_rejects_wrong_revision_identity_before_cleanup() -> None:
+    """正式 revision 身份不一致同样在清理前拒绝（identity_plan 双字段核对）。"""
+    harness = _Harness()
+    review = review_session()
+    command = make_command(session=review, contents=harness.contents)
+    prepared, plan_sha = harness.prepared_and_hash(review, command)
+    applying = harness.applying_session(review, command, at=T2)
+    applied = mark_applied(applying, product_key=prepared.product_key,
+                           revision_id=prepared.revision_id, at=T3)
+    harness.sessions.create(applied)
+    service = harness.service()
+    foreign_plan = IntakeIdentityPlan(
+        product_id="p-9001", revision_id="rev-OTHER",
+        hero_version_id="hero-9001",
+        styles=_identity_plan().styles, variants=_identity_plan().variants)
+    wrong = IntakeApplyCommand(
+        session_id=applied.session_id,
+        expected_version=applied.version,
+        mutation_id="mut-9001",
+        context=_editor_context(),
+        identity_plan=foreign_plan,
+        media_facts=standard_facts(harness.contents),
+        warnings_confirmed=False,
+        change_reason="x",
+    )
+    with pytest.raises(ConflictError) as exc:
+        service.execute(wrong)
+    assert exc.value.details["reason"] == "apply_identity_mismatch"
+    assert harness.temp.cleanup_calls == []
+
+
+class _ForeignAppliedSessions(_FakeSessions):
+    """APPLIED 标记 CAS 时模拟并发写者落库了**不同计划哈希**的 APPLIED。"""
+
+    def __init__(self, trigger_expected: int, foreign: IntakeSession) -> None:
+        super().__init__()
+        self.trigger_expected = trigger_expected
+        self.foreign = foreign
+        self.conflict_raised = False
+
+    def save(self, session: IntakeSession, expected_version: int) -> None:
+        if (not self.conflict_raised
+                and session.status is IntakeSessionStatus.APPLIED
+                and expected_version == self.trigger_expected):
+            self.conflict_raised = True
+            self.store_applied(self.foreign)
+            raise ConflictError("version mismatch",
+                                details={"reason": "version_mismatch"})
+        super().save(session, expected_version)
+
+
+def test_mark_applied_conflict_rejects_foreign_plan_hash_without_cleanup() -> None:
+    """APPLIED 标记 CAS 竞争时，重读接受 APPLIED 必须核对**完整持久身份含 plan
+    hash**；不同计划哈希的 APPLIED 不得被接受/清理/覆盖（fail-closed 冲突）。"""
+    harness = _Harness()
+    review = review_session()
+    harness.sessions.create(review)
+    command = make_command(session=review, contents=harness.contents)
+    prepared, plan_sha = harness.prepared_and_hash(review, command)
+    harness.executor.result = _completed_result(prepared.apply_request)
+    # 构造“并发写者”的 APPLIED：身份一致但 apply_plan_sha256 被改写（漂移）。
+    winner = _applied_like(harness, review)
+    forged = IntakeSession(
+        session_id=winner.session_id, created_by=winner.created_by,
+        input_manifest_json=winner.input_manifest_json,
+        status=IntakeSessionStatus.APPLIED, version=winner.version,
+        proposal=winner.proposal,
+        proposal_ai_run_audit=winner.proposal_ai_run_audit,
+        ai_run_audit=winner.ai_run_audit,
+        input_text=winner.input_text,
+        product_key=winner.product_key, revision_id=winner.revision_id,
+        hero_version_id=winner.hero_version_id,
+        apply_plan_sha256="b" * 64,
+        mutation_id=winner.mutation_id,
+        apply_idempotency_key=winner.apply_idempotency_key,
+        created_at=winner.created_at, updated_at=winner.updated_at)
+    harness.sessions = _ForeignAppliedSessions(
+        trigger_expected=review.version + 1, foreign=forged)
+    harness.sessions.create(review)
+    service = harness.service()
+    with pytest.raises(ConflictError) as exc:
+        service.execute(command)
+    assert exc.value.details["reason"] == "applied_conflict"
+    stored = harness.sessions.get("isn-0001")
+    assert stored is not None and stored.status is IntakeSessionStatus.APPLIED
+    assert stored.apply_plan_sha256 == "b" * 64  # 不覆盖并发（漂移）状态
+    # 不接受即不清理：文本保留、命名空间未删除。
+    assert stored.input_text is not None
+    assert harness.temp.cleanup_calls == []
+    assert len(harness.executor.requests) == 1  # product apply 已完成一次
+
+
+def test_cleanup_phase_clock_failure_returns_applied_with_warning() -> None:
+    """纯清理阶段（durable APPLIED 后）时钟故障不得把结果变成失败：返回原已确认
+    APPLIED 身份 + cleanup_warning=True，不删除临时资料。"""
+    harness = _Harness()
+    review = review_session()
+    harness.sessions.create(review)
+    command = make_command(session=review, contents=harness.contents)
+    prepared, plan_sha = harness.prepared_and_hash(review, command)
+    harness.executor.result = _completed_result(prepared.apply_request)
+    service = harness.service()
+    # 第三次时钟读取（clear_input_text）起抛错。
+    original_now = service._clock.now
+    state = {"reads": 0}
+
+    def failing_now():
+        state["reads"] += 1
+        if state["reads"] >= 3:
+            raise RuntimeError("clock outage (injected)")
+        return original_now()
+
+    harness.clock.now = failing_now  # type: ignore[method-assign]
+    result = service.execute(command)
+    assert result.status is IntakeApplyResultStatus.APPLIED
+    assert result.cleanup_warning is True
+    stored = harness.sessions.get("isn-0001")
+    assert stored is not None and stored.status is IntakeSessionStatus.APPLIED
+    assert stored.input_text is not None  # 文本未清空 → 临时资料未删除
+    assert harness.temp.cleanup_calls == []
 
 
 def test_needs_review_result_on_replayed_journal_keeps_applying() -> None:
