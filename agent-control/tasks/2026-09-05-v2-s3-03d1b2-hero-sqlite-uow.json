@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-05-v2-s3-03d1b2-hero-sqlite-uow",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-05-v2-s3-03d1b2-hero-sqlite-uow",
+  "objective": "把 S3-03D 初始 Hero intent 接入既有 SQLite Product Apply UoW：pending 同事务持久化 Hero intent，正常 finalize 与 resume_success 在既有 Product/Revision/SKU/Audit/journal 原子事务内创建或严格核对 READY Hero Version，并提供严格只读 Hero intent；不得实现 Intake 编排、Stage 4 生命周期 API 或修改 migration。",
+  "mode": "implementation",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/mutation_uow.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_sqlite_product_apply_uow.py",
+    "commerce-ops/tests/test_sqlite_product_hero_uow.py",
+    "commerce-ops/tests/test_product_apply_recovery.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "product-core/**",
+    "product-ingest/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_sqlite_product_apply_uow.py commerce-ops/tests/test_sqlite_product_hero_uow.py commerce-ops/tests/test_product_apply_recovery.py commerce-ops/tests/test_product_apply_executor.py commerce-ops/tests/test_initial_hero_schema_migration.py",
+    "PYTHONDONTWRITEBYTECODE=1 uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "SQLiteMutationUnitOfWork.create_product_pending 接受可选 InitialHeroVersionIntent；非 None 时与 Mutation intent、pending journal、SKU intent 在同一 BEGIN IMMEDIATE 事务保存 canonical Hero intent，任一步失败整体回滚；None 保持既有普通 Product Apply/迁移行为。",
+    "SQLiteProductApplyIntentRepository 同时满足 ProductApplyHeroIntentRepository：get_hero_intent 按 mutation_id 严格读取 canonical Hero intent，不存在返回 None，损坏、非 canonical、缺失配对关系均 fail-closed，公开错误不回显动态值。",
+    "finalize_product_success 与 Product Apply 分支的 resume_success 在既有同一事务中从持久 MutationIntent.actor 和显式 completed_at 构造 DRAFT Hero Version、写入每个活动 Variant 恰好一条 sort_order=0 的绑定并转 READY；Hero bindings 必须与持久 SKU request 的完整 Variant 集合一致。",
+    "恢复时若 Hero Version 已存在，只允许与预期 READY 记录逐字段完全一致；缺失、多余、状态/名称/绑定/创建审计/source_mutation_id 不一致均 fail-closed，不能覆盖、猜测或重复创建。正常 finalize 和恢复任一 Hero 写入/校验失败时 SKU、Revision metadata、Audit、journal completed 与 Hero 全部整体回滚。",
+    "普通无 Hero Product Apply 不新增三张 Hero 表的业务行；普通 finalize 不能绕过带 Hero/SKU intent；不公开 DRAFT 编辑、归档、删除、切换、渠道发送或独立 Hero 写接口。",
+    "只修改 allowlist；使用显式临时数据根，无网络、无生产写入；定向测试、commerce-ops 全量测试与 diff check 全部通过。"
+  ]
+}
