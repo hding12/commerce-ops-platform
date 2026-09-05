@@ -991,3 +991,78 @@ class TestResourceOwnership:
         assert len(opened) == 1
         leaked_fd = opened[0]
         assert closed.count(leaked_fd) == 1
+
+
+# ── S2-04C3B：模式阶段语义（dry_run 强制空目标；apply 允许只读盘点非空目标） ──
+
+
+class TestApplyModeStageSemantics:
+    """C3B 扩展：``apply`` 可只读盘点一个安全但非空的目标根（供受控续跑），但
+    ``run_inventory`` 仍**不写目标**；目标是否可写由 C3B target guard 决定。"""
+
+    def _apply_request(self, src: Path, target: Path) -> MigrationRequest:
+        return MigrationRequest(
+            source_products_root=os.fspath(src),
+            target_data_root=os.fspath(target),
+            mode=MigrationRunMode.APPLY,
+        )
+
+    def test_apply_mode_allows_read_only_inventory_of_non_empty_target(
+        self, tmp_path: Path
+    ) -> None:
+        src = _make_products_root(tmp_path)
+        _add_product(src, "buzo-001", media={"raw/a1.png": b"png-a1"})
+        target = tmp_path / "target"
+        target.mkdir()
+        _write_bytes(target / "stale.bin", b"x")  # 未知内容只允许被只读盘点
+        report = run_inventory(self._apply_request(src, target))
+        assert report.mode is MigrationRunMode.APPLY
+        assert [r.source_dir for r in report.products] == ["buzo-001"]
+        assert _record(report, "buzo-001").status is ProductMigrationStatus.READY
+        # 目标保持原样（不写、不改、不删）。
+        assert sorted(os.listdir(target)) == ["stale.bin"]
+        assert (target / "stale.bin").read_bytes() == b"x"
+
+    def test_dry_run_still_rejects_non_empty_target(self, tmp_path: Path) -> None:
+        src = _make_products_root(tmp_path)
+        _add_product(src, "buzo-001")
+        target = tmp_path / "target"
+        target.mkdir()
+        _write_bytes(target / "stale.bin", b"x")
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_inventory(_request(src, target))
+        public = excinfo.value.to_public()
+        assert public["details"]["reason"] == "target_not_empty"
+        assert public["details"]["field"] == "target_data_root"
+        assert sorted(os.listdir(target)) == ["stale.bin"]
+
+    def test_apply_mode_keeps_root_safety_checks(self, tmp_path: Path) -> None:
+        # APPLY 不放松根级安全：源/目标 symlink、目标非目录仍拒绝。
+        src = _make_products_root(tmp_path)
+        _add_product(src, "buzo-001")
+        target_file = tmp_path / "target-file"
+        _write_bytes(target_file, b"x")
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_inventory(self._apply_request(src, target_file))
+        assert excinfo.value.to_public()["details"]["reason"] == "target_not_directory"
+        real = _make_products_root(tmp_path, "real-target")
+        link = tmp_path / "target-link"
+        link.symlink_to(real, target_is_directory=True)
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_inventory(self._apply_request(src, link))
+        assert excinfo.value.to_public()["details"]["reason"] == "target_symlink"
+
+    def test_apply_mode_same_input_yields_same_canonical_report(
+        self, tmp_path: Path
+    ) -> None:
+        src = _make_products_root(tmp_path)
+        _add_product(src, "buzo-001", media={"raw/a1.png": b"png-a1"})
+        target = tmp_path / "target"
+        target.mkdir()
+        _write_bytes(target / "stale.bin", b"x")
+        first = run_inventory(self._apply_request(src, target))
+        second = run_inventory(self._apply_request(src, target))
+        assert first.to_canonical_bytes() == second.to_canonical_bytes()
+        # 与 rescan 的源侧事实一致（apply 只读盘点不改变源树）。
+        facts = source_inventory.rescan_source_tree(os.fspath(src))
+        assert source_inventory.source_facts_match(facts, first)

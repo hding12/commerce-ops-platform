@@ -1,0 +1,704 @@
+"""S2-04C3B 目标 guard 与引导（infrastructure/migration/product_v1/target_guard.py）。
+
+对调用方显式提供的目标数据根（``DataPaths`` + ``SQLiteDatabase``，都是只读使用）
+做 **fail-closed 只读检查**，把「新空目标」与「同一 run 受控续跑」区分开；任何
+其它形态都在**任何写入前**拒绝——离线迁移的实际写许可只能由 guard 证明。
+
+判定（``MigrationTargetSqliteFilesGuard.inspect(expectation)``）：
+
+- ``NEW_EMPTY``：目标根不存在/空目录，或布局已初始化但除 ``schema_migrations``
+  与**默认** system state（无行或 maintenance_read_only 默认行）外没有任何
+  migration evidence、mutation/intent/product_apply_intent、Revision metadata、
+  SKU、audit、权威/暂存 Revision 或 media Blob；布局中没有未知文件/目录/symlink。
+- ``MATCHING_RUN``：目标只含**一个** run，且与 ``expectation`` 的 immutable
+  intent（run_id、三个整树指纹、product_count）与全部逐商品 intent
+  （product_key、source/conversion 哈希、mutation/revision 身份）**时间无关地**
+  完全一致；数据库其它行、权威/暂存 Revision、media Blob、staging 全部属于该
+  run 的期望集合。
+
+拒绝（稳定 ``CommerceOpsError``，details.reason 区分；公开错误不含路径/正文）：
+
+- 布局含未知条目/symlink/未知 blob（不在期望集合）/未知 staging/权威 Revision
+  未知 key/rid、db 目录未知文件 → ``unknown_target_content``。
+- 数据库含未知表、schema 版本与当前注册表不一致、business 行不属于该 run 的
+  mutation/revision/product/media/audit 集合 → ``unknown_target_content`` /
+  ``schema_mismatch`` / ``unknown_rows``。
+- run 存在但 identity/items 与期望不一致、存在多个 run → ``run_identity_conflict``
+  / ``run_items_conflict`` / ``multiple_runs``。
+- 损坏状态（行解码/证据 decode 失败、blob 内容与名字不符、残缺 staging/权威
+  目录）→ ``corrupt_target``。
+
+``MigrationTargetBootstrapper``：在新空目标上幂等创建受管布局 + 迁移 schema 到
+当前版本（只写空目录与 schema，不写任何业务数据）。
+
+安全纪律：本模块所有检查只用 ``lstat``（不跟随符号链接）、只读 SQLite
+（``mode=ro``，不创建文件）、不修改源/目标；公开错误不携带路径/JSON 正文/异常
+repr。本模块只依赖标准库 + 既有 Application 合同/Service 期望类型 + 同一
+infrastructure 的既有 Repository 只读解码。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import stat
+from typing import Final
+from urllib.parse import quote
+
+from commerce_ops.application.contracts.errors import (
+    CommerceOpsError,
+    ConfigurationError,
+    ConflictError,
+    InvalidArgumentError,
+    InvalidStateError,
+)
+from commerce_ops.application.migration.product_v1.apply_service import (
+    ExpectedProductApply,
+    TargetExpectation,
+    TargetInspection,
+    TargetVerdict,
+)
+from commerce_ops.application.migration.product_v1.run_evidence import (
+    MigrationProductEvidence,
+    MigrationRunIntent,
+)
+from commerce_ops.infrastructure.sqlite import SQLiteDatabase
+from commerce_ops.infrastructure.sqlite.migration_repository import (
+    SQLiteMigrationEvidenceRepository,
+)
+
+# ---------------------------------------------------------------------------
+# 稳定 reason token（新增须 Codex 审核）
+# ---------------------------------------------------------------------------
+
+R_UNKNOWN_TARGET_CONTENT = "unknown_target_content"
+R_UNKNOWN_ROWS = "unknown_rows"
+R_SCHEMA_MISMATCH = "schema_mismatch"
+R_RUN_IDENTITY_CONFLICT = "run_identity_conflict"
+R_RUN_ITEMS_CONFLICT = "run_items_conflict"
+R_MULTIPLE_RUNS = "multiple_runs"
+R_CORRUPT_TARGET = "corrupt_target"
+R_TARGET_SYMLINK = "target_symlink"
+R_NOT_DIRECTORY = "not_a_directory"
+R_INVALID_TYPE = "invalid_type"
+R_MISSING_DATABASE = "missing_database"
+
+#: 受管顶层目录名（相对 data root）。
+_ROOT_DIRS: Final[frozenset[str]] = frozenset({"db", "revisions", "media-blobs", "staging"})
+
+#: db 目录允许条目（SQLite 文件 + 约定全局写锁文件）。
+_DB_FILES: Final[frozenset[str]] = frozenset({"commerce-ops.sqlite3", "commerce-ops.sqlite3.lock"})
+
+#: 权威 Revision 目录允许文件。
+_REVISION_FILES: Final[frozenset[str]] = frozenset({"product.json", "media-manifest.json"})
+
+#: staging 内容目录允许文件。
+_STAGING_FILES: Final[frozenset[str]] = frozenset(
+    {"artifact.json", "product.json", "media-manifest.json"}
+)
+
+#: schema_migrations 之外的期望业务表（迁移 1..6 固定词表）。
+_EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
+    {
+        "schema_migrations",
+        "mutation_journal",
+        "product_revisions",
+        "audit_events",
+        "system_state",
+        "mutation_intents",
+        "sku_counters",
+        "sku_product_allocations",
+        "sku_assignments",
+        "product_apply_intents",
+        "migration_run_intents",
+        "migration_product_evidence",
+    }
+)
+
+
+def _raise(configuration: bool, *, reason: str, message: str = "") -> None:
+    message = message or "the migration target failed its read-only guard check"
+    if configuration:
+        raise ConfigurationError(message, details={"reason": reason})
+    raise InvalidStateError(message, details={"reason": reason})
+
+
+def _configuration(*, reason: str, message: str = "") -> None:
+    _raise(True, reason=reason, message=message)
+
+
+def _conflict(*, reason: str, message: str = "") -> None:
+    message = message or "the migration target conflicts with this run"
+    raise ConflictError(message, details={"reason": reason})
+
+
+# ---------------------------------------------------------------------------
+# 确定性（时间无关）intent 比较
+# ---------------------------------------------------------------------------
+
+
+def _same_run_identity(expected: MigrationRunIntent, stored: MigrationRunIntent) -> bool:
+    return (
+        expected.run_id == stored.run_id
+        and expected.source_inventory_sha256 == stored.source_inventory_sha256
+        and expected.source_facts_sha256 == stored.source_facts_sha256
+        and expected.conversion_plan_sha256 == stored.conversion_plan_sha256
+        and expected.product_count == stored.product_count
+    )
+
+
+def _same_item_identity(
+    expected: MigrationProductEvidence, stored: MigrationProductEvidence
+) -> bool:
+    return (
+        expected.run_id == stored.run_id
+        and expected.product_key == stored.product_key
+        and expected.source_sha256 == stored.source_sha256
+        and expected.conversion_sha256 == stored.conversion_sha256
+        and expected.mutation_id == stored.mutation_id
+        and expected.revision_id == stored.revision_id
+    )
+
+
+# ---------------------------------------------------------------------------
+# 布局只读枚举（lstat；不跟随符号链接）
+# ---------------------------------------------------------------------------
+
+
+_KIND_DIR: Final[str] = "dir"
+_KIND_FILE: Final[str] = "file"
+_KIND_SYMLINK: Final[str] = "symlink"
+_KIND_OTHER: Final[str] = "other"
+
+
+def _kind_of(path: str) -> str:
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return "missing"
+    except OSError as exc:
+        raise ConfigurationError(
+            "the migration target could not be inspected",
+            details={"reason": R_CORRUPT_TARGET},
+        ) from exc
+    if stat.S_ISLNK(mode):
+        return _KIND_SYMLINK
+    if stat.S_ISDIR(mode):
+        return _KIND_DIR
+    if stat.S_ISREG(mode):
+        return _KIND_FILE
+    return _KIND_OTHER
+
+
+def _entries_of(directory: str) -> dict[str, str]:
+    """返回目录直接子条目 name→kind（lstat；任何失败 fail-closed）。"""
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError as exc:
+        raise ConfigurationError(
+            "the migration target directory could not be read",
+            details={"reason": R_CORRUPT_TARGET},
+        ) from exc
+    result: dict[str, str] = {}
+    for name in names:
+        kind = _kind_of(os.path.join(directory, name))
+        if kind == "missing":  # 枚举后消失：竞态 → fail-closed
+            _configuration(reason=R_CORRUPT_TARGET, message="target entry disappeared during inspection")
+        result[name] = kind
+    return result
+
+
+def _require_no_symlink(entries: dict[str, str], where: str) -> None:
+    if any(kind == _KIND_SYMLINK for kind in entries.values()):
+        _configuration(reason=R_TARGET_SYMLINK, message=f"target {where} contains a symbolic link")
+
+
+def _child_entries(directory: str) -> dict[str, str]:
+    """子目录条目（仅当条目本身是真实目录才枚举；symlink/文件/缺失返回空且由
+    lstat 分类判定——绝不在枚举时跟随符号链接）。"""
+    kind = _kind_of(directory)
+    if kind == _KIND_SYMLINK:
+        _configuration(reason=R_TARGET_SYMLINK, message="a managed layout entry is a symbolic link")
+    if kind != _KIND_DIR:
+        return {}
+    return _entries_of(directory)
+
+
+class _TargetContent:
+    """一次 inspect 期内的布局/DB 只读事实集合（内部；不暴露路径）。"""
+
+    __slots__ = (
+        "root_exists",
+        "db_exists",
+        "root_entries",
+        "db_entries",
+        "revisions_entries",
+        "media_entries",
+        "staging_entries",
+        "staging_revisions_entries",
+    )
+
+    def __init__(self, paths: object) -> None:
+        root = paths.real_data_root
+        kind = _kind_of(root)
+        if kind == "missing":
+            self.root_exists = False
+            self.db_exists = False
+            self.root_entries = {}
+            self.db_entries = {}
+            self.revisions_entries = {}
+            self.media_entries = {}
+            self.staging_entries = {}
+            self.staging_revisions_entries = {}
+            return
+        if kind == _KIND_SYMLINK:
+            _configuration(reason=R_TARGET_SYMLINK, message="target root is a symbolic link")
+        if kind != _KIND_DIR:
+            _configuration(reason=R_NOT_DIRECTORY, message="target root is not a directory")
+        self.root_exists = True
+        root_entries = _entries_of(root)
+        _require_no_symlink(root_entries, "root")
+        unexpected = set(root_entries) - set(_ROOT_DIRS)
+        if unexpected:
+            _configuration(
+                reason=R_UNKNOWN_TARGET_CONTENT,
+                message="target root carries entries outside the managed layout",
+            )
+        db_dir = os.path.join(root, "db")
+        revisions = os.path.join(root, "revisions")
+        media = os.path.join(root, "media-blobs")
+        staging = os.path.join(root, "staging")
+        self.db_entries = _child_entries(db_dir)
+        self.revisions_entries = _child_entries(revisions)
+        self.media_entries = _child_entries(media)
+        self.staging_entries = _child_entries(staging)
+        staging_revisions = os.path.join(staging, "revisions")
+        self.staging_revisions_entries = _child_entries(staging_revisions)
+        if not set(self.db_entries).issubset(_DB_FILES):
+            _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="db directory carries unknown files")
+        _require_no_symlink(self.db_entries, "db")
+        self.db_exists = "commerce-ops.sqlite3" in self.db_entries
+
+
+#: 最小路径读面：真实现直接传 ``DataPaths``（仅使用 real_data_root / db_path）。
+class DataPathsLike:
+    """guard 只消费的 DataPaths 读面占位。"""
+
+    real_data_root: str
+    db_path: str
+
+
+class MigrationTargetSqliteFilesGuard:
+    """``MigrationTargetGuard`` 的真实实现（DataPaths + SQLiteDatabase，只读）。"""
+
+    def __init__(self, paths: object, database: SQLiteDatabase) -> None:
+        if not isinstance(database, SQLiteDatabase):
+            raise TypeError("database must be a SQLiteDatabase instance")
+        if not hasattr(paths, "real_data_root"):
+            raise TypeError("paths must provide real_data_root")
+        self._paths = paths
+        self._database = database
+        self._evidence = SQLiteMigrationEvidenceRepository(database)
+
+    # ------------------------------------------------------------ inspect
+
+    def inspect(self, expectation: TargetExpectation) -> TargetInspection:
+        if not isinstance(expectation, TargetExpectation):
+            raise InvalidArgumentError(
+                "expectation must be a TargetExpectation",
+                details={"field": "expectation", "reason": R_INVALID_TYPE},
+            )
+        content = _TargetContent(self._paths)
+        expected_by_key = {product.product_key: product for product in expectation.products}
+        if content.db_exists:
+            self._inspect_database(content, expectation, expected_by_key)
+        else:
+            self._inspect_layout_without_database(content)
+        if not content.db_exists:
+            # 目标还没有数据库：布局必须为空/受管空目录 → NEW_EMPTY。
+            self._require_layout_empty(content)
+            return TargetInspection(
+                verdict=TargetVerdict.NEW_EMPTY, run=expectation.run, items=expectation.items
+            )
+        return self._decide_on_database(content, expectation, expected_by_key)
+
+    # ------------------------------------------------------------ layout
+
+    def _inspect_layout_without_database(self, content: _TargetContent) -> None:
+        """无 db 时的受管布局形状校验（目录必须是真实目录，无未知内容）。"""
+        root = self._paths.real_data_root
+        if not content.root_exists:
+            return
+        # 期望的受管目录必须存在且为真实目录；其余 root 条目已在构造时拒绝。
+        for name in _ROOT_DIRS:
+            kind = _kind_of(os.path.join(root, name))
+            if kind == "missing":
+                continue  # 布局可能尚未引导（空目标）
+            if kind != _KIND_DIR:
+                _configuration(reason=R_NOT_DIRECTORY, message="managed layout entry is not a directory")
+
+    def _require_layout_empty(self, content: _TargetContent) -> None:
+        """NEW_EMPTY 前置：revisions/media-blobs/staging 全部为空（db 缺失时）。"""
+        if content.revisions_entries:
+            _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="revisions carry content before the first run")
+        if content.media_entries:
+            _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="media blobs exist before the first run")
+        if content.staging_entries and set(content.staging_entries) != {"revisions"}:
+            _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="staging carries unknown entries")
+        if content.staging_revisions_entries:
+            _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="staging revisions exist before the first run")
+
+    def _inspect_matching_layout(
+        self,
+        content: _TargetContent,
+        expectation: TargetExpectation,
+        expected_by_key: dict[str, ExpectedProductApply],
+    ) -> None:
+        """MATCHING_RUN 的布局集合检查（权威/暂存/media 全在期望集合内）。"""
+        root = self._paths.real_data_root
+        expected_payload_refs = {product.payload_ref for product in expectation.products}
+        # revisions/<product_key>/<revision_id>/
+        for name, kind in content.revisions_entries.items():
+            if kind != _KIND_DIR:
+                _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="revisions carries an unknown entry")
+            if name not in expected_by_key:
+                _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="revisions contains an unknown product")
+            product_dir = os.path.join(root, "revisions", name)
+            product_entries = _entries_of(product_dir)
+            _require_no_symlink(product_entries, "revision product dir")
+            expected = expected_by_key[name]
+            for revision_name, revision_kind in product_entries.items():
+                if revision_kind != _KIND_DIR or revision_name != expected.revision_id:
+                    _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="revisions contains an unknown revision")
+                revision_dir = os.path.join(product_dir, revision_name)
+                revision_files = _entries_of(revision_dir)
+                if set(revision_files) != _REVISION_FILES or any(
+                    kind != _KIND_FILE for kind in revision_files.values()
+                ):
+                    _configuration(reason=R_CORRUPT_TARGET, message="an authoritative revision is damaged")
+        # media-blobs/<sha256>
+        expected_blobs = {sha for product in expectation.products for sha in product.media_blob_sha256}
+        for name, kind in content.media_entries.items():
+            if kind != _KIND_FILE:
+                _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="media-blobs carries an unknown entry")
+            if name not in expected_blobs:
+                _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="media-blobs contains an unknown blob")
+            blob_path = os.path.join(root, "media-blobs", name)
+            try:
+                with open(blob_path, "rb") as handle:
+                    digest = hashlib.sha256()
+                    while True:
+                        chunk = handle.read(1 << 16)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+            except OSError as exc:
+                raise ConfigurationError(
+                    "a media blob could not be read",
+                    details={"reason": R_CORRUPT_TARGET},
+                ) from exc
+            if digest.hexdigest() != name:
+                _configuration(reason=R_CORRUPT_TARGET, message="a media blob content does not match its name")
+        # staging/revisions/<payload_ref>/
+        if content.staging_entries and set(content.staging_entries) != {"revisions"}:
+            _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="staging carries unknown entries")
+        for name, kind in content.staging_revisions_entries.items():
+            if kind != _KIND_DIR:
+                _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="staging carries an unknown entry")
+            if name not in expected_payload_refs:
+                _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="staging contains an unknown staged revision")
+            staged_dir = os.path.join(root, "staging", "revisions", name)
+            staged_files = _entries_of(staged_dir)
+            if set(staged_files) != _STAGING_FILES or any(kind != _KIND_FILE for kind in staged_files.values()):
+                _configuration(reason=R_CORRUPT_TARGET, message="a staged revision is damaged")
+
+    # ------------------------------------------------------------ db
+
+    def _inspect_database(
+        self,
+        content: _TargetContent,
+        expectation: TargetExpectation,
+        expected_by_key: dict[str, ExpectedProductApply],
+    ) -> None:
+        """db 存在的集合/形状检查（schema + rows 集合；evidence 单独判定）。"""
+        conn = _open_read_only(self._paths.db_path)
+        try:
+            self._require_schema_current(conn)
+            self._inspect_layout_content_given_database(content)
+            run_rows = conn.execute(
+                "SELECT count(*) FROM migration_run_intents"
+            ).fetchone()
+            run_count = int(run_rows[0])
+            if run_count == 0:
+                self._require_new_empty_database(conn, content)
+            elif run_count == 1:
+                self._require_matching_rows(conn, expectation, expected_by_key)
+                self._inspect_matching_layout(content, expectation, expected_by_key)
+            else:
+                _conflict(reason=R_MULTIPLE_RUNS)
+        finally:
+            conn.close()
+
+    def _inspect_layout_content_given_database(self, content: _TargetContent) -> None:
+        """db 存在时受管目录必须齐全（布局已引导）。"""
+        root = self._paths.real_data_root
+        missing = [name for name in _ROOT_DIRS if _kind_of(os.path.join(root, name)) != _KIND_DIR]
+        if missing:
+            _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="managed layout is incomplete")
+
+    def _require_schema_current(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        versions = [int(row[0]) for row in rows]
+        from commerce_ops.infrastructure.sqlite.migrations import get_migrations
+
+        registered = [migration.version for migration in get_migrations()]
+        if not versions or versions != registered:
+            _configuration(reason=R_SCHEMA_MISMATCH, message="database schema version does not match this software")
+        tables = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+            " AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        actual = {str(row[0]) for row in tables}
+        if actual != set(_EXPECTED_TABLES):
+            _configuration(reason=R_SCHEMA_MISMATCH, message="database table set is unexpected")
+
+    def _require_new_empty_database(
+        self, conn: sqlite3.Connection, content: _TargetContent
+    ) -> None:
+        """无 run 行：所有业务表必须为空，且权威/媒体/暂存目录不得有内容。
+        （system_state 的维护只读复核由编排服务在锁内读取 SystemStateRepository
+        完成，guard 不代行；guard 侧重 evidence/mutation/sku 等业务行集合。）"""
+        empty_tables = (
+            "mutation_journal",
+            "mutation_intents",
+            "product_apply_intents",
+            "product_revisions",
+            "audit_events",
+            "sku_counters",
+            "sku_product_allocations",
+            "sku_assignments",
+            "migration_product_evidence",
+        )
+        for table in empty_tables:
+            row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+            if int(row[0]) != 0:
+                _conflict(reason=R_UNKNOWN_ROWS, message="database rows exist without run evidence")
+        if content.revisions_entries or content.media_entries or content.staging_revisions_entries:
+            _configuration(
+                reason=R_UNKNOWN_TARGET_CONTENT,
+                message="file content exists without run evidence",
+            )
+
+    def _require_matching_rows(
+        self,
+        conn: sqlite3.Connection,
+        expectation: TargetExpectation,
+        expected_by_key: dict[str, ExpectedProductApply],
+    ) -> None:
+        """单 run 的 identity 匹配 + business 行集合归属检查。"""
+        stored_run = self._evidence.get_run(expectation.run.run_id)
+        if stored_run is None:
+            _conflict(reason=R_RUN_IDENTITY_CONFLICT, message="a different migration run exists in the target")
+        if not _same_run_identity(expectation.run, stored_run):
+            _conflict(reason=R_RUN_IDENTITY_CONFLICT)
+        stored_items = self._evidence.list_items(expectation.run.run_id)
+        if len(stored_items) != len(expectation.items):
+            _conflict(reason=R_RUN_ITEMS_CONFLICT)
+        by_key = {item.product_key: item for item in stored_items}
+        for item in expectation.items:
+            stored = by_key.get(item.product_key)
+            if stored is None or not _same_item_identity(item, stored):
+                _conflict(reason=R_RUN_ITEMS_CONFLICT)
+        mutation_ids = {item.mutation_id for item in expectation.items}
+        product_keys = {item.product_key for item in expectation.items}
+        product_ids = {product.product_id for product in expected_by_key.values()}
+        product_type_keys = {product.product_type_key for product in expected_by_key.values()}
+        self._require_journal_rows(conn, mutation_ids)
+        self._require_intent_rows(conn, mutation_ids)
+        self._require_revision_rows(conn, expected_by_key)
+        self._require_sku_rows(conn, product_keys, product_ids, product_type_keys)
+        self._require_audit_rows(conn, mutation_ids)
+
+    def _require_journal_rows(self, conn: sqlite3.Connection, mutation_ids: set[str]) -> None:
+        rows = conn.execute("SELECT mutation_id, operation FROM mutation_journal").fetchall()
+        for row in rows:
+            if str(row["mutation_id"]) not in mutation_ids or str(row["operation"]) != "product.apply":
+                _conflict(reason=R_UNKNOWN_ROWS, message="a journal row is not part of this run")
+
+    def _require_intent_rows(self, conn: sqlite3.Connection, mutation_ids: set[str]) -> None:
+        for table in ("mutation_intents", "product_apply_intents"):
+            rows = conn.execute(f"SELECT mutation_id FROM {table}").fetchall()
+            for row in rows:
+                if str(row["mutation_id"]) not in mutation_ids:
+                    _conflict(reason=R_UNKNOWN_ROWS, message="an intent row is not part of this run")
+
+    def _require_revision_rows(
+        self, conn: sqlite3.Connection, expected_by_key: dict[str, ExpectedProductApply]
+    ) -> None:
+        expected_by_revision = {product.revision_id: product for product in expected_by_key.values()}
+        rows = conn.execute(
+            "SELECT revision_id, product_key, mutation_id, revision_number"
+            " FROM product_revisions"
+        ).fetchall()
+        for row in rows:
+            product = expected_by_revision.get(str(row["revision_id"]))
+            if (
+                product is None
+                or str(row["product_key"]) != product.product_key
+                or str(row["mutation_id"]) != product.mutation_id
+                or int(row["revision_number"]) != 1
+            ):
+                _conflict(reason=R_UNKNOWN_ROWS, message="a revision row is not part of this run")
+
+    def _require_sku_rows(
+        self,
+        conn: sqlite3.Connection,
+        product_keys: set[str],
+        product_ids: set[str],
+        product_type_keys: set[str],
+    ) -> None:
+        rows = conn.execute("SELECT product_type_key FROM sku_counters").fetchall()
+        for row in rows:
+            if str(row["product_type_key"]) not in product_type_keys:
+                _conflict(reason=R_UNKNOWN_ROWS, message="a sku counter row is not part of this run")
+        rows = conn.execute("SELECT product_key, product_id FROM sku_product_allocations").fetchall()
+        for row in rows:
+            if (
+                str(row["product_key"]) not in product_keys
+                or str(row["product_id"]) not in product_ids
+            ):
+                _conflict(reason=R_UNKNOWN_ROWS, message="a sku allocation row is not part of this run")
+        rows = conn.execute("SELECT product_id FROM sku_assignments").fetchall()
+        for row in rows:
+            if str(row["product_id"]) not in product_ids:
+                _conflict(reason=R_UNKNOWN_ROWS, message="a sku assignment row is not part of this run")
+
+    def _require_audit_rows(
+        self,
+        conn: sqlite3.Connection,
+        mutation_ids: set[str],
+    ) -> None:
+        from commerce_ops.application.mutation.audit import _completion_event_id
+
+        expected_ids = {_completion_event_id(mutation_id) for mutation_id in mutation_ids}
+        rows = conn.execute(
+            "SELECT event_id, action, object_type, object_id, change_summary FROM audit_events"
+        ).fetchall()
+        for row in rows:
+            event_id = str(row["event_id"])
+            if (
+                event_id not in expected_ids
+                or str(row["action"]) != "product.apply"
+                or str(row["object_type"]) != "mutation"
+                or str(row["object_id"]) not in mutation_ids
+            ):
+                _conflict(reason=R_UNKNOWN_ROWS, message="an audit row is not part of this run")
+            # 完成审计的 change_summary 属确定性结构；解码损坏即 fail-closed。
+            if row["change_summary"] is not None:
+                try:
+                    summary = json.loads(str(row["change_summary"]))
+                    if not isinstance(summary, dict):
+                        raise ValueError
+                except ValueError as exc:
+                    raise ConfigurationError(
+                        "an audit change summary is corrupt",
+                        details={"reason": R_CORRUPT_TARGET},
+                    ) from exc
+
+    # ------------------------------------------------------------ decide
+
+    def _decide_on_database(
+        self,
+        content: _TargetContent,
+        expectation: TargetExpectation,
+        expected_by_key: dict[str, ExpectedProductApply],
+    ) -> TargetInspection:
+        """db 已存在：run 已建档时 MATCHING_RUN；无 run 行时 NEW_EMPTY。"""
+        del content, expected_by_key
+        conn = _open_read_only(self._database.path)
+        try:
+            run_row = conn.execute("SELECT count(*) FROM migration_run_intents").fetchone()
+        finally:
+            conn.close()
+        if int(run_row[0]) == 0:
+            return TargetInspection(
+                verdict=TargetVerdict.NEW_EMPTY, run=expectation.run, items=expectation.items
+            )
+        stored_run = self._evidence.get_run(expectation.run.run_id)
+        if stored_run is None:
+            _conflict(reason=R_RUN_IDENTITY_CONFLICT, message="a different migration run exists in the target")
+        stored_items = self._evidence.list_items(expectation.run.run_id)
+        return TargetInspection(verdict=TargetVerdict.MATCHING_RUN, run=stored_run, items=stored_items)
+
+
+# ---------------------------------------------------------------------------
+# 只读 SQLite 连接（mode=ro；不创建文件）
+# ---------------------------------------------------------------------------
+
+
+def _open_read_only(path: str) -> sqlite3.Connection:
+    if not os.path.isfile(path):
+        _configuration(reason=R_MISSING_DATABASE, message="the target database file is missing")
+    uri = f"file:{quote(os.path.abspath(path), safe='/')}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, autocommit=True)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+    except sqlite3.Error as exc:
+        raise ConfigurationError(
+            "the target database could not be opened read-only",
+            details={"reason": R_CORRUPT_TARGET},
+        ) from exc
+    return conn
+
+
+# ---------------------------------------------------------------------------
+# 引导器（新空目标）
+# ---------------------------------------------------------------------------
+
+
+class MigrationTargetBootstrapperImpl:
+    """``MigrationTargetBootstrapper`` 的真实实现（幂等布局 + schema 引导）。
+
+    只应在 guard 判定 NEW_EMPTY 后调用；在空/不存在目标上创建受管目录并把
+    schema 迁移到当前版本（零业务数据、零 evidence/media）。
+    """
+
+    def __init__(self, paths: object, database: SQLiteDatabase) -> None:
+        if not isinstance(database, SQLiteDatabase):
+            raise TypeError("database must be a SQLiteDatabase instance")
+        if not hasattr(paths, "initialize"):
+            raise TypeError("paths must provide initialize()")
+        self._paths = paths
+        self._database = database
+
+    def ensure_initialized(self) -> None:
+        """幂等初始化目标（布局 + schema；失败整体回滚/上抛，不留半态）。"""
+        try:
+            self._paths.initialize()
+            self._database.migrate()
+        except (CommerceOpsError, sqlite3.Error) as exc:
+            if isinstance(exc, CommerceOpsError):
+                raise
+            raise ConfigurationError(
+                "the migration target could not be initialized",
+                details={"reason": R_CORRUPT_TARGET},
+            ) from exc
+
+
+__all__ = [
+    "MigrationTargetSqliteFilesGuard",
+    "MigrationTargetBootstrapperImpl",
+    "R_UNKNOWN_TARGET_CONTENT",
+    "R_UNKNOWN_ROWS",
+    "R_SCHEMA_MISMATCH",
+    "R_RUN_IDENTITY_CONFLICT",
+    "R_RUN_ITEMS_CONFLICT",
+    "R_MULTIPLE_RUNS",
+    "R_CORRUPT_TARGET",
+    "R_TARGET_SYMLINK",
+]

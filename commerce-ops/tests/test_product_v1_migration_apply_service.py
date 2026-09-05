@@ -1,0 +1,878 @@
+"""S2-04C3B 离线迁移编排服务行为测试（真实 SQLite + Files + 全局写锁）。
+
+只使用 ``tmp_path`` 与合成旧商品数据（脱敏）；显式临时
+``COMMERCE_OPS_DATA_ROOT`` / ``COMMERCE_OPS_SECRETS_ROOT``；不读取正式运行态。
+覆盖（任务合同验收清单；先写失败测试再实现）：
+
+- 授权/来源/能力/模式拒绝（web/worker/viewer/editor、dry_run），空树、blocked
+  inventory、root issue、product_keys 集合漂移 → 目标零写拒绝；
+- 先全量转换：任一 blocked → 稳定 blocked 结果且目标（含新目标目录）零写；
+- 两商品成功：run evidence → Blob → pending → stage/promote → 同事务 finalize
+  （Revision metadata/全量 SKU/完成 Audit/journal 原子）→ item evidence → 整树
+  复核 → run completed；数据库/文件不变量逐一核对；源树迁移前后不变；
+- 确定性：同输入在两个独立新目标上 run_id 一致、身份派生稳定；
+- 幂等重放：同一已完成 run 的相同请求 → ``already_migrated`` 且 Revision/SKU/
+  Audit/journal/evidence/计数器/文件**零新增**；
+- 故障注入（方法级 one-shot，真实 Repository/UoW）：Blob 后 / pending 后 /
+  stage 前 / stage 后 / finalize 后但 evidence 前 / evidence 后但 run complete
+  前 —— 配合既有 ``MutationRecoveryService`` 后重复运行只收敛为完整成功或明确
+  needs_review；不出现可读半 Product、重复 Revision/SKU/Audit、跳号；
+- needs_review 传播（item → run）；源漂移（媒体/整树）→ 受控 needs_review；
+- 目标运行模式非 MAINTENANCE_READ_ONLY、guard 冲突/未知目标 → 写前拒绝。
+
+测试纪律：失败注入只位于测试包装器；不修改生产实现；无 fuzz/万级随机。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from core.v2 import DimensionKey, ProductStatus
+
+from commerce_ops.application.contracts import (
+    Capability,
+    CommerceOpsError,
+    ConflictError,
+    ErrorCode,
+    ExecutionContext,
+    InvalidArgumentError,
+    InvalidStateError,
+    PermissionDeniedError,
+    Source,
+)
+from commerce_ops.application.migration.product_v1 import MigrationRunMode, MigrationRunStatus
+from commerce_ops.application.migration.product_v1.apply_service import (
+    MigrationApplyStatus,
+    OfflineMigrationRequest,
+    ProductV1MigrationApplyService,
+    derive_apply_idempotency_key,
+    derive_apply_mutation_id,
+    derive_apply_revision_id,
+)
+from commerce_ops.application.mutation import MutationClock, MutationRecoveryService
+from commerce_ops.config import RuntimeConfig
+from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+from commerce_ops.infrastructure.files import (
+    MediaBlobFileRepository,
+    RevisionFileRepository,
+)
+from commerce_ops.infrastructure.locking import GlobalWriteLock
+from commerce_ops.infrastructure.migration.product_v1 import (
+    MigrationTargetBootstrapperImpl,
+    MigrationTargetSqliteFilesGuard,
+)
+from commerce_ops.infrastructure.paths import DataPaths
+from commerce_ops.infrastructure.sqlite import (
+    SQLiteDatabase,
+    SQLiteMigrationEvidenceRepository,
+    SQLiteMutationUnitOfWork,
+    SQLiteProductApplyIntentRepository,
+    SQLiteSkuRegistryRepository,
+)
+from commerce_ops.infrastructure.sqlite.repositories import (
+    SQLiteMutationJournalRepository,
+    SQLiteRevisionMetadataRepository,
+)
+from commerce_ops.infrastructure.system import SQLiteSystemStateRepository
+
+# 复用 S2-04B 测试 fixture 构造器（同一 tests 目录；确定性、纯内存）。
+from test_product_v1_conversion import (
+    _dim,
+    _model_doc,
+    _rule,
+    _status_mapping,
+    _style_codes,
+    _type_mapping,
+    MediaMetadataFact,
+)
+
+_T0 = dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
+
+
+def _at(seconds: int) -> dt.datetime:
+    return _T0 + dt.timedelta(seconds=seconds)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# 合成旧商品 fixture（只使用 tmp_path + 脱敏数据）
+# ---------------------------------------------------------------------------
+
+
+def _legacy_media() -> dict[str, bytes]:
+    return {
+        "media/raw/a1.png": b"png-a1",
+        "media/raw/a2.png": b"png-a2",
+        "media/raw/a3.png": b"png-a3",
+    }
+
+
+def _legacy_doc(product_key: str) -> dict[str, object]:
+    """与 S2-04B 测试 fixture 同构的合成旧商品文档（确定性 READY 转换）。"""
+    doc = _model_doc(product_key=product_key, media=_legacy_media())
+    doc["media_assets"] = [
+        {"asset_key": "a1", "source_path": "media/raw/a1.png", "sub_role": "hero", "variant_key": "azul-m"},
+        {"asset_key": "a2", "source_path": "media/raw/a2.png", "sub_role": "detail", "variant_key": "azul-m"},
+        {"asset_key": "a3", "source_path": "media/raw/a3.png", "sub_role": "detail", "variant_key": "azul-m"},
+    ]
+    return doc
+
+
+def _product_json_bytes(product_key: str) -> bytes:
+    return json.dumps(_legacy_doc(product_key), ensure_ascii=False, sort_keys=True).encode("utf-8")
+
+
+def write_legacy_product(root: Path, product_key: str) -> None:
+    """在源根写入一个可盘点商品目录（product.json + media 文件）。"""
+    pdir = root / product_key
+    pdir.mkdir(exist_ok=True)
+    (pdir / "product.json").write_bytes(_product_json_bytes(product_key))
+    for rel, data in _legacy_media().items():
+        path = pdir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+def _media_facts() -> tuple[MediaMetadataFact, ...]:
+    return tuple(
+        MediaMetadataFact(sha256=_sha256(data), image_format="png", width=1200, height=1600)
+        for data in sorted(_legacy_media().values())
+    )
+
+
+def conversion_config(**overrides: object) -> dict[str, object]:
+    """显式旧数据解释表（READY 的确定性输入，与 S2-04B 测试默认一致）。"""
+    from test_product_v1_conversion import _definition
+
+    config: dict[str, object] = {
+        "product_type_mappings": (_type_mapping(_definition(), token="chal"),),
+        "status_mappings": _status_mapping(
+            ("active", ProductStatus.ACTIVE),
+            ("stopped", ProductStatus.STOPPED),
+            ("archived", ProductStatus.ARCHIVED),
+        ),
+        "dimension_mappings": _dim(
+            ("Azul", DimensionKey.COLOR, "azul", "AZU"),
+            ("M", DimensionKey.SIZE, "m", "M"),
+            ("L", DimensionKey.SIZE, "l", "L"),
+        ),
+        "style_code_mappings": _style_codes(("style-1", "EST")),
+        "field_rules": (_rule("main_material", "main_material"), _rule("color_name", "color_name")),
+        "media_metadata": _media_facts(),
+        "name_localized_key": "title",
+    }
+    config.update(overrides)
+    return config
+
+
+def _admin_context(actor: str = "operator", source: Source = Source.CLI) -> ExecutionContext:
+    return ExecutionContext(
+        actor=actor,
+        source=source,
+        capabilities=[
+            Capability.READ,
+            Capability.PRODUCT_WRITE,
+            Capability.PRICING_WRITE,
+            Capability.AI_INVOKE,
+            Capability.CHANNEL_SYNC,
+            Capability.CHANNEL_PUBLISH,
+            Capability.ADMIN,
+        ],
+        request_id="req-offline-0001",
+    )
+
+
+def migration_request(
+    src: Path,
+    target: Path,
+    keys: tuple[str, ...],
+    *,
+    context: ExecutionContext | None = None,
+    mode: MigrationRunMode = MigrationRunMode.APPLY,
+    **config_overrides: object,
+) -> OfflineMigrationRequest:
+    return OfflineMigrationRequest(
+        context=context if context is not None else _admin_context(),
+        source_products_root=os.fspath(src),
+        target_data_root=os.fspath(target),
+        product_keys=keys,
+        mode=mode,
+        **conversion_config(**config_overrides),
+    )
+
+
+def write_two_products(source: Path) -> None:
+    write_legacy_product(source, "chal-azul-001")
+    write_legacy_product(source, "chal-azul-002")
+
+
+# ---------------------------------------------------------------------------
+# 真实栈（SQLite + Files + 全局写锁；不以内存 fake 替换存储层）
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Stack:
+    tmp_path: Path
+    source: Path
+    target_path: Path
+    paths: DataPaths
+    database: SQLiteDatabase
+    journal: SQLiteMutationJournalRepository
+    metadata: SQLiteRevisionMetadataRepository
+    audit: SQLiteAuditEventRepository
+    uow: SQLiteMutationUnitOfWork
+    sku_intents: SQLiteProductApplyIntentRepository
+    sku_registry: SQLiteSkuRegistryRepository
+    files: RevisionFileRepository
+    media: MediaBlobFileRepository
+    evidence: SQLiteMigrationEvidenceRepository
+    lock: GlobalWriteLock
+    system: SQLiteSystemStateRepository
+    clock: _TickClock
+
+    def guard(self) -> MigrationTargetSqliteFilesGuard:
+        return MigrationTargetSqliteFilesGuard(self.paths, self.database)
+
+    def bootstrapper(self):
+        return MigrationTargetBootstrapperImpl(self.paths, self.database)
+
+    def service(self) -> ProductV1MigrationApplyService:
+        return ProductV1MigrationApplyService(
+            evidence_repository=self.evidence,
+            journal_repository=self.journal,
+            intent_repository=self.uow,
+            product_apply_intent_repository=self.sku_intents,
+            revision_metadata_repository=self.metadata,
+            audit_event_repository=self.audit,
+            snapshot_repository=self.files,
+            media_blob_repository=self.media,
+            sku_registry=self.sku_registry,
+            unit_of_work=self.uow,
+            target_guard=self.guard(),
+            bootstrapper=self.bootstrapper(),
+            write_lock=self.lock,
+            system_state_repository=self.system,
+            clock=self.clock,
+        )
+
+    def recovery(self) -> MutationRecoveryService:
+        return MutationRecoveryService(
+            write_lock=self.lock,
+            journal_repository=self.journal,
+            intent_repository=self.uow,
+            revision_metadata_repository=self.metadata,
+            snapshot_repository=self.files,
+            audit_event_repository=self.audit,
+            recovery_unit_of_work=self.uow,
+            clock=self.clock,
+        )
+
+
+class _TickClock(MutationClock):
+    """显式单调确定性时钟（每次 now() 递增 1 秒；时间不进入任何确定性身份）。"""
+
+    def __init__(self) -> None:
+        self._current = _T0
+
+    def now(self) -> dt.datetime:
+        value = self._current
+        self._current = value + dt.timedelta(seconds=1)
+        return value
+
+
+def _make_stack(base: Path) -> Stack:
+    base.mkdir(parents=True, exist_ok=True)
+    source = base / "source-products"
+    source.mkdir(exist_ok=True)
+    data_root = base / "data-root"
+    secrets_root = base / "secrets-root"
+    config = RuntimeConfig(data_root=str(data_root), secrets_root=str(secrets_root))
+    paths = DataPaths(config)
+    database = SQLiteDatabase(paths.db_path)
+    return Stack(
+        tmp_path=base,
+        source=source,
+        target_path=Path(paths.data_root),
+        paths=paths,
+        database=database,
+        journal=SQLiteMutationJournalRepository(database),
+        metadata=SQLiteRevisionMetadataRepository(database),
+        audit=SQLiteAuditEventRepository(database),
+        uow=SQLiteMutationUnitOfWork(database),
+        sku_intents=SQLiteProductApplyIntentRepository(database),
+        sku_registry=SQLiteSkuRegistryRepository(
+            database, clock=lambda: _at(0), write_guard=lambda: None
+        ),
+        files=RevisionFileRepository(paths),
+        media=MediaBlobFileRepository(paths),
+        evidence=SQLiteMigrationEvidenceRepository(database),
+        lock=GlobalWriteLock(Path(paths.db_path + ".lock")),
+        system=SQLiteSystemStateRepository(database),
+        clock=_TickClock(),
+    )
+
+
+@pytest.fixture
+def stack(tmp_path, monkeypatch) -> Stack:
+    stack = _make_stack(tmp_path)
+    monkeypatch.setenv("COMMERCE_OPS_DATA_ROOT", str(stack.target_path))
+    monkeypatch.setenv("COMMERCE_OPS_SECRETS_ROOT", str(tmp_path / "secrets-root"))
+    return stack
+
+
+# ---------------------------------------------------------------------------
+# DB/文件只读断言工具
+# ---------------------------------------------------------------------------
+
+
+def _count(db: SQLiteDatabase, table: str) -> int:
+    conn = db.connect()
+    try:
+        row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    return int(row[0])
+
+
+def _rows(db: SQLiteDatabase, sql: str, params: tuple[object, ...] = ()) -> list[sqlite3.Row]:
+    conn = sqlite3.connect(db.path, autocommit=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        return list(conn.execute(sql, params))
+    finally:
+        conn.close()
+
+
+def _journal_statuses(db: SQLiteDatabase) -> list[str]:
+    return [str(row["status"]) for row in _rows(db, "SELECT status FROM mutation_journal ORDER BY mutation_id")]
+
+
+def _evidence_items(db: SQLiteDatabase) -> list[tuple[str, str]]:
+    return [
+        (str(row["product_key"]), str(row["status"]))
+        for row in _rows(db, "SELECT product_key, status FROM migration_product_evidence ORDER BY product_key")
+    ]
+
+
+def _db_counts(stack: Stack) -> tuple[int, ...]:
+    return (
+        _count(stack.database, "mutation_journal"),
+        _count(stack.database, "mutation_intents"),
+        _count(stack.database, "product_apply_intents"),
+        _count(stack.database, "product_revisions"),
+        _count(stack.database, "audit_events"),
+        _count(stack.database, "sku_counters"),
+        _count(stack.database, "sku_product_allocations"),
+        _count(stack.database, "sku_assignments"),
+        _count(stack.database, "migration_run_intents"),
+        _count(stack.database, "migration_product_evidence"),
+    )
+
+
+def _tree_snapshot(root: Path) -> tuple[tuple[str, int], ...]:
+    rows: list[tuple[str, int]] = []
+    for base, _dirs, files in os.walk(root, followlinks=False):
+        for name in sorted(files):
+            path = os.path.join(base, name)
+            rows.append((os.path.relpath(path, root), os.path.getsize(path)))
+    return tuple(sorted(rows))
+
+
+def _one_shot(monkeypatch, obj: object, name: str) -> None:
+    """方法级 one-shot 故障注入（同 C2 矩阵测试包装器风格）。"""
+    original = getattr(obj, name)
+    state = {"armed": True}
+
+    def wrapper(*args, **kwargs):  # type: ignore[no-untyped-def]
+        if state["armed"]:
+            state["armed"] = False
+            raise CommerceOpsError(
+                "injected migration fault",
+                code=ErrorCode.INTERNAL_ERROR,
+                details={"reason": "injected_fault"},
+            )
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(obj, name, wrapper)
+
+
+# ---------------------------------------------------------------------------
+# 授权 / 模式 / 输入拒绝（目标零写）
+# ---------------------------------------------------------------------------
+
+
+class TestRequestRejections:
+    def test_non_cli_source_rejected_zero_write(self, stack: Stack) -> None:
+        write_two_products(stack.source)
+        target = stack.target_path
+        worker = ExecutionContext(
+            actor="system:offline",
+            source=Source.WORKER,
+            capabilities=list(_admin_context().capabilities),
+            triggered_by="root-user",
+            request_id="req-0001",
+        )
+        for context in (_admin_context(source=Source.WEB), worker):
+            with pytest.raises(PermissionDeniedError) as exc:
+                stack.service().execute(migration_request(stack.source, target, ("chal-azul-001", "chal-azul-002"), context=context))
+            assert exc.value.details["reason"] == "source_not_cli"
+        assert not target.exists()
+
+    def test_viewer_editor_publisher_rejected_zero_write(self, stack: Stack) -> None:
+        write_two_products(stack.source)
+        target = stack.target_path
+        viewer = ExecutionContext(actor="viewer", source=Source.CLI, capabilities=[Capability.READ, Capability.CHANNEL_SYNC])
+        with pytest.raises(PermissionDeniedError):
+            stack.service().execute(migration_request(stack.source, target, ("chal-azul-001",), context=viewer))
+        editor = ExecutionContext(
+            actor="editor", source=Source.CLI,
+            capabilities=[Capability.READ, Capability.PRODUCT_WRITE, Capability.PRICING_WRITE, Capability.AI_INVOKE],
+        )
+        with pytest.raises(PermissionDeniedError) as exc:
+            stack.service().execute(migration_request(stack.source, target, ("chal-azul-001",), context=editor))
+        assert exc.value.details["reason"] == "admin_capability_required"
+        publisher = ExecutionContext(
+            actor="publisher", source=Source.CLI,
+            capabilities=[Capability.READ, Capability.PRODUCT_WRITE, Capability.PRICING_WRITE,
+                          Capability.AI_INVOKE, Capability.CHANNEL_PUBLISH, Capability.CHANNEL_SYNC],
+        )
+        with pytest.raises(PermissionDeniedError):
+            stack.service().execute(migration_request(stack.source, target, ("chal-azul-001",), context=publisher))
+        assert not target.exists()
+
+    def test_dry_run_rejected_zero_write(self, stack: Stack) -> None:
+        write_legacy_product(stack.source, "chal-azul-001")
+        target = stack.target_path
+        request = migration_request(stack.source, target, ("chal-azul-001",), mode=MigrationRunMode.DRY_RUN)
+        with pytest.raises(InvalidArgumentError) as exc:
+            stack.service().execute(request)
+        assert exc.value.details["reason"] == "mode_not_apply"
+        assert not target.exists()
+
+    def test_empty_inventory_rejected_zero_write(self, stack: Stack) -> None:
+        target = stack.target_path
+        with pytest.raises(InvalidArgumentError) as exc:
+            stack.service().execute(migration_request(stack.source, target, ("chal-azul-001",)))
+        assert exc.value.details["reason"] == "empty_inventory"
+        assert not target.exists()
+
+    def test_blocked_inventory_rejected_zero_write(self, stack: Stack) -> None:
+        write_legacy_product(stack.source, "chal-azul-001")
+        broken = stack.source / "chal-rotto-001"
+        broken.mkdir()  # 缺 product.json → blocked
+        target = stack.target_path
+        with pytest.raises(InvalidStateError) as exc:
+            stack.service().execute(migration_request(stack.source, target, ("chal-azul-001",)))
+        assert exc.value.details["reason"] == "blocked_inventory"
+        assert not target.exists()
+
+    def test_root_issue_rejected_zero_write(self, stack: Stack) -> None:
+        outside = stack.tmp_path / "outside-dir"
+        outside.mkdir()
+        (stack.source / "link-dir").symlink_to(outside, target_is_directory=True)
+        target = stack.target_path
+        with pytest.raises(InvalidStateError) as exc:
+            stack.service().execute(migration_request(stack.source, target, ("chal-azul-001",)))
+        assert exc.value.details["reason"] == "inventory_root_issues"
+        assert not target.exists()
+
+    def test_product_key_set_mismatch_rejected_zero_write(self, stack: Stack) -> None:
+        write_two_products(stack.source)
+        target = stack.target_path
+        # 请求只声明一个商品（与 READY 全集合不一致）→ 拒绝（不静默迁移部分树）。
+        with pytest.raises(InvalidArgumentError) as exc:
+            stack.service().execute(migration_request(stack.source, target, ("chal-azul-001",)))
+        assert exc.value.details["reason"] == "product_set_mismatch"
+        assert not target.exists()
+
+    def test_target_not_maintenance_read_only_rejected_zero_write(self, stack: Stack) -> None:
+        from commerce_ops.application.system import SystemRuntimeMode, SystemRuntimeState
+
+        write_legacy_product(stack.source, "chal-azul-001")
+        target = stack.target_path
+        stack.paths.initialize()
+        stack.database.migrate()
+        stack.system.replace(
+            SystemRuntimeState(
+                mode=SystemRuntimeMode.WRITE_ENABLED,
+                updated_at=_at(1),
+                updated_by="operator",
+                reason="test enable",
+            )
+        )
+        with pytest.raises(PermissionDeniedError) as exc:
+            stack.service().execute(migration_request(stack.source, target, ("chal-azul-001",)))
+        assert exc.value.details["reason"] == "target_runtime_mode_not_read_only"
+        assert _db_counts(stack) == (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+
+# ---------------------------------------------------------------------------
+# blocked 转换：稳定 blocked 结果且目标（含新目标）零写
+# ---------------------------------------------------------------------------
+
+
+def _write_doc_with_unknown_asset(source: Path) -> None:
+    """product.json 引用快照中不存在的 asset → 确定性 blocked（media 层）。"""
+    pdir = source / "chal-azul-001"
+    pdir.mkdir(exist_ok=True)
+    doc = _legacy_doc("chal-azul-001")
+    doc["media_assets"] = doc["media_assets"] + [
+        {"asset_key": "zz", "source_path": "media/raw/zz.png", "sub_role": "detail", "variant_key": "azul-m"}
+    ]
+    (pdir / "product.json").write_bytes(json.dumps(doc, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    media = dict(_legacy_media())
+    media["media/raw/zz.png"] = b"png-zz"
+    for rel, data in media.items():
+        path = pdir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+class TestBlockedConversionsZeroTargetWrite:
+    def test_blocked_conversion_returns_blocked_result_and_target_zero_write(self, stack: Stack) -> None:
+        _write_doc_with_unknown_asset(stack.source)
+        target = stack.target_path
+        result = stack.service().execute(migration_request(stack.source, target, ("chal-azul-001",)))
+        assert result.status == MigrationApplyStatus.BLOCKED
+        assert result.run_id is None
+        assert len(result.blocked_products) == 1
+        assert result.blocked_products[0].product_key == "chal-azul-001"
+        assert result.blocked_products[0].issues
+        assert not target.exists()
+        assert not os.path.exists(stack.paths.real_data_root)
+
+    def test_blocked_plus_ready_product_all_blocked_zero_target_write(self, stack: Stack) -> None:
+        _write_doc_with_unknown_asset(stack.source)
+        write_legacy_product(stack.source, "chal-azul-002")
+        target = stack.target_path
+        result = stack.service().execute(
+            migration_request(stack.source, target, ("chal-azul-001", "chal-azul-002"))
+        )
+        assert result.status == MigrationApplyStatus.BLOCKED
+        assert len(result.blocked_products) == 1
+        # 不允许部分迁移：即使另一个商品 READY，也零写目标。
+        assert not target.exists()
+        assert not os.path.exists(stack.paths.real_data_root)
+
+
+# ---------------------------------------------------------------------------
+# 成功 / 幂等重放 / 确定性
+# ---------------------------------------------------------------------------
+
+
+class TestSuccessAndReplay:
+    def test_two_products_success_and_invariants(self, stack: Stack) -> None:
+        write_two_products(stack.source)
+        target = stack.target_path
+        request = migration_request(stack.source, target, ("chal-azul-001", "chal-azul-002"))
+        before_source = _tree_snapshot(stack.source)
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert result.run_id is not None and result.run_id == result.run_id
+        assert result.product_count == 2
+        assert result.completed_products == 2
+        # DB 原子不变量：2 completed journal + 2 Revision metadata + 2 完成审计
+        # + 2 SKU 分配 + 每商品 2 条 assignment + 单个计数器 + run/evidence。
+        assert _journal_statuses(stack.database) == ["completed", "completed"]
+        assert _count(stack.database, "product_revisions") == 2
+        assert _count(stack.database, "audit_events") == 2
+        assert _count(stack.database, "sku_product_allocations") == 2
+        assert _count(stack.database, "sku_assignments") == 4
+        assert _count(stack.database, "product_apply_intents") == 2
+        counters = _rows(stack.database, "SELECT last_product_number FROM sku_counters")
+        assert len(counters) == 1 and int(counters[0]["last_product_number"]) == 2
+        run = stack.evidence.get_run(result.run_id)
+        assert run is not None and run.status is MigrationRunStatus.COMPLETED
+        assert _evidence_items(stack.database) == [
+            ("chal-azul-001", "completed"),
+            ("chal-azul-002", "completed"),
+        ]
+        # 权威/媒体文件：2 个 product 目录 × 1 revision + 3 blob；staging 已清理。
+        assert sorted(os.listdir(stack.paths.revisions_root)) == ["chal-azul-001", "chal-azul-002"]
+        assert len(os.listdir(stack.paths.media_blobs_root)) == 3
+        assert os.listdir(os.path.join(stack.paths.staging_revisions_root)) == []
+        # 源树迁移前后一致（canonical 字节/文件零写入）。
+        assert _tree_snapshot(stack.source) == before_source
+        # 不可出现跳号：product_number == {1,2}。
+        numbers = sorted(int(r[0]) for r in _rows(stack.database, "SELECT product_number FROM sku_product_allocations"))
+        assert numbers == [1, 2]
+
+    def test_run_id_deterministic_across_independent_targets(self, stack: Stack) -> None:
+        write_legacy_product(stack.source, "chal-azul-001")
+        first = stack.service().execute(
+            migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        )
+        # 第二个完全独立的目标根（同一源/映射输入）。
+        second = _make_stack(stack.tmp_path / "second-root")
+        second_result = second.service().execute(
+            migration_request(stack.source, second.target_path, ("chal-azul-001",))
+        )
+        assert first.status == MigrationApplyStatus.COMPLETED
+        assert second_result.status == MigrationApplyStatus.COMPLETED
+        assert first.run_id == second_result.run_id
+        # 逐商品 mutation 身份亦一致（派生不依赖路径/时间）。
+        row = _rows(stack.database, "SELECT mutation_id FROM mutation_journal LIMIT 1")
+        row2 = _rows(second.database, "SELECT mutation_id FROM mutation_journal LIMIT 1")
+        assert str(row[0]["mutation_id"]) == str(row2[0]["mutation_id"])
+
+    def test_completed_run_replay_is_zero_new_write(self, stack: Stack) -> None:
+        write_legacy_product(stack.source, "chal-azul-001")
+        target = stack.target_path
+        request = migration_request(stack.source, target, ("chal-azul-001",))
+        first = stack.service().execute(request)
+        assert first.status == MigrationApplyStatus.COMPLETED
+        db_before = _db_counts(stack)
+        files_before = _tree_snapshot(Path(stack.paths.real_data_root))
+        replay = stack.service().execute(request)
+        assert replay.status == MigrationApplyStatus.ALREADY_MIGRATED
+        assert replay.run_id == first.run_id
+        assert replay.completed_products == 1
+        assert _db_counts(stack) == db_before
+        assert _tree_snapshot(Path(stack.paths.real_data_root)) == files_before
+
+
+# ---------------------------------------------------------------------------
+# 故障注入：crash 后配合既有 recovery service 收敛
+# ---------------------------------------------------------------------------
+
+
+class TestInterruptionMatrix:
+    def _request(self, stack: Stack) -> OfflineMigrationRequest:
+        write_legacy_product(stack.source, "chal-azul-001")
+        return migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+
+    def test_crash_after_blob_before_pending_is_idempotent(self, stack: Stack, monkeypatch) -> None:
+        request = self._request(stack)
+        _one_shot(monkeypatch, stack.uow, "create_product_pending")
+        with pytest.raises(CommerceOpsError):
+            stack.service().execute(request)
+        # Blob 已写但无 mutation：同 run 证据可解释；重跑幂等收敛（不重复 blob）。
+        blobs_before = sorted(os.listdir(stack.paths.media_blobs_root))
+        assert blobs_before
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert sorted(os.listdir(stack.paths.media_blobs_root)) == blobs_before
+
+    def test_crash_after_pending_requires_recovery_then_converges(self, stack: Stack, monkeypatch) -> None:
+        request = self._request(stack)
+        _one_shot(monkeypatch, stack.uow, "finalize_product_success")
+        with pytest.raises(CommerceOpsError):
+            stack.service().execute(request)
+        # pending mutation → 续跑返回稳定 pending_recovery_required（不重复 promote/分配）。
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.PENDING_RECOVERY_REQUIRED
+        assert _count(stack.database, "sku_assignments") == 0
+        # 既有启动恢复补齐（SKU/metadata/audit/completed 同一事务）。
+        summary = stack.recovery().recover_pending()
+        assert summary.completed == 1
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert _count(stack.database, "sku_assignments") == 2
+        assert _count(stack.database, "sku_product_allocations") == 1
+        assert _count(stack.database, "product_revisions") == 1
+        assert _count(stack.database, "audit_events") == 1
+
+    def test_crash_before_stage_converges_to_needs_review(self, stack: Stack, monkeypatch) -> None:
+        request = self._request(stack)
+        _one_shot(monkeypatch, stack.files, "stage")
+        with pytest.raises(CommerceOpsError):
+            stack.service().execute(request)
+        assert stack.service().execute(request).status == MigrationApplyStatus.PENDING_RECOVERY_REQUIRED
+        summary = stack.recovery().recover_pending()
+        assert summary.needs_review == 1
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.NEEDS_REVIEW
+        assert _count(stack.database, "sku_assignments") == 0  # 不伪造 SKU
+
+    def test_crash_after_stage_recovery_promotes_and_completes(self, stack: Stack, monkeypatch) -> None:
+        request = self._request(stack)
+        _one_shot(monkeypatch, stack.files, "promote")
+        with pytest.raises(CommerceOpsError):
+            stack.service().execute(request)
+        assert stack.service().execute(request).status == MigrationApplyStatus.PENDING_RECOVERY_REQUIRED
+        summary = stack.recovery().recover_pending()
+        assert summary.completed == 1
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert _count(stack.database, "product_revisions") == 1
+        assert _count(stack.database, "sku_assignments") == 2
+
+    def test_crash_after_finalize_before_item_evidence_reconciles(self, stack: Stack, monkeypatch) -> None:
+        request = self._request(stack)
+        _one_shot(monkeypatch, stack.evidence, "mark_item_completed")
+        with pytest.raises(CommerceOpsError):
+            stack.service().execute(request)
+        # journal completed 而 item evidence pending：续跑读侧重建并补齐 evidence。
+        assert _journal_statuses(stack.database) == ["completed"]
+        assert _count(stack.database, "sku_assignments") == 2
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert _evidence_items(stack.database) == [("chal-azul-001", "completed")]
+        assert _count(stack.database, "sku_assignments") == 2  # 不重复分配
+
+    def test_crash_after_item_evidence_before_run_complete(self, stack: Stack, monkeypatch) -> None:
+        request = self._request(stack)
+        _one_shot(monkeypatch, stack.evidence, "mark_run_completed")
+        with pytest.raises(CommerceOpsError):
+            stack.service().execute(request)
+        assert _evidence_items(stack.database) == [("chal-azul-001", "completed")]
+        run_id = _run_id_of(stack)
+        assert stack.evidence.get_run(run_id).status is MigrationRunStatus.PENDING
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert stack.evidence.get_run(result.run_id).status is MigrationRunStatus.COMPLETED
+
+
+def _run_id_of(stack: Stack) -> str:
+    rows = _rows(stack.database, "SELECT run_id FROM migration_run_intents LIMIT 1")
+    assert rows
+    return str(rows[0]["run_id"])
+
+
+# ---------------------------------------------------------------------------
+# needs_review 传播 / 源漂移
+# ---------------------------------------------------------------------------
+
+
+class TestNeedsReviewAndDrift:
+    def test_media_drift_before_apply_marks_item_and_run_needs_review(self, stack: Stack, monkeypatch) -> None:
+        write_two_products(stack.source)
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001", "chal-azul-002"))
+        service = stack.service()
+        real = ProductV1MigrationApplyService._read_payload_verified
+        state = {"armed": True}
+
+        def drifted_read(self, source_root, expected):  # type: ignore[no-untyped-def]
+            if state["armed"]:
+                state["armed"] = False
+                # 源媒体漂移：product 001 的 a2 字节在读取前改变。
+                (stack.source / expected.product_key / "media" / "raw" / "a2.png").write_bytes(
+                    b"tampered-a2"
+                )
+            return real(self, source_root, expected)
+
+        monkeypatch.setattr(ProductV1MigrationApplyService, "_read_payload_verified", drifted_read)
+        result = service.execute(request)
+        assert result.status == MigrationApplyStatus.NEEDS_REVIEW
+        assert result.completed_products == 1  # 001 review；002 正常完成
+        run = stack.evidence.get_run(result.run_id)
+        assert run is not None and run.status is MigrationRunStatus.NEEDS_REVIEW
+        by_key = dict(_evidence_items(stack.database))
+        assert by_key == {"chal-azul-001": "needs_review", "chal-azul-002": "completed"}
+        assert _count(stack.database, "sku_assignments") == 2  # 只有 002 分配
+
+    def test_source_tree_drift_at_final_rescan_marks_run_needs_review(self, stack: Stack, monkeypatch) -> None:
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        service = stack.service()
+        real = ProductV1MigrationApplyService._rescan_source_matches
+        state = {"armed": True}
+
+        def drift_rescan(self, report):  # type: ignore[no-untyped-def]
+            if state["armed"]:
+                state["armed"] = False
+                # 整树漂移：最终复核前源树新增商品目录。
+                write_legacy_product(stack.source, "chal-add-099")
+            return real(self, report)
+
+        monkeypatch.setattr(ProductV1MigrationApplyService, "_rescan_source_matches", drift_rescan)
+        result = service.execute(request)
+        assert result.status == MigrationApplyStatus.NEEDS_REVIEW
+        run = stack.evidence.get_run(result.run_id)
+        assert run is not None and run.status is MigrationRunStatus.NEEDS_REVIEW
+        assert run.needs_review_reason == "source_tree_drift"
+        # item completed（事实已落库）但 run 不伪造 completed（受控 review）。
+        assert _evidence_items(stack.database) == [("chal-azul-001", "completed")]
+
+
+# ---------------------------------------------------------------------------
+# target guard 冲突传播（写前拒绝）
+# ---------------------------------------------------------------------------
+
+
+class TestTargetGuardRejectionPropagation:
+    def test_foreign_target_rejected_with_zero_writes(self, stack: Stack) -> None:
+        write_legacy_product(stack.source, "chal-azul-001")
+        target = stack.target_path
+        stack.paths.initialize()
+        stack.database.migrate()
+        conn = stack.database.connect()
+        try:
+            with stack.database.transaction(conn):
+                conn.execute(
+                    "INSERT INTO mutation_journal (mutation_id, operation, status, created_at,"
+                    " updated_at) VALUES ('foreign-0001', 'product.apply', 'pending',"
+                    " '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')"
+                )
+        finally:
+            conn.close()
+        with pytest.raises(ConflictError) as exc:
+            stack.service().execute(migration_request(stack.source, target, ("chal-azul-001",)))
+        assert exc.value.details["reason"] in ("unknown_rows",)
+        assert _count(stack.database, "migration_run_intents") == 0
+        assert _count(stack.database, "mutation_journal") == 1  # 未被触碰
+
+    def test_run_identity_conflict_raises_without_writes(self, stack: Stack) -> None:
+        from commerce_ops.application.migration.product_v1 import (
+            MigrationProductEvidence,
+            MigrationRunIntent,
+        )
+
+        write_legacy_product(stack.source, "chal-azul-001")
+        stack.paths.initialize()
+        stack.database.migrate()
+        ev = SQLiteMigrationEvidenceRepository(stack.database)
+        foreign_run = MigrationRunIntent(
+            run_id="run-foreign-0",
+            source_inventory_sha256="0" * 64,
+            source_facts_sha256="1" * 64,
+            conversion_plan_sha256="2" * 64,
+            product_count=1,
+            created_at=_at(1),
+        )
+        item = MigrationProductEvidence(
+            run_id=foreign_run.run_id,
+            product_key="chal-zzz-000",
+            source_sha256="0" * 64,
+            conversion_sha256="1" * 64,
+            mutation_id="mut-zzz-00000000000000000000000000000000000000000000000000000000000",
+            revision_id="rev-zzz-00000000000000000000000000000000000000000000000000000000000",
+            created_at=_at(1),
+        )
+        ev.create_run(foreign_run, (item,))
+        target = stack.target_path
+        with pytest.raises(ConflictError) as exc:
+            stack.service().execute(migration_request(stack.source, target, ("chal-azul-001",)))
+        assert exc.value.details["reason"] in ("run_identity_conflict", "run_items_conflict")
+        assert _count(stack.database, "migration_run_intents") == 1
+        assert _count(stack.database, "mutation_journal") == 0
+
+
+class TestIdentityDerivation:
+    def test_derivation_stable_input_sensitive_and_token_safe(self) -> None:
+        a = _sha256(b"a")
+        b = _sha256(b"b")
+        base: dict[str, Any] = dict(product_key="chal-azul-001", source_sha256=a, conversion_sha256=b)
+        mutation = derive_apply_mutation_id(**base)
+        assert mutation == derive_apply_mutation_id(**base)
+        assert mutation != derive_apply_mutation_id(product_key="chal-azul-002", source_sha256=a, conversion_sha256=b)
+        assert mutation != derive_apply_mutation_id(**{**base, "source_sha256": b})
+        # 三种身份不同（固定 domain 段区分）。
+        assert mutation != derive_apply_revision_id(**base)
+        assert derive_apply_revision_id(**base) != derive_apply_idempotency_key(**base)
+        for value in (mutation, derive_apply_revision_id(**base), derive_apply_idempotency_key(**base)):
+            assert len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)

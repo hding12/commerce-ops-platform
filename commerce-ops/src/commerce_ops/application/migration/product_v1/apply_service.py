@@ -1,0 +1,1821 @@
+"""S2-04C3B 离线商品迁移编排服务（product_v1 → V2 整树迁移）。
+
+本模块把 S2-04C1（源复核/媒体内存 payload）、S2-04B（确定性转换计划）、
+媒体 Blob（content-addressed，无 delete）、S2-04C2（Product Apply 专用原子
+UoW / intent / journal / Revision plan-stage-promote）与 S2-04C3A（run/item
+迁移证据）串成**可恢复、可对账、同输入幂等**的内部离线迁移服务。它是**内部**
+Application 编排：不导入 SQLite/Files/锁/门禁实现（只消费既有 runtime_checkable
+Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标始终保持
+``MAINTENANCE_READ_ONLY``，**不调用普通 ``ProductApplyExecutor``、不扩展
+``MAINTENANCE_READ_ONLY_ALLOWLIST``、不注入伪造 allow gate、不改变运行模式**。
+
+冻结语义（全部以任务合同为准）：
+
+- **请求**：只接受 ``Source.CLI`` + ``Capability.ADMIN`` 与
+  ``Capability.PRODUCT_WRITE`` 的 ``ExecutionContext``、``MigrationRunMode.APPLY``、
+  **无 root issue、至少一个商品、全部 source 商品 READY**，且请求显式
+  ``product_keys`` 与 source 盘点 READY 商品的 ``product_key`` 集合逐项精确一致
+  （唯一、排序）；Web/Worker/viewer/editor/publisher、``dry_run``、空树或
+  blocked inventory 均在目标零写前拒绝。
+- **先全量转换再写**：先在内存对全部商品执行确定性 ``convert_product``；任一
+  ``ProductConversionReport`` BLOCKED 时返回稳定 ``blocked`` 结果并保证目标
+  Files/SQLite/Blob/evidence **零写**，不允许部分迁移。
+- **确定性身份**：``run_id``、逐商品 ``mutation_id`` / ``revision_id`` /
+  ``idempotency_key`` 由固定 domain + source inventory/facts/conversion 指纹 +
+  ``product_key`` 确定性派生（``derive_*``），符合现有 token/path 合同；同输入
+  重启后完全一致，**不使用随机数、当前时间或遍历顺序派生身份**。时间只用于
+  evidence/journal/audit/assignment 的**显式时钟字段**。
+- **指纹**：逐商品 ``conversion_sha256`` 由 canonical Product Revision snapshot
+  （``ProductCoreRevisionAdapter.make_snapshot`` 的两份文档哈希）、
+  ``MediaConversionPlan`` 与 canonical SKU request 计算；整树
+  ``conversion_plan_sha256`` 按 ``product_key`` 排序后对逐商品行计算；
+  ``source_inventory_sha256`` 只反映整树结构（root issues/商品清单），
+  ``source_facts_sha256`` 覆盖完整源侧事实（与 ``rescan_source_tree`` 的
+  canonical 字节同构，源树漂移即不同）。
+- **target guard**：应用层只消费 ``MigrationTargetGuard`` Port（只读
+  fail-closed；真实实现 ``infrastructure.migration.product_v1.target_guard`` 用
+  ``DataPaths`` + ``SQLiteDatabase``）。guard 区分「新空目标」与「同一 run
+  受控续跑」；非空未知目标、未知 blob/staging、损坏状态、身份冲突一律在写前
+  拒绝——**实际写许可必须由 target guard 证明**。
+- **执行顺序**：新 run 在任何媒体/Mutation 写入前经
+  ``MigrationEvidenceRepository.create_run`` 原子建档 run+全量 pending items；
+  逐商品按 ``product_key`` 顺序：fd 锚定前后源快照复核 → 按
+  ``MediaConversionPlan.relative_path`` 精确取媒体字节并核对 → 先 put
+  content-addressed Blob（同内容幂等、无 delete），后创建 pending mutation；
+  随后完整执行与普通 Product Apply 等价的 latest/precondition/idempotency/
+  intent-journal-plan 校验，``plan → create_product_pending → stage(exact) →
+  promote → 同事务 finalize_product_success``（Revision metadata + 全量 SKU +
+  完成 Audit + completed journal 原子，绝无半 Product）。完成后再次复核源商品
+  快照，再以 ``product_number`` + Product/manifest hash + canonical 完整
+  ``SkuAllocationResult`` hash 完成 item evidence。
+- **续跑/对账**：run evidence 崩溃后非空目标只有在证据 intent、来源三哈希、
+  逐商品 source/conversion hash、mutation/revision 身份与本次计划完全一致时才
+  续跑。已 completed Product Apply（journal completed 但 item evidence
+  pending）从 Revision metadata + 权威 snapshot + SKU Registry 重建并核对后
+  **补齐 item evidence**；pending mutation 返回稳定
+  ``pending_recovery_required`` 交给既有启动恢复（不重复 promote/分配）；
+  needs_review 传播到 item/run；completed run 重放返回 ``already_migrated``
+  且 Revision/SKU/Audit/journal/evidence/计数器/文件零新增。
+- **公开面**：DTO 均为 frozen+slots；``repr``/结果/错误不携带源/目标路径、JSON/
+  媒体正文、SKU basis、异常 repr 或秘密值。
+
+本模块只用 Python 标准库 + 既有 Application 合同（contracts/conversion/
+run_evidence/source_inventory/source_payload/product/mutation/audit/system 的
+Port 与纯 DTO）与 ``ProductCoreRevisionAdapter`` 纯内存快照 codec；不读取环境
+变量、不读路径、不做 IO（除经注入 Port）。新增导出须 Codex 审核。
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Protocol, runtime_checkable
+
+from core.v2 import ItemStatus, Product
+
+from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
+from commerce_ops.application.audit import AuditEventRepository
+from commerce_ops.application.contracts import (
+    Capability,
+    CommerceOpsError,
+    ConfigurationError,
+    ConflictError,
+    ExecutionContext,
+    IdempotencyConflictError,
+    InvalidArgumentError,
+    InvalidStateError,
+    MediaBlobRepository,
+    MutationJournalRecord,
+    MutationJournalRepository,
+    MutationStatus,
+    NotFoundError,
+    PermissionDeniedError,
+    RevisionMetadata,
+    RevisionMetadataRepository,
+    RevisionSnapshot,
+    RevisionSnapshotRepository,
+    Source,
+    StagedRevisionArtifact,
+    ValidationFailedError,
+    utc_now,
+)
+from commerce_ops.application.contracts.dto import to_iso8601
+from commerce_ops.application.mutation import (
+    MutationClock,
+    MutationIntentRepository,
+    MutationWriteLock,
+    build_completion_audit_event,
+)
+from commerce_ops.application.product.apply import (
+    PRODUCT_APPLY_OPERATION,
+    ProductApplyIntentRepository,
+    ProductApplyPreconditionChecker,
+    ProductApplyRequest,
+    ProductApplyUnitOfWork,
+    encode_sku_allocation_request,
+)
+from commerce_ops.application.product.sku import (
+    SkuAllocationRequest,
+    SkuAllocationResult,
+    SkuRegistryPort,
+)
+from commerce_ops.application.system import SystemRuntimeMode, SystemStateRepository
+
+from . import source_inventory
+from .contracts import (
+    MigrationReport,
+    MigrationRequest,
+    MigrationRunMode,
+    ProductMigrationStatus,
+    REASON_INVALID_TYPE,
+    SourceProductSnapshot,
+    canonical_json_bytes,
+    is_safe_legacy_key,
+)
+from .conversion import (
+    ConversionIssue,
+    ConversionRequest,
+    ConversionStatus,
+    LegacyDimensionMapping,
+    LegacyFieldRule,
+    LegacyProductTypeMapping,
+    LegacyStatusMapping,
+    LegacyStyleCodeMapping,
+    LegacySupplementaryRule,
+    MediaConversionPlan,
+    MediaMetadataFact,
+    ProductConversionReport,
+    convert_product,
+)
+from .run_evidence import (
+    MigrationEvidenceRepository,
+    MigrationProductEvidence,
+    MigrationRunIntent,
+    MigrationRunStatus,
+)
+from .source_payload import read_product_payload
+
+# ---------------------------------------------------------------------------
+# 固定 identity domain（与 S2-04B ``conversion._ID_DOMAIN`` 同一 v2 域前缀）
+# ---------------------------------------------------------------------------
+
+_ID_DOMAIN: str = "commerce-ops/v2/migration/product/v1/apply/"
+_ID_SEPARATOR: str = "\x1f"
+
+#: 稳定 details.reason token（新增须 Codex 审核）。
+R_MODE_NOT_APPLY = "mode_not_apply"
+R_SOURCE_REQUIRED = "source_not_cli"
+R_ADMIN_REQUIRED = "admin_capability_required"
+R_PRODUCT_WRITE_REQUIRED = "product_write_required"
+R_EMPTY_INVENTORY = "empty_inventory"
+R_ROOT_ISSUES = "inventory_root_issues"
+R_BLOCKED_INVENTORY = "blocked_inventory"
+R_PRODUCT_SET_MISMATCH = "product_set_mismatch"
+R_TARGET_NOT_MAINTENANCE_DETAIL = "target_runtime_mode_not_read_only"
+R_INTERNAL_INVARIANT = "internal_invariant"
+
+#: 受控 needs_review reason token（evidence 的受控自由文本；非完成结果侧）。
+ITEM_REASON_SOURCE_DRIFT = "source_drift"
+ITEM_REASON_APPLY_CONFLICT = "apply_conflict"
+ITEM_REASON_EVIDENCE_MISMATCH = "evidence_mismatch"
+ITEM_REASON_JOURNAL_NEEDS_REVIEW = "journal_needs_review"
+RUN_REASON_ITEM_NEEDS_REVIEW = "item_needs_review"
+RUN_REASON_SOURCE_DRIFT = "source_tree_drift"
+
+#: 每次 Product Apply 的固定 change_reason（受控常量；与内容无关）。
+_CHANGE_REASON: str = "product v1 offline migration apply"
+
+
+def _redacted_repr(value: object) -> str:
+    """静态、无实例内容的 repr：只含类名，杜绝动态输入/内容进入日志。"""
+    return f"{type(value).__name__}(<redacted>)"
+
+
+def _raise_invalid(*, field: str, reason: str) -> None:
+    raise InvalidArgumentError(
+        "invalid offline product migration request",
+        details={"field": field, "reason": reason},
+    )
+
+
+def _clean_identity(value: object, *, field: str) -> str:
+    """身份/键清洗：非空、无空白与控制字符（与 run_evidence 规则一致）。"""
+    if not isinstance(value, str):
+        _raise_invalid(field=field, reason=REASON_INVALID_TYPE)
+    if not value:
+        _raise_invalid(field=field, reason="empty")
+    for ch in value:
+        if ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F:
+            _raise_invalid(field=field, reason="whitespace_or_control")
+    return value
+
+
+def _clean_sha256(value: object, *, field: str) -> str:
+    if not isinstance(value, str):
+        _raise_invalid(field=field, reason=REASON_INVALID_TYPE)
+    lowered = value.lower()
+    if len(lowered) != 64 or any(ch not in "0123456789abcdef" for ch in lowered):
+        _raise_invalid(field=field, reason="invalid_sha256")
+    return lowered
+
+
+def _clean_reason_text(value: object, *, field: str) -> str:
+    if not isinstance(value, str):
+        _raise_invalid(field=field, reason=REASON_INVALID_TYPE)
+    stripped = value.strip()
+    if not stripped:
+        _raise_invalid(field=field, reason="missing")
+    return stripped
+
+
+def _clean_opaque(value: object, *, field: str) -> str:
+    if not isinstance(value, str) or not value:
+        _raise_invalid(field=field, reason=REASON_INVALID_TYPE)
+    for ch in value:
+        if ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F:
+            _raise_invalid(field=field, reason="whitespace_or_control")
+    if "/" in value or "\\" in value or ":" in value:
+        _raise_invalid(field=field, reason="invalid_token")
+    return value
+
+
+# ---------------------------------------------------------------------------
+# 确定性身份派生（同输入恒同输出；时间/随机数/遍历顺序不参与）
+# ---------------------------------------------------------------------------
+
+
+def _derive(*parts: str) -> str:
+    """固定 domain 前缀 + 各段以 ``\\x1f`` 分隔的 SHA-256（完整 64 hex）。"""
+    digest = hashlib.sha256()
+    digest.update(_ID_DOMAIN.encode("utf-8"))
+    for index, part in enumerate(parts):
+        if index:
+            digest.update(_ID_SEPARATOR.encode("utf-8"))
+        digest.update(part.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def derive_apply_mutation_id(
+    *, product_key: str, source_sha256: str, conversion_sha256: str
+) -> str:
+    """逐商品 Product Apply mutation_id（固定 domain + 指纹 + product_key）。"""
+    return _derive(
+        "mutation",
+        _clean_identity(product_key, field="product_key"),
+        _clean_sha256(source_sha256, field="source_sha256"),
+        _clean_sha256(conversion_sha256, field="conversion_sha256"),
+    )
+
+
+def derive_apply_revision_id(
+    *, product_key: str, source_sha256: str, conversion_sha256: str
+) -> str:
+    """逐商品首个 Revision 的 revision_id（单路径组件安全；64 hex）。"""
+    return _derive(
+        "revision",
+        _clean_identity(product_key, field="product_key"),
+        _clean_sha256(source_sha256, field="source_sha256"),
+        _clean_sha256(conversion_sha256, field="conversion_sha256"),
+    )
+
+
+def derive_apply_idempotency_key(
+    *, product_key: str, source_sha256: str, conversion_sha256: str
+) -> str:
+    """逐商品 Product Apply 的 idempotency_key（同一确定性输入派生）。"""
+    return _derive(
+        "idempotency",
+        _clean_identity(product_key, field="product_key"),
+        _clean_sha256(source_sha256, field="source_sha256"),
+        _clean_sha256(conversion_sha256, field="conversion_sha256"),
+    )
+
+
+def derive_migration_run_id(
+    *, source_inventory_sha256: str, source_facts_sha256: str, conversion_plan_sha256: str
+) -> str:
+    """整树 run_id：固定 domain + 三个整树指纹。"""
+    return _derive(
+        "run",
+        _clean_sha256(source_inventory_sha256, field="source_inventory_sha256"),
+        _clean_sha256(source_facts_sha256, field="source_facts_sha256"),
+        _clean_sha256(conversion_plan_sha256, field="conversion_plan_sha256"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# canonical 指纹
+# ---------------------------------------------------------------------------
+
+_SCHEMA_VERSION: int = 1
+
+
+def _media_plan_jsonable(plan: MediaConversionPlan) -> dict[str, object]:
+    """MediaConversionPlan → 确定性 JSON 结构（DTO 已按 asset/variant 排序）。"""
+    return {
+        "assets": [
+            {"asset_key": asset.asset_key, "relative_path": asset.relative_path, "sha256": asset.sha256}
+            for asset in plan.assets
+        ],
+        "variant_bindings": [
+            {
+                "variant_key": binding.variant_key,
+                "hero_asset_keys": list(binding.hero_asset_keys),
+                "detail_asset_keys": list(binding.detail_asset_keys),
+            }
+            for binding in plan.variant_bindings
+        ],
+    }
+
+
+def media_plan_canonical_bytes(plan: MediaConversionPlan) -> bytes:
+    """MediaConversionPlan 的稳定 canonical JSON 字节（紧凑、键排序）。"""
+    if not isinstance(plan, MediaConversionPlan):
+        _raise_invalid(field="media_plan", reason=REASON_INVALID_TYPE)
+    return canonical_json_bytes(_media_plan_jsonable(plan))
+
+
+def product_conversion_sha256(
+    *,
+    product_key: str,
+    revision: RevisionSnapshot,
+    media_plan: MediaConversionPlan,
+    sku_request: SkuAllocationRequest,
+) -> str:
+    """逐商品转换指纹：canonical Product Revision 两份文档哈希 + MediaConversionPlan
+    + canonical SKU request（都不含 mutation/revision 身份，杜绝循环）。
+
+    ``revision`` 必须是 ``ProductCoreRevisionAdapter.make_snapshot`` 对同一 Product
+    生成的 canonical RevisionSnapshot（其 ``product_sha256`` /
+    ``media_manifest_sha256`` 由文档字节确定性计算；内容与 revision_id 无关）。
+    """
+    key = _clean_identity(product_key, field="product_key")
+    if not isinstance(revision, RevisionSnapshot):
+        _raise_invalid(field="revision", reason=REASON_INVALID_TYPE)
+    if not isinstance(media_plan, MediaConversionPlan):
+        _raise_invalid(field="media_plan", reason=REASON_INVALID_TYPE)
+    if not isinstance(sku_request, SkuAllocationRequest):
+        _raise_invalid(field="sku_request", reason=REASON_INVALID_TYPE)
+    payload: dict[str, object] = {
+        "schema_version": _SCHEMA_VERSION,
+        "product_key": key,
+        "product_sha256": revision.product_sha256,
+        "media_manifest_sha256": revision.media_manifest_sha256,
+        "media_plan": _media_plan_jsonable(media_plan),
+        "sku_request": encode_sku_allocation_request(sku_request),
+    }
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def conversion_plan_sha256(rows: Any) -> str:
+    """整树转换计划指纹：按 (product_key, conversion_sha256) 升序行的 canonical JSON。
+
+    ``rows`` 为 ``Sequence[(product_key, conversion_sha256)]``（任意输入顺序都可，
+    本函数按 product_key 稳定排序；重复 product_key fail-closed）。
+    """
+    items: list[tuple[str, str]] = []
+    for row in rows:
+        if not isinstance(row, (tuple, list)) or len(row) != 2:
+            _raise_invalid(field="rows", reason=REASON_INVALID_TYPE)
+        items.append(
+            (
+                _clean_identity(row[0], field="product_key"),
+                _clean_sha256(row[1], field="conversion_sha256"),
+            )
+        )
+    if len({key for key, _digest in items}) != len(items):
+        _raise_invalid(field="rows", reason="duplicate_product_key")
+    ordered = sorted(items)
+    payload: dict[str, object] = {
+        "schema_version": _SCHEMA_VERSION,
+        "products": [
+            {"product_key": key, "conversion_sha256": digest} for key, digest in ordered
+        ],
+    }
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def _sku_basis_jsonable(basis: Any) -> dict[str, object]:
+    return {
+        "style_key": basis.style_key,
+        "color": basis.color,
+        "size": basis.size,
+        "style_code": basis.style_code,
+        "color_code": basis.color_code,
+        "size_code": basis.size_code,
+    }
+
+
+def sku_allocation_sha256(result: SkuAllocationResult) -> str:
+    """canonical 完整 SkuAllocationResult 指纹（顺序/值全部确定，不含正文）。"""
+    if not isinstance(result, SkuAllocationResult):
+        _raise_invalid(field="result", reason=REASON_INVALID_TYPE)
+    assignments = sorted(result.assignments, key=lambda item: item.variant_id)
+    payload: dict[str, object] = {
+        "schema_version": _SCHEMA_VERSION,
+        "product_id": result.product_id,
+        "product_key": result.product_key,
+        "product_type_key": result.product_type_key,
+        "category_code": result.category_code,
+        "product_number": result.product_number,
+        "product_legacy_key": result.product_legacy_key,
+        "assigned_at": to_iso8601(assignments[0].assigned_at),
+        "assignments": [
+            {
+                "internal_sku": item.internal_sku,
+                "variant_id": item.variant_id,
+                "variant_key": item.variant_key,
+                "variant_legacy_key": item.variant_legacy_key,
+                "basis": _sku_basis_jsonable(item.basis),
+            }
+            for item in assignments
+        ],
+    }
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def source_inventory_sha256(report: MigrationReport) -> str:
+    """整树源清单指纹：只含结构（root issues / 逐商品状态 + product_key），不覆盖
+    媒体哈希（媒体内容由 ``source_facts_sha256`` 覆盖）。"""
+    payload: dict[str, object] = {
+        "schema_version": report.schema_version,
+        "root_issues": [issue.to_jsonable() for issue in report.root_issues],
+        "products": [
+            {
+                "status": record.status.value,
+                "source_dir": record.source_dir,
+                "product_key": record.product_key,
+            }
+            for record in report.products
+        ],
+    }
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def source_facts_sha256(report: MigrationReport) -> str:
+    """整树源事实指纹：与 ``report_source_facts_bytes`` 同一 canonical 结构
+    （含逐商品快照哈希与全部媒体 size/hash；源树任何内容变化都改变指纹）。"""
+    return hashlib.sha256(source_inventory.report_source_facts_bytes(report)).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# 请求 / 期望目标 / 结果 DTO（frozen + slots；repr 一律脱敏）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class OfflineMigrationRequest:
+    """一次离线商品迁移请求（不可变；构造即词法/结构校验，零 IO）。
+
+    - ``context``：只接受 ``Source.CLI`` + ADMIN + PRODUCT_WRITE（服务执行期校验）。
+    - ``mode``：只接受 ``MigrationRunMode.APPLY``。
+    - ``source_products_root`` / ``target_data_root``：显式绝对路径（词法清洗）。
+    - ``product_keys``：显式、唯一、升序的 legacy key 清单；必须与 source 盘点
+      READY 商品集合逐项精确一致（防止静默迁移部分树）。
+    - 其余为显式旧数据解释表（与 ``ConversionRequest`` 同类型同重复键拒绝规则），
+      整树共享。
+    """
+
+    context: ExecutionContext
+    source_products_root: str
+    target_data_root: str
+    product_keys: tuple[str, ...]
+    mode: MigrationRunMode = MigrationRunMode.APPLY
+    product_type_mappings: tuple[LegacyProductTypeMapping, ...] = ()
+    status_mappings: tuple[LegacyStatusMapping, ...] = ()
+    dimension_mappings: tuple[LegacyDimensionMapping, ...] = ()
+    style_code_mappings: tuple[LegacyStyleCodeMapping, ...] = ()
+    field_rules: tuple[LegacyFieldRule, ...] = ()
+    supplementary_rules: tuple[LegacySupplementaryRule, ...] = ()
+    media_metadata: tuple[MediaMetadataFact, ...] = ()
+    name_localized_key: str = "title"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.context, ExecutionContext):
+            raise InvalidArgumentError(
+                "context must be an ExecutionContext",
+                details={"field": "context", "reason": REASON_INVALID_TYPE},
+            )
+        if not isinstance(self.mode, MigrationRunMode):
+            raise InvalidArgumentError(
+                "mode must be a MigrationRunMode member",
+                details={"field": "mode", "reason": REASON_INVALID_TYPE},
+            )
+        from .contracts import _clean_root_path  # 内部：复用冻结词法规则
+
+        object.__setattr__(self, "source_products_root", _clean_root_path(self.source_products_root, field="source_products_root"))
+        object.__setattr__(self, "target_data_root", _clean_root_path(self.target_data_root, field="target_data_root"))
+        object.__setattr__(self, "product_keys", self._clean_product_keys(self.product_keys))
+        for attribute, expected in (
+            ("product_type_mappings", LegacyProductTypeMapping),
+            ("status_mappings", LegacyStatusMapping),
+            ("dimension_mappings", LegacyDimensionMapping),
+            ("style_code_mappings", LegacyStyleCodeMapping),
+            ("field_rules", LegacyFieldRule),
+            ("supplementary_rules", LegacySupplementaryRule),
+            ("media_metadata", MediaMetadataFact),
+        ):
+            items = tuple(getattr(self, attribute))
+            if not all(type(item) is expected for item in items):
+                raise InvalidArgumentError(
+                    f"{attribute} must only contain {expected.__name__} values",
+                    details={"field": attribute, "reason": REASON_INVALID_TYPE},
+                )
+            object.__setattr__(self, attribute, items)
+        token = _clean_identity(self.name_localized_key, field="name_localized_key")
+        if len(token) > 64:
+            _raise_invalid(field="name_localized_key", reason="invalid_format")
+        object.__setattr__(self, "name_localized_key", token)
+        self._reject_duplicate_explicit()
+
+    @staticmethod
+    def _clean_product_keys(value: object) -> tuple[str, ...]:
+        if isinstance(value, (str, bytes)) or not isinstance(value, (tuple, list)):
+            _raise_invalid(field="product_keys", reason=REASON_INVALID_TYPE)
+        keys: list[str] = []
+        previous: str | None = None
+        for item in value:
+            cleaned = _clean_identity(item, field="product_keys")
+            if not is_safe_legacy_key(cleaned):
+                _raise_invalid(field="product_keys", reason="unsafe_legacy_key")
+            if previous is not None and cleaned <= previous:
+                _raise_invalid(field="product_keys", reason="not_sorted_unique")
+            previous = cleaned
+            keys.append(cleaned)
+        if not keys:
+            _raise_invalid(field="product_keys", reason="empty")
+        return tuple(keys)
+
+    def _reject_duplicate_explicit(self) -> None:
+        def _unique(items: tuple[Any, ...], key_of: Any, field: str) -> None:
+            seen: set[str] = set()
+            for item in items:
+                key = key_of(item)
+                if key in seen:
+                    raise InvalidArgumentError(
+                        f"{field} contains a duplicate explicit key",
+                        details={"field": field, "reason": "duplicate_key"},
+                    )
+                seen.add(key)
+
+        _unique(self.product_type_mappings, lambda item: item.legacy_product_type, "product_type_mappings")
+        _unique(self.status_mappings, lambda item: item.legacy_status, "status_mappings")
+        _unique(self.media_metadata, lambda item: item.sha256, "media_metadata")
+
+    def conversion_config(self) -> dict[str, object]:
+        """→ 显式解释表（供每个商品的 ``ConversionRequest`` 复用；防御复制）。"""
+        return {
+            "product_type_mappings": self.product_type_mappings,
+            "status_mappings": self.status_mappings,
+            "dimension_mappings": self.dimension_mappings,
+            "style_code_mappings": self.style_code_mappings,
+            "field_rules": self.field_rules,
+            "supplementary_rules": self.supplementary_rules,
+            "media_metadata": self.media_metadata,
+            "name_localized_key": self.name_localized_key,
+        }
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class BlockedProductSummary:
+    """blocked 结果的单商品受控摘要：只含身份与稳定 issue（code/phase/field）。"""
+
+    product_key: str
+    issues: tuple[ConversionIssue, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "product_key", _clean_identity(self.product_key, field="product_key"))
+        if not isinstance(self.issues, tuple):
+            object.__setattr__(self, "issues", tuple(self.issues))
+        for issue in self.issues:
+            if not isinstance(issue, ConversionIssue):
+                raise InvalidArgumentError(
+                    "issues must contain ConversionIssue values",
+                    details={"field": "issues", "reason": REASON_INVALID_TYPE},
+                )
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+class MigrationApplyStatus:
+    """离线迁移结果状态（稳定 token）。"""
+
+    BLOCKED = "blocked"
+    COMPLETED = "completed"
+    ALREADY_MIGRATED = "already_migrated"
+    PENDING_RECOVERY_REQUIRED = "pending_recovery_required"
+    NEEDS_REVIEW = "needs_review"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class MigrationApplyResult:
+    """一次离线迁移执行的结果（不可变；公开 repr 脱敏，不携带路径/正文/basis）。
+
+    状态语义：
+
+    - ``blocked``：转换 blocked（目标零写；无 ``run_id``）。
+    - ``completed``：本次执行后 run 完成。
+    - ``already_migrated``：同一 run 已完成的幂等重放（零新增写）。
+    - ``pending_recovery_required``：命中 pending mutation，等待既有启动恢复。
+    - ``needs_review``：受控 review（传播自 item/run；不伪造 completed）。
+    """
+
+    status: str
+    run_id: str | None = None
+    product_count: int = 0
+    completed_products: int = 0
+    needs_review_reason: str | None = None
+    blocked_products: tuple[BlockedProductSummary, ...] = ()
+
+    def __post_init__(self) -> None:
+        allowed = frozenset(
+            {
+                MigrationApplyStatus.BLOCKED,
+                MigrationApplyStatus.COMPLETED,
+                MigrationApplyStatus.ALREADY_MIGRATED,
+                MigrationApplyStatus.PENDING_RECOVERY_REQUIRED,
+                MigrationApplyStatus.NEEDS_REVIEW,
+            }
+        )
+        if not isinstance(self.status, str) or self.status not in allowed:
+            raise InvalidArgumentError(
+                "invalid migration apply status",
+                details={"field": "status", "reason": "invalid_status"},
+            )
+        if self.run_id is not None:
+            object.__setattr__(self, "run_id", _clean_identity(self.run_id, field="run_id"))
+        if isinstance(self.product_count, bool) or not isinstance(self.product_count, int) or self.product_count < 0:
+            raise InvalidArgumentError(
+                "product_count must be a non-negative integer",
+                details={"field": "product_count", "reason": "invalid_type"},
+            )
+        if isinstance(self.completed_products, bool) or not isinstance(self.completed_products, int) or self.completed_products < 0:
+            raise InvalidArgumentError(
+                "completed_products must be a non-negative integer",
+                details={"field": "completed_products", "reason": "invalid_type"},
+            )
+        if self.completed_products > self.product_count:
+            raise InvalidArgumentError(
+                "completed_products must not exceed product_count",
+                details={"field": "completed_products", "reason": "out_of_range"},
+            )
+        if not isinstance(self.blocked_products, tuple):
+            object.__setattr__(self, "blocked_products", tuple(self.blocked_products))
+        if self.status in (MigrationApplyStatus.COMPLETED, MigrationApplyStatus.ALREADY_MIGRATED):
+            if self.run_id is None or self.product_count < 1:
+                raise InvalidArgumentError(
+                    "completed results require a run_id and a positive product_count",
+                    details={"field": "status", "reason": "incomplete"},
+                )
+        if self.status is MigrationApplyStatus.BLOCKED:
+            if not self.blocked_products:
+                raise InvalidArgumentError(
+                    "blocked results require at least one blocked product summary",
+                    details={"field": "blocked_products", "reason": "empty"},
+                )
+        if self.needs_review_reason is not None:
+            object.__setattr__(
+                self, "needs_review_reason", _clean_reason_text(self.needs_review_reason, field="needs_review_reason")
+            )
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+# ---------------------------------------------------------------------------
+# 期望目标 DTO 与 guard Port（C3B 冻结）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ExpectedProductApply:
+    """逐商品“期望目标”最小证明（服务对本次 run 的计算产物；无正文/basis）。
+
+    承载 guard 判定续跑集合所需的全部确定性身份/指纹与目标路径知识
+    （media blob sha 集合来自 canonical media-manifest；payload_ref 来自
+    ``plan()`` 的确定性 artifact）。
+    """
+
+    product_key: str
+    product_id: str
+    product_type_key: str
+    mutation_id: str
+    revision_id: str
+    source_sha256: str
+    conversion_sha256: str
+    payload_ref: str
+    product_sha256: str
+    media_manifest_sha256: str
+    sku_category_code: str
+    media_blob_sha256: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "product_key", _clean_identity(self.product_key, field="product_key"))
+        object.__setattr__(self, "product_id", _clean_identity(self.product_id, field="product_id"))
+        object.__setattr__(self, "product_type_key", _clean_identity(self.product_type_key, field="product_type_key"))
+        object.__setattr__(self, "mutation_id", _clean_identity(self.mutation_id, field="mutation_id"))
+        object.__setattr__(self, "revision_id", _clean_identity(self.revision_id, field="revision_id"))
+        object.__setattr__(self, "source_sha256", _clean_sha256(self.source_sha256, field="source_sha256"))
+        object.__setattr__(self, "conversion_sha256", _clean_sha256(self.conversion_sha256, field="conversion_sha256"))
+        object.__setattr__(self, "payload_ref", _clean_opaque(self.payload_ref, field="payload_ref"))
+        object.__setattr__(self, "product_sha256", _clean_sha256(self.product_sha256, field="product_sha256"))
+        object.__setattr__(self, "media_manifest_sha256", _clean_sha256(self.media_manifest_sha256, field="media_manifest_sha256"))
+        object.__setattr__(self, "sku_category_code", _clean_identity(self.sku_category_code, field="sku_category_code"))
+        if not isinstance(self.media_blob_sha256, tuple):
+            object.__setattr__(self, "media_blob_sha256", tuple(self.media_blob_sha256))
+        shas: list[str] = []
+        previous: str | None = None
+        for sha in self.media_blob_sha256:
+            cleaned = _clean_sha256(sha, field="media_blob_sha256")
+            if previous is not None and cleaned <= previous:
+                raise InvalidArgumentError(
+                    "media_blob_sha256 must be unique and strictly sorted",
+                    details={"field": "media_blob_sha256", "reason": "not_sorted_unique"},
+                )
+            previous = cleaned
+            shas.append(cleaned)
+        object.__setattr__(self, "media_blob_sha256", tuple(shas))
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class TargetExpectation:
+    """guard 的期望目标：run intent + 全量 pending items + 逐商品期望。"""
+
+    run: MigrationRunIntent
+    items: tuple[MigrationProductEvidence, ...]
+    products: tuple[ExpectedProductApply, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.run, MigrationRunIntent):
+            raise InvalidArgumentError(
+                "run must be a MigrationRunIntent",
+                details={"field": "run", "reason": REASON_INVALID_TYPE},
+            )
+        if not isinstance(self.items, tuple):
+            object.__setattr__(self, "items", tuple(self.items))
+        if not isinstance(self.products, tuple):
+            object.__setattr__(self, "products", tuple(self.products))
+        for item in self.items:
+            if not isinstance(item, MigrationProductEvidence):
+                raise InvalidArgumentError(
+                    "items must contain MigrationProductEvidence values",
+                    details={"field": "items", "reason": REASON_INVALID_TYPE},
+                )
+        for product in self.products:
+            if not isinstance(product, ExpectedProductApply):
+                raise InvalidArgumentError(
+                    "products must contain ExpectedProductApply values",
+                    details={"field": "products", "reason": REASON_INVALID_TYPE},
+                )
+        if len(self.items) != self.run.product_count:
+            raise InvalidArgumentError(
+                "items must cover exactly the run product_count",
+                details={"field": "items", "reason": "count_mismatch"},
+            )
+        if len(self.products) != len(self.items):
+            raise InvalidArgumentError(
+                "products must cover exactly the run items",
+                details={"field": "products", "reason": "count_mismatch"},
+            )
+        if {item.product_key for item in self.items} != {product.product_key for product in self.products}:
+            raise InvalidArgumentError(
+                "products and items must reference the same product keys",
+                details={"field": "products", "reason": "key_mismatch"},
+            )
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+class TargetVerdict:
+    """target guard 判定（稳定 token）。"""
+
+    NEW_EMPTY = "new_empty"
+    MATCHING_RUN = "matching_run"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class TargetInspection:
+    """guard 只读判定的结果：新空目标或同一 run 受控续跑（携带存储 run/items）。"""
+
+    verdict: str
+    run: MigrationRunIntent
+    items: tuple[MigrationProductEvidence, ...]
+
+    def __post_init__(self) -> None:
+        if self.verdict not in (TargetVerdict.NEW_EMPTY, TargetVerdict.MATCHING_RUN):
+            raise InvalidArgumentError(
+                "invalid target verdict",
+                details={"field": "verdict", "reason": "invalid_verdict"},
+            )
+        if not isinstance(self.run, MigrationRunIntent):
+            raise InvalidArgumentError(
+                "run must be a MigrationRunIntent",
+                details={"field": "run", "reason": REASON_INVALID_TYPE},
+            )
+        if not isinstance(self.items, tuple):
+            object.__setattr__(self, "items", tuple(self.items))
+        for item in self.items:
+            if not isinstance(item, MigrationProductEvidence):
+                raise InvalidArgumentError(
+                    "items must contain MigrationProductEvidence values",
+                    details={"field": "items", "reason": REASON_INVALID_TYPE},
+                )
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+@runtime_checkable
+class MigrationTargetGuard(Protocol):
+    """只读 target guard Port（C3B）。
+
+    对 ``TargetExpectation`` 做 fail-closed 只读检查并判定：
+
+    - ``NEW_EMPTY``：目标缺失/空目录，或除 schema 与默认（maintenance_read_only）
+      system state 外无任何 migration evidence、mutation/intent/
+      product_apply_intent、Revision metadata、SKU、audit、权威/暂存 Revision
+      或 media Blob。
+    - ``MATCHING_RUN``：目标只含一个与期望完全一致的 run（run_id、三个整树
+      指纹、product_count、逐商品 product_key/source/conversion 哈希与
+      mutation/revision 身份——**时间无关**），数据库行/文件/目录/symlink/blob/
+      staging 全部属于该 run 的期望集合。
+
+    任何其它形态（非空未知目标、未知 DB 行/表、未知 blob/staging、symlink、
+    损坏状态、身份冲突、多 run）都抛稳定错误（fail-closed），不猜测、不修复、
+    不写目标。真实实现见 ``infrastructure.migration.product_v1.target_guard``。
+    """
+
+    def inspect(self, expectation: TargetExpectation) -> TargetInspection:
+        """只读判定；失败抛稳定 CommerceOpsError（零写）。"""
+        ...
+
+
+@runtime_checkable
+class MigrationTargetBootstrapper(Protocol):
+    """新空目标引导 Port：创建受管布局并迁移 schema 到当前版本（幂等）。
+
+    只应在 guard 判定 ``NEW_EMPTY`` 后调用；对空/不存在目标只写空目录与
+    schema（不含任何业务数据/evidence/media）。真实实现见
+    ``infrastructure.migration.product_v1.target_guard``。
+    """
+
+    def ensure_initialized(self) -> None:
+        """幂等初始化目标（布局目录 + schema_migrations 1..current）。"""
+        ...
+
+
+# ---------------------------------------------------------------------------
+# 内部计划/受控信号
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _ConversionOutcome:
+    """单商品转换产出（含 READY 快照来源）；blocked 由调用方经 report.status 判定。"""
+
+    product_key: str
+    source_snapshot: SourceProductSnapshot
+    report: ProductConversionReport
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedApply:
+    """单商品 READY 计划（服务内部；含身份/指纹/计划快照；不序列化正文）。"""
+
+    product_key: str
+    source_sha256: str
+    conversion_sha256: str
+    outcome: ProductConversionReport
+    source_snapshot: SourceProductSnapshot
+    product: Product
+    revision_snapshot: RevisionSnapshot
+    artifact: StagedRevisionArtifact
+    sku_request: SkuAllocationRequest
+    mutation_id: str
+    revision_id: str
+    idempotency_key: str
+
+
+class _ProductReview(Exception):
+    """内部受控 needs_review 信号（只携带受控 reason token；不携带内容）。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _PendingRecoveryRequired(Exception):
+    """内部哨兵：命中 pending mutation，整体返回 pending_recovery_required。"""
+
+
+def _active_variant_ids(product: Product) -> tuple[tuple[str, str], ...]:
+    """按 Product 遍历顺序返回全量活动 Variant 的 (variant_id, variant_key)。"""
+    items: list[tuple[str, str]] = []
+    for style in product.styles:
+        if style.status is not ItemStatus.ACTIVE:
+            continue
+        for variant in style.variants:
+            if variant.status is not ItemStatus.ACTIVE:
+                continue
+            items.append((variant.variant_id, variant.variant_key))
+    return tuple(items)
+
+
+# ---------------------------------------------------------------------------
+# 离线迁移编排服务
+# ---------------------------------------------------------------------------
+
+
+class ProductV1MigrationApplyService:
+    """S2-04C3B 离线商品迁移编排（专用；不导出 Web/Worker/普通 Product Apply）。
+
+    构造只接受既有 runtime_checkable Port/依赖；本服务**不自行决定运行模式**：
+    授权（CLI/ADMIN/PRODUCT_WRITE）与目标约束（guard + 锁内
+    ``MAINTENANCE_READ_ONLY`` 复核）由本服务的执行纪律负责，运行模式始终不
+    改变。锁内执行期间任何写都持有调用方注入的全局跨进程写锁；本服务**不调用
+    普通 ``ProductApplyExecutor``**（只复用其 UoW/intent/Repository 合同与等价
+    校验序列）。
+    """
+
+    __slots__ = (
+        "_evidence_repository",
+        "_journal_repository",
+        "_intent_repository",
+        "_product_apply_intent_repository",
+        "_revision_metadata_repository",
+        "_audit_event_repository",
+        "_snapshot_repository",
+        "_media_blob_repository",
+        "_sku_registry",
+        "_unit_of_work",
+        "_target_guard",
+        "_bootstrapper",
+        "_write_lock",
+        "_system_state_repository",
+        "_precondition_checker",
+        "_clock",
+        "_revision_adapter",
+    )
+
+    def __init__(
+        self,
+        *,
+        evidence_repository: MigrationEvidenceRepository,
+        journal_repository: MutationJournalRepository,
+        intent_repository: MutationIntentRepository,
+        product_apply_intent_repository: ProductApplyIntentRepository,
+        revision_metadata_repository: RevisionMetadataRepository,
+        audit_event_repository: AuditEventRepository,
+        snapshot_repository: RevisionSnapshotRepository,
+        media_blob_repository: MediaBlobRepository,
+        sku_registry: SkuRegistryPort,
+        unit_of_work: ProductApplyUnitOfWork,
+        target_guard: MigrationTargetGuard,
+        bootstrapper: MigrationTargetBootstrapper,
+        write_lock: MutationWriteLock,
+        system_state_repository: SystemStateRepository,
+        precondition_checker: ProductApplyPreconditionChecker | None = None,
+        clock: MutationClock | None = None,
+    ) -> None:
+        self._require(evidence_repository, MigrationEvidenceRepository, "evidence_repository")
+        self._require(journal_repository, MutationJournalRepository, "journal_repository")
+        self._require(intent_repository, MutationIntentRepository, "intent_repository")
+        self._require(product_apply_intent_repository, ProductApplyIntentRepository, "product_apply_intent_repository")
+        self._require(revision_metadata_repository, RevisionMetadataRepository, "revision_metadata_repository")
+        self._require(audit_event_repository, AuditEventRepository, "audit_event_repository")
+        self._require(snapshot_repository, RevisionSnapshotRepository, "snapshot_repository")
+        self._require(media_blob_repository, MediaBlobRepository, "media_blob_repository")
+        self._require(sku_registry, SkuRegistryPort, "sku_registry")
+        self._require(unit_of_work, ProductApplyUnitOfWork, "unit_of_work")
+        self._require(target_guard, MigrationTargetGuard, "target_guard")
+        self._require(bootstrapper, MigrationTargetBootstrapper, "bootstrapper")
+        self._require(write_lock, MutationWriteLock, "write_lock")
+        self._require(system_state_repository, SystemStateRepository, "system_state_repository")
+        if precondition_checker is not None:
+            self._require(precondition_checker, ProductApplyPreconditionChecker, "precondition_checker")
+        self._evidence_repository = evidence_repository
+        self._journal_repository = journal_repository
+        self._intent_repository = intent_repository
+        self._product_apply_intent_repository = product_apply_intent_repository
+        self._revision_metadata_repository = revision_metadata_repository
+        self._audit_event_repository = audit_event_repository
+        self._snapshot_repository = snapshot_repository
+        self._media_blob_repository = media_blob_repository
+        self._sku_registry = sku_registry
+        self._unit_of_work = unit_of_work
+        self._target_guard = target_guard
+        self._bootstrapper = bootstrapper
+        self._write_lock = write_lock
+        self._system_state_repository = system_state_repository
+        self._precondition_checker = precondition_checker
+        self._clock = clock
+        self._revision_adapter = ProductCoreRevisionAdapter(snapshot_repository)
+
+    @staticmethod
+    def _require(value: object, protocol: type[Any], field: str) -> None:
+        if not isinstance(value, protocol):
+            raise InvalidArgumentError(
+                f"service requires a {field} dependency",
+                details={"field": field, "reason": REASON_INVALID_TYPE},
+            )
+
+    # ------------------------------------------------------------ 时钟
+
+    def _clock_now(self) -> datetime:
+        if self._clock is None:
+            return utc_now()
+        try:
+            value = self._clock.now()
+        except Exception as exc:
+            raise InvalidStateError(
+                "the migration clock failed",
+                details={"reason": "clock_failure"},
+            ) from exc
+        if not isinstance(value, datetime):
+            raise InvalidStateError(
+                "the migration clock must return a datetime",
+                details={"reason": "clock_invalid_type"},
+            )
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise InvalidStateError(
+                "the migration clock must return a timezone-aware datetime",
+                details={"reason": "clock_naive"},
+            )
+        return value
+
+    # ------------------------------------------------------------ execute
+
+    def execute(self, request: OfflineMigrationRequest) -> MigrationApplyResult:
+        """执行一次离线迁移请求（详见模块 docstring）。
+
+        校验请求/清单/全量转换（blocked → 稳定结果，目标零写）→ 写前只读 guard
+        →（新空时引导布局/schema）→ 全局写锁内复核目标 + ``MAINTENANCE_READ_ONLY``
+        → run evidence（先于媒体/Mutation）→ 逐商品媒体/Apply/证据 → 整树复核 →
+        run 终态。
+        """
+        if not isinstance(request, OfflineMigrationRequest):
+            raise InvalidArgumentError(
+                "request must be an OfflineMigrationRequest",
+                details={"field": "request", "reason": REASON_INVALID_TYPE},
+            )
+        self._require_authorization(request)
+        report = self._run_inventory_request(request)
+        outcomes = self._convert_all(request, report)
+        blocked = tuple(
+            BlockedProductSummary(product_key=outcome.product_key, issues=tuple(outcome.report.issues))
+            for outcome in outcomes
+            if outcome.report.status is not ConversionStatus.READY
+        )
+        if blocked:
+            return MigrationApplyResult(
+                status=MigrationApplyStatus.BLOCKED,
+                product_count=len(outcomes),
+                blocked_products=blocked,
+            )
+        planned = tuple(
+            self._plan_ready(request, outcome, report)
+            for outcome in outcomes
+            if outcome.report.status is ConversionStatus.READY
+        )
+        run, fresh_items, expectation = self._build_expectation(report, planned)
+        # 写前只读 guard：区分新空目标 / 同一 run 续跑（写许可证明；冲突即拒）。
+        preflight = self._target_guard.inspect(expectation)
+        if preflight.verdict is TargetVerdict.NEW_EMPTY:
+            self._bootstrapper.ensure_initialized()
+        with self._write_lock as acquired:
+            self._lock_wait_seconds(acquired)
+            inspection = self._target_guard.inspect(expectation)
+            return self._execute_locked(
+                request, report, planned, run, fresh_items, inspection
+            )
+
+    def _execute_locked(
+        self,
+        request: OfflineMigrationRequest,
+        report: MigrationReport,
+        planned: tuple[_PlannedApply, ...],
+        run: MigrationRunIntent,
+        fresh_items: tuple[MigrationProductEvidence, ...],
+        inspection: TargetInspection,
+    ) -> MigrationApplyResult:
+        self._require_maintenance_read_only()
+        if inspection.verdict is TargetVerdict.NEW_EMPTY:
+            stored_run, stored_items = self._evidence_repository.create_run(run, fresh_items)
+        else:
+            stored_run, stored_items = inspection.run, inspection.items
+            if stored_run.status is MigrationRunStatus.COMPLETED:
+                return MigrationApplyResult(
+                    status=MigrationApplyStatus.ALREADY_MIGRATED,
+                    run_id=stored_run.run_id,
+                    product_count=stored_run.product_count,
+                    completed_products=stored_run.product_count,
+                )
+            if stored_run.status is MigrationRunStatus.NEEDS_REVIEW:
+                return MigrationApplyResult(
+                    status=MigrationApplyStatus.NEEDS_REVIEW,
+                    run_id=stored_run.run_id,
+                    product_count=stored_run.product_count,
+                    completed_products=self._completed_count(stored_items),
+                    needs_review_reason=stored_run.needs_review_reason,
+                )
+        try:
+            self._process_items(request, report, planned, stored_run, stored_items)
+        except _PendingRecoveryRequired:
+            return MigrationApplyResult(
+                status=MigrationApplyStatus.PENDING_RECOVERY_REQUIRED,
+                run_id=stored_run.run_id,
+                product_count=stored_run.product_count,
+                completed_products=self._completed_count(
+                    self._evidence_repository.list_items(stored_run.run_id)
+                ),
+            )
+        stored_items = self._evidence_repository.list_items(stored_run.run_id)
+        completed = self._completed_count(stored_items)
+        if completed == stored_run.product_count:
+            if not self._rescan_source_matches(report):
+                review = self._evidence_repository.mark_run_needs_review(
+                    stored_run.run_id, reason=RUN_REASON_SOURCE_DRIFT, at=self._clock_now()
+                )
+                return MigrationApplyResult(
+                    status=MigrationApplyStatus.NEEDS_REVIEW,
+                    run_id=review.run_id,
+                    product_count=review.product_count,
+                    completed_products=completed,
+                    needs_review_reason=review.needs_review_reason,
+                )
+            completed_run = self._evidence_repository.mark_run_completed(
+                stored_run.run_id, completed_at=self._clock_now()
+            )
+            return MigrationApplyResult(
+                status=MigrationApplyStatus.COMPLETED,
+                run_id=completed_run.run_id,
+                product_count=completed_run.product_count,
+                completed_products=completed,
+            )
+        # 存在 needs_review 的 item：run 只能受控 needs_review，不得伪造 completed。
+        review = self._evidence_repository.mark_run_needs_review(
+            stored_run.run_id, reason=RUN_REASON_ITEM_NEEDS_REVIEW, at=self._clock_now()
+        )
+        return MigrationApplyResult(
+            status=MigrationApplyStatus.NEEDS_REVIEW,
+            run_id=review.run_id,
+            product_count=review.product_count,
+            completed_products=completed,
+            needs_review_reason=review.needs_review_reason,
+        )
+
+    # ------------------------------------------------------------ 请求/清单/转换
+
+    def _require_authorization(self, request: OfflineMigrationRequest) -> None:
+        context = request.context
+        if request.mode is not MigrationRunMode.APPLY:
+            _raise_invalid(field="mode", reason=R_MODE_NOT_APPLY)
+        if context.source is not Source.CLI:
+            raise PermissionDeniedError(
+                "offline product migration requires the cli source",
+                details={"reason": R_SOURCE_REQUIRED},
+            )
+        if not context.has_capability(Capability.ADMIN):
+            raise PermissionDeniedError(
+                "offline product migration requires the admin capability",
+                details={"reason": R_ADMIN_REQUIRED},
+            )
+        if not context.has_capability(Capability.PRODUCT_WRITE):
+            raise PermissionDeniedError(
+                "offline product migration requires the product.write capability",
+                details={"reason": R_PRODUCT_WRITE_REQUIRED},
+            )
+
+    @staticmethod
+    def _run_inventory_request(request: OfflineMigrationRequest) -> MigrationReport:
+        """只读盘点（APPLY 允许只读盘点非空目标）；不 READY/有 root issue 即拒。"""
+        report = source_inventory.run_inventory(
+            MigrationRequest(
+                source_products_root=request.source_products_root,
+                target_data_root=request.target_data_root,
+                mode=request.mode,
+            )
+        )
+        if report.root_issues:
+            raise InvalidStateError(
+                "the source tree carries root issues; offline migration is not possible",
+                details={"reason": R_ROOT_ISSUES},
+            )
+        ready_count = sum(
+            1
+            for record in report.products
+            if record.status is ProductMigrationStatus.READY and record.snapshot is not None
+        )
+        if ready_count < 1:
+            raise InvalidArgumentError(
+                "offline migration requires at least one ready source product",
+                details={"reason": R_EMPTY_INVENTORY},
+            )
+        if ready_count != len(report.products):
+            raise InvalidStateError(
+                "offline migration requires every source product to be ready",
+                details={"reason": R_BLOCKED_INVENTORY},
+            )
+        return report
+
+    def _convert_all(
+        self, request: OfflineMigrationRequest, report: MigrationReport
+    ) -> tuple[_ConversionOutcome, ...]:
+        """在内存全量转换全部 READY 商品（零目标写）；产物按 product_key 升序。"""
+        ready_by_key: dict[str, SourceProductSnapshot] = {}
+        for record in report.products:
+            if record.status is ProductMigrationStatus.READY and record.snapshot is not None:
+                ready_by_key[record.product_key or record.source_dir] = record.snapshot
+        actual_keys = tuple(sorted(ready_by_key))
+        if tuple(request.product_keys) != actual_keys:
+            raise InvalidArgumentError(
+                "the requested product_keys must exactly match the ready source products",
+                details={"field": "product_keys", "reason": R_PRODUCT_SET_MISMATCH},
+            )
+        outcomes: list[_ConversionOutcome] = []
+        for key in actual_keys:
+            snapshot = ready_by_key[key]
+            conversion_request = ConversionRequest(
+                snapshot=snapshot,
+                **request.conversion_config(),
+            )
+            outcomes.append(
+                _ConversionOutcome(
+                    product_key=key,
+                    source_snapshot=snapshot,
+                    report=convert_product(conversion_request),
+                )
+            )
+        return tuple(outcomes)
+
+    def _plan_ready(
+        self,
+        request: OfflineMigrationRequest,
+        outcome: _ConversionOutcome,
+        report: MigrationReport,
+    ) -> _PlannedApply:
+        """把 READY outcome 展开为计划（身份/指纹/Revision snapshot/artifact）。"""
+        del request, report
+        key = outcome.product_key
+        result = outcome.report
+        if result.status is not ConversionStatus.READY:
+            raise InvalidStateError(
+                "plan_ready requires a ready conversion report",
+                details={"reason": R_INTERNAL_INVARIANT},
+            )
+        assert result.product is not None and result.media_plan is not None
+        assert result.sku_request is not None
+        source_snapshot = outcome.source_snapshot
+        conversion_sha = product_conversion_sha256(
+            product_key=key,
+            revision=self._revision_adapter.make_snapshot(result.product, "placeholder"),
+            media_plan=result.media_plan,
+            sku_request=result.sku_request,
+        )
+        mutation_id = derive_apply_mutation_id(
+            product_key=key, source_sha256=source_snapshot.source_sha256, conversion_sha256=conversion_sha
+        )
+        revision_id = derive_apply_revision_id(
+            product_key=key, source_sha256=source_snapshot.source_sha256, conversion_sha256=conversion_sha
+        )
+        idempotency_key = derive_apply_idempotency_key(
+            product_key=key, source_sha256=source_snapshot.source_sha256, conversion_sha256=conversion_sha
+        )
+        revision = self._revision_adapter.make_snapshot(result.product, revision_id)
+        artifact = self._snapshot_repository.plan(revision)
+        return _PlannedApply(
+            product_key=key,
+            source_sha256=source_snapshot.source_sha256,
+            conversion_sha256=conversion_sha,
+            outcome=result,
+            source_snapshot=source_snapshot,
+            product=result.product,
+            revision_snapshot=revision,
+            artifact=artifact,
+            sku_request=result.sku_request,
+            mutation_id=mutation_id,
+            revision_id=revision_id,
+            idempotency_key=idempotency_key,
+        )
+
+    def _build_expectation(
+        self,
+        report: MigrationReport,
+        planned: tuple[_PlannedApply, ...],
+    ) -> tuple[MigrationRunIntent, tuple[MigrationProductEvidence, ...], TargetExpectation]:
+        """run/items/期望：身份全由指纹派生（时间仅作显式证据时钟字段）。"""
+        created_at = self._clock_now()
+        inv_sha = source_inventory_sha256(report)
+        facts_sha = source_facts_sha256(report)
+        plan_sha = conversion_plan_sha256(
+            [(plan.product_key, plan.conversion_sha256) for plan in planned]
+        )
+        run_id = derive_migration_run_id(
+            source_inventory_sha256=inv_sha,
+            source_facts_sha256=facts_sha,
+            conversion_plan_sha256=plan_sha,
+        )
+        run = MigrationRunIntent(
+            run_id=run_id,
+            source_inventory_sha256=inv_sha,
+            source_facts_sha256=facts_sha,
+            conversion_plan_sha256=plan_sha,
+            product_count=len(planned),
+            created_at=created_at,
+        )
+        items: list[MigrationProductEvidence] = []
+        products: list[ExpectedProductApply] = []
+        for plan in planned:
+            items.append(
+                MigrationProductEvidence(
+                    run_id=run_id,
+                    product_key=plan.product_key,
+                    source_sha256=plan.source_sha256,
+                    conversion_sha256=plan.conversion_sha256,
+                    mutation_id=plan.mutation_id,
+                    revision_id=plan.revision_id,
+                    created_at=created_at,
+                )
+            )
+            assert plan.outcome.media_plan is not None
+            manifest_shas = tuple(
+                sorted({asset.sha256 for asset in plan.outcome.media_plan.assets})
+            )
+            products.append(
+                ExpectedProductApply(
+                    product_key=plan.product_key,
+                    product_id=plan.product.product_id,
+                    product_type_key=plan.product.product_type_key,
+                    mutation_id=plan.mutation_id,
+                    revision_id=plan.revision_id,
+                    source_sha256=plan.source_sha256,
+                    conversion_sha256=plan.conversion_sha256,
+                    payload_ref=plan.artifact.payload_ref,
+                    product_sha256=plan.revision_snapshot.product_sha256,
+                    media_manifest_sha256=plan.revision_snapshot.media_manifest_sha256,
+                    sku_category_code=plan.sku_request.category_code,
+                    media_blob_sha256=manifest_shas,
+                )
+            )
+        expectation = TargetExpectation(run=run, items=tuple(items), products=tuple(products))
+        return run, tuple(items), expectation
+
+    # ------------------------------------------------------------ 锁内主流程
+
+    def _require_maintenance_read_only(self) -> None:
+        """锁内复核目标运行模式：必须仍为 MAINTENANCE_READ_ONLY（不改变模式、
+        不扩展 allowlist、不调用普通 Product Apply 门禁）。"""
+        try:
+            state = self._system_state_repository.get()
+        except Exception as exc:
+            raise InvalidStateError(
+                "the target system state could not be read",
+                details={"reason": "system_state_unreadable"},
+            ) from exc
+        if state.mode is not SystemRuntimeMode.MAINTENANCE_READ_ONLY:
+            raise PermissionDeniedError(
+                "offline migration requires the target to remain in maintenance"
+                " read-only mode",
+                details={"reason": R_TARGET_NOT_MAINTENANCE_DETAIL},
+            )
+
+    def _process_items(
+        self,
+        request: OfflineMigrationRequest,
+        report: MigrationReport,
+        planned: tuple[_PlannedApply, ...],
+        run: MigrationRunIntent,
+        items: tuple[MigrationProductEvidence, ...],
+    ) -> None:
+        plans_by_key = {plan.product_key: plan for plan in planned}
+        for item in items:
+            plan = plans_by_key[item.product_key]
+            if item.status is MigrationRunStatus.COMPLETED:
+                self._verify_completed_item(item, plan)
+                continue
+            if item.status is MigrationRunStatus.NEEDS_REVIEW:
+                continue
+            journal = self._journal_repository.get(item.mutation_id)
+            if journal is None:
+                self._apply_live_product(request, report, plan, item)
+            elif journal.status is MutationStatus.COMPLETED:
+                self._reconcile_completed_journal(plan, item)
+            elif journal.status is MutationStatus.NEEDS_REVIEW:
+                self._evidence_repository.mark_item_needs_review(
+                    run.run_id, plan.product_key, reason=ITEM_REASON_JOURNAL_NEEDS_REVIEW, at=self._clock_now()
+                )
+            else:
+                raise _PendingRecoveryRequired()
+
+    def _apply_live_product(
+        self,
+        request: OfflineMigrationRequest,
+        report: MigrationReport,
+        plan: _PlannedApply,
+        item: MigrationProductEvidence,
+    ) -> None:
+        """新商品 Apply：复核 → 媒体 Blob（先于 pending）→ 原子链 → 复核 →
+        item evidence。受控失败标 item needs_review；存储级异常上抛（崩溃语义，
+        留给后续续跑/恢复收敛）。"""
+        try:
+            self._read_payload_and_put_blobs(report, plan)
+        except _ProductReview as review:
+            self._mark_item_review(item, plan, review.reason)
+            return
+        try:
+            self._apply_product_chain(request, plan)
+            self._recheck_source_product(report, plan)
+        except _ProductReview as review:
+            self._mark_item_review(item, plan, review.reason)
+            return
+        except _ReviewableApplyFailure as failure:
+            self._mark_item_review(item, plan, failure.reason)
+            return
+        allocation = self._require_allocation(plan)
+        evidence = self._evidence_repository.mark_item_completed(
+            item.run_id,
+            plan.product_key,
+            product_number=allocation.product_number,
+            product_sha256=plan.revision_snapshot.product_sha256,
+            media_manifest_sha256=plan.revision_snapshot.media_manifest_sha256,
+            sku_allocation_sha256=sku_allocation_sha256(allocation),
+            completed_at=self._clock_now(),
+        )
+        if evidence.status is not MigrationRunStatus.COMPLETED:
+            raise InvalidStateError(
+                "mark_item_completed must produce completed product evidence",
+                details={"reason": R_INTERNAL_INVARIANT},
+            )
+
+    def _read_payload_and_put_blobs(self, report: MigrationReport, plan: _PlannedApply) -> None:
+        """fd 锚定读取源 payload 并把全部媒体 Blob 先于 pending mutation 写入。"""
+        expected = plan.source_snapshot
+        if expected is None:
+            raise _ProductReview(ITEM_REASON_SOURCE_DRIFT)
+        payload = self._read_payload_verified(report.source_products_root, expected)
+        by_sha: dict[str, bytes] = {}
+        for entry in payload.media:
+            if entry.sha256 not in by_sha:
+                by_sha[entry.sha256] = entry.content
+        assert plan.outcome.media_plan is not None
+        for asset in plan.outcome.media_plan.assets:
+            content = by_sha.get(asset.sha256)
+            if content is None:
+                raise _ProductReview(ITEM_REASON_SOURCE_DRIFT)
+            stored = self._media_blob_repository.put(content)
+            if stored != asset.sha256:
+                # 存储违反 content-addressed 保证（不应发生）：fail-closed 上抛。
+                raise ConfigurationError(
+                    "media blob repository violated the content-addressed guarantee",
+                    details={"reason": "blob_hash_mismatch"},
+                )
+
+    def _read_payload_verified(self, source_root: str, expected: SourceProductSnapshot):
+        """读取 payload；源复核漂移 → 受控 source_drift review。"""
+        try:
+            return read_product_payload(source_root, expected)
+        except InvalidStateError:
+            raise _ProductReview(ITEM_REASON_SOURCE_DRIFT) from None
+
+    def _recheck_source_product(self, report: MigrationReport, plan: _PlannedApply) -> None:
+        """Product Apply 成功后再次复核源商品快照（读取前/后复核 + 内容一致性）。"""
+        expected = plan.source_snapshot
+        if expected is not None:
+            self._read_payload_verified(report.source_products_root, expected)
+
+    def _product_context(self, request: OfflineMigrationRequest, plan: _PlannedApply) -> ExecutionContext:
+        """逐商品 ExecutionContext（继承 actor/source/capabilities/request_id；
+        idempotency_key 确定性派生；product.apply 只发生在本服务锁内）。"""
+        base = request.context
+        return ExecutionContext(
+            actor=base.actor,
+            source=base.source,
+            capabilities=base.capabilities,
+            request_id=base.request_id,
+            idempotency_key=plan.idempotency_key,
+            triggered_by=base.triggered_by,
+        )
+
+    def _apply_product_chain(self, request: OfflineMigrationRequest, plan: _PlannedApply) -> None:
+        """与普通 Product Apply 等价的确定性提交链（latest/precondition/idempotency/
+        intent-journal-plan 校验；plan → create_product_pending → stage exact →
+        promote → 同事务 finalize_product_success）。"""
+        expected = plan.source_snapshot
+        if expected is None:
+            raise _ProductReview(ITEM_REASON_SOURCE_DRIFT)
+        apply_request = ProductApplyRequest(
+            mutation_id=plan.mutation_id,
+            context=self._product_context(request, plan),
+            product=plan.product,
+            snapshot=plan.revision_snapshot,
+            sku_request=plan.sku_request,
+            change_reason=_CHANGE_REASON,
+        )
+        intent = apply_request.to_intent()
+        existing = self._journal_repository.get(plan.mutation_id)
+        if existing is not None:
+            # 锁内 guard 已确认无此 mutation；此处出现说明证据与 DB 冲突（损坏/篡改）。
+            raise ConflictError(
+                "this mutation already has a journal record",
+                details={"reason": "duplicate_mutation_id"},
+            )
+        if intent.context.idempotency_key is not None:
+            other = self._journal_repository.get_by_idempotency_key(intent.context.idempotency_key)
+            if other is not None:
+                raise _ReviewableApplyFailure(ITEM_REASON_APPLY_CONFLICT)
+        latest = self._revision_metadata_repository.latest(plan.product_key)
+        if latest is not None:
+            raise _ReviewableApplyFailure(ITEM_REASON_APPLY_CONFLICT)
+        if self._precondition_checker is not None:
+            self._precondition_checker.check(apply_request, latest)
+        try:
+            self._commit_product_apply(plan, intent)
+        except (_ReviewableApplyFailure, _ProductReview):
+            raise
+        except (ConflictError, IdempotencyConflictError, NotFoundError, InvalidArgumentError, ValidationFailedError, InvalidStateError):
+            # 确定性目标冲突（如外部先行分配/既有修订）→ 受控 needs_review；
+            # 存储/配置级错误（ConfigurationError/CommerceOpsError）不在此列。
+            raise _ReviewableApplyFailure(ITEM_REASON_APPLY_CONFLICT) from None
+
+    def _commit_product_apply(self, plan: _PlannedApply, intent: Any) -> None:
+        """create_pending → stage exact → promote → 同事务 finalize（专用原子链）。"""
+        created_at = self._clock_now()
+        journal = MutationJournalRecord(
+            mutation_id=plan.mutation_id,
+            operation=PRODUCT_APPLY_OPERATION,
+            status=MutationStatus.PENDING,
+            idempotency_key=intent.context.idempotency_key,
+            payload_ref=plan.artifact.payload_ref,
+            created_at=created_at,
+        )
+        pending = self._unit_of_work.create_product_pending(intent, journal, plan.artifact, plan.sku_request)
+        if pending != journal:
+            raise InvalidStateError(
+                "create_product_pending must return the persisted pending journal unchanged",
+                details={"reason": "invalid_pending_result"},
+            )
+        staged = self._snapshot_repository.stage(plan.revision_snapshot)
+        if staged != plan.artifact:
+            raise InvalidStateError(
+                "the staged artifact must equal the planned artifact",
+                details={"reason": "plan_stage_mismatch"},
+            )
+        self._snapshot_repository.promote(staged)
+        metadata = self._build_metadata(intent, pending)
+        audit_event = build_completion_audit_event(intent, pending)
+        completed_at = self._clock_now()
+        if completed_at < pending.created_at:
+            raise InvalidStateError(
+                "completed_at must not be earlier than created_at",
+                details={"reason": "invalid_timeline"},
+            )
+        completed, allocation = self._unit_of_work.finalize_product_success(
+            metadata, audit_event, completed_at
+        )
+        if completed.status is not MutationStatus.COMPLETED or completed.mutation_id != plan.mutation_id:
+            raise InvalidStateError(
+                "finalize_product_success must return a completed journal for this mutation",
+                details={"reason": "invalid_completed_result"},
+            )
+        if not isinstance(allocation, SkuAllocationResult) or allocation.product_key != plan.product_key:
+            raise InvalidStateError(
+                "finalize_product_success must return the sku allocation of this product",
+                details={"reason": "invalid_completed_result"},
+            )
+        self._require_allocation_matches_plan(allocation, plan)
+        self._best_effort_discard(plan.artifact.payload_ref)
+
+    @staticmethod
+    def _build_metadata(intent: Any, journal: MutationJournalRecord) -> RevisionMetadata:
+        return RevisionMetadata(
+            revision_id=intent.revision_id,
+            product_key=intent.product_key,
+            revision_number=intent.revision_number,
+            parent_revision_id=intent.parent_revision_id,
+            product_sha256=intent.product_sha256,
+            media_manifest_sha256=intent.media_manifest_sha256,
+            mutation_id=intent.mutation_id,
+            changed_by=intent.context.actor,
+            change_reason=intent.change_reason,
+            restored_from_revision_id=intent.restored_from_revision_id,
+            created_at=journal.created_at,
+        )
+
+    @staticmethod
+    def _require_allocation_matches_plan(allocation: SkuAllocationResult, plan: _PlannedApply) -> None:
+        """分配结果的活动 Variant 集合必须与 Product 活动 Variant 精确一致。"""
+        expected = sorted(_active_variant_ids(plan.product))
+        actual = sorted(
+            (assignment.variant_id, assignment.variant_key) for assignment in allocation.assignments
+        )
+        if expected != actual:
+            raise InvalidStateError(
+                "the allocated sku variants must match the product active variants",
+                details={"reason": "allocation_variant_mismatch"},
+            )
+
+    def _require_allocation(self, plan: _PlannedApply) -> SkuAllocationResult:
+        allocation = self._sku_registry.get_product_allocation(plan.product_key)
+        if allocation is None:
+            raise InvalidStateError(
+                "a completed product apply must leave a persisted sku allocation",
+                details={"reason": R_INTERNAL_INVARIANT},
+            )
+        return allocation
+
+    def _best_effort_discard(self, payload_ref: str) -> None:
+        try:
+            self._snapshot_repository.discard_staged(payload_ref)
+        except Exception:
+            # 清理失败不回滚完成结果（与既有 executor 的 best-effort 语义一致）。
+            return
+
+    # ------------------------------------------------------------ 续跑对账
+
+    def _reconcile_completed_journal(self, plan: _PlannedApply, item: MigrationProductEvidence) -> None:
+        """journal completed 而 item evidence pending：从 Revision metadata +
+        权威 snapshot + SKU Registry 重建核对后补齐 evidence（不重复 promote/分配）。"""
+        try:
+            self._verify_completed_apply(plan, item)
+            allocation = self._require_allocation(plan)
+            completed = self._evidence_repository.mark_item_completed(
+                item.run_id,
+                plan.product_key,
+                product_number=allocation.product_number,
+                product_sha256=plan.revision_snapshot.product_sha256,
+                media_manifest_sha256=plan.revision_snapshot.media_manifest_sha256,
+                sku_allocation_sha256=sku_allocation_sha256(allocation),
+                completed_at=self._clock_now(),
+            )
+            if completed.status is not MigrationRunStatus.COMPLETED:
+                raise InvalidStateError(
+                    "reconcile must complete the product evidence",
+                    details={"reason": R_INTERNAL_INVARIANT},
+                )
+            self._best_effort_discard(plan.artifact.payload_ref)
+        except _ProductReview as review:
+            self._mark_item_review(item, plan, review.reason)
+
+    def _mark_item_review(
+        self, item: MigrationProductEvidence, plan: _PlannedApply, reason: str
+    ) -> None:
+        """受控地把逐商品证据标为 needs_review（只接受 pending item；终态不覆盖）。"""
+        try:
+            self._evidence_repository.mark_item_needs_review(
+                item.run_id, plan.product_key, reason=reason, at=self._clock_now()
+            )
+        except InvalidStateError:
+            # run 已在并发下终态：逐商品不可再转换；fail-closed 上抛（不静默）。
+            raise
+
+    def _verify_completed_apply(self, plan: _PlannedApply, item: MigrationProductEvidence) -> None:
+        """读侧核对一次已 completed 的 Product Apply（journal + immutable intent +
+        Revision metadata + 权威 snapshot + SKU intent/Registry + 完成 Audit 与
+        确定性计划逐项一致；不一致 → 受控 needs_review，绝不伪造 completed）。"""
+        journal = self._journal_repository.get(item.mutation_id)
+        if journal is None:
+            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+        if journal.status is not MutationStatus.COMPLETED:
+            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+        intent = self._intent_repository.get(item.mutation_id)
+        if intent is None:
+            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+        stored_metadata = self._revision_metadata_repository.get(plan.revision_id)
+        if stored_metadata != self._build_metadata(intent, journal):
+            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+        authoritative = self._snapshot_repository.get(plan.product_key, plan.revision_id)
+        if authoritative is None:
+            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+        if (
+            authoritative.product_key != plan.product_key
+            or authoritative.revision_id != plan.revision_id
+            or authoritative.product_sha256 != plan.revision_snapshot.product_sha256
+            or authoritative.media_manifest_sha256 != plan.revision_snapshot.media_manifest_sha256
+        ):
+            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+        stored_sku = self._product_apply_intent_repository.get(item.mutation_id)
+        if stored_sku is None or encode_sku_allocation_request(stored_sku) != encode_sku_allocation_request(
+            plan.sku_request
+        ):
+            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+        allocation = self._require_allocation(plan)
+        self._require_allocation_matches_plan(allocation, plan)
+        pending_clone = MutationJournalRecord(
+            mutation_id=journal.mutation_id,
+            operation=journal.operation,
+            status=MutationStatus.PENDING,
+            idempotency_key=journal.idempotency_key,
+            payload_ref=journal.payload_ref,
+            created_at=journal.created_at,
+        )
+        expected_event = build_completion_audit_event(intent, pending_clone)
+        stored_event = self._audit_event_repository.get(expected_event.event_id)
+        if stored_event != expected_event:
+            raise _ProductReview(ITEM_REASON_EVIDENCE_MISMATCH)
+
+    def _verify_completed_item(self, item: MigrationProductEvidence, plan: _PlannedApply) -> None:
+        """completed item 只读重放核对：与 DB 持久结果一致则零写通过；不一致视为
+        存储损坏（终态证据不可改写，fail-closed 抛错）。"""
+        self._verify_completed_apply(plan, item)
+        allocation = self._require_allocation(plan)
+        expected_sku = sku_allocation_sha256(allocation)
+        if (
+            item.product_number != allocation.product_number
+            or item.product_sha256 != plan.revision_snapshot.product_sha256
+            or item.media_manifest_sha256 != plan.revision_snapshot.media_manifest_sha256
+            or item.sku_allocation_sha256 != expected_sku
+        ):
+            raise InvalidStateError(
+                "completed product evidence is inconsistent with the target state",
+                details={"reason": "evidence_inconsistent"},
+            )
+
+    # ------------------------------------------------------------ 收尾 / 工具
+
+    def _rescan_source_matches(self, report: MigrationReport) -> bool:
+        try:
+            facts = source_inventory.rescan_source_tree(report.source_products_root)
+            return source_inventory.source_facts_match(facts, report)
+        except CommerceOpsError:
+            return False
+
+    def _lock_wait_seconds(self, acquired: MutationWriteLock) -> float:
+        try:
+            raw = acquired.wait_seconds
+        except Exception as exc:
+            raise InvalidStateError(
+                "the write lock did not report a wait duration",
+                details={"reason": "lock_wait_unavailable"},
+            ) from exc
+        return _normalize_wait(raw)
+
+    @staticmethod
+    def _completed_count(items: tuple[MigrationProductEvidence, ...]) -> int:
+        return sum(1 for item in items if item.status is MigrationRunStatus.COMPLETED)
+
+
+class _ReviewableApplyFailure(Exception):
+    """受控 apply 失败（映射自语义错误；不携带异常 repr/内容）。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _normalize_wait(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InvalidStateError(
+            "lock wait must be a number",
+            details={"reason": "invalid_type"},
+        )
+    if isinstance(value, float):
+        if value != value or value == float("inf") or value == float("-inf") or value < 0:
+            raise InvalidStateError(
+                "lock wait must be finite and non-negative",
+                details={"reason": "invalid_wait"},
+            )
+        return value
+    if value < 0:
+        raise InvalidStateError(
+            "lock wait must be non-negative",
+            details={"reason": "invalid_wait"},
+        )
+    return float(value)
+
+
+__all__ = [
+    # 结果/请求/期望 DTO 与状态 token
+    "OfflineMigrationRequest",
+    "BlockedProductSummary",
+    "MigrationApplyStatus",
+    "MigrationApplyResult",
+    "ExpectedProductApply",
+    "TargetExpectation",
+    "TargetVerdict",
+    "TargetInspection",
+    # Ports
+    "MigrationTargetGuard",
+    "MigrationTargetBootstrapper",
+    # 确定性派生与 canonical 指纹
+    "derive_apply_mutation_id",
+    "derive_apply_revision_id",
+    "derive_apply_idempotency_key",
+    "derive_migration_run_id",
+    "product_conversion_sha256",
+    "conversion_plan_sha256",
+    "media_plan_canonical_bytes",
+    "sku_allocation_sha256",
+    "source_inventory_sha256",
+    "source_facts_sha256",
+    # 服务
+    "ProductV1MigrationApplyService",
+]

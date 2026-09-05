@@ -8,6 +8,11 @@
 - 根级校验 fail-closed（``InvalidArgumentError`` + 稳定 ``details.reason``，公开
   错误不回显路径值）：两根 realpath 相同/互相嵌套；source/target 路径的**任意
   组件**是符号链接（含祖先）→ 拒绝；源缺失/非目录、目标符号链接/非目录/非空。
+- **模式阶段语义（S2-04C3B 扩展）**：``dry_run`` 继续强制目标不存在或为空
+  （目标任何条目 → ``target_not_empty`` 拒绝）；``apply`` 允许**只读盘点**一个
+  安全但可能非空的目标数据根（供受控续跑），但本执行器仍**不写目标**——目标
+  是否属于同一 run、是否可写必须由 C3B target guard 判定，不能仅因
+  ``mode=apply`` 放行任何写入。
 - **从文件系统根目录 fd 逐级 openat（无绝对路径重开，P1）**：先 ``os.open("/")``
   得到根 fd，再对每个路径组件用 ``dir_fd`` + ``O_DIRECTORY`` + ``O_NOFOLLOW``
   打开、open 后 ``fstat`` 验证目录、关闭上一级 fd，逐级推进；source 最终返回
@@ -72,6 +77,7 @@ from .contracts import (
     MigrationPhase,
     MigrationReport,
     MigrationRequest,
+    MigrationRunMode,
     ProductMigrationReport,
     ProductMigrationStatus,
     REASON_CONTROL_CHARACTERS,
@@ -138,7 +144,10 @@ def run_inventory(request: MigrationRequest) -> MigrationReport:
         if tgt_fd is not None:
             try:
                 if _list_dir_names(tgt_fd):
-                    _reject_root("target_data_root", REASON_TARGET_NOT_EMPTY)
+                    # 模式阶段语义：dry_run 强制目标不存在/为空；apply 允许只读盘点
+                    # 一个安全但非空的目标根（受控续跑由 C3B target guard 决定）。
+                    if request.mode is MigrationRunMode.DRY_RUN:
+                        _reject_root("target_data_root", REASON_TARGET_NOT_EMPTY)
             finally:
                 os.close(tgt_fd)
         root_issues, products = _collect_root_facts(root_fd)
