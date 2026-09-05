@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -47,6 +49,9 @@ from commerce_ops.infrastructure.sqlite import SQLiteDatabase
 
 _T0 = dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
 
+#: 每测试最近一次 _create_target 的目标根（expectation 默认对齐 guard 的 DataPaths）。
+_CURRENT_TARGET_ROOT: str = ""
+
 
 def _sha(token: str, length: int = 64) -> str:
     """从 token 派生确定性 hex（只用于合成测试值）。"""
@@ -64,7 +69,9 @@ def _expectation(
     plan_sha: str | None = None,
     payload_ref: str = "stage-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     blob_shas: tuple[str, ...] = (),
+    target_data_root: str | None = None,
 ) -> TargetExpectation:
+    resolved_target = target_data_root if target_data_root is not None else _CURRENT_TARGET_ROOT
     inventory_sha = inventory_sha or _sha("inventory")
     facts_sha = facts_sha or _sha("facts")
     plan_sha = plan_sha or _sha("plan")
@@ -99,14 +106,21 @@ def _expectation(
         sku_category_code="CHA",
         media_blob_sha256=blob_shas,
     )
-    return TargetExpectation(run=run, items=(item,), products=(product,))
+    return TargetExpectation(
+        run=run,
+        target_data_root=resolved_target,
+        items=(item,),
+        products=(product,),
+    )
 
 
 def _create_target(tmp_path: Path, monkeypatch) -> tuple[DataPaths, SQLiteDatabase]:
+    global _CURRENT_TARGET_ROOT
     monkeypatch.setenv("COMMERCE_OPS_DATA_ROOT", str(tmp_path / "data-root"))
     monkeypatch.setenv("COMMERCE_OPS_SECRETS_ROOT", str(tmp_path / "secrets-root"))
     config = RuntimeConfig(data_root=str(tmp_path / "data-root"), secrets_root=str(tmp_path / "secrets-root"))
     paths = DataPaths(config)
+    _CURRENT_TARGET_ROOT = paths.data_root
     database = SQLiteDatabase(paths.db_path)
     return paths, database
 
@@ -163,7 +177,13 @@ class TestNewEmptyTargets:
         (Path(paths.data_root)).symlink_to(outside, target_is_directory=True)
         with pytest.raises(ConfigurationError) as exc:
             _guard(paths, database).inspect(_expectation())
-        assert exc.value.details["reason"] == "target_symlink"
+        # 根在 DataPaths 构造后被替换为 symlink：canonical 复核（报告目标 realpath
+        # 漂移）或数据库/布局 symlink 检查都会 fail-closed。
+        assert exc.value.details["reason"] in (
+            "target_root_mismatch",
+            "target_symlink",
+            "database_path_mismatch",
+        )
 
 
 class TestUnknownDatabaseContent:
@@ -265,7 +285,7 @@ class TestMatchingRun:
         )
         from commerce_ops.application.migration.product_v1.apply_service import TargetExpectation as TE
 
-        altered = TE(run=rerun, items=(item,), products=expectation.products)
+        altered = TE(run=rerun, target_data_root=paths.data_root, items=(item,), products=expectation.products)
         inspection = _guard(paths, database).inspect(altered)
         assert inspection.verdict == TargetVerdict.MATCHING_RUN
 
@@ -336,3 +356,44 @@ class TestMatchingRun:
         with pytest.raises(CommerceOpsError) as exc:
             _guard(paths, database).inspect(expectation)
         assert exc.value.details["reason"] in ("unknown_target_content", "corrupt_target")
+
+
+class TestTargetRootCorrespondence:
+    """C3B 路径不变量：报告目标根与 guard 注入 DataPaths/SQLiteDatabase 精确对应。"""
+
+    def test_report_target_mismatch_rejected_before_any_write(self, tmp_path: Path, monkeypatch) -> None:
+        paths, database = _create_target(tmp_path, monkeypatch)
+        # 报告指向 A（另一个目标根），guard 注入 DataPaths 指向 B（data-root）。
+        other = tmp_path / "other-target"
+        other.mkdir()
+        expectation = _expectation(target_data_root=str(other))
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "target_root_mismatch"
+        # 零写：guard 的目标根未被创建/触碰；其它目标未被触碰。
+        assert not os.path.exists(paths.real_data_root)
+        assert sorted(os.listdir(other)) == []
+
+    def test_mismatch_error_never_echoes_paths(self, tmp_path: Path, monkeypatch) -> None:
+        paths, database = _create_target(tmp_path, monkeypatch)
+        marker_a = tmp_path / "unique-a-secret-target"
+        marker_a.mkdir()
+        expectation = _expectation(target_data_root=str(marker_a))
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(expectation)
+        public = json.dumps(exc.value.to_public(), sort_keys=True)
+        assert "unique-a-secret-target" not in public
+        assert "data-root" not in public
+
+    def test_database_path_mismatch_rejected_at_construction(self, tmp_path: Path, monkeypatch) -> None:
+        paths, _database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, _database)
+        # 注入一个指向另一目标的 SQLiteDatabase：构造期即 fail-closed。
+        other = tmp_path / "other-root"
+        other.mkdir()
+        other_db = SQLiteDatabase(str(other / "db" / "commerce-ops.sqlite3"))
+        with pytest.raises(ConfigurationError) as exc:
+            MigrationTargetSqliteFilesGuard(paths, other_db)
+        assert exc.value.details["reason"] == "database_path_mismatch"
+        public = json.dumps(exc.value.to_public(), sort_keys=True)
+        assert "other-root" not in public

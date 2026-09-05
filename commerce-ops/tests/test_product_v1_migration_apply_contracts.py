@@ -226,14 +226,18 @@ class TestResultAndExpectationDTOs:
             sku_category_code="CHA",
             media_blob_sha256=("f" * 64,),
         )
-        expectation = TargetExpectation(run=run, items=(item,), products=(product,))
+        expectation = TargetExpectation(
+            run=run, target_data_root="/tmp/migration-target", items=(item,), products=(product,)
+        )
         assert expectation.run.product_count == 1
         inspection = TargetInspection(
             verdict=TargetVerdict.NEW_EMPTY, run=expectation.run, items=expectation.items
         )
         assert inspection.verdict == TargetVerdict.NEW_EMPTY
         with pytest.raises(InvalidArgumentError):
-            TargetExpectation(run=run, items=(), products=(product,))  # count mismatch
+            TargetExpectation(
+                run=run, target_data_root="/tmp/migration-target", items=(), products=(product,)
+            )  # count mismatch
         with pytest.raises(InvalidArgumentError):
             TargetInspection(verdict="bogus", run=run, items=())
 

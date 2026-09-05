@@ -24,7 +24,9 @@ Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标�
   ``idempotency_key`` 由固定 domain + source inventory/facts/conversion 指纹 +
   ``product_key`` 确定性派生（``derive_*``），符合现有 token/path 合同；同输入
   重启后完全一致，**不使用随机数、当前时间或遍历顺序派生身份**。时间只用于
-  evidence/journal/audit/assignment 的**显式时钟字段**。
+  evidence/journal/audit/assignment 的**显式时钟字段**——**时间不是确定性 run
+  身份的一部分**：续跑时已有证据被读取、按冻结指纹/身份核对后**复用**（不按
+  重建的 created_at/updated_at 制造假冲突）。
 - **指纹**：逐商品 ``conversion_sha256`` 由 canonical Product Revision snapshot
   （``ProductCoreRevisionAdapter.make_snapshot`` 的两份文档哈希）、
   ``MediaConversionPlan`` 与 canonical SKU request 计算；整树
@@ -36,7 +38,12 @@ Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标�
   fail-closed；真实实现 ``infrastructure.migration.product_v1.target_guard`` 用
   ``DataPaths`` + ``SQLiteDatabase``）。guard 区分「新空目标」与「同一 run
   受控续跑」；非空未知目标、未知 blob/staging、损坏状态、身份冲突一律在写前
-  拒绝——**实际写许可必须由 target guard 证明**。
+  拒绝——**实际写许可必须由 target guard 证明**。guard 还强制**路径不变量**：
+  注入的 ``SQLiteDatabase`` 必须就是该 ``DataPaths.db_path`` 的目标，且
+  ``MigrationReport.target_data_root``（经 ``TargetExpectation`` 传入）必须与
+  注入 ``DataPaths.real_data_root`` 做 canonical/realpath 精确对应——报告指向
+  A 而 guard/依赖指向 B 时，在任何 SQLite/Files/Blob/evidence 写入前以稳定安全
+  错误拒绝（错误不回显路径）。
 - **执行顺序**：新 run 在任何媒体/Mutation 写入前经
   ``MigrationEvidenceRepository.create_run`` 原子建档 run+全量 pending items；
   逐商品按 ``product_key`` 顺序：fd 锚定前后源快照复核 → 按
@@ -747,9 +754,17 @@ class ExpectedProductApply:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class TargetExpectation:
-    """guard 的期望目标：run intent + 全量 pending items + 逐商品期望。"""
+    """guard 的期望目标：run intent + 全量 pending items + 逐商品期望。
+
+    ``target_data_root``：本次 run 指向的**目标数据根**（canonical realpath，
+    取自 ``MigrationReport.target_data_root``）。guard 必须把它与其注入的
+    ``DataPaths.real_data_root`` 做安全的 canonical/realpath 精确对应检查——
+    报告指向 A 而 guard/服务依赖指向 B 时，在**任何** SQLite/Files/Blob/
+    evidence 写入前以稳定安全错误拒绝（错误不回显路径）。
+    """
 
     run: MigrationRunIntent
+    target_data_root: str
     items: tuple[MigrationProductEvidence, ...]
     products: tuple[ExpectedProductApply, ...]
 
@@ -759,6 +774,11 @@ class TargetExpectation:
                 "run must be a MigrationRunIntent",
                 details={"field": "run", "reason": REASON_INVALID_TYPE},
             )
+        from .contracts import _clean_root_path  # 复用冻结词法根规则（内部导入）
+
+        object.__setattr__(
+            self, "target_data_root", _clean_root_path(self.target_data_root, field="target_data_root")
+        )
         if not isinstance(self.items, tuple):
             object.__setattr__(self, "items", tuple(self.items))
         if not isinstance(self.products, tuple):
@@ -1366,7 +1386,12 @@ class ProductV1MigrationApplyService:
                     media_blob_sha256=manifest_shas,
                 )
             )
-        expectation = TargetExpectation(run=run, items=tuple(items), products=tuple(products))
+        expectation = TargetExpectation(
+            run=run,
+            target_data_root=report.target_data_root,
+            items=tuple(items),
+            products=tuple(products),
+        )
         return run, tuple(items), expectation
 
     # ------------------------------------------------------------ 锁内主流程

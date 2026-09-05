@@ -41,6 +41,7 @@ from core.v2 import DimensionKey, ProductStatus
 from commerce_ops.application.contracts import (
     Capability,
     CommerceOpsError,
+    ConfigurationError,
     ConflictError,
     ErrorCode,
     ExecutionContext,
@@ -876,3 +877,95 @@ class TestIdentityDerivation:
         assert derive_apply_revision_id(**base) != derive_apply_idempotency_key(**base)
         for value in (mutation, derive_apply_revision_id(**base), derive_apply_idempotency_key(**base)):
             assert len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
+class TestTargetRootCorrespondence:
+    """服务端到端：报告指向 A 而 guard/依赖指向 B → 任何 SQLite/Files/Blob/
+    evidence 写入前以稳定安全错误拒绝（错误不回显路径）。"""
+
+    def test_report_target_mismatch_rejected_zero_write(self, stack: Stack) -> None:
+        write_legacy_product(stack.source, "chal-azul-001")
+        # 请求目标（A）与 guard 注入的目标根（stack.paths，B）不一致。
+        other = stack.tmp_path / "other-target"
+        other.mkdir()
+        request = migration_request(stack.source, other, ("chal-azul-001",))
+        with pytest.raises(ConfigurationError) as exc:
+            stack.service().execute(request)
+        assert exc.value.details["reason"] == "target_root_mismatch"
+        # 零写：guard 的目标根未被创建；请求目标未被创建/触碰。
+        assert not os.path.exists(stack.paths.real_data_root)
+        assert sorted(os.listdir(other)) == []
+
+    def test_report_target_mismatch_error_never_echoes_paths(self, stack: Stack) -> None:
+        write_legacy_product(stack.source, "chal-azul-001")
+        marker = stack.tmp_path / "unique-target-secret-name"
+        marker.mkdir()
+        with pytest.raises(ConfigurationError) as exc:
+            stack.service().execute(migration_request(stack.source, marker, ("chal-azul-001",)))
+        public = json.dumps(exc.value.to_public(), sort_keys=True)
+        assert "unique-target-secret-name" not in public
+        assert "secret" not in public.lower() or "secret-name" not in public
+
+
+class TestContinuationReusesStoredEvidence:
+    """续跑不因重新构造 created_at/updated_at 产生假冲突：时间不是确定性 run
+    身份；已有证据读取后核对冻结指纹/身份并复用（不改写 identity 时间）。"""
+
+    def test_rerun_after_crash_reuses_stored_evidence_times(self, stack: Stack, monkeypatch) -> None:
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        write_legacy_product(stack.source, "chal-azul-001")
+        # 第一次 run：create_run 成功后在媒体阶段崩溃（journal/evidence 未写）。
+        _one_shot(monkeypatch, stack.media, "put")
+        with pytest.raises(CommerceOpsError):
+            stack.service().execute(request)
+        run_before = _run_id_of(stack)
+        stored_run_before = stack.evidence.get_run(run_before)
+        items_before = stack.evidence.list_items(run_before)
+        assert stored_run_before is not None and stored_run_before.status is MigrationRunStatus.PENDING
+        assert items_before[0].status is MigrationRunStatus.PENDING
+        # 第二次 run（同一请求，新时钟刻度）必须匹配既有证据并复用其身份时间，
+        # 而不是按重建的 created_at 报假冲突。
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert result.run_id == run_before
+        stored_run_after = stack.evidence.get_run(run_before)
+        assert stored_run_after is not None
+        # run 行只有一条；immutable identity（含 created_at）未被改写。
+        assert _count(stack.database, "migration_run_intents") == 1
+        assert stored_run_after.created_at == stored_run_before.created_at
+        assert stored_run_after.source_inventory_sha256 == stored_run_before.source_inventory_sha256
+        assert stored_run_after.conversion_plan_sha256 == stored_run_before.conversion_plan_sha256
+        items_after = stack.evidence.list_items(run_before)
+        assert len(items_after) == 1
+        assert items_after[0].created_at == items_before[0].created_at
+        assert items_after[0].source_sha256 == items_before[0].source_sha256
+        assert items_after[0].conversion_sha256 == items_before[0].conversion_sha256
+        assert items_after[0].mutation_id == items_before[0].mutation_id
+        assert items_after[0].revision_id == items_before[0].revision_id
+        assert items_after[0].status is MigrationRunStatus.COMPLETED
+
+    def test_crash_after_pending_rerun_returns_pending_required_without_rewriting_run(
+        self, stack: Stack, monkeypatch
+    ) -> None:
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        write_legacy_product(stack.source, "chal-azul-001")
+        # finalize 前崩溃：pending journal 已持久（证据复用路径），但 run 行未完成。
+        _one_shot(monkeypatch, stack.uow, "finalize_product_success")
+        with pytest.raises(CommerceOpsError):
+            stack.service().execute(request)
+        run_before = _run_id_of(stack)
+        stored_before = stack.evidence.get_run(run_before)
+        assert stored_before is not None
+        result = stack.service().execute(request)  # pending mutation → 不重复写入
+        assert result.status == MigrationApplyStatus.PENDING_RECOVERY_REQUIRED
+        assert result.run_id == run_before
+        stored_after = stack.evidence.get_run(run_before)
+        assert stored_after.created_at == stored_before.created_at
+        assert _count(stack.database, "migration_run_intents") == 1
+        # 随后既有恢复服务收敛，续跑复用同一 run 身份完成。
+        summary = stack.recovery().recover_pending()
+        assert summary.completed == 1
+        final = stack.service().execute(request)
+        assert final.status == MigrationApplyStatus.COMPLETED
+        assert final.run_id == run_before
+        assert stack.evidence.get_run(run_before).created_at == stored_before.created_at

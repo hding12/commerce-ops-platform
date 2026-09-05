@@ -84,6 +84,8 @@ R_TARGET_SYMLINK = "target_symlink"
 R_NOT_DIRECTORY = "not_a_directory"
 R_INVALID_TYPE = "invalid_type"
 R_MISSING_DATABASE = "missing_database"
+R_TARGET_ROOT_MISMATCH = "target_root_mismatch"
+R_DATABASE_PATH_MISMATCH = "database_path_mismatch"
 
 #: 受管顶层目录名（相对 data root）。
 _ROOT_DIRS: Final[frozenset[str]] = frozenset({"db", "revisions", "media-blobs", "staging"})
@@ -291,16 +293,66 @@ class DataPathsLike:
 
 
 class MigrationTargetSqliteFilesGuard:
-    """``MigrationTargetGuard`` 的真实实现（DataPaths + SQLiteDatabase，只读）。"""
+    """``MigrationTargetGuard`` 的真实实现（DataPaths + SQLiteDatabase，只读）。
+
+    路径不变量（先于任何 inspect/写判定，fail-closed）：
+
+    - 注入的 ``SQLiteDatabase`` 必须是该 ``DataPaths`` 的 ``db_path`` 目标
+      （canonical realpath 精确对应）；
+    - ``TargetExpectation.target_data_root``（来自 ``MigrationReport`` 的
+      canonical realpath）必须与注入 ``DataPaths.real_data_root`` 精确一致。
+
+    报告指向 A 而 guard/服务依赖指向 B 时，在**任何** SQLite/Files/Blob/
+    evidence 写入前以稳定安全错误拒绝；错误不回显任何路径。
+    """
 
     def __init__(self, paths: object, database: SQLiteDatabase) -> None:
         if not isinstance(database, SQLiteDatabase):
             raise TypeError("database must be a SQLiteDatabase instance")
         if not hasattr(paths, "real_data_root"):
             raise TypeError("paths must provide real_data_root")
+        if not hasattr(paths, "db_path"):
+            raise TypeError("paths must provide db_path")
         self._paths = paths
         self._database = database
+        self._require_database_matches_paths()
         self._evidence = SQLiteMigrationEvidenceRepository(database)
+
+    def _require_database_matches_paths(self) -> None:
+        """注入的 SQLiteDatabase 必须是该 DataPaths.db_path 的目标。"""
+        expected = os.path.join(self._paths.real_data_root, "db", "commerce-ops.sqlite3")
+        try:
+            actual = os.path.realpath(self._database.path)
+        except (TypeError, ValueError) as exc:  # pragma: no cover - 路径已词法校验
+            raise ConfigurationError(
+                "the sqlite database path is not usable",
+                details={"reason": R_DATABASE_PATH_MISMATCH},
+            ) from exc
+        if actual != expected:
+            raise ConfigurationError(
+                "the sqlite database does not belong to the guard data root",
+                details={"reason": R_DATABASE_PATH_MISMATCH},
+            )
+
+    def _require_target_root_matches(self, expectation: TargetExpectation) -> None:
+        """报告目标根必须与 guard 注入的 DataPaths.real_data_root 精确对应。
+
+        用 ``os.path.realpath`` 做安全 canonical 比较（报告侧已是 realpath，
+        再次解析只收窄到当前文件系统的 canonical 形态）；不一致 → 稳定
+        ConfigurationError（reason ``target_root_mismatch``），不回显路径。
+        """
+        try:
+            resolved = os.path.realpath(expectation.target_data_root)
+        except (TypeError, ValueError) as exc:  # pragma: no cover - 词法已校验
+            raise ConfigurationError(
+                "the migration target root is not usable",
+                details={"reason": R_TARGET_ROOT_MISMATCH},
+            ) from exc
+        if resolved != self._paths.real_data_root:
+            raise ConfigurationError(
+                "the migration report target does not match the guard data root",
+                details={"reason": R_TARGET_ROOT_MISMATCH},
+            )
 
     # ------------------------------------------------------------ inspect
 
@@ -310,6 +362,7 @@ class MigrationTargetSqliteFilesGuard:
                 "expectation must be a TargetExpectation",
                 details={"field": "expectation", "reason": R_INVALID_TYPE},
             )
+        self._require_target_root_matches(expectation)
         content = _TargetContent(self._paths)
         expected_by_key = {product.product_key: product for product in expectation.products}
         if content.db_exists:
@@ -701,4 +754,6 @@ __all__ = [
     "R_MULTIPLE_RUNS",
     "R_CORRUPT_TARGET",
     "R_TARGET_SYMLINK",
+    "R_TARGET_ROOT_MISMATCH",
+    "R_DATABASE_PATH_MISMATCH",
 ]
