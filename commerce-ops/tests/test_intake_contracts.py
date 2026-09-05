@@ -236,6 +236,25 @@ def _success_audit_for(run_id: str) -> AiRunAudit:
     )
 
 
+# Apply 计划检查点 fixture 值：APPLYING/APPLIED 必须成套携带，其余状态必须全空。
+PLAN_PRODUCT_KEY = "camiseta-roja"
+PLAN_REVISION_ID = "rev_1"
+PLAN_HERO_VERSION_ID = "hero_1"
+PLAN_SHA = "a" * 64
+
+
+def plan_kwargs(**overrides: object) -> dict[str, object]:
+    """返回一套合法 Apply 计划检查点 kwargs（可覆盖单个字段制造漂移）。"""
+    kwargs: dict[str, object] = {
+        "product_key": PLAN_PRODUCT_KEY,
+        "revision_id": PLAN_REVISION_ID,
+        "hero_version_id": PLAN_HERO_VERSION_ID,
+        "apply_plan_sha256": PLAN_SHA,
+    }
+    kwargs.update(overrides)
+    return kwargs
+
+
 def review_session(proposal: ProposalDraft | None = None, **kw: object) -> IntakeSession:
     return make_session(
         status=IntakeSessionStatus.REVIEW,
@@ -443,6 +462,8 @@ def test_applied_requires_matching_success_proposal_audit() -> None:
         proposal=proposal_draft,
         product_key="camiseta-roja",
         revision_id="rev_1",
+        hero_version_id="hero_1",
+        apply_plan_sha256=PLAN_SHA,
         mutation_id="mut_1",
         ai_run_audit=success_audit,
         proposal_ai_run_audit=success_audit,
@@ -461,6 +482,8 @@ def test_applied_requires_matching_success_proposal_audit() -> None:
             proposal=proposal_draft,
             product_key="camiseta-roja",
             revision_id="rev_1",
+            hero_version_id="hero_1",
+            apply_plan_sha256=PLAN_SHA,
             mutation_id="mut_1",
             apply_idempotency_key="ik_1",
             created_at=fixed,
@@ -479,6 +502,8 @@ def test_applied_requires_matching_success_proposal_audit() -> None:
             proposal=proposal_draft,
             product_key="camiseta-roja",
             revision_id="rev_1",
+            hero_version_id="hero_1",
+            apply_plan_sha256=PLAN_SHA,
             mutation_id="mut_1",
             proposal_ai_run_audit=mismatched,
         )
@@ -496,6 +521,8 @@ def test_applied_requires_matching_success_proposal_audit() -> None:
             proposal=proposal_draft,
             product_key="camiseta-roja",
             revision_id="rev_1",
+            hero_version_id="hero_1",
+            apply_plan_sha256=PLAN_SHA,
             mutation_id="mut_1",
             proposal_ai_run_audit=success_audit,
             ai_run_audit=failed_audit,
@@ -506,6 +533,8 @@ def test_applied_requires_matching_success_proposal_audit() -> None:
             proposal=proposal_draft,
             product_key="camiseta-roja",
             revision_id="rev_1",
+            hero_version_id="hero_1",
+            apply_plan_sha256=PLAN_SHA,
             mutation_id="mut_1",
             proposal_ai_run_audit=success_audit,
             ai_run_audit=mismatched,
@@ -518,8 +547,21 @@ def test_ai_run_id_only_while_running() -> None:
 
 
 def test_applied_requires_apply_ids_and_proposal() -> None:
+    # APPLIED 缺计划身份（product_key/revision_id/hero/plan sha）→ 拒绝。
     with pytest.raises(InvalidArgumentError) as exc:
         make_session(status=IntakeSessionStatus.APPLIED, proposal=make_proposal())
+    assert exc.value.details["reason"] == "invalid_status_invariants"
+    # APPLYING 缺恢复身份成对 → 拒绝。
+    with pytest.raises(InvalidArgumentError):
+        make_session(status=IntakeSessionStatus.APPLYING, proposal=make_proposal())
+    # APPLYING 有恢复身份但缺计划身份 → 拒绝。
+    with pytest.raises(InvalidArgumentError) as exc:
+        make_session(
+            status=IntakeSessionStatus.APPLYING,
+            proposal=make_proposal(),
+            mutation_id="mut_1",
+            apply_idempotency_key="ik_1",
+        )
     assert exc.value.details["reason"] == "invalid_status_invariants"
 
 
@@ -530,6 +572,8 @@ def test_apply_ids_are_kebab_or_opaque_and_lowercase_normalized() -> None:
             proposal=make_proposal(),
             product_key="Camiseta Roja",
             revision_id="rev_1",
+            hero_version_id="hero_1",
+            apply_plan_sha256=PLAN_SHA,
             mutation_id="mut_1",
         )
     # 大写 key 归一为小写
@@ -538,9 +582,13 @@ def test_apply_ids_are_kebab_or_opaque_and_lowercase_normalized() -> None:
         proposal=make_proposal(),
         product_key="CAMISETA-ROJA",
         revision_id="rev_1",
+        hero_version_id="hero_1",
+        apply_plan_sha256=PLAN_SHA,
         mutation_id="mut_1",
     )
     assert session.product_key == "camiseta-roja"
+    assert session.hero_version_id == "hero_1"
+    assert session.apply_plan_sha256 == PLAN_SHA
 
 
 def test_source_revision_id_optional_but_validated() -> None:
@@ -1075,35 +1123,126 @@ def test_variant_carries_single_color_and_size_dimensions() -> None:
 
 def test_apply_identity_only_allowed_when_applying_or_applied() -> None:
     proposal_draft = make_proposal()
+    # 恢复身份（mutation_id / apply_idempotency_key）与计划身份（product_key /
+    # revision_id / hero_version_id / apply_plan_sha256）都只允许 APPLYING/APPLIED。
+    for status_kwargs in (
+        dict(status=IntakeSessionStatus.REVIEW, proposal=proposal_draft),
+        dict(status=IntakeSessionStatus.NEEDS_REGENERATION, proposal=proposal_draft),
+        dict(status=IntakeSessionStatus.DRAFT),
+        dict(status=IntakeSessionStatus.ABANDONED),
+    ):
+        with pytest.raises(InvalidArgumentError):
+            make_session(**status_kwargs, mutation_id="mut_1")
+        with pytest.raises(InvalidArgumentError):
+            make_session(**status_kwargs, mutation_id="mut_1", apply_idempotency_key="ik_1")
+        with pytest.raises(InvalidArgumentError):
+            make_session(**status_kwargs, **plan_kwargs())
+    # AI_RUNNING 也不得携带任何 Apply 身份。
     with pytest.raises(InvalidArgumentError):
-        make_session(status=IntakeSessionStatus.REVIEW, proposal=proposal_draft, mutation_id="mut_1")
-    with pytest.raises(InvalidArgumentError):
-        make_session(status=IntakeSessionStatus.REVIEW, proposal=proposal_draft, apply_idempotency_key="ik_1")
-    with pytest.raises(InvalidArgumentError):
-        make_session(status=IntakeSessionStatus.REVIEW, proposal=proposal_draft, mutation_id="mut_1", apply_idempotency_key="ik_1")
-    with pytest.raises(InvalidArgumentError):
-        make_session(status=IntakeSessionStatus.DRAFT, mutation_id="mut_1", apply_idempotency_key="ik_1")
-    with pytest.raises(InvalidArgumentError):
-        make_session(status=IntakeSessionStatus.AI_RUNNING, ai_run_id="run_9", resume_status=IntakeSessionStatus.DRAFT, mutation_id="mut_1", apply_idempotency_key="ik_1")
-    with pytest.raises(InvalidArgumentError):
-        make_session(status=IntakeSessionStatus.ABANDONED, mutation_id="mut_1", apply_idempotency_key="ik_1")
-    # 半套身份拒绝
+        make_session(
+            status=IntakeSessionStatus.AI_RUNNING,
+            ai_run_id="run_9",
+            resume_status=IntakeSessionStatus.DRAFT,
+            proposal=None,
+            mutation_id="mut_1",
+            apply_idempotency_key="ik_1",
+        )
+    # 半套恢复身份拒绝
     with pytest.raises(InvalidArgumentError):
         make_session(status=IntakeSessionStatus.APPLYING, proposal=proposal_draft, mutation_id="mut_1")
+    # 其它状态只夹带单个计划字段也拒绝（夹带任何一项即 fail-closed）。
+    with pytest.raises(InvalidArgumentError):
+        make_session(status=IntakeSessionStatus.REVIEW, proposal=proposal_draft, hero_version_id="hero_1")
+    with pytest.raises(InvalidArgumentError):
+        make_session(status=IntakeSessionStatus.DRAFT, apply_plan_sha256=PLAN_SHA)
+    with pytest.raises(InvalidArgumentError):
+        make_session(status=IntakeSessionStatus.ABANDONED, product_key=PLAN_PRODUCT_KEY)
+    with pytest.raises(InvalidArgumentError):
+        make_session(status=IntakeSessionStatus.NEEDS_REGENERATION, proposal=proposal_draft, revision_id="rev_1")
 
 
-def test_applying_session_keeps_mutation_and_idempotency() -> None:
+def test_applying_requires_complete_plan_checkpoint() -> None:
+    """APPLYING 必须成套携带计划四项 + 恢复身份成对；任何半套组合 fail-closed。"""
+    proposal_draft = make_proposal()
+    base_identity = dict(status=IntakeSessionStatus.APPLYING, proposal=proposal_draft, mutation_id="mut_1", apply_idempotency_key="ik_1")
+    for incomplete in (
+        plan_kwargs(product_key=None),
+        plan_kwargs(revision_id=None),
+        plan_kwargs(hero_version_id=None),
+        plan_kwargs(apply_plan_sha256=None),
+        {"product_key": PLAN_PRODUCT_KEY},
+        {"product_key": PLAN_PRODUCT_KEY, "revision_id": PLAN_REVISION_ID},
+        {"hero_version_id": PLAN_HERO_VERSION_ID, "apply_plan_sha256": PLAN_SHA},
+    ):
+        with pytest.raises(InvalidArgumentError) as exc:
+            make_session(**base_identity, **incomplete)
+        assert exc.value.details["reason"] == "invalid_status_invariants"
+    ok = make_session(**base_identity, **plan_kwargs())
+    assert ok.status is IntakeSessionStatus.APPLYING
+
+
+def test_apply_plan_sha256_accepts_only_lowercase_64_hex_without_normalization() -> None:
+    """apply_plan_sha256：只接受 64 位小写十六进制，绝不归一化/改写输入。"""
+    proposal_draft = make_proposal()
+    base_identity = dict(status=IntakeSessionStatus.APPLYING, proposal=proposal_draft, mutation_id="mut_1", apply_idempotency_key="ik_1", product_key=PLAN_PRODUCT_KEY, revision_id=PLAN_REVISION_ID, hero_version_id=PLAN_HERO_VERSION_ID)
+    session = make_session(**base_identity, apply_plan_sha256="a" * 64)
+    assert session.apply_plan_sha256 == "a" * 64
+    # 大写输入不会被静默小写（归一化）→ 拒绝。
+    for bad in ("A" * 64, "a" * 63, "a" * 65, "z" * 64, "a" * 32 + " " * 32, " " + "a" * 63, "", "a" * 64 + "\n"):
+        with pytest.raises(InvalidArgumentError) as exc:
+            make_session(**base_identity, apply_plan_sha256=bad)
+        assert exc.value.details == {"field": "apply_plan_sha256", "reason": "invalid_sha256"}
+    with pytest.raises(InvalidArgumentError) as exc:
+        make_session(**base_identity, apply_plan_sha256=42)  # type: ignore[arg-type]
+    assert exc.value.details == {"field": "apply_plan_sha256", "reason": "invalid_type"}
+    # 合法（小写 hex）值按原样保存。
+    mixed = "0123456789abcdef" * 4
+    kept = make_session(**base_identity, apply_plan_sha256=mixed)
+    assert kept.apply_plan_sha256 == mixed
+
+
+def test_hero_version_id_and_plan_ids_are_validated_tokens() -> None:
+    proposal_draft = make_proposal()
+    base_identity = dict(status=IntakeSessionStatus.APPLYING, proposal=proposal_draft, mutation_id="mut_1", apply_idempotency_key="ik_1")
+    ok = make_session(**base_identity, **plan_kwargs())
+    assert ok.hero_version_id == PLAN_HERO_VERSION_ID
+    for bad in ("../hero", "hero id", "héroe", "", 7):
+        with pytest.raises(InvalidArgumentError):
+            make_session(**base_identity, **plan_kwargs(hero_version_id=bad))  # type: ignore[arg-type]
+
+
+def test_applying_session_keeps_frozen_plan_checkpoint() -> None:
     proposal_draft = make_proposal()
     applying = make_session(
         status=IntakeSessionStatus.APPLYING,
         proposal=proposal_draft,
         mutation_id="mut_9",
         apply_idempotency_key="ik_9",
+        **plan_kwargs(product_key="calzas-rojas", revision_id="rev_9", hero_version_id="hero_9"),
     )
     assert applying.mutation_id == "mut_9"
     assert applying.apply_idempotency_key == "ik_9"
-    assert applying.product_key is None
-    assert applying.revision_id is None
+    # APPLYING 即固定正式 product/revision/hero 身份与计划哈希（崩溃检查点）。
+    assert applying.product_key == "calzas-rojas"
+    assert applying.revision_id == "rev_9"
+    assert applying.hero_version_id == "hero_9"
+    assert applying.apply_plan_sha256 == PLAN_SHA
+
+
+def test_applied_keeps_frozen_plan_checkpoint() -> None:
+    proposal_draft = make_proposal()
+    applied = make_session(
+        status=IntakeSessionStatus.APPLIED,
+        proposal=proposal_draft,
+        product_key="calzas-rojas",
+        revision_id="rev_9",
+        hero_version_id="hero_9",
+        apply_plan_sha256=PLAN_SHA,
+    )
+    assert applied.product_key == "calzas-rojas"
+    assert applied.revision_id == "rev_9"
+    assert applied.hero_version_id == "hero_9"
+    assert applied.apply_plan_sha256 == PLAN_SHA
 
 
 # ---------------------------------------------------------------------------

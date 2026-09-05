@@ -72,6 +72,9 @@ _T4 = datetime(2026, 9, 5, 8, 4, 0, tzinfo=UTC)
 
 _SECRET_MARKER = "top-s3cret-input-text"
 
+# 合法的 64 位小写十六进制 apply plan sha（崩溃重试必须严格复用的计划哈希）。
+_PLAN_SHA = "a" * 64
+
 
 # ---------------------------------------------------------------------------
 # 领域值构建助手（复用 S3-03A 冻结 DTO 的公开构造器）
@@ -192,6 +195,8 @@ def _clone(session: IntakeSession, **overrides: object) -> IntakeSession:
         "input_text": session.input_text,
         "product_key": session.product_key,
         "revision_id": session.revision_id,
+        "hero_version_id": session.hero_version_id,
+        "apply_plan_sha256": session.apply_plan_sha256,
         "mutation_id": session.mutation_id,
         "apply_idempotency_key": session.apply_idempotency_key,
         "created_at": session.created_at,
@@ -452,9 +457,22 @@ def test_full_apply_lifecycle_roundtrip_and_mutation_lookup(repo, db_path) -> No
     repo.save(s2, expected_version=1)
     assert repo.get("isn-flow-1") == s2
 
-    s3 = begin_apply(s2, mutation_id="mut-1", idempotency_key="ik-1", at=_T3)
+    s3 = begin_apply(
+        s2,
+        mutation_id="mut-1",
+        idempotency_key="ik-1",
+        product_key="camiseta-roja",
+        revision_id="rev-1",
+        hero_version_id="hero-1",
+        apply_plan_sha256=_PLAN_SHA,
+        at=_T3,
+    )
     assert s3.status is IntakeSessionStatus.APPLYING
     assert s3.version == 3
+    assert s3.product_key == "camiseta-roja"
+    assert s3.revision_id == "rev-1"
+    assert s3.hero_version_id == "hero-1"
+    assert s3.apply_plan_sha256 == _PLAN_SHA
     repo.save(s3, expected_version=2)
     assert repo.get("isn-flow-1") == s3
     # APPLYING 即可按 mutation_id 命中（同幂等重放检查）。
@@ -468,6 +486,13 @@ def test_full_apply_lifecycle_roundtrip_and_mutation_lookup(repo, db_path) -> No
     )
     assert s4.status is IntakeSessionStatus.APPLIED
     assert s4.version == 4
+    # APPLIED 保留完整计划检查点（与 begin_apply 固定值一致，不允许替换）。
+    assert s4.product_key == "camiseta-roja"
+    assert s4.revision_id == "rev-1"
+    assert s4.hero_version_id == "hero-1"
+    assert s4.apply_plan_sha256 == _PLAN_SHA
+    assert s4.mutation_id == "mut-1"
+    assert s4.apply_idempotency_key == "ik-1"
     repo.save(s4, expected_version=3)
     assert repo.get("isn-flow-1") == s4
     # APPLIED 后仍可按 mutation_id 重放检查。
@@ -475,6 +500,188 @@ def test_full_apply_lifecycle_roundtrip_and_mutation_lookup(repo, db_path) -> No
     assert _count(db_path) == 1
     # canonical 文档按 encode_session 原样保存（含 input_text/raw_text 内部值）。
     assert _stored_bytes(db_path, "isn-flow-1") == encode_session(s4)
+
+
+def test_applying_crash_checkpoint_survives_save_reload_and_replay(repo, db_path) -> None:
+    """APPLYING 崩溃检查点（计划身份 + 恢复身份）随 CAS 持久化，读回完整保留。"""
+    s0 = _draft(session_id="isn-crash-1")
+    repo.create(s0)
+    # REVIEW（人工审核完成，尚未受理 Apply）。
+    audit = AiRunAudit(
+        run_id="run-1",
+        profile_summary=FULL_SUMMARY,
+        status=AiRunAuditStatus.SUCCESS,
+        started_at=_T1,
+        finished_at=_T2,
+    )
+    review = _clone(
+        s0,
+        version=1,
+        status=IntakeSessionStatus.REVIEW,
+        proposal=_proposal(),
+        proposal_ai_run_audit=audit,
+    )
+    repo.save(review, expected_version=0)
+    # 同一次 CAS：REVIEW -> APPLYING 固定 product/revision/hero 身份与计划哈希。
+    applying = _clone(
+        review,
+        version=2,
+        status=IntakeSessionStatus.APPLYING,
+        mutation_id="mut-crash-1",
+        apply_idempotency_key="ik-crash-1",
+        product_key="camiseta-roja",
+        revision_id="rev-1",
+        hero_version_id="hero-1",
+        apply_plan_sha256=_PLAN_SHA,
+    )
+    repo.save(applying, expected_version=1)
+    # “崩溃”后重新打开仓库（同一 DB 文件），读取仍得到完整检查点。
+    fresh = SQLiteIntakeSessionRepository(SQLiteDatabase(db_path))
+    stored = fresh.get("isn-crash-1")
+    assert stored is not None
+    assert stored == applying
+    assert stored.status is IntakeSessionStatus.APPLYING
+    assert (
+        stored.product_key,
+        stored.revision_id,
+        stored.hero_version_id,
+        stored.apply_plan_sha256,
+    ) == ("camiseta-roja", "rev-1", "hero-1", _PLAN_SHA)
+    assert stored.mutation_id == "mut-crash-1"
+    assert stored.apply_idempotency_key == "ik-crash-1"
+    # 重放编排以同一 mutation_id 命中该 APPLYING 会话（不重新 begin）。
+    assert fresh.get_by_mutation_id("mut-crash-1") == stored
+    # 崩溃恢复后补记 APPLIED：结果身份必须与固定计划身份一致，检查点完整保留。
+    applied = mark_applied(
+        stored, product_key="camiseta-roja", revision_id="rev-1", at=_T3
+    )
+    assert applied.status is IntakeSessionStatus.APPLIED
+    fresh.save(applied, expected_version=2)
+    again = fresh.get("isn-crash-1")
+    assert again is not None
+    assert again == applied
+    assert again.apply_plan_sha256 == _PLAN_SHA
+    assert again.hero_version_id == "hero-1"
+    assert again.product_key == "camiseta-roja"
+    assert again.revision_id == "rev-1"
+    assert again.mutation_id == "mut-crash-1"
+
+
+def test_stored_applying_doc_with_hash_or_identity_drift_fails_closed(
+    repo, db_path
+) -> None:
+    """存储的 APPLYING 文档若计划检查点出现哈希/身份漂移，读侧 fail-closed。
+
+    合法但不同的计划身份无法在存储层判真伪（由编排方重建计划后核对）；任何
+    结构上非法的漂移（非 64 位小写十六进制哈希、非法身份 token、半套检查点）
+    一律按损坏记录拒绝，不猜测补值。"""
+    s0 = _draft(session_id="isn-drift-1")
+    repo.create(s0)
+    applying = _applying(s0, mutation_id="mut-drift-1", idempotency_key="ik-drift-1")
+    repo.save(applying, expected_version=0)
+
+    def overwrite_doc(session_id: str, payload: bytes) -> None:
+        conn = _raw(db_path)
+        try:
+            conn.execute(
+                "UPDATE intake_sessions SET canonical_document = ? WHERE session_id = ?",
+                (payload, session_id),
+            )
+        finally:
+            conn.close()
+
+    # 哈希大写漂移（仍保持 canonical JSON 书写）→ 拒绝。
+    upper_doc = encode_session(applying).decode("utf-8").replace(_PLAN_SHA, "A" * 64)
+    overwrite_doc("isn-drift-1", upper_doc.encode("utf-8"))
+    with pytest.raises(ConfigurationError) as exc:
+        repo.get("isn-drift-1")
+    assert exc.value.details == {"reason": "corrupt_stored_record"}
+
+    # 恢复原文档后：hero_version_id 被改写为路径穿越 token → 拒绝。
+    overwrite_doc("isn-drift-1", encode_session(applying))
+    tampered = encode_session(applying).decode("utf-8").replace('"hero_version_id":"hero-1"', '"hero_version_id":"../hero-1"')
+    overwrite_doc("isn-drift-1", tampered.encode("utf-8"))
+    with pytest.raises(ConfigurationError):
+        repo.get("isn-drift-1")
+
+    # 恢复原文档后：缺一个计划检查点键（半套）→ 拒绝。
+    overwrite_doc("isn-drift-1", encode_session(applying))
+    doc = json.loads(encode_session(applying))
+    doc.pop("hero_version_id")
+    partial = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    overwrite_doc("isn-drift-1", partial.encode("utf-8"))
+    with pytest.raises(ConfigurationError):
+        repo.get("isn-drift-1")
+
+    # 原文档恢复后仓库可正常读取（零永久破坏）。
+    overwrite_doc("isn-drift-1", encode_session(applying))
+    assert repo.get("isn-drift-1") == applying
+
+
+def _legacy_doc(session: IntakeSession) -> bytes:
+    """模拟旧版无 Apply 计划检查点键（hero_version_id / apply_plan_sha256）的
+    会话 canonical 文档（从当前 encode 产物去掉两个新键，仍为旧版 canonical）。"""
+    doc = json.loads(encode_session(session))
+    doc.pop("hero_version_id")
+    doc.pop("apply_plan_sha256")
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+
+
+def test_legacy_doc_without_apply_identity_remains_readable(repo, db_path) -> None:
+    """旧版 REVIEW/DRAFT 文档（无计划检查点键）继续可解码；检查点字段读为空。"""
+    s0 = _draft(session_id="isn-legacy-1")
+    repo.create(s0)
+    review = _clone(
+        s0,
+        version=1,
+        status=IntakeSessionStatus.REVIEW,
+        proposal=_proposal(),
+        proposal_ai_run_audit=AiRunAudit(
+            run_id="run-1",
+            profile_summary=FULL_SUMMARY,
+            status=AiRunAuditStatus.SUCCESS,
+            started_at=_T1,
+            finished_at=_T2,
+        ),
+    )
+    conn = _raw(db_path)
+    try:
+        conn.execute(
+            "UPDATE intake_sessions SET version = ?, mutation_id = ?, canonical_document = ?"
+            " WHERE session_id = ?",
+            (review.version, review.mutation_id, _legacy_doc(review), "isn-legacy-1"),
+        )
+    finally:
+        conn.close()
+    stored = repo.get("isn-legacy-1")
+    assert stored is not None
+    assert stored.status is IntakeSessionStatus.REVIEW
+    assert stored.hero_version_id is None
+    assert stored.apply_plan_sha256 is None
+    assert stored.product_key is None
+    assert stored.revision_id is None
+
+
+def test_legacy_applying_or_applied_doc_missing_checkpoint_fails_closed(
+    repo, db_path
+) -> None:
+    """旧版 APPLYING/APPLIED 文档缺计划检查点 → 按损坏记录 fail-closed。"""
+    s0 = _draft(session_id="isn-legacy-2")
+    repo.create(s0)
+    applying = _applying(s0, mutation_id="mut-legacy-1", idempotency_key="ik-legacy-1")
+    conn = _raw(db_path)
+    try:
+        conn.execute(
+            "UPDATE intake_sessions SET canonical_document = ? WHERE session_id = ?",
+            (_legacy_doc(applying), "isn-legacy-2"),
+        )
+    finally:
+        conn.close()
+    with pytest.raises(ConfigurationError) as exc:
+        repo.get("isn-legacy-2")
+    assert exc.value.details == {"reason": "corrupt_stored_record"}
 
 
 def test_get_by_mutation_id_missing_returns_none(repo) -> None:
@@ -514,8 +721,14 @@ def _applying(
     *,
     mutation_id: str,
     idempotency_key: str,
+    product_key: str = "camiseta-roja",
+    revision_id: str = "rev-1",
+    hero_version_id: str = "hero-1",
+    apply_plan_sha256: str = _PLAN_SHA,
 ) -> IntakeSession:
-    """把任意基础 Session 克隆为携带 Apply 身份的 APPLYING 会话（version+1）。"""
+    """把任意基础 Session 克隆为携带 Apply 计划检查点 + 恢复身份的 APPLYING 会话
+    （version+1）。默认计划身份与 ``test_full_apply_lifecycle_roundtrip`` 的
+    ``begin_apply`` 固定值保持一致。"""
     proposal = _proposal()
     audit = AiRunAudit(
         run_id=proposal.ai_run_id,
@@ -533,6 +746,10 @@ def _applying(
         proposal_ai_run_audit=audit,
         mutation_id=mutation_id,
         apply_idempotency_key=idempotency_key,
+        product_key=product_key,
+        revision_id=revision_id,
+        hero_version_id=hero_version_id,
+        apply_plan_sha256=apply_plan_sha256,
     )
 
 

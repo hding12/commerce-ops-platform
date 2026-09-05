@@ -74,6 +74,7 @@ _OPAQUE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
 _MACHINE_TOKEN_RE = re.compile(r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$")
 _VERSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _KEBAB_TOKEN_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 MAX_SESSION_ID = 128
 MAX_IDENTITY = 200
@@ -144,6 +145,22 @@ def _clean_kebab(value: object, *, field: str, max_length: int = 200) -> str:
     if len(lowered) > max_length or _KEBAB_TOKEN_RE.fullmatch(lowered) is None:
         _fail(field, "invalid_token", f"{field} must be lowercase ASCII kebab-case without spaces")
     return lowered
+
+
+def _clean_sha256(value: object, *, field: str) -> str:
+    """canonical Apply 计划哈希（``apply_plan_sha256``）：**只接受**恰好 64 位小写
+    十六进制，**绝不归一化/改写输入**。
+
+    与 ``application.contracts.revisions`` 的 sha256（先 strip 再小写归一）不同：
+    本值是计划身份的一部分，任何大小写/空白/长度漂移都必须 fail-closed ——
+    大写输入不会静默小写后当作同一计划。非 str / 非 64 位小写 hex（含空串、
+    大写、带空白、其它字符、长度不符）一律拒绝，reason ``invalid_sha256``，
+    details 不回显输入值。"""
+    if not isinstance(value, str):
+        _fail(field, "invalid_type", f"{field} must be a string")
+    if _SHA256_HEX_RE.fullmatch(value) is None:
+        _fail(field, "invalid_sha256", f"{field} must be 64 lowercase hexadecimal characters")
+    return value
 
 
 def _clean_identity(value: object, *, field: str) -> str:
@@ -988,9 +1005,11 @@ class IntakeSession:
     ``ai_run_audit``（当前/最近一次 AI Run 的最小审计，见 ``AiRunAudit``）／
     可选 ``proposal_ai_run_audit``（当前 Proposal 来源 SUCCESS 审计，随
     Proposal 一起整体替换，失败/取消不覆盖）／Apply 恢复身份
-    ``mutation_id`` + ``apply_idempotency_key``（begin_apply 时成对固定，
-    仅 APPLYING/APPLIED 允许；get_by_mutation_id 在 APPLYING 即可命中）／
-    Apply 成功后的 ``product_key`` / ``revision_id`` / 创建与更新时间。
+    Apply 计划身份 ``product_key`` / ``revision_id`` / ``hero_version_id`` /
+    ``apply_plan_sha256`` 与恢复身份 ``mutation_id`` +
+    ``apply_idempotency_key``（均在 begin_apply 时一次性固定；仅
+    APPLYING/APPLIED 允许；get_by_mutation_id 在 APPLYING 即可命中）／创建与
+    更新时间。
 
     ``input_text`` 与审计 ``raw_text`` 是**内部临时值**：不进入正式 Revision、
     公开错误或普通日志；本对象不提供 ``to_public``，``repr`` 只输出
@@ -1010,11 +1029,14 @@ class IntakeSession:
       （proposal None ⇔ proposal_ai_run_audit None）；
     - 非 AI_RUNNING ⇒ ai_run_id / resume_status 为 None，且 ai_run_audit 若
       存在必须为终态（非 running）；RUNNING 审计只允许在 AI_RUNNING；
-    - mutation_id 与 apply_idempotency_key 成对出现（不允许半套），只允许
-      APPLYING / APPLIED；APPLYING 时 product_key/revision_id 必须为 None；
-    - APPLIED 允许且要求 product_key / revision_id / mutation_id /
-      apply_idempotency_key 全部存在；``ai_run_audit`` 必须等于
-      ``proposal_ai_run_audit``（只永久保留最终 Apply 对应审计，不允许 None）；
+    - Apply 计划身份四项（product_key / revision_id / hero_version_id /
+      apply_plan_sha256）成套出现（不允许半套）；恢复身份 mutation_id 与
+      apply_idempotency_key 成对出现（不允许半套）；两者都只允许
+      APPLYING / APPLIED；其余状态全部必须为 None。APPLYING 与 APPLIED
+      均要求计划身份四项 + 恢复身份成对全部存在（APPLYING 崩溃检查点保留
+      到 APPLIED，mark_applied 不得替换计划身份）；
+    - APPLIED 额外要求 ``ai_run_audit`` 必须等于 ``proposal_ai_run_audit``
+      （只永久保留最终 Apply 对应审计，不允许 None）；
     - ``updated_at >= created_at``（单调）。
 
     所有变更（review.py）都返回 ``version+1`` 的新对象，永不原地修改。
@@ -1034,6 +1056,8 @@ class IntakeSession:
     input_text: str | None
     product_key: str | None
     revision_id: str | None
+    hero_version_id: str | None
+    apply_plan_sha256: str | None
     mutation_id: str | None
     apply_idempotency_key: str | None
     created_at: datetime
@@ -1056,6 +1080,8 @@ class IntakeSession:
         input_text: object = None,
         product_key: object = None,
         revision_id: object = None,
+        hero_version_id: object = None,
+        apply_plan_sha256: object = None,
         mutation_id: object = None,
         apply_idempotency_key: object = None,
         created_at: object = None,
@@ -1084,6 +1110,8 @@ class IntakeSession:
         cleaned_input_text = _clean_optional_long_text(input_text, field="input_text", max_length=MAX_INPUT_TEXT)
         cleaned_product_key = None if product_key is None else _clean_kebab(product_key, field="product_key")
         cleaned_revision_id = None if revision_id is None else _clean_opaque(revision_id, field="revision_id")
+        cleaned_hero_version_id = None if hero_version_id is None else _clean_opaque(hero_version_id, field="hero_version_id")
+        cleaned_apply_plan_sha256 = None if apply_plan_sha256 is None else _clean_sha256(apply_plan_sha256, field="apply_plan_sha256")
         cleaned_mutation_id = None if mutation_id is None else _clean_opaque(mutation_id, field="mutation_id")
         cleaned_apply_idem = None if apply_idempotency_key is None else _clean_opaque(apply_idempotency_key, field="apply_idempotency_key")
         cleaned_proposal_audit: AiRunAudit | None = None
@@ -1101,6 +1129,8 @@ class IntakeSession:
             cleaned_proposal_audit,
             cleaned_product_key,
             cleaned_revision_id,
+            cleaned_hero_version_id,
+            cleaned_apply_plan_sha256,
             cleaned_mutation_id,
             cleaned_apply_idem,
         )
@@ -1124,6 +1154,8 @@ class IntakeSession:
         object.__setattr__(self, "input_text", cleaned_input_text)
         object.__setattr__(self, "product_key", cleaned_product_key)
         object.__setattr__(self, "revision_id", cleaned_revision_id)
+        object.__setattr__(self, "hero_version_id", cleaned_hero_version_id)
+        object.__setattr__(self, "apply_plan_sha256", cleaned_apply_plan_sha256)
         object.__setattr__(self, "mutation_id", cleaned_mutation_id)
         object.__setattr__(self, "apply_idempotency_key", cleaned_apply_idem)
         object.__setattr__(self, "created_at", normalized_created)
@@ -1139,18 +1171,48 @@ class IntakeSession:
         proposal_ai_run_audit: "AiRunAudit | None",
         product_key: str | None,
         revision_id: str | None,
+        hero_version_id: str | None,
+        apply_plan_sha256: str | None,
         mutation_id: str | None,
         apply_idempotency_key: str | None,
     ) -> None:
         identity_partial = (mutation_id is None) != (apply_idempotency_key is None)
         if identity_partial:
-            _fail("status", "invalid_status_invariants", "mutation_id and apply_idempotency_key must be provided together")
+            _fail(
+                "status",
+                "invalid_status_invariants",
+                "mutation_id and apply_idempotency_key must be provided together",
+            )
         has_identity = mutation_id is not None
+        plan_identity = (product_key, revision_id, hero_version_id, apply_plan_sha256)
+        plan_partial = any(item is not None for item in plan_identity) and not all(
+            item is not None for item in plan_identity
+        )
+        if plan_partial:
+            _fail(
+                "status",
+                "invalid_status_invariants",
+                "apply plan identity fields must be provided as a complete set",
+            )
+        has_plan = all(item is not None for item in plan_identity)
         if has_identity and status not in (
             IntakeSessionStatus.APPLYING,
             IntakeSessionStatus.APPLIED,
         ):
-            _fail("status", "invalid_status_invariants", "apply identity is only allowed while applying or applied")
+            _fail(
+                "status",
+                "invalid_status_invariants",
+                "apply identity is only allowed while applying or applied",
+            )
+        if has_plan and status not in (
+            IntakeSessionStatus.APPLYING,
+            IntakeSessionStatus.APPLIED,
+        ):
+            _fail(
+                "status",
+                "invalid_status_invariants",
+                "apply plan identity is only allowed while applying or applied",
+            )
         if proposal is None:
             if proposal_ai_run_audit is not None:
                 _fail("status", "invalid_status_invariants", "proposal audit requires a proposal")
@@ -1176,23 +1238,48 @@ class IntakeSession:
                 _fail("status", "invalid_status_invariants", "ai_running requires a running ai run audit")
             if ai_run_audit.run_id != ai_run_id:
                 _fail("status", "invalid_status_invariants", "the running audit must match the current ai_run_id")
-        elif status in (IntakeSessionStatus.REVIEW, IntakeSessionStatus.NEEDS_REGENERATION, IntakeSessionStatus.APPLYING, IntakeSessionStatus.APPLIED):
+        elif status in (
+            IntakeSessionStatus.REVIEW,
+            IntakeSessionStatus.NEEDS_REGENERATION,
+            IntakeSessionStatus.APPLYING,
+            IntakeSessionStatus.APPLIED,
+        ):
             if proposal is None:
                 _fail("proposal", "invalid_status_invariants", "this status requires a proposal")
         if status is not IntakeSessionStatus.AI_RUNNING and (ai_run_id is not None or resume_status is not None):
             _fail("status", "invalid_status_invariants", "ai_run fields are only allowed while ai_running")
-        if ai_run_audit is not None and status is not IntakeSessionStatus.AI_RUNNING and ai_run_audit.status is AiRunAuditStatus.RUNNING:
+        if (
+            ai_run_audit is not None
+            and status is not IntakeSessionStatus.AI_RUNNING
+            and ai_run_audit.status is AiRunAuditStatus.RUNNING
+        ):
             _fail("status", "invalid_status_invariants", "a running audit is only allowed while ai_running")
         if status is IntakeSessionStatus.APPLYING:
             if not has_identity:
-                _fail("status", "invalid_status_invariants", "applying requires mutation_id and apply_idempotency_key")
-            if product_key is not None or revision_id is not None:
-                _fail("status", "invalid_status_invariants", "apply result ids are only recorded when applied")
+                _fail(
+                    "status",
+                    "invalid_status_invariants",
+                    "applying requires mutation_id and apply_idempotency_key",
+                )
+            if not has_plan:
+                _fail(
+                    "status",
+                    "invalid_status_invariants",
+                    "applying requires the frozen apply plan identity",
+                )
         if status is IntakeSessionStatus.APPLIED:
             if not has_identity:
-                _fail("status", "invalid_status_invariants", "applied requires mutation_id and apply_idempotency_key")
-            if product_key is None or revision_id is None:
-                _fail("status", "invalid_status_invariants", "applied requires product_key and revision_id")
+                _fail(
+                    "status",
+                    "invalid_status_invariants",
+                    "applied requires mutation_id and apply_idempotency_key",
+                )
+            if not has_plan:
+                _fail(
+                    "status",
+                    "invalid_status_invariants",
+                    "applied requires the frozen apply plan identity",
+                )
             pa = proposal_ai_run_audit
             if pa is None or ai_run_audit is None or ai_run_audit != pa:
                 _fail(
@@ -1200,8 +1287,6 @@ class IntakeSession:
                     "invalid_status_invariants",
                     "applied must keep only the SUCCESS audit of the final applied ai run",
                 )
-        elif product_key is not None or revision_id is not None:
-            _fail("status", "invalid_status_invariants", "apply result ids are only recorded when applied")
 
     def __repr__(self) -> str:
         return _redacted_repr(type(self).__name__)

@@ -384,14 +384,40 @@ def session(
     apply_idempotency_key: str | None = None,
     product_key: str | None = None,
     revision_id: str | None = None,
+    hero_version_id: str | None = None,
+    apply_plan_sha256: str | None = None,
 ) -> IntakeSession:
     effective_proposal: ProposalDraft | None = proposal
     if status in (IntakeSessionStatus.DRAFT, IntakeSessionStatus.ABANDONED):
         effective_proposal = None
+    is_applied = status is IntakeSessionStatus.APPLIED
     if effective_proposal is not None and proposal_ai_run_audit is None:
         proposal_ai_run_audit = success_audit(effective_proposal.ai_run_id)
-    if status is IntakeSessionStatus.APPLIED and ai_run_audit is None:
+    if is_applied and ai_run_audit is None:
         ai_run_audit = proposal_ai_run_audit
+    if status is IntakeSessionStatus.APPLYING:
+        # APPLYING 必须成套携带 Apply 计划检查点 + 恢复身份（fixture 自动补全）。
+        if mutation_id is None:
+            mutation_id = "mut-9001"
+        if apply_idempotency_key is None:
+            apply_idempotency_key = "ik-9001"
+        if product_key is None:
+            product_key = "calzas-rojas"
+        if revision_id is None:
+            revision_id = "rev-9001"
+        if hero_version_id is None:
+            hero_version_id = "hero-9001"
+        if apply_plan_sha256 is None:
+            apply_plan_sha256 = "a" * 64
+    elif is_applied:
+        if product_key is None:
+            product_key = "calzas-rojas"
+        if revision_id is None:
+            revision_id = "rev-9001"
+        if hero_version_id is None:
+            hero_version_id = "hero-9001"
+        if apply_plan_sha256 is None:
+            apply_plan_sha256 = "a" * 64
     return IntakeSession(
         session_id=session_id,
         created_by="user-42",
@@ -408,6 +434,8 @@ def session(
         apply_idempotency_key=apply_idempotency_key,
         product_key=product_key,
         revision_id=revision_id,
+        hero_version_id=hero_version_id,
+        apply_plan_sha256=apply_plan_sha256,
         created_at=T0,
         updated_at=T1,
     )

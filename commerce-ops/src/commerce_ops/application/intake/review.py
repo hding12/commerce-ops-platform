@@ -22,11 +22,15 @@ SQLite / Web / Worker。本模块提供：
   （清空类型字段与维度、进入 NEEDS_REGENERATION、禁止 Apply）；
   ``refresh_validation``（由确定性校验器刷新 Proposal 级问题码）。
 - Apply 生命周期：``begin_apply``（仅 REVIEW 且 Proposal Error 为零，显式接收
-  ``mutation_id`` + ``idempotency_key`` 并在 APPLYING 保存为 Apply 恢复身份）、
-  ``mark_applied``（APPLYING → APPLIED 补记 product_key/revision_id；不得首次
-  引入/替换 mutation_id；**只永久保留最终 Apply 对应 Proposal 来源 SUCCESS
-  审计** —— 重新生成失败不会覆盖它）、``clear_input_text``（APPLIED 后清空
-  临时 input_text）、``abandon_session``（清理最近 Run 审计，保留来源审计）。
+  ``product_key`` / ``revision_id`` / ``hero_version_id`` /
+  ``apply_plan_sha256`` 与 ``mutation_id`` / ``idempotency_key``，在进入
+  APPLYING 的**同一次** version+1 变更中固定为 Apply 计划身份 + 恢复身份，
+  使 Product pending 落库前的崩溃重试只能重建同一计划）、``mark_applied``
+  （APPLYING → APPLIED；只接受与已固定 plan 身份完全一致的
+  product_key/revision_id，**不得替换**计划身份或 mutation_id；只永久保留
+  最终 Apply 对应 Proposal 来源 SUCCESS 审计 —— 重新生成失败不会覆盖它）、
+  ``clear_input_text``（APPLIED 后清空临时 input_text）、
+  ``abandon_session``（清理最近 Run 审计，保留来源审计）。
   AI_RUNNING / APPLYING / APPLIED / ABANDONED 后一切编辑与再次生命周期变更
   均 fail-closed。
 - ``diagnose_structure``：只读、确定性的结构诊断（媒体覆盖），供 UI/测试使用，
@@ -65,6 +69,7 @@ from .contracts import (
     ProposalDraft,
     ProposalDimension,
     ProposalField,
+    _clean_kebab,
     _clean_machine,
     _clean_opaque,
     _coerce_enum,
@@ -146,6 +151,8 @@ def _rebuild(session: IntakeSession, *, at: object | None = None, **fields: obje
         "input_text": session.input_text,
         "product_key": session.product_key,
         "revision_id": session.revision_id,
+        "hero_version_id": session.hero_version_id,
+        "apply_plan_sha256": session.apply_plan_sha256,
         "mutation_id": session.mutation_id,
         "apply_idempotency_key": session.apply_idempotency_key,
         "created_at": session.created_at,
@@ -1193,17 +1200,26 @@ def begin_apply(
     *,
     mutation_id: object,
     idempotency_key: object,
+    product_key: object,
+    revision_id: object,
+    hero_version_id: object,
+    apply_plan_sha256: object,
     at: object = None,
 ) -> IntakeSession:
     """受理一次 Apply：REVIEW（且 Proposal Error 为零）→ APPLYING。
 
-    Apply 恢复身份在此时显式接收并保存：``mutation_id`` 与 ``idempotency_key``
-    （两者成对，其它状态禁止携带），使 ``IntakeSessionRepository.get_by_mutation_id``
-    在 APPLYING 即可命中、重放编排以相同 identity 判幂等；错误 identity
-    （非法 token / 半套）一律 fail-closed。``product_key`` / ``revision_id``
-    只允许在 ``mark_applied`` 补记。NEEDS_REGENERATION / AI 运行中 / 终态
-    一律拒绝；重复 begin 拒绝。
-    """
+    在进入 APPLYING 的**同一次** version+1 变更中一次性固定最小 Apply 计划
+    检查点：正式 ``product_key`` / ``revision_id`` / ``hero_version_id`` 与
+    canonical ``apply_plan_sha256``（覆盖 Product snapshot、SKU intent、Hero
+    intent、mutation/context 的计划哈希），以及 Apply 恢复身份
+    ``mutation_id`` 与 ``idempotency_key``（两者成对，其它状态禁止携带）。
+    此后 ``IntakeSessionRepository.get_by_mutation_id`` 在 APPLYING 即可命中，
+    重放编排必须按已保存的 product_key 重建计划并严格核对哈希；不同计划身份、
+    不同哈希或不同 mutation/idempotency 的重试一律在任何正式写入前 fail-closed。
+
+    四元计划身份 + 恢复身份成对都必须存在，且只允许 APPLYING/APPLIED 携带；
+    非法 token / 半套 / 非 64 位小写十六进制 sha / APPLYING 后重复 begin 一律
+    拒绝。NEEDS_REGENERATION / AI 运行中 / 终态拒绝。"""
     if session.status is not IntakeSessionStatus.REVIEW:
         raise _invalid_state("apply requires a REVIEW session", reason="requires_review")
     proposal = _proposal_of(session)
@@ -1215,6 +1231,10 @@ def begin_apply(
         status=IntakeSessionStatus.APPLYING,
         mutation_id=_clean_id(mutation_id, "mutation_id"),
         apply_idempotency_key=_clean_id(idempotency_key, "idempotency_key"),
+        product_key=product_key,
+        revision_id=revision_id,
+        hero_version_id=hero_version_id,
+        apply_plan_sha256=apply_plan_sha256,
     )
 
 
@@ -1225,30 +1245,51 @@ def mark_applied(
     revision_id: object,
     at: object = None,
 ) -> IntakeSession:
-    """Product Apply 成功后记录 APPLIED 终态（product_key / revision_id）。
+    """Product Apply 成功后记录 APPLIED 终态。
 
-    **不得首次引入或替换 mutation_id**：mutation_id 与 idempotency_key 已在
-    ``begin_apply`` 固定并随 APPLYING 保存（本函数不接收 mutation_id，从 API
-    上杜绝改写）；重放编排以同一 identity 判幂等，错误 identity fail-closed。
+    **不得首次引入或替换计划身份/恢复身份**：product_key / revision_id /
+    hero_version_id / apply_plan_sha256 与 mutation_id / idempotency_key 已在
+    ``begin_apply`` 固定并随 APPLYING 保存。本函数只接受**与已固定 plan 身份
+    完全一致**（按同一清洗规则归一后相等）的 product_key / revision_id —— 任何
+    漂移（替换攻击 / 重放错误身份）在**不产生任何状态变更**的前提下抛
+    ``InvalidStateError``（reason ``apply_identity_mismatch``），不回显调用方
+    传入值。本函数从 API 上不接收 mutation_id 或 hero/plan 字段，杜绝改写。
 
     审计（plan §9.5「AI Run 留存」+ Codex follow-up #2）：当前 Proposal 来源
     SUCCESS 审计（``proposal_ai_run_audit``）始终保留 —— 即使最后一次重新生成
     失败（FAILED 最近 run 审计）也不能覆盖它；``ai_run_audit`` 归一为同一来源
     审计（只永久保留最终 Apply 对应审计）。``input_text`` 不在此处清除（由编排
-    方在资料落盘后调用 ``clear_input_text``）。
-    """
+    方在资料落盘后调用 ``clear_input_text``）。"""
     if session.status is not IntakeSessionStatus.APPLYING:
-        raise _invalid_state("session must be APPLYING before recording apply results", reason="requires_applying")
+        raise _invalid_state(
+            "session must be APPLYING before recording apply results",
+            reason="requires_applying",
+        )
+    cleaned_product_key = _clean_kebab(product_key, field="product_key")
+    cleaned_revision_id = _clean_opaque(revision_id, field="revision_id")
+    if (
+        cleaned_product_key != session.product_key
+        or cleaned_revision_id != session.revision_id
+    ):
+        raise _invalid_state(
+            "the applied result identity must match the frozen apply plan identity",
+            reason="apply_identity_mismatch",
+        )
     proposal = _proposal_of(session)
     source_audit = session.proposal_ai_run_audit
-    if source_audit is None or source_audit.status is not AiRunAuditStatus.SUCCESS or source_audit.run_id != proposal.ai_run_id:
-        raise _invalid_state("applied requires the SUCCESS audit of the final applied ai run", reason="missing_source_audit")
+    if (
+        source_audit is None
+        or source_audit.status is not AiRunAuditStatus.SUCCESS
+        or source_audit.run_id != proposal.ai_run_id
+    ):
+        raise _invalid_state(
+            "applied requires the SUCCESS audit of the final applied ai run",
+            reason="missing_source_audit",
+        )
     return _rebuild(
         session,
         at=at,
         status=IntakeSessionStatus.APPLIED,
-        product_key=product_key,
-        revision_id=revision_id,
         ai_run_audit=source_audit,
     )
 

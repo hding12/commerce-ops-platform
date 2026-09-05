@@ -47,6 +47,36 @@ T0 = datetime(2026, 9, 5, 9, 0, 0, tzinfo=UTC)
 T1 = datetime(2026, 9, 5, 9, 5, 0, tzinfo=UTC)
 T2 = datetime(2026, 9, 5, 9, 10, 0, tzinfo=UTC)
 
+# Apply 计划检查点的固定 fixture 值（begin_apply 与 mark_applied 共用同一身份）。
+_PLAN_PRODUCT_KEY = "camiseta-roja"
+_PLAN_REVISION_ID = "rev_1"
+_PLAN_HERO_VERSION_ID = "hero_1"
+_PLAN_SHA = "a" * 64
+
+
+def begin_apply_with_plan(
+    session: IntakeSession,
+    *,
+    mutation_id: str = "mut_1",
+    idempotency_key: str = "ik_1",
+    product_key: str = _PLAN_PRODUCT_KEY,
+    revision_id: str = _PLAN_REVISION_ID,
+    hero_version_id: str = _PLAN_HERO_VERSION_ID,
+    apply_plan_sha256: str = _PLAN_SHA,
+    at: object = None,
+) -> IntakeSession:
+    """以 fixture 默认计划身份调用 begin_apply（测试可覆盖单个身份制造漂移）。"""
+    return review_mod.begin_apply(
+        session,
+        mutation_id=mutation_id,
+        idempotency_key=idempotency_key,
+        product_key=product_key,
+        revision_id=revision_id,
+        hero_version_id=hero_version_id,
+        apply_plan_sha256=apply_plan_sha256,
+        at=at,
+    )
+
 
 def canon(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -177,6 +207,7 @@ def session(*, proposal: ProposalDraft | None = None, status: object = None, ver
     proposal_audit = effective_kw.pop("proposal_ai_run_audit", None)
     explicit_audit = effective_kw.pop("ai_run_audit", None)
     is_applied = resolved_status is IntakeSessionStatus.APPLIED or resolved_status == "applied"
+    is_apply_state = is_applied or resolved_status is IntakeSessionStatus.APPLYING or resolved_status == "applying"
     if effective_proposal is not None and proposal_audit is None:
         proposal_audit = _success_audit(effective_proposal.ai_run_id)
     if proposal_audit is not None:
@@ -185,9 +216,14 @@ def session(*, proposal: ProposalDraft | None = None, status: object = None, ver
         effective_kw["ai_run_audit"] = explicit_audit
     elif is_applied and proposal_audit is not None:
         effective_kw["ai_run_audit"] = proposal_audit
-    if is_applied:
+    if is_apply_state:
+        # APPLYING/APPLIED 必须成套携带计划身份 + 恢复身份（fixture 自动补全）。
         effective_kw.setdefault("mutation_id", "mut_1")
         effective_kw.setdefault("apply_idempotency_key", "ik_1")
+        effective_kw.setdefault("product_key", "camiseta-roja")
+        effective_kw.setdefault("revision_id", "rev_1")
+        effective_kw.setdefault("hero_version_id", "hero_1")
+        effective_kw.setdefault("apply_plan_sha256", "a" * 64)
     return IntakeSession(
         session_id="isn_1",
         created_by="user-42",
@@ -675,7 +711,7 @@ def test_apply_is_forbidden_after_type_switch() -> None:
     base = review_session(version=1)
     switched = review_mod.switch_product_type(base, product_type_key="pants", adapter_version="v2", at=T1)
     with pytest.raises(InvalidStateError):
-        review_mod.begin_apply(switched, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
+        begin_apply_with_plan(switched, at=T1)
 
 
 # ---------------------------------------------------------------------------
@@ -694,47 +730,143 @@ def test_refresh_validation_updates_stored_issues() -> None:
 
 def test_begin_apply_requires_review_and_no_errors() -> None:
     base = review_session(version=1)
-    applying = review_mod.begin_apply(base, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
+    applying = begin_apply_with_plan(base, at=T1)
     assert applying.status is IntakeSessionStatus.APPLYING
     assert applying.proposal is not None
     # 有错误时拒绝
     with_errors = review_mod.refresh_validation(base, errors=("missing_hero",), at=T1)
     with pytest.raises(InvalidStateError) as exc:
-        review_mod.begin_apply(with_errors, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
+        begin_apply_with_plan(with_errors, at=T1)
     assert exc.value.details["reason"] == "proposal_has_errors"
     # NEEDS_REGENERATION 不可 Apply
     switched = review_mod.switch_product_type(base, product_type_key="pants", adapter_version="v2", at=T1)
     with pytest.raises(InvalidStateError):
-        review_mod.begin_apply(switched, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
-    # 重复 begin 拒绝
+        begin_apply_with_plan(switched, at=T1)
+    # 重复 begin 拒绝（APPLYING 崩溃恢复只能重放，不能再次 begin）
     with pytest.raises(InvalidStateError):
-        review_mod.begin_apply(applying, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
+        begin_apply_with_plan(applying, at=T1)
 
 
-def test_mark_applied_records_apply_ids() -> None:
+def test_begin_apply_freezes_plan_checkpoint_in_single_cas() -> None:
+    """REVIEW -> APPLYING 的同一次 version+1 变更固定六项身份（计划四项 + 恢复
+    身份成对）；崩溃后读取到的只能是同一计划。"""
+    base = review_session(version=3)
+    applying = begin_apply_with_plan(base, at=T1)
+    assert applying.status is IntakeSessionStatus.APPLYING
+    assert applying.version == base.version + 1
+    assert (
+        applying.product_key,
+        applying.revision_id,
+        applying.hero_version_id,
+        applying.apply_plan_sha256,
+    ) == (_PLAN_PRODUCT_KEY, _PLAN_REVISION_ID, _PLAN_HERO_VERSION_ID, _PLAN_SHA)
+    assert applying.mutation_id == "mut_1"
+    assert applying.apply_idempotency_key == "ik_1"
+    assert base.hero_version_id is None
+    assert base.apply_plan_sha256 is None
+    # 计划身份与恢复身份成对出现且不可半套：构造器级别已保证。
+
+
+def test_begin_apply_rejects_invalid_plan_identity() -> None:
     base = review_session(version=1)
-    applying = review_mod.begin_apply(base, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
-    applied = review_mod.mark_applied(applying, product_key="camiseta-roja", revision_id="rev_1", at=T2)
+    with pytest.raises(InvalidArgumentError) as exc:
+        begin_apply_with_plan(base, product_key="Camiseta Roja", at=T1)
+    assert exc.value.details["reason"] == "invalid_token"
+    with pytest.raises(InvalidArgumentError):
+        begin_apply_with_plan(base, revision_id="../bad", at=T1)
+    with pytest.raises(InvalidArgumentError):
+        begin_apply_with_plan(base, hero_version_id="bad id", at=T1)
+    # 哈希只接受 64 位小写十六进制，绝不归一化（大写即拒绝）。
+    with pytest.raises(InvalidArgumentError) as exc:
+        begin_apply_with_plan(base, apply_plan_sha256="A" * 64, at=T1)
+    assert exc.value.details == {"field": "apply_plan_sha256", "reason": "invalid_sha256"}
+    with pytest.raises(InvalidArgumentError):
+        begin_apply_with_plan(base, apply_plan_sha256="a" * 63, at=T1)
+    with pytest.raises(InvalidArgumentError):
+        begin_apply_with_plan(base, apply_plan_sha256="a" * 64 + " ", at=T1)
+    with pytest.raises(InvalidArgumentError):
+        begin_apply_with_plan(base, apply_plan_sha256="g" * 64, at=T1)
+    # 失败无半状态：仍为 REVIEW、无任何计划/恢复身份。
+    assert base.status is IntakeSessionStatus.REVIEW
+    assert base.product_key is None and base.mutation_id is None
+
+
+def test_mark_applied_records_apply_ids_and_keeps_checkpoint() -> None:
+    base = review_session(version=1)
+    applying = begin_apply_with_plan(base, at=T1)
+    applied = review_mod.mark_applied(applying, product_key=_PLAN_PRODUCT_KEY, revision_id=_PLAN_REVISION_ID, at=T2)
     assert applied.status is IntakeSessionStatus.APPLIED
-    assert applied.product_key == "camiseta-roja"
-    assert applied.revision_id == "rev_1"
+    assert applied.product_key == _PLAN_PRODUCT_KEY
+    assert applied.revision_id == _PLAN_REVISION_ID
+    assert applied.hero_version_id == _PLAN_HERO_VERSION_ID
+    assert applied.apply_plan_sha256 == _PLAN_SHA
     assert applied.mutation_id == "mut_1"
+    assert applied.apply_idempotency_key == "ik_1"
     with pytest.raises(InvalidStateError):
-        review_mod.mark_applied(base, product_key="camiseta-roja", revision_id="rev_1", at=T2)
+        review_mod.mark_applied(base, product_key=_PLAN_PRODUCT_KEY, revision_id=_PLAN_REVISION_ID, at=T2)
+
+
+def test_mark_applied_rejects_result_identity_drift() -> None:
+    """替换攻击 / 重放错误身份：mark_applied 只能接受与固定计划身份完全一致的
+    product_key/revision_id；任何漂移在零状态变更下 fail-closed。"""
+    base = review_session(version=3)
+    applying = begin_apply_with_plan(base, at=T1)
+    assert applying.version == 4
+    # 不同的 product_key（替换攻击）→ 拒绝，不产生任何新版本/状态变更。
+    with pytest.raises(InvalidStateError) as exc:
+        review_mod.mark_applied(applying, product_key="otra-camiseta", revision_id=_PLAN_REVISION_ID, at=T2)
+    assert exc.value.details["reason"] == "apply_identity_mismatch"
+    assert applying.status is IntakeSessionStatus.APPLYING
+    assert applying.version == 4
+    # 不同的 revision_id → 拒绝。
+    with pytest.raises(InvalidStateError) as exc:
+        review_mod.mark_applied(applying, product_key=_PLAN_PRODUCT_KEY, revision_id="rev_999", at=T2)
+    assert exc.value.details["reason"] == "apply_identity_mismatch"
+    # 半套（只漂移一个字段）同样拒绝。
+    with pytest.raises(InvalidStateError):
+        review_mod.mark_applied(applying, product_key="otra-camiseta", revision_id="rev_999", at=T2)
+    assert applying.status is IntakeSessionStatus.APPLYING
+    # 正确身份仍然成功（漂移尝试没有破坏会话）。
+    applied = review_mod.mark_applied(applying, product_key=_PLAN_PRODUCT_KEY, revision_id=_PLAN_REVISION_ID, at=T2)
+    assert applied.status is IntakeSessionStatus.APPLIED
+    assert applied.product_key == _PLAN_PRODUCT_KEY
+
+
+def test_mark_applied_cannot_introduce_mutation_or_plan_identity() -> None:
+    """mark_applied 的 API 不接收 mutation_id / hero_version_id /
+    apply_plan_sha256 —— 从签名上杜绝改写计划/恢复身份。"""
+    base = review_session(version=1)
+    applying = begin_apply_with_plan(base, at=T1)
+    with pytest.raises(TypeError):
+        review_mod.mark_applied(  # type: ignore[call-arg]
+            applying,
+            product_key=_PLAN_PRODUCT_KEY,
+            revision_id=_PLAN_REVISION_ID,
+            mutation_id="mut_evil",
+            at=T2,
+        )
+    with pytest.raises(TypeError):
+        review_mod.mark_applied(  # type: ignore[call-arg]
+            applying,
+            product_key=_PLAN_PRODUCT_KEY,
+            revision_id=_PLAN_REVISION_ID,
+            apply_plan_sha256="b" * 64,
+            at=T2,
+        )
 
 
 def test_apply_lifecycle_replay_via_cas_semantics() -> None:
     # 从 APPLYING 崩溃恢复：不能再次 begin_apply，只能 mark_applied
     base = review_session(version=3)
-    applying = review_mod.begin_apply(base, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
+    applying = begin_apply_with_plan(base, at=T1)
     assert applying.version == 4
     # 模拟 save CAS：expected=3 成功
     assert applying.version == 4
     # 同一次 APPLYING 只能被补记一次终态
-    applied = review_mod.mark_applied(applying, product_key="camiseta-roja", revision_id="rev_1", at=T2)
+    applied = review_mod.mark_applied(applying, product_key=_PLAN_PRODUCT_KEY, revision_id=_PLAN_REVISION_ID, at=T2)
     assert applied.version == 5
     with pytest.raises(InvalidStateError):
-        review_mod.mark_applied(applied, product_key="camiseta-roja", revision_id="rev_1", at=T2)
+        review_mod.mark_applied(applied, product_key=_PLAN_PRODUCT_KEY, revision_id=_PLAN_REVISION_ID, at=T2)
 
 
 def test_edits_after_applied_or_abandoned_fail_closed() -> None:
@@ -947,15 +1079,18 @@ def test_audit_replacement_and_applied_keeps_only_final_run() -> None:
     assert failed3.proposal_ai_run_audit.run_id == "run_2"
     assert failed3.proposal.ai_run_id == "run_2"
     # Apply 旧稿：APPLIED 强制保留该来源审计（不允许丢失/None）
-    applying = review_mod.begin_apply(failed3, mutation_id="mut_1", idempotency_key="ik_1", at=T2)
+    applying = begin_apply_with_plan(failed3, at=T2)
     assert applying.mutation_id == "mut_1"
     assert applying.apply_idempotency_key == "ik_1"
+    assert applying.product_key == _PLAN_PRODUCT_KEY
     applied = review_mod.mark_applied(
-        applying, product_key="camiseta-roja", revision_id="rev_1", at=T2
+        applying, product_key=_PLAN_PRODUCT_KEY, revision_id=_PLAN_REVISION_ID, at=T2
     )
     assert applied.proposal_ai_run_audit.status is AiRunAuditStatus.SUCCESS
     assert applied.proposal_ai_run_audit.run_id == "run_2"
     assert applied.ai_run_audit is applied.proposal_ai_run_audit
+    assert applied.hero_version_id == _PLAN_HERO_VERSION_ID
+    assert applied.apply_plan_sha256 == _PLAN_SHA
 
 
 
@@ -965,9 +1100,9 @@ def test_applied_keeps_success_audit_of_final_run_and_input_text() -> None:
     ok = review_mod.finish_ai_run_success(
         running, run_id="run_1", proposal=proposal(ai_run_id="run_1"), raw_text="final raw", at=T2
     )
-    applying = review_mod.begin_apply(ok, mutation_id="mut_1", idempotency_key="ik_1", at=T2)
+    applying = begin_apply_with_plan(ok, at=T2)
     applied = review_mod.mark_applied(
-        applying, product_key="camiseta-roja", revision_id="rev_1", at=T2
+        applying, product_key=_PLAN_PRODUCT_KEY, revision_id=_PLAN_REVISION_ID, at=T2
     )
     audit = applied.ai_run_audit
     assert audit is not None
@@ -977,6 +1112,11 @@ def test_applied_keeps_success_audit_of_final_run_and_input_text() -> None:
     assert applied.proposal_ai_run_audit is audit
     assert applied.mutation_id == "mut_1"
     assert applied.apply_idempotency_key == "ik_1"
+    # 计划检查点完整保留到 APPLIED。
+    assert applied.product_key == _PLAN_PRODUCT_KEY
+    assert applied.revision_id == _PLAN_REVISION_ID
+    assert applied.hero_version_id == _PLAN_HERO_VERSION_ID
+    assert applied.apply_plan_sha256 == _PLAN_SHA
     assert applied.input_text == "Texto final"
 
 
@@ -988,9 +1128,9 @@ def test_clear_input_text_requires_applied_and_clears() -> None:
     assert exc.value.details["reason"] == "requires_applied"
     running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
     ok = review_mod.finish_ai_run_success(running, run_id="run_1", proposal=proposal(ai_run_id="run_1"), at=T2)
-    applying = review_mod.begin_apply(ok, at=T2, mutation_id="mut_1", idempotency_key="ik_1")
+    applying = begin_apply_with_plan(ok, at=T2)
     applied = review_mod.mark_applied(
-        applying, product_key="camiseta-roja", revision_id="rev_1", at=T2
+        applying, product_key=_PLAN_PRODUCT_KEY, revision_id=_PLAN_REVISION_ID, at=T2
     )
     assert applied.input_text == "Texto"
     assert applied.ai_run_audit is not None
@@ -1181,7 +1321,16 @@ def test_operations_require_monotonic_time() -> None:
 def test_begin_apply_rejects_bad_identity_tokens() -> None:
     base = review_session(version=1)
     with pytest.raises(InvalidArgumentError) as exc:
-        review_mod.begin_apply(base, mutation_id="bad id", idempotency_key="ik_1", at=T1)
+        review_mod.begin_apply(
+            base,
+            mutation_id="bad id",
+            idempotency_key="ik_1",
+            product_key=_PLAN_PRODUCT_KEY,
+            revision_id=_PLAN_REVISION_ID,
+            hero_version_id=_PLAN_HERO_VERSION_ID,
+            apply_plan_sha256=_PLAN_SHA,
+            at=T1,
+        )
     assert exc.value.details["reason"] == "invalid_token"
     with pytest.raises(InvalidArgumentError):
-        review_mod.begin_apply(base, mutation_id="mut_1", idempotency_key="../bad", at=T1)
+        begin_apply_with_plan(base, mutation_id="mut_1", idempotency_key="../bad", at=T1)

@@ -150,6 +150,8 @@ def session_obj(**kw: object) -> dict[str, object]:
         "resume_status": None,
         "product_key": None,
         "revision_id": None,
+        "hero_version_id": None,
+        "apply_plan_sha256": None,
         "mutation_id": None,
         "created_at": "2026-09-05T09:00:00+00:00",
         "updated_at": "2026-09-05T09:30:00+00:00",
@@ -502,3 +504,121 @@ def test_null_optional_fields_roundtrip() -> None:
     assert session.source_revision_id == "rev_9"
     assert session.ai_run_audit is not None
     assert intake_codec.encode_session(session) == payload
+
+
+# ---------------------------------------------------------------------------
+# Apply 计划检查点（S3-03D 收紧）：APPLYING/APPLIED 保存并保留四项计划身份
+# ---------------------------------------------------------------------------
+
+
+def _applying_obj(**overrides: object) -> dict[str, object]:
+    out = session_obj(
+        status="applying",
+        product_key="camiseta-roja",
+        revision_id="rev_1",
+        hero_version_id="hero_1",
+        apply_plan_sha256="a" * 64,
+        mutation_id="mut_1",
+        apply_idempotency_key="ik_1",
+        ai_run_audit=audit_obj(),
+    )
+    out.update(overrides)
+    return out
+
+
+def test_applying_checkpoint_roundtrips_canonically() -> None:
+    """APPLYING 崩溃检查点（正式身份 + 计划哈希 + 恢复身份）canonical 逐字节往返。"""
+    payload = canon(_applying_obj()).encode("utf-8")
+    session = intake_codec.decode_session(payload)
+    assert session.status.value == "applying"
+    assert session.product_key == "camiseta-roja"
+    assert session.revision_id == "rev_1"
+    assert session.hero_version_id == "hero_1"
+    assert session.apply_plan_sha256 == "a" * 64
+    assert session.mutation_id == "mut_1"
+    assert session.apply_idempotency_key == "ik_1"
+    assert intake_codec.encode_session(session) == payload
+
+
+def test_applied_checkpoint_is_retained_and_roundtrips() -> None:
+    """APPLIED 仍成套保留计划检查点（不因终态而丢弃）。"""
+    payload = canon(
+        session_obj(
+            status="applied",
+            product_key="camiseta-roja",
+            revision_id="rev_1",
+            hero_version_id="hero_1",
+            apply_plan_sha256="b" * 64,
+            mutation_id="mut_1",
+            apply_idempotency_key="ik_1",
+            ai_run_audit=audit_obj(),
+        )
+    ).encode("utf-8")
+    session = intake_codec.decode_session(payload)
+    assert session.status.value == "applied"
+    assert session.apply_plan_sha256 == "b" * 64
+    assert session.hero_version_id == "hero_1"
+    assert session.ai_run_audit == session.proposal_ai_run_audit
+    assert intake_codec.encode_session(session) == payload
+
+
+def _strip_checkpoint_keys(payload: bytes) -> bytes:
+    doc = json.loads(payload)
+    doc.pop("hero_version_id")
+    doc.pop("apply_plan_sha256")
+    return canon(doc).encode("utf-8")
+
+
+def test_legacy_docs_without_apply_checkpoint_still_decode_for_non_apply_states() -> None:
+    """旧版（无计划检查点键）REVIEW/DRAFT 文档继续可解码；缺字段不猜测补值。"""
+    full = canon(session_obj(status="review", version=3)).encode("utf-8")
+    legacy = _strip_checkpoint_keys(full)
+    decoded = intake_codec.decode_session(legacy)
+    assert decoded.status.value == "review"
+    assert decoded.hero_version_id is None
+    assert decoded.apply_plan_sha256 is None
+    assert decoded.product_key is None
+    assert decoded == intake_codec.decode_session(full)
+    # draft 也一样（无 Apply 身份状态）。
+    draft_full = canon(
+        session_obj(status="draft", version=0, proposal=None, proposal_ai_run_audit=None)
+    ).encode("utf-8")
+    assert intake_codec.decode_session(_strip_checkpoint_keys(draft_full)).status.value == "draft"
+
+
+def test_legacy_applying_doc_missing_checkpoint_fails_closed() -> None:
+    """旧 APPLYING 文档缺计划检查点 → 整体拒绝（reason 稳定），不猜测补值。"""
+    payload = canon(_applying_obj()).encode("utf-8")
+    legacy = _strip_checkpoint_keys(payload)
+    with pytest.raises(InvalidArgumentError) as exc:
+        intake_codec.decode_session(legacy)
+    assert exc.value.details == {
+        "field": "session.status",
+        "reason": "missing_apply_checkpoint",
+    }
+
+
+def test_checkpoint_identity_or_hash_drift_in_doc_fails_closed() -> None:
+    """文档内计划检查点出现非法漂移（大写/非 hex 哈希、非法身份 token）→ 拒绝。"""
+    base = canon(_applying_obj()).encode("utf-8")
+    # 哈希大小写漂移（不做归一化）→ invalid_sha256。
+    upper = base.replace(
+        b'"apply_plan_sha256":"' + b"a" * 64 + b'"',
+        b'"apply_plan_sha256":"' + b"A" * 64 + b'"',
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        intake_codec.decode_session(upper)
+    assert exc.value.details == {"field": "apply_plan_sha256", "reason": "invalid_sha256"}
+    # hero_version_id 路径穿越 token → invalid_token。
+    traversed = base.replace(b'"hero_version_id":"hero_1"', b'"hero_version_id":"../hero_1"')
+    with pytest.raises(InvalidArgumentError) as exc:
+        intake_codec.decode_session(traversed)
+    assert exc.value.details == {"field": "hero_version_id", "reason": "invalid_token"}
+    # 半套检查点（缺一个键）→ 键集不匹配，unknown_field。
+    doc = json.loads(base)
+    doc.pop("hero_version_id")
+    with pytest.raises(InvalidArgumentError) as exc:
+        intake_codec.decode_session(canon(doc).encode("utf-8"))
+    assert exc.value.details["reason"] == "unknown_field"
+    # 原文档不受影响，仍可解码。
+    assert intake_codec.decode_session(base).hero_version_id == "hero_1"

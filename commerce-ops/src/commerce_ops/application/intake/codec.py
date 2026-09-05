@@ -16,6 +16,12 @@ canonical JSON 规则（冻结）：
   摘要 / 终态 / 起止时间 / errors·warnings / 模型 raw_text）。它们只进
   SQLite canonical JSON（供页面刷新恢复与质量评估），**不进入**正式
   Revision / 公开错误 / 普通日志；
+- 会话文档还保存 Apply 计划检查点四项：``product_key`` /
+  ``revision_id`` / ``hero_version_id`` / ``apply_plan_sha256``（仅
+  APPLYING/APPLIED 成套携带）。
+  ``decode_session`` 对**旧版**无这两个新键的文档只做向前兼容：状态无需
+  计划检查点（非 APPLYING/APPLIED）时按旧键集解码并逐字节复核，旧
+  APPLYING/APPLIED 文档缺计划检查点一律 fail-closed，不猜测补值；
 - 结构化字段值 ``value_json`` 以**字符串**内嵌（其本身也是 canonical JSON
   object 文本，由 DTO 构造校验）。
 
@@ -50,6 +56,7 @@ from .contracts import (
     DraftVariant,
     EvidenceItem,
     IntakeSession,
+    IntakeSessionStatus,
     ProposalDimension,
     ProposalDraft,
     ProposalField,
@@ -70,6 +77,8 @@ _SESSION_KEYS = frozenset(
         "resume_status",
         "product_key",
         "revision_id",
+        "hero_version_id",
+        "apply_plan_sha256",
         "mutation_id",
         "apply_idempotency_key",
         "created_at",
@@ -147,7 +156,22 @@ _EVIDENCE_KEYS = frozenset({"evidence_type", "source_id", "summary_zh"})
 _CONTROLLED_KEYS = frozenset({"code", "label_es"})
 
 _NULLABLE_STR_KEYS = frozenset(
-    {"source_revision_id", "ai_run_id", "resume_status", "product_key", "revision_id", "mutation_id"}
+    {
+        "source_revision_id",
+        "ai_run_id",
+        "resume_status",
+        "product_key",
+        "revision_id",
+        "hero_version_id",
+        "apply_plan_sha256",
+        "mutation_id",
+    }
+)
+
+
+#: 无 Apply 计划检查点键的旧版会话文档键集（向前兼容解码用）。
+_SESSION_KEYS_LEGACY = frozenset(
+    _SESSION_KEYS - {"hero_version_id", "apply_plan_sha256"}
 )
 
 
@@ -361,7 +385,25 @@ def _audit_from_raw(raw: Mapping[str, Any], where: str) -> AiRunAudit:
 
 
 def _session_from_raw(raw: Mapping[str, Any]) -> IntakeSession:
-    obj = _expect_object(raw, _SESSION_KEYS, "session")
+    doc_keys = frozenset(raw.keys())
+    if doc_keys == _SESSION_KEYS:
+        legacy = False
+    elif doc_keys == _SESSION_KEYS_LEGACY:
+        legacy = True
+    else:
+        _fail("session", "unknown_field", "session contains unknown or missing fields")
+    status_raw = raw.get("status")
+    if legacy and status_raw in (
+        IntakeSessionStatus.APPLYING.value,
+        IntakeSessionStatus.APPLIED.value,
+    ):
+        # 旧 APPLYING/APPLIED 文档缺计划检查点：fail-closed，不猜测补值。
+        _fail(
+            "session.status",
+            "missing_apply_checkpoint",
+            "legacy applying/applied sessions lack the frozen apply plan checkpoint",
+        )
+    obj = dict(raw)
     doc_type = _expect_str(obj["doc_type"], "session.doc_type")
     if doc_type != DOC_TYPE:
         _fail("session.doc_type", "unknown_doc_type", "unknown intake session document type")
@@ -399,6 +441,8 @@ def _session_from_raw(raw: Mapping[str, Any]) -> IntakeSession:
         input_text=_expect_nullable_str(obj["input_text"], "session.input_text"),
         product_key=_expect_nullable_str(obj["product_key"], "session.product_key"),
         revision_id=_expect_nullable_str(obj["revision_id"], "session.revision_id"),
+        hero_version_id=_expect_nullable_str(obj.get("hero_version_id"), "session.hero_version_id"),
+        apply_plan_sha256=_expect_nullable_str(obj.get("apply_plan_sha256"), "session.apply_plan_sha256"),
         mutation_id=_expect_nullable_str(obj["mutation_id"], "session.mutation_id"),
         apply_idempotency_key=_expect_nullable_str(obj["apply_idempotency_key"], "session.apply_idempotency_key"),
         created_at=_iso_to_datetime(obj["created_at"], "session.created_at"),
@@ -407,7 +451,13 @@ def _session_from_raw(raw: Mapping[str, Any]) -> IntakeSession:
 
 
 def decode_session(payload: bytes | str) -> IntakeSession:
-    """严格解码 canonical JSON Session 文档；任何违规整体拒绝（无半状态）。"""
+    """严格解码 canonical JSON Session 文档；任何违规整体拒绝（无半状态）。
+
+    当前 canonical 格式保存完整的 Apply 计划检查点（``hero_version_id`` /
+    ``apply_plan_sha256`` 与 ``product_key`` / ``revision_id``）。向前兼容：
+    没有这两个键的**旧版**文档只有在状态无需计划检查点（非 APPLYING/APPLIED）
+    时才允许解码（键集精确匹配旧版、并按旧版键集做 canonical 逐字节复核）；
+    旧 APPLYING/APPLIED 文档缺计划检查点一律 fail-closed，不猜测补值。"""
     if isinstance(payload, bytes):
         try:
             text = payload.decode("utf-8")
@@ -421,8 +471,19 @@ def decode_session(payload: bytes | str) -> IntakeSession:
         _fail("payload", "invalid_type", "payload must be bytes or str")
 
     parsed = _contracts._decode_strict_object(text, field="payload", reject_float=True)
+    doc_keys = frozenset(parsed.keys())
+    legacy = doc_keys == _SESSION_KEYS_LEGACY
     session = _session_from_raw(parsed)
-    if encode_session(session) != original_bytes:
+    canonical = encode_session(session)
+    if legacy:
+        # 旧版文档没有两个计划检查点键：去掉 encode 补写的 null 键后逐字节复核。
+        legacy_doc = _contracts._decode_strict_object(
+            canonical.decode("utf-8"), field="payload", reject_float=True
+        )
+        legacy_doc.pop("hero_version_id", None)
+        legacy_doc.pop("apply_plan_sha256", None)
+        canonical = _contracts._canonical_dumps(legacy_doc).encode("utf-8")
+    if canonical != original_bytes:
         _fail("payload", "non_canonical", "payload must be canonical JSON")
     return session
 
@@ -538,6 +599,8 @@ def _session_doc(session: IntakeSession) -> dict[str, Any]:
         "resume_status": None if session.resume_status is None else session.resume_status.value,
         "product_key": session.product_key,
         "revision_id": session.revision_id,
+        "hero_version_id": session.hero_version_id,
+        "apply_plan_sha256": session.apply_plan_sha256,
         "mutation_id": session.mutation_id,
         "apply_idempotency_key": session.apply_idempotency_key,
         "created_at": _time_iso(session.created_at),
