@@ -1,0 +1,46 @@
+{
+  "task_id": "2026-09-05-v2-s3-03a-intake-review-contracts",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-05-v2-s3-03a-intake-review-contracts",
+  "objective": "实现 S3-03A 纯 Application Intake Session、Proposal、canonical codec、Repository Port 与不可变审核编辑状态机；不得实现 SQLite、Apply、Web、Worker 或文件清理。",
+  "mode": "implementation",
+  "thinking_level": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/intake/__init__.py",
+    "commerce-ops/src/commerce_ops/application/intake/contracts.py",
+    "commerce-ops/src/commerce_ops/application/intake/codec.py",
+    "commerce-ops/src/commerce_ops/application/intake/review.py",
+    "commerce-ops/tests/test_intake_contracts.py",
+    "commerce-ops/tests/test_intake_codec.py",
+    "commerce-ops/tests/test_intake_review.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "**/workspace",
+    "**/secrets",
+    "**/.env",
+    "product-ingest",
+    "product-core",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/src/commerce_ops/web",
+    "commerce-ops/src/commerce_ops/worker",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "plans",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_intake_contracts.py commerce-ops/tests/test_intake_codec.py commerce-ops/tests/test_intake_review.py",
+    "uv run --project commerce-ops python -m compileall -q commerce-ops/src/commerce_ops/application/intake",
+    "git diff --check",
+    "git status --short"
+  ],
+  "acceptance_criteria": [
+    "实现细化合同第 2 至第 5 节的数据合同、canonical codec、Repository Protocol 和审核编辑状态机。",
+    "所有公开 DTO 不可变且构造即 fail-closed；动态输入不出现在 repr 或稳定错误 details。",
+    "canonical codec 严格拒绝未知字段、重复 JSON key、binary float、非有限数、未知 enum 和破坏结构不变量的数据。",
+    "人工字段编辑保留 AI 原始建议；Product Type 切换清空类型字段和维度并进入 NEEDS_REGENERATION。",
+    "失败或取消生成保留旧 Proposal，成功生成整体替换；迟到结果不得覆盖当前稿。",
+    "Style/Variant/media 编辑均为不可变操作并维持至少一个 Style 和一个 Variant。",
+    "没有读取或修改正式 state、secrets、媒体和禁止路径；交付修改清单、测试退出码、风险与未完成项。"
+  ]
+}

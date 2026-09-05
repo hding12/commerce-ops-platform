@@ -1,0 +1,163 @@
+# V2 S3-03 Proposal / Review / Apply 细化合同
+
+## 1. 范围与实施屏障
+
+本合同细化 V2 总设计的 S3-03，不改变 Product、Revision、SKU、Product Type、
+媒体或生产写门禁的既有权威边界。
+
+实施分三步：
+
+1. S3-03A 冻结纯 Application 合同、canonical codec 与审核编辑状态机。
+2. S3-03B 与 S3-03C 在 A 合并后并行：B 实现 SQLite 临时态仓储；C 实现
+   Proposal 到首次 `ProductApplyRequest` 的确定性编译与前置校验。
+3. S3-03D 只做组合服务与集成门禁：同一幂等请求不得重复 Product/SKU，成功后
+   才清理 Intake 临时资料，失败保留全部临时资料。
+
+S3-03 不实现 Web 页面、HTTP 路由、Worker 调度或 Stage 4 媒体编辑能力。
+
+## 2. Intake Session 与状态
+
+一个 `IntakeSession` 只对应一个待创建 Product。状态固定为：
+
+- `DRAFT`：已有输入但没有可审核 Proposal。
+- `AI_RUNNING`：当前 AI Run 正在运行；保留原审核稿但禁止修改其输出字段。
+- `REVIEW`：当前 Proposal 可编辑、可校验。
+- `NEEDS_REGENERATION`：Product Type 已改变；旧的类型字段与维度已清除，禁止 Apply。
+- `APPLYING`：已受理一次 Apply；重复调用只允许按相同幂等身份重放。
+- `APPLIED`：已生成正式 Product、首个 Revision 与 SKU。
+- `ABANDONED`：已放弃；不能恢复写入。
+
+Session 必须保存：`session_id`、`created_by`、`status`、乐观并发 `version`、
+`input_manifest_json`、可选当前 Proposal、可选 `source_revision_id`、当前临时
+`ai_run_id`、Apply 成功后的 `product_key/revision_id/mutation_id`、创建和更新时间。
+原始图片 bytes 不进入 SQLite，manifest 只允许隔离区相对路径。
+
+状态变更只返回新的不可变对象。非法状态、错误版本、迟到 AI 结果、APPLIED 后编辑
+全部 fail-closed。失败或取消 AI Run 保留原 Proposal；只有成功且 Schema 合法的
+完整新 Proposal 才整体替换旧稿。
+
+## 3. Proposal 数据合同
+
+### 3.1 通用规则
+
+- 正式业务文本和值使用 `es-CL`；中文只用于字段名、解释、依据摘要和警告。
+- 受控值保存稳定 code 与西语显示值；任意结构化字段值用严格 canonical JSON 表达，
+  禁止 binary float、重复 key、非 object 顶层或非有限数。
+- AI 建议与人工当前值分开保存。人工编辑后必须保留 `original_ai_value_json`，并标记
+  `manually_edited=true`；不提供逐项接受状态。
+- AI 生成的 price、cost、stock、publish decision 不得出现在 Proposal。
+- 置信度只允许 `HIGH/MEDIUM/LOW`；低置信度不是 Apply Error。
+
+### 3.2 字段建议
+
+每个 `ProposalField` 至少包含：
+
+- 稳定 `field_key`。
+- 当前 `value_json` 与 AI 原始 `original_ai_value_json`。
+- `label_zh`、`explanation_zh`。
+- `confidence`。
+- 有序 `evidence`，每项含稳定 `evidence_type`、不透明 `source_id` 和中文摘要。
+- 有序 warning code。
+- `manually_edited`。
+
+字段按所在 Product、Style 或 Variant 的容器确定 scope，不在字段本身重复保存可冲突
+owner。所有序列保持用户审核顺序，codec roundtrip 不得重排 Style、Variant 或媒体。
+
+### 3.3 商品结构
+
+`ProposalDraft` 必须表达：
+
+- `ai_run_id`、`product_type_key`、`adapter_version`、`product_key_candidate`、
+  `name_es`、`initial_hero_version_name`（默认建议“首版主图”）、Product 字段。
+- 至少一个 `DraftStyle`；Style 有临时 ID、可编辑西语名称、字段和有序 Variant。
+- 每个 `DraftVariant` 有临时 ID、可编辑审核名称、color/size 候选、字段、有序主图和
+  详情图媒体 ID。
+- 有序未采用媒体 ID、Proposal 级 Warning/Error、生成时间。
+
+临时 ID 只在 Intake Session 内稳定，不是正式 `product_id/style_id/variant_id`。
+正式 ID、key 与 SKU 只能在 Apply 编译阶段由确定性系统生成。
+
+## 4. 审核编辑状态机
+
+S3-03A 必须提供不可变编辑操作：
+
+- 编辑商品名、product key 候选、初始主图版本名和任意建议字段。
+- 创建、重命名、删除 Style；创建、重命名、删除 Variant；在 Style 间移动 Variant。
+- 在未采用、主图、详情图之间移动媒体；同一媒体可以复用绑定，但同一 Variant 内同一
+  角色不得重复，顺序必须显式。
+- 合并 Variant：调用方显式指定保留目标与待合并项；字段或维度冲突不自动猜测，必须
+  返回稳定冲突错误。
+- 拆分 Variant：调用方显式提供新临时 ID、名称和需要移动的媒体；不复制隐含事实。
+
+删除结构只影响临时审核稿，不是正式 Product 归档。结构始终至少保留一个 Style 与
+一个 Variant；无法满足时拒绝该次编辑而不是留下非法半状态。
+
+更换 Product Type 时：
+
+- 保留 `name_es`、`product_key_candidate`、初始主图版本名、Style/Variant 审核名称、
+  媒体绑定、未采用媒体和原始输入 manifest。
+- 清除 Product/Style/Variant 的类型字段、Variant color/size 候选、旧校验结果。
+- 写入调用方明确给出的新 `product_type_key/adapter_version`，状态进入
+  `NEEDS_REGENERATION`；禁止 Apply，且不得把旧字段静默映射到新类型。
+
+## 5. Repository Port
+
+Application 层冻结 `IntakeSessionRepository`：
+
+- `create(session)`：`session_id` 唯一。
+- `get(session_id)`：不存在返回 `None`。
+- `save(session, expected_version)`：仅当数据库当前版本等于 expected version 时原子
+  更新，并将版本精确增加 1；冲突返回稳定 Conflict。
+- `get_by_mutation_id(mutation_id)`：支持 Apply 重放检查。
+
+Repository 不负责授权、AI、Product Apply、清理文件或读取环境变量。SQLite 只保存
+canonical JSON；坏行、非 canonical JSON、未知 enum 或不变量破坏均 fail-closed，
+不得修复或猜测。
+
+## 6. 首次 Apply 编译与门禁
+
+S3-03C 只做纯确定性编译，输出既有 `ProductApplyRequest`，不得自行写 Repository：
+
+- 只接受 `REVIEW` Session；`NEEDS_REGENERATION`、AI 运行中或终态均拒绝。
+- Product Type 必须由 `(product_type_key, adapter_version)` 精确命中 Registry。
+- Proposal Error 必须为零；有 Warning 时调用方必须显式 `warnings_confirmed=true`。
+- 使用 Product Type `ProductValidator` 校验必填事实、维度、唯一性与媒体要求。
+- 每个活动 Variant 必须至少绑定 1 张主图和 1 张详情图；低置信度本身不阻断。
+- `product_key_candidate` 必须是无空格的小写 ASCII kebab-case；重复 key 由注入的
+  Registry/allocator 确定性追加序号，不由 AI 决定。
+- 使用 `source_revision_id` 做乐观并发；新商品必须为 `None`。若 key 已有正式 Revision
+  或 source 不匹配，必须在任何持久化前拒绝。
+- 所有正式 ID、revision ID、mutation ID 和 SKU basis 均由注入的确定性 Port/调用方
+  提供或生成；测试使用固定值，不依赖随机时间。
+- Product snapshot 使用 product-core canonical JSON；媒体 manifest 只含已通过 S3-01
+  门禁且被采用的内容寻址引用。初始主图版本先作为 manifest 的冻结合同随首 Revision
+  保存，不提前实现 Stage 4 编辑服务。
+- 全部 SKU 初始库存为 0；S3-03 不写库存表、不接受价格、成本或发布决定。
+
+## 7. 组合与提交语义
+
+S3-03D 的组合服务顺序固定：
+
+1. 读取 Session 并检查 actor/capability、状态、乐观版本、幂等键与 Warning 确认。
+2. 纯编译并完成 Product Type/媒体/Revision 前置校验。
+3. 将 Session 以 compare-and-swap 标记 `APPLYING`。
+4. 调用既有 `ProductApplyExecutor`，由其承担全局写锁、维护只读门禁、Revision、Files、
+   SQLite UoW、SKU 分配、Audit 与重放。
+5. Product Apply 成功后原子记录 `APPLIED` 终态；相同 mutation/idempotency 重放不得
+   重复 Product、Revision 或 SKU。
+6. 只有正式 Revision 与媒体 manifest 已 durable 且 Session 已记录 APPLIED 后，才对
+   原始自然语言、文档、未采用媒体与临时推理副本执行 best-effort 清理。
+
+任何失败都不得清理临时资料。若 Product Apply 已成功而 Session 终态记录失败，恢复
+必须通过 mutation journal 重放后补记 APPLIED，不能再次创建 Product/SKU。
+
+## 8. 验收最小集
+
+- DTO/codec 构造、canonical roundtrip、坏 JSON/未知字段/重复 key/非法值拒绝。
+- 全部结构编辑正反例、Product Type 切换清理、迟到 AI 结果、人工编辑保留原建议。
+- SQLite create/get/CAS、并发冲突、损坏行、迁移幂等与失败回滚。
+- Proposal 到 Product/Revision/SKU 的确定性编译；缺 Adapter、缺必填、媒体不足、
+  Warning 未确认、错误 source revision 全部零写入。
+- Apply 成功、同幂等重放、Product Apply 成功后 Session 补记恢复、失败不清理、成功后
+  清理失败不回滚正式数据。
+- 只使用显式临时数据根与 fake/内存 Port；不得读取正式 state/secrets 或访问网络。
