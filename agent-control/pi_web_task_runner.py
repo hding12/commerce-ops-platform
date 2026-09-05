@@ -7,49 +7,58 @@
 
 安全与不变量
 ------------
-- 只通过回环地址访问 pi-web：API base 的主机只允许 `localhost` / `127.0.0.1`，
-  协议只允许 http；默认 `http://localhost:8505/`（与 AGENTS.md 一致）。
-- pi-web HTTP 契约与 pi-web session daemon 的 web 代理一致（前缀 `/api`）：
-  ``POST /api/sessions``、``POST /api/sessions/{id}/model``、
-  ``GET /api/sessions/{id}/thinking-levels``、``POST /api/sessions/{id}/thinking-level``、
-  ``POST /api/sessions/{id}/prompt``、``GET /api/sessions/{id}/status``、
-  ``GET /api/sessions/{id}/messages``、``POST /api/sessions/{id}/archive``；
+- 正式入口锁死受控作用域，不存在改变 Git/删除作用域的 CLI 参数或环境覆盖：
+  - 仓库根固定为本模块所在仓库根（模块父目录的父目录）；
+  - 基准主分支固定为 ``main``；
+  - 派生 worktree 根固定 ``/private/tmp/mercado-ops-worktrees``；
+  - 状态映射固定 ``/private/tmp/mercado-ops-piweb-state``；
+  - pi-web API 固定 ``http://localhost:8505/``（等价 ``127.0.0.1:8505``），
+    不接受任意端口或其它主机。
+  测试只能直接构造 ``Config`` 或经内部注入入口 ``_cli(config, argv)``；
+  生产入口 ``main()`` 不读取任何环境变量。
+- pi-web HTTP 契约（session daemon 的 web 代理前缀 `/api/machines/local`）：
+  ``POST /api/machines/local/sessions``、
+  ``POST /api/machines/local/sessions/{id}/model``、
+  ``GET /api/machines/local/sessions/{id}/thinking-levels``、
+  ``POST /api/machines/local/sessions/{id}/thinking-level``、
+  ``POST /api/machines/local/sessions/{id}/prompt``、
+  ``GET /api/machines/local/sessions/{id}/status``、
+  ``GET /api/machines/local/sessions/{id}/messages``、
+  ``POST /api/machines/local/sessions/{id}/archive``；
   会话引用均带 ``cwd``（派生 worktree 绝对路径）。响应解析尽量宽松
   （session id 兼容 ``id`` / ``sessionId``；thinking-levels 兼容数组与
   ``{"levels": [...]}``）。
-- 状态映射落在 ``PI_WEB_TASK_STATE_ROOT``（默认
-  ``/private/tmp/mercado-ops-piweb-state``），派生 worktree 落在
-  ``PI_WEB_TASK_WORKTREES_ROOT``（默认
-  ``/private/tmp/mercado-ops-worktrees``）；两者都支持测试环境覆盖。
-  状态文件只记录非敏感字段 + 合同快照 + prompt 摘要，永不落 prompt 明文。
-- 所有 git 操作使用固定 argv 与 ``shell=False``；从不执行或信任任务合同的
-  ``verification_commands``（那些命令只出现在发送给 Session 的 prompt 中，
-  由 Session 自行决定执行）。
-- 错误绝不输出 HTTP 响应正文、prompt 或动态敏感数据。
+- HTTP 客户端禁用重定向：回环服务若返回 3xx 不得把已批准的请求转向外网。
+  非幂等 POST（create / prompt）不自动重试，避免不确定响应后重复建
+  Session 或重复投递消息；model / thinking-level / archive 等确定性幂等操作
+  保留有限重试（状态码白名单 + 短退避）。
+- 状态映射落在固定 ``/private/tmp/mercado-ops-piweb-state``，只记录非敏感
+  字段 + 合同快照 + prompt 摘要，永不落 prompt 明文。
+- 所有 git 操作使用固定 argv 与 ``shell=False``；从不执行、不解析、不信任
+  任务合同的 ``verification_commands``。仓库现有合同把验证命令写成字符串
+  （list[str]），另有旧合同的 argv 形态；一律只规范化为**仅展示**的安全
+  字符串列表（argv 形态 join 后展示），绝不还原成命令执行。
+- 错误绝不输出 HTTP 响应正文、prompt 或动态敏感数据；任何本地 OSError /
+  状态写失败都会转换成稳定非零退出码且不产生 traceback。
 - merge 只是受控 cherry-pick 门禁，不等于 Codex 验收：正式树干净、Session
   worktree 干净、commit 为分支 HEAD 且为 base..HEAD 唯一 commit、变更文件严格
-  位于合同 allowlist 时才执行；不自动宣称验收通过。
-- cleanup 只归档映射的 Session、移除严格派生的 worktree、删除严格派生的分支，
-  并且幂等；绝不触碰配置 root 之外的路径。
+  位于合同 allowlist 时才执行；不自动宣称验收通过。merge 前先落盘
+  ``merge_in_progress`` / ``merge_source_head`` 标记：一旦 cherry-pick 已成功而
+  终态落盘失败，后续 merge 一律拒绝而非盲目重放（避免重复应用），交人工处理。
+- cleanup 只归档**有合法 state 映射**的 Session、移除严格派生的 worktree、
+  删除严格派生的分支，并且幂等；state 缺失但任一派生资源存在时拒绝删除
+  （未映射资源不删）；绝不触碰配置 root 之外的路径。
 
 退出码（稳定、非零表示失败；批量失败取各失败任务最高码）
 ---------------------------------------------------------
 0  成功（含幂等 no-op）
-2  用法错误（未知命令、任务数超限、参数非法、URL 不合法）
+1  意外内部失败（未知异常，已消毒、无 traceback）
+2  用法错误（未知命令、任务数超限、参数非法）
 3  任务合同无效（含合同文件位置越界）
-4  本地 git / 资源冲突或前置条件失败
+4  本地 git / 资源冲突或前置条件失败（含状态 IO 失败、未映射资源拒绝）
 5  pi-web HTTP / 连接失败
-7  merge 拒绝（形状、allowlist、冲突等，正式树已还原）
+7  merge 拒绝（形状、allowlist、冲突、merge_in_progress 等，正式树已还原）
 8  任务状态缺失（未派发 / 未知 task_id）
-
-环境变量（标志优先于环境，环境优先于默认值）
---------------------------------------------
-PI_WEB_TASK_REPO            正式仓库根（默认：本模块上级目录）
-PI_WEB_TASK_STATE_ROOT      状态根（默认 /private/tmp/mercado-ops-piweb-state）
-PI_WEB_TASK_WORKTREES_ROOT  worktree 根（默认 /private/tmp/mercado-ops-worktrees）
-PI_WEB_TASK_API_BASE        pi-web base（默认 http://localhost:8505/）
-PI_WEB_TASK_BASE_BRANCH     派生分支的基准主分支（默认 main）
-PI_WEB_TASK_HTTP_RETRIES    可重试 HTTP 状态的最大尝试次数（默认 4）
 """
 from __future__ import annotations
 
@@ -71,21 +80,17 @@ from pathlib import Path
 from typing import Any
 
 # --------------------------------------------------------------------------- #
-# Constants
+# Constants (fixed production scope — no env/flags can change these)
 # --------------------------------------------------------------------------- #
-
-DEFAULT_REPO_ENV = "PI_WEB_TASK_REPO"
-STATE_ROOT_ENV = "PI_WEB_TASK_STATE_ROOT"
-WORKTREES_ROOT_ENV = "PI_WEB_TASK_WORKTREES_ROOT"
-API_BASE_ENV = "PI_WEB_TASK_API_BASE"
-BASE_BRANCH_ENV = "PI_WEB_TASK_BASE_BRANCH"
-HTTP_RETRIES_ENV = "PI_WEB_TASK_HTTP_RETRIES"
 
 DEFAULT_API_BASE = "http://localhost:8505/"
 DEFAULT_STATE_ROOT = Path("/private/tmp/mercado-ops-piweb-state")
 DEFAULT_WORKTREES_ROOT = Path("/private/tmp/mercado-ops-worktrees")
 DEFAULT_BASE_BRANCH = "main"
 DEFAULT_HTTP_RETRIES = 4
+
+# pi-web session daemon web-proxy prefix (see AGENTS.md / Codex acceptance).
+API_PREFIX = "api/machines/local/sessions"
 
 PROVIDER = "deepseek"
 MODEL = "deepseek-v4-flash"
@@ -125,6 +130,7 @@ SCHEMA_VERSION = 1
 
 # 退出码见模块 docstring。
 EXIT_OK = 0
+EXIT_INTERNAL = 1
 EXIT_USAGE = 2
 EXIT_CONTRACT = 3
 EXIT_GIT = 4
@@ -183,6 +189,12 @@ class StateError(PiWebCliError):
 
 @dataclass(frozen=True)
 class Config:
+    """Runtime wiring.
+
+    Production entry (`main`) builds this only from the fixed constants below;
+    tests may construct a Config directly (or use the internal `_cli` entry).
+    """
+
     repo_root: Path
     state_root: Path
     worktrees_root: Path
@@ -193,57 +205,21 @@ class Config:
     read_timeout: float = 15.0
 
 
-def _env_value(env: dict, key: str, default: str) -> str:
-    value = env.get(key)
-    if value is None or value == "":
-        return default
-    return value
+def production_config() -> Config:
+    """Fixed, locked configuration for the formal entry point.
 
-
-def normalize_api_base(value: str) -> str:
-    """Accept only plain http loopback bases; never follow other hosts."""
-    try:
-        parsed = urllib.parse.urlparse(value)
-    except ValueError as exc:
-        raise UsageError("api base is not a valid URL") from exc
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "http":
-        raise UsageError("api base must use http (loopback only)")
-    if host not in {"localhost", "127.0.0.1"}:
-        raise UsageError("api base host must be localhost or 127.0.0.1")
-    if parsed.username is not None or parsed.password is not None:
-        raise UsageError("api base must not carry credentials")
-    if parsed.path not in ("", "/"):
-        raise UsageError("api base path must be empty")
-    return f"{parsed.scheme}://{parsed.netloc}"
-
-
-def load_config(env: dict | None = None, module_path: Path | None = None) -> Config:
-    env = env if env is not None else dict(os.environ)
-    module_path = module_path or Path(__file__).resolve()
-    default_repo = module_path.parents[1]
-    repo_raw = _env_value(env, DEFAULT_REPO_ENV, str(default_repo))
-    repo_root = Path(repo_raw).expanduser().resolve()
-    state_raw = _env_value(env, STATE_ROOT_ENV, str(DEFAULT_STATE_ROOT))
-    worktrees_raw = _env_value(env, WORKTREES_ROOT_ENV, str(DEFAULT_WORKTREES_ROOT))
-    base = normalize_api_base(_env_value(env, API_BASE_ENV, DEFAULT_API_BASE))
-    base_branch = _env_value(env, BASE_BRANCH_ENV, DEFAULT_BASE_BRANCH)
-    if not base_branch or "/" in base_branch or base_branch.startswith("-"):
-        raise UsageError("base branch name is invalid")
-    retries_raw = _env_value(env, HTTP_RETRIES_ENV, str(DEFAULT_HTTP_RETRIES))
-    try:
-        retries = int(retries_raw)
-    except ValueError as exc:
-        raise UsageError("HTTP retries must be an integer") from exc
-    if retries < 1:
-        raise UsageError("HTTP retries must be >= 1")
+    No environment variable or CLI flag can change the Git/delete scope or the
+    pi-web endpoint: repo root is the runner's own repository, base branch is
+    `main`, derived worktrees/state live under the fixed /private/tmp roots and
+    the API is the fixed loopback 8505 base.
+    """
     return Config(
-        repo_root=repo_root,
-        state_root=Path(state_raw).expanduser().resolve(),
-        worktrees_root=Path(worktrees_raw).expanduser().resolve(),
-        api_base=base,
-        base_branch=base_branch,
-        retry_attempts=retries,
+        repo_root=Path(__file__).resolve().parents[1],
+        state_root=DEFAULT_STATE_ROOT,
+        worktrees_root=DEFAULT_WORKTREES_ROOT,
+        api_base=DEFAULT_API_BASE,
+        base_branch=DEFAULT_BASE_BRANCH,
+        retry_attempts=DEFAULT_HTTP_RETRIES,
     )
 
 
@@ -430,18 +406,7 @@ def validate_contract(payload: Any, worktrees_root: Path) -> dict[str, Any]:
         dict.fromkeys([*MANDATORY_FORBIDDEN_PARTS, *forbidden])
     )
 
-    commands_raw = payload["verification_commands"]
-    if not isinstance(commands_raw, list):
-        raise ContractError("verification_commands must be a list")
-    if mode in WRITE_MODES and not commands_raw:
-        raise ContractError("verification_commands must be non-empty for write tasks")
-    commands: list[list[str]] = []
-    for command in commands_raw:
-        if not isinstance(command, list) or not command or not all(
-            isinstance(part, str) and part for part in command
-        ):
-            raise ContractError("each verification command must be a non-empty argv list")
-        commands.append(list(command))
+    commands = normalize_verification_commands(payload["verification_commands"], mode=mode)
 
     criteria = payload["acceptance_criteria"]
     if (
@@ -464,6 +429,40 @@ def validate_contract(payload: Any, worktrees_root: Path) -> dict[str, Any]:
     }
 
 
+def normalize_verification_commands(commands_raw: Any, *, mode: str) -> list[str]:
+    """Normalize contract verification commands into display-only strings.
+
+    Repository contracts (including the lifecycle task contracts) write these as
+    ``list[str]``; a few legacy contracts use ``list[list[str]]`` argv shapes.
+    Both are accepted and normalized to a deterministic, safe, display-only list
+    of strings. These strings are embedded in the dispatch prompt for the remote
+    session and stored in the state snapshot; this CLI never parses or executes
+    them and never turns them back into a shell command line.
+    """
+    if not isinstance(commands_raw, list):
+        raise ContractError("verification_commands must be a list")
+    if mode in WRITE_MODES and not commands_raw:
+        raise ContractError("verification_commands must be non-empty for write tasks")
+    commands: list[str] = []
+    for command in commands_raw:
+        if isinstance(command, str):
+            display = command.strip()
+            if not display:
+                raise ContractError("verification command strings must be non-empty")
+        elif isinstance(command, list) and all(isinstance(part, str) for part in command):
+            if not command or any(not part for part in command):
+                raise ContractError(
+                    "verification command argv entries must be non-empty strings"
+                )
+            display = " ".join(command)
+        else:
+            raise ContractError(
+                "each verification command must be a string or a list of strings"
+            )
+        commands.append(display)
+    return commands
+
+
 def build_agent_prompt(contract: dict[str, Any]) -> str:
     """Derive the dispatch prompt from a frozen contract (deterministic)."""
     lines = [
@@ -478,8 +477,8 @@ def build_agent_prompt(contract: dict[str, Any]) -> str:
         *[f"- {item}" for item in contract["allowed_write_paths"]],
         "禁止访问或修改的路径:",
         *[f"- {item}" for item in contract["forbidden_paths"]],
-        "验证命令（在 worktree 内自行运行并报告结果，不要修改验证命令）:",
-        *[f"- {' '.join(item)}" for item in contract["verification_commands"]],
+        "验证命令（只供你在 worktree 内自行参考执行并报告结果；不要修改或信任其外部来源）:",
+        *[f"- {item}" for item in contract["verification_commands"]],
         "验收标准:",
         *[f"- {item}" for item in contract["acceptance_criteria"]],
         "",
@@ -654,8 +653,28 @@ def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
 # HTTP helpers (loopback pi-web only)
 # --------------------------------------------------------------------------- #
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: a loopback-approved request must not be replayed
+    against an arbitrary Location (e.g. an external host). The redirect URL is
+    deliberately NOT included in the error to avoid leaking server data."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HttpError(f"pi-web redirect refused (HTTP {code})")
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_NoRedirectHandler)
+
+
 def _api_url(config: Config, relative: str) -> str:
     return f"{config.api_base.rstrip('/')}/{relative.lstrip('/')}"
+
+
+def _session_url(config: Config, session_id: str, endpoint: str = "") -> str:
+    quoted = urllib.parse.quote(session_id, safe="")
+    if endpoint:
+        return f"{API_PREFIX}/{quoted}/{endpoint}"
+    return API_PREFIX
 
 
 def _http_json(
@@ -672,7 +691,9 @@ def _http_json(
     """Perform one bounded HTTP request; never surfaces response bodies.
 
     ``accept_statuses`` are returned as successful terminal outcomes (their
-    bodies are never read), e.g. 404 when a session is already gone.
+    bodies are never read), e.g. 404 when a session is already gone. Redirects
+    are refused by the opener; retries only happen for statuses listed in
+    ``retryable`` (callers pass an empty set for non-idempotent POSTs).
     """
     url = _api_url(config, relative)
     if params:
@@ -687,7 +708,7 @@ def _http_json(
     last_status = 0
     for attempt in range(1, attempt_limit + 1):
         try:
-            with urllib.request.urlopen(
+            with _opener().open(
                 request, timeout=max(config.connect_timeout, config.read_timeout)
             ) as response:
                 raw = response.read(MAX_HTTP_BODY_BYTES + 1)
@@ -753,12 +774,13 @@ def _levels_from_response(data: Any) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 def create_session(config: Config, cwd: str) -> str:
+    # Non-idempotent: never auto-retry after an indeterminate response.
     status, data = _http_json(
         config,
         "POST",
-        "api/sessions",
+        API_PREFIX,
         body={"cwd": cwd},
-        retryable=CREATE_RETRYABLE_STATUSES,
+        retryable=frozenset(),
     )
     if status not in (200, 201, 202):
         raise HttpError(f"session create returned HTTP {status}")
@@ -766,10 +788,11 @@ def create_session(config: Config, cwd: str) -> str:
 
 
 def set_model(config: Config, session_id: str, cwd: str) -> None:
+    # Deterministic/idempotent: bounded retry on transient statuses is allowed.
     _http_json(
         config,
         "POST",
-        f"api/sessions/{urllib.parse.quote(session_id, safe='')}/model",
+        _session_url(config, session_id, "model"),
         body={"cwd": cwd, "provider": PROVIDER, "modelId": MODEL},
         retryable=HTTP_RETRYABLE_STATUSES,
     )
@@ -779,7 +802,7 @@ def available_levels(config: Config, session_id: str, cwd: str) -> list[str]:
     status, data = _http_json(
         config,
         "GET",
-        f"api/sessions/{urllib.parse.quote(session_id, safe='')}/thinking-levels",
+        _session_url(config, session_id, "thinking-levels"),
         params={"cwd": cwd},
         retryable=HTTP_RETRYABLE_STATUSES,
     )
@@ -789,22 +812,24 @@ def available_levels(config: Config, session_id: str, cwd: str) -> list[str]:
 
 
 def set_level(config: Config, session_id: str, cwd: str, level: str) -> None:
+    # Deterministic/idempotent: bounded retry on transient statuses is allowed.
     _http_json(
         config,
         "POST",
-        f"api/sessions/{urllib.parse.quote(session_id, safe='')}/thinking-level",
+        _session_url(config, session_id, "thinking-level"),
         body={"cwd": cwd, "level": level},
         retryable=HTTP_RETRYABLE_STATUSES,
     )
 
 
 def send_prompt(config: Config, session_id: str, cwd: str, text: str) -> None:
+    # Non-idempotent: never auto-retry after an indeterminate response.
     status, _ = _http_json(
         config,
         "POST",
-        f"api/sessions/{urllib.parse.quote(session_id, safe='')}/prompt",
+        _session_url(config, session_id, "prompt"),
         body={"cwd": cwd, "text": text},
-        retryable=HTTP_RETRYABLE_STATUSES,
+        retryable=frozenset(),
     )
     if status not in (200, 201, 202, 204):
         raise HttpError(f"prompt returned HTTP {status}")
@@ -814,7 +839,7 @@ def fetch_status(config: Config, session_id: str, cwd: str) -> dict[str, Any]:
     status, data = _http_json(
         config,
         "GET",
-        f"api/sessions/{urllib.parse.quote(session_id, safe='')}/status",
+        _session_url(config, session_id, "status"),
         params={"cwd": cwd},
         retryable=frozenset(),
     )
@@ -829,7 +854,7 @@ def fetch_messages(config: Config, session_id: str, cwd: str, limit: int) -> lis
     status, data = _http_json(
         config,
         "GET",
-        f"api/sessions/{urllib.parse.quote(session_id, safe='')}/messages",
+        _session_url(config, session_id, "messages"),
         params={"cwd": cwd, "limit": str(limit)},
         retryable=frozenset(),
     )
@@ -841,10 +866,11 @@ def fetch_messages(config: Config, session_id: str, cwd: str, limit: int) -> lis
 
 
 def archive_session(config: Config, session_id: str, cwd: str) -> None:
+    # Deterministic/idempotent: bounded retry allowed; 404 means already gone.
     status, _ = _http_json(
         config,
         "POST",
-        f"api/sessions/{urllib.parse.quote(session_id, safe='')}/archive",
+        _session_url(config, session_id, "archive"),
         body={"cwd": cwd},
         retryable=CREATE_RETRYABLE_STATUSES,
         accept_statuses=frozenset({404}),
@@ -1130,6 +1156,9 @@ def dispatch_one(config: Config, contract_path: Path) -> TaskResult:
         return TaskResult(
             task_id, False, EXIT_GIT, f"local operation failed: {_clip(str(exc), 300)}"
         )
+    except Exception as exc:
+        _dispatch_emergency_cleanup(config, task_id, session_id)
+        return TaskResult(task_id, False, EXIT_INTERNAL, type(exc).__name__)
 
 
 def _dispatch_emergency_cleanup(
@@ -1200,6 +1229,12 @@ def _print_status_block(config: Config, task_id: str, prefix: str = "") -> None:
     )
     if state.get("failure_step"):
         print(f"  failure_step={state.get('failure_step')} (recoverable via follow-up/cleanup)")
+    if state.get("merge_in_progress"):
+        print(
+            "  merge_in_progress=true "
+            f"merge_source_head={_short_sha(str(state.get('merge_source_head', '')))} "
+            "(manual resolution required; merge refuses to re-apply)"
+        )
     if state.get("merged_sha"):
         print(f"  merged_sha={state.get('merged_sha')}")
     facts = _git_facts(config, state)
@@ -1237,6 +1272,12 @@ def status_one(config: Config, task_id: str) -> TaskResult:
         return TaskResult(task_id, True, EXIT_OK)
     except PiWebCliError as exc:
         return TaskResult(task_id, False, exc.code, str(exc.message))
+    except (OSError, ValueError) as exc:
+        return TaskResult(
+            task_id, False, EXIT_GIT, f"local operation failed: {_clip(str(exc), 200)}"
+        )
+    except Exception as exc:
+        return TaskResult(task_id, False, EXIT_INTERNAL, type(exc).__name__)
 
 
 def cmd_status(config: Config, task_ids: list[str]) -> int:
@@ -1298,6 +1339,12 @@ def inspect_one(config: Config, task_id: str) -> TaskResult:
         return TaskResult(task_id, True, EXIT_OK)
     except PiWebCliError as exc:
         return TaskResult(task_id, False, exc.code, str(exc.message))
+    except (OSError, ValueError) as exc:
+        return TaskResult(
+            task_id, False, EXIT_GIT, f"local operation failed: {_clip(str(exc), 200)}"
+        )
+    except Exception as exc:
+        return TaskResult(task_id, False, EXIT_INTERNAL, type(exc).__name__)
 
 
 def cmd_inspect(config: Config, task_ids: list[str]) -> int:
@@ -1333,6 +1380,12 @@ def follow_up_one(config: Config, task_id: str, message: str) -> TaskResult:
         return TaskResult(task_id, True, EXIT_OK)
     except PiWebCliError as exc:
         return TaskResult(task_id, False, exc.code, str(exc.message))
+    except (OSError, ValueError) as exc:
+        return TaskResult(
+            task_id, False, EXIT_GIT, f"local operation failed: {_clip(str(exc), 200)}"
+        )
+    except Exception as exc:
+        return TaskResult(task_id, False, EXIT_INTERNAL, type(exc).__name__)
 
 
 def cmd_follow_up(config: Config, task_ids: list[str], messages: list[str]) -> int:
@@ -1387,6 +1440,15 @@ def _changed_paths_for_range(config: Config, base: str, head: str) -> list[str]:
 
 
 def merge_one(config: Config, task_id: str) -> TaskResult:
+    """Controlled cherry-pick gate (not Codex acceptance).
+
+    Protocol: verify all preconditions and the allowlist first, then persist a
+    ``merge_in_progress`` / ``merge_source_head`` marker, run the cherry-pick
+    and only then flip the state to ``merged``. If the terminal state write
+    fails after a successful cherry-pick, any later merge run sees the marker
+    and refuses instead of blindly re-applying the commit (no duplicate
+    application); the situation is left for manual/Codex resolution.
+    """
     try:
         state = _load_task_state(config, task_id)
         phase = state.get("phase")
@@ -1395,6 +1457,14 @@ def merge_one(config: Config, task_id: str) -> TaskResult:
         forbidden = list(contract.get("forbidden_paths") or MANDATORY_FORBIDDEN_PARTS)
         branch = state["branch"]
         base_sha = state.get("base_sha")
+
+        if state.get("merge_in_progress"):
+            source = state.get("merge_source_head") or "?"
+            raise MergeRefusedError(
+                "merge already started "
+                f"(merge_source_head={_short_sha(str(source))}); refusing to auto-retry "
+                "to avoid duplicate application - resolve manually"
+            )
 
         if state.get("merged_sha") and SHA_RE.fullmatch(str(state["merged_sha"])):
             if is_ancestor(config.repo_root, state["merged_sha"], "HEAD"):
@@ -1443,9 +1513,27 @@ def merge_one(config: Config, task_id: str) -> TaskResult:
                 "changes outside the contract allowlist: " + ", ".join(sorted(violations)[:8])
             )
 
+        # Pre-mark before the cherry-pick so a crash/finalize failure can never
+        # lead to a blind re-application on a later run.
+        state["merge_in_progress"] = True
+        state["merge_source_head"] = head_sha
+        try:
+            write_state(config, state)
+        except OSError as exc:
+            raise GitError(
+                f"merge marker state write failed; cherry-pick not started: "
+                f"{_clip(str(exc), 200)}"
+            ) from exc
+
         cherry_pick = run_git(config.repo_root, "cherry-pick", head_sha, check=False)
         if cherry_pick.returncode != 0:
             run_git(config.repo_root, "cherry-pick", "--abort", check=False)
+            state.pop("merge_in_progress", None)
+            state.pop("merge_source_head", None)
+            try:
+                write_state(config, state)
+            except OSError:
+                pass  # marker persists -> later merge refuses; manual resolution
             raise MergeRefusedError(
                 "cherry-pick failed (conflict or error); formal tree restored via abort"
             )
@@ -1455,7 +1543,17 @@ def merge_one(config: Config, task_id: str) -> TaskResult:
         merged_sha = git_sha(config.repo_root, "HEAD")
         state["phase"] = "merged"
         state["merged_sha"] = merged_sha
-        write_state(config, state)
+        state.pop("merge_in_progress", None)
+        state.pop("merge_source_head", None)
+        try:
+            write_state(config, state)
+        except OSError as exc:
+            raise GitError(
+                "cherry-pick was applied but the final state write failed; "
+                "merge_in_progress/merge_source_head were recorded and later merge "
+                "runs will refuse to re-apply - resolve manually: "
+                + _clip(str(exc), 200)
+            ) from exc
         print(
             f"TASK {task_id} merged {_short_sha(merged_sha)} onto {config.base_branch} "
             "(cherry-pick applied; Codex 验收与正式树回归仍须由 Codex 执行)"
@@ -1465,6 +1563,12 @@ def merge_one(config: Config, task_id: str) -> TaskResult:
         return TaskResult(task_id, False, EXIT_MERGE_REFUSED, str(exc.message))
     except PiWebCliError as exc:
         return TaskResult(task_id, False, exc.code, str(exc.message))
+    except (OSError, ValueError) as exc:
+        return TaskResult(
+            task_id, False, EXIT_GIT, f"local operation failed: {_clip(str(exc), 200)}"
+        )
+    except Exception as exc:
+        return TaskResult(task_id, False, EXIT_INTERNAL, type(exc).__name__)
 
 
 def cmd_merge(config: Config, task_ids: list[str]) -> int:
@@ -1479,24 +1583,47 @@ def cmd_merge(config: Config, task_ids: list[str]) -> int:
 # --------------------------------------------------------------------------- #
 
 def cleanup_one(config: Config, task_id: str, force: bool) -> TaskResult:
-    """Archive mapped session, remove derived worktree/branch, delete state."""
+    """Archive a mapped session and remove strictly derived resources.
+
+    Idempotency rules: with no state mapping the command only succeeds as a
+    no-op when neither the derived worktree nor the branch exists; if any
+    derived resource exists without a mapping, cleanup refuses instead of
+    deleting unmapped resources. ``--force`` is only honored for resources that
+    have a legitimate state mapping.
+    """
     try:
         if not TASK_ID_RE.fullmatch(task_id):
             raise UsageError("task_id is invalid")
-        state: dict[str, Any] | None = None
-        if state_exists(config, task_id):
-            state = read_state(config, task_id)
-        residual: list[str] = []
+        has_state = state_exists(config, task_id)
+        state: dict[str, Any] | None = read_state(config, task_id) if has_state else None
         derived_worktree = derive_worktree(config.worktrees_root, task_id)
-        if state is not None:
-            recorded = state.get("worktree")
-            if recorded is None or Path(recorded).resolve() != derived_worktree:
+        branch = derive_branch(task_id)
+        worktree_exists = derived_worktree.is_dir()
+        branch_exists = ref_exists(config.repo_root, f"refs/heads/{branch}")
+
+        if state is None:
+            if worktree_exists or branch_exists:
                 raise ConflictError(
-                    "mapped worktree path does not match the configured root; refusing cleanup"
+                    "derived resources exist without a state mapping; refusing to "
+                    "delete unmapped resources (review manually)"
                 )
+            print(f"TASK {task_id} cleaned (nothing mapped or derived)")
+            return TaskResult(task_id, True, EXIT_OK)
+
+        if state.get("merge_in_progress"):
+            raise ConflictError(
+                "merge is in progress for this task (merge_in_progress); manual "
+                "resolution required before cleanup"
+            )
+        recorded = state.get("worktree")
+        if recorded is None or Path(recorded).resolve() != derived_worktree:
+            raise ConflictError(
+                "mapped worktree path does not match the configured root; refusing cleanup"
+            )
+        residual: list[str] = []
 
         # 1) archive the mapped session (best-effort, 404 = already gone)
-        if state is not None and state.get("session_id"):
+        if state.get("session_id"):
             try:
                 archive_session(config, state["session_id"], str(derived_worktree))
             except HttpError as exc:
@@ -1511,8 +1638,11 @@ def cleanup_one(config: Config, task_id: str, force: bool) -> TaskResult:
         try:
             listing = run_git(config.repo_root, "worktree", "list", "--porcelain", check=False)
             for line in listing.stdout.splitlines():
-                if line.startswith("worktree "):
-                    registered = Path(line.split(" ", 1)[1]).resolve() == worktree
+                if line.startswith("worktree ") and Path(
+                    line.split(" ", 1)[1]
+                ).resolve() == worktree:
+                    registered = True
+                    break
         except GitError:
             registered = worktree.is_dir()
         if worktree.is_dir():
@@ -1541,7 +1671,6 @@ def cleanup_one(config: Config, task_id: str, force: bool) -> TaskResult:
             residual.append("worktree")
 
         # 3) delete the strictly derived branch
-        branch = derive_branch(task_id)
         if ref_exists(config.repo_root, f"refs/heads/{branch}"):
             remove = run_git(config.repo_root, "branch", "-D", branch, check=False)
             if remove.returncode != 0:
@@ -1549,17 +1678,32 @@ def cleanup_one(config: Config, task_id: str, force: bool) -> TaskResult:
         if ref_exists(config.repo_root, f"refs/heads/{branch}"):
             residual.append("branch")
 
-        # 4) drop the mapping last
+        # 4) drop the mapping last (best-effort: leftover state is idempotently
+        #    removable on a later run once all resources are gone)
         if state_exists(config, task_id):
-            remove_state(config, task_id)
+            try:
+                remove_state(config, task_id)
+            except OSError as exc:
+                raise ConflictError(
+                    f"resources removed but state file could not be deleted: "
+                    f"{_clip(str(exc), 200)}"
+                ) from exc
         if residual:
             raise ConflictError(
                 f"cleanup incomplete; residual resources: {', '.join(residual)}"
             )
         print(f"TASK {task_id} cleaned (session archived, worktree/branch removed)")
         return TaskResult(task_id, True, EXIT_OK)
+    except ConflictError as exc:
+        return TaskResult(task_id, False, EXIT_GIT, str(exc.message))
     except PiWebCliError as exc:
         return TaskResult(task_id, False, exc.code, str(exc.message))
+    except (OSError, ValueError) as exc:
+        return TaskResult(
+            task_id, False, EXIT_GIT, f"local operation failed: {_clip(str(exc), 200)}"
+        )
+    except Exception as exc:
+        return TaskResult(task_id, False, EXIT_INTERNAL, type(exc).__name__)
 
 
 def cmd_cleanup(config: Config, task_ids: list[str], force: bool) -> int:
@@ -1588,33 +1732,6 @@ def _report(command: str, results: list[TaskResult]) -> int:
     return worst.code
 
 
-def _parse_common(parent: argparse.ArgumentParser) -> None:
-    parent.add_argument("--repo", dest="repo_root", help="formal repo root (env PI_WEB_TASK_REPO)")
-    parent.add_argument("--state-root", help="state root under /private/tmp (env PI_WEB_TASK_STATE_ROOT)")
-    parent.add_argument("--worktrees-root", help="derived worktree root (env PI_WEB_TASK_WORKTREES_ROOT)")
-    parent.add_argument("--api-base", help="loopback pi-web base (env PI_WEB_TASK_API_BASE)")
-    parent.add_argument("--base-branch", help="base branch for codex/* branches (default main)")
-    parent.add_argument("--http-retries", type=int, help="retry attempts for retryable HTTP statuses")
-
-
-def _config_from_args(args: argparse.Namespace) -> Config:
-    env = dict(os.environ)
-    mapping = {
-        "repo_root": DEFAULT_REPO_ENV,
-        "state_root": STATE_ROOT_ENV,
-        "worktrees_root": WORKTREES_ROOT_ENV,
-        "api_base": API_BASE_ENV,
-        "base_branch": BASE_BRANCH_ENV,
-    }
-    for attr, key in mapping.items():
-        value = getattr(args, attr, None)
-        if value is not None and value != "":
-            env[key] = str(value)
-    if getattr(args, "http_retries", None) is not None:
-        env[HTTP_RETRIES_ENV] = str(args.http_retries)
-    return load_config(env=env)
-
-
 def _ids_or_die(values: list[str]) -> list[str]:
     if not 1 <= len(values) <= MAX_TASKS:
         raise UsageError(f"this command accepts 1..{MAX_TASKS} task ids")
@@ -1624,41 +1741,44 @@ def _ids_or_die(values: list[str]) -> list[str]:
     return values
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """Argument parser for the fixed lifecycle commands (no scope overrides).
+
+    There are deliberately no flags or options that can change the Git/delete
+    scope or the pi-web endpoint: repo root, base branch, worktree/state roots
+    and the API base are fixed by `production_config()`.
+    """
     parser = argparse.ArgumentParser(
         prog="pi-web-task",
         description="Controlled pi-web / Git Session lifecycle CLI (stdlib only).",
     )
-    common = argparse.ArgumentParser(add_help=False)
-    _parse_common(common)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     parser_dispatch = subparsers.add_parser(
-        "dispatch", parents=[common], help="dispatch 1..6 frozen contracts to pi-web sessions"
+        "dispatch", help="dispatch 1..6 frozen contracts to pi-web sessions"
     )
     parser_dispatch.add_argument(
         "contracts", nargs="+", type=Path, help="contract file under agent-control/tasks (1..6)"
     )
 
     parser_status = subparsers.add_parser(
-        "status", parents=[common], help="show mapped session/git state for task ids"
+        "status", help="show mapped session/git state for task ids"
     )
     parser_status.add_argument("task_ids", nargs="+", help="task ids (1..6)")
 
     parser_inspect = subparsers.add_parser(
-        "inspect", parents=[common], help="detailed inspection (commits, assistant messages)"
+        "inspect", help="detailed inspection (commits, assistant messages)"
     )
     parser_inspect.add_argument("task_ids", nargs="+", help="task ids (1..6)")
 
     parser_merge = subparsers.add_parser(
         "merge",
-        parents=[common],
         help="cherry-pick a verified single allowlist commit (not Codex acceptance)",
     )
     parser_merge.add_argument("task_ids", nargs="+", help="task ids (1..6)")
 
     parser_cleanup = subparsers.add_parser(
-        "cleanup", parents=[common], help="archive session and remove derived worktree/branch"
+        "cleanup", help="archive session and remove derived worktree/branch"
     )
     parser_cleanup.add_argument(
         "--force", action="store_true", help="discard uncommitted worktree changes"
@@ -1666,7 +1786,7 @@ def main(argv: list[str] | None = None) -> int:
     parser_cleanup.add_argument("task_ids", nargs="+", help="task ids (1..6)")
 
     parser_follow_up = subparsers.add_parser(
-        "follow-up", parents=[common], help="send a follow-up message to mapped sessions"
+        "follow-up", help="send a follow-up message to mapped sessions"
     )
     parser_follow_up.add_argument(
         "--message",
@@ -1675,34 +1795,56 @@ def main(argv: list[str] | None = None) -> int:
         help="follow-up text (repeat per task, or once to broadcast)",
     )
     parser_follow_up.add_argument("task_ids", nargs="+", help="task ids (1..6)")
+    return parser
 
+
+def _run_parsed(args: argparse.Namespace, config: Config) -> int:
+    command = args.command
+    if command == "dispatch":
+        contracts = list(args.contracts)
+        if not 1 <= len(contracts) <= MAX_TASKS:
+            raise UsageError(f"dispatch accepts 1..{MAX_TASKS} contract files")
+        return dispatch(config, contracts)
+    if command == "follow-up":
+        return cmd_follow_up(config, _ids_or_die(args.task_ids), list(args.message))
+    task_ids = _ids_or_die(args.task_ids)
+    if command == "status":
+        return cmd_status(config, task_ids)
+    if command == "inspect":
+        return cmd_inspect(config, task_ids)
+    if command == "merge":
+        return cmd_merge(config, task_ids)
+    if command == "cleanup":
+        return cmd_cleanup(config, task_ids, force=args.force)
+    raise UsageError(f"unknown command: {command}")
+
+
+def _cli(config: Config, argv: list[str] | None = None) -> int:
+    """Internal test-only entry with an injected Config.
+
+    Production entry points (`main`, `scripts/agents/pi-web-task`) never reach
+    this function; it exists so tests can exercise the full CLI parsing and
+    per-command execution against throwaway repos and a fake loopback server
+    without any production escape hatch.
+    """
+    parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        config = _config_from_args(args)
-        command = args.command
-        if command == "dispatch":
-            contracts = list(args.contracts)
-            if not 1 <= len(contracts) <= MAX_TASKS:
-                raise UsageError(f"dispatch accepts 1..{MAX_TASKS} contract files")
-            return dispatch(config, contracts)
-        if command == "follow-up":
-            return cmd_follow_up(config, _ids_or_die(args.task_ids), list(args.message))
-        task_ids = _ids_or_die(args.task_ids)
-        if command == "status":
-            return cmd_status(config, task_ids)
-        if command == "inspect":
-            return cmd_inspect(config, task_ids)
-        if command == "merge":
-            return cmd_merge(config, task_ids)
-        if command == "cleanup":
-            return cmd_cleanup(config, task_ids, force=args.force)
-        raise UsageError(f"unknown command: {command}")
+        return _run_parsed(args, config)
     except PiWebCliError as exc:
         print(f"ERROR: {exc.message}", file=sys.stderr)
         return exc.code
     except KeyboardInterrupt:
         print("ERROR: interrupted", file=sys.stderr)
         return 130
+    except Exception as exc:
+        print(f"ERROR: unexpected {type(exc).__name__}", file=sys.stderr)
+        return EXIT_INTERNAL
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Formal entry: parses argv and runs against the fixed production Config."""
+    return _cli(production_config(), argv)
 
 
 if __name__ == "__main__":

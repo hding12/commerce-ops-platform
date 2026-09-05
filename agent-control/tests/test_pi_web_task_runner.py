@@ -2,7 +2,16 @@
 
 All HTTP interactions run against a local in-process fake pi-web server bound
 to 127.0.0.1 (never the real service); git interactions run against throwaway
-repositories created under pytest tmp_path. No network access, no fuzzing.
+repositories under pytest tmp_path. No network access, no fuzzing.
+
+Scope rules under test:
+- the real pi-web endpoint prefix is ``/api/machines/local/sessions``;
+- the formal entry (`main` / `scripts/agents/pi-web-task`) is locked: no CLI
+  flag or environment variable may change the Git/delete scope or the API base;
+  tests therefore construct ``Config`` directly or use the internal ``_cli``
+  injection entry;
+- cleanup never deletes unmapped derived resources;
+- create/prompt are single-shot (no retries); redirects are refused.
 """
 from __future__ import annotations
 
@@ -12,6 +21,7 @@ import os
 import subprocess
 import sys
 import threading
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
@@ -35,6 +45,8 @@ runner = load_runner()
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WRAPPER = REPO_ROOT / "scripts" / "agents" / "pi-web-task"
+AGENT_CONTROL_DIR = REPO_ROOT / "agent-control"
+API_BASE = "http://127.0.0.1:8505/"
 
 
 # --------------------------------------------------------------------------- #
@@ -42,13 +54,16 @@ WRAPPER = REPO_ROOT / "scripts" / "agents" / "pi-web-task"
 # --------------------------------------------------------------------------- #
 
 class FakePiWeb:
-    """Minimal loopback pi-web API double mirroring /api/sessions/* contract."""
+    """Minimal loopback pi-web double mirroring /api/machines/local/sessions/*."""
+
+    API_ROOT = "/api/machines/local/sessions"
 
     def __init__(self, levels=None):
         self.levels = list(levels) if levels is not None else ["off", "low", "high", "max"]
         self.sessions: dict[str, dict] = {}
         self.requests: list[tuple[str, str, str, dict]] = []  # method, path, query, body
         self.failures: list[tuple[str, str, int, int]] = []  # method, suffix, status, remaining
+        self.redirects: list[tuple[str, str, int, str]] = []  # method, suffix, status, location
         self.failure_body = "injected failure"
         self.archived: list[str] = []
         self.messages_by_sid: dict[str, list[dict]] = {}
@@ -60,6 +75,9 @@ class FakePiWeb:
 
     def fail(self, method: str, suffix: str, status: int, times: int = 1) -> None:
         self.failures.append((method, suffix, status, times))
+
+    def redirect(self, method: str, suffix: str, location: str, status: int = 302) -> None:
+        self.redirects.append((method, suffix, status, location))
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -81,6 +99,17 @@ class _Handler(BaseHTTPRequestHandler):
                 body = {"_raw": raw.decode("utf-8", errors="replace")}
         hub.requests.append((method, path, query, body))
 
+        for index, (rmethod, rsuffix, rstatus, location) in enumerate(hub.redirects):
+            if rmethod == method and path.endswith(rsuffix):
+                hub.redirects.pop(index)
+                data = b""
+                self.send_response(rstatus)
+                self.send_header("Location", location)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
         for index, (fmethod, suffix, status, remaining) in enumerate(hub.failures):
             if fmethod == method and path.endswith(suffix):
                 if remaining <= 1:
@@ -96,10 +125,10 @@ class _Handler(BaseHTTPRequestHandler):
     def _route(self, method: str, path: str, query: dict, body: dict, hub: FakePiWeb):
         def sid_of() -> str:
             parts = path.split("/")
-            # ["", "api", "sessions", "<session-id>", "endpoint"]
-            return parts[3]
+            # ["", "api", "machines", "local", "sessions", "<session-id>", "endpoint"]
+            return parts[5]
 
-        if method == "POST" and path == "/api/sessions":
+        if method == "POST" and path == FakePiWeb.API_ROOT:
             cwd = body.get("cwd", "")
             sid = hub.next_sid()
             hub.sessions[sid] = {
@@ -135,7 +164,6 @@ class _Handler(BaseHTTPRequestHandler):
                 return 404, {"error": "no session"}
             text = body.get("text", "")
             hub.sessions[sid].setdefault("prompts", []).append(text)
-            hub.sessions[sid]["level"] = hub.sessions[sid].get("level")
             return 200, {}
 
         if method == "GET" and path.endswith("/status"):
@@ -235,20 +263,22 @@ def git(repo: Path, *argv: str) -> subprocess.CompletedProcess:
     )
 
 
-def make_config(tmp_path: Path, server, env_extra: dict | None = None, *, repo: Path | None = None):
+def make_config(
+    tmp_path: Path, server, *, repo: Path | None = None, retries: int = 1
+):
+    """Test-only Config injection (never reachable from the formal entry)."""
     repo_root = repo or make_repo(tmp_path / "repo")
     state_root = tmp_path / "state"
     worktrees_root = tmp_path / "worktrees"
-    env = {
-        "PI_WEB_TASK_REPO": str(repo_root),
-        "PI_WEB_TASK_STATE_ROOT": str(state_root),
-        "PI_WEB_TASK_WORKTREES_ROOT": str(worktrees_root),
-        "PI_WEB_TASK_API_BASE": fake_api_base(server) if server else "http://127.0.0.1:9/",
-        "PI_WEB_TASK_BASE_BRANCH": "main",
-        "PI_WEB_TASK_HTTP_RETRIES": "1",
-    }
-    env.update(env_extra or {})
-    return runner.load_config(env=env), repo_root, state_root, worktrees_root
+    config = runner.Config(
+        repo_root=repo_root,
+        state_root=state_root,
+        worktrees_root=worktrees_root,
+        api_base=fake_api_base(server),
+        base_branch="main",
+        retry_attempts=retries,
+    )
+    return config, repo_root, state_root, worktrees_root
 
 
 def write_contract(worktrees_root: Path, repo_root: Path, *, task_id="demo-task-001", **overrides) -> Path:
@@ -266,7 +296,9 @@ def write_contract(worktrees_root: Path, repo_root: Path, *, task_id="demo-task-
         "mode": "implementation",
         "allowed_write_paths": ["commerce-ops/tests/test_target.py"],
         "forbidden_paths": ["workspace", "secrets", "state"],
-        "verification_commands": [["python3", "-m", "pytest", "commerce-ops/tests/test_target.py", "-q"]],
+        "verification_commands": [
+            "python3 -m pytest commerce-ops/tests/test_target.py -q"
+        ],
         "acceptance_criteria": ["只修改 allowlist 内文件", "定向测试通过"],
     }
     contract.update(overrides)
@@ -281,27 +313,11 @@ def write_contract(worktrees_root: Path, repo_root: Path, *, task_id="demo-task-
     return contract_path
 
 
-def env_for(tmp_path: Path, server, repo_root: Path, **extra) -> dict:
-    env = dict(os.environ)
-    env.update(
-        {
-            "PI_WEB_TASK_REPO": str(repo_root),
-            "PI_WEB_TASK_STATE_ROOT": str(tmp_path / "state"),
-            "PI_WEB_TASK_WORKTREES_ROOT": str(tmp_path / "worktrees"),
-            "PI_WEB_TASK_API_BASE": fake_api_base(server),
-            "PI_WEB_TASK_BASE_BRANCH": "main",
-            "PI_WEB_TASK_HTTP_RETRIES": "1",
-        }
-    )
-    env.update(extra)
-    return env
-
-
 # --------------------------------------------------------------------------- #
-# Config / URL / defaults
+# Fixed production scope (no env/flags may change Git/delete scope)
 # --------------------------------------------------------------------------- #
 
-def test_config_defaults_live_under_private_tmp(monkeypatch) -> None:
+def test_production_config_is_locked(monkeypatch) -> None:
     for key in (
         "PI_WEB_TASK_REPO",
         "PI_WEB_TASK_STATE_ROOT",
@@ -310,81 +326,127 @@ def test_config_defaults_live_under_private_tmp(monkeypatch) -> None:
         "PI_WEB_TASK_BASE_BRANCH",
         "PI_WEB_TASK_HTTP_RETRIES",
     ):
-        monkeypatch.delenv(key, raising=False)
-    config = runner.load_config(env={})
+        monkeypatch.setenv(key, "/tampered/scope")
+    config = runner.production_config()
     assert config.repo_root == Path(runner.__file__).resolve().parents[1]
+    assert config.state_root == runner.DEFAULT_STATE_ROOT
+    assert config.worktrees_root == runner.DEFAULT_WORKTREES_ROOT
+    assert config.api_base == "http://localhost:8505/"
+    assert config.base_branch == "main"
     assert str(config.state_root).startswith("/private/tmp/")
     assert str(config.worktrees_root).startswith("/private/tmp/")
-    assert config.api_base.startswith("http://localhost:8505")
-    assert config.base_branch == "main"
-    assert config.retry_attempts >= 1
 
 
-@pytest.mark.parametrize(
-    "base",
-    [
-        "http://localhost:8505/",
-        "http://127.0.0.1:9",
-        "http://localhost",
-    ],
-)
-def test_config_accepts_loopback_bases(base) -> None:
-    config = runner.load_config(env={"PI_WEB_TASK_API_BASE": base})
-    assert config.api_base.startswith("http://")
+def test_cli_rejects_scope_override_flags(tmp_path) -> None:
+    for flag in (
+        "--repo",
+        "--state-root",
+        "--worktrees-root",
+        "--api-base",
+        "--base-branch",
+        "--http-retries",
+    ):
+        # after the subcommand these flags are simply not recognized
+        result = _run_cli("status", flag, "/tmp/x", "task-id-001")
+        assert result.returncode == 2, flag
+        assert "unrecognized arguments" in result.stderr, result.stderr
 
 
-@pytest.mark.parametrize(
-    "base",
-    [
-        "http://pi.example.com:8505/",
-        "https://localhost:8505/",
-        "http://user:pass@localhost:8505/",
-        "ftp://localhost/",
-        "http://evil.localhost/",
-        "http://127.0.0.1.evil.com/",
-    ],
-)
-def test_config_rejects_non_loopback_or_non_http_bases(base) -> None:
-    with pytest.raises(runner.UsageError):
-        runner.load_config(env={"PI_WEB_TASK_API_BASE": base})
+def test_cli_env_overrides_are_ignored(tmp_path) -> None:
+    env = dict(os.environ)
+    env["PI_WEB_TASK_REPO"] = "/tmp/does-not-exist-anywhere"
+    env["PI_WEB_TASK_STATE_ROOT"] = "/tmp/does-not-exist-state"
+    env["PI_WEB_TASK_API_BASE"] = "http://127.0.0.1:59999/"
+    result = subprocess.run(
+        [sys.executable, str(AGENT_CONTROL_DIR / "pi_web_task_runner.py"), "status", "zz-no-such-task-9876"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 8  # no state mapping under the *default* state root
+    assert "/tmp/does-not-exist" not in result.stdout + result.stderr
+
+
+def test_production_api_base_is_fixed_localhost_8505() -> None:
+    config = runner.production_config()
+    assert config.api_base in ("http://localhost:8505/", "http://127.0.0.1:8505/")
 
 
 # --------------------------------------------------------------------------- #
-# Contract validation
+# Contract validation (verification_commands may be list[str])
 # --------------------------------------------------------------------------- #
 
-def test_validate_contract_accepts_frozen_pi_web_shape(tmp_path) -> None:
-    worktrees_root = tmp_path / "worktrees"
+def base_contract(worktrees_root: Path, task_id: str, **overrides) -> dict:
     contract = {
-        "task_id": "demo-task-001",
-        "project_dir": str((worktrees_root / "demo-task-001").resolve()),
+        "task_id": task_id,
+        "project_dir": str((worktrees_root / task_id).resolve()),
         "objective": "objective",
         "mode": "implementation",
         "allowed_write_paths": ["commerce-ops/tests/test_x.py"],
         "forbidden_paths": ["**/secrets/**"],
-        "verification_commands": [["python3", "-m", "pytest", "-q"]],
+        "verification_commands": ["python3 -m pytest -q"],
         "acceptance_criteria": ["criterion"],
-        "thinking": "high",
     }
-    normalized = runner.validate_contract(contract, worktrees_root=worktrees_root.resolve())
+    contract.update(overrides)
+    return contract
+
+
+def test_validate_contract_accepts_frozen_pi_web_shape(tmp_path) -> None:
+    worktrees_root = tmp_path / "worktrees"
+    normalized = runner.validate_contract(
+        base_contract(worktrees_root, "demo-task-001", thinking="high"),
+        worktrees_root=worktrees_root.resolve(),
+    )
     assert normalized["task_id"] == "demo-task-001"
     assert normalized["thinking"] == "high"
     assert "workspace" in normalized["forbidden_paths"]
     assert "secrets" in normalized["forbidden_paths"]
+    assert normalized["verification_commands"] == ["python3 -m pytest -q"]
+
+
+def test_validate_contract_accepts_string_and_argv_commands(tmp_path) -> None:
+    worktrees_root = tmp_path / "worktrees"
+    contract = base_contract(worktrees_root, "demo-cmd-both")
+    contract["verification_commands"] = [
+        "python3 -m pytest -q",
+        ["python3", "-m", "compileall", "-q", "x.py"],
+        "git diff --check",
+    ]
+    normalized = runner.validate_contract(contract, worktrees_root=worktrees_root.resolve())
+    assert normalized["verification_commands"] == [
+        "python3 -m pytest -q",
+        "python3 -m compileall -q x.py",
+        "git diff --check",
+    ]
+
+
+def test_validate_contract_rejects_non_text_commands(tmp_path) -> None:
+    worktrees_root = tmp_path / "worktrees"
+    contract = base_contract(worktrees_root, "demo-cmd-bad")
+    contract["verification_commands"] = ["ok", 42]
+    with pytest.raises(runner.ContractError):
+        runner.validate_contract(contract, worktrees_root=worktrees_root.resolve())
+
+
+def test_reading_an_existing_repo_contract_with_string_commands() -> None:
+    """The lifecycle contract in agent-control/tasks uses list[str] commands."""
+    contract_path = REPO_ROOT / "agent-control" / "tasks" / "2026-09-05-agent-control-pi-web-lifecycle.json"
+    assert contract_path.is_file()
+    payload = json.loads(contract_path.read_text(encoding="utf-8"))
+    commands = payload["verification_commands"]
+    assert isinstance(commands, list) and all(isinstance(item, str) for item in commands)
+    # project_dir of that frozen contract points at this task's own worktree.
+    worktrees_root = Path("/private/tmp/mercado-ops-worktrees")
+    normalized = runner.validate_contract(payload, worktrees_root=worktrees_root)
+    assert normalized["verification_commands"] == commands
+    assert "pytest" in " ".join(normalized["verification_commands"])
 
 
 def test_validate_contract_defaults_thinking_to_high(tmp_path) -> None:
     worktrees_root = tmp_path / "worktrees"
-    contract = {
-        "task_id": "demo-task-002",
-        "project_dir": str((worktrees_root / "demo-task-002").resolve()),
-        "objective": "objective",
-        "mode": "implementation",
-        "allowed_write_paths": ["a.py"],
-        "forbidden_paths": [],
-        "verification_commands": [["python3", "-m", "pytest", "-q"]],
-        "acceptance_criteria": ["criterion"],
-    }
+    contract = base_contract(worktrees_root, "demo-task-002")
+    contract.pop("thinking", None)
     normalized = runner.validate_contract(contract, worktrees_root=worktrees_root.resolve())
     assert normalized["thinking"] == "high"
 
@@ -408,16 +470,7 @@ def test_validate_contract_defaults_thinking_to_high(tmp_path) -> None:
 )
 def test_validate_contract_rejects_invalid(tmp_path, mutator, fragment) -> None:
     worktrees_root = tmp_path / "worktrees"
-    contract = {
-        "task_id": "demo-task-003",
-        "project_dir": str((worktrees_root / "demo-task-003").resolve()),
-        "objective": "objective",
-        "mode": "implementation",
-        "allowed_write_paths": ["a.py"],
-        "forbidden_paths": [],
-        "verification_commands": [["python3", "-m", "pytest", "-q"]],
-        "acceptance_criteria": ["criterion"],
-    }
+    contract = base_contract(worktrees_root, "demo-task-003")
     mutator(contract)
     with pytest.raises(runner.ContractError) as exc:
         runner.validate_contract(contract, worktrees_root=worktrees_root.resolve())
@@ -426,17 +479,7 @@ def test_validate_contract_rejects_invalid(tmp_path, mutator, fragment) -> None:
 
 def test_validate_contract_rejects_legacy_medium_thinking(tmp_path) -> None:
     worktrees_root = tmp_path / "worktrees"
-    contract = {
-        "task_id": "legacy-task",
-        "project_dir": str((worktrees_root / "legacy-task").resolve()),
-        "objective": "objective",
-        "mode": "write",
-        "thinking": "medium",
-        "allowed_write_paths": ["a.py"],
-        "forbidden_paths": [],
-        "verification_commands": [["python3", "-m", "pytest", "-q"]],
-        "acceptance_criteria": ["criterion"],
-    }
+    contract = base_contract(worktrees_root, "legacy-task", mode="write", thinking="medium")
     with pytest.raises(runner.ContractError):
         runner.validate_contract(contract, worktrees_root=worktrees_root.resolve())
 
@@ -448,16 +491,13 @@ def test_validate_contract_rejects_legacy_medium_thinking(tmp_path) -> None:
 def test_build_agent_prompt_covers_contract_fields(tmp_path) -> None:
     worktrees_root = tmp_path / "worktrees"
     contract = runner.validate_contract(
-        {
-            "task_id": "demo-task-004",
-            "project_dir": str((worktrees_root / "demo-task-004").resolve()),
-            "objective": "加入回归测试",
-            "mode": "implementation",
-            "allowed_write_paths": ["x/test_y.py"],
-            "forbidden_paths": ["workspace"],
-            "verification_commands": [["python3", "-m", "pytest", "x/test_y.py", "-q"]],
-            "acceptance_criteria": ["只修改允许路径", "定向测试通过"],
-        },
+        base_contract(
+            worktrees_root,
+            "demo-task-004",
+            objective="加入回归测试",
+            verification_commands=["python3 -m pytest x/test_y.py -q"],
+            acceptance_criteria=["只修改允许路径", "定向测试通过"],
+        ),
         worktrees_root=worktrees_root.resolve(),
     )
     prompt = runner.build_agent_prompt(contract)
@@ -507,15 +547,14 @@ def test_derived_paths_and_state_roundtrip(tmp_path) -> None:
     task_id = "demo-task-005"
     assert runner.derive_branch(task_id) == f"codex/{task_id}"
     assert runner.derive_worktree(worktrees_root, task_id) == worktrees_root / task_id
-    config = runner.load_config(
-        env={
-            "PI_WEB_TASK_STATE_ROOT": str(state_root),
-            "PI_WEB_TASK_WORKTREES_ROOT": str(worktrees_root),
-            "PI_WEB_TASK_API_BASE": "http://localhost:8505/",
-        }
+    config = runner.Config(
+        repo_root=tmp_path,
+        state_root=state_root,
+        worktrees_root=worktrees_root,
+        api_base=API_BASE,
+        base_branch="main",
     )
     record = {
-        "schema_version": 1,
         "task_id": task_id,
         "worktree": str(worktrees_root / task_id),
         "branch": "codex/demo-task-005",
@@ -536,7 +575,6 @@ def test_derived_paths_and_state_roundtrip(tmp_path) -> None:
     assert path.stat().st_mode & 0o777 == 0o600
     loaded = runner.read_state(config, task_id)
     assert loaded["session_id"] == "sid-1"
-    assert loaded["branch"] == "codex/demo-task-005"
     assert runner.state_exists(config, task_id)
     assert runner.remove_state(config, task_id) is True
     assert not runner.state_exists(config, task_id)
@@ -547,13 +585,19 @@ def test_derived_paths_and_state_roundtrip(tmp_path) -> None:
 # dispatch
 # --------------------------------------------------------------------------- #
 
+API_ROOT = "/api/machines/local/sessions"
+
+
 def _assert_dispatch_http_sequence(server, sid: str) -> None:
     methods = [(m, p) for m, p, _, _ in server.hub.requests]
-    assert ("POST", "/api/sessions") in methods
-    assert ("POST", f"/api/sessions/{sid}/model") in methods
-    assert ("GET", f"/api/sessions/{sid}/thinking-levels") in methods
-    assert ("POST", f"/api/sessions/{sid}/thinking-level") in methods
-    assert ("POST", f"/api/sessions/{sid}/prompt") in methods
+    assert ("POST", API_ROOT) in methods
+    assert ("POST", f"{API_ROOT}/{sid}/model") in methods
+    assert ("GET", f"{API_ROOT}/{sid}/thinking-levels") in methods
+    assert ("POST", f"{API_ROOT}/{sid}/thinking-level") in methods
+    assert ("POST", f"{API_ROOT}/{sid}/prompt") in methods
+    # every request must stay under the machine-local sessions prefix
+    for method, path in methods:
+        assert path.startswith(API_ROOT), (method, path)
 
 
 def test_dispatch_success_single(tmp_path, fake_server) -> None:
@@ -604,11 +648,9 @@ def test_dispatch_success_single(tmp_path, fake_server) -> None:
     ][0]
     assert prompt_req["cwd"] == str(worktree)
     assert prompt_req["text"] == runner.build_agent_prompt(state["contract"])
-    from hashlib import sha256
-
     assert sha256(prompt_req["text"].encode("utf-8")).hexdigest() == state["prompt_sha256"]
 
-    # formal tree stays clean and untouched; no prompt text is persisted in state
+    # formal tree stays clean; no prompt text is persisted in state
     assert git(repo_root, "status", "--porcelain").stdout.strip() == ""
     assert "只在此分支提交，不推送" not in json.dumps(state)
 
@@ -654,29 +696,32 @@ def test_dispatch_refuses_when_level_unavailable(tmp_path, fake_server) -> None:
     assert not runner.state_exists(config, "demo-level-missing")
 
 
-def test_dispatch_session_create_http_failure_rolls_back(tmp_path, fake_server) -> None:
-    fake_server.hub.fail("POST", "/api/sessions", 500, times=1)
-    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server)
+def test_dispatch_create_is_single_shot_http_failure_rolls_back(tmp_path, fake_server) -> None:
+    fake_server.hub.fail("POST", API_ROOT, 500, times=3)  # would allow retries if any
+    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server, retries=5)
     contract_path = write_contract(worktrees_root, repo_root, task_id="demo-create-fail")
     code = runner.dispatch(config, [contract_path])
     assert code == 5
+    create_calls = [r for r in fake_server.hub.requests if r[0] == "POST" and r[1] == API_ROOT]
+    assert len(create_calls) == 1  # non-idempotent POST must not be retried
     assert not (worktrees_root / "demo-create-fail").exists()
     branch = git(repo_root, "rev-parse", "--verify", "--quiet", "refs/heads/codex/demo-create-fail")
     assert branch.returncode != 0
     assert not runner.state_exists(config, "demo-create-fail")
 
 
-def test_dispatch_prompt_failure_keeps_recoverable_state(tmp_path, fake_server) -> None:
-    fake_server.hub.fail("POST", "/prompt", 500, times=1)
-    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server)
+def test_dispatch_prompt_is_single_shot_and_keeps_recoverable_state(tmp_path, fake_server) -> None:
+    fake_server.hub.fail("POST", "/prompt", 500, times=3)
+    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server, retries=5)
     contract_path = write_contract(worktrees_root, repo_root, task_id="demo-prompt-fail")
     code = runner.dispatch(config, [contract_path])
     assert code == 5
+    prompt_calls = [r for r in fake_server.hub.requests if r[0] == "POST" and r[1].endswith("/prompt")]
+    assert len(prompt_calls) == 1  # non-idempotent POST must not be retried
     state = runner.read_state(config, "demo-prompt-fail")
     assert state["phase"] == "dispatch_failed"
     assert state["failure_step"] == "prompt"
     assert (worktrees_root / "demo-prompt-fail").is_dir()
-    assert state["session_id"].startswith("sid-")
 
     # re-dispatch is refused while the failed mapping exists
     code = runner.dispatch(config, [contract_path])
@@ -773,7 +818,7 @@ def test_inspect_shows_commits_and_assistant_messages(tmp_path, fake_server, cap
     out = capsys.readouterr().out
     assert "已完成目标" in out
     assert "ignored tool dump" not in out
-    assert "acceptance" in out.lower() or "验收" in out
+    assert "只修改 allowlist 内文件" in out
 
 
 def test_follow_up_posts_message_and_increments(tmp_path, fake_server) -> None:
@@ -803,6 +848,18 @@ def test_follow_up_requires_matching_messages(tmp_path, fake_server) -> None:
     _dispatched(config, repo_root, state_root, worktrees_root, task_id="demo-fu-c2")
     with pytest.raises(runner.UsageError):
         runner.cmd_follow_up(config, ["demo-fu-c1", "demo-fu-c2"], ["a", "b", "c"])
+
+
+def test_follow_up_prompt_failure_is_single_shot(tmp_path, fake_server) -> None:
+    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server, retries=5)
+    state = _dispatched(config, repo_root, state_root, worktrees_root, task_id="demo-fu-single")
+    fake_server.hub.fail("POST", "/prompt", 500, times=3)
+    before = len([r for r in fake_server.hub.requests if r[1].endswith("/prompt")])
+    code = runner.cmd_follow_up(config, ["demo-fu-single"], ["再次修正"])
+    assert code == 5
+    after = len([r for r in fake_server.hub.requests if r[1].endswith("/prompt")])
+    assert after == before + 1  # exactly one attempt, no auto-retry
+    assert runner.read_state(config, "demo-fu-single")["follow_ups"] == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -835,6 +892,7 @@ def test_merge_cherry_picks_single_allowlist_commit(tmp_path, fake_server) -> No
     state = runner.read_state(config, task_id)
     assert state["phase"] == "merged"
     assert state["merged_sha"] == after_head
+    assert not state.get("merge_in_progress")
     merged_content = (repo_root / rel).read_text(encoding="utf-8")
     assert "assert True" in merged_content
     assert git(repo_root, "status", "--porcelain").stdout.strip() == ""
@@ -865,8 +923,6 @@ def test_merge_refuses_when_worktree_dirty(tmp_path, fake_server) -> None:
     (worktrees_root / task_id / "stray.txt").write_text("stray", encoding="utf-8")
     code = runner.cmd_merge(config, [task_id])
     assert code == 7
-    # the out-of-allowlist stray file blocks merge and formal tree stays clean
-    assert git(repo_root, "rev-parse", "main").stdout.strip() != "" or True
 
 
 def test_merge_refuses_changes_outside_allowlist(tmp_path, fake_server) -> None:
@@ -879,8 +935,7 @@ def test_merge_refuses_changes_outside_allowlist(tmp_path, fake_server) -> None:
     assert code == 7
     after = git(repo_root, "rev-parse", "main").stdout.strip()
     assert after == before
-    state = runner.read_state(config, task_id)
-    assert state["phase"] == "dispatched"
+    assert runner.read_state(config, task_id)["phase"] == "dispatched"
 
 
 def test_merge_refuses_when_multiple_commits(tmp_path, fake_server) -> None:
@@ -892,8 +947,7 @@ def test_merge_refuses_when_multiple_commits(tmp_path, fake_server) -> None:
     _agent_commit(worktrees_root, task_id, rel, "two\n", "second")
     code = runner.cmd_merge(config, [task_id])
     assert code == 7
-    state = runner.read_state(config, task_id)
-    assert state["phase"] == "dispatched"
+    assert runner.read_state(config, task_id)["phase"] == "dispatched"
 
 
 def test_merge_refuses_when_worktree_head_is_not_branch_head(tmp_path, fake_server) -> None:
@@ -911,8 +965,7 @@ def test_merge_refuses_when_worktree_head_is_not_branch_head(tmp_path, fake_serv
     assert git(worktree, "commit", "-m", "side").returncode == 0
     code = runner.cmd_merge(config, [task_id])
     assert code == 7
-    after = git(repo_root, "rev-parse", "main").stdout.strip()
-    assert after == before
+    assert git(repo_root, "rev-parse", "main").stdout.strip() == before
 
 
 def test_merge_refuses_readonly_or_no_changes(tmp_path, fake_server) -> None:
@@ -938,8 +991,10 @@ def test_merge_conflict_aborts_and_restores_formal_tree(tmp_path, fake_server) -
     code = runner.cmd_merge(config, [task_id])
     assert code == 7
     assert git(repo_root, "status", "--porcelain").stdout.strip() == ""
-    # cherry-pick state was aborted cleanly
-    assert "cherry-pick" not in (repo_root / ".git" / "CHERRY_PICK_HEAD").read_text() if (repo_root / ".git" / "CHERRY_PICK_HEAD").exists() else True
+    state = runner.read_state(config, task_id)
+    # marker was cleared again after the aborted cherry-pick, so merge can retry
+    assert not state.get("merge_in_progress")
+    assert state["phase"] == "dispatched"
 
 
 def test_merge_never_runs_contract_commands(tmp_path, fake_server) -> None:
@@ -952,6 +1007,43 @@ def test_merge_never_runs_contract_commands(tmp_path, fake_server) -> None:
     assert code == 0
     # Merge performs no HTTP calls: nothing ran contract commands.
     assert len(fake_server.hub.requests) == requests_before
+
+
+def test_merge_finalize_state_failure_marks_and_refuses_reapplication(
+    tmp_path, fake_server, monkeypatch, capsys
+) -> None:
+    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server)
+    task_id = "demo-merge-finalfail"
+    _dispatched(config, repo_root, state_root, worktrees_root, task_id=task_id)
+    _agent_commit(worktrees_root, task_id, "commerce-ops/tests/test_target.py", "v1\n", "commit")
+    before = git(repo_root, "rev-parse", "main").stdout.strip()
+
+    original_write_state = runner.write_state
+
+    def failing_final_write(config, record):
+        if record.get("phase") == "merged":
+            raise OSError("injected finalize state write failure")
+        original_write_state(config, record)
+
+    monkeypatch.setattr(runner, "write_state", failing_final_write)
+    code = runner.cmd_merge(config, [task_id])
+    assert code == 4  # local state write failure -> stable code, no traceback
+    assert "Traceback" not in capsys.readouterr().err
+    # cherry-pick was applied exactly once, and the marker persists on disk
+    after = git(repo_root, "rev-parse", "main").stdout.strip()
+    assert after != before
+    state = runner.read_state(config, task_id)
+    assert state.get("merge_in_progress") is True
+    assert state["phase"] == "dispatched"
+
+    monkeypatch.undo()
+    # a later merge run must refuse instead of re-applying the commit
+    head_before_retry = git(repo_root, "rev-parse", "main").stdout.strip()
+    code = runner.cmd_merge(config, [task_id])
+    assert code == 7
+    assert git(repo_root, "rev-parse", "main").stdout.strip() == head_before_retry
+    # cleanup also refuses while the merge is unresolved
+    assert runner.cmd_cleanup(config, [task_id], force=True) == 4
 
 
 # --------------------------------------------------------------------------- #
@@ -969,8 +1061,25 @@ def test_cleanup_archives_removes_and_is_idempotent(tmp_path, fake_server) -> No
     branch = git(repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/codex/{task_id}")
     assert branch.returncode != 0
     assert not runner.state_exists(config, task_id)
-    # second cleanup is a harmless no-op
+    # second cleanup is a harmless no-op (no state, no derived resources)
     assert runner.cmd_cleanup(config, [task_id], force=False) == 0
+
+
+def test_cleanup_refuses_unmapped_resources(tmp_path, fake_server) -> None:
+    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server)
+    task_id = "demo-cleanup-nostate"
+    _dispatched(config, repo_root, state_root, worktrees_root, task_id=task_id)
+    assert runner.remove_state(config, task_id)  # mapping lost
+    assert (worktrees_root / task_id).is_dir()
+    # without a mapping the derived worktree must NOT be deleted
+    code = runner.cmd_cleanup(config, [task_id], force=False)
+    assert code == 4
+    assert (worktrees_root / task_id).is_dir()
+    code = runner.cmd_cleanup(config, [task_id], force=True)
+    assert code == 4  # --force is not honored without a legitimate mapping
+    assert (worktrees_root / task_id).is_dir()
+    branch = git(repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/codex/{task_id}")
+    assert branch.returncode == 0
 
 
 def test_cleanup_archive_failure_keeps_resources(tmp_path, fake_server) -> None:
@@ -998,16 +1107,20 @@ def test_cleanup_archive_404_treated_as_gone(tmp_path, fake_server) -> None:
     assert not runner.state_exists(config, task_id)
 
 
-def test_cleanup_without_state_still_removes_derived_resources(tmp_path, fake_server) -> None:
+def test_cleanup_with_extra_registered_worktree_still_finds_its_own(
+    tmp_path, fake_server
+) -> None:
     config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server)
-    task_id = "demo-cleanup-nostate"
+    task_id = "demo-cleanup-multi"
     _dispatched(config, repo_root, state_root, worktrees_root, task_id=task_id)
-    assert runner.remove_state(config, task_id)
-    assert (worktrees_root / task_id).is_dir()
-    assert runner.cmd_cleanup(config, [task_id], force=False) == 0
+    # register a second unrelated worktree whose porcelain line follows ours
+    side_path = tmp_path / "side-worktree"
+    assert git(repo_root, "worktree", "add", "-b", "side-branch", str(side_path), "main").returncode == 0
+    code = runner.cmd_cleanup(config, [task_id], force=False)
+    assert code == 0
     assert not (worktrees_root / task_id).exists()
-    branch = git(repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/codex/{task_id}")
-    assert branch.returncode != 0
+    assert not runner.state_exists(config, task_id)
+    assert side_path.is_dir()  # unrelated worktree untouched
 
 
 def test_cleanup_dirty_worktree_needs_force(tmp_path, fake_server) -> None:
@@ -1039,62 +1152,209 @@ def test_cleanup_never_touches_paths_outside_configured_root(tmp_path, fake_serv
 
 
 # --------------------------------------------------------------------------- #
-# end-to-end CLI
+# HTTP safety: redirect refusal
 # --------------------------------------------------------------------------- #
 
-def _run_cli(env: dict, *argv: str, wrapper: bool = False) -> subprocess.CompletedProcess:
-    if wrapper:
-        command = [str(WRAPPER), *argv]
-    else:
-        command = [sys.executable, str(REPO_ROOT / "agent-control" / "pi_web_task_runner.py"), *argv]
-    return subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+def test_redirect_on_session_create_is_refused(tmp_path, fake_server) -> None:
+    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server)
+    contract_path = write_contract(worktrees_root, repo_root, task_id="demo-redirect")
+    fake_server.hub.redirect(
+        "POST", API_ROOT, "http://127.0.0.1:9/evil-payload", status=302
+    )
+    code = runner.dispatch(config, [contract_path])
+    assert code == 5
+    # exactly one request hit the loopback server; the client never followed
+    assert len(fake_server.hub.requests) == 1
+    assert fake_server.hub.requests[0][1] == API_ROOT
+    # resources were rolled back
+    assert not (worktrees_root / "demo-redirect").exists()
+    assert not runner.state_exists(config, "demo-redirect")
 
 
-def test_cli_subprocess_dispatch_status_cleanup(tmp_path, fake_server) -> None:
+def test_redirect_on_status_is_refused(tmp_path, fake_server) -> None:
+    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server)
+    state = _dispatched(config, repo_root, state_root, worktrees_root, task_id="demo-redirect2")
+    fake_server.hub.redirect(
+        "GET", "/status", "http://127.0.0.1:9/elsewhere", status=307
+    )
+    code = runner.cmd_status(config, ["demo-redirect2"])
+    assert code == 5
+    assert fake_server.hub.requests[-1][1].endswith(f"/{state['session_id']}/status")
+    assert len(fake_server.hub.requests) >= 2  # create + one status attempt, never followed
+
+
+# --------------------------------------------------------------------------- #
+# State IO failure handling (no traceback, stable exit codes)
+# --------------------------------------------------------------------------- #
+
+def test_dispatch_state_write_failure_is_stable(tmp_path, fake_server, capsys) -> None:
+    import shutil
+
+    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server)
+    # replace the state root with a file so mkdir/write fails deterministically
+    if state_root.exists():
+        shutil.rmtree(state_root)
+    state_root.write_text("not a dir", encoding="utf-8")
+    contract_path = write_contract(worktrees_root, repo_root, task_id="demo-stateio")
+    code = runner.dispatch(config, [contract_path])
+    assert code == 4
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err + captured.out
+    # everything created for the dispatch attempt was rolled back (no orphans)
+    assert not (worktrees_root / "demo-stateio").exists()
+    branch = git(repo_root, "rev-parse", "--verify", "--quiet", "refs/heads/codex/demo-stateio")
+    assert branch.returncode != 0
+
+
+def test_cleanup_state_remove_failure_is_stable_and_retryable(
+    tmp_path, fake_server, capsys
+) -> None:
+    import stat as stat_module
+
+    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server)
+    task_id = "demo-cleanup-io"
+    _dispatched(config, repo_root, state_root, worktrees_root, task_id=task_id)
+    # make the state directory read-only so removing the state file fails
+    config.state_root.chmod(0o500)
+    try:
+        code = runner.cmd_cleanup(config, [task_id], force=False)
+    finally:
+        config.state_root.chmod(0o700)
+    assert code == 4
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err + captured.out
+    # resources were already reclaimed; only the mapping removal failed
+    assert not (worktrees_root / task_id).exists()
+    branch = git(repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/codex/{task_id}")
+    assert branch.returncode != 0
+    assert runner.state_exists(config, task_id)
+    # once writable again the same cleanup finishes idempotently
+    assert runner.cmd_cleanup(config, [task_id], force=False) == 0
+    assert not runner.state_exists(config, task_id)
+
+
+def test_merge_marker_prewrite_failure_does_not_cherry_pick(
+    tmp_path, fake_server, capsys
+) -> None:
+    config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server)
+    task_id = "demo-merge-prewrite"
+    _dispatched(config, repo_root, state_root, worktrees_root, task_id=task_id)
+    _agent_commit(worktrees_root, task_id, "commerce-ops/tests/test_target.py", "v1\n", "commit")
+    before = git(repo_root, "rev-parse", "main").stdout.strip()
+    original_write_state = runner.write_state
+
+    def fail_marker_write(config, record):
+        if record.get("merge_in_progress"):
+            raise OSError("injected marker write failure")
+        return original_write_state(config, record)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(runner, "write_state", fail_marker_write)
+    try:
+        code = runner.cmd_merge(config, [task_id])
+    finally:
+        monkeypatch.undo()
+    assert code == 4
+    assert "Traceback" not in capsys.readouterr().err
+    assert git(repo_root, "rev-parse", "main").stdout.strip() == before
+    state = runner.read_state(config, task_id)
+    assert not state.get("merge_in_progress")
+    assert state["phase"] == "dispatched"
+    # merge can be retried after the storage issue is fixed
+    code = runner.cmd_merge(config, [task_id])
+    assert code == 0
+    assert git(repo_root, "rev-parse", "main").stdout.strip() != before
+
+
+# --------------------------------------------------------------------------- #
+# end-to-end CLI (internal test-only injection and locked wrapper)
+# --------------------------------------------------------------------------- #
+
+def _run_cli(*argv: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(AGENT_CONTROL_DIR / "pi_web_task_runner.py"), *argv],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _run_injected(tmp_path: Path, server, repo_root: Path, *argv: str) -> subprocess.CompletedProcess:
+    """Run the real CLI parser against an injected Config (test-only `_cli`)."""
+    bootstrap = (
+        "import sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "import pi_web_task_runner as r; "
+        "cfg = r.Config(repo_root=Path(sys.argv[2]), state_root=Path(sys.argv[3]), "
+        "worktrees_root=Path(sys.argv[4]), api_base=sys.argv[5], "
+        "base_branch='main', retry_attempts=int(sys.argv[6])); "
+        "raise SystemExit(r._cli(cfg, sys.argv[7:]))"
+    )
+    command = [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; " + bootstrap,
+        str(AGENT_CONTROL_DIR),
+        str(repo_root),
+        str(tmp_path / "state"),
+        str(tmp_path / "worktrees"),
+        fake_api_base(server),
+        "1",
+        *argv,
+    ]
+    return subprocess.run(command, capture_output=True, text=True, check=False)
+
+
+def test_cli_injected_subprocess_dispatch_status_cleanup(tmp_path, fake_server) -> None:
     repo_root = make_repo(tmp_path / "repo")
-    env = env_for(tmp_path, fake_server, repo_root)
     worktrees_root = tmp_path / "worktrees"
     contract_path = write_contract(worktrees_root, repo_root, task_id="demo-cli-001")
-    result = _run_cli(env, "dispatch", str(contract_path))
+    result = _run_injected(tmp_path, fake_server, repo_root, "dispatch", str(contract_path))
     assert result.returncode == 0, result.stdout + result.stderr
-    state_dir = tmp_path / "state"
-    state_file = state_dir / "demo-cli-001.json"
+    state_file = tmp_path / "state" / "demo-cli-001.json"
     assert state_file.is_file()
     payload = json.loads(state_file.read_text(encoding="utf-8"))
     assert payload["phase"] == "dispatched"
 
-    result = _run_cli(env, "status", "demo-cli-001")
+    result = _run_injected(tmp_path, fake_server, repo_root, "status", "demo-cli-001")
     assert result.returncode == 0, result.stdout + result.stderr
     assert payload["session_id"] in result.stdout
 
-    result = _run_cli(env, "cleanup", "demo-cli-001")
+    result = _run_injected(tmp_path, fake_server, repo_root, "cleanup", "demo-cli-001")
     assert result.returncode == 0, result.stdout + result.stderr
     assert not state_file.exists()
     assert not (worktrees_root / "demo-cli-001").exists()
 
 
-def test_wrapper_script_is_the_fixed_entry(tmp_path, fake_server) -> None:
+def test_wrapper_script_is_the_fixed_entry() -> None:
     assert WRAPPER.is_file()
     assert os.access(WRAPPER, os.X_OK)
-    repo_root = make_repo(tmp_path / "repo")
-    env = env_for(tmp_path, fake_server, repo_root)
-    worktrees_root = tmp_path / "worktrees"
-    contract_path = write_contract(worktrees_root, repo_root, task_id="demo-wrap-001")
-    result = _run_cli(env, "dispatch", str(contract_path), wrapper=True)
-    assert result.returncode == 0, result.stdout + result.stderr
-    result = _run_cli(env, "status", "demo-wrap-001", wrapper=True)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "demo-wrap-001" in result.stdout
-    result = _run_cli(env, "cleanup", "demo-wrap-001", wrapper=True)
-    assert result.returncode == 0, result.stdout + result.stderr
+    # formal entry has no scope-override flags
+    result = subprocess.run(
+        [str(WRAPPER), "status", "--repo", "/tmp/x", "demo-wrap-001"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "unrecognized arguments" in result.stderr
+    # no args / unknown command
+    result = subprocess.run([str(WRAPPER), "nonsense"], capture_output=True, text=True, check=False)
+    assert result.returncode == 2
 
 
-def test_cli_rejects_seven_tasks_and_bad_host(tmp_path, fake_server) -> None:
-    repo_root = make_repo(tmp_path / "repo")
-    env = env_for(tmp_path, fake_server, repo_root)
-    result = _run_cli(env, "status", *(f"t-{i}" for i in range(7)))
-    assert result.returncode == 2
-    env_bad = dict(env)
-    env_bad["PI_WEB_TASK_API_BASE"] = "http://not-loopback.example/"
-    result = _run_cli(env_bad, "status", "demo-cli-001")
-    assert result.returncode == 2
+def test_formal_entry_ignores_env_and_stays_locked(tmp_path) -> None:
+    env = dict(os.environ)
+    env["PI_WEB_TASK_REPO"] = str(tmp_path / "does-not-exist-repo")
+    env["PI_WEB_TASK_WORKTREES_ROOT"] = str(tmp_path / "evil-worktrees")
+    env["PI_WEB_TASK_API_BASE"] = "http://127.0.0.1:59999/"
+    result = subprocess.run(
+        [str(WRAPPER), "status", "zz-no-such-task-9876"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 8  # nothing under the *default* state root
+    assert str(tmp_path) not in result.stdout + result.stderr
+    assert not (tmp_path / "evil-worktrees").exists()

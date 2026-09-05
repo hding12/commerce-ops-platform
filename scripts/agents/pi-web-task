@@ -1,14 +1,13 @@
 #!/bin/sh
-# Controlled pi-web / Git Session lifecycle CLI entry.
-# Formal entry is this script; the stdlib runner lives at
-# agent-control/pi_web_task_runner.py and does all dispatch/status/inspect/
-# follow-up/merge/cleanup work. Environment overrides (PI_WEB_TASK_*) win.
+# Controlled pi-web / Git Session lifecycle CLI entry (formal entry point).
+# The stdlib runner at agent-control/pi_web_task_runner.py performs all
+# dispatch/status/inspect/follow-up/merge/cleanup work against a fixed,
+# locked scope (repo root, main, /private/tmp derived worktrees and state,
+# loopback pi-web on port 8505). No environment variable or flag changes that
+# scope; the runner never reads PI_WEB_TASK_* variables.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
-
-: "${PI_WEB_TASK_REPO:=$REPO_ROOT}"
-export PI_WEB_TASK_REPO
 
 exec python3 "$REPO_ROOT/agent-control/pi_web_task_runner.py" "$@"
