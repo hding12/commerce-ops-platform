@@ -1,0 +1,410 @@
+"""OpenAI-compatible Provider 测试（V2 S3-02，plans/2026-09-05-v2-stage3-intake-ai-interface-contract.md §3）。
+
+覆盖：注入 Transport 发送 /chat/completions；text 与 image data URL 两种 user
+content；显式 timeout 原样传递；Remote 仅在调用瞬间按 credential_ref 解析 Bearer
+key（Resolver 调用次数/时机断言）；LM Studio 无 credential_ref 时不发送
+Authorization；credential 解析失败/空 key/含控制字符 key → 稳定配置错误且不回显
+ref/key；非 200、坏 body、缺 choices/content → 稳定传输错误；timeout/网络错误映射；
+请求体确定性（同输入两次序列化完全一致）；Provider 不导入文件/SQLite/Web/渠道层。
+
+HTTP 由注入 fake transport 承担；不访问网络、不读取 secrets/正式数据。
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import urllib.error
+
+import pytest
+
+from commerce_ops.application.ai import (
+    AiCapability,
+    AiProviderError,
+    AiRunMedia,
+    AiRunRequest,
+    ProfileSnapshot,
+    ProviderConfigurationError,
+    ProviderCredentialError,
+    ProviderKind,
+    ProviderTextResponse,
+    ProviderTimeoutError,
+    ProviderTransportError,
+)
+from commerce_ops.application.contracts import CommerceOpsError, ConfigurationError
+from commerce_ops.infrastructure.ai import OpenAICompatibleProvider
+
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4
+
+_SCHEMA = {
+    "type": "object",
+    "properties": {"title": {"type": "string"}},
+    "required": ["title"],
+}
+
+_RAW_JSON = '{"title": "Zapatillas"}'
+_HTTP_BODY = json.dumps({"choices": [{"message": {"role": "assistant", "content": _RAW_JSON}}]}).encode("utf-8")
+
+
+def _profile(*, kind: ProviderKind | str = ProviderKind.OPENAI_COMPATIBLE, credential_ref: str | None = "remote.key", **overrides: object) -> ProfileSnapshot:
+    defaults: dict[str, object] = {
+        "profile_key": "intake_text",
+        "task_type": "intake",
+        "provider_kind": kind,
+        "base_url": "https://api.example.com/v1" if kind != ProviderKind.LM_STUDIO else "http://127.0.0.1:1234/v1",
+        "model": "gpt-4o" if kind != ProviderKind.LM_STUDIO else "qwen2.5-7b-instruct",
+        "prompt_version": "2026-09-05",
+        "schema_version": "2026-09-05",
+        "capabilities": (AiCapability.TEXT, AiCapability.VISION),
+        "parameters": {"temperature": 0.2, "top_p": 1},
+        "credential_ref": credential_ref,
+    }
+    defaults.update(overrides)
+    return ProfileSnapshot(**defaults)  # type: ignore[arg-type]
+
+
+def _media(*, mime: str = "image/png") -> AiRunMedia:
+    return AiRunMedia(
+        media_id="m-0001",
+        mime_type=mime,
+        sha256=hashlib.sha256(_PNG_BYTES).hexdigest(),
+        content=_PNG_BYTES,
+    )
+
+
+def _request(*, profile: ProfileSnapshot | None = None, media: tuple[AiRunMedia, ...] = ()) -> AiRunRequest:
+    return AiRunRequest(
+        run_id="run-0001",
+        profile=profile if profile is not None else _profile(),
+        prompt="Describe el calzado.",
+        context={"category": "zapatillas"},
+        schema=_SCHEMA,
+        media=media,
+    )
+
+
+class FakeTransport:
+    """记录请求的注入 Transport；可配置返回体或抛错。"""
+
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        body: bytes = _HTTP_BODY,
+        error: Exception | None = None,
+    ) -> None:
+        self.status = status
+        self.body = body
+        self.error = error
+        self.calls: list[tuple[str, dict[str, str], bytes, float]] = []
+
+    def post_json(self, url: str, *, headers: dict[str, str], payload_bytes: bytes, timeout_seconds: float) -> object:
+        self.calls.append((url, headers, payload_bytes, timeout_seconds))
+        if self.error is not None:
+            raise self.error
+        return _TransportResponse(self.status, self.body)
+
+    @property
+    def last_payload(self) -> dict[str, object]:
+        assert self.calls, "transport was not called"
+        return json.loads(self.calls[-1][2].decode("utf-8"))
+
+    @property
+    def last_headers(self) -> dict[str, str]:
+        assert self.calls, "transport was not called"
+        return self.calls[-1][1]
+
+    @property
+    def last_url(self) -> str:
+        assert self.calls, "transport was not called"
+        return self.calls[-1][0]
+
+    @property
+    def last_timeout(self) -> float:
+        assert self.calls, "transport was not called"
+        return self.calls[-1][3]
+
+
+class _TransportResponse:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self.body = body
+
+
+class FakeResolver:
+    """记录调用次数/ref 的注入 CredentialResolver。"""
+
+    def __init__(self, key: str | None = "sk-secret-key", error: Exception | None = None) -> None:
+        self.key = key
+        self.error = error
+        self.calls: list[str] = []
+
+    def resolve(self, credential_ref: str) -> str:
+        self.calls.append(credential_ref)
+        if self.error is not None:
+            raise self.error
+        assert self.key is not None
+        return self.key
+
+
+def _provider(transport: FakeTransport, resolver: FakeResolver | None = None) -> OpenAICompatibleProvider:
+    return OpenAICompatibleProvider(
+        transport=transport,
+        credential_resolver=resolver if resolver is not None else FakeResolver(),
+    )
+
+
+def _complete(*, transport: FakeTransport | None = None, resolver: FakeResolver | None = None, request: AiRunRequest | None = None, timeout: float = 42.0) -> ProviderTextResponse:
+    provider = _provider(transport or FakeTransport(), resolver)
+    return provider.complete(request if request is not None else _request(), timeout_seconds=timeout)  # type: ignore[attr-defined]
+
+
+# ------------------------------------------------------------ URL / 请求结构
+
+
+def test_request_is_sent_to_chat_completions_endpoint_once() -> None:
+    transport = FakeTransport()
+    response = _complete(transport=transport)
+    assert isinstance(response, ProviderTextResponse)
+    assert response.raw_text == _RAW_JSON
+    assert len(transport.calls) == 1
+    assert transport.last_url == "https://api.example.com/v1/chat/completions"
+
+
+def test_payload_contains_model_messages_stream_and_parameters() -> None:
+    transport = FakeTransport()
+    _complete(transport=transport)
+    payload = transport.last_payload
+    assert payload["model"] == "gpt-4o"
+    assert payload["stream"] is False
+    assert payload["temperature"] == 0.2
+    assert payload["top_p"] == 1
+    messages = payload["messages"]
+    assert [message["role"] for message in messages] == ["system", "user"]
+    user = messages[-1]
+    assert user["role"] == "user"
+    assert isinstance(user["content"], str)
+    assert "Describe el calzado." in user["content"]
+    assert "zapatillas" in user["content"]  # JSON-safe 上下文进入 user 文本
+
+
+def test_payload_is_deterministic_across_identical_runs() -> None:
+    transport = FakeTransport()
+    _complete(transport=transport)
+    first_bytes = transport.calls[0][2]
+    _complete(transport=transport)
+    assert transport.calls[1][2] == first_bytes
+    # HTTP 头除 Authorization 外亦稳定
+    headers_a = transport.calls[0][1]
+    headers_b = transport.calls[1][1]
+    assert {k: v for k, v in headers_a.items() if k != "Authorization"} == {
+        k: v for k, v in headers_b.items() if k != "Authorization"
+    }
+
+
+def test_explicit_timeout_is_passed_through_unchanged() -> None:
+    transport = FakeTransport()
+    _complete(transport=transport, timeout=7.25)
+    assert transport.last_timeout == 7.25
+
+
+def test_headers_set_content_type_and_accept() -> None:
+    transport = FakeTransport()
+    _complete(transport=transport)
+    headers = transport.last_headers
+    assert headers["Content-Type"] == "application/json"
+    assert headers["Accept"] == "application/json"
+
+
+def test_parameters_cannot_shadow_reserved_body_keys() -> None:
+    transport = FakeTransport()
+    profile = _profile(parameters={"model": "other"})
+    provider = _provider(transport, FakeResolver())
+    with pytest.raises(ProviderConfigurationError):
+        provider.complete(_request(profile=profile), timeout_seconds=30.0)  # type: ignore[attr-defined]
+    assert transport.calls == []
+
+
+# ------------------------------------------------------------ 媒体
+
+
+def test_vision_media_is_sent_as_image_data_url() -> None:
+    transport = FakeTransport()
+    _complete(transport=transport, request=_request(media=(_media(),)))
+    messages = transport.last_payload["messages"]
+    user = messages[-1]
+    assert isinstance(user["content"], list)
+    assert [part["type"] for part in user["content"]] == ["text", "image_url"]
+    text_part = user["content"][0]
+    assert "Describe el calzado." in text_part["text"]
+    image_part = user["content"][1]["image_url"]["url"]
+    assert image_part.startswith("data:image/png;base64,")
+    encoded = image_part[len("data:image/png;base64,") :]
+    assert base64.b64decode(encoded) == _PNG_BYTES
+
+
+def test_multiple_media_preserve_input_order() -> None:
+    transport = FakeTransport()
+    request = _request(media=(_media(mime="image/jpeg"), _media(mime="image/webp")))
+    _complete(transport=transport, request=request)
+    user = transport.last_payload["messages"][-1]
+    urls = [part["image_url"]["url"] for part in user["content"] if part["type"] == "image_url"]
+    assert urls[0].startswith("data:image/jpeg;base64,")
+    assert urls[1].startswith("data:image/webp;base64,")
+
+
+# ------------------------------------------------------------ Authorization / 凭证
+
+
+def test_remote_resolves_bearer_key_only_at_call_time() -> None:
+    transport = FakeTransport()
+    resolver = FakeResolver(key="sk-live-key")
+    _complete(transport=transport, resolver=resolver)
+    assert resolver.calls == ["remote.key"]
+    assert transport.last_headers["Authorization"] == "Bearer sk-live-key"
+    assert len(transport.calls) == 1
+    # 再次运行仍只解析一次（每次 run 恰一次）
+    _complete(transport=transport, resolver=resolver)
+    assert resolver.calls == ["remote.key", "remote.key"]
+
+
+def test_lm_studio_without_credential_ref_sends_no_authorization() -> None:
+    transport = FakeTransport()
+    resolver = FakeResolver(key="sk-never-used")
+    profile = _profile(kind=ProviderKind.LM_STUDIO, credential_ref=None)
+    _complete(transport=transport, resolver=resolver, request=_request(profile=profile))
+    assert "Authorization" not in transport.last_headers
+    assert resolver.calls == []  # 无 credential_ref 绝不调用 resolver
+
+
+def test_lm_studio_with_credential_ref_does_resolve() -> None:
+    transport = FakeTransport()
+    resolver = FakeResolver(key="sk-lm-key")
+    profile = _profile(kind=ProviderKind.LM_STUDIO, credential_ref="lm.local")
+    _complete(transport=transport, resolver=resolver, request=_request(profile=profile))
+    assert transport.last_headers["Authorization"] == "Bearer sk-lm-key"
+    assert resolver.calls == ["lm.local"]
+
+
+def test_remote_without_credential_ref_sends_no_authorization() -> None:
+    transport = FakeTransport()
+    resolver = FakeResolver(key="sk-never-used")
+    profile = _profile(kind=ProviderKind.OPENAI_COMPATIBLE, credential_ref=None)
+    _complete(transport=transport, resolver=resolver, request=_request(profile=profile))
+    assert "Authorization" not in transport.last_headers
+    assert resolver.calls == []
+
+
+def test_resolver_failure_is_stable_and_never_echoes_ref_or_key() -> None:
+    transport = FakeTransport()
+    resolver = FakeResolver(error=ConfigurationError("credential unavailable"))
+    provider = _provider(transport, resolver)
+    with pytest.raises(ProviderCredentialError) as exc_info:
+        provider.complete(_request(), timeout_seconds=30.0)  # type: ignore[attr-defined]
+    assert exc_info.value.code.value == "configuration_error"
+    assert "remote.key" not in repr(exc_info.value)
+    assert "sk-" not in repr(exc_info.value)
+    assert transport.calls == []  # 解析失败不得发出请求
+
+
+def test_empty_resolved_key_is_fail_closed() -> None:
+    transport = FakeTransport()
+    resolver = FakeResolver(key="")
+    provider = _provider(transport, resolver)
+    with pytest.raises(ProviderCredentialError):
+        provider.complete(_request(), timeout_seconds=30.0)  # type: ignore[attr-defined]
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize("bad_key", ["sk-with space", "sk\nline", "sk\r\ninject"])
+def test_resolved_key_with_whitespace_or_control_is_fail_closed(bad_key: str) -> None:
+    transport = FakeTransport()
+    resolver = FakeResolver(key=bad_key)
+    provider = _provider(transport, resolver)
+    with pytest.raises(ProviderCredentialError) as exc_info:
+        provider.complete(_request(), timeout_seconds=30.0)  # type: ignore[attr-defined]
+    assert "sk-" not in repr(exc_info.value)
+    assert transport.calls == []
+
+
+# ------------------------------------------------------------ 传输错误映射
+
+
+def test_transport_timeout_maps_to_provider_timeout() -> None:
+    transport = FakeTransport(error=TimeoutError("timed out"))
+    with pytest.raises(ProviderTimeoutError):
+        _complete(transport=transport)
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize("error", [ConnectionError("refused"), OSError("boom"), urllib.error.URLError("dns")])
+def test_transport_network_errors_map_to_transport_error(error: Exception) -> None:
+    transport = FakeTransport(error=error)
+    with pytest.raises(ProviderTransportError) as exc_info:
+        _complete(transport=transport)
+    assert exc_info.value.code.value == "invalid_state"
+    assert "boom" not in repr(exc_info.value)
+
+
+def test_non_200_status_is_transport_error_with_status_detail() -> None:
+    body = json.dumps({"error": {"message": "the server said sk-secret-ish"}}).encode("utf-8")
+    transport = FakeTransport(status=429, body=body)
+    with pytest.raises(ProviderTransportError) as exc_info:
+        _complete(transport=transport)
+    assert exc_info.value.details == {"status": 429}
+    assert "server said" not in repr(exc_info.value)
+    assert "sk-secret" not in repr(exc_info.value)
+
+
+@pytest.mark.parametrize("body", [b"not json", b"", b'{"choices": []}', b'{"choices": [{}]}', b'{"choices": [{"message": {}}]}', b'{"choices": [{"message": {"content": null}}]}'])
+def test_malformed_chat_completion_body_is_transport_error(body: bytes) -> None:
+    transport = FakeTransport(status=200, body=body)
+    with pytest.raises(ProviderTransportError):
+        _complete(transport=transport)
+
+
+def test_non_utf8_body_is_transport_error() -> None:
+    transport = FakeTransport(status=200, body=b"\xff\xfe\x00broken")
+    with pytest.raises(ProviderTransportError):
+        _complete(transport=transport)
+
+
+def test_provider_never_opens_files_or_directories() -> None:
+    """Provider 只经注入 transport 发送请求：源码不含文件/DB/渠道/Web 层引用。"""
+    import commerce_ops.infrastructure.ai.openai_compatible as provider_module
+    import pathlib
+
+    source = pathlib.Path(provider_module.__file__ or "").read_text(encoding="utf-8")
+    # 允许的引用面：Python 标准库 + commerce_ops.application.ai（合同/校验）。
+    forbidden_imports = [
+        "infrastructure.sqlite",
+        "infrastructure.files",
+        "infrastructure.ai.openai_compatible",
+        "commerce_ops.web",
+        "commerce_ops.worker",
+        "commerce_ops.cli",
+        "commerce_ops.adapters",
+        "application.mutation",
+        "application.product",
+        "application.intake",
+        "product_ingest",
+        "product_core",
+    ]
+    for token in forbidden_imports:
+        if token == "infrastructure.ai.openai_compatible":
+            continue  # 本模块自身名，忽略
+        assert token not in source
+    # 不得有文件系统 / shell / 数据库 API 使用面
+    for token in ("pathlib", "Path(", "= open(", "with open(", "os.", "subprocess", "sqlite3", "import os"):
+        assert token not in source
+
+
+def test_provider_exceptions_are_commerce_ops_errors_without_leaking() -> None:
+    transport = FakeTransport(status=500, body=b"{}")
+    with pytest.raises(CommerceOpsError) as exc_info:
+        _complete(transport=transport)
+    assert isinstance(exc_info.value, AiProviderError)
+    assert exc_info.value.to_public()["code"] == "invalid_state"
+    assert exc_info.value.to_public()["message"]  # 非空、稳定
+    assert "repr" not in repr(exc_info.value).lower()
