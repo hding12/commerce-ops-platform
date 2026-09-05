@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-05-v2-s3-03d1b1-hero-schema-v8",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-05-v2-s3-03d1b1-hero-schema-v8",
+  "objective": "追加不可改写的 SQLite migration 8，为 Product Apply 初始 Hero intent、Hero Version 与 Variant 绑定建立可恢复且可扩展的 schema，并同步 Product V1 离线迁移目标守卫；本任务只做 schema/约束/守卫，不实现 Repository 或 UoW。",
+  "mode": "implementation",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "commerce-ops/tests/test_initial_hero_schema_migration.py",
+    "commerce-ops/tests/test_sqlite_database.py",
+    "commerce-ops/tests/test_intake_schema_migration.py",
+    "commerce-ops/tests/test_product_apply_schema_migration.py",
+    "commerce-ops/tests/test_sku_schema_migration.py",
+    "commerce-ops/tests/test_product_v1_migration_run_schema.py",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_service.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "product-core/**",
+    "product-ingest/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_initial_hero_schema_migration.py commerce-ops/tests/test_sqlite_database.py commerce-ops/tests/test_intake_schema_migration.py commerce-ops/tests/test_product_apply_schema_migration.py commerce-ops/tests/test_sku_schema_migration.py commerce-ops/tests/test_product_v1_migration_run_schema.py commerce-ops/tests/test_product_v1_migration_target_guard.py commerce-ops/tests/test_product_v1_migration_apply_service.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "migration 8 只在注册表末尾追加，versions 1-7 的名称、SQL 和 checksum 不变；重复/并发 migrate 幂等且失败整批回滚。",
+    "新增 product_initial_hero_intents、hero_versions、hero_version_bindings；intent 与不可变身份/创建审计不可改写或删除，SHA-256/非空 token/状态/顺序/FK/唯一性由数据库约束防御。",
+    "hero_versions 支持 DRAFT->READY->ARCHIVED 的单向状态；READY 后名称及绑定不可改，名称以调用方提供 name_key 并强制 product_key+name_key 唯一；初始 Apply 可在单事务内先 DRAFT+绑定后 READY。",
+    "Product V1 迁移守卫识别 v8 三张表，但 NEW_EMPTY 与 MATCHING_RUN 均要求三表零行；所有当前 schema 版本断言同步为 8，相关回归通过。",
+    "不实现 DTO codec、Repository、UoW、Intake 编排或 Stage 4 API；只修改 allowlist，测试和 diff check 通过。"
+  ]
+}

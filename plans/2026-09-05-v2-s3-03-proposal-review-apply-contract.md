@@ -170,6 +170,44 @@ S3-03D 的组合服务顺序固定：
 任何失败都不得清理临时资料。若 Product Apply 已成功而 Session 终态记录失败，恢复
 必须通过 mutation journal 重放后补记 APPLIED，不能再次创建 Product/SKU。
 
+### 7.1 S3-03D 最小持久化边界
+
+S3-03D 只增加首次入库不可缺少的主图版本持久化，不提前实现 Stage 4 的克隆、编辑、
+归档、删除、渠道选择或界面：
+
+- `InitialHeroVersionIntent` 是 Product Apply 的独立附加意图，但必须纳入同一个
+  `mutation_id`。pending 事务同时保存 Mutation intent、SKU intent 与 Hero intent；
+  缺失、损坏或重放不一致全部 fail-closed。
+- SQLite migration 8 追加 `product_initial_hero_intents`、`hero_versions` 与
+  `hero_version_bindings`。版本基础身份与创建审计不可改写；名称以应用层 Unicode
+  `casefold()` 派生 `name_key`，并由数据库强制 `(product_key, name_key)` 唯一。
+- 状态仍采用 `DRAFT -> READY -> ARCHIVED`。首次 Apply 在同一 SQLite finalize 事务
+  内先建立完整绑定再提交为 `READY`；S3-03 不公开 DRAFT 编辑或 ARCHIVED 操作。
+- 每条初始绑定固定 `sort_order=0`；同一版本内每个活动 Variant 恰好一条绑定，内容
+  只引用 64 位小写 SHA-256。完整覆盖由编译器和 UoW 双重校验。
+- 正常 finalize 与 mutation recovery 的 `resume_success` 都必须在写 Revision、全量
+  SKU、Audit、journal completed 的同一事务中创建或严格核对初始 Hero Version。
+  `created_by` 从持久 MutationIntent 的 `ExecutionContext.actor` 派生，`created_at`
+  使用执行器传入的同一个显式 `completed_at`，不得在 Repository 内另读时钟。
+- 无 Hero intent 的既有 Product Apply 与 Product V1 离线迁移保持原行为；离线迁移
+  目标守卫识别 migration 8 的表结构，但要求三张 Hero 表始终零行。
+
+### 7.2 媒体与 Session 恢复边界
+
+- Intake 编排在 Session 仍为 REVIEW 时先读取并校验所有已采用媒体的临时 bytes，
+  内容哈希必须等于 `MediaFact.sha256`；随后 CAS 为 APPLYING，再把媒体幂等写入统一
+  `MediaBlobRepository`，最后调用既有 `ProductApplyExecutor`，不得另写提交链路。
+- 内容寻址媒体允许在 Product pending 前形成无害孤儿 blob；不提供删除，重试重复
+  `put` 必须返回相同 SHA-256。任何缺失、哈希不符或存储违约都保留 APPLYING 和临时
+  资料，供同一 mutation/idempotency 重试。
+- APPLYING 重试必须使用同一 mutation/idempotency。若 journal 不存在则继续首次
+  提交；若 pending 则调用既有定向 recovery；若 completed 则以 Product Apply 重放
+  结果补记 Session APPLIED。不同身份一律冲突。
+- Product Apply 成功后先 CAS 保存 APPLIED，再单独 CAS 清空 `input_text`，最后按
+  `session_id` best-effort 清理整个 Intake 临时命名空间。清理失败不得回滚正式结果，
+  必须返回稳定 warning；重放 APPLIED Session 时允许再次执行未完成的文本清空和
+  临时区清理，但绝不重新编译或创建 Product/SKU/Hero Version。
+
 ## 8. 验收最小集
 
 - DTO/codec 构造、canonical roundtrip、坏 JSON/未知字段/重复 key/非法值拒绝。

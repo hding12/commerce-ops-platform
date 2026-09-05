@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-05-v2-s3-03d1a-product-hero-contract",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-05-v2-s3-03d1a-product-hero-contract",
+  "objective": "冻结 S3-03D Application 共享合同：把初始主图 intent 移到 product 领域应用层，定义 canonical codec 与 READY 记录，把可选初始 Hero intent 纳入既有 ProductApplyRequest/Executor 的幂等检查和 UoW pending 参数；不得实现 SQLite、Intake 编排或 Stage 4 生命周期操作。",
+  "mode": "implementation",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/product/hero.py",
+    "commerce-ops/src/commerce_ops/application/product/apply.py",
+    "commerce-ops/src/commerce_ops/application/product/__init__.py",
+    "commerce-ops/src/commerce_ops/application/intake/compile.py",
+    "commerce-ops/src/commerce_ops/application/intake/__init__.py",
+    "commerce-ops/tests/test_product_hero_contracts.py",
+    "commerce-ops/tests/test_product_apply_contracts.py",
+    "commerce-ops/tests/test_product_apply_executor.py",
+    "commerce-ops/tests/test_intake_compile.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "product-core/**",
+    "product-ingest/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_product_hero_contracts.py commerce-ops/tests/test_product_apply_contracts.py commerce-ops/tests/test_product_apply_executor.py commerce-ops/tests/test_intake_compile.py",
+    "PYTHONDONTWRITEBYTECODE=1 uv run --project commerce-ops python -m compileall -q commerce-ops/src/commerce_ops/application/product commerce-ops/src/commerce_ops/application/intake",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "HeroVersionBinding、InitialHeroVersionIntent、ReadyHeroVersion 及严格 canonical encode/decode 位于 application/product，动态值不进入 repr 或公开错误；版本名保持 V2 1-60、Unicode 字母/十进制数字/-/_、无任何空白、Unicode casefold name_key。",
+    "Intake compiler 复用共享 Hero DTO，PreparedIntakeApply 仍保留独立 hero intent，并让 ProductApplyRequest 携带同一个可选 initial_hero_version_intent；正常非 Intake Product Apply 的 None 行为完全兼容。",
+    "ProductApplyUnitOfWork.create_product_pending 接收可选 Hero intent；ProductApplyIntentRepository 可读取可选 Hero intent。Executor 对新提交透传，对既有 mutation 在状态分派前严格比较存储 Hero intent 与请求，缺失、多余或不同均 fail-closed。",
+    "不实现 SQL、文件 IO、网络、时钟读取、随机 ID、Intake Session 状态编排、清理或 Stage 4 克隆/编辑/归档；只修改 allowlist，定向测试和 diff check 通过。"
+  ]
+}
