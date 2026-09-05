@@ -43,6 +43,7 @@ from .contracts import (
     IntakeSessionStatus,
     MediaRole,
     ProposalDraft,
+    ProposalDimension,
     ProposalField,
     PROFILE_SUMMARY_KEYS,
 )
@@ -94,6 +95,7 @@ __all__ = [
     "EvidenceItem",
     "ControlledValue",
     "ProposalField",
+    "ProposalDimension",
     "DraftVariant",
     "DraftStyle",
     "ProposalDraft",

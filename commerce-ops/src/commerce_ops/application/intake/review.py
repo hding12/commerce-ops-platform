@@ -21,10 +21,12 @@ SQLite / Web / Worker。本模块提供：
   报错）与拆分（只移动显式媒体，不复制隐含事实）；``switch_product_type``
   （清空类型字段与维度、进入 NEEDS_REGENERATION、禁止 Apply）；
   ``refresh_validation``（由确定性校验器刷新 Proposal 级问题码）。
-- Apply 生命周期：``begin_apply``（仅 REVIEW 且 Proposal Error 为零）、
-  ``mark_applied``（APPLYING → APPLIED，记录 product_key/revision_id/mutation_id
-  并**只保留最终 Apply 对应 AI Run 的审计**）、``clear_input_text``（APPLIED
-  后清空临时 input_text）、``abandon_session``（清理临时 Run 审计）。
+- Apply 生命周期：``begin_apply``（仅 REVIEW 且 Proposal Error 为零，显式接收
+  ``mutation_id`` + ``idempotency_key`` 并在 APPLYING 保存为 Apply 恢复身份）、
+  ``mark_applied``（APPLYING → APPLIED 补记 product_key/revision_id；不得首次
+  引入/替换 mutation_id；**只永久保留最终 Apply 对应 Proposal 来源 SUCCESS
+  审计** —— 重新生成失败不会覆盖它）、``clear_input_text``（APPLIED 后清空
+  临时 input_text）、``abandon_session``（清理最近 Run 审计，保留来源审计）。
   AI_RUNNING / APPLYING / APPLIED / ABANDONED 后一切编辑与再次生命周期变更
   均 fail-closed。
 - ``diagnose_structure``：只读、确定性的结构诊断（媒体覆盖），供 UI/测试使用，
@@ -53,6 +55,7 @@ from commerce_ops.application.contracts.errors import (
 from .contracts import (
     AiRunAudit,
     AiRunAuditStatus,
+    ControlledValue,
     DraftStyle,
     DraftVariant,
     FieldScope,
@@ -60,6 +63,7 @@ from .contracts import (
     IntakeSessionStatus,
     MediaRole,
     ProposalDraft,
+    ProposalDimension,
     ProposalField,
     _clean_machine,
     _clean_opaque,
@@ -121,6 +125,12 @@ def _clean_id(value: object, field: str) -> str:
 
 def _rebuild(session: IntakeSession, *, at: object | None = None, **fields: object) -> IntakeSession:
     """每次操作返回 version+1、updated_at 刷新的全新 Session（不可变）。"""
+    updated = _resolve_at(at)
+    if updated < session.updated_at:
+        raise InvalidArgumentError(
+            "operation time must not be earlier than the session updated_at",
+            details={"reason": "time_not_monotonic"},
+        )
     kwargs: dict[str, object] = {
         "session_id": session.session_id,
         "created_by": session.created_by,
@@ -132,12 +142,14 @@ def _rebuild(session: IntakeSession, *, at: object | None = None, **fields: obje
         "ai_run_id": session.ai_run_id,
         "resume_status": session.resume_status,
         "ai_run_audit": session.ai_run_audit,
+        "proposal_ai_run_audit": session.proposal_ai_run_audit,
         "input_text": session.input_text,
         "product_key": session.product_key,
         "revision_id": session.revision_id,
         "mutation_id": session.mutation_id,
+        "apply_idempotency_key": session.apply_idempotency_key,
         "created_at": session.created_at,
-        "updated_at": _resolve_at(at),
+        "updated_at": updated,
     }
     kwargs.update(fields)
     return IntakeSession(**kwargs)
@@ -233,8 +245,8 @@ def _copy_variant(variant: DraftVariant, **overrides: object) -> DraftVariant:
     kwargs: dict[str, object] = {
         "variant_id": variant.variant_id,
         "review_name": variant.review_name,
-        "color_candidates": variant.color_candidates,
-        "size_candidates": variant.size_candidates,
+        "color_dimension": variant.color_dimension,
+        "size_dimension": variant.size_dimension,
         "fields": variant.fields,
         "hero_media_ids": variant.hero_media_ids,
         "detail_media_ids": variant.detail_media_ids,
@@ -490,6 +502,7 @@ def finish_ai_run_success(
         ai_run_id=None,
         resume_status=None,
         ai_run_audit=completed_audit,
+        proposal_ai_run_audit=completed_audit,
     )
 
 
@@ -585,6 +598,51 @@ def edit_field(
         at=at,
         proposal=_copy_proposal(proposal, styles=_replace_item(proposal.styles, style_index, new_style)),
     )
+
+
+# ---------------------------------------------------------------------------
+# 维度人工编辑（唯一 color/size 选择；Codex follow-up #3）
+# ---------------------------------------------------------------------------
+
+
+def _edited_dimension(old: ProposalDimension | None, current: object) -> ProposalDimension:
+    if current is not None and not isinstance(current, ControlledValue):
+        raise InvalidArgumentError(
+            "current must be a ControlledValue or None",
+            details={"field": "current", "reason": "invalid_type"},
+        )
+    unchanged = (old is None and current is None) or (old is not None and old.current == current)
+    if unchanged:
+        raise InvalidArgumentError(
+            "dimension value is already set to this choice", details={"reason": "dimension_unchanged"}
+        )
+    if old is None:
+        # 人工从“不适用”显式设置值：无 AI 原建议（original/confidence 为 None）
+        return ProposalDimension(current=current, original_ai_value=None, confidence=None, manually_edited=True)
+    return _copy_dimension(old, current=current, manually_edited=True)
+
+
+def _edit_variant_dimension(
+    session: IntakeSession, *, variant_id: object, attr: str, current: object, at: object | None
+) -> IntakeSession:
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    style_index, variant_index, style, variant = _find_variant(proposal, _clean_id(variant_id, "variant_id"))
+    new_dimension = _edited_dimension(getattr(variant, attr), current)
+    new_variant = _copy_variant(variant, **{attr: new_dimension})
+    new_style = _copy_style(style, variants=_replace_item(style.variants, variant_index, new_variant))
+    return _styles_with(session, _replace_item(proposal.styles, style_index, new_style), at=at)
+
+
+def edit_variant_color(session: IntakeSession, *, variant_id: object, current: object, at: object = None) -> IntakeSession:
+    """人工编辑 Variant 的 color 维度：只改 ``current``（ControlledValue | None；
+    None = 设为不适用）并标记 ``manually_edited=true``，保留 AI 原建议。"""
+    return _edit_variant_dimension(session, variant_id=variant_id, attr="color_dimension", current=current, at=at)
+
+
+def edit_variant_size(session: IntakeSession, *, variant_id: object, current: object, at: object = None) -> IntakeSession:
+    """人工编辑 Variant 的 size 维度（语义同 ``edit_variant_color``）。"""
+    return _edit_variant_dimension(session, variant_id=variant_id, attr="size_dimension", current=current, at=at)
 
 
 # ---------------------------------------------------------------------------
@@ -844,6 +902,48 @@ def reorder_unused_media(session: IntakeSession, *, media_id: object, position: 
 # ---------------------------------------------------------------------------
 
 
+def _dimension_current(dimension: ProposalDimension | None) -> ControlledValue | None:
+    return None if dimension is None else dimension.current
+
+
+def _merge_dimension_conflicts(target: DraftVariant, source: DraftVariant) -> list[str]:
+    """返回 current 不一致的维度名（None 视作“不适用”，两边一致才算一致）。"""
+    conflicts: list[str] = []
+    for name, target_dim, source_dim in (
+        ("color", target.color_dimension, source.color_dimension),
+        ("size", target.size_dimension, source.size_dimension),
+    ):
+        if _dimension_current(target_dim) != _dimension_current(source_dim):
+            conflicts.append(name)
+    return conflicts
+
+
+def _merged_dimension(
+    target: ProposalDimension | None, source: ProposalDimension | None
+) -> ProposalDimension | None:
+    """current 已一致（含双双 None）：保留 target 维度并取 manually_edited 并集。"""
+    if target is None and source is None:
+        return None
+    if target is None:
+        return None
+    if source is None:
+        return target
+    return _copy_dimension(target, manually_edited=target.manually_edited or source.manually_edited)
+
+
+def _copy_dimension(dimension: ProposalDimension, **overrides: object) -> ProposalDimension:
+    kwargs: dict[str, object] = {
+        "current": dimension.current,
+        "original_ai_value": dimension.original_ai_value,
+        "confidence": dimension.confidence,
+        "evidence": dimension.evidence,
+        "warning_codes": dimension.warning_codes,
+        "manually_edited": dimension.manually_edited,
+    }
+    kwargs.update(overrides)
+    return ProposalDimension(**kwargs)
+
+
 def _ordered_union(first: tuple[str, ...], second: tuple[str, ...]) -> tuple[str, ...]:
     result: list[str] = []
     seen: set[str] = set()
@@ -869,8 +969,11 @@ def merge_variants(
       （``merge_field_conflict`` + 冲突 field_key 列表，不回显值）；内容相同 →
       保留 target 字段并把 manually_edited 取并集；仅 source 独有的字段按顺序
       并入 target 尾部。
-    - 媒体按角色有序并集（target 顺序在前）；review_name / color·size 候选
-      一律保留 target（source 候选不猜测合并，调用方可随后显式补充）。
+    - 两 Variant 的 color/size 维度 current 必须一致（``None`` 视为不适用且与
+      ``None`` 一致），不一致 → ``ConflictError``（``merge_dimension_conflict``
+      + 冲突维度名，**绝不静默保留 target**）；一致时保留 target 维度并取
+      manually_edited 并集。
+    - 媒体按角色有序并集（target 顺序在前）；review_name 一律保留 target。
     """
     _require_editable(session)
     proposal = _proposal_of(session)
@@ -896,6 +999,14 @@ def merge_variants(
             extra={"conflicts": conflicts},
         )
 
+    dimension_conflicts = _merge_dimension_conflicts(target, source)
+    if dimension_conflicts:
+        raise _conflict(
+            "merge requires explicit resolution of conflicting color/size dimensions",
+            reason="merge_dimension_conflict",
+            extra={"conflicts": list(dimension_conflicts)},
+        )
+
     merged_fields: list[ProposalField] = []
     for field in target.fields:
         source_field = source_by_key.get(field.field_key)
@@ -911,6 +1022,8 @@ def merge_variants(
     merged_variant = _copy_variant(
         target,
         fields=tuple(merged_fields),
+        color_dimension=_merged_dimension(target.color_dimension, source.color_dimension),
+        size_dimension=_merged_dimension(target.size_dimension, source.size_dimension),
         hero_media_ids=_ordered_union(target.hero_media_ids, source.hero_media_ids),
         detail_media_ids=_ordered_union(target.detail_media_ids, source.detail_media_ids),
     )
@@ -971,8 +1084,9 @@ def split_variant(
     proposal = _proposal_of(session)
     source_id = _clean_id(variant_id, "variant_id")
     new_id = _clean_id(new_variant_id, "new_variant_id")
-    if new_id == source_id:
-        raise _conflict("the new variant id must differ from the source", reason="duplicate_variant_id")
+    # 显式检查全 Proposal 的 variant_id 冲突（不依赖构造器兜底；Codex follow-up #6）
+    if new_id in _all_variant_ids(proposal):
+        raise _conflict("a variant with this id already exists", reason="duplicate_variant_id")
     style_index, _, style, variant = _find_variant(proposal, source_id)
 
     hero_moves = _moved_media(move_hero_media, variant.hero_media_ids, "move_hero_media")
@@ -980,6 +1094,8 @@ def split_variant(
     new_variant = DraftVariant(
         variant_id=new_id,
         review_name=new_review_name,
+        color_dimension=None,
+        size_dimension=None,
         hero_media_ids=hero_moves,
         detail_media_ids=detail_moves,
     )
@@ -1019,7 +1135,7 @@ def switch_product_type(
 
     保留 name_es / product_key_candidate / 初始主图版本名 / Style·Variant 审核
     名称与结构 / 媒体绑定 / unused / Proposal ai_run_id·generated_at；清除
-    Product / Style / Variant 的**类型字段**、Variant color·size 候选、旧校验
+    Product / Style / Variant 的**类型字段**、Variant color·size 维度、旧校验
     问题码（warnings / errors）；写入调用方显式给出的新 ``product_type_key`` /
     ``adapter_version``，状态进入 NEEDS_REGENERATION（禁止 Apply；旧字段
     绝不静默映射到新类型）。相同 (product_type_key, adapter_version) 视为
@@ -1036,7 +1152,7 @@ def switch_product_type(
             style,
             fields=(),
             variants=tuple(
-                _copy_variant(variant, fields=(), color_candidates=(), size_candidates=())
+                _copy_variant(variant, fields=(), color_dimension=None, size_dimension=None)
                 for variant in style.variants
             ),
         )
@@ -1072,19 +1188,34 @@ def refresh_validation(
 # ---------------------------------------------------------------------------
 
 
-def begin_apply(session: IntakeSession, *, at: object = None) -> IntakeSession:
+def begin_apply(
+    session: IntakeSession,
+    *,
+    mutation_id: object,
+    idempotency_key: object,
+    at: object = None,
+) -> IntakeSession:
     """受理一次 Apply：REVIEW（且 Proposal Error 为零）→ APPLYING。
 
-    NEEDS_REGENERATION / AI 运行中 / 终态一律拒绝；重复 begin 拒绝。同幂等
-    重放由编排层按 mutation journal + ``IntakeSessionRepository.get_by_mutation_id``
-    处理（§7），不在本层。
+    Apply 恢复身份在此时显式接收并保存：``mutation_id`` 与 ``idempotency_key``
+    （两者成对，其它状态禁止携带），使 ``IntakeSessionRepository.get_by_mutation_id``
+    在 APPLYING 即可命中、重放编排以相同 identity 判幂等；错误 identity
+    （非法 token / 半套）一律 fail-closed。``product_key`` / ``revision_id``
+    只允许在 ``mark_applied`` 补记。NEEDS_REGENERATION / AI 运行中 / 终态
+    一律拒绝；重复 begin 拒绝。
     """
     if session.status is not IntakeSessionStatus.REVIEW:
         raise _invalid_state("apply requires a REVIEW session", reason="requires_review")
     proposal = _proposal_of(session)
     if proposal.errors:
         raise _invalid_state("proposal has unresolved errors", reason="proposal_has_errors")
-    return _rebuild(session, at=at, status=IntakeSessionStatus.APPLYING)
+    return _rebuild(
+        session,
+        at=at,
+        status=IntakeSessionStatus.APPLYING,
+        mutation_id=_clean_id(mutation_id, "mutation_id"),
+        apply_idempotency_key=_clean_id(idempotency_key, "idempotency_key"),
+    )
 
 
 def mark_applied(
@@ -1092,34 +1223,33 @@ def mark_applied(
     *,
     product_key: object,
     revision_id: object,
-    mutation_id: object,
     at: object = None,
 ) -> IntakeSession:
-    """Product Apply 成功后记录 APPLIED 终态（product_key / revision_id / mutation_id）。
+    """Product Apply 成功后记录 APPLIED 终态（product_key / revision_id）。
 
-    审计归一（plan §9.5「AI Run 留存」）：只保留最终 Apply 对应的那次 AI Run
-    的审计 —— 审计存在且为 SUCCESS 且 ``run_id == proposal.ai_run_id`` 才保留，
-    否则置 None（例如最后一次重新生成失败后仍 Apply 旧稿的场景）。
-    ``input_text`` 不在此处清除（由编排方在资料落盘后调用
-    ``clear_input_text``）。
+    **不得首次引入或替换 mutation_id**：mutation_id 与 idempotency_key 已在
+    ``begin_apply`` 固定并随 APPLYING 保存（本函数不接收 mutation_id，从 API
+    上杜绝改写）；重放编排以同一 identity 判幂等，错误 identity fail-closed。
+
+    审计（plan §9.5「AI Run 留存」+ Codex follow-up #2）：当前 Proposal 来源
+    SUCCESS 审计（``proposal_ai_run_audit``）始终保留 —— 即使最后一次重新生成
+    失败（FAILED 最近 run 审计）也不能覆盖它；``ai_run_audit`` 归一为同一来源
+    审计（只永久保留最终 Apply 对应审计）。``input_text`` 不在此处清除（由编排
+    方在资料落盘后调用 ``clear_input_text``）。
     """
     if session.status is not IntakeSessionStatus.APPLYING:
         raise _invalid_state("session must be APPLYING before recording apply results", reason="requires_applying")
     proposal = _proposal_of(session)
-    audit = session.ai_run_audit
-    kept_audit: AiRunAudit | None
-    if audit is not None and audit.status is AiRunAuditStatus.SUCCESS and audit.run_id == proposal.ai_run_id:
-        kept_audit = audit
-    else:
-        kept_audit = None
+    source_audit = session.proposal_ai_run_audit
+    if source_audit is None or source_audit.status is not AiRunAuditStatus.SUCCESS or source_audit.run_id != proposal.ai_run_id:
+        raise _invalid_state("applied requires the SUCCESS audit of the final applied ai run", reason="missing_source_audit")
     return _rebuild(
         session,
         at=at,
         status=IntakeSessionStatus.APPLIED,
         product_key=product_key,
         revision_id=revision_id,
-        mutation_id=mutation_id,
-        ai_run_audit=kept_audit,
+        ai_run_audit=source_audit,
     )
 
 
@@ -1197,6 +1327,8 @@ __all__ = [
     "edit_product_key_candidate",
     "edit_initial_hero_version_name",
     "edit_field",
+    "edit_variant_color",
+    "edit_variant_size",
     "create_style",
     "rename_style",
     "delete_style",

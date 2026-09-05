@@ -67,12 +67,23 @@ def field_obj(**kw: object) -> dict[str, object]:
     return out
 
 
+def dim_obj(*, code: str = "rojo", label_es: str = "Rojo", confidence: str = "high", manual: bool = False) -> dict[str, object]:
+    return {
+        "current": {"code": code, "label_es": label_es},
+        "original_ai_value": {"code": code, "label_es": label_es},
+        "confidence": confidence,
+        "evidence": [],
+        "warning_codes": [],
+        "manually_edited": manual,
+    }
+
+
 def variant_obj(**kw: object) -> dict[str, object]:
     out: dict[str, object] = {
         "variant_id": "va_1",
         "review_name": "Rojo / M",
-        "color_candidates": [{"code": "rojo", "label_es": "Rojo"}],
-        "size_candidates": [{"code": "m", "label_es": "M"}],
+        "color_dimension": dim_obj(),
+        "size_dimension": dim_obj(code="m", label_es="M"),
         "fields": [field_obj()],
         "hero_media_ids": ["m_0001"],
         "detail_media_ids": ["m_0002"],
@@ -114,7 +125,7 @@ def proposal_obj(**kw: object) -> dict[str, object]:
 def audit_obj(**kw: object) -> dict[str, object]:
     out: dict[str, object] = {
         "run_id": "run_1",
-        "profile_summary": '{"model":"m","profile_key":"intake_classify","provider_kind":"lm_studio"}',
+        "profile_summary": '{"base_url":"http://127.0.0.1:1234/v1","capabilities":["text","vision"],"model":"intake-model","profile_key":"intake_classify","prompt_version":"v1","provider_kind":"lm_studio","schema_version":"v1","task_type":"classify"}',
         "status": "success",
         "started_at": "2026-09-05T09:00:00+00:00",
         "finished_at": "2026-09-05T09:05:00+00:00",
@@ -144,6 +155,8 @@ def session_obj(**kw: object) -> dict[str, object]:
         "updated_at": "2026-09-05T09:30:00+00:00",
         "input_text": None,
         "ai_run_audit": None,
+        "apply_idempotency_key": None,
+        "proposal_ai_run_audit": audit_obj(),
         "proposal": proposal_obj(),
     }
     out.update(kw)
@@ -270,7 +283,9 @@ def test_rejects_unknown_fields_at_every_level() -> None:
     _assert_reason(canon(session_obj(proposal=proposal_obj(product_fields=[field_extra]))), "unknown_field")
     ev_extra = variant_obj(fields=[field_obj(evidence=[evidence_item(extra=1)])])
     _assert_reason(canon(session_obj(proposal=proposal_obj(styles=[style_obj(variants=[ev_extra])]))), "unknown_field")
-    cv_extra = variant_obj(color_candidates=[{"code": "rojo", "label_es": "Rojo", "extra": 1}])
+    dim_extra = dim_obj()
+    dim_extra["extra"] = 1
+    cv_extra = variant_obj(color_dimension=dim_extra)
     _assert_reason(canon(session_obj(proposal=proposal_obj(styles=[style_obj(variants=[cv_extra])]))), "unknown_field")
 
 
@@ -361,7 +376,7 @@ def test_deeply_nested_style_variant_field_survives() -> None:
             style_obj(
                 variants=[
                     variant_obj(variant_id="va_1"),
-                    variant_obj(variant_id="va_2", review_name="Azul / L", color_candidates=[{"code": "azul", "label_es": "Azul"}], fields=[field_obj(field_key="material", value_json=val_obj(code="algodon", label_es="Algodón"), original_ai_value_json=val_obj(code="algodon", label_es="Algodón"))], hero_media_ids=["m_9"], detail_media_ids=["m_8"]),
+                    variant_obj(variant_id="va_2", review_name="Azul / L", color_dimension=dim_obj(code="azul", label_es="Azul"), fields=[field_obj(field_key="material", value_json=val_obj(code="algodon", label_es="Algodón"), original_ai_value_json=val_obj(code="algodon", label_es="Algodón"))], hero_media_ids=["m_9"], detail_media_ids=["m_8"]),
                 ]
             )
         ]
@@ -374,7 +389,7 @@ def test_deeply_nested_style_variant_field_survives() -> None:
 
 
 def test_session_without_proposal_roundtrips() -> None:
-    payload = canon(session_obj(status="draft", version=0, proposal=None)).encode("utf-8")
+    payload = canon(session_obj(status="draft", version=0, proposal=None, proposal_ai_run_audit=None)).encode("utf-8")
     session = intake_codec.decode_session(payload)
     assert session.status is IntakeSessionStatus.DRAFT
     assert session.proposal is None
@@ -402,7 +417,7 @@ def test_input_text_and_ai_run_audit_roundtrip() -> None:
 def test_running_audit_roundtrip_in_ai_running_session() -> None:
     running_audit = {
         "run_id": "run_1",
-        "profile_summary": '{"model":"m","profile_key":"intake_classify","provider_kind":"lm_studio"}',
+        "profile_summary": '{"base_url":"http://127.0.0.1:1234/v1","capabilities":["text","vision"],"model":"intake-model","profile_key":"intake_classify","prompt_version":"v1","provider_kind":"lm_studio","schema_version":"v1","task_type":"classify"}',
         "status": "running",
         "started_at": "2026-09-05T09:00:00+00:00",
         "finished_at": None,
@@ -417,6 +432,7 @@ def test_running_audit_roundtrip_in_ai_running_session() -> None:
             ai_run_id="run_1",
             resume_status="draft",
             proposal=None,
+            proposal_ai_run_audit=None,
             ai_run_audit=running_audit,
         )
     ).encode("utf-8")
@@ -461,7 +477,7 @@ def test_audit_unknown_keys_and_unknown_status_rejected() -> None:
 def test_null_optional_fields_roundtrip() -> None:
     running_audit = {
         "run_id": "run_1",
-        "profile_summary": '{"model":"m","profile_key":"intake_classify","provider_kind":"lm_studio"}',
+        "profile_summary": '{"base_url":"http://127.0.0.1:1234/v1","capabilities":["text","vision"],"model":"intake-model","profile_key":"intake_classify","prompt_version":"v1","provider_kind":"lm_studio","schema_version":"v1","task_type":"classify"}',
         "status": "running",
         "started_at": "2026-09-05T09:00:00+00:00",
         "finished_at": None,
@@ -476,6 +492,7 @@ def test_null_optional_fields_roundtrip() -> None:
             status="ai_running",
             ai_run_id="run_1",
             resume_status="draft",
+            proposal_ai_run_audit=None,
             ai_run_audit=running_audit,
             version=1,
         )

@@ -24,6 +24,7 @@ from commerce_ops.application.contracts.errors import (
 )
 
 from commerce_ops.application.intake import (
+    AiRunAudit,
     AiRunAuditStatus,
     Confidence,
     ControlledValue,
@@ -35,6 +36,7 @@ from commerce_ops.application.intake import (
     IntakeSessionStatus,
     MediaRole,
     ProposalDraft,
+    ProposalDimension,
     ProposalField,
 )
 from commerce_ops.application.intake import review as review_mod
@@ -55,6 +57,7 @@ SUMMARY = canon(
         "profile_key": "intake_classify",
         "task_type": "classify",
         "provider_kind": "lm_studio",
+        "base_url": "http://127.0.0.1:1234/v1",
         "model": "intake-model",
         "prompt_version": "v1",
         "schema_version": "v1",
@@ -95,12 +98,20 @@ def pfield(*, field_key: str = "color", value: str | None = None, original: str 
     )
 
 
-def cvariant(*, variant_id: str = "va_1", review_name: str = "Rojo / M", color: str = "rojo", size: str = "m", hero: tuple[str, ...] = ("m_0001",), detail: tuple[str, ...] = ("m_0002",), fields: tuple[ProposalField, ...] = (pfield(),), candidates: bool = True) -> DraftVariant:
+def pdim(code: str, label: str) -> ProposalDimension:
+    return ProposalDimension(
+        current=ControlledValue(code=code, label_es=label),
+        original_ai_value=ControlledValue(code=code, label_es=label),
+        confidence=Confidence.HIGH,
+    )
+
+
+def cvariant(*, variant_id: str = "va_1", review_name: str = "Rojo / M", color: str | None = "rojo", size: str | None = "m", hero: tuple[str, ...] = ("m_0001",), detail: tuple[str, ...] = ("m_0002",), fields: tuple[ProposalField, ...] = (pfield(),)) -> DraftVariant:
     return DraftVariant(
         variant_id=variant_id,
         review_name=review_name,
-        color_candidates=(ControlledValue(code=color, label_es=color.capitalize()),) if candidates else (),
-        size_candidates=(ControlledValue(code=size, label_es=size.upper()),) if candidates else (),
+        color_dimension=pdim(color, color.capitalize()) if color is not None else None,
+        size_dimension=pdim(size, size.upper()) if size is not None else None,
         fields=fields,
         hero_media_ids=hero,
         detail_media_ids=detail,
@@ -143,11 +154,40 @@ def _default_proposal() -> ProposalDraft:
     return proposal()
 
 
+_AUDIT_START = datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC)
+_AUDIT_END = datetime(2026, 9, 5, 8, 1, 0, tzinfo=UTC)
+
+
+def _success_audit(run_id: str) -> AiRunAudit:
+    return AiRunAudit(
+        run_id=run_id,
+        profile_summary=SUMMARY,
+        status=AiRunAuditStatus.SUCCESS,
+        started_at=_AUDIT_START,
+        finished_at=_AUDIT_END,
+    )
+
+
 def session(*, proposal: ProposalDraft | None = None, status: object = None, version: int = 0, **kw: object) -> IntakeSession:
     resolved_status = IntakeSessionStatus.DRAFT if status is None else status
     effective_proposal = proposal
     if effective_proposal is None and resolved_status in (IntakeSessionStatus.REVIEW, IntakeSessionStatus.NEEDS_REGENERATION):
         effective_proposal = _default_proposal()
+    effective_kw = dict(kw)
+    proposal_audit = effective_kw.pop("proposal_ai_run_audit", None)
+    explicit_audit = effective_kw.pop("ai_run_audit", None)
+    is_applied = resolved_status is IntakeSessionStatus.APPLIED or resolved_status == "applied"
+    if effective_proposal is not None and proposal_audit is None:
+        proposal_audit = _success_audit(effective_proposal.ai_run_id)
+    if proposal_audit is not None:
+        effective_kw["proposal_ai_run_audit"] = proposal_audit
+    if explicit_audit is not None:
+        effective_kw["ai_run_audit"] = explicit_audit
+    elif is_applied and proposal_audit is not None:
+        effective_kw["ai_run_audit"] = proposal_audit
+    if is_applied:
+        effective_kw.setdefault("mutation_id", "mut_1")
+        effective_kw.setdefault("apply_idempotency_key", "ik_1")
     return IntakeSession(
         session_id="isn_1",
         created_by="user-42",
@@ -157,7 +197,7 @@ def session(*, proposal: ProposalDraft | None = None, status: object = None, ver
         proposal=effective_proposal,
         created_at=T0,
         updated_at=T0,
-        **kw,
+        **effective_kw,
     )
 
 
@@ -195,7 +235,7 @@ def test_start_ai_run_rejects_wrong_status() -> None:
     running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
     with pytest.raises(InvalidStateError):
         review_mod.start_ai_run(running, run_id="run_2", profile_summary=SUMMARY, at=T2)
-    applied = session(status=IntakeSessionStatus.APPLIED, version=1, proposal=proposal(), product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1")
+    applied = session(status=IntakeSessionStatus.APPLIED, version=1, proposal=proposal(), product_key="camiseta-roja", revision_id="rev_1", )
     with pytest.raises(InvalidStateError):
         review_mod.start_ai_run(applied, run_id="run_2", profile_summary=SUMMARY, at=T1)
     abandoned = session(status=IntakeSessionStatus.ABANDONED, version=1)
@@ -209,6 +249,7 @@ def test_ai_failure_from_draft_keeps_no_proposal_and_returns_to_draft() -> None:
     failed = review_mod.finish_ai_run_failed(running, run_id="run_1", at=T2)
     assert failed.status is IntakeSessionStatus.DRAFT
     assert failed.proposal is None
+    assert failed.proposal_ai_run_audit is None
     assert failed.ai_run_id is None
     assert failed.resume_status is None
 
@@ -506,13 +547,16 @@ def test_merge_variants_without_conflict() -> None:
     base = review_session(version=1)
     s = review_mod.create_variant(base, style_id="st_1", variant_id="va_2", review_name="Azul / S", at=T1)
     s = review_mod.assign_media(s, media_id="m_0003", variant_id="va_2", role=MediaRole.HERO, at=T1)
+    # 新建 variant 维度一致后才能合并（维度冲突不猜测）
+    s = review_mod.edit_variant_color(s, variant_id="va_2", current=ControlledValue(code="rojo", label_es="Rojo"), at=T1)
+    s = review_mod.edit_variant_size(s, variant_id="va_2", current=ControlledValue(code="m", label_es="M"), at=T1)
     merged = review_mod.merge_variants(s, target_variant_id="va_1", source_variant_id="va_2", at=T1)
     styles = merged.proposal.styles
     assert [v.variant_id for v in styles[0].variants] == ["va_1"]
     target = styles[0].variants[0]
     assert target.hero_media_ids == ("m_0001", "m_0003")
     assert "va_2" not in [v.variant_id for style in styles for v in style.variants]
-    # 无冲突字段合并（source 唯一字段被吸收）
+    # 无冲突字段合并（source 无字段）
     assert target.fields[0].manually_edited is False
 
 
@@ -566,9 +610,10 @@ def test_split_variant_moves_only_explicit_media() -> None:
     assert created.hero_media_ids == ("m_0001",)
     assert origin.detail_media_ids == ("m_0002",)
     assert created.detail_media_ids == ()
-    # 不复制隐含事实：无字段、无候选
+    # 不复制隐含事实：无字段、无维度
     assert created.fields == ()
-    assert created.color_candidates == ()
+    assert created.color_dimension is None
+    assert created.size_dimension is None
     # 未移动媒体仍绑定于原 variant
     assert "m_0002" in origin.detail_media_ids
 
@@ -608,8 +653,8 @@ def test_switch_product_type_clears_typed_content_and_keeps_generic() -> None:
     assert proposal.product_fields == ()
     assert proposal.styles[0].fields == ()
     assert proposal.styles[0].variants[0].fields == ()
-    assert proposal.styles[0].variants[0].color_candidates == ()
-    assert proposal.styles[0].variants[0].size_candidates == ()
+    assert proposal.styles[0].variants[0].color_dimension is None
+    assert proposal.styles[0].variants[0].size_dimension is None
     assert proposal.warnings == ()
     assert proposal.errors == ()
 
@@ -630,7 +675,7 @@ def test_apply_is_forbidden_after_type_switch() -> None:
     base = review_session(version=1)
     switched = review_mod.switch_product_type(base, product_type_key="pants", adapter_version="v2", at=T1)
     with pytest.raises(InvalidStateError):
-        review_mod.begin_apply(switched, at=T1)
+        review_mod.begin_apply(switched, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
 
 
 # ---------------------------------------------------------------------------
@@ -649,47 +694,47 @@ def test_refresh_validation_updates_stored_issues() -> None:
 
 def test_begin_apply_requires_review_and_no_errors() -> None:
     base = review_session(version=1)
-    applying = review_mod.begin_apply(base, at=T1)
+    applying = review_mod.begin_apply(base, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
     assert applying.status is IntakeSessionStatus.APPLYING
     assert applying.proposal is not None
     # 有错误时拒绝
     with_errors = review_mod.refresh_validation(base, errors=("missing_hero",), at=T1)
     with pytest.raises(InvalidStateError) as exc:
-        review_mod.begin_apply(with_errors, at=T1)
+        review_mod.begin_apply(with_errors, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
     assert exc.value.details["reason"] == "proposal_has_errors"
     # NEEDS_REGENERATION 不可 Apply
     switched = review_mod.switch_product_type(base, product_type_key="pants", adapter_version="v2", at=T1)
     with pytest.raises(InvalidStateError):
-        review_mod.begin_apply(switched, at=T1)
+        review_mod.begin_apply(switched, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
     # 重复 begin 拒绝
     with pytest.raises(InvalidStateError):
-        review_mod.begin_apply(applying, at=T1)
+        review_mod.begin_apply(applying, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
 
 
 def test_mark_applied_records_apply_ids() -> None:
     base = review_session(version=1)
-    applying = review_mod.begin_apply(base, at=T1)
-    applied = review_mod.mark_applied(applying, product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1", at=T2)
+    applying = review_mod.begin_apply(base, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
+    applied = review_mod.mark_applied(applying, product_key="camiseta-roja", revision_id="rev_1", at=T2)
     assert applied.status is IntakeSessionStatus.APPLIED
     assert applied.product_key == "camiseta-roja"
     assert applied.revision_id == "rev_1"
     assert applied.mutation_id == "mut_1"
     with pytest.raises(InvalidStateError):
-        review_mod.mark_applied(base, product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1", at=T2)
+        review_mod.mark_applied(base, product_key="camiseta-roja", revision_id="rev_1", at=T2)
 
 
 def test_apply_lifecycle_replay_via_cas_semantics() -> None:
     # 从 APPLYING 崩溃恢复：不能再次 begin_apply，只能 mark_applied
     base = review_session(version=3)
-    applying = review_mod.begin_apply(base, at=T1)
+    applying = review_mod.begin_apply(base, at=T1, mutation_id="mut_1", idempotency_key="ik_1")
     assert applying.version == 4
     # 模拟 save CAS：expected=3 成功
     assert applying.version == 4
     # 同一次 APPLYING 只能被补记一次终态
-    applied = review_mod.mark_applied(applying, product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1", at=T2)
+    applied = review_mod.mark_applied(applying, product_key="camiseta-roja", revision_id="rev_1", at=T2)
     assert applied.version == 5
     with pytest.raises(InvalidStateError):
-        review_mod.mark_applied(applied, product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1", at=T2)
+        review_mod.mark_applied(applied, product_key="camiseta-roja", revision_id="rev_1", at=T2)
 
 
 def test_edits_after_applied_or_abandoned_fail_closed() -> None:
@@ -699,8 +744,7 @@ def test_edits_after_applied_or_abandoned_fail_closed() -> None:
         proposal=proposal(),
         product_key="camiseta-roja",
         revision_id="rev_1",
-        mutation_id="mut_1",
-    )
+        )
     with pytest.raises(InvalidStateError):
         review_mod.edit_product_name(applied, name_es="Hack", at=T1)
     with pytest.raises(InvalidStateError):
@@ -837,6 +881,8 @@ def test_finish_success_records_success_audit_payload() -> None:
     assert audit.warnings == ("low_confidence_fields",)
     assert audit.raw_text == '{"ok": true}'
     assert done.proposal.ai_run_id == "run_1"
+    assert done.proposal_ai_run_audit is audit
+    assert done.proposal_ai_run_audit.status is AiRunAuditStatus.SUCCESS
 
 
 def test_finish_failed_records_failed_audit_payload() -> None:
@@ -861,6 +907,7 @@ def test_finish_failed_records_failed_audit_payload() -> None:
     assert audit.finished_at == T2
     assert failed.status is IntakeSessionStatus.DRAFT
     assert failed.proposal is None
+    assert failed.proposal_ai_run_audit is None
 
 
 def test_cancel_records_cancelled_audit() -> None:
@@ -877,27 +924,39 @@ def test_cancel_records_cancelled_audit() -> None:
 
 
 def test_audit_replacement_and_applied_keeps_only_final_run() -> None:
-    # 第一次 run 失败（DRAFT，无 proposal）→ FAILED 审计
+    # 首跑失败（DRAFT 无 Proposal）→ 无 Proposal 来源审计
     created = new_created()
     running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
     failed = review_mod.finish_ai_run_failed(running, run_id="run_1", errors=("e1",), at=T2)
     assert failed.ai_run_audit.status is AiRunAuditStatus.FAILED
-    # 再次启动 → 审计被新 RUNNING 审计替换（每 Session 至多一份）
+    assert failed.proposal_ai_run_audit is None
+    # 再启动会以新 RUNNING 审计替换最近 run 审计
     running2 = review_mod.start_ai_run(failed, run_id="run_2", profile_summary=SUMMARY, at=T2)
     assert running2.ai_run_audit.run_id == "run_2"
     assert running2.ai_run_audit.status is AiRunAuditStatus.RUNNING
-    # 第二次失败：保留 run_1 的 Proposal 稿，审计为 run_2 FAILED（与稿不同 run）
-    base = review_session(version=1)
-    r1 = review_mod.start_ai_run(base, run_id="run_1", profile_summary=SUMMARY, at=T1)
-    ok = review_mod.finish_ai_run_success(r1, run_id="run_1", proposal=proposal(ai_run_id="run_1"), at=T2)
-    r2 = review_mod.start_ai_run(ok, run_id="run_2", profile_summary=SUMMARY, at=T2)
-    failed2 = review_mod.finish_ai_run_failed(r2, run_id="run_2", errors=("e2",), at=T2)
-    applying = review_mod.begin_apply(failed2, at=T2)
+    assert running2.proposal_ai_run_audit is None
+    # 成功 run 会同时替换 Proposal 与 Proposal 来源审计
+    ok = review_mod.finish_ai_run_success(running2, run_id="run_2", proposal=proposal(ai_run_id="run_2"), at=T2)
+    assert ok.proposal_ai_run_audit is ok.ai_run_audit
+    assert ok.proposal_ai_run_audit.run_id == "run_2"
+    # 重新生成失败：最近 run 审计 FAILED(run_3)，但 Proposal 来源审计仍为 SUCCESS(run_2)
+    r3 = review_mod.start_ai_run(ok, run_id="run_3", profile_summary=SUMMARY, at=T2)
+    failed3 = review_mod.finish_ai_run_failed(r3, run_id="run_3", errors=("e3",), at=T2)
+    assert failed3.ai_run_audit.status is AiRunAuditStatus.FAILED
+    assert failed3.proposal_ai_run_audit.status is AiRunAuditStatus.SUCCESS
+    assert failed3.proposal_ai_run_audit.run_id == "run_2"
+    assert failed3.proposal.ai_run_id == "run_2"
+    # Apply 旧稿：APPLIED 强制保留该来源审计（不允许丢失/None）
+    applying = review_mod.begin_apply(failed3, mutation_id="mut_1", idempotency_key="ik_1", at=T2)
+    assert applying.mutation_id == "mut_1"
+    assert applying.apply_idempotency_key == "ik_1"
     applied = review_mod.mark_applied(
-        applying, product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1", at=T2
+        applying, product_key="camiseta-roja", revision_id="rev_1", at=T2
     )
-    # 最终 Apply 对应 run_1 的稿；审计（run_2 FAILED）不匹配 → 归一为 None
-    assert applied.ai_run_audit is None
+    assert applied.proposal_ai_run_audit.status is AiRunAuditStatus.SUCCESS
+    assert applied.proposal_ai_run_audit.run_id == "run_2"
+    assert applied.ai_run_audit is applied.proposal_ai_run_audit
+
 
 
 def test_applied_keeps_success_audit_of_final_run_and_input_text() -> None:
@@ -906,16 +965,20 @@ def test_applied_keeps_success_audit_of_final_run_and_input_text() -> None:
     ok = review_mod.finish_ai_run_success(
         running, run_id="run_1", proposal=proposal(ai_run_id="run_1"), raw_text="final raw", at=T2
     )
-    applying = review_mod.begin_apply(ok, at=T2)
+    applying = review_mod.begin_apply(ok, mutation_id="mut_1", idempotency_key="ik_1", at=T2)
     applied = review_mod.mark_applied(
-        applying, product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1", at=T2
+        applying, product_key="camiseta-roja", revision_id="rev_1", at=T2
     )
     audit = applied.ai_run_audit
     assert audit is not None
     assert audit.status is AiRunAuditStatus.SUCCESS
     assert audit.run_id == "run_1"
     assert audit.raw_text == "final raw"
+    assert applied.proposal_ai_run_audit is audit
+    assert applied.mutation_id == "mut_1"
+    assert applied.apply_idempotency_key == "ik_1"
     assert applied.input_text == "Texto final"
+
 
 
 def test_clear_input_text_requires_applied_and_clears() -> None:
@@ -925,9 +988,9 @@ def test_clear_input_text_requires_applied_and_clears() -> None:
     assert exc.value.details["reason"] == "requires_applied"
     running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
     ok = review_mod.finish_ai_run_success(running, run_id="run_1", proposal=proposal(ai_run_id="run_1"), at=T2)
-    applying = review_mod.begin_apply(ok, at=T2)
+    applying = review_mod.begin_apply(ok, at=T2, mutation_id="mut_1", idempotency_key="ik_1")
     applied = review_mod.mark_applied(
-        applying, product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1", at=T2
+        applying, product_key="camiseta-roja", revision_id="rev_1", at=T2
     )
     assert applied.input_text == "Texto"
     assert applied.ai_run_audit is not None
@@ -987,3 +1050,138 @@ def test_audit_finish_times_and_late_results_still_fail_closed() -> None:
     # 运行仍保持 AI_RUNNING 且审计仍 RUNNING（未产生半状态）
     assert running.status is IntakeSessionStatus.AI_RUNNING
     assert running.ai_run_audit.status is AiRunAuditStatus.RUNNING
+
+
+# ---------------------------------------------------------------------------
+# Codex 严格验收 follow-up 失败用例（#3 维度 / #1 Apply 身份 / #4 时间单调 / #6 split）
+# ---------------------------------------------------------------------------
+
+
+def test_edit_variant_color_dimension_keeps_ai_original() -> None:
+    base = review_session(version=1)
+    azul = ControlledValue(code="azul", label_es="Azul")
+    edited = review_mod.edit_variant_color(base, variant_id="va_1", current=azul, at=T1)
+    dim = edited.proposal.styles[0].variants[0].color_dimension
+    assert dim is not None
+    assert dim.current is azul
+    assert dim.original_ai_value.code == "rojo"
+    assert dim.manually_edited is True
+    # size 维不受影响
+    assert edited.proposal.styles[0].variants[0].size_dimension.current.code == "m"
+    # 设为不适用（current=None 但保留 AI 原值审计）
+    cleared = review_mod.edit_variant_color(edited, variant_id="va_1", current=None, at=T1)
+    cleared_dim = cleared.proposal.styles[0].variants[0].color_dimension
+    assert cleared_dim.current is None
+    assert cleared_dim.original_ai_value.code == "rojo"
+    assert cleared_dim.manually_edited is True
+    # None→None 无意义 → 拒绝
+    with pytest.raises(InvalidArgumentError) as exc:
+        review_mod.edit_variant_color(cleared, variant_id="va_1", current=None, at=T1)
+    assert exc.value.details["reason"] == "dimension_unchanged"
+
+
+def test_edit_variant_size_dimension() -> None:
+    base = review_session(version=1)
+    large = ControlledValue(code="l", label_es="L")
+    edited = review_mod.edit_variant_size(base, variant_id="va_1", current=large, at=T1)
+    dim = edited.proposal.styles[0].variants[0].size_dimension
+    assert dim.manually_edited is True
+    assert dim.current is large
+    assert dim.original_ai_value.code == "m"
+
+
+def test_edit_dimension_requires_existing_variant() -> None:
+    base = review_session(version=1)
+    red = ControlledValue(code="rojo", label_es="Rojo")
+    with pytest.raises(NotFoundError):
+        review_mod.edit_variant_color(base, variant_id="missing", current=red, at=T1)
+    with pytest.raises(InvalidArgumentError):
+        review_mod.edit_variant_color(base, variant_id="va_1", current="rojo", at=T1)
+
+
+def test_merge_dimension_conflict_fails_without_mutation() -> None:
+    target = cvariant()  # color=rojo size=m
+    source = cvariant(variant_id="va_2", review_name="Azul", color="azul")
+    base = review_session(proposal=proposal(styles=(cstyle(variants=(target, source)),)), version=1)
+    with pytest.raises(ConflictError) as exc:
+        review_mod.merge_variants(base, target_variant_id="va_1", source_variant_id="va_2", at=T1)
+    assert exc.value.details["reason"] == "merge_dimension_conflict"
+    assert exc.value.details["conflicts"] == ["color"]
+    # 无半状态
+    assert base.proposal is not None
+
+
+def test_merge_size_dimension_conflict_lists_size() -> None:
+    target = cvariant()
+    source = cvariant(variant_id="va_2", review_name="Azul", size="l")
+    base = review_session(proposal=proposal(styles=(cstyle(variants=(target, source)),)), version=1)
+    with pytest.raises(ConflictError) as exc:
+        review_mod.merge_variants(base, target_variant_id="va_1", source_variant_id="va_2", at=T1)
+    assert exc.value.details["reason"] == "merge_dimension_conflict"
+    assert "size" in exc.value.details["conflicts"]
+
+
+def test_merge_identical_dimensions_keep_target_and_merge_manual() -> None:
+    target_dim = ProposalDimension(
+        current=ControlledValue(code="rojo", label_es="Rojo"),
+        original_ai_value=ControlledValue(code="rojo", label_es="Rojo"),
+        confidence=Confidence.HIGH,
+        manually_edited=True,
+    )
+    source = cvariant(variant_id="va_2", review_name="Azul")
+    base = review_session(
+        proposal=proposal(styles=(cstyle(variants=(cvariant(), source)),)), version=1
+    )
+    # 把 target 替换成带 manual 维度 的 variant
+    target_variant = DraftVariant(
+        variant_id="va_1", review_name="Rojo / M",
+        color_dimension=target_dim,
+        size_dimension=ProposalDimension(
+            current=ControlledValue(code="m", label_es="M"),
+            original_ai_value=ControlledValue(code="m", label_es="M"),
+            confidence=Confidence.HIGH,
+        ),
+        fields=(pfield(),),
+        hero_media_ids=("m_0001",),
+        detail_media_ids=("m_0002",),
+    )
+    base2 = review_session(proposal=proposal(styles=(cstyle(variants=(target_variant, source)),)), version=1)
+    merged = review_mod.merge_variants(base2, target_variant_id="va_1", source_variant_id="va_2", at=T1)
+    merged_dim = merged.proposal.styles[0].variants[0].color_dimension
+    assert merged_dim.current.code == "rojo"
+    assert merged_dim.manually_edited is True
+    assert merged.proposal.styles[0].variants[0].size_dimension.current.code == "m"
+
+
+def test_split_variant_conflicts_with_any_existing_proposal_variant_id() -> None:
+    base = review_session(version=1)
+    s1 = review_mod.create_style(base, style_id="st_2", name_es="Otra", at=T1)
+    s2 = review_mod.create_variant(s1, style_id="st_2", variant_id="va_2", review_name="Azul", at=T1)
+    with pytest.raises(ConflictError) as exc:
+        review_mod.split_variant(
+            s2, variant_id="va_1", new_variant_id="va_2", new_review_name="x", at=T1
+        )
+    assert exc.value.details["reason"] == "duplicate_variant_id"
+    # 构造器兜底前显式拒绝：无半状态
+    assert s2.proposal is not None
+
+
+def test_operations_require_monotonic_time() -> None:
+    base = review_session(version=1)  # updated_at == T0
+    earlier = datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC)
+    with pytest.raises(InvalidArgumentError) as exc:
+        review_mod.edit_product_name(base, name_es="retro", at=earlier)
+    assert exc.value.details["reason"] == "time_not_monotonic"
+    # 相同时间允许（updated_at >= 单调）
+    same = review_mod.edit_product_name(base, name_es="same", at=T0)
+    assert same.updated_at == T0
+    assert same.version == 2
+
+
+def test_begin_apply_rejects_bad_identity_tokens() -> None:
+    base = review_session(version=1)
+    with pytest.raises(InvalidArgumentError) as exc:
+        review_mod.begin_apply(base, mutation_id="bad id", idempotency_key="ik_1", at=T1)
+    assert exc.value.details["reason"] == "invalid_token"
+    with pytest.raises(InvalidArgumentError):
+        review_mod.begin_apply(base, mutation_id="mut_1", idempotency_key="../bad", at=T1)

@@ -50,6 +50,7 @@ from .contracts import (
     DraftVariant,
     EvidenceItem,
     IntakeSession,
+    ProposalDimension,
     ProposalDraft,
     ProposalField,
 )
@@ -70,10 +71,12 @@ _SESSION_KEYS = frozenset(
         "product_key",
         "revision_id",
         "mutation_id",
+        "apply_idempotency_key",
         "created_at",
         "updated_at",
         "input_text",
         "ai_run_audit",
+        "proposal_ai_run_audit",
         "proposal",
     }
 )
@@ -110,11 +113,21 @@ _VARIANT_KEYS = frozenset(
     {
         "variant_id",
         "review_name",
-        "color_candidates",
-        "size_candidates",
+        "color_dimension",
+        "size_dimension",
         "fields",
         "hero_media_ids",
         "detail_media_ids",
+    }
+)
+_DIMENSION_KEYS = frozenset(
+    {
+        "current",
+        "original_ai_value",
+        "confidence",
+        "evidence",
+        "warning_codes",
+        "manually_edited",
     }
 )
 _FIELD_KEYS = frozenset(
@@ -225,6 +238,39 @@ def _controlled_from_raw(raw: Mapping[str, Any], where: str) -> ControlledValue:
     )
 
 
+def _controlled_or_null(value: object, where: str) -> ControlledValue | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        _fail(where, "invalid_type", f"{where} must be a controlled object or null")
+    return _controlled_from_raw(value, where)
+
+
+def _dimension_from_raw(raw: Mapping[str, Any], where: str) -> ProposalDimension:
+    obj = _expect_object(raw, _DIMENSION_KEYS, where)
+    evidence_raw = obj["evidence"]
+    if not isinstance(evidence_raw, list):
+        _fail(f"{where}.evidence", "invalid_type", "evidence must be a JSON array")
+    current_raw = obj["current"]
+    original_raw = obj["original_ai_value"]
+    return ProposalDimension(
+        current=_controlled_or_null(current_raw, f"{where}.current"),
+        original_ai_value=_controlled_or_null(original_raw, f"{where}.original_ai_value"),
+        confidence=obj["confidence"],
+        evidence=[_evidence_from_raw(item, f"{where}.evidence") for item in evidence_raw],
+        warning_codes=_expect_str_list(obj["warning_codes"], f"{where}.warning_codes"),
+        manually_edited=_expect_bool(obj["manually_edited"], f"{where}.manually_edited"),
+    )
+
+
+def _dimension_or_null(value: object, where: str) -> ProposalDimension | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        _fail(where, "invalid_type", f"{where} must be a dimension object or null")
+    return _dimension_from_raw(value, where)
+
+
 def _field_from_raw(raw: Mapping[str, Any], where: str) -> ProposalField:
     obj = _expect_object(raw, _FIELD_KEYS, where)
     evidence_raw = obj["evidence"]
@@ -252,15 +298,11 @@ def _fields_from_raw(value: object, where: str) -> tuple[ProposalField, ...]:
 
 def _variant_from_raw(raw: Mapping[str, Any], where: str) -> DraftVariant:
     obj = _expect_object(raw, _VARIANT_KEYS, where)
-    colors = obj["color_candidates"]
-    sizes = obj["size_candidates"]
-    if not isinstance(colors, list) or not isinstance(sizes, list):
-        _fail(f"{where}.color_candidates", "invalid_type", "candidates must be JSON arrays")
     return DraftVariant(
         variant_id=_expect_str(obj["variant_id"], f"{where}.variant_id"),
         review_name=_expect_str(obj["review_name"], f"{where}.review_name"),
-        color_candidates=tuple(_controlled_from_raw(item, f"{where}.color_candidates") for item in colors),
-        size_candidates=tuple(_controlled_from_raw(item, f"{where}.size_candidates") for item in sizes),
+        color_dimension=_dimension_or_null(obj["color_dimension"], f"{where}.color_dimension"),
+        size_dimension=_dimension_or_null(obj["size_dimension"], f"{where}.size_dimension"),
         fields=_fields_from_raw(obj["fields"], f"{where}.fields"),
         hero_media_ids=_expect_str_list(obj["hero_media_ids"], f"{where}.hero_media_ids"),
         detail_media_ids=_expect_str_list(obj["detail_media_ids"], f"{where}.detail_media_ids"),
@@ -336,6 +378,12 @@ def _session_from_raw(raw: Mapping[str, Any]) -> IntakeSession:
         audit = None
     else:
         audit = _audit_from_raw(audit_raw, "session.ai_run_audit")
+    proposal_audit_raw = obj["proposal_ai_run_audit"]
+    proposal_audit: AiRunAudit | None
+    if proposal_audit_raw is None:
+        proposal_audit = None
+    else:
+        proposal_audit = _audit_from_raw(proposal_audit_raw, "session.proposal_ai_run_audit")
     return IntakeSession(
         session_id=_expect_str(obj["session_id"], "session.session_id"),
         created_by=_expect_str(obj["created_by"], "session.created_by"),
@@ -347,10 +395,12 @@ def _session_from_raw(raw: Mapping[str, Any]) -> IntakeSession:
         ai_run_id=_expect_nullable_str(obj["ai_run_id"], "session.ai_run_id"),
         resume_status=_expect_nullable_str(obj["resume_status"], "session.resume_status"),
         ai_run_audit=audit,
+        proposal_ai_run_audit=proposal_audit,
         input_text=_expect_nullable_str(obj["input_text"], "session.input_text"),
         product_key=_expect_nullable_str(obj["product_key"], "session.product_key"),
         revision_id=_expect_nullable_str(obj["revision_id"], "session.revision_id"),
         mutation_id=_expect_nullable_str(obj["mutation_id"], "session.mutation_id"),
+        apply_idempotency_key=_expect_nullable_str(obj["apply_idempotency_key"], "session.apply_idempotency_key"),
         created_at=_iso_to_datetime(obj["created_at"], "session.created_at"),
         updated_at=_iso_to_datetime(obj["updated_at"], "session.updated_at"),
     )
@@ -408,12 +458,23 @@ def _field_doc(field: ProposalField) -> dict[str, Any]:
     }
 
 
+def _dimension_doc(dimension: ProposalDimension) -> dict[str, Any]:
+    return {
+        "current": None if dimension.current is None else _controlled_doc(dimension.current),
+        "original_ai_value": None if dimension.original_ai_value is None else _controlled_doc(dimension.original_ai_value),
+        "confidence": None if dimension.confidence is None else dimension.confidence.value,
+        "evidence": [_evidence_doc(item) for item in dimension.evidence],
+        "warning_codes": list(dimension.warning_codes),
+        "manually_edited": dimension.manually_edited,
+    }
+
+
 def _variant_doc(variant: DraftVariant) -> dict[str, Any]:
     return {
         "variant_id": variant.variant_id,
         "review_name": variant.review_name,
-        "color_candidates": [_controlled_doc(item) for item in variant.color_candidates],
-        "size_candidates": [_controlled_doc(item) for item in variant.size_candidates],
+        "color_dimension": None if variant.color_dimension is None else _dimension_doc(variant.color_dimension),
+        "size_dimension": None if variant.size_dimension is None else _dimension_doc(variant.size_dimension),
         "fields": [_field_doc(field) for field in variant.fields],
         "hero_media_ids": list(variant.hero_media_ids),
         "detail_media_ids": list(variant.detail_media_ids),
@@ -462,6 +523,9 @@ def _audit_doc(audit: AiRunAudit) -> dict[str, Any]:
 def _session_doc(session: IntakeSession) -> dict[str, Any]:
     proposal_doc: dict[str, Any] | None = None if session.proposal is None else _proposal_doc(session.proposal)
     audit_doc: dict[str, Any] | None = None if session.ai_run_audit is None else _audit_doc(session.ai_run_audit)
+    proposal_audit_doc: dict[str, Any] | None = (
+        None if session.proposal_ai_run_audit is None else _audit_doc(session.proposal_ai_run_audit)
+    )
     return {
         "doc_type": DOC_TYPE,
         "session_id": session.session_id,
@@ -475,10 +539,12 @@ def _session_doc(session: IntakeSession) -> dict[str, Any]:
         "product_key": session.product_key,
         "revision_id": session.revision_id,
         "mutation_id": session.mutation_id,
+        "apply_idempotency_key": session.apply_idempotency_key,
         "created_at": _time_iso(session.created_at),
         "updated_at": _time_iso(session.updated_at),
         "input_text": session.input_text,
         "ai_run_audit": audit_doc,
+        "proposal_ai_run_audit": proposal_audit_doc,
         "proposal": proposal_doc,
     }
 

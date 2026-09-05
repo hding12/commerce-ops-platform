@@ -299,42 +299,39 @@ def _clean_optional_long_text(value: object, *, field: str, max_length: int) -> 
 
 
 def _clean_issue_codes(value: object, *, field: str) -> tuple[str, ...]:
-    """审计 errors/warnings：非空、无控制字符、限长；保序并允许重复（保真 AiRunResult）。"""
+    """审计 errors/warnings：**稳定 machine code**（拒绝空格/自由文本），保序并允许重复。"""
     if value is None:
         return ()
     if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
         _fail(field, "invalid_type", f"{field} must be an iterable")
     result: list[str] = []
     for item in value:
-        if not isinstance(item, str):
-            _fail(field, "invalid_type", f"{field} must only contain strings")
-        cleaned = item.strip()
-        if not cleaned:
-            _fail(field, "empty", f"{field} must not contain empty codes")
-        if len(cleaned) > MAX_ISSUE_CODE:
-            _fail(field, "too_long", f"{field} code is too long")
-        if _has_forbidden_control(cleaned, allow_line_breaks=False):
-            _fail(field, "control_characters", f"{field} must not contain control characters")
-        result.append(cleaned)
+        result.append(_clean_machine(item, field=field))
     return tuple(result)
 
 
 def _validate_profile_summary_text(value: object, *, field: str) -> str:
-    """冻结 Profile 摘要：canonical JSON object 文本，键必须是 ``PROFILE_SUMMARY_KEYS``
-    白名单（拒绝 credential_ref / parameters / 任意未知与敏感键）；值只允许 str
-    或 ``capabilities`` 的 str 列表。通过后原样返回（含 canonical 逐字节等价）。"""
+    """冻结 Profile 摘要：canonical JSON object 文本，键必须**恰好等于**
+    ``PROFILE_SUMMARY_KEYS`` 白名单（拒绝空对象、缺键、多余/敏感键如
+    credential_ref / parameters）；``capabilities`` 为 str 列表、其余为 str。
+    通过后原样返回（含 canonical 逐字节等价）。"""
     if not isinstance(value, str):
         _fail(field, "invalid_type", f"{field} must be a string")
     parsed = _decode_strict_object(value, field=field, reject_float=True)
     if _canonical_dumps(parsed) != value:
         _fail(field, "non_canonical", f"{field} must be canonical JSON text")
+    keys = set(parsed.keys())
+    extra = keys - PROFILE_SUMMARY_KEYS
+    if extra:
+        _fail(
+            field,
+            "unknown_profile_key",
+            f"{field} must only carry frozen profile summary keys (no credentials or parameters)",
+        )
+    missing = PROFILE_SUMMARY_KEYS - keys
+    if missing:
+        _fail(field, "missing_profile_key", f"{field} must carry every frozen profile summary key")
     for key, item in parsed.items():
-        if key not in PROFILE_SUMMARY_KEYS:
-            _fail(
-                field,
-                "unknown_profile_key",
-                f"{field} must only carry frozen profile summary keys (no credentials or parameters)",
-            )
         if key == "capabilities":
             if not isinstance(item, list) or not all(isinstance(entry, str) for entry in item):
                 _fail(field, "invalid_type", f"{field}.capabilities must be a string array")
@@ -701,25 +698,99 @@ class ProposalField:
 
 
 # ---------------------------------------------------------------------------
+# ProposalDimension（唯一 color/size 选择；不可变）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class ProposalDimension:
+    """Variant 的单个 color/size 维度建议（不可变；构造即校验，Codex follow-up #3）。
+
+    每个维度只有**一个**当前选择：``current``（ControlledValue | None；None =
+    维度不适用）与 AI 原始建议 ``original_ai_value``（ControlledValue | None）
+    分开保存，可人工调整名称/值并标记 ``manually_edited``；未人工编辑时
+    ``current == original_ai_value``（含双双 None）的结构不变量在构造时强制。
+    ``confidence`` 可为 None（人工从无到有设置时无 AI 置信度）；有序
+    ``evidence`` 与有序唯一 ``warning_codes`` 沿用字段规则。
+    维度不存在时 DraftVariant 对应字段为 None（不适用）。
+    """
+
+    current: ControlledValue | None
+    original_ai_value: ControlledValue | None
+    confidence: Confidence | None
+    evidence: tuple[EvidenceItem, ...]
+    warning_codes: tuple[str, ...]
+    manually_edited: bool
+
+    def __init__(
+        self,
+        current: object = None,
+        original_ai_value: object = None,
+        confidence: object = None,
+        evidence: object = (),
+        warning_codes: object = (),
+        manually_edited: object = False,
+    ) -> None:
+        cleaned_current: ControlledValue | None = None
+        if current is not None:
+            if not isinstance(current, ControlledValue):
+                _fail("current", "invalid_type", "current must be a ControlledValue or None")
+            cleaned_current = current
+        cleaned_original: ControlledValue | None = None
+        if original_ai_value is not None:
+            if not isinstance(original_ai_value, ControlledValue):
+                _fail("original_ai_value", "invalid_type", "original_ai_value must be a ControlledValue or None")
+            cleaned_original = original_ai_value
+        cleaned_confidence: Confidence | None = None
+        if confidence is not None:
+            cleaned_confidence = _coerce_enum(Confidence, confidence, field="confidence")
+        if not isinstance(manually_edited, bool):
+            _fail("manually_edited", "invalid_type", "manually_edited must be a bool")
+        if not manually_edited and cleaned_current != cleaned_original:
+            _fail("manually_edited", "manually_edited_invariant", "unedited dimensions must equal the AI original suggestion")
+        cleaned_evidence = _iterable_of(evidence, EvidenceItem, field="evidence")
+        cleaned_warnings = _clean_unique_machine_tokens(warning_codes, field="warning_codes")
+        object.__setattr__(self, "current", cleaned_current)
+        object.__setattr__(self, "original_ai_value", cleaned_original)
+        object.__setattr__(self, "confidence", cleaned_confidence)
+        object.__setattr__(self, "evidence", cleaned_evidence)
+        object.__setattr__(self, "warning_codes", cleaned_warnings)
+        object.__setattr__(self, "manually_edited", manually_edited)
+
+    def __repr__(self) -> str:
+        return _redacted_repr(type(self).__name__)
+
+
+def _clean_optional_dimension(value: object, *, field: str) -> ProposalDimension | None:
+    """DraftVariant 维度字段：None 或 ProposalDimension 实例。"""
+    if value is None:
+        return None
+    if not isinstance(value, ProposalDimension):
+        _fail(field, "invalid_type", f"{field} must be a ProposalDimension or None")
+    return value
+
+
+# ---------------------------------------------------------------------------
 # Variant / Style DTO
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
 class DraftVariant:
-    """审核稿 Variant（不可变；§3.3）。
+    """审核稿 Variant（不可变；§3.3 + Codex follow-up #3）。
 
     临时 ``variant_id`` 只在 Intake Session 内稳定；正式 ID / key / SKU 由
-    Apply 编译阶段确定性生成。``color_candidates`` / ``size_candidates`` 为
-    AI 建议的受控候选（Product Type 切换时清除）。``hero_media_ids`` /
+    Apply 编译阶段确定性生成。``color_dimension`` / ``size_dimension`` 为**唯一**
+    color/size 维度建议（``ProposalDimension``；Product Type 切换时清空，
+    维度不适用时为 None），不再保留 0..N 无选择候选。``hero_media_ids`` /
     ``detail_media_ids`` 为有序媒体绑定：同角色内不重复；跨角色 / 跨
     Variant 允许复用同一媒体。
     """
 
     variant_id: str
     review_name: str
-    color_candidates: tuple[ControlledValue, ...]
-    size_candidates: tuple[ControlledValue, ...]
+    color_dimension: ProposalDimension | None
+    size_dimension: ProposalDimension | None
     fields: tuple[ProposalField, ...]
     hero_media_ids: tuple[str, ...]
     detail_media_ids: tuple[str, ...]
@@ -728,24 +799,22 @@ class DraftVariant:
         self,
         variant_id: object,
         review_name: object,
-        color_candidates: object = (),
-        size_candidates: object = (),
+        color_dimension: object = None,
+        size_dimension: object = None,
         fields: object = (),
         hero_media_ids: object = (),
         detail_media_ids: object = (),
     ) -> None:
-        cleaned_colors = _iterable_of(color_candidates, ControlledValue, field="color_candidates")
-        cleaned_sizes = _iterable_of(size_candidates, ControlledValue, field="size_candidates")
-        _ensure_unique_controlled_codes(cleaned_colors, field="color_candidates")
-        _ensure_unique_controlled_codes(cleaned_sizes, field="size_candidates")
+        cleaned_color = _clean_optional_dimension(color_dimension, field="color_dimension")
+        cleaned_size = _clean_optional_dimension(size_dimension, field="size_dimension")
         cleaned_fields = _iterable_of(fields, ProposalField, field="fields")
         _ensure_unique_field_keys(cleaned_fields, field="fields")
         cleaned_hero = _clean_media_ids(hero_media_ids, field="hero_media_ids")
         cleaned_detail = _clean_media_ids(detail_media_ids, field="detail_media_ids")
         object.__setattr__(self, "variant_id", _clean_opaque(variant_id, field="variant_id"))
         object.__setattr__(self, "review_name", _clean_text(review_name, field="review_name", max_length=MAX_REVIEW_NAME))
-        object.__setattr__(self, "color_candidates", cleaned_colors)
-        object.__setattr__(self, "size_candidates", cleaned_sizes)
+        object.__setattr__(self, "color_dimension", cleaned_color)
+        object.__setattr__(self, "size_dimension", cleaned_size)
         object.__setattr__(self, "fields", cleaned_fields)
         object.__setattr__(self, "hero_media_ids", cleaned_hero)
         object.__setattr__(self, "detail_media_ids", cleaned_detail)
@@ -917,14 +986,17 @@ class IntakeSession:
     自然语言，不进入正式 Revision）／运行中的 ``ai_run_id`` /
     ``resume_status``（AI_RUNNING 期间记录回到的状态）／可选
     ``ai_run_audit``（当前/最近一次 AI Run 的最小审计，见 ``AiRunAudit``）／
-    Apply 成功后的 ``product_key`` / ``revision_id`` / ``mutation_id`` /
-    创建与更新时间。
+    可选 ``proposal_ai_run_audit``（当前 Proposal 来源 SUCCESS 审计，随
+    Proposal 一起整体替换，失败/取消不覆盖）／Apply 恢复身份
+    ``mutation_id`` + ``apply_idempotency_key``（begin_apply 时成对固定，
+    仅 APPLYING/APPLIED 允许；get_by_mutation_id 在 APPLYING 即可命中）／
+    Apply 成功后的 ``product_key`` / ``revision_id`` / 创建与更新时间。
 
     ``input_text`` 与审计 ``raw_text`` 是**内部临时值**：不进入正式 Revision、
     公开错误或普通日志；本对象不提供 ``to_public``，``repr`` 只输出
     ``IntakeSession(<redacted>)``。APPLIED 后可经 review ``clear_input_text``
-    清空 input_text；APPLIED 时只保留最终 Apply 对应 AI Run 的审计（见
-    review ``mark_applied``）。
+    清空 input_text；APPLIED 时只保留最终 Apply 对应 AI Run 的来源审计（见
+    review ``mark_applied``）。时间单调：``updated_at >= created_at``。
 
     状态机不变量（构造即强制，非法组合 fail-closed）：
 
@@ -933,11 +1005,17 @@ class IntakeSession:
       resume_status ∈ {DRAFT, REVIEW, NEEDS_REGENERATION}；proposal 是否为
       None 与 resume_status == DRAFT 严格一致；并且存在 RUNNING 审计且
       audit.run_id == ai_run_id；
-    - REVIEW / NEEDS_REGENERATION / APPLYING / APPLIED ⇒ proposal 存在；
+    - REVIEW / NEEDS_REGENERATION / APPLYING / APPLIED ⇒ proposal 存在，
+      且 proposal 必须携带与其 ai_run_id 匹配的 SUCCESS ``proposal_ai_run_audit``
+      （proposal None ⇔ proposal_ai_run_audit None）；
     - 非 AI_RUNNING ⇒ ai_run_id / resume_status 为 None，且 ai_run_audit 若
-      存在必须为终态（非 running）；
-    - 仅 APPLIED 允许且要求 product_key / revision_id / mutation_id 全部存在；
-      APPLIED 时审计若存在必须为 SUCCESS 且 run_id == proposal.ai_run_id。
+      存在必须为终态（非 running）；RUNNING 审计只允许在 AI_RUNNING；
+    - mutation_id 与 apply_idempotency_key 成对出现（不允许半套），只允许
+      APPLYING / APPLIED；APPLYING 时 product_key/revision_id 必须为 None；
+    - APPLIED 允许且要求 product_key / revision_id / mutation_id /
+      apply_idempotency_key 全部存在；``ai_run_audit`` 必须等于
+      ``proposal_ai_run_audit``（只永久保留最终 Apply 对应审计，不允许 None）；
+    - ``updated_at >= created_at``（单调）。
 
     所有变更（review.py）都返回 ``version+1`` 的新对象，永不原地修改。
     """
@@ -952,10 +1030,12 @@ class IntakeSession:
     ai_run_id: str | None
     resume_status: IntakeSessionStatus | None
     ai_run_audit: AiRunAudit | None
+    proposal_ai_run_audit: AiRunAudit | None
     input_text: str | None
     product_key: str | None
     revision_id: str | None
     mutation_id: str | None
+    apply_idempotency_key: str | None
     created_at: datetime
     updated_at: datetime
 
@@ -972,10 +1052,12 @@ class IntakeSession:
         ai_run_id: object = None,
         resume_status: object = None,
         ai_run_audit: object = None,
+        proposal_ai_run_audit: object = None,
         input_text: object = None,
         product_key: object = None,
         revision_id: object = None,
         mutation_id: object = None,
+        apply_idempotency_key: object = None,
         created_at: object = None,
         updated_at: object = None,
     ) -> None:
@@ -1003,6 +1085,12 @@ class IntakeSession:
         cleaned_product_key = None if product_key is None else _clean_kebab(product_key, field="product_key")
         cleaned_revision_id = None if revision_id is None else _clean_opaque(revision_id, field="revision_id")
         cleaned_mutation_id = None if mutation_id is None else _clean_opaque(mutation_id, field="mutation_id")
+        cleaned_apply_idem = None if apply_idempotency_key is None else _clean_opaque(apply_idempotency_key, field="apply_idempotency_key")
+        cleaned_proposal_audit: AiRunAudit | None = None
+        if proposal_ai_run_audit is not None:
+            if not isinstance(proposal_ai_run_audit, AiRunAudit):
+                _fail("proposal_ai_run_audit", "invalid_type", "proposal_ai_run_audit must be an AiRunAudit")
+            cleaned_proposal_audit = proposal_ai_run_audit
 
         self._validate_status_invariants(
             cleaned_status,
@@ -1010,13 +1098,17 @@ class IntakeSession:
             cleaned_run,
             cleaned_resume,
             cleaned_audit,
+            cleaned_proposal_audit,
             cleaned_product_key,
             cleaned_revision_id,
             cleaned_mutation_id,
+            cleaned_apply_idem,
         )
 
         normalized_created = _normalize_time(created_at, field="created_at")
         normalized_updated = _normalize_time(updated_at if updated_at is not None else normalized_created, field="updated_at")
+        if normalized_updated < normalized_created:
+            _fail("updated_at", "invalid_time", "updated_at must not be before created_at")
 
         object.__setattr__(self, "session_id", _clean_opaque(session_id, field="session_id", max_length=MAX_SESSION_ID))
         object.__setattr__(self, "created_by", _clean_identity(created_by, field="created_by"))
@@ -1028,10 +1120,12 @@ class IntakeSession:
         object.__setattr__(self, "ai_run_id", cleaned_run)
         object.__setattr__(self, "resume_status", cleaned_resume)
         object.__setattr__(self, "ai_run_audit", cleaned_audit)
+        object.__setattr__(self, "proposal_ai_run_audit", cleaned_proposal_audit)
         object.__setattr__(self, "input_text", cleaned_input_text)
         object.__setattr__(self, "product_key", cleaned_product_key)
         object.__setattr__(self, "revision_id", cleaned_revision_id)
         object.__setattr__(self, "mutation_id", cleaned_mutation_id)
+        object.__setattr__(self, "apply_idempotency_key", cleaned_apply_idem)
         object.__setattr__(self, "created_at", normalized_created)
         object.__setattr__(self, "updated_at", normalized_updated)
 
@@ -1042,10 +1136,32 @@ class IntakeSession:
         ai_run_id: str | None,
         resume_status: IntakeSessionStatus | None,
         ai_run_audit: "AiRunAudit | None",
+        proposal_ai_run_audit: "AiRunAudit | None",
         product_key: str | None,
         revision_id: str | None,
         mutation_id: str | None,
+        apply_idempotency_key: str | None,
     ) -> None:
+        identity_partial = (mutation_id is None) != (apply_idempotency_key is None)
+        if identity_partial:
+            _fail("status", "invalid_status_invariants", "mutation_id and apply_idempotency_key must be provided together")
+        has_identity = mutation_id is not None
+        if has_identity and status not in (
+            IntakeSessionStatus.APPLYING,
+            IntakeSessionStatus.APPLIED,
+        ):
+            _fail("status", "invalid_status_invariants", "apply identity is only allowed while applying or applied")
+        if proposal is None:
+            if proposal_ai_run_audit is not None:
+                _fail("status", "invalid_status_invariants", "proposal audit requires a proposal")
+        else:
+            pa = proposal_ai_run_audit
+            if pa is None or pa.status is not AiRunAuditStatus.SUCCESS or pa.run_id != proposal.ai_run_id:
+                _fail(
+                    "status",
+                    "invalid_status_invariants",
+                    "the proposal must carry the matching SUCCESS audit of its source ai run",
+                )
         if status is IntakeSessionStatus.DRAFT:
             if proposal is not None:
                 _fail("proposal", "proposal_not_allowed_in_draft", "a draft session must not carry a proposal")
@@ -1067,19 +1183,25 @@ class IntakeSession:
             _fail("status", "invalid_status_invariants", "ai_run fields are only allowed while ai_running")
         if ai_run_audit is not None and status is not IntakeSessionStatus.AI_RUNNING and ai_run_audit.status is AiRunAuditStatus.RUNNING:
             _fail("status", "invalid_status_invariants", "a running audit is only allowed while ai_running")
+        if status is IntakeSessionStatus.APPLYING:
+            if not has_identity:
+                _fail("status", "invalid_status_invariants", "applying requires mutation_id and apply_idempotency_key")
+            if product_key is not None or revision_id is not None:
+                _fail("status", "invalid_status_invariants", "apply result ids are only recorded when applied")
         if status is IntakeSessionStatus.APPLIED:
-            if product_key is None or revision_id is None or mutation_id is None:
-                _fail("status", "invalid_status_invariants", "applied requires product_key, revision_id and mutation_id")
-            if ai_run_audit is not None and (
-                ai_run_audit.status is not AiRunAuditStatus.SUCCESS or ai_run_audit.run_id != proposal.ai_run_id  # type: ignore[union-attr]
-            ):
+            if not has_identity:
+                _fail("status", "invalid_status_invariants", "applied requires mutation_id and apply_idempotency_key")
+            if product_key is None or revision_id is None:
+                _fail("status", "invalid_status_invariants", "applied requires product_key and revision_id")
+            pa = proposal_ai_run_audit
+            if pa is None or ai_run_audit is None or ai_run_audit != pa:
                 _fail(
                     "status",
                     "invalid_status_invariants",
-                    "applied may only keep the audit of the final applied ai run",
+                    "applied must keep only the SUCCESS audit of the final applied ai run",
                 )
-        elif product_key is not None or revision_id is not None or mutation_id is not None:
-            _fail("status", "invalid_status_invariants", "apply result ids are only allowed when applied")
+        elif product_key is not None or revision_id is not None:
+            _fail("status", "invalid_status_invariants", "apply result ids are only recorded when applied")
 
     def __repr__(self) -> str:
         return _redacted_repr(type(self).__name__)
@@ -1105,6 +1227,8 @@ class IntakeSessionRepository(Protocol):
       一次状态变更）；否则 ``ConflictError``。成功后存储版本精确 +1（==
       session.version）。不支持一次 save 携带多次未持久化变更。
     - ``get`` / ``get_by_mutation_id``：不存在返回 None。
+      ``get_by_mutation_id`` 在 begin_apply（APPLYING，mutation_id 已保存）即可
+      命中，供同幂等重放检查；相同 identity 才允许重放，错误 identity fail-closed。
     """
 
     def create(self, session: IntakeSession) -> None:
@@ -1134,6 +1258,7 @@ __all__ = [
     "EvidenceItem",
     "ControlledValue",
     "ProposalField",
+    "ProposalDimension",
     "DraftVariant",
     "DraftStyle",
     "ProposalDraft",
