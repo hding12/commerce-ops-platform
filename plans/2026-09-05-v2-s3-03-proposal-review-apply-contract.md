@@ -29,10 +29,12 @@ S3-03 不实现 Web 页面、HTTP 路由、Worker 调度或 Stage 4 媒体编辑
 
 Session 必须保存：`session_id`、`created_by`、`status`、乐观并发 `version`、
 临时 `input_text`、`input_manifest_json`、可选当前 Proposal、可选
-`source_revision_id`、当前临时 AI Run 审计、Apply 成功后的
-`product_key/revision_id/mutation_id`、创建和更新时间。当前 AI Run 审计至少保留
-run ID、冻结 Profile 摘要、终态、起止时间、错误/警告和模型原始文本；不得保存
-credential 或 secret。原始图片 bytes 不进入 SQLite，manifest 只允许隔离区相对路径。
+`source_revision_id`、当前或最近一次 AI Run 审计，以及与当前 Proposal 对应的成功
+AI Run 来源审计。`begin_apply` 进入 `APPLYING` 时必须同时冻结
+`mutation_id/apply_idempotency_key`；`product_key/revision_id` 只在成功后记录。AI Run
+审计至少保留 run ID、冻结 Profile 摘要、终态、起止时间、错误/警告和模型原始文本；
+不得保存 credential 或 secret。失败或取消的后续 Run 可以成为最近一次审计，但不得
+覆盖当前 Proposal 的成功来源审计。原始图片 bytes 不进入 SQLite，manifest 只允许隔离区相对路径。
 `input_text` 和模型原始文本不进入正式 Revision、公开错误或普通日志。
 
 状态变更只返回新的不可变对象。非法状态、错误版本、迟到 AI 结果、APPLIED 后编辑
@@ -73,8 +75,9 @@ owner。所有序列保持用户审核顺序，codec roundtrip 不得重排 Styl
 - `ai_run_id`、`product_type_key`、`adapter_version`、`product_key_candidate`、
   `name_es`、`initial_hero_version_name`（默认建议“首版主图”）、Product 字段。
 - 至少一个 `DraftStyle`；Style 有临时 ID、可编辑西语名称、字段和有序 Variant。
-- 每个 `DraftVariant` 有临时 ID、可编辑审核名称、color/size 候选、字段、有序主图和
-  详情图媒体 ID。
+- 每个 `DraftVariant` 有临时 ID、可编辑审核名称、至多一个 color 当前选择、至多一个
+  size 当前选择、字段、有序主图和详情图媒体 ID。每个维度分别保存 AI 原始建议、当前
+  值、置信度、依据、警告与人工编辑标记；不保留没有选中值的多候选集合。
 - 有序未采用媒体 ID、Proposal 级 Warning/Error、生成时间。
 
 临时 ID 只在 Intake Session 内稳定，不是正式 `product_id/style_id/variant_id`。
@@ -99,7 +102,7 @@ S3-03A 必须提供不可变编辑操作：
 
 - 保留 `name_es`、`product_key_candidate`、初始主图版本名、Style/Variant 审核名称、
   媒体绑定、未采用媒体和原始输入 manifest。
-- 清除 Product/Style/Variant 的类型字段、Variant color/size 候选、旧校验结果。
+- 清除 Product/Style/Variant 的类型字段、Variant color/size 选择、旧校验结果。
 - 写入调用方明确给出的新 `product_type_key/adapter_version`，状态进入
   `NEEDS_REGENERATION`；禁止 Apply，且不得把旧字段静默映射到新类型。
 

@@ -7,9 +7,9 @@
 ## 1. 全局摘要
 
 - Stage Gate 能力进度：`36%`。Stage 0、Stage 1、Stage 2 已完整通过阶段 Barrier。
-- 子项进度：`19/39`。
-- 当前阶段：Stage 3 商品入库与远端 AI，`0/4`。
-- 当前执行波次：Stage 2 已完成 Product/Style/Variant/Product Type、SKU Registry、Revision Adapter、非破坏迁移编排与 dry-run CLI；下一步细化并启动 S3-01 `product-ingest` 包装化和 S3-02 AI Provider/Profile。
+- 子项进度：`21/39`。
+- 当前阶段：Stage 3 商品入库与远端 AI，`2/4`；S3-03 正在实施。
+- 当前执行波次：S3-01 product-ingest 包装化、S3-02 AI Provider/Profile 已完成；S3-03A 已冻结 Intake Session/Proposal 合同、canonical codec 与审核编辑状态机。恢复后推进 S3-03B/C，再完成 S3-03D 集成门禁。
 - 并发策略：上限 6 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
@@ -19,7 +19,7 @@
 | 0 | Git 与安全基线 | 3 | 3 | 已通过 Barrier | 无 |
 | 1 | 统一平台内核 | 12 | 12 | 已通过 Barrier | 无 |
 | 2 | 商品模型与迁移器 | 4 | 4 | 已通过 Barrier | 无 |
-| 3 | 商品入库与 AI | 4 | 0 | 未开始 | 细化 S3-01、S3-02 合同与互斥写集 |
+| 3 | 商品入库与 AI | 4 | 2 | 进行中 | S3-03A 已完成；下一步 S3-03B/C，随后 S3-03D |
 | 4 | 图片管理 | 3 | 0 | 未开始 | S4-01，等待 Stage 3 Barrier |
 | 5 | 库存与成本 | 3 | 0 | 未开始 | S5-01，等待 Stage 4 Barrier |
 | 6 | 渠道运营 | 5 | 0 | 未开始 | S6-01，等待 Stage 5 Barrier |
@@ -55,7 +55,16 @@ Stage 0 和 Stage 1 的子项数量已经冻结。Stage 2 至 Stage 7 的数量�
 
 Stage 2 Barrier：commerce-ops `2230 passed`；product-core app `236 passed`；product-core tool `1386 passed, 1 skipped`；安全测试 `49 passed`；compileall 通过；全仓边界扫描 `1106` 个文件、`0` 条违规。
 
-## 5. 更新规则
+## 5. Stage 3 明细
+
+| 子项 | 内容 | 状态 | 验收证据 |
+| --- | --- | --- | --- |
+| S3-01 | product-ingest 包装化与确定性 Intake | 已完成 | 已合入 `main`；上传门禁、路径/类型/几何校验、隔离区与 canonical manifest 已通过定向和主线回归 |
+| S3-02 | AI Provider/Profile 与安全调用边界 | 已完成 | 已合入 `main`；LM Studio/OpenAI-compatible、Profile、Schema、敏感边界与无自动重试策略已通过定向和主线回归 |
+| S3-03 | Proposal/Review/Apply | 进行中 | S3-03A 纯 Application 合同、canonical codec 与审核编辑状态机已通过严格验收；S3-03B/C/D 待完成 |
+| S3-04 | Web/API 商品入库 | 未开始 | 等待 S3-03 Barrier |
+
+## 6. 更新规则
 
 1. 启动 Session 只更新“当前执行波次”，不增加完成数。
 2. 代理输出后先检查 allowlist、补丁、测试、敏感边界和不变量，再决定是否合入。

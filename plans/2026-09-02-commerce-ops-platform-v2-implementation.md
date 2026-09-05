@@ -440,4 +440,4 @@ Stage 7 Barrier 即 V2 最终验收：任何一项不通过，不执行 `enable-
 
 ## 12. 立即下一步
 
-Stage 0、Stage 1 与 Stage 2 已通过 Codex 严格验收，累计能力进度为 36%。Stage 2 已完成 Product/Style/Variant/Product Type、SKU Registry、Revision Adapter、非破坏迁移 Apply 编排与最小 dry-run CLI，并通过 commerce-ops/product-core 全量回归、安全扫描和源漂移 fail-closed 验证。下一步进入 Stage 3，先细化 S3-01 product-ingest 包装化与 S3-02 AI Provider/Profile 的接口、依赖和互斥写集；不得越过 Proposal/Review/Apply 边界直接让 AI 修改正式商品、成本、价格、库存或发布决定。
+Stage 0、Stage 1 与 Stage 2 已通过 Codex 严格验收，累计能力进度为 36%。Stage 3 已完成 S3-01 product-ingest 包装化、S3-02 AI Provider/Profile，以及 S3-03A Intake Session/Proposal 纯 Application 合同、canonical codec 与审核编辑状态机；S3-03 整体仍在实施中。恢复实施后先并行推进 S3-03B SQLite 临时态仓储与 S3-03C Proposal 确定性编译，再串行完成 S3-03D 组合服务和集成门禁；不得越过 Proposal/Review/Apply 边界直接让 AI 修改正式商品、成本、价格、库存或发布决定。
