@@ -6,18 +6,18 @@ canonical manifest。本模块不遍历用户目录、不读取目录文本、�
 shell/CLI/LLM、不访问正式数据根。
 
 批次限制语义：
-- max_files：输入条数上限（超出条目的输入被拒，码 LIMIT_FILE_COUNT）。
-- max_file_bytes：单文件 content bytes 上限（码 LIMIT_FILE_BYTES）。
-- max_total_bytes：实际*新增落盘*的原始内容 bytes 总上限，按输入顺序累计；
-  完全重复项不占额度；在落盘决策点评估（码 LIMIT_TOTAL_BYTES）。
+- max_files / max_total_bytes 是**整批上传门禁**：任一超限即整批拒绝，不写任何
+  媒体/manifest，返回稳定、可解释的批次结果；max_total_bytes 统计所有提交
+  content bytes（含重复与无效文件），不可由重复/无效/落盘失败绕过。
+- max_file_bytes 是单文件逐项门禁：超限文件被拒，其余合格文件可继续入库。
 """
 from __future__ import annotations
 
 import hashlib
 import os
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from product_ingest.contracts import (
     ALLOWED_EXTENSIONS,
@@ -67,7 +67,10 @@ def validate_client_path(relative_path: str) -> ProblemCode | None:
     """客户端相对路径门禁；通过返回 None，否则返回稳定问题码。
 
     拒绝：空串、NUL、反斜杠、绝对/盘符路径、空段、`.`、`..` 段。
+    非 str 输入以稳定 TypeError 拒绝（fail-closed）。
     """
+    if not isinstance(relative_path, str):
+        raise TypeError("relative_path must be a str")
     if relative_path == "":
         return ProblemCode.PATH_EMPTY
     if "\x00" in relative_path:
@@ -105,6 +108,15 @@ def validate_staging_root(root: Path) -> None:
         raise
     except OSError as exc:  # pragma: no cover - 防御性
         raise InvalidStagingRootError(error) from exc
+
+
+def _require_uploads_sequence(uploads: object) -> None:
+    """process() 入口门禁：uploads 必须是 UploadItem 序列（稳定 TypeError）。"""
+    if isinstance(uploads, (str, bytes, bytearray)) or not isinstance(uploads, Sequence):
+        raise TypeError("uploads must be a sequence of UploadItem")
+    for item in uploads:
+        if not isinstance(item, UploadItem):
+            raise TypeError("every uploads item must be an UploadItem")
 
 
 def _check_segment(segment: str) -> None:
@@ -265,7 +277,33 @@ class IntakeService:
         uploads: Sequence[UploadItem],
         staging_root: Path,
     ) -> BatchResult:
+        # 入口 fail-closed 类型门禁（稳定 TypeError，不泄露原生异常）
+        _require_uploads_sequence(uploads)
+        if not isinstance(staging_root, (str, os.PathLike)):
+            raise TypeError("staging_root must be a path (str or os.PathLike)")
         validate_staging_root(staging_root)
+
+        # 整批上传门禁：文件数 / 总 bytes（统计所有提交 bytes，含重复与无效文件）
+        total_bytes = sum(len(item.content) for item in uploads)
+        batch_code: ProblemCode | None = None
+        if len(uploads) > self.limits.max_files:
+            batch_code = ProblemCode.LIMIT_FILE_COUNT
+        elif total_bytes > self.limits.max_total_bytes:
+            batch_code = ProblemCode.LIMIT_TOTAL_BYTES
+        if batch_code is not None:
+            # 任一超限：整批拒绝，不写任何媒体/manifest，返回稳定可解释结果
+            results = tuple(
+                _rejected(index, item.relative_path, batch_code)
+                for index, item in enumerate(uploads)
+            )
+            manifest_bytes = ManifestDocument().to_json_bytes()
+            return BatchResult(
+                results=results,
+                exact_duplicates=(),
+                near_duplicates=(),
+                controlled_media=(),
+                manifest=manifest_bytes,
+            )
 
         results: list[FileResult] = []
         kept: list[_KeptRecord] = []
@@ -273,10 +311,9 @@ class IntakeService:
         seen_paths: set[str] = set()
         duplicate_paths_by_kept: dict[str, list[str]] = {}
         near_duplicates: list[NearDuplicateWarning] = []
-        staged_bytes = 0
 
         for index, item in enumerate(uploads):
-            staged_bytes = self._process_item(
+            self._process_item(
                 index=index,
                 item=item,
                 staging_root=staging_root,
@@ -286,7 +323,6 @@ class IntakeService:
                 seen_paths=seen_paths,
                 duplicate_paths_by_kept=duplicate_paths_by_kept,
                 near_duplicates=near_duplicates,
-                staged_bytes=staged_bytes,
             )
 
         exact_duplicates = tuple(
@@ -342,30 +378,26 @@ class IntakeService:
         seen_paths: set[str],
         duplicate_paths_by_kept: dict[str, list[str]],
         near_duplicates: list[NearDuplicateWarning],
-        staged_bytes: int,
-    ) -> int:
-        """处理单个输入，返回已落盘原始内容 bytes 累计（可能不变）。"""
+    ) -> None:
+        """处理单个输入（整批文件数/总大小门禁已在 process() 通过后逐项处理）。"""
         path = item.relative_path
 
         code = validate_client_path(path)
         if code is not None:
             results.append(_rejected(index, path, code))
-            return staged_bytes
-        if index >= self.limits.max_files:
-            results.append(_rejected(index, path, ProblemCode.LIMIT_FILE_COUNT))
-            return staged_bytes
+            return
         if path in seen_paths:
             results.append(_rejected(index, path, ProblemCode.PATH_DUPLICATE))
-            return staged_bytes
+            return
         seen_paths.add(path)
 
         content = item.content
         if len(content) == 0:
             results.append(_rejected(index, path, ProblemCode.TYPE_EMPTY))
-            return staged_bytes
+            return
         if len(content) > self.limits.max_file_bytes:
             results.append(_rejected(index, path, ProblemCode.LIMIT_FILE_BYTES))
-            return staged_bytes
+            return
 
         # 类型门禁：扩展名 → 声明 MIME 一致性（解码前，廉价且 fail-closed）
         ext = Path(path).suffix.lower()
@@ -373,34 +405,34 @@ class IntakeService:
             results.append(
                 _rejected(index, path, ProblemCode.TYPE_EXTENSION_UNSUPPORTED)
             )
-            return staged_bytes
+            return
         declared = item.declared_mime.strip().lower()
         if declared not in ALLOWED_MIMES or EXTENSION_TO_MIME[ext] != declared:
             results.append(
                 _rejected(index, path, ProblemCode.TYPE_MIME_EXTENSION_MISMATCH)
             )
-            return staged_bytes
+            return
 
         # 解码 + 检测格式一致性
         try:
             decoded = decode_image(content)
         except MediaProcessingError as exc:
             results.append(_rejected(index, path, exc.code))
-            return staged_bytes
+            return
         if FORMAT_TO_MIME[decoded.format] != EXTENSION_TO_MIME[ext]:
             results.append(_rejected(index, path, ProblemCode.TYPE_FORMAT_MISMATCH))
-            return staged_bytes
+            return
 
         # 几何门禁（按应用 EXIF 方向后的宽高）
         geometry_code = check_geometry(decoded.width, decoded.height)
         if geometry_code is not None:
             results.append(_rejected(index, path, geometry_code))
-            return staged_bytes
+            return
 
         raw_sha256 = hashlib.sha256(content).hexdigest()
         existing = sha_to_record.get(raw_sha256)
         if existing is not None:
-            # SHA-256 完全一致：只保留一份，本输入标记为副本（不占 total 额度）
+            # SHA-256 完全一致：只保留一份，本输入标记为副本
             duplicate_paths_by_kept.setdefault(existing.media_id, []).append(path)
             results.append(
                 FileResult(
@@ -419,20 +451,15 @@ class IntakeService:
                     problem_detail=None,
                 )
             )
-            return staged_bytes
+            return
 
-        # 总大小限制在“新增落盘”决策点评估（输入顺序）
-        if staged_bytes + len(content) > self.limits.max_total_bytes:
-            results.append(_rejected(index, path, ProblemCode.LIMIT_TOTAL_BYTES))
-            return staged_bytes
-        staged_bytes += len(content)
-
-        media_id = "m_" + raw_sha256[:16]
+        # 内容寻址 media_id = 完整 SHA-256（无截断，避免不同内容前缀碰撞）
+        media_id = "m_" + raw_sha256
         try:
             encoded = render_normalized(decoded)
         except MediaProcessingError as exc:
             results.append(_rejected(index, path, exc.code))
-            return staged_bytes
+            return
         normalized_sha256 = hashlib.sha256(encoded).hexdigest()
 
         staging_relative = "media/" + media_id + decoded.ext
@@ -442,7 +469,7 @@ class IntakeService:
             )
         except StagingWriteError as exc:
             results.append(_rejected(index, path, exc.code))
-            return staged_bytes
+            return
 
         record = _KeptRecord(
             index=index,
@@ -488,4 +515,4 @@ class IntakeService:
                 problem_detail=None,
             )
         )
-        return staged_bytes
+        return

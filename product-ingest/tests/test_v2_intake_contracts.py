@@ -113,6 +113,39 @@ def test_batch_limits_reject_non_positive_values() -> None:
         BatchLimits(max_total_bytes=0)
 
 
+def test_batch_limits_reject_non_int_and_bool_limits() -> None:
+    # bool 是 int 子类，不得当作整数 limit；非 int（含 float/str）同样拒绝。
+    for kwargs in (
+        {"max_files": True},
+        {"max_files": 1.5},
+        {"max_files": "40"},
+        {"max_file_bytes": True},
+        {"max_file_bytes": 20.5},
+        {"max_file_bytes": None},  # type: ignore[dict-item]
+        {"max_total_bytes": True},
+        {"max_total_bytes": 0.5},
+    ):
+        with pytest.raises(TypeError):
+            BatchLimits(**kwargs)  # type: ignore[arg-type]
+
+
+def test_upload_item_rejects_wrong_input_types() -> None:
+    with pytest.raises(TypeError):
+        UploadItem(None, "image/png", b"x")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        UploadItem(42, "image/png", b"x")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        UploadItem("a.png", None, b"x")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        UploadItem("a.png", 7, b"x")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        UploadItem("a.png", "image/png", "not-bytes")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        UploadItem("a.png", "image/png", bytearray(b"x"))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        UploadItem("a.png", "image/png", None)  # type: ignore[arg-type]
+
+
 # ── Client relative path gate (pure function) ──
 
 
@@ -155,6 +188,15 @@ def test_validate_client_path_rejects(path: str, code: ProblemCode) -> None:
 )
 def test_validate_client_path_accepts_clean_relative_paths(path: str) -> None:
     assert validate_client_path(path) is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [None, 1, 1.5, b"a/b.png", ["a.png"], {"p": "a.png"}, True],
+)
+def test_validate_client_path_rejects_non_str_inputs(bad) -> None:
+    with pytest.raises(TypeError):
+        validate_client_path(bad)  # type: ignore[arg-type]
 
 
 # ── Staging root gate ──
@@ -277,3 +319,46 @@ def test_public_api_surface() -> None:
 
     service = IntakeService()
     assert isinstance(service.limits, BatchLimits)
+
+
+# ── process() 入口 fail-closed 类型校验 ──
+
+
+def _empty_root(tmp_path: Path) -> Path:
+    root = tmp_path / "iso"
+    root.mkdir()
+    return root
+
+
+def test_process_rejects_wrong_uploads_and_root_types(tmp_path: Path) -> None:
+    service = IntakeService()
+    root = _empty_root(tmp_path)
+    good = UploadItem("a.png", "image/png", b"x")
+
+    with pytest.raises(TypeError):
+        service.process(None, root)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        service.process(good, root)  # type: ignore[arg-type]  # 单个 UploadItem 不是序列
+    with pytest.raises(TypeError):
+        service.process("a.png", root)  # type: ignore[arg-type]  # str 是字符序列
+    with pytest.raises(TypeError):
+        service.process([good, "junk"], root)  # type: ignore[list-item]
+    with pytest.raises(TypeError):
+        service.process([good, None], root)  # type: ignore[list-item]
+    with pytest.raises(TypeError):
+        service.process([good], None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        service.process([good], 123)  # type: ignore[arg-type]
+    with pytest.raises(InvalidStagingRootError):
+        service.process([good], Path("missing"))  # root 必须存在且为空（原有门禁）
+
+
+def test_process_accepts_tuple_and_list_uploads(tmp_path: Path) -> None:
+    service = IntakeService()
+    root = _empty_root(tmp_path)
+    item = UploadItem("a.png", "image/png", b"\x89PNG garbage")
+    # 类型通过门禁后进入确定性处理：即使内容无效也不抛类型错误
+    result = service.process([item], root)
+    assert len(result.results) == 1
+    assert result.results[0].status is ItemStatus.REJECTED
+    assert result.results[0].problem_code is ProblemCode.TYPE_UNDECODABLE

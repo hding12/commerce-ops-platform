@@ -122,22 +122,35 @@ class UploadItem:
     declared_mime: str
     content: bytes
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.relative_path, str):
+            raise TypeError("UploadItem.relative_path must be a str")
+        if not isinstance(self.declared_mime, str):
+            raise TypeError("UploadItem.declared_mime must be a str")
+        if not isinstance(self.content, bytes):
+            raise TypeError("UploadItem.content must be bytes")
+
 
 @dataclass(frozen=True)
 class BatchLimits:
-    """批次限制：文件数、单文件 bytes、总 bytes。"""
+    """批次限制：文件数、单文件 bytes、总 bytes。
+
+    max_files / max_total_bytes 是整批上传门禁：超限时整批拒绝且不写任何
+    文件（见 IntakeService.process）；max_file_bytes 是单文件逐项门禁。
+    """
 
     max_files: int = 40
     max_file_bytes: int = 20 * 1024 * 1024
     max_total_bytes: int = 300 * 1024 * 1024
 
     def __post_init__(self) -> None:
-        if self.max_files <= 0:
-            raise ValueError("max_files must be positive")
-        if self.max_file_bytes <= 0:
-            raise ValueError("max_file_bytes must be positive")
-        if self.max_total_bytes <= 0:
-            raise ValueError("max_total_bytes must be positive")
+        for name in ("max_files", "max_file_bytes", "max_total_bytes"):
+            value = getattr(self, name)
+            # bool 是 int 子类，不得当作整数 limit；float/str/None 同样拒绝
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"BatchLimits.{name} must be an int (bool is rejected)")
+            if value <= 0:
+                raise ValueError(f"BatchLimits.{name} must be positive")
 
 
 DEFAULT_BATCH_LIMITS = BatchLimits()

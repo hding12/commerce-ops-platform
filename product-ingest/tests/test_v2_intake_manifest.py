@@ -90,7 +90,9 @@ def test_media_ids_are_content_derived_and_stable(tmp_path: Path) -> None:
     first = _process([_item("a.png", content)], first_root)
     second = _process([_item("b.png", content)], second_root)
     assert first.controlled_media[0].media_id == second.controlled_media[0].media_id
-    assert first.controlled_media[0].media_id == "m_" + hashlib.sha256(content).hexdigest()[:16]
+    # 内容寻址 ID = 完整 SHA-256（无截断，避免不同内容前缀碰撞）
+    assert first.controlled_media[0].media_id == "m_" + hashlib.sha256(content).hexdigest()
+    assert len(first.controlled_media[0].media_id) == 2 + 64
     assert first.controlled_media[0].staging_relative_path == (
         "media/" + first.controlled_media[0].media_id + ".png"
     )
@@ -126,7 +128,7 @@ def test_mixed_accepted_and_rejected_same_batch(tmp_path: Path) -> None:
     assert result.controlled_media[0].original_path == "good.png"
     # only accepted files staged
     assert [p.name for p in _media_files(tmp_path)] == [
-        "m_" + hashlib.sha256(good).hexdigest()[:16] + ".png"
+        "m_" + hashlib.sha256(good).hexdigest() + ".png"
     ]
     assert (tmp_path / "canonical.manifest.json").exists()
 
@@ -252,10 +254,13 @@ def test_distinct_images_produce_no_warning(tmp_path: Path) -> None:
             assert w.hamming_distance > 10
 
 
-# ── batch limits ──
+# ── batch limits（整批上传门禁：max_files / max_total_bytes） ──
 
 
-def test_limit_file_count(tmp_path: Path) -> None:
+def test_batch_file_count_limit_rejects_whole_batch_without_writes(
+    tmp_path: Path,
+) -> None:
+    # 文件数超限是整批门禁：任一超限即整批拒绝，不写任何媒体/manifest。
     content_a = _png(color=(1, 0, 0))
     content_b = _png(color=(0, 1, 0))
     result = _process(
@@ -263,61 +268,104 @@ def test_limit_file_count(tmp_path: Path) -> None:
         tmp_path,
         BatchLimits(max_files=1),
     )
-    assert result.results[0].status is ItemStatus.ACCEPTED
-    second = result.results[1]
-    assert second.status is ItemStatus.REJECTED
-    assert second.problem_code is ProblemCode.LIMIT_FILE_COUNT
-    assert len(result.controlled_media) == 1
-    assert len(_media_files(tmp_path)) == 1
-
-
-def test_limit_file_bytes(tmp_path: Path) -> None:
-    content = _png()
-    assert len(content) > 10
-    result = _process(
-        [_item("a.png", content)],
-        tmp_path,
-        BatchLimits(max_file_bytes=len(content) - 1),
-    )
-    (item,) = result.results
-    assert item.status is ItemStatus.REJECTED
-    assert item.problem_code is ProblemCode.LIMIT_FILE_BYTES
+    assert [r.status for r in result.results] == [
+        ItemStatus.REJECTED,
+        ItemStatus.REJECTED,
+    ]
+    assert [r.problem_code for r in result.results] == [
+        ProblemCode.LIMIT_FILE_COUNT,
+        ProblemCode.LIMIT_FILE_COUNT,
+    ]
+    assert [r.index for r in result.results] == [0, 1]
+    assert all(r.problem_detail for r in result.results)
+    assert result.controlled_media == ()
+    assert result.exact_duplicates == ()
+    assert result.near_duplicates == ()
+    # 不写任何文件：无 media、无 manifest
     assert _media_files(tmp_path) == []
+    assert list(tmp_path.iterdir()) == []
+    assert json.loads(result.manifest.decode("utf-8"))["media"] == []
 
 
-def test_limit_total_bytes_in_input_order(tmp_path: Path) -> None:
-    a = _png(color=(1, 0, 0))
-    b = _png(color=(0, 1, 0))
-    assert len(b) > 0
-    result = _process(
-        [_item("a.png", a), _item("b.png", b)],
-        tmp_path,
-        BatchLimits(max_total_bytes=len(a) + len(b) - 1),
-    )
-    assert result.results[0].status is ItemStatus.ACCEPTED
-    second = result.results[1]
-    assert second.status is ItemStatus.REJECTED
-    assert second.problem_code is ProblemCode.LIMIT_TOTAL_BYTES
-    assert len(result.controlled_media) == 1
-    assert len(_media_files(tmp_path)) == 1
-
-
-def test_total_limit_does_not_count_rejected_oversize_first(
+def test_batch_total_limit_rejects_whole_batch_without_writes(
     tmp_path: Path,
 ) -> None:
-    # An oversized-for-batch first file is itself rejected; the smaller second
-    # file still fits within the running allowance and must be accepted.
-    a = _png(color=(1, 0, 0), size=(1000, 1200))  # larger image
-    b = _png(color=(0, 1, 0), size=(800, 800))  # smaller image
-    assert len(a) > len(b)
+    a = _png(color=(1, 0, 0))
+    b = _png(color=(0, 1, 0))
+    total = len(a) + len(b)
     result = _process(
         [_item("a.png", a), _item("b.png", b)],
         tmp_path,
-        BatchLimits(max_total_bytes=len(a) - 5),
+        BatchLimits(max_total_bytes=total - 1),
+    )
+    assert [r.status for r in result.results] == [
+        ItemStatus.REJECTED,
+        ItemStatus.REJECTED,
+    ]
+    assert [r.problem_code for r in result.results] == [
+        ProblemCode.LIMIT_TOTAL_BYTES,
+        ProblemCode.LIMIT_TOTAL_BYTES,
+    ]
+    assert result.controlled_media == ()
+    assert _media_files(tmp_path) == []
+    assert list(tmp_path.iterdir()) == []
+    assert json.loads(result.manifest.decode("utf-8"))["media"] == []
+
+
+def test_total_bytes_counts_duplicates_and_invalid_files(
+    tmp_path: Path,
+) -> None:
+    # max_total_bytes 统计所有提交 bytes：重复文件与无效文件都计入，不能绕过。
+    a = _png(color=(1, 0, 0))
+    duplicate = a  # 完全重复内容
+    invalid = b"this is not an image at all"  # 无效格式
+    # limit 只允许单独提交 a，任何多提交（dup/bad 的 bytes 也计入）都会整批超限
+    limit = len(a) + len(duplicate) + len(invalid) - 1
+    assert limit >= len(a)  # 单独 a 不超限
+    result = _process(
+        [
+            _item("a.png", a),
+            _item("dup.png", duplicate),
+            _item("bad.png", invalid, "image/png"),
+        ],
+        tmp_path,
+        BatchLimits(max_total_bytes=limit),
+    )
+    assert [r.problem_code for r in result.results] == [
+        ProblemCode.LIMIT_TOTAL_BYTES,
+        ProblemCode.LIMIT_TOTAL_BYTES,
+        ProblemCode.LIMIT_TOTAL_BYTES,
+    ]
+    assert result.controlled_media == ()
+    assert _media_files(tmp_path) == []
+    assert list(tmp_path.iterdir()) == []
+
+    # sanity：单独 a 在相同 limit 下正常通过（证明上面是 dup/bad 的 bytes 导致超限）
+    ok_root = tmp_path / "ok"
+    ok_root.mkdir()
+    ok = _process(
+        [_item("a.png", a)], ok_root, BatchLimits(max_total_bytes=limit)
+    )
+    assert ok.results[0].status is ItemStatus.ACCEPTED
+
+
+def test_limit_file_bytes_rejects_per_file_but_keeps_rest(
+    tmp_path: Path,
+) -> None:
+    # 单文件 max_file_bytes 仍是逐项拒绝：其它合格文件可继续入库。
+    big = _png(color=(1, 0, 0))
+    small = _png(color=(0, 1, 0), size=(800, 800))
+    assert len(big) > len(small)
+    result = _process(
+        [_item("big.png", big), _item("small.png", small)],
+        tmp_path,
+        BatchLimits(max_file_bytes=len(big) - 1),
     )
     assert result.results[0].status is ItemStatus.REJECTED
-    assert result.results[0].problem_code is ProblemCode.LIMIT_TOTAL_BYTES
+    assert result.results[0].problem_code is ProblemCode.LIMIT_FILE_BYTES
     assert result.results[1].status is ItemStatus.ACCEPTED
+    assert len(result.controlled_media) == 1
+    assert len(_media_files(tmp_path)) == 1
 
 
 # ── staging failure containment ──
@@ -378,7 +426,11 @@ def test_manifest_content_and_no_absolute_path_leaks(tmp_path: Path) -> None:
     assert first["normalized_sha256"]
     assert first["detected_mime"] == "image/png"
     assert first["width"] == 1000 and first["height"] == 1200
-    assert first["staging_relative_path"].startswith("media/m_")
+    # 内容寻址 media_id 使用完整 SHA-256（无截断），staging 路径与之一致
+    assert first["media_id"] == "m_" + first["raw_sha256"]
+    assert len(first["media_id"]) == 2 + 64
+    assert first["staging_relative_path"] == f"media/{first['media_id']}.png"
+    assert third["media_id"] == "m_" + third["raw_sha256"]
     assert len(doc["exact_duplicates"]) == 1
     assert doc["exact_duplicates"][0]["duplicate_original_paths"] == ["dir/b.png"]
     assert len(doc["near_duplicates"]) == 1
