@@ -4,11 +4,13 @@
 （临时 Style/Variant → 正式 ID/key/SKU 特征代码的已确认映射）与**脱敏媒体证据**
 （媒体 ID → sha256/filename/format/width/height 事实表）编译为不可变
 ``PreparedIntakeApply``：既有 ``ProductApplyRequest``（core.v2 Product +
-首个 RevisionSnapshot + 全量活动 Variant ``SkuAllocationRequest``）、独立
-``InitialHeroVersionIntent``（**自包含正式 ``hero_version_id`` /
+首个 RevisionSnapshot + 全量活动 Variant ``SkuAllocationRequest``，并携带同一个
+**可选**初始 Hero 意图）与共享 ``InitialHeroVersionIntent``（S3-03D1a 权威实现位于
+``application.product.hero``；**自包含正式 ``hero_version_id`` /
 ``product_key``** + 审核稿版本名 + 每活动 Variant 恰一条内容寻址主图绑定）与
 成功后清理引用（``cleanup_refs``）。``PreparedIntakeApply`` 构造时对 intent 的
-hero/product 身份与 ``ProductApplyRequest`` 做全交叉校验。
+hero/product 身份与 ``ProductApplyRequest``（含其携带的同一 Hero 意图）做全交叉
+校验。
 
 边界与纪律（plans/2026-09-05-v2-s3-03-proposal-review-apply-contract.md §6/§7）：
 
@@ -26,10 +28,11 @@ hero/product 身份与 ``ProductApplyRequest`` 做全交叉校验。
   只来自 ``IntakeIdentityPlan`` 显式已确认映射；AI 临时 ID（draft style/variant
   id、媒体 id）**只作为映射键**，从不进入正式 Product/Revision/SKU/证据。
   初始主图 intent 自包含 ``hero_version_id``，不能在提交阶段临时发明正式身份。
-- **初始主图版本名规则（V2 10.3，编译期执行）**：``version_name`` 严格 1–60
-  字符；只允许 Unicode 字母/数字/``-``/``_``；拒绝一切 Unicode 空白（半/全角
-  空格、Tab/换行/CR、NBSP、行/段分隔符等）与标点/符号/组合变音符；**不 strip、
-  不 normalize**；错误详情不回显名称值。
+- **初始主图版本名规则（V2 10.3）**：``version_name`` 严格 1–60 字符；只允许
+  Unicode 字母/数字/``-``/``_``；拒绝一切 Unicode 空白（半/全角空格、Tab/换行/
+  CR、NBSP、行/段分隔符等）与标点/符号/组合变音符；**不 strip、不 normalize**；
+  规则权威实现与错误词汇位于共享 ``application.product.hero``（构造
+  ``InitialHeroVersionIntent`` 即执行），本模块不重复实现；错误详情不回显名称值。
 - **Product Type 精确命中**：经注入的 ``ProductTypeResolver`` 按
   ``(product_type_key, adapter_version)`` 精确解析；``sku_category_code`` 只来自
   Definition（Registry 权威值）。
@@ -71,8 +74,7 @@ from __future__ import annotations
 
 import json
 import re
-import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final, Protocol, runtime_checkable
 
@@ -98,6 +100,11 @@ from commerce_ops.application.contracts import (
 )
 from commerce_ops.application.contracts.errors import FieldIssue
 from commerce_ops.application.product.apply import ProductApplyRequest
+from commerce_ops.application.product.hero import (
+    HeroVersionBinding,
+    InitialHeroVersionIntent,
+    _REASON_HERO_VERSION_NAME_INVALID,
+)
 from commerce_ops.application.product.sku import (
     DEFAULT_STYLE_KEY,
     SkuAllocationRequest,
@@ -154,8 +161,6 @@ _REASON_SKU_REQUEST_INVALID = "sku_request_invalid"
 _REASON_SNAPSHOT_FACTORY_INVALID = "snapshot_factory_invalid"
 #: hero intent 装配违约（不应发生；防御）
 _REASON_HERO_INTENT_INVALID = "hero_intent_invalid"
-#: hero 版本名违反 V2 10.3 规则（1–60 字符；仅 Unicode 字母/数字/'-'/'_'；无空白）
-_REASON_HERO_VERSION_NAME_INVALID = "hero_version_name_invalid"
 
 #: media id / draft id：稳定不透明 token（同 S3-03A ``_OPAQUE_TOKEN_RE``）。
 _OPAQUE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
@@ -171,8 +176,6 @@ _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _FILENAME_CONTROL_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 #: image_format：稳定小写代码（与原样合同一致）。
 _FORMAT_CODE_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-#: V2 10.3 初始主图版本名最大长度（严格 1–60，编译期执行）。
-_MAX_HERO_VERSION_NAME_LENGTH: Final[int] = 60
 
 
 def _redacted_repr(value: object) -> str:
@@ -402,31 +405,6 @@ def _require_identity_str(value: object, field: str) -> None:
                        f"{field} must not contain control characters")
 
 
-def _require_hero_version_name(value: object) -> None:
-    """V2 10.3 初始主图版本名：严格 1–60 字符，仅 Unicode 字母/数字/'-'/'_'。
-
-    对输入**原样校验，不 strip、不 normalize**：长度按原始字符计数；只允许
-    Unicode 字母（``L*``）、十进制数字（``Nd``）与 ASCII ``-``/``_``。因此一切
-    Unicode 空白（半/全角空格、Tab/换行/CR、NBSP、行/段分隔符等）与标点、符号、
-    emoji、组合变音符一律拒绝。错误详情不含任何输入值（不回显名称）。
-    """
-    if not isinstance(value, str):
-        raise _invalid("version_name", _REASON_HERO_VERSION_NAME_INVALID,
-                       "hero version name must be a string")
-    if len(value) < 1 or len(value) > _MAX_HERO_VERSION_NAME_LENGTH:
-        raise _invalid("version_name", _REASON_HERO_VERSION_NAME_INVALID,
-                       "hero version name must be 1 to 60 characters")
-    for char in value:
-        if char == "-" or char == "_":
-            continue
-        category = unicodedata.category(char)
-        if category[0] == "L" or category == "Nd":
-            continue
-        raise _invalid("version_name", _REASON_HERO_VERSION_NAME_INVALID,
-                       "hero version name may contain only Unicode letters, "
-                       "digits, '-' and '_'")
-
-
 @dataclass(frozen=True, slots=True, init=False, repr=False)
 class IntakeIdentityPlan:
     """一次编译的显式正式身份计划（product_id / revision_id / Style/Variant 映射）。
@@ -654,76 +632,6 @@ class CleanupRef:
 
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
-class HeroVersionBinding:
-    """活动 Variant 的一条内容寻址 hero 绑定（正式 variant_id + sha256）。"""
-
-    variant_id: str
-    sha256: str
-
-    def __init__(self, variant_id: object, sha256: object) -> None:
-        if not isinstance(variant_id, str) or not variant_id.strip():
-            raise _invalid("variant_id", _REASON_HERO_INTENT_INVALID,
-                           "binding variant_id must be a non-empty string")
-        if not isinstance(sha256, str) or _SHA256_RE.fullmatch(sha256) is None:
-            raise _invalid("sha256", _REASON_HERO_INTENT_INVALID,
-                           "binding sha256 must be 64 lowercase hex characters")
-        object.__setattr__(self, "variant_id", variant_id)
-        object.__setattr__(self, "sha256", sha256)
-
-    def __repr__(self) -> str:
-        return _redacted_repr(self)
-
-
-@dataclass(frozen=True, slots=True, init=False, repr=False)
-class InitialHeroVersionIntent:
-    """初始主图版本 intent（独立于严格 Product Revision manifest；自包含身份）。
-
-    - ``hero_version_id``：正式版本 ID，只来自 ``IntakeIdentityPlan``（S3-03D 提交
-      为 ``READY`` 时使用；编译不生成、不临时发明）。
-    - ``product_key``：所属 Product 的正式 product_key。
-    - ``version_name``：审核稿命名（``ProposalDraft.initial_hero_version_name``）；
-      构造即执行 V2 10.3 名称规则：严格 1–60 字符、只允许 Unicode 字母/数字/
-      ``-``/``_``、拒绝一切 Unicode 空白；**不 strip、不 normalize**，错误不回显
-      名称。
-    - ``bindings``：按 Product 遍历顺序的每活动 Variant 恰好一条内容寻址 hero
-      绑定。
-
-    S3-03 不实现版本切换/编辑/归档/渠道发送（Stage 4 职责）。
-    """
-
-    hero_version_id: str
-    product_key: str
-    version_name: str
-    bindings: tuple[HeroVersionBinding, ...]
-
-    def __init__(
-        self,
-        hero_version_id: object,
-        product_key: object,
-        version_name: object,
-        bindings: object,
-    ) -> None:
-        _require_identity_str(hero_version_id, "hero_version_id")
-        _require_identity_str(product_key, "product_key")
-        _require_hero_version_name(version_name)
-        cleaned = tuple(bindings) if isinstance(bindings, Sequence) else None
-        if cleaned is None:
-            raise _invalid("bindings", _REASON_HERO_INTENT_INVALID,
-                           "hero version bindings must be a sequence")
-        for index, item in enumerate(cleaned):
-            if not isinstance(item, HeroVersionBinding):
-                raise _invalid(f"bindings[{index}]", _REASON_HERO_INTENT_INVALID,
-                               "bindings must contain HeroVersionBinding values")
-        object.__setattr__(self, "hero_version_id", hero_version_id)
-        object.__setattr__(self, "product_key", product_key)
-        object.__setattr__(self, "version_name", version_name)
-        object.__setattr__(self, "bindings", tuple(cleaned))
-
-    def __repr__(self) -> str:
-        return _redacted_repr(self)
-
-
-@dataclass(frozen=True, slots=True, init=False, repr=False)
 class PreparedIntakeApply:
     """编译输出计划（不可变；构造即交叉校验内部一致性）。
 
@@ -741,6 +649,9 @@ class PreparedIntakeApply:
       编译不生成）；
     - product 身份一致：``hero_version_intent.product_key`` 必须等于顶层
       ``product_key`` 与 ``apply_request`` 内 Product 的 ``product_key``；
+    - 同一 Hero 意图（S3-03D1a）：``apply_request`` 必须携带与
+      ``hero_version_intent`` 相同的可选 ``initial_hero_version_intent``
+      （非 None 且相等）；
     - hero intent：每个 binding 的 ``variant_id`` 必须命中 Product 的一个活动
       Variant 且与 ``media_evidence.hero_images`` **一一对应**（顺序一致、sha
       一致；等价于每活动 Variant 恰好一条绑定，ProductValidator 已保证）；
@@ -817,6 +728,12 @@ class PreparedIntakeApply:
         if product_key != hero_version_intent.product_key:
             raise _invalid("product_key", _REASON_HERO_INTENT_INVALID,
                            "prepared apply product identity must match the "
+                           "hero version intent")
+        # S3-03D1a：ProductApplyRequest 必须携带同一个可选初始 Hero intent（缺失
+        # 或不同均 fail-closed，防止计划与请求内意图分叉）。
+        if apply_request.initial_hero_version_intent != hero_version_intent:
+            raise _invalid("apply_request", _REASON_HERO_INTENT_INVALID,
+                           "the apply request must carry the same initial "
                            "hero version intent")
 
         hero_shas = tuple(item.sha256 for item in media_evidence.hero_images)
@@ -926,6 +843,15 @@ def compile_intake_apply(
     )
     snapshot = _make_snapshot(snapshot_factory, product,
                               request.identity_plan.revision_id)
+    # S3-03D1a：先装配 Hero intent，再把它作为 ProductApplyRequest 的可选
+    # ``initial_hero_version_intent``（与 ``PreparedIntakeApply.hero_version_intent``
+    # 同一个对象；S3-03D executor/UoW 由此把 Hero 意图纳入同一 mutation 的
+    # pending 事务）。
+    hero_intent = _build_hero_intent(
+        proposal, product, facts,
+        hero_version_id=request.identity_plan.hero_version_id,
+        product_key=product_key,
+    )
     apply_request = ProductApplyRequest(
         mutation_id=request.mutation_id,
         context=request.context,
@@ -933,11 +859,7 @@ def compile_intake_apply(
         snapshot=snapshot,
         sku_request=sku_request,
         change_reason=request.change_reason,
-    )
-    hero_intent = _build_hero_intent(
-        proposal, product, facts,
-        hero_version_id=request.identity_plan.hero_version_id,
-        product_key=product_key,
+        initial_hero_version_intent=hero_intent,
     )
     cleanup_refs = _build_cleanup_refs(proposal)
     return PreparedIntakeApply(

@@ -917,3 +917,139 @@ def test_apply_errors_never_echo_dynamic_values() -> None:
     except InvalidArgumentError as exc:
         assert "  " not in f"{exc}"
         assert isinstance(exc.details, dict)
+
+
+# ================================================================ 可选初始 Hero intent（S3-03D1a）
+
+def _hero_binding(variant_id: str) -> object:
+    from commerce_ops.application.product import HeroVersionBinding
+
+    return HeroVersionBinding(variant_id=variant_id, sha256=_sha(ord(variant_id[-1])))
+
+
+def _hero_intent(**overrides: object) -> object:
+    from commerce_ops.application.product import InitialHeroVersionIntent
+
+    defaults: dict[str, object] = {
+        "hero_version_id": "hero-9001",
+        "product_key": PRODUCT_KEY,
+        "version_name": "首版主图",
+        "bindings": (_hero_binding("v-1"), _hero_binding("v-2")),
+    }
+    defaults.update(overrides)
+    return InitialHeroVersionIntent(**defaults)  # type: ignore[arg-type]
+
+
+def test_apply_request_hero_intent_defaults_to_none_and_keeps_legacy() -> None:
+    """普通/迁移 Product Apply 的 None 行为完全兼容（无 Hero intent 字段时原样）。"""
+    request = _apply_request()
+    assert request.initial_hero_version_intent is None
+    assert request.to_intent().operation == PRODUCT_APPLY_OPERATION
+    # 不带任何新参数构造（既有调用形状）依然合法。
+    legacy = _apply_request(change_reason=None)
+    assert legacy.initial_hero_version_intent is None
+
+
+def test_apply_request_accepts_optional_hero_intent() -> None:
+    hero = _hero_intent()
+    request = _apply_request(initial_hero_version_intent=hero)
+    assert request.initial_hero_version_intent == hero
+    # Hero 意图不影响 to_intent 的确定性派发。
+    assert request.to_intent() == _apply_request().to_intent()
+    text = repr(request)
+    assert "hero-9001" not in text
+    assert "首版主图" not in text
+    assert "<redacted>" in text
+
+
+def test_apply_request_rejects_wrong_hero_intent_type() -> None:
+    for bad in (object(), "首版主图", {"product_key": PRODUCT_KEY}, 42, []):
+        with pytest.raises(InvalidArgumentError) as exc:
+            _apply_request(initial_hero_version_intent=bad)  # type: ignore[arg-type]
+        assert exc.value.details == {
+            "field": "initial_hero_version_intent", "reason": "invalid_type"}
+
+
+def test_apply_request_hero_intent_product_key_mismatch_rejected() -> None:
+    hero = _hero_intent(product_key="pk-other")
+    with pytest.raises(InvalidArgumentError) as exc:
+        _apply_request(initial_hero_version_intent=hero)
+    assert exc.value.details == {
+        "field": "initial_hero_version_intent",
+        "reason": "hero_product_key_mismatch"}
+
+
+def test_apply_request_hero_intent_must_cover_active_variants_exactly() -> None:
+    """Hero bindings 必须恰好覆盖 Product 的全量活动 Variant（缺失/多余/重复拒绝）。"""
+    # 缺失一条
+    partial = _hero_intent(bindings=(_hero_binding("v-1"),))
+    with pytest.raises(InvalidArgumentError) as exc:
+        _apply_request(initial_hero_version_intent=partial)
+    assert exc.value.details == {
+        "field": "initial_hero_version_intent",
+        "reason": "hero_variant_coverage_mismatch"}
+    # 多余一条（指向不存在 Variant）
+    extra = _hero_intent(bindings=(_hero_binding("v-1"), _hero_binding("v-2"),
+                                   _hero_binding("v-9")))
+    with pytest.raises(InvalidArgumentError) as exc:
+        _apply_request(initial_hero_version_intent=extra)
+    assert exc.value.details["reason"] == "hero_variant_coverage_mismatch"
+    # 重复同一 Variant（等同缺失另一条）
+    dup = _hero_intent(bindings=(_hero_binding("v-1"), _hero_binding("v-1")))
+    with pytest.raises(InvalidArgumentError) as exc:
+        _apply_request(initial_hero_version_intent=dup)
+    assert exc.value.details["reason"] == "hero_variant_coverage_mismatch"
+    # 归档 Variant 不参与覆盖（与 SKU 同一活动口径）。
+    style = Style(
+        "style-id-1",
+        "style-1",
+        name="Estilo clasico",
+        variants=[
+            _variant("style-1", "NEGRO-42", variant_id="v-1"),
+            _variant("style-1", "VINTAGE-40", variant_id="v-arch",
+                     status=ItemStatus.ARCHIVED, size="l"),
+        ],
+    )
+    ok = _apply_request(
+        product=_product(styles=[style]),
+        sku_request=_sku_request(variants=[_sku_variant()]),
+        initial_hero_version_intent=_hero_intent(
+            bindings=(_hero_binding("v-1"),)),
+    )
+    assert ok.initial_hero_version_intent is not None
+
+
+def test_apply_hero_capable_repository_protocol_capability_negotiation() -> None:
+    """S3-03D1a：Hero 读取面是 ProductApplyIntentRepository 的能力扩展。"""
+    import typing
+
+    from commerce_ops.application.product import ProductApplyHeroIntentRepository
+
+    assert issubclass(ProductApplyHeroIntentRepository, typing.Protocol)
+    assert getattr(ProductApplyHeroIntentRepository, "_is_runtime_protocol", False)
+    assert issubclass(ProductApplyHeroIntentRepository, ProductApplyIntentRepository)
+    assert hasattr(ProductApplyHeroIntentRepository, "get_hero_intent")
+    # 既有只读仓储（只有 SKU get）不是 hero-capable。
+    class _SkuOnly:
+        def get(self, mutation_id: str) -> object:
+            return None
+
+    assert isinstance(_SkuOnly(), ProductApplyIntentRepository)
+    assert not isinstance(_SkuOnly(), ProductApplyHeroIntentRepository)
+    # 扩展后的实现（SKU get + Hero get）同时满足两个 Port。
+    class _SkuAndHero(_SkuOnly):
+        def get_hero_intent(self, mutation_id: str) -> object:
+            return None
+
+    assert isinstance(_SkuAndHero(), ProductApplyHeroIntentRepository)
+
+
+def test_apply_uow_create_product_pending_accepts_optional_hero_intent() -> None:
+    """UoW Protocol 的 create_product_pending 带可选 hero_intent（默认 None）。"""
+    import inspect
+
+    signature = inspect.signature(ProductApplyUnitOfWork.create_product_pending)
+    parameters = list(signature.parameters)
+    assert parameters == [
+        "self", "intent", "journal", "artifact", "sku_request", "hero_intent"]
+    assert signature.parameters["hero_intent"].default is None

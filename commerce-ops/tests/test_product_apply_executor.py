@@ -65,7 +65,11 @@ from commerce_ops.application.mutation import (
 )
 from commerce_ops.application.product import (
     PRODUCT_APPLY_OPERATION,
+    HeroVersionBinding,
+    InitialHeroVersionIntent,
     ProductApplyExecutor,
+    ProductApplyHeroIntentRepository,
+    ProductApplyIntentRepository,
     ProductApplyPreconditionChecker,
     ProductApplyRequest,
     ProductApplyResult,
@@ -445,6 +449,10 @@ class _FakeProductApplyIntentRepository:
         self.probe = probe
         self.sku_intents: dict[str, SkuAllocationRequest] = {}
         self.corrupt: set[str] = set()
+        # S3-03D1a：可选 Hero intent 存储 + 读取面（同一仓储对象同时满足
+        # ProductApplyIntentRepository 与 ProductApplyHeroIntentRepository）。
+        self.hero_intents: dict[str, InitialHeroVersionIntent] = {}
+        self.hero_corrupt: set[str] = set()
 
     def get(self, mutation_id: str) -> SkuAllocationRequest | None:
         held = self.probe()
@@ -455,6 +463,16 @@ class _FakeProductApplyIntentRepository:
                 details={"reason": "corrupt_stored_record"},
             )
         return self.sku_intents.get(mutation_id)
+
+    def get_hero_intent(self, mutation_id: str) -> InitialHeroVersionIntent | None:
+        held = self.probe()
+        self.trace.append(("hero_intent.get", held))
+        if mutation_id in self.hero_corrupt:
+            raise ConfigurationError(
+                "a stored hero intent is corrupt",
+                details={"reason": "corrupt_stored_hero_intent"},
+            )
+        return self.hero_intents.get(mutation_id)
 
 
 class _FakeRevisionRepository:
@@ -567,7 +585,8 @@ class _FakeFileRepository:
 
 class _FakeProductApplyUnitOfWork:
     """ProductApplyUnitOfWork 假实现：记录调用序列并把成功写入共享 store
-    （与真实 UoW 的单事务持久语义同形）。"""
+    （与真实 UoW 的单事务持久语义同形）。S3-03D1a：可选 Hero intent 与
+    intent/SKU intent 同事务写入（None 时不写 Hero 行）。"""
 
     def __init__(
         self,
@@ -576,18 +595,21 @@ class _FakeProductApplyUnitOfWork:
         journal_store: dict[str, MutationJournalRecord],
         intent_store: dict[str, MutationIntent],
         sku_intent_store: dict[str, SkuAllocationRequest],
+        hero_intent_store: dict[str, InitialHeroVersionIntent],
     ) -> None:
         self.trace = trace
         self.probe = probe
         self.journal_store = journal_store
         self.intent_store = intent_store
         self.sku_intent_store = sku_intent_store
+        self.hero_intent_store = hero_intent_store
         self.create_error: CommerceOpsError | None = None
         self.finalize_error: CommerceOpsError | None = None
         self.bad_create_result = False
         self.bad_finalize_result = False
         self.pending_rewrite: Callable[[MutationJournalRecord], MutationJournalRecord] | None = None
         self.create_calls: list[tuple[MutationIntent, MutationJournalRecord, StagedRevisionArtifact, SkuAllocationRequest, bool]] = []
+        self.create_hero_intents: list[InitialHeroVersionIntent | None] = []
         self.finalize_calls: list[tuple[RevisionMetadata, AuditEvent, dt.datetime, bool]] = []
         self.metadata_written: list[RevisionMetadata] = []
         self.audit_written: list[AuditEvent] = []
@@ -598,9 +620,11 @@ class _FakeProductApplyUnitOfWork:
         journal: MutationJournalRecord,
         artifact: StagedRevisionArtifact,
         sku_request: SkuAllocationRequest,
+        hero_intent: InitialHeroVersionIntent | None = None,
     ) -> MutationJournalRecord:
         held = self.probe()
         self.create_calls.append((intent, journal, artifact, sku_request, held))
+        self.create_hero_intents.append(hero_intent)
         self.trace.append(("create_product_pending", held))
         if self.create_error is not None:
             raise self.create_error
@@ -610,6 +634,8 @@ class _FakeProductApplyUnitOfWork:
             return self.pending_rewrite(journal)
         self.intent_store[journal.mutation_id] = intent
         self.sku_intent_store[journal.mutation_id] = sku_request
+        if hero_intent is not None:
+            self.hero_intent_store[journal.mutation_id] = hero_intent
         self.journal_store[journal.mutation_id] = journal
         return journal
 
@@ -656,7 +682,9 @@ def _build_rig() -> tuple[ProductApplyExecutor, SimpleNamespace]:
     sku_intents = _FakeProductApplyIntentRepository(trace, probe)
     files = _FakeFileRepository(trace, probe)
     revisions = _FakeRevisionRepository(trace, probe)
-    uow = _FakeProductApplyUnitOfWork(trace, probe, store, intents.intents, sku_intents.sku_intents)
+    uow = _FakeProductApplyUnitOfWork(
+        trace, probe, store, intents.intents, sku_intents.sku_intents,
+        sku_intents.hero_intents)
     precondition = _FakePreconditionChecker(trace, probe)
     executor = ProductApplyExecutor(
         write_lock=lock,
@@ -709,10 +737,14 @@ def _stored_journal(
     return _journal_record(**values)  # type: ignore[arg-type]
 
 
-def _seed(rig: SimpleNamespace, journal: MutationJournalRecord, intent: MutationIntent, sku_request: SkuAllocationRequest) -> None:
+def _seed(rig: SimpleNamespace, journal: MutationJournalRecord, intent: MutationIntent,
+          sku_request: SkuAllocationRequest,
+          hero_intent: InitialHeroVersionIntent | None = None) -> None:
     rig.journal.store[journal.mutation_id] = journal
     rig.intents.intents[journal.mutation_id] = intent
     rig.sku_intents.sku_intents[journal.mutation_id] = sku_request
+    if hero_intent is not None:
+        rig.sku_intents.hero_intents[journal.mutation_id] = hero_intent
 
 
 def _no_durable_writes(rig: SimpleNamespace) -> None:
@@ -1435,3 +1467,256 @@ def test_failure_paths_release_lock() -> None:
             rig.executor.execute(_apply_request())
         assert rig.lock.held is False
         assert rig.lock.exits == rig.lock.enters == 1
+
+
+# ================================================================ S3-03D1a 可选 Hero intent
+
+
+def _hero_sha(tag: int) -> str:
+    assert 0 <= tag <= 255
+    return format(tag, "02x") * 32
+
+
+def _hero_binding(variant_id: str, tag: int) -> HeroVersionBinding:
+    return HeroVersionBinding(variant_id=variant_id, sha256=_hero_sha(tag))
+
+
+def _hero_intent(**overrides: object) -> InitialHeroVersionIntent:
+    defaults: dict[str, object] = {
+        "hero_version_id": "hero-9001",
+        "product_key": PRODUCT_KEY,
+        "version_name": "首版主图",
+        "bindings": (_hero_binding("v-1", 1), _hero_binding("v-2", 2)),
+    }
+    defaults.update(overrides)
+    return InitialHeroVersionIntent(**defaults)  # type: ignore[arg-type]
+
+
+def _hero_request(**overrides: object) -> ProductApplyRequest:
+    return _apply_request(  # type: ignore[call-overload]
+        initial_hero_version_intent=_hero_intent(),
+        **overrides,
+    )
+
+
+def test_executor_fake_repo_is_hero_capable() -> None:
+    """同一仓储对象同时满足 SKU 与 Hero 两个 runtime Protocol（S3-03D1a 读取面）。"""
+    _, rig = _build_rig()
+    assert isinstance(rig.sku_intents, ProductApplyHeroIntentRepository)
+    assert isinstance(rig.sku_intents, ProductApplyIntentRepository)
+
+
+def test_new_commit_passes_hero_intent_through_to_pending() -> None:
+    """新提交把 Hero intent 透传给 create_product_pending（与 intent/SKU 同 pending）。"""
+    _, rig = _build_rig()
+    hero = _hero_intent()
+    request = _apply_request(initial_hero_version_intent=hero)
+    result = rig.executor.execute(request)
+    assert result.replayed is False
+    assert result.status is MutationStatus.COMPLETED
+    # 透传：UoW 收到的 hero_intent 与请求一致，且同一事务写入共享 store。
+    assert rig.uow.create_hero_intents == [hero]
+    assert rig.sku_intents.hero_intents[request.mutation_id] == hero
+    assert len(rig.uow.finalize_calls) == 1
+
+
+def test_legacy_no_hero_commit_keeps_legacy_call_shape() -> None:
+    """无 Hero intent 的既有 Product Apply：create_product_pending 不带 Hero 参数
+    （4 参旧调用形状），Hero 行零写入（普通/迁移栈行为不变）。"""
+    _, rig = _build_rig()
+    request = _apply_request()
+    result = rig.executor.execute(request)
+    assert result.replayed is False
+    assert rig.uow.create_hero_intents == [None]
+    assert rig.sku_intents.hero_intents == {}
+    # 既有成功链 trace 不变（新提交不读 Hero 面）。
+    assert ("create_product_pending", True) in rig.trace
+
+
+def test_hero_commit_replay_is_idempotent_without_extra_writes() -> None:
+    """相同 Hero 意图重放：completed 终态返回 replayed，不重复 create/finalize。"""
+    _, rig = _build_rig()
+    request = _hero_request(context=_context(idempotency_key="ik-hero-1"))
+    first = rig.executor.execute(request)
+    assert first.replayed is False
+    second = rig.executor.execute(request)
+    assert second.replayed is True
+    assert second.status is MutationStatus.COMPLETED
+    assert second.completed_at == first.completed_at
+    assert len(rig.uow.create_calls) == 1
+    assert len(rig.uow.finalize_calls) == 1
+    assert len(rig.files.promoted) == 1
+
+
+def test_pending_with_matching_hero_intent_delegates_to_recovery() -> None:
+    """Hero 意图逐字段一致的 pending → 恢复服务（不重复提交）。"""
+    _, rig = _build_rig()
+    request = _hero_request()
+    journal = _journal_record(
+        idempotency_key=request.context.idempotency_key,
+        payload_ref=_payload_ref(request.snapshot),
+        created_at=_fixed_time(seconds=5),
+    )
+    _seed(rig, journal, request.to_intent(), request.sku_request,
+          request.initial_hero_version_intent)
+    with pytest.raises(InvalidStateError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"reason": "pending_recovery_required"}
+    assert rig.files.stages == []
+    assert rig.files.promoted == []
+
+
+def test_replay_without_hero_but_stored_hero_conflicts_before_dispatch() -> None:
+    """既有 mutation 存有 Hero intent 而请求 None：状态分派前稳定冲突（fail-closed）。"""
+    _, rig = _build_rig()
+    stored_request = _hero_request(context=_context(idempotency_key="ik-h1"))
+    journal = _journal_record(
+        status=MutationStatus.COMPLETED,
+        idempotency_key=stored_request.context.idempotency_key,
+        payload_ref=_payload_ref(stored_request.snapshot),
+        created_at=_fixed_time(seconds=5),
+        updated_at=_fixed_time(seconds=6),
+        completed_at=_fixed_time(seconds=6),
+    )
+    _seed(rig, journal, stored_request.to_intent(), stored_request.sku_request,
+          stored_request.initial_hero_version_intent)
+    # 同一 mutation_id/意图，但请求不再携带 Hero 意图 → 语义漂移冲突。
+    request = _apply_request(context=_context(idempotency_key="ik-h1"))
+    with pytest.raises(ConflictError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"reason": "unexpected_stored_hero_intent"}
+    assert rig.files.stages == []
+    assert rig.clock.calls == []
+    assert rig.uow.create_calls == []
+
+
+def test_replay_with_hero_but_stored_none_conflicts_before_dispatch() -> None:
+    """既有 mutation 无 Hero 行而请求携带 Hero 意图：稳定冲突（不静默补齐）。"""
+    _, rig = _build_rig()
+    request = _hero_request(context=_context(idempotency_key="ik-h2"))
+    journal = _journal_record(
+        status=MutationStatus.COMPLETED,
+        idempotency_key=request.context.idempotency_key,
+        payload_ref=_payload_ref(request.snapshot),
+        created_at=_fixed_time(seconds=5),
+        updated_at=_fixed_time(seconds=6),
+        completed_at=_fixed_time(seconds=6),
+    )
+    _seed(rig, journal, request.to_intent(), request.sku_request)  # 无 Hero 行
+    with pytest.raises(ConflictError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"reason": "missing_stored_hero_intent"}
+    assert rig.files.stages == []
+    assert rig.clock.calls == []
+    assert rig.uow.create_calls == []
+
+
+def test_replay_with_different_hero_intent_conflicts_before_dispatch() -> None:
+    """既有终态重放时 Hero 意图不同（版本名/绑定漂移）→ 稳定冲突。"""
+    _, rig = _build_rig()
+    stored_request = _hero_request(context=_context(idempotency_key="ik-h3"))
+    journal = _journal_record(
+        status=MutationStatus.COMPLETED,
+        idempotency_key=stored_request.context.idempotency_key,
+        payload_ref=_payload_ref(stored_request.snapshot),
+        created_at=_fixed_time(seconds=5),
+        updated_at=_fixed_time(seconds=6),
+        completed_at=_fixed_time(seconds=6),
+    )
+    _seed(rig, journal, stored_request.to_intent(), stored_request.sku_request,
+          stored_request.initial_hero_version_intent)
+    different = _hero_request(
+        context=_context(idempotency_key="ik-h3"),
+        mutation_id="mut-0001",
+    )
+    tampered = replace(different.initial_hero_version_intent,
+                       version_name="Otra-versión")
+    different = replace(different, initial_hero_version_intent=tampered)
+    with pytest.raises(ConflictError) as exc:
+        rig.executor.execute(different)
+    assert exc.value.details == {"reason": "hero_intent_mismatch"}
+    assert rig.files.stages == []
+    assert rig.uow.create_calls == []
+    assert len(rig.uow.finalize_calls) == 0
+
+
+def test_stored_corrupt_hero_intent_fails_closed_before_dispatch() -> None:
+    """既有 mutation 的持久 Hero 行损坏：ConfigurationError（不猜测、不重放）。"""
+    _, rig = _build_rig()
+    stored_request = _hero_request(context=_context(idempotency_key="ik-h4"))
+    journal = _journal_record(
+        status=MutationStatus.COMPLETED,
+        idempotency_key=stored_request.context.idempotency_key,
+        payload_ref=_payload_ref(stored_request.snapshot),
+        created_at=_fixed_time(seconds=5),
+        updated_at=_fixed_time(seconds=6),
+        completed_at=_fixed_time(seconds=6),
+    )
+    _seed(rig, journal, stored_request.to_intent(), stored_request.sku_request,
+          stored_request.initial_hero_version_intent)
+    rig.sku_intents.hero_corrupt.add("mut-0001")
+    with pytest.raises(ConfigurationError) as exc:
+        rig.executor.execute(stored_request)
+    assert exc.value.details == {"reason": "corrupt_stored_hero_intent"}
+    assert rig.files.stages == []
+    assert rig.uow.create_calls == []
+
+
+class _SkuOnlyRepository:
+    """只读 SKU 面（既有/离线迁移栈的仓储形状；无 Hero 读取面）。"""
+
+    def get(self, mutation_id: str) -> SkuAllocationRequest | None:
+        return None
+
+
+def _base_repo_rig() -> SimpleNamespace:
+    trace: list[tuple[str, object]] = []
+    lock = _FakeWriteLock(trace)
+    probe = lambda: lock.held
+    gate = _FakeWriteGate(trace, probe)
+    clock = _FakeClock(trace, probe, [_fixed_time(seconds=10), _fixed_time(seconds=20)])
+    store: dict[str, MutationJournalRecord] = {}
+    journal = _FakeJournalRepository(trace, probe, store)
+    intents = _FakeIntentRepository(trace, probe)
+    sku_intents = _SkuOnlyRepository()
+    files = _FakeFileRepository(trace, probe)
+    revisions = _FakeRevisionRepository(trace, probe)
+    uow = _FakeProductApplyUnitOfWork(trace, probe, store, intents.intents, {}, {})
+    precondition = _FakePreconditionChecker(trace, probe)
+    executor = ProductApplyExecutor(
+        write_lock=lock,
+        maintenance_gate=gate,
+        journal_repository=journal,
+        intent_repository=intents,
+        product_apply_intent_repository=sku_intents,
+        revision_metadata_repository=revisions,
+        snapshot_repository=files,
+        unit_of_work=uow,
+        precondition_checker=precondition,
+        clock=clock,
+    )
+    return SimpleNamespace(executor=executor, files=files, uow=uow,
+                           clock=clock, journal=journal)
+
+
+def test_hero_request_on_legacy_base_repository_fails_closed() -> None:
+    """仓储无 Hero 读取面时携带 Hero 的请求必须 ConfigurationError（不静默丢弃）。"""
+    rig = _base_repo_rig()
+    request = _hero_request()
+    with pytest.raises(ConfigurationError) as exc:
+        rig.executor.execute(request)
+    assert exc.value.details == {"reason": "hero_intent_repository_required"}
+    assert rig.files.stages == []
+    assert rig.uow.create_calls == []
+    assert rig.clock.calls == []
+
+
+def test_legacy_base_repository_without_hero_keeps_old_behavior() -> None:
+    """仓储无 Hero 读取面 + 无 Hero 请求：既有 Product Apply 行为完全不变。"""
+    rig = _base_repo_rig()
+    result = rig.executor.execute(_apply_request())
+    assert result.replayed is False
+    assert result.status is MutationStatus.COMPLETED
+    assert len(rig.uow.finalize_calls) == 1
+    # 锁外 best-effort 清理照常。
+    assert rig.files.discarded

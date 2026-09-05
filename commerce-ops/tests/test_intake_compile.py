@@ -1776,3 +1776,36 @@ def test_compile_source_is_pure() -> None:
     assert "compile_intake_apply" in source
     assert "product_from_dict" in source
     assert "ProductValidator" in source
+
+
+# ================================================================ S3-03D1a 请求携带同一 Hero 意图
+
+
+def test_prepared_apply_request_carries_the_same_hero_intent() -> None:
+    """编译输出：ProductApplyRequest 携带与 PreparedIntakeApply 同一个初始 Hero
+    意图（S3-03D pending 透传的基础）。"""
+    prepared = compile_ok()
+    assert prepared.apply_request.initial_hero_version_intent is prepared.hero_version_intent
+    assert prepared.apply_request.initial_hero_version_intent == prepared.hero_version_intent
+
+
+def test_prepared_apply_requires_request_carries_hero_intent() -> None:
+    """PreparedIntakeApply 交叉校验：apply_request 缺失（None）或携带不同 Hero
+    意图均 fail-closed（计划与请求内意图不得分叉）。"""
+    from dataclasses import replace
+
+    ok = compile_ok()
+    no_hero = replace(ok.apply_request, initial_hero_version_intent=None)
+    with pytest.raises(InvalidArgumentError) as exc:
+        _clone_prepared(ok, apply_request=no_hero)
+    assert exc.value.details["reason"] == _REASON_HERO_INTENT_INVALID
+    other_intent = InitialHeroVersionIntent(
+        hero_version_id=ok.hero_version_id,
+        product_key=ok.product_key,
+        version_name="Otra-versión",
+        bindings=ok.hero_version_intent.bindings)
+    drift = replace(ok.apply_request,
+                    initial_hero_version_intent=other_intent)
+    with pytest.raises(InvalidArgumentError) as exc:
+        _clone_prepared(ok, apply_request=drift)
+    assert exc.value.details["reason"] == _REASON_HERO_INTENT_INVALID
