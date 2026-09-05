@@ -1,6 +1,6 @@
-"""``commerce_ops.application.intake``：Intake Session / Proposal 纯 Application 层（S3-03A）。
+"""``commerce_ops.application.intake``：Intake Session / Proposal 纯 Application 层（S3-03A + S3-03C）。
 
-本包冻结 V2 S3-03 第一步（plans/2026-09-05-v2-s3-03-proposal-review-apply-contract.md）：
+本包冻结 V2 S3-03 第一步与第三步（plans/2026-09-05-v2-s3-03-proposal-review-apply-contract.md）：
 
 - ``contracts``：IntakeSession / ProposalDraft / DraftStyle / DraftVariant /
   ProposalField / 证据 / 受控值 等**不可变 DTO**（构造即 fail-closed）、固定枚举、
@@ -11,10 +11,14 @@
   拒绝、成功整体替换）、Style / Variant / 媒体 / 字段编辑、显式合并拆分、
   Product Type 切换（NEEDS_REGENERATION）、Apply 生命周期（begin_apply /
   mark_applied / abandon）与结构诊断。
+- ``compile``：纯确定性 Proposal 编译器（S3-03C）—— REVIEW Session + 显式
+  正式身份/代码映射 + 脱敏媒体事实 → ``PreparedIntakeApply``（ProductApplyRequest
+  + InitialHeroVersionIntent + cleanup refs）；只做校验与纯转换，零持久化。
 
-本层只用 Python 标准库 + 已冻结 ``application.contracts``；**不依赖**
-infrastructure / product_ingest / web / worker / SQLite / 渠道 / AI 实现。
-公开符号在此显式导出；子模块细节不属公共面。
+本层只用 Python 标准库 + 已冻结 ``application.contracts`` / ``application.product``
+与 ``core.v2`` / ``core.product_types`` public API；**不依赖** infrastructure /
+product_ingest / web / worker / SQLite / 渠道 / AI 实现。公开符号在此显式导出；
+子模块细节不属公共面。
 """
 
 from __future__ import annotations
@@ -26,8 +30,23 @@ from commerce_ops.application.contracts.errors import (  # 共享稳定错误类
     NotFoundError,
 )
 
-from . import codec, contracts, review
+from . import codec, compile, contracts, review
 from .codec import canonical_object_text, decode_session, encode_session
+from .compile import (
+    CleanupRef,
+    HeroVersionBinding,
+    InitialHeroVersionIntent,
+    IntakeCompileRequest,
+    IntakeIdentityPlan,
+    MediaFact,
+    PreparedIntakeApply,
+    ProductKeyAllocator,
+    ProductTypeResolver,
+    SnapshotFactory,
+    StyleIdentity,
+    VariantIdentity,
+    compile_intake_apply,
+)
 from .contracts import (
     AiRunAudit,
     AiRunAuditStatus,
@@ -85,7 +104,7 @@ __all__ = [
     "contracts",
     "codec",
     "review",
-    # enums / DTO / Repository Port
+    "compile",    # enums / DTO / Repository Port
     "IntakeSessionStatus",
     "Confidence",
     "MediaRole",
@@ -138,6 +157,20 @@ __all__ = [
     "abandon_session",
     "diagnose_structure",
     "StructureIssue",
+    # compile（S3-03C 纯确定性编译器）
+    "compile_intake_apply",
+    "IntakeCompileRequest",
+    "IntakeIdentityPlan",
+    "StyleIdentity",
+    "VariantIdentity",
+    "MediaFact",
+    "ProductTypeResolver",
+    "ProductKeyAllocator",
+    "SnapshotFactory",
+    "InitialHeroVersionIntent",
+    "HeroVersionBinding",
+    "PreparedIntakeApply",
+    "CleanupRef",
     # 共享错误类（稳定；与 application.contracts.errors 同一对象）
     "InvalidArgumentError",
     "InvalidStateError",
