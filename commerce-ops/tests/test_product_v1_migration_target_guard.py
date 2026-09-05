@@ -239,6 +239,29 @@ class TestUnknownDatabaseContent:
             _guard(paths, database).inspect(_expectation())
         assert exc.value.details["reason"] in ("unknown_target_content", "corrupt_target")
 
+    def test_intake_row_without_run_rejected(self, tmp_path: Path, monkeypatch) -> None:
+        """NEW_EMPTY：intake_sessions 存在任何行（交互入库运行态）→ unknown_rows。
+
+        离线迁移目标必须零 Intake 行；v7 迁移新增的 intake_sessions 是交互入库
+        运行态，不能与离线迁移目标混用——即使没有 migration run 证据也拒绝。
+        """
+        paths, database = self._prepared(tmp_path, monkeypatch)
+        conn = database.connect()
+        try:
+            with database.transaction(conn):
+                conn.execute(
+                    "INSERT INTO intake_sessions (session_id, version, mutation_id,"
+                    " canonical_document) VALUES ('sess-0001', 0, NULL, x'7b7d')"
+                )
+        finally:
+            conn.close()
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_rows"
+        # 零写：guard 只读复核后仍未触碰任何业务行。
+        assert _count(database, "intake_sessions") == 1
+        assert _count(database, "migration_run_intents") == 0
+
 
 class TestMatchingRun:
     def _store_run(self, database: SQLiteDatabase, expectation: TargetExpectation) -> None:
@@ -288,6 +311,29 @@ class TestMatchingRun:
         altered = TE(run=rerun, target_data_root=paths.data_root, items=(item,), products=expectation.products)
         inspection = _guard(paths, database).inspect(altered)
         assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    def test_matching_run_with_intake_row_rejected(self, tmp_path: Path, monkeypatch) -> None:
+        """MATCHING_RUN：单 run 目标混入 intake_sessions 行 → unknown_rows。
+
+        续跑目标必须零 Intake 行：离线迁移目标与交互入库运行态不得混用，即使
+        该 run 的 evidence 完全匹配也必须拒绝。
+        """
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation()
+        self._store_run(database, expectation)
+        conn = database.connect()
+        try:
+            with database.transaction(conn):
+                conn.execute(
+                    "INSERT INTO intake_sessions (session_id, version, mutation_id,"
+                    " canonical_document) VALUES ('sess-0001', 0, NULL, x'7b7d')"
+                )
+        finally:
+            conn.close()
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
 
     def test_identity_conflict_raises(self, tmp_path: Path, monkeypatch) -> None:
         paths, database = _create_target(tmp_path, monkeypatch)
@@ -539,5 +585,5 @@ class TestEmptyDatabaseBootstrappable:
         assert inspection.verdict == TargetVerdict.NEW_EMPTY
         # 幂等引导收敛：migrate 后 guard 仍判 NEW_EMPTY（业务零写）。
         MigrationTargetBootstrapperImpl(paths, database).ensure_initialized()
-        assert _count(database, "schema_migrations") == 6
+        assert _count(database, "schema_migrations") == 7
         assert _guard(paths, database).inspect(_expectation()).verdict == TargetVerdict.NEW_EMPTY

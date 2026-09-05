@@ -109,7 +109,9 @@ _STAGING_FILES: Final[frozenset[str]] = frozenset(
     {"artifact.json", "product.json", "media-manifest.json"}
 )
 
-#: schema_migrations 之外的期望业务表（迁移 1..6 固定词表）。
+#: schema_migrations 之外的期望业务表（迁移 1..7 固定词表）。
+#: migration 7 的 ``intake_sessions`` 属交互入库运行态，可被当前软件识别为合法
+#: schema 表，但不得与离线迁移目标混用（NEW_EMPTY/MATCHING_RUN 均要求零行）。
 _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
     {
         "schema_migrations",
@@ -124,6 +126,7 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "product_apply_intents",
         "migration_run_intents",
         "migration_product_evidence",
+        "intake_sessions",
     }
 )
 
@@ -600,6 +603,8 @@ class MigrationTargetSqliteFilesGuard:
             "sku_product_allocations",
             "sku_assignments",
             "migration_product_evidence",
+            # 交互入库运行态：NEW_EMPTY 目标不得携带任何 Intake 行。
+            "intake_sessions",
         )
         for table in empty_tables:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
@@ -638,6 +643,13 @@ class MigrationTargetSqliteFilesGuard:
         # SKU 归属：按 product_key → product_id **精确配对**校验（不是独立集合）。
         self._require_sku_rows(conn, expected_by_key)
         self._require_audit_rows(conn, mutation_ids)
+        # MATCHING_RUN 续跑目标同样零 Intake 行：离线迁移目标不得与交互入库运行态混用。
+        self._require_no_intake_rows(conn)
+
+    def _require_no_intake_rows(self, conn: sqlite3.Connection) -> None:
+        row = conn.execute("SELECT count(*) FROM intake_sessions").fetchone()
+        if int(row[0]) != 0:
+            _conflict(reason=R_UNKNOWN_ROWS, message="intake sessions must not mix with an offline migration target")
 
     def _require_journal_rows(self, conn: sqlite3.Connection, mutation_ids: set[str]) -> None:
         rows = conn.execute("SELECT mutation_id, operation FROM mutation_journal").fetchall()
