@@ -245,7 +245,7 @@ def db_path(tmp_path, monkeypatch):
 @pytest.fixture
 def repo(db_path) -> SQLiteIntakeSessionRepository:
     database = SQLiteDatabase(db_path)
-    assert database.migrate() == (1, 2, 3, 4, 5, 6, 7)
+    assert database.migrate() == (1, 2, 3, 4, 5, 6, 7, 8)
     return SQLiteIntakeSessionRepository(database)
 
 
@@ -758,7 +758,7 @@ def test_storage_failure_is_safe_and_hides_path(tmp_path, monkeypatch) -> None:
 def test_concurrent_linear_cas_exactly_one_writer_wins(db_path) -> None:
     """两个线程以相同 expected_version 竞争 save → 恰好一个成功、另一个稳定冲突。"""
     database = SQLiteDatabase(db_path)
-    assert database.migrate() == (1, 2, 3, 4, 5, 6, 7)
+    assert database.migrate() == (1, 2, 3, 4, 5, 6, 7, 8)
     repo_a = SQLiteIntakeSessionRepository(SQLiteDatabase(db_path))
     repo_b = SQLiteIntakeSessionRepository(SQLiteDatabase(db_path))
     v0 = _draft()

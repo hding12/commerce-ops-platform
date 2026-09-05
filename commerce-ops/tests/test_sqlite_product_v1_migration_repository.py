@@ -72,7 +72,7 @@ def db_path(tmp_path, monkeypatch):
 
 def _repo(db_path) -> SQLiteMigrationEvidenceRepository:
     database = SQLiteDatabase(db_path)
-    assert database.migrate() == (1, 2, 3, 4, 5, 6, 7)
+    assert database.migrate() == (1, 2, 3, 4, 5, 6, 7, 8)
     return SQLiteMigrationEvidenceRepository(database)
 
 
