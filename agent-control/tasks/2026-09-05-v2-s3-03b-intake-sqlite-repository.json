@@ -1,0 +1,51 @@
+{
+  "task_id": "2026-09-05-v2-s3-03b-intake-sqlite-repository",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-05-v2-s3-03b-intake-sqlite-repository",
+  "objective": "实现 S3-03B Intake Session 的 SQLite migration 7 与 Repository：canonical JSON 单行存储、线性 CAS、mutation_id 查询、损坏数据 fail-closed；不得实现编译、Apply、Web、Worker 或清理。",
+  "mode": "implementation",
+  "thinking_level": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/intake_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_intake_schema_migration.py",
+    "commerce-ops/tests/test_sqlite_intake_repository.py",
+    "commerce-ops/tests/test_sqlite_database.py",
+    "commerce-ops/tests/test_sku_schema_migration.py",
+    "commerce-ops/tests/test_product_apply_schema_migration.py",
+    "commerce-ops/tests/test_product_v1_migration_run_schema.py",
+    "commerce-ops/tests/test_product_apply_recovery.py",
+    "commerce-ops/tests/test_sqlite_product_v1_migration_repository.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "**/workspace",
+    "**/secrets",
+    "**/.env",
+    "product-ingest",
+    "product-core",
+    "commerce-ops/src/commerce_ops/application/intake",
+    "commerce-ops/src/commerce_ops/web",
+    "commerce-ops/src/commerce_ops/worker",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "plans",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_intake_schema_migration.py commerce-ops/tests/test_sqlite_intake_repository.py commerce-ops/tests/test_sqlite_database.py commerce-ops/tests/test_sku_schema_migration.py commerce-ops/tests/test_product_apply_schema_migration.py commerce-ops/tests/test_product_v1_migration_run_schema.py commerce-ops/tests/test_product_apply_recovery.py commerce-ops/tests/test_sqlite_product_v1_migration_repository.py",
+    "uv run --project commerce-ops python -m compileall -q commerce-ops/src/commerce_ops/infrastructure/sqlite",
+    "git diff --check",
+    "git status --short"
+  ],
+  "acceptance_criteria": [
+    "migration 7 连续追加 intake_sessions 表；session_id 主键，mutation_id 在非空时唯一，version 非负，canonical_document 为非空 BLOB/TEXT，迁移整批原子且重复执行幂等。",
+    "SQLiteIntakeSessionRepository 实现 S3-03A IntakeSessionRepository Protocol；create 仅接受 version=0 的 DRAFT Session，重复 session_id 返回稳定 ConflictError。",
+    "save 必须在 BEGIN IMMEDIATE 内执行线性 CAS：数据库版本等于 expected_version 且传入 session.version 恰为 expected_version+1；冲突、跳版本、回退、session_id 不存在均零写入。",
+    "mutation_id 与 canonical 文档解码结果严格一致；get_by_mutation_id 在 APPLYING 即可命中，唯一冲突 fail-closed。",
+    "读取坏 JSON、非 canonical JSON、未知字段/enum、不变量破坏、列与文档身份或版本不一致一律 ConfigurationError，禁止自动修复或静默跳过。",
+    "SQLite 异常转换为安全稳定错误，公开 message/details 不回显文档、输入文本、模型 raw_text 或数据库路径。",
+    "更新 migration 7 导致的既有 schema 版本断言，但不得改变旧 migration checksum 或旧表语义；相关回归全绿。",
+    "没有读取或修改正式 state、secrets、媒体和禁止路径；交付修改清单、测试退出码、风险与未完成项。"
+  ]
+}

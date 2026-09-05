@@ -1,0 +1,47 @@
+{
+  "task_id": "2026-09-05-v2-s3-03c-intake-compiler",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-05-v2-s3-03c-intake-compiler",
+  "objective": "实现 S3-03C 纯确定性 Proposal 编译器：把 REVIEW Intake Session、显式正式身份/代码和脱敏媒体证据编译为 PreparedIntakeApply（ProductApplyRequest + InitialHeroVersionIntent + cleanup refs），只做校验与纯转换，零持久化。",
+  "mode": "implementation",
+  "thinking_level": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/intake/compile.py",
+    "commerce-ops/src/commerce_ops/application/intake/__init__.py",
+    "commerce-ops/tests/test_intake_compile.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "**/workspace",
+    "**/secrets",
+    "**/.env",
+    "product-ingest",
+    "product-core",
+    "commerce-ops/src/commerce_ops/application/intake/contracts.py",
+    "commerce-ops/src/commerce_ops/application/intake/codec.py",
+    "commerce-ops/src/commerce_ops/application/intake/review.py",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/src/commerce_ops/web",
+    "commerce-ops/src/commerce_ops/worker",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "plans",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_intake_compile.py commerce-ops/tests/test_intake_contracts.py commerce-ops/tests/test_intake_codec.py commerce-ops/tests/test_intake_review.py commerce-ops/tests/test_product_apply_domain.py commerce-ops/tests/test_revision_adapter.py",
+    "uv run --project commerce-ops python -m compileall -q commerce-ops/src/commerce_ops/application/intake",
+    "git diff --check",
+    "git status --short"
+  ],
+  "acceptance_criteria": [
+    "公开不可变 DTO/Protocol 明确表达编译请求、临时 Style/Variant 到正式 ID/key/SKU code 的映射、脱敏媒体事实、InitialHeroVersionIntent、cleanup refs 与 PreparedIntakeApply；repr 不泄漏动态内容。",
+    "只接受 REVIEW Session；source_revision_id 对首次新商品必须为 None；Proposal errors 必须为空；存在 warnings 时必须 warnings_confirmed=true；其它状态或遗漏确认均在任何 Port 写调用前拒绝。",
+    "Product Type Registry 必须按 product_type_key+adapter_version 精确命中；正式 product_key 由注入的确定性 key allocator/registry 根据 candidate 解析，正式 product/style/variant/revision/mutation 身份与 SKU feature code 只来自显式输入或确定性 Port，不由 AI 或时钟生成。",
+    "ProposalField.value_json 被严格解释为 product-core canonical FieldValue 文档；构建完整 core.v2 Product 后通过 ProductValidator + 精确 ProductTypeDefinition 校验，所有错误稳定且不回显业务正文。",
+    "每个活动 Variant 恰好 1 张 hero 且至少 1 张 detail；媒体 ID 必须在显式脱敏媒体表中唯一解析为 sha256/filename/format/width/height，生成 ProductMediaEvidence 并执行最小边、方向、格式及 Product Type 媒体要求校验。",
+    "Product Revision 通过注入的 ProductCoreRevisionAdapter 兼容 snapshot factory 生成，不复制 revision codec；ProductApplyRequest 与 SkuAllocationRequest 覆盖全部活动 Variant，SKU 初始只分配身份，不包含库存且不读取价格/成本/发布决定。",
+    "InitialHeroVersionIntent 使用审核稿命名并为每个活动 Variant 保存恰好一个内容寻址 hero 绑定；它独立于严格 Product Revision manifest，Stage 4 之前不实现版本切换/编辑/归档/渠道发送。",
+    "编译纯只读、确定、无文件/SQLite/网络/环境访问；相同输入结果相等；失败不产生任何持久化或半状态。",
+    "没有读取或修改正式 state、secrets、媒体和禁止路径；交付修改清单、测试退出码、风险与未完成项。"
+  ]
+}
