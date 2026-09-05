@@ -170,6 +170,15 @@ S3-03D 的组合服务顺序固定：
 任何失败都不得清理临时资料。若 Product Apply 已成功而 Session 终态记录失败，恢复
 必须通过 mutation journal 重放后补记 APPLIED，不能再次创建 Product/SKU。
 
+`REVIEW -> APPLYING` 的同一次 CAS 还必须保存最小 Apply 计划检查点：已分配的
+`product_key`、`revision_id`、`hero_version_id` 与覆盖 Product snapshot、SKU intent、
+Hero intent、mutation/context 的 canonical `apply_plan_sha256`。这是为了封闭“Session
+已进入 APPLYING、Product pending 尚未落库”之间的崩溃窗口：此时重试必须以保存的
+`product_key` 重建计划并严格核对哈希，不能再次运行可产生不同后缀的 key 分配结果。
+APPLYING/APPLIED 均保留该检查点；不同正式身份、不同计划哈希或不同
+mutation/idempotency 的重试一律在任何正式写入前冲突。该检查点不包含价格、库存、
+成本、发布决定、媒体 bytes、原始自然语言或模型 raw text。
+
 ### 7.1 S3-03D 最小持久化边界
 
 S3-03D 只增加首次入库不可缺少的主图版本持久化，不提前实现 Stage 4 的克隆、编辑、

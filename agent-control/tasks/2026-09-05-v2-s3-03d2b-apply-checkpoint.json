@@ -1,0 +1,43 @@
+{
+  "task_id": "2026-09-05-v2-s3-03d2b-apply-checkpoint",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-05-v2-s3-03d2b-apply-checkpoint",
+  "objective": "收紧 IntakeSession 的 APPLYING/APPLIED 持久身份：在 REVIEW 到 APPLYING 的单次 CAS 中保存 product/revision/hero 正式身份与 canonical Apply 计划 SHA-256，使 Product pending 落库前崩溃后的重试仍只能重建同一计划；不得实现编排服务或正式 Product 写入。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/intake/contracts.py",
+    "commerce-ops/src/commerce_ops/application/intake/codec.py",
+    "commerce-ops/src/commerce_ops/application/intake/review.py",
+    "commerce-ops/src/commerce_ops/application/intake/__init__.py",
+    "commerce-ops/tests/test_intake_contracts.py",
+    "commerce-ops/tests/test_intake_codec.py",
+    "commerce-ops/tests/test_intake_review.py",
+    "commerce-ops/tests/test_sqlite_intake_repository.py",
+    "commerce-ops/tests/test_intake_compile.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/application/intake/compile.py",
+    "commerce-ops/src/commerce_ops/application/product/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "product-core/**",
+    "product-ingest/**"
+  ],
+  "verification_commands": [
+    "env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s3d2b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s3d2b-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_contracts.py commerce-ops/tests/test_intake_codec.py commerce-ops/tests/test_intake_review.py commerce-ops/tests/test_sqlite_intake_repository.py commerce-ops/tests/test_intake_compile.py",
+    "python -m compileall -q commerce-ops/src/commerce_ops/application/intake",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "IntakeSession 增加 hero_version_id 与 apply_plan_sha256，并把现有 product_key/revision_id 从仅 APPLIED 调整为 APPLYING/APPLIED 的持久计划身份；四项在 APPLYING/APPLIED 必须成套存在，其余状态必须全为空。",
+    "apply_plan_sha256 只接受 64 位小写十六进制且不归一化；所有非法组合 fail-closed，错误 details 仅含稳定 field/reason，不回显动态值。",
+    "begin_apply 必须显式接收 product_key、revision_id、hero_version_id、apply_plan_sha256，并与 mutation_id/idempotency_key 在一次不可变 version+1 变更中固定；mark_applied 只允许把与已固定 product_key/revision_id 完全一致的结果转为 APPLIED，不得替换计划身份。",
+    "canonical Session codec 明确保存四项，旧 REVIEW/DRAFT 等无 Apply 身份文档继续可解码；旧 APPLYING/APPLIED 文档缺计划检查点必须 fail-closed，不猜测补值。SQLite repository 无 schema 变化并保持 CAS。",
+    "更新所有既有 fixture 与测试，覆盖 APPLYING 崩溃检查点 roundtrip、身份或哈希漂移、APPLIED 保留检查点、其它状态夹带字段、mark_applied 替换攻击；不实现 Product 执行、媒体复制、清理或 Web。",
+    "只修改 allowlist；无网络、无生产写入；定向测试、相关仓储测试和 diff check 通过。"
+  ]
+}
