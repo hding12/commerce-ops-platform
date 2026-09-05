@@ -10,9 +10,9 @@
 - ``ProposalField.value_json`` 严格解释为 product-core canonical FieldValue
   文档：装配完整 canonical product dict → ``product_from_dict`` 严格解析 →
   ``ProductValidator`` + 精确 Definition 全量校验（错误稳定、不回显业务正文）。
-- 身份纪律：正式 product/style/variant/revision/mutation 身份与 SKU 特征代码
-  全部来自显式 ``IntakeIdentityPlan`` / 注入 Port；AI 临时 ID 只作为映射键
-  （覆盖不足/重复/多余 fail-closed）。
+- 身份纪律：正式 product/style/variant/revision/mutation/hero_version 身份与
+  SKU 特征代码全部来自显式 ``IntakeIdentityPlan`` / 注入 Port；AI 临时 ID 只作
+  为映射键（覆盖不足/重复/多余 fail-closed）。
 - 媒体：每活动 Variant 恰 1 hero 且 ≥1 detail；媒体 ID 在脱敏 ``MediaFact``
   表中唯一解析（sha256/filename/format/width/height）；``ProductMediaEvidence``
   生成 + 最小边/方向/格式/Definition 媒体门槛校验（缺 hero/detail、重复
@@ -21,8 +21,14 @@
   生成（真实 adapter + product-core codec decode 往返一致）；不复制 revision
   codec。``ProductApplyRequest`` 覆盖全量活动 Variant；SKU basis 事实 = Product
   canonical 维度、代码成对；不含库存/价格/成本/发布决定。
-- ``InitialHeroVersionIntent`` 使用审核稿命名，每活动 Variant 恰一条内容寻址
-  hero 绑定且独立于严格 Revision manifest。
+- ``InitialHeroVersionIntent`` 自包含正式 ``hero_version_id`` / ``product_key``
+  + 审核稿命名 + 每活动 Variant 恰一条内容寻址 hero 绑定，独立于严格 Revision
+  manifest；``PreparedIntakeApply`` 构造时全交叉校验 intent 的 hero/product 身份
+  与 ``ProductApplyRequest`` 一致。
+- 初始主图版本名在纯编译阶段执行 V2 10.3 规则：严格 1–60 字符、仅 Unicode
+  字母/数字/``-``/``_``、拒绝一切 Unicode 空白；不 strip/不 normalize；中文与
+  西语重音字母正例通过，空格/全角空格/Tab/换行/标点/超长负例稳定拒绝且不回显
+  名称。
 - 编译纯只读、确定性（相同输入结果相等）；编译失败抛稳定 commerce-ops 错误且
   零半状态；DTO/异常 repr 不泄漏动态内容；源码不含 IO/网络/环境/时间/随机 token。
 
@@ -53,6 +59,7 @@ from core.product_types import (
     TextConstraint,
     UniquenessPolicy,
 )
+from core.product_types.validator import ProductMediaEvidence
 from core.v2.enums import DimensionKey, FieldScope, FieldState
 from core.v2.fields import FormalText
 from core.v2.serialization import product_to_dict
@@ -88,6 +95,7 @@ from commerce_ops.application.intake import (
 )
 from commerce_ops.application.intake.compile import (
     CleanupRef,
+    HeroVersionBinding,
     InitialHeroVersionIntent,
     IntakeCompileRequest,
     IntakeIdentityPlan,
@@ -95,6 +103,9 @@ from commerce_ops.application.intake.compile import (
     PreparedIntakeApply,
     StyleIdentity,
     VariantIdentity,
+    _REASON_HERO_INTENT_INVALID,
+    _REASON_HERO_VERSION_NAME_INVALID,
+    _REASON_IDENTITY_CONFLICT,
     _REASON_IDENTITY_DUPLICATE,
     _REASON_IDENTITY_MISSING,
     _REASON_MEDIA_DUPLICATE_ID,
@@ -411,6 +422,7 @@ def identity_plan(
     *,
     product_id: str = "p-9001",
     revision_id: str = "rev-9001",
+    hero_version_id: str = "hero-9001",
     styles: tuple[StyleIdentity, ...] | None = None,
     variants: tuple[VariantIdentity, ...] | None = None,
 ) -> IntakeIdentityPlan:
@@ -424,6 +436,7 @@ def identity_plan(
                             size_code="L"),
         )
     return IntakeIdentityPlan(product_id=product_id, revision_id=revision_id,
+                              hero_version_id=hero_version_id,
                               styles=styles, variants=variants)
 
 
@@ -449,10 +462,11 @@ def single_identity(
     *, variant_key: str = "rojo-m", color_code: str = "ROJ",
     size_code: str = "M", style_key: str = "DEFAULT",
     style_id: str = "s-9001", product_id: str = "p-9001",
-    revision_id: str = "rev-9001",
+    revision_id: str = "rev-9001", hero_version_id: str = "hero-9001",
 ) -> IntakeIdentityPlan:
     return IntakeIdentityPlan(
         product_id=product_id, revision_id=revision_id,
+        hero_version_id=hero_version_id,
         styles=(StyleIdentity("st_1", style_id, style_key),),
         variants=(VariantIdentity("va_1", "v-9001", variant_key,
                                   color_code=color_code,
@@ -852,6 +866,7 @@ def test_compile_identity_plan_rejects_duplicate_draft_ids() -> None:
     with pytest.raises(InvalidArgumentError) as exc:
         IntakeIdentityPlan(
             product_id="p-9001", revision_id="rev-9001",
+            hero_version_id="hero-9001",
             variants=(
                 VariantIdentity("va_1", "v-9001", "rojo-m"),
                 VariantIdentity("va_1", "v-9999", "otro"),
@@ -874,6 +889,7 @@ def test_compile_formal_identities_only_from_plan() -> None:
     assert product.product_id == "p-9001"
     assert prepared.revision_id == "rev-9001"
     assert prepared.mutation_id == "mut-9001"
+    assert prepared.hero_version_id == "hero-9001"
     assert prepared.apply_request.snapshot.revision_id == "rev-9001"
     style = product.styles[0]
     assert style.style_id == "s-9001"
@@ -885,6 +901,34 @@ def test_compile_formal_identities_only_from_plan() -> None:
                              default=str, ensure_ascii=False)
     assert "st_1" not in product_doc
     assert "va_1" not in product_doc
+
+
+def test_compile_identity_plan_requires_hero_version_id() -> None:
+    """``IntakeIdentityPlan`` 必须显式携带非空 hero_version_id（编译不生成）。"""
+    with pytest.raises(TypeError):
+        IntakeIdentityPlan(product_id="p-9001", revision_id="rev-9001")
+    for bad in ("", "   ", "hero\x00id", "hero\nid"):
+        with pytest.raises(InvalidArgumentError) as exc:
+            IntakeIdentityPlan(product_id="p-9001", revision_id="rev-9001",
+                               hero_version_id=bad)
+        assert exc.value.details["field"] == "hero_version_id"
+        assert exc.value.details["reason"] == _REASON_IDENTITY_CONFLICT
+        if bad:
+            assert bad not in json.dumps(exc.value.to_public(),
+                                         ensure_ascii=False)
+
+
+def test_compile_hero_version_id_only_from_plan() -> None:
+    """正式 hero_version_id 只来自显式计划；且不进严格 Revision 的私有字段。"""
+    plan = identity_plan(hero_version_id="hero-plan-77")
+    prepared = compile_ok(plan=plan)
+    assert prepared.hero_version_id == "hero-plan-77"
+    assert prepared.hero_version_intent.hero_version_id == "hero-plan-77"
+    assert prepared.hero_version_intent.product_key == prepared.product_key
+    revision_text = (
+        prepared.apply_request.snapshot.product_json.decode("utf-8")
+        + prepared.apply_request.snapshot.media_manifest_json.decode("utf-8"))
+    assert "hero-plan-77" not in revision_text
 
 
 # ---------------------------------------------------------------------------
@@ -1191,6 +1235,10 @@ def test_compile_hero_version_intent() -> None:
     intent = prepared.hero_version_intent
     assert isinstance(intent, InitialHeroVersionIntent)
     assert intent.version_name == "首版主图"
+    # intent 自包含正式 hero/product 身份（只来自计划；编译不生成）。
+    assert intent.hero_version_id == prepared.hero_version_id == "hero-9001"
+    assert intent.product_key == prepared.product_key == "calzas-rojas"
+    assert prepared.apply_request.product.product_key == intent.product_key
     # 每活动 Variant 恰一条内容寻址 hero 绑定（正式 variant_id + sha）
     assert [b.variant_id for b in intent.bindings] == ["v-9001", "v-9002"]
     assert [b.sha256 for b in intent.bindings] == [
@@ -1208,14 +1256,180 @@ def test_compile_hero_version_intent() -> None:
 
 def test_compile_hero_version_name_from_proposal() -> None:
     """intent 使用审核稿初始主图版本名（可编辑元数据，独立于严格 manifest）。"""
-    proposal = pproposal(initial_hero_version_name="Primera versión hero")
+    proposal = pproposal(initial_hero_version_name="Primera-versión-hero")
     prepared = compile_ok(proposal=proposal)
-    assert prepared.hero_version_intent.version_name == "Primera versión hero"
+    assert prepared.hero_version_intent.version_name == "Primera-versión-hero"
     # 版本名不进入严格 Revision 的 product.json / manifest。
-    assert "Primera versión hero" not in (
+    assert "Primera-versión-hero" not in (
         prepared.apply_request.snapshot.product_json.decode("utf-8")
         + prepared.apply_request.snapshot.media_manifest_json.decode("utf-8")
     )
+
+
+def test_compile_version_name_allows_unicode_letters_digits_hyphen_underscore() -> None:
+    """V2 10.3 名称规则正例：中文、西语重音、其它 Unicode 字母/数字、'-'、'_'。"""
+    cases = (
+        "首版主图",
+        "主图-v2_2026",
+        "Primera-versión-hero",
+        "Calzas-Ñublé-2026_01",
+        "Álbum-α-версия-١٢٣",
+        "a" * 60,
+    )
+    for name in cases:
+        prepared = compile_ok(
+            proposal=pproposal(initial_hero_version_name=name))
+        # 原样保留：不 strip、不归一化。
+        assert prepared.hero_version_intent.version_name == name
+
+
+def test_compile_version_name_rejects_whitespace_and_non_letter_chars() -> None:
+    """名称负例：一切 Unicode 空白、标点、emoji、组合变音符、超长——稳定拒绝且不回显。"""
+    cases = (
+        "Primera versión hero",   # 半角空格
+        "首版主图　v2",             # 全角空格 U+3000
+        "首版主图\xa0v2",           # 不换行空格 U+00A0
+        "首版主图\u2003v2",         # EM SPACE U+2003
+        "首版主图\tv2",             # Tab
+        "首版主图\nv2",             # 换行
+        "首版主图\rv2",             # CR
+        "首版主图\u2028v2",         # 行分隔符
+        "首版主图\u2029v2",         # 段分隔符
+        "首版主图.v1",              # ASCII 标点
+        "主图，v1",                 # CJK 标点
+        "首版主图！",                # 全角感叹号
+        "首版主图－v2",              # 全角 hyphen-minus
+        "封面✨",                   # emoji
+        "e\u0301-hero",            # 组合重音（非预组合字母）→ 拒绝
+        "a" * 61,                  # 超长 61
+    )
+    for name in cases:
+        proposal = pproposal(initial_hero_version_name=name)
+        with pytest.raises(InvalidArgumentError) as exc:
+            compile_ok(proposal=proposal)
+        assert exc.value.details["field"] == "version_name", name
+        assert exc.value.details["reason"] == _REASON_HERO_VERSION_NAME_INVALID, name
+        assert name not in json.dumps(exc.value.to_public(), ensure_ascii=False)
+
+
+def _make_intent(
+    *,
+    hero_version_id: str = "hero-9001",
+    product_key: str = "calzas-rojas",
+    version_name: object = "首版主图",
+) -> InitialHeroVersionIntent:
+    return InitialHeroVersionIntent(
+        hero_version_id=hero_version_id,
+        product_key=product_key,
+        version_name=version_name,  # type: ignore[arg-type]
+        bindings=(HeroVersionBinding(variant_id="v-9001",
+                                     sha256=sha_tag(1)),),
+    )
+
+
+def test_hero_intent_constructor_never_strips_or_normalizes_name() -> None:
+    """构造期不静默 strip/normalize：首尾空白、纯空白、空串与非字符串原样拒绝。"""
+    for bad in ("", "   ", "\t\n", " 首版主图", "首版主图 ", "首版主图　"):
+        with pytest.raises(InvalidArgumentError) as exc:
+            _make_intent(version_name=bad)
+        assert exc.value.details["field"] == "version_name"
+        assert exc.value.details["reason"] == _REASON_HERO_VERSION_NAME_INVALID
+        assert "首版主图" not in json.dumps(exc.value.to_public(),
+                                            ensure_ascii=False)
+    with pytest.raises(InvalidArgumentError) as exc:
+        _make_intent(version_name=123)  # type: ignore[arg-type]
+    assert exc.value.details["reason"] == _REASON_HERO_VERSION_NAME_INVALID
+    with pytest.raises(InvalidArgumentError) as exc:
+        _make_intent(hero_version_id="", product_key="calzas-rojas")
+    assert exc.value.details["field"] == "hero_version_id"
+    # 正例：不 strip、不归一化，保留原始文本。
+    assert _make_intent(version_name="首版主图").version_name == "首版主图"
+    assert _make_intent(version_name="a" * 60).version_name == "a" * 60
+
+
+def _clone_prepared(
+    prepared: PreparedIntakeApply, **overrides: object,
+) -> PreparedIntakeApply:
+    """以已编译计划为基础重建 PreparedIntakeApply（供交叉校验负例）。"""
+    kwargs: dict[str, object] = {
+        "session_id": prepared.session_id,
+        "mutation_id": prepared.mutation_id,
+        "product_key": prepared.product_key,
+        "revision_id": prepared.revision_id,
+        "hero_version_id": prepared.hero_version_id,
+        "apply_request": prepared.apply_request,
+        "hero_version_intent": prepared.hero_version_intent,
+        "media_evidence": prepared.media_evidence,
+        "cleanup_refs": prepared.cleanup_refs,
+    }
+    kwargs.update(overrides)
+    return PreparedIntakeApply(**kwargs)
+
+
+def test_prepared_apply_cross_validates_hero_and_product_identity() -> None:
+    """PreparedIntakeApply 全交叉校验：intent 的 hero/product 身份与 apply 完全一致。"""
+    ok = compile_ok()
+    assert _clone_prepared(ok) == ok
+
+    def intent(**overrides: object) -> InitialHeroVersionIntent:
+        base: dict[str, object] = {
+            "hero_version_id": ok.hero_version_id,
+            "product_key": ok.product_key,
+            "version_name": ok.hero_version_intent.version_name,
+            "bindings": ok.hero_version_intent.bindings,
+        }
+        base.update(overrides)
+        return InitialHeroVersionIntent(**base)  # type: ignore[arg-type]
+
+    # intent.hero_version_id 与顶层/计划身份不一致 → 阻断
+    with pytest.raises(InvalidArgumentError) as exc:
+        _clone_prepared(ok, hero_version_intent=intent(hero_version_id="hero-OTHER"))
+    assert exc.value.details["reason"] == _REASON_HERO_INTENT_INVALID
+    # intent.product_key 与 ProductApplyRequest.product_key 不一致 → 阻断
+    with pytest.raises(InvalidArgumentError) as exc:
+        _clone_prepared(ok, hero_version_intent=intent(product_key="otro-producto"))
+    assert exc.value.details["reason"] == _REASON_HERO_INTENT_INVALID
+    # 顶层 hero_version_id 与 intent 不一致 → 阻断
+    with pytest.raises(InvalidArgumentError) as exc:
+        _clone_prepared(ok, hero_version_id="hero-OTHER")
+    assert exc.value.details["reason"] == _REASON_HERO_INTENT_INVALID
+
+
+def test_prepared_apply_bindings_must_cover_active_variants_exactly() -> None:
+    """bindings 与 hero evidence 一一对应且必须恰好覆盖全量活动 Variant。"""
+    ok = compile_ok()
+
+    def intent(bindings: tuple[HeroVersionBinding, ...]) -> InitialHeroVersionIntent:
+        return InitialHeroVersionIntent(
+            hero_version_id=ok.hero_version_id,
+            product_key=ok.product_key,
+            version_name=ok.hero_version_intent.version_name,
+            bindings=bindings)
+
+    # 少一条（bindings 与 evidence 都不完整）→ 阻断
+    partial_evidence = ProductMediaEvidence(
+        hero_images=ok.media_evidence.hero_images[:1],
+        images=ok.media_evidence.images)
+    with pytest.raises(InvalidArgumentError) as exc:
+        _clone_prepared(
+            ok,
+            hero_version_intent=intent(ok.hero_version_intent.bindings[:1]),
+            media_evidence=partial_evidence)
+    assert exc.value.details["reason"] == _REASON_HERO_INTENT_INVALID
+    # 指向非活动/不存在 Variant（sha 与证据一致但 variant_id 漂移）→ 阻断
+    rogue = (ok.hero_version_intent.bindings[0],
+             HeroVersionBinding(variant_id="v-9999",
+                                sha256=ok.hero_version_intent.bindings[1].sha256))
+    with pytest.raises(InvalidArgumentError) as exc:
+        _clone_prepared(ok, hero_version_intent=intent(rogue))
+    assert exc.value.details["reason"] == _REASON_HERO_INTENT_INVALID
+    # 重复同一 Variant（顺序/内容与 evidence 不一致）→ 阻断
+    dup = (ok.hero_version_intent.bindings[0],
+           HeroVersionBinding(variant_id="v-9001",
+                              sha256=ok.hero_version_intent.bindings[1].sha256))
+    with pytest.raises(InvalidArgumentError) as exc:
+        _clone_prepared(ok, hero_version_intent=intent(dup))
+    assert exc.value.details["reason"] == _REASON_HERO_INTENT_INVALID
 
 
 def test_compile_duplicate_active_variant_identity_blocked() -> None:
@@ -1271,6 +1485,7 @@ def test_compile_named_multi_style_product() -> None:
     )
     plan = IntakeIdentityPlan(
         product_id="p-9101", revision_id="rev-9101",
+        hero_version_id="hero-9101",
         styles=(
             StyleIdentity("st_1", "s-9101", "deportivo", style_code="DEP"),
             StyleIdentity("st_2", "s-9102", "urbano", style_code="URB"),
@@ -1322,6 +1537,7 @@ def test_compile_no_dimension_product() -> None:
     )
     plan = IntakeIdentityPlan(
         product_id="p-9201", revision_id="rev-9201",
+        hero_version_id="hero-9201",
         styles=(StyleIdentity("st_1", "s-9201", "DEFAULT"),),
         variants=(VariantIdentity("va_1", "v-9201", "DEFAULT"),),
     )
@@ -1362,6 +1578,7 @@ def test_compile_named_style_without_code_blocked() -> None:
     )
     plan = IntakeIdentityPlan(
         product_id="p-9101", revision_id="rev-9101",
+        hero_version_id="hero-9101",
         styles=(
             StyleIdentity("st_1", "s-9101", "deportivo"),
             StyleIdentity("st_2", "s-9102", "urbano", style_code="URB"),
@@ -1403,6 +1620,7 @@ def test_compile_dimension_code_without_fact_blocked() -> None:
     )
     plan = IntakeIdentityPlan(
         product_id="p-9201", revision_id="rev-9201",
+        hero_version_id="hero-9201",
         styles=(StyleIdentity("st_1", "s-9201", "DEFAULT"),),
         variants=(VariantIdentity("va_1", "v-9201", "DEFAULT",
                                   color_code="ROJ"),),

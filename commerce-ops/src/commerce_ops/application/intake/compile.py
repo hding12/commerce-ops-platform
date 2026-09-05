@@ -5,8 +5,10 @@
 （媒体 ID → sha256/filename/format/width/height 事实表）编译为不可变
 ``PreparedIntakeApply``：既有 ``ProductApplyRequest``（core.v2 Product +
 首个 RevisionSnapshot + 全量活动 Variant ``SkuAllocationRequest``）、独立
-``InitialHeroVersionIntent``（审核稿版本名 + 每活动 Variant 恰一条内容寻址主图
-绑定）与成功后清理引用（``cleanup_refs``）。
+``InitialHeroVersionIntent``（**自包含正式 ``hero_version_id`` /
+``product_key``** + 审核稿版本名 + 每活动 Variant 恰一条内容寻址主图绑定）与
+成功后清理引用（``cleanup_refs``）。``PreparedIntakeApply`` 构造时对 intent 的
+hero/product 身份与 ``ProductApplyRequest`` 做全交叉校验。
 
 边界与纪律（plans/2026-09-05-v2-s3-03-proposal-review-apply-contract.md §6/§7）：
 
@@ -19,10 +21,15 @@
   必须为空；存在 warnings 时调用方必须显式 ``warnings_confirmed=true``。
 - **正式身份纪律**：正式 product_key 由注入的确定性 key allocator 根据
   ``product_key_candidate`` 解析（重复由 allocator 确定性追加序号，不由 AI /
-  时钟决定）；product/style/variant/revision/mutation 正式 ID、正式
-  style/variant key 与 SKU feature code（style_code/color_code/size_code）只
-  来自 ``IntakeIdentityPlan`` 显式已确认映射；AI 临时 ID（draft style/variant
+  时钟决定）；product/style/variant/revision/mutation/hero_version 正式 ID、
+  正式 style/variant key 与 SKU feature code（style_code/color_code/size_code）
+  只来自 ``IntakeIdentityPlan`` 显式已确认映射；AI 临时 ID（draft style/variant
   id、媒体 id）**只作为映射键**，从不进入正式 Product/Revision/SKU/证据。
+  初始主图 intent 自包含 ``hero_version_id``，不能在提交阶段临时发明正式身份。
+- **初始主图版本名规则（V2 10.3，编译期执行）**：``version_name`` 严格 1–60
+  字符；只允许 Unicode 字母/数字/``-``/``_``；拒绝一切 Unicode 空白（半/全角
+  空格、Tab/换行/CR、NBSP、行/段分隔符等）与标点/符号/组合变音符；**不 strip、
+  不 normalize**；错误详情不回显名称值。
 - **Product Type 精确命中**：经注入的 ``ProductTypeResolver`` 按
   ``(product_type_key, adapter_version)`` 精确解析；``sku_category_code`` 只来自
   Definition（Registry 权威值）。
@@ -64,6 +71,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol, runtime_checkable
@@ -146,6 +154,8 @@ _REASON_SKU_REQUEST_INVALID = "sku_request_invalid"
 _REASON_SNAPSHOT_FACTORY_INVALID = "snapshot_factory_invalid"
 #: hero intent 装配违约（不应发生；防御）
 _REASON_HERO_INTENT_INVALID = "hero_intent_invalid"
+#: hero 版本名违反 V2 10.3 规则（1–60 字符；仅 Unicode 字母/数字/'-'/'_'；无空白）
+_REASON_HERO_VERSION_NAME_INVALID = "hero_version_name_invalid"
 
 #: media id / draft id：稳定不透明 token（同 S3-03A ``_OPAQUE_TOKEN_RE``）。
 _OPAQUE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
@@ -161,6 +171,8 @@ _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _FILENAME_CONTROL_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 #: image_format：稳定小写代码（与原样合同一致）。
 _FORMAT_CODE_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+#: V2 10.3 初始主图版本名最大长度（严格 1–60，编译期执行）。
+_MAX_HERO_VERSION_NAME_LENGTH: Final[int] = 60
 
 
 def _redacted_repr(value: object) -> str:
@@ -390,11 +402,38 @@ def _require_identity_str(value: object, field: str) -> None:
                        f"{field} must not contain control characters")
 
 
+def _require_hero_version_name(value: object) -> None:
+    """V2 10.3 初始主图版本名：严格 1–60 字符，仅 Unicode 字母/数字/'-'/'_'。
+
+    对输入**原样校验，不 strip、不 normalize**：长度按原始字符计数；只允许
+    Unicode 字母（``L*``）、十进制数字（``Nd``）与 ASCII ``-``/``_``。因此一切
+    Unicode 空白（半/全角空格、Tab/换行/CR、NBSP、行/段分隔符等）与标点、符号、
+    emoji、组合变音符一律拒绝。错误详情不含任何输入值（不回显名称）。
+    """
+    if not isinstance(value, str):
+        raise _invalid("version_name", _REASON_HERO_VERSION_NAME_INVALID,
+                       "hero version name must be a string")
+    if len(value) < 1 or len(value) > _MAX_HERO_VERSION_NAME_LENGTH:
+        raise _invalid("version_name", _REASON_HERO_VERSION_NAME_INVALID,
+                       "hero version name must be 1 to 60 characters")
+    for char in value:
+        if char == "-" or char == "_":
+            continue
+        category = unicodedata.category(char)
+        if category[0] == "L" or category == "Nd":
+            continue
+        raise _invalid("version_name", _REASON_HERO_VERSION_NAME_INVALID,
+                       "hero version name may contain only Unicode letters, "
+                       "digits, '-' and '_'")
+
+
 @dataclass(frozen=True, slots=True, init=False, repr=False)
 class IntakeIdentityPlan:
-    """一次编译的显式正式身份计划（product_id / revision_id + Style/Variant 映射）。
+    """一次编译的显式正式身份计划（product_id / revision_id / Style/Variant 映射）。
 
     - ``product_id``：正式 product_id；``revision_id``：首个正式 Revision ID。
+    - ``hero_version_id``：初始主图版本正式 version_id（V2 10.3；S3-03D 提交为
+      ``READY`` 的身份）。全部正式 hero 身份只来自本显式计划，编译不生成。
     - ``styles`` / ``variants``：临时 → 正式的**已确认**映射行；draft id 在本
       计划内必须唯一（与 Proposal 的一一覆盖在编译时校验）。
     - 全部正式身份只来自本显式计划；AI 临时 ID 只作为 ``draft_*_id`` 映射键。
@@ -402,6 +441,7 @@ class IntakeIdentityPlan:
 
     product_id: str
     revision_id: str
+    hero_version_id: str
     styles: tuple[StyleIdentity, ...] = ()
     variants: tuple[VariantIdentity, ...] = ()
 
@@ -409,17 +449,20 @@ class IntakeIdentityPlan:
         self,
         product_id: object,
         revision_id: object,
+        hero_version_id: object,
         styles: object = (),
         variants: object = (),
     ) -> None:
         _require_identity_str(product_id, "product_id")
         _require_identity_str(revision_id, "revision_id")
+        _require_identity_str(hero_version_id, "hero_version_id")
         cleaned_styles = _coerce_rows(styles, StyleIdentity, field="styles")
         cleaned_variants = _coerce_rows(variants, VariantIdentity, field="variants")
         _ensure_unique_row_ids(cleaned_styles, field="styles")
         _ensure_unique_row_ids(cleaned_variants, field="variants")
         object.__setattr__(self, "product_id", product_id)
         object.__setattr__(self, "revision_id", revision_id)
+        object.__setattr__(self, "hero_version_id", hero_version_id)
         object.__setattr__(self, "styles", cleaned_styles)
         object.__setattr__(self, "variants", cleaned_variants)
 
@@ -633,24 +676,36 @@ class HeroVersionBinding:
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
 class InitialHeroVersionIntent:
-    """初始主图版本 intent（独立于严格 Product Revision manifest）。
+    """初始主图版本 intent（独立于严格 Product Revision manifest；自包含身份）。
 
-    ``version_name`` 使用审核稿命名（``ProposalDraft.initial_hero_version_name``）；
-    ``bindings`` 为按 Product 遍历顺序的每活动 Variant 恰好一条内容寻址 hero
-    绑定。S3-03 不实现版本切换/编辑/归档/渠道发送（Stage 4 职责）。
+    - ``hero_version_id``：正式版本 ID，只来自 ``IntakeIdentityPlan``（S3-03D 提交
+      为 ``READY`` 时使用；编译不生成、不临时发明）。
+    - ``product_key``：所属 Product 的正式 product_key。
+    - ``version_name``：审核稿命名（``ProposalDraft.initial_hero_version_name``）；
+      构造即执行 V2 10.3 名称规则：严格 1–60 字符、只允许 Unicode 字母/数字/
+      ``-``/``_``、拒绝一切 Unicode 空白；**不 strip、不 normalize**，错误不回显
+      名称。
+    - ``bindings``：按 Product 遍历顺序的每活动 Variant 恰好一条内容寻址 hero
+      绑定。
+
+    S3-03 不实现版本切换/编辑/归档/渠道发送（Stage 4 职责）。
     """
 
+    hero_version_id: str
+    product_key: str
     version_name: str
     bindings: tuple[HeroVersionBinding, ...]
 
     def __init__(
         self,
+        hero_version_id: object,
+        product_key: object,
         version_name: object,
         bindings: object,
     ) -> None:
-        if not isinstance(version_name, str) or not version_name.strip():
-            raise _invalid("version_name", _REASON_HERO_INTENT_INVALID,
-                           "hero version name must be a non-empty string")
+        _require_identity_str(hero_version_id, "hero_version_id")
+        _require_identity_str(product_key, "product_key")
+        _require_hero_version_name(version_name)
         cleaned = tuple(bindings) if isinstance(bindings, Sequence) else None
         if cleaned is None:
             raise _invalid("bindings", _REASON_HERO_INTENT_INVALID,
@@ -659,6 +714,8 @@ class InitialHeroVersionIntent:
             if not isinstance(item, HeroVersionBinding):
                 raise _invalid(f"bindings[{index}]", _REASON_HERO_INTENT_INVALID,
                                "bindings must contain HeroVersionBinding values")
+        object.__setattr__(self, "hero_version_id", hero_version_id)
+        object.__setattr__(self, "product_key", product_key)
         object.__setattr__(self, "version_name", version_name)
         object.__setattr__(self, "bindings", tuple(cleaned))
 
@@ -670,18 +727,24 @@ class InitialHeroVersionIntent:
 class PreparedIntakeApply:
     """编译输出计划（不可变；构造即交叉校验内部一致性）。
 
-    成员：``session_id`` / ``mutation_id`` / ``product_key`` / ``revision_id``
-    顶层标量 + ``apply_request``（ProductApplyRequest，含 core.v2 Product、
-    首个 RevisionSnapshot、全量活动 Variant SkuAllocationRequest）/
-    ``hero_version_intent`` / ``media_evidence`` / ``cleanup_refs``。
+    成员：``session_id`` / ``mutation_id`` / ``product_key`` / ``revision_id`` /
+    ``hero_version_id`` 顶层标量 + ``apply_request``（ProductApplyRequest，含
+    core.v2 Product、首个 RevisionSnapshot、全量活动 Variant SkuAllocationRequest）
+    / ``hero_version_intent`` / ``media_evidence`` / ``cleanup_refs``。
 
     构造交叉校验：
 
     - 类型与顶层身份一致：``product_key`` / ``revision_id`` / ``mutation_id``
       必须分别等于 ``apply_request`` 内 Product / snapshot / mutation 的身份；
+    - hero 身份一致：顶层 ``hero_version_id`` 必须等于
+      ``hero_version_intent.hero_version_id``（两者都来自 ``IntakeIdentityPlan``，
+      编译不生成）；
+    - product 身份一致：``hero_version_intent.product_key`` 必须等于顶层
+      ``product_key`` 与 ``apply_request`` 内 Product 的 ``product_key``；
     - hero intent：每个 binding 的 ``variant_id`` 必须命中 Product 的一个活动
       Variant 且与 ``media_evidence.hero_images`` **一一对应**（顺序一致、sha
       一致；等价于每活动 Variant 恰好一条绑定，ProductValidator 已保证）；
+      且 bindings 必须不重复并**恰好覆盖全量活动 Variant**；
     - 只有成功 Apply 后使用的清理引用（media 级）。
 
     本对象是 Application ↔ 编排内部合同值，不经 Web/CLI 公开序列化；
@@ -692,6 +755,7 @@ class PreparedIntakeApply:
     mutation_id: str
     product_key: str
     revision_id: str
+    hero_version_id: str
     apply_request: ProductApplyRequest
     hero_version_intent: InitialHeroVersionIntent
     media_evidence: ProductMediaEvidence
@@ -704,6 +768,7 @@ class PreparedIntakeApply:
         mutation_id: object,
         product_key: object,
         revision_id: object,
+        hero_version_id: object,
         apply_request: object,
         hero_version_intent: object,
         media_evidence: object,
@@ -741,6 +806,18 @@ class PreparedIntakeApply:
             raise _invalid("apply_request", _REASON_HERO_INTENT_INVALID,
                            "prepared apply top-level identity must match the "
                            "apply request")
+        if not isinstance(hero_version_id, str) or not hero_version_id.strip():
+            raise _invalid("hero_version_id", _REASON_HERO_INTENT_INVALID,
+                           "hero_version_id must be a non-empty string")
+        # intent 自包含身份与顶层/apply 计划全交叉校验（不从任何一侧猜测）。
+        if hero_version_id != hero_version_intent.hero_version_id:
+            raise _invalid("hero_version_id", _REASON_HERO_INTENT_INVALID,
+                           "prepared apply hero version identity must match "
+                           "the hero version intent")
+        if product_key != hero_version_intent.product_key:
+            raise _invalid("product_key", _REASON_HERO_INTENT_INVALID,
+                           "prepared apply product identity must match the "
+                           "hero version intent")
 
         hero_shas = tuple(item.sha256 for item in media_evidence.hero_images)
         hero_variant_ids = tuple(
@@ -757,19 +834,32 @@ class PreparedIntakeApply:
                                _REASON_HERO_INTENT_INVALID,
                                "hero intent bindings must match the hero "
                                "media evidence order and content")
-        if bindings:
-            active_ids = _active_variant_ids(product)
-            for binding in bindings:
-                if binding.variant_id not in active_ids:
-                    raise _invalid("hero_version_intent",
-                                   _REASON_HERO_INTENT_INVALID,
-                                   "hero intent binding must reference an "
-                                   "active variant of the product")
+        # bindings 必须不重复并恰好覆盖 Product 的全量活动 Variant（含空集拒绝：
+        # 首次 Apply 的 Product 至少有一个活动 Variant）。
+        active_ids = _active_variant_ids(product)
+        seen_binding_ids: set[str] = set()
+        for binding in bindings:
+            if binding.variant_id not in active_ids:
+                raise _invalid("hero_version_intent",
+                               _REASON_HERO_INTENT_INVALID,
+                               "hero intent binding must reference an "
+                               "active variant of the product")
+            if binding.variant_id in seen_binding_ids:
+                raise _invalid("hero_version_intent",
+                               _REASON_HERO_INTENT_INVALID,
+                               "hero intent bindings must not repeat a "
+                               "variant")
+            seen_binding_ids.add(binding.variant_id)
+        if len(seen_binding_ids) != len(active_ids):
+            raise _invalid("hero_version_intent", _REASON_HERO_INTENT_INVALID,
+                           "hero intent bindings must cover every active "
+                           "variant of the product exactly once")
 
         object.__setattr__(self, "session_id", session_id)
         object.__setattr__(self, "mutation_id", mutation_id)
         object.__setattr__(self, "product_key", product_key)
         object.__setattr__(self, "revision_id", revision_id)
+        object.__setattr__(self, "hero_version_id", hero_version_id)
         object.__setattr__(self, "apply_request", apply_request)
         object.__setattr__(self, "hero_version_intent", hero_version_intent)
         object.__setattr__(self, "media_evidence", media_evidence)
@@ -844,13 +934,18 @@ def compile_intake_apply(
         sku_request=sku_request,
         change_reason=request.change_reason,
     )
-    hero_intent = _build_hero_intent(proposal, product, facts)
+    hero_intent = _build_hero_intent(
+        proposal, product, facts,
+        hero_version_id=request.identity_plan.hero_version_id,
+        product_key=product_key,
+    )
     cleanup_refs = _build_cleanup_refs(proposal)
     return PreparedIntakeApply(
         session_id=session.session_id,
         mutation_id=request.mutation_id,
         product_key=product_key,
         revision_id=request.identity_plan.revision_id,
+        hero_version_id=request.identity_plan.hero_version_id,
         apply_request=apply_request,
         hero_version_intent=hero_intent,
         media_evidence=evidence,
@@ -1310,8 +1405,13 @@ def _make_snapshot(
 
 def _build_hero_intent(
     proposal: ProposalDraft, product: Product, facts: Mapping[str, MediaFact],
+    *, hero_version_id: str, product_key: str,
 ) -> InitialHeroVersionIntent:
-    """每个活动 Variant 恰好一条内容寻址 hero 绑定（审核稿命名）。
+    """每个活动 Variant 恰好一条内容寻址 hero 绑定（自包含正式身份 + 审核稿命名）。
+
+    ``hero_version_id`` / ``product_key`` 只来自 ``IntakeIdentityPlan``（编译不
+    生成正式身份）；``version_name`` 来自审核稿并在意图构造时执行 V2 10.3 名称
+    规则（失败抛稳定错误，不回显名称）。
 
     ProductValidator 已保证每活动 Variant 恰一条 hero 证据；此处按 Product
     遍历顺序装配正式 variant_id + sha256 绑定。
@@ -1337,8 +1437,12 @@ def _build_hero_intent(
                 sha256=facts[draft_variant.hero_media_ids[0]].sha256,
             ))
     version_name = proposal.initial_hero_version_name
-    return InitialHeroVersionIntent(version_name=version_name,
-                                    bindings=bindings)
+    return InitialHeroVersionIntent(
+        hero_version_id=hero_version_id,
+        product_key=product_key,
+        version_name=version_name,
+        bindings=bindings,
+    )
 
 
 def _build_cleanup_refs(proposal: ProposalDraft) -> tuple[CleanupRef, ...]:
