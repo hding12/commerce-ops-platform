@@ -1,0 +1,14 @@
+#!/bin/sh
+# Controlled pi-web / Git Session lifecycle CLI entry.
+# Formal entry is this script; the stdlib runner lives at
+# agent-control/pi_web_task_runner.py and does all dispatch/status/inspect/
+# follow-up/merge/cleanup work. Environment overrides (PI_WEB_TASK_*) win.
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+
+: "${PI_WEB_TASK_REPO:=$REPO_ROOT}"
+export PI_WEB_TASK_REPO
+
+exec python3 "$REPO_ROOT/agent-control/pi_web_task_runner.py" "$@"
