@@ -551,10 +551,11 @@ class SQLiteMutationUnitOfWork:
     """``MutationIntentRepository`` + ``MutationUnitOfWork`` + ``MutationRecoveryUnitOfWork``
     的单一 SQLite 实现（另满足 ``ProductApplyUnitOfWork``，S2-04C2 + S3-03D1B2）。
 
-    前置条件：数据库已通过 ``SQLiteDatabase.migrate()`` 初始化到版本 3（未迁移时
+    前置条件：数据库已通过 ``SQLiteDatabase.migrate()`` 初始化到当前 schema
+    （版本 8）——公开方法的 schema 门禁要求 migration 5 的
+    ``product_apply_intents`` 与 migration 8 的三张初始 Hero 表存在（未迁移时
     所有公开方法 fail-closed 抛 configuration 错误，不泄漏底层 'no such table'
-    细节）；带初始 Hero intent 的 Product Apply 写边界额外要求 migration 8 的
-    三张初始 Hero 表存在。每个公开方法独占一个新连接，写操作经
+    细节）。每个公开方法独占一个新连接，写操作经
     ``SQLiteDatabase.transaction``；``resume_success`` 只供启动恢复服务在确定性
     决策后调用，正常提交路径不得使用。
     """
