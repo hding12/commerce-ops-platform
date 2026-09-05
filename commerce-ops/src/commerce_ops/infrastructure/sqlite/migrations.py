@@ -39,6 +39,13 @@ source_facts_sha256 / conversion_plan_sha256 / product_count），后者逐商�
 completed / needs_review（run 仅在全部逐商品 completed 后才可 completed），
 由数据库 CHECK/UNIQUE/FK/trigger 共同防止孤儿、重复 mutation/revision 与非法
 状态/结果形状。
+版本 7（``create-intake-sessions``，S3-03B）在末尾连续追加
+``intake_sessions`` 单表：一个 Intake Session 只存一行 canonical JSON
+（``canonical_document`` BLOB，``codec.encode_session`` 产物），只派生
+``session_id``（主键）/ ``version``（非负整数，乐观并发线性 CAS）/ 可选
+``mutation_id``（非空时部分唯一索引 —— Apply 重放身份，禁止两个 Session 记录
+同一 mutation）三个列；时间与状态等其余内容只在文档内，列与文档的一致性由
+Repository 读侧严格复核，损坏/非 canonical 行一律 fail-closed。
 
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
@@ -742,6 +749,46 @@ CREATE UNIQUE INDEX uq_migration_product_evidence_revision_id
 """
 
 
+# ---------------------------------------------------------------- 版本 7 DDL（S3-03B）
+
+# Intake Session 临时态（SQLite 只保存 canonical JSON 单行文档）。
+# 只派生 session_id / version / mutation_id 三个列：主键、乐观并发线性 CAS 的
+# 非负版本、Apply 重放身份（非空时全局唯一，禁止两个 Session 记录同一
+# mutation）。时间/状态/Proposal/AI Run 审计等其余内容只保存在文档内（不设
+# 可漂移的重复列）；列与文档身份/版本/mutation 的一致性由 Repository 读侧严格
+# 复核，损坏/篡改行 fail-closed。identity token 数据库层拒绝空文本与控制字符；
+# canonical_document 必须为非空 BLOB/TEXT（canonical 文本语义由应用层严格
+# 编解码校验，数据库层只保证非空形状）。
+_INTAKE_SESSIONS_DDL = """
+CREATE TABLE intake_sessions (
+    session_id         TEXT PRIMARY KEY NOT NULL
+                       CHECK (session_id <> ''
+                              AND session_id NOT GLOB
+                                  '*[' || char(1) || '-' || char(32)
+                                  || char(127) || ']*'),
+    version            INTEGER NOT NULL
+                       CHECK (typeof(version) = 'integer')
+                       CHECK (version >= 0),
+    mutation_id        TEXT
+                       CHECK (mutation_id IS NULL
+                              OR (mutation_id <> ''
+                                  AND mutation_id NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*')),
+    canonical_document BLOB NOT NULL
+                       CHECK (typeof(canonical_document) IN ('blob', 'text'))
+                       CHECK (length(canonical_document) > 0)
+)
+"""
+
+# mutation_id 非空时唯一（Apply 重放身份；NULL 不参与，多条 DRAFT 行可并存）。
+_UQ_INTAKE_SESSIONS_MUTATION_ID_DDL = """
+CREATE UNIQUE INDEX uq_intake_sessions_mutation_id
+    ON intake_sessions (mutation_id)
+    WHERE mutation_id IS NOT NULL
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -840,6 +887,14 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _MIGRATION_PRODUCT_EVIDENCE_NO_DELETE_DDL,
             _UQ_MIGRATION_EVIDENCE_MUTATION_ID_DDL,
             _UQ_MIGRATION_EVIDENCE_REVISION_ID_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=7,
+        name="create-intake-sessions",
+        statements=(
+            _INTAKE_SESSIONS_DDL,
+            _UQ_INTAKE_SESSIONS_MUTATION_ID_DDL,
         ),
     ),
 )

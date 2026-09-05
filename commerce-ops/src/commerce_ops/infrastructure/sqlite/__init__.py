@@ -35,6 +35,15 @@
   建档 + 同 intent 幂等重放、``get_run`` / ``list_items``、逐商品与 run 的受控
   pending → completed / needs_review 转换（终态同内容重放幂等、异内容/反向稳定
   冲突），损坏/非 canonical 行 fail-closed。
+- ``SQLiteIntakeSessionRepository``（S3-03B，migration 7 ``create-intake-sessions``）：
+  ``application.intake.IntakeSessionRepository`` Protocol 的实现——单行 canonical
+  JSON（``codec.encode_session`` 产物存 ``canonical_document``），只派生
+  session_id/version/mutation_id 列；``create`` 只接受 version 0 DRAFT（重复
+  session_id 稳定冲突），``save`` 在单个 ``SQLiteDatabase.transaction``
+  （BEGIN IMMEDIATE）内线性 CAS（存储版本 == expected_version 且 session.version
+  == expected_version+1 才原子 +1；冲突/跳版本/回退/缺失全部零写入），
+  ``get_by_mutation_id`` APPLYING 即命中；列 ↔ 文档交叉复核，损坏/非 canonical
+  行 fail-closed（ConfigurationError，不回显内容）。
 
 本模块只使用 Python 标准库 ``sqlite3``；不提前实现 Files（S1-03）、Mutation 执行器
 （S1-04C/D）、恢复服务（S1-04D）或任何尚未冻结的 V2 领域表。
@@ -57,6 +66,7 @@ from .mutation_uow import (
     SQLiteProductApplyIntentRepository,
 )
 from .migration_repository import SQLiteMigrationEvidenceRepository
+from .intake_repository import SQLiteIntakeSessionRepository
 from .repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
@@ -70,6 +80,7 @@ __all__ = [
     "SQLiteMutationUnitOfWork",
     "SQLiteProductApplyIntentRepository",
     "SQLiteMigrationEvidenceRepository",
+    "SQLiteIntakeSessionRepository",
     "SQLiteSkuRegistryRepository",
     "SchemaMigration",
     "IntegrityIssue",

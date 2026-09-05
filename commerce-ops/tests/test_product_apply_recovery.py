@@ -339,8 +339,8 @@ def stack(tmp_path) -> _Stack:
     paths = DataPaths(config)
     paths.initialize()
     database = SQLiteDatabase(paths.db_path)
-    # 当前尾版本预期：追加 migration 6（S2-04C3A）；migrations 1–5 保持冻结。
-    assert database.migrate() == (1, 2, 3, 4, 5, 6)
+    # 当前尾版本预期：追加 migration 7（S3-03B）；migrations 1–6 保持冻结。
+    assert database.migrate() == (1, 2, 3, 4, 5, 6, 7)
     return _Stack(
         tmp_path=tmp_path,
         paths=paths,
