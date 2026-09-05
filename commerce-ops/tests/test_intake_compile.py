@@ -102,6 +102,7 @@ from commerce_ops.application.intake.compile import (
     _REASON_MEDIA_UNRESOLVED_ID,
     _REASON_PRODUCT_DOCUMENT_INVALID,
     _REASON_PRODUCT_KEY_INVALID,
+    _REASON_PRODUCT_TYPE_INVALID_RESULT,
     _REASON_PRODUCT_TYPE_NOT_REGISTERED,
     _REASON_PROPOSAL_HAS_ERRORS,
     _REASON_REQUEST_INVALID,
@@ -728,6 +729,95 @@ def test_compile_product_key_from_allocator_and_suffix() -> None:
     assert prepared.apply_request.sku_request.product_key == "calzas-rojas-2"
 
 
+def test_compile_resolver_must_return_exact_definition() -> None:
+    """ProductTypeResolver.require 返回值必须为 exact ProductTypeDefinition。"""
+    class NotADefinitionResolver:
+        def require(self, product_type_key, adapter_version):
+            return {"product_type_key": product_type_key}
+
+    request = compile_request()
+    with pytest.raises(InvalidArgumentError) as exc:
+        compile_intake_apply(request=request,
+                             product_types=NotADefinitionResolver(),
+                             product_keys=KeyAllocator(),
+                             snapshot_factory=adapter_snapshot_factory())
+    assert exc.value.details["reason"] == _REASON_PRODUCT_TYPE_INVALID_RESULT
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+
+
+def test_compile_dependency_exception_content_never_echoed() -> None:
+    """注入 resolver/allocator/snapshot 工厂抛出的异常正文不回显。"""
+    marker = "SENSITIVE-BUSINESS-SECRET-9381"
+    request = compile_request()
+
+    class ExplodingResolver:
+        def require(self, product_type_key, adapter_version):
+            raise RuntimeError(marker)
+
+    with pytest.raises(InvalidArgumentError) as exc:
+        compile_intake_apply(request=request,
+                             product_types=ExplodingResolver(),
+                             product_keys=KeyAllocator(),
+                             snapshot_factory=adapter_snapshot_factory())
+    assert exc.value.details["reason"] == "dependency_invalid"
+    assert marker not in json.dumps(exc.value.to_public())
+
+    class ExplodingKeyAllocator:
+        def resolve(self, candidate):
+            raise RuntimeError(marker)
+
+    with pytest.raises(InvalidArgumentError) as exc:
+        compile_intake_apply(
+            request=request,
+            product_types=ProductTypeRegistry((calzas_definition(),)),
+            product_keys=ExplodingKeyAllocator(),
+            snapshot_factory=adapter_snapshot_factory())
+    assert exc.value.details["reason"] == "dependency_invalid"
+    assert marker not in json.dumps(exc.value.to_public())
+
+    def exploding_snapshot(product, revision_id):
+        raise RuntimeError(marker)
+
+    with pytest.raises(InvalidArgumentError) as exc:
+        compile_intake_apply(
+            request=request,
+            product_types=ProductTypeRegistry((calzas_definition(),)),
+            product_keys=KeyAllocator(),
+            snapshot_factory=exploding_snapshot)
+    assert exc.value.details["reason"] == "snapshot_factory_invalid"
+    assert marker not in json.dumps(exc.value.to_public())
+
+    def bad_type_snapshot(product, revision_id):
+        return "not a revision snapshot"
+
+    with pytest.raises(InvalidArgumentError) as exc:
+        compile_intake_apply(
+            request=request,
+            product_types=ProductTypeRegistry((calzas_definition(),)),
+            product_keys=KeyAllocator(),
+            snapshot_factory=bad_type_snapshot)
+    assert exc.value.details["reason"] == "snapshot_factory_invalid"
+
+
+def test_compile_resolver_raising_core_not_registered_mapped() -> None:
+    """product-core InvalidArgumentError（not_registered）→ 稳定 product-type 错误。"""
+    from core.v2.errors import InvalidArgumentError as CoreInvalidArgumentError
+
+    class CoreRaisingResolver:
+        def require(self, product_type_key, adapter_version):
+            raise CoreInvalidArgumentError(
+                "product type version is not registered", field="",
+                details={"reason": "not_registered"})
+
+    request = compile_request()
+    with pytest.raises(InvalidArgumentError) as exc:
+        compile_intake_apply(request=request,
+                             product_types=CoreRaisingResolver(),
+                             product_keys=KeyAllocator(),
+                             snapshot_factory=adapter_snapshot_factory())
+    assert exc.value.details["reason"] == _REASON_PRODUCT_TYPE_NOT_REGISTERED
+
+
 # ---------------------------------------------------------------------------
 # 3. 显式身份映射纪律（AI 临时 ID 只作映射键）
 # ---------------------------------------------------------------------------
@@ -891,6 +981,45 @@ def test_media_fact_invalid_sha_and_metadata_rejected() -> None:
     assert exc.value.details["reason"] == _REASON_MEDIA_FACT_INVALID
 
 
+def test_media_fact_decode_failed_requires_absent_metadata() -> None:
+    """decode_failed=true 时 format/width/height 必须**全部为 None**。"""
+    # 完整元数据 + decode_failed → 拒绝
+    with pytest.raises(InvalidArgumentError) as exc:
+        MediaFact(media_id="h_0001", sha256=sha_tag(1), image_format="jpeg",
+                  width=1200, height=1600, decode_failed=True)
+    assert exc.value.details["reason"] == _REASON_MEDIA_FACT_INVALID
+    # 部分元数据 + decode_failed（format 有、宽高无）→ 拒绝
+    with pytest.raises(InvalidArgumentError) as exc:
+        MediaFact(media_id="h_0001", sha256=sha_tag(1), image_format="jpeg",
+                  width=None, height=None, decode_failed=True)
+    assert exc.value.details["reason"] == _REASON_MEDIA_FACT_INVALID
+    # 另一类部分元数据（width 有、format/height 无）+ decode_failed → 拒绝
+    with pytest.raises(InvalidArgumentError) as exc:
+        MediaFact(media_id="h_0001", sha256=sha_tag(1), image_format=None,
+                  width=1200, height=None, decode_failed=True)
+    assert exc.value.details["reason"] == _REASON_MEDIA_FACT_INVALID
+    # decode_failed=true + 元数据全缺席 → 合法
+    ok = MediaFact(media_id="h_0001", sha256=sha_tag(1), decode_failed=True)
+    assert ok.decode_failed is True
+    assert ok.image_format is None and ok.width is None and ok.height is None
+
+
+def test_media_fact_not_failed_allows_absent_or_full_metadata() -> None:
+    """decode_failed=false：元数据要么全缺席、要么全完整；部分拒绝。"""
+    ok_absent = MediaFact(media_id="h_0001", sha256=sha_tag(1),
+                          decode_failed=False)
+    assert ok_absent.image_format is None and ok_absent.width is None
+    ok_full = MediaFact(media_id="h_0001", sha256=sha_tag(1),
+                        image_format="png", width=900, height=900)
+    assert ok_full.image_format == "png"
+    with pytest.raises(InvalidArgumentError):
+        MediaFact(media_id="h_0001", sha256=sha_tag(1), image_format="png",
+                  width=900, height=None, decode_failed=False)
+    with pytest.raises(InvalidArgumentError):
+        MediaFact(media_id="h_0001", sha256=sha_tag(1), image_format=None,
+                  width=900, height=None, decode_failed=False)
+
+
 def test_compile_variant_without_hero_blocked() -> None:
     proposal = pproposal(styles=(
         pstyle(variants=(pvariant("va_1", "Rojo / M", "rojo", "m",
@@ -959,7 +1088,9 @@ def test_compile_media_quality_checks() -> None:
          "media_too_small"),
         (media_fact("d_0001", 2, fmt="jpeg", width=1600, height=1200),
          "media_landscape"),
-        (media_fact("d_0001", 2, decode_failed=True), "media_decode_failed"),
+        # 解码失败必须不带任何 format/width/height 元数据。
+        (MediaFact(media_id="d_0001", sha256=sha_tag(2), decode_failed=True),
+         "media_decode_failed"),
     ]
     for detail_fact, expected in cases:
         proposal = pproposal(styles=(

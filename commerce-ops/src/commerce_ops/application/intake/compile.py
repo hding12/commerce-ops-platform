@@ -68,6 +68,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol, runtime_checkable
 
+from core.product_types import ProductTypeDefinition
 from core.product_types.validator import (
     HeroImageEvidence,
     ImageEvidence,
@@ -123,6 +124,8 @@ _REASON_PROPOSAL_HAS_ERRORS = "proposal_has_errors"
 _REASON_WARNINGS_NOT_CONFIRMED = "warnings_not_confirmed"
 #: Product Type 未注册 / 版本不匹配
 _REASON_PRODUCT_TYPE_NOT_REGISTERED = "product_type_not_registered"
+#: Product Type resolver 返回了非 exact ProductTypeDefinition
+_REASON_PRODUCT_TYPE_INVALID_RESULT = "product_type_invalid_result"
 #: key allocator 未返回合法小写 kebab-case product_key
 _REASON_PRODUCT_KEY_INVALID = "product_key_invalid"
 #: 媒体事实表重复 / 非法 / 无法解析绑定
@@ -253,16 +256,23 @@ class MediaFact:
         if type(decode_failed) is not bool:
             raise _invalid("decode_failed", _REASON_MEDIA_FACT_INVALID,
                            "decode_failed must be a boolean")
-        if cleaned_width is None or cleaned_height is None \
-                or cleaned_format is None:
-            if not decode_failed and (
-                cleaned_format is not None or cleaned_width is not None
-                or cleaned_height is not None
-            ):
-                # 半套元数据既不是“完整声明”也不是“解码失败”：拒绝猜测。
+        present = (cleaned_format is not None, cleaned_width is not None,
+                   cleaned_height is not None)
+        # 元数据矩阵（严格，不猜测）：
+        # - decode_failed=true  → format/width/height 必须**全部为 None**
+        #   （解码失败态不携带任何声明元数据：拒绝部分或完整元数据）。
+        # - decode_failed=false → 元数据要么**全部缺席**（无元数据，由
+        #   ProductValidator 输出 media_missing_metadata），要么**全部完整**；
+        #   任何半套（部分有、部分无）一律拒绝。
+        if decode_failed:
+            if any(present):
                 raise _invalid("image_format", _REASON_MEDIA_FACT_INVALID,
-                               "image metadata must be complete or absent "
-                               "together (or decode_failed=true)")
+                               "decode_failed media must not carry image "
+                               "format/width/height metadata")
+        elif 0 < sum(present) < 3:
+            raise _invalid("image_format", _REASON_MEDIA_FACT_INVALID,
+                           "image metadata must be complete or absent "
+                           "together when not decode_failed")
         object.__setattr__(self, "media_id", media_id)
         object.__setattr__(self, "sha256", sha256)
         object.__setattr__(self, "filename", cleaned_filename)
@@ -526,12 +536,16 @@ class IntakeCompileRequest:
 class ProductTypeResolver(Protocol):
     """按 ``(product_type_key, adapter_version)`` **精确**解析 Definition。
 
-    消费面为 ``core.product_types.ProductTypeRegistry.require``；未知
+    消费面为 ``core.product_types.ProductTypeRegistry.require``；返回必须为
+    **exact ``ProductTypeDefinition``**（本层 exact-type fail-closed）。未知
     类型/版本必须抛 product-core ``InvalidArgumentError``（本层映射为稳定
-    ``product_type_not_registered``）；不自动回退 latest/current。
+    ``product_type_not_registered``）；不自动回退 latest/current。注入方抛出的
+    任何其它异常都被包装为稳定 ``dependency_invalid``，不向外泄露异常正文。
     """
 
-    def require(self, product_type_key: str, adapter_version: str) -> object:
+    def require(
+        self, product_type_key: str, adapter_version: str,
+    ) -> ProductTypeDefinition:
         """精确解析；未知组合抛 product-core InvalidArgumentError。"""
         ...
 
@@ -883,10 +897,16 @@ def _require_resolver(value: object, protocol: type, field: str) -> None:
 
 def _resolve_definition(
     product_types: object, product_type_key: str, adapter_version: str,
-) -> object:
-    """Product Type Registry 精确命中（不自动回退其它版本）。"""
+) -> ProductTypeDefinition:
+    """Product Type Registry 精确命中（不自动回退其它版本）。
+
+    注入方抛出的任何异常正文都不回显：product-core 的 ``InvalidArgumentError``
+    （如 ``not_registered``）映射为稳定 ``product_type_not_registered``；其余异常
+    统一映射为 ``dependency_invalid``。返回值必须为 **exact ``ProductTypeDefinition``**
+    （拒绝子类/任意对象），否则 fail-closed。
+    """
     try:
-        return product_types.require(product_type_key, adapter_version)  # type: ignore[attr-defined]
+        resolved = product_types.require(product_type_key, adapter_version)  # type: ignore[attr-defined]
     except CoreInvalidArgumentError as exc:
         raise InvalidArgumentError(
             "product type version is not registered",
@@ -894,21 +914,28 @@ def _resolve_definition(
                      "reason": _REASON_PRODUCT_TYPE_NOT_REGISTERED,
                      "detail_reason": exc.details.get("reason", "not_registered")},
         ) from None
-    except (AttributeError, TypeError):
+    except Exception:
         raise _invalid("product_types", _REASON_DEPENDENCY_INVALID,
-                       "product_types must provide require(product_type_key, "
-                       "adapter_version)") from None
+                       "product type resolution failed") from None
+    if type(resolved) is not ProductTypeDefinition:
+        raise _invalid("product_types", _REASON_PRODUCT_TYPE_INVALID_RESULT,
+                       "product_types must return an exact "
+                       "ProductTypeDefinition") from None
+    return resolved
 
 
 def _resolve_product_key(
     product_keys: object, candidate: str,
 ) -> str:
-    """key allocator 解析正式 product_key（小写 ASCII kebab-case）。"""
+    """key allocator 解析正式 product_key（小写 ASCII kebab-case）。
+
+    注入 allocator 抛出的异常正文不回显，统一映射为稳定 ``dependency_invalid``。
+    """
     try:
         resolved = product_keys.resolve(candidate)  # type: ignore[attr-defined]
-    except (AttributeError, TypeError):
+    except Exception:
         raise _invalid("product_keys", _REASON_DEPENDENCY_INVALID,
-                       "product_keys must provide resolve(candidate)") from None
+                       "the injected product key allocator failed") from None
     if not isinstance(resolved, str) \
             or len(resolved) > 200 \
             or _KEBAB_TOKEN_RE.fullmatch(resolved) is None:
@@ -1167,7 +1194,7 @@ def _build_media_evidence(
 
 
 def _validate_product(
-    product: Product, definition: object,
+    product: Product, definition: ProductTypeDefinition,
     media_evidence: ProductMediaEvidence,
 ) -> None:
     """ProductValidator 全量校验；有 issue 即以稳定 ``ValidationFailedError`` 阻断。"""
@@ -1193,7 +1220,7 @@ def _build_sku_request(
     *,
     proposal: ProposalDraft,
     product: Product,
-    definition: object,
+    definition: ProductTypeDefinition,
     style_rows: Mapping[str, object],
     variant_rows: Mapping[str, object],
 ) -> SkuAllocationRequest:
@@ -1242,7 +1269,7 @@ def _build_sku_request(
             product_id=product.product_id,
             product_key=product.product_key,
             product_type_key=product.product_type_key,
-            category_code=definition.sku_category_code,  # type: ignore[attr-defined]
+            category_code=definition.sku_category_code,
             variants=variant_items,
             product_legacy_key=False,
         )
@@ -1260,12 +1287,16 @@ def _build_sku_request(
 def _make_snapshot(
     snapshot_factory: object, product: Product, revision_id: str,
 ) -> RevisionSnapshot:
+    """经注入工厂生成 RevisionSnapshot；工厂违约/抛错一律稳定 fail-closed。
+
+    注入方是第三方边界：其抛出的任何异常正文（可能含业务内容）都**不**回显，
+    统一转为固定 ``snapshot_factory_invalid``；返回类型必须为 ``RevisionSnapshot``。
+    """
     try:
         snapshot = snapshot_factory(product, revision_id)  # type: ignore[call-arg]
-    except (TypeError, AttributeError):
+    except Exception:
         raise _invalid("snapshot_factory", _REASON_SNAPSHOT_FACTORY_INVALID,
-                       "the snapshot factory must accept (product, "
-                       "revision_id)") from None
+                       "the injected snapshot factory failed") from None
     if not isinstance(snapshot, RevisionSnapshot):
         raise _invalid("snapshot", _REASON_SNAPSHOT_FACTORY_INVALID,
                        "the snapshot factory must return a RevisionSnapshot")
