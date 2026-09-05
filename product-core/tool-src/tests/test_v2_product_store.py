@@ -168,12 +168,52 @@ def reason_of(exc: InvalidArgumentError) -> str:
 
 
 def test_module_import_stays_pure() -> None:
+    """纯度断言在全新 Python 子进程中执行，不读已被其它测试污染的父 pytest 进程
+    sys.modules。子进程把当前 checkout 的 ``tool-src/src`` 显式置于 ``sys.path``
+    首位，先导入 ``runtime.v2_product_store``，再断言 banned 模块均未进入该子进程
+    sys.modules；不删除 banned 项、不预 pop sys.modules、不改测试顺序、不跳过。
+    """
+    import os
+    import subprocess
     import sys
+    import textwrap
+    from pathlib import Path
 
-    import runtime.v2_product_store as store
-    assert store.V2ProductRevisionContent is V2ProductRevisionContent
-    for banned in ("commerce_ops", "sqlite3", "PIL", "runtime.product_store"):
-        assert banned not in sys.modules
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+
+    child = textwrap.dedent(
+        """
+        import sys
+        sys.path.insert(0, sys.argv[1])
+
+        # 全新进程中先导入目标模块，再核对 banned 模块均未随之加载。
+        import runtime.v2_product_store as store
+
+        banned = ("commerce_ops", "sqlite3", "PIL", "runtime.product_store")
+        present = [name for name in banned if name in sys.modules]
+        assert hasattr(store, "V2ProductRevisionContent")
+        if present:
+            raise AssertionError(
+                "runtime.v2_product_store 导入后不应加载以下模块，但已加载: "
+                + ", ".join(present)
+            )
+        """
+    )
+
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", child, src_dir],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=src_dir,
+    )
+    assert proc.returncode == 0, (
+        "runtime.v2_product_store 纯导入边界被破坏（意外加载 banned 模块）;\n"
+        f"child stderr: {proc.stderr.strip()}\n"
+        f"child stdout: {proc.stdout.strip()}"
+    )
 
 
 # --------------------------------------------------------------------------
