@@ -136,6 +136,8 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 
 生命周期与纪律：
 
+- **唯一受控入口**：常规 `dispatch`、`status`、`inspect`、`follow-up`、`merge`、`cleanup` 必须统一通过仓库脚本 `scripts/agents/pi-web-task` 执行；允许为该固定脚本建立一次持久批准前缀，以后不得再为每条 `curl`、`git worktree`、`git cherry-pick` 和清理命令分别申请批准。脚本把仓库根、`main`、pi-web 地址、临时 worktree 根和状态根锁定在代码中，不接受 CLI 或环境变量覆盖；任务合同中的验证命令只作为代理说明展示，脚本不会执行这些字符串。
+- **批量优先**：同一波最多 6 个解耦任务应使用一次批量命令完成同类生命周期操作，例如一次 `dispatch`、一次完成后的 `status/inspect`、一次验收后的 `merge` 和一次 `cleanup`；不得把可批处理操作拆成逐 Session 请求。原始 pi-web API 只允许用于受控入口尚未支持的诊断或入口自身故障排查，并须说明原因。
 - **隔离副本**：Codex 在派发前先创建**不含敏感/运行态**的隔离副本（不含 secrets、正式 state、日志、媒体、生产数据、`.env`）。pi-web 代理只在该副本中工作。
 - **直接创建 Session**：当前 pi-web 已提供 Session Monitor，直接以隔离 worktree 的 `cwd` 创建 Session；不创建、不关联 Project。
 - **写路径与禁止路径锁定**：`allowed_write_paths` 与 `forbidden_paths` 必须在 prompt 中显式锁定并传予 Session。
