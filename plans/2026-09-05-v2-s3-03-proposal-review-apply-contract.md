@@ -116,7 +116,9 @@ canonical JSON；坏行、非 canonical JSON、未知 enum 或不变量破坏均
 
 ## 6. 首次 Apply 编译与门禁
 
-S3-03C 只做纯确定性编译，输出既有 `ProductApplyRequest`，不得自行写 Repository：
+S3-03C 只做纯确定性编译，输出 `PreparedIntakeApply`，不得自行写 Repository。
+该计划包含既有 `ProductApplyRequest`、独立 `InitialHeroVersionIntent`、采用媒体集合和
+成功后清理引用；不能向既有 Product Revision codec 注入私有字段：
 
 - 只接受 `REVIEW` Session；`NEEDS_REGENERATION`、AI 运行中或终态均拒绝。
 - Product Type 必须由 `(product_type_key, adapter_version)` 精确命中 Registry。
@@ -129,9 +131,12 @@ S3-03C 只做纯确定性编译，输出既有 `ProductApplyRequest`，不得自
   或 source 不匹配，必须在任何持久化前拒绝。
 - 所有正式 ID、revision ID、mutation ID 和 SKU basis 均由注入的确定性 Port/调用方
   提供或生成；测试使用固定值，不依赖随机时间。
-- Product snapshot 使用 product-core canonical JSON；媒体 manifest 只含已通过 S3-01
-  门禁且被采用的内容寻址引用。初始主图版本先作为 manifest 的冻结合同随首 Revision
-  保存，不提前实现 Stage 4 编辑服务。
+- Product snapshot 使用 product-core canonical JSON；其中 Variant 有序详情图和媒体
+  manifest 继续完全遵循既有 product-core codec。初始主图版本不得塞入该严格 manifest，
+  而以独立不可变 intent 表达版本名及每个活动 Variant 恰好一张主图的内容寻址绑定。
+- S3-03D 只为初始版本增加最小持久化与 Product Apply UoW 扩展，使其与首个 Revision、
+  SKU 和 Audit 属于同一 mutation 的可恢复提交；不在 S3-03 实现版本切换、编辑、归档
+  或渠道发送，这些仍属于 Stage 4。
 - 全部 SKU 初始库存为 0；S3-03 不写库存表、不接受价格、成本或发布决定。
 
 ## 7. 组合与提交语义
@@ -139,10 +144,12 @@ S3-03C 只做纯确定性编译，输出既有 `ProductApplyRequest`，不得自
 S3-03D 的组合服务顺序固定：
 
 1. 读取 Session 并检查 actor/capability、状态、乐观版本、幂等键与 Warning 确认。
-2. 纯编译并完成 Product Type/媒体/Revision 前置校验。
+2. 纯编译并完成 Product Type/媒体/Revision 前置校验，得到
+   `ProductApplyRequest + InitialHeroVersionIntent`。
 3. 将 Session 以 compare-and-swap 标记 `APPLYING`。
-4. 调用既有 `ProductApplyExecutor`，由其承担全局写锁、维护只读门禁、Revision、Files、
-   SQLite UoW、SKU 分配、Audit 与重放。
+4. 复用既有 `ProductApplyExecutor` 流程，并以最小 intake 扩展把初始主图 intent 纳入
+   pending/finalize；全局写锁、维护只读门禁、Revision、Files、SKU、Audit 与重放语义
+   不得另写第二套。
 5. Product Apply 成功后原子记录 `APPLIED` 终态；相同 mutation/idempotency 重放不得
    重复 Product、Revision 或 SKU。
 6. 只有正式 Revision 与媒体 manifest 已 durable 且 Session 已记录 APPLIED 后，才对
