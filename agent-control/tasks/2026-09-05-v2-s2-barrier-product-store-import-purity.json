@@ -1,0 +1,54 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-05-v2-s2-barrier-product-store-import-purity",
+  "project_dir": "product-core/tool-src",
+  "objective": "修复 test_module_import_stays_pure 的全量测试顺序依赖：在干净 Python 子进程中验证导入 runtime.v2_product_store 不加载 commerce_ops、sqlite3、PIL、runtime.product_store，而不是读取已被其它测试污染的父 pytest 进程 sys.modules；不得削弱纯导入边界。",
+  "mode": "write",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "product-core/tool-src/tests/test_v2_product_store.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "commerce-ops",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "product-core/tool-src/src",
+    "product-core/app-src",
+    "product-core/pyproject.toml",
+    "product-core/uv.lock"
+  ],
+  "verification_commands": [
+    [
+      "../.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "tests/test_v2_product_store.py::test_module_import_stays_pure"
+    ],
+    [
+      "../.venv/bin/python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider"
+    ]
+  ],
+  "acceptance_criteria": [
+    "只修改指定测试文件，不修改产品源码、依赖、测试配置或运行态",
+    "纯度断言必须在全新 Python 子进程中先导入 runtime.v2_product_store，再检查 commerce_ops、sqlite3、PIL、runtime.product_store 均未进入该子进程 sys.modules",
+    "子进程必须显式使用当前 checkout 的 tool-src/src，不依赖开发者机器当前目录或外部安装；失败输出应足以定位被意外导入的模块，但不输出敏感数据",
+    "测试必须在单独执行和 product-core/tool-src 全量执行两种情况下稳定通过；不得通过删除 banned 列表、预先 pop sys.modules、改变测试顺序或无条件跳过来规避",
+    "git diff --check 和 allowlist 检查通过，提交当前临时分支，并声明未读取或修改敏感路径"
+  ]
+}
