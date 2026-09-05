@@ -9,7 +9,7 @@
 - Stage Gate 能力进度：`22%`。Stage 0、Stage 1 已完整通过阶段 Barrier。
 - 子项进度：`18/39`。
 - 当前阶段：Stage 2 商品模型与迁移器，`3/4`。
-- 当前执行波次：S2-01 领域模型、S2-02 SKU Registry、S2-03 Product Repository Adapter 已完成；S2-04 非破坏迁移器正在执行 C3B 离线迁移编排，后续为 C4 dry-run CLI 与 Stage 2 Barrier。
+- 当前执行波次：S2-01 领域模型、S2-02 SKU Registry、S2-03 Product Repository Adapter 已完成；S2-04 的 C3B 离线迁移编排已通过验收并合入主线，当前执行 C4 dry-run CLI，之后集中执行 Stage 2 Barrier。
 - 并发策略：上限 6 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
@@ -18,7 +18,7 @@
 | --- | --- | ---: | ---: | --- | --- |
 | 0 | Git 与安全基线 | 3 | 3 | 已通过 Barrier | 无 |
 | 1 | 统一平台内核 | 12 | 12 | 已通过 Barrier | 无 |
-| 2 | 商品模型与迁移器 | 4 | 3 | 进行中 | S2-04 C3B 离线迁移编排；之后 C4 与 Barrier |
+| 2 | 商品模型与迁移器 | 4 | 3 | 进行中 | S2-04 C4 dry-run CLI；之后 Stage 2 Barrier |
 | 3 | 商品入库与 AI | 4 | 0 | 未开始 | S3-01，等待 Stage 2 Barrier |
 | 4 | 图片管理 | 3 | 0 | 未开始 | S4-01，等待 Stage 3 Barrier |
 | 5 | 库存与成本 | 3 | 0 | 未开始 | S5-01，等待 Stage 4 Barrier |

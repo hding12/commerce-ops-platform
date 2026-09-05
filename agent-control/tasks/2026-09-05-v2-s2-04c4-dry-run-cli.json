@@ -1,0 +1,67 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-05-v2-s2-04c4-dry-run-cli",
+  "project_dir": "commerce-ops",
+  "objective": "实现 S2-04C4 最小 product_v1 迁移 dry-run CLI：使用显式旧 products 根、空目标根和显式脱敏映射 JSON，复用 S2-04A/B 只读盘点与确定性转换，输出无路径/正文/媒体内容的稳定 canonical JSON 与稳定退出码；不提供 Apply、自动路径发现、正式数据迁移或 enable-writes。",
+  "mode": "write",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/__init__.py",
+    "commerce-ops/src/commerce_ops/cli/product_v1_migration.py",
+    "commerce-ops/tests/test_product_v1_migration_dry_run_cli.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    ".env",
+    "plans",
+    "agent-control",
+    "product-core",
+    "product-ingest",
+    "mercado-ops",
+    "paris-ops",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "commerce-ops/src/commerce_ops/web",
+    "commerce-ops/src/commerce_ops/worker",
+    "commerce-ops/src/commerce_ops/application",
+    "commerce-ops/src/commerce_ops/infrastructure"
+  ],
+  "verification_commands": [
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests/test_product_v1_migration_dry_run_cli.py",
+      "commerce-ops/tests/test_product_v1_migration_contracts.py",
+      "commerce-ops/tests/test_product_v1_source_inventory.py",
+      "commerce-ops/tests/test_product_v1_conversion.py"
+    ],
+    [
+      "uv",
+      "run",
+      "--project",
+      "commerce-ops",
+      "pytest",
+      "-q",
+      "commerce-ops/tests"
+    ]
+  ],
+  "acceptance_criteria": [
+    "先写失败测试再实现；测试只使用 tmp_path、合成或脱敏 product_v1 fixture 和显式临时根，不读取正式 workspace/state、secrets、媒体、日志，不调用网络或渠道 API",
+    "命令入口固定为 python -m commerce_ops.cli.product_v1_migration；只提供 dry-run 子命令，参数固定包含 --source-products-root、--target-data-root、--mapping-file；不修改 pyproject.toml、不注册 commerce-ops 统一脚本，不暴露 apply/enable-writes/备份恢复",
+    "三个输入路径必须由用户显式提供；不读取 COMMERCE_OPS_DATA_ROOT/COMMERCE_OPS_SECRETS_ROOT，不自动发现 workspace 或正式路径；source/target 的路径、符号链接、嵌套和目标非空校验完全复用 MigrationRequest + run_inventory 的既有 fail-closed 语义",
+    "mapping-file 只读打开且拒绝 symlink、非普通文件、过大文件、非 UTF-8、重复 JSON key、NaN/Infinity、尾随内容和错误 schema；公开错误不得回显 mapping 路径、文件正文、异常 repr 或秘密样式字段",
+    "映射 JSON 顶层使用显式 schema_version=1 和 products object；每个 READY product_key 必须恰有一个映射且不得存在额外 product key；每商品支持 product_type_mappings、status_mappings、dimension_mappings、style_code_mappings、field_rules、supplementary_rules、media_metadata、name_localized_key，并严格构造既有 frozen ConversionRequest DTO；ProductTypeDefinition 必须通过 product-core 既有 definition_from_dict 严格解析",
+    "执行顺序固定为 run_inventory(MigrationRunMode.DRY_RUN) 后按 product_key 排序对 READY snapshot 调用 convert_product；CLI 本身和调用链均不得创建或修改 source/target、SQLite、Revision、Blob、evidence 或运行模式；若 inventory 已有 blocked/root issue，仍输出稳定报告且不伪造 READY",
+    "stdout 对成功、blocked 和受控输入错误均只输出一行 UTF-8 canonical JSON；报告固定包含 schema_version、mode、status、product_count、ready_count、blocked_count、root_issues 和按 product_key 稳定排序的 products 摘要，每项只含 product_key/status/issues；不得包含 source_products_root、target_data_root、source_dir、product_json、snapshot、relative_path、媒体 bytes、SKU basis 或 traceback",
+    "退出码固定为 0=ready，2=blocked，64=受控参数/映射/路径/配置错误，70=未预期内部错误；--help 可正常退出 0；错误 JSON 只含稳定 code/message/reason，不把原始异常或路径拼进公开 message",
+    "代表性测试覆盖 ready、conversion blocked、坏 product.json、缺媒体、目标非空、源/目标路径逃逸或 symlink、坏/重复键 mapping JSON、READY 映射缺失/额外、同输入重复运行字节完全一致、盘点或转换期间源变化、stdout 无路径/正文；不做 fuzz 或万级随机",
+    "不得修改 S2-04C3 Apply 编排、Application/Infrastructure 合同、schema migration、依赖、Web/Worker 或生产写入口；定向与 commerce-ops/tests 全量测试退出码 0；交付修改清单、命令退出码、git diff --check、allowlist/forbidden 检查、已知风险和敏感路径未读写声明，不得宣称 Codex 最终验收"
+  ]
+}
