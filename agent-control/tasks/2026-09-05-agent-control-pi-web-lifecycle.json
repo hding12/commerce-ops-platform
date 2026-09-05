@@ -1,0 +1,36 @@
+{
+  "task_id": "2026-09-05-agent-control-pi-web-lifecycle",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-05-agent-control-pi-web-lifecycle",
+  "objective": "实现一个受控的 pi-web/Git Session 生命周期 CLI，把最多 6 个任务的 dispatch、status、follow-up、merge 与 cleanup 收敛为固定安全命令，减少 Codex 逐条 curl 和 Git 提权；不得改变 V2 业务代码或绕过 Codex 最终验收。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "agent-control/pi_web_task_runner.py",
+    "agent-control/tests/test_pi_web_task_runner.py",
+    "scripts/agents/pi-web-task"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "**/secrets/**",
+    "**/.env",
+    "AGENTS.md",
+    "commerce-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "mercado-ops/**",
+    "paris-ops/**"
+  ],
+  "verification_commands": [
+    "python -m pytest -q agent-control/tests/test_pi_web_task_runner.py",
+    "python -m compileall -q agent-control/pi_web_task_runner.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增 scripts/agents/pi-web-task 作为唯一入口，Python runner 只使用标准库、固定 argv subprocess 和 urllib；不使用 shell=True，不读取 secrets，不执行任务提供的任意命令。",
+    "dispatch 支持一次 1-6 个 agent-control/tasks 下的合同：校验 task_id、绝对隔离 worktree 形态、相对 allowlist/forbidden 路径、DeepSeek 仅 off/low/high/max；从干净主分支创建独立 codex/<task-id> 分支/worktree，通过回环 pi-web 创建 Session、设置 deepseek-v4-flash 与档位并发送由合同生成的 prompt。",
+    "status/inspect/follow-up/merge/cleanup 均通过受控 task_id 查找 /private/tmp 下的非敏感状态；pi-web URL 只允许 localhost/127.0.0.1，最多操作 6 个任务；HTTP/JSON/部分失败返回稳定非零退出码和不含响应正文的安全错误。",
+    "merge 只接受目标 Session worktree 当前 HEAD commit，先验证 worktree 干净、commit 后变更文件严格位于合同 allowlist、正式主工作树干净，再使用固定 argv cherry-pick；不自动宣称验收通过。cleanup 只归档对应 Session、移除对应 worktree，并删除严格派生的临时分支；支持批量。",
+    "测试使用临时 Git 仓库和本地 fake HTTP server，覆盖成功主链路、批量上限、路径/URL/allowlist 越权、HTTP 失败、脏工作树、错误 commit、部分 dispatch 回滚与 cleanup 幂等；不要求 fuzz，不访问真实 pi-web 或网络。",
+    "只修改 allowlist，定向测试和 diff check 通过；交付修改、测试、越界和敏感路径声明。"
+  ]
+}
