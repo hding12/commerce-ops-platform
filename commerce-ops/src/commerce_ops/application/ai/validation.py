@@ -83,6 +83,104 @@ def _strip_forbidden(value: Any, *, path: str, warnings: list[FieldIssue]) -> An
 
 
 # --------------------------------------------------------------------------
+# 敏感键名（参数 / context / proposal / 模型输出通用规则）
+# --------------------------------------------------------------------------
+# 语义（稳定且不过度误伤统计字段）：
+# - 归一化（小写 + 去非字母数字）后**精确等于**凭证黑名单 → 敏感
+#   （token / access_token / refresh_token / authorization / cookie / …）。
+# - 词级判定：对键做分隔符 + camelCase 词切分后，任一词命中凭证词
+#   （token/password/secret/credential/authorization/authentication/cookie）
+#   即敏感，**但 token 后紧跟统计词（count/total/usage/remaining/limit 等）时
+#   视为统计字段放行**（token_count / tokenCount 不误伤）。
+# - api_key 形态：key 前一词为 api 时敏感（openai_api_key / openaiApiKey）。
+# - 由此 openai_api_key / bearer_token / database_password / client_secret_value
+#   一律拒绝；product_key / skuKey / token_count / total_tokens 等业务标识与
+#   统计字段正常放行。
+# --------------------------------------------------------------------------
+
+_SENSITIVE_EXACT_NORMALIZED = frozenset(
+    {
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "authorization",
+        "authentication",
+        "cookie",
+        "setcookie",
+        "secret",
+        "clientsecret",
+        "apikey",
+        "password",
+        "credential",
+    }
+)
+
+_SENSITIVE_WORDS = frozenset(
+    {"token", "password", "secret", "credential", "authorization", "authentication", "cookie", "setcookie"}
+)
+
+# token 后紧跟这些词时是统计量（token 计数/用量），不是凭证载体。
+_TOKEN_STAT_WORDS = frozenset(
+    {"count", "counts", "total", "usage", "remaining", "limit", "max", "min", "length", "size", "available", "used"}
+)
+
+
+def _split_key_words(key: str) -> list[str]:
+    """把键名切分为词：先拆 camelCase，再按非字母数字分隔，全小写。"""
+    step = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
+    step = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", step)
+    return [word for word in re.split(r"[^A-Za-z0-9]+", step.lower()) if word]
+
+
+def is_sensitive_key_name(key: str) -> bool:
+    """判定键名是否承载凭证；统计/业务标识字段不误伤。"""
+    if not isinstance(key, str):
+        return False
+    normalized = re.sub(r"[^a-z0-9]", "", key.lower())
+    if normalized in _SENSITIVE_EXACT_NORMALIZED:
+        return True
+    words = _split_key_words(key)
+    for index, word in enumerate(words):
+        if word in _SENSITIVE_WORDS:
+            if word == "token" and index + 1 < len(words) and words[index + 1] in _TOKEN_STAT_WORDS:
+                continue
+            return True
+        if word == "key" and index > 0 and words[index - 1] == "api":
+            return True
+    return False
+
+
+_REMOVE_SENSITIVE_MESSAGE = "sensitive field removed from AI output"
+
+
+def strip_sensitive_fields(value: Mapping[str, Any]) -> tuple[dict[str, Any], list[FieldIssue]]:
+    """递归移除敏感键并返回 ``(cleaned, warnings)``（与禁止字段同路径语义）。
+
+    供 service 在 Schema 校验前对模型输出执行，确保模型输出不能把 token/
+    secret/credential 等键（含大小写/分隔符/camelCase 变体与嵌套）带入
+    Proposal。warning code 恒为 ``sensitive_field_removed``，不含被移除值。
+    """
+    warnings: list[FieldIssue] = []
+    cleaned = _strip_sensitive(value, path="", warnings=warnings)
+    return cleaned, warnings
+
+
+def _strip_sensitive(value: Any, *, path: str, warnings: list[FieldIssue]) -> Any:
+    if isinstance(value, Mapping):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            child_path = f"{path}.{key}" if path else key
+            if isinstance(key, str) and is_sensitive_key_name(key):
+                warnings.append(FieldIssue(field=child_path, code="sensitive_field_removed", message=_REMOVE_SENSITIVE_MESSAGE))
+                continue
+            result[key] = _strip_sensitive(item, path=child_path, warnings=warnings)
+        return result
+    if isinstance(value, list):
+        return [_strip_sensitive(item, path=f"{path}[{index}]", warnings=warnings) for index, item in enumerate(value)]
+    return value
+
+
+# --------------------------------------------------------------------------
 # 严格单一 JSON object 解析
 # --------------------------------------------------------------------------
 

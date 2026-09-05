@@ -50,6 +50,7 @@ from .validation import (
     PureSchemaValidator,
     filter_forbidden_decision_fields,
     parse_single_json_object,
+    strip_sensitive_fields,
 )
 
 DEFAULT_TIMEOUT_SECONDS = 60.0
@@ -164,6 +165,10 @@ class AiService:
             )
         # 2. Schema 验证前递归移除禁止决策字段（大小写/嵌套不可绕过）
         filtered, warnings = filter_forbidden_decision_fields(parsed)
+        # 2b. 同一阶段剥离模型输出中的敏感键（token/secret/credential 等），
+        #     确保敏感键不得进入 Proposal（含大小写/分隔符/嵌套变体）。
+        filtered, sensitive_warnings = strip_sensitive_fields(filtered)
+        warnings = warnings + sensitive_warnings
         # 3. 注入纯 validator 执行 Schema 校验
         try:
             issues = list(self._validator.validate(value=filtered, schema=request.schema))

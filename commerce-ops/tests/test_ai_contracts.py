@@ -313,6 +313,18 @@ def test_lm_studio_allows_only_loopback_http_or_https() -> None:
     assert _profile(provider_kind="lm_studio", base_url="http://127.0.0.2:1234/v1").base_url == "http://127.0.0.2:1234/v1"
 
 
+def test_lm_studio_ipv6_loopback_is_normalized_with_brackets() -> None:
+    profile = _profile(provider_kind="lm_studio", base_url="http://[::1]:1234/v1", credential_ref=None)
+    assert profile.base_url == "http://[::1]:1234/v1"
+    https_profile = _profile(provider_kind="lm_studio", base_url="https://[::1]:8443/v1/", credential_ref=None)
+    assert https_profile.base_url == "https://[::1]:8443/v1"
+
+
+def test_remote_base_url_preserves_ipv6_brackets() -> None:
+    profile = _profile(base_url="https://[::1]:8443/v1/")
+    assert profile.base_url == "https://[::1]:8443/v1"
+
+
 @pytest.mark.parametrize(
     "bad,reason",
     [
@@ -320,6 +332,11 @@ def test_lm_studio_allows_only_loopback_http_or_https() -> None:
         ("https://example.com/v1", "invalid_url"),
         ("http://0.0.0.0:1234/v1", "invalid_url"),
         ("ftp://127.0.0.1:1234/v1", "invalid_scheme"),
+        # 伪 loopback 域名：字符串前缀不得当作 IP 语义
+        ("http://127.example.com:1234/v1", "invalid_url"),
+        ("http://127.0.0.1.evil:1234/v1", "invalid_url"),
+        ("http://127.0.0.1.localhost:1234/v1", "invalid_url"),
+        ("http://localhost.evil:1234/v1", "invalid_url"),
     ],
 )
 def test_lm_studio_rejects_non_loopback_or_bad_scheme(bad: str, reason: str) -> None:
@@ -369,12 +386,42 @@ def test_profile_parameters_reject_non_finite_numbers(bad: object) -> None:
         {"nested": {"token": "t-1"}},
         {"client_secret": "s"},
         {"temperature": 0.2, "password": "pw"},
+        # 复合敏感键（验收要求）：前缀/分隔符不得绕过
+        {"openai_api_key": "sk-abc"},
+        {"bearer_token": "bt"},
+        {"database_password": "pw"},
+        {"client_secret_value": "cs"},
+        {"openaiApiKey": "sk-camel"},
+        {"ClientSecretValue": "cs-camel"},
+        {"Access-Token-Value": "at"},
     ],
 )
 def test_profile_parameters_reject_sensitive_key_names(bad: object) -> None:
     with pytest.raises(InvalidArgumentError) as exc_info:
         _profile(parameters=bad)  # type: ignore[arg-type]
     assert exc_info.value.details == {"field": "parameters", "reason": "sensitive_key"}
+
+
+def test_profile_parameters_allow_statistical_and_identifier_keys() -> None:
+    params = {
+        "token_count": 12,
+        "tokenCount": 3,
+        "total_tokens": 8,
+        "usage": {"prompt_tokens": 1, "completion_tokens": 2},
+        "product_key": "sku-1",
+        "skuKey": "sku-2",
+    }
+    profile = _profile(parameters=params)
+    assert profile.parameters == params
+
+
+def test_profile_parameters_allow_plain_statistical_words_but_reject_credential_pairs() -> None:
+    # 统计字段与业务标识允许；凭证载体仍拒绝
+    assert "access_token_count" in _profile(parameters={"access_token_count": 1}).parameters
+    with pytest.raises(InvalidArgumentError):
+        _profile(parameters={"access_token": "t"})
+    with pytest.raises(InvalidArgumentError):
+        _profile(parameters={"apiKey": "k"})
 
 
 @pytest.mark.parametrize("bad", [{"when": dt.datetime(2026, 1, 1)}, {"data": b"\x00\x01"}, {"p": Path("/tmp/x")}])
@@ -541,12 +588,22 @@ def test_request_rejects_non_json_safe_context(bad: object) -> None:
         {"AUTHORIZATION": "Bearer x"},
         {"nested": {"token": "t"}},
         {"variants": [{"access_token": "a"}]},
+        {"openai_api_key": "k"},
+        {"client_secret_value": "s"},
+        {"bearer_token": "b"},
+        {"variants": [{"OpenaiApiKey": "k"}]},
     ],
 )
 def test_request_context_rejects_sensitive_keys_at_any_depth(bad: object) -> None:
     with pytest.raises(InvalidArgumentError) as exc_info:
         _request(context=bad)  # type: ignore[arg-type]
     assert exc_info.value.details == {"field": "context", "reason": "sensitive_key"}
+
+
+def test_request_context_allows_statistical_token_fields() -> None:
+    context = {"stats": {"token_count": 12, "total_tokens": 8, "prompt_tokens": 3}}
+    request = _request(context=context)
+    assert request.context == context
 
 
 @pytest.mark.parametrize("bad", ["", "   ", "run 1", "run/1", "run\n1"])
@@ -718,6 +775,54 @@ def test_result_rejects_naive_datetimes() -> None:
 def test_result_rejects_finished_before_started() -> None:
     with pytest.raises(InvalidArgumentError):
         _result(started_at=_at(5), finished_at=_at(4))
+
+
+# ------------------------------------------------------------ 终态不变量
+
+
+def test_result_success_requires_proposal() -> None:
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        _result(status=AiRunStatus.SUCCESS, proposal=None, errors=())
+    assert exc_info.value.details == {"field": "proposal", "reason": "success_requires_proposal"}
+
+
+def test_result_success_forbids_errors() -> None:
+    issue = FieldIssue("response", "invalid_json", "bad")
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        _result(status=AiRunStatus.SUCCESS, proposal={"title": "x"}, errors=(issue,))
+    assert exc_info.value.details == {"field": "errors", "reason": "success_requires_no_errors"}
+
+
+def test_result_failed_requires_at_least_one_error() -> None:
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        _result(status=AiRunStatus.FAILED, proposal=None, errors=())
+    assert exc_info.value.details == {"field": "errors", "reason": "failed_requires_errors"}
+
+
+def test_result_failed_forbids_proposal() -> None:
+    issue = FieldIssue("response", "invalid_json", "bad")
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        _result(status=AiRunStatus.FAILED, proposal={"title": "x"}, errors=(issue,))
+    assert exc_info.value.details == {"field": "proposal", "reason": "failed_requires_no_proposal"}
+
+
+def test_result_success_allows_empty_object_proposal_without_errors() -> None:
+    result = _result(proposal={})
+    assert result.status is AiRunStatus.SUCCESS
+    assert result.proposal == {}
+    assert result.errors == ()
+
+
+def test_result_proposal_rejects_sensitive_composite_keys() -> None:
+    for bad_proposal in ({"title": "x", "openai_api_key": "k"}, {"bearer_token": "b"}, {"client_secret_value": "s"}):
+        with pytest.raises(InvalidArgumentError) as exc_info:
+            _result(proposal=bad_proposal)
+        assert exc_info.value.details == {"field": "proposal", "reason": "sensitive_key"}
+
+
+def test_result_proposal_allows_statistical_token_fields() -> None:
+    proposal = {"title": "x", "token_count": 3, "total_tokens": 9}
+    assert _result(proposal=proposal).proposal == proposal
 
 
 def test_result_to_public_excludes_raw_text_and_proposal() -> None:

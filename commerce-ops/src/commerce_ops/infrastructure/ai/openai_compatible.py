@@ -89,16 +89,36 @@ class HttpTransport(Protocol):
         """发送 JSON POST；返回状态码与原始 body。"""
 
 
-class UrllibHttpTransport:
-    """stdlib urllib 实现的默认 Transport（真实网络；测试一律注入 fake）。
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """拒绝一切重定向：3xx 走受控非 200 路径，Authorization 不得跟随离开 base_url。"""
 
-    - 显式 ``timeout_seconds`` 原样传给 ``urlopen``。
+    def redirect_request(
+        self,
+        req: Any,
+        fp: Any,
+        code: int,
+        msg: Any,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+class UrllibHttpTransport:
+    """stdlib urllib 实现的默认 Transport（真实网络；测试一律注入 fake opener）。
+
+    - 显式 ``timeout_seconds`` 原样传给 ``opener.open``。
+    - **禁止自动重定向**：opener 用 ``_NoRedirectHandler`` 替换默认的自动跟随
+      handler，3xx 作为受控 ``TransportResponse`` 返回（不泄漏 Authorization）。
     - 响应体超过 ``_MAX_RESPONSE_BYTES`` 视为传输错误（抛 ``OSError``）。
-    - HTTPError（4xx/5xx）读取受限 body 后以 ``TransportResponse`` 返回；
-      URLError / OSError / TimeoutError 上抛。
+    - HTTPError（含被拒的 3xx）读取受限 body 后以 ``TransportResponse`` 返回；
+      URLError / OSError / TimeoutError 上抛（由 Provider 映射为稳定错误）。
     """
 
     _MAX_RESPONSE_BYTES = _MAX_RESPONSE_BYTES
+
+    def __init__(self) -> None:
+        self._opener: urllib.request.OpenerDirector = urllib.request.build_opener(_NoRedirectHandler)
 
     def post_json(
         self,
@@ -115,7 +135,7 @@ class UrllibHttpTransport:
             headers=dict(headers),
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+            with self._opener.open(request, timeout=timeout_seconds) as response:
                 body = response.read(self._MAX_RESPONSE_BYTES + 1)
                 status = int(response.status)
         except urllib.error.HTTPError as exc:

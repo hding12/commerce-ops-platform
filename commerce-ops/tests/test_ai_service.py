@@ -341,6 +341,65 @@ def test_word_boundary_fields_not_named_in_blacklist_are_kept() -> None:
     assert result.warnings == ()
 
 
+# ------------------------------------------------------------ 模型输出的敏感键剥离
+
+
+def test_model_output_sensitive_keys_are_stripped_from_proposal() -> None:
+    raw = json.dumps(
+        {
+            "title": "Zapatillas",
+            "token_count": 5,
+            "access_token": "leak-1",
+            "client_secret_value": "leak-2",
+            "openai_api_key": "leak-3",
+        }
+    )
+    provider = FakeProvider(raw_text=raw)
+    result = _run(_request(), provider=provider)
+    assert result.status is AiRunStatus.SUCCESS
+    assert result.proposal == {"title": "Zapatillas", "token_count": 5}
+    removed = {issue.field for issue in result.warnings}
+    assert "access_token" in removed
+    assert "client_secret_value" in removed
+    assert "openai_api_key" in removed
+    assert all(issue.code == "sensitive_field_removed" for issue in result.warnings)
+    proposal_text = json.dumps(result.proposal)
+    for secret in ("leak-1", "leak-2", "leak-3"):
+        assert secret not in proposal_text
+    assert result.raw_text == raw  # 原稿保留（含敏感字面量），但不进入 Proposal/公开结构
+
+
+def test_sensitive_stripping_cannot_be_bypassed_by_case_or_nesting() -> None:
+    raw = json.dumps(
+        {
+            "title": "Zapatillas",
+            "nested": {"Openai_Api_Key": "k", "keep": 1},
+            "variants": [{"name": "A", "Bearer-Token": "t"}],
+            "stats": {"token_count": 2},
+        }
+    )
+    provider = FakeProvider(raw_text=raw)
+    result = _run(_request(), provider=provider)
+    assert result.status is AiRunStatus.SUCCESS
+    assert result.proposal == {"title": "Zapatillas", "nested": {"keep": 1}, "variants": [{"name": "A"}], "stats": {"token_count": 2}}
+    removed = {issue.field for issue in result.warnings}
+    assert "nested.Openai_Api_Key" in removed
+    assert "variants[0].Bearer-Token" in removed
+    assert all(issue.code == "sensitive_field_removed" for issue in result.warnings)
+    assert "\"k\"" not in json.dumps(result.proposal)
+
+
+def test_sensitive_fields_are_stripped_before_schema_validation() -> None:
+    # schema 只要求 title；模型只给出敏感字段时，剥离后为空 object → missing title
+    provider = FakeProvider(raw_text='{"access_token": "t"}')
+    result = _run(_request(), provider=provider)
+    assert result.status is AiRunStatus.FAILED
+    assert result.proposal is None
+    assert [issue.code for issue in result.errors] == ["missing_required_field"]
+    assert [issue.code for issue in result.warnings] == ["sensitive_field_removed"]
+    assert result.raw_text == '{"access_token": "t"}'
+
+
 # ------------------------------------------------------------ 注入 validator
 
 

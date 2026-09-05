@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import urllib.error
+import urllib.request
 
 import pytest
 
@@ -33,7 +35,7 @@ from commerce_ops.application.ai import (
     ProviderTransportError,
 )
 from commerce_ops.application.contracts import CommerceOpsError, ConfigurationError
-from commerce_ops.infrastructure.ai import OpenAICompatibleProvider
+from commerce_ops.infrastructure.ai import OpenAICompatibleProvider, UrllibHttpTransport
 
 _PNG_BYTES = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4
 
@@ -170,6 +172,20 @@ def test_request_is_sent_to_chat_completions_endpoint_once() -> None:
     assert response.raw_text == _RAW_JSON
     assert len(transport.calls) == 1
     assert transport.last_url == "https://api.example.com/v1/chat/completions"
+
+
+def test_lm_studio_ipv6_loopback_builds_valid_chat_completions_url() -> None:
+    transport = FakeTransport()
+    profile = _profile(kind=ProviderKind.LM_STUDIO, base_url="http://[::1]:1234/v1", credential_ref=None)
+    _complete(transport=transport, request=_request(profile=profile))
+    assert transport.last_url == "http://[::1]:1234/v1/chat/completions"
+
+
+def test_remote_ipv6_https_builds_valid_chat_completions_url() -> None:
+    transport = FakeTransport()
+    profile = _profile(kind=ProviderKind.OPENAI_COMPATIBLE, base_url="https://[::1]:8443/v1", credential_ref=None)
+    _complete(transport=transport, request=_request(profile=profile))
+    assert transport.last_url == "https://[::1]:8443/v1/chat/completions"
 
 
 def test_payload_contains_model_messages_stream_and_parameters() -> None:
@@ -408,3 +424,85 @@ def test_provider_exceptions_are_commerce_ops_errors_without_leaking() -> None:
     assert exc_info.value.to_public()["code"] == "invalid_state"
     assert exc_info.value.to_public()["message"]  # 非空、稳定
     assert "repr" not in repr(exc_info.value).lower()
+
+
+# ------------------------------------------------------------ 默认 Transport：禁止自动重定向
+
+
+class _FakeResponse:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self.body = body
+        self.closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        return self.body[:size] if size >= 0 else self.body
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.closed = True
+        return False
+
+
+def _url() -> str:
+    return "https://api.example.com/v1/chat/completions"
+
+
+def test_default_transport_does_not_install_auto_redirect_handler() -> None:
+    transport = UrllibHttpTransport()
+    redirect_handlers = [
+        handler
+        for handler in transport._opener.handlers  # type: ignore[attr-defined]
+        if isinstance(handler, urllib.request.HTTPRedirectHandler)
+    ]
+    # 只允许存在“显式返回 None、拒绝重定向”的 handler；auto-follow 默认 handler 被移除
+    assert redirect_handlers, "transport must keep a redirect handler slot"
+    assert all(handler.redirect_request(None, None, 302, None, {}, "https://evil.example.com") is None for handler in redirect_handlers)
+
+
+def test_default_transport_returns_3xx_as_controlled_non_200(monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = UrllibHttpTransport()
+    opened: list[str] = []
+
+    class _RedirectingOpener:
+        def open(self, request: urllib.request.Request, timeout: float | None = None) -> object:
+            opened.append(request.full_url)
+            raise urllib.error.HTTPError(request.full_url, 302, "Found", {}, io.BytesIO(b"moved"))
+
+    monkeypatch.setattr(transport, "_opener", _RedirectingOpener())
+    response = transport.post_json(_url(), headers={}, payload_bytes=b"{}", timeout_seconds=5.0)
+    assert response.status == 302
+    assert response.body == b"moved"
+    # 未被自动跟随：只发起一次请求（若跟随会再次请求 Location）
+    assert opened == [_url()]
+
+
+def test_default_transport_returns_2xx_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = UrllibHttpTransport()
+    payload = b'{"ok": true}'
+
+    class _OkOpener:
+        def open(self, request: urllib.request.Request, timeout: float | None = None) -> _FakeResponse:
+            return _FakeResponse(200, payload)
+
+    monkeypatch.setattr(transport, "_opener", _OkOpener())
+    response = transport.post_json(_url(), headers={}, payload_bytes=b"{}", timeout_seconds=5.0)
+    assert response.status == 200
+    assert response.body == payload
+
+
+def test_default_transport_propagates_timeout_from_opener(monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = UrllibHttpTransport()
+    captured: list[float] = []
+
+    class _TimedOutOpener:
+        def open(self, request: urllib.request.Request, timeout: float | None = None) -> object:
+            captured.append(timeout if timeout is not None else 0.0)  # type: ignore[arg-type]
+            raise TimeoutError("timed out")
+
+    monkeypatch.setattr(transport, "_opener", _TimedOutOpener())
+    with pytest.raises(TimeoutError):
+        transport.post_json(_url(), headers={}, payload_bytes=b"{}", timeout_seconds=9.5)
+    assert captured == [9.5]

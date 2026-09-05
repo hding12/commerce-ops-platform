@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import ipaddress
 import math
 import re
 import urllib.parse
@@ -58,7 +59,7 @@ from commerce_ops.application.contracts.errors import (
     InvalidArgumentError,
 )
 
-from .validation import validate_schema_structure
+from .validation import is_sensitive_key_name, validate_schema_structure
 
 # --------------------------------------------------------------------------
 # 固定 token 与数值上限（模块内常量；测试可通过 monkeypatch 缩容验证）
@@ -78,23 +79,6 @@ MAX_PROMPT_CHARS = 200_000
 MAX_MODEL_CHARS = 200
 MAX_RUN_ID_CHARS = 128
 MAX_MEDIA_ID_CHARS = 128
-
-_SENSITIVE_KEY_NORMALIZED = frozenset(
-    {
-        "token",
-        "accesstoken",
-        "refreshtoken",
-        "authorization",
-        "authentication",
-        "cookie",
-        "setcookie",
-        "secret",
-        "clientsecret",
-        "apikey",
-        "password",
-        "credential",
-    }
-)
 
 _DEFAULT_PARAMETERS: dict[str, Any] = {}
 
@@ -241,11 +225,6 @@ def _require_prompt(value: object, *, field: str) -> str:
     return cleaned
 
 
-def _is_sensitive_key(key: str) -> bool:
-    normalized = re.sub(r"[^a-z0-9]", "", key.lower())
-    return normalized in _SENSITIVE_KEY_NORMALIZED
-
-
 def _require_json_safe_object(value: object, *, field: str, reject_sensitive_keys: bool) -> object:
     """要求顶层 Mapping 且递归 JSON-safe；返回递归冻结结构（只读映射/元组）。"""
     isolated = copy.deepcopy(value)
@@ -277,7 +256,7 @@ def _freeze_json_safe(value: Any, *, field: str, reject_sensitive_keys: bool, de
                     f"invalid {field}",
                     details={"field": field, "reason": "not_json_safe"},
                 )
-            if reject_sensitive_keys and _is_sensitive_key(key):
+            if reject_sensitive_keys and is_sensitive_key_name(key):
                 raise InvalidArgumentError(
                     f"invalid {field}",
                     details={"field": field, "reason": "sensitive_key"},
@@ -374,13 +353,19 @@ def _parse_capability(value: object) -> AiCapability:
 # base_url 校验
 # --------------------------------------------------------------------------
 
-_LOOPBACK_HOST_PREFIX = "127."
-
 
 def _is_loopback_host(host: str) -> bool:
-    if host == "localhost" or host == "::1" or host.startswith(_LOOPBACK_HOST_PREFIX):
+    """严格 loopback 语义：仅字面 localhost 或真正 is_loopback 的 IP。
+
+    用 ``ipaddress`` 判定，杜绝 ``127.example.com`` / ``127.0.0.1.evil`` 这类
+    字符串前缀绕过；域名只接受精确 ``localhost``。
+    """
+    if host == "localhost":
         return True
-    return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _normalize_base_url(value: object, *, provider_kind: ProviderKind) -> str:
@@ -455,9 +440,11 @@ def _normalize_base_url(value: object, *, provider_kind: ProviderKind) -> str:
             "invalid base_url",
             details={"field": "base_url", "reason": "invalid_url"},
         )
-    netloc = hostname
+    netloc_host = f"[{hostname}]" if ":" in hostname else hostname
     if parts.port is not None:
-        netloc = f"{hostname}:{parts.port}"
+        netloc = f"{netloc_host}:{parts.port}"
+    else:
+        netloc = netloc_host
     path = parts.path or ""
     while path.endswith("/"):
         path = path[:-1]
@@ -900,8 +887,32 @@ class AiRunResult:
                     details={"field": "proposal", "reason": "invalid_type"},
                 )
             frozen_proposal = _require_json_safe_object(
-                dict(proposal), field="proposal", reject_sensitive_keys=False
+                dict(proposal), field="proposal", reject_sensitive_keys=True
             )
+        if normalized_status is AiRunStatus.SUCCESS:
+            # 终态不变量：SUCCESS 必须携带 Proposal 且不得带错误。
+            if frozen_proposal is None:
+                raise InvalidArgumentError(
+                    "success results must carry a proposal",
+                    details={"field": "proposal", "reason": "success_requires_proposal"},
+                )
+            if normalized_errors:
+                raise InvalidArgumentError(
+                    "success results must not carry errors",
+                    details={"field": "errors", "reason": "success_requires_no_errors"},
+                )
+        else:
+            # 终态不变量：FAILED 必须至少一个错误且不得带 Proposal。
+            if frozen_proposal is not None:
+                raise InvalidArgumentError(
+                    "failed results must not carry a proposal",
+                    details={"field": "proposal", "reason": "failed_requires_no_proposal"},
+                )
+            if not normalized_errors:
+                raise InvalidArgumentError(
+                    "failed results must carry at least one error",
+                    details={"field": "errors", "reason": "failed_requires_errors"},
+                )
         object.__setattr__(self, "run_id", cleaned_run_id)
         object.__setattr__(self, "profile", profile)
         object.__setattr__(self, "status", normalized_status)
