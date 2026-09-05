@@ -24,6 +24,7 @@ from commerce_ops.application.contracts.errors import (
 )
 
 from commerce_ops.application.intake import (
+    AiRunAuditStatus,
     Confidence,
     ControlledValue,
     DraftStyle,
@@ -47,6 +48,19 @@ T2 = datetime(2026, 9, 5, 9, 10, 0, tzinfo=UTC)
 
 def canon(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+SUMMARY = canon(
+    {
+        "profile_key": "intake_classify",
+        "task_type": "classify",
+        "provider_kind": "lm_studio",
+        "model": "intake-model",
+        "prompt_version": "v1",
+        "schema_version": "v1",
+        "capabilities": ["text", "vision"],
+    }
+)
 
 
 def manifest_bytes() -> bytes:
@@ -167,7 +181,7 @@ def test_create_intake_session() -> None:
 
 def test_start_ai_run_from_draft() -> None:
     created = review_mod.create_intake_session(session_id="isn_1", created_by="u", input_manifest_json=manifest_bytes(), at=T0)
-    running = review_mod.start_ai_run(created, run_id="run_1", at=T1)
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
     assert running.status is IntakeSessionStatus.AI_RUNNING
     assert running.ai_run_id == "run_1"
     assert running.resume_status is IntakeSessionStatus.DRAFT
@@ -178,20 +192,20 @@ def test_start_ai_run_from_draft() -> None:
 
 def test_start_ai_run_rejects_wrong_status() -> None:
     created = review_mod.create_intake_session(session_id="isn_1", created_by="u", input_manifest_json=manifest_bytes(), at=T0)
-    running = review_mod.start_ai_run(created, run_id="run_1", at=T1)
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
     with pytest.raises(InvalidStateError):
-        review_mod.start_ai_run(running, run_id="run_2", at=T2)
+        review_mod.start_ai_run(running, run_id="run_2", profile_summary=SUMMARY, at=T2)
     applied = session(status=IntakeSessionStatus.APPLIED, version=1, proposal=proposal(), product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1")
     with pytest.raises(InvalidStateError):
-        review_mod.start_ai_run(applied, run_id="run_2", at=T1)
+        review_mod.start_ai_run(applied, run_id="run_2", profile_summary=SUMMARY, at=T1)
     abandoned = session(status=IntakeSessionStatus.ABANDONED, version=1)
     with pytest.raises(InvalidStateError):
-        review_mod.start_ai_run(abandoned, run_id="run_2", at=T1)
+        review_mod.start_ai_run(abandoned, run_id="run_2", profile_summary=SUMMARY, at=T1)
 
 
 def test_ai_failure_from_draft_keeps_no_proposal_and_returns_to_draft() -> None:
     created = review_mod.create_intake_session(session_id="isn_1", created_by="u", input_manifest_json=manifest_bytes(), at=T0)
-    running = review_mod.start_ai_run(created, run_id="run_1", at=T1)
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
     failed = review_mod.finish_ai_run_failed(running, run_id="run_1", at=T2)
     assert failed.status is IntakeSessionStatus.DRAFT
     assert failed.proposal is None
@@ -201,7 +215,7 @@ def test_ai_failure_from_draft_keeps_no_proposal_and_returns_to_draft() -> None:
 
 def test_ai_success_from_draft_replaces_and_enters_review() -> None:
     created = review_mod.create_intake_session(session_id="isn_1", created_by="u", input_manifest_json=manifest_bytes(), at=T0)
-    running = review_mod.start_ai_run(created, run_id="run_1", at=T1)
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
     new_proposal = proposal(ai_run_id="run_1")
     done = review_mod.finish_ai_run_success(running, run_id="run_1", proposal=new_proposal, at=T2)
     assert done.status is IntakeSessionStatus.REVIEW
@@ -212,7 +226,7 @@ def test_ai_success_from_draft_replaces_and_enters_review() -> None:
 
 def test_cancel_behaves_like_failure_keeping_proposal() -> None:
     base = review_session(version=3)
-    running = review_mod.start_ai_run(base, run_id="run_2", at=T1)
+    running = review_mod.start_ai_run(base, run_id="run_2", profile_summary=SUMMARY, at=T1)
     canceled = review_mod.cancel_ai_run(running, run_id="run_2", at=T2)
     assert canceled.status is IntakeSessionStatus.REVIEW
     assert canceled.proposal == base.proposal
@@ -221,7 +235,7 @@ def test_cancel_behaves_like_failure_keeping_proposal() -> None:
 
 def test_review_regeneration_failure_keeps_review() -> None:
     base = review_session(version=1)
-    running = review_mod.start_ai_run(base, run_id="run_2", at=T1)
+    running = review_mod.start_ai_run(base, run_id="run_2", profile_summary=SUMMARY, at=T1)
     failed = review_mod.finish_ai_run_failed(running, run_id="run_2", at=T2)
     assert failed.status is IntakeSessionStatus.REVIEW
     assert failed.proposal == base.proposal
@@ -230,7 +244,7 @@ def test_review_regeneration_failure_keeps_review() -> None:
 def test_regeneration_after_type_switch_failure_returns_needs_regeneration() -> None:
     base = review_mod.switch_product_type(review_session(version=1), product_type_key="pants", adapter_version="v2", at=T1)
     assert base.status is IntakeSessionStatus.NEEDS_REGENERATION
-    running = review_mod.start_ai_run(base, run_id="run_2", at=T1)
+    running = review_mod.start_ai_run(base, run_id="run_2", profile_summary=SUMMARY, at=T1)
     failed = review_mod.cancel_ai_run(running, run_id="run_2", at=T2)
     assert failed.status is IntakeSessionStatus.NEEDS_REGENERATION
     assert failed.proposal is not None
@@ -238,7 +252,7 @@ def test_regeneration_after_type_switch_failure_returns_needs_regeneration() -> 
 
 def test_stale_or_unknown_run_results_rejected() -> None:
     created = review_mod.create_intake_session(session_id="isn_1", created_by="u", input_manifest_json=manifest_bytes(), at=T0)
-    running = review_mod.start_ai_run(created, run_id="run_1", at=T1)
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
     # run_id 与当前运行不匹配（迟到结果）
     with pytest.raises(InvalidStateError) as exc:
         review_mod.finish_ai_run_success(running, run_id="run_0", proposal=proposal(ai_run_id="run_0"), at=T2)
@@ -253,7 +267,7 @@ def test_stale_or_unknown_run_results_rejected() -> None:
         review_mod.finish_ai_run_failed(done, run_id="run_1", at=T2)
     assert exc.value.details["reason"] == "not_ai_running"
     # proposal 的 run 不匹配当前 run 拒绝
-    running2 = review_mod.start_ai_run(created, run_id="run_9", at=T1)
+    running2 = review_mod.start_ai_run(created, run_id="run_9", profile_summary=SUMMARY, at=T1)
     with pytest.raises(InvalidArgumentError):
         review_mod.finish_ai_run_success(running2, run_id="run_9", proposal=proposal(ai_run_id="run_1"), at=T2)
 
@@ -261,7 +275,7 @@ def test_stale_or_unknown_run_results_rejected() -> None:
 def test_success_replaces_whole_proposal_and_drops_manual_edits() -> None:
     base = review_session(version=1)
     edited = review_mod.edit_product_name(base, name_es="Otro nombre", at=T1)
-    running = review_mod.start_ai_run(edited, run_id="run_2", at=T1)
+    running = review_mod.start_ai_run(edited, run_id="run_2", profile_summary=SUMMARY, at=T1)
     fresh = proposal(ai_run_id="run_2", name_es="Nombre fresco", warnings=())
     done = review_mod.finish_ai_run_success(running, run_id="run_2", proposal=fresh, at=T2)
     assert done.proposal.name_es == "Nombre fresco"
@@ -270,7 +284,7 @@ def test_success_replaces_whole_proposal_and_drops_manual_edits() -> None:
 
 def test_every_transition_bumps_version_and_updated_at() -> None:
     created = review_mod.create_intake_session(session_id="isn_1", created_by="u", input_manifest_json=manifest_bytes(), at=T0)
-    running = review_mod.start_ai_run(created, run_id="run_1", at=T1)
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
     done = review_mod.finish_ai_run_failed(running, run_id="run_1", at=T2)
     assert (created.version, running.version, done.version) == (0, 1, 2)
     assert done.updated_at == T2
@@ -692,7 +706,7 @@ def test_edits_after_applied_or_abandoned_fail_closed() -> None:
     with pytest.raises(InvalidStateError):
         review_mod.delete_variant(applied, variant_id="va_1", at=T1)
     with pytest.raises(InvalidStateError):
-        review_mod.start_ai_run(applied, run_id="run_x", at=T1)
+        review_mod.start_ai_run(applied, run_id="run_x", profile_summary=SUMMARY, at=T1)
 
     abandoned = session(status=IntakeSessionStatus.ABANDONED, version=1)
     with pytest.raises(InvalidStateError):
@@ -701,7 +715,7 @@ def test_edits_after_applied_or_abandoned_fail_closed() -> None:
 
 def test_edits_while_ai_running_fail_closed() -> None:
     base = review_session(version=1)
-    running = review_mod.start_ai_run(base, run_id="run_2", at=T1)
+    running = review_mod.start_ai_run(base, run_id="run_2", profile_summary=SUMMARY, at=T1)
     with pytest.raises(InvalidStateError):
         review_mod.edit_product_name(running, name_es="Hack", at=T1)
     with pytest.raises(InvalidStateError):
@@ -727,7 +741,7 @@ def test_abandon_session() -> None:
         review_mod.abandon_session(abandoned, at=T1)
     draft = session(version=1)
     assert review_mod.abandon_session(draft, at=T1).status is IntakeSessionStatus.ABANDONED
-    running = review_mod.start_ai_run(draft, run_id="run_1", at=T1)
+    running = review_mod.start_ai_run(draft, run_id="run_1", profile_summary=SUMMARY, at=T1)
     with pytest.raises(InvalidStateError):
         review_mod.abandon_session(running, at=T1)
 
@@ -754,8 +768,222 @@ def test_diagnose_structure_reports_media_coverage() -> None:
 def test_generic_inputs_are_preserved_across_regeneration_failure() -> None:
     base = review_session(version=1)
     switched = review_mod.switch_product_type(base, product_type_key="pants", adapter_version="v2", at=T1)
-    running = review_mod.start_ai_run(switched, run_id="run_r", at=T1)
+    running = review_mod.start_ai_run(switched, run_id="run_r", profile_summary=SUMMARY, at=T1)
     failed = review_mod.finish_ai_run_failed(running, run_id="run_r", at=T2)
     assert failed.status is IntakeSessionStatus.NEEDS_REGENERATION
     assert failed.proposal.unused_media_ids == ("m_0003",)
     assert failed.proposal.styles[0].variants[0].hero_media_ids == ("m_0001",)
+
+
+# ---------------------------------------------------------------------------
+# 临时 input_text 与 AI Run 最小审计（合同补充）
+# ---------------------------------------------------------------------------
+
+
+def new_created(*, input_text: str | None = None, session_id: str = "isn_1") -> IntakeSession:
+    return review_mod.create_intake_session(
+        session_id=session_id,
+        created_by="user-42",
+        input_manifest_json=manifest_bytes(),
+        input_text=input_text,
+        at=T0,
+    )
+
+
+def test_create_intake_session_carries_temporary_input_text() -> None:
+    created = new_created(input_text="  Camiseta roja para hombre\n（参考图在相册）  ")
+    assert created.input_text == "Camiseta roja para hombre\n（参考图在相册）"
+    assert review_mod.create_intake_session(session_id="x", created_by="u", input_manifest_json=manifest_bytes(), input_text="", at=T0).input_text is None
+    assert review_mod.create_intake_session(session_id="x", created_by="u", input_manifest_json=manifest_bytes(), at=T0).input_text is None
+
+
+def test_start_ai_run_creates_running_minimal_audit() -> None:
+    created = new_created(input_text="Texto")
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
+    audit = running.ai_run_audit
+    assert audit is not None
+    assert audit.status is AiRunAuditStatus.RUNNING
+    assert audit.run_id == "run_1"
+    assert audit.profile_summary == SUMMARY
+    assert audit.started_at == T1
+    assert audit.finished_at is None
+    assert audit.errors == ()
+    assert audit.warnings == ()
+    assert audit.raw_text is None
+    assert running.ai_run_id == "run_1"
+    assert running.input_text == "Texto"
+
+
+def test_finish_success_records_success_audit_payload() -> None:
+    created = new_created(input_text="Texto")
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
+    done = review_mod.finish_ai_run_success(
+        running,
+        run_id="run_1",
+        proposal=proposal(ai_run_id="run_1"),
+        raw_text='{"ok": true}',
+        warnings=("low_confidence_fields",),
+        finished_at=T2,
+        at=T2,
+    )
+    audit = done.ai_run_audit
+    assert audit is not None
+    assert audit.status is AiRunAuditStatus.SUCCESS
+    assert audit.run_id == "run_1"
+    assert audit.profile_summary == SUMMARY
+    assert audit.started_at == T1
+    assert audit.finished_at == T2
+    assert audit.errors == ()
+    assert audit.warnings == ("low_confidence_fields",)
+    assert audit.raw_text == '{"ok": true}'
+    assert done.proposal.ai_run_id == "run_1"
+
+
+def test_finish_failed_records_failed_audit_payload() -> None:
+    created = new_created()
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
+    failed = review_mod.finish_ai_run_failed(
+        running,
+        run_id="run_1",
+        errors=("schema_validation_failed",),
+        warnings=("w1",),
+        raw_text="model raw failure text",
+        finished_at=T2,
+        at=T2,
+    )
+    audit = failed.ai_run_audit
+    assert audit is not None
+    assert audit.status is AiRunAuditStatus.FAILED
+    assert audit.run_id == "run_1"
+    assert audit.errors == ("schema_validation_failed",)
+    assert audit.warnings == ("w1",)
+    assert audit.raw_text == "model raw failure text"
+    assert audit.finished_at == T2
+    assert failed.status is IntakeSessionStatus.DRAFT
+    assert failed.proposal is None
+
+
+def test_cancel_records_cancelled_audit() -> None:
+    created = new_created()
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
+    canceled = review_mod.cancel_ai_run(running, run_id="run_1", at=T2)
+    audit = canceled.ai_run_audit
+    assert audit is not None
+    assert audit.status is AiRunAuditStatus.CANCELLED
+    assert audit.run_id == "run_1"
+    assert audit.finished_at == T2
+    assert audit.errors == ()
+    assert audit.raw_text is None
+
+
+def test_audit_replacement_and_applied_keeps_only_final_run() -> None:
+    # 第一次 run 失败（DRAFT，无 proposal）→ FAILED 审计
+    created = new_created()
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
+    failed = review_mod.finish_ai_run_failed(running, run_id="run_1", errors=("e1",), at=T2)
+    assert failed.ai_run_audit.status is AiRunAuditStatus.FAILED
+    # 再次启动 → 审计被新 RUNNING 审计替换（每 Session 至多一份）
+    running2 = review_mod.start_ai_run(failed, run_id="run_2", profile_summary=SUMMARY, at=T2)
+    assert running2.ai_run_audit.run_id == "run_2"
+    assert running2.ai_run_audit.status is AiRunAuditStatus.RUNNING
+    # 第二次失败：保留 run_1 的 Proposal 稿，审计为 run_2 FAILED（与稿不同 run）
+    base = review_session(version=1)
+    r1 = review_mod.start_ai_run(base, run_id="run_1", profile_summary=SUMMARY, at=T1)
+    ok = review_mod.finish_ai_run_success(r1, run_id="run_1", proposal=proposal(ai_run_id="run_1"), at=T2)
+    r2 = review_mod.start_ai_run(ok, run_id="run_2", profile_summary=SUMMARY, at=T2)
+    failed2 = review_mod.finish_ai_run_failed(r2, run_id="run_2", errors=("e2",), at=T2)
+    applying = review_mod.begin_apply(failed2, at=T2)
+    applied = review_mod.mark_applied(
+        applying, product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1", at=T2
+    )
+    # 最终 Apply 对应 run_1 的稿；审计（run_2 FAILED）不匹配 → 归一为 None
+    assert applied.ai_run_audit is None
+
+
+def test_applied_keeps_success_audit_of_final_run_and_input_text() -> None:
+    created = new_created(input_text="Texto final")
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
+    ok = review_mod.finish_ai_run_success(
+        running, run_id="run_1", proposal=proposal(ai_run_id="run_1"), raw_text="final raw", at=T2
+    )
+    applying = review_mod.begin_apply(ok, at=T2)
+    applied = review_mod.mark_applied(
+        applying, product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1", at=T2
+    )
+    audit = applied.ai_run_audit
+    assert audit is not None
+    assert audit.status is AiRunAuditStatus.SUCCESS
+    assert audit.run_id == "run_1"
+    assert audit.raw_text == "final raw"
+    assert applied.input_text == "Texto final"
+
+
+def test_clear_input_text_requires_applied_and_clears() -> None:
+    created = new_created(input_text="Texto")
+    with pytest.raises(InvalidStateError) as exc:
+        review_mod.clear_input_text(created, at=T1)
+    assert exc.value.details["reason"] == "requires_applied"
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
+    ok = review_mod.finish_ai_run_success(running, run_id="run_1", proposal=proposal(ai_run_id="run_1"), at=T2)
+    applying = review_mod.begin_apply(ok, at=T2)
+    applied = review_mod.mark_applied(
+        applying, product_key="camiseta-roja", revision_id="rev_1", mutation_id="mut_1", at=T2
+    )
+    assert applied.input_text == "Texto"
+    assert applied.ai_run_audit is not None
+    cleared = review_mod.clear_input_text(applied, at=T2)
+    assert cleared.input_text is None
+    assert cleared.ai_run_audit is not None  # 审计保持不变
+    assert cleared.version == applied.version + 1
+    # 幂等
+    assert review_mod.clear_input_text(cleared, at=T2).input_text is None
+
+
+def test_abandon_clears_temporary_run_audit() -> None:
+    base = review_session(version=1)
+    running = review_mod.start_ai_run(base, run_id="run_1", profile_summary=SUMMARY, at=T1)
+    failed = review_mod.finish_ai_run_failed(running, run_id="run_1", errors=("e1",), at=T2)
+    assert failed.status is IntakeSessionStatus.REVIEW
+    assert failed.ai_run_audit is not None
+    abandoned = review_mod.abandon_session(failed, at=T2)
+    assert abandoned.ai_run_audit is None
+
+
+def test_input_text_and_raw_text_never_leak_into_repr_or_errors() -> None:
+    created = new_created(input_text="secret-input-001")
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
+    assert "secret-input-001" not in repr(running)
+    assert "secret-input-001" not in repr(running.ai_run_audit)
+    with pytest.raises(InvalidStateError) as exc:
+        review_mod.finish_ai_run_success(running, run_id="run_0", proposal=proposal(ai_run_id="run_0"), at=T2)
+    assert "secret-input-001" not in exc.value.message
+    assert "secret-input-001" not in repr(exc.value)
+    done = review_mod.finish_ai_run_success(
+        running, run_id="run_1", proposal=proposal(ai_run_id="run_1"), raw_text="secret-raw-999", at=T2
+    )
+    assert "secret-raw-999" not in repr(done)
+    assert "secret-raw-999" not in repr(done.ai_run_audit)
+    assert "secret-raw-999" not in str(done.ai_run_audit)
+
+
+def test_profile_summary_with_credential_key_rejected() -> None:
+    created = new_created()
+    bad_summary = canon({"model": "m", "credential_ref": "secret"})
+    with pytest.raises(InvalidArgumentError) as exc:
+        review_mod.start_ai_run(created, run_id="run_1", profile_summary=bad_summary, at=T1)
+    assert exc.value.details["reason"] == "unknown_profile_key"
+    assert "secret" not in exc.value.message
+
+
+def test_audit_finish_times_and_late_results_still_fail_closed() -> None:
+    created = new_created()
+    running = review_mod.start_ai_run(created, run_id="run_1", profile_summary=SUMMARY, at=T1)
+    # finished_at 早于 started_at → 拒绝（无半状态）
+    with pytest.raises(InvalidArgumentError) as exc:
+        review_mod.finish_ai_run_success(
+            running, run_id="run_1", proposal=proposal(ai_run_id="run_1"), finished_at=T0, at=T2
+        )
+    assert exc.value.details["reason"] == "invalid_time"
+    # 运行仍保持 AI_RUNNING 且审计仍 RUNNING（未产生半状态）
+    assert running.status is IntakeSessionStatus.AI_RUNNING
+    assert running.ai_run_audit.status is AiRunAuditStatus.RUNNING

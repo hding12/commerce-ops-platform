@@ -111,6 +111,21 @@ def proposal_obj(**kw: object) -> dict[str, object]:
     return out
 
 
+def audit_obj(**kw: object) -> dict[str, object]:
+    out: dict[str, object] = {
+        "run_id": "run_1",
+        "profile_summary": '{"model":"m","profile_key":"intake_classify","provider_kind":"lm_studio"}',
+        "status": "success",
+        "started_at": "2026-09-05T09:00:00+00:00",
+        "finished_at": "2026-09-05T09:05:00+00:00",
+        "errors": [],
+        "warnings": ["low_confidence_fields"],
+        "raw_text": '{"ok": true}',
+    }
+    out.update(kw)
+    return out
+
+
 def session_obj(**kw: object) -> dict[str, object]:
     out: dict[str, object] = {
         "doc_type": "intake_session",
@@ -127,6 +142,8 @@ def session_obj(**kw: object) -> dict[str, object]:
         "mutation_id": None,
         "created_at": "2026-09-05T09:00:00+00:00",
         "updated_at": "2026-09-05T09:30:00+00:00",
+        "input_text": None,
+        "ai_run_audit": None,
         "proposal": proposal_obj(),
     }
     out.update(kw)
@@ -364,9 +381,107 @@ def test_session_without_proposal_roundtrips() -> None:
     assert intake_codec.encode_session(session) == payload
 
 
+def test_input_text_and_ai_run_audit_roundtrip() -> None:
+    payload = canon(
+        session_obj(
+            status="review",
+            input_text="Camiseta roja de hombre\n（中文备注）",
+            ai_run_audit=audit_obj(),
+            version=5,
+        )
+    ).encode("utf-8")
+    session = intake_codec.decode_session(payload)
+    assert session.input_text == "Camiseta roja de hombre\n（中文备注）"
+    assert session.ai_run_audit is not None
+    assert session.ai_run_audit.status.value == "success"
+    assert session.ai_run_audit.raw_text == '{"ok": true}'
+    assert session.ai_run_audit.warnings == ("low_confidence_fields",)
+    assert intake_codec.encode_session(session) == payload
+
+
+def test_running_audit_roundtrip_in_ai_running_session() -> None:
+    running_audit = {
+        "run_id": "run_1",
+        "profile_summary": '{"model":"m","profile_key":"intake_classify","provider_kind":"lm_studio"}',
+        "status": "running",
+        "started_at": "2026-09-05T09:00:00+00:00",
+        "finished_at": None,
+        "errors": [],
+        "warnings": [],
+        "raw_text": None,
+    }
+    payload = canon(
+        session_obj(
+            status="ai_running",
+            version=1,
+            ai_run_id="run_1",
+            resume_status="draft",
+            proposal=None,
+            ai_run_audit=running_audit,
+        )
+    ).encode("utf-8")
+    session = intake_codec.decode_session(payload)
+    assert session.ai_run_audit is not None
+    assert session.ai_run_audit.status.value == "running"
+    assert session.ai_run_audit.finished_at is None
+    assert intake_codec.encode_session(session) == payload
+
+
+def test_audit_unknown_keys_and_unknown_status_rejected() -> None:
+    bad_key = audit_obj(secret_field="x")
+    with pytest.raises(InvalidArgumentError) as exc:
+        _decode(canon(session_obj(ai_run_audit=bad_key)))
+    assert exc.value.details["reason"] == "unknown_field"
+    bad_status = audit_obj(status="teleported")
+    with pytest.raises(InvalidArgumentError) as exc:
+        _decode(canon(session_obj(ai_run_audit=bad_status)))
+    assert exc.value.details["reason"] == "unknown_enum"
+    # 审计内嵌 raw_text 的 canonical JSON 摘要也必须合法（unknown_profile_key）
+    bad_profile = audit_obj(profile_summary=canon({"model": "m", "api_key": "x"}))
+    with pytest.raises(InvalidArgumentError) as exc:
+        _decode(canon(session_obj(ai_run_audit=bad_profile)))
+    assert exc.value.details["reason"] == "unknown_profile_key"
+    # running 审计不得带 finished_at（结构不变量，decode fail-closed）
+    broken_running = audit_obj(status="running", finished_at="2026-09-05T09:05:00+00:00")
+    with pytest.raises(InvalidArgumentError) as exc:
+        _decode(
+            canon(
+                session_obj(
+                    status="ai_running",
+                    ai_run_id="run_1",
+                    resume_status="draft",
+                    proposal=None,
+                    ai_run_audit=broken_running,
+                )
+            )
+        )
+    assert exc.value.details["reason"] == "invalid_running_audit"
+
+
 def test_null_optional_fields_roundtrip() -> None:
-    payload = canon(session_obj(source_revision_id="rev_9", proposal=None, status="ai_running", ai_run_id="run_1", resume_status="draft", version=1)).encode("utf-8")
+    running_audit = {
+        "run_id": "run_1",
+        "profile_summary": '{"model":"m","profile_key":"intake_classify","provider_kind":"lm_studio"}',
+        "status": "running",
+        "started_at": "2026-09-05T09:00:00+00:00",
+        "finished_at": None,
+        "errors": [],
+        "warnings": [],
+        "raw_text": None,
+    }
+    payload = canon(
+        session_obj(
+            source_revision_id="rev_9",
+            proposal=None,
+            status="ai_running",
+            ai_run_id="run_1",
+            resume_status="draft",
+            ai_run_audit=running_audit,
+            version=1,
+        )
+    ).encode("utf-8")
     session = intake_codec.decode_session(payload)
     assert session.resume_status.value == "draft"
     assert session.source_revision_id == "rev_9"
+    assert session.ai_run_audit is not None
     assert intake_codec.encode_session(session) == payload

@@ -18,6 +18,8 @@ import pytest
 from commerce_ops.application.contracts.errors import InvalidArgumentError
 
 from commerce_ops.application.intake import (
+    AiRunAudit,
+    AiRunAuditStatus,
     Confidence,
     ControlledValue,
     DraftStyle,
@@ -173,6 +175,33 @@ def review_session(proposal: ProposalDraft | None = None, **kw: object) -> Intak
     )
 
 
+def audit_builder(
+    *,
+    run_id: str = "run_9",
+    status: object = AiRunAuditStatus.RUNNING,
+    started: datetime | None = None,
+    finished: datetime | None = None,
+    errors: object = (),
+    warnings: object = (),
+    raw_text: object = None,
+    summary: str | None = None,
+) -> AiRunAudit:
+    summary_text = summary if summary is not None else canon(
+        {"profile_key": "intake_classify", "provider_kind": "lm_studio", "model": "m"}
+    )
+    started_at = started if started is not None else datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC)
+    return AiRunAudit(
+        run_id=run_id,
+        profile_summary=summary_text,
+        status=status,
+        started_at=started_at,
+        finished_at=finished,
+        errors=errors,
+        warnings=warnings,
+        raw_text=raw_text,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 会话构造与状态不变量
 # ---------------------------------------------------------------------------
@@ -253,20 +282,136 @@ def test_ai_running_requires_run_and_resume_status() -> None:
         ai_run_id="run_9",
         resume_status=IntakeSessionStatus.REVIEW,
         proposal=make_proposal(),
+        ai_run_audit=audit_builder(run_id="run_9"),
     )
     assert session.ai_run_id == "run_9"
     assert session.resume_status is IntakeSessionStatus.REVIEW
+    assert session.ai_run_audit is not None
+    assert session.ai_run_audit.status is AiRunAuditStatus.RUNNING
+
+
+def test_ai_running_requires_matching_running_audit() -> None:
+    # 缺审计 / 审计 run_id 不匹配 / 终态审计 → 全部拒绝
+    with pytest.raises(InvalidArgumentError) as exc:
+        make_session(
+            status=IntakeSessionStatus.AI_RUNNING,
+            ai_run_id="run_9",
+            resume_status=IntakeSessionStatus.REVIEW,
+            proposal=make_proposal(),
+        )
+    assert exc.value.details["reason"] == "invalid_status_invariants"
+    with pytest.raises(InvalidArgumentError):
+        make_session(
+            status=IntakeSessionStatus.AI_RUNNING,
+            ai_run_id="run_9",
+            resume_status=IntakeSessionStatus.REVIEW,
+            proposal=make_proposal(),
+            ai_run_audit=audit_builder(run_id="run_other"),
+        )
+    finished_audit = audit_builder(
+        run_id="run_9",
+        status=AiRunAuditStatus.SUCCESS,
+        started=datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC),
+        finished=datetime(2026, 9, 5, 8, 1, 0, tzinfo=UTC),
+    )
+    with pytest.raises(InvalidArgumentError):
+        make_session(
+            status=IntakeSessionStatus.AI_RUNNING,
+            ai_run_id="run_9",
+            resume_status=IntakeSessionStatus.REVIEW,
+            proposal=make_proposal(),
+            ai_run_audit=finished_audit,
+        )
+
+
+def test_running_audit_only_allowed_while_ai_running() -> None:
+    with pytest.raises(InvalidArgumentError) as exc:
+        make_session(
+            status=IntakeSessionStatus.REVIEW,
+            proposal=make_proposal(),
+            ai_run_audit=audit_builder(run_id="run_9"),
+        )
+    assert exc.value.details["reason"] == "invalid_status_invariants"
 
 
 def test_resume_status_must_be_recoverable_status() -> None:
-    for bad in (IntakeSessionStatus.AI_RUNNING, IntakeSessionStatus.APPLYING, IntakeSessionStatus.APPLIED):
+    for bad in (
+        IntakeSessionStatus.AI_RUNNING,
+        IntakeSessionStatus.APPLYING,
+        IntakeSessionStatus.APPLIED,
+        IntakeSessionStatus.ABANDONED,
+    ):
         with pytest.raises(InvalidArgumentError):
             make_session(
                 status=IntakeSessionStatus.AI_RUNNING,
                 ai_run_id="run_9",
                 resume_status=bad,
                 proposal=make_proposal(),
+                ai_run_audit=audit_builder(run_id="run_9"),
             )
+
+
+def test_non_running_sessions_may_keep_finished_audit() -> None:
+    finished_audit = audit_builder(
+        run_id="run_9",
+        status=AiRunAuditStatus.FAILED,
+        started=datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC),
+        finished=datetime(2026, 9, 5, 8, 1, 0, tzinfo=UTC),
+        errors=("e1",),
+    )
+    session = make_session(status=IntakeSessionStatus.DRAFT, ai_run_audit=finished_audit)
+    assert session.ai_run_audit.status is AiRunAuditStatus.FAILED
+
+
+def test_applied_audit_must_match_final_proposal_run() -> None:
+    proposal_draft = make_proposal(ai_run_id="run_7")
+    success_audit = audit_builder(
+        run_id="run_7",
+        status=AiRunAuditStatus.SUCCESS,
+        started=datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC),
+        finished=datetime(2026, 9, 5, 8, 1, 0, tzinfo=UTC),
+    )
+    ok = make_session(
+        status=IntakeSessionStatus.APPLIED,
+        proposal=proposal_draft,
+        product_key="camiseta-roja",
+        revision_id="rev_1",
+        mutation_id="mut_1",
+        ai_run_audit=success_audit,
+    )
+    assert ok.ai_run_audit is success_audit
+    # 与最终 Apply 的 run 不匹配 → 拒绝（只保留最终 Apply 对应审计）
+    mismatched = audit_builder(
+        run_id="run_other",
+        status=AiRunAuditStatus.SUCCESS,
+        started=datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC),
+        finished=datetime(2026, 9, 5, 8, 1, 0, tzinfo=UTC),
+    )
+    with pytest.raises(InvalidArgumentError):
+        make_session(
+            status=IntakeSessionStatus.APPLIED,
+            proposal=proposal_draft,
+            product_key="camiseta-roja",
+            revision_id="rev_1",
+            mutation_id="mut_1",
+            ai_run_audit=mismatched,
+        )
+    failed_audit = audit_builder(
+        run_id="run_7",
+        status=AiRunAuditStatus.FAILED,
+        started=datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC),
+        finished=datetime(2026, 9, 5, 8, 1, 0, tzinfo=UTC),
+        errors=("e1",),
+    )
+    with pytest.raises(InvalidArgumentError):
+        make_session(
+            status=IntakeSessionStatus.APPLIED,
+            proposal=proposal_draft,
+            product_key="camiseta-roja",
+            revision_id="rev_1",
+            mutation_id="mut_1",
+            ai_run_audit=failed_audit,
+        )
 
 
 def test_ai_run_id_only_while_running() -> None:
@@ -278,15 +423,6 @@ def test_applied_requires_apply_ids_and_proposal() -> None:
     with pytest.raises(InvalidArgumentError) as exc:
         make_session(status=IntakeSessionStatus.APPLIED, proposal=make_proposal())
     assert exc.value.details["reason"] == "invalid_status_invariants"
-
-    applied = make_session(
-        status=IntakeSessionStatus.APPLIED,
-        proposal=make_proposal(),
-        product_key="camiseta-roja",
-        revision_id="rev_1",
-        mutation_id="mut_1",
-    )
-    assert applied.product_key == "camiseta-roja"
 
 
 def test_apply_ids_are_kebab_or_opaque_and_lowercase_normalized() -> None:
@@ -654,3 +790,182 @@ def test_protocol_annotations_mention_session_and_version() -> None:
     assert "IntakeSession" in repr(hints["session"]) or "session" in hints
     hints_save = typing.get_type_hints(IntakeSessionRepository.save)
     assert hints_save["expected_version"] is int
+
+
+# ---------------------------------------------------------------------------
+# 临时 input_text 与 AI Run 最小审计（合同补充）
+# ---------------------------------------------------------------------------
+
+
+def test_input_text_is_temporary_and_validated() -> None:
+    session = make_session(input_text="  Camiseta roja\n参考图已上传  ")
+    assert session.input_text == "Camiseta roja\n参考图已上传"
+    assert make_session(input_text="").input_text is None
+    assert make_session(input_text="   ").input_text is None
+    assert make_session().input_text is None
+    with pytest.raises(InvalidArgumentError) as exc:
+        make_session(input_text="a\x00b")
+    assert exc.value.details["reason"] == "control_characters"
+    with pytest.raises(InvalidArgumentError):
+        make_session(input_text="x" * 200_001)
+
+
+def test_audit_repr_and_session_repr_never_leak_inputs() -> None:
+    running = audit_builder(run_id="run_1")
+    text = repr(running)
+    assert "run_1" not in text and "<redacted>" in text
+    with_input = IntakeSession(
+        session_id="isn_1",
+        created_by="u",
+        input_manifest_json=manifest_bytes(),
+        status=IntakeSessionStatus.AI_RUNNING,
+        ai_run_id="run_1",
+        resume_status=IntakeSessionStatus.DRAFT,
+        input_text="secret-input-7",
+        ai_run_audit=running,
+    )
+    assert "secret-input-7" not in repr(with_input)
+    assert "secret-input-7" not in str(with_input)
+
+
+def test_audit_status_tokens_and_profile_whitelist() -> None:
+    assert [s.value for s in AiRunAuditStatus] == ["running", "success", "failed", "cancelled"]
+    started = datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC)
+    finished = datetime(2026, 9, 5, 8, 5, 0, tzinfo=UTC)
+    # 白名单外键（含敏感键）拒绝
+    with pytest.raises(InvalidArgumentError) as exc:
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=canon({"model": "m", "credential_ref": "x"}),
+            status=AiRunAuditStatus.RUNNING,
+            started_at=started,
+        )
+    assert exc.value.details["reason"] == "unknown_profile_key"
+    with pytest.raises(InvalidArgumentError):
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=canon({"model": "m", "parameters": {"temperature": 0}}),
+            status=AiRunAuditStatus.RUNNING,
+            started_at=started,
+        )
+    with pytest.raises(InvalidArgumentError):
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=canon({"model": 1}),
+            status=AiRunAuditStatus.RUNNING,
+            started_at=started,
+        )
+    with pytest.raises(InvalidArgumentError) as exc:
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=canon({"model": "m", "capabilities": ["text", 1]}),
+            status=AiRunAuditStatus.RUNNING,
+            started_at=started,
+        )
+    assert exc.value.details["reason"] == "invalid_type"
+    # canonical / 合法白名单
+    good = canon({"profile_key": "intake_classify", "model": "m", "capabilities": ["text", "vision"]})
+    assert AiRunAudit(run_id="r1", profile_summary=good, status=AiRunAuditStatus.RUNNING, started_at=started).profile_summary == good
+    # 非 canonical 摘要拒绝
+    with pytest.raises(InvalidArgumentError):
+        AiRunAudit(
+            run_id="r1",
+            profile_summary='{"b": 1, "a": 1, "model": "m"}',
+            status=AiRunAuditStatus.RUNNING,
+            started_at=started,
+        )
+    # 未知 status token
+    with pytest.raises(InvalidArgumentError) as exc:
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=good,
+            status="teleported",
+            started_at=started,
+        )
+    assert exc.value.details["reason"] == "unknown_enum"
+
+
+def test_audit_finished_status_invariants() -> None:
+    started = datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC)
+    finished = datetime(2026, 9, 5, 8, 5, 0, tzinfo=UTC)
+    good = canon({"profile_key": "p", "provider_kind": "lm_studio", "model": "m"})
+    # RUNNING 不得携带终态字段
+    with pytest.raises(InvalidArgumentError) as exc:
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=good,
+            status=AiRunAuditStatus.RUNNING,
+            started_at=started,
+            finished_at=finished,
+        )
+    assert exc.value.details["reason"] == "invalid_running_audit"
+    with pytest.raises(InvalidArgumentError):
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=good,
+            status=AiRunAuditStatus.RUNNING,
+            started_at=started,
+            errors=("e1",),
+        )
+    with pytest.raises(InvalidArgumentError):
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=good,
+            status=AiRunAuditStatus.RUNNING,
+            started_at=started,
+            raw_text="raw",
+        )
+    # 终态必须 finished_at 且不得早于 started_at
+    with pytest.raises(InvalidArgumentError) as exc:
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=good,
+            status=AiRunAuditStatus.SUCCESS,
+            started_at=started,
+        )
+    assert exc.value.details["reason"] == "requires_finished_at"
+    with pytest.raises(InvalidArgumentError) as exc:
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=good,
+            status=AiRunAuditStatus.SUCCESS,
+            started_at=finished,
+            finished_at=started,
+        )
+    assert exc.value.details["reason"] == "invalid_time"
+
+
+def test_audit_issue_codes_and_raw_text_validation() -> None:
+    started = datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC)
+    finished = datetime(2026, 9, 5, 8, 5, 0, tzinfo=UTC)
+    good = canon({"profile_key": "p", "model": "m"})
+    audit = AiRunAudit(
+        run_id="r1",
+        profile_summary=good,
+        status=AiRunAuditStatus.FAILED,
+        started_at=started,
+        finished_at=finished,
+        errors=("schema_error", "schema_error"),
+        warnings=("w1",),
+        raw_text="  raw output  ",
+    )
+    assert audit.errors == ("schema_error", "schema_error")  # 保真允许重复
+    assert audit.raw_text == "raw output"
+    with pytest.raises(InvalidArgumentError):
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=good,
+            status=AiRunAuditStatus.FAILED,
+            started_at=started,
+            finished_at=finished,
+            errors=("",),
+        )
+    with pytest.raises(InvalidArgumentError):
+        AiRunAudit(
+            run_id="r1",
+            profile_summary=good,
+            status=AiRunAuditStatus.FAILED,
+            started_at=started,
+            finished_at=finished,
+            raw_text="a\x00b",
+        )

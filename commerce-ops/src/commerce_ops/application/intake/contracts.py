@@ -37,6 +37,13 @@ AI 编排 / product-ingest 依赖；``IntakeSessionRepository`` 只声明
 - 结构不变量：至少一个 Style、至少一个 Variant；style_id 全局唯一、
   variant_id 全局唯一、容器内 field_key 唯一、角色内 media_id 唯一；
   已绑定媒体不得同时出现在 unused 列表。
+- 会话还保存**临时** ``input_text``（原始自然语言，不进入正式 Revision）与
+  至多一份当前/最近 AI Run 的 ``AiRunAudit``（run_id / 冻结 Profile 摘要
+  白名单 / 终态 / 起止时间 / errors·warnings / 模型 raw_text；**不含**
+  credential/secret）。input_text 与审计 raw_text 均为内部值：不进入正式
+  Revision、公开错误或普通日志，`repr` 一律 ``<redacted>``。APPLIED 后可经
+  review ``clear_input_text`` 清空 input_text；APPLIED 只保留最终 Apply 对应
+  AI Run 的审计（review ``mark_applied`` 归一）。
 - 乐观并发 ``version``：每次状态变更/编辑操作（review.py）返回
   ``version+1`` 的新 Session；Repository ``save`` 采用线性化 CAS
   （存储版本 == expected_version 且 session.version == expected_version+1
@@ -77,8 +84,26 @@ MAX_LABEL_ZH = 500
 MAX_EXPLANATION_ZH = 4000
 MAX_SUMMARY_ZH = 2000
 MAX_MACHINE_TOKEN = 128
+MAX_INPUT_TEXT = 200_000  # 临时自然语言输入（不入正式 Revision）
+MAX_AUDIT_RAW_TEXT = 200_000  # 模型 raw_text（仅审计）
+MAX_ISSUE_CODE = 200  # 审计 errors/warnings code 长度上限
 
 DEFAULT_HERO_VERSION_NAME = "首版主图"
+
+# AI Run 最小审计的 Profile 摘要白名单键（冻结配置摘要；不含 credential_ref /
+# parameters / 任何敏感键 —— 白名单之外的键构造即拒绝，fail-closed）。
+PROFILE_SUMMARY_KEYS = frozenset(
+    {
+        "profile_key",
+        "task_type",
+        "provider_kind",
+        "base_url",
+        "model",
+        "prompt_version",
+        "schema_version",
+        "capabilities",
+    }
+)
 
 
 def _fail(field: str, reason: str, message: str) -> None:
@@ -257,6 +282,67 @@ def _ensure_unique_controlled_codes(values: Iterable["ControlledValue"], *, fiel
         seen.add(item.code)
 
 
+def _clean_optional_long_text(value: object, *, field: str, max_length: int) -> str | None:
+    """可选长自由文本（input_text / raw_text）：允许 \\t/\\n/\\r，空值归一为 None。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        _fail(field, "invalid_type", f"{field} must be a string")
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) > max_length:
+        _fail(field, "too_long", f"{field} is too long")
+    if _has_forbidden_control(stripped, allow_line_breaks=True):
+        _fail(field, "control_characters", f"{field} must not contain control characters")
+    return stripped
+
+
+def _clean_issue_codes(value: object, *, field: str) -> tuple[str, ...]:
+    """审计 errors/warnings：非空、无控制字符、限长；保序并允许重复（保真 AiRunResult）。"""
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
+        _fail(field, "invalid_type", f"{field} must be an iterable")
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            _fail(field, "invalid_type", f"{field} must only contain strings")
+        cleaned = item.strip()
+        if not cleaned:
+            _fail(field, "empty", f"{field} must not contain empty codes")
+        if len(cleaned) > MAX_ISSUE_CODE:
+            _fail(field, "too_long", f"{field} code is too long")
+        if _has_forbidden_control(cleaned, allow_line_breaks=False):
+            _fail(field, "control_characters", f"{field} must not contain control characters")
+        result.append(cleaned)
+    return tuple(result)
+
+
+def _validate_profile_summary_text(value: object, *, field: str) -> str:
+    """冻结 Profile 摘要：canonical JSON object 文本，键必须是 ``PROFILE_SUMMARY_KEYS``
+    白名单（拒绝 credential_ref / parameters / 任意未知与敏感键）；值只允许 str
+    或 ``capabilities`` 的 str 列表。通过后原样返回（含 canonical 逐字节等价）。"""
+    if not isinstance(value, str):
+        _fail(field, "invalid_type", f"{field} must be a string")
+    parsed = _decode_strict_object(value, field=field, reject_float=True)
+    if _canonical_dumps(parsed) != value:
+        _fail(field, "non_canonical", f"{field} must be canonical JSON text")
+    for key, item in parsed.items():
+        if key not in PROFILE_SUMMARY_KEYS:
+            _fail(
+                field,
+                "unknown_profile_key",
+                f"{field} must only carry frozen profile summary keys (no credentials or parameters)",
+            )
+        if key == "capabilities":
+            if not isinstance(item, list) or not all(isinstance(entry, str) for entry in item):
+                _fail(field, "invalid_type", f"{field}.capabilities must be a string array")
+        elif not isinstance(item, str):
+            _fail(field, "invalid_type", f"{field}.{key} must be a string")
+    return value
+
+
 # ---------------------------------------------------------------------------
 # strict / canonical JSON 助手（错误不回显内容）
 # ---------------------------------------------------------------------------
@@ -418,9 +504,103 @@ class FieldScope(StrEnum):
     VARIANT = "variant"
 
 
+class AiRunAuditStatus(StrEnum):
+    """AI Run 最小审计的终态 token（running 仅在 AI_RUNNING 会话中允许）。"""
+
+    RUNNING = "running"
+    SUCCESS = "success"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
 _RUNNABLE_RESUME_STATUSES = frozenset(
     {IntakeSessionStatus.DRAFT, IntakeSessionStatus.REVIEW, IntakeSessionStatus.NEEDS_REGENERATION}
 )
+
+
+# ---------------------------------------------------------------------------
+# AI Run 最小审计（会话级内部审计值；不进入正式 Revision）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class AiRunAudit:
+    """当前/最近一次 AI Run 的最小审计（不可变；构造即校验）。
+
+    成员：``run_id``、冻结 ``profile_summary``（canonical JSON object 文本，
+    键为 ``PROFILE_SUMMARY_KEYS`` 白名单 —— **不含** credential/secret/parameters）、
+    ``status``（running/success/failed/cancelled）、``started_at``、
+    ``finished_at``（running 为 None）、有序 ``errors``/``warnings``（稳定
+    code，允许重复以保真 AiRunResult）、模型 ``raw_text``。
+
+    边界（与 plan §9.5「AI Run 留存」一致）：
+
+    - raw_text / profile_summary 属**内部审计值**：不进入正式 Revision、公开
+      错误或普通日志；本对象不提供 ``to_public``，``repr`` 只输出
+      ``AiRunAudit(<redacted>)``，绝不回显 raw_text / 摘要内容。
+    - ``input_text`` 与 ``raw_text`` 一律不参与任何公开序列化。
+
+    构造即校验：RUNNING 不得携带 finished_at/errors/warnings/raw_text；
+    终态必须有 finished_at 且不得早于 started_at。
+    """
+
+    run_id: str
+    profile_summary: str
+    status: AiRunAuditStatus
+    started_at: datetime
+    finished_at: datetime | None
+    errors: tuple[str, ...]
+    warnings: tuple[str, ...]
+    raw_text: str | None
+
+    def __init__(
+        self,
+        *,
+        run_id: object,
+        profile_summary: object,
+        status: object,
+        started_at: object,
+        finished_at: object = None,
+        errors: object = (),
+        warnings: object = (),
+        raw_text: object = None,
+    ) -> None:
+        cleaned_status = _coerce_enum(AiRunAuditStatus, status, field="status")
+        cleaned_started = _normalize_time(started_at, field="started_at")
+        cleaned_finished: datetime | None = None
+        if finished_at is not None:
+            cleaned_finished = _normalize_time(finished_at, field="finished_at")
+        cleaned_errors = _clean_issue_codes(errors, field="errors")
+        cleaned_warnings = _clean_issue_codes(warnings, field="warnings")
+        cleaned_raw = _clean_optional_long_text(raw_text, field="raw_text", max_length=MAX_AUDIT_RAW_TEXT)
+        if cleaned_status is AiRunAuditStatus.RUNNING:
+            if (
+                cleaned_finished is not None
+                or cleaned_errors
+                or cleaned_warnings
+                or cleaned_raw is not None
+            ):
+                _fail(
+                    "status",
+                    "invalid_running_audit",
+                    "a running audit must not carry finished_at, errors, warnings or raw_text",
+                )
+        else:
+            if cleaned_finished is None:
+                _fail("finished_at", "requires_finished_at", "a finished audit requires finished_at")
+            if cleaned_finished < cleaned_started:
+                _fail("finished_at", "invalid_time", "finished_at must not be before started_at")
+        object.__setattr__(self, "run_id", _clean_opaque(run_id, field="run_id"))
+        object.__setattr__(self, "profile_summary", _validate_profile_summary_text(profile_summary, field="profile_summary"))
+        object.__setattr__(self, "status", cleaned_status)
+        object.__setattr__(self, "started_at", cleaned_started)
+        object.__setattr__(self, "finished_at", cleaned_finished)
+        object.__setattr__(self, "errors", cleaned_errors)
+        object.__setattr__(self, "warnings", cleaned_warnings)
+        object.__setattr__(self, "raw_text", cleaned_raw)
+
+    def __repr__(self) -> str:
+        return _redacted_repr(type(self).__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -733,19 +913,31 @@ class IntakeSession:
 
     ``session_id`` / ``created_by`` / ``status`` / ``version`` /
     ``input_manifest_json``（bytes，strict JSON object）／可选当前
-    ``proposal``／可选 ``source_revision_id``／运行中的 ``ai_run_id`` /
-    ``resume_status``（AI_RUNNING 期间记录回到的状态）／Apply 成功后的
-    ``product_key`` / ``revision_id`` / ``mutation_id`` / 创建与更新时间。
+    ``proposal``／可选 ``source_revision_id``／可选临时 ``input_text``（原始
+    自然语言，不进入正式 Revision）／运行中的 ``ai_run_id`` /
+    ``resume_status``（AI_RUNNING 期间记录回到的状态）／可选
+    ``ai_run_audit``（当前/最近一次 AI Run 的最小审计，见 ``AiRunAudit``）／
+    Apply 成功后的 ``product_key`` / ``revision_id`` / ``mutation_id`` /
+    创建与更新时间。
+
+    ``input_text`` 与审计 ``raw_text`` 是**内部临时值**：不进入正式 Revision、
+    公开错误或普通日志；本对象不提供 ``to_public``，``repr`` 只输出
+    ``IntakeSession(<redacted>)``。APPLIED 后可经 review ``clear_input_text``
+    清空 input_text；APPLIED 时只保留最终 Apply 对应 AI Run 的审计（见
+    review ``mark_applied``）。
 
     状态机不变量（构造即强制，非法组合 fail-closed）：
 
     - DRAFT ⇔ proposal 为 None；
     - AI_RUNNING ⇔ ai_run_id 与 resume_status 存在，且
       resume_status ∈ {DRAFT, REVIEW, NEEDS_REGENERATION}；proposal 是否为
-      None 与 resume_status == DRAFT 严格一致；
+      None 与 resume_status == DRAFT 严格一致；并且存在 RUNNING 审计且
+      audit.run_id == ai_run_id；
     - REVIEW / NEEDS_REGENERATION / APPLYING / APPLIED ⇒ proposal 存在；
-    - 非 AI_RUNNING ⇒ ai_run_id / resume_status 为 None；
-    - 仅 APPLIED 允许且要求 product_key / revision_id / mutation_id 全部存在。
+    - 非 AI_RUNNING ⇒ ai_run_id / resume_status 为 None，且 ai_run_audit 若
+      存在必须为终态（非 running）；
+    - 仅 APPLIED 允许且要求 product_key / revision_id / mutation_id 全部存在；
+      APPLIED 时审计若存在必须为 SUCCESS 且 run_id == proposal.ai_run_id。
 
     所有变更（review.py）都返回 ``version+1`` 的新对象，永不原地修改。
     """
@@ -759,6 +951,8 @@ class IntakeSession:
     source_revision_id: str | None
     ai_run_id: str | None
     resume_status: IntakeSessionStatus | None
+    ai_run_audit: AiRunAudit | None
+    input_text: str | None
     product_key: str | None
     revision_id: str | None
     mutation_id: str | None
@@ -777,6 +971,8 @@ class IntakeSession:
         source_revision_id: object = None,
         ai_run_id: object = None,
         resume_status: object = None,
+        ai_run_audit: object = None,
+        input_text: object = None,
         product_key: object = None,
         revision_id: object = None,
         mutation_id: object = None,
@@ -798,6 +994,12 @@ class IntakeSession:
         cleaned_resume: IntakeSessionStatus | None = None
         if resume_status is not None:
             cleaned_resume = _coerce_enum(IntakeSessionStatus, resume_status, field="resume_status")
+        cleaned_audit: AiRunAudit | None = None
+        if ai_run_audit is not None:
+            if not isinstance(ai_run_audit, AiRunAudit):
+                _fail("ai_run_audit", "invalid_type", "ai_run_audit must be an AiRunAudit")
+            cleaned_audit = ai_run_audit
+        cleaned_input_text = _clean_optional_long_text(input_text, field="input_text", max_length=MAX_INPUT_TEXT)
         cleaned_product_key = None if product_key is None else _clean_kebab(product_key, field="product_key")
         cleaned_revision_id = None if revision_id is None else _clean_opaque(revision_id, field="revision_id")
         cleaned_mutation_id = None if mutation_id is None else _clean_opaque(mutation_id, field="mutation_id")
@@ -807,6 +1009,7 @@ class IntakeSession:
             cleaned_proposal,
             cleaned_run,
             cleaned_resume,
+            cleaned_audit,
             cleaned_product_key,
             cleaned_revision_id,
             cleaned_mutation_id,
@@ -824,6 +1027,8 @@ class IntakeSession:
         object.__setattr__(self, "source_revision_id", cleaned_source)
         object.__setattr__(self, "ai_run_id", cleaned_run)
         object.__setattr__(self, "resume_status", cleaned_resume)
+        object.__setattr__(self, "ai_run_audit", cleaned_audit)
+        object.__setattr__(self, "input_text", cleaned_input_text)
         object.__setattr__(self, "product_key", cleaned_product_key)
         object.__setattr__(self, "revision_id", cleaned_revision_id)
         object.__setattr__(self, "mutation_id", cleaned_mutation_id)
@@ -836,6 +1041,7 @@ class IntakeSession:
         proposal: ProposalDraft | None,
         ai_run_id: str | None,
         resume_status: IntakeSessionStatus | None,
+        ai_run_audit: "AiRunAudit | None",
         product_key: str | None,
         revision_id: str | None,
         mutation_id: str | None,
@@ -850,14 +1056,28 @@ class IntakeSession:
                 _fail("status", "invalid_status_invariants", "resume_status must be a recoverable pre-run status")
             if (proposal is None) != (resume_status is IntakeSessionStatus.DRAFT):
                 _fail("status", "invalid_status_invariants", "proposal presence must match the pre-run status")
+            if ai_run_audit is None or ai_run_audit.status is not AiRunAuditStatus.RUNNING:
+                _fail("status", "invalid_status_invariants", "ai_running requires a running ai run audit")
+            if ai_run_audit.run_id != ai_run_id:
+                _fail("status", "invalid_status_invariants", "the running audit must match the current ai_run_id")
         elif status in (IntakeSessionStatus.REVIEW, IntakeSessionStatus.NEEDS_REGENERATION, IntakeSessionStatus.APPLYING, IntakeSessionStatus.APPLIED):
             if proposal is None:
                 _fail("proposal", "invalid_status_invariants", "this status requires a proposal")
         if status is not IntakeSessionStatus.AI_RUNNING and (ai_run_id is not None or resume_status is not None):
             _fail("status", "invalid_status_invariants", "ai_run fields are only allowed while ai_running")
+        if ai_run_audit is not None and status is not IntakeSessionStatus.AI_RUNNING and ai_run_audit.status is AiRunAuditStatus.RUNNING:
+            _fail("status", "invalid_status_invariants", "a running audit is only allowed while ai_running")
         if status is IntakeSessionStatus.APPLIED:
             if product_key is None or revision_id is None or mutation_id is None:
                 _fail("status", "invalid_status_invariants", "applied requires product_key, revision_id and mutation_id")
+            if ai_run_audit is not None and (
+                ai_run_audit.status is not AiRunAuditStatus.SUCCESS or ai_run_audit.run_id != proposal.ai_run_id  # type: ignore[union-attr]
+            ):
+                _fail(
+                    "status",
+                    "invalid_status_invariants",
+                    "applied may only keep the audit of the final applied ai run",
+                )
         elif product_key is not None or revision_id is not None or mutation_id is not None:
             _fail("status", "invalid_status_invariants", "apply result ids are only allowed when applied")
 
@@ -909,6 +1129,8 @@ __all__ = [
     "Confidence",
     "MediaRole",
     "FieldScope",
+    "AiRunAuditStatus",
+    "AiRunAudit",
     "EvidenceItem",
     "ControlledValue",
     "ProposalField",
@@ -918,4 +1140,5 @@ __all__ = [
     "IntakeSession",
     "IntakeSessionRepository",
     "DEFAULT_HERO_VERSION_NAME",
+    "PROFILE_SUMMARY_KEYS",
 ]

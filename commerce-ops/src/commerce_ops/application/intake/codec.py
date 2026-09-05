@@ -11,6 +11,11 @@ canonical JSON 规则（冻结）：
   ``42.0`` / ``1e999``）与 NaN/Infinity/-Infinity 一律拒绝；
 - 任意层级重复键拒绝；顶层必须为 object；
 - 时间统一 UTC ISO-8601（``+00:00``，无 ``Z``）；字符串不转义非 ASCII；
+- 会话文档还保存**内部值**：可选 ``input_text``（原始自然语言）与可选
+  ``ai_run_audit``（当前/最近 AI Run 最小审计，含 run_id / 冻结 Profile
+  摘要 / 终态 / 起止时间 / errors·warnings / 模型 raw_text）。它们只进
+  SQLite canonical JSON（供页面刷新恢复与质量评估），**不进入**正式
+  Revision / 公开错误 / 普通日志；
 - 结构化字段值 ``value_json`` 以**字符串**内嵌（其本身也是 canonical JSON
   object 文本，由 DTO 构造校验）。
 
@@ -39,6 +44,7 @@ from commerce_ops.application.contracts.errors import InvalidArgumentError
 
 from . import contracts as _contracts
 from .contracts import (
+    AiRunAudit,
     ControlledValue,
     DraftStyle,
     DraftVariant,
@@ -66,7 +72,21 @@ _SESSION_KEYS = frozenset(
         "mutation_id",
         "created_at",
         "updated_at",
+        "input_text",
+        "ai_run_audit",
         "proposal",
+    }
+)
+_AUDIT_KEYS = frozenset(
+    {
+        "run_id",
+        "profile_summary",
+        "status",
+        "started_at",
+        "finished_at",
+        "errors",
+        "warnings",
+        "raw_text",
     }
 )
 _PROPOSAL_KEYS = frozenset(
@@ -282,6 +302,22 @@ def _proposal_from_raw(raw: Mapping[str, Any], where: str) -> ProposalDraft:
     )
 
 
+def _audit_from_raw(raw: Mapping[str, Any], where: str) -> AiRunAudit:
+    obj = _expect_object(raw, _AUDIT_KEYS, where)
+    return AiRunAudit(
+        run_id=_expect_str(obj["run_id"], f"{where}.run_id"),
+        profile_summary=_expect_str(obj["profile_summary"], f"{where}.profile_summary"),
+        status=_expect_str(obj["status"], f"{where}.status"),
+        started_at=_iso_to_datetime(obj["started_at"], f"{where}.started_at"),
+        finished_at=(
+            None if obj["finished_at"] is None else _iso_to_datetime(obj["finished_at"], f"{where}.finished_at")
+        ),
+        errors=_expect_str_list(obj["errors"], f"{where}.errors"),
+        warnings=_expect_str_list(obj["warnings"], f"{where}.warnings"),
+        raw_text=_expect_nullable_str(obj["raw_text"], f"{where}.raw_text"),
+    )
+
+
 def _session_from_raw(raw: Mapping[str, Any]) -> IntakeSession:
     obj = _expect_object(raw, _SESSION_KEYS, "session")
     doc_type = _expect_str(obj["doc_type"], "session.doc_type")
@@ -294,6 +330,12 @@ def _session_from_raw(raw: Mapping[str, Any]) -> IntakeSession:
         proposal = None
     else:
         proposal = _proposal_from_raw(proposal_raw, "session.proposal")
+    audit_raw = obj["ai_run_audit"]
+    audit: AiRunAudit | None
+    if audit_raw is None:
+        audit = None
+    else:
+        audit = _audit_from_raw(audit_raw, "session.ai_run_audit")
     return IntakeSession(
         session_id=_expect_str(obj["session_id"], "session.session_id"),
         created_by=_expect_str(obj["created_by"], "session.created_by"),
@@ -304,6 +346,8 @@ def _session_from_raw(raw: Mapping[str, Any]) -> IntakeSession:
         source_revision_id=_expect_nullable_str(obj["source_revision_id"], "session.source_revision_id"),
         ai_run_id=_expect_nullable_str(obj["ai_run_id"], "session.ai_run_id"),
         resume_status=_expect_nullable_str(obj["resume_status"], "session.resume_status"),
+        ai_run_audit=audit,
+        input_text=_expect_nullable_str(obj["input_text"], "session.input_text"),
         product_key=_expect_nullable_str(obj["product_key"], "session.product_key"),
         revision_id=_expect_nullable_str(obj["revision_id"], "session.revision_id"),
         mutation_id=_expect_nullable_str(obj["mutation_id"], "session.mutation_id"),
@@ -402,8 +446,22 @@ def _proposal_doc(proposal: ProposalDraft) -> dict[str, Any]:
     }
 
 
+def _audit_doc(audit: AiRunAudit) -> dict[str, Any]:
+    return {
+        "run_id": audit.run_id,
+        "profile_summary": audit.profile_summary,
+        "status": audit.status.value,
+        "started_at": _time_iso(audit.started_at),
+        "finished_at": None if audit.finished_at is None else _time_iso(audit.finished_at),
+        "errors": list(audit.errors),
+        "warnings": list(audit.warnings),
+        "raw_text": audit.raw_text,
+    }
+
+
 def _session_doc(session: IntakeSession) -> dict[str, Any]:
     proposal_doc: dict[str, Any] | None = None if session.proposal is None else _proposal_doc(session.proposal)
+    audit_doc: dict[str, Any] | None = None if session.ai_run_audit is None else _audit_doc(session.ai_run_audit)
     return {
         "doc_type": DOC_TYPE,
         "session_id": session.session_id,
@@ -419,6 +477,8 @@ def _session_doc(session: IntakeSession) -> dict[str, Any]:
         "mutation_id": session.mutation_id,
         "created_at": _time_iso(session.created_at),
         "updated_at": _time_iso(session.updated_at),
+        "input_text": session.input_text,
+        "ai_run_audit": audit_doc,
         "proposal": proposal_doc,
     }
 

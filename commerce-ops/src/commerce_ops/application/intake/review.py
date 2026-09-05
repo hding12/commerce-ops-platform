@@ -6,8 +6,11 @@ SQLite / Web / Worker。本模块提供：
 
 - ``create_intake_session``：创建 DRAFT Session（version 0）。
 - AI Run 生命周期：``start_ai_run`` / ``finish_ai_run_success`` /
-  ``finish_ai_run_failed`` / ``cancel_ai_run``。运行中禁止任何编辑；失败/取消
-  保留旧 Proposal 并精确回到运行前状态（DRAFT / REVIEW / NEEDS_REGENERATION）；
+  ``finish_ai_run_failed`` / ``cancel_ai_run``。每次运行携带**最小 AI Run 审计**
+  （run_id / 冻结 Profile 摘要 / 终态 / 起止时间 / errors·warnings / 模型
+  raw_text；不含 credential/secret；raw_text 与 input_text 属内部值，不入正式
+  Revision / 公开错误 / 普通日志）。运行中禁止任何编辑；失败/取消保留旧 Proposal
+  并精确回到运行前状态（DRAFT / REVIEW / NEEDS_REGENERATION）；
   **只有**成功且携带完整新 ``ProposalDraft``（调用方已先经 S3-02/S3-03
   转换与 Schema 校验）才整体替换旧稿；``run_id`` 与当前 ``ai_run_id`` 不匹配
   的迟到结果一律拒绝（``stale_ai_run_result``）。
@@ -19,9 +22,11 @@ SQLite / Web / Worker。本模块提供：
   （清空类型字段与维度、进入 NEEDS_REGENERATION、禁止 Apply）；
   ``refresh_validation``（由确定性校验器刷新 Proposal 级问题码）。
 - Apply 生命周期：``begin_apply``（仅 REVIEW 且 Proposal Error 为零）、
-  ``mark_applied``（APPLYING → APPLIED，记录 product_key/revision_id/mutation_id）、
-  ``abandon_session``。AI_RUNNING / APPLYING / APPLIED / ABANDONED 后一切
-  编辑与再次生命周期变更均 fail-closed。
+  ``mark_applied``（APPLYING → APPLIED，记录 product_key/revision_id/mutation_id
+  并**只保留最终 Apply 对应 AI Run 的审计**）、``clear_input_text``（APPLIED
+  后清空临时 input_text）、``abandon_session``（清理临时 Run 审计）。
+  AI_RUNNING / APPLYING / APPLIED / ABANDONED 后一切编辑与再次生命周期变更
+  均 fail-closed。
 - ``diagnose_structure``：只读、确定性的结构诊断（媒体覆盖），供 UI/测试使用，
   不写入 Proposal 持久化的问题码。
 
@@ -46,6 +51,8 @@ from commerce_ops.application.contracts.errors import (
 )
 
 from .contracts import (
+    AiRunAudit,
+    AiRunAuditStatus,
     DraftStyle,
     DraftVariant,
     FieldScope,
@@ -124,6 +131,8 @@ def _rebuild(session: IntakeSession, *, at: object | None = None, **fields: obje
         "source_revision_id": session.source_revision_id,
         "ai_run_id": session.ai_run_id,
         "resume_status": session.resume_status,
+        "ai_run_audit": session.ai_run_audit,
+        "input_text": session.input_text,
         "product_key": session.product_key,
         "revision_id": session.revision_id,
         "mutation_id": session.mutation_id,
@@ -281,25 +290,42 @@ def create_intake_session(
     created_by: object,
     input_manifest_json: object,
     source_revision_id: object = None,
+    input_text: object = None,
     at: object = None,
 ) -> IntakeSession:
-    """创建 DRAFT Session（version 0；created_at == updated_at == at）。"""
+    """创建 DRAFT Session（version 0；created_at == updated_at == at）。
+
+    ``input_text`` 为可选**临时**原始自然语言输入：不进入正式 Revision，
+    仅随 Session 保存，供 AI 调用方使用；APPLIED 后可经 ``clear_input_text``
+    清空。
+    """
     resolved = _resolve_at(at)
     return IntakeSession(
         session_id=session_id,
         created_by=created_by,
         input_manifest_json=input_manifest_json,
         source_revision_id=source_revision_id,
+        input_text=input_text,
         created_at=resolved,
         updated_at=resolved,
     )
 
 
-def start_ai_run(session: IntakeSession, *, run_id: object, at: object = None) -> IntakeSession:
-    """从 DRAFT / REVIEW / NEEDS_REGENERATION 启动 AI Run。
+def start_ai_run(
+    session: IntakeSession,
+    *,
+    run_id: object,
+    profile_summary: object,
+    at: object = None,
+) -> IntakeSession:
+    """从 DRAFT / REVIEW / NEEDS_REGENERATION 启动一次 AI Run。
 
     状态进入 AI_RUNNING，记录 ``ai_run_id`` 与 ``resume_status``（运行前状态，
-    供失败/取消时精确返回）；旧 Proposal 原样保留，运行期间禁止任何编辑。
+    供失败/取消时精确返回）；同时创建 **RUNNING 最小审计**（``run_id`` +
+    冻结 ``profile_summary`` + 开始时间）。``profile_summary`` 必须为
+    canonical JSON object 文本且只含 ``PROFILE_SUMMARY_KEYS`` 白名单键（不含
+    credential/secret）。旧 Proposal 原样保留，运行期间禁止任何编辑；再次启动
+    会以新审计替换旧审计（每 Session 至多保留一份当前/最近 Run 审计）。
     """
     _require_status(
         session,
@@ -307,21 +333,58 @@ def start_ai_run(session: IntakeSession, *, run_id: object, at: object = None) -
         message="ai runs can only start from DRAFT, REVIEW or NEEDS_REGENERATION",
         reason="invalid_status",
     )
+    cleaned_run = _clean_id(run_id, "run_id")
+    resolved = _resolve_at(at)
+    running_audit = AiRunAudit(
+        run_id=cleaned_run,
+        profile_summary=profile_summary,
+        status=AiRunAuditStatus.RUNNING,
+        started_at=resolved,
+    )
     return _rebuild(
         session,
-        at=at,
+        at=resolved,
         status=IntakeSessionStatus.AI_RUNNING,
-        ai_run_id=_clean_id(run_id, "run_id"),
+        ai_run_id=cleaned_run,
         resume_status=session.status,
+        ai_run_audit=running_audit,
     )
 
 
-def _end_ai_run(session: IntakeSession, *, run_id: object, at: object | None) -> IntakeSession:
-    """失败/取消公共路径：保留旧 Proposal 与运行前状态，清除运行字段。"""
+def _complete_ai_run(
+    session: IntakeSession,
+    *,
+    run_id: object,
+    at: object | None,
+    status: AiRunAuditStatus,
+    errors: object = (),
+    warnings: object = (),
+    raw_text: object = None,
+    finished_at: object = None,
+) -> IntakeSession:
+    """失败/取消公共路径：校验当前 run 后把 RUNNING 审计补全为终态审计。
+
+    保留旧 Proposal 与运行前状态；迟到结果（run_id 不匹配或已不在运行态）拒绝，
+    不产生任何半状态。
+    """
     if session.status is not IntakeSessionStatus.AI_RUNNING:
         raise _invalid_state("session is not running an ai job", reason="not_ai_running")
     if _clean_id(run_id, "run_id") != session.ai_run_id:
         raise _invalid_state("ai run result is stale (run_id mismatch)", reason="stale_ai_run_result")
+    running = session.ai_run_audit
+    if running is None or running.status is not AiRunAuditStatus.RUNNING:
+        raise _invalid_state("running session lost its running audit", reason="invalid_status")
+    finished = _resolve_at(finished_at) if finished_at is not None else _resolve_at(at)
+    completed_audit = AiRunAudit(
+        run_id=running.run_id,
+        profile_summary=running.profile_summary,
+        status=status,
+        started_at=running.started_at,
+        finished_at=finished,
+        errors=errors,
+        warnings=warnings,
+        raw_text=raw_text,
+    )
     if session.resume_status is None:  # AI_RUNNING 构造不变量保证非 None
         raise _invalid_state("running session lost its resume status", reason="invalid_status")
     return _rebuild(
@@ -330,18 +393,47 @@ def _end_ai_run(session: IntakeSession, *, run_id: object, at: object | None) ->
         status=session.resume_status,
         ai_run_id=None,
         resume_status=None,
+        ai_run_audit=completed_audit,
         proposal=session.proposal,  # 失败/取消保留旧 Proposal（首次运行为 None）
     )
 
 
-def finish_ai_run_failed(session: IntakeSession, *, run_id: object, at: object = None) -> IntakeSession:
-    """AI Run 失败：保留旧 Proposal，回到运行前状态。"""
-    return _end_ai_run(session, run_id=run_id, at=at)
+def finish_ai_run_failed(
+    session: IntakeSession,
+    *,
+    run_id: object,
+    errors: object = (),
+    warnings: object = (),
+    raw_text: object = None,
+    finished_at: object = None,
+    at: object = None,
+) -> IntakeSession:
+    """AI Run 失败：保留旧 Proposal，回到运行前状态，记录 FAILED 审计。
+
+    ``errors``/``warnings``/``raw_text``/``finished_at`` 来自调用方（S3-03D 从
+    ``AiRunResult`` 提取稳定 code 与原始文本）；未提供时审计相应为空（最小审计
+    仍含 run_id/摘要/终态/起止时间）。
+    """
+    return _complete_ai_run(
+        session,
+        run_id=run_id,
+        at=at,
+        status=AiRunAuditStatus.FAILED,
+        errors=errors,
+        warnings=warnings,
+        raw_text=raw_text,
+        finished_at=finished_at,
+    )
 
 
 def cancel_ai_run(session: IntakeSession, *, run_id: object, at: object = None) -> IntakeSession:
-    """用户取消：语义与失败一致（保留旧稿、丢弃迟到结果）。"""
-    return _end_ai_run(session, run_id=run_id, at=at)
+    """用户取消：语义与失败一致（保留旧稿、丢弃迟到结果），记录 CANCELLED 审计。"""
+    return _complete_ai_run(
+        session,
+        run_id=run_id,
+        at=at,
+        status=AiRunAuditStatus.CANCELLED,
+    )
 
 
 def finish_ai_run_success(
@@ -349,14 +441,18 @@ def finish_ai_run_success(
     *,
     run_id: object,
     proposal: object,
+    raw_text: object = None,
+    warnings: object = (),
+    finished_at: object = None,
     at: object = None,
 ) -> IntakeSession:
-    """AI Run 成功：**整体替换**当前审核稿并进入 REVIEW。
+    """AI Run 成功：**整体替换**当前审核稿并进入 REVIEW，记录 SUCCESS 审计。
 
     只接受当前运行（``run_id == session.ai_run_id``）且
     ``proposal.ai_run_id`` 与该 run 一致的完整 ``ProposalDraft``（调用方须
     先完成 S3-02 Schema 校验与确定性转换，本层不再重复 schema 校验）。
-    任何失败抛稳定错误，不产生半状态。
+    成功审计 errors 恒为空；``raw_text``/``warnings`` 属内部审计值，不进入
+    公开输出。任何失败抛稳定错误，不产生半状态。
     """
     if session.status is not IntakeSessionStatus.AI_RUNNING:
         raise _invalid_state("session is not running an ai job", reason="not_ai_running")
@@ -372,6 +468,20 @@ def finish_ai_run_success(
             "proposal ai_run_id must match the completed run",
             details={"field": "proposal", "reason": "ai_run_id_mismatch"},
         )
+    running = session.ai_run_audit
+    if running is None or running.status is not AiRunAuditStatus.RUNNING:
+        raise _invalid_state("running session lost its running audit", reason="invalid_status")
+    finished = _resolve_at(finished_at) if finished_at is not None else _resolve_at(at)
+    completed_audit = AiRunAudit(
+        run_id=running.run_id,
+        profile_summary=running.profile_summary,
+        status=AiRunAuditStatus.SUCCESS,
+        started_at=running.started_at,
+        finished_at=finished,
+        errors=(),
+        warnings=warnings,
+        raw_text=raw_text,
+    )
     return _rebuild(
         session,
         at=at,
@@ -379,6 +489,7 @@ def finish_ai_run_success(
         proposal=proposal,
         ai_run_id=None,
         resume_status=None,
+        ai_run_audit=completed_audit,
     )
 
 
@@ -984,9 +1095,23 @@ def mark_applied(
     mutation_id: object,
     at: object = None,
 ) -> IntakeSession:
-    """Product Apply 成功后记录 APPLIED 终态（product_key / revision_id / mutation_id）。"""
+    """Product Apply 成功后记录 APPLIED 终态（product_key / revision_id / mutation_id）。
+
+    审计归一（plan §9.5「AI Run 留存」）：只保留最终 Apply 对应的那次 AI Run
+    的审计 —— 审计存在且为 SUCCESS 且 ``run_id == proposal.ai_run_id`` 才保留，
+    否则置 None（例如最后一次重新生成失败后仍 Apply 旧稿的场景）。
+    ``input_text`` 不在此处清除（由编排方在资料落盘后调用
+    ``clear_input_text``）。
+    """
     if session.status is not IntakeSessionStatus.APPLYING:
         raise _invalid_state("session must be APPLYING before recording apply results", reason="requires_applying")
+    proposal = _proposal_of(session)
+    audit = session.ai_run_audit
+    kept_audit: AiRunAudit | None
+    if audit is not None and audit.status is AiRunAuditStatus.SUCCESS and audit.run_id == proposal.ai_run_id:
+        kept_audit = audit
+    else:
+        kept_audit = None
     return _rebuild(
         session,
         at=at,
@@ -994,13 +1119,27 @@ def mark_applied(
         product_key=product_key,
         revision_id=revision_id,
         mutation_id=mutation_id,
+        ai_run_audit=kept_audit,
     )
+
+
+def clear_input_text(session: IntakeSession, *, at: object = None) -> IntakeSession:
+    """清空临时 ``input_text``（只允许 APPLIED 之后）。
+
+    原始自然语言在正式 Revision 与媒体 manifest durable、Session 记录 APPLIED
+    之后即可由编排方清理；原始文本不进入正式数据。审计保持不变。
+    """
+    if session.status is not IntakeSessionStatus.APPLIED:
+        raise _invalid_state("input_text can only be cleared after apply succeeded", reason="requires_applied")
+    return _rebuild(session, at=at, input_text=None)
 
 
 def abandon_session(session: IntakeSession, *, at: object = None) -> IntakeSession:
     """放弃 Session：DRAFT / REVIEW / NEEDS_REGENERATION → ABANDONED。
 
     运行中（AI_RUNNING）须先取消；APPLYING / APPLIED / 已放弃不可再放弃。
+    放弃时清理当前/最近 AI Run 的临时审计（plan §9.5：放弃后可清理临时 Run）；
+    ``input_text`` 与 Proposal 保持调用方最后提交的值（由编排方按需处理）。
     """
     _require_status(
         session,
@@ -1008,7 +1147,7 @@ def abandon_session(session: IntakeSession, *, at: object = None) -> IntakeSessi
         message="only draft, review or needs_regeneration sessions can be abandoned",
         reason="invalid_status",
     )
-    return _rebuild(session, at=at, status=IntakeSessionStatus.ABANDONED)
+    return _rebuild(session, at=at, status=IntakeSessionStatus.ABANDONED, ai_run_audit=None)
 
 
 # ---------------------------------------------------------------------------
@@ -1051,6 +1190,7 @@ __all__ = [
     "finish_ai_run_success",
     "finish_ai_run_failed",
     "cancel_ai_run",
+    "clear_input_text",
     "switch_product_type",
     "refresh_validation",
     "edit_product_name",

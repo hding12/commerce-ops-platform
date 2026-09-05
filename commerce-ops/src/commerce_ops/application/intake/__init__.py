@@ -29,6 +29,8 @@ from commerce_ops.application.contracts.errors import (  # 共享稳定错误类
 from . import codec, contracts, review
 from .codec import canonical_object_text, decode_session, encode_session
 from .contracts import (
+    AiRunAudit,
+    AiRunAuditStatus,
     Confidence,
     ControlledValue,
     DraftStyle,
@@ -42,6 +44,7 @@ from .contracts import (
     MediaRole,
     ProposalDraft,
     ProposalField,
+    PROFILE_SUMMARY_KEYS,
 )
 from .review import (
     StructureIssue,
@@ -49,6 +52,7 @@ from .review import (
     assign_media,
     begin_apply,
     cancel_ai_run,
+    clear_input_text,
     create_intake_session,
     create_style,
     create_variant,
@@ -85,6 +89,8 @@ __all__ = [
     "Confidence",
     "MediaRole",
     "FieldScope",
+    "AiRunAuditStatus",
+    "AiRunAudit",
     "EvidenceItem",
     "ControlledValue",
     "ProposalField",
@@ -94,6 +100,7 @@ __all__ = [
     "IntakeSession",
     "IntakeSessionRepository",
     "DEFAULT_HERO_VERSION_NAME",
+    "PROFILE_SUMMARY_KEYS",
     # codec
     "encode_session",
     "decode_session",
@@ -104,6 +111,7 @@ __all__ = [
     "finish_ai_run_success",
     "finish_ai_run_failed",
     "cancel_ai_run",
+    "clear_input_text",
     "switch_product_type",
     "refresh_validation",
     "edit_product_name",
