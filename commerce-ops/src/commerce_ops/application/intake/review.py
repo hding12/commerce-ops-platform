@@ -1,0 +1,1078 @@
+"""Intake 审核编辑状态机（S3-03A；细化合同 §4 + 任务合同第 4/5 点）。
+
+纯 Application（标准库 + 已冻结 ``application.contracts`` + 同包
+``contracts`` / ``codec``），**不含** AI 编排 / Repository 实现 / Apply /
+SQLite / Web / Worker。本模块提供：
+
+- ``create_intake_session``：创建 DRAFT Session（version 0）。
+- AI Run 生命周期：``start_ai_run`` / ``finish_ai_run_success`` /
+  ``finish_ai_run_failed`` / ``cancel_ai_run``。运行中禁止任何编辑；失败/取消
+  保留旧 Proposal 并精确回到运行前状态（DRAFT / REVIEW / NEEDS_REGENERATION）；
+  **只有**成功且携带完整新 ``ProposalDraft``（调用方已先经 S3-02/S3-03
+  转换与 Schema 校验）才整体替换旧稿；``run_id`` 与当前 ``ai_run_id`` 不匹配
+  的迟到结果一律拒绝（``stale_ai_run_result``）。
+- 编辑操作（状态 ∈ {REVIEW, NEEDS_REGENERATION}，全部不可变、无半状态）：
+  商品名 / key 候选 / 初始主图版本名 / 任意字段人工编辑（保留 AI 原始建议并
+  标记 ``manually_edited``）；Style 增删改；Variant 增删改、Style 间移动；
+  媒体绑定/解绑/顺序移动（含 unused）；显式合并（字段/维度冲突不猜测、稳定
+  报错）与拆分（只移动显式媒体，不复制隐含事实）；``switch_product_type``
+  （清空类型字段与维度、进入 NEEDS_REGENERATION、禁止 Apply）；
+  ``refresh_validation``（由确定性校验器刷新 Proposal 级问题码）。
+- Apply 生命周期：``begin_apply``（仅 REVIEW 且 Proposal Error 为零）、
+  ``mark_applied``（APPLYING → APPLIED，记录 product_key/revision_id/mutation_id）、
+  ``abandon_session``。AI_RUNNING / APPLYING / APPLIED / ABANDONED 后一切
+  编辑与再次生命周期变更均 fail-closed。
+- ``diagnose_structure``：只读、确定性的结构诊断（媒体覆盖），供 UI/测试使用，
+  不写入 Proposal 持久化的问题码。
+
+错误约定：状态/生命周期违规抛 ``InvalidStateError``；未知 Style / Variant /
+媒体 / 字段抛 ``NotFoundError``；重复/冲突（重复 id、角色重复、合并字段冲突）
+抛 ``ConflictError``；参数不合法抛 ``InvalidArgumentError``。公开错误 details
+只含稳定 ``reason`` 与稳定机器值，绝不回显用户输入、正文、repr 或路径。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+from commerce_ops.application.contracts.dto import ensure_aware_datetime, utc_now
+from commerce_ops.application.contracts.errors import (
+    ConflictError,
+    InvalidArgumentError,
+    InvalidStateError,
+    NotFoundError,
+)
+
+from .contracts import (
+    DraftStyle,
+    DraftVariant,
+    FieldScope,
+    IntakeSession,
+    IntakeSessionStatus,
+    MediaRole,
+    ProposalDraft,
+    ProposalField,
+    _clean_machine,
+    _clean_opaque,
+    _coerce_enum,
+    _validate_canonical_object_text,
+)
+
+_EDITABLE_STATUSES = frozenset(
+    {IntakeSessionStatus.REVIEW, IntakeSessionStatus.NEEDS_REGENERATION}
+)
+_RUN_START_STATUSES = frozenset(
+    {IntakeSessionStatus.DRAFT, IntakeSessionStatus.REVIEW, IntakeSessionStatus.NEEDS_REGENERATION}
+)
+_ABANDONABLE_STATUSES = frozenset(
+    {IntakeSessionStatus.DRAFT, IntakeSessionStatus.REVIEW, IntakeSessionStatus.NEEDS_REGENERATION}
+)
+_BINDABLE_ROLES = frozenset({MediaRole.HERO, MediaRole.DETAIL})
+
+
+def _invalid_state(message: str, *, reason: str) -> InvalidStateError:
+    return InvalidStateError(message, details={"reason": reason})
+
+
+def _not_found(message: str, *, reason: str) -> NotFoundError:
+    return NotFoundError(message, details={"reason": reason})
+
+
+def _conflict(message: str, *, reason: str, extra: dict[str, Any] | None = None) -> ConflictError:
+    details: dict[str, Any] = {"reason": reason}
+    if extra:
+        details.update(extra)
+    return ConflictError(message, details=details)
+
+
+def _resolve_at(at: object | None) -> datetime:
+    """规范化操作时间：None → 当前 UTC；否则必须为 timezone-aware。"""
+    if at is None:
+        return utc_now()
+    if not isinstance(at, datetime):
+        raise InvalidArgumentError("invalid operation time", details={"field": "at", "reason": "invalid_type"})
+    try:
+        ensured = ensure_aware_datetime(at, field="at")
+    except (TypeError, ValueError):
+        raise InvalidArgumentError(
+            "invalid operation time", details={"field": "at", "reason": "invalid_datetime"}
+        ) from None
+    return ensured.astimezone(timezone.utc)
+
+
+def _clean_id(value: object, field: str) -> str:
+    """style/variant/media/run id 的统一不透明 token 校验。"""
+    return _clean_opaque(value, field=field)
+
+
+# ---------------------------------------------------------------------------
+# 会话 / Proposal 重建与查找
+# ---------------------------------------------------------------------------
+
+
+def _rebuild(session: IntakeSession, *, at: object | None = None, **fields: object) -> IntakeSession:
+    """每次操作返回 version+1、updated_at 刷新的全新 Session（不可变）。"""
+    kwargs: dict[str, object] = {
+        "session_id": session.session_id,
+        "created_by": session.created_by,
+        "input_manifest_json": session.input_manifest_json,
+        "status": session.status,
+        "version": session.version + 1,
+        "proposal": session.proposal,
+        "source_revision_id": session.source_revision_id,
+        "ai_run_id": session.ai_run_id,
+        "resume_status": session.resume_status,
+        "product_key": session.product_key,
+        "revision_id": session.revision_id,
+        "mutation_id": session.mutation_id,
+        "created_at": session.created_at,
+        "updated_at": _resolve_at(at),
+    }
+    kwargs.update(fields)
+    return IntakeSession(**kwargs)
+
+
+def _require_status(session: IntakeSession, allowed: frozenset[IntakeSessionStatus], *, message: str, reason: str) -> None:
+    if session.status not in allowed:
+        raise _invalid_state(message, reason=reason)
+
+
+def _require_editable(session: IntakeSession) -> None:
+    _require_status(
+        session,
+        _EDITABLE_STATUSES,
+        message="edits require a reviewable proposal (REVIEW or NEEDS_REGENERATION)",
+        reason="invalid_status",
+    )
+
+
+def _proposal_of(session: IntakeSession) -> ProposalDraft:
+    if session.proposal is None:
+        raise _invalid_state("session has no proposal", reason="invalid_status")
+    return session.proposal
+
+
+def _find_style(proposal: ProposalDraft, style_id: str) -> tuple[int, DraftStyle]:
+    for index, style in enumerate(proposal.styles):
+        if style.style_id == style_id:
+            return index, style
+    raise _not_found("style not found in proposal", reason="unknown_style")
+
+
+def _find_variant(proposal: ProposalDraft, variant_id: str) -> tuple[int, int, DraftStyle, DraftVariant]:
+    for style_index, style in enumerate(proposal.styles):
+        for variant_index, variant in enumerate(style.variants):
+            if variant.variant_id == variant_id:
+                return style_index, variant_index, style, variant
+    raise _not_found("variant not found in proposal", reason="unknown_variant")
+
+
+def _all_variant_ids(proposal: ProposalDraft) -> set[str]:
+    return {variant.variant_id for style in proposal.styles for variant in style.variants}
+
+
+def _variant_count(proposal: ProposalDraft) -> int:
+    return sum(len(style.variants) for style in proposal.styles)
+
+
+def _bound_media_ids(styles: tuple[DraftStyle, ...]) -> set[str]:
+    bound: set[str] = set()
+    for style in styles:
+        for variant in style.variants:
+            bound.update(variant.hero_media_ids)
+            bound.update(variant.detail_media_ids)
+    return bound
+
+
+def _replace_item(items: tuple, index: int, replacement: Any) -> tuple:
+    return items[:index] + (replacement,) + items[index + 1 :]
+
+
+def _copy_proposal(proposal: ProposalDraft, **overrides: object) -> ProposalDraft:
+    kwargs: dict[str, object] = {
+        "ai_run_id": proposal.ai_run_id,
+        "product_type_key": proposal.product_type_key,
+        "adapter_version": proposal.adapter_version,
+        "product_key_candidate": proposal.product_key_candidate,
+        "name_es": proposal.name_es,
+        "initial_hero_version_name": proposal.initial_hero_version_name,
+        "product_fields": proposal.product_fields,
+        "styles": proposal.styles,
+        "unused_media_ids": proposal.unused_media_ids,
+        "warnings": proposal.warnings,
+        "errors": proposal.errors,
+        "generated_at": proposal.generated_at,
+    }
+    kwargs.update(overrides)
+    return ProposalDraft(**kwargs)
+
+
+def _copy_style(style: DraftStyle, **overrides: object) -> DraftStyle:
+    kwargs: dict[str, object] = {
+        "style_id": style.style_id,
+        "name_es": style.name_es,
+        "fields": style.fields,
+        "variants": style.variants,
+    }
+    kwargs.update(overrides)
+    return DraftStyle(**kwargs)
+
+
+def _copy_variant(variant: DraftVariant, **overrides: object) -> DraftVariant:
+    kwargs: dict[str, object] = {
+        "variant_id": variant.variant_id,
+        "review_name": variant.review_name,
+        "color_candidates": variant.color_candidates,
+        "size_candidates": variant.size_candidates,
+        "fields": variant.fields,
+        "hero_media_ids": variant.hero_media_ids,
+        "detail_media_ids": variant.detail_media_ids,
+    }
+    kwargs.update(overrides)
+    return DraftVariant(**kwargs)
+
+
+def _copy_field(field: ProposalField, **overrides: object) -> ProposalField:
+    kwargs: dict[str, object] = {
+        "field_key": field.field_key,
+        "value_json": field.value_json,
+        "original_ai_value_json": field.original_ai_value_json,
+        "label_zh": field.label_zh,
+        "explanation_zh": field.explanation_zh,
+        "confidence": field.confidence,
+        "evidence": field.evidence,
+        "warning_codes": field.warning_codes,
+        "manually_edited": field.manually_edited,
+    }
+    kwargs.update(overrides)
+    return ProposalField(**kwargs)
+
+
+def _orphaned_media(styles_after: tuple[DraftStyle, ...], removed_variants: list[DraftVariant]) -> tuple[str, ...]:
+    """被删除 Variant 中、删除后不再被任何 Variant 绑定的媒体（按确定性顺序，去重）。"""
+    remaining_bound = _bound_media_ids(styles_after)
+    orphans: list[str] = []
+    for variant in removed_variants:
+        for media_id in variant.hero_media_ids:
+            if media_id not in remaining_bound:
+                orphans.append(media_id)
+                remaining_bound.add(media_id)
+        for media_id in variant.detail_media_ids:
+            if media_id not in remaining_bound:
+                orphans.append(media_id)
+                remaining_bound.add(media_id)
+    return tuple(orphans)
+
+
+def _unused_appended(unused: tuple[str, ...], orphans: tuple[str, ...]) -> tuple[str, ...]:
+    return unused + tuple(media_id for media_id in orphans if media_id not in unused)
+
+
+# ---------------------------------------------------------------------------
+# 创建 / AI Run 生命周期
+# ---------------------------------------------------------------------------
+
+
+def create_intake_session(
+    *,
+    session_id: object,
+    created_by: object,
+    input_manifest_json: object,
+    source_revision_id: object = None,
+    at: object = None,
+) -> IntakeSession:
+    """创建 DRAFT Session（version 0；created_at == updated_at == at）。"""
+    resolved = _resolve_at(at)
+    return IntakeSession(
+        session_id=session_id,
+        created_by=created_by,
+        input_manifest_json=input_manifest_json,
+        source_revision_id=source_revision_id,
+        created_at=resolved,
+        updated_at=resolved,
+    )
+
+
+def start_ai_run(session: IntakeSession, *, run_id: object, at: object = None) -> IntakeSession:
+    """从 DRAFT / REVIEW / NEEDS_REGENERATION 启动 AI Run。
+
+    状态进入 AI_RUNNING，记录 ``ai_run_id`` 与 ``resume_status``（运行前状态，
+    供失败/取消时精确返回）；旧 Proposal 原样保留，运行期间禁止任何编辑。
+    """
+    _require_status(
+        session,
+        _RUN_START_STATUSES,
+        message="ai runs can only start from DRAFT, REVIEW or NEEDS_REGENERATION",
+        reason="invalid_status",
+    )
+    return _rebuild(
+        session,
+        at=at,
+        status=IntakeSessionStatus.AI_RUNNING,
+        ai_run_id=_clean_id(run_id, "run_id"),
+        resume_status=session.status,
+    )
+
+
+def _end_ai_run(session: IntakeSession, *, run_id: object, at: object | None) -> IntakeSession:
+    """失败/取消公共路径：保留旧 Proposal 与运行前状态，清除运行字段。"""
+    if session.status is not IntakeSessionStatus.AI_RUNNING:
+        raise _invalid_state("session is not running an ai job", reason="not_ai_running")
+    if _clean_id(run_id, "run_id") != session.ai_run_id:
+        raise _invalid_state("ai run result is stale (run_id mismatch)", reason="stale_ai_run_result")
+    if session.resume_status is None:  # AI_RUNNING 构造不变量保证非 None
+        raise _invalid_state("running session lost its resume status", reason="invalid_status")
+    return _rebuild(
+        session,
+        at=at,
+        status=session.resume_status,
+        ai_run_id=None,
+        resume_status=None,
+        proposal=session.proposal,  # 失败/取消保留旧 Proposal（首次运行为 None）
+    )
+
+
+def finish_ai_run_failed(session: IntakeSession, *, run_id: object, at: object = None) -> IntakeSession:
+    """AI Run 失败：保留旧 Proposal，回到运行前状态。"""
+    return _end_ai_run(session, run_id=run_id, at=at)
+
+
+def cancel_ai_run(session: IntakeSession, *, run_id: object, at: object = None) -> IntakeSession:
+    """用户取消：语义与失败一致（保留旧稿、丢弃迟到结果）。"""
+    return _end_ai_run(session, run_id=run_id, at=at)
+
+
+def finish_ai_run_success(
+    session: IntakeSession,
+    *,
+    run_id: object,
+    proposal: object,
+    at: object = None,
+) -> IntakeSession:
+    """AI Run 成功：**整体替换**当前审核稿并进入 REVIEW。
+
+    只接受当前运行（``run_id == session.ai_run_id``）且
+    ``proposal.ai_run_id`` 与该 run 一致的完整 ``ProposalDraft``（调用方须
+    先完成 S3-02 Schema 校验与确定性转换，本层不再重复 schema 校验）。
+    任何失败抛稳定错误，不产生半状态。
+    """
+    if session.status is not IntakeSessionStatus.AI_RUNNING:
+        raise _invalid_state("session is not running an ai job", reason="not_ai_running")
+    provided_run = _clean_id(run_id, "run_id")
+    if provided_run != session.ai_run_id:
+        raise _invalid_state("ai run result is stale (run_id mismatch)", reason="stale_ai_run_result")
+    if not isinstance(proposal, ProposalDraft):
+        raise InvalidArgumentError(
+            "proposal must be a ProposalDraft", details={"field": "proposal", "reason": "invalid_type"}
+        )
+    if proposal.ai_run_id != provided_run:
+        raise InvalidArgumentError(
+            "proposal ai_run_id must match the completed run",
+            details={"field": "proposal", "reason": "ai_run_id_mismatch"},
+        )
+    return _rebuild(
+        session,
+        at=at,
+        status=IntakeSessionStatus.REVIEW,
+        proposal=proposal,
+        ai_run_id=None,
+        resume_status=None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 通用编辑（名称 / key 候选 / 主图版本名 / 字段人工编辑）
+# ---------------------------------------------------------------------------
+
+
+def edit_product_name(session: IntakeSession, *, name_es: object, at: object = None) -> IntakeSession:
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    return _rebuild(session, at=at, proposal=_copy_proposal(proposal, name_es=name_es))
+
+
+def edit_product_key_candidate(session: IntakeSession, *, product_key_candidate: object, at: object = None) -> IntakeSession:
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    return _rebuild(session, at=at, proposal=_copy_proposal(proposal, product_key_candidate=product_key_candidate))
+
+
+def edit_initial_hero_version_name(session: IntakeSession, *, initial_hero_version_name: object, at: object = None) -> IntakeSession:
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    return _rebuild(session, at=at, proposal=_copy_proposal(proposal, initial_hero_version_name=initial_hero_version_name))
+
+
+def _find_field(fields: tuple[ProposalField, ...], field_key: str) -> tuple[int, ProposalField]:
+    for index, field in enumerate(fields):
+        if field.field_key == field_key:
+            return index, field
+    raise _not_found("field not found in the container", reason="field_not_found")
+
+
+def edit_field(
+    session: IntakeSession,
+    *,
+    field_key: object,
+    value_json: object,
+    scope: object,
+    style_id: object = None,
+    variant_id: object = None,
+    at: object = None,
+) -> IntakeSession:
+    """人工编辑任意建议字段：只改 ``value_json`` 并标记 ``manually_edited=true``，
+    保留 ``original_ai_value_json`` 及 label/explanation/evidence/confidence。"""
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    key = _clean_machine(field_key, field="field_key")
+    new_value = _validate_canonical_object_text(value_json, field="value_json")
+    normalized_scope = _coerce_enum(FieldScope, scope, field="scope")
+
+    def edited_container(fields: tuple[ProposalField, ...]) -> tuple[ProposalField, ...]:
+        index, field = _find_field(fields, key)
+        return _replace_item(fields, index, _copy_field(field, value_json=new_value, manually_edited=True))
+
+    if normalized_scope is FieldScope.PRODUCT:
+        if style_id is not None or variant_id is not None:
+            raise InvalidArgumentError(
+                "product scope must not carry style/variant ids",
+                details={"reason": "invalid_scope_refs"},
+            )
+        return _rebuild(
+            session, at=at, proposal=_copy_proposal(proposal, product_fields=edited_container(proposal.product_fields))
+        )
+
+    if normalized_scope is FieldScope.STYLE:
+        if style_id is None or variant_id is not None:
+            raise InvalidArgumentError(
+                "style scope requires style_id without variant_id",
+                details={"reason": "invalid_scope_refs"},
+            )
+        style_index, style = _find_style(proposal, _clean_id(style_id, "style_id"))
+        new_style = _copy_style(style, fields=edited_container(style.fields))
+        return _rebuild(
+            session,
+            at=at,
+            proposal=_copy_proposal(
+                proposal, styles=_replace_item(proposal.styles, style_index, new_style)
+            ),
+        )
+
+    # VARIANT scope
+    if variant_id is None or style_id is not None:
+        raise InvalidArgumentError(
+            "variant scope requires variant_id without style_id",
+            details={"reason": "invalid_scope_refs"},
+        )
+    style_index, variant_index, style, variant = _find_variant(proposal, _clean_id(variant_id, "variant_id"))
+    new_variant = _copy_variant(variant, fields=edited_container(variant.fields))
+    new_style = _copy_style(style, variants=_replace_item(style.variants, variant_index, new_variant))
+    return _rebuild(
+        session,
+        at=at,
+        proposal=_copy_proposal(proposal, styles=_replace_item(proposal.styles, style_index, new_style)),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Style / Variant 结构编辑
+# ---------------------------------------------------------------------------
+
+
+def _styles_with(session: IntakeSession, styles: tuple[DraftStyle, ...], *, at: object | None) -> IntakeSession:
+    proposal = _proposal_of(session)
+    return _rebuild(session, at=at, proposal=_copy_proposal(proposal, styles=styles))
+
+
+def create_style(session: IntakeSession, *, style_id: object, name_es: object, at: object = None) -> IntakeSession:
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    cleaned_id = _clean_id(style_id, "style_id")
+    if any(style.style_id == cleaned_id for style in proposal.styles):
+        raise _conflict("a style with this id already exists", reason="duplicate_style_id")
+    new_style = DraftStyle(style_id=cleaned_id, name_es=name_es)
+    return _styles_with(session, proposal.styles + (new_style,), at=at)
+
+
+def rename_style(session: IntakeSession, *, style_id: object, name_es: object, at: object = None) -> IntakeSession:
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    index, style = _find_style(proposal, _clean_id(style_id, "style_id"))
+    return _styles_with(session, _replace_item(proposal.styles, index, _copy_style(style, name_es=name_es)), at=at)
+
+
+def delete_style(session: IntakeSession, *, style_id: object, at: object = None) -> IntakeSession:
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    index, style = _find_style(proposal, _clean_id(style_id, "style_id"))
+    if len(proposal.styles) == 1:
+        raise _invalid_state("a proposal must keep at least one style", reason="requires_style")
+    styles_after = proposal.styles[:index] + proposal.styles[index + 1 :]
+    if sum(len(item.variants) for item in styles_after) == 0:
+        raise _invalid_state("a proposal must keep at least one variant", reason="requires_variant")
+    orphans = _orphaned_media(styles_after, list(style.variants))
+    new_proposal = _copy_proposal(
+        proposal,
+        styles=styles_after,
+        unused_media_ids=_unused_appended(proposal.unused_media_ids, orphans),
+    )
+    return _rebuild(session, at=at, proposal=new_proposal)
+
+
+def create_variant(
+    session: IntakeSession,
+    *,
+    style_id: object,
+    variant_id: object,
+    review_name: object,
+    at: object = None,
+) -> IntakeSession:
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    style_index, style = _find_style(proposal, _clean_id(style_id, "style_id"))
+    cleaned_id = _clean_id(variant_id, "variant_id")
+    if cleaned_id in _all_variant_ids(proposal):
+        raise _conflict("a variant with this id already exists", reason="duplicate_variant_id")
+    new_variant = DraftVariant(variant_id=cleaned_id, review_name=review_name)
+    new_style = _copy_style(style, variants=style.variants + (new_variant,))
+    return _styles_with(session, _replace_item(proposal.styles, style_index, new_style), at=at)
+
+
+def rename_variant(session: IntakeSession, *, variant_id: object, review_name: object, at: object = None) -> IntakeSession:
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    style_index, variant_index, style, variant = _find_variant(proposal, _clean_id(variant_id, "variant_id"))
+    new_style = _copy_style(
+        style, variants=_replace_item(style.variants, variant_index, _copy_variant(variant, review_name=review_name))
+    )
+    return _styles_with(session, _replace_item(proposal.styles, style_index, new_style), at=at)
+
+
+def delete_variant(session: IntakeSession, *, variant_id: object, at: object = None) -> IntakeSession:
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    style_index, variant_index, style, variant = _find_variant(proposal, _clean_id(variant_id, "variant_id"))
+    if _variant_count(proposal) == 1:
+        raise _invalid_state("a proposal must keep at least one variant", reason="requires_variant")
+    styles_after_list = list(proposal.styles)
+    styles_after_list[style_index] = _copy_style(
+        style, variants=style.variants[:variant_index] + style.variants[variant_index + 1 :]
+    )
+    styles_after = tuple(styles_after_list)
+    orphans = _orphaned_media(styles_after, [variant])
+    new_proposal = _copy_proposal(
+        proposal,
+        styles=styles_after,
+        unused_media_ids=_unused_appended(proposal.unused_media_ids, orphans),
+    )
+    return _rebuild(session, at=at, proposal=new_proposal)
+
+
+def move_variant(session: IntakeSession, *, variant_id: object, to_style_id: object, at: object = None) -> IntakeSession:
+    """把 Variant 移到目标 Style 的 Variant 列表尾部（归属变更，顺序显式）。"""
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    source_style_index, variant_index, source_style, variant = _find_variant(
+        proposal, _clean_id(variant_id, "variant_id")
+    )
+    target_style_index, target_style = _find_style(proposal, _clean_id(to_style_id, "to_style_id"))
+    if source_style_index == target_style_index:
+        raise InvalidArgumentError(
+            "variant already belongs to the target style", details={"reason": "same_style"}
+        )
+    styles = list(proposal.styles)
+    styles[source_style_index] = _copy_style(
+        source_style, variants=source_style.variants[:variant_index] + source_style.variants[variant_index + 1 :]
+    )
+    styles[target_style_index] = _copy_style(target_style, variants=target_style.variants + (variant,))
+    return _styles_with(session, tuple(styles), at=at)
+
+
+# ---------------------------------------------------------------------------
+# 媒体绑定 / 顺序
+# ---------------------------------------------------------------------------
+
+
+def _binding_role(value: object) -> MediaRole:
+    role = _coerce_enum(MediaRole, value, field="role")
+    if role not in _BINDABLE_ROLES:
+        raise InvalidArgumentError("role must be hero or detail", details={"reason": "invalid_role"})
+    return role
+
+
+def _role_media_ids(variant: DraftVariant, role: MediaRole) -> tuple[str, ...]:
+    return variant.hero_media_ids if role is MediaRole.HERO else variant.detail_media_ids
+
+
+def _variant_with_media_ids(variant: DraftVariant, role: MediaRole, media_ids: tuple[str, ...]) -> DraftVariant:
+    if role is MediaRole.HERO:
+        return _copy_variant(variant, hero_media_ids=media_ids)
+    return _copy_variant(variant, detail_media_ids=media_ids)
+
+
+def assign_media(
+    session: IntakeSession,
+    *,
+    media_id: object,
+    variant_id: object,
+    role: object,
+    at: object = None,
+) -> IntakeSession:
+    """把媒体绑定到 (variant, role) 列表尾部。
+
+    同一 (variant, role) 已有该媒体 → ConflictError（角色内不重复）；媒体可来自
+    unused（自动移除）或复用既有绑定（跨角色 / 跨 Variant）；未知媒体拒绝。
+    """
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    binding_role = _binding_role(role)
+    media = _clean_id(media_id, "media_id")
+    style_index, variant_index, style, variant = _find_variant(proposal, _clean_id(variant_id, "variant_id"))
+    role_ids = _role_media_ids(variant, binding_role)
+    if media in role_ids:
+        raise _conflict("media is already bound to this role of the variant", reason="duplicate_role_media")
+    bound = _bound_media_ids(proposal.styles)
+    if media not in bound and media not in proposal.unused_media_ids:
+        raise _not_found("media is not part of this proposal", reason="unknown_media")
+    new_variant = _variant_with_media_ids(variant, binding_role, role_ids + (media,))
+    new_style = _copy_style(style, variants=_replace_item(style.variants, variant_index, new_variant))
+    new_unused = tuple(item for item in proposal.unused_media_ids if item != media)
+    new_proposal = _copy_proposal(
+        proposal,
+        styles=_replace_item(proposal.styles, style_index, new_style),
+        unused_media_ids=new_unused,
+    )
+    return _rebuild(session, at=at, proposal=new_proposal)
+
+
+def unassign_media(
+    session: IntakeSession,
+    *,
+    media_id: object,
+    variant_id: object,
+    role: object,
+    at: object = None,
+) -> IntakeSession:
+    """解绑 (variant, role) 上的媒体；解绑后不再被任何 Variant 绑定时回到 unused 尾部。"""
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    binding_role = _binding_role(role)
+    media = _clean_id(media_id, "media_id")
+    style_index, variant_index, style, variant = _find_variant(proposal, _clean_id(variant_id, "variant_id"))
+    role_ids = _role_media_ids(variant, binding_role)
+    if media not in role_ids:
+        raise _not_found("media is not bound to this role of the variant", reason="not_bound")
+    new_variant = _variant_with_media_ids(
+        variant, binding_role, tuple(item for item in role_ids if item != media)
+    )
+    styles_after_list = list(proposal.styles)
+    styles_after_list[style_index] = _copy_style(
+        style, variants=_replace_item(style.variants, variant_index, new_variant)
+    )
+    styles_after = tuple(styles_after_list)
+    bound_after = _bound_media_ids(styles_after)
+    new_unused = proposal.unused_media_ids
+    if media not in bound_after:
+        new_unused = _unused_appended(proposal.unused_media_ids, (media,))
+    new_proposal = _copy_proposal(
+        proposal, styles=styles_after, unused_media_ids=new_unused
+    )
+    return _rebuild(session, at=at, proposal=new_proposal)
+
+
+def _reorder(media_ids: tuple[str, ...], media_id: str, position: object) -> tuple[str, ...]:
+    if isinstance(position, bool) or not isinstance(position, int):
+        raise InvalidArgumentError("position must be an integer", details={"reason": "invalid_position"})
+    if media_id not in media_ids:
+        raise _not_found("item is not in the ordered list", reason="not_in_list")
+    if position < 0 or position >= len(media_ids):
+        raise InvalidArgumentError("position is out of range", details={"reason": "invalid_position"})
+    remaining = [item for item in media_ids if item != media_id]
+    remaining.insert(position, media_id)
+    return tuple(remaining)
+
+
+def reorder_media(
+    session: IntakeSession,
+    *,
+    media_id: object,
+    variant_id: object,
+    role: object,
+    position: object,
+    at: object = None,
+) -> IntakeSession:
+    """在 (variant, role) 角色列表内把媒体移到显式 ``position``（0-based）。"""
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    binding_role = _binding_role(role)
+    media = _clean_id(media_id, "media_id")
+    style_index, variant_index, style, variant = _find_variant(proposal, _clean_id(variant_id, "variant_id"))
+    reordered = _reorder(_role_media_ids(variant, binding_role), media, position)
+    new_style = _copy_style(
+        style,
+        variants=_replace_item(
+            style.variants, variant_index, _variant_with_media_ids(variant, binding_role, reordered)
+        ),
+    )
+    return _styles_with(session, _replace_item(proposal.styles, style_index, new_style), at=at)
+
+
+def reorder_unused_media(session: IntakeSession, *, media_id: object, position: object, at: object = None) -> IntakeSession:
+    """在 unused 列表内把媒体移到显式 ``position``。"""
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    media = _clean_id(media_id, "media_id")
+    reordered = _reorder(proposal.unused_media_ids, media, position)
+    return _rebuild(session, at=at, proposal=_copy_proposal(proposal, unused_media_ids=reordered))
+
+
+# ---------------------------------------------------------------------------
+# 显式合并 / 拆分
+# ---------------------------------------------------------------------------
+
+
+def _ordered_union(first: tuple[str, ...], second: tuple[str, ...]) -> tuple[str, ...]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for media_id in first + second:
+        if media_id not in seen:
+            seen.add(media_id)
+            result.append(media_id)
+    return tuple(result)
+
+
+def merge_variants(
+    session: IntakeSession,
+    *,
+    target_variant_id: object,
+    source_variant_id: object,
+    at: object = None,
+) -> IntakeSession:
+    """把 ``source_variant`` 显式合并进 ``target_variant``（target 保留）。
+
+    合并规则（不猜测）：
+
+    - 两 Variant 同 field_key 且内容不同 → ``ConflictError``
+      （``merge_field_conflict`` + 冲突 field_key 列表，不回显值）；内容相同 →
+      保留 target 字段并把 manually_edited 取并集；仅 source 独有的字段按顺序
+      并入 target 尾部。
+    - 媒体按角色有序并集（target 顺序在前）；review_name / color·size 候选
+      一律保留 target（source 候选不猜测合并，调用方可随后显式补充）。
+    """
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    target_id = _clean_id(target_variant_id, "target_variant_id")
+    source_id = _clean_id(source_variant_id, "source_variant_id")
+    if target_id == source_id:
+        raise InvalidArgumentError(
+            "target and source variants must differ", details={"reason": "same_variant"}
+        )
+    target_si, target_vi, target_style, target = _find_variant(proposal, target_id)
+    source_si, source_vi, source_style, source = _find_variant(proposal, source_id)
+
+    source_by_key = {field.field_key: field for field in source.fields}
+    conflicts = [
+        field.field_key
+        for field in target.fields
+        if field.field_key in source_by_key and source_by_key[field.field_key].value_json != field.value_json
+    ]
+    if conflicts:
+        raise _conflict(
+            "merge requires explicit resolution of conflicting field values",
+            reason="merge_field_conflict",
+            extra={"conflicts": conflicts},
+        )
+
+    merged_fields: list[ProposalField] = []
+    for field in target.fields:
+        source_field = source_by_key.get(field.field_key)
+        if source_field is not None:
+            merged_fields.append(
+                _copy_field(field, manually_edited=field.manually_edited or source_field.manually_edited)
+            )
+        else:
+            merged_fields.append(field)
+    target_keys = {field.field_key for field in target.fields}
+    merged_fields.extend(field for field in source.fields if field.field_key not in target_keys)
+
+    merged_variant = _copy_variant(
+        target,
+        fields=tuple(merged_fields),
+        hero_media_ids=_ordered_union(target.hero_media_ids, source.hero_media_ids),
+        detail_media_ids=_ordered_union(target.detail_media_ids, source.detail_media_ids),
+    )
+
+    styles = list(proposal.styles)
+    if source_si == target_si:
+        items = [variant for variant in styles[target_si].variants if variant.variant_id != source_id]
+        items = [
+            merged_variant if variant.variant_id == target_id else variant for variant in items
+        ]
+        styles[target_si] = _copy_style(styles[target_si], variants=tuple(items))
+    else:
+        styles[source_si] = _copy_style(
+            source_style,
+            variants=source_style.variants[:source_vi] + source_style.variants[source_vi + 1 :],
+        )
+        target_items = list(styles[target_si].variants)
+        target_items[target_vi] = merged_variant
+        styles[target_si] = _copy_style(styles[target_si], variants=tuple(target_items))
+    return _styles_with(session, tuple(styles), at=at)
+
+
+def _moved_media(value: object, bound_ids: tuple[str, ...], field: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise InvalidArgumentError(f"{field} must be a list of media ids", details={"field": field, "reason": "invalid_type"})
+    result: list[str] = []
+    for item in value:
+        media_id = _clean_id(item, "media_id")
+        if media_id not in bound_ids:
+            raise _not_found(
+                "media is not bound to this role of the source variant", reason="not_bound"
+            )
+        if media_id not in result:
+            result.append(media_id)
+    return tuple(result)
+
+
+def split_variant(
+    session: IntakeSession,
+    *,
+    variant_id: object,
+    new_variant_id: object,
+    new_review_name: object,
+    move_hero_media: object = (),
+    move_detail_media: object = (),
+    at: object = None,
+) -> IntakeSession:
+    """把 Variant 拆成两个：新 Variant 显式接收要移动的媒体。
+
+    不复制隐含事实：新 Variant 不继承字段 / color·size 候选 / AI 元数据，
+    只携带给定 ``new_review_name`` 与显式移动的媒体（给定顺序即新角色顺序，
+    跨角色重叠媒体允许复用）。要移动的媒体必须已绑定在源 Variant 的对应角色，
+    否则整体拒绝且无半状态；新 Variant 追加在源 Variant 之后。
+    """
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    source_id = _clean_id(variant_id, "variant_id")
+    new_id = _clean_id(new_variant_id, "new_variant_id")
+    if new_id == source_id:
+        raise _conflict("the new variant id must differ from the source", reason="duplicate_variant_id")
+    style_index, _, style, variant = _find_variant(proposal, source_id)
+
+    hero_moves = _moved_media(move_hero_media, variant.hero_media_ids, "move_hero_media")
+    detail_moves = _moved_media(move_detail_media, variant.detail_media_ids, "move_detail_media")
+    new_variant = DraftVariant(
+        variant_id=new_id,
+        review_name=new_review_name,
+        hero_media_ids=hero_moves,
+        detail_media_ids=detail_moves,
+    )
+    remaining_hero = tuple(media_id for media_id in variant.hero_media_ids if media_id not in hero_moves)
+    remaining_detail = tuple(media_id for media_id in variant.detail_media_ids if media_id not in detail_moves)
+    replaced_source = _copy_variant(
+        variant, hero_media_ids=remaining_hero, detail_media_ids=remaining_detail
+    )
+    items: list[DraftVariant] = []
+    appended_new = False
+    for item in style.variants:
+        if item.variant_id == source_id:
+            items.append(replaced_source)
+            items.append(new_variant)
+            appended_new = True
+        else:
+            items.append(item)
+    if not appended_new:  # pragma: no cover - _find_variant 已保证存在
+        raise _not_found("variant not found in proposal", reason="unknown_variant")
+    new_style = _copy_style(style, variants=tuple(items))
+    return _styles_with(session, _replace_item(proposal.styles, style_index, new_style), at=at)
+
+
+# ---------------------------------------------------------------------------
+# Product Type 切换 / 校验刷新
+# ---------------------------------------------------------------------------
+
+
+def switch_product_type(
+    session: IntakeSession,
+    *,
+    product_type_key: object,
+    adapter_version: object,
+    at: object = None,
+) -> IntakeSession:
+    """更换 Product Type（仅 REVIEW / NEEDS_REGENERATION）。
+
+    保留 name_es / product_key_candidate / 初始主图版本名 / Style·Variant 审核
+    名称与结构 / 媒体绑定 / unused / Proposal ai_run_id·generated_at；清除
+    Product / Style / Variant 的**类型字段**、Variant color·size 候选、旧校验
+    问题码（warnings / errors）；写入调用方显式给出的新 ``product_type_key`` /
+    ``adapter_version``，状态进入 NEEDS_REGENERATION（禁止 Apply；旧字段
+    绝不静默映射到新类型）。相同 (product_type_key, adapter_version) 视为
+    无意义切换并拒绝。
+    """
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    if product_type_key == proposal.product_type_key and adapter_version == proposal.adapter_version:
+        raise InvalidArgumentError(
+            "switching to the same product type is a no-op", details={"reason": "same_product_type"}
+        )
+    cleared_styles = tuple(
+        _copy_style(
+            style,
+            fields=(),
+            variants=tuple(
+                _copy_variant(variant, fields=(), color_candidates=(), size_candidates=())
+                for variant in style.variants
+            ),
+        )
+        for style in proposal.styles
+    )
+    cleared = _copy_proposal(
+        proposal,
+        product_type_key=product_type_key,
+        adapter_version=adapter_version,
+        product_fields=(),
+        styles=cleared_styles,
+        warnings=(),
+        errors=(),
+    )
+    return _rebuild(session, at=at, status=IntakeSessionStatus.NEEDS_REGENERATION, proposal=cleared)
+
+
+def refresh_validation(
+    session: IntakeSession,
+    *,
+    errors: object = (),
+    warnings: object = (),
+    at: object = None,
+) -> IntakeSession:
+    """用确定性校验器的输出刷新 Proposal 级问题码（warnings/errors 有序唯一）。"""
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    return _rebuild(session, at=at, proposal=_copy_proposal(proposal, errors=errors, warnings=warnings))
+
+
+# ---------------------------------------------------------------------------
+# Apply 生命周期
+# ---------------------------------------------------------------------------
+
+
+def begin_apply(session: IntakeSession, *, at: object = None) -> IntakeSession:
+    """受理一次 Apply：REVIEW（且 Proposal Error 为零）→ APPLYING。
+
+    NEEDS_REGENERATION / AI 运行中 / 终态一律拒绝；重复 begin 拒绝。同幂等
+    重放由编排层按 mutation journal + ``IntakeSessionRepository.get_by_mutation_id``
+    处理（§7），不在本层。
+    """
+    if session.status is not IntakeSessionStatus.REVIEW:
+        raise _invalid_state("apply requires a REVIEW session", reason="requires_review")
+    proposal = _proposal_of(session)
+    if proposal.errors:
+        raise _invalid_state("proposal has unresolved errors", reason="proposal_has_errors")
+    return _rebuild(session, at=at, status=IntakeSessionStatus.APPLYING)
+
+
+def mark_applied(
+    session: IntakeSession,
+    *,
+    product_key: object,
+    revision_id: object,
+    mutation_id: object,
+    at: object = None,
+) -> IntakeSession:
+    """Product Apply 成功后记录 APPLIED 终态（product_key / revision_id / mutation_id）。"""
+    if session.status is not IntakeSessionStatus.APPLYING:
+        raise _invalid_state("session must be APPLYING before recording apply results", reason="requires_applying")
+    return _rebuild(
+        session,
+        at=at,
+        status=IntakeSessionStatus.APPLIED,
+        product_key=product_key,
+        revision_id=revision_id,
+        mutation_id=mutation_id,
+    )
+
+
+def abandon_session(session: IntakeSession, *, at: object = None) -> IntakeSession:
+    """放弃 Session：DRAFT / REVIEW / NEEDS_REGENERATION → ABANDONED。
+
+    运行中（AI_RUNNING）须先取消；APPLYING / APPLIED / 已放弃不可再放弃。
+    """
+    _require_status(
+        session,
+        _ABANDONABLE_STATUSES,
+        message="only draft, review or needs_regeneration sessions can be abandoned",
+        reason="invalid_status",
+    )
+    return _rebuild(session, at=at, status=IntakeSessionStatus.ABANDONED)
+
+
+# ---------------------------------------------------------------------------
+# 结构诊断（只读，不写入持久化问题码）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class StructureIssue:
+    """一条确定性结构诊断：稳定 ``code`` + 可选归属 id（不携带用户内容）。"""
+
+    code: str
+    variant_id: str | None = None
+    style_id: str | None = None
+
+
+def diagnose_structure(proposal: ProposalDraft) -> tuple[StructureIssue, ...]:
+    """当前结构的确定性诊断（无需 Product Type Schema 即可判定）。
+
+    覆盖 §6 Apply 前置：每个活动 Variant 至少 1 张主图与 1 张详情图。返回顺序
+    确定（style → variant 顺序）；只读，不修改 Proposal。
+    """
+    issues: list[StructureIssue] = []
+    for style in proposal.styles:
+        for variant in style.variants:
+            if not variant.hero_media_ids:
+                issues.append(
+                    StructureIssue(code="variant_missing_hero_media", variant_id=variant.variant_id, style_id=style.style_id)
+                )
+            if not variant.detail_media_ids:
+                issues.append(
+                    StructureIssue(code="variant_missing_detail_media", variant_id=variant.variant_id, style_id=style.style_id)
+                )
+    return tuple(issues)
+
+
+__all__ = [
+    "create_intake_session",
+    "start_ai_run",
+    "finish_ai_run_success",
+    "finish_ai_run_failed",
+    "cancel_ai_run",
+    "switch_product_type",
+    "refresh_validation",
+    "edit_product_name",
+    "edit_product_key_candidate",
+    "edit_initial_hero_version_name",
+    "edit_field",
+    "create_style",
+    "rename_style",
+    "delete_style",
+    "create_variant",
+    "rename_variant",
+    "delete_variant",
+    "move_variant",
+    "merge_variants",
+    "split_variant",
+    "assign_media",
+    "unassign_media",
+    "reorder_media",
+    "reorder_unused_media",
+    "begin_apply",
+    "mark_applied",
+    "abandon_session",
+    "diagnose_structure",
+    "StructureIssue",
+]

@@ -1,0 +1,136 @@
+"""``commerce_ops.application.intake``：Intake Session / Proposal 纯 Application 层（S3-03A）。
+
+本包冻结 V2 S3-03 第一步（plans/2026-09-05-v2-s3-03-proposal-review-apply-contract.md）：
+
+- ``contracts``：IntakeSession / ProposalDraft / DraftStyle / DraftVariant /
+  ProposalField / 证据 / 受控值 等**不可变 DTO**（构造即 fail-closed）、固定枚举、
+  与 ``IntakeSessionRepository`` Protocol（仅冻结，S3-03B 实现）。
+- ``codec``：strict canonical JSON codec（拒绝未知字段 / 重复 key / binary
+  float / 非有限数 / 未知 enum / 非 canonical / 破坏不变量内容；失败无半状态）。
+- ``review``：审核编辑状态机 —— AI Run 生命周期（失败/取消保留旧稿、迟到结果
+  拒绝、成功整体替换）、Style / Variant / 媒体 / 字段编辑、显式合并拆分、
+  Product Type 切换（NEEDS_REGENERATION）、Apply 生命周期（begin_apply /
+  mark_applied / abandon）与结构诊断。
+
+本层只用 Python 标准库 + 已冻结 ``application.contracts``；**不依赖**
+infrastructure / product_ingest / web / worker / SQLite / 渠道 / AI 实现。
+公开符号在此显式导出；子模块细节不属公共面。
+"""
+
+from __future__ import annotations
+
+from commerce_ops.application.contracts.errors import (  # 共享稳定错误类（再导出）
+    ConflictError,
+    InvalidArgumentError,
+    InvalidStateError,
+    NotFoundError,
+)
+
+from . import codec, contracts, review
+from .codec import canonical_object_text, decode_session, encode_session
+from .contracts import (
+    Confidence,
+    ControlledValue,
+    DraftStyle,
+    DraftVariant,
+    DEFAULT_HERO_VERSION_NAME,
+    EvidenceItem,
+    FieldScope,
+    IntakeSession,
+    IntakeSessionRepository,
+    IntakeSessionStatus,
+    MediaRole,
+    ProposalDraft,
+    ProposalField,
+)
+from .review import (
+    StructureIssue,
+    abandon_session,
+    assign_media,
+    begin_apply,
+    cancel_ai_run,
+    create_intake_session,
+    create_style,
+    create_variant,
+    delete_style,
+    delete_variant,
+    diagnose_structure,
+    edit_field,
+    edit_initial_hero_version_name,
+    edit_product_key_candidate,
+    edit_product_name,
+    finish_ai_run_failed,
+    finish_ai_run_success,
+    mark_applied,
+    merge_variants,
+    move_variant,
+    refresh_validation,
+    rename_style,
+    rename_variant,
+    reorder_media,
+    reorder_unused_media,
+    split_variant,
+    start_ai_run,
+    switch_product_type,
+    unassign_media,
+)
+
+__all__ = [
+    # 子模块（完整公共面；符号仍须从顶层显式导入）
+    "contracts",
+    "codec",
+    "review",
+    # enums / DTO / Repository Port
+    "IntakeSessionStatus",
+    "Confidence",
+    "MediaRole",
+    "FieldScope",
+    "EvidenceItem",
+    "ControlledValue",
+    "ProposalField",
+    "DraftVariant",
+    "DraftStyle",
+    "ProposalDraft",
+    "IntakeSession",
+    "IntakeSessionRepository",
+    "DEFAULT_HERO_VERSION_NAME",
+    # codec
+    "encode_session",
+    "decode_session",
+    "canonical_object_text",
+    # review 状态机
+    "create_intake_session",
+    "start_ai_run",
+    "finish_ai_run_success",
+    "finish_ai_run_failed",
+    "cancel_ai_run",
+    "switch_product_type",
+    "refresh_validation",
+    "edit_product_name",
+    "edit_product_key_candidate",
+    "edit_initial_hero_version_name",
+    "edit_field",
+    "create_style",
+    "rename_style",
+    "delete_style",
+    "create_variant",
+    "rename_variant",
+    "delete_variant",
+    "move_variant",
+    "merge_variants",
+    "split_variant",
+    "assign_media",
+    "unassign_media",
+    "reorder_media",
+    "reorder_unused_media",
+    "begin_apply",
+    "mark_applied",
+    "abandon_session",
+    "diagnose_structure",
+    "StructureIssue",
+    # 共享错误类（稳定；与 application.contracts.errors 同一对象）
+    "InvalidArgumentError",
+    "InvalidStateError",
+    "NotFoundError",
+    "ConflictError",
+]
