@@ -1,0 +1,44 @@
+{
+  "task_id": "2026-09-05-v2-s3-03c2-hero-intent-identity",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-05-v2-s3-03c2-hero-intent-identity",
+  "objective": "收紧 S3-03C 初始主图 intent：增加显式稳定 hero_version_id 与 product_key，自包含首次 Apply 所需正式身份，并在纯编译阶段执行 V2 主图版本名称规则；保持与 Stage 4 可扩展且不提前实现生命周期持久化。",
+  "mode": "implementation",
+  "thinking_level": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/intake/compile.py",
+    "commerce-ops/src/commerce_ops/application/intake/__init__.py",
+    "commerce-ops/tests/test_intake_compile.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "**/workspace",
+    "**/secrets",
+    "**/.env",
+    "product-core",
+    "product-ingest",
+    "commerce-ops/src/commerce_ops/application/intake/contracts.py",
+    "commerce-ops/src/commerce_ops/application/intake/codec.py",
+    "commerce-ops/src/commerce_ops/application/intake/review.py",
+    "commerce-ops/src/commerce_ops/application/product",
+    "commerce-ops/src/commerce_ops/infrastructure",
+    "commerce-ops/src/commerce_ops/web",
+    "commerce-ops/src/commerce_ops/worker",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "plans",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_intake_compile.py commerce-ops/tests/test_intake_contracts.py commerce-ops/tests/test_intake_codec.py commerce-ops/tests/test_intake_review.py commerce-ops/tests/test_product_apply_contracts.py commerce-ops/tests/test_product_core_revision_adapter.py",
+    "uv run --project commerce-ops python -m compileall -q commerce-ops/src/commerce_ops/application/intake",
+    "git diff --check",
+    "git status --short"
+  ],
+  "acceptance_criteria": [
+    "IntakeIdentityPlan 必须显式携带 hero_version_id；非空稳定 token 校验失败时不编译，不由 AI、时钟或编译器生成正式 ID。",
+    "InitialHeroVersionIntent 自包含 hero_version_id、product_key、version_name 与有序全量活动 Variant hero bindings；PreparedIntakeApply 交叉校验 intent 的 hero/product 身份与 ProductApplyRequest 完全一致。",
+    "version_name 长度 1-60，禁止任意 Unicode 空白，只允许 Unicode 字母、数字、连字符与下划线；中文和西班牙语重音字母正例通过，空格、全角空格、Tab、换行、标点和超长负例稳定拒绝且不回显名称。",
+    "保持编译纯只读、确定性、零 IO/SQLite/网络/环境/时钟/随机；不实现 DRAFT/READY/ARCHIVED 状态机、Repository 或 Stage 4 API。",
+    "原 S3-03C 与相关 Intake/Product Apply/Revision 测试全部通过；没有读取或修改正式 state、secrets、媒体和禁止路径。"
+  ]
+}

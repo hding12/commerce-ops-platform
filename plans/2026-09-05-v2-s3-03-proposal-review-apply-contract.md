@@ -135,8 +135,12 @@ S3-03C 只做纯确定性编译，输出 `PreparedIntakeApply`，不得自行写
   Registry/allocator 确定性追加序号，不由 AI 决定。
 - 使用 `source_revision_id` 做乐观并发；新商品必须为 `None`。若 key 已有正式 Revision
   或 source 不匹配，必须在任何持久化前拒绝。
-- 所有正式 ID、revision ID、mutation ID 和 SKU basis 均由注入的确定性 Port/调用方
-  提供或生成；测试使用固定值，不依赖随机时间。
+- 所有正式 ID、revision ID、mutation ID、`hero_version_id` 和 SKU basis 均由注入的
+  确定性 Port/调用方提供或生成；测试使用固定值，不依赖随机时间。初始主图 intent
+  必须自包含 `hero_version_id`、`product_key`、版本名与全量活动 Variant 绑定，不能在
+  提交阶段临时发明正式身份。
+- 初始主图版本名称在 Apply 前执行 V2 统一规则：长度 1–60，不允许任何 Unicode
+  空白，只允许中文/西班牙语等 Unicode 字母、数字、`-`、`_`；失败不得进入 pending。
 - Product snapshot 使用 product-core canonical JSON；其中 Variant 有序详情图和媒体
   manifest 继续完全遵循既有 product-core codec。初始主图版本不得塞入该严格 manifest，
   而以独立不可变 intent 表达版本名及每个活动 Variant 恰好一张主图的内容寻址绑定。
@@ -155,7 +159,8 @@ S3-03D 的组合服务顺序固定：
 3. 将 Session 以 compare-and-swap 标记 `APPLYING`。
 4. 复用既有 `ProductApplyExecutor` 流程，并以最小 intake 扩展把初始主图 intent 纳入
    pending/finalize；全局写锁、维护只读门禁、Revision、Files、SKU、Audit 与重放语义
-   不得另写第二套。
+   不得另写第二套。finalize/recovery 以请求 `ExecutionContext.actor` 和执行器同一显式
+   时钟生成创建者/创建时间，并把初始版本提交为 `READY`。
 5. Product Apply 成功后原子记录 `APPLIED` 终态；相同 mutation/idempotency 重放不得
    重复 Product、Revision 或 SKU。
 6. 只有正式 Revision 与媒体 manifest 已 durable 且 Session 已记录 APPLIED 后，才对
