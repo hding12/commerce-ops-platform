@@ -800,14 +800,15 @@ def test_compile_dependency_exception_content_never_echoed() -> None:
 
 
 def test_compile_resolver_raising_core_not_registered_mapped() -> None:
-    """product-core InvalidArgumentError（not_registered）→ 稳定 product-type 错误。"""
+    """product-core InvalidArgumentError → 稳定 product-type 错误；动态内容不回显。"""
     from core.v2.errors import InvalidArgumentError as CoreInvalidArgumentError
+
+    marker = "SENSITIVE-REASON-77"
 
     class CoreRaisingResolver:
         def require(self, product_type_key, adapter_version):
             raise CoreInvalidArgumentError(
-                "product type version is not registered", field="",
-                details={"reason": "not_registered"})
+                marker, field="", details={"reason": marker})
 
     request = compile_request()
     with pytest.raises(InvalidArgumentError) as exc:
@@ -816,6 +817,9 @@ def test_compile_resolver_raising_core_not_registered_mapped() -> None:
                              product_keys=KeyAllocator(),
                              snapshot_factory=adapter_snapshot_factory())
     assert exc.value.details["reason"] == _REASON_PRODUCT_TYPE_NOT_REGISTERED
+    # 注入方伪造的敏感 reason/message 不得进入公开输出。
+    assert marker not in json.dumps(exc.value.to_public())
+    assert "detail_reason" not in exc.value.details
 
 
 # ---------------------------------------------------------------------------

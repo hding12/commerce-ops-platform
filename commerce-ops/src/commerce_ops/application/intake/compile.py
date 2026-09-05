@@ -907,12 +907,12 @@ def _resolve_definition(
     """
     try:
         resolved = product_types.require(product_type_key, adapter_version)  # type: ignore[attr-defined]
-    except CoreInvalidArgumentError as exc:
+    except CoreInvalidArgumentError:
+        # 只暴露静态 reason；不把注入方 details.reason / message 动态回显。
         raise InvalidArgumentError(
             "product type version is not registered",
             details={"field": "product_type_key",
-                     "reason": _REASON_PRODUCT_TYPE_NOT_REGISTERED,
-                     "detail_reason": exc.details.get("reason", "not_registered")},
+                     "reason": _REASON_PRODUCT_TYPE_NOT_REGISTERED},
         ) from None
     except Exception:
         raise _invalid("product_types", _REASON_DEPENDENCY_INVALID,
