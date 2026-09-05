@@ -449,45 +449,120 @@ class TestBlocked:
         assert "unsafe_legacy_key" in codes and "product_key_mismatch" in codes
 
 
-# ── 盘点后改写源文件（进程内、确定性） ────────────────────────────────
+# ── 盘点后源变化（进程内、确定性）→ fail-closed 源漂移拒绝 ──────────
 
 
 class TestSourceChangeDuringRun:
-    def test_after_inventory_source_mutation_is_ignored(
+    def _run_after_inventory_mutation(
+            self, cli_module: Any, mutate_after_inventory: Any, *, src: Path,
+            tgt: Path, mapping: Path, monkeypatch: pytest.MonkeyPatch,
+            capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
+        real = cli_module.run_inventory
+
+        def patched(request: object) -> object:
+            report = real(request)
+            mutate_after_inventory()  # 盘点快照已入内存后改写/增删源条目
+            return report
+
+        monkeypatch.setattr(cli_module, "run_inventory", patched)
+        argv = ["dry-run", "--source-products-root", os.fspath(src),
+                "--target-data-root", os.fspath(tgt),
+                "--mapping-file", os.fspath(mapping)]
+        code = int(cli_module.main(argv))
+        out = capsys.readouterr().out
+        assert out.count("\n") == 1 and out.endswith("\n")
+        return code, out
+
+    @staticmethod
+    def _assert_drift(code: int, out: str, *, tgt: Path) -> None:
+        assert code == _EXIT_USAGE
+        err = json.loads(out)
+        assert set(err.keys()) == {"code", "message", "reason"}
+        assert err["code"] == "invalid_argument"
+        assert err["reason"] == "source_tree_drift"
+        # 漂移错误绝不回显源/目标/映射路径或正文/异常 repr
+        assert "on_hold" not in out and str(tgt) not in out
+        assert not tgt.exists()  # 目标根绝不被创建（零写）
+
+    def test_product_json_change_after_inventory_is_rejected(
             self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             capsys: pytest.CaptureFixture[str]) -> None:
         import commerce_ops.cli.product_v1_migration as cli_module
         src = tmp_path / "products"
         _write_product(src, "chal-azul-001", _plain_doc("chal-azul-001"))
+        tgt = tmp_path / "t"
         mapping = tmp_path / "mapping.json"
         _write_mapping(mapping, {"chal-azul-001": _plain_config("archived")})
         pj = src / "chal-azul-001" / "product.json"
         original = pj.read_bytes()
 
-        real = cli_module.run_inventory
-
-        def patched(request: object) -> object:
-            report = real(request)
-            # 盘点（快照已入内存）后改写磁盘为会 blocked 的值
+        def mutate() -> None:
             pj.write_text(json.dumps({
                 "product_key": "chal-azul-001", "version": 1,
                 "status": "on_hold", "product_type": "chal",
                 "localized_texts": {"title": {"es-CL": "x"}},
                 "attributes": {}, "variants": [], "media_assets": [],
             }))
-            return report
 
-        monkeypatch.setattr(cli_module, "run_inventory", patched)
-        argv = ["dry-run", "--source-products-root", os.fspath(src),
-                "--target-data-root", os.fspath(tmp_path / "t"),
-                "--mapping-file", os.fspath(mapping)]
-        code = cli_module.main(argv)
-        out = capsys.readouterr().out
-        assert code == _EXIT_READY
-        report = json.loads(out)
-        assert report["status"] == "ready"
-        assert report["products"][0]["status"] == "ready"  # 用盘点快照，未重读磁盘
-        assert pj.read_bytes() != original  # 磁盘确实被改写
+        code, out = self._run_after_inventory_mutation(
+            cli_module, mutate, src=src, tgt=tgt, mapping=mapping,
+            monkeypatch=monkeypatch, capsys=capsys)
+        self._assert_drift(code, out, tgt=tgt)
+        assert pj.read_bytes() != original  # 磁盘确实被改写 → 复核失败
+
+    def test_media_file_removal_after_inventory_is_rejected(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+            capsys: pytest.CaptureFixture[str]) -> None:
+        # 证明漂移检测不只检查 product.json 单点：删除一个媒体文件同样拒绝。
+        import commerce_ops.cli.product_v1_migration as cli_module
+        src = tmp_path / "products"
+        _write_product(src, "chal-azul-001", _full_doc(), media=_full_media())
+        tgt = tmp_path / "t"
+        mapping = tmp_path / "mapping.json"
+        _write_mapping(mapping, {"chal-azul-001": _full_config()})
+        media_path = src / "chal-azul-001" / "media" / "raw" / "a3.png"
+        assert media_path.exists()
+
+        def mutate() -> None:
+            media_path.unlink()
+
+        code, out = self._run_after_inventory_mutation(
+            cli_module, mutate, src=src, tgt=tgt, mapping=mapping,
+            monkeypatch=monkeypatch, capsys=capsys)
+        self._assert_drift(code, out, tgt=tgt)
+        assert not media_path.exists()  # 源确实变化 → 复核失败
+
+    def test_product_entry_added_after_inventory_is_rejected(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+            capsys: pytest.CaptureFixture[str]) -> None:
+        # 源条目新增同样漂移（不是单点 product.json 复核）。
+        import commerce_ops.cli.product_v1_migration as cli_module
+        src = tmp_path / "products"
+        _write_product(src, "chal-azul-001", _plain_doc("chal-azul-001"))
+        tgt = tmp_path / "t"
+        mapping = tmp_path / "mapping.json"
+        _write_mapping(mapping, {"chal-azul-001": _plain_config("archived")})
+
+        def mutate() -> None:
+            _write_product(src, "chal-nuevo-999", _plain_doc("chal-nuevo-999"))
+
+        code, out = self._run_after_inventory_mutation(
+            cli_module, mutate, src=src, tgt=tgt, mapping=mapping,
+            monkeypatch=monkeypatch, capsys=capsys)
+        self._assert_drift(code, out, tgt=tgt)
+        assert (src / "chal-nuevo-999" / "product.json").exists()
+
+    def test_stable_source_returns_ready_with_rescan(self, tmp_path: Path) -> None:
+        # 正常（源稳定）时新加的重扫复核不改变 ready 结果，也不创建目标。
+        src = tmp_path / "products"
+        _write_product(src, "chal-azul-001", _plain_doc("chal-azul-001"))
+        tgt = tmp_path / "t"
+        mapping = tmp_path / "mapping.json"
+        _write_mapping(mapping, {"chal-azul-001": _plain_config("archived")})
+        proc = _run_cli(src=src, tgt=tgt, mapping=mapping)
+        assert proc.returncode == _EXIT_READY, proc.stderr.decode()
+        assert _out_json(proc.stdout)["status"] == "ready"
+        assert not tgt.exists()
 
 
 class TestInternalErrorBoundary:

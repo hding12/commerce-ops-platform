@@ -26,8 +26,12 @@
   JSON key、NaN/Infinity/-Infinity、尾随内容与错误 schema；公开错误绝不回显映射
   路径、文件正文、异常 repr 或秘密样式字段。
 - 执行顺序固定：``run_inventory(DRY_RUN)`` →（校验映射 key 集合 == READY 集合）→
-  按 product_key 升序把 READY 快照喂给 ``convert_product``。库存即有 blocked/root
-  issue 时仍输出稳定报告、绝不伪造 READY。
+  按 product_key 升序把 READY 快照喂给 ``convert_product``；全部转换完成后、生成
+  报告前，用 ``source_inventory.rescan_source_tree`` 对源根做一次只读复核，并经
+  ``source_facts_match`` 与初始盘点精确比较。任何受控重扫错误或事实漂移
+  fail-closed（exit 64、reason=``source_tree_drift``），绝不把 stale snapshot
+  误报为可迁移、也绝不返回 ready。库存即有 blocked/root issue 时仍输出稳定报告、
+  绝不伪造 READY。
 - stdout 对成功、blocked 与受控输入错误都只输出**一行** UTF-8 canonical JSON
   （紧凑、键排序、ASCII 转义、尾随换行）。成功/blocked 报告只含 schema_version /
   mode / status / product_count / ready_count / blocked_count / root_issues / 按
@@ -80,6 +84,10 @@ from commerce_ops.application.migration.product_v1 import (
     run_inventory,
 )
 from commerce_ops.application.migration.product_v1.contracts import SCHEMA_VERSION
+from commerce_ops.application.migration.product_v1.source_inventory import (
+    rescan_source_tree,
+    source_facts_match,
+)
 from core.product_types import ProductTypeDefinition, definition_from_dict
 from core.v2 import DimensionKey, FieldScope, ProductStatus
 from core.v2.errors import DomainError
@@ -569,6 +577,17 @@ def _run_dry_run(source_products_root: str, target_data_root: str,
     converted: dict[str, ProductConversionReport] = {}
     for key in sorted(ready_keys):
         converted[key] = convert_product(configs[key])
+
+    # 源复核（S2-04C fail-closed）：全部转换完成后、出报告前，对源根做一次
+    # target-independent 只读重扫，并与初始盘点的事实精确比较；任何受控
+    # CommerceOpsError 或事实不一致都视为源漂移 → 稳定受控错误，绝不把 stale
+    # snapshot 误报为可迁移，也不返回 ready。
+    try:
+        current_facts = rescan_source_tree(source_products_root)
+    except CommerceInvalidArgumentError:
+        raise _DryRunError("source_tree_drift") from None
+    if not source_facts_match(current_facts, migration_report):
+        raise _DryRunError("source_tree_drift")
 
     payload, overall_blocked = _assemble_report(migration_report, converted)
     return payload, overall_blocked
