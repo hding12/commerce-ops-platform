@@ -1,4 +1,4 @@
-"""SQLite Mutation Unit-of-Work 实现（S1-04C2C + S1-04D0B）。
+"""SQLite Mutation Unit-of-Work 实现（S1-04C2C + S1-04D0B + S2-04C2 + S3-03D1B2）。
 
 单一 SQLite 类 ``SQLiteMutationUnitOfWork`` 同时满足 S1-04C2A 冻结的两个
 runtime_checkable Port，并新增 S1-04D0A 冻结的启动恢复专用 Port：
@@ -42,6 +42,25 @@ reason ``corrupt_stored_record`` / ``missing_intent``），公开错误不泄漏
   最后原子 pending→completed；metadata/audit 任一 INSERT 或 journal UPDATE 注入
   失败整体回滚；audit 已存在而 metadata 缺失属非法证据顺序，拒绝且不补写。
 
+S2-04C2（migration 5 ``product_apply_intents``）Product Apply 扩展与 S3-03D1B2
+（migration 8 三张初始 Hero 表）初始 Hero intent 扩展：
+
+- ``create_product_pending(intent, journal, artifact, sku_request,
+  hero_intent=None)``：Mutation intent + pending journal + SKU intent +
+  （可选）初始 Hero intent 在**同一事务**内原子持久化（None 保持既有普通
+  Product Apply / V1 离线迁移行为——不写任何 Hero 行）。
+- ``finalize_product_success``：同一事务内读持久 SKU/Hero intent，核对 metadata /
+  audit 与确定性预期逐字段一致后，分配 product_number + 全量 SKU + Revision
+  metadata + 完成 Audit + journal completed；带 Hero intent 时在**同一事务**内从
+  持久 ``MutationIntent.actor`` 与显式 ``completed_at`` 构造 DRAFT Hero Version、
+  写入每个活动 Variant 恰好一条 ``sort_order=0`` 的绑定并提交为 READY（Hero 绑定
+  必须与持久 SKU request 的完整 Variant 集合一致，配对漂移 fail-closed）。
+- ``resume_success`` Product Apply 分支：同一恢复事务创建或**严格核对** READY
+  Hero Version——既有 Hero 行只允许与确定性预期逐字段完全一致（缺失、多余、
+  损坏或任何漂移 fail-closed，不覆盖、不猜测、不重复创建）。
+- 普通无 Hero Product Apply 不新增三张 Hero 表的业务行；普通 ``finalize_success``
+  不得完成带 SKU/Hero intent 的记录（fail-closed）。
+
 确定性 capabilities 编码：按 ``capability.value`` 升序、无多余空白的 JSON array
 （``json.dumps(..., separators=(",", ":"))``）；``get`` 对存储文本做严格解码 ——
 非 JSON array、非字符串元素、未知能力、重复项、乱序、任何非规范空白/转义形态、
@@ -84,9 +103,13 @@ from commerce_ops.application.contracts.capabilities import parse_capabilities
 from commerce_ops.application.mutation.audit import build_completion_audit_event
 from commerce_ops.application.mutation.contracts import MutationIntent
 from commerce_ops.application.product import (
+    InitialHeroVersionIntent,
     SkuAllocationRequest,
     SkuAllocationResult,
+    decode_initial_hero_version_intent,
     decode_sku_allocation_request,
+    derive_hero_version_name_key,
+    encode_initial_hero_version_intent,
     encode_sku_allocation_request,
 )
 
@@ -205,6 +228,49 @@ def _product_already_allocated() -> ConflictError:
     )
 
 
+def _hero_intent_present() -> ConflictError:
+    return ConflictError(
+        "this mutation carries a persisted initial hero intent without a complete"
+        " product apply",
+        details={"reason": "hero_intent_present"},
+    )
+
+
+def _hero_version_already_exists() -> ConflictError:
+    return ConflictError(
+        "a ready hero version already exists for this product apply mutation",
+        details={"reason": "hero_version_already_exists"},
+    )
+
+
+def _hero_version_without_intent() -> ConflictError:
+    return ConflictError(
+        "a hero version exists without its persisted initial hero intent",
+        details={"reason": "hero_version_without_intent"},
+    )
+
+
+def _duplicate_hero_version_id() -> ConflictError:
+    return ConflictError(
+        "a hero version with this id already exists",
+        details={"reason": "duplicate_hero_version_id"},
+    )
+
+
+def _duplicate_hero_version_name() -> ConflictError:
+    return ConflictError(
+        "a hero version with this name already exists for the product",
+        details={"reason": "duplicate_hero_version_name"},
+    )
+
+
+def _hero_version_conflict() -> ConflictError:
+    return ConflictError(
+        "existing hero version conflicts with the deterministic expectation",
+        details={"reason": "hero_version_conflict"},
+    )
+
+
 def _require_schema(conn: sqlite3.Connection, tables: tuple[str, ...]) -> None:
     """写/读前确认数据库已完成迁移（避免向未迁移库泄漏 'no such table' 细节）。"""
     placeholders = ", ".join("?" for _ in (*tables, "schema_migrations"))
@@ -237,7 +303,8 @@ def _require_token(value: object, *, field: str) -> str:
     return stripped
 
 
-# 完整 Product Apply 原子 finalize / resume 需要的表集（含 v4 SKU 表与 v5 SKU intent 表）。
+# 完整 Product Apply 原子 finalize / resume 需要的表集（含 v4 SKU 表、v5 SKU
+# intent 表与 v8 三张初始 Hero 表）。
 _ALL_FINALIZE_TABLES = (
     "mutation_journal",
     "mutation_intents",
@@ -247,9 +314,31 @@ _ALL_FINALIZE_TABLES = (
     "sku_counters",
     "sku_product_allocations",
     "sku_assignments",
+    "product_initial_hero_intents",
+    "hero_versions",
+    "hero_version_bindings",
 )
 
-_PENDING_TABLES = ("mutation_journal", "mutation_intents", "product_apply_intents")
+# pending 持久化 / 只读 intent 读取需要的表集（v3 intents + v5 SKU intent +
+# v8 初始 Hero intent）。
+_PENDING_TABLES = (
+    "mutation_journal",
+    "mutation_intents",
+    "product_apply_intents",
+    "product_initial_hero_intents",
+)
+
+# 普通 finalize（无 SKU/Hero 语义）仍要求识别 v5 SKU intent 表与 v8 Hero intent
+# 表：普通 finalize 不得把带 SKU/Hero intent 的 pending 完成成无 SKU/Hero 语义的
+# completed 状态。
+_ORDINARY_FINALIZE_TABLES = (
+    "mutation_journal",
+    "mutation_intents",
+    "product_revisions",
+    "audit_events",
+    "product_apply_intents",
+    "product_initial_hero_intents",
+)
 
 
 # ------------------------------------------------------------ capabilities JSON
@@ -455,12 +544,14 @@ def _parse_audit_row(row: sqlite3.Row) -> AuditEvent:
 
 class SQLiteMutationUnitOfWork:
     """``MutationIntentRepository`` + ``MutationUnitOfWork`` + ``MutationRecoveryUnitOfWork``
-    的单一 SQLite 实现。
+    的单一 SQLite 实现（另满足 ``ProductApplyUnitOfWork``，S2-04C2 + S3-03D1B2）。
 
     前置条件：数据库已通过 ``SQLiteDatabase.migrate()`` 初始化到版本 3（未迁移时
     所有公开方法 fail-closed 抛 configuration 错误，不泄漏底层 'no such table'
-    细节）。每个公开方法独占一个新连接，写操作经 ``SQLiteDatabase.transaction``；
-    ``resume_success`` 只供启动恢复服务在确定性决策后调用，正常提交路径不得使用。
+    细节）；带初始 Hero intent 的 Product Apply 写边界额外要求 migration 8 的
+    三张初始 Hero 表存在。每个公开方法独占一个新连接，写操作经
+    ``SQLiteDatabase.transaction``；``resume_success`` 只供启动恢复服务在确定性
+    决策后调用，正常提交路径不得使用。
     """
 
     def __init__(self, database: SQLiteDatabase) -> None:
@@ -491,6 +582,7 @@ class SQLiteMutationUnitOfWork:
         journal: MutationJournalRecord,
         artifact: StagedRevisionArtifact,
         sku_request: SkuAllocationRequest,
+        hero_intent: InitialHeroVersionIntent | None = None,
     ) -> MutationJournalRecord:
         """原子持久化 intent + pending journal + Product Apply SKU intent（同一事务）。
 
@@ -500,8 +592,16 @@ class SQLiteMutationUnitOfWork:
         单侧记录（恢复不变量：intent + pending journal + SKU intent 完整成对）。
         ``sku_request`` 的 canonical 文本（``encode_sku_allocation_request``）原样持久
         化，读取侧严格解码 roundtrip（供崩溃恢复确定性重建 SKU 分配）。
+
+        S3-03D1B2：``hero_intent`` 为**可选**初始 Hero intent（``None`` = 普通/
+        迁移 Product Apply 无初始主图版本）；非 None 时在同一事务内把 canonical Hero
+        intent（``encode_initial_hero_version_intent``）写入 immutable
+        ``product_initial_hero_intents`` 行——Hero intent / SKU intent / Mutation
+        intent / pending journal 四者同事务，任一步失败整体回滚。
         """
-        return self._persist_pending(intent, journal, artifact, sku_request=sku_request)
+        return self._persist_pending(
+            intent, journal, artifact, sku_request=sku_request, hero_intent=hero_intent
+        )
 
     def _persist_pending(
         self,
@@ -510,11 +610,14 @@ class SQLiteMutationUnitOfWork:
         artifact: StagedRevisionArtifact,
         *,
         sku_request: SkuAllocationRequest | None,
+        hero_intent: InitialHeroVersionIntent | None = None,
     ) -> MutationJournalRecord:
         """create_pending / create_product_pending 共享的原子持久化核心。
 
         ``sku_request`` 为 None 时等价普通 create_pending（不写 SKU intent 行）；
         非 None 时额外在**同一事务**内写入 product_apply_intents 行。
+        ``hero_intent`` 非 None 时在**同一事务**内额外写入
+        product_initial_hero_intents 行（只有 Product Apply 可携带 Hero intent）。
         """
         if not isinstance(intent, MutationIntent):
             raise InvalidArgumentError(
@@ -535,6 +638,11 @@ class SQLiteMutationUnitOfWork:
             raise InvalidArgumentError(
                 "sku_request must be a validated SkuAllocationRequest",
                 details={"field": "sku_request", "reason": "invalid_type"},
+            )
+        if hero_intent is not None and not isinstance(hero_intent, InitialHeroVersionIntent):
+            raise InvalidArgumentError(
+                "hero_intent must be a validated InitialHeroVersionIntent or None",
+                details={"field": "hero_intent", "reason": "invalid_type"},
             )
         if journal.status is not MutationStatus.PENDING:
             raise InvalidStateError(
@@ -562,6 +670,8 @@ class SQLiteMutationUnitOfWork:
                 self._insert_intent(conn, intent)
                 if sku_request is not None:
                     self._insert_product_apply_intent(conn, journal.mutation_id, sku_request)
+                if hero_intent is not None:
+                    self._insert_hero_intent(conn, journal.mutation_id, hero_intent)
             return self._read_journal(conn, journal.mutation_id)
         except sqlite3.IntegrityError as exc:
             raise self._classify_create_conflict(conn, journal) from exc
@@ -579,6 +689,17 @@ class SQLiteMutationUnitOfWork:
             "INSERT INTO product_apply_intents (mutation_id, sku_request_json)"
             " VALUES (?, ?)",
             (mutation_id, encode_sku_allocation_request(sku_request)),
+        )
+
+    @staticmethod
+    def _insert_hero_intent(
+        conn: sqlite3.Connection, mutation_id: str, hero_intent: InitialHeroVersionIntent
+    ) -> None:
+        """在同一事务内写入 immutable product_initial_hero_intents 行（canonical JSON）。"""
+        conn.execute(
+            "INSERT INTO product_initial_hero_intents (mutation_id, hero_intent_json)"
+            " VALUES (?, ?)",
+            (mutation_id, encode_initial_hero_version_intent(hero_intent)),
         )
 
     @staticmethod
@@ -728,16 +849,7 @@ class SQLiteMutationUnitOfWork:
 
         conn = self._database.connect()
         try:
-            _require_schema(
-                conn,
-                (
-                    "mutation_journal",
-                    "mutation_intents",
-                    "product_revisions",
-                    "audit_events",
-                    "product_apply_intents",
-                ),
-            )
+            _require_schema(conn, _ORDINARY_FINALIZE_TABLES)
             with self._database.transaction(conn):
                 journal_row = conn.execute(
                     "SELECT * FROM mutation_journal WHERE mutation_id = ?",
@@ -760,6 +872,11 @@ class SQLiteMutationUnitOfWork:
                     # finalize_product_success 完成：普通 finalize 不得产生无 SKU 的
                     # completed Product（fail-closed）。
                     raise _sku_intent_present()
+                if _hero_intent_row_exists(conn, pending.mutation_id):
+                    # 带持久初始 Hero intent 的 pending（含 SKU intent 行被外部移除的
+                    # 漂移态）同样只能经 Product Apply 专用 finalize/recovery 完成：
+                    # 普通 finalize 不得绕过带 Hero/SKU intent 的记录（fail-closed）。
+                    raise _hero_intent_present()
                 self._require_metadata_matches_pending(metadata, intent, pending)
                 self._require_completion_audit(audit_event, intent, pending)
                 completed = pending.mark_completed(completed_at=completed_at)
@@ -801,7 +918,8 @@ class SQLiteMutationUnitOfWork:
 
         S2-04C2 ``ProductApplyUnitOfWork.finalize_product_success`` 的 SQLite 落地：
         在**同一事务**内读 pending journal + immutable intent + immutable
-        ``product_apply_intents`` 行（canonical 解码回 ``SkuAllocationRequest``），
+        ``product_apply_intents`` 行（canonical 解码回 ``SkuAllocationRequest``）
+        与（可选）immutable ``product_initial_hero_intents`` 行，
         核对 metadata / audit 与 intent+journal 派生的确定性预期逐字段一致，随后：
         分配一个 ``product_number`` 并写入**全量 SKU**（复用
         ``sku_repository.allocate_batch_in_transaction``，``assigned_at`` 固定等于
@@ -809,10 +927,19 @@ class SQLiteMutationUnitOfWork:
         journal pending→completed。任一步失败（含 SKU 计数器/分配、metadata、
         audit、journal 更新）**整体回滚**，不留下任何半完成状态。
 
+        S3-03D1B2：带初始 Hero intent 时，在**同一事务**内从持久
+        ``MutationIntent.actor`` 与同一个显式 ``completed_at`` 构造 DRAFT Hero
+        Version、写入每个活动 Variant 恰好一条 ``sort_order=0`` 的绑定并提交为
+        READY（先建 DRAFT+绑定再转 READY 满足 migration 8 trigger 顺序）；Hero
+        绑定必须与持久 SKU request 的完整 Variant 集合完全一致（UoW 双重校验，
+        配对漂移 fail-closed ``corrupt_stored_record``）。目标 mutation 已存在 Hero
+        Version（``hero_version_already_exists``）或 Hero 行缺失 intent 配对
+        （``hero_version_without_intent``）一律拒绝，不覆盖、不重复创建。
+
         fail-closed：目标 mutation 无 product_apply_intent 行（普通 mutation）抛
         ``ConflictError``（reason ``sku_intent_missing``）——Product Apply 专用
         finalize 不得把普通 mutation 当作 Product Apply 完成；普通
-        ``finalize_success`` 亦不得完成带 SKU intent 的记录（见上）。
+        ``finalize_success`` 亦不得完成带 SKU/Hero intent 的记录（见上）。
 
         本方法**不自行决定授权或运行模式**：SKU 写入不携带任何维护门禁判定，授权与
         新空目标约束由调用方（executor 的 Capability/门禁或 C3 离线迁移编排）负责。
@@ -863,6 +990,17 @@ class SQLiteMutationUnitOfWork:
                 if sku_request is None:
                     # 普通 mutation 没有 SKU intent：专用 finalize 拒绝完成它。
                     raise _sku_intent_missing()
+                # 初始 Hero intent 状态读取与配对/漂移核对（fail-closed，任一失败整体
+                # 回滚）。正常 finalize 是 INSERT-only：目标 mutation 已存在 Hero
+                # Version 或 Hero 行与 intent 行不成对，一律拒绝，不覆盖、不重复创建。
+                hero_intent = _read_hero_intent_locked(conn, pending.mutation_id)
+                hero_row = _read_hero_version_row_locked(conn, pending.mutation_id)
+                if hero_row is not None:
+                    if hero_intent is None:
+                        raise _hero_version_without_intent()
+                    raise _hero_version_already_exists()
+                if hero_intent is not None:
+                    _require_hero_intent_matches_sku_request(hero_intent, sku_request)
                 self._require_metadata_matches_pending(metadata, intent, pending)
                 self._require_completion_audit(audit_event, intent, pending)
                 completed = pending.mark_completed(completed_at=completed_at)
@@ -872,6 +1010,14 @@ class SQLiteMutationUnitOfWork:
                 )
                 self._insert_metadata(conn, metadata)
                 self._insert_audit(conn, audit_event)
+                if hero_intent is not None:
+                    # 同一事务内构造 DRAFT Hero Version + 全量绑定后提交为 READY
+                    # （created_by == 持久 MutationIntent.actor；created_at ==
+                    # 显式 completed_at；不另读时钟）。
+                    self._insert_ready_hero_version(
+                        conn, hero_intent, pending.mutation_id,
+                        intent.context.actor, completed_at,
+                    )
                 cursor = conn.execute(
                     "UPDATE mutation_journal SET status = 'completed', updated_at = ?, "
                     "completed_at = ? WHERE mutation_id = ? AND status = 'pending'",
@@ -1011,6 +1157,108 @@ class SQLiteMutationUnitOfWork:
             ),
         )
 
+    # ------------------------------------------------------------ Hero（S3-03D1B2）
+
+    @staticmethod
+    def _insert_ready_hero_version(
+        conn: sqlite3.Connection,
+        hero_intent: InitialHeroVersionIntent,
+        mutation_id: str,
+        actor: str,
+        completed_at: datetime,
+    ) -> None:
+        """同一事务内构造 READY 初始 Hero Version（先 DRAFT+全量绑定再提交 READY）。
+
+        版本基础身份 / 名称 / 来源 mutation / 创建审计全部来自调用方显式数据：
+        ``created_by`` = 持久 ``MutationIntent`` 的 actor，``created_at`` /
+        ``updated_at`` = 调用方传入的同一个显式 ``completed_at``（本类不另读时钟）。
+        每条活动 Variant 恰好一条 ``sort_order=0`` 的内容寻址绑定（绑定集与持久
+        SKU request 的 Variant 集合一致性由 ``_require_hero_intent_matches_sku_request``
+        预先核对）。身份/名称重复（其它 mutation 先行占用）在写入前确定性探测并
+        fail-closed（不覆盖、不重复创建；写入失败整体回滚）。
+        """
+        timestamp = encode_datetime(completed_at)
+        # 身份/名称重复探测（BEGIN IMMEDIATE 事务内写者已串行化；探测与写入同事务
+        # 无窗口）。
+        row = conn.execute(
+            "SELECT 1 FROM hero_versions WHERE hero_version_id = ? LIMIT 1",
+            (hero_intent.hero_version_id,),
+        ).fetchone()
+        if row is not None:
+            raise _duplicate_hero_version_id()
+        row = conn.execute(
+            "SELECT 1 FROM hero_versions WHERE product_key = ? AND name_key = ? LIMIT 1",
+            (hero_intent.product_key, derive_hero_version_name_key(hero_intent.version_name)),
+        ).fetchone()
+        if row is not None:
+            raise _duplicate_hero_version_name()
+        # 版本只能以 DRAFT 创建（migration 8 trigger），随后绑定行要求父版本为 DRAFT。
+        conn.execute(
+            "INSERT INTO hero_versions (hero_version_id, product_key, version_name,"
+            " name_key, source_mutation_id, status, created_by, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?)",
+            (
+                hero_intent.hero_version_id,
+                hero_intent.product_key,
+                hero_intent.version_name,
+                derive_hero_version_name_key(hero_intent.version_name),
+                mutation_id,
+                actor,
+                timestamp,
+                timestamp,
+            ),
+        )
+        for binding in hero_intent.bindings:
+            conn.execute(
+                "INSERT INTO hero_version_bindings (hero_version_id, variant_id,"
+                " sort_order, media_sha256, created_at) VALUES (?, ?, 0, ?, ?)",
+                (hero_intent.hero_version_id, binding.variant_id, binding.sha256, timestamp),
+            )
+        # 初始 Apply 在同一事务内先建立完整绑定再提交为 READY。
+        cursor = conn.execute(
+            "UPDATE hero_versions SET status = 'ready', updated_at = ?"
+            " WHERE hero_version_id = ? AND status = 'draft'",
+            (timestamp, hero_intent.hero_version_id),
+        )
+        if cursor.rowcount != 1:
+            raise InvalidStateError(
+                "the ready hero version could not be committed",
+                details={"reason": "hero_version_not_draft"},
+            )
+
+    @staticmethod
+    def _hero_state_matches_expectation(
+        conn: sqlite3.Connection,
+        hero_row: sqlite3.Row,
+        hero_intent: InitialHeroVersionIntent,
+        mutation_id: str,
+        actor: str,
+        completed_at: datetime,
+    ) -> bool:
+        """既有 READY Hero 行是否与确定性预期**逐字段完全一致**（不泄露任何值）。
+
+        比较版本行全部列（身份/名称/name_key/来源/状态/创建审计/时间）与绑定行集
+        （每 Variant 一条、``sort_order=0``、相同 sha256 与 ``created_at``）；任何
+        缺失、多余、损坏或漂移返回 False，由调用方转稳定冲突并整体回滚。
+        """
+        timestamp = encode_datetime(completed_at)
+        expected_name_key = derive_hero_version_name_key(hero_intent.version_name)
+        if not (
+            str(hero_row["hero_version_id"]) == hero_intent.hero_version_id
+            and str(hero_row["product_key"]) == hero_intent.product_key
+            and str(hero_row["version_name"]) == hero_intent.version_name
+            and str(hero_row["name_key"]) == expected_name_key
+            and str(hero_row["source_mutation_id"]) == mutation_id
+            and str(hero_row["status"]) == "ready"
+            and str(hero_row["created_by"]) == actor
+            and str(hero_row["created_at"]) == timestamp
+            and str(hero_row["updated_at"]) == timestamp
+        ):
+            return False
+        return _hero_bindings_match_expectation(
+            conn, hero_intent.hero_version_id, hero_intent, timestamp
+        )
+
     def _classify_finalize_conflict(
         self,
         conn: sqlite3.Connection,
@@ -1088,6 +1336,17 @@ class SQLiteMutationUnitOfWork:
         journal completed」。同 Product 已有 SKU 分配（外部冲突/损坏）→ 稳定
         ``ConflictError``（``product_already_allocated``），不猜测、不覆盖、保持
         pending；SKU intent 损坏 → ``ConfigurationError``（``corrupt_stored_record``）。
+
+        S3-03D1B2 初始 Hero intent：目标 pending 若同时带 immutable
+        ``product_initial_hero_intents`` 行（canonical 解码，与持久 SKU request 的
+        Variant 集合配对一致），本方法在**同一恢复事务**内创建或严格核对 READY
+        Hero Version（created_by == 持久 ``MutationIntent.actor``；created_at ==
+        调用方显式 ``completed_at``，不另读时钟）——既有 Hero 行只允许与确定性预期
+        逐字段完全一致地重放（缺失、多余、损坏或任何漂移 → 稳定 ``ConflictError``
+        ``hero_version_conflict`` / ``hero_version_without_intent`` 或
+        ``ConfigurationError`` ``corrupt_stored_record``，不覆盖、不猜测、不重复
+        创建）；任一校验/写入失败，SKU / metadata / audit / journal 与 Hero 全部
+        整体回滚并保持 pending。普通（无 SKU/Hero intent）mutation 恢复语义不变。
         """
         if not isinstance(metadata, RevisionMetadata):
             raise InvalidArgumentError(
@@ -1138,6 +1397,27 @@ class SQLiteMutationUnitOfWork:
                 ) is not None:
                     # 同 Product 已有分配（外部先行/损坏）：不猜测、不覆盖。
                     raise _product_already_allocated()
+                # 初始 Hero intent 状态读取与配对/漂移核对（fail-closed，任一失败
+                # 整体回滚）：Hero 行缺失而 intent 存在 → 同一恢复事务创建 READY
+                # 版本；既有 Hero 行只允许与确定性预期逐字段完全一致（缺失、多余、
+                # 损坏或任何漂移一律拒绝，不覆盖、不猜测、不重复创建）；行存在而
+                # intent 缺失（配对漂移）或普通（无 SKU）pending 携带 dangling Hero
+                # intent 同样拒绝。
+                hero_intent = _read_hero_intent_locked(conn, pending.mutation_id)
+                hero_row = _read_hero_version_row_locked(conn, pending.mutation_id)
+                if hero_intent is not None:
+                    if sku_request is None:
+                        raise _hero_intent_present()
+                    _require_hero_intent_matches_sku_request(hero_intent, sku_request)
+                elif hero_row is not None:
+                    raise _hero_version_without_intent()
+                if hero_intent is not None and hero_row is not None and not (
+                    self._hero_state_matches_expectation(
+                        conn, hero_row, hero_intent, pending.mutation_id,
+                        intent.context.actor, completed_at,
+                    )
+                ):
+                    raise _hero_version_conflict()
                 # 确定性预期核对：调用方输入必须与 intent/journal 派生预期逐字段一致，
                 # 一致后缺失项才允许插入（恢复不写入与意图冲突的内容）。
                 self._require_metadata_matches_pending(metadata, intent, pending)
@@ -1205,6 +1485,13 @@ class SQLiteMutationUnitOfWork:
                 if sku_request is not None:
                     # 同一恢复事务内补齐 SKU（assigned_at == 显式 completed_at）。
                     allocate_batch_in_transaction(conn, sku_request, completed_at)
+                if hero_intent is not None and hero_row is None:
+                    # 同一恢复事务内创建 READY Hero Version（缺失时才插入；既有
+                    # 完全一致行在上面核对后原样保留，不重复创建）。
+                    self._insert_ready_hero_version(
+                        conn, hero_intent, pending.mutation_id,
+                        intent.context.actor, completed_at,
+                    )
                 cursor = conn.execute(
                     "UPDATE mutation_journal SET status = 'completed', updated_at = ?,"
                     " completed_at = ? WHERE mutation_id = ? AND status = 'pending'",
@@ -1303,8 +1590,8 @@ class SQLiteMutationUnitOfWork:
 
 
 # ---------------------------------------------------------------------------
-# Product Apply SKU intent 行级读取（SQLiteMutationUnitOfWork 内部 + 只读
-# SQLiteProductApplyIntentRepository 共用；S2-04C2）
+# Product Apply SKU / Hero intent 行级读取（SQLiteMutationUnitOfWork 内部 + 只读
+# SQLiteProductApplyIntentRepository 共用；S2-04C2 + S3-03D1B2）
 # ---------------------------------------------------------------------------
 
 
@@ -1341,15 +1628,140 @@ def _read_sku_request_locked(
     return _decode_sku_intent_row(row)
 
 
-class SQLiteProductApplyIntentRepository:
-    """``ProductApplyIntentRepository`` 的 SQLite 实现（S2-04C2，只读）。
+# ---------------------------------------------------------------------------
+# 初始 Hero intent 行级读取 / 核对（SQLiteMutationUnitOfWork 内部 + 只读
+# SQLiteProductApplyIntentRepository 共用；S3-03D1B2）
+# ---------------------------------------------------------------------------
 
-    immutable ``SkuAllocationRequest`` intent 行的持久化只经
+
+_HERO_INTENT_COLUMNS = ("mutation_id", "hero_intent_json")
+
+
+def _hero_intent_row_exists(conn: sqlite3.Connection, mutation_id: str) -> bool:
+    """事务内探测 product_initial_hero_intents 行是否存在（不解析内容）。"""
+    row = conn.execute(
+        "SELECT 1 FROM product_initial_hero_intents WHERE mutation_id = ? LIMIT 1",
+        (mutation_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _decode_hero_intent_row(row: sqlite3.Row) -> InitialHeroVersionIntent:
+    """把 product_initial_hero_intents 行严格解码回 InitialHeroVersionIntent。
+
+    非 canonical 文本 / 损坏 DTO（canonical roundtrip 失败）一律抛稳定
+    ``ConfigurationError``（reason ``corrupt_stored_record``），不猜测、不归一化，
+    公开错误不回显正文/名称。
+    """
+    try:
+        for column in _HERO_INTENT_COLUMNS:
+            _require_canonical_text(row[column])
+        return decode_initial_hero_version_intent(str(row["hero_intent_json"]))
+    except (TypeError, ValueError, InvalidArgumentError) as exc:
+        raise _corrupt_record() from exc
+
+
+def _read_hero_intent_locked(
+    conn: sqlite3.Connection, mutation_id: str
+) -> InitialHeroVersionIntent | None:
+    """事务内按 mutation_id 读取初始 Hero intent；不存在返回 None。"""
+    row = conn.execute(
+        "SELECT * FROM product_initial_hero_intents WHERE mutation_id = ?", (mutation_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    return _decode_hero_intent_row(row)
+
+
+def _read_hero_version_row_locked(
+    conn: sqlite3.Connection, mutation_id: str
+) -> sqlite3.Row | None:
+    """事务内按来源 mutation 读取 READY Hero 版本行（一个 Apply 最多一行）；
+    不存在返回 None。读取失败（sqlite3.Error）直接传播，由外层整体回滚。"""
+    return conn.execute(
+        "SELECT * FROM hero_versions WHERE source_mutation_id = ? LIMIT 1", (mutation_id,)
+    ).fetchone()
+
+
+def _read_hero_version_bindings_locked(
+    conn: sqlite3.Connection, hero_version_id: str
+) -> list[sqlite3.Row]:
+    """事务内读取一个版本的全部绑定行（按 variant_id 排序，便于确定性比较）。"""
+    return list(
+        conn.execute(
+            "SELECT * FROM hero_version_bindings WHERE hero_version_id = ?"
+            " ORDER BY variant_id",
+            (hero_version_id,),
+        )
+    )
+
+
+def _require_hero_intent_matches_sku_request(
+    hero_intent: InitialHeroVersionIntent, sku_request: SkuAllocationRequest
+) -> None:
+    """Hero intent 必须与持久 SKU request 的完整 Variant 集合完全一致（UoW 双重
+    校验；编译器在请求侧已校验一次）。product_key 或绑定 Variant 集合（数量/
+    身份/重复）不一致属配对漂移：fail-closed ``corrupt_stored_record``，不猜测、
+    不归一化。"""
+    if hero_intent.product_key != sku_request.product_key or len(hero_intent.bindings) != len(
+        sku_request.variants
+    ):
+        raise _corrupt_record()
+    binding_ids = frozenset(binding.variant_id for binding in hero_intent.bindings)
+    sku_variant_ids = frozenset(variant.variant_id for variant in sku_request.variants)
+    if len(binding_ids) != len(hero_intent.bindings) or binding_ids != sku_variant_ids:
+        raise _corrupt_record()
+
+
+def _hero_bindings_match_expectation(
+    conn: sqlite3.Connection,
+    hero_version_id: str,
+    hero_intent: InitialHeroVersionIntent,
+    timestamp: str,
+) -> bool:
+    """既有绑定行集是否与确定性预期逐项一致（每 Variant 恰一条 sort_order=0、
+    sha256 与 created_at 相同）。读取失败（sqlite3.Error）直接传播，由外层整体
+    回滚（绝不把“读取失败”伪装成“绑定缺失”）；非 canonical 存储文本（损坏）转
+    稳定 corrupt_stored_record，不猜测。"""
+    expected = {
+        binding.variant_id: (0, binding.sha256, timestamp)
+        for binding in hero_intent.bindings
+    }
+    binding_rows = _read_hero_version_bindings_locked(conn, hero_version_id)
+    if len(binding_rows) != len(expected):
+        return False
+    try:
+        for row in binding_rows:
+            _require_canonical_text(row["variant_id"])
+            _require_canonical_text(row["sort_order"])
+            _require_canonical_text(row["media_sha256"])
+            _require_canonical_text(row["created_at"])
+            sort_order, media_sha256, created_at = expected.get(
+                str(row["variant_id"]), (None, None, None)
+            )
+            if (
+                sort_order is None
+                or int(row["sort_order"]) != sort_order
+                or str(row["media_sha256"]) != media_sha256
+                or str(row["created_at"]) != created_at
+            ):
+                return False
+    except (TypeError, ValueError):
+        raise _corrupt_record() from None
+    return True
+
+
+class SQLiteProductApplyIntentRepository:
+    """``ProductApplyIntentRepository`` + ``ProductApplyHeroIntentRepository`` 的
+    SQLite 实现（S2-04C2 + S3-03D1B2，只读）。
+
+    immutable ``SkuAllocationRequest`` / ``InitialHeroVersionIntent`` 行的持久化只经
     ``SQLiteMutationUnitOfWork.create_product_pending`` 与 pending journal 同事务
-    完成；本类**只暴露** ``get(mutation_id)``：按 mutation_id 精确解码回
-    ``SkuAllocationRequest``（不存在返回 None）。损坏/非 canonical 行 fail-closed
-    为稳定 ``ConfigurationError``（reason ``corrupt_stored_record``），不静默跳过、
-    不猜测、不归一化，公开错误不回显正文。
+    完成；本类**只暴露** ``get(mutation_id)`` / ``get_hero_intent(mutation_id)``：按
+    mutation_id 精确解码回 ``SkuAllocationRequest`` / ``InitialHeroVersionIntent``
+    （不存在返回 None）。损坏/非 canonical 行或缺失配对关系 fail-closed 为稳定
+    ``ConfigurationError``（reason ``corrupt_stored_record``），不静默跳过、不猜测、
+    不归一化，公开错误不回显正文。
     """
 
     def __init__(self, database: SQLiteDatabase) -> None:
@@ -1370,6 +1782,41 @@ class SQLiteProductApplyIntentRepository:
             if row is None:
                 return None
             return _decode_sku_intent_row(row)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_hero_intent(self, mutation_id: str) -> InitialHeroVersionIntent | None:
+        """按 mutation_id 精确读取可选初始 Hero intent；不存在返回 None。
+
+        读取侧先做 canonical 严格解码（损坏/非 canonical fail-closed），再核对
+        配对关系：Hero intent 只可能由带 Product Apply SKU intent 的 pending 产生，
+        immutable ``mutation_intents`` / ``product_apply_intents`` 配对行缺失属
+        漂移，一律 fail-closed（不返回半配对结果）。
+        """
+        mutation_id = _require_token(mutation_id, field="mutation_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn, _PENDING_TABLES)
+            row = conn.execute(
+                "SELECT * FROM product_initial_hero_intents WHERE mutation_id = ?",
+                (mutation_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            hero_intent = _decode_hero_intent_row(row)
+            paired_intent = conn.execute(
+                "SELECT 1 FROM mutation_intents WHERE mutation_id = ? LIMIT 1",
+                (mutation_id,),
+            ).fetchone()
+            paired_sku = conn.execute(
+                "SELECT 1 FROM product_apply_intents WHERE mutation_id = ? LIMIT 1",
+                (mutation_id,),
+            ).fetchone()
+            if paired_intent is None or paired_sku is None:
+                raise _corrupt_record()
+            return hero_intent
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:

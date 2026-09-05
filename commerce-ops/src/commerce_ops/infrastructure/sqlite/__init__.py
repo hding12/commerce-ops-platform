@@ -29,6 +29,18 @@
   ``resume_success`` 识别 Product Apply intent（同一恢复事务补齐 SKU/metadata/audit/
   completed）；另提供只读 ``SQLiteProductApplyIntentRepository``（按 mutation_id
   canonical 解码回 ``SkuAllocationRequest``）。
+- ``SQLiteMutationUnitOfWork`` 初始 Hero intent 扩展（S3-03D1B2，migration 8
+  ``create-initial-hero-versions``）：``create_product_pending`` 可选携带
+  ``InitialHeroVersionIntent``（与 intent/journal/SKU intent 同一 pending 事务保存
+  canonical Hero intent；None 保持既有普通 Product Apply / V1 迁移行为，零 Hero
+  业务行）；``finalize_product_success`` 与 Product Apply 分支的 ``resume_success``
+  在既有同一事务内从持久 ``MutationIntent.actor`` 与显式 ``completed_at`` 创建或
+  严格核对 READY 初始 Hero Version（每活动 Variant 恰一条 ``sort_order=0`` 绑定，
+  与持久 SKU request 的 Variant 集合一致；既有行只允许逐字段完全一致重放，缺失/
+  多余/损坏/漂移 fail-closed，不覆盖）；只读
+  ``SQLiteProductApplyIntentRepository`` 同时满足
+  ``ProductApplyHeroIntentRepository``（``get_hero_intent`` 严格读取，损坏/非
+  canonical/缺失配对关系 fail-closed）。
 - ``SQLiteMigrationEvidenceRepository``（S2-04C3A，migration 6
   ``create-product-v1-migration-evidence``）：``application.migration.product_v1``
   ``MigrationEvidenceRepository`` Port 的实现——``create_run(run, items)`` 单事务
