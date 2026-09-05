@@ -28,9 +28,12 @@ S3-03 不实现 Web 页面、HTTP 路由、Worker 调度或 Stage 4 媒体编辑
 - `ABANDONED`：已放弃；不能恢复写入。
 
 Session 必须保存：`session_id`、`created_by`、`status`、乐观并发 `version`、
-`input_manifest_json`、可选当前 Proposal、可选 `source_revision_id`、当前临时
-`ai_run_id`、Apply 成功后的 `product_key/revision_id/mutation_id`、创建和更新时间。
-原始图片 bytes 不进入 SQLite，manifest 只允许隔离区相对路径。
+临时 `input_text`、`input_manifest_json`、可选当前 Proposal、可选
+`source_revision_id`、当前临时 AI Run 审计、Apply 成功后的
+`product_key/revision_id/mutation_id`、创建和更新时间。当前 AI Run 审计至少保留
+run ID、冻结 Profile 摘要、终态、起止时间、错误/警告和模型原始文本；不得保存
+credential 或 secret。原始图片 bytes 不进入 SQLite，manifest 只允许隔离区相对路径。
+`input_text` 和模型原始文本不进入正式 Revision、公开错误或普通日志。
 
 状态变更只返回新的不可变对象。非法状态、错误版本、迟到 AI 结果、APPLIED 后编辑
 全部 fail-closed。失败或取消 AI Run 保留原 Proposal；只有成功且 Schema 合法的
@@ -153,7 +156,8 @@ S3-03D 的组合服务顺序固定：
 5. Product Apply 成功后原子记录 `APPLIED` 终态；相同 mutation/idempotency 重放不得
    重复 Product、Revision 或 SKU。
 6. 只有正式 Revision 与媒体 manifest 已 durable 且 Session 已记录 APPLIED 后，才对
-   原始自然语言、文档、未采用媒体与临时推理副本执行 best-effort 清理。
+   原始自然语言、文档、未采用媒体与临时推理副本执行 best-effort 清理；Session 中
+   `input_text` 必须清空，只保留最终 Apply 对应的最小 AI Run 审计。
 
 任何失败都不得清理临时资料。若 Product Apply 已成功而 Session 终态记录失败，恢复
 必须通过 mutation journal 重放后补记 APPLIED，不能再次创建 Product/SKU。
