@@ -1,6 +1,6 @@
-"""``commerce_ops.application.intake``：Intake Session / Proposal 纯 Application 层（S3-03A + S3-03C）。
+"""``commerce_ops.application.intake``：Intake Session / Proposal 纯 Application 层（S3-03A + S3-03C + S3-03D）。
 
-本包冻结 V2 S3-03 第一步与第三步（plans/2026-09-05-v2-s3-03-proposal-review-apply-contract.md）：
+本包冻结 V2 S3-03（plans/2026-09-05-v2-s3-03-proposal-review-apply-contract.md）：
 
 - ``contracts``：IntakeSession / ProposalDraft / DraftStyle / DraftVariant /
   ProposalField / 证据 / 受控值 等**不可变 DTO**（构造即 fail-closed）、固定枚举、
@@ -14,6 +14,11 @@
 - ``compile``：纯确定性 Proposal 编译器（S3-03C）—— REVIEW Session + 显式
   正式身份/代码映射 + 脱敏媒体事实 → ``PreparedIntakeApply``（ProductApplyRequest
   + InitialHeroVersionIntent + cleanup refs）；只做校验与纯转换，零持久化。
+- ``apply``：Intake 首次入库组合服务（S3-03D）—— ``IntakeApplyCommand`` /
+  ``IntakeApplyResult`` / ``IntakeApplyResultStatus`` / ``IntakeTemporaryStorage`` /
+  ``IntakeApplyService``（``execute`` 入口）与 ``compute_intake_apply_plan_sha256``，
+  把编译、媒体预检、APPLYING 检查点、既有 ProductApplyExecutor / 定向
+  recovery、APPLIED 与成功后清理连成完整可恢复应用服务。
 
 本层只用 Python 标准库 + 已冻结 ``application.contracts`` / ``application.product``
 与 ``core.v2`` / ``core.product_types`` public API；**不依赖** infrastructure /
@@ -30,7 +35,15 @@ from commerce_ops.application.contracts.errors import (  # 共享稳定错误类
     NotFoundError,
 )
 
-from . import codec, compile, contracts, review
+from . import apply, codec, compile, contracts, review
+from .apply import (
+    IntakeApplyCommand,
+    IntakeApplyResult,
+    IntakeApplyResultStatus,
+    IntakeApplyService,
+    IntakeTemporaryStorage,
+    compute_intake_apply_plan_sha256,
+)
 from .codec import canonical_object_text, decode_session, encode_session
 from .compile import (
     CleanupRef,
@@ -104,7 +117,8 @@ __all__ = [
     "contracts",
     "codec",
     "review",
-    "compile",    # enums / DTO / Repository Port
+    "compile",
+    "apply",    # enums / DTO / Repository Port
     "IntakeSessionStatus",
     "Confidence",
     "MediaRole",
@@ -171,6 +185,13 @@ __all__ = [
     "HeroVersionBinding",
     "PreparedIntakeApply",
     "CleanupRef",
+    # apply（S3-03D 组合服务）
+    "IntakeApplyCommand",
+    "IntakeApplyResult",
+    "IntakeApplyResultStatus",
+    "IntakeTemporaryStorage",
+    "IntakeApplyService",
+    "compute_intake_apply_plan_sha256",
     # 共享错误类（稳定；与 application.contracts.errors 同一对象）
     "InvalidArgumentError",
     "InvalidStateError",
