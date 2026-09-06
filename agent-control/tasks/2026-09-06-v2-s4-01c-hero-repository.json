@@ -1,0 +1,43 @@
+{
+  "task_id": "2026-09-06-v2-s4-01c-hero-repository",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s4-01c-hero-repository",
+  "objective": "实现 V2 HeroVersion Application Repository Port 与 SQLite Adapter，把 S4-01B 纯状态机安全接入既有 hero_versions/hero_version_bindings schema，提供确定性查询、DRAFT 创建/保存/删除和单向终态迁移。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/media/__init__.py",
+    "commerce-ops/src/commerce_ops/application/media/repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/hero_repository.py",
+    "commerce-ops/tests/test_sqlite_hero_repository.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/commerce_ops/application/media/hero.py",
+    "commerce-ops/src/commerce_ops/application/product/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/mutation_uow.py",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s401c-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s401c-secrets commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_sqlite_hero_repository.py commerce-ops/tests/test_media_hero_domain.py commerce-ops/tests/test_initial_hero_schema_migration.py commerce-ops/tests/test_sqlite_product_hero_uow.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、S4-01B HeroVersion、schema v8 hero 表/触发器、Database/现有 Repository 错误映射惯例；不得修改 schema 或 Stage 3 MutationUoW。",
+    "定义 runtime_checkable HeroVersionRepository Port；最小能力为 get、按 product_key 确定性 list、create_draft、CAS save(previous,current)、CAS delete_draft。Port 不暴露 sqlite3/Connection/路径，不读取环境变量。",
+    "SQLite Adapter 仅使用注入的 Database；create_draft 要求 HeroVersionStatus.DRAFT、显式 source_mutation_id 且该 MutationIntent 已存在，版本行与全部绑定在同一事务写入；同内容重放不得伪装为新建成功。",
+    "save 必须先逐字段确认数据库快照与 previous 完全一致，并且只允许 DRAFT->DRAFT、DRAFT->READY、READY->ARCHIVED；DRAFT 内容更新以一个事务替换绑定并更新时间，READY/ARCHIVED 不允许改名或改绑定。并发/旧快照稳定返回 conflict，不得 last-write-wins。",
+    "delete_draft 只允许删除与 previous 精确一致的 DRAFT，并在同一事务先删除绑定再删除版本；READY/ARCHIVED、旧快照或不存在均 fail-closed。",
+    "解码数据库行必须严格构造 HeroVersion；坏状态、坏时间、重复绑定、非法 sha/name 等映射为稳定 corrupt_stored_record，不静默修复；查询绑定顺序按领域 canonical variant_id 顺序，list 顺序固定 created_at、hero_version_id。",
+    "名称不区分大小写唯一、版本 ID 唯一、source_mutation_id 唯一、非法状态迁移和外键失败使用固定 CommerceOpsError code/details，不解析或回显 SQLite 异常正文及动态名称/ID/SHA。",
+    "测试使用显式临时数据库与合成 MutationIntent，覆盖 CRUD、部分 DRAFT、READY/ARCHIVED、克隆后新建、幂等/冲突、名称大小写冲突、外键、事务回滚、损坏行防御、列表顺序和敏感值不回显；不得读取正式数据或凭证。",
+    "只生成一个 allowlist 提交；报告命令与退出码、越界检查、已知风险和未访问敏感/生产路径声明。"
+  ]
+}
