@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-06-v2-s3-04e1-migration-intake-staging-compat",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04e1-migration-intake-staging-compat",
+  "objective": "修复 Stage 2 离线迁移目标守卫与 Stage 3 受管 staging/intake 目录的集成冲突：空目录合法，任何内容或符号链接仍 fail-closed。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/commerce_ops/infrastructure/paths.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304e1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304e1-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_product_v1_migration_target_guard.py commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_product_v1_migration_apply_integration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS、DataPaths 受管目录合同和 target_guard 既有离线迁移隔离规则；不得放宽数据库 Intake 行、正式运行态或未知目录门禁。",
+    "TargetContent 显式识别 staging/intake 受管目录；NEW_EMPTY 与 MATCHING_RUN 只允许 staging 下恰当的 revisions/intake 受管目录组合，其中 intake 必须为空且为真实目录。",
+    "staging/intake 内任何文件、目录或符号链接均以稳定 unknown_target_content 或既有更严格错误 fail-closed；未知 staging 条目与 staging/revisions 既有校验保持不变。",
+    "测试覆盖未初始化布局、仅 revisions、revisions+空 intake、intake 非空、intake 符号链接，并证明既有 migration replay/interruption/concurrency 测试恢复通过。",
+    "只生成一个 allowlist 提交；报告命令、退出码、越界检查以及未访问敏感/生产路径声明。"
+  ]
+}

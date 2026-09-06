@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-06-v2-s3-04e2-stale-barrier-tests",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04e2-stale-barrier-tests",
+  "objective": "修复 Stage 3 全量 Barrier 中已过时的 pyproject 依赖断言与受 pytest 收集顺序污染的适配器导入纯度测试，不改变生产代码。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_product_core_revision_adapter.py",
+    "commerce-ops/tests/test_public_surface.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/**",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_product_core_revision_adapter.py commerce-ops/tests/test_public_surface.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "依赖测试不再声称 runtime dependencies 只能有 product-core；应精确验证当前已批准直接依赖 product-core、product-ingest、FastAPI/Jinja2/uvicorn/python-multipart 及两个本地 path source，不放宽成任意依赖均可。",
+    "Product Core adapter 仍必须从已安装 distribution 解析，不允许 sys.path hack；保留现有源代码禁用 token 检查。",
+    "导入纯度测试必须在隔离 Python 子进程中采集 import 前后模块差集，避免全量 pytest 收集期间其它测试导入 PIL/socket 等造成顺序污染；子进程失败、非 JSON 或发现禁用模块均应明确失败。",
+    "不得修改任何生产源码、依赖声明或锁文件；定向测试需通过，并由 Codex 在合并后执行全量 Barrier。",
+    "只生成一个 allowlist 提交；报告命令、退出码、越界检查以及未访问敏感/生产路径声明。"
+  ]
+}
