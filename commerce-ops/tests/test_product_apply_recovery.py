@@ -87,11 +87,16 @@ from commerce_ops.infrastructure.sqlite import (
     SQLiteMutationUnitOfWork,
     SQLiteProductApplyIntentRepository,
     SQLiteSkuRegistryRepository,
+    get_migrations,
 )
 from commerce_ops.infrastructure.sqlite.repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
 )
+
+# 当前注册表的完整版本序列：空库 migrate 应用完整连续注册表。由注册表派生而非
+# 硬编码尾版本号，migration 追加（如未来 10）时本文件无需改动。
+MIGRATION_VERSIONS = tuple(m.version for m in get_migrations())
 
 _T0 = dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
 _MANIFEST = json.dumps({"schema_version": 1, "media": []}).encode("utf-8")
@@ -370,8 +375,9 @@ def stack(tmp_path) -> _Stack:
     paths = DataPaths(config)
     paths.initialize()
     database = SQLiteDatabase(paths.db_path)
-    # 当前尾版本预期：追加 migration 7/8（S3-03B/S3-03D）；migrations 1–6 保持冻结。
-    assert database.migrate() == (1, 2, 3, 4, 5, 6, 7, 8)
+    # 空库 migrate 应用完整连续注册表（由 MIGRATION_VERSIONS 派生当前版本，不硬编码
+    # 尾版本号；migrations 1–6 等历史契约保持冻结，新增 migration 不影响本恢复栈断言）。
+    assert database.migrate() == MIGRATION_VERSIONS
     return _Stack(
         tmp_path=tmp_path,
         paths=paths,

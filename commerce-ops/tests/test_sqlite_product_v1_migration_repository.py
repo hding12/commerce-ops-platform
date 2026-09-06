@@ -43,7 +43,12 @@ from commerce_ops.application.migration.product_v1 import (
 from commerce_ops.infrastructure.sqlite import (
     SQLiteDatabase,
     SQLiteMigrationEvidenceRepository,
+    get_migrations,
 )
+
+# 当前注册表的完整版本序列：空库 migrate 应用完整连续注册表。由注册表派生而非
+# 硬编码尾版本号，migration 追加（如未来 10）时本文件无需改动。
+MIGRATION_VERSIONS = tuple(m.version for m in get_migrations())
 
 _T0 = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 _T1 = _T0 + timedelta(seconds=1)
@@ -72,7 +77,7 @@ def db_path(tmp_path, monkeypatch):
 
 def _repo(db_path) -> SQLiteMigrationEvidenceRepository:
     database = SQLiteDatabase(db_path)
-    assert database.migrate() == (1, 2, 3, 4, 5, 6, 7, 8)
+    assert database.migrate() == MIGRATION_VERSIONS
     return SQLiteMigrationEvidenceRepository(database)
 
 

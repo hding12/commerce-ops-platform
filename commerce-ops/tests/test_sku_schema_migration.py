@@ -17,6 +17,7 @@ import pytest
 
 from commerce_ops.application.contracts.errors import ConfigurationError
 from commerce_ops.infrastructure.sqlite import SQLiteDatabase, get_migrations
+from commerce_ops.infrastructure.sqlite import migrations as migrations_module
 
 _FIXED_TS = "2026-01-01T00:00:00.000000+00:00"
 
@@ -85,6 +86,33 @@ _HERO_TRIGGERS = {
     "hero_version_bindings_no_update",
     "hero_version_bindings_draft_parent_delete",
 }
+
+
+# ---- 历史 migration 合同：权威 schema era 冻结（migration 1–8）----
+# 本文件固定校验 versions 1–8（尾版本 8 = create-initial-hero-versions）的连续
+# 追加、checksum、DDL、升级/回滚与故障回滚路径，不再跟随注册表当前尾版本号。
+# S4-02C1 起 registry 追加 migration 9+（product gallery assets 等 S4 媒体表），
+# 由独立 S4 媒体/图库 schema 测试覆盖；autouse monkeypatch 把生效注册表冻结在
+# 本文件权威 era（1–8），未来 migration 10+ 追加也不扰动本文件。用例结束自动恢复。
+_SCHEMA_ERA_LAST_VERSION = 8
+
+
+@pytest.fixture(autouse=True)
+def _freeze_schema_era():
+    # 用独立 MonkeyPatch 实例冻结注册表：pytest 的 monkeypatch fixture 与测试共享
+    # 同一实例，测试内 .undo() 会连带撤销 autouse 补丁；自建实例使本 era 边界不受
+    # 局部 era 切换（setattr + undo）影响，并随用例结束自动恢复真实注册表。
+    registered = get_migrations()
+    patch = pytest.MonkeyPatch()
+    patch.setattr(
+        migrations_module,
+        "MIGRATIONS",
+        registered[:_SCHEMA_ERA_LAST_VERSION],
+    )
+    try:
+        yield
+    finally:
+        patch.undo()
 
 
 @pytest.fixture

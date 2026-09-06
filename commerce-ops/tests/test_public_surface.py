@@ -99,7 +99,8 @@ def test_pyproject_frozen_runtime_contract(tmp_path: Path) -> None:
     assert data["project"]["requires-python"] == ">=3.12,<3.13"
     # 当前已批准的直接 Python 包依赖：product-core / product-ingest（两个本地
     # path source）加 S3-04A 的 Web 基础依赖 fastapi/jinja2/uvicorn/
-    # python-multipart。这里精确冻结为等值列表，不放宽为包含关系或任意依赖。
+    # python-multipart 与 S4-02D1 的 image_probe 直接依赖 pillow。这里精确冻结为
+    # 等值列表，不放宽为包含关系或任意依赖。
     assert data["project"]["dependencies"] == [
         "product-core",
         "product-ingest",
@@ -107,6 +108,7 @@ def test_pyproject_frozen_runtime_contract(tmp_path: Path) -> None:
         "jinja2",
         "uvicorn",
         "python-multipart>=0.0.9",
+        "pillow>=10.0",
     ]
     # 两个本地 path source 精确锁定；不得改走 HTTP/git 或混入额外 source。
     sources = data["tool"]["uv"]["sources"]

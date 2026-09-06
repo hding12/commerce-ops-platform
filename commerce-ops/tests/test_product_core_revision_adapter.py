@@ -270,6 +270,9 @@ def test_pyproject_declares_direct_product_core_dependency() -> None:
         "jinja2",
         "uvicorn",
         "python-multipart>=0.0.9",
+        # S4-02D1：infrastructure.media.image_probe 显式直接依赖 Pillow（白名单
+        # JPEG/PNG/WEBP 解码）；与 pyproject 已批准直接依赖保持一致。
+        "pillow>=10.0",
     ]
     # 两个本地 path source 精确锁定：product-core → product-core/tool-src；
     # product-ingest → ../product-ingest。不得混入其它 source 或改走 HTTP/git。
