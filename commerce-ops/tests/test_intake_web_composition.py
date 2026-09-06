@@ -108,6 +108,21 @@ def _post_json(client: TestClient, path: str, payload: dict[str, Any], headers: 
     return client.post(path, json=payload, headers=headers)
 
 
+def _review_action(
+    app: Any, client: TestClient, session_id: str,
+    *, version: int, action: str, params: dict[str, Any], idem: str,
+) -> dict[str, Any]:
+    """执行一次白名单 review 动作并返回持久化后的投影 data。"""
+    resp = _post_json(
+        client,
+        f"/api/v1/intake/sessions/{session_id}/review/actions",
+        {"expected_version": version, "action": action, "params": params},
+        _write_headers(app, "bob", idem=idem),
+    )
+    assert resp.status_code == 200
+    return resp.json()["data"]
+
+
 def _poll_until(predicate: Any, *, timeout: float = 3.0, interval: float = 0.02) -> Any:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -116,39 +131,6 @@ def _poll_until(predicate: Any, *, timeout: float = 3.0, interval: float = 0.02)
             return result
         time.sleep(interval)
     return None
-
-
-def _journey_to_review(app: Any, client: TestClient, *, idem: str) -> str:
-    """合成上传 + inline AI，把一条会话推进到可 Apply 的 REVIEW（version 2）。
-
-    与端到端旅程前段相同：两条合成媒体 + 自然语言 → DRAFT v0 → AI_RUNNING v1
-    → REVIEW v2（Proposal 无 error / 无 warning，可直接 Apply）。
-    """
-    files = [
-        ("files", ("hero.jpg", b"\xff\xd8fixture-hero-a", "image/jpeg")),
-        ("files", ("detail.png", b"\x89PNGfixture-detail-b", "image/png")),
-    ]
-    created = client.post(
-        "/api/v1/intake/sessions",
-        data={"description": "Calza deportiva negra, talle S."},
-        files=files,
-        headers=_write_headers(app, "bob", idem=f"{idem}-create"),
-    )
-    assert created.status_code == 200
-    session_id = created.json()["data"]["session_id"]
-    started = _post_json(
-        client,
-        f"/api/v1/intake/sessions/{session_id}/ai-runs",
-        {"expected_version": 0, "product_type_key": PT_KEY},
-        _write_headers(app, "bob", idem=f"{idem}-ai"),
-    )
-    assert started.status_code == 200
-    assert started.json()["data"]["status"] == "ai_running"
-    state = client.get(f"/api/v1/intake/sessions/{session_id}").json()["data"]
-    assert state["status"] == "review"
-    assert state["version"] == 2
-    assert state["natural_language"] == "Calza deportiva negra, talle S."
-    return session_id
 
 
 # ---------------------------------------------------------------------------
@@ -306,85 +288,45 @@ def test_fixture_full_journey_create_generate_edit_validate_apply_refresh() -> N
         assert variant["hero_media_ids"] == ["m-0001"]
         assert variant["detail_media_ids"] == ["m-0002"]
 
-        # 4) 结构/内容人工编辑（白名单 review 动作 + CAS）：Style 名 / 商品名 /
-        #    Product 字段 / Variant 颜色 / 尺码 —— 全部由后端持久化。
-        renamed = _post_json(
-            client,
-            f"/api/v1/intake/sessions/{session_id}/review/actions",
-            {"expected_version": 2, "action": "rename_style", "params": {"style_id": "st-1", "name_es": "Calza pro"}},
-            _write_headers(app, bob, idem="journey-rename"),
+        # 4) 人工编辑（白名单 review 动作 + CAS）：Style 名 / 商品名 / Product
+        #    字段 / Variant 颜色 / 尺码 —— 全部由后端持久化。
+        renamed = _review_action(
+            app, client, session_id, version=2, action="rename_style",
+            params={"style_id": "st-1", "name_es": "Calza pro"}, idem="journey-rename",
         )
-        assert renamed.status_code == 200
-        assert renamed.json()["data"]["version"] == 3
-        assert renamed.json()["data"]["proposal"]["styles"][0]["name_es"] == "Calza pro"
-
-        # 人工商品名：修改商品名称字段（人工编辑由后端维护）
-        edited = _post_json(
-            client,
-            f"/api/v1/intake/sessions/{session_id}/review/actions",
-            {"expected_version": 3, "action": "edit_product_name", "params": {"name_es": "Calza pro negra"}},
-            _write_headers(app, bob, idem="journey-edit-name"),
+        assert renamed["proposal"]["styles"][0]["name_es"] == "Calza pro"
+        name_edited = _review_action(
+            app, client, session_id, version=3, action="edit_product_name",
+            params={"name_es": "Calza pro negra"}, idem="journey-edit-name",
         )
-        assert edited.status_code == 200
-        assert edited.json()["data"]["version"] == 4
-        assert edited.json()["data"]["proposal"]["name_es"] == "Calza pro negra"
-
-        # 人工字段编辑（product 作用域 brand；value_json 为 canonical JSON 文本）
+        assert name_edited["proposal"]["name_es"] == "Calza pro negra"
         field_value = _canonical({"code": "fixture-pro", "label_es": "Marca fixture pro"})
-        field_edited = _post_json(
-            client,
-            f"/api/v1/intake/sessions/{session_id}/review/actions",
-            {
-                "expected_version": 4,
-                "action": "edit_field",
-                "params": {"field_key": "brand", "value_json": field_value, "scope": "product"},
-            },
-            _write_headers(app, bob, idem="journey-edit-brand"),
+        brand_edited = _review_action(
+            app, client, session_id, version=4, action="edit_field",
+            params={"field_key": "brand", "value_json": field_value, "scope": "product"},
+            idem="journey-edit-brand",
         )
-        assert field_edited.status_code == 200
-        fdata = field_edited.json()["data"]
-        assert fdata["version"] == 5
-        brand = fdata["proposal"]["product_fields"][0]
-        assert brand["field_key"] == "brand"
-        assert brand["value_json"] == field_value
+        brand = brand_edited["proposal"]["product_fields"][0]
+        assert brand["field_key"] == "brand" and brand["value_json"] == field_value
         assert brand["manually_edited"] is True
-
-        # 人工颜色 / 尺码（Variant 唯一受控选择）
-        color_edited = _post_json(
-            client,
-            f"/api/v1/intake/sessions/{session_id}/review/actions",
-            {
-                "expected_version": 5,
-                "action": "edit_variant_color",
-                "params": {"variant_id": "va-1", "current": {"code": "graphite", "label_es": "Grafito"}},
-            },
-            _write_headers(app, bob, idem="journey-edit-color"),
+        color_edited = _review_action(
+            app, client, session_id, version=5, action="edit_variant_color",
+            params={"variant_id": "va-1", "current": {"code": "graphite", "label_es": "Grafito"}},
+            idem="journey-edit-color",
         )
-        assert color_edited.status_code == 200
-        cdata = color_edited.json()["data"]
-        assert cdata["version"] == 6
-        color = cdata["proposal"]["styles"][0]["variants"][0]["color"]
+        color = color_edited["proposal"]["styles"][0]["variants"][0]["color"]
         assert color["current"] == {"code": "graphite", "label_es": "Grafito"}
         assert color["manually_edited"] is True
-
-        size_edited = _post_json(
-            client,
-            f"/api/v1/intake/sessions/{session_id}/review/actions",
-            {
-                "expected_version": 6,
-                "action": "edit_variant_size",
-                "params": {"variant_id": "va-1", "current": {"code": "m", "label_es": "M"}},
-            },
-            _write_headers(app, bob, idem="journey-edit-size"),
+        size_edited = _review_action(
+            app, client, session_id, version=6, action="edit_variant_size",
+            params={"variant_id": "va-1", "current": {"code": "m", "label_es": "M"}},
+            idem="journey-edit-size",
         )
-        assert size_edited.status_code == 200
-        sdata = size_edited.json()["data"]
-        assert sdata["version"] == 7
-        size = sdata["proposal"]["styles"][0]["variants"][0]["size"]
+        size = size_edited["proposal"]["styles"][0]["variants"][0]["size"]
         assert size["current"] == {"code": "m", "label_es": "M"}
         assert size["manually_edited"] is True
 
-        # 5) 校验（真实 B6）：结构无 Error（主/详情图齐备）；低置信度 Warning。
+        # 5) 校验（真实 B6）：结构无 Error；低置信度 Warning。
         validated = _post_json(
             client,
             f"/api/v1/intake/sessions/{session_id}/validate",
@@ -397,9 +339,12 @@ def test_fixture_full_journey_create_generate_edit_validate_apply_refresh() -> N
         assert vdata["diagnostics"]["errors"] == []
         assert "low_confidence" in vdata["diagnostics"]["warnings"]
 
-        # 6) Apply（warnings_confirmed）：fixture 执行器按命令冻结 Apply 身份，
-        #    用既有 review 状态机 + MemRepo CAS 持久推进
-        #    REVIEW → APPLYING → APPLIED，并在独立 CAS 清空临时 input_text。
+        # Apply 前：同候选 / 未知 product_key 的落地页为 404（只认已 APPLIED）。
+        assert client.get("/products/calza-deportiva").status_code == 404
+        assert client.get("/products/una-cosa").status_code == 404
+
+        # 6) Apply（warnings_confirmed）：fixture 执行器用既有 review 状态机与
+        #    MemRepo CAS 持久推进 REVIEW → APPLYING → APPLIED，并独立清空文本。
         applied = _post_json(
             client,
             f"/api/v1/intake/sessions/{session_id}/apply",
@@ -421,16 +366,14 @@ def test_fixture_full_journey_create_generate_edit_validate_apply_refresh() -> N
         state = _get()
         assert state["session_id"] == session_id
         assert state["status"] == "applied"
-        assert state["version"] == 11  # REVIEW v8 → APPLYING v9 → APPLIED v10 → 清文本 v11
-        assert state["natural_language"] is None  # 临时自然语言已清空
+        # REVIEW v8 → APPLYING v9 → APPLIED v10 → 清空 input_text v11
+        assert state["version"] == 11
+        assert state["natural_language"] is None
         proposal = state["proposal"]
-        assert proposal is not None
-        assert proposal["name_es"] == "Calza pro negra"
+        assert proposal is not None and proposal["name_es"] == "Calza pro negra"
         assert proposal["styles"][0]["name_es"] == "Calza pro"
         persisted_brand = proposal["product_fields"][0]
-        assert persisted_brand["field_key"] == "brand"
-        assert persisted_brand["value_json"] == field_value
-        assert persisted_brand["manually_edited"] is True
+        assert persisted_brand["value_json"] == field_value and persisted_brand["manually_edited"] is True
         persisted_variant = proposal["styles"][0]["variants"][0]
         assert persisted_variant["color"]["current"] == {"code": "graphite", "label_es": "Grafito"}
         assert persisted_variant["color"]["manually_edited"] is True
@@ -444,14 +387,11 @@ def test_fixture_full_journey_create_generate_edit_validate_apply_refresh() -> N
         product_page = client.get(apply_data["product_url"])
         assert product_page.status_code == 200
         assert "text/html" in product_page.headers["content-type"]
-        assert "商品入库成功" in product_page.text
-        assert "合成验收" in product_page.text
-        assert "本页不是正式商品浏览器" in product_page.text
-        assert "calza-deportiva" in product_page.text
-        assert "rev-9001" in product_page.text
-        assert "hero-9001" in product_page.text
+        for marker in ("商品入库成功", "合成验收", "本页不是正式商品浏览器",
+                       "calza-deportiva", "rev-9001", "hero-9001"):
+            assert marker in product_page.text
 
-        # 刷新后状态不回退：Session 终态与成功页保持一致（可重复 GET）。
+        # 刷新后状态不回退：Session 终态与成功页保持一致。
         refreshed = _get()
         assert refreshed["status"] == "applied"
         assert refreshed["version"] == 11
@@ -465,175 +405,6 @@ def test_fixture_full_journey_create_generate_edit_validate_apply_refresh() -> N
         assert media.headers["content-type"] == "image/jpeg"
         assert media.content.startswith(b"\xff\xd8")
         assert "etag" in {key.lower() for key in media.headers}
-
-
-# ---------------------------------------------------------------------------
-# 合成 Apply 终态 / 成功落地页专项（fixture 只读落地页 + 状态机持久语义）
-# ---------------------------------------------------------------------------
-
-
-def test_product_success_page_404_for_unknown_or_not_applied_key() -> None:
-    """落地页只认**已 APPLIED** 的 product_key：未 Apply 的同候选 / 未知 key /
-    畸形 key 一律 404（不伪装正式 Product Browser）。"""
-    app, _composition = _fixture_app(inline=True)
-    bob = "bob"
-    with client_for(app, bob) as client:
-        session_id = _journey_to_review(app, client, idem="page404")
-        assert session_id
-        # 会话存在但尚未 APPLIED → 404（同候选亦不展示）。
-        not_applied = client.get("/products/calza-deportiva")
-        assert not_applied.status_code == 404
-        assert not_applied.json()["error"]["code"] == "not_found"
-        # 未知 product_key → 404。
-        unknown = client.get("/products/una-cosa-inexistente")
-        assert unknown.status_code == 404
-        assert unknown.json()["error"]["code"] == "not_found"
-        # 非小写 kebab 的畸形路径 token → 404。
-        malformed = client.get("/products/Calza-Deportiva")
-        assert malformed.status_code == 404
-
-
-def test_fixture_apply_replay_returns_frozen_identity_without_extra_transitions() -> None:
-    """APPLIED 幂等重放（同幂等键 + 最新版本）：返回同一持久终态身份，零新状态
-    推进（版本 / CAS 保存数不变），自然语言保持已清空。"""
-    app, composition = _fixture_app(inline=True)
-    bob = "bob"
-    with client_for(app, bob) as client:
-        session_id = _journey_to_review(app, client, idem="replay")
-
-        first = _post_json(
-            client,
-            f"/api/v1/intake/sessions/{session_id}/apply",
-            {"expected_version": 2, "warnings_confirmed": True},
-            _write_headers(app, bob, idem="replay-apply"),
-        )
-        assert first.status_code == 200
-        data = first.json()["data"]
-        assert data["status"] == "applied"
-        assert data["session_id"] == session_id
-        assert data["product_key"] == "calza-deportiva"
-
-        state = client.get(f"/api/v1/intake/sessions/{session_id}").json()["data"]
-        assert state["status"] == "applied"
-        assert state["version"] == 5  # REVIEW v2 → APPLYING v3 → APPLIED v4 → 清文本 v5
-        assert state["natural_language"] is None
-        saves_after_first = composition.repo.saves
-
-        replay = _post_json(
-            client,
-            f"/api/v1/intake/sessions/{session_id}/apply",
-            {"expected_version": 5, "warnings_confirmed": True},
-            _write_headers(app, bob, idem="replay-apply"),
-        )
-        assert replay.status_code == 200
-        replay_data = replay.json()["data"]
-        assert replay_data["status"] == "applied"
-        assert replay_data["session_id"] == session_id
-        assert replay_data["product_key"] == data["product_key"]
-        assert replay_data["cleanup_warning"] is False
-
-        state2 = client.get(f"/api/v1/intake/sessions/{session_id}").json()["data"]
-        assert state2["status"] == "applied"
-        assert state2["version"] == 5
-        assert state2["natural_language"] is None
-        # 重放不推进状态、不产生新的 CAS 保存（返回持久终态身份）。
-        assert composition.repo.saves == saves_after_first
-        assert len(composition.apply.calls) == 2
-        assert client.get("/products/calza-deportiva").status_code == 200
-
-
-def test_fixture_apply_rejects_foreign_mutation_identity_on_applied_session() -> None:
-    """APPLIED 后换用不同幂等键重试：准备 Port 派生不同 mutation_id → 恢复身份
-    核对 fail-closed（不覆盖终态、不清理、不返回对方身份）。"""
-    app, composition = _fixture_app(inline=True)
-    bob = "bob"
-    with client_for(app, bob) as client:
-        session_id = _journey_to_review(app, client, idem="foreign")
-        first = _post_json(
-            client,
-            f"/api/v1/intake/sessions/{session_id}/apply",
-            {"expected_version": 2, "warnings_confirmed": True},
-            _write_headers(app, bob, idem="foreign-apply"),
-        )
-        assert first.status_code == 200
-        assert first.json()["data"]["status"] == "applied"
-
-        other = _post_json(
-            client,
-            f"/api/v1/intake/sessions/{session_id}/apply",
-            {"expected_version": 5, "warnings_confirmed": True},
-            _write_headers(app, bob, idem="foreign-apply-other"),
-        )
-        assert other.status_code == 409
-        body = other.json()
-        assert set(body) == {"error"}
-        assert body["error"]["code"] == "conflict"
-        assert body["error"]["details"]["reason"] == "apply_identity_mismatch"
-
-        # 终态未被覆盖：仍为原冻结身份（版本 / 文本 / 状态均不变）。
-        state = client.get(f"/api/v1/intake/sessions/{session_id}").json()["data"]
-        assert state["status"] == "applied"
-        assert state["version"] == 5
-        assert state["natural_language"] is None
-        applied = composition.repo.find_applied_by_product_key("calza-deportiva")
-        assert applied is not None
-        assert applied.mutation_id != ""
-
-
-def test_fixture_apply_resumes_applying_checkpoint_to_applied() -> None:
-    """模拟崩溃检查点（Session 持久为 APPLYING）：重试 Apply 经身份 + 计划哈希
-    核对后继续 APPLYING → APPLIED → 独立 CAS 清空 input_text。"""
-    app, composition = _fixture_app(inline=True)
-    bob = "bob"
-    with client_for(app, bob) as client:
-        session_id = _journey_to_review(app, client, idem="resume")
-        session = composition.repo.get(session_id)
-        assert session is not None and session.proposal is not None
-        prepared = composition.preparation.prepare(
-            session=session, idempotency_key="resume-apply"
-        )
-        product_key = session.proposal.product_key_candidate
-        plan_sha = fixture.fixture_apply_plan_sha256(
-            session_id=session.session_id,
-            mutation_id=prepared.mutation_id,
-            idempotency_key="resume-apply",
-            product_key=product_key,
-            revision_id=prepared.identity_plan.revision_id,
-            hero_version_id=prepared.identity_plan.hero_version_id,
-        )
-        applying = fixture.review_mod.begin_apply(
-            session,
-            mutation_id=prepared.mutation_id,
-            idempotency_key="resume-apply",
-            product_key=product_key,
-            revision_id=prepared.identity_plan.revision_id,
-            hero_version_id=prepared.identity_plan.hero_version_id,
-            apply_plan_sha256=plan_sha,
-        )
-        composition.repo.save(applying, expected_version=session.version)
-
-        checkpoint = client.get(f"/api/v1/intake/sessions/{session_id}").json()["data"]
-        assert checkpoint["status"] == "applying"
-        assert checkpoint["version"] == 3
-        assert checkpoint["natural_language"] == "Calza deportiva negra, talle S."
-
-        resumed = _post_json(
-            client,
-            f"/api/v1/intake/sessions/{session_id}/apply",
-            {"expected_version": 3, "warnings_confirmed": True},
-            _write_headers(app, bob, idem="resume-apply"),
-        )
-        assert resumed.status_code == 200
-        data = resumed.json()["data"]
-        assert data["status"] == "applied"
-        assert data["session_id"] == session_id
-        assert data["product_key"] == product_key
-
-        state = client.get(f"/api/v1/intake/sessions/{session_id}").json()["data"]
-        assert state["status"] == "applied"
-        assert state["version"] == 5  # APPLYING v3 → APPLIED v4 → 清文本 v5
-        assert state["natural_language"] is None
-        assert client.get("/products/calza-deportiva").status_code == 200
 
 
 # ---------------------------------------------------------------------------

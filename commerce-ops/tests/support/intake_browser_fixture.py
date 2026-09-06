@@ -13,12 +13,9 @@ Intake Web 主链路装配成可运行的 FastAPI 应用。**全部状态在内�
   在 **Port / Repository 边界**注入受控实现（内存 Session Repository、媒体
   registry、fake AI run、固定 Product Type 选项 / 校验器 / 准备 Port / Apply
   执行器）。
-- 合成 Apply 走**最小真实成功终态**（对齐 S3-03D §7.2/§7.3 状态语义）：
-  ``FixtureApplyExecutor`` 用既有 review 状态机与 MemRepo CAS 把 Session 持久
-  推进 REVIEW → APPLYING（按命令冻结计划身份）→ APPLIED，并在独立 CAS 清空临时
-  ``input_text``；返回身份取自持久终态。fixture 组合还额外注册**只读**
-  ``GET /products/{product_key}`` 中文合成成功落地页（非正式 Product Browser；
-  未知 / 未 APPLIED 的 key 404）。
+- 合成 Apply 持久化最小成功终态（REVIEW → APPLYING → APPLIED + 独立清空
+  ``input_text``）；fixture 组合额外注册只读中文 ``GET /products/{product_key}``
+  成功落地页（未知 / 未 APPLIED → 404）。
 - 生成链路走真实 B2/B4（``StartGenerationService`` /
   ``CompleteGenerationService`` / ``IntakeAiWorkflowService`` + ``map_ai_proposal``）
   与真实 B3/B5/B6（review / submission / validation）服务 —— 状态机、CAS、
@@ -238,12 +235,7 @@ class MemRepo:
         return None
 
     def find_applied_by_product_key(self, product_key: str) -> IntakeSession | None:
-        """按正式 ``product_key`` 查找**已 APPLIED** 的持久终态 Session。
-
-        只供 fixture 合成落地页做只读查找：未知 / 尚未 APPLIED 的 key 返回
-        None（页面据此 404）；不做正式 Product Browser 语义（fixture 不含
-        正式商品目录）。
-        """
+        """只读查找已 APPLIED 的持久终态（供合成落地页；未知 / 未 Applied → None）。"""
         for session in self._store.values():
             if (
                 session.status is IntakeSessionStatus.APPLIED
@@ -589,14 +581,6 @@ class FixturePreparation:
         )
 
 
-# ---------------------------------------------------------------------------
-# 合成 Apply 计划哈希（fixture 边界；与正式 apply.compute_* 无合同关系）
-# ---------------------------------------------------------------------------
-
-#: fixture 计划哈希 schema 标识（只用于合成验证；正式计划哈希在 apply.py）。
-_FIXTURE_PLAN_SCHEMA = "intake.apply.plan.fixture.v1"
-
-
 def fixture_apply_plan_sha256(
     *,
     session_id: str,
@@ -606,50 +590,26 @@ def fixture_apply_plan_sha256(
     revision_id: str,
     hero_version_id: str,
 ) -> str:
-    """合成 Apply 计划的确定性 canonical 哈希（64 位小写十六进制）。
-
-    只覆盖冻结身份（session / mutation / 幂等 / product / revision / hero），
-    供 ``FixtureApplyExecutor`` 在 ``begin_apply`` 检查点固定，并在 APPLYING
-    重试 / APPLIED 重放时重建核对（重试输入与冻结输入同源 → 恒等）。fixture
-    不含正式 Revision / SKU / Hero 内容，故与正式
-    ``apply.compute_intake_apply_plan_sha256`` 没有合同关系。
-    """
-    canonical = _canon(
-        {
-            "schema": _FIXTURE_PLAN_SCHEMA,
-            "session_id": session_id,
-            "mutation_id": mutation_id,
-            "idempotency_key": idempotency_key,
-            "product_key": product_key,
-            "revision_id": revision_id,
-            "hero_version_id": hero_version_id,
-        }
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    """确定性合成计划哈希（fixture 边界；只覆盖冻结身份）。"""
+    doc = {
+        "schema": "intake.apply.plan.fixture.v1",
+        "session_id": session_id,
+        "mutation_id": mutation_id,
+        "idempotency_key": idempotency_key,
+        "product_key": product_key,
+        "revision_id": revision_id,
+        "hero_version_id": hero_version_id,
+    }
+    return hashlib.sha256(_canon(doc).encode("utf-8")).hexdigest()
 
 
 class FixtureApplyExecutor:
-    """固定合成 Apply 执行器（替代正式 ``IntakeApplyService`` 的最小受控面）。
+    """最小合成 Apply 执行器：只实现 REVIEW 首次成功的持久化终态。
 
-    继续**无正式数据 / 文件 / API**：不含 Blob / Revision / Product / recovery /
-    媒体删除语义（fixture 无正式数据根）。但使用既有 review 状态机
-    （``begin_apply`` / ``mark_applied`` / ``clear_input_text``）与 MemRepo CAS
-    按固定顺序模拟最小真实成功生命周期（对齐 S3-03D §7.2/§7.3 状态语义）：
-
-    - 门禁（任何 Session IO 前）：capability ``PRODUCT_WRITE``、幂等键存在；
-      REVIEW 分支还要求 proposal 存在且 warnings 已确认（``warnings_confirmed``
-      镜像编译门禁）；proposal errors 由 ``begin_apply`` fail-closed。
-    - REVIEW：版本核对 → 派生冻结 product_key（来自 proposal 的
-      ``product_key_candidate``）→ 确定性 ``apply_plan_sha256`` →
-      ``begin_apply`` + 一次 CAS（APPLYING，同时冻结 mutation/幂等与计划身份）
-      → ``mark_applied`` + 一次 CAS（APPLIED）→ 独立 CAS ``clear_input_text``。
-    - APPLYING（崩溃重试）：版本核对 + 恢复身份/正式身份核对 + 计划哈希重建
-      核对 → 继续 ``mark_applied`` + 文本清空。
-    - APPLIED（幂等重放）：只核对恢复身份与正式身份，重试文本清空并返回原正式
-      身份；不重新执行生命周期。
-
-    返回身份**取自持久终态**（已 CAS 的 APPLIED Session 冻结身份）且必须与命令
-    冻结身份（mutation / identity_plan 的 revision·hero）一致。
+    只核对命令类型、重新读取 REVIEW Session 与 ``expected_version``（capability /
+    幂等键 / Session 前置校验由 ``IntakeSubmissionService`` 完成），再用既有 review
+    状态机与 MemRepo CAS 分三次持久化（APPLYING → APPLIED → 清空 input_text）并
+    从持久终态构造结果；不复制正式恢复 / 重放 / 漂移门禁。
     """
 
     __slots__ = ("repo", "calls")
@@ -658,8 +618,6 @@ class FixtureApplyExecutor:
         self.repo = repo
         self.calls: list[Any] = []
 
-    # ------------------------------------------------------------- execute
-
     def execute(self, command: Any) -> Any:
         self.calls.append(command)
         if not isinstance(command, apply_mod.IntakeApplyCommand):
@@ -667,107 +625,28 @@ class FixtureApplyExecutor:
                 "command must be an IntakeApplyCommand",
                 details={"field": "command", "reason": "request_invalid"},
             )
-        self._require_product_write(command.context)
-        self._require_idempotency_key(command.context)
         session = self.repo.get(command.session_id)
         if session is None:
             raise NotFoundError(
                 "no intake session found for the requested session_id",
                 details={"field": "session_id", "reason": "session_not_found"},
             )
-        if session.status is IntakeSessionStatus.REVIEW:
-            return self._apply_from_review(command, session)
-        if session.status is IntakeSessionStatus.APPLYING:
-            return self._resume_applying(command, session)
-        if session.status is IntakeSessionStatus.APPLIED:
-            return self._replay_applied(command, session)
-        raise InvalidStateError(
-            "this session state does not allow an intake apply",
-            details={"reason": "apply_not_allowed"},
-        )
-
-    # ------------------------------------------------------------ 门禁
-
-    @staticmethod
-    def _require_product_write(context: ExecutionContext) -> None:
-        """capability PRODUCT_WRITE（任何 Session IO 前；镜像正式 Apply 门禁）。"""
-        if not context.has_capability(Capability.PRODUCT_WRITE):
-            raise PermissionDeniedError(
-                "actor lacks the product.write capability",
-                details={"reason": "product_write_required"},
+        proposal = session.proposal
+        if session.status is not IntakeSessionStatus.REVIEW or proposal is None:
+            raise InvalidStateError(
+                "this session state does not allow an intake apply",
+                details={"reason": "apply_not_allowed"},
             )
-
-    @staticmethod
-    def _require_idempotency_key(context: ExecutionContext) -> None:
-        """幂等键缺失在任何 IO 前拒绝（幂等键只取自 ExecutionContext）。"""
-        if context.idempotency_key is None:
-            raise InvalidArgumentError(
-                "an intake apply requires an explicit idempotency key",
-                details={"field": "idempotency_key",
-                         "reason": "idempotency_key_missing"},
-            )
-
-    @staticmethod
-    def _require_version(session: IntakeSession, expected_version: int) -> None:
-        """REVIEW / APPLYING 路径读取即核对 expected_version（漂移即冲突）。"""
-        if session.version != expected_version:
+        if session.version != command.expected_version:
             raise ConflictError(
                 "the intake session version drifted from the expected version",
                 details={"reason": "version_mismatch"},
             )
-
-    @staticmethod
-    def _require_retry_identity(
-        command: apply_mod.IntakeApplyCommand, session: IntakeSession,
-    ) -> None:
-        """APPLYING / APPLIED 重试的 mutation/幂等身份核对（fail-closed）。"""
-        if command.mutation_id != session.mutation_id \
-                or command.context.idempotency_key != session.apply_idempotency_key:
-            raise ConflictError(
-                "the apply retry must reuse the frozen mutation and "
-                "idempotency identity",
-                details={"reason": "apply_identity_mismatch"},
-            )
-
-    @staticmethod
-    def _require_formal_plan_identity(
-        command: apply_mod.IntakeApplyCommand, session: IntakeSession,
-    ) -> None:
-        """重试/重放的 identity_plan 正式身份（revision/hero）必须等于持久冻结
-        计划身份；不一致在任何写入/清理前拒绝。"""
-        if command.identity_plan.revision_id != session.revision_id \
-                or command.identity_plan.hero_version_id != session.hero_version_id:
-            raise ConflictError(
-                "the apply retry must reuse the frozen plan identity",
-                details={"field": "identity_plan",
-                         "reason": "apply_identity_mismatch"},
-            )
-
-    # ------------------------------------------------------------ REVIEW
-
-    def _apply_from_review(
-        self, command: apply_mod.IntakeApplyCommand, session: IntakeSession,
-    ) -> Any:
-        """首次 REVIEW 路径：版本核对 → 冻结计划 → APPLYING → APPLIED → 清文本。"""
-        self._require_version(session, command.expected_version)
-        proposal = session.proposal
-        if proposal is None:
-            raise InvalidStateError(
-                "a review session must carry its proposal",
-                details={"reason": "missing_proposal"},
-            )
-        if proposal.warnings and not command.warnings_confirmed:
-            raise InvalidStateError(
-                "proposal warnings must be explicitly confirmed",
-                details={"field": "warnings_confirmed",
-                         "reason": "warnings_not_confirmed"},
-            )
+        product_key = proposal.product_key_candidate
         mutation_id = command.mutation_id
         idempotency_key = command.context.idempotency_key
-        assert idempotency_key is not None  # 幂等门禁已前置
         revision_id = command.identity_plan.revision_id
         hero_version_id = command.identity_plan.hero_version_id
-        product_key = self._resolve_product_key(proposal)
         plan_sha = fixture_apply_plan_sha256(
             session_id=session.session_id,
             mutation_id=mutation_id,
@@ -786,106 +665,19 @@ class FixtureApplyExecutor:
             apply_plan_sha256=plan_sha,
         )
         self.repo.save(applying, expected_version=session.version)
-        return self._complete_to_applied(applying)
-
-    @staticmethod
-    def _resolve_product_key(proposal: Any) -> str:
-        """fixture allocator 替代：proposal 的 ``product_key_candidate`` 即正式
-        product_key（ProposalDraft 构造已保证小写 kebab；fixture 无目录碰撞）。"""
-        return proposal.product_key_candidate
-
-    # ----------------------------------------------------------- APPLYING
-
-    def _resume_applying(
-        self, command: apply_mod.IntakeApplyCommand, session: IntakeSession,
-    ) -> Any:
-        """APPLYING 崩溃重试：核对版本/恢复身份/正式身份与计划哈希后继续完成。"""
-        self._require_version(session, command.expected_version)
-        self._require_retry_identity(command, session)
-        self._require_formal_plan_identity(command, session)
-        assert session.product_key is not None
-        assert session.revision_id is not None
-        assert session.hero_version_id is not None
-        assert session.mutation_id is not None
-        assert session.apply_idempotency_key is not None
-        rebuilt_sha = fixture_apply_plan_sha256(
-            session_id=session.session_id,
-            mutation_id=session.mutation_id,
-            idempotency_key=session.apply_idempotency_key,
-            product_key=session.product_key,
-            revision_id=session.revision_id,
-            hero_version_id=session.hero_version_id,
-        )
-        if rebuilt_sha != session.apply_plan_sha256:
-            raise ConflictError(
-                "the rebuilt apply plan hash drifted from the checkpoint",
-                details={"reason": "apply_plan_drift"},
-            )
-        return self._complete_to_applied(session)
-
-    # --------------------------------------------------------- 共同完成
-
-    def _complete_to_applied(self, applying: IntakeSession) -> Any:
-        """APPLYING 之后：``mark_applied`` + 一次 CAS（APPLIED）→ 清理收尾。"""
-        assert applying.product_key is not None
-        assert applying.revision_id is not None
         applied = review_mod.mark_applied(
-            applying,
-            product_key=applying.product_key,
-            revision_id=applying.revision_id,
+            applying, product_key=product_key, revision_id=revision_id
         )
         self.repo.save(applied, expected_version=applying.version)
-        return self._applied_cleanup_phase(applied)
-
-    # ------------------------------------------------------------ APPLIED
-
-    def _replay_applied(
-        self, command: apply_mod.IntakeApplyCommand, session: IntakeSession,
-    ) -> Any:
-        """APPLIED 幂等重放：只核对身份，重试文本/收尾清理并返回原正式身份。"""
-        self._require_retry_identity(command, session)
-        self._require_formal_plan_identity(command, session)
-        return self._applied_cleanup_phase(session)
-
-    # --------------------------------------------------- 终态与文本清理
-
-    def _applied_cleanup_phase(self, applied: IntakeSession) -> Any:
-        """APPLIED 收尾：先在**独立 CAS** 清空临时 ``input_text``（成功），再返回
-        取自**持久终态**的冻结身份结果。``input_text`` 已空（重放）时跳过。"""
-        if applied.status is not IntakeSessionStatus.APPLIED:
-            raise InvalidStateError(
-                "the cleanup phase requires an APPLIED session",
-                details={"reason": "apply_not_allowed"},
-            )
-        session = applied
-        if session.input_text is not None:
-            cleared = review_mod.clear_input_text(session)
-            self.repo.save(cleared, expected_version=session.version)
-            session = cleared
-        return self._result_from_terminal(session)
-
-    def _result_from_terminal(self, session: IntakeSession) -> Any:
-        """由**持久终态**构造结果：重读已 CAS 的 APPLIED Session，返回其冻结身份。"""
-        persisted = self.repo.get(session.session_id)
-        if (
-            persisted is None
-            or persisted.status is not IntakeSessionStatus.APPLIED
-            or persisted.product_key is None
-            or persisted.revision_id is None
-            or persisted.hero_version_id is None
-            or persisted.mutation_id is None
-        ):
-            raise InvalidStateError(
-                "an applied session must carry its frozen apply identity",
-                details={"reason": "apply_not_allowed"},
-            )
+        cleared = review_mod.clear_input_text(applied)
+        self.repo.save(cleared, expected_version=applied.version)
         return apply_mod.IntakeApplyResult(
-            session_id=persisted.session_id,
+            session_id=cleared.session_id,
             status=apply_mod.IntakeApplyResultStatus.APPLIED,
-            product_key=persisted.product_key,
-            revision_id=persisted.revision_id,
-            hero_version_id=persisted.hero_version_id,
-            mutation_id=persisted.mutation_id,
+            product_key=cleared.product_key,
+            revision_id=cleared.revision_id,
+            hero_version_id=cleared.hero_version_id,
+            mutation_id=cleared.mutation_id,
             cleanup_warning=False,
         )
 
@@ -919,9 +711,7 @@ class FixtureComposition:
       ``IntakeAiWorkflowService``，AI run 本体由 ``ScriptedAiService`` 提供）。
     - fake 边界：``FixtureCreateService``（B1 形状）、``FixtureMedia`` /
       ``FixtureProductTypes`` / ``FixtureAiInputPort`` / ``FixtureConfigResolver`` /
-      ``FixtureProposalValidator`` / ``FixturePreparation`` /
-      ``FixtureApplyExecutor``（后者用既有 review 状态机 + MemRepo CAS 模拟
-      REVIEW → APPLYING → APPLIED 与独立文本清空的成功终态）。
+      ``FixtureProposalValidator`` / ``FixturePreparation`` / ``FixtureApplyExecutor``。
     """
 
     def __init__(self, *, ai_delay_seconds: float = 0.0) -> None:
@@ -979,18 +769,9 @@ def build_fixture_composition(*, ai_delay_seconds: float = 0.0) -> FixtureCompos
     return FixtureComposition(ai_delay_seconds=ai_delay_seconds)
 
 
-# ---------------------------------------------------------------------------
-# fixture 专用成功落地页（GET /products/{product_key}；不属于正式 create_app）
-# ---------------------------------------------------------------------------
-
-
 def render_fixture_product_success(product_key: str, session: IntakeSession) -> str:
-    """渲染合成成功落地页（中文；**只含**成功说明 + 脱敏合成身份）。
-
-    页面内明确标注“合成验收 / fixture（演示数据）”，不伪装正式 Product
-    Browser；身份字段全部 HTML 转义，不携带 session/mutation 恢复身份、媒体、
-    manifest、raw text 或任何正式数据。
-    """
+    """渲染中文合成成功落地页：只含成功说明 + 脱敏合成身份（HTML 转义，不伪装
+    正式 Product Browser）。"""
     key = html.escape(product_key)
     revision_id = html.escape(session.revision_id or "")
     hero_version_id = html.escape(session.hero_version_id or "")
@@ -1014,12 +795,7 @@ def render_fixture_product_success(product_key: str, session: IntakeSession) -> 
 
 
 def create_fixture_product_page_router(repo: MemRepo) -> APIRouter:
-    """构造 fixture 专用 ``GET /products/{product_key}`` 落地页 router。
-
-    只在本 fixture 组合装配（``build_fixture_app``）中注册，不属于正式
-    ``create_app``；只做只读渲染：未知 / 尚未 APPLIED 的 product_key → 404
-    （与资源缺失同语义，不伪装正式 Product Browser）。安全门禁仍全局生效。
-    """
+    """fixture 专用只读 ``GET /products/{product_key}`` 落地页（非正式 create_app）。"""
     router = APIRouter()
 
     @router.get("/products/{product_key}", include_in_schema=False, name="fixture:product_success_page")
@@ -1069,8 +845,7 @@ def build_fixture_app(
         intake_services=composition.bundle(),
         intake_ai_scheduler=scheduler,
     )
-    # fixture 范围内补挂成功落地页（只读；不属于正式 create_app；页面数据源为
-    # 同一内存组合的 MemRepo 已 APPLIED 终态）。
+    # fixture 范围内补挂只读成功落地页（非正式 create_app）。
     app.include_router(create_fixture_product_page_router(composition.repo))
     if demo_identity:
         return demo_identity_app(app, actor=demo_actor)
