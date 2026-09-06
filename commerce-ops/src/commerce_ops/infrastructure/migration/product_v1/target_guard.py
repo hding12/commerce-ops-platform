@@ -11,12 +11,15 @@
   migration evidence、mutation/intent/product_apply_intent、Revision metadata、
   SKU、audit、权威/暂存 Revision 或 media Blob；**尚未迁移的空 SQLite 文件
   （无任何表）同样视为 NEW_EMPTY**（bootstrap 中断可产生，幂等引导收敛）；
-  布局中没有未知文件/目录/symlink。
+  布局中没有未知文件/目录/symlink。``staging`` 只允许 ``initialize()`` 能产生
+  的受管组合（空 / 仅 ``revisions`` / ``revisions`` + 空 ``intake``，均真实目录）；
+  ``staging/intake`` 是 Stage 3 交互入库会话暂存根，对离线迁移目标必须为空。
 - ``MATCHING_RUN``：目标只含**一个** run，且与 ``expectation`` 的 immutable
   intent（run_id、三个整树指纹、product_count）与全部逐商品 intent
   （product_key、source/conversion 哈希、mutation/revision 身份）**时间无关地**
   完全一致；数据库其它行、权威/暂存 Revision、media Blob、staging 全部属于该
-  run 的期望集合（SKU 归属按 ``product_key → product_id`` 精确配对校验）。
+  run 的期望集合（SKU 归属按 ``product_key → product_id`` 精确配对校验）；
+  ``staging/intake`` 同样只允许为空（不得与交互入库运行态混用）。
 
 拒绝（稳定 ``CommerceOpsError``，details.reason 区分；公开错误不含路径/正文）：
 
@@ -107,6 +110,14 @@ _REVISION_FILES: Final[frozenset[str]] = frozenset({"product.json", "media-manif
 #: staging 内容目录允许文件。
 _STAGING_FILES: Final[frozenset[str]] = frozenset(
     {"artifact.json", "product.json", "media-manifest.json"}
+)
+
+#: staging 顶层合法的受管名称组合：``DataPaths.initialize()`` 固定创建
+#: ``revisions`` 与 ``intake``（后者为 Stage 3 交互入库会话暂存根）；中断/
+#: 完整推进只可能留下空 staging、仅 ``revisions``、或 ``revisions`` + ``intake``
+#: 三种形状。“仅 intake” 不可能是受管引导产物，与其它未知条目一样 fail-closed。
+_ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
+    {frozenset(), frozenset({"revisions"}), frozenset({"revisions", "intake"})}
 )
 
 #: schema_migrations 之外的期望业务表（迁移 1..8 固定词表）。
@@ -244,6 +255,34 @@ def _child_entries(directory: str) -> dict[str, str]:
     return _entries_of(directory)
 
 
+def _require_managed_staging_shape(
+    *, staging_entries: dict[str, str], staging_intake_entries: dict[str, str]
+) -> None:
+    """staging 顶层只接受 ``DataPaths.initialize()`` 能产生的受管组合。
+
+    - 名称集合必须是 空 / 仅 ``revisions`` / ``revisions`` + ``intake``；
+    - 出现的受管名称必须是**真实目录**（符号链接 / 文件占位 fail-closed）；
+    - ``staging/intake`` 是 Stage 3 交互入库会话暂存根，对离线迁移目标必须
+      **为空**：其中任何文件、目录或符号链接都以稳定 ``unknown_target_content``
+      拒绝（与数据库 Intake 行零行门禁一致，文件侧不再放行）。
+
+    ``staging/revisions`` 桶内逐商品内容校验由调用方按 verdict 另行执行
+    （NEW_EMPTY 要求空桶；MATCHING_RUN 校验期望 staged payload 集合）。
+    """
+    if frozenset(staging_entries) not in _ALLOWED_STAGING_NAME_SETS:
+        _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="staging carries unknown entries")
+    for kind in staging_entries.values():
+        if kind == _KIND_SYMLINK:
+            _configuration(reason=R_TARGET_SYMLINK, message="a managed staging entry is a symbolic link")
+        if kind != _KIND_DIR:
+            _configuration(reason=R_NOT_DIRECTORY, message="a managed staging entry is not a directory")
+    if staging_intake_entries:
+        _configuration(
+            reason=R_UNKNOWN_TARGET_CONTENT,
+            message="intake staging must be empty for an offline migration target",
+        )
+
+
 def _read_blob_regular_file(path: str) -> bytes:
     """O_NOFOLLOW + fstat 常规文件 + fd 内容读取（媒体 blob 只读校验）。
 
@@ -301,6 +340,7 @@ class _TargetContent:
         "media_entries",
         "staging_entries",
         "staging_revisions_entries",
+        "staging_intake_entries",
     )
 
     def __init__(self, paths: object) -> None:
@@ -315,6 +355,7 @@ class _TargetContent:
             self.media_entries = {}
             self.staging_entries = {}
             self.staging_revisions_entries = {}
+            self.staging_intake_entries = {}
             return
         if kind == _KIND_SYMLINK:
             _configuration(reason=R_TARGET_SYMLINK, message="target root is a symbolic link")
@@ -339,6 +380,8 @@ class _TargetContent:
         self.staging_entries = _child_entries(staging)
         staging_revisions = os.path.join(staging, "revisions")
         self.staging_revisions_entries = _child_entries(staging_revisions)
+        staging_intake = os.path.join(staging, "intake")
+        self.staging_intake_entries = _child_entries(staging_intake)
         if not set(self.db_entries).issubset(_DB_FILES):
             _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="db directory carries unknown files")
         _require_no_symlink(self.db_entries, "db")
@@ -478,13 +521,17 @@ class MigrationTargetSqliteFilesGuard:
                 _configuration(reason=R_NOT_DIRECTORY, message="managed layout entry is not a directory")
 
     def _require_layout_empty(self, content: _TargetContent) -> None:
-        """NEW_EMPTY 前置：revisions/media-blobs/staging 全部为空（db 缺失时）。"""
+        """NEW_EMPTY 前置：revisions/media-blobs 为空；staging 只允许受管组合
+        （``revisions`` 空桶 + ``intake`` 为真实空目录；staging/intake 内任何
+        内容 / 符号链接都 fail-closed）。"""
         if content.revisions_entries:
             _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="revisions carry content before the first run")
         if content.media_entries:
             _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="media blobs exist before the first run")
-        if content.staging_entries and set(content.staging_entries) != {"revisions"}:
-            _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="staging carries unknown entries")
+        _require_managed_staging_shape(
+            staging_entries=content.staging_entries,
+            staging_intake_entries=content.staging_intake_entries,
+        )
         if content.staging_revisions_entries:
             _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="staging revisions exist before the first run")
 
@@ -527,9 +574,12 @@ class MigrationTargetSqliteFilesGuard:
             data = _read_blob_regular_file(blob_path)
             if hashlib.sha256(data).hexdigest() != name:
                 _configuration(reason=R_CORRUPT_TARGET, message="a media blob content does not match its name")
-        # staging/revisions/<payload_ref>/
-        if content.staging_entries and set(content.staging_entries) != {"revisions"}:
-            _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="staging carries unknown entries")
+        # staging/revisions/<payload_ref>/（staging/intake 必须为空且为真实目录；
+        # 未知条目/符号链接/非目录占位由 _require_managed_staging_shape fail-closed）
+        _require_managed_staging_shape(
+            staging_entries=content.staging_entries,
+            staging_intake_entries=content.staging_intake_entries,
+        )
         for name, kind in content.staging_revisions_entries.items():
             if kind != _KIND_DIR:
                 _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message="staging carries an unknown entry")
@@ -619,6 +669,11 @@ class MigrationTargetSqliteFilesGuard:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
             if int(row[0]) != 0:
                 _conflict(reason=R_UNKNOWN_ROWS, message="database rows exist without run evidence")
+        # staging 顶层形状（受管组合 + intake 空桶）在任何 verdict 前一致 fail-closed。
+        _require_managed_staging_shape(
+            staging_entries=content.staging_entries,
+            staging_intake_entries=content.staging_intake_entries,
+        )
         if content.revisions_entries or content.media_entries or content.staging_revisions_entries:
             _configuration(
                 reason=R_UNKNOWN_TARGET_CONTENT,

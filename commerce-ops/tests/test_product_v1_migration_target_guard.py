@@ -682,3 +682,219 @@ class TestEmptyDatabaseBootstrappable:
         MigrationTargetBootstrapperImpl(paths, database).ensure_initialized()
         assert _count(database, "schema_migrations") == 8
         assert _guard(paths, database).inspect(_expectation()).verdict == TargetVerdict.NEW_EMPTY
+
+
+# ---------------------------------------------------------------------------
+# 回归：Stage 3 受管 staging/intake 目录与离线迁移守卫集成
+# ---------------------------------------------------------------------------
+
+
+class TestStagingIntakeManagedLayout:
+    """受管 ``staging/intake`` 目录（交互入库会话暂存根）与离线迁移守卫集成。
+
+    ``DataPaths.initialize()`` 现在固定创建 ``staging/revisions`` 与
+    ``staging/intake``。空 intake 是**合法受管布局**：NEW_EMPTY（布局未初始化 /
+    仅 revisions / 无 db 全受管布局 / db 无 run）与 MATCHING_RUN 都接受；
+    intake 内任何文件、目录或符号链接，或 intake 被符号链接/文件占位，一律
+    fail-closed（稳定 ``unknown_target_content`` / ``target_symlink`` /
+    ``not_a_directory``），不因空 intake 合法而放宽文件侧 Intake 门禁。
+    """
+
+    @staticmethod
+    def _full_managed_layout(paths) -> None:
+        """db 文件缺失的完整受管布局（所有顶层目录 + staging/revisions +
+        staging/intake，均为真实空目录）。"""
+        root = Path(paths.real_data_root)
+        for relative in ("db", "revisions", "media-blobs", "staging"):
+            (root / relative).mkdir(parents=True, exist_ok=True)
+        (root / "staging" / "revisions").mkdir(exist_ok=True)
+        (root / "staging" / "intake").mkdir(exist_ok=True)
+
+    @staticmethod
+    def _seed_run(database, expectation) -> None:
+        from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+        SQLiteMigrationEvidenceRepository(database).create_run(expectation.run, expectation.items)
+
+    # ---------------- 空 intake 合法（NEW_EMPTY / MATCHING_RUN） ----------------
+
+    def test_revisions_only_staging_is_new_empty(self, tmp_path, monkeypatch) -> None:
+        paths, database = _create_target(tmp_path, monkeypatch)
+        (Path(paths.real_data_root) / "staging" / "revisions").mkdir(parents=True)
+        inspection = _guard(paths, database).inspect(_expectation())
+        assert inspection.verdict == TargetVerdict.NEW_EMPTY
+
+    def test_full_managed_layout_with_empty_intake_is_new_empty(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """无 db 文件 + revisions + 空 intake 的真实受管布局 → NEW_EMPTY。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        self._full_managed_layout(paths)
+        intake = Path(paths.real_data_root) / "staging" / "intake"
+        assert intake.is_dir() and os.listdir(intake) == []
+        inspection = _guard(paths, database).inspect(_expectation())
+        assert inspection.verdict == TargetVerdict.NEW_EMPTY
+
+    def test_schema_only_target_with_empty_intake_is_new_empty(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """db 有表无 run：受管 intake 空目录存在仍为 NEW_EMPTY（Stage 3 布局）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        assert (Path(paths.real_data_root) / "staging" / "intake").is_dir()
+        assert _count(database, "migration_run_intents") == 0
+        inspection = _guard(paths, database).inspect(_expectation())
+        assert inspection.verdict == TargetVerdict.NEW_EMPTY
+
+    def test_matching_run_with_empty_intake_managed_dir_is_continuation(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """MATCHING_RUN：受管 intake 空目录存在且与期望 run 一致 → 续跑。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation()
+        self._seed_run(database, expectation)
+        intake = Path(paths.real_data_root) / "staging" / "intake"
+        assert intake.is_dir() and os.listdir(intake) == []
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    # ---------------- intake 内容 fail-closed（全部 verdict 形态） ----------------
+
+    @pytest.mark.parametrize(
+        "maker",
+        [
+            lambda intake: (intake / "sess-0001").mkdir(),  # 会话子目录
+            lambda intake: (intake / "stray.bin").write_bytes(b"x"),  # 直接文件
+            lambda intake: (intake / "link").symlink_to(intake / "target"),  # 内部链接
+        ],
+        ids=["session_dir", "stray_file", "inner_symlink"],
+    )
+    def test_intake_content_rejected_without_db(self, tmp_path, monkeypatch, maker) -> None:
+        """无 db：staging/intake 内任何文件/目录/符号链接 → 拒绝（NEW_EMPTY 前置）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        self._full_managed_layout(paths)
+        maker(Path(paths.real_data_root) / "staging" / "intake")
+        with pytest.raises(CommerceOpsError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_target_content"
+
+    @pytest.mark.parametrize(
+        "maker",
+        [
+            lambda intake: (intake / "sess-0001").mkdir(),
+            lambda intake: (intake / "stray.bin").write_bytes(b"x"),
+        ],
+        ids=["session_dir", "stray_file"],
+    )
+    def test_intake_content_rejected_unmigrated_db_file(
+        self, tmp_path, monkeypatch, maker
+    ) -> None:
+        """空 SQLite 文件 + intake 内容 → 拒绝（空 db 幂等引导不再吞掉文件侧内容）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        paths.initialize()
+        conn = sqlite3.connect(database.path)
+        conn.close()
+        maker(Path(paths.real_data_root) / "staging" / "intake")
+        with pytest.raises(CommerceOpsError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_target_content"
+
+    @pytest.mark.parametrize(
+        "maker",
+        [
+            lambda intake: (intake / "sess-0001").mkdir(),
+            lambda intake: (intake / "stray.bin").write_bytes(b"x"),
+        ],
+        ids=["session_dir", "stray_file"],
+    )
+    def test_intake_content_rejected_schema_without_run(
+        self, tmp_path, monkeypatch, maker
+    ) -> None:
+        """db 有表无 run（原 fail-open 形态）：intake 会话暂存内容必须拒绝。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        maker(Path(paths.real_data_root) / "staging" / "intake")
+        with pytest.raises(CommerceOpsError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_target_content"
+
+    @pytest.mark.parametrize(
+        "maker",
+        [
+            lambda intake: (intake / "sess-0001").mkdir(),
+            lambda intake: (intake / "stray.bin").write_bytes(b"x"),
+        ],
+        ids=["session_dir", "stray_file"],
+    )
+    def test_matching_run_with_intake_content_rejected(
+        self, tmp_path, monkeypatch, maker
+    ) -> None:
+        """MATCHING_RUN：单 run 目标混入 intake 会话暂存内容 → 拒绝（不与交互
+        入库运行态混用；即使 run evidence 完全匹配也必须拒绝）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation()
+        self._seed_run(database, expectation)
+        maker(Path(paths.real_data_root) / "staging" / "intake")
+        with pytest.raises(CommerceOpsError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_target_content"
+
+    # ---------------- intake 占位 / 未知 staging 条目 ----------------
+
+    def test_intake_bucket_symlink_rejected(self, tmp_path, monkeypatch) -> None:
+        """staging/intake 自身是符号链接 → 既有更严格 target_symlink（lstat 不跟随）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        self._full_managed_layout(paths)
+        outside = Path(paths.real_data_root) / ".." / "outside"
+        outside.mkdir(exist_ok=True)
+        (Path(paths.real_data_root) / "staging" / "intake").rmdir()
+        (Path(paths.real_data_root) / "staging" / "intake").symlink_to(outside, target_is_directory=True)
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "target_symlink"
+
+    def test_intake_bucket_regular_file_placeholder_rejected(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """staging/intake 被普通文件占位 → not_a_directory（非目录占位 fail-closed）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        self._full_managed_layout(paths)
+        (Path(paths.real_data_root) / "staging" / "intake").rmdir()
+        (Path(paths.real_data_root) / "staging" / "intake").write_bytes(b"not-a-dir")
+        with pytest.raises(CommerceOpsError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "not_a_directory"
+
+    def test_intake_only_staging_rejected(self, tmp_path, monkeypatch) -> None:
+        """“仅 intake、无 revisions” 不可能是 initialize() 引导产物 → 拒绝。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        (Path(paths.real_data_root) / "staging" / "intake").mkdir(parents=True)
+        with pytest.raises(CommerceOpsError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_target_content"
+
+    def test_unknown_staging_root_entry_rejected_without_db(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """无 db：staging 顶层未知条目（非受管名称）→ 既有 unknown_target_content。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        self._full_managed_layout(paths)
+        (Path(paths.real_data_root) / "staging" / "rogue.bin").write_bytes(b"x")
+        with pytest.raises(CommerceOpsError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_target_content"
+
+    def test_unknown_staging_root_entry_rejected_in_matching_run(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """MATCHING_RUN：staging 顶层未知条目仍拒绝（未知 staging 校验不变）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation()
+        self._seed_run(database, expectation)
+        (Path(paths.real_data_root) / "staging" / "rogue.bin").write_bytes(b"x")
+        with pytest.raises(CommerceOpsError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_target_content"
