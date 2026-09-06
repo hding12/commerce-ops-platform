@@ -440,4 +440,4 @@ Stage 7 Barrier 即 V2 最终验收：任何一项不通过，不执行 `enable-
 
 ## 12. 立即下一步
 
-Stage 0 至 Stage 3 已通过 Codex 严格验收，累计 Stage Gate 能力进度为 50%；Stage 4 Barrier 尚未通过。截至 2026-09-06，S4-01 媒体领域收敛已由 Codex 验收并合入 `main`（主线提交范围 `1b358cf..d3701a6`），顶层子项 24/39；本轮主线回归：commerce-ops `3704 passed`、product-core app `236 passed`、product-core tool `1427 passed, 1 skipped`，仅既有弃用警告。S4-01 完成不代表 Stage 4 Barrier 已通过。下一步为 S4-02 媒体 Application/API（媒体状态合同已冻结，S4-03 中文图片管理页与其写集拆分后可按串行屏障并行）；AI 仍不得直接修改正式商品、成本、价格、库存或发布决定。
+Stage 0 至 Stage 3 已通过 Codex 严格验收，累计 Stage Gate 能力进度为 50%；Stage 4 Barrier 尚未通过。截至 2026-09-06，S4-01 媒体领域收敛已由 Codex 验收并合入 `main`（功能提交：S4-01A `93c4e4e`/`0b51458`、S4-01B `bce111a`/`0a285c7`、S4-01C `27971c3`/`c27143b`/`f450552`），顶层子项 24/39；本轮主线回归：commerce-ops `3704 passed`、product-core app `236 passed`、product-core tool `1427 passed, 1 skipped`，仅既有弃用警告。S4-01 完成不代表 Stage 4 Barrier 已通过。下一步为 S4-02 媒体 Application/API（媒体状态合同已冻结，S4-03 中文图片管理页与其写集拆分后可按串行屏障并行）；AI 仍不得直接修改正式商品、成本、价格、库存或发布决定。

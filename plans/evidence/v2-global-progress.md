@@ -72,7 +72,7 @@ Stage 2 Barrier：commerce-ops `2230 passed`；product-core app `236 passed`；p
 
 | 子项 | 内容 | 状态 | 验收证据 |
 | --- | --- | --- | --- |
-| S4-01 | 媒体领域收敛（Variant 有序详情图纯领域操作、Hero 版本状态机、HeroVersionRepository Port + SQLite CAS Adapter） | 已完成 | 主线提交范围 `1b358cf..d3701a6`：任务定义 `1b358cf`/`4d9740f`/`d3701a6`；S4-01A `93c4e4e`/`0b51458`；S4-01B `bce111a`/`0a285c7`；S4-01C `27971c3`/`c27143b`/`f450552` |
+| S4-01 | 媒体领域收敛（Variant 有序详情图纯领域操作、Hero 版本状态机、HeroVersionRepository Port + SQLite CAS Adapter） | 已完成 | 功能提交清单：S4-01A `93c4e4e`/`0b51458`；S4-01B `bce111a`/`0a285c7`；S4-01C `27971c3`/`c27143b`/`f450552`（不含任务合同提交） |
 | S4-02 | 媒体 Application/API | 未完成 | 下一步 |
 | S4-03 | 中文图片管理页 | 未完成 | 等待 S4-02 |
 
