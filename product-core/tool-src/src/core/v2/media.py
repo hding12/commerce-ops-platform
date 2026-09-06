@@ -38,6 +38,8 @@
 - 非法索引（非 int、bool、负数、越界，或列表为空时任意索引）→
   ``InvalidArgumentError``，reason ``invalid_index``。
 - 批量显式目标为空序列 → ``InvalidArgumentError``（reason ``empty_target``）；
+  含重复 ``variant_id`` → ``InvalidArgumentError``（reason
+  ``duplicate_variant``，重复属集合形状错误，先于逐目标未知/归档检查）；
   默认“全部活动”目标解析为空集（构造性合法 Product 恒含 ≥1 个有效活动
   Variant，属防御分支）→ ``InvalidStateError``（reason
   ``no_active_variants``）。
@@ -65,6 +67,7 @@ REASON_VARIANT_ARCHIVED: Final[str] = "variant_archived"
 REASON_STYLE_ARCHIVED: Final[str] = "style_archived"
 REASON_INVALID_INDEX: Final[str] = "invalid_index"
 REASON_EMPTY_TARGET: Final[str] = "empty_target"
+REASON_DUPLICATE_VARIANT: Final[str] = "duplicate_variant"
 REASON_NO_ACTIVE_VARIANTS: Final[str] = "no_active_variants"
 
 #: 固定公开 message（不含任何用户输入/内容；保持稳定便于消费方匹配）。
@@ -86,6 +89,8 @@ _MSG_IDS_TYPE: Final[str] = \
     "variant ids must be an iterable of variant id strings"
 _MSG_EMPTY_TARGET: Final[str] = \
     "apply detail media requires at least one target variant"
+_MSG_DUPLICATE_VARIANT: Final[str] = \
+    "variant ids must not contain duplicate variant ids"
 _MSG_NO_ACTIVE_VARIANTS: Final[str] = \
     "product has no active variant to apply detail media to"
 
@@ -302,7 +307,9 @@ def apply_detail_media_to_active_variants(
       Style 遮蔽的子项与归档 Variant **永不触碰**。目标为空集（结构不变量
       下不可达的防御分支）抛 ``InvalidStateError``
       （reason ``no_active_variants``）。
-    - ``variant_ids`` 提供显式目标序列：必须非空且每个 id 都必须解析为有效
+    - ``variant_ids`` 提供显式目标序列：必须非空且**不得含重复 variant_id**
+      （重复 → ``InvalidArgumentError``，reason ``duplicate_variant``，不静默
+      去重；重复检测先于逐目标未知/归档检查）；每个 id 都必须解析为有效
       活动 Variant（未知/归档按单目标同款固定错误 fail-closed）；显式空序列
       抛 ``InvalidArgumentError``（reason ``empty_target``）。调用方用显式
       集合表达“把列表应用到这些活动 Variant”（S4-02 Application 以商品快照
@@ -329,15 +336,27 @@ def apply_detail_media_to_active_variants(
         if not ids:
             raise InvalidArgumentError(_MSG_EMPTY_TARGET, field="variant_ids",
                                        details={"reason": REASON_EMPTY_TARGET})
-        targets = []
+        # 集合形状检查（类型 + 重复）先于逐目标语义检查，fail-closed：
+        # 重复 variant_id 拒绝（不静默去重），错误不回显任何 id 正文。
+        seen: set[str] = set()
         for raw_id in ids:
             if not isinstance(raw_id, str):
                 raise InvalidArgumentError(_MSG_ID_TYPE, field="variant_id",
                                            details={
                                                "reason": REASON_INVALID_TYPE})
+            if raw_id in seen:
+                raise InvalidArgumentError(_MSG_DUPLICATE_VARIANT,
+                                           field="variant_ids",
+                                           details={
+                                               "reason":
+                                                   REASON_DUPLICATE_VARIANT})
+            seen.add(raw_id)
+        targets = []
+        for raw_id in ids:
             style_item, variant_item = _locate(product, raw_id)
             _require_editable(style_item, variant_item)
             targets.append((style_item, variant_item))
+    # 重复已在上方拒绝：variant_id 在 Product 内唯一，映射不再依赖去重。
     replacement_by_id = {
         variant.variant_id: _variant_with_media(variant, media)
         for _style, variant in targets
@@ -357,6 +376,7 @@ def apply_detail_media_to_active_variants(
 
 
 __all__ = [
+    "REASON_DUPLICATE_VARIANT",
     "REASON_EMPTY_TARGET",
     "REASON_INVALID_INDEX",
     "REASON_INVALID_TYPE",

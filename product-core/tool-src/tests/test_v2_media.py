@@ -50,6 +50,7 @@ from core.v2 import (
     set_variant_detail_media,
 )
 from core.v2.media import (
+    REASON_DUPLICATE_VARIANT,
     REASON_EMPTY_TARGET,
     REASON_INVALID_INDEX,
     REASON_INVALID_TYPE,
@@ -486,6 +487,30 @@ def test_batch_empty_explicit_target_fails_closed() -> None:
     assert product_to_json(p) == before  # 失败不产生任何写入。
 
 
+def test_batch_rejects_duplicate_variant_ids_fail_closed() -> None:
+    p = rich_product()
+    before = product_to_json(p)
+    # 合法活动 id 重复：拒绝且不静默去重（fixed field/reason/message）。
+    for duplicated in (("v-1", "v-1"), ("v-8", "v-1", "v-8"),
+                       ("v-2", "v-1", "v-2", "v-8")):
+        with pytest.raises(InvalidArgumentError) as exc:
+            apply_detail_media_to_active_variants(
+                p, (ref(1),), variant_ids=duplicated)
+        assert exc.value.field == "variant_ids"
+        assert exc.value.details["reason"] == REASON_DUPLICATE_VARIANT
+        assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+        assert product_to_json(p) == before
+    # 重复属集合形状错误：先于逐目标未知/归档检查（确定性顺序）。
+    for duplicated in (("ghost", "ghost"), ("v-3", "v-3"),
+                       ("v-9", "v-9", "v-1")):
+        with pytest.raises(InvalidArgumentError) as exc:
+            apply_detail_media_to_active_variants(
+                p, (ref(1),), variant_ids=duplicated)
+        assert exc.value.field == "variant_ids"
+        assert exc.value.details["reason"] == REASON_DUPLICATE_VARIANT
+        assert product_to_json(p) == before
+
+
 def test_batch_unknown_or_archived_target_fails_closed() -> None:
     p = rich_product()
     cases = (
@@ -678,6 +703,13 @@ def test_public_errors_never_echo_sensitive_content() -> None:
         lambda: apply_detail_media_to_active_variants(
             secret_product, (secret_media,),
             variant_ids=(secret_variant_id,)),
+        # 重复目标同样不回显任何 id 正文。
+        lambda: apply_detail_media_to_active_variants(
+            secret_product, (secret_media,),
+            variant_ids=("v-1", "v-1")),
+        lambda: apply_detail_media_to_active_variants(
+            secret_product, (secret_media,),
+            variant_ids=(secret_variant_id, secret_variant_id)),
     ]
     for failing_call in cases:
         with pytest.raises(DomainError) as exc:
