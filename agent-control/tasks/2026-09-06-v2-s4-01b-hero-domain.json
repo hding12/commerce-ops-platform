@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-06-v2-s4-01b-hero-domain",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s4-01b-hero-domain",
+  "objective": "建立 V2 主图版本纯领域状态机与不可变快照合同，复用 Stage 3 已冻结的名称和绑定规则，明确 DRAFT 可不完整、READY 后不可变、ARCHIVED 仅整理状态且无当前/激活概念。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/media/__init__.py",
+    "commerce-ops/src/commerce_ops/application/media/hero.py",
+    "commerce-ops/tests/test_media_hero_domain.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/commerce_ops/application/product/hero.py",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s401b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s401b-secrets commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_hero_domain.py commerce-ops/tests/test_product_hero_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 设计 10.3、Stage 3 application.product.hero 与 SQLite hero_versions/hero_version_bindings 冻结合同；不得复制或改写 Stage 3 名称规则、name_key 算法和 HeroVersionBinding 定义。",
+    "新增纯 Application 领域合同，状态精确为 DRAFT/READY/ARCHIVED；DRAFT 允许不完整并可改名/设置或移除每 Variant 单条绑定，转 READY 时必须由调用方显式提供活动 variant_id 集合并要求恰好全量覆盖。",
+    "READY 与 ARCHIVED 记录不可原地改名、改绑定或回退；READY 只能归档；READY/ARCHIVED 可显式克隆为新 DRAFT，使用新的 version_id、名称、创建者和时间，复用绑定但不复制媒体 Blob。",
+    "不存在 active/current/default 状态、激活或切换函数；归档不删除绑定，不表示渠道禁用；新增 Variant 后旧 READY 的兼容性由显式覆盖检查派生，不修改历史版本。",
+    "版本名和 name_key 必须直接复用 application.product.hero 的公开校验/派生；同 Product 名称不区分大小写唯一属于后续 Repository，不在纯领域内扫描外部集合。错误码稳定且不回显名称、actor、variant_id、SHA 正文。",
+    "对象不可变、时间必须 timezone-aware 并规范为 UTC、绑定顺序确定且 variant_id 唯一；测试覆盖正常状态迁移、部分 DRAFT、重复/缺失/多余绑定、非法回退、克隆和输入不变性。",
+    "不得增加 IO、SQLite、文件、网络、Web、CLI 或渠道依赖；只生成一个 allowlist 提交并报告测试、越界及敏感边界。"
+  ]
+}

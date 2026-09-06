@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-06-v2-s4-01a-detail-media-domain",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s4-01a-detail-media-domain",
+  "objective": "建立 Product V2 变体详情图的纯领域操作：有序设置、替换、重排与批量应用，同时保持不可变 Product、现有序列化合同和稳定错误边界。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "product-core/tool-src/src/core/v2/media.py",
+    "product-core/tool-src/src/core/v2/__init__.py",
+    "product-core/tool-src/tests/test_v2_media.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/**",
+    "product-core/app-src/**",
+    "product-core/tool-src/src/core/media_control/**",
+    "product-core/tool-src/src/core/v2/models.py",
+    "product-core/tool-src/src/core/v2/serialization.py",
+    "product-core/tool-src/src/core/product_types/**",
+    "plans/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "cd product-core && env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s401a-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s401a-secrets .venv/bin/python -m pytest -q -p no:cacheprovider tool-src/tests/test_v2_media.py tool-src/tests/test_v2_models.py tool-src/tests/test_v2_serialization.py tool-src/tests/test_v2_product_validator.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根 AGENTS.md、product-core/AGENTS.md、V2 设计 10.1-10.4、core.v2 现有 Product/Style/Variant/MediaRef 合同；不得采用旧 media_control 的 listing/color/size bucket 或 active hero 语义。",
+    "新增纯内存、无 IO 的 Product V2 详情图操作，至少覆盖：按 variant_id 设置完整有序列表、按索引替换、from_index/to_index 重排、把同一有序列表显式应用到全部活动 Variant；返回新 Product，输入对象保持深度等价。",
+    "同一 MediaRef 可被多个 Variant 复用；保持调用方给定顺序与重复项，不隐式去重、排序、改名或生成媒体事实；归档 Style/Variant 不被批量应用修改。",
+    "未知/归档 Variant、非法索引、空批量目标和错误类型 fail-closed，使用 core.v2 稳定 DomainError/InvalidArgumentError 与固定 field/reason，公开错误不回显 product_key、variant_id、文件名或 SHA 正文。",
+    "不得改变 Product/Style/Variant/MediaRef 既有构造、canonical serialization 或 Product Type Validator；测试证明嵌套对象除目标详情图外逐项保持、重排刷新所需顺序可序列化往返保持。",
+    "只生成一个 allowlist 提交；报告命令、退出码、越界检查以及未访问敏感/生产路径声明。"
+  ]
+}
