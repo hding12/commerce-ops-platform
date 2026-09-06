@@ -17,8 +17,10 @@ secrets / 日志 / 媒体文件 / 环境变量）：
   created_at/内部 asset_id/路径（不存在这些构造参数）；repr 恒为 ``<redacted>``。
 - ``GalleryRegistrationRequest``：不携带 created_at / bytes / Path / Repository；
   含 mutation_id/operation/context/product_key/sha256/basename/image_format/
-  width/height/byte_size；operation 冻结为 ``media.gallery.register``；构造校验与
-  repr 脱敏。``GalleryRegistrationResult`` / ``GalleryAssetView`` /
+  width/height/byte_size；operation 冻结为 ``media.gallery.register``；
+  **独立要求** ``context.idempotency_key`` 非空（直接构造无 key 在提交器前稳定
+  ``InvalidArgumentError``/``idempotency_key_missing``）；构造校验与 repr 脱敏。
+- ``GalleryRegistrationResult`` / ``GalleryAssetView`` /
   ``GalleryUploadResult`` 构造校验、UTC 规范化与 ``to_public`` 安全投影。
 - ``MediaContent``：read 内部结果只承载 bytes；repr 脱敏且**无通用公开 JSON
   序列化**（``as_public`` 拒绝）。
@@ -34,10 +36,12 @@ secrets / 日志 / 媒体文件 / 环境变量）：
   返回类型违约 → ``InvalidStateError``（blob_sha_mismatch）且**不提交**；submitter
   类型/身份违约 fail-closed；submitter 错误原样透传且**不删除已落盘 Blob**；
   product query 返回类型违约 fail-closed。
-- 查询服务：``list``/``read`` 先查 READ 能力并确认 product 存在；list 排序透传、
-  投影剔除 actor/产品绑定；read 先经 Repository 验证关联再读 Blob（缺关联**不探测
-  Blob**）、缺 Blob fail-closed、返回 ``MediaContent``；Viewer/缺 product/坏参数
-  零存储 IO。
+- 查询服务：``list``/``read`` 先查 READ 能力并确认 product 存在；list 逐项核对
+  ``product_key`` 归属、排序透传、投影剔除 actor/产品绑定；read 先经 Repository
+  验证关联且 ``asset.product_key``/``asset.sha256`` 与请求一致（任一漂移 → 固定
+  ``InvalidStateError``/``gallery_repository_invalid`` 且**不探测 Blob**，防跨
+  商品内容泄露）、缺 Blob fail-closed、返回 ``MediaContent``；Viewer/缺 product/
+  坏参数零存储 IO。
 - 错误脱敏：任何动态 basename / product_key / mutation_id / sha / actor / 内容 /
   时间正文不进入公开错误、``str`` 与 ``repr``；结果/请求/视图 ``repr`` 恒为
   ``<redacted>``。
@@ -121,6 +125,7 @@ def sha_tag(seed: int) -> str:
 
 def asset(
     *,
+    product_key: str = _KEY,
     sha256: str = sha_tag(1),
     basename: str = "foto-principal.jpg",
     image_format: str = "jpeg",
@@ -131,7 +136,7 @@ def asset(
     created_at: dt.datetime = T0,
 ) -> ProductGalleryAsset:
     return ProductGalleryAsset(
-        product_key=_KEY,
+        product_key=product_key,
         sha256=sha256,
         basename=basename,
         image_format=image_format,
@@ -763,6 +768,28 @@ def test_registration_result_validated_and_public() -> None:
     }
 
 
+def test_registration_request_requires_idempotency_key_independently() -> None:
+    """请求构造独立要求非空 Idempotency-Key（不依赖 GalleryUploadCommand）。"""
+    no_key = ctx(idempotency_key=None)
+    with pytest.raises(InvalidArgumentError) as exc:
+        _registration_request(context=no_key)
+    assert exc.value.details == {"field": "idempotency_key",
+                                 "reason": "idempotency_key_missing"}
+    # 公开错误不回显任何动态值。
+    public = str(exc.value.to_public())
+    for leaked in (_KEY, _MUTATION, sha_of(CONTENT), "foto-principal.jpg",
+                   "alice"):
+        assert leaked not in public
+
+
+def test_upload_service_request_always_carries_the_command_idempotency_key() -> None:
+    """服务构造的请求透传命令的幂等键（命令层已保证非空）。"""
+    service, fakes = build_upload_ports()
+    service.upload(command(context=ctx(idempotency_key="idem-abc-123")))
+    request = fakes["submitter"].requests[0]
+    assert request.context.idempotency_key == "idem-abc-123"
+
+
 def test_asset_view_projection_drops_actor_and_to_public() -> None:
     item = asset(created_by="alice-内部", basename="foto-内部.jpg")
     view = GalleryAssetView.from_asset(item)
@@ -1212,6 +1239,33 @@ def test_list_repository_type_breach_fails_closed() -> None:
     assert exc.value.details["reason"] == "gallery_repository_invalid"
 
 
+def test_list_rejects_foreign_product_asset_fails_closed() -> None:
+    """list 逐项核对归属：返回其它 product 的素材行 → 固定漂移错误（零 Blob IO）。"""
+    repo = MemoryGalleryRepository()
+    repo.list_returns = (asset(product_key="otro-producto", sha256=sha_tag(2)),)
+    service, fakes = build_query_ports(gallery=repo)
+    with pytest.raises(InvalidStateError) as exc:
+        service.list(_KEY, ctx())
+    assert exc.value.details == {"field": "gallery",
+                                 "reason": "gallery_repository_invalid"}
+    assert fakes["gallery"].list_calls == [_KEY]
+    assert fakes["blobs"].get_calls == []
+
+
+def test_list_rejects_mixed_foreign_asset_even_when_requested_product_exists() -> None:
+    """同一次 list 里混入其它 product 的行也必须整体 fail-closed。"""
+    repo = MemoryGalleryRepository()
+    repo.list_returns = (
+        asset(sha256=sha_tag(1)),
+        asset(product_key="otro-producto", sha256=sha_tag(2)),
+    )
+    service, fakes = build_query_ports(gallery=repo)
+    with pytest.raises(InvalidStateError) as exc:
+        service.list(_KEY, ctx())
+    assert exc.value.details["reason"] == "gallery_repository_invalid"
+    assert fakes["blobs"].get_calls == []
+
+
 def test_list_rejects_bad_product_key_before_any_io() -> None:
     service, fakes = build_query_ports()
     with pytest.raises(InvalidArgumentError):
@@ -1336,6 +1390,36 @@ def test_read_repository_type_breach_fails_closed() -> None:
         service.read(_KEY, sha_tag(1), ctx())
     assert exc.value.details["reason"] == "gallery_repository_invalid"
     assert fakes["blobs"].get_calls == []  # 违约对象不算关联 → 不探测 Blob
+
+
+def test_read_rejects_foreign_product_asset_without_probing_blob() -> None:
+    """read 漂移防护：返回归属其它 product 的素材 → 固定错误且绝不读取 Blob。"""
+    repo = MemoryGalleryRepository()
+    repo.get_returns = asset(product_key="otro-producto", sha256=sha_tag(1))
+    blobs = MemoryBlobs()
+    blobs.blobs[sha_tag(1)] = CONTENT  # Blob 存在；若被探测则会命中——必须零探测
+    service, fakes = build_query_ports(gallery=repo, blobs=blobs)
+    with pytest.raises(InvalidStateError) as exc:
+        service.read(_KEY, sha_tag(1), ctx())
+    assert exc.value.details == {"field": "gallery",
+                                 "reason": "gallery_repository_invalid"}
+    assert fakes["gallery"].get_calls == [(_KEY, sha_tag(1))]
+    assert fakes["blobs"].get_calls == []
+
+
+def test_read_rejects_asset_sha_drift_without_probing_blob() -> None:
+    """read 漂移防护：返回素材 sha256 与请求不符 → 固定错误且绝不读取 Blob。"""
+    repo = MemoryGalleryRepository()
+    repo.get_returns = asset(product_key=_KEY, sha256=sha_tag(2))
+    blobs = MemoryBlobs()
+    blobs.blobs[sha_tag(2)] = CONTENT
+    service, fakes = build_query_ports(gallery=repo, blobs=blobs)
+    with pytest.raises(InvalidStateError) as exc:
+        service.read(_KEY, sha_tag(1), ctx())
+    assert exc.value.details == {"field": "gallery",
+                                 "reason": "gallery_repository_invalid"}
+    assert fakes["gallery"].get_calls == [(_KEY, sha_tag(1))]
+    assert fakes["blobs"].get_calls == []
 
 
 def test_read_repository_storage_error_passes_through() -> None:

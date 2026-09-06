@@ -161,6 +161,10 @@ _MSG_GALLERY_LIST_TYPE: Final[str] = \
     "the gallery repository returned an invalid listing"
 _MSG_GALLERY_GET_TYPE: Final[str] = \
     "the gallery repository returned an invalid asset value"
+_MSG_GALLERY_PRODUCT_DRIFT: Final[str] = \
+    "the gallery repository returned an asset bound to a different product"
+_MSG_GALLERY_SHA_DRIFT: Final[str] = \
+    "the gallery repository returned a different asset than requested"
 _MSG_ASSET_MISSING: Final[str] = \
     "the requested product has no gallery asset with that identifier"
 _MSG_BLOB_MISSING: Final[str] = \
@@ -376,8 +380,11 @@ class GalleryRegistrationRequest:
     ``image_format``/``width``/``height``/``byte_size``。
 
     **不携带 created_at**：首次提交时间由 SQLite 提交器在首次提交时生成并持久化，
-    幂等重放返回原记录（重试不因时钟变化形成请求冲突）。**不含** bytes/Path/
-    Repository/角色/顺序。``repr`` 恒为 ``<redacted>``。
+    幂等重放返回原记录（重试不因时钟变化形成请求冲突）。
+    ``context.idempotency_key`` 必须非空（请求本身独立要求，不依赖命令层校验）：
+    缺 key 直接构造在提交器之前稳定 ``InvalidArgumentError``
+    （reason ``idempotency_key_missing``），保证提交器可依赖幂等键做重放判定。
+    **不含** bytes/Path/Repository/角色/顺序。``repr`` 恒为 ``<redacted>``。
     """
 
     mutation_id: str
@@ -407,6 +414,9 @@ class GalleryRegistrationRequest:
     ) -> None:
         if not isinstance(context, ExecutionContext):
             raise _invalid("context", _REASON_REQUEST_INVALID, _MSG_CONTEXT_TYPE)
+        if context.idempotency_key is None:
+            raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_MISSING,
+                           _MSG_IDEMPOTENCY_MISSING)
         object.__setattr__(self, "mutation_id",
                            clean_required_token(mutation_id, field="mutation_id"))
         object.__setattr__(self, "operation", _require_operation(operation))
@@ -850,8 +860,13 @@ class GalleryQueryService:
     - ``existence``：``ProductExistenceQuery``（Product 存在性只读查询）。
 
     ``list``/``read`` 都先检查 ``Capability.READ`` 并确认 Product 存在，再访问
-    Gallery 存储；``read`` **先**经 Repository 验证该 Product 确实关联素材，缺失
-    关联不得探测 Blob，缺 Blob fail-closed。查询不调用维护写门禁、不写任何存储。
+    Gallery 存储；存储返回的素材**逐项核对归属**：``list`` 要求每个元素
+    ``product_key`` 与请求一致，``read`` 要求 ``asset.product_key`` 与
+    ``asset.sha256`` 都与请求一致，任一漂移抛固定 ``InvalidStateError``
+    （reason ``gallery_repository_invalid``）；``read`` **先**经 Repository
+    验证该 Product 确实关联素材且身份不漂移，才允许探测 Blob（缺关联/漂移不
+    探测 Blob，缺 Blob fail-closed），防止跨商品内容泄露。查询不调用维护写门禁、
+    不写任何存储。
     """
 
     __slots__ = ("_gallery", "_media_blobs", "_existence")
@@ -878,9 +893,10 @@ class GalleryQueryService:
         """列出指定 Product 的全部正式素材（安全公开投影，顺序透传存储）。
 
         先检查 READ 能力并确认 Product 存在，再经 ``ProductGalleryRepository.list``
-        读取；返回按存储排序（``created_at``、``sha256`` 升序）逐项投影的不可变
-        tuple（空 tuple = 尚无素材）。存储返回类型违约 fail-closed。
-        """
+        读取；每个元素必须归属该 Product（``product_key`` 漂移 → 固定
+        ``InvalidStateError``/``gallery_repository_invalid``）。返回按存储排序
+        （``created_at``、``sha256`` 升序）逐项投影的不可变 tuple（空 tuple =
+        尚无素材）。"""
         key = clean_required_token(product_key, field="product_key")
         self._require_read(context)
         self._require_product_exists(key)
@@ -895,9 +911,12 @@ class GalleryQueryService:
         """按 ``(product_key, sha256)`` 受控读取该 Product 关联素材的媒体 bytes。
 
         先检查 READ 能力并确认 Product 存在；随后**先用** Repository 验证该
-        Product 确实关联素材（缺失关联 → ``NotFoundError``，**不探测 Blob**）；
-        关联存在才调用 ``MediaBlobRepository.get``，缺 Blob fail-closed。媒体内容
-        只经内部 ``MediaContent`` 返回（无通用公开 JSON 序列化）。
+        Product 确实关联素材且身份不漂移（缺失关联 → ``NotFoundError``；
+        ``product_key``/``sha256`` 任一漂移 → ``InvalidStateError``/
+        ``gallery_repository_invalid``；漂移时**不探测 Blob**，防止跨商品内容
+        泄露）；关联与身份都成立才调用 ``MediaBlobRepository.get``，缺 Blob
+        fail-closed。媒体内容只经内部 ``MediaContent`` 返回（无通用公开 JSON
+        序列化）。
         """
         key = clean_required_token(product_key, field="product_key")
         asset_sha = _require_sha256(sha256)
@@ -939,7 +958,11 @@ class GalleryQueryService:
             )
 
     def _list_assets(self, product_key: str) -> tuple[ProductGalleryAsset, ...]:
-        """调用 Gallery 存储 list；序列/元素类型违约稳定 fail-closed。"""
+        """调用 Gallery 存储 list；序列/元素类型/归属违约稳定 fail-closed。
+
+        每个元素必须是 ``ProductGalleryAsset`` 且 ``product_key`` 与请求一致
+        （任一漂移抛固定 ``InvalidStateError``/``gallery_repository_invalid``），
+        防止跨商品列表内容泄露。"""
         listing = self._gallery.list(product_key)
         if isinstance(listing, (str, bytes)) \
                 or not isinstance(listing, Sequence):
@@ -950,10 +973,17 @@ class GalleryQueryService:
             if not isinstance(item, ProductGalleryAsset):
                 raise _state(_REASON_GALLERY_REPOSITORY_INVALID,
                              _MSG_GALLERY_LIST_TYPE, field="gallery")
+            if item.product_key != product_key:
+                raise _state(_REASON_GALLERY_REPOSITORY_INVALID,
+                             _MSG_GALLERY_PRODUCT_DRIFT, field="gallery")
         return items
 
     def _get_asset(self, product_key: str, sha256: str) -> ProductGalleryAsset:
-        """调用 Gallery 存储 get 验证关联；缺失/类型违约 fail-closed。"""
+        """调用 Gallery 存储 get 验证关联；缺失/类型/身份漂移 fail-closed。
+
+        返回的 ``ProductGalleryAsset`` 必须同时满足 ``product_key`` 与
+        ``sha256`` 与请求一致（任一漂移抛固定 ``InvalidStateError``/
+        ``gallery_repository_invalid`` 且**不探测 Blob**），防止跨商品内容泄露。"""
         asset = self._gallery.get(product_key, sha256)
         if asset is None:
             raise NotFoundError(
@@ -964,6 +994,12 @@ class GalleryQueryService:
         if not isinstance(asset, ProductGalleryAsset):
             raise _state(_REASON_GALLERY_REPOSITORY_INVALID,
                          _MSG_GALLERY_GET_TYPE, field="gallery")
+        if asset.product_key != product_key:
+            raise _state(_REASON_GALLERY_REPOSITORY_INVALID,
+                         _MSG_GALLERY_PRODUCT_DRIFT, field="gallery")
+        if asset.sha256 != sha256:
+            raise _state(_REASON_GALLERY_REPOSITORY_INVALID,
+                         _MSG_GALLERY_SHA_DRIFT, field="gallery")
         return asset
 
     def _get_blob(self, sha256: str) -> bytes:
