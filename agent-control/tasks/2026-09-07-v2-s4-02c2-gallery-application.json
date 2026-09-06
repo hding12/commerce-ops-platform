@@ -1,0 +1,46 @@
+{
+  "task_id": "2026-09-07-v2-s4-02c2-gallery-application",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02c2-gallery-application",
+  "objective": "实现 Product Gallery 上传与查询 Application 服务：确定性解码/门槛校验、内容寻址 Blob 幂等落盘、原子素材登记提交 Port、Gallery 列表与受控媒体读取，不直接依赖 SQLite/Web。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/media/assets.py",
+    "commerce-ops/src/commerce_ops/application/media/gallery_service.py",
+    "commerce-ops/tests/test_media_asset_contracts.py",
+    "commerce-ops/tests/test_media_gallery_service.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/media/__init__.py",
+    "commerce-ops/src/commerce_ops/application/media/detail_service.py",
+    "commerce-ops/src/commerce_ops/application/media/hero.py",
+    "commerce-ops/src/commerce_ops/application/media/hero_service.py",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402c2-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402c2-secrets commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_gallery_service.py commerce-ops/tests/test_media_asset_contracts.py commerce-ops/tests/test_media_blob_repository.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 10.1-10.4、application.media.assets、MediaBlobRepository、ExecutionContext/Capability/维护门禁和 product-ingest.media 的公开解码能力；只定义 Application 最小 Port，不导入 product_ingest、Pillow、infrastructure 或 Web 实现。",
+    "定义不可变 GalleryUploadCommand：ExecutionContext、mutation_id、product_key、basename、content bytes；要求非空 Idempotency-Key，repr 永久脱敏，禁止客户端传 sha/格式/尺寸/created_at/内部 asset_id/路径。空内容与非法 basename 在任何 IO 前稳定拒绝。",
+    "定义 runtime_checkable GalleryImageProbe Port，输入 bytes，输出只含稳定 image_format/width/height 的不可变事实；解码失败/格式不支持由实现抛稳定 ValidationFailedError。Application 不复制 Pillow 解码规则。",
+    "在 assets.py 最小新增 gallery_dimensions_issue(width, height) 纯函数，并让既有 gallery_entry_issue(asset) 委托它，保持原行为/导出兼容；上传服务据 probe 事实直接调用尺寸函数，不伪造 created_at 或临时正式 Asset。",
+    "固定写流程：Capability.PRODUCT_WRITE 与维护门禁在任何读写前；经 ProductExistenceQuery 确认 product 存在；调用 probe；调用 gallery_dimensions_issue，横图或最小边不足以明确稳定中文可映射 reason 阻断；计算内容 SHA；调用 MediaBlobRepository.put 并校验返回 SHA；最后恰调用一次 GalleryMutationSubmitter。",
+    "GalleryRegistrationRequest 不携带 created_at：包含 mutation_id、operation、context、product_key、sha256、basename、image_format、width/height/byte_size；后续 SQLite submitter 在首次提交时生成并持久化 created_at，幂等重放返回原记录，避免重试因时钟变化形成请求冲突。请求不含 bytes/Path/Repository。",
+    "Blob.put 发生在 SQLite 提交前且内容寻址幂等；提交失败允许留下无引用 Blob，后续 GC 可回收，不得删除可能被其它 Product 复用的 Blob。submitter 返回安全 GalleryRegistrationResult，服务核对身份；重放透传 replayed。",
+    "定义 GalleryQueryService：list(product_key, context) 先检查 READ 能力并确认 product 存在，再经 ProductGalleryRepository.list 返回安全素材公开投影；read(product_key, sha256, context) 必须先用 Repository.get 验证该 Product 确实关联素材，再调用 Blob.get，缺关联不得探测 Blob，缺 Blob fail-closed。",
+    "上传/查询结果可包含 Gallery 展示所需 basename、image_format、width/height/byte_size、受控 sha256 标识和 created_at；不含 bytes、路径、actor、Repository、异常或临时 ID。媒体 bytes 只由 read 的内部 MediaContent 结果返回，repr 脱敏且无通用公开 JSON 序列化。",
+    "错误使用既有 CommerceOpsError；依赖类型/返回身份违约、product/asset/blob 缺失、SHA 漂移、门槛失败均稳定且不回显动态输入。不得读取 latest Product Revision 正文，也不得生成 Product Revision。",
+    "测试使用合成 bytes/fake probe/blob/repository/submitter/product query，覆盖方图/竖图成功、横图/799 拒绝、800 通过、Viewer/维护门禁零 IO、product 缺失、probe 失败、Blob SHA 违约、submit/replay、列表排序透传、先关联后 Blob 读取、缺关联不探测、缺 Blob、错误/repr 脱敏与导入纯度。",
+    "实现保持聚焦，不复制现有 DTO/通用校验或加入 SQLite/Web；只生成一个 allowlist 提交，并报告测试、越界与敏感路径声明。"
+  ]
+}
