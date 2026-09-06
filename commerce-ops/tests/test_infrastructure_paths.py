@@ -23,6 +23,8 @@ from commerce_ops.infrastructure.paths import (
     DB_RELATIVE,
     MEDIA_BLOBS_RELATIVE,
     REVISIONS_RELATIVE,
+    STAGING_INTAKE_RELATIVE,
+    STAGING_RELATIVE,
     STAGING_REVISIONS_RELATIVE,
     DataPaths,
     create_directory,
@@ -57,6 +59,8 @@ def test_construction_has_no_filesystem_side_effects(tmp_path) -> None:
     _ = dp.revisions_root
     _ = dp.media_blobs_root
     _ = dp.staging_revisions_root
+    _ = dp.intake_staging_root
+    _ = dp.intake_session_root("isn-0001")
     _ = dp.real_data_root
     _ = dp.real_secrets_root
     assert not os.path.exists(dp.data_root)
@@ -73,6 +77,9 @@ def test_managed_layout_is_fixed_and_under_real_data_root(tmp_path) -> None:
     assert dp.staging_revisions_root == os.path.join(
         dp.real_data_root, STAGING_REVISIONS_RELATIVE
     )
+    assert dp.intake_staging_root == os.path.join(
+        dp.real_data_root, STAGING_INTAKE_RELATIVE
+    )
     # 全部受管路径都位于真实 data_root 之下
     for directory in dp.managed_dirs:
         assert os.path.commonpath([dp.real_data_root, directory]) == dp.real_data_root
@@ -87,6 +94,7 @@ def test_initialize_creates_managed_dirs_with_restrictive_modes(tmp_path) -> Non
         dp.media_blobs_root,
         os.path.dirname(dp.staging_revisions_root),  # staging
         dp.staging_revisions_root,
+        dp.intake_staging_root,
     }
     assert set(dp.managed_dirs) == expected
     assert os.path.isdir(dp.real_data_root)
@@ -121,7 +129,12 @@ def test_initialize_never_touches_secrets_root(tmp_path) -> None:
 
 def test_require_ready_fails_closed_before_initialize(tmp_path) -> None:
     dp = _paths(tmp_path)
-    for relative in (REVISIONS_RELATIVE, MEDIA_BLOBS_RELATIVE, STAGING_REVISIONS_RELATIVE):
+    for relative in (
+        REVISIONS_RELATIVE,
+        MEDIA_BLOBS_RELATIVE,
+        STAGING_REVISIONS_RELATIVE,
+        STAGING_INTAKE_RELATIVE,
+    ):
         with pytest.raises(ConfigurationError) as exc_info:
             dp.require_ready(relative)
         assert exc_info.value.public_code == "configuration_error"
@@ -136,6 +149,7 @@ def test_require_ready_returns_real_path_after_initialize(tmp_path) -> None:
     dp.initialize()
     assert dp.require_ready(REVISIONS_RELATIVE) == dp.revisions_root
     assert dp.require_ready(STAGING_REVISIONS_RELATIVE) == dp.staging_revisions_root
+    assert dp.require_ready(STAGING_INTAKE_RELATIVE) == dp.intake_staging_root
     assert dp.require_ready(MEDIA_BLOBS_RELATIVE) == dp.media_blobs_root
     assert dp.require_ready(os.path.dirname(DB_RELATIVE)) == os.path.dirname(dp.db_path)
 
@@ -257,6 +271,105 @@ def test_repr_does_not_leak_paths(tmp_path) -> None:
     rendered = repr(dp)
     assert str(tmp_path) not in rendered
     assert "data" not in rendered
+
+
+# --------------------------------------------------- intake 会话暂存解析（S3-04）
+
+
+def test_intake_session_root_resolves_under_staging_intake(tmp_path) -> None:
+    dp = _paths(tmp_path)
+    dp.initialize()
+    assert dp.require_ready(STAGING_INTAKE_RELATIVE) == dp.intake_staging_root
+    resolved = dp.intake_session_root("isn-0001")
+    assert resolved == os.path.join(dp.intake_staging_root, "isn-0001")
+    # 解析方法只返回路径，不创建目录
+    assert not os.path.exists(resolved)
+    assert os.path.dirname(resolved) == dp.intake_staging_root
+    assert os.path.commonpath([dp.real_data_root, resolved]) == dp.real_data_root
+
+
+def test_intake_session_root_accepts_valid_opaque_tokens(tmp_path) -> None:
+    dp = _paths(tmp_path)
+    for value in ("isn-0001", "ISN-0001", "a", "x.y_1", "a" * 256, "abc-1_2.3"):
+        assert dp.intake_session_root(value) == os.path.join(
+            dp.intake_staging_root, value
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "   ",
+        ".",
+        "..",
+        "../x",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a b",
+        " a",
+        "a\n",
+        "a\x00b",
+        "café",
+        "商品",
+        "-lead",
+        ".dotlead",
+        "a" * 257,
+    ],
+)
+def test_intake_session_root_rejects_unsafe_tokens_without_creating(tmp_path, value) -> None:
+    dp = _paths(tmp_path)
+    dp.initialize()
+    assert os.listdir(dp.intake_staging_root) == []
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        dp.intake_session_root(value)
+    error = exc_info.value
+    assert error.public_code == "invalid_argument"
+    # 解析失败零写副作用：即便 value 形如 "." / ".." 词法折叠到已存在祖先，
+    # intake 根下也不会新增任何条目（方法从不创建目录）
+    assert os.listdir(dp.intake_staging_root) == []
+
+
+def test_intake_session_root_reject_error_does_not_echo_input_or_path(tmp_path) -> None:
+    dp = _paths(tmp_path)
+    dp.initialize()
+    distinctive = "../etc/secret-name-xyz"
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        dp.intake_session_root(distinctive)
+    error = exc_info.value
+    text = f"{error} {error.to_public()}"
+    assert distinctive not in text
+    assert str(dp.intake_staging_root) not in text
+    assert str(dp.real_data_root) not in text
+
+
+def test_intake_session_root_rejects_non_string_and_no_write_side_effect(tmp_path) -> None:
+    dp = _paths(tmp_path)
+    dp.initialize()
+    before = sorted(os.listdir(dp.intake_staging_root))
+    for bad in (None, 42, b"isn-0001", ["x"]):
+        with pytest.raises(InvalidArgumentError) as exc_info:
+            dp.intake_session_root(bad)  # type: ignore[arg-type]
+        assert exc_info.value.details["reason"] in ("invalid_type", "empty", "invalid_token")
+    # 失败调用零写副作用：受管 intake 根无任何新增条目
+    assert sorted(os.listdir(dp.intake_staging_root)) == before
+
+
+def test_intake_session_root_does_not_touch_revision_staging_layout(tmp_path) -> None:
+    """新增 intake 布局不影响既有 revision staging 行为。"""
+    dp = _paths(tmp_path)
+    dp.initialize()
+    assert dp.require_ready(STAGING_REVISIONS_RELATIVE) == dp.staging_revisions_root
+    # 两者是 staging 下的独立同级目录（互不嵌套）
+    assert dp.intake_staging_root != dp.staging_revisions_root
+    assert os.path.dirname(dp.intake_staging_root) == os.path.dirname(
+        dp.staging_revisions_root
+    ) == os.path.join(dp.real_data_root, STAGING_RELATIVE)
+    assert os.path.basename(dp.staging_revisions_root) == "revisions"
+    assert os.path.basename(dp.intake_staging_root) == "intake"
+    # 已有 revision 暂存布局不受新增 intake 影响
+    assert sorted(os.listdir(dp.staging_revisions_root)) == []
 
 
 # ------------------------------------------------------------ 路径组件校验

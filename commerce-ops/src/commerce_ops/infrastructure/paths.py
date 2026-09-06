@@ -4,9 +4,10 @@
 
 - ``DataPaths`` 把**已校验**的 ``RuntimeConfig`` 展开为唯一真实布局：在真实
   data_root（``os.path.realpath`` 解析后）下固定为 ``db/commerce-ops.sqlite3``、
-  ``revisions``、``media-blobs``、``staging/revisions``。构造与只读属性**零文件系统
-  写副作用**；目录由显式 ``initialize()`` 创建（幂等、限制性权限 ``0o700``、创建后
-  fsync 父目录）。本模块**从不创建或写入 secrets_root**。
+  ``revisions``、``media-blobs``、``staging/revisions``、``staging/intake``。构造与只读属性
+  **零文件系统写副作用**；目录由显式 ``initialize()`` 创建（幂等、限制性权限 ``0o700``、创建后
+  fsync 父目录）。``intake_session_root`` 只做会话 token 校验与路径解析，**不创建目录**。
+  本模块**从不创建或写入 secrets_root**。
 - 真实路径再次校验：构造时解析 data_root / secrets_root 的真实路径，解析后相同或
   相互嵌套一律 fail-closed（``ConfigurationError``）；``require_ready`` 与目录创建
   前再次 lstat：受管根与受管后代**不得是符号链接**，不得出现文件占位；repo 使用的
@@ -47,6 +48,7 @@ REVISIONS_RELATIVE = "revisions"
 MEDIA_BLOBS_RELATIVE = "media-blobs"
 STAGING_RELATIVE = "staging"
 STAGING_REVISIONS_RELATIVE = os.path.join(STAGING_RELATIVE, "revisions")
+STAGING_INTAKE_RELATIVE = os.path.join(STAGING_RELATIVE, "intake")
 
 # initialize() 创建的全部受管目录（相对真实 data_root）
 _MANAGED_DIR_RELATIVES: tuple[str, ...] = (
@@ -55,6 +57,7 @@ _MANAGED_DIR_RELATIVES: tuple[str, ...] = (
     MEDIA_BLOBS_RELATIVE,
     STAGING_RELATIVE,
     STAGING_REVISIONS_RELATIVE,
+    STAGING_INTAKE_RELATIVE,
 )
 
 _DIR_MODE = 0o700
@@ -168,8 +171,27 @@ class DataPaths:
         return os.path.join(self._real_data_root, STAGING_REVISIONS_RELATIVE)
 
     @property
+    def intake_staging_root(self) -> str:
+        """Intake 会话暂存根：``staging/intake/``（非权威；子目录按 session_id 命名）。"""
+        return os.path.join(self._real_data_root, STAGING_INTAKE_RELATIVE)
+
+    def intake_session_root(self, session_id: object) -> str:
+        """安全解析单个 Intake Session 的暂存目录真实路径 ``staging/intake/<session_id>``。
+
+        ``session_id`` 按既有不透明 token 规则（``validate_opaque_ref``，模式
+        ``^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$``）校验：拒绝路径分隔符（``/`` ``\\`` ``:``）、
+        点段/目录遍历形态、空白、控制字符、非 ASCII 与超长值；``.`` / ``..`` 因不以字母数字
+        开头而天然被拒。本方法只做校验与路径拼接，**不创建目录、零写副作用**；目录由调用方在
+        具备受管布局后显式创建。公开错误（``invalid_argument``）不回显输入值或任何真实路径。
+        """
+        token = validate_opaque_ref(session_id, field="session_id")
+        return os.path.join(
+            self._real_data_root, STAGING_INTAKE_RELATIVE, token
+        )
+
+    @property
     def managed_dirs(self) -> tuple[str, ...]:
-        """initialize() 管理的全部目录真实路径（db、revisions、media-blobs、staging、staging/revisions）。"""
+        """initialize() 管理的全部目录真实路径（db、revisions、media-blobs、staging、staging/revisions、staging/intake）。"""
         return tuple(os.path.join(self._real_data_root, rel) for rel in _MANAGED_DIR_RELATIVES)
 
     # ---- 初始化与就绪检查 ----
@@ -190,7 +212,7 @@ class DataPaths:
         """校验受管目录就绪并返回真实路径；未初始化 / 符号链接 / 非目录 → ConfigurationError。
 
         ``relative`` **只接受固定受管相对路径集合**（``_MANAGED_DIR_RELATIVES``，
-        即 db、revisions、media-blobs、staging、staging/revisions）：未知、绝对路径、
+        即 db、revisions、media-blobs、staging、staging/revisions、staging/intake）：未知、绝对路径、
         点段（``.`` / ``..``）、冗余分隔符与任何其它形态一律 fail-closed
         （``ConfigurationError`` / ``invalid_relative``，公开错误不含输入值），
         从结构上排除 ``../`` 走出 real_data_root 的可能。通过后逐级 lstat：缺失 →
