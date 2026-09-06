@@ -24,6 +24,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -55,9 +56,6 @@ from commerce_ops.application.contracts import (
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.infrastructure.files import RevisionFileRepository
 from commerce_ops.infrastructure.paths import DataPaths
-
-# 本文件在 collection 阶段顶层导入前的 sys.modules 快照（纯度测试基线）。
-_MODULES_BEFORE_IMPORTS = frozenset(sys.modules)
 
 # 适配器源码禁止出现的旁路/副作用 token（防止 sys.path hack / shell / HTTP / 环境依赖）。
 BANNED_SOURCE_TOKENS = (
@@ -258,15 +256,27 @@ def _rendered(exc: BaseException) -> str:
 
 
 def test_pyproject_declares_direct_product_core_dependency() -> None:
-    """pyproject 显式声明 product-core 直接依赖（path source，非 sys.path hack）。"""
+    """pyproject 显式声明已批准直接依赖（path source，非 sys.path hack）。"""
     import tomllib
 
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     with pyproject.open("rb") as handle:
         data = tomllib.load(handle)
-    assert data["project"]["dependencies"] == ["product-core"]
-    sources = data["tool"]["uv"]["sources"]["product-core"]
-    assert sources["path"] == "../product-core/tool-src"
+    # 精确冻结当前已批准的直接依赖等值列表，不放宽成任意依赖均可。
+    assert data["project"]["dependencies"] == [
+        "product-core",
+        "product-ingest",
+        "fastapi",
+        "jinja2",
+        "uvicorn",
+        "python-multipart>=0.0.9",
+    ]
+    # 两个本地 path source 精确锁定：product-core → product-core/tool-src；
+    # product-ingest → ../product-ingest。不得混入其它 source 或改走 HTTP/git。
+    sources = data["tool"]["uv"]["sources"]
+    assert set(sources) == {"product-core", "product-ingest"}
+    assert sources["product-core"] == {"path": "../product-core/tool-src"}
+    assert sources["product-ingest"] == {"path": "../product-ingest"}
 
 
 def test_adapter_resolves_installed_product_core_distribution() -> None:
@@ -283,15 +293,66 @@ def test_adapter_resolves_installed_product_core_distribution() -> None:
 
 
 def test_adapter_import_loads_no_side_channel_modules() -> None:
-    loaded = sorted(set(sys.modules) - _MODULES_BEFORE_IMPORTS)
-    banned_roots = {"http", "urllib", "requests", "socket", "subprocess",
-                    "PIL", "sqlite3", "ctypes", "shutil", "ftplib",
-                    "imaplib", "poplib", "telnetlib", "xmlrpc"}
-    unexpected = [
-        name for name in loaded
-        if name.split(".")[0] in banned_roots
-    ]
-    assert unexpected == []
+    """适配器导入链在隔离 Python 子进程中采集 import 前后模块差集。
+
+    全量 pytest 收集期间其它测试文件可能已把 PIL/socket/… 导入当前进程，
+    进程内 ``sys.modules`` 差集测试会因此产生**顺序污染**（假失败）。这里
+    在一个干净子进程里先快照 sys.modules，再只触发适配器及其依赖模块的导入，
+    用差集判定是否意外加载禁用旁路模块。子进程失败 / 非 JSON 输出 / 发现
+    禁用模块都必须在父进程明确失败。
+    """
+    probe = (
+        "import json, sys\n"
+        "before = set(sys.modules)\n"
+        "import core.v2\n"
+        "import runtime.v2_product_store\n"
+        "import commerce_ops.adapters.product_core.revision_adapter\n"
+        "import commerce_ops.application.contracts\n"
+        "import commerce_ops.config\n"
+        "import commerce_ops.infrastructure.files\n"
+        "import commerce_ops.infrastructure.paths\n"
+        "print(json.dumps({'loaded': sorted(set(sys.modules) - before)}))\n"
+    )
+    cwd = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True, text=True, cwd=cwd)
+    if result.returncode != 0:
+        pytest.fail(
+            "adapter import purity probe subprocess failed "
+            f"(exit {result.returncode}): {result.stderr.strip()}")
+    try:
+        payload = json.loads(result.stdout.strip())
+    except (json.JSONDecodeError, ValueError) as exc:
+        pytest.fail(
+            f"adapter import purity probe returned non-JSON stdout: {exc!r}")
+    loaded = payload.get("loaded")
+    if not isinstance(loaded, list):
+        pytest.fail(
+            "adapter import purity probe JSON missing 'loaded' module list")
+    # 真正会开启外部侧信道的根：网络客户端（socket/HTTP/mail/ftp/xmlrpc）、
+    # 进程创建/底层 (subprocess/pty/ctypes)、第三方成像 (PIL) 与本地 DB (sqlite3)。
+    # 注意：标准库 ``urllib.parse``（随 pathlib 载入，纯 URL 解析，不开 socket）与
+    # ``shutil``（随 tempfile 载入，纯文件系统）**不是**侧信道，不得误报——旧版以
+    # 顶层根名一刀切会在正确的隔离测试里把这两项判为禁用。
+    banned_roots = {
+        "PIL", "socket", "subprocess", "pty", "ctypes", "sqlite3",
+        "requests", "aiohttp", "httpx",
+        "ftplib", "imaplib", "poplib", "smtplib", "telnetlib", "xmlrpc",
+    }
+    banned_dotted = {"http.client", "http.server", "urllib.request",
+                     "urllib.error", "urllib.response"}
+
+    def _is_side_channel(name: str) -> bool:
+        if name.split(".")[0] in banned_roots:
+            return True
+        return any(name == dot or name.startswith(dot + ".")
+                   for dot in banned_dotted)
+
+    unexpected = sorted(name for name in loaded if _is_side_channel(name))
+    assert unexpected == [], (
+        "adapter import chain loaded side-channel modules in isolated "
+        f"process: {unexpected}")
 
 
 def test_adapter_source_has_no_side_channel_or_path_tokens() -> None:

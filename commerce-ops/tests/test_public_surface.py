@@ -97,9 +97,22 @@ def test_pyproject_frozen_runtime_contract(tmp_path: Path) -> None:
     with pyproject_path.open("rb") as handle:
         data = tomllib.load(handle)
     assert data["project"]["requires-python"] == ">=3.12,<3.13"
-    # S2-03B 已验收的直接 Python 包依赖：仅 product-core（指向 monorepo
-    # product-core/tool-src）。这里精确冻结为等值列表，不放宽为包含关系。
-    assert data["project"]["dependencies"] == ["product-core"]
+    # 当前已批准的直接 Python 包依赖：product-core / product-ingest（两个本地
+    # path source）加 S3-04A 的 Web 基础依赖 fastapi/jinja2/uvicorn/
+    # python-multipart。这里精确冻结为等值列表，不放宽为包含关系或任意依赖。
+    assert data["project"]["dependencies"] == [
+        "product-core",
+        "product-ingest",
+        "fastapi",
+        "jinja2",
+        "uvicorn",
+        "python-multipart>=0.0.9",
+    ]
+    # 两个本地 path source 精确锁定；不得改走 HTTP/git 或混入额外 source。
+    sources = data["tool"]["uv"]["sources"]
+    assert set(sources) == {"product-core", "product-ingest"}
+    assert sources["product-core"] == {"path": "../product-core/tool-src"}
+    assert sources["product-ingest"] == {"path": "../product-ingest"}
     dev = data["dependency-groups"]["dev"]
     assert any(str(item).startswith("pytest") for item in dev)
 
