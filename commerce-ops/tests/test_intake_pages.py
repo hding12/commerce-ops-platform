@@ -272,9 +272,20 @@ def test_intake_js_review_actions_only_whitelist() -> None:
     ):
         assert f"export function {builder}" in js
     assert "JSON.stringify({ version: version()" not in js
-    # 创建 multipart：文件一律用重复字段名 "files"，客户端不把自己的 ref 当字段名
+    # 创建 multipart：文本字段名 description（不是 natural_language）+ 重复 files
+    assert 'fd.set("description"' in js
     assert 'fd.append("files"' in js
+    assert 'fd.set("natural_language"' not in js
     assert "rec.fileRef" not in js
+    # GET 投影：media 是 {assets:[...]}（thumbnail_url/filename），不读 session.files
+    assert '"media.assets"' in js or "pick(session, \"media.assets\"" in js
+    assert "thumbnail_url" in js
+    assert "session.files" not in js and "session.review" not in js and "{ review: data }" not in js
+    # product_types 用 product_type_key/label_es；诊断读的是问题码而非正文
+    assert "product_type_key" in js and "label_es" in js
+    assert "it.message" not in js
+    # 进入第 4 步不得自动 POST validate（只由「重新校验」按钮执行）
+    assert "currentStep === 4 && proposalReady()" not in js
 
 
 def test_intake_pages_render_under_security_gate_and_404_unknown_route() -> None:
@@ -341,23 +352,40 @@ const out = {
   issueZh: m.uploadIssueZh("dimensions_too_small"),
   issueZhUnknown: m.uploadIssueZh("zzz"),
   aiZh: m.aiStatusZh("running"),
-  // 提交顺序关联：三个本地行（a→通过、b→重复、c→拒绝）与返回全部结果一一对应
-  outcomes: m.mapFileResultsBySubmissionOrder(
-    ["a", "b", "c"],
-    m.applyNearDuplicateWarnings(
-      m.outcomesBySubmissionOrder(
-        [{ media_id: "m1" }],
-        [{ media_id: "m1" }],
-        [{ issues: ["format_unsupported"] }],
-      ),
-      [{ left_media_id: "m1", right_media_id: "m9", distance: 1 }],
-    ),
-  ),
-  // 重复文件名用例：两个本地行同名（rowA.jpg/rowB.jpg），仍按顺序映射不按文件名
-  dupNames: m.mapFileResultsBySubmissionOrder(
-    ["k0", "k1"],
-    m.outcomesBySubmissionOrder([{ media_id: "m1" }, { media_id: "m2" }], [], []),
-  ),
+  startableDraft: m.aiStartable("draft"),
+  startableReview: m.aiStartable("review"),
+  startableRegen: m.aiStartable("needs_regeneration"),
+  startableRunning: m.aiStartable("ai_running"),
+  startableApplied: m.aiStartable("applied"),
+  fileRefIndex: ["file-1", "file-12", "file-0", "x1", "file-01", "", null].map((x) => [x, m.fileRefIndex(x)]),
+  // product_types 公开面 [{product_type_key,label_es}]：value 用 key、文案用 label_es
+  ptypeOptions: m.productTypeOptions([
+    { product_type_key: "apparel", label_es: "Ropa" },
+    { product_type_key: "shoes" },
+    { product_type_key: "blank", label_es: "", adapter_version: "v9" },
+  ]),
+  diagKnown: m.diagnosticsZh("variant_missing_hero_media"),
+  diagFallback: m.diagnosticsZh("some_unknown_code"),
+  // accepted/rejected/duplicate 交错：按响应 file_ref 数字序号恢复原提交顺序
+  interleaved: m.createOutcomeMap(["k0", "k1", "k2", "k3"], {
+    accepted: [
+      { file_ref: "file-2", media_id: "m2" },
+      { file_ref: "file-1", media_id: "m1" },
+    ],
+    duplicates: [{ file_ref: "file-4", media_id: "m1" }],
+    rejected: [{ file_ref: "file-3", issues: ["dimensions_too_small"] }],
+    warnings: [{ left_media_id: "m1", right_media_id: "m9", distance: 1 }],
+  }),
+  // 重复文件名用例：文件名不参与匹配，仍按 file_ref 序号对应本地顺序
+  dupNamesByRef: m.createOutcomeMap(["k0", "k1"], {
+    accepted: [
+      { file_ref: "file-1", media_id: "m1" },
+      { file_ref: "file-2", media_id: "m2" },
+    ],
+    duplicates: [],
+    rejected: [],
+    warnings: [],
+  }),
   displayEs: m.fieldDisplayText({ value_json: JSON.stringify({ es: "Ropa", en: "Clothes" }) }),
   editedJson: m.editFieldValueJson(JSON.stringify({ es: "Ropa" }), "Camisa"),
   badActionThrows: throws(() => R("new_style", {})),
@@ -487,24 +515,54 @@ def test_intake_js_upload_issue_and_ai_zh_maps(tmp_path: Path) -> None:
     assert facts["aiZh"] == "分析中"
 
 
-def test_intake_js_create_outcomes_by_submission_order(tmp_path: Path) -> None:
-    """创建成功：按提交顺序关联返回的全部逐文件结果（不按文件名、不按客户端 ref）。"""
+def test_intake_js_create_outcomes_by_file_ref_order(tmp_path: Path) -> None:
+    """创建成功：按响应 file_ref 数字序号恢复原提交顺序（accepted/duplicate/rejected
+    交错不破坏顺序），再对应本地 eligible 顺序；不按分组拼接、不按文件名。"""
     facts = _run_intake_js_facts(tmp_path)
-    outcome = facts["outcomes"]
-    # 通过项命中近似重复 warning → 标警告（不伪造阻断判定）
-    assert outcome["a"] == {"status": "warning", "media_id": "m1", "reason": "与相似图片接近，请注意核对"}
-    assert outcome["b"] == {"status": "duplicate", "media_id": "m1", "reason": ""}
-    assert outcome["c"]["status"] == "rejected"
-    assert "格式不受支持" in outcome["c"]["reason"]
+    outcome = facts["interleaved"]
+    # 本地提交顺序 file-1..file-4：k0=file-1(通过 m1，命中近似重复→警告)、k1=file-2(通过 m2)、
+    # k2=file-3(拒绝)、k3=file-4(重复)
+    assert outcome["k0"] == {"status": "warning", "media_id": "m1", "reason": "与相似图片接近，请注意核对"}
+    assert outcome["k1"] == {"status": "passed", "media_id": "m2", "reason": ""}
+    assert outcome["k2"]["status"] == "rejected"
+    assert "最短边不足 800px" in outcome["k2"]["reason"]
+    assert outcome["k3"] == {"status": "duplicate", "media_id": "m1", "reason": ""}
 
 
-def test_intake_js_create_outcomes_duplicate_filenames_by_order(tmp_path: Path) -> None:
-    """重复文件名用例：同名文件也按提交顺序映射，绝不按文件名匹配。"""
+def test_intake_js_create_outcomes_duplicate_filenames_by_file_ref(tmp_path: Path) -> None:
+    """重复文件名用例：同名文件不参与匹配，仍按响应 file_ref 序号对应本地顺序。"""
     facts = _run_intake_js_facts(tmp_path)
-    assert facts["dupNames"] == {
+    assert facts["dupNamesByRef"] == {
         "k0": {"status": "passed", "media_id": "m1", "reason": ""},
         "k1": {"status": "passed", "media_id": "m2", "reason": ""},
     }
+
+
+def test_intake_js_ai_startable_and_product_types_shape(tmp_path: Path) -> None:
+    """AI 在 DRAFT/REVIEW/NEEDS_REGENERATION 可启动；product_types 是
+    [{product_type_key,label_es}]（value=key，文案=label_es，忽略 adapter_version）。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["startableDraft"] is True
+    assert facts["startableReview"] is True
+    assert facts["startableRegen"] is True
+    assert facts["startableRunning"] is False
+    assert facts["startableApplied"] is False
+    assert facts["ptypeOptions"] == [
+        {"value": "apparel", "label": "Ropa"},
+        {"value": "shoes", "label": "shoes"},
+        {"value": "blank", "label": "blank"},
+    ]
+
+
+def test_intake_js_file_ref_index_and_diagnostics_zh(tmp_path: Path) -> None:
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["fileRefIndex"] == [
+        ["file-1", 1], ["file-12", 12], ["file-0", None], ["x1", None],
+        ["file-01", None], ["", None], [None, None],
+    ]
+    # 诊断：稳定码映射 + 安全兜底（不读取诊断对象正文/message 字段）
+    assert facts["diagKnown"] == "存在变体未分配主图"
+    assert facts["diagFallback"] == "存在校验未通过项"
 
 
 def test_intake_js_field_value_editing_and_action_gate(tmp_path: Path) -> None:

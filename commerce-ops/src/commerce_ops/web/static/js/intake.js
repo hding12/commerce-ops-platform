@@ -1,26 +1,32 @@
-/* Commerce Ops Platform · 商品入库前端模块（S3-04D 修正）。
+/* Commerce Ops Platform · 商品入库前端模块（S3-04D；对接已合入 main 的 D1 API）。
  *
  * 职责边界（严格保持 allowlist，不改 pyproject/app.py/API）：
- *   - 只调用冻结 API；把服务端会话当作权威状态，刷新后从 GET 恢复，不把 DOM
- *     当权威状态；不承载业务状态机、不模拟成功。
- *   - 写操作全部经导出纯函数构造请求体（便于确定性测试）：
- *       · 审核请求统一为 { expected_version: <version>, action, params }；
- *       · 只使用下方 ReviewAction 白名单；校验不提交 action，由「重新校验」按钮调
- *         POST /validate。
- *       · create_style/create_variant/split_variant 的新 id 由服务端注入，前端
- *         params 不生成/发送；switch_product_type 只发 product_type_key。
- *       · AI start 发 {version, product_type_key}；cancel 发 {version}；Apply 发
- *         {version, warnings_confirmed}，同一生成版本复用同一幂等键、版本变化后更新。
- *       · 状态版本一律读 data.version；AI 状态读 data.ai。
- *   - 媒体操作必须带 variant_id/media_id/role(hero|detail)/position；先显式选定
- *     目标 Variant 再分配/取消/排序；Gallery 只浏览素材。
- *   - 新建：自然语言单独即可提交；textarea input 与文件增删都刷新按钮状态；客户端
- *     预检最短边规则 width<800 OR height<800（服务端权威）；multipart 以重复字段名
- *     files 提交（顺序即提交顺序；客户端不决定内部 file_ref、不按文件名匹配）；创建
- *     成功读 data.session_id 与 data.files.{accepted,duplicates,rejected,warnings}，
- *     按提交顺序关联逐文件结果后跳转 /intake/{session_id}。
- *   - 错误 reason 从 error.details.reason 读取（仅用于语义分流）；用户可见文案只经
- *     中文白名单，绝不输出服务端动态正文 / raw text / 路径。
+ *   - 只调用冻结 D1 API；把服务端投影（GET/写响应均返回完整 Session 投影）当作
+ *     权威状态；刷新/写后从返回投影恢复，不把 DOM 当权威状态、不承载业务状态机、
+ *     不模拟成功。
+ *   - 所有写请求统一 expected_version：
+ *       · 审核请求 { expected_version, action, params }（ReviewAction 白名单）；
+ *       · AI start { expected_version, product_type_key }；
+ *       · cancel / validate { expected_version }；
+ *       · apply { expected_version, warnings_confirmed }（同一生成版本复用同一
+ *         幂等键，版本变化后更新）。
+ *   - create_style/create_variant/split_variant 的新 id 由服务端注入；媒体操作必
+ *     带 variant_id/media_id/role(hero|detail)/position；先选目标 Variant 再分配。
+ *   - 创建 multipart：文本字段 description + 重复 files 字段；file_ref 由服务端按
+ *     请求顺序生成（file-1..file-N）；客户端按响应 file_ref 数字序号恢复映射再对应
+ *     本地 eligible 顺序，绝不按文件名匹配。
+ *   - GET 投影：version / status / natural_language / ai / proposal / media
+ *     {assets:[{media_id,filename,mime_type,width,height,thumbnail_url}]} /
+ *     diagnostics {errors,warnings 问题码} / product_types [{product_type_key,
+ *     label_es}]。诊断为字符串问题码：以稳定码映射 + 安全兜底展示，不读取诊断对象
+ *     的正文/message 字段。
+ *   - 进入第 4 步不自动 POST validate；只由「重新校验」按钮执行（Viewer 导航零写
+ *     请求）。首次载入选默认步，后续刷新/写后保持用户当前步骤。
+ *   - AI：DRAFT/REVIEW/NEEDS_REGENERATION 且未运行时可启动（失败/取消/成功的
+ *     历史状态不隐藏重跑）；轮询遇瞬时 GET 失败只重试状态读取；不自动重试模型、
+ *     不切模型。
+ *   - Viewer（只读）服务端收敛写控件；错误 reason 只从 error.details.reason 读，
+ *     用户可见文案只走中文白名单。
  *   - 无 CDN / 外部网络：只 fetch 同源相对路径。
  *
  * 顶层无 DOM 副作用：纯函数以 ``export`` 导出（Node 可导入做确定性测试）；浏览器
@@ -28,10 +34,10 @@
  */
 
 /* ---------------------------------------------------------------------------
- * 常量（冻结 API / ReviewAction 契约）
+ * 常量（冻结 D1 API / ReviewAction 契约）
  * ------------------------------------------------------------------------- */
 
-//: 不透明 token：`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`（session/style/variant/media/run 共用）
+//: 不透明 token：`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`（session/style/variant/media/run）
 export const OPAQUE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const MIN_EDGE_PX = 800;
 
@@ -46,7 +52,6 @@ export const API = {
   apply: (id) => `/api/v1/intake/sessions/${encodeURIComponent(id)}/apply`,
 };
 
-//: 审核动作白名单（冻结）。
 export const REVIEW_ACTIONS = Object.freeze([
   "edit_product_name",
   "edit_product_key_candidate",
@@ -68,16 +73,20 @@ export const REVIEW_ACTIONS = Object.freeze([
   "switch_product_type",
 ]);
 
+//: AI 运行状态（data.ai.status，D1 投影）→ 中文。
 export const AI_STATES = Object.freeze({
+  idle: "未开始",
   running: "分析中",
   success: "成功",
   failed: "失败",
   cancelled: "已取消",
-  idle: "未开始",
 });
-export const AI_BUSY = new Set(["running"]);
+//: 会话处于运行中（可取消、需轮询、锁定编辑）。
+const SESSION_RUNNING = new Set(["ai_running"]);
+//: 可启动 AI 生成的会话状态（DRAFT/REVIEW/NEEDS_REGENERATION）。
+export const AI_STARTABLE_STATUSES = Object.freeze(["draft", "review", "needs_regeneration"]);
 
-//: 确定性媒体门禁问题码 → 中文（UploadIssueCode；服务端权威返回 rejected.issues）
+//: 确定性媒体门禁问题码 → 中文（UploadIssueCode）。
 export const ISSUE_ZH = Object.freeze({
   empty: "文件为空",
   decode_failed: "无法作为受支持图片解码",
@@ -89,6 +98,13 @@ export const ISSUE_ZH = Object.freeze({
   too_many_files: "文件数量超过上限",
   processing_failed: "文件处理失败",
 });
+
+//: Proposal 级诊断问题码 → 中文（稳定码映射；未知码安全兜底）。
+export const DIAGNOSTICS_ZH = Object.freeze({
+  variant_missing_hero_media: "存在变体未分配主图",
+  variant_missing_detail_media: "存在变体未分配详情图",
+});
+export const DIAGNOSTICS_FALLBACK = "存在校验未通过项";
 
 const ERROR_TEXT = Object.freeze({
   internal_error: "服务内部错误，请稍后重试",
@@ -115,13 +131,13 @@ export function isOpaqueToken(value) {
 export function shortEdgeTooSmall(width, height, threshold = MIN_EDGE_PX) {
   const w = Number(width);
   const h = Number(height);
-  if (!Number.isFinite(w) || !Number.isFinite(h)) return false; // 读不到尺寸不作为本机判定
+  if (!Number.isFinite(w) || !Number.isFinite(h)) return false;
   return w < threshold || h < threshold;
 }
 
-//: 是否可提交：非空自然语言，或至少一张未被拒绝的图片。
-export function canEnableSubmit(hasNaturalLanguage, eligibleFileCount) {
-  return Boolean(hasNaturalLanguage) || eligibleFileCount > 0;
+//: 可提交：非空描述，或至少一张未被拒绝的图片。
+export function canEnableSubmit(hasDescription, eligibleFileCount) {
+  return Boolean(hasDescription) || eligibleFileCount > 0;
 }
 
 export function uploadIssueZh(code) {
@@ -130,13 +146,105 @@ export function uploadIssueZh(code) {
     : "该项未通过入库门禁";
 }
 
+export function diagnosticsZh(code) {
+  if (typeof code === "string" && Object.prototype.hasOwnProperty.call(DIAGNOSTICS_ZH, code)) {
+    return DIAGNOSTICS_ZH[code];
+  }
+  return DIAGNOSTICS_FALLBACK;
+}
+
 export function aiStatusZh(status) {
   return Object.prototype.hasOwnProperty.call(AI_STATES, status)
     ? AI_STATES[status]
     : "进行中";
 }
 
-//: 只从 error.details.reason 读稳定原因（用于语义分流）；无则 null。
+//: 会话状态是否允许启动 AI（DRAFT / REVIEW / NEEDS_REGENERATION）。
+export function aiStartable(status) {
+  return AI_STARTABLE_STATUSES.indexOf(status) !== -1;
+}
+
+//: product_types 公开面 [{product_type_key,label_es}] → 下拉项 {value,label}。
+export function productTypeOptions(items) {
+  return (items || [])
+    .map((o) => {
+      if (!o || typeof o !== "object") return null;
+      const key = o.product_type_key;
+      if (typeof key !== "string" || !key) return null;
+      return { value: key, label: typeof o.label_es === "string" && o.label_es ? o.label_es : key };
+    })
+    .filter((o) => o !== null);
+}
+
+//: D1 file_ref 冻结为 file-N（1-based，服务端按请求顺序生成）。
+export function fileRefIndex(fileRef) {
+  if (typeof fileRef !== "string") return null;
+  const m = /^file-([1-9][0-9]*)$/.exec(fileRef);
+  return m ? Number(m[1]) : null;
+}
+
+//: 创建成功映射：把 accepted/duplicates/rejected 的条目按响应 file_ref 的数字序号
+//: 恢复原提交顺序，再对应本地 rowKeys（eligible 顺序）。重复文件名不参与匹配；
+//: 条目缺失/解析失败的位置保持 pending。warnings 命中已通过媒体 → 标警告。
+export function createOutcomeMap(rowKeys, filesOut) {
+  filesOut = filesOut || {};
+  const entries = [];
+  const push = (list, status, mediaField, issuesKey) => {
+    for (const item of list || []) {
+      if (!item || typeof item !== "object") continue;
+      entries.push({
+        file_ref: item.file_ref,
+        status,
+        media_id: mediaField && item[mediaField] != null ? item[mediaField] : null,
+        reason: issuesKey
+          ? (item[issuesKey] || []).map(uploadIssueZh).filter(Boolean).join("；")
+          : "",
+      });
+    }
+  };
+  push(filesOut.accepted, "passed", "media_id", null);
+  push(filesOut.duplicates, "duplicate", "media_id", null);
+  push(filesOut.rejected, "rejected", null, "issues");
+
+  const warned = new Set();
+  for (const w of filesOut.warnings || []) {
+    if (!w) continue;
+    if (typeof w.left_media_id === "string") warned.add(w.left_media_id);
+    if (typeof w.right_media_id === "string") warned.add(w.right_media_id);
+  }
+
+  const byPos = new Array(rowKeys.length).fill(null);
+  const stray = [];
+  for (const entry of entries) {
+    const idx = fileRefIndex(entry.file_ref);
+    if (idx != null && idx >= 1 && idx <= rowKeys.length && !byPos[idx - 1]) {
+      byPos[idx - 1] = entry;
+    } else {
+      stray.push(entry);
+    }
+  }
+  for (const entry of stray) {
+    const emptyAt = byPos.findIndex((v) => v === null);
+    if (emptyAt === -1) break;
+    byPos[emptyAt] = entry;
+  }
+
+  const result = {};
+  rowKeys.forEach((key, index) => {
+    const raw = byPos[index];
+    if (!raw) {
+      result[key] = { status: "pending", reason: "", media_id: null };
+      return;
+    }
+    let out = { status: raw.status, media_id: raw.media_id, reason: raw.reason };
+    if (out.status === "passed" && out.media_id != null && warned.has(out.media_id)) {
+      out = { status: "warning", media_id: out.media_id, reason: "与相似图片接近，请注意核对" };
+    }
+    result[key] = out;
+  });
+  return result;
+}
+
 export function reasonFromError(payload) {
   if (payload && payload.error && payload.error.details) {
     return payload.error.details.reason || null;
@@ -159,12 +267,9 @@ export function isReviewAction(action) {
   return REVIEW_ACTIONS.indexOf(action) !== -1;
 }
 
-//: 审核请求体：{ expected_version, action, params }。
 export function reviewRequestBody(version, action, params) {
   return { expected_version: version, action, params: params || {} };
 }
-
-//: 非 review 写请求同样统一用 expected_version（D1 strict schema）。
 export function aiStartBody(version, productTypeKey) {
   return { expected_version: version, product_type_key: productTypeKey };
 }
@@ -208,8 +313,6 @@ export function fieldDisplayText(field) {
   }
 }
 
-//: 编辑字段：保留原对象结构，更新 es（否则单标量叶子，否则写入 es）。返回 canonical
-//: JSON object 文本；原值非法则返回原文（no-op，服务端权威）。
 export function editFieldValueJson(originalValueJson, editedText) {
   const obj = parseValueJson(originalValueJson);
   if (obj == null) return originalValueJson;
@@ -227,7 +330,7 @@ export function editFieldValueJson(originalValueJson, editedText) {
   }
 }
 
-//: 审核动作 → params（依据冻结 ReviewAction 参数契约；新 id 由服务端注入）。
+//: 审核动作 → params（ReviewAction 参数契约；新 id 由服务端注入）。
 export function reviewActionParams(action, args) {
   args = args || {};
   switch (action) {
@@ -301,7 +404,6 @@ function splitVariantParams(args) {
   return params;
 }
 
-//: 媒体绑定/解绑：必须带 variant_id + media_id + role(hero|detail)。
 function mediaBindParams(args) {
   if (!isOpaqueToken(args.variant_id)) throw new Error("media action requires variant_id");
   if (!isOpaqueToken(args.media_id)) throw new Error("media action requires media_id");
@@ -309,58 +411,6 @@ function mediaBindParams(args) {
     throw new Error("media role must be hero or detail");
   }
   return { variant_id: args.variant_id, media_id: args.media_id, role: args.role };
-}
-
-//: 把分组的逐文件结果按「提交顺序」投影为按序结果列表（不按文件名、不依赖客户端
-//: file_ref——D1 由服务端按请求顺序生成 file_ref，客户端不得决定内部 ref）。
-//: 若响应分组成 accepted/duplicates/rejected，按此固定顺序展开；S3-04E 组合阶段以
-//: 最终 D1 响应形状核对分组→顺序投影。每个结果条目可能携带 media_id / issues。
-export function outcomesBySubmissionOrder(accepted, duplicates, rejected) {
-  const out = [];
-  const push = (list, status, mediaField, issueArrKey) => {
-    for (const item of list || []) {
-      if (!item || typeof item !== "object") continue;
-      out.push({
-        status,
-        media_id: mediaField && item[mediaField] != null ? item[mediaField] : null,
-        reason: issueArrKey
-          ? (item[issueArrKey] || []).map(uploadIssueZh).filter(Boolean).join("；")
-          : "",
-      });
-    }
-  };
-  push(accepted, "passed", "media_id", null);
-  push(duplicates, "duplicate", "media_id", null);
-  push(rejected, "rejected", null, "issues");
-  return out;
-}
-
-//: 近似重复 warning（引用已通过媒体的左右侧）→ 命中行标为警告（不伪造阻断）。
-export function applyNearDuplicateWarnings(orderedResults, warnings) {
-  const warned = new Set();
-  for (const w of warnings || []) {
-    if (!w) continue;
-    if (typeof w.left_media_id === "string") warned.add(w.left_media_id);
-    if (typeof w.right_media_id === "string") warned.add(w.right_media_id);
-  }
-  return orderedResults.map((entry) => {
-    if (entry.status === "passed" && entry.media_id != null && warned.has(entry.media_id)) {
-      return { status: "warning", media_id: entry.media_id, reason: "与相似图片接近，请注意核对" };
-    }
-    return entry;
-  });
-}
-
-//: 按提交顺序把逐文件结果映射回本地行（rowKeys 与提交顺序一一对应；重复文件名
-//: 不参与匹配）。条数不足时其余保持 pending，不臆断。
-export function mapFileResultsBySubmissionOrder(rowKeys, orderedResults) {
-  const result = {};
-  rowKeys.forEach((key, index) => {
-    result[key] = orderedResults && orderedResults[index]
-      ? orderedResults[index]
-      : { status: "pending", reason: "", media_id: null };
-  });
-  return result;
 }
 
 /* ---------------------------------------------------------------------------
@@ -405,6 +455,11 @@ async function apiFetch(path, { method = "GET", body, idempotency, isForm = fals
     throw new Error(safeErrorText(payload));
   }
   return payload && payload.data !== undefined ? payload.data : payload || {};
+}
+
+//: 投影响应是否可整体采纳（含 version 的完整 Session 投影）。
+function isProjection(data) {
+  return Boolean(data && typeof data === "object" && typeof data.version === "number");
 }
 
 /* ---------------------------------------------------------------------------
@@ -459,8 +514,17 @@ function fmtElapsed(secs) {
   const s = Math.floor(secs % 60);
   return `${m} 分 ${s} 秒`;
 }
-
-//: 自包含菜单（图标按钮 + 弹出菜单；不依赖父级预置顺序）。
+function elapsedSeconds(ai) {
+  if (!ai || !ai.started_at) return null;
+  const start = Date.parse(ai.started_at);
+  if (!Number.isFinite(start)) return null;
+  if (ai.status === "running") return Math.max(0, (Date.now() - start) / 1000);
+  if (ai.finished_at) {
+    const end = Date.parse(ai.finished_at);
+    if (Number.isFinite(end)) return Math.max(0, (end - start) / 1000);
+  }
+  return null;
+}
 function menuHost(ariaLabel, { text, extraClass } = {}) {
   const host = el("span", { class: "menu-wrap node-actions" });
   const btn = text
@@ -514,7 +578,7 @@ function initNewPage() {
   const description = document.getElementById("description");
   const files = new Map(); // key -> {file, row}；Map 插入序即提交顺序
 
-  function hasText() {
+  function hasDescription() {
     return description.value.trim().length > 0;
   }
   function eligibleCount() {
@@ -523,7 +587,7 @@ function initNewPage() {
     return n;
   }
   function refreshSubmit() {
-    submitBtn.disabled = !canEnableSubmit(hasText(), eligibleCount());
+    submitBtn.disabled = !canEnableSubmit(hasDescription(), eligibleCount());
   }
   function setState(row, status, reason = "") {
     row.classList.remove("f-pending", "f-passed", "f-rejected", "f-duplicate", "f-warning");
@@ -650,26 +714,19 @@ function initNewPage() {
     submitBtn.disabled = true;
     const idem = newOpaqueId();
     const fd = new FormData();
-    fd.set("natural_language", text);
-    // 逐文件一律使用重复字段名 "files"（顺序即提交顺序；客户端不决定内部 file_ref，
-    // 也不按文件名匹配）。
+    // D1 multipart：文本字段名 description + 重复 files（顺序即提交顺序）。
+    fd.set("description", text);
     for (const rec of eligible) fd.append("files", rec.file, rec.file.name);
     try {
       const data = await apiFetch(API.sessions, {
         method: "POST", body: fd, isForm: true, idempotency: idem,
       });
       const sessionId = pick(data, "session_id");
-      const filesOut = pick(data, "files", {});
-      // 服务端按请求顺序生成 file_ref：在无法冻结其格式前，按提交顺序关联返回的
-      // 全部逐文件结果（含重复文件名，不按文件名匹配）。
-      const ordered = outcomesBySubmissionOrder(
-        filesOut.accepted,
-        filesOut.duplicates,
-        filesOut.rejected,
+      // 按响应 item.file_ref 数字序号（file-N）恢复映射，再对应本地 eligible 顺序。
+      const byRow = createOutcomeMap(
+        eligible.map((r) => r.key),
+        pick(data, "files", {}),
       );
-      const flagged = applyNearDuplicateWarnings(ordered, filesOut.warnings);
-      const rowKeys = eligible.map((r) => r.key);
-      const byRow = mapFileResultsBySubmissionOrder(rowKeys, flagged);
       for (const rec of eligible) {
         const out = byRow[rec.key];
         if (out) setState(rec.row, out.status, out.reason);
@@ -701,10 +758,11 @@ function initSessionPage() {
   const canWrite = readMeta("app-can-write") === "1";
   const summary = document.getElementById("session-summary");
 
-  let session = null; // GET 投影 data
+  let session = null; // D1 完整 Session 投影（权威）
   let currentStep = 1;
+  let defaultChosen = false; // 只在首次载入选默认步；此后保持用户当前步骤
   let pollTimer = null;
-  let selectedVariantId = null; // 结构页目标 Variant：分配/取消/排序必须先选定
+  let selectedVariantId = null;
   let runEpoch = 0;
   let aiWriteBusy = false; // 单飞门闩：AI start/cancel 一次点击只发一次请求
   let lastVersion = null;
@@ -717,12 +775,37 @@ function initSessionPage() {
   function proposalReady() {
     return !!proposal();
   }
-  function aiBusy() {
-    return AI_BUSY.has(pick(session, "ai.status", "idle"));
+  function sessionStatus() {
+    return pick(session, "status", "");
+  }
+  function aiState() {
+    return pick(session, "ai", {});
+  }
+  function aiRunning() {
+    return aiState().status === "running" || SESSION_RUNNING.has(sessionStatus());
+  }
+  function assets() {
+    const list = pick(session, "media.assets", []);
+    return Array.isArray(list) ? list : [];
+  }
+  function assetById(id) {
+    return assets().find((a) => a.media_id === id) || null;
+  }
+  function mediaName(id) {
+    const a = assetById(id);
+    return a ? pick(a, "filename", id) : id;
+  }
+  function mediaUrl(id) {
+    const a = assetById(id);
+    return a ? pick(a, "thumbnail_url", "") : "";
+  }
+  function diagnostics() {
+    return pick(session, "diagnostics", { errors: [], warnings: [] });
   }
 
-  async function refresh() {
-    session = await apiFetch(API.session(sessionId));
+  // 采纳一份完整投影（写响应/GET 均返回投影）：替换权威 session 并同步版本/幂等键。
+  function adopt(data) {
+    session = data;
     const v = version();
     if (v !== lastVersion) {
       lastVersion = v;
@@ -731,12 +814,21 @@ function initSessionPage() {
     if (!selectedVariantId || !findVariantById(selectedVariantId)) {
       selectedVariantId = firstVariantId();
     }
+  }
+
+  async function refresh() {
+    adopt(await apiFetch(API.session(sessionId)));
     renderAll();
   }
   async function withRefresh(fn) {
     try {
-      await fn();
-      await refresh();
+      const data = await fn();
+      if (isProjection(data)) {
+        adopt(data);
+      } else {
+        await refresh();
+      }
+      renderAll();
     } catch (err) {
       showError(alert, err.message);
     }
@@ -769,26 +861,16 @@ function initSessionPage() {
     for (const s of styles()) for (const v of s.variants || []) out.push(v.variant_id);
     return out;
   }
-  function variantRoleMedia(v, role) {
-    return role === "hero" ? v.hero_media_ids || [] : v.detail_media_ids || [];
-  }
   function selectedStyleId() {
     if (!selectedVariantId) return null;
     const s = styles().find((x) => (x.variants || []).some((v) => v.variant_id === selectedVariantId));
     return s ? s.style_id : null;
   }
+  function variantRoleMedia(v, role) {
+    return role === "hero" ? v.hero_media_ids || [] : v.detail_media_ids || [];
+  }
   function unusedIds() {
     return pick(proposal(), "unused_media_ids", []) || [];
-  }
-  function mediaName(id) {
-    const byId = pick(session, "media", null);
-    if (byId && byId[id]) return pick(byId[id], "name", id);
-    return id;
-  }
-  function mediaUrl(id) {
-    const byId = pick(session, "media", null);
-    if (byId && byId[id]) return pick(byId[id], "url") || pick(byId[id], "thumb_url") || "";
-    return "";
   }
   function boundMediaIds() {
     const set = new Set();
@@ -800,10 +882,8 @@ function initSessionPage() {
   }
 
   /* ---------- 步骤 ---------- */
-  function stepFromSession() {
-    if (!proposalReady()) return 1;
-    const st = pick(session, "status");
-    return st === "needs_regeneration" ? 3 : 4;
+  function defaultStep() {
+    return proposalReady() ? 4 : 1;
   }
   function switchStep(n, render = true) {
     if (!(n >= 1 && n <= 4)) return;
@@ -818,20 +898,23 @@ function initSessionPage() {
     });
     if (render) {
       renderActive();
-      toggleEditing(!aiBusy());
+      toggleEditing(!aiRunning());
     }
-    if (currentStep === 4 && proposalReady()) runValidate();
   }
 
   function renderAll() {
-    const name = pick(session, "proposal.name_es") || pick(session, "name_es");
-    const st = pick(session, "status");
+    const name = pick(session, "proposal.name_es") || "";
+    const st = sessionStatus();
     const stZh = { draft: "草稿", ai_running: "AI 生成中", review: "待审核", needs_regeneration: "需重新生成", applying: "入库中", applied: "已入库", abandoned: "已放弃" }[st] || st;
     announce(summary, name ? `会话：${name}（${stZh}）` : `正在审核的资料 · 状态：${stZh}`);
-    currentStep = stepFromSession();
+    // 只在首次载入选默认步；后续刷新/写后保持用户当前步骤（不强制跳回第 4 步）。
+    if (!defaultChosen && session) {
+      currentStep = defaultStep();
+      defaultChosen = true;
+    }
     renderAI();
     renderActive();
-    toggleEditing(!aiBusy());
+    toggleEditing(!aiRunning());
     switchStep(currentStep, false);
   }
 
@@ -853,9 +936,9 @@ function initSessionPage() {
     if (lock) lock.hidden = enabled;
   }
 
-  /* ---------- 输入资料步 ---------- */
+  /* ---------- 输入资料步（Step1，只读） ---------- */
   function renderInputPanel(body) {
-    body.append(el("p", { class: "muted", text: "本页只读展示输入资料（描述与图片）；不在此修改（修改描述需另立 Application 合同）。" }));
+    body.append(el("p", { class: "muted", text: "本页只读展示输入资料（描述与已入库图片）；修改描述需另立 Application 合同。" }));
     const box = el("div", { class: "field-row" }, [
       el("div", { class: "field-name", text: "商品描述（自然语言）" }),
     ]);
@@ -864,22 +947,28 @@ function initSessionPage() {
     box.append(pre);
     body.append(box);
 
-    body.append(el("h3", { class: "h-card", text: "已选用图片" }));
-    const fileArr = pick(session, "files", []);
-    if (Array.isArray(fileArr) && fileArr.length) {
-      const ul = el("ul", { class: "file-status-list" });
-      for (const f of fileArr) {
-        const st = pick(f, "status", "ok");
-        const cls = { ok: "f-passed", accepted: "f-passed", rejected: "f-rejected", duplicate: "f-duplicate", warning: "f-warning" }[st] || "f-passed";
-        ul.append(el("li", { class: "file-item " + cls }, [
-          el("div", { class: "file-mid" }, [el("div", { class: "file-name", text: pick(f, "name", "图片") })]),
-          el("span", { class: "file-badge", text: st === "ok" || st === "accepted" ? "已入库" : FILE_ZH[st] || st }),
-        ]));
+    body.append(el("h3", { class: "h-card", text: "已选用图片（assets）" }));
+    const list = assets();
+    if (list.length) {
+      const grid = el("div", { class: "media-grid" });
+      for (const a of list) {
+        grid.append(
+          el("figure", { class: "media-card" }, [
+            el("img", { class: "thumb", alt: "", src: pick(a, "thumbnail_url", "") || undefined }),
+            el("figcaption", { class: "media-meta" }, [
+              el("div", { class: "file-name", text: pick(a, "filename", a.media_id) }),
+              el("div", { class: "file-meta", text: [pick(a, "mime_type"), dimsText(a.width, a.height)].filter(Boolean).join(" · ") }),
+            ]),
+          ]),
+        );
       }
-      body.append(ul);
+      body.append(grid);
     } else {
-      body.append(el("div", { class: "empty-state", text: "未选择图片。" }));
+      body.append(el("div", { class: "empty-state", text: "未选用图片。" }));
     }
+  }
+  function dimsText(w, h) {
+    return w && h ? `${w}×${h}` : "";
   }
 
   /* ---------- 商品结构步（Step2） ---------- */
@@ -890,7 +979,6 @@ function initSessionPage() {
     }
     const wrap = el("div", { class: "struct-layout" });
 
-    // 左树
     const tree = el("div", { class: "tree" });
     const head = el("div", { class: "tree-head" }, [el("strong", { text: "Style / 变体树" })]);
     if (canWrite) {
@@ -947,7 +1035,6 @@ function initSessionPage() {
     tree.append(treeList);
     wrap.append(tree);
 
-    // 右：选中 Variant 的媒体区 + 素材浏览（Gallery 只浏览，不全局绑定）
     const gal = el("div", { class: "gallery" });
     const sel = findVariantById(selectedVariantId);
     if (!sel) {
@@ -956,7 +1043,7 @@ function initSessionPage() {
       gal.append(el("h3", { class: "h-card", text: `媒体 — ${sel.review_name || "（未命名变体）"}` }));
       gal.append(mediaRoleSection("hero", sel));
       gal.append(mediaRoleSection("detail", sel));
-      gal.append(unusedSection(sel));
+      gal.append(unusedSection());
     }
     wrap.append(gal);
     body.append(wrap);
@@ -1052,9 +1139,7 @@ function initSessionPage() {
     return reviewAction("create_style", { name_es: name });
   }
   function createVariantFlow(styleId) {
-    const target = styleId || promptZh("输入目标 Style id（可选留空则用选中的 Style）", "");
-    if (target == null) return Promise.resolve();
-    const sid = target || selectedStyleId();
+    const sid = styleId || selectedStyleId();
     if (!sid) {
       showError(alert, "请先在左侧选中一个 Style 或变体，以确定新建变体所属 Style。");
       return Promise.resolve();
@@ -1140,74 +1225,92 @@ function initSessionPage() {
   }
 
   /* ---------- AI 区域 ---------- */
+  function fillProductTypeSelect() {
+    const ptype = document.getElementById("ai-product-type");
+    if (!ptype) return;
+    const options = productTypeOptions(pick(session, "product_types", []));
+    const sig = options.map((o) => o.value).join(",");
+    if (ptype.dataset.ptypeSig === sig) return; // 目录未变：保留用户当前选择
+    ptype.innerHTML = "";
+    for (const o of options) ptype.append(el("option", { value: o.value, text: o.label }));
+    ptype.dataset.ptypeSig = sig;
+    // 当前类型来自 proposal.product_type_key（不依赖 adapter_version）。
+    const current = pick(session, "proposal.product_type_key", "");
+    if (current && options.some((o) => o.value === current)) {
+      ptype.value = current;
+    }
+  }
+
   function renderAI() {
-    const ai = pick(session, "ai", null);
-    const statusRaw = ai ? pick(ai, "status", "idle") : "idle";
-    const zh = aiStatusZh(statusRaw);
+    const ai = aiState();
+    const rawStatus = ai.status || "idle";
+    const zh = aiStatusZh(rawStatus);
+    const running = aiRunning();
+    const sessionSt = sessionStatus();
+
     const setText = (id, t) => {
       const node = document.getElementById(id);
       if (node) node.textContent = t == null ? "—" : String(t);
     };
     setText("ai-status", zh);
     const statusEl = document.getElementById("ai-status");
-    if (statusEl) statusEl.className = "ai-status " + stClass(statusRaw);
+    if (statusEl) statusEl.className = "ai-status " + stClass(rawStatus, running);
     const badge = document.getElementById("ai-role-badge");
     if (badge) {
       badge.textContent = zh;
-      badge.className = "badge " + badgeClass(statusRaw);
+      badge.className = "badge " + badgeClass(rawStatus, running);
     }
-    setText("ai-model", ai ? pick(ai, "model") : null);
-    setText("ai-started", ai ? pick(ai, "started_at") : null);
-    setText(
-      "ai-elapsed",
-      ai && pick(ai, "elapsed_seconds") != null ? fmtElapsed(ai.elapsed_seconds) : null,
-    );
+    setText("ai-model", ai.model != null ? ai.model : null);
+    setText("ai-started", ai.started_at != null ? ai.started_at : null);
+    setText("ai-elapsed", elapsedSeconds(ai) != null ? fmtElapsed(elapsedSeconds(ai)) : null);
 
-    const busy = aiBusy();
-    const started = statusRaw !== "idle";
-    const ptype = document.getElementById("ai-product-type");
     const startBtn = document.getElementById("ai-start");
     const cancelBtn = document.getElementById("ai-cancel");
-    const types = pick(session, "product_types", []);
-    if (ptype && types.length && !ptype.options.length) {
-      ptype.innerHTML = "";
-      for (const t of types) ptype.append(el("option", { value: t, text: t }));
-      const cur = pick(session, "product_type_key");
-      if (cur && types.indexOf(cur) !== -1) ptype.value = cur;
-    }
+    const ptype = document.getElementById("ai-product-type");
+    fillProductTypeSelect();
+    const options = productTypeOptions(pick(session, "product_types", []));
+    const hasType = ptype ? Boolean(ptype.value) && options.length > 0 : true;
+
+    // 可启动：DRAFT/REVIEW/NEEDS_REGENERATION 且非运行中（失败/取消/成功历史状态不
+    // 隐藏重跑按钮）。
+    const startable = canWrite && aiStartable(sessionSt) && !running && options.length > 0;
     if (startBtn) {
-      const hasType = ptype ? Boolean(ptype.value && ptype.options.length) : true;
-      startBtn.hidden = !canWrite || started;
-      startBtn.disabled = !canWrite || busy || started || !hasType;
+      startBtn.hidden = !canWrite || !startable;
+      startBtn.disabled = !startable || !hasType;
     }
     if (cancelBtn) {
-      cancelBtn.hidden = !canWrite || !busy;
-      cancelBtn.disabled = !canWrite || !busy;
+      cancelBtn.hidden = !canWrite || !running;
+      cancelBtn.disabled = !canWrite || !running;
     }
+
     const msg =
-      statusRaw === "success" ? "审核稿已生成，可到各步审核并修正。" :
-      statusRaw === "failed" ? "生成失败。你可再次点击生成（系统不会自动重试或换模型）。" :
-      statusRaw === "cancelled" ? "生成已取消，可重新生成。" :
-      busy ? "正在分析中：期间结构 / 内容编辑已锁定，可点击「取消生成」。" :
+      rawStatus === "success" ? "审核稿已生成，可到各步审核并修正；可再次生成覆盖。" :
+      rawStatus === "failed" ? "上一次生成失败，未生成可用审核稿。可重新生成（不会自动重试或换模型）。" :
+      rawStatus === "cancelled" ? "生成已取消，可重新生成。" :
+      running ? "正在分析中：期间结构 / 内容编辑已锁定，可点击「取消生成」。" :
       "";
     announce(document.getElementById("ai-message"), msg);
+
     clearTimeout(pollTimer);
-    if (busy) pollTimer = setTimeout(pollRun, 3000);
+    if (running) pollTimer = setTimeout(pollRun, 3000);
   }
   async function pollRun() {
     const epoch = runEpoch;
     try {
       const fresh = await apiFetch(API.session(sessionId));
-      if (epoch !== runEpoch) return; // 迟到结果丢弃
-      session = fresh;
-      const v = version();
-      if (v !== lastVersion) {
-        lastVersion = v;
-        applyIdem = newOpaqueId();
-      }
+      if (epoch !== runEpoch) return; // 迟到的旧结果丢弃
+      adopt(fresh);
       renderAll();
     } catch {
-      /* 轮询失败下次重试 */
+      // 瞬时 GET 失败：只重试状态读取；保持明确的运行提示（不自动重试模型/切模型）。
+      if (epoch === runEpoch && aiRunning()) {
+        const statusEl = document.getElementById("ai-status");
+        if (statusEl && statusEl.className.indexOf("st-running") !== -1) {
+          announce(document.getElementById("ai-message"), "正在分析中：连接暂时中断，正在重试读取状态…");
+        }
+        clearTimeout(pollTimer);
+        pollTimer = setTimeout(pollRun, 3000);
+      }
     }
   }
   function runIdOf() {
@@ -1233,7 +1336,7 @@ function initSessionPage() {
     });
   }
   function cancelGeneration() {
-    if (aiWriteBusy) return; // 单飞：一次点击只发一次取消请求
+    if (aiWriteBusy) return;
     aiWriteBusy = true;
     const btn = document.getElementById("ai-cancel");
     if (btn) btn.disabled = true;
@@ -1248,13 +1351,14 @@ function initSessionPage() {
       aiWriteBusy = false;
     });
   }
-  function stClass(st) {
-    return { idle: "st-idle", running: "st-running", success: "st-success", failed: "st-failed", cancelled: "st-cancelled" }[st] || "st-running";
+  function stClass(st, running) {
+    if (running || st === "running") return "st-running";
+    return { idle: "st-idle", success: "st-success", failed: "st-failed", cancelled: "st-cancelled" }[st] || "st-running";
   }
-  function badgeClass(st) {
+  function badgeClass(st, running) {
+    if (running || st === "running") return "badge-running";
     if (st === "success") return "badge-success";
     if (st === "failed" || st === "cancelled") return "badge-error";
-    if (AI_BUSY.has(st)) return "badge-running";
     return "badge-neutral";
   }
 
@@ -1267,6 +1371,13 @@ function initSessionPage() {
     const prop = proposal();
     body.append(el("p", { class: "muted", text: "字段正式值以西班牙语为主；中文为字段名 / 解释 / 依据，含置信度（高 / 中 / 低）、警告与已人工修改标记。" }));
 
+    // 三个可编辑顶层建议值（既有 ReviewAction，不发明新合同）
+    if (canWrite) {
+      body.append(topValueRow("商品名称（name_es）", prop.name_es, "edit_product_name", (v) => ({ name_es: v }), "建议商品名称，西语为主"));
+      body.append(topValueRow("商品 key 候选（product_key_candidate）", prop.product_key_candidate, "edit_product_key_candidate", (v) => ({ product_key_candidate: v }), "建议机器标识（kebab-case）"));
+      body.append(topValueRow("初始主图版本名（initial_hero_version_name）", prop.initial_hero_version_name, "edit_initial_hero_version_name", (v) => ({ initial_hero_version_name: v }), "首个主图版本名称"));
+    }
+
     if (canWrite) {
       const ptypeRow = el("div", { class: "field-row" }, [
         el("div", { class: "field-top" }, [
@@ -1276,10 +1387,8 @@ function initSessionPage() {
         el("p", { class: "field-explain", text: "切换商品类型会作废当前类型字段并要求重新生成审核稿。" }),
       ]);
       const select = el("select");
-      const types = pick(session, "product_types", []);
-      (types.length ? types : [prop.product_type_key].filter(Boolean)).forEach((t) => {
-        select.append(el("option", { value: t, text: t }));
-      });
+      const options = productTypeOptions(pick(session, "product_types", []));
+      for (const o of options) select.append(el("option", { value: o.value, text: o.label }));
       select.value = prop.product_type_key || "";
       const apply = el("button", { class: "button button-ghost write-action", type: "button", text: "应用类型" });
       apply.addEventListener("click", () => {
@@ -1308,6 +1417,21 @@ function initSessionPage() {
         }
       }
     }
+  }
+
+  function topValueRow(labelZh, value, action, toArgs, explain) {
+    const box = el("div", { class: "field-row" }, [
+      el("div", { class: "field-top" }, [el("span", { class: "field-name", text: labelZh })]),
+      el("p", { class: "field-explain", text: explain || "" }),
+    ]);
+    const input = el("input", { type: "text", disabled: !canWrite });
+    input.value = value || "";
+    input.addEventListener("change", () => {
+      if (!canWrite) return;
+      withRefresh(() => reviewAction(action, toArgs(input.value)));
+    });
+    box.append(input);
+    return box;
   }
 
   function sectionBlock(title, fields, scope, styleId, variantId) {
@@ -1360,14 +1484,20 @@ function initSessionPage() {
   }
 
   /* ---------- 检查步（Step4） ---------- */
+  // 进入第 4 步不自动 POST validate（尤其 Viewer 导航零写请求）；只由「重新校验」
+  // 按钮执行。校验/写响应均返回完整投影，直接采纳并更新版本与幂等状态。
   async function runValidate() {
     try {
       const data = await apiFetch(API.validate(sessionId), {
         method: "POST",
         body: JSON.stringify(validateBody(version())),
       });
-      session = Object.assign({}, session, { review: data });
-      renderActive();
+      if (isProjection(data)) {
+        adopt(data);
+        renderAll();
+      } else {
+        await refresh();
+      }
     } catch (err) {
       showError(alert, err.message);
     }
@@ -1378,51 +1508,61 @@ function initSessionPage() {
       body.append(el("div", { class: "empty-state", text: "请先生成审核稿。" }));
       return;
     }
-    const review = pick(session, "review") || {};
-    const errors = pick(review, "errors", []) || [];
-    const warnings = pick(review, "warnings", []) || [];
-    const stats = pick(review, "stats", {});
-    const pct = pick(stats, "required_completion", errors.length ? 0 : warnings.length ? 60 : 100);
+    const diag = diagnostics(); // {errors:[code], warnings:[code]}
+    const errorCodes = Array.isArray(diag.errors) ? diag.errors : [];
+    const warningCodes = Array.isArray(diag.warnings) ? diag.warnings : [];
     const styleCount = styles().length;
     const variantCount = allVariantIds().length;
+    const mediaCount = assets().length;
     const mainName = pick(proposal(), "initial_hero_version_name");
 
     body.append(el("div", { class: "summary-strip" }, [
       chip(`Style ${styleCount}`),
       chip(`变体 ${variantCount}`),
-      chip(`素材 ${mediaTotal()}`),
+      chip(`素材 ${mediaCount}`),
       chip(`初始主图版本 ${mainName || "—"}`),
-      chip(`必填完成度 ${pct}%`),
+      chip(`诊断 · 错误 ${errorCodes.length}`),
+      chip(`诊断 · 警告 ${warningCodes.length}`),
     ]));
+
     const lists = el("div", { class: "check-lists" });
     lists.append(
-      el("div", { class: "check-col" }, [el("h3", { text: "错误（Error）" }), issueList(errors, "error")]),
-      el("div", { class: "check-col" }, [el("h3", { text: "警告（Warning）" }), issueList(warnings, "warning")]),
+      el("div", { class: "check-col" }, [
+        el("h3", { text: "错误（Error）" }),
+        codeIssueList(errorCodes, "error"),
+      ]),
+      el("div", { class: "check-col" }, [
+        el("h3", { text: "警告（Warning）" }),
+        codeIssueList(warningCodes, "warning"),
+      ]),
     );
     body.append(lists);
     if (canWrite) {
       const recheck = el("button", { class: "button button-ghost write-action", type: "button", text: "重新校验" });
       recheck.addEventListener("click", () => runValidate());
-      body.append(el("div", { class: "button-row" }, [recheck]));
+      body.append(el("div", { class: "button-row" }, [
+        recheck,
+        el("span", { class: "muted", text: "页面载入与进入本步不会自动校验；以诊断为准。" }),
+      ]));
     }
 
     const gate = el("div", { class: "apply-gate" });
-    if (errors.length) gate.append(el("p", { class: "alert alert-error", text: "存在错误，暂不能入库，请先修正。" }));
+    if (errorCodes.length) gate.append(el("p", { class: "alert alert-error", text: "存在错误，暂不能入库，请先修正。" }));
     if (!canWrite) {
       gate.append(el("p", { class: "muted", text: "只读角色：无法执行入库操作。" }));
       body.append(gate);
       return;
     }
-    const warnInput = el("input", { type: "checkbox", id: "warn-confirm", disabled: !warnings.length });
+    const warnInput = el("input", { type: "checkbox", id: "warn-confirm", disabled: !warningCodes.length });
     gate.append(
       el("div", { class: "checkbox-row" }, [
         warnInput,
-        el("label", { for: "warn-confirm", text: warnings.length ? "我已了解上述警告并确认继续" : "无警告" }),
+        el("label", { for: "warn-confirm", text: warningCodes.length ? "我已了解上述警告并确认继续" : "无警告" }),
       ]),
     );
     const applyBtn = el("button", { class: "button button-primary write-action", type: "button", text: "确认并入库" });
     function blocked() {
-      return errors.length > 0 || (warnings.length > 0 && !warnInput.checked);
+      return errorCodes.length > 0 || (warningCodes.length > 0 && !warnInput.checked);
     }
     applyBtn.disabled = blocked();
     warnInput.addEventListener("change", () => {
@@ -1437,10 +1577,12 @@ function initSessionPage() {
           method: "POST",
           idempotency: applyIdem || newOpaqueId(),
           body: JSON.stringify(
-            applyBody(version(), warnings.length === 0 || warnInput.checked),
+            applyBody(version(), warningCodes.length === 0 || warnInput.checked),
           ),
         });
-        const target = pick(data, "location") || pick(data, "url") || pick(data, "product_url");
+        // D1 apply 返回 {session_id,status,product_key,product_url,...}：成功只按
+        // 返回地址跳转。
+        const target = pick(data, "product_url") || pick(data, "location") || pick(data, "url");
         if (target) {
           window.location.assign(target);
           return;
@@ -1456,31 +1598,24 @@ function initSessionPage() {
     body.append(gate);
   }
 
-  function mediaTotal() {
-    let count = unusedIds().length;
-    for (const s of styles()) for (const v of s.variants || []) {
-      count += (v.hero_media_ids || []).length + (v.detail_media_ids || []).length;
-    }
-    return count;
-  }
-  function chip(text) {
-    return el("span", { class: "summary-chip", text });
-  }
-  function issueList(items, kind) {
+  function codeIssueList(codes, kind) {
     const ul = el("ul", { class: "issue-list" });
-    if (!items || !items.length) {
+    if (!codes || !codes.length) {
       ul.append(el("li", { class: "issue-" + kind, text: kind === "error" ? "无错误" : "无警告" }));
       return ul;
     }
-    for (const it of items) {
+    for (const code of codes) {
       ul.append(
         el("li", { class: "issue-" + kind }, [
           el("span", { class: "issue-glyph", "aria-hidden": "true", text: kind === "error" ? "✕" : "!" }),
-          el("span", { text: pick(it, "message", "未分类提示") }),
+          el("span", { text: diagnosticsZh(code) }),
         ]),
       );
     }
     return ul;
+  }
+  function chip(text) {
+    return el("span", { class: "summary-chip", text });
   }
 
   /* ---------- 事件绑定 ---------- */
@@ -1493,14 +1628,14 @@ function initSessionPage() {
   const startBtn = document.getElementById("ai-start");
   const cancelBtn = document.getElementById("ai-cancel");
   const ptype = document.getElementById("ai-product-type");
-  // AI 按钮只在此处绑定一次（不得在 render 路径重复 addEventListener），
-  // 配合 aiWriteBusy 单飞门闩与 in-flight 禁用：一次点击只发出一次请求。
+  // AI 按钮只在此处绑定一次（不在渲染路径重复 addEventListener），配合 aiWriteBusy
+  // 单飞门闩与 in-flight 禁用：一次点击只发出一次请求。
   if (startBtn) startBtn.addEventListener("click", startGeneration);
   if (cancelBtn) cancelBtn.addEventListener("click", cancelGeneration);
   if (ptype) {
     ptype.addEventListener("change", () => {
       const btn = document.getElementById("ai-start");
-      if (btn) btn.disabled = !ptype.value || !ptype.options.length;
+      if (btn) btn.disabled = !ptype.value;
     });
   }
   document.querySelectorAll("[data-goto]").forEach((b) => {
