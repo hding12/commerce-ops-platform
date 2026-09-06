@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-07-v2-s4-02e3-hero-query-api",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02e3-hero-query-api",
+  "objective": "实现 Hero Version 只读 FastAPI Router，把已验收的 HeroQueryService 安全映射为按 Product 列表和指定版本详情两个端点，为后续组合装配与页面提供稳定 HTTP 合同。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/api/media_hero.py",
+    "commerce-ops/tests/test_media_hero_api.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/web/api/__init__.py",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402e3-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402e3-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_hero_api.py commerce-ops/tests/test_media_hero_query_service.py commerce-ops/tests/test_web_security.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 10.3、已验收 HeroQueryService、media_gallery API 与现有 Web security/error handler 测试模式；实现薄 Router，不访问 Repository、SQLite、Files、DataPaths、环境变量或媒体字节。",
+    "提供工厂 create_hero_query_router(query=...)，构造期用 runtime_checkable 最小 Protocol 验证依赖；不在本任务修改 web.app、api __init__ 或组合根。",
+    "固定端点为 GET /api/v1/products/{product_key}/hero-versions 与 GET /api/v1/products/{product_key}/hero-versions/{hero_version_id}；只消费 web_execution_context，能力与 Product 存在性由 Application 服务权威判定，不复制授权规则。",
+    "列表成功响应严格为 {data: [...]}，详情严格为 {data: {...}}；只接受 HeroVersionView 且通过 to_public 投影，列表顺序透传；坏返回类型、坏元素、身份漂移或 to_public 非 object 均以稳定 InvalidStateError fail-closed。",
+    "Router 在调用服务前清洗 product_key/hero_version_id，但错误不得回显原输入；服务 NotFound/Permission 等 CommerceOpsError 原样交由统一错误处理器，不捕获或输出 repr、路径、底层异常。",
+    "测试使用带既有 SecurityMiddleware 和 CommerceOpsError handler 的真实 TestClient Web 壳，覆盖两个成功端点、顺序/公开字段、Viewer 可读、无 READ、Product/版本 not_found、非法路径 token、服务返回类型及身份漂移、未知 Header/Host/身份边界；不读正式数据。",
+    "模块公开面只含固定路径常量、最小查询 Protocol 与 Router 工厂；无写端点、无 current/default/platform 语义、无 ID/时间生成。",
+    "只生成一个 allowlist 提交，并报告定向测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}
