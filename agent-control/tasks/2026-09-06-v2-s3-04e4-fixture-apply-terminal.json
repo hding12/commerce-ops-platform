@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-06-v2-s3-04e4-fixture-apply-terminal",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04e4-fixture-apply-terminal",
+  "objective": "补全 S3-04 合成浏览器 fixture 的 Apply 终态与成功落地页：合成 Apply 必须持久化 REVIEW→APPLYING→APPLIED 并清理临时文本，浏览器跳转到可读的中文合成商品成功页，而不是 404。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/tests/support/intake_browser_fixture.py",
+    "commerce-ops/tests/test_intake_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/**",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304e4-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304e4-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_web_composition.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取正式 IntakeApplyService 的成功终态语义、fixture 当前 fake 边界和真实浏览器事实：Apply POST 200 后请求 /products/calza-deportiva 得到 404，Session 仍为 review；不得修改生产源码或放宽任何门禁。",
+    "FixtureApplyExecutor 继续是无正式数据/文件/API 的受控 fake，但应使用既有 review 状态机和 MemRepo CAS 模拟最小真实成功生命周期：按命令冻结 Apply 身份进入 APPLYING，再进入 APPLIED，并在独立 CAS 中清空 input_text；返回身份必须取自持久终态和命令冻结身份。",
+    "合成 app 只新增 fixture 范围内的 /products/{product_key} GET 落地页；只展示中文成功说明和脱敏合成身份，未知或未 Applied 的 product_key 必须 404，不得伪装成正式 Product Browser。",
+    "端到端测试必须在 Apply 后断言 Session 为 applied、自然语言已清理、人工商品名/字段/颜色/尺码仍持久，随后 GET product_url 返回 200 且中文明确标注合成验收；刷新后状态不回退。",
+    "保留现有真实 Web/API、Viewer、同源、AI 与媒体测试；全部状态在内存，fake AI，零生产数据/凭证/网络模型访问；只生成一个 allowlist 提交并报告测试、退出码与越界检查。"
+  ]
+}
