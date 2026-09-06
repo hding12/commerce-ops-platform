@@ -240,8 +240,9 @@ class UploadFileInput:
     携带普通文件名 ``client_filename`` 与客户端声明 ``declared_mime``。
 
     - ``client_filename``：普通文件名字符串（非 Path / 路径对象）；构造即拒绝
-      空名、控制字符与路径分隔符（``/``、``\\``）。具体扩展名/内容/声明一致
-      性仍由 ``IntakeUploadPort``（S3-04C）判定，本层不做格式解释。
+      空名、控制字符、路径分隔符（``/``、``\\``）以及 UTF-8 编码超过
+      180 bytes 的过长名。具体扩展名/内容/声明一致性仍由 ``IntakeUploadPort``
+      （S3-04C）判定，本层不做格式解释。
     - ``declared_mime``：客户端声明 MIME，构造即校验形状（``type/subtype``，
       RFC token 字符）；具体 MIME/格式一致性由 Port 判定。
     - ``content``：可为空 bytes（由门禁按 ``empty`` 拒绝，本层不在构造期拦截）。
@@ -279,6 +280,9 @@ class UploadFileInput:
 #: 普通文件名：拒绝路径分隔符（/、\\）与控制字符；允许空格与 Unicode。
 _FILENAME_PATH_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[/\\]")
 _FILENAME_CONTROL_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
+#: 普通文件名 UTF-8 编码最大长度（bytes）：adapter 可用固定短序号前缀保留原文件
+#: 名，仍不超常见单组件 255-byte 限制。
+_CLIENT_FILENAME_MAX_UTF8_BYTES: Final[int] = 180
 #: MIME ``type/subtype``：RFC 常见 token 字符（不含空白/控制/路径分隔符）。
 _MIME_TOKEN = r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*"
 _MIME_RE: Final[re.Pattern[str]] = re.compile(
@@ -286,10 +290,10 @@ _MIME_RE: Final[re.Pattern[str]] = re.compile(
 
 
 def _clean_client_filename(value: object) -> str:
-    """普通文件名清洗：非空、无控制字符、无路径分隔符。
+    """普通文件名清洗：非空、无控制字符、无路径分隔符、UTF-8 不超过 180 bytes。
 
-    只做“普通文件名”形状校验，不做扩展名/格式/解码判定（由 Port 实现）。失败
-    抛 ``InvalidArgumentError``，不回显输入值。
+    只做“普通文件名”形状与长度边界校验，不做扩展名/格式/解码判定（由 Port
+    实现）。失败抛 ``InvalidArgumentError``，不回显输入值。
     """
     if not isinstance(value, str):
         raise _invalid("client_filename", "invalid_type",
@@ -304,6 +308,9 @@ def _clean_client_filename(value: object) -> str:
     if _FILENAME_CONTROL_RE.search(stripped) is not None:
         raise _invalid("client_filename", "invalid_filename",
                        "client_filename must not contain control characters")
+    if len(stripped.encode("utf-8")) > _CLIENT_FILENAME_MAX_UTF8_BYTES:
+        raise _invalid("client_filename", "filename_too_long",
+                       "client_filename exceeds the UTF-8 byte length limit")
     return stripped
 
 

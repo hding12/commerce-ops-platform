@@ -653,6 +653,43 @@ def test_upload_input_rejects_non_string_filename() -> None:
     assert exc.value.details["field"] == "client_filename"
 
 
+def test_upload_input_enforces_utf8_byte_length_boundary_ascii() -> None:
+    # ASCII：180 bytes 恰好通过，181 bytes 拒绝；公开错误不回显超长值。
+    ok = "a" * 180
+    assert upload_input("f1", client_filename=ok).client_filename == ok
+    too_long = "a" * 181
+    with pytest.raises(InvalidArgumentError) as exc:
+        upload_input("f1", client_filename=too_long)
+    assert exc.value.details["field"] == "client_filename"
+    assert exc.value.details["reason"] == "filename_too_long"
+    assert too_long not in str(exc.value)
+
+
+def test_upload_input_enforces_utf8_byte_length_boundary_multibyte() -> None:
+    # “中” UTF-8 占 3 bytes：60 字 = 180 bytes 通过，61 字 = 183 bytes 拒绝。
+    ok = "中" * 60
+    assert len(ok.encode("utf-8")) == 180
+    assert upload_input("f1", client_filename=ok).client_filename == ok
+    too_long = "中" * 61
+    assert len(too_long.encode("utf-8")) == 183
+    with pytest.raises(InvalidArgumentError) as exc:
+        upload_input("f1", client_filename=too_long)
+    assert exc.value.details["reason"] == "filename_too_long"
+    # repr / 错误不回显多字节超长名。
+    assert too_long not in str(exc.value)
+
+
+def test_upload_input_utf8_boundary_mixed_ascii_and_multibyte() -> None:
+    # 混合 ASCII + 多字节：按 UTF-8 字节（非字符）计，恰 180 bytes 通过。
+    ok = "x" * 30 + "中" * 50  # 30B + 150B = 180B（80 字符）
+    assert len(ok.encode("utf-8")) == 180
+    assert upload_input("f1", client_filename=ok).client_filename == ok
+    over = ok + "x"  # 181B
+    assert len(over.encode("utf-8")) == 181
+    with pytest.raises(InvalidArgumentError):
+        upload_input("f1", client_filename=over)
+
+
 def test_upload_input_rejects_invalid_declared_mime_shape() -> None:
     for bad in ("", "  ", "image", "image/", "/jpeg", "image/je pg",
                 "image\t/jpeg", 123, None):
