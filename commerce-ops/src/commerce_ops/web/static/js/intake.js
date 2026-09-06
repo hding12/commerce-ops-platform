@@ -71,6 +71,8 @@ export const REVIEW_ACTIONS = Object.freeze([
   "reorder_media",
   "reorder_unused_media",
   "switch_product_type",
+  "edit_variant_color",
+  "edit_variant_size",
 ]);
 
 //: AI 运行状态（data.ai.status，D1 投影）→ 中文。
@@ -340,6 +342,45 @@ export function editFieldValueJson(originalValueJson, editedText) {
   }
 }
 
+export const DIMENSION_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+//: 维度 code（内部标识）规则：非空且不含任何空白（含空格），仅字母 / 数字 / . _ -
+//: （与服务端 token 校验一致，避免把含空格/非法字符值送入请求）。
+export function dimensionCodeValid(code) {
+  return typeof code === "string" && DIMENSION_CODE_RE.test(code);
+}
+export function dimensionLabelValid(label) {
+  return typeof label === "string" && label.trim().length > 0;
+}
+//: 受控值展示文本（西语为主）：label_es (code)。
+export function controlledValueText(cv) {
+  if (!cv || typeof cv !== "object") return "";
+  const parts = [];
+  if (typeof cv.label_es === "string" && cv.label_es) parts.push(cv.label_es);
+  if (typeof cv.code === "string" && cv.code) parts.push(`(${cv.code})`);
+  return parts.join(" ");
+}
+export const DIMENSION_CONF_ZH = Object.freeze({ high: "置信度高", medium: "置信度中", low: "置信度低" });
+//: 维度审计中文说明（来源展示，Viewer/Editor 均适用）：AI 原建议 + 依据(summary_zh)
+//: + 置信度 / 警告 / 已人工修改。只读投影稳定码/中文白名单，绝不输出 raw/路径正文。
+export function dimensionAuditText(dim) {
+  dim = dim || {};
+  const parts = [];
+  const orig = dim.original_ai_value;
+  if (orig && typeof orig === "object" && (orig.label_es || orig.code)) {
+    parts.push("AI 原建议：" + controlledValueText(orig));
+  }
+  if (Array.isArray(dim.evidence)) {
+    const ev = dim.evidence
+      .map((e) => (e && typeof e.summary_zh === "string" ? e.summary_zh : ""))
+      .filter(Boolean);
+    if (ev.length) parts.push("依据：" + ev.join("；"));
+  }
+  if (dim.confidence && DIMENSION_CONF_ZH[dim.confidence]) parts.push(DIMENSION_CONF_ZH[dim.confidence]);
+  if (Array.isArray(dim.warning_codes) && dim.warning_codes.length) parts.push("存在警告");
+  if (dim.manually_edited) parts.push("已人工修改");
+  return parts.join(" · ");
+}
+
 //: 审核动作 → params（ReviewAction 参数契约；新 id 由服务端注入）。
 export function reviewActionParams(action, args) {
   args = args || {};
@@ -382,6 +423,9 @@ export function reviewActionParams(action, args) {
       return { media_id: args.media_id, position: args.position };
     case "switch_product_type":
       return { product_type_key: args.product_type_key };
+    case "edit_variant_color":
+    case "edit_variant_size":
+      return editVariantDimensionParams(args);
     default:
       throw new Error("unknown review action");
   }
@@ -421,6 +465,26 @@ function mediaBindParams(args) {
     throw new Error("media role must be hero or detail");
   }
   return { variant_id: args.variant_id, media_id: args.media_id, role: args.role };
+}
+
+//: 维度动作严格载荷：edit_variant_color/size 的 params 恰为 {variant_id, current}，
+//: current 为 {code,label_es} 或 null（null = 清空为不适用）。code 不允许空格，
+//: label_es 不可为空；未知/非法输入在此抛错（fail-closed，前端阻止）。
+function editVariantDimensionParams(args) {
+  if (!isOpaqueToken(args.variant_id)) throw new Error("dimension action requires variant_id");
+  if (args.current === null) return { variant_id: args.variant_id, current: null };
+  if (args.current === undefined) throw new Error("dimension current is required");
+  const current = args.current;
+  if (!current || typeof current !== "object" || Array.isArray(current)) {
+    throw new Error("dimension current must be an object or null");
+  }
+  if (!dimensionCodeValid(current.code)) {
+    throw new Error("dimension code must be a non-empty token without spaces");
+  }
+  if (!dimensionLabelValid(current.label_es)) {
+    throw new Error("dimension label_es is required");
+  }
+  return { variant_id: args.variant_id, current: { code: current.code, label_es: current.label_es.trim() } };
 }
 
 /* ---------------------------------------------------------------------------
@@ -1438,12 +1502,125 @@ function initSessionPage() {
         body.append(sectionBlock(`Style：${style.name_es || style.style_id}`, styleFields, "style", style.style_id, null));
       }
       for (const v of style.variants || []) {
-        const vf = v.fields || [];
-        if (vf.length) {
-          body.append(sectionBlock(`变体：${v.review_name || v.variant_id}`, vf, "variant", null, v.variant_id));
-        }
+        body.append(variantContentBlock(v));
       }
     }
+  }
+
+  //: 颜色/尺码 置信度 / 警告 / 已人工修改 标签（对 Viewer/Editor 均渲染；只读展示来源）。
+  function dimensionTags(dim) {
+    dim = dim || {};
+    const tags = [];
+    const conf = dim.confidence;
+    if (conf) {
+      const cls = conf === "high" ? "conf-high" : conf === "low" ? "conf-low" : "conf-mid";
+      const zh = DIMENSION_CONF_ZH[conf] || "置信度中";
+      tags.push(el("span", { class: "tag " + cls, text: zh }));
+    }
+    if (dim.manually_edited) tags.push(el("span", { class: "tag tag-edited", text: "已人工修改" }));
+    (dim.warning_codes || []).forEach(() => tags.push(el("span", { class: "tag tag-warning", text: "警告" })));
+    return tags;
+  }
+
+  //: 颜色 / 尺码 审核卡：对所有角色渲染当前西语值、AI 原建议 / 依据 / 置信度 / 警告 /
+  //: 已人工修改来源；仅 Editor 渲染人工修正控件，Viewer 只读永远无编辑控件。
+  function dimensionRow(v, kind, labelZh) {
+    const dim = v && typeof v[kind] === "object" ? v[kind] : {};
+    const action = "edit_variant_" + kind;
+    const cur = dim.current && typeof dim.current === "object" ? dim.current : null;
+    const box = el("div", { class: "dim-row" });
+    box.append(
+      el("div", { class: "field-top" }, [
+        el("span", { class: "field-name", text: labelZh }),
+        el("span", { class: "field-tags" }, dimensionTags(dim)),
+      ]),
+      el("p", { class: "dim-current" }, [
+        el("span", { class: "muted", text: "当前值（西语为主）：" }),
+        el("strong", { text: cur ? controlledValueText(cur) : "不适用" }),
+      ]),
+    );
+    const source = dimensionAuditText(dim);
+    if (source) box.append(el("p", { class: "field-basis", text: source }));
+    if (!canWrite) return box; // Viewer：只读可见，绝不渲染编辑控件（永不解锁）
+
+    const hint = el("p", {
+      class: "field-explain",
+      text: kind === "color"
+        ? "code（内部标识）不允许空格，仅可用字母 / 数字 / . _ -；label_es 为西语颜色名（可含空格）。"
+        : "code（内部标识）不允许空格，仅可用字母 / 数字 / . _ -；label_es 为西语尺码名（可含空格）。",
+    });
+    const codeInput = el("input", { type: "text", disabled: !canWrite, placeholder: "code" });
+    const labelInput = el("input", { type: "text", disabled: !canWrite, placeholder: "label_es（西语）" });
+    const na = el("input", { type: "checkbox", disabled: !canWrite });
+    if (cur) {
+      codeInput.value = cur.code || "";
+      labelInput.value = cur.label_es || "";
+    } else {
+      na.checked = true;
+    }
+    const saveBtn = el("button", { class: "button button-ghost write-action", type: "button", text: "保存修正" });
+    const errLine = el("p", { class: "field-error", hidden: true });
+    const edit = el("div", { class: "dim-edit" }, [
+      hint,
+      el("div", { class: "dim-fields" }, [codeInput, labelInput]),
+      el("label", { class: "checkbox-row dim-na" }, [
+        na,
+        el("span", { text: "不适用（清空该维度为不适用，AI 原建议保留为参考）" }),
+      ]),
+      el("div", { class: "button-row" }, [saveBtn]),
+      errLine,
+    ]);
+    // 单飞：一次用户确认只发一次动作；成功采纳完整投影并保持当前步；失败只显示安全
+    // 中文错误（showError 文案均来自白名单，绝不回显用户输入或服务端正文）。
+    let busy = false;
+    saveBtn.addEventListener("click", () => {
+      if (busy) return;
+      if (!isOpaqueToken(v.variant_id)) {
+        showError(errLine, "缺少该变体的有效标识，无法保存该维度。");
+        return;
+      }
+      const naChecked = na.checked;
+      if (!naChecked) {
+        const code = codeInput.value.trim();
+        if (!dimensionCodeValid(code)) {
+          showError(errLine, "code 不允许空格且不能为空（仅字母 / 数字 / . _ -）。");
+          return;
+        }
+        if (!dimensionLabelValid(labelInput.value.trim())) {
+          showError(errLine, "请填写西班牙语标签 label_es（不可为空）。");
+          return;
+        }
+      }
+      clearError(errLine);
+      busy = true;
+      saveBtn.disabled = true;
+      const current = naChecked ? null : { code: codeInput.value.trim(), label_es: labelInput.value.trim() };
+      withRefresh(() => reviewAction(action, { variant_id: v.variant_id, current })).finally(() => {
+        busy = false;
+        saveBtn.disabled = false;
+      });
+    });
+    box.append(edit);
+    return box;
+  }
+
+  //: 每个 Variant 的内容块：颜色 / 尺码 维度审核卡 + 该变体的内容字段行。
+  function variantContentBlock(v) {
+    const name = pick(v, "review_name") || v.variant_id || "（未命名变体）";
+    const box = el("div", { class: "content-section" }, [
+      el("h3", { class: "h-card", text: `变体：${name} · 颜色 / 尺码与内容` }),
+    ]);
+    const dims = el("div", { class: "dimension-grid" });
+    dims.append(dimensionRow(v, "color", "颜色（color）"));
+    dims.append(dimensionRow(v, "size", "尺码（size）"));
+    box.append(dims);
+    const vf = v.fields || [];
+    if (!vf.length) {
+      box.append(el("p", { class: "field-note", text: "本变体暂无其它内容字段。" }));
+    } else {
+      for (const f of vf) box.append(fieldRow(f, "variant", null, v.variant_id));
+    }
+    return box;
   }
 
   function topValueRow(labelZh, value, action, toArgs, explain) {

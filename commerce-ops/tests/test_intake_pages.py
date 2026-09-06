@@ -412,6 +412,23 @@ const out = {
   badActionThrows: throws(() => R("new_style", {})),
   isActionOk: m.isReviewAction("edit_field"),
   isActionBad: m.isReviewAction("update_description"),
+  // 颜色 / 尺码维度动作：严格载荷为 {variant_id, current}，current 为 {code,label_es} 或 null。
+  dimActionColorOk: m.isReviewAction("edit_variant_color"),
+  dimActionSizeOk: m.isReviewAction("edit_variant_size"),
+  dimActionUnknown: m.isReviewAction("edit_variant_material"),
+  dimColorSet: R("edit_variant_color", { variant_id: "va-1", current: { code: "azul", label_es: "Azul" } }),
+  dimColorBody: (() => { const p = R("edit_variant_color", { variant_id: "va-1", current: { code: "azul", label_es: "Azul" } }); return m.reviewRequestBody(2, "edit_variant_color", p); })(),
+  dimSizeClear: R("edit_variant_size", { variant_id: "va-1", current: null }),
+  dimSizeClearKeys: (() => { const p = R("edit_variant_size", { variant_id: "va-1", current: null }); return has(p, "variant_id") && p.current === null; })(),
+  dimCodeSpaceThrows: throws(() => R("edit_variant_color", { variant_id: "va-1", current: { code: "azul oscuro", label_es: "Azul oscuro" } })),
+  dimCodeEmptyThrows: throws(() => R("edit_variant_color", { variant_id: "va-1", current: { code: "  ", label_es: "Azul" } })),
+  dimNoLabelThrows: throws(() => R("edit_variant_color", { variant_id: "va-1", current: { code: "azul" } })),
+  dimMissingCurrentThrows: throws(() => R("edit_variant_color", { variant_id: "va-1" })),
+  dimCodeValid: m.dimensionCodeValid("azul-oscuro") && m.dimensionCodeValid("R400") && !m.dimensionCodeValid("azul oscuro") && !m.dimensionCodeValid("") && !m.dimensionCodeValid(" x") && !m.dimensionCodeValid(null),
+  ctrlValueText: m.controlledValueText({ code: "black", label_es: "Negro" }),
+  ctrlValueNull: m.controlledValueText(null),
+  auditEdited: m.dimensionAuditText({ original_ai_value: { code: "black", label_es: "Negro" }, confidence: "low", evidence: [{ summary_zh: "主图可见该颜色。" }], warning_codes: ["w_dim_low_confidence"], manually_edited: true }),
+  auditNotEdited: m.dimensionAuditText({ original_ai_value: null, evidence: [], confidence: null, warning_codes: [], manually_edited: false }),
 };
 console.log(JSON.stringify(out));
 '''
@@ -626,3 +643,87 @@ def test_intake_js_field_value_editing_and_action_gate(tmp_path: Path) -> None:
     assert facts["badActionThrows"] is True
     assert facts["isActionOk"] is True
     assert facts["isActionBad"] is False
+
+
+# ---------------------------------------------------------------------------
+# Variant 颜色 / 尺码维度（S3-04D）：请求体 / null 清空 / 审计来源 / 前端阻止 / Viewer 永不解锁
+# ---------------------------------------------------------------------------
+
+
+def test_intake_js_dimension_request_bodies(tmp_path: Path) -> None:
+    """edit_variant_color/size 请求体严格为 expected_version + action + {variant_id,current}。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["dimActionColorOk"] is True
+    assert facts["dimActionSizeOk"] is True
+    assert facts["dimActionUnknown"] is False  # 非白名单动作被 isReviewAction 阻止
+    # params 恰含 variant_id + current（current 为 {code,label_es}，无额外键）
+    assert facts["dimColorSet"] == {
+        "variant_id": "va-1",
+        "current": {"code": "azul", "label_es": "Azul"},
+    }
+    assert facts["dimColorBody"] == {
+        "expected_version": 2,
+        "action": "edit_variant_color",
+        "params": {"variant_id": "va-1", "current": {"code": "azul", "label_es": "Azul"}},
+    }
+
+
+def test_intake_js_dimension_null_clear_body(tmp_path: Path) -> None:
+    """显式选择不适用 → current=null（清空该维度）；仍保留 variant_id。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["dimSizeClear"] == {"variant_id": "va-1", "current": None}
+    assert facts["dimSizeClearKeys"] is True
+
+
+def test_intake_js_dimension_frontend_input_gate(tmp_path: Path) -> None:
+    """未知 / 非法输入前端阻止：code 含空格、空 code、空 label_es、缺 current 一律抛错。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["dimCodeSpaceThrows"] is True
+    assert facts["dimCodeEmptyThrows"] is True
+    assert facts["dimNoLabelThrows"] is True
+    assert facts["dimMissingCurrentThrows"] is True
+    assert facts["dimCodeValid"] is True
+
+
+def test_intake_js_dimension_display_and_audit_source(tmp_path: Path) -> None:
+    """维度审计展示来源：AI 原建议 / 依据 / 置信度 / 警告 / 已人工修改（纯函数只读投影码）。"""
+    facts = _run_intake_js_facts(tmp_path)
+    # 西语当前值为主（label_es + code）；null（不适用）无文本
+    assert facts["ctrlValueText"] == "Negro (black)"
+    assert facts["ctrlValueNull"] == ""
+    edited = facts["auditEdited"]
+    assert "AI 原建议：Negro (black)" in edited
+    assert "依据：主图可见该颜色。" in edited
+    assert "置信度低" in edited
+    assert "存在警告" in edited
+    assert "已人工修改" in edited
+    assert facts["auditNotEdited"] == ""
+
+
+def test_intake_js_dimension_viewer_readonly_and_single_flight_sources() -> None:
+    """源码断言：Viewer 永不解锁、审计来源对所有角色先于 Viewer return 渲染、单飞与安全错误。"""
+    js = _INT_AKE_JS.read_text(encoding="utf-8")
+    # Viewer：审计/来源展示在 Viewer return 之前；绝不渲染编辑控件
+    assert js.index("const source = dimensionAuditText(dim);") < js.index(
+        "if (!canWrite) return box;",
+        js.index("function dimensionRow("),
+    )
+    assert "if (!canWrite) return box; // Viewer：只读可见，绝不渲染编辑控件（永不解锁）" in js
+    # 编辑控件仅在 canWrite 分支之后构造：code / label_es / 不适用 / 保存
+    assert 'el("div", { class: "dim-fields" }' in js
+    assert 'text: "保存修正"' in js
+    assert "不适用（清空该维度为不适用，AI 原建议保留为参考）" in js
+    # code 不允许空格的中文输入说明
+    assert "code（内部标识）不允许空格" in js
+    # 单飞：一次用户确认只发一次动作；成功采纳完整投影保持当前步
+    assert "if (busy) return;" in js
+    assert "withRefresh(() => reviewAction(action, { variant_id: v.variant_id, current }))" in js
+    # 严格载荷：current 为 {code,label_es} 或 null（清空）
+    assert "return { variant_id: args.variant_id, current: null };" in js
+    # 维度审计纯函数与受控值展示已导出（来源展示）
+    for needle in (
+        "export function dimensionCodeValid(",
+        "export function controlledValueText(",
+        "export function dimensionAuditText(",
+    ):
+        assert needle in js

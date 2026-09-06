@@ -320,6 +320,26 @@
   padding: var(--space-2); font-family: inherit;
 }
 
+/* ---------- 颜色 / 尺码 维度审核卡（商品内容步） ---------- */
+.dimension-grid {
+  display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2);
+  margin: var(--space-2) 0;
+}
+@media (max-width: 1080px) { .dimension-grid { grid-template-columns: 1fr; } }
+.dim-row {
+  border: 1px solid var(--border); border-radius: var(--radius);
+  padding: var(--space-2); background: var(--surface);
+}
+.dim-current { margin: 2px 0 0; }
+.dim-current strong { font-weight: 700; }
+.dim-edit { margin-top: var(--space-1); border-top: 1px dashed var(--border); padding-top: var(--space-1); }
+.dim-fields { display: flex; gap: var(--space-2); flex-wrap: wrap; margin: 4px 0; }
+.dim-fields input { flex: 1 1 160px; min-width: 120px; }
+.dim-na { margin: 4px 0; font-size: 0.9em; }
+.field-note { color: var(--muted); font-size: 0.9em; padding: 2px 0 0; }
+.field-error { color: var(--err); font-size: 0.85em; margin: 4px 0 0; }
+.dim-row .button-row { margin-top: var(--space-2); }
+
 /* 选择弹层（移动/合并目标） */
 .choice-dim {
   position: fixed; inset: 0; background: rgba(31, 36, 48, 0.35);
