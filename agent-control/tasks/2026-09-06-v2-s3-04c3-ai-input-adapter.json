@@ -1,0 +1,18 @@
+{
+  "task_id": "2026-09-06-v2-s3-04c3-ai-input-adapter",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04c3-ai-input-adapter",
+  "objective": "实现 IntakeAiInputPort 的基础设施适配：从持久 Session 的自然语言和 product-ingest v1 manifest 加载受控媒体 bytes，构造严格 IntakeAiInput，不读取任意路径。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/infrastructure/intake/ai_input.py", "commerce-ops/tests/test_intake_ai_input_adapter.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/intake/__init__.py", "commerce-ops/src/commerce_ops/infrastructure/intake/upload.py", "commerce-ops/src/commerce_ops/infrastructure/sqlite/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304c3-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304c3-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_ai_input_adapter.py commerce-ops/tests/test_intake_workflow_generation.py commerce-ops/tests/test_intake_workflow_upload.py product-ingest/tests/test_v2_intake_manifest.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops/product-ingest AGENTS、S3-04 合同、workflow_generation.IntakeAiInputPort、IntakeTemporaryStorage 与 product-ingest manifest v1；不修改冻结合同。",
+    "定义 IntakeAiInputAdapter，显式注入 IntakeSessionRepository 与 IntakeTemporaryStorage；load(session_id) 只读取该 Session，缺失稳定 NotFound，绝不遍历目录或接受浏览器路径。",
+    "严格解析 Session.input_manifest_json：UTF-8 object、拒绝重复键/float/NaN/Infinity、精确 manifest_kind/schema_version/顶层键与 media 条目字段；按 manifest 顺序提取 media_id、detected_mime、normalized_sha256、width、height，拒绝重复 ID、非法 hash/MIME/尺寸/路径。",
+    "每条媒体只调用 storage.read_media(session_id, media_id) 一次，缺失/非 bytes/实际 SHA 不符 fail-closed；构造 AiRunMedia。纯文本 Session 不读取媒体；manifest 声明媒体时全部加载，不静默跳过。",
+    "IntakeAiInput.context 只含 input_text 与按顺序的脱敏媒体元数据（media_id、mime_type、sha256、width、height），不得含 manifest 原文、原文件名/路径、raw text、secret；repr 与错误不泄漏正文/bytes/路径。",
+    "测试覆盖纯文本、图文、多图顺序、严格 manifest 负例、Session 缺失、媒体缺失/类型/hash 漂移、单次读取、未知存储异常脱敏和 repr。只生成一个 allowlist 提交。"
+  ]
+}

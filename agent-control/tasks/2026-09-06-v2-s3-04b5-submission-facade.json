@@ -1,0 +1,18 @@
+{
+  "task_id": "2026-09-06-v2-s3-04b5-submission-facade",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04b5-submission-facade",
+  "objective": "实现网页 Intake 的纯 Application 提交门面：浏览器不提供内部正式身份，受控准备 Port 根据 Session 与幂等键给出 mutation/identity/media facts，再薄调用既有 IntakeApplyService。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/application/intake/workflow_submission.py", "commerce-ops/tests/test_intake_workflow_submission.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/application/intake/__init__.py", "commerce-ops/src/commerce_ops/application/intake/apply.py", "commerce-ops/src/commerce_ops/application/intake/compile.py", "product-core/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304b5-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304b5-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_workflow_submission.py commerce-ops/tests/test_intake_apply_service.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops AGENTS、S3-04 补充合同及 apply/compile 冻结合同；只做纯 Application 编排，不复制编译器或 Apply 状态机。",
+    "定义不可变且 repr 脱敏的 IntakeSubmissionCommand：只含 session_id、expected_version、warnings_confirmed、ExecutionContext 与可选 change_reason；不得接收内部正式 ID、SKU code、媒体 hash 或模型参数。",
+    "定义 PreparedSubmission（mutation_id、IntakeIdentityPlan、唯一 MediaFact 列表）与 IntakeSubmissionPreparationPort.prepare(session, idempotency_key)；构造即严格校验类型、唯一性和脱敏，不发明准备策略。",
+    "IntakeSubmissionService.execute 固定顺序：命令形状与 PRODUCT_WRITE/幂等键门禁在任何 IO 前；读取 Session 并核对 expected_version；prepare 恰调用一次且校验结果；构造 IntakeApplyCommand；IntakeApplyService.execute 恰调用一次。未知 Port 异常包装为稳定脱敏错误，CommerceOpsError 原样透传。",
+    "服务不得自行生成随机 ID、解析文件、访问环境变量、Repository 实现或 Web；正式身份/媒体事实只来自受控准备 Port，模型不参与。",
+    "测试覆盖 Viewer/缺幂等键零 IO、Session 不存在/版本漂移、非法准备结果、重复媒体、prepare 单次、Apply 单次与参数原样、Apply 错误透传、repr/错误不泄漏。只生成一个 allowlist 提交。"
+  ]
+}
