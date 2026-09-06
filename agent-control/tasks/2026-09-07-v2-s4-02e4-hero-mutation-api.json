@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-07-v2-s4-02e4-hero-mutation-api",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02e4-hero-mutation-api",
+  "objective": "实现 Hero Version 八动作的薄 FastAPI Router：严格 discriminated 请求、确定性 mutation/新版本身份、恰一次 Application 调用与安全结果投影，不复制领域/权限/事务逻辑。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/api/media_hero_actions.py",
+    "commerce-ops/tests/test_media_hero_actions_api.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/web/api/__init__.py",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402e4-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402e4-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_hero_actions_api.py commerce-ops/tests/test_media_hero_service.py commerce-ops/tests/test_media_detail_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 10.3/Stage 4、HeroMutationCommand/Result/Action、已验收 media_detail 动作 API 和 Web security/error handler 模式；实现薄 Router，不访问 Repository、SQLite、Files、DataPaths、时钟、环境变量或媒体字节。",
+    "固定单一 POST /api/v1/products/{product_key}/hero-versions/actions；工厂 create_hero_actions_router(service) 构造期验证 runtime_checkable 最小 execute Protocol，不在本任务修改 web.app/api __init__ 或组合根。",
+    "使用 Pydantic strict + extra=forbid 的 action discriminator 覆盖八动作。CREATE_DRAFT 只收 version_name；CLONE_DRAFT 只收 source_version_id+version_name；RENAME_DRAFT 收 hero_version_id+version_name；SET_BINDING 收 hero_version_id+variant_id+sha256；REMOVE_BINDING 收 hero_version_id+variant_id；PROMOTE/ARCHIVE/DELETE_DRAFT 只收 hero_version_id。未知、缺失、额外、类型或 sha/token 形状错误在服务调用前稳定拒绝且不回显值。",
+    "mutation_id 对全部动作由固定域+actor+Idempotency-Key 单向 SHA-256 确定性派生；CREATE_DRAFT/CLONE_DRAFT 的新 hero_version_id 由另一固定域以相同输入派生且不得接受客户端覆盖，其他动作使用请求中的已清洗目标 hero_version_id。原始 key/actor 不进输出或错误。",
+    "把 SET_BINDING 的 variant_id+sha256 构造成 HeroVersionBinding，其余动作只传自身载荷；构造 HeroMutationCommand 后恰一次调用 service.execute，不读取时钟。Capability、维护门禁、Product/Variant/Blob、状态机、no-op 与原子提交只由 Application 判定。",
+    "只接受 HeroMutationResult；投影前核验 action、product_key、hero_version_id。APPLIED/NEEDS_REVIEW 还必须 mutation_id 等于派生值，NO_CHANGE 必须无 mutation_id 且 replayed=false；任一漂移固定 InvalidStateError/service_result_invalid。成功严格为 {data: result.to_public()}。",
+    "测试使用真实 TestClient 安全壳与 fake service，覆盖八动作映射、创建/克隆确定性身份与重试、SET_BINDING、NO_CHANGE/APPLIED/NEEDS_REVIEW、Viewer/维护门禁等服务错误透传、缺 Idempotency-Key、非法/额外字段、结果类型/全部身份漂移、Host/身份/CSRF 边界及仅一个 POST 端点；不读正式数据。",
+    "公开模块不含写业务实现、current/default/platform 语义、用户时间或任意自由 mutation/version ID。只生成一个 allowlist 提交并报告测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}
