@@ -6,10 +6,10 @@
 
 ## 1. 全局摘要
 
-- Stage Gate 能力进度：`50%`。Stage 0、Stage 1、Stage 2、Stage 3 已完整通过阶段 Barrier。
-- 子项进度：`23/39`。
-- 当前阶段：Stage 3 商品入库与远端 AI，`4/4`，已通过真实浏览器 Barrier。
-- 当前执行波次：Stage 3 已收口；下一阶段为 Stage 4 图片管理，从 S4-01 媒体领域收敛开始。
+- Stage Gate 能力进度：`50%`。Stage 0、Stage 1、Stage 2、Stage 3 已完整通过阶段 Barrier；Stage 4 Barrier 尚未通过，百分比不因单子项完成而累计。
+- 子项进度：`24/39`。
+- 当前阶段：Stage 4 图片管理，`1/3`，进行中（S4-01 已验收并入 `main`，Stage 4 Barrier 未通过）。
+- 当前执行波次：S4-01 媒体领域收敛已收口；下一步为 S4-02 媒体 Application/API。
 - 并发策略：上限 6 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
@@ -20,7 +20,7 @@
 | 1 | 统一平台内核 | 12 | 12 | 已通过 Barrier | 无 |
 | 2 | 商品模型与迁移器 | 4 | 4 | 已通过 Barrier | 无 |
 | 3 | 商品入库与 AI | 4 | 4 | 已通过 Barrier | 无 |
-| 4 | 图片管理 | 3 | 0 | 未开始 | 下一步 S4-01 媒体领域收敛 |
+| 4 | 图片管理 | 3 | 1 | 进行中 | 下一步 S4-02 媒体 Application/API |
 | 5 | 库存与成本 | 3 | 0 | 未开始 | S5-01，等待 Stage 4 Barrier |
 | 6 | 渠道运营 | 5 | 0 | 未开始 | S6-01，等待 Stage 5 Barrier |
 | 7 | 上线、迁移与整版验收 | 5 | 0 | 未开始 | S7-01，等待 Stage 6 Barrier |
@@ -68,7 +68,19 @@ Stage 2 Barrier：commerce-ops `2230 passed`；product-core app `236 passed`；p
 
 本阶段收口包含 4 个修复 Session：3 个无写集冲突的问题并行处理，1 个由真实浏览器发现后串行补齐；全部完成验收、归档和隔离 worktree 清理。首版 fixture Apply 设计过重，被 Codex 退回并在原 Session 收紧为最小合成验收边界；最终未发现合并后缺陷。受控入口减少了底层 API 命令分散，但本轮没有可靠的用户弹窗审批计数，不估造提升比例。
 
-## 6. 更新规则
+## 6. Stage 4 明细
+
+| 子项 | 内容 | 状态 | 验收证据 |
+| --- | --- | --- | --- |
+| S4-01 | 媒体领域收敛（Variant 有序详情图纯领域操作、Hero 版本状态机、HeroVersionRepository Port + SQLite CAS Adapter） | 已完成 | 主线提交范围 `1b358cf..d3701a6`：任务定义 `1b358cf`/`4d9740f`/`d3701a6`；S4-01A `93c4e4e`/`0b51458`；S4-01B `bce111a`/`0a285c7`；S4-01C `27971c3`/`c27143b`/`f450552` |
+| S4-02 | 媒体 Application/API | 未完成 | 下一步 |
+| S4-03 | 中文图片管理页 | 未完成 | 等待 S4-02 |
+
+S4-01 收口记录（2026-09-06）：Codex 拒绝并修复了存储探测故障的误分类——探测失败显式映射为 `storage_failure` 错误（`c27143b`），不再被误归为其它故障类型；第二轮修正回退了冻结的 `application.media` 公共面顶层导出新增（`f450552`），公共导出面保持狭窄、未被扩张。本轮主线回归证据：commerce-ops `3704 passed`；product-core app `236 passed`；product-core tool `1427 passed, 1 skipped`；仅既有弃用警告，无新增失败。
+
+> 注意：S4-01 完成仅代表该子项经 Codex 验收并合入 `main`；Stage 4 Barrier 尚未单独通过，Stage Gate 能力进度不因单个子项完成而累计，S4-02/S4-03 仍为未完成状态。
+
+## 7. 更新规则
 
 1. 启动 Session 只更新“当前执行波次”，不增加完成数。
 2. 代理输出后先检查 allowlist、补丁、测试、敏感边界和不变量，再决定是否合入。
