@@ -1,0 +1,17 @@
+{
+  "task_id": "2026-09-06-v2-s3-04c1-intake-staging-paths",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04c1-intake-staging-paths",
+  "objective": "扩展统一数据根的受管临时布局，新增 staging/intake 根与安全的单 Session 目录解析能力，为网页上传适配提供唯一临时存储位置；不实现上传处理、Repository、Web 或组合装配。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/infrastructure/paths.py", "commerce-ops/tests/test_infrastructure_paths.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/sqlite/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304c1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304c1-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_infrastructure_paths.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops AGENTS、S3-04 合同与现有 paths.py；直接实现，不扩写方案。",
+    "在既有 staging 下新增固定受管目录 staging/intake，由 DataPaths.initialize() 幂等创建且权限、fsync、符号链接与就绪检查复用既有不变量。",
+    "新增 intake_staging_root 只读属性，以及接受 session_id 不透明 token、返回 staging/intake/<session_id> 的安全解析方法；构造与属性零写副作用，解析方法不得创建目录。",
+    "session_id 必须按既有 opaque token 规则校验；拒绝路径分隔符、点段、空白、非 ASCII、控制字符和超长值，公开错误不得回显输入或真实路径。",
+    "更新定向测试覆盖精确布局、初始化、幂等、未就绪、符号链接、路径逃逸及零副作用；保持 revision staging 现有行为不变。只生成一个 allowlist 提交。"
+  ]
+}
