@@ -59,6 +59,12 @@ hero_version_id/product_key、来源 Apply mutation ``source_mutation_id``（FK
 一条内容寻址绑定，固定 ``sort_order=0`` 且引用 64 位小写 SHA-256；绑定行不可改写，
 只允许在父版本仍为 draft 时新增/删除——初始 Apply 在同一 finalize 事务内先建立
 DRAFT+绑定再提交为 READY；完整覆盖由编译器/UoW 双重校验）。
+版本 9（``create-product-gallery-assets``，S4-02C1）在末尾连续追加两张 immutable
+表：全局 ``media_asset_facts``（sha256 主键 + image_format/width/height/byte_size/
+created_at 内容事实，同一 SHA 跨 Product 只存一份事实，供 Product Gallery 复用）
+与 ``product_gallery_assets``（每 (product_key, sha256) 一条 Product 显式关联，携带
+basename/created_by/created_at，sha256 外键引用全局事实；两表均以 trigger 拒绝
+UPDATE/DELETE，事实与 Product 关联均只增不改；不存 bytes/路径/临时 ID/角色/顺序）。
 
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
@@ -1034,6 +1040,107 @@ END
 """
 
 
+# ---------------------------------------------------------------- 版本 9 DDL（S4-02C1）
+
+# 全局内容事实（immutable）：同一 SHA-256 内容跨 Product 只存一份可解码事实
+# （image_format/width/height/byte_size + 事实首次创建时间），供 Product Gallery
+# 关联行复用（跨 Product 去重基础）。sha256 数据库层强制 64 位小写十六进制；
+# 尺寸与字节数为正整数（typeof integer）；image_format 为稳定小写格式码形状的非空
+# 文本、无控制字符（完整代码词表由应用层严格校验，数据库只做最小防御）。媒体
+# bytes 不入本表（内容寻址 Blob 单份存储，见 MediaBlobRepository）；本表行只增不改。
+_MEDIA_ASSET_FACTS_DDL = """
+CREATE TABLE media_asset_facts (
+    sha256       TEXT PRIMARY KEY NOT NULL
+                 CHECK (length(sha256) = 64
+                        AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    image_format TEXT NOT NULL
+                 CHECK (image_format <> ''
+                        AND image_format NOT GLOB
+                            '*[' || char(1) || '-' || char(31)
+                            || char(127) || ']*'),
+    width        INTEGER NOT NULL
+                 CHECK (typeof(width) = 'integer')
+                 CHECK (width >= 1),
+    height       INTEGER NOT NULL
+                 CHECK (typeof(height) = 'integer')
+                 CHECK (height >= 1),
+    byte_size    INTEGER NOT NULL
+                 CHECK (typeof(byte_size) = 'integer')
+                 CHECK (byte_size >= 1),
+    created_at   TEXT NOT NULL
+)
+"""
+
+# immutable：全局事实一经写入不可改写、不可移除（内容寻址复用与去重的确定性基础；
+# 不提供清理或级联删除）。
+_MEDIA_ASSET_FACTS_NO_UPDATE_DDL = """
+CREATE TRIGGER media_asset_facts_no_update
+BEFORE UPDATE ON media_asset_facts
+BEGIN
+    SELECT RAISE(ABORT, 'media_asset_facts are immutable');
+END
+"""
+
+_MEDIA_ASSET_FACTS_NO_DELETE_DDL = """
+CREATE TRIGGER media_asset_facts_no_delete
+BEFORE DELETE ON media_asset_facts
+BEGIN
+    SELECT RAISE(ABORT, 'media_asset_facts are immutable');
+END
+"""
+
+# Product → Gallery 关联（immutable）：每 (product_key, sha256) 一条素材行，显式
+# 携带该 Product 的 basename 与登记审计（created_by/created_at）；sha256 外键引用
+# 全局 ``media_asset_facts``（同一 sha 内容可被多 Product 各登记一行，复用同一份
+# 事实、不复制）。identity token（product_key）数据库层拒绝空文本、控制字符与
+# ASCII 空白；basename/created_by 拒绝空文本与控制字符（basename 允许内部空格，
+# 完整脱敏规则由应用层校验）。不存 bytes/路径/临时 ID/角色/顺序（Gallery 只浏览
+# 素材，归属绑定由 Hero/详情图显式引用表达）；本表行只增不改。
+_PRODUCT_GALLERY_ASSETS_DDL = """
+CREATE TABLE product_gallery_assets (
+    product_key TEXT NOT NULL
+                CHECK (product_key <> ''
+                       AND product_key NOT GLOB
+                           '*[' || char(1) || '-' || char(32)
+                           || char(127) || ']*'),
+    sha256      TEXT NOT NULL
+                REFERENCES media_asset_facts (sha256)
+                CHECK (length(sha256) = 64
+                       AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    basename    TEXT NOT NULL
+                CHECK (basename <> ''
+                       AND basename NOT GLOB
+                           '*[' || char(1) || '-' || char(31)
+                           || char(127) || ']*'),
+    created_by  TEXT NOT NULL
+                CHECK (created_by <> ''
+                       AND created_by NOT GLOB
+                           '*[' || char(1) || '-' || char(31)
+                           || char(127) || ']*'),
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (product_key, sha256)
+)
+"""
+
+# immutable：Product Gallery 关联行一经写入不可改写、不可移除（Gallery 无编辑/
+# 清空/删除语义；不提供清理或级联删除）。
+_PRODUCT_GALLERY_ASSETS_NO_UPDATE_DDL = """
+CREATE TRIGGER product_gallery_assets_no_update
+BEFORE UPDATE ON product_gallery_assets
+BEGIN
+    SELECT RAISE(ABORT, 'product_gallery_assets are immutable');
+END
+"""
+
+_PRODUCT_GALLERY_ASSETS_NO_DELETE_DDL = """
+CREATE TRIGGER product_gallery_assets_no_delete
+BEFORE DELETE ON product_gallery_assets
+BEGIN
+    SELECT RAISE(ABORT, 'product_gallery_assets are immutable');
+END
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -1159,6 +1266,18 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _PRODUCT_INITIAL_HERO_INTENTS_DDL,
             _PRODUCT_INITIAL_HERO_INTENTS_NO_UPDATE_DDL,
             _PRODUCT_INITIAL_HERO_INTENTS_NO_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=9,
+        name="create-product-gallery-assets",
+        statements=(
+            _MEDIA_ASSET_FACTS_DDL,
+            _MEDIA_ASSET_FACTS_NO_UPDATE_DDL,
+            _MEDIA_ASSET_FACTS_NO_DELETE_DDL,
+            _PRODUCT_GALLERY_ASSETS_DDL,
+            _PRODUCT_GALLERY_ASSETS_NO_UPDATE_DDL,
+            _PRODUCT_GALLERY_ASSETS_NO_DELETE_DDL,
         ),
     ),
 )
