@@ -1,0 +1,19 @@
+{
+  "task_id": "2026-09-06-v2-s3-04b4-ai-generation-job",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04b4-ai-generation-job",
+  "objective": "实现 Intake AI 生成 Job 的纯 Application 编排：从 Session 和受控输入 Port 构造请求，解析固定 Product Type/Profile/Prompt，先持久 AI_RUNNING，再供 Web 后台单次完成；Web 不拼 Prompt、不读媒体。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/application/intake/workflow_generation.py", "commerce-ops/tests/test_intake_workflow_generation.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/application/intake/__init__.py", "commerce-ops/src/commerce_ops/application/intake/workflow_ai.py", "commerce-ops/src/commerce_ops/application/ai/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304b4-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304b4-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_workflow_generation.py commerce-ops/tests/test_intake_workflow_ai.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops AGENTS、S3-04 合同、AI contracts 和 workflow_ai；直接实现，不修改冻结底层合同。",
+    "定义严格不可变 IntakeAiInput（JSON-safe context + AiRunMedia）、IntakeAiInputPort、IntakeGenerationConfig（ProfileSnapshot/prompt/adapter_version/timeout）、IntakeGenerationConfigResolver、StartGenerationCommand 与 StartedGenerationJob；repr 不泄漏正文、媒体、Prompt 或 credential_ref。",
+    "StartGenerationService.start 的顺序固定：先检查 AI_INVOKE，再读取 Session/核对 expected_version，然后 input Port 恰调用一次；按是否含媒体调用 config resolver 恰一次，构造 AiRunRequest(INTAKE_PROPOSAL_SCHEMA)，最后调用 IntakeAiWorkflowService.start 持久 AI_RUNNING。前置失败零 CAS/零 Provider 调用。",
+    "product_type_key 由用户/系统命令显式给出，模型不得伪造；adapter_version、Profile 与 Prompt 只来自受控 config resolver。媒体存在但 Profile 不支持 vision 时在 AI_RUNNING 前拒绝。",
+    "StartedGenerationJob 携带已持久 running_session、AiRunRequest、product_type_key、adapter_version、timeout；后台 CompleteGenerationService.complete 只转调 IntakeAiWorkflowService.complete 一次，使用 running_session.version，Provider 慢/失败/非法输出语义完全复用 B2。",
+    "提供 cancel(session_id, expected_version, run_id, context) 薄转调，迟到完成由 B2 的 run/version CAS 拒绝；不自动重试、不切模型、不降级、不 sleep。",
+    "测试覆盖权限先于 input、Session/版本、文本/视觉 Profile、输入/配置失败、start CAS、后台单次 Provider、取消/迟到、失败保留旧稿和 repr 脱敏；只生成一个 allowlist 提交。"
+  ]
+}
