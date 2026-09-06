@@ -747,10 +747,24 @@ def run_fixture_server(
     app = build_fixture_app(
         composition,
         scheduler=None,  # 默认进程内线程调度器（演示 AI 状态条）
+        # ``allowed_hosts`` 同时服务安全门禁的两处校验，二者共用同一集合：
+        # - Host 头校验（gate）要求**精确项**（含端口）：``127.0.0.1:8877``。
+        # - Origin 校验（gate 的 ``_check_origin``）要求 **裸 hostname**（不含
+        #   端口）在集合内：浏览器写请求 Origin ``http://127.0.0.1:8877`` 取
+        #   ``127.0.0.1``。只给带端口项会导致真实浏览器合法同源写请求被误判为
+        #   ``origin_mismatch``，故必须两者同时提供。
+        # 集合仅含回环监听地址（127.0.0.1 / ::1 / localhost 及其端口形式）；
+        # 不加入 0.0.0.0、外部域名或通配符（fail-closed）。
         allowed_hosts={
+            # 裸回环 hostname：供 Origin hostname 校验（含 IPv6 ``::1``）。
+            "127.0.0.1",
+            "::1",
+            "localhost",
+            # Host 头精确项（含端口）：浏览器经回环访问。
             f"127.0.0.1:{port}",
             f"[::1]:{port}",
             f"localhost:{port}",
+            # TestClient（ASGI 进程内）默认 Host。
             "testserver",
         },
         demo_identity=True,

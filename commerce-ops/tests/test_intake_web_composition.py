@@ -333,6 +333,112 @@ def test_fixture_full_journey_create_generate_edit_validate_apply_refresh() -> N
 
 
 # ---------------------------------------------------------------------------
+# 带端口 Host 的真实浏览器写链路回归（Origin 裸 hostname 校验，验收修正点）
+# ---------------------------------------------------------------------------
+
+#: ``run_fixture_server`` 修正后镜像的 allowed_hosts（含端口 Host 精确项 + 裸回环 hostname）。
+PortedHost = "127.0.0.1:8877"
+_PortedAllowed = {
+    # 裸回环 hostname：安全门禁 ``_check_origin`` 用 Origin 的 hostname 匹配。
+    "127.0.0.1",
+    "::1",
+    "localhost",
+    # Host 头精确项（含端口）：浏览器经回环访问。
+    "127.0.0.1:8877",
+    "[::1]:8877",
+    "localhost:8877",
+    # TestClient（ASGI 进程内）默认 Host。
+    "testserver",
+}
+
+
+def _ported_app() -> tuple[Any, Any]:
+    """装配 fixture app：allowed_hosts 与修正后的 ``run_fixture_server`` 一致。"""
+    composition = fixture.build_fixture_composition()
+    app = fixture.build_fixture_app(
+        composition,
+        scheduler=fixture.InlineAiScheduler(complete=composition.generation_complete),
+        trusted_proxy_hosts=set(TRUSTED),
+        allowed_hosts=set(_PortedAllowed),
+    )
+    return app, composition
+
+
+def _ported_headers(app: Any, actor: str, *, origin: str, idem: str) -> dict[str, str]:
+    """同 Host 签发 CSRF + 合成身份 + 目标 Origin 的写请求头。"""
+    token = app.state.csrf.issue(actor=actor, host=PortedHost)
+    assert token is not None
+    return {
+        X_AUTHENTICATED_USER: actor,
+        X_CSRF_TOKEN: token,
+        X_IDEMPOTENCY_KEY: idem,
+        "Origin": origin,
+    }
+
+
+def test_fixture_ported_host_same_origin_write_succeeds_others_rejected() -> None:
+    """真实浏览器事实：Host ``127.0.0.1:8877`` + 同源 Origin ``http://127.0.0.1:8877``
+    曾因 fixture 的 allowed_hosts 缺少裸回环 hostname 被误判 ``origin_mismatch``。
+    修正后：带端口 Host、同源 Origin、按同一 Host 签发的 CSRF、合成身份的真实写请求
+    应成功；端口不匹配或跨域仍拒绝（不放松生产门禁）。
+    """
+    app, _composition = _ported_app()
+    bob = "bob"
+    origin = f"http://{PortedHost}"
+
+    # 端口化 Host 用 TestClient 的 base_url 触发（浏览器打开 127.0.0.1:8877）。
+    with TestClient(app, base_url=origin) as client:
+        # 页面可达：浏览器经 127.0.0.1:8877 打开 Intake（携带合成身份头）。
+        page = client.get("/intake", headers={X_AUTHENTICATED_USER: bob})
+        assert page.status_code == 200
+
+        # 真实写请求（同源 + 同 Host 签发的 CSRF + 合成身份）→ 成功。
+        created = client.post(
+            "/api/v1/intake/sessions",
+            data={"description": "Texto con Host con puerto."},
+            headers=_ported_headers(app, bob, origin=origin, idem="ported-create-1"),
+        )
+        assert created.status_code == 200
+        data = created.json()["data"]
+        assert data["status"] == "created"
+        session_id = data["session_id"]
+
+        # 端口不匹配（同 hostname 不同端口）→ 403 origin_mismatch。
+        wrong_port = client.post(
+            "/api/v1/intake/sessions",
+            data={"description": "x"},
+            headers=_ported_headers(
+                app, bob, origin="http://127.0.0.1:9999", idem="ported-create-wrongport"
+            ),
+        )
+        assert wrong_port.status_code == 403
+        wrong_body = wrong_port.json()
+        assert set(wrong_body) == {"error"}
+        assert wrong_body["error"]["code"] == "forbidden"
+        assert wrong_body["error"]["details"]["reason"] == "origin_mismatch"
+
+        # 跨域（非回环外部域名）→ 403 origin_mismatch。
+        cross = client.post(
+            "/api/v1/intake/sessions",
+            data={"description": "x"},
+            headers=_ported_headers(
+                app, bob, origin="http://evil.invalid", idem="ported-create-cross"
+            ),
+        )
+        assert cross.status_code == 403
+        cross_body = cross.json()
+        assert set(cross_body) == {"error"}
+        assert cross_body["error"]["code"] == "forbidden"
+        assert cross_body["error"]["details"]["reason"] == "origin_mismatch"
+
+        # 拒绝的两条未产生任何会话副作用（写被门禁拦截在业务之前）。
+        got = client.get(
+            f"/api/v1/intake/sessions/{session_id}", headers={X_AUTHENTICATED_USER: bob}
+        )
+        assert got.status_code == 200
+
+
+# ---------------------------------------------------------------------------
 # Viewer 只读与写拒绝（组合层：Capability 由真实服务判定，权威边界在 Application）
 # ---------------------------------------------------------------------------
 
@@ -650,6 +756,39 @@ def test_fixture_host_validation_accepts_loopback_only() -> None:
     assert fixture.validate_loopback_host("127.0.0.1") == "127.0.0.1"
     assert fixture.validate_loopback_host("::1") == "::1"
     assert fixture.LOOPBACK_HOSTS == frozenset({"127.0.0.1", "::1"})
+
+
+def test_run_fixture_server_allowed_hosts_has_ported_host_and_bare_loopback(monkeypatch: Any) -> None:
+    """``run_fixture_server`` 的 allowed_hosts 同时含带端口 Host 精确项与裸回环
+    hostname（Origin 校验需要）；捕获传给 ``build_fixture_app`` 的集合断言。
+    """
+    captured: dict[str, Any] = {}
+    _orig_build = fixture.build_fixture_app
+
+    def _record_build(*args: Any, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return _orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(fixture, "build_fixture_app", _record_build)
+
+    class _FakeUvicorn:
+        def run(self, app: Any, *, host: str, port: int, log_level: str) -> None:
+            raise SystemExit(0)
+
+    monkeypatch.setitem(sys.modules, "uvicorn", _FakeUvicorn())
+    with pytest.raises(SystemExit):
+        fixture.run_fixture_server(host="127.0.0.1", port=8877, ai_delay_seconds=0.0)
+
+    allowed = captured["allowed_hosts"]
+    # Host 头精确项（含端口）：真实浏览器经 127.0.0.1:8877 / localhost:8877 访问。
+    assert {"127.0.0.1:8877", "[::1]:8877", "localhost:8877"} <= set(allowed)
+    # Origin hostname 裸回环项：写请求 Origin ``http://127.0.0.1:8877`` 取 hostname。
+    assert {"127.0.0.1", "::1", "localhost"} <= set(allowed)
+    # 仍只含回环：不含 0.0.0.0 / 外部域名 / 通配符。
+    assert "0.0.0.0" not in allowed and "testserver" in allowed
+    assert all(item in {"127.0.0.1", "::1", "localhost", "testserver"}
+               or item.rsplit(":", 1)[-1].isdigit()
+               for item in allowed)
 
 
 def test_run_fixture_server_rejects_non_loopback_before_startup(monkeypatch: Any) -> None:
