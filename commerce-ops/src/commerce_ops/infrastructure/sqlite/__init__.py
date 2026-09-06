@@ -56,6 +56,19 @@
   == expected_version+1 才原子 +1；冲突/跳版本/回退/缺失全部零写入），
   ``get_by_mutation_id`` APPLYING 即命中；列 ↔ 文档交叉复核，损坏/非 canonical
   行 fail-closed（ConfigurationError，不回显内容）。
+- ``SQLiteHeroVersionRepository``（S4-01c，migration 8 ``create-initial-hero-versions``）：
+  ``application.media.repository.HeroVersionRepository`` Protocol 的实现——把 S4-01b
+  纯状态机安全接入既有 ``hero_versions``/``hero_version_bindings`` 表：确定性读取
+  （``get`` / 按 product_key 的 ``list``，绑定按领域 canonical variant_id 序、list 按
+  created_at + hero_version_id 序）；``create_draft`` 要求 DRAFT + 显式已存在来源
+  ``source_mutation_id``（版本行与全部绑定同一事务；ID/名称/来源占用冲突 fail-closed，
+  同内容重放不伪装新建成功）；CAS ``save(previous, current)`` 先在同一事务内逐字段
+  核对数据库快照与 previous 完全一致，只允许 DRAFT->DRAFT / DRAFT->READY /
+  READY->ARCHIVED 单向写入（终态不改名/改绑定，并发/旧快照稳定 conflict，
+  不 last-write-wins）；CAS ``delete_draft(previous)`` 只删精确一致的 DRAFT（先删绑定
+  再删版本行）。损坏行/坏状态/坏时间/重复绑定/非法 sha/name 一律 fail-closed
+  （ConfigurationError ``corrupt_stored_record``），不解析 SQLite 异常正文，不回显
+  动态名称/ID/SHA/时间。
 
 本模块只使用 Python 标准库 ``sqlite3``；不提前实现 Files（S1-03）、Mutation 执行器
 （S1-04C/D）、恢复服务（S1-04D）或任何尚未冻结的 V2 领域表。
@@ -79,6 +92,7 @@ from .mutation_uow import (
 )
 from .migration_repository import SQLiteMigrationEvidenceRepository
 from .intake_repository import SQLiteIntakeSessionRepository
+from .hero_repository import SQLiteHeroVersionRepository
 from .repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
@@ -93,6 +107,7 @@ __all__ = [
     "SQLiteProductApplyIntentRepository",
     "SQLiteMigrationEvidenceRepository",
     "SQLiteIntakeSessionRepository",
+    "SQLiteHeroVersionRepository",
     "SQLiteSkuRegistryRepository",
     "SchemaMigration",
     "IntegrityIssue",

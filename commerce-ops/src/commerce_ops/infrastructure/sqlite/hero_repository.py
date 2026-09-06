@@ -1,0 +1,743 @@
+"""SQLiteHeroVersionRepository 实现（S4-01c，migration 8 ``create-initial-hero-versions``）。
+
+实现 ``application.media.repository.HeroVersionRepository`` Protocol，把 S4-01b
+纯内存 ``HeroVersion`` 状态机安全接入既有 ``hero_versions`` /
+``hero_version_bindings`` schema：
+
+- **读路径**（``get`` / ``list``）：无写事务只读查询；存储行**严格解码**为不可变
+  ``HeroVersion`` —— 任何坏状态、坏时间、重复绑定、非法 sha/name、``name_key``
+  与 ``version_name.casefold()`` 漂移、终态（READY/ARCHIVED）零绑定等一律
+  fail-closed 为稳定 ``ConfigurationError``（reason ``corrupt_stored_record``），
+  不猜测、不静默归一化，公开错误不回显行值。绑定顺序为领域 canonical
+  ``variant_id`` 升序；``list`` 固定 ``created_at``、``hero_version_id`` 升序。
+- **写路径**：``create_draft``（DRAFT 版本行 + 全部绑定同一 ``BEGIN IMMEDIATE``
+  事务；来源 ``source_mutation_id`` 必须指向已存在 ``mutation_intents`` 行，
+  版本 ID / (product_key, name_key) / source_mutation_id 冲突确定性探测并
+  fail-closed，同内容重放不伪装新建成功）、CAS ``save(previous, current)``
+  （先在同一事务内逐字段确认数据库快照与 ``previous`` 完全一致，再只允许
+  DRAFT->DRAFT / DRAFT->READY / READY->ARCHIVED 单向写入；READY/ARCHIVED 终态
+  不改名/改绑定；并发与旧快照稳定 ``ConflictError`` / ``NotFoundError``，
+  绝不 last-write-wins）、CAS ``delete_draft(previous)``（与 ``previous`` 精确
+  一致的 DRAFT 才在同一事务**先删绑定再删版本行**；READY/ARCHIVED、旧快照、
+  不存在一律 fail-closed）。
+- 数据库层 trigger/CHECK（只允许 DRAFT 插入、draft->ready/ready->archived 单向
+  迁移、终态行不可删除、绑定行不可 UPDATE、绑定只随 DRAFT 父版本增删）由本实现
+  通过先探测后写入的方式遵守；**不解析 SQLite 异常正文**做分类（IntegrityError
+  一律经确定性存在性探测转稳定错误）。schema CHECK 已保证 identity/name 文本列
+  不含空白与控制字符（created_by 除外，其 DB 层只拒绝空串；读侧语义校验由
+  ``HeroVersion`` 构造器执行）。
+- 存储时间一律经 ``_time`` 定宽 UTC 文本（``encode_datetime`` / ``decode_datetime``），
+  读侧严格回解。本实现**不读时钟、不读环境变量、不自判授权或运行模式**（S1-05
+  写门禁属 Application/Mutation 层）；只消费注入的 ``SQLiteDatabase``。
+
+本模块只依赖标准库 ``sqlite3`` 与既有 Application DTO/Protocol/纯领域
+（``application.contracts`` / ``application.media.hero`` /
+``application.product.hero``）；不修改 migration 8、SQLiteDatabase、Mutation UoW、
+SKU/Intake Repository 或任何 Application 合同。Repository 的 standalone 事务为
+基础设施能力；与 Mutation UoW / Apply 的同事务组合留给后续编排任务。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Sequence
+
+from commerce_ops.application.contracts.errors import (
+    CommerceOpsError,
+    ConfigurationError,
+    ConflictError,
+    ErrorCode,
+    InvalidArgumentError,
+    InvalidStateError,
+    NotFoundError,
+)
+from commerce_ops.application.media.hero import HeroVersion, HeroVersionStatus
+from commerce_ops.application.product.hero import (
+    HeroVersionBinding,
+    derive_hero_version_name_key,
+)
+
+from ._time import decode_datetime, encode_datetime
+from .database import SQLiteDatabase
+
+#: 本 Repository 读写涉及的表（schema 门禁用；须 +1 与 schema_migrations 匹配）。
+_REPO_TABLES = ("hero_versions", "hero_version_bindings", "mutation_intents")
+
+#: 版本行读取列（显式列清单，严格解码；不含 SELECT *）。
+_VERSION_SELECT = (
+    "SELECT hero_version_id, product_key, version_name, name_key,"
+    " source_mutation_id, status, created_by, created_at, updated_at"
+    " FROM hero_versions"
+)
+#: 绑定行读取列。
+_BINDING_SELECT = (
+    "SELECT hero_version_id, variant_id, sort_order, media_sha256, created_at"
+    " FROM hero_version_bindings"
+)
+
+# 状态文本 <-> 领域枚举（机器值对齐 schema CHECK）。
+_STATUS_BY_TEXT = {
+    HeroVersionStatus.DRAFT.value: HeroVersionStatus.DRAFT,
+    HeroVersionStatus.READY.value: HeroVersionStatus.READY,
+    HeroVersionStatus.ARCHIVED.value: HeroVersionStatus.ARCHIVED,
+}
+
+
+# ---------------------------------------------------------------- 稳定错误
+
+
+def _storage_error() -> ConfigurationError:
+    """存储层故障（sqlite3 非冲突错误）：稳定 ConfigurationError。"""
+    return ConfigurationError(
+        "hero version storage is not available",
+        details={"reason": "storage_failure"},
+    )
+
+
+def _corrupt_record() -> ConfigurationError:
+    """存储行损坏/篡改：稳定 ConfigurationError，不回显行值。"""
+    return ConfigurationError(
+        "a stored hero version record is corrupt",
+        details={"reason": "corrupt_stored_record"},
+    )
+
+
+def _schema_not_initialized() -> CommerceOpsError:
+    return CommerceOpsError(
+        "database schema is not initialized; run migrate() first",
+        code=ErrorCode.CONFIGURATION,
+        details={"reason": "schema_not_initialized"},
+    )
+
+
+def _duplicate_hero_version_id() -> ConflictError:
+    return ConflictError(
+        "a hero version with this id already exists",
+        details={"reason": "duplicate_hero_version_id"},
+    )
+
+
+def _duplicate_hero_version_name() -> ConflictError:
+    return ConflictError(
+        "a hero version with this name already exists for the product",
+        details={"reason": "duplicate_hero_version_name"},
+    )
+
+
+def _source_mutation_not_found() -> NotFoundError:
+    return NotFoundError(
+        "the source mutation for this hero version does not exist",
+        details={"reason": "source_mutation_not_found"},
+    )
+
+
+def _source_mutation_already_used() -> ConflictError:
+    return ConflictError(
+        "the source mutation already produced a hero version",
+        details={"reason": "source_mutation_already_used"},
+    )
+
+
+def _version_not_found() -> NotFoundError:
+    return NotFoundError(
+        "hero version not found",
+        details={"reason": "hero_version_not_found"},
+    )
+
+
+def _version_changed() -> ConflictError:
+    return ConflictError(
+        "the hero version changed since it was read",
+        details={"reason": "hero_version_changed"},
+    )
+
+
+def _creation_conflict() -> ConflictError:
+    return ConflictError(
+        "hero version creation conflicted with existing storage state",
+        details={"reason": "hero_version_creation_conflict"},
+    )
+
+
+def _invalid(field: str, reason: str, message: str) -> InvalidArgumentError:
+    return InvalidArgumentError(message, details={"field": field, "reason": reason})
+
+
+def _invalid_state(field: str, reason: str, message: str) -> InvalidStateError:
+    return InvalidStateError(message, details={"field": field, "reason": reason})
+
+
+def _clean_key(value: object, *, field: str) -> str:
+    """查询/引用 token：非空字符串、拒绝控制字符（strip 后返回，与既有
+    Repository 读取键约定一致）；错误不回显输入值。"""
+    if not isinstance(value, str):
+        raise _invalid(field, "invalid_type", f"{field} must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise _invalid(field, "empty", f"{field} must not be empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+        raise _invalid(field, "control_characters",
+                       f"{field} must not contain control characters")
+    return stripped
+
+
+# ---------------------------------------------------------------- schema 门禁
+
+
+def _require_schema(conn: sqlite3.Connection) -> None:
+    """读/写前确认数据库已完成迁移（避免向未迁移库泄漏 'no such table' 细节）。"""
+    placeholders = ", ".join("?" for _ in (*_REPO_TABLES, "schema_migrations"))
+    row = conn.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
+        f" AND name IN ({placeholders})",
+        (*_REPO_TABLES, "schema_migrations"),
+    ).fetchone()
+    if int(row[0]) != len(_REPO_TABLES) + 1:
+        raise _schema_not_initialized()
+
+
+# ---------------------------------------------------------------- 行解码
+
+
+def _require_canonical_text(value: object) -> str:
+    """存储文本列：非空字符串且无首尾空白（规范存储值；异常抛 ValueError，
+    由解码方统一转 corrupt_stored_record）。"""
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError("non-canonical stored text")
+    return value
+
+
+def _require_row_text(row: sqlite3.Row, column: str) -> str:
+    return _require_canonical_text(row[column])
+
+
+def _require_row_int(row: sqlite3.Row, column: str) -> int:
+    """整数列：真 int（拒绝 bool/浮点/文本），调用方再校验范围语义。"""
+    value = row[column]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("invalid stored integer")
+    return value
+
+
+def _decode_version(row: sqlite3.Row,
+                    binding_rows: Sequence[sqlite3.Row]) -> HeroVersion:
+    """把 ``hero_versions`` 行 + 全部 ``hero_version_bindings`` 行严格解码为
+    ``HeroVersion``（不可变快照）。
+
+    任何损坏/篡改（身份/名称/来源文本非 canonical、状态非三值、时间非定宽 UTC
+    文本、``name_key`` 与版本名 casefold 漂移、绑定行含非法 variant/sha/sort_order/
+    时间、同一 Variant 重复绑定、终态 READY/ARCHIVED 零绑定、无法通过领域构造
+    校验的任何语义）一律 fail-closed 抛稳定 ``ConfigurationError``
+    （``corrupt_stored_record``），不猜测、不静默归一化，公开输出不回显行值。
+    """
+    try:
+        hero_version_id = _require_row_text(row, "hero_version_id")
+        product_key = _require_row_text(row, "product_key")
+        version_name = _require_row_text(row, "version_name")
+        name_key = _require_row_text(row, "name_key")
+        source_mutation_id = _require_row_text(row, "source_mutation_id")
+        created_by = row["created_by"]
+        if not isinstance(created_by, str) or not created_by:
+            raise ValueError("invalid stored created_by")
+        status_text = _require_row_text(row, "status")
+        if status_text not in _STATUS_BY_TEXT:
+            raise ValueError("invalid stored status")
+        created_at = decode_datetime(_require_row_text(row, "created_at"))
+        updated_at = decode_datetime(_require_row_text(row, "updated_at"))
+        # name_key 为应用层派生列：与存储 version_name 的 casefold 不一致即漂移。
+        if derive_hero_version_name_key(version_name) != name_key:
+            raise ValueError("stored name_key drifted from the version name")
+        status = _STATUS_BY_TEXT[status_text]
+        bindings: list[HeroVersionBinding] = []
+        for binding_row in binding_rows:
+            # 绑定行文本/整数列逐一严格核验（媒体 sha/名称语义由绑定构造器校验）。
+            _require_canonical_text(binding_row["hero_version_id"])
+            variant_id = _require_canonical_text(binding_row["variant_id"])
+            media_sha256 = _require_canonical_text(binding_row["media_sha256"])
+            sort_order = _require_row_int(binding_row, "sort_order")
+            if sort_order < 0:
+                raise ValueError("invalid stored binding sort order")
+            decode_datetime(_require_canonical_text(binding_row["created_at"]))
+            bindings.append(
+                HeroVersionBinding(variant_id=variant_id, sha256=media_sha256)
+            )
+        # 终态 READY/ARCHIVED 至少绑定一个 Variant（初始 Apply 与 promote 不变量；
+        # 零绑定只允许出现在 DRAFT）。
+        if status in (HeroVersionStatus.READY, HeroVersionStatus.ARCHIVED):
+            if not bindings:
+                raise ValueError("terminal hero version without bindings")
+        return HeroVersion(
+            hero_version_id=hero_version_id,
+            product_key=product_key,
+            version_name=version_name,
+            created_by=created_by,
+            created_at=created_at,
+            status=status,
+            bindings=bindings,
+            updated_at=updated_at,
+        )
+    except ConfigurationError:
+        raise
+    except (TypeError, ValueError, InvalidArgumentError) as exc:
+        # HeroVersion/HeroVersionBinding 构造器抛 InvalidArgumentError（如名称违反
+        # V2 10.3、重复绑定、非法时间线）同样视为存储行损坏。
+        raise _corrupt_record() from exc
+
+
+def _fetch_version_row(conn: sqlite3.Connection,
+                       hero_version_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        _VERSION_SELECT + " WHERE hero_version_id = ?", (hero_version_id,)
+    ).fetchone()
+
+
+def _fetch_binding_rows(conn: sqlite3.Connection,
+                        hero_version_id: str) -> list[sqlite3.Row]:
+    """一个版本的全部绑定行，按领域 canonical variant_id 升序返回。"""
+    return list(
+        conn.execute(
+            _BINDING_SELECT + " WHERE hero_version_id = ? ORDER BY variant_id",
+            (hero_version_id,),
+        )
+    )
+
+
+def _load_snapshot(conn: sqlite3.Connection,
+                   hero_version_id: str) -> HeroVersion | None:
+    """同连接读取并严格解码一个版本的快照；不存在返回 None；损坏 fail-closed。"""
+    row = _fetch_version_row(conn, hero_version_id)
+    if row is None:
+        return None
+    return _decode_version(row, _fetch_binding_rows(conn, hero_version_id))
+
+
+# ---------------------------------------------------------------- 探测助手
+
+
+def _exists(conn: sqlite3.Connection, sql: str, params: tuple[object, ...]) -> bool:
+    """只读存在性探测：sqlite3 故障一律按不存在处理（调用方转稳定冲突）。"""
+    try:
+        return conn.execute(sql, params).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def _version_id_exists(conn: sqlite3.Connection, hero_version_id: str) -> bool:
+    return _exists(
+        conn,
+        "SELECT 1 FROM hero_versions WHERE hero_version_id = ? LIMIT 1",
+        (hero_version_id,),
+    )
+
+
+def _name_exists(conn: sqlite3.Connection, product_key: str,
+                 name_key: str) -> bool:
+    return _exists(
+        conn,
+        "SELECT 1 FROM hero_versions WHERE product_key = ? AND name_key = ? LIMIT 1",
+        (product_key, name_key),
+    )
+
+
+def _name_exists_excluding(conn: sqlite3.Connection, product_key: str,
+                           name_key: str, hero_version_id: str) -> bool:
+    return _exists(
+        conn,
+        "SELECT 1 FROM hero_versions WHERE product_key = ? AND name_key = ?"
+        " AND hero_version_id <> ? LIMIT 1",
+        (product_key, name_key, hero_version_id),
+    )
+
+
+def _source_mutation_exists(conn: sqlite3.Connection,
+                            source_mutation_id: str) -> bool:
+    return _exists(
+        conn,
+        "SELECT 1 FROM mutation_intents WHERE mutation_id = ? LIMIT 1",
+        (source_mutation_id,),
+    )
+
+
+def _source_mutation_used(conn: sqlite3.Connection,
+                          source_mutation_id: str) -> bool:
+    return _exists(
+        conn,
+        "SELECT 1 FROM hero_versions WHERE source_mutation_id = ? LIMIT 1",
+        (source_mutation_id,),
+    )
+
+
+# ---------------------------------------------------------------- 写入原语
+
+
+def _insert_version_row(conn: sqlite3.Connection, version: HeroVersion,
+                        source_mutation_id: str) -> None:
+    """插入 DRAFT 版本行（schema trigger：版本只能以 draft 插入）。"""
+    conn.execute(
+        "INSERT INTO hero_versions (hero_version_id, product_key, version_name,"
+        " name_key, source_mutation_id, status, created_by, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?)",
+        (
+            version.hero_version_id,
+            version.product_key,
+            version.version_name,
+            version.name_key,
+            source_mutation_id,
+            version.created_by,
+            encode_datetime(version.created_at),
+            encode_datetime(version.updated_at),
+        ),
+    )
+
+
+def _replace_bindings(conn: sqlite3.Connection, version: HeroVersion) -> None:
+    """DRAFT 内容更新：删除该版本全部绑定行后按 canonical 顺序重建（同事务）。
+
+    绑定行不可 UPDATE（schema trigger），编辑 = DRAFT 期删除后重建；``sort_order``
+    取 canonical 顺序下标（0 起），``created_at`` 记录本次落库时间。
+    """
+    conn.execute(
+        "DELETE FROM hero_version_bindings WHERE hero_version_id = ?",
+        (version.hero_version_id,),
+    )
+    encoded_at = encode_datetime(version.updated_at)
+    for sort_order, binding in enumerate(version.bindings):
+        conn.execute(
+            "INSERT INTO hero_version_bindings (hero_version_id, variant_id,"
+            " sort_order, media_sha256, created_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                version.hero_version_id,
+                binding.variant_id,
+                sort_order,
+                binding.sha256,
+                encoded_at,
+            ),
+        )
+
+
+def _update_version_row(conn: sqlite3.Connection, current: HeroVersion,
+                        old_status_text: str) -> None:
+    """把版本行更新为 ``current`` 的可写字段（名称/name_key/状态/updated_at）。
+
+    ``old_status_text`` 为守卫值（数据库快照 == ``previous`` 时的状态文本）；
+    rowcount 非 1 说明快照在事务内漂移，fail-closed 转稳定冲突并整体回滚。
+    """
+    cursor = conn.execute(
+        "UPDATE hero_versions SET version_name = ?, name_key = ?, status = ?,"
+        " updated_at = ? WHERE hero_version_id = ? AND status = ?",
+        (
+            current.version_name,
+            current.name_key,
+            current.status.value,
+            encode_datetime(current.updated_at),
+            current.hero_version_id,
+            old_status_text,
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise _version_changed()
+
+
+# ---------------------------------------------------------------- Repository
+
+
+class SQLiteHeroVersionRepository:
+    """``HeroVersionRepository`` 的 SQLite 实现（S4-01c，migration 8）。
+
+    依赖注入：只接收 ``SQLiteDatabase``（调用方显式提供；本类不读取环境变量、
+    不解析数据根、不自判授权/运行模式）。读路径为无写事务只读查询；写路径各自在
+    单个 ``SQLiteDatabase.transaction``（``BEGIN IMMEDIATE``）内完成，任一步失败
+    整体回滚；冲突分类一律经确定性存在性探测，不解析 SQLite 异常正文；损坏行
+    fail-closed（reason ``corrupt_stored_record``），公开错误不回显动态值。
+    """
+
+    def __init__(self, database: SQLiteDatabase) -> None:
+        if not isinstance(database, SQLiteDatabase):
+            raise TypeError("database must be a SQLiteDatabase instance")
+        self._database = database
+
+    # ------------------------------------------------------------ get
+
+    def get(self, hero_version_id: object) -> HeroVersion | None:
+        """按 ``hero_version_id`` 读取完整快照；不存在返回 None（只读查询）。"""
+        cleaned = _clean_key(hero_version_id, field="hero_version_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            row = _fetch_version_row(conn, cleaned)
+            if row is None:
+                return None
+            return _decode_version(row, _fetch_binding_rows(conn, cleaned))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------ list
+
+    def list(self, product_key: object) -> Sequence[HeroVersion]:
+        """列出指定 Product 的全部版本快照；排序固定 ``created_at``、
+        ``hero_version_id`` 升序（只读查询）。"""
+        cleaned = _clean_key(product_key, field="product_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                _VERSION_SELECT + " WHERE product_key = ?"
+                " ORDER BY created_at ASC, hero_version_id ASC",
+                (cleaned,),
+            ).fetchall()
+            versions: list[HeroVersion] = []
+            for row in rows:
+                hero_version_id = str(row["hero_version_id"])
+                versions.append(
+                    _decode_version(
+                        row, _fetch_binding_rows(conn, hero_version_id)
+                    )
+                )
+            return tuple(versions)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------ create_draft
+
+    def create_draft(self, version: HeroVersion, *,
+                     source_mutation_id: object) -> HeroVersion:
+        """新建并持久化 DRAFT 版本（版本行 + 全部绑定同一事务），返回该版本。
+
+        冲突探测顺序固定（确定性，探测与写入同事务无窗口）：版本 ID 已存在 →
+        同 Product 名称（casefold）已被占用 → 来源 mutation 不存在（外键） →
+        来源 mutation 已被另一版本占用 → 写入；任一失败整体回滚、零残留。
+        """
+        if not isinstance(version, HeroVersion):
+            raise _invalid("version", "invalid_type",
+                           "version must be a validated HeroVersion")
+        if version.status is not HeroVersionStatus.DRAFT:
+            raise _invalid_state(
+                "status", "create_requires_draft",
+                "a new hero version must be created as draft",
+            )
+        source_mutation_id = _clean_key(source_mutation_id,
+                                        field="source_mutation_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            try:
+                with self._database.transaction(conn):
+                    self._require_create_free(conn, version, source_mutation_id)
+                    _insert_version_row(conn, version, source_mutation_id)
+                    _replace_bindings(conn, version)
+                return version
+            except sqlite3.IntegrityError as exc:
+                raise self._classify_create_conflict(
+                    conn, version, source_mutation_id
+                ) from exc
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _require_create_free(conn: sqlite3.Connection, version: HeroVersion,
+                             source_mutation_id: str) -> None:
+        """事务内确定性探测：任一占用即抛稳定冲突/缺失错误（零写入）。"""
+        if _version_id_exists(conn, version.hero_version_id):
+            raise _duplicate_hero_version_id()
+        if _name_exists(conn, version.product_key, version.name_key):
+            raise _duplicate_hero_version_name()
+        if not _source_mutation_exists(conn, source_mutation_id):
+            raise _source_mutation_not_found()
+        if _source_mutation_used(conn, source_mutation_id):
+            raise _source_mutation_already_used()
+
+    def _classify_create_conflict(
+        self, conn: sqlite3.Connection, version: HeroVersion,
+        source_mutation_id: str,
+    ) -> ConflictError | NotFoundError:
+        """事务已回滚后按存在性探测稳定分类（不解析 SQLite 错误文本）。
+
+        探测顺序与 ``_require_create_free`` 一致；探测读取失败按不存在处理
+        （兜底冲突仍为稳定 ConflictError）。
+        """
+        if _version_id_exists(conn, version.hero_version_id):
+            return _duplicate_hero_version_id()
+        if _name_exists(conn, version.product_key, version.name_key):
+            return _duplicate_hero_version_name()
+        if not _source_mutation_exists(conn, source_mutation_id):
+            return _source_mutation_not_found()
+        if _source_mutation_used(conn, source_mutation_id):
+            return _source_mutation_already_used()
+        return _creation_conflict()
+
+    # ------------------------------------------------------------ save
+
+    def save(self, previous: HeroVersion, current: HeroVersion) -> HeroVersion:
+        """CAS 保存：见 ``HeroVersionRepository.save`` docstring。"""
+        self._validate_save_inputs(previous, current)
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            try:
+                with self._database.transaction(conn):
+                    self._apply_save(conn, previous, current)
+                return current
+            except sqlite3.IntegrityError as exc:
+                raise self._classify_save_conflict(
+                    conn, previous, current
+                ) from exc
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _validate_save_inputs(previous: HeroVersion,
+                              current: HeroVersion) -> None:
+        """零 IO 输入校验：类型、身份/创建审计不变、时间线、状态机迁移与终态
+        内容冻结（存储快照一致性由事务内 CAS 保证）。"""
+        if not isinstance(previous, HeroVersion):
+            raise _invalid("previous", "invalid_type",
+                           "previous must be a validated HeroVersion")
+        if not isinstance(current, HeroVersion):
+            raise _invalid("current", "invalid_type",
+                           "current must be a validated HeroVersion")
+        # 身份与创建审计不可变（领域编辑/迁移保留；改动 = 克隆新版本）。
+        for field, old, new in (
+            ("hero_version_id", previous.hero_version_id,
+             current.hero_version_id),
+            ("product_key", previous.product_key, current.product_key),
+            ("created_by", previous.created_by, current.created_by),
+            ("created_at", previous.created_at, current.created_at),
+        ):
+            if old != new:
+                raise _invalid(field, "mismatch",
+                               f"a hero version save must not change {field}")
+        # 时间只允许单调推进（updated_at 不得倒退）。
+        if current.updated_at < previous.updated_at:
+            raise _invalid_state(
+                "updated_at", "invalid_timeline",
+                "hero version time must not move backwards",
+            )
+        transition = (previous.status, current.status)
+        if transition not in (
+            (HeroVersionStatus.DRAFT, HeroVersionStatus.DRAFT),
+            (HeroVersionStatus.DRAFT, HeroVersionStatus.READY),
+            (HeroVersionStatus.READY, HeroVersionStatus.ARCHIVED),
+        ):
+            raise _invalid_state(
+                "status", "illegal_status_transition",
+                "only draft content updates, draft promotion and ready"
+                " archiving can be saved",
+            )
+        if previous.status in (HeroVersionStatus.READY,
+                               HeroVersionStatus.ARCHIVED):
+            # 终态内容冻结：READY -> ARCHIVED 不得改名或改绑定。
+            if current.version_name != previous.version_name:
+                raise _invalid_state(
+                    "version_name", "rename_requires_draft",
+                    "a hero version name can only change while the version"
+                    " is a draft",
+                )
+            if current.bindings != previous.bindings:
+                raise _invalid_state(
+                    "bindings", "edit_requires_draft",
+                    "hero version bindings can only change while the version"
+                    " is a draft",
+                )
+        if current.status is HeroVersionStatus.READY and not current.bindings:
+            # 防止产生不可解码的"空 READY"行（有效 Product 至少一个活动 Variant）。
+            raise _invalid_state(
+                "bindings", "empty_bindings",
+                "a ready hero version must bind at least one variant",
+            )
+
+    @staticmethod
+    def _apply_save(conn: sqlite3.Connection, previous: HeroVersion,
+                    current: HeroVersion) -> None:
+        """事务内 CAS 落库：数据库快照与 ``previous`` 完全一致才写入 ``current``。"""
+        snapshot = _load_snapshot(conn, previous.hero_version_id)
+        if snapshot is None:
+            raise _version_not_found()
+        if snapshot != previous:
+            raise _version_changed()
+        if current == previous:
+            return  # 无变化 CAS：幂等无操作，零写入。
+        bindings_changed = current.bindings != previous.bindings
+        row_changed = (
+            current.version_name != previous.version_name
+            or current.status != previous.status
+            or current.updated_at != previous.updated_at
+        )
+        old_status_text = previous.status.value
+        if bindings_changed:
+            _replace_bindings(conn, current)
+        if current.version_name != previous.version_name:
+            # 改名到同 Product 已被（其它版本）占用的名称 → 确定性冲突。
+            if _name_exists_excluding(
+                conn, current.product_key, current.name_key,
+                current.hero_version_id,
+            ):
+                raise _duplicate_hero_version_name()
+        if row_changed:
+            _update_version_row(conn, current, old_status_text)
+
+    def _classify_save_conflict(
+        self, conn: sqlite3.Connection, previous: HeroVersion,
+        current: HeroVersion,
+    ) -> ConflictError:
+        """save IntegrityError 稳定分类（防御路径；正常冲突在事务内经确定性探测
+        直接抛出）。改名与既有行同名是唯一可预期的唯一约束冲突。"""
+        if (
+            current.version_name != previous.version_name
+            and _name_exists_excluding(
+                conn, current.product_key, current.name_key,
+                current.hero_version_id,
+            )
+        ):
+            return _duplicate_hero_version_name()
+        return _version_changed()
+
+    # ------------------------------------------------------------ delete_draft
+
+    def delete_draft(self, previous: HeroVersion) -> None:
+        """CAS 删除：与 ``previous`` 精确一致的 DRAFT 才在同一事务先删绑定再删
+        版本行；READY/ARCHIVED、旧快照或不存在一律 fail-closed。"""
+        if not isinstance(previous, HeroVersion):
+            raise _invalid("previous", "invalid_type",
+                           "previous must be a validated HeroVersion")
+        if previous.status is not HeroVersionStatus.DRAFT:
+            raise _invalid_state(
+                "status", "delete_requires_draft",
+                "only draft hero versions can be deleted",
+            )
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            try:
+                with self._database.transaction(conn):
+                    snapshot = _load_snapshot(conn, previous.hero_version_id)
+                    if snapshot is None:
+                        raise _version_not_found()
+                    if snapshot != previous:
+                        raise _version_changed()
+                    # 先删绑定（解除 FK 引用），再删版本行（DRAFT 可删）。
+                    conn.execute(
+                        "DELETE FROM hero_version_bindings"
+                        " WHERE hero_version_id = ?",
+                        (previous.hero_version_id,),
+                    )
+                    cursor = conn.execute(
+                        "DELETE FROM hero_versions"
+                        " WHERE hero_version_id = ? AND status = 'draft'",
+                        (previous.hero_version_id,),
+                    )
+                    if cursor.rowcount != 1:
+                        raise _version_changed()
+            except sqlite3.IntegrityError as exc:
+                raise _version_changed() from exc
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
