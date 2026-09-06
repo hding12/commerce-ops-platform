@@ -86,7 +86,10 @@
         进度百分比，也不会自动重试或更换模型。</p>
 
       <div id="ai-actions" class="ai-actions" {% if not can_write %}hidden{% endif %}>
-        <button id="ai-start" class="button button-primary" type="button">生成审核稿</button>
+        <label class="ai-ptype">商品类型
+          <select id="ai-product-type"></select>
+        </label>
+        <button id="ai-start" class="button button-primary" type="button" disabled>生成审核稿</button>
         <button id="ai-cancel" class="button button-ghost" type="button" hidden>取消生成</button>
       </div>
 

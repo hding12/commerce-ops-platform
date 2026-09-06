@@ -36,8 +36,8 @@
         <input id="file-input" name="files" type="file" multiple hidden
                accept="image/jpeg,image/png,image/webp" />
         <p class="dropzone-title">点击选择，或将图片拖入此区域</p>
-        <p class="hint muted">格式：JPEG / PNG / WebP。建议最长边不小于 800px，
-          以方图或竖图（商品主视觉）为佳。</p>
+        <p class="hint muted">格式：JPEG / PNG / WebP；最短边至少 800px；仅采用方图或竖图。
+          文件门禁最终以上传判定为准（服务端权威）。</p>
       </div>
 
       <div class="file-list" aria-label="已选图片与逐文件状态">
@@ -47,7 +47,7 @@
       </div>
 
       <div class="button-row">
-        <button id="submit-intake" class="button button-primary" type="submit">提交入库</button>
+        <button id="submit-intake" class="button button-primary" type="submit" disabled>提交入库</button>
         <button id="reset-intake" class="button button-ghost" type="button">清空选择</button>
       </div>
       {% else %}
@@ -58,9 +58,9 @@
       {% endif %}
     </fieldset>
 
-    <p class="hint muted">说明：图片门禁为确定性规则。仅格式 / 尺寸等可本机预检的明显
-      问题会在此即时提示；最终的逐文件通过与入库判定以上传响应为准，成功后将跳转至
-      对应会话工作台。</p>
+    <p class="hint muted">说明：仅格式与尺寸等本机可预检项会在此提示；合格媒体与逐文件
+      通过/拒绝/重复/警告最终以上传响应（服务端权威）为准，创建成功后跳转至对应会话工作台。
+      仅在填写了商品描述、或至少选择了一张未被拒绝的图片时可提交。</p>
   </form>
 
   {% if can_write %}

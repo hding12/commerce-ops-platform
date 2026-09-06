@@ -1,4 +1,4 @@
-"""S3-04D Intake 页面低层定向测试（页面包迁移 / 中文区块 / 路径与安全头 / Viewer 只读）。
+"""S3-04D Intake 页面低层定向测试（页面包迁移 / 中文区块 / 安全头 / Viewer 只读）。
 
 范围与边界：
 
@@ -6,15 +6,22 @@
   API / Application Service / Repository**（它们由组合装配阶段注册与提供）。
 - 由于 ``app.py`` 不允许修改，本测试在 ``create_app`` 之后**自行挂载** intake router
   （等价于后续组合任务的注册），并复用正式安全中间件与中文模板。
-- 测试在 TestClient（ASGI 进程内）上运行，不访问网络、不读取/写入正式运行态。
-- 真实浏览器端交互验收留给 S3-04E；此处只做服务端渲染 HTML / 安全头 / 只读呈现的
-  低层断言，不执行 JS。
+- 关键前端契约（session token / 最短边 OR 规则 / 审核请求体与 ReviewAction 参数映射 /
+  error.details.reason / 逐文件 file_ref 对齐）经 ``intake.js`` 导出的**纯函数**做确定性
+  测试：测试把该模块复制为临时 ``.mjs`` 并交给 Node 运行（本机有 Node；无 Node 时跳过）。
+- 测试在 TestClient（ASGI 进程内）+ Node 子进程上运行，不访问网络、不读取/写入正式运行态。
+- 真实浏览器端交互验收留给 S3-04E；此处不做 DOM 行为测试。
 """
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from commerce_ops.application.contracts import Role
@@ -24,6 +31,11 @@ from commerce_ops.web import (
     create_app,
 )
 from commerce_ops.web.pages import intake as intake_pages
+
+_INT_AKE_JS = (
+    Path(__file__).resolve().parents[1]
+    / "src" / "commerce_ops" / "web" / "static" / "js" / "intake.js"
+)
 
 SECRET = "s3-04d-intake-pages-test-secret-0123456789abcdef"
 USERS: dict[str, Role] = {
@@ -79,11 +91,14 @@ def test_intake_new_page_zh_blocks_and_hints() -> None:
             assert item in text
         # 自然语言输入
         assert 'id="description"' in text
-        # 图片多选 / 拖入 + 格式与尺寸提示
+        # 图片多选 / 拖入 + 格式与最短边提示（“仅方图或竖图”规则文案）
         assert 'type="file"' in text and "multiple" in text
         assert "image/jpeg,image/png,image/webp" in text
         assert "JPEG / PNG / WebP" in text
-        assert "800px" in text
+        assert "最短边至少 800px" in text
+        assert "仅采用方图或竖图" in text
+        # 自然语言单独即可提交：提交按钮服务端初始禁用，由 JS 按输入/文件增删刷新
+        assert 'id="submit-intake"' in text and 'id="submit-intake" class="button button-primary" type="submit" disabled' in text
         # 逐文件状态区域骨架（状态徽标由前端渲染；低层只验证容器存在）
         assert 'id="file-status-list"' in text
         assert "提交入库" in text
@@ -168,6 +183,10 @@ def test_intake_session_page_editor_ai_actions_enabled() -> None:
         text = page.text
         assert "只读查看" not in text
         assert 'name="app-can-write" content="1"' in text
+        # AI 区带商品类型选择（AI start 需用户选择 product_type_key）
+        assert 'id="ai-product-type"' in text
+        assert 'id="ai-start"' in text
+        assert 'id="ai-cancel"' in text
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +225,44 @@ def test_static_intake_assets_served_locally() -> None:
             assert needle in js.text
 
 
+def test_intake_js_review_actions_only_whitelist() -> None:
+    """JS 只引用 ReviewAction 白名单；不存在已删除动作（Codex 首轮修正）。"""
+    js = _INT_AKE_JS.read_text(encoding="utf-8")
+    for action in (
+        "edit_field",
+        "create_style",
+        "rename_style",
+        "delete_style",
+        "create_variant",
+        "rename_variant",
+        "delete_variant",
+        "move_variant",
+        "merge_variants",
+        "split_variant",
+        "assign_media",
+        "unassign_media",
+        "reorder_media",
+        "reorder_unused_media",
+        "switch_product_type",
+    ):
+        assert action in js
+    for removed in (
+        "update_description",
+        "new_style",
+        "new_variant",
+        "move_style",
+        "merge_styles",
+        "assign_main_media",
+        "assign_detail_media",
+        "set_product_type",
+        "update_field",
+        "refresh_validation",
+    ):
+        assert removed not in js, f"不应存在已删除动作：{removed}"
+    # 状态版本读 data.version（不读 expected_version）
+    assert 'pick(session, "version"' in js
+
+
 def test_intake_pages_render_under_security_gate_and_404_unknown_route() -> None:
     """intake 页面同样受安全中间件保护；无身份请求被拒。"""
     app = build_app()
@@ -213,3 +270,192 @@ def test_intake_pages_render_under_security_gate_and_404_unknown_route() -> None
         resp = client.get("/intake")
         assert resp.status_code == 401
         assert resp.json()["error"]["code"] == "unauthorized"
+
+
+# ---------------------------------------------------------------------------
+# 冻结前端契约纯函数（Node 确定性测试；无 Node 时跳过）
+# ---------------------------------------------------------------------------
+
+_JS_FACT_SCRIPT = r'''
+import * as m from "./intake.mjs";
+function has(p, k) { return Object.prototype.hasOwnProperty.call(p, k); }
+function R(a, args) { return m.reviewActionParams(a, args); }
+function throws(fn) { try { fn(); return false; } catch { return true; } }
+const out = {
+  opaqueOk: ["abc123", "A1._-9", "run_01.x"].every(m.isOpaqueToken),
+  opaqueBad: ["", "-lead", "1".repeat(129), "/abs", "a b", "x$y", "../x"].every((x) => !m.isOpaqueToken(x)),
+  shortOr: [
+    [799, 900, true], [900, 799, true], [800, 800, false], [1200, 900, false],
+  ].map(([w, h, want]) => m.shortEdgeTooSmall(w, h) === want),
+  submit: [
+    [true, 0, true], [false, 0, false], [false, 1, true],
+  ].map(([t, c, want]) => m.canEnableSubmit(t, c) === want),
+  createStyle: R("create_style", { name_es: "Ropa" }),
+  createStyleNoId: !has(R("create_style", { name_es: "Ropa" }), "style_id"),
+  createVariant: R("create_variant", { style_id: "s1", review_name: "Talla M" }),
+  createVariantNoNewId: !has(R("create_variant", { style_id: "s1", review_name: "x" }), "variant_id"),
+  splitParams: R("split_variant", { variant_id: "v1", new_review_name: "n" }),
+  splitNoNewId: !has(R("split_variant", { variant_id: "v1", new_review_name: "n" }), "new_variant_id"),
+  switchParams: R("switch_product_type", { product_type_key: "apparel", adapter_version: "9" }),
+  switchNoAdapter: !has(R("switch_product_type", { product_type_key: "apparel", adapter_version: "9" }), "adapter_version"),
+  renameVariant: R("rename_variant", { variant_id: "v1", review_name: "Nuevo" }),
+  moveVariant: R("move_variant", { variant_id: "v1", to_style_id: "s2" }),
+  mergeVariants: R("merge_variants", { target_variant_id: "t1", source_variant_id: "s1" }),
+  assignMedia: R("assign_media", { variant_id: "v1", media_id: "m1", role: "hero" }),
+  unassignMediaDetail: R("unassign_media", { variant_id: "v1", media_id: "m1", role: "detail" }),
+  reorderMedia: R("reorder_media", { variant_id: "v1", media_id: "m1", role: "hero", position: 2 }),
+  reorderUnused: R("reorder_unused_media", { media_id: "m1", position: 0 }),
+  mediaRejectsBadRole: throws(() => R("assign_media", { variant_id: "v1", media_id: "m1", role: "unused" })),
+  editFieldVariant: R("edit_field", {
+    field_key: "k", original_value_json: JSON.stringify({ es: "Ropa" }), value: "Camisa",
+    scope: "variant", variant_id: "v1" }),
+  editFieldProduct: R("edit_field", {
+    field_key: "k", original_value_json: JSON.stringify({ es: "Ropa" }), value: "Camisa", scope: "product" }),
+  body: m.reviewRequestBody(7, "delete_variant", { variant_id: "v1" }),
+  safeTextCode: m.safeErrorText({ error: { code: "forbidden", message: "SECRET body /etc/passwd" } }),
+  safeTextUnknown: m.safeErrorText({ error: { code: "weird", message: "leak-text" } }),
+  reasonCsrf: m.reasonFromError({ error: { details: { reason: "csrf_missing" } } }),
+  reasonMissing: m.reasonFromError({ error: { code: "forbidden" } }),
+  issueZh: m.uploadIssueZh("dimensions_too_small"),
+  issueZhUnknown: m.uploadIssueZh("zzz"),
+  aiZh: m.aiStatusZh("running"),
+  mapOutcomes: m.mapCreateOutcomes(
+    ["r1", "r2", "r3"],
+    [{ file_ref: "r1", media_id: "m1" }],
+    [{ file_ref: "r3", media_id: "m1" }],
+    [{ file_ref: "r2", issues: ["format_unsupported"] }],
+    [{ left_media_id: "m1", right_media_id: "m9", distance: 1 }]),
+  displayEs: m.fieldDisplayText({ value_json: JSON.stringify({ es: "Ropa", en: "Clothes" }) }),
+  editedJson: m.editFieldValueJson(JSON.stringify({ es: "Ropa" }), "Camisa"),
+  badActionThrows: throws(() => R("new_style", {})),
+  isActionOk: m.isReviewAction("edit_field"),
+  isActionBad: m.isReviewAction("update_description"),
+};
+console.log(JSON.stringify(out));
+'''
+
+
+def _run_intake_js_facts(tmp_path: Path) -> dict[str, Any]:
+    """把 intake.js 复制为 .mjs 并由 Node 执行事实脚本；无 Node 则跳过。"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node 不可用，跳过 JS 纯函数确定性测试（真实浏览器验收在 S3-04E）")
+    copy = tmp_path / "intake.mjs"
+    copy.write_bytes(_INT_AKE_JS.read_bytes())
+    driver = tmp_path / "driver.mjs"
+    driver.write_text(_JS_FACT_SCRIPT, encoding="utf-8")
+    proc = subprocess.run(
+        [node, str(driver)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"node 失败：{proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+def test_intake_js_session_token_rule(tmp_path: Path) -> None:
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["opaqueOk"] is True
+    assert facts["opaqueBad"] is True
+
+
+def test_intake_js_min_edge_or_rule(tmp_path: Path) -> None:
+    """最短边规则为 width<800 OR height<800（任一短边不足即提示）。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["shortOr"] == [True, True, True, True]
+
+
+def test_intake_js_submit_enable_rule(tmp_path: Path) -> None:
+    """自然语言单独即可提交；无文本且无合格图片则不可提交。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["submit"] == [True, True, True]
+
+
+def test_intake_js_review_request_bodies(tmp_path: Path) -> None:
+    facts = _run_intake_js_facts(tmp_path)
+    # 请求体统一 {expected_version, action, params}
+    assert facts["body"] == {
+        "expected_version": 7,
+        "action": "delete_variant",
+        "params": {"variant_id": "v1"},
+    }
+
+
+def test_intake_js_review_params_no_invented_ids(tmp_path: Path) -> None:
+    facts = _run_intake_js_facts(tmp_path)
+    # 服务端注入新 id：前端不生成/发送 style_id/variant_id/new_variant_id
+    assert facts["createStyle"] == {"name_es": "Ropa"}
+    assert facts["createStyleNoId"] is True
+    assert facts["createVariant"] == {"style_id": "s1", "review_name": "Talla M"}
+    assert facts["createVariantNoNewId"] is True
+    assert facts["splitParams"] == {"variant_id": "v1", "new_review_name": "n"}
+    assert facts["splitNoNewId"] is True
+    # switch_product_type 只发 product_type_key
+    assert facts["switchParams"] == {"product_type_key": "apparel"}
+    assert facts["switchNoAdapter"] is True
+
+
+def test_intake_js_review_params_reference_existing_ids(tmp_path: Path) -> None:
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["renameVariant"] == {"variant_id": "v1", "review_name": "Nuevo"}
+    assert facts["moveVariant"] == {"variant_id": "v1", "to_style_id": "s2"}
+    assert facts["mergeVariants"] == {"target_variant_id": "t1", "source_variant_id": "s1"}
+    # 媒体绑定：variant_id + media_id + role(hero|detail)
+    assert facts["assignMedia"] == {"variant_id": "v1", "media_id": "m1", "role": "hero"}
+    assert facts["unassignMediaDetail"] == {"variant_id": "v1", "media_id": "m1", "role": "detail"}
+    assert facts["reorderMedia"] == {"variant_id": "v1", "media_id": "m1", "role": "hero", "position": 2}
+    assert facts["reorderUnused"] == {"media_id": "m1", "position": 0}
+    assert facts["mediaRejectsBadRole"] is True
+
+
+def test_intake_js_edit_field_bodies(tmp_path: Path) -> None:
+    facts = _run_intake_js_facts(tmp_path)
+    variant = facts["editFieldVariant"]
+    assert variant["scope"] == "variant"
+    assert variant["variant_id"] == "v1"
+    assert "style_id" not in variant
+    assert variant["value_json"] == '{"es":"Camisa"}'
+    product = facts["editFieldProduct"]
+    assert product["scope"] == "product"
+    assert "style_id" not in product and "variant_id" not in product
+    assert product["value_json"] == '{"es":"Camisa"}'
+
+
+def test_intake_js_error_reason_and_safe_text(tmp_path: Path) -> None:
+    facts = _run_intake_js_facts(tmp_path)
+    # error.details.reason 读取（语义分流）
+    assert facts["reasonCsrf"] == "csrf_missing"
+    assert facts["reasonMissing"] is None
+    # 用户可见文案只走中文白名单，不显示服务端动态正文
+    assert facts["safeTextCode"] == "当前账号无此操作权限"
+    assert "SECRET" not in facts["safeTextCode"]
+    assert facts["safeTextUnknown"] == "操作未完成，请稍后重试"
+
+
+def test_intake_js_upload_issue_and_ai_zh_maps(tmp_path: Path) -> None:
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["issueZh"] == "最短边不足 800px"
+    assert "未通过入库门禁" in facts["issueZhUnknown"]
+    assert facts["aiZh"] == "分析中"
+
+
+def test_intake_js_create_outcomes_aligned_by_file_ref(tmp_path: Path) -> None:
+    facts = _run_intake_js_facts(tmp_path)
+    outcome = facts["mapOutcomes"]
+    # warnings 是近似重复提示：命中已通过媒体的行标为警告（不伪造阻断判定）
+    assert outcome["r1"] == {"status": "warning", "media_id": "m1", "reason": "与相似图片接近，请注意核对"}
+    # 重复与拒绝按 file_ref 精确对齐（不按重复文件名）
+    assert outcome["r3"] == {"status": "duplicate", "media_id": "m1", "reason": ""}
+    assert outcome["r2"]["status"] == "rejected"
+    assert "格式不受支持" in outcome["r2"]["reason"]
+
+
+def test_intake_js_field_value_editing_and_action_gate(tmp_path: Path) -> None:
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["displayEs"] == "Ropa"
+    assert facts["editedJson"] == '{"es":"Camisa"}'
+    assert facts["badActionThrows"] is True
+    assert facts["isActionOk"] is True
+    assert facts["isActionBad"] is False
