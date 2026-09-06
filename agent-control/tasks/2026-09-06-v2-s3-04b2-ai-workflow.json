@@ -1,0 +1,17 @@
+{
+  "task_id": "2026-09-06-v2-s3-04b2-ai-workflow",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04b2-ai-workflow",
+  "objective": "实现 Application 侧 Intake AI 生命周期与严格 Proposal mapper：先持久 AI_RUNNING，单次调用 AiService，成功映射审核稿、失败保留原稿，取消/迟到结果安全拒绝；不实现 Web、线程或文件。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/application/intake/workflow_ai.py", "commerce-ops/tests/test_intake_workflow_ai.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/application/intake/__init__.py", "commerce-ops/src/commerce_ops/application/ai/**", "product-core/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304b2-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304b2-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_workflow_ai.py commerce-ops/tests/test_ai_service.py commerce-ops/tests/test_intake_review.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops AGENTS、S3-04 合同及 AI/Intake 公共面；直接实现，不修改冻结底层合同。",
+    "提供冻结 Proposal JSON schema、严格 map_ai_proposal 与 IntakeAiWorkflowService.start/complete/cancel；Web 可先 start 返回 AI_RUNNING，再在后台调用 complete。",
+    "start 检查 AI_INVOKE、expected_version 后 start_ai_run+一次 CAS；complete 调 AiService 恰一次，成功严格映射并 finish success，失败 finish failed，随后一次 CAS。",
+    "mapper 生成既有 ProposalDraft：es-CL 主值、中文解释/依据、高中低置信度、受控代码；未知/缺失字段、重复 Style/Variant/media、非法 value_json/enum 全拒绝且不覆盖旧稿。",
+    "取消后迟到 complete 因 run/version 不匹配拒绝；失败保留原审核稿。不暴露 raw text、正文或媒体 bytes。覆盖 Viewer、CAS、模型失败/非法 JSON、取消、迟到和人工稿保留。只生成一个 allowlist 提交。"
+  ]
+}

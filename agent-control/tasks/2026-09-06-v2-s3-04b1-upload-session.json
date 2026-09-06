@@ -1,0 +1,17 @@
+{
+  "task_id": "2026-09-06-v2-s3-04b1-upload-session",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04b1-upload-session",
+  "objective": "实现 Application 侧上传合同与创建 Intake Session 用例：网页只提交自然语言和显式文件 bytes，服务经 IntakeUploadPort 获得 canonical manifest/MediaFact/逐文件结果并创建 DRAFT；不实现 AI、审核、Web 或文件基础设施。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/application/intake/workflow_upload.py", "commerce-ops/tests/test_intake_workflow_upload.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/application/intake/__init__.py", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304b1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304b1-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_workflow_upload.py commerce-ops/tests/test_intake_review.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops AGENTS 与 S3-04 合同；直接实现，不扩写方案。",
+    "定义严格不可变 UploadFileInput、逐文件问题/结果、PreparedUpload、IntakeUploadPort、CreateIntakeCommand/Result 与 IntakeSessionCreationService；不出现 Path/文件句柄。",
+    "先检查 PRODUCT_WRITE；命令至少有非空自然语言或一项上传。upload port 只调用一次并携带 session_id；成功结果必须为 canonical JSON object manifest，MediaFact 唯一且与 accepted 结果一致。",
+    "合格媒体或自然语言任一存在即可创建；全拒绝且无文本阻断。逐项拒绝仍随结果返回；create_intake_session 后 Repository create 一次，重复 ID 不覆盖、不清理。",
+    "错误/repr 不回显正文、文件名或 bytes；测试覆盖 Viewer、空输入、混合通过/拒绝、全拒绝、非法 Port 结果、重复 Session 与零额外写入。只生成一个 allowlist 提交。"
+  ]
+}

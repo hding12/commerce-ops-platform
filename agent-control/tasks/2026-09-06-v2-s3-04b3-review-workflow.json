@@ -1,0 +1,17 @@
+{
+  "task_id": "2026-09-06-v2-s3-04b3-review-workflow",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04b3-review-workflow",
+  "objective": "实现 Application 侧审核动作白名单与 CAS 服务，为 Web API 提供结构/字段/媒体编辑及验证入口；Apply 继续直接使用既有 IntakeApplyService。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/application/intake/workflow_review.py", "commerce-ops/tests/test_intake_workflow_review.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/application/intake/__init__.py", "commerce-ops/src/commerce_ops/application/intake/apply.py", "commerce-ops/src/commerce_ops/application/intake/review.py", "product-core/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304b3-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304b3-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_workflow_review.py commerce-ops/tests/test_intake_review.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops AGENTS、S3-04 合同和 review.py 公开函数；直接实现，不复制状态机。",
+    "定义显式 ReviewAction 枚举和严格 payload DTO/解析器，不使用反射或任意函数名；服务检查 PRODUCT_WRITE、session、expected_version，调用唯一白名单 transition 后一次 CAS。",
+    "覆盖字段/商品名/key/主图版本名编辑，Style/Variant 创建重命名删除移动合并拆分，主图/详情图分配取消排序、未采用素材排序、Product Type 切换和 refresh_validation。",
+    "每个 action 只接受所需字段，未知/多余/错误类型 fail-closed；错误不回显业务值。Viewer、版本冲突、未知动作、transition 失败均零保存。",
+    "测试以代表性正反例覆盖每类动作和 CAS，不重复穷举 review.py 已有纯函数测试。只生成一个 allowlist 提交。"
+  ]
+}
