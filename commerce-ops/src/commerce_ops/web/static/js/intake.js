@@ -380,6 +380,29 @@ export function dimensionAuditText(dim) {
   if (dim.manually_edited) parts.push("已人工修改");
   return parts.join(" · ");
 }
+//: 维度归一化：仅接受非 null、非数组的普通对象；否则（整维为 D1 合法 null 或缺失 /
+//: 异常）用空对象，避免对 null 取属性抛 TypeError。
+export function asDimension(dim) {
+  return dim && typeof dim === "object" && !Array.isArray(dim) ? dim : {};
+}
+//: 只读展示的当前值文本：无有效 current（整维 null 或 current:null → 不适用）。
+export function dimensionCurrentText(dim) {
+  dim = asDimension(dim);
+  const cur = dim.current && typeof dim.current === "object" && !Array.isArray(dim.current) ? dim.current : null;
+  return cur ? controlledValueText(cur) : "不适用";
+}
+//: Editor 人工修正初值：整维 null / current:null 视为不适用（notApplicable=true），
+//: code/label_es 置空（可正常构造编辑控件，不抛异常）。
+export function dimensionEditorDefaults(dim) {
+  dim = asDimension(dim);
+  const cur = dim.current && typeof dim.current === "object" && !Array.isArray(dim.current) ? dim.current : null;
+  if (!cur) return { code: "", labelEs: "", notApplicable: true };
+  return {
+    code: typeof cur.code === "string" ? cur.code : "",
+    labelEs: typeof cur.label_es === "string" ? cur.label_es : "",
+    notApplicable: false,
+  };
+}
 
 //: 审核动作 → params（ReviewAction 参数契约；新 id 由服务端注入）。
 export function reviewActionParams(action, args) {
@@ -1525,9 +1548,9 @@ function initSessionPage() {
   //: 颜色 / 尺码 审核卡：对所有角色渲染当前西语值、AI 原建议 / 依据 / 置信度 / 警告 /
   //: 已人工修改来源；仅 Editor 渲染人工修正控件，Viewer 只读永远无编辑控件。
   function dimensionRow(v, kind, labelZh) {
-    const dim = v && typeof v[kind] === "object" ? v[kind] : {};
+    // 整维可能是 D1 合法 null（color:null / size:null）：先归一化，绝不对 null 取属性。
+    const dim = asDimension(v && v[kind]);
     const action = "edit_variant_" + kind;
-    const cur = dim.current && typeof dim.current === "object" ? dim.current : null;
     const box = el("div", { class: "dim-row" });
     box.append(
       el("div", { class: "field-top" }, [
@@ -1536,7 +1559,7 @@ function initSessionPage() {
       ]),
       el("p", { class: "dim-current" }, [
         el("span", { class: "muted", text: "当前值（西语为主）：" }),
-        el("strong", { text: cur ? controlledValueText(cur) : "不适用" }),
+        el("strong", { text: dimensionCurrentText(dim) }),
       ]),
     );
     const source = dimensionAuditText(dim);
@@ -1552,12 +1575,11 @@ function initSessionPage() {
     const codeInput = el("input", { type: "text", disabled: !canWrite, placeholder: "code" });
     const labelInput = el("input", { type: "text", disabled: !canWrite, placeholder: "label_es（西语）" });
     const na = el("input", { type: "checkbox", disabled: !canWrite });
-    if (cur) {
-      codeInput.value = cur.code || "";
-      labelInput.value = cur.label_es || "";
-    } else {
-      na.checked = true;
-    }
+    // 整维 null / current:null → 不适用；对象缺省 code/label 容错置空（控件可正常构造）。
+    const draft = dimensionEditorDefaults(dim);
+    codeInput.value = draft.code;
+    labelInput.value = draft.labelEs;
+    na.checked = draft.notApplicable;
     const saveBtn = el("button", { class: "button button-ghost write-action", type: "button", text: "保存修正" });
     const errLine = el("p", { class: "field-error", hidden: true });
     const edit = el("div", { class: "dim-edit" }, [

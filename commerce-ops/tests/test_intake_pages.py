@@ -429,6 +429,16 @@ const out = {
   ctrlValueNull: m.controlledValueText(null),
   auditEdited: m.dimensionAuditText({ original_ai_value: { code: "black", label_es: "Negro" }, confidence: "low", evidence: [{ summary_zh: "主图可见该颜色。" }], warning_codes: ["w_dim_low_confidence"], manually_edited: true }),
   auditNotEdited: m.dimensionAuditText({ original_ai_value: null, evidence: [], confidence: null, warning_codes: [], manually_edited: false }),
+  // 整维为 D1 合法 null（color:null / size:null）时的归一化与只读/Editor 初值
+  asDimNull: m.asDimension(null),
+  asDimArray: m.asDimension(["x", "y"]),
+  asDimKeep: m.asDimension({ current: null, original_ai_value: { code: "s", label_es: "S" } }),
+  dimCurNullWhole: m.dimensionCurrentText(null),
+  dimCurNullCurrent: m.dimensionCurrentText({ current: null, original_ai_value: { code: "s", label_es: "S" } }),
+  dimCurValue: m.dimensionCurrentText({ current: { code: "black", label_es: "Negro" } }),
+  edNull: m.dimensionEditorDefaults(null),
+  edCurrentNull: m.dimensionEditorDefaults({ current: null }),
+  edValue: m.dimensionEditorDefaults({ current: { code: "azul", label_es: "Azul" } }),
 };
 console.log(JSON.stringify(out));
 '''
@@ -727,3 +737,47 @@ def test_intake_js_dimension_viewer_readonly_and_single_flight_sources() -> None
         "export function dimensionAuditText(",
     ):
         assert needle in js
+
+
+def test_intake_js_dimension_null_dim_readonly_not_applicable(tmp_path: Path) -> None:
+    """整维为 D1 合法 null（color:null / size:null）时：只读展示为不适用，不抛异常。"""
+    facts = _run_intake_js_facts(tmp_path)
+    # 归一化：仅接受非 null、非数组对象；整维 null / 数组 / 缺省 → 空对象
+    assert facts["asDimNull"] == {}
+    assert facts["asDimArray"] == {}
+    assert facts["asDimKeep"] == {
+        "current": None,
+        "original_ai_value": {"code": "s", "label_es": "S"},
+    }
+    # 只读当前值文本：整维 null 或 current:null → 不适用；有值 → 西语为主
+    assert facts["dimCurNullWhole"] == "不适用"
+    assert facts["dimCurNullCurrent"] == "不适用"
+    assert facts["dimCurValue"] == "Negro (black)"
+
+
+def test_intake_js_dimension_null_dim_editor_defaults_no_throw(tmp_path: Path) -> None:
+    """整维 null（color:null / size:null）下 Editor 编辑控件可正常构造初值，不抛异常。"""
+    facts = _run_intake_js_facts(tmp_path)
+    # Editor 初值在整维 null 与 current:null 下一致：视为不适用，code/label 置空
+    assert facts["edNull"] == {"code": "", "labelEs": "", "notApplicable": True}
+    assert facts["edCurrentNull"] == {"code": "", "labelEs": "", "notApplicable": True}
+    assert facts["edValue"] == {"code": "azul", "labelEs": "Azul", "notApplicable": False}
+
+
+def test_intake_js_dimension_null_dim_guard_source() -> None:
+    """源码断言：dimensionRow 先用 asDimension 归一化整维 null，绝不对 null 取属性。"""
+    js = _INT_AKE_JS.read_text(encoding="utf-8")
+    for needle in (
+        "export function asDimension(",
+        "export function dimensionCurrentText(",
+        "export function dimensionEditorDefaults(",
+    ):
+        assert needle in js
+    # dimensionRow 在任何 .current 读取前先归一化整维（避免 color:null/size:null 抛 TypeError）
+    row_start = js.index("function dimensionRow(")
+    row_seg = js[row_start: js.index("function variantContentBlock", row_start)]
+    assert "const dim = asDimension(v && v[kind]);" in row_seg
+    assert "const cur = dim.current" not in row_seg
+    # 只读展示用 dimensionCurrentText；Editor 初值用 dimensionEditorDefaults
+    assert "dimensionCurrentText(dim)" in row_seg
+    assert "const draft = dimensionEditorDefaults(dim);" in row_seg
