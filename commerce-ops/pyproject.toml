@@ -16,6 +16,11 @@ dependencies = [
     "jinja2",
     "uvicorn",
     "python-multipart>=0.0.9",
+    # S4-02D1：Product Gallery 图片事实探测（infrastructure.media.image_probe）
+    # 直接使用 Pillow 解码白名单 JPEG/PNG/WEBP，显式声明直接依赖，不依赖
+    # product-ingest 的传递依赖；版本范围复用既有 product-core 同一兼容范围
+    # （>=10.0，锁文件已解析 12.3.0），不升级无关包。
+    "pillow>=10.0",
 ]
 
 [tool.uv.sources]

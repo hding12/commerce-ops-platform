@@ -67,6 +67,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "jinja2" },
+    { name = "pillow" },
     { name = "product-core" },
     { name = "product-ingest" },
     { name = "python-multipart" },
@@ -83,6 +84,7 @@ dev = [
 requires-dist = [
     { name = "fastapi" },
     { name = "jinja2" },
+    { name = "pillow", specifier = ">=10.0" },
     { name = "product-core", directory = "../product-core/tool-src" },
     { name = "product-ingest", directory = "../product-ingest" },
     { name = "python-multipart", specifier = ">=0.0.9" },
