@@ -16,9 +16,10 @@
 
 - ``DRAFT``：创建时即 DRAFT；**允许不完整**（bindings 可为任意子集，含空集）；
   可改名、可设置/移除每 Variant 单条绑定；只能经 ``promote`` 转 READY。
-- ``READY``：由 ``promote`` 产出。调用方必须显式提供**活动 variant_id 集合**，
-  且版本绑定必须与该集合**恰好全量覆盖**（不多不少、无重复）。READY 后不可原地
-  改名、改绑定或回退；READY 只能 ``archive``。
+- ``READY``：由 ``promote`` 产出。调用方必须显式提供**活动 variant_id 集合**
+  （**不得为空**：有效 Product 至少有一个有效活动 Variant，空集合不能产生
+  READY），且版本绑定必须与该集合**恰好全量覆盖**（不多不少、无重复）。READY
+  后不可原地改名、改绑定或回退；READY 只能 ``archive``。
 - ``ARCHIVED``：由 ``archive`` 产出；仅"整理状态"，**不是渠道禁用**——归档
   **不删除绑定**、不表示渠道下架；已确认计划仍可引用（警示），不同 Channel
   Account 可继续测试。ARCHIVED 不可改名/改绑定/回退。
@@ -85,6 +86,9 @@ _REASON_MISSING_BINDING = "missing_binding"
 _REASON_EXTRA_BINDING = "extra_binding"
 #: bindings 或 active_variants 内 variant_id 重复
 _REASON_DUPLICATE_VARIANT = "duplicate_variant"
+#: promote 要求有效 Product 至少一个活动 Variant：活动集不得为空（只读覆盖派生
+#: coverage_gap 不做该语义限制）
+_REASON_EMPTY_ACTIVE_VARIANTS = "empty_active_variants"
 #: 时间缺失 / 类型错 / naive
 _REASON_INVALID_DATETIME = "invalid_datetime"
 #: 时间倒退（updated_at < created_at，或迁移时刻早于当前 updated_at）
@@ -308,9 +312,10 @@ class HeroVersion:
         """活动 Variant 中本版本**缺失绑定**的 id（升序；空 = 全量覆盖）。
 
         显式覆盖检查的只读派生（新增 Variant 后旧 READY 的兼容性由此判断），
-        **不修改历史版本**。只报告"活动但未绑定"的缺口：历史/非活动 Variant 上
-        保留的多余绑定不参与（归档不删除绑定）。输入按 ``promote`` 同一规则校验
-        （集合形状、身份 token、无重复）；错误不回显输入正文。
+        **不修改历史版本**。只报告"活动但未绑定"的缺口（结果为空 = 全量覆盖）：
+        历史/非活动 Variant 上保留的多余绑定不参与（归档不删除绑定）。输入集合
+        形状、身份 token、无重复按 ``promote`` 同一规则校验；错误不回显输入正文。
+        本只读派生不产生 READY，故不做空集语义限制：空活动集返回空缺口。
         """
         active = _validate_active_variants(active_variant_ids)
         bound = self.bound_variant_ids
@@ -379,11 +384,13 @@ class HeroVersion:
                 at: object) -> "HeroVersion":
         """``DRAFT -> READY``：要求版本绑定与活动 Variant 集合**恰好全量覆盖**。
 
-        调用方必须显式提供当前活动 variant_id 集合；以下任一情况抛
+        调用方必须显式提供当前活动 variant_id 集合（**不得为空**：有效 Product
+        至少有一个有效活动 Variant，空集合不能产生 READY；空集以稳定
+        ``empty_active_variants`` 拒绝）；以下任一情况抛
         ``InvalidStateError``：活动 Variant 缺绑定（``missing_binding``）、版本
-        含活动集合之外的绑定（``extra_binding``）。输入形状/身份/重复问题抛
-        ``InvalidArgumentError``（``invalid_type``/``empty``/
-        ``control_characters``/``duplicate_variant``）。非 DRAFT 抛
+        含活动集合之外的绑定（``extra_binding``）。输入形状/空集/身份/重复问题
+        抛 ``InvalidArgumentError``（``invalid_type``/``empty_active_variants``/
+        ``empty``/``control_characters``/``duplicate_variant``）。非 DRAFT 抛
         ``InvalidStateError``（``promote_requires_draft``）。覆盖校验不修改
         历史：失败时原 DRAFT 不变；成功后返回 READY 新实例（绑定不变）。
         """
@@ -392,6 +399,11 @@ class HeroVersion:
                                  "only draft hero versions can be promoted")
         at = self._require_at(at)
         active = _validate_active_variants(active_variant_ids)
+        if not active:
+            # 有效 Product 至少有一个活动 Variant：空集合不能产生 READY。
+            raise _invalid("active_variants", _REASON_EMPTY_ACTIVE_VARIANTS,
+                           "active variants must not be empty: a valid "
+                           "product has at least one active variant")
         active_set = frozenset(active)
         bound = self.bound_variant_ids
         if active_set - bound:

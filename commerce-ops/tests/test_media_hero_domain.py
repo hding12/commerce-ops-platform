@@ -19,8 +19,9 @@ secrets / 日志 / 媒体）：
   领域内不构成冲突（唯一性属后续 Repository）。
 - DRAFT 编辑：改名、每 Variant 单条绑定设置/替换/移除（移除缺省 = 幂等无操作）
   返回新实例；READY/ARCHIVED 原地改名/改绑定一律 ``InvalidStateError``。
-- ``promote``：调用方显式提供活动 variant_id 集合且要求**恰好全量覆盖**；
-  缺失/多余绑定、重复项、非法集合全部 fail-closed；失败不改原 DRAFT。
+- ``promote``：调用方显式提供活动 variant_id 集合且要求**恰好全量覆盖**；空集合
+  （有效 Product 至少一个活动 Variant，空集合不能产生 READY）、缺失/多余绑定、
+  重复项、非法集合全部 fail-closed；失败不改原 DRAFT。
 - ``archive``：READY 唯一后继；归档保留绑定（整理状态非渠道禁用）；DRAFT/
   ARCHIVED 归档拒绝；无回退。
 - ``clone``：READY/ARCHIVED 克隆为新 DRAFT（新 version_id/名称/创建者/时间；
@@ -54,6 +55,7 @@ from commerce_ops.application.media.hero import (
     _REASON_CLONE_REQUIRES_TERMINAL,
     _REASON_DUPLICATE_VARIANT,
     _REASON_EDIT_REQUIRES_DRAFT,
+    _REASON_EMPTY_ACTIVE_VARIANTS,
     _REASON_EXTRA_BINDING,
     _REASON_INVALID_DATETIME,
     _REASON_INVALID_TIMELINE,
@@ -525,11 +527,23 @@ def test_promote_requires_exact_full_coverage() -> None:
     assert exc.value.details["reason"] == _REASON_EXTRA_BINDING
 
 
-def test_promote_empty_coverage_consistent() -> None:
-    """空活动集 + 空绑定 = 恰好全量覆盖（产品级 ≥1 活动 Variant 属 UoW/Product）。"""
-    empty = draft(updated_at=T0).promote(active_variant_ids=[], at=T0)
-    assert empty.status is HeroVersionStatus.READY
-    assert empty.bindings == ()
+def test_promote_rejects_empty_active_variants() -> None:
+    """空活动集不能产生 READY：有效 Product V2 至少有一个有效活动 Variant。
+
+    无论 DRAFT 是否已有绑定，空集合（list/tuple/set/frozenset）一律以稳定
+    ``empty_active_variants`` 拒绝；失败不改原 DRAFT（仍 DRAFT、时间不变）。
+    """
+    for version in (draft(updated_at=T0),
+                    draft(bindings=(binding("v1", 1),), updated_at=T0)):
+        for empty in ([], (), set(), frozenset()):
+            with pytest.raises(InvalidArgumentError) as exc:
+                version.promote(active_variant_ids=empty,  # type: ignore[arg-type]
+                                at=T0)
+            assert exc.value.details == {
+                "field": "active_variants",
+                "reason": _REASON_EMPTY_ACTIVE_VARIANTS}
+            assert version.status is HeroVersionStatus.DRAFT
+            assert version.updated_at == T0
 
 
 def test_promote_rejects_duplicate_or_invalid_active_sets() -> None:
@@ -684,6 +698,14 @@ def test_covers_variant_and_new_variant_gap_on_ready() -> None:
     assert ready.status is HeroVersionStatus.READY
     assert ready.updated_at == T0
     assert [b.variant_id for b in ready.bindings] == ["v1", "v2"]
+
+
+def test_coverage_gap_preserves_empty_active_query() -> None:
+    """只读覆盖派生不做空集语义限制（不产生 READY）：空活动集 = 空缺口；
+    promote 的空集拒绝只在状态迁移处生效（见 promote 测试）。"""
+    ready = ready_v12()
+    assert ready.coverage_gap(active_variant_ids=[]) == ()
+    assert ready.status is HeroVersionStatus.READY
 
 
 def test_coverage_gap_reports_missing_and_ignores_inactive_retained() -> None:
