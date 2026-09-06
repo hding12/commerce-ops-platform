@@ -164,6 +164,16 @@ export function aiStartable(status) {
   return AI_STARTABLE_STATUSES.indexOf(status) !== -1;
 }
 
+//: 编辑锁：enabled=是否处于可编辑（非 AI 运行）。只读角色永远不被前端解锁。
+export function editAllowed(canWrite, enabled) {
+  return Boolean(canWrite) && Boolean(enabled);
+}
+
+//: 编辑锁提示只在 canWrite 且编辑被锁定（AI 运行中）时显示。
+export function lockNoteVisible(canWrite, enabled) {
+  return Boolean(canWrite) && !Boolean(enabled);
+}
+
 //: product_types 公开面 [{product_type_key,label_es}] → 下拉项 {value,label}。
 export function productTypeOptions(items) {
   return (items || [])
@@ -576,6 +586,9 @@ function initNewPage() {
   const submitBtn = document.getElementById("submit-intake");
   const resetBtn = document.getElementById("reset-intake");
   const description = document.getElementById("description");
+  // Viewer 只读：模板不渲染 dropzone/input/提交按钮（textarea 已 readonly）；
+  // 写入控件不齐时安全返回，绝不对 null 元素绑定监听器，页面不得报错。
+  if (!dropzone || !input || !list || !submitBtn || !resetBtn || !description) return;
   const files = new Map(); // key -> {file, row}；Map 插入序即提交顺序
 
   function hasDescription() {
@@ -929,11 +942,14 @@ function initSessionPage() {
   }
 
   function toggleEditing(enabled) {
+    // 只读角色永远不被前端解锁：allowed = canWrite && enabled。
+    const allowed = editAllowed(canWrite, enabled);
     document.querySelectorAll("#step-panels textarea, #step-panels input, #step-panels select, .write-action").forEach((n) => {
-      n.disabled = !enabled;
+      n.disabled = !allowed;
     });
+    // 锁定提示只在 canWrite 且编辑被锁定（AI 运行中）时显示。
     const lock = document.getElementById("edit-lock-note");
-    if (lock) lock.hidden = enabled;
+    if (lock) lock.hidden = !lockNoteVisible(canWrite, enabled);
   }
 
   /* ---------- 输入资料步（Step1，只读） ---------- */
@@ -1371,38 +1387,49 @@ function initSessionPage() {
     const prop = proposal();
     body.append(el("p", { class: "muted", text: "字段正式值以西班牙语为主；中文为字段名 / 解释 / 依据，含置信度（高 / 中 / 低）、警告与已人工修改标记。" }));
 
-    // 三个可编辑顶层建议值（既有 ReviewAction，不发明新合同）
-    if (canWrite) {
-      body.append(topValueRow("商品名称（name_es）", prop.name_es, "edit_product_name", (v) => ({ name_es: v }), "建议商品名称，西语为主"));
-      body.append(topValueRow("商品 key 候选（product_key_candidate）", prop.product_key_candidate, "edit_product_key_candidate", (v) => ({ product_key_candidate: v }), "建议机器标识（kebab-case）"));
-      body.append(topValueRow("初始主图版本名（initial_hero_version_name）", prop.initial_hero_version_name, "edit_initial_hero_version_name", (v) => ({ initial_hero_version_name: v }), "首个主图版本名称"));
-    }
+    // 三个顶层建议值对所有角色渲染（Viewer 只读可见但不可编辑；既有 ReviewAction，
+    // 不发明新合同）。行内输入以 disabled: !canWrite 创建，前端绝不因 AI 状态解锁只读。
+    body.append(topValueRow("商品名称（name_es）", prop.name_es, "edit_product_name", (v) => ({ name_es: v }), "建议商品名称（西语为主）"));
+    body.append(topValueRow("商品 key 候选（product_key_candidate）", prop.product_key_candidate, "edit_product_key_candidate", (v) => ({ product_key_candidate: v }), "建议机器标识（kebab-case）"));
+    body.append(topValueRow("初始主图版本名（initial_hero_version_name）", prop.initial_hero_version_name, "edit_initial_hero_version_name", (v) => ({ initial_hero_version_name: v }), "首个主图版本名称"));
 
+    // Product Type：对所有角色展示当前选项/值；仅 canWrite 渲染「应用类型」按钮与
+    // 切换警示（Viewer 只读可见当前类型）。
+    const ptypeRow = el("div", { class: "field-row" }, [
+      el("div", { class: "field-top" }, [
+        el("span", { class: "field-name", text: "商品类型（Product Type）" }),
+        canWrite ? el("span", { class: "tag tag-regen", text: "切换需重新生成" }) : null,
+      ]),
+      el("p", {
+        class: "field-explain",
+        text: canWrite
+          ? "切换商品类型会作废当前类型字段并要求重新生成审核稿。"
+          : "当前商品类型（只读展示；本角色不可切换）。",
+      }),
+    ]);
+    const ptypeSelect = el("select", { "data-ptype": "1", disabled: !canWrite });
+    const typeOptions = productTypeOptions(pick(session, "product_types", []));
+    for (const o of typeOptions) ptypeSelect.append(el("option", { value: o.value, text: o.label }));
+    const currentType = prop.product_type_key || "";
+    if (currentType && !typeOptions.some((o) => o.value === currentType)) {
+      ptypeSelect.append(el("option", { value: currentType, text: currentType }));
+    }
+    ptypeSelect.value = currentType || (ptypeSelect.options.length ? ptypeSelect.options[0].value : "");
+    ptypeRow.append(ptypeSelect);
     if (canWrite) {
-      const ptypeRow = el("div", { class: "field-row" }, [
-        el("div", { class: "field-top" }, [
-          el("span", { class: "field-name", text: "商品类型（Product Type）" }),
-          el("span", { class: "tag tag-regen", text: "切换需重新生成" }),
-        ]),
-        el("p", { class: "field-explain", text: "切换商品类型会作废当前类型字段并要求重新生成审核稿。" }),
-      ]);
-      const select = el("select");
-      const options = productTypeOptions(pick(session, "product_types", []));
-      for (const o of options) select.append(el("option", { value: o.value, text: o.label }));
-      select.value = prop.product_type_key || "";
       const apply = el("button", { class: "button button-ghost write-action", type: "button", text: "应用类型" });
       apply.addEventListener("click", () => {
-        if (!select.value) return;
-        if (select.value === prop.product_type_key) {
+        if (!ptypeSelect.value) return;
+        if (ptypeSelect.value === currentType) {
           showError(alert, "已是当前商品类型。");
           return;
         }
         if (!window.confirm("切换商品类型将作废当前类型字段并要求重新生成审核稿，是否继续？")) return;
-        withRefresh(() => reviewAction("switch_product_type", { product_type_key: select.value }));
+        withRefresh(() => reviewAction("switch_product_type", { product_type_key: ptypeSelect.value }));
       });
-      ptypeRow.append(select, el("div", { class: "button-row" }, [apply]));
-      body.append(ptypeRow);
+      ptypeRow.append(el("div", { class: "button-row" }, [apply]));
     }
+    body.append(ptypeRow);
 
     body.append(sectionBlock("商品（product）字段", prop.product_fields || [], "product", null, null));
     for (const style of styles()) {

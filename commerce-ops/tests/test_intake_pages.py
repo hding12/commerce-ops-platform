@@ -117,6 +117,21 @@ def test_intake_new_page_csrf_and_role_meta() -> None:
         assert 'name="app-can-write" content="1"' in page.text
         # CSRF meta 已注入（编辑器写操作所需）
         assert 'name="csrf-token" content="' in page.text
+        # 编辑器：自然语言 textarea 可编辑（无 readonly）
+        assert 'id="description"' in page.text
+        assert "readonly" not in page.text
+
+
+def test_intake_new_page_description_readonly_for_viewer() -> None:
+    """Viewer：自然语言 textarea 可见但 readonly/disabled（明确只读，页面零交互报错）。"""
+    app = build_app()
+    with client_for(app, "alice") as client:
+        page = client.get("/intake")
+        assert page.status_code == 200
+        text = page.text
+        assert 'id="description"' in text  # textarea 对 Viewer 仍可见
+        assert "readonly" in text
+        assert 'name="app-can-write" content=""' in text
 
 
 def test_intake_new_page_viewer_readonly() -> None:
@@ -357,6 +372,12 @@ const out = {
   startableRegen: m.aiStartable("needs_regeneration"),
   startableRunning: m.aiStartable("ai_running"),
   startableApplied: m.aiStartable("applied"),
+  editAllowedViewer: m.editAllowed(false, true),
+  editAllowedEditorIdle: m.editAllowed(true, true),
+  editAllowedEditorBusy: m.editAllowed(true, false),
+  lockNoteViewerBusy: m.lockNoteVisible(false, false),
+  lockNoteEditorBusy: m.lockNoteVisible(true, false),
+  lockNoteEditorIdle: m.lockNoteVisible(true, true),
   fileRefIndex: ["file-1", "file-12", "file-0", "x1", "file-01", "", null].map((x) => [x, m.fileRefIndex(x)]),
   // product_types 公开面 [{product_type_key,label_es}]：value 用 key、文案用 label_es
   ptypeOptions: m.productTypeOptions([
@@ -563,6 +584,39 @@ def test_intake_js_file_ref_index_and_diagnostics_zh(tmp_path: Path) -> None:
     # 诊断：稳定码映射 + 安全兜底（不读取诊断对象正文/message 字段）
     assert facts["diagKnown"] == "存在变体未分配主图"
     assert facts["diagFallback"] == "存在校验未通过项"
+
+
+def test_intake_js_viewer_never_unlocked(tmp_path: Path) -> None:
+    """只读角色永远不被前端解锁；锁定提示只在 canWrite 且 AI 运行时显示。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["editAllowedViewer"] is False
+    assert facts["editAllowedEditorIdle"] is True
+    assert facts["editAllowedEditorBusy"] is False
+    assert facts["lockNoteViewerBusy"] is False
+    assert facts["lockNoteEditorBusy"] is True
+    assert facts["lockNoteEditorIdle"] is False
+
+
+def test_intake_js_viewer_safe_init_and_readonly_fields_sources() -> None:
+    """源码断言：Viewer 安全初始化（不对 null 绑定）、toggleEditing 永不解锁只读、
+    顶层建议值与 Product Type 对所有角色渲染（disabled 只读可见）。"""
+    js = _INT_AKE_JS.read_text(encoding="utf-8")
+    # 1) 新建页：写入控件不齐（Viewer 模板不渲染）时安全返回
+    assert "!dropzone || !input || !list || !submitBtn || !resetBtn" in js
+    assert "if (!form || !alert) return;" in js
+    # 2) 编辑锁：allowed = canWrite && enabled；只读永不解锁
+    assert "const allowed = editAllowed(canWrite, enabled);" in js
+    assert "n.disabled = !allowed;" in js
+    assert "lock.hidden = !lockNoteVisible(canWrite, enabled);" in js
+    assert "export function editAllowed(" in js
+    assert "export function lockNoteVisible(" in js
+    # 3) 顶层三值与 Product Type 对所有角色渲染为 disabled（Viewer 只读可见）
+    assert "disabled: !canWrite" in js
+    assert "商品名称（name_es）" in js
+    assert "商品 key 候选（product_key_candidate）" in js
+    assert "初始主图版本名（initial_hero_version_name）" in js
+    assert "仅 canWrite 渲染「应用类型」" in js
+    assert "edit_product_key_candidate" in js and "edit_initial_hero_version_name" in js
 
 
 def test_intake_js_field_value_editing_and_action_gate(tmp_path: Path) -> None:

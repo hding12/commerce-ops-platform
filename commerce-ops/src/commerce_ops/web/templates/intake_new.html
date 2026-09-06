@@ -20,8 +20,9 @@
     {# 自然语言输入 #}
     <fieldset class="fieldset">
       <legend class="legend"><span class="step-index">1</span>描述商品（可选）</legend>
-      <label class="field-label" for="description">自然语言描述</label>
+      <label class="field-label" for="description">自然语言描述{% if not can_write %}（只读）{% endif %}</label>
       <textarea id="description" name="description" rows="6"
+        {% if not can_write %}readonly aria-readonly="true"{% endif %}
         placeholder="可用中文或西班牙语描述商品：品类、版型、风格、材质、用途、目标人群等。例如：女士亚麻衬衫，V 领，宽松版型……"
         maxlength="4000"></textarea>
       <p class="hint muted">中文字段说明；正式商品值将保持西班牙语（es-CL）。</p>
