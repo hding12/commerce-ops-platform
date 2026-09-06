@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-06-v2-s4-01d-progress-docs",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s4-01d-progress-docs",
+  "objective": "归档 S4-01 媒体领域收敛的已验收结果，把 V2 全局进度更新为 24/39、Stage 4 1/3，并记录领域、SQLite 与主线回归证据。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "plans/evidence/v2-global-progress.md",
+    "plans/2026-09-02-commerce-ops-platform-v2-implementation.md"
+  ],
+  "forbidden_paths": [
+    "AGENTS.md",
+    "commerce-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "rg -n '24/39|S4-01|Stage 4|3704 passed|1427 passed' plans/evidence/v2-global-progress.md plans/2026-09-02-commerce-ops-platform-v2-implementation.md",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只更新当前状态与 S4-01 证据，不改写既有历史事实、V2 架构决策、39 个顶层子项分母或 Stage Gate 50% 口径。",
+    "全局摘要改为 24/39；当前阶段为 Stage 4 图片管理 1/3；下一项明确为 S4-02 媒体 Application/API。",
+    "Stage 4 表格把 S4-01 标为已完成并记录主线提交范围；S4-02/S4-03 保持未完成。",
+    "记录本轮主线回归：commerce-ops 3704 passed；product-core app 236 passed；product-core tool 1427 passed、1 skipped；仅既有弃用警告。",
+    "简要记录 Codex 拒绝并修复存储探测故障误分类，以及冻结 application.media 公共面没有被扩张；不得写入 Session 动态消息、真实业务数据、路径、凭证或生产信息。",
+    "实施计划立即下一步和当前状态同步，不把 S4-01 完成写成 Stage 4 Barrier 已通过。",
+    "只生成一个 allowlist 提交；报告修改文件、命令退出码、越界检查及未访问敏感/生产路径声明。"
+  ]
+}

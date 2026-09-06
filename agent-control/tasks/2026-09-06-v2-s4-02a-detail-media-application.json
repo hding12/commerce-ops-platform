@@ -1,0 +1,43 @@
+{
+  "task_id": "2026-09-06-v2-s4-02a-detail-media-application",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s4-02a-detail-media-application",
+  "objective": "实现 S4-02A 详情图 Application 写服务，把 core.v2 的有序详情图操作安全接入既有 Product Revision MutationExecutor，冻结后续 Web API 可消费的命令、结果与最小注入 Port。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/media/detail_service.py",
+    "commerce-ops/tests/test_media_detail_service.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/media/__init__.py",
+    "commerce-ops/src/commerce_ops/application/media/hero.py",
+    "commerce-ops/src/commerce_ops/application/media/repository.py",
+    "commerce-ops/src/commerce_ops/application/mutation/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402a-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402a-secrets commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_detail_service.py commerce-ops/tests/test_mutation_executor.py commerce-ops/tests/test_product_core_revision_adapter.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 6.2/6.3/10.1/10.2、S4-01A core.v2.media、MutationExecutor/MutationRequest、ProductCoreRevisionAdapter 与 MediaBlobRepository；不得复制领域操作、Revision codec 或执行器逻辑。",
+    "新增纯 Application 模块且只依赖标准库、core.v2 公共 API及既有 Application 合同；定义冻结不可变命令/结果、固定动作枚举与 runtime_checkable 最小 Port，不导入 adapters/infrastructure/web/路径/环境变量。",
+    "命令至少支持 SET_ORDERED、REPLACE_AT、MOVE、APPLY_SOURCE_TO_ALL：SET/REPLACE 使用已校验 MediaRef；MOVE 使用 from_index/to_index；APPLY_SOURCE_TO_ALL 只接受 source_variant_id 并从源 Revision Product 读取其有序列表，浏览器后续无需提交任意媒体列表。各动作字段互斥且未知/多余形状 fail-closed。",
+    "命令显式包含 ExecutionContext、product_key、source_revision_id、source_revision_number、mutation_id、new_revision_id；要求非空 Idempotency-Key、new_revision_id 与 source 不同、source_revision_number >=1。动态 ID/SHA/文件名不得进入 repr 或公开错误。",
+    "执行固定顺序：锁外输入/Capability.PRODUCT_WRITE/维护写门禁检查；按 source Revision 经注入 Product loader 读取严格 Product；调用 core.v2 纯操作；校验结果 product_key 不漂移并确认结果中全部 MediaRef SHA 在注入 MediaBlobRepository 存在；经注入 snapshot factory 构造 new_revision_id 快照；构造 revision_number=source+1、parent=source 的 MutationRequest；恰调用一次注入 Mutation submitter。",
+    "维护门禁 Port 由服务显式调用，保证内容 no-op 也不能被 Viewer 或 MAINTENANCE_READ_ONLY 绕过；实际变化提交时允许 MutationExecutor 再次进行同一门禁与锁内 Revision CAS。禁止在服务中自己获取全局锁或写 Repository。",
+    "内容无变化不得生成 Revision、journal 或 audit；返回显式 NO_CHANGE 结果且不调用 snapshot factory/Mutation submitter。相同已完成请求的真实重放必须仍能重建同一 MutationRequest 并交由 MutationExecutor 返回 replayed，不能因读取最新 Revision 而提前拒绝；因此只读取命令指定的 source Revision，不在服务内预先读取 latest。",
+    "core.v2 DomainError 必须转换为对应 CommerceOpsError 稳定码，保留安全 field/reason 但不回显动态值；source Revision 缺失、Product key 漂移、Blob 缺失、依赖违约均使用固定安全错误。不得捕获并泄漏异常 repr。",
+    "结果公开投影只含动作、product_key、source/new revision 身份、status、replayed 与 lock_wait_seconds 等安全运行信息；不含媒体 SHA、文件名、Product 正文、路径或 Repository。",
+    "测试使用内存 fake 和合成 Product/MediaRef，覆盖四动作、顺序/重复保留、应用全部活动 Variant、归档目标拒绝、缺 Blob、no-op 零提交、Viewer/维护门禁、源 Revision 缺失/错 Product、Mutation 重放透传、依赖违约、错误脱敏与 Protocol 导入纯度；不读取正式数据/媒体/凭证。",
+    "只生成一个 allowlist 提交；报告测试命令与退出码、越界检查、已知风险和未访问敏感/生产路径声明。"
+  ]
+}
