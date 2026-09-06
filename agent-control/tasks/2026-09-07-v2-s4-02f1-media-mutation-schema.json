@@ -1,0 +1,47 @@
+{
+  "task_id": "2026-09-07-v2-s4-02f1-media-mutation-schema",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02f1-media-mutation-schema",
+  "objective": "实现 S4-02 唯一 SQLite migration 10：新增统一媒体 mutation 终态幂等台账，并无损演进 Hero Version 来源，使既有 Product Apply 初始主图与新的独立 Hero mutation 都可追溯；同时修正历史 migration 8/9 测试对注册表尾部的错误耦合。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/hero_repository.py",
+    "commerce-ops/tests/test_media_mutation_schema.py",
+    "commerce-ops/tests/test_sqlite_database.py",
+    "commerce-ops/tests/test_initial_hero_schema_migration.py",
+    "commerce-ops/tests/test_sqlite_gallery_repository.py",
+    "commerce-ops/tests/test_sqlite_hero_repository.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/mutation_uow.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/gallery_repository.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402f1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402f1-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_mutation_schema.py commerce-ops/tests/test_sqlite_database.py commerce-ops/tests/test_initial_hero_schema_migration.py commerce-ops/tests/test_sqlite_gallery_repository.py commerce-ops/tests/test_sqlite_hero_repository.py commerce-ops/tests/test_sqlite_product_hero_uow.py commerce-ops/tests/test_product_apply_recovery.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 6.2/6.3/10.1-10.4、migration 1-9、SQLiteDatabase、Hero/Gallery Application 请求结果与现有 Hero/Gallery Repository；migration 10 是本阶段唯一迁移号，不修改 migration 1-9 的名称、SQL 或 checksum。",
+    "migration 10 名称固定为 enable-independent-media-mutations，并新增统一 append-only media_mutations 终态台账。字段至少包含 mutation_id、operation、action、idempotency_key、request_fingerprint、ExecutionContext 审计字段、product_key、object_id、status、needs_review_reason、occurred_at；所有字段有最小防御 CHECK，request_fingerprint 为 64 位小写 SHA-256，status 只允许 completed/needs_review，原因与状态配对，worker 必须有 triggered_by。",
+    "media_mutations 只允许 operation=media.hero.mutate 或 media.gallery.register；action 与 operation 严格映射到已冻结 Hero 八动作或 Gallery register。mutation_id 全局唯一，(operation,idempotency_key) 唯一；行写入后 UPDATE/DELETE 均由 trigger 拒绝。表不存媒体 bytes、路径、basename、Product/Revision 正文、凭证或异常文本。",
+    "无损重建 hero_versions/hero_version_bindings：保留 source_mutation_id 列名用于既有 Product Apply，但改为可空并新增可空 source_hero_mutation_id；两者必须恰好一个非空且分别 FK 到 mutation_intents/media_mutations，二者各自唯一。新 Hero 来源 trigger 必须确认引用的是同 product_key/object_id 的 media.hero.mutate completed CREATE_DRAFT 或 CLONE_DRAFT 记录，防止跨商品/跨版本/错误 action 伪造来源。",
+    "重建后的 Hero 状态机、名称唯一、身份/创建审计不可改写、DRAFT-only insert、DRAFT->READY->ARCHIVED、终态冻结/不可删除、绑定父状态与不可变规则必须与 migration 8 等价；含 NULL 的来源不可改写比较必须正确处理，不能因 SQL 三值逻辑绕过。旧绑定与全部字段原样迁移，外键仍指向新 hero_versions。",
+    "version 9 已存在且含 Product Apply 初始 Hero/Gallery 业务行的数据库升级到 10 后，逐字段/逐绑定/逐 Gallery 事实与关联保持完全一致，旧 Hero 的 source_mutation_id 保持原值且 source_hero_mutation_id 为 NULL；SQLite foreign_key_check/integrity_check 通过。升级失败整批回滚，不留临时表、半 ledger 或部分重建。",
+    "更新 SQLiteHeroVersionRepository 的显式 SELECT/严格解码，使两种合法来源都能读取，但公开 HeroVersion 领域对象不暴露基础设施 provenance；零来源、双来源、错误 Hero mutation 来源均 fail-closed。既有 create_draft(source_mutation_id=...) 仍只走 Product Apply 来源且行为/错误码兼容，不把独立 Hero 写入偷偷塞进 mutation_intents。",
+    "修正历史 migration 8/9 测试：测试各历史版本时显式把 MIGRATIONS 截取到对应尾部，并在 finally/monkeypatch 生命周期内恢复；继续逐项冻结旧 migration 名称/checksum/DDL，不把旧测试简单改成期望 10。test_sqlite_database 负责当前尾部 10 的总注册表断言。",
+    "新增确定性正反例覆盖 fresh 0->10、9->10 无损升级、幂等重跑、checksum 冻结、并发 migrate、故障回滚、media_mutations CHECK/唯一/immutable、Hero 二选一来源/FK/来源身份 trigger、旧 Product Apply UoW 与 Hero Repository 回归；不用 fuzz/万级随机，不读正式数据。",
+    "只生成一个 allowlist 提交；报告实际测试命令与退出码、越界检查、已知风险和未读取/修改敏感或生产路径声明。不得实现 Hero/Gallery submitter、API composition、UI 或新增依赖。"
+  ]
+}
