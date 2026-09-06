@@ -7,6 +7,7 @@
   "allowed_write_paths": [
     "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
     "commerce-ops/src/commerce_ops/infrastructure/sqlite/gallery_repository.py",
+    "commerce-ops/tests/test_sqlite_database.py",
     "commerce-ops/tests/test_sqlite_gallery_repository.py"
   ],
   "forbidden_paths": [
@@ -30,6 +31,7 @@
   "acceptance_criteria": [
     "先读取根/commerce-ops AGENTS.md、V2 10.1-10.4、application.media.assets、SQLite migrations/database/_time、hero/intake/sku repository 的错误与事务惯例；只追加 migration 9，严禁改写 migration 1-8 文本或 checksum。",
     "migration 9 新增全局 media_asset_facts（sha256 主键、image_format、width、height、byte_size、事实创建时间）与 product_gallery_assets（product_key+sha256 主键、basename、created_by、created_at，FK 全局事实）；同一 SHA 跨 Product 复用一份事实，不存 bytes/路径/临时 ID/角色/顺序。",
+    "同步更新既有 test_sqlite_database.py 中明确冻结的当前 schema 版本/迁移尾部预期到 9，并保留 1-8 名称与 checksum 断言；不得弱化为跳过迁移、删除断言或只运行新增测试。",
     "两表使用数据库 CHECK 防御小写 SHA、正整数、非空/无控制字符 token，并用 trigger 禁止 UPDATE/DELETE；事实与 Product 关联均只增不改。migration 9 必须支持空库 0→9、既有 v8→9、重复 migrate 幂等和并发迁移。",
     "实现 SQLiteProductGalleryRepository，结构满足 ProductGalleryRepository；get/list 只读且严格解码，list 固定 created_at、sha256 升序并返回 tuple。连接来自现有 SQLiteDatabase，不读取环境变量或路径。",
     "register 在一个 IMMEDIATE 事务中处理：新 SHA 先登记全局事实再登记 Product 关联；跨 Product 同 SHA 且全局事实一致可复用；全局事实冲突或同 Product+SHA 事实不同均抛 ConflictError 且零变化；同 Product+SHA 完全相同幂等返回既有对象。",
