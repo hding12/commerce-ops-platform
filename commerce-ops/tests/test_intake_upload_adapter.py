@@ -34,9 +34,10 @@ from commerce_ops.application.intake.workflow_upload import (
 )
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.infrastructure.intake import IntakeStagingError, IntakeUploadAdapter
+from commerce_ops.infrastructure.intake import upload as _upload_module
 from commerce_ops.infrastructure.paths import DataPaths
 
-from product_ingest import BatchLimits, IntakeService
+from product_ingest import BatchLimits, IntakeService, ProblemCode
 
 # ── synthetic image builders（用 Pillow；仅测试用合成数据） ──
 
@@ -395,7 +396,7 @@ def test_read_media_duplicate_media_id_manifest_rejected(tmp_path) -> None:
         json.dump(doc, handle)
     with pytest.raises(InvalidStateError) as exc_info:
         adapter.read_media("isn-0001", fact.media_id)
-    assert exc_info.value.details["reason"] == "intake_media_ambiguous"
+    assert exc_info.value.details["reason"] == "intake_manifest_corrupt"
 
 
 def test_read_media_symlinked_media_file_rejected_cross_session(tmp_path) -> None:
@@ -485,3 +486,147 @@ def test_cleanup_corrupt_manifest_and_declared_missing_zero_deletion(tmp_path) -
         adapter.cleanup_session("isn-0001")
     assert os.path.exists(os.path.join(session_dir, "canonical.manifest.json"))
     assert os.path.isdir(os.path.join(session_dir, "media"))
+
+
+# ── strict manifest v1 合同违约（统一 intake_manifest_corrupt） ──
+
+
+def _upload_single(adapter, paths, sid: str = "isn-0001") -> str:
+    """上传一份合格 PNG，返回其 media_id（session 内留有一份合法 manifest）。"""
+    prepared = adapter.upload(sid, (_upload_input("f-a", _png()),))
+    return prepared.accepted[0].fact.media_id
+
+
+def _session_manifest(paths, sid: str) -> dict:
+    with open(os.path.join(_session_dir(paths, sid), "canonical.manifest.json")) as handle:
+        return json.loads(handle.read())
+
+
+def _write_manifest(paths, sid: str, text: str | bytes) -> None:
+    manifest_path = os.path.join(_session_dir(paths, sid), "canonical.manifest.json")
+    with open(manifest_path, "wb") as handle:
+        handle.write(text if isinstance(text, bytes) else text.encode("utf-8"))
+
+
+def _read_expect_corrupt(adapter, paths, sid: str, media_id: str) -> None:
+    with pytest.raises(InvalidStateError) as exc_info:
+        adapter.read_media(sid, media_id)
+    assert exc_info.value.details["reason"] == "intake_manifest_corrupt"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"schema_version": 1, "schema_version": 2}',  # 顶层重复键
+    ],
+)
+def test_manifest_duplicate_key_rejected(tmp_path, raw: bytes) -> None:
+    adapter, paths = _adapter(tmp_path)
+    media_id = _upload_single(adapter, paths)
+    _write_manifest(paths, "isn-0001", raw)
+    _read_expect_corrupt(adapter, paths, "isn-0001", media_id)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"schema_version": NaN, "manifest_kind": "x"}',
+        b'{"schema_version": Infinity, "manifest_kind": "x"}',
+        b'{"schema_version": -Infinity, "manifest_kind": "x"}',
+        b'{"schema_version": 1.0, "manifest_kind": "x"}',   # binary float
+        b'{"schema_version": 1e999, "manifest_kind": "x"}',  # 溢出形态
+    ],
+)
+def test_manifest_nonfinite_and_binary_float_rejected(tmp_path, raw: bytes) -> None:
+    adapter, paths = _adapter(tmp_path)
+    media_id = _upload_single(adapter, paths)
+    _write_manifest(paths, "isn-0001", raw)
+    _read_expect_corrupt(adapter, paths, "isn-0001", media_id)
+
+
+def test_manifest_non_utf8_rejected(tmp_path) -> None:
+    adapter, paths = _adapter(tmp_path)
+    media_id = _upload_single(adapter, paths)
+    _write_manifest(paths, "isn-0001", b"\xff\xfe\x00 garbage")
+    _read_expect_corrupt(adapter, paths, "isn-0001", media_id)
+
+
+def test_manifest_wrong_kind_and_schema_rejected(tmp_path) -> None:
+    adapter, paths = _adapter(tmp_path)
+    media_id = _upload_single(adapter, paths)
+    doc = _session_manifest(paths, "isn-0001")
+    # 错误 manifest_kind
+    bad_kind = dict(doc)
+    bad_kind["manifest_kind"] = "some.other.kind"
+    _write_manifest(paths, "isn-0001", json.dumps(bad_kind))
+    _read_expect_corrupt(adapter, paths, "isn-0001", media_id)
+    # 错误 / 非整数 schema_version
+    for bad_schema in (2, "1", 1.0):
+        bad = dict(doc)
+        bad["schema_version"] = bad_schema
+        _write_manifest(paths, "isn-0001", json.dumps(bad))
+        _read_expect_corrupt(adapter, paths, "isn-0001", media_id)
+
+
+def test_manifest_unknown_or_missing_top_key_rejected(tmp_path) -> None:
+    adapter, paths = _adapter(tmp_path)
+    media_id = _upload_single(adapter, paths)
+    doc = _session_manifest(paths, "isn-0001")
+    unknown = dict(doc)
+    unknown["extra_top"] = True
+    _write_manifest(paths, "isn-0001", json.dumps(unknown))
+    _read_expect_corrupt(adapter, paths, "isn-0001", media_id)
+    missing = dict(doc)
+    del missing["near_duplicates"]
+    _write_manifest(paths, "isn-0001", json.dumps(missing))
+    _read_expect_corrupt(adapter, paths, "isn-0001", media_id)
+    # 集合字段必须是 list
+    non_list = dict(doc)
+    non_list["media"] = {}
+    _write_manifest(paths, "isn-0001", json.dumps(non_list))
+    _read_expect_corrupt(adapter, paths, "isn-0001", media_id)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda e: e.pop("normalized_sha256"),                      # 缺字段
+    lambda e: e.__setitem__("media_id", 5),                    # 非法类型
+    lambda e: e.__setitem__("media_id", "m_/../../etc/passwd"),  # 非不透明 token
+    lambda e: e.__setitem__("staging_relative_path", "media/../x.png"),  # 越出 media/ 单段
+    lambda e: e.__setitem__("staging_relative_path", "outside/x.png"),
+    lambda e: e.__setitem__("width", -1),                      # 非负 int 违约
+    lambda e: e.__setitem__("normalized_sha256", "ABC"),       # 非法 hash（非 64 小写 hex）
+    lambda e: e.__setitem__("normalized_sha256", "a" * 63),    # 长度不足
+    lambda e: e.__setitem__("raw_sha256", "Z" + "a" * 63),     # 含大写
+    lambda e: e.__setitem__("extra", True),                    # 多余字段
+])
+def test_manifest_invalid_media_entry_rejected(tmp_path, mutate) -> None:
+    adapter, paths = _adapter(tmp_path)
+    media_id = _upload_single(adapter, paths)
+    doc = _session_manifest(paths, "isn-0001")
+    entry = dict(doc["media"][0])
+    mutate(entry)
+    doc["media"] = [entry]
+    _write_manifest(paths, "isn-0001", json.dumps(doc))
+    _read_expect_corrupt(adapter, paths, "isn-0001", media_id)
+
+
+# ── 问题码映射（MEDIA_ENCODE_FAILED / TYPE_UNSUPPORTED / STAGING / PATH） ──
+
+
+def test_problem_code_mapping_to_issue_codes() -> None:
+    assert _upload_module._issue_code(ProblemCode.MEDIA_ENCODE_FAILED) \
+        == UploadIssueCode.PROCESSING_FAILED
+    assert _upload_module._issue_code(ProblemCode.TYPE_UNSUPPORTED) \
+        == UploadIssueCode.FORMAT_UNSUPPORTED
+    assert _upload_module._issue_code(ProblemCode.STAGING_WRITE_FAILED) \
+        == UploadIssueCode.PROCESSING_FAILED
+    assert _upload_module._issue_code(ProblemCode.PATH_ESCAPE) \
+        == UploadIssueCode.PROCESSING_FAILED
+    # 既有稳定映射保持不变
+    assert _upload_module._issue_code(ProblemCode.TYPE_UNDECODABLE) \
+        == UploadIssueCode.DECODE_FAILED
+    assert _upload_module._issue_code(ProblemCode.TYPE_EMPTY) == UploadIssueCode.EMPTY
+    # 未知/缺失 → 回退 PROCESSING_FAILED
+    assert _upload_module._issue_code(ProblemCode.PATH_DUPLICATE) \
+        == UploadIssueCode.PROCESSING_FAILED
+    assert _upload_module._issue_code(None) == UploadIssueCode.PROCESSING_FAILED

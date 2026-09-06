@@ -52,11 +52,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Sequence
 
 from product_ingest import (
     MANIFEST_FILE_NAME,
+    MANIFEST_KIND,
+    MANIFEST_SCHEMA_VERSION,
     ItemStatus,
     IntakeService,
     ProblemCode,
@@ -108,7 +111,6 @@ REASON_INTAKE_PROCESS_FAILED = "intake_process_failed"
 REASON_UPLOADS_INVALID = "uploads_invalid"
 REASON_MANIFEST_UNREADABLE = "intake_manifest_unreadable"
 REASON_MANIFEST_CORRUPT = "intake_manifest_corrupt"
-REASON_MEDIA_AMBIGUOUS = "intake_media_ambiguous"
 REASON_MEDIA_UNSAFE = "intake_media_unsafe"
 REASON_MEDIA_MISSING = "intake_media_missing"
 REASON_MEDIA_HASH_MISMATCH = "intake_media_hash_mismatch"
@@ -128,10 +130,12 @@ _MIME_TO_FORMAT = {
 _PROBLEM_TO_ISSUE: dict[ProblemCode, UploadIssueCode] = {
     ProblemCode.TYPE_EMPTY: UploadIssueCode.EMPTY,
     ProblemCode.TYPE_UNDECODABLE: UploadIssueCode.DECODE_FAILED,
-    ProblemCode.TYPE_UNSUPPORTED: UploadIssueCode.DECODE_FAILED,
-    ProblemCode.MEDIA_ENCODE_FAILED: UploadIssueCode.DECODE_FAILED,
+    ProblemCode.TYPE_UNSUPPORTED: UploadIssueCode.FORMAT_UNSUPPORTED,
+    ProblemCode.MEDIA_ENCODE_FAILED: UploadIssueCode.PROCESSING_FAILED,
     ProblemCode.TYPE_EXTENSION_UNSUPPORTED: UploadIssueCode.FORMAT_UNSUPPORTED,
     ProblemCode.TYPE_MIME_EXTENSION_MISMATCH: UploadIssueCode.FORMAT_UNSUPPORTED,
+    ProblemCode.STAGING_WRITE_FAILED: UploadIssueCode.PROCESSING_FAILED,
+    ProblemCode.PATH_ESCAPE: UploadIssueCode.PROCESSING_FAILED,
     ProblemCode.TYPE_FORMAT_MISMATCH: UploadIssueCode.FORMAT_UNSUPPORTED,
     ProblemCode.GEOMETRY_LANDSCAPE: UploadIssueCode.ORIENTATION_INVALID,
     ProblemCode.GEOMETRY_MIN_SIDE: UploadIssueCode.DIMENSIONS_TOO_SMALL,
@@ -202,17 +206,157 @@ def _safe_relative_name(index: int, client_filename: str) -> str:
     return f"{index:0{_INDEX_PREFIX_WIDTH}d}-{client_filename}"
 
 
-# ── manifest 读取/解析（product-ingest canonical manifest） ──
+# ── manifest 读取/解析（product-ingest canonical manifest v1） ──
+
+
+#: product-ingest v1 canonical manifest 顶层精确键集合（不允许缺/多/未知顶层键）。
+_MANIFEST_TOP_KEYS = frozenset({
+    "schema_version",
+    "manifest_kind",
+    "media",
+    "exact_duplicates",
+    "near_duplicates",
+})
+#: ``ControlledMediaEntry`` v1 精确字段集合（adapter 只消费 media_id / staging /
+#: normalized_sha256，但按权威 v1 精确集合校验整条 entry，防字段漂移）。
+_MEDIA_ENTRY_KEYS = frozenset({
+    "index",
+    "media_id",
+    "original_path",
+    "staging_relative_path",
+    "detected_mime",
+    "width",
+    "height",
+    "raw_sha256",
+    "normalized_sha256",
+})
+#: 不透明 token 与 64 位小写 hex（与 ``application.intake`` 一致）。
+_OPAQUE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class _StrictManifestError(Exception):
+    """strict JSON 违约内部哨兵（统一映射 intake_manifest_corrupt）。"""
+
+
+def _reject_constant_literal(constant: str) -> None:
+    raise _StrictManifestError()
+
+
+def _unique_object_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """任意层级重复键拒绝（JSONDecoder object_pairs_hook）。"""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _StrictManifestError()
+        result[key] = value
+    return result
+
+
+def _reject_binary_float(token: str) -> None:
+    raise _StrictManifestError()
+
+
+def _corrupt_manifest() -> InvalidStateError:
+    """稳定脱敏 manifest 结构违约错误（统一 reason）。"""
+    return InvalidStateError(
+        "the intake session manifest violates the strict v1 contract",
+        details={"reason": REASON_MANIFEST_CORRUPT},
+    )
+
+
+def _decode_strict_object(text: str) -> dict[str, object]:
+    """严格 JSON object 解码（非 UTF-8 已在调用方拒绝）。
+
+    拒绝任意层级重复键、NaN/Infinity/-Infinity、binary float（含 ``1e999`` 溢出
+    形态）、非法 JSON 与顶层非 object；全部统一 ``intake_manifest_corrupt``，错误
+    不回显文档内容。
+    """
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_unique_object_hook,
+            parse_constant=_reject_constant_literal,
+            parse_float=_reject_binary_float,
+        )
+    except (_StrictManifestError, json.JSONDecodeError, RecursionError):
+        raise _corrupt_manifest() from None
+    if not isinstance(parsed, dict):
+        raise _corrupt_manifest()
+    return parsed
+
+
+def _extract_controlled_media(document: dict[str, object]) -> tuple[tuple[str, str, str], ...]:
+    """按 product-ingest v1 权威合同校验顶层与每条 media entry，返回
+    ``(media_id, staging_relative_path, normalized_sha256)``（按 manifest 顺序）。
+
+    顶层：键集合精确为 5 个、``manifest_kind == MANIFEST_KIND``、``schema_version``
+    为与 ``MANIFEST_SCHEMA_VERSION`` 相等的整数、``media``/``exact_duplicates``/
+    ``near_duplicates`` 均为 list。
+
+    每条 media entry：键集合精确为 ``ControlledMediaEntry`` v1 的 9 个字段且类型安全
+    （index/width/height 为非 bool 的非负 int、media_id 为不透明 token 且唯一、
+    raw/normalized sha256 恰为 64 位小写 hex、detected_mime/original_path 非空 str、
+    staging_relative_path 恰为 ``media/<单段文件名>``）。任何违约统一
+    ``intake_manifest_corrupt``。不做重序列化/改写 manifest bytes。
+    """
+    if set(document.keys()) != _MANIFEST_TOP_KEYS:
+        raise _corrupt_manifest()
+    if document.get("manifest_kind") != MANIFEST_KIND:
+        raise _corrupt_manifest()
+    schema_version = document.get("schema_version")
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int) \
+            or schema_version != MANIFEST_SCHEMA_VERSION:
+        raise _corrupt_manifest()
+    for field in ("media", "exact_duplicates", "near_duplicates"):
+        if not isinstance(document.get(field), list):
+            raise _corrupt_manifest()
+    seen: set[str] = set()
+    entries: list[tuple[str, str, str]] = []
+    for entry in document["media"]:
+        if not isinstance(entry, dict) or set(entry.keys()) != _MEDIA_ENTRY_KEYS:
+            raise _corrupt_manifest()
+        index = entry["index"]
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise _corrupt_manifest()
+        media_id = entry["media_id"]
+        if not isinstance(media_id, str) or not _OPAQUE_TOKEN_RE.fullmatch(media_id):
+            raise _corrupt_manifest()
+        if media_id in seen:
+            raise _corrupt_manifest()
+        seen.add(media_id)
+        original = entry["original_path"]
+        detected_mime = entry["detected_mime"]
+        if not isinstance(original, str) or not original \
+                or not isinstance(detected_mime, str) or not detected_mime:
+            raise _corrupt_manifest()
+        for key in ("width", "height"):
+            value = entry[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise _corrupt_manifest()
+        for key in ("raw_sha256", "normalized_sha256"):
+            sha = entry[key]
+            if not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
+                raise _corrupt_manifest()
+        rel = entry["staging_relative_path"]
+        # staging_relative_path 必须恰为 ``media/<单段文件名>``（无多余分隔符/点段逃逸）。
+        parts = rel.split("/")
+        basename = parts[1] if len(parts) == 2 else ""
+        if parts[0] != _MEDIA_DIR or not basename or basename in (".", ".."):
+            raise _corrupt_manifest()
+        entries.append((media_id, rel, entry["normalized_sha256"]))
+    return tuple(entries)
 
 
 def _parse_manifest_entries(root: str) -> tuple[tuple[str, str, str], ...]:
     """读取并校验会话根 ``canonical.manifest.json``，返回
     ``(media_id, staging_relative_path, normalized_sha256)`` 元组（按 manifest 顺序）。
 
-    拒绝：manifest 缺失/非普通文件/非法 UTF-8/非法 JSON/非 object/``media`` 非列表/
-    条目缺键/重复 ``media_id``/``staging_relative_path`` 越出 ``media/`` 单段。
-    任何违约抛 ``InvalidStateError``（``intake_manifest_*``）。manifest 内容来自
-    product-ingest 权威序列化，结构已知；本模块只做边界收口，不做业务解释。
+    拒绝：manifest 缺失/非普通文件/非 UTF-8/strict JSON 违约（重复键、binary float、
+    NaN/Infinity、非法 JSON、顶层非 object）/顶层不符合 product-ingest v1 权威合同/
+    media 条目缺/多/非法字段或非法 hash/重复 ``media_id``/``staging_relative_path``
+    越出 ``media/`` 单段。任何结构违约统一抛 ``InvalidStateError``
+    （``intake_manifest_corrupt``）。本模块只做边界收口，不重序列化 manifest bytes。
     """
     manifest_path = os.path.join(root, MANIFEST_FILE_NAME)
     try:
@@ -237,64 +381,8 @@ def _parse_manifest_entries(root: str) -> tuple[tuple[str, str, str], ...]:
             "the intake session manifest is not valid UTF-8",
             details={"reason": REASON_MANIFEST_CORRUPT},
         ) from exc
-    try:
-        document = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise InvalidStateError(
-            "the intake session manifest is not valid JSON",
-            details={"reason": REASON_MANIFEST_CORRUPT},
-        ) from exc
-    if not isinstance(document, dict):
-        raise InvalidStateError(
-            "the intake session manifest must be a JSON object",
-            details={"reason": REASON_MANIFEST_CORRUPT},
-        )
-    media_list = document.get("media")
-    if media_list is None:
-        media_list = []
-    if not isinstance(media_list, list):
-        raise InvalidStateError(
-            "the intake session manifest media field must be a list",
-            details={"reason": REASON_MANIFEST_CORRUPT},
-        )
-    seen: set[str] = set()
-    entries: list[tuple[str, str, str]] = []
-    for entry in media_list:
-        if not isinstance(entry, dict):
-            raise InvalidStateError(
-                "a manifest media entry must be an object",
-                details={"reason": REASON_MANIFEST_CORRUPT},
-            )
-        media_id = entry.get("media_id")
-        rel = entry.get("staging_relative_path")
-        normalized_sha256 = entry.get("normalized_sha256")
-        if not isinstance(media_id, str) or not media_id:
-            raise InvalidStateError(
-                "a manifest media entry must carry a media_id",
-                details={"reason": REASON_MANIFEST_CORRUPT},
-            )
-        if media_id in seen:
-            raise InvalidStateError(
-                "manifest media ids must be unique",
-                details={"reason": REASON_MEDIA_AMBIGUOUS},
-            )
-        seen.add(media_id)
-        if not isinstance(rel, str) or not isinstance(normalized_sha256, str) \
-                or not normalized_sha256:
-            raise InvalidStateError(
-                "a manifest media entry is missing its staging path or hash",
-                details={"reason": REASON_MANIFEST_CORRUPT},
-            )
-        # staging_relative_path 必须恰为 ``media/<单段名>``（无多余分隔符/点段逃逸）。
-        parts = rel.split("/")
-        basename = parts[1] if len(parts) == 2 else ""
-        if parts[0] != _MEDIA_DIR or not basename or basename in (".", ".."):
-            raise InvalidStateError(
-                "a manifest staging path is not under the media directory",
-                details={"reason": REASON_MANIFEST_CORRUPT},
-            )
-        entries.append((media_id, rel, normalized_sha256))
-    return tuple(entries)
+    document = _decode_strict_object(text)
+    return _extract_controlled_media(document)
 
 
 # ── 目录原语（本模块范围） ──
@@ -574,15 +662,11 @@ class IntakeUploadAdapter:
         if _is_missing(os.path.join(root, MANIFEST_FILE_NAME)):
             return None
         entries = _parse_manifest_entries(root)
-        matches = [e for e in entries if e[0] == media_token]
-        if not matches:
+        # 解析已保证 media_id 唯一（重复 → intake_manifest_corrupt）；此处只查缺。
+        match = next((e for e in entries if e[0] == media_token), None)
+        if match is None:
             return None
-        if len(matches) > 1:
-            raise InvalidStateError(
-                "the intake manifest maps a media id more than once",
-                details={"reason": REASON_MEDIA_AMBIGUOUS},
-            )
-        _, rel_path, normalized_sha256 = matches[0]
+        _, rel_path, normalized_sha256 = match
         target = os.path.join(root, rel_path)
         # 边界收口：解析（含符号链接）必须保持在会话根真实路径内。
         session_real = self._session_real_root(root)
