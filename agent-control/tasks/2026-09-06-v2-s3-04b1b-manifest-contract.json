@@ -1,0 +1,17 @@
+{
+  "task_id": "2026-09-06-v2-s3-04b1b-manifest-contract",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04b1b-manifest-contract",
+  "objective": "修正 Intake 上传合同与 product-ingest 权威 manifest 序列化格式不兼容的问题，并收紧近似重复距离类型；不实现基础设施适配或改变 Session 语义。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/application/intake/workflow_upload.py", "commerce-ops/tests/test_intake_workflow_upload.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/application/intake/__init__.py", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304b1b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304b1b-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_workflow_upload.py product-ingest/tests/test_v2_intake_manifest.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops/product-ingest AGENTS、S3-04 合同、workflow_upload.py 与 product_ingest.manifest；直接修复，不扩写方案。",
+    "PreparedUpload 必须接受 product_ingest.ManifestDocument.to_json_bytes() 的权威确定性输出；Application 层只做严格 UTF-8 JSON object、重复键、非有限数值/float 等内容门禁，不再强制另一套通用排序紧凑格式。",
+    "新增跨包回归样例直接使用 ManifestDocument().to_json_bytes() 及含媒体的真实 manifest，证明原样保存；继续拒绝非法 UTF-8、重复键、非 object、float/NaN/Infinity 与损坏 JSON。",
+    "UploadWarning.distance 收紧为非负整数且拒绝 bool/float，因为 product-ingest 的 hamming_distance 是整数；错误与 repr 仍不泄漏输入。",
+    "不改变上传 Session 创建顺序、Port 调用次数、file_ref 覆盖、重复/警告语义。只生成一个 allowlist 提交。"
+  ]
+}
