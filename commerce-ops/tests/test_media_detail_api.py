@@ -186,6 +186,36 @@ def needs_review_result(command: DetailMediaCommand) -> DetailMediaResult:
     )
 
 
+def drifted_result(
+    command: DetailMediaCommand, *,
+    status: DetailMediaApplyStatus = DetailMediaApplyStatus.APPLIED,
+    action: DetailMediaAction | None = None,
+    product_key: str | None = None,
+    source_revision_id: str | None = None,
+    source_revision_number: int | None = None,
+    mutation_id: str | None = None,
+    revision_id: str | None = None,
+) -> DetailMediaResult:
+    """构造除指定单字段外与命令一致的结果（用于身份漂移核验测试）。"""
+    return DetailMediaResult(
+        status=status,
+        action=action if action is not None else command.action,
+        product_key=(product_key if product_key is not None
+                     else command.product_key),
+        source_revision_id=(source_revision_id if source_revision_id is not None
+                            else command.source_revision_id),
+        source_revision_number=(source_revision_number
+                                if source_revision_number is not None
+                                else command.source_revision_number),
+        mutation_id=(mutation_id if mutation_id is not None
+                     else command.mutation_id),
+        revision_id=(revision_id if revision_id is not None
+                     else command.new_revision_id),
+        replayed=False,
+        lock_wait_seconds=0.0,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Web 壳 / 请求辅助
 # ---------------------------------------------------------------------------
@@ -647,6 +677,119 @@ def test_no_change_result_projected_without_revision_identity() -> None:
     assert data["lock_wait_seconds"] == 0.0
     assert len(service.calls) == 1
     assert service.calls[0].action is DetailMediaAction.MOVE
+
+
+# ---------------------------------------------------------------------------
+# 结果身份核验：公开投影前 fail-closed（invalid_state / service_result_invalid）
+# ---------------------------------------------------------------------------
+
+
+def _expect_service_result_invalid(resp: Any) -> None:
+    """断言一次稳定 invalid_state（reason service_result_invalid），不投影 data。"""
+    assert resp.status_code == 409
+    body = resp.json()
+    assert set(body) == {"error"}
+    err = body["error"]
+    assert set(err) == {"code", "message", "details"}
+    assert err["code"] == "invalid_state"
+    assert err["details"] == {"reason": "service_result_invalid"}
+
+
+@pytest.mark.parametrize(
+    ("override", "label"),
+    [
+        ({"action": DetailMediaAction.SET_ORDERED}, "action_drift"),
+        ({"product_key": "otro-producto"}, "product_key_drift"),
+        ({"source_revision_id": "rev-9999"}, "source_revision_id_drift"),
+        ({"source_revision_number": 99}, "source_revision_number_drift"),
+        ({"mutation_id": "forged-mutation-0001"},
+         "mutation_id_drift_applied"),
+        ({"revision_id": "detail-revision-forged-0001"},
+         "revision_id_drift_applied"),
+    ],
+)
+def test_result_identity_drift_is_rejected_before_projection(
+        override: dict[str, Any], label: str) -> None:
+    """APPLIED 结果任一处身份与命令不一致 → 409 invalid_state，不投影 data。"""
+    service = RecordingActionService()
+
+    def drift(command: DetailMediaCommand) -> DetailMediaResult:
+        return drifted_result(command, **override)
+
+    service.result_for = drift
+    app = _build_app(service)
+    with _client(app, "bob") as client:
+        resp = _post(client, move_payload(), _headers(app, "bob"))
+    _expect_service_result_invalid(resp)
+    assert len(service.calls) == 1, label
+    # 不回显漂移后的动态身份（含伪造 mutation/revision / 其它 product）。
+    for token in ("otro-producto", "rev-9999", "forged-mutation-0001",
+                  "detail-revision-forged-0001"):
+        assert token not in resp.text
+
+
+def test_result_mutation_drift_is_rejected_for_needs_review() -> None:
+    """NEEDS_REVIEW 同样核验派生 mutation/revision 身份。"""
+    service = RecordingActionService()
+
+    def drift(command: DetailMediaCommand) -> DetailMediaResult:
+        return drifted_result(
+            command, status=DetailMediaApplyStatus.NEEDS_REVIEW,
+            mutation_id="forged-mutation-needsreview")
+
+    service.result_for = drift
+    app = _build_app(service)
+    with _client(app, "bob") as client:
+        resp = _post(client, move_payload(), _headers(app, "bob"))
+    _expect_service_result_invalid(resp)
+    assert len(service.calls) == 1
+    assert "forged-mutation-needsreview" not in resp.text
+
+
+def test_no_change_drift_free_result_still_projected() -> None:
+    """NO_CHANGE 空身份由 DTO 保证；匹配的 NO_CHANGE 结果原样投影。"""
+    service = RecordingActionService(result_for=no_change_result)
+    app = _build_app(service)
+    with _client(app, "bob") as client:
+        resp = _post(client, move_payload(from_index=1, to_index=1),
+                     _headers(app, "bob"))
+    data = _ok_data(resp)
+    assert data["status"] == "no_change"
+    assert len(service.calls) == 1
+
+
+def test_non_result_service_return_is_fail_closed() -> None:
+    """服务返回非 DetailMediaResult → 稳定 invalid_state（非 dependency_invalid）。"""
+    class GarbageService:
+        def __init__(self) -> None:
+            self.calls: list[DetailMediaCommand] = []
+
+        def execute(self, command: DetailMediaCommand) -> object:
+            self.calls.append(command)
+            return object()
+
+    garbage = GarbageService()
+    app = _build_app(garbage)  # type: ignore[arg-type]
+    with _client(app, "bob") as client:
+        resp = _post(client, move_payload(), _headers(app, "bob"))
+    _expect_service_result_invalid(resp)
+    assert len(garbage.calls) == 1
+
+
+def test_drift_never_uses_dependency_invalid_reason() -> None:
+    """身份漂移 reason 固定为 service_result_invalid（不用 dependency_invalid）。"""
+    service = RecordingActionService()
+
+    def drift(command: DetailMediaCommand) -> DetailMediaResult:
+        return drifted_result(command, source_revision_id="rev-7777")
+
+    service.result_for = drift
+    app = _build_app(service)
+    with _client(app, "bob") as client:
+        resp = _post(client, move_payload(), _headers(app, "bob"))
+    assert resp.json()["error"]["details"]["reason"] == "service_result_invalid"
+    assert "dependency_invalid" not in resp.text
+    assert len(service.calls) == 1
 
 
 def test_application_conflict_is_passed_through() -> None:

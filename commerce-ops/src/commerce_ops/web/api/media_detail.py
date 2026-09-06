@@ -44,6 +44,12 @@
   ``DetailMediaService`` / ``MutationExecutor`` 权威判定 —— 本 Router 不复制、
   不绕过、不预判能力（Viewer 拒绝由服务原样透传）。Application 的
   conflict / needs_review / no_change 结果原样安全投影。
+- **结果身份核验（公开投影前 fail-closed）**：``service.execute`` 返回
+  ``DetailMediaResult`` 后先核验 action / product_key / source_revision_id /
+  source_revision_number 与本请求命令一致；状态非 ``NO_CHANGE``（APPLIED /
+  NEEDS_REVIEW）还须核验 mutation_id == 派生 mutation_id 且 revision_id ==
+  派生 new_revision_id（NO_CHANGE 空身份由 DTO 保证）。任一漂移统一稳定
+  ``invalid_state``（reason ``service_result_invalid``），不回显动态身份。
 """
 
 from __future__ import annotations
@@ -66,6 +72,7 @@ from commerce_ops.application.contracts import (
 )
 from commerce_ops.application.media.detail_service import (
     DetailMediaAction,
+    DetailMediaApplyStatus,
     DetailMediaCommand,
     DetailMediaResult,
 )
@@ -106,6 +113,7 @@ _REASON_OUT_OF_RANGE: Final[str] = "out_of_range"
 _REASON_INVALID_SHA256: Final[str] = "invalid_sha256"
 _REASON_INVALID_TOKEN: Final[str] = "invalid_token"
 _REASON_SAME_AS_SOURCE: Final[str] = "same_as_source"
+_REASON_SERVICE_RESULT_INVALID: Final[str] = "service_result_invalid"
 _REASON_IDEMPOTENCY_KEY_MISSING: Final[str] = "idempotency_key_missing"
 _REASON_DEPENDENCY_INVALID: Final[str] = "dependency_invalid"
 _REASON_PRODUCT_NOT_FOUND: Final[str] = "product_not_found"
@@ -126,6 +134,9 @@ _MSG_INVALID_TOKEN: Final[str] = \
 _MSG_PAYLOAD_INVALID: Final[str] = "the detail media action request is invalid"
 _MSG_SAME_AS_SOURCE: Final[str] = \
     "new_revision_id must differ from source_revision_id"
+_MSG_RESULT_INVALID: Final[str] = \
+    "the detail media service returned a result that does not match " \
+    "this request"
 _MSG_KEY_REQUIRED: Final[str] = \
     "an idempotency-key header is required for deterministic tokens"
 _MSG_TOKEN_REQUIRED: Final[str] = "kind must be an opaque token"
@@ -421,6 +432,38 @@ def _to_command(
     raise _invalid("action", _REASON_UNKNOWN_ACTION, _MSG_ACTION_UNKNOWN)
 
 
+def _verify_result_identity(
+    result: DetailMediaResult, *, command: DetailMediaCommand,
+) -> None:
+    """fail-closed 核验服务返回结果与本请求/命令身份一致（公开投影前）。
+
+    固定核验：``action`` / ``product_key`` / ``source_revision_id`` /
+    ``source_revision_number`` 必须与命令一致；若状态非 ``NO_CHANGE``（即
+    APPLIED / NEEDS_REVIEW）还必须 ``mutation_id == command.mutation_id`` 且
+    ``revision_id == command.new_revision_id``（均为本请求确定性派生身份）。
+    ``NO_CHANGE`` 的空身份已由 ``DetailMediaResult`` DTO 构造期保证，不在此
+    重复要求相等。
+
+    任一漂移抛稳定 ``InvalidStateError``（reason ``service_result_invalid``），
+    动态身份（action / product_key / revision / mutation 文本）**不回显**。
+    """
+    if result.action is not command.action \
+            or result.product_key != command.product_key \
+            or result.source_revision_id != command.source_revision_id \
+            or result.source_revision_number != command.source_revision_number:
+        raise InvalidStateError(
+            _MSG_RESULT_INVALID,
+            details={"reason": _REASON_SERVICE_RESULT_INVALID},
+        )
+    if result.status is not DetailMediaApplyStatus.NO_CHANGE:
+        if result.mutation_id != command.mutation_id \
+                or result.revision_id != command.new_revision_id:
+            raise InvalidStateError(
+                _MSG_RESULT_INVALID,
+                details={"reason": _REASON_SERVICE_RESULT_INVALID},
+            )
+
+
 # ---------------------------------------------------------------------------
 # Router 工厂
 # ---------------------------------------------------------------------------
@@ -474,8 +517,12 @@ def _execute_action(
     3. ``mutation_id`` / ``new_revision_id`` 由 (kind, actor, Idempotency-Key)
        确定性派生；``new_revision_id == source_revision_id`` fail-closed。
     4. 构造 ``DetailMediaCommand``（构造即校验；content 级清洗违约同样零调用）。
-    5. **恰一次** ``service.execute(command)``；结果只经 ``to_public()`` 投影为
-       ``{data: ...}``。服务抛出的稳定错误原样透传（不包装、不捕获 repr）。
+    5. **恰一次** ``service.execute(command)``；返回类型非 ``DetailMediaResult``
+       或结果与本请求/命令身份不一致（action / product_key / source 身份 /
+       派生 mutation/revision）时 fail-closed 抛稳定 ``invalid_state``
+       （reason ``service_result_invalid``），不投影错误数据。
+    6. 通过核验后只经 ``result.to_public()`` 投影为 ``{data: ...}``。服务抛出的
+       稳定错误原样透传（不包装、不捕获 repr）。
     """
     cleaned_key = _require_product_key(product_key)
     body = _parse_action_body(payload)
@@ -496,9 +543,10 @@ def _execute_action(
     result = service.execute(command)
     if not isinstance(result, DetailMediaResult):
         raise InvalidStateError(
-            "the detail media service returned an invalid result",
-            details={"field": "service", "reason": _REASON_DEPENDENCY_INVALID},
+            _MSG_RESULT_INVALID,
+            details={"reason": _REASON_SERVICE_RESULT_INVALID},
         )
+    _verify_result_identity(result, command=command)
     return Response(
         content=json.dumps({"data": result.to_public()}, ensure_ascii=False),
         media_type="application/json",
