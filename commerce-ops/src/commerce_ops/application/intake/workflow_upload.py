@@ -18,21 +18,25 @@ SQLite / 渠道实现，不读取或写入数据根、环境变量或路径，�
 
 公开对象（冻结）：
 
-- ``UploadFileInput``：一条显式上传输入（不透明 ``file_ref`` 关联 token +
-  内容 ``content`` bytes）。
+- ``UploadFileInput``：一条显式上传输入（``file_ref`` / 普通文件名
+  ``client_filename`` / 客户端声明 ``declared_mime`` / ``content`` bytes；无
+  Path / 文件句柄）。
 - ``UploadIssueCode``：确定性门禁的稳定逐文件问题码（拒绝原因机器 token；
   中文展示由 Web 映射）。
-- ``AcceptedUpload`` / ``RejectedUpload``：逐文件结果。合格项携带脱敏
-  ``MediaFact``；拒绝项携带有序 ``UploadIssueCode``。
+- ``AcceptedUpload`` / ``DuplicateUpload`` / ``RejectedUpload``：逐文件结果 ——
+  合格媒体携带脱敏 ``MediaFact``；完全重复（被去重）输入携带既有
+  ``media_id``（不凭空丢失 ``file_ref``）；拒绝项携带有序 ``UploadIssueCode``。
+- ``UploadWarning``：近似重复 warning（``left_media_id`` / ``right_media_id`` /
+  ``distance``，媒体 ID 必须来自 accepted、左右不同、distance 非负）。
 - ``PreparedUpload``：上传成功值 —— canonical JSON object ``manifest_json``
-  （bytes，将原样存入 Session ``input_manifest_json``）+ 逐文件
-  ``accepted`` / ``rejected``。构造即校验 manifest 为 canonical object、媒体
-  ID 唯一且逐文件结果自洽（Port 无法伪造非法值）。
+  + 逐文件 ``accepted`` / ``duplicates`` / ``rejected`` + ``warnings``。构造即
+  校验 manifest 为 canonical object、媒体 ID 唯一、逐文件结果自洽、warnings/
+  duplicates 引用的媒体 ID 来自 accepted（Port 无法伪造非法值）。
 - ``IntakeUploadPort``：上传/门禁 Port（仅 Protocol，S3-04C 实现）。
 - ``CreateIntakeCommand``：创建命令（``session_id`` / 可选 ``natural_language`` /
   有序 ``uploads`` / ``context``）。
-- ``CreateIntakeResult``：创建结果（``session_id`` + 逐文件结果原样随结果返回，
-  供 Web 立即逐项展示）。
+- ``CreateIntakeResult``：创建结果（``session_id`` + 逐文件结果与 warnings 原样
+  随结果返回，供 Web 立即逐项展示）。
 - ``IntakeSessionCreationService``：服务（``create`` 入口）。依赖注入
   ``IntakeSessionRepository`` + ``IntakeUploadPort``。
 
@@ -46,22 +50,26 @@ SQLite / 渠道实现，不读取或写入数据根、环境变量或路径，�
    = 重复 ID 的**零额外写入**）。并发竞争时 ``Repository.create`` 自身抛
    ``ConflictError`` 亦原样透传（不覆盖、不清理）。
 3. **上传**：``IntakeUploadPort.upload(session_id, uploads)`` 只调用**一次**；
-   服务校验返回值为合法 ``PreparedUpload``（类型 + 逐文件结果 file_ref 均来自
-   本次提交、无未知/重复关联），非法 Port 结果在任何持久化前失败。
+   服务校验返回值为合法 ``PreparedUpload``（类型 + 逐文件结果恰好覆盖本次提交
+   每个 ``file_ref`` 一次、无未知/重复关联），非法 Port 结果在任何持久化前失败。
 4. **可创建判定**：非空自然语言或至少一个合格媒体其一存在即可创建；全部拒绝
-   且无文本 → 阻断（在 Repository 写入前失败；逐项拒绝已随 Port 结果返回）。
+   且无文本 → 阻断（在 Repository 写入前失败；逐项拒绝与完整重复结果已随 Port
+   返回）。
 5. **持久化**：``review.create_intake_session`` 构造 DRAFT（version 0，
    ``input_manifest_json = PreparedUpload.manifest_json``，临时
    ``input_text = natural_language``），``Repository.create`` 恰一次；重复
    Session（并发竞争）不覆盖、不清理。
-6. 返回 ``CreateIntakeResult``（携带逐文件结果，供逐项拒绝随结果返回）。
+6. 返回 ``CreateIntakeResult``（携带逐文件结果与 warnings，供逐项展示 —— 含
+   完整重复的被去重输入，不凭空丢失 ``file_ref``）。
 
 manifest 语义：``PreparedUpload.manifest_json`` 是 **canonical JSON object**
 文本（UTF-8、顶层 object、键按码点排序、无重复键、数字只允许整数、拒绝
 NaN/Infinity/溢出）。服务将其**原样**存入 Session ``input_manifest_json``（对
 本层保持不透明；后续 AI/审核阶段由 product-ingest / S3-04C 解码）。合格媒体
 “完全重复只保留一份”，故 accepted 的 ``media_id`` 全局唯一（构造即强制），与
-``MediaFact`` 集合一一对应（“MediaFact 唯一且与 accepted 结果一致”）。
+``MediaFact`` 集合一一对应（“MediaFact 唯一且与 accepted 结果一致”）；被去重
+的重复输入经 ``duplicates`` 显式返回给 UI（不丢失 ``file_ref``），近似重复经
+``warnings`` 返回。
 
 错误约定：参数/形状非法抛 ``InvalidArgumentError``；Viewer 缺
 ``product.write`` 抛 ``PermissionDeniedError``（reason ``product_write_required``）；
@@ -72,9 +80,11 @@ NaN/Infinity/溢出）。服务将其**原样**存入 Session ``input_manifest_j
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol, runtime_checkable
+from typing import Final, Protocol, runtime_checkable
 
 from commerce_ops.application.contracts import (
     Capability,
@@ -102,7 +112,9 @@ __all__ = [
     "UploadIssueCode",
     "UploadFileInput",
     "AcceptedUpload",
+    "DuplicateUpload",
     "RejectedUpload",
+    "UploadWarning",
     "PreparedUpload",
     "IntakeUploadPort",
     "CreateIntakeStatus",
@@ -221,22 +233,94 @@ class UploadFileInput:
     """一条显式上传输入（不可变；构造即校验，fail-closed）。
 
     只承载**显式文件 bytes**（无 Path / 文件句柄 / 客户端相对路径）与不透明
-    ``file_ref``（Web 侧关联 token，用于把逐文件结果映射回原始选择）。内容可为
-    空 bytes（此时由门禁按 ``empty`` 拒绝，本层不在构造期拦截）。
+    ``file_ref``（Web 侧关联 token，用于把逐文件结果映射回原始选择），并严格
+    携带普通文件名 ``client_filename`` 与客户端声明 ``declared_mime``。
+
+    - ``client_filename``：普通文件名字符串（非 Path / 路径对象）；构造即拒绝
+      空名、控制字符与路径分隔符（``/``、``\\``）。具体扩展名/内容/声明一致
+      性仍由 ``IntakeUploadPort``（S3-04C）判定，本层不做格式解释。
+    - ``declared_mime``：客户端声明 MIME，构造即校验形状（``type/subtype``，
+      RFC token 字符）；具体 MIME/格式一致性由 Port 判定。
+    - ``content``：可为空 bytes（由门禁按 ``empty`` 拒绝，本层不在构造期拦截）。
+
+    错误与 ``repr`` 均不回显 ``client_filename`` / ``declared_mime`` / bytes。
     ``file_ref`` 在同一命令内必须唯一（构造即校验）。
     """
 
     file_ref: str
+    client_filename: str
+    declared_mime: str
     content: bytes
 
-    def __init__(self, *, file_ref: object, content: object) -> None:
+    def __init__(
+        self,
+        *,
+        file_ref: object,
+        client_filename: object,
+        declared_mime: object,
+        content: object,
+    ) -> None:
         if not isinstance(content, bytes):
             raise _invalid("content", "invalid_type", "content must be file bytes")
+        cleaned_name = _clean_client_filename(client_filename)
+        cleaned_mime = _clean_declared_mime(declared_mime)
         object.__setattr__(self, "file_ref", _clean_opaque(file_ref, field="file_ref"))
+        object.__setattr__(self, "client_filename", cleaned_name)
+        object.__setattr__(self, "declared_mime", cleaned_mime)
         object.__setattr__(self, "content", content)
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
+
+
+#: 普通文件名：拒绝路径分隔符（/、\\）与控制字符；允许空格与 Unicode。
+_FILENAME_PATH_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[/\\]")
+_FILENAME_CONTROL_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
+#: MIME ``type/subtype``：RFC 常见 token 字符（不含空白/控制/路径分隔符）。
+_MIME_TOKEN = r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*"
+_MIME_RE: Final[re.Pattern[str]] = re.compile(
+    rf"^{_MIME_TOKEN}/{_MIME_TOKEN}$")
+
+
+def _clean_client_filename(value: object) -> str:
+    """普通文件名清洗：非空、无控制字符、无路径分隔符。
+
+    只做“普通文件名”形状校验，不做扩展名/格式/解码判定（由 Port 实现）。失败
+    抛 ``InvalidArgumentError``，不回显输入值。
+    """
+    if not isinstance(value, str):
+        raise _invalid("client_filename", "invalid_type",
+                       "client_filename must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise _invalid("client_filename", "empty",
+                       "client_filename must not be empty")
+    if _FILENAME_PATH_SEP_RE.search(stripped) is not None:
+        raise _invalid("client_filename", "invalid_filename",
+                       "client_filename must be a plain name without path separators")
+    if _FILENAME_CONTROL_RE.search(stripped) is not None:
+        raise _invalid("client_filename", "invalid_filename",
+                       "client_filename must not contain control characters")
+    return stripped
+
+
+def _clean_declared_mime(value: object) -> str:
+    """客户端声明 MIME 清洗：只校验 ``type/subtype`` 形状。
+
+    具体 MIME/格式/解码一致性由 Port 判定；本层只拒绝空、非法形状。失败抛
+    ``InvalidArgumentError``，不回显输入值。
+    """
+    if not isinstance(value, str):
+        raise _invalid("declared_mime", "invalid_type",
+                       "declared_mime must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise _invalid("declared_mime", "empty",
+                       "declared_mime must not be empty")
+    if _MIME_RE.fullmatch(stripped) is None:
+        raise _invalid("declared_mime", "invalid_mime",
+                       "declared_mime must be a type/subtype MIME token")
+    return stripped
 
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
@@ -292,6 +376,79 @@ class RejectedUpload:
         return _redacted_repr(self)
 
 
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class DuplicateUpload:
+    """一项**完全重复**（被去重）的上传输入（不可变；构造即校验）。
+
+    确定性门禁“完全重复只保留一份”：与已 accepted 媒体字节相同的输入不新增
+    暂存媒体，而是**归入既有媒体**并返回明确结果，使 ``file_ref`` 不凭空丢失
+    （Web 可展示“与 X 完全重复，仅保留一份”）。
+
+    ``file_ref`` 为原始输入关联 token；``media_id`` 必须引用 accepted 集合中
+    的既有媒体（跨集合校验由 ``PreparedUpload`` 完成）。``repr`` 恒
+    ``<redacted>``。
+    """
+
+    file_ref: str
+    media_id: str
+
+    def __init__(self, *, file_ref: object, media_id: object) -> None:
+        object.__setattr__(self, "file_ref", _clean_opaque(file_ref, field="file_ref"))
+        object.__setattr__(self, "media_id", _clean_opaque(media_id, field="media_id"))
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class UploadWarning:
+    """一条近似重复 warning（不可变；构造即校验，fail-closed）。
+
+    描述两片已 accepted 媒体感知相近（不自动删除、不阻断创建）。媒体 ID 必须
+    来自 accepted 集合（跨集合校验由 ``PreparedUpload`` 完成）、左右不得相同；
+    ``distance`` 为**非负**数值（int / 有限 float；NaN/Infinity/负值拒绝）。
+    返回给 UI 供逐项展示。``repr`` 恒 ``<redacted>``。
+    """
+
+    left_media_id: str
+    right_media_id: str
+    distance: int | float
+
+    def __init__(
+        self,
+        *,
+        left_media_id: object,
+        right_media_id: object,
+        distance: object,
+    ) -> None:
+        cleaned_left = _clean_opaque(left_media_id, field="left_media_id")
+        cleaned_right = _clean_opaque(right_media_id, field="right_media_id")
+        if cleaned_left == cleaned_right:
+            raise _invalid("right_media_id", "invalid_warning",
+                           "a warning must reference two distinct media ids")
+        cleaned_distance = _clean_distance(distance)
+        object.__setattr__(self, "left_media_id", cleaned_left)
+        object.__setattr__(self, "right_media_id", cleaned_right)
+        object.__setattr__(self, "distance", cleaned_distance)
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+def _clean_distance(value: object) -> int | float:
+    """warning 距离：非负有限数值（int / finite float）；NaN/Inf/负值拒绝。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _invalid("distance", "invalid_type",
+                       "distance must be a non-negative finite number")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise _invalid("distance", "invalid_distance",
+                       "distance must be a finite number")
+    if value < 0:
+        raise _invalid("distance", "invalid_distance",
+                       "distance must be non-negative")
+    return value
+
+
 # ---------------------------------------------------------------------------
 # PreparedUpload（上传成功值；构造即校验）
 # ---------------------------------------------------------------------------
@@ -303,64 +460,70 @@ class PreparedUpload:
 
     - ``manifest_json``：canonical JSON object bytes（原样存入 Session
       ``input_manifest_json``）。
-    - ``accepted`` / ``rejected``：逐文件结果（可读顺序）。
+    - ``accepted``：合格媒体逐文件结果（可读顺序；媒体已隔离暂存）。
+    - ``duplicates``：与 accepted **完全重复**（被去重）的输入 —— 不凭空丢失
+      ``file_ref``，逐个映射到既有 ``media_id``。
+    - ``rejected``：被拒绝的上传逐文件结果。
+    - ``warnings``：近似重复 warning（媒体 ID 必须来自 accepted、左右不同、
+      distance 非负）。
     - ``media_facts``：accepted 的脱敏 ``MediaFact`` 集合（媒体 ID 全局唯一，
       只读推导；与 accepted 结果一一对应 —— “MediaFact 唯一且与 accepted 结果
       一致”）。
 
-    构造即校验：manifest 必须为 canonical object bytes；accepted / rejected 成员
-    类型合法；accepted 的 ``media_id`` 全局唯一（完全重复只保留一份）；同一
-    ``file_ref`` 不得同时出现在 accepted 与 rejected、也不得重复。全部失败抛
+    构造即校验：manifest 必须为 canonical object bytes；各类成员类型合法；
+    accepted 的 ``media_id`` 全局唯一（完全重复只保留一份）；``file_ref`` 在
+    accepted / duplicates / rejected 之间全局唯一且不重叠；duplicates 与
+    warnings 引用的 ``media_id`` 必须来自 accepted 集合。全部失败抛
     ``ConfigurationError``（不回显正文/文件名/bytes）。
     """
 
     manifest_json: bytes
     accepted: tuple[AcceptedUpload, ...]
+    duplicates: tuple[DuplicateUpload, ...]
     rejected: tuple[RejectedUpload, ...]
+    warnings: tuple[UploadWarning, ...]
 
     def __init__(
         self,
         *,
         manifest_json: object,
         accepted: object,
-        rejected: object,
+        rejected: object = (),
+        duplicates: object = (),
+        warnings: object = (),
     ) -> None:
         _canonical_manifest_bytes(manifest_json)
-        if isinstance(accepted, (str, bytes)) or not isinstance(accepted, (list, tuple)):
-            raise _config("accepted", _REASON_PREPARED_UPLOAD_INVALID,
-                          "accepted must be an iterable of AcceptedUpload")
-        if isinstance(rejected, (str, bytes)) or not isinstance(rejected, (list, tuple)):
-            raise _config("rejected", _REASON_PREPARED_UPLOAD_INVALID,
-                          "rejected must be an iterable of RejectedUpload")
-        cleaned_accepted = tuple(accepted)
-        cleaned_rejected = tuple(rejected)
-        if not all(isinstance(item, AcceptedUpload) for item in cleaned_accepted):
-            raise _config("accepted", _REASON_PREPARED_UPLOAD_INVALID,
-                          "accepted must contain only AcceptedUpload values")
-        if not all(isinstance(item, RejectedUpload) for item in cleaned_rejected):
-            raise _config("rejected", _REASON_PREPARED_UPLOAD_INVALID,
-                          "rejected must contain only RejectedUpload values")
-        # 媒体 ID 全局唯一（完全重复只保留一份）；file_ref 全局唯一且 accepted /
-        # rejected 不重叠。
-        seen_media: set[str] = set()
+        cleaned_accepted = _clean_tuple(accepted, AcceptedUpload, "accepted")
+        cleaned_duplicates = _clean_tuple(duplicates, DuplicateUpload, "duplicates")
+        cleaned_rejected = _clean_tuple(rejected, RejectedUpload, "rejected")
+        cleaned_warnings = _clean_tuple(warnings, UploadWarning, "warnings")
+        # accepted 媒体 ID 全局唯一；file_ref 跨 accepted/duplicates/rejected 唯一。
+        accepted_ids: set[str] = set()
         seen_ref: set[str] = set()
         for item in cleaned_accepted:
-            if item.fact.media_id in seen_media:
+            if item.fact.media_id in accepted_ids:
                 raise _config("accepted", _REASON_PREPARED_UPLOAD_INVALID,
                               "accepted media ids must be unique")
-            seen_media.add(item.fact.media_id)
-            if item.file_ref in seen_ref:
-                raise _config("file_ref", _REASON_PREPARED_UPLOAD_INVALID,
-                              "a file_ref must appear at most once across outcomes")
-            seen_ref.add(item.file_ref)
+            accepted_ids.add(item.fact.media_id)
+            _add_ref(seen_ref, item.file_ref)
+        for item in cleaned_duplicates:
+            if item.media_id not in accepted_ids:
+                raise _config("duplicates", _REASON_PREPARED_UPLOAD_INVALID,
+                              "a duplicate must map to an accepted media id")
+            _add_ref(seen_ref, item.file_ref)
         for item in cleaned_rejected:
-            if item.file_ref in seen_ref:
-                raise _config("file_ref", _REASON_PREPARED_UPLOAD_INVALID,
-                              "a file_ref must appear at most once across outcomes")
-            seen_ref.add(item.file_ref)
+            _add_ref(seen_ref, item.file_ref)
+        # warnings 引用的媒体 ID 必须来自 accepted。
+        for item in cleaned_warnings:
+            if item.left_media_id not in accepted_ids \
+                    or item.right_media_id not in accepted_ids:
+                raise _config("warnings", _REASON_PREPARED_UPLOAD_INVALID,
+                              "a warning must reference accepted media ids only")
         object.__setattr__(self, "manifest_json", manifest_json)
         object.__setattr__(self, "accepted", cleaned_accepted)
+        object.__setattr__(self, "duplicates", cleaned_duplicates)
         object.__setattr__(self, "rejected", cleaned_rejected)
+        object.__setattr__(self, "warnings", cleaned_warnings)
 
     @property
     def media_facts(self) -> tuple[MediaFact, ...]:
@@ -369,6 +532,25 @@ class PreparedUpload:
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
+
+
+def _clean_tuple(value: object, cls: type, field: str) -> tuple:
+    """校验为 cls 实例的可读序列并返回元组；否则 ConfigurationError。"""
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise _config(field, _REASON_PREPARED_UPLOAD_INVALID,
+                      f"{field} must be an iterable of {cls.__name__}")
+    cleaned = tuple(value)
+    if not all(isinstance(item, cls) for item in cleaned):
+        raise _config(field, _REASON_PREPARED_UPLOAD_INVALID,
+                      f"{field} must contain only {cls.__name__} values")
+    return cleaned
+
+
+def _add_ref(seen: set[str], file_ref: str) -> None:
+    if file_ref in seen:
+        raise _config("file_ref", _REASON_PREPARED_UPLOAD_INVALID,
+                      "a file_ref must appear at most once across outcomes")
+    seen.add(file_ref)
 
 
 # ---------------------------------------------------------------------------
@@ -466,36 +648,40 @@ class CreateIntakeCommand:
 class CreateIntakeResult:
     """一次 ``IntakeSessionCreationService.create`` 的**终态**结果（不可变）。
 
-    结果携带 ``session_id`` / ``status`` 与逐文件 ``accepted`` / ``rejected``
-    结果（与 ``PreparedUpload`` 相同值原样返回，供 Web 立即逐项展示 —— 逐项
-    拒绝随结果返回）。不含正文、路径、媒体 bytes 或模型 raw text（``repr``
-    恒为 ``<redacted>``）。
+    结果携带 ``session_id`` / ``status`` 与逐文件 ``accepted`` / ``duplicates`` /
+    ``rejected`` 结果及 ``warnings``（与 ``PreparedUpload`` 相同值原样返回，供
+    Web 立即逐项展示 —— 逐项拒绝与完整重复归入结果都随结果返回，不凭空丢失
+    ``file_ref``）。不含正文、路径、媒体 bytes 或模型 raw text（``repr`` 恒为
+    ``<redacted>``）。
     """
 
     session_id: str
     status: CreateIntakeStatus
     accepted: tuple[AcceptedUpload, ...]
+    duplicates: tuple[DuplicateUpload, ...]
     rejected: tuple[RejectedUpload, ...]
+    warnings: tuple[UploadWarning, ...]
 
     def __init__(
         self,
         *,
         session_id: object,
         accepted: object,
-        rejected: object,
+        duplicates: object = (),
+        rejected: object = (),
+        warnings: object = (),
     ) -> None:
-        if not isinstance(accepted, tuple) or not isinstance(rejected, tuple):
-            raise _invalid("outcome", _REASON_REQUEST_INVALID,
-                           "create result outcome must be tuples")
-        if not all(isinstance(item, AcceptedUpload) for item in accepted) \
-                or not all(isinstance(item, RejectedUpload) for item in rejected):
-            raise _invalid("outcome", _REASON_REQUEST_INVALID,
-                           "create result outcome contains invalid values")
+        cleaned_accepted = _clean_tuple(accepted, AcceptedUpload, "accepted")
+        cleaned_duplicates = _clean_tuple(duplicates, DuplicateUpload, "duplicates")
+        cleaned_rejected = _clean_tuple(rejected, RejectedUpload, "rejected")
+        cleaned_warnings = _clean_tuple(warnings, UploadWarning, "warnings")
         object.__setattr__(self, "session_id",
                            _clean_opaque(session_id, field="session_id"))
         object.__setattr__(self, "status", CreateIntakeStatus.CREATED)
-        object.__setattr__(self, "accepted", accepted)
-        object.__setattr__(self, "rejected", rejected)
+        object.__setattr__(self, "accepted", cleaned_accepted)
+        object.__setattr__(self, "duplicates", cleaned_duplicates)
+        object.__setattr__(self, "rejected", cleaned_rejected)
+        object.__setattr__(self, "warnings", cleaned_warnings)
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -562,7 +748,9 @@ class IntakeSessionCreationService:
         return CreateIntakeResult(
             session_id=session.session_id,
             accepted=prepared.accepted,
+            duplicates=prepared.duplicates,
             rejected=prepared.rejected,
+            warnings=prepared.warnings,
         )
 
     # ------------------------------------------------------------ 共享门禁
@@ -625,14 +813,20 @@ class IntakeSessionCreationService:
         command: CreateIntakeCommand,
         prepared: PreparedUpload,
     ) -> None:
-        """逐文件结果必须引用本次提交的文件（不透明 token），且全局不重复。
+        """逐文件结果必须覆盖并只覆盖本次提交（不透明 token），且全局不重复。
 
-        只校验“不引用未知文件 / 不重复”，不做覆盖式完整性要求（完全重复门禁可
-        由 Port 内部折叠映射）。重复/未知关联一律判 Port 违约。
+        accepted / duplicates / rejected 三者合起来恰好覆盖每个提交 ``file_ref``
+        一次：既保证不引入未知文件，也保证完整重复/被去重输入不凭空丢失
+        （duplicates 显式返回、rejected 显式返回）。缺失/未知/重复关联一律判
+        Port 违约，fail-closed。
         """
         submitted: set[str] = {item.file_ref for item in command.uploads}
         seen: set[str] = set()
-        for item in (*prepared.accepted, *prepared.rejected):
+        outcomes = (*prepared.accepted, *prepared.duplicates, *prepared.rejected)
+        if len(outcomes) != len(submitted):
+            raise _config("upload", _REASON_UPLOAD_RESULT_INVALID,
+                          "the upload port must return exactly one outcome per file")
+        for item in outcomes:
             if item.file_ref not in submitted:
                 raise _config("file_ref", _REASON_UPLOAD_RESULT_INVALID,
                               "the upload port referenced an unsubmitted file")

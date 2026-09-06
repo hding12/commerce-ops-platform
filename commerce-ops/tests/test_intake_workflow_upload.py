@@ -36,11 +36,13 @@ from commerce_ops.application.intake.workflow_upload import (
     AcceptedUpload,
     CreateIntakeCommand,
     CreateIntakeResult,
+    DuplicateUpload,
     IntakeSessionCreationService,
     PreparedUpload,
     RejectedUpload,
     UploadFileInput,
     UploadIssueCode,
+    UploadWarning,
 )
 
 
@@ -89,8 +91,27 @@ def viewer_context() -> ExecutionContext:
     return ExecutionContext(actor="bob", source=Source.WEB)
 
 
-def upload_input(file_ref: str, content: bytes = b"image-bytes") -> UploadFileInput:
-    return UploadFileInput(file_ref=file_ref, content=content)
+def upload_input(
+    file_ref: str,
+    content: bytes = b"image-bytes",
+    *,
+    client_filename: str = "foto.jpg",
+    declared_mime: str = "image/jpeg",
+) -> UploadFileInput:
+    return UploadFileInput(
+        file_ref=file_ref,
+        client_filename=client_filename,
+        declared_mime=declared_mime,
+        content=content,
+    )
+
+
+def duplicate(file_ref: str, media_id: str) -> DuplicateUpload:
+    return DuplicateUpload(file_ref=file_ref, media_id=media_id)
+
+
+def warning(left: str, right: str, distance: object) -> UploadWarning:
+    return UploadWarning(left_media_id=left, right_media_id=right, distance=distance)
 
 
 def make_command(
@@ -449,7 +470,8 @@ def test_command_rejects_duplicate_file_ref() -> None:
 
 
 def test_repr_does_not_leak_content_filename_or_bytes() -> None:
-    upload = UploadFileInput(file_ref="f1", content=b"secret-image-bytes")
+    upload = UploadFileInput(file_ref="f1", client_filename="secret.jpg",
+                             declared_mime="image/jpeg", content=b"secret-image-bytes")
     cmd = make_command(natural_language="secreto de negocio",
                        uploads=(upload,))
     acc = accepted("f1", "m1")
@@ -458,17 +480,24 @@ def test_repr_does_not_leak_content_filename_or_bytes() -> None:
                           accepted=(acc,), rejected=(rej,))
     result = CreateIntakeResult(session_id="isn-9001",
                                 accepted=(acc,), rejected=(rej,))
-    for value in (upload, cmd, acc, rej, prep, result):
+    dup = duplicate("f3", "m1")
+    warn = warning("m1", "m2", 0.4)
+    for value in (upload, cmd, acc, rej, dup, warn, prep, result):
         text = repr(value)
         assert "<redacted>" in text
         assert "secret-image-bytes" not in text
         assert "secreto de negocio" not in text
+        assert "secret.jpg" not in text
         assert "hero.jpg" not in text
 
 
 def test_error_messages_do_not_leak_body_or_file_name() -> None:
     sessions = _Sessions()
-    prep = PreparedUpload(manifest_json=manifest_bytes(), accepted=(), rejected=())
+    prep = PreparedUpload(
+        manifest_json=manifest_bytes(),
+        accepted=(),
+        rejected=(rejected("confidential_file.jpg", UploadIssueCode.DECODE_FAILED),),
+    )
     uploader = _Upload(result=prep)
     svc = IntakeSessionCreationService(sessions=sessions, upload=uploader)
     command = make_command(
@@ -480,3 +509,133 @@ def test_error_messages_do_not_leak_body_or_file_name() -> None:
     text = str(exc.value)
     assert "confidential_file.jpg" not in text
     assert "confidential" not in text
+
+
+# ---------------------------------------------------------------------------
+# 元数据形状（client_filename / declared_mime）
+# ---------------------------------------------------------------------------
+
+
+def test_upload_input_carries_client_metadata_and_trims() -> None:
+    upload = upload_input(
+        "f1",
+        client_filename="  Mi-Foto.jpg  ",
+        declared_mime=" image/jpeg ",
+    )
+    assert upload.client_filename == "Mi-Foto.jpg"
+    assert upload.declared_mime == "image/jpeg"
+
+
+def test_upload_input_rejects_empty_or_invalid_client_filename() -> None:
+    for bad in ("", "   ", "a/b.jpg", "a\\b.jpg", "na\x00me.jpg", "\x1b.jpg"):
+        with pytest.raises(InvalidArgumentError) as exc:
+            upload_input("f1", client_filename=bad)
+        assert exc.value.details["field"] == "client_filename"
+        assert exc.value.details["reason"] in ("empty", "invalid_filename")
+
+
+def test_upload_input_rejects_non_string_filename() -> None:
+    with pytest.raises(InvalidArgumentError) as exc:
+        UploadFileInput(file_ref="f1", client_filename=123,
+                        declared_mime="image/jpeg", content=b"x")
+    assert exc.value.details["field"] == "client_filename"
+
+
+def test_upload_input_rejects_invalid_declared_mime_shape() -> None:
+    for bad in ("", "  ", "image", "image/", "/jpeg", "image/je pg",
+                "image\t/jpeg", 123, None):
+        with pytest.raises(InvalidArgumentError) as exc:
+            upload_input("f1", declared_mime=bad)
+        assert exc.value.details["field"] == "declared_mime"
+
+
+def test_upload_input_accepts_common_mime_shapes() -> None:
+    for mime in ("image/jpeg", "image/png", "application/octet-stream",
+                 "image/webp"):
+        assert upload_input("f1", declared_mime=mime).declared_mime == mime
+
+
+def test_invalid_metadata_error_does_not_leak_value() -> None:
+    with pytest.raises(InvalidArgumentError) as exc:
+        upload_input("f1", client_filename="  /etc/passwd  ")
+    text = str(exc.value)
+    assert "/etc/passwd" not in text
+    assert exc.value.details["reason"] == "invalid_filename"
+
+
+# ---------------------------------------------------------------------------
+# warnings / duplicates 自洽与返回
+# ---------------------------------------------------------------------------
+
+
+def test_warning_requires_distinct_media_and_nonnegative_distance() -> None:
+    with pytest.raises(InvalidArgumentError):
+        warning("m1", "m1", 0.1)  # left == right
+    with pytest.raises(InvalidArgumentError):
+        warning("m1", "m2", -0.1)
+    with pytest.raises(InvalidArgumentError):
+        warning("m1", "m2", float("nan"))
+    with pytest.raises(InvalidArgumentError):
+        warning("m1", "m2", float("inf"))
+    # 非负有限值（int 或 float）合法。
+    assert warning("m1", "m2", 0).distance == 0
+    assert warning("m1", "m2", 0.35).distance == 0.35
+
+
+def test_warning_and_duplicate_must_reference_accepted_media() -> None:
+    accepted_m1 = accepted("f1", "m1")
+    with pytest.raises(ConfigurationError):
+        PreparedUpload(manifest_json=manifest_bytes(m1="a" * 64),
+                       accepted=(accepted_m1,),
+                       warnings=(warning("m1", "ghost", 0.2),))
+    with pytest.raises(ConfigurationError):
+        PreparedUpload(manifest_json=manifest_bytes(m1="a" * 64),
+                       accepted=(accepted_m1,),
+                       duplicates=(duplicate("f2", "ghost"),))
+
+
+def test_prepared_upload_exposes_self_consistent_warnings() -> None:
+    prep = PreparedUpload(
+        manifest_json=manifest_bytes(m1="a" * 64, m2="b" * 64),
+        accepted=(accepted("f1", "m1"), accepted("f2", "m2")),
+        warnings=(warning("m1", "m2", 0.4),),
+    )
+    assert len(prep.warnings) == 1
+    w = prep.warnings[0]
+    assert {w.left_media_id, w.right_media_id} == {"m1", "m2"}
+    assert w.distance == 0.4
+
+
+def test_exact_duplicate_input_keeps_file_ref_via_result() -> None:
+    sessions = _Sessions()
+    prep = PreparedUpload(
+        manifest_json=manifest_bytes(m1="a" * 64),
+        accepted=(accepted("f1", "m1"),),
+        duplicates=(duplicate("f2", "m1"),),
+    )
+    uploader = _Upload(result=prep)
+    svc = IntakeSessionCreationService(sessions=sessions, upload=uploader)
+    result = svc.create(make_command(
+        natural_language=None,
+        uploads=(upload_input("f1", b"same"), upload_input("f2", b"same")),
+    ))
+    # file_ref 不凭空丢失：f2 以完全重复结果返回并归入 m1。
+    assert [d.file_ref for d in result.duplicates] == ["f2"]
+    assert result.duplicates[0].media_id == "m1"
+    assert [a.file_ref for a in result.accepted] == ["f1"]
+
+
+def test_port_must_cover_every_submitted_file() -> None:
+    sessions = _Sessions()
+    # Port 遗漏了一个已提交文件（f2 无结果）→ 违约。
+    prep = PreparedUpload(manifest_json=manifest_bytes(m1="a" * 64),
+                          accepted=(accepted("f1", "m1"),))
+    uploader = _Upload(result=prep)
+    svc = IntakeSessionCreationService(sessions=sessions, upload=uploader)
+    with pytest.raises(ConfigurationError) as exc:
+        svc.create(make_command(
+            natural_language="Hola",
+            uploads=(upload_input("f1"), upload_input("f2")),
+        ))
+    assert exc.value.details["reason"] == "upload_result_invalid"
+    assert sessions.create_count == 0
