@@ -786,17 +786,21 @@ def test_request_rejects_garbage_identity_and_pending_submit() -> None:
             current=draft(hero_version_id="hero-9999"),
         )
     assert exc.value.details["field"] == "mutation_id"
-    # operation 必须是稳定机器码 token。
-    with pytest.raises(InvalidArgumentError) as exc:
-        HeroMutationRequest(
-            mutation_id="mut-1",
-            operation="NOT an op",
-            action=HeroMutationAction.ARCHIVE,
-            context=ctx(),
-            previous=draft(),
-            current=draft(hero_version_id="hero-9001"),
-        )
-    assert exc.value.details["reason"] == "invalid_operation_token"
+    # operation 必须严格等于冻结常数（不只是 token 形状合法）。
+    for wrong_operation in ("NOT an op", "media.detail.update",
+                            "media.hero.mutate.extra"):
+        with pytest.raises(InvalidArgumentError) as exc:
+            HeroMutationRequest(
+                mutation_id="mut-1",
+                operation=wrong_operation,
+                action=HeroMutationAction.ARCHIVE,
+                context=ctx(),
+                previous=draft(),
+                current=draft(hero_version_id="hero-9001"),
+            )
+        assert exc.value.details["field"] == "operation"
+        assert exc.value.details["reason"] == "operation_mismatch"
+        assert wrong_operation not in repr(exc.value.to_public())
     # 提交结果拒绝 pending。
     with pytest.raises(InvalidStateError):
         HeroSubmitResult(
@@ -806,6 +810,22 @@ def test_request_rejects_garbage_identity_and_pending_submit() -> None:
             status=MutationStatus.PENDING,
             replayed=False,
         )
+
+
+def test_request_requires_non_empty_idempotency_key() -> None:
+    """请求 DTO 独立要求 context.idempotency_key 非空（不回显任何值）。"""
+    context_no_key = ctx(idempotency_key=None)
+    with pytest.raises(InvalidArgumentError) as exc:
+        HeroMutationRequest(
+            mutation_id="mut-1",
+            operation=HERO_MUTATION_OPERATION,
+            action=HeroMutationAction.ARCHIVE,
+            context=context_no_key,
+            previous=draft(),
+            current=draft(hero_version_id="hero-9001"),
+        )
+    assert exc.value.details["field"] == "idempotency_key"
+    assert exc.value.details["reason"] == "idempotency_key_missing"
 
 
 def test_reader_returning_different_identity_fails_closed() -> None:
@@ -1141,17 +1161,73 @@ def test_set_binding_replaces_existing_binding_with_new_sha() -> None:
 
 
 def test_set_binding_same_sha_is_no_change_zero_submit() -> None:
+    """同 SHA 重复绑定 = 内容 no-op → NO_CHANGE 零 submit。
+
+    即使候选与现有绑定内容相同，服务仍须先读取并核验 Product context（商品
+    存在、variant 已知且活动）与 MediaBlob 存在，全部通过后才返回 NO_CHANGE。
+    """
     target = draft(bindings=(binding("v1", 1),))
-    service, fakes = build_ports(versions={"hero-9001": target},
-                                 clock=FixedClock([T1]))
+    service, fakes = build_ports(
+        versions={"hero-9001": target},
+        contexts={PRODUCT_KEY: product_context()},
+        clock=FixedClock([T1]),
+    )
+    fakes["blobs"].add(sha(1))
     result = service.execute(base_command(
         action=HeroMutationAction.SET_BINDING,
         binding=binding("v1", 1)))
     assert result.status is HeroMutationApplyStatus.NO_CHANGE
     assert fakes["submitter"].requests == []
-    # no-op 不触发 Product context / Blob 读取。
-    assert fakes["contexts"].calls == []
-    assert fakes["blobs"].checked == []
+    # no-op 仍先读取并核验 Product context 与 Blob。
+    assert fakes["contexts"].calls == [PRODUCT_KEY]
+    assert fakes["blobs"].checked == [sha(1)]
+
+
+def test_set_binding_same_sha_product_missing_is_rejected() -> None:
+    """同 SHA no-op 反例：product 上下文缺失 → NotFound（零 submit）。"""
+    target = draft(bindings=(binding("v1", 1),))
+    service, fakes = build_ports(versions={"hero-9001": target},
+                                 clock=FixedClock([T1]))
+    with pytest.raises(NotFoundError) as exc:
+        service.execute(base_command(
+            action=HeroMutationAction.SET_BINDING,
+            binding=binding("v1", 1)))
+    assert exc.value.details["reason"] == "product_missing"
+    assert fakes["submitter"].requests == []
+
+
+def test_set_binding_same_sha_inactive_variant_is_rejected() -> None:
+    """同 SHA no-op 反例：variant 已知但当前非活动 → InvalidState（零 submit）。"""
+    target = draft(bindings=(binding("v1", 1),))
+    service, fakes = build_ports(
+        versions={"hero-9001": target},
+        contexts={PRODUCT_KEY: product_context(
+            variant_ids=frozenset({"v1", "v2"}),
+            active_variant_ids=frozenset({"v2"}))},
+        clock=FixedClock([T1]),
+    )
+    with pytest.raises(InvalidStateError) as exc:
+        service.execute(base_command(
+            action=HeroMutationAction.SET_BINDING,
+            binding=binding("v1", 1)))
+    assert exc.value.details["reason"] == "variant_inactive"
+    assert fakes["submitter"].requests == []
+
+
+def test_set_binding_same_sha_missing_blob_is_rejected() -> None:
+    """同 SHA no-op 反例：Blob 缺失 → NotFound（零 submit）。"""
+    target = draft(bindings=(binding("v1", 1),))
+    service, fakes = build_ports(
+        versions={"hero-9001": target},
+        contexts={PRODUCT_KEY: product_context()},
+        clock=FixedClock([T1]),
+    )
+    with pytest.raises(NotFoundError) as exc:
+        service.execute(base_command(
+            action=HeroMutationAction.SET_BINDING,
+            binding=binding("v1", 1)))
+    assert exc.value.details["reason"] == "media_blob_missing"
+    assert fakes["submitter"].requests == []
 
 
 def test_set_binding_product_missing_is_not_found() -> None:

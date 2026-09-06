@@ -40,9 +40,11 @@ Port。**本服务不生成任何 Product Revision**，不走 Product Revision �
 4. SET_BINDING 经注入 Product context 查询确认商品存在、版本属于该商品、
    绑定的 variant 当前有效活动，并经注入 ``MediaBlobRepository`` 确认 SHA 已存
    blob；PROMOTE 从 Product context 读取**完整当前活动 variant 集合**后调用
-   ``HeroVersion.promote``。ARCHIVE/DELETE 不隐式下架渠道、不删除 Blob。
-5. 内容比较（改名同名 / 绑定同 variant+sha / 移除未绑定 variant）→ 显式
-   ``NO_CHANGE``（零提交）。
+   ``HeroVersion.promote``。SET_BINDING 的上下文/Blob 核验发生在任何内容
+   no-op 判定**之前**（同 SHA 的重复绑定也必须先通过核验才可能返回
+   NO_CHANGE）。ARCHIVE/DELETE 不隐式下架渠道、不删除 Blob。
+5. 内容比较（改名同名 / 绑定同 variant+sha / 移除未绑定 variant，且 SET_BINDING
+   已先通过上述上下文/Blob 核验）→ 显式 ``NO_CHANGE``（零提交）。
 6. 内容变化 → 重建同一形状的 ``HeroMutationRequest`` 交提交器恰一次；提交结果
    投影只含安全身份（``mutation_id``/``product_key``/``hero_version_id``）、
    action、状态与 ``replayed``，**不含** SHA/文件名/绑定正文。
@@ -98,6 +100,8 @@ _REASON_MISSING_FIELD: Final[str] = "missing_field"
 _REASON_EXTRA_FIELD: Final[str] = "extra_field"
 #: 幂等键缺失（任何 IO 前拒绝）。
 _REASON_IDEMPOTENCY_KEY_MISSING: Final[str] = "idempotency_key_missing"
+#: request.operation 必须等于冻结常数 HERO_MUTATION_OPERATION。
+_REASON_OPERATION_MISMATCH: Final[str] = "operation_mismatch"
 #: create 请求的 current 非 DRAFT（只允许新建 DRAFT 行）。
 _REASON_CREATE_REQUIRES_DRAFT: Final[str] = "create_requires_draft"
 #: delete 请求的 previous 非 DRAFT（只允许删除 DRAFT 行）。
@@ -138,6 +142,8 @@ _MSG_ACTION_UNKNOWN: Final[str] = "unknown hero mutation action"
 _MSG_EXECUTION_CONTEXT_TYPE: Final[str] = "context must be an ExecutionContext"
 _MSG_IDEMPOTENCY_MISSING: Final[str] = \
     "an idempotency key is required for a hero mutation"
+_MSG_OPERATION_MISMATCH: Final[str] = \
+    "operation must equal the frozen hero mutation operation token"
 _MSG_NAME_REQUIRED: Final[str] = \
     "version_name is required for this hero mutation action"
 _MSG_NAME_TYPE: Final[str] = "version_name must be a string"
@@ -179,9 +185,6 @@ _MSG_DELETE_NOT_DRAFT: Final[str] = \
     "only draft hero versions can be deleted"
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-#: operation token（与 contracts._tokens.validate_operation_token 同一模式，本地
-#: 复制避免跨模块私有依赖）。
-_OPERATION_TOKEN_RE = re.compile(r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$")
 
 
 # ---------------------------------------------------------------------------
@@ -382,11 +385,16 @@ def _clean_identity(value: object, field: str) -> str:
 
 
 def _clean_operation_token(value: object) -> str:
-    """operation token：身份 token + 稳定机器码模式（与 contracts 同一语义）。"""
+    """operation token：必须严格等于冻结常数 ``HERO_MUTATION_OPERATION``。
+
+    先做身份 token 清洗（非空/无控制字符），再与常数精确比较；任何其他合法
+    形状的 token（如 ``media.detail.update``）同样拒绝（``operation_mismatch``），
+    details 只含固定 field/reason，不回显输入正文。
+    """
     token = _clean_identity(value, "operation")
-    if _OPERATION_TOKEN_RE.fullmatch(token) is None:
-        raise _invalid("operation", "invalid_operation_token",
-                       "operation must be a valid operation token")
+    if token != HERO_MUTATION_OPERATION:
+        raise _invalid("operation", _REASON_OPERATION_MISMATCH,
+                       _MSG_OPERATION_MISMATCH)
     return token
 
 
@@ -616,6 +624,14 @@ class HeroMutationRequest:
 
     只携带纯领域值与身份 token；**不含** Product Revision、文件路径、bytes、
     Repository 实例或异常对象。``repr`` 恒为 ``<redacted>``。
+
+    独立约束（构造即校验）：
+
+    - ``context.idempotency_key`` 必须非空（幂等重放/journal 依据，提交器与
+      Web 层共用同一键语义）；
+    - ``operation`` 必须**严格等于** ``HERO_MUTATION_OPERATION``（不只校验
+      token 形状）——任何其它合法 token 一律 ``InvalidArgumentError``
+      （``operation_mismatch``，不回显输入正文）。
     """
 
     mutation_id: str
@@ -644,6 +660,9 @@ class HeroMutationRequest:
         if not isinstance(context, ExecutionContext):
             raise _invalid("context", _REASON_REQUEST_INVALID,
                            _MSG_EXECUTION_CONTEXT_TYPE)
+        if context.idempotency_key is None:
+            raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_MISSING,
+                           _MSG_IDEMPOTENCY_MISSING)
         cleaned_previous = _require_version(previous, "previous")
         cleaned_current = _require_version(current, "current")
         cleaned_source = (
@@ -1199,18 +1218,18 @@ class HeroMutationService:
     def _execute_set_binding(
         self, command: HeroMutationCommand,
     ) -> HeroMutationResult:
-        """SET_BINDING：读目标 → 领域绑定 → no-op 判定 → Product context/Blob
-        校验 → save 提交。
+        """SET_BINDING：读目标 → 领域绑定 → **Product context/Blob 核验** →
+        内容 no-op 判定 → save 提交。
 
-        仅在内容会变化（不同于已有绑定）时才读取 Product context / Blob；
-        同名同 SHA 的重复绑定 = 内容 no-op → ``NO_CHANGE``（零提交）。
+        Product context（商品存在、版本属于该商品、variant 已知且当前有效
+        活动）与 MediaBlob 存在性在**任何内容 no-op 判定之前**执行：即使候选
+        与现有绑定内容相同（同 SHA），也必须先通过这些核验，否则 fail-closed；
+        全部通过且内容确实未变化才返回 ``NO_CHANGE``（零提交）。
         """
         target = self._load_version(command, command.hero_version_id)
         now = self._clock_now()
         binding = _require_binding(command)
         bound = target.set_binding(binding, at=now)
-        if _same_version_content(target, bound):
-            return self._no_change(command)
         context = self._require_product_context(command)
         if not context.is_known(binding.variant_id):
             raise NotFoundError(
@@ -1226,6 +1245,8 @@ class HeroMutationService:
                 _MSG_BLOB_MISSING,
                 details={"reason": _REASON_MEDIA_BLOB_MISSING},
             )
+        if _same_version_content(target, bound):
+            return self._no_change(command)
         return self._submit(command, self._save_request(command, target,
                                                         bound))
 
