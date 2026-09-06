@@ -15,9 +15,10 @@
  *   - 媒体操作必须带 variant_id/media_id/role(hero|detail)/position；先显式选定
  *     目标 Variant 再分配/取消/排序；Gallery 只浏览素材。
  *   - 新建：自然语言单独即可提交；textarea input 与文件增删都刷新按钮状态；客户端
- *     预检最短边规则 width<800 OR height<800（服务端权威）；创建成功读
- *     data.session_id 与 data.files.{accepted,duplicates,rejected,warnings}，
- *     按 file_ref 对齐后跳转 /intake/{session_id}。
+ *     预检最短边规则 width<800 OR height<800（服务端权威）；multipart 以重复字段名
+ *     files 提交（顺序即提交顺序；客户端不决定内部 file_ref、不按文件名匹配）；创建
+ *     成功读 data.session_id 与 data.files.{accepted,duplicates,rejected,warnings}，
+ *     按提交顺序关联逐文件结果后跳转 /intake/{session_id}。
  *   - 错误 reason 从 error.details.reason 读取（仅用于语义分流）；用户可见文案只经
  *     中文白名单，绝不输出服务端动态正文 / raw text / 路径。
  *   - 无 CDN / 外部网络：只 fetch 同源相对路径。
@@ -163,6 +164,20 @@ export function reviewRequestBody(version, action, params) {
   return { expected_version: version, action, params: params || {} };
 }
 
+//: 非 review 写请求同样统一用 expected_version（D1 strict schema）。
+export function aiStartBody(version, productTypeKey) {
+  return { expected_version: version, product_type_key: productTypeKey };
+}
+export function aiCancelBody(version) {
+  return { expected_version: version };
+}
+export function validateBody(version) {
+  return { expected_version: version };
+}
+export function applyBody(version, warningsConfirmed) {
+  return { expected_version: version, warnings_confirmed: Boolean(warningsConfirmed) };
+}
+
 export function parseValueJson(text) {
   if (typeof text !== "string") return null;
   try {
@@ -296,39 +311,55 @@ function mediaBindParams(args) {
   return { variant_id: args.variant_id, media_id: args.media_id, role: args.role };
 }
 
-//: 创建成功逐文件映射：按 file_ref 对齐（不按重复文件名）。accepted 映射到通过项；
-//: duplicates 映射重复项；rejected 映射拒绝项（问题码转中文）；warnings 是近似重复
-//: 提示，仅作用于已通过且 media_id 命中左右两侧的行（不伪造阻断判定）。
-export function mapCreateOutcomes(fileRefs, accepted, duplicates, rejected, warnings) {
-  const result = {};
-  for (const ref of fileRefs) result[ref] = { status: "pending", reason: "", media_id: null };
-  const apply = (list, status, mediaField, reasonArrKey) => {
+//: 把分组的逐文件结果按「提交顺序」投影为按序结果列表（不按文件名、不依赖客户端
+//: file_ref——D1 由服务端按请求顺序生成 file_ref，客户端不得决定内部 ref）。
+//: 若响应分组成 accepted/duplicates/rejected，按此固定顺序展开；S3-04E 组合阶段以
+//: 最终 D1 响应形状核对分组→顺序投影。每个结果条目可能携带 media_id / issues。
+export function outcomesBySubmissionOrder(accepted, duplicates, rejected) {
+  const out = [];
+  const push = (list, status, mediaField, issueArrKey) => {
     for (const item of list || []) {
-      if (!item || typeof item.file_ref !== "string") continue;
-      if (!Object.prototype.hasOwnProperty.call(result, item.file_ref)) continue;
-      result[item.file_ref] = {
+      if (!item || typeof item !== "object") continue;
+      out.push({
         status,
         media_id: mediaField && item[mediaField] != null ? item[mediaField] : null,
-        reason: reasonArrKey ? (item[reasonArrKey] || []).map(uploadIssueZh).filter(Boolean).join("；") : "",
-      };
+        reason: issueArrKey
+          ? (item[issueArrKey] || []).map(uploadIssueZh).filter(Boolean).join("；")
+          : "",
+      });
     }
   };
-  apply(accepted, "passed", "media_id", null);
-  apply(duplicates, "duplicate", "media_id", null);
-  apply(rejected, "rejected", null, "issues");
+  push(accepted, "passed", "media_id", null);
+  push(duplicates, "duplicate", "media_id", null);
+  push(rejected, "rejected", null, "issues");
+  return out;
+}
+
+//: 近似重复 warning（引用已通过媒体的左右侧）→ 命中行标为警告（不伪造阻断）。
+export function applyNearDuplicateWarnings(orderedResults, warnings) {
   const warned = new Set();
   for (const w of warnings || []) {
     if (!w) continue;
     if (typeof w.left_media_id === "string") warned.add(w.left_media_id);
     if (typeof w.right_media_id === "string") warned.add(w.right_media_id);
   }
-  for (const ref of Object.keys(result)) {
-    const entry = result[ref];
+  return orderedResults.map((entry) => {
     if (entry.status === "passed" && entry.media_id != null && warned.has(entry.media_id)) {
-      entry.status = "warning";
-      entry.reason = "与相似图片接近，请注意核对";
+      return { status: "warning", media_id: entry.media_id, reason: "与相似图片接近，请注意核对" };
     }
-  }
+    return entry;
+  });
+}
+
+//: 按提交顺序把逐文件结果映射回本地行（rowKeys 与提交顺序一一对应；重复文件名
+//: 不参与匹配）。条数不足时其余保持 pending，不臆断。
+export function mapFileResultsBySubmissionOrder(rowKeys, orderedResults) {
+  const result = {};
+  rowKeys.forEach((key, index) => {
+    result[key] = orderedResults && orderedResults[index]
+      ? orderedResults[index]
+      : { status: "pending", reason: "", media_id: null };
+  });
   return result;
 }
 
@@ -481,7 +512,7 @@ function initNewPage() {
   const submitBtn = document.getElementById("submit-intake");
   const resetBtn = document.getElementById("reset-intake");
   const description = document.getElementById("description");
-  const files = new Map(); // key -> {file, fileRef, row}
+  const files = new Map(); // key -> {file, row}；Map 插入序即提交顺序
 
   function hasText() {
     return description.value.trim().length > 0;
@@ -550,7 +581,7 @@ function initNewPage() {
         clearError(alert);
       });
       list.append(row);
-      files.set(key, { file, fileRef: key, row });
+      files.set(key, { file, row });
 
       if (!ALLOWED_TYPES.has(file.type)) {
         setState(row, "rejected", "仅支持 JPEG / PNG / WebP");
@@ -620,23 +651,27 @@ function initNewPage() {
     const idem = newOpaqueId();
     const fd = new FormData();
     fd.set("natural_language", text);
-    // 逐文件以不透明 file_ref 作为 multipart 部件名，供服务端按 file_ref 回传结果。
-    for (const rec of eligible) fd.append(rec.fileRef, rec.file, rec.file.name);
+    // 逐文件一律使用重复字段名 "files"（顺序即提交顺序；客户端不决定内部 file_ref，
+    // 也不按文件名匹配）。
+    for (const rec of eligible) fd.append("files", rec.file, rec.file.name);
     try {
       const data = await apiFetch(API.sessions, {
         method: "POST", body: fd, isForm: true, idempotency: idem,
       });
       const sessionId = pick(data, "session_id");
       const filesOut = pick(data, "files", {});
-      const outcomes = mapCreateOutcomes(
-        eligible.map((r) => r.fileRef),
+      // 服务端按请求顺序生成 file_ref：在无法冻结其格式前，按提交顺序关联返回的
+      // 全部逐文件结果（含重复文件名，不按文件名匹配）。
+      const ordered = outcomesBySubmissionOrder(
         filesOut.accepted,
         filesOut.duplicates,
         filesOut.rejected,
-        filesOut.warnings,
       );
+      const flagged = applyNearDuplicateWarnings(ordered, filesOut.warnings);
+      const rowKeys = eligible.map((r) => r.key);
+      const byRow = mapFileResultsBySubmissionOrder(rowKeys, flagged);
       for (const rec of eligible) {
-        const out = outcomes[rec.fileRef];
+        const out = byRow[rec.key];
         if (out) setState(rec.row, out.status, out.reason);
       }
       if (isOpaqueToken(sessionId)) {
@@ -671,6 +706,7 @@ function initSessionPage() {
   let pollTimer = null;
   let selectedVariantId = null; // 结构页目标 Variant：分配/取消/排序必须先选定
   let runEpoch = 0;
+  let aiWriteBusy = false; // 单飞门闩：AI start/cancel 一次点击只发一次请求
   let lastVersion = null;
   let applyIdem = null; // 绑定版本：同一生成版本内复用同一幂等键
 
@@ -1181,24 +1217,36 @@ function initSessionPage() {
     const ptype = document.getElementById("ai-product-type");
     const key = ptype ? ptype.value : "";
     if (!key) return;
+    if (aiWriteBusy) return; // 单飞：一次点击只发一次请求
+    aiWriteBusy = true;
+    const btn = document.getElementById("ai-start");
+    if (btn) btn.disabled = true;
     runEpoch += 1;
     clearTimeout(pollTimer);
     withRefresh(() =>
       apiFetch(API.aiRuns(sessionId), {
         method: "POST",
-        body: JSON.stringify({ version: version(), product_type_key: key }),
+        body: JSON.stringify(aiStartBody(version(), key)),
       }),
-    );
+    ).finally(() => {
+      aiWriteBusy = false;
+    });
   }
   function cancelGeneration() {
+    if (aiWriteBusy) return; // 单飞：一次点击只发一次取消请求
+    aiWriteBusy = true;
+    const btn = document.getElementById("ai-cancel");
+    if (btn) btn.disabled = true;
     runEpoch += 1;
     clearTimeout(pollTimer);
     withRefresh(() =>
       apiFetch(API.aiCancel(sessionId, runIdOf()), {
         method: "POST",
-        body: JSON.stringify({ version: version() }),
+        body: JSON.stringify(aiCancelBody(version())),
       }),
-    );
+    ).finally(() => {
+      aiWriteBusy = false;
+    });
   }
   function stClass(st) {
     return { idle: "st-idle", running: "st-running", success: "st-success", failed: "st-failed", cancelled: "st-cancelled" }[st] || "st-running";
@@ -1316,7 +1364,7 @@ function initSessionPage() {
     try {
       const data = await apiFetch(API.validate(sessionId), {
         method: "POST",
-        body: JSON.stringify({ version: version() }),
+        body: JSON.stringify(validateBody(version())),
       });
       session = Object.assign({}, session, { review: data });
       renderActive();
@@ -1388,10 +1436,9 @@ function initSessionPage() {
         const data = await apiFetch(API.apply(sessionId), {
           method: "POST",
           idempotency: applyIdem || newOpaqueId(),
-          body: JSON.stringify({
-            version: version(),
-            warnings_confirmed: warnings.length === 0 || warnInput.checked,
-          }),
+          body: JSON.stringify(
+            applyBody(version(), warnings.length === 0 || warnInput.checked),
+          ),
         });
         const target = pick(data, "location") || pick(data, "url") || pick(data, "product_url");
         if (target) {
@@ -1446,6 +1493,8 @@ function initSessionPage() {
   const startBtn = document.getElementById("ai-start");
   const cancelBtn = document.getElementById("ai-cancel");
   const ptype = document.getElementById("ai-product-type");
+  // AI 按钮只在此处绑定一次（不得在 render 路径重复 addEventListener），
+  // 配合 aiWriteBusy 单飞门闩与 in-flight 禁用：一次点击只发出一次请求。
   if (startBtn) startBtn.addEventListener("click", startGeneration);
   if (cancelBtn) cancelBtn.addEventListener("click", cancelGeneration);
   if (ptype) {

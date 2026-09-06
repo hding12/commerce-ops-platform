@@ -6,9 +6,10 @@
   API / Application Service / Repository**（它们由组合装配阶段注册与提供）。
 - 由于 ``app.py`` 不允许修改，本测试在 ``create_app`` 之后**自行挂载** intake router
   （等价于后续组合任务的注册），并复用正式安全中间件与中文模板。
-- 关键前端契约（session token / 最短边 OR 规则 / 审核请求体与 ReviewAction 参数映射 /
-  error.details.reason / 逐文件 file_ref 对齐）经 ``intake.js`` 导出的**纯函数**做确定性
-  测试：测试把该模块复制为临时 ``.mjs`` 并交给 Node 运行（本机有 Node；无 Node 时跳过）。
+- 关键前端契约（session token / 最短边 OR 规则 / 非 review 写请求 expected_version /
+  ReviewAction 参数映射 / error.details.reason / 逐文件结果按提交顺序关联）经
+  ``intake.js`` 导出的**纯函数**做确定性测试：测试把该模块复制为临时 ``.mjs`` 并交给
+  Node 运行（本机有 Node；无 Node 时跳过）。
 - 测试在 TestClient（ASGI 进程内）+ Node 子进程上运行，不访问网络、不读取/写入正式运行态。
 - 真实浏览器端交互验收留给 S3-04E；此处不做 DOM 行为测试。
 """
@@ -261,6 +262,19 @@ def test_intake_js_review_actions_only_whitelist() -> None:
         assert removed not in js, f"不应存在已删除动作：{removed}"
     # 状态版本读 data.version（不读 expected_version）
     assert 'pick(session, "version"' in js
+    # 非 review 写请求（AI start/cancel、validate、apply）用导出纯函数构造，杜绝用
+    # version 键直接拼装 body（D1 strict schema 会以 422 拒绝）
+    for builder in (
+        "aiStartBody",
+        "aiCancelBody",
+        "validateBody",
+        "applyBody",
+    ):
+        assert f"export function {builder}" in js
+    assert "JSON.stringify({ version: version()" not in js
+    # 创建 multipart：文件一律用重复字段名 "files"，客户端不把自己的 ref 当字段名
+    assert 'fd.append("files"' in js
+    assert "rec.fileRef" not in js
 
 
 def test_intake_pages_render_under_security_gate_and_404_unknown_route() -> None:
@@ -312,6 +326,14 @@ const out = {
   editFieldProduct: R("edit_field", {
     field_key: "k", original_value_json: JSON.stringify({ es: "Ropa" }), value: "Camisa", scope: "product" }),
   body: m.reviewRequestBody(7, "delete_variant", { variant_id: "v1" }),
+  aiStart: m.aiStartBody(3, "apparel"),
+  aiStartHasExpected: has(m.aiStartBody(3, "apparel"), "expected_version"),
+  aiStartNoVersionKey: !has(m.aiStartBody(3, "apparel"), "version"),
+  aiCancel: m.aiCancelBody(9),
+  aiCancelNoVersionKey: !has(m.aiCancelBody(9), "version"),
+  validateReq: m.validateBody(4),
+  applyReq: m.applyBody(5, true),
+  applyReqKeys: (() => { const b = m.applyBody(5, false); return has(b, "expected_version") && b.warnings_confirmed === false && !has(b, "version"); })(),
   safeTextCode: m.safeErrorText({ error: { code: "forbidden", message: "SECRET body /etc/passwd" } }),
   safeTextUnknown: m.safeErrorText({ error: { code: "weird", message: "leak-text" } }),
   reasonCsrf: m.reasonFromError({ error: { details: { reason: "csrf_missing" } } }),
@@ -319,12 +341,23 @@ const out = {
   issueZh: m.uploadIssueZh("dimensions_too_small"),
   issueZhUnknown: m.uploadIssueZh("zzz"),
   aiZh: m.aiStatusZh("running"),
-  mapOutcomes: m.mapCreateOutcomes(
-    ["r1", "r2", "r3"],
-    [{ file_ref: "r1", media_id: "m1" }],
-    [{ file_ref: "r3", media_id: "m1" }],
-    [{ file_ref: "r2", issues: ["format_unsupported"] }],
-    [{ left_media_id: "m1", right_media_id: "m9", distance: 1 }]),
+  // 提交顺序关联：三个本地行（a→通过、b→重复、c→拒绝）与返回全部结果一一对应
+  outcomes: m.mapFileResultsBySubmissionOrder(
+    ["a", "b", "c"],
+    m.applyNearDuplicateWarnings(
+      m.outcomesBySubmissionOrder(
+        [{ media_id: "m1" }],
+        [{ media_id: "m1" }],
+        [{ issues: ["format_unsupported"] }],
+      ),
+      [{ left_media_id: "m1", right_media_id: "m9", distance: 1 }],
+    ),
+  ),
+  // 重复文件名用例：两个本地行同名（rowA.jpg/rowB.jpg），仍按顺序映射不按文件名
+  dupNames: m.mapFileResultsBySubmissionOrder(
+    ["k0", "k1"],
+    m.outcomesBySubmissionOrder([{ media_id: "m1" }, { media_id: "m2" }], [], []),
+  ),
   displayEs: m.fieldDisplayText({ value_json: JSON.stringify({ es: "Ropa", en: "Clothes" }) }),
   editedJson: m.editFieldValueJson(JSON.stringify({ es: "Ropa" }), "Camisa"),
   badActionThrows: throws(() => R("new_style", {})),
@@ -375,12 +408,25 @@ def test_intake_js_submit_enable_rule(tmp_path: Path) -> None:
 
 def test_intake_js_review_request_bodies(tmp_path: Path) -> None:
     facts = _run_intake_js_facts(tmp_path)
-    # 请求体统一 {expected_version, action, params}
+    # 审核请求体统一 {expected_version, action, params}
     assert facts["body"] == {
         "expected_version": 7,
         "action": "delete_variant",
         "params": {"variant_id": "v1"},
     }
+
+
+def test_intake_js_non_review_writes_use_expected_version(tmp_path: Path) -> None:
+    """AI start/cancel、validate、apply 一律用 expected_version（D1 strict schema）。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["aiStart"] == {"expected_version": 3, "product_type_key": "apparel"}
+    assert facts["aiStartHasExpected"] is True
+    assert facts["aiStartNoVersionKey"] is True
+    assert facts["aiCancel"] == {"expected_version": 9}
+    assert facts["aiCancelNoVersionKey"] is True
+    assert facts["validateReq"] == {"expected_version": 4}
+    assert facts["applyReq"] == {"expected_version": 5, "warnings_confirmed": True}
+    assert facts["applyReqKeys"] is True
 
 
 def test_intake_js_review_params_no_invented_ids(tmp_path: Path) -> None:
@@ -441,15 +487,24 @@ def test_intake_js_upload_issue_and_ai_zh_maps(tmp_path: Path) -> None:
     assert facts["aiZh"] == "分析中"
 
 
-def test_intake_js_create_outcomes_aligned_by_file_ref(tmp_path: Path) -> None:
+def test_intake_js_create_outcomes_by_submission_order(tmp_path: Path) -> None:
+    """创建成功：按提交顺序关联返回的全部逐文件结果（不按文件名、不按客户端 ref）。"""
     facts = _run_intake_js_facts(tmp_path)
-    outcome = facts["mapOutcomes"]
-    # warnings 是近似重复提示：命中已通过媒体的行标为警告（不伪造阻断判定）
-    assert outcome["r1"] == {"status": "warning", "media_id": "m1", "reason": "与相似图片接近，请注意核对"}
-    # 重复与拒绝按 file_ref 精确对齐（不按重复文件名）
-    assert outcome["r3"] == {"status": "duplicate", "media_id": "m1", "reason": ""}
-    assert outcome["r2"]["status"] == "rejected"
-    assert "格式不受支持" in outcome["r2"]["reason"]
+    outcome = facts["outcomes"]
+    # 通过项命中近似重复 warning → 标警告（不伪造阻断判定）
+    assert outcome["a"] == {"status": "warning", "media_id": "m1", "reason": "与相似图片接近，请注意核对"}
+    assert outcome["b"] == {"status": "duplicate", "media_id": "m1", "reason": ""}
+    assert outcome["c"]["status"] == "rejected"
+    assert "格式不受支持" in outcome["c"]["reason"]
+
+
+def test_intake_js_create_outcomes_duplicate_filenames_by_order(tmp_path: Path) -> None:
+    """重复文件名用例：同名文件也按提交顺序映射，绝不按文件名匹配。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["dupNames"] == {
+        "k0": {"status": "passed", "media_id": "m1", "reason": ""},
+        "k1": {"status": "passed", "media_id": "m2", "reason": ""},
+    }
 
 
 def test_intake_js_field_value_editing_and_action_gate(tmp_path: Path) -> None:

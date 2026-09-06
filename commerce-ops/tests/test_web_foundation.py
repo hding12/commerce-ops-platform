@@ -408,7 +408,13 @@ def test_malformed_csrf_token_rejected() -> None:
 def test_tampered_csrf_token_rejected() -> None:
     app = build_app()
     token = issue_token(app, "bob")
-    flipped = token[:-1] + ("A" if token[-1] != "A" else "B")
+    # 篡改签名**中段**的一个确定字符：Base64 末尾字符可能只落在无关高位/填充位而
+    # 解码出等价字节（偶发不触发 csrf_invalid）；改中段字符保证 token 字节实际改变。
+    mid = len(token) // 2
+    orig = token[mid]
+    flipped_char = "A" if orig != "A" else "B"
+    flipped = token[:mid] + flipped_char + token[mid + 1 :]
+    assert flipped != token
     with client_for(app, "bob") as client:
         err = _error(
             client, "post", "/probe/write", headers=write_headers(app, "bob", token=flipped)
