@@ -667,3 +667,36 @@ def test_css_has_keyboard_focus_and_non_color_status() -> None:
         assert ":focus-visible" in css
         for cls in ("status-success", "status-warning", "status-error"):
             assert cls in css
+
+
+# ---------------------------------------------------------------------------
+# S3-04D：pages.py 无语义迁移为 pages 包（app.py 导入兼容）
+# ---------------------------------------------------------------------------
+
+
+def test_pages_refactored_to_package_preserves_public_surface() -> None:
+    """原 pages.py 被整理为 pages/__init__.py：包级导出与路径保持不变。"""
+    import commerce_ops.web.pages as pages
+    from commerce_ops.web.pages import intake as intake_pages
+
+    # 现在是包而不是单文件模块
+    assert hasattr(pages, "__path__")
+    # 旧 pages.py 的公共面全部保留
+    for name in ("router", "home", "healthz", "templates", "page_context"):
+        assert hasattr(pages, name)
+    assert pages.STATIC_DIR.name == "static"
+    assert pages.TEMPLATES_DIR.name == "templates"
+    # 新 intake 子模块自带独立 router，不改变 base router
+    assert hasattr(intake_pages, "router")
+    assert intake_pages.router is not pages.router
+
+
+def test_create_app_keeps_healthz_and_home_without_intake_route() -> None:
+    """app.py 未修改：create_app 只注册 base router；/intake 由后续组合任务注册。"""
+    app = build_app()
+    with client_for(app, "alice") as client:
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/").status_code == 200
+        # 尚未注册 intake 页面路由 -> 稳定 not_found，而非误入其它处理
+        err = _error(client, "get", "/intake")
+        assert err["code"] == "not_found"

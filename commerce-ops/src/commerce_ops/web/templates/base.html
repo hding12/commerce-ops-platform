@@ -6,7 +6,13 @@
     <title>{% block title %}运营工作台{% endblock %} · 商品运营平台</title>
     {# S3-04A：CSRF 由服务端按 actor+host 短期签名；前端经隐藏表单字段/请求头回传。 #}
     <meta name="csrf-token" content="{{ csrf_token }}" />
+    {# S3-04D：向前端暴露稳定机器值（角色/写可用性）。Viewer 在前端与服务端双重
+       只读；隐藏按钮不代表授权，后端 Capability 才是权威边界。 #}
+    <meta name="app-actor" content="{{ actor }}" />
+    <meta name="app-role" content="{{ role_value|default('') }}" />
+    <meta name="app-can-write" content="{{ '1' if can_write|default('') else '' }}" />
     <link rel="stylesheet" href="/static/css/app.css" />
+    {% block styles %}{% endblock %}
   </head>
   <body>
     <a class="skip-link" href="#main">跳到主内容</a>
@@ -14,10 +20,10 @@
       <div class="shell">
         <a class="brand" href="/">商品运营平台</a>
         <nav class="main-nav" aria-label="主导航">
-          {# S3-04A 基础布局：五项入口先以占位锚点呈现，路由在后续阶段开放。 #}
+          {# S3-04A 基础布局：除商品入库外均为占位锚点，路由在后续阶段开放。 #}
           <a class="nav-link" href="#" title="待处理事项将在后续阶段开放">待处理</a>
           <a class="nav-link" href="#" title="商品浏览将在后续阶段开放">商品</a>
-          <a class="nav-link" href="#" title="商品入库将在后续阶段开放">商品入库</a>
+          <a class="nav-link" href="/intake">商品入库</a>
           <a class="nav-link" href="#" title="渠道运营将在后续阶段开放">渠道</a>
           <a class="nav-link" href="#" title="操作记录将在后续阶段开放">操作记录</a>
         </nav>
@@ -36,5 +42,6 @@
         <span class="muted">Web 基础 · 服务运行于可信内网回环</span>
       </div>
     </footer>
+    {% block scripts %}{% endblock %}
   </body>
 </html>

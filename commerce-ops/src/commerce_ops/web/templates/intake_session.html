@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% block title %}商品入库工作台{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/intake.css" />{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <a href="/intake">商品入库</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">审核工作台</span>
+  </nav>
+
+  <header class="ws-head">
+    <div>
+      <h1>商品入库工作台</h1>
+      {# Session 摘要：由 JS 从 GET API 获取并恢复；不把 DOM 当作权威状态。 #}
+      <p class="muted" id="session-summary" aria-live="polite">正在载入会话资料…</p>
+    </div>
+    <span class="badge badge-neutral mono" id="session-id-label" data-session-id="{{ session_id }}"
+          role="text">会话：{{ session_id }}</span>
+  </header>
+
+  <div id="session-alert" class="alert alert-error" role="alert" hidden></div>
+
+  {% if not can_write %}
+  <div class="notice notice-readonly" role="note">
+    <p><strong>只读查看</strong>：当前为「{{ role_label }}」角色，仅可查看资料、结构与审核状态；
+      无法上传、运行 AI、编辑或入库。隐藏按钮不代表授权。</p>
+  </div>
+  {% endif %}
+
+  <div class="ws-grid">
+    {# ---- 左侧：步骤导航 + 内容 ---- #}
+    <div class="ws-main">
+      <ol class="steps" id="intake-steps" aria-label="入库四步">
+        <li class="step" data-step="1">
+          <button class="step-btn" type="button" data-goto="1">
+            <span class="step-num">1</span><span class="step-name">输入资料</span>
+          </button>
+        </li>
+        <li class="step" data-step="2">
+          <button class="step-btn" type="button" data-goto="2" disabled>
+            <span class="step-num">2</span><span class="step-name">商品结构</span>
+          </button>
+        </li>
+        <li class="step" data-step="3">
+          <button class="step-btn" type="button" data-goto="3" disabled>
+            <span class="step-num">3</span><span class="step-name">商品内容</span>
+          </button>
+        </li>
+        <li class="step" data-step="4">
+          <button class="step-btn" type="button" data-goto="4" disabled>
+            <span class="step-num">4</span><span class="step-name">检查并入库</span>
+          </button>
+        </li>
+      </ol>
+
+      <section id="step-panels" class="step-panels">
+        {# 每步内容由 JS 依据 GET API 的会话状态渲染；服务端只提供骨架与中文标题，
+           不承载业务状态机，也不模拟成功。 #}
+        <div class="panel" data-panel="1" aria-labelledby="p1-title">
+          <h2 id="p1-title" class="h-card">输入资料</h2>
+          <div class="panel-body" data-panel-body="1"><p class="muted">正在载入…</p></div>
+        </div>
+        <div class="panel" data-panel="2" aria-labelledby="p2-title" hidden>
+          <h2 id="p2-title" class="h-card">商品结构</h2>
+          <div class="panel-body" data-panel-body="2"><p class="muted">正在载入…</p></div>
+        </div>
+        <div class="panel" data-panel="3" aria-labelledby="p3-title" hidden>
+          <h2 id="p3-title" class="h-card">商品内容</h2>
+          <div class="panel-body" data-panel-body="3"><p class="muted">正在载入…</p></div>
+        </div>
+        <div class="panel" data-panel="4" aria-labelledby="p4-title" hidden>
+          <h2 id="p4-title" class="h-card">检查并入库</h2>
+          <div class="panel-body" data-panel-body="4"><p class="muted">正在载入…</p></div>
+        </div>
+      </section>
+    </div>
+
+    {# ---- 右侧：AI 辅助生成（常驻固定主体区域） ---- #}
+    <aside class="ai-region" id="ai-region" aria-label="AI 辅助生成">
+      <div class="ai-head">
+        <h2 id="ai-title" class="h-card">AI 辅助生成</h2>
+        <span id="ai-role-badge" class="badge badge-neutral">待生成</span>
+      </div>
+
+      <p class="muted">生成商品结构草案与内容草稿，供你逐项审核后入库。本区不显示虚假
+        进度百分比，也不会自动重试或更换模型。</p>
+
+      <div id="ai-actions" class="ai-actions" {% if not can_write %}hidden{% endif %}>
+        <button id="ai-start" class="button button-primary" type="button">生成审核稿</button>
+        <button id="ai-cancel" class="button button-ghost" type="button" hidden>取消生成</button>
+      </div>
+
+      <div id="ai-state" class="ai-state" aria-live="assertive">
+        <dl class="ai-facts">
+          <div><dt>状态</dt><dd id="ai-status" class="ai-status">未开始</dd></div>
+          <div><dt>模型</dt><dd id="ai-model" class="mono muted">—</dd></div>
+          <div><dt>开始时间</dt><dd id="ai-started" class="mono muted">—</dd></div>
+          <div><dt>累计用时</dt><dd id="ai-elapsed" class="mono muted">—</dd></div>
+        </dl>
+        <div id="ai-message" class="ai-message"></div>
+        <div id="ai-output" class="ai-output" hidden></div>
+      </div>
+
+      {% if not can_write %}
+      <p class="hint muted">当前为只读角色：不能启动或取消 AI 生成，可查看既有运行状态。</p>
+      {% endif %}
+    </aside>
+  </div>
+{% endblock %}
+{% block scripts %}
+  <script type="module" src="/static/js/intake.js"></script>
+{% endblock %}

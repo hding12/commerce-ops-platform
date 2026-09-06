@@ -168,6 +168,55 @@ a { color: var(--primary); }
 .button-ghost { background: var(--surface); color: var(--ink); }
 .button-ghost:hover { background: var(--primary-soft); }
 
+/* 共享表单控件与可复用基元（S3-04D；intake 专属排版见 intake.css） */
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+
+input[type="text"],
+input[type="search"],
+input[type="number"],
+textarea,
+select {
+  font: inherit;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  width: 100%;
+}
+textarea { resize: vertical; }
+input:disabled, textarea:disabled, select:disabled { opacity: 0.6; cursor: not-allowed; }
+
+/* 按钮禁用态：不只靠颜色，同时置灰文字并禁止指针 */
+.button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  box-shadow: none;
+  filter: grayscale(0.4);
+}
+
+/* 说明块（含图标字形），颜色非唯一信号 */
+.alert {
+  display: flex;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius);
+  border: 1px solid transparent;
+  margin-bottom: var(--space-2);
+}
+.alert::before { font-weight: 800; }
+.alert-error { background: var(--err-bg); color: var(--err); border-color: var(--err); }
+.alert-error::before { content: "✕"; }
+
+.notice {
+  padding: var(--space-2);
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.notice-readonly { border-left: 4px solid var(--warn); }
+.notice p { margin: 0; }
+
 /* 页脚 */
 .site-footer {
   border-top: 1px solid var(--border);

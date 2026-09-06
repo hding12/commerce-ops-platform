@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}商品入库 · 新建{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/intake.css" />{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <a href="/intake">商品入库</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">新建入库</span>
+  </nav>
+
+  <section class="page-head">
+    <h1>新建商品入库</h1>
+    <p class="muted">输入中文/西语自然语言并选择随机图片（至少满足其一即可开始），随后进入
+      四步审核工作台生成可审核的商品审核稿。</p>
+  </section>
+
+  <div id="intake-alert" class="alert alert-error" role="alert" hidden></div>
+
+  <form id="intake-new-form" class="card intake-card" novalidate>
+    {# 自然语言输入 #}
+    <fieldset class="fieldset">
+      <legend class="legend"><span class="step-index">1</span>描述商品（可选）</legend>
+      <label class="field-label" for="description">自然语言描述</label>
+      <textarea id="description" name="description" rows="6"
+        placeholder="可用中文或西班牙语描述商品：品类、版型、风格、材质、用途、目标人群等。例如：女士亚麻衬衫，V 领，宽松版型……"
+        maxlength="4000"></textarea>
+      <p class="hint muted">中文字段说明；正式商品值将保持西班牙语（es-CL）。</p>
+    </fieldset>
+
+    {# 图片选择/拖入 #}
+    <fieldset class="fieldset">
+      <legend class="legend"><span class="step-index">2</span>选择商品图片（可选）</legend>
+      {% if can_write %}
+      <div id="dropzone" class="dropzone" tabindex="0" role="button"
+           aria-label="点击或拖拽图片到此处以选择商品图片">
+        <input id="file-input" name="files" type="file" multiple hidden
+               accept="image/jpeg,image/png,image/webp" />
+        <p class="dropzone-title">点击选择，或将图片拖入此区域</p>
+        <p class="hint muted">格式：JPEG / PNG / WebP。建议最长边不小于 800px，
+          以方图或竖图（商品主视觉）为佳。</p>
+      </div>
+
+      <div class="file-list" aria-label="已选图片与逐文件状态">
+        <ul id="file-status-list" class="file-status-list" aria-live="polite">
+          <li class="file-item file-empty muted">尚未选择图片</li>
+        </ul>
+      </div>
+
+      <div class="button-row">
+        <button id="submit-intake" class="button button-primary" type="submit">提交入库</button>
+        <button id="reset-intake" class="button button-ghost" type="button">清空选择</button>
+      </div>
+      {% else %}
+      <div class="notice notice-readonly" role="note">
+        <p><strong>只读查看</strong>：当前为「{{ role_label }}」角色，无上传/编辑权限，
+          仅可浏览本页，不会提交任何写操作。</p>
+      </div>
+      {% endif %}
+    </fieldset>
+
+    <p class="hint muted">说明：图片门禁为确定性规则。仅格式 / 尺寸等可本机预检的明显
+      问题会在此即时提示；最终的逐文件通过与入库判定以上传响应为准，成功后将跳转至
+      对应会话工作台。</p>
+  </form>
+
+  {% if can_write %}
+  <noscript>
+    <div class="alert alert-error" role="alert">此页面需要启用 JavaScript 以选择与提交图片；
+      请改用支持脚本的浏览器。</div>
+  </noscript>
+  {% endif %}
+{% endblock %}
+{% block scripts %}
+  <script type="module" src="/static/js/intake.js"></script>
+{% endblock %}
