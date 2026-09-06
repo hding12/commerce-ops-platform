@@ -1,0 +1,19 @@
+{
+  "task_id": "2026-09-06-v2-s3-04c2-intake-upload-adapter",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04c2-intake-upload-adapter",
+  "objective": "实现 product-ingest 到 Commerce Ops 的临时上传适配器：满足 IntakeUploadPort 与 IntakeTemporaryStorage，安全暂存、结果映射、媒体读取及成功后幂等清理；不实现 Web、SQLite 组合根或 AI。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/infrastructure/intake/__init__.py", "commerce-ops/src/commerce_ops/infrastructure/intake/upload.py", "commerce-ops/tests/test_intake_upload_adapter.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/paths.py", "commerce-ops/src/commerce_ops/infrastructure/sqlite/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304c2-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304c2-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_upload_adapter.py commerce-ops/tests/test_intake_workflow_upload.py commerce-ops/tests/test_infrastructure_paths.py product-ingest/tests/test_v2_intake_media.py product-ingest/tests/test_v2_intake_manifest.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops/product-ingest AGENTS、S3-04 合同及最终 workflow_upload/paths/apply Port；直接实现，不扩写方案。",
+    "适配器显式注入 DataPaths 与 product_ingest.IntakeService；upload 先 require_ready(staging/intake)，以 O_EXCL 语义创建 0700 的 session 目录，已存在/符号链接/竞态 fail-closed，绝不覆盖或复用旧目录。",
+    "把每个 UploadFileInput 映射为唯一且保留 client_filename 的安全相对名（固定短序号前缀，声明 MIME 与 bytes 原样传入），IntakeService.process 恰调用一次；任何异常清理本次新建目录且返回稳定脱敏错误。",
+    "完整映射 BatchResult：正常 accepted 生成 MediaFact，sha256 必须使用暂存归一化 bytes 的 normalized_sha256；duplicate_of 生成 DuplicateUpload；拒绝码、近似重复整数距离和 manifest 原样进入 PreparedUpload，映射按输入 index/file_ref 而非信任路径文本。",
+    "实现 read_media(session_id, media_id)：只从受管 Session 的 manifest/已知 media 文件读取普通非符号链接文件，校验路径边界与 SHA-256，不存在返回 None，损坏/多匹配/越界稳定拒绝；不遍历其它 Session。",
+    "实现 cleanup_session 幂等清理整个 Session：先完整验证只含 canonical.manifest.json、media/ 和已知普通媒体文件，无符号链接/未知条目后再删除；验证失败不得部分清理。无受控媒体的纯文本/全拒绝上传不保留空临时目录。",
+    "定向测试使用 tmp_path 与合成 JPEG/PNG/WebP，覆盖正常、精确/近似重复、格式/MIME/方向/800px/批次限制、异常回滚、目录冲突、符号链接、损坏 manifest、哈希漂移、跨 Session 读取、清理幂等和未知条目零删除。只生成一个 allowlist 提交。"
+  ]
+}
