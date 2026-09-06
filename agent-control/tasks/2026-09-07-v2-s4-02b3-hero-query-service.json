@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-07-v2-s4-02b3-hero-query-service",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02b3-hero-query-service",
+  "objective": "实现渠道无关的 Hero Version 只读 Application 查询服务，为后续 API/UI 提供按 Product 列表与指定版本详情的安全稳定投影，不暴露 Repository、路径或媒体字节。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/media/hero_query_service.py",
+    "commerce-ops/tests/test_media_hero_query_service.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/media/__init__.py",
+    "commerce-ops/src/commerce_ops/application/media/hero_service.py",
+    "commerce-ops/src/commerce_ops/application/media/hero.py",
+    "commerce-ops/src/commerce_ops/application/media/repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402b3-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402b3-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_hero_query_service.py commerce-ops/tests/test_media_hero_domain.py commerce-ops/tests/test_sqlite_hero_repository.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 10.3/10.4、HeroVersion/HeroVersionBinding/Repository 与 GalleryQueryService 的只读安全模式；只实现纯 Application 查询合同，不导入 Infrastructure/Web/路径/环境变量。",
+    "定义 runtime_checkable 的最小 Product 存在性查询 Port，并注入既有 HeroVersionRepository；构造期校验依赖。list(product_key, context) 与 get(product_key, hero_version_id, context) 都必须在 Repository 读取前要求 Capability.READ 并确认 Product 存在。",
+    "定义不可变 HeroVersionView/HeroBindingView（或等价命名）与 to_public；公开字段只含版本 identity/name/status、创建/更新时间、创建者和按稳定顺序排列的 variant_id+sha256 绑定，不含媒体 bytes、路径、Repository、来源 mutation、异常、platform/current/default 语义。",
+    "list 保持 Repository 的稳定顺序并逐项核验类型与 product_key；任一元素漂移或坏返回类型 fail-closed。get 只读取调用方指定版本，缺失或属于其它 Product 均返回稳定 not_found，不能泄露其它 Product 是否拥有该版本。",
+    "不提供写方法、不读取 latest Product Revision、不判断哪个版本是当前版本、不生成 ID 或时间；公开错误不回显非法 product/version 值，DTO repr 脱敏。",
+    "测试使用内存 fake，覆盖空列表、多版本/绑定投影、指定版本、Viewer 可读、无 READ 拒绝且零 Repository 调用、Product 缺失、Repository 类型/身份漂移、跨 Product get 不泄露、排序透传与错误脱敏；不读正式数据。",
+    "只生成一个 allowlist 提交并报告测试/越界/敏感路径声明。"
+  ]
+}
