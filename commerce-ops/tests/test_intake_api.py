@@ -815,9 +815,10 @@ def test_viewer_get_draft_session_projection_without_leaks() -> None:
         assert data["proposal"] is None
         assert data["diagnostics"] == {"errors": [], "warnings": []}
         assert data["product_types"] == [
-            {"product_type_key": PT_KEY, "label_es": "Calzas deportivas", "adapter_version": ADAPTER},
-            {"product_type_key": PT_KEY_2, "label_es": "Lámina decorativa", "adapter_version": ADAPTER_2},
+            {"product_type_key": PT_KEY, "label_es": "Calzas deportivas"},
+            {"product_type_key": PT_KEY_2, "label_es": "Lámina decorativa"},
         ]
+        assert "adapter_version" not in str(data["product_types"])
         assert data["capabilities"] == ["channel.sync", "read"]
         asset = data["media"]["assets"][0]
         assert asset["media_id"] == "m-0001"
@@ -1533,6 +1534,58 @@ def test_review_switch_rejects_browser_adapter_version_and_unknown_type() -> Non
         assert err2["code"] == "invalid_argument"
         assert err2["details"]["reason"] == "unknown_product_type"
     assert services.review.calls == []
+
+
+def test_review_special_actions_reject_missing_required_params() -> None:
+    """四类特殊动作缺必填键 → 稳定 400 missing_param（绝不 500 / KeyError）。"""
+    cases: list[tuple[str, dict[str, Any]]] = [
+        ("switch_product_type", {}),
+        ("create_style", {}),
+        ("create_variant", {}),
+        ("create_variant", {"style_id": "st-1"}),
+        ("create_variant", {"review_name": "M"}),
+        ("split_variant", {}),
+        ("split_variant", {"variant_id": "va-1"}),
+        ("split_variant", {"new_review_name": "M"}),
+    ]
+    for action, params in cases:
+        services = Services()
+        services.repo.create(_review_session())
+        app = _build(services)
+        with _client(app, "bob", raise_server_exceptions=False) as client:
+            resp = _post_json(
+                client,
+                f"/api/v1/intake/sessions/{SID}/review/actions",
+                {"expected_version": 2, "action": action, "params": params},
+                _write_headers(app, "bob", idem="rev-missing-" + action.replace("_", "-")),
+            )
+        assert resp.status_code == 400, (action, params, resp.text)
+        err = resp.json()["error"]
+        assert err["code"] == "invalid_argument"
+        assert err["details"]["reason"] == "missing_param", (action, params, err)
+        assert services.review.calls == []
+        assert "KeyError" not in resp.text and "missing_param" in resp.text
+
+
+def test_review_viewer_switch_is_rejected_before_any_query_or_io() -> None:
+    """Viewer switch：纯能力预检先于 Product Type query / ID 派生 / repo IO。"""
+    services = Services()
+    services.repo.create(_review_session())
+    app = _build(services)
+    gets_before = services.repo.gets
+    with _client(app, "alice") as client:
+        err = _error(
+            client,
+            "post",
+            f"/api/v1/intake/sessions/{SID}/review/actions",
+            json={"expected_version": 2, "action": "switch_product_type", "params": {"product_type_key": PT_KEY_2}},
+            headers=_write_headers(app, "alice", idem="rev-switch-viewer"),
+        )
+        assert err["code"] == "forbidden"
+        assert err["details"]["reason"] == "product_write_required"
+    assert services.product_types.calls == 0  # 未查询 Product Type 选项
+    assert services.review.calls == []
+    assert services.repo.gets == gets_before  # 零 repository IO
 
 
 def test_review_rejects_unknown_action_before_service() -> None:

@@ -54,6 +54,10 @@ GET 媒体端点（全部位于 ``/api/v1/intake`` 前缀下）：
   ``CompleteGenerationService``（B4）的真实服务类可由组合根注入；本模块以等名
   Protocol 声明其**最小消费面**（与真实签名一致），不在本模块复制 Application
   逻辑。
+
+- **Product Type 选项公开面**：``ProductTypeOption.adapter_version`` 是**内部**
+  受控值，只用于 ``switch_product_type`` 在服务端补齐参数；公开 ``product_types``
+  每项只含 ``product_type_key`` / ``label_es``（浏览器只读显示，不可提交内部值）。
 """
 
 from __future__ import annotations
@@ -73,9 +77,11 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from commerce_ops.application.contracts import (
+    Capability,
     ExecutionContext,
     InvalidArgumentError,
     NotFoundError,
+    PermissionDeniedError,
     to_iso8601,
 )
 from commerce_ops.application.intake.contracts import (
@@ -151,6 +157,7 @@ _REASON_INVALID_TYPE = "invalid_type"
 _REASON_MEDIA_NOT_FOUND = "media_not_found"
 _REASON_UNKNOWN_ACTION = "unknown_action"
 _REASON_UNKNOWN_PARAM = "unknown_param"
+_REASON_MISSING_PARAM = "missing_param"
 _REASON_UNKNOWN_PRODUCT_TYPE = "unknown_product_type"
 
 
@@ -302,6 +309,14 @@ _REVIEW_SPECIAL_ACTIONS: dict[ReviewAction, frozenset[str]] = {
     ),
 }
 
+#: 上述特殊动作的**必填**浏览器键（缺失 → 稳定 missing_param，不做 raw[key]）。
+_REVIEW_SPECIAL_REQUIRED_PARAMS: dict[ReviewAction, frozenset[str]] = {
+    ReviewAction.SWITCH_PRODUCT_TYPE: frozenset({"product_type_key"}),
+    ReviewAction.CREATE_STYLE: frozenset({"name_es"}),
+    ReviewAction.CREATE_VARIANT: frozenset({"style_id", "review_name"}),
+    ReviewAction.SPLIT_VARIANT: frozenset({"variant_id", "new_review_name"}),
+}
+
 #: 内部 ID 派生域（与 actor + Idempotency-Key 组成单向输入；域隔离防碰撞）。
 _DERIVE_STYLE = "style"
 _DERIVE_VARIANT = "variant"
@@ -330,10 +345,12 @@ def _build_review_params(
 ) -> dict[str, Any]:
     """构造传给 ``ReviewCommand`` 的最终 params。
 
-    对含内部派生字段的四类动作：校验浏览器参数 ⊆ 白名单（拒绝内部字段，例如
+    对含内部派生字段的四类动作：先校验浏览器参数 ⊆ 白名单（拒绝内部字段，例如
     ``adapter_version``、新建对象 ``style_id``/``variant_id``/``new_variant_id``），
-    然后补齐确定性派生的内部字段 / 由注入 Product Type 选项解析 adapter_version。
-    其余动作把浏览器 params 原样透传（Application 白名单二次把关）。
+    再**显式**检查必填键（缺失 → 稳定 ``missing_param``，绝不 raw[key] 泄漏
+    KeyError），随后补齐确定性派生的内部字段 / 由注入 Product Type 选项解析
+    adapter_version。其余动作把浏览器 params 原样透传（Application 白名单二次
+    把关）。
 
     任何失败抛稳定 ``InvalidArgumentError``（不回显业务值）。
     """
@@ -344,6 +361,9 @@ def _build_review_params(
     for key in raw:
         if key not in allowed:
             raise _invalid(key, _REASON_UNKNOWN_PARAM, "this field is not accepted from the browser for this action")
+    for key in _REVIEW_SPECIAL_REQUIRED_PARAMS[action]:
+        if key not in raw:
+            raise _invalid(key, _REASON_MISSING_PARAM, "this field is required for the action")
 
     if action is ReviewAction.SWITCH_PRODUCT_TYPE:
         product_type_key = _require_string(raw["product_type_key"], "product_type_key")
@@ -912,10 +932,11 @@ def _media_asset_to_public(asset: MediaAsset, session_id: str) -> dict[str, Any]
 
 
 def _option_to_public(option: ProductTypeOption) -> dict[str, Any]:
+    # 公开 product_types 每项只含 product_type_key / label_es；adapter_version 是
+    # 内部受控值，仅供 switch_product_type 内部解析，不进公开响应。
     return {
         "product_type_key": option.product_type_key,
         "label_es": option.label_es,
-        "adapter_version": option.adapter_version,
     }
 
 
@@ -1182,6 +1203,14 @@ def create_intake_router(
     ) -> Response:
         session_id = _require_session_token(session_id, field="session_id")
         action = _coerce_review_action(body.action)
+        # 纯能力预检（与 Application 同一 reason）：在任何 Product Type 查询 /
+        # ID 派生 / Service 调用之前拒绝 Viewer；Application ReviewService 仍是
+        # 最终权威门禁。
+        if not ctx.has_capability(Capability.PRODUCT_WRITE):
+            raise PermissionDeniedError(
+                "actor lacks the product.write capability",
+                details={"reason": "product_write_required"},
+            )
         # 只在对 switch_product_type 需要内部 adapter_version 时才查询 Product Type 选项。
         options = (
             services.product_types.list_product_types()
