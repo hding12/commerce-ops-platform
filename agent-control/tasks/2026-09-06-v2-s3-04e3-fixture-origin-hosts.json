@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-06-v2-s3-04e3-fixture-origin-hosts",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04e3-fixture-origin-hosts",
+  "objective": "修复 S3-04 合成浏览器 fixture 在带端口 localhost URL 下把合法同源写请求误判为 origin_mismatch 的配置问题，不修改生产安全门禁。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/support/intake_browser_fixture.py",
+    "commerce-ops/tests/test_intake_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/**",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304e3-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304e3-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_web_foundation.py commerce-ops/tests/test_intake_web_composition.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取真实浏览器失败事实：Host 127.0.0.1:8877、Origin http://127.0.0.1:8877 被 fixture 配置导致 origin_mismatch；不得修改 web/security/gate.py 或放宽生产门禁。",
+    "fixture 的 allowed_hosts 同时提供浏览器 Host 精确项与 Origin hostname 校验所需裸回环项；仍只允许回环监听，不能加入 0.0.0.0、外部域名或通配符。",
+    "新增集成测试使用带端口 Host、同源 Origin、按同一 Host 签发的 CSRF 和合成身份发起真实写请求并成功；端口不匹配或跨域仍拒绝。",
+    "保持全内存、fake AI、零正式数据/凭证/网络模型访问；只生成一个 allowlist 提交并报告验证证据。"
+  ]
+}
