@@ -49,6 +49,7 @@ from commerce_ops.application.media.assets import (
     GALLERY_ENTRY_MIN_SIDE,
     ProductGalleryAsset,
     ProductGalleryRepository,
+    gallery_dimensions_issue,
     gallery_entry_issue,
 )
 from commerce_ops.application.media.assets import (
@@ -365,6 +366,89 @@ def test_entry_gate_deterministic_issue_order() -> None:
     item = asset(width=700, height=900)
     assert gallery_entry_issue(item) == GALLERY_ENTRY_ISSUE_MIN_SIDE
     assert item.width == 700 and item.height == 900
+
+
+# ================================================================ 尺寸纯派生
+
+
+def test_dimensions_gate_accepts_square_and_portrait() -> None:
+    # 与素材级门槛一致：方图/竖图且最小边 >= 800 通过（纯 int 宽高直接判定）。
+    assert gallery_dimensions_issue(800, 800) is None
+    assert gallery_dimensions_issue(800, 1600) is None
+    assert gallery_dimensions_issue(801, 1200) is None
+    assert gallery_dimensions_issue(3000, 4000) is None
+    assert gallery_dimensions_issue(2**31, 2**31) is None
+
+
+def test_dimensions_gate_rejects_landscape() -> None:
+    # 横图（width > height）拒绝；即使最小边 >= 800 也不放行。
+    assert gallery_dimensions_issue(1200, 800) \
+        == GALLERY_ENTRY_ISSUE_ORIENTATION
+    assert gallery_dimensions_issue(800, 799) \
+        == GALLERY_ENTRY_ISSUE_ORIENTATION
+    assert gallery_dimensions_issue(4000, 3000) \
+        == GALLERY_ENTRY_ISSUE_ORIENTATION
+    assert gallery_dimensions_issue(801, 800) \
+        == GALLERY_ENTRY_ISSUE_ORIENTATION
+
+
+def test_dimensions_gate_799_boundary_rejected_and_800_accepted() -> None:
+    # 799 最小边拒绝（方图/竖图形态）：799x800 与 799x799 都 < 800。
+    assert gallery_dimensions_issue(799, 800) \
+        == GALLERY_ENTRY_ISSUE_MIN_SIDE
+    assert gallery_dimensions_issue(799, 799) \
+        == GALLERY_ENTRY_ISSUE_MIN_SIDE
+    # 800 边界通过。
+    assert gallery_dimensions_issue(800, 800) is None
+    assert gallery_dimensions_issue(800, 1200) is None
+
+
+def test_dimensions_gate_deterministic_issue_order() -> None:
+    # 同时违反方向与最小边时固定报告方向 issue（判定确定、无歧义）。
+    assert gallery_dimensions_issue(1200, 700) \
+        == GALLERY_ENTRY_ISSUE_ORIENTATION
+    assert gallery_dimensions_issue(900, 700) \
+        == GALLERY_ENTRY_ISSUE_ORIENTATION
+
+
+def test_dimensions_gate_rejects_invalid_dimension_inputs() -> None:
+    # 非正整数/类型错：稳定 InvalidArgumentError（details 只含 field/reason）。
+    cases = [
+        ("width", 0, _REASON_NOT_POSITIVE),
+        ("width", -1, _REASON_NOT_POSITIVE),
+        ("width", True, _REASON_INVALID_TYPE),
+        ("width", 1.5, _REASON_INVALID_TYPE),
+        ("width", "800", _REASON_INVALID_TYPE),
+        ("width", None, _REASON_INVALID_TYPE),
+        ("height", 0, _REASON_NOT_POSITIVE),
+        ("height", -7, _REASON_NOT_POSITIVE),
+        ("height", True, _REASON_INVALID_TYPE),
+        ("height", 1.5, _REASON_INVALID_TYPE),
+        ("height", "1200", _REASON_INVALID_TYPE),
+        ("height", None, _REASON_INVALID_TYPE),
+    ]
+    for field, bad, reason in cases:
+        with pytest.raises(InvalidArgumentError) as exc:
+            if field == "width":
+                gallery_dimensions_issue(bad, 800)  # type: ignore[arg-type]
+            else:
+                gallery_dimensions_issue(800, bad)  # type: ignore[arg-type]
+        assert _invalid_field(exc.value) == (field, reason)
+        assert _not_echoed(str(bad), exc.value)
+
+
+def test_entry_gate_delegates_to_dimensions_function() -> None:
+    """既有 gallery_entry_issue(asset) 委托纯尺寸函数（同一权威判定）。"""
+    cases = [
+        (800, 800), (800, 1600), (3000, 4000),   # 通过
+        (1200, 800), (800, 799), (801, 800),     # 方向
+        (799, 800), (799, 799),                  # 最小边
+        (1200, 700), (900, 700),                 # 方向优先
+    ]
+    for width, height in cases:
+        expected = gallery_dimensions_issue(width, height)
+        assert gallery_entry_issue(asset(width=width, height=height)) \
+            == expected
 
 
 # ================================================================ Repository Port

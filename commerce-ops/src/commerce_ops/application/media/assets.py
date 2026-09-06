@@ -228,24 +228,46 @@ class ProductGalleryAsset:
 # ---------------------------------------------------------------------------
 
 
-def gallery_entry_issue(asset: ProductGalleryAsset) -> str | None:
-    """基础录入门槛的**纯派生**校验：素材能否作为正式 Gallery 素材登记。
+def gallery_dimensions_issue(width: int, height: int) -> str | None:
+    """基础录入门槛的**纯尺寸派生**：给定像素宽高返回稳定 issue 或 None。
 
     只允许**方图或竖图**（``width <= height``）且**最小边 >= 800**
     （``GALLERY_ENTRY_MIN_SIDE``）。不满足时返回一个稳定 issue 代码（优先报告
     方向违规，其次报告最小边不足；两个都成立时只返回方向 issue，判定确定无歧义），
-    全部满足返回 None。只读派生：不修改、不构造新对象、不抛异常。
+    全部满足返回 None。本函数是**纯内存派生**：不修改对象、不构造新对象、不读写
+    IO/时钟/环境；调用方必须传入正整数（拒绝 bool/非 int/``<= 0``，稳定
+    ``InvalidArgumentError``，不回显输入值）。
+
+    本门槛是上层确定性门禁：Gallery 上传/登记服务在把素材写入 Blob / ``register``
+    **之前**调用并拒绝不合规素材（也可用于界面显示稳定 issue）；它**不混入
+    ``MediaBlobRepository``**（Blob 存储按内容寻址，不做格式/尺寸/方向判定），也
+    不属于本模块的存储实现。基础版本不限制为某个平台、不引入 Channel 概念；具体
+    平台门槛如有追加，属上层派生层。素材级入口 ``gallery_entry_issue`` 委托本函数。
+    """
+    clean_width = _require_positive_int(width, field="width")
+    clean_height = _require_positive_int(height, field="height")
+    if clean_width > clean_height:
+        return GALLERY_ENTRY_ISSUE_ORIENTATION
+    if min(clean_width, clean_height) < GALLERY_ENTRY_MIN_SIDE:
+        return GALLERY_ENTRY_ISSUE_MIN_SIDE
+    return None
+
+
+def gallery_entry_issue(asset: ProductGalleryAsset) -> str | None:
+    """基础录入门槛的**纯派生**校验：素材能否作为正式 Gallery 素材登记。
+
+    委托 ``gallery_dimensions_issue(asset.width, asset.height)``（尺寸/方向判定
+    的唯一权威实现；``ProductGalleryAsset`` 构造已保证两个尺寸为正整数，故本函数
+    对任何合法素材**只读派生、不抛异常**）。不满足时返回一个稳定 issue 代码（优先
+    报告方向违规，其次报告最小边不足；两个都成立时只返回方向 issue，判定确定无歧
+    义），全部满足返回 None。
 
     本门槛是上层确定性门禁：上传/登记服务在 ``register`` **之前**调用并拒绝不合规
     素材（也可用于界面显示稳定 issue）；它**不混入 ``MediaBlobRepository``**（Blob
     存储按内容寻址，不做格式/尺寸/方向判定），也不属于本模块的存储实现。基础版本
     不限制为某个平台、不引入 Channel 概念；具体平台门槛如有追加，属上层派生层。
     """
-    if asset.width > asset.height:
-        return GALLERY_ENTRY_ISSUE_ORIENTATION
-    if min(asset.width, asset.height) < GALLERY_ENTRY_MIN_SIDE:
-        return GALLERY_ENTRY_ISSUE_MIN_SIDE
-    return None
+    return gallery_dimensions_issue(asset.width, asset.height)
 
 
 # ---------------------------------------------------------------------------
@@ -324,5 +346,6 @@ __all__ = [
     "GALLERY_ENTRY_MIN_SIDE",
     "ProductGalleryAsset",
     "ProductGalleryRepository",
+    "gallery_dimensions_issue",
     "gallery_entry_issue",
 ]
