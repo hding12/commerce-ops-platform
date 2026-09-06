@@ -1,0 +1,25 @@
+{
+  "task_id": "2026-09-06-v2-s3-04a-web-foundation",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04a-web-foundation",
+  "objective": "实现 S3-04 Web 基础：FastAPI/Jinja 依赖、应用工厂、可信回环代理身份、角色解析 Port、ExecutionContext、短期 HMAC CSRF 与 Origin/Host 门禁、稳定错误响应、中文基础布局和定向测试；不实现 Intake 业务路由。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/pyproject.toml", "commerce-ops/uv.lock",
+    "commerce-ops/src/commerce_ops/web/**", "commerce-ops/tests/test_web_foundation.py"
+  ],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/application/intake/**", "commerce-ops/src/commerce_ops/infrastructure/**", "product-core/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": [
+    "env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304a-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304a-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_web_foundation.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读根/commerce-ops AGENTS 和 S3-04 合同。新增 FastAPI、Jinja2、uvicorn、httpx 测试依赖及 product-ingest 本地路径依赖；只做必要锁文件变化，不升级无关包。",
+    "create_app 接受显式依赖/配置，导入和构造不读取生产数据、不写目录、不启动网络；提供 GET /healthz 和中文基础页面壳。",
+    "身份只接受配置的可信回环代理来源及 X-Authenticated-User；注入 UserAccessResolver 返回有效 Role，缺失/禁用/未知用户 fail-closed。测试可显式信任 TestClient 地址，生产默认只含回环。",
+    "写请求校验 Host、Origin、短期 HMAC CSRF token 与 Idempotency-Key；token 绑定 actor/host/期限，使用常量时间比较。安全 secret 只注入，不进入响应/repr。",
+    "构造 web ExecutionContext，capabilities 来自角色映射；稳定错误 JSON 不泄漏异常 repr、路径或动态敏感值。Viewer 测试路由证明读可用、写被拒。",
+    "基础模板与 CSS 为中文工具型浅色工作台，导航含待处理/商品/商品入库/渠道/操作记录；键盘焦点、错误/警告/成功状态不只靠颜色。不得引入外部 CDN、Node 或 SPA。",
+    "测试先失败后实现，覆盖伪造 Header、非可信来源、未知用户、Viewer、CSRF 缺失/过期/篡改、Origin/Host、幂等键、错误脱敏；不访问网络或正式运行态。只生成一个 allowlist 提交。"
+  ]
+}

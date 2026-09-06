@@ -1,0 +1,27 @@
+{
+  "task_id": "2026-09-06-v2-s3-04b-intake-workflow",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04b-intake-workflow",
+  "objective": "实现纯 Application 的 IntakeWorkflowService：创建 Session、持久 AI Run 生命周期、严格 AI Proposal 映射、审核动作 CAS、重新校验和 Apply 委托，为 S3-04 API 提供单一用例入口；不实现 Web、文件存储或后台线程。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/intake/workflow.py",
+    "commerce-ops/src/commerce_ops/application/intake/__init__.py",
+    "commerce-ops/tests/test_intake_workflow.py"
+  ],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/application/ai/**", "commerce-ops/src/commerce_ops/application/intake/apply.py", "commerce-ops/src/commerce_ops/application/intake/contracts.py", "commerce-ops/src/commerce_ops/application/intake/review.py", "product-core/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": [
+    "env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304b-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_workflow.py commerce-ops/tests/test_intake_review.py commerce-ops/tests/test_intake_apply_service.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读根/commerce-ops AGENTS、S3-04 合同及既有 intake/AI 公共面。只组合公开 Port/纯函数，不导入 FastAPI、SQLite、Files、product-ingest 或环境变量。",
+    "公开严格不可变命令/结果和 IntakeWorkflowService；所有变更先检查 capability，再 load、纯 transition、单次 repository CAS。API 未来不得直接调用 Repository。",
+    "创建 DRAFT 接受 session_id、actor、canonical manifest 与可选自然语言；自然语言或媒体至少一个存在由命令事实明确表达。重复 session_id 不覆盖。",
+    "AI start 先持久化 AI_RUNNING；complete 接受 AiRunResult，经严格 mapper 转 ProposalDraft 后调用 finish_ai_run_success，失败调用 finish_ai_run_failed；run_id/version 不匹配拒绝迟到结果。禁止决策字段沿用 AiService 已过滤事实，不在本服务猜测价格/库存。",
+    "冻结单一 Proposal JSON schema 与 mapper，字段以 es-CL 主值、中文解释/依据/高中低置信度映射到既有 DTO；未知字段、缺字段、重复 Style/Variant/media、非法 enum/value_json 全部 fail-closed，raw text 不入公开结果。",
+    "审核动作采用显式枚举/DTO 白名单映射到既有 review 函数，至少覆盖字段编辑、style/variant 创建重命名删除移动合并拆分、媒体分配取消排序、Product Type 切换、取消 AI 与刷新验证；不通过反射/任意函数名执行。",
+    "Apply 只委托现有 IntakeApplyService，身份计划/媒体事实由调用方显式传入；Viewer 不可写，Editor 可运行 AI/审核/Apply。",
+    "定向测试覆盖成功路径、CAS 冲突、取消/迟到 AI、失败保留旧审核稿、非法 Proposal、人工编辑保留 AI 原建议、动作白名单、Viewer 与 Apply 委托；不访问网络或正式运行态。只生成一个 allowlist 提交。"
+  ]
+}
