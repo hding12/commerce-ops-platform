@@ -1,0 +1,44 @@
+{
+  "task_id": "2026-09-06-v2-s4-02b2-hero-mutation-contracts",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s4-02b2-hero-mutation-contracts",
+  "objective": "实现 S4 主图版本独立 Application Mutation 合同与编排服务，不生成 Product Revision；冻结创建空 DRAFT、克隆、改名、绑定、解绑、READY、ARCHIVE、删除 DRAFT 的命令、结果与原子提交 Port。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/media/hero_service.py",
+    "commerce-ops/tests/test_media_hero_service.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/media/__init__.py",
+    "commerce-ops/src/commerce_ops/application/media/detail_service.py",
+    "commerce-ops/src/commerce_ops/application/media/hero.py",
+    "commerce-ops/src/commerce_ops/application/media/repository.py",
+    "commerce-ops/src/commerce_ops/application/mutation/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402b2-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402b2-secrets commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_hero_service.py commerce-ops/tests/test_media_hero_domain.py commerce-ops/tests/test_sqlite_hero_repository.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 6.2/6.3/10.3/10.4、application.media.hero/repository、ExecutionContext/Capability/维护门禁、MutationExecutor；明确 Hero Version 独立于 Product Revision，禁止创建无内容 Product Revision、伪造 mutation_intents 或直接调用 Repository 写方法。",
+    "冻结 HeroMutationAction：CREATE_DRAFT、CLONE_DRAFT、RENAME_DRAFT、SET_BINDING、REMOVE_BINDING、PROMOTE、ARCHIVE、DELETE_DRAFT；命令不可变且按动作严格互斥，显式包含 ExecutionContext、mutation_id、product_key、目标/来源 version identity 及动作载荷；要求非空 Idempotency-Key。",
+    "CREATE_DRAFT 生成调用方已给定 ID/名称的空 DRAFT；CLONE_DRAFT 只克隆 READY/ARCHIVED；其余动作读取指定目标完整快照并调用既有 HeroVersion 纯领域方法，绝不复制状态机规则。服务使用注入 clock 提供 created_at/updated_at，不接受浏览器时间。",
+    "SET_BINDING 使用已校验 HeroVersionBinding，并经注入 Product context query 确认 product 存在、version 属于该 product、variant 当前有效活动；同时确认 SHA 对应 MediaBlob 存在。PROMOTE 从当前 Product context 读取完整活动 variant_id 集合并调用 HeroVersion.promote；ARCHIVE/DELETE 不隐式下架渠道或删除 Blob。",
+    "服务在任何读取前检查 Capability.PRODUCT_WRITE 与维护写门禁；内容 no-op（同名改名、同 SHA 绑定、移除不存在绑定）仍过门禁，但返回 NO_CHANGE 且不调用原子提交 Port。",
+    "定义不可变 HeroMutationRequest 与 runtime_checkable HeroMutationSubmitter Port；请求携带 mutation_id、operation/action、context、previous（可空）、current（可空）和 source_version_id（仅 clone），精确表达 create/save/delete 三种原子写入，不含 Product Revision、路径、bytes、Repository 或异常对象。实际写入只恰调用一次 submitter，后续基础设施负责 SQLite 事务、幂等、CAS 和审计。",
+    "真实幂等重放必须仍重建同一 HeroMutationRequest 并交给 submitter，不读取所谓 current/default version；服务只读取命令指定版本和当前 Product 活动上下文。提交结果投影只含安全身份、动作、状态、replayed，不含 SHA/文件名/绑定正文。",
+    "错误使用既有 CommerceOpsError 稳定码；版本缺失/错 product、inactive/unknown variant、Blob 缺失、依赖返回类型或身份违约均 fail-closed 且不回显动态值。不得捕获并泄漏异常 repr。",
+    "只依赖标准库、application.contracts、application.media.hero/repository 与 application.product 可公开读取合同；不得导入 adapters/infrastructure/web/SQLite/路径/环境变量，也不得扩展 application.media.__all__ 冻结面。",
+    "测试使用内存 fake/合成对象，覆盖八动作、状态机拒绝、活动 Variant/Blob 校验、Viewer/维护门禁、三类 no-op 零提交、重复请求透传、依赖违约、结果/错误脱敏和导入纯度；不得读取正式数据或媒体。",
+    "只生成一个 allowlist 提交；报告测试命令与退出码、越界检查、已知风险和未访问敏感/生产路径声明。"
+  ]
+}

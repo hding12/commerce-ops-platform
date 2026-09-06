@@ -1,0 +1,41 @@
+{
+  "task_id": "2026-09-06-v2-s4-02b1-gallery-asset-contracts",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s4-02b1-gallery-asset-contracts",
+  "objective": "补齐 S4 的产品 Gallery 正式素材合同：定义可枚举、内容寻址且与 Product 显式关联的不可变素材元数据与最小 Repository Port，为后续上传、Gallery 查询、详情图和主图复用提供单一正式边界。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/media/assets.py",
+    "commerce-ops/tests/test_media_asset_contracts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/media/__init__.py",
+    "commerce-ops/src/commerce_ops/application/media/detail_service.py",
+    "commerce-ops/src/commerce_ops/application/media/hero.py",
+    "commerce-ops/src/commerce_ops/application/media/repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402b1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402b1-secrets commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_asset_contracts.py commerce-ops/tests/test_media_blob_repository.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 10.1-10.4、MediaBlobRepository、core.v2 MediaRef、Intake MediaFact 与旧 media_assets 迁移输入；明确新合同是正式 V2 Product Gallery，不复用 Intake 临时 media_id，也不恢复旧 asset_key/目录路径语义。",
+    "定义不可变 ProductGalleryAsset：product_key + 小写 sha256 作为产品内稳定身份，包含脱敏 basename、稳定小写 image_format、width、height、byte_size、created_by、timezone-aware created_at；不含 bytes、Path、客户端路径、临时 ID、角色或顺序。",
+    "正式 Gallery 只接受可解码图片的完整事实；width/height/byte_size 必须为正整数，sha256 严格 64 位小写 hex，basename 禁止路径分隔符/控制字符并限制长度；时间规范化 UTC；repr 与错误不得回显动态值。",
+    "冻结基础录入门槛的纯派生校验：只允许方图或竖图（width <= height）且最小边 >= 800；返回稳定 issue/错误 reason，不把该门槛混入 MediaBlobRepository。不得擅自限制为某个平台或引入 Channel 概念。",
+    "定义 runtime_checkable 最小 ProductGalleryRepository Port：get(product_key, sha256)、list(product_key) 与 register(asset)。list 返回不可变序列并固定按 created_at、sha256 升序；同 Product+sha 重放同事实幂等返回既有值，事实冲突 fail-closed；跨 Product 可复用同一 sha，不复制 Blob。此任务不实现 SQLite、审计或上传服务。",
+    "合同必须允许同一素材后续同时绑定主图和详情图；Gallery 自身不表达当前、默认、角色、排序或发布资格，也不删除物理 Blob。",
+    "只依赖标准库与 application.contracts；不导入 infrastructure/web/intake 私有实现/product-core runtime，不读取路径、环境变量、媒体 bytes 或真实数据。实现保持简洁并复用既有 token/time/error 规则，避免复制大段通用校验。",
+    "测试覆盖合法方图/竖图、横图拒绝、799 边界拒绝、800 边界通过、坏 SHA/文件名/格式/尺寸/时间、UTC 规范化、repr/error 脱敏、Protocol 签名与导入纯度；全部使用合成元数据。",
+    "只生成一个 allowlist 提交；报告测试命令与退出码、越界检查、已知风险和未访问敏感/生产路径声明。"
+  ]
+}
