@@ -1206,7 +1206,8 @@ CREATE TABLE media_mutations (
     -- 64 位小写十六进制：请求规范指纹（重放判定依据）。
     request_fingerprint TEXT NOT NULL
                         CHECK (length(request_fingerprint) = 64
-                               AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),    actor               TEXT NOT NULL
+                               AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    actor               TEXT NOT NULL
                         CHECK (actor <> ''
                                AND actor NOT GLOB
                                    '*[' || char(1) || '-' || char(32)
