@@ -1548,8 +1548,10 @@ function initSessionPage() {
   //: 颜色 / 尺码 审核卡：对所有角色渲染当前西语值、AI 原建议 / 依据 / 置信度 / 警告 /
   //: 已人工修改来源；仅 Editor 渲染人工修正控件，Viewer 只读永远无编辑控件。
   function dimensionRow(v, kind, labelZh) {
-    // 整维可能是 D1 合法 null（color:null / size:null）：先归一化，绝不对 null 取属性。
-    const dim = asDimension(v && v[kind]);
+    // 整维可能是 D1 合法 null（color:null / size:null）：显式要求 v[kind] 非 null、类型
+    // 为 object 且非数组，否则用空对象——绝不对 null 取属性抛 TypeError。
+    const rawDim = v && v[kind];
+    const dim = rawDim !== null && typeof rawDim === "object" && !Array.isArray(rawDim) ? rawDim : {};
     const action = "edit_variant_" + kind;
     const box = el("div", { class: "dim-row" });
     box.append(

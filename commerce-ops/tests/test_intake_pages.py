@@ -439,6 +439,26 @@ const out = {
   edNull: m.dimensionEditorDefaults(null),
   edCurrentNull: m.dimensionEditorDefaults({ current: null }),
   edValue: m.dimensionEditorDefaults({ current: { code: "azul", label_es: "Azul" } }),
+  // 显式完整变体：color:null 与 size:null（整维 null）只读展示 + Editor 初值
+  wholeNullVariant: (() => {
+    const v = { variant_id: "va-1", review_name: "R", color: null, size: null };
+    const cText = m.dimensionCurrentText(m.asDimension(v.color));
+    const sText = m.dimensionCurrentText(m.asDimension(v.size));
+    const cEd = m.dimensionEditorDefaults(m.asDimension(v.color));
+    const sEd = m.dimensionEditorDefaults(m.asDimension(v.size));
+    return { cText, sText, cEd, sEd };
+  })(),
+  // 对象存在但 current:null：展示仍为不适用，且保留 AI 原建议来源（审计保留）
+  currentNullObject: (() => {
+    const v = {
+      variant_id: "va-1", review_name: "R",
+      color: { current: null, original_ai_value: { code: "black", label_es: "Negro" } },
+    };
+    const text = m.dimensionCurrentText(v.color);
+    const ed = m.dimensionEditorDefaults(v.color);
+    const audit = m.dimensionAuditText(v.color);
+    return { text, ed, audit };
+  })(),
 };
 console.log(JSON.stringify(out));
 '''
@@ -776,8 +796,30 @@ def test_intake_js_dimension_null_dim_guard_source() -> None:
     # dimensionRow 在任何 .current 读取前先归一化整维（避免 color:null/size:null 抛 TypeError）
     row_start = js.index("function dimensionRow(")
     row_seg = js[row_start: js.index("function variantContentBlock", row_start)]
-    assert "const dim = asDimension(v && v[kind]);" in row_seg
+    # 显式要求 v[kind] 非 null、类型为 object 且非数组，否则用空对象
+    assert 'rawDim !== null && typeof rawDim === "object" && !Array.isArray(rawDim)' in row_seg
+    assert "const dim = " in row_seg
     assert "const cur = dim.current" not in row_seg
     # 只读展示用 dimensionCurrentText；Editor 初值用 dimensionEditorDefaults
     assert "dimensionCurrentText(dim)" in row_seg
     assert "const draft = dimensionEditorDefaults(dim);" in row_seg
+
+
+def test_intake_js_dimension_whole_null_variant_not_applicable(tmp_path: Path) -> None:
+    """完整变体 color:null / size:null（整维 null）：只读展示不适用、Editor 可构造。"""
+    facts = _run_intake_js_facts(tmp_path)
+    w = facts["wholeNullVariant"]
+    assert w["cText"] == "不适用"
+    assert w["sText"] == "不适用"
+    assert w["cEd"] == {"code": "", "labelEs": "", "notApplicable": True}
+    assert w["sEd"] == {"code": "", "labelEs": "", "notApplicable": True}
+
+
+def test_intake_js_dimension_object_current_null_preserved(tmp_path: Path) -> None:
+    """对象存在但 current:null：展示不适用，且保留 AI 原建议来源（与整维 null 有区别）。"""
+    facts = _run_intake_js_facts(tmp_path)
+    c = facts["currentNullObject"]
+    assert c["text"] == "不适用"
+    assert c["ed"] == {"code": "", "labelEs": "", "notApplicable": True}
+    # 审计来源仍保留 AI 原建议（对象存在语义未被清空逻辑吞掉）
+    assert "AI 原建议：Negro (black)" in c["audit"]
