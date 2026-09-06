@@ -279,7 +279,9 @@ def _decode_strict_object(text: str) -> dict[str, object]:
             parse_constant=_reject_constant_literal,
             parse_float=_reject_binary_float,
         )
-    except (_StrictManifestError, json.JSONDecodeError, RecursionError):
+    except (_StrictManifestError, ValueError, RecursionError):
+        # ValueError 覆盖 JSONDecodeError（其子类）与 Python 超长整数字面量等
+        # json.loads 可能抛出的内建 ValueError；统一映射，不让内建异常外逸。
         raise _corrupt_manifest() from None
     if not isinstance(parsed, dict):
         raise _corrupt_manifest()
@@ -339,10 +341,14 @@ def _extract_controlled_media(document: dict[str, object]) -> tuple[tuple[str, s
             if not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
                 raise _corrupt_manifest()
         rel = entry["staging_relative_path"]
-        # staging_relative_path 必须恰为 ``media/<单段文件名>``（无多余分隔符/点段逃逸）。
+        # staging_relative_path 必须为非空 str 且恰为 ``media/<单段文件名>``
+        # （POSIX 相对路径：无多余分隔符、点段或反斜杠逃逸）。
+        if not isinstance(rel, str) or not rel:
+            raise _corrupt_manifest()
         parts = rel.split("/")
         basename = parts[1] if len(parts) == 2 else ""
-        if parts[0] != _MEDIA_DIR or not basename or basename in (".", ".."):
+        if parts[0] != _MEDIA_DIR or not basename or basename in (".", "..") \
+                or "\\" in basename:
             raise _corrupt_manifest()
         entries.append((media_id, rel, entry["normalized_sha256"]))
     return tuple(entries)

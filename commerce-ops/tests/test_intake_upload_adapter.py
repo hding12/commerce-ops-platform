@@ -593,6 +593,10 @@ def test_manifest_unknown_or_missing_top_key_rejected(tmp_path) -> None:
     lambda e: e.__setitem__("media_id", "m_/../../etc/passwd"),  # 非不透明 token
     lambda e: e.__setitem__("staging_relative_path", "media/../x.png"),  # 越出 media/ 单段
     lambda e: e.__setitem__("staging_relative_path", "outside/x.png"),
+    lambda e: e.__setitem__("staging_relative_path", 7),            # 非 str
+    lambda e: e.__setitem__("staging_relative_path", None),         # null
+    lambda e: e.__setitem__("staging_relative_path", ""),          # 空串
+    lambda e: e.__setitem__("staging_relative_path", "media/evil\\path.png"),  # 反斜杠
     lambda e: e.__setitem__("width", -1),                      # 非负 int 违约
     lambda e: e.__setitem__("normalized_sha256", "ABC"),       # 非法 hash（非 64 小写 hex）
     lambda e: e.__setitem__("normalized_sha256", "a" * 63),    # 长度不足
@@ -630,3 +634,28 @@ def test_problem_code_mapping_to_issue_codes() -> None:
     assert _upload_module._issue_code(ProblemCode.PATH_DUPLICATE) \
         == UploadIssueCode.PROCESSING_FAILED
     assert _upload_module._issue_code(None) == UploadIssueCode.PROCESSING_FAILED
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # schema_version 使用超过解释器整数字面量上限的超长整数
+        lambda: ('{"schema_version": ' + "9" * 5000
+                 + ', "manifest_kind": "x", "media": [], "exact_duplicates": [], "near_duplicates": []}').encode("utf-8"),
+        # media entry 的整数字段（width）使用超长整数
+        lambda: ('{"schema_version": 1, "manifest_kind": "x", '
+                 + '"media": [{"index": 0, "media_id": "m_' + "a" * 64 + '", '
+                 + '"original_path": "x.png", "staging_relative_path": "media/x.png", '
+                 + '"detected_mime": "image/png", "width": ' + "9" * 5000 + ', '
+                 + '"height": 100, "raw_sha256": "' + "a" * 64 + '", '
+                 + '"normalized_sha256": "' + "b" * 64 + '"}], '
+                 + '"exact_duplicates": [], "near_duplicates": []}').encode("utf-8"),
+    ],
+)
+def test_manifest_oversized_integer_literal_rejected(tmp_path, raw) -> None:
+    # json.loads 对超过 sys.get_int_max_str_digits 的整数字面量抛 ValueError；
+    # 必须统一映射 intake_manifest_corrupt，不让内建异常外逸。
+    adapter, paths = _adapter(tmp_path)
+    media_id = _upload_single(adapter, paths)
+    _write_manifest(paths, "isn-0001", raw())
+    _read_expect_corrupt(adapter, paths, "isn-0001", media_id)
