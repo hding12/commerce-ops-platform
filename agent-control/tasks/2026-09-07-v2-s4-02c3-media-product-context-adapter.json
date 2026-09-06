@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-07-v2-s4-02c3-media-product-context-adapter",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02c3-media-product-context-adapter",
+  "objective": "实现媒体服务使用的 product-core 只读上下文适配器：基于最新 Revision 元数据和严格 Product Revision 解码，统一回答 Product 存在性以及 Hero 所需的全部/活动 Variant 身份集合。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/product_core/media_context_adapter.py",
+    "commerce-ops/tests/test_media_product_context_adapter.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/adapters/product_core/__init__.py",
+    "commerce-ops/src/commerce_ops/adapters/product_core/revision_adapter.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402c3-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402c3-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_product_context_adapter.py commerce-ops/tests/test_media_gallery_service.py commerce-ops/tests/test_media_hero_service.py commerce-ops/tests/test_product_core_revision_adapter.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 媒体合同、RevisionMetadataRepository、ProductCoreRevisionAdapter、Gallery ProductExistenceQuery、HeroProductContextQuery 和 product-core V2 Product/Style/Variant 状态模型；只新增无自有 IO 的 adapter 和合成 fake 测试。",
+    "定义单一适配器，构造注入 RevisionMetadataRepository 与最小 Product Revision reader；依赖必须按 runtime_checkable Protocol 在构造期验证，不导入具体 SQLite/Files 实现。",
+    "exists(product_key) 与 get_context(product_key) 每次只读取该 Product 的 latest RevisionMetadata；latest 缺失分别返回 False/None。latest 存在时必须核验 metadata.product_key 与请求一致，并用 metadata.revision_id 严格读取 Product；Product 缺失、坏类型或 product_key 身份漂移均 fail-closed，不得伪装成 Product 不存在。",
+    "get_context 返回 HeroProductContext：variant_ids 包含 Product 所有 Style 下全部已知 Variant（含 inactive/archived），active_variant_ids 只包含 Style 与 Variant 均为 ItemStatus.ACTIVE 的 Variant；重复 variant_id、坏状态或上下文构造失败必须 fail-closed，不静默去重或修复。",
+    "exists 也必须完成严格 Product 解码与身份核验后才返回 True，不能仅凭数据库存在 RevisionMetadata 判定存在；不读取 current/default Hero、平台、路径、媒体字节，不执行任何写入。",
+    "错误模型使用现有稳定 CommerceOpsError；公开 details/repr 不回显非法 product_key、revision_id、variant_id 或底层异常文本。",
+    "测试覆盖 latest 缺失、有效空 Product、活动/归档 Style 与 Variant 组合、latest 身份漂移、Product 缺失/坏类型/身份漂移、重复 Variant ID、依赖类型拒绝和底层异常 fail-closed；断言调用次数与参数，不读正式数据。",
+    "只生成一个 allowlist 提交，并报告定向测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}
