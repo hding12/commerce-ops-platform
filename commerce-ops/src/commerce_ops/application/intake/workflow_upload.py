@@ -28,9 +28,9 @@ SQLite / 渠道实现，不读取或写入数据根、环境变量或路径，�
   ``media_id``（不凭空丢失 ``file_ref``）；拒绝项携带有序 ``UploadIssueCode``。
 - ``UploadWarning``：近似重复 warning（``left_media_id`` / ``right_media_id`` /
   ``distance``，媒体 ID 必须来自 accepted、左右不同、distance 非负）。
-- ``PreparedUpload``：上传成功值 —— canonical JSON object ``manifest_json``
+- ``PreparedUpload``：上传成功值 —— strict JSON object ``manifest_json``
   + 逐文件 ``accepted`` / ``duplicates`` / ``rejected`` + ``warnings``。构造即
-  校验 manifest 为 canonical object、媒体 ID 唯一、逐文件结果自洽、warnings/
+  校验 manifest 为 strict object、媒体 ID 唯一、逐文件结果自洽、warnings/
   duplicates 引用的媒体 ID 来自 accepted（Port 无法伪造非法值）。
 - ``IntakeUploadPort``：上传/门禁 Port（仅 Protocol，S3-04C 实现）。
 - ``CreateIntakeCommand``：创建命令（``session_id`` / 可选 ``natural_language`` /
@@ -62,10 +62,12 @@ SQLite / 渠道实现，不读取或写入数据根、环境变量或路径，�
 6. 返回 ``CreateIntakeResult``（携带逐文件结果与 warnings，供逐项展示 —— 含
    完整重复的被去重输入，不凭空丢失 ``file_ref``）。
 
-manifest 语义：``PreparedUpload.manifest_json`` 是 **canonical JSON object**
-文本（UTF-8、顶层 object、键按码点排序、无重复键、数字只允许整数、拒绝
-NaN/Infinity/溢出）。服务将其**原样**存入 Session ``input_manifest_json``（对
-本层保持不透明；后续 AI/审核阶段由 product-ingest / S3-04C 解码）。合格媒体
+manifest 语义：``PreparedUpload.manifest_json`` 是 **strict JSON object** bytes
+（UTF-8、顶层 object、无重复键、数字只允许整数、拒绝 binary float / NaN /
+Infinity / 溢出；**不**再强制另一套通用排序/紧凑序列化 —— 直接接受
+product-ingest ``ManifestDocument`` 的权威确定性输出）。服务将其**原样**（逐字
+节）存入 Session ``input_manifest_json``（对本层保持不透明；后续 AI/审核阶段由
+product-ingest / S3-04C 解码）。合格媒体
 “完全重复只保留一份”，故 accepted 的 ``media_id`` 全局唯一（构造即强制），与
 ``MediaFact`` 集合一一对应（“MediaFact 唯一且与 accepted 结果一致”）；被去重
 的重复输入经 ``duplicates`` 显式返回给 UI（不丢失 ``file_ref``），近似重复经
@@ -80,7 +82,6 @@ NaN/Infinity/溢出）。服务将其**原样**存入 Session ``input_manifest_j
 
 from __future__ import annotations
 
-import math
 import re
 from dataclasses import dataclass
 from enum import StrEnum
@@ -101,7 +102,6 @@ from .compile import MediaFact
 from .contracts import (
     MAX_INPUT_TEXT,
     IntakeSessionRepository,
-    _canonical_dumps,
     _clean_opaque,
     _clean_optional_long_text,
     _decode_strict_object,
@@ -141,7 +141,7 @@ _REASON_DEPENDENCY_INVALID = "dependency_invalid"
 _REASON_DUPLICATE_SESSION = "duplicate_session"
 #: Port 返回了非 PreparedUpload / 引用未知或重复 file_ref（Port 违约）
 _REASON_UPLOAD_RESULT_INVALID = "upload_result_invalid"
-#: manifest 非 canonical JSON object
+#: manifest 非 strict JSON object
 _REASON_MANIFEST_INVALID = "manifest_invalid"
 #: PreparedUpload 结构/媒体唯一性违约
 _REASON_PREPARED_UPLOAD_INVALID = "prepared_upload_invalid"
@@ -169,13 +169,15 @@ def _require_dependency(value: object, protocol: type, field: str) -> None:
                        f"the service requires a {field} dependency")
 
 
-def _canonical_manifest_bytes(value: object) -> bytes:
-    """校验 manifest 为 canonical JSON object bytes（构造即校验）。
+def _manifest_object_bytes(value: object) -> bytes:
+    """校验 manifest 为 strict JSON object bytes（构造即校验）。
 
-    manifest 以 UTF-8 编码；顶层 object；键按码点排序（canonical）；无重复键；
-    数字只允许整数（拒绝 binary float / NaN / Infinity / 溢出形态）。通过后
-    返回**原样** bytes（含逐字节等价）。失败抛 ``ConfigurationError``（不回显
-    内容）。
+    manifest 以 UTF-8 编码；顶层 object；无重复键；数字只允许整数（拒绝 binary
+    float / NaN / Infinity / 溢出形态）。**不**要求键排序或紧凑序列化：直接接受
+    product-ingest ``ManifestDocument.to_json_bytes()`` 的权威确定性输出（其
+    indent/sort_keys 由 product-ingest 决定），本层只做内容门禁、不再强制另一套
+    通用排序/紧凑格式。通过后返回**原样** bytes（逐字节原样保存）。失败抛
+    ``ConfigurationError``（不回显内容）。
     """
     if not isinstance(value, bytes):
         raise _config("manifest_json", _REASON_MANIFEST_INVALID,
@@ -189,13 +191,10 @@ def _canonical_manifest_bytes(value: object) -> bytes:
         raise _config("manifest_json", _REASON_MANIFEST_INVALID,
                       "the upload manifest must be UTF-8 encoded") from None
     try:
-        parsed = _decode_strict_object(text, field="manifest_json", reject_float=True)
+        _decode_strict_object(text, field="manifest_json", reject_float=True)
     except InvalidArgumentError as exc:
         raise _config("manifest_json", _REASON_MANIFEST_INVALID,
                       "the upload manifest violates strict JSON object rules") from exc
-    if _canonical_dumps(parsed) != text:
-        raise _config("manifest_json", _REASON_MANIFEST_INVALID,
-                      "the upload manifest must be canonical JSON text")
     return value
 
 
@@ -406,13 +405,14 @@ class UploadWarning:
 
     描述两片已 accepted 媒体感知相近（不自动删除、不阻断创建）。媒体 ID 必须
     来自 accepted 集合（跨集合校验由 ``PreparedUpload`` 完成）、左右不得相同；
-    ``distance`` 为**非负**数值（int / 有限 float；NaN/Infinity/负值拒绝）。
-    返回给 UI 供逐项展示。``repr`` 恒 ``<redacted>``。
+    ``distance`` 为**非负整数**（product-ingest 的 ``hamming_distance`` 是整数；
+    拒绝 bool / float / NaN / Infinity / 负值）。返回给 UI 供逐项展示。``repr``
+    恒 ``<redacted>``。
     """
 
     left_media_id: str
     right_media_id: str
-    distance: int | float
+    distance: int
 
     def __init__(
         self,
@@ -435,14 +435,14 @@ class UploadWarning:
         return _redacted_repr(self)
 
 
-def _clean_distance(value: object) -> int | float:
-    """warning 距离：非负有限数值（int / finite float）；NaN/Inf/负值拒绝。"""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+def _clean_distance(value: object) -> int:
+    """warning 距离：非负整数（product-ingest hamming_distance 是整数）。
+
+    只接受 int；拒绝 bool / float（含 NaN/Inf）与负值。
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
         raise _invalid("distance", "invalid_type",
-                       "distance must be a non-negative finite number")
-    if isinstance(value, float) and not math.isfinite(value):
-        raise _invalid("distance", "invalid_distance",
-                       "distance must be a finite number")
+                       "distance must be a non-negative integer")
     if value < 0:
         raise _invalid("distance", "invalid_distance",
                        "distance must be non-negative")
@@ -458,8 +458,9 @@ def _clean_distance(value: object) -> int | float:
 class PreparedUpload:
     """一次上传的**成功**值（不可变；构造即校验，fail-closed）。
 
-    - ``manifest_json``：canonical JSON object bytes（原样存入 Session
-      ``input_manifest_json``）。
+    - ``manifest_json``：strict JSON object bytes（原样存入 Session
+      ``input_manifest_json``；接受 product-ingest ``ManifestDocument`` 权威输出，
+      不要求排序/紧凑序列化）。
     - ``accepted``：合格媒体逐文件结果（可读顺序；媒体已隔离暂存）。
     - ``duplicates``：与 accepted **完全重复**（被去重）的输入 —— 不凭空丢失
       ``file_ref``，逐个映射到既有 ``media_id``。
@@ -470,7 +471,7 @@ class PreparedUpload:
       只读推导；与 accepted 结果一一对应 —— “MediaFact 唯一且与 accepted 结果
       一致”）。
 
-    构造即校验：manifest 必须为 canonical object bytes；各类成员类型合法；
+    构造即校验：manifest 必须为 strict JSON object bytes；各类成员类型合法；
     accepted 的 ``media_id`` 全局唯一（完全重复只保留一份）；``file_ref`` 在
     accepted / duplicates / rejected 之间全局唯一且不重叠；duplicates 与
     warnings 引用的 ``media_id`` 必须来自 accepted 集合。全部失败抛
@@ -492,7 +493,7 @@ class PreparedUpload:
         duplicates: object = (),
         warnings: object = (),
     ) -> None:
-        _canonical_manifest_bytes(manifest_json)
+        _manifest_object_bytes(manifest_json)
         cleaned_accepted = _clean_tuple(accepted, AcceptedUpload, "accepted")
         cleaned_duplicates = _clean_tuple(duplicates, DuplicateUpload, "duplicates")
         cleaned_rejected = _clean_tuple(rejected, RejectedUpload, "rejected")

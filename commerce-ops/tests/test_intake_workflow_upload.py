@@ -4,8 +4,10 @@
 - Viewer 拒绝写入（capability PRODUCT_WRITE 在任何 IO / Port 调用前判定）；
 - 空输入（无自然语言且无上传）阻断；全部拒绝且无文本阻断；逐项拒绝仍随结果
   返回；
-- 混合通过/拒绝、合格媒体或自然语言任一存在即可创建；成功必须为 canonical
-  JSON object manifest，MediaFact 唯一且与 accepted 结果一致；
+- 混合通过/拒绝、合格媒体或自然语言任一存在即可创建；manifest 为 strict JSON
+  object（UTF-8/顶层 object/无重复键/拒绝 float·NaN·Infinity），且跨包回归直接
+  接受 product-ingest ``ManifestDocument.to_json_bytes()`` 的权威确定性输出并
+  逐字节原样保存；MediaFact 唯一且与 accepted 结果一致；
 - 非法 Port 结果（非 PreparedUpload / 损坏 manifest / 重复 media_id / 未知
   file_ref）在任何持久化前失败；
 - 重复 Session 不覆盖、不清理（零额外写入）；成功路径 Repository create 恰一次、
@@ -45,6 +47,13 @@ from commerce_ops.application.intake.workflow_upload import (
     UploadWarning,
 )
 
+from product_ingest import (
+    ControlledMediaEntry,
+    ExactDuplicateRecord,
+    ManifestDocument,
+    NearDuplicateWarning,
+)
+
 
 def canon(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -53,6 +62,38 @@ def canon(value: object) -> str:
 def manifest_bytes(**accepted: object) -> bytes:
     payload = {"schema": "intake.upload.manifest.v1", "accepted": dict(accepted)}
     return canon(payload).encode("utf-8")
+
+
+def _sha256_hex(byte: str) -> str:
+    return byte * 64
+
+
+def _real_product_ingest_manifest_bytes() -> bytes:
+    """含媒体 + 完全重复 + 近似重复(hamming_distance 整数) 的真实 manifest。"""
+    m1 = "m_" + _sha256_hex("a")
+    m2 = "m_" + _sha256_hex("b")
+    media = (
+        ControlledMediaEntry(
+            index=0, media_id=m1, original_path="hero.jpg",
+            staging_relative_path="media/" + m1 + ".jpg",
+            detected_mime="image/jpeg", width=1000, height=1500,
+            raw_sha256=_sha256_hex("1"), normalized_sha256=_sha256_hex("2"),
+        ),
+        ControlledMediaEntry(
+            index=1, media_id=m2, original_path="detail.jpg",
+            staging_relative_path="media/" + m2 + ".jpg",
+            detected_mime="image/jpeg", width=900, height=1200,
+            raw_sha256=_sha256_hex("3"), normalized_sha256=_sha256_hex("4"),
+        ),
+    )
+    exact = (ExactDuplicateRecord(
+        kept_media_id=m1, kept_original_path="hero.jpg",
+        duplicate_original_paths=("hero-copy.jpg",)),)
+    near = (NearDuplicateWarning(
+        left_media_id=m1, right_media_id=m2, hamming_distance=3),)
+    return ManifestDocument(
+        media=media, exact_duplicates=exact, near_duplicates=near,
+    ).to_json_bytes()
 
 
 def sha_of(seed: str) -> str:
@@ -412,18 +453,69 @@ def test_port_raising_is_wrapped_into_configuration_error() -> None:
     assert sessions.create_count == 0
 
 
-def test_prepared_upload_rejects_non_canonical_manifest() -> None:
-    with pytest.raises(ConfigurationError) as exc:
-        PreparedUpload(
-            manifest_json=b'{"b":1,"a":2}', accepted=(), rejected=())
-    assert exc.value.details["reason"] == "manifest_invalid"
+def test_prepared_upload_accepts_non_sorted_pretty_strict_object() -> None:
+    # 不再强制“键按码点排序 + 紧凑”格式：任何 strict JSON object（含多行、未排序）
+    # 都逐字节原样接受；接近 product-ingest 的 indent=2 权威输出形态。
+    unsorted = b'{"b":1,"a":2}'
+    pretty = (
+        b'{\n  "schema_version": 1,\n  "media": [],\n  "notes": "a"\n}\n'
+    )
+    prep = PreparedUpload(manifest_json=unsorted, accepted=(), rejected=())
+    assert prep.manifest_json == unsorted
+    prep2 = PreparedUpload(manifest_json=pretty, accepted=(), rejected=())
+    assert prep2.manifest_json == pretty
 
 
-def test_prepared_upload_rejects_non_object_or_float_manifest() -> None:
+def test_prepared_upload_rejects_non_object_manifest() -> None:
+    for raw in (b"[]", b"null", b'"a string"', b"123"):
+        with pytest.raises(ConfigurationError):
+            PreparedUpload(manifest_json=raw, accepted=(), rejected=())
+
+
+def test_prepared_upload_rejects_float_nan_infinity_manifest() -> None:
+    for raw in (b'{"x":1.5}', b'{"x":NaN}', b'{"x":Infinity}',
+                b'{"x":-Infinity}', b'{"x":1e2}'):
+        with pytest.raises(ConfigurationError):
+            PreparedUpload(manifest_json=raw, accepted=(), rejected=())
+
+
+def test_prepared_upload_rejects_duplicate_key_manifest() -> None:
     with pytest.raises(ConfigurationError):
-        PreparedUpload(manifest_json=b"[]", accepted=(), rejected=())
-    with pytest.raises(ConfigurationError):
-        PreparedUpload(manifest_json=b'{"x":1.5}', accepted=(), rejected=())
+        PreparedUpload(manifest_json=b'{"a":1,"a":2}', accepted=(), rejected=())
+
+
+def test_prepared_upload_rejects_invalid_utf8_or_broken_json_manifest() -> None:
+    for raw in (b'{"a":"\xff\xfe"}', b'{"a":', b'not-json', b'{"a":1,}'):
+        with pytest.raises(ConfigurationError):
+            PreparedUpload(manifest_json=raw, accepted=(), rejected=())
+
+
+# ---------------------------------------------------------------------------
+# 跨包回归：product-ingest 权威 manifest 原样保存
+# ---------------------------------------------------------------------------
+
+
+def test_prepared_upload_accepts_empty_product_ingest_manifest_bytes() -> None:
+    payload = ManifestDocument().to_json_bytes()
+    assert isinstance(payload, bytes)
+    prep = PreparedUpload(manifest_json=payload, accepted=(), rejected=())
+    # 权威输出逐字节原样保存（本层不重编码 / 不排序）。
+    assert prep.manifest_json == payload
+    assert json.loads(payload.decode("utf-8"))["manifest_kind"] == (
+        "product_ingest.intake.v1")
+
+
+def test_service_persists_product_ingest_manifest_with_media_byte_for_byte() -> None:
+    payload = _real_product_ingest_manifest_bytes()
+    sessions = _Sessions()
+    prep = PreparedUpload(manifest_json=payload, accepted=(), rejected=())
+    uploader = _Upload(result=prep)
+    svc = IntakeSessionCreationService(sessions=sessions, upload=uploader)
+    result = svc.create(make_command(natural_language="Texto", uploads=()))
+    assert sessions.create_count == 1
+    assert sessions.data["isn-9001"].input_manifest_json == payload
+    assert prep.manifest_json == payload
+    assert result.accepted == ()
 
 
 def test_prepared_upload_rejects_duplicate_media_id() -> None:
@@ -481,7 +573,7 @@ def test_repr_does_not_leak_content_filename_or_bytes() -> None:
     result = CreateIntakeResult(session_id="isn-9001",
                                 accepted=(acc,), rejected=(rej,))
     dup = duplicate("f3", "m1")
-    warn = warning("m1", "m2", 0.4)
+    warn = warning("m1", "m2", 4)
     for value in (upload, cmd, acc, rej, dup, warn, prep, result):
         text = repr(value)
         assert "<redacted>" in text
@@ -568,18 +660,30 @@ def test_invalid_metadata_error_does_not_leak_value() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_warning_requires_distinct_media_and_nonnegative_distance() -> None:
+def test_warning_requires_distinct_media_and_nonnegative_integer_distance() -> None:
     with pytest.raises(InvalidArgumentError):
-        warning("m1", "m1", 0.1)  # left == right
+        warning("m1", "m1", 1)  # left == right
     with pytest.raises(InvalidArgumentError):
-        warning("m1", "m2", -0.1)
+        warning("m1", "m2", -1)
     with pytest.raises(InvalidArgumentError):
         warning("m1", "m2", float("nan"))
     with pytest.raises(InvalidArgumentError):
         warning("m1", "m2", float("inf"))
-    # 非负有限值（int 或 float）合法。
+    with pytest.raises(InvalidArgumentError):
+        warning("m1", "m2", 1.0)  # float 拒绝（hamming_distance 是整数）
+    with pytest.raises(InvalidArgumentError):
+        warning("m1", "m2", 0.35)
+    with pytest.raises(InvalidArgumentError):
+        warning("m1", "m2", True)  # bool 拒绝
+    # 非负整数合法。
     assert warning("m1", "m2", 0).distance == 0
-    assert warning("m1", "m2", 0.35).distance == 0.35
+    assert warning("m1", "m2", 3).distance == 3
+
+
+def test_warning_distance_field_is_typed_int() -> None:
+    w = warning("m1", "m2", 2)
+    assert type(w.distance) is int
+    assert isinstance(w.distance, int) and not isinstance(w.distance, bool)
 
 
 def test_warning_and_duplicate_must_reference_accepted_media() -> None:
@@ -587,7 +691,7 @@ def test_warning_and_duplicate_must_reference_accepted_media() -> None:
     with pytest.raises(ConfigurationError):
         PreparedUpload(manifest_json=manifest_bytes(m1="a" * 64),
                        accepted=(accepted_m1,),
-                       warnings=(warning("m1", "ghost", 0.2),))
+                       warnings=(warning("m1", "ghost", 2),))
     with pytest.raises(ConfigurationError):
         PreparedUpload(manifest_json=manifest_bytes(m1="a" * 64),
                        accepted=(accepted_m1,),
@@ -598,12 +702,12 @@ def test_prepared_upload_exposes_self_consistent_warnings() -> None:
     prep = PreparedUpload(
         manifest_json=manifest_bytes(m1="a" * 64, m2="b" * 64),
         accepted=(accepted("f1", "m1"), accepted("f2", "m2")),
-        warnings=(warning("m1", "m2", 0.4),),
+        warnings=(warning("m1", "m2", 4),),
     )
     assert len(prep.warnings) == 1
     w = prep.warnings[0]
     assert {w.left_media_id, w.right_media_id} == {"m1", "m2"}
-    assert w.distance == 0.4
+    assert w.distance == 4
 
 
 def test_exact_duplicate_input_keeps_file_ref_via_result() -> None:
