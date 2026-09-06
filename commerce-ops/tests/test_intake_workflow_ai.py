@@ -1,0 +1,805 @@
+"""S3-04B Intake AI 工作流与严格 Proposal 映射测试（纯 Application，无 IO）。
+
+覆盖（plans/2026-09-06-v2-s3-04-web-intake.md §4/§5 + 任务合同）：
+
+- ``map_ai_proposal``：生成既有 ``ProposalDraft`` —— es-CL 主值 / 中文解释与依据 /
+  high·medium·low 置信度 / 受控 code+label_es；越权 identity 不来自模型；缺失 /
+  未知 / 重复 Style·Variant·media / 非法 value_json（binary float、非 object、
+  重复键由上游拒绝）/ 非法 enum 一律拒绝且不覆盖旧稿；不含 raw text / 正文 / 媒体
+  bytes；``repr`` 恒 ``<redacted>``。
+- ``IntakeAiWorkflowService``：``start`` 先持久 AI_RUNNING 再返回；``complete`` 对
+  ``AiService`` **恰调用一次**，成功严格映射并 ``finish_ai_run_success``，失败 /
+  映射拒绝 ``finish_ai_run_failed`` 且保留原稿；``cancel`` 保留旧稿；取消后的迟到
+  ``complete`` 因 run/version 不匹配在调用 Provider 之前拒绝；CAS 冲突不覆盖。
+- Viewer（无 ``ai.invoke``）拒绝 start/complete/cancel。
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+
+import pytest
+
+from commerce_ops.application.ai.contracts import (
+    AiCapability,
+    AiRunRequest,
+    ProfileSnapshot,
+    ProviderKind,
+    ProviderTextResponse,
+)
+from commerce_ops.application.ai.service import AiService
+from commerce_ops.application.contracts.capabilities import Capability
+from commerce_ops.application.contracts.context import ExecutionContext, Source
+from commerce_ops.application.contracts.errors import (
+    ConflictError,
+    InvalidArgumentError,
+    InvalidStateError,
+    NotFoundError,
+    PermissionDeniedError,
+)
+
+from commerce_ops.application.intake import review as review_mod
+from commerce_ops.application.intake.contracts import (
+    AiRunAuditStatus,
+    Confidence,
+    IntakeSession,
+    IntakeSessionStatus,
+    ProposalDraft,
+)
+from commerce_ops.application.intake.workflow_ai import (
+    INTAKE_PROPOSAL_SCHEMA,
+    IntakeAiWorkflowService,
+    map_ai_proposal,
+    profile_summary_text,
+)
+
+UTC = timezone.utc
+
+T0 = datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC)   # 创建
+T1 = datetime(2026, 9, 5, 8, 5, 0, tzinfo=UTC)   # start
+T2 = datetime(2026, 9, 5, 8, 6, 0, tzinfo=UTC)   # cancel
+
+RUN = "run-0001"
+PT_KEY = "footwear"
+ADAPTER = "v1"
+SHA = "a" * 64
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+
+def canon(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def manifest_bytes() -> bytes:
+    return json.dumps({"lang": "es-CL"}).encode("utf-8")
+
+
+def _profile(**overrides: object) -> ProfileSnapshot:
+    defaults: dict[str, object] = {
+        "profile_key": "intake_classify",
+        "task_type": "classify",
+        "provider_kind": ProviderKind.OPENAI_COMPATIBLE,
+        "base_url": "https://api.example.com/v1",
+        "model": "gpt-4o",
+        "prompt_version": "v1",
+        "schema_version": "v1",
+        "capabilities": (AiCapability.TEXT, AiCapability.VISION),
+    }
+    defaults.update(overrides)
+    return ProfileSnapshot(**defaults)  # type: ignore[arg-type]
+
+
+def evid(**kw: object) -> dict[str, object]:
+    out: dict[str, object] = {
+        "evidence_type": "image",
+        "source_id": "sha_" + "a" * 60,
+        "summary_zh": "主图可见该信息。",
+    }
+    out.update(kw)
+    return out
+
+
+def ai_field(**kw: object) -> dict[str, object]:
+    out: dict[str, object] = {
+        "field_key": "material",
+        "value": {"es": "cuero"},
+        "label_zh": "材质",
+        "explanation_zh": "来自商品面料描述。",
+        "confidence": "high",
+        "evidence": [],
+        "warning_codes": [],
+    }
+    out.update(kw)
+    return out
+
+
+def ai_variant(**kw: object) -> dict[str, object]:
+    out: dict[str, object] = {
+        "variant_id": "va_1",
+        "review_name": "Rojo / 42",
+        "color": {"code": "rojo", "label_es": "Rojo"},
+        "size": {"code": "42", "label_es": "42"},
+        "fields": [ai_field()],
+        "hero_media_ids": ["m_0001"],
+        "detail_media_ids": ["m_0002"],
+    }
+    out.update(kw)
+    return out
+
+
+def ai_style(**kw: object) -> dict[str, object]:
+    out: dict[str, object] = {
+        "style_id": "st_1",
+        "name_es": "Zapatilla",
+        "fields": [],
+        "variants": [ai_variant()],
+    }
+    out.update(kw)
+    return out
+
+
+def ai_proposal(**kw: object) -> dict[str, object]:
+    out: dict[str, object] = {
+        "name_es": "Zapatilla deportiva",
+        "product_key_candidate": "zapatilla-deportiva",
+        "product_fields": [
+            {
+                "field_key": "brand",
+                "value": {"code": "nike", "label_es": "Nike"},
+                "label_zh": "品牌",
+                "explanation_zh": "来源主图品牌标志。",
+                "confidence": "medium",
+                "evidence": [evid()],
+            }
+        ],
+        "styles": [ai_style()],
+        "unused_media_ids": ["m_0003"],
+    }
+    out.update(kw)
+    return out
+
+
+def _map(data: object, **kw: object) -> ProposalDraft:
+    base: dict[str, object] = {
+        "ai_run_id": RUN,
+        "product_type_key": PT_KEY,
+        "adapter_version": ADAPTER,
+    }
+    base.update(kw)
+    return map_ai_proposal(data, **base)  # type: ignore[arg-type]
+
+
+def editor() -> ExecutionContext:
+    return ExecutionContext(
+        actor="editor-42",
+        source=Source.WEB,
+        capabilities=[Capability.AI_INVOKE, Capability.READ],
+        request_id="req_1",
+    )
+
+
+def viewer() -> ExecutionContext:
+    return ExecutionContext(
+        actor="viewer-1",
+        source=Source.WEB,
+        capabilities=[Capability.READ],
+        request_id="req_v",
+    )
+
+
+class _FakeProvider:
+    """记录调用次数；返回给定 raw_text 或抛错。"""
+
+    def __init__(self, raw_text: str | None = None) -> None:
+        self.raw_text = raw_text
+        self.calls: list[tuple[AiRunRequest, float]] = []
+
+    def complete(self, request: AiRunRequest, *, timeout_seconds: float) -> ProviderTextResponse:
+        self.calls.append((request, timeout_seconds))
+        return ProviderTextResponse(raw_text=self.raw_text if self.raw_text is not None else "")
+
+
+class _Repo:
+    """内存 IntakeSessionRepository（线性 CAS）。"""
+
+    def __init__(self) -> None:
+        self._store: dict[str, IntakeSession] = {}
+        self.gets = 0
+        self.saves = 0
+
+    def create(self, session: IntakeSession) -> None:
+        if session.session_id in self._store:
+            raise ConflictError("duplicate", details={"reason": "duplicate_session_id"})
+        self._store[session.session_id] = session
+
+    def get(self, session_id: str) -> IntakeSession | None:
+        self.gets += 1
+        return self._store.get(session_id)
+
+    def save(self, session: IntakeSession, expected_version: int) -> None:
+        stored = self._store.get(session.session_id)
+        if stored is None:
+            raise NotFoundError("missing", details={"reason": "missing_session"})
+        if stored.version != expected_version or session.version != expected_version + 1:
+            raise ConflictError("version mismatch", details={"reason": "version_mismatch"})
+        self.saves += 1
+        self._store[session.session_id] = session
+
+    def get_by_mutation_id(self, mutation_id: str) -> IntakeSession | None:
+        return None
+
+    def store_applied(self, session: IntakeSession) -> None:
+        """测试用：并发写者直接替换存储中的会话。"""
+        self._store[session.session_id] = session
+
+    def drop(self, session_id: str) -> None:
+        self._store.pop(session_id, None)
+
+
+def _service(repo: _Repo, provider: _FakeProvider) -> IntakeAiWorkflowService:
+    return IntakeAiWorkflowService(sessions=repo, ai_service=AiService(provider=provider))
+
+
+def _draft_session(repo: _Repo, *, at: datetime = T0) -> IntakeSession:
+    draft = review_mod.create_intake_session(
+        session_id="isn_1",
+        created_by="editor-42",
+        input_manifest_json=manifest_bytes(),
+        input_text="Zapatilla deportiva roja.",
+        at=at,
+    )
+    repo.create(draft)
+    return draft
+
+
+def _success_audit(run_id: str) -> object:
+    from commerce_ops.application.intake.contracts import AiRunAudit
+
+    return AiRunAudit(
+        run_id=run_id,
+        profile_summary=profile_summary_text(_profile()),
+        status=AiRunAuditStatus.SUCCESS,
+        started_at=T0,
+        finished_at=T1,
+    )
+
+
+def _old_proposal(run_id: str = "run-old") -> ProposalDraft:
+    return _map(ai_proposal(name_es="Zapatilla vieja", product_key_candidate="zapatilla-vieja"), ai_run_id=run_id)
+
+
+def _review_session(repo: _Repo, *, version: int = 1) -> IntakeSession:
+    old = _old_proposal()
+    session = IntakeSession(
+        session_id="isn_1",
+        created_by="editor-42",
+        input_manifest_json=manifest_bytes(),
+        status=IntakeSessionStatus.REVIEW,
+        version=version,
+        proposal=old,
+        proposal_ai_run_audit=_success_audit(old.ai_run_id),
+        input_text="Zapatilla deportiva roja.",
+        created_at=T0,
+        updated_at=T0,
+    )
+    repo.create(session)
+    return session
+
+
+def _request(run_id: str = RUN, **kw: object) -> AiRunRequest:
+    defaults: dict[str, object] = {
+        "run_id": run_id,
+        "profile": _profile(),
+        "prompt": "Describe el calzado.",
+        "schema": INTAKE_PROPOSAL_SCHEMA,
+    }
+    defaults.update(kw)
+    return AiRunRequest(**defaults)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# map_ai_proposal：正确映射
+# ---------------------------------------------------------------------------
+
+
+def test_map_valid_proposal_generates_existing_draft() -> None:
+    draft = _map(ai_proposal())
+    assert isinstance(draft, ProposalDraft)
+    assert draft.ai_run_id == RUN
+    assert draft.product_type_key == PT_KEY
+    assert draft.adapter_version == ADAPTER
+    # es-CL 主值
+    assert draft.name_es == "Zapatilla deportiva"
+    assert draft.product_key_candidate == "zapatilla-deportiva"
+    assert draft.initial_hero_version_name == "首版主图"  # 默认
+    assert draft.styles[0].name_es == "Zapatilla"
+    assert draft.styles[0].variants[0].review_name == "Rojo / 42"
+    # 中文解释 / 依据
+    assert draft.styles[0].variants[0].fields[0].label_zh == "材质"
+    assert draft.styles[0].variants[0].fields[0].explanation_zh == "来自商品面料描述。"
+    assert draft.styles[0].variants[0].fields[0].evidence == ()
+    # 置信度
+    assert draft.styles[0].variants[0].fields[0].confidence is Confidence.HIGH
+    assert draft.product_fields[0].confidence is Confidence.MEDIUM
+    # 受控 code + label_es
+    assert draft.styles[0].variants[0].color_dimension is not None
+    assert draft.styles[0].variants[0].color_dimension.current.code == "rojo"
+    assert draft.styles[0].variants[0].color_dimension.current.label_es == "Rojo"
+    assert draft.product_fields[0].value_json == canon({"code": "nike", "label_es": "Nike"})
+    # 未人工编辑：value == original
+    assert draft.styles[0].variants[0].fields[0].value_json == draft.styles[0].variants[0].fields[0].original_ai_value_json
+    assert not draft.styles[0].variants[0].fields[0].manually_edited
+    # 校验刷新前 warnings/errors 为空
+    assert draft.warnings == () and draft.errors == ()
+    assert draft.unused_media_ids == ("m_0003",)
+
+
+def test_map_optional_initial_hero_and_empty_product_fields() -> None:
+    data = ai_proposal()
+    data["initial_hero_version_name"] = "主图 v1"
+    data["product_fields"] = []
+    data.pop("unused_media_ids", None)
+    draft = _map(data)
+    assert draft.initial_hero_version_name == "主图 v1"
+    assert draft.product_fields == ()
+    assert draft.unused_media_ids == ()
+
+
+def test_map_dimension_not_applicable_when_null_or_absent() -> None:
+    data = ai_proposal()
+    variant = ai_variant()
+    variant["color"] = None
+    variant.pop("size", None)
+    data["styles"] = [ai_style(variants=[variant])]
+    draft = _map(data)
+    var = draft.styles[0].variants[0]
+    assert var.color_dimension is None
+    assert var.size_dimension is None
+
+
+def test_map_identity_is_orchestrator_controlled_not_from_model() -> None:
+    # data 中携带任何身份相关键都算未知字段而拒绝（模型不能伪造 run/product_type）。
+    data = ai_proposal()
+    data["ai_run_id"] = RUN
+    with pytest.raises(InvalidArgumentError):
+        _map(data)
+
+
+def test_map_repr_is_redacted_and_holds_no_raw_media_text() -> None:
+    data = ai_proposal()
+    draft = _map(data)
+    text = repr(draft)
+    assert "cuero" not in text and "Zapatilla" not in text
+    # 不含媒体 bytes / 原始正文
+    assert "input" not in text.lower()
+
+
+# ---------------------------------------------------------------------------
+# map_ai_proposal：严格拒绝（不覆盖旧稿；details 不回显内容）
+# ---------------------------------------------------------------------------
+
+
+def test_map_rejects_missing_required() -> None:
+    data = ai_proposal()
+    data.pop("name_es")
+    with pytest.raises(InvalidArgumentError) as ei:
+        _map(data)
+    assert ei.value.details["reason"] in ("missing_field",)
+
+
+def test_map_rejects_unknown_field_at_proposal_level() -> None:
+    data = ai_proposal()
+    data["extra"] = {"x": 1}
+    with pytest.raises(InvalidArgumentError) as ei:
+        _map(data)
+    assert ei.value.details["reason"] == "unknown_field"
+    assert "extra" not in str(ei.value)
+
+
+def test_map_rejects_unknown_field_inside_field() -> None:
+    data = ai_proposal()
+    f = ai_field()
+    f["sneaky"] = "value"
+    data["styles"] = [ai_style(variants=[ai_variant(fields=[f])])]
+    with pytest.raises(InvalidArgumentError) as ei:
+        _map(data)
+    assert ei.value.details["reason"] == "unknown_field"
+
+
+def test_map_rejects_duplicate_style_id() -> None:
+    data = ai_proposal(styles=[ai_style(), ai_style()])
+    with pytest.raises(InvalidArgumentError):
+        _map(data)
+
+
+def test_map_rejects_duplicate_variant_id_across_styles() -> None:
+    data = ai_proposal(
+        styles=[
+            ai_style(),
+            ai_style(style_id="st_2", variants=[ai_variant()]),
+        ]
+    )
+    with pytest.raises(InvalidArgumentError):
+        _map(data)
+
+
+def test_map_rejects_duplicate_media_within_role() -> None:
+    variant = ai_variant(hero_media_ids=["m_0001", "m_0001"])
+    data = ai_proposal(styles=[ai_style(variants=[variant])])
+    with pytest.raises(InvalidArgumentError):
+        _map(data)
+
+
+def test_map_rejects_bound_media_in_unused() -> None:
+    data = ai_proposal(unused_media_ids=["m_0001"])
+    with pytest.raises(InvalidArgumentError):
+        _map(data)
+
+
+def test_map_rejects_binary_float_value() -> None:
+    f = ai_field(value={"es": 1.5})
+    data = ai_proposal(styles=[ai_style(variants=[ai_variant(fields=[f])])])
+    with pytest.raises(InvalidArgumentError) as ei:
+        _map(data)
+    assert ei.value.details["reason"] == "binary_float"
+
+
+def test_map_rejects_non_object_value() -> None:
+    f = ai_field(value="cuero")
+    data = ai_proposal(styles=[ai_style(variants=[ai_variant(fields=[f])])])
+    with pytest.raises(InvalidArgumentError):
+        _map(data)
+
+
+def test_map_rejects_unknown_confidence_enum() -> None:
+    f = ai_field(confidence="certain")
+    data = ai_proposal(styles=[ai_style(variants=[ai_variant(fields=[f])])])
+    with pytest.raises(InvalidArgumentError) as ei:
+        _map(data)
+    assert ei.value.details["reason"] == "unknown_enum"
+
+
+def test_map_rejects_non_kebab_key_candidate() -> None:
+    data = ai_proposal(product_key_candidate="Zapatilla Deportiva")
+    with pytest.raises(InvalidArgumentError):
+        _map(data)
+
+
+def test_map_rejects_missing_style() -> None:
+    data = ai_proposal(styles=[])
+    with pytest.raises(InvalidArgumentError):
+        _map(data)
+
+
+def test_map_raises_on_non_object_input() -> None:
+    with pytest.raises(InvalidArgumentError):
+        _map("not-a-proposal")
+
+
+# ---------------------------------------------------------------------------
+# IntakeAiWorkflowService：start
+# ---------------------------------------------------------------------------
+
+
+def test_start_persists_ai_running_and_bumps_version() -> None:
+    repo = _Repo()
+    _draft_session(repo)
+    provider = _FakeProvider()
+    service = _service(repo, provider)
+
+    started = service.start(
+        session_id="isn_1", expected_version=0, context=editor(),
+        profile=_profile(), run_id=RUN, at=T1,
+    )
+    assert started.status is IntakeSessionStatus.AI_RUNNING
+    assert started.ai_run_id == RUN
+    assert started.version == 1
+    assert started.ai_run_audit is not None
+    assert started.ai_run_audit.status is AiRunAuditStatus.RUNNING
+    assert started.resume_status is IntakeSessionStatus.DRAFT
+    # 已持久化（repository.get 返回 AI_RUNNING）
+    persisted = repo.get("isn_1")
+    assert persisted is not None and persisted.status is IntakeSessionStatus.AI_RUNNING
+    # 不调用 Provider
+    assert provider.calls == []
+
+
+def test_start_viewer_rejected_before_any_state_change() -> None:
+    repo = _Repo()
+    draft = _draft_session(repo)
+    service = _service(repo, _FakeProvider())
+    with pytest.raises(PermissionDeniedError):
+        service.start(session_id="isn_1", expected_version=0, context=viewer(),
+                      profile=_profile(), run_id=RUN)
+    assert repo.get("isn_1").version == draft.version  # 未变更
+
+
+def test_start_version_mismatch_conflicts() -> None:
+    repo = _Repo()
+    _draft_session(repo)
+    service = _service(repo, _FakeProvider())
+    with pytest.raises(ConflictError):
+        service.start(session_id="isn_1", expected_version=5, context=editor(),
+                      profile=_profile(), run_id=RUN)
+
+
+def test_start_missing_session_not_found() -> None:
+    repo = _Repo()
+    service = _service(repo, _FakeProvider())
+    with pytest.raises(NotFoundError):
+        service.start(session_id="missing", expected_version=0, context=editor(),
+                      profile=_profile(), run_id=RUN)
+
+
+# ---------------------------------------------------------------------------
+# IntakeAiWorkflowService：complete
+# ---------------------------------------------------------------------------
+
+
+def test_complete_success_maps_and_finishes_review_single_provider_call() -> None:
+    repo = _Repo()
+    _draft_session(repo)
+    provider = _FakeProvider(raw_text=json.dumps(ai_proposal()))
+    service = _service(repo, provider)
+    service.start(session_id="isn_1", expected_version=0, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+
+    finished = service.complete(
+        session_id="isn_1", expected_version=1, context=editor(),
+        request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
+    )
+    assert finished.status is IntakeSessionStatus.REVIEW
+    assert finished.version == 2
+    assert finished.proposal is not None
+    assert finished.proposal.name_es == "Zapatilla deportiva"
+    assert finished.proposal.ai_run_id == RUN
+    assert finished.ai_run_audit is not None
+    assert finished.ai_run_audit.status is AiRunAuditStatus.SUCCESS
+    # 恰一次 Provider 调用
+    assert len(provider.calls) == 1
+    # 持久化
+    persisted = repo.get("isn_1")
+    assert persisted is not None and persisted.status is IntakeSessionStatus.REVIEW
+
+
+def test_complete_provider_failure_keeps_old_draft_and_finishes_failed() -> None:
+    repo = _Repo()
+    _review_session(repo)  # REVIEW with old proposal
+    old_proposal = repo.get("isn_1").proposal
+    # 非法 JSON → AiService 失败（保留原稿）
+    provider = _FakeProvider(raw_text="not-json")
+    service = _service(repo, provider)
+    service.start(session_id="isn_1", expected_version=1, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+
+    finished = service.complete(
+        session_id="isn_1", expected_version=2, context=editor(),
+        request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
+    )
+    assert finished.status is IntakeSessionStatus.REVIEW  # 回到运行前状态
+    assert finished.proposal is old_proposal  # 原稿对象保留
+    assert finished.ai_run_audit is not None
+    assert finished.ai_run_audit.status is AiRunAuditStatus.FAILED
+    # 原成功来源审计不被覆盖
+    assert finished.proposal_ai_run_audit is not None
+    assert finished.proposal_ai_run_audit.status is AiRunAuditStatus.SUCCESS
+    assert len(provider.calls) == 1
+
+
+def test_complete_mapping_rejection_finishes_failed_and_keeps_draft() -> None:
+    repo = _Repo()
+    _review_session(repo)
+    old_proposal = repo.get("isn_1").proposal
+    # AiService 形状校验通过（宽松），但严格映射因重复 style_id 拒绝
+    bad = ai_proposal(styles=[ai_style(), ai_style()])
+    provider = _FakeProvider(raw_text=json.dumps(bad))
+    service = _service(repo, provider)
+    service.start(session_id="isn_1", expected_version=1, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+    finished = service.complete(
+        session_id="isn_1", expected_version=2, context=editor(),
+        request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
+    )
+    assert finished.status is IntakeSessionStatus.REVIEW
+    assert finished.proposal is old_proposal
+    assert finished.ai_run_audit is not None
+    assert finished.ai_run_audit.status is AiRunAuditStatus.FAILED
+    assert "proposal_mapping_failed" in finished.ai_run_audit.errors
+    assert len(provider.calls) == 1
+
+
+def test_complete_viewer_rejected() -> None:
+    repo = _Repo()
+    _draft_session(repo)
+    provider = _FakeProvider(raw_text=json.dumps(ai_proposal()))
+    service = _service(repo, provider)
+    service.start(session_id="isn_1", expected_version=0, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+    with pytest.raises(PermissionDeniedError):
+        service.complete(
+            session_id="isn_1", expected_version=1, context=viewer(),
+            request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
+        )
+    assert provider.calls == []
+
+
+def test_complete_when_not_running_rejected_before_provider() -> None:
+    repo = _Repo()
+    _draft_session(repo)  # never started
+    provider = _FakeProvider(raw_text=json.dumps(ai_proposal()))
+    service = _service(repo, provider)
+    with pytest.raises(InvalidStateError):
+        service.complete(
+            session_id="isn_1", expected_version=0, context=editor(),
+            request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
+        )
+    assert provider.calls == []
+
+
+def test_complete_request_run_mismatch_rejected() -> None:
+    repo = _Repo()
+    _draft_session(repo)
+    provider = _FakeProvider(raw_text=json.dumps(ai_proposal()))
+    service = _service(repo, provider)
+    service.start(session_id="isn_1", expected_version=0, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+    with pytest.raises(InvalidStateError):
+        service.complete(
+            session_id="isn_1", expected_version=1, context=editor(),
+            request=_request(run_id="run-other"), product_type_key=PT_KEY,
+            adapter_version=ADAPTER,
+        )
+    assert provider.calls == []
+
+
+def test_complete_success_replaces_old_draft() -> None:
+    repo = _Repo()
+    _review_session(repo)
+    old_proposal = repo.get("isn_1").proposal
+    provider = _FakeProvider(raw_text=json.dumps(ai_proposal(name_es="Nueva")))
+    service = _service(repo, provider)
+    service.start(session_id="isn_1", expected_version=1, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+    finished = service.complete(
+        session_id="isn_1", expected_version=2, context=editor(),
+        request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
+    )
+    assert finished.status is IntakeSessionStatus.REVIEW
+    assert finished.proposal is not None
+    assert finished.proposal is not old_proposal  # 整体替换
+    assert finished.proposal.name_es == "Nueva"
+
+
+# ---------------------------------------------------------------------------
+# cancel / 迟到
+# ---------------------------------------------------------------------------
+
+
+def test_cancel_keeps_old_draft_and_records_cancelled() -> None:
+    repo = _Repo()
+    _review_session(repo)
+    old_proposal = repo.get("isn_1").proposal
+    service = _service(repo, _FakeProvider())
+    service.start(session_id="isn_1", expected_version=1, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+    cancelled = service.cancel(
+        session_id="isn_1", expected_version=2, context=editor(), run_id=RUN, at=T2,
+    )
+    assert cancelled.status is IntakeSessionStatus.REVIEW
+    assert cancelled.proposal is old_proposal
+    assert cancelled.ai_run_audit is not None
+    assert cancelled.ai_run_audit.status is AiRunAuditStatus.CANCELLED
+    assert cancelled.version == 3
+
+
+def test_late_complete_after_cancel_rejected_before_provider() -> None:
+    repo = _Repo()
+    _draft_session(repo)
+    provider = _FakeProvider(raw_text=json.dumps(ai_proposal()))
+    service = _service(repo, provider)
+    service.start(session_id="isn_1", expected_version=0, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+    service.cancel(session_id="isn_1", expected_version=1, context=editor(),
+                   run_id=RUN, at=T2)
+    # 迟到 complete：expected_version 仍是运行期版本(1)，当前已 v2 → 版本冲突，
+    # Provider 不被调用，原稿不被覆盖。
+    with pytest.raises(ConflictError):
+        service.complete(
+            session_id="isn_1", expected_version=1, context=editor(),
+            request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
+        )
+    assert provider.calls == []
+    persisted = repo.get("isn_1")
+    assert persisted is not None and persisted.status is IntakeSessionStatus.DRAFT
+    assert persisted.proposal is None
+
+
+def test_cancel_wrong_run_id_rejected() -> None:
+    repo = _Repo()
+    _draft_session(repo)
+    service = _service(repo, _FakeProvider())
+    service.start(session_id="isn_1", expected_version=0, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+    with pytest.raises(InvalidStateError):
+        service.cancel(session_id="isn_1", expected_version=1, context=editor(),
+                       run_id="run-other")
+
+
+def test_cancel_not_running_rejected() -> None:
+    repo = _Repo()
+    _draft_session(repo)  # 从未启动
+    service = _service(repo, _FakeProvider())
+    with pytest.raises(InvalidStateError):
+        service.cancel(session_id="isn_1", expected_version=0, context=editor(),
+                       run_id=RUN)
+
+
+def test_cancel_viewer_rejected() -> None:
+    repo = _Repo()
+    _draft_session(repo)
+    service = _service(repo, _FakeProvider())
+    service.start(session_id="isn_1", expected_version=0, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+    with pytest.raises(PermissionDeniedError):
+        service.cancel(session_id="isn_1", expected_version=1, context=viewer(),
+                       run_id=RUN)
+
+
+def test_complete_cas_conflict_does_not_overwrite_concurrent_state() -> None:
+    repo = _Repo()
+    _draft_session(repo)
+    provider = _FakeProvider(raw_text=json.dumps(ai_proposal()))
+    service = _service(repo, provider)
+    running = service.start(session_id="isn_1", expected_version=0, context=editor(),
+                            profile=_profile(), run_id=RUN, at=T1)
+    # 并发写者已在同 Session 上推进过版本（如另一场域完成的编辑），存储版本漂移。
+    concurrent = review_mod.cancel_ai_run(running, run_id=RUN, at=T2)
+    repo.store_applied(concurrent)
+    with pytest.raises(ConflictError):
+        service.complete(
+            session_id="isn_1", expected_version=1, context=editor(),
+            request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
+        )
+    persisted = repo.get("isn_1")
+    assert persisted is not None and persisted.status is IntakeSessionStatus.DRAFT
+    assert persisted.version == 2  # 不被迟到结果覆盖
+
+
+# ---------------------------------------------------------------------------
+# 公开面安全
+# ---------------------------------------------------------------------------
+
+
+def test_session_repr_never_leaks_raw_text_or_input() -> None:
+    repo = _Repo()
+    _draft_session(repo)
+    provider = _FakeProvider(raw_text=json.dumps({"name_es": "SECRETBODY",
+                                                  "product_key_candidate": "x",
+                                                  "styles": [{"style_id": "s", "name_es": "N",
+                                                              "variants": []}]}))
+    service = _service(repo, provider)
+    started = service.start(session_id="isn_1", expected_version=0,
+                            context=editor(), profile=_profile(), run_id=RUN, at=T1)
+    text = repr(started)
+    assert "SECRETBODY" not in text
+    assert "Zapatilla" not in text
+    assert "<redacted>" in text
+
+
+def test_invalid_timeout_rejected() -> None:
+    repo = _Repo()
+    _draft_session(repo)
+    service = _service(repo, _FakeProvider())
+    service.start(session_id="isn_1", expected_version=0, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+    with pytest.raises(InvalidArgumentError):
+        service.complete(
+            session_id="isn_1", expected_version=1, context=editor(),
+            request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
+            timeout_seconds=0,
+        )
