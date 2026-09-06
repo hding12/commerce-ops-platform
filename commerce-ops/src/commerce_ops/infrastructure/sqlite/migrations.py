@@ -1180,8 +1180,9 @@ END
 # （actor/source/request_id/triggered_by）与 product_key/object_id 只存身份 token
 # （数据库层最小防御：非空、无控制字符与 ASCII 空白）；worker 来源必须携带
 # triggered_by。status 只允许终态 completed/needs_review，needs_review_reason 与
-# 状态配对；occurred_at 为定宽 UTC 文本（非空）。本表**不存**媒体 bytes、路径、
-# basename、Product/Revision 正文、凭证或异常文本。
+# 状态配对；occurred_at 为定宽 UTC 文本（encode_datetime canonical 形状，数据库层
+# 有最小形状 CHECK）。本表**不存**媒体 bytes、路径、basename、Product/Revision 正文、
+# 凭证或异常文本。
 _MEDIA_MUTATIONS_DDL = """
 CREATE TABLE media_mutations (
     mutation_id         TEXT PRIMARY KEY NOT NULL
@@ -1205,8 +1206,7 @@ CREATE TABLE media_mutations (
     -- 64 位小写十六进制：请求规范指纹（重放判定依据）。
     request_fingerprint TEXT NOT NULL
                         CHECK (length(request_fingerprint) = 64
-                               AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),
-    actor               TEXT NOT NULL
+                               AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),    actor               TEXT NOT NULL
                         CHECK (actor <> ''
                                AND actor NOT GLOB
                                    '*[' || char(1) || '-' || char(32)
@@ -1240,8 +1240,16 @@ CREATE TABLE media_mutations (
     needs_review_reason TEXT
                         CHECK (needs_review_reason IS NULL
                                OR needs_review_reason <> ''),
+    -- 定宽 UTC 文本（``_time.encode_datetime`` 产物
+    -- YYYY-MM-DDTHH:MM:SS.ffffff+00:00）。数据库层最小形状防御：GLOB 全串匹配
+    -- 隐含严格长度与 T/小数点/冒号/+00:00 分隔位置及数字占位；月份/日期/时钟的
+    -- 语义范围由写入方编码保证，读侧严格回解校验。
     occurred_at         TEXT NOT NULL
-                        CHECK (occurred_at <> ''),
+                        CHECK (occurred_at GLOB
+                               ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                || '+00:00')),
     -- operation/action 严格映射：media.hero.mutate 只允许冻结八动作；
     -- media.gallery.register 只允许 register（禁止跨家族 action 混写）。
     CHECK ((operation = 'media.hero.mutate'

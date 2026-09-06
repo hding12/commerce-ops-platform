@@ -810,6 +810,7 @@ def test_media_mutations_accepts_valid_terminal_rows(db_path) -> None:
                 product_key="cal-0001",
                 object_id=_HEX64,
                 request_fingerprint="e" * 64,
+                occurred_at="2025-12-31T23:59:59.999999+00:00",
             ),
         )
         # worker 必须带 triggered_by（合法行）。
@@ -893,6 +894,33 @@ def test_media_mutations_accepts_valid_terminal_rows(db_path) -> None:
         }),
         ("empty_reason", {"status": "needs_review", "needs_review_reason": ""}),
         ("null_occurred_at", {"occurred_at": None}),
+        ("empty_occurred_at", {"occurred_at": ""}),
+        ("short_occurred_at", {"occurred_at": _FIXED_TS[:-1]}),
+        ("trailing_occurred_at", {"occurred_at": _FIXED_TS + "0"}),
+        ("space_instead_of_t", {
+            "occurred_at": "2026-01-01 00:00:00.000000+00:00",
+        }),
+        ("lowercase_t", {
+            "occurred_at": "2026-01-01t00:00:00.000000+00:00",
+        }),
+        ("no_microsecond_dot", {
+            "occurred_at": "2026-01-01T00:00:00+00:00",
+        }),
+        ("missing_zone_suffix", {
+            "occurred_at": "2026-01-01T00:00:00.000000",
+        }),
+        ("non_utc_zone_offset", {
+            "occurred_at": "2026-01-01T00:00:00.000000+05:00",
+        }),
+        ("wrong_colon_positions", {
+            "occurred_at": "2026-01-01T00:00:00.000000+0:000",
+        }),
+        ("non_digit_month", {
+            "occurred_at": "2026-ab-01T00:00:00.000000+00:00",
+        }),
+        ("non_digit_micros", {
+            "occurred_at": "2026-01-01T00:00:00.00abcd+00:00",
+        }),
     ],
 )
 def test_media_mutations_rejects_illegal_rows(
@@ -1060,14 +1088,59 @@ def test_hero_source_identity_trigger_rejects_forged_sources(
     assert _count(db_path, _VERSION_TABLE) == 0
 
 
+def test_hero_source_identity_triggers_keep_single_product_predicate(db_path) -> None:
+    """来源身份 trigger 的身份谓词（product_key/object_id）在每条 trigger 的
+    CREATE 语句内恰好出现一次（回归锁：防止重复条件混入造成语义漂移）。"""
+    SQLiteDatabase(db_path).migrate()
+    conn = _raw(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+            " AND name IN ('hero_versions_hero_source_identity_insert',"
+            " 'hero_versions_hero_source_identity_update')"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert {str(row[0]) for row in rows} == {
+        "hero_versions_hero_source_identity_insert",
+        "hero_versions_hero_source_identity_update",
+    }
+    for row in rows:
+        body = str(row[1])
+        assert body.count("product_key = NEW.product_key") == 1, row[0]
+        assert body.count("object_id = NEW.hero_version_id") == 1, row[0]
+
+
+def test_hero_source_product_identity_guard_positive_and_negative(db_path) -> None:
+    """正反例对：同 product/同 object 的 completed create_draft 来源被接受；
+    跨 product（action/status/object 均合法，仅 product 不同）来源被拒绝 ——
+    反例只被 product 谓词拦截，锁定该身份条件必须存在且生效。"""
+    SQLiteDatabase(db_path).migrate()
+    # 正例：台账与版本同 product cal-0001、同 object hv-own → 接受。
+    _insert_raw_media(db_path, mutation_id="mm-own",
+                      object_id="hv-own", idempotency_key="idem-own")
+    _insert_hero_with_source(db_path, "mm-own", hero_version_id="hv-own",
+                             version_name="自身版本", name_key="自身版本")
+    assert _count(db_path, _VERSION_TABLE) == 1
+    # 反例：台账 product = cal-0002（action/status/op/object 均匹配），版本属
+    # cal-0001 → 只有 product 谓词会拒绝。
+    _insert_raw_media(db_path, mutation_id="mm-cross-prod",
+                      product_key="cal-0002", object_id="hv-cross",
+                      idempotency_key="idem-cross-prod")
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_hero_with_source(
+            db_path, "mm-cross-prod", hero_version_id="hv-cross",
+            version_name="跨商品版本", name_key="跨商品版本",
+        )
+    assert _count(db_path, _VERSION_TABLE) == 1
+
+
 def test_hero_source_fk_requires_existing_media_mutation(db_path) -> None:
     """FK：source_hero_mutation_id 必须引用一条已存在 media_mutations 行。"""
     SQLiteDatabase(db_path).migrate()
     with pytest.raises(sqlite3.IntegrityError):
         _insert_hero_with_source(db_path, "mm-missing-0001")
     assert _count(db_path, _VERSION_TABLE) == 0
-
-
 def test_hero_source_unique_limits_one_version_per_media_mutation(db_path) -> None:
     SQLiteDatabase(db_path).migrate()
     mutation_id = _seed_hero_media_source(db_path)
