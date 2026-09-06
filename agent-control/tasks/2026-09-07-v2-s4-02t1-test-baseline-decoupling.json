@@ -1,0 +1,47 @@
+{
+  "task_id": "2026-09-07-v2-s4-02t1-test-baseline-decoupling",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02t1-test-baseline-decoupling",
+  "objective": "修复 commerce-ops 测试对历史 schema 尾版本 8 和旧依赖列表的错误耦合：历史 migration 测试显式锁定自身 era，当前栈测试跟随当前注册表，补齐已批准 Pillow 直接依赖断言。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_product_v1_migration_run_schema.py",
+    "commerce-ops/tests/test_product_apply_schema_migration.py",
+    "commerce-ops/tests/test_intake_schema_migration.py",
+    "commerce-ops/tests/test_sku_schema_migration.py",
+    "commerce-ops/tests/test_sqlite_intake_repository.py",
+    "commerce-ops/tests/test_sqlite_product_v1_migration_repository.py",
+    "commerce-ops/tests/test_product_apply_recovery.py",
+    "commerce-ops/tests/test_product_core_revision_adapter.py",
+    "commerce-ops/tests/test_public_surface.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "commerce-ops/tests/test_sqlite_database.py",
+    "commerce-ops/tests/test_initial_hero_schema_migration.py",
+    "commerce-ops/tests/test_sqlite_gallery_repository.py",
+    "commerce-ops/tests/test_media_mutation_schema.py",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402t1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402t1-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_product_v1_migration_run_schema.py commerce-ops/tests/test_product_apply_schema_migration.py commerce-ops/tests/test_intake_schema_migration.py commerce-ops/tests/test_sku_schema_migration.py commerce-ops/tests/test_sqlite_intake_repository.py commerce-ops/tests/test_sqlite_product_v1_migration_repository.py commerce-ops/tests/test_product_apply_recovery.py commerce-ops/tests/test_product_core_revision_adapter.py commerce-ops/tests/test_public_surface.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、migration 注册表、九个目标测试文件和当前 pyproject；只修测试基线，不修改生产源码、依赖声明或锁文件。",
+    "逐个判断测试语义：验证历史 migration 合同的文件必须通过 autouse monkeypatch 或局部 fixture 显式截取到其权威 era，不把旧测试简单改成期望当前尾版本；验证真实当前 Repository/UoW/恢复栈的测试必须由 get_migrations/current_schema_version 派生当前完整版本，不硬编码 8/9/10。",
+    "历史测试仍逐项冻结自身 migration 名称、checksum、DDL、故障回滚与升级路径；monkeypatch 必须在 fixture 生命周期自动恢复，局部测试切换 era 时不得用 undo 破坏 autouse 边界。",
+    "当前栈测试从空库迁移时断言实际应用完整连续注册表，并继续执行原有行为断言；不得因版本变化跳过测试、删除断言或放宽业务不变量。",
+    "test_product_core_revision_adapter 与 test_public_surface 的 project.dependencies 精确列表必须与当前 pyproject 已批准依赖一致，包含 pillow>=10.0；不得改成集合包含或任意依赖均可。",
+    "全仓检索目标文件中残留的硬编码尾版本 8；只允许明确属于历史 era 的断言存在，并有就近注释/fixture 证明。不得顺带格式化或重写无关测试。",
+    "基线基于当前 main 的 migration 9 开发；完成测试后说明 migration 10 合入时为何仍可稳定运行。只生成一个 allowlist 提交并报告退出码、越界检查及未读取敏感路径声明。"
+  ]
+}
