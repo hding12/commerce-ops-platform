@@ -354,14 +354,62 @@ def test_unmigrated_database_fails_closed(db_path) -> None:
 
 def test_reads_reject_invalid_keys(repo) -> None:
     for value in (None, 123, "", "   ", "bad\x00key"):
+        # product_key 位置：token 级拒绝（reason 随违规形态变化）。
         with pytest.raises(InvalidArgumentError):
             repo.get(value, sha_tag(1))
-        with pytest.raises(InvalidArgumentError):
+        # sha256 位置：统一按严格 64 位小写 hex 拒绝。
+        with pytest.raises(InvalidArgumentError) as exc:
             repo.get(PRODUCT_KEY, value)
+        assert exc.value.details == {"field": "sha256",
+                                     "reason": "invalid_sha256"}
         with pytest.raises(InvalidArgumentError):
             repo.list(value)
     assert repo.get(PRODUCT_KEY, sha_tag(1)) is None
     assert repo.list(PRODUCT_KEY) == ()
+
+
+def test_get_rejects_malformed_sha256_keys_without_touching_storage(
+    database, repo, monkeypatch,
+) -> None:
+    """``get`` 的 sha256 查询键必须严格 64 位小写 hex：短值/长值/大写/非 hex/
+    空/非字符串 → 稳定 ``InvalidArgumentError``（field=sha256,
+    reason=invalid_sha256，不回显输入）；校验在触碰存储前完成（零连接 = 零 SQL
+    读取），合法键仍正常查询。"""
+    calls = {"n": 0}
+    real_connect = database.connect
+
+    def counting_connect():
+        calls["n"] += 1
+        return real_connect()
+
+    monkeypatch.setattr(database, "connect", counting_connect)
+    repo.register(asset())  # 计数代理可用（登记 = 1 次连接）
+    assert calls["n"] == 1
+    calls["n"] = 0
+    bad_keys = [
+        "0" * 63,          # 短值
+        "0" * 65,          # 长值
+        "A" + "0" * 63,    # 大写
+        "0" * 62 + "zz",   # 非 hex
+        "g" + "0" * 63,    # 非 hex
+        "",                 # 空
+        "   ",              # 纯空白
+        None,
+        123,
+    ]
+    for bad in bad_keys:
+        with pytest.raises(InvalidArgumentError) as exc:
+            repo.get(PRODUCT_KEY, bad)  # type: ignore[arg-type]
+        assert exc.value.details == {"field": "sha256",
+                                     "reason": "invalid_sha256"}
+        public = json.dumps(exc.value.to_public(), ensure_ascii=False)
+        assert set(exc.value.to_public()) == {"code", "message", "details"}
+        if isinstance(bad, str) and bad:
+            assert bad not in public, f"invalid sha256 error echoed {bad!r}"
+    # 非法键全部在触碰存储前被拒绝（零 SQL 读取）；合法键仍可查询。
+    assert calls["n"] == 0
+    assert repo.get(PRODUCT_KEY, sha_tag(1)) == asset()
+    assert calls["n"] == 1
 
 
 def test_register_rejects_non_asset_argument(repo, database) -> None:
@@ -981,12 +1029,14 @@ def test_corrupt_facts_rows_fail_closed_on_get_and_list(
             repo.get(PRODUCT_KEY, tag)
         _assert_corrupt(exc.value)
         _purge_tag_rows(db_path, tag)
-    # 大写 sha 的关联/事实（绕过 CHECK）→ 事实查不到（存储为大写，全局事实为
-    # 小写）→ 读取既有大写关联缺失对应小写事实 → corrupt（不静默当不存在）。
+    # 大写 sha 的关联/事实（绕过 CHECK）：``get`` 的查询键现经严格 64 位小写 hex
+    # 校验（大写直接 InvalidArgumentError，见公共面测试），因此该篡改行只能经
+    # ``list`` 整 Product 解码暴露——关联行 sha 为大写而全局事实为小写，事实查找
+    # 缺失 → corrupt（不静默当不存在、不静默跳过）。
     _insert_facts(db_path, sha256="a" + "0" * 63)
     _insert_assoc(db_path, sha256="A" + "0" * 63, ignore_checks=True)
     with pytest.raises(CommerceOpsError) as exc:
-        repo.get(PRODUCT_KEY, "A" + "0" * 63)
+        repo.list(PRODUCT_KEY)
     _assert_corrupt(exc.value)
 
 

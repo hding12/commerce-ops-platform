@@ -12,7 +12,9 @@
   **缺失全局事实（孤儿关联行）**等一律 fail-closed 为稳定 ``ConfigurationError``
   （reason ``corrupt_stored_record``），不猜测、不静默归一化，公开错误不回显行值。
   ``list`` 固定 ``created_at`` 升序、相同时按 ``sha256`` 升序（确定性），返回不可变
-  tuple；空 = 该 Product 尚无素材。
+  tuple；空 = 该 Product 尚无素材。查询键在触碰存储前稳定校验：``product_key`` 按
+  token 规则，``get`` 的 ``sha256`` 按**严格 64 位小写 hex**（违规一律稳定
+  ``InvalidArgumentError``，零 SQL 读取）。
 - **写路径**（``register``）：单个 ``SQLiteDatabase.transaction``（``BEGIN
   IMMEDIATE``）内确定性处理，任一步失败整体回滚：
   - 新 ``(product_key, sha256)`` 且全局事实不存在 → **先登记全局事实**再登记
@@ -142,6 +144,29 @@ def _clean_key(value: object, *, field: str) -> str:
         raise _invalid(field, "control_characters",
                        f"{field} must not contain control characters")
     return stripped
+
+
+#: sha256 查询键的稳定拒绝 reason（与 ProductGalleryAsset 构造校验同值）。
+_REASON_INVALID_SHA256 = "invalid_sha256"
+
+
+def _require_sha256_query_key(value: object) -> str:
+    """``get`` 的 sha256 查询键：必须严格 64 位小写十六进制（与素材构造规则
+    同值；长度错/大写/非 hex/空/控制字符/非字符串一律拒绝）。
+
+    在触碰存储前完成校验（零 SQL 读取），错误稳定 ``InvalidArgumentError``
+    （details 只含 field=sha256/reason=invalid_sha256，不回显输入值）。
+    """
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(ch not in "0123456789abcdef" for ch in value)
+    ):
+        raise _invalid(
+            "sha256", _REASON_INVALID_SHA256,
+            "sha256 query key must be 64 lowercase hex characters",
+        )
+    return value
 
 
 # ---------------------------------------------------------------- schema 门禁
@@ -337,9 +362,14 @@ class SQLiteProductGalleryRepository:
     # ------------------------------------------------------------ get
 
     def get(self, product_key: object, sha256: object) -> ProductGalleryAsset | None:
-        """按 ``(product_key, sha256)`` 精确定位一条素材；不存在返回 None。"""
+        """按 ``(product_key, sha256)`` 精确定位一条素材；不存在返回 None。
+
+        ``product_key`` 经 token 校验；``sha256`` 查询键经**严格 64 位小写 hex**
+        校验（长度错/大写/非 hex 等一律稳定 ``InvalidArgumentError``，触碰存储
+        前拒绝、零 SQL 读取）。
+        """
         cleaned_product = _clean_key(product_key, field="product_key")
-        cleaned_sha = _clean_key(sha256, field="sha256")
+        cleaned_sha = _require_sha256_query_key(sha256)
         conn = self._database.connect()
         try:
             _require_schema(conn)
