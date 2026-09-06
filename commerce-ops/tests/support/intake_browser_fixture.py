@@ -145,8 +145,24 @@ DEMO_USERS: dict[str, Role] = {
 #: 合成 CSRF secret（仅本 fixture 进程内有效）。
 FIXTURE_CSRF_SECRET = "s3-04d3-intake-browser-fixture-secret-0123456789abcdef"
 
+#: fixture 服务只允许监听回环地址（拒绝 0.0.0.0 / localhost / 主机名等；fail-closed）。
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+
 #: 确定性合成媒体内容（media bytes 前缀；media_id 参与哈希）。
 _JPEG_SIGNATURE = b"\xff\xd8"
+
+
+def validate_loopback_host(host: object) -> str:
+    """校验监听地址**只允许回环**（``127.0.0.1`` / ``::1``）。
+
+    任何其它 host（含 ``0.0.0.0``、``localhost``、主机名）在启动前抛
+    ``ValueError`` fail-closed —— fixture 承诺只监听回环，绝不绑定公网接口。
+    """
+    if not isinstance(host, str) or host.strip() not in LOOPBACK_HOSTS:
+        raise ValueError(
+            "the fixture server host must be loopback-only (127.0.0.1 or ::1)"
+        )
+    return host.strip()
 
 
 def _synthetic_media_bytes(media_id: str) -> bytes:
@@ -718,19 +734,22 @@ def run_fixture_server(
 ) -> None:
     """启动合成 Intake Web 服务（仅回环；供真实浏览器验收）。
 
-    用法（真实浏览器验收入口）：
+    ``host`` 只接受 ``127.0.0.1`` / ``::1``（其它值启动前 ``ValueError``
+    fail-closed；CLI 的 ``--host`` 同样受限）。用法（真实浏览器验收入口）：
 
     .. code-block:: console
 
         uv run --project commerce-ops python \\
             commerce-ops/tests/support/intake_browser_fixture.py --port 8877
     """
+    host = validate_loopback_host(host)
     composition = build_fixture_composition(ai_delay_seconds=ai_delay_seconds)
     app = build_fixture_app(
         composition,
         scheduler=None,  # 默认进程内线程调度器（演示 AI 状态条）
         allowed_hosts={
             f"127.0.0.1:{port}",
+            f"[::1]:{port}",
             f"localhost:{port}",
             "testserver",
         },
@@ -746,7 +765,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="S3-04 Intake Web 合成 fixture（内存状态；仅监听回环）"
     )
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        choices=sorted(LOOPBACK_HOSTS),
+        help="监听地址：仅允许回环 127.0.0.1 或 ::1（缺省 127.0.0.1）",
+    )
     parser.add_argument("--port", type=int, default=8877)
     parser.add_argument("--actor", default="bob", help="演示身份（DEMO_USERS 之一）")
     parser.add_argument("--ai-delay", type=float, default=1.2, help="合成 AI 演示延迟秒数")

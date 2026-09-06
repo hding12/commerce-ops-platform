@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import sys
 import time
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from commerce_ops.application.contracts.errors import ConfigurationError
@@ -422,8 +424,6 @@ def test_viewer_read_only_and_write_rejected_through_composed_app() -> None:
 
 
 def test_illegal_scheduler_and_services_combinations_fail_closed() -> None:
-    import pytest
-
     composition = fixture.build_fixture_composition()
 
     # scheduler 无 services → 构造期 ConfigurationError（整组关闭不被绕过）。
@@ -558,3 +558,146 @@ def test_public_composition_surface_and_static_js_packaging() -> None:
     assert "templates/*.html" in data_section
     assert "static/css/*.css" in data_section
     assert "static/js/*.js" in data_section
+
+
+# ---------------------------------------------------------------------------
+# 非法组合在 FastAPI 构造 / 任何路由注册之前被纯校验拦截（验收修正点 1）
+# ---------------------------------------------------------------------------
+
+
+def test_illegal_combos_never_construct_fastapi_nor_register_routes(monkeypatch: Any) -> None:
+    import commerce_ops.web.app as app_module
+
+    # 若 create_app 在 Intake 组合校验前就实例化 FastAPI，替换类会立即失败。
+    constructed: list[str] = []
+
+    def _exploding_fastapi(*args: Any, **kwargs: Any) -> Any:
+        constructed.append("fastapi")
+        raise AssertionError("FastAPI must not be constructed for illegal intake combos")
+
+    monkeypatch.setattr(app_module, "FastAPI", _exploding_fastapi)
+
+    # scheduler 无 services
+    with pytest.raises(ConfigurationError) as exc:
+        _plain_app(intake_ai_scheduler=object())
+    assert exc.value.details == {
+        "field": "intake_ai_scheduler",
+        "reason": "intake_services_required",
+    }
+    # services 非 IntakeApiServices
+    with pytest.raises(ConfigurationError) as exc:
+        _plain_app(intake_services=object())
+    assert exc.value.details == {
+        "field": "intake_services",
+        "reason": "dependency_invalid",
+    }
+    # services 存在但 scheduler 无 schedule 方法
+    composition = fixture.build_fixture_composition()
+
+    class _BrokenScheduler:
+        pass
+
+    with pytest.raises(ConfigurationError) as exc:
+        fixture.build_fixture_app(composition, scheduler=_BrokenScheduler())
+    assert exc.value.details == {
+        "field": "intake_ai_scheduler",
+        "reason": "dependency_invalid",
+    }
+    # FastAPI 构造路径（含随后任何 include_router/mount）一次都未发生。
+    assert constructed == []
+
+
+def test_valid_combo_still_constructs_the_app(monkeypatch: Any) -> None:
+    """正控：合法组合确实构造 FastAPI（证明上一用例不是因校验误伤而通过）。"""
+    import commerce_ops.web.app as app_module
+
+    real_fastapi = app_module.FastAPI
+    constructed: list[str] = []
+
+    def _recording_fastapi(*args: Any, **kwargs: Any) -> Any:
+        constructed.append("fastapi")
+        return real_fastapi(*args, **kwargs)
+
+    monkeypatch.setattr(app_module, "FastAPI", _recording_fastapi)
+    composition = fixture.build_fixture_composition()
+    app = fixture.build_fixture_app(
+        composition,
+        scheduler=fixture.InlineAiScheduler(complete=composition.generation_complete),
+        trusted_proxy_hosts=set(TRUSTED),
+        allowed_hosts=set(ALLOWED),
+    )
+    assert constructed == ["fastapi"]
+    with client_for(app, "bob") as client:
+        assert client.get("/intake").status_code == 200
+        assert client.get("/healthz").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# fixture 只监听回环：非法 host 启动前 fail-closed（验收修正点 2）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    ["0.0.0.0", "localhost", "example.com", "127.0.0.2", "", "[::1]", "127.0.0.1:8877"],
+)
+def test_fixture_host_validation_rejects_non_loopback(bad_host: str) -> None:
+    with pytest.raises(ValueError):
+        fixture.validate_loopback_host(bad_host)
+
+
+def test_fixture_host_validation_accepts_loopback_only() -> None:
+    assert fixture.validate_loopback_host("127.0.0.1") == "127.0.0.1"
+    assert fixture.validate_loopback_host("::1") == "::1"
+    assert fixture.LOOPBACK_HOSTS == frozenset({"127.0.0.1", "::1"})
+
+
+def test_run_fixture_server_rejects_non_loopback_before_startup(monkeypatch: Any) -> None:
+    """非法 host 在构造 app / 拉起 uvicorn 之前被拦截（fail-closed）。"""
+
+    class _FakeUvicorn:
+        def __init__(self) -> None:
+            self.runs: list[tuple[str, int]] = []
+
+        def run(self, app: Any, *, host: str, port: int, log_level: str) -> None:
+            self.runs.append((host, port))
+            raise AssertionError("uvicorn must not start for a non-loopback host")
+
+    fake = _FakeUvicorn()
+    monkeypatch.setitem(sys.modules, "uvicorn", fake)
+    with pytest.raises(ValueError):
+        fixture.run_fixture_server(host="0.0.0.0", port=8877)
+    assert fake.runs == []
+
+
+def test_run_fixture_server_accepts_loopback_host_and_reaches_uvicorn(monkeypatch: Any) -> None:
+    """正控：回环 host 通过校验并到达 uvicorn.run（不真实绑定端口）。"""
+
+    class _FakeUvicorn:
+        def __init__(self) -> None:
+            self.runs: list[tuple[str, int]] = []
+
+        def run(self, app: Any, *, host: str, port: int, log_level: str) -> None:
+            self.runs.append((host, port))
+            raise SystemExit(0)  # 中止，避免真实监听
+
+    fake = _FakeUvicorn()
+    monkeypatch.setitem(sys.modules, "uvicorn", fake)
+    with pytest.raises(SystemExit):
+        fixture.run_fixture_server(host="127.0.0.1", port=8899, ai_delay_seconds=0.0)
+    assert fake.runs == [("127.0.0.1", 8899)]
+
+    with pytest.raises(SystemExit):
+        fixture.run_fixture_server(host="::1", port=8901, ai_delay_seconds=0.0)
+    assert fake.runs[-1] == ("::1", 8901)
+
+
+def test_fixture_cli_rejects_non_loopback_host() -> None:
+    with pytest.raises(SystemExit) as exc:
+        fixture._parse_args(["--host", "0.0.0.0"])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        fixture._parse_args(["--host", "localhost"])
+    assert exc.value.code == 2
+    args = fixture._parse_args(["--host", "::1", "--port", "8902"])
+    assert args.host == "::1" and args.port == 8902

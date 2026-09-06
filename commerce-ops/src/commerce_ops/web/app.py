@@ -13,8 +13,9 @@ S3-04D3 显式组合装配（本模块是唯一装配点，不复制 Application
 - ``intake_services``（``IntakeApiServices``）缺省为 None → Intake **整组关闭**：
   页面 router 与 ``create_intake_router`` 都不注册，既有 Web 行为不变。
 - ``intake_services`` 注入时**同时**注册 Intake 页面 router 与 API router
-  （避免只挂页面或只挂 API 的半启用状态）；全部参数校验先于任何注册，非法组合
-  在注册之前抛 ``ConfigurationError``（fail-closed，不返回半启用 app）。
+  （避免只挂页面或只挂 API 的半启用状态）；组合校验（纯函数
+  ``_validate_intake_composition``）在 **FastAPI 构造与任何 include_router /
+  mount 之前**完成，非法组合抛 ``ConfigurationError`` fail-closed。
 - ``intake_ai_scheduler`` 只能随 ``intake_services`` 使用；缺省用
   ``create_intake_router`` 的进程内线程调度器，其线程**只在实际 AI start 成功
   后**（``schedule``）创建，构造与 create_app 均无线程/网络副作用。
@@ -65,6 +66,36 @@ def _validate_collection(values: Any, label: str) -> None:
             raise ConfigurationError(
                 f"{label} entries must be non-empty strings",
                 details={"field": label, "reason": "invalid"},
+            )
+
+
+def _validate_intake_composition(
+    intake_services: IntakeApiServices | None,
+    intake_ai_scheduler: IntakeAiScheduler | None,
+) -> None:
+    """S3-04D3：Intake 组合校验（纯函数，零副作用）。
+
+    必须在 FastAPI 构造与任何 ``include_router`` / ``mount`` **之前**调用：任何
+    非法组合在此抛稳定 ``ConfigurationError``，保证非法 build 不会进入 app 构造
+    与路由注册路径（fail-closed，不产生半启用 app，也不触发构造副作用）。
+    """
+    if intake_services is None and intake_ai_scheduler is not None:
+        raise ConfigurationError(
+            "intake_ai_scheduler requires intake_services; refusing a scheduler-only build",
+            details={"field": "intake_ai_scheduler", "reason": "intake_services_required"},
+        )
+    if intake_services is not None:
+        if not isinstance(intake_services, IntakeApiServices):
+            raise ConfigurationError(
+                "intake_services must be an IntakeApiServices bundle",
+                details={"field": "intake_services", "reason": "dependency_invalid"},
+            )
+        if intake_ai_scheduler is not None and not callable(
+            getattr(intake_ai_scheduler, "schedule", None)
+        ):
+            raise ConfigurationError(
+                "intake_ai_scheduler must expose a schedule(*, job, context) method",
+                details={"field": "intake_ai_scheduler", "reason": "dependency_invalid"},
             )
 
 
@@ -126,8 +157,12 @@ def create_app(
       进程内线程调度器（线程只在 AI start 成功后创建）。
     - 只注入 ``intake_ai_scheduler``（services 缺省）→ ``ConfigurationError``
       fail-closed；``intake_ai_scheduler`` 无 ``schedule`` 方法或
-      ``intake_services`` 非 ``IntakeApiServices`` 同理在注册前拒绝。
+      ``intake_services`` 非 ``IntakeApiServices`` 同理拒绝。
+
+    全部 Intake 组合校验由 ``_validate_intake_composition`` 在 **FastAPI 构造与
+    任何 include_router/mount 之前**完成（非法 build 不进入路由注册路径）。
     """
+    _validate_intake_composition(intake_services, intake_ai_scheduler)
     _validate_collection(trusted_proxy_hosts, "trusted_proxy_hosts")
     _validate_collection(allowed_hosts, "allowed_hosts")
 
@@ -160,26 +195,9 @@ def create_app(
     app.include_router(pages.router)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 
-    # -- S3-04D3：Intake 显式组合装配（缺省整组关闭；先校验后注册，防半启用） --
-    if intake_services is None and intake_ai_scheduler is not None:
-        raise ConfigurationError(
-            "intake_ai_scheduler requires intake_services; refusing a scheduler-only build",
-            details={"field": "intake_ai_scheduler", "reason": "intake_services_required"},
-        )
+    # -- S3-04D3：Intake 显式组合装配（校验已在 FastAPI 构造前完成） --------
+    # 进入本段即代表组合合法：Intake 页面与 API 同时挂载（不半启用）。
     if intake_services is not None:
-        if not isinstance(intake_services, IntakeApiServices):
-            raise ConfigurationError(
-                "intake_services must be an IntakeApiServices bundle",
-                details={"field": "intake_services", "reason": "dependency_invalid"},
-            )
-        if intake_ai_scheduler is not None and not callable(
-            getattr(intake_ai_scheduler, "schedule", None)
-        ):
-            raise ConfigurationError(
-                "intake_ai_scheduler must expose a schedule(*, job, context) method",
-                details={"field": "intake_ai_scheduler", "reason": "dependency_invalid"},
-            )
-        # 全部校验通过后才注册：Intake 页面与 API 同时挂载（不半启用）。
         app.include_router(intake_pages_router)
         app.include_router(create_intake_router(intake_services, ai_scheduler=intake_ai_scheduler))
     return app
