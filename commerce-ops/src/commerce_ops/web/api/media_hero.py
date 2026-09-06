@@ -31,9 +31,11 @@
   ``CommerceOpsError`` **原样**交由既有统一错误处理器安全输出（本层不捕获、不
   ``repr``、不输出路径 / 底层异常 / 输入原值）；成功 JSON 恒为 ``{data: ...}``。
 - **结果 fail-closed**：只接受 ``HeroVersionView`` 且经 ``to_public()`` 投影；坏
-  返回类型 / 坏元素 / 身份漂移（detail 返回的 ``hero_version_id`` 与已清洗请求
-  不一致）/ ``to_public`` 非 object，一律抛稳定 ``InvalidStateError``
-  （reason ``service_result_invalid``），不投影错误数据。
+  返回类型 / 坏元素 / ``to_public`` 非 object，一律抛稳定 ``InvalidStateError``
+  （reason ``service_result_invalid``）。**身份复核**：列表逐项确认
+  ``product_key`` 与请求一致，详情确认 ``hero_version_id`` 与 ``product_key``
+  均与已清洗请求一致（任一漂移 → 同一 ``InvalidStateError``），不投影跨 Product
+  或错误 URL 下的版本，值不回显。
 
 本模块**不注册到 ``web.app`` / ``web.api``**；组合装配阶段由 Codex 显式
 ``app.include_router(create_hero_query_router(query=...))``。
@@ -160,11 +162,17 @@ def _require_public_object(value: object) -> dict[str, Any]:
     return dict(value)
 
 
-def _project_listing(value: object) -> list[dict[str, Any]]:
+def _project_listing(value: object, *, product_key: str) -> list[dict[str, Any]]:
     """``Sequence[HeroVersionView]`` → ``to_public`` 数组；违约稳定 fail-closed。
 
-    坏返回类型（非 Sequence）或任一坏元素（非 ``HeroVersionView``）或任一元素
-    ``to_public`` 非 object → 统一 ``InvalidStateError``；通过则按原顺序逐项投影。
+    - 坏返回类型（非 Sequence）或任一坏元素（非 ``HeroVersionView``）→
+      ``InvalidStateError``（field ``hero_query``）；
+    - **身份复核**：任一元素 ``product_key`` 与已清洗请求不一致（跨 Product
+      漂移）→ ``InvalidStateError``（field ``product_key``），防止跨商品列表
+      泄露；
+    - 任一元素 ``to_public`` 非 object → ``InvalidStateError``。
+
+    通过则按原顺序逐项投影。
     """
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
         raise _invalid_state(field="hero_query")
@@ -172,23 +180,31 @@ def _project_listing(value: object) -> list[dict[str, Any]]:
     for item in value:
         if not isinstance(item, HeroVersionView):
             raise _invalid_state(field="hero_query")
+        if item.product_key != product_key:
+            raise _invalid_state(field="product_key")
         items.append(_require_public_object(item.to_public()))
     return items
 
 
-def _project_detail(value: object, *, hero_version_id: str) -> dict[str, Any]:
+def _project_detail(
+    value: object, *, product_key: str, hero_version_id: str,
+) -> dict[str, Any]:
     """``HeroVersionView`` → ``to_public`` object；类型违约/身份漂移 fail-closed。
 
-    - 返回类型非 ``HeroVersionView`` → ``InvalidStateError``；
-    - 返回视图的 ``hero_version_id`` 与已清洗请求不一致（身份漂移）→
-      ``InvalidStateError``（field ``hero_version_id``），防止在错误 URL 下投影
-      另一版本；
-    - ``to_public`` 非 object → ``InvalidStateError``。
+    - 返回类型非 ``HeroVersionView`` → ``InvalidStateError``（field
+      ``hero_query``）；
+    - **身份复核**：返回视图的 ``hero_version_id`` 与已清洗请求不一致（field
+      ``hero_version_id``）**或** ``product_key`` 与请求不一致（field
+      ``product_key``，同 version_id 但跨 Product）→ ``InvalidStateError``，
+      防止在错误 URL / 错误 Product 下投影另一版本；
+    - ``to_public`` 非 object → ``InvalidStateError``（field ``hero_query``）。
     """
     if not isinstance(value, HeroVersionView):
         raise _invalid_state(field="hero_query")
     if value.hero_version_id != hero_version_id:
         raise _invalid_state(field="hero_version_id")
+    if value.product_key != product_key:
+        raise _invalid_state(field="product_key")
     return _require_public_object(value.to_public())
 
 
@@ -258,7 +274,7 @@ def create_hero_query_router(query: object) -> APIRouter:
     ) -> Response:
         key = _require_product_key(product_key)
         listing = query_service.list(key, ctx)
-        return _json_data(_project_listing(listing))
+        return _json_data(_project_listing(listing, product_key=key))
 
     # -- GET 单个版本详情（只读；READ / Product 存在性由 Application 判定） ----
 
@@ -271,7 +287,8 @@ def create_hero_query_router(query: object) -> APIRouter:
         key = _require_product_key(product_key)
         version_id = _require_hero_version_id(hero_version_id)
         view = query_service.get(key, version_id, ctx)
-        return _json_data(_project_detail(view, hero_version_id=version_id))
+        return _json_data(_project_detail(
+            view, product_key=key, hero_version_id=version_id))
 
     return router
 

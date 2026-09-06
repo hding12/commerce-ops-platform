@@ -474,6 +474,36 @@ def test_list_bad_return_type_and_bad_element_fail_closed() -> None:
     assert_error_json(resp, code="invalid_state", reason="service_result_invalid")
 
 
+def test_list_cross_product_element_drift_fails_closed() -> None:
+    """列表含属其它 Product 的版本 → 跨 Product 漂移稳定 fail-closed。"""
+    class CrossProductQuery(RecordingQuery):
+        def list(self, product_key: object, context: object) -> object:
+            self.list_calls.append((product_key, context))
+            return (make_view(hero_version_id=_VERSION_1, product_key=KEY),
+                    make_view(hero_version_id=_VERSION_2, product_key=KEY_2))
+
+    app = build_app(query=CrossProductQuery())
+    with client(app, "alice") as c:
+        resp = c.get(list_url())  # 请求 KEY
+    details = assert_error_json(resp, code="invalid_state",
+                                reason="service_result_invalid")
+    assert details["field"] == "product_key"
+    # 漂移 Product key / 版本 id 不回显；但稳定 reason 存在。
+    assert KEY_2 not in resp.text
+    assert _VERSION_2 not in resp.text
+    assert "service_result_invalid" in resp.text
+
+    # 全量同 Product 仍正常返回。
+    ok = RecordingQuery(
+        versions=(make_view(hero_version_id=_VERSION_1, product_key=KEY),
+                  make_view(hero_version_id=_VERSION_2, product_key=KEY)))
+    app = build_app(query=ok)
+    with client(app, "alice") as c:
+        resp = c.get(list_url())
+    assert resp.status_code == 200
+    assert [v["product_key"] for v in resp.json()["data"]] == [KEY, KEY]
+
+
 def test_list_element_to_public_non_object_fails_closed() -> None:
     class NonObjectElementQuery(RecordingQuery):
         def list(self, product_key: object, context: object) -> object:
@@ -538,6 +568,25 @@ def test_detail_identity_drift_fails_closed_without_echo() -> None:
         resp = c.get(detail_url(version_id=requested))
     assert resp.status_code == 200
     assert resp.json()["data"]["hero_version_id"] == requested
+
+
+def test_detail_same_version_id_cross_product_drift_fails_closed() -> None:
+    """同 version_id 但返回属其它 Product → 跨 Product 漂移稳定 fail-closed。"""
+    requested = _VERSION_1
+    other_product = KEY_2
+    # hero_version_id 与请求一致，但 product_key 属另一 Product → product_key 漂移。
+    query = RecordingQuery(
+        get_view=make_view(hero_version_id=requested, product_key=other_product))
+    app = build_app(query=query)
+    with client(app, "alice") as c:
+        resp = c.get(detail_url(version_id=requested))  # 请求 KEY + _VERSION_1
+    details = assert_error_json(resp, code="invalid_state",
+                                reason="service_result_invalid")
+    assert details["field"] == "product_key"
+    assert other_product not in resp.text
+    assert requested not in resp.text
+    assert "HeroVersionView" not in resp.text
+    assert len(query.get_calls) == 1
 
 
 # ---------------------------------------------------------------------------
