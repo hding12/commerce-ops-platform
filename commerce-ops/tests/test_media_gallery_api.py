@@ -487,6 +487,39 @@ def test_read_unknown_format_fails_closed_without_bytes() -> None:
     assert len(query.read_calls) == 1
 
 
+def test_read_sha_identity_drift_fails_closed_without_bytes_or_echo() -> None:
+    """query.read 返回的 sha 与请求已清洗 sha 不一致 → fail-closed（Identity 漂移）。
+
+    任何 bytes 访问/返回前拒绝；错误只含稳定 reason，不把错误 SHA 或内容回显。
+    """
+    requested = sha_tag(4)          # 请求路径上的合法 sha
+    drifted = sha_tag(5)            # 服务返回的另一个合法 sha（漂移）
+    query = RecordingQuery(read_content=MediaContent(
+        sha256=drifted, image_format="jpeg", content=MARKER_BYTES))
+    app = build_app(query=query)
+    with client(app, "alice") as c:
+        resp = c.get(f"{gallery_url()}/{requested}")
+    details = assert_error_json(resp, code="invalid_state",
+                                reason="service_result_invalid")
+    assert details["field"] == "sha256"
+    # 无 bytes / 内容 / 漂移身份回显；底层对象不进响应。
+    assert "RAW-MARKER" not in resp.text
+    assert drifted not in resp.text
+    assert requested not in resp.text
+    assert "MediaContent" not in resp.text
+    assert len(query.read_calls) == 1
+    # 一致的 sha 仍正常返回。
+    match_query = RecordingQuery(read_content=MediaContent(
+        sha256=requested, image_format="jpeg", content=MARKER_BYTES))
+    app = build_app(query=match_query)
+    with client(app, "alice") as c:
+        resp = c.get(f"{gallery_url()}/{requested}")
+    assert resp.status_code == 200
+    assert resp.content == MARKER_BYTES
+    assert resp.headers["etag"] == f'"{requested}"'
+
+
+
 def test_read_malformed_product_key_is_404_before_service() -> None:
     query = RecordingQuery(read_content=MediaContent(
         sha256=sha_tag(1), image_format="jpeg", content=b"x"))

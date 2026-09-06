@@ -489,6 +489,14 @@ def create_gallery_router(
         key = _require_product_key(product_key)
         asset_sha = _require_sha256(sha256)
         content = _require_media_content(query_service.read(key, asset_sha, ctx))
+        # 身份 fail-closed：内容寻址结果必须与请求中已清洗 sha 完全一致；漂移时
+        # 在任何 bytes 访问/返回之前拒绝（不回显错误 SHA 或内容）。
+        if content.sha256 != asset_sha:
+            raise InvalidStateError(
+                _MSG_DEPENDENCY,
+                details={"field": "sha256",
+                         "reason": _REASON_SERVICE_RESULT_INVALID},
+            )
         content_type = _CONTENT_TYPE_BY_FORMAT.get(content.image_format)
         if content_type is None:
             # 白名单外格式：fail-closed，不输出 bytes / 格式正文到 JSON。
