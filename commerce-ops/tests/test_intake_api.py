@@ -81,9 +81,15 @@ from commerce_ops.application.intake.compile import (
 from commerce_ops.application.intake.contracts import (
     AiRunAudit,
     AiRunAuditStatus,
+    Confidence,
+    ControlledValue,
+    DraftStyle,
+    DraftVariant,
+    EvidenceItem,
     IntakeSession,
     IntakeSessionRepository,
     IntakeSessionStatus,
+    ProposalDimension,
     ProposalDraft,
 )
 from commerce_ops.application.intake.workflow_ai import (
@@ -383,8 +389,9 @@ def _review_session(
     errors: tuple[str, ...] = (),
     warnings: tuple[str, ...] = (),
     ai_audit: AiRunAudit | None = None,
+    proposal: ProposalDraft | None = None,
 ) -> IntakeSession:
-    proposal = _mapped_proposal(errors=errors, warnings=warnings, ai_run_id=RUN)
+    resolved = proposal if proposal is not None else _mapped_proposal(errors=errors, warnings=warnings, ai_run_id=RUN)
     audit = ai_audit if ai_audit is not None else _success_audit(raw=MARKER_RAW)
     now = utc_now()
     return IntakeSession(
@@ -393,12 +400,59 @@ def _review_session(
         input_manifest_json=_manifest_bytes(),
         status=IntakeSessionStatus.REVIEW,
         version=version,
-        proposal=proposal,
+        proposal=resolved,
         ai_run_audit=audit,
         proposal_ai_run_audit=_success_audit(),
         input_text="Zapatilla deportiva roja.",
         created_at=now - timedelta(minutes=2),
         updated_at=now,
+    )
+
+
+def _dimension_audit_proposal() -> ProposalDraft:
+    """va-1 的 color 已被人工改为 azul：保留 AI 原建议 + 置信度 + 依据 + 警告。
+
+    构造时 color ``current != original_ai_value`` 且 ``manually_edited=True``
+    （满足 ProposalDimension 结构不变量），供公开投影审计字段断言。
+    """
+    base = _mapped_proposal()
+    style = base.styles[0]
+    variant = style.variants[0]
+    new_variant = DraftVariant(
+        variant_id=variant.variant_id,
+        review_name=variant.review_name,
+        color_dimension=ProposalDimension(
+            current=ControlledValue(code="azul", label_es="Azul"),
+            original_ai_value=ControlledValue(code="black", label_es="Negro"),
+            confidence=Confidence.LOW,
+            evidence=(EvidenceItem("image", "src_dim_1", "主图可见该颜色。"),),
+            warning_codes=("w_dim_low_confidence",),
+            manually_edited=True,
+        ),
+        size_dimension=variant.size_dimension,
+        fields=variant.fields,
+        hero_media_ids=variant.hero_media_ids,
+        detail_media_ids=variant.detail_media_ids,
+    )
+    new_style = DraftStyle(
+        style_id=style.style_id,
+        name_es=style.name_es,
+        fields=style.fields,
+        variants=tuple(new_variant if v.variant_id == variant.variant_id else v for v in style.variants),
+    )
+    return ProposalDraft(
+        ai_run_id=base.ai_run_id,
+        product_type_key=base.product_type_key,
+        adapter_version=base.adapter_version,
+        product_key_candidate=base.product_key_candidate,
+        name_es=base.name_es,
+        initial_hero_version_name=base.initial_hero_version_name,
+        product_fields=base.product_fields,
+        styles=tuple(new_style if s.style_id == style.style_id else s for s in base.styles),
+        unused_media_ids=base.unused_media_ids,
+        warnings=base.warnings,
+        errors=base.errors,
+        generated_at=base.generated_at,
     )
 
 
@@ -855,6 +909,24 @@ def test_review_projection_is_complete_and_sanitized() -> None:
         variant = proposal["styles"][0]["variants"][0]
         assert variant["variant_id"] == "va-1"
         assert variant["hero_media_ids"] == ["m-0001"]
+        # color/size 公开投影：current/original_ai_value/confidence/evidence/
+        # warning_codes/manually_edited（AI 映射稿未人工编辑，无置信度/依据/警告）。
+        assert variant["color"] == {
+            "current": {"code": "black", "label_es": "Negro"},
+            "original_ai_value": {"code": "black", "label_es": "Negro"},
+            "confidence": None,
+            "evidence": [],
+            "warning_codes": [],
+            "manually_edited": False,
+        }
+        assert variant["size"] == {
+            "current": {"code": "s", "label_es": "S"},
+            "original_ai_value": {"code": "s", "label_es": "S"},
+            "confidence": None,
+            "evidence": [],
+            "warning_codes": [],
+            "manually_edited": False,
+        }
         assert data["diagnostics"] == {"errors": ["missing_hero_media"], "warnings": ["low_confidence"]}
         for marker in (MARKER_MANIFEST, MARKER_RAW, MARKER_CREDENTIAL, MARKER_INTERNAL_URL, "staging_relative_path"):
             assert marker not in resp.text
@@ -1891,3 +1963,179 @@ def test_intake_api_surface_exported() -> None:
 
     assert create_intake_router is not None
     assert IntakeApiServices is not None
+
+
+# ---------------------------------------------------------------------------
+# Variant color/size 维度人工编辑 API（Codex follow-up #3；透传 + 严格形状）
+# ---------------------------------------------------------------------------
+
+
+def test_review_edit_variant_color_passthrough_exact_payload() -> None:
+    """edit_variant_color 纯透传：variant_id 为现有对象点击目标，不派生新内部 ID。"""
+    services = Services()
+    services.repo.create(_review_session())
+    app = _build(services)
+    with _client(app, "bob") as client:
+        resp = _post_json(
+            client,
+            f"/api/v1/intake/sessions/{SID}/review/actions",
+            {"expected_version": 2, "action": "edit_variant_color",
+             "params": {"variant_id": "va-1", "current": {"code": "azul", "label_es": "Azul"}}},
+            _write_headers(app, "bob", idem="rev-color"),
+        )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["status"] == "review"
+    assert data["version"] == 3
+    color = data["proposal"]["styles"][0]["variants"][0]["color"]
+    assert color["current"] == {"code": "azul", "label_es": "Azul"}
+    assert color["original_ai_value"] == {"code": "black", "label_es": "Negro"}
+    assert color["confidence"] is None
+    assert color["manually_edited"] is True
+    command = services.review.calls[0]
+    assert isinstance(command, ReviewCommand)
+    assert command.action is ReviewAction.EDIT_VARIANT_COLOR
+    assert command.params == {"variant_id": "va-1", "current": {"code": "azul", "label_es": "Azul"}}
+    assert command.expected_version == 2
+    assert command.context.actor == "bob"
+
+
+def test_review_edit_variant_size_clear_passthrough_exact_payload() -> None:
+    """edit_variant_size current=null：清空为不适用，保留 AI 原建议。"""
+    services = Services()
+    services.repo.create(_review_session())
+    app = _build(services)
+    with _client(app, "bob") as client:
+        resp = _post_json(
+            client,
+            f"/api/v1/intake/sessions/{SID}/review/actions",
+            {"expected_version": 2, "action": "edit_variant_size",
+             "params": {"variant_id": "va-1", "current": None}},
+            _write_headers(app, "bob", idem="rev-size-clear"),
+        )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["version"] == 3
+    size = data["proposal"]["styles"][0]["variants"][0]["size"]
+    assert size["current"] is None
+    assert size["original_ai_value"] == {"code": "s", "label_es": "S"}
+    assert size["manually_edited"] is True
+    command = services.review.calls[0]
+    assert command.action is ReviewAction.EDIT_VARIANT_SIZE
+    assert command.params == {"variant_id": "va-1", "current": None}
+
+
+def test_review_dimension_projection_audit_fields_after_manual_edit() -> None:
+    """公开投影完整输出维度审计字段且不泄漏路径 / raw / 内部版本。"""
+    services = Services()
+    services.repo.create(_review_session(proposal=_dimension_audit_proposal()))
+    services.media.register(SID, _session_assets())
+    app = _build(services)
+    with _client(app, "alice") as client:
+        resp = client.get(f"/api/v1/intake/sessions/{SID}")
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        color = data["proposal"]["styles"][0]["variants"][0]["color"]
+        assert color == {
+            "current": {"code": "azul", "label_es": "Azul"},
+            "original_ai_value": {"code": "black", "label_es": "Negro"},
+            "confidence": "low",
+            "evidence": [{"evidence_type": "image", "source_id": "src_dim_1", "summary_zh": "主图可见该颜色。"}],
+            "warning_codes": ["w_dim_low_confidence"],
+            "manually_edited": True,
+        }
+        assert color["current"] != color["original_ai_value"]
+        # 维度对象自身不含 adapter_version / 路径 / raw / manifest 原文。
+        color_text = json.dumps(color, ensure_ascii=False)
+        for marker in ("adapter_version", "staging_relative_path", "raw_sha256"):
+            assert marker not in color_text
+        for marker in (MARKER_MANIFEST, MARKER_RAW, MARKER_CREDENTIAL, MARKER_INTERNAL_URL,
+                       "staging_relative_path", "raw_sha256"):
+            assert marker not in resp.text
+        # adapter_version 是 Proposal 顶层标识（Product Type 选项内部值仍不公开）。
+        proposal = data["proposal"]
+        assert proposal["adapter_version"] == ADAPTER
+        assert data["product_types"] == [
+            {"product_type_key": PT_KEY, "label_es": "Calzas deportivas"},
+            {"product_type_key": PT_KEY_2, "label_es": "Lámina decorativa"},
+        ]
+
+
+def test_review_dimension_actions_reject_bad_current_shapes_before_io() -> None:
+    """严格形状：额外键 / 缺键 / 错误类型 / 非法 token 在 Session IO 前 400。"""
+    cases: list[tuple[str, dict[str, Any], str]] = [
+        ("edit_variant_color", {"variant_id": "va-1", "current": {"code": "azul", "label_es": "Azul", "x": "boom"}}, "unknown_param"),
+        ("edit_variant_color", {"variant_id": "va-1", "current": {"code": "azul"}}, "missing_param"),
+        ("edit_variant_color", {"variant_id": "va-1", "current": {"label_es": "Azul"}}, "missing_param"),
+        ("edit_variant_color", {"variant_id": "va-1", "current": "azul"}, "invalid_type"),
+        ("edit_variant_color", {"variant_id": "va-1", "current": ["azul"]}, "invalid_type"),
+        ("edit_variant_color", {"variant_id": "va-1", "current": 7}, "invalid_type"),
+        ("edit_variant_color", {"variant_id": "va-1", "current": {"code": 7, "label_es": "Azul"}}, "invalid_type"),
+        ("edit_variant_color", {"variant_id": "va-1", "current": {"code": "Azul oscuro", "label_es": "Azul"}}, "invalid_token"),
+        ("edit_variant_color", {"variant_id": "va-1"}, "missing_param"),
+        ("edit_variant_size", {"current": {"code": "m", "label_es": "M"}}, "missing_param"),
+        ("edit_variant_size", {"variant_id": "va-1", "current": {"code": "m", "label_es": "M"}, "scope": "variant"}, "unknown_param"),
+    ]
+    for index, (action, params, reason) in enumerate(cases):
+        services = Services()
+        services.repo.create(_review_session())
+        app = _build(services)
+        gets_before = services.repo.gets
+        with _client(app, "bob", raise_server_exceptions=False) as client:
+            resp = _post_json(
+                client,
+                f"/api/v1/intake/sessions/{SID}/review/actions",
+                {"expected_version": 2, "action": action, "params": params},
+                _write_headers(app, "bob", idem=f"rev-dim-bad-{index}"),
+            )
+        assert resp.status_code == 400, (action, params, resp.text)
+        err = resp.json()["error"]
+        assert err["code"] == "invalid_argument", (action, params, err)
+        assert err["details"]["reason"] == reason, (action, params, err)
+        assert "KeyError" not in resp.text
+        assert "boom" not in resp.text and "Azul oscuro" not in resp.text
+        assert services.review.calls == []
+        assert services.repo.gets == gets_before  # 校验先于任何 Session IO
+
+
+def test_review_dimension_action_viewer_rejected_before_any_io() -> None:
+    """Viewer 维度编辑：纯能力预检先于 Service 调用 / ID 派生 / repo IO。"""
+    services = Services()
+    services.repo.create(_review_session())
+    app = _build(services)
+    gets_before = services.repo.gets
+    with _client(app, "alice") as client:
+        err = _error(
+            client,
+            "post",
+            f"/api/v1/intake/sessions/{SID}/review/actions",
+            json={"expected_version": 2, "action": "edit_variant_color",
+                  "params": {"variant_id": "va-1", "current": {"code": "azul", "label_es": "Azul"}}},
+            headers=_write_headers(app, "alice", idem="rev-dim-viewer"),
+        )
+        assert err["code"] == "forbidden"
+        assert err["details"]["reason"] == "product_write_required"
+    assert services.review.calls == []
+    assert services.product_types.calls == 0
+    assert services.repo.gets == gets_before  # 零 repository IO
+
+
+def test_review_dimension_action_version_conflict_is_409() -> None:
+    """expected_version 漂移 → 409 version_mismatch（零保存，原样抛回）。"""
+    services = Services()
+    services.repo.create(_review_session())
+    app = _build(services)
+    with _client(app, "bob") as client:
+        err = _error(
+            client,
+            "post",
+            f"/api/v1/intake/sessions/{SID}/review/actions",
+            json={"expected_version": 1, "action": "edit_variant_color",
+                  "params": {"variant_id": "va-1", "current": {"code": "azul", "label_es": "Azul"}}},
+            headers=_write_headers(app, "bob", idem="rev-dim-version"),
+        )
+        assert err["code"] == "conflict"
+        assert err["details"]["reason"] == "version_mismatch"
+    assert services.review.calls == []
+    stored = services.repo.get(SID)
+    assert stored is not None and stored.version == 2

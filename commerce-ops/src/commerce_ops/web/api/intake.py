@@ -21,6 +21,11 @@ GET 媒体端点（全部位于 ``/api/v1/intake`` 前缀下）：
   ``split_variant`` 只收**现有** ``variant_id`` / ``new_review_name`` / 可选媒体
   列表。新 ``style_id`` / ``variant_id`` 由 (actor, Idempotency-Key) 域隔离
   确定性派生后再构造 ``ReviewCommand``。其余动作严格透传白名单参数。
+  ``edit_variant_color`` / ``edit_variant_size``（Codex follow-up #3）为**纯透传**
+  动作：只收**现有** ``variant_id`` + ``current``（null = 清空为不适用，或恰含
+  ``code``/``label_es`` 的对象），**不派生新内部 ID**；``current`` 的严格形状 /
+  内容校验由 Application（``IntakeReviewService`` 的 ``_ACTION_SPECS``）在 Session
+  IO 前执行。
 - ``POST /sessions/{session_id}/validate``：确定性校验刷新（B6）。
 - ``POST /sessions/{session_id}/apply``：提交入库。本层构造真实
   ``IntakeSubmissionCommand``（B5 合同）并**恰调用一次**
@@ -86,6 +91,7 @@ from commerce_ops.application.contracts import (
 )
 from commerce_ops.application.intake.contracts import (
     Confidence,
+    ControlledValue,
     DraftStyle,
     DraftVariant,
     EvidenceItem,
@@ -874,16 +880,30 @@ def _variant_to_public(variant: DraftVariant) -> dict[str, Any]:
     }
 
 
+def _controlled_to_public(value: ControlledValue | None) -> dict[str, Any] | None:
+    """受控值公开形状：``{code, label_es}``；None（不适用）→ null。"""
+    if value is None:
+        return None
+    return {"code": value.code, "label_es": value.label_es}
+
+
 def _dimension_to_public(dimension: ProposalDimension | None) -> dict[str, Any] | None:
-    """color / size 维度：None（不适用）→ null；否则返回当前受控选择。"""
+    """color / size 维度公开投影（Codex follow-up #3）。
+
+    None（维度不适用）→ null；否则固定键：``current``（当前受控选择；人工清空
+    为不适用时为 null）、``original_ai_value``（AI 原始建议；从“不适用”人工设置
+    时为 null）、``confidence`` / ``evidence`` / ``warning_codes``（AI 审核元数据，
+    人工编辑后保留）与 ``manually_edited``。不输出路径 / manifest 原文 /
+    raw text / 内部版本。
+    """
     if dimension is None:
         return None
-    current = dimension.current
     return {
-        "current": (
-            {"code": current.code, "label_es": current.label_es} if current is not None else None
-        ),
+        "current": _controlled_to_public(dimension.current),
+        "original_ai_value": _controlled_to_public(dimension.original_ai_value),
         "confidence": dimension.confidence.value if dimension.confidence is not None else None,
+        "evidence": [_evidence_to_public(item) for item in dimension.evidence],
+        "warning_codes": list(dimension.warning_codes),
         "manually_edited": dimension.manually_edited,
     }
 

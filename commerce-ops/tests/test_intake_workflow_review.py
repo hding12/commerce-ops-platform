@@ -39,11 +39,13 @@ from commerce_ops.application.intake import (
     AiRunAudit,
     AiRunAuditStatus,
     Confidence,
+    ControlledValue,
     DraftStyle,
     DraftVariant,
     EvidenceItem,
     IntakeSession,
     IntakeSessionStatus,
+    ProposalDimension,
     ProposalDraft,
     ProposalField,
 )
@@ -303,6 +305,59 @@ def _style_of(proposal: ProposalDraft, style_id: str) -> Any:
     raise AssertionError(f"style {style_id} not found")
 
 
+def _controlled(code: str, label_es: str) -> ControlledValue:
+    return ControlledValue(code=code, label_es=label_es)
+
+
+def _ai_color_dimension() -> ProposalDimension:
+    """未人工编辑的 AI color 建议（含置信度/依据/警告样例）。"""
+    value = _controlled("rojo", "Rojo")
+    return ProposalDimension(
+        current=value,
+        original_ai_value=value,
+        confidence=Confidence.MEDIUM,
+        evidence=(EvidenceItem("image", "src_dim_rojo", "主图可见红色。"),),
+        warning_codes=("w_dim_low_confidence",),
+        manually_edited=False,
+    )
+
+
+def _dimension_proposal() -> ProposalDraft:
+    """基线 proposal 且 va_1 已带 AI color 建议（size 维度不适用）。"""
+    base = _proposal()
+    style = base.styles[0]
+    variant = style.variants[0]
+    new_variant = DraftVariant(
+        variant_id=variant.variant_id,
+        review_name=variant.review_name,
+        color_dimension=_ai_color_dimension(),
+        size_dimension=None,
+        fields=variant.fields,
+        hero_media_ids=variant.hero_media_ids,
+        detail_media_ids=variant.detail_media_ids,
+    )
+    new_style = DraftStyle(
+        style_id=style.style_id,
+        name_es=style.name_es,
+        fields=style.fields,
+        variants=(new_variant,) + style.variants[1:],
+    )
+    return ProposalDraft(
+        ai_run_id=base.ai_run_id,
+        product_type_key=base.product_type_key,
+        adapter_version=base.adapter_version,
+        product_key_candidate=base.product_key_candidate,
+        name_es=base.name_es,
+        initial_hero_version_name=base.initial_hero_version_name,
+        product_fields=base.product_fields,
+        styles=(new_style,) + base.styles[1:],
+        unused_media_ids=base.unused_media_ids,
+        warnings=base.warnings,
+        errors=base.errors,
+        generated_at=base.generated_at,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 公开面与构造校验
 # ---------------------------------------------------------------------------
@@ -313,8 +368,9 @@ def test_action_whitelist_string_tokens_are_stable():
         "edit_field", "edit_product_name", "edit_product_key_candidate",
         "edit_initial_hero_version_name", "create_style", "rename_style",
         "delete_style", "create_variant", "rename_variant", "delete_variant",
-        "move_variant", "merge_variants", "split_variant", "assign_media",
-        "unassign_media", "reorder_media", "reorder_unused_media",
+        "move_variant", "merge_variants", "split_variant",
+        "edit_variant_color", "edit_variant_size",
+        "assign_media", "unassign_media", "reorder_media", "reorder_unused_media",
         "switch_product_type", "refresh_validation",
     }
     assert {member.value for member in ReviewAction} == expected
@@ -774,3 +830,223 @@ def test_review_transition_is_the_unique_backing_state_machine():
     assert _TRANSITIONS[ReviewAction.SWITCH_PRODUCT_TYPE] is review_mod.switch_product_type
     assert _TRANSITIONS[ReviewAction.EDIT_FIELD] is review_mod.edit_field
     assert _TRANSITIONS[ReviewAction.MERGE_VARIANTS] is review_mod.merge_variants
+    assert _TRANSITIONS[ReviewAction.EDIT_VARIANT_COLOR] is review_mod.edit_variant_color
+    assert _TRANSITIONS[ReviewAction.EDIT_VARIANT_SIZE] is review_mod.edit_variant_size
+
+
+# ---------------------------------------------------------------------------
+# Variant color/size 维度人工编辑（Codex follow-up #3；正向 + fail-closed）
+# ---------------------------------------------------------------------------
+
+
+def test_edit_variant_color_sets_dimension_from_not_applicable():
+    repo = _FakeSessions(); repo.seed(review_session())
+    updated = _service(repo).execute(make_command(
+        action=ReviewAction.EDIT_VARIANT_COLOR,
+        params={"variant_id": "va_2", "current": {"code": "rojo", "label_es": "Rojo"}},
+        session=repo.current("isn-0001")))
+    assert updated.version == 4
+    assert repo.save_count == 1
+    dim = _variant_of(updated.proposal, "va_2").color_dimension
+    assert dim is not None
+    assert dim.current == _controlled("rojo", "Rojo")
+    assert dim.original_ai_value is None  # 从“不适用”人工设置：无 AI 原建议
+    assert dim.confidence is None
+    assert dim.manually_edited is True
+
+
+def test_edit_variant_size_sets_dimension_from_not_applicable():
+    repo = _FakeSessions(); repo.seed(review_session())
+    updated = _service(repo).execute(make_command(
+        action=ReviewAction.EDIT_VARIANT_SIZE,
+        params={"variant_id": "va_2", "current": {"code": "m", "label_es": "M"}},
+        session=repo.current("isn-0001")))
+    assert updated.version == 4
+    assert repo.save_count == 1
+    dim = _variant_of(updated.proposal, "va_2").size_dimension
+    assert dim is not None
+    assert dim.current == _controlled("m", "M")
+    assert dim.original_ai_value is None
+    assert dim.manually_edited is True
+
+
+def test_edit_variant_color_keeps_ai_original_and_audit_fields():
+    """人工改 current 后保留 AI 原建议 / 置信度 / 依据 / 警告 / manual 标记。"""
+    repo = _FakeSessions(); repo.seed(review_session(proposal=_dimension_proposal()))
+    updated = _service(repo).execute(make_command(
+        action=ReviewAction.EDIT_VARIANT_COLOR,
+        params={"variant_id": "va_1", "current": {"code": "azul", "label_es": "Azul"}},
+        session=repo.current("isn-0001")))
+    assert updated.version == 4
+    assert repo.save_count == 1
+    dim = _variant_of(updated.proposal, "va_1").color_dimension
+    assert dim.current == _controlled("azul", "Azul")
+    assert dim.original_ai_value == _controlled("rojo", "Rojo")  # AI 原建议保留
+    assert dim.confidence is Confidence.MEDIUM
+    assert dim.evidence == (EvidenceItem("image", "src_dim_rojo", "主图可见红色。"),)
+    assert dim.warning_codes == ("w_dim_low_confidence",)
+    assert dim.manually_edited is True
+
+
+def test_edit_variant_color_clear_to_not_applicable_keeps_ai_original():
+    repo = _FakeSessions(); repo.seed(review_session(proposal=_dimension_proposal()))
+    updated = _service(repo).execute(make_command(
+        action=ReviewAction.EDIT_VARIANT_COLOR,
+        params={"variant_id": "va_1", "current": None},
+        session=repo.current("isn-0001")))
+    assert updated.version == 4
+    assert repo.save_count == 1
+    dim = _variant_of(updated.proposal, "va_1").color_dimension
+    assert dim.current is None  # 清空为不适用
+    assert dim.original_ai_value == _controlled("rojo", "Rojo")
+    assert dim.manually_edited is True
+
+
+def test_edit_variant_dimension_duplicate_value_rejected_zero_save():
+    repo = _FakeSessions(); repo.seed(review_session(proposal=_dimension_proposal()))
+    with pytest.raises(InvalidArgumentError) as exc:
+        _service(repo).execute(make_command(
+            action=ReviewAction.EDIT_VARIANT_COLOR,
+            params={"variant_id": "va_1", "current": {"code": "rojo", "label_es": "Rojo"}},
+            session=repo.current("isn-0001")))
+    assert exc.value.details["reason"] == "dimension_unchanged"
+    assert repo.current("isn-0001").version == 3
+    assert repo.save_count == 0
+
+
+def test_edit_variant_dimension_clear_when_already_not_applicable_rejected_zero_save():
+    repo = _FakeSessions(); repo.seed(review_session())
+    with pytest.raises(InvalidArgumentError) as exc:
+        _service(repo).execute(make_command(
+            action=ReviewAction.EDIT_VARIANT_COLOR,
+            params={"variant_id": "va_2", "current": None},
+            session=repo.current("isn-0001")))
+    assert exc.value.details["reason"] == "dimension_unchanged"
+    assert repo.current("isn-0001").version == 3
+    assert repo.save_count == 0
+
+
+def test_edit_variant_dimension_unknown_variant_rejected_zero_save():
+    repo = _FakeSessions(); repo.seed(review_session())
+    with pytest.raises(NotFoundError) as exc:
+        _service(repo).execute(make_command(
+            action=ReviewAction.EDIT_VARIANT_SIZE,
+            params={"variant_id": "va_missing", "current": {"code": "m", "label_es": "M"}},
+            session=repo.current("isn-0001")))
+    assert exc.value.details["reason"] == "unknown_variant"
+    assert repo.current("isn-0001").version == 3
+    assert repo.save_count == 0
+
+
+def test_edit_variant_dimension_viewer_denied_before_session_io_zero_save():
+    repo = _FakeSessions(); repo.seed(review_session())
+    gets_before = repo.get_count
+    with pytest.raises(PermissionDeniedError) as exc:
+        _service(repo).execute(make_command(
+            action=ReviewAction.EDIT_VARIANT_COLOR,
+            params={"variant_id": "va_1", "current": {"code": "rojo", "label_es": "Rojo"}},
+            session=repo.current("isn-0001"), context=_viewer_context()))
+    assert exc.value.details["reason"] == "product_write_required"
+    assert repo.get_count == gets_before
+    assert repo.save_count == 0
+    assert repo.current("isn-0001").version == 3
+
+
+def test_edit_variant_dimension_version_mismatch_zero_save():
+    repo = _FakeSessions(); repo.seed(review_session())
+    with pytest.raises(ConflictError) as exc:
+        _service(repo).execute(make_command(
+            action=ReviewAction.EDIT_VARIANT_SIZE,
+            params={"variant_id": "va_1", "current": {"code": "m", "label_es": "M"}},
+            session=repo.current("isn-0001"), expected_version=2))
+    assert exc.value.details["reason"] == "version_mismatch"
+    assert repo.current("isn-0001").version == 3
+    assert repo.save_count == 0
+
+
+@pytest.mark.parametrize("current", [
+    {"code": "rojo", "label_es": "Rojo", "extra": "boom"},  # 额外键
+    {"code": "rojo"},                                        # 缺 label_es
+    {"label_es": "Rojo"},                                    # 缺 code
+    "rojo",                                                  # 非对象（字符串）
+    ["rojo"],                                                # 非对象（列表）
+    42,                                                      # 非对象（数字）
+    True,                                                    # 非对象（布尔）
+    {"code": 7, "label_es": "Rojo"},                         # code 类型错误
+    {"code": "ROJO rojo", "label_es": "Rojo"},               # 非法 code token（空白）
+    {"code": "rojo", "label_es": "   "},                     # 空 label_es
+    {"code": "rojo", "label_es": "x" * 3000},                # label_es 过长
+])
+def test_edit_variant_color_rejects_bad_current_shapes_zero_save(current):
+    repo = _FakeSessions(); repo.seed(review_session())
+    with pytest.raises(InvalidArgumentError) as exc:
+        _service(repo).execute(make_command(
+            action=ReviewAction.EDIT_VARIANT_COLOR,
+            params={"variant_id": "va_2", "current": current},
+            session=repo.current("isn-0001")))
+    details = exc.value.details
+    assert details["reason"] in {
+        "unknown_param", "missing_param", "invalid_type", "invalid_token", "empty", "too_long",
+    }
+    assert repo.current("isn-0001").version == 3
+    assert repo.save_count == 0
+    text = f"{exc.value}{details}"
+    assert "boom" not in text and "ROJO rojo" not in text
+
+
+def test_edit_variant_dimension_missing_required_keys_fail_zero_save():
+    repo = _FakeSessions(); repo.seed(review_session())
+    for params in (
+        {},  # 缺 variant_id + current
+        {"variant_id": "va_1"},  # 缺 current
+        {"current": {"code": "rojo", "label_es": "Rojo"}},  # 缺 variant_id
+    ):
+        with pytest.raises(InvalidArgumentError) as exc:
+            _service(repo).execute(make_command(
+                action=ReviewAction.EDIT_VARIANT_COLOR, params=params,
+                session=repo.current("isn-0001")))
+        assert exc.value.details["reason"] == "missing_param"
+        assert repo.save_count == 0
+    assert repo.current("isn-0001").version == 3
+
+
+def test_edit_variant_dimension_wrong_variant_id_type_fail_zero_save():
+    repo = _FakeSessions(); repo.seed(review_session())
+    with pytest.raises(InvalidArgumentError) as exc:
+        _service(repo).execute(make_command(
+            action=ReviewAction.EDIT_VARIANT_COLOR,
+            params={"variant_id": 42, "current": {"code": "rojo", "label_es": "Rojo"}},
+            session=repo.current("isn-0001")))
+    assert exc.value.details["reason"] == "invalid_type"
+    assert repo.save_count == 0
+
+
+def test_edit_variant_dimension_error_does_not_echo_value():
+    repo = _FakeSessions(); repo.seed(review_session())
+    secret = f"valor-dim-secreto-{SECRET_MARKER}"
+    with pytest.raises(InvalidArgumentError) as exc:
+        _service(repo).execute(make_command(
+            action=ReviewAction.EDIT_VARIANT_COLOR,
+            params={"variant_id": "va_1", "current": {"code": "rojo", "label_es": secret, "leak": secret}},
+            session=repo.current("isn-0001")))
+    text = f"{exc.value}{exc.value.details}"
+    assert secret not in text
+    assert repo.save_count == 0
+
+
+def test_edit_variant_size_dimension_spec_uses_exactly_two_params():
+    # 维度动作只接受 variant_id + current：其余键（含 evidence/confidence/scope 等）一律拒绝。
+    repo = _FakeSessions(); repo.seed(review_session())
+    for extra in (
+        {"evidence": [], "confidence": "high"},
+        {"scope": "variant"},
+        {"original_ai_value": {"code": "m", "label_es": "M"}},
+    ):
+        params = {"variant_id": "va_1", "current": {"code": "m", "label_es": "M"}}
+        params.update(extra)
+        with pytest.raises(InvalidArgumentError) as exc:
+            _service(repo).execute(make_command(
+                action=ReviewAction.EDIT_VARIANT_SIZE, params=params,
+                session=repo.current("isn-0001")))
+        assert exc.value.details["reason"] == "unknown_param"
+        assert repo.save_count == 0

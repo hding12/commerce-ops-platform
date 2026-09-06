@@ -31,6 +31,11 @@ Apply 不经过本模块，继续直接使用既有 ``IntakeApplyService``（S3-
   （``edit_field`` / ``edit_product_name`` / ``edit_product_key_candidate`` /
   ``edit_initial_hero_version_name``）。
 - Style / Variant 结构编辑：创建 / 重命名 / 删除 / 移动 / 显式合并 / 拆分。
+- Variant color / size 维度人工编辑（``edit_variant_color`` /
+  ``edit_variant_size``）：``params`` 严格为 ``variant_id`` + ``current``，
+  其中 ``current`` 只能是 ``null``（清空为不适用）或**恰含** ``code`` /
+  ``label_es`` 的对象（解析为 ``ControlledValue``）；AI 原始建议 / 依据 /
+  置信度 / 警告 / ``manually_edited`` 由 ``review`` 领域函数保留。
 - 媒体编辑：主图 / 详情图分配（assign）、解绑（unassign）、角色内排序
   （reorder）、未采用素材排序（reorder_unused）。
 - ``switch_product_type``（进入 NEEDS_REGENERATION，禁止 Apply）与
@@ -43,11 +48,13 @@ infrastructure / web / worker / SQLite / 渠道实现，不读取环境变量与
 
 冻结取舍（Codex 验收时可复核）：
 
-- 本模块**不暴露** Variant color/size 维度编辑（``edit_variant_color`` /
-  ``edit_variant_size``）与 AI Run / Apply / abandon / clear_input_text 等
-  生命周期动作 —— S3-04 审核动作白名单当前只覆盖「结构 / 字段 / 媒体编辑与
-  验证」，生命周期与 Apply 分别由既有 AI 编排与 ``IntakeApplyService`` 承担；
-  维度编辑等扩展须由 Codex 显式授权再加入白名单。
+- Variant color / size 维度编辑（``edit_variant_color`` /
+  ``edit_variant_size``，Codex follow-up #3）已由 Codex 显式授权加入白名单；
+  ``current`` 只表达「当前唯一受控选择或清空为不适用」，证据 / 置信度 /
+  警告码不随本动作改写，由 ``review`` 领域函数保留。
+- 本模块**不暴露** AI Run / Apply / abandon / clear_input_text 等生命周期
+  动作 —— 生命周期与 Apply 分别由既有 AI 编排与 ``IntakeApplyService``
+  承担。
 """
 
 from __future__ import annotations
@@ -69,6 +76,7 @@ from commerce_ops.application.contracts import (
 
 from . import review
 from .contracts import (
+    ControlledValue,
     IntakeSession,
     IntakeSessionRepository,
     _clean_non_negative_int,
@@ -140,6 +148,9 @@ class ReviewAction(StrEnum):
     MOVE_VARIANT = "move_variant"
     MERGE_VARIANTS = "merge_variants"
     SPLIT_VARIANT = "split_variant"
+    # Variant color / size 维度人工编辑（唯一受控选择；Codex follow-up #3）
+    EDIT_VARIANT_COLOR = "edit_variant_color"
+    EDIT_VARIANT_SIZE = "edit_variant_size"
     # 媒体编辑
     ASSIGN_MEDIA = "assign_media"
     UNASSIGN_MEDIA = "unassign_media"
@@ -166,10 +177,14 @@ def _coerce_action(value: object) -> ReviewAction:
 # 动作参数 schema 与解析（静态表；未知/多余/缺参/类型错误一律拒绝）
 # ---------------------------------------------------------------------------
 
-#: 参数类型标注：单值字符串 / 非负整数 / 字符串列表
+#: 参数类型标注：单值字符串 / 非负整数 / 字符串列表 / null 或 {code,label_es} 受控对象
 _STR = "str"
 _INT = "int"
 _STR_LIST = "str_list"
+_CVALUE = "cvalue"
+
+#: ``current`` 受控对象的允许键（**恰含** code + label_es；额外键一律拒绝）。
+_CONTROLLED_CURRENT_KEYS = frozenset({"code", "label_es"})
 
 #: ``_ACTION_SPECS``：action -> {参数名 -> (必填, 类型)}。只允许这里声明的参数；
 #: 参数名与 ``review`` 过渡函数关键字一致，解析后原样（或轻量类型校验后）转发。
@@ -206,6 +221,14 @@ _ACTION_SPECS: Mapping[ReviewAction, Mapping[str, tuple[bool, str]]] = {
         "new_review_name": (True, _STR),
         "move_hero_media": (False, _STR_LIST),
         "move_detail_media": (False, _STR_LIST),
+    },
+    ReviewAction.EDIT_VARIANT_COLOR: {
+        "variant_id": (True, _STR),
+        "current": (True, _CVALUE),
+    },
+    ReviewAction.EDIT_VARIANT_SIZE: {
+        "variant_id": (True, _STR),
+        "current": (True, _CVALUE),
     },
     ReviewAction.ASSIGN_MEDIA: {
         "media_id": (True, _STR),
@@ -260,11 +283,37 @@ def _require_str_list(value: object, field: str) -> list[str]:
     return items
 
 
+def _require_controlled_or_null(value: object, field: str) -> ControlledValue | None:
+    """``current`` 参数：``null``（= 清空为不适用）或恰含 ``code``/``label_es`` 的对象。
+
+    对象形状严格（fail-closed，不回显值）：非 null 非对象（str/bytes/列表/数字 /
+    布尔）→ ``invalid_type``；对象内额外键 → ``unknown_param``；缺 ``code`` 或
+    ``label_es`` → ``missing_param``；``code``/``label_es`` 的字符串 token /
+    文本合法性由 ``ControlledValue`` 构造器校验（``invalid_token`` / ``empty`` /
+    ``control_characters`` 等）。解析成功返回不可变 ``ControlledValue``（供
+    ``review.edit_variant_color`` / ``edit_variant_size`` 使用），``null`` 返回
+    ``None``。
+    """
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, Mapping):
+        raise _invalid(
+            field, _REASON_INVALID_TYPE, f"{field} must be null or an object with code and label_es"
+        )
+    for key in value:
+        if key not in _CONTROLLED_CURRENT_KEYS:
+            raise _invalid(field, _REASON_UNKNOWN_PARAM, f"{field} accepts only the code and label_es keys")
+    if "code" not in value or "label_es" not in value:
+        raise _invalid(field, _REASON_MISSING_PARAM, f"{field} requires both the code and label_es keys")
+    return ControlledValue(code=value["code"], label_es=value["label_es"])
+
+
 def _parse_params(action: ReviewAction, params: Mapping[str, object]) -> dict[str, object]:
     """按 ``_ACTION_SPECS`` 严格校验并返回可传给过渡函数的参数字典。
 
     白名单外的任何键 → ``unknown_param``；缺必填键 → ``missing_param``；
-    类型不符 → ``invalid_type``。一律在调用过渡函数前拒绝，不回显值。
+    类型不符 → ``invalid_type``；``current`` 受控对象形状/内容非法同样在调用
+    过渡函数前拒绝（``_require_controlled_or_null``）。一律不回显值。
     """
     spec = _ACTION_SPECS.get(action)
     if spec is None:  # pragma: no cover - ReviewAction 与 schema 必须同步；防御
@@ -285,6 +334,8 @@ def _parse_params(action: ReviewAction, params: Mapping[str, object]) -> dict[st
             cleaned[name] = _require_string(value, name)
         elif kind is _INT:
             cleaned[name] = _require_int(value, name)
+        elif kind is _CVALUE:
+            cleaned[name] = _require_controlled_or_null(value, name)
         else:  # _STR_LIST
             cleaned[name] = _require_str_list(value, name)
     return cleaned
@@ -310,6 +361,8 @@ _TRANSITIONS: Mapping[ReviewAction, Callable[..., IntakeSession]] = {
     ReviewAction.MOVE_VARIANT: review.move_variant,
     ReviewAction.MERGE_VARIANTS: review.merge_variants,
     ReviewAction.SPLIT_VARIANT: review.split_variant,
+    ReviewAction.EDIT_VARIANT_COLOR: review.edit_variant_color,
+    ReviewAction.EDIT_VARIANT_SIZE: review.edit_variant_size,
     ReviewAction.ASSIGN_MEDIA: review.assign_media,
     ReviewAction.UNASSIGN_MEDIA: review.unassign_media,
     ReviewAction.REORDER_MEDIA: review.reorder_media,
