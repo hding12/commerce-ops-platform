@@ -2,9 +2,15 @@
 
 覆盖（真实 tmp_path SQLite + 显式迁移；确定性小规模故障注入与线程，无 fuzz）：
 
-- 公共面与纪律：``HeroVersionRepository`` 为 runtime_checkable Port，SQLite
-  Adapter 满足该 Protocol 并经 ``infrastructure.sqlite`` 公共面导出；Port 模块
-  AST 导入审计（无 sqlite3/os/pathlib/io/环境变量）。
+- 公共面与纪律：``HeroVersionRepository`` 为 runtime_checkable Port 并经
+  ``application.media`` 公共面导出（``__all__`` 声明，与 product/intake/audit
+  Port 导出惯例一致）；``SQLiteHeroVersionRepository`` 满足该 Protocol 并经
+  ``infrastructure.sqlite`` 公共面导出；Port 模块 AST 导入审计（无 sqlite3 /
+  os / pathlib / io / 环境变量）。
+- 探测故障传播：create_draft / save 的存在性探测与 IntegrityError 后分类探测的
+  sqlite3 故障**向外传播**并映射为固定 ``ConfigurationError``（
+  ``storage_failure``，不回显底层正文），绝不把真实存储故障误分类为
+  不存在/冲突。
 - 确定性读取：``get`` / 按 product_key 的 ``list``；绑定按领域 canonical
   variant_id 顺序返回（不受物理行序/``sort_order`` 漂移影响）；``list`` 固定
   ``created_at``、``hero_version_id`` 升序；按 Product 隔离。
@@ -314,8 +320,18 @@ def _assert_corrupt(error: CommerceOpsError) -> None:
 
 def test_port_is_runtime_checkable_and_adapter_conforms(repo) -> None:
     assert isinstance(repo, HeroVersionRepository)
+    import commerce_ops.application.media as media_pkg
     import commerce_ops.infrastructure.sqlite as sqlite_pkg
 
+    # 与 product/intake/audit Port 导出惯例一致：Port 从 Application 子包公共面
+    # 显式导出并在 __all__ 声明。
+    assert "HeroVersionRepository" in media_pkg.__all__
+    assert media_pkg.HeroVersionRepository is HeroVersionRepository
+    assert media_pkg.HeroVersionRepository is getattr(
+        __import__("commerce_ops.application.media.repository",
+                   fromlist=["HeroVersionRepository"]),
+        "HeroVersionRepository",
+    )
     assert "SQLiteHeroVersionRepository" in sqlite_pkg.__all__
     assert sqlite_pkg.SQLiteHeroVersionRepository is SQLiteHeroVersionRepository
 
@@ -529,6 +545,97 @@ def test_create_draft_injected_failure_rolls_back_whole_transaction(
     assert _count(db_path, "hero_versions") == 0
     assert _count(db_path, "hero_version_bindings") == 0
     assert repo.get("hero-9001") is None
+
+
+def test_create_draft_probe_storage_failure_maps_to_storage_failure(
+    database, repo, db_path, monkeypatch,
+) -> None:
+    """探测查询本身的 sqlite3 故障（如 authorizer 拒绝读 mutation_intents）必须
+    映射为固定 storage_failure，不得吞掉后误报 source_mutation_not_found。"""
+    _seed_mutation(database, "mut-probe-ok")
+    version = draft(bindings=(binding("v-1", 1),))
+    _install_oneshot_sql_failure(monkeypatch, database,
+                                 "SELECT 1 FROM mutation_intents")
+    with pytest.raises(CommerceOpsError) as exc:
+        repo.create_draft(version, source_mutation_id="mut-probe-ok")
+    assert isinstance(exc.value, ConfigurationError)
+    assert exc.value.code is ErrorCode.CONFIGURATION
+    assert exc.value.details == {"reason": "storage_failure"}
+    _assert_no_echo(exc.value, "injected", "not authorized",
+                    version.hero_version_id, "mut-probe-ok")
+    assert _count(db_path, "hero_versions") == 0
+    assert _count(db_path, "hero_version_bindings") == 0
+
+
+def test_create_draft_classification_probe_failure_maps_to_storage_failure(
+    database, repo, db_path, monkeypatch,
+) -> None:
+    """IntegrityError 回滚后的分类探测同样不得吞掉查询故障：注入 INSERT 冲突后
+    再让分类探测 SELECT 失败 → 固定 storage_failure（不误报不存在/冲突）。"""
+    _seed_mutation(database, "mut-cls-ok")
+    real_connect = database.connect
+    state = {"phase": 1}
+
+    class _ProxyConnection:
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self._conn = conn
+
+        def __getattr__(self, name: str):
+            return getattr(self._conn, name)
+
+        def execute(self, sql: object, *parameters: object):
+            text = sql if isinstance(sql, str) else ""
+            if state["phase"] == 1 and text.lstrip().startswith(
+                "INSERT INTO hero_versions"
+            ):
+                state["phase"] = 2
+                raise sqlite3.IntegrityError("UNIQUE constraint failed (injected)")
+            if state["phase"] == 2 and text.lstrip().startswith(
+                "SELECT 1 FROM mutation_intents"
+            ):
+                state["phase"] = 3
+                raise sqlite3.OperationalError("not authorized (injected)")
+            return self._conn.execute(sql, *parameters)
+
+    def failing_connect():
+        return _ProxyConnection(real_connect())
+
+    monkeypatch.setattr(database, "connect", failing_connect)
+    version = draft(bindings=(binding("v-1", 1),))
+    with pytest.raises(CommerceOpsError) as exc:
+        repo.create_draft(version, source_mutation_id="mut-cls-ok")
+    assert isinstance(exc.value, ConfigurationError)
+    assert exc.value.code is ErrorCode.CONFIGURATION
+    assert exc.value.details == {"reason": "storage_failure"}
+    _assert_no_echo(exc.value, "injected", "UNIQUE", "not authorized",
+                    version.hero_version_id, "mut-cls-ok")
+    assert _count(db_path, "hero_versions") == 0
+    assert _count(db_path, "hero_version_bindings") == 0
+
+
+def test_save_rename_probe_storage_failure_maps_to_storage_failure(
+    database, repo, db_path, monkeypatch,
+) -> None:
+    """save 改名探测查询故障 → 固定 storage_failure，存储零变化。"""
+    _seed_mutation(database, "mut-save-probe-1")
+    _seed_mutation(database, "mut-save-probe-2")
+    first = draft(hero_version_id="hero-probe-1", version_name="NombreUno")
+    repo.create_draft(first, source_mutation_id="mut-save-probe-1")
+    second = draft(hero_version_id="hero-probe-2", version_name="NombreDos",
+                   bindings=(binding("v-1", 1),))
+    repo.create_draft(second, source_mutation_id="mut-save-probe-2")
+    _install_oneshot_sql_failure(
+        monkeypatch, database,
+        "SELECT 1 FROM hero_versions WHERE product_key",
+    )
+    with pytest.raises(CommerceOpsError) as exc:
+        repo.save(second, second.rename("NombreTres", at=T1))
+    assert isinstance(exc.value, ConfigurationError)
+    assert exc.value.code is ErrorCode.CONFIGURATION
+    assert exc.value.details == {"reason": "storage_failure"}
+    _assert_no_echo(exc.value, "injected", "NombreTres", "hero-probe-2")
+    assert repo.get("hero-probe-1") == first
+    assert repo.get("hero-probe-2") == second
 
 
 # ================================================================ save

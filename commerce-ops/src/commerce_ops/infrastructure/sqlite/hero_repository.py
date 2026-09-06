@@ -315,11 +315,14 @@ def _load_snapshot(conn: sqlite3.Connection,
 
 
 def _exists(conn: sqlite3.Connection, sql: str, params: tuple[object, ...]) -> bool:
-    """只读存在性探测：sqlite3 故障一律按不存在处理（调用方转稳定冲突）。"""
-    try:
-        return conn.execute(sql, params).fetchone() is not None
-    except sqlite3.Error:
-        return False
+    """只读存在性探测（写入前预探测 / IntegrityError 后分类共用）。
+
+    探测查询的 sqlite3 故障**必须向外传播**：真实存储故障由方法外层统一映射为
+    固定 ``ConfigurationError``（reason ``storage_failure``，不回显底层正文），
+    **绝不**把存储故障误分类为“不存在”（``NotFoundError``）或“冲突”
+    （``ConflictError``）。
+    """
+    return conn.execute(sql, params).fetchone() is not None
 
 
 def _version_id_exists(conn: sqlite3.Connection, hero_version_id: str) -> bool:
@@ -447,7 +450,9 @@ class SQLiteHeroVersionRepository:
     依赖注入：只接收 ``SQLiteDatabase``（调用方显式提供；本类不读取环境变量、
     不解析数据根、不自判授权/运行模式）。读路径为无写事务只读查询；写路径各自在
     单个 ``SQLiteDatabase.transaction``（``BEGIN IMMEDIATE``）内完成，任一步失败
-    整体回滚；冲突分类一律经确定性存在性探测，不解析 SQLite 异常正文；损坏行
+    整体回滚；冲突分类一律经确定性存在性探测（探测查询的 sqlite3 故障**向外
+    传播**并由本层统一映射为固定 ``storage_failure``，不吞掉、不误分类为
+    不存在/冲突），不解析 SQLite 异常正文；损坏行
     fail-closed（reason ``corrupt_stored_record``），公开错误不回显动态值。
     """
 
@@ -558,8 +563,9 @@ class SQLiteHeroVersionRepository:
     ) -> ConflictError | NotFoundError:
         """事务已回滚后按存在性探测稳定分类（不解析 SQLite 错误文本）。
 
-        探测顺序与 ``_require_create_free`` 一致；探测读取失败按不存在处理
-        （兜底冲突仍为稳定 ConflictError）。
+        探测顺序与 ``_require_create_free`` 一致；探测查询的 sqlite3 故障**向外
+        传播**（由外层统一映射为固定 storage_failure），不吞掉、不误分类为
+        不存在/冲突。
         """
         if _version_id_exists(conn, version.hero_version_id):
             return _duplicate_hero_version_id()
@@ -688,7 +694,8 @@ class SQLiteHeroVersionRepository:
         current: HeroVersion,
     ) -> ConflictError:
         """save IntegrityError 稳定分类（防御路径；正常冲突在事务内经确定性探测
-        直接抛出）。改名与既有行同名是唯一可预期的唯一约束冲突。"""
+        直接抛出）。改名与既有行同名是唯一可预期的唯一约束冲突；探测查询的
+        sqlite3 故障向外传播（外层统一映射为固定 storage_failure）。"""
         if (
             current.version_name != previous.version_name
             and _name_exists_excluding(
