@@ -1,0 +1,41 @@
+{
+  "task_id": "2026-09-07-v2-s4-02f2-media-mutation-ledger",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02f2-media-mutation-ledger",
+  "objective": "实现 migration 10 media_mutations 的严格 SQLite 事务内 ledger 原语：不可变请求身份/终态记录、双索引幂等判定、严格解码与事务内插入，供 Hero/Gallery submitter 共用。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/media_mutation_ledger.py",
+    "commerce-ops/tests/test_sqlite_media_mutation_ledger.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/hero_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/gallery_repository.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402f2-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402f2-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_sqlite_media_mutation_ledger.py commerce-ops/tests/test_media_mutation_schema.py commerce-ops/tests/test_sqlite_database.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、migration 10 media_mutations DDL、ExecutionContext/MutationStatus/错误合同、SQLiteDatabase 事务模式与现有 Repository 的严格解码/错误卫生；不修改 schema、Application 或现有 Repository。",
+    "定义 frozen slots repr-redacted 的 MediaMutationIdentity：mutation_id、operation、action、idempotency_key、request_fingerprint、actor/source/request_id/triggered_by、product_key、object_id；从显式字段或 ExecutionContext 构造即严格校验，operation/action 映射与 migration 10 完全一致，fingerprint 为小写 64 hex，worker 必须有 triggered_by。",
+    "定义 frozen slots repr-redacted 的 MediaMutationRecord：包含完整 identity、终态 MutationStatus（仅 COMPLETED/NEEDS_REVIEW）、needs_review_reason 与 aware UTC occurred_at；原因与状态严格配对。不得包含 bytes、路径、basename、Product/Revision 正文、凭证、异常或任意结果正文。",
+    "实现 SQLiteMediaMutationLedger(database) 或等价最小对象；构造只注入 SQLiteDatabase，不读取环境。向提交器暴露明确命名的 transaction-only 方法 resolve_locked(conn, identity) 与 insert_locked(conn, record)，要求调用方连接当前处于显式事务，方法本身不得 begin/commit/rollback/close。",
+    "resolve_locked 必须在同一连接内同时按 (operation,idempotency_key) 和 mutation_id 判定：都不存在返回 None；同 operation/key 找到且全部请求身份与 fingerprint 完全一致才返回严格解码的既有终态；任一身份/fingerprint 不同抛稳定 IdempotencyConflictError；mutation_id 被其它 operation/key/请求占用也抛稳定 IdempotencyConflictError。判定顺序固定且不解析 SQLite 错误文本。",
+    "insert_locked 只插入一条经校验终态记录；IntegrityError 后在同一事务状态不可继续查询，因此正常路径必须依赖 BEGIN IMMEDIATE 下 resolve_locked 后无并发窗口，并把约束冲突统一映射为稳定 idempotency_conflict/storage_failure，不泄漏 SQL/路径/动态值。不得把相同记录的 insert 当作重放，重放只能由 resolve_locked 返回。",
+    "所有读回严格核验列类型、canonical token、operation/action、状态/原因、UTC 时间与 DDL 语义；损坏行 fail-closed 为固定 ConfigurationError/InvalidStateError，公开 message/details/repr 不回显存储值或底层异常。提供只读 get_by_mutation_id/get_by_idempotency（若实现）也不得创建事务或写入。",
+    "测试使用 tmp_path migration 10 数据库和显式 transaction，覆盖两个 operation 的正例、同请求重放、同 key 不同 mutation/fingerprint/context/object 冲突、mutation_id 跨 operation/key 冲突、NEEDS_REVIEW、坏时间/状态/action/worker、非事务调用拒绝、事务回滚零残留、append-only、损坏读取与错误脱敏；不做 fuzz，不读正式数据。",
+    "只生成一个 allowlist 提交并报告定向测试退出码、越界检查、风险和未读取敏感路径声明；不得实现 Hero/Gallery 业务 submitter、Audit 或 API composition。"
+  ]
+}
