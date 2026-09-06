@@ -1,0 +1,20 @@
+{
+  "task_id": "2026-09-06-v2-s3-04d1-intake-api",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04d1-intake-api",
+  "objective": "实现 S3-04 Intake FastAPI 薄 API、受保护 Session 公开投影与进程内 AI 后台调度接口；浏览器只提交用户可理解字段，不接触内部身份、Prompt、路径或媒体 bytes。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/web/api/__init__.py", "commerce-ops/src/commerce_ops/web/api/intake.py", "commerce-ops/tests/test_intake_api.py", "commerce-ops/pyproject.toml", "commerce-ops/uv.lock"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/app.py", "commerce-ops/src/commerce_ops/web/pages/**", "commerce-ops/src/commerce_ops/web/pages.py", "commerce-ops/src/commerce_ops/web/templates/**", "commerce-ops/src/commerce_ops/web/static/**", "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/**", "product-core/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304d1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304d1-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_api.py commerce-ops/tests/test_web_foundation.py commerce-ops/tests/test_intake_workflow_upload.py commerce-ops/tests/test_intake_workflow_generation.py commerce-ops/tests/test_intake_workflow_review.py commerce-ops/tests/test_intake_workflow_submission.py commerce-ops/tests/test_intake_workflow_query.py commerce-ops/tests/test_intake_workflow_validation.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops AGENTS、S3-04 Web 边界补充合同及已冻结 Application workflow 类名；如依赖分支尚未在本 worktree，只按 task contract 中的冻结名字/形状实现测试 fake，不复制 Application 逻辑。",
+    "定义 IntakeApiServices 明确注入 query/create/generation start+complete/review/validation/submission，以及安全媒体读取和 Product Type 选项查询的 Application-facing Protocol；router 由工厂创建，不直接访问 Repository、DataPaths、文件、Provider 或 Apply executor。",
+    "实现合同中 7 个 API 与受控 GET 媒体端点。创建使用 multipart description+files；必要时新增 python-multipart 并只更新 commerce-ops 声明/锁文件。文件数<=40，逐文件/总读取有 20MiB/300MiB 上限，不接受客户端路径；file_ref 按请求顺序生成，session_id/run_id 从 actor+Idempotency-Key 单向确定性派生且不回显原 key。",
+    "请求严格形状：AI start 仅 expected_version/product_type_key；cancel 仅 expected_version；review 仅 expected_version/action/params；validate 仅 expected_version；apply 仅 expected_version/warnings_confirmed。未知字段拒绝；正式 ID、SKU code、Profile、Prompt、adapter_version、hash/path 一律不从浏览器接收。",
+    "公开 Session data 固定含 session_id/status/version/timestamps/natural_language、ai 安全状态、proposal 完整可审核结构、media 脱敏元数据与 thumbnail_url、diagnostics、product_types、capabilities；不含 manifest 原文、模型 raw_text、credential_ref、路径或 bytes。value_json 可作为字段编辑值返回，所有用户文本只出现在成功 data，不进错误。",
+    "review 必须严格构造 ReviewCommand(action,params,expected_version)；不得发明 Application 不支持的动作。AI start 先返回 AI_RUNNING 投影，再用注入后台调度器恰调 complete；迟到/失败由 Application 处理。Apply 调 submission facade，成功返回 product_url；同一请求使用 ExecutionContext 的 Header 幂等键。",
+    "Viewer 可 GET Session/媒体但所有写由 Application Capability 拒绝；CSRF/Origin/Host/Idempotency 继续由全局 gate 处理。响应只用 {data}，错误由既有处理器；API 不输出异常 repr、请求正文、raw model text、路径或 secret。",
+    "测试用 FastAPI 小壳+fake services 覆盖 7 个 API、multipart/上限、严格请求、投影脱敏、exact review action payload、AI 后台单次、Viewer、媒体 MIME/ETag、Apply 返回和错误安全；不修改 app.py。只生成一个 allowlist 提交。"
+  ]
+}

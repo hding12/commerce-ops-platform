@@ -1,0 +1,18 @@
+{
+  "task_id": "2026-09-06-v2-s3-04b6-query-validation",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04b6-query-validation",
+  "objective": "补齐 Intake 的只读查询与确定性校验 Application 服务，供 Web 获取 Session 和刷新 Proposal 问题码；Viewer 可查但不能触发校验写入。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/application/intake/workflow_query.py", "commerce-ops/src/commerce_ops/application/intake/workflow_validation.py", "commerce-ops/tests/test_intake_workflow_query.py", "commerce-ops/tests/test_intake_workflow_validation.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/application/intake/__init__.py", "commerce-ops/src/commerce_ops/application/intake/review.py", "commerce-ops/src/commerce_ops/application/intake/workflow_review.py", "product-core/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304b6-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304b6-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_workflow_query.py commerce-ops/tests/test_intake_workflow_validation.py commerce-ops/tests/test_intake_workflow_review.py commerce-ops/tests/test_intake_review.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops AGENTS、S3-04 合同、contracts/review/workflow_review；只用纯 Application 依赖，不实现 Web/SQLite/Product Type 细节。",
+    "IntakeQueryService.get(session_id, context) 在 Repository IO 前要求 READ；缺失稳定 NotFound；返回持久 IntakeSession，不暴露编码或 Repository 实现。",
+    "定义不可变 ValidationFindings(errors,warnings) 与 IntakeProposalValidationPort.validate(session)；机器问题码必须非空、无空白/路径/控制字符、有序去重，repr 脱敏。",
+    "IntakeValidationService.execute(session_id, expected_version, context) 固定顺序：PRODUCT_WRITE 在 IO 前；读取/版本/Proposal 状态门禁；validation Port 恰一次；把 diagnose_structure 的问题码按确定顺序并入 errors 去重；调用 review.refresh_validation 恰一次并 Repository.save 恰一次 CAS。",
+    "校验失败、未知 Port 异常、版本漂移、Viewer、无 Proposal 均零保存；未知异常转稳定脱敏错误，CommerceOpsError 原样透传。低置信度不得自动成为 error。",
+    "测试覆盖 Viewer 查询成功、无 READ 拒绝、校验 Viewer 拒绝、缺失/版本/状态、结构主图与详情图问题、Port 错误、单次调用/单次 CAS、去重顺序和 repr。只生成一个 allowlist 提交。"
+  ]
+}
