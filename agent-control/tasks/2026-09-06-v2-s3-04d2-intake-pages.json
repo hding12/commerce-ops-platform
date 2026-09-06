@@ -1,0 +1,22 @@
+{
+  "task_id": "2026-09-06-v2-s3-04d2-intake-pages",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04d2-intake-pages",
+  "objective": "实现 S3-04 四步中文商品入库页面与 ES Module 交互，并把现有 web/pages.py 无语义变化地整理为 web/pages 包；前端只调用冻结 API，不承载业务状态机或模拟成功。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/web/pages.py", "commerce-ops/src/commerce_ops/web/pages/__init__.py", "commerce-ops/src/commerce_ops/web/pages/intake.py", "commerce-ops/src/commerce_ops/web/templates/base.html", "commerce-ops/src/commerce_ops/web/templates/index.html", "commerce-ops/src/commerce_ops/web/templates/intake_new.html", "commerce-ops/src/commerce_ops/web/templates/intake_session.html", "commerce-ops/src/commerce_ops/web/static/css/app.css", "commerce-ops/src/commerce_ops/web/static/css/intake.css", "commerce-ops/src/commerce_ops/web/static/js/intake.js", "commerce-ops/tests/test_intake_pages.py", "commerce-ops/tests/test_web_foundation.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/web/app.py", "commerce-ops/src/commerce_ops/web/api/**", "product-core/**", "product-ingest/**", "plans/**", "AGENTS.md"],
+  "verification_commands": ["env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304d2-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304d2-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_web_foundation.py commerce-ops/tests/test_intake_pages.py", "git diff --check"],
+  "acceptance_criteria": [
+    "先读根/commerce-ops AGENTS、S3-04 页面合同，并按已完成的 ui-ux-pro-max/frontend-design 审查结论直接实现；界面中文，商品正式值保持西班牙语。",
+    "把 pages.py 迁移为 pages/__init__.py，保持现有 healthz/home/router/STATIC_DIR/TEMPLATES_DIR 导出与 app.py 导入兼容；新增 intake router 但不修改 app.py，后续组合任务负责注册。",
+    "GET /intake 渲染新建页：自然语言输入、图片多选/拖入、JPEG/PNG/WebP 提示、800px 与方/竖图规则、逐文件待上传/通过/拒绝/重复/警告区域；提交 multipart 到 POST /api/v1/intake/sessions。",
+    "GET /intake/{session_id} 渲染四步工作台：输入资料、商品结构、商品内容、检查并入库；商品摘要与当前步骤始终可识别，页面状态从 GET API 获取，刷新后恢复，不把 DOM 当权威状态。",
+    "AI 辅助区始终占固定主体区域，显示排队/准备上下文/分析中/校验输出/成功/失败、模型、开始时间、累计用时；不显示虚假百分比、不自动重试/换模型；运行时明确锁定相关编辑并提供取消。",
+    "结构页左侧 Style/Variant 树、右侧 Gallery；支持新建/重命名/删除/移动/合并/拆分、主图/详情图分配取消排序、未采用素材，并为拖拽提供明确按钮/菜单替代。所有写操作携带 expected_version、CSRF 与稳定 Idempotency-Key。",
+    "内容页西语值为主，显示中文字段名、解释、依据、置信度高/中/低、warning 和已人工修改；每项可编辑但无逐项接受。Product Type 切换明确提示需重新生成。",
+    "检查页显示 Error/Warning/必填完成度/Style/Variant/素材汇总/初始主图版本名；Error 非零禁用 Apply，Warning 需勾选确认，同一次用户提交复用同一幂等键，成功只按 API 返回地址跳转。Viewer 所有写控件禁用并有中文说明。",
+    "视觉沿用暖灰、深墨、青绿、琥珀、红色工具工作台；桌面 1440px/12 列/8px 基准，字体优先 Noto Sans SC/Source Han Sans SC，无 CDN/Node/SPA；键盘焦点、aria-live、错误不只靠颜色。JS 错误只显示安全中文映射，不输出业务正文/raw text/路径。",
+    "低层测试覆盖页面包迁移兼容、中文区块、API 路径/安全头、Viewer 只读、AI 状态与无外部资源；真实浏览器验收留给 S3-04E。只生成一个 allowlist 提交。"
+  ]
+}
