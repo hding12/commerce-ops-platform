@@ -6,10 +6,10 @@
 
 ## 1. 全局摘要
 
-- Stage Gate 能力进度：`36%`。Stage 0、Stage 1、Stage 2 已完整通过阶段 Barrier。
-- 子项进度：`22/39`。
-- 当前阶段：Stage 3 商品入库与远端 AI，`3/4`；S3-03 已完成，Stage 3 整体尚未通过浏览器 Barrier。
-- 当前执行波次：审核稿仓储、确定性编译、初始主图原子提交、检查点恢复与 IntakeApplyService 已接通并验收。按用户要求暂停；下一项为 S3-04 网页入库与 API，不自动派发。
+- Stage Gate 能力进度：`50%`。Stage 0、Stage 1、Stage 2、Stage 3 已完整通过阶段 Barrier。
+- 子项进度：`23/39`。
+- 当前阶段：Stage 3 商品入库与远端 AI，`4/4`，已通过真实浏览器 Barrier。
+- 当前执行波次：Stage 3 已收口；下一阶段为 Stage 4 图片管理，从 S4-01 媒体领域收敛开始。
 - 并发策略：上限 6 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
@@ -19,8 +19,8 @@
 | 0 | Git 与安全基线 | 3 | 3 | 已通过 Barrier | 无 |
 | 1 | 统一平台内核 | 12 | 12 | 已通过 Barrier | 无 |
 | 2 | 商品模型与迁移器 | 4 | 4 | 已通过 Barrier | 无 |
-| 3 | 商品入库与 AI | 4 | 3 | 暂停 | S3-03 已完成；下一步 S3-04 Web/API |
-| 4 | 图片管理 | 3 | 0 | 未开始 | S4-01，等待 Stage 3 Barrier |
+| 3 | 商品入库与 AI | 4 | 4 | 已通过 Barrier | 无 |
+| 4 | 图片管理 | 3 | 0 | 未开始 | 下一步 S4-01 媒体领域收敛 |
 | 5 | 库存与成本 | 3 | 0 | 未开始 | S5-01，等待 Stage 4 Barrier |
 | 6 | 渠道运营 | 5 | 0 | 未开始 | S6-01，等待 Stage 5 Barrier |
 | 7 | 上线、迁移与整版验收 | 5 | 0 | 未开始 | S7-01，等待 Stage 6 Barrier |
@@ -62,11 +62,11 @@ Stage 2 Barrier：commerce-ops `2230 passed`；product-core app `236 passed`；p
 | S3-01 | product-ingest 包装化与确定性 Intake | 已完成 | 已合入 `main`；上传门禁、路径/类型/几何校验、隔离区与 canonical manifest 已通过定向和主线回归 |
 | S3-02 | AI Provider/Profile 与安全调用边界 | 已完成 | 已合入 `main`；LM Studio/OpenAI-compatible、Profile、Schema、敏感边界与无自动重试策略已通过定向和主线回归 |
 | S3-03 | Proposal/Review/Apply | 已完成 | A/B/C/D 已合入；D3 `1eb19a2`、修复 `95c6524`；217 定向/集成，主线 48 入库测试，平台全量 3064 passed |
-| S3-04 | Web/API 商品入库 | 未开始 | S3-03 已验收，等待用户恢复 |
+| S3-04 | Web/API 商品入库 | 已完成 | 已合入 `main`；平台全量 3612 passed；product-ingest 205 passed；安全测试 49 passed；真实浏览器完成上传、AI 处理中/成功、人工修正、校验、警告确认、Apply、成功页刷新和终态 API 核验 |
 
-本轮收尾（2026-09-06）：1 个 Pi Session，首轮验收退回 1 次，修复清理失败错误呈现、并发已完成分支及重放身份检查。测试仅使用临时数据根；未调用生产 API。Session 分支与合并后主线 tree 一致，修改范围限于合同 4 个文件。入库网页、真实浏览器验收及 Stage 3 整体 Barrier 尚未完成。
+本轮收尾（2026-09-06）：S3-04 Web/API 与 Stage 3 Barrier 已完成。浏览器验收只使用内存 Repository、合成图片与假 AI，最终 Session 为 `applied`，自然语言输入已清除，人工修改的西语商品名、材质、颜色与尺码均保留；未读取正式数据、凭证和媒体，未调用生产 API。
 
-规则效果样本暂为 1 个交付单元，不宣称效率提升。已观察到两项额外成本：受控 merge 不支持多提交（本次由主代理按顺序 cherry-pick，保留修复历史）；旧测试命令未指定目录导致跨项目误收集，退出码 2，修正路径后平台全量通过。已在根 AGENTS.md 修正命令。未获可靠实际审批/用量/暂停时长数据，不估算。
+本阶段收口包含 4 个修复 Session：3 个无写集冲突的问题并行处理，1 个由真实浏览器发现后串行补齐；全部完成验收、归档和隔离 worktree 清理。首版 fixture Apply 设计过重，被 Codex 退回并在原 Session 收紧为最小合成验收边界；最终未发现合并后缺陷。受控入口减少了底层 API 命令分散，但本轮没有可靠的用户弹窗审批计数，不估造提升比例。
 
 ## 6. 更新规则
 

@@ -105,7 +105,7 @@ mercado-oauth-callback/ # 独立 HTTPS OAuth 回调服务
 
 ### 3.2 串行合同任务
 
-**S0-01 冻结跟踪规则（DeepSeek medium）**
+**S0-01 冻结跟踪规则（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：根 `.gitignore`、`.gitattributes`、`scripts/security/git_boundary.py`、`scripts/security/tests/test_git_boundary.py`。
 - 规则：排除任意 `workspace/`、state、secrets、`.env*`（仅显式脱敏 example 可白名单）、数据库、媒体、日志、缓存、备份、exports、experiments、agent-runs、`.venv`、`.superpowers`、系统文件和构建产物。
@@ -152,12 +152,12 @@ Codex 按顺序验证：临时 fixture 测试通过 → 预计跟踪清单不含
 
 冻结后并行泳道：
 
-**S1-02 SQLite Repository（DeepSeek medium）**
+**S1-02 SQLite Repository（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`commerce-ops/src/commerce_ops/infrastructure/sqlite/` 及对应 tests。
 - 负责 schema_version、迁移记录、Revision 元数据、审计索引和事务助手；启用外键、唯一约束和 integrity check。
 
-**S1-03 Files Repository 与数据根（DeepSeek medium）**
+**S1-03 Files Repository 与数据根（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`commerce-ops/src/commerce_ops/infrastructure/files/`、`.../paths.py` 及对应 tests。
 - 统一解析两个环境变量；真实路径必须位于允许根内；原子临时文件+fsync+rename；拒绝符号链接逃逸。
@@ -200,12 +200,12 @@ S1-04A、S1-04B、S1-05A 在 S1-02/S1-03 通过后可并行；S1-04C/S1-04D/S1-0
 
 冻结后并行：
 
-**S2-02 SKU Registry（DeepSeek medium）**
+**S2-02 SKU Registry（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`commerce-ops/src/commerce_ops/application/product/`、SQLite SKU repository、tests。
 - 首次 Apply 原子生成，只读、不复用；并发唯一约束与全局短写锁。
 
-**S2-03 Product Repository Adapter（DeepSeek medium）**
+**S2-03 Product Repository Adapter（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`commerce-ops/src/commerce_ops/adapters/product_core/`、`product-core/tool-src/src/runtime/v2_product_store.py`、tests。
 - 保持 product.json/media 为商品内容权威，Revision 保存完整 JSON+blob manifest。
@@ -230,12 +230,12 @@ S1-04A、S1-04B、S1-05A 在 S1-02/S1-03 通过后可并行；S1-04C/S1-04D/S1-0
 
 用户在网页输入自然语言并上传随机文件；确定性 ingest 建内部 manifest，远端 AI 只生成可审核 Proposal；用户全局 Apply 后一次原子入库。冻结 Intake Session、AI Run、Proposal、字段证据、置信度、Warning/Error 与 Apply DTO。
 
-**S3-01 product-ingest 包装化（DeepSeek medium）**
+**S3-01 product-ingest 包装化（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`product-ingest/src/product_ingest/`、其 `pyproject.toml`、tests；保留旧脚本兼容入口。
 - 复用 raw/media/manifest 逻辑，移除业务层 shell 调用；输入先复制到临时隔离区并做路径、类型、尺寸和最小边 800px 校验。
 
-**S3-02 AI Provider/Profile（DeepSeek medium）**
+**S3-02 AI Provider/Profile（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`commerce-ops/src/commerce_ops/application/ai/`、`.../infrastructure/ai/`、tests。
 - 支持 LM Studio 与 OpenAI-compatible Remote；不自动重试、不切备用模型、不降级；Schema 不合法保留原稿并明确失败。
@@ -247,7 +247,7 @@ S1-04A、S1-04B、S1-05A 在 S1-02/S1-03 通过后可并行；S1-04C/S1-04D/S1-0
 - 支持用户创建/重命名/删除 Style/Variant、移动素材、人工编辑任意建议字段、更换 Product Type 后强制重生成。
 - Apply 使用 source_revision_id、幂等键、Warning 确认；AI Run 与正式西语值按设计分别留存。
 
-**S3-04 Web/API（DeepSeek medium）**
+**S3-04 Web/API（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`commerce-ops/src/commerce_ops/web/api/intake.py`、`.../web/pages/intake.py`、templates/static、tests。
 - 中文界面明确显示“AI 处理中”；字段主值为西班牙语，旁列中文解释、依据、置信度和警告。
@@ -274,12 +274,12 @@ Gallery 只浏览素材；详情图和主图版本分别编辑。每个 Variant 
 
 冻结后并行：
 
-**S4-02 媒体 Application/API（DeepSeek medium）**
+**S4-02 媒体 Application/API（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`commerce-ops/src/commerce_ops/application/media/`、`.../web/api/media.py`、tests。
 - 支持详情图拖拽排序、选文件后立即替换、同一媒体复用、“应用到全部 Variant”、Draft 克隆与归档警告。
 
-**S4-03 中文图片管理页（DeepSeek medium）**
+**S4-03 中文图片管理页（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`commerce-ops/src/commerce_ops/web/pages/media.py`、templates/static、浏览器 fixture。
 - 页面严格分块：商品摘要/缩略图、Gallery、详情图、主图版本、诊断；图片本体和顶部手柄均可拖拽。
@@ -310,7 +310,7 @@ Gallery 只浏览素材；详情图和主图版本分别编辑。每个 Variant 
 - 写入：`.../application/inventory/allocation.py`、tests。
 - 允许第一店铺误占全部库存后，由用户创建重分配：先减后增、共享操作号、可对账、UNKNOWN/NEEDS_REVIEW，不允许凭空增加总量。
 
-**S5-03 API/UI（DeepSeek medium）**
+**S5-03 API/UI（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`.../web/api/inventory.py`、pages/templates/static、tests。
 - 中文“库存与成本”页按 SKU 展示图片缩略图、总量、可分配、各账号分配/占用、成本历史；BLOCKED 时显示剩余库存和修复入口。
@@ -352,7 +352,7 @@ Gallery 只浏览素材；详情图和主图版本分别编辑。每个 Variant 
 - 创建 pending Submission 后异步调用；每 SKU 串行；不自动重试；网络不确定写入 `UNKNOWN`，必须查询平台对账后再决定。
 - 保存脱敏完整响应、白名单 header、request id、时间和 hash；原始响应受 Admin 限制。
 
-**S6-05 渠道页面（DeepSeek medium）**
+**S6-05 渠道页面（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`.../web/api/channel.py`、pages/templates/static、tests。
 - 总览只做轻量账号检查；账号页读本地数据；单 Listing 详情进入时实时查询一次。失败时明确标注“本次查询失败”，展示历史 snapshot 时间而不伪装为实时。
@@ -373,7 +373,7 @@ Gallery 只浏览素材；详情图和主图版本分别编辑。每个 Variant 
 
 在独立副本完成全部正式数据迁移与恢复演练，以只读模式部署和人工验收，所有差异为零后才开放写入。
 
-**S7-01 部署包（DeepSeek medium）**
+**S7-01 部署包（Pi + DeepSeek；档位按根 AGENTS.md）**
 
 - 写入：`deploy/commerce-ops/`、`commerce-ops/src/commerce_ops/cli/`、部署 tests/docs。
 - systemd 使用专用用户；FastAPI 仅监听 127.0.0.1；Caddy 监听可配置公网 HTTP 独立端口（默认 8080），Basic Auth 后覆盖身份 Header；不修改 s-ui 80/443。
@@ -440,4 +440,4 @@ Stage 7 Barrier 即 V2 最终验收：任何一项不通过，不执行 `enable-
 
 ## 12. 立即下一步
 
-Stage 0、Stage 1 与 Stage 2 已通过 Codex 严格验收，累计 Stage Gate 能力进度为 36%。截至 2026-09-06，S3-01、S3-02、S3-03 已完成，顶层子项 22/39；IntakeApplyService、持久检查点、初始主图原子提交和恢复链路已验收，平台全量 3064 passed。按用户要求完成当前小项后暂停。恢复后推进 S3-04 网页入库与 API，再做 Stage 3 真实浏览器 Barrier；不得让 AI 直接修改正式商品、成本、价格、库存或发布决定。
+Stage 0 至 Stage 3 已通过 Codex 严格验收，累计 Stage Gate 能力进度为 50%。截至 2026-09-06，S3-04 网页入库与 API 已完成，顶层子项 23/39；真实浏览器已跑通合成图片上传、AI 生成、人工修正、确定性校验、Warning 确认、Apply、刷新与终态核验，平台全量 3612 passed。下一步进入 Stage 4，从 S4-01 媒体领域收敛开始；AI 仍不得直接修改正式商品、成本、价格、库存或发布决定。
