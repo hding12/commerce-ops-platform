@@ -1,0 +1,722 @@
+"""Intake 临时上传/暂存 Adapter（S3-04C；product-ingest 适配）。
+
+实现 ``application.intake`` 冻结的两个最小 Port：
+
+- ``IntakeUploadPort``（``application.intake.workflow_upload``）：一次处理一个
+  ``session_id`` 下的一批显式上传 bytes，经注入的 ``product_ingest.IntakeService``
+  做确定性门禁并把合格媒体暂存到受管隔离根 ``staging/intake/<session_id>/``，
+  返回带 canonical manifest 与逐文件结果的 ``PreparedUpload``。
+- ``IntakeTemporaryStorage``（``application.intake.apply``）：``read_media`` 读取
+  一条已暂存媒体；``cleanup_session`` 幂等清理整个 Session。
+
+物理布局与安全边界（全部位于真实 data_root 之下，经 ``DataPaths`` 派生）：
+
+- 会话隔离根：``staging/intake/<session_id>/``（``session_id`` 为不透明 token，
+  ``DataPaths.intake_session_root`` / ``validate_opaque_ref`` 校验；本模块经
+  ``require_ready(STAGING_INTAKE_RELATIVE)`` 确认受管根就绪后再拼接）。
+- 会话目录内容由 ``product_ingest.IntakeService.process`` 权威产生：
+  ``canonical.manifest.json`` + ``media/<media_id><ext>``（normalized bytes）。
+  本模块**不猜测**内容/文件名：以 manifest 的 ``media[]``（``media_id`` /
+  ``staging_relative_path`` / ``normalized_sha256``）为唯一读取/清理依据。
+
+确定性门禁委托：本模块不复制解码/格式/方向/尺寸/去重逻辑。它只负责把每个
+``UploadFileInput`` 映射为**唯一且保留 client_filename 的安全相对名**（固定短序号
+前缀 + 原名，作为 ``product_ingest.UploadItem.relative_path``；声明 MIME 与 bytes
+**原样**传入），把 ``IntakeService.process`` 返回的 ``BatchResult`` 按输入
+**index/file_ref**（不信任路径文本）完整映射回 ``PreparedUpload``。
+
+写入/清理纪律（与 ``infrastructure/paths`` / ``files`` 一致）：
+
+- ``upload`` 先 ``require_ready(staging/intake)``，再以 O_EXCL 语义创建 ``0o700``
+  的 session 目录；已存在/符号链接/竞态一律 fail-closed（``conflict``），**绝不
+  覆盖或复用旧目录**。
+- ``IntakeService.process`` 恰调用一次；任何异常（含 process 部分写入后失败）都会
+  best-effort 清理本次新建目录并抛出**稳定脱敏**错误（不回显路径/文件名/bytes）。
+- **无受控媒体的纯文本/全拒绝上传不保留空临时目录**：process 即使在无合格媒体时
+  也会写入一个空 ``canonical.manifest.json``，本模块在 ``controlled_media`` 为空时
+  立即移除该空会话目录，避免在 ``staging/intake/`` 累积空目录。
+- ``read_media`` 只从受管 Session 的 manifest/已知媒体文件读取普通非符号链接文件，
+  校验路径边界（解析结果保持在会话根内）与 SHA-256；不存在返回 None；
+  损坏/多匹配/越界稳定拒绝；**不遍历其它 Session**。
+- ``cleanup_session`` 幂等清理整个 Session：先**完整验证**只含
+  ``canonical.manifest.json``、``media/`` 与已知普通媒体文件（无符号链接/未知
+  条目），验证通过后才删除；验证失败不删除任何条目（无部分清理）。
+
+公开错误不携带路径或输入值；details 只含稳定 ``reason``。本模块只使用 Python
+标准库 + 已冻结 ``application.intake`` public API + ``paths`` 原语 +
+``product_ingest``（``IntakeService``/DTO/常量），不实现 AI、SQLite 或组合根。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+from collections.abc import Sequence
+
+from product_ingest import (
+    MANIFEST_FILE_NAME,
+    ItemStatus,
+    IntakeService,
+    ProblemCode,
+    UploadItem,
+)
+
+from commerce_ops.application.contracts.errors import (
+    CommerceOpsError,
+    ConflictError,
+    ErrorCode,
+    InvalidArgumentError,
+    InvalidStateError,
+)
+from commerce_ops.application.intake.compile import MediaFact
+from commerce_ops.application.intake.workflow_upload import (
+    AcceptedUpload,
+    DuplicateUpload,
+    PreparedUpload,
+    RejectedUpload,
+    UploadFileInput,
+    UploadIssueCode,
+    UploadWarning,
+)
+from commerce_ops.infrastructure.paths import (
+    STAGING_INTAKE_RELATIVE,
+    DataPaths,
+    list_directory_entries,
+    read_regular_file,
+    require_within,
+    validate_opaque_ref,
+)
+
+__all__ = [
+    "IntakeUploadAdapter",
+    "IntakeStagingError",  # 本包统一稳定错误基类（再导出，便于上层按类型收敛）
+]
+
+#: media 文件在会话根内的目录名（product-ingest 权威布局）。
+_MEDIA_DIR = "media"
+#: session 目录权限：private（进程所有者仅读写执行）。
+_SESSION_DIR_MODE = 0o700
+#: 映射 UploadFileInput → product-ingest 相对名的固定短序号前缀宽度。
+#: 保留 client_filename 原名且保证同批内路径唯一（即使原名相同）。
+_INDEX_PREFIX_WIDTH = 4
+
+# 稳定 reason（本模块冻结；追加须 Codex 审核；错误不回显输入/路径）。
+REASON_SESSION_EXISTS = "session_exists"
+REASON_INTAKE_PROCESS_FAILED = "intake_process_failed"
+REASON_UPLOADS_INVALID = "uploads_invalid"
+REASON_MANIFEST_UNREADABLE = "intake_manifest_unreadable"
+REASON_MANIFEST_CORRUPT = "intake_manifest_corrupt"
+REASON_MEDIA_AMBIGUOUS = "intake_media_ambiguous"
+REASON_MEDIA_UNSAFE = "intake_media_unsafe"
+REASON_MEDIA_MISSING = "intake_media_missing"
+REASON_MEDIA_HASH_MISMATCH = "intake_media_hash_mismatch"
+REASON_UNEXPECTED_ENTRY = "unexpected_entry"
+REASON_CLEANUP_FAILED = "cleanup_failed"
+REASON_STORAGE_FAILURE = "storage_failure"
+
+#: 声明 MIME → MediaFact.image_format（小写稳定码；product-ingest 门禁已保证
+#: detected_mime 只可能是这三种之一）。
+_MIME_TO_FORMAT = {
+    "image/jpeg": "jpeg",
+    "image/png": "png",
+    "image/webp": "webp",
+}
+
+#: product-ingest 单文件拒绝码 → commerce UploadIssueCode（逐文件稳定展示码）。
+_PROBLEM_TO_ISSUE: dict[ProblemCode, UploadIssueCode] = {
+    ProblemCode.TYPE_EMPTY: UploadIssueCode.EMPTY,
+    ProblemCode.TYPE_UNDECODABLE: UploadIssueCode.DECODE_FAILED,
+    ProblemCode.TYPE_UNSUPPORTED: UploadIssueCode.DECODE_FAILED,
+    ProblemCode.MEDIA_ENCODE_FAILED: UploadIssueCode.DECODE_FAILED,
+    ProblemCode.TYPE_EXTENSION_UNSUPPORTED: UploadIssueCode.FORMAT_UNSUPPORTED,
+    ProblemCode.TYPE_MIME_EXTENSION_MISMATCH: UploadIssueCode.FORMAT_UNSUPPORTED,
+    ProblemCode.TYPE_FORMAT_MISMATCH: UploadIssueCode.FORMAT_UNSUPPORTED,
+    ProblemCode.GEOMETRY_LANDSCAPE: UploadIssueCode.ORIENTATION_INVALID,
+    ProblemCode.GEOMETRY_MIN_SIDE: UploadIssueCode.DIMENSIONS_TOO_SMALL,
+    ProblemCode.LIMIT_FILE_BYTES: UploadIssueCode.TOO_LARGE,
+    ProblemCode.LIMIT_TOTAL_BYTES: UploadIssueCode.BATCH_TOO_LARGE,
+    ProblemCode.LIMIT_FILE_COUNT: UploadIssueCode.TOO_MANY_FILES,
+}
+
+
+# ── 稳定错误构造（不回显输入/路径） ──
+
+
+class IntakeStagingError(CommerceOpsError):
+    """Intake 暂存域内部错误基类（code=internal_error，details 只含 reason）。"""
+
+    default_code = ErrorCode.INTERNAL_ERROR
+
+
+def _internal(reason: str, message: str) -> IntakeStagingError:
+    return IntakeStagingError(message, details={"reason": reason})
+
+
+def _storage_failure() -> IntakeStagingError:
+    return _internal(REASON_STORAGE_FAILURE, "intake filesystem storage operation failed")
+
+
+def _issue_code(code: object) -> UploadIssueCode:
+    """product-ingest ProblemCode → commerce UploadIssueCode（未知回退 PROCESSING_FAILED）。"""
+    if isinstance(code, ProblemCode) and code in _PROBLEM_TO_ISSUE:
+        return _PROBLEM_TO_ISSUE[code]
+    return UploadIssueCode.PROCESSING_FAILED
+
+
+def _format_from_mime(mime: object) -> str:
+    """detected_mime → MediaFact.image_format 小写码。"""
+    if isinstance(mime, str) and mime in _MIME_TO_FORMAT:
+        return _MIME_TO_FORMAT[mime]
+    # 不应发生（accepted 必经 product-ingest 门禁）；fail-closed 交由调用方清理。
+    raise _internal(REASON_INTAKE_PROCESS_FAILED,
+                    "an accepted media carried an unrecognized mime type")
+
+
+def _clean_uploads(uploads: object) -> tuple[UploadFileInput, ...]:
+    """fail-closed 形状门禁：uploads 必须是 UploadFileInput 序列（可空）。"""
+    if isinstance(uploads, (str, bytes)) or not isinstance(uploads, Sequence):
+        raise InvalidArgumentError(
+            "uploads must be a sequence of UploadFileInput",
+            details={"field": "uploads", "reason": REASON_UPLOADS_INVALID},
+        )
+    cleaned = tuple(uploads)
+    for index, item in enumerate(cleaned):
+        if not isinstance(item, UploadFileInput):
+            raise InvalidArgumentError(
+                f"uploads[{index}] must be an UploadFileInput",
+                details={"field": "uploads", "reason": REASON_UPLOADS_INVALID},
+            )
+    return cleaned
+
+
+def _safe_relative_name(index: int, client_filename: str) -> str:
+    """把单个 UploadFileInput 映射为唯一且保留原名(product-ingest 相对名)。
+
+    ``<固定序号前缀>-<client_filename>``：前缀保证同批内唯一（即使原名相同或形如
+    ``.``/``..``）；client_filename 已由 ``UploadFileInput`` 清洗（无路径分隔符/控制
+    字符，UTF-8 <= 180 bytes），组合后仍是无分隔符的单路径组件，通过
+    ``product_ingest.validate_client_path``。
+    """
+    return f"{index:0{_INDEX_PREFIX_WIDTH}d}-{client_filename}"
+
+
+# ── manifest 读取/解析（product-ingest canonical manifest） ──
+
+
+def _parse_manifest_entries(root: str) -> tuple[tuple[str, str, str], ...]:
+    """读取并校验会话根 ``canonical.manifest.json``，返回
+    ``(media_id, staging_relative_path, normalized_sha256)`` 元组（按 manifest 顺序）。
+
+    拒绝：manifest 缺失/非普通文件/非法 UTF-8/非法 JSON/非 object/``media`` 非列表/
+    条目缺键/重复 ``media_id``/``staging_relative_path`` 越出 ``media/`` 单段。
+    任何违约抛 ``InvalidStateError``（``intake_manifest_*``）。manifest 内容来自
+    product-ingest 权威序列化，结构已知；本模块只做边界收口，不做业务解释。
+    """
+    manifest_path = os.path.join(root, MANIFEST_FILE_NAME)
+    try:
+        info = os.lstat(manifest_path)
+    except FileNotFoundError as exc:
+        raise InvalidStateError(
+            "the intake session manifest is missing",
+            details={"reason": REASON_MANIFEST_UNREADABLE},
+        ) from exc
+    except OSError as exc:
+        raise _storage_failure() from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise InvalidStateError(
+            "the intake session manifest is not a regular file",
+            details={"reason": REASON_MANIFEST_CORRUPT},
+        )
+    raw = read_regular_file(manifest_path)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise InvalidStateError(
+            "the intake session manifest is not valid UTF-8",
+            details={"reason": REASON_MANIFEST_CORRUPT},
+        ) from exc
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise InvalidStateError(
+            "the intake session manifest is not valid JSON",
+            details={"reason": REASON_MANIFEST_CORRUPT},
+        ) from exc
+    if not isinstance(document, dict):
+        raise InvalidStateError(
+            "the intake session manifest must be a JSON object",
+            details={"reason": REASON_MANIFEST_CORRUPT},
+        )
+    media_list = document.get("media")
+    if media_list is None:
+        media_list = []
+    if not isinstance(media_list, list):
+        raise InvalidStateError(
+            "the intake session manifest media field must be a list",
+            details={"reason": REASON_MANIFEST_CORRUPT},
+        )
+    seen: set[str] = set()
+    entries: list[tuple[str, str, str]] = []
+    for entry in media_list:
+        if not isinstance(entry, dict):
+            raise InvalidStateError(
+                "a manifest media entry must be an object",
+                details={"reason": REASON_MANIFEST_CORRUPT},
+            )
+        media_id = entry.get("media_id")
+        rel = entry.get("staging_relative_path")
+        normalized_sha256 = entry.get("normalized_sha256")
+        if not isinstance(media_id, str) or not media_id:
+            raise InvalidStateError(
+                "a manifest media entry must carry a media_id",
+                details={"reason": REASON_MANIFEST_CORRUPT},
+            )
+        if media_id in seen:
+            raise InvalidStateError(
+                "manifest media ids must be unique",
+                details={"reason": REASON_MEDIA_AMBIGUOUS},
+            )
+        seen.add(media_id)
+        if not isinstance(rel, str) or not isinstance(normalized_sha256, str) \
+                or not normalized_sha256:
+            raise InvalidStateError(
+                "a manifest media entry is missing its staging path or hash",
+                details={"reason": REASON_MANIFEST_CORRUPT},
+            )
+        # staging_relative_path 必须恰为 ``media/<单段名>``（无多余分隔符/点段逃逸）。
+        parts = rel.split("/")
+        basename = parts[1] if len(parts) == 2 else ""
+        if parts[0] != _MEDIA_DIR or not basename or basename in (".", ".."):
+            raise InvalidStateError(
+                "a manifest staging path is not under the media directory",
+                details={"reason": REASON_MANIFEST_CORRUPT},
+            )
+        entries.append((media_id, rel, normalized_sha256))
+    return tuple(entries)
+
+
+# ── 目录原语（本模块范围） ──
+
+
+def _is_missing(path: str) -> bool:
+    try:
+        os.lstat(path)
+        return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def _remove_tree(root: str) -> None:
+    """递归删除真实目录（拒绝符号链接；只删常规文件/真实目录）。
+
+    用于清理本实现/process 刚写入的受控内容；符号链接视为不安全的未知条目，
+    ``unlink``/``rmdir`` 失败按存储失败上抛（调用方决定是否 best-effort 吞掉）。
+    """
+    try:
+        children = os.scandir(root)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise _storage_failure() from exc
+    with children as it:
+        for child in it:
+            path = os.path.join(root, child.name)
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise _storage_failure() from exc
+            if stat.S_ISLNK(info.st_mode):
+                raise InvalidStateError(
+                    "refusing to remove a symbolic link entry",
+                    details={"reason": REASON_UNEXPECTED_ENTRY},
+                )
+            if stat.S_ISDIR(info.st_mode):
+                # 递归会连同该子目录自身一起 rmdir，此处不再重复删除。
+                _remove_tree(path)
+            else:
+                try:
+                    os.unlink(path)
+                except OSError as exc:
+                    raise _storage_failure() from exc
+    try:
+        os.rmdir(root)
+    except OSError as exc:
+        raise _storage_failure() from exc
+
+
+def _best_effort_remove(root: str) -> None:
+    """best-effort 删除（供 upload 失败/空批次回滚）；异常不掩盖原始错误。"""
+    try:
+        _remove_tree(root)
+    except (CommerceOpsError, OSError):
+        pass
+
+
+class IntakeUploadAdapter:
+    """Intake 临时上传/暂存 Adapter（实现 ``IntakeUploadPort`` + ``IntakeTemporaryStorage``）。
+
+    显式注入 ``DataPaths`` 与 ``product_ingest.IntakeService``：
+
+    - ``paths``：受管数据根真实布局；构造时类型校验。
+    - ``intake``：确定性门禁服务；为 None 时默认 ``IntakeService()``（测试可用自定
+      ``BatchLimits`` 的实例验证批次限制）。构造只校验类型，**零文件系统副作用**。
+
+    前置条件：``DataPaths.initialize()`` 已执行（各方法经 ``require_ready`` 复核，
+    未初始化 → ``configuration_error``）。本类不实现 AI/SQLite/组合根。
+    """
+
+    __slots__ = ("_paths", "_intake")
+
+    def __init__(
+        self,
+        paths: DataPaths,
+        intake: IntakeService | None = None,
+    ) -> None:
+        if not isinstance(paths, DataPaths):
+            raise TypeError("paths must be a DataPaths instance")
+        if intake is None:
+            intake = IntakeService()
+        elif not isinstance(intake, IntakeService):
+            raise TypeError("intake must be a product_ingest.IntakeService or None")
+        self._paths = paths
+        self._intake = intake
+
+    # ------------------------------------------------------------ 路径派生
+
+    def _session_root(self, session_id: object) -> str:
+        """校验 session_id 为不透明 token，require_ready 受管根，返回会话目录路径。
+
+        ``session_id`` 非法 → ``InvalidArgumentError``；受管根未初始化/符号链接 →
+        ``ConfigurationError``（均来自 paths 原语，公开错误不回显输入/路径）。
+        零写副作用。
+        """
+        token = validate_opaque_ref(session_id, field="session_id")
+        base = self._paths.require_ready(STAGING_INTAKE_RELATIVE)
+        return os.path.join(base, token)
+
+    def _session_real_root(self, root: str) -> str:
+        """断言 ``root``（含中间组件）解析后仍保持在真实 data_root 内。
+
+        供读取收口：即便 media 子目录被换成指向同 data_root 其它会话的符号链接，
+        realpath 也会解析出会话根之外并在此拒绝（不跨 Session 读取）。
+        """
+        return require_within(self._paths.real_data_root, root)
+
+    # ------------------------------------------------------------ 上传
+
+    def upload(
+        self,
+        session_id: str,
+        uploads: tuple[UploadFileInput, ...],
+    ) -> PreparedUpload:
+        """处理 ``session_id`` 下的一批上传；返回 ``PreparedUpload``。
+
+        固定流程：require_ready → 以 O_EXCL 语义创建 0700 session 目录（已存在/符号
+        链接/竞态 → ``ConflictError``）→ 映射为 product-ingest ``UploadItem`` →
+        ``IntakeService.process`` **恰一次** → 完整映射回 ``PreparedUpload``。任何
+        异常清理本次新建目录并抛稳定脱敏错误；无受控媒体（纯文本/全拒绝）不保留
+        空临时目录。
+        """
+        cleaned = _clean_uploads(uploads)
+        root = self._session_root(session_id)
+        self._exclusive_create(root)
+        created = True
+        try:
+            items = tuple(
+                UploadItem(
+                    relative_path=_safe_relative_name(index, item.client_filename),
+                    declared_mime=item.declared_mime,
+                    content=item.content,
+                )
+                for index, item in enumerate(cleaned)
+            )
+            batch = self._intake.process(items, root)
+            prepared = self._build_prepared(batch, cleaned)
+            if not batch.controlled_media:
+                # 无受控媒体：process 只写了空 manifest；不保留空临时目录。
+                _best_effort_remove(root)
+                created = False
+            return prepared
+        except Exception as exc:
+            if created:
+                _best_effort_remove(root)
+            if isinstance(exc, (InvalidArgumentError, InvalidStateError,
+                                ConflictError, CommerceOpsError)):
+                raise
+            raise _internal(REASON_INTAKE_PROCESS_FAILED,
+                            "intake media processing failed") from exc
+
+    def _exclusive_create(self, root: str) -> None:
+        """以 O_EXCL 语义创建 0700 session 目录；已存在/竞态/非空占位 fail-closed。
+
+        已存在的任意条目（真实目录/文件/符号链接）一律 ``ConflictError``（绝不覆盖
+        或复用旧目录）；并发竞态 mkdir 返回 ``FileExistsError`` 同判冲突；创建后显式
+        ``chmod`` 保证 0700（无视 umask）。
+        """
+        try:
+            os.mkdir(root, _SESSION_DIR_MODE)
+        except FileExistsError as exc:
+            raise ConflictError(
+                "an intake session staging directory already exists; not reusing it",
+                details={"reason": REASON_SESSION_EXISTS},
+            ) from exc
+        except OSError as exc:
+            raise _storage_failure() from exc
+        try:
+            os.chmod(root, _SESSION_DIR_MODE)
+        except OSError:
+            # 无法收紧到 0700：删除刚建目录，绝不留 0700 之外的暴露空目录。
+            _best_effort_remove(root)
+            raise _storage_failure()
+
+    def _build_prepared(
+        self,
+        batch: object,
+        uploads: tuple[UploadFileInput, ...],
+    ) -> PreparedUpload:
+        """把 ``BatchResult`` 完整映射回 ``PreparedUpload``。
+
+        逐文件结果按输入 **index/file_ref** 对齐（不信任 ``original_path`` 文本）；
+        accepted 携带脱敏 ``MediaFact``（sha256 = 暂存归一化 bytes 的
+        ``normalized_sha256``）；``duplicate_of`` 生成 ``DuplicateUpload``；拒绝码、
+        近似重复整数距离与 manifest 原样进入结果。``PreparedUpload`` 构造即校验
+        （manifest strict object / 媒体 ID 唯一 / file_ref 唯一 / 引用一致）。
+        """
+        # 依赖 product-ingest BatchResult 的最小形状（避免构造期强耦合对象身份）。
+        results = getattr(batch, "results", None)
+        near = getattr(batch, "near_duplicates", None)
+        manifest = getattr(batch, "manifest", None)
+        controlled = getattr(batch, "controlled_media", None)
+        if not isinstance(results, (tuple, list)) or not isinstance(manifest, bytes) \
+                or not isinstance(controlled, (tuple, list)) \
+                or not isinstance(near, (tuple, list)):
+            raise _internal(REASON_INTAKE_PROCESS_FAILED,
+                            "the intake service returned a malformed batch result")
+        if len(results) != len(uploads):
+            raise _internal(REASON_INTAKE_PROCESS_FAILED,
+                            "the intake service returned a per-file result count mismatch")
+        accepted: list[AcceptedUpload] = []
+        duplicates: list[DuplicateUpload] = []
+        rejected: list[RejectedUpload] = []
+        for index, result in enumerate(results):
+            item = uploads[index]
+            status = getattr(result, "status", None)
+            media_id = getattr(result, "media_id", None)
+            duplicate_of = getattr(result, "duplicate_of", None)
+            if status is ItemStatus.ACCEPTED and media_id is not None:
+                accepted.append(AcceptedUpload(
+                    file_ref=item.file_ref,
+                    fact=MediaFact(
+                        media_id=media_id,
+                        sha256=getattr(result, "normalized_sha256", None),
+                        filename=item.client_filename,
+                        image_format=_format_from_mime(
+                            getattr(result, "detected_mime", None)),
+                        width=getattr(result, "width", None),
+                        height=getattr(result, "height", None),
+                    ),
+                ))
+            elif status is ItemStatus.ACCEPTED and duplicate_of is not None:
+                duplicates.append(DuplicateUpload(
+                    file_ref=item.file_ref,
+                    media_id=duplicate_of,
+                ))
+            else:
+                rejected.append(RejectedUpload(
+                    file_ref=item.file_ref,
+                    issues=(_issue_code(getattr(result, "problem_code", None)),),
+                ))
+        warnings = [
+            UploadWarning(
+                left_media_id=w.left_media_id,
+                right_media_id=w.right_media_id,
+                distance=w.hamming_distance,
+            )
+            for w in near
+        ]
+        return PreparedUpload(
+            manifest_json=manifest,
+            accepted=accepted,
+            duplicates=duplicates,
+            rejected=rejected,
+            warnings=warnings,
+        )
+
+    # ------------------------------------------------------------ read_media
+
+    def read_media(self, session_id: str, media_id: str) -> bytes | None:
+        """读取 ``session_id`` 下 ``media_id`` 的暂存媒体 bytes；不存在返回 None。
+
+        只从受管 Session 的 manifest/已知媒体文件读取普通非符号链接文件，校验路径
+        边界（解析结果保持在会话根内）与内容 SHA-256。损坏 manifest、重复 media_id
+        匹配、路径越界、非常规文件或内容哈希漂移一律稳定拒绝；不遍历其它 Session。
+        """
+        media_token = _opaque_media_id(media_id)
+        root = self._session_root(session_id)
+        if _is_missing(root):
+            return None
+        try:
+            root_info = os.lstat(root)
+        except OSError as exc:
+            raise _storage_failure() from exc
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+            raise InvalidStateError(
+                "the intake session path is not a safe real directory",
+                details={"reason": REASON_MEDIA_UNSAFE},
+            )
+        # manifest 缺失视为“无已知受控媒体”（该 media_id 不存在 → None）。
+        if _is_missing(os.path.join(root, MANIFEST_FILE_NAME)):
+            return None
+        entries = _parse_manifest_entries(root)
+        matches = [e for e in entries if e[0] == media_token]
+        if not matches:
+            return None
+        if len(matches) > 1:
+            raise InvalidStateError(
+                "the intake manifest maps a media id more than once",
+                details={"reason": REASON_MEDIA_AMBIGUOUS},
+            )
+        _, rel_path, normalized_sha256 = matches[0]
+        target = os.path.join(root, rel_path)
+        # 边界收口：解析（含符号链接）必须保持在会话根真实路径内。
+        session_real = self._session_real_root(root)
+        require_within(session_real, target)
+        try:
+            info = os.lstat(target)
+        except FileNotFoundError as exc:
+            raise InvalidStateError(
+                "a declared intake media file is missing",
+                details={"reason": REASON_MEDIA_MISSING},
+            ) from exc
+        except OSError as exc:
+            raise _storage_failure() from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise InvalidStateError(
+                "a declared intake media file is not a regular file",
+                details={"reason": REASON_MEDIA_UNSAFE},
+            )
+        blob = read_regular_file(target)
+        if hashlib.sha256(blob).hexdigest() != normalized_sha256:
+            raise InvalidStateError(
+                "a declared intake media file does not match its manifest hash",
+                details={"reason": REASON_MEDIA_HASH_MISMATCH},
+            )
+        return blob
+
+    # ------------------------------------------------------------ cleanup
+
+    def cleanup_session(self, session_id: str) -> None:
+        """幂等清理整个 Session 临时命名空间。
+
+        先**完整验证**会话根只含 ``canonical.manifest.json``、``media/`` 与 manifest
+        声明的已知普通媒体文件（无符号链接/未知/多余条目），验证通过才删除；任何验证
+        违约不删除任何条目（无部分清理）。会话根不存在时幂等成功（已清理过）。
+        """
+        root = self._session_root(session_id)
+        if _is_missing(root):
+            return
+        try:
+            root_info = os.lstat(root)
+        except OSError as exc:
+            raise _storage_failure() from exc
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+            raise InvalidStateError(
+                "the intake session path is not a safe real directory",
+                details={"reason": REASON_UNEXPECTED_ENTRY},
+            )
+        _validate_cleanup(root)
+        try:
+            _remove_tree(root)
+        except (CommerceOpsError, OSError):
+            # 删除阶段失败（磁盘/竞态）：不冒充已清空；交由上层记为 cleanup_warning。
+            if _is_missing(root):
+                return
+            raise InvalidStateError(
+                "the intake session cleanup could not be completed",
+                details={"reason": REASON_CLEANUP_FAILED},
+            )
+
+
+def _opaque_media_id(media_id: object) -> str:
+    """media_id 门禁：不透明 token（拒绝路径/分隔符）；非法 → InvalidArgumentError。"""
+    return validate_opaque_ref(media_id, field="media_id")
+
+
+def _validate_cleanup(root: str) -> None:
+    """验证会话根只含 manifest + media/ 中的已知普通媒体文件；违约抛 InvalidStateError。
+
+    不修改/删除任何内容（无部分清理）；验证通过后由调用方整体删除。
+    """
+    try:
+        top = list_directory_entries(root)
+    except CommerceOpsError:
+        raise
+    allowed = {MANIFEST_FILE_NAME, _MEDIA_DIR}
+    for name in top:
+        if name not in allowed:
+            raise InvalidStateError(
+                "the intake session contains an unexpected entry",
+                details={"reason": REASON_UNEXPECTED_ENTRY},
+            )
+    # manifest 必须存在且为普通文件（本会话受控内容的唯一权威）。
+    try:
+        manifest_info = os.lstat(os.path.join(root, MANIFEST_FILE_NAME))
+    except OSError as exc:
+        raise _storage_failure() from exc
+    if stat.S_ISLNK(manifest_info.st_mode) or not stat.S_ISREG(manifest_info.st_mode):
+        raise InvalidStateError(
+            "the intake session manifest is not a regular file",
+            details={"reason": REASON_UNEXPECTED_ENTRY},
+        )
+    entries = _parse_manifest_entries(root)
+    expected_basenames = {
+        rel.split("/", 1)[1] for _, rel, _ in entries
+    }
+    media_dir = os.path.join(root, _MEDIA_DIR)
+    if not expected_basenames:
+        # 无受控媒体：media/ 必须缺席（否则有未知/多余媒体文件）。
+        if not _is_missing(media_dir):
+            raise InvalidStateError(
+                "the intake session has media files but the manifest declares none",
+                details={"reason": REASON_UNEXPECTED_ENTRY},
+            )
+        return
+    try:
+        media_info = os.lstat(media_dir)
+    except FileNotFoundError as exc:
+        raise InvalidStateError(
+            "the intake session manifest declares media but the media directory is missing",
+            details={"reason": REASON_MEDIA_MISSING},
+        ) from exc
+    except OSError as exc:
+        raise _storage_failure() from exc
+    if stat.S_ISLNK(media_info.st_mode) or not stat.S_ISDIR(media_info.st_mode):
+        raise InvalidStateError(
+            "the intake media directory is not a safe real directory",
+            details={"reason": REASON_UNEXPECTED_ENTRY},
+        )
+    present = set(list_directory_entries(media_dir))
+    if present != expected_basenames:
+        # 多余（未知）或缺失（声明但不在盘）媒体文件 → 拒绝清理。
+        if present - expected_basenames:
+            raise InvalidStateError(
+                "the intake media directory contains unknown files",
+                details={"reason": REASON_UNEXPECTED_ENTRY},
+            )
+        raise InvalidStateError(
+            "declared intake media files are missing from the media directory",
+            details={"reason": REASON_MEDIA_MISSING},
+        )
+    for name in present:
+        info = os.lstat(os.path.join(media_dir, name))
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise InvalidStateError(
+                "a declared intake media file is not a regular file",
+                details={"reason": REASON_UNEXPECTED_ENTRY},
+            )
