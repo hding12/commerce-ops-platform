@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-06-v2-s3-04d4-variant-dimension-ui",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04d4-variant-dimension-ui",
+  "objective": "在商品入库内容页加入 Variant 颜色/尺码维度的中文审核与人工修正控件，消费已冻结的 edit_variant_color/edit_variant_size API 动作。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/static/js/intake.js",
+    "commerce-ops/src/commerce_ops/web/static/css/intake.css",
+    "commerce-ops/tests/test_intake_pages.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304d4-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304d4-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_pages.py commerce-ops/tests/test_intake_api.py commerce-ops/tests/test_intake_workflow_review.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "必须基于已合入 main 的 B7 最终 ReviewAction/API 投影实施；不得发明请求字段或修改后端合同。",
+    "每个 Variant 分别展示颜色与尺码：西语当前值为主，中文标签/说明，并显示 AI 原建议、依据、置信度、警告与人工修改标记；Viewer 可见但永远只读。",
+    "Editor 可编辑 code 与 label_es，或明确选择不适用；提交严格为 expected_version + edit_variant_color/edit_variant_size + {variant_id,current}，current 为 {code,label_es} 或 null。code 不允许空格并给出中文输入说明。",
+    "一次用户确认只发送一次动作；成功采纳完整 Session 投影并保持当前步骤，失败只显示安全中文错误，不把用户输入、服务端正文或 raw text写入错误区域。",
+    "低层测试覆盖请求体、null 清空、Viewer 永不解锁、维度审计展示来源以及未知/非法输入前端阻止；真实浏览器验证由 S3-04E 执行。",
+    "只生成一个 allowlist 提交；报告命令、退出码、越界检查以及未访问敏感/生产路径声明。"
+  ]
+}

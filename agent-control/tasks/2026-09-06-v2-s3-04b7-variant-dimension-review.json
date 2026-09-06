@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-06-v2-s3-04b7-variant-dimension-review",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04b7-variant-dimension-review",
+  "objective": "补齐 S3-03/S3-04 遗漏的 Variant color/size 人工审核动作与 Intake API 投影，使用户能修正 AI 维度建议且保留原建议、依据、置信度和警告。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/intake/workflow_review.py",
+    "commerce-ops/src/commerce_ops/web/api/intake.py",
+    "commerce-ops/tests/test_intake_workflow_review.py",
+    "commerce-ops/tests/test_intake_api.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/commerce_ops/application/intake/review.py",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304b7-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304b7-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_review.py commerce-ops/tests/test_intake_workflow_review.py commerce-ops/tests/test_intake_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS、V2 颜色/尺码可人工修正决策，以及既有 review.edit_variant_color/edit_variant_size 领域函数；不得改动已验收领域过渡函数。",
+    "ReviewAction 新增 edit_variant_color/edit_variant_size，并以静态 ACTION_SPECS/TRANSITIONS 暴露；params 严格为 variant_id + current，其中 current 只能是 null 或恰含 code/label_es 的对象，解析后构造 ControlledValue 或 None。未知键、缺键、额外键、错误类型、非法 token/text 均 fail-closed 且不回显值。",
+    "Service 继续保持 Capability 在 Repository IO 前、expected_version CAS、单次 transition/save 和稳定错误；颜色/尺码的 original_ai_value、evidence、confidence、warning_codes、manually_edited 由既有领域逻辑保留。",
+    "Intake API 接受两个新增白名单动作的严格 params，不派生新内部 ID；公开 dimension 投影补全 current、original_ai_value、confidence、evidence、warning_codes、manually_edited，不输出路径/raw text/内部版本。",
+    "测试覆盖 color/size 设置、清空为不适用、重复值、无 Variant、Viewer 零 IO、版本冲突、对象严格形状、API exact payload、公开投影审计字段与错误卫生。",
+    "只生成一个 allowlist 提交；报告命令、退出码、越界检查以及未访问敏感/生产路径声明。"
+  ]
+}
