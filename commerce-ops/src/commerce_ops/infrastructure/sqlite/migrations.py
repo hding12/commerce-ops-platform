@@ -66,6 +66,35 @@ created_at 内容事实，同一 SHA 跨 Product 只存一份事实，供 Produc
 basename/created_by/created_at，sha256 外键引用全局事实；两表均以 trigger 拒绝
 UPDATE/DELETE，事实与 Product 关联均只增不改；不存 bytes/路径/临时 ID/角色/顺序）。
 
+版本 10（``enable-independent-media-mutations``，S4-02F1）**无损重建** migration 8 的
+``hero_versions`` / ``hero_version_bindings``，并新增统一 append-only
+``media_mutations`` 终态幂等台账：
+
+- ``media_mutations`` 每行一条媒体写 mutation 的**终态**记录（mutation_id 主键全局
+  唯一；(operation, idempotency_key) 唯一；行写入后 UPDATE/DELETE 一律由 trigger
+  拒绝）。operation 只允许 ``media.hero.mutate`` / ``media.gallery.register``，action
+  与 operation 严格映射（hero mutate = 已冻结八动作，gallery register =
+  ``register``）；request_fingerprint 为 64 位小写 SHA-256；携带 ExecutionContext
+  审计字段（actor/source/request_id/triggered_by，worker 必须有 triggered_by）、
+  product_key、object_id、status（completed/needs_review，原因与状态配对）与
+  occurred_at。表不存媒体 bytes、路径、basename、Product/Revision 正文、凭证或
+  异常文本。
+- ``hero_versions`` 重建：保留 ``source_mutation_id`` 列名（既有 Product Apply 仍写
+  它），但改为**可空**并新增**可空** ``source_hero_mutation_id``；两列分别 FK
+  ``mutation_intents`` / ``media_mutations`` 且各自唯一，行级 CHECK 强制**恰好一个**
+  非空（SQL 三值逻辑安全）。新增来源身份 trigger：hero 来源必须引用同
+  product_key/object_id 的 ``media.hero.mutate`` completed ``create_draft`` /
+  ``clone_draft`` 记录，防跨商品/跨版本/错误 action 伪造来源。旧行原样迁移
+  （source_mutation_id 保持原值、source_hero_mutation_id 为 NULL）；绑定表无损
+  重建，外键仍指向新 ``hero_versions``；状态机、名称唯一、身份/创建审计不可改写、
+  DRAFT-only insert、DRAFT->READY->ARCHIVED、终态冻结/不可删除与绑定不可变规则
+  与 migration 8 等价（含 NULL 的来源不可改写比较用 ``IS`` 语义，不受三值逻辑
+  绕过）。
+
+重建在同一个 IMMEDIATE 事务内完成（``PRAGMA defer_foreign_keys`` 推迟外键到
+提交，rename/copy/drop 后终态一致才提交；任一步失败整批回滚，不留临时表/半
+ledger/部分重建）。
+
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
 """
@@ -1141,6 +1170,271 @@ END
 """
 
 
+# ---------------------------------------------------------------- 版本 10 DDL（S4-02F1）
+
+# 统一媒体写 mutation 的**终态幂等台账**（append-only；行只允许 INSERT）。
+# mutation_id 主键全局唯一；(operation, idempotency_key) 表级唯一（幂等键为
+# 媒体写栈的显式必填键，NULL 不合法）。operation/action 严格映射到已冻结的
+# media.hero.mutate 八动作或 media.gallery.register 的 register；request_fingerprint
+# 强制 64 位小写十六进制（请求规范指纹，供重放判定）。ExecutionContext 审计字段
+# （actor/source/request_id/triggered_by）与 product_key/object_id 只存身份 token
+# （数据库层最小防御：非空、无控制字符与 ASCII 空白）；worker 来源必须携带
+# triggered_by。status 只允许终态 completed/needs_review，needs_review_reason 与
+# 状态配对；occurred_at 为定宽 UTC 文本（非空）。本表**不存**媒体 bytes、路径、
+# basename、Product/Revision 正文、凭证或异常文本。
+_MEDIA_MUTATIONS_DDL = """
+CREATE TABLE media_mutations (
+    mutation_id         TEXT PRIMARY KEY NOT NULL
+                        CHECK (mutation_id <> ''
+                               AND mutation_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    operation           TEXT NOT NULL
+                        CHECK (operation IN ('media.hero.mutate',
+                                             'media.gallery.register')),
+    action              TEXT NOT NULL
+                        CHECK (action <> ''
+                               AND action NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    idempotency_key     TEXT NOT NULL
+                        CHECK (idempotency_key <> ''
+                               AND idempotency_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    -- 64 位小写十六进制：请求规范指纹（重放判定依据）。
+    request_fingerprint TEXT NOT NULL
+                        CHECK (length(request_fingerprint) = 64
+                               AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    actor               TEXT NOT NULL
+                        CHECK (actor <> ''
+                               AND actor NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    source              TEXT NOT NULL
+                        CHECK (source IN ('web', 'cli', 'worker')),
+    request_id          TEXT
+                        CHECK (request_id IS NULL
+                               OR (request_id <> ''
+                                   AND request_id NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*')),
+    triggered_by        TEXT
+                        CHECK (triggered_by IS NULL
+                               OR (triggered_by <> ''
+                                   AND triggered_by NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*')),
+    product_key         TEXT NOT NULL
+                        CHECK (product_key <> ''
+                               AND product_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    object_id           TEXT NOT NULL
+                        CHECK (object_id <> ''
+                               AND object_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    status              TEXT NOT NULL
+                        CHECK (status IN ('completed', 'needs_review')),
+    needs_review_reason TEXT
+                        CHECK (needs_review_reason IS NULL
+                               OR needs_review_reason <> ''),
+    occurred_at         TEXT NOT NULL
+                        CHECK (occurred_at <> ''),
+    -- operation/action 严格映射：media.hero.mutate 只允许冻结八动作；
+    -- media.gallery.register 只允许 register（禁止跨家族 action 混写）。
+    CHECK ((operation = 'media.hero.mutate'
+            AND action IN ('create_draft', 'clone_draft', 'rename_draft',
+                           'set_binding', 'remove_binding', 'promote',
+                           'archive', 'delete_draft'))
+           OR (operation = 'media.gallery.register' AND action = 'register')),
+    -- worker 来源必须记录触发者（ExecutionContext 合同一致）。
+    CHECK (source <> 'worker' OR triggered_by IS NOT NULL),
+    -- 原因与状态配对：needs_review 必须携带原因；原因只在 needs_review 出现。
+    CHECK (needs_review_reason IS NULL OR status = 'needs_review'),
+    CHECK (status <> 'needs_review' OR needs_review_reason IS NOT NULL),
+    UNIQUE (operation, idempotency_key)
+)
+"""
+
+# append-only：终态台账行一经写入不可改写、不可移除（幂等判定依赖该约束；
+# 不提供清理或级联删除）。
+_MEDIA_MUTATIONS_NO_UPDATE_DDL = """
+CREATE TRIGGER media_mutations_no_update
+BEFORE UPDATE ON media_mutations
+BEGIN
+    SELECT RAISE(ABORT, 'media_mutations are append-only');
+END
+"""
+
+_MEDIA_MUTATIONS_NO_DELETE_DDL = """
+CREATE TRIGGER media_mutations_no_delete
+BEFORE DELETE ON media_mutations
+BEGIN
+    SELECT RAISE(ABORT, 'media_mutations are append-only');
+END
+"""
+
+# hero_versions 重建（版本 10）：迁移 8 版本行的**无损演进**。保留
+# source_mutation_id 列名（既有 Product Apply 仍写它，FK mutation_intents 且全局
+# 唯一），但改为可空；新增可空 source_hero_mutation_id（FK media_mutations 且
+# 全局唯一）。两列必须恰好一个非空（行级 CHECK，NULL 用 ``IS`` 语义判定，不受
+# 三值逻辑影响）；其余列/CHECK/唯一约束与 migration 8 逐项等价，另加两个来源
+# 身份 trigger（见下）。
+_HERO_VERSIONS_V10_DDL = """
+CREATE TABLE hero_versions (
+    hero_version_id         TEXT PRIMARY KEY NOT NULL
+                            CHECK (hero_version_id <> ''
+                                   AND hero_version_id NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*'),
+    product_key             TEXT NOT NULL
+                            CHECK (product_key <> ''
+                                   AND product_key NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*'),
+    version_name            TEXT NOT NULL
+                            CHECK (version_name <> ''
+                                   AND version_name NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*'),
+    name_key                TEXT NOT NULL
+                            CHECK (name_key <> ''
+                                   AND name_key NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*'),
+    -- 两种来源恰好一个非空：旧 Product Apply（mutation_intents，列名保持兼容）
+    -- 或独立 Hero mutation（media_mutations，source_hero_mutation_id）。
+    source_mutation_id      TEXT
+                            REFERENCES mutation_intents (mutation_id)
+                            CHECK (source_mutation_id IS NULL
+                                   OR (source_mutation_id <> ''
+                                       AND source_mutation_id NOT GLOB
+                                           '*[' || char(1) || '-' || char(32)
+                                           || char(127) || ']*')),
+    source_hero_mutation_id TEXT
+                            REFERENCES media_mutations (mutation_id)
+                            CHECK (source_hero_mutation_id IS NULL
+                                   OR (source_hero_mutation_id <> ''
+                                       AND source_hero_mutation_id NOT GLOB
+                                           '*[' || char(1) || '-' || char(32)
+                                           || char(127) || ']*')),
+    status                  TEXT NOT NULL
+                            CHECK (status IN ('draft', 'ready', 'archived')),
+    created_by              TEXT NOT NULL
+                            CHECK (created_by <> ''),
+    created_at              TEXT NOT NULL,
+    updated_at              TEXT NOT NULL,
+    UNIQUE (product_key, name_key),
+    UNIQUE (source_mutation_id),
+    UNIQUE (source_hero_mutation_id),
+    CHECK ((source_mutation_id IS NULL) <> (source_hero_mutation_id IS NULL)),
+    CHECK (updated_at >= created_at)
+)
+"""
+
+# 版本基础身份、两种来源 mutation 与创建审计不可改写。比较用 ``IS``（NOT NULL 与
+# NULL 之间双向不可改写、NULL 与 NULL 视为相等），任何把它们改写成不同值的
+# UPDATE 一律 ABORT；NULL 不会被三值逻辑绕过。
+_HERO_VERSIONS_NO_REWRITE_V10_DDL = """
+CREATE TRIGGER hero_versions_no_rewrite
+BEFORE UPDATE ON hero_versions
+FOR EACH ROW
+WHEN NOT (NEW.hero_version_id IS OLD.hero_version_id
+      AND NEW.product_key IS OLD.product_key
+      AND NEW.source_mutation_id IS OLD.source_mutation_id
+      AND NEW.source_hero_mutation_id IS OLD.source_hero_mutation_id
+      AND NEW.created_by IS OLD.created_by
+      AND NEW.created_at IS OLD.created_at)
+BEGIN
+    SELECT RAISE(ABORT, 'hero version identity and creation audit are immutable');
+END
+"""
+
+# 来源身份（独立 Hero mutation 来源）：source_hero_mutation_id 非空时，必须引用
+# 同 product_key / 同 object_id（= 本版本 hero_version_id）的 media.hero.mutate
+# completed CREATE_DRAFT 或 CLONE_DRAFT 记录。INSERT/UPDATE 双 trigger，防止跨商品
+# /跨版本/错误 action/非 completed 的伪造来源。
+_HERO_VERSIONS_HERO_SOURCE_IDENTITY_INSERT_DDL = """
+CREATE TRIGGER hero_versions_hero_source_identity_insert
+BEFORE INSERT ON hero_versions
+FOR EACH ROW
+WHEN NEW.source_hero_mutation_id IS NOT NULL
+ AND NOT EXISTS (
+     SELECT 1 FROM media_mutations
+     WHERE mutation_id = NEW.source_hero_mutation_id
+       AND operation = 'media.hero.mutate'
+       AND action IN ('create_draft', 'clone_draft')
+       AND status = 'completed'
+       AND product_key = NEW.product_key
+       AND object_id = NEW.hero_version_id)
+BEGIN
+    SELECT RAISE(ABORT, 'hero version source is not its own create or clone media mutation');
+END
+"""
+
+_HERO_VERSIONS_HERO_SOURCE_IDENTITY_UPDATE_DDL = """
+CREATE TRIGGER hero_versions_hero_source_identity_update
+BEFORE UPDATE ON hero_versions
+FOR EACH ROW
+WHEN NEW.source_hero_mutation_id IS NOT NULL
+ AND NOT EXISTS (
+     SELECT 1 FROM media_mutations
+     WHERE mutation_id = NEW.source_hero_mutation_id
+       AND operation = 'media.hero.mutate'
+       AND action IN ('create_draft', 'clone_draft')
+       AND status = 'completed'
+       AND product_key = NEW.product_key
+       AND object_id = NEW.hero_version_id)
+BEGIN
+    SELECT RAISE(ABORT, 'hero version source is not its own create or clone media mutation');
+END
+"""
+
+# 重建用 SQL 常量：版本 10 注册表的语句文本（migration 8 的 DDL 常量保持冻结）。
+# 无源数据丢失的迁移顺序见 ``_REBUILD_HERO_TO_V10_STATEMENTS`` 注释。
+_HERO_VERSIONS_COPY_TO_V10_DDL = """
+INSERT INTO hero_versions (hero_version_id, product_key, version_name, name_key,
+                           source_mutation_id, source_hero_mutation_id, status,
+                           created_by, created_at, updated_at)
+SELECT hero_version_id, product_key, version_name, name_key,
+       source_mutation_id, NULL, status, created_by, created_at, updated_at
+FROM hero_versions_old
+"""
+
+_HERO_VERSION_BINDINGS_COPY_TO_V10_DDL = """
+INSERT INTO hero_version_bindings (hero_version_id, variant_id, sort_order,
+                                   media_sha256, created_at)
+SELECT hero_version_id, variant_id, sort_order, media_sha256, created_at
+FROM hero_version_bindings_old
+"""
+
+# 终态冻结（版本 10 重建等价版）：READY/ARCHIVED 后不可变。与 migration 8 同语义
+# （只允许一次 ready -> archived 状态迁移，名称/name_key/身份/两种来源/创建审计
+# 全部不变，updated_at 不倒退），比较全部用 ``IS``，NULL 来源比较不受三值逻辑影响。
+_HERO_VERSIONS_NON_DRAFT_FROZEN_V10_DDL = """
+CREATE TRIGGER hero_versions_non_draft_frozen
+BEFORE UPDATE ON hero_versions
+FOR EACH ROW
+WHEN OLD.status <> 'draft'
+ AND NOT (OLD.status = 'ready'
+          AND NEW.status = 'archived'
+          AND NEW.hero_version_id IS OLD.hero_version_id
+          AND NEW.product_key IS OLD.product_key
+          AND NEW.version_name IS OLD.version_name
+          AND NEW.name_key IS OLD.name_key
+          AND NEW.source_mutation_id IS OLD.source_mutation_id
+          AND NEW.source_hero_mutation_id IS OLD.source_hero_mutation_id
+          AND NEW.created_by IS OLD.created_by
+          AND NEW.created_at IS OLD.created_at
+          AND NEW.updated_at >= OLD.updated_at)
+BEGIN
+    SELECT RAISE(ABORT, 'hero versions are immutable once ready');
+END
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -1278,6 +1572,40 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _PRODUCT_GALLERY_ASSETS_DDL,
             _PRODUCT_GALLERY_ASSETS_NO_UPDATE_DDL,
             _PRODUCT_GALLERY_ASSETS_NO_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=10,
+        name="enable-independent-media-mutations",
+        statements=(
+            # 重建在同一个 IMMEDIATE 事务内完成：推迟外键到提交，rename/copy/drop
+            # 期间不触发即时 FK 检查；终态一致（绑定/版本指向重建后的新表）才提交。
+            "PRAGMA defer_foreign_keys = ON",
+            _MEDIA_MUTATIONS_DDL,
+            _MEDIA_MUTATIONS_NO_UPDATE_DDL,
+            _MEDIA_MUTATIONS_NO_DELETE_DDL,
+            # 先重命名旧 hero 表（child 外键/trigger 引用跟随到 *_old 名），再以最终
+            # 表名建新表并逐行迁移（source_mutation_id 原值保留、
+            # source_hero_mutation_id 置 NULL）；随后同样重建绑定表使外键指向新表；
+            # 最后删旧表（自动清除同名旧 trigger）并按 v10 语义重建 trigger。
+            "ALTER TABLE hero_versions RENAME TO hero_versions_old",
+            _HERO_VERSIONS_V10_DDL,
+            _HERO_VERSIONS_COPY_TO_V10_DDL,
+            "ALTER TABLE hero_version_bindings RENAME TO hero_version_bindings_old",
+            _HERO_VERSION_BINDINGS_DDL,
+            _HERO_VERSION_BINDINGS_COPY_TO_V10_DDL,
+            "DROP TABLE hero_version_bindings_old",
+            "DROP TABLE hero_versions_old",
+            _HERO_VERSION_BINDINGS_DRAFT_PARENT_INSERT_DDL,
+            _HERO_VERSION_BINDINGS_NO_UPDATE_DDL,
+            _HERO_VERSION_BINDINGS_DRAFT_PARENT_DELETE_DDL,
+            _HERO_VERSIONS_NO_REWRITE_V10_DDL,
+            _HERO_VERSIONS_DRAFT_ONLY_INSERT_DDL,
+            _HERO_VERSIONS_STATUS_TRANSITION_DDL,
+            _HERO_VERSIONS_NON_DRAFT_FROZEN_V10_DDL,
+            _HERO_VERSIONS_TERMINAL_NO_DELETE_DDL,
+            _HERO_VERSIONS_HERO_SOURCE_IDENTITY_INSERT_DDL,
+            _HERO_VERSIONS_HERO_SOURCE_IDENTITY_UPDATE_DDL,
         ),
     ),
 )

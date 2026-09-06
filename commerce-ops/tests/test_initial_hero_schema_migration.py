@@ -88,8 +88,18 @@ _MISSING = object()
 
 
 @pytest.fixture
+
 def db_path(tmp_path):
     return str(tmp_path / "hero-schema.db")
+
+
+@pytest.fixture(autouse=True)
+def _era8_migrations(monkeypatch):
+    """历史 migration 8 测试：显式把注册表截取到 version 8 尾部（本文件所有测试
+    都验证 migration 8 时代的契约），测试结束自动恢复当前软件注册表；不依赖当前
+    尾版本，也不把历史断言改成期望当前尾部。"""
+    real = get_migrations()
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:8])
 
 
 def _raw(path: str, *, foreign_keys: bool = False) -> sqlite3.Connection:
@@ -242,30 +252,39 @@ def _valid_binding_row(**overrides: object) -> dict[str, object]:
     return row
 
 
-# ---------------------------------------------------------------- 注册表尾部
+# ---------------------------------------------------------------- 注册表历史冻结
 
 
-def test_migration_8_registry_tail_is_contiguous_and_frozen() -> None:
+def test_migration_8_registry_prefix_through_8_is_contiguous_and_frozen() -> None:
+    """历史版本 1–8 连续且冻结（本文件只断言历史前缀；当前尾部由
+    ``test_sqlite_database`` 负责）。"""
     registered = get_migrations()
-    assert [migration.version for migration in registered] == [1, 2, 3, 4, 5, 6, 7, 8]
-    assert [migration.name for migration in registered] == list(_ALL_NAMES)
-    assert len({migration.name for migration in registered}) == 8
-    # 已发布 migration 1–7 不被改写：注册表对象与语句都不变（checksum 由语句唯一决定）。
-    assert registered[6].version == 7
-    assert registered[6].name == "create-intake-sessions"
-    assert registered[7].version == 8
-    assert registered[7].name == _V8_NAME
+    assert len(registered) >= 8
+    prefix = registered[:8]
+    assert [migration.version for migration in prefix] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert [migration.name for migration in prefix] == list(_ALL_NAMES)
+    assert len({migration.name for migration in prefix}) == 8
+    # 已发布 migration 1–7 不被改写：注册表对象与语句都不变（checksum 由语句唯一
+    # 决定）；migration 8 名称/语句同样冻结。
+    assert prefix[6].version == 7
+    assert prefix[6].name == "create-intake-sessions"
+    assert prefix[7].version == 8
+    assert prefix[7].name == _V8_NAME
     rebuilt = tuple(
         type(m)(version=m.version, name=m.name, statements=m.statements)
-        for m in registered
+        for m in prefix
     )
-    assert [r.checksum for r in rebuilt] == [m.checksum for m in registered]
+    assert [r.checksum for r in rebuilt] == [m.checksum for m in prefix]
 
 
 # ---------------------------------------------------------------- 迁移与结构
 
 
-def test_fresh_migrate_applies_through_v8_and_is_idempotent(db_path) -> None:
+def test_fresh_migrate_applies_through_v8_and_is_idempotent(db_path,
+                                                            monkeypatch) -> None:
+    """旧软件（只认识 version 1–8）在空库上迁移到 version 8：整批应用且幂等。"""
+    real = get_migrations()
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:8])
     db = SQLiteDatabase(db_path)
     assert db.migrate() == (1, 2, 3, 4, 5, 6, 7, 8)
     assert db.schema_version() == 8
@@ -274,13 +293,13 @@ def test_fresh_migrate_applies_through_v8_and_is_idempotent(db_path) -> None:
     assert db.migrate() == ()  # 幂等：重复执行不重复写
     ledger = _ledger(db_path)
     assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7, 8]
-    real = get_migrations()
+    era = get_migrations()  # 截取后的 era 注册表（monkeypatch 生效期间）。
     # 已发布 v1–v7 断言不改写；v8 登记与注册表一致。
     for index in range(7):
-        assert ledger[index][1] == real[index].name
-        assert ledger[index][2] == real[index].checksum
-    assert ledger[7][1] == real[7].name
-    assert ledger[7][2] == real[7].checksum
+        assert ledger[index][1] == era[index].name
+        assert ledger[index][2] == era[index].checksum
+    assert ledger[7][1] == era[7].name
+    assert ledger[7][2] == era[7].checksum
     assert len(_ledger(db_path)) == 8
 
 
@@ -971,7 +990,8 @@ def test_intent_is_immutable(db_path) -> None:
 def test_v7_ledger_upgrades_to_v8_and_v8_rerun_is_idempotent(
     db_path, monkeypatch
 ) -> None:
-    """旧软件（只认识 version 1–7）迁移到 version 7 后，升级版软件只追加 version 8。"""
+    """旧软件（只认识 version 1–7）迁移到 version 7 后，migration-8 时代软件只
+    追加 version 8（era 注册表显式截取到 8；monkeypatch 生命周期内恢复）。"""
     real = get_migrations()
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:7])
     db = SQLiteDatabase(db_path)
@@ -979,7 +999,7 @@ def test_v7_ledger_upgrades_to_v8_and_v8_rerun_is_idempotent(
     assert db.schema_version() == 7
     assert not ({_INTENT_TABLE, _VERSION_TABLE, _BINDING_TABLE} & _tables(db_path))
     ledger_v7 = _ledger(db_path)
-    monkeypatch.undo()
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:8])
     assert db.migrate() == (8,)
     assert db.schema_version() == 8
     assert {_INTENT_TABLE, _VERSION_TABLE, _BINDING_TABLE} <= _tables(db_path)
@@ -1017,10 +1037,12 @@ def test_v8_failure_rolls_back_whole_batch_without_half_ledger(
     db = SQLiteDatabase(db_path)
     assert db.migrate() == (1, 2, 3, 4, 5, 6, 7)
     assert db.schema_version() == 7
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", (*v1_to_v7, broken))
+    monkeypatch.setattr(
+        migrations_module, "MIGRATIONS", (*v1_to_v7, broken)
+    )
     with pytest.raises(ConfigurationError):
         db.migrate()
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:8])
     # 台账与 v7 表原样保留；v8 DDL 无半版残留。
     assert db.schema_version() == 7
     assert [row[0] for row in _ledger(db_path)] == [1, 2, 3, 4, 5, 6, 7]
@@ -1045,7 +1067,9 @@ def test_v8_checksum_drift_fails_closed(db_path, monkeypatch) -> None:
         name=_V8_NAME,
         statements=(real[7].statements[0] + " -- drift", *real[7].statements[1:]),
     )
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", (*real[:7], drifted))
+    monkeypatch.setattr(
+        migrations_module, "MIGRATIONS", (*real[:7], drifted)
+    )
     with pytest.raises(ConfigurationError) as exc:
         db.migrate()
     assert exc.value.details["reason"] == "checksum_drift"

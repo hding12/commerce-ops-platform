@@ -1,19 +1,28 @@
-"""SQLiteHeroVersionRepository 实现（S4-01c，migration 8 ``create-initial-hero-versions``）。
+"""SQLiteHeroVersionRepository 实现（S4-01c migration 8 hero 表 + migration 10 演进）。
 
 实现 ``application.media.repository.HeroVersionRepository`` Protocol，把 S4-01b
-纯内存 ``HeroVersion`` 状态机安全接入既有 ``hero_versions`` /
-``hero_version_bindings`` schema：
+纯内存 ``HeroVersion`` 状态机安全接入 ``hero_versions`` /
+``hero_version_bindings`` schema（migration 8 建表；migration 10
+``enable-independent-media-mutations`` 无损重建后来源二选一）：
 
 - **读路径**（``get`` / ``list``）：无写事务只读查询；存储行**严格解码**为不可变
   ``HeroVersion`` —— 任何坏状态、坏时间、重复绑定、非法 sha/name、``name_key``
-  与 ``version_name.casefold()`` 漂移、终态（READY/ARCHIVED）零绑定等一律
-  fail-closed 为稳定 ``ConfigurationError``（reason ``corrupt_stored_record``），
-  不猜测、不静默归一化，公开错误不回显行值。绑定顺序为领域 canonical
-  ``variant_id`` 升序；``list`` 固定 ``created_at``、``hero_version_id`` 升序。
+  与 ``version_name.casefold()`` 漂移、终态（READY/ARCHIVED）零绑定、**零来源/
+  双来源**（migration 10 后每行必须恰好一个来源：Product Apply
+  ``source_mutation_id`` XOR 独立 Hero mutation ``source_hero_mutation_id``）、
+  **独立 Hero 来源无法回溯到同 product_key/object_id 的 media.hero.mutate
+  completed create_draft/clone_draft 终态台账**等一律 fail-closed 为稳定
+  ``ConfigurationError``（reason ``corrupt_stored_record``），不猜测、不静默
+  归一化，公开错误不回显行值。来源 provenance 只用于读侧校验，**不进入**公开
+  ``HeroVersion`` 领域快照。绑定顺序为领域 canonical ``variant_id`` 升序；
+  ``list`` 固定 ``created_at``、``hero_version_id`` 升序。
 - **写路径**：``create_draft``（DRAFT 版本行 + 全部绑定同一 ``BEGIN IMMEDIATE``
   事务；来源 ``source_mutation_id`` 必须指向已存在 ``mutation_intents`` 行，
   版本 ID / (product_key, name_key) / source_mutation_id 冲突确定性探测并
-  fail-closed，同内容重放不伪装新建成功）、CAS ``save(previous, current)``
+  fail-closed，同内容重放不伪装新建成功）**仍只走 Product Apply 来源**（行为/错误码
+  与既有调用兼容；独立 Hero mutation 来源行由后续 Infrastructure 提交器经
+  ``media_mutations`` 台账写入，不在此伪造 ``mutation_intents``）、CAS
+  ``save(previous, current)``
   （先在同一事务内逐字段确认数据库快照与 ``previous`` 完全一致，再只允许
   DRAFT->DRAFT / DRAFT->READY / READY->ARCHIVED 单向写入；READY/ARCHIVED 终态
   不改名/改绑定；并发与旧快照稳定 ``ConflictError`` / ``NotFoundError``，
@@ -61,18 +70,37 @@ from ._time import decode_datetime, encode_datetime
 from .database import SQLiteDatabase
 
 #: 本 Repository 读写涉及的表（schema 门禁用；须 +1 与 schema_migrations 匹配）。
-_REPO_TABLES = ("hero_versions", "hero_version_bindings", "mutation_intents")
+#: 读路径对独立 Hero mutation 来源行做来源身份复核，因此也需要 media_mutations。
+_REPO_TABLES = (
+    "hero_versions",
+    "hero_version_bindings",
+    "mutation_intents",
+    "media_mutations",
+)
 
-#: 版本行读取列（显式列清单，严格解码；不含 SELECT *）。
+#: 版本行读取列（显式列清单，严格解码；不含 SELECT *）。migration 10 后
+#: source_mutation_id 可空，另含可空的 source_hero_mutation_id（两列恰好一个非空）。
 _VERSION_SELECT = (
     "SELECT hero_version_id, product_key, version_name, name_key,"
-    " source_mutation_id, status, created_by, created_at, updated_at"
+    " source_mutation_id, source_hero_mutation_id, status, created_by,"
+    " created_at, updated_at"
     " FROM hero_versions"
 )
 #: 绑定行读取列。
 _BINDING_SELECT = (
     "SELECT hero_version_id, variant_id, sort_order, media_sha256, created_at"
     " FROM hero_version_bindings"
+)
+
+#: 独立 Hero mutation 来源复核：source_hero_mutation_id 非空行必须能回溯到同
+#: product_key / 同 object_id（= 本版本 hero_version_id）的 media.hero.mutate
+#: completed create_draft / clone_draft 终态台账行（读侧复核；写侧由数据库 trigger
+#: 与 FK 共同保证）。不存在/不匹配一律视为损坏（corrupt_stored_record）。
+_HERO_SOURCE_PROVENANCE_SELECT = (
+    "SELECT 1 FROM media_mutations"
+    " WHERE mutation_id = ? AND operation = 'media.hero.mutate'"
+    " AND action IN ('create_draft', 'clone_draft') AND status = 'completed'"
+    " AND product_key = ? AND object_id = ? LIMIT 1"
 )
 
 # 状态文本 <-> 领域枚举（机器值对齐 schema CHECK）。
@@ -219,23 +247,41 @@ def _require_row_int(row: sqlite3.Row, column: str) -> int:
     return value
 
 
-def _decode_version(row: sqlite3.Row,
+def _require_optional_canonical_text(value: object) -> str | None:
+    """可空存储文本列：NULL 原样返回；非 NULL 必须为非空无首尾空白文本。"""
+    if value is None:
+        return None
+    return _require_canonical_text(value)
+
+
+def _decode_version(conn: sqlite3.Connection, row: sqlite3.Row,
                     binding_rows: Sequence[sqlite3.Row]) -> HeroVersion:
     """把 ``hero_versions`` 行 + 全部 ``hero_version_bindings`` 行严格解码为
     ``HeroVersion``（不可变快照）。
 
-    任何损坏/篡改（身份/名称/来源文本非 canonical、状态非三值、时间非定宽 UTC
-    文本、``name_key`` 与版本名 casefold 漂移、绑定行含非法 variant/sha/sort_order/
-    时间、同一 Variant 重复绑定、终态 READY/ARCHIVED 零绑定、无法通过领域构造
-    校验的任何语义）一律 fail-closed 抛稳定 ``ConfigurationError``
-    （``corrupt_stored_record``），不猜测、不静默归一化，公开输出不回显行值。
+    任何损坏/篡改（身份/名称/来源文本非 canonical、**零来源或双来源**（migration
+    10 后两种来源必须恰好一个非空）、**独立 Hero 来源不可回溯到同商品/同版本/同
+    action 的 completed 终态台账**、状态非三值、时间非定宽 UTC 文本、``name_key``
+    与版本名 casefold 漂移、绑定行含非法 variant/sha/sort_order/时间、同一 Variant
+    重复绑定、终态 READY/ARCHIVED 零绑定、无法通过领域构造校验的任何语义）一律
+    fail-closed 抛稳定 ``ConfigurationError``（``corrupt_stored_record``），不猜测、
+    不静默归一化，公开输出不回显行值。公开 ``HeroVersion`` 领域对象不暴露来源
+    provenance（两种来源只用于读侧校验，不进入领域快照）。
     """
     try:
         hero_version_id = _require_row_text(row, "hero_version_id")
         product_key = _require_row_text(row, "product_key")
         version_name = _require_row_text(row, "version_name")
         name_key = _require_row_text(row, "name_key")
-        source_mutation_id = _require_row_text(row, "source_mutation_id")
+        source_mutation_id = _require_optional_canonical_text(
+            row["source_mutation_id"]
+        )
+        source_hero_mutation_id = _require_optional_canonical_text(
+            row["source_hero_mutation_id"]
+        )
+        if (source_mutation_id is None) == (source_hero_mutation_id is None):
+            # 恰好一个来源（Product Apply mutation_intents XOR media_mutations）。
+            raise ValueError("stored hero version must have exactly one source")
         created_by = row["created_by"]
         if not isinstance(created_by, str) or not created_by:
             raise ValueError("invalid stored created_by")
@@ -247,6 +293,16 @@ def _decode_version(row: sqlite3.Row,
         # name_key 为应用层派生列：与存储 version_name 的 casefold 不一致即漂移。
         if derive_hero_version_name_key(version_name) != name_key:
             raise ValueError("stored name_key drifted from the version name")
+        if source_hero_mutation_id is not None:
+            # 独立 Hero 来源行：读侧复核台账身份（同 mutation、同商品、同版本、
+            # hero mutate + create_draft/clone_draft + completed）。复核查询的 sqlite3
+            # 故障向外传播，由调用方统一映射为固定 storage_failure。
+            if conn.execute(
+                _HERO_SOURCE_PROVENANCE_SELECT,
+                (source_hero_mutation_id, product_key, hero_version_id),
+            ).fetchone() is None:
+                raise ValueError("stored hero source is not its own create/"
+                                 "clone media mutation")
         status = _STATUS_BY_TEXT[status_text]
         bindings: list[HeroVersionBinding] = []
         for binding_row in binding_rows:
@@ -308,7 +364,7 @@ def _load_snapshot(conn: sqlite3.Connection,
     row = _fetch_version_row(conn, hero_version_id)
     if row is None:
         return None
-    return _decode_version(row, _fetch_binding_rows(conn, hero_version_id))
+    return _decode_version(conn, row, _fetch_binding_rows(conn, hero_version_id))
 
 
 # ---------------------------------------------------------------- 探测助手
@@ -472,7 +528,7 @@ class SQLiteHeroVersionRepository:
             row = _fetch_version_row(conn, cleaned)
             if row is None:
                 return None
-            return _decode_version(row, _fetch_binding_rows(conn, cleaned))
+            return _decode_version(conn, row, _fetch_binding_rows(conn, cleaned))
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
@@ -497,7 +553,7 @@ class SQLiteHeroVersionRepository:
                 hero_version_id = str(row["hero_version_id"])
                 versions.append(
                     _decode_version(
-                        row, _fetch_binding_rows(conn, hero_version_id)
+                        conn, row, _fetch_binding_rows(conn, hero_version_id)
                     )
                 )
             return tuple(versions)

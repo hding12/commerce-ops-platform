@@ -130,6 +130,15 @@ def repo(database) -> SQLiteProductGalleryRepository:
     return SQLiteProductGalleryRepository(database)
 
 
+@pytest.fixture(autouse=True)
+def _era9_migrations(monkeypatch):
+    """历史 migration 9 测试：显式把注册表截取到 version 9 尾部（本文件 schema/
+    迁移测试验证 migration 9 时代的契约），测试结束自动恢复当前软件注册表；不依赖
+    当前尾版本，也不把历史断言改成期望当前尾部。"""
+    real = get_migrations()
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:9])
+
+
 # ---------------------------------------------------------------- 原始 SQL 辅助
 
 
@@ -423,17 +432,24 @@ def test_register_rejects_non_asset_argument(repo, database) -> None:
 # ================================================================ migration 9 schema
 
 
-def test_migration_9_registry_tail_is_contiguous_and_frozen() -> None:
+def test_migration_9_registry_prefix_through_9_is_contiguous_and_frozen() -> None:
+    """历史版本 1–9 连续且冻结（本文件只断言历史前缀；当前尾部由
+    ``test_sqlite_database`` 负责）。"""
     registered = get_migrations()
-    assert [migration.version for migration in registered] == list(
-        range(1, len(registered) + 1)
+    assert len(registered) >= 9
+    prefix = registered[:9]
+    assert [migration.version for migration in prefix] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert prefix[8].version == 9
+    assert prefix[8].name == _V9_NAME
+    assert len(prefix[8].statements) == 6
+    # migration 1-8 名称保持历史稳定（9 只在 8 之后追加）。
+    assert prefix[0].name == "create-mutation-journal-and-product-revisions"
+    assert prefix[7].name == "create-initial-hero-versions"
+    rebuilt = tuple(
+        type(m)(version=m.version, name=m.name, statements=m.statements)
+        for m in prefix
     )
-    assert registered[-1].version == 9
-    assert registered[-1].name == _V9_NAME
-    assert len(registered[-1].statements) == 6
-    # migration 1-8 名称保持历史稳定（9 只在尾部追加）。
-    assert registered[0].name == "create-mutation-journal-and-product-revisions"
-    assert registered[7].name == "create-initial-hero-versions"
+    assert [r.checksum for r in rebuilt] == [m.checksum for m in prefix]
 
 
 def test_migration_9_column_shapes_pks_and_fks(db_path) -> None:
@@ -498,7 +514,7 @@ def test_v8_ledger_upgrades_to_v9_preserving_existing_rows(
     finally:
         conn.close()
     ledger_v8 = _ledger(db_path)
-    monkeypatch.undo()
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:9])
     assert database.migrate() == (9,)
     assert database.schema_version() == 9
     assert _GALLERY_TABLES <= _tables(db_path)
