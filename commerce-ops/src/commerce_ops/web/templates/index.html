@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}概览{% endblock %}
+{% block content %}
+  <section class="page-head">
+    <h1>概览</h1>
+    <p class="muted">商品运营平台 · 中文运营工作台。当前会话：
+      <span class="account-name">{{ actor }}</span>（<span class="badge badge-neutral">{{ role_label }}</span>）
+    </p>
+    <p class="muted mono">请求 ID：{{ request_id }}</p>
+  </section>
+
+  <section class="card" aria-labelledby="ready-title">
+    <h2 id="ready-title" class="h-card">Web 基础已就绪</h2>
+    <p>服务端已完成可信回环代理身份、角色解析、短期 HMAC CSRF、Origin/Host 门禁与稳定错误响应的接入。
+      商品、商品入库、渠道与操作记录模块将在后续阶段在此汇聚。</p>
+  </section>
+
+  {# S3-04A 视觉基线：状态不以颜色为唯一信号，均含字形 + 文本。 #}
+  <section class="card" aria-labelledby="status-title">
+    <h2 id="status-title" class="h-card">界面状态样例（视觉基线）</h2>
+    <ul class="status-list">
+      <li>
+        <span class="status status-success">
+          <span class="status-glyph" aria-hidden="true">✓</span>成功
+        </span>
+        <span class="status-desc muted">已完成或校验通过</span>
+      </li>
+      <li>
+        <span class="status status-warning">
+          <span class="status-glyph" aria-hidden="true">!</span>警告
+        </span>
+        <span class="status-desc muted">需人工确认或留意</span>
+      </li>
+      <li>
+        <span class="status status-error">
+          <span class="status-glyph" aria-hidden="true">✕</span>错误
+        </span>
+        <span class="status-desc muted">阻断操作，需修正</span>
+      </li>
+    </ul>
+    <div class="button-row">
+      <button class="button button-primary" type="button">主操作</button>
+      <button class="button button-ghost" type="button">次要操作</button>
+    </div>
+  </section>
+{% endblock %}

@@ -9,17 +9,31 @@ description = "Commerce Ops Platform V2 组合根（模块化单体）：Applica
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "product-core",
+    "product-ingest",
+    # S3-04A：Web 基础依赖。FastAPI（应用/路由/中间件/异常处理）、Jinja2（中文
+    # 页面模板）、uvicorn（127.0.0.1 进程内服务入口，仅监听回环）。
+    "fastapi",
+    "jinja2",
+    "uvicorn",
 ]
 
 [tool.uv.sources]
 # S2-03B：对 monorepo product-core/tool-src 的直接 Python 包依赖（不走 sys.path/
 # shell/HTTP/复制模型）；uv 据此生成可复现的 commerce-ops/uv.lock。
 product-core = { path = "../product-core/tool-src" }
+# S3-04A：product-ingest 本地路径依赖，供后续商品入库组合装配阶段直连（S3-04C/D）。
+product-ingest = { path = "../product-ingest" }
 
 [dependency-groups]
 dev = [
     "pytest>=9.0.3",
+    # S3-04A：Starlette/FastAPI TestClient（ASGI 进程内）依赖 httpx。
+    "httpx",
 ]
+
+[tool.setuptools.package-data]
+# S3-04A：Web 中文模板与静态 CSS 随包发布（wheel 安装后仍可用，不进锁文件）。
+"commerce_ops.web" = ["templates/*.html", "static/css/*.css"]
 
 [project.scripts]
 # V2 统一 CLI 面在后续阶段落地（见 plans/2026-09-02-commerce-ops-platform-v2-implementation.md S7-01）；

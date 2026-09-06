@@ -1,0 +1,61 @@
+"""Web FastAPI 依赖（S3-04A）。
+
+中间件把解析好的 ``GateState`` 写入 ``scope["state"]``（FastAPI ``request.state``
+自动可见）；本模块据此构造不可变 ``ExecutionContext``（capabilities 来自角色映射），
+并提供 ``require_capability`` 能力依赖。后端 Capability 是授权唯一判定基础。
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+
+from fastapi import Request
+
+from commerce_ops.application.contracts import (
+    Capability,
+    ExecutionContext,
+    PermissionDeniedError,
+    Role,
+    Source,
+)
+from commerce_ops.application.contracts.capabilities import capabilities_for_role
+
+# source=web；request_id 由 Web 边缘（中间件）生成。
+_WEB_SOURCE = Source.WEB
+
+
+def web_execution_context(request: Request) -> ExecutionContext:
+    """从中间件写入的 GateState 构造不可变 ExecutionContext（fail-closed）。"""
+    state = request.state
+    role = getattr(state, "role", None)
+    actor = getattr(state, "actor", None)
+    if not isinstance(role, Role) or not isinstance(actor, str):
+        raise PermissionDeniedError(
+            "request identity was not established",
+            details={"reason": "missing_identity"},
+        )
+    return ExecutionContext(
+        actor=actor,
+        source=_WEB_SOURCE,
+        capabilities=capabilities_for_role(role),
+        request_id=getattr(state, "request_id", None),
+        idempotency_key=getattr(state, "idempotency_key", None),
+    )
+
+
+def require_capability(capability: Capability) -> Callable[[Request], ExecutionContext]:
+    """返回一个依赖：要求当前请求具备指定能力，否则抛 PermissionDeniedError。"""
+    if not isinstance(capability, Capability):
+        raise ValueError("capability must be a Capability member")
+    expected = capability
+
+    def dependency(request: Request) -> ExecutionContext:
+        ctx = web_execution_context(request)
+        if not ctx.has_capability(expected):
+            raise PermissionDeniedError(
+                "actor lacks required capability",
+                details={"capability": expected.value, "reason": "insufficient_capability"},
+            )
+        return ctx
+
+    return dependency
