@@ -550,6 +550,26 @@ def test_rejected_upload_requires_at_least_one_issue() -> None:
         RejectedUpload(file_ref="f1", issues=())
 
 
+def test_upload_issue_code_exposes_new_batch_and_processing_codes() -> None:
+    # 稳定机器 token（适配需区分“总字节超限”与“内部处理失败”）。
+    assert UploadIssueCode.BATCH_TOO_LARGE.value == "batch_too_large"
+    assert UploadIssueCode.PROCESSING_FAILED.value == "processing_failed"
+    assert UploadIssueCode.TOO_MANY_FILES.value == "too_many_files"
+    assert UploadIssueCode.TOO_LARGE.value == "too_large"
+
+
+def test_rejected_upload_carries_batch_and_processing_codes() -> None:
+    rej = RejectedUpload(
+        file_ref="f1",
+        issues=(UploadIssueCode.BATCH_TOO_LARGE, UploadIssueCode.PROCESSING_FAILED),
+    )
+    assert rej.issues == (
+        UploadIssueCode.BATCH_TOO_LARGE, UploadIssueCode.PROCESSING_FAILED)
+    assert rej.file_ref == "f1"
+    # repr 仍不回显内容。
+    assert "batch_too_large" not in repr(rej)
+
+
 def test_command_rejects_duplicate_file_ref() -> None:
     with pytest.raises(InvalidArgumentError):
         make_command(natural_language="Hola",

@@ -223,8 +223,12 @@ class UploadIssueCode(StrEnum):
     DIMENSIONS_TOO_SMALL = "dimensions_too_small"
     #: 单文件超过大小门限
     TOO_LARGE = "too_large"
-    #: 超过文件数量/总字节门限
+    #: 批次总字节超过门限
+    BATCH_TOO_LARGE = "batch_too_large"
+    #: 超过文件数量门限
     TOO_MANY_FILES = "too_many_files"
+    #: 内部处理失败（归一编码 / 隔离写入等）
+    PROCESSING_FAILED = "processing_failed"
 
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
