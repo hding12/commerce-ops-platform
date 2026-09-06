@@ -1,0 +1,41 @@
+{
+  "task_id": "2026-09-07-v2-s4-02c1-gallery-sqlite",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02c1-gallery-sqlite",
+  "objective": "实现 Product Gallery 正式素材的 SQLite schema v9 与 ProductGalleryRepository，保存全局内容事实和 Product 关联，保证严格解码、幂等登记、冲突分类和不可变存储。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/gallery_repository.py",
+    "commerce-ops/tests/test_sqlite_gallery_repository.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/media/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/hero_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/mutation_uow.py",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402c1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402c1-secrets commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_sqlite_gallery_repository.py commerce-ops/tests/test_sqlite_database.py commerce-ops/tests/test_media_asset_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 10.1-10.4、application.media.assets、SQLite migrations/database/_time、hero/intake/sku repository 的错误与事务惯例；只追加 migration 9，严禁改写 migration 1-8 文本或 checksum。",
+    "migration 9 新增全局 media_asset_facts（sha256 主键、image_format、width、height、byte_size、事实创建时间）与 product_gallery_assets（product_key+sha256 主键、basename、created_by、created_at，FK 全局事实）；同一 SHA 跨 Product 复用一份事实，不存 bytes/路径/临时 ID/角色/顺序。",
+    "两表使用数据库 CHECK 防御小写 SHA、正整数、非空/无控制字符 token，并用 trigger 禁止 UPDATE/DELETE；事实与 Product 关联均只增不改。migration 9 必须支持空库 0→9、既有 v8→9、重复 migrate 幂等和并发迁移。",
+    "实现 SQLiteProductGalleryRepository，结构满足 ProductGalleryRepository；get/list 只读且严格解码，list 固定 created_at、sha256 升序并返回 tuple。连接来自现有 SQLiteDatabase，不读取环境变量或路径。",
+    "register 在一个 IMMEDIATE 事务中处理：新 SHA 先登记全局事实再登记 Product 关联；跨 Product 同 SHA 且全局事实一致可复用；全局事实冲突或同 Product+SHA 事实不同均抛 ConflictError 且零变化；同 Product+SHA 完全相同幂等返回既有对象。",
+    "所有查询参数先稳定校验；坏存储行/缺失全局事实/字段漂移抛 ConfigurationError reason=corrupt_stored_record；sqlite 故障统一 storage_failure；唯一/FK 冲突必须先确定性探测或在事务内安全分类，不回显 SQLite 文本、product_key、SHA、basename、actor、时间或路径。不得使用 except/pass 吞错。",
+    "Repository 不重复执行 gallery_entry_issue：方向/最小边是上传 Application 门禁；但 DTO 自身完整事实校验必须生效。不得实现 Blob IO、审计、上传、删除、角色绑定或渠道逻辑。",
+    "测试覆盖 0→9、8→9 数据保留、幂等/并发迁移、新登记/读取/排序、同产品幂等重放、同身份事实冲突、跨产品同 SHA 复用与事实冲突、坏行/孤儿行、触发器不可更新删除、并发登记、关闭连接/storage failure、错误脱敏；仅内存或临时 SQLite 和合成元数据。",
+    "只生成一个 allowlist 提交；报告测试命令与退出码、越界检查、已知风险和未访问敏感/生产路径声明。"
+  ]
+}
