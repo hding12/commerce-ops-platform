@@ -1,0 +1,42 @@
+{
+  "task_id": "2026-09-06-v2-s3-04d3-web-composition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-06-v2-s3-04d3-web-composition",
+  "objective": "完成 S3-04 Intake Web 显式组合装配与合成浏览器验收入口：服务包存在时同时注册页面/API，不存在时整组关闭；保留 create_app 零环境、零数据根副作用。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/__init__.py",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/tests/test_intake_web_composition.py",
+    "commerce-ops/tests/support/intake_browser_fixture.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "env UV_CACHE_DIR=/private/tmp/pi-uv-cache PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s304d3-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s304d3-secrets uv run --offline --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_web_foundation.py commerce-ops/tests/test_intake_api.py commerce-ops/tests/test_intake_pages.py commerce-ops/tests/test_intake_web_composition.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS、S3-04 合同以及已合入 main 的 D1/D2 最终代码；不得复制 Application 逻辑到 Web。",
+    "create_app 新增显式可选 IntakeApiServices 与 IntakeAiScheduler 注入。services 缺省时 Intake 页面和 API 整组不注册；services 存在时同时注册 intake 页面 router 与 create_intake_router，避免半启用。scheduler 只能随 services 使用，非法组合 fail-closed。",
+    "保留 create_app 导入/构造零环境读取、零数据根/网络/线程副作用；未注入 Intake 时既有 Web 行为、健康探针和安全门禁不变。默认调度器只能在实际 AI start 后创建线程。",
+    "更新 commerce_ops.web 公开导出到最小必要组合面，并让 static/js/*.js 随 wheel 包发布；不得新增依赖或修改锁文件。",
+    "集成测试覆盖 Intake 整组开关、页面/API 同时可达、静态 JS 可达、Viewer 只读与写拒绝、非法 scheduler 组合、既有 create_app 兼容和无副作用。",
+    "新增仅供测试/真实浏览器验收的合成 fixture：使用内存或显式临时状态、合成媒体、fake AI/受控 Application 服务；不得读取正式数据根、真实凭证、真实媒体或连接生产模型。fixture 应能完成创建、生成、结构/字段编辑、校验、Apply 与刷新查看，并提供清晰启动入口。",
+    "只生成一个 allowlist 提交；报告命令、退出码、越界检查以及未访问敏感/生产路径声明。"
+  ]
+}
