@@ -1,4 +1,4 @@
-"""Intake 薄 FastAPI API（S3-04D1，plans/2026-09-06-v2-s3-04-web-intake.md §3）。
+"""Intake 薄 FastAPI API（S3-04D1，plans/2026-09-06-v2-s3-04-web-intake.md §3 + §6 补充合同）。
 
 本模块把「网页商品入库」四步流程的浏览器操作映射为 7 个 JSON API + 1 个受控
 GET 媒体端点（全部位于 ``/api/v1/intake`` 前缀下）：
@@ -7,37 +7,53 @@ GET 媒体端点（全部位于 ``/api/v1/intake`` 前缀下）：
   ``file_ref`` 按请求顺序生成；``session_id`` 由 (actor, Idempotency-Key)
   单向确定性派生。
 - ``GET /sessions/{session_id}``：受保护 Session 公开投影。
-- ``POST /sessions/{session_id}/ai-runs``：启动一次 AI 生成（先返回 AI_RUNNING
-  投影，再交给注入的后台调度器**恰调用一次** complete）。
+- ``POST /sessions/{session_id}/ai-runs``：启动一次 AI 生成。**顺序纪律**：
+  READ/Session 门禁与全部投影依赖（media assets、product types 选项）在
+  ``start`` **之前**准备；``start`` 成功持久 AI_RUNNING 后**立即**交给注入
+  后台调度器恰一次 complete（其间无可失败查询 / 投影）；响应返回 AI_RUNNING
+  投影。
 - ``POST /sessions/{session_id}/ai-runs/{run_id}/cancel``：取消 AI 生成。
 - ``POST /sessions/{session_id}/review/actions``：审核动作白名单编辑。
-- ``POST /sessions/{session_id}/validate``：确定性校验刷新。
-- ``POST /sessions/{session_id}/apply``：提交入库（成功返回 ``product_url``）。
+  浏览器**不得提交** ``adapter_version`` 或新建对象的内部 ID：
+  ``switch_product_type`` 只收 ``product_type_key``（``adapter_version`` 经注入
+  Product Type 选项查询内部取得）；``create_style`` 只收 ``name_es``；
+  ``create_variant`` 只收**现有** ``style_id`` + ``review_name``；
+  ``split_variant`` 只收**现有** ``variant_id`` / ``new_review_name`` / 可选媒体
+  列表。新 ``style_id`` / ``variant_id`` 由 (actor, Idempotency-Key) 域隔离
+  确定性派生后再构造 ``ReviewCommand``。其余动作严格透传白名单参数。
+- ``POST /sessions/{session_id}/validate``：确定性校验刷新（B6）。
+- ``POST /sessions/{session_id}/apply``：提交入库。本层构造真实
+  ``IntakeSubmissionCommand``（B5 合同）并**恰调用一次**
+  ``IntakeSubmissionService.execute(command)``；成功返回 ``product_url``。
 - ``GET /sessions/{session_id}/media/{media_id}``：受控媒体读取（MIME/ETag）。
+  读取前**必须**先通过 ``query.get``（等价 Application READ 门禁 + Session
+  存在性），缺失 Session 不探测媒体。
 
 设计边界（与根 AGENTS.md / S3-04 合同一致）：
 
 - **薄映射**：router 由 ``create_intake_router`` 工厂创建；所有业务动作委托给
-  工厂注入的 ``IntakeApiServices``。本模块**不直接访问** Repository、DataPaths、
-  文件系统、AI Provider 或 Apply Executor；媒体 bytes 与 Product Type 选项经
-  Application-facing Protocol（``IntakeMediaService`` / ``IntakeProductTypesQuery``）
-  受控取得，路径 / manifest 原文 / raw_text / credential 不进入公开输出。
-- **能力由 Application 判定**：Viewer 可 GET Session / 媒体；所有写操作由注入
-  服务自身的 Capability 检查拒绝（本层不重复实现授权）。CSRF / Origin / Host /
-  Idempotency-Key 由全局安全中间件（``web.security.gate``）继续处理。
-- **请求严格形状**：JSON 写请求只接受合同字段（未知字段拒绝、类型严格、无
-  路径 / 正式 ID / SKU code / Profile / Prompt / adapter_version / hash）；
-  上传读取有 40 文件、逐文件 20 MiB、总 300 MiB 上限。
+  工厂注入的 ``IntakeApiServices``。本模块**不直接访问** Repository、
+  DataPaths、文件系统、AI Provider 或 Apply Executor；媒体 bytes 与 Product
+  Type 选项经 Application-facing Protocol（``IntakeMediaService`` /
+  ``IntakeProductTypesQuery``）受控取得，路径 / manifest 原文 / raw_text /
+  credential 不进入公开输出。
+- **能力由 Application 判定**：Viewer 可 GET Session / 媒体（READ）；所有写
+  操作由注入服务自身的 Capability 检查拒绝（本层不重复实现授权）。CSRF /
+  Origin / Host / Idempotency-Key 由全局安全中间件继续处理。
+- **请求严格形状**：JSON 写请求只接受合同字段（未知字段拒绝、类型严格）；
+  上传读取有 40 文件、逐文件 20 MiB、总 300 MiB 上限；不接受客户端路径 /
+  正式 ID / SKU code / Profile / Prompt / adapter_version / hash。现有对象 ID
+  作为点击目标引用可提交（白名单动作参数）。
 - **错误卫生**：只回 ``{data}`` 成功体；错误一律交给既有异常处理器生成稳定
   ``{error:{code,message,details}}``，本层不输出异常 repr / 请求正文 / 媒体
   bytes / 路径；用户文本只出现在成功 data。
-- **依赖冻结情况**：``workflow_upload``（创建命令 / 上传 DTO）、
-  ``workflow_generation``（StartGenerationCommand / StartedGenerationJob）、
-  ``workflow_review``（ReviewCommand）与 ``contracts`` 已冻结并可直接使用；
-  ``IntakeQueryService`` / ``IntakeValidationService``（S3-04B6）与提交门面
-  （S3-04B5）所在分支尚未合入本 worktree —— 本模块以等名 Protocol 声明其
-  **冻结形状**（见模块 docstring 中每个 Protocol），测试注入 fake，合入后由
-  组合根直接装配，**不在本模块复制 Application 逻辑**。
+- **依赖冻结情况**：B1/B2/B3/B4/B5/B6 与 contracts 均已合入本分支 ——
+  ``IntakeQueryService``（B6）、``IntakeReviewService``（B3）、
+  ``IntakeValidationService``（B6）、``IntakeSubmissionService`` /
+  ``IntakeSubmissionCommand``（B5）、``StartGenerationService`` /
+  ``CompleteGenerationService``（B4）的真实服务类可由组合根注入；本模块以等名
+  Protocol 声明其**最小消费面**（与真实签名一致），不在本模块复制 Application
+  逻辑。
 """
 
 from __future__ import annotations
@@ -77,7 +93,13 @@ from commerce_ops.application.intake.workflow_generation import (
     StartGenerationCommand,
     StartedGenerationJob,
 )
-from commerce_ops.application.intake.workflow_review import ReviewCommand
+from commerce_ops.application.intake.workflow_review import (
+    ReviewAction,
+    ReviewCommand,
+)
+from commerce_ops.application.intake.workflow_submission import (
+    IntakeSubmissionCommand,
+)
 from commerce_ops.application.intake.workflow_upload import (
     AcceptedUpload,
     CreateIntakeCommand,
@@ -109,6 +131,8 @@ _READ_CHUNK_BYTES = 1024 * 1024
 
 #: 不透明 token 形状（与 application.intake.contracts._OPAQUE_TOKEN_RE 一致）。
 _OPAQUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
+#: 版本 token 形状（adapter_version；与 application 层 _VERSION_TOKEN_RE 一致）。
+_VERSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 #: 普通文件名清洗（与 workflow_upload 的普通文件名规则一致）。
 _FILENAME_PATH_SEP_RE = re.compile(r"[/\\]")
 _FILENAME_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -123,7 +147,11 @@ _REASON_BATCH_TOO_LARGE = "batch_too_large"
 _REASON_MISSING_FILENAME = "missing_filename"
 _REASON_MISSING_IDEMPOTENCY = "missing_idempotency_key"
 _REASON_INVALID_TOKEN = "invalid_token"
+_REASON_INVALID_TYPE = "invalid_type"
 _REASON_MEDIA_NOT_FOUND = "media_not_found"
+_REASON_UNKNOWN_ACTION = "unknown_action"
+_REASON_UNKNOWN_PARAM = "unknown_param"
+_REASON_UNKNOWN_PRODUCT_TYPE = "unknown_product_type"
 
 
 def _redacted_repr(value: object) -> str:
@@ -137,32 +165,34 @@ def _invalid(field: str, reason: str, message: str) -> InvalidArgumentError:
 
 
 # ---------------------------------------------------------------------------
-# 确定性派生（session_id / run_id）
+# 确定性派生（session_id / run_id / 新建 style·variant 内部 ID）
 # ---------------------------------------------------------------------------
 
 
 def derive_intake_token(kind: str, *, actor: str, idempotency_key: str | None) -> str:
-    """从 (actor, Idempotency-Key) **单向确定性**派生会话 / 运行 token。
+    """从 (actor, Idempotency-Key) **单向确定性**派生内部 token。
 
     - 相同输入 → 相同输出（重试 / 刷新映射到同一 token）；
     - 不可逆（SHA-256），**不回显原始 Idempotency-Key**；
-    - ``kind`` 域隔离（session / ai-run 永不碰撞）；
+    - ``kind`` 域隔离（session / ai-run / style / variant 互不碰撞）；
+    - ``actor`` 是**已验证非空 str**（如 ``alice@example.com``）即参与哈希，
+      不做字符集限制；
     - 输出满足 ``_OPAQUE_RE``（字母数字开头，仅 ``[A-Za-z0-9._-]``）。
 
-    输入形状非法时抛稳定 ``InvalidArgumentError``（不回显 key）。
+    输入形状非法时抛稳定 ``InvalidArgumentError``（不回显 key / actor 内容）。
     """
     if not isinstance(kind, str) or not kind.strip():
         raise _invalid("kind", _REASON_INVALID_TOKEN, "kind must be a string")
     cleaned_kind = kind.strip()
     if _OPAQUE_RE.fullmatch(cleaned_kind) is None or len(cleaned_kind) > 48:
         raise _invalid("kind", _REASON_INVALID_TOKEN, "kind must be an opaque token")
-    if not isinstance(actor, str) or not actor.strip() or _OPAQUE_RE.fullmatch(actor.strip()) is None:
-        raise _invalid("actor", _REASON_INVALID_TOKEN, "actor must be an opaque token")
+    if not isinstance(actor, str) or not actor.strip():
+        raise _invalid("actor", _REASON_INVALID_TOKEN, "actor must be a non-empty string")
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
         raise _invalid(
             "idempotency_key",
             _REASON_MISSING_IDEMPOTENCY,
-            "an idempotency-key header is required for deterministic session and run ids",
+            "an idempotency-key header is required for deterministic tokens",
         )
     raw = idempotency_key.strip()
     if _OPAQUE_RE.fullmatch(raw) is None:
@@ -218,7 +248,8 @@ class _ReviewBody(BaseModel):
     """审核动作请求：expected_version + 白名单 action + 严格 params。
 
     params 的逐动作 schema / 类型 / 缺省校验由 Application
-    （``IntakeReviewService``）完成，本层只保证顶层形状。
+    （``IntakeReviewService``）完成；本层只保证顶层形状，并对四类含内部
+    派生字段的动作做浏览器参数白名单（见 ``_build_review_params``）。
     """
 
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -249,6 +280,117 @@ class _ApplyBody(BaseModel):
         if value < 0:
             raise ValueError("expected_version must be a non-negative integer")
         return value
+
+
+# ---------------------------------------------------------------------------
+# 审核动作：浏览器参数白名单与内部派生字段
+# ---------------------------------------------------------------------------
+
+#: 需 Web 层补齐内部派生字段的动作 → 浏览器**允许提交**的参数键集合。
+#: 新增/删除须与 Application 的 ReviewAction 白名单（workflow_review
+#: ``_ACTION_SPECS``）保持同步，由 Codex 审核。
+_REVIEW_SPECIAL_ACTIONS: dict[ReviewAction, frozenset[str]] = {
+    # 只收 product_type_key；adapter_version 由注入 Product Type 选项内部解析。
+    ReviewAction.SWITCH_PRODUCT_TYPE: frozenset({"product_type_key"}),
+    # 只收 name_es；style_id 由 (actor, Idempotency-Key) 确定性派生。
+    ReviewAction.CREATE_STYLE: frozenset({"name_es"}),
+    # 只收现有 style_id + review_name；variant_id 确定性派生。
+    ReviewAction.CREATE_VARIANT: frozenset({"style_id", "review_name"}),
+    # 只收现有 variant_id + new_review_name + 可选媒体列表；new_variant_id 派生。
+    ReviewAction.SPLIT_VARIANT: frozenset(
+        {"variant_id", "new_review_name", "move_hero_media", "move_detail_media"}
+    ),
+}
+
+#: 内部 ID 派生域（与 actor + Idempotency-Key 组成单向输入；域隔离防碰撞）。
+_DERIVE_STYLE = "style"
+_DERIVE_VARIANT = "variant"
+_DERIVE_SPLIT = "variant-split"
+
+
+def _require_mapping(value: object, field: str) -> dict[str, Any]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, dict):
+        raise _invalid(field, _REASON_INVALID_TYPE, f"{field} must be a JSON object")
+    return value
+
+
+def _require_string(value: object, field: str) -> str:
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise _invalid(field, _REASON_INVALID_TYPE, f"{field} must be a string")
+    return value
+
+
+def _build_review_params(
+    action: ReviewAction,
+    params: object,
+    *,
+    actor: str,
+    idempotency_key: str | None,
+    product_types: tuple["ProductTypeOption", ...],
+) -> dict[str, Any]:
+    """构造传给 ``ReviewCommand`` 的最终 params。
+
+    对含内部派生字段的四类动作：校验浏览器参数 ⊆ 白名单（拒绝内部字段，例如
+    ``adapter_version``、新建对象 ``style_id``/``variant_id``/``new_variant_id``），
+    然后补齐确定性派生的内部字段 / 由注入 Product Type 选项解析 adapter_version。
+    其余动作把浏览器 params 原样透传（Application 白名单二次把关）。
+
+    任何失败抛稳定 ``InvalidArgumentError``（不回显业务值）。
+    """
+    allowed = _REVIEW_SPECIAL_ACTIONS.get(action)
+    if allowed is None:
+        return dict(_require_mapping(params, "params"))
+    raw = _require_mapping(params, "params")
+    for key in raw:
+        if key not in allowed:
+            raise _invalid(key, _REASON_UNKNOWN_PARAM, "this field is not accepted from the browser for this action")
+
+    if action is ReviewAction.SWITCH_PRODUCT_TYPE:
+        product_type_key = _require_string(raw["product_type_key"], "product_type_key")
+        option = _find_product_type(product_types, product_type_key)
+        if option is None:
+            raise _invalid(
+                "product_type_key",
+                _REASON_UNKNOWN_PRODUCT_TYPE,
+                "the requested product type is not available",
+            )
+        # adapter_version 是内部受控值：只来自注入选项，浏览器不可提交。
+        return {"product_type_key": product_type_key, "adapter_version": option.adapter_version}
+
+    if action is ReviewAction.CREATE_STYLE:
+        return {
+            "style_id": derive_intake_token(_DERIVE_STYLE, actor=actor, idempotency_key=idempotency_key),
+            "name_es": _require_string(raw["name_es"], "name_es"),
+        }
+
+    if action is ReviewAction.CREATE_VARIANT:
+        return {
+            "style_id": _require_string(raw["style_id"], "style_id"),
+            "variant_id": derive_intake_token(_DERIVE_VARIANT, actor=actor, idempotency_key=idempotency_key),
+            "review_name": _require_string(raw["review_name"], "review_name"),
+        }
+
+    # SPLIT_VARIANT
+    params_out: dict[str, Any] = {
+        "variant_id": _require_string(raw["variant_id"], "variant_id"),
+        "new_variant_id": derive_intake_token(_DERIVE_SPLIT, actor=actor, idempotency_key=idempotency_key),
+        "new_review_name": _require_string(raw["new_review_name"], "new_review_name"),
+    }
+    if "move_hero_media" in raw:
+        params_out["move_hero_media"] = raw["move_hero_media"]
+    if "move_detail_media" in raw:
+        params_out["move_detail_media"] = raw["move_detail_media"]
+    return params_out
+
+
+def _find_product_type(
+    options: tuple["ProductTypeOption", ...],
+    product_type_key: str,
+) -> "ProductTypeOption | None":
+    for option in options:
+        if option.product_type_key == product_type_key:
+            return option
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -301,18 +443,19 @@ class MediaAsset:
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
 class MediaContent:
-    """一次受控媒体读取结果（GET media 端点）：bytes + 展示 MIME。
+    """一次受控媒体读取结果（GET media 端点）：非空 bytes + 展示 MIME。
 
     组合根由 ``IntakeTemporaryStorage.read_media`` 等安全读取实现装配；
-    本对象不含路径 / 原始文件名，MIME 只用于 HTTP Content-Type。
+    构造拒绝空 bytes / 非 bytes / 畸形 MIME（fail-closed，错误不回显内容），
+    ``repr`` 恒 ``<redacted>``（不含 bytes）。
     """
 
     content: bytes
     mime_type: str | None
 
     def __init__(self, *, content: object, mime_type: object = None) -> None:
-        if not isinstance(content, bytes):
-            raise _invalid("content", "invalid_type", "content must be bytes")
+        if not isinstance(content, bytes) or not content:
+            raise _invalid("content", "empty", "media content must be non-empty bytes")
         cleaned_mime: str | None = None
         if mime_type is not None:
             if not isinstance(mime_type, str) or _MIME_RE.fullmatch(mime_type.strip()) is None:
@@ -327,18 +470,27 @@ class MediaContent:
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
 class ProductTypeOption:
-    """一个可选的 Product Type（公开投影用）。
+    """一个可选的 Product Type（公开投影 + switch_product_type 内部解析用）。
 
     由注入的 ``IntakeProductTypesQuery`` 从受控 Product Type 目录派生；
-    ``label_es`` 为展示用西语标签（可为 None）。``repr`` 恒 ``<redacted>``。
+    ``label_es`` 为展示用西语标签（可为 None）；``adapter_version`` 为**内部**
+    受控版本 token（浏览器可读但不可提交；switch 动作由本层用它补齐参数）。
+    ``repr`` 恒 ``<redacted>``。
     """
 
     product_type_key: str
     label_es: str | None
+    adapter_version: str
 
-    def __init__(self, *, product_type_key: object, label_es: object = None) -> None:
+    def __init__(
+        self,
+        *,
+        product_type_key: object,
+        label_es: object = None,
+        adapter_version: object = None,
+    ) -> None:
         if not isinstance(product_type_key, str):
-            raise _invalid("product_type_key", "invalid_type", "product_type_key must be a string")
+            raise _invalid("product_type_key", _REASON_INVALID_TYPE, "product_type_key must be a string")
         stripped = product_type_key.strip()
         # 机器 token：小写字母数字 + [._-]（与 _clean_machine 形状一致）。
         if not stripped or _MACHINE_TOKEN_RE.fullmatch(stripped) is None:
@@ -346,8 +498,11 @@ class ProductTypeOption:
         cleaned_label: str | None = None
         if label_es is not None:
             cleaned_label = _clean_plain_text(label_es, field="label_es", max_length=2000)
+        if not isinstance(adapter_version, str) or _VERSION_TOKEN_RE.fullmatch(adapter_version.strip()) is None:
+            raise _invalid("adapter_version", "invalid_token", "adapter_version must be a version token")
         object.__setattr__(self, "product_type_key", stripped)
         object.__setattr__(self, "label_es", cleaned_label)
+        object.__setattr__(self, "adapter_version", adapter_version.strip())
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -358,7 +513,7 @@ _MACHINE_TOKEN_RE = re.compile(r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$")
 
 def _clean_plain_name(value: object, *, field: str) -> str:
     if not isinstance(value, str):
-        raise _invalid(field, "invalid_type", f"{field} must be a string")
+        raise _invalid(field, _REASON_INVALID_TYPE, f"{field} must be a string")
     stripped = value.strip()
     if not stripped:
         raise _invalid(field, "empty", f"{field} must not be empty")
@@ -371,7 +526,7 @@ def _clean_plain_name(value: object, *, field: str) -> str:
 
 def _clean_plain_text(value: object, *, field: str, max_length: int) -> str:
     if not isinstance(value, str):
-        raise _invalid(field, "invalid_type", f"{field} must be a string")
+        raise _invalid(field, _REASON_INVALID_TYPE, f"{field} must be a string")
     stripped = value.strip()
     if not stripped:
         raise _invalid(field, "empty", f"{field} must not be empty")
@@ -386,14 +541,14 @@ def _clean_positive_int(value: object, *, field: str) -> int | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):
-        raise _invalid(field, "invalid_type", f"{field} must be a positive integer or None")
+        raise _invalid(field, _REASON_INVALID_TYPE, f"{field} must be a positive integer or None")
     if value <= 0:
         raise _invalid(field, "out_of_range", f"{field} must be a positive integer")
     return value
 
 
 # ---------------------------------------------------------------------------
-# Application-facing Protocol（冻结形状；组合根注入实现）
+# Application-facing Protocol（最小消费面；组合根注入真实 Application 服务）
 # ---------------------------------------------------------------------------
 
 
@@ -408,16 +563,16 @@ class IntakeCreateService(Protocol):
 
 @runtime_checkable
 class IntakeQueryService(Protocol):
-    """只读 Session 查询服务面（S3-04B6 ``workflow_query``；Reader 可查）。"""
+    """只读 Session 查询服务面（B6 ``IntakeQueryService`` 签名）。"""
 
-    def get(self, session_id: str, context: ExecutionContext) -> IntakeSession:
-        """读取一个持久 Session；缺失抛 NotFoundError。"""
+    def get(self, session_id: object, context: object) -> IntakeSession:
+        """读取一个持久 Session（READ 先于 IO）；缺失抛 NotFoundError。"""
         ...
 
 
 @runtime_checkable
 class IntakeGenerationStartService(Protocol):
-    """AI 生成 Job 启动服务面（S3-04B4 ``StartGenerationService``）。"""
+    """AI 生成 Job 启动服务面（B4 ``StartGenerationService`` 签名）。"""
 
     def start(
         self,
@@ -431,7 +586,7 @@ class IntakeGenerationStartService(Protocol):
 
 @runtime_checkable
 class IntakeGenerationCompleteService(Protocol):
-    """AI 生成 Job 完成 / 取消服务面（S3-04B4 ``CompleteGenerationService``）。"""
+    """AI 生成 Job 完成 / 取消服务面（B4 ``CompleteGenerationService`` 签名）。"""
 
     def complete(
         self,
@@ -458,7 +613,7 @@ class IntakeGenerationCompleteService(Protocol):
 
 @runtime_checkable
 class IntakeReviewService(Protocol):
-    """审核动作白名单服务面（S3-04B3 ``workflow_review``）。"""
+    """审核动作白名单服务面（B3 ``IntakeReviewService`` 签名）。"""
 
     def execute(self, command: ReviewCommand) -> IntakeSession:
         """执行一次审核编辑（CAS）；返回持久化后的新 Session。"""
@@ -467,32 +622,19 @@ class IntakeReviewService(Protocol):
 
 @runtime_checkable
 class IntakeValidationService(Protocol):
-    """确定性校验服务面（S3-04B6 ``workflow_validation``）。"""
+    """确定性校验服务面（B6 ``IntakeValidationService`` 签名）。"""
 
-    def execute(self, session_id: str, expected_version: int, context: ExecutionContext) -> IntakeSession:
+    def execute(self, session_id: object, expected_version: object, context: object) -> IntakeSession:
         """刷新 Proposal 问题码（写操作；返回持久化后的新 Session）。"""
         ...
 
 
 @runtime_checkable
 class IntakeSubmissionService(Protocol):
-    """Apply 提交门面（S3-04B5 ``workflow_submission``）。
+    """Apply 提交门面（B5 ``IntakeSubmissionService`` 签名）。"""
 
-    命令字段形状与 S3-04B5 ``IntakeSubmissionCommand`` 一致（session_id /
-    expected_version / warnings_confirmed / context / 可选 change_reason）；
-    组合根装配时可用适配函数把关键字调用映射为真实命令对象，本层不复制
-    Application 逻辑。
-    """
-
-    def execute(
-        self,
-        *,
-        session_id: str,
-        expected_version: int,
-        warnings_confirmed: bool,
-        context: ExecutionContext,
-    ) -> Any:
-        """执行提交；成功返回携带正式身份的 Apply 结果。"""
+    def execute(self, command: IntakeSubmissionCommand) -> Any:
+        """执行提交；返回携带正式身份的 Apply 结果（``IntakeApplyResult``）。"""
         ...
 
 
@@ -519,7 +661,7 @@ class IntakeProductTypesQuery(Protocol):
     """Product Type 选项查询 Port（组合根注入）。"""
 
     def list_product_types(self) -> tuple[ProductTypeOption, ...]:
-        """返回可选的 Product Type 选项。"""
+        """返回可选 Product Type（含内部 adapter_version）。"""
         ...
 
 
@@ -601,10 +743,10 @@ def project_session(
 ) -> dict[str, Any]:
     """把一个持久 ``IntakeSession`` 投影为公开 data（固定结构）。
 
-    固定键：``session_id`` / ``status`` / ``expected_version`` /
-    ``created_at`` / ``updated_at`` / ``natural_language`` / ``ai`` /
-    ``proposal`` / ``media`` / ``diagnostics`` / ``product_types`` /
-    ``capabilities``。
+    固定键：``session_id`` / ``status`` / ``version``（补充合同命名；写请求用
+    户回传的乐观版本）／ ``created_at`` / ``updated_at`` /
+    ``natural_language`` / ``ai`` / ``proposal`` / ``media`` /
+    ``diagnostics`` / ``product_types`` / ``capabilities``。
 
     明确**不包含**：``input_manifest_json`` 原文、模型 ``raw_text``、Profile
     ``credential_ref`` / 摘要原文、``source_revision_id`` / Apply 恢复身份
@@ -614,7 +756,7 @@ def project_session(
     return {
         "session_id": session.session_id,
         "status": session.status.value,
-        "expected_version": session.version,
+        "version": session.version,
         "created_at": to_iso8601(session.created_at),
         "updated_at": to_iso8601(session.updated_at),
         "natural_language": session.input_text,
@@ -731,17 +873,13 @@ def _field_to_public(field: ProposalField) -> dict[str, Any]:
         "field_key": field.field_key,
         "label_zh": field.label_zh,
         "explanation_zh": field.explanation_zh,
-        "confidence": _confidence_value(field.confidence),
+        "confidence": field.confidence.value,
         # value_json 为 canonical JSON object 文本：可作为字段编辑值返回。
         "value_json": field.value_json,
         "evidence": [_evidence_to_public(item) for item in field.evidence],
         "warning_codes": list(field.warning_codes),
         "manually_edited": field.manually_edited,
     }
-
-
-def _confidence_value(confidence: Confidence) -> str:
-    return confidence.value
 
 
 def _evidence_to_public(item: EvidenceItem) -> dict[str, Any]:
@@ -777,6 +915,7 @@ def _option_to_public(option: ProductTypeOption) -> dict[str, Any]:
     return {
         "product_type_key": option.product_type_key,
         "label_es": option.label_es,
+        "adapter_version": option.adapter_version,
     }
 
 
@@ -799,7 +938,7 @@ def _require_session_token(value: str, *, field: str) -> str:
     )
 
 
-def _clean_client_filename(value: str | None, *, index: int) -> str:
+def _clean_client_filename(value: str | None) -> str:
     """multipart 文件必须携带普通文件名（拒绝空 / 路径 / 控制字符）。"""
     if value is None or not value.strip():
         raise _invalid("files", _REASON_MISSING_FILENAME, "every uploaded file must carry a plain filename")
@@ -830,7 +969,7 @@ async def _read_upload_files(uploads: list[UploadFile]) -> list[UploadFileInput]
     inputs: list[UploadFileInput] = []
     total = 0
     for index, upload in enumerate(uploads, start=1):
-        filename = _clean_client_filename(getattr(upload, "filename", None), index=index)
+        filename = _clean_client_filename(getattr(upload, "filename", None))
         chunks: list[bytes] = []
         size = 0
         while True:
@@ -970,18 +1109,9 @@ def create_intake_router(
     ) -> Response:
         session_id = _require_session_token(session_id, field="session_id")
         session = services.query.get(session_id=session_id, context=ctx)
-        assets = services.media.list_assets(session_id=session.session_id)
-        types = services.product_types.list_product_types()
-        return _json_data(
-            project_session(
-                session,
-                capabilities=frozenset(item.value for item in ctx.capabilities),
-                media_assets=assets,
-                product_types=types,
-            )
-        )
+        return _projected(session, ctx, services)
 
-    # -- AI 生成启动 ------------------------------------------------------------
+    # -- AI 生成启动（顺序纪律：投影依赖先于 start；start 后立即 schedule） ----
 
     @router.post("/sessions/{session_id}/ai-runs", name="intake:start_ai_run")
     def start_ai_run(
@@ -990,6 +1120,11 @@ def create_intake_router(
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
         session_id = _require_session_token(session_id, field="session_id")
+        # 1) READ/Session 门禁 + 全部投影依赖在 start 前准备：任何失败都发生在
+        #    AI_RUNNING 持久化之前（start 零调用、零 schedule）。
+        services.query.get(session_id=session_id, context=ctx)
+        assets = services.media.list_assets(session_id=session_id)
+        types = services.product_types.list_product_types()
         run_id = derive_intake_token(
             "ai-run",
             actor=ctx.actor,
@@ -1002,16 +1137,18 @@ def create_intake_router(
             run_id=run_id,
             product_type_key=body.product_type_key,
         )
+        # 2) start：持久 AI_RUNNING（B4）。
         job = services.generation_start.start(command)
-        # 先构造 AI_RUNNING 投影，再交后台调度器**恰一次** complete。
-        data = project_session(
-            job.running_session,
-            capabilities=frozenset(item.value for item in ctx.capabilities),
-            media_assets=services.media.list_assets(session_id=session_id),
-            product_types=services.product_types.list_product_types(),
-        )
+        # 3) start 成功后**立即**调度 complete（其间无可失败查询/投影）。
         scheduler.schedule(job=job, context=ctx)
-        return _json_data(data)
+        return _json_data(
+            project_session(
+                job.running_session,
+                capabilities=frozenset(item.value for item in ctx.capabilities),
+                media_assets=assets,
+                product_types=types,
+            )
+        )
 
     # -- AI 生成取消 ------------------------------------------------------------
 
@@ -1044,11 +1181,25 @@ def create_intake_router(
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
         session_id = _require_session_token(session_id, field="session_id")
+        action = _coerce_review_action(body.action)
+        # 只在对 switch_product_type 需要内部 adapter_version 时才查询 Product Type 选项。
+        options = (
+            services.product_types.list_product_types()
+            if action is ReviewAction.SWITCH_PRODUCT_TYPE
+            else ()
+        )
+        params = _build_review_params(
+            action,
+            body.params,
+            actor=ctx.actor,
+            idempotency_key=ctx.idempotency_key,
+            product_types=options,
+        )
         command = ReviewCommand(
             session_id=session_id,
             expected_version=body.expected_version,
-            action=body.action,
-            params=body.params,
+            action=action,
+            params=params,
             context=ctx,
         )
         session = services.review.execute(command)
@@ -1070,7 +1221,7 @@ def create_intake_router(
         )
         return _projected(session, ctx, services)
 
-    # -- Apply -----------------------------------------------------------------
+    # -- Apply（B5 提交门面：构造真实 IntakeSubmissionCommand 并恰一次调用）-----
 
     @router.post("/sessions/{session_id}/apply", name="intake:apply")
     def apply_session(
@@ -1079,16 +1230,17 @@ def create_intake_router(
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
         session_id = _require_session_token(session_id, field="session_id")
-        result = services.submission.execute(
+        command = IntakeSubmissionCommand(
             session_id=session_id,
             expected_version=body.expected_version,
             warnings_confirmed=body.warnings_confirmed,
             context=ctx,
         )
+        result = services.submission.execute(command)
         data = _apply_result_to_public(result)
         return _json_data(data)
 
-    # -- 受控媒体 ---------------------------------------------------------------
+    # -- 受控媒体（先过 READ/Session 门禁，缺失 Session 不探测媒体）-------------
 
     @router.get("/sessions/{session_id}/media/{media_id}", name="intake:media")
     def get_media(
@@ -1096,8 +1248,9 @@ def create_intake_router(
         media_id: str,
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
-        del ctx  # 媒体读取的安全门禁由注入的 IntakeMediaService 承担
         session_id = _require_session_token(session_id, field="session_id")
+        # 媒体读取前必须先通过 Application READ / Session 存在性门禁。
+        services.query.get(session_id=session_id, context=ctx)
         if not isinstance(media_id, str) or _OPAQUE_RE.fullmatch(media_id) is None:
             raise NotFoundError(
                 "no media found for the requested media_id",
@@ -1117,6 +1270,14 @@ def create_intake_router(
         )
 
     return router
+
+
+def _coerce_review_action(value: str) -> ReviewAction:
+    """把浏览器 action token 解析为 ``ReviewAction``；未知动作 fail-closed。"""
+    try:
+        return ReviewAction(value)
+    except ValueError:
+        raise _invalid("action", _REASON_UNKNOWN_ACTION, "unknown review action") from None
 
 
 def _require_run_token(value: str) -> str:
@@ -1142,8 +1303,8 @@ def _projected(
 def _apply_result_to_public(result: Any) -> dict[str, Any]:
     """Apply 结果公开输出（成功返回 product_url）。
 
-    接受携带正式身份的 Apply 结果（S3-04B5 门面 / ``IntakeApplyResult``）；
-    只读稳定字段，不回显正文 / 媒体 / 路径。
+    接受 B5 门面返回的 ``IntakeApplyResult``（只读稳定字段），不回显正文 /
+    媒体 / 路径。
     """
     session_id = getattr(result, "session_id", None)
     status = getattr(result, "status", None)
@@ -1184,7 +1345,7 @@ __all__ = [
     # 工厂与注入
     "create_intake_router",
     "IntakeApiServices",
-    # Application-facing Protocol（冻结形状；组合根装配）
+    # Application-facing Protocol（最小消费面；组合根装配真实服务）
     "IntakeCreateService",
     "IntakeQueryService",
     "IntakeGenerationStartService",
