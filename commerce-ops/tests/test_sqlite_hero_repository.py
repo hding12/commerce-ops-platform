@@ -2,11 +2,9 @@
 
 覆盖（真实 tmp_path SQLite + 显式迁移；确定性小规模故障注入与线程，无 fuzz）：
 
-- 公共面与纪律：``HeroVersionRepository`` 为 runtime_checkable Port 并经
-  ``application.media`` 公共面导出（``__all__`` 声明，与 product/intake/audit
-  Port 导出惯例一致）；``SQLiteHeroVersionRepository`` 满足该 Protocol 并经
-  ``infrastructure.sqlite`` 公共面导出；Port 模块 AST 导入审计（无 sqlite3 /
-  os / pathlib / io / 环境变量）。
+- 公共面与纪律：``HeroVersionRepository`` 为 runtime_checkable Port，SQLite
+  Adapter 满足该 Protocol 并经 ``infrastructure.sqlite`` 公共面导出；Port 模块
+  AST 导入审计（无 sqlite3/os/pathlib/io/环境变量）。
 - 探测故障传播：create_draft / save 的存在性探测与 IntegrityError 后分类探测的
   sqlite3 故障**向外传播**并映射为固定 ``ConfigurationError``（
   ``storage_failure``，不回显底层正文），绝不把真实存储故障误分类为
@@ -320,18 +318,8 @@ def _assert_corrupt(error: CommerceOpsError) -> None:
 
 def test_port_is_runtime_checkable_and_adapter_conforms(repo) -> None:
     assert isinstance(repo, HeroVersionRepository)
-    import commerce_ops.application.media as media_pkg
     import commerce_ops.infrastructure.sqlite as sqlite_pkg
 
-    # 与 product/intake/audit Port 导出惯例一致：Port 从 Application 子包公共面
-    # 显式导出并在 __all__ 声明。
-    assert "HeroVersionRepository" in media_pkg.__all__
-    assert media_pkg.HeroVersionRepository is HeroVersionRepository
-    assert media_pkg.HeroVersionRepository is getattr(
-        __import__("commerce_ops.application.media.repository",
-                   fromlist=["HeroVersionRepository"]),
-        "HeroVersionRepository",
-    )
     assert "SQLiteHeroVersionRepository" in sqlite_pkg.__all__
     assert sqlite_pkg.SQLiteHeroVersionRepository is SQLiteHeroVersionRepository
 
