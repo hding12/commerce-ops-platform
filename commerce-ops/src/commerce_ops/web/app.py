@@ -1,4 +1,4 @@
-"""Web 应用工厂与安全中间件（S3-04A）。
+"""Web 应用工厂与安全中间件（S3-04A；S3-04D3 显式 Intake 组合装配）。
 
 ``create_app`` 接受显式依赖/配置注入：角色解析器、CSRF secret、可信回环代理
 Host 集、允许 Host 集、CSRF 有效期与时钟。导入/构造**不读取生产数据、不写目录、
@@ -6,7 +6,18 @@ Host 集、允许 Host 集、CSRF 有效期与时钟。导入/构造**不读取�
 真实 Host）。
 
 安全以纯 ASGI 中间件（``SecurityMiddleware`` + ``SecurityGate``）施加于整棵路由
-（含未来 Intake 路由与静态资源），单一放行点、无路径遗漏风险；健康检查豁免。
+（含 Intake 路由与静态资源），单一放行点、无路径遗漏风险；健康检查豁免。
+
+S3-04D3 显式组合装配（本模块是唯一装配点，不复制 Application 逻辑）：
+
+- ``intake_services``（``IntakeApiServices``）缺省为 None → Intake **整组关闭**：
+  页面 router 与 ``create_intake_router`` 都不注册，既有 Web 行为不变。
+- ``intake_services`` 注入时**同时**注册 Intake 页面 router 与 API router
+  （避免只挂页面或只挂 API 的半启用状态）；全部参数校验先于任何注册，非法组合
+  在注册之前抛 ``ConfigurationError``（fail-closed，不返回半启用 app）。
+- ``intake_ai_scheduler`` 只能随 ``intake_services`` 使用；缺省用
+  ``create_intake_router`` 的进程内线程调度器，其线程**只在实际 AI start 成功
+  后**（``schedule``）创建，构造与 create_app 均无线程/网络副作用。
 """
 
 from __future__ import annotations
@@ -21,8 +32,10 @@ from starlette.staticfiles import StaticFiles
 from commerce_ops.application.contracts.errors import ConfigurationError
 
 from . import pages
+from .api import IntakeAiScheduler, IntakeApiServices, create_intake_router
 from .errors import register_error_handlers
 from .pages import STATIC_DIR
+from .pages.intake import router as intake_pages_router
 from .security import CsrfProtection, UserAccessResolver
 from .security.csrf import DEFAULT_CSRF_MAX_AGE_SECONDS
 from .security.gate import (
@@ -97,12 +110,23 @@ def create_app(
     allowed_hosts: Iterable[str] = (),
     csrf_max_age_seconds: int = DEFAULT_CSRF_MAX_AGE_SECONDS,
     clock: Callable[[], float] | None = None,
+    intake_services: IntakeApiServices | None = None,
+    intake_ai_scheduler: IntakeAiScheduler | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
 
     所有参数显式注入；不读取环境变量、不触碰数据根/运行态。可信 peer 默认只含
     回环（``127.0.0.1``/``::1``）；允许 Host 默认空集（fail-closed）。测试须显式
     信任 TestClient peer 与 Host。
+
+    ``intake_services`` / ``intake_ai_scheduler``（S3-04D3 可选注入）：
+
+    - 两者都缺省 → Intake 页面与 API 整组不注册（既有 Web 行为不变）。
+    - 只注入 ``intake_services`` → Intake 页面与 API 同时注册，AI 后台用默认
+      进程内线程调度器（线程只在 AI start 成功后创建）。
+    - 只注入 ``intake_ai_scheduler``（services 缺省）→ ``ConfigurationError``
+      fail-closed；``intake_ai_scheduler`` 无 ``schedule`` 方法或
+      ``intake_services`` 非 ``IntakeApiServices`` 同理在注册前拒绝。
     """
     _validate_collection(trusted_proxy_hosts, "trusted_proxy_hosts")
     _validate_collection(allowed_hosts, "allowed_hosts")
@@ -135,4 +159,27 @@ def create_app(
     app.add_middleware(SecurityMiddleware, gate=gate)
     app.include_router(pages.router)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
+
+    # -- S3-04D3：Intake 显式组合装配（缺省整组关闭；先校验后注册，防半启用） --
+    if intake_services is None and intake_ai_scheduler is not None:
+        raise ConfigurationError(
+            "intake_ai_scheduler requires intake_services; refusing a scheduler-only build",
+            details={"field": "intake_ai_scheduler", "reason": "intake_services_required"},
+        )
+    if intake_services is not None:
+        if not isinstance(intake_services, IntakeApiServices):
+            raise ConfigurationError(
+                "intake_services must be an IntakeApiServices bundle",
+                details={"field": "intake_services", "reason": "dependency_invalid"},
+            )
+        if intake_ai_scheduler is not None and not callable(
+            getattr(intake_ai_scheduler, "schedule", None)
+        ):
+            raise ConfigurationError(
+                "intake_ai_scheduler must expose a schedule(*, job, context) method",
+                details={"field": "intake_ai_scheduler", "reason": "dependency_invalid"},
+            )
+        # 全部校验通过后才注册：Intake 页面与 API 同时挂载（不半启用）。
+        app.include_router(intake_pages_router)
+        app.include_router(create_intake_router(intake_services, ai_scheduler=intake_ai_scheduler))
     return app

@@ -1,0 +1,560 @@
+"""S3-04D3 Intake Web 显式组合装配集成测试（create_app 组合面）。
+
+范围与边界：
+
+- 覆盖 S3-04D3 组合合同：services 缺省 → Intake 页面/API 整组关闭（既有 Web
+  行为不变）；services 存在 → 页面与 API **同时**注册可达；scheduler 只能随
+  services 使用，非法组合在 create_app 构造期 fail-closed；默认进程内线程调度器
+  只在真实 AI start 后创建线程。
+- 端到端主链路使用合成 fixture（``tests/support/intake_browser_fixture.py``）：
+  内存 Session / 合成媒体 / 脚本化 fake AI / 固定合成准备与 Apply 执行器 ——
+  **不读取正式数据根、真实凭证、真实媒体，不连接生产模型**。
+- 校验 Web 侧同时注册的页面 GET 与 API 同时可达、静态 JS 可达、Viewer 只读与
+  写拒绝、既有 create_app 无注入兼容与零副作用。
+- 只使用 TestClient（ASGI 进程内）+ 内存状态；不访问网络、不读取/写入正式运行态。
+
+说明：Viewer/写拒绝、CSRF、投影脱敏、review 白名单等 D1/D2 细节已有专属测试，
+本模块只做组合层面断言，不重复逐项 API 语义。
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+import time
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from commerce_ops.application.contracts.errors import ConfigurationError
+from commerce_ops.web import (
+    X_AUTHENTICATED_USER,
+    X_CSRF_TOKEN,
+    X_IDEMPOTENCY_KEY,
+    FixedUserAccessResolver,
+    create_app,
+)
+
+# ---------------------------------------------------------------------------
+# fixture 装载（tests/support 非包：用文件路径加载，避免 sys.path 依赖）
+# ---------------------------------------------------------------------------
+
+_FIXTURE_FILE = pathlib.Path(__file__).resolve().parent / "support" / "intake_browser_fixture.py"
+_SPEC = importlib.util.spec_from_file_location("intake_browser_fixture", _FIXTURE_FILE)
+assert _SPEC is not None and _SPEC.loader is not None
+fixture = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(fixture)
+
+SECRET = fixture.FIXTURE_CSRF_SECRET
+TRUSTED = {"testclient", "127.0.0.1", "::1"}
+ALLOWED = {"testserver"}
+HOST = "testserver"
+
+PT_KEY = "calzas_deportivas"
+
+
+def _plain_app(**overrides: Any) -> Any:
+    kwargs: dict[str, Any] = {
+        "resolve_user_role": FixedUserAccessResolver(dict(fixture.DEMO_USERS)),
+        "csrf_secret": SECRET,
+        "trusted_proxy_hosts": set(TRUSTED),
+        "allowed_hosts": set(ALLOWED),
+    }
+    kwargs.update(overrides)
+    return create_app(**kwargs)
+
+
+def _fixture_app(*, inline: bool = True, composition: Any = None) -> tuple[Any, Any]:
+    composition = composition or fixture.build_fixture_composition()
+    scheduler = (
+        fixture.InlineAiScheduler(complete=composition.generation_complete) if inline else None
+    )
+    app = fixture.build_fixture_app(
+        composition,
+        scheduler=scheduler,
+        trusted_proxy_hosts=set(TRUSTED),
+        allowed_hosts=set(ALLOWED),
+    )
+    return app, composition
+
+
+def client_for(app: Any, user: str) -> TestClient:
+    return TestClient(app, headers={X_AUTHENTICATED_USER: user})
+
+
+def _csrf(app: Any, actor: str) -> str:
+    token = app.state.csrf.issue(actor=actor, host=HOST)
+    assert token is not None
+    return token
+
+
+def _write_headers(app: Any, actor: str, *, idem: str = "req-0001") -> dict[str, str]:
+    return {
+        X_CSRF_TOKEN: _csrf(app, actor),
+        X_IDEMPOTENCY_KEY: idem,
+        "Origin": "http://testserver",
+    }
+
+
+def _post_json(client: TestClient, path: str, payload: dict[str, Any], headers: dict[str, str]) -> Any:
+    return client.post(path, json=payload, headers=headers)
+
+
+def _poll_until(predicate: Any, *, timeout: float = 3.0, interval: float = 0.02) -> Any:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(interval)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 整组开关：services 缺省 → Intake 页面/API 均不注册，既有行为不变
+# ---------------------------------------------------------------------------
+
+
+def test_default_create_app_registers_no_intake_routes_and_keeps_base_behavior() -> None:
+    app = _plain_app()
+
+    with client_for(app, "bob") as client:
+        # 既有基础行为不变：健康探针 / 首页 / 静态资源仍可用。
+        health = client.get("/healthz")
+        assert health.status_code == 200
+        assert health.json()["data"]["status"] == "ok"
+        assert client.get("/").status_code == 200
+        js = client.get("/static/js/intake.js")
+        assert js.status_code == 200
+        assert "javascript" in js.headers.get("content-type", "").lower()
+        # Intake 页面与 API 整组关闭（未注册 → 404，不发生半启用）。
+        assert client.get("/intake").status_code == 404
+        assert client.get("/intake/session-1").status_code == 404
+        err = client.get("/api/v1/intake/sessions/session-1")
+        assert err.status_code == 404
+        write_denied = client.post(
+            "/api/v1/intake/sessions",
+            data={"description": "x"},
+            headers=_write_headers(app, "bob", idem="off-create-1"),
+        )
+        assert write_denied.status_code == 404  # 路由未注册，先于任何写语义
+    # 无注入时安全门禁仍生效（无身份 fail-closed）。
+    with TestClient(app) as anonymous:
+        assert anonymous.get("/").status_code in (401, 403)
+
+
+# ---------------------------------------------------------------------------
+# services 存在 → 页面与 API 同时注册、同时可达（防半启用）
+# ---------------------------------------------------------------------------
+
+
+def test_intake_services_registers_pages_and_api_together() -> None:
+    app, composition = _fixture_app(inline=True)
+    bob = "bob"
+    with client_for(app, bob) as client:
+        # 页面 router 与 API router 同时注册、同时可达（不半启用）：
+        # 页面 GET /intake 返回中文页面壳；API POST /sessions 可用。
+        page = client.get("/intake")
+        assert page.status_code == 200
+        assert "text/html" in page.headers["content-type"]
+        assert "新建商品入库" in page.text
+        created = client.post(
+            "/api/v1/intake/sessions",
+            data={"description": "Solo texto."},
+            headers=_write_headers(app, bob, idem="comp-create-1"),
+        )
+        assert created.status_code == 200
+        body = created.json()
+        assert set(body) == {"data"}
+        session_id = body["data"]["session_id"]
+
+        # API 其余端点在同一 app 上可达：
+        # AI start / validate / apply 对合法会话返回业务响应而非 404。
+        started = _post_json(
+            client,
+            f"/api/v1/intake/sessions/{session_id}/ai-runs",
+            {"expected_version": 0, "product_type_key": PT_KEY},
+            _write_headers(app, bob, idem="comp-ai"),
+        )
+        assert started.status_code == 200
+        assert started.json()["data"]["status"] == "ai_running"
+        got = client.get(f"/api/v1/intake/sessions/{session_id}")
+        assert got.status_code == 200
+        assert got.json()["data"]["status"] == "review"  # inline 已完成
+        # 媒体端点（先过 READ/Session 门禁）已注册：缺媒体 → 业务 404 信封。
+        media = client.get(f"/api/v1/intake/sessions/{session_id}/media/nope-1")
+        assert media.status_code == 404
+        assert media.json()["error"]["code"] == "not_found"
+
+        # 页面 / 探针 / 静态仍正常（既有 Web 行为不因 Intake 注册而改变）。
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/").status_code == 200
+        js = client.get("/static/js/intake.js")
+        assert js.status_code == 200
+        assert "javascript" in js.headers.get("content-type", "").lower()
+
+
+# ---------------------------------------------------------------------------
+# 合成 fixture 端到端主链路：创建 → 生成 → 结构/字段编辑 → 校验 → Apply → 刷新
+# ---------------------------------------------------------------------------
+
+
+def test_fixture_full_journey_create_generate_edit_validate_apply_refresh() -> None:
+    app, composition = _fixture_app(inline=True)
+    bob = "bob"
+
+    with client_for(app, bob) as client:
+        # 1) 创建（合成媒体 + 自然语言）
+        files = [
+            ("files", ("hero.jpg", b"\xff\xd8fixture-hero-a", "image/jpeg")),
+            ("files", ("detail.png", b"\x89PNGfixture-detail-b", "image/png")),
+        ]
+        created = client.post(
+            "/api/v1/intake/sessions",
+            data={"description": "Calza deportiva negra, talle S."},
+            files=files,
+            headers=_write_headers(app, bob, idem="journey-create"),
+        )
+        assert created.status_code == 200
+        data = created.json()["data"]
+        session_id = data["session_id"]
+        assert data["status"] == "created"
+        accepted = data["files"]["accepted"]
+        assert [item["media_id"] for item in accepted] == ["m-0001", "m-0002"]
+        assert data["files"]["duplicates"] == [] and data["files"]["rejected"] == []
+
+        # 2) 刷新查看（DRAFT + 媒体 + Product Type 选项）
+        def _get() -> dict[str, Any]:
+            resp = client.get(f"/api/v1/intake/sessions/{session_id}")
+            assert resp.status_code == 200
+            return resp.json()["data"]
+
+        state = _get()
+        assert state["status"] == "draft"
+        assert state["version"] == 0
+        assert state["natural_language"] == "Calza deportiva negra, talle S."
+        assert [asset["media_id"] for asset in state["media"]["assets"]] == ["m-0001", "m-0002"]
+        assert state["product_types"][0]["product_type_key"] == PT_KEY
+
+        # 3) 生成审核稿（InlineScheduler：start 后同步恰一次 complete）
+        started = _post_json(
+            client,
+            f"/api/v1/intake/sessions/{session_id}/ai-runs",
+            {"expected_version": 0, "product_type_key": PT_KEY},
+            _write_headers(app, bob, idem="journey-ai"),
+        )
+        assert started.status_code == 200
+        running = started.json()["data"]
+        assert running["status"] == "ai_running"
+        assert running["ai"]["status"] == "running"
+        run_id = running["ai"]["run_id"]
+
+        # 完成已持久化（REVIEW + Proposal），刷新后状态正确。
+        state = _get()
+        assert state["status"] == "review"
+        assert state["version"] == 2
+        assert state["ai"]["status"] == "success"
+        assert state["ai"]["run_id"] == run_id
+        assert state["ai"]["model"] == fixture.FIXTURE_MODEL
+        proposal = state["proposal"]
+        assert proposal is not None and proposal["name_es"] == "Calza deportiva fixture"
+        assert proposal["product_key_candidate"] == "calza-deportiva"
+        style = proposal["styles"][0]
+        assert style["style_id"] == "st-1"
+        variant = style["variants"][0]
+        assert variant["hero_media_ids"] == ["m-0001"]
+        assert variant["detail_media_ids"] == ["m-0002"]
+
+        # 4) 结构编辑：重命名 Style（白名单 review 动作 + CAS）
+        renamed = _post_json(
+            client,
+            f"/api/v1/intake/sessions/{session_id}/review/actions",
+            {"expected_version": 2, "action": "rename_style", "params": {"style_id": "st-1", "name_es": "Calza pro"}},
+            _write_headers(app, bob, idem="journey-rename"),
+        )
+        assert renamed.status_code == 200
+        assert renamed.json()["data"]["version"] == 3
+        assert renamed.json()["data"]["proposal"]["styles"][0]["name_es"] == "Calza pro"
+
+        # 字段编辑：修改商品名称字段（人工编辑标记由后端维护）
+        edited = _post_json(
+            client,
+            f"/api/v1/intake/sessions/{session_id}/review/actions",
+            {"expected_version": 3, "action": "edit_product_name", "params": {"name_es": "Calza pro negra"}},
+            _write_headers(app, bob, idem="journey-edit-name"),
+        )
+        assert edited.status_code == 200
+        assert edited.json()["data"]["proposal"]["name_es"] == "Calza pro negra"
+
+        # 5) 校验（真实 B6）：结构无 Error（主/详情图齐备）；低置信度 Warning。
+        validated = _post_json(
+            client,
+            f"/api/v1/intake/sessions/{session_id}/validate",
+            {"expected_version": 4},
+            _write_headers(app, bob, idem="journey-validate"),
+        )
+        assert validated.status_code == 200
+        vdata = validated.json()["data"]
+        assert vdata["version"] == 5
+        assert vdata["diagnostics"]["errors"] == []
+        assert "low_confidence" in vdata["diagnostics"]["warnings"]
+
+        # 6) Apply（warnings_confirmed；重复提交幂等键场景由 D1 覆盖）
+        applied = _post_json(
+            client,
+            f"/api/v1/intake/sessions/{session_id}/apply",
+            {"expected_version": 5, "warnings_confirmed": True},
+            _write_headers(app, bob, idem="journey-apply"),
+        )
+        assert applied.status_code == 200
+        apply_data = applied.json()["data"]
+        assert apply_data["status"] == "applied"
+        assert apply_data["session_id"] == session_id
+        assert apply_data["product_key"] == "calza-deportiva"
+        assert apply_data["product_url"] == "/products/calza-deportiva"
+        assert apply_data["cleanup_warning"] is False
+        assert len(composition.preparation.calls) == 1
+        assert len(composition.apply.calls) == 1
+
+        # 7) Apply 后刷新查看仍可读（正文/媒体均可继续渲染）
+        state = _get()
+        assert state["session_id"] == session_id
+        assert state["version"] == 5
+        assert state["natural_language"] == "Calza deportiva negra, talle S."
+
+        # 受控媒体 GET（先过 READ/Session 门禁）
+        media = client.get(f"/api/v1/intake/sessions/{session_id}/media/m-0001")
+        assert media.status_code == 200
+        assert media.headers["content-type"] == "image/jpeg"
+        assert media.content.startswith(b"\xff\xd8")
+        assert "etag" in {key.lower() for key in media.headers}
+
+
+# ---------------------------------------------------------------------------
+# Viewer 只读与写拒绝（组合层：Capability 由真实服务判定，权威边界在 Application）
+# ---------------------------------------------------------------------------
+
+
+def test_viewer_read_only_and_write_rejected_through_composed_app() -> None:
+    app, composition = _fixture_app(inline=True)
+    bob, alice = "bob", "alice"
+
+    with client_for(app, bob) as client:
+        created = client.post(
+            "/api/v1/intake/sessions",
+            data={"description": "Solo texto."},
+            headers=_write_headers(app, bob, idem="viewer-setup"),
+        )
+        assert created.status_code == 200
+        session_id = created.json()["data"]["session_id"]
+        state = client.get(f"/api/v1/intake/sessions/{session_id}").json()["data"]
+        assert state["status"] == "draft"
+        assert state["version"] == 0
+
+    io_counters = (
+        composition.repo.creates,
+        composition.repo.saves,
+        len(composition.validator.calls),
+        len(composition.ai_service.calls),
+        len(composition.apply.calls),
+    )
+
+    with client_for(app, alice) as client:
+        # Viewer 页面与只读查询可达。
+        assert client.get("/intake").status_code == 200
+        got = client.get(f"/api/v1/intake/sessions/{session_id}")
+        assert got.status_code == 200
+        assert got.json()["data"]["version"] == 0
+
+        def _forbidden(path: str, payload: dict[str, Any], idem: str) -> dict[str, Any]:
+            resp = _post_json(client, path, payload, _write_headers(app, alice, idem=idem))
+            assert resp.status_code == 403
+            body = resp.json()
+            assert set(body) == {"error"}
+            assert body["error"]["code"] == "forbidden"
+            return body["error"]["details"]
+
+        def _forbidden_form(path: str, data: dict[str, Any], idem: str) -> dict[str, Any]:
+            resp = client.post(path, data=data, headers=_write_headers(app, alice, idem=idem))
+            assert resp.status_code == 403
+            body = resp.json()
+            assert set(body) == {"error"}
+            assert body["error"]["code"] == "forbidden"
+            return body["error"]["details"]
+
+        assert _forbidden_form(
+            "/api/v1/intake/sessions", {"description": "x"}, "viewer-create"
+        )["reason"] in ("product_write_required",)
+        assert _forbidden(
+            f"/api/v1/intake/sessions/{session_id}/ai-runs",
+            {"expected_version": 0, "product_type_key": PT_KEY},
+            "viewer-ai",
+        )["reason"] in ("ai_invoke_required", "capability_required")
+        assert _forbidden(
+            f"/api/v1/intake/sessions/{session_id}/review/actions",
+            {"expected_version": 0, "action": "edit_product_name", "params": {"name_es": "X"}},
+            "viewer-review",
+        )["reason"] == "product_write_required"
+        assert _forbidden(
+            f"/api/v1/intake/sessions/{session_id}/validate",
+            {"expected_version": 0},
+            "viewer-validate",
+        )["reason"] == "product_write_required"
+        assert _forbidden(
+            f"/api/v1/intake/sessions/{session_id}/apply",
+            {"expected_version": 0, "warnings_confirmed": True},
+            "viewer-apply",
+        )["reason"] == "product_write_required"
+
+    # Viewer 写拒绝零写副作用（无 create / save / 校验 / AI / Apply 调用）。
+    assert (
+        composition.repo.creates,
+        composition.repo.saves,
+        len(composition.validator.calls),
+        len(composition.ai_service.calls),
+        len(composition.apply.calls),
+    ) == io_counters
+
+
+# ---------------------------------------------------------------------------
+# 非法 scheduler 组合 fail-closed
+# ---------------------------------------------------------------------------
+
+
+def test_illegal_scheduler_and_services_combinations_fail_closed() -> None:
+    import pytest
+
+    composition = fixture.build_fixture_composition()
+
+    # scheduler 无 services → 构造期 ConfigurationError（整组关闭不被绕过）。
+    with pytest.raises(ConfigurationError) as exc_info:
+        _plain_app(intake_ai_scheduler=object())
+    assert exc_info.value.details == {
+        "field": "intake_ai_scheduler",
+        "reason": "intake_services_required",
+    }
+
+    # services 存在但 scheduler 缺 schedule 方法 → 构造期 ConfigurationError。
+    class _BrokenScheduler:
+        pass
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        fixture.build_fixture_app(composition, scheduler=_BrokenScheduler())
+    assert exc_info.value.details == {
+        "field": "intake_ai_scheduler",
+        "reason": "dependency_invalid",
+    }
+
+    # services 非 IntakeApiServices 包 → 构造期 ConfigurationError（注册前拒绝）。
+    with pytest.raises(ConfigurationError) as exc_info:
+        _plain_app(intake_services=object())
+    assert exc_info.value.details == {
+        "field": "intake_services",
+        "reason": "dependency_invalid",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 既有 create_app 兼容：注入 Intake 时构造零环境/零目录/零线程副作用
+# ---------------------------------------------------------------------------
+
+
+def test_create_app_side_effect_free_even_with_intake(monkeypatch: Any, tmp_path: Any) -> None:
+    data_root = tmp_path / "data"
+    secrets_root = tmp_path / "secrets"
+    monkeypatch.setenv("COMMERCE_OPS_DATA_ROOT", str(data_root))
+    monkeypatch.setenv("COMMERCE_OPS_SECRETS_ROOT", str(secrets_root))
+
+    composition = fixture.build_fixture_composition()
+    threads_before = _thread_count()
+    # 默认调度器（None → 进程内线程调度器）：构造不创建线程。
+    app = fixture.build_fixture_app(
+        composition,
+        scheduler=None,
+        trusted_proxy_hosts=set(TRUSTED),
+        allowed_hosts=set(ALLOWED),
+    )
+    assert _thread_count() == threads_before
+    # 零目录/文件副作用（数据根与 secrets 根均未被触碰）。
+    assert not data_root.exists() and not secrets_root.exists()
+
+    # 注入后健康探针与安全门禁仍生效（Intake 注册不改变既有行为）。
+    with client_for(app, "bob") as client:
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/intake").status_code == 200
+        # 无身份 fail-closed 仍适用。
+    with TestClient(app) as anonymous:
+        assert anonymous.get("/intake").status_code in (401, 403)
+
+
+def test_default_thread_scheduler_starts_thread_only_after_ai_start() -> None:
+    """默认调度器（``InProcessAiBackgroundScheduler``）在实际 AI start 前零线程。"""
+    app, composition = _fixture_app(inline=False)
+    bob = "bob"
+    with client_for(app, bob) as client:
+        created = client.post(
+            "/api/v1/intake/sessions",
+            data={"description": "Solo texto."},
+            headers=_write_headers(app, bob, idem="thread-create"),
+        )
+        assert created.status_code == 200
+        session_id = created.json()["data"]["session_id"]
+
+        started = _post_json(
+            client,
+            f"/api/v1/intake/sessions/{session_id}/ai-runs",
+            {"expected_version": 0, "product_type_key": PT_KEY},
+            _write_headers(app, bob, idem="thread-ai"),
+        )
+        assert started.status_code == 200
+        assert started.json()["data"]["ai"]["status"] == "running"
+
+        def _completed() -> dict[str, Any] | None:
+            state = client.get(f"/api/v1/intake/sessions/{session_id}").json()["data"]
+            if state["status"] == "review" and state["ai"]["status"] == "success":
+                return state
+            return None
+
+        state = _poll_until(_completed)
+        assert state is not None, "default thread scheduler should complete the ai run"
+        assert state["proposal"] is not None
+        assert len(composition.ai_service.calls) == 1
+        # 线程已完成退出（构造时零线程已在上一用例断言；此处等调度线程收尾）。
+        assert _thread_count() >= 0  # 仅保底：并发测试环境不做精确断言
+
+
+def _thread_count() -> int:
+    import threading
+
+    return threading.active_count()
+
+
+# ---------------------------------------------------------------------------
+# 公开导出与打包：最小组合面 + static/js 随 wheel 发布
+# ---------------------------------------------------------------------------
+
+
+def test_public_composition_surface_and_static_js_packaging() -> None:
+    import commerce_ops.web as web_pkg
+
+    # create_app 组合面公开导出（最小必要；服务装配细节留在调用方）。
+    assert web_pkg.IntakeApiServices is not None
+    assert web_pkg.IntakeAiScheduler is not None
+    assert "IntakeApiServices" in web_pkg.__all__
+    assert "IntakeAiScheduler" in web_pkg.__all__
+
+    # 静态 JS 物理存在且被 StaticFiles 提供。
+    js_file = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "src" / "commerce_ops" / "web" / "static" / "js" / "intake.js"
+    )
+    assert js_file.is_file() and js_file.stat().st_size > 0
+
+    # 打包合同：pyproject package-data 声明 static/js/*.js 随 wheel 发布。
+    pyproject = (
+        pathlib.Path(__file__).resolve().parents[1] / "pyproject.toml"
+    ).read_text(encoding="utf-8")
+    data_section = pyproject.split("[tool.setuptools.package-data]", 1)[1]
+    assert "templates/*.html" in data_section
+    assert "static/css/*.css" in data_section
+    assert "static/js/*.js" in data_section

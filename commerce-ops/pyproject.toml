@@ -34,7 +34,8 @@ dev = [
 
 [tool.setuptools.package-data]
 # S3-04A：Web 中文模板与静态 CSS 随包发布（wheel 安装后仍可用，不进锁文件）。
-"commerce_ops.web" = ["templates/*.html", "static/css/*.css"]
+# S3-04D3：Intake 前端 ES Module 同样随包发布（static/js/*.js）。
+"commerce_ops.web" = ["templates/*.html", "static/css/*.css", "static/js/*.js"]
 
 [project.scripts]
 # V2 统一 CLI 面在后续阶段落地（见 plans/2026-09-02-commerce-ops-platform-v2-implementation.md S7-01）；
