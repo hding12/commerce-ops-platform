@@ -1,0 +1,42 @@
+{
+  "task_id": "2026-09-07-v2-s4-02e2-detail-media-api",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02e2-detail-media-api",
+  "objective": "实现 Variant 详情图薄 FastAPI 动作 Router：把排序、立即替换、移动和应用到全部 Variant 的严格 JSON 请求映射为既有 DetailMediaService 命令，不复制领域或 Mutation 逻辑。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/api/media_detail.py",
+    "commerce-ops/tests/test_media_detail_api.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/web/api/__init__.py",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402e2-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402e2-secrets commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_detail_api.py commerce-ops/tests/test_media_detail_service.py commerce-ops/tests/test_web_security.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 10.2/10.4、web 既有安全/错误/Intake API 约定以及 DetailMediaAction/DetailMediaCommand/DetailMediaService；只实现薄 Router 工厂，不注册到 app、不导入 Infrastructure/Repository/core 私有实现。",
+    "提供 POST /api/v1/products/{product_key}/detail-media/actions；Router 工厂显式注入满足 execute(command) 的最小服务 Protocol，构造期 fail-closed；成功只返回 DetailMediaResult.to_public 的 {data: ...}。",
+    "严格 Pydantic discriminated 请求：公共字段 action/source_revision_id/source_revision_number/change_reason；set_ordered 只含 variant_id + 有序 sha256 数组，replace_at 只含 variant_id + index + sha256，move 只含 variant_id + from_index + to_index，apply_source_to_all 只含 source_variant_id；extra forbid，严格类型，禁止 bytes/路径/媒体 URL/客户端 mutation_id/new_revision_id/Revision 正文。",
+    "把每个 SHA 构造成公开 core.v2 MediaRef 的唯一必要内容引用；不接受或发明 alt/role/platform/current/default 语义。数组顺序原样保留，空数组允许用于显式清空，重复项由既有领域合同处理。",
+    "mutation_id 与 new_revision_id 都由固定且彼此域隔离的 kind + actor + 非空 Idempotency-Key 确定性 SHA-256 派生；同请求重试一致且 new_revision_id 不等于 source_revision_id，原始 key/actor 不进入错误。source Revision 身份和编号由浏览器当前商品摘要显式提交，Router 不查询 latest。",
+    "身份、Host/Origin/CSRF/Idempotency-Key 由全局 SecurityMiddleware 和 web_execution_context 提供；能力、维护门禁、Blob、Revision CAS、幂等与审计由 DetailMediaService/MutationExecutor 权威判定，Router 不复制或绕过。",
+    "公开错误沿既有 handler；非法动作、字段组合、SHA/索引/Revision 类型、额外字段在服务前稳定拒绝且零调用，不输出动态非法值、异常 repr、媒体引用或路径。允许 Application 返回 conflict/needs_review/no_change 并原样安全投影。",
+    "测试用 TestClient + recording fake service，覆盖四动作正确映射、列表顺序、立即替换单次请求、短移动/同位移动、应用全部、清空、确定性 ID/域隔离、NO_CHANGE/APPLIED/NEEDS_REVIEW、CSRF/Idempotency/Viewer 透传、严格额外字段与动作互斥、错误脱敏及服务恰一次/零调用；不读取正式数据。",
+    "实现保持聚焦；只生成一个 allowlist 提交，并报告测试、越界与敏感路径声明。"
+  ]
+}

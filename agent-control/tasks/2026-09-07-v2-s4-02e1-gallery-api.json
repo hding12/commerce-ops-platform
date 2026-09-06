@@ -1,0 +1,44 @@
+{
+  "task_id": "2026-09-07-v2-s4-02e1-gallery-api",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02e1-gallery-api",
+  "objective": "实现 Product Gallery 薄 FastAPI Router：单图片上传、Gallery 元数据列表与按产品关联受控读取，严格映射既有 Gallery Application 服务，不直接访问 Repository、文件或 SQLite。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/api/media_gallery.py",
+    "commerce-ops/tests/test_media_gallery_api.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/web/api/__init__.py",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402e1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402e1-secrets commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_media_gallery_api.py commerce-ops/tests/test_media_gallery_service.py commerce-ops/tests/test_web_security.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 10.1-10.4、web 既有安全/错误/Intake API 约定以及 GalleryUploadService/GalleryQueryService DTO；只实现薄 Router 工厂，不注册到 app、不导入 Infrastructure/Repository。",
+    "前缀固定为 /api/v1/products/{product_key}/gallery：GET 列表、POST multipart 单文件上传、GET /{sha256} 受控读取；Router 工厂显式注入 upload/query 两个最小 Protocol 服务并在构造期 fail-closed 校验。",
+    "POST 只接收一个 UploadFile，不接受客户端 mutation_id、sha、格式、尺寸、路径、created_at 或 product 事实；mutation_id 由固定域 + actor + 非空 Idempotency-Key 确定性 SHA-256 派生，重试得到同一 ID，原始 key 不回显。",
+    "上传采用分块读取，单文件上限 20 MiB；缺文件、空文件、超限、缺安全 basename 在调用 Application 前稳定拒绝；内容只在内存传给 GalleryUploadCommand，Router 不落盘。选择文件后是否立即发起由后续前端负责，本 API 不增加二次确认语义。",
+    "GET 列表恰调用 query.list(product_key, context)，只返回 GalleryAssetView.to_public 的 data 数组；GET 媒体恰调用 query.read(product_key, sha256, context)，从 MediaContent.image_format 的 jpeg/png/webp 白名单映射 Content-Type，并设置基于受控 sha 的强 ETag；未知格式 fail-closed，不输出 bytes 到 JSON。",
+    "身份、Host/Origin/CSRF/Idempotency-Key 继续由全局 SecurityMiddleware 和 web_execution_context 提供；只读 GET 不要求写门禁，POST 的能力与维护门禁由 Application 权威判定，不在 Router 绕过或复制业务规则。",
+    "所有 path/header/body/multipart 形状严格校验；公开错误沿既有 CommerceOpsError handler，不能输出异常 repr、请求 bytes、basename 正文、product_key/sha 的非法原值、路径或底层对象。成功 JSON 使用 {data: ...}。",
+    "测试用 TestClient + fake services + 内存合成 bytes，覆盖列表/空列表、媒体 MIME/ETag、关联缺失、上传成功/重放、确定性 mutation_id、Viewer/Application 拒绝透传、CSRF/Idempotency 门禁、空/超限/多文件或未知字段拒绝、服务恰一次调用、无服务调用的前置失败与错误脱敏；不读取正式数据。",
+    "实现保持聚焦；只生成一个 allowlist 提交，并报告测试、越界与敏感路径声明。"
+  ]
+}
