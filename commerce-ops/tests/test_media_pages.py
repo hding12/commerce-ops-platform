@@ -367,12 +367,26 @@ def test_media_page_no_global_write_controls_and_no_old_term() -> None:
         assert "<button" not in text
         assert "<input" not in text
         assert 'type="file"' not in text
-        # 无内联脚本/样式
-        assert "<script" not in text
+        # 唯一脚本引用是随包本地 ES Module（无内联脚本内容/属性）
+        assert '<script type="module" src="/static/js/media.js"></script>' in text
+        assert text.count('<script type="module"') == 1
+        assert "<script>" not in text  # 不存在无 src 的内联脚本块
         assert "onclick=" not in text
         assert "javascript:" not in text
         assert 'style="' not in text
         _no_external_resources(text)
+
+
+def test_media_local_es_module_reference_on_every_section() -> None:
+    """每个任务区页面都经 base.html scripts block 引用本地 media.js，无外部 URL。"""
+    app = build_app()
+    with client_for(app, "bob") as client:
+        for section in SECTIONS:
+            text = client.get(media_url(section)).text
+            # 本地模块引用恰好一处；无任何外部/协议相对资源
+            assert text.count("/static/js/media.js") == 1
+            assert '<script type="module" src="/static/js/media.js"></script>' in text
+            _no_external_resources(text)
 
 
 def test_media_viewer_role_readonly_note_only_for_viewer() -> None:

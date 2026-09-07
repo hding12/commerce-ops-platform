@@ -221,3 +221,8 @@
     </div>
   </div>
 {% endblock %}
+{% block scripts %}
+  {# S4-03A：页面壳经 base.html scripts block 引用随包本地 ES Module；模块本体由后续
+     图片功能任务提供（static/js 不在本任务写集）。无内联脚本、无外部资源。 #}
+  <script type="module" src="/static/js/media.js"></script>
+{% endblock %}
