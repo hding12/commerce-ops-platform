@@ -1,9 +1,14 @@
-"""Paris V2 Adapter 行为测试（S6-03）。
+"""Paris V2 Adapter 行为测试（S6-03；S6-03E 独立镜像）。
 
 只使用 fake clients 与脱敏 fixture（tests/fixtures/v2/），禁止生产 API；不读取
 任何 workspace/secrets/state/env。覆盖：账号检查、类目/属性实时查询、preflight、
 publish/update/sync/read listing、成功/拒审/补图静默丢弃/库存延迟/DISABLED/
 超时/断线/响应丢失/响应解析失败，以及请求/响应脱敏与 header 白名单。
+
+S6-03E 起 Adapter 不再 import ``commerce_ops``：**输入仍用真实平台 DTO 构造**
+（验证只读 Protocol/duck typing 兼容）；**输出/错误断言面向本包 ``contracts``
+镜像**（字段与 to_public 与 S6-01 同构），并在文件末尾用 commerce_ops 交叉验证
+镜像 ``to_public`` 与 S6-01 平台结构**精确一致**（供 Bridge 重建平台 DTO）。
 
 运行环境要求：能 import ``commerce_ops``（S6-01 冻结合同）的 Python（如
 ``commerce-ops/.venv``），且 paris-ops ``tool-src/src`` 在 ``pythonpath`` 上
@@ -29,6 +34,27 @@ from paris_ops.adapters.v2.adapter import (
     ParisAdapterPolicy,
     ParisV2Adapter,
 )
+from paris_ops.adapters.v2.contracts import (
+    AccountCheckResult,
+    AttributeSchemaResult,
+    BODY_REDACTION_MARKER,
+    BODY_SNAPSHOT_LIMIT,
+    BodySnapshotKind,
+    CategoryAttribute,
+    CategoryCandidate,
+    CategorySearchResult,
+    ChannelError,
+    ChannelFailureKind,
+    HTTP_HEADER_ALLOWLIST,
+    ListingPublishResult,
+    ListingStatusResult,
+    ListingUpdateResult,
+    PreflightItemResult,
+    PreflightResult,
+    SanitizedExchange,
+    UncertainReason as ParisUncertainReason,
+    sanitize_body,
+)
 from paris_ops.adapters.v2.errors import ParisChannelFailure, ParisTransportError
 from paris_ops.adapters.v2.session import ParisSession
 
@@ -37,17 +63,7 @@ from commerce_ops.application.channel.accounts import (
     ChannelAccount,
     ChannelAccountStatus,
 )
-from commerce_ops.application.channel.adapter import (
-    ChannelAdapter,
-    CategorySearchResult,
-    AttributeSchemaResult,
-    ListingPublishResult,
-    ListingStatusResult,
-    ListingUpdateResult,
-    PreflightResult,
-)
-from commerce_ops.application.channel.errors import ChannelFailureKind
-from commerce_ops.application.channel.exchange import BodySnapshotKind
+from commerce_ops.application.channel.adapter import ChannelAdapter
 from commerce_ops.application.channel.listings import (
     ChannelListing,
     ListingMember,
@@ -1155,7 +1171,6 @@ def test_exchange_recording_only_whitelist_headers_and_redacted_body():
         make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
     )
     assert len(recorder) >= 2
-    from commerce_ops.application.channel.exchange import HTTP_HEADER_ALLOWLIST
 
     for exchange in recorder:
         # header 白名单：除 content-type/accept/x-request-id 外一律不进入
@@ -1261,3 +1276,219 @@ def test_transport_error_details_reject_sensitive_keys():
         ParisTransportError(
             "timeout", details={"http_status": 200, "credential": "abc"}
         )
+
+
+# ── S6-03E：镜像合同与 S6-01 平台合同精确兼容（commerce_ops 交叉验证） ──────
+#
+# 本段只在能 import commerce_ops 的环境运行（本文件既有前提）。逐一验证
+# paris ``contracts`` 镜像的 to_public/枚举取值/脱敏快照与 S6-01 平台结构
+# **逐字段一致**——这是 Bridge 用 to_public 重建平台 DTO 的兼容依据。
+
+
+def test_mirror_kinds_errors_match_platform_s601_contract():
+    from commerce_ops.application.channel.errors import (
+        ChannelError as PlatformChannelError,
+        ChannelFailureKind as PlatformChannelFailureKind,
+        parse_failure_kind,
+    )
+
+    platform_public = None
+    for name in ("SKU", "LISTING", "ACCOUNT", "AUTHENTICATION", "RATE_LIMIT", "CHANNEL_UNAVAILABLE"):
+        mirror_kind = getattr(ChannelFailureKind, name)
+        platform_kind = getattr(PlatformChannelFailureKind, name)
+        assert mirror_kind.value == platform_kind.value  # 成员值逐一致
+        mirror = ChannelError(
+            kind=mirror_kind,
+            message="channel rejected the listing",
+            code="http_400",
+            details={"http_status": 400, "affected_skus": ["SKU-1"]},
+            occurred_at=_T,
+        )
+        platform = PlatformChannelError(
+            kind=platform_kind,
+            message="channel rejected the listing",
+            code="http_400",
+            details={"http_status": 400, "affected_skus": ["SKU-1"]},
+            occurred_at=_T,
+        )
+        assert mirror.to_public() == platform.to_public()
+        platform_public = platform.to_public()
+
+    # Bridge 重建路径：worker 从镜像 to_public 用平台 parse_failure_kind 重建平台 DTO。
+    rebuilt = PlatformChannelError(
+        kind=parse_failure_kind(platform_public["kind"]),
+        message=platform_public["message"],
+        code=platform_public["code"],
+        details=platform_public["details"],
+        occurred_at=_T,
+    )
+    assert rebuilt.to_public() == platform_public
+
+
+def test_mirror_result_dtos_to_public_match_platform_s601_contract():
+    from commerce_ops.application.channel.adapter import (
+        AccountCheckResult as PlatformAccountCheckResult,
+        AttributeSchemaResult as PlatformAttributeSchemaResult,
+        CategoryAttribute as PlatformCategoryAttribute,
+        CategoryCandidate as PlatformCategoryCandidate,
+        CategorySearchResult as PlatformCategorySearchResult,
+        ListingPublishResult as PlatformListingPublishResult,
+        ListingStatusResult as PlatformListingStatusResult,
+        ListingUpdateResult as PlatformListingUpdateResult,
+        PreflightItemResult as PlatformPreflightItemResult,
+        PreflightResult as PlatformPreflightResult,
+    )
+
+    # AccountCheckResult
+    assert AccountCheckResult(
+        ok=True, authorized=True, credential_expires_at=_T, message="ok"
+    ).to_public() == PlatformAccountCheckResult(
+        ok=True, authorized=True, credential_expires_at=_T, message="ok"
+    ).to_public()
+
+    # CategorySearchResult / Candidate
+    assert CategorySearchResult(
+        search_term="compu",
+        candidates=(CategoryCandidate(category_id=FAMILY_ID, name="Computacion"),),
+        searched_at=_T,
+    ).to_public() == PlatformCategorySearchResult(
+        search_term="compu",
+        candidates=(PlatformCategoryCandidate(category_id=FAMILY_ID, name="Computacion"),),
+        searched_at=_T,
+    ).to_public()
+
+    # AttributeSchemaResult / Attribute
+    assert AttributeSchemaResult(
+        category_id=FAMILY_ID,
+        attributes=(
+            CategoryAttribute(attribute_id=ATTR_MARCA, required=True, domain=None),
+            CategoryAttribute(attribute_id=ATTR_MATERIAL, required=False, domain=None),
+        ),
+        retrieved_at=_T,
+    ).to_public() == PlatformAttributeSchemaResult(
+        category_id=FAMILY_ID,
+        attributes=(
+            PlatformCategoryAttribute(attribute_id=ATTR_MARCA, required=True, domain=None),
+            PlatformCategoryAttribute(attribute_id=ATTR_MATERIAL, required=False, domain=None),
+        ),
+        retrieved_at=_T,
+    ).to_public()
+
+    # PreflightResult / PreflightItemResult
+    assert PreflightResult(
+        items=(
+            PreflightItemResult(ok=True, check="account"),
+            PreflightItemResult(
+                ok=False,
+                check="required_attributes",
+                message="required official attributes are missing from the plan",
+            ),
+        ),
+        performed_at=_T,
+    ).to_public() == PlatformPreflightResult(
+        items=(
+            PlatformPreflightItemResult(ok=True, check="account"),
+            PlatformPreflightItemResult(
+                ok=False,
+                check="required_attributes",
+                message="required official attributes are missing from the plan",
+            ),
+        ),
+        performed_at=_T,
+    ).to_public()
+
+    # ListingPublishResult / ListingUpdateResult
+    assert ListingPublishResult(
+        external_listing_id="1000123",
+        external_variant_ids={"m1": "2000001", "m2": "2000002"},
+        platform_status="pending",
+    ).to_public() == PlatformListingPublishResult(
+        external_listing_id="1000123",
+        external_variant_ids={"m1": "2000001", "m2": "2000002"},
+        platform_status="pending",
+    ).to_public()
+    assert ListingUpdateResult(
+        external_listing_id="1000123", platform_status="approved"
+    ).to_public() == PlatformListingUpdateResult(
+        external_listing_id="1000123", platform_status="approved"
+    ).to_public()
+
+    # ListingStatusResult（values 只含 int/str 标量）
+    assert ListingStatusResult(
+        found=True,
+        external_listing_id="1000123",
+        observed_at=_T,
+        values={"channel_status": "approved", "variants": 2, "stock_visible": "false"},
+    ).to_public() == PlatformListingStatusResult(
+        found=True,
+        external_listing_id="1000123",
+        observed_at=_T,
+        values={"channel_status": "approved", "variants": 2, "stock_visible": "false"},
+    ).to_public()
+
+
+def test_mirror_uncertain_reason_and_allowlist_match_platform():
+    from commerce_ops.application.channel.attempts import (
+        UncertainReason as PlatformUncertainReason,
+    )
+    from commerce_ops.application.channel.exchange import (
+        BODY_REDACTION_MARKER as PLATFORM_BODY_REDACTION_MARKER,
+        BODY_SNAPSHOT_LIMIT as PLATFORM_BODY_SNAPSHOT_LIMIT,
+        HTTP_HEADER_ALLOWLIST as PLATFORM_HTTP_HEADER_ALLOWLIST,
+    )
+
+    for name, value in (
+        ("TIMEOUT", "timeout"),
+        ("CONNECTION_DROPPED", "connection_dropped"),
+        ("RESPONSE_PARSE_FAILED", "response_parse_failed"),
+        ("RESPONSE_LOST", "response_lost"),
+    ):
+        assert getattr(ParisUncertainReason, name).value == value
+        assert value == getattr(PlatformUncertainReason, name).value
+    assert HTTP_HEADER_ALLOWLIST == PLATFORM_HTTP_HEADER_ALLOWLIST
+    assert BODY_REDACTION_MARKER == PLATFORM_BODY_REDACTION_MARKER
+    assert BODY_SNAPSHOT_LIMIT == PLATFORM_BODY_SNAPSHOT_LIMIT
+    # Worker 端：transport reason 字符串可直接解析为平台 UncertainReason 成员。
+    error = ParisTransportError("timeout")
+    assert PlatformUncertainReason(error.to_public()["reason"]) is PlatformUncertainReason.TIMEOUT
+
+
+def test_mirror_sanitized_exchange_matches_platform_contract():
+    from commerce_ops.application.channel.exchange import (
+        SanitizedExchange as PlatformSanitizedExchange,
+        sanitize_body as platform_sanitize_body,
+    )
+
+    headers = {
+        "Authorization": "Bearer top-secret-token",
+        "X-Api-Key": "another-secret",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    json_body = json.dumps(
+        {"product": {"name": "x", "secretKey": "leaked-value"}, "variants": [1, 2]}
+    ).encode()
+    html_body = "<html>not json with secret=abc"
+    mirror = SanitizedExchange(
+        request_headers=headers,
+        request_body=sanitize_body(json_body),
+        response_headers={"x-request-id": "rid-1"},
+        response_body=sanitize_body(html_body),
+        occurred_at=_T,
+        request_id="rid-1",
+    )
+    platform = PlatformSanitizedExchange(
+        request_headers=headers,
+        request_body=platform_sanitize_body(json_body),
+        response_headers={"x-request-id": "rid-1"},
+        response_body=platform_sanitize_body(html_body),
+        occurred_at=_T,
+        request_id="rid-1",
+    )
+    assert mirror.to_public() == platform.to_public()
+    assert set(mirror.request_headers) == {"content-type", "accept"}
+    assert mirror.request_body is not None and mirror.request_body.redacted is True
+    assert mirror.response_body is not None
+    assert mirror.response_body.kind is BodySnapshotKind.NOT_SAVED
+    # 已保存字节逐字节一致（同一 canonical 脱敏规则）。
+    assert mirror.request_body.stored_bytes == platform.request_body.stored_bytes

@@ -1,13 +1,15 @@
-"""Paris/Cencosud 渠道 V2 Adapter（S6-03）。
+"""Paris/Cencosud 渠道 V2 Adapter（S6-03；S6-03E 独立镜像）。
 
-本包在 S6-01 冻结的窄 ChannelAdapter Port
-（``commerce_ops.application.channel.adapter.ChannelAdapter``）之上实现 Paris
-渠道的 8 方法面：``check_account`` / ``search_categories`` /
-``get_attribute_schema`` / ``preflight`` / ``publish`` / ``update`` /
-``sync_status`` / ``read_listing``。**不修改** Port 合同，也不决定组合方式、售价、
-库存或发布动作——只执行冻结载荷并把渠道侧结果/失败确定性归一（分类错误 →
-``ChannelError``；不确定传输 → ``ParisTransportError``，由 Worker 映射
-``UncertainReason`` → Submission UNKNOWN，禁止自动重发）。
+本包**结构化实现** S6-01 冻结的窄 ChannelAdapter Port 的 8 方法面：
+``check_account`` / ``search_categories`` / ``get_attribute_schema`` /
+``preflight`` / ``publish`` / ``update`` / ``sync_status`` / ``read_listing``。
+S6-03E 起**不反向依赖** ``commerce_ops``：输入按同名字段只读 Protocol/duck
+typing 读取（组合根注入的平台 DTO 结构上直接可用），结果/错误/脱敏合同用本包
+``contracts`` 镜像（``to_public`` 与 S6-01 冻结结构精确兼容，供 Bridge 重建平台
+DTO）。**不修改** Port 合同，也不决定组合方式、售价、库存或发布动作——只执行
+冻结载荷并把渠道侧结果/失败确定性归一（分类错误 → ``ChannelError``；不确定传输
+→ ``ParisTransportError``，由 Worker 映射 ``UncertainReason`` → Submission
+UNKNOWN，禁止自动重发）。
 
 固化并确定性处理的 Paris 已知平台行为（源自 paris-ops 设计记录与既有实现）：
 

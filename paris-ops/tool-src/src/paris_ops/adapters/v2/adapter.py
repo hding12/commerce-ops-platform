@@ -1,5 +1,10 @@
 """Paris/Cencosud V2 Adapter：ChannelAdapter Port 的 Paris 实现（S6-03）。
 
+S6-03E 起本包**不反向依赖** ``commerce_ops``：输入按同名字段只读 Protocol/
+duck typing 读取，结果 DTO、``ChannelError``、``UncertainReason`` 与脱敏合同用
+``.contracts`` 模块的 S6-01 同构镜像（``to_public`` 结构精确兼容，供 Bridge
+重建平台 DTO）；组合根注入的平台对象结构上直接可用。
+
 契约边界（全部行为冻结，见包 docstring 与各方法 docstring）：
 
 1. **只执行冻结载荷，不决定组合/售价/库存/发布**：``publish`` 把
@@ -26,26 +31,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from commerce_ops.application.channel.accounts import Channel, ChannelAccount, ChannelAccountStatus
-from commerce_ops.application.channel.adapter import (
-    AccountCheckResult,
-    AttributeSchemaResult,
-    CategoryAttribute,
-    CategoryCandidate,
-    CategorySearchResult,
-    ListingPublishResult,
-    ListingStatusResult,
-    ListingUpdateResult,
-    PreflightItemResult,
-    PreflightResult,
-)
-from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
-from commerce_ops.application.channel.listings import ChannelListing
-from commerce_ops.application.channel.payload import FrozenPayload
-from commerce_ops.application.channel.plans import ListingPlan
-from commerce_ops.application.contracts.dto import utc_now
-from commerce_ops.application.contracts.errors import InvalidArgumentError
-
 from paris_ops.clients.http import ApiResult
 from paris_ops.commands.media import (
     _medias_differ as media_differ,
@@ -54,6 +39,28 @@ from paris_ops.commands.media import (
 )
 
 from .capture import ExchangeRecorder, capture_exchange
+from .contracts import (
+    AccountCheckResult,
+    AttributeSchemaResult,
+    CategoryAttribute,
+    CategoryCandidate,
+    CategorySearchResult,
+    ChannelAccount,
+    ChannelError,
+    ChannelFailureKind,
+    ChannelListing,
+    FrozenPayload,
+    InvalidArgumentError,
+    ListingPlan,
+    ListingPublishResult,
+    ListingStatusResult,
+    ListingUpdateResult,
+    PreflightItemResult,
+    PreflightResult,
+    is_enabled_status,
+    is_paris_channel,
+    utc_now,
+)
 from .errors import ParisChannelFailure, ParisTransportError
 from .parse import (
     attribute_schema_items,
@@ -121,7 +128,8 @@ def _raise_channel(
     code: str | None = None,
     details: Mapping[str, Any] | None = None,
 ) -> ParisChannelFailure:
-    """构造已分类失败异常（包装合同 ``ChannelError`` DTO；Worker 记 Attempt FAILED）。"""
+    """构造已分类失败异常（携带镜像 ``ChannelError`` DTO；Worker 经
+    ``to_public()`` 重建平台 DTO 记 Attempt FAILED）。"""
     return ParisChannelFailure(
         ChannelError(
             kind=kind,
@@ -199,6 +207,10 @@ class ParisAdapterPolicy:
 
 class ParisV2Adapter:
     """实现 ``ChannelAdapter`` Port 的 Paris Adapter（结构化/运行时均可检查）。
+
+    输入（``account``/``listing``/``plan``/``payload``）按与 S6-01 平台类型同名字段
+    的只读视图读取（duck typing；不 ``isinstance`` 平台具体类型、不修改输入）；
+    输出与错误为本包镜像 DTO（``to_public`` 与 S6-01 冻结结构精确兼容）。
 
     构造注入：
     - ``session``：``ParisSession``（public client 必选；bff 可选）。
@@ -362,15 +374,19 @@ class ParisV2Adapter:
     def _guard_identity(
         self, account: ChannelAccount, listing: ChannelListing | None = None
     ) -> None:
-        """Paris Adapter 只服务 ``paris`` 渠道与同一 channel_account_key。"""
-        if account.channel is not Channel.PARIS:
+        """Paris Adapter 只服务 ``paris`` 渠道与同一 channel_account_key。
+
+        渠道/状态 token 一律按值 duck 判等（不 import 平台枚举；平台 DTO 的
+        StrEnum 成员取 ``value``）。
+        """
+        if not is_paris_channel(account.channel):
             raise _raise_channel(
                 kind=ChannelFailureKind.ACCOUNT,
                 message=_MSG["account_mismatch"],
                 code="unsupported_channel",
             )
         if listing is not None and (
-            listing.channel is not Channel.PARIS
+            not is_paris_channel(listing.channel)
             or listing.channel_account_key != account.channel_account_key
         ):
             raise _raise_channel(
@@ -379,8 +395,23 @@ class ParisV2Adapter:
                 code="account_mismatch",
             )
 
+    @staticmethod
+    def _account_enabled(account: ChannelAccount) -> bool:
+        """账号启用态（duck）：status 为 ``enabled`` 且（若提供）``enabled`` 为真。
+
+        平台 DTO 两者恒一致；任意一个缺失时按另一个判断，保持原有
+        ``status is ENABLED and account.enabled`` 语义。
+        """
+        status = getattr(account, "status", None)
+        enabled = getattr(account, "enabled", None)
+        if enabled is None:
+            return is_enabled_status(status)
+        if status is None:
+            return bool(enabled)
+        return bool(enabled) and is_enabled_status(status)
+
     def _require_account_enabled(self, account: ChannelAccount) -> None:
-        if account.status is not ChannelAccountStatus.ENABLED or not account.enabled:
+        if not self._account_enabled(account):
             raise _raise_channel(
                 kind=ChannelFailureKind.ACCOUNT,
                 message=_MSG["account_disabled"],
@@ -426,7 +457,12 @@ class ParisV2Adapter:
             ) from exc
 
     def _member_skus(self, listing: ChannelListing) -> list[str]:
-        return [member.effective_seller_sku for member in listing.members]
+        return [self._effective_seller_sku(member) for member in listing.members]
+
+    @staticmethod
+    def _effective_seller_sku(member: Any) -> str:
+        """成员实际 seller SKU（与 S6-01 ``effective_seller_sku`` 同一规则）。"""
+        return (getattr(member, "seller_sku", None) or getattr(member, "internal_sku", "")) or ""
 
     def _public(self) -> Any:
         return self.session.public
@@ -573,7 +609,7 @@ class ParisV2Adapter:
         """
         self._guard_identity(account, listing=None)
         if (
-            plan.channel is not Channel.PARIS
+            not is_paris_channel(plan.channel)
             or plan.channel_account_key != account.channel_account_key
         ):
             raise _raise_channel(
@@ -582,7 +618,7 @@ class ParisV2Adapter:
                 code="account_mismatch",
             )
         items: list[PreflightItemResult] = []
-        if not account.enabled:
+        if not self._account_enabled(account):
             items.append(
                 PreflightItemResult(
                     ok=False,
@@ -719,7 +755,7 @@ class ParisV2Adapter:
         by_sku = {variant["sku"]: variant for variant in view["variants"] if variant["sku"]}
         external_variant_ids: dict[str, str] = {}
         for member in listing.members:
-            variant = by_sku.get(member.effective_seller_sku)
+            variant = by_sku.get(self._effective_seller_sku(member))
             if variant and variant["external_id"]:
                 external_variant_ids[member.member_key] = variant["external_id"]
         token = normalize_platform_status(

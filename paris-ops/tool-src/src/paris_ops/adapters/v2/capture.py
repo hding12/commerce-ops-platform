@@ -1,7 +1,7 @@
-"""渠道请求/响应脱敏快照捕获（S6-03）。
+"""渠道请求/响应脱敏快照捕获（S6-03；S6-03E 独立镜像）。
 
-复用 ``commerce_ops.application.channel.exchange`` 的**白名单 + 结构化脱敏**两级
-fail-closed 边界：
+复用 ``contracts`` 模块镜像的**白名单 + 结构化脱敏**两级 fail-closed 边界（与
+S6-01 ``commerce_ops…channel.exchange`` 同构，不 import ``commerce_ops``）：
 
 - header：只允许 ``content-type``/``accept``/``x-request-id``；``authorization``/
   ``cookie``/``x-api-key``/任意自定义凭证 header 一律丢弃（白名单，不做黑名单
@@ -20,9 +20,9 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
 
-from commerce_ops.application.channel.exchange import SanitizedExchange, sanitize_body
-
 from paris_ops.clients.http import ApiResult
+
+from .contracts import SanitizedExchange, sanitize_body
 
 # 一个可注入的脱敏快照收集器（测试/诊断常用 list.append；生产侧由 Worker 接线）。
 ExchangeRecorder = Callable[[SanitizedExchange], None]

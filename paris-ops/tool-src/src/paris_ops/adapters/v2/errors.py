@@ -1,16 +1,16 @@
-"""v2 Adapter 不确定传输异常与分类常量（S6-03）。
+"""v2 Adapter 不确定传输异常与分类常量（S6-03；S6-03E 独立镜像）。
 
-ChannelAdapter Port 边界（commerce_ops …/channel/adapter.py）：超时/断线/响应解析
+ChannelAdapter Port 边界（S6-01，由 ``commerce_ops`` 冻结）：超时/断线/响应解析
 失败/响应丢失属**不确定传输**，**不是**明确失败——由 Adapter 以**自有异常**表达，
 Worker 统一映射 ``UncertainReason`` → Submission UNKNOWN（禁止自动重发，先只读
-对账）。明确 4xx/5xx/鉴权/限流错误由 Adapter 确定性归一到
-``commerce_ops.application.channel.errors.ChannelError``（kind → scope 的映射在
-合同侧冻结，本模块不重复实现）。
+对账）。明确 4xx/5xx/鉴权/限流错误由 Adapter 确定性归一到 ``ChannelError``
+（kind → scope 的映射在合同侧冻结；本包用 ``contracts`` 模块的同结构镜像，不
+import ``commerce_ops``）。
 
-``ChannelError`` 在合同侧是**安全 DTO（不是 BaseException）**：Adapter 用自有
-异常 ``ParisChannelFailure`` 携带它抛出（Worker 把 ``exc.channel_error`` 记入
-Attempt FAILED）。``ParisTransportError`` 携带稳定 ``reason``（取
-``UncertainReason`` 的字符串值：``timeout``/``connection_dropped``/
+``ChannelError`` 是**安全 DTO（不是 BaseException）**：Adapter 用自有异常
+``ParisChannelFailure`` 携带它抛出（Worker 把 ``exc.channel_error.to_public()``
+记入 Attempt FAILED）。``ParisTransportError`` 携带稳定 ``reason``（取
+``UncertainReason`` 成员字符串值：``timeout``/``connection_dropped``/
 ``response_parse_failed``/``response_lost``），构造即做**精确匹配**校验（不
 strip/不归一），message 为语言中性固定安全文案，repr/public 结构不回显渠道原文、
 请求内容或凭据值。
@@ -21,9 +21,14 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Mapping
 
-from commerce_ops.application.channel.attempts import UncertainReason
-from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
-from commerce_ops.application.contracts.dto import ensure_aware_datetime, to_iso8601, utc_now
+from .contracts import (
+    ChannelError,
+    ChannelFailureKind,
+    UncertainReason,
+    ensure_aware_datetime,
+    to_iso8601,
+    utc_now,
+)
 
 # 语言中性固定文案（与 kind/reason 一一对应；不回显任何请求内容/原文）。
 _REASON_MESSAGE: dict[str, str] = {
@@ -33,7 +38,8 @@ _REASON_MESSAGE: dict[str, str] = {
     "response_lost": "channel response was lost",
 }
 
-# 敏感键检测在 contract 侧（ChannelError.details）；本异常只允许安全 details。
+# 敏感键检测在 contract 侧（ChannelError.details / SanitizedExchange）；本异常
+# 只允许安全 details（与 ChannelError.details 同一敏感键边界，fail-closed）。
 _SENSITIVE_REASON_HINT = (
     "token", "secret", "password", "credential", "apikey", "authorization",
     "auth", "accesskey", "session", "cookie",
@@ -43,9 +49,9 @@ _SENSITIVE_REASON_HINT = (
 class ParisChannelFailure(Exception):
     """Paris 渠道**已分类失败**（携带 ``ChannelError`` DTO 抛出；Worker 记录 FAILED）。
 
-    ``ChannelError`` 在合同侧是安全 DTO（非异常），Adapter 以本异常携带它：
+    ``ChannelError`` 是安全 DTO（非异常），Adapter 以本异常携带它：
 
-    - ``channel_error``：分类 DTO（kind → scope 由合同冻结）。
+    - ``channel_error``：分类 DTO（kind → scope 由合同冻结；镜像结构）。
     - 便捷属性 ``kind``/``scope``/``is_global``/``code``/``message``/``details``
       与 ``to_public()`` 均委托给 ``ChannelError``（公开结构只含安全字段）。
     - 不携带任何渠道原文/请求内容/凭据（``ChannelError`` 构造已递归拒绝敏感值）。
@@ -143,7 +149,7 @@ def parse_uncertain_reason_token(token: object) -> str:
 
     与合同 ``parse_uncertain_reason`` 一致：只有原样
     ``timeout``/``connection_dropped``/``response_parse_failed``/``response_lost``
-    四个成员值可解析。
+    四个成员值可解析（本包镜像面）。
     """
     if isinstance(token, UncertainReason):
         return token.value
