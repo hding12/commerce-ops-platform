@@ -95,6 +95,29 @@ UPDATE/DELETE，事实与 Product 关联均只增不改；不存 bytes/路径/�
 提交，rename/copy/drop 后终态一致才提交；任一步失败整批回滚，不留临时表/半
 ledger/部分重建）。
 
+版本 11（``create-inventory-ledger-and-purchase-cost``，S5-01B）在末尾连续追加
+统一库存/采购成本四表：``inventory_operations``（原子操作身份台账：kind +
+idempotency_key UNIQUE + 64 位小写十六进制稳定请求指纹 + occurred_at；append-only）、
+``inventory_movements``（**权威流水**；追加式，trigger 拒绝 UPDATE/DELETE；
+operation_id/internal_sku 分别外键引用 ``inventory_operations`` 与不可变
+``sku_assignments``；数量为 SQLite INTEGER（STRICT 表：非整数值/无法无损转整数的
+文本/浮点/NULL 被列类型拒绝；bool 与任意文本由 Repository/合同层在绑定前以类型
+检查拒绝），带每类型方向 CHECK）与
+``inventory_balances``（**可重算缓存**：internal_sku 主键外键引用
+``sku_assignments``，on_hand/revision 为 INTEGER；行不可删除、只允许 Repository
+在同一 IMMEDIATE 事务内以 revision CAS 更新，绝不独立于流水改写）以及
+``purchase_cost_records``（**追加式采购成本**；amount 为 CLP 正整数 INTEGER、
+currency 只允许 CLP、set_as_current 0/1；trigger 拒绝 UPDATE/DELETE）。
+
+开户语义：本版本为迁移执行时**全部既有** ``sku_assignments`` 确定性建立
+INITIAL=0 流水/余额（operation/movement/balance 三行一套，以各自 ``created_at``
+（assigned_at）作为 ``occurred_at``/``updated_at``，不依赖迁移执行时钟），并以
+``AFTER INSERT`` trigger 使未来 SKU Apply 对每次 ``sku_assignments`` INSERT 在
+**同一 SQLite 事务**内自动建立同样的 0 库存开户（Product Apply 事务回滚时随之
+回滚）。重复 ``migrate()`` 由版本台账保证不重复生成。balance/movement 间的
+一致性（on_hand == 最新流水 resulting_balance、revision == 该 SKU 流水数、
+updated_at == 最新流水时间）由 Repository 读侧逐字段复核，损坏/篡改 fail-closed。
+
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
 """
@@ -1444,6 +1467,321 @@ END
 """
 
 
+# ---------------------------------------------------------------- 版本 11 DDL（S5-01B）
+
+# 统一库存/成本表。四张表均为 STRICT 表：INTEGER 列只接受整数存储（无法无损转
+# 成整数的文本/浮点/NULL 被 SQLite 列类型拒绝；bool 与任意文本由 Repository/合同
+# 层在绑定前以类型检查拒绝——SQLite 无法在存储层区分 bool(1) 与 int(1)，整数形态
+# 文本（如 '5'）会被 SQLite 无损转换后存储）。全部 identity token 列沿用既有
+# 约定拒绝空文本、ASCII 空白与控制字符；时间为定宽 UTC 文本（文本比较即时间比较）。
+
+# 原子操作身份台账：一次 adjust/stocktake/reclassify（或 SKU 开户自动 INITIAL）
+# 占一行。operation_id 主键 + idempotency_key 全局 UNIQUE 共同阻止身份漂移；
+# request_fingerprint 保存稳定请求指纹供内容漂移检测；行 append-only。
+_INVENTORY_OPERATIONS_DDL = """
+CREATE TABLE inventory_operations (
+    operation_id        TEXT PRIMARY KEY NOT NULL
+                        CHECK (operation_id <> ''
+                               AND operation_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    -- 原子提交类别：adjustment（含 INITIAL/RECEIPT/MANUAL_ADJUSTMENT 与 SKU 开户
+    -- 自动 INITIAL）、stocktake、reclassify。
+    kind                TEXT NOT NULL
+                        CHECK (kind IN ('adjustment', 'stocktake', 'reclassify')),
+    idempotency_key     TEXT NOT NULL
+                        CHECK (idempotency_key <> ''
+                               AND idempotency_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    -- 稳定请求指纹（64 位小写十六进制）：同一 operation 的内容漂移检测依据。
+    request_fingerprint TEXT NOT NULL
+                        CHECK (length(request_fingerprint) = 64
+                               AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    occurred_at         TEXT NOT NULL
+                        CHECK (occurred_at GLOB
+                               ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                || '+00:00')),
+    UNIQUE (idempotency_key)
+) STRICT
+"""
+
+# append-only：操作身份台账行一经写入不可改写、不可移除。
+_INVENTORY_OPERATIONS_NO_UPDATE_DDL = """
+CREATE TRIGGER inventory_operations_no_update
+BEFORE UPDATE ON inventory_operations
+BEGIN
+    SELECT RAISE(ABORT, 'inventory_operations are append-only');
+END
+"""
+
+_INVENTORY_OPERATIONS_NO_DELETE_DDL = """
+CREATE TRIGGER inventory_operations_no_delete
+BEFORE DELETE ON inventory_operations
+BEGIN
+    SELECT RAISE(ABORT, 'inventory_operations are append-only');
+END
+"""
+
+# 权威库存流水（追加式；每行记录一次确定性余额迁移）。数量列为 SQLite INTEGER
+# （STRICT 存储）；每类型方向静态规则与 DTO 一致（INITIAL 零差额零余额、RECEIPT>0、
+# MANUAL_ADJUSTMENT≠0、OUT<0、IN>0）；reference_type/reference_id 全有或全无；
+# 行本身只允许 INSERT。
+_INVENTORY_MOVEMENTS_DDL = """
+CREATE TABLE inventory_movements (
+    movement_id        TEXT PRIMARY KEY NOT NULL
+                       CHECK (movement_id <> ''
+                              AND movement_id NOT GLOB
+                                  '*[' || char(1) || '-' || char(32)
+                                  || char(127) || ']*'),
+    operation_id       TEXT NOT NULL
+                       REFERENCES inventory_operations (operation_id)
+                       CHECK (operation_id <> ''
+                              AND operation_id NOT GLOB
+                                  '*[' || char(1) || '-' || char(32)
+                                  || char(127) || ']*'),
+    internal_sku       TEXT NOT NULL
+                       REFERENCES sku_assignments (internal_sku)
+                       CHECK (internal_sku <> ''
+                              AND internal_sku NOT GLOB
+                                  '*[' || char(1) || '-' || char(32)
+                                  || char(127) || ']*'),
+    movement_type      TEXT NOT NULL
+                       CHECK (movement_type IN ('initial', 'receipt',
+                                                'manual_adjustment',
+                                                'stocktake_adjustment',
+                                                'sku_reclassify_out',
+                                                'sku_reclassify_in')),
+    quantity_delta     INTEGER NOT NULL,
+    resulting_balance  INTEGER NOT NULL
+                       CHECK (resulting_balance >= 0),
+    reason             TEXT NOT NULL
+                       CHECK (reason <> ''),
+    actor_id           TEXT NOT NULL
+                       CHECK (actor_id <> ''
+                              AND actor_id NOT GLOB
+                                  '*[' || char(1) || '-' || char(32)
+                                  || char(127) || ']*'),
+    idempotency_key    TEXT NOT NULL
+                       CHECK (idempotency_key <> ''
+                              AND idempotency_key NOT GLOB
+                                  '*[' || char(1) || '-' || char(32)
+                                  || char(127) || ']*'),
+    occurred_at        TEXT NOT NULL
+                       CHECK (occurred_at GLOB
+                              ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                               || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                               || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                               || '+00:00')),
+    reference_type     TEXT
+                       CHECK (reference_type IS NULL
+                              OR (reference_type <> ''
+                                  AND reference_type NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*')),
+    reference_id       TEXT
+                       CHECK (reference_id IS NULL
+                              OR (reference_id <> ''
+                                  AND reference_id NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*')),
+    -- 参考来源二元组必须成对出现（与合同一致）。
+    CHECK ((reference_type IS NULL) = (reference_id IS NULL)),
+    -- 每类型静态方向/取值规则（与 InventoryMovement DTO 一致，防御性重复）。
+    CHECK (movement_type <> 'initial' OR (quantity_delta = 0 AND resulting_balance = 0)),
+    CHECK (movement_type <> 'receipt' OR quantity_delta > 0),
+    CHECK (movement_type <> 'manual_adjustment' OR quantity_delta <> 0),
+    CHECK (movement_type <> 'sku_reclassify_out' OR quantity_delta < 0),
+    CHECK (movement_type <> 'sku_reclassify_in' OR quantity_delta > 0)
+) STRICT
+"""
+
+# 权威流水追加式：UPDATE/DELETE 一律拒绝（审计/对账重算依赖完整不可变历史）。
+_INVENTORY_MOVEMENTS_NO_UPDATE_DDL = """
+CREATE TRIGGER inventory_movements_no_update
+BEFORE UPDATE ON inventory_movements
+BEGIN
+    SELECT RAISE(ABORT, 'inventory_movements are append-only');
+END
+"""
+
+_INVENTORY_MOVEMENTS_NO_DELETE_DDL = """
+CREATE TRIGGER inventory_movements_no_delete
+BEFORE DELETE ON inventory_movements
+BEGIN
+    SELECT RAISE(ABORT, 'inventory_movements are append-only');
+END
+"""
+
+# SKU 当前余额缓存（可重算；开户后行不可删除，只允许 Repository 在同一事务内以
+# revision CAS 更新；任何独立于流水的 DELETE/INSERT 都破坏与流水的可核对关系，
+# 读侧以最新流水/流水数 fail-closed 校验）。
+_INVENTORY_BALANCES_DDL = """
+CREATE TABLE inventory_balances (
+    internal_sku TEXT PRIMARY KEY NOT NULL
+                 REFERENCES sku_assignments (internal_sku)
+                 CHECK (internal_sku <> ''
+                        AND internal_sku NOT GLOB
+                            '*[' || char(1) || '-' || char(32)
+                            || char(127) || ']*'),
+    on_hand      INTEGER NOT NULL
+                 CHECK (on_hand >= 0),
+    revision     INTEGER NOT NULL
+                 CHECK (revision >= 1),
+    updated_at   TEXT NOT NULL
+                 CHECK (updated_at GLOB
+                        ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                         || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                         || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                         || '+00:00'))
+) STRICT
+"""
+
+# 余额缓存行不可删除（SKU 一经开户，余额行与流水共同存续）。
+_INVENTORY_BALANCES_NO_DELETE_DDL = """
+CREATE TRIGGER inventory_balances_no_delete
+BEFORE DELETE ON inventory_balances
+BEGIN
+    SELECT RAISE(ABORT, 'inventory balance rows are not removable');
+END
+"""
+
+# 追加式采购成本记录：amount 为 CLP 正整数（0 由 DTO/合同层拒绝，缺失成本 =
+# 无记录/None）；currency 首版只允许 CLP；set_as_current 为显式 0/1 标记（旧行
+# 永不改写，current 参考由读侧确定性推导）。行只允许 INSERT。
+_PURCHASE_COST_RECORDS_DDL = """
+CREATE TABLE purchase_cost_records (
+    cost_record_id     TEXT PRIMARY KEY NOT NULL
+                       CHECK (cost_record_id <> ''
+                              AND cost_record_id NOT GLOB
+                                  '*[' || char(1) || '-' || char(32)
+                                  || char(127) || ']*'),
+    internal_sku       TEXT NOT NULL
+                       REFERENCES sku_assignments (internal_sku)
+                       CHECK (internal_sku <> ''
+                              AND internal_sku NOT GLOB
+                                  '*[' || char(1) || '-' || char(32)
+                                  || char(127) || ']*'),
+    amount             INTEGER NOT NULL
+                       CHECK (amount >= 1),
+    currency           TEXT NOT NULL
+                       CHECK (currency = 'CLP'),
+    effective_at       TEXT NOT NULL
+                       CHECK (effective_at GLOB
+                              ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                               || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                               || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                               || '+00:00')),
+    recorded_by        TEXT NOT NULL
+                       CHECK (recorded_by <> ''
+                              AND recorded_by NOT GLOB
+                                  '*[' || char(1) || '-' || char(32)
+                                  || char(127) || ']*'),
+    reason             TEXT NOT NULL
+                       CHECK (reason <> ''),
+    created_at         TEXT NOT NULL
+                       CHECK (created_at GLOB
+                              ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                               || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                               || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                               || '+00:00')),
+    receipt_reference  TEXT
+                       CHECK (receipt_reference IS NULL
+                              OR (receipt_reference <> ''
+                                  AND receipt_reference NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*')),
+    set_as_current     INTEGER NOT NULL
+                       CHECK (set_as_current IN (0, 1))
+) STRICT
+"""
+
+# 追加式：成本行（含 set_as_current 标记）一经写入不可改写、不可移除。
+_PURCHASE_COST_RECORDS_NO_UPDATE_DDL = """
+CREATE TRIGGER purchase_cost_records_no_update
+BEFORE UPDATE ON purchase_cost_records
+BEGIN
+    SELECT RAISE(ABORT, 'purchase_cost_records are append-only');
+END
+"""
+
+_PURCHASE_COST_RECORDS_NO_DELETE_DDL = """
+CREATE TRIGGER purchase_cost_records_no_delete
+BEFORE DELETE ON purchase_cost_records
+BEGIN
+    SELECT RAISE(ABORT, 'purchase_cost_records are append-only');
+END
+"""
+
+# SKU 开户固定指纹（自动 INITIAL 无外部请求，恒为同一确定字面量；不参与重放
+# 判定，只为满足 64 位十六进制形状）。值为 sha256('sku-assignment-initial-open')。
+_SKU_INITIAL_OPEN_FINGERPRINT = "1eb2c388e0c16bfaf65f9073e14ab237a24b35aece35a689fe90d7ad7a4269e8"
+
+# 开户自动 INITIAL 的固定原因/actor/身份前缀（trigger 与 backfill 使用同一批常量，
+# 保证两条路径产生的行逐字段一致；identity 列数据库层拒绝空白/控制字符）。
+_SKU_INITIAL_REASON = "sku apply opens the inventory ledger at zero balance"
+_SKU_INITIAL_ACTOR = "system:product-apply"
+
+# 既有 SKU backfill：为迁移执行时全部已存在的 sku_assignments 确定性建立
+# INITIAL=0 开户（operation + movement + balance 三行一套；时间 = 各自
+# assigned_at/created_at，不依赖迁移执行时钟）。trigger 尚未创建，因此只针对
+# 存量行执行一次；版本台账保证重复 migrate 不重复生成。
+_INVENTORY_INITIAL_BACKFILL_OPERATIONS_DDL = """
+INSERT INTO inventory_operations
+    (operation_id, kind, idempotency_key, request_fingerprint, occurred_at)
+SELECT 'inv-op-initial-' || internal_sku, 'adjustment',
+       'inv-op-initial-' || internal_sku, '%s', created_at
+FROM sku_assignments
+ORDER BY rowid
+""" % _SKU_INITIAL_OPEN_FINGERPRINT
+
+_INVENTORY_INITIAL_BACKFILL_MOVEMENTS_DDL = """
+INSERT INTO inventory_movements
+    (movement_id, operation_id, internal_sku, movement_type, quantity_delta,
+     resulting_balance, reason, actor_id, idempotency_key, occurred_at,
+     reference_type, reference_id)
+SELECT 'inv-mv-initial-' || internal_sku, 'inv-op-initial-' || internal_sku,
+       internal_sku, 'initial', 0, 0, '%s', '%s',
+       'inv-op-initial-' || internal_sku, created_at, NULL, NULL
+FROM sku_assignments
+ORDER BY rowid
+""" % (_SKU_INITIAL_REASON, _SKU_INITIAL_ACTOR)
+
+_INVENTORY_INITIAL_BACKFILL_BALANCES_DDL = """
+INSERT INTO inventory_balances (internal_sku, on_hand, revision, updated_at)
+SELECT internal_sku, 0, 1, created_at
+FROM sku_assignments
+ORDER BY rowid
+"""
+
+# 未来 SKU Apply 自动开户：任何 sku_assignments INSERT 都在**同一 SQLite 事务**
+# 内建立 INITIAL=0 开户（与 backfill 完全相同的行形状与常量）。Product Apply / V1
+# 迁移事务回滚时，这些行随 INSERT 一同回滚；不提供清理或级联删除。
+_SKU_ASSIGNMENTS_OPEN_INVENTORY_LEDGER_DDL = """
+CREATE TRIGGER sku_assignments_open_inventory_ledger
+AFTER INSERT ON sku_assignments
+FOR EACH ROW
+BEGIN
+    INSERT INTO inventory_operations
+        (operation_id, kind, idempotency_key, request_fingerprint, occurred_at)
+    VALUES ('inv-op-initial-' || NEW.internal_sku, 'adjustment',
+            'inv-op-initial-' || NEW.internal_sku, '%s', NEW.created_at);
+    INSERT INTO inventory_movements
+        (movement_id, operation_id, internal_sku, movement_type, quantity_delta,
+         resulting_balance, reason, actor_id, idempotency_key, occurred_at,
+         reference_type, reference_id)
+    VALUES ('inv-mv-initial-' || NEW.internal_sku,
+            'inv-op-initial-' || NEW.internal_sku, NEW.internal_sku, 'initial',
+            0, 0, '%s', '%s', 'inv-op-initial-' || NEW.internal_sku,
+            NEW.created_at, NULL, NULL);
+    INSERT INTO inventory_balances (internal_sku, on_hand, revision, updated_at)
+    VALUES (NEW.internal_sku, 0, 1, NEW.created_at);
+END
+""" % (_SKU_INITIAL_OPEN_FINGERPRINT, _SKU_INITIAL_REASON, _SKU_INITIAL_ACTOR)
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -1615,6 +1953,27 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _HERO_VERSIONS_TERMINAL_NO_DELETE_DDL,
             _HERO_VERSIONS_HERO_SOURCE_IDENTITY_INSERT_DDL,
             _HERO_VERSIONS_HERO_SOURCE_IDENTITY_UPDATE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=11,
+        name="create-inventory-ledger-and-purchase-cost",
+        statements=(
+            _INVENTORY_OPERATIONS_DDL,
+            _INVENTORY_OPERATIONS_NO_UPDATE_DDL,
+            _INVENTORY_OPERATIONS_NO_DELETE_DDL,
+            _INVENTORY_MOVEMENTS_DDL,
+            _INVENTORY_MOVEMENTS_NO_UPDATE_DDL,
+            _INVENTORY_MOVEMENTS_NO_DELETE_DDL,
+            _INVENTORY_BALANCES_DDL,
+            _INVENTORY_BALANCES_NO_DELETE_DDL,
+            _PURCHASE_COST_RECORDS_DDL,
+            _PURCHASE_COST_RECORDS_NO_UPDATE_DDL,
+            _PURCHASE_COST_RECORDS_NO_DELETE_DDL,
+            _INVENTORY_INITIAL_BACKFILL_OPERATIONS_DDL,
+            _INVENTORY_INITIAL_BACKFILL_MOVEMENTS_DDL,
+            _INVENTORY_INITIAL_BACKFILL_BALANCES_DDL,
+            _SKU_ASSIGNMENTS_OPEN_INVENTORY_LEDGER_DDL,
         ),
     ),
 )

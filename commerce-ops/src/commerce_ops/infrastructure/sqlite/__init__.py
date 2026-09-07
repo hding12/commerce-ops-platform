@@ -56,6 +56,25 @@
   == expected_version+1 才原子 +1；冲突/跳版本/回退/缺失全部零写入），
   ``get_by_mutation_id`` APPLYING 即命中；列 ↔ 文档交叉复核，损坏/非 canonical
   行 fail-closed（ConfigurationError，不回显内容）。
+- ``SQLiteInventoryLedgerRepository``（S5-01B，migration 11
+  ``create-inventory-ledger-and-purchase-cost``）：``application.inventory``
+  ``InventoryLedgerRepository`` Protocol 的实现——在 ``inventory_operations`` /
+  ``inventory_movements`` / ``inventory_balances`` 之上实现 SKU 流水（**权威事实**）
+  与余额缓存（**可重算缓存**）的读写：三类原子提交（adjustment/stocktake/reclassify）
+  各自在单个 ``SQLiteDatabase.transaction``（BEGIN IMMEDIATE）内「operation 身份行
+  + 全部流水追加 + revision CAS 余额更新」，全有或全无；重放按 operation_id +
+  idempotency_key + 稳定请求指纹返回既有结果，内容漂移/幂等键占用返回稳定冲突；
+  读回逐字段复核（余额必须与最新流水一致、revision 必须等于该 SKU 流水数、流水
+  必须与其 operation 身份一致），损坏/篡改/未知枚举 fail-closed。SKU 开户由
+  migration 11 为存量 sku_assignments backfill + ``AFTER INSERT`` trigger 在未来
+  SKU Apply 的同一事务自动完成（INITIAL=0）。
+- ``SQLitePurchaseCostRepository``（S5-01B，migration 11）：
+  ``application.inventory`` ``PurchaseCostRepository`` Protocol 的实现——追加式
+  ``purchase_cost_records``（行含 ``set_as_current`` 标记一律不可变、无行级 current
+  约束）；``append`` 同 cost_record_id 同内容幂等、异内容冲突；``current`` 取全部
+  显式标记行中按 ``(created_at DESC, cost_record_id DESC)`` 最新的记录，无标记返回
+  None（绝不返回 0）；``list`` 同序返回完整历史；读回逐字段严格解码，损坏/篡改
+  fail-closed。
 - ``SQLiteHeroVersionRepository``（S4-01c，migration 8 ``create-initial-hero-versions``）：
   ``application.media.repository.HeroVersionRepository`` Protocol 的实现——把 S4-01b
   纯状态机安全接入既有 ``hero_versions``/``hero_version_bindings`` 表：确定性读取
@@ -93,6 +112,8 @@ from .mutation_uow import (
 from .migration_repository import SQLiteMigrationEvidenceRepository
 from .intake_repository import SQLiteIntakeSessionRepository
 from .hero_repository import SQLiteHeroVersionRepository
+from .inventory_repository import SQLiteInventoryLedgerRepository
+from .inventory_cost_repository import SQLitePurchaseCostRepository
 from .repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
@@ -108,6 +129,8 @@ __all__ = [
     "SQLiteMigrationEvidenceRepository",
     "SQLiteIntakeSessionRepository",
     "SQLiteHeroVersionRepository",
+    "SQLiteInventoryLedgerRepository",
+    "SQLitePurchaseCostRepository",
     "SQLiteSkuRegistryRepository",
     "SchemaMigration",
     "IntegrityIssue",
