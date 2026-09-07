@@ -440,4 +440,4 @@ Stage 7 Barrier 即 V2 最终验收：任何一项不通过，不执行 `enable-
 
 ## 12. 立即下一步
 
-Stage 0 至 Stage 3 已通过 Codex 严格验收，累计 Stage Gate 能力进度为 50%；Stage 4 Barrier 尚未通过。截至 2026-09-06，S4-01 媒体领域收敛已由 Codex 验收并合入 `main`（功能提交：S4-01A `93c4e4e`/`0b51458`、S4-01B `bce111a`/`0a285c7`、S4-01C `27971c3`/`c27143b`/`f450552`），顶层子项 24/39；本轮主线回归：commerce-ops `3704 passed`、product-core app `236 passed`、product-core tool `1427 passed, 1 skipped`，仅既有弃用警告。S4-01 完成不代表 Stage 4 Barrier 已通过。下一步为 S4-02 媒体 Application/API（媒体状态合同已冻结，S4-03 中文图片管理页与其写集拆分后可按串行屏障并行）；AI 仍不得直接修改正式商品、成本、价格、库存或发布决定。
+Stage 0 至 Stage 4 已通过 Codex 严格验收，累计 Stage Gate 能力进度为 62.5%（5/8 阶段通过 Barrier）；顶层子项 26/39。Stage 4 Barrier 已通过，验收证据见 `plans/evidence/v2-global-progress.md` §6：commerce-ops `4638 passed`、product-core 媒体核心 `131 passed`、安全扫描 `49 passed`；真实浏览器完成详情图短拖/快速松手/跨卡片/顶部手柄/刷新持久化/选文件立即替换/失败回滚/应用到全部 Variant，并验证主图命名版本与 Viewer/Editor 权限。首次平台全量测试曾因 intake 集成栈硬编码迁移 1-8 出现 9 个失败（其余 4629 通过）；修复为从权威迁移注册表派生迁移期望后，9 个定向与 4638 全量通过，属基线口径修正而非业务行为回归。下一步为 S5-01 库存/成本领域（Stage 5 总库存、采购成本与渠道分配开始，S5-02/S5-03 待其冻结后按串行屏障推进）；AI 仍不得直接修改正式商品、成本、价格、库存或发布决定。

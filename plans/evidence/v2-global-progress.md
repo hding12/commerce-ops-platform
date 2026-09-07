@@ -1,15 +1,15 @@
 # Commerce Ops Platform V2 全局进度
 
-> 更新时间：2026-09-06
+> 更新时间：2026-09-07
 >
 > 统计口径：只有子项经过 Codex 严格验收并合入 `main` 后才记为完成。Pi Session 的 `completed`、任务运行器的 `ready_for_codex_review`、测试代理报告均不直接计入完成。
 
 ## 1. 全局摘要
 
-- Stage Gate 能力进度：`50%`。Stage 0、Stage 1、Stage 2、Stage 3 已完整通过阶段 Barrier；Stage 4 Barrier 尚未通过，百分比不因单子项完成而累计。
-- 子项进度：`24/39`。
-- 当前阶段：Stage 4 图片管理，`1/3`，进行中（S4-01 已验收并入 `main`，Stage 4 Barrier 未通过）。
-- 当前执行波次：S4-01 媒体领域收敛已收口；下一步为 S4-02 媒体 Application/API。
+- Stage Gate 能力进度：`62.5%`（5/8 阶段通过 Barrier）。Stage 0、Stage 1、Stage 2、Stage 3、Stage 4 已完整通过阶段 Barrier；当前进入 Stage 5。百分比按已过阶段累计，不因单个子项完成而虚增。
+- 子项进度：`26/39`。
+- 当前阶段：Stage 5 库存与成本，`0/3`，开始（Stage 4 Barrier 已通过；S5-01 库存/成本领域待启动）。
+- 当前执行波次：S4-02 媒体 Application/API 与 S4-03 中文图片管理页均已收口，Stage 4 Barrier 已通过；下一步为 S5-01 库存/成本领域。
 - 并发策略：上限 6 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
@@ -20,8 +20,8 @@
 | 1 | 统一平台内核 | 12 | 12 | 已通过 Barrier | 无 |
 | 2 | 商品模型与迁移器 | 4 | 4 | 已通过 Barrier | 无 |
 | 3 | 商品入库与 AI | 4 | 4 | 已通过 Barrier | 无 |
-| 4 | 图片管理 | 3 | 1 | 进行中 | 下一步 S4-02 媒体 Application/API |
-| 5 | 库存与成本 | 3 | 0 | 未开始 | S5-01，等待 Stage 4 Barrier |
+| 4 | 图片管理 | 3 | 3 | 已通过 Barrier | 无 |
+| 5 | 库存与成本 | 3 | 0 | 开始 | 下一步 S5-01 库存/成本领域 |
 | 6 | 渠道运营 | 5 | 0 | 未开始 | S6-01，等待 Stage 5 Barrier |
 | 7 | 上线、迁移与整版验收 | 5 | 0 | 未开始 | S7-01，等待 Stage 6 Barrier |
 
@@ -73,12 +73,27 @@ Stage 2 Barrier：commerce-ops `2230 passed`；product-core app `236 passed`；p
 | 子项 | 内容 | 状态 | 验收证据 |
 | --- | --- | --- | --- |
 | S4-01 | 媒体领域收敛（Variant 有序详情图纯领域操作、Hero 版本状态机、HeroVersionRepository Port + SQLite CAS Adapter） | 已完成 | 功能提交清单：S4-01A `93c4e4e`/`0b51458`；S4-01B `bce111a`/`0a285c7`；S4-01C `27971c3`/`c27143b`/`f450552`（不含任务合同提交） |
-| S4-02 | 媒体 Application/API | 未完成 | 下一步 |
-| S4-03 | 中文图片管理页 | 未完成 | 等待 S4-02 |
+| S4-02 | 媒体 Application/API | 已完成 | 见下方 Stage 4 收口记录（能力层级） |
+| S4-03 | 中文图片管理页 | 已完成 | 见下方 Stage 4 收口记录（能力层级） |
 
-S4-01 收口记录（2026-09-06）：Codex 拒绝并修复了存储探测故障的误分类——探测失败显式映射为 `storage_failure` 错误（`c27143b`），不再被误归为其它故障类型；第二轮修正回退了冻结的 `application.media` 公共面顶层导出新增（`f450552`），公共导出面保持狭窄、未被扩张。本轮主线回归证据：commerce-ops `3704 passed`；product-core app `236 passed`；product-core tool `1427 passed, 1 skipped`；仅既有弃用警告，无新增失败。
+S4-01 收口记录（2026-09-06，供审计）：Codex 拒绝并修复了存储探测故障的误分类——探测失败显式映射为 `storage_failure` 错误（`c27143b`），不再被误归为其它故障类型；第二轮修正回退了冻结的 `application.media` 公共面顶层导出新增（`f450552`），公共导出面保持狭窄、未被扩张。
 
-> 注意：S4-01 完成仅代表该子项经 Codex 验收并合入 `main`；Stage 4 Barrier 尚未单独通过，Stage Gate 能力进度不因单个子项完成而累计，S4-02/S4-03 仍为未完成状态。
+S4-02 媒体 Application/API 收口（2026-09-07，按能力层级概述，不罗列任务合同提交）：
+- **Application 层**：hero 独立 mutation 合同与服务、只读查询服务、幂等 preflight 与时间无关请求指纹（S4-02B4）；只读 media workspace 查询（S4-02H1）；product-core 媒体只读上下文 Adapter。
+- **SQLite/基础设施层**：migration 10 统一媒体 mutation ledger 与无丢失 hero 源演进（`f4d1068`）；`media_mutations` 严格事务 ledger 原语（`0a6a799`）；hero CAS / gallery `register_locked` / audit `append_locked` 锁定事务原语（`a066d05`/`0a2b2e9`/`ee22444`）；SQLite 原子提交器 hero（`e51b3c8`）与 gallery（`623dbb8`）。
+- **API/Web 组合层**：hero 只读查询与 mutation action 路由；`create_app` 显式 MediaApiServices 全组组合（`aedb787`）并收紧公共导出面（`f12bd60`）。
+
+S4-03 中文图片管理页收口（2026-09-07，按能力层级概述）：
+- **页面**：S4-03A 中文商品图片管理页壳（`9983766`/`9cf6378`，经 base.html scripts 块引用本地媒体脚本）。
+- **交互**：S4-03B ES module 交互与前端合同测试（`a73f8c6`）；验收重做覆盖快速松手拖放与文件触发按钮（`b071c6f`）、主图版本命名规则前端对齐（`4b804c6`）、仅从 READY binding 生成封面与 sha-keyed 乐观重排（`e4f9fff`）、详情控件生命周期保留 / style 选择 / busy 复位（`728cdef`）。
+- **浏览器 fixture**：S4-03C 页面共享 MediaApiServices group 切换 + 浏览器 fixture（`707079b`）；Viewer 主图写动作按 canWrite 门禁（`501b68a`）。
+
+Stage 4 Barrier（2026-09-07）已通过，证据：
+- commerce-ops 全量 `4638 passed`；product-core 媒体核心 `131 passed`；安全扫描 `49 passed`。
+- 真实浏览器验收完成：详情图**短拖**、**快速松手**、**跨卡片**、**顶部手柄**拖拽、**刷新后持久化**、**选文件立即替换**、**失败回滚**与**应用到全部 Variant**；并验证主图**命名版本**（READY 后仅克隆、命名规则）与 **Viewer/Editor 权限**（Viewer 主图写动作按 canWrite 门禁不可用，Editor 可编辑）。
+- 首次平台全量测试曾因 intake 集成栈将迁移期望**硬编码为 1-8**（而 S4-02 新增媒体迁移 9/10）出现 **9 个失败**（其余 `4629` 通过）；修复为从权威迁移注册表派生迁移期望（`eaa83d7` 为代表）后，**9 个定向**与 **4638 全量**通过。属基线口径修正，**非业务行为回归**。
+
+> Stage 4 Barrier 已单独通过，Stage Gate 累计为 62.5%（5/8）。Stage 5 子项尚未计入完成；百分比按已过阶段累计，不因 Stage 5 子项启动而增加。
 
 ## 7. 更新规则
 
