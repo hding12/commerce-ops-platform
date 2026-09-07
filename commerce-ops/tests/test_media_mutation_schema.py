@@ -2,10 +2,11 @@
 
 覆盖（真实 tmp_path SQLite + 显式迁移；确定性小规模正反例，无 fuzz）：
 
-- 注册表：migration 10 名称固定 ``enable-independent-media-mutations`` 且只含一次
-  尾部追加；历史 migration 1–9 名称/checksum/语句继续冻结（重建校验）。
-- fresh 0→10：整批应用、幂等重跑、schema_version、media_mutations /
-  hero_versions / hero_version_bindings 的 v10 结构、integrity/foreign_key_check。
+- 注册表：migration 10 名称固定 ``enable-independent-media-mutations`` 且只冻结在
+  历史下标 9（不再假设它是全局尾版本）；历史 migration 1–9 名称/checksum/语句继续
+  冻结（重建校验），当前完整版本序列由权威 get_migrations 派生。
+- fresh：从空库整批应用到当前完整版本序列（由 get_migrations 派生）、幂等重跑，
+  在最终 schema 上严格校验 v10 重建结构；与既有 9→10 升级、回滚等专项独立。
 - 9→10 无损升级：含既有 Product Apply 初始 Hero（READY + 绑定）与 Gallery
   事实/关联行的 v9 库逐字段/逐绑定/逐 Gallery 事实完全一致（旧 source_mutation_id
   保持原值、source_hero_mutation_id 为 NULL），外键仍指向新 hero_versions。
@@ -395,25 +396,32 @@ def _seed_v9_business_rows(path: str) -> None:
 # ---------------------------------------------------------------- 注册表冻结
 
 
-def test_migration_10_registry_tail_is_contiguous_and_frozen() -> None:
-    """migration 10 是本阶段唯一迁移号：1–9 历史不变，尾部连续追加 10。"""
+def test_migration_10_registry_prefix_through_10_is_contiguous_and_frozen() -> None:
+    """migration 10 是权威注册表中一个冻结的历史前缀成员（下标 9），不再假设它是
+    全局尾版本：当前完整版本序列从 get_migrations 派生，v10 之后的已批准迁移可继续
+    追加在它后面而 v10 的名称/checksum/位置保持不变。当前全局尾由
+    ``test_sqlite_database`` 负责。"""
     registered = get_migrations()
-    assert [migration.version for migration in registered] == [
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
-    ]
-    assert len({migration.name for migration in registered}) == 10
+    # 权威注册表：1..current 连续、无重复、不重排（历史前缀冻结契约随全局尾派生）。
+    assert [migration.version for migration in registered] == list(
+        range(1, len(registered) + 1)
+    )
+    assert len(registered) >= 10
+    # v10 固定在历史下标 9（之后追加更晚迁移不改动 v10 位置）。
     assert registered[9].version == 10
     assert registered[9].name == _V10_NAME
     # 历史 1-9 名称冻结（不被改写、不被重排）。
     assert registered[0].name == "create-mutation-journal-and-product-revisions"
     assert registered[7].name == "create-initial-hero-versions"
     assert registered[8].name == "create-product-gallery-assets"
-    # checksum 只由语句决定：同语句重建得到的 checksum 与注册表一致（稳定性契约）。
+    # 通过 v10 的历史前缀名称唯一；checksum 只由语句决定，同语句重建即稳定（契约）。
+    prefix = registered[:10]
+    assert len({migration.name for migration in prefix}) == 10
     rebuilt = tuple(
         SchemaMigration(version=m.version, name=m.name, statements=m.statements)
-        for m in registered
+        for m in prefix
     )
-    assert [r.checksum for r in rebuilt] == [m.checksum for m in registered]
+    assert [r.checksum for r in rebuilt] == [m.checksum for m in prefix]
 
 
 def test_migration_10_statements_rebuild_hero_tables_and_ledger() -> None:
@@ -452,11 +460,14 @@ def test_migration_10_statements_rebuild_hero_tables_and_ledger() -> None:
 # ---------------------------------------------------------------- fresh 0->10
 
 
-def test_fresh_migrate_applies_through_v10_and_is_idempotent(db_path) -> None:
+def test_fresh_migrate_applies_current_tail_with_v10_invariants(db_path) -> None:
+    """空库上整批迁移到权威注册表派生的当前完整版本序列（不再冻结为以 v10 为全局
+    尾），幂等重跑；v10 重建产物的结构不变式在最终 schema 上仍严格成立。"""
+    current = tuple(migration.version for migration in get_migrations())
     database = SQLiteDatabase(db_path)
     assert database.schema_version() == 0
-    assert database.migrate() == (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
-    assert database.schema_version() == 10
+    assert database.migrate() == current
+    assert database.schema_version() == current[-1]
     assert {_MEDIA_TABLE, _VERSION_TABLE, _BINDING_TABLE} <= _tables(db_path)
     assert _V10_TRIGGERS <= _triggers(db_path)
     # 无临时表残留（*_old / *_new）。
@@ -477,8 +488,8 @@ def test_fresh_migrate_applies_through_v10_and_is_idempotent(db_path) -> None:
     assert database.foreign_key_check() == ()
     # 幂等重跑。
     assert database.migrate() == ()
-    assert len(_ledger(db_path)) == 10
-    assert database.schema_version() == 10
+    assert len(_ledger(db_path)) == len(current)
+    assert database.schema_version() == current[-1]
 
 
 def test_v10_hero_columns_uniques_and_fks(db_path) -> None:
@@ -561,7 +572,9 @@ def test_v9_ledger_upgrades_to_v10_losslessly(db_path, monkeypatch) -> None:
     assert len(before_versions) == 2
     assert len(before_bindings) == 2
 
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
+    # 恢复到 v10 历史尾（real[:10]，由权威 get_migrations 派生）：无损升级断言在
+    # “恰好 v10”的 schema 上执行，不依赖后续尾迁移是否存在。
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:10])
     assert database.migrate() == (10,)
     assert database.schema_version() == 10
     # 台账 1-9 不被改写；v10 与注册表一致。
@@ -619,6 +632,15 @@ def test_v9_ledger_upgrades_to_v10_losslessly(db_path, monkeypatch) -> None:
     assert database.integrity_check()[0].detail == "ok"
     assert database.foreign_key_check() == ()
     assert database.migrate() == ()
+    # 恢复到当前完整注册表后，允许继续应用 v10 之后的已批准迁移（11..current）到
+    # 当前尾：clean continuation、幂等、台账长度与权威注册表一致。
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
+    assert database.migrate() == tuple(
+        migration.version for migration in real[10:]
+    )
+    assert database.schema_version() == real[-1].version
+    assert database.migrate() == ()
+    assert len(_ledger(db_path)) == len(real)
 
 
 def test_v10_failure_rolls_back_whole_batch_without_partial_rebuild(
@@ -673,9 +695,12 @@ def test_v10_failure_rolls_back_whole_batch_without_partial_rebuild(
     assert _count(db_path, _BINDING_TABLE) == 2
     assert _count(db_path, "product_gallery_assets") == 1
     assert _count(db_path, "media_asset_facts") == 1
-    # 修复注册表后干净升级到 v10（幂等可恢复）。
-    assert database.migrate() == (10,)
-    assert database.schema_version() == 10
+    # 修复注册表（已恢复为当前完整注册表）后干净升级到当前尾：v10 先重建 hero 表，
+    # 后续已批准迁移（11..current）继续应用，最终幂等可恢复。
+    assert database.migrate() == tuple(
+        migration.version for migration in real[9:]
+    )
+    assert database.schema_version() == real[-1].version
     assert _MEDIA_TABLE in _tables(db_path)
     leftover = {
         name for name in _tables(db_path)
@@ -685,17 +710,24 @@ def test_v10_failure_rolls_back_whole_batch_without_partial_rebuild(
 
 
 def test_v10_checksum_drift_fails_closed(db_path, monkeypatch) -> None:
-    """台账已登记 version 10 后再运行改动过的 version 10 → checksum_drift。"""
+    """台账已登记 version 10 后再运行改动过的 version 10 → checksum_drift。本测试只
+    构造 v10 及其历史前缀（registry 截取到 real[:10]），使台账恰好到 v10，避免未来
+    尾迁移以 unknown_schema_version 掩盖目标断言。"""
     real = get_migrations()
+    # 只在 v10 历史前缀上迁移：台账登记恰好到 v10，不含任何更晚尾版本。
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:10])
     database = SQLiteDatabase(db_path)
     database.migrate()
     ledger = _ledger(db_path)
+    assert [row[0] for row in ledger] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     assert ledger[9][0] == 10
     drifted = type(real[9])(
         version=10,
         name=_V10_NAME,
         statements=(real[9].statements[0] + " -- drift", *real[9].statements[1:]),
     )
+    # 换成同一历史前缀但 v10 语句被改写的注册表：台账真实 v10 checksum vs 新 drifted
+    # checksum → checksum_drift(10)（仍无 unknown_schema_version 干扰）。
     monkeypatch.setattr(
         migrations_module, "MIGRATIONS", (*real[:9], drifted)
     )
@@ -703,10 +735,14 @@ def test_v10_checksum_drift_fails_closed(db_path, monkeypatch) -> None:
         database.migrate()
     assert exc.value.details["reason"] == "checksum_drift"
     assert exc.value.details["version"] == 10
+    # 漂移不改写台账。
+    assert _ledger(db_path) == ledger
 
 
-def test_concurrent_migrate_to_v10_is_idempotent(db_path) -> None:
-    """两个并发 migrate() 都成功，且只有一个返回新应用版本（尾版本 10）。"""
+def test_concurrent_migrate_to_current_tail_is_idempotent(db_path) -> None:
+    """两个并发 migrate() 都成功，且只有一个返回新应用版本（权威注册表派生的当前
+    完整尾版本）。"""
+    current = tuple(migration.version for migration in get_migrations())
     database_a = SQLiteDatabase(db_path)
     database_b = SQLiteDatabase(db_path)
     results: list[object] = []
@@ -734,11 +770,10 @@ def test_concurrent_migrate_to_v10_is_idempotent(db_path) -> None:
     for thread in threads:
         thread.join(timeout=60)
 
-    tail = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
     assert errors == []
-    assert sorted(results) == [(), tail]
-    assert len(_ledger(db_path)) == 10
-    assert database_a.schema_version() == 10
+    assert sorted(results) == [(), current]
+    assert len(_ledger(db_path)) == len(current)
+    assert database_a.schema_version() == current[-1]
     assert SQLiteDatabase(db_path).migrate() == ()
 
 

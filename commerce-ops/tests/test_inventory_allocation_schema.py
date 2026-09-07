@@ -3,16 +3,20 @@
 覆盖（真实 tmp_path SQLite + 显式迁移；确定性小规模正反例，无 fuzz）：
 
 - 注册表：migration 12 名称固定 ``create-channel-allocations-and-reallocation`` 且
-  只做一次尾部追加；历史 migration 1–11 名称/checksum/语句继续冻结（重建校验）。
-- fresh 0→12：整批应用、幂等重跑、schema_version、六张新表结构（列形状/主键/
-  外键/唯一索引）、append-only 与 no-delete trigger、integrity 与 foreign_key_check。
+  只冻结在历史下标 11（不再假设它是全局尾版本）；历史 migration 1–11 名称/
+  checksum/语句继续冻结（重建校验），当前完整版本序列由权威 get_migrations 派生。
+- fresh：从空库整批应用到当前完整版本序列（由 get_migrations 派生）、幂等重跑，在
+  最终 schema 上严格校验六张新表结构（列形状/主键/外键/唯一索引）、append-only 与
+  no-delete trigger、integrity 与 foreign_key_check。
 - 数值列约束：数量/下标为 SQLite INTEGER（STRICT 存储）；文本/浮点/NULL/负数在
   数据库层被拒（bool 由 Repository/合同层在绑定前以类型检查拒绝——SQLite 无法在
   存储层区分 bool(1) 与 int(1)，本文件相应只断言 DB 能拒的形态）。
 - 状态/身份/形状非法行矩阵：未知枚举（change/plan/evidence writer_type）、零/负
   数量差、非法指纹形状、非法时间、参考对半缺、缓存 writer 指向非法状态等。
-- 旧库升级：v11 时代库升到 v12 只追加缺失版本，不重复写、不回放历史。
-- v12 故障整批回滚与 checksum 漂移 fail-closed（沿用运行器语义）。
+- 旧库升级：v11 时代库升到 v12 只追加缺失版本，不重复写、不回放历史；恢复到当前
+  完整注册表后允许继续应用 v12 之后的已批准迁移到当前尾。
+- v12 故障整批回滚与 checksum 漂移 fail-closed（沿用运行器语义；漂移测试只构造
+  v12 及其历史前缀，避免未来尾迁移掩盖目标断言）。
 
 本文件只用 tmp_path SQLite 与标准库；不读取或写入任何正式 data root /
 workspace / state / secrets / 日志。
@@ -230,22 +234,31 @@ def _insert(conn: sqlite3.Connection, table: str, row: dict[str, object]) -> Non
 # ------------------------------------------------------------ 注册表（version 12 尾部）
 
 
-def test_migration_12_registry_tail_is_contiguous_and_frozen() -> None:
+def test_migration_12_registry_prefix_through_12_is_contiguous_and_frozen() -> None:
+    """migration 12 是权威注册表中一个冻结的历史前缀成员（下标 11），不再假设它是
+    全局尾版本：当前完整版本序列从 get_migrations 派生，v12 之后的已批准迁移可继续
+    追加而 v12 的名称/checksum/位置不变。当前全局尾由 ``test_sqlite_database`` 负责。"""
     registered = get_migrations()
-    assert [migration.version for migration in registered] == list(range(1, 13))
-    assert len({migration.name for migration in registered}) == 12
+    # 权威注册表：1..current 连续、无重复、不重排。
+    assert [migration.version for migration in registered] == list(
+        range(1, len(registered) + 1)
+    )
+    assert len(registered) >= 12
+    # v12 固定在历史下标 11（之后追加更晚迁移不改动 v12 位置）。
     assert registered[11].version == 12
     assert registered[11].name == _V12_NAME
     # v1-v11 名称冻结（尾部连续追加 v12，前 11 版不被改写）。
     assert registered[0].name == "create-mutation-journal-and-product-revisions"
     assert registered[3].name == "create-sku-registry"
     assert registered[10].name == "create-inventory-ledger-and-purchase-cost"
-    # checksum 只由语句决定：同语句重建得到的 checksum 与注册表一致（稳定性契约）。
+    # 通过 v12 的历史前缀名称唯一；checksum 只由语句决定，同语句重建即稳定（契约）。
+    prefix = registered[:12]
+    assert len({migration.name for migration in prefix}) == 12
     rebuilt = tuple(
         SchemaMigration(version=m.version, name=m.name, statements=m.statements)
-        for m in registered
+        for m in prefix
     )
-    assert [r.checksum for r in rebuilt] == [m.checksum for m in registered]
+    assert [r.checksum for r in rebuilt] == [m.checksum for m in prefix]
 
 
 def test_migration_12_statements_cover_tables_and_triggers() -> None:
@@ -281,11 +294,14 @@ def test_migration_12_statements_cover_tables_and_triggers() -> None:
 # ------------------------------------------------------------ fresh 0→12
 
 
-def test_fresh_migrate_applies_through_v12_and_is_idempotent(db_path) -> None:
+def test_fresh_migrate_applies_current_tail_with_v12_invariants(db_path) -> None:
+    """空库上整批迁移到权威注册表派生的当前完整版本序列（不再冻结为以 v12 为全局
+    尾），幂等重跑；v12 六张新表的结构/trigger/空表不变式在最终 schema 上仍成立。"""
+    current = tuple(migration.version for migration in get_migrations())
     database = SQLiteDatabase(db_path)
     assert database.schema_version() == 0
-    assert database.migrate() == tuple(range(1, 13))
-    assert database.schema_version() == 12
+    assert database.migrate() == current
+    assert database.schema_version() == current[-1]
     assert _V12_TABLES <= _tables(db_path)
     assert _V12_TRIGGERS <= _triggers(db_path)
     # 无临时表残留。
@@ -297,7 +313,7 @@ def test_fresh_migrate_applies_through_v12_and_is_idempotent(db_path) -> None:
     assert database.foreign_key_check() == ()
     # 幂等重跑：版本台账保证不重复执行、不重复生成任何行。
     assert database.migrate() == ()
-    assert len(_ledger(db_path)) == 12
+    assert len(_ledger(db_path)) == len(current)
     for table in _V12_TABLES:
         assert _count(db_path, table) == 0
 
@@ -816,26 +832,33 @@ def test_plan_steps_reject_duplicate_ordinal_and_channel(db_path) -> None:
 
 
 def test_v11_ledger_upgrades_to_v12_without_replaying(db_path, monkeypatch) -> None:
-    """既有 v11 库（含 SKU）升级到 v12 只追加缺失版本，不重复开户/回放历史。"""
+    """既有 v11 库（含 SKU）升级到 v12 只追加缺失版本，不重复开户/回放历史；恢复
+    到当前完整注册表后允许继续应用 v12 之后的已批准迁移到当前尾。"""
     real = get_migrations()
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:11])
     db = SQLiteDatabase(db_path)
     assert db.migrate() == tuple(range(1, 12))
     assert db.schema_version() == 11
     _seed_sku(db_path, "SKU-A")
+    # 恢复到 v12 历史尾（real[:12]，由权威 get_migrations 派生）：升级只追加 v12，
+    # 不重复开户/回放历史（v12 之前已批准迁移不被重跑）。
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:12])
+    assert db.migrate() == (12,)
+    assert db.schema_version() == 12
+    assert _V12_TABLES <= _tables(db_path)
+    # 开户行未被重复生成（migration 12 不做任何 backfill）。
+    assert _count(db_path, "inventory_operations") == 1
+    assert _count(db_path, "inventory_movements") == 1
+    assert _count(db_path, "inventory_balances") == 1
+    assert db.migrate() == ()
+    assert len(_ledger(db_path)) == 12
+    # 恢复到当前完整注册表：允许继续应用 v12 之后的已批准迁移（13..current）到
+    # 当前尾：clean continuation、幂等、台账长度与权威注册表一致。
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
-    try:
-        assert db.migrate() == (12,)
-        assert db.schema_version() == 12
-        assert _V12_TABLES <= _tables(db_path)
-        # 开户行未被重复生成（migration 12 不做任何 backfill）。
-        assert _count(db_path, "inventory_operations") == 1
-        assert _count(db_path, "inventory_movements") == 1
-        assert _count(db_path, "inventory_balances") == 1
-        assert db.migrate() == ()
-        assert len(_ledger(db_path)) == 12
-    finally:
-        monkeypatch.undo()
+    assert db.migrate() == tuple(migration.version for migration in real[12:])
+    assert db.schema_version() == real[-1].version
+    assert db.migrate() == ()
+    assert len(_ledger(db_path)) == len(real)
 
 
 def test_v12_failure_rolls_back_whole_batch(db_path, monkeypatch) -> None:
@@ -857,12 +880,20 @@ def test_v12_failure_rolls_back_whole_batch(db_path, monkeypatch) -> None:
     assert _CHANGE_HISTORY_TABLE not in _tables(db_path)
     assert _ledger(db_path) == []
     monkeypatch.undo()
-    assert db.migrate() == tuple(range(1, 13))
+    # 恢复到当前完整注册表后干净整批应用到当前尾（broken v12 已不在注册表）。
+    assert db.migrate() == tuple(migration.version for migration in real)
     assert "partial_v12_table" not in _tables(db_path)
 
 
-def test_v12_checksum_drift_fails_closed(db_path) -> None:
+def test_v12_checksum_drift_fails_closed(db_path, monkeypatch) -> None:
+    """台账已登记 version 12 后再运行改动过的 version 12 → checksum_drift。本测试只
+    构造 v12 及其历史前缀（registry 截取到 real[:12]），使台账恰好到 v12，避免未来
+    尾迁移以 unknown_schema_version 掩盖目标断言。"""
+    real = get_migrations()
+    # 只在 v12 历史前缀上迁移：台账登记恰好到 v12，不含任何更晚尾版本。
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:12])
     SQLiteDatabase(db_path).migrate()
+    assert len(_ledger(db_path)) == 12
     conn = _raw(db_path)
     try:
         conn.execute(
@@ -874,4 +905,5 @@ def test_v12_checksum_drift_fails_closed(db_path) -> None:
     with pytest.raises(ConfigurationError) as exc_info:
         SQLiteDatabase(db_path).migrate()
     assert exc_info.value.details == {"reason": "checksum_drift", "version": 12}
+    # 漂移不改写台账。
     assert len(_ledger(db_path)) == 12
