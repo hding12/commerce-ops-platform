@@ -97,6 +97,20 @@
 - ``SQLiteReconciliationRepository``（S5-02B）：``ReconciliationRepository`` Protocol
   的实现——``reconcile_evidence`` 纯追加式；同 ``reconcile_id`` 同内容重放幂等、
   异内容稳定 ``ConflictError``；``list`` 按 occurred_at/reconcile_id 升序返回。
+- ``SQLiteChannelAccountRepository`` / ``SQLiteChannelPriceRepository`` /
+  ``SQLiteListingPlanRepository`` / ``SQLiteChannelListingRepository`` /
+  ``SQLiteSubmissionRepository`` / ``SQLiteChannelJobRepository`` /
+  ``SQLiteObservedSnapshotRepository``（S6-04A，migration 13
+  ``create-channel-account-listing-submission-storage``）：S6-01 冻结渠道纯合同
+  的 SQLite 持久化。多 Channel Account 无 tenant_id、只存 ``credential_ref`` 不透明
+  引用（不存真实 secret）；CLP 售价/Plan 快照/Attempt 为追加式不可变历史（Plan 确认
+  即冻结 payload+hash，之后只落新快照，无覆盖入口）；FK 链保持
+  Product→Revision→Plan→Member→Listing→Submission→Attempt 追溯（外部删除重发 =
+  新 listing_key + supersedes 自外键）；Submission 冻结 payload/身份列由 trigger 锁定；
+  Job claim/finish/cancel 原子 CAS + 租约列 + 过期恢复（同 SKU 未过期 running 即拒绝
+  领取，渠道 IO 不进事务）；Observed Snapshot 每 Listing 一行只以更新 observed_at
+  覆盖（查询失败不删旧快照）。读回逐字段严格解码 + 冻结 DTO 构造器复核，损坏/
+  篡改 fail-closed（``corrupt_stored_record``）。
 - ``SQLiteHeroVersionRepository``（S4-01c，migration 8 ``create-initial-hero-versions``）：
   ``application.media.repository.HeroVersionRepository`` Protocol 的实现——把 S4-01b
   纯状态机安全接入既有 ``hero_versions``/``hero_version_bindings`` 表：确定性读取
@@ -141,6 +155,15 @@ from .allocation_repository import (
     SQLiteReallocationRepository,
     SQLiteReconciliationRepository,
 )
+from .channel_repository import (
+    SQLiteChannelAccountRepository,
+    SQLiteChannelJobRepository,
+    SQLiteChannelListingRepository,
+    SQLiteChannelPriceRepository,
+    SQLiteListingPlanRepository,
+    SQLiteObservedSnapshotRepository,
+    SQLiteSubmissionRepository,
+)
 from .repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
@@ -162,6 +185,13 @@ __all__ = [
     "SQLiteReallocationRepository",
     "SQLiteReconciliationRepository",
     "SQLiteSkuRegistryRepository",
+    "SQLiteChannelAccountRepository",
+    "SQLiteChannelPriceRepository",
+    "SQLiteListingPlanRepository",
+    "SQLiteChannelListingRepository",
+    "SQLiteSubmissionRepository",
+    "SQLiteChannelJobRepository",
+    "SQLiteObservedSnapshotRepository",
     "SchemaMigration",
     "IntegrityIssue",
     "ForeignKeyViolation",

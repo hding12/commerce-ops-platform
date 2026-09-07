@@ -140,6 +140,45 @@ UPDATE/DELETE）。身份与数量语义：internal_sku 一律外键引用不可
 （on_hand 来自 migration 11 ``inventory_balances``，超额的存量事实允许保存并进入
 BLOCKED，但后续增量一律拒绝）。
 
+版本 13（``create-channel-account-listing-submission-storage``，S6-04A）在末尾连续
+追加 S6 渠道运营十一表（全部 STRICT，无 tenant_id，多 Channel Account 同属单一
+内部经营主体）：``channel_accounts``（账号静态快照缓存：channel_account_key 主键
+且跨渠道唯一；首版 channel 只允许 mercado_libre/paris；status 只允许
+enabled/disabled；credential_ref 为**不透明引用** token、config_profile 为非敏感
+canonical JSON object —— 任何表都不存真实 secret；身份列不可改写、行不可删除）、
+``channel_price_records``（**追加式 CLP 售价历史**：每 (channel_account_key,
+internal_sku) 一个单调 price_record_seq，amount 为严格正整数、currency 只允许
+CLP；trigger 拒绝 UPDATE/DELETE，current 由 Repository 按序确定性选取，缺失 =
+None）、``listing_plans``（Plan **身份行**：plan_id 主键；product_key 外键引用
+``sku_product_allocations``、(product_key, source_revision_id) 复合外键引用
+``product_revisions`` 保持 Product→Revision→Plan 追溯；adapter/rules/schema 版本
+与创建审计随身份冻结；行不可改写，只允许删除全部快照仍为 DRAFT 的草稿）、
+``listing_plan_snapshots``（Plan **追加式不可变快照**：每次建草稿/改草稿/确认/取消
+落一个新 (plan_id, snapshot_seq) 行，状态/类目内容/账号配置/校验/hero 引用/冻结
+payload bytes+哈希全部随快照冻结，**确认后 payload/hash 不可覆盖**（行级不可变，
+无覆盖入口）；状态 CHECK 五值、冻结 payload 与状态/确认字段形状由 CHECK 强制）与
+``listing_plan_members``（每快照成员行：内部 SKU 外键引用不可变
+``sku_assignments``、正整 CLP 售价/发布数量/units_per_sale，成员行不可改写）构成
+计划持久层；``channel_listings``（Listing 身份行：channel_account_key + listing_key
+复合主键；product/Revision/Plan 外键追溯；外部删除后**重新发布必须新
+listing_key** 并以 ``supersedes_listing_key`` 复合自外键引用旧行（旧行终态保留、
+外部 ID 不覆盖）；identity/来源/supersedes 列不可改写，external_listing_id 只允许
+NULL→值一次，行不可删除）与 ``channel_listing_members``（member_key 唯一、SKU
+外键、seller_sku 锁定后不可改、external_variant_id 只允许 NULL→值一次）、
+``submissions``（Submission 当前状态行：冻结 payload bytes+sha256+schema 与身份/
+来源/幂等列由 trigger 锁定不可改写；状态只允许冻结 11 值且迁移由 Repository 以
+冻结纯函数校验；DELETE 只允许 draft）与 ``submission_attempts``（**追加式
+Attempt**：每 (submission_id, sequence) 一条已完成执行记录，脱敏 exchange/分类
+error 以 canonical JSON 保存；trigger 拒绝 UPDATE/DELETE）保持
+Listing→Submission→Attempt 追溯，``channel_jobs``（Worker Job：submission_id
+外键；pending/running/succeeded/failed/unknown/canceled 六状态；租约
+lease_owner/lease_expires_at 为 DB 内部列（不属于 Job DTO），原子 claim/finish CAS
+与租约过期恢复由 Repository 执行；同 submission 同时至多一个 pending/running
+（部分唯一索引）；DELETE 拒绝）与 ``channel_observed_snapshots``（每个 Listing 的
+**最近一次成功观测缓存**：只允许以更新 observed_at 覆盖同 Listing 行、查询失败
+不删除旧快照、不保存历史/原始响应；Listing 外键保证只对本地 Listing 缓存）。
+时间统一定宽 UTC 文本；身份 token 拒绝空白/控制字符；审计/历史行不可改写。
+
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
 """
@@ -2132,6 +2171,1056 @@ END
 """
 
 
+# ---------------------------------------------------------------- 版本 13 DDL（S6-04A）
+
+# S6 渠道运营：Channel Account / 售价历史 / Listing Plan / Listing / Submission /
+# Attempt / Job / Observed Snapshot（全部 STRICT）。约定：
+#  - 无 tenant_id：多 Channel Account 同属单一内部经营主体（V2 12.1）。
+#  - internal_sku 一律外键引用不可变 sku_assignments；product_key 外键引用
+#    sku_product_allocations；(product_key, source_revision_id) 复合外键引用
+#    product_revisions（Product→Revision→Plan/Listing 追溯）。
+#  - channel_account_key 为不透明账号键（只做 token 形状约束，**不存任何凭据**）；
+#    credential_ref 只是不透明引用 token；config_profile/values 等 JSON 列不承载
+#    secret（敏感命名键由合同层结构拒绝，DB 只保证 canonical JSON 形状）。
+#  - 追加式历史/快照/Attempt 行一律 trigger 拒绝 UPDATE/DELETE；身份列不可改写。
+
+# 账号静态快照（行缓存；身份列不可改写、行不可删除）。credential_ref 是**不透明
+# 引用** token（真实 secret 在仓库/DB 之外）；display_name 为界面自由文本。
+_CHANNEL_ACCOUNTS_DDL = """
+CREATE TABLE channel_accounts (
+    channel_account_key TEXT PRIMARY KEY NOT NULL
+                        CHECK (channel_account_key <> ''
+                               AND channel_account_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    channel              TEXT NOT NULL
+                        CHECK (channel IN ('mercado_libre', 'paris')),
+    display_name         TEXT NOT NULL
+                        CHECK (display_name <> ''
+                               AND display_name NOT GLOB
+                                   '*[' || char(1) || '-' || char(8)
+                                   || char(11) || char(12)
+                                   || char(14) || '-' || char(31)
+                                   || char(127) || ']*'),
+    status               TEXT NOT NULL
+                        CHECK (status IN ('enabled', 'disabled')),
+    credential_ref       TEXT NOT NULL
+                        CHECK (credential_ref <> ''
+                               AND credential_ref NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    config_profile       TEXT NOT NULL
+                        CHECK (config_profile <> '')
+                        CHECK (CASE WHEN json_valid(config_profile)
+                                    THEN json_type(config_profile) = 'object'
+                                    ELSE 0 END),
+    created_at           TEXT NOT NULL
+                        CHECK (created_at GLOB
+                               ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                || '+00:00'))
+) STRICT
+"""
+
+# 账号身份/创建审计不可改写（display_name/status/credential_ref/config_profile 的
+# 受控更新由 Repository CAS 执行）。
+_CHANNEL_ACCOUNTS_NO_REWRITE_DDL = """
+CREATE TRIGGER channel_accounts_no_rewrite
+BEFORE UPDATE ON channel_accounts
+FOR EACH ROW
+WHEN NEW.channel_account_key <> OLD.channel_account_key
+  OR NEW.channel <> OLD.channel
+  OR NEW.created_at <> OLD.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'channel account identity is immutable');
+END
+"""
+
+_CHANNEL_ACCOUNTS_NO_DELETE_DDL = """
+CREATE TRIGGER channel_accounts_no_delete
+BEFORE DELETE ON channel_accounts
+BEGIN
+    SELECT RAISE(ABORT, 'channel accounts are not removable');
+END
+"""
+
+# 追加式 CLP 售价历史：每 (account, sku) 的 price_record_seq 单调递增（append 序），
+# amount 严格 CLP 正整数（缺失 = 无行/None，0 在 DB 层被拒）；行不可改写。
+_CHANNEL_PRICE_RECORDS_DDL = """
+CREATE TABLE channel_price_records (
+    channel_account_key TEXT NOT NULL
+                        REFERENCES channel_accounts (channel_account_key)
+                        CHECK (channel_account_key <> ''
+                               AND channel_account_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    -- 去正规化的渠道 token（append 时由 Repository 与账号行复核一致；行不可改写）。
+    channel              TEXT NOT NULL
+                        CHECK (channel IN ('mercado_libre', 'paris')),
+    internal_sku         TEXT NOT NULL
+                        REFERENCES sku_assignments (internal_sku)
+                        CHECK (internal_sku <> ''
+                               AND internal_sku NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    price_record_seq     INTEGER NOT NULL
+                        CHECK (typeof(price_record_seq) = 'integer')
+                        CHECK (price_record_seq >= 1),
+    amount               INTEGER NOT NULL
+                        CHECK (amount >= 1),
+    currency             TEXT NOT NULL
+                        CHECK (currency = 'CLP'),
+    -- set_by 允许空串（None 默认归一）；非空时必须为身份 token。
+    set_by               TEXT NOT NULL
+                        CHECK (set_by = '' OR (set_by <> ''
+                              AND set_by NOT GLOB
+                                  '*[' || char(1) || '-' || char(32)
+                                  || char(127) || ']*')),
+    occurred_at          TEXT NOT NULL
+                        CHECK (occurred_at GLOB
+                               ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                || '+00:00')),
+    note                 TEXT
+                        CHECK (note IS NULL OR note <> ''),
+    PRIMARY KEY (channel_account_key, internal_sku, price_record_seq)
+) STRICT
+"""
+
+_CHANNEL_PRICE_RECORDS_NO_UPDATE_DDL = """
+CREATE TRIGGER channel_price_records_no_update
+BEFORE UPDATE ON channel_price_records
+BEGIN
+    SELECT RAISE(ABORT, 'channel price records are append-only');
+END
+"""
+
+_CHANNEL_PRICE_RECORDS_NO_DELETE_DDL = """
+CREATE TRIGGER channel_price_records_no_delete
+BEFORE DELETE ON channel_price_records
+BEGIN
+    SELECT RAISE(ABORT, 'channel price records are append-only');
+END
+"""
+
+# Listing Plan 身份行（不可改写；FK 追溯 Product→Revision→Plan）。
+# product_key 引用商品分配、(product_key, source_revision_id) 复合引用修订。
+_LISTING_PLANS_DDL = """
+CREATE TABLE listing_plans (
+    plan_id              TEXT PRIMARY KEY NOT NULL
+                         CHECK (plan_id <> ''
+                                AND plan_id NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    channel              TEXT NOT NULL
+                         CHECK (channel IN ('mercado_libre', 'paris')),
+    channel_account_key  TEXT NOT NULL
+                         REFERENCES channel_accounts (channel_account_key)
+                         CHECK (channel_account_key <> ''
+                                AND channel_account_key NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    product_key          TEXT NOT NULL
+                         REFERENCES sku_product_allocations (product_key)
+                         CHECK (product_key <> ''
+                                AND product_key NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    source_revision_id   TEXT NOT NULL
+                         CHECK (source_revision_id <> ''
+                                AND source_revision_id NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    listing_mode         TEXT NOT NULL
+                         CHECK (listing_mode IN ('one_listing_with_variations',
+                                                 'one_listing_per_sku')),
+    adapter_version      TEXT NOT NULL
+                         CHECK (adapter_version <> ''
+                                AND adapter_version NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    rules_version        TEXT NOT NULL
+                         CHECK (rules_version <> ''
+                                AND rules_version NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    schema_version       TEXT NOT NULL
+                         CHECK (schema_version <> ''
+                                AND schema_version NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    created_by           TEXT NOT NULL
+                         CHECK (created_by <> ''
+                                AND created_by NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    created_at           TEXT NOT NULL
+                         CHECK (created_at GLOB
+                                ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                 || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                 || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                 || '+00:00')),
+    FOREIGN KEY (product_key, source_revision_id)
+        REFERENCES product_revisions (product_key, revision_id)
+) STRICT
+"""
+
+# Plan 身份不可改写；只允许 Repository 显式删除**全部快照仍为 DRAFT** 的草稿计划
+# （存在任何非 draft 快照/被引用即拒绝）。
+_LISTING_PLANS_NO_REWRITE_DDL = """
+CREATE TRIGGER listing_plans_no_rewrite
+BEFORE UPDATE ON listing_plans
+BEGIN
+    SELECT RAISE(ABORT, 'listing plan identity is immutable');
+END
+"""
+
+_LISTING_PLANS_GUARDED_DELETE_DDL = """
+CREATE TRIGGER listing_plans_guarded_delete
+BEFORE DELETE ON listing_plans
+FOR EACH ROW
+WHEN EXISTS (
+    SELECT 1 FROM listing_plan_snapshots AS s
+    WHERE s.plan_id = OLD.plan_id AND s.status <> 'draft')
+BEGIN
+    SELECT RAISE(ABORT, 'non-draft listing plans are not removable');
+END
+"""
+
+# Plan 追加式不可变快照：每 (plan_id, snapshot_seq) 一行完整计划状态。类目/内容/
+# 校验/账号配置/hero 引用以 canonical JSON 保存；确认后冻结 payload bytes + sha256 +
+# schema + frozen_at（含后续 blocked/canceled 状态行，payload 逐字段保持）。
+# 状态/字段形状 CHECK 与 ListingPlan DTO 的跨字段校验一致（draft 无 payload；非
+# draft 必须有；confirmed 必须有 confirmed_at/by；canceled 必须有取消元数据）。
+_LISTING_PLAN_SNAPSHOTS_DDL = """
+CREATE TABLE listing_plan_snapshots (
+    plan_id                  TEXT NOT NULL
+                             REFERENCES listing_plans (plan_id)
+                             CHECK (plan_id <> ''
+                                    AND plan_id NOT GLOB
+                                        '*[' || char(1) || '-' || char(32)
+                                        || char(127) || ']*'),
+    snapshot_seq             INTEGER NOT NULL
+                             CHECK (typeof(snapshot_seq) = 'integer')
+                             CHECK (snapshot_seq >= 1),
+    status                   TEXT NOT NULL
+                             CHECK (status IN ('draft', 'confirmed',
+                                               'blocked_price_changed',
+                                               'partially_canceled',
+                                               'canceled')),
+    stale                    INTEGER NOT NULL
+                             CHECK (stale IN (0, 1)),
+    stale_reasons_json       TEXT NOT NULL
+                             CHECK (CASE WHEN json_valid(stale_reasons_json)
+                                         THEN json_type(stale_reasons_json) = 'array'
+                                         ELSE 0 END),
+    content_json             TEXT NOT NULL
+                             CHECK (CASE WHEN json_valid(content_json)
+                                         THEN json_type(content_json) = 'object'
+                                         ELSE 0 END),
+    account_config_json      TEXT NOT NULL
+                             CHECK (CASE WHEN json_valid(account_config_json)
+                                         THEN json_type(account_config_json) = 'object'
+                                         ELSE 0 END),
+    hero_version_refs_json   TEXT NOT NULL
+                             CHECK (CASE WHEN json_valid(hero_version_refs_json)
+                                         THEN json_type(hero_version_refs_json) = 'array'
+                                         ELSE 0 END),
+    validation_json          TEXT NOT NULL
+                             CHECK (CASE WHEN json_valid(validation_json)
+                                         THEN json_type(validation_json) = 'array'
+                                         ELSE 0 END),
+    updated_at               TEXT NOT NULL
+                             CHECK (updated_at GLOB
+                                    ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                     || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                     || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                     || '+00:00')),
+    frozen_payload_bytes     BLOB
+                             CHECK (frozen_payload_bytes IS NULL
+                                    OR length(frozen_payload_bytes) > 0),
+    frozen_payload_sha256     TEXT
+                             CHECK (frozen_payload_sha256 IS NULL
+                                    OR (length(frozen_payload_sha256) = 64
+                                        AND frozen_payload_sha256
+                                            NOT GLOB '*[^0-9a-f]*')),
+    payload_schema_version   TEXT
+                             CHECK (payload_schema_version IS NULL
+                                    OR (payload_schema_version <> ''
+                                        AND payload_schema_version NOT GLOB
+                                            '*[' || char(1) || '-' || char(32)
+                                            || char(127) || ']*')),
+    payload_frozen_at        TEXT
+                             CHECK (payload_frozen_at IS NULL
+                                    OR payload_frozen_at GLOB
+                                       ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                        || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                        || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                        || '+00:00')),
+    confirmed_by             TEXT
+                             CHECK (confirmed_by IS NULL
+                                    OR (confirmed_by <> ''
+                                        AND confirmed_by NOT GLOB
+                                            '*[' || char(1) || '-' || char(32)
+                                            || char(127) || ']*')),
+    confirmed_at             TEXT
+                             CHECK (confirmed_at IS NULL
+                                    OR confirmed_at GLOB
+                                       ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                        || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                        || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                        || '+00:00')),
+    canceled_reason          TEXT
+                             CHECK (canceled_reason IS NULL
+                                    OR canceled_reason <> ''),
+    canceled_by              TEXT
+                             CHECK (canceled_by IS NULL
+                                    OR (canceled_by <> ''
+                                        AND canceled_by NOT GLOB
+                                            '*[' || char(1) || '-' || char(32)
+                                            || char(127) || ']*')),
+    canceled_at              TEXT
+                             CHECK (canceled_at IS NULL
+                                    OR canceled_at GLOB
+                                       ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                        || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                        || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                        || '+00:00')),
+    PRIMARY KEY (plan_id, snapshot_seq),
+    -- 冻结 payload 四列全有或全无（与确认语义一致）。
+    CHECK (((frozen_payload_bytes IS NULL)
+            AND (frozen_payload_sha256 IS NULL)
+            AND (payload_schema_version IS NULL)
+            AND (payload_frozen_at IS NULL))
+           OR ((frozen_payload_bytes IS NOT NULL)
+               AND (frozen_payload_sha256 IS NOT NULL)
+               AND (payload_schema_version IS NOT NULL)
+               AND (payload_frozen_at IS NOT NULL))),
+    -- draft 不允许 payload/确认元数据；非 draft 必须有冻结 payload。
+    CHECK (status <> 'draft'
+           OR (frozen_payload_bytes IS NULL
+               AND confirmed_by IS NULL AND confirmed_at IS NULL)),
+    CHECK (status = 'draft'
+           OR (frozen_payload_bytes IS NOT NULL
+               AND frozen_payload_sha256 IS NOT NULL)),
+    -- stale 只允许出现在 draft 且必须携带原因（两向：非 draft 恒空原因、stale 恒非空）。
+    CHECK (stale = 0 OR status = 'draft'),
+    CHECK (stale = 1 OR stale_reasons_json = '[]'),
+    CHECK (stale = 0 OR stale_reasons_json <> '[]'),
+    CHECK (status <> 'confirmed'
+           OR (confirmed_by IS NOT NULL AND confirmed_at IS NOT NULL)),
+    CHECK (status NOT IN ('canceled', 'partially_canceled')
+           OR (canceled_reason IS NOT NULL
+               AND canceled_by IS NOT NULL AND canceled_at IS NOT NULL))
+) STRICT
+"""
+
+# Plan 快照追加式不可改写：UPDATE 一律拒绝；DELETE 只允许在**该计划全部快照仍为
+# DRAFT** 时进行（Repository 物理删除纯草稿计划用；任何非 draft 快照存在即终态
+# 保留——确认后 payload/hash 没有删除/覆盖入口）。
+_LISTING_PLAN_SNAPSHOTS_NO_UPDATE_DDL = """
+CREATE TRIGGER listing_plan_snapshots_no_update
+BEFORE UPDATE ON listing_plan_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'listing plan snapshots are append-only');
+END
+"""
+
+_LISTING_PLAN_SNAPSHOTS_NO_DELETE_DDL = """
+CREATE TRIGGER listing_plan_snapshots_no_delete
+BEFORE DELETE ON listing_plan_snapshots
+FOR EACH ROW
+WHEN EXISTS (
+    SELECT 1 FROM listing_plan_snapshots AS s
+    WHERE s.plan_id = OLD.plan_id AND s.status <> 'draft')
+BEGIN
+    SELECT RAISE(ABORT, 'non-draft listing plan snapshots are immutable');
+END
+"""
+
+# 每快照的 member 行：internal_sku 外键不可变 sku_assignments；售价/数量均为严格
+# 正整数；member 行不可改写（计划确认后价格变化不会改写本行，只会使计划 BLOCKED）。
+_LISTING_PLAN_MEMBERS_DDL = """
+CREATE TABLE listing_plan_members (
+    plan_id           TEXT NOT NULL
+                      CHECK (plan_id <> ''
+                             AND plan_id NOT GLOB
+                                 '*[' || char(1) || '-' || char(32)
+                                 || char(127) || ']*'),
+    snapshot_seq      INTEGER NOT NULL
+                      CHECK (typeof(snapshot_seq) = 'integer')
+                      CHECK (snapshot_seq >= 1),
+    member_ordinal    INTEGER NOT NULL
+                      CHECK (typeof(member_ordinal) = 'integer')
+                      CHECK (member_ordinal >= 1),
+    internal_sku      TEXT NOT NULL
+                      REFERENCES sku_assignments (internal_sku)
+                      CHECK (internal_sku <> ''
+                             AND internal_sku NOT GLOB
+                                 '*[' || char(1) || '-' || char(32)
+                                 || char(127) || ']*'),
+    variant_key       TEXT NOT NULL
+                      CHECK (variant_key <> ''
+                             AND variant_key NOT GLOB
+                                 '*[' || char(1) || '-' || char(32)
+                                 || char(127) || ']*'),
+    price_clp         INTEGER NOT NULL
+                      CHECK (price_clp >= 1),
+    publish_quantity  INTEGER NOT NULL
+                      CHECK (publish_quantity >= 1),
+    units_per_sale    INTEGER NOT NULL
+                      CHECK (units_per_sale >= 1),
+    seller_sku        TEXT
+                      CHECK (seller_sku IS NULL
+                             OR (seller_sku <> ''
+                                 AND seller_sku NOT GLOB
+                                     '*[' || char(1) || '-' || char(32)
+                                     || char(127) || ']*')),
+    PRIMARY KEY (plan_id, snapshot_seq, member_ordinal),
+    UNIQUE (plan_id, snapshot_seq, internal_sku),
+    FOREIGN KEY (plan_id, snapshot_seq)
+        REFERENCES listing_plan_snapshots (plan_id, snapshot_seq)
+) STRICT
+"""
+
+# 每快照成员不可改写；DELETE 只允许在**该计划全部快照仍为 DRAFT** 时进行（与
+# 快照删除同一守卫；Repository 物理删除纯草稿计划时先删成员再删快照）。
+_LISTING_PLAN_MEMBERS_NO_UPDATE_DDL = """
+CREATE TRIGGER listing_plan_members_no_update
+BEFORE UPDATE ON listing_plan_members
+BEGIN
+    SELECT RAISE(ABORT, 'listing plan members are immutable');
+END
+"""
+
+_LISTING_PLAN_MEMBERS_NO_DELETE_DDL = """
+CREATE TRIGGER listing_plan_members_no_delete
+BEFORE DELETE ON listing_plan_members
+FOR EACH ROW
+WHEN EXISTS (
+    SELECT 1 FROM listing_plan_snapshots AS s
+    WHERE s.plan_id = OLD.plan_id AND s.status <> 'draft')
+BEGIN
+    SELECT RAISE(ABORT, 'non-draft listing plan members are immutable');
+END
+"""
+
+# Listing 身份行：唯一范围 = channel_account_key + listing_key（账号键全局唯一）。
+# 外部删除后的重新发布必须新 listing_key 并以 supersedes_listing_key 复合自外键
+# 引用旧行；旧记录保持终态、外部 ID 不回填到新记录。
+_CHANNEL_LISTINGS_DDL = """
+CREATE TABLE channel_listings (
+    channel_account_key    TEXT NOT NULL
+                           REFERENCES channel_accounts (channel_account_key)
+                           CHECK (channel_account_key <> ''
+                                  AND channel_account_key NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*'),
+    listing_key            TEXT NOT NULL
+                           CHECK (listing_key <> ''
+                                  AND listing_key NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*'),
+    channel                TEXT NOT NULL
+                           CHECK (channel IN ('mercado_libre', 'paris')),
+    listing_mode           TEXT NOT NULL
+                           CHECK (listing_mode IN ('one_listing_with_variations',
+                                                   'one_listing_per_sku')),
+    product_key            TEXT NOT NULL
+                           REFERENCES sku_product_allocations (product_key)
+                           CHECK (product_key <> ''
+                                  AND product_key NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*'),
+    source_revision_id     TEXT NOT NULL
+                           CHECK (source_revision_id <> ''
+                                  AND source_revision_id NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*'),
+    created_from_plan_id   TEXT NOT NULL
+                           REFERENCES listing_plans (plan_id)
+                           CHECK (created_from_plan_id <> ''
+                                  AND created_from_plan_id NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*'),
+    created_by             TEXT NOT NULL
+                           CHECK (created_by <> ''
+                                  AND created_by NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*'),
+    created_at             TEXT NOT NULL
+                           CHECK (created_at GLOB
+                                  ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                   || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                   || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                   || '+00:00')),
+    lifecycle_status       TEXT NOT NULL
+                           CHECK (lifecycle_status IN ('active', 'stopping',
+                                                       'stopped', 'archived',
+                                                       'external_deleted')),
+    external_listing_id    TEXT
+                           CHECK (external_listing_id IS NULL
+                                  OR (external_listing_id <> ''
+                                      AND external_listing_id NOT GLOB
+                                          '*[' || char(1) || '-' || char(32)
+                                          || char(127) || ']*')),
+    supersedes_listing_key TEXT
+                           CHECK (supersedes_listing_key IS NULL
+                                  OR (supersedes_listing_key <> ''
+                                      AND supersedes_listing_key NOT GLOB
+                                          '*[' || char(1) || '-' || char(32)
+                                          || char(127) || ']*')),
+    PRIMARY KEY (channel_account_key, listing_key),
+    FOREIGN KEY (channel_account_key, supersedes_listing_key)
+        REFERENCES channel_listings (channel_account_key, listing_key),
+    FOREIGN KEY (product_key, source_revision_id)
+        REFERENCES product_revisions (product_key, revision_id),
+    CHECK (supersedes_listing_key IS NULL
+           OR supersedes_listing_key <> listing_key)
+) STRICT
+"""
+
+# Listing 身份/来源/supersedes 列不可改写（旧记录外部 ID 保留在旧行上）。
+_CHANNEL_LISTINGS_NO_REWRITE_DDL = """
+CREATE TRIGGER channel_listings_no_rewrite
+BEFORE UPDATE ON channel_listings
+FOR EACH ROW
+WHEN NEW.channel_account_key <> OLD.channel_account_key
+  OR NEW.listing_key <> OLD.listing_key
+  OR NEW.channel <> OLD.channel
+  OR NEW.listing_mode <> OLD.listing_mode
+  OR NEW.product_key <> OLD.product_key
+  OR NEW.source_revision_id <> OLD.source_revision_id
+  OR NEW.created_from_plan_id <> OLD.created_from_plan_id
+  OR NEW.created_by <> OLD.created_by
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.supersedes_listing_key <> OLD.supersedes_listing_key
+BEGIN
+    SELECT RAISE(ABORT, 'channel listing identity is immutable');
+END
+"""
+
+# 外部 ID 只允许 NULL → 值一次（发布成功回填后不可覆盖）。
+_CHANNEL_LISTINGS_EXTERNAL_ID_ONCE_DDL = """
+CREATE TRIGGER channel_listings_external_id_once
+BEFORE UPDATE OF external_listing_id ON channel_listings
+FOR EACH ROW
+WHEN OLD.external_listing_id IS NOT NULL
+ AND NEW.external_listing_id <> OLD.external_listing_id
+BEGIN
+    SELECT RAISE(ABORT, 'channel listing external id is not rewritable');
+END
+"""
+
+# 终态保留：Listing 行不可删除（旧记录用于审计与替代链）。
+_CHANNEL_LISTINGS_NO_DELETE_DDL = """
+CREATE TRIGGER channel_listings_no_delete
+BEFORE DELETE ON channel_listings
+BEGIN
+    SELECT RAISE(ABORT, 'channel listings are not removable');
+END
+"""
+
+# Listing member 行（member_key 本 Listing 内唯一、internal_sku 不重复）。
+_CHANNEL_LISTING_MEMBERS_DDL = """
+CREATE TABLE channel_listing_members (
+    channel_account_key  TEXT NOT NULL
+                         CHECK (channel_account_key <> ''
+                                AND channel_account_key NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    listing_key          TEXT NOT NULL
+                         CHECK (listing_key <> ''
+                                AND listing_key NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    member_key           TEXT NOT NULL
+                         CHECK (member_key <> ''
+                                AND member_key NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    product_key          TEXT NOT NULL
+                         CHECK (product_key <> ''
+                                AND product_key NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    variant_key          TEXT NOT NULL
+                         CHECK (variant_key <> ''
+                                AND variant_key NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    internal_sku         TEXT NOT NULL
+                         REFERENCES sku_assignments (internal_sku)
+                         CHECK (internal_sku <> ''
+                                AND internal_sku NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    seller_sku           TEXT
+                         CHECK (seller_sku IS NULL
+                                OR (seller_sku <> ''
+                                    AND seller_sku NOT GLOB
+                                        '*[' || char(1) || '-' || char(32)
+                                        || char(127) || ']*')),
+    external_variant_id  TEXT
+                         CHECK (external_variant_id IS NULL
+                                OR (external_variant_id <> ''
+                                    AND external_variant_id NOT GLOB
+                                        '*[' || char(1) || '-' || char(32)
+                                        || char(127) || ']*')),
+    PRIMARY KEY (channel_account_key, listing_key, member_key),
+    UNIQUE (channel_account_key, listing_key, internal_sku),
+    FOREIGN KEY (channel_account_key, listing_key)
+        REFERENCES channel_listings (channel_account_key, listing_key)
+) STRICT
+"""
+
+# member 身份/来源/SKU/seller_sku 列不可改写（seller_sku 发布后锁定语义的 DB 侧
+# 硬约束：任何改写都拒绝）；external_variant_id 只允许 NULL → 值一次。
+_CHANNEL_LISTING_MEMBERS_NO_REWRITE_DDL = """
+CREATE TRIGGER channel_listing_members_no_rewrite
+BEFORE UPDATE ON channel_listing_members
+FOR EACH ROW
+WHEN NEW.channel_account_key <> OLD.channel_account_key
+  OR NEW.listing_key <> OLD.listing_key
+  OR NEW.member_key <> OLD.member_key
+  OR NEW.product_key <> OLD.product_key
+  OR NEW.variant_key <> OLD.variant_key
+  OR NEW.internal_sku <> OLD.internal_sku
+  OR NEW.seller_sku <> OLD.seller_sku
+BEGIN
+    SELECT RAISE(ABORT, 'channel listing member identity is immutable');
+END
+"""
+
+_CHANNEL_LISTING_MEMBERS_EXTERNAL_ID_ONCE_DDL = """
+CREATE TRIGGER channel_listing_members_external_id_once
+BEFORE UPDATE OF external_variant_id ON channel_listing_members
+FOR EACH ROW
+WHEN OLD.external_variant_id IS NOT NULL
+ AND NEW.external_variant_id <> OLD.external_variant_id
+BEGIN
+    SELECT RAISE(ABORT, 'channel listing member external id is not rewritable');
+END
+"""
+
+_CHANNEL_LISTING_MEMBERS_NO_DELETE_DDL = """
+CREATE TRIGGER channel_listing_members_no_delete
+BEFORE DELETE ON channel_listing_members
+BEGIN
+    SELECT RAISE(ABORT, 'channel listing members are not removable');
+END
+"""
+
+# Submission 当前状态行：payload bytes + sha256 + schema + frozen_at 冻结；身份/
+# 来源/幂等列由 trigger 锁定。状态只允许冻结 11 值；DELETE 只允许 draft。
+_SUBMISSIONS_DDL = """
+CREATE TABLE submissions (
+    submission_id        TEXT PRIMARY KEY NOT NULL
+                         CHECK (submission_id <> ''
+                                AND submission_id NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    channel              TEXT NOT NULL
+                         CHECK (channel IN ('mercado_libre', 'paris')),
+    channel_account_key  TEXT NOT NULL
+                         CHECK (channel_account_key <> ''
+                                AND channel_account_key NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    operation            TEXT NOT NULL
+                         CHECK (operation IN ('publish', 'update', 'stop')),
+    listing_key          TEXT NOT NULL
+                         CHECK (listing_key <> ''
+                                AND listing_key NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    plan_id              TEXT
+                         REFERENCES listing_plans (plan_id)
+                         CHECK (plan_id IS NULL
+                                OR (plan_id <> ''
+                                    AND plan_id NOT GLOB
+                                        '*[' || char(1) || '-' || char(32)
+                                        || char(127) || ']*')),
+    source_revision_id   TEXT
+                         REFERENCES product_revisions (revision_id)
+                         CHECK (source_revision_id IS NULL
+                                OR (source_revision_id <> ''
+                                    AND source_revision_id NOT GLOB
+                                        '*[' || char(1) || '-' || char(32)
+                                        || char(127) || ']*')),
+    payload_bytes        BLOB NOT NULL
+                         CHECK (length(payload_bytes) > 0),
+    payload_sha256       TEXT NOT NULL
+                         CHECK (length(payload_sha256) = 64
+                                AND payload_sha256 NOT GLOB '*[^0-9a-f]*'),
+    payload_schema       TEXT NOT NULL
+                         CHECK (payload_schema <> ''
+                                AND payload_schema NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    payload_frozen_at    TEXT NOT NULL
+                         CHECK (payload_frozen_at GLOB
+                                ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                 || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                 || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                 || '+00:00')),
+    idempotency_key      TEXT
+                         CHECK (idempotency_key IS NULL
+                                OR (idempotency_key <> ''
+                                    AND idempotency_key NOT GLOB
+                                        '*[' || char(1) || '-' || char(32)
+                                        || char(127) || ']*')),
+    resubmits_submission_id TEXT
+                         REFERENCES submissions (submission_id)
+                         CHECK (resubmits_submission_id IS NULL
+                                OR (resubmits_submission_id <> ''
+                                    AND resubmits_submission_id NOT GLOB
+                                        '*[' || char(1) || '-' || char(32)
+                                        || char(127) || ']*')),
+    created_by           TEXT NOT NULL
+                         CHECK (created_by <> ''
+                                AND created_by NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    created_at           TEXT NOT NULL
+                         CHECK (created_at GLOB
+                                ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                 || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                 || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                 || '+00:00')),
+    status               TEXT NOT NULL
+                         CHECK (status IN ('draft', 'confirmed', 'queued',
+                                           'blocked', 'sending', 'succeeded',
+                                           'failed', 'unknown', 'reconciling',
+                                           'needs_review', 'canceled')),
+    updated_at           TEXT NOT NULL
+                         CHECK (updated_at GLOB
+                                ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                 || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                 || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                 || '+00:00')),
+    confirmed_at         TEXT
+                         CHECK (confirmed_at IS NULL
+                                OR confirmed_at GLOB
+                                   ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                    || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                    || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                    || '+00:00')),
+    queued_at            TEXT
+                         CHECK (queued_at IS NULL
+                                OR queued_at GLOB
+                                   ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                    || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                    || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                    || '+00:00')),
+    sending_started_at   TEXT
+                         CHECK (sending_started_at IS NULL
+                                OR sending_started_at GLOB
+                                   ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                    || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                    || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                    || '+00:00')),
+    blocked_reason       TEXT
+                         CHECK (blocked_reason IS NULL OR blocked_reason <> ''),
+    blocked_at           TEXT
+                         CHECK (blocked_at IS NULL
+                                OR blocked_at GLOB
+                                   ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                    || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                    || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                    || '+00:00')),
+    needs_review_reason  TEXT
+                         CHECK (needs_review_reason IS NULL
+                                OR needs_review_reason <> ''),
+    canceled_reason      TEXT
+                         CHECK (canceled_reason IS NULL OR canceled_reason <> ''),
+    canceled_by          TEXT
+                         CHECK (canceled_by IS NULL
+                                OR (canceled_by <> ''
+                                    AND canceled_by NOT GLOB
+                                        '*[' || char(1) || '-' || char(32)
+                                        || char(127) || ']*')),
+    canceled_at          TEXT
+                         CHECK (canceled_at IS NULL
+                                OR canceled_at GLOB
+                                   ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                    || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                    || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                    || '+00:00')),
+    FOREIGN KEY (channel_account_key, listing_key)
+        REFERENCES channel_listings (channel_account_key, listing_key),
+    CHECK (resubmits_submission_id IS NULL
+           OR resubmits_submission_id <> submission_id)
+) STRICT
+"""
+
+# Submission 身份/来源/冻结 payload 列不可改写（payload 与哈希不可覆盖）；状态与
+# 状态相关元数据列由 Repository 以冻结状态机 CAS 更新。
+_SUBMISSIONS_NO_REWRITE_DDL = """
+CREATE TRIGGER submissions_no_rewrite
+BEFORE UPDATE ON submissions
+FOR EACH ROW
+WHEN NEW.submission_id <> OLD.submission_id
+  OR NEW.channel <> OLD.channel
+  OR NEW.channel_account_key <> OLD.channel_account_key
+  OR NEW.operation <> OLD.operation
+  OR NEW.listing_key <> OLD.listing_key
+  OR NEW.plan_id <> OLD.plan_id
+  OR NEW.source_revision_id <> OLD.source_revision_id
+  OR NEW.payload_bytes IS NOT OLD.payload_bytes
+  OR NEW.payload_sha256 <> OLD.payload_sha256
+  OR NEW.payload_schema <> OLD.payload_schema
+  OR NEW.payload_frozen_at <> OLD.payload_frozen_at
+  OR NEW.idempotency_key <> OLD.idempotency_key
+  OR NEW.resubmits_submission_id <> OLD.resubmits_submission_id
+  OR NEW.created_by <> OLD.created_by
+  OR NEW.created_at <> OLD.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'submission identity and frozen payload are immutable');
+END
+"""
+
+# 只允许物理删除 DRAFT Submission（V2 13.4：draft 可删除，其余状态保留审计）。
+_SUBMISSIONS_DRAFT_ONLY_DELETE_DDL = """
+CREATE TRIGGER submissions_draft_only_delete
+BEFORE DELETE ON submissions
+FOR EACH ROW
+WHEN OLD.status <> 'draft'
+BEGIN
+    SELECT RAISE(ABORT, 'only draft submissions are removable');
+END
+"""
+
+# 追加式 Attempt（一次已完成执行）：exchange/error 为 canonical JSON；行不可改写。
+_SUBMISSION_ATTEMPTS_DDL = """
+CREATE TABLE submission_attempts (
+    attempt_id       TEXT PRIMARY KEY NOT NULL
+                     CHECK (attempt_id <> ''
+                            AND attempt_id NOT GLOB
+                                '*[' || char(1) || '-' || char(32)
+                                || char(127) || ']*'),
+    submission_id    TEXT NOT NULL
+                     REFERENCES submissions (submission_id)
+                     CHECK (submission_id <> ''
+                            AND submission_id NOT GLOB
+                                '*[' || char(1) || '-' || char(32)
+                                || char(127) || ']*'),
+    sequence         INTEGER NOT NULL
+                     CHECK (typeof(sequence) = 'integer')
+                     CHECK (sequence >= 1),
+    kind             TEXT NOT NULL
+                     CHECK (kind IN ('send', 'reconcile')),
+    outcome          TEXT NOT NULL
+                     CHECK (outcome IN ('succeeded', 'failed', 'unknown')),
+    started_at       TEXT NOT NULL
+                     CHECK (started_at GLOB
+                            ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                             || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                             || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                             || '+00:00')),
+    finished_at      TEXT NOT NULL
+                     CHECK (finished_at GLOB
+                            ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                             || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                             || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                             || '+00:00')),
+    exchange_json    TEXT NOT NULL
+                     CHECK (CASE WHEN json_valid(exchange_json)
+                                 THEN json_type(exchange_json) = 'object'
+                                 ELSE 0 END),
+    error_json       TEXT
+                     CHECK (error_json IS NULL
+                            OR (CASE WHEN json_valid(error_json)
+                                     THEN json_type(error_json) = 'object'
+                                     ELSE 0 END)),
+    uncertain_reason TEXT
+                     CHECK (uncertain_reason IS NULL
+                            OR uncertain_reason IN ('timeout',
+                                'connection_dropped', 'response_parse_failed',
+                                'response_lost', 'reconcile_unresolved')),
+    note             TEXT
+                     CHECK (note IS NULL OR note <> ''),
+    UNIQUE (submission_id, sequence),
+    CHECK (finished_at >= started_at)
+) STRICT
+"""
+
+_SUBMISSION_ATTEMPTS_NO_UPDATE_DDL = """
+CREATE TRIGGER submission_attempts_no_update
+BEFORE UPDATE ON submission_attempts
+BEGIN
+    SELECT RAISE(ABORT, 'submission attempts are append-only');
+END
+"""
+
+_SUBMISSION_ATTEMPTS_NO_DELETE_DDL = """
+CREATE TRIGGER submission_attempts_no_delete
+BEFORE DELETE ON submission_attempts
+BEGIN
+    SELECT RAISE(ABORT, 'submission attempts are append-only');
+END
+"""
+
+# Worker Job：submission_id 外键追溯；租约列（lease_owner/lease_expires_at）为 DB
+# 内部列（不属于 Job DTO），原子 claim/finish/heartbeat/过期恢复由 Repository 执行。
+_CHANNEL_JOBS_DDL = """
+CREATE TABLE channel_jobs (
+    job_id           TEXT PRIMARY KEY NOT NULL
+                     CHECK (job_id <> ''
+                            AND job_id NOT GLOB
+                                '*[' || char(1) || '-' || char(32)
+                                || char(127) || ']*'),
+    job_type         TEXT NOT NULL
+                     CHECK (job_type <> ''
+                            AND job_type NOT GLOB
+                                '*[' || char(1) || '-' || char(32)
+                                || char(127) || ']*'),
+    submission_id    TEXT NOT NULL
+                     REFERENCES submissions (submission_id)
+                     CHECK (submission_id <> ''
+                            AND submission_id NOT GLOB
+                                '*[' || char(1) || '-' || char(32)
+                                || char(127) || ']*'),
+    created_by       TEXT NOT NULL
+                     CHECK (created_by <> ''
+                            AND created_by NOT GLOB
+                                '*[' || char(1) || '-' || char(32)
+                                || char(127) || ']*'),
+    created_at       TEXT NOT NULL
+                     CHECK (created_at GLOB
+                            ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                             || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                             || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                             || '+00:00')),
+    status           TEXT NOT NULL
+                     CHECK (status IN ('pending', 'running', 'succeeded',
+                                       'failed', 'unknown', 'canceled')),
+    updated_at       TEXT NOT NULL
+                     CHECK (updated_at GLOB
+                            ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                             || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                             || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                             || '+00:00')),
+    started_at       TEXT
+                     CHECK (started_at IS NULL
+                            OR started_at GLOB
+                               ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                || '+00:00')),
+    finished_at      TEXT
+                     CHECK (finished_at IS NULL
+                            OR finished_at GLOB
+                               ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                || '+00:00')),
+    note             TEXT
+                     CHECK (note IS NULL OR note <> ''),
+    lease_owner      TEXT
+                     CHECK (lease_owner IS NULL
+                            OR (lease_owner <> ''
+                                AND lease_owner NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*')),
+    lease_expires_at TEXT
+                     CHECK (lease_expires_at IS NULL
+                            OR lease_expires_at GLOB
+                               ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                || '+00:00')),
+    CHECK (status <> 'running'
+           OR (started_at IS NOT NULL
+               AND lease_owner IS NOT NULL
+               AND lease_expires_at IS NOT NULL)),
+    CHECK (status NOT IN ('succeeded', 'failed', 'unknown', 'canceled')
+           OR started_at IS NULL OR finished_at IS NOT NULL)
+) STRICT
+"""
+
+# Job 身份/来源列不可改写（状态/租约由 Repository 原子 CAS 更新）。
+_CHANNEL_JOBS_NO_REWRITE_DDL = """
+CREATE TRIGGER channel_jobs_no_rewrite
+BEFORE UPDATE ON channel_jobs
+FOR EACH ROW
+WHEN NEW.job_id <> OLD.job_id
+  OR NEW.job_type <> OLD.job_type
+  OR NEW.submission_id <> OLD.submission_id
+  OR NEW.created_by <> OLD.created_by
+  OR NEW.created_at <> OLD.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'channel job identity is immutable');
+END
+"""
+
+_CHANNEL_JOBS_NO_DELETE_DDL = """
+CREATE TRIGGER channel_jobs_no_delete
+BEFORE DELETE ON channel_jobs
+BEGIN
+    SELECT RAISE(ABORT, 'channel jobs are not removable');
+END
+"""
+
+# 同一 submission 同时至多一个 pending/running Job（部分唯一索引；重放由
+# Repository 判定幂等，多余的并发 pending 直接 fail-closed）。
+_UQ_CHANNEL_JOBS_ACTIVE_SUBMISSION_DDL = """
+CREATE UNIQUE INDEX uq_channel_jobs_active_submission
+    ON channel_jobs (submission_id)
+    WHERE status IN ('pending', 'running')
+"""
+
+# Observed Snapshot：每个 Listing 一行**最近一次成功观测缓存**（可丢弃；不保存
+# 查询历史/原始响应）。只允许以更新 observed_at 覆盖同一 Listing 行；查询失败不
+# 删除旧快照；行不可删除（保留最近成功记录直至被更新的成功观测替换）。
+_CHANNEL_OBSERVED_SNAPSHOTS_DDL = """
+CREATE TABLE channel_observed_snapshots (
+    channel_account_key TEXT NOT NULL
+                        CHECK (channel_account_key <> ''
+                               AND channel_account_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    listing_key         TEXT NOT NULL
+                        CHECK (listing_key <> ''
+                               AND listing_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    -- 去正规化的渠道 token（put 时由 Repository 与 Listing 行复核一致）。
+    channel             TEXT NOT NULL
+                        CHECK (channel IN ('mercado_libre', 'paris')),
+    external_listing_id TEXT
+                        CHECK (external_listing_id IS NULL
+                               OR (external_listing_id <> ''
+                                   AND external_listing_id NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*')),
+    observed_at         TEXT NOT NULL
+                        CHECK (observed_at GLOB
+                               ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                || '+00:00')),
+    values_json         TEXT NOT NULL
+                        CHECK (CASE WHEN json_valid(values_json)
+                                    THEN json_type(values_json) = 'object'
+                                    ELSE 0 END),
+    PRIMARY KEY (channel_account_key, listing_key),
+    FOREIGN KEY (channel_account_key, listing_key)
+        REFERENCES channel_listings (channel_account_key, listing_key)
+) STRICT
+"""
+
+_CHANNEL_OBSERVED_SNAPSHOTS_NO_DELETE_DDL = """
+CREATE TRIGGER channel_observed_snapshots_no_delete
+BEFORE DELETE ON channel_observed_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'observed snapshots are not removable');
+END
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -2346,6 +3435,47 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _RECONCILE_EVIDENCE_DDL,
             _RECONCILE_EVIDENCE_NO_UPDATE_DDL,
             _RECONCILE_EVIDENCE_NO_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=13,
+        name="create-channel-account-listing-submission-storage",
+        statements=(
+            _CHANNEL_ACCOUNTS_DDL,
+            _CHANNEL_ACCOUNTS_NO_REWRITE_DDL,
+            _CHANNEL_ACCOUNTS_NO_DELETE_DDL,
+            _CHANNEL_PRICE_RECORDS_DDL,
+            _CHANNEL_PRICE_RECORDS_NO_UPDATE_DDL,
+            _CHANNEL_PRICE_RECORDS_NO_DELETE_DDL,
+            _LISTING_PLANS_DDL,
+            _LISTING_PLANS_NO_REWRITE_DDL,
+            _LISTING_PLANS_GUARDED_DELETE_DDL,
+            _LISTING_PLAN_SNAPSHOTS_DDL,
+            _LISTING_PLAN_SNAPSHOTS_NO_UPDATE_DDL,
+            _LISTING_PLAN_SNAPSHOTS_NO_DELETE_DDL,
+            _LISTING_PLAN_MEMBERS_DDL,
+            _LISTING_PLAN_MEMBERS_NO_UPDATE_DDL,
+            _LISTING_PLAN_MEMBERS_NO_DELETE_DDL,
+            _CHANNEL_LISTINGS_DDL,
+            _CHANNEL_LISTINGS_NO_REWRITE_DDL,
+            _CHANNEL_LISTINGS_EXTERNAL_ID_ONCE_DDL,
+            _CHANNEL_LISTINGS_NO_DELETE_DDL,
+            _CHANNEL_LISTING_MEMBERS_DDL,
+            _CHANNEL_LISTING_MEMBERS_NO_REWRITE_DDL,
+            _CHANNEL_LISTING_MEMBERS_EXTERNAL_ID_ONCE_DDL,
+            _CHANNEL_LISTING_MEMBERS_NO_DELETE_DDL,
+            _SUBMISSIONS_DDL,
+            _SUBMISSIONS_NO_REWRITE_DDL,
+            _SUBMISSIONS_DRAFT_ONLY_DELETE_DDL,
+            _SUBMISSION_ATTEMPTS_DDL,
+            _SUBMISSION_ATTEMPTS_NO_UPDATE_DDL,
+            _SUBMISSION_ATTEMPTS_NO_DELETE_DDL,
+            _CHANNEL_JOBS_DDL,
+            _CHANNEL_JOBS_NO_REWRITE_DDL,
+            _CHANNEL_JOBS_NO_DELETE_DDL,
+            _UQ_CHANNEL_JOBS_ACTIVE_SUBMISSION_DDL,
+            _CHANNEL_OBSERVED_SNAPSHOTS_DDL,
+            _CHANNEL_OBSERVED_SNAPSHOTS_NO_DELETE_DDL,
         ),
     ),
 )
