@@ -60,7 +60,7 @@ class ListingLifecycleStatus(StrEnum):
 
 
 def parse_listing_lifecycle_status(token: Any) -> ListingLifecycleStatus:
-    """解析 Listing 生命周期状态 token；未知值拒绝。"""
+    """解析 Listing 生命周期状态 token；**精确匹配**；未知值拒绝。"""
     if isinstance(token, ListingLifecycleStatus):
         return token
     if not isinstance(token, str):
@@ -69,7 +69,7 @@ def parse_listing_lifecycle_status(token: Any) -> ListingLifecycleStatus:
             details={"field": "lifecycle_status", "reason": "invalid_type"},
         )
     try:
-        return ListingLifecycleStatus(token.strip())
+        return ListingLifecycleStatus(token)
     except ValueError as exc:
         raise InvalidArgumentError(
             "unknown listing lifecycle status",
@@ -178,13 +178,18 @@ class ChannelListing:
         channel = parse_channel(self.channel)
         account_key = clean_identity_token(self.channel_account_key, field="channel_account_key")
         # listing_mode 为冻结 ListingMode token（one_listing_with_variations /
-        # one_listing_per_sku），与 plans.py 同一规则；此处避免循环导入，直接校验值。
-        listing_mode = clean_identity_token(self.listing_mode, field="listing_mode")
-        if listing_mode not in ("one_listing_with_variations", "one_listing_per_sku"):
+        # one_listing_per_sku）；**精确匹配**（不 strip/不归一），StrEnum 成员或
+        # 精确字符串均可，带空白/大小写变体一律拒绝。
+        mode = self.listing_mode
+        if isinstance(mode, bool) or not isinstance(mode, str) or mode not in (
+            "one_listing_with_variations",
+            "one_listing_per_sku",
+        ):
             raise InvalidArgumentError(
                 "unsupported listing_mode",
                 details={"field": "listing_mode", "reason": "unsupported_mode"},
             )
+        listing_mode = mode
         members = _normalize_members(self.members)
         product_key = clean_identity_token(self.product_key, field="product_key")
         for member in members:

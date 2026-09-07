@@ -64,7 +64,7 @@ class ListingMode(StrEnum):
 
 
 def parse_listing_mode(token: Any) -> ListingMode:
-    """解析组合方式 token；只接受两种首版值。"""
+    """解析组合方式 token；**精确匹配**（不 strip/不归一），只接受两种首版值。"""
     if isinstance(token, ListingMode):
         return token
     if not isinstance(token, str):
@@ -73,7 +73,7 @@ def parse_listing_mode(token: Any) -> ListingMode:
             details={"field": "listing_mode", "reason": "invalid_type"},
         )
     try:
-        return ListingMode(token.strip())
+        return ListingMode(token)
     except ValueError as exc:
         raise InvalidArgumentError(
             "unsupported listing mode",
@@ -92,7 +92,7 @@ class ListingPlanStatus(StrEnum):
 
 
 def parse_listing_plan_status(token: Any) -> ListingPlanStatus:
-    """解析 Plan 状态 token；未知值拒绝。"""
+    """解析 Plan 状态 token；**精确匹配**；未知值拒绝。"""
     if isinstance(token, ListingPlanStatus):
         return token
     if not isinstance(token, str):
@@ -101,7 +101,7 @@ def parse_listing_plan_status(token: Any) -> ListingPlanStatus:
             details={"field": "status", "reason": "invalid_type"},
         )
     try:
-        return ListingPlanStatus(token.strip())
+        return ListingPlanStatus(token)
     except ValueError as exc:
         raise InvalidArgumentError(
             "unknown plan status",

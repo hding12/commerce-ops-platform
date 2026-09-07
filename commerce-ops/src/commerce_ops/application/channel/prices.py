@@ -43,13 +43,12 @@ class PriceCurrency(StrEnum):
 
 
 def parse_price_currency(token: Any) -> PriceCurrency:
-    """解析售价币种；任何非 CLP 输入（含 ``usd`` 等）一律校验失败。"""
+    """解析售价币种；**精确匹配**：CLP 只接受原样 ``CLP``（不 strip/不 upper），
+    其余任何输入（``usd``/``clp``/``CLP `` 等）一律校验失败（V2 12.2）。"""
     if isinstance(token, PriceCurrency):
         return token
-    if isinstance(token, str):
-        cleaned = token.strip().upper()
-        if cleaned == PriceCurrency.CLP.value:
-            return PriceCurrency.CLP
+    if isinstance(token, str) and token == PriceCurrency.CLP.value:
+        return PriceCurrency.CLP
     raise InvalidArgumentError(
         "only CLP is supported for channel prices",
         details={"field": "currency", "reason": "unsupported_currency"},

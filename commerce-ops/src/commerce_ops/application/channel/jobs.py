@@ -52,7 +52,7 @@ class JobStatus(StrEnum):
 
 
 def parse_job_status(token: Any) -> JobStatus:
-    """解析 Job 状态 token；未知值拒绝。"""
+    """解析 Job 状态 token；**精确匹配**；未知值拒绝。"""
     if isinstance(token, JobStatus):
         return token
     if not isinstance(token, str):
@@ -61,7 +61,7 @@ def parse_job_status(token: Any) -> JobStatus:
             details={"field": "status", "reason": "invalid_type"},
         )
     try:
-        return JobStatus(token.strip())
+        return JobStatus(token)
     except ValueError as exc:
         raise InvalidArgumentError(
             "unknown job status",

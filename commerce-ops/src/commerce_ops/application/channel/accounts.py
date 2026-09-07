@@ -48,7 +48,8 @@ class Channel(StrEnum):
 
 
 def parse_channel(token: Any) -> Channel:
-    """解析渠道 token；只接受 ``mercado_libre``/``paris``，其余一律拒绝。"""
+    """解析渠道 token；**精确匹配**（不 strip/不归一），只接受
+    ``mercado_libre``/``paris`` 两个成员值；带首尾空白或大小写变体一律拒绝。"""
     if isinstance(token, Channel):
         return token
     if not isinstance(token, str):
@@ -57,7 +58,7 @@ def parse_channel(token: Any) -> Channel:
             details={"field": "channel", "reason": "invalid_type"},
         )
     try:
-        return Channel(token.strip())
+        return Channel(token)
     except ValueError as exc:
         raise InvalidArgumentError(
             "unsupported channel",
@@ -73,7 +74,7 @@ class ChannelAccountStatus(StrEnum):
 
 
 def parse_channel_account_status(token: Any) -> ChannelAccountStatus:
-    """解析账号状态 token；只接受 ``enabled``/``disabled``。"""
+    """解析账号状态 token；**精确匹配**，只接受 ``enabled``/``disabled``。"""
     if isinstance(token, ChannelAccountStatus):
         return token
     if not isinstance(token, str):
@@ -82,7 +83,7 @@ def parse_channel_account_status(token: Any) -> ChannelAccountStatus:
             details={"field": "status", "reason": "invalid_type"},
         )
     try:
-        return ChannelAccountStatus(token.strip())
+        return ChannelAccountStatus(token)
     except ValueError as exc:
         raise InvalidArgumentError(
             "invalid account status",

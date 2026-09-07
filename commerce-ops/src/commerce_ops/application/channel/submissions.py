@@ -75,7 +75,7 @@ class SubmissionStatus(StrEnum):
 
 
 def parse_submission_status(token: Any) -> SubmissionStatus:
-    """解析 Submission 状态 token；未知值拒绝。"""
+    """解析 Submission 状态 token；**精确匹配**；未知值拒绝。"""
     if isinstance(token, SubmissionStatus):
         return token
     if not isinstance(token, str):
@@ -84,7 +84,7 @@ def parse_submission_status(token: Any) -> SubmissionStatus:
             details={"field": "status", "reason": "invalid_type"},
         )
     try:
-        return SubmissionStatus(token.strip())
+        return SubmissionStatus(token)
     except ValueError as exc:
         raise InvalidArgumentError(
             "unknown submission status",
@@ -101,7 +101,7 @@ class SubmissionOperation(StrEnum):
 
 
 def parse_submission_operation(token: Any) -> SubmissionOperation:
-    """解析 Submission 操作 token；未知值拒绝。"""
+    """解析 Submission 操作 token；**精确匹配**；未知值拒绝。"""
     if isinstance(token, SubmissionOperation):
         return token
     if not isinstance(token, str):
@@ -110,7 +110,7 @@ def parse_submission_operation(token: Any) -> SubmissionOperation:
             details={"field": "operation", "reason": "invalid_type"},
         )
     try:
-        return SubmissionOperation(token.strip())
+        return SubmissionOperation(token)
     except ValueError as exc:
         raise InvalidArgumentError(
             "unknown submission operation",
@@ -490,8 +490,11 @@ class Submission:
             updated_at=attempt.finished_at,
         )
 
-    def succeed(self, attempt: SubmissionAttempt, *, at: datetime | None = None) -> Submission:
-        """``sending`` → ``succeeded``：渠道明确成功（attempt 为 SEND/SUCCEEDED）。"""
+    def succeed(self, attempt: SubmissionAttempt) -> Submission:
+        """``sending`` → ``succeeded``：渠道明确成功（attempt 为 SEND/SUCCEEDED）。
+
+        时间以 attempt 的 ``started_at``/``finished_at`` 为准（Attempt 是已完成执行
+        的记录），本方法不接受额外时间参数。"""
         if attempt.kind is not AttemptKind.SEND or attempt.outcome is not AttemptOutcome.SUCCEEDED:
             raise InvalidArgumentError(
                 "succeed requires a SEND attempt with outcome SUCCEEDED",
@@ -499,11 +502,12 @@ class Submission:
             )
         return self._finalize(SubmissionStatus.SUCCEEDED, attempt=attempt)
 
-    def fail(self, attempt: SubmissionAttempt, *, at: datetime | None = None) -> Submission:
+    def fail(self, attempt: SubmissionAttempt) -> Submission:
         """``sending`` → ``failed``：**明确**失败（attempt 携带已分类错误）。
 
         明确失败**不自动重试**：用户修正后可显式「重新提交」生成新 Submission。
         超时/断线/响应解析失败/响应丢失**不属于**这里，走 ``mark_unknown``。
+        时间以 attempt 为准，不接受额外时间参数。
         """
         if attempt.kind is not AttemptKind.SEND or attempt.outcome is not AttemptOutcome.FAILED:
             raise InvalidArgumentError(
@@ -512,11 +516,11 @@ class Submission:
             )
         return self._finalize(SubmissionStatus.FAILED, attempt=attempt)
 
-    def mark_unknown(self, attempt: SubmissionAttempt, *, at: datetime | None = None) -> Submission:
+    def mark_unknown(self, attempt: SubmissionAttempt) -> Submission:
         """``sending`` → ``unknown``：不确定传输（超时/断线/解析失败/丢失）。
 
         系统**禁止自动重发**；必须先行只读对账（``reconcile_start``）。UNKNOWN 记录
-        「不确定暴露量」并阻止该部分库存再次发布。
+        「不确定暴露量」并阻止该部分库存再次发布。时间以 attempt 为准。
         """
         if attempt.kind is not AttemptKind.SEND or attempt.outcome is not AttemptOutcome.UNKNOWN:
             raise InvalidArgumentError(

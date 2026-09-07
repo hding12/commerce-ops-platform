@@ -47,7 +47,7 @@ class QueryStatus(StrEnum):
 
 
 def parse_query_status(token: Any) -> QueryStatus:
-    """解析查询状态 token；未知值拒绝。"""
+    """解析查询状态 token；**精确匹配**；未知值拒绝。"""
     if isinstance(token, QueryStatus):
         return token
     if not isinstance(token, str):
@@ -56,7 +56,7 @@ def parse_query_status(token: Any) -> QueryStatus:
             details={"field": "query_status", "reason": "invalid_type"},
         )
     try:
-        return QueryStatus(token.strip())
+        return QueryStatus(token)
     except ValueError as exc:
         raise InvalidArgumentError(
             "unknown query status",

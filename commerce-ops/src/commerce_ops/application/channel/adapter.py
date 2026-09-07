@@ -155,7 +155,12 @@ class CategorySearchResult:
 
 @dataclass(frozen=True, slots=True)
 class CategoryAttribute:
-    """官方类目属性（必填性 + 官方值域；值域 None 表示自由值）。"""
+    """官方类目属性（必填性 + 官方值域；``domain`` 为 None 表示自由值域）。
+
+    ``domain`` 只接受**非空字符串元组**：逐项必须是普通非空字符串（原样保存，
+    不做 ``str()`` 强制转换、不 trim），拒绝 bool/int/None/空串/纯空白串/含控制
+    字符的项，并拒绝重复项（官方值域不允许重复枚举）。
+    """
 
     attribute_id: str
     required: bool = False
@@ -169,12 +174,9 @@ class CategoryAttribute:
         )
         if not isinstance(self.required, bool):
             raise _invalid("required", "not_a_bool", "required must be a bool")
-        if self.domain is not None:
-            if isinstance(self.domain, str) or not isinstance(self.domain, Sequence):
-                raise _invalid("domain", "invalid_type", "domain must be a sequence or None")
-            object.__setattr__(
-                self, "domain", tuple(str(item).strip() for item in self.domain)
-            )
+        object.__setattr__(
+            self, "domain", _normalize_domain_items(self.domain)
+        )
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -182,6 +184,49 @@ class CategoryAttribute:
             "required": self.required,
             "domain": list(self.domain) if self.domain is not None else None,
         }
+
+
+def _normalize_domain_items(value: Any) -> tuple[str, ...] | None:
+    """严格归一属性值域：None 表示自由值；序列必须非空且逐项为原样非空字符串。
+
+    拒绝 bool/int/None/空串/纯空白串/含控制字符/带首尾空白/重复项；不做类型
+    强制转换或 trim（官方值域原样保存）。失败 reason 稳定，不回显输入值。
+    """
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise _invalid("domain", "not_a_sequence", "domain must be a sequence or None")
+    items = tuple(value)
+    if not items:
+        raise _invalid("domain", "empty", "domain must not be empty when provided")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, str):
+            raise _invalid(
+                "domain",
+                "not_a_string",
+                "domain values must be plain strings",
+            )
+        if not item:
+            raise _invalid("domain", "empty_value", "domain values must not be empty")
+        if item != item.strip() or not item.strip():
+            raise _invalid(
+                "domain",
+                "invalid_value",
+                "domain values must not carry leading/trailing whitespace",
+            )
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in item):
+            raise _invalid(
+                "domain",
+                "control_characters",
+                "domain values must not contain control characters",
+            )
+        if item in seen:
+            raise _invalid("domain", "duplicate_value", "domain values must not repeat")
+        seen.add(item)
+        normalized.append(item)
+    return tuple(normalized)
 
 
 @dataclass(frozen=True, slots=True)

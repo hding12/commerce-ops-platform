@@ -64,7 +64,7 @@ class UncertainReason(StrEnum):
 
 
 def parse_uncertain_reason(token: Any) -> UncertainReason:
-    """解析不确定 reason token；未知值拒绝。"""
+    """解析不确定 reason token；**精确匹配**；未知值拒绝。"""
     if isinstance(token, UncertainReason):
         return token
     if not isinstance(token, str):
@@ -73,7 +73,7 @@ def parse_uncertain_reason(token: Any) -> UncertainReason:
             details={"field": "uncertain_reason", "reason": "invalid_type"},
         )
     try:
-        return UncertainReason(token.strip())
+        return UncertainReason(token)
     except ValueError as exc:
         raise InvalidArgumentError(
             "unknown uncertain reason",

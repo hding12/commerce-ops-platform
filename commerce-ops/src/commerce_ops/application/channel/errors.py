@@ -64,7 +64,8 @@ class ChannelFailureKind(StrEnum):
 
 
 def parse_failure_kind(token: Any) -> ChannelFailureKind:
-    """解析失败分类 token；未知值一律拒绝（须 Codex 审核后才能追加）。"""
+    """解析失败分类 token；**精确匹配**（不 strip/不归一），未知值一律拒绝
+    （须 Codex 审核后才能追加）。"""
     if isinstance(token, ChannelFailureKind):
         return token
     if not isinstance(token, str):
@@ -73,7 +74,7 @@ def parse_failure_kind(token: Any) -> ChannelFailureKind:
             details={"field": "kind", "reason": "invalid_type"},
         )
     try:
-        return ChannelFailureKind(token.strip())
+        return ChannelFailureKind(token)
     except ValueError as exc:
         raise InvalidArgumentError(
             "unknown channel failure kind",
@@ -84,13 +85,14 @@ def parse_failure_kind(token: Any) -> ChannelFailureKind:
 def classify_failure_scope(token: Any) -> ErrorScope:
     """把失败 kind token 分类为失败范围；**无法分类一律按全局风险**。
 
-    ``sku``/``listing`` → ``LOCAL``；其余任何值（含未知/未识别 token、
-    非字符串）→ ``GLOBAL``（fail-closed，不抛错；V2 13.5）。
+    **精确匹配**：只有原样 ``sku``/``listing`` → ``LOCAL``；其余任何值（含带首尾
+    空白或大小写变体、未知 token、非字符串）→ ``GLOBAL``（fail-closed，不抛错；
+    V2 13.5）。
     """
     if isinstance(token, ChannelFailureKind):
         normalized = token.value
     elif isinstance(token, str):
-        normalized = token.strip()
+        normalized = token
     else:
         return ErrorScope.GLOBAL
     return ErrorScope.LOCAL if normalized in _LOCAL_KINDS else ErrorScope.GLOBAL

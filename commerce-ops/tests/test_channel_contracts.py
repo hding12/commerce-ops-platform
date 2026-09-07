@@ -501,13 +501,15 @@ def listing_member(member_key: str = "m1", sku: str = "sku-1") -> ch.ListingMemb
 
 
 def make_listing(
-    listing_key: str = "lis-A", members: tuple[ch.ListingMember, ...] | None = None
+    listing_key: str = "lis-A",
+    members: tuple[ch.ListingMember, ...] | None = None,
+    listing_mode: str = "one_listing_per_sku",
 ) -> ch.ChannelListing:
     return ch.ChannelListing(
         listing_key=listing_key,
         channel=ch.Channel.MERCADO_LIBRE,
         channel_account_key="ml-main-01",
-        listing_mode="one_listing_per_sku",
+        listing_mode=listing_mode,
         members=members or (listing_member(),),
         product_key="prod-1",
         source_revision_id="rev-9",
@@ -1157,6 +1159,103 @@ def test_naive_datetimes_are_rejected_everywhere() -> None:
         )
     with pytest.raises(ValueError):
         validated_plan().update_draft(validation=None, at=naive)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 13. 机器 token parser 精确匹配 / domain 严格校验 / 方法签名语义
+# ---------------------------------------------------------------------------
+
+
+_PARSER_CASES = [
+    (ch.parse_channel, "mercado_libre"),
+    (ch.parse_channel_account_status, "enabled"),
+    (ch.parse_listing_mode, "one_listing_per_sku"),
+    (ch.parse_listing_plan_status, "confirmed"),
+    (ch.parse_listing_lifecycle_status, "active"),
+    (ch.parse_submission_status, "queued"),
+    (ch.parse_submission_operation, "publish"),
+    (ch.parse_uncertain_reason, "timeout"),
+    (ch.parse_job_status, "running"),
+    (ch.parse_query_status, "succeeded"),
+    (ch.parse_failure_kind, "rate_limit"),
+]
+
+
+@pytest.mark.parametrize("parse,valid", _PARSER_CASES)
+def test_machine_token_parsers_reject_whitespace_and_case_variants(parse: object, valid: str) -> None:
+    # 精确匹配：原样值接受；首尾空白 / 大小写变体一律拒绝（不 strip/不归一）。
+    assert parse(valid) is not None  # type: ignore[call-arg]
+    for bad in (f" {valid}", f"{valid} ", f"\t{valid}\n", valid.upper()):
+        with pytest.raises(InvalidArgumentError):
+            parse(bad)  # type: ignore[call-arg]
+
+
+def test_price_currency_accepts_only_exact_clp() -> None:
+    assert ch.parse_price_currency("CLP") is ch.PriceCurrency.CLP
+    assert ch.parse_price_currency(ch.PriceCurrency.CLP) is ch.PriceCurrency.CLP
+    for bad in ("clp", "Clp", "CLP ", " CLP", "usd", "USD", "\ufeffCLP"):
+        with pytest.raises(InvalidArgumentError):
+            ch.parse_price_currency(bad)
+
+
+def test_classify_failure_scope_is_exact_match() -> None:
+    # 无法分类（含带空白/大小写变体）一律按全局风险；局部只认原样 sku/listing。
+    assert ch.classify_failure_scope("sku") is ch.ErrorScope.LOCAL
+    assert ch.classify_failure_scope(ch.ChannelFailureKind.SKU) is ch.ErrorScope.LOCAL
+    for bad in (" sku", "SKU", " Listing ", "listing\n"):
+        assert ch.classify_failure_scope(bad) is ch.ErrorScope.GLOBAL
+    with pytest.raises(InvalidArgumentError):
+        ch.parse_failure_kind(" sku")
+
+
+def test_channel_listing_mode_matches_exactly() -> None:
+    # ChannelListing.listing_mode 不接受带空白/大小写变体（StrEnum 成员或精确串）。
+    good = make_listing()
+    assert good.listing_mode == "one_listing_per_sku"
+    for bad in (" one_listing_per_sku", "ONE_LISTING_PER_SKU", "mixed", ""):
+        with pytest.raises(InvalidArgumentError):
+            make_listing(listing_key="lis-x", listing_mode=bad)  # type: ignore[arg-type]
+
+
+def test_category_attribute_domain_strict_validation() -> None:
+    # 自由值域用 None；提供值域时逐项必须是原样非空字符串（不强制转换、不 trim）。
+    attribute = ch.CategoryAttribute(
+        attribute_id="COLOR", required=True, domain=("Nuevo", "Usado")
+    )
+    assert attribute.domain == ("Nuevo", "Usado")
+    assert ch.CategoryAttribute(attribute_id="TITLE", required=False, domain=None).domain is None
+    with pytest.raises(InvalidArgumentError):
+        ch.CategoryAttribute(attribute_id="A", domain=())  # 空序列拒绝
+    for bad_domain in (
+        ("Nuevo", 1),  # int 项
+        ("Nuevo", True),  # bool 项
+        ("Nuevo", None),  # None 项
+        ("",),  # 空串
+        ("   ",),  # 纯空白
+        (" Nuevo",),  # 带首尾空白
+        ("A\nB",),  # 含控制字符
+        ("Nuevo", "Nuevo"),  # 重复项
+        "Nuevo",  # 非序列
+    ):
+        with pytest.raises(InvalidArgumentError):
+            ch.CategoryAttribute(attribute_id="A", domain=bad_domain)  # type: ignore[arg-type]
+    # 列表输入归一为 tuple；集合（非序列）拒绝
+    assert ch.CategoryAttribute(attribute_id="A", domain=["x"]).domain == ("x",)
+    with pytest.raises(InvalidArgumentError):
+        ch.CategoryAttribute(attribute_id="A", domain={"x", "y"})  # type: ignore[arg-type]
+
+
+def test_submission_terminal_methods_do_not_take_unused_time_argument() -> None:
+    # succeed/fail/mark_unknown 时间以 attempt 为准：不接受额外 at 参数（防静默忽略）。
+    import inspect
+
+    for name in ("succeed", "fail", "mark_unknown"):
+        parameters = inspect.signature(getattr(ch.Submission, name)).parameters
+        assert "at" not in parameters, name
+    sending = make_submission().queue(at=t(5)).send_started(at=t(6))
+    attempt = make_attempt(sending, outcome=ch.AttemptOutcome.SUCCEEDED)
+    with pytest.raises(TypeError):
+        sending.succeed(attempt, at=t(9))  # type: ignore[call-arg]
 
 
 def test_channel_does_not_widen_existing_public_exports() -> None:
