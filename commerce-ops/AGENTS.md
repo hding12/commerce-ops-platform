@@ -13,7 +13,7 @@
 - 本目录是 V2 **平台组合根（模块化单体）**：统一 Application Layer / Infrastructure / Web / CLI / Worker / Adapters（V2 2.1、实施计划 1.2）。直接导入各包（product-core / product-ingest / 渠道包），不经 shell 调旧 CLI。
 - Web / CLI / Worker 三个入口共用同一套 Application 校验、Mutation、Revision、审计、幂等逻辑，均不得直接操作 Repository、product.json 或平台 API（V2 2.2）。
 - 分层总览：Browser → Caddy（Basic Auth + 覆盖身份 Header）→ FastAPI（仅监听 127.0.0.1）→ Authorization → Application Layer → Product/Channel/AI Service → Domain / Adapter / Model Provider → Files + SQLite。
-- 阶段状态：Stage 0 至 Stage 5 已完整通过 Codex 严格验收（统一平台内核、商品模型/非破坏迁移、Web 商品入库与远端 AI、图片管理、库存与成本/渠道分配均合入 `main` 并过 Barrier）；当前进入 Stage 6 渠道运营（S6-01 合同、S6-02 Mercado、S6-03 Paris、S6-04 Repository/Worker 已完成，S6-05 页面与真实组合进行中），Stage 6 Barrier 尚未通过。逐阶段子项进度与验收证据以根目录 `plans/evidence/v2-global-progress.md` 为唯一台账；Stage 1-5 各 Application/Infrastructure 子系统已落地实现（mutation/journal、全局锁、审计/维护门禁、Files+SQLite、库存 ledger 等）及冻结合同见下方 §2-§5 与 `plans/` 计划，不在此重复。正式数据全量迁移、Admin `enable-writes` 与渠道生产写仍属 Stage 7 及受生产写门禁约束，尚未执行。
+- 阶段状态：Stage 0 至 Stage 6 已完整通过 Codex 严格验收（统一平台内核、商品模型/非破坏迁移、Web 商品入库与远端 AI、图片管理、库存与成本/渠道分配、渠道运营与 Mercado/Paris 适配均合入 `main` 并过 Barrier）；当前进入 Stage 7 上线、迁移与整版验收（S7-01 起，0/5，未开始）。逐阶段子项进度与验收证据以根目录 `plans/evidence/v2-global-progress.md` 为唯一台账；Stage 1-6 各 Application/Infrastructure 子系统已落地实现（mutation/journal、全局锁、审计/维护门禁、Files+SQLite、库存 ledger、channel Submission/Job 等）及冻结合同见下方 §2-§5 与 `plans/` 计划，不在此重复。正式数据全量迁移、Admin `enable-writes` 与渠道生产写仍属 Stage 7 及受生产写门禁约束，尚未执行。
 
 ## 2. 目录形态与阶段状态
 
@@ -180,7 +180,7 @@ MediaBlob put/get/contains，不依赖具体文件实现或路径。
 
 ## 5. 写操作 / 确定性边界（V2）
 
-- 合同层只用 Python 标准库；S1-02 至 S1-05B 已实现 SQLite、Files、全局锁、Mutation 执行/恢复、审计与维护写门禁。Web、CLI、Worker、渠道调用与生产写仍未接入，不得提前绕过 Application Layer。
+- 合同层只用 Python 标准库；S1-02 至 S1-05B 已实现 SQLite、Files、全局锁、Mutation 执行/恢复、审计与维护写门禁；Stage 6 已落地渠道运营（Channel Application 合同、Mercado/Paris Adapter、SQLite Repository/Worker、Web/API 渠道页面）并过 Barrier（见 §1/`plans/evidence/v2-global-progress.md` §8）。生产渠道写仍属 Stage 7 受生产写门禁约束，尚未接入正式写路径，不得绕过 Application Layer。
 - 确定性代码优先；AI 只产出 Proposal 与 Derived Data；AI 永不直接修改成本/售价/库存、删除商品、执行平台 Publish/Resubmit/Update（V2 18.2）。
 - Repository/DTO 只描述合同，不把 Domain Model 直接序列化给入口（V2 5.4）。
 

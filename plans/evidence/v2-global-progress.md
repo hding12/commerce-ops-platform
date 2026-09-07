@@ -1,15 +1,15 @@
 # Commerce Ops Platform V2 全局进度
 
-> 更新时间：2026-09-07
+> 更新时间：2026-09-08
 >
 > 统计口径：只有子项经过 Codex 严格验收并合入 `main` 后才记为完成。Pi Session 的 `completed`、任务运行器的 `ready_for_codex_review`、测试代理报告均不直接计入完成。
 
 ## 1. 全局摘要
 
-- Stage Gate 能力进度：`75%`（6/8 阶段通过 Barrier）。Stage 0 至 Stage 5 已完整通过阶段 Barrier（Git 与安全基线、统一平台内核、商品模型/迁移器、Web 入库与远端 AI、图片管理、库存与成本/渠道分配）；当前进入 Stage 6 渠道运营。百分比按已过阶段累计，不因单个子项完成而虚增；Stage 6 Barrier 尚未通过，不提升至 87.5%。
-- 子项进度：`33/39`。
-- 当前阶段：Stage 6 渠道运营，`4/5`，进行中（S6-01 合同、S6-02 Mercado、S6-03 Paris、S6-04 Repository/Worker 已完成；S6-05 页面与真实组合进行中）。
-- 当前执行波次：Stage 5 库存/成本 Barrier 已通过；S6-01 至 S6-04 已收口，S6-05A/A1/B 已落页面壳与 JSON API；下一步为完成 S6-05 页面真实浏览器组合并进入 Stage 6 Barrier。
+- Stage Gate 能力进度：`87.5%`（7/8 阶段通过 Barrier）。Stage 0 至 Stage 6 已完整通过阶段 Barrier（Git 与安全基线、统一平台内核、商品模型/迁移器、Web 入库与远端 AI、图片管理、库存与成本/渠道分配、渠道运营与 Mercado/Paris 适配）；当前进入 Stage 7 上线、迁移与整版验收。百分比按已过阶段累计，不因单个子项完成而虚增。
+- 子项进度：`34/39`。
+- 当前阶段：Stage 7 上线、迁移与整版验收，`0/5`，未开始（S7-01 起）。
+- 当前执行波次：Stage 6 渠道运营 Barrier 已通过（S6-01 至 S6-05 全完成）；下一步为启动 Stage 7 S7-01 部署包。生产数据迁移、Admin `enable-writes` 与生产渠道写仍属 Stage 7、受生产写门禁约束，尚未执行。
 - 并发策略：上限 10 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
@@ -22,8 +22,8 @@
 | 3 | 商品入库与 AI | 4 | 4 | 已通过 Barrier | 无 |
 | 4 | 图片管理 | 3 | 3 | 已通过 Barrier | 无 |
 | 5 | 库存与成本 | 3 | 3 | 已通过 Barrier | 无 |
-| 6 | 渠道运营 | 5 | 4 | 进行中 | 下一步 S6-05 页面与真实组合（随后 Stage 6 Barrier） |
-| 7 | 上线、迁移与整版验收 | 5 | 0 | 未开始 | S7-01，等待 Stage 6 Barrier |
+| 6 | 渠道运营 | 5 | 5 | 已通过 Barrier | 无 |
+| 7 | 上线、迁移与整版验收 | 5 | 0 | 未开始 | S7-01（Stage 6 Barrier 已通过，可启动） |
 
 Stage 0 和 Stage 1 的子项数量已经冻结。Stage 2 至 Stage 7 的数量是当前实施计划规划值；进入对应 Stage 前可按互斥写集继续细分，细分后同步修订总数与分母，不追溯伪造历史进度。
 
@@ -114,9 +114,12 @@ Stage 5 Barrier（2026-09-07）已通过，证据：
 | S6-02 | Mercado Adapter | 已完成 | Mercado Libre V2 ChannelAdapter `b5dc493`；历史失败人工整理为确定性校验与 fixtures 已冻结 |
 | S6-03 | Paris Adapter | 已完成 | Paris/Cencosud V2 adapter `2ddf03f`；Paris 独立性修正 `97c184a`；显式 ChannelAdapter 桥 `a37e754`/`558b4ba`；单向本地 path 依赖合同 `5819c8f` |
 | S6-04 | Repository/Worker | 已完成 | migration 13 + 统一 SQLite Repository `3fec4f9`、敏感键 fail-closed `c4ff82d`；Worker 执行环与原子 finalize `e66a99e`/`15a3e6b`；ChannelStore Port 接通 migration 12/13 `624d25b`；v13 目标 guard 修复 `e2119d9` |
-| S6-05 | 渠道页面与真实组合 | 进行中 | JSON API `bcd1431`；账号级窄读 `40b7de7`；三级页面壳与 Listing Plan 四步向导前端合同 `61fbd9f`；去重 channel preflight 读 `0bbc9dd` |
+| S6-05 | 渠道页面与真实组合 | 已完成 | JSON API `bcd1431`；账号级窄读 `40b7de7`；三级页面壳与 Listing Plan 四步向导前端合同 `61fbd9f`；去重 channel preflight 读 `0bbc9dd`；真实 SQLite+Worker 组合、ChannelReadServices、AI 类目搜索词建议与 PlanChecks、浏览器发现修复（见下方 Stage 6 Barrier 记录） |
 
-Stage 6 Barrier 尚未通过：S6-05 真实浏览器组合（双 Adapter/fake server、浏览器、全量 Barrier）完成后 Stage Gate 才累计至 87.5%。
+Stage 6 Barrier（2026-09-08）已通过，证据：
+- 平台全量 `5782 passed / 1 skipped / 2 warnings`；安全测试 `49 passed`；既有 Mercado `250 passed`、Paris `310 passed`、跨 Adapter bridge `33 passed` 证据可复用。唯一 skip 是同进程内已导入 infrastructure/web/cli 的既有导入顺序用例，**不是渠道缺口**。
+- 真实浏览器（临时数据根 + 真实 SQLite/Application/Worker + fake 外部 Adapter，无生产渠道写入）验收完成：成功确认 Job，刷新后 Job 状态同步持久化；库存不足即时阻断且不产生 Job；失败/未知/阻断记录；成功/失败详情区分；无 external ID 记录不展示伪造详情；历史 snapshot 语义（明确标注为历史时间而非伪装实时）；Viewer/Editor/Publisher 权限（Viewer 可看不可发布、Editor 可编辑不可 Publish/Resubmit、Publisher 才能触发生产动作）；Editor 保存 CLP 售价后刷新仍持久化。
+- 浏览器验收发现并修复：无 external ID 的成功 Job 详情不伪造；价格/库存采用整数提交避免小数误差；表单校验即时反馈；确认弹窗的状态与后端最终状态同步。阶段收尾共含 3 个修复 Session（并行处理）+ 真实浏览器发现后补齐；全部完成验收。首次全量回归中的失败均为既有或基线口径，不作为 Stage 6 行为回归。
 
 ## 9. 更新规则
 
