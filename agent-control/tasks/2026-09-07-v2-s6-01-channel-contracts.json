@@ -1,0 +1,47 @@
+{
+  "task_id": "2026-09-07-v2-s6-01-channel-contracts",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-01-channel-contracts",
+  "objective": "提前冻结 V2 S6-01 Channel Application 纯合同：多 Channel Account、CLP 售价历史、Listing Plan/Member、Channel Listing、Submission/Attempt/Job、Observed Snapshot、Adapter Port、错误分类与状态机，为 Mercado/Paris/Worker 并行实现提供稳定边界。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/**",
+    "commerce-ops/tests/test_channel_contracts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/inventory/**",
+    "commerce-ops/src/commerce_ops/application/product/**",
+    "commerce-ops/src/commerce_ops/application/contracts/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s601-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s601-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s601-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_channel_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增 commerce_ops.application.channel 私有窄公共面；仅标准库和既有 Application 合同，无 SQLite/HTTP/文件/AI/渠道 SDK IO，不从 commerce_ops.application 或包根扩大导出。实现保持最小充分，避免把全部业务写进单个巨型文件。",
+    "ChannelAccount 表示同一内部经营主体下多个外部卖家账号，字段至少含 channel、channel_account_key、display_name、status、credential_ref、config_profile；credential_ref 仅不透明引用，合同与 repr/public 输出不得承载 secret。首版 channel 精确支持 mercado_libre 与 paris，禁止 tenant_id。",
+    "ChannelPriceRecord 粒度为 internal_sku + channel_account_key + CLP，正整数、追加式历史、无 update/delete；AI 不得生成/修改价格。",
+    "ListingPlan 限单 Product，保存 source_revision_id、单一账号、用户选择的 ONE_LISTING_WITH_VARIATIONS 或 ONE_LISTING_PER_SKU、member SKU、类目/内容/属性/描述、hero 版本与顺序、每 SKU 正整数售价/发布数量/units_per_sale、账号配置快照、adapter/rules/schema 版本、验证结果与时间。确认后快照不可变，payload 使用严格 canonical JSON bytes + SHA-256；数值只来自确定性正式数据和用户操作，AI 只可建议类目搜索词/内容且不能提供正式 category ID。",
+    "Listing/Member 使用稳定内部身份并保留 product_key、variant_key、internal_sku、seller_sku、external listing/variant id；外部删除后重发必须新 listing_key + supersedes_listing_key，不覆盖历史身份。",
+    "冻结 Plan/Submission/Attempt/Job 状态与允许迁移：Submission DRAFT→QUEUED→SENDING→SUCCEEDED|FAILED|UNKNOWN，UNKNOWN→RECONCILING→SUCCEEDED|FAILED|NEEDS_REVIEW；DRAFT 可删，CONFIRMED/QUEUED/BLOCKED 可取消，SENDING/UNKNOWN/SUCCEEDED 不可取消。状态变化返回新不可变 DTO，非法迁移 fail-closed。",
+    "Submission 冻结 payload 与 hash，Attempt 追加式；明确失败不自动重试，超时/断线/响应解析失败统一 UNKNOWN，禁止自动重发。错误分类至少区分 SKU/Listing 局部与账号/鉴权/限流/渠道不可用全局；无法分类按全局风险。请求/响应只允许脱敏快照和白名单 header。",
+    "ObservedSnapshot 仅保存最近一次成功观测值和时间，是可丢弃查询缓存；QueryResult 必须独立返回 query_status 与 snapshot。本次失败时可携带旧 snapshot 但明确 stale/history 时间；无历史则 None，不能把历史伪装实时，也不写回 Product/价格/库存。",
+    "定义窄 ChannelAdapter Port：轻量账号检查、类目/属性实时查询、最终 preflight、publish/update/sync/read listing；输入输出均为纯 DTO。Adapter 不决定组合方式、售价、库存、发布，不读取 Repository。定义最小 InventoryAvailability Port/DTO 仅供发送前检查可用基础件数，不导入 S5 具体模块。",
+    "Viewer 可 read/channel.sync 但无 publish；Editor 可创建/编辑草稿和价格但无 channel.publish；仅 Publisher/Admin 可确认发布/重提。合同 helper 必须以 ExecutionContext capability 显式校验，不能只靠 UI。",
+    "测试覆盖不可变性、严格 token/时区/CLP/bool、单 Product 与 member 唯一、units_per_sale、payload hash、状态迁移/取消、UNKNOWN、snapshot 成功/失败历史语义、错误 scope、Protocol runtime check、角色能力与敏感字段缺席；代表性正反例即可，不做 fuzz。",
+    "仅生成一个 allowlist 提交，报告测试退出码、越界及未读取敏感/正式运行态声明。"
+  ]
+}
