@@ -143,7 +143,11 @@ def _entries_of(directory: str) -> list[str]:
 
 
 def _read_regular_bytes(path: str, *, what: str) -> bytes:
-    """O_NOFOLLOW 读取常规文件全部字节；缺失/非常规/IO 失败 → corrupt_backup。"""
+    """O_NOFOLLOW 读取常规文件全部字节；失败 → 稳定 ``storage_failure`` 内部错误。
+
+    非 bytes 目标（目录/符号链接/FIFO 等，含打开与分类之间的竞态换型）一律
+    fail-closed，**不** ``from`` 引用任何 except 局部变量。
+    """
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -157,7 +161,7 @@ def _read_regular_bytes(path: str, *, what: str) -> bytes:
         except OSError as exc:
             raise _storage_error() from exc
         if not stat.S_ISREG(mode):
-            raise _storage_error() from exc
+            raise _storage_error() from None
         chunks: list[bytes] = []
         while True:
             try:

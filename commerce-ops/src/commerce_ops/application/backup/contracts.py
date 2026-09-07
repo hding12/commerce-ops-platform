@@ -636,8 +636,10 @@ class BackupManifest:
 
     - ``files`` 只锚定 payload（db + revisions + media-blobs），**不含**
       ``verify-report.json``（其完整性由可重算等价性证明保证，无循环）。
-    - ``canonical_bytes`` 是 manifest 的自校验字节（``manifest.sha256`` 即其哈希）；
-      对重复内容比较用 ``equivalence_bytes``（剔除运行观测字段 ``created_at``）。
+    - ``canonical_bytes`` 是 manifest 的自校验字节（``manifest.sha256`` 即其哈希）。
+      幂等判定（§4.3）只认**字面完全一致**：同 ``backup_id`` 已存在且
+      ``manifest.sha256`` 与本次候选完全相同才幂等 no-op；manifest 含
+      ``created_at``，因此同 id 不同创建时刻的候选即视为不同内容。
     """
 
     schema_version: int
@@ -722,16 +724,6 @@ class BackupManifest:
     def sha256(self) -> str:
         """``manifest.sha256`` 的锚定值：manifest canonical 字节的 SHA-256。"""
         return sha256_hex(self.canonical_bytes)
-
-    def equivalence_bytes(self) -> bytes:
-        """内容等价字节：去掉每次运行都会变化的 ``created_at`` 后的 canonical 字节。
-
-        幂等判定（§4.3）用：同 backup_id 已存在的备份只有当其 payload/元数据
-        与本次将生成的完全一致（仅 created_at 允许不同）时才是幂等 no-op。
-        """
-        payload = dict(self.to_jsonable())
-        payload.pop("created_at", None)
-        return canonical_json_bytes(payload)
 
     # ------------------------------------------------------------ 解析
 

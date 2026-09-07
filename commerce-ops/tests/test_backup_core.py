@@ -6,7 +6,8 @@
 - 成功：合成数据根（多个 Revision + media blobs + 无主 blob）备份 → 自动 verify
   通过 → 独立 ``verify_backup`` 与落盘 verify-report 逐字节一致；重复 verify 字节
   一致且备份目录零写（内容/mtime 不变）。
-- 幂等/冲突：同 backup_id 重复创建 → 幂等 no-op 零写；内容变化 → ``backup_exists``
+- 幂等/冲突：同 backup_id 且 manifest.sha256 完全相同（同 occurred_at + 同内容）
+  → 幂等 no-op 零写；同 id 但 occurred_at 不同或内容变化 → ``backup_exists``
   冲突且不覆盖既有备份。
 - 前置阻断：锁等待超时（``wait_timeout``）、非终态行（``recovery_required`` /
   ``in_flight_work``）、DB 侧车（``db_sidecar_present``）、源符号链接/未知内容
@@ -506,7 +507,11 @@ def sqlite_db_of(path: Path) -> SQLiteDatabase:
 
 
 class TestIdempotencyConflict:
-    def test_repeated_backup_id_is_idempotent_noop_zero_write(self, stack: Stack) -> None:
+    def test_repeated_backup_id_same_manifest_is_idempotent_noop_zero_write(
+        self, stack: Stack
+    ) -> None:
+        """§4.3：同 backup_id 且 manifest.sha256 完全相同（同 occurred_at + 同内容）
+        → 幂等 no-op，零写既有备份。"""
         _seed_default(stack)
         first = stack.service.create(
             _cli(),
@@ -517,11 +522,12 @@ class TestIdempotencyConflict:
         )
         backup_root = Path(first.backup_dir)
         before = _tree_snapshot(backup_root)
+        # 同一逻辑请求重试：同一 backup_id + 同一 occurred_at（manifest 逐字节一致）。
         second = stack.service.create(
             _cli(),
             backup_dir=str(stack.backups_dir),
             backup_id="bck-reuse-001",
-            occurred_at=_at(200),
+            occurred_at=_at(100),
             event_id="evt-reuse-002",
         )
         assert second.status == "idempotent_noop"
@@ -530,6 +536,32 @@ class TestIdempotencyConflict:
         # 零写：既有备份内容/mtime 完全不变；没有重复目录或残留 staging。
         assert _tree_snapshot(backup_root) == before
         assert _top_entries(stack.backups_dir) == {"bck-reuse-001"}
+
+    def test_same_backup_id_different_occurred_at_is_not_idempotent(self, stack: Stack) -> None:
+        """§4.3：manifest 含 created_at；同 backup_id + 同内容但不同 occurred_at
+        → manifest 不同（manifest.sha256 不同）→ backup_exists，绝不覆盖。"""
+        _seed_default(stack)
+        first = stack.service.create(
+            _cli(),
+            backup_dir=str(stack.backups_dir),
+            backup_id="bck-time-001",
+            occurred_at=_at(100),
+            event_id="evt-time-001",
+        )
+        backup_root = Path(first.backup_dir)
+        before = _tree_snapshot(backup_root)
+        with pytest.raises(ConflictError) as caught:
+            stack.service.create(
+                _cli(),
+                backup_dir=str(stack.backups_dir),
+                backup_id="bck-time-001",
+                occurred_at=_at(200),
+                event_id="evt-time-002",
+            )
+        assert _reason(caught.value) == "backup_exists"
+        # 绝不覆盖：既有备份原样，无残留 staging / 新目录。
+        assert _tree_snapshot(backup_root) == before
+        assert _top_entries(stack.backups_dir) == {"bck-time-001"}
 
     def test_same_backup_id_with_changed_content_conflicts_without_overwrite(
         self, stack: Stack
@@ -1024,6 +1056,32 @@ class TestVerifyFailClosed:
         with pytest.raises(CommerceOpsError) as caught:
             verify_backup(stack.backups_dir / "bogus")
         assert _reason(caught.value) == "corrupt_backup"
+
+
+class TestVerifyReadPrimitive:
+    def test_read_regular_bytes_rejects_non_regular_target(self, stack: Stack) -> None:
+        """反例：_read_regular_bytes 遇到非普通文件目标（目录）必须稳定 fail-closed
+        （internal_error/storage_failure），不得引用未定义 except 变量（修复验收）。"""
+        from commerce_ops.application.backup import verify as verify_module
+
+        directory = stack.base / "non-regular-target"
+        directory.mkdir()
+        with pytest.raises(CommerceOpsError) as caught:
+            verify_module._read_regular_bytes(str(directory), what="directory-target")
+        assert caught.value.code is ErrorCode.INTERNAL_ERROR
+        assert caught.value.details.get("reason") == "storage_failure"
+
+    def test_read_regular_bytes_rejects_symlink_target(self, stack: Stack) -> None:
+        """符号链接目标：O_NOFOLLOW 打开失败或类型不符 → 稳定 storage_failure。"""
+        from commerce_ops.application.backup import verify as verify_module
+
+        payload = stack.base / "payload.txt"
+        payload.write_text("hello")
+        link = stack.base / "payload-link"
+        os.symlink(payload, link)
+        with pytest.raises(CommerceOpsError) as caught:
+            verify_module._read_regular_bytes(str(link), what="symlink-target")
+        assert caught.value.code is ErrorCode.INTERNAL_ERROR
 
 
 # ---------------------------------------------------------------------------

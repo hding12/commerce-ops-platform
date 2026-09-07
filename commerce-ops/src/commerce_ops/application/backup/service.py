@@ -21,11 +21,17 @@
   - ``in_flight_work``：``channel_jobs.status IN ('pending','running')``、
     ``submissions.status IN ('queued','sending','reconciling')``（先停止 Worker 并
     让在途作业收敛）；
-  - 交互态草稿（intake_sessions、hero/gallery/listing 草稿等）与终态台账不属
-    非终态集合：备份按原样捕获静止快照，不影响权威数据一致性。
-- 幂等/冲突（§4.3）：同 ``backup_id`` 已存在且 manifest 内容等价（仅剔除运行观测
-  字段 ``created_at`` 后 canonical 字节一致）→ 幂等 no-op 零写返回既有备份；已存在
-  但内容不同/无法验证 → ``ConflictError``（``backup_exists``），绝不覆盖。
+  - 无需新增其它表：``product_apply_intents`` / ``product_initial_hero_intents`` /
+    ``mutation_intents`` 等不可变 intent 与 ``mutation_journal`` 一一对应，其
+    in-flight 语义由 ``mutation_journal.pending`` 覆盖；``submission_attempts`` /
+    ``media_mutations`` 是纯终态台账（无 pending 行）；交互态草稿
+    （intake_sessions、hero/gallery/listing 草稿、reallocation 计划等）不属非终态
+    集合：备份按原样捕获静止快照，不影响权威数据一致性。
+- 幂等/冲突（§4.3，**字面完全一致**）：同 ``backup_id`` 已存在且其
+  ``manifest.sha256`` 与本次候选**完全相同**（manifest canonical 字节逐字节一致，
+  含 ``created_at``）→ 幂等 no-op 零写返回既有备份；已存在但
+  ``manifest.sha256`` 不同（含同一备份目录内容但创建时刻不同）或无法验证 →
+  ``ConflictError``（``backup_exists``），绝不覆盖。
 - 审计（§3.2 证据面）：每次尝试经显式注入的管理审计端口追加一条（action
   ``backup.create``、object_type ``backup``、object_id=backup_id）；审计可用性不是
   前置条件——未注入时照常执行。失败路径的审计追加为 best-effort（绝不掩盖原始
@@ -928,9 +934,9 @@ class BackupCreateService:
         """幂等/冲突判定 → 写锚点 → 自动 verify → 落 verify-report → 原子提升。"""
         final_exists = _ls_kind(final_root) != "missing"
         if final_exists:
-            existing_sha = self._existing_backup_equivalent(final_root, manifest)
+            existing_sha = self._existing_backup_matches(final_root, manifest)
             if existing_sha is not None:
-                # 幂等 no-op：零写最终目录，返回既有备份（锚点是既有 manifest 的 sha）。
+                # 幂等 no-op（§4.3）：既有 manifest.sha256 与候选完全相同 → 零写。
                 _remove_staging_tree(staging_root)
                 return self._noop_result(final_root, manifest, existing_sha)
             raise ConflictError(
@@ -970,8 +976,15 @@ class BackupCreateService:
             verify_report_sha256=sha256_hex(report.canonical_bytes),
         )
 
-    def _existing_backup_equivalent(self, final_root: str, manifest: BackupManifest) -> str | None:
-        """同 backup_id 已存在时判定「内容等价」；等价返回既有 manifest 的 sha256，否则 None。"""
+    def _existing_backup_matches(self, final_root: str, manifest: BackupManifest) -> str | None:
+        """同 backup_id 已存在时的 §4.3 判定：既有 ``manifest.sha256``（= manifest
+        canonical 字节的 sha，含 ``created_at``）与候选完全一致才返回既有锚点，
+        否则 None（→ ``backup_exists`` 冲突，绝不覆盖）。
+
+        先验证既有 manifest.json 字节与其 manifest.sha256 自洽（不可验证 → None），
+        再比较既有锚点与候选 ``manifest.sha256`` 字面一致；同 id 不同创建时刻的
+        候选因 ``created_at`` 在 manifest 内而必然不同 → 冲突。
+        """
         manifest_path = os.path.join(final_root, MANIFEST_FILENAME)
         sha_path = os.path.join(final_root, MANIFEST_SHA256_FILENAME)
         report_path = os.path.join(final_root, VERIFY_REPORT_FILENAME)
@@ -983,12 +996,15 @@ class BackupCreateService:
             existing_bytes = read_regular_file(manifest_path)
             existing_sha_bytes = read_regular_file(sha_path)
             existing_sha = existing_sha_bytes.decode("ascii", errors="strict").strip()
+            if len(existing_sha) != 64 or any(
+                ch not in "0123456789abcdef" for ch in existing_sha
+            ):
+                return None
             if sha256_hex(existing_bytes) != existing_sha:
                 return None
-            existing = BackupManifest.parse_bytes(existing_bytes)
-        except (CommerceOpsError, ValueError, TypeError):
+        except (CommerceOpsError, ValueError):
             return None
-        if existing.equivalence_bytes() != manifest.equivalence_bytes():
+        if existing_sha != manifest.sha256:
             return None
         return existing_sha
 
