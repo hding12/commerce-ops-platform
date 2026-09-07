@@ -52,9 +52,11 @@ dev = [
 "commerce_ops.web" = ["templates/*.html", "static/css/*.css", "static/js/*.js"]
 
 [project.scripts]
-# V2 统一 CLI 面在后续阶段落地（见 plans/2026-09-02-commerce-ops-platform-v2-implementation.md S7-01）；
-# S1-01 只冻结合同层与配置，不暴露可执行命令。
-# commerce-ops = "commerce_ops.cli.main:main"
+# S7-01 A1：统一 commerce-ops CLI 骨架注册 console script。只注册根/帮助/版本与
+# 可组合接线机制，本期不注册任何未实现叶子（web/worker/system/user/deploy/
+# backup/restore/migration 由后续子项接线），不创建 system enable-writes，也不
+# 添加 product/intake/inventory/channel 运营叶子。入口本身零 env/文件/网络副作用。
+commerce-ops = "commerce_ops.cli.main:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
