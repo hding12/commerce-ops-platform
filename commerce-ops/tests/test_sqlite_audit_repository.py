@@ -23,6 +23,7 @@ from commerce_ops.application.contracts.errors import (
     ConfigurationError,
     ErrorCode,
     InvalidArgumentError,
+    InvalidStateError,
 )
 from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
 from commerce_ops.infrastructure.sqlite import SQLiteDatabase
@@ -121,6 +122,198 @@ def test_append_conflict_rolls_back_leaving_no_partial_state(repo) -> None:
     # 失败后同一数据库可继续正常写入（无残留锁/半状态）
     audit.append(_event(event_id="evt-2", occurred_at=_at(3)))
     assert audit.get("evt-2") == _event(event_id="evt-2", occurred_at=_at(3))
+
+
+# ------------------------------------------------------------ 事务内 append_locked
+
+
+def test_append_locked_rejects_connection_without_transaction(repo) -> None:
+    """原语要求连接当前处于显式事务：非事务调用一律稳定拒绝且零写入。"""
+    database, audit = repo
+    conn = database.connect()
+    try:
+        with pytest.raises(InvalidStateError) as exc_info:
+            audit.append_locked(conn, _event(event_id="evt-notx"))
+        assert exc_info.value.code is ErrorCode.INVALID_STATE
+        assert exc_info.value.details == {"reason": "no_active_transaction"}
+        assert not conn.in_transaction  # 拒绝后无悬挂事务
+        # 被拒调用零写入
+        assert audit.get("evt-notx") is None
+        # 同一连接随后仍可正常开启事务写入
+        with database.transaction(conn):
+            audit.append_locked(conn, _event(event_id="evt-yes", occurred_at=_at(1)))
+        assert audit.get("evt-yes") == _event(event_id="evt-yes", occurred_at=_at(1))
+    finally:
+        conn.close()
+
+
+def test_append_locked_rejects_non_connection(repo) -> None:
+    _, audit = repo
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        audit.append_locked(object(), _event())  # type: ignore[arg-type]
+    assert exc_info.value.details == {"field": "conn", "reason": "invalid_type"}
+
+
+def test_append_locked_rejects_non_audit_event(repo) -> None:
+    """事务内同样执行与 append 完全相同的严格类型校验。"""
+    database, audit = repo
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            with pytest.raises(InvalidArgumentError) as exc_info:
+                audit.append_locked(conn, object())  # type: ignore[arg-type]
+            assert exc_info.value.details == {"field": "event", "reason": "invalid_type"}
+    finally:
+        conn.close()
+
+
+def test_append_locked_commits_with_outer_transaction(repo) -> None:
+    """外部事务内多次 append_locked：随外层 COMMIT 一并可见；原语自身不提交。"""
+    database, audit = repo
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            audit.append_locked(conn, _event(event_id="evt-l1", occurred_at=_at(1)))
+            assert conn.in_transaction  # 原语不提交连接
+            audit.append_locked(conn, _event(event_id="evt-l2", occurred_at=_at(2)))
+            assert conn.in_transaction
+        assert not conn.in_transaction  # 提交由外层事务控制
+    finally:
+        conn.close()
+    assert audit.get("evt-l1") == _event(event_id="evt-l1", occurred_at=_at(1))
+    assert audit.get("evt-l2") == _event(event_id="evt-l2", occurred_at=_at(2))
+
+
+def test_append_locked_outer_failure_rolls_back_everything(repo) -> None:
+    """外层异常整体回滚：原语写入不残留，已提交基线不受影响。"""
+    database, audit = repo
+    audit.append(_event(event_id="evt-baseline", occurred_at=_at(1)))
+    conn = database.connect()
+    try:
+        with pytest.raises(RuntimeError):
+            with database.transaction(conn):
+                audit.append_locked(conn, _event(event_id="evt-a", occurred_at=_at(2)))
+                audit.append_locked(conn, _event(event_id="evt-b", occurred_at=_at(3)))
+                raise RuntimeError("outer failure")
+        assert not conn.in_transaction  # 无悬挂事务
+    finally:
+        conn.close()
+    assert audit.get("evt-a") is None
+    assert audit.get("evt-b") is None
+    assert audit.get("evt-baseline") == _event(event_id="evt-baseline", occurred_at=_at(1))
+
+
+def test_append_locked_duplicate_event_id_raises_conflict(repo) -> None:
+    """重复 event_id（外部已提交 / 同事务内自重复）一律稳定 ConflictError。"""
+    database, audit = repo
+    audit.append(_event(event_id="evt-dup", occurred_at=_at(1), change_summary={"v": 1}))
+    conn = database.connect()
+    try:
+        with pytest.raises(ConflictError) as exc_info:
+            with database.transaction(conn):
+                audit.append_locked(
+                    conn,
+                    _event(event_id="evt-dup", occurred_at=_at(2), change_summary={"v": 2}),
+                )
+        error = exc_info.value
+        assert error.code is ErrorCode.CONFLICT
+        assert error.details == {"reason": "duplicate_event_id"}
+        _assert_public_safe(error, database)
+        assert not conn.in_transaction  # 冲突整体回滚、无悬挂事务
+        # 同事务内自重复同样拒绝且整体回滚（追加式日志不做幂等重放）
+        with pytest.raises(ConflictError):
+            with database.transaction(conn):
+                audit.append_locked(conn, _event(event_id="evt-inner"))
+                audit.append_locked(conn, _event(event_id="evt-inner"))
+        assert audit.get("evt-inner") is None
+    finally:
+        conn.close()
+    assert audit.get("evt-dup") == _event(
+        event_id="evt-dup", occurred_at=_at(1), change_summary={"v": 1}
+    )
+
+
+def test_append_locked_encoding_failure_writes_nothing(repo, monkeypatch) -> None:
+    """canonical 编码失败：稳定 encoding_failed、零写入、外层事务整体回滚。"""
+    database, audit = repo
+
+    def _fail_dumps(*args: object, **kwargs: object) -> str:
+        raise ValueError("injected encoding failure")
+
+    monkeypatch.setattr(json, "dumps", _fail_dumps)
+    conn = database.connect()
+    try:
+        with pytest.raises(ConfigurationError) as exc_info:
+            with database.transaction(conn):
+                audit.append_locked(conn, _event(event_id="evt-enc"))
+        assert exc_info.value.code is ErrorCode.CONFIGURATION
+        assert exc_info.value.details == {"reason": "encoding_failed"}
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+    assert audit.get("evt-enc") is None
+
+
+def test_append_encoding_failure_writes_nothing_and_recovers(repo, monkeypatch) -> None:
+    """append 委托同一编码路径：编码失败零写入，恢复后独立事务可继续。"""
+    database, audit = repo
+
+    def _fail_dumps(*args: object, **kwargs: object) -> str:
+        raise ValueError("injected encoding failure")
+
+    with monkeypatch.context() as context:
+        context.setattr(json, "dumps", _fail_dumps)
+        with pytest.raises(ConfigurationError) as exc_info:
+            audit.append(_event(event_id="evt-enc2"))
+        assert exc_info.value.code is ErrorCode.CONFIGURATION
+        assert exc_info.value.details == {"reason": "encoding_failed"}
+        assert audit.get("evt-enc2") is None
+    # 编码路径恢复后可继续正常追加
+    audit.append(_event(event_id="evt-after", occurred_at=_at(1)))
+    assert audit.get("evt-after") == _event(event_id="evt-after", occurred_at=_at(1))
+
+
+def test_append_locked_row_is_identical_to_append(repo) -> None:
+    """append 与 append_locked 落库行逐列一致（单一编码路径，无两套漂移编码）。"""
+    database, audit = repo
+    summary = {"n": [1, {"k": "v"}], "ok": True, "price": 4990}
+    locked_event = _event(
+        event_id="evt-locked", occurred_at=_at(7), change_summary=summary, reason="motivo"
+    )
+    plain_event = _event(
+        event_id="evt-plain", occurred_at=_at(7), change_summary=summary, reason="motivo"
+    )
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            audit.append_locked(conn, locked_event)
+    finally:
+        conn.close()
+    audit.append(plain_event)
+    raw = _raw(database)
+    try:
+        columns = (
+            "actor, source, request_id, triggered_by, action, object_type,"
+            " object_id, change_summary, result, reason, occurred_at"
+        )
+        locked = raw.execute(
+            f"SELECT {columns} FROM audit_events WHERE event_id = 'evt-locked'"
+        ).fetchone()
+        plain = raw.execute(
+            f"SELECT {columns} FROM audit_events WHERE event_id = 'evt-plain'"
+        ).fetchone()
+    finally:
+        raw.close()
+    assert locked == plain
+    assert audit.get("evt-locked") == locked_event
+    assert audit.get("evt-plain") == plain_event
+    # 原语写入的行可被 list 确定性读回（排序/解码路径不受影响）
+    listed = [
+        event.event_id
+        for event in audit.list(limit=10)
+        if event.event_id in {"evt-locked", "evt-plain"}
+    ]
+    assert listed == ["evt-plain", "evt-locked"]
 
 
 # ------------------------------------------------------------ append / get
