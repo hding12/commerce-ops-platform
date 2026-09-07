@@ -1,0 +1,31 @@
+{
+  "task_id": "2026-09-08-v2-s6-barrier-progress",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s6-barrier-progress",
+  "objective": "把已由 Codex 严格验收通过的 Stage 6 Barrier 结果同步到 V2 权威进度台账、实施计划现状和 commerce-ops 协作说明，明确下一阶段为 Stage 7。",
+  "mode": "implementation",
+  "thinking": "off",
+  "allowed_write_paths": [
+    "plans/evidence/v2-global-progress.md",
+    "plans/2026-09-02-commerce-ops-platform-v2-implementation.md",
+    "commerce-ops/AGENTS.md"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/**",
+    "workspace/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "rg -n '87.5%|34/39|Stage 6 Barrier|5782 passed|Stage 7' plans/evidence/v2-global-progress.md plans/2026-09-02-commerce-ops-platform-v2-implementation.md commerce-ops/AGENTS.md",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "全局摘要与表格统一更新为 Stage Gate 87.5%（7/8）、子项 34/39、Stage 6 5/5 已通过 Barrier、当前进入 Stage 7 0/5；不得改动已冻结的 39 个顶层子项分母。",
+    "S6-05 标为已完成，最小充分概述页面/API/真实 SQLite+Worker 组合、ChannelReadServices、AI 类目搜索词建议、PlanChecks，以及浏览器验收发现并修复的无 external ID、整数提交、校验即时反馈和确认状态同步问题。",
+    "Stage 6 Barrier 证据准确记录：平台全量 5782 passed / 1 skipped / 2 warnings，安全测试 49 passed；既有 Mercado 250 passed、Paris 310 passed、跨 Adapter bridge 33 passed 证据可复用；唯一 skip 是同进程已导入 infrastructure/web/cli 的既有导入顺序用例，不是渠道缺口。",
+    "真实浏览器证据概述成功确认 Job、刷新持久化、库存不足即时阻断且无 Job、失败/未知/阻断记录、无 external ID 详情、历史快照语义、Viewer/Editor/Publisher 权限及 Editor CLP 售价持久化；明确全程为临时数据根、真实 SQLite/Application/Worker + fake 外部 Adapter，无生产渠道写入。",
+    "实施计划立即下一步与 commerce-ops 阶段状态同步为 Stage 7；生产迁移、enable-writes 和生产渠道写仍未执行且继续受门禁约束。只生成一个 allowlist 提交。"
+  ]
+}
