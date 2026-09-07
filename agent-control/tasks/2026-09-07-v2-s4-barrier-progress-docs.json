@@ -1,0 +1,35 @@
+{
+  "task_id": "2026-09-07-v2-s4-barrier-progress-docs",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-barrier-progress-docs",
+  "objective": "在 Stage 4 Barrier 严格验收通过后，同步 V2 权威实施计划、全局进度台账与 commerce-ops 组合根阶段状态，记录最小充分的验收证据与失败修复事实。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "plans/2026-09-02-commerce-ops-platform-v2-implementation.md",
+    "plans/evidence/v2-global-progress.md",
+    "commerce-ops/AGENTS.md"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/**",
+    "product-core/**",
+    "product-ingest/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "rg -n '62.5%|26/39|Stage 4|S4-02|S4-03|4638 passed|131 passed|49 passed' plans/2026-09-02-commerce-ops-platform-v2-implementation.md plans/evidence/v2-global-progress.md commerce-ops/AGENTS.md",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "全局进度更新日期为 2026-09-07；Stage Gate 为 62.5%，子项为 26/39，Stage 4 为 3/3 且已通过 Barrier，当前下一阶段为 S5-01。",
+    "S4-02 与 S4-03 标记完成，并按能力层级概述 Application/API/SQLite/页面/浏览器 fixture，不罗列所有任务合同提交。",
+    "记录 Stage 4 Barrier 证据：commerce-ops 4638 passed、product-core 媒体核心 131 passed、安全扫描 49 passed、真实浏览器完成详情图短拖/快速松手/跨卡片/手柄/刷新持久化/立即替换/失败回滚/应用到全部，以及主图命名版本和 Viewer/Editor 权限验证。",
+    "记录首次平台全量测试曾因 intake 集成栈硬编码迁移 1-8 出现 9 个失败，其余 4629 通过；修复为从权威迁移注册表派生后 9 个定向及 4638 全量通过，明确不是业务行为回归。",
+    "commerce-ops/AGENTS.md 只更新过期阶段状态，说明 Stage 0-4 已完成、下一阶段 Stage 5；不改架构合同和协作规则。",
+    "实施计划立即下一步段落同步为 Stage 4 已通过和 S5-01 开始；保留 AI 禁止决定价格/库存/成本/发布的约束。",
+    "仅生成一个 allowlist 提交，文档中文且不包含真实凭证、店铺数据或生产路径内容。"
+  ]
+}
