@@ -988,3 +988,78 @@ def test_js_time_bytes_and_gallery_usage_filter(facts: dict[str, Any]) -> None:
     assert used["unique"] is True
     g = facts["galleryFilter"]
     assert g["all"] == 2 and g["used"] == 2 and g["unused"] == 0
+
+
+# ================================================================ 源码级回归（媒体控件生命周期 S4-03B）
+
+def test_media_js_detail_style_select_enables_on_active_styles() -> None:
+    """款式选择器：载入成功且有活动款式 → 移除 disabled 与 aria-busy；无活动款式 →
+    保持 disabled 并显示明确空态；选项与 change 监听只构建一次（mdPopulated 守卫）。"""
+    src = _code_only()
+    # 模板初始为 disabled + aria-busy：载入结束必须二者都处理
+    assert 'select.removeAttribute("aria-busy")' in src
+    assert "select.disabled = false;" in src          # 有活动款式 → 启用
+    assert "select.disabled = true;" in src           # 无活动款式 → 保持不可写
+    # 无活动款式时不残留“载入中”占位，给出明确空态文案
+    assert "无活动款式或变体" in src
+    # 重复 refreshAll / renderDetailPanel 不得重复建项 / 重复绑 change
+    assert 'select.dataset.mdPopulated = "1";' in src
+    assert "if (select.dataset.mdPopulated) return;" in src
+    # 选择器 value 随当前变体的款式同步
+    assert "styleSelect.value = variant.style_value" in src
+
+
+def test_media_js_detail_actions_preserve_controls_lifecycle() -> None:
+    """详情编辑操作区：不得因清空 #detail-actions 永久移除 #detail-add-input /
+    #detail-apply-all；编辑角色重渲染见同一组控件（mdBound 守卫防重复），Viewer 不出现写控件，
+    “应用到全部”是真实 type=button 且保存中禁用。"""
+    src = _code_only()
+    # 不再整块清空 #detail-actions（旧实现因此永久丢掉 add/apply 容器）
+    assert "clearNode(actions)" not in src
+    # 冻结容器在编辑操作区渲染中显式保留 / 显隐，而非删除重建
+    assert 'getElementById("detail-add-input")' in src
+    assert 'getElementById("detail-apply-all")' in src
+    # 添加控件容器自身加 mdBound 守卫（重复渲染不重复创建控件）
+    assert "addInput.dataset.mdBound" in src
+    assert 'addInput.dataset.mdBound = "1"' in src
+    assert "if (addInput.dataset.mdBound) return;" in src
+    # “应用到全部”容器同样 mdBound 守卫 + 真实 type=button
+    assert "host.dataset.mdBound" in src
+    assert 'host.dataset.mdBound = "1"' in src
+    assert "if (host.dataset.mdBound) return;" in src
+    assert '"md-primary md-apply-all"' in src
+    assert 'btn.addEventListener("click", () => applyToAllClicked())' in src
+    # 非编辑角色 / 空态：隐藏写控件，不把它们当作授权实现
+    assert "addHost.hidden = true" in src
+    assert "applyHost.hidden = true" in src
+    assert "addHost.hidden = false" in src
+    assert "applyHost.hidden = false" in src
+    # 写队列保存中（busy）禁用“应用到全部”按钮；写结束 paintBusy 恢复
+    assert "btn.disabled = isBusy()" in src
+
+
+def test_media_js_detail_viewer_has_no_write_controls_and_no_div_disabled() -> None:
+    """Viewer 不出现写控件；禁止用容器 div 的 disabled / click 充当授权或交互实现。"""
+    src = _code_only()
+    # 不再对 #detail-apply-all / #detail-add-input 容器 div 直接设 disabled 或绑 click
+    assert "applyAll.disabled" not in src
+    assert 'addEventListener("click", () => applyToAllClicked())' in src
+    # 编辑操作区里，只有（canWrite && 有活动变体 && 有当前变体）才展示写控件
+    assert "!!state.canWrite && actives.length > 0 && !!variant" in src
+    # 写按钮都在 if (addHost)/(applyHost) 内按需绑定，阅读与空态不进入
+    assert "bindAddInput();" in src
+    assert "ensureApplyAllButton();" in src
+
+
+def test_media_js_load_identity_and_controls_busy_reset() -> None:
+    """加载态无障碍复位：#product-identity 的 aria-busy 成功/失败都结束；失败只留错误事实
+    不伪装就绪；款式选择器 aria-busy 也随载入结束移除。"""
+    src = _code_only()
+    # 身份栏 aria-busy 复位
+    assert 'getElementById("product-identity")' in src
+    assert 'identity.removeAttribute("aria-busy")' in src
+    # 失败路径不伪装就绪：保留错误提示，不调用 renderIdentity 的“已就绪”
+    assert "liveStatus(\"出错了\")" in src
+    assert 'productName.textContent = "商品资料加载失败"' in src
+    # 款式选择器也结束 aria-busy（见 select 同步）
+    assert 'select.removeAttribute("aria-busy")' in src

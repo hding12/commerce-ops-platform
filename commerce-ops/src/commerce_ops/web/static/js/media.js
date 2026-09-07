@@ -775,6 +775,8 @@ function paintBusy(on, label) {
   for (const node of busies) {
     node.textContent = on ? "正在保存…" : "";
   }
+  // “应用到全部变体”按钮在保存期间禁用，写结束立即恢复（与写队列生命周期同步）。
+  syncApplyAllDisabled();
 }
 
 /* ---------------------------------------------------------------------------
@@ -830,6 +832,13 @@ function renderAll() {
  * 身份栏（商品摘要 / 缩略图 / 统计）
  * ------------------------------------------------------------------------- */
 
+//: 身份栏加载结束：清除 #product-identity 的 aria-busy。成功路径内容已由 renderIdentity
+//: 填充真实数据；失败路径只留错误事实（不伪装就绪）。两种情况下都不再处于“忙”态。
+function endIdentityBusy() {
+  const identity = document.getElementById("product-identity");
+  if (identity) identity.removeAttribute("aria-busy");
+}
+
 function renderIdentity() {
   const view = state.view;
   const nameNode = document.getElementById("product-name");
@@ -855,6 +864,7 @@ function renderIdentity() {
       + ` · 素材 ${assets}`;
   }
   renderCover();
+  endIdentityBusy();
   liveStatus("已就绪");
 }
 
@@ -1014,135 +1024,182 @@ function currentDetailShas(stateNow) {
   return v ? v.shas.slice() : [];
 }
 
+//: 款式选择器状态同步：载入成功且存在带活动变体的款式 → 移除 disabled 与 aria-busy
+//: 并填入款式选项（选项与 change 监听只做一次，重复渲染不重复建项 / 不重复监听）；
+//: 无活动款式 → 保持 disabled（不可写）并给出明确空态文案，同时结束加载标记。
+function syncStyleSelect(select, actives) {
+  // 载入标记结束：选择器不再处于“忙”态（成功或空态都移除，避免永久 loading）。
+  select.removeAttribute("aria-busy");
+  if (actives.length === 0) {
+    select.disabled = true;
+    if (select.dataset.mdPopulated) {
+      select.dataset.mdPopulated = "";
+      for (let i = select.options.length - 1; i >= 0; i -= 1) {
+        if (select.options[i].value) select.remove(i);
+      }
+    }
+    let ph = Array.from(select.options).find((o) => !o.value);
+    if (!ph) {
+      ph = el("option", { value: "", text: "" });
+      select.append(ph);
+    }
+    ph.textContent = "无活动款式或变体";
+    return;
+  }
+  select.disabled = false;
+  if (select.dataset.mdPopulated) return; // 已填：仅外层同步 value，不重复建项 / 绑事件
+  select.dataset.mdPopulated = "1";
+  // 移除模板占位空 option，再填真实款式选项。
+  for (let i = select.options.length - 1; i >= 0; i -= 1) {
+    if (!select.options[i].value) select.remove(i);
+  }
+  for (const style of (state.view.styles || [])) {
+    if (style && style.status === "active"
+        && Array.isArray(style.variants)
+        && style.variants.some((v) => v && v.status === "active")) {
+      const value = (typeof style.style_key === "string" && style.style_key)
+        ? style.style_key
+        : (typeof style.style_id === "string" ? style.style_id : "");
+      const activeCount = style.variants.filter(
+        (v) => v.status === "active").length;
+      select.append(el("option", {
+        value,
+        text: `${style.name || value}（${activeCount} 个活动变体）`,
+      }));
+    }
+  }
+  if (!state.selectedStyleId) {
+    state.selectedStyleId = (actives[0] && actives[0].style_value) || null;
+  }
+  select.addEventListener("change", () => {
+    state.selectedStyleId = select.value;
+    const act = currentVariants(state);
+    const first = act.find((v) => v.style_value === select.value);
+    state.selectedVariantId = first ? first.variant_id : (act[0]
+      ? act[0].variant_id : null);
+    renderDetailPanel();
+  });
+}
+
+//: 详情“编辑操作”区的动态状态宿主。宿主与页面壳固定的 #detail-add-input /
+//: #detail-apply-all 容器长期保留；每次只重建宿主子内容，避免重复渲染叠加内容。
+function editStatusHost(actions) {
+  let host = actions.querySelector(".md-edit-status");
+  if (host) return host;
+  host = el("div", { class: "md-edit-status" });
+  const h3 = actions.querySelector("h3");
+  if (h3 && h3.nextSibling) {
+    actions.insertBefore(host, h3.nextSibling);
+  } else {
+    actions.prepend(host);
+  }
+  return host;
+}
+
+//: 编辑操作区渲染：绝不因清空 / 重渲染 #detail-actions 而永久移除 #detail-add-input /
+//: #detail-apply-all。编辑角色重渲染仍见同一组（各自只构建一次的）写控件；Viewer /
+//: 空态不出现写控件，只给明确的只读文案。
+function renderDetailActions(actions, variant, actives) {
+  if (!actions) return;
+  const addHost = document.getElementById("detail-add-input");
+  const applyHost = document.getElementById("detail-apply-all");
+  const host = editStatusHost(actions);
+  clearNode(host);
+  const editor = !!state.canWrite && actives.length > 0 && !!variant;
+  if (!editor) {
+    // 非编辑角色 / 无活动变体：隐藏写控件，不把它们当作授权；只给只读文案。
+    if (addHost) addHost.hidden = true;
+    if (applyHost) applyHost.hidden = true;
+    host.append(el("p", { class: "md-actions-line",
+      text: !state.canWrite
+        ? "当前为只读视图：仅可查看详情图与诊断，不能修改。"
+        : "没有可选的活动变体，暂不能编辑详情图。" }));
+    return;
+  }
+  if (addHost) {
+    addHost.hidden = false;
+    bindAddInput(); // 内部 mdBound 守卫：控件只填充一次，重复渲染不重复创建
+  }
+  if (applyHost) {
+    applyHost.hidden = false;
+    ensureApplyAllButton();
+  }
+  host.append(el("p", { class: "md-actions-line",
+    text: `已选：${variant.label} · ${variant.shas.length} 张详情图` }));
+  host.append(el("p", { class: "md-actions-hint",
+    text: "拖动图片本体或顶部 ⋮⋮ 手柄可调整顺序；为某张图选择新文件即替换该图。"
+      + "保存期间请勿再次拖拽。" }));
+  host.append(el("span", { "data-md-busy": "1", class: "md-busy" }));
+  syncApplyAllDisabled();
+}
+
 function renderDetailPanel() {
   const panel = document.getElementById("panel-detail");
+  if (!panel) return;
   const styleSelect = document.getElementById("detail-style-select");
   const variantList = document.getElementById("detail-variant-list");
   const actions = document.getElementById("detail-actions");
   const listEl = document.getElementById("detail-list");
-  const applyAll = document.getElementById("detail-apply-all");
-  if (!panel) return;
   const actives = currentVariants(state);
-  if (actives.length === 0) {
-    if (variantList) clearNode(variantList);
-    if (actions) clearNode(actions);
-    if (listEl) clearNode(listEl);
-    return;
-  }
-  if (styleSelect) {
-    const styleIds = [];
-    for (const style of (state.view.styles || [])) {
-      if (style && style.status === "active"
-          && Array.isArray(style.variants)
-          && style.variants.some((v) => v && v.status === "active")) {
-        styleIds.push(style);
-      }
-    }
-    const hasValueOption = Array.from(styleSelect.options)
-      .some((o) => o.value);
-    if (styleIds.length > 0 && !hasValueOption) {
-      for (const style of styleIds) {
-        const value = (typeof style.style_key === "string" && style.style_key)
-          ? style.style_key
-          : (typeof style.style_id === "string" ? style.style_id : "");
-        const activeCount = style.variants.filter(
-          (v) => v.status === "active").length;
-        const opt = el("option", {
-          value,
-          text: `${style.name || value}（${activeCount} 个活动变体）`,
-        });
-        styleSelect.append(opt);
-      }
-      if (!state.selectedStyleId) {
-        const first = currentVariants(state)[0];
-        state.selectedStyleId = first ? (first.style_value || null) : null;
-      }
-      const currentStyle = styleIds.find((s) =>
-        ((typeof s.style_key === "string" && s.style_key) ? s.style_key
-          : s.style_id) === state.selectedStyleId);
-      styleSelect.value = currentStyle
-        ? ((typeof currentStyle.style_key === "string"
-          && currentStyle.style_key) ? currentStyle.style_key
-          : currentStyle.style_id)
-        : (styleIds[0].style_key || styleIds[0].style_id);
-      styleSelect.addEventListener("change", () => {
-        state.selectedStyleId = styleSelect.value;
-        const act = currentVariants(state);
-        const first = act.find((v) => v.style_value === styleSelect.value);
-        state.selectedVariantId = first ? first.variant_id : (act[0]
-          ? act[0].variant_id : null);
-        renderDetailPanel();
-      });
-    }
-  }
   const variant = currentVariant(state);
-  // 若存在款式选择器，列表只展示所选款式下的活动变体，并让选择器与当前变体一致。
-  const rowsOf = (styleSelect && styleSelect.value)
-    ? actives.filter((v) => v.style_value === styleSelect.value) : actives;
-  if (styleSelect) {
-    const opts = styleSelect.options;
-    for (let oi = 0; oi < opts.length; oi += 1) {
-      if (variant && opts[oi].value === variant.style_value) {
-        styleSelect.value = variant.style_value;
-        break;
-      }
-    }
+
+  if (styleSelect) syncStyleSelect(styleSelect, actives);
+
+  // 让选择器 value 与当前变体的款式一致（存在该选项时）。
+  if (styleSelect && variant) {
+    const hasOpt = Array.from(styleSelect.options)
+      .some((o) => o.value === variant.style_value);
+    if (hasOpt) styleSelect.value = variant.style_value;
   }
+
   if (variantList) {
     clearNode(variantList);
-    for (const v of rowsOf) {
-      const row = el("div", { class: "md-variant-row"
-        + (v.variant_id === variant.variant_id ? " selected" : "") });
-      const sel = el("button", {
-        type: "button", class: "md-variant-select", text: v.label,
-      });
-      sel.addEventListener("click", () => {
-        state.selectedVariantId = v.variant_id;
-        state.selectedStyleId = v.style_value || null;
-        if (styleSelect && v.style_value) {
-          const found = Array.from(styleSelect.options)
-            .some((o) => o.value === v.style_value);
-          if (found) styleSelect.value = v.style_value;
-        }
-        renderDetailPanel();
-      });
-      const badgeBits = [itemStatusZh("active")];
-      if (v.internal_sku) badgeBits.push(`SKU ${v.internal_sku}`);
-      if (v.shas.length > 0) badgeBits.push(`${v.shas.length} 张详情图`);
-      row.append(sel);
-      row.append(el("span", { class: "md-variant-badges",
-        text: badgeBits.join(" · ") }));
-      variantList.append(row);
-    }
-  }
-  if (actions) {
-    clearNode(actions);
-    const bits = [`已选：${variant.label}`,
-      `${variant.shas.length} 张详情图`];
-    actions.append(el("p", { class: "md-actions-line", text: bits.join(" · ") }));
-    if (!state.canWrite) {
-      actions.append(el("p", { class: "md-readonly-note",
-        text: "当前为只读视图：仅可查看详情图与诊断，不能修改。" }));
+    if (actives.length === 0) {
+      variantList.append(el("p", { class: "md-empty",
+        text: "没有活动款式与变体：详情图为只读空态。" }));
     } else {
-      actions.append(el("p", { class: "md-actions-hint",
-        text: "拖动图片本体或顶部 ⋮⋮ 手柄可调整顺序；为某张图选择新文件即替换该图。"
-          + "保存期间请勿再次拖拽。" }));
+      const selStyle = (styleSelect && !styleSelect.disabled)
+        ? (styleSelect.value || null) : null;
+      const rowsOf = selStyle
+        ? actives.filter((v) => v.style_value === selStyle) : actives;
+      for (const v of rowsOf) {
+        const row = el("div", { class: "md-variant-row"
+          + (v.variant_id === variant.variant_id ? " selected" : "") });
+        const sel = el("button", {
+          type: "button", class: "md-variant-select", text: v.label,
+        });
+        sel.addEventListener("click", () => {
+          state.selectedVariantId = v.variant_id;
+          state.selectedStyleId = v.style_value || null;
+          if (styleSelect && v.style_value) {
+            const found = Array.from(styleSelect.options)
+              .some((o) => o.value === v.style_value);
+            if (found) styleSelect.value = v.style_value;
+          }
+          renderDetailPanel();
+        });
+        const badgeBits = [itemStatusZh("active")];
+        if (v.internal_sku) badgeBits.push(`SKU ${v.internal_sku}`);
+        if (v.shas.length > 0) badgeBits.push(`${v.shas.length} 张详情图`);
+        row.append(sel);
+        row.append(el("span", { class: "md-variant-badges",
+          text: badgeBits.join(" · ") }));
+        variantList.append(row);
+      }
     }
-    const busyNote = el("span", { "data-md-busy": "1", class: "md-busy" });
-    actions.append(busyNote);
   }
-  if (applyAll) {
-    applyAll.disabled = !state.canWrite || isBusy();
-    if (state.canWrite && !applyAll.dataset.mdBound) {
-      applyAll.dataset.mdBound = "1";
-      applyAll.addEventListener("click", () => applyToAllClicked());
+
+  renderDetailActions(actions, variant, actives);
+
+  if (listEl) {
+    if (!variant) {
+      clearNode(listEl);
+      listEl.append(el("p", { class: "md-empty",
+        text: "没有活动变体，暂无详情图可显示。" }));
+    } else {
+      renderDetailList(listEl, variant);
     }
   }
-  if (!state.canWrite) {
-    const addInput = document.getElementById("detail-add-input");
-    if (addInput) addInput.hidden = true;
-  }
-  if (listEl) renderDetailList(listEl, variant);
 }
 
 function renderDetailList(listEl, variant) {
@@ -1616,7 +1673,9 @@ function bindAddInput() {
     return;
   }
   // 容器形态：内部渲染隐藏 file input + 独立按钮（input 不嵌套在按钮/label 内，
-  // 避免原生 label 转发与手动 input.click 重复激活）。
+  // 避免原生 label 转发与手动 input.click 重复激活）。容器本身也打守卫标记，
+  // 保证重复调用（重渲染）不会清空重建 → 不重复创建控件 / 不重复绑定事件。
+  addInput.dataset.mdBound = "1";
   clearNode(addInput);
   const input = el("input", {
     type: "file", accept: "image/jpeg,image/png,image/webp",
@@ -1652,7 +1711,35 @@ function bindAddInput() {
   addInput.append(addBtn, input);
 }
 
+//: “应用到全部变体”真实按钮（编辑角色专属）。按钮由页面壳容器 #detail-apply-all 承接，
+//: 容器长期保留、只填充一次（mdBound 守卫），重复渲染不重复创建；真实 type=button
+//: 触发 applyToAllClicked；写队列繁忙时由 syncApplyAllDisabled 禁用。
+function ensureApplyAllButton() {
+  const host = document.getElementById("detail-apply-all");
+  if (!host) return;
+  if (host.dataset.mdBound) return;
+  host.dataset.mdBound = "1";
+  clearNode(host);
+  const btn = el("button", {
+    type: "button", class: "md-primary md-apply-all",
+    text: "应用到全部变体",
+    "aria-label": "把当前变体的详情图顺序应用到该款式下的全部活动变体（会覆盖其它变体现有顺序）",
+  });
+  btn.addEventListener("click", () => applyToAllClicked());
+  host.append(btn);
+}
+
+//: 同步“应用到全部”按钮的禁用态：写队列繁忙（isBusy）时禁用，其余情形启用。
+//: paintBusy 与每次详情渲染都会调用，保证写结束（finally 置 busy=false）立即恢复可用。
+function syncApplyAllDisabled() {
+  const host = document.getElementById("detail-apply-all");
+  if (!host) return;
+  const btn = host.querySelector("button");
+  if (btn) btn.disabled = isBusy();
+}
+
 function applyToAllClicked() {
+  if (isBusy()) return;
   const variant = currentVariant(state);
   if (!variant) return;
   const confirmed = window.confirm(
@@ -2121,10 +2208,9 @@ function initMediaPage() {
     selectedHeroId: null,
     galleryFilter: "all",
   };
-  const applyAll = document.getElementById("detail-apply-all");
-  if (applyAll) applyAll.disabled = true;
   liveStatus("加载中…");
-  bindAddInput();
+  // 写控件由 renderDetailActions 在编辑角色且有可选变体时才按需构建（mdBound 守卫），
+  // 不在启动阶段提前绑定，避免 Viewer 角色拿到未显示的写控件。
   refreshAll()
     .then(() => {
       const galleryViewer = document.getElementById("gallery-viewer");
@@ -2140,9 +2226,11 @@ function initMediaPage() {
     .catch((err) => {
       alertError(`图片资料加载失败：${err.message}`);
       liveStatus("出错了");
-      const identity = document.getElementById("product-name");
-      if (identity && !identity.textContent.trim()) {
-        identity.textContent = "商品资料加载失败";
+      // 失败不伪装就绪：只结束“加载中”的 busy 标记并保留错误事实。
+      endIdentityBusy();
+      const productName = document.getElementById("product-name");
+      if (productName && !productName.textContent.trim()) {
+        productName.textContent = "商品资料加载失败";
       }
     });
 }
