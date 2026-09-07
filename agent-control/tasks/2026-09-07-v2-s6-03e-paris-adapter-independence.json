@@ -1,0 +1,40 @@
+{
+  "task_id": "2026-09-07-v2-s6-03e-paris-adapter-independence",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-03e-paris-adapter-independence",
+  "objective": "移除 Paris V2 Adapter 对 commerce_ops 的反向运行时依赖，改用本包只读输入 Protocol、镜像结果 DTO、错误与脱敏合同，保持既有渠道规则和八方法行为不变。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "paris-ops/tool-src/src/paris_ops/adapters/v2/**",
+    "paris-ops/tool-src/tests/test_v2_adapter.py",
+    "paris-ops/tool-src/tests/test_v2_adapter_independence.py",
+    "paris-ops/tool-src/pyproject.toml"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/**",
+    "mercado-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "paris-ops/tool-src/src/paris_ops/clients/**",
+    "paris-ops/tool-src/src/paris_ops/commands/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=paris-ops/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q paris-ops/tool-src/tests/test_v2_adapter.py paris-ops/tool-src/tests/test_v2_adapter_independence.py",
+    "rg -n '^(from|import) commerce_ops' paris-ops/tool-src/src/paris_ops/adapters/v2",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "Paris 包源码不再 import commerce_ops，pyproject 不声明 commerce-ops；依赖方向保持组合根到 Paris 的单向关系。",
+    "输入 ChannelAccount/ListingPlan/ChannelListing/FrozenPayload 使用字段同名的 runtime-checkable 只读 Protocol 或纯 duck typing，不做平台具体类型 isinstance，也不修改输入。",
+    "结果 DTO、ChannelError、UncertainReason、SanitizedExchange 和清洗函数在 Paris 包内以标准库实现，to_public 字段与 S6-01 冻结结构精确兼容，供 Bridge 重建平台 DTO。",
+    "八个 Adapter 方法、public/BFF 路径、full-context PATCH、有界只读回查、pending/rejected/UNKNOWN、错误分类和禁止重发语义保持不变。",
+    "独立性测试在只把 paris-ops/tool-src/src 加入 sys.path 的隔离子进程中可导入并构造 Adapter 合同，不依赖已安装 commerce_ops。",
+    "原 Paris V2 62 项测试及新增独立性测试通过；未知/编程错误 fail-closed，不读取真实凭证或调用网络。",
+    "仅生成一个 allowlist 提交；报告实际改动、测试退出码、越界和敏感路径声明。"
+  ]
+}
