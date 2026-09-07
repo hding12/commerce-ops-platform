@@ -17,6 +17,10 @@
   ExecutionContext 合同一致）；所有身份 token 均为可存储 canonical token
   （非空、无控制字符与 ASCII 空白，与 DDL 文本列 CHECK 一致），因此任何
   构造成功的 identity 都保证可落库，INSERT 不会因 CHECK 意外失败。
+  ``request_id`` 是**观测关联**而非幂等语义字段：Web 边缘（SecurityGate）对
+  每次 HTTP 请求新生成随机 request_id，同一幂等请求的 Web 重试会携带新值；
+  重放判定经 ``same_request_semantics`` 显式忽略 request_id 差异（ledger 保存
+  并返回首次请求的 request_id，不覆盖、不追加新行）。
 - **终态记录**（``MediaMutationRecord``，frozen slots）：完整 identity +
   终态 ``MutationStatus``（仅 COMPLETED/NEEDS_REVIEW）+ needs_review_reason +
   **显式必填**的 aware UTC occurred_at；原因与状态严格配对（与
@@ -39,9 +43,11 @@
   记录再次 insert 不是重放而是防御性稳定冲突。
 - **双索引幂等判定**（``resolve_locked``，判定顺序固定）：先按
   ``(operation, idempotency_key)``（表级 UNIQUE 索引）查找——找到且解码后
-  与候选 identity **逐字段完全一致**即返回既有终态（重放）；找到但任一身份/
-  fingerprint 字段不同即抛 ``IdempotencyConflictError``（键被别的请求占用）。
-  其次按 ``mutation_id``（主键）查找——被其它 operation/key/请求占用即抛
+  与候选 identity 满足同一幂等请求语义（``same_request_semantics``：除
+  request_id 外逐字段一致）即返回既有终态（重放；保留首次存储的 request_id，
+  不覆盖、不追加新行）；找到但任一其余身份/fingerprint 字段不同即抛
+  ``IdempotencyConflictError``（键被别的请求占用）。其次按 ``mutation_id``
+  （主键）查找——被其它 operation/key/请求占用即抛
   ``IdempotencyConflictError``。两者都不存在返回 None。判定全程只做确定性
   存在性探测与严格解码，不解析 SQLite 错误正文。
 - **读回严格核验**：所有读路径逐列核验类型 / canonical token / operation-action
@@ -362,7 +368,9 @@ class MediaMutationIdentity:
     字段与 migration 10 ``media_mutations`` 身份列一一对应；任何字段都保证为
     可存储 canonical token（不依赖后续 INSERT 的 DB CHECK 兜底）。可从显式字段
     或 ``ExecutionContext``（``from_context``，审计字段取自 context）构造。
-    相等语义 = 逐字段相等（重放判定依据）。
+    ``==`` 为 dataclass 逐字段全等（含 request_id，用于不可变值比较）；幂等
+    重放判定不依赖全等，使用 ``same_request_semantics``（显式忽略 request_id
+    差异；见该方法）。
     """
 
     mutation_id: str
@@ -473,6 +481,34 @@ class MediaMutationIdentity:
             triggered_by=context.triggered_by,
             product_key=product_key,
             object_id=object_id,
+        )
+
+    def same_request_semantics(self, other: object) -> bool:
+        """与另一身份是否代表**同一幂等请求**（重放判定语义，非 dataclass 全等）。
+
+        ``request_id`` 是 Web 边缘（SecurityGate）为每次 HTTP 请求新生成的随机
+        **观测关联**值，不属于请求的幂等语义内容：同一
+        ``(operation, idempotency_key)`` 的 Web 重试携带新的 request_id，因此
+        判定忽略双方 request_id 差异。其余身份/fingerprint 字段（mutation_id /
+        operation / action / idempotency_key / request_fingerprint / actor /
+        source / triggered_by / product_key / object_id）任一不同即代表不同请求
+        ——不同 actor/source/triggered_by 不会因 request_id 放宽而重放。本方法
+        只服务幂等重放语义；含 request_id 的严格值比较仍由 dataclass 全等
+        （``==``）承担。
+        """
+        if not isinstance(other, MediaMutationIdentity):
+            return False
+        return (
+            self.mutation_id == other.mutation_id
+            and self.operation == other.operation
+            and self.action == other.action
+            and self.idempotency_key == other.idempotency_key
+            and self.request_fingerprint == other.request_fingerprint
+            and self.actor == other.actor
+            and self.source == other.source
+            and self.triggered_by == other.triggered_by
+            and self.product_key == other.product_key
+            and self.object_id == other.object_id
         )
 
     def __repr__(self) -> str:
@@ -676,8 +712,10 @@ class SQLiteMediaMutationLedger:
         """显式事务内幂等判定（判定顺序固定，见模块 docstring）。
 
         - 同 (operation, idempotency_key) 无记录 且 mutation_id 无记录 → None；
-        - 同 (operation, idempotency_key) 找到且与候选 identity 逐字段完全一致
-          → 返回严格解码的既有终态记录（重放）；
+        - 同 (operation, idempotency_key) 找到且与候选 identity 满足同一幂等
+          请求语义（``same_request_semantics``：仅 request_id 允许不同）→ 返回
+          严格解码的既有终态记录（重放；保留首次存储 request_id，不覆盖、不
+          追加新行）；
         - 键被占用但身份/fingerprint 不一致 → ``IdempotencyConflictError``；
         - mutation_id 被其它 operation/key/请求占用 → ``IdempotencyConflictError``。
         """
@@ -695,7 +733,7 @@ class SQLiteMediaMutationLedger:
             ).fetchone()
             if row is not None:
                 existing = _decode_row(row)
-                if existing.identity == identity:
+                if existing.identity.same_request_semantics(identity):
                     return existing
                 raise _idempotency_key_conflict()
             row = conn.execute(

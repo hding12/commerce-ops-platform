@@ -9,10 +9,16 @@
   operation/action/fingerprint/source/token/时间/类型/缺失）一律稳定拒绝。
 - 正例：hero mutate 与 gallery register 两个 operation 同一事务写入并可严格读回
   （含跨 operation 共用同一 idempotency_key 值互不干扰）；NEEDS_REVIEW 带原因。
-- 幂等判定：同请求同事务/跨事务重放返回既有终态（记录逐字段相等）；同 key 但
-  mutation/fingerprint/context（actor/request_id）/object 不同 → 稳定
-  IdempotencyConflictError（``idempotency_key_conflict``）；mutation_id 被其它
-  operation/key 占用 → ``mutation_id_conflict``（判定顺序固定：先 key 后 id）。
+- 幂等判定：同请求同事务/跨事务重放返回既有终态（记录逐字段相等）。request_id
+  是 Web 边缘每次请求新生成的**观测关联**值，不参与同一幂等请求的语义判定：
+  同 key 的 Web 重放（request_id A → B/None，其余身份/fingerprint 不变）仍
+  返回既有终态并**保留首次存储的 request_id**（不覆盖、不新增行）；同 key 但
+  mutation/fingerprint/context（actor/source/triggered_by）/object 任一不同 →
+  稳定 IdempotencyConflictError（``idempotency_key_conflict``，request_id 放宽
+  不改变冲突）；mutation_id 被其它 operation/key 占用 →
+  ``mutation_id_conflict``（判定顺序固定：先 key 后 id）。重放判定使用显式命名
+  的语义助手 ``same_request_semantics``（仅忽略 request_id），不依赖 dataclass
+  全等后再做例外。
 - insert：重复 insert 不是重放 → 防御性稳定 IdempotencyConflictError（不解析
   SQLite 错误正文、错误后无查询）；事务回滚零残留；DB trigger 拒绝 UPDATE/DELETE
   （append-only）。
@@ -568,13 +574,187 @@ def test_resolve_replay_across_transactions(database, ledger) -> None:
     assert _count(database.path) == 1
 
 
+# --------------------------------------------------------- request_id 语义（Web 重试）
+
+
+def test_web_replay_with_new_request_id_preserves_first_request_id(
+    database, ledger, db_path,
+) -> None:
+    """Web 重试：同 key、其余身份/fingerprint 一致、仅 request_id 为新值。
+
+    - 返回首次既有终态并**保留首次存储的 request_id**（不覆盖、不追加新行）；
+    - dataclass 全等（``==``）仍严格区分 request_id；重放判定由显式语义助手
+      ``same_request_semantics`` 承担。
+    """
+    first = _identity(request_id="req-web-0001")
+    record = _record(first)
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            assert ledger.resolve_locked(conn, first) is None
+            ledger.insert_locked(conn, record)
+    finally:
+        conn.close()
+    retry = _identity(request_id="req-web-0002")
+    assert retry.idempotency_key == first.idempotency_key
+    assert retry.request_id != first.request_id
+    assert retry != first  # 全等仍逐字段严格区分（含 request_id）
+    assert retry.same_request_semantics(first)
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            replayed = ledger.resolve_locked(conn, retry)
+        assert replayed is not None
+        assert replayed == record
+        assert replayed.identity == first
+        assert replayed.identity.request_id == "req-web-0001"
+    finally:
+        conn.close()
+    assert _count(db_path) == 1
+    fetched = ledger.get_by_idempotency(
+        HERO_MUTATE_OPERATION, first.idempotency_key
+    )
+    assert fetched is not None
+    assert fetched.identity.request_id == "req-web-0001"
+
+
+def test_web_replay_when_stored_request_id_becomes_none(
+    database, ledger, db_path,
+) -> None:
+    """Web 重试退化形态：存储行带 request_id、重试请求不带（None）→ 重放。
+
+    返回记录保留首次存储的 request_id；不新增行。
+    """
+    first = _identity(request_id="req-web-0001")
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            ledger.insert_locked(conn, _record(first))
+    finally:
+        conn.close()
+    retry = _identity(request_id=None)
+    assert retry != first
+    assert retry.same_request_semantics(first)
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            replayed = ledger.resolve_locked(conn, retry)
+        assert replayed is not None
+        assert replayed == _record(first)
+        assert replayed.identity.request_id == "req-web-0001"
+        assert replayed.identity.request_id is not None
+    finally:
+        conn.close()
+    assert _count(db_path) == 1
+
+
+def test_same_request_semantics_helper_ignores_only_request_id(db_path) -> None:
+    """显式语义助手：仅 request_id 差异 → 同一请求；其余字段任一不同 → 否。
+
+    重放判定使用本助手而非 dataclass 全等后再做例外；全等（``==``）仍逐字段
+    严格区分（含 request_id）；助手对非身份输入稳定返回 False。
+    """
+    del db_path
+    base = _identity()
+    for changed in ({"request_id": "req-other"}, {"request_id": None}):
+        other = _identity(**changed)
+        assert other != base
+        assert base.same_request_semantics(other)
+        assert other.same_request_semantics(base)  # 对称
+    for overrides in (
+        {"mutation_id": "mm-hero-other"},
+        {"action": "promote"},
+        {"idempotency_key": "idem-other"},
+        {"request_fingerprint": _HEX_A},
+        {"actor": "bob@example.com"},
+        {"source": "cli"},
+        {"triggered_by": "boss@example.com"},
+        {"product_key": "cal-0002"},
+        {"object_id": "hv-0002"},
+    ):
+        other = _identity(**overrides)
+        assert other != base
+        assert not base.same_request_semantics(other)
+        assert not other.same_request_semantics(base)
+    assert base.same_request_semantics(_record(base)) is False
+    assert base.same_request_semantics("not-an-identity") is False
+
+
+def test_worker_same_request_still_requires_same_triggered_by(
+    database, ledger, db_path,
+) -> None:
+    """worker 语义：request_id 可放宽，但 actor/triggered_by 仍严格一致。
+
+    同一 worker job（相同 system: actor / key / fingerprint）由不同发起用户
+    （triggered_by）重试 → 稳定 IdempotencyConflictError，不新增行；同发起用户
+    仅 request_id 新值 → 重放并保留首次 request_id。
+    """
+    first = MediaMutationIdentity.from_context(
+        _worker_context(),
+        mutation_id="mm-worker-0001",
+        operation=HERO_MUTATE_OPERATION,
+        action="archive",
+        request_fingerprint=_HEX_B,
+        product_key="cal-0001",
+        object_id="hv-0099",
+    )
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            ledger.insert_locked(conn, _record(first, occurred_at=_LATER))
+    finally:
+        conn.close()
+    # 不同发起用户：身份不同 → 冲突（key 判定先命中）。
+    other_user = MediaMutationIdentity.from_context(
+        _worker_context(triggered_by="bob@example.com",
+                        request_id="req-worker-2"),
+        mutation_id="mm-worker-0001",
+        operation=HERO_MUTATE_OPERATION,
+        action="archive",
+        request_fingerprint=_HEX_B,
+        product_key="cal-0001",
+        object_id="hv-0099",
+    )
+    assert not other_user.same_request_semantics(first)
+    conn = database.connect()
+    try:
+        with pytest.raises(IdempotencyConflictError) as exc:
+            with database.transaction(conn):
+                ledger.resolve_locked(conn, other_user)
+        assert exc.value.details == {"reason": "idempotency_key_conflict"}
+    finally:
+        conn.close()
+    assert _count(db_path) == 1
+    # 对照：同 worker job、同发起用户、仅 request_id 新值 → 重放（保留首次）。
+    same_job_retry = MediaMutationIdentity.from_context(
+        _worker_context(request_id="req-worker-3"),
+        mutation_id="mm-worker-0001",
+        operation=HERO_MUTATE_OPERATION,
+        action="archive",
+        request_fingerprint=_HEX_B,
+        product_key="cal-0001",
+        object_id="hv-0099",
+    )
+    assert same_job_retry.same_request_semantics(first)
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            replayed = ledger.resolve_locked(conn, same_job_retry)
+        assert replayed is not None
+        assert replayed.identity.request_id == "req-worker-1"
+        assert replayed.identity.triggered_by == "alice@example.com"
+    finally:
+        conn.close()
+    assert _count(db_path) == 1
+
+
 @pytest.mark.parametrize(
     ("case_id", "identity_overrides"),
     [
         ("different_mutation_id", {"mutation_id": "mm-hero-9999"}),
         ("different_fingerprint", {"request_fingerprint": _HEX_A}),
         ("different_actor", {"actor": "bob@example.com"}),
-        ("different_request_id", {"request_id": "req-other"}),
+        ("different_source", {"source": "cli"}),
         ("different_product_key", {"product_key": "cal-0002"}),
         ("different_object_id", {"object_id": "hv-0002"}),
         ("different_action", {"action": "promote"}),
@@ -587,7 +767,12 @@ def test_resolve_replay_across_transactions(database, ledger) -> None:
 def test_resolve_same_key_different_request_conflicts(
     database, ledger, case_id: str, identity_overrides: dict[str, object],
 ) -> None:
-    """同 (operation, idempotency_key) 被不同请求身份/fingerprint 占用 → 冲突。"""
+    """同 (operation, idempotency_key) 被不同请求身份/fingerprint 占用 → 冲突。
+
+    request_id 是唯一允许不同的观测关联字段（Web 重试，见 ``test_web_replay_*``
+    与 ``test_same_request_semantics_*``）：其余字段（含 actor/source/triggered_by）
+    任一不同仍必须稳定冲突——request_id 放宽不改变不同 actor/source 的冲突判定。
+    """
     del case_id
     original = _identity()
     conn = database.connect()
