@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% block title %}Listing 详情{% endblock %}
+{% block styles %}
+  <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
+  <meta name="app-can-admin" content="{{ '1' if can_admin else '' }}" />
+  <link rel="stylesheet" href="/static/css/channel.css" />
+{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <a href="/channel">渠道运营</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <a href="/channel/accounts/{{ channel_account_key }}">账号</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">Listing 详情</span>
+  </nav>
+
+  <div id="channel-listing" class="channel-page" data-channel-page="listing"
+       data-account-key="{{ channel_account_key }}" data-listing-key="{{ listing_key }}">
+
+    {# ---- Listing 本地身份栏 ---- #}
+    <header id="listing-identity" class="entity-identity" aria-label="Listing 本地身份" aria-busy="true">
+      <div class="identity-main">
+        <p id="listing-kicker" class="identity-kicker">渠道 Listing</p>
+        <h1 id="listing-title" class="identity-name">正在载入 Listing…</h1>
+        <dl id="listing-meta" class="identity-meta">
+          <div class="meta-cell"><dt>状态</dt><dd id="listing-status">正在载入…</dd></div>
+          <div class="meta-cell"><dt>组合方式</dt><dd id="listing-mode">正在载入…</dd></div>
+          <div class="meta-cell"><dt>外部 ID</dt><dd id="listing-external" class="mono">—</dd></div>
+          <div class="meta-cell"><dt>来源计划</dt><dd id="listing-plan-link">—</dd></div>
+          <div class="meta-cell"><dt>创建时间</dt><dd id="listing-created">—</dd></div>
+        </dl>
+        <p id="listing-live-status" class="live-status" aria-live="polite">正在载入本地记录…</p>
+      </div>
+    </header>
+
+    <div id="listing-alert" class="alert alert-error" role="alert" hidden></div>
+
+    {% if not can_write %}
+    <div class="notice notice-readonly" role="note">
+      <p><strong>只读查看</strong>：当前为「{{ role_label }}」角色，可发起只读渠道观测与查看
+        本地记录，但不可确认发布、取消、重提或发起需写入的对账动作。授权仍以后端为准。</p>
+    </div>
+    {% endif %}
+
+    {# ===== 实时状态区：本页载入时只查询一次；结果与历史快照独立展示 ===== #}
+    <section id="listing-query" class="query-zone" aria-label="渠道实时状态">
+      <header class="panel-head">
+        <h2>渠道实时状态</h2>
+        <p class="panel-desc muted">进入本页时执行一次实时渠道查询；结果按「观测时间 / 本次查询
+          失败 + 历史记录 / 无历史空态」单独标注，历史记录不会伪装成实时。超时不会自动重试。</p>
+      </header>
+
+      <div id="listing-query-loading" class="query-loading" aria-live="polite">
+        <p class="state-line">正在查询渠道实时状态…（本页载入只查询一次）</p>
+      </div>
+
+      <div id="listing-query-success" class="query-success" hidden>
+        <p class="query-banner"><span class="status status-success"><span class="status-glyph" aria-hidden="true">✓</span>已观测到渠道状态</span>
+          <span class="muted">观测时间：<time id="listing-query-observed">—</time></span></p>
+        <div id="listing-snapshot" class="snapshot-grid" aria-label="渠道侧观测值">
+          <p class="state-line muted">观测值载入中…</p>
+        </div>
+        <p class="hint muted">以上为<strong>渠道侧观测值</strong>，仅用于查看，不代表本地业务数据，
+          也不会写回本地价格/库存/商品。</p>
+      </div>
+
+      <div id="listing-query-failure" class="query-failure" hidden>
+        <p class="alert alert-error"><strong>本次查询失败</strong></p>
+        <p id="listing-query-failure-text" class="state-line"></p>
+        <p class="hint muted">查询时间：<time id="listing-query-failed-at">—</time></p>
+      </div>
+
+      {# 旧数据只作为历史记录展示（明确标注，不伪装实时） #}
+      <div id="listing-history" class="query-history" hidden>
+        <h3 class="block-title">历史观测记录（不代表当前渠道状态）</h3>
+        <div id="listing-snapshot-stale" class="snapshot-grid">
+          <p class="state-line muted">历史快照载入中…</p>
+        </div>
+        <p class="hint muted">历史记录时间：<time id="listing-history-observed">—</time>；
+          该记录来自最近一次成功观测，仅供追溯。</p>
+      </div>
+      <div id="listing-history-empty" class="query-history query-history-empty" hidden>
+        <h3 class="block-title">历史观测记录</h3>
+        <p class="state-line muted">尚无任何历史观测记录（从未成功查询过渠道状态）。</p>
+      </div>
+
+      <div class="button-row">
+        <button id="listing-query-retry" class="button button-ghost" type="button" hidden>重新查询渠道状态</button>
+        <a id="listing-history-resync-hint" class="hint muted" href="#listing-query" hidden></a>
+      </div>
+    </section>
+
+    {# ===== 本地记录：成员 / 提交与任务 ===== #}
+    <section id="listing-local" class="section-panel" aria-label="本地记录">
+      <header class="panel-head">
+        <h2>本地记录</h2>
+        <p class="panel-desc muted">以下为本地保存的 Listing 业务身份、来源计划与提交/任务历史。
+          渠道删除后重新发布会创建新的 listing_key（经替代关系追溯），旧记录保留不覆盖。</p>
+      </header>
+
+      <div id="listing-members" class="block">
+        <h3 class="block-title">成员（SKU / 变体）</h3>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th scope="col">成员键</th>
+              <th scope="col">内部 SKU</th>
+              <th scope="col">变体</th>
+              <th scope="col">seller SKU</th>
+              <th scope="col">外部变体 ID</th>
+            </tr>
+          </thead>
+          <tbody id="listing-members-body">
+            <tr><td colspan="5" class="state-line muted">正在载入成员…</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="listing-plan-info" class="block">
+        <h3 class="block-title">来源上架计划</h3>
+        <p class="state-line muted">正在载入来源计划…</p>
+      </div>
+
+      <div id="listing-submissions" class="block">
+        <h3 class="block-title">提交与任务</h3>
+        <p class="state-line muted">正在载入提交记录…（状态说明与允许动作见下）</p>
+      </div>
+    </section>
+
+    {# 状态说明：FAILED / UNKNOWN / BLOCKED / NEEDS_REVIEW 等的中文解释 #}
+    <section class="section-panel" aria-label="提交状态说明">
+      <header class="panel-head">
+        <h2>提交状态说明</h2>
+        <p class="panel-desc muted">字形 + 文本说明，颜色不是唯一信号；动作按钮按角色显示。</p>
+      </header>
+      <ul class="state-legend" aria-label="提交状态说明">
+        <li><span class="ch-tag ch-neutral"><span class="ch-glyph" aria-hidden="true">⏳</span>排队 QUEUED</span>
+          <span class="hs-desc muted">任务等待 Worker 执行；发布者可在排队前取消。</span></li>
+        <li><span class="ch-tag ch-warn"><span class="ch-glyph" aria-hidden="true">!</span>阻断 BLOCKED</span>
+          <span class="hs-desc muted">发送前门禁未通过（如库存不足、价格阻断）；修复后由发布者显式「重新检查并执行」。</span></li>
+        <li><span class="ch-tag ch-warn"><span class="ch-glyph" aria-hidden="true">?</span>未知 UNKNOWN</span>
+          <span class="hs-desc muted">超时/断线/响应丢失等不确定结果；禁止自动重发，只能先「只读对账」。</span></li>
+        <li><span class="ch-tag ch-warn"><span class="ch-glyph" aria-hidden="true">✕</span>失败 FAILED</span>
+          <span class="hs-desc muted">渠道明确拒绝或执行失败；失败原因只显示安全说明，重发将创建新提交记录。</span></li>
+        <li><span class="ch-tag ch-warn"><span class="ch-glyph" aria-hidden="true">◎</span>需复核 NEEDS_REVIEW</span>
+          <span class="hs-desc muted">对账仍无法确认目标状态，需人工核对渠道后台后决定后续动作。</span></li>
+      </ul>
+    </section>
+  </div>
+{% endblock %}
+{% block scripts %}
+  <script type="module" src="/static/js/channel.js"></script>
+{% endblock %}

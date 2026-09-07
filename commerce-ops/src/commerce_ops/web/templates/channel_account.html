@@ -1,0 +1,247 @@
+{% extends "base.html" %}
+{% block title %}渠道账号{% endblock %}
+{% block styles %}
+  <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
+  <meta name="app-can-admin" content="{{ '1' if can_admin else '' }}" />
+  <link rel="stylesheet" href="/static/css/channel.css" />
+{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <a href="/channel">渠道运营</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">账号详情</span>
+  </nav>
+
+  <div id="channel-account" class="channel-page" data-channel-page="account"
+       data-account-key="{{ channel_account_key }}">
+
+    {# ---- 账号身份栏（只透出账号键；动态内容经冻结渠道 API 载入） ---- #}
+    <header id="account-identity" class="entity-identity" aria-label="渠道账号身份" aria-busy="true">
+      <div class="identity-main">
+        <p class="identity-kicker">渠道账号</p>
+        <h1 id="account-name" class="identity-name">正在载入账号…</h1>
+        <dl id="account-meta" class="identity-meta">
+          <div class="meta-cell"><dt>渠道</dt><dd id="account-channel">正在载入…</dd></div>
+          <div class="meta-cell"><dt>账号键</dt><dd id="account-key" class="mono">正在载入…</dd></div>
+          <div class="meta-cell"><dt>状态</dt><dd id="account-status">正在载入…</dd></div>
+          <div class="meta-cell"><dt>凭证授权</dt><dd id="account-check">正在载入…</dd></div>
+        </dl>
+        <p id="account-live-status" class="live-status" aria-live="polite">正在载入本地记录…</p>
+      </div>
+    </header>
+
+    <div id="account-alert" class="alert alert-error" role="alert" hidden></div>
+
+    {% if not can_write %}
+    <div class="notice notice-readonly" role="note">
+      <p><strong>只读查看</strong>：当前为「{{ role_label }}」角色，本页仅展示本地
+        Plans / Listings / Submissions / 渠道售价与待处理；不显示发布、取消与售价编辑控件。
+        授权仍以后端为准。</p>
+    </div>
+    {% elif not can_publish %}
+    <div class="notice notice-editor" role="note">
+      <p><strong>编辑者</strong>：当前为「{{ role_label }}」角色，可编辑草稿与渠道售价，
+        但不可确认发布/重提；发布控件不会显示。授权仍以后端为准。</p>
+    </div>
+    {% endif %}
+
+    {# 本页数据均为本地记录（含每账号最近一次成功观测到的渠道值作为历史展示） #}
+    <p class="hint muted channel-footnote">本页展示本地记录与本地统计；
+      要查看 Listing 的渠道实时状态，请进入单个 Listing 详情页（进入时查询一次并标注观测时间）。</p>
+
+    {# 本地统计条（由本地记录派生，服务端不另行计数） #}
+    <div id="account-summary" class="stat-strip" aria-label="本地统计" hidden>
+      <span class="stat-cell"><span class="stat-label">草稿计划</span><strong id="stat-plans-draft" class="stat-value">0</strong></span>
+      <span class="stat-cell"><span class="stat-label">已确认计划</span><strong id="stat-plans-confirmed" class="stat-value">0</strong></span>
+      <span class="stat-cell"><span class="stat-label">活动 Listing</span><strong id="stat-listings-active" class="stat-value">0</strong></span>
+      <span class="stat-cell"><span class="stat-label">待处理</span><strong id="stat-pending" class="stat-value">0</strong></span>
+      <span class="stat-cell"><span class="stat-label">运行中 Job</span><strong id="stat-jobs-running" class="stat-value">0</strong></span>
+    </div>
+
+    {# 账号下已知商品的快捷入口（新建计划以商品为单位；数据载入后出现） #}
+    <section id="account-products" class="block" aria-label="本账号下的商品" hidden>
+      <h3 class="block-title">本账号商品</h3>
+      <p class="state-line muted">正在载入账号商品…</p>
+    </section>
+
+    {# ---- 账号内分区（本地 Plans / Listings / Submissions+Jobs / 售价 / 待处理） ---- #}
+    <div class="account-layout">
+      <nav id="account-tabs" class="account-tabs" role="tablist" aria-label="账号详情分区" hidden>
+        <button id="tab-pending" class="account-tab" type="button" role="tab"
+                aria-controls="panel-pending" aria-selected="true">待处理</button>
+        <button id="tab-plans" class="account-tab" type="button" role="tab"
+                aria-controls="panel-plans" aria-selected="false">上架计划</button>
+        <button id="tab-listings" class="account-tab" type="button" role="tab"
+                aria-controls="panel-listings" aria-selected="false">Listing</button>
+        <button id="tab-submissions" class="account-tab" type="button" role="tab"
+                aria-controls="panel-submissions" aria-selected="false">提交与任务</button>
+        <button id="tab-prices" class="account-tab" type="button" role="tab"
+                aria-controls="panel-prices" aria-selected="false">渠道售价</button>
+      </nav>
+
+      <div class="account-panels">
+        {# ===== 待处理 ===== #}
+        <section id="panel-pending" class="section-panel" data-panel="pending" role="tabpanel"
+                 aria-labelledby="tab-pending">
+          <header class="panel-head">
+            <h2>待处理</h2>
+            <p class="panel-desc muted">需要留意的本地事项：运行中/排队中的提交与任务、
+              库存阻断、未知结果与需复核记录。本页不自动重试任何渠道请求。</p>
+          </header>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">类型</th>
+                <th scope="col">对象</th>
+                <th scope="col">状态</th>
+                <th scope="col">说明</th>
+                <th scope="col">时间</th>
+              </tr>
+            </thead>
+            <tbody id="pending-body">
+              <tr><td colspan="5" class="state-line muted">正在载入待处理事项…</td></tr>
+            </tbody>
+          </table>
+          <p id="pending-empty" class="state-line muted" hidden>没有待处理事项。</p>
+        </section>
+
+        {# ===== 上架计划（Listing Plan） ===== #}
+        <section id="panel-plans" class="section-panel" data-panel="plans" role="tabpanel"
+                 aria-labelledby="tab-plans" hidden>
+          <header class="panel-head">
+            <h2>上架计划</h2>
+            <p class="panel-desc muted">一个 Listing Plan 只针对一个商品与一个账号；
+              草稿可编辑，确认即冻结最终渠道 payload。售价在确认后变化会导致计划进入
+              价格阻断状态，需克隆新草稿重新确认。</p>
+          </header>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">计划</th>
+                <th scope="col">商品</th>
+                <th scope="col">组合方式</th>
+                <th scope="col">SKU 数</th>
+                <th scope="col">状态</th>
+                <th scope="col">更新时间</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="plans-body">
+              <tr><td colspan="7" class="state-line muted">正在载入计划列表…</td></tr>
+            </tbody>
+          </table>
+          <p id="plans-empty" class="state-line muted" hidden>暂无上架计划。</p>
+        </section>
+
+        {# ===== Listing ===== #}
+        <section id="panel-listings" class="section-panel" data-panel="listings" role="tabpanel"
+                 aria-labelledby="tab-listings" hidden>
+          <header class="panel-head">
+            <h2>Listing</h2>
+            <p class="panel-desc muted">平台内不可复用的 Listing 业务身份。渠道实时状态不在此
+              列表批量请求；点击某条进入详情页时查询一次并标注观测时间。</p>
+          </header>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Listing</th>
+                <th scope="col">商品</th>
+                <th scope="col">组合方式</th>
+                <th scope="col">成员</th>
+                <th scope="col">外部 ID</th>
+                <th scope="col">状态</th>
+                <th scope="col">创建时间</th>
+              </tr>
+            </thead>
+            <tbody id="listings-body">
+              <tr><td colspan="7" class="state-line muted">正在载入 Listing 列表…</td></tr>
+            </tbody>
+          </table>
+          <p id="listings-empty" class="state-line muted" hidden>暂无 Listing。</p>
+        </section>
+
+        {# ===== 提交与任务 ===== #}
+        <section id="panel-submissions" class="section-panel" data-panel="submissions" role="tabpanel"
+                 aria-labelledby="tab-submissions" hidden>
+          <header class="panel-head">
+            <h2>提交与任务</h2>
+            <p class="panel-desc muted">每次人工确认只触发一次渠道写请求；未知结果（UNKNOWN）
+              禁止自动重发，只能先发起只读对账。任务（Job）状态明确展示运行中/完成/失败。</p>
+          </header>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">提交</th>
+                <th scope="col">动作</th>
+                <th scope="col">Listing</th>
+                <th scope="col">状态</th>
+                <th scope="col">任务</th>
+                <th scope="col">说明</th>
+                <th scope="col">时间</th>
+              </tr>
+            </thead>
+            <tbody id="submissions-body">
+              <tr><td colspan="7" class="state-line muted">正在载入提交记录…</td></tr>
+            </tbody>
+          </table>
+          <p id="submissions-empty" class="state-line muted" hidden>暂无提交记录。</p>
+        </section>
+
+        {# ===== 渠道售价 ===== #}
+        <section id="panel-prices" class="section-panel" data-panel="prices" role="tabpanel"
+                 aria-labelledby="tab-prices" hidden>
+          <header class="panel-head">
+            <h2>渠道售价</h2>
+            <p class="panel-desc muted">售价为本地渠道层记录（CLP 正整数），保存即追加历史、不覆盖。
+              修改本地售价不会自动推送渠道；差异将生成为「待同步」事项由后续发布流程处理。
+              AI 不参与任何价格数值。</p>
+          </header>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">内部 SKU</th>
+                <th scope="col">最近售价</th>
+                <th scope="col">设置者</th>
+                <th scope="col">时间</th>
+                <th scope="col">备注</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="prices-body">
+              <tr><td colspan="6" class="state-line muted">正在载入渠道售价…</td></tr>
+            </tbody>
+          </table>
+          <p id="prices-empty" class="state-line muted" hidden>尚无渠道售价记录。</p>
+
+          {% if can_write %}
+          {# 售价编辑对话框（Editor+ 才渲染；只收集用户显式输入） #}
+          <div id="price-editor-host" class="editor-pane" hidden>
+            <h3 class="block-title">设置渠道售价</h3>
+            <p class="hint muted" id="price-editor-target">内部 SKU</p>
+            <div class="editor-form">
+              <div class="field-group">
+                <label class="field-label" for="price-amount-input">售价（CLP，正整数）</label>
+                <input id="price-amount-input" type="number" min="1" step="1" inputmode="numeric"
+                       autocomplete="off" aria-describedby="price-amount-hint" />
+                <p id="price-amount-hint" class="hint muted">只接受正整数比索（CLP）；不接受小数、0 或负值。</p>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="price-note-input">备注（可选）</label>
+                <input id="price-note-input" type="text" autocomplete="off" maxlength="500" />
+              </div>
+              <div class="button-row">
+                <button id="price-save-btn" class="button button-primary" type="button">保存售价</button>
+                <button id="price-cancel-btn" class="button button-ghost" type="button">取消</button>
+              </div>
+            </div>
+            <p id="price-editor-status" class="live-status" aria-live="polite"></p>
+          </div>
+          {% endif %}
+        </section>
+      </div>
+    </div>
+  </div>
+{% endblock %}
+{% block scripts %}
+  <script type="module" src="/static/js/channel.js"></script>
+{% endblock %}

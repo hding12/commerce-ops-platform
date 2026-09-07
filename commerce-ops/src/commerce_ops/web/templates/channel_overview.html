@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}渠道运营{% endblock %}
+{% block styles %}
+  {# 角色/能力机器值：Viewer/Editor 均不可发布；仅 Publisher/Admin 的
+     app-can-publish=1。页面隐藏按钮不代表授权，后端 Capability 才是权威边界。 #}
+  <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
+  <meta name="app-can-admin" content="{{ '1' if can_admin else '' }}" />
+  <link rel="stylesheet" href="/static/css/channel.css" />
+{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">渠道运营</span>
+  </nav>
+
+  <div id="channel-overview" class="channel-page" data-channel-page="overview">
+    <section class="page-head">
+      <p class="identity-kicker">渠道运营 · 总览</p>
+      <h1>渠道运营</h1>
+      <p class="muted">展示各渠道账号的本地启用状态、每账号一次轻量授权检查与本地业务统计；
+        本页不逐 Listing 请求渠道实时状态。渠道实时状态请进入单个 Listing 详情页查询。</p>
+    </section>
+
+    {% if not can_write %}
+    <div class="notice notice-readonly" role="note">
+      <p><strong>只读查看</strong>：当前为「{{ role_label }}」角色，可浏览账号与本地统计，
+        可触发只读渠道观测，但不显示发布/重提类控件；授权仍以后端为准。</p>
+    </div>
+    {% endif %}
+
+    <div id="overview-alert" class="alert alert-error" role="alert" hidden></div>
+
+    {# 轻量状态说明（字形 + 文本，颜色非唯一信号） #}
+    <ul class="state-legend" aria-label="账号状态说明">
+      <li>
+        <span class="ch-tag ch-ok"><span class="ch-glyph" aria-hidden="true">✓</span>启用</span>
+        <span class="hs-desc muted">本地账号处于启用状态，可创建计划与发布（仍需人工确认）。</span>
+      </li>
+      <li>
+        <span class="ch-tag ch-neutral"><span class="ch-glyph" aria-hidden="true">○</span>停用</span>
+        <span class="hs-desc muted">本地账号已停用；发布类操作会被拒绝。</span>
+      </li>
+      <li>
+        <span class="ch-tag ch-warn"><span class="ch-glyph" aria-hidden="true">!</span>凭证异常</span>
+        <span class="hs-desc muted">轻量授权检查失败或凭证将到期；本页只提示，进入账号详情查看。</span>
+      </li>
+    </ul>
+
+    <div class="channel-toolbar">
+      <p id="overview-status" class="live-status" aria-live="polite">正在载入账号列表与本地统计…</p>
+      <button id="overview-refresh" class="button button-ghost" type="button" hidden>刷新总览</button>
+    </div>
+
+    <section id="overview-accounts" class="account-grid" aria-label="渠道账号列表" aria-busy="true">
+      <p class="state-line muted">正在载入账号列表…</p>
+    </section>
+
+    <p class="hint muted channel-footnote">统计与账号状态均为本地记录；凭证授权等轻量检查在本页
+      载入时对每个账号执行一次。真实渠道观测值仅在 Listing 详情页查询并单独标注观测时间。</p>
+  </div>
+{% endblock %}
+{% block scripts %}
+  {# S6-05B：渠道页前端 ES Module（本包 static/js/channel.js）。无内联脚本、无外部资源。 #}
+  <script type="module" src="/static/js/channel.js"></script>
+{% endblock %}

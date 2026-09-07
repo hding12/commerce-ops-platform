@@ -1,0 +1,803 @@
+"""S6-05B 渠道页面壳 + channel.js 前端合同低层回归测试。
+
+范围与边界：
+
+- 只测试 ``commerce_ops.web.pages.channel`` 渲染层 + 随包静态资源与 ``channel.js``
+  的**纯函数/源码合同**；不依赖渠道 API / Application Service / Repository（它们由
+  S6-05A/05C 组合阶段注册并提供）。
+- 由于 ``app.py`` 不允许本任务修改，本测试在 ``create_app`` 之后**自行挂载**
+  channel 页面 router（等价于后续组合任务的注册），并复用正式安全中间件与中文模板。
+- HTML 断言覆盖：中文 IA、固定 DOM 合同、四步向导固定标题与顺序、角色服务端
+  gating（Viewer 无写控件与只读说明、Editor 无发布控件、Publisher/Admin 才渲染
+  confirm）、meta 能力标记、Listing 详情「一次查询 / 观测时间 / 本次查询失败 /
+  历史记录（不代表当前渠道状态）/ 无历史空态」文案、本地资源、无外部 URL。
+- Node 驱动 channel.js 纯函数（无 Node 时跳过）：状态中文映射与回退、tone、角色
+  动作集合（Viewer 只读 / UNKNOWN 只对账不重发 / BLOCKED 重新检查）、待处理派生、
+  本地统计、CLP 正整数校验与格式化、写请求体只含用户决定字段（无内部 ID/价格推导/
+  类目决定）、AI 建议种类白名单、观测值中文标签、Job 状态行（含 FAILED/UNKNOWN
+  解释）、SKU 选项派生。
+- 源码级检查：不使用 innerHTML / 外链 / 顶层 DOM 副作用；错误只走白名单中文映射。
+- 只使用合成数据；不读取正式数据根 / workspace / state / secrets / 日志 / 媒体 /
+  环境变量，不访问网络。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from commerce_ops.application.contracts import Role
+from commerce_ops.web import (
+    X_AUTHENTICATED_USER,
+    FixedUserAccessResolver,
+    create_app,
+)
+from commerce_ops.web.pages import channel as channel_pages
+
+SECRET = "s6-05b-channel-test-secret-0123456789abcdef"
+USERS: dict[str, Role] = {
+    "alice": Role.VIEWER,
+    "bob": Role.EDITOR,
+    "peter": Role.PUBLISHER,
+    "dana": Role.ADMIN,
+}
+
+ACCOUNT_KEY = "ml-cuenta-01"
+LISTING_KEY = "ML-100-abc"
+PLAN_ID = "pln-0001"
+PRODUCT_KEY = "calzas-rojas"
+
+# 固定 DOM 合同（每个 id 在对应页面中最多出现一次）
+OVERVIEW_IDS = ("channel-overview", "overview-status", "overview-refresh",
+                "overview-alert", "overview-accounts")
+ACCOUNT_IDS = ("channel-account", "account-identity", "account-name", "account-meta",
+               "account-alert", "account-summary", "account-products", "account-tabs",
+               "tab-pending", "tab-plans", "tab-listings", "tab-submissions", "tab-prices",
+               "panel-pending", "pending-body", "panel-plans", "plans-body",
+               "panel-listings", "listings-body", "panel-submissions", "submissions-body",
+               "panel-prices", "prices-body", "prices-empty")
+PRICE_EDITOR_IDS = ("price-editor-host", "price-amount-input", "price-save-btn")
+LISTING_IDS = ("channel-listing", "listing-identity", "listing-title", "listing-status",
+               "listing-mode", "listing-external", "listing-alert",
+               "listing-query", "listing-query-loading", "listing-query-success",
+               "listing-query-observed", "listing-snapshot", "listing-query-failure",
+               "listing-query-failure-text", "listing-history", "listing-history-empty",
+               "listing-query-retry", "listing-members-body", "listing-submissions")
+PLAN_IDS = ("listing-plan", "plan-identity", "plan-status", "plan-alert", "plan-notice",
+            "plan-wizard", "plan-step-1", "plan-step-2", "plan-step-3", "plan-step-4",
+            "plan-account-select", "plan-product-select", "plan-mode-variations",
+            "plan-mode-per-sku", "plan-members-body", "plan-hero-select",
+            "category-search-input", "category-search-btn", "category-ai-suggest",
+            "category-candidates", "category-attributes", "plan-title-input",
+            "plan-description-input", "content-ai-title", "content-ai-description",
+            "plan-step3-members", "plan-review", "plan-checks", "plan-job",
+            "plan-job-status", "plan-job-refresh", "wizard-prev", "wizard-next")
+
+_JS_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src" / "commerce_ops" / "web" / "static" / "js" / "channel.js"
+)
+
+
+def _resolver() -> FixedUserAccessResolver:
+    return FixedUserAccessResolver(dict(USERS))
+
+
+def build_app(**overrides: Any) -> Any:
+    kwargs: dict[str, Any] = {
+        "resolve_user_role": _resolver(),
+        "csrf_secret": SECRET,
+        "trusted_proxy_hosts": {"testclient", "127.0.0.1"},
+        "allowed_hosts": {"testserver"},
+    }
+    kwargs.update(overrides)
+    app = create_app(**kwargs)
+    # 等价于后续组合任务：显式注册渠道页面路由
+    app.include_router(channel_pages.router)
+    return app
+
+
+def client_for(app: Any, user: str | None, *, follow_redirects: bool = True) -> TestClient:
+    headers = {} if user is None else {X_AUTHENTICATED_USER: user}
+    return TestClient(app, headers=headers, follow_redirects=follow_redirects)
+
+
+def _no_external_resources(text: str) -> None:
+    low = text.lower()
+    assert "http://" not in low and "https://" not in low
+    assert 'src="//' not in text and 'href="//' not in text
+    assert "cdn" not in low
+
+
+def _ids_count_once(text: str, ids: tuple[str, ...]) -> None:
+    for ident in ids:
+        assert text.count(f'id="{ident}"') == 1, f"id 应恰好出现一次：{ident}"
+
+
+# ===========================================================================
+# 路由与安全
+# ===========================================================================
+
+URLS = {
+    "overview": "/channel",
+    "account": f"/channel/accounts/{ACCOUNT_KEY}",
+    "listing": f"/channel/listings/{ACCOUNT_KEY}/{LISTING_KEY}",
+    "plan_new": "/channel/plans/new",
+    "plan_resume": f"/channel/plans/{PLAN_ID}",
+}
+
+
+def test_channel_pages_render_for_all_roles() -> None:
+    app = build_app()
+    for user in ("alice", "bob", "peter", "dana"):
+        with client_for(app, user) as client:
+            for name, url in URLS.items():
+                resp = client.get(url)
+                assert resp.status_code == 200, (user, name)
+                assert "text/html" in resp.headers["content-type"]
+                assert 'lang="zh-CN"' in resp.text
+
+
+def test_channel_pages_require_identity() -> None:
+    app = build_app()
+    with TestClient(app, headers={}) as client:
+        for url in URLS.values():
+            resp = client.get(url)
+            assert resp.status_code == 401
+            assert resp.json()["error"]["code"] == "unauthorized"
+
+
+def test_channel_invalid_tokens_safe_404() -> None:
+    """非法身份 token（空格/前导点/非 ASCII/编码斜杠）一律安全 404 且不回显输入。"""
+    app = build_app()
+    bad_paths = (
+        f"/channel/accounts/a%20b",
+        f"/channel/accounts/.hidden",
+        f"/channel/accounts/%E5%95%86%E5%93%81",
+        f"/channel/listings/a%2Fb/{LISTING_KEY}",
+        f"/channel/listings/{ACCOUNT_KEY}/bad%20key",
+        f"/channel/plans/%E8%AE%A1%E5%88%92",
+        f"/channel/plans/a%2Fb",
+    )
+    with client_for(app, "bob") as client:
+        for path in bad_paths:
+            resp = client.get(path)
+            assert resp.status_code == 404, path
+            assert resp.json()["error"]["code"] == "not_found"
+
+
+def test_plan_new_preselect_attrs_only_valid() -> None:
+    app = build_app()
+    with client_for(app, "bob") as client:
+        good = client.get(
+            "/channel/plans/new"
+            f"?channel_account_key={ACCOUNT_KEY}&product_key={PRODUCT_KEY}"
+            "&junk=should-be-ignored"
+        )
+        assert good.status_code == 200
+        assert f'data-preselect-account="{ACCOUNT_KEY}"' in good.text
+        assert f'data-preselect-product="{PRODUCT_KEY}"' in good.text
+        assert "junk" not in good.text
+        # 非法预选参数被静默丢弃
+        bad = client.get("/channel/plans/new?channel_account_key=a%20b&product_key=%2Fetc")
+        assert bad.status_code == 200
+        assert 'data-preselect-account=""' in bad.text
+        assert 'data-preselect-product=""' in bad.text
+
+
+# ===========================================================================
+# 固定 DOM 合同与中文 IA
+# ===========================================================================
+
+
+def test_channel_overview_dom_contract_and_legend() -> None:
+    app = build_app()
+    with client_for(app, "bob") as client:
+        text = client.get(URLS["overview"]).text
+        _ids_count_once(text, OVERVIEW_IDS)
+        # 总览语义：本地账号状态 + 每账号一次轻量检查；明确不做逐 Listing 实时请求
+        for needle in ("渠道运营", "不逐 Listing 请求渠道实时状态", "启用", "停用", "凭证异常"):
+            assert needle in text
+        assert "channel-overview" in text
+        _no_external_resources(text)
+
+
+def test_channel_account_dom_contract_and_tabs() -> None:
+    app = build_app()
+    with client_for(app, "bob") as client:
+        text = client.get(URLS["account"]).text
+        _ids_count_once(text, ACCOUNT_IDS)
+        for label in ("待处理", "上架计划", "Listing", "提交与任务", "渠道售价"):
+            assert label in text
+        # 本页明确只展示本地数据
+        assert "本页展示本地记录与本地统计" in text
+        _no_external_resources(text)
+
+
+def test_channel_listing_page_real_time_semantics_labels() -> None:
+    """Listing 详情静态壳必须承载：一次查询 / 观测时间 / 失败 / 历史与空态语义。"""
+    app = build_app()
+    with client_for(app, "bob") as client:
+        text = client.get(URLS["listing"]).text
+        _ids_count_once(text, LISTING_IDS)
+        for needle in ("执行一次实时渠道查询", "观测时间", "本次查询失败",
+                       "历史观测记录", "不代表当前渠道状态", "尚无任何历史观测记录",
+                       "重新查询渠道状态", "禁止自动重发", "超时"):
+            assert needle in text, needle
+        # 状态说明：FAILED / UNKNOWN / BLOCKED / NEEDS_REVIEW 中文解释
+        for needle in ("失败 FAILED", "未知 UNKNOWN", "阻断 BLOCKED", "需复核 NEEDS_REVIEW"):
+            assert needle in text, needle
+        _no_external_resources(text)
+
+
+def test_plan_wizard_four_steps_in_fixed_order() -> None:
+    app = build_app()
+    with client_for(app, "peter") as client:
+        text = client.get(URLS["plan_resume"]).text
+        steps = re.findall(r'data-wizard-step="([1-4])"', text)
+        assert steps == ["1", "2", "3", "4"]
+        # 固定顺序：发布目标 → 发布内容 → 售价与库存 → 检查并确认
+        titles = re.findall(r'<span class="wizard-title">(.*?)</span>', text)
+        assert titles == ["发布目标", "发布内容", "售价与库存", "检查并确认"]
+        _ids_count_once(text, PLAN_IDS)
+
+
+def test_plan_wizard_role_gated_controls_server_side() -> None:
+    """Viewer/Editor/Publisher 的发布控件服务端 gating（隐藏按钮不代替后端授权）。"""
+    app = build_app()
+    url = URLS["plan_resume"]
+    with client_for(app, "alice") as client:
+        text = client.get(url).text
+        assert "notice notice-readonly" in text
+        assert "只读查看" in text
+        assert 'id="plan-save-draft"' not in text
+        assert 'id="plan-confirm"' not in text
+        assert 'name="app-can-write" content=""' in text
+        assert 'name="app-can-publish" content=""' in text
+        assert 'id="price-editor-host"' not in client.get(URLS["account"]).text
+    with client_for(app, "bob") as client:
+        text = client.get(url).text
+        assert "notice notice-editor" in text
+        assert "编辑者" in text
+        assert 'id="plan-save-draft"' in text
+        assert 'id="plan-confirm"' not in text  # Editor 不可发布
+        assert 'name="app-can-write" content="1"' in text
+        assert 'name="app-can-publish" content=""' in text
+        account = client.get(URLS["account"]).text
+        assert 'id="price-editor-host"' in account  # Editor 可维护售价
+    with client_for(app, "peter") as client:
+        text = client.get(url).text
+        assert 'id="plan-confirm"' in text
+        assert 'name="app-can-publish" content="1"' in text
+        assert "notice notice-editor" not in text
+    with client_for(app, "dana") as client:
+        text = client.get(url).text
+        assert 'id="plan-confirm"' in text
+        assert 'name="app-can-publish" content="1"' in text
+        assert 'name="app-can-admin" content="1"' in text
+
+
+def test_channel_local_static_assets_and_no_inline_scripts() -> None:
+    app = build_app()
+    with client_for(app, "bob") as client:
+        page = client.get(URLS["account"])
+        assert "/static/css/app.css" in page.text
+        assert "/static/css/channel.css" in page.text
+        assert '<script type="module" src="/static/js/channel.js"></script>' in page.text
+        assert page.text.count('<script type="module"') == 1
+        assert "<script>" not in page.text
+        assert "onclick=" not in page.text
+        assert "javascript:" not in page.text
+        assert 'style="' not in page.text
+        _no_external_resources(page.text)
+
+        css = client.get("/static/css/channel.css")
+        assert css.status_code == 200
+        assert "text/css" in css.headers["content-type"]
+        for needle in (":focus-visible", "@media", "[hidden]", "wizard-steps",
+                       "query-failure", "ch-tag"):
+            assert needle in css.text
+        assert "http" not in css.text
+
+
+# ===========================================================================
+# channel.js 纯函数合同（Node；无 Node 跳过）
+# ===========================================================================
+
+_JS_FACT_SCRIPT = r"""
+import * as m from "./channel.mjs";
+
+const out = {};
+
+// ---- 正整数 / CLP ----
+out.parse = {
+  ok: m.parsePositiveInt("123"),
+  intInput: m.parsePositiveInt(123),
+  zero: m.parsePositiveInt("0"),
+  float: m.parsePositiveInt("12.5"),
+  negative: m.parsePositiveInt("-3"),
+  space: m.parsePositiveInt(" 12"),
+  blank: m.parsePositiveInt("  "),
+  text: m.parsePositiveInt("abc"),
+  big: m.parsePositiveInt("99999999999999999999999999"),
+};
+out.clp = m.formatClp(1234567);
+out.clpBad = m.formatClp(0);
+
+// ---- token / 时间 ----
+out.tokens = {
+  ok: m.isOpaqueToken("ml-cuenta-01") && m.isOpaqueToken("rev_1.x"),
+  badSpace: !m.isOpaqueToken("bad key"),
+  badSlash: !m.isOpaqueToken("a/b"),
+  badType: !m.isOpaqueToken(42),
+};
+out.fmtTime = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(m.formatDateTime("2026-09-07T12:30:05Z"));
+out.fmtTimeBad = m.formatDateTime("nope") === "—";
+
+// ---- 中文映射与回退 ----
+out.zh = {
+  channel: m.channelZh("mercado_libre"),
+  account: m.accountStatusZh("disabled"),
+  lifecycle: m.lifecycleZh("external_deleted"),
+  plan: m.planStatusZh("blocked_price_changed"),
+  mode: m.listingModeZh("one_listing_per_sku"),
+  submission: m.submissionStatusZh("needs_review"),
+  op: m.operationZh("publish"),
+  job: m.jobStatusZh("unknown"),
+  query: m.queryStatusZh("failed"),
+  unknownLifecycle: m.lifecycleZh("mystery_token"),   // 未知 token 不伪造翻译
+};
+
+// ---- tone ----
+out.tone = {
+  blocked: m.submissionTone("blocked"),
+  failed: m.submissionTone("failed"),
+  unknown: m.submissionTone("unknown"),
+  okSub: m.submissionTone("succeeded"),
+  jobRun: m.jobTone("running"),
+  jobWarn: m.jobTone("unknown"),
+  planOk: m.planTone("confirmed"),
+  planWarn: m.planTone("blocked_price_changed"),
+  lifecycleActive: m.lifecycleTone("active"),
+};
+
+// ---- 开放状态 ----
+out.open = {
+  open: m.submissionIsOpen("blocked") && m.submissionIsOpen("unknown")
+    && m.submissionIsOpen("needs_review") && m.submissionIsOpen("failed"),
+  notOpen: !m.submissionIsOpen("succeeded") && !m.submissionIsOpen("canceled"),
+  jobRunning: m.jobIsRunning("running") && m.jobIsRunning("pending"),
+  jobDone: !m.jobIsRunning("succeeded"),
+};
+
+// ---- 角色 ----
+out.roles = {
+  write: !m.roleCanWrite("viewer") && m.roleCanWrite("editor")
+    && m.roleCanWrite("publisher") && m.roleCanWrite("admin"),
+  publish: !m.roleCanPublish("viewer") && !m.roleCanPublish("editor")
+    && m.roleCanPublish("publisher") && m.roleCanPublish("admin"),
+};
+
+// ---- 动作集合（Viewer 只读；UNKNOWN 只对账；Publisher 才 cancel/requeue） ----
+out.actions = {
+  viewerBlocked: m.submissionActionsFor("blocked", { canWrite: false, canPublish: false, canSync: true }),
+  editorBlocked: m.submissionActionsFor("blocked", { canWrite: true, canPublish: false, canSync: true }),
+  publisherBlocked: m.submissionActionsFor("blocked", { canWrite: true, canPublish: true, canSync: true }),
+  unknownSync: m.submissionActionsFor("unknown", { canWrite: false, canPublish: false, canSync: true }),
+  unknownNoSync: m.submissionActionsFor("unknown", { canWrite: false, canPublish: false, canSync: false }),
+  failedPublisher: m.submissionActionsFor("failed", { canPublish: true }).map((a) => a.action),
+  needsReview: m.submissionActionsFor("needs_review", { canPublish: true }),
+  sending: m.submissionActionsFor("sending", { canPublish: true }),
+};
+out.planActions = {
+  draftEditor: m.planActionsFor({ plan_id: "p1", status: "draft" }, { canWrite: true }).map((a) => a.action),
+  blockedWriter: m.planActionsFor({ plan_id: "p1", status: "blocked_price_changed" }, { canWrite: true }).map((a) => a.action),
+  blockedPublisher: m.planActionsFor({ plan_id: "p1", status: "blocked_price_changed" }, { canWrite: true, canPublish: true }).map((a) => a.action),
+  confirmedPublisher: m.planActionsFor({ plan_id: "p1", status: "confirmed" }, { canWrite: true, canPublish: true }).map((a) => a.action),
+  confirmedEditor: m.planActionsFor({ plan_id: "p1", status: "confirmed" }, { canWrite: true, canPublish: false }).map((a) => a.action),
+  canceled: m.planActionsFor({ plan_id: "p1", status: "canceled" }, { canPublish: true }).map((a) => a.action),
+};
+
+// ---- 待处理派生 / 统计 ----
+const pendingInput = {
+  plans: [{ plan_id: "p1", status: "blocked_price_changed", updated_at: "2026-09-01T08:00:00Z" }],
+  listings: [{ listing_key: "L1", channel_account_key: "acct", lifecycle_status: "stopping", created_at: "2026-09-01T08:00:00Z" }],
+  submissions: [{
+    submission_id: "s1", channel_account_key: "acct", listing_key: "L1",
+    status: "blocked", blocked_reason: "库存不足",
+    created_at: "2026-09-01T08:00:00Z", updated_at: "2026-09-01T08:00:00Z",
+  }, {
+    submission_id: "s2", channel_account_key: "acct", listing_key: "L1",
+    status: "unknown", created_at: "2026-09-01T09:00:00Z", updated_at: "2026-09-01T09:00:00Z",
+  }, {
+    submission_id: "s3", channel_account_key: "acct", listing_key: "L1",
+    status: "succeeded", created_at: "2026-09-01T10:00:00Z", updated_at: "2026-09-01T10:00:00Z",
+  }],
+};
+const pending = m.pendingItemsOf(pendingInput);
+out.pending = {
+  kinds: pending.map((i) => i.kind).sort().join(","),
+  includesUnknownText: pending.some((i) => i.detail.indexOf("禁止自动重发") !== -1),
+  allHaveHref: pending.every((i) => i.href && i.href.indexOf("/channel/") === 0),
+};
+out.stats = m.deriveStats({
+  plans: [{ status: "draft" }, { status: "draft" }, { status: "confirmed" }, { status: "blocked_price_changed" }],
+  listings: [{ lifecycle_status: "active" }, { lifecycle_status: "stopped" }],
+  submissions: [{ status: "blocked" }, { status: "succeeded" }],
+  jobs: [{ status: "running" }],
+});
+
+// ---- 观测快照 ----
+out.snapshot = {
+  price: m.snapshotValueLabel("price_clp"),
+  unknownKey: m.snapshotValueLabel("some_channel_field"),
+};
+out.check = {
+  ok: m.accountCheckInfo({ ok: true, authorized: true }).text,
+  notAuthorized: m.accountCheckInfo({ ok: true, authorized: false }).tone,
+  failed: m.accountCheckInfo({ ok: false, message: "检查失败" }).text,
+  none: m.accountCheckInfo(null).text,
+};
+
+// ---- 写请求体：只含用户决定字段 ----
+out.priceBody = m.priceSetBody({ channel_account_key: "acct-1", internal_sku: "SKU-1", amount: "15990", note: "note" });
+out.priceThrows = (() => {
+  const r = {};
+  try { m.priceSetBody({ channel_account_key: "bad key", internal_sku: "SKU-1", amount: "1" }); r.badAccount = false; } catch { r.badAccount = true; }
+  try { m.priceSetBody({ channel_account_key: "acct-1", internal_sku: "SKU-1", amount: "0" }); r.badAmount = false; } catch { r.badAmount = true; }
+  return r;
+})();
+out.ai = {
+  bodyKeys: Object.keys(m.aiSuggestionBody("category_search_term", { channel_account_key: "acct-1", product_key: "p", current: "zapato" })).sort().join(","),
+  throwsBadKind: (() => { try { m.aiSuggestionBody("price", {}); return false; } catch { return true; } })(),
+};
+const goodDraft = {
+  channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-0001",
+  listing_mode: "one_listing_with_variations",
+  members: [{ internal_sku: "SKU-1", variant_key: "azul", price_clp: "12990", publish_quantity: "2", units_per_sale: "3" }],
+  content: { category_id: "MLC1051", title: "Zapatillas rojas", description: "desc", attributes: { BRAND: "X" } },
+  hero_version_refs: ["hero-0001"],
+};
+out.draft = {
+  keys: Object.keys(m.planDraftBody(goodDraft)).sort().join(","),
+  member: m.planDraftBody(goodDraft).members[0],
+};
+out.draftThrows = (() => {
+  const r = {};
+  const clone = (patch) => Object.assign({}, goodDraft, patch);
+  try { m.planDraftBody(clone({ members: [{ internal_sku: "SKU-1", variant_key: "azul", price_clp: "abc", publish_quantity: "2", units_per_sale: "3" }] })); r.badPrice = false; } catch { r.badPrice = true; }
+  try { m.planDraftBody(clone({ members: [] })); r.emptyMembers = false; } catch { r.emptyMembers = true; }
+  try { m.planDraftBody(clone({ content: { category_id: "", title: "x", description: "" } })); r.noCategory = false; } catch { r.noCategory = true; }
+  try { m.planDraftBody(clone({ content: { category_id: "a/b", title: "x", description: "" } })); r.badCategory = false; } catch { r.badCategory = true; }
+  try { m.planDraftBody(clone({ content: { category_id: "MLC1051", title: "x", description: "" }, listing_mode: "custom" })); r.badMode = false; } catch { r.badMode = true; }
+  return r;
+})();
+out.aiSuggestNotInDraft = (() => {
+  const json = JSON.stringify(m.planDraftBody(goodDraft));
+  return { hasNoAi: json.indexOf("ai_") === -1, hasNoSecret: json.toLowerCase().indexOf("token") === -1 };
+})();
+
+// ---- Job 状态行（FAILED/UNKNOWN 中文解释） ----
+out.job = {
+  running: m.jobStatusLine({ job_id: "j1", status: "running" }),
+  pending: m.jobStatusLine({ job_id: "j1", status: "pending" }),
+  ok: m.jobStatusLine({ job_id: "j1", status: "succeeded" }).text,
+  failed: m.jobStatusLine({ job_id: "j1", status: "failed" }).text,
+  unknownText: m.jobStatusLine({ job_id: "j1", status: "unknown" }).text,
+  unknownHelp: m.jobStatusLine({ job_id: "j1", status: "unknown" }).help,
+  none: m.jobStatusLine(null).text,
+};
+
+// ---- 复查摘要 / 校验行 ----
+out.review = m.planReviewSummary({
+  plan_id: "p1", channel: "mercado_libre", channel_account_key: "acct",
+  product_key: "prod", listing_mode: "one_listing_per_sku", status: "draft",
+  members: [{ publish_quantity: 2, units_per_sale: 3 }],
+  content: { category_id: "MLC1051", title: "Titulo" },
+  created_by: "bob", created_at: "2026-09-01T00:00:00Z", updated_at: "2026-09-01T00:00:00Z",
+}).length;
+out.checks = {
+  empty: m.planCheckRows(null),
+  mixed: m.planCheckRows([
+    { check: "prices_set", ok: true, checked_at: "2026-09-01T00:00:00Z", message: null },
+    { check: "final_preflight", ok: false, checked_at: "2026-09-01T00:00:00Z", message: "库存不足" },
+  ]),
+};
+
+// ---- SKU 选项 ----
+const ws = {
+  product_key: "prod-1",
+  styles: [
+    { style_id: "s1", style_key: "default", name: "Dinosaurio", status: "active",
+      variants: [
+        { variant_id: "v1", variant_key: "azul", status: "active",
+          dimensions: { color: "azul", size: "m" }, internal_sku: "SKU-1" },
+        { variant_id: "v2", variant_key: "sin-sku", status: "active", dimensions: {}, internal_sku: null },
+      ] },
+    { style_id: "s2", style_key: "old", name: "Viejo", status: "archived",
+      variants: [{ variant_id: "v3", variant_key: "rojo", status: "active",
+        dimensions: {}, internal_sku: "SKU-9" }] },
+  ],
+};
+const options = m.skuOptionsOf(ws);
+out.sku = {
+  count: options.length,
+  first: m.skuLabelText(options[0]),
+  labelEmpty: m.skuLabelText(null),
+};
+
+// ---- 错误白名单（服务端动态正文绝不上屏） ----
+out.err = {
+  codeText: m.apiErrorZh({ error: { code: "forbidden", message: "top secret" } }),
+  unknownCode: m.apiErrorZh({ error: { code: "wat", message: "x" } }),
+  reason: m.errorReason({ error: { details: { reason: "csrf_missing" } } }),
+};
+console.log(JSON.stringify(out));
+"""
+
+
+def _run_channel_js_facts(tmp_path: Path) -> dict[str, Any]:
+    """把 channel.js 复制为 .mjs 并由 Node 执行事实脚本；无 Node 则跳过。"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node 不可用，跳过 JS 纯函数确定性测试（真实浏览器验收由 Codex 执行）")
+    copy = tmp_path / "channel.mjs"
+    copy.write_bytes(_JS_PATH.read_bytes())
+    driver = tmp_path / "driver.mjs"
+    driver.write_text(_JS_FACT_SCRIPT, encoding="utf-8")
+    proc = subprocess.run(
+        [node, str(driver)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"node 失败：{proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+@pytest.fixture(scope="module")
+def facts(tmp_path_factory: Any) -> dict[str, Any]:
+    return _run_channel_js_facts(tmp_path_factory.mktemp("channel-js-facts"))
+
+
+def _src() -> str:
+    return _JS_PATH.read_text(encoding="utf-8")
+
+
+def _code_only() -> str:
+    src = _src()
+    src = re.sub(r"/\*[\s\S]*?\*/", "", src)
+    src = re.sub(r"//[^\n]*", "", src)
+    return src
+
+
+def test_channel_js_exists_and_is_es_module() -> None:
+    assert _JS_PATH.exists()
+    src = _src()
+    assert src.startswith("/*")
+    assert "export function" in src
+    # 顶层无 DOM 副作用；浏览器初始化以 typeof document 守卫
+    assert 'if (typeof document !== "undefined")' in src
+    assert 'document.addEventListener("DOMContentLoaded", initChannelPage)' in src
+
+
+def test_channel_js_no_innerhtml_no_external_urls() -> None:
+    src = _code_only()
+    for token in ("innerHTML", "outerHTML", "insertAdjacentHTML",
+                  "document.write", "eval(", "new Function",
+                  "http://", "https://", "//cdn."):
+        assert token not in src, f"channel.js 代码禁止出现：{token}"
+    # 只使用本地 ES Module（路径前缀 /static/ 与相对 /api 均不含外链协议）
+    assert "/static/js/channel.js" not in src  # 模块自身不引用自己
+    assert "encodeURIComponent(" in src
+
+
+def test_channel_js_api_and_media_paths_controlled() -> None:
+    src = _src()
+    for needle in ('/api/v1/channel/overview', '/api/v1/channel/accounts/',
+                   '/api/v1/channel/listings/', '/api/v1/channel/prices',
+                   '/api/v1/channel/ai/suggestions', '/api/v1/channel/jobs/',
+                   '/api/v1/channel/plans/',
+                   '/api/v1/products/', '/media-workspace', '/hero-versions'):
+        assert needle in src, needle
+    assert "encodeURIComponent(accountKey)" in src
+    assert "encodeURIComponent(listingKey)" in src
+    assert "encodeURIComponent(productKey)" in src
+    assert "apiErrorZh(payload)" in src
+    assert 'X-CSRF-Token' in src
+    assert "Idempotency-Key" in src
+    assert 'readMeta("csrf-token")' in src
+    assert 'readMeta("app-can-write")' in src
+    assert 'readMeta("app-can-publish")' in src
+    assert "textContent" in src
+
+
+def test_channel_js_writes_have_idempotency_and_busy_guard() -> None:
+    src = _code_only()
+    # 写请求统一带每次用户意图唯一幂等键；提交中禁用写控件（防重复提交）
+    assert "headers[\"Idempotency-Key\"]" in src
+    assert "state.inFlight" in src
+    assert "setControlsBusy(true)" in src
+    # 不为空跑自动重试：轮询上限存在，UNKNOWN 不自动重发
+    assert "autoAttempts" in src
+    # 服务端动态正文/secret 不上屏
+    assert 'ERROR_FALLBACK_TEXT' in src
+
+
+# ---------------------------------------------------------------------------
+# 纯函数事实断言
+# ---------------------------------------------------------------------------
+
+
+def test_js_positive_int_and_clp(facts: dict[str, Any]) -> None:
+    p = facts["parse"]
+    assert p["ok"] == {"ok": True, "message": "", "value": 123}
+    assert p["intInput"]["value"] == 123 and p["intInput"]["ok"] is True
+    for key in ("zero", "float", "negative", "space", "blank", "text", "big"):
+        assert p[key]["ok"] is False, key
+    assert facts["clp"] == "1.234.567 CLP"
+    assert facts["clpBad"] == "0"
+
+
+def test_js_time_and_tokens(facts: dict[str, Any]) -> None:
+    assert facts["fmtTime"] is True
+    assert facts["fmtTimeBad"] is True
+    t = facts["tokens"]
+    assert t["ok"] is True and t["badSpace"] is True and t["badSlash"] is True
+    assert t["badType"] is True
+
+
+def test_js_zh_maps_with_fallback(facts: dict[str, Any]) -> None:
+    z = facts["zh"]
+    assert z["channel"] == "Mercado Libre"
+    assert z["account"] == "停用"
+    assert z["lifecycle"] == "外部已删除"
+    assert z["plan"] == "价格阻断"
+    assert z["mode"] == "每 SKU 独立 Listing"
+    assert z["submission"] == "需复核"
+    assert z["op"] == "发布"
+    assert z["job"] == "未知"
+    assert z["query"] == "失败"
+    assert z["unknownLifecycle"] == "mystery_token"  # 未知 token 不伪造翻译
+
+
+def test_js_tone_maps(facts: dict[str, Any]) -> None:
+    tone = facts["tone"]
+    assert tone["blocked"] == "warn" and tone["failed"] == "error"
+    assert tone["unknown"] == "warn" and tone["okSub"] == "ok"
+    assert tone["jobRun"] == "neutral" and tone["jobWarn"] == "warn"
+    assert tone["planOk"] == "ok" and tone["planWarn"] == "warn"
+    assert tone["lifecycleActive"] == "ok"
+
+
+def test_js_open_status_and_roles(facts: dict[str, Any]) -> None:
+    assert facts["open"]["open"] is True and facts["open"]["notOpen"] is True
+    assert facts["open"]["jobRunning"] is True and facts["open"]["jobDone"] is True
+    assert facts["roles"]["write"] is True and facts["roles"]["publish"] is True
+
+
+def test_js_submission_actions_role_gated(facts: dict[str, Any]) -> None:
+    a = facts["actions"]
+    # Viewer：任何状态都没有发布类动作
+    assert a["viewerBlocked"] == []
+    # Editor：无 publish 能力 → blocked 无动作（requeue/cancel 需要 channel.publish）
+    assert a["editorBlocked"] == []
+    pub = [x["action"] for x in a["publisherBlocked"]]
+    assert pub == ["requeue", "cancel"]
+    # UNKNOWN：只有只读对账（channel.sync 即 Viewer 亦可）；无同步能力则无动作
+    assert [x["action"] for x in a["unknownSync"]] == ["reconcile"]
+    assert a["unknownNoSync"] == []
+    # failed 只允许发布者重新提交（生成新提交记录，不改旧记录）
+    assert a["failedPublisher"] == ["resubmit"]
+    assert a["needsReview"] == []
+    assert a["sending"] == []
+
+
+def test_js_plan_actions_role_gated(facts: dict[str, Any]) -> None:
+    pa = facts["planActions"]
+    assert pa["draftEditor"] == ["edit"]
+    # 价格阻断：可写但不可发布（Editor）只能查看；发布者才能克隆为新草稿
+    assert pa["blockedWriter"] == ["view"]
+    assert pa["blockedPublisher"] == ["edit"]
+    assert "cancel" in pa["confirmedPublisher"]
+    # Editor 对已确认计划只能查看，不能取消
+    assert pa["confirmedEditor"] == ["view"]
+    assert pa["canceled"] == ["view"]
+
+
+def test_js_pending_derivation_and_stats(facts: dict[str, Any]) -> None:
+    p = facts["pending"]
+    # 阻断 + 未知 两个 Submission 都进入待处理（成功的不算）；含「禁止自动重发」说明
+    assert p["kinds"] == "listing,plan,submission,submission"
+    assert p["includesUnknownText"] is True
+    assert p["allHaveHref"] is True
+    stats = facts["stats"]
+    assert stats["plan_drafts"] == 2
+    assert stats["plans_confirmed"] == 1
+    assert stats["plans_blocked_price_changed"] == 1
+    assert stats["listings_active"] == 1
+    assert stats["pending"] >= 1
+    assert stats["jobs_running"] == 1
+
+
+def test_js_snapshot_labels_and_check_info(facts: dict[str, Any]) -> None:
+    assert facts["snapshot"]["price"] == "渠道售价 (CLP)"
+    assert facts["snapshot"]["unknownKey"] == "some_channel_field"
+    assert facts["check"]["ok"] == "凭证授权正常"
+    assert facts["check"]["notAuthorized"] == "warn"
+    assert "失败" in facts["check"]["failed"]
+    assert facts["check"]["none"] == "无检查记录"
+
+
+def test_js_price_and_ai_bodies_strict(facts: dict[str, Any]) -> None:
+    body = facts["priceBody"]
+    assert body == {
+        "channel_account_key": "acct-1", "internal_sku": "SKU-1",
+        "amount": 15990, "note": "note",
+    }
+    assert facts["priceThrows"]["badAccount"] is True
+    assert facts["priceThrows"]["badAmount"] is True
+    assert facts["ai"]["bodyKeys"] == "channel_account_key,current,kind,product_key"
+    assert facts["ai"]["throwsBadKind"] is True
+
+
+def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:
+    assert facts["draft"]["keys"] == (
+        "channel_account_key,content,hero_version_refs,listing_mode,members,"
+        "product_key,source_revision_id"
+    )
+    member = facts["draft"]["member"]
+    assert member["price_clp"] == 12990
+    assert member["publish_quantity"] == 2 and member["units_per_sale"] == 3
+    assert facts["draftThrows"]["badPrice"] is True
+    assert facts["draftThrows"]["emptyMembers"] is True
+    # 类目必须存在且为受限身份 token（形如官方候选）；正式来源由后端 Capability 判定
+    assert facts["draftThrows"]["noCategory"] is True
+    assert facts["draftThrows"]["badCategory"] is True
+    assert facts["draftThrows"]["badMode"] is True
+    assert facts["aiSuggestNotInDraft"]["hasNoAi"] is True
+    assert facts["aiSuggestNotInDraft"]["hasNoSecret"] is True
+
+
+def test_js_job_status_lines_explain_failure_and_unknown(facts: dict[str, Any]) -> None:
+    job = facts["job"]
+    assert job["running"]["tone"] == "running"
+    assert "正在运行" in job["running"]["text"]
+    assert "等待 Worker" in job["pending"]["text"]
+    assert job["ok"] == "发布任务已成功完成"
+    assert job["failed"] == "发布任务失败"
+    assert "UNKNOWN" in job["unknownText"]
+    # 明确：禁止自动重发，先只读对账
+    assert "不会自动重发" in job["unknownHelp"]
+    assert job["none"] == "任务状态未知"
+
+
+def test_js_review_and_checks(facts: dict[str, Any]) -> None:
+    assert facts["review"] == 12
+    checks = facts["checks"]
+    assert len(checks["empty"]) == 1 and checks["empty"][0]["ok"] is False
+    assert checks["mixed"][0]["ok"] is True
+    assert checks["mixed"][1]["ok"] is False
+    assert "库存不足" in checks["mixed"][1]["text"]
+
+
+def test_js_sku_options_only_active_sku(facts: dict[str, Any]) -> None:
+    sku = facts["sku"]
+    assert sku["count"] == 1  # 归档款式与无 internal_sku 变体被排除
+    assert sku["first"] == "Dinosaurio · azul · m"
+    assert sku["labelEmpty"] == ""
+
+
+def test_js_api_error_zh_whitelist(facts: dict[str, Any]) -> None:
+    assert facts["err"]["codeText"] == "当前账号无此操作权限"
+    assert "top secret" not in facts["err"]["codeText"]
+    assert facts["err"]["unknownCode"] == "操作未完成，请稍后重试"
+    assert facts["err"]["reason"] == "csrf_missing"

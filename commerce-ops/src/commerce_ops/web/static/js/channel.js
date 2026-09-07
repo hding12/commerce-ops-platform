@@ -1,0 +1,2902 @@
+/* Commerce Ops Platform · 渠道运营前端模块（S6-05B；对接 S6-05A 冻结渠道 JSON API 与
+ * S4 媒体只读端点）。
+ *
+ * 职责边界（严格保持 allowlist；页面壳 / 模板 / CSS 为冻结 DOM 合同）：
+ *   - 只调用冻结渠道 API（前缀 /api/v1/channel）与媒体只读端点：
+ *       · GET  /api/v1/channel/overview                    总览：每账号轻量检查 + 本地统计
+ *       · GET  /api/v1/channel/accounts/{account_key}      账号详情（只读本地数据）
+ *       · GET  /api/v1/channel/listings/{account}/{listing} Listing 详情（每次请求执行
+ *         一次实时渠道查询；query 与 snapshot 独立返回）
+ *       · POST /api/v1/channel/prices                     设置渠道售价（pricing.write）
+ *       · GET  /api/v1/channel/categories/search          官方类目候选（只读，渠道实时）
+ *       · POST /api/v1/channel/ai/suggestions             AI 建议搜索词 / 文案（editor+，
+ *         ai.invoke；只产生文本建议，绝不产生正式 category_id / 价格 / 数量）
+ *       · GET/POST/PATCH /api/v1/channel/plans[…]/actions 草稿与确认动作
+ *       · POST /api/v1/channel/submissions/{id}/actions   cancel/requeue/resubmit/
+ *         reconcile
+ *       · GET  /api/v1/channel/jobs/{job_id}              Job 状态（只读轮询）
+ *       · GET  /api/v1/products/{key}/media-workspace /hero-versions（S4 只读）
+ *
+ * 响应形状（S6-05B 冻结数据合同；S6-05A 据此实现。成功统一 {data:…}；错误由全局
+ * 异常处理器返回 {error:{code,message,details}}，动态正文绝不上屏）：
+ *
+ *   GET /api/v1/channel/overview → {data:{
+ *       "fetched_at": ISO,
+ *       "accounts": [{            // 每账号做一次轻量检查；不逐 Listing 实时请求
+ *           "channel": "mercado_libre"|"paris",
+ *           "channel_account_key": token, "display_name": str,
+ *           "status": "enabled"|"disabled",
+ *           "check": {"ok": bool, "authorized": bool,
+ *                      "credential_expires_at": ISO|null, "message": str|null},
+ *           "local": {"plan_drafts": int, "plans_confirmed": int,
+ *                      "plans_blocked_price_changed": int, "listings_active": int,
+ *                      "listings_total": int, "pending": int, "jobs_running": int,
+ *                      "submissions_total": int}
+ *       }]}
+ *
+ *   GET /api/v1/channel/accounts/{account_key} → {data:{
+ *       "account": {ChannelAccount 公开字段 + "check": 同上},   // 本地静态
+ *       "products": [{              // 可选：本账号有本地记录的商品（供新建计划选品）
+ *           "product_key": token, "listing_count": int,
+ *           "draft_plan_count": int, "source_revision_id": str|null}],
+ *       "plans": [ListingPlan 公开字段…],      // to_public
+ *       "listings": [ChannelListing 公开字段…],
+ *       "submissions": [Submission 公开字段…],
+ *       "jobs": [Job 公开字段…],
+ *       "prices": [ChannelPriceRecord 公开字段…]}   // 按保存顺序（升序）追加历史
+ *
+ *   GET /api/v1/channel/listings/{account}/{listing} → {data:{
+ *       "listing": ChannelListing 公开字段…,        // 本地身份
+ *       "plan": ListingPlan 公开字段…|null,          // 来源计划
+ *       "query": {                                  // 本次请求恰执行一次实时渠道查询
+ *           "query_status": "succeeded"|"failed", "queried_at": ISO,
+ *           "is_current": bool, "snapshot_is_stale": bool,
+ *           "snapshot": {"listing_key":…, "channel_account_key":…,
+ *                        "external_listing_id": str|null, "observed_at": ISO,
+ *                        "values": {str:int|str}}|null,
+ *           "failure": {"kind":…, "scope":…, "code":…, "message": str|null,
+ *                        "details":…, "occurred_at": ISO}|null},
+ *       "submissions": [{"submission": Submission 公开字段…,
+ *                        "jobs": [Job 公开字段…]}]}
+ *
+ *   POST /api/v1/channel/prices {channel_account_key, internal_sku,
+ *        amount(CLP 正整数), note?} → {data:{"record": ChannelPriceRecord 公开字段…}}
+ *
+ *   GET  /api/v1/channel/categories/search?channel_account_key=&q=
+ *        → {data:{"search_term":str,"searched_at":ISO,
+ *                 "candidates":[{"category_id":token,"name":str}]}}
+ *   GET  /api/v1/channel/categories/{category_id}/attributes?channel_account_key=
+ *        → {data:{"category_id":token,"retrieved_at":ISO,
+ *                 "attributes":[{"attribute_id":token,"required":bool,
+ *                                 "domain":[str]|null}]}}
+ *   POST /api/v1/channel/ai/suggestions {kind, channel_account_key, product_key?,
+ *        current?} → {data:{"suggestions":[str]}}    // 只产生文本建议
+ *
+ *   GET    /api/v1/channel/plans/{plan_id} → {data:{"plan": ListingPlan 公开字段…}}
+ *   POST   /api/v1/channel/plans {channel_account_key, product_key,
+ *        source_revision_id, listing_mode, members:[{internal_sku, variant_key,
+ *        price_clp, publish_quantity, units_per_sale, seller_sku?}],
+ *        content:{category_id, title, description, attributes, catalog_snapshot_hash?},
+ *        hero_version_refs:[token]}          // 新建草稿（Editor+）
+ *         或 {clone_of_plan_id}              // 克隆价格阻断计划为新草稿（Publisher+）
+ *        → {data:{"plan": ListingPlan 公开字段…}}
+ *   PATCH  /api/v1/channel/plans/{plan_id}（草稿字段子集）→ {data:{"plan":…}}
+ *   POST   /api/v1/channel/plans/{plan_id}/actions
+ *        {"action":"confirm"} → {data:{"plan":…,"submission":…,"job":…}}
+ *        {"action":"cancel","reason":str} → {data:{"plan":…}}
+ *   POST   /api/v1/channel/submissions/{submission_id}/actions
+ *        {"action":"cancel"|"requeue"|"resubmit"|"reconcile", "reason"?:str}
+ *        → {data:{"submission":…,"jobs":[Job 公开字段…]}}
+ *   GET    /api/v1/channel/jobs/{job_id} → {data:{"job": Job 公开字段…}}
+ *
+ * 角色门禁（前端只用于隐藏控件；后端 Capability 权威）：set price / plan 草稿保存为
+ * Editor+（pricing.write / product.write）；confirm / cancel / requeue / resubmit 为
+ * Publisher+（channel.publish）；reconcile 为 channel.sync（Viewer+ 只读对账）；
+ * UNKNOWN 禁止自动重发。
+ *   - 服务端投影是权威状态：写成功后重新 GET 并整体重渲染，不把 DOM 当权威、不模拟成功。
+ *   - 状态展示纪律（S6-01）：
+ *       · Listing 详情载入只查询一次；成功标注「观测时间」；失败醒目标注「本次查询失败」，
+ *         旧快照只作为「历史记录（不代表当前渠道状态）」展示并标注历史时间，无历史则空态；
+ *         超时不自动重试（只有显式按钮）。
+ *       · FAILED / UNKNOWN / BLOCKED / NEEDS_REVIEW 等状态显示中文解释与允许动作；
+ *         UNKNOWN 只提供只读对账，禁止自动重发。
+ *       · Viewer 不渲染发布控件；Editor 可编辑草稿与售价但不可发布/重提；仅
+ *         Publisher/Admin 显示确认发布/重提/取消（后端 Capability 仍为权威）。
+ *   - 角色/能力取自 base.html meta（app-can-write / app-can-publish / app-role）；
+ *     AI 建议与候选只可被用户采纳，正式 category_id / 价格 / 数量 / 发布决定一律由用户决定。
+ *   - 写请求串行单飞、带每次用户意图唯一 Idempotency-Key 与 X-CSRF-Token；提交中明确
+ *     提示并禁用按钮，防重复提交；不展示 secret 或原始响应（错误只走白名单中文映射 +
+ *     领域安全 message，绝不上屏原始 JSON）。
+ *   - 所有动态文本经 textContent / DOM API，绝不用 HTML 字符串拼接用户数据；无外部资源。
+ *   - 顶层无 DOM 副作用：纯函数以 ``export`` 导出（Node 可导入做确定性测试）；浏览器
+ *     初始化在文件末尾以 ``typeof document`` 守卫。
+ */
+
+/* ---------------------------------------------------------------------------
+ * 冻结常量与中文映射
+ * ------------------------------------------------------------------------- */
+
+//: 不透明身份 token（与 S6-01 clean_identity_token 一致的宽松形状）。
+export const OPAQUE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
+//: CLP 售价输入：正整数（拒绝 0/小数/负号/空白/非数字）。
+export const POSITIVE_INT_RE = /^[1-9]\d*$/;
+
+//: 冻结渠道 API 相对路径构造器（身份均经 encodeURIComponent 的受控相对路径）。
+export const CHANNEL_API = {
+  overview: () => `/api/v1/channel/overview`,
+  account: (accountKey) =>
+    `/api/v1/channel/accounts/${encodeURIComponent(accountKey)}`,
+  listing: (accountKey, listingKey) =>
+    `/api/v1/channel/listings/${encodeURIComponent(accountKey)}/${encodeURIComponent(listingKey)}`,
+  setPrice: () => `/api/v1/channel/prices`,
+  categorySearch: (accountKey, q) =>
+    `/api/v1/channel/categories/search?channel_account_key=${encodeURIComponent(accountKey)}&q=${encodeURIComponent(q)}`,
+  aiSuggestions: () => `/api/v1/channel/ai/suggestions`,
+  plan: (planId) => `/api/v1/channel/plans/${encodeURIComponent(planId)}`,
+  plans: () => `/api/v1/channel/plans`,
+  planAction: (planId) =>
+    `/api/v1/channel/plans/${encodeURIComponent(planId)}/actions`,
+  submissionAction: (submissionId) =>
+    `/api/v1/channel/submissions/${encodeURIComponent(submissionId)}/actions`,
+  job: (jobId) => `/api/v1/channel/jobs/${encodeURIComponent(jobId)}`,
+};
+
+//: S4 媒体只读端点（主图版本 / 商品工作区；与 media.js 同路径）。
+export const MEDIA_API = {
+  workspace: (productKey) =>
+    `/api/v1/products/${encodeURIComponent(productKey)}/media-workspace`,
+  heroVersions: (productKey) =>
+    `/api/v1/products/${encodeURIComponent(productKey)}/hero-versions`,
+};
+
+//: 渠道 → 中文。
+export const CHANNEL_ZH = Object.freeze({
+  mercado_libre: "Mercado Libre",
+  paris: "Paris",
+});
+//: 账号本地状态 → 中文。
+export const ACCOUNT_STATUS_ZH = Object.freeze({ enabled: "启用", disabled: "停用" });
+//: Listing 生命周期状态 → 中文。
+export const LIFECYCLE_ZH = Object.freeze({
+  active: "活动",
+  stopping: "下架中",
+  stopped: "已下架",
+  archived: "已归档",
+  external_deleted: "外部已删除",
+});
+//: Listing Plan 状态 → 中文。
+export const PLAN_STATUS_ZH = Object.freeze({
+  draft: "草稿",
+  confirmed: "已确认",
+  blocked_price_changed: "价格阻断",
+  partially_canceled: "部分取消",
+  canceled: "已取消",
+});
+//: 组合方式 → 中文。
+export const LISTING_MODE_ZH = Object.freeze({
+  one_listing_with_variations: "单 Listing 多变体",
+  one_listing_per_sku: "每 SKU 独立 Listing",
+});
+//: Submission 状态 → 中文。
+export const SUBMISSION_STATUS_ZH = Object.freeze({
+  draft: "草稿",
+  confirmed: "已确认",
+  queued: "排队",
+  blocked: "阻断",
+  sending: "发送中",
+  succeeded: "成功",
+  failed: "失败",
+  unknown: "未知",
+  reconciling: "对账中",
+  needs_review: "需复核",
+  canceled: "已取消",
+});
+//: Submission 动作意图 → 中文。
+export const OPERATION_ZH = Object.freeze({
+  publish: "发布",
+  update: "更新",
+  stop: "下架",
+});
+//: Job 状态 → 中文。
+export const JOB_STATUS_ZH = Object.freeze({
+  pending: "等待中",
+  running: "运行中",
+  succeeded: "成功",
+  failed: "失败",
+  unknown: "未知",
+  canceled: "已取消",
+});
+//: 查询结果状态 → 中文。
+export const QUERY_STATUS_ZH = Object.freeze({ succeeded: "成功", failed: "失败" });
+//: 不确定传输原因 → 中文。
+export const UNCERTAIN_REASON_ZH = Object.freeze({
+  timeout: "渠道请求超时",
+  connection_dropped: "连接中断",
+  response_parse_failed: "渠道响应解析失败",
+  response_lost: "渠道响应丢失",
+  reconcile_unresolved: "只读对账仍无法确认结果",
+});
+//: Attempt 结果 → 中文。
+export const ATTEMPT_OUTCOME_ZH = Object.freeze({
+  succeeded: "成功",
+  failed: "失败",
+  unknown: "未知",
+});
+//: 失败范围 → 中文。
+export const ERROR_SCOPE_ZH = Object.freeze({
+  local: "仅影响当前 SKU/Listing",
+  global: "影响同计划全部未发送项",
+});
+
+//: 稳定 API 错误码 → 中文（用户可见文案只走白名单，绝不显示服务端动态正文）。
+export const ERROR_TEXT = Object.freeze({
+  internal_error: "服务内部错误，请稍后重试",
+  invalid_argument: "请求参数有误，请检查后重试",
+  unauthorized: "会话已失效，请刷新页面后重试",
+  forbidden: "当前账号无此操作权限",
+  not_found: "未找到对应内容，可能已被移除",
+  conflict: "内容状态冲突，请刷新后重试",
+  invalid_state: "当前状态不允许该操作",
+  validation_failed: "存在校验未通过项，请先修正",
+  idempotency_conflict: "该操作正在处理，请勿重复提交",
+  configuration_error: "服务配置异常，请稍后重试",
+});
+export const ERROR_FALLBACK_TEXT = "操作未完成，请稍后重试";
+export const LOAD_FALLBACK_TEXT = "加载失败，请刷新页面重试";
+
+//: 观测值键 → 中文标签（未知键原样显示，不伪造翻译）。
+export const SNAPSHOT_VALUE_LABEL = Object.freeze({
+  channel_status: "渠道状态",
+  price_clp: "渠道售价 (CLP)",
+  available_units: "渠道可售数量",
+  title: "渠道标题",
+});
+
+/* ---------------------------------------------------------------------------
+ * 纯函数（导出；Node 可确定性测试）
+ * ------------------------------------------------------------------------- */
+
+export function isOpaqueToken(value) {
+  return typeof value === "string" && OPAQUE_TOKEN_RE.test(value);
+}
+
+/** 正整数输入校验（售价/数量/units_per_sale）：返回 {ok,message,value}。 */
+export function parsePositiveInt(value) {
+  if (typeof value === "number") {
+    if (!Number.isInteger(value)) {
+      return { ok: false, message: "只接受正整数（不含小数）", value: null };
+    }
+    value = String(value);
+  }
+  if (typeof value !== "string") {
+    return { ok: false, message: "必须填写正整数", value: null };
+  }
+  if (value !== value.trim()) {
+    return { ok: false, message: "输入不能包含首尾空格", value: null };
+  }
+  if (!POSITIVE_INT_RE.test(value)) {
+    return { ok: false, message: "只接受正整数（不含 0、小数、负号或空格）", value: null };
+  }
+  const num = Number(value);
+  if (!Number.isSafeInteger(num)) {
+    return { ok: false, message: "数值过大，请检查输入", value: null };
+  }
+  return { ok: true, message: "", value: num };
+}
+
+/** CLP 金额展示：千分位 + “ CLP”（仅正整数；非正整数原样返回）。 */
+export function formatClp(value) {
+  if (!Number.isInteger(value) || value <= 0) return String(value);
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ".") + " CLP";
+}
+
+/** 时间展示：本地时区 “YYYY-MM-DD HH:mm:ss”；非法输入返回 “—”。 */
+export function formatDateTime(value) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ` +
+    `${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`;
+}
+
+/** 白名单中文状态函数：未知 token 保留原文（不伪造翻译）。 */
+function zhLookup(map) {
+  return (token) => (map[token] !== undefined ? map[token] : token);
+}
+export const channelZh = zhLookup(CHANNEL_ZH);
+export const accountStatusZh = zhLookup(ACCOUNT_STATUS_ZH);
+export const lifecycleZh = zhLookup(LIFECYCLE_ZH);
+export const planStatusZh = zhLookup(PLAN_STATUS_ZH);
+export const listingModeZh = zhLookup(LISTING_MODE_ZH);
+export const submissionStatusZh = zhLookup(SUBMISSION_STATUS_ZH);
+export const operationZh = zhLookup(OPERATION_ZH);
+export const jobStatusZh = zhLookup(JOB_STATUS_ZH);
+export const queryStatusZh = zhLookup(QUERY_STATUS_ZH);
+export const uncertainReasonZh = zhLookup(UNCERTAIN_REASON_ZH);
+
+/** 状态 → 视觉 tone（chip 底色；字形 + 文本双信号在渲染层保证）。 */
+const TONE = Object.freeze({ ok: "ok", warn: "warn", error: "error", neutral: "neutral" });
+export function submissionTone(status) {
+  switch (status) {
+    case "succeeded": return TONE.ok;
+    case "queued":
+    case "sending":
+    case "reconciling": return TONE.neutral;
+    case "blocked":
+    case "unknown":
+    case "needs_review": return TONE.warn;
+    case "failed": return TONE.error;
+    default: return TONE.neutral;
+  }
+}
+export function jobTone(status) {
+  switch (status) {
+    case "succeeded": return TONE.ok;
+    case "running":
+    case "pending": return TONE.neutral;
+    case "failed":
+    case "unknown": return TONE.warn;
+    default: return TONE.neutral;
+  }
+}
+export function planTone(status) {
+  switch (status) {
+    case "confirmed": return TONE.ok;
+    case "blocked_price_changed": return TONE.warn;
+    case "canceled":
+    case "partially_canceled": return TONE.neutral;
+    default: return TONE.neutral;
+  }
+}
+export function lifecycleTone(status) {
+  switch (status) {
+    case "active": return TONE.ok;
+    case "stopping": return TONE.warn;
+    default: return TONE.neutral;
+  }
+}
+export function queryTone(status) {
+  return status === "succeeded" ? TONE.ok : TONE.error;
+}
+
+//: 需要留意的开放状态集合。
+export const OPEN_SUBMISSION_STATUSES = Object.freeze([
+  "queued", "blocked", "sending", "unknown", "reconciling", "needs_review", "failed",
+]);
+export function submissionIsOpen(status) {
+  return OPEN_SUBMISSION_STATUSES.indexOf(status) !== -1;
+}
+export function jobIsRunning(status) {
+  return status === "pending" || status === "running";
+}
+export function isOpaque(value) { return isOpaqueToken(value); }
+
+/** 账号角色 → 写/发布能力（机器 token；前端只用于隐藏控件）。 */
+export function roleCanWrite(roleValue) {
+  return roleValue !== "viewer";
+}
+export function roleCanPublish(roleValue) {
+  return roleValue === "publisher" || roleValue === "admin";
+}
+
+/** Submission 在当前状态与能力下允许显示的动作集合（顺序稳定；空 = 无动作）。 */
+export function submissionActionsFor(status, caps = {}) {
+  const canWrite = !!caps.canWrite;
+  const canPublish = !!caps.canPublish;
+  const canSync = caps.canSync !== false;
+  const actions = [];
+  switch (status) {
+    case "confirmed":
+      if (canPublish) {
+        actions.push({ action: "cancel", label: "取消", needsReason: true });
+      }
+      break;
+    case "queued":
+      if (canPublish) {
+        actions.push({ action: "cancel", label: "取消", needsReason: true });
+      }
+      break;
+    case "blocked":
+      if (canPublish) {
+        actions.push({ action: "requeue", label: "重新检查并执行", needsReason: false });
+        actions.push({ action: "cancel", label: "取消", needsReason: true });
+      }
+      break;
+    case "failed":
+      if (canPublish) {
+        actions.push({ action: "resubmit", label: "重新提交（生成新提交记录）", needsReason: false });
+      }
+      break;
+    case "unknown":
+      if (canSync) {
+        actions.push({ action: "reconcile", label: "发起只读对账", needsReason: false });
+      }
+      break;
+    default:
+      break;
+  }
+  return actions;
+}
+
+/** 账号页待处理清单（只聚合需要人关注的事项，运行中的 Job 在提交行内展示）。 */
+export function pendingItemsOf({ plans = [], listings = [], submissions = [] } = {}) {
+  const items = [];
+  for (const plan of plans) {
+    if (plan.status === "blocked_price_changed") {
+      items.push({
+        kind: "plan",
+        id: plan.plan_id,
+        title: plan.plan_id,
+        detail: "确认后售价变化；原计划不执行，需克隆为新草稿重新确认。",
+        statusText: planStatusZh(plan.status),
+        tone: planTone(plan.status),
+        time: plan.updated_at || plan.created_at,
+        href: `/channel/plans/${encodeURIComponent(plan.plan_id)}`,
+      });
+    }
+  }
+  for (const listing of listings) {
+    if (listing.lifecycle_status === "stopping") {
+      items.push({
+        kind: "listing",
+        id: listing.listing_key,
+        title: listing.listing_key,
+        detail: "下架处理中；结果未知前仍可能在线。",
+        statusText: lifecycleZh(listing.lifecycle_status),
+        tone: lifecycleTone(listing.lifecycle_status),
+        time: listing.created_at,
+        href: `/channel/listings/${encodeURIComponent(listing.channel_account_key)}/${encodeURIComponent(listing.listing_key)}`,
+      });
+    }
+  }
+  for (const sub of submissions) {
+    if (!submissionIsOpen(sub.status)) continue;
+    const detail = {
+      queued: "排队等待 Worker 领取；发布者可在领取前取消。",
+      blocked: sub.blocked_reason || "发送前门禁未通过（如库存不足、价格变化）；修复后由发布者重新检查并执行。",
+      sending: "渠道写请求执行中。",
+      unknown: "超时/断线/响应丢失等不确定结果；禁止自动重发，请先发起只读对账。",
+      reconciling: "只读对账执行中。",
+      needs_review: sub.needs_review_reason || "对账仍无法确认目标状态，需人工核对渠道后台。",
+      failed: "渠道明确拒绝或执行失败；可查看 Listing 详情后由发布者重新提交。",
+    }[sub.status];
+    items.push({
+      kind: "submission",
+      id: sub.submission_id,
+      title: sub.submission_id,
+      detail: detail || "",
+      statusText: submissionStatusZh(sub.status),
+      tone: submissionTone(sub.status),
+      time: sub.updated_at || sub.created_at,
+      href: `/channel/listings/${encodeURIComponent(sub.channel_account_key)}/${encodeURIComponent(sub.listing_key)}`,
+    });
+  }
+  items.sort((a, b) => String(a.time || "").localeCompare(String(b.time || "")));
+  return items;
+}
+
+/** 本地统计（派生；总览与账号页共用同一规则）。 */
+export function deriveStats({ plans = [], listings = [], submissions = [], jobs = [] } = {}) {
+  const count = (list, pred) => list.filter(pred).length;
+  const planDrafts = count(plans, (p) => p.status === "draft");
+  const plansConfirmed = count(plans, (p) => p.status === "confirmed");
+  const plansBlocked = count(plans, (p) => p.status === "blocked_price_changed");
+  const listingsActive = count(listings, (l) => l.lifecycle_status === "active");
+  const jobsRunning = count(jobs, (j) => jobIsRunning(j.status));
+  const pending = pendingItemsOf({ plans, listings, submissions }).length;
+  return {
+    plan_drafts: planDrafts,
+    plans_confirmed: plansConfirmed,
+    plans_blocked_price_changed: plansBlocked,
+    listings_active: listingsActive,
+    listings_total: listings.length,
+    pending,
+    jobs_running: jobsRunning,
+    submissions_total: submissions.length,
+  };
+}
+
+/** 观测值键 → 中文标签（未知键原样保留）。 */
+export function snapshotValueLabel(key) {
+  return SNAPSHOT_VALUE_LABEL[key] !== undefined ? SNAPSHOT_VALUE_LABEL[key] : key;
+}
+
+/** 账号轻量检查 → 展示信息 {tone, text, expiresText}。 */
+export function accountCheckInfo(check) {
+  if (!check || typeof check !== "object") {
+    return { tone: "neutral", text: "无检查记录", expiresText: "" };
+  }
+  if (check.ok === true && check.authorized !== false) {
+    return { tone: "ok", text: "凭证授权正常", expiresText: check.credential_expires_at || "" };
+  }
+  if (check.ok === true) {
+    return { tone: "warn", text: "未授权（凭证无效）", expiresText: check.credential_expires_at || "" };
+  }
+  return {
+    tone: "error",
+    text: check.message || "轻量授权检查失败",
+    expiresText: check.credential_expires_at || "",
+  };
+}
+
+//: AI 建议种类白名单（只产生文本建议，绝不产生 category_id / 数值）。
+export const AI_SUGGESTION_KINDS = Object.freeze([
+  "category_search_term", "title", "description",
+]);
+
+/** 建议请求体：只携带白名单文本/身份字段（无价格、数量、类目 ID 决定）。 */
+export function aiSuggestionBody(kind, { channel_account_key, product_key, current } = {}) {
+  if (AI_SUGGESTION_KINDS.indexOf(kind) === -1) {
+    throw new Error(`unsupported ai suggestion kind: ${kind}`);
+  }
+  const body = { kind };
+  if (isOpaqueToken(channel_account_key)) body.channel_account_key = channel_account_key;
+  if (isOpaqueToken(product_key)) body.product_key = product_key;
+  if (typeof current === "string" && current.length > 0 && current.length <= 200) {
+    body.current = current;
+  }
+  return body;
+}
+
+/** 售价写请求体：只携带用户显式输入（CLP 正整数；无内部推导）。 */
+export function priceSetBody({ channel_account_key, internal_sku, amount, note } = {}) {
+  if (!isOpaqueToken(channel_account_key)) {
+    throw new Error("invalid channel_account_key");
+  }
+  if (!isOpaqueToken(internal_sku)) {
+    throw new Error("invalid internal_sku");
+  }
+  const parsed = parsePositiveInt(amount);
+  if (!parsed.ok) throw new Error(parsed.message);
+  const body = {
+    channel_account_key,
+    internal_sku,
+    amount: parsed.value,
+  };
+  if (typeof note === "string" && note.trim().length > 0) {
+    body.note = note.trim().slice(0, 500);
+  }
+  return body;
+}
+
+/** 计划草稿写请求体：只携带用户决定字段（AI 不参与数值/决定）。 */
+export function planDraftBody({
+  channel_account_key, product_key, source_revision_id,
+  listing_mode, members, content, hero_version_refs,
+}) {
+  if (!isOpaqueToken(channel_account_key)) throw new Error("invalid account");
+  if (!isOpaqueToken(product_key)) throw new Error("invalid product");
+  if (!isOpaqueToken(source_revision_id)) throw new Error("invalid source_revision_id");
+  if (!LISTING_MODE_ZH[listing_mode]) throw new Error("invalid listing_mode");
+  const memberRows = Array.isArray(members)
+    ? members.map((m) => {
+        const price = parsePositiveInt(m.price_clp);
+        const qty = parsePositiveInt(m.publish_quantity);
+        const units = parsePositiveInt(m.units_per_sale);
+        if (!price.ok || !qty.ok || !units.ok) {
+          throw new Error("成员数值必须为正整数");
+        }
+        const row = {
+          internal_sku: m.internal_sku,
+          variant_key: m.variant_key,
+          price_clp: price.value,
+          publish_quantity: qty.value,
+          units_per_sale: units.value,
+        };
+        if (m.seller_sku && isOpaqueToken(m.seller_sku)) row.seller_sku = m.seller_sku;
+        return row;
+      })
+    : [];
+  if (memberRows.length === 0) throw new Error("至少选择一个成员 SKU");
+  if (!content || !isOpaqueToken(content.category_id)) {
+    throw new Error("类目必须从官方候选中确认");
+  }
+  const title = typeof content.title === "string" ? content.title.trim() : "";
+  if (!title || title.length > 500) throw new Error("标题不能为空（最多 500 字符）");
+  const description = typeof content.description === "string"
+    ? content.description.trim().slice(0, 20000)
+    : "";
+  const attributes = {};
+  if (content.attributes && typeof content.attributes === "object") {
+    for (const [key, value] of Object.entries(content.attributes)) {
+      if (typeof value === "string" && value.length > 0) {
+        attributes[key] = value.slice(0, 2000);
+      }
+    }
+  }
+  const heroRefs = (Array.isArray(hero_version_refs) ? hero_version_refs : [])
+    .filter((ref) => isOpaqueToken(ref));
+  const body = {
+    channel_account_key,
+    product_key,
+    source_revision_id,
+    listing_mode,
+    members: memberRows,
+    content: {
+      category_id: content.category_id,
+      title,
+      description,
+      attributes,
+      catalog_snapshot_hash: isOpaqueToken(content.catalog_snapshot_hash)
+        ? content.catalog_snapshot_hash
+        : undefined,
+    },
+    hero_version_refs: heroRefs,
+  };
+  return body;
+}
+
+/** 计划复查所需的展示摘要（纯派生；供第 4 步与只读复查共用）。 */
+export function planReviewSummary(plan) {
+  if (!plan) return [];
+  const rows = [];
+  rows.push({ label: "计划", value: plan.plan_id });
+  rows.push({ label: "账号", value: `${channelZh(plan.channel)} · ${plan.channel_account_key}` });
+  rows.push({ label: "商品", value: plan.product_key });
+  rows.push({ label: "组合方式", value: listingModeZh(plan.listing_mode) });
+  rows.push({ label: "状态", value: planStatusZh(plan.status) });
+  rows.push({ label: "SKU 数", value: String((plan.members || []).length) });
+  if (plan.content) {
+    rows.push({ label: "类目 ID", value: plan.content.category_id || "—" });
+    rows.push({ label: "标题", value: plan.content.title || "—" });
+  }
+  const requiredUnits = (plan.members || []).reduce(
+    (sum, m) => sum + (m.publish_quantity || 0) * (m.units_per_sale || 0), 0);
+  rows.push({ label: "占用基础件数", value: String(requiredUnits) });
+  if (plan.frozen_payload) {
+    rows.push({
+      label: "冻结 payload",
+      value: `版本 ${plan.frozen_payload.payload_schema_version || "—"} · sha256 ${plan.frozen_payload.sha256 || "—"}`,
+    });
+  }
+  rows.push({ label: "创建人", value: plan.created_by || "—" });
+  rows.push({ label: "创建时间", value: formatDateTime(plan.created_at) });
+  rows.push({ label: "更新时间", value: formatDateTime(plan.updated_at) });
+  return rows;
+}
+
+/** 计划校验结果 → 展示行（{ok,text,time}；确认前全绿才允许）。 */
+export function planCheckRows(validation) {
+  const checks = (validation && Array.isArray(validation)) ? validation : [];
+  if (checks.length === 0) {
+    return [{ ok: false, text: "尚无校验结果：保存草稿或确认时执行校验。", time: "" }];
+  }
+  return checks.map((c) => ({
+    ok: c.ok === true,
+    text: c.ok === true
+      ? `校验通过：${c.check || ""}`
+      : `未通过：${c.check || ""}${c.message ? "（" + c.message + "）" : ""}`,
+    time: formatDateTime(c.checked_at),
+  }));
+}
+
+/** Job 状态 → 提示行 {tone,text,help}（确认后 Job 明示 + FAILED/UNKNOWN 中文解释）。 */
+export function jobStatusLine(job) {
+  if (!job) return { tone: "neutral", text: "任务状态未知", help: "" };
+  const status = job.status;
+  if (jobIsRunning(status)) {
+    const text = status === "pending"
+      ? "发布任务已排队，正在等待 Worker 执行"
+      : "发布任务正在运行";
+    return {
+      tone: "running",
+      text: `${text}（${jobStatusZh(status)}）`,
+      help: "任务完成前请保持本页；可点击「刷新任务状态」查看最新进度。",
+    };
+  }
+  if (status === "succeeded") {
+    return { tone: "ok", text: "发布任务已成功完成", help: "已确认发布；可进入对应 Listing 详情页发起一次实时查询核验渠道状态。" };
+  }
+  if (status === "failed") {
+    return { tone: "error", text: "发布任务失败", help: "本次提交明确失败；原计划不会被修改。可在 Listing 详情页查看失败说明并决定是否重新提交。" };
+  }
+  if (status === "unknown") {
+    return { tone: "warn", text: "任务结果未知（UNKNOWN）", help: "执行过程中断/结果不确定：系统不会自动重发，请先发起只读对账确认渠道状态。" };
+  }
+  if (status === "canceled") {
+    return { tone: "neutral", text: "任务已取消", help: "该任务在 Worker 领取前被取消。" };
+  }
+  return { tone: "neutral", text: `任务状态：${jobStatusZh(status)}`, help: "" };
+}
+
+/** 计划行动作（账号页计划面板）：{action,label,href?}。 */
+export function planActionsFor(plan, caps = {}) {
+  const canWrite = !!caps.canWrite;
+  const canPublish = !!caps.canPublish;
+  const actions = [];
+  if (!plan) return actions;
+  if (plan.status === "draft") {
+    if (canWrite) {
+      actions.push({ action: "edit", label: "继续编辑", href: `/channel/plans/${encodeURIComponent(plan.plan_id)}` });
+    } else {
+      actions.push({ action: "view", label: "查看", href: `/channel/plans/${encodeURIComponent(plan.plan_id)}` });
+    }
+  } else if (plan.status === "blocked_price_changed") {
+    if (canPublish) {
+      actions.push({ action: "edit", label: "克隆为新草稿并编辑", href: `/channel/plans/${encodeURIComponent(plan.plan_id)}` });
+    } else {
+      actions.push({ action: "view", label: "查看", href: `/channel/plans/${encodeURIComponent(plan.plan_id)}` });
+    }
+  } else {
+    if (plan.status === "confirmed" && canPublish) {
+      actions.push({ action: "cancel", label: "取消计划", needsReason: true });
+    }
+    actions.push({ action: "view", label: "查看", href: `/channel/plans/${encodeURIComponent(plan.plan_id)}` });
+  }
+  return actions;
+}
+
+/* ---------------------------------------------------------------------------
+ * 浏览器元信息 / 请求封装（只在 document 环境被调用）
+ * ------------------------------------------------------------------------- */
+
+function readMeta(name) {
+  if (typeof document === "undefined") return "";
+  const node = document.querySelector(`meta[name="${name}"]`);
+  return node ? node.content : "";
+}
+
+function newOpaqueId() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** 错误包 → 白名单中文（服务端动态正文绝不上屏）。 */
+export function errorReason(payload) {
+  if (payload && payload.error && payload.error.details
+      && payload.error.details.reason) {
+    return String(payload.error.details.reason);
+  }
+  return null;
+}
+export function apiErrorZh(payload, fallback = ERROR_FALLBACK_TEXT) {
+  const code = payload && payload.error ? payload.error.code : null;
+  if (code && ERROR_TEXT[code] !== undefined) return ERROR_TEXT[code];
+  return fallback;
+}
+
+async function apiFetch(path, { method = "GET", body, idempotency } = {}) {
+  const headers = {};
+  if (method !== "GET") {
+    headers["X-CSRF-Token"] = readMeta("csrf-token");
+    headers["Content-Type"] = "application/json";
+    headers["Idempotency-Key"] = idempotency || newOpaqueId();
+  }
+  let resp;
+  try {
+    resp = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  } catch {
+    throw new Error("无法连接服务，请检查网络后重试");
+  }
+  let payload = null;
+  try {
+    payload = await resp.json();
+  } catch {
+    /* 非 JSON 正文不解析 */
+  }
+  if (!resp.ok || (payload && payload.error)) {
+    const reason = errorReason(payload);
+    if (method !== "GET" && payload && payload.error
+        && payload.error.code === "forbidden"
+        && reason && reason.indexOf("csrf") === 0) {
+      window.location.reload();
+      throw new Error("页面令牌已更新，正在刷新…");
+    }
+    throw new Error(apiErrorZh(payload));
+  }
+  return payload;
+}
+
+function requireData(payload, label) {
+  if (!payload || typeof payload !== "object" || payload.error
+      || !Object.prototype.hasOwnProperty.call(payload, "data")) {
+    throw new Error(`${label}：${LOAD_FALLBACK_TEXT}`);
+  }
+  return payload.data;
+}
+
+function requireObject(payload, label) {
+  const data = requireData(payload, label);
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error(`${label}：${LOAD_FALLBACK_TEXT}`);
+  }
+  return data;
+}
+
+/* ---------------------------------------------------------------------------
+ * DOM 助手（动态文本一律经 textContent / DOM API 写入）
+ * ------------------------------------------------------------------------- */
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null) continue;
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k === "disabled") node.disabled = v;
+    else if (k === "hidden") node.hidden = v;
+    else if (k === "checked") node.checked = v;
+    else if (k === "value") node.value = v;
+    else if (k === "href" || k === "role" || k === "aria-label"
+      || k === "aria-hidden" || k === "aria-live" || k === "aria-busy"
+      || k === "aria-selected" || k === "aria-controls" || k === "aria-current"
+      || k === "title" || k === "type" || k === "colspan" || k === "name"
+      || k === "for" || k === "id" || k === "tabindex" || k === "min"
+      || k === "step" || k === "inputmode" || k === "autocomplete"
+      || k === "maxlength" || k === "rows" || k === "data-action"
+      || k === "data-kind" || k === "data-id" || k === "data-sku"
+      || k === "data-variant" || k === "data-attr") {
+      node.setAttribute(k, v);
+    } else if (k.startsWith("data-")) node.setAttribute(k, v);
+    else node[k] = v;
+  }
+  for (const c of Array.isArray(children) ? children : [children]) {
+    if (c == null) continue;
+    node.append(c.nodeType ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+
+function clearNode(node) {
+  if (node) node.replaceChildren();
+}
+
+function pick(obj, dotted, fallback = undefined) {
+  if (obj == null) return fallback;
+  let cur = obj;
+  for (const p of String(dotted).split(".")) {
+    if (cur == null) return fallback;
+    cur = cur[p];
+  }
+  return cur === undefined ? fallback : cur;
+}
+
+function button(text, extraClass, onClick, attrs = {}) {
+  const b = el("button", { class: "linklike " + (extraClass || ""), type: "button", text, ...attrs });
+  if (onClick) b.addEventListener("click", onClick);
+  return b;
+}
+
+function chip(statusText, tone) {
+  return el("span", { class: `ch-tag ch-${tone || "neutral"}` },
+    [el("span", { class: "ch-glyph", "aria-hidden": "true", text: toneGlyph(tone) }),
+      document.createTextNode(statusText)]);
+}
+
+function toneGlyph(tone) {
+  switch (tone) {
+    case "ok": return "✓";
+    case "warn": return "!";
+    case "error": return "✕";
+    case "running": return "⟳";
+    default: return "·";
+  }
+}
+
+function liveStatus(node, text) {
+  if (node) {
+    node.textContent = text;
+    node.hidden = false;
+  }
+}
+
+function clearLiveStatus(node) {
+  if (node) node.hidden = true;
+}
+
+function alertError(node, text) {
+  if (!node) return;
+  node.textContent = text;
+  node.hidden = false;
+}
+
+function clearAlert(node) {
+  if (node) node.hidden = true;
+}
+
+/* ---------------------------------------------------------------------------
+ * 状态渲染：总览 / 账号 / Listing / 计划页共用小件
+ * ------------------------------------------------------------------------- */
+
+function renderAccountCard(account) {
+  const accountKey = account.channel_account_key || "";
+  const stats = account.local && typeof account.local === "object"
+    ? account.local : {};
+  const check = accountCheckInfo(account.check);
+  const head = el("div", { class: "account-card-head" },
+    [el("h2", { class: "account-card-name", text: account.display_name || accountKey }),
+      chip(channelZh(account.channel), "info"),
+      el("span", { class: "account-card-key mono muted", text: accountKey })]);
+  const statusLine = el("p", { class: "account-check-line" },
+    [chip(accountStatusZh(account.status), account.status === "enabled" ? "ok" : "neutral"),
+      el("span", { text: check.text }), " ",
+      check.expiresText
+        ? el("span", { class: "muted", text: `凭证到期 ${formatDateTime(check.expiresText)}` })
+        : null]);
+  const mini = (label, value) =>
+    el("span", { class: "mini-stat", text: "" }, [
+      document.createTextNode(`${label} `),
+      el("strong", { text: String(value) }),
+    ]);
+  const localStats = el("div", { class: "account-stats", "aria-label": "本地统计" }, [
+    mini("草稿计划", stats.plan_drafts != null ? stats.plan_drafts : 0),
+    mini("已确认计划", stats.plans_confirmed != null ? stats.plans_confirmed : 0),
+    mini("活动 Listing", stats.listings_active != null ? stats.listings_active : 0),
+    mini("待处理", stats.pending != null ? stats.pending : 0),
+    mini("运行中 Job", stats.jobs_running != null ? stats.jobs_running : 0),
+  ]);
+  const actions = el("p", { class: "account-card-actions" }, [
+    el("a", { class: "button button-ghost", href: `/channel/accounts/${encodeURIComponent(accountKey)}`,
+      text: "查看账号详情" }),
+  ]);
+  return el("article", { class: "account-card", "aria-label": `渠道账号 ${accountKey}` },
+    [head, statusLine, localStats, actions]);
+}
+
+/** 渲染观测快照（key/value 网格）；values 为 {key:int|str}。 */
+function renderSnapshot(host, snapshot, { stale = false } = {}) {
+  clearNode(host);
+  if (!snapshot || !snapshot.values || typeof snapshot.values !== "object") {
+    host.append(el("p", { class: "state-line muted", text: stale ? "历史快照无观测值。" : "观测快照无可用值。" }));
+    return;
+  }
+  const entries = Object.entries(snapshot.values);
+  if (entries.length === 0) {
+    host.append(el("p", { class: "state-line muted", text: "渠道侧未返回可展示的观测值。" }));
+    return;
+  }
+  for (const [key, value] of entries) {
+    const formatted = key === "price_clp" && Number.isInteger(value) && value > 0
+      ? formatClp(value) : String(value);
+    host.append(el("dl", { class: "snapshot-cell" },
+      [el("dt", { text: snapshotValueLabel(key) }),
+        el("dd", { class: stale ? "muted" : "", text: formatted })]));
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * 页面状态与串行写队列
+ * ------------------------------------------------------------------------- */
+
+let writeTail = Promise.resolve();
+let busy = false;
+function isBusy() { return busy; }
+
+async function enqueueWrite(label, task) {
+  const prev = writeTail;
+  let done;
+  writeTail = new Promise((resolve) => { done = resolve; });
+  await prev;
+  busy = true;
+  document.body.setAttribute("data-ch-busy", "1");
+  try {
+    return await task();
+  } finally {
+    busy = false;
+    document.body.removeAttribute("data-ch-busy");
+    done();
+  }
+}
+
+function setControlsBusy(disabled) {
+  const nodes = document.querySelectorAll("[data-ch-write]");
+  for (const n of nodes) n.disabled = disabled;
+}
+
+/* ---------------------------------------------------------------------------
+ * 总览页
+ * ------------------------------------------------------------------------- */
+
+async function loadOverviewData() {
+  const payload = await apiFetch(CHANNEL_API.overview());
+  return requireObject(payload, "渠道总览");
+}
+
+function renderOverview(view, state) {
+  const accounts = Array.isArray(view.accounts) ? view.accounts : [];
+  const accountsHost = document.getElementById("overview-accounts");
+  clearNode(accountsHost);
+  accountsHost.removeAttribute("aria-busy");
+  if (accounts.length === 0) {
+    const empty = el("div", { class: "empty-state" }, [
+      el("p", { text: "还没有渠道账号。" }),
+      el("p", { class: "muted", text: "渠道账号由管理员维护（创建账号与凭证不在本页面提供）。" }),
+    ]);
+    accountsHost.append(empty);
+  } else {
+    for (const account of accounts) {
+      accountsHost.append(renderAccountCard(account));
+    }
+  }
+  liveStatus(document.getElementById("overview-status"),
+    accounts.length > 0
+      ? `已载入 ${accounts.length} 个渠道账号（轻量检查时间 ${formatDateTime(view.fetched_at)}）。`
+      : "总览载入完成。");
+}
+
+async function initOverviewPage() {
+  const root = document.getElementById("channel-overview");
+  if (!root) return;
+  const alertNode = document.getElementById("overview-alert");
+  const refreshBtn = document.getElementById("overview-refresh");
+  refreshBtn.hidden = false;
+  let loading = false;
+  async function load() {
+    if (loading) return;
+    loading = true;
+    refreshBtn.disabled = true;
+    clearAlert(alertNode);
+    try {
+      const view = await loadOverviewData();
+      renderOverview(view, {});
+    } catch (err) {
+      alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+      liveStatus(document.getElementById("overview-status"), "总览加载失败。");
+    } finally {
+      loading = false;
+      refreshBtn.disabled = false;
+    }
+  }
+  refreshBtn.addEventListener("click", load);
+  await load();
+}
+
+/* ---------------------------------------------------------------------------
+ * 账号页
+ * ------------------------------------------------------------------------- */
+
+function fillText(id, text) {
+  const node = document.getElementById(id);
+  if (node) node.textContent = text != null ? String(text) : "";
+}
+
+async function loadAccountData(accountKey) {
+  const payload = await apiFetch(CHANNEL_API.account(accountKey));
+  return requireObject(payload, "账号数据");
+}
+
+function bindTabBar() {
+  const tabs = document.querySelectorAll("#account-tabs .account-tab");
+  const panels = document.querySelectorAll(".account-panels .section-panel");
+  const show = (name) => {
+    for (const tab of tabs) {
+      const on = tab.id === `tab-${name}`;
+      tab.setAttribute("aria-selected", on ? "true" : "false");
+      tab.tabIndex = on ? 0 : -1;
+    }
+    for (const panel of panels) {
+      panel.hidden = panel.dataset.panel !== name;
+    }
+  };
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => show(tab.id.replace("tab-", "")));
+  }
+  return show;
+}
+
+function renderIdentityAccount(account) {
+  document.getElementById("account-identity").removeAttribute("aria-busy");
+  fillText("account-name", account.display_name || account.channel_account_key);
+  fillText("account-channel", channelZh(account.channel));
+  fillText("account-key", account.channel_account_key);
+  const statusCell = document.getElementById("account-status");
+  clearNode(statusCell);
+  statusCell.append(chip(accountStatusZh(account.status),
+    account.status === "enabled" ? "ok" : "neutral"));
+  const checkCell = document.getElementById("account-check");
+  const info = accountCheckInfo(account.check);
+  clearNode(checkCell);
+  checkCell.append(chip(info.text, info.tone));
+  if (info.expiresText) {
+    checkCell.append(document.createTextNode(" · 到期 " + formatDateTime(info.expiresText)));
+  }
+}
+
+function linkForSubmission(sub) {
+  return `/channel/listings/${encodeURIComponent(sub.channel_account_key || "")}/${encodeURIComponent(sub.listing_key || "")}`;
+}
+
+/** 提交行动作按钮（含取消原因内联输入）；点按后回调 {action, reason}。 */
+function submissionActionControls(sub, caps, onRun) {
+  const actions = submissionActionsFor(sub.status, caps);
+  const host = el("span", { class: "row-actions" });
+  for (const act of actions) {
+    const run = () => {
+      if (act.needsReason) {
+        const input = el("input", { type: "text", class: "reason-input", "aria-label": "取消原因",
+          maxlength: 500, placeholder: "原因（必填）" });
+        const okBtn = button("确认", "", () => {
+          const reason = input.value.trim();
+          if (!reason) { input.focus(); return; }
+          host.replaceChildren();
+          onRun(act.action, reason);
+        });
+        host.replaceChildren(input, okBtn,
+          button("取消", "", () => {
+            host.replaceChildren();
+            const host2 = submissionActionControls(sub, caps, onRun);
+            host.replaceChildren(host2.childNodes.length ? host2 : undefined);
+          }));
+        input.focus();
+        return;
+      }
+      onRun(act.action);
+    };
+    host.append(button(act.label, "", run));
+  }
+  return host;
+}
+
+function renderSubmissionsTable(host, submissions, jobs, caps, onSubmissionAction) {
+  clearNode(host);
+  const rows = Array.isArray(submissions) ? submissions : [];
+  if (rows.length === 0) {
+    const empty = document.getElementById("submissions-empty");
+    if (empty) empty.hidden = false;
+    return;
+  }
+  const emptyNode = document.getElementById("submissions-empty");
+  if (emptyNode) emptyNode.hidden = true;
+  const bySubmission = new Map();
+  for (const job of Array.isArray(jobs) ? jobs : []) {
+    if (!bySubmission.has(job.submission_id)) bySubmission.set(job.submission_id, []);
+    bySubmission.get(job.submission_id).push(job);
+  }
+  for (const sub of rows) {
+    const relatedJobs = bySubmission.get(sub.submission_id) || [];
+    const statusCell = el("td", {}, [chip(submissionStatusZh(sub.status), submissionTone(sub.status))]);
+    const jobCell = el("td", {}, relatedJobs.length
+      ? relatedJobs.map((job) => el("span", { class: "job-inline" },
+        [chip(jobStatusZh(job.status), jobTone(job.status)),
+          el("span", { class: "muted mono", text: job.job_id })]))
+      : [el("span", { class: "muted", text: "—" })]);
+    const reasonText = sub.blocked_reason || sub.needs_review_reason || sub.canceled_reason || "";
+    const actionTd = el("td", {});
+    actionTd.append(submissionActionControls(sub, caps, (action, reason) => {
+      onSubmissionAction(sub, action, reason, actionTd);
+    }));
+    host.append(el("tr", { "data-kind": "submission", "data-id": sub.submission_id }, [
+      el("td", {}, [el("a", { href: linkForSubmission(sub), text: sub.submission_id })]),
+      el("td", { text: operationZh(sub.operation) }),
+      el("td", { class: "mono muted", text: sub.listing_key || "" }),
+      statusCell,
+      jobCell,
+      el("td", { class: "muted", text: reasonText }),
+      el("td", { class: "muted", text: formatDateTime(sub.updated_at || sub.created_at) }),
+    ]));
+  }
+}
+
+async function initAccountPage() {
+  const root = document.getElementById("channel-account");
+  if (!root) return;
+  const accountKey = root.dataset.accountKey || root.dataset.accountKey;
+  if (!isOpaqueToken(accountKey)) return;
+  const caps = {
+    canWrite: readMeta("app-can-write") === "1",
+    canPublish: readMeta("app-can-publish") === "1",
+    canSync: true,
+  };
+  const alertNode = document.getElementById("account-alert");
+  const show = bindTabBar();
+  const accountLive = document.getElementById("account-live-status");
+  let data = null;
+
+  function fillStats() {
+    const stats = deriveStats({
+      plans: data.plans, listings: data.listings,
+      submissions: data.submissions, jobs: data.jobs,
+    });
+    fillText("stat-plans-draft", stats.plan_drafts);
+    fillText("stat-plans-confirmed", stats.plans_confirmed);
+    fillText("stat-listings-active", stats.listings_active);
+    fillText("stat-pending", stats.pending);
+    fillText("stat-jobs-running", stats.jobs_running);
+    document.getElementById("account-summary").hidden = false;
+  }
+
+  async function runSubmissionAction(sub, action, reason, cell) {
+    clearAlert(alertNode);
+    cell.replaceChildren(button("处理中…", "", null));
+    liveStatus(accountLive, `正在处理「${submissionStatusZh(sub.status)}」…`);
+    try {
+      const body = { action };
+      if (reason) body.reason = reason;
+      await enqueueWrite(action, () =>
+        apiFetch(CHANNEL_API.submissionAction(sub.submission_id),
+          { method: "POST", body }));
+      liveStatus(accountLive, "已提交操作，正在刷新本地记录…");
+    } catch (err) {
+      alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+    } finally {
+      clearLiveStatus(accountLive);
+    }
+    await load();
+  }
+
+  function renderPrices(rows) {
+    const host = document.getElementById("prices-body");
+    const emptyNode = document.getElementById("prices-empty");
+    const list = Array.isArray(rows) ? rows : [];
+    if (list.length === 0) {
+      clearNode(host);
+      emptyNode.hidden = false;
+      return;
+    }
+    emptyNode.hidden = true;
+    const latestBySku = new Map();
+    for (const record of list) {
+      if (!isOpaqueToken(record.internal_sku)) continue;
+      latestBySku.set(record.internal_sku, record);
+    }
+    const skus = [...latestBySku.keys()];
+    clearNode(host);
+    for (const sku of skus) {
+      const record = latestBySku.get(sku);
+      const actionTd = el("td", {});
+      if (caps.canWrite) {
+        actionTd.append(button("修改售价", "", () => openPriceEditor(record)));
+      }
+      host.append(el("tr", { "data-sku": sku }, [
+        el("td", { class: "mono", text: sku }),
+        el("td", { text: formatClp(record.amount) }),
+        el("td", { class: "muted", text: record.set_by || "—" }),
+        el("td", { class: "muted", text: formatDateTime(record.occurred_at) }),
+        el("td", { class: "muted", text: record.note || "" }),
+        actionTd,
+      ]));
+    }
+  }
+
+  function openPriceEditor(record) {
+    const host = document.getElementById("price-editor-host");
+    const sku = record.internal_sku;
+    fillText("price-editor-target", `内部 SKU：${sku}`);
+    const amount = document.getElementById("price-amount-input");
+    const note = document.getElementById("price-note-input");
+    const statusNode = document.getElementById("price-editor-status");
+    amount.value = String(record.amount);
+    note.value = record.note || "";
+    amount.disabled = false;
+    document.getElementById("price-save-btn").disabled = false;
+    host.hidden = false;
+    clearAlert(alertNode);
+    amount.focus();
+    const finish = (text) => {
+      liveStatus(statusNode, text);
+      setTimeout(() => clearLiveStatus(statusNode), 4000);
+    };
+    document.getElementById("price-save-btn").onclick = async () => {
+      const parsed = parsePositiveInt(amount.value);
+      if (!parsed.ok) { alertError(alertNode, parsed.message); amount.focus(); return; }
+      document.getElementById("price-save-btn").disabled = true;
+      try {
+        await enqueueWrite("保存售价", () =>
+          apiFetch(CHANNEL_API.setPrice(), {
+            method: "POST",
+            body: priceSetBody({
+              channel_account_key: accountKey,
+              internal_sku: sku,
+              amount: parsed.value,
+              note: note.value,
+            }),
+          }));
+        host.hidden = true;
+        finish("售价已保存（本地记录，不会自动推送渠道）。");
+        await load();
+      } catch (err) {
+        alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+      } finally {
+        document.getElementById("price-save-btn").disabled = false;
+      }
+    };
+    document.getElementById("price-cancel-btn").onclick = () => {
+      host.hidden = true;
+    };
+  }
+
+  function renderPlans(rows) {
+    const host = document.getElementById("plans-body");
+    const emptyNode = document.getElementById("plans-empty");
+    const list = Array.isArray(rows) ? rows : [];
+    if (list.length === 0) {
+      clearNode(host);
+      emptyNode.hidden = false;
+      return;
+    }
+    emptyNode.hidden = true;
+    clearNode(host);
+    for (const plan of list) {
+      const actionCell = el("td", {});
+      for (const act of planActionsFor(plan, caps)) {
+        if (act.href) {
+          actionCell.append(el("a", { class: "linklike", href: act.href, text: act.label }));
+        } else if (act.action === "cancel") {
+          actionCell.append(button(act.label, "", () => {
+            const input = el("input", { type: "text", class: "reason-input", "aria-label": "取消原因",
+              placeholder: "原因（必填）", maxlength: 500 });
+            const go = button("确认取消", "", async () => {
+              const reason = input.value.trim();
+              if (!reason) { input.focus(); return; }
+              actionCell.replaceChildren(button("处理中…", "", null));
+              try {
+                await enqueueWrite("取消计划", () =>
+                  apiFetch(CHANNEL_API.planAction(plan.plan_id),
+                    { method: "POST", body: { action: "cancel", reason } }));
+              } catch (err) {
+                alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+              }
+              await load();
+            });
+            actionCell.replaceChildren(input, go);
+            input.focus();
+          }));
+        }
+      }
+      const modeText = listingModeZh(plan.listing_mode);
+      host.append(el("tr", { "data-kind": "plan", "data-id": plan.plan_id }, [
+        el("td", { text: plan.plan_id }),
+        el("td", { class: "mono muted", text: plan.product_key || "" }),
+        el("td", { text: modeText }),
+        el("td", { text: String((plan.members || []).length) }),
+        el("td", {}, [chip(planStatusZh(plan.status), planTone(plan.status))]),
+        el("td", { class: "muted", text: formatDateTime(plan.updated_at || plan.created_at) }),
+        actionCell,
+      ]));
+    }
+  }
+
+  function renderListings(rows) {
+    const host = document.getElementById("listings-body");
+    const emptyNode = document.getElementById("listings-empty");
+    const list = Array.isArray(rows) ? rows : [];
+    if (list.length === 0) {
+      clearNode(host);
+      emptyNode.hidden = false;
+      return;
+    }
+    emptyNode.hidden = true;
+    clearNode(host);
+    for (const listing of list) {
+      host.append(el("tr", { "data-kind": "listing", "data-id": listing.listing_key }, [
+        el("td", {}, [el("a", {
+          href: `/channel/listings/${encodeURIComponent(listing.channel_account_key)}/${encodeURIComponent(listing.listing_key)}`,
+          text: listing.listing_key }) ]),
+        el("td", { class: "mono muted", text: listing.product_key || "" }),
+        el("td", { text: listingModeZh(listing.listing_mode) }),
+        el("td", { text: String((listing.members || []).length) }),
+        el("td", { class: "mono muted", text: listing.external_listing_id || "—" }),
+        el("td", {}, [chip(lifecycleZh(listing.lifecycle_status), lifecycleTone(listing.lifecycle_status))]),
+        el("td", { class: "muted", text: formatDateTime(listing.created_at) }),
+      ]));
+    }
+  }
+
+  function renderPending(rows) {
+    const host = document.getElementById("pending-body");
+    const emptyNode = document.getElementById("pending-empty");
+    const items = pendingItemsOf({
+      plans: data.plans, listings: data.listings, submissions: data.submissions,
+    });
+    if (items.length === 0) {
+      clearNode(host);
+      emptyNode.hidden = false;
+      return;
+    }
+    emptyNode.hidden = true;
+    clearNode(host);
+    for (const item of items) {
+      const typeText = { plan: "上架计划", submission: "提交", listing: "Listing" }[item.kind] || item.kind;
+      const detail = el("td", { class: "muted" }, [document.createTextNode(item.detail || "")]);
+      const statusCell = el("td", {}, [chip(item.statusText, item.tone)]);
+      host.append(el("tr", { "data-kind": item.kind, "data-id": item.id }, [
+        el("td", { text: typeText }),
+        el("td", {}, [el("a", { href: item.href, text: item.title })]),
+        statusCell,
+        detail,
+        el("td", { class: "muted", text: formatDateTime(item.time) }),
+      ]));
+    }
+  }
+
+  function renderProducts(rows) {
+    const section = document.getElementById("account-products");
+    const list = Array.isArray(rows) ? rows : [];
+    if (list.length === 0) {
+      section.hidden = true;
+      return;
+    }
+    section.hidden = false;
+    clearNode(section);
+    const title = el("h3", { class: "block-title", text: "本账号商品" });
+    section.append(title);
+    const wrap = el("div", { class: "account-stats" });
+    for (const product of list) {
+      if (!isOpaqueToken(product.product_key)) continue;
+      const chipNode = el("span", { class: "product-chip" }, [
+        el("span", { class: "mono", text: product.product_key }),
+        el("span", { class: "muted", text: `Listing ${product.listing_count ?? 0} · 草稿 ${product.draft_plan_count ?? 0}` }),
+      ]);
+      if (caps.canWrite) {
+        const link = el("a", {
+          class: "linklike",
+          href: `/channel/plans/new?channel_account_key=${encodeURIComponent(accountKey)}&product_key=${encodeURIComponent(product.product_key)}`,
+          text: "新建上架计划",
+        });
+        chipNode.append(link);
+      }
+      wrap.append(chipNode);
+    }
+    section.append(wrap);
+  }
+
+  async function load() {
+    clearAlert(alertNode);
+    liveStatus(accountLive, "正在载入账号本地记录…");
+    try {
+      data = await loadAccountData(accountKey);
+      renderIdentityAccount(data.account);
+      fillStats();
+      renderPending();
+      renderPlans(data.plans);
+      renderListings(data.listings);
+      renderSubmissionsTable(document.getElementById("submissions-body"),
+        data.submissions, data.jobs, caps, runSubmissionAction);
+      renderPrices(data.prices);
+      renderProducts(data.products);
+      document.getElementById("account-tabs").hidden = false;
+      show("pending");
+      clearLiveStatus(accountLive);
+    } catch (err) {
+      alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+      liveStatus(accountLive, "账号数据加载失败。");
+    }
+  }
+
+  await load();
+}
+
+/* ---------------------------------------------------------------------------
+ * Listing 详情页
+ * ------------------------------------------------------------------------- */
+
+async function loadListingData(accountKey, listingKey) {
+  const payload = await apiFetch(CHANNEL_API.listing(accountKey, listingKey));
+  return requireObject(payload, "Listing 数据");
+}
+
+function renderListingQuery(query) {
+  const loadingNode = document.getElementById("listing-query-loading");
+  const successNode = document.getElementById("listing-query-success");
+  const failureNode = document.getElementById("listing-query-failure");
+  const historyNode = document.getElementById("listing-history");
+  const historyEmptyNode = document.getElementById("listing-history-empty");
+  const retryBtn = document.getElementById("listing-query-retry");
+  loadingNode.hidden = true;
+  failureNode.hidden = true;
+  successNode.hidden = true;
+  historyNode.hidden = true;
+  historyEmptyNode.hidden = true;
+  retryBtn.hidden = false;
+  if (!query) {
+    failureNode.hidden = false;
+    fillText("listing-query-failure-text", "未返回本次查询结果（query 缺失）。");
+    return;
+  }
+  const status = query.query_status;
+  if (status === "succeeded" && query.snapshot) {
+    successNode.hidden = false;
+    fillText("listing-query-observed", formatDateTime(query.snapshot.observed_at));
+    renderSnapshot(document.getElementById("listing-snapshot"), query.snapshot, { stale: false });
+  } else if (status === "failed") {
+    failureNode.hidden = false;
+    fillText("listing-query-failed-at", formatDateTime(query.queried_at));
+    const failText = query.failure && query.failure.message
+      ? String(query.failure.message) : "渠道实时查询失败，请稍后手动重试。";
+    fillText("listing-query-failure-text", failText);
+    if (query.snapshot_is_stale && query.snapshot) {
+      historyNode.hidden = false;
+      fillText("listing-history-observed", formatDateTime(query.snapshot.observed_at));
+      renderSnapshot(document.getElementById("listing-snapshot-stale"), query.snapshot, { stale: true });
+    } else {
+      historyEmptyNode.hidden = false;
+    }
+  } else {
+    failureNode.hidden = false;
+    fillText("listing-query-failure-text", "未返回本次查询结果（状态未知），请手动重试。");
+  }
+}
+
+function renderListingIdentity(listing) {
+  listing = (listing && typeof listing === "object") ? listing : {};
+  const identity = document.getElementById("listing-identity");
+  identity.removeAttribute("aria-busy");
+  fillText("listing-kicker", `渠道 Listing${listing.channel ? " · " + channelZh(listing.channel) : ""}`);
+  fillText("listing-title", listing.listing_key || "（未知 Listing）");
+  const statusCell = document.getElementById("listing-status");
+  clearNode(statusCell);
+  const lifecycle = listing.lifecycle_status || "";
+  statusCell.append(chip(lifecycle ? lifecycleZh(lifecycle) : "—", lifecycle ? lifecycleTone(lifecycle) : "neutral"));
+  fillText("listing-mode", listing.listing_mode ? listingModeZh(listing.listing_mode) : "—");
+  fillText("listing-external", listing.external_listing_id || "—（尚未回填）");
+  const planLinkCell = document.getElementById("listing-plan-link");
+  clearNode(planLinkCell);
+  if (listing.created_from_plan_id && isOpaqueToken(listing.created_from_plan_id)) {
+    planLinkCell.append(el("a", {
+      href: `/channel/plans/${encodeURIComponent(listing.created_from_plan_id)}`,
+      text: listing.created_from_plan_id }));
+  } else {
+    planLinkCell.append(document.createTextNode("—"));
+  }
+  fillText("listing-created", listing.created_at ? formatDateTime(listing.created_at) : "—");
+}
+
+function renderListingPlanInfo(plan, listing) {
+  const host = document.getElementById("listing-plan-info");
+  clearNode(host);
+  const title = el("h3", { class: "block-title", text: "来源上架计划" });
+  if (!plan) {
+    host.append(title);
+    host.append(el("p", { class: "state-line muted", text: "本地无来源计划记录（可能来自历史迁移或旧版本）。" }));
+    return;
+  }
+  const dl = el("dl", { class: "identity-meta review-row" }, [
+    el("div", { class: "meta-cell" }, [el("dt", { text: "计划 ID" }), el("dd", { class: "mono", text: plan.plan_id })]),
+    el("div", { class: "meta-cell" }, [el("dt", { text: "状态" }), el("dd", {}, [chip(planStatusZh(plan.status), planTone(plan.status))])]),
+    el("div", { class: "meta-cell" }, [el("dt", { text: "组合方式" }), el("dd", { text: listingModeZh(plan.listing_mode) })]),
+    el("div", { class: "meta-cell" }, [el("dt", { text: "更新时间" }), el("dd", { text: formatDateTime(plan.updated_at) })]),
+  ]);
+  const actions = el("p", {});
+  actions.append(el("a", { class: "button button-ghost", href: `/channel/plans/${encodeURIComponent(plan.plan_id)}`,
+    text: plan.status === "draft" ? "进入计划（继续编辑/确认）" : "查看计划" }));
+  host.append(title, dl, actions);
+  if (listing.supersedes_listing_key) {
+    host.append(el("p", { class: "hint muted" }, [
+      document.createTextNode("本 Listing 替代自："),
+      el("a", { class: "mono", href: `/channel/listings/${encodeURIComponent(listing.channel_account_key)}/${encodeURIComponent(listing.supersedes_listing_key)}`,
+        text: listing.supersedes_listing_key }),
+      document.createTextNode("（外部删除后重新发布会新建 listing_key，不覆盖旧记录）"),
+    ]));
+  }
+}
+
+async function initListingPage() {
+  const root = document.getElementById("channel-listing");
+  if (!root) return;
+  const accountKey = root.dataset.accountKey;
+  const listingKey = root.dataset.listingKey;
+  if (!isOpaqueToken(accountKey) || !isOpaqueToken(listingKey)) return;
+  const alertNode = document.getElementById("listing-alert");
+  const caps = {
+    canWrite: readMeta("app-can-write") === "1",
+    canPublish: readMeta("app-can-publish") === "1",
+    canSync: true,
+  };
+  let data = null;
+  let loading = false;
+  const live = document.getElementById("listing-live-status");
+  const retryBtn = document.getElementById("listing-query-retry");
+
+  function renderSubmissionGroups(groups) {
+    const host = document.getElementById("listing-submissions");
+    clearNode(host);
+    const title = el("h3", { class: "block-title", text: "提交与任务" });
+    host.append(title);
+    const list = Array.isArray(groups) ? groups : [];
+    if (list.length === 0) {
+      host.append(el("p", { class: "state-line muted", text: "暂无提交记录。" }));
+      return;
+    }
+    for (const group of list) {
+      const sub = group.submission || {};
+      const jobs = Array.isArray(group.jobs) ? group.jobs : [];
+      const box = el("div", { class: "submission-card", "data-id": sub.submission_id }, [
+        el("div", { class: "submission-head" }, [
+          el("span", { class: "mono", text: sub.submission_id }),
+          chip(submissionStatusZh(sub.status), submissionTone(sub.status)),
+          el("span", { class: "muted", text: `${operationZh(sub.operation)} · ${formatDateTime(sub.updated_at || sub.created_at)}` }),
+        ]),
+        sub.blocked_reason
+          ? el("p", { class: "hint muted", text: `阻断原因：${sub.blocked_reason}` })
+          : null,
+        sub.needs_review_reason
+          ? el("p", { class: "hint muted", text: `复核说明：${sub.needs_review_reason}` })
+          : null,
+        sub.status === "unknown"
+          ? el("p", { class: "hint muted", text: "结果未知：系统不会自动重发，请先发起只读对账确认渠道是否存在该 Listing。" })
+          : null,
+        sub.status === "needs_review"
+          ? el("p", { class: "hint muted", text: "允许动作：人工在渠道后台核对目标状态后决定后续；本系统不会自动重发。" })
+          : null,
+        jobs.length
+          ? el("div", { class: "sub-row-job" }, jobs.map((job) =>
+              el("span", { class: "job-inline" }, [
+                chip(jobStatusZh(job.status), jobTone(job.status)),
+                el("span", { class: "muted mono", text: `${job.job_id} · ${formatDateTime(job.updated_at)}` }),
+              ])))
+          : null,
+      ]);
+      const actionRow = el("div", { class: "submission-actions" });
+      for (const act of submissionActionsFor(sub.status, caps)) {
+        actionRow.append(button(act.label, "", () => runSubmissionAction(sub, act, actionRow)));
+      }
+      if (actionRow.childNodes.length > 0) box.append(actionRow);
+      host.append(box);
+    }
+  }
+
+  async function runSubmissionAction(sub, act, host) {
+    clearAlert(alertNode);
+    const run = async (reason) => {
+      host.replaceChildren(button("处理中…", "", null));
+      try {
+        await enqueueWrite(act.action, () =>
+          apiFetch(CHANNEL_API.submissionAction(sub.submission_id),
+            { method: "POST", body: act.needsReason ? { action: act.action, reason } : { action: act.action } }));
+        liveStatus(live, "已提交操作，正在刷新…");
+        await load({ keepQuery: true });
+      } catch (err) {
+        alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+      } finally {
+        clearLiveStatus(live);
+        renderSubmissionGroups(data.submissionGroups);
+      }
+    };
+    if (act.needsReason) {
+      const input = el("input", { type: "text", class: "reason-input", "aria-label": "原因（必填）",
+        placeholder: "原因（必填）", maxlength: 500 });
+      const okBtn = button("确认", "", () => {
+        const reason = input.value.trim();
+        if (!reason) { input.focus(); return; }
+        run(reason);
+      });
+      host.replaceChildren(input, okBtn);
+      input.focus();
+    } else {
+      await run("");
+    }
+  }
+
+  async function load({ keepQuery = false } = {}) {
+    if (loading) return;
+    loading = true;
+    retryBtn.disabled = true;
+    clearAlert(alertNode);
+    if (!keepQuery) {
+      liveStatus(live, "正在载入 Listing 并执行一次渠道实时查询…");
+    }
+    try {
+      data = await loadListingData(accountKey, listingKey);
+      renderListingIdentity(data.listing || {});
+      renderListingQuery(data.query);
+      renderListingPlanInfo(data.plan || null, data.listing || {});
+      renderMembers(data.listing ? data.listing.members : []);
+      data.submissionGroups = Array.isArray(data.submissions) ? data.submissions : [];
+      renderSubmissionGroups(data.submissionGroups);
+      clearLiveStatus(live);
+    } catch (err) {
+      alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+      liveStatus(live, "Listing 数据加载失败。");
+    } finally {
+      loading = false;
+      retryBtn.disabled = false;
+    }
+  }
+
+  function renderMembers(members) {
+    const host = document.getElementById("listing-members-body");
+    clearNode(host);
+    const list = Array.isArray(members) ? members : [];
+    if (list.length === 0) {
+      host.append(el("tr", {}, [el("td", { colspan: "5", class: "muted", text: "无成员记录。" })]));
+      return;
+    }
+    for (const member of list) {
+      host.append(el("tr", {}, [
+        el("td", { class: "mono muted", text: member.member_key || "" }),
+        el("td", { class: "mono", text: member.internal_sku || "" }),
+        el("td", { class: "muted", text: member.variant_key || "" }),
+        el("td", { class: "mono muted", text: member.seller_sku || "—" }),
+        el("td", { class: "mono muted", text: member.external_variant_id || "—" }),
+      ]));
+    }
+  }
+
+  retryBtn.addEventListener("click", () => load({ keepQuery: false }));
+  await load();
+}
+
+/* ---------------------------------------------------------------------------
+ * Listing Plan 向导页
+ * ------------------------------------------------------------------------- */
+
+//: 向导步骤固定标题（严格顺序：发布目标 → 发布内容 → 售价与库存 → 检查并确认）。
+export const WIZARD_STEPS = Object.freeze([
+  { step: 1, title: "发布目标" },
+  { step: 2, title: "发布内容" },
+  { step: 3, title: "售价与库存" },
+  { step: 4, title: "检查并确认" },
+]);
+
+/** 商品工作区（S4 media-workspace）→ 可发布 SKU 选项。 */
+export function skuOptionsOf(workspace) {
+  const out = [];
+  const styles = (workspace && Array.isArray(workspace.styles)) ? workspace.styles : [];
+  for (const style of styles) {
+    if (style.status && style.status !== "active") continue;
+    for (const variant of Array.isArray(style.variants) ? style.variants : []) {
+      if (!variant.internal_sku) continue;
+      if (variant.status && variant.status !== "active") continue;
+      out.push({
+        variant_id: variant.variant_id,
+        variant_key: variant.variant_key,
+        style_name: style.name || style.style_key || "",
+        style_key: style.style_key,
+        dimensions: variant.dimensions || {},
+        internal_sku: variant.internal_sku,
+      });
+    }
+  }
+  return out;
+}
+
+/** SKU 选项 → 规格文本（样式名 + 维度值；无则回落 variant_key）。 */
+export function skuLabelText(option) {
+  if (!option) return "";
+  const dims = option.dimensions && typeof option.dimensions === "object"
+    ? Object.keys(option.dimensions)
+        .filter((k) => option.dimensions[k] != null && option.dimensions[k] !== "")
+        .sort()
+        .map((k) => String(option.dimensions[k]))
+    : [];
+  const parts = [option.style_name || option.style_key, ...dims].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : option.variant_key || option.internal_sku;
+}
+
+async function initPlanPage() {
+  const root = document.getElementById("listing-plan");
+  if (!root) return;
+  const mode = root.dataset.planMode || "new";
+  const planId = root.dataset.planId || "";
+  const preselectAccount = root.dataset.preselectAccount || "";
+  const preselectProduct = root.dataset.preselectProduct || "";
+  if (mode === "resume" && !isOpaqueToken(planId)) return;
+  if (mode === "new" && preselectAccount && !isOpaqueToken(preselectAccount)) return;
+
+  const caps = {
+    canWrite: readMeta("app-can-write") === "1",
+    canPublish: readMeta("app-can-publish") === "1",
+    canSync: true,
+  };
+  const alertNode = document.getElementById("plan-alert");
+  const noticeNode = document.getElementById("plan-notice");
+  const live = document.getElementById("plan-live-status");
+  const wizard = document.getElementById("plan-wizard");
+  const readonlyReview = document.getElementById("plan-readonly-review");
+
+  //: 页面状态（计划草稿字段只来自用户决定 + 服务端计划视图）
+  const state = {
+    mode, planId,
+    planView: null,            // ListingPlan.to_public（服务端权威）
+    account: null,             // 账号行（总览）
+    accounts: [],
+    accountData: null,         // GET account 视图（含 products）
+    workspace: null,           // S4 media-workspace
+    heroes: [],                // S4 hero-versions
+    options: [],               // skuOptionsOf(workspace)
+    selected: [],              // {internal_sku, variant_key, variant_id, price, qty, units}
+    modeValue: "one_listing_with_variations",
+    heroRef: "",
+    category: null,            // {category_id, name}
+    categorySchema: [],        // {attribute_id, required, domain}
+    attributes: {},            // {attribute_id: value}
+    title: "",
+    description: "",
+    step: 1,
+    inFlight: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function setNotice(text, kind = "") {
+    noticeNode.textContent = text;
+    noticeNode.hidden = !text;
+    noticeNode.className = "notice" + (kind ? ` notice-${kind}` : "");
+  }
+
+  function paintSteps() {
+    for (const s of WIZARD_STEPS) {
+      const li = document.querySelector(`.wizard-step[data-wizard-step="${s.step}"]`);
+      if (!li) continue;
+      li.classList.toggle("is-done", s.step < state.step);
+      if (s.step === state.step) li.setAttribute("aria-current", "step");
+      else li.removeAttribute("aria-current");
+    }
+    const prevBtn = $("wizard-prev");
+    const nextBtn = $("wizard-next");
+    prevBtn.hidden = state.step === 1;
+    nextBtn.hidden = state.step === 4;
+    for (const pane of document.querySelectorAll(".wizard-pane")) {
+      pane.hidden = pane.dataset.wizardPane !== String(state.step);
+    }
+    $("wizard-hint").textContent = wizardHint();
+    nextBtn.textContent = state.step === 3 ? "下一步：检查并确认" : "下一步";
+  }
+
+  function wizardHint() {
+    if (state.step === 1) return "确认发布目标（渠道账号 + 商品）后进入内容编辑。";
+    if (state.step === 2) return "内容为原语言（es-CL）文案；正式类目 ID 与属性值由你确认。";
+    if (state.step === 3) return "数值只来自你的显式输入；确认后会冻结这些数值。";
+    return "";
+  }
+
+  function gotoStep(step) {
+    state.step = step;
+    if (step === 4) paintStep4();
+    if (step === 2) ensureContentPainted();
+    paintSteps();
+    document.querySelector(".wizard-pane").scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+
+  function bindStepNav() {
+    $("wizard-prev").addEventListener("click", () => {
+      if (state.step > 1) gotoStep(state.step - 1);
+    });
+    $("wizard-next").addEventListener("click", async () => {
+      const issue = currentStepIssue();
+      if (issue) {
+        setNotice(`第 ${state.step} 步：${issue}`, "editor");
+        return;
+      }
+      if (state.step === 2) {
+        syncSelectionsFromContent();
+      }
+      if (state.step === 3) {
+        syncStep3Rows();
+      }
+      gotoStep(state.step + 1);
+    });
+  }
+
+  function currentStepIssue() {
+    if (state.step === 1) {
+      if (state.planView) return ""; // 已存在计划的发布目标锁定，不需重选
+      if (!state.targetAccount || !state.targetProductKey) return "请选择渠道账号与商品。";
+      if (!state.productLoaded) return "商品数据尚未载入完成，请稍候再点下一步。";
+      return "";
+    }
+    if (state.step === 2) return contentIssues().join("；");
+    if (state.step === 3) return step3Issues().join("；");
+    return "";
+  }
+
+  function ensureContentPainted() {
+    // 进入第 2 步前保证成员/主图选项已渲染（恢复草稿时由 initResume 完成）
+    const body = $("plan-members-body");
+    if (state.options.length > 0 && body && body.childNodes.length === 0) {
+      paintContent();
+    }
+  }
+
+  // ----- 第 1 步：目标 -----
+  async function loadAccounts() {
+    const payload = await apiFetch(CHANNEL_API.overview());
+    const view = requireObject(payload, "渠道总览");
+    state.accounts = Array.isArray(view.accounts) ? view.accounts : [];
+  }
+
+  function populateAccountSelect() {
+    const select = $("plan-account-select");
+    select.replaceChildren();
+    const enabled = state.accounts.filter((a) => a.status === "enabled" || a.status === "disabled");
+    if (enabled.length === 0) {
+      select.append(el("option", { value: "", text: "没有可用渠道账号" }));
+      select.disabled = true;
+      return;
+    }
+    select.disabled = false;
+    select.append(el("option", { value: "", text: "请选择渠道账号…" }));
+    for (const account of enabled) {
+      const opt = el("option", { value: account.channel_account_key,
+        text: `${account.display_name || account.channel_account_key}（${channelZh(account.channel)}）` });
+      select.append(opt);
+    }
+  }
+
+  function onAccountSelected(accountKey) {
+    state.accountData = null;
+    state.workspace = null;
+    state.options = [];
+    state.targetAccount = null;
+    state.targetProductKey = "";
+    state.targetRevision = "";
+    state.productLoaded = false;
+    const productSelect = $("plan-product-select");
+    productSelect.value = "";
+    if (!accountKey) {
+      populateProductSelect([]);
+      return;
+    }
+    state.targetAccount = state.accounts.find((a) => a.channel_account_key === accountKey) || null;
+    return apiFetch(CHANNEL_API.account(accountKey))
+      .then((payload) => {
+        state.accountData = requireObject(payload, "账号数据");
+        const products = (state.accountData && Array.isArray(state.accountData.products))
+          ? state.accountData.products : [];
+        populateProductSelect(products);
+      });
+  }
+
+  function populateProductSelect(products) {
+    const select = $("plan-product-select");
+    select.replaceChildren();
+    if (products.length === 0) {
+      select.append(el("option", { value: "", text: "该账号暂无本地商品" }));
+      select.disabled = true;
+      return;
+    }
+    select.disabled = false;
+    select.append(el("option", { value: "", text: "请选择商品…" }));
+    for (const product of products) {
+      if (!isOpaqueToken(product.product_key)) continue;
+      const opt = el("option", { value: product.product_key, text: product.product_key });
+      select.append(opt);
+    }
+  }
+
+  async function onProductSelected(productKey) {
+    if (!productKey || !state.targetAccount) return;
+    const account = state.targetAccount;
+    const productSummary = (state.accountData && state.accountData.products || [])
+      .find((p) => p.product_key === productKey) || {};
+    state.targetProductKey = productKey;
+    state.productLoaded = false;
+    liveStatus(live, "正在载入商品结构与主图版本…");
+    try {
+      const [ws, heroes] = await Promise.all([
+        apiFetch(MEDIA_API.workspace(productKey)).then((p) => requireObject(p, "商品工作区")),
+        apiFetch(MEDIA_API.heroVersions(productKey)).then((p) => {
+          const data = requireObject(p, "主图版本");
+          return Array.isArray(data) ? data : [];
+        }),
+      ]);
+      state.workspace = ws;
+      state.heroes = heroes;
+      state.options = skuOptionsOf(ws);
+      state.targetRevision = ws.revision_id || productSummary.source_revision_id || "";
+      state.productLoaded = true;
+      paintContent();
+      setNotice("");
+      const hint = $("step-1-target");
+      hint.textContent = `目标：${channelZh(account.channel)} 账号 ${account.channel_account_key} · 商品 ${productKey} · 来源 Revision ${state.targetRevision || "（未知）"}`;
+    } catch (err) {
+      state.productLoaded = false;
+      setNotice((err && err.message) || "商品数据加载失败", "editor");
+    } finally {
+      clearLiveStatus(live);
+    }
+  }
+
+  // ----- 第 2 步：内容 -----
+  function paintContent() {
+    paintMembersTable();
+    paintHeroSelect();
+  }
+
+  function paintMembersTable() {
+    const body = $("plan-members-body");
+    clearNode(body);
+    if (state.options.length === 0) {
+      body.append(el("tr", {}, [el("td", { colspan: "4", class: "muted",
+        text: "该商品没有可发布的变体/SKU（无 internal_sku 的变体不可选）。" })]));
+      return;
+    }
+    for (const option of state.options) {
+      const existing = state.selected.find((s) => s.internal_sku === option.internal_sku);
+      // 新建计划默认全选（可手动取消）；恢复草稿时按已存成员勾选。
+      const shouldCheck = existing ? true : state.selected.length === 0;
+      const row = el("tr", { "data-sku": option.internal_sku }, [
+        el("td", {}, [el("input", { type: "checkbox", class: "member-check", value: option.internal_sku,
+          checked: shouldCheck, "data-variant": option.variant_key, "aria-label": `选择 ${option.internal_sku}` })]),
+        el("td", { text: option.variant_key }),
+        el("td", { class: "muted", text: skuLabelText(option) }),
+        el("td", { class: "mono", text: option.internal_sku }),
+      ]);
+      body.append(row);
+    }
+  }
+
+  function paintHeroSelect() {
+    const select = $("plan-hero-select");
+    clearNode(select);
+    const ready = state.heroes.filter((h) => h.status === "ready");
+    if (ready.length === 0) {
+      select.append(el("option", { value: "", text: "没有就绪（READY）主图版本" }));
+      select.disabled = true;
+      return;
+    }
+    select.disabled = false;
+    select.append(el("option", { value: "", text: "请选择主图版本…" }));
+    for (const hero of ready) {
+      const label = hero.version_name
+        ? `${hero.version_name}（${hero.hero_version_id}）`
+        : hero.hero_version_id;
+      select.append(el("option", { value: hero.hero_version_id, text: label }));
+    }
+  }
+
+  function contentIssues() {
+    const issues = [];
+    if (state.selected.length === 0) issues.push("请至少选择一个成员 SKU");
+    if (!state.heroRef) issues.push("请选择一个就绪主图版本");
+    if (!state.category) issues.push("请从官方候选中选择类目");
+    const missingAttrs = requiredAttributeIssues();
+    if (missingAttrs.length > 0) issues.push(`请填写必填属性：${missingAttrs.join("、")}`);
+    const title = ($("plan-title-input").value || "").trim();
+    if (!title) issues.push("请填写标题");
+    if (title.length > 500) issues.push("标题最多 500 字符");
+    return issues;
+  }
+
+  function requiredAttributeIssues() {
+    return (state.categorySchema || [])
+      .filter((attr) => attr.required && !(state.attributes[attr.attribute_id] || "").trim())
+      .map((attr) => attr.attribute_id);
+  }
+
+  // ----- 第 3 步：数值 -----
+  function syncSelectionsFromContent() {
+    const checked = new Set();
+    for (const input of document.querySelectorAll(".member-check:checked")) {
+      checked.add(input.value);
+    }
+    if (state.options.length > 0) {
+      state.selected = state.options
+        .filter((o) => checked.has(o.internal_sku))
+        .map((o) => {
+          const prev = state.selected.find((s) => s.internal_sku === o.internal_sku);
+          return {
+            internal_sku: o.internal_sku,
+            variant_key: o.variant_key,
+            variant_id: o.variant_id,
+            price: prev ? prev.price : defaultPriceFor(o.internal_sku),
+            qty: prev ? prev.qty : "1",
+            units: prev ? prev.units : "1",
+          };
+        });
+    }
+    // 商品选项不可用（恢复草稿时媒体端点失败）时保留已存成员（服务端仍为权威）
+    state.modeValue = (function () {
+      const variations = $("plan-mode-variations");
+      return variations && variations.checked ? "one_listing_with_variations" : "one_listing_per_sku";
+    })();
+    state.heroRef = $("plan-hero-select").value || state.heroRef;
+    state.title = ($("plan-title-input").value || "").trim() || state.title;
+    state.description = ($("plan-description-input").value || "").trim() || state.description;
+  }
+
+  function defaultPriceFor(internalSku) {
+    const records = (state.accountData && Array.isArray(state.accountData.prices))
+      ? state.accountData.prices : [];
+    let found = null;
+    for (const record of records) {
+      if (record.internal_sku === internalSku) found = record;
+    }
+    return found ? String(found.amount) : "";
+  }
+
+  function unitsFor(member) {
+    const q = parseInt(member.qty, 10);
+    const u = parseInt(member.units, 10);
+    return Number.isInteger(q) && q > 0 && Number.isInteger(u) && u > 0 ? q * u : 0;
+  }
+
+  function recalcStep3Note() {
+    const total = state.selected.reduce((sum, member) => sum + unitsFor(member), 0);
+    $("plan-step3-note").textContent = state.selected.length > 0
+      ? `本次发布共 ${state.selected.length} 个成员 SKU，占用基础件数合计 ${total}。`
+      : "";
+  }
+
+  function updateUnitsCell(member) {
+    const row = document.querySelector(`#plan-step3-members tr[data-sku="${CSS.escape(member.internal_sku)}"]`);
+    const lastCell = row && row.lastElementChild;
+    if (lastCell) lastCell.textContent = String(unitsFor(member) || "—");
+    recalcStep3Note();
+  }
+
+  function syncStep3Rows() {
+    const body = $("plan-step3-members");
+    clearNode(body);
+    if (state.selected.length === 0) {
+      body.append(el("tr", {}, [el("td", { colspan: "6", class: "muted",
+        text: "请先在第 2 步选择至少一个成员 SKU。" })]));
+      return;
+    }
+    for (const member of state.selected) {
+      const option = state.options.find((o) => o.internal_sku === member.internal_sku) || {};
+      const required = unitsFor(member) > 0 ? String(unitsFor(member)) : "—";
+      const row = el("tr", { "data-sku": member.internal_sku }, [
+        el("td", { class: "mono", text: member.internal_sku }),
+        el("td", { class: "muted", text: option.variant_key || member.variant_key }),
+        numericCell("price", member, "售价（CLP）"),
+        numericCell("qty", member, "发布数量"),
+        numericCell("units", member, "每件组数"),
+        el("td", { text: required }),
+      ]);
+      body.append(row);
+    }
+    recalcStep3Note();
+  }
+
+  function numericCell(field, member, labelText) {
+    const cell = el("div", { class: "numeric-cell" }, [
+      el("label", { class: "field-label", for: `member-${field}-${member.internal_sku}`, text: labelText }),
+      el("input", { type: "number", min: "1", step: "1", inputmode: "numeric",
+        id: `member-${field}-${member.internal_sku}`, value: member[field],
+        "data-field": field, "data-sku": member.internal_sku, autocomplete: "off" }),
+    ]);
+    const wrap = el("td", {}, [cell]);
+    return wrap;
+  }
+
+  function step3Issues() {
+    const issues = [];
+    for (const member of state.selected) {
+      for (const field of ["price", "qty", "units"]) {
+        const parsed = parsePositiveInt(member[field]);
+        if (!parsed.ok) {
+          issues.push(`SKU ${member.internal_sku} 的${field === "price" ? "售价" : field === "qty" ? "发布数量" : "每件组数"}：${parsed.message}`);
+        }
+      }
+    }
+    return issues;
+  }
+
+  // ----- 第 4 步：复查与确认 -----
+  function collectDraftInput() {
+    syncSelectionsFromContent();
+    syncStep3Rows();
+    return {
+      channel_account_key: state.targetAccountKey || (state.planView && state.planView.channel_account_key) || "",
+      product_key: state.targetProductKey || (state.planView && state.planView.product_key) || "",
+      source_revision_id: state.targetRevision || (state.planView && state.planView.source_revision_id) || "",
+      listing_mode: state.modeValue || (state.planView && state.planView.listing_mode) || "",
+      members: state.selected.map((m) => ({
+        internal_sku: m.internal_sku,
+        variant_key: m.variant_key,
+        price_clp: m.price,
+        publish_quantity: m.qty,
+        units_per_sale: m.units,
+      })),
+      content: {
+        category_id: state.category ? state.category.category_id : "",
+        title: ($("plan-title-input").value || "").trim(),
+        description: ($("plan-description-input").value || "").trim(),
+        attributes: state.attributes,
+      },
+      hero_version_refs: state.heroRef ? [state.heroRef] : [],
+    };
+  }
+
+  function paintStep4() {
+    const reviewHost = $("plan-review");
+    clearNode(reviewHost);
+    const draft = collectDraftInput();
+    let body;
+    try {
+      body = planDraftBody(draft);
+    } catch (err) {
+      reviewHost.append(el("p", { class: "state-line", text: (err && err.message) || "计划内容不完整。" }));
+      return;
+    }
+    const dl = el("dl", { class: "identity-meta" });
+    const rows = [
+      ["账号", body.channel_account_key],
+      ["商品", body.product_key],
+      ["来源 Revision", body.source_revision_id],
+      ["组合方式", listingModeZh(body.listing_mode)],
+      ["成员 SKU", String(body.members.length)],
+      ["类目 ID", body.content.category_id],
+      ["标题", body.content.title],
+    ];
+    for (const [label, value] of rows) {
+      dl.append(el("div", { class: "meta-cell" },
+        [el("dt", { text: label }), el("dd", { text: String(value) })]));
+    }
+    const members = el("ul", { class: "review-members" });
+    for (const member of body.members) {
+      members.append(el("li", { text: "" }, [
+        el("span", { class: "mono", text: member.internal_sku }),
+        el("span", { class: "muted", text: ` 售价 ${formatClp(member.price_clp)} · 数量 ${member.publish_quantity} × ${member.units_per_sale}/组` }),
+      ]));
+    }
+    reviewHost.append(dl, members);
+    paintChecks();
+    const saveBtn = $("plan-save-draft");
+    const confirmBtn = $("plan-confirm");
+    if (saveBtn) saveBtn.hidden = !caps.canWrite;
+    if (confirmBtn) confirmBtn.hidden = !caps.canPublish;
+    const note = $("plan-write-note");
+    if (!caps.canWrite) {
+      note.textContent = "当前为只读角色：仅可复查计划内容，不能保存草稿或确认发布。";
+      if (saveBtn) saveBtn.disabled = true;
+      if (confirmBtn) confirmBtn.disabled = true;
+    } else if (!caps.canPublish) {
+      note.textContent = "当前为编辑者：可保存草稿，但确认发布/重提需要发布者或管理员权限（后端同样校验）。";
+      if (confirmBtn) confirmBtn.disabled = true;
+    } else {
+      note.textContent = "";
+    }
+  }
+
+  function paintChecks() {
+    const host = $("plan-checks");
+    clearNode(host);
+    const title = el("h3", { class: "block-title", text: "校验结果" });
+    host.append(title);
+    const list = el("ul", { class: "check-list" });
+    for (const row of planCheckRows(state.planView ? state.planView.validation : null)) {
+      list.append(el("li", { class: "check-item" }, [
+        chip(row.ok ? "通过" : "未通过", row.ok ? "ok" : "error"),
+        el("span", { text: row.text }),
+        row.time ? el("span", { class: "muted", text: row.time }) : null,
+      ]));
+    }
+    host.append(list);
+  }
+
+  async function ensureDraft() {
+    const draft = collectDraftInput();
+    if (state.planId && isOpaqueToken(state.planId)) {
+      const payload = await apiFetch(CHANNEL_API.plan(state.planId), { method: "PATCH", body: draft });
+      const data = requireObject(payload, "计划保存");
+      state.planView = data.plan || null;
+      return data.plan;
+    }
+    const payload = await apiFetch(CHANNEL_API.plans(), { method: "POST", body: draft });
+    const data = requireObject(payload, "计划创建");
+    state.planView = data.plan || null;
+    if (state.planView && isOpaqueToken(state.planView.plan_id)) {
+      state.planId = state.planView.plan_id;
+    }
+    return state.planView;
+  }
+
+  //: 确认/重提后追踪的 Job（页面内只轮询一次；刷新按钮供手动重查）
+  const jobTracker = { jobId: "", submissionId: "", timer: null, autoAttempts: 0 };
+
+  function stopJobPolling() {
+    if (jobTracker.timer) {
+      clearTimeout(jobTracker.timer);
+      jobTracker.timer = null;
+    }
+  }
+
+  function showJobPanel(job, submission) {
+    $("plan-job").hidden = false;
+    const line = jobStatusLine(job);
+    const statusNode = $("plan-job-status");
+    statusNode.textContent = line.text;
+    statusNode.className = line.tone === "running"
+      ? "job-running" : line.tone === "ok" ? "job-ok"
+        : line.tone === "error" ? "job-failed" : "job-running";
+    fillText("plan-job-id", (job && job.job_id) || "—");
+    fillText("plan-job-submission", (submission && submission.submission_id) || "—");
+    fillText("plan-job-updated", formatDateTime((job && job.updated_at) || null));
+    fillText("plan-job-help", line.help);
+    const accountLink = $("plan-job-account-link");
+    accountLink.href = `/channel/accounts/${encodeURIComponent(submission.channel_account_key || (state.planView && state.planView.channel_account_key) || "")}`;
+    statusNode.focus({ preventScroll: false });
+  }
+
+  function refreshJobOnce() {
+    if (!isOpaqueToken(jobTracker.jobId)) return;
+    stopJobPolling();
+    const tick = async () => {
+      try {
+        const payload = await apiFetch(CHANNEL_API.job(jobTracker.jobId));
+        const data = requireObject(payload, "任务状态");
+        const job = data.job || null;
+        if (!job) return;
+        const terminal = job.status === "succeeded" || job.status === "failed"
+          || job.status === "unknown" || job.status === "canceled";
+        showJobPanel(job, { submission_id: jobTracker.submissionId });
+        if (terminal) {
+          $("plan-job-refresh").hidden = false;
+          return;
+        }
+        // 自动轮询有上限；结束后保留手动刷新
+        if (jobTracker.autoAttempts > 0) {
+          jobTracker.autoAttempts -= 1;
+          jobTracker.timer = setTimeout(tick, 4000);
+        } else {
+          $("plan-job-refresh").hidden = false;
+        }
+      } catch {
+        fillText("plan-job-help", "查询任务状态失败：可点击「刷新任务状态」重试。");
+        $("plan-job-refresh").hidden = false;
+      }
+    };
+    jobTracker.timer = setTimeout(tick, 1200);
+  }
+
+  function trackJob(job, submission) {
+    jobTracker.submissionId = (submission && submission.submission_id) || "";
+    jobTracker.jobId = (job && job.job_id) || "";
+    jobTracker.autoAttempts = 40;
+    stopJobPolling();
+    if (isOpaqueToken(jobTracker.jobId)) refreshJobOnce();
+  }
+
+  async function runConfirm() {
+    if (state.inFlight) return;
+    state.inFlight = true;
+    setControlsBusy(true);
+    setNotice("");
+    clearAlert(alertNode);
+    try {
+      liveStatus(live, "正在保存并确认发布…");
+      const plan = await ensureDraft();
+      if (!plan || plan.status !== "draft") {
+        setNotice("计划已不是草稿状态（可能已被确认或取消），请刷新查看。", "editor");
+        return;
+      }
+      const payload = await apiFetch(CHANNEL_API.planAction(plan.plan_id),
+        { method: "POST", body: { action: "confirm" } });
+      const data = requireObject(payload, "发布确认");
+      state.planView = data.plan || state.planView;
+      const submission = data.submission || null;
+      const job = data.job || null;
+      // 确认后明确显示 Job 正在运行，避免用户误以为无响应
+      showJobPanel(job, submission);
+      trackJob(job, submission);
+      $("plan-job-refresh").hidden = false;
+      // 发布控件已用完：避免重复点击
+      const saveBtn = $("plan-save-draft");
+      const confirmBtn = $("plan-confirm");
+      if (saveBtn) saveBtn.hidden = true;
+      if (confirmBtn) confirmBtn.hidden = true;
+    } catch (err) {
+      alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+    } finally {
+      state.inFlight = false;
+      setControlsBusy(false);
+      clearLiveStatus(live);
+    }
+  }
+
+  async function runSaveDraft() {
+    if (state.inFlight) return;
+    const draft = collectDraftInput();
+    state.inFlight = true;
+    setControlsBusy(true);
+    setNotice("");
+    clearAlert(alertNode);
+    try {
+      liveStatus(live, "正在保存草稿…");
+      const plan = await ensureDraft();
+      if (plan) {
+        paintChecks();
+        setNotice(`草稿已保存：${plan.plan_id}（${planStatusZh(plan.status)}）`, "editor");
+        if (state.planId && isOpaqueToken(state.planId)) {
+          history.replaceState(null, "", `/channel/plans/${encodeURIComponent(state.planId)}`);
+        }
+      }
+    } catch (err) {
+      alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+    } finally {
+      state.inFlight = false;
+      setControlsBusy(false);
+      clearLiveStatus(live);
+    }
+  }
+
+  const saveDraftBtn = $("plan-save-draft");
+  if (saveDraftBtn) saveDraftBtn.addEventListener("click", runSaveDraft);
+  const confirmBtn = $("plan-confirm");
+  if (confirmBtn) confirmBtn.addEventListener("click", runConfirm);
+  $("plan-job-refresh").addEventListener("click", () => {
+    if (!isOpaqueToken(jobTracker.jobId)) {
+      setNotice("尚无运行中的任务可刷新。", "editor");
+      return;
+    }
+    $("plan-job-refresh").disabled = true;
+    refreshJobOnce();
+    setTimeout(() => { $("plan-job-refresh").disabled = false; }, 800);
+  });
+
+  // ----- 类目候选 / 属性 / AI 建议 -----
+  async function searchCategories() {
+    const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
+    if (!accountKey) { setNotice("请先在第 1 步选择发布账号。", "editor"); return; }
+    const q = ($("category-search-input").value || "").trim();
+    if (!q) { setNotice("请输入类目搜索词。", "editor"); $("category-search-input").focus(); return; }
+    const btn = $("category-search-btn");
+    btn.disabled = true;
+    clearAlert(alertNode);
+    try {
+      const payload = await apiFetch(CHANNEL_API.categorySearch(accountKey, q));
+      const data = requireObject(payload, "类目候选");
+      paintCandidates(data.candidates || [], data.searched_at || "");
+    } catch (err) {
+      alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function paintCandidates(candidates, searchedAt) {
+    const host = $("category-candidates");
+    clearNode(host);
+    const title = el("p", { class: "hint muted", text: `官方候选（搜索时间 ${formatDateTime(searchedAt)}）：正式类目 ID 只从候选中选择。` });
+    host.append(title);
+    if (!Array.isArray(candidates) || candidates.length === 0) {
+      host.append(el("p", { class: "state-line muted", text: "没有匹配的官方类目，请更换搜索词后重试。" }));
+      return;
+    }
+    for (const candidate of candidates) {
+      if (!candidate || !isOpaqueToken(candidate.category_id)) continue;
+      const item = el("label", { class: "candidate-item" }, [
+        el("input", { type: "radio", name: "category_candidate", value: candidate.category_id,
+          checked: state.category && state.category.category_id === candidate.category_id ? true : false }),
+        el("span", { class: "candidate-name", text: candidate.name || candidate.category_id }),
+        el("span", { class: "candidate-id mono", text: candidate.category_id }),
+      ]);
+      item.addEventListener("change", () => selectCategory(candidate));
+      host.append(item);
+    }
+  }
+
+  async function selectCategory(candidate) {
+    state.category = { category_id: candidate.category_id, name: candidate.name || "" };
+    const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
+    const host = $("category-attributes");
+    if (!accountKey) return;
+    clearNode(host);
+    host.append(el("p", { class: "state-line muted", text: "正在载入官方属性 Schema…" }));
+    try {
+      const payload = await apiFetch(
+        `/api/v1/channel/categories/${encodeURIComponent(candidate.category_id)}/attributes?channel_account_key=${encodeURIComponent(accountKey)}`);
+      const data = requireObject(payload, "类目属性");
+      state.categorySchema = Array.isArray(data.attributes) ? data.attributes : [];
+      paintAttributes(host);
+    } catch (err) {
+      alertError(alertNode, (err && err.message) || "属性 Schema 加载失败");
+      clearNode(host);
+      host.append(el("p", { class: "state-line muted", text: "属性 Schema 加载失败，可稍后重试。" }));
+    }
+  }
+
+  function paintAttributes(host) {
+    clearNode(host);
+    const title = el("h4", { class: "block-subtitle", text: `类目属性：${state.category ? state.category.category_id : ""}` });
+    host.append(title);
+    if (state.categorySchema.length === 0) {
+      host.append(el("p", { class: "state-line muted", text: "该类目无额外属性要求。" }));
+      return;
+    }
+    const grid = el("div", { class: "attributes-grid" });
+    for (const attr of state.categorySchema) {
+      const id = attr.attribute_id;
+      const current = state.attributes[id] || "";
+      const label = el("label", { class: "field-label", for: `attr-${id}`, text: `${id}${attr.required ? "（必填）" : ""}` });
+      let input;
+      const domain = Array.isArray(attr.domain) ? attr.domain : null;
+      if (domain && domain.length > 0) {
+        input = el("select", { id: `attr-${id}`, "data-attr": id }, [
+          el("option", { value: "", text: "— 请选择 —" }),
+          ...domain.map((d) => el("option", { value: d, text: d })),
+        ]);
+        input.value = current;
+      } else {
+        input = el("input", { type: "text", id: `attr-${id}`, value: current, "data-attr": id,
+          autocomplete: "off", maxlength: 2000 });
+      }
+      input.addEventListener("input", () => {
+        state.attributes[id] = input.value;
+      });
+      const cell = el("div", { class: "field-group" }, [label, input]);
+      grid.append(cell);
+    }
+    host.append(grid);
+  }
+
+  function applySuggestion(text, targetId) {
+    const target = $(targetId);
+    if (targetId === "category-search-input") {
+      target.value = text;
+      state.category = null;
+      state.categorySchema = [];
+      state.attributes = {};
+      const host = $("category-attributes");
+      clearNode(host);
+      host.append(el("p", { class: "state-line muted", text: "搜索词已填入：请点击「搜索类目」后从官方候选中确认。" }));
+      target.focus();
+      return;
+    }
+    if (targetId === "plan-title-input") {
+      target.value = text;
+      target.focus();
+      return;
+    }
+    if (targetId === "plan-description-input") {
+      target.value = text;
+      target.focus();
+    }
+  }
+
+  async function requestAiSuggestion(kind, targetId) {
+    const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
+    const productKey = state.targetProductKey || (state.planView && state.planView.product_key);
+    if (!accountKey) { setNotice("请先在第 1 步选择发布账号。", "editor"); return; }
+    if (kind !== "category_search_term" && !productKey) { setNotice("请先选择商品。", "editor"); return; }
+    const current = kind === "category_search_term"
+      ? ($("category-search-input").value || "").trim()
+      : kind === "title" ? ($("plan-title-input").value || "").trim()
+        : ($("plan-description-input").value || "").trim();
+    const body = aiSuggestionBody(kind, { channel_account_key: accountKey, product_key: productKey, current });
+    const host = $("ai-suggestion-host");
+    host.hidden = false;
+    clearNode(host);
+    host.append(el("p", { class: "ai-suggestion-title", text: "AI 建议（只作为可采纳文本；正式值由你确认）" }));
+    host.append(el("p", { class: "state-line muted", text: "正在请求建议…" }));
+    try {
+      const payload = await apiFetch(CHANNEL_API.aiSuggestions(), { method: "POST", body });
+      const data = requireObject(payload, "AI 建议");
+      const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+      clearNode(host);
+      if (suggestions.length === 0) {
+        host.append(el("p", { class: "state-line muted", text: "暂无可用建议，请稍后重试或手动输入。" }));
+        return;
+      }
+      for (const text of suggestions) {
+        if (typeof text !== "string" || text.length === 0 || text.length > 20000) continue;
+        const row = el("div", { class: "suggestion-row" }, [
+          el("span", { text: text }),
+          button("采纳", "", () => applySuggestion(text, targetId)),
+        ]);
+        host.append(row);
+      }
+      host.append(el("p", { class: "ai-note", text: "AI 建议仅供采纳；正式类目 ID、价格、数量与发布决定仍由你完成。" }));
+    } catch (err) {
+      alertError(alertNode, (err && err.message) || "AI 建议请求失败");
+      clearNode(host);
+    }
+  }
+
+  $("category-search-btn").addEventListener("click", searchCategories);
+  $("category-ai-suggest").addEventListener("click", () =>
+    requestAiSuggestion("category_search_term", "category-search-input"));
+  $("content-ai-title").addEventListener("click", () =>
+    requestAiSuggestion("title", "plan-title-input"));
+  $("content-ai-description").addEventListener("click", () =>
+    requestAiSuggestion("description", "plan-description-input"));
+
+  // 第 3 步输入变化收集（只更新受影响单元格与合计，避免重建输入框打断输入）
+  document.addEventListener("input", (event) => {
+    const node = event.target;
+    if (!node || !node.dataset || !node.dataset.field || !node.dataset.sku) return;
+    const member = state.selected.find((m) => m.internal_sku === node.dataset.sku);
+    if (!member) return;
+    member[node.dataset.field] = node.value;
+    if (node.dataset.field === "qty" || node.dataset.field === "units") {
+      updateUnitsCell(member);
+    }
+  });
+  document.addEventListener("change", (event) => {
+    const node = event.target;
+    if (node && node.classList && node.classList.contains("member-check")) {
+      syncSelectionsFromContent();
+    }
+    if (node && node.id === "plan-mode-variations") {
+      state.modeValue = "one_listing_with_variations";
+    }
+    if (node && node.id === "plan-mode-per-sku") {
+      state.modeValue = "one_listing_per_sku";
+    }
+  });
+
+  // ----- 恢复既有计划 / 新计划初始化 -----
+  function fromPlanView(plan) {
+    state.planView = plan;
+    state.planId = plan.plan_id;
+    state.targetAccountKey = plan.channel_account_key;
+    state.targetProductKey = plan.product_key;
+    state.targetRevision = plan.source_revision_id;
+    state.modeValue = plan.listing_mode;
+    state.selected = (plan.members || []).map((m) => ({
+      internal_sku: m.internal_sku,
+      variant_key: m.variant_key,
+      price: String(m.price_clp),
+      qty: String(m.publish_quantity),
+      units: String(m.units_per_sale),
+    }));
+    state.heroRef = (plan.hero_version_refs || [])[0] || "";
+    state.category = plan.content ? { category_id: plan.content.category_id, name: plan.content.category_id } : null;
+    state.categorySchema = [];
+    state.attributes = plan.content && plan.content.attributes
+      ? Object.assign({}, plan.content.attributes) : {};
+    state.title = plan.content ? plan.content.title : "";
+    state.description = plan.content ? plan.content.description : "";
+  }
+
+  async function initResume() {
+    const payload = await apiFetch(CHANNEL_API.plan(state.planId));
+    const data = requireObject(payload, "计划数据");
+    const plan = data.plan || null;
+    const identity = document.getElementById("plan-identity");
+    identity.removeAttribute("aria-busy");
+    if (!plan) {
+      setNotice("未找到该 Listing Plan，可能已被删除。", "editor");
+      fillText("plan-title-head", "计划不存在");
+      return;
+    }
+    fromPlanView(plan);
+    renderPlanIdentity(plan);
+    if (plan.status !== "draft") {
+      wizard.hidden = true;
+      readonlyReview.hidden = false;
+      renderReadonlyReview(plan);
+      if (plan.status === "blocked_price_changed") {
+        setNotice("价格阻断：确认后售价已变化，原计划不执行。可克隆为新草稿后重新确认（发布者）。", "editor");
+      } else if (plan.status === "canceled" || plan.status === "partially_canceled") {
+        setNotice(`该计划已${planStatusZh(plan.status)}（${plan.canceled_reason || "未提供原因"}），只读复查。`, "editor");
+      } else {
+        setNotice(`该计划已确认（确认即冻结 payload），只读复查。`, "editor");
+      }
+      return;
+    }
+    // 草稿：载入商品上下文后进入向导
+    renderPlanIdentity(plan);
+    setNotice("继续编辑草稿：修改后请保存草稿；发布者确认后即冻结。", caps.canWrite ? "editor" : "");
+    if (!caps.canWrite) {
+      wizard.hidden = true;
+      readonlyReview.hidden = false;
+      renderReadonlyReview(plan);
+      return;
+    }
+    wizard.hidden = false;
+    state.accounts = [];
+    populateAccountSelectFromPlan(plan);
+    populateProductSelect([{ product_key: plan.product_key }]);
+    $("plan-product-select").value = plan.product_key;
+    $("plan-account-select").disabled = true;
+    $("plan-product-select").disabled = true;
+    const hint = $("step-1-target");
+    hint.textContent = `目标已锁定：${channelZh(plan.channel)} 账号 ${plan.channel_account_key} · 商品 ${plan.product_key} · 来源 Revision ${plan.source_revision_id}`;
+    // 载入媒体上下文以渲染可编辑内容（失败不阻断读取草稿已保存字段）
+    try {
+      const [ws, heroes] = await Promise.all([
+        apiFetch(MEDIA_API.workspace(plan.product_key)).then((p) => requireObject(p, "商品工作区")),
+        apiFetch(MEDIA_API.heroVersions(plan.product_key)).then((p) => {
+          const d = requireObject(p, "主图版本");
+          return Array.isArray(d) ? d : [];
+        }),
+      ]);
+      state.workspace = ws;
+      state.heroes = heroes;
+      state.options = skuOptionsOf(ws);
+      // 勾选与草稿成员一致的 SKU；找不到的 SKU 保留在 selected（服务器仍权威）
+      const known = new Set(state.options.map((o) => o.internal_sku));
+      for (const member of state.selected) {
+        if (!known.has(member.internal_sku)) {
+          state.options.push({
+            variant_id: "", variant_key: member.variant_key,
+            style_name: "", style_key: "", dimensions: {},
+            internal_sku: member.internal_sku,
+          });
+        }
+      }
+      paintContent();
+      preselectFromDraft();
+    } catch (err) {
+      // 媒体上下文不可用：仍允许以已保存草稿字段复查/保存
+      state.options = [];
+      paintMembersTable();
+      const heroSel = $("plan-hero-select");
+      clearNode(heroSel);
+      heroSel.append(el("option", { value: state.heroRef, text: state.heroRef || "（无）" }));
+      heroSel.disabled = true;
+      preselectFromDraft();
+    }
+    gotoStep(4);
+  }
+
+  function populateAccountSelectFromPlan(plan) {
+    const select = $("plan-account-select");
+    clearNode(select);
+    select.append(el("option", { value: plan.channel_account_key,
+      text: `${plan.channel_account_key}（${channelZh(plan.channel)}）` }));
+  }
+
+  function preselectFromDraft() {
+    for (const input of document.querySelectorAll(".member-check")) {
+      input.checked = state.selected.some((s) => s.internal_sku === input.value);
+    }
+    const heroSel = $("plan-hero-select");
+    if (state.heroRef) {
+      const matches = [...heroSel.options].filter((o) => o.value === state.heroRef);
+      if (matches.length === 0) {
+        heroSel.append(el("option", { value: state.heroRef, text: `${state.heroRef}（草稿中引用）` }));
+      }
+      heroSel.value = state.heroRef;
+    }
+    $("plan-mode-variations").checked = state.modeValue === "one_listing_with_variations";
+    $("plan-mode-per-sku").checked = state.modeValue === "one_listing_per_sku";
+    $("plan-title-input").value = state.title;
+    $("plan-description-input").value = state.description;
+    if (state.category) {
+      const catHost = $("category-candidates");
+      clearNode(catHost);
+      catHost.append(el("p", { class: "hint muted", text: "" }, [
+        document.createTextNode(`已确认类目：`),
+        el("span", { class: "mono", text: state.category.category_id }),
+      ]));
+      paintChecks();
+    }
+    syncSelectionsFromContent();
+  }
+
+  function renderPlanIdentity(plan) {
+    document.getElementById("plan-identity").removeAttribute("aria-busy");
+    fillText("plan-title-head",
+      plan.status === "draft" ? `上架计划 ${plan.plan_id}` : `上架计划 ${plan.plan_id}（${planStatusZh(plan.status)}）`);
+    fillText("plan-account-label", `${channelZh(plan.channel)} · ${plan.channel_account_key}`);
+    fillText("plan-product-label", plan.product_key);
+    fillText("plan-revision", plan.source_revision_id);
+    fillText("plan-updated", formatDateTime(plan.updated_at || plan.created_at));
+    const statusCell = document.getElementById("plan-status");
+    clearNode(statusCell);
+    statusCell.append(chip(planStatusZh(plan.status), planTone(plan.status)));
+  }
+
+  //: 只读复查页的“克隆为草稿”动作（价格阻断计划；仅 Publisher/Admin）。
+  function bindCloneAction(plan) {
+    const host = $("plan-review-content");
+    const row = el("p", { class: "button-row" });
+    const cloneBtn = button("克隆为新草稿并编辑", "", async () => {
+      if (state.inFlight) return;
+      state.inFlight = true;
+      cloneBtn.disabled = true;
+      clearAlert(alertNode);
+      try {
+        liveStatus(live, "正在克隆为新草稿…");
+        const payload = await apiFetch(CHANNEL_API.plans(),
+          { method: "POST", body: { clone_of_plan_id: plan.plan_id } });
+        const data = requireObject(payload, "克隆计划");
+        const newPlan = data.plan || null;
+        if (newPlan && isOpaqueToken(newPlan.plan_id)) {
+          window.location.assign(`/channel/plans/${encodeURIComponent(newPlan.plan_id)}`);
+          return;
+        }
+        setNotice("克隆未返回新计划，请刷新后重试。", "editor");
+      } catch (err) {
+        alertError(alertNode, (err && err.message) || "克隆失败");
+      } finally {
+        state.inFlight = false;
+        cloneBtn.disabled = false;
+        clearLiveStatus(live);
+      }
+    });
+    row.append(el("span", { class: "hint muted", text: "价格阻断：确认后售价已变化，原计划不执行、不改写。克隆得到新草稿后可重新确认（数值由你重新填写）。" }), cloneBtn);
+    host.append(row);
+  }
+
+  function renderReadonlyReview(plan) {
+    const host = $("plan-review-content");
+    clearNode(host);
+    const dl = el("dl", { class: "identity-meta" });
+    for (const row of planReviewSummary(plan)) {
+      dl.append(el("div", { class: "meta-cell" },
+        [el("dt", { text: row.label }), el("dd", { text: row.value })]));
+    }
+    host.append(dl);
+    const checks = el("ul", { class: "check-list" });
+    for (const row of planCheckRows(plan.validation)) {
+      checks.append(el("li", { class: "check-item" }, [
+        chip(row.ok ? "通过" : "未通过", row.ok ? "ok" : "error"),
+        el("span", { text: row.text }),
+        row.time ? el("span", { class: "muted", text: row.time }) : null,
+      ]));
+    }
+    host.append(el("div", { class: "block" }, [el("h3", { class: "block-title", text: "校验结果" }), checks]));
+    if (plan.status === "blocked_price_changed" && caps.canPublish) {
+      bindCloneAction(plan);
+    }
+  }
+
+  async function initNew() {
+    const identity = document.getElementById("plan-identity");
+    identity.removeAttribute("aria-busy");
+    fillText("plan-title-head", "新建 Listing Plan");
+    wizard.hidden = false;
+    try {
+      await loadAccounts();
+      populateAccountSelect();
+    } catch (err) {
+      const select = $("plan-account-select");
+      clearNode(select);
+      select.append(el("option", { value: "", text: "账号列表加载失败" }));
+      select.disabled = true;
+      alertError(alertNode, (err && err.message) || "账号列表加载失败");
+      return;
+    }
+    if (!caps.canWrite) {
+      setNotice("当前为只读角色：不能创建或编辑上架计划。", "editor");
+      wizard.hidden = true;
+      readonlyReview.hidden = false;
+      const host = $("plan-review-content");
+      clearNode(host);
+      host.append(el("p", { class: "state-line", text: "新建或编辑上架计划需要编辑者及以上角色（后端同样校验）。" }));
+      return;
+    }
+    const accountSelect = $("plan-account-select");
+    accountSelect.addEventListener("change", async () => {
+      setNotice("");
+      const accountKey = accountSelect.value;
+      if (!accountKey) { populateProductSelect([]); return; }
+      try {
+        await onAccountSelected(accountKey);
+        const productSelect = $("plan-product-select");
+        if (preselectProduct && isOpaqueToken(preselectProduct)
+            && state.accountData && Array.isArray(state.accountData.products)
+            && state.accountData.products.some((p) => p.product_key === preselectProduct)) {
+          productSelect.value = preselectProduct;
+          await onProductSelected(preselectProduct);
+        }
+      } catch (err) {
+        alertError(alertNode, (err && err.message) || "账号数据加载失败");
+      }
+    });
+    const productSelect = $("plan-product-select");
+    productSelect.addEventListener("change", async () => {
+      setNotice("");
+      const productKey = productSelect.value;
+      if (!productKey) return;
+      await onProductSelected(productKey);
+    });
+    // 预选（从账号页进入）：触发一次 change 完成目标载入
+    if (preselectAccount && isOpaqueToken(preselectAccount)
+        && state.accounts.some((a) => a.channel_account_key === preselectAccount)) {
+      accountSelect.value = preselectAccount;
+      await accountSelect.dispatchEvent(new Event("change"));
+    }
+  }
+
+  bindStepNav();
+  if (mode === "resume") {
+    await initResume();
+  } else {
+    await initNew();
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * 初始化分发（按 data-channel-page 区分页面）
+ * ------------------------------------------------------------------------- */
+
+async function initChannelPage() {
+  const root = document.getElementById("channel-overview");
+  if (root) {
+    await initOverviewPage();
+    return;
+  }
+  if (document.getElementById("channel-account")) {
+    await initAccountPage();
+    return;
+  }
+  if (document.getElementById("channel-listing")) {
+    await initListingPage();
+    return;
+  }
+  if (document.getElementById("listing-plan")) {
+    await initPlanPage();
+    return;
+  }
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("DOMContentLoaded", initChannelPage);
+}

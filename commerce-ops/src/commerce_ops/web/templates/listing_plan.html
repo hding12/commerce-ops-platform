@@ -1,0 +1,311 @@
+{% extends "base.html" %}
+{% block title %}Listing Plan{% endblock %}
+{% block styles %}
+  <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
+  <meta name="app-can-admin" content="{{ '1' if can_admin else '' }}" />
+  <link rel="stylesheet" href="/static/css/channel.css" />
+{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <a href="/channel">渠道运营</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">Listing Plan</span>
+  </nav>
+
+  <div id="listing-plan" class="channel-page" data-channel-page="plan"
+       data-plan-mode="{{ plan_mode }}" data-plan-id="{{ plan_id }}"
+       data-preselect-account="{{ preselect.get('channel_account_key', '') }}"
+       data-preselect-product="{{ preselect.get('product_key', '') }}">
+
+    {# ---- 计划身份栏 ---- #}
+    <header id="plan-identity" class="entity-identity" aria-label="Listing Plan 身份" aria-busy="true">
+      <div class="identity-main">
+        <p id="plan-kicker" class="identity-kicker">Listing Plan</p>
+        <h1 id="plan-title-head" class="identity-name">正在载入计划…</h1>
+        <dl id="plan-meta" class="identity-meta">
+          <div class="meta-cell"><dt>状态</dt><dd id="plan-status">正在载入…</dd></div>
+          <div class="meta-cell"><dt>账号</dt><dd id="plan-account-label">—</dd></div>
+          <div class="meta-cell"><dt>商品</dt><dd id="plan-product-label">—</dd></div>
+          <div class="meta-cell"><dt>来源 Revision</dt><dd id="plan-revision" class="mono">—</dd></div>
+          <div class="meta-cell"><dt>更新时间</dt><dd id="plan-updated">—</dd></div>
+        </dl>
+        <p id="plan-live-status" class="live-status" aria-live="polite">正在载入计划…</p>
+      </div>
+    </header>
+
+    <div id="plan-alert" class="alert alert-error" role="alert" hidden></div>
+    <div id="plan-notice" class="notice" role="note" hidden></div>
+
+    {% if not can_write %}
+    <div class="notice notice-readonly" role="note">
+      <p><strong>只读查看</strong>：当前为「{{ role_label }}」角色，Listing Plan 只读复查，
+        本页不渲染创建/保存/发布控件；授权仍以后端为准。</p>
+    </div>
+    {% elif not can_publish %}
+    <div class="notice notice-editor" role="note">
+      <p><strong>编辑者</strong>：当前为「{{ role_label }}」角色，可编辑草稿与保存草稿，
+        但不可确认发布/重提；发布控件不会渲染（后端同样校验）。</p>
+    </div>
+    {% endif %}
+
+    {# 计划状态说明（阻断 / 确认即冻结 / 只读复查） #}
+    <ul class="state-legend" aria-label="计划状态说明">
+      <li><span class="ch-tag ch-neutral"><span class="ch-glyph" aria-hidden="true">✎</span>草稿 DRAFT</span>
+        <span class="hs-desc muted">可编辑；源数据/价格变化会标记 stale，重新校验后才能确认。</span></li>
+      <li><span class="ch-tag ch-ok"><span class="ch-glyph" aria-hidden="true">✓</span>已确认 CONFIRMED</span>
+        <span class="hs-desc muted">确认即冻结最终渠道 payload；此后组合方式、类目与数值不可修改。</span></li>
+      <li><span class="ch-tag ch-warn"><span class="ch-glyph" aria-hidden="true">!</span>价格阻断 BLOCKED_PRICE_CHANGED</span>
+        <span class="hs-desc muted">确认后售价变化；原计划不执行也不记为失败，需克隆新草稿重新确认。</span></li>
+    </ul>
+
+    <div id="plan-readonly-review" hidden>
+      <section class="section-panel" aria-label="计划复查">
+        <header class="panel-head">
+          <h2>计划复查（只读）</h2>
+          <p class="panel-desc muted">非草稿计划只读复查：查看成员配置、冻结内容、校验结果与
+            关联提交/任务，不再提供编辑与发布控件。</p>
+        </header>
+        <div id="plan-review-content" class="block">
+          <p class="state-line muted">正在载入计划内容…</p>
+        </div>
+      </section>
+    </div>
+
+    {# ===== 四步向导：发布目标 → 发布内容 → 售价与库存 → 检查并确认 ===== #}
+    <div id="plan-wizard" class="plan-wizard" hidden>
+      <ol class="wizard-steps" aria-label="向导步骤">
+        <li class="wizard-step" data-wizard-step="1">
+          <span class="wizard-num" aria-hidden="true">1</span>
+          <span class="wizard-title">发布目标</span>
+        </li>
+        <li class="wizard-step" data-wizard-step="2">
+          <span class="wizard-num" aria-hidden="true">2</span>
+          <span class="wizard-title">发布内容</span>
+        </li>
+        <li class="wizard-step" data-wizard-step="3">
+          <span class="wizard-num" aria-hidden="true">3</span>
+          <span class="wizard-title">售价与库存</span>
+        </li>
+        <li class="wizard-step" data-wizard-step="4">
+          <span class="wizard-num" aria-hidden="true">4</span>
+          <span class="wizard-title">检查并确认</span>
+        </li>
+      </ol>
+
+      {# ===== 第 1 步：发布目标 ===== #}
+      <section id="plan-step-1" class="wizard-pane" data-wizard-pane="1" aria-labelledby="step-1-title">
+        <header class="panel-head">
+          <h2 id="step-1-title">第 1 步 · 发布目标</h2>
+          <p class="panel-desc muted">选择发布账号与商品；一个 Listing Plan 只针对一个商品与
+            一个账号。已创建计划的发布目标不可修改。</p>
+        </header>
+        <div class="editor-form">
+          <div class="field-group">
+            <label class="field-label" for="plan-account-select">渠道账号</label>
+            <select id="plan-account-select" aria-describedby="plan-account-hint">
+              <option value="">正在载入账号…</option>
+            </select>
+            <p id="plan-account-hint" class="hint muted">只展示本地启用/停用的渠道账号。</p>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="plan-product-select">商品</label>
+            <select id="plan-product-select" aria-describedby="plan-product-hint">
+              <option value="">先选择账号…</option>
+            </select>
+            <p id="plan-product-hint" class="hint muted">该账号下有本地记录（Listing / 售价）的商品
+              可新建上架计划。</p>
+          </div>
+        </div>
+        <p id="step-1-target" class="hint muted"></p>
+      </section>
+
+      {# ===== 第 2 步：发布内容 ===== #}
+      <section id="plan-step-2" class="wizard-pane" data-wizard-pane="2" aria-labelledby="step-2-title" hidden>
+        <header class="panel-head">
+          <h2 id="step-2-title">第 2 步 · 发布内容</h2>
+          <p class="panel-desc muted">组合方式、SKU 组合、主图版本与商品内容。商品内容为原语言
+            （es-CL）文案；界面为中文。正式类目 ID 只来自官方候选并由你确认，AI 只能建议搜索词
+            与文案，不能代替你填写正式 ID、价格、数量或发布决定。</p>
+        </header>
+
+        <div class="block">
+          <h3 class="block-title">组合方式</h3>
+          <fieldset class="radio-set" id="plan-mode-set">
+            <legend class="hint muted">选择本次发布如何组合 SKU。</legend>
+            <label class="radio-card">
+              <input type="radio" name="plan_mode" id="plan-mode-variations"
+                     value="one_listing_with_variations" checked />
+              <span class="radio-label">一个 Listing 含全部所选变体</span>
+              <span class="radio-desc muted">适用同商品多规格：渠道侧表现为单 Listing 多变体。</span>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="plan_mode" id="plan-mode-per-sku"
+                     value="one_listing_per_sku" />
+              <span class="radio-label">每个 SKU 独立 Listing</span>
+              <span class="radio-desc muted">所选每个 SKU 分别生成一个 Listing。</span>
+            </label>
+          </fieldset>
+        </div>
+
+        <div id="plan-members-block" class="block">
+          <h3 class="block-title">SKU 组合（成员）</h3>
+          <p id="plan-members-hint" class="hint muted">勾选要发布的变体/SKU；至少选择一个。
+            载入商品变体数据后在此列出。</p>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">选择</th>
+                <th scope="col">变体</th>
+                <th scope="col">规格</th>
+                <th scope="col">内部 SKU</th>
+              </tr>
+            </thead>
+            <tbody id="plan-members-body">
+              <tr><td colspan="4" class="state-line muted">正在载入商品变体…</td></tr>
+            </tbody>
+          </table>
+          <p id="plan-members-empty" class="state-line muted" hidden>该商品没有可选变体/SKU。</p>
+        </div>
+
+        <div id="plan-hero-block" class="block">
+          <h3 class="block-title">主图版本</h3>
+          <div class="field-group">
+            <label class="field-label" for="plan-hero-select">主图版本（hero version）</label>
+            <select id="plan-hero-select" aria-describedby="plan-hero-hint">
+              <option value="">正在载入主图版本…</option>
+            </select>
+            <p id="plan-hero-hint" class="hint muted">确认前必须选定至少一个就绪（READY）主图版本；
+              版本列表来自图片管理（商品原语言）。</p>
+          </div>
+        </div>
+
+        <div id="plan-category-block" class="block">
+          <h3 class="block-title">类目（正式 ID 由你确认）</h3>
+          <div class="category-search-row">
+            <div class="field-group">
+              <label class="field-label" for="category-search-input">搜索官方类目</label>
+              <input id="category-search-input" type="text" autocomplete="off" maxlength="200"
+                     aria-describedby="category-search-hint" />
+              <p id="category-search-hint" class="hint muted">输入关键词后从渠道官方候选中选择；
+                AI 不能直接填写正式类目 ID。</p>
+            </div>
+            <div class="button-row button-row-nowrap">
+              <button id="category-search-btn" class="button button-ghost" type="button">搜索类目</button>
+              <button id="category-ai-suggest" class="button button-ghost" type="button"
+                      data-ai-role="1">AI 建议搜索词</button>
+            </div>
+          </div>
+          <div id="category-candidates" class="candidate-list" aria-label="官方类目候选">
+            <p class="state-line muted">尚无候选。搜索后在此选择（正式 ID 只来自候选列表）。</p>
+          </div>
+          <div id="category-attributes" class="attributes-block">
+            <h4 class="block-subtitle">类目属性</h4>
+            <p class="state-line muted">选中候选类目后载入官方属性 Schema。</p>
+          </div>
+        </div>
+
+        <div class="block">
+          <h3 class="block-title">标题与描述（原语言 es-CL；AI 只建议、由你确认）</h3>
+          <div class="field-group">
+            <label class="field-label" for="plan-title-input">标题</label>
+            <input id="plan-title-input" type="text" autocomplete="off" maxlength="500"
+                   aria-describedby="plan-title-hint" />
+            <p id="plan-title-hint" class="hint muted"></p>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="plan-description-input">描述</label>
+            <textarea id="plan-description-input" rows="6" maxlength="20000"
+                      aria-describedby="plan-desc-hint"></textarea>
+            <p id="plan-desc-hint" class="hint muted"></p>
+          </div>
+          <div class="button-row">
+            <button id="content-ai-title" class="button button-ghost" type="button" data-ai-role="1">AI 建议标题文案</button>
+            <button id="content-ai-description" class="button button-ghost" type="button" data-ai-role="1">AI 建议描述文案</button>
+          </div>
+          <div id="ai-suggestion-host" class="ai-suggestion" aria-live="polite" hidden></div>
+        </div>
+      </section>
+
+      {# ===== 第 3 步：售价与库存 ===== #}
+      <section id="plan-step-3" class="wizard-pane" data-wizard-pane="3" aria-labelledby="step-3-title" hidden>
+        <header class="panel-head">
+          <h2 id="step-3-title">第 3 步 · 售价与库存</h2>
+          <p class="panel-desc muted">每个成员 SKU 填写售价（CLP 正整数）、发布数量与每件组数
+            （units_per_sale）。数值只来自你的显式输入与本地正式数据；AI 不填任何价格、数量或库存。
+            售价默认取自本地渠道售价（可修改，本次只作为计划内的发布售价）。</p>
+        </header>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th scope="col">内部 SKU</th>
+              <th scope="col">变体</th>
+              <th scope="col">售价（CLP）</th>
+              <th scope="col">发布数量</th>
+              <th scope="col">每件组数 units_per_sale</th>
+              <th scope="col">占用基础件数</th>
+            </tr>
+          </thead>
+          <tbody id="plan-step3-members">
+            <tr><td colspan="6" class="state-line muted">请先在第 2 步选择 SKU 组合…</td></tr>
+          </tbody>
+        </table>
+        <p id="plan-step3-note" class="hint muted"></p>
+        <p id="plan-step3-errors" class="state-line" role="alert"></p>
+      </section>
+
+      {# ===== 第 4 步：检查并确认 ===== #}
+      <section id="plan-step-4" class="wizard-pane" data-wizard-pane="4" aria-labelledby="step-4-title" hidden>
+        <header class="panel-head">
+          <h2 id="step-4-title">第 4 步 · 检查并确认</h2>
+          <p class="panel-desc muted">逐项复查后确认。确认动作将冻结最终渠道 payload 并创建
+            提交（Submission）与后台任务（Job）；系统不会同步等待渠道，Job 运行状态会在下方
+            明确显示。确认前会执行校验（校验失败会阻止确认，不会自动重试）。</p>
+        </header>
+        <div id="plan-review" class="review-box" aria-live="polite">
+          <p class="state-line muted">正在汇总计划内容…</p>
+        </div>
+        <div id="plan-checks" class="block">
+          <h3 class="block-title">校验结果</h3>
+          <p class="state-line muted">保存草稿/确认前执行校验。</p>
+        </div>
+        <div id="plan-write-controls" class="write-controls">
+          <p id="plan-write-note" class="hint muted"></p>
+          <div class="button-row">
+            {% if can_write %}
+            <button id="plan-save-draft" class="button button-primary" type="button">保存草稿</button>
+            {% endif %}
+            {% if can_publish %}
+            <button id="plan-confirm" class="button button-primary button-danger" type="button">确认并提交发布</button>
+            {% endif %}
+          </div>
+        </div>
+
+        {# 确认后的 Job 运行提示（避免用户误以为无响应） #}
+        <div id="plan-job" class="job-pane" hidden>
+          <h3 class="block-title">发布任务</h3>
+          <p id="plan-job-status" class="job-running" role="status" aria-live="polite"></p>
+          <dl id="plan-job-meta" class="identity-meta">
+            <div class="meta-cell"><dt>任务 Job</dt><dd id="plan-job-id" class="mono">—</dd></div>
+            <div class="meta-cell"><dt>提交 Submission</dt><dd id="plan-job-submission" class="mono">—</dd></div>
+            <div class="meta-cell"><dt>更新时间</dt><dd id="plan-job-updated">—</dd></div>
+          </dl>
+          <p id="plan-job-help" class="hint muted"></p>
+          <div class="button-row">
+            <button id="plan-job-refresh" class="button button-ghost" type="button">刷新任务状态</button>
+            <a id="plan-job-account-link" class="button button-ghost" href="#">查看账号记录</a>
+          </div>
+        </div>
+      </section>
+
+      {# 向导底部导航（上一步/下一步） #}
+      <nav class="wizard-nav" aria-label="向导导航">
+        <button id="wizard-prev" class="button button-ghost" type="button" hidden>上一步</button>
+        <span id="wizard-hint" class="hint muted"></span>
+        <button id="wizard-next" class="button button-primary" type="button">下一步</button>
+      </nav>
+    </div>
+  </div>
+{% endblock %}
+{% block scripts %}
+  <script type="module" src="/static/js/channel.js"></script>
+{% endblock %}
