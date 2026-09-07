@@ -25,7 +25,9 @@ import pytest
 import commerce_ops.application.channel as ch
 from commerce_ops.application.channel.attempts import UncertainReason
 from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
+from commerce_ops.application.channel.services import ChannelCommandService
 from commerce_ops.application.contracts.errors import (
+    ConflictError,
     InvalidStateError,
     PermissionDeniedError,
 )
@@ -44,7 +46,6 @@ from test_channel_services import (
     AllowWriteGate,
     FakeAvailabilityPort,
     FakeChannelStore,
-    FakeOccupancyPort,
     LedgerInventory,
     ctx_with_capabilities,
     make_account,
@@ -105,8 +106,8 @@ def test_global_failure_blocks_plan_siblings_but_keeps_them_recoverable() -> Non
     # 双 SKU 每 SKU 独立 Listing（同计划多 Submission）——全局失败停止全部未发送项。
     from test_channel_services import confirm_scenario
 
-    store = make_store_with_account()
     ledger = LedgerInventory({"sku-1": 20, "sku-2": 20})
+    store = make_store_with_account(ledger=ledger)
     pub = ctx_with_capabilities(
         Capability.READ, Capability.CHANNEL_SYNC, Capability.PRODUCT_WRITE,
         Capability.PRICING_WRITE, Capability.CHANNEL_PUBLISH, actor=_PUBLISHER,
@@ -121,7 +122,6 @@ def test_global_failure_blocks_plan_siblings_but_keeps_them_recoverable() -> Non
         store=store,
         adapters={ch.Channel.MERCADO_LIBRE: adapter},
         availability=FakeAvailabilityPort(ledger),
-        occupancy=FakeOccupancyPort(ledger),
         write_gate=AllowWriteGate(),
         clock=lambda: t(6),
     )
@@ -238,7 +238,6 @@ def test_adapter_invalid_result_is_uncertain() -> None:
         store=env.store,
         adapters={ch.Channel.MERCADO_LIBRE: adapter},
         availability=FakeAvailabilityPort(env.ledger),
-        occupancy=FakeOccupancyPort(env.ledger),
         write_gate=AllowWriteGate(),
         clock=lambda: t(60),
     )
@@ -256,8 +255,8 @@ def test_adapter_invalid_result_is_uncertain() -> None:
 
 def test_gate_account_disabled_blocks_submission_without_channel_call() -> None:
     # 账号停用后 Service 拒绝新建（此处直接播种既有已确认状态模拟存量数据）。
-    store = FakeChannelStore().seed(make_account(status=ch.ChannelAccountStatus.DISABLED))
     ledger = LedgerInventory({"sku-1": 10})
+    store = FakeChannelStore(ledger=ledger).seed(make_account(status=ch.ChannelAccountStatus.DISABLED))
     plan = validated_plan(plan_id="plan-dis")
     frozen = ch.freeze_payload({"title": "P", "price_clp": 10990, "publish": True},
                                payload_schema_version="mercado.publish.v1", frozen_at=t(1))
@@ -304,7 +303,6 @@ def test_gate_account_disabled_blocks_submission_without_channel_call() -> None:
         store=store,
         adapters={ch.Channel.MERCADO_LIBRE: adapter},
         availability=FakeAvailabilityPort(ledger),
-        occupancy=FakeOccupancyPort(ledger),
         write_gate=AllowWriteGate(),
         clock=lambda: t(6),
     )
@@ -361,7 +359,6 @@ def test_gate_inventory_unavailable_blocks_when_port_raises() -> None:
         store=env.store,
         adapters={ch.Channel.MERCADO_LIBRE: env.adapter},
         availability=BrokenAvailability(env.ledger),  # type: ignore[arg-type]
-        occupancy=FakeOccupancyPort(env.ledger),
         write_gate=AllowWriteGate(),
         clock=lambda: t(6),
     )
@@ -456,6 +453,223 @@ def test_attempt_exchange_never_carries_payload_content_publicly() -> None:
     assert set(body) == {"original_byte_length", "kind", "redacted",
                          "stored_byte_length", "stored_sha256"}
 
+
+
+
+# ---------------------------------------------------------------------------
+# 5. 原子 finalize：占用批次全有或全无（Codex 高风险验收）
+# ---------------------------------------------------------------------------
+
+
+def _seed_claimed_send(
+    store: FakeChannelStore,
+    *,
+    sku: str = "sku-1",
+    quantity: int = 5,
+) -> tuple[ch.Submission, ch.Job]:
+    """播种一条已原子领取（SENDING + RUNNING）的发送现场（供 store 直测）。"""
+    frozen = make_payload()
+    draft = ch.Submission(
+        submission_id=f"sub-atomic-{sku}",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01",
+        operation=ch.SubmissionOperation.PUBLISH,
+        listing_key=f"lst-atomic-{sku}",
+        payload=frozen,
+        created_by=_PUBLISHER,
+        created_at=t(1),
+    )
+    queued = draft.queue(at=t(2))
+    store.save_submission(queued)
+    job = ch.Job(
+        job_id=f"sub-atomic-{sku}.job.1",
+        job_type="channel.publish",
+        submission_id=queued.submission_id,
+        created_by=_PUBLISHER,
+        created_at=t(2),
+        status=ch.JobStatus.PENDING,
+    )
+    store.create_job(job)
+    running = job.start(at=t(3))
+    sending = queued.send_started(at=t(3))
+    store.claim_send(running, sending)
+    return store.get_submission(queued.submission_id), store.get_job(job.job_id)
+
+
+def _terminal_success(submission: ch.Submission, job: ch.Job) -> tuple[ch.Submission, ch.Job]:
+    attempt = ch.SubmissionAttempt(
+        attempt_id=f"{submission.submission_id}.att.1",
+        submission_id=submission.submission_id,
+        sequence=1,
+        kind=ch.AttemptKind.SEND,
+        outcome=ch.AttemptOutcome.SUCCEEDED,
+        started_at=t(3),
+        finished_at=t(4),
+        exchange=ch.SanitizedExchange(request_headers={}, occurred_at=t(4)),
+    )
+    return submission.succeed(attempt), job.succeed(at=t(4))
+
+
+def _effect(kind: str, sku: str, units: int = 5) -> "ch.SkuOccupancyEffect":
+    from commerce_ops.application.channel.services import SkuOccupancyEffect
+
+    return SkuOccupancyEffect(
+        internal_sku=sku, channel_account_key="ml-main-01", base_units=units, kind=kind
+    )
+
+
+def test_finalize_rolls_back_all_effects_when_second_sku_fails() -> None:
+    """多 SKU 批次第 N 项容量违规 → 整个 finalize 回滚：零部分占用、实体不变。"""
+    ledger = LedgerInventory({"sku-a": 10, "sku-b": 0})
+    store = FakeChannelStore(ledger=ledger).seed(make_account())
+    sub_a, job_a = _seed_claimed_send(store, sku="sku-a")
+    terminal_a, terminal_job_a = _terminal_success(sub_a, job_a)
+    effects = (_effect("confirm", "sku-a"), _effect("confirm", "sku-b", 5))
+    with pytest.raises(ConflictError):
+        store.finalize_execution(
+            submission=terminal_a, job=terminal_job_a, occupancy_effects=effects
+        )
+    # 零部分占用（第一个 SKU 的效果也回滚）；Submission/Job 保持执行中。
+    assert ledger.exposure("sku-a") == (0, 0)
+    assert ledger.exposure("sku-b") == (0, 0)
+    assert store.get_submission("sub-atomic-sku-a").status is ch.SubmissionStatus.SENDING
+    assert store.get_job("sub-atomic-sku-a.job.1").status is ch.JobStatus.RUNNING
+    # 合法批次（仅 sku-a）可提交成功 → 占用在同一次 finalize 生效。
+    store.finalize_execution(
+        submission=terminal_a, job=terminal_job_a,
+        occupancy_effects=(_effect("confirm", "sku-a"),),
+    )
+    assert ledger.exposure("sku-a") == (5, 0)
+    assert store.get_submission("sub-atomic-sku-a").status is ch.SubmissionStatus.SUCCEEDED
+
+
+def test_finalize_failure_leaves_zero_partial_occupancy_then_recovery_applies_once() -> None:
+    """finalize 事务失败（提交前抛出）→ 零部分占用；恢复路径单次幂等施加安全占用。"""
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-atomic")
+    submission_id = result.submissions[0].submission_id
+    env.store.finalize_failure = ConflictError(
+        "transaction aborted", details={"field": "db", "reason": "commit_failed"}
+    )
+    with pytest.raises(ConflictError):
+        env.worker.run_once()
+    # 失败零部分占用，且 Submission/Job 仍处于执行中（等待恢复判定）。
+    assert env.store.get_submission(submission_id).status is ch.SubmissionStatus.SENDING
+    assert env.store.get_job(result.jobs[0].job_id).status is ch.JobStatus.RUNNING
+    assert env.ledger.exposure("sku-1") == (0, 0)
+    assert len(env.store.finalize_calls) == 0
+    assert len(env.adapter.calls) == 1  # 渠道写已成功，但本地未确认
+    # 重启恢复：单次把该未确认发送 fail-safe 为 UNKNOWN + 安全占用（同一原子调用）。
+    env.store.finalize_failure = None
+    assert env.worker.recover() == 1
+    recovered = env.store.get_submission(submission_id)
+    assert recovered.status is ch.SubmissionStatus.UNKNOWN
+    assert recovered.attempts[-1].uncertain_reason is ch.UncertainReason.RESPONSE_LOST
+    assert env.ledger.exposure("sku-1") == (0, 5)
+    # 恢复幂等：第二次无效果，安全占用不重复增加。
+    assert env.worker.recover() == 0
+    assert env.ledger.exposure("sku-1") == (0, 5)
+    assert len(env.adapter.calls) == 1  # 不把不确定写重放
+
+
+def test_worker_occupancy_batch_contents_success_unknown_reconcile() -> None:
+    """success/unknown/reconcile 的占用批次内容确定性（只经一次 finalize 提交）。"""
+    from test_channel_services import confirm_scenario
+
+    # success：两成员（variations 单 Listing）→ 一次 CONFIRM 批次。
+    store = make_store_with_account(ledger=LedgerInventory({"sku-1": 10, "sku-2": 10}))
+    pub = ctx_with_capabilities(
+        Capability.READ, Capability.CHANNEL_SYNC, Capability.PRODUCT_WRITE,
+        Capability.PRICING_WRITE, Capability.CHANNEL_PUBLISH, actor=_PUBLISHER,
+    )
+    confirmed = confirm_scenario(
+        store, pub, plan_id="plan-batch",
+        members=(make_member("sku-1", quantity=5), make_member("sku-2", quantity=3)),
+    )[0]
+    adapter = AdapterHarness()
+    worker = ChannelWorker(
+        store=store,
+        adapters={ch.Channel.MERCADO_LIBRE: adapter},
+        availability=FakeAvailabilityPort(store.ledger),
+        write_gate=AllowWriteGate(),
+        clock=lambda: t(60),
+    )
+    worker.run_once()
+    (_, effects) = store.finalize_calls[-1]
+    assert [(e.kind.value, e.internal_sku, e.base_units) for e in effects] == [
+        ("confirm", "sku-1", 5), ("confirm", "sku-2", 3),
+    ]
+    assert store.ledger.exposure("sku-1") == (5, 0)
+    assert store.ledger.exposure("sku-2") == (3, 0)
+    assert len(store.finalize_calls) == 1  # 占用只经一次原子 finalize 落账
+
+    # unknown：Adapter 超时 → MARK_UNKNOWN 批次（安全占用）。
+    store2 = make_store_with_account(ledger=LedgerInventory({"sku-1": 10}))
+    pub2 = ctx_with_capabilities(
+        Capability.READ, Capability.CHANNEL_SYNC, Capability.PRODUCT_WRITE,
+        Capability.PRICING_WRITE, Capability.CHANNEL_PUBLISH, actor=_PUBLISHER,
+    )
+    confirmed2 = confirm_scenario(store2, pub2, plan_id="plan-batch2",
+                                  members=(make_member("sku-1", quantity=5),))[0]
+    worker2 = ChannelWorker(
+        store=store2,
+        adapters={ch.Channel.MERCADO_LIBRE: AdapterHarness(on_publish=TimeoutError("t"))},
+        availability=FakeAvailabilityPort(store2.ledger),
+        write_gate=AllowWriteGate(),
+        clock=lambda: t(100),
+    )
+    worker2.run_once()
+    (_, effects2) = store2.finalize_calls[-1]
+    assert [(e.kind.value, e.internal_sku, e.base_units) for e in effects2] == [
+        ("mark_unknown", "sku-1", 5),
+    ]
+    assert store2.ledger.exposure("sku-1") == (0, 5)
+
+    # reconcile found：未知占用 → CONFIRM_UNKNOWN 批次（一次提交转移）。
+    action = ChannelCommandService(store=store2, write_gate=AllowWriteGate()).reconcile_submission(
+        _viewer_ctx(), submission_id=confirmed2.submissions[0].submission_id, at=t(61)
+    )
+    assert any(j.job_type == "channel.reconcile" for j in action.jobs)
+    worker2.run_once()
+    (_, effects3) = store2.finalize_calls[-1]
+    assert [(e.kind.value, e.internal_sku, e.base_units) for e in effects3] == [
+        ("confirm_unknown", "sku-1", 5),
+    ]
+    assert store2.ledger.exposure("sku-1") == (5, 0)
+
+
+def test_update_success_finalizes_with_empty_occupancy_batch() -> None:
+    """update 不改变数量 → finalize 占用批次为空（无占用副作用）。"""
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-up2")
+    assert env.worker.run_once() is True
+    env.store.finalize_calls.clear()
+    # 播种 UPDATE Submission + channel.update Job。
+    from test_channel_worker import _PUBLISHER as _PUB  # noqa: F401
+
+    listing = env.store.get_listing(
+        "ml-main-01", env.store.get_submission(result.submissions[0].submission_id).listing_key
+    )
+    draft = ch.Submission(
+        submission_id="sub-up2",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01",
+        operation=ch.SubmissionOperation.UPDATE,
+        listing_key=listing.listing_key,
+        payload=make_payload({"title": "Nuevo", "update": True}),
+        created_by=_PUBLISHER,
+        created_at=t(200),
+        plan_id=None,
+    ).queue(at=t(200))
+    env.store.save_submission(draft)
+    env.store.create_job(ch.Job(
+        job_id="sub-up2.job.1", job_type="channel.update", submission_id="sub-up2",
+        created_by=_PUBLISHER, created_at=t(200), status=ch.JobStatus.PENDING,
+    ))
+    assert env.worker.run_once() is True
+    (_, effects) = env.store.finalize_calls[-1]
+    assert effects == ()
+    assert env.ledger.exposure("sku-1") == (5, 0)  # 不变
 
 def test_classified_failure_never_leaks_exception_content() -> None:
     err = ChannelError(kind=ChannelFailureKind.RATE_LIMIT, message="too many requests",

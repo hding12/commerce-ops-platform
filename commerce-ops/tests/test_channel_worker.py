@@ -39,13 +39,13 @@ from commerce_ops.application.contracts import (
     Source,
     capabilities_for_role,
 )
-from commerce_ops.worker import ChannelWorker
+from commerce_ops.application.channel.services import OccupancyEffectKind
+from commerce_ops.worker import ChannelWorker, build_occupancy_effects
 from test_channel_services import (  # noqa: F401
     AllowWriteGate,
     DenyWriteGate,
     FakeAvailabilityPort,
     FakeChannelStore,
-    FakeOccupancyPort,
     LedgerInventory,
     confirm_scenario,
     ctx_for,
@@ -190,17 +190,16 @@ class Harness:
         gate: object = None,
         clock_at: int = 1000,
     ) -> None:
-        self.store = make_store_with_account()
+        # store 与台账共享同一 LedgerInventory：占用只经 store.finalize_execution
+        # 的原子批次落账（与 Availability 只读查询同台账）。
         self.ledger = LedgerInventory(on_hand=on_hand or {})
+        self.store = make_store_with_account(ledger=self.ledger)
         self.adapter = adapter or AdapterHarness()
-        availability = FakeAvailabilityPort(self.ledger)
-        occupancy = FakeOccupancyPort(self.ledger)
         self.svc = ChannelCommandService(store=self.store, write_gate=AllowWriteGate())
         self.worker = ChannelWorker(
             store=self.store,
             adapters={ch.Channel.MERCADO_LIBRE: self.adapter},
-            availability=availability,
-            occupancy=occupancy,
+            availability=FakeAvailabilityPort(self.ledger),
             write_gate=gate if gate is not None else AllowWriteGate(),
             clock=_MonotonicClock(clock_at),
         )
@@ -412,18 +411,17 @@ def _make_unknown(env: Harness, submission: ch.Submission, at_claim: int, at_fin
         uncertain_reason=ch.UncertainReason.TIMEOUT,
     )
     unknown = sending.mark_unknown(attempt)
-    env.store.finalize_execution(
-        submission=unknown, job=env.store.get_job(job.job_id).mark_unknown(at=t(at_final))
-    )
-    # UNKNOWN 结果保留安全占用（publish 方向；与 Worker 语义一致）。
     plan = env.store.get_plan(submission.plan_id) if submission.plan_id else None
-    if submission.operation is ch.SubmissionOperation.PUBLISH and plan is not None:
-        occupancy = FakeOccupancyPort(env.ledger)
-        for member in plan.members:
-            occupancy.mark_unknown_exposure(
-                member.internal_sku, submission.channel_account_key,
-                member.required_base_units, at=t(at_final),
-            )
+    effects = (
+        build_occupancy_effects(submission, plan, OccupancyEffectKind.MARK_UNKNOWN)
+        if isinstance(plan, ch.ListingPlan)
+        else ()
+    )
+    env.store.finalize_execution(
+        submission=unknown,
+        job=env.store.get_job(job.job_id).mark_unknown(at=t(at_final)),
+        occupancy_effects=effects,
+    )
     return env.store.get_submission(submission.submission_id)
 
 

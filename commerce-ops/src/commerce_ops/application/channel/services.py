@@ -39,6 +39,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from typing import Any, Final, Protocol, runtime_checkable
 
 from commerce_ops.application.contracts import (
@@ -94,6 +95,8 @@ __all__ = [
     "ChannelStore",
     "PlanConfirmResult",
     "SubmissionActionResult",
+    "OccupancyEffectKind",
+    "SkuOccupancyEffect",
     "ChannelQueryService",
     "ChannelCommandService",
 ]
@@ -325,6 +328,91 @@ class ChannelWriteGate(Protocol):
 
 
 # ---------------------------------------------------------------------------
+# 占用写回批次 DTO（finalize 的原子参数；S6-04A SQLite 实现据此单事务落库）
+# ---------------------------------------------------------------------------
+
+
+class OccupancyEffectKind(StrEnum):
+    """一次 SKU 占用效果的**稳定语义 token**（只增不改，新增须 Codex 审核）。
+
+    - ``confirm``：渠道明确成功 → 为该 (SKU, 账号) **增加**确认占用
+      （``base_units`` 基础件；实现以乐观 CAS 复核 confirmed+unknown ≤ 总库存）。
+    - ``mark_unknown``：结果不确定 → 为该 (SKU, 账号) 增加**安全未知占用**
+      （不可自动释放，只能经显式 reconcile 转移；同样过容量 CAS）。
+    - ``confirm_unknown``：对账确认渠道目标存在 → 把既有**未知占用转移到确认
+      占用**（要求既有 unknown ≥ ``base_units``，否则 ``InvalidStateError``，
+      reason ``exposure_mismatch``）。
+    """
+
+    CONFIRM = "confirm"
+    MARK_UNKNOWN = "mark_unknown"
+    CONFIRM_UNKNOWN = "confirm_unknown"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class SkuOccupancyEffect:
+    """一条 SKU 占用效果（不可变；构造即校验；``base_units`` 为**基础件数**）。
+
+    ``internal_sku``/``channel_account_key`` 为不透明身份 token；``base_units``
+    必须为正整数（计划内用户确认件数，见 ``PlanMember.required_base_units``）；
+    ``kind`` 为冻结 ``OccupancyEffectKind`` token。整批效果随
+    ``ChannelStore.finalize_execution`` 与 Submission/Job/Listing/Attempt **同一
+    原子事务**提交，禁止在 finalize 之外产生任何占用写副作用。
+    """
+
+    internal_sku: str
+    channel_account_key: str
+    base_units: int
+    kind: OccupancyEffectKind
+
+    def __post_init__(self) -> None:
+        sku = clean_identity_token(self.internal_sku, field="internal_sku")
+        account = clean_identity_token(self.channel_account_key, field="channel_account_key")
+        from commerce_ops.application.channel._common import validate_positive_int
+
+        units = validate_positive_int(self.base_units, field="base_units")
+        if not isinstance(self.kind, OccupancyEffectKind):
+            if isinstance(self.kind, str):
+                try:
+                    kind = OccupancyEffectKind(self.kind)
+                except ValueError:
+                    raise _invalid("kind", "unknown_kind", "unknown occupancy effect kind") from None
+            else:
+                raise _invalid("kind", "invalid_type", "kind must be an OccupancyEffectKind")
+        else:
+            kind = self.kind
+        object.__setattr__(self, "internal_sku", sku)
+        object.__setattr__(self, "channel_account_key", account)
+        object.__setattr__(self, "base_units", units)
+        object.__setattr__(self, "kind", kind)
+
+    def __repr__(self) -> str:
+        return (
+            f"SkuOccupancyEffect(sku=<redacted>, account=<redacted>, "
+            f"base_units={self.base_units}, kind={self.kind.value})"
+        )
+
+
+def _checked_occupancy_effects(value: object) -> tuple[SkuOccupancyEffect, ...]:
+    """防御归一占用效果批次：拒绝文本/重复身份/坏类型（fail-closed，值不回显）。"""
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise _invalid("occupancy_effects", "invalid_type",
+                       "occupancy_effects must be a sequence of SkuOccupancyEffect")
+    items = tuple(value)
+    seen: set[tuple[str, str, OccupancyEffectKind]] = set()
+    for item in items:
+        if not isinstance(item, SkuOccupancyEffect):
+            raise _invalid("occupancy_effects", "invalid_effect",
+                           "occupancy_effects must only contain SkuOccupancyEffect")
+        key = (item.internal_sku, item.channel_account_key, item.kind)
+        if key in seen:
+            raise _invalid("occupancy_effects", "duplicate_effect",
+                           "an effect must be unique per (sku, account, kind)")
+        seen.add(key)
+    return items
+
+
+# ---------------------------------------------------------------------------
 # 存储 Port（S6-04 Repository/Infrastructure 阶段实现；本模块只依赖 Protocol）
 # ---------------------------------------------------------------------------
 
@@ -346,6 +434,14 @@ class ChannelStore(Protocol):
       相关行在**同一原子事务**内落库，并以行状态做并发锚点（领取后 Job 必须已
       RUNNING、Submission 必须已 SENDING；终态落库时当前 Job 必须仍 RUNNING），
       保证 Worker 崩溃后由恢复路径唯一判定、不把不确定写重放。
+    - **占用写唯一入口 = ``finalize_execution`` 的 ``occupancy_effects`` 批次**：
+      该批次（见 ``SkuOccupancyEffect``/``OccupancyEffectKind``）与
+      Submission/Job/Listing/Attempt 终态在**同一事务内全有或全无**提交，任何
+      SKU 的容量/暴露量校验失败（乐观 CAS 复核 confirmed+unknown ≤ 总库存、
+      ``confirm_unknown`` 要求既有 unknown ≥ base_units）→ 整个 finalize 回滚、
+      零部分占用；实现禁止在 finalize 之外接收/应用占用写，也不得用补偿写或
+      吞异常伪装原子性。实现侧占用行与 ``InventoryAvailabilityPort`` 绑定为同一
+      SKU 台账（只读查询见 channel.inventory_port）。
     - Port 不暴露 SQL/行锁细节（V2 2.2）；任何键一律当不透明 token，不当路径解析。
     """
 
@@ -467,10 +563,15 @@ class ChannelStore(Protocol):
         *,
         plan: ListingPlan | None = None,
         listing: ChannelListing | None = None,
+        occupancy_effects: Sequence[SkuOccupancyEffect] = (),
     ) -> None:
-        """执行终态落库：Submission/Job 终态（含追加 Attempt）与可选的 plan/listing
-        变化**同一事务**；CAS：当前 Job 必须 RUNNING（终态/恢复唯一判定），当前
-        Submission 必须处于执行中状态（SENDING / RECONCILING）。"""
+        """执行终态**原子落库**（finalize 唯一入口；占用写唯一入口）。
+
+        Submission/Job 终态（含追加 Attempt）与可选的 plan/listing 变化以及
+        ``occupancy_effects`` 占用批次在**同一事务内全有或全无**提交；CAS：
+        当前 Job 必须 RUNNING（终态/恢复唯一判定）、当前 Submission 必须处于
+        执行中状态（SENDING / RECONCILING）。任一 SKU 占用校验失败 → 整体回滚、
+        零部分占用（不允许在调用前产生任何占用写副作用）。"""
 
 
 # ---------------------------------------------------------------------------

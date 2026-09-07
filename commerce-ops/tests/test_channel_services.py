@@ -17,9 +17,11 @@
 - 查询服务：只读、NotFound、坏 store 行 fail-closed。
 
 本文件同时提供 worker 测试复用的 fake 存储/Port/夹具（``FakeChannelStore`` /
-``LedgerInventory`` / ``FakeAvailabilityPort`` / ``FakeOccupancyPort`` /
-``AllowWriteGate`` / ``DenyWriteGate`` 及 DTO 构建 helper），供
-``test_channel_worker.py`` / ``test_channel_worker_faults.py`` 导入。
+``LedgerInventory`` / ``FakeAvailabilityPort`` / ``AllowWriteGate`` /
+``DenyWriteGate`` 及 DTO 构建 helper），供 ``test_channel_worker.py`` /
+``test_channel_worker_faults.py`` 导入。``FakeChannelStore`` 持有
+``LedgerInventory`` 台账，占用只经 ``finalize_execution`` 的原子占用批次落账
+（全有或全无；见类 docstring），与 Worker 生产代码语义一致。
 """
 
 from __future__ import annotations
@@ -51,7 +53,10 @@ from commerce_ops.application.contracts.errors import (
     NotFoundError,
     PermissionDeniedError,
 )
-from commerce_ops.worker.channel import PublishOccupancyPort
+from commerce_ops.application.channel.services import (
+    OccupancyEffectKind,
+    SkuOccupancyEffect,
+)
 
 # ---------------------------------------------------------------------------
 # 时间 / 上下文 / DTO 夹具
@@ -173,13 +178,19 @@ class FakeChannelStore:
     CAS）；占用/库存行由 ``LedgerInventory`` 单独维护（见 worker 测试）。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, ledger: "LedgerInventory | None" = None) -> None:
         self._accounts: dict[str, ch.ChannelAccount] = {}
         self._plans: dict[str, ch.ListingPlan] = {}
         self._listings: dict[tuple[str, str], ch.ChannelListing] = {}
         self._submissions: dict[str, ch.Submission] = {}
         self._jobs: dict[str, ch.Job] = {}
         self._prices: dict[tuple[str, str], list[ch.ChannelPriceRecord]] = {}
+        # 库存/占用台账：finalize_execution 的占用批次只经它落账（原子）。
+        self.ledger = ledger if ledger is not None else LedgerInventory()
+        # 测试注入：非 None 时 finalize_execution 模拟事务提交失败（先于任何写入抛出）。
+        self.finalize_failure: BaseException | None = None
+        # 记录每次 finalize 的占用批次（断言批次内容用；内存副作用不入账）。
+        self.finalize_calls: list[tuple[str, tuple[SkuOccupancyEffect, ...]]] = []
 
     # ---------------- 只读 ----------------
     def list_accounts(self) -> Sequence[ch.ChannelAccount]:
@@ -414,7 +425,15 @@ class FakeChannelStore:
         *,
         plan: ch.ListingPlan | None = None,
         listing: ch.ChannelListing | None = None,
+        occupancy_effects: Sequence[SkuOccupancyEffect] = (),
     ) -> None:
+        """终态 + 占用批次**同一事务全有或全无**（事务模拟）。
+
+        1) 只读 CAS 校验（失败先抛，无任何写入）；2) 占用批次在**投影副本**上
+        校验并计算（容量/暴露量违规先抛，零写入）；3) 模拟事务提交失败点
+        （``finalize_failure``）先抛；4) 全部通过后才一次性写入实体与台账。
+        不存在部分写入路径，也无补偿写/吞异常。
+        """
         current_job = self._jobs.get(job.job_id)
         current_sub = self._submissions.get(submission.submission_id)
         if current_job is None or current_job.status is not ch.JobStatus.RUNNING:
@@ -430,17 +449,41 @@ class FakeChannelStore:
                 "finalize requires an executing submission",
                 details={"field": "submission", "reason": "stale_write"},
             )
+        if isinstance(occupancy_effects, (str, bytes)) or not isinstance(
+            occupancy_effects, Sequence
+        ):
+            raise TypeError("occupancy_effects must be a sequence")
+        effects = tuple(occupancy_effects)
+        for effect in effects:
+            if not isinstance(effect, SkuOccupancyEffect):
+                raise TypeError("occupancy_effects must contain SkuOccupancyEffect")
+        # 占用投影校验（违规先抛 → 零部分占用）。
+        projection = self.ledger.project_effects(effects)
+        if self.finalize_failure is not None:
+            failure = self.finalize_failure
+            raise failure
+        # 事务提交：实体 + 台账一次性生效。
         self._jobs[job.job_id] = job
         self._submissions[submission.submission_id] = submission
         if plan is not None:
             self._plans[plan.plan_id] = plan
         if listing is not None:
             self._listings[(listing.channel_account_key, listing.listing_key)] = listing
+        self.ledger.commit_projection(projection)
+        self.finalize_calls.append((job.job_id, effects))
 
     # ---------------- 测试便利 ----------------
     def seed(self, account: ch.ChannelAccount) -> "FakeChannelStore":
         self.save_account(account)
         return self
+
+    @property
+    def ledger(self) -> "LedgerInventory":
+        return self._ledger
+
+    @ledger.setter
+    def ledger(self, value: "LedgerInventory") -> None:
+        self._ledger = value
 
 
 # ---------------------------------------------------------------------------
@@ -451,8 +494,9 @@ class FakeChannelStore:
 class LedgerInventory:
     """SKU 库存台账：on_hand + 逐 (sku, account) confirmed/unknown 占用行。
 
-    与 S5 语义一致：可用量 = on_hand − 全账号 confirmed − unknown；
-    confirmed + unknown 不得超过 on_hand（写侧 CAS 复核）。
+    与 S5 语义一致：可用量 = on_hand − 全账号 confirmed − unknown；占用行只能经
+    ``project_effects``（校验）＋ ``commit_projection``（落账）成对更新——先投影
+    后提交使事务**全有或全无**：投影阶段任何容量/暴露量违规都在零写入下抛出。
     """
 
     def __init__(self, on_hand: dict[str, int] | None = None) -> None:
@@ -468,32 +512,55 @@ class LedgerInventory:
         confirmed, unknown = self.exposure(sku)
         return self.on_hand.get(sku, 0) - confirmed - unknown
 
-    def _row(self, sku: str, account: str) -> list[int]:
-        return self.rows.setdefault((sku, account), [0, 0])
-
-    def confirm_publish(self, sku: str, account: str, units: int) -> None:
-        row = self._row(sku, account)
-        row[0] += units
-        confirmed, unknown = self.exposure(sku)
-        if confirmed + unknown > self.on_hand.get(sku, 0):
+    def _project_effect(
+        self,
+        rows: dict[tuple[str, str], list[int]],
+        effect: SkuOccupancyEffect,
+    ) -> None:
+        """把单条效果投影到行集合副本上（违规先抛、不落账）。"""
+        key = (effect.internal_sku, effect.channel_account_key)
+        row = rows.setdefault(key, [0, 0])
+        on_hand = self.on_hand.get(effect.internal_sku, 0)
+        if effect.kind is OccupancyEffectKind.CONFIRM:
+            row[0] += effect.base_units
+        elif effect.kind is OccupancyEffectKind.MARK_UNKNOWN:
+            row[1] += effect.base_units
+        elif effect.kind is OccupancyEffectKind.CONFIRM_UNKNOWN:
+            if row[1] < effect.base_units:
+                raise InvalidStateError(
+                    "exposure mismatch",
+                    details={"field": "unknown_exposure", "reason": "exposure_mismatch"},
+                )
+            row[1] -= effect.base_units
+            row[0] += effect.base_units
+        else:
+            raise TypeError("unsupported occupancy effect kind")
+        if row[0] < 0 or row[1] < 0:
+            raise InvalidStateError(
+                "negative occupancy",
+                details={"field": "occupancy", "reason": "negative_exposure"},
+            )
+        # 容量 CAS：confirmed + unknown 不得超过总库存（任何方向都一样 fail-closed）。
+        if row[0] + row[1] > on_hand:
             raise ConflictError(
                 "occupancy exceeds on-hand",
                 details={"field": "inventory", "reason": "capacity_exceeded"},
             )
 
-    def mark_unknown(self, sku: str, account: str, units: int) -> None:
-        row = self._row(sku, account)
-        row[1] += units
+    def project_effects(
+        self, effects: Sequence[SkuOccupancyEffect]
+    ) -> dict[tuple[str, str], list[int]]:
+        """在行集合副本上应用整批效果并全量校验（任何违规先抛，零写入）。"""
+        rows: dict[tuple[str, str], list[int]] = {
+            key: list(values) for key, values in self.rows.items()
+        }
+        for effect in effects:
+            self._project_effect(rows, effect)
+        return rows
 
-    def confirm_unknown(self, sku: str, account: str, units: int) -> None:
-        row = self._row(sku, account)
-        if row[1] < units:
-            raise InvalidStateError(
-                "exposure mismatch",
-                details={"field": "unknown_exposure", "reason": "exposure_mismatch"},
-            )
-        row[1] -= units
-        row[0] += units
+    def commit_projection(self, projection: dict[tuple[str, str], list[int]]) -> None:
+        """提交已校验的投影（只替换行集合，无校验失败路径）。"""
+        self.rows = projection
 
 
 class FakeAvailabilityPort:
@@ -509,28 +576,6 @@ class FakeAvailabilityPort:
             available_base_units=self.ledger.available(internal_sku),
             checked_at=self.checked_at or t(9),
         )
-
-
-class FakeOccupancyPort(PublishOccupancyPort):
-    """实现 ``PublishOccupancyPort``（落 ``LedgerInventory`` 占用行）。"""
-
-    def __init__(self, ledger: LedgerInventory) -> None:
-        self.ledger = ledger
-
-    def confirm_publish(
-        self, internal_sku: str, channel_account_key: str, base_units: int, *, at: dt.datetime
-    ) -> None:
-        self.ledger.confirm_publish(internal_sku, channel_account_key, base_units)
-
-    def mark_unknown_exposure(
-        self, internal_sku: str, channel_account_key: str, base_units: int, *, at: dt.datetime
-    ) -> None:
-        self.ledger.mark_unknown(internal_sku, channel_account_key, base_units)
-
-    def confirm_unknown_exposure(
-        self, internal_sku: str, channel_account_key: str, base_units: int, *, at: dt.datetime
-    ) -> None:
-        self.ledger.confirm_unknown(internal_sku, channel_account_key, base_units)
 
 
 class AllowWriteGate:
@@ -555,8 +600,11 @@ class DenyWriteGate:
 # ---------------------------------------------------------------------------
 
 
-def make_store_with_account(status: ch.ChannelAccountStatus = ch.ChannelAccountStatus.ENABLED) -> FakeChannelStore:
-    return FakeChannelStore().seed(make_account(status=status))
+def make_store_with_account(
+    status: ch.ChannelAccountStatus = ch.ChannelAccountStatus.ENABLED,
+    ledger: LedgerInventory | None = None,
+) -> FakeChannelStore:
+    return FakeChannelStore(ledger=ledger).seed(make_account(status=status))
 
 
 def service_pair(

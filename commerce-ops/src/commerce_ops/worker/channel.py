@@ -6,9 +6,11 @@
 
 - **只经 Port**：``ChannelStore``（Repository Port，见
   ``application.channel.services``）、``ChannelAdapter``（冻结 S6-01 Port）、
-  ``InventoryAvailabilityPort``（S6-01 冻结；只读发送前检查）、
-  ``PublishOccupancyPort``（成功后才确认占用 / 不确定保留安全占用的写回 Port，
-  实现层与 ChannelStore 同库原子落库）、维护只读门禁。**不直接操作 Repository、
+  ``InventoryAvailabilityPort``（S6-01 冻结；**只读**发送前检查）、维护只读门禁。
+  成功/不确定/对账确认所需占用写全部构造成**不可变批次**
+  （``SkuOccupancyEffect``），作为 ``ChannelStore.finalize_execution`` 的原子参数
+  与 Submission/Job/Listing/Attempt 同事务提交——Worker 在 finalize 之前**不产生
+  任何占用写副作用**，实现层全有或全无、失败零部分占用。**不直接操作 Repository、
   不导入渠道 SDK、不做文件 IO**。
 - **无自动重试**：每次人工确认只触发一次渠道写；超时/断线/响应解析失败/响应
   丢失 → Submission UNKNOWN（保留安全占用、禁止自动重发），只能显式只读对账；
@@ -47,7 +49,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Protocol, runtime_checkable
 
 from commerce_ops.application.contracts import (
     ConflictError,
@@ -88,6 +89,8 @@ from commerce_ops.application.channel.services import (
     JOB_TYPE_UPDATE,
     ChannelStore,
     ChannelWriteGate,
+    OccupancyEffectKind,
+    SkuOccupancyEffect,
 )
 from commerce_ops.application.channel.submissions import (
     Submission,
@@ -97,12 +100,12 @@ from commerce_ops.application.channel.submissions import (
 
 __all__ = [
     "ChannelWorker",
-    "PublishOccupancyPort",
     "SendGateBlock",
     "SendGateScope",
     "SendBlockReason",
     "ExecutionDecision",
     "build_attempt_exchange",
+    "build_occupancy_effects",
     "classify_execution_failure",
     "evaluate_send_gate",
 ]
@@ -239,51 +242,39 @@ def evaluate_send_gate(
 
 
 # ---------------------------------------------------------------------------
-# 占用写回 Port（成功后才确认占用；UNKNOWN 保留安全占用）
+# 占用效果批次构造（finalize 的原子参数；本模块唯一解释处）
 # ---------------------------------------------------------------------------
 
 
-@runtime_checkable
-class PublishOccupancyPort(Protocol):
-    """渠道发布占用**写回** Port（S6-04 库存绑定实现；只经本 Port 入账）。
+def build_occupancy_effects(
+    submission: Submission,
+    plan: ListingPlan | None,
+    effect: OccupancyEffectKind,
+) -> tuple[SkuOccupancyEffect, ...]:
+    """为 publish 计划按 member 顺序构造同一种占用效果的**不可变批次**。
 
-    实现必须与 ``ChannelStore.finalize_execution`` **同一库原子生效**（真实实现 =
-    统一 SQLite Repository），禁止「渠道已确认但本地占用丢失」或「占用已加但
-    Submission 仍 SENDING」的部分状态；硬约束（confirmed+unknown ≤ 总库存）由
-    实现侧乐观 CAS 复核（越界抛 ``ConflictError``）。
+    - 只对 ``operation=PUBLISH`` 且存在来源计划时产生效果（update/stop 不改变
+      数量 → 空批次）；``base_units`` 使用计划内用户确认值
+      （``PlanMember.required_base_units``），不读取/替换为最新库存。
+    - 语义绑定：成功 → ``CONFIRM``；结果不确定（超时/断线/崩溃恢复）→
+      ``MARK_UNKNOWN``（保留安全占用）；对账确认目标存在 → ``CONFIRM_UNKNOWN``
+      （未知占用转移为确认占用）。
+    - 批次随 ``ChannelStore.finalize_execution`` **同一原子事务**提交；本函数
+      纯派生、无副作用（Worker 在 finalize 前不写占用）。
     """
-
-    def confirm_publish(
-        self,
-        internal_sku: str,
-        channel_account_key: str,
-        base_units: int,
-        *,
-        at: datetime,
-    ) -> None:
-        """渠道明确成功：为该 (SKU, 账号) 确认 ``base_units`` 基础件占用。"""
-
-    def mark_unknown_exposure(
-        self,
-        internal_sku: str,
-        channel_account_key: str,
-        base_units: int,
-        *,
-        at: datetime,
-    ) -> None:
-        """结果不确定（UNKNOWN）：为该 (SKU, 账号) 记录安全占用
-        （不可自动释放，只能显式对账转移）。"""
-
-    def confirm_unknown_exposure(
-        self,
-        internal_sku: str,
-        channel_account_key: str,
-        base_units: int,
-        *,
-        at: datetime,
-    ) -> None:
-        """对账确认渠道目标存在：把此前记录的未知占用转移到已确认占用
-        （要求既有 unknown exposure ≥ base_units，否则 ``InvalidStateError``）。"""
+    if submission.operation is not SubmissionOperation.PUBLISH or plan is None:
+        return ()
+    if not isinstance(effect, OccupancyEffectKind):
+        raise TypeError("effect must be an OccupancyEffectKind")
+    return tuple(
+        SkuOccupancyEffect(
+            internal_sku=member.internal_sku,
+            channel_account_key=submission.channel_account_key,
+            base_units=member.required_base_units,
+            kind=effect,
+        )
+        for member in plan.members
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -490,12 +481,16 @@ def _reconcile_target_missing_message() -> str:
 class ChannelWorker:
     """单 Worker：渠道 Job 执行循环与崩溃恢复（只经 Port 依赖）。
 
-    依赖注入（构造期 runtime_checkable 校验）：``store``（ChannelStore）、
-    ``adapters``（Channel → ChannelAdapter 映射；缺失渠道 = 配置错误）、
-    ``availability``（InventoryAvailabilityPort：发送前库存只读检查）、
-    ``occupancy``（PublishOccupancyPort：成功/不确定后的占用写回）、
-    ``write_gate``（维护只读门禁：维护期不领取新 Job）、``clock``（可选；
-    默认 utc_now）。
+    依赖注入（构造期 runtime_checkable 校验）：``store``（ChannelStore；含
+    finalize 原子占用批次）、``adapters``（Channel → ChannelAdapter 映射；缺失
+    渠道 = 配置错误）、``availability``（InventoryAvailabilityPort：发送前库存
+    **只读**检查）、``write_gate``（维护只读门禁：维护期不领取新 Job）、
+    ``clock``（可选；默认 utc_now）。
+
+    占用纪律：Worker 在 ``ChannelStore.finalize_execution`` **之前不产生任何占用
+    写副作用**——成功/不确定/对账确认所需的全部 SKU 占用效果在调用点构造成不可变
+    批次（``build_occupancy_effects``）作为 finalize 的原子参数，与
+    Submission/Job/Listing/Attempt 同事务全有或全无提交。
 
     使用方式：嵌入者先调用 ``recover()``（启动恢复），随后循环调用 ``run_once()``
     直到返回 False 并休眠轮询。
@@ -505,7 +500,6 @@ class ChannelWorker:
         "_store",
         "_adapters",
         "_availability",
-        "_occupancy",
         "_write_gate",
         "_clock",
     )
@@ -516,7 +510,6 @@ class ChannelWorker:
         store: ChannelStore,
         adapters: Mapping[Channel, ChannelAdapter],
         availability: InventoryAvailabilityPort,
-        occupancy: PublishOccupancyPort,
         write_gate: ChannelWriteGate,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -524,8 +517,6 @@ class ChannelWorker:
             raise TypeError("worker requires a conforming ChannelStore")
         if not isinstance(availability, InventoryAvailabilityPort):
             raise TypeError("worker requires a conforming InventoryAvailabilityPort")
-        if not isinstance(occupancy, PublishOccupancyPort):
-            raise TypeError("worker requires a conforming PublishOccupancyPort")
         if not isinstance(write_gate, ChannelWriteGate):
             raise TypeError("worker requires a conforming ChannelWriteGate")
         if not isinstance(adapters, Mapping):
@@ -542,7 +533,6 @@ class ChannelWorker:
         self._store = store
         self._adapters = resolved
         self._availability = availability
-        self._occupancy = occupancy
         self._write_gate = write_gate
         self._clock = clock if clock is not None else utc_now
 
@@ -620,8 +610,15 @@ class ChannelWorker:
         )
         final_submission = submission.mark_unknown(attempt)
         final_job = job.mark_unknown(at=at)
-        self._mark_unknown_occupancy(submission, at=at)
-        self._store.finalize_execution(submission=final_submission, job=final_job)
+        plan = self._store.get_plan(submission.plan_id) if submission.plan_id else None
+        effects = (
+            build_occupancy_effects(submission, plan, OccupancyEffectKind.MARK_UNKNOWN)
+            if isinstance(plan, ListingPlan)
+            else ()
+        )
+        self._store.finalize_execution(
+            submission=final_submission, job=final_job, occupancy_effects=effects
+        )
 
     # ------------------------------------------------------------ 执行循环
 
@@ -929,19 +926,15 @@ class ChannelWorker:
             )
             final_submission = submission.succeed(attempt)
             final_job = job.succeed(at=finished_at)
-            if submission.operation is SubmissionOperation.PUBLISH and plan is not None:
-                for member in plan.members:
-                    self._occupancy.confirm_publish(
-                        member.internal_sku,
-                        submission.channel_account_key,
-                        member.required_base_units,
-                        at=finished_at,
-                    )
+            effects = build_occupancy_effects(
+                submission, plan, OccupancyEffectKind.CONFIRM
+            )
             listing_after = listing if submission.operation is SubmissionOperation.PUBLISH else None
             self._store.finalize_execution(
                 submission=final_submission,
                 job=final_job,
                 listing=listing_after,
+                occupancy_effects=effects,
             )
             return
         if decision.outcome is AttemptOutcome.UNKNOWN:
@@ -953,8 +946,12 @@ class ChannelWorker:
             )
             final_submission = submission.mark_unknown(attempt)
             final_job = job.mark_unknown(at=finished_at)
-            self._mark_unknown_occupancy(submission, at=finished_at)
-            self._store.finalize_execution(submission=final_submission, job=final_job)
+            effects = build_occupancy_effects(
+                submission, plan, OccupancyEffectKind.MARK_UNKNOWN
+            )
+            self._store.finalize_execution(
+                submission=final_submission, job=final_job, occupancy_effects=effects
+            )
             return
         # FAILED（明确失败）：Attempt 携带已分类错误；失败不改变占用。
         attempt = _build_attempt(
@@ -993,21 +990,6 @@ class ChannelWorker:
                 if job.status is JobStatus.PENDING:
                     canceled = job.cancel(by=ctx.actor, at=at)
                     self._store.save_job(canceled, expected_status=JobStatus.PENDING)
-
-    def _mark_unknown_occupancy(self, submission: Submission, *, at: datetime) -> None:
-        """UNKNOWN/恢复路径：publish 结果不确定 → 保留**安全占用**（未知暴露）。"""
-        if submission.operation is not SubmissionOperation.PUBLISH:
-            return
-        plan = self._store.get_plan(submission.plan_id) if submission.plan_id else None
-        if plan is None or not isinstance(plan, ListingPlan):
-            return
-        for member in plan.members:
-            self._occupancy.mark_unknown_exposure(
-                member.internal_sku,
-                submission.channel_account_key,
-                member.required_base_units,
-                at=at,
-            )
 
     # ------------------------------------------------------------ 只读对账
 
@@ -1088,20 +1070,18 @@ class ChannelWorker:
         )
         final_submission = submission.reconcile_succeeded(attempt)
         final_job = job.succeed(at=at)
+        effects = ()
         if submission.operation is SubmissionOperation.PUBLISH:
             plan = self._store.get_plan(submission.plan_id) if submission.plan_id else None
             if isinstance(plan, ListingPlan):
-                for member in plan.members:
-                    self._occupancy.confirm_unknown_exposure(
-                        member.internal_sku,
-                        submission.channel_account_key,
-                        member.required_base_units,
-                        at=at,
-                    )
+                effects = build_occupancy_effects(
+                    submission, plan, OccupancyEffectKind.CONFIRM_UNKNOWN
+                )
         self._store.finalize_execution(
             submission=final_submission,
             job=final_job,
             listing=listing_after,
+            occupancy_effects=effects,
         )
 
     def _finalize_reconcile_failure(
