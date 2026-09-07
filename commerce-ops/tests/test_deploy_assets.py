@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,16 @@ def _env_mapping(**overrides: str) -> dict[str, str]:
     mapping = m.parse_env_text(rendered)
     mapping.update(overrides)
     return mapping
+
+
+def _rt(tmp_path: Path) -> Path:
+    """返回无符号链接祖先的临时目录。
+
+    macOS 上 ``/var``、``/tmp`` 为指向 ``/private/*`` 的符号链接；祖先级符号链接
+    拒绝（``_reject_symlink_components``）要求测试写入路径必须是真实目录链，
+    因此先把 pytest 提供的词法 ``tmp_path`` realpath 展开。
+    """
+    return Path(os.path.realpath(tmp_path))
 
 
 def _prod_roots() -> m.DeployRoots:
@@ -621,7 +632,8 @@ def test_preflight_is_read_only_and_deterministic(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def test_write_atomic_bytes_sets_mode_and_replaces_content(tmp_path: Path) -> None:
-    target = tmp_path / "env"
+    rt = _rt(tmp_path)
+    target = rt / "env"
     m.write_atomic_bytes(str(target), b"KEY=one\n", mode=0o640)
     assert target.read_bytes() == b"KEY=one\n"
     assert stat.S_IMODE(target.stat().st_mode) == 0o640
@@ -629,49 +641,212 @@ def test_write_atomic_bytes_sets_mode_and_replaces_content(tmp_path: Path) -> No
     assert target.read_bytes() == b"KEY=two\n"
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
     # 无残留临时文件
-    leftovers = [name for name in os.listdir(tmp_path) if ".tmp" in name]
+    leftovers = [name for name in os.listdir(rt) if ".tmp" in name]
     assert leftovers == []
 
 
 def test_write_atomic_refuses_symlink_and_missing_parent(tmp_path: Path) -> None:
-    real = tmp_path / "real"
+    rt = _rt(tmp_path)
+    real = rt / "real"
     real.write_bytes(b"original")
-    link = tmp_path / "link"
+    link = rt / "link"
     link.symlink_to(real)
     with pytest.raises(ConfigurationError) as err:
         m.write_atomic_bytes(str(link), b"evil")
     _assert_config_error(err.value, m.REASON_UNSAFE_TARGET)
     assert real.read_bytes() == b"original"
     with pytest.raises(ConfigurationError) as err:
-        m.write_atomic_bytes(str(tmp_path / "missing" / "env"), b"x")
+        m.write_atomic_bytes(str(rt / "missing" / "env"), b"x")
     _assert_config_error(err.value, m.REASON_UNSAFE_PARENT)
 
 
 def test_ensure_directory_idempotent_and_refuses_unsafe(tmp_path: Path) -> None:
-    target = tmp_path / "a" / "b" / "c"
+    rt = _rt(tmp_path)
+    target = rt / "a" / "b" / "c"
     m.ensure_directory(str(target), mode=0o750)
     assert target.is_dir()
     assert stat.S_IMODE(target.stat().st_mode) == 0o750
     m.ensure_directory(str(target), mode=0o750)  # 幂等
     # 文件占位拒绝
-    blocker = tmp_path / "blocker"
+    blocker = rt / "blocker"
     blocker.write_text("file", encoding="utf-8")
     with pytest.raises(ConfigurationError):
         m.ensure_directory(str(blocker / "child"), mode=0o750)
-    # 符号链接组件拒绝
-    link = tmp_path / "linkdir"
-    link.symlink_to(tmp_path / "a", target_is_directory=True)
+    # 最终节点符号链接拒绝
+    link = rt / "linkdir"
+    link.symlink_to(rt / "a", target_is_directory=True)
     with pytest.raises(ConfigurationError):
         m.ensure_directory(str(link / "x"), mode=0o750)
 
 
 def test_read_regular_bytes_rejects_symlink_and_directory(tmp_path: Path) -> None:
-    real = tmp_path / "file"
+    rt = _rt(tmp_path)
+    real = rt / "file"
     real.write_bytes(b"data")
-    link = tmp_path / "file-link"
+    link = rt / "file-link"
     link.symlink_to(real)
     with pytest.raises(ConfigurationError):
         m.read_regular_bytes(str(link))
     with pytest.raises(ConfigurationError):
-        m.read_regular_bytes(str(tmp_path))
+        m.read_regular_bytes(str(rt))
     assert m.read_regular_bytes(str(real)) == b"data"
+
+
+def test_helpers_reject_any_existing_ancestor_symlink(tmp_path: Path) -> None:
+    """反例：目标路径**任一已存在祖先**为符号链接即拒绝（不能只查最终节点/直接父目录）。"""
+    rt = _rt(tmp_path)
+    real_dir = rt / "real-dir"
+    real_dir.mkdir()
+    sub = real_dir / "sub"
+    sub.mkdir()
+    (sub / "data").write_bytes(b"content")
+    alias = rt / "alias"
+    alias.symlink_to(real_dir, target_is_directory=True)
+    through = alias / "sub"  # alias 是符号链接祖先；sub 本身是真实目录
+
+    # 读：即使文件可经跟随读到，也拒绝
+    with pytest.raises(ConfigurationError) as err:
+        m.read_regular_bytes(str(through / "data"))
+    _assert_config_error(err.value, m.REASON_UNSAFE_TARGET)
+    # 写：直接父目录 sub 是真实目录，但更高层 alias 是符号链接 → 拒绝且不落盘
+    with pytest.raises(ConfigurationError) as err:
+        m.write_atomic_bytes(str(through / "env"), b"K=1\n", mode=0o640)
+    _assert_config_error(err.value, m.REASON_UNSAFE_TARGET)
+    assert not (sub / "env").exists()
+    # 建目录：目标中间祖先含符号链接 → 拒绝且不创建
+    with pytest.raises(ConfigurationError) as err:
+        m.ensure_directory(str(through / "new-dir"), mode=0o750)
+    _assert_config_error(err.value, m.REASON_UNSAFE_TARGET)
+    assert not (sub / "new-dir").exists()
+
+    # 更深层符号链接（真实目录下再隔一层）同样拒绝
+    inner_real = sub / "inner"
+    inner_real.mkdir()
+    deep_link = real_dir / "deep-alias"
+    deep_link.symlink_to(inner_real, target_is_directory=True)
+    with pytest.raises(ConfigurationError):
+        m.read_regular_bytes(str(deep_link / "data"))
+    with pytest.raises(ConfigurationError):
+        m.write_atomic_bytes(str(deep_link / "env"), b"x")
+
+    # 正例：全真实祖先链可正常读/写/建目录
+    plain = rt / "plain" / "a" / "b"
+    m.ensure_directory(str(plain), mode=0o750)
+    ok_file = plain / "ok"
+    m.write_atomic_bytes(str(ok_file), b"ok\n", mode=0o600)
+    assert m.read_regular_bytes(str(ok_file)) == b"ok\n"
+
+
+def test_load_asset_rejects_symlink_ancestor_and_allows_real_root(tmp_path: Path) -> None:
+    rt = _rt(tmp_path)
+    alias = rt / "assets-alias"
+    alias.symlink_to(ASSET_ROOT, target_is_directory=True)
+    with pytest.raises(ConfigurationError) as err:
+        m.load_asset_text(str(alias), m.ASSET_CADDY_TEMPLATE)
+    _assert_config_error(err.value, m.REASON_UNSAFE_TARGET)
+    # 正例：真实资产根可读
+    assert m.load_asset_text(str(ASSET_ROOT), m.ASSET_CADDY_TEMPLATE)
+
+
+# ---------------------------------------------------------------------------
+# I. install.sh bootstrap 行为（subprocess；dry-run/失败路径，无真实安装副作用）
+# ---------------------------------------------------------------------------
+
+INSTALL_SH = ASSET_ROOT / "install.sh"
+
+
+def _run_install(rt: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """以受控 PATH/HOME 运行 install.sh（不继承系统 commerce-ops 等环境）。"""
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(rt)}
+    return subprocess.run(
+        ["/bin/bash", str(INSTALL_SH), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+
+
+def test_install_sh_bootstraps_cli_from_release_dir_venv(tmp_path: Path) -> None:
+    """全新机器：从显式 --release-dir/venv/bin/commerce-ops 发现可执行 CLI 并交棒。"""
+    rt = _rt(tmp_path)
+    release = rt / "release"
+    venv_bin = release / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    cli = venv_bin / "commerce-ops"
+    cli.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    cli.chmod(0o755)
+    (release / "share" / "deploy").mkdir(parents=True)
+
+    result = _run_install(rt, "--dry-run", "--release-dir", str(release))
+    assert result.returncode == 0, result.stderr
+    assert str(cli) in result.stdout  # 发现的是 release venv 内 CLI（系统无安装）
+    assert "deploy install" in result.stdout
+    assert "--release-dir " + str(release) in result.stdout
+
+
+def test_install_sh_root_gate_and_missing_release_dir_guidance(tmp_path: Path) -> None:
+    """权限门禁（非 root 退出 1）；release-dir 缺失且系统无 CLI 时给明确指引。
+
+    dry-run 与真实执行共用同一 find_cli 失败文案：dry-run 输出到 stdout（退出 0），
+    root 真实执行输出到 stderr 并退出 1（本测试环境非 root，走 dry-run 验证文案；
+    root 语义由 Codex 在正式树验收）。
+    """
+    rt = _rt(tmp_path)
+    # 非 root + 非 dry-run → 权限门禁退出 1
+    result = _run_install(rt)
+    assert result.returncode == 1
+    assert "root" in result.stderr
+    # release-dir 缺失指引（dry-run，stdout）
+    result = _run_install(rt, "--dry-run")
+    assert result.returncode == 0, result.stderr
+    assert "--release-dir" in result.stdout
+    assert "venv/bin/commerce-ops" in result.stdout
+    assert "deploy install" in result.stdout
+
+
+def test_install_sh_release_dir_without_venv_fails_clearly(tmp_path: Path) -> None:
+    """release-dir 提供但其内无 venv/bin/commerce-ops：明确失败并给出指引。"""
+    rt = _rt(tmp_path)
+    release = rt / "release-no-venv"
+    release.mkdir()
+    result = _run_install(rt, "--dry-run", "--release-dir", str(release))
+    assert result.returncode == 0, result.stderr  # dry-run：只展示计划与指引
+    assert "venv/bin/commerce-ops" in result.stdout
+    # 非 dry-run 在非 root 下先被权限门禁拦截（root 场景此处为 exit 1 + stderr 指引）
+    result = _run_install(rt, "--release-dir", str(release))
+    assert result.returncode == 1
+
+
+def test_install_sh_rejects_symlink_args(tmp_path: Path) -> None:
+    """--release-dir 与 --env-file 拒绝符号链接（退出 3 配置错误）。"""
+    rt = _rt(tmp_path)
+    real_env = rt / "real-env"
+    real_env.write_text("A=1\n", encoding="utf-8")
+    env_link = rt / "env-link"
+    env_link.symlink_to(real_env)
+
+    result = _run_install(rt, "--env-file", str(env_link))
+    assert result.returncode == 3
+    assert "符号链接" in result.stderr
+
+    real_dir = rt / "real-dir"
+    real_dir.mkdir()
+    dir_link = rt / "dir-link"
+    dir_link.symlink_to(real_dir, target_is_directory=True)
+    result = _run_install(rt, "--release-dir", str(dir_link))
+    assert result.returncode == 3
+    assert "符号链接" in result.stderr
+
+    # 正例：真实 env 文件 + 真实 release-dir（含 venv CLI）+ --dry-run → 0
+    release = rt / "release2"
+    venv_bin = release / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    cli = venv_bin / "commerce-ops"
+    cli.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    cli.chmod(0o755)
+    result = _run_install(
+        rt, "--dry-run", "--release-dir", str(release), "--env-file", str(real_env)
+    )
+    assert result.returncode == 0, result.stderr
+    assert str(real_env) in result.stdout

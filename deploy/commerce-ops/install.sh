@@ -78,13 +78,25 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -n "$ENV_FILE" && ! -f "$ENV_FILE" ]]; then
-  printf '配置错误：--env-file 指向的文件不存在或不是普通文件\n' >&2
-  exit 3
+if [[ -n "$ENV_FILE" ]]; then
+  if [[ -L "$ENV_FILE" ]]; then
+    printf '配置错误：--env-file 不得是符号链接（安全边界，拒绝别名目标）\n' >&2
+    exit 3
+  fi
+  if [[ ! -f "$ENV_FILE" ]]; then
+    printf '配置错误：--env-file 指向的文件不存在或不是普通文件\n' >&2
+    exit 3
+  fi
 fi
-if [[ -n "$RELEASE_DIR" && ! -d "$RELEASE_DIR" ]]; then
-  printf '配置错误：--release-dir 指向的目录不存在\n' >&2
-  exit 3
+if [[ -n "$RELEASE_DIR" ]]; then
+  if [[ -L "$RELEASE_DIR" ]]; then
+    printf '配置错误：--release-dir 不得是符号链接（安全边界，拒绝别名目标）\n' >&2
+    exit 3
+  fi
+  if [[ ! -d "$RELEASE_DIR" ]]; then
+    printf '配置错误：--release-dir 指向的目录不存在\n' >&2
+    exit 3
+  fi
 fi
 
 # -- root 门禁（特权命令非 root 拒绝，退出 1；--dry-run 不要求 root）------------
@@ -113,10 +125,20 @@ diagnose_prereqs() {
   fi
 }
 
-# -- 定位已安装的统一 CLI（发现后交棒，语义唯一在 Python 侧）--------------------
+# -- 定位可交棒的统一 CLI（发现后交棒，语义唯一在 Python 侧）--------------------
+# 候选顺序：显式 COMMERCE_OPS_CLI → 显式 --release-dir 自带 venv（全新机器主路径）
+# → 已安装默认 /opt/commerce-ops/venv → PATH。
 find_cli() {
+  local release_cli=""
+  if [[ -n "$RELEASE_DIR" ]]; then
+    release_cli="$RELEASE_DIR/venv/bin/commerce-ops"
+  fi
   if [[ -n "${COMMERCE_OPS_CLI:-}" && -x "${COMMERCE_OPS_CLI}" ]]; then
     printf '%s\n' "$COMMERCE_OPS_CLI"
+    return 0
+  fi
+  if [[ -n "$release_cli" && -x "$release_cli" ]]; then
+    printf '%s\n' "$release_cli"
     return 0
   fi
   if [[ -x "$RELEASE_BIN_DEFAULT" ]]; then
@@ -142,21 +164,33 @@ print_runbook() {
 }
 
 # -- 主流程 -------------------------------------------------------------------
+# find_cli 失败原因提示（按场景给出可执行的下一步）。
+no_cli_hint() {
+  printf '未找到可交棒的 commerce-ops CLI。'
+  if [[ -n "$RELEASE_DIR" ]]; then
+    printf '已在 --release-dir 内查找 %s，未找到可执行文件；\n' "$RELEASE_DIR/venv/bin/commerce-ops"
+    printf '请确认 release 目录包含 venv（venv/bin/commerce-ops 存在且可执行）。\n'
+  else
+    printf '未提供 --release-dir 且系统未安装 CLI（默认 %s）。\n' "$RELEASE_BIN_DEFAULT"
+    printf '全新机器请显式提供 --release-dir <含 venv/bin/commerce-ops 的 release 目录>。\n'
+  fi
+}
+
 CLI=""
 if ! CLI="$(find_cli)"; then
   if [[ $DRY_RUN -eq 1 ]]; then
     # --dry-run：只打印计划，不落盘、不创建用户、不调用 systemctl。
     printf -- '-- 计划动作（dry-run，不执行任何写操作）--\n'
-    printf '  release 未安装或 CLI 不在 PATH：本阶段将需要 release 目录与已安装的\n'
-    printf '  commerce-ops CLI（默认 %s）才能继续安装语义。\n' "$RELEASE_BIN_DEFAULT"
+    printf '  '
+    no_cli_hint
     diagnose_prereqs
     print_runbook
     printf -- '-- 结束（dry-run，无任何改动）--\n'
     exit 0
   fi
-  printf '前置失败：未找到已安装的 commerce-ops CLI（默认 %s），无法安全继续安装。\n' "$RELEASE_BIN_DEFAULT" >&2
-  printf '请先准备 release（含 venv 与 share/deploy 资产）并安装到 %s 后重试；\n' "$RELEASE_BIN_DEFAULT" >&2
-  printf '或把 CLI 放入 PATH 后再执行本脚本。本脚本不做半程置备以免与部署语义分叉。\n' >&2
+  printf '前置失败：' >&2
+  no_cli_hint >&2
+  printf '本脚本不做半程置备以免与部署语义分叉。\n' >&2
   exit 1
 fi
 

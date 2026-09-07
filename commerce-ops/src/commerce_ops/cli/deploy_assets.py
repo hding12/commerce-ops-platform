@@ -1018,13 +1018,39 @@ def _regular_file_exists(path: str) -> bool:
 # 安全文件写辅助（确定性；不 chown、不建用户）
 # ---------------------------------------------------------------------------
 
+def _reject_symlink_components(path: str | os.PathLike[str]) -> None:
+    """拒绝目标路径中**任一已存在组件**（含最终节点与全部已有祖先）为符号链接。
+
+    从根到叶逐级词法累积前缀并用 ``os.path.islink``（lstat 语义、不跟随）检查：
+    任何已存在组件是符号链接即 fail-closed（``ConfigurationError``/``unsafe_target``）；
+    尚不存在的组件跳过（后续由本模块以真实目录/普通文件创建）。
+    这样目标即使不在部署配置根下，也不得经符号链接别名落到其它目录（防越界写/读）。
+    """
+    target = os.path.abspath(os.path.normpath(os.fspath(path)))
+    nodes: list[str] = []
+    node = target
+    while True:
+        nodes.append(node)
+        parent = os.path.dirname(node)
+        if parent == node:
+            break
+        node = parent
+    for candidate in nodes:
+        if os.path.islink(candidate):
+            raise _config(
+                "目标路径含符号链接组件（含任一已存在祖先）",
+                reason=REASON_UNSAFE_TARGET,
+            )
+
+
 def ensure_directory(path: str | os.PathLike[str], *, mode: int = 0o750) -> None:
-    """幂等创建目录（逐级）；已存在组件必须是真实目录，符号链接/文件占位拒绝。
+    """幂等创建目录（逐级）；目标路径任一已存在祖先/组件为符号链接或文件占位拒绝。
 
     新建目录按 ``mode`` 落位（创建后 chmod 以对抗 umask）并 fsync 父目录；
     不为既有目录改权限（目录/用户矩阵由生命周期命令以 root 按 ``OWNERSHIP_RULES`` 落位）。
     """
-    target = os.path.abspath(os.fspath(path))
+    target = os.path.abspath(os.path.normpath(os.fspath(path)))
+    _reject_symlink_components(target)
     if not os.path.isabs(target):
         raise _config("目录路径必须是绝对路径", reason=REASON_NOT_ABSOLUTE)
     parts = []
@@ -1040,7 +1066,7 @@ def ensure_directory(path: str | os.PathLike[str], *, mode: int = 0o750) -> None
     for component in reversed(parts):
         current = os.path.join(current, component)
         if os.path.islink(current):
-            raise _config("目标路径包含符号链接", reason=REASON_UNSAFE_TARGET)
+            raise _config("目标路径包含符号链接组件", reason=REASON_UNSAFE_TARGET)
         if os.path.exists(current):
             if not os.path.isdir(current):
                 raise _config("目标路径被文件占位", reason=REASON_UNSAFE_TARGET)
@@ -1066,21 +1092,21 @@ def write_atomic_bytes(
 ) -> None:
     """同目录原子写（临时文件 + fsync + ``os.replace``）；绝不产生半成品。
 
-    - 目标存在时必须是普通文件；目标/父目录为符号链接一律拒绝；
+    - 目标路径**任一已存在祖先或最终节点**为符号链接一律拒绝（防经别名越界写）；
+    - 目标存在时必须是普通文件；父目录必须为已存在的真实目录；
     - 失败清理临时文件，不覆盖旧目标；成功后旧目标只剩“旧完整”或“新完整”。
     - 只写文件模式，不做 chown（归属由生命周期命令按 ``OWNERSHIP_RULES`` 落位）。
     """
     if not isinstance(data, bytes):
         raise TypeError("data must be bytes")
     destination = os.path.abspath(os.fspath(path))
+    _reject_symlink_components(destination)
     parent = os.path.dirname(destination)
-    if os.path.islink(destination):
-        raise _config("写入目标不得是符号链接", reason=REASON_UNSAFE_TARGET)
     if os.path.exists(destination):
         info = os.stat(destination)
         if not stat_module.S_ISREG(info.st_mode):
             raise _config("写入目标必须为普通文件", reason=REASON_UNSAFE_TARGET)
-    if os.path.islink(parent) or not os.path.isdir(parent):
+    if not os.path.isdir(parent):
         raise _config("写入目标父目录不合法", reason=REASON_UNSAFE_PARENT)
     fd: int | None = None
     temp_path = ""
@@ -1117,10 +1143,13 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def read_regular_bytes(path: str | os.PathLike[str]) -> bytes:
-    """读取普通文件内容（拒绝符号链接/目录；只读）。"""
-    target = os.path.abspath(os.fspath(path))
-    if os.path.islink(target):
-        raise _config("读取目标不得是符号链接", reason=REASON_UNSAFE_TARGET)
+    """读取普通文件内容（只读）。
+
+    目标路径任一已存在祖先或最终节点为符号链接、目录或非普通文件一律拒绝
+    （``ConfigurationError``）；缺失/不可访问返回 ``asset_missing``。
+    """
+    target = os.path.abspath(os.path.normpath(os.fspath(path)))
+    _reject_symlink_components(target)
     try:
         info = os.stat(target)
     except OSError as exc:
