@@ -78,7 +78,7 @@ commerce-ops
 ├── user
 │   ├── add                   [S7-01]  新增用户（Caddy 认证 + SQLite 角色原子双写）
 │   ├── update                [S7-01]  改角色/密码/启用态
-│   └── disable               [S7-01]  禁用登录（保留记录，不删 htpasswd）
+│   └── disable               [S7-01]  禁用登录（保留 SQLite 记录与 Caddy users 条目）
 ├── deploy                    [S7-01]  一键部署/管理组（见 §4）
 │   ├── install / apply / status / restart / logs
 │   ├── update / doctor / uninstall
@@ -165,7 +165,7 @@ commerce-ops system doctor [--json]
 | `schema_version` | 当前 vs 权威迁移注册表尾号（从注册表派生，不硬编码） | error（待迁移=error） |
 | `pending_recovery` | 遗留 pending journal/恢复可处理性 | error/warning |
 | `lock_state` | 无异常残留写锁/单 Worker 租约 | warning |
-| `users_consistency` | SQLite 用户 ↔ htpasswd 一致性（见 §3.4）；孤儿 htpasswd 条目 | warning |
+| `users_consistency` | SQLite 用户 ↔ Caddy users.caddy 条目一致性（见 §3.4）：孤儿/禁用残留条目 warning；SQLite 启用用户缺失条目 → error | warning/error |
 | `credential_refs` | channel/AI credential_ref 引用文件存在与权限（不读内容） | warning |
 | `channel_accounts` | 账号启用状态一致性（本地只读） | warning |
 | `web_service` / `worker_service` | 部署环境：unit active、healthz 回环探测、心跳新鲜 | error |
@@ -186,18 +186,19 @@ commerce-ops user disable <username>
 ```
 
 - 存储与双写合同（对齐设计 §5.3）：
-  - 角色（有效/禁用态）存 SQLite 用户记录（与 Web `UserAccessResolver` 同一存储，§7 核对项 1）；Caddy Basic Auth 密码哈希存 htpasswd 文件。
-  - htpasswd 默认路径来自 env `COMMERCE_OPS_HTPASSWD_FILE`（部署默认 `/etc/commerce-ops-platform/caddy/htpasswd`；开发/测试用临时 env 覆盖）。**代码不硬编码路径**（对齐设计 §16.2）。
-  - `add`/`update` 双写顺序与恢复：先在 SQLite 事务写角色记录 → 原子写 htpasswd（同目录临时文件+fsync+rename，0600/0640）→ 成功后审计；htpasswd 写失败则回滚刚提交的角色记录（第二事务），失败不留半配置；进程在两写之间崩溃 → 遗留不一致，由 `system doctor` 的 `users_consistency` 检出并给出修复入口（重跑该命令幂等收敛）。
-  - `disable`：只把 SQLite 记录置 `enabled=false`（**不删 htpasswd 条目**，保留密码哈希供日后启用）。Caddy 认证对禁用用户仍成功，但 FastAPI 因 SQLite 无有效用户拒绝（对齐设计 §5.3）——这是安全边界，不是可绕过路径。
-  - 一致性不变量：htpasswd 用户名集合 ⊆ SQLite 用户集合；孤儿 htpasswd 条目（SQLite 不存在）→ doctor warning。
+  - 角色（有效/禁用态）存 SQLite 用户记录（与 Web `UserAccessResolver` 同一存储，§7 核对项 1）；Caddy Basic Auth 密码哈希存**受管的 Caddy users snippet**（`users.caddy`）。
+  - Caddy 官方 `basic_auth` 仅支持 Caddyfile 内联 `username hashed_password` 的用户行语法（哈希由 `caddy hash-password` 生成），不支持外部密码文件格式；因此用户行存放在独立 snippet 文件 `users.caddy` 中，由主 Caddyfile 在 `basic_auth { import ... }` 处引入（§5.2 结构）。
+  - users.caddy 默认路径来自 env `COMMERCE_OPS_CADDY_USERS_FILE`（部署默认 `/etc/commerce-ops-platform/caddy/users.caddy`；开发/测试用临时 env 覆盖）。**代码不硬编码路径**（对齐设计 §16.2）。
+  - `add`/`update` 双写顺序与恢复：先在 SQLite 事务写角色记录 → 原子重写 users.caddy（同目录临时文件+fsync+rename，0640）→ 执行 `caddy validate`（对主 Caddyfile+import 组合）与受管 `caddy reload` → 成功后审计；users.caddy 写失败/validate 失败则回滚刚提交的角色记录（第二事务）并**不触发 reload**，失败不留半配置；进程在两写之间崩溃 → 遗留不一致，由 `system doctor` 的 `users_consistency` 检出并给出修复入口（重跑该命令幂等收敛）。
+  - `disable`：只把 SQLite 记录置 `enabled=false`（**不删 users.caddy 条目**，保留哈希供日后启用）。Caddy 认证对禁用用户仍成功，但 FastAPI 因 SQLite 无有效用户拒绝（对齐设计 §5.3）——这是安全边界，不是可绕过路径。
+  - 一致性不变量：users.caddy 用户名集合 ⊆ SQLite 用户集合；孤儿条目（SQLite 不存在）/缺失条目（SQLite 存在但 snippet 缺）→ doctor warning（缺失条目的启用用户无法登录，为 error 级）。
   - 密码来源：交互式 getpass 提示（不回显）或 `--password-file`（必须普通文件：拒绝 symlink、>4KB、非 UTF-8、多行；读后立即丢弃，不进 argv/日志/审计）。**禁止**命令行明文密码。
   - username 规则：`[A-Za-z0-9._-]{1,64}`、大小写敏感、唯一；角色必须属于四角色枚举。
-  - 哈希算法由实现选择（bcrypt 库或调用既有 `caddy hash-password`），约束：不写明文、不落日志、文件原子替换、可被 Caddy htpasswd 直接读取。
-  - 生效即时性：角色变更无需重启 FastAPI（每次请求现读）；密码/新增用户需 Caddy 认证按 htpasswd 文件生效——若 Caddy 对文件有缓存导致延迟，`user` 命令负责触发受管 `caddy reload` 或等价机制，并把"add 后免重启即可认证、disable 后 Web 拒绝"作为验收项（实现首日核对 Caddy 版本行为后冻结机制）。
-- 审计：每次 add/update/disable 写审计（actor=OS 用户、source=cli、动作、对象 username、变更摘要、结果、原因字段可为"CLI 用户管理"）。
-- 验收正反例：add 后 htpasswd 与 SQLite 同时出现、Web 以该角色登录成功；重复 add 同名退出 1 且两侧无半状态；注入 htpasswd 写失败 → 命令失败且 SQLite 回滚一致；disable 后 Caddy 认证通过但 Web 拒绝（audit 有拒绝记录）；update --enabled true 恢复可用且无需重新设密；`--password-file` 指向符号链接退出 1；argv 不残留密码（进程列表检查）。
-- 权限门槛：user 命令仅限 root 或部署授权用户执行（非 root 退出 1），本地开发以临时数据根 + 临时 htpasswd 路径跑测试。
+  - 哈希统一用 `caddy hash-password` 生成（其 bcrypt 输出与 Caddy `basic_auth` 兼容；如需库实现须产出等价可验证哈希）：不写明文、不落日志、写入 users.caddy 的只有 `username hash` 行；`hash-password` 交互提示输入，明文不经 argv。
+  - 生效机制（不依赖 Caddy 对文件的读取缓存假设）：每次 add/update/disable（涉 snippet 时）原子重写后固定执行 `caddy validate` + 受管 `caddy reload`（Caddy 以新配置为准生效）；角色变更无需重启 FastAPI（每次请求现读 SQLite）。验收断言“add 后经 validate+reload 即可认证、disable 后 Web 拒绝”（§6.3 临时 Caddy 实测）。
+- 审计：每次 add/update/disable 写审计（actor=OS 用户、source=cli、动作、对象 username、变更摘要、结果、原因字段可为“CLI 用户管理”）；用户命令要求 Application DB 可用（用户存储本身在 SQLite），DB 不可用则命令失败退出 1，不伪称成功。
+- 验收正反例：add 后 users.caddy 与 SQLite 同时出现、`caddy validate` 通过、Web 以该角色登录成功；重复 add 同名退出 1 且两侧无半状态；注入 users.caddy 写失败/validate 失败 → 命令失败且 SQLite 回滚一致、未触发 reload；disable 后 Caddy 认证通过但 Web 拒绝（audit 有拒绝记录）；update --enabled true 恢复可用且无需重新设密；`--password-file` 指向符号链接退出 1；argv/日志不残留明文密码（进程列表与日志检查）。
+- 权限门槛：user 命令仅限 root 或部署授权用户执行（非 root 退出 1），本地开发以临时数据根 + 临时 users.caddy 路径（`COMMERCE_OPS_CADDY_USERS_FILE`）跑测试。
 
 ### 3.5 旧兼容入口与内部调用边界
 
@@ -227,7 +228,7 @@ commerce-ops user disable <username>
 | `/etc/commerce-ops-platform` | 配置根 | root:commerce-ops | 0750 |
 | `/etc/commerce-ops-platform/commerce-ops.env` | 环境文件（非敏感配置 + secrets 根引用） | root:commerce-ops | 0640 |
 | `/etc/commerce-ops-platform/secrets` | 凭证根 `COMMERCE_OPS_SECRETS_ROOT` | root:commerce-ops | 0700（文件 0600，仅由 user/credential CLI 写） |
-| `/etc/commerce-ops-platform/caddy/htpasswd` | Basic Auth 密码哈希 | root:commerce-ops | 0640 |
+| `/etc/commerce-ops-platform/caddy/users.caddy` | Caddy Basic Auth 用户行（`username hashed_password`，哈希由 `caddy hash-password` 生成；受管 snippet，主 Caddyfile `basic_auth { import ... }`） | root:commerce-ops | 0640 |
 | `/etc/commerce-ops-platform/caddy/Caddyfile` | 渲染后的 Caddy 配置 | root:commerce-ops | 0440 |
 | `/etc/commerce-ops-platform/units/` | 渲染后的 systemd 单元 | root:root | 0644 |
 | `/etc/commerce-ops-platform/deployed-version.json` | 版本/资产哈希/回滚指针 | root:root | 0644 |
@@ -237,7 +238,7 @@ commerce-ops user disable <username>
 
 - 专用用户：`commerce-ops`（system account、`nologin`、无密码、无 home 或受限 home）；三个 systemd 单元均以该用户运行（Caddy 绑定 ≥1024 端口无需特权）。
 - 部署根目录定义：`DEPLOY_CONFIG_ROOT=/etc/commerce-ops-platform`、`DEPLOY_DATA_ROOT=/var/lib/commerce-ops-platform`、`DEPLOY_SECRETS_ROOT=/etc/commerce-ops-platform/secrets`、`DEPLOY_RELEASE_ROOT=/opt/commerce-ops`——这四个默认值**只出现在部署 env/模板与 install 默认值中，代码内引用一律经 env 注入**。
-- 环境文件内容（冻结键集，全部非敏感；模板占位符不允许真实值入库）：`COMMERCE_OPS_DATA_ROOT`、`COMMERCE_OPS_SECRETS_ROOT`、`COMMERCE_OPS_HTPASSWD_FILE`、`WEB_BIND=127.0.0.1:8000`、`CADDY_PUBLIC_ADDR=:8080`、`CADDY_UPSTREAM=127.0.0.1:8000`、`CADDY_BIN=/usr/bin/caddy`、`RELEASE_ID`、`APP_VERSION`。env 文件不含任何明文 secret；渠道/AI 凭证由 CLI 写入 secrets 根，运行态只保存 `credential_ref`。
+- 环境文件内容（冻结键集，全部非敏感；模板占位符不允许真实值入库）：`COMMERCE_OPS_DATA_ROOT`、`COMMERCE_OPS_SECRETS_ROOT`、`COMMERCE_OPS_CADDY_USERS_FILE`（默认 `/etc/commerce-ops-platform/caddy/users.caddy`）、`WEB_BIND=127.0.0.1:8000`、`CADDY_PUBLIC_ADDR=:8080`、`CADDY_UPSTREAM=127.0.0.1:8000`、`CADDY_BIN=/usr/bin/caddy`、`RELEASE_ID`、`APP_VERSION`。env 文件不含任何明文 secret；渠道/AI 凭证由 CLI 写入 secrets 根，运行态只保存 `credential_ref`；users.caddy 由 `commerce-ops user` 命令维护，不经 env/模板渲染。
 
 ### 4.3 systemd 单元合同
 
@@ -263,17 +264,17 @@ commerce-ops user disable <username>
 
 | 动词 | 语义与动作 | 幂等 / 回滚 | 退出码关注 |
 | --- | --- | --- | --- |
-| `install` | bootstrap（也可是 `install.sh`）：校验 root/前置 → 创建 `commerce-ops` 用户（已存在则跳过）→ 创建目录与权限 → 从 `--release-dir` 安装 release 到 `/opt/commerce-ops`（venv 原子：先 `venv.next` 再切换）→ 落盘 env（仅当不存在；**不覆盖既有 env/secrets/htpasswd**）→ 安装部署资产。不 enable/start（交棒 `apply`）。 | 重复执行：已就绪项 no-op 成功 0（输出"已就绪"）；中途失败可安全重跑（剩余动作补齐），已写文件不损坏 | 3=env 键缺失/端口撞 80/443；1=前置失败/安装失败 |
-| `apply` | 前置预检（自动跑 deploy doctor --quick）→ 从部署资产+env 渲染 units/Caddyfile → `systemd-analyze verify` 与 `caddy validate` → 备份当前生效文件到 `backups/<ts>/` → 原子落盘（temp+rename）→ daemon-reload → enable+start 缺失单元。内容与生效一致 ⇒ no-op（不重启）。 | 相同内容 no-op；失败恢复备份并 reload 回旧配置，已运行服务不停止 | 1=预检/校验/落盘失败；3=配置非法 |
+| `install` | bootstrap（也可是 `install.sh`）：校验 root/前置 → 创建 `commerce-ops` 用户（已存在则跳过）→ 创建目录与权限 → 从 `--release-dir` 安装 release 到 `/opt/commerce-ops`（venv 原子：先 `venv.next` 再切换）→ 落盘 env（仅当不存在；**不覆盖既有 env/secrets/users.caddy**）→ 安装部署资产（含空的或缺失的 `users.caddy` 由 `user` 命令首次生成）。不 enable/start（交棒 `apply`）；首次安装 Application DB 尚不存在，**不写 Application audit**（见下方事实源）。 | 重复执行：已就绪项 no-op 成功 0（输出"已就绪"）；中途失败可安全重跑（剩余动作补齐），已写文件不损坏 | 3=env 键缺失/端口撞 80/443；1=前置失败/安装失败 |
+| `apply` | **preflight（静态）**：源资产存在、env 键完整、渲染产物可生成、`systemd-analyze verify` 与 `caddy validate`（含 import 的 users.caddy）、端口边界与权限——不检查服务运行态，服务未运行/首次尚无生效配置**不阻断** → 从部署资产+env 渲染 units/Caddyfile → 备份当前生效文件到 `backups/<ts>/` → 原子落盘（temp+rename）→ daemon-reload → enable+start 缺失单元 → **postflight**：healthz/心跳/单元 active 冒烟。内容与生效一致 ⇒ no-op（不重启）。 | 相同内容 no-op；失败恢复备份并 reload 回旧配置，已运行服务不停止；postflight 失败也触发回滚并报告 | 1=preflight/校验/落盘/postflight 失败；3=配置非法 |
 | `status` | 三单元 active/enabled、web `127.0.0.1:8000/healthz`、worker 心跳、caddy 监听、模式、版本；`--json` 同 §3.3 schema（command=deploy status） | 只读 | 0=全 ok；1=任一关键非 ok |
-| `restart` | `[web\|worker\|caddy\|all]`（默认 all）：systemctl restart 对应单元 | 无副作用可重复 | 1=单元重启失败 |
+| `restart` | `[web\|worker\|caddy\|all]`（默认 all）：systemctl restart 对应单元。restart 用于修复停机/配置生效：动作前只做静态 preflight（生效配置存在且 validate 通过，否则明确提示），**不因服务当前未运行而阻断**；动作后返回 health/status 结果（postflight 报告，失败 exit 1 但已尽力拉起） | 无副作用可重复 | 1=单元重启失败/postflight 不健康 |
 | `logs` | `[--service web\|worker\|caddy] [--lines N] [--follow]`：journalctl 只读跟随 | 只读 | 按 journalctl |
-| `update` | `--release-dir <新发布>`：预检 → 自动备份当前（units/env/Caddyfile/`deployed-version.json`/venv 版本清单+hash）→ 校验新发布（版本号、pyproject、资产完整性、模板可渲染可 validate）→ 同版本 ⇒ no-op → 安装新 release（原子 venv 切换）→ apply 新配置 → 冒烟（healthz/心跳/status）→ 写 `deployed-version.json`。**不执行数据迁移**（S7-02 独立命令）；存在待迁移 db 时 update 允许，但服务保持只读、`enable-writes` 不可用。 | 幂等（版本相同 no-op 0）；任一步失败：停新起旧（若已切换）+恢复备份+reload+doctor 复验+报告；update 前后各跑一次 doctor 并在报告附前后 hash | 1=失败（已回滚仍 1）；3=配置/发布非法 |
-| `doctor` | 部署层全检（§3.3 部署相关 check id + 单元状态、配置权限、env 键完整、htpasswd/Caddyfile 存在、caddy validate、s-ui 边界检查、端口占用）；`--quick` 供 apply 预检 | 只读 | 0=健康；1=存在问题 |
-| `uninstall` | 默认 `--keep-data`：停止+禁用三单元 → 移除 units/Caddyfile/env/部署资产与 venv → 输出保留位置（数据根/secrets/backups）。`--purge-all` 额外删除数据与 secrets：必须再次输入数据根完整路径二次确认，删除前自动完整备份 | 幂等（已卸载 no-op 0）；默认保留数据可恢复 | 1=失败 |
+| `update` | `--release-dir <新发布>`：preflight（静态，同 apply）→ 自动备份当前（units/env/Caddyfile/users.caddy/`deployed-version.json`/venv 版本清单+hash；**不含 secrets 根与数据根业务数据**）→ 校验新发布（版本号、pyproject、资产完整性、模板可渲染可 validate）→ 同版本 ⇒ no-op → 安装新 release（原子 venv 切换）→ apply 新配置 → postflight 冒烟（healthz/心跳/status）→ 写 `deployed-version.json`。**不执行数据迁移**（S7-02 独立命令）；存在待迁移 db 时 update 允许，但服务保持只读、`enable-writes` 不可用。 | 幂等（版本相同 no-op 0）；任一步失败：停新起旧（若已切换）+恢复备份+reload+doctor 复验+报告；update 前后各跑一次 doctor 并在报告附前后 hash | 1=失败（已回滚仍 1）；3=配置/发布非法 |
+| `doctor` | 部署层全检，拆两种模式（§4.4 后置 bullet）：**preflight**（静态：源资产、env 键、渲染+`caddy validate`、unit 语法、users.caddy 存在性（分级见 §5.3）、端口/权限/s-ui 边界）与 **postflight**（运行态：单元 active、healthz、心跳、监听）；默认全量=preflight+postflight，`--preflight`/`--postflight` 单跑；`doctor --quick` 只跑 preflight 供 apply/update 动作前调用 | 只读 | 0=健康；1=存在问题 |
+| `uninstall` | **固定保留数据**：停止+禁用三单元 → 备份配置资产（units/Caddyfile/users.caddy/env/版本标记，**不含 secrets 根与数据根业务数据**）→ 移除 units/Caddyfile/env/部署资产与 venv → 输出保留位置（数据根/secrets/backups）。**S7-01 不提供破坏性删除**（无 `--purge-all`）；未来数据/secrets 清理属独立 Admin 命令，需再次明确授权（对齐设计 §16.3 与生产写门禁） | 幂等（已卸载 no-op 0）；数据/secrets/备份全部保留、可恢复 | 1=失败 |
 
-- 自动审计：install/apply/update/uninstall/restart 与 user 命令一样写审计（source=cli；不含 secret/路径敏感面）。
-- 前置纪律：apply/update/restart 前自动执行 `deploy doctor --quick`，任一 error 级 check 阻断（exit 1），不提供跳过开关（防半状态运维）。
+- 自动审计与事实源：user 命令与任何 Application DB 已可用的生命周期命令（apply/update/restart/uninstall 及其 postflight）写 Application audit（source=cli；不含 secret/路径敏感面）。**install/apply/update 的事实源 = 部署报告（journald 与 `deployed-version.json`）**：首次安装或 DB 不可用/审计写入失败时**不得伪称已写成功记录**，在部署报告中明确标注"Application audit 未写入（原因）"；审计不可用不使首次安装/升级死锁（命令照常完成并如实报告）。
+- 前置纪律（preflight / postflight 拆分）：**apply/update 动作前只跑静态 preflight**（`deploy doctor --preflight` 或 --quick），任一 error 级 check 阻断（exit 1）；**不检查服务运行态**——首次 apply（尚无生效配置/服务未运行）与用于修复停机的 restart 不被"服务未运行/未生成生效配置"类检查阻断；**动作后跑 postflight**（healthz/心跳/单元 active）作为冒烟，apply/update 的 postflight 失败触发回滚并报告，restart 的 postflight 失败报告但已尽力拉起。不提供跳过 preflight 的开关。
 - 与 s-ui 边界检查（doctor/apply 前置）：只读确认本包配置未绑定 80/443；`CADDY_PUBLIC_ADDR` 若落在 80/443 ⇒ 配置错误 exit 3；从不修改 s-ui 部署/面板/VPN 配置。
 
 ### 4.5 env 模板与渲染
@@ -290,15 +291,15 @@ deploy/commerce-ops/
   units/commerce-ops-web.service      # 模板（如需变量则 .template；无变量则静态）
   units/commerce-ops-worker.service
   units/commerce-ops-caddy.service
-  caddy/Caddyfile.template            # 只含 :8080 监听与可信 Header 覆盖（§5）
+  caddy/Caddyfile.template            # 只含 :8080 监听、basic_auth(import users.caddy) 与可信 Header 覆盖（§5）；users.caddy 不是模板，由 user 命令维护
   tests/                              # 部署合同定向测试（§6）
 ```
 
 ### 4.6 幂等与失败回滚合同（汇总）
 
 - **幂等重复执行**：install/apply/update/uninstall 均可安全重复；判定基准 = 内容/版本/状态比较（env 内容相同、渲染结果相同、版本相同、单元已卸载），相同则 no-op 成功 0；不得因重复执行产生重复备份堆积（每次变更前只保留上一份 + 本次两份轮换）或重复审计噪音。
-- **失败回滚**：apply/update 在改动前把"将被替换的生效文件"完整备份（含 hash）到 `backups/<ts>/`；失败按 §4.4 恢复；恢复本身失败时输出人工修复指引并保持 exit 1。uninstall 前自动完整备份。
-- **数据与 secrets 不变量**：任何生命周期命令都不得修改/删除数据根业务数据与 secrets（默认）；`--purge-all` 是唯一例外且需二次路径确认；回滚永不触碰数据根业务数据。
+- **失败回滚**：apply/update 在改动前把"将被替换的生效文件"完整备份（含 hash）到 `backups/<ts>/`；备份范围只含配置资产（units/Caddyfile/users.caddy/env/版本标记），**不含 secrets 根内容与数据根业务数据**；失败按 §4.4 恢复；恢复本身失败时输出人工修复指引并保持 exit 1。uninstall 前同样自动备份配置资产（见 §4.4）。
+- **数据与 secrets 不变量**：任何生命周期命令都不得修改/删除数据根业务数据与 secrets，也不得把它们卷入备份；S7-01 **不存在任何破坏性删除动词**（uninstall 固定保留 data/secrets/backups）；未来数据/secrets 清理由独立 Admin 命令 + 再次明确授权执行；回滚永不触碰数据根业务数据。
 
 ### 4.7 dry-run 与测试注入面
 
@@ -314,22 +315,43 @@ deploy/commerce-ops/
 - Web(FastAPI) 只监听 `127.0.0.1`（`WEB_BIND`），防火墙/绑定双保险；公网唯一入口 = Caddy `:8080`。
 - s-ui/VPN 数据面不变更；部署 doctor 每次核验本包未绑定 80/443。
 
-### 5.2 Basic Auth 与可信身份 Header 覆盖序列（冻结）
+### 5.2 Basic Auth 与可信身份 Header 结构（冻结；须通过 `caddy validate`）
 
-Caddyfile 中对该站点的处理顺序（不允许调换）：
+Caddy 官方 `basic_auth` 仅支持 Caddyfile 内联 `username hashed_password` 的用户行语法（哈希来自 `caddy hash-password`）；用户行由 `commerce-ops user` 命令维护在受管 snippet `users.caddy`，主 Caddyfile 用 `import` 引入。站点结构骨架（**位置关系冻结**，渲染后必须在 apply/doctor/验收中通过 `caddy validate`）：
 
-1. 删除客户端可能伪造的身份/代理头：`header_up -X-Authenticated-User`（及入站 `X-Forwarded-*` 等敏感头，由 Caddy 自己的代理管理再设置）；
-2. `basic_auth` 使用 htpasswd 文件（`/etc/commerce-ops-platform/caddy/htpasswd`）做 Basic Auth；失败返回 401，**不进入上游**；
-3. 认证成功后**重设**可信头 `header_up X-Authenticated-User {http.auth.user.id}`（值来自认证用户，不来自客户端输入）；
-4. `reverse_proxy 127.0.0.1:CADDY_UPSTREAM`（默认 8000）。
+```caddy
+# __X__ 为模板占位符（渲染后被 env 值替换），不是 Caddy 语法
+__CADDY_PUBLIC_ADDR__ {        # 渲染为监听地址，例：:8080；绝不出现 80/443
+    handle {
+        # 认证处理器位于 reverse_proxy 之外：未认证/失败返回 401，不进入上游
+        basic_auth {
+            import __CADDY_USERS_FILE__   # 渲染为 users.caddy 绝对路径
+        }
+        # 反代：发往上游请求头的任何改写（header_up）只能出现在本 block 内
+        reverse_proxy __CADDY_UPSTREAM__ {
+            # 以认证用户重设可信身份头（{http.auth.user.id} 是 basic_auth 内置占位）
+            header_up X-Authenticated-User {http.auth.user.id}
+        }
+    }
+}
+```
 
-Web 侧既有合同不变并作为双保险：FastAPI 只信任回环来源的身份头（S3-04a 已冻结）；**外部直连 8000 无效**（仅回环绑定）；Caddy 认证成功但 SQLite 无有效用户时 FastAPI 拒绝（设计 §5.3）。`X-Authenticated-User` 是 Web 身份唯一事实来源，值只由第 3 步写入。
+> 说明：站点块内 `basic_auth` 的 `import` 会内联 `users.caddy` 中的 `username hashed_password` 行（每行一个用户，空文件合法）。`handle` 保证同站点内处理器顺序确定；其它可选加固（如全局 `admin off`）由实现决定，但必须通过 `caddy validate` 才能保留。
+
+冻结的语义与顺序（不允许改变）：
+
+1. **认证先于反代**：`basic_auth` 是独立处理器，位于 `reverse_proxy` 之外；认证失败返回 401，请求不进入上游。
+2. **入站身份头不得影响上游身份**：客户端可伪造 `X-Authenticated-User`，因此上游请求头中该字段只能来自认证结果。实现必须保证伪造值被丢弃/覆盖（header_up 删除或覆盖的确切写法随所用 Caddy 版本的 `header_up` 语义而定——见下条收口），再以 `{http.auth.user.id}` 重设可信值；**删除与重设都只能发生在 `reverse_proxy` block 内的 `header_up`**。
+3. **语法收口**：渲染骨架中除上表列出的确定 token 外，不写死任何可能不存在的指令。`header_up` 的删除/覆盖写法、`admin off` 等加固行是否保留，以本机实际 Caddy 版本执行 `caddy validate` + 伪造头实测为准（§7 核对项 8）；apply/doctor/验收对渲染产物跑 `caddy validate`，任何不存在的语法都会在 enable 前被拦截。
+4. **回环信任双保险**：FastAPI 只信任回环来源的身份头（S3-04a 已冻结）且只监听 127.0.0.1，外部不可能直连 8000；即使入站伪造头到达 Caddy，也只能经认证+覆盖后的值进入上游。Caddy 认证成功但 SQLite 无有效用户时 FastAPI 拒绝（设计 §5.3）。`X-Authenticated-User` 是 Web 身份唯一事实来源。
+5. `X-Forwarded-*` 由 Caddy 自己的反向代理机制管理，本包不在模板中手写删除或伪造。
 
 ### 5.3 模板内容契约与校验
 
-- `Caddyfile.template` 只渲染 `CADDY_PUBLIC_ADDR`/`CADDY_UPSTREAM`/htpasswd 路径三个变量；不含任何 secret、不含 s-ui/其它站点片段、不 import 系统 Caddyfile。
-- apply 与 deploy doctor 必须执行 `caddy validate`（失败阻止 apply，doctor 报告 error）。
-- 新增用户后 Caddy 行为即时性按 §3.4 生效合同验收（免重启或受管 reload）。
+- `Caddyfile.template` 只渲染 `CADDY_PUBLIC_ADDR`/`CADDY_UPSTREAM`/`CADDY_USERS_FILE`（import 路径）三个变量；不含任何 secret、不含用户行、不含 s-ui/其它站点片段、不 import 系统 Caddyfile。
+- **`users.caddy` 不是模板产物**：只由 `commerce-ops user` 命令原子生成/重写（§3.4），模板/install/apply 均不写入其内容；首次 apply 前可为缺失状态（由 `user add` 生成），preflight 对缺失 `users.caddy` 的处理：缺失且无任何 SQLite 用户 → warning 不阻断（运维需先建用户）；缺失但 SQLite 有启用用户 → error 阻断。
+- apply 与 deploy doctor 必须对**渲染后的主 Caddyfile（含 import 的 users.caddy 组合）**执行 `caddy validate`（失败阻止 apply，doctor 报告 error）。
+- 新增用户/改密后按 §3.4 生效合同执行 `caddy validate` + 受管 `caddy reload`（不依赖 Caddy 对文件的读取缓存假设）；§6.3 临时 Caddy 实测断言认证即时生效。
 
 ### 5.4 公网 HTTP 已接受风险与信任边界（安全决策记录锚点）
 
@@ -358,7 +380,7 @@ Web 侧既有合同不变并作为双保险：FastAPI 只信任回环来源的�
 | A3 | `web serve`（含只回环校验、待迁移只读行为、uvicorn 生命周期） | `commerce-ops/src/commerce_ops/cli/web.py` + 测试 | A2 | 只在 main.py 追加 1-3 行注册 |
 | A4 | `worker run`（单实例、只读不领写 Job、信号、对齐既有执行环） | `commerce-ops/src/commerce_ops/cli/worker.py` + 测试 | A2 | 同上 |
 | A5 | `system status/doctor`（check id 集与 --json） | `commerce-ops/src/commerce_ops/cli/system.py` + 测试 | A2 | 同上 |
-| A6 | `user add/update/disable`（用户存储接线 ⚠§7-1、htpasswd 原子写、审计） | `commerce-ops/src/commerce_ops/cli/user.py` + （如需）Codex 批准的新增 users migration 写集 + 测试 | A2 | 同上；新增 migration 需 Codex 先行批准（串行屏障） |
+| A6 | `user add/update/disable`（用户存储接线 ⚠§7-1、users.caddy 原子重写 + `caddy validate`/受管 reload、审计） | `commerce-ops/src/commerce_ops/cli/user.py` + （如需）Codex 批准的新增 users migration 写集 + 测试 | A2 | 同上；新增 migration 需 Codex 先行批准（串行屏障） |
 | A7 | 部署资产与生命周期：模板/单元/env、渲染、备份/回滚、`deploy.py`、install.sh、README、部署测试 | `deploy/commerce-ops/**`、`commerce-ops/src/commerce_ops/cli/deploy.py`、相关测试 | A1（注册）；A5 的 check id 复用 | 与 A3-A6 并行（写集不重叠）；真实安装类测试只走注入面 |
 
 - 执行次序建议：A1 → A2 → 并行组 {A3, A4, A5, A6, A7}；`cli/main.py`/`pyproject.toml`/`bootstrap.py` 为串行屏障文件；A3-A7 每包在 main.py 的注册追加 ≤5 行、由 Codex 逐批合并（避免并行冲突）。
@@ -368,12 +390,12 @@ Web 侧既有合同不变并作为双保险：FastAPI 只信任回环来源的�
 
 1. **dry-run 全链**：每个写动词在真实默认路径下 `--dry-run` 打印动作与渲染 diff，Codex 核对无越界动作。
 2. **临时前缀验收**：`COMMERCE_OPS_DEPLOY_PREFIX=<tmp>` + `COMMERCE_OPS_SYSTEMCTL=<本机 systemctl 或 fake>` + 高位端口（如 `127.0.0.1:18080`）跑 install→apply→status→restart→update(同/新版本)→doctor→uninstall 全生命周期，验证幂等、备份、注入失败回滚；不创建系统真实服务。
-3. **临时 systemd+Caddy 真实配置验收（Codex 执行）**：在隔离容器/VM（或本机临时前缀 + 独立 caddy 二进制副本，绑定高位端口）用真实 systemd unit 与渲染 Caddyfile 启动三服务：真实 `caddy run` + `basic_auth` 验证 §5.2 头覆盖（伪造 `X-Authenticated-User` 不生效）、`user add` 后免重启可认证、`disable` 后 FastAPI 拒绝、healthz/心跳、SIGTERM 优雅退出、s-ui 边界检查通过；数据根一律用临时合成根。
+3. **临时 systemd+Caddy 真实配置验收（Codex 执行）**：在隔离容器/VM（或本机临时前缀 + 独立 caddy 二进制副本，绑定高位端口）用真实 systemd unit 与渲染 Caddyfile 启动三服务：渲染产物先 `caddy validate` 再 enable；真实 `caddy run` + `basic_auth(import users.caddy)` 验证 §5.2 头覆盖（带 Basic Auth 伪造 `X-Authenticated-User` 请求，上游必须只见认证用户值）、`user add` 后经 `caddy validate`+受管 reload 即可认证、`disable` 后 FastAPI 拒绝、healthz/心跳、SIGTERM 优雅退出、s-ui 边界检查通过；数据根一律用临时合成根。
 4. 上述验收全部通过且 S7-03 门禁引用证据就绪前，**不执行正式安装、不触碰 80/443/8080 生产端口、不读取正式数据**；正式上线动作属 S7-04/05 且需用户授权。
 
 ### 6.4 敏感边界与不变量（实现与验收共同遵守）
 
-- 不读取/不复制/不输出：secrets、token、`.env`、htpasswd 明文、原始渠道响应、订单/买家/生产日志/正式 state；doctor 对凭证只 stat。
+- 不读取/不复制/不输出：secrets、token、`.env`、密码明文与 users.caddy 哈希内容、原始渠道响应、订单/买家/生产日志/正式 state；doctor 对凭证只 stat。
 - 公开错误/日志不含：路径值、secret 样式内容、payload 正文、异常 repr。
 - 生产默认装配不含测试 fixture/fake/内存实现（A2 验收含"bootstrap 导入扫描"测试：bootstrap 可达模块集合不得引用 tests/fixtures/fake adapter/composer）。
 - 单 Worker、只读模式不领写 Job、enable-writes 不出现在 S7-01 命令面、CLI 不经 shell 调旧命令——均为门禁式不变量。
@@ -381,6 +403,7 @@ Web 侧既有合同不变并作为双保险：FastAPI 只信任回环来源的�
 ### 6.5 范围外与本波合同引用
 
 - S7-02（`plans/2026-09-08-v2-s7-02-backup-migration-contract.md`）：backup/restore/db migrate 命令、数据迁移编排——本文件只预留命名空间并冻结"待迁移=只读"联动。
+- 破坏性数据/secrets 清理：S7-01 不提供（uninstall 固定保留，无 `--purge-all`）；未来由独立 Admin 命令 + 再次明确授权执行（§4.4/§4.6）。
 - S7-03（`plans/2026-09-08-v2-s7-03-final-acceptance-contract.md`）：最终验收矩阵/门禁报告，消费本文件 check id、退出码与风险记录。
 - S7-04/S7-05：正式只读切换与 `enable-writes`（用户授权与 Admin 人工动作）。
 
@@ -393,9 +416,10 @@ Web 侧既有合同不变并作为双保险：FastAPI 只信任回环来源的�
 5. ⚠ 权威迁移注册表尾号（evidence 台账显示 S6 为 13；`schema_version` 从注册表派生，不硬编码）。
 6. ⚠ `healthz` 当前路径与响应内容、CSRF secret 当前注入来源（生产默认来源 = env/secrets 根）。
 7. ⚠ 现有测试启动 web/worker 的确切命令（uvicorn 参数等），保证 `web serve` 与既有 fixture 链兼容（fixture 与生产 bootstrap 并存互斥，不互相引用）。
+8. ⚠ 部署机实际 Caddy 版本与 `header_up` 删除/覆盖语义：§5.2 骨架中“丢弃入站伪造 X-Authenticated-User”的确定写法与可选加固行，须在本机该版本上 `caddy validate` + 伪造头实测后冻结（骨架只冻结位置与顺序，不写死未经 validate 的 token）；`caddy hash-password` 交互用法一并核对。
 
 ## 8. 交付自查与本文件已知风险
 
 - 自查：命令树/退出码与 Codex 任务合同一致；部署动词与 s-ui/8080/OAuth/MAINTENANCE_READ_ONLY 边界已冻结；正反例与验收方式落到可执行粒度；未新增公共导出面；未改变架构合同/认证/写门禁/依赖/数据根。
-- 已知风险与处理：用户存储位置不确定（§7-1）可能扩大 A6 写集 → 先 Codex 批准再实现；Caddy htpasswd 读取缓存行为影响"即时生效"机制 → 实现首日核对后冻结机制并写入 §3.4；bootstrap 装配面依赖 create_app 实参清单（§7-2）→ A2 以核对清单为前置；本文档基于文档证据的现状盘点若有出入，以 §7 核对与 Codex 正式树审查为准修正（不静默改本合同语义）。
-- 敏感声明：本任务未读取/修改任何 workspace、secrets、state、`.env`、正式运行态、`commerce-ops/src`、`commerce-ops/tests` 与 `deploy/` 内容；未执行安装、未调用生产 API、未触碰 80/443/8080；仅向 allowlist 单文件写入并生成单个提交。
+- 已知风险与处理：用户存储位置不确定（§7-1）可能扩大 A6 写集 → 先 Codex 批准再实现；Caddy 版本相关：`header_up` 删除/覆盖写法与加固行的最终 token 以本机版本 `caddy validate` + 伪造头实测收口（§7 核对项 8），apply/doctor 的 validate 门禁保证不存在的语法不会 enable 生效；bootstrap 装配面依赖 create_app 实参清单（§7-2）→ A2 以核对清单为前置；本文档基于文档证据的现状盘点若有出入，以 §7 核对与 Codex 正式树审查为准修正（不静默改本合同语义）。
+- 敏感声明：本任务未读取/修改任何 workspace、secrets、state、`.env`、正式运行态、`commerce-ops/src`、`commerce-ops/tests` 与 `deploy/` 内容；未执行安装、未调用生产 API、未触碰 80/443/8080；全部改动仅限 allowlist 单文件（初始提交 + 本修复提交）。
