@@ -182,9 +182,10 @@ lease_owner/lease_expires_at 为 DB 内部列（不属于 Job DTO），原子 cl
 版本 14（``create-user-accounts``，S7-01）在末尾连续追加单张 STRICT
 ``users`` 表（平台**用户权威事实**；Application 合同见
 ``application.system.users``）：只保存非敏感身份事实——``username``（主键，
-冻结规则 ``^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$``：首字符字母/数字、1–128 个
-ASCII 字符，与 Web 受信身份 token 同形，DB CHECK 强制；**不含密码/hash/token/
-密钥列**）、``role``（固定四角色 viewer/editor/publisher/admin）、``enabled``
+冻结规则 ``^[A-Za-z0-9._-]{1,64}$``：只含 1–64 个 ASCII 字母/数字/点/下划线/
+连字符，**首字符允许点/下划线/连字符**，**不含 ``@``/``+``** 与空白/控制字符，
+DB CHECK 强制；**不含密码/hash/token/密钥列**）、``role``（固定四角色
+viewer/editor/publisher/admin）、``enabled``
 （0/1）与创建/更新元数据（``created_at``/``created_by``、
 ``updated_at``/``updated_by`` 均 NOT NULL 且各自成对，``updated_at`` 不得早于
 ``created_at``；时间为定宽 UTC 文本）。``username`` 一经写入不可改写
@@ -3237,17 +3238,17 @@ END
 # ---------------------------------------------------------------- 版本 14 DDL（S7-01）
 
 # 平台用户权威事实（``application.system.users`` 冻结合同）：只保存非敏感身份
-# 事实，无密码/hash/token/密钥列。username 与 Web 受信身份 token 同形（首字符
-# 字母/数字、仅 [A-Za-z0-9._@+-]、最长 128）；role 只允许固定四角色；enabled 为
-# 0/1；created_by/updated_by 为非空身份 token（拒绝空白/控制字符，允许
+# 事实，无密码/hash/token/密钥列。username 冻结规则 ^[A-Za-z0-9._-]{1,64}$（只含
+# 1–64 个 ASCII 字母/数字/点/下划线/连字符；首字符允许点/下划线/连字符；不含
+# @/+ 与空白/控制字符）；role 只允许固定四角色；enabled 为 0/1；
+# created_by/updated_by 为非空身份 token（拒绝空白/控制字符，允许
 # system:... 自动化身份）。username 不可改写且行不可删除（无 delete 路径）。
 _USERS_DDL = """
 CREATE TABLE users (
     username   TEXT PRIMARY KEY NOT NULL
                CHECK (username <> ''
-                      AND username GLOB '[A-Za-z0-9]*'
-                      AND username NOT GLOB '*[^A-Za-z0-9._@+-]*'
-                      AND length(username) <= 128),
+                      AND username NOT GLOB '*[^A-Za-z0-9._-]*'
+                      AND length(username) <= 64),
     role       TEXT NOT NULL
                CHECK (role IN ('viewer', 'editor', 'publisher', 'admin')),
     enabled    INTEGER NOT NULL

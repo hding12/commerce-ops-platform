@@ -7,10 +7,12 @@ DTO 与 ``UserRepository`` 存储 Port。设计约束：
   元数据（``created_at``/``created_by``、``updated_at``/``updated_by``，时间统一
   timezone-aware UTC）。**不保存密码、hash、token、密钥或任何凭证**；不提供
   delete 路径（存储实现以 trigger 拒绝 DELETE，username 不可改写）。
-- **username 冻结规则**：与 Web 受信身份（``X-Authenticated-User`` actor token）
-  同一模式 ``^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$``（1–128 个 ASCII 字符，首字符
-  必须为字母或数字，不含空白/控制字符）——凡是存入的用户名都必然是合法受信身份
-  token，可直接经 Web 门禁解析。该模式为冻结规则，修改须 Codex 审核。
+- **username 冻结规则（S7-01 权威合同）**：只允许 1–64 个 ASCII 字符
+  ``[A-Za-z0-9._-]``（字母/数字/点/下划线/连字符），**首字符允许点/下划线/
+  连字符**，**不允许 ``@``/``+``** 及空白/控制字符；模式
+  ``^[A-Za-z0-9._-]{1,64}$``。该模式为冻结规则，修改须 Codex 审核。Web 门禁
+  （``web.security``）自身的 actor 规则独立冻结；``resolve`` 对不匹配本规则的
+  actor 一律按未知处理（返回 None，不抛错）。
 - **``resolve(actor)``**：Web ``UserAccessResolver``（只读解析）的存储实现契约——
   只有**存在且 enabled** 的合法用户返回 ``Role``；未知/禁用/非法 actor 一律返回
   ``None``（fail-closed，Web 门禁据此不构造任何能力）；存储行损坏时抛稳定
@@ -18,7 +20,11 @@ DTO 与 ``UserRepository`` 存储 Port。设计约束：
   损坏行静默当作未知用户。
 - **写操作（add/update/disable）**：每次调用在**单个存储事务**内原子完成；重复
   add / 不存在用户 / 并发冲突使用既有稳定错误（``ConflictError`` /
-  ``NotFoundError``），公开错误不泄漏 SQL、路径或输入值。
+  ``NotFoundError``），公开错误不泄漏 SQL、路径或输入值。发生实际字段变化的
+  update/disable 若携带的 ``updated_at`` 早于当前存储行的 ``updated_at``，以
+  稳定 ``ConflictError``（``stale_updated_at``）拒绝——审计时间不得倒退；
+  相等时间按确定性语义处理（实际变化照常写入并保留相同 ``updated_at``，
+  无实际变化的幂等 no-op 不写入、不推进元数据）。
 - 本模块只用 Python 标准库与已冻结 ``application.contracts``；不导入 SQLite /
   Web / CLI / Worker。存储实现位于 ``infrastructure.sqlite``（S7-01）。
 """
@@ -35,8 +41,9 @@ from commerce_ops.application.contracts import Role, parse_role
 from commerce_ops.application.contracts.dto import ensure_aware_datetime, to_iso8601
 from commerce_ops.application.contracts.errors import InvalidArgumentError
 
-# username 冻结规则：与 Web 受信身份 actor token（X-Authenticated-User）同形。
-_USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$")
+# username 冻结规则（S7-01 权威合同）：只含 [A-Za-z0-9._-]，首字符允许
+# 点/下划线/连字符，不允许 @/+，最长 64（无空白/控制字符）。
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 # 身份字段（created_by/updated_by）：拒绝全部控制字符与空白（含 \x20）。
 _ACTOR_INVALID_RE = re.compile(r"[\x00-\x20\x7f]")
 
@@ -191,7 +198,12 @@ class UserRepository(Protocol):
         updated_at: object,
         updated_by: object,
     ) -> UserAccount:
-        """更新角色与/或启用状态（至少一项；无实际变化时幂等 no-op）。"""
+        """更新角色与/或启用状态（至少一项；无实际变化时幂等 no-op）。
+
+        发生实际字段变化时，``updated_at`` 不得早于存储行当前 ``updated_at``
+        （否则 ``ConflictError`` ``stale_updated_at``，审计时间不可倒退）；
+        相等时间按确定性语义处理。
+        """
 
     def disable(
         self,
@@ -200,7 +212,11 @@ class UserRepository(Protocol):
         updated_at: object,
         updated_by: object,
     ) -> UserAccount:
-        """禁用用户（已禁用时幂等 no-op；重新启用走 update(enabled=True)）。"""
+        """禁用用户（已禁用时幂等 no-op；重新启用走 update(enabled=True)）。
+
+        发生实际变化时同样受 ``updated_at`` 单调约束（早于存储行时间 →
+        ``ConflictError`` ``stale_updated_at``）。
+        """
 
     def get(self, username: object) -> UserAccount | None:
         """按 username 确定性读取；不存在返回 None（不抛错）。"""

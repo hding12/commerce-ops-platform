@@ -5,8 +5,14 @@ Protocol，在 migration 14 ``users`` 表之上落地平台**用户权威存储*
 
 - 只保存非敏感身份事实（username/四角色/enabled/更新时间元数据）；无
   密码/hash/token/密钥列。username 按冻结规则
-  （``^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$``）清洗与复核；数据库层以 trigger
+  （``^[A-Za-z0-9._-]{1,64}$``：只含字母/数字/点/下划线/连字符，首字符允许
+  点/下划线/连字符，不含 @/+ 与空白/控制字符）清洗与复核；数据库层以 trigger
   拒绝 DELETE 与 username 改写（无 delete 路径、不可改名）。
+- **审计时间单调**：发生实际字段变化的 ``update``/``disable`` 若携带的
+  ``updated_at`` 早于当前存储行的 ``updated_at``，以稳定 ``ConflictError``
+  （``stale_updated_at``）拒绝——审计时间不得倒退；相等时间按确定性语义处理
+  （实际变化照常写入并保留同刻 ``updated_at``），无实际变化的幂等 no-op 不写
+  入、不推进元数据。
 - 写操作（``add``/``update``/``disable``）各自在单个
   ``SQLiteDatabase.transaction``（BEGIN IMMEDIATE）内原子完成：
   ``add`` 先探测后写入（重复 username → 稳定 ``ConflictError``
@@ -29,6 +35,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Sequence
+from datetime import datetime
 
 from commerce_ops.application.contracts import Role, parse_role
 from commerce_ops.application.contracts.errors import (
@@ -99,6 +106,13 @@ def _no_change_fields() -> InvalidArgumentError:
     return InvalidArgumentError(
         "at least one of role or enabled must be provided",
         details={"reason": "missing_change"},
+    )
+
+
+def _stale_updated_at() -> ConflictError:
+    return ConflictError(
+        "updated_at must not be earlier than the stored user updated_at",
+        details={"field": "updated_at", "reason": "stale_updated_at"},
     )
 
 
@@ -244,7 +258,11 @@ class SQLiteUserRepository:
         updated_at: object,
         updated_by: object,
     ) -> UserAccount:
-        """更新角色与/或启用状态；无实际变化时幂等 no-op（不推进元数据）。"""
+        """更新角色与/或启用状态；无实际变化时幂等 no-op（不推进元数据）。
+
+        发生实际字段变化时 ``updated_at`` 不得早于存储行当前 ``updated_at``
+        （否则 ``ConflictError`` ``stale_updated_at``）；相等时间照常写入。
+        """
         cleaned_username = clean_username(username)
         resolved_role = None if role is None else parse_role(role)
         if enabled is not None and not isinstance(enabled, bool):
@@ -285,7 +303,11 @@ class SQLiteUserRepository:
         updated_at: object,
         updated_by: object,
     ) -> UserAccount:
-        """禁用用户（已禁用时幂等 no-op；重新启用走 update(enabled=True)）。"""
+        """禁用用户（已禁用时幂等 no-op；重新启用走 update(enabled=True)）。
+
+        发生实际变化时同样受 ``updated_at`` 单调约束（早于存储行时间 →
+        ``ConflictError`` ``stale_updated_at``）。
+        """
         cleaned_username = clean_username(username)
         aware_at = require_aware_datetime(updated_at, field="updated_at")
         actor = clean_actor(updated_by, field="updated_by")
@@ -316,7 +338,7 @@ class SQLiteUserRepository:
         *,
         role: Role | None,
         enabled: bool | None,
-        updated_at: object,
+        updated_at: datetime,
         updated_by: str,
     ) -> UserAccount:
         """事务内读-改-写：目标缺失 NotFound；无实际变化 no-op 返回当前行。"""
@@ -328,6 +350,9 @@ class SQLiteUserRepository:
         next_enabled = current.enabled if enabled is None else enabled
         if next_role is current.role and next_enabled is current.enabled:
             return current  # 幂等 no-op：不写入、不推进更新元数据
+        # 审计时间单调：实际字段变化时，updated_at 不得早于存储行当前时间。
+        if updated_at < current.updated_at:
+            raise _stale_updated_at()
         conn.execute(
             "UPDATE users SET role = ?, enabled = ?, updated_at = ?,"
             " updated_by = ? WHERE username = ?",

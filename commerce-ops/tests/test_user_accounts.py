@@ -6,11 +6,14 @@
   name/checksum 与注册表一致、checksum 漂移 fail-closed、users 表与
   no-delete/username-immutable trigger 存在、DB CHECK 防御（角色白名单、
   enabled 0/1、username 冻结规则、时间线）。
-- Application DTO/清洗规则：username 冻结规则边界（首字符、字符集、1–128
-  长度、空白/控制/非 ASCII）、created_by/updated_by 身份清洗、时间必填 aware。
+- Application DTO/清洗规则：username 冻结规则边界（首字符允许点/下划线/连字符、
+  字符集 [A-Za-z0-9._-] 不含 @/+、1–64 长度、空白/控制/非 ASCII）、
+  created_by/updated_by 身份清洗、时间必填 aware。
 - Repository：四角色 add/get/list、重复 add → 稳定 ConflictError、不存在用户
   get → None / update/disable → 稳定 NotFoundError、update role/enabled、disable
-  幂等 no-op 与恢复、无实际变化幂等 no-op（不推进元数据）、写操作单事务原子
+  幂等 no-op 与恢复、无实际变化幂等 no-op（不推进元数据）、**审计时间单调**
+  （实际变化的 update/disable 若 updated_at 早于存储行 → 稳定 ConflictError
+  stale_updated_at；相等时间确定性写入）、写操作单事务原子
   （失败不残留半行）、时间元数据原样写入（不读时钟）。
 - resolve（Web UserAccessResolver）：存在且 enabled → Role；未知/禁用/非法
   actor → None；损坏行全行 fail-closed（ConfigurationError corrupt_stored_record，
@@ -183,11 +186,12 @@ def test_users_table_db_constraints(db_path) -> None:
             ("role-unknown", "superuser", 1),
             ("enabled-two", "viewer", 2),
             ("enabled-text", "viewer", "yes"),
-            ("leading-dash", "-alice", 1),
-            ("leading-dot", ".alice", 1),
+            ("at-sign", "a@b", 1),
+            ("leading-at", "@alice", 1),
+            ("plus-sign", "a+b", 1),
             ("interior-space", "ali ce", 1),
             ("non-ascii", "alicé", 1),
-            ("too-long", "a" * 129, 1),
+            ("too-long", "a" * 65, 1),
             ("empty-name", "", 1),
         ]
         for username, role, enabled in invalid_rows:
@@ -207,9 +211,12 @@ def test_users_table_db_constraints(db_path) -> None:
                     "bootstrap",
                 ),
             )
-        # 128 字符边界用户名与首字符数字可写入。
-        conn.execute(base, ("a" * 128, "viewer", 1, *_times()))
+        # 64 字符边界用户名，以及点/下划线/连字符开头（均允许）。
+        conn.execute(base, ("a" * 64, "viewer", 1, *_times()))
         conn.execute(base, ("1st-user", "editor", 1, *_times()))
+        conn.execute(base, (".hidden", "viewer", 1, *_times()))
+        conn.execute(base, ("_svc", "editor", 1, *_times()))
+        conn.execute(base, ("-svc", "admin", 1, *_times()))
         # 无 delete 路径：trigger 拒绝 DELETE。
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("DELETE FROM users WHERE username = 'alice'")
@@ -251,17 +258,22 @@ def _times() -> tuple[str, str, str, str]:
 def test_username_frozen_rule_boundaries() -> None:
     assert is_valid_username("alice")
     assert is_valid_username("a")
-    assert is_valid_username("a" * 128)
+    assert is_valid_username("a" * 64)
     assert is_valid_username("1st-user")
-    assert is_valid_username("a.b_c@d+e-f")
+    assert is_valid_username("a.b_c-d")
     assert is_valid_username("A-9")
+    # 首字符允许点/下划线/连字符。
+    assert is_valid_username(".alice")
+    assert is_valid_username("_alice")
+    assert is_valid_username("-alice")
     assert not is_valid_username("")
-    assert not is_valid_username("a" * 129)
-    assert not is_valid_username(".alice")
-    assert not is_valid_username("_alice")
+    assert not is_valid_username("a" * 65)
+    # 不允许 @ / +（任意位置）。
     assert not is_valid_username("@alice")
+    assert not is_valid_username("a@b")
     assert not is_valid_username("+alice")
-    assert not is_valid_username("-alice")
+    assert not is_valid_username("a+b")
+    # 不允许空白/控制字符/非 ASCII/首尾空白。
     assert not is_valid_username("ali ce")
     assert not is_valid_username("ali\tce")
     assert not is_valid_username("alicé")
@@ -271,8 +283,9 @@ def test_username_frozen_rule_boundaries() -> None:
     assert not is_valid_username(123)
     assert clean_username(" alice ") == "alice"  # 首尾空白归一为规范值
     assert clean_username("admin-1") == "admin-1"
+    assert clean_username("-alice") == "-alice"
     with pytest.raises(InvalidArgumentError) as exc_info:
-        clean_username("-alice")
+        clean_username("@alice")
     assert exc_info.value.details == {
         "field": "username",
         "reason": "invalid_username",
@@ -394,20 +407,29 @@ def test_duplicate_add_conflicts_stably(repo) -> None:
 
 def test_username_boundaries_via_repository(repo) -> None:
     repo.add(_account(username="a"))
-    repo.add(_account(username="a" * 128))
+    repo.add(_account(username="a" * 64))
     repo.add(_account(username="1st-user"))
-    repo.add(_account(username="a.b_c@d+e-f"))
+    repo.add(_account(username="a.b_c-d"))
+    repo.add(_account(username=".hidden"))
+    repo.add(_account(username="_svc"))
+    repo.add(_account(username="-svc"))
     assert repo.get("a") is not None
-    assert repo.get("a" * 128) is not None
+    assert repo.get("a" * 64) is not None
     assert repo.get("1st-user") is not None
-    assert repo.get("a.b_c@d+e-f") is not None
-    for invalid in ("", "-x", ".x", "_x", "@x", "+x", "x y", "x" * 129, "xé", 123):
+    assert repo.get("a.b_c-d") is not None
+    assert repo.get(".hidden") is not None
+    assert repo.get("_svc") is not None
+    assert repo.get("-svc") is not None
+    for invalid in ("", "@x", "a@b", "+x", "a+b", "x y", "x" * 65, "xé", 123):
         with pytest.raises(InvalidArgumentError):
             repo.add(_account(username=invalid))
     with pytest.raises(InvalidArgumentError):
-        repo.get("-x")  # 查询键同样按冻结规则拒绝
+        repo.get("@x")  # 查询键同样按冻结规则拒绝
     with pytest.raises(InvalidArgumentError):
-        repo.update("-x", role=Role.EDITOR, updated_at=_at(1), updated_by="root")
+        repo.update("@x", role=Role.EDITOR, updated_at=_at(1), updated_by="root")
+    # 合法格式但未注册 → NotFoundError（非 InvalidArgumentError）。
+    with pytest.raises(NotFoundError):
+        repo.update("-ghost", role=Role.EDITOR, updated_at=_at(1), updated_by="root")
 
 
 # ---------------------------------------------------------------- update / disable
@@ -499,16 +521,65 @@ def test_disable_idempotent_and_reenable_restores(repo) -> None:
     assert repo.resolve("alice") is Role.ADMIN
 
 
+def test_update_rejects_stale_updated_at_when_actual_change(repo) -> None:
+    """实际字段变化的 update 若 updated_at 早于存储行 → 稳定业务错误。"""
+    repo.add(_account(username="alice", role=Role.VIEWER))  # stored updated_at = t0
+    repo.update("alice", role=Role.EDITOR, updated_at=_at(10), updated_by="root-a")
+    with pytest.raises(ConflictError) as exc_info:
+        repo.update("alice", role=Role.ADMIN, updated_at=_at(9), updated_by="root-b")
+    assert exc_info.value.details == {
+        "field": "updated_at",
+        "reason": "stale_updated_at",
+    }
+    # 拒绝后存储行保持原状（editor @ t10），零半写、时间不回退。
+    stored = repo.get("alice")
+    assert stored.role is Role.EDITOR
+    assert stored.updated_at == _at(10)
+    assert stored.updated_by == "root-a"
+
+
+def test_disable_stale_rejected_and_equal_time_applies_deterministically(
+    repo,
+) -> None:
+    """disable 同样受 updated_at 单调约束；相等时间实际变化照常写入。"""
+    repo.add(_account(username="alice", role=Role.VIEWER))  # enabled @ t0
+    repo.update("alice", role=Role.EDITOR, updated_at=_at(5), updated_by="root-a")
+    # 早于存储行（t5）且实际变化（enable→disable）→ 稳定拒绝。
+    with pytest.raises(ConflictError) as exc_info:
+        repo.disable("alice", updated_at=_at(4), updated_by="root-b")
+    assert exc_info.value.details == {
+        "field": "updated_at",
+        "reason": "stale_updated_at",
+    }
+    stored = repo.get("alice")
+    assert stored.enabled is True
+    assert stored.updated_at == _at(5)
+    # 相等时间：实际变化照常写入，updated_at 保留同刻、updated_by 更新。
+    disabled = repo.disable("alice", updated_at=_at(5), updated_by="root-c")
+    assert disabled.enabled is False
+    assert disabled.updated_at == _at(5)
+    assert disabled.updated_by == "root-c"
+    # 已禁用后再 disable（即使时间更早）：无实际变化 → 幂等 no-op，不报错不推进。
+    again = repo.disable("alice", updated_at=_at(2), updated_by="root-d")
+    assert again == disabled
+    assert repo.get("alice").updated_at == _at(5)
+
+
 # ---------------------------------------------------------------- resolve
 
 
 def test_resolve_enabled_unknown_and_invalid(repo) -> None:
     repo.add(_account(username="alice", role=Role.VIEWER))
     repo.add(_account(username="admin-1", role=Role.ADMIN))
+    repo.add(_account(username="-svc", role=Role.EDITOR))
     assert repo.resolve("alice") is Role.VIEWER
     assert repo.resolve("admin-1") is Role.ADMIN
-    # 未知用户 / 非法 actor / 非字符串一律 None（fail-closed）。
-    for actor in ("ghost", "-bad", "bad name", "bad\tname", "", " alice", "alicé", 123, None):
+    assert repo.resolve("-svc") is Role.EDITOR
+    # 未知用户（含合法格式未注册）/ 非法 actor / 非字符串一律 None（fail-closed）。
+    for actor in (
+        "ghost", "-ghost", "bad name", "bad\tname", "", " alice",
+        "alicé", "@bad", 123, None,
+    ):
         assert repo.resolve(actor) is None
     # 大小写敏感：只有精确匹配存在。
     assert repo.resolve("Alice") is None
