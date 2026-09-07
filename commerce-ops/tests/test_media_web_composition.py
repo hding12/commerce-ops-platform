@@ -2,10 +2,11 @@
 
 范围与边界（覆盖任务验收标准）：
 
-- 覆盖 S4-02G1/02H1 组合合同：``media_services`` 缺省 → 全部媒体 Router
-  （detail / gallery / hero query / hero actions / workspace）**整组不注册**，既有
-  首页 / Intake / 健康检查与安全行为不变；合法注入 → 依次注册五个 Router、全部
-  端点可达且统一经过既有全局安全中间件。
+- 覆盖 S4-02G1/02H1 + S4-03C 组合合同：``media_services`` 缺省 → 媒体**页面与
+  全部媒体 Router**（detail / gallery / hero query / hero actions / workspace）
+  **整组不注册**，既有首页 / Intake / 健康检查与安全行为不变；合法注入 → 同时
+  注册媒体页面 router 与五个 Router、页面与端点全部可达且统一经过既有全局安全
+  中间件（页面/API 共用同一整组开关，杜绝半启用）。
 - 非法组合（非 ``MediaApiServices``、任一字段为 None / 缺失 / 不满足相应 runtime
   Protocol）在 FastAPI 构造与任何 include_router/mount 之前由纯校验 fail-closed 抛
   稳定 ``ConfigurationError``，不产生部分注册 app；Intake 与 Media 两组独立可关闭 /
@@ -91,6 +92,10 @@ HERO_LIST = f"/api/v1/products/{KEY}/hero-versions"
 DETAIL_ACTIONS = f"/api/v1/products/{KEY}/detail-media/actions"
 HERO_ACTIONS = f"/api/v1/products/{KEY}/hero-versions/actions"
 MEDIA_WORKSPACE = f"/api/v1/products/{KEY}/media-workspace"
+
+# S4-03C：媒体页面（图片管理页四个任务区 + gallery 重定向入口）随同一整组开关注册。
+MEDIA_PAGE_ROOT = f"/products/{KEY}/media"
+MEDIA_PAGE_SECTIONS: tuple[str, ...] = ("gallery", "detail", "hero", "diagnostics")
 
 
 # ================================================================= helpers
@@ -283,11 +288,15 @@ def _error(client: TestClient, method: str, path: str, **kwargs: Any) -> dict[st
 
 
 def test_default_create_app_registers_no_media_routes_and_keeps_base_behavior() -> None:
-    app = build_app()  # media_services 缺省 → 媒体 Router 整组不注册
+    app = build_app()  # media_services 缺省 → 媒体页面与媒体 Router 整组不注册
     with client_for(app, "bob") as client:
         # 既有基础行为不变：健康探针 / 首页仍可用。
         assert client.get("/healthz").status_code == 200
         assert client.get("/").status_code == 200
+        # 媒体页面同样整组关闭（页面与 API 共用同一整组开关，不半启用）。
+        assert client.get(MEDIA_PAGE_ROOT).status_code == 404
+        for section in MEDIA_PAGE_SECTIONS:
+            assert client.get(f"{MEDIA_PAGE_ROOT}/{section}").status_code == 404
         # 全部媒体 Router 均未注册（GET/POST → 404，不发生半启用）。
         assert client.get(GALLERY_LIST).status_code == 404
         assert client.get(HERO_LIST).status_code == 404
@@ -339,6 +348,70 @@ def test_media_services_registers_all_five_routers_reachable() -> None:
         assert resp.json()["error"]["code"] == "invalid_argument"
     assert services.detail.calls == []
     assert services.hero_mutation.calls == []
+
+
+# ============================================ S4-03C 媒体页面整组（随同一开关）
+
+
+def test_media_pages_and_api_share_one_group_switch() -> None:
+    """页面与 API 共用同一整组开关：缺省都关、合法注入都开（半启用不可能）。"""
+    closed = build_app()
+    with client_for(closed, "bob") as client:
+        assert client.get(f"{MEDIA_PAGE_ROOT}/gallery").status_code == 404
+        assert client.get(GALLERY_LIST).status_code == 404
+    services = Services()
+    opened = build_app(media=services.bundle())
+    with client_for(opened, "bob") as client:
+        assert client.get(f"{MEDIA_PAGE_ROOT}/gallery").status_code == 200
+        assert client.get(GALLERY_LIST).status_code == 200
+
+
+def test_media_services_registers_media_pages_together_with_api() -> None:
+    services = Services()
+    app = build_app(media=services.bundle())
+    # 入口重定向到 gallery 任务区（页面路由已注册）。
+    with TestClient(app, headers={X_AUTHENTICATED_USER: "bob"},
+                    follow_redirects=False) as client:
+        resp = client.get(MEDIA_PAGE_ROOT)
+        assert resp.status_code == 307
+        assert resp.headers["location"] == f"{MEDIA_PAGE_ROOT}/gallery"
+    # 四个任务区页壳可达（中文 HTML；data 只透出 key/section）。
+    with client_for(app, "bob") as client:
+        for section in MEDIA_PAGE_SECTIONS:
+            page = client.get(f"{MEDIA_PAGE_ROOT}/{section}")
+            assert page.status_code == 200
+            assert "text/html" in page.headers["content-type"]
+            assert 'lang="zh-CN"' in page.text
+            assert f'data-product-key="{KEY}"' in page.text
+            assert f'data-section="{section}"' in page.text
+        # 非法 section 安全 404（页面路由真实注册、白名单拒绝）。
+        resp = client.get(f"{MEDIA_PAGE_ROOT}/bogus")
+        assert resp.status_code == 404
+        assert resp.json()["error"]["code"] == "not_found"
+        # 页面与五个媒体 API 同时注册（不半启用）。
+        assert client.get(GALLERY_LIST).status_code == 200
+        assert client.get(HERO_LIST).status_code == 200
+        assert client.get(MEDIA_WORKSPACE).status_code == 200
+    # 页面仍整体位于既有安全门禁之后（匿名 fail-closed）。
+    with TestClient(app) as anonymous:
+        resp = anonymous.get(f"{MEDIA_PAGE_ROOT}/gallery")
+        assert resp.status_code in (401, 403)
+
+
+def test_media_viewer_page_readonly_notice() -> None:
+    """Viewer 页面只读：可打开页壳但服务端关闭写开关并给出中文只读说明。"""
+    services = Services()
+    app = build_app(media=services.bundle())
+    with client_for(app, "alice") as client:
+        for section in MEDIA_PAGE_SECTIONS:
+            text = client.get(f"{MEDIA_PAGE_ROOT}/{section}").text
+            assert 'name="app-can-write" content=""' in text
+            assert "notice notice-readonly" in text
+            assert "当前为「查看者」角色" in text
+    with client_for(app, "bob") as client:
+        text = client.get(f"{MEDIA_PAGE_ROOT}/gallery").text
+        assert 'name="app-can-write" content="1"' in text
+        assert "notice notice-readonly" not in text
 
 
 # ==================================================== 非法组合构造期 fail-closed
@@ -428,6 +501,11 @@ def test_intake_and_media_enabled_together() -> None:
         assert client.get(GALLERY_LIST).status_code == 200
         assert client.get(HERO_LIST).status_code == 200
         assert client.get(MEDIA_WORKSPACE).status_code == 200
+        # S4-03C：媒体页面随同整组注册（Intake 共存回归含页面可达）。
+        page = client.get(f"{MEDIA_PAGE_ROOT}/gallery")
+        assert page.status_code == 200
+        assert "text/html" in page.headers["content-type"]
+        assert client.get(f"{MEDIA_PAGE_ROOT}/detail").status_code == 200
         assert client.post(DETAIL_ACTIONS, json={}, headers=write_headers(app, "bob", idempotency="c-detail-1")).status_code == 400
         assert client.post(HERO_ACTIONS, json={}, headers=write_headers(app, "bob", idempotency="c-hero-1")).status_code == 400
     assert services.detail.calls == []
