@@ -33,8 +33,11 @@
   context, limit)`` 窄面（由并行 S5-03A1 追加），**不直接访问 Repository**；
   安全投影前端所需字段（movement_type / quantity_delta /
   resulting_balance / reason / actor_id / occurred_at），不回显内部
-  idempotency_key / operation_id / movement_id / 路径；可选 ``limit`` 查询参数
-  （正整数，0/负数在服务调用前拒绝）；空历史 = ``{data: []}``。
+  idempotency_key / operation_id / movement_id / 路径。``limit`` 查询参数：
+  **省略时本层确定性地传默认 ``MOVEMENTS_DEFAULT_LIMIT``（100）**（服务面只接受
+  1..``MOVEMENTS_LIMIT_MAX``=500，省略时必须给有界值，绝不传 None）；显式
+  ``limit`` 必须落在 1..500 闭区间，501/0/负数/非整数在**服务调用前**稳定拒绝。
+  空历史 = ``{data: []}``。
 - ``POST /{product_key}/inventory/actions`` → 库存/成本写动作
   （``InventoryCommandService``），动作白名单：``receive``（商品入库）/
   ``issue``（商品出库）/ ``stocktake``（库存盘点）/ ``record_cost``
@@ -150,6 +153,13 @@ API_PREFIX: Final[str] = "/api/v1/products"
 WORKSPACE_PATH: Final[str] = "/{product_key}/inventory-workspace"
 #: 单 SKU 库存流水历史端点相对路径（product_key / internal_sku 来自 URL 路径）。
 SKU_MOVEMENTS_PATH: Final[str] = "/{product_key}/inventory/skus/{internal_sku}/movements"
+#: 省略 ``limit`` 时的确定性有界默认值（必须落在服务合同 1..
+#: ``MOVEMENTS_LIMIT_MAX`` 内；与 S5-03A1 ``MOVEMENTS_LIMIT_MAX`` 对齐）。
+MOVEMENTS_DEFAULT_LIMIT: Final[int] = 100
+#: movements 显式 ``limit`` 的上限（服务合同：``InventoryQueryService
+#: get_sku_movements`` 只接受 1..MOVEMENTS_LIMIT_MAX；本层在调用服务前把省略
+#: 与越界的值归一/拒绝，绝不把 None 或超界值传给服务）。
+MOVEMENTS_LIMIT_MAX: Final[int] = 500
 #: 库存/成本写动作端点相对路径。
 ACTIONS_PATH: Final[str] = "/{product_key}/inventory/actions"
 #: 重分配（创建）端点相对路径。
@@ -210,7 +220,8 @@ _MSG_INVALID_CURRENCY: Final[str] = "currency must be CLP in this version"
 _MSG_KEY_REQUIRED: Final[str] = "an idempotency-key header is required for deterministic tokens"
 _MSG_PRODUCT_NOT_FOUND: Final[str] = "no product found for the requested product_key"
 _MSG_SKU_NOT_FOUND: Final[str] = "no inventory ledger history for the requested internal sku"
-_MSG_LIMIT_RANGE: Final[str] = "the limit query parameter must be a positive integer"
+_MSG_LIMIT_RANGE: Final[str] = \
+    "the limit query parameter must be an integer between 1 and 500"
 _MSG_RESULT_INVALID: Final[str] = "an inventory service returned a result that does not match this request"
 _MSG_DEPENDENCY_INVALID: Final[str] = "an inventory api requires conforming service dependencies"
 _MSG_PAYLOAD_INVALID: Final[str] = "the inventory action request is invalid"
@@ -282,17 +293,19 @@ def _require_internal_sku(value: object) -> str:
     return value
 
 
-def _require_limit(value: object) -> int | None:
-    """movements 可选 ``limit`` 查询参数：缺省 None；给定必须是正整数。
+def _require_limit(value: object) -> int:
+    """movements ``limit`` 查询参数归一：省略 → 确定性默认 ``MOVEMENTS_DEFAULT_LIMIT``
+    （100）；显式必须落在 1..``MOVEMENTS_LIMIT_MAX``（500）闭区间。
 
-    0 / 负数 / bool / 非整数在**服务调用前**以稳定 ``out_of_range`` 拒绝；形状
-    已由 FastAPI 查询参数解析约束（非整数串在请求解析期 400）。不回显原值。
+    0 / 负数 / 超过 500 / bool / 非整数在**服务调用前**以稳定 ``out_of_range`` /
+    ``invalid_type`` 拒绝（非整数串由 FastAPI 查询解析在请求期 400），**绝不**把
+    None 或超界值传给 ``get_sku_movements``（服务只接受 1..500）。不回显原值。
     """
     if value is None:
-        return None
+        return MOVEMENTS_DEFAULT_LIMIT
     if isinstance(value, bool) or not isinstance(value, int):
         raise _invalid("limit", _REASON_INVALID_TYPE, _MSG_LIMIT_RANGE)
-    if value < 1:
+    if value < 1 or value > MOVEMENTS_LIMIT_MAX:
         raise _invalid("limit", _REASON_OUT_OF_RANGE, _MSG_LIMIT_RANGE)
     return value
 
@@ -513,13 +526,16 @@ class InventoryQueryProtocol(Protocol):
         product_key: object,
         internal_sku: object,
         context: object,
-        limit: int | None = None,
+        limit: int,
     ) -> tuple[InventoryMovement, ...]:
         """返回单 SKU 库存流水历史（窄面；由并行 S5-03A1 在
         ``InventoryQueryService`` 追加实现）。
 
         - 归属/存在性由服务权威判定（未知 SKU → NotFound；跨 Product →
           InvalidArgument，不回显键值）；
+        - 服务合同：``limit`` **必填**且只接受 1..MOVEMENTS_LIMIT_MAX（500）
+          ——本 Router 在调用前把省略的请求归一为确定性默认 100、显式越界值
+          稳定拒绝，**绝不传 None / 0 / 超界值**；
         - 顺序 = Repository 提交次序**升序**（最早在前）；``limit`` 为正整数时
           只返回最近 ``limit`` 条（仍按升序）；无流水 = 空 tuple；
         - 每条恒为 ``InventoryMovement``（含发生时间 / 原因 / actor，不含任何
@@ -1149,10 +1165,12 @@ def _execute_sku_movements(
     顺序：
 
     1. product_key / internal_sku 路径 token 形状校验（非法 → 稳定 404）。
-    2. ``limit`` 查询参数校验（0 / 负数在服务调用前稳定拒绝）。
+    2. ``limit`` 查询参数归一：省略 → 确定性默认 100；显式必须在 1..500 闭区间
+       （0 / 负数 / >500 / 非整数在服务调用前稳定拒绝，零调用）。
     3. ``InventoryQueryService.get_sku_movements(product_key, internal_sku,
        context, limit)`` 恰一次调用（要求 READ；未知 SKU → NotFound、跨 Product
-       → InvalidArgument 由服务权威判定并原样透传）。
+       → InvalidArgument 由服务权威判定并原样透传）；传给服务的 ``limit`` 恒为
+       有界正整数（绝不 None / 超界）。
     4. 返回逐项核验（恒为 ``InventoryMovement`` 且属于请求 SKU，fail-closed），
        顺序透传（Repository 升序；limit 时只含最近 N 条仍升序）。
     5. 安全投影：movement_type / quantity_delta / resulting_balance / reason /
@@ -1421,6 +1439,8 @@ __all__ = [
     "SKU_MOVEMENTS_PATH",
     "ACTIONS_PATH",
     "REALLOCATIONS_PATH",
+    "MOVEMENTS_DEFAULT_LIMIT",
+    "MOVEMENTS_LIMIT_MAX",
     # 派生
     "derive_inventory_token",
     # 注入 Protocols

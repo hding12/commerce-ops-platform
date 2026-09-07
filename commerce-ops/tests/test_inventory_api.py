@@ -1150,6 +1150,7 @@ def test_frozen_constants_and_public_surface() -> None:
     assert m.__all__ == [
         "API_PREFIX", "WORKSPACE_PATH", "SKU_MOVEMENTS_PATH",
         "ACTIONS_PATH", "REALLOCATIONS_PATH",
+        "MOVEMENTS_DEFAULT_LIMIT", "MOVEMENTS_LIMIT_MAX",
         "derive_inventory_token",
         "InventoryQueryProtocol", "InventoryCommandProtocol",
         "AllocationQueryProtocol", "AllocationCommandProtocol",
@@ -1157,6 +1158,9 @@ def test_frozen_constants_and_public_surface() -> None:
         "InventoryClockProtocol",
         "create_inventory_router",
     ]
+    # movements limit 合同：省略 → 确定性默认；显式上限与 S5-03A1 服务合同一致。
+    assert m.MOVEMENTS_DEFAULT_LIMIT == 100
+    assert m.MOVEMENTS_LIMIT_MAX == 500
     for protocol in (InventoryQueryProtocol, InventoryCommandProtocol,
                      AllocationQueryProtocol, AllocationCommandProtocol,
                      ProductWorkspaceQueryProtocol, InventoryClockProtocol):
@@ -1759,12 +1763,13 @@ def test_movements_success_history_ascending_and_safe_projection() -> None:
     for token in ("idem-his", "operation_id", "movement_id", "idempotency",
                   "payload_ref", "staging", "workspace", "db/"):
         assert token not in text, token
-    # 服务窄面收到可信上下文与缺省 limit（None = 全量升序）。
+    # 服务窄面恰一次收到可信上下文；省略 limit → 确定性默认 100（绝不传 None）。
+    assert len(harness.queries.movement_calls) == 1
     product_key, sku, ctx, limit = harness.queries.movement_calls[0]
     assert product_key == KEY and sku == _SKU_A
     assert ctx.actor == "alice"  # type: ignore[attr-defined]
     assert ctx.source is Source.WEB  # type: ignore[attr-defined]
-    assert limit is None
+    assert limit == m.MOVEMENTS_DEFAULT_LIMIT == 100
 
 
 def test_movements_empty_history_is_empty_array() -> None:
@@ -1789,16 +1794,42 @@ def test_movements_limit_is_last_n_ascending() -> None:
     assert [r["quantity_delta"] for r in resp.json()["data"]] == [-2]
 
 
+def test_movements_omitted_limit_uses_bounded_default_exactly_once() -> None:
+    """省略 limit 的默认主链路：恰一次调用服务且传确定性默认 100（真实服务只收
+    1..500，绝不传 None）。"""
+    harness = make_harness()
+    _seed_movement_history(harness)
+    with harness.client("alice") as c:
+        resp = c.get(movements_url())
+    assert resp.status_code == 200, resp.text
+    assert len(resp.json()["data"]) == 3
+    assert len(harness.queries.movement_calls) == 1
+    assert harness.queries.movement_calls[0][3] == 100
+
+
+def test_movements_limit_upper_bound_500_accepted() -> None:
+    """显式 limit=500（服务合同上限，闭区间）成功且按上限传给服务。"""
+    harness = make_harness()
+    _seed_movement_history(harness)
+    with harness.client("alice") as c:
+        resp = c.get(movements_url(), params={"limit": 500})
+    assert resp.status_code == 200, resp.text
+    assert len(resp.json()["data"]) == 3  # 历史只有 3 条，limit 不扩量
+    assert harness.queries.movement_calls[-1][3] == 500
+
+
 def test_movements_limit_invalid_rejected_before_service() -> None:
     harness = make_harness()
     _seed_movement_history(harness)
     before = len(harness.queries.movement_calls)
-    for raw in ("0", "-3"):
+    # 越界（0 / 负数 / 超过上限 500）→ 稳定 out_of_range，服务零调用。
+    for raw in ("0", "-3", "501"):
         with harness.client("alice") as c:
             resp = c.get(movements_url(), params={"limit": raw})
         assert_error_json(resp, code="invalid_argument", reason="out_of_range")
-        assert len(harness.queries.movement_calls) == before  # 零调用
-    for raw in ("abc", "1.5", "true"):
+        assert len(harness.queries.movement_calls) == before, raw  # 零调用
+    # 非整数形状 → 请求解析期 400 invalid_argument，服务零调用。
+    for raw in ("abc", "1.5", "true", "999999999999999999999999"):
         with harness.client("alice") as c:
             resp = c.get(movements_url(), params={"limit": raw})
         assert resp.status_code == 400
