@@ -1335,6 +1335,8 @@ class TestBootstrapExceptionConvergence:
         assert _count(stack.database, "migration_run_intents") == 1
 
     def test_empty_unmigrated_db_file_converges(self, stack: Stack) -> None:
+        from commerce_ops.infrastructure.sqlite import get_migrations
+
         write_legacy_product(stack.source, "chal-azul-001")
         request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
         stack.paths.initialize()
@@ -1342,7 +1344,8 @@ class TestBootstrapExceptionConvergence:
         conn.close()
         result = stack.service().execute(request)
         assert result.status == MigrationApplyStatus.COMPLETED
-        assert _count(stack.database, "schema_migrations") == 8
+        # 跟随正式 migration registry，不硬编码迁移数量（当前注册表 1..current）。
+        assert _count(stack.database, "schema_migrations") == len(get_migrations())
         assert stack.service().execute(request).status == MigrationApplyStatus.ALREADY_MIGRATED
 
     def test_concurrent_identical_requests_converge(self, stack: Stack) -> None:
