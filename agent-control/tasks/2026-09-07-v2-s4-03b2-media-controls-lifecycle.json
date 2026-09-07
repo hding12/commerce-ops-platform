@@ -1,0 +1,40 @@
+{
+  "task_id": "2026-09-07-v2-s4-03b2-media-controls-lifecycle",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-03b2-media-controls-lifecycle",
+  "objective": "修复媒体详情页动态渲染后款式选择器不可用、添加与应用到全部控件丢失，以及加载态无障碍标记不复位的问题。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/static/js/media.js",
+    "commerce-ops/tests/test_media_frontend_contracts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/css/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s403b2-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s403b2-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s403b2-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_media_frontend_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只做既有 S4-03B 行为修复，不改变 API、领域合同、信息架构或视觉方向。",
+    "媒体工作区成功加载并有活动款式后，#detail-style-select 必须移除 disabled 与 aria-busy；切换款式能选择该款式首个活动 Variant。无活动款式时保持不可写的明确空态。",
+    "renderDetailPanel 不得因清空 #detail-actions 永久移除 #detail-add-input 和 #detail-apply-all。重渲染后编辑角色仍看到可键盘操作的‘添加详情图’按钮和‘应用到全部变体’按钮；Viewer 不出现写控件。不得把 div.disabled 当作授权或交互实现。",
+    "应用到全部变体由真实 type=button 控件触发，保存中禁用；添加文件控件继续选文件后立即追加。重复 refreshAll/renderDetailPanel 不得重复绑定事件或重复创建控件。",
+    "工作区加载成功后 #product-identity 的 aria-busy 必须变为 false 或移除；加载失败不得伪装就绪。",
+    "补充 Node/源码级定向测试覆盖控件重渲染生命周期、select 启用、Viewer 隐藏、重复渲染不重复绑定，以及 aria-busy 复位；真实浏览器由后续 Codex 验收。",
+    "仅生成一个 allowlist 提交，运行原定测试并报告退出码、越界与敏感路径声明。"
+  ]
+}
