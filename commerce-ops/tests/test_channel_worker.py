@@ -1,0 +1,605 @@
+"""S6-04B 单 Worker 渠道执行循环测试（fake Adapter/Repository；无 IO / 无网络）。
+
+覆盖（代表性正反例）：
+
+- 成功发布：门禁通过 → 原子领取（Job RUNNING + Submission SENDING）→ Adapter
+  收到**逐字节相同**的冻结 payload → SUCCEEDED + 外部 ID 回填 + 占用确认 + Job
+  SUCCEEDED；不二次执行。
+- 确定性执行顺序与每 SKU 串行（库存不足的后序同 SKU 提交被门禁阻断）。
+- 更新（UPDATE）经 ``adapter.update`` 执行成功。
+- 对账：found → SUCCEEDED（外部 ID 回填 + 未知占用转确认）；not found → FAILED；
+  UNKNOWN 后 Worker 不再自动重发。
+- 崩溃/重启恢复：对未确认发送 fail-safe 为 UNKNOWN（Attempt response_lost + 安全
+  占用），不把不确定写重放；对账 Job 中断 → NEEDS_REVIEW。
+- 发送前门禁：通过门禁不修改 payload；取消/非 QUEUED 的过期 PENDING Job 被取消
+  且不触发渠道调用；维护只读门禁下 Worker 不领取。
+- 发送 payload 与冻结一致、公开结构不含正文（attempt 脱敏快照）。
+
+执行时间全部由调用方显式传入（``clock``/``at``），不做任何随机/时钟依赖。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+
+import commerce_ops.application.channel as ch
+from commerce_ops.application.channel import services as svc_mod
+from commerce_ops.application.channel.adapter import (
+    ListingPublishResult,
+    ListingStatusResult,
+    ListingUpdateResult,
+)
+from commerce_ops.application.channel.services import ChannelCommandService
+from commerce_ops.application.contracts import (
+    Capability,
+    ExecutionContext,
+    Role,
+    Source,
+    capabilities_for_role,
+)
+from commerce_ops.worker import ChannelWorker
+from test_channel_services import (  # noqa: F401
+    AllowWriteGate,
+    DenyWriteGate,
+    FakeAvailabilityPort,
+    FakeChannelStore,
+    FakeOccupancyPort,
+    LedgerInventory,
+    confirm_scenario,
+    ctx_for,
+    ctx_with_capabilities,
+    make_account,
+    make_content,
+    make_member,
+    make_payload,
+    make_store_with_account,
+    t,
+)
+
+_PUBLISHER = "publisher-1"
+
+
+def _publisher_ctx() -> ExecutionContext:
+    return ctx_for(Role.PUBLISHER, actor=_PUBLISHER)
+
+
+def _editor_ctx() -> ExecutionContext:
+    return ctx_for(Role.EDITOR, actor="editor-1")
+
+
+def _viewer_ctx() -> ExecutionContext:
+    return ctx_for(Role.VIEWER, actor="viewer-1")
+
+
+# ---------------------------------------------------------------------------
+# Fake ChannelAdapter（可注入行为；记录每次调用）
+# ---------------------------------------------------------------------------
+
+
+class AdapterHarness:
+    """内存版 ``ChannelAdapter``：逐方法记录调用并可注入成功/失败行为。
+
+    - ``on_publish``/``on_update``/``on_status``：None = 默认成功结果；可抛出的
+      异常实例、固定结果对象或 ``(account, listing, payload/…)`` 调用函数。
+    """
+
+    def __init__(
+        self,
+        *,
+        on_publish: object = None,
+        on_update: object = None,
+        on_status: object = None,
+    ) -> None:
+        self.calls: list[tuple[str, str, str, object]] = []
+        self.on_publish = on_publish
+        self.on_update = on_update
+        self.on_status = on_status
+
+    # -- 记录 --
+    def _record(self, name: str, account: ch.ChannelAccount, listing: ch.ChannelListing,
+                payload: object | None) -> None:
+        self.calls.append((name, account.channel_account_key, listing.listing_key, payload))
+
+    def _dispatch(self, behavior: object, *args: object) -> object:
+        if isinstance(behavior, BaseException):
+            raise behavior
+        if callable(behavior):
+            return behavior(*args)
+        return behavior
+
+    # -- Port 方法 --
+    def check_account(self, account: ch.ChannelAccount) -> object:
+        self.calls.append(("check_account", account.channel_account_key, "", None))
+        from commerce_ops.application.channel.adapter import AccountCheckResult
+
+        return AccountCheckResult(ok=True, authorized=True)
+
+    def search_categories(self, account: ch.ChannelAccount, search_term: str) -> object:
+        raise NotImplementedError("not used in worker tests")
+
+    def get_attribute_schema(self, account: ch.ChannelAccount, category_id: str) -> object:
+        raise NotImplementedError("not used in worker tests")
+
+    def preflight(self, account: ch.ChannelAccount, plan: ch.ListingPlan) -> object:
+        raise NotImplementedError("not used in worker tests")
+
+    def publish(self, account: ch.ChannelAccount, listing: ch.ChannelListing,
+                payload: ch.FrozenPayload) -> ListingPublishResult:
+        self._record("publish", account, listing, payload)
+        if self.on_publish is None:
+            return ListingPublishResult(
+                external_listing_id="EXT-1",
+                external_variant_ids={m.member_key: f"EV-{m.member_key}" for m in listing.members},
+                platform_status="active",
+            )
+        result = self._dispatch(self.on_publish, account, listing, payload)
+        if isinstance(result, ListingPublishResult):
+            return result
+        raise TypeError(f"adapter publish returned an invalid result: {type(result).__name__}")
+
+    def update(self, account: ch.ChannelAccount, listing: ch.ChannelListing,
+               payload: ch.FrozenPayload) -> ListingUpdateResult:
+        self._record("update", account, listing, payload)
+        if self.on_update is None:
+            return ListingUpdateResult(external_listing_id=listing.external_listing_id or "EXT-1")
+        result = self._dispatch(self.on_update, account, listing, payload)
+        if isinstance(result, ListingUpdateResult):
+            return result
+        raise TypeError(f"adapter update returned an invalid result: {type(result).__name__}")
+
+    def sync_status(self, account: ch.ChannelAccount, listing: ch.ChannelListing) -> ListingStatusResult:
+        self._record("status", account, listing, None)
+        if self.on_status is None:
+            return ListingStatusResult(
+                found=True,
+                external_listing_id=listing.external_listing_id or "EXT-1",
+                observed_at=t(9),
+                values={"channel_status": "active"},
+            )
+        result = self._dispatch(self.on_status, account, listing)
+        if isinstance(result, ListingStatusResult):
+            return result
+        raise TypeError(f"adapter status returned an invalid result: {type(result).__name__}")
+
+    def read_listing(self, account: ch.ChannelAccount, listing: ch.ChannelListing) -> ListingStatusResult:
+        return self.sync_status(account, listing)
+
+
+class _MonotonicClock:
+    """确定性递增时钟：每次读取比上次晚 1 秒（杜绝时间回退/与 created_at 冲突）。"""
+
+    def __init__(self, start: int) -> None:
+        self._next = t(start)
+
+    def __call__(self) -> dt.datetime:
+        now = self._next
+        self._next = now + dt.timedelta(seconds=1)
+        return now
+
+
+class Harness:
+    """一次发布场景的完整装配：store / ledger / ports / svc / adapter / worker。"""
+
+    def __init__(
+        self,
+        *,
+        on_hand: dict[str, int] | None = None,
+        adapter: AdapterHarness | None = None,
+        gate: object = None,
+        clock_at: int = 1000,
+    ) -> None:
+        self.store = make_store_with_account()
+        self.ledger = LedgerInventory(on_hand=on_hand or {})
+        self.adapter = adapter or AdapterHarness()
+        availability = FakeAvailabilityPort(self.ledger)
+        occupancy = FakeOccupancyPort(self.ledger)
+        self.svc = ChannelCommandService(store=self.store, write_gate=AllowWriteGate())
+        self.worker = ChannelWorker(
+            store=self.store,
+            adapters={ch.Channel.MERCADO_LIBRE: self.adapter},
+            availability=availability,
+            occupancy=occupancy,
+            write_gate=gate if gate is not None else AllowWriteGate(),
+            clock=_MonotonicClock(clock_at),
+        )
+
+    def seed_price(self, sku: str = "sku-1", amount: int = 10990) -> None:
+        self.svc.set_channel_price(_editor_ctx(), channel_account_key="ml-main-01",
+                                   internal_sku=sku, amount=amount, occurred_at=t(5))
+
+    def confirm(self, plan_id: str = "plan-1", sku: str = "sku-1", quantity: int = 5,
+                price: int = 10990) -> svc_mod.PlanConfirmResult:
+        """草稿 → 售价 → 确认发布（variations 单 Listing）。"""
+        return confirm_scenario(
+            self.store,
+            _publisher_ctx(),
+            plan_id=plan_id,
+            members=(make_member(sku, price=price, publish_quantity=quantity),),
+            price_amount=price,
+        )[0]
+
+
+def _queued_env(**kw: object) -> tuple[Harness, svc_mod.PlanConfirmResult]:
+    env = Harness(**kw)  # type: ignore[arg-type]
+    result = env.confirm()
+    return env, result
+
+
+# ---------------------------------------------------------------------------
+# 1. 成功发布
+# ---------------------------------------------------------------------------
+
+
+def test_worker_publishes_frozen_payload_and_confirms_everything() -> None:
+    env, result = _queued_env(on_hand={"sku-1": 10})
+    submission_id = result.submissions[0].submission_id
+    env.ledger.on_hand["sku-1"] = 10
+    assert env.worker.run_once() is True
+    submission = env.store.get_submission(submission_id)
+    job = env.store.get_job(result.jobs[0].job_id)
+    listing = env.store.get_listing("ml-main-01", submission.listing_key)
+    assert submission.status is ch.SubmissionStatus.SUCCEEDED
+    assert len(submission.attempts) == 1
+    attempt = submission.attempts[0]
+    assert attempt.kind is ch.AttemptKind.SEND
+    assert attempt.outcome is ch.AttemptOutcome.SUCCEEDED
+    assert job.status is ch.JobStatus.SUCCEEDED
+    # 成功后才确认占用与 Listing 外部 ID：
+    assert listing is not None
+    assert listing.external_listing_id == "EXT-1"
+    assert listing.members[0].external_variant_id == "EV-lst-plan-1-sku-1"
+    assert env.ledger.exposure("sku-1") == (5, 0)
+    # Adapter 收到与冻结完全一致的 payload（不重编译、不修改冻结 payload）：
+    name, acct, key, payload = env.adapter.calls[0]
+    assert name == "publish"
+    assert payload is not None and payload.payload_bytes == submission.payload.payload_bytes
+    # 不二次执行：
+    assert env.worker.run_once() is False
+    assert len(env.adapter.calls) == 1
+
+
+def test_worker_attempt_exchange_is_sanitized_public_structure() -> None:
+    env, result = _queued_env(on_hand={"sku-1": 10})
+    env.worker.run_once()
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    attempt = submission.attempts[0]
+    public = attempt.to_public()
+    # 公开结构不暴露 payload 正文，只给长度/哈希元数据。
+    assert "payload_bytes" not in public["exchange"]
+    body_public = public["exchange"]["request_body"]
+    assert body_public is not None and body_public["stored_sha256"] is not None
+    assert attempt.exchange.request_body is not None
+    assert submission.payload.payload_sha256  # hash 由内容计算
+
+
+def test_worker_sends_serial_per_sku_and_blocks_second_when_stock_runs_out() -> None:
+    env = Harness(on_hand={"sku-1": 8})
+    a = env.confirm(plan_id="plan-a")
+    b = env.confirm(plan_id="plan-b")
+    assert env.worker.run_once() is True  # A 成功（占用 5）
+    assert env.store.get_submission(a.submissions[0].submission_id).status \
+        is ch.SubmissionStatus.SUCCEEDED
+    assert env.ledger.exposure("sku-1") == (5, 0)
+    assert env.worker.run_once() is True  # B 门禁阻断（可分配 3 < 5）
+    b_sub = env.store.get_submission(b.submissions[0].submission_id)
+    assert b_sub.status is ch.SubmissionStatus.BLOCKED
+    assert "库存不足" in b_sub.blocked_reason
+    assert env.store.get_job(b.jobs[0].job_id).status is ch.JobStatus.CANCELED
+    # 只发出一次渠道写（B 未发送）。
+    assert len(env.adapter.calls) == 1
+
+
+def test_worker_update_operation_executes_via_adapter_update() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-up")
+    # 先完成一次成功发布以取得带外部 ID 的 Listing。
+    assert env.worker.run_once() is True
+    original = env.store.get_submission(result.submissions[0].submission_id)
+    listing = env.store.get_listing("ml-main-01", original.listing_key)
+    assert listing is not None and listing.external_listing_id == "EXT-1"
+    # 播种 UPDATE Submission + channel.update Job（走 store；无 Service 入口）。
+    payload = make_payload({"title": "Nuevo", "price_clp": 11990, "update": True})
+    draft = ch.Submission(
+        submission_id="sub-update-1",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01",
+        operation=ch.SubmissionOperation.UPDATE,
+        listing_key=original.listing_key,
+        payload=payload,
+        created_by=_PUBLISHER,
+        created_at=t(10),
+        plan_id=None,
+    )
+    queued = draft.queue(at=t(10))
+    env.store.save_submission(queued)
+    update_job = ch.Job(
+        job_id="sub-update-1.job.1",
+        job_type="channel.update",
+        submission_id="sub-update-1",
+        created_by=_PUBLISHER,
+        created_at=t(10),
+        status=ch.JobStatus.PENDING,
+    )
+    env.store.create_job(update_job)
+    assert env.worker.run_once() is True
+    updated = env.store.get_submission("sub-update-1")
+    assert updated.status is ch.SubmissionStatus.SUCCEEDED
+    call_names = [c[0] for c in env.adapter.calls]
+    assert "update" in call_names
+    # 更新不改变库存占用（没有额外占用写）。
+    assert env.ledger.exposure("sku-1") == (5, 0)
+    # Listing 外部 ID 未被覆盖。
+    assert env.store.get_listing("ml-main-01", original.listing_key).external_listing_id == "EXT-1"
+
+
+# ---------------------------------------------------------------------------
+# 2. 确定性顺序与取消/过期 Job
+# ---------------------------------------------------------------------------
+
+
+def test_worker_processes_pending_jobs_in_creation_order() -> None:
+    env = Harness(on_hand={"sku-1": 20})
+    a = env.confirm(plan_id="plan-1")
+    b = env.confirm(plan_id="plan-2")
+    assert env.worker.run_once() is True
+    assert env.worker.run_once() is True
+    keys = [c[2] for c in env.adapter.calls]
+    assert keys == [
+        env.store.get_submission(a.submissions[0].submission_id).listing_key,
+        env.store.get_submission(b.submissions[0].submission_id).listing_key,
+    ]
+    assert len(env.adapter.calls) == 2
+    assert env.worker.run_once() is False
+
+
+def test_worker_cancels_stale_pending_job_without_channel_call() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-stale")
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    # 用户取消 Submission（其 Job 本应一并取消；模拟陈旧 PENDING Job 残留）。
+    canceled = submission.cancel(reason="不再需要", by=_PUBLISHER, at=t(7))
+    env.store.save_submission(canceled, expected_status=ch.SubmissionStatus.QUEUED)
+    assert env.worker.run_once() is True
+    job = env.store.get_job(result.jobs[0].job_id)
+    assert job.status is ch.JobStatus.CANCELED
+    assert len(env.adapter.calls) == 0
+
+
+def test_worker_does_not_run_under_maintenance_read_only() -> None:
+    env = Harness(on_hand={"sku-1": 10}, gate=DenyWriteGate())
+    env.confirm(plan_id="plan-m")
+    assert env.worker.run_once() is False  # 维护期不领取任何 Job
+    assert env.store.next_pending_job() is not None  # Job 保持 PENDING
+    assert len(env.adapter.calls) == 0
+
+
+def test_worker_gate_does_not_modify_payload_or_plan_on_success() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-imm")
+    before_bytes = env.store.get_plan("plan-imm").frozen_payload.payload_bytes
+    submission_before = env.store.get_submission(result.submissions[0].submission_id)
+    payload_before = submission_before.payload.payload_bytes
+    env.worker.run_once()
+    plan = env.store.get_plan("plan-imm")
+    assert plan.status is ch.ListingPlanStatus.CONFIRMED
+    assert plan.frozen_payload.payload_bytes == before_bytes
+    assert env.store.get_submission(result.submissions[0].submission_id).payload.payload_bytes \
+        == payload_before
+
+
+# ---------------------------------------------------------------------------
+# 3. 对账（只读）与崩溃恢复
+# ---------------------------------------------------------------------------
+
+
+def _make_unknown(env: Harness, submission: ch.Submission, at_claim: int, at_final: int) -> ch.Submission:
+    """模拟 Worker 结果 UNKNOWN（SEND/UNKNOWN Attempt + 保留安全占用）并落库。"""
+    sending = submission.send_started(at=t(at_claim))
+    env.store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    (job,) = env.store.list_jobs_for_submission(submission.submission_id)
+    env.store.save_job(job.start(at=t(at_claim)), expected_status=ch.JobStatus.PENDING)
+    attempt = ch.SubmissionAttempt(
+        attempt_id=f"{submission.submission_id}.att.1",
+        submission_id=submission.submission_id,
+        sequence=1,
+        kind=ch.AttemptKind.SEND,
+        outcome=ch.AttemptOutcome.UNKNOWN,
+        started_at=t(at_claim),
+        finished_at=t(at_final),
+        exchange=ch.SanitizedExchange(request_headers={}, occurred_at=t(at_final)),
+        uncertain_reason=ch.UncertainReason.TIMEOUT,
+    )
+    unknown = sending.mark_unknown(attempt)
+    env.store.finalize_execution(
+        submission=unknown, job=env.store.get_job(job.job_id).mark_unknown(at=t(at_final))
+    )
+    # UNKNOWN 结果保留安全占用（publish 方向；与 Worker 语义一致）。
+    plan = env.store.get_plan(submission.plan_id) if submission.plan_id else None
+    if submission.operation is ch.SubmissionOperation.PUBLISH and plan is not None:
+        occupancy = FakeOccupancyPort(env.ledger)
+        for member in plan.members:
+            occupancy.mark_unknown_exposure(
+                member.internal_sku, submission.channel_account_key,
+                member.required_base_units, at=t(at_final),
+            )
+    return env.store.get_submission(submission.submission_id)
+
+
+def test_worker_never_auto_resends_unknown() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-un")
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    _make_unknown(env, submission, at_claim=6, at_final=7)
+    assert env.store.get_submission(submission.submission_id).status is ch.SubmissionStatus.UNKNOWN
+    # UNKNOWN 不自动重发：任何 run_once 都不再调用 Adapter。
+    assert env.worker.run_once() is False
+    assert len(env.adapter.calls) == 0
+    # 只能显式只读对账（Viewer channel.sync）生成 reconcile Job：
+    action = env.svc.reconcile_submission(_viewer_ctx(),
+                                          submission_id=submission.submission_id, at=t(8))
+    assert action.submission.status is ch.SubmissionStatus.RECONCILING
+    assert any(j.job_type == "channel.reconcile" and j.status is ch.JobStatus.PENDING
+               for j in action.jobs)
+
+
+def test_worker_reconcile_found_confirms_and_backfills() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-rc")
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    _make_unknown(env, submission, at_claim=6, at_final=7)
+    env.svc.reconcile_submission(_viewer_ctx(), submission_id=submission.submission_id, at=t(8))
+    # 渠道查询确认目标存在 → SUCCEEDED；外部 ID 回填；未知占用转确认。
+    env.worker.run_once()
+    reconciled = env.store.get_submission(submission.submission_id)
+    assert reconciled.status is ch.SubmissionStatus.SUCCEEDED
+    assert reconciled.attempts[-1].kind is ch.AttemptKind.RECONCILE
+    listing = env.store.get_listing("ml-main-01", submission.listing_key)
+    assert listing is not None and listing.external_listing_id == "EXT-1"
+    assert env.ledger.exposure("sku-1") == (5, 0)  # unknown 5 → confirmed 5
+    # 对账后无新的 SEND 尝试：
+    assert reconciled.attempts[-1].kind is ch.AttemptKind.RECONCILE
+
+
+def test_worker_reconcile_not_found_marks_failed() -> None:
+    env = Harness(on_hand={"sku-1": 10},
+                  adapter=AdapterHarness(on_status=ListingStatusResult(
+                      found=False, external_listing_id="EXT-1", observed_at=t(9))))
+    result = env.confirm(plan_id="plan-rc2")
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    _make_unknown(env, submission, at_claim=6, at_final=7)
+    env.svc.reconcile_submission(_viewer_ctx(), submission_id=submission.submission_id, at=t(8))
+    env.worker.run_once()
+    failed = env.store.get_submission(submission.submission_id)
+    assert failed.status is ch.SubmissionStatus.FAILED
+    assert failed.attempts[-1].kind is ch.AttemptKind.RECONCILE
+    assert failed.attempts[-1].outcome is ch.AttemptOutcome.FAILED
+    # 未知占用保留（对账失败不自动释放），可人工重提：
+    assert env.ledger.exposure("sku-1") == (0, 5)
+
+
+def test_worker_recovery_fails_safe_to_unknown_and_never_replays_write() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-crash")
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    # 崩溃现场：Job RUNNING + Submission SENDING（渠道写结果未知）。
+    sending = submission.send_started(at=t(6))
+    env.store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    (job,) = env.store.list_jobs_for_submission(submission.submission_id)
+    env.store.save_job(job.start(at=t(6)), expected_status=ch.JobStatus.PENDING)
+    # 重启恢复：不重放发送，fail-safe 为 UNKNOWN + 安全占用。
+    assert env.worker.recover() == 1
+    recovered_sub = env.store.get_submission(submission.submission_id)
+    recovered_job = env.store.get_job(job.job_id)
+    assert recovered_sub.status is ch.SubmissionStatus.UNKNOWN
+    assert recovered_sub.attempts[-1].uncertain_reason is ch.UncertainReason.RESPONSE_LOST
+    assert recovered_job.status is ch.JobStatus.UNKNOWN
+    assert env.ledger.exposure("sku-1") == (0, 5)
+    assert len(env.adapter.calls) == 0
+    # 恢复后 run_once 不会再次发送：
+    assert env.worker.run_once() is False
+
+
+def test_worker_recovery_of_interrupted_reconcile_marks_needs_review() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-rc3")
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    _make_unknown(env, submission, at_claim=6, at_final=7)
+    env.svc.reconcile_submission(_viewer_ctx(), submission_id=submission.submission_id, at=t(8))
+    (reconcile_job,) = [j for j in env.store.list_jobs_for_submission(submission.submission_id)
+                        if j.job_type == "channel.reconcile"]
+    reconciling = env.store.get_submission(submission.submission_id)
+    assert reconciling.status is ch.SubmissionStatus.RECONCILING
+    env.store.save_job(reconcile_job.start(at=t(8)), expected_status=ch.JobStatus.PENDING)
+    assert env.worker.recover() == 1
+    final_sub = env.store.get_submission(submission.submission_id)
+    final_job = env.store.get_job(reconcile_job.job_id)
+    assert final_sub.status is ch.SubmissionStatus.NEEDS_REVIEW
+    assert final_sub.needs_review_reason
+    assert final_job.status is ch.JobStatus.UNKNOWN
+    assert len(env.adapter.calls) == 0
+
+
+def test_worker_reconcile_unknown_result_needs_human_review() -> None:
+    env = Harness(on_hand={"sku-1": 10},
+                  adapter=AdapterHarness(on_status=TimeoutError("still unknown")))
+    result = env.confirm(plan_id="plan-rc4")
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    _make_unknown(env, submission, at_claim=6, at_final=7)
+    env.svc.reconcile_submission(_viewer_ctx(), submission_id=submission.submission_id, at=t(8))
+    env.worker.run_once()
+    final_sub = env.store.get_submission(submission.submission_id)
+    assert final_sub.status is ch.SubmissionStatus.NEEDS_REVIEW
+    assert final_sub.attempts[-1].kind is ch.AttemptKind.RECONCILE
+    assert final_sub.attempts[-1].outcome is ch.AttemptOutcome.UNKNOWN
+    assert final_sub.attempts[-1].uncertain_reason is ch.UncertainReason.RECONCILE_UNRESOLVED
+    # 占用保留未知暴露（不自动释放/不自动重发）。
+    assert env.ledger.exposure("sku-1") == (0, 5)
+
+
+def test_worker_requeue_after_gate_fix_executes() -> None:
+    env = Harness(on_hand={"sku-1": 2})
+    result = env.confirm(plan_id="plan-rqfix")
+    submission_id = result.submissions[0].submission_id
+    env.worker.run_once()
+    assert env.store.get_submission(submission_id).status is ch.SubmissionStatus.BLOCKED
+    # 用户补充库存后显式「重新检查并执行」（生成新 Job；不自动重试）。
+    env.ledger.on_hand["sku-1"] = 10
+    action = env.svc.requeue_submission(_publisher_ctx(), submission_id=submission_id, at=t(8))
+    assert action.submission.status is ch.SubmissionStatus.QUEUED
+    assert any(j.status is ch.JobStatus.PENDING for j in action.jobs)
+    assert env.worker.run_once() is True
+    submission = env.store.get_submission(submission_id)
+    assert submission.status is ch.SubmissionStatus.SUCCEEDED
+    assert env.ledger.exposure("sku-1") == (5, 0)
+    # payload 仍为冻结原样（门禁/重执行从不修改冻结 payload）。
+    assert submission.payload.payload_sha256 == env.store.get_plan("plan-rqfix").frozen_payload.payload_sha256
+
+
+# ---------------------------------------------------------------------------
+# 4. 取消竞态与状态机护栏
+# ---------------------------------------------------------------------------
+
+
+def test_canceled_queued_submission_is_not_sent() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-cx")
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    action = env.svc.cancel_submission(_publisher_ctx(),
+                                       submission_id=submission.submission_id,
+                                       reason="用户决定", at=t(7))
+    assert action.submission.status is ch.SubmissionStatus.CANCELED
+    assert all(j.status is ch.JobStatus.CANCELED for j in action.jobs)
+    # 取消后 Worker 无任何可执行项：
+    assert env.worker.run_once() is False
+    assert len(env.adapter.calls) == 0
+
+
+def test_worker_skips_sending_for_unknown_job_type_by_canceling() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    submission_id = "sub-unknown-type"
+    draft = ch.Submission(
+        submission_id=submission_id,
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01",
+        operation=ch.SubmissionOperation.PUBLISH,
+        listing_key="lst-x",
+        payload=make_payload(),
+        created_by=_PUBLISHER,
+        created_at=t(1),
+    )
+    queued = draft.queue(at=t(1))
+    env.store.save_submission(queued)
+    weird = ch.Job(
+        job_id=f"{submission_id}.job.1",
+        job_type="channel.unknown",
+        submission_id=submission_id,
+        created_by=_PUBLISHER,
+        created_at=t(1),
+        status=ch.JobStatus.PENDING,
+    )
+    env.store.create_job(weird)
+    assert env.worker.run_once() is True
+    assert env.store.get_job(weird.job_id).status is ch.JobStatus.CANCELED
+    assert len(env.adapter.calls) == 0

@@ -1,0 +1,467 @@
+"""S6-04B Worker 故障矩阵测试（fake Adapter/Repository；禁止真实 API）。
+
+覆盖（代表性正反例，不做 fuzz）：
+
+- 已分类明确失败：4xx（SKU/Listing 局部）→ Submission FAILED（Attempt 携带安全
+  ChannelError）、占用/Listing 零变化；全局失败（鉴权/限流/5xx channel_unavailable）
+  → 当前 FAILED 且同计划其它未发送项 BLOCKED（Job 取消）。
+- 不确定传输 → UNKNOWN（安全占用保留、不自动重发）：超时 / 连接断开 / 响应解析
+  失败 / 响应丢失；Adapter 异常携带 ``reason`` token 与厂商镜像 token
+  （disconnect / malformed_response）；无法识别异常 fail-safe UNKNOWN。
+- Adapter 返回非法结果（契约违约）→ UNKNOWN（response_parse_failed）。
+- 发送前门禁阻断（零渠道调用）：账号停用（含同账号其它 QUEUED 项 BLOCKED）、
+  售价变化（计划 → blocked_price_changed、同计划 QUEUED 项 BLOCKED）、库存不足、
+  库存来源不可用、payload 哈希不一致。
+- 崩溃恢复：SENDING 未确认写不重放 → UNKNOWN + 安全占用；恢复后无自动发送。
+- ``classify_execution_failure`` 纯分类矩阵（Worker ↔ Adapter 接缝）。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+import commerce_ops.application.channel as ch
+from commerce_ops.application.channel.attempts import UncertainReason
+from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
+from commerce_ops.application.contracts.errors import (
+    InvalidStateError,
+    PermissionDeniedError,
+)
+from commerce_ops.worker import (
+    ExecutionDecision,
+    SendBlockReason,
+    classify_execution_failure,
+)
+from commerce_ops.worker.channel import (
+    AttemptOutcome,
+    build_attempt_exchange,
+    evaluate_send_gate,
+)
+from commerce_ops.application.contracts import Capability, Role, Source, capabilities_for_role
+from test_channel_services import (
+    AllowWriteGate,
+    FakeAvailabilityPort,
+    FakeChannelStore,
+    FakeOccupancyPort,
+    LedgerInventory,
+    ctx_with_capabilities,
+    make_account,
+    make_content,
+    make_member,
+    make_payload,
+    make_store_with_account,
+    validated_plan,
+    t,
+)
+from test_channel_worker import (
+    AdapterHarness,
+    ChannelWorker,
+    Harness,
+    _PUBLISHER,
+    _viewer_ctx,
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. 已分类明确失败 → FAILED
+# ---------------------------------------------------------------------------
+
+
+def _local_failure(kind: ch.ChannelFailureKind = ch.ChannelFailureKind.LISTING) -> Exception:
+    return _RaisedFailure(ChannelError(kind=kind, message="channel rejected the item",
+                                       code="ERR-4xx", occurred_at=t(7)))
+
+
+class _RaisedFailure(Exception):
+    """Adapter 抛出的已分类失败：携带合同 ``ChannelError``（Paris 风格接缝）。"""
+
+    def __init__(self, channel_error: ChannelError) -> None:
+        super().__init__("channel failure")
+        self.channel_error = channel_error
+
+
+def test_explicit_local_failure_marks_failed_without_occupancy_change() -> None:
+    env = Harness(on_hand={"sku-1": 10},
+                  adapter=AdapterHarness(on_publish=_local_failure(ChannelFailureKind.SKU)))
+    result = env.confirm(plan_id="plan-f1")
+    submission_id = result.submissions[0].submission_id
+    env.worker.run_once()
+    submission = env.store.get_submission(submission_id)
+    job = env.store.get_job(result.jobs[0].job_id)
+    assert submission.status is ch.SubmissionStatus.FAILED
+    assert submission.attempts[-1].outcome is AttemptOutcome.FAILED
+    assert submission.attempts[-1].error.kind is ChannelFailureKind.SKU
+    assert job.status is ch.JobStatus.FAILED
+    # 明确失败：占用零变化、Listing 外部 ID 不回填。
+    assert env.ledger.exposure("sku-1") == (0, 0)
+    assert env.store.get_listing("ml-main-01", submission.listing_key).external_listing_id is None
+    # 系统不自动重试（FAILED 只能显式重提生成新 Submission）。
+    assert env.worker.run_once() is False
+
+
+def test_global_failure_blocks_plan_siblings_but_keeps_them_recoverable() -> None:
+    # 双 SKU 每 SKU 独立 Listing（同计划多 Submission）——全局失败停止全部未发送项。
+    from test_channel_services import confirm_scenario
+
+    store = make_store_with_account()
+    ledger = LedgerInventory({"sku-1": 20, "sku-2": 20})
+    pub = ctx_with_capabilities(
+        Capability.READ, Capability.CHANNEL_SYNC, Capability.PRODUCT_WRITE,
+        Capability.PRICING_WRITE, Capability.CHANNEL_PUBLISH, actor=_PUBLISHER,
+    )
+    confirmed = confirm_scenario(
+        store, pub, plan_id="plan-g1", mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=(make_member("sku-1"), make_member("sku-2")),
+    )[0]
+    subs = {s.listing_key: s for s in confirmed.submissions}
+    adapter = AdapterHarness(on_publish=_local_failure(ChannelFailureKind.CHANNEL_UNAVAILABLE))
+    worker = ChannelWorker(
+        store=store,
+        adapters={ch.Channel.MERCADO_LIBRE: adapter},
+        availability=FakeAvailabilityPort(ledger),
+        occupancy=FakeOccupancyPort(ledger),
+        write_gate=AllowWriteGate(),
+        clock=lambda: t(6),
+    )
+    assert worker.run_once() is True  # 第一个 Submission：全局失败 → FAILED
+    first = store.get_submission(subs["lst-plan-g1-sku-1"].submission_id)
+    assert first.status is ch.SubmissionStatus.FAILED
+    # 同计划第二个 QUEUED 项被全局失败 BLOCKED（保留历史，用户可决定继续/取消）。
+    second = store.get_submission(subs["lst-plan-g1-sku-2"].submission_id)
+    assert second.status is ch.SubmissionStatus.BLOCKED
+    assert second.blocked_reason and "channel" in second.blocked_reason
+    second_jobs = [j for j in store.list_jobs_for_submission(second.submission_id)]
+    assert any(j.status is ch.JobStatus.CANCELED for j in second_jobs)
+    assert len(adapter.calls) == 1  # 未对第二个 Submission 发任何渠道写
+
+
+def test_exception_carries_paris_style_channel_error() -> None:
+    error = ChannelError(kind=ChannelFailureKind.AUTHENTICATION,
+                         message="credential rejected", code="401", occurred_at=t(7))
+    decision = classify_execution_failure(_RaisedFailure(error))
+    assert decision.outcome is AttemptOutcome.FAILED
+    assert decision.error is not None and decision.error.kind is ChannelFailureKind.AUTHENTICATION
+    assert decision.error.is_global
+
+
+# ---------------------------------------------------------------------------
+# 2. 不确定传输 → UNKNOWN（不自动重发，保留安全占用）
+# ---------------------------------------------------------------------------
+
+
+class _MarketMirrorFailure(Exception):
+    """厂商镜像形态：异常自身直接暴露 kind/message（Mercado 风格接缝）。"""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+class _ReasonCarrying(Exception):
+    """不确定传输：携带 ``reason`` token 的异常。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"uncertain: {reason}")
+        self.reason = reason
+
+
+@pytest.mark.parametrize(
+    "exc,expected_reason",
+    [
+        (TimeoutError("timeout"), UncertainReason.TIMEOUT),
+        (ConnectionResetError("dropped"), UncertainReason.CONNECTION_DROPPED),
+        (_ReasonCarrying("timeout"), UncertainReason.TIMEOUT),
+        (_ReasonCarrying("connection_dropped"), UncertainReason.CONNECTION_DROPPED),
+        # 厂商镜像 token 映射到冻结 token：
+        (_ReasonCarrying("disconnect"), UncertainReason.CONNECTION_DROPPED),
+        (_ReasonCarrying("malformed_response"), UncertainReason.RESPONSE_PARSE_FAILED),
+        (_ReasonCarrying("response_lost"), UncertainReason.RESPONSE_LOST),
+        (json.JSONDecodeError("bad json", "doc", 0), UncertainReason.RESPONSE_PARSE_FAILED),
+        (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"), UncertainReason.RESPONSE_PARSE_FAILED),
+        # 无法识别 → fail-safe UNKNOWN（response_lost）：
+        (RuntimeError("boom"), UncertainReason.RESPONSE_LOST),
+        (ValueError("weird"), UncertainReason.RESPONSE_LOST),
+    ],
+)
+def test_classify_execution_failure_matrix(
+    exc: BaseException, expected_reason: UncertainReason
+) -> None:
+    decision = classify_execution_failure(exc)
+    assert decision.outcome is AttemptOutcome.UNKNOWN
+    assert decision.uncertain_reason is expected_reason
+    assert decision.error is None
+
+
+def test_unknown_outcome_keeps_safe_occupancy_and_no_auto_resend() -> None:
+    env = Harness(on_hand={"sku-1": 10},
+                  adapter=AdapterHarness(on_publish=TimeoutError("timed out")))
+    result = env.confirm(plan_id="plan-u1")
+    submission_id = result.submissions[0].submission_id
+    env.worker.run_once()
+    submission = env.store.get_submission(submission_id)
+    job = env.store.get_job(result.jobs[0].job_id)
+    assert submission.status is ch.SubmissionStatus.UNKNOWN
+    assert submission.attempts[-1].uncertain_reason is UncertainReason.TIMEOUT
+    assert job.status is ch.JobStatus.UNKNOWN
+    # 不确定结果保留安全占用（未知暴露，禁止自动释放/自动重发）。
+    assert env.ledger.exposure("sku-1") == (0, 5)
+    assert env.worker.run_once() is False  # 不自动重试
+    assert len(env.adapter.calls) == 1
+
+
+def test_connection_dropped_and_parse_failed_end_to_end() -> None:
+    for exc in (ConnectionResetError("reset"), json.JSONDecodeError("x", "y", 0)):
+        env = Harness(on_hand={"sku-1": 10}, adapter=AdapterHarness(on_publish=exc))
+        result = env.confirm(plan_id=f"plan-{type(exc).__name__}")
+        env.worker.run_once()
+        submission = env.store.get_submission(result.submissions[0].submission_id)
+        assert submission.status is ch.SubmissionStatus.UNKNOWN
+        assert submission.attempts[-1].outcome is AttemptOutcome.UNKNOWN
+        assert submission.attempts[-1].uncertain_reason is not None
+
+
+def test_adapter_invalid_result_is_uncertain() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-badret")
+    submission_id = result.submissions[0].submission_id
+
+    class WrongResultAdapter(AdapterHarness):
+        def publish(self, account: object, listing: object, payload: object) -> object:
+            self.calls.append(("publish", "ml-main-01", "badret", payload))
+            return {"not": "a publish result"}  # 契约违约：非法返回形态
+
+    adapter = WrongResultAdapter()
+    worker = ChannelWorker(
+        store=env.store,
+        adapters={ch.Channel.MERCADO_LIBRE: adapter},
+        availability=FakeAvailabilityPort(env.ledger),
+        occupancy=FakeOccupancyPort(env.ledger),
+        write_gate=AllowWriteGate(),
+        clock=lambda: t(60),
+    )
+    worker.run_once()
+    submission = env.store.get_submission(submission_id)
+    assert submission.status is ch.SubmissionStatus.UNKNOWN
+    assert submission.attempts[-1].uncertain_reason is UncertainReason.RESPONSE_PARSE_FAILED
+    assert env.ledger.exposure("sku-1") == (0, 5)  # 非法结果同样保留安全占用
+
+
+# ---------------------------------------------------------------------------
+# 3. 发送前门禁阻断（零渠道调用）
+# ---------------------------------------------------------------------------
+
+
+def test_gate_account_disabled_blocks_submission_without_channel_call() -> None:
+    # 账号停用后 Service 拒绝新建（此处直接播种既有已确认状态模拟存量数据）。
+    store = FakeChannelStore().seed(make_account(status=ch.ChannelAccountStatus.DISABLED))
+    ledger = LedgerInventory({"sku-1": 10})
+    plan = validated_plan(plan_id="plan-dis")
+    frozen = ch.freeze_payload({"title": "P", "price_clp": 10990, "publish": True},
+                               payload_schema_version="mercado.publish.v1", frozen_at=t(1))
+    confirmed = plan.confirm(frozen, by=_PUBLISHER, at=t(2))
+    store.save_plan(confirmed, expected_status=ch.ListingPlanStatus.DRAFT)
+    from commerce_ops.application.channel.listings import ListingMember
+
+    store.save_listing(ch.ChannelListing(
+        listing_key="lst-plan-dis",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01",
+        listing_mode=confirmed.listing_mode,
+        members=(ListingMember(
+            member_key="lst-plan-dis-sku-1",
+            product_key=confirmed.product_key,
+            variant_key="var-sku-1",
+            internal_sku="sku-1",
+        ),),
+        product_key=confirmed.product_key,
+        source_revision_id=confirmed.source_revision_id,
+        created_from_plan_id="plan-dis",
+        created_by=_PUBLISHER,
+        created_at=t(1),
+    ))
+    submission = ch.Submission(
+        submission_id="sub-dis",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01",
+        operation=ch.SubmissionOperation.PUBLISH,
+        listing_key="lst-plan-dis",
+        payload=frozen,
+        created_by=_PUBLISHER,
+        created_at=t(1),
+        plan_id="plan-dis",
+        source_revision_id=confirmed.source_revision_id,
+    ).queue(at=t(2))
+    store.save_submission(submission)
+    store.create_job(ch.Job(
+        job_id="sub-dis.job.1", job_type="channel.publish", submission_id="sub-dis",
+        created_by=_PUBLISHER, created_at=t(2), status=ch.JobStatus.PENDING,
+    ))
+    adapter = AdapterHarness()
+    worker = ChannelWorker(
+        store=store,
+        adapters={ch.Channel.MERCADO_LIBRE: adapter},
+        availability=FakeAvailabilityPort(ledger),
+        occupancy=FakeOccupancyPort(ledger),
+        write_gate=AllowWriteGate(),
+        clock=lambda: t(6),
+    )
+    assert worker.run_once() is True
+    blocked = store.get_submission("sub-dis")
+    assert blocked.status is ch.SubmissionStatus.BLOCKED
+    assert "停用" in blocked.blocked_reason
+    assert store.get_job("sub-dis.job.1").status is ch.JobStatus.CANCELED
+    assert len(adapter.calls) == 0
+    assert ledger.exposure("sku-1") == (0, 0)
+
+
+def test_gate_stock_unavailable_blocks_without_channel_call() -> None:
+    env = Harness(on_hand={"sku-1": 2})
+    result = env.confirm(plan_id="plan-stock")
+    submission_id = result.submissions[0].submission_id
+    env.worker.run_once()
+    submission = env.store.get_submission(submission_id)
+    job = env.store.get_job(result.jobs[0].job_id)
+    assert submission.status is ch.SubmissionStatus.BLOCKED
+    assert submission.blocked_reason and "库存不足" in submission.blocked_reason
+    assert job.status is ch.JobStatus.CANCELED
+    assert len(env.adapter.calls) == 0
+    assert env.ledger.exposure("sku-1") == (0, 0)
+
+
+def test_gate_price_changed_blocks_submission_and_marks_plan() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-price")
+    # Editor 改价（确认后售价变化）：
+    from test_channel_worker import _editor_ctx
+
+    env.svc.set_channel_price(_editor_ctx(), channel_account_key="ml-main-01",
+                              internal_sku="sku-1", amount=12990, occurred_at=t(6))
+    env.worker.run_once()
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    plan = env.store.get_plan("plan-price")
+    assert submission.status is ch.SubmissionStatus.BLOCKED
+    assert submission.blocked_reason and "售价发生变化" in submission.blocked_reason
+    assert plan.status is ch.ListingPlanStatus.BLOCKED_PRICE_CHANGED
+    assert len(env.adapter.calls) == 0
+    # 原计划不被修改、不记为失败；可克隆为新草稿重新确认（服务层语义）。
+
+
+def test_gate_inventory_unavailable_blocks_when_port_raises() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-avail")
+
+    class BrokenAvailability(FakeAvailabilityPort):
+        def check_available_units(self, internal_sku: str) -> object:
+            raise RuntimeError("inventory source down")
+
+    worker = ChannelWorker(
+        store=env.store,
+        adapters={ch.Channel.MERCADO_LIBRE: env.adapter},
+        availability=BrokenAvailability(env.ledger),  # type: ignore[arg-type]
+        occupancy=FakeOccupancyPort(env.ledger),
+        write_gate=AllowWriteGate(),
+        clock=lambda: t(6),
+    )
+    worker.run_once()
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    assert submission.status is ch.SubmissionStatus.BLOCKED
+    assert submission.blocked_reason and "库存可用性查询失败" in submission.blocked_reason
+    assert len(env.adapter.calls) == 0
+
+
+def test_gate_payload_hash_mismatch_blocks_without_send() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-ph")
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    # 数据完整性漂移：Submission payload 与计划冻结内容不一致（只读播种）。
+    drifted = ch.Submission(
+        submission_id=submission.submission_id,
+        channel=submission.channel,
+        channel_account_key=submission.channel_account_key,
+        operation=submission.operation,
+        listing_key=submission.listing_key,
+        payload=make_payload({"title": "Drifted", "publish": True}),
+        created_by=submission.created_by,
+        created_at=submission.created_at,
+        plan_id=submission.plan_id,
+        source_revision_id=submission.source_revision_id,
+        status=ch.SubmissionStatus.QUEUED,
+        queued_at=t(3),
+    )
+    env.store.save_submission(drifted)  # 直接覆盖（测试播种）
+    env.worker.run_once()
+    final_sub = env.store.get_submission(submission.submission_id)
+    assert final_sub.status is ch.SubmissionStatus.BLOCKED
+    assert "payload" in final_sub.blocked_reason
+    assert len(env.adapter.calls) == 0
+
+
+def test_gate_reasons_map_to_stable_scope_and_labels() -> None:
+    from commerce_ops.worker import SendBlockReason, SendGateScope
+
+    blocked = evaluate_send_gate(
+        account=make_account(status=ch.ChannelAccountStatus.DISABLED),
+        submission=ch.Submission(
+            submission_id="s1", channel=ch.Channel.MERCADO_LIBRE,
+            channel_account_key="ml-main-01", operation=ch.SubmissionOperation.PUBLISH,
+            listing_key="lst", payload=make_payload(), created_by="a", created_at=t(1),
+            status=ch.SubmissionStatus.QUEUED, queued_at=t(2),
+        ),
+    )
+    assert blocked is not None
+    assert blocked.reason is SendBlockReason.ACCOUNT_DISABLED
+    assert blocked.scope is SendGateScope.ACCOUNT
+    assert blocked.label  # 安全说明非空
+
+
+# ---------------------------------------------------------------------------
+# 4. 崩溃恢复 / 状态机护栏
+# ---------------------------------------------------------------------------
+
+
+def test_recovery_never_replays_unconfirmed_send() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-recover")
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    # 崩溃现场（claim 后、渠道结果未知）：
+    sending = submission.send_started(at=t(6))
+    env.store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    (job,) = env.store.list_jobs_for_submission(submission.submission_id)
+    env.store.save_job(job.start(at=t(6)), expected_status=ch.JobStatus.PENDING)
+    assert env.worker.recover() == 1
+    recovered = env.store.get_submission(submission.submission_id)
+    assert recovered.status is ch.SubmissionStatus.UNKNOWN
+    assert recovered.attempts[-1].uncertain_reason is UncertainReason.RESPONSE_LOST
+    assert env.ledger.exposure("sku-1") == (0, 5)
+    assert len(env.adapter.calls) == 0
+    # 恢复后不再产生任何新发送；UNKNOWN 只能走只读对账。
+    assert env.worker.run_once() is False
+    action = env.svc.reconcile_submission(_viewer_ctx(),
+                                          submission_id=submission.submission_id, at=t(8))
+    assert any(j.job_type == "channel.reconcile" for j in action.jobs)
+
+
+def test_attempt_exchange_never_carries_payload_content_publicly() -> None:
+    payload = make_payload({"title": "Sensitive Title", "publish": True, "extra": 1})
+    exchange = build_attempt_exchange(payload, at=t(5), request_id="req-1")
+    assert exchange.request_body is not None
+    public = exchange.to_public()
+    serialized = str(public)
+    assert "Sensitive Title" not in serialized
+    # 公开结构只含 body 元数据（kind/长度/哈希），不含正文内容。
+    body = public["request_body"]
+    assert set(body) == {"original_byte_length", "kind", "redacted",
+                         "stored_byte_length", "stored_sha256"}
+
+
+def test_classified_failure_never_leaks_exception_content() -> None:
+    err = ChannelError(kind=ChannelFailureKind.RATE_LIMIT, message="too many requests",
+                       code="429", details={"retry_after": 5}, occurred_at=t(7))
+    decision = classify_execution_failure(_RaisedFailure(err))
+    assert decision.outcome is AttemptOutcome.FAILED
+    public = decision.error.to_public()
+    assert public["kind"] == "rate_limit" and public["code"] == "429"
+    assert "secret" not in str(public)

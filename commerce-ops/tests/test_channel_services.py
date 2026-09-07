@@ -1,0 +1,1223 @@
+"""S6-04B 渠道 Application Service 测试（fake Ports；无 IO / 无网络）。
+
+覆盖（代表性正反例，不做 fuzz）：
+
+- 能力门禁：Viewer 只读 / sync 可对账但不可发布；Editor 可草稿+售价但不可
+  confirm/cancel/requeue/resubmit/clone；Publisher/Admin 可全部生产动作；
+  缺 channel.sync 的上下文不可对账（后端强制 Capability）。
+- 维护只读门禁：全部写命令在**任何 store IO 前**被 ``DenyWriteGate`` 拒绝。
+- 创建/编辑草稿：持久化、同 plan_id 同内容幂等重放、内容漂移 Conflict。
+- 确认发布：Plan → CONFIRMED + Listing（按组合方式派生）+ QUEUED Submission +
+  PENDING Job 全部持久化（两组合方式）；同 payload 重放幂等（不产生第二个 Job）、
+  payload 漂移 Conflict。
+- 取消：Submission 取消只允许 confirmed/queued/blocked（→ canceled + PENDING Job
+  取消）；sending/unknown/succeeded 不可取消；多 Submission 计划 PARTIALLY_CANCELED。
+- requeue/resubmit/reconcile：BLOCKED→QUEUED + 新 Job；FAILED/NEEDS_REVIEW →
+  新 Submission + Job（旧记录保持终态）；UNKNOWN→RECONCILING + reconcile Job。
+- 查询服务：只读、NotFound、坏 store 行 fail-closed。
+
+本文件同时提供 worker 测试复用的 fake 存储/Port/夹具（``FakeChannelStore`` /
+``LedgerInventory`` / ``FakeAvailabilityPort`` / ``FakeOccupancyPort`` /
+``AllowWriteGate`` / ``DenyWriteGate`` 及 DTO 构建 helper），供
+``test_channel_worker.py`` / ``test_channel_worker_faults.py`` 导入。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from collections.abc import Sequence
+
+import pytest
+
+import commerce_ops.application.channel as ch
+from commerce_ops.application.channel import services as svc_mod
+from commerce_ops.application.channel.services import (
+    CHANNEL_WRITE_OPERATION,
+    ChannelCommandService,
+    ChannelQueryService,
+    ChannelWriteGate,
+)
+from commerce_ops.application.contracts import (
+    Capability,
+    ExecutionContext,
+    Role,
+    Source,
+    capabilities_for_role,
+)
+from commerce_ops.application.contracts.errors import (
+    ConflictError,
+    InvalidArgumentError,
+    InvalidStateError,
+    NotFoundError,
+    PermissionDeniedError,
+)
+from commerce_ops.worker.channel import PublishOccupancyPort
+
+# ---------------------------------------------------------------------------
+# 时间 / 上下文 / DTO 夹具
+# ---------------------------------------------------------------------------
+
+
+def t(seconds: int = 0) -> dt.datetime:
+    base = dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
+    return base + dt.timedelta(seconds=seconds)
+
+
+def ctx_for(role: Role, actor: str = "actor-1") -> ExecutionContext:
+    return ExecutionContext(
+        actor=actor,
+        source=Source.WEB,
+        capabilities=capabilities_for_role(role),
+        idempotency_key=f"idem-{actor}",
+    )
+
+
+def ctx_with_capabilities(*capabilities: Capability, actor: str = "actor-2") -> ExecutionContext:
+    return ExecutionContext(
+        actor=actor,
+        source=Source.WEB,
+        capabilities=frozenset(capabilities),
+        idempotency_key=f"idem-{actor}",
+    )
+
+
+def make_account(
+    channel: ch.Channel = ch.Channel.MERCADO_LIBRE,
+    key: str = "ml-main-01",
+    status: ch.ChannelAccountStatus = ch.ChannelAccountStatus.ENABLED,
+) -> ch.ChannelAccount:
+    return ch.ChannelAccount(
+        channel=channel,
+        channel_account_key=key,
+        display_name="Tienda Principal",
+        credential_ref="cred-ref-001",
+        status=status,
+        config_profile={"listing_type_id": "gold_pro"},
+        created_at=t(0),
+    )
+
+
+def make_payload(doc: object | None = None) -> ch.FrozenPayload:
+    if doc is None:
+        doc = {"title": "Polerón Azul", "price_clp": 10990, "publish": True}
+    return ch.freeze_payload(doc, payload_schema_version="mercado.publish.v1", frozen_at=t(1))
+
+
+def make_content(**overrides: object) -> ch.ListingContent:
+    defaults: dict[str, object] = {
+        "category_id": "MLU465187",
+        "title": "Polerón Niño Azul",
+        "description": "Polerón de algodón",
+        "attributes": {"color": "azul"},
+    }
+    defaults.update(overrides)
+    return ch.ListingContent(**defaults)  # type: ignore[arg-type]
+
+
+def make_member(sku: str = "sku-1", price: int = 10990, quantity: int = 5, **kw: object) -> ch.PlanMember:
+    defaults: dict[str, object] = {
+        "internal_sku": sku,
+        "variant_key": f"var-{sku}",
+        "price_clp": price,
+        "publish_quantity": quantity,
+        "units_per_sale": 1,
+    }
+    defaults.update(kw)
+    return ch.PlanMember(**defaults)  # type: ignore[arg-type]
+
+
+def validated_plan(
+    plan_id: str = "plan-1",
+    mode: ch.ListingMode = ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+    account_key: str = "ml-main-01",
+    members: Sequence[ch.PlanMember] | None = None,
+    **overrides: object,
+) -> ch.ListingPlan:
+    kwargs: dict[str, object] = {
+        "plan_id": plan_id,
+        "channel": ch.Channel.MERCADO_LIBRE,
+        "channel_account_key": account_key,
+        "product_key": "prod-1",
+        "source_revision_id": "rev-9",
+        "listing_mode": mode,
+        "members": tuple(members) if members is not None else (make_member(),),
+        "content": make_content(),
+        "hero_version_refs": ("hero-v1",),
+        "account_config_snapshot": {"listing_type_id": "gold_pro"},
+        "adapter_version": "mercado.adapter.v1",
+        "rules_version": "rules.v3",
+        "schema_version": "mercado.publish.v1",
+        "created_by": "alice",
+        "created_at": t(1),
+    }
+    kwargs.update(overrides)
+    plan = ch.ListingPlan(**kwargs)  # type: ignore[arg-type]
+    return plan.update_draft(
+        validation=ch.PlanValidation()
+        .append(ch.PlanCheck(check="category_schema", ok=True, checked_at=t(3)))
+        .append(ch.PlanCheck(check="prices_set", ok=True, checked_at=t(3)))
+        .append(ch.PlanCheck(check="final_preflight", ok=True, checked_at=t(3))),
+        at=t(4),
+    )
+
+
+# ---------------------------------------------------------------------------
+# FakeChannelStore（ChannelStore 的内存实现；含 CAS / 幂等语义）
+# ---------------------------------------------------------------------------
+
+
+class FakeChannelStore:
+    """内存版 ``ChannelStore``：确定性排序 + 单行 CAS + 原子领取/终态方法。
+
+    语义与 Port docstring 一致（幂等重放、内容漂移 Conflict、expected_* 乐观
+    CAS）；占用/库存行由 ``LedgerInventory`` 单独维护（见 worker 测试）。
+    """
+
+    def __init__(self) -> None:
+        self._accounts: dict[str, ch.ChannelAccount] = {}
+        self._plans: dict[str, ch.ListingPlan] = {}
+        self._listings: dict[tuple[str, str], ch.ChannelListing] = {}
+        self._submissions: dict[str, ch.Submission] = {}
+        self._jobs: dict[str, ch.Job] = {}
+        self._prices: dict[tuple[str, str], list[ch.ChannelPriceRecord]] = {}
+
+    # ---------------- 只读 ----------------
+    def list_accounts(self) -> Sequence[ch.ChannelAccount]:
+        return tuple(sorted(self._accounts.values(), key=lambda a: (a.channel.value, a.channel_account_key)))
+
+    def get_account(self, channel_account_key: str) -> ch.ChannelAccount | None:
+        return self._accounts.get(channel_account_key)
+
+    def get_plan(self, plan_id: str) -> ch.ListingPlan | None:
+        return self._plans.get(plan_id)
+
+    def list_plans_for_account(self, channel_account_key: str) -> Sequence[ch.ListingPlan]:
+        rows = [p for p in self._plans.values() if p.channel_account_key == channel_account_key]
+        return tuple(sorted(rows, key=lambda p: (p.created_at, p.plan_id)))
+
+    def get_listing(self, channel_account_key: str, listing_key: str) -> ch.ChannelListing | None:
+        return self._listings.get((channel_account_key, listing_key))
+
+    def list_listings_for_account(self, channel_account_key: str) -> Sequence[ch.ChannelListing]:
+        rows = [v for (acct, _), v in self._listings.items() if acct == channel_account_key]
+        return tuple(sorted(rows, key=lambda v: (v.created_at, v.listing_key)))
+
+    def list_listings_for_plan(self, plan_id: str) -> Sequence[ch.ChannelListing]:
+        rows = [v for v in self._listings.values() if v.created_from_plan_id == plan_id]
+        return tuple(sorted(rows, key=lambda v: (v.created_at, v.listing_key)))
+
+    def get_submission(self, submission_id: str) -> ch.Submission | None:
+        return self._submissions.get(submission_id)
+
+    def list_submissions_for_account(self, channel_account_key: str) -> Sequence[ch.Submission]:
+        rows = [s for s in self._submissions.values() if s.channel_account_key == channel_account_key]
+        return tuple(sorted(rows, key=lambda s: (s.created_at, s.submission_id)))
+
+    def list_submissions_for_plan(self, plan_id: str) -> Sequence[ch.Submission]:
+        rows = [s for s in self._submissions.values() if s.plan_id == plan_id]
+        return tuple(sorted(rows, key=lambda s: (s.created_at, s.submission_id)))
+
+    def list_submissions_for_listing(
+        self, channel_account_key: str, listing_key: str
+    ) -> Sequence[ch.Submission]:
+        rows = [
+            s for s in self._submissions.values()
+            if s.channel_account_key == channel_account_key and s.listing_key == listing_key
+        ]
+        return tuple(sorted(rows, key=lambda s: (s.created_at, s.submission_id)))
+
+    def list_jobs_for_submission(self, submission_id: str) -> Sequence[ch.Job]:
+        rows = [j for j in self._jobs.values() if j.submission_id == submission_id]
+        return tuple(sorted(rows, key=lambda j: (j.created_at, j.job_id)))
+
+    def list_jobs_for_account(self, channel_account_key: str) -> Sequence[ch.Job]:
+        submissions = {s.submission_id for s in self._submissions.values()
+                       if s.channel_account_key == channel_account_key}
+        rows = [j for j in self._jobs.values() if j.submission_id in submissions]
+        return tuple(sorted(rows, key=lambda j: (j.created_at, j.job_id)))
+
+    def get_job(self, job_id: str) -> ch.Job | None:
+        return self._jobs.get(job_id)
+
+    def list_price_records(
+        self, channel_account_key: str, internal_sku: str
+    ) -> Sequence[ch.ChannelPriceRecord]:
+        return tuple(self._prices.get((channel_account_key, internal_sku), ()))
+
+    def next_pending_job(self) -> ch.Job | None:
+        rows = [j for j in self._jobs.values() if j.status is ch.JobStatus.PENDING]
+        if not rows:
+            return None
+        return min(rows, key=lambda j: (j.created_at, j.job_id))
+
+    def list_running_jobs(self) -> Sequence[ch.Job]:
+        return tuple(
+            sorted(
+                (j for j in self._jobs.values() if j.status is ch.JobStatus.RUNNING),
+                key=lambda j: (j.created_at, j.job_id),
+            )
+        )
+
+    # ---------------- 实体写 ----------------
+    def save_account(self, account: ch.ChannelAccount) -> None:
+        current = self._accounts.get(account.channel_account_key)
+        if current is not None and current != account:
+            raise ConflictError(
+                "account drift",
+                details={"field": "channel_account_key", "reason": "content_drift"},
+            )
+        self._accounts[account.channel_account_key] = account
+
+    def save_plan(
+        self, plan: ch.ListingPlan, *, expected_status: ch.ListingPlanStatus | None = None
+    ) -> None:
+        current = self._plans.get(plan.plan_id)
+        if current is not None and expected_status is not None and current.status is not expected_status:
+            raise ConflictError(
+                "stale plan write",
+                details={"field": "plan", "reason": "stale_write"},
+            )
+        self._plans[plan.plan_id] = plan
+
+    def delete_draft_plan(self, plan_id: str) -> None:
+        plan = self._plans.get(plan_id)
+        if plan is None:
+            return
+        if plan.status is not ch.ListingPlanStatus.DRAFT:
+            raise InvalidStateError(
+                "only drafts may be deleted",
+                details={"field": "status", "reason": "not_a_draft"},
+            )
+        del self._plans[plan_id]
+
+    def save_listing(self, listing: ch.ChannelListing) -> None:
+        key = (listing.channel_account_key, listing.listing_key)
+        current = self._listings.get(key)
+        if current is not None and current == listing:
+            return
+        self._listings[key] = listing
+
+    def save_submission(
+        self, submission: ch.Submission, *, expected_status: ch.SubmissionStatus | None = None
+    ) -> None:
+        current = self._submissions.get(submission.submission_id)
+        if current is not None:
+            if expected_status is not None and current.status is not expected_status:
+                raise ConflictError(
+                    "stale submission write",
+                    details={"field": "submission", "reason": "stale_write"},
+                )
+            if current == submission:
+                return
+        self._submissions[submission.submission_id] = submission
+
+    def append_price_record(self, record: ch.ChannelPriceRecord) -> None:
+        key = (record.channel_account_key, record.internal_sku)
+        rows = self._prices.setdefault(key, [])
+        if any(row == record for row in rows):
+            return
+        rows.append(record)
+        rows.sort(key=lambda r: (r.occurred_at, r.amount))
+
+    def create_job(self, job: ch.Job) -> None:
+        current = self._jobs.get(job.job_id)
+        if current is not None:
+            if current == job:
+                return
+            raise ConflictError(
+                "job identity drift",
+                details={"field": "job", "reason": "content_drift"},
+            )
+        for row in self._jobs.values():
+            if (
+                row.submission_id == job.submission_id
+                and row.status in (ch.JobStatus.PENDING, ch.JobStatus.RUNNING)
+                and row.job_id != job.job_id
+            ):
+                raise ConflictError(
+                    "a submission already has an open job",
+                    details={"field": "job", "reason": "duplicate_open_job"},
+                )
+        self._jobs[job.job_id] = job
+
+    def save_job(self, job: ch.Job, *, expected_status: ch.JobStatus | None = None) -> None:
+        current = self._jobs.get(job.job_id)
+        if current is not None:
+            if expected_status is not None and current.status is not expected_status:
+                raise ConflictError(
+                    "stale job write",
+                    details={"field": "job", "reason": "stale_write"},
+                )
+            if current == job:
+                return
+        self._jobs[job.job_id] = job
+
+    # ---------------- Worker 原子方法 ----------------
+    def claim_job(self, job: ch.Job) -> None:
+        current = self._jobs.get(job.job_id)
+        if current is None or current.status is not ch.JobStatus.PENDING:
+            raise ConflictError(
+                "job is not claimable",
+                details={"field": "job", "reason": "stale_write"},
+            )
+        self._jobs[job.job_id] = job
+
+    def claim_send(self, job: ch.Job, submission: ch.Submission) -> None:
+        current_job = self._jobs.get(job.job_id)
+        current_sub = self._submissions.get(submission.submission_id)
+        if (
+            current_job is None
+            or current_job.status is not ch.JobStatus.PENDING
+            or current_sub is None
+            or current_sub.status is not ch.SubmissionStatus.QUEUED
+        ):
+            raise ConflictError(
+                "send claim requires a pending job and a queued submission",
+                details={"field": "job", "reason": "stale_write"},
+            )
+        self._jobs[job.job_id] = job
+        self._submissions[submission.submission_id] = submission
+
+    def block_before_send(
+        self,
+        job: ch.Job,
+        submission: ch.Submission,
+        plan: ch.ListingPlan | None = None,
+    ) -> None:
+        current_job = self._jobs.get(job.job_id)
+        current_sub = self._submissions.get(submission.submission_id)
+        if (
+            current_job is None
+            or current_job.status is not ch.JobStatus.PENDING
+            or current_sub is None
+            or current_sub.status not in (ch.SubmissionStatus.QUEUED, ch.SubmissionStatus.CONFIRMED)
+        ):
+            raise ConflictError(
+                "block requires a pending job and an unsent submission",
+                details={"field": "job", "reason": "stale_write"},
+            )
+        self._jobs[job.job_id] = job
+        self._submissions[submission.submission_id] = submission
+        if plan is not None:
+            current_plan = self._plans.get(plan.plan_id)
+            if current_plan is None or current_plan.status is not ch.ListingPlanStatus.CONFIRMED:
+                raise ConflictError(
+                    "plan is not confirmable for this block transition",
+                    details={"field": "plan", "reason": "stale_write"},
+                )
+            self._plans[plan.plan_id] = plan
+
+    def finalize_execution(
+        self,
+        submission: ch.Submission,
+        job: ch.Job,
+        *,
+        plan: ch.ListingPlan | None = None,
+        listing: ch.ChannelListing | None = None,
+    ) -> None:
+        current_job = self._jobs.get(job.job_id)
+        current_sub = self._submissions.get(submission.submission_id)
+        if current_job is None or current_job.status is not ch.JobStatus.RUNNING:
+            raise ConflictError(
+                "finalize requires a running job",
+                details={"field": "job", "reason": "stale_write"},
+            )
+        if current_sub is None or current_sub.status not in (
+            ch.SubmissionStatus.SENDING,
+            ch.SubmissionStatus.RECONCILING,
+        ):
+            raise ConflictError(
+                "finalize requires an executing submission",
+                details={"field": "submission", "reason": "stale_write"},
+            )
+        self._jobs[job.job_id] = job
+        self._submissions[submission.submission_id] = submission
+        if plan is not None:
+            self._plans[plan.plan_id] = plan
+        if listing is not None:
+            self._listings[(listing.channel_account_key, listing.listing_key)] = listing
+
+    # ---------------- 测试便利 ----------------
+    def seed(self, account: ch.ChannelAccount) -> "FakeChannelStore":
+        self.save_account(account)
+        return self
+
+
+# ---------------------------------------------------------------------------
+# 库存 / 占用 fake（供 worker 测试）
+# ---------------------------------------------------------------------------
+
+
+class LedgerInventory:
+    """SKU 库存台账：on_hand + 逐 (sku, account) confirmed/unknown 占用行。
+
+    与 S5 语义一致：可用量 = on_hand − 全账号 confirmed − unknown；
+    confirmed + unknown 不得超过 on_hand（写侧 CAS 复核）。
+    """
+
+    def __init__(self, on_hand: dict[str, int] | None = None) -> None:
+        self.on_hand: dict[str, int] = dict(on_hand or {})
+        self.rows: dict[tuple[str, str], list[int]] = {}
+
+    def exposure(self, sku: str) -> tuple[int, int]:
+        confirmed = sum(row[0] for (s, _), row in self.rows.items() if s == sku)
+        unknown = sum(row[1] for (s, _), row in self.rows.items() if s == sku)
+        return confirmed, unknown
+
+    def available(self, sku: str) -> int:
+        confirmed, unknown = self.exposure(sku)
+        return self.on_hand.get(sku, 0) - confirmed - unknown
+
+    def _row(self, sku: str, account: str) -> list[int]:
+        return self.rows.setdefault((sku, account), [0, 0])
+
+    def confirm_publish(self, sku: str, account: str, units: int) -> None:
+        row = self._row(sku, account)
+        row[0] += units
+        confirmed, unknown = self.exposure(sku)
+        if confirmed + unknown > self.on_hand.get(sku, 0):
+            raise ConflictError(
+                "occupancy exceeds on-hand",
+                details={"field": "inventory", "reason": "capacity_exceeded"},
+            )
+
+    def mark_unknown(self, sku: str, account: str, units: int) -> None:
+        row = self._row(sku, account)
+        row[1] += units
+
+    def confirm_unknown(self, sku: str, account: str, units: int) -> None:
+        row = self._row(sku, account)
+        if row[1] < units:
+            raise InvalidStateError(
+                "exposure mismatch",
+                details={"field": "unknown_exposure", "reason": "exposure_mismatch"},
+            )
+        row[1] -= units
+        row[0] += units
+
+
+class FakeAvailabilityPort:
+    """实现冻结 ``InventoryAvailabilityPort``（读取 ``LedgerInventory`` 可用量）。"""
+
+    def __init__(self, ledger: LedgerInventory, *, checked_at: dt.datetime | None = None) -> None:
+        self.ledger = ledger
+        self.checked_at = checked_at
+
+    def check_available_units(self, internal_sku: str) -> ch.InventoryAvailability:
+        return ch.InventoryAvailability(
+            internal_sku=internal_sku,
+            available_base_units=self.ledger.available(internal_sku),
+            checked_at=self.checked_at or t(9),
+        )
+
+
+class FakeOccupancyPort(PublishOccupancyPort):
+    """实现 ``PublishOccupancyPort``（落 ``LedgerInventory`` 占用行）。"""
+
+    def __init__(self, ledger: LedgerInventory) -> None:
+        self.ledger = ledger
+
+    def confirm_publish(
+        self, internal_sku: str, channel_account_key: str, base_units: int, *, at: dt.datetime
+    ) -> None:
+        self.ledger.confirm_publish(internal_sku, channel_account_key, base_units)
+
+    def mark_unknown_exposure(
+        self, internal_sku: str, channel_account_key: str, base_units: int, *, at: dt.datetime
+    ) -> None:
+        self.ledger.mark_unknown(internal_sku, channel_account_key, base_units)
+
+    def confirm_unknown_exposure(
+        self, internal_sku: str, channel_account_key: str, base_units: int, *, at: dt.datetime
+    ) -> None:
+        self.ledger.confirm_unknown(internal_sku, channel_account_key, base_units)
+
+
+class AllowWriteGate:
+    """维护门禁放行（测试默认）。"""
+
+    def require_write_allowed(self, context: ExecutionContext, operation: str) -> None:
+        return None
+
+
+class DenyWriteGate:
+    """维护只读门禁拒绝（全部 channel.write 操作；任何 store IO 前）。"""
+
+    def require_write_allowed(self, context: ExecutionContext, operation: str) -> None:
+        raise PermissionDeniedError(
+            "maintenance read-only",
+            details={"field": "operation", "reason": "maintenance_read_only"},
+        )
+
+
+# ---------------------------------------------------------------------------
+# 场景 helper
+# ---------------------------------------------------------------------------
+
+
+def make_store_with_account(status: ch.ChannelAccountStatus = ch.ChannelAccountStatus.ENABLED) -> FakeChannelStore:
+    return FakeChannelStore().seed(make_account(status=status))
+
+
+def service_pair(
+    store: FakeChannelStore | None = None,
+    gate: ChannelWriteGate | None = None,
+) -> tuple[ChannelCommandService, ChannelQueryService, FakeChannelStore]:
+    store = store if store is not None else make_store_with_account()
+    command = ChannelCommandService(store=store, write_gate=gate or AllowWriteGate())
+    query = ChannelQueryService(store=store)
+    return command, query, store
+
+
+def create_validated_draft(
+    svc: ChannelCommandService,
+    ctx: ExecutionContext,
+    plan_id: str = "plan-1",
+    account_key: str = "ml-main-01",
+    mode: ch.ListingMode = ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+    members: Sequence[ch.PlanMember] | None = None,
+    validation: ch.PlanValidation | None = None,
+) -> ch.ListingPlan:
+    """经服务创建 DRAFT 计划并写入全绿验证（供 confirm）。"""
+    draft = svc.create_plan_draft(
+        ctx,
+        plan_id=plan_id,
+        channel_account_key=account_key,
+        product_key="prod-1",
+        source_revision_id="rev-9",
+        listing_mode=mode,
+        members=members if members is not None else (make_member(),),
+        content=make_content(),
+        adapter_version="mercado.adapter.v1",
+        rules_version="rules.v3",
+        schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",),
+        created_at=t(1),
+    )
+    checks = validation or ch.PlanValidation()
+    if not checks.all_ok:
+        checks = (
+            ch.PlanValidation()
+            .append(ch.PlanCheck(check="category_schema", ok=True, checked_at=t(3)))
+            .append(ch.PlanCheck(check="prices_set", ok=True, checked_at=t(3)))
+            .append(ch.PlanCheck(check="final_preflight", ok=True, checked_at=t(3)))
+        )
+    return svc.update_plan_draft(ctx, plan_id=plan_id, validation=checks, at=t(4))
+
+
+def set_price(
+    svc: ChannelCommandService,
+    ctx: ExecutionContext,
+    sku: str = "sku-1",
+    amount: int = 10990,
+    account_key: str = "ml-main-01",
+    at: dt.datetime | None = None,
+) -> ch.ChannelPriceRecord:
+    return svc.set_channel_price(
+        ctx,
+        channel_account_key=account_key,
+        internal_sku=sku,
+        amount=amount,
+        occurred_at=at or t(5),
+    )
+
+
+def confirm_scenario(
+    store: FakeChannelStore,
+    ctx: ExecutionContext,
+    *,
+    plan_id: str = "plan-1",
+    account_key: str = "ml-main-01",
+    mode: ch.ListingMode = ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+    members: Sequence[ch.PlanMember] | None = None,
+    payload_doc: object | None = None,
+    price_amount: int = 10990,
+) -> tuple[svc_mod.PlanConfirmResult, ChannelCommandService]:
+    """经服务完成 草稿→验证→售价→确认发布 全流程；返回 (确认结果, 命令服务)。"""
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    ctx_writer = ctx_with_capabilities(
+        Capability.READ, Capability.PRODUCT_WRITE, Capability.PRICING_WRITE,
+        Capability.CHANNEL_PUBLISH, actor=ctx.actor,
+    )
+    members = members if members is not None else (make_member(),)
+    for member in members:
+        set_price(svc, ctx_writer, sku=member.internal_sku, amount=price_amount,
+                  account_key=account_key, at=t(5))
+    draft = create_validated_draft(svc, ctx_writer, plan_id=plan_id, account_key=account_key,
+                                   mode=mode, members=members)
+    assert draft.status is ch.ListingPlanStatus.DRAFT
+    result = svc.confirm_plan(
+        ctx_writer,
+        plan_id=plan_id,
+        payload_document=payload_doc or {
+            "title": "Polerón Azul",
+            "members": [{"sku": m.internal_sku, "price_clp": m.price_clp} for m in members],
+            "publish": True,
+        },
+        at=t(6),
+    )
+    return result, svc
+
+
+# ---------------------------------------------------------------------------
+# 1. 能力门禁
+# ---------------------------------------------------------------------------
+
+
+def test_capabilities_viewer_read_and_sync_but_no_publish() -> None:
+    command, query, store = service_pair()
+    viewer = ctx_for(Role.VIEWER)
+    with pytest.raises(NotFoundError):
+        query.get_plan(viewer, "missing")
+    # 草稿/价格（Editor+）与发布动作（Publisher+）都被拒绝：
+    with pytest.raises(PermissionDeniedError):
+        command.create_plan_draft(
+            viewer, plan_id="p1", channel_account_key="ml-main-01", product_key="p",
+            source_revision_id="r", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+            members=(make_member(),), content=make_content(), adapter_version="a",
+            rules_version="r", schema_version="s", hero_version_refs=("h",), created_at=t(1),
+        )
+    with pytest.raises(PermissionDeniedError):
+        command.confirm_plan(viewer, plan_id="p1", payload_document={}, at=t(1))
+    with pytest.raises(PermissionDeniedError):
+        command.set_channel_price(viewer, channel_account_key="ml-main-01",
+                                  internal_sku="sku-1", amount=10990, occurred_at=t(1))
+
+
+def test_capabilities_editor_draft_and_price_but_no_publish() -> None:
+    command, query, store = service_pair()
+    editor = ctx_for(Role.EDITOR)
+    draft = create_validated_draft(command, editor, plan_id="plan-e")
+    assert draft.status is ch.ListingPlanStatus.DRAFT
+    set_price(command, editor)
+    with pytest.raises(PermissionDeniedError):
+        command.confirm_plan(editor, plan_id="plan-e", payload_document={}, at=t(9))
+    with pytest.raises(PermissionDeniedError):
+        command.cancel_submission(editor, submission_id="sub-x", reason="r", at=t(9))
+    with pytest.raises(PermissionDeniedError):
+        command.resubmit_submission(editor, submission_id="sub-x", at=t(9))
+
+
+def test_capabilities_publisher_and_admin_can_confirm() -> None:
+    for role in (Role.PUBLISHER, Role.ADMIN):
+        command, _, store = service_pair()
+        ctx = ctx_for(role)
+        result, _ = confirm_scenario(store, ctx, plan_id=f"plan-{role.value}")
+        assert result.plan.status is ch.ListingPlanStatus.CONFIRMED
+        assert result.submissions[0].status is ch.SubmissionStatus.QUEUED
+
+
+def test_reconcile_requires_channel_sync_capability() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)  # 含 channel.sync（viewer 集合超集）
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-rec")
+    submission_id = result.submissions[0].submission_id
+    # 只有 channel.publish、没有 channel.sync 的上下文 → 拒绝对账。
+    no_sync = ctx_with_capabilities(Capability.READ, Capability.CHANNEL_PUBLISH)
+    with pytest.raises(PermissionDeniedError):
+        command.reconcile_submission(no_sync, submission_id=submission_id, at=t(9))
+    # Viewer（channel.sync）也无法 confirm（无 publish）。
+    viewer = ctx_for(Role.VIEWER)
+    with pytest.raises(PermissionDeniedError):
+        command.confirm_plan(viewer, plan_id="plan-rec", payload_document={}, at=t(9))
+
+
+def test_maintenance_read_only_gate_denies_all_writes_before_store_io() -> None:
+    store = make_store_with_account()
+    command = ChannelCommandService(store=store, write_gate=DenyWriteGate())
+    publisher = ctx_for(Role.PUBLISHER)
+    with pytest.raises(PermissionDeniedError):
+        command.create_plan_draft(
+            publisher, plan_id="p-m", channel_account_key="ml-main-01", product_key="p",
+            source_revision_id="r", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+            members=(make_member(),), content=make_content(), adapter_version="a",
+            rules_version="r", schema_version="s", hero_version_refs=("h",), created_at=t(1),
+        )
+    with pytest.raises(PermissionDeniedError):
+        command.set_channel_price(publisher, channel_account_key="ml-main-01",
+                                  internal_sku="sku-1", amount=10990, occurred_at=t(1))
+    with pytest.raises(PermissionDeniedError):
+        command.confirm_plan(publisher, plan_id="p-m", payload_document={}, at=t(1))
+    with pytest.raises(PermissionDeniedError):
+        command.cancel_submission(publisher, submission_id="s", reason="r", at=t(1))
+    assert store._plans == {} and store._submissions == {} and store._prices == {}  # 零 IO
+
+
+def test_invalid_context_is_rejected() -> None:
+    command, _, store = service_pair()
+    with pytest.raises(InvalidArgumentError):
+        command.confirm_plan(object(), plan_id="p", payload_document={}, at=t(1))  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 2. 草稿 创建/编辑/克隆
+# ---------------------------------------------------------------------------
+
+
+def test_create_plan_draft_persists_and_replays() -> None:
+    command, query, store = service_pair()
+    ctx = ctx_for(Role.EDITOR)
+    draft = command.create_plan_draft(
+        ctx, plan_id="plan-d1", channel_account_key="ml-main-01", product_key="prod-1",
+        source_revision_id="rev-9", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member(),), content=make_content(), adapter_version="mercado.adapter.v1",
+        rules_version="rules.v3", schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",), created_at=t(1),
+    )
+    assert store.get_plan("plan-d1") == draft
+    # 相同内容重放 → 返回既有草稿（幂等）。
+    replay = command.create_plan_draft(
+        ctx, plan_id="plan-d1", channel_account_key="ml-main-01", product_key="prod-1",
+        source_revision_id="rev-9", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member(),), content=make_content(), adapter_version="mercado.adapter.v1",
+        rules_version="rules.v3", schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",), created_at=t(1),
+    )
+    assert replay == draft
+    create_validated_draft(command, ctx, plan_id="plan-d1")
+    # 同 plan_id 内容漂移（与既有验证内容不一致）→ Conflict（fail-closed）。
+    with pytest.raises(ConflictError):
+        command.create_plan_draft(
+            ctx, plan_id="plan-d1", channel_account_key="ml-main-01", product_key="other",
+            source_revision_id="rev-9", listing_mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+            members=draft.members, content=draft.content, adapter_version="mercado.adapter.v1",
+            rules_version="rules.v3", schema_version="mercado.publish.v1",
+            hero_version_refs=("hero-v1",), created_at=t(2),
+        )
+
+
+def test_update_draft_only_allows_drafts() -> None:
+    command, _, store = service_pair()
+    editor = ctx_for(Role.EDITOR)
+    draft = create_validated_draft(command, editor, plan_id="plan-u")
+    updated = command.update_plan_draft(
+        editor, plan_id="plan-u",
+        validation=ch.PlanValidation()
+        .append(ch.PlanCheck(check="category_schema", ok=True, checked_at=t(5)))
+        .append(ch.PlanCheck(check="final_preflight", ok=False, message="schema changed",
+                             checked_at=t(5))),
+        at=t(5),
+    )
+    assert updated.validation.failed_checks[0].check == "final_preflight"
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-u2")
+    with pytest.raises(InvalidStateError):
+        command.update_plan_draft(publisher, plan_id=result.plan.plan_id, at=t(8))
+
+
+def test_clone_blocked_plan_creates_fresh_draft() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-cl")
+    blocked = result.plan.mark_blocked_price_changed(at=t(7))
+    store.save_plan(blocked, expected_status=ch.ListingPlanStatus.CONFIRMED)
+    cloned = command.clone_plan(publisher, plan_id="plan-cl", new_plan_id="plan-cl-new", at=t(8))
+    assert cloned.status is ch.ListingPlanStatus.DRAFT
+    assert cloned.frozen_payload is None
+    assert cloned.plan_id == "plan-cl-new"
+    assert store.get_plan("plan-cl").status is ch.ListingPlanStatus.BLOCKED_PRICE_CHANGED
+    with pytest.raises(ConflictError):
+        command.clone_plan(publisher, plan_id="plan-cl", new_plan_id="plan-cl-new", at=t(9))
+
+
+# ---------------------------------------------------------------------------
+# 3. 确认并发布（持久化 Submission + Job；幂等）
+# ---------------------------------------------------------------------------
+
+
+def test_confirm_plan_persists_plan_listing_submission_job() -> None:
+    command, query, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-c1")
+    plan = result.plan
+    assert plan.status is ch.ListingPlanStatus.CONFIRMED
+    assert plan.frozen_payload is not None
+    (submission,) = result.submissions
+    (job,) = result.jobs
+    assert submission.status is ch.SubmissionStatus.QUEUED
+    assert submission.operation is ch.SubmissionOperation.PUBLISH
+    assert submission.payload.payload_sha256 == plan.frozen_payload.payload_sha256
+    assert job.job_type == "channel.publish" and job.status is ch.JobStatus.PENDING
+    listing = store.get_listing("ml-main-01", submission.listing_key)
+    assert listing is not None
+    assert listing.created_from_plan_id == "plan-c1"
+    assert listing.external_listing_id is None
+    assert store.get_submission(submission.submission_id) == submission
+    assert store.get_job(job.job_id) == job
+    # Browser/CLI 不等待平台 IO：只有持久化状态，无任何渠道调用。
+
+
+def test_confirm_per_sku_mode_creates_one_submission_per_member() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(
+        store, publisher, plan_id="plan-multi",
+        mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=(make_member("sku-a"), make_member("sku-b", price=9990)),
+        price_amount=10990,
+    )
+    assert len(result.submissions) == 2 and len(result.jobs) == 2
+    assert {s.listing_key for s in result.submissions} == {
+        "lst-plan-multi-sku-a", "lst-plan-multi-sku-b"
+    }
+    for submission in result.submissions:
+        listing = store.get_listing("ml-main-01", submission.listing_key)
+        assert listing is not None and len(listing.members) == 1
+        assert submission.status is ch.SubmissionStatus.QUEUED
+
+
+def test_confirm_plan_replay_is_idempotent_single_job() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-dup")
+    doc = {"title": "Polerón Azul", "members": [{"sku": "sku-1", "price_clp": 10990}], "publish": True}
+    replay = command.confirm_plan(publisher, plan_id="plan-dup", payload_document=doc, at=t(9))
+    assert replay.submissions[0].submission_id == result.submissions[0].submission_id
+    assert replay.jobs[0].job_id == result.jobs[0].job_id
+    pending = [j for j in store.list_jobs_for_submission(result.submissions[0].submission_id)
+               if j.status is ch.JobStatus.PENDING]
+    assert len(pending) == 1  # 重复点击/重放只保留一个 Job
+    # payload 漂移 → Conflict（禁止覆盖已冻结 payload）。
+    with pytest.raises(ConflictError):
+        command.confirm_plan(publisher, plan_id="plan-dup",
+                             payload_document={"title": "Changed", "publish": True}, at=t(9))
+
+
+def test_confirm_requires_validated_plan() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    # 未含全绿验证的计划不可确认（冻结合同在 confirm 处 fail-closed）。
+    draft = command.create_plan_draft(
+        publisher, plan_id="plan-nv", channel_account_key="ml-main-01", product_key="prod-1",
+        source_revision_id="rev-9", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member(),), content=make_content(), adapter_version="a",
+        rules_version="r", schema_version="mercado.publish.v1", hero_version_refs=("hero-v1",),
+        created_at=t(1),
+    )
+    assert draft.status is ch.ListingPlanStatus.DRAFT
+    with pytest.raises(InvalidStateError):
+        command.confirm_plan(publisher, plan_id="plan-nv", payload_document={"x": 1}, at=t(2))
+
+
+# ---------------------------------------------------------------------------
+# 4. 取消
+# ---------------------------------------------------------------------------
+
+
+def test_cancel_submission_cancels_pending_jobs_only_for_unsent() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-x1")
+    submission_id = result.submissions[0].submission_id
+    action = command.cancel_submission(publisher, submission_id=submission_id,
+                                       reason="user decision", at=t(7))
+    assert action.submission.status is ch.SubmissionStatus.CANCELED
+    assert action.submission.canceled_by == publisher.actor
+    (job,) = action.jobs
+    assert job.status is ch.JobStatus.CANCELED
+    assert store.get_submission(submission_id).status is ch.SubmissionStatus.CANCELED
+    # 二次取消 → InvalidStateError（终态）。
+    with pytest.raises(InvalidStateError):
+        command.cancel_submission(publisher, submission_id=submission_id, reason="again", at=t(8))
+
+
+def test_sending_unknown_succeeded_not_cancellable() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-x2")
+    base = result.submissions[0]
+    # 直接构造已发送/已成功状态的 Submission（模拟 Worker 结果）：
+    sending = base.send_started(at=t(6))
+    store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    with pytest.raises(InvalidStateError):
+        command.cancel_submission(publisher, submission_id=base.submission_id,
+                                  reason="late", at=t(7))
+    unknown = sending.mark_unknown(_make_unknown_attempt(sending, t(6), t(7)))
+    store.save_submission(unknown, expected_status=ch.SubmissionStatus.SENDING)
+    with pytest.raises(InvalidStateError):
+        command.cancel_submission(publisher, submission_id=base.submission_id,
+                                  reason="late", at=t(8))
+    succeeded = unknown.reconcile_start(at=t(8)).reconcile_succeeded(
+        _make_reconcile_success_attempt(unknown, t(8), t(9))
+    )
+    store.save_submission(succeeded, expected_status=ch.SubmissionStatus.UNKNOWN)
+    with pytest.raises(InvalidStateError):
+        command.cancel_submission(publisher, submission_id=base.submission_id,
+                                  reason="late", at=t(10))
+
+
+def _make_unknown_attempt(submission: ch.Submission, started: dt.datetime, finished: dt.datetime) -> ch.SubmissionAttempt:
+    return ch.SubmissionAttempt(
+        attempt_id=f"{submission.submission_id}.att.1",
+        submission_id=submission.submission_id,
+        sequence=1,
+        kind=ch.AttemptKind.SEND,
+        outcome=ch.AttemptOutcome.UNKNOWN,
+        started_at=started,
+        finished_at=finished,
+        exchange=ch.SanitizedExchange(request_headers={}, occurred_at=finished),
+        uncertain_reason=ch.UncertainReason.RESPONSE_LOST,
+    )
+
+
+def _make_reconcile_success_attempt(submission: ch.Submission, started: dt.datetime, finished: dt.datetime) -> ch.SubmissionAttempt:
+    return ch.SubmissionAttempt(
+        attempt_id=f"{submission.submission_id}.att.2",
+        submission_id=submission.submission_id,
+        sequence=2,
+        kind=ch.AttemptKind.RECONCILE,
+        outcome=ch.AttemptOutcome.SUCCEEDED,
+        started_at=started,
+        finished_at=finished,
+        exchange=ch.SanitizedExchange(request_headers={}, occurred_at=finished),
+    )
+
+
+def test_cancel_plan_full_and_partial() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    # 单 Submission（全部未发送）→ 计划 CANCELED。
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-cc1")
+    plan = command.cancel_plan(publisher, plan_id="plan-cc1", reason="change of plan", at=t(8))
+    assert plan.status is ch.ListingPlanStatus.CANCELED
+    assert store.get_submission(result.submissions[0].submission_id).status is ch.SubmissionStatus.CANCELED
+    # 多 Submission 且有一个已进入 SENDING → PARTIALLY_CANCELED（不可取消项保留）。
+    store2 = make_store_with_account()
+    svc2 = ChannelCommandService(store=store2, write_gate=AllowWriteGate())
+    ctx2 = ctx_with_capabilities(
+        Capability.READ, Capability.PRODUCT_WRITE, Capability.PRICING_WRITE,
+        Capability.CHANNEL_PUBLISH, actor="alice",
+    )
+    result2, _ = confirm_scenario(
+        store2, ctx2, plan_id="plan-cc2", mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=(make_member("sku-a"), make_member("sku-b", price=9990)),
+    )
+    subs = {s.listing_key: s for s in result2.submissions}
+    in_flight = subs["lst-plan-cc2-sku-a"].send_started(at=t(7))
+    store2.save_submission(in_flight, expected_status=ch.SubmissionStatus.QUEUED)
+    job_a = next(j for j in store2.list_jobs_for_submission(in_flight.submission_id))
+    store2.save_job(job_a.start(at=t(7)), expected_status=ch.JobStatus.PENDING)
+    plan2 = svc2.cancel_plan(ctx2, plan_id="plan-cc2", reason="stop the rest", at=t(8))
+    assert plan2.status is ch.ListingPlanStatus.PARTIALLY_CANCELED
+    assert store2.get_submission(subs["lst-plan-cc2-sku-b"].submission_id).status \
+        is ch.SubmissionStatus.CANCELED
+    assert store2.get_submission(in_flight.submission_id).status is ch.SubmissionStatus.SENDING
+    # 再次取消（已发送项收敛为终态后可全量取消）。
+    done = in_flight.succeed(
+        ch.SubmissionAttempt(
+            attempt_id=f"{in_flight.submission_id}.att.1", submission_id=in_flight.submission_id,
+            sequence=1, kind=ch.AttemptKind.SEND, outcome=ch.AttemptOutcome.SUCCEEDED,
+            started_at=t(7), finished_at=t(9),
+            exchange=ch.SanitizedExchange(request_headers={}, occurred_at=t(9)),
+        )
+    )
+    job_running = store2.get_job(job_a.job_id)
+    store2.finalize_execution(submission=done, job=job_running.succeed(at=t(9)))
+    plan3 = svc2.cancel_plan(ctx2, plan_id="plan-cc2", reason="wrap up", at=t(10))
+    assert plan3.status is ch.ListingPlanStatus.CANCELED
+
+
+def test_confirm_plan_replay_after_terminal_publish_creates_no_second_job() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-done")
+    base = result.submissions[0]
+    # 模拟该 Submission 已成功（终态 + Job 终态）。
+    sending = base.send_started(at=t(6))
+    store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    (job,) = store.list_jobs_for_submission(base.submission_id)
+    store.save_job(job.start(at=t(6)), expected_status=ch.JobStatus.PENDING)
+    done = sending.succeed(
+        ch.SubmissionAttempt(
+            attempt_id=f"{base.submission_id}.att.1", submission_id=base.submission_id,
+            sequence=1, kind=ch.AttemptKind.SEND, outcome=ch.AttemptOutcome.SUCCEEDED,
+            started_at=t(6), finished_at=t(7),
+            exchange=ch.SanitizedExchange(request_headers={}, occurred_at=t(7)),
+        )
+    )
+    store.finalize_execution(submission=done, job=store.get_job(job.job_id).succeed(at=t(7)))
+    # 已执行后的重复确认（同 payload 幂等）不产生第二个 Job/不二次发送。
+    doc = {"title": "Polerón Azul", "members": [{"sku": "sku-1", "price_clp": 10990}],
+           "publish": True}
+    replay = command.confirm_plan(publisher, plan_id="plan-done", payload_document=doc, at=t(9))
+    assert replay.submissions[0].submission_id == base.submission_id
+    assert replay.submissions[0].status is ch.SubmissionStatus.SUCCEEDED
+    jobs = store.list_jobs_for_submission(base.submission_id)
+    assert len(jobs) == 1
+    assert jobs[0].status is ch.JobStatus.SUCCEEDED
+
+
+# ---------------------------------------------------------------------------
+# 5. requeue / resubmit / reconcile
+# ---------------------------------------------------------------------------
+
+
+def test_requeue_blocked_submission_creates_new_job() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-rq")
+    submission_id = result.submissions[0].submission_id
+    submission = store.get_submission(submission_id)
+    blocked = submission.block(reason="可分配库存不足", at=t(7))
+    store.save_submission(blocked, expected_status=ch.SubmissionStatus.QUEUED)
+    (old_job,) = store.list_jobs_for_submission(submission_id)
+    store.save_job(old_job.cancel(by=publisher.actor, at=t(7)),
+                   expected_status=ch.JobStatus.PENDING)
+    action = command.requeue_submission(publisher, submission_id=submission_id, at=t(8))
+    assert action.submission.status is ch.SubmissionStatus.QUEUED
+    new_jobs = [j for j in action.jobs if j.status is ch.JobStatus.PENDING]
+    assert len(new_jobs) == 1
+    assert new_jobs[0].job_id != old_job.job_id
+    # 重复 requeue（已 QUEUED + 开放 Job）幂等。
+    replay = command.requeue_submission(publisher, submission_id=submission_id, at=t(9))
+    assert len([j for j in replay.jobs if j.status is ch.JobStatus.PENDING]) == 1
+
+
+def test_requeue_only_from_blocked() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-rq2")
+    # 已取消（终态）不可 requeue；其它非 BLOCKED 状态一律拒绝（fail-closed）。
+    canceled = command.cancel_submission(publisher,
+                                         submission_id=result.submissions[0].submission_id,
+                                         reason="r", at=t(7)).submission
+    assert canceled.status is ch.SubmissionStatus.CANCELED
+    with pytest.raises(InvalidStateError):
+        command.requeue_submission(publisher, submission_id=canceled.submission_id, at=t(8))
+
+
+def test_resubmit_only_from_failed_or_needs_review() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-rs")
+    original = store.get_submission(result.submissions[0].submission_id)
+    # 非终态不可重提。
+    with pytest.raises(InvalidStateError):
+        command.resubmit_submission(publisher, submission_id=original.submission_id, at=t(8))
+    # FAILED → 新 Submission + Job；旧记录保持终态。
+    sending = original.send_started(at=t(6))
+    store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    failed = sending.fail(
+        ch.SubmissionAttempt(
+            attempt_id=f"{original.submission_id}.att.1", submission_id=original.submission_id,
+            sequence=1, kind=ch.AttemptKind.SEND, outcome=ch.AttemptOutcome.FAILED,
+            started_at=t(6), finished_at=t(7),
+            exchange=ch.SanitizedExchange(request_headers={}, occurred_at=t(7)),
+            error=ch.ChannelError(kind=ch.ChannelFailureKind.LISTING, message="channel rejected"),
+        )
+    )
+    (job,) = store.list_jobs_for_submission(original.submission_id)
+    store.save_job(job.start(at=t(6)), expected_status=ch.JobStatus.PENDING)
+    store.finalize_execution(submission=failed, job=store.get_job(job.job_id).fail(at=t(7)))
+    action = command.resubmit_submission(publisher, submission_id=original.submission_id, at=t(9))
+    renewed = action.submission
+    assert renewed.submission_id != original.submission_id
+    assert renewed.resubmits_submission_id == original.submission_id
+    assert renewed.status is ch.SubmissionStatus.QUEUED
+    assert renewed.payload == original.payload
+    assert any(j.status is ch.JobStatus.PENDING for j in action.jobs)
+    assert store.get_submission(original.submission_id).status is ch.SubmissionStatus.FAILED
+
+
+def test_reconcile_unknown_only_and_creates_reconcile_job() -> None:
+    command, _, store = service_pair()
+    ctx = ctx_with_capabilities(
+        Capability.READ, Capability.CHANNEL_SYNC, Capability.PRODUCT_WRITE,
+        Capability.PRICING_WRITE, Capability.CHANNEL_PUBLISH, actor="alice",
+    )
+    result, _ = confirm_scenario(store, ctx, plan_id="plan-rx")
+    submission = store.get_submission(result.submissions[0].submission_id)
+    # 只有 UNKNOWN 可发起对账。
+    with pytest.raises(InvalidStateError):
+        command.reconcile_submission(ctx, submission_id=submission.submission_id, at=t(8))
+    sending = submission.send_started(at=t(6))
+    store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    (job,) = store.list_jobs_for_submission(submission.submission_id)
+    store.save_job(job.start(at=t(6)), expected_status=ch.JobStatus.PENDING)
+    unknown = sending.mark_unknown(_make_unknown_attempt(sending, t(6), t(7)))
+    store.finalize_execution(submission=unknown, job=store.get_job(job.job_id).mark_unknown(at=t(7)))
+    viewer = ctx_for(Role.VIEWER)  # Viewer（channel.sync）可只读对账
+    action = command.reconcile_submission(viewer, submission_id=submission.submission_id, at=t(9))
+    assert action.submission.status is ch.SubmissionStatus.RECONCILING
+    reconcile_jobs = [j for j in action.jobs if j.job_type == "channel.reconcile"
+                      and j.status is ch.JobStatus.PENDING]
+    assert len(reconcile_jobs) == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. 售价与查询服务
+# ---------------------------------------------------------------------------
+
+
+def test_set_price_appends_and_dedupes() -> None:
+    command, _, store = service_pair()
+    editor = ctx_for(Role.EDITOR)
+    set_price(command, editor, amount=10990, at=t(5))
+    set_price(command, editor, amount=10990, at=t(5))  # 同内容幂等去重
+    assert len(store.list_price_records("ml-main-01", "sku-1")) == 1
+    set_price(command, editor, amount=11990, at=t(6))
+    assert len(store.list_price_records("ml-main-01", "sku-1")) == 2
+    assert store.list_price_records("ml-main-01", "sku-1")[-1].amount == 11990
+
+
+def test_set_price_requires_pricing_write_and_enabled_account() -> None:
+    command, _, store = service_pair()
+    viewer = ctx_for(Role.VIEWER)
+    with pytest.raises(PermissionDeniedError):
+        command.set_channel_price(viewer, channel_account_key="ml-main-01",
+                                  internal_sku="sku-1", amount=100, occurred_at=t(1))
+    store2 = make_store_with_account(status=ch.ChannelAccountStatus.DISABLED)
+    command2 = ChannelCommandService(store=store2, write_gate=AllowWriteGate())
+    with pytest.raises(InvalidArgumentError):
+        command2.set_channel_price(ctx_for(Role.EDITOR), channel_account_key="ml-main-01",
+                                   internal_sku="sku-1", amount=100, occurred_at=t(1))
+
+
+def test_query_service_views_and_not_found() -> None:
+    command, query, store = service_pair()
+    viewer = ctx_for(Role.VIEWER)
+    no_read = ctx_with_capabilities(Capability.CHANNEL_PUBLISH)
+    with pytest.raises(PermissionDeniedError):
+        query.list_accounts(no_read)
+    assert query.list_accounts(viewer)[0].channel_account_key == "ml-main-01"
+    assert query.get_account(viewer, "ml-main-01").display_name == "Tienda Principal"
+    with pytest.raises(NotFoundError):
+        query.get_plan(viewer, "nope")
+    with pytest.raises(NotFoundError):
+        query.get_listing(viewer, "ml-main-01", "nope")
+    with pytest.raises(NotFoundError):
+        query.get_submission(viewer, "nope")
+    with pytest.raises(NotFoundError):
+        query.get_job(viewer, "nope")
+    assert query.list_plans_for_account(viewer, "ml-main-01") == ()
+
+
+def test_query_store_drift_fails_closed() -> None:
+    store = FakeChannelStore()
+    store._plans["bad"] = object()  # type: ignore[assignment]
+    query = ChannelQueryService(store=store)  # type: ignore[arg-type]
+    with pytest.raises(InvalidStateError):
+        query.get_plan(ctx_for(Role.VIEWER), "bad")
+
+
+# ---------------------------------------------------------------------------
+# 7. Worker 执行单元级（service/worker 共享纯函数）
+# ---------------------------------------------------------------------------
+
+
+def test_gate_reasons_are_exported_stable_tokens() -> None:
+    from commerce_ops.worker import SendBlockReason, SendGateScope, evaluate_send_gate
+
+    assert SendBlockReason.STOCK_UNAVAILABLE.value == "stock_unavailable"
+    assert SendGateScope.PLAN.value == "plan"
+    # 通过门禁：账号启用 + 数量与价格匹配。
+    gate = evaluate_send_gate(
+        account=make_account(),
+        submission=ch.Submission(
+            submission_id="s1", channel=ch.Channel.MERCADO_LIBRE,
+            channel_account_key="ml-main-01", operation=ch.SubmissionOperation.PUBLISH,
+            listing_key="lst-1", payload=make_payload(), created_by="a", created_at=t(1),
+            status=ch.SubmissionStatus.QUEUED, queued_at=t(2),
+        ),
+    )
+    assert gate is None

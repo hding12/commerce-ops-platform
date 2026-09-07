@@ -1,0 +1,1151 @@
+"""单 Worker 渠道执行循环 + 发送前安全门禁（S6-04B，V2 13.x）。
+
+``ChannelWorker`` 是**唯一执行渠道写**的进程内引擎：逐 Job 领取（原子 CAS）、
+发送前安全门禁（只检查、不修改）、渠道写（publish/update）、只读对账
+（reconcile）、崩溃恢复。边界（本模块 docstring 即契约）：
+
+- **只经 Port**：``ChannelStore``（Repository Port，见
+  ``application.channel.services``）、``ChannelAdapter``（冻结 S6-01 Port）、
+  ``InventoryAvailabilityPort``（S6-01 冻结；只读发送前检查）、
+  ``PublishOccupancyPort``（成功后才确认占用 / 不确定保留安全占用的写回 Port，
+  实现层与 ChannelStore 同库原子落库）、维护只读门禁。**不直接操作 Repository、
+  不导入渠道 SDK、不做文件 IO**。
+- **无自动重试**：每次人工确认只触发一次渠道写；超时/断线/响应解析失败/响应
+  丢失 → Submission UNKNOWN（保留安全占用、禁止自动重发），只能显式只读对账；
+  明确失败（已分类 ``ChannelError``）→ FAILED；FAILED 只能用户显式重提生成新
+  Submission（V2 13.2）。Worker 崩溃/重启对**未确认发送** fail-safe 为 UNKNOWN，
+  **不把不确定写重放**。
+- **发送前只检查**（不重编译、不修改冻结 payload）：账号启用、credential 引用
+  可用、Submission 未执行、payload hash 与计划冻结内容一致、每 SKU 可分配基础
+  件数 ≥ 计划确认值、售价未变化。门禁使用**计划内用户确认值**（V2 13.3），失败
+  进入 BLOCKED（不发送、不占用）。
+- **每 SKU 串行**：单 Worker 逐 Job 串行执行；发送成功/不确定后才写回占用，后序
+  同 SKU 的发送前检查看到更新后的可用量，天然串行。
+- **取消边界**：取消只影响未发送（confirmed/queued/blocked）；SENDING/UNKNOWN/
+  SUCCEEDED 不可取消（由 Submission 状态机 fail-closed 保证）。
+- 时间由调用方显式传入（``at``）或经注入 ``clock`` 读取（默认 utc_now）；Attempt
+  记录不读时钟。
+
+Adapter 失败接缝（Worker ↔ Adapter 的执行契约，本模块为唯一解释处）：
+
+- **已分类失败**：Adapter 抛出异常携带安全 ``ChannelError``（``exc.channel_error``
+  属性为合同 ``ChannelError``，或异常自身暴露 kind/message/code/details/occurred_at
+  的等价镜像形态）→ FAILED（kind → scope 局部/全局见 ``channel.errors``）。
+- **不确定传输**：Adapter 抛出异常携带 ``reason``/``uncertain_reason`` 属性，值
+  为冻结 ``UncertainReason`` token（兼容厂商镜像 token：``disconnect`` →
+  ``connection_dropped``、``malformed_response`` → ``response_parse_failed``）→
+  UNKNOWN。
+- 其余按确定性内建映射（``TimeoutError``/``ConnectionError``/``OSError``/
+  JSON 解析错误）；无法识别一律 fail-safe 为 UNKNOWN（``response_lost``），
+  **绝不自动重发**。
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from typing import Any, Protocol, runtime_checkable
+
+from commerce_ops.application.contracts import (
+    ConflictError,
+    ExecutionContext,
+    InvalidStateError,
+    Source,
+)
+from commerce_ops.application.contracts.dto import utc_now
+from commerce_ops.application.channel.accounts import Channel, ChannelAccount
+from commerce_ops.application.channel.adapter import (
+    ChannelAdapter,
+    ListingPublishResult,
+    ListingStatusResult,
+    ListingUpdateResult,
+)
+from commerce_ops.application.channel.attempts import (
+    AttemptKind,
+    AttemptOutcome,
+    SubmissionAttempt,
+    UncertainReason,
+)
+from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
+from commerce_ops.application.channel.exchange import SanitizedExchange, sanitize_body
+from commerce_ops.application.channel.inventory_port import (
+    InventoryAvailability,
+    InventoryAvailabilityPort,
+    availability_has_enough,
+)
+from commerce_ops.application.channel.jobs import Job, JobStatus
+from commerce_ops.application.channel.listings import ChannelListing
+from commerce_ops.application.channel.payload import FrozenPayload
+from commerce_ops.application.channel.plans import ListingPlan, ListingPlanStatus
+from commerce_ops.application.channel.prices import ChannelPriceRecord
+from commerce_ops.application.channel.services import (
+    CHANNEL_WRITE_OPERATION,
+    JOB_TYPE_PUBLISH,
+    JOB_TYPE_RECONCILE,
+    JOB_TYPE_UPDATE,
+    ChannelStore,
+    ChannelWriteGate,
+)
+from commerce_ops.application.channel.submissions import (
+    Submission,
+    SubmissionOperation,
+    SubmissionStatus,
+)
+
+__all__ = [
+    "ChannelWorker",
+    "PublishOccupancyPort",
+    "SendGateBlock",
+    "SendGateScope",
+    "SendBlockReason",
+    "ExecutionDecision",
+    "build_attempt_exchange",
+    "classify_execution_failure",
+    "evaluate_send_gate",
+]
+
+
+# ---------------------------------------------------------------------------
+# 发送前门禁 token（稳定机器码；blocked_reason 保存安全中文说明）
+# ---------------------------------------------------------------------------
+
+
+class SendBlockReason(StrEnum):
+    """发送前门禁失败原因（稳定 token；只检查、不修改 payload/库存）。"""
+
+    ACCOUNT_DISABLED = "account_disabled"
+    CREDENTIAL_MISSING = "credential_missing"
+    PAYLOAD_HASH_MISMATCH = "payload_hash_mismatch"
+    PRICE_CHANGED = "price_changed"
+    PRICE_MISSING = "price_missing"
+    STOCK_UNAVAILABLE = "stock_unavailable"
+    INVENTORY_UNAVAILABLE = "inventory_unavailable"
+
+
+class SendGateScope(StrEnum):
+    """门禁失败的影响范围：只停当前 Submission / 停同计划 / 停同账号。"""
+
+    SUBMISSION = "submission"
+    PLAN = "plan"
+    ACCOUNT = "account"
+
+
+#: 门禁失败的安全说明（中文界面文案；blocked_reason 保存这些固定文本）。
+GATE_BLOCK_LABELS: Mapping[SendBlockReason, str] = {
+    SendBlockReason.ACCOUNT_DISABLED: "渠道账号已停用；请启用账号后重新检查并执行",
+    SendBlockReason.CREDENTIAL_MISSING: "账号缺少有效凭证引用；请管理员配置凭证后重试",
+    SendBlockReason.PAYLOAD_HASH_MISMATCH: "冻结 payload 与计划不一致（数据完整性异常）；请重新创建计划",
+    SendBlockReason.PRICE_CHANGED: "确认后售价发生变化；原计划不执行，请克隆为新草稿重新确认",
+    SendBlockReason.PRICE_MISSING: "缺少渠道售价记录；请先设置售价",
+    SendBlockReason.STOCK_UNAVAILABLE: "可分配库存不足；请补充库存后重新检查并执行",
+    SendBlockReason.INVENTORY_UNAVAILABLE: "库存可用性查询失败，无法确认库存；请稍后重新检查",
+}
+
+_SCOPE_BY_REASON: Mapping[SendBlockReason, SendGateScope] = {
+    SendBlockReason.ACCOUNT_DISABLED: SendGateScope.ACCOUNT,
+    SendBlockReason.CREDENTIAL_MISSING: SendGateScope.ACCOUNT,
+    SendBlockReason.PAYLOAD_HASH_MISMATCH: SendGateScope.PLAN,
+    SendBlockReason.PRICE_CHANGED: SendGateScope.PLAN,
+    SendBlockReason.PRICE_MISSING: SendGateScope.PLAN,
+    SendBlockReason.STOCK_UNAVAILABLE: SendGateScope.SUBMISSION,
+    SendBlockReason.INVENTORY_UNAVAILABLE: SendGateScope.SUBMISSION,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SendGateBlock:
+    """一条发送前门禁失败（不可变）：稳定 reason + 安全说明 + 影响范围。"""
+
+    reason: SendBlockReason
+    label: str
+    scope: SendGateScope
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reason, SendBlockReason):
+            raise TypeError("reason must be a SendBlockReason")
+        if not isinstance(self.label, str) or not self.label:
+            raise TypeError("label must be a non-empty string")
+        if not isinstance(self.scope, SendGateScope):
+            raise TypeError("scope must be a SendGateScope")
+
+
+def _block(reason: SendBlockReason) -> SendGateBlock:
+    return SendGateBlock(
+        reason=reason,
+        label=GATE_BLOCK_LABELS[reason],
+        scope=_SCOPE_BY_REASON[reason],
+    )
+
+
+def evaluate_send_gate(
+    *,
+    account: ChannelAccount,
+    submission: Submission,
+    plan: ListingPlan | None = None,
+    enforce_plan_checks: bool = False,
+    price_latest: Mapping[str, ChannelPriceRecord] | None = None,
+    availability: Mapping[str, InventoryAvailability] | None = None,
+) -> SendGateBlock | None:
+    """发送前安全门禁的**纯评估**（只读；返回第一条失败的稳定原因，None = 通过）。
+
+    检查顺序固定（确定性，任一失败即停）：
+
+    1. 账号启用（本地静态状态）；
+    2. credential 引用可用（不透明引用存在；真实凭证有效性由渠道在写时裁决）；
+    3. payload 内容哈希与计划冻结内容一致（``enforce_plan_checks`` 时）；
+    4. 每 SKU 当前售价 == 计划确认售价（缺失记录 = 阻止）；
+    5. 每 SKU 可分配基础件数 ≥ 计划确认的基础件数（``availability`` 结果必须
+       已由调用方经 ``InventoryAvailabilityPort`` 取得；本函数不做 IO）。
+
+    本函数**不修改** payload / 库存 / 任何状态；数量一律使用计划内用户确认值
+    （V2 13.1/13.3），不读取最新总库存替换。
+    """
+    if not isinstance(account, ChannelAccount):
+        raise TypeError("account must be a ChannelAccount")
+    if not isinstance(submission, Submission):
+        raise TypeError("submission must be a Submission")
+    if not account.enabled:
+        return _block(SendBlockReason.ACCOUNT_DISABLED)
+    if not account.credential_ref:
+        return _block(SendBlockReason.CREDENTIAL_MISSING)
+    if enforce_plan_checks and plan is not None:
+        if not isinstance(plan, ListingPlan):
+            raise TypeError("plan must be a ListingPlan")
+        frozen = plan.frozen_payload
+        if (
+            frozen is None
+            or frozen.payload_sha256 != submission.payload.payload_sha256
+            or frozen.payload_bytes != submission.payload.payload_bytes
+        ):
+            return _block(SendBlockReason.PAYLOAD_HASH_MISMATCH)
+        prices = price_latest or {}
+        for member in plan.members:
+            record = prices.get(member.internal_sku)
+            if record is None:
+                return _block(SendBlockReason.PRICE_MISSING)
+            if record.amount != member.price_clp:
+                return _block(SendBlockReason.PRICE_CHANGED)
+        available = availability or {}
+        for member in plan.members:
+            result = available.get(member.internal_sku)
+            if result is None:
+                return _block(SendBlockReason.INVENTORY_UNAVAILABLE)
+            if not availability_has_enough(result, member.required_base_units):
+                return _block(SendBlockReason.STOCK_UNAVAILABLE)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 占用写回 Port（成功后才确认占用；UNKNOWN 保留安全占用）
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class PublishOccupancyPort(Protocol):
+    """渠道发布占用**写回** Port（S6-04 库存绑定实现；只经本 Port 入账）。
+
+    实现必须与 ``ChannelStore.finalize_execution`` **同一库原子生效**（真实实现 =
+    统一 SQLite Repository），禁止「渠道已确认但本地占用丢失」或「占用已加但
+    Submission 仍 SENDING」的部分状态；硬约束（confirmed+unknown ≤ 总库存）由
+    实现侧乐观 CAS 复核（越界抛 ``ConflictError``）。
+    """
+
+    def confirm_publish(
+        self,
+        internal_sku: str,
+        channel_account_key: str,
+        base_units: int,
+        *,
+        at: datetime,
+    ) -> None:
+        """渠道明确成功：为该 (SKU, 账号) 确认 ``base_units`` 基础件占用。"""
+
+    def mark_unknown_exposure(
+        self,
+        internal_sku: str,
+        channel_account_key: str,
+        base_units: int,
+        *,
+        at: datetime,
+    ) -> None:
+        """结果不确定（UNKNOWN）：为该 (SKU, 账号) 记录安全占用
+        （不可自动释放，只能显式对账转移）。"""
+
+    def confirm_unknown_exposure(
+        self,
+        internal_sku: str,
+        channel_account_key: str,
+        base_units: int,
+        *,
+        at: datetime,
+    ) -> None:
+        """对账确认渠道目标存在：把此前记录的未知占用转移到已确认占用
+        （要求既有 unknown exposure ≥ base_units，否则 ``InvalidStateError``）。"""
+
+
+# ---------------------------------------------------------------------------
+# 执行失败/结果分类（纯函数；Worker ↔ Adapter 接缝唯一解释处）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionDecision:
+    """一次渠道执行结果的确定性分类（供终态落库与测试）。"""
+
+    outcome: AttemptOutcome
+    error: ChannelError | None = None
+    uncertain_reason: UncertainReason | None = None
+    note: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.outcome, AttemptOutcome):
+            raise TypeError("outcome must be an AttemptOutcome")
+        if self.outcome is AttemptOutcome.FAILED and not isinstance(self.error, ChannelError):
+            raise TypeError("failed decision requires a ChannelError")
+        if self.outcome is AttemptOutcome.UNKNOWN and not isinstance(
+            self.uncertain_reason, UncertainReason
+        ):
+            raise TypeError("unknown decision requires an UncertainReason")
+        if self.outcome is AttemptOutcome.SUCCEEDED and (self.error is not None
+                                                         or self.uncertain_reason is not None):
+            raise TypeError("succeeded decision must not carry error or uncertain reason")
+
+
+#: 厂商 Adapter 镜像 token → 冻结 UncertainReason token（确定性映射）。
+_UNCERTAIN_TOKEN_ALIASES: Mapping[str, UncertainReason] = {
+    "timeout": UncertainReason.TIMEOUT,
+    "connection_dropped": UncertainReason.CONNECTION_DROPPED,
+    "disconnect": UncertainReason.CONNECTION_DROPPED,
+    "response_parse_failed": UncertainReason.RESPONSE_PARSE_FAILED,
+    "malformed_response": UncertainReason.RESPONSE_PARSE_FAILED,
+    "response_lost": UncertainReason.RESPONSE_LOST,
+}
+
+_VALID_FAILURE_KIND_VALUES = frozenset(item.value for item in ChannelFailureKind)
+
+
+def _as_token(value: object) -> str | None:
+    """把可能为镜像枚举/字符串的 token 归一为普通字符串。"""
+    if isinstance(value, str):
+        return value
+    if hasattr(value, "value") and isinstance(value.value, str):
+        return value.value
+    return None
+
+
+def _duck_channel_error(exc: BaseException) -> ChannelError | None:
+    """从异常中解码已分类失败（``channel_error`` 属性 或 异常自身镜像形态）。"""
+    candidate: object | None = getattr(exc, "channel_error", None)
+    if candidate is None:
+        candidate = exc
+    kind = _as_token(getattr(candidate, "kind", None))
+    message = getattr(candidate, "message", None)
+    if kind not in _VALID_FAILURE_KIND_VALUES or not isinstance(message, str) or not message:
+        return None
+    try:
+        code = _as_token(getattr(candidate, "code", None))
+        details = getattr(candidate, "details", None)
+        if details is not None and not isinstance(details, Mapping):
+            details = None
+        occurred_at = getattr(candidate, "occurred_at", None)
+        if not isinstance(occurred_at, datetime):
+            occurred_at = None
+        return ChannelError(
+            kind=kind,
+            message=message,
+            code=code,
+            details=dict(details) if details is not None else None,
+            occurred_at=occurred_at,
+        )
+    except Exception:  # noqa: BLE001 —— 镜像形态不完整时按无法分类处理
+        return None
+
+
+def _duck_uncertain_reason(exc: BaseException) -> UncertainReason | None:
+    """从异常中解码不确定传输原因（``reason``/``uncertain_reason`` 属性）。"""
+    raw: object = getattr(exc, "reason", None)
+    if raw is None:
+        raw = getattr(exc, "uncertain_reason", None)
+    if raw is None:
+        return None
+    if isinstance(raw, UncertainReason):
+        return raw
+    token = _as_token(raw)
+    if token is None:
+        return None
+    return _UNCERTAIN_TOKEN_ALIASES.get(token)
+
+
+def classify_execution_failure(exc: BaseException) -> ExecutionDecision:
+    """把 Adapter 异常确定性分类为 FAILED / UNKNOWN（Worker 接缝唯一解释处）。
+
+    顺序固定：已分类失败（携带安全 ChannelError 的异常）→ 不确定传输（携带
+    reason token 的异常）→ 内建传输异常族 → **fail-safe UNKNOWN**（``response_lost``
+    + note，禁止自动重发）。公开错误永不回显异常内部值。
+    """
+    if not isinstance(exc, BaseException):
+        raise TypeError("exc must be an exception")
+    error = _duck_channel_error(exc)
+    if error is not None:
+        return ExecutionDecision(outcome=AttemptOutcome.FAILED, error=error)
+    reason = _duck_uncertain_reason(exc)
+    if reason is not None:
+        return ExecutionDecision(outcome=AttemptOutcome.UNKNOWN, uncertain_reason=reason)
+    if isinstance(exc, TimeoutError):
+        return ExecutionDecision(
+            outcome=AttemptOutcome.UNKNOWN, uncertain_reason=UncertainReason.TIMEOUT
+        )
+    if isinstance(exc, (ConnectionError, OSError)):
+        return ExecutionDecision(
+            outcome=AttemptOutcome.UNKNOWN,
+            uncertain_reason=UncertainReason.CONNECTION_DROPPED,
+        )
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        return ExecutionDecision(
+            outcome=AttemptOutcome.UNKNOWN,
+            uncertain_reason=UncertainReason.RESPONSE_PARSE_FAILED,
+        )
+    return ExecutionDecision(
+        outcome=AttemptOutcome.UNKNOWN,
+        uncertain_reason=UncertainReason.RESPONSE_LOST,
+        note="unclassified adapter exception; treated as an uncertain transport outcome",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Attempt 记录构造（只保存脱敏快照）
+# ---------------------------------------------------------------------------
+
+
+def build_attempt_exchange(
+    payload: FrozenPayload | None,
+    *,
+    at: datetime,
+    request_id: str | None = None,
+) -> SanitizedExchange:
+    """为一次发送构造脱敏交互快照（只含 payload 脱敏正文；无响应正文捕获）。"""
+    request_body = sanitize_body(payload.payload_bytes) if payload is not None else None
+    return SanitizedExchange(
+        request_headers={},
+        request_body=request_body,
+        response_headers=None,
+        response_body=None,
+        occurred_at=at,
+        request_id=request_id,
+    )
+
+
+def _build_attempt(
+    submission: Submission,
+    kind: AttemptKind,
+    outcome: AttemptOutcome,
+    *,
+    started_at: datetime,
+    finished_at: datetime,
+    error: ChannelError | None = None,
+    uncertain_reason: UncertainReason | None = None,
+    note: str | None = None,
+) -> SubmissionAttempt:
+    sequence = len(submission.attempts) + 1
+    exchange = build_attempt_exchange(
+        submission.payload if kind is AttemptKind.SEND else None,
+        at=finished_at,
+        request_id=submission.submission_id,
+    )
+    return SubmissionAttempt(
+        attempt_id=f"{submission.submission_id}.att.{sequence}",
+        submission_id=submission.submission_id,
+        sequence=sequence,
+        kind=kind,
+        outcome=outcome,
+        started_at=started_at,
+        finished_at=finished_at,
+        exchange=exchange,
+        error=error,
+        uncertain_reason=uncertain_reason,
+        note=note,
+    )
+
+
+def _reconcile_interrupted_label() -> str:
+    return "对账任务中断，结果未确认；请人工核对渠道后台后重新发起对账"
+
+
+def _needs_review_unresolved_label() -> str:
+    return "只读对账仍无法确认目标状态；请人工核对渠道后台"
+
+
+def _reconcile_target_missing_message() -> str:
+    return "channel does not report the target listing; the send did not land"
+
+
+# ---------------------------------------------------------------------------
+# ChannelWorker
+# ---------------------------------------------------------------------------
+
+
+class ChannelWorker:
+    """单 Worker：渠道 Job 执行循环与崩溃恢复（只经 Port 依赖）。
+
+    依赖注入（构造期 runtime_checkable 校验）：``store``（ChannelStore）、
+    ``adapters``（Channel → ChannelAdapter 映射；缺失渠道 = 配置错误）、
+    ``availability``（InventoryAvailabilityPort：发送前库存只读检查）、
+    ``occupancy``（PublishOccupancyPort：成功/不确定后的占用写回）、
+    ``write_gate``（维护只读门禁：维护期不领取新 Job）、``clock``（可选；
+    默认 utc_now）。
+
+    使用方式：嵌入者先调用 ``recover()``（启动恢复），随后循环调用 ``run_once()``
+    直到返回 False 并休眠轮询。
+    """
+
+    __slots__ = (
+        "_store",
+        "_adapters",
+        "_availability",
+        "_occupancy",
+        "_write_gate",
+        "_clock",
+    )
+
+    def __init__(
+        self,
+        *,
+        store: ChannelStore,
+        adapters: Mapping[Channel, ChannelAdapter],
+        availability: InventoryAvailabilityPort,
+        occupancy: PublishOccupancyPort,
+        write_gate: ChannelWriteGate,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if not isinstance(store, ChannelStore):
+            raise TypeError("worker requires a conforming ChannelStore")
+        if not isinstance(availability, InventoryAvailabilityPort):
+            raise TypeError("worker requires a conforming InventoryAvailabilityPort")
+        if not isinstance(occupancy, PublishOccupancyPort):
+            raise TypeError("worker requires a conforming PublishOccupancyPort")
+        if not isinstance(write_gate, ChannelWriteGate):
+            raise TypeError("worker requires a conforming ChannelWriteGate")
+        if not isinstance(adapters, Mapping):
+            raise TypeError("adapters must be a mapping of Channel to ChannelAdapter")
+        resolved: dict[Channel, ChannelAdapter] = {}
+        for channel, adapter in adapters.items():
+            if not isinstance(channel, Channel):
+                raise TypeError("adapter keys must be Channel members")
+            if not isinstance(adapter, ChannelAdapter):
+                raise TypeError(f"no conforming ChannelAdapter for {channel.value}")
+            resolved[channel] = adapter
+        if not resolved:
+            raise TypeError("at least one channel adapter must be provided")
+        self._store = store
+        self._adapters = resolved
+        self._availability = availability
+        self._occupancy = occupancy
+        self._write_gate = write_gate
+        self._clock = clock if clock is not None else utc_now
+
+    # ------------------------------------------------------------ 时间/上下文
+
+    def _now(self, at: datetime | None) -> datetime:
+        return at if isinstance(at, datetime) else self._clock()
+
+    def _system_context(self, job: Job) -> ExecutionContext:
+        return ExecutionContext(
+            actor=f"system:{job.job_type}",
+            source=Source.WORKER,
+            capabilities=None,
+            request_id=None,
+            idempotency_key=None,
+            triggered_by=job.created_by,
+        )
+
+    # ------------------------------------------------------------ 崩溃恢复
+
+    def recover(self, *, at: datetime | None = None) -> int:
+        """启动恢复：把所有遗留 RUNNING Job（上一次进程中断）按 fail-safe 落为
+        UNKNOWN，不重放任何不确定写。
+
+        - 发送 Job：其 Submission 处于 SENDING（渠道写已可能到达）→ Submission
+          UNKNOWN（Attempt：SEND/UNKNOWN/``response_lost``），保留安全占用；Job
+          → UNKNOWN。**不重发 payload。**
+        - 对账 Job：其 Submission 处于 RECONCILING（只读对账被打断）→ Submission
+          NEEDS_REVIEW（人工决定），Job → UNKNOWN。
+        - 状态不一致（Submission 不在执行中状态）→ ``InvalidStateError``
+          （fail-closed，提示数据漂移）。
+        """
+        at_time = self._now(at)
+        recovered = 0
+        for job in tuple(self._store.list_running_jobs()):
+            if job.status is not JobStatus.RUNNING:
+                continue
+            self._recover_job(job, at=at_time)
+            recovered += 1
+        return recovered
+
+    def _recover_job(self, job: Job, *, at: datetime) -> None:
+        submission = self._store.get_submission(job.submission_id)
+        if submission is None or not isinstance(submission, Submission):
+            raise InvalidStateError(
+                "a running job references a missing submission",
+                details={"field": "submission_id", "reason": "store_invalid"},
+            )
+        if job.job_type == JOB_TYPE_RECONCILE:
+            if submission.status is not SubmissionStatus.RECONCILING:
+                raise InvalidStateError(
+                    "a running reconcile job references a non-reconciling submission",
+                    details={"field": "status", "reason": "state_drift"},
+                )
+            final_submission = submission.needs_review(
+                reason=_reconcile_interrupted_label(), at=at
+            )
+            final_job = job.mark_unknown(at=at)
+            self._store.finalize_execution(submission=final_submission, job=final_job)
+            return
+        # 发送 Job：崩溃前写可能已到达渠道 → 不确定。
+        if submission.status is not SubmissionStatus.SENDING:
+            raise InvalidStateError(
+                "a running send job references a non-sending submission",
+                details={"field": "status", "reason": "state_drift"},
+            )
+        attempt = _build_attempt(
+            submission,
+            AttemptKind.SEND,
+            AttemptOutcome.UNKNOWN,
+            started_at=job.started_at if job.started_at is not None else at,
+            finished_at=at,
+            uncertain_reason=UncertainReason.RESPONSE_LOST,
+            note="worker interrupted before a channel response was recorded",
+        )
+        final_submission = submission.mark_unknown(attempt)
+        final_job = job.mark_unknown(at=at)
+        self._mark_unknown_occupancy(submission, at=at)
+        self._store.finalize_execution(submission=final_submission, job=final_job)
+
+    # ------------------------------------------------------------ 执行循环
+
+    def run_once(self, *, at: datetime | None = None) -> bool:
+        """处理一个待执行 Job（PENDING）。返回是否处理了任何工作（False = 空闲）。
+
+        顺序：取最早的 PENDING Job → 系统上下文 + 维护只读门禁（维护期不领取）→
+        按类型执行（publish/update 发送；reconcile 只读对账；未知类型取消）。
+        """
+        at_time = self._now(at)
+        job = self._store.next_pending_job()
+        if job is None or not isinstance(job, Job):
+            return False
+        if job.status is not JobStatus.PENDING:
+            return False
+        ctx = self._system_context(job)
+        try:
+            self._write_gate.require_write_allowed(ctx, CHANNEL_WRITE_OPERATION)
+        except Exception:  # noqa: BLE001 —— 维护只读：不领取任何新 Job（保持 PENDING）
+            return False
+        if job.job_type == JOB_TYPE_RECONCILE:
+            self._execute_reconcile_job(job, ctx, at=at_time)
+            return True
+        if job.job_type in (JOB_TYPE_PUBLISH, JOB_TYPE_UPDATE):
+            self._execute_send_job(job, ctx, at=at_time)
+            return True
+        # 未知 Job type：数据漂移/配置错误——取消 PENDING Job（不做渠道动作）。
+        canceled = job.cancel(by=ctx.actor, at=at_time)
+        self._store.save_job(canceled, expected_status=JobStatus.PENDING)
+        return True
+
+    # ------------------------------------------------------------ 发送执行
+
+    def _execute_send_job(
+        self, job: Job, ctx: ExecutionContext, *, at: datetime
+    ) -> None:
+        submission = self._store.get_submission(job.submission_id)
+        if submission is None or not isinstance(submission, Submission):
+            raise InvalidStateError(
+                "a pending job references a missing submission",
+                details={"field": "submission_id", "reason": "store_invalid"},
+            )
+        if submission.status is not SubmissionStatus.QUEUED:
+            # Submission 已被取消/阻断/已执行：取消该 PENDING Job（幂等护栏：
+            # 已执行的 Submission 绝不二次发送）。
+            canceled = job.cancel(by=ctx.actor, at=at)
+            self._store.save_job(canceled, expected_status=JobStatus.PENDING)
+            return
+        if submission.attempts:
+            raise InvalidStateError(
+                "an executed submission must never be sent again",
+                details={"field": "attempts", "reason": "already_executed"},
+            )
+        if submission.operation not in (
+            SubmissionOperation.PUBLISH,
+            SubmissionOperation.UPDATE,
+        ):
+            # 无执行器的 operation（stop 等尚未冻结执行面）：取消 PENDING Job，
+            # 保持 Submission 原状（fail-closed，绝不误发）。
+            canceled = job.cancel(by=ctx.actor, at=at)
+            self._store.save_job(canceled, expected_status=JobStatus.PENDING)
+            return
+        account = self._store.get_account(submission.channel_account_key)
+        listing = self._store.get_listing(
+            submission.channel_account_key, submission.listing_key
+        )
+        if listing is None or not isinstance(listing, ChannelListing):
+            raise InvalidStateError(
+                "a queued submission references a missing listing",
+                details={"field": "listing_key", "reason": "store_invalid"},
+            )
+        plan = self._load_send_plan(submission)
+        # 只读门禁（任何发送/领取前）：
+        gate_block = self._evaluate_gate(account, submission, listing, plan, at=at)
+        if gate_block is not None:
+            self._block_before_send(job, ctx, submission, plan, account, gate_block, at=at)
+            return
+        # 门禁通过：原子领取（Job RUNNING + Submission SENDING）。
+        running = job.start(at=at)
+        sending = submission.send_started(at=at)
+        try:
+            self._store.claim_send(running, sending)
+        except ConflictError:
+            return  # 并发领取冲突：什么都不做（另一执行者/取消已生效）
+        self._run_send(running, sending, account, listing, plan, ctx, at=at)
+
+    def _load_send_plan(self, submission: Submission) -> ListingPlan | None:
+        if submission.plan_id is None:
+            return None
+        plan = self._store.get_plan(submission.plan_id)
+        if plan is None or not isinstance(plan, ListingPlan):
+            if submission.operation is SubmissionOperation.PUBLISH:
+                raise InvalidStateError(
+                    "a publish submission must reference its listing plan",
+                    details={"field": "plan_id", "reason": "store_invalid"},
+                )
+            return None
+        return plan
+
+    def _evaluate_gate(
+        self,
+        account: ChannelAccount | None,
+        submission: Submission,
+        listing: ChannelListing,
+        plan: ListingPlan | None,
+        *,
+        at: datetime,
+    ) -> SendGateBlock | None:
+        """读取发送前所需事实并执行纯门禁（账号缺失按账号停用阻断）。"""
+        if account is None or not isinstance(account, ChannelAccount):
+            return _block(SendBlockReason.ACCOUNT_DISABLED)
+        enforce_plan_checks = submission.operation is SubmissionOperation.PUBLISH
+        prices: dict[str, ChannelPriceRecord] = {}
+        availability: dict[str, InventoryAvailability] = {}
+        if enforce_plan_checks and plan is not None:
+            for member in plan.members:
+                records = tuple(
+                    self._store.list_price_records(
+                        submission.channel_account_key, member.internal_sku
+                    )
+                )
+                if records:
+                    prices[member.internal_sku] = records[-1]
+            for member in plan.members:
+                try:
+                    result = self._availability.check_available_units(member.internal_sku)
+                except Exception:  # noqa: BLE001 —— fail-closed：来源不可用按阻止处理
+                    return _block(SendBlockReason.INVENTORY_UNAVAILABLE)
+                if not isinstance(result, InventoryAvailability):
+                    return _block(SendBlockReason.INVENTORY_UNAVAILABLE)
+                availability[member.internal_sku] = result
+        return evaluate_send_gate(
+            account=account,
+            submission=submission,
+            plan=plan,
+            enforce_plan_checks=enforce_plan_checks,
+            price_latest=prices,
+            availability=availability,
+        )
+
+    def _block_before_send(
+        self,
+        job: Job,
+        ctx: ExecutionContext,
+        submission: Submission,
+        plan: ListingPlan | None,
+        account: ChannelAccount | None,
+        gate_block: SendGateBlock,
+        *,
+        at: datetime,
+    ) -> None:
+        """门禁失败：Submission → BLOCKED、其 PENDING Job → CANCELED（未发送）。"""
+        blocked = submission.block(reason=gate_block.label, at=at)
+        canceled = job.cancel(by=ctx.actor, at=at)
+        plan_after: ListingPlan | None = None
+        if (
+            gate_block.reason is SendBlockReason.PRICE_CHANGED
+            and plan is not None
+            and plan.status is ListingPlanStatus.CONFIRMED
+        ):
+            plan_after = plan.mark_blocked_price_changed(at=at)
+        self._store.block_before_send(
+            job=canceled,
+            submission=blocked,
+            plan=plan_after,
+        )
+        self._block_related_submissions(
+            ctx,
+            submission,
+            plan,
+            account,
+            scope=gate_block.scope,
+            label=gate_block.label,
+            at=at,
+        )
+
+    def _block_related_submissions(
+        self,
+        ctx: ExecutionContext,
+        current: Submission,
+        plan: ListingPlan | None,
+        account: ChannelAccount | None,
+        *,
+        scope: SendGateScope,
+        label: str,
+        at: datetime,
+    ) -> None:
+        """按影响范围把其它 QUEUED Submission 一并 BLOCKED（PENDING Job 取消）。
+
+        范围：PLAN（同计划未发送项；价格/数据完整性阻断）、ACCOUNT（同账号全部
+        未发送项；账号停用/凭证缺失阻断）、SUBMISSION（只当前项）。
+        """
+        targets: Sequence[Submission] = ()
+        if scope is SendGateScope.PLAN and plan is not None:
+            targets = tuple(
+                row for row in self._store.list_submissions_for_plan(plan.plan_id)
+                if row.submission_id != current.submission_id
+            )
+        elif scope is SendGateScope.ACCOUNT and account is not None:
+            targets = tuple(
+                row for row in self._store.list_submissions_for_account(
+                    account.channel_account_key
+                )
+                if row.submission_id != current.submission_id
+            )
+        for row in targets:
+            if row.status is not SubmissionStatus.QUEUED:
+                continue
+            blocked = row.block(reason=label, at=at)
+            try:
+                self._store.save_submission(blocked, expected_status=SubmissionStatus.QUEUED)
+            except ConflictError:
+                continue  # 并发已变化：跳过该行
+            for job in self._store.list_jobs_for_submission(row.submission_id):
+                if job.status is JobStatus.PENDING:
+                    canceled = job.cancel(by=ctx.actor, at=at)
+                    self._store.save_job(canceled, expected_status=JobStatus.PENDING)
+
+    # ------------------------------------------------------------ 发送（已领取）
+
+    def _run_send(
+        self,
+        job: Job,
+        submission: Submission,
+        account: ChannelAccount,
+        listing: ChannelListing,
+        plan: ListingPlan | None,
+        ctx: ExecutionContext,
+        *,
+        at: datetime,
+    ) -> None:
+        adapter = self._adapter_for(submission.channel)
+        started_at = at
+        try:
+            if submission.operation is SubmissionOperation.PUBLISH:
+                result = adapter.publish(account, listing, submission.payload)
+            elif submission.operation is SubmissionOperation.UPDATE:
+                result = adapter.update(account, listing, submission.payload)
+            else:
+                raise InvalidStateError(
+                    "the worker has no executor for this submission operation",
+                    details={"field": "operation", "reason": "unsupported_operation"},
+                )
+        except Exception as exc:  # noqa: BLE001 —— Adapter 接缝统一分类
+            decision = classify_execution_failure(exc)
+            self._finalize_send_decision(
+                submission, job, listing, plan, ctx,
+                started_at=started_at, finished_at=at, decision=decision,
+            )
+            return
+        # 成功结果：校验 Adapter 返回形态（契约违约 = 不确定）。
+        if submission.operation is SubmissionOperation.PUBLISH:
+            if not isinstance(result, ListingPublishResult):
+                decision = ExecutionDecision(
+                    outcome=AttemptOutcome.UNKNOWN,
+                    uncertain_reason=UncertainReason.RESPONSE_PARSE_FAILED,
+                    note="adapter returned an invalid publish result",
+                )
+                self._finalize_send_decision(
+                    submission, job, listing, plan, ctx,
+                    started_at=started_at, finished_at=at, decision=decision,
+                )
+                return
+            listing_after = listing.record_external_ids(
+                external_listing_id=result.external_listing_id,
+                external_variant_ids=dict(result.external_variant_ids),
+                recorded_at=at,
+            )
+        else:
+            if not isinstance(result, ListingUpdateResult):
+                decision = ExecutionDecision(
+                    outcome=AttemptOutcome.UNKNOWN,
+                    uncertain_reason=UncertainReason.RESPONSE_PARSE_FAILED,
+                    note="adapter returned an invalid update result",
+                )
+                self._finalize_send_decision(
+                    submission, job, listing, plan, ctx,
+                    started_at=started_at, finished_at=at, decision=decision,
+                )
+                return
+            listing_after = listing
+        decision = ExecutionDecision(outcome=AttemptOutcome.SUCCEEDED)
+        self._finalize_send_decision(
+            submission, job, listing_after, plan, ctx,
+            started_at=started_at, finished_at=at, decision=decision,
+        )
+
+    def _finalize_send_decision(
+        self,
+        submission: Submission,
+        job: Job,
+        listing: ChannelListing,
+        plan: ListingPlan | None,
+        ctx: ExecutionContext,
+        *,
+        started_at: datetime,
+        finished_at: datetime,
+        decision: ExecutionDecision,
+    ) -> None:
+        """按分类结果推进 Submission/Job 终态并原子落库（不自动重试）。"""
+        if decision.outcome is AttemptOutcome.SUCCEEDED:
+            attempt = _build_attempt(
+                submission, AttemptKind.SEND, AttemptOutcome.SUCCEEDED,
+                started_at=started_at, finished_at=finished_at,
+            )
+            final_submission = submission.succeed(attempt)
+            final_job = job.succeed(at=finished_at)
+            if submission.operation is SubmissionOperation.PUBLISH and plan is not None:
+                for member in plan.members:
+                    self._occupancy.confirm_publish(
+                        member.internal_sku,
+                        submission.channel_account_key,
+                        member.required_base_units,
+                        at=finished_at,
+                    )
+            listing_after = listing if submission.operation is SubmissionOperation.PUBLISH else None
+            self._store.finalize_execution(
+                submission=final_submission,
+                job=final_job,
+                listing=listing_after,
+            )
+            return
+        if decision.outcome is AttemptOutcome.UNKNOWN:
+            attempt = _build_attempt(
+                submission, AttemptKind.SEND, AttemptOutcome.UNKNOWN,
+                started_at=started_at, finished_at=finished_at,
+                uncertain_reason=decision.uncertain_reason,
+                note=decision.note,
+            )
+            final_submission = submission.mark_unknown(attempt)
+            final_job = job.mark_unknown(at=finished_at)
+            self._mark_unknown_occupancy(submission, at=finished_at)
+            self._store.finalize_execution(submission=final_submission, job=final_job)
+            return
+        # FAILED（明确失败）：Attempt 携带已分类错误；失败不改变占用。
+        attempt = _build_attempt(
+            submission, AttemptKind.SEND, AttemptOutcome.FAILED,
+            started_at=started_at, finished_at=finished_at,
+            error=decision.error,
+            note=decision.note,
+        )
+        final_submission = submission.fail(attempt)
+        final_job = job.fail(at=finished_at)
+        self._store.finalize_execution(submission=final_submission, job=final_job)
+        if decision.error is not None and decision.error.is_global:
+            # 全局失败（账号/鉴权/限流/渠道不可用）：同计划其余未发送项保持 BLOCKED。
+            self._block_plan_siblings(ctx, submission, plan, decision.error.message, at=finished_at)
+
+    def _block_plan_siblings(
+        self,
+        ctx: ExecutionContext,
+        current: Submission,
+        plan: ListingPlan | None,
+        label: str,
+        *,
+        at: datetime,
+    ) -> None:
+        if plan is None:
+            return
+        for row in self._store.list_submissions_for_plan(plan.plan_id):
+            if row.submission_id == current.submission_id or row.status is not SubmissionStatus.QUEUED:
+                continue
+            blocked = row.block(reason=label, at=at)
+            try:
+                self._store.save_submission(blocked, expected_status=SubmissionStatus.QUEUED)
+            except ConflictError:
+                continue
+            for job in self._store.list_jobs_for_submission(row.submission_id):
+                if job.status is JobStatus.PENDING:
+                    canceled = job.cancel(by=ctx.actor, at=at)
+                    self._store.save_job(canceled, expected_status=JobStatus.PENDING)
+
+    def _mark_unknown_occupancy(self, submission: Submission, *, at: datetime) -> None:
+        """UNKNOWN/恢复路径：publish 结果不确定 → 保留**安全占用**（未知暴露）。"""
+        if submission.operation is not SubmissionOperation.PUBLISH:
+            return
+        plan = self._store.get_plan(submission.plan_id) if submission.plan_id else None
+        if plan is None or not isinstance(plan, ListingPlan):
+            return
+        for member in plan.members:
+            self._occupancy.mark_unknown_exposure(
+                member.internal_sku,
+                submission.channel_account_key,
+                member.required_base_units,
+                at=at,
+            )
+
+    # ------------------------------------------------------------ 只读对账
+
+    def _execute_reconcile_job(
+        self, job: Job, ctx: ExecutionContext, *, at: datetime
+    ) -> None:
+        submission = self._store.get_submission(job.submission_id)
+        if submission is None or not isinstance(submission, Submission):
+            raise InvalidStateError(
+                "a pending reconcile job references a missing submission",
+                details={"field": "submission_id", "reason": "store_invalid"},
+            )
+        if submission.status is not SubmissionStatus.RECONCILING:
+            canceled = job.cancel(by=ctx.actor, at=at)
+            self._store.save_job(canceled, expected_status=JobStatus.PENDING)
+            return
+        running = job.start(at=at)
+        try:
+            self._store.claim_job(running)
+        except ConflictError:
+            return  # 并发领取冲突：什么都不做
+        job = running
+        account = self._store.get_account(submission.channel_account_key)
+        listing = self._store.get_listing(
+            submission.channel_account_key, submission.listing_key
+        )
+        if account is None or listing is None:
+            raise InvalidStateError(
+                "a reconciling submission references a missing account or listing",
+                details={"field": "listing_key", "reason": "store_invalid"},
+            )
+        adapter = self._adapter_for(submission.channel)
+        try:
+            result = adapter.sync_status(account, listing)
+        except Exception as exc:  # noqa: BLE001
+            self._finalize_reconcile_failure(submission, job, at=at, exc=exc)
+            return
+        if not isinstance(result, ListingStatusResult):
+            decision = ExecutionDecision(
+                outcome=AttemptOutcome.UNKNOWN,
+                uncertain_reason=UncertainReason.RECONCILE_UNRESOLVED,
+                note="adapter returned an invalid listing status result",
+            )
+            self._finalize_reconcile_unknown(submission, job, at=at, note=decision.note)
+            return
+        if not result.found:
+            # 渠道明确不存在目标 → 对账确认未生效（明确失败，可重提）。
+            error = ChannelError(
+                kind=ChannelFailureKind.LISTING,
+                message=_reconcile_target_missing_message(),
+                occurred_at=result.observed_at,
+            )
+            attempt = _build_attempt(
+                submission, AttemptKind.RECONCILE, AttemptOutcome.FAILED,
+                started_at=job.started_at if job.started_at is not None else at,
+                finished_at=at,
+                error=error,
+            )
+            final_submission = submission.reconcile_failed(attempt)
+            final_job = job.fail(at=at)
+            self._store.finalize_execution(submission=final_submission, job=final_job)
+            return
+        # 渠道确认目标存在：发布对账成功（回填外部 ID + 未知占用转确认）。
+        listing_after: ChannelListing | None = None
+        if (
+            submission.operation is SubmissionOperation.PUBLISH
+            and listing.external_listing_id is None
+        ):
+            listing_after = listing.record_external_ids(
+                external_listing_id=result.external_listing_id,
+                external_variant_ids={},
+                recorded_at=at,
+            )
+        attempt = _build_attempt(
+            submission, AttemptKind.RECONCILE, AttemptOutcome.SUCCEEDED,
+            started_at=job.started_at if job.started_at is not None else at,
+            finished_at=at,
+        )
+        final_submission = submission.reconcile_succeeded(attempt)
+        final_job = job.succeed(at=at)
+        if submission.operation is SubmissionOperation.PUBLISH:
+            plan = self._store.get_plan(submission.plan_id) if submission.plan_id else None
+            if isinstance(plan, ListingPlan):
+                for member in plan.members:
+                    self._occupancy.confirm_unknown_exposure(
+                        member.internal_sku,
+                        submission.channel_account_key,
+                        member.required_base_units,
+                        at=at,
+                    )
+        self._store.finalize_execution(
+            submission=final_submission,
+            job=final_job,
+            listing=listing_after,
+        )
+
+    def _finalize_reconcile_failure(
+        self, submission: Submission, job: Job, *, at: datetime, exc: BaseException
+    ) -> None:
+        """对账查询异常：明确失败 → Submission FAILED；不确定 → NEEDS_REVIEW。"""
+        decision = classify_execution_failure(exc)
+        started_at = job.started_at if job.started_at is not None else at
+        if decision.outcome is AttemptOutcome.FAILED:
+            attempt = _build_attempt(
+                submission, AttemptKind.RECONCILE, AttemptOutcome.FAILED,
+                started_at=started_at, finished_at=at,
+                error=decision.error, note=decision.note,
+            )
+            final_submission = submission.reconcile_failed(attempt)
+            final_job = job.fail(at=at)
+            self._store.finalize_execution(submission=final_submission, job=final_job)
+            return
+        # 不确定（超时/断线等）：无法确认 → 人工复核；Job UNKNOWN（不重试）。
+        self._finalize_reconcile_unknown(submission, job, at=at, note=decision.note)
+
+    def _finalize_reconcile_unknown(
+        self, submission: Submission, job: Job, *, at: datetime, note: str | None
+    ) -> None:
+        attempt = _build_attempt(
+            submission, AttemptKind.RECONCILE, AttemptOutcome.UNKNOWN,
+            started_at=job.started_at if job.started_at is not None else at,
+            finished_at=at,
+            uncertain_reason=UncertainReason.RECONCILE_UNRESOLVED,
+            note=note,
+        )
+        final_submission = submission.needs_review(
+            reason=_needs_review_unresolved_label(), attempt=attempt, at=at
+        )
+        final_job = job.mark_unknown(at=at)
+        self._store.finalize_execution(submission=final_submission, job=final_job)
+
+    # ------------------------------------------------------------ 内部
+
+    def _adapter_for(self, channel: Channel) -> ChannelAdapter:
+        adapter = self._adapters.get(channel)
+        if adapter is None:
+            raise InvalidStateError(
+                "no channel adapter is configured for this channel",
+                details={"field": "channel", "reason": "configuration_error"},
+            )
+        return adapter

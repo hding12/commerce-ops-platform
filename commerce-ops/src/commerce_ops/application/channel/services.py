@@ -1,0 +1,1319 @@
+"""渠道 Application **批量服务**（S6-04B，V2 13.x/12.x；Web/CLI/Worker 唯一消费面）。
+
+在已冻结 S6-01 纯合同（``channel.accounts/plans/listings/submissions/attempts/jobs/
+prices/payload/operations``）之上，为 Browser/CLI 冻结**创建持久化 Plan/Submission/
+Job** 的命令服务与只读查询服务，并为单 Worker（``commerce_ops.worker``）冻结其唯一
+消费的 **Repository Port（``ChannelStore``）** 与维护只读门禁窄 Port
+（``ChannelWriteGate``）。边界（本模块 docstring 即契约）：
+
+- **无平台 IO**：Browser/CLI 经本服务只持久化状态与 Job；任何渠道写请求都在
+  ``confirm_plan``/``requeue_submission``/``resubmit_submission``/
+  ``reconcile_submission`` 时以 **PENDING Job** 表达，**不直接等待**渠道（V2 13.5）。
+  Adapter 调用只发生在 Worker（``worker.channel``）执行循环内。
+- **Web/CLI/Worker 只经本层**：三个入口从不直接操作 Repository（V2 2.2）。本模块
+  **不复制/不重写**任何冻结合同校验；状态迁移全部调用 S6-01 纯方法/``operations``
+  动作 helper。
+- **依赖只包括**：S6-01 纯合同、既有 ``application.contracts``，以及本模块声明的
+  ``ChannelStore``/``ChannelWriteGate``。**不导入** SQLite / Files / FastAPI / Web /
+  CLI / Worker / AI / 渠道 Adapter / 锁 / 时钟 / 路径 / 环境变量。
+- **能力门禁**（V2 5.2）：查询只读要求 ``read``；草稿/售价要求 Editor
+  （``product.write``/``pricing.write``）；确认/取消/重新执行/重提要求 Publisher/
+  Admin（``channel.publish``）；UNKNOWN 的**只读对账**要求 Viewer（``channel.sync``）。
+- **写纪律**：每个写命令先校验 context 类型 → Capability → 注入维护只读门禁
+  （operation token ``channel.write``，维护期由门禁一律拒绝）→ 领域状态/幂等校验
+  → **恰一次** store 原子提交。重复点击/重放由**业务身份幂等**保证：同一
+  plan_id/submission_id + 同内容 → 返回既有状态（不产生第二个 Job/Submission）；
+  内容漂移/身份冲突 → ``ConflictError``。系统**不自动重试**。
+- **错误纪律**：公开错误与 repr 永不回显输入值（message 静态、details 只含固定
+  field+稳定 reason）；store/依赖返回类型或归属漂移 fail-closed
+  （``InvalidStateError``）。
+
+本模块导出：operation token ``CHANNEL_WRITE_OPERATION``；Job type 固定 token
+（``channel.publish``/``channel.update``/``channel.reconcile``）；存储与门禁 Port
+（``ChannelStore``/``ChannelWriteGate``）；结果 DTO（``PlanConfirmResult`` /
+``SubmissionActionResult``）；``ChannelQueryService`` / ``ChannelCommandService``。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Final, Protocol, runtime_checkable
+
+from commerce_ops.application.contracts import (
+    Capability,
+    ConflictError,
+    ExecutionContext,
+    InvalidArgumentError,
+    InvalidStateError,
+    NotFoundError,
+    PermissionDeniedError,
+)
+from commerce_ops.application.channel._common import (
+    _invalid,
+    clean_identity_token,
+    clean_required_free_text,
+)
+from commerce_ops.application.channel.accounts import ChannelAccount
+from commerce_ops.application.channel.jobs import Job, JobStatus
+from commerce_ops.application.channel.listings import ChannelListing, ListingMember
+from commerce_ops.application.channel.operations import (
+    cancel_listing_plan,
+    cancel_submission,
+    confirm_listing_plan,
+    create_plan_draft,
+    create_submission,
+    queue_submission,
+    resubmit_submission,
+    set_channel_price,
+    update_plan_draft,
+)
+from commerce_ops.application.channel.payload import FrozenPayload, freeze_payload
+from commerce_ops.application.channel.plans import (
+    ListingMode,
+    ListingPlan,
+    ListingPlanStatus,
+    PlanMember,
+    parse_listing_mode,
+)
+from commerce_ops.application.channel.prices import ChannelPriceRecord
+from commerce_ops.application.channel.submissions import (
+    Submission,
+    SubmissionOperation,
+    SubmissionStatus,
+)
+
+__all__ = [
+    "CHANNEL_WRITE_OPERATION",
+    "JOB_TYPE_PUBLISH",
+    "JOB_TYPE_UPDATE",
+    "JOB_TYPE_RECONCILE",
+    "job_type_for_operation",
+    "ChannelWriteGate",
+    "ChannelStore",
+    "PlanConfirmResult",
+    "SubmissionActionResult",
+    "ChannelQueryService",
+    "ChannelCommandService",
+]
+
+
+# ---------------------------------------------------------------------------
+# 固定 token（维护只读门禁 / Job type；都不在 MAINTENANCE_READ_ONLY_ALLOWLIST 内）
+# ---------------------------------------------------------------------------
+
+#: 渠道全部写命令（草稿/价格/确认/取消/入队/重提/对账）共用的维护门禁 operation token。
+CHANNEL_WRITE_OPERATION: Final[str] = "channel.write"
+#: 发布 Job type（Submission operation publish → Worker 执行渠道发布）。
+JOB_TYPE_PUBLISH: Final[str] = "channel.publish"
+#: 更新 Job type（Submission operation update → Worker 执行渠道更新）。
+JOB_TYPE_UPDATE: Final[str] = "channel.update"
+#: 只读对账 Job type（UNKNOWN → Worker 执行只读渠道查询确认）。
+JOB_TYPE_RECONCILE: Final[str] = "channel.reconcile"
+
+
+def job_type_for_operation(operation: object) -> str:
+    """Submission operation → Worker Job type（publish/update；stop 不在本版执行面）。"""
+    if isinstance(operation, SubmissionOperation) or (
+        isinstance(operation, str) and operation in (
+            SubmissionOperation.PUBLISH.value, SubmissionOperation.UPDATE.value
+        )
+    ):
+        resolved = SubmissionOperation(operation) if isinstance(operation, str) else operation
+        if resolved is SubmissionOperation.PUBLISH:
+            return JOB_TYPE_PUBLISH
+        return JOB_TYPE_UPDATE
+    raise InvalidArgumentError(
+        "no worker job type is defined for this operation yet",
+        details={"field": "operation", "reason": "unsupported_operation"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 稳定 reason / 静态 message（追加须 Codex 审核；错误不回显输入值）
+# ---------------------------------------------------------------------------
+
+_REASON_REQUEST_INVALID: Final[str] = "request_invalid"
+_REASON_READ_REQUIRED: Final[str] = "read_required"
+_REASON_PUBLISH_REQUIRED: Final[str] = "channel_publish_required"
+_REASON_SYNC_REQUIRED: Final[str] = "channel_sync_required"
+_REASON_EDITOR_REQUIRED: Final[str] = "product_write_required"
+_REASON_PRICE_EDITOR_REQUIRED: Final[str] = "pricing_write_required"
+_REASON_STORE_INVALID: Final[str] = "store_invalid"
+_REASON_DEPENDENCY_INVALID: Final[str] = "dependency_invalid"
+_REASON_VIEW_INVALID: Final[str] = "view_invalid"
+_REASON_NOT_FOUND: Final[str] = "not_found"
+_REASON_PLAN_NOT_DRAFT: Final[str] = "plan_not_draft"
+_REASON_PLAN_NOT_CONFIRMED: Final[str] = "plan_not_confirmed"
+_REASON_SUBMISSION_NOT_CANCELLABLE: Final[str] = "submission_not_cancellable"
+_REASON_SUBMISSION_NOT_REQUEUEABLE: Final[str] = "submission_not_requeueable"
+_REASON_SUBMISSION_NOT_RESUBMITTABLE: Final[str] = "submission_not_resubmittable"
+_REASON_SUBMISSION_NOT_RECONCILABLE: Final[str] = "submission_not_reconcilable"
+_REASON_CONTENT_DRIFT: Final[str] = "content_drift"
+_REASON_ACCOUNT_NOT_FOUND: Final[str] = "account_not_found"
+_REASON_ACCOUNT_DISABLED: Final[str] = "account_disabled"
+_REASON_LISTING_DERIVATION: Final[str] = "listing_key_derivation"
+_REASON_PLAN_CANCEL_STATE: Final[str] = "plan_cancel_state"
+
+
+_MSG_CONTEXT_TYPE: Final[str] = "context must be an ExecutionContext"
+_MSG_READ_CAPABILITY: Final[str] = "actor lacks the read capability"
+_MSG_DEPENDENCY_INVALID: Final[str] = (
+    "a channel service requires a conforming dependency"
+)
+
+
+def _state(field: str, reason: str, message: str) -> InvalidStateError:
+    """稳定 InvalidStateError（依赖返回类型/归属/状态违约；只含固定 field+reason）。"""
+    return InvalidStateError(message, details={"field": field, "reason": reason})
+
+
+def _redacted_repr(value: object) -> str:
+    """静态、无实例内容的 repr：只含类名，杜绝任何动态输入/内容进入日志。"""
+    return f"{type(value).__name__}(<redacted>)"
+
+
+def _require_dependency(value: object, protocol: type[Protocol], field: str) -> None:
+    """构造期注入类型校验（runtime_checkable Protocol；稳定错误，不回显输入值）。"""
+    if not isinstance(value, protocol):
+        raise _invalid(field, _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+
+
+def _derive_listing_keys(plan: ListingPlan) -> tuple[tuple[str, PlanMember | None], ...]:
+    """为已确认计划确定性派生 ``(listing_key, 该 Listing 的唯一 member)`` 清单。
+
+    - ``one_listing_with_variations``：单 Listing 承载计划全部 member，派生
+      ``(key, None)``（None = 整计划 member 集）。
+    - ``one_listing_per_sku``：每 SKU 独立 Listing（键由 (plan_id, internal_sku)
+      确定性派生），派生 ``(key, member)``。
+
+    Listing key 只由计划身份派生，保证重放/崩溃收敛产生**同一批** Listing 身份
+    （listing_key 一经创建不可复用，见 ``channel.listings``）。派生失败（身份过长
+    等）→ 稳定错误，不回显计划内容。
+    """
+    if not isinstance(plan, ListingPlan):
+        raise _invalid("plan", "invalid_plan", "plan must be a ListingPlan")
+    plan_token = clean_identity_token(plan.plan_id, field="plan_id")
+    mode = parse_listing_mode(plan.listing_mode)
+    if mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
+        return ((_derive_listing_token(f"lst-{plan_token}"), None),)
+    derived: list[tuple[str, PlanMember | None]] = []
+    for member in plan.members:
+        key = _derive_listing_token(f"lst-{plan_token}-{member.internal_sku}")
+        derived.append((key, member))
+    return tuple(derived)
+
+
+def _resolve_at(value: object | None) -> datetime:
+    """调用方显式时间；缺省时取当前 UTC（与冻结合同 ``at=None`` 语义一致）。
+
+    服务本身不持有时钟/随机源：调用方（Web/CLI 组合）应显式传时间保证确定性；
+    缺省回退只用于便捷调用，时间来源仍是单一时钟读取。
+    """
+    if value is None:
+        from commerce_ops.application.contracts.dto import utc_now
+
+        return utc_now()
+    if not isinstance(value, datetime):
+        raise _invalid("at", "invalid_type", "at must be an aware datetime")
+    return value
+
+
+def _derive_listing_token(value: str) -> str:
+    try:
+        return clean_identity_token(value, field="listing_key")
+    except InvalidArgumentError:
+        raise _invalid(
+            "listing_key",
+            _REASON_LISTING_DERIVATION,
+            "cannot derive a listing identity from this plan",
+        ) from None
+
+
+# ---------------------------------------------------------------------------
+# 查询/结果 DTO
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PlanConfirmResult:
+    """``confirm_plan`` 的结果（不可变）：确认后的计划 + 已持久化 Submission/Job。
+
+    ``submissions``/``jobs`` 为本次确认创建并持久化的行（顺序确定：Listing 派生
+    顺序，逐 Listing 一条 QUEUED Submission + 一个 PENDING Job）。重复确认
+    （同内容）返回**同一批**身份（幂等，不产生第二个 Job）。
+    """
+
+    plan: ListingPlan
+    submissions: tuple[Submission, ...]
+    jobs: tuple[Job, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.plan, ListingPlan):
+            raise _invalid("plan", _REASON_VIEW_INVALID, "result requires a ListingPlan")
+        submissions = tuple(self.submissions)
+        jobs = tuple(self.jobs)
+        if len(submissions) != len(jobs):
+            raise _invalid(
+                "jobs", _REASON_VIEW_INVALID, "each created submission must carry one job"
+            )
+        for submission, job in zip(submissions, jobs):
+            if not isinstance(submission, Submission) or not isinstance(job, Job):
+                raise _invalid("submissions", _REASON_VIEW_INVALID,
+                               "result must contain Submission and Job rows")
+            if submission.plan_id != self.plan.plan_id:
+                raise _invalid("submissions", _REASON_VIEW_INVALID,
+                               "every submission must belong to the confirmed plan")
+            if job.submission_id != submission.submission_id:
+                raise _invalid("jobs", _REASON_VIEW_INVALID,
+                               "every job must reference its submission")
+        object.__setattr__(self, "submissions", submissions)
+        object.__setattr__(self, "jobs", jobs)
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class SubmissionActionResult:
+    """Submission 动作（取消/重新检查/重提/对账）的结果（不可变）。
+
+    ``submission`` 为动作后的新 Submission；``jobs`` 为该 Submission 的全部相关
+    Job（升序；取消后含被取消的 PENDING Job）。
+    """
+
+    submission: Submission
+    jobs: tuple[Job, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.submission, Submission):
+            raise _invalid("submission", _REASON_VIEW_INVALID,
+                           "result requires a Submission")
+        jobs = tuple(self.jobs)
+        for job in jobs:
+            if not isinstance(job, Job):
+                raise _invalid("jobs", _REASON_VIEW_INVALID,
+                               "jobs must only contain Job rows")
+            if job.submission_id != self.submission.submission_id:
+                raise _invalid("jobs", _REASON_VIEW_INVALID,
+                               "every job must reference the submission")
+        object.__setattr__(self, "jobs", jobs)
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+# ---------------------------------------------------------------------------
+# 维护只读门禁窄 Port
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class ChannelWriteGate(Protocol):
+    """维护只读门禁的等价 Port（真实实现 ``application.system.MaintenanceWriteGate``）。
+
+    所有命令服务在**任何 Repository IO 之前**实时调用
+    ``require_write_allowed(context, operation)``；``maintenance_read_only`` 模式下
+    非 allowlist 操作抛稳定 ``PermissionDeniedError``（本服务 operation token
+    ``channel.write`` 不在维护只读 allowlist 内，维护期间一律被门禁拒绝）。门禁只
+    解除维护状态，Capability 授权由本服务负责。
+    """
+
+    def require_write_allowed(self, context: ExecutionContext, operation: str) -> None:
+        """判定当前持久运行模式是否允许该写操作；不允许抛稳定错误。"""
+
+
+# ---------------------------------------------------------------------------
+# 存储 Port（S6-04 Repository/Infrastructure 阶段实现；本模块只依赖 Protocol）
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class ChannelStore(Protocol):
+    """渠道 Plan/Listing/Submission/Job/售价/账号的**窄 Repository Port**。
+
+    实现层（后续 Infrastructure 统一 SQLite Repository）必须满足：
+
+    - **读取顺序确定性**：所有 ``list_*`` 按 ``created_at`` 升序、同刻按身份升序。
+    - **身份唯一、不可覆盖**：plan_id / (channel_account_key, listing_key) /
+      submission_id / job_id 唯一；售价历史**追加式**（无 update/delete）。
+    - **单方法原子 + 幂等重放**：相同身份 + 相同内容重放返回成功不重复写；同身份
+      内容漂移 → ``ConflictError``。带 ``expected_*`` 参数的方法以持久行状态做
+      乐观 CAS：当前行与期望不一致 → ``ConflictError``（reason ``stale_write``），
+      防跨进程覆盖（如 Worker 领取后 Web 取消 → CAS 拒绝）。
+    - ``claim_job``/``claim_send``/``block_before_send``/``finalize_execution`` 把
+      相关行在**同一原子事务**内落库，并以行状态做并发锚点（领取后 Job 必须已
+      RUNNING、Submission 必须已 SENDING；终态落库时当前 Job 必须仍 RUNNING），
+      保证 Worker 崩溃后由恢复路径唯一判定、不把不确定写重放。
+    - Port 不暴露 SQL/行锁细节（V2 2.2）；任何键一律当不透明 token，不当路径解析。
+    """
+
+    # -- 账号/只读查询 ------------------------------------------------
+    def list_accounts(self) -> Sequence[ChannelAccount]:
+        """全部渠道账号（channel 升序、同渠道 account_key 升序，确定性）。"""
+
+    def get_account(self, channel_account_key: str) -> ChannelAccount | None:
+        """按 channel_account_key 精确返回账号；不存在返回 None。"""
+
+    def get_plan(self, plan_id: str) -> ListingPlan | None:
+        """按 plan_id 精确返回 Listing Plan；不存在返回 None。"""
+
+    def list_plans_for_account(self, channel_account_key: str) -> Sequence[ListingPlan]:
+        """该账号全部 Plan（created_at 升序、同刻 plan_id 升序）。"""
+
+    def get_listing(self, channel_account_key: str, listing_key: str) -> ChannelListing | None:
+        """按 (channel_account_key, listing_key) 精确返回 Listing；不存在返回 None。"""
+
+    def list_listings_for_account(self, channel_account_key: str) -> Sequence[ChannelListing]:
+        """该账号全部 Listing（created_at 升序、同刻 listing_key 升序）。"""
+
+    def list_listings_for_plan(self, plan_id: str) -> Sequence[ChannelListing]:
+        """来源计划为该 plan_id 的全部 Listing（created_at 升序）。"""
+
+    def get_submission(self, submission_id: str) -> Submission | None:
+        """按 submission_id 精确返回 Submission；不存在返回 None。"""
+
+    def list_submissions_for_account(self, channel_account_key: str) -> Sequence[Submission]:
+        """该账号全部 Submission（created_at 升序、同刻 submission_id 升序）。"""
+
+    def list_submissions_for_plan(self, plan_id: str) -> Sequence[Submission]:
+        """来源计划为该 plan_id 的全部 Submission（created_at 升序）。"""
+
+    def list_submissions_for_listing(
+        self, channel_account_key: str, listing_key: str
+    ) -> Sequence[Submission]:
+        """指向该 Listing 的全部 Submission（created_at 升序）。"""
+
+    def list_jobs_for_submission(self, submission_id: str) -> Sequence[Job]:
+        """该 Submission 的全部 Job（created_at 升序、同刻 job_id 升序）。"""
+
+    def list_jobs_for_account(self, channel_account_key: str) -> Sequence[Job]:
+        """该账号全部 Job（created_at 升序；用于账号页 Job 聚合）。"""
+
+    def get_job(self, job_id: str) -> Job | None:
+        """按 job_id 精确返回 Job；不存在返回 None。"""
+
+    def list_price_records(
+        self, channel_account_key: str, internal_sku: str
+    ) -> Sequence[ChannelPriceRecord]:
+        """该 (账号, SKU) 的全部售价记录（occurred_at 升序；追加式历史）。"""
+
+    def next_pending_job(self) -> Job | None:
+        """返回最早的 PENDING Job（created_at 升序、同刻 job_id 升序；只读扫描）。
+
+        领取采用 claim CAS（见 ``claim_job``/``claim_send``）；本方法不改变状态。
+        """
+
+    def list_running_jobs(self) -> Sequence[Job]:
+        """全部 RUNNING Job（created_at 升序、同刻 job_id 升序；启动恢复扫描用）。
+
+        单 Worker 正常情况下至多一条 RUNNING；进程中断遗留的运行中 Job 由
+        ``worker.channel.ChannelWorker.recover`` 消费。
+        """
+
+    # -- 实体写（幂等/CAS 语义见类 docstring） ------------------------
+    def save_account(self, account: ChannelAccount) -> None:
+        """创建/更新渠道账号（同 channel_account_key + 同内容幂等；漂移冲突）。"""
+
+    def save_plan(
+        self, plan: ListingPlan, *, expected_status: ListingPlanStatus | None = None
+    ) -> None:
+        """创建/更新 Plan；expected_status 非 None 时对当前行状态做乐观 CAS。"""
+
+    def delete_draft_plan(self, plan_id: str) -> None:
+        """删除 DRAFT 计划记录（幂等：不存在视为已删除）。"""
+
+    def save_listing(self, listing: ChannelListing) -> None:
+        """创建/更新 Listing（external id 回填覆盖由领域层先校验不可覆盖）。"""
+
+    def save_submission(
+        self, submission: Submission, *, expected_status: SubmissionStatus | None = None
+    ) -> None:
+        """创建/更新 Submission（attempts 追加式；expected_status 为乐观 CAS）。"""
+
+    def append_price_record(self, record: ChannelPriceRecord) -> None:
+        """追加一条售价历史（逐字节相同记录重放幂等；其余一律追加）。"""
+
+    def create_job(self, job: Job) -> None:
+        """创建 Job（job_id 幂等）；同一 Submission 已存在 PENDING/RUNNING Job 时
+        拒绝新 Job（``ConflictError``，防重复发送）。"""
+
+    def save_job(self, job: Job, *, expected_status: JobStatus | None = None) -> None:
+        """更新 Job（expected_status 为乐观 CAS）。"""
+
+    # -- Worker 原子领取 / 执行落库 ------------------------------------
+    def claim_job(self, job: Job) -> None:
+        """原子领取：当前 Job 必须 PENDING → 持久化为 RUNNING（CAS；冲突拒绝）。"""
+
+    def claim_send(self, job: Job, submission: Submission) -> None:
+        """原子领取并标记发送：Job PENDING→RUNNING 且 Submission QUEUED→SENDING
+        在同一事务持久化（任一当前状态不匹配 → ConflictError）。"""
+
+    def block_before_send(
+        self,
+        job: Job,
+        submission: Submission,
+        plan: ListingPlan | None = None,
+    ) -> None:
+        """发送前门禁失败落库：Submission → BLOCKED、其 PENDING Job → CANCELED
+        （可选 plan 变化同事务）。CAS：当前 Job 必须 PENDING、当前 Submission 必须
+        QUEUED/CONFIRMED。"""
+
+    def finalize_execution(
+        self,
+        submission: Submission,
+        job: Job,
+        *,
+        plan: ListingPlan | None = None,
+        listing: ChannelListing | None = None,
+    ) -> None:
+        """执行终态落库：Submission/Job 终态（含追加 Attempt）与可选的 plan/listing
+        变化**同一事务**；CAS：当前 Job 必须 RUNNING（终态/恢复唯一判定），当前
+        Submission 必须处于执行中状态（SENDING / RECONCILING）。"""
+
+
+# ---------------------------------------------------------------------------
+# 只读查询服务
+# ---------------------------------------------------------------------------
+
+
+class ChannelQueryService:
+    """渠道只读查询服务（``Capability.READ``，Viewer 可调用；无写方法）。
+
+    依赖注入最小 Port：``store``（ChannelStore）。所有读取都在调用时刻重新读取；
+    存储返回逐项核验（坏类型/身份漂移 → 固定 ``InvalidStateError``，fail-closed）。
+    本服务**不调用 Adapter、不做任何平台 IO**——实时渠道查询由 Worker（对账 Job）
+    与后续 Web 组合在各自边界内执行，本服务只提供本地持久状态的确定性读面。
+    """
+
+    __slots__ = ("_store",)
+
+    def __init__(self, *, store: ChannelStore) -> None:
+        _require_dependency(store, ChannelStore, "store")
+        self._store = store
+
+    @staticmethod
+    def _require_read(context: object) -> ExecutionContext:
+        if not isinstance(context, ExecutionContext):
+            raise _invalid("context", _REASON_REQUEST_INVALID, _MSG_CONTEXT_TYPE)
+        if not context.has_capability(Capability.READ):
+            raise PermissionDeniedError(
+                _MSG_READ_CAPABILITY, details={"reason": _REASON_READ_REQUIRED}
+            )
+        return context
+
+    def list_accounts(self, context: object) -> tuple[ChannelAccount, ...]:
+        """全部渠道账号（存储顺序；Viewer 只读可调用）。"""
+        self._require_read(context)
+        return _checked_tuple(self._store.list_accounts(), ChannelAccount, "account")
+
+    def get_account(self, context: object, channel_account_key: object) -> ChannelAccount:
+        """按账号键精确返回账号；不存在 → ``NotFoundError``（不回显键值）。"""
+        self._require_read(context)
+        account = self._store.get_account(
+            clean_identity_token(channel_account_key, field="channel_account_key")
+        )
+        if account is None:
+            raise NotFoundError(
+                "the channel account does not exist",
+                details={"field": "channel_account_key", "reason": _REASON_NOT_FOUND},
+            )
+        if not isinstance(account, ChannelAccount):
+            raise _state("store", _REASON_STORE_INVALID,
+                         "the store returned an invalid account row")
+        return account
+
+    def get_plan(self, context: object, plan_id: object) -> ListingPlan:
+        """按 plan_id 精确返回 Plan；不存在 → ``NotFoundError``。"""
+        self._require_read(context)
+        plan = self._store.get_plan(clean_identity_token(plan_id, field="plan_id"))
+        if plan is None:
+            raise NotFoundError(
+                "the listing plan does not exist",
+                details={"field": "plan_id", "reason": _REASON_NOT_FOUND},
+            )
+        if not isinstance(plan, ListingPlan):
+            raise _state("store", _REASON_STORE_INVALID,
+                         "the store returned an invalid plan row")
+        return plan
+
+    def list_plans_for_account(
+        self, context: object, channel_account_key: object
+    ) -> tuple[ListingPlan, ...]:
+        """某账号的全部 Plan（存储顺序）。"""
+        self._require_read(context)
+        return _checked_tuple(
+            self._store.list_plans_for_account(
+                clean_identity_token(channel_account_key, field="channel_account_key")
+            ),
+            ListingPlan,
+            "plan",
+        )
+
+    def get_listing(
+        self, context: object, channel_account_key: object, listing_key: object
+    ) -> ChannelListing:
+        """按 (账号, Listing) 精确返回；不存在 → ``NotFoundError``。"""
+        self._require_read(context)
+        listing = self._store.get_listing(
+            clean_identity_token(channel_account_key, field="channel_account_key"),
+            clean_identity_token(listing_key, field="listing_key"),
+        )
+        if listing is None:
+            raise NotFoundError(
+                "the channel listing does not exist",
+                details={"field": "listing_key", "reason": _REASON_NOT_FOUND},
+            )
+        if not isinstance(listing, ChannelListing):
+            raise _state("store", _REASON_STORE_INVALID,
+                         "the store returned an invalid listing row")
+        return listing
+
+    def list_submissions_for_listing(
+        self, context: object, channel_account_key: object, listing_key: object
+    ) -> tuple[Submission, ...]:
+        """指向某 Listing 的全部 Submission（存储顺序）。"""
+        self._require_read(context)
+        return _checked_tuple(
+            self._store.list_submissions_for_listing(
+                clean_identity_token(channel_account_key, field="channel_account_key"),
+                clean_identity_token(listing_key, field="listing_key"),
+            ),
+            Submission,
+            "submission",
+        )
+
+    def get_submission(self, context: object, submission_id: object) -> Submission:
+        """按 submission_id 精确返回；不存在 → ``NotFoundError``。"""
+        self._require_read(context)
+        submission = self._store.get_submission(
+            clean_identity_token(submission_id, field="submission_id")
+        )
+        if submission is None:
+            raise NotFoundError(
+                "the submission does not exist",
+                details={"field": "submission_id", "reason": _REASON_NOT_FOUND},
+            )
+        if not isinstance(submission, Submission):
+            raise _state("store", _REASON_STORE_INVALID,
+                         "the store returned an invalid submission row")
+        return submission
+
+    def list_jobs_for_submission(
+        self, context: object, submission_id: object
+    ) -> tuple[Job, ...]:
+        """某 Submission 的全部 Job（存储顺序）。"""
+        self._require_read(context)
+        return _checked_tuple(
+            self._store.list_jobs_for_submission(
+                clean_identity_token(submission_id, field="submission_id")
+            ),
+            Job,
+            "job",
+        )
+
+    def get_job(self, context: object, job_id: object) -> Job:
+        """按 job_id 精确返回 Job；不存在 → ``NotFoundError``。"""
+        self._require_read(context)
+        job = self._store.get_job(clean_identity_token(job_id, field="job_id"))
+        if job is None:
+            raise NotFoundError(
+                "the worker job does not exist",
+                details={"field": "job_id", "reason": _REASON_NOT_FOUND},
+            )
+        if not isinstance(job, Job):
+            raise _state("store", _REASON_STORE_INVALID,
+                         "the store returned an invalid job row")
+        return job
+
+
+def _checked_tuple(rows: object, row_type: type, kind: str) -> tuple[Any, ...]:
+    """防御核验存储返回序列（坏类型 fail-closed；值不回显）。"""
+    if isinstance(rows, (str, bytes, bytearray)) or not isinstance(rows, Sequence):
+        raise _state("store", _REASON_STORE_INVALID,
+                     "the store returned an invalid result")
+    frozen = tuple(rows)
+    for row in frozen:
+        if not isinstance(row, row_type):
+            raise _state("store", _REASON_STORE_INVALID,
+                         f"the store returned an invalid {kind} row")
+    return frozen
+
+
+# ---------------------------------------------------------------------------
+# 写命令服务
+# ---------------------------------------------------------------------------
+
+
+class ChannelCommandService:
+    """渠道**写**命令服务：Plan/Listing/Submission/Job/售价 的持久化入口。
+
+    依赖全部为最小注入 Port（构造期 runtime_checkable 校验）：``store``
+    （ChannelStore：全部实体唯一写面）、``write_gate``（ChannelWriteGate：全部写
+    命令在**任何 store IO 前**实时过维护只读门禁）。
+
+    方法固定执行顺序（不可调换；任一校验失败在任何 store IO 前抛出）：
+
+    1. 请求/上下文类型（fail-closed）；2. Capability（发布动作 =
+       ``channel.publish``，草稿 = ``product.write``，售价 = ``pricing.write``，
+       只读对账 = ``channel.sync``）；3. 注入维护只读门禁（operation token
+       ``channel.write``）；4. 领域状态/幂等校验；5. **恰一次** store 原子提交并
+       返回确定性结果。
+
+    幂等约定：同一业务身份（plan_id / submission_id）+ 同内容的重放返回既有状态
+    （不产生第二个 Submission/Job）；内容漂移/身份冲突 → ``ConflictError``；状态
+    不允许（如 SENDING/UNKNOWN/SUCCEEDED 不可取消）→ ``InvalidStateError``
+    （fail-closed）。系统**不自动重试**：FAILED 只能用户显式重提生成新 Submission；
+    UNKNOWN 只能显式只读对账。
+    """
+
+    __slots__ = ("_store", "_write_gate")
+
+    def __init__(self, *, store: ChannelStore, write_gate: ChannelWriteGate) -> None:
+        _require_dependency(store, ChannelStore, "store")
+        _require_dependency(write_gate, ChannelWriteGate, "write_gate")
+        self._store = store
+        self._write_gate = write_gate
+
+    # ------------------------------------------------------------ 公共前置
+
+    def _require_write(
+        self,
+        context: object,
+        capability: Capability,
+    ) -> ExecutionContext:
+        """固定前置：类型 → Capability → 维护只读门禁（任何 IO 前）。"""
+        if not isinstance(context, ExecutionContext):
+            raise _invalid("context", _REASON_REQUEST_INVALID, _MSG_CONTEXT_TYPE)
+        if not context.has_capability(capability):
+            reason = {
+                Capability.CHANNEL_PUBLISH: _REASON_PUBLISH_REQUIRED,
+                Capability.PRICING_WRITE: _REASON_PRICE_EDITOR_REQUIRED,
+                Capability.PRODUCT_WRITE: _REASON_EDITOR_REQUIRED,
+                Capability.CHANNEL_SYNC: _REASON_SYNC_REQUIRED,
+            }.get(capability, "missing_capability")
+            raise PermissionDeniedError(
+                "actor lacks the required channel capability",
+                details={"reason": reason, "capability": capability.value},
+            )
+        self._write_gate.require_write_allowed(context, CHANNEL_WRITE_OPERATION)
+        return context
+
+    # ------------------------------------------------------------ 售价
+
+    def set_channel_price(
+        self,
+        context: object,
+        *,
+        channel_account_key: object,
+        internal_sku: object,
+        amount: object,
+        note: object | None = None,
+        occurred_at: object | None = None,
+    ) -> ChannelPriceRecord:
+        """录入一条渠道售价（追加式；需要 ``pricing.write``，Editor+）。
+
+        请求为**显式用户输入**（CLP 正整数）；服务不推导数值；时间缺省时由合同
+        默认。重复提交逐字节相同记录（同账号/SKU/金额/时间/录入者）由 store 幂等
+        去重，不产生重复历史。
+        """
+        context = self._require_write(context, Capability.PRICING_WRITE)
+        account = self._require_account(channel_account_key)
+        if not account.enabled:
+            raise InvalidArgumentError(
+                "the channel account is disabled",
+                details={"field": "status", "reason": _REASON_ACCOUNT_DISABLED},
+            )
+        record = set_channel_price(
+            context,
+            account=account,
+            internal_sku=clean_identity_token(internal_sku, field="internal_sku"),
+            amount=amount,
+            occurred_at=occurred_at,
+            note=note,
+        )
+        self._store.append_price_record(record)
+        return record
+
+    # ------------------------------------------------------------ 草稿
+
+    def create_plan_draft(
+        self,
+        context: object,
+        *,
+        plan_id: object,
+        channel_account_key: object,
+        product_key: object,
+        source_revision_id: object,
+        listing_mode: object,
+        members: object,
+        content: object,
+        account_config_snapshot: Mapping[str, object] | None = None,
+        adapter_version: object,
+        rules_version: object,
+        schema_version: object,
+        hero_version_refs: object = (),
+        created_at: object | None = None,
+    ) -> ListingPlan:
+        """创建 Listing Plan 草稿（需要 ``product.write``，Editor+）并持久化。
+
+        单一 Product + 单一账号；``account_config_snapshot`` 缺省时**确定性复制**
+        账号默认发布配置快照（无隐式继承，V2 12.1）。同 ``plan_id`` 同内容重放
+        返回既有草稿；内容漂移 → ``ConflictError``。
+        """
+        context = self._require_write(context, Capability.PRODUCT_WRITE)
+        account = self._require_account(channel_account_key)
+        if not account.enabled:
+            raise InvalidArgumentError(
+                "the channel account is disabled",
+                details={"field": "status", "reason": _REASON_ACCOUNT_DISABLED},
+            )
+        snapshot = (
+            dict(account.config_profile or {})
+            if account_config_snapshot is None
+            else dict(account_config_snapshot)
+        )
+        draft = create_plan_draft(
+            context,
+            plan_id=plan_id,
+            account=account,
+            product_key=product_key,
+            source_revision_id=source_revision_id,
+            listing_mode=listing_mode,
+            members=members,
+            content=content,
+            account_config_snapshot=snapshot,
+            adapter_version=adapter_version,
+            rules_version=rules_version,
+            schema_version=schema_version,
+            hero_version_refs=hero_version_refs,
+            created_at=created_at,
+        )
+        existing = self._store.get_plan(draft.plan_id)
+        if existing is not None:
+            if existing == draft:
+                return existing  # 幂等重放
+            raise ConflictError(
+                "a listing plan with this identity already exists",
+                details={"field": "plan_id", "reason": _REASON_CONTENT_DRIFT},
+            )
+        self._store.save_plan(draft)
+        return draft
+
+    def update_plan_draft(
+        self,
+        context: object,
+        *,
+        plan_id: object,
+        content: object | None = None,
+        members: object | None = None,
+        hero_version_refs: object | None = None,
+        validation: object | None = None,
+        at: object | None = None,
+    ) -> ListingPlan:
+        """编辑草稿内容（需要 ``product.write``；只允许 DRAFT；返回新 DTO 并持久化）。"""
+        context = self._require_write(context, Capability.PRODUCT_WRITE)
+        plan = self._store.get_plan(clean_identity_token(plan_id, field="plan_id"))
+        if plan is None:
+            raise NotFoundError(
+                "the listing plan does not exist",
+                details={"field": "plan_id", "reason": _REASON_NOT_FOUND},
+            )
+        if plan.status is not ListingPlanStatus.DRAFT:
+            raise _state("plan", _REASON_PLAN_NOT_DRAFT, "only drafts may be edited")
+        at = _resolve_at(at)
+        updated = update_plan_draft(
+            context,
+            plan,
+            content=content,
+            members=members,
+            hero_version_refs=hero_version_refs,
+            validation=validation,
+            at=at,
+        )
+        self._store.save_plan(updated, expected_status=ListingPlanStatus.DRAFT)
+        return updated
+
+    def clone_plan(
+        self,
+        context: object,
+        *,
+        plan_id: object,
+        new_plan_id: object,
+        at: object | None = None,
+    ) -> ListingPlan:
+        """把已确认/价格阻断计划克隆为新草稿（Publisher+；V2 13.1）。
+
+        新草稿沿用账号/Product/组合/member/内容，**不携带**冻结 payload 与确认
+        元数据；旧计划保留（不改写）。
+        """
+        context = self._require_write(context, Capability.CHANNEL_PUBLISH)
+        plan = self._store.get_plan(clean_identity_token(plan_id, field="plan_id"))
+        if plan is None:
+            raise NotFoundError(
+                "the listing plan does not exist",
+                details={"field": "plan_id", "reason": _REASON_NOT_FOUND},
+            )
+        if plan.status is ListingPlanStatus.DRAFT:
+            raise _state("plan", _REASON_PLAN_NOT_DRAFT,
+                         "only confirmed or blocked plans may be cloned")
+        at = _resolve_at(at)
+        new_id = clean_identity_token(new_plan_id, field="new_plan_id")
+        existing = self._store.get_plan(new_id)
+        if existing is not None:
+            if existing == plan:
+                raise ConflictError(
+                    "a listing plan with this identity already exists",
+                    details={"field": "new_plan_id", "reason": _REASON_CONTENT_DRIFT},
+                )
+            raise ConflictError(
+                "a listing plan with this identity already exists",
+                details={"field": "new_plan_id", "reason": _REASON_CONTENT_DRIFT},
+            )
+        cloned = plan.clone_as_draft(new_plan_id=new_id, by=context.actor, at=at)
+        self._store.save_plan(cloned)
+        return cloned
+
+    # ------------------------------------------------------------ 确认并发布
+
+    def confirm_plan(
+        self,
+        context: object,
+        *,
+        plan_id: object,
+        payload_document: object,
+        at: object | None = None,
+    ) -> PlanConfirmResult:
+        """确认 Listing Plan 并**冻结 payload**、创建持久化 Submission + Job。
+
+        需要 ``channel.publish``（Publisher/Admin）。payload 由调用方文档严格
+        canonical 冻结（schema 版本必须与计划一致，V2 13.1）。确认成功即创建：
+        计划 CONFIRMED、按组合方式派生的 Listing（外部 ID 未回填）、QUEUED
+        Submission（operation publish）、PENDING Job（job_type
+        ``channel.publish``）——Browser/CLI **不等待平台 IO**，Job 由 Worker 领取。
+
+        幂等：同计划 + 同 payload 重放返回既有 Submission/Job（不产生第二个 Job）；
+        同计划但 payload 漂移 → ``ConflictError``；已取消/价格阻断计划 → 稳定错误。
+        """
+        context = self._require_write(context, Capability.CHANNEL_PUBLISH)
+        plan = self._store.get_plan(clean_identity_token(plan_id, field="plan_id"))
+        if plan is None:
+            raise NotFoundError(
+                "the listing plan does not exist",
+                details={"field": "plan_id", "reason": _REASON_NOT_FOUND},
+            )
+        at = _resolve_at(at)
+        frozen = freeze_payload(
+            payload_document,
+            payload_schema_version=plan.schema_version,
+            frozen_at=at,
+        )
+        if plan.status is ListingPlanStatus.DRAFT:
+            confirmed = confirm_listing_plan(
+                context,
+                plan,
+                payload_document=payload_document,
+                at=at,
+            )
+            self._store.save_plan(confirmed, expected_status=ListingPlanStatus.DRAFT)
+            plan = confirmed
+        elif plan.status is ListingPlanStatus.CONFIRMED:
+            if plan.frozen_payload is None or plan.frozen_payload.payload_sha256 != frozen.payload_sha256:
+                raise ConflictError(
+                    "the plan payload has already been frozen with different content",
+                    details={"field": "payload_document", "reason": _REASON_CONTENT_DRIFT},
+                )
+        else:
+            raise _state("plan", _REASON_PLAN_NOT_CONFIRMED,
+                         "only draft or confirmed plans may be confirmed")
+        submissions, jobs = self._persist_confirm_publish(
+            context, plan, payload=frozen, at=at
+        )
+        return PlanConfirmResult(plan=plan, submissions=submissions, jobs=jobs)
+
+    def _persist_confirm_publish(
+        self,
+        context: ExecutionContext,
+        plan: ListingPlan,
+        *,
+        payload: FrozenPayload,
+        at: object | None,
+    ) -> tuple[tuple[Submission, ...], tuple[Job, ...]]:
+        """为已确认计划逐 Listing 持久化 Listing + Submission(QUEUED) + Job(PENDING)。
+
+        确定性收敛：已存在的 Listing/Submission/开放 Job 跳过、缺失的补齐（崩溃
+        重放安全）；QUEUED Submission 已有 PENDING/RUNNING Job 时不创建第二个 Job。
+        """
+        existing = {
+            row.listing_key: row
+            for row in self._store.list_submissions_for_plan(plan.plan_id)
+        }
+        derived = _derive_listing_keys(plan)
+        submissions: list[Submission] = []
+        jobs: list[Job] = []
+        for listing_key, member in derived:
+            listing = self._store.get_listing(plan.channel_account_key, listing_key)
+            if listing is None:
+                listing = self._build_listing_for_confirm(
+                    context,
+                    plan,
+                    listing_key=listing_key,
+                    members=plan.members if member is None else (member,),
+                    at=at,
+                )
+                self._store.save_listing(listing)
+            submission = existing.get(listing_key)
+            if submission is None:
+                created = create_submission(
+                    context,
+                    submission_id=f"sub-{listing_key}",
+                    operation=SubmissionOperation.PUBLISH,
+                    listing=listing,
+                    payload=payload,
+                    plan=plan,
+                    source_revision_id=plan.source_revision_id,
+                    created_at=at,
+                )
+                submission = queue_submission(context, created, at=at)
+                self._store.save_submission(submission, expected_status=SubmissionStatus.DRAFT)
+            submissions.append(submission)
+            open_jobs = [
+                row for row in self._store.list_jobs_for_submission(submission.submission_id)
+                if row.status in (JobStatus.PENDING, JobStatus.RUNNING)
+            ]
+            prior_jobs = tuple(self._store.list_jobs_for_submission(submission.submission_id))
+            if open_jobs:
+                jobs.append(open_jobs[0])
+            elif submission.status is SubmissionStatus.QUEUED or not prior_jobs:
+                # 新确认或崩溃收敛：为 QUEUED Submission 创建 PENDING Job。
+                job = self._build_job(context, submission, job_type=JOB_TYPE_PUBLISH, at=at)
+                self._store.create_job(job)
+                jobs.append(job)
+            else:
+                # 重放已执行/已阻断项：**不产生第二个 Job**（结果行数保持配对）。
+                jobs.append(prior_jobs[-1])
+        return tuple(submissions), tuple(jobs)
+
+    def _build_listing_for_confirm(
+        self,
+        context: ExecutionContext,
+        plan: ListingPlan,
+        *,
+        listing_key: str,
+        members: Sequence[Any],
+        at: object | None,
+    ) -> ChannelListing:
+        """为确认路径构造本地 Listing（Publisher 已校验；member 已按模式裁剪）。"""
+        listing_members: list[ListingMember] = []
+        for member in members:
+            if not isinstance(member, PlanMember):
+                raise _invalid("members", "invalid_member", "members must be PlanMember")
+            listing_members.append(
+                ListingMember(
+                    member_key=f"{listing_key}-{member.internal_sku}",
+                    product_key=plan.product_key,
+                    variant_key=member.variant_key,
+                    internal_sku=member.internal_sku,
+                    seller_sku=member.seller_sku,
+                )
+            )
+        return ChannelListing(
+            listing_key=listing_key,
+            channel=plan.channel,
+            channel_account_key=plan.channel_account_key,
+            listing_mode=plan.listing_mode,
+            members=tuple(listing_members),
+            product_key=plan.product_key,
+            source_revision_id=plan.source_revision_id,
+            created_from_plan_id=plan.plan_id,
+            created_by=context.actor,
+            created_at=_resolve_at(at),
+        )
+
+    def _build_job(
+        self,
+        context: ExecutionContext,
+        submission: Submission,
+        *,
+        job_type: str,
+        at: object | None,
+    ) -> Job:
+        """为该 Submission 派生下一个 Job 身份并构造 PENDING Job。"""
+        sequence = len(tuple(self._store.list_jobs_for_submission(submission.submission_id))) + 1
+        created_at = _resolve_at(at)
+        return Job(
+            job_id=f"{submission.submission_id}.job.{sequence}",
+            job_type=job_type,
+            submission_id=submission.submission_id,
+            created_by=context.actor,
+            created_at=created_at,
+            status=JobStatus.PENDING,
+        )
+
+    # ------------------------------------------------------------ 计划/提交取消
+
+    def cancel_plan(
+        self,
+        context: object,
+        *,
+        plan_id: object,
+        reason: object,
+        at: object | None = None,
+    ) -> ListingPlan:
+        """取消已确认计划（需要 ``channel.publish``；V2 13.4）。
+
+        - 取消**只影响未发送**的 Submission（confirmed/queued/blocked），其 PENDING
+          Job 一并取消（SENDING/UNKNOWN/SUCCEEDED 不可取消，fail-closed）。
+        - 计划已有已发送/成功 Submission（多 Submission 计划）→ 计划进入
+          ``partially_canceled``；全部可取消 → 计划 → ``canceled``。
+        - ``blocked_price_changed``/``partially_canceled`` 计划可再次取消（→
+          ``canceled``）；DRAFT 计划删除属 Repository 层，不在此取消。
+        """
+        context = self._require_write(context, Capability.CHANNEL_PUBLISH)
+        reason_text = clean_required_free_text(reason, field="reason")
+        plan = self._store.get_plan(clean_identity_token(plan_id, field="plan_id"))
+        if plan is None:
+            raise NotFoundError(
+                "the listing plan does not exist",
+                details={"field": "plan_id", "reason": _REASON_NOT_FOUND},
+            )
+        if plan.status not in (
+            ListingPlanStatus.CONFIRMED,
+            ListingPlanStatus.BLOCKED_PRICE_CHANGED,
+            ListingPlanStatus.PARTIALLY_CANCELED,
+        ):
+            raise _state("plan", _REASON_PLAN_CANCEL_STATE,
+                         "only confirmed or blocked plans may be cancelled")
+        at = _resolve_at(at)
+        submissions = tuple(self._store.list_submissions_for_plan(plan.plan_id))
+        in_flight = [
+            row for row in submissions
+            if row.status
+            in (SubmissionStatus.SENDING, SubmissionStatus.UNKNOWN,
+                SubmissionStatus.RECONCILING, SubmissionStatus.SUCCEEDED)
+        ]
+        # 取消只影响未发送项（confirmed/queued/blocked）：
+        for row in submissions:
+            if row.status not in (
+                SubmissionStatus.CONFIRMED, SubmissionStatus.QUEUED, SubmissionStatus.BLOCKED
+            ):
+                continue
+            canceled = cancel_submission(context, row, reason=reason_text, at=at)
+            self._store.save_submission(canceled, expected_status=row.status)
+            self._cancel_pending_jobs(context, row.submission_id, at=at)
+        # 计划有不可取消的已发送/成功项（多 Submission）→ PARTIALLY_CANCELED；
+        # 否则 → CANCELED（partial=True 只允许从 CONFIRMED 进入）。
+        partial = plan.status is ListingPlanStatus.CONFIRMED and bool(in_flight)
+        if partial:
+            canceled_plan = cancel_listing_plan(context, plan, reason=reason_text,
+                                                at=at, partial=True)
+        else:
+            canceled_plan = cancel_listing_plan(context, plan, reason=reason_text, at=at)
+        self._store.save_plan(canceled_plan, expected_status=plan.status)
+        return canceled_plan
+
+    def cancel_submission(
+        self,
+        context: object,
+        *,
+        submission_id: object,
+        reason: object,
+        at: object | None = None,
+    ) -> SubmissionActionResult:
+        """取消 Submission（需要 ``channel.publish``；V2 13.4）。
+
+        只允许 ``confirmed``/``queued``/``blocked`` → ``canceled``（保留历史）；
+        ``sending``/``unknown``/``succeeded`` 不可取消（fail-closed）。同时取消该
+        Submission 的全部 PENDING Job。
+        """
+        context = self._require_write(context, Capability.CHANNEL_PUBLISH)
+        reason_text = clean_required_free_text(reason, field="reason")
+        submission = self._store.get_submission(
+            clean_identity_token(submission_id, field="submission_id")
+        )
+        if submission is None:
+            raise NotFoundError(
+                "the submission does not exist",
+                details={"field": "submission_id", "reason": _REASON_NOT_FOUND},
+            )
+        if not submission.can_cancel:
+            raise _state("submission", _REASON_SUBMISSION_NOT_CANCELLABLE,
+                         "only confirmed, queued or blocked submissions may be cancelled")
+        at = _resolve_at(at)
+        canceled = cancel_submission(context, submission, reason=reason_text, at=at)
+        self._store.save_submission(canceled, expected_status=submission.status)
+        jobs = self._cancel_pending_jobs(context, submission.submission_id, at=at)
+        return SubmissionActionResult(submission=canceled, jobs=jobs)
+
+    def _cancel_pending_jobs(
+        self, context: ExecutionContext, submission_id: str, *, at: object | None
+    ) -> tuple[Job, ...]:
+        """取消某 Submission 的全部 PENDING Job（RUNNING 的 Job 不可取消）。"""
+        resulting: list[Job] = []
+        for job in self._store.list_jobs_for_submission(submission_id):
+            if job.status is JobStatus.PENDING:
+                canceled = job.cancel(by=context.actor, at=at)
+                self._store.save_job(canceled, expected_status=JobStatus.PENDING)
+                resulting.append(canceled)
+            else:
+                resulting.append(job)
+        return tuple(resulting)
+
+    # ------------------------------------------------------------ blocked → requeue
+
+    def requeue_submission(
+        self,
+        context: object,
+        *,
+        submission_id: object,
+        at: object | None = None,
+    ) -> SubmissionActionResult:
+        """把 BLOCKED Submission 重新入队（需要 ``channel.publish``）。
+
+        BLOCKED → QUEUED 并创建新 PENDING Job；发送前门禁在 Worker 领取时重新
+        执行（用户修复后显式「重新检查并执行」，V2 13.3）。重复入队（已 QUEUED 且
+        有开放 Job）幂等返回既有状态。
+        """
+        context = self._require_write(context, Capability.CHANNEL_PUBLISH)
+        submission = self._store.get_submission(
+            clean_identity_token(submission_id, field="submission_id")
+        )
+        if submission is None:
+            raise NotFoundError(
+                "the submission does not exist",
+                details={"field": "submission_id", "reason": _REASON_NOT_FOUND},
+            )
+        if submission.status is SubmissionStatus.BLOCKED:
+            requeued = submission.requeue(at=at)
+            self._store.save_submission(requeued, expected_status=SubmissionStatus.BLOCKED)
+            submission = requeued
+        elif submission.status is SubmissionStatus.QUEUED:
+            pass  # 幂等重放
+        else:
+            raise _state("submission", _REASON_SUBMISSION_NOT_REQUEUEABLE,
+                         "only a blocked submission may be requeued")
+        at = _resolve_at(at)
+        jobs = self._ensure_open_job(context, submission, job_type=JOB_TYPE_PUBLISH, at=at)
+        return SubmissionActionResult(submission=submission, jobs=jobs)
+
+    def _ensure_open_job(
+        self,
+        context: ExecutionContext,
+        submission: Submission,
+        *,
+        job_type: str,
+        at: object | None,
+    ) -> tuple[Job, ...]:
+        """确保 Submission 恰有一个开放（PENDING/RUNNING）Job；幂等收敛。"""
+        jobs = tuple(self._store.list_jobs_for_submission(submission.submission_id))
+        if any(job.status in (JobStatus.PENDING, JobStatus.RUNNING) for job in jobs):
+            return jobs
+        job = self._build_job(context, submission, job_type=job_type, at=at)
+        self._store.create_job(job)
+        return jobs + (job,)
+
+    # ------------------------------------------------------------ failed → resubmit
+
+    def resubmit_submission(
+        self,
+        context: object,
+        *,
+        submission_id: object,
+        at: object | None = None,
+    ) -> SubmissionActionResult:
+        """显式重新提交（需要 ``channel.publish``；仅 Publisher/Admin）。
+
+        只允许从**终态** ``failed``/``needs_review`` 发起；生成**新** Submission
+        （新 id、新幂等键），经 ``resubmits_submission_id`` 引用原记录；payload 复用
+        原冻结 payload（用户修正数据时由调用方另行创建新计划/新 Submission，V2
+        13.2 禁止自动重发、重提永远显式）。新 Submission 直接 QUEUED 并创建
+        PENDING Job。
+        """
+        context = self._require_write(context, Capability.CHANNEL_PUBLISH)
+        original = self._store.get_submission(
+            clean_identity_token(submission_id, field="submission_id")
+        )
+        if original is None:
+            raise NotFoundError(
+                "the submission does not exist",
+                details={"field": "submission_id", "reason": _REASON_NOT_FOUND},
+            )
+        if original.status not in (SubmissionStatus.FAILED, SubmissionStatus.NEEDS_REVIEW):
+            raise _state("submission", _REASON_SUBMISSION_NOT_RESUBMITTABLE,
+                         "resubmit requires a terminal failed or needs_review submission")
+        listing = self._store.get_listing(original.channel_account_key, original.listing_key)
+        if listing is None:
+            raise _state("store", _REASON_STORE_INVALID,
+                         "the referenced listing is missing")
+        at = _resolve_at(at)
+        siblings = tuple(
+            self._store.list_submissions_for_listing(
+                original.channel_account_key, original.listing_key
+            )
+        )
+        new_id = f"sub-{original.listing_key}-r{len(siblings) + 1}"
+        renewed = resubmit_submission(
+            context,
+            original,
+            new_submission_id=new_id,
+            payload=original.payload,
+            created_at=at,
+        )
+        queued = queue_submission(context, renewed, at=at)
+        self._store.save_submission(queued, expected_status=SubmissionStatus.DRAFT)
+        jobs = self._ensure_open_job(context, queued, job_type=JOB_TYPE_PUBLISH, at=at)
+        return SubmissionActionResult(submission=queued, jobs=jobs)
+
+    # ------------------------------------------------------------ unknown → reconcile
+
+    def reconcile_submission(
+        self,
+        context: object,
+        *,
+        submission_id: object,
+        at: object | None = None,
+    ) -> SubmissionActionResult:
+        """发起 UNKNOWN 的**只读对账**（需要 ``channel.sync``，Viewer 可调用）。
+
+        UNKNOWN → RECONCILING 并创建 ``channel.reconcile`` PENDING Job（Worker
+        只读查询渠道确认目标状态；**不重发 payload**）。系统禁止自动重发——对账是
+        UNKNOWN 唯一可执行的自动离开动作（先只读对账，V2 13.2）。
+        """
+        context = self._require_write(context, Capability.CHANNEL_SYNC)
+        submission = self._store.get_submission(
+            clean_identity_token(submission_id, field="submission_id")
+        )
+        if submission is None:
+            raise NotFoundError(
+                "the submission does not exist",
+                details={"field": "submission_id", "reason": _REASON_NOT_FOUND},
+            )
+        if submission.status is SubmissionStatus.UNKNOWN:
+            reconciling = submission.reconcile_start(at=at)
+            self._store.save_submission(reconciling, expected_status=SubmissionStatus.UNKNOWN)
+            submission = reconciling
+        elif submission.status is SubmissionStatus.RECONCILING:
+            pass  # 幂等重放
+        else:
+            raise _state("submission", _REASON_SUBMISSION_NOT_RECONCILABLE,
+                         "reconcile requires a submission in UNKNOWN state")
+        at = _resolve_at(at)
+        jobs = self._ensure_open_job(context, submission, job_type=JOB_TYPE_RECONCILE, at=at)
+        return SubmissionActionResult(submission=submission, jobs=jobs)
+
+    # ------------------------------------------------------------ 内部读取
+
+    def _require_account(self, channel_account_key: object) -> ChannelAccount:
+        account = self._store.get_account(
+            clean_identity_token(channel_account_key, field="channel_account_key")
+        )
+        if account is None:
+            raise NotFoundError(
+                "the channel account does not exist",
+                details={"field": "channel_account_key", "reason": _REASON_ACCOUNT_NOT_FOUND},
+            )
+        if not isinstance(account, ChannelAccount):
+            raise _state("store", _REASON_STORE_INVALID,
+                         "the store returned an invalid account row")
+        return account
