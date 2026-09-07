@@ -49,8 +49,24 @@ Inventory（S5-03C 页面整组）：
   **FastAPI 构造与任何 include_router / mount 之前**完成，非法 / 缺失 / 半组
   启用抛 ``ConfigurationError`` fail-closed。
 
-Intake / Media / Inventory 三组相互独立：可分别关闭、只启用任一组或同时启用，
-彼此不耦合。
+Channel（S6-05C 页面整组）：
+- ``channel_services``（``ChannelApiServices``，定义于 ``web.api`` 根）缺省为
+  None → 渠道运营**页面 router（``pages.channel``）与全部渠道 API Router**
+  （``create_channel_router`` 的 13 个冻结端点）**整组不注册**，既有 Web 行为
+  不变。
+- ``channel_services`` 合法注入 → **同时**注册渠道页面 router 与
+  ``create_channel_router(...)`` 全部端点（杜绝页面/API 半启用），所有端点统一
+  经过既有全局安全中间件；八个服务字段（本地查询 / 写命令 / 账号轻量检查 /
+  单 Listing 实时查询 / 官方类目 / 计划校验 / payload 编译器 / AI 建议）必须满足
+  ``web.api.channel`` 各注入 Protocol，``clock`` 可选（None → 回退系统时钟）。
+  组合校验（纯函数 ``_validate_channel_composition``）同样在 **FastAPI 构造与
+  任何 include_router / mount 之前**完成，非法 / 缺失 / 半组启用抛
+  ``ConfigurationError`` fail-closed。生产默认装配只做**显式依赖注入**：
+  payload 编译器与 AI/实时/类目服务由组合方按各自 Port 显式提供，Web 层不推断
+  生产渠道 payload、不从 variant_key 猜测颜色/尺码/图片映射。
+
+Intake / Media / Inventory / Channel 四组相互独立：可分别关闭、只启用任一组或
+同时启用，彼此不耦合。
 """
 
 from __future__ import annotations
@@ -66,6 +82,7 @@ from commerce_ops.application.contracts.errors import ConfigurationError
 
 from . import pages
 from .api import (
+    ChannelApiServices,
     IntakeAiScheduler,
     IntakeApiServices,
     InventoryApiServices,
@@ -75,6 +92,8 @@ from .api import (
 from .pages.media import router as media_pages_router
 # S5-03C：库存与成本页面 router（与全部库存 API Router 绑定同一整组开关）。
 from .pages.inventory import router as inventory_pages_router
+# S6-05C：渠道运营页面 router（与全部渠道 API Router 绑定同一整组开关）。
+from .pages.channel import router as channel_pages_router
 # Inventory 组合内部：四个 Router 工厂与五个注入 Protocol 直接从
 # ``web.api.inventory`` 具体模块导入（供组合装配与构造期校验使用），不经
 # ``web.api`` 根公开（与 Media 组合同一纪律）。
@@ -86,6 +105,21 @@ from .api.inventory import (
     InventoryQueryProtocol,
     ProductWorkspaceQueryProtocol,
     create_inventory_router,
+)
+# Channel 组合内部：``create_channel_router`` 与九个注入 runtime Protocol 直接从
+# ``web.api.channel`` 具体模块导入（供组合装配与构造期校验使用），不经 ``web.api``
+# 根公开（与 Media / Inventory 组合同一纪律）。
+from .api.channel import (
+    ChannelAccountCheckService,
+    ChannelAiSuggestionService,
+    ChannelCatalogService,
+    ChannelClock,
+    ChannelCommandProtocol,
+    ChannelListingLiveQueryService,
+    ChannelPlanChecksService,
+    ChannelQueryProtocol,
+    PlanPayloadComposer,
+    create_channel_router,
 )
 # Media 组合内部：五个 Router 工厂与六字段 runtime Protocol 直接从各 ``media_*``
 # 具体模块导入（供组合装配与构造期校验使用），不经 ``web.api`` 根公开。
@@ -140,6 +174,53 @@ def _validate_collection(values: Any, label: str) -> None:
                 f"{label} entries must be non-empty strings",
                 details={"field": label, "reason": "invalid"},
             )
+
+
+#: Channel 组合包八字段 → ``web.api.channel`` 各注入 Protocol 的校验映射。
+#: ``clock`` 可选（None → ``create_channel_router`` 回退系统时钟），单独校验。
+_CHANNEL_FIELD_PROTOCOLS: tuple[tuple[str, type], ...] = (
+    ("query", ChannelQueryProtocol),
+    ("commands", ChannelCommandProtocol),
+    ("account_checks", ChannelAccountCheckService),
+    ("live_queries", ChannelListingLiveQueryService),
+    ("catalog", ChannelCatalogService),
+    ("plan_checks", ChannelPlanChecksService),
+    ("payload_composer", PlanPayloadComposer),
+    ("ai", ChannelAiSuggestionService),
+)
+
+
+def _validate_channel_composition(
+    channel_services: ChannelApiServices | None,
+) -> None:
+    """S6-05C：Channel 整组组合校验（纯函数，零副作用）。
+
+    必须在 FastAPI 构造与任何 ``include_router`` / ``mount`` **之前**调用：任何
+    非法组合（非 ``ChannelApiServices``、任一服务字段为 None / 缺失 / 不满足
+    相应 runtime Protocol、``clock`` 非 None 但不满足 ``ChannelClock``）在此抛
+    稳定 ``ConfigurationError`` fail-closed，保证非法 build 不会进入 app 构造
+    与路由注册路径（不产生半启用 / 部分注册 app，也不触发构造副作用）。
+    缺省 None（整组关闭）合法。
+    """
+    if channel_services is None:
+        return
+    if not isinstance(channel_services, ChannelApiServices):
+        raise ConfigurationError(
+            "channel_services must be a ChannelApiServices bundle",
+            details={"field": "channel_services", "reason": "dependency_invalid"},
+        )
+    for field, protocol in _CHANNEL_FIELD_PROTOCOLS:
+        if not isinstance(getattr(channel_services, field, None), protocol):
+            raise ConfigurationError(
+                f"channel_services.{field} must satisfy {protocol.__name__}",
+                details={"field": f"channel_services.{field}", "reason": "dependency_invalid"},
+            )
+    clock = channel_services.clock
+    if clock is not None and not isinstance(clock, ChannelClock):
+        raise ConfigurationError(
+            "channel_services.clock must satisfy ChannelClock",
+            details={"field": "channel_services.clock", "reason": "dependency_invalid"},
+        )
 
 
 #: Inventory 组合包五字段 → ``web.api.inventory`` 各注入 Protocol 的校验映射。
@@ -299,6 +380,7 @@ def create_app(
     intake_ai_scheduler: IntakeAiScheduler | None = None,
     media_services: MediaApiServices | None = None,
     inventory_services: InventoryApiServices | None = None,
+    channel_services: ChannelApiServices | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
 
@@ -334,15 +416,36 @@ def create_app(
       注入 Protocol → ``ConfigurationError`` fail-closed；``clock`` 可选（None
       → 回退系统 UTC 时钟）。页面与 API 共用同一整组开关，不半启用。
 
-    Intake / Media / Inventory 三组彼此独立：可分别关闭、只启用任一组或同时
-    启用。全部组合校验由 ``_validate_intake_composition`` /
-    ``_validate_media_composition`` / ``_validate_inventory_composition`` 在
-    **FastAPI 构造与任何 include_router/mount 之前**完成（非法 build 不进入路由
-    注册路径）。
+    ``channel_services``（S6-05C 可选注入，``ChannelApiServices`` 定义于
+    ``web.api`` 根）：
+
+    - 缺省 → 渠道运营页面与全部渠道 API Router（``create_channel_router`` 的
+      13 个冻结端点）整组不注册（既有 Web 行为不变）。
+    - 合法注入 → **同时**注册渠道页面 router（``pages.channel``）与
+      ``create_channel_router`` 全部端点；八个服务字段非 ``ChannelApiServices``
+      / 任一缺失或不满足 ``web.api.channel`` 相应注入 Protocol →
+      ``ConfigurationError`` fail-closed；``clock`` 可选（None → 回退系统 UTC
+      时钟）。页面与 API 共用同一整组开关，不半启用。
+
+    Intake / Media / Inventory / Channel 四组彼此独立：可分别关闭、只启用任一组
+    或同时启用。全部组合校验由 ``_validate_intake_composition`` /
+    ``_validate_media_composition`` / ``_validate_inventory_composition`` /
+    ``_validate_channel_composition`` 在 **FastAPI 构造与任何 include_router/mount
+    之前**完成（非法 build 不进入路由注册路径）。
+
+    ``channel_services`` 注入的 ``payload_composer`` 是**唯一**的正式发布 payload
+    编译器来源（Web 层不推断生产渠道 payload，也不从 variant_key 猜测颜色 / 尺码
+    / 图片映射）；``account_checks`` / ``live_queries`` / ``catalog`` /
+    ``plan_checks`` / ``ai`` 分别为账号轻量检查 / 单 Listing 实时查询 / 官方类目
+    / 确认前计划校验 / 类目搜索词 AI 建议的**真实 concrete service**（如
+    ``adapters.channel.ChannelReadServices`` /
+    ``application.channel.ChannelPlanChecksService`` /
+    ``application.channel.ChannelAiSuggestionService``），由组合方显式提供。
     """
     _validate_intake_composition(intake_services, intake_ai_scheduler)
     _validate_media_composition(media_services)
     _validate_inventory_composition(inventory_services)
+    _validate_channel_composition(channel_services)
     _validate_collection(trusted_proxy_hosts, "trusted_proxy_hosts")
     _validate_collection(allowed_hosts, "allowed_hosts")
 
@@ -413,6 +516,29 @@ def create_app(
                 allocation_commands=inventory_services.allocation_commands,
                 product_workspace_query=inventory_services.product_workspace_query,
                 clock=inventory_services.clock,
+            )
+        )
+
+    # -- S6-05C：Channel 显式整组组合装配（校验已在 FastAPI 构造前完成）-----
+    # 进入本段即代表组合合法：渠道页面 router 与全部渠道 API Router 同时注册
+    # （页面 → 总览 → 账号 → Listing → 售价 → 类目 → AI → 计划 → Submission →
+    # Job；不半启用），端点统一经过既有 SecurityMiddleware。payload_composer /
+    # account_checks / live_queries / catalog / plan_checks / ai 均为组合方显式
+    # 注入的依赖（真实 concrete service 或测试专用确定性实现）；本段不复制任何
+    # Application 逻辑、不启动线程/网络/Worker。
+    if channel_services is not None:
+        app.include_router(channel_pages_router)
+        app.include_router(
+            create_channel_router(
+                query=channel_services.query,
+                commands=channel_services.commands,
+                account_checks=channel_services.account_checks,
+                live_queries=channel_services.live_queries,
+                catalog=channel_services.catalog,
+                plan_checks=channel_services.plan_checks,
+                payload_composer=channel_services.payload_composer,
+                ai=channel_services.ai,
+                clock=channel_services.clock,
             )
         )
     return app

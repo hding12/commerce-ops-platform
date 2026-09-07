@@ -1,0 +1,1437 @@
+"""S6-05C 渠道运营 Web 合成 fixture（仅供测试 / 真实浏览器验收）。
+
+本模块把「渠道运营」三级页面（S6-05B 页面壳）与全部冻结渠道 API
+（``web.api.channel.create_channel_router``）装配成可运行的 FastAPI 应用。与
+普通内存演示 fixture 不同，本 fixture **全部业务状态持久化在真实 SQLite**：
+
+- **真实基础设施链**：显式临时目录中的 ``SQLiteDatabase`` 经权威 migration 全套
+  （migration 13 channel 存储）迁移；真实 ``SQLiteChannelStore``（账号/售价/计划/
+  Listing/Submission/Job/Attempt 的原子事务与幂等）、真实
+  ``SQLiteObservedSnapshotRepository``（Listing 最近成功观测）为唯一持久化面。
+- **真实 Application 链**：``ChannelQueryService`` / ``ChannelCommandService`` 直接
+  注入 ``web.api.channel.ChannelApiServices``（不再有内存镜像服务）；``create_app``
+  构造本身仍零线程/网络/Worker 副作用。
+- **真实 Worker 链**：确认后产生的 PENDING Job 由**真实 ``ChannelWorker``** 领取并
+  经发送前安全门禁执行；外部渠道写由 fake marketplace ChannelAdapter 双实现
+  （成功 / 已分类失败 → FAILED / 不确定传输 → UNKNOWN），发送前库存经真实
+  ``SQLiteInventoryLedgerRepository`` + ``SQLiteChannelAllocationRepository`` 推导
+  的 ``InventoryAvailabilityPort`` 判定（SKU_NEG 0 件 → BLOCKED「库存不足」）。
+- **真实只读/校验/AI concrete service**（S6-05D/E/F）：``ChannelReadServices``
+  （账号检查 / Listing 实时查询 / 官方类目，经真实 ``ChannelAdapterBridge`` 接
+  fake marketplace）、``ChannelPlanChecksService``、``ChannelAiSuggestionService``
+  （fake provider 只回搜索词文本）。payload 编译器为 fixture 专用确定性实现且
+  **不从 variant_key 猜测颜色/尺码/图片**；生产默认装配不引用它。
+- **seed 走真实面**：商品/Revision/SKU/库存台账经权威目录插入与真实 ledger
+  ``commit_adjustment`` 建立；账号经 ``store.save_account``、售价经真实命令服务、
+  计划/Listing/Submission/Job 全部由真实 ``ChannelCommandService`` 确认 +
+  真实 ``ChannelWorker`` 执行产生（SUCCEEDED / FAILED / UNKNOWN / BLOCKED 历史
+  都是真实执行结果，浏览器刷新读回同一 SQLite 证明持久化）。
+
+fixture 只监听回环；身份由 ``demo_identity`` 在回环 peer 且缺少
+``X-Authenticated-User`` 时注入（alice viewer / bob editor / peter publisher /
+dana admin）；非回环不做注入、走安全门禁 fail-closed。临时数据目录生命周期由
+``composition.close()`` 清理并在进程退出时兜底；守卫拒绝非临时数据根环境。
+``--with-fake-worker`` 后台线程循环真实 ``ChannelWorker.run_once``。
+
+启动入口（真实浏览器验收；uvicorn 仅监听回环）：
+
+.. code-block:: console
+
+    uv run --project commerce-ops python \\
+        commerce-ops/tests/fixtures/channel/browser_fixture.py --port 8879
+
+测试使用（低层，不启动真实网络；全部合成数据）：
+
+.. code-block:: python
+
+    from fixtures.channel.browser_fixture import build_fixture_composition
+    composition = build_fixture_composition()   # 建真实临时 SQLite + seed
+    app = fixture.build_fixture_app(composition)  # TestClient 可用
+    composition.close()                          # 删除临时目录
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import os
+import shutil
+import sys
+import tempfile
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+# 允许直接运行（uv run …或任意 python）：把本文件所属 checkout 的 ``src`` 置于
+# sys.path 首位（幂等；pytest 下已存在），避免落到其它已安装副本。
+_SRC_ROOT = Path(__file__).resolve().parents[3] / "src"
+if str(_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SRC_ROOT))
+
+from commerce_ops.application.ai import (  # noqa: E402
+    AiCapability,
+    AiRunResult,
+    AiRunStatus,
+    ProfileSnapshot,
+    ProviderKind,
+)
+from commerce_ops.application.channel import (  # noqa: E402
+    Channel,
+    ChannelAccount,
+    ChannelAccountStatus,
+    ChannelListing,
+    ChannelPriceRecord,
+    ListingContent,
+    ListingLifecycleStatus,
+    ListingMode,
+    ListingPlan,
+    PlanCheck,
+    PlanMember,
+    PlanValidation,
+)
+from commerce_ops.application.channel.adapter import (  # noqa: E402
+    ChannelAdapter,
+    ListingPublishResult,
+    ListingUpdateResult,
+    PreflightItemResult,
+    PreflightResult,
+)
+from commerce_ops.application.channel.ai_suggestions import ChannelAiSuggestionService  # noqa: E402
+from commerce_ops.application.channel.inventory_port import InventoryAvailability  # noqa: E402
+from commerce_ops.application.channel.plan_checks import (  # noqa: E402
+    ChannelPlanChecksService,
+    HeroCheckResult,
+)
+from commerce_ops.application.channel.services import (  # noqa: E402
+    ChannelCommandService,
+    ChannelQueryService,
+    PlanConfirmResult,
+)
+from commerce_ops.application.contracts import (  # noqa: E402
+    ExecutionContext,
+    InvalidArgumentError,
+    NotFoundError,
+    PermissionDeniedError,
+    Role,
+    Source,
+)
+from commerce_ops.application.contracts.capabilities import capabilities_for_role  # noqa: E402
+from commerce_ops.application.inventory.contracts import (  # noqa: E402
+    InventoryAdjustmentLine,
+    InventoryAdjustmentRequest,
+    MovementType,
+)
+from commerce_ops.application.media.hero import HeroVersionStatus  # noqa: E402
+from commerce_ops.application.media.hero_query_service import HeroVersionView  # noqa: E402
+from commerce_ops.application.media.workspace_query_service import (  # noqa: E402
+    MediaWorkspaceStyleView,
+    MediaWorkspaceVariantView,
+    MediaWorkspaceView,
+)
+from commerce_ops.adapters.channel import ChannelAdapterBridge, ChannelReadServices  # noqa: E402
+from commerce_ops.infrastructure.sqlite import (  # noqa: E402
+    SQLiteChannelStore,
+    SQLiteObservedSnapshotRepository,
+)
+from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase  # noqa: E402
+from commerce_ops.infrastructure.sqlite.inventory_repository import (  # noqa: E402
+    SQLiteInventoryLedgerRepository,
+)
+from commerce_ops.infrastructure.sqlite.allocation_repository import (  # noqa: E402
+    SQLiteChannelAllocationRepository,
+)
+from commerce_ops.web import FixedUserAccessResolver, create_app  # noqa: E402
+from commerce_ops.web.api import ChannelApiServices, MediaApiServices  # noqa: E402
+from commerce_ops.worker import ChannelWorker  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# 冻结合成常量（全部为明确标注的合成值；不含真实店铺 / 凭证 / 生产数据）
+# ---------------------------------------------------------------------------
+
+DEMO_USERS: dict[str, Role] = {
+    "alice": Role.VIEWER,
+    "bob": Role.EDITOR,
+    "peter": Role.PUBLISHER,
+    "dana": Role.ADMIN,
+}
+
+#: 演示账号（Mercado / Paris 各一启用 + 一个停用 Mercado 账号）。
+ACCOUNT_ML = "ml-account-01"
+ACCOUNT_ML_OFF = "ml-account-02"
+ACCOUNT_PARIS = "paris-account-01"
+
+#: 演示商品 / SKU（目录与台账 key；合成西语内容；无真实店铺）。
+PRODUCT_ROJAS = "calzas-rojas"
+PRODUCT_NEGRA = "polera-negra"
+REVISION_ROJAS = "rev-rojas"
+REVISION_NEGRA = "rev-negra"
+SKU_STD = "CAL-0001-STD"
+SKU_ROJ = "CAL-0001-ROJ"
+SKU_NEG = "POL-0001-NEG"
+CATEGORY_ML = "MLC1051"
+CATEGORY_ML_2 = "MLC1900"
+CATEGORY_PARIS = "PSC-0140"
+
+ML_VERSION = ("mercado.adapter.v1", "rules.v3", "mercado.publish.v1")
+PARIS_VERSION = ("paris.adapter.v1", "rules.v3", "paris.publish.v1")
+
+#: 种子计划身份（确认经真实命令服务；Listing 派生 lst-{plan_id}）。
+PLAN_ML_OK = "pln-ml-ok"
+PLAN_ML_LIVEFAIL = "pln-ml-livefail"   # 发布成功但后续实时读取失败（stale 演示）
+PLAN_ML_FAIL = "pln-ml-fail"
+PLAN_ML_UNKNOWN = "pln-ml-unknown"
+PLAN_ML_BLOCKED = "pln-ml-blocked"     # SKU_NEG 可用 0 → worker 门禁 BLOCKED
+PLAN_ML_DRAFT = "pln-ml-draft"         # 供向导恢复 / 确认演示
+PLAN_NEGRA_DRAFT = "pln-ml-negra-draft"  # 供「库存不足」checks_failed 演示
+PLAN_PARIS_OK = "pln-paris-ok"
+PLAN_PARIS_DRAFT = "pln-paris-draft"
+
+HERO_ML_1 = "hero-ml-0001"
+HERO_ML_2 = "hero-ml-0002"
+HERO_PARIS_1 = "hero-paris-0001"
+
+FIXTURE_CSRF_SECRET = "s6-05c-channel-browser-fixture-secret-0123456789abcdef"
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+
+_T0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+_TEMP_ROOT_PREFIXES: tuple[str, ...] = (
+    "/private/tmp/",
+    "/tmp/",
+    "/private/var/folders/",
+)
+
+
+def t(seconds: int = 0) -> datetime:
+    return _T0 + timedelta(seconds=seconds)
+
+
+def validate_fixture_environment() -> None:
+    """纯临时数据根守卫：若数据根环境变量已设置，必须都指向临时路径。
+
+    fixture 自建临时目录（不经数据根环境变量）；该守卫只防止在带有正式/非临时
+    数据根环境的进程里误启动合成验收服务（fail-closed）。两边都设置或都不设置；
+    任一值缺失、非绝对、或不在允许的临时前缀内 → ``ValueError``（错误不含值）。
+    """
+    data_root = os.environ.get("COMMERCE_OPS_DATA_ROOT")
+    secrets_root = os.environ.get("COMMERCE_OPS_SECRETS_ROOT")
+    if data_root is None and secrets_root is None:
+        return
+    if data_root is None or secrets_root is None:
+        raise ValueError("COMMERCE_OPS_DATA_ROOT and COMMERCE_OPS_SECRETS_ROOT must be set together")
+    for label, raw in (("COMMERCE_OPS_DATA_ROOT", data_root),
+                       ("COMMERCE_OPS_SECRETS_ROOT", secrets_root)):
+        if not isinstance(raw, str) or not raw or not os.path.isabs(raw):
+            raise ValueError(f"{label} must be an absolute path for the fixture environment")
+        resolved = os.path.realpath(raw)
+        if not resolved.startswith(_TEMP_ROOT_PREFIXES):
+            raise ValueError(f"{label} must point at a throwaway temporary root for the fixture")
+
+
+def validate_loopback_host(host: str) -> str:
+    if host not in LOOPBACK_HOSTS:
+        raise ValueError("the fixture server host must be loopback-only (127.0.0.1 or ::1)")
+    return host
+
+
+# ---------------------------------------------------------------------------
+# fake marketplace 异常（同时满足 Bridge 的 to_public 形态与 Worker 的鸭子属性）
+# ---------------------------------------------------------------------------
+
+
+class FakeChannelFailure(Exception):
+    """fake 已分类渠道失败：携带 kind/message/code/details/occurred_at 属性（Worker
+    鸭子解码）与 ``to_public`` 文档（Bridge 重建平台 ChannelError）。"""
+
+    def __init__(
+        self, *, kind: str, message: str, code: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.kind = kind
+        self.message = message
+        self.code = code
+        self.details = details
+        self.occurred_at = datetime.now(timezone.utc)
+        super().__init__("opaque classified channel failure")
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "message": self.message,
+            "code": self.code,
+            "details": dict(self.details) if self.details else None,
+            "occurred_at": self.occurred_at.isoformat(),
+        }
+
+
+class FakeTransportError(Exception):
+    """fake 不确定传输失败（携带 reason；Worker 鸭子解码 + Bridge doc）。"""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        self.uncertain_reason = reason
+        super().__init__("opaque transport failure")
+
+    def to_public(self) -> dict[str, Any]:
+        return {"reason": self.reason}
+
+
+class ChannelResult:
+    """fake 渠道只读成功结果镜像（带 ``to_public``；Bridge 重建为平台 DTO）。"""
+
+    def __init__(self, doc: dict[str, Any]) -> None:
+        self._doc = doc
+
+    def to_public(self) -> dict[str, Any]:
+        return dict(self._doc)
+
+
+# ---------------------------------------------------------------------------
+# fake marketplace ChannelAdapter（真实 ChannelAdapter 八方法面；确定性行为表）
+# ---------------------------------------------------------------------------
+
+_OFFICIAL_CATEGORIES: dict[Channel, dict[str, str]] = {
+    Channel.MERCADO_LIBRE: {CATEGORY_ML: "Calzas y Leggings", CATEGORY_ML_2: "Polerones"},
+    Channel.PARIS: {CATEGORY_PARIS: "Calzas y Leggings"},
+}
+
+
+def _ext_id(listing: ChannelListing) -> str:
+    return f"EXT-{listing.channel.value.upper()}-{listing.listing_key}"
+
+
+class FakeMarketplaceAdapter:
+    """确定性 fake 渠道 Adapter（真实 Worker 与真实 Bridge 的同一注入实例）。
+
+    - ``check_account`` / ``search_categories`` / ``get_attribute_schema`` /
+      ``read_listing`` / ``sync_status`` 返回只读镜像 doc（Bridge 消费；read_listing
+      可按 ``read_behavior`` 注入已分类 / 传输失败——供 Listing 实时查询失败 +
+      stale 快照演示）。
+    - ``preflight`` 返回平台 ``PreflightResult``（真实计划校验服务消费；官方类目
+      只来自本表）。
+    - ``publish`` / ``update`` 返回**平台 DTO**（真实 Worker 消费）；``publish`` 按
+      ``publish_behavior`` 注入成功 / 已分类失败（FAILED）/ 传输失败（UNKNOWN）。
+    - 全部失败按稳定分类抛 ``FakeChannelFailure`` / ``FakeTransportError``；无网络。
+    """
+
+    def __init__(self, channel: Channel) -> None:
+        self.channel = channel
+        self.calls: list[str] = []
+        # listing_key → publish 行为；未登记一律 "ok"（浏览器向导新建默认成功）。
+        self.publish_behavior: dict[str, str] = {}
+        # external_listing_id → read_listing 行为；未登记一律 "ok"。
+        self.read_behavior: dict[str, str] = {}
+
+    # -- 只读面（Bridge） ----------------------------------------------------
+
+    def check_account(self, account: ChannelAccount) -> ChannelResult:
+        self.calls.append("check_account")
+        return ChannelResult({
+            "ok": True, "authorized": True,
+            "credential_expires_at": t(3600).isoformat(), "message": None,
+        })
+
+    def search_categories(self, account: ChannelAccount, search_term: str) -> ChannelResult:
+        self.calls.append("search_categories")
+        official = _OFFICIAL_CATEGORIES[self.channel]
+        lowered = search_term.strip().lower()
+        candidates = [
+            {"category_id": cid, "name": name}
+            for cid, name in official.items()
+            if not lowered or lowered in name.lower() or lowered in cid.lower()
+        ]
+        return ChannelResult({
+            "search_term": search_term.strip(), "candidates": candidates,
+            "searched_at": t(3600).isoformat(),
+        })
+
+    def get_attribute_schema(self, account: ChannelAccount, category_id: str) -> ChannelResult:
+        self.calls.append("get_attribute_schema")
+        if category_id not in _OFFICIAL_CATEGORIES[self.channel]:
+            raise FakeChannelFailure(
+                kind="listing", code="category_not_found",
+                message="the requested official category does not exist",
+            )
+        return ChannelResult({
+            "category_id": category_id,
+            "attributes": [
+                {"attribute_id": "COLOR", "required": True,
+                 "domain": ["rojo", "azul", "negro"]},
+                {"attribute_id": "MARCA", "required": False, "domain": None},
+            ],
+            "retrieved_at": t(3600).isoformat(),
+        })
+
+    def read_listing(self, account: ChannelAccount, listing: ChannelListing) -> ChannelResult:
+        self.calls.append("read_listing")
+        behavior = self.read_behavior.get(str(listing.external_listing_id), "ok")
+        if behavior == "transport":
+            raise FakeTransportError("connection_dropped")
+        if behavior == "classified":
+            raise FakeChannelFailure(
+                kind="channel_unavailable", code="channel_unavailable",
+                message="el canal no está disponible en este momento",
+            )
+        return ChannelResult({
+            "found": True,
+            "external_listing_id": listing.external_listing_id,
+            "observed_at": t(3600).isoformat(),
+            "values": {
+                "channel_status": "active"
+                if listing.lifecycle_status is ListingLifecycleStatus.ACTIVE else "stopping",
+                "available_units": 10,
+            },
+        })
+
+    def sync_status(self, account: ChannelAccount, listing: ChannelListing) -> ChannelResult:
+        return self.read_listing(account, listing)
+
+    # -- 写执行面（真实 Worker） ---------------------------------------------
+
+    def preflight(self, account: ChannelAccount, plan: ListingPlan) -> PreflightResult:
+        self.calls.append("preflight")
+        official = _OFFICIAL_CATEGORIES[self.channel]
+        if plan.content.category_id in official:
+            items = (PreflightItemResult(check="category_schema", ok=True),)
+        else:
+            items = (PreflightItemResult(
+                check="category_schema", ok=False,
+                message="该类目不在官方候选内"),)
+        return PreflightResult(items=items, performed_at=t(3600))
+
+    def publish(
+        self, account: ChannelAccount, listing: ChannelListing,
+        payload: Any,
+    ) -> ListingPublishResult:
+        self.calls.append("publish")
+        behavior = self.publish_behavior.get(listing.listing_key, "ok")
+        if behavior == "classified":
+            raise FakeChannelFailure(
+                kind="account", code="seller_error",
+                message="el vendedor rechazó la publicación",
+            )
+        if behavior == "transport":
+            raise FakeTransportError("response_lost")
+        return ListingPublishResult(
+            external_listing_id=_ext_id(listing),
+            external_variant_ids={
+                member.member_key: f"{_ext_id(listing)}-{member.internal_sku}"
+                for member in listing.members
+            },
+            platform_status="active",
+        )
+
+    def update(
+        self, account: ChannelAccount, listing: ChannelListing, payload: Any,
+    ) -> ListingUpdateResult:
+        self.calls.append("update")
+        return ListingUpdateResult(
+            external_listing_id=list(listing.external_listing_id or (_ext_id(listing),))[0]
+        )
+
+
+# ---------------------------------------------------------------------------
+# 测试维护/写门禁（test gate；维护期拒绝 Worker 领取与全部命令写）
+# ---------------------------------------------------------------------------
+
+
+class FixtureWriteGate:
+    """结构 conform ``ChannelWriteGate``：记录 operation token；维护期拒绝写。
+
+    只做测试门禁（不持久化运行模式）——生产运行模式门禁在组合根 CLI/Infrastructure
+    装配；本 fixture 用它演示「维护只读期间确认/Worker 不产生新 Job」。
+    """
+
+    def __init__(self) -> None:
+        self.maintenance = False
+        self.operations: list[str] = []
+
+    def require_write_allowed(self, context: ExecutionContext, operation: str) -> None:
+        self.operations.append(operation)
+        if self.maintenance:
+            raise PermissionDeniedError(
+                "operation is not allowed while the system is in maintenance read-only mode",
+                details={"reason": "maintenance_read_only"},
+            )
+
+
+class _MonotonicClock:
+    """确定性单调时钟（Worker/快照/读数共用；每秒推进）。
+
+    起始点取相对 ``_T0`` 的小偏移（``_T0`` 早于真实时钟），保证 seed 全部发生在
+    真实时钟之前；Web 路径未显式传时的默认 ``utc_now`` 晚于 seed，时间线一致。
+    """
+
+    def __init__(self, start: int = 100) -> None:
+        self._next = t(start)
+
+    def __call__(self) -> datetime:
+        now = self._next
+        self._next = now + timedelta(seconds=1)
+        return now
+
+    def now(self) -> datetime:
+        return self.__call__()
+
+
+class FixtureClock(_MonotonicClock):
+    """Web ``ChannelClock`` / plan checks ``Clock`` 兼容别名（每次读取推进一次）。"""
+
+
+# ---------------------------------------------------------------------------
+# 真实 SQLite Availability Port（发送前 / 计划校验共享；读真实台账 − 占用）
+# ---------------------------------------------------------------------------
+
+
+class SqliteAvailabilityPort:
+    """实现 ``InventoryAvailabilityPort``：on_hand − 该 SKU 全部账号占用合计。
+
+    读取与 store 同一数据库的真实 ``SQLiteInventoryLedgerRepository`` 与
+    ``SQLiteChannelAllocationRepository``（真实只读推导；不写任何状态）。
+    """
+
+    def __init__(self, db: SQLiteDatabase) -> None:
+        self._ledger = SQLiteInventoryLedgerRepository(db)
+        self._allocations = SQLiteChannelAllocationRepository(db)
+
+    def check_available_units(self, internal_sku: str) -> InventoryAvailability:
+        balance = self._ledger.get_balance(internal_sku)
+        if balance is None:
+            raise NotFoundError(
+                "the requested sku has no recorded availability",
+                details={"field": "internal_sku", "reason": "not_found"},
+            )
+        exposure = sum(
+            row.total_exposure_quantity
+            for row in self._allocations.get_allocations(internal_sku)
+        )
+        return InventoryAvailability(
+            internal_sku=internal_sku,
+            available_base_units=max(balance.on_hand - exposure, 0),
+            checked_at=t(9),
+        )
+
+
+# ---------------------------------------------------------------------------
+# 真实计划校验服务 / AI 建议的 fixture 依赖
+# ---------------------------------------------------------------------------
+
+
+class FixturePlanChecksDeps:
+    """真实 ``ChannelPlanChecksService`` 的窄 Port（账号/售价读真实 store）。"""
+
+    def __init__(self, store: SQLiteChannelStore, availability: SqliteAvailabilityPort,
+                 hero_coverage: Mapping[str, tuple[str, ...]]) -> None:
+        self._store = store
+        self._availability = availability
+        self._hero_coverage = dict(hero_coverage)
+
+    def get_account(self, channel_account_key: str) -> ChannelAccount | None:
+        return self._store.get_account(channel_account_key)
+
+    def current_price(
+        self, channel_account_key: str, internal_sku: str,
+    ) -> ChannelPriceRecord | None:
+        records = tuple(
+            self._store.list_price_records(channel_account_key, internal_sku)
+        )
+        return records[-1] if records else None
+
+    def check_members(
+        self, members: Sequence[PlanMember], hero_version_refs: Sequence[str],
+    ) -> HeroCheckResult:
+        if not hero_version_refs:
+            return HeroCheckResult(ok=False)
+        missing: list[str] = []
+        for member in members:
+            covered = any(
+                member.internal_sku in self._hero_coverage.get(ref, ())
+                for ref in hero_version_refs
+            )
+            if not covered:
+                missing.append(member.internal_sku)
+        return HeroCheckResult(ok=not missing, missing_internal_skus=tuple(missing))
+
+    def check_available_units(self, internal_sku: str) -> InventoryAvailability:
+        return self._availability.check_available_units(internal_sku)
+
+
+class FixtureAiProvider:
+    """fake 统一 ``AiService``：不调用任何 Provider，只返回固定搜索词文本。"""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.reject = False
+
+    def run(self, request: object, *, timeout_seconds: float) -> AiRunResult:
+        self.calls.append(str(timeout_seconds))
+        profile = getattr(request, "profile", None)
+        assert isinstance(profile, ProfileSnapshot)
+        now = datetime.now(timezone.utc)
+        if self.reject:
+            raise InvalidArgumentError(
+                "ai suggestion failed",
+                details={"field": "ai", "reason": "provider_unavailable"},
+            )
+        return AiRunResult(
+            run_id=getattr(request, "run_id"),
+            profile=profile,
+            status=AiRunStatus.SUCCESS,
+            raw_text='{"terms": ["calzas deportivas mujer", "calzas running compresion"]}',
+            proposal={"terms": ["calzas deportivas mujer", "calzas running compresion"]},
+            started_at=now,
+            finished_at=now,
+        )
+
+
+class FixturePayloadComposer:
+    """fixture 专用确定性 payload 编译器（测试专用；生产默认装配不引用）。
+
+    只从计划**显式字段**派生正式发布文档（content title/category/description +
+    member price/publish_quantity/units_per_sale/internal_sku）；**不**从
+    ``variant_key`` 猜测颜色 / 尺码 / 图片映射，也不携带任何内部身份或凭证内容。
+    """
+
+    def compose(self, plan: ListingPlan) -> dict[str, Any]:
+        if not isinstance(plan, ListingPlan):
+            raise InvalidArgumentError(
+                "plan must be a ListingPlan",
+                details={"field": "plan", "reason": "invalid_plan"},
+            )
+        return {
+            "schema_version": plan.schema_version,
+            "title": plan.content.title,
+            "category_id": plan.content.category_id,
+            "description": plan.content.description,
+            "members": [
+                {
+                    "internal_sku": member.internal_sku,
+                    "price_clp": member.price_clp,
+                    "publish_quantity": member.publish_quantity,
+                    "units_per_sale": member.units_per_sale,
+                }
+                for member in plan.members
+            ],
+        }
+
+
+# ---------------------------------------------------------------------------
+# 媒体组受控实现（向导第 2 步：工作区 + Hero 只读；其余媒体端点拒绝）
+# ---------------------------------------------------------------------------
+
+
+class FixtureMediaWorkspaceQuery:
+    def __init__(self, products: Mapping[str, dict[str, Any]]) -> None:
+        self._products = products
+
+    def query(self, product_key: object, context: object) -> MediaWorkspaceView:
+        _require_read(context)
+        return media_workspace_view(self._products, str(product_key))
+
+
+class FixtureHeroQuery:
+    def __init__(self, heroes: Mapping[str, tuple[str, tuple[str, ...]]]) -> None:
+        self._heroes = dict(heroes)
+
+    def list(self, product_key: object, context: object) -> Sequence[HeroVersionView]:
+        _require_read(context)
+        key = str(product_key)
+        rows = [
+            _hero_view(hero_id, key)
+            for hero_id, (owner, _skus) in sorted(self._heroes.items())
+            if owner == key
+        ]
+        if not rows:
+            raise NotFoundError(
+                "the requested product does not exist",
+                details={"field": "product_key", "reason": "not_found"},
+            )
+        return tuple(rows)
+
+    def get(self, product_key: object, hero_version_id: object, context: object) -> HeroVersionView:
+        _require_read(context)
+        key = str(product_key)
+        row = self._heroes.get(str(hero_version_id))
+        if row is None or row[0] != key:
+            raise NotFoundError(
+                "the requested hero version does not exist",
+                details={"field": "hero_version_id", "reason": "not_found"},
+            )
+        return _hero_view(str(hero_version_id), key)
+
+
+class _DenyMediaService:
+    """媒体组里渠道验收不触达的写/查询服务：结构 conform 且 fail-closed。"""
+
+    def _deny(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise InvalidArgumentError(
+            "this media service is not enabled in the channel browser fixture",
+            details={"field": "service", "reason": "dependency_invalid"},
+        )
+
+    execute = _deny
+    list = _deny
+    read = _deny
+    upload = _deny
+
+
+def _hero_view(hero_id: str, product_key: str) -> HeroVersionView:
+    return HeroVersionView(
+        hero_version_id=hero_id,
+        product_key=product_key,
+        version_name=f"主图版本 {hero_id}",
+        status=HeroVersionStatus.READY,
+        created_by="system:media",
+        created_at=t(1),
+        updated_at=t(2),
+    )
+
+
+def media_workspace_view(
+    products: Mapping[str, dict[str, Any]], product_key: str,
+) -> MediaWorkspaceView:
+    """按目录 key 返回合成媒体工作区视图（真实 ``MediaWorkspaceView`` DTO）。"""
+    product = products.get(product_key)
+    if product is None:
+        raise NotFoundError(
+            "the requested product does not exist",
+            details={"field": "product_key", "reason": "not_found"},
+        )
+    variants: list[MediaWorkspaceVariantView] = []
+    for index, sku in enumerate(product["skus"], start=1):
+        variant_key, dimensions = product["variants"][sku]
+        variants.append(
+            MediaWorkspaceVariantView(
+                variant_id=f"v-{product_key}-{index}",
+                variant_key=variant_key,
+                status="active",
+                dimensions=dimensions,
+                internal_sku=sku,
+                detail_media=(),
+            )
+        )
+    style = MediaWorkspaceStyleView(
+        style_id=f"s-{product_key}",
+        style_key="DEFAULT",
+        name=product["name"],
+        status="active",
+        variants=tuple(variants),
+    )
+    return MediaWorkspaceView(
+        product_key=product_key,
+        product_name=product["name"],
+        product_status="active",
+        product_type_key=product["type_key"],
+        revision_id=product["revision_id"],
+        revision_number=product["revision_number"],
+        style_count=1,
+        variant_count=len(variants),
+        active_variant_count=len(variants),
+        styles=(style,),
+    )
+
+
+def _require_read(context: object) -> ExecutionContext:
+    if not isinstance(context, ExecutionContext):
+        raise InvalidArgumentError(
+            "context must be an ExecutionContext",
+            details={"field": "context", "reason": "request_invalid"},
+        )
+    from commerce_ops.application.contracts import Capability
+    if not context.has_capability(Capability.READ):
+        raise PermissionDeniedError(
+            "actor lacks the read capability",
+            details={"reason": "read_required"},
+        )
+    return context
+
+
+# ---------------------------------------------------------------------------
+# 权威目录/台账 seed（product/revision/sku 行 + ledger on_hand；channel 实体不在此）
+# ---------------------------------------------------------------------------
+
+
+def _seed_catalog_graph(db: SQLiteDatabase) -> None:
+    """权威 FK 链：mutation → product → revision → 每 SKU（v11 trigger 开户 0）。
+
+    与仓库既有权威 seed 同构（test_channel_store_sqlite.seed_graph）；只建立目录
+    管道行（渠道实体一律经真实 store / 命令服务写入）。
+    """
+    import sqlite3
+
+    conn = sqlite3.connect(db.path, autocommit=True)
+    conn.execute("PRAGMA foreign_keys = ON")
+    fixed = "2026-09-01T12:00:00.000000+00:00"
+    hex64 = "a" * 64
+    catalog = {
+        PRODUCT_ROJAS: (REVISION_ROJAS, (SKU_STD, SKU_ROJ)),
+        PRODUCT_NEGRA: (REVISION_NEGRA, (SKU_NEG,)),
+    }
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO mutation_journal (mutation_id, operation, status,"
+                " idempotency_key, payload_ref, created_at, updated_at,"
+                " completed_at, needs_review_reason)"
+                " VALUES ('mut-cat', 'product.apply', 'completed', 'idem-cat',"
+                " NULL, ?, ?, ?, NULL)",
+                (fixed, fixed, fixed),
+            )
+            for number, (product_key, (revision_id, skus)) in enumerate(catalog.items(), start=1):
+                conn.execute(
+                    "INSERT INTO sku_product_allocations (product_id, product_key,"
+                    " product_type_key, category_code, product_number, legacy_key,"
+                    " created_at) VALUES (?, ?, 'chal', 'CHA', ?, 0, ?)",
+                    (product_key, product_key, number, fixed),
+                )
+                conn.execute(
+                    "INSERT INTO product_revisions (revision_id, product_key,"
+                    " revision_number, parent_revision_id, product_sha256,"
+                    " media_manifest_sha256, mutation_id, changed_by, change_reason,"
+                    " restored_from_revision_id, created_at)"
+                    " VALUES (?, ?, 1, NULL, ?, ?, 'mut-cat', 'alice', NULL, NULL, ?)",
+                    (revision_id, product_key, hex64, hex64, fixed),
+                )
+                for sku in skus:
+                    conn.execute(
+                        "INSERT INTO sku_assignments (internal_sku, product_id,"
+                        " variant_id, variant_key, variant_legacy_key, basis_json,"
+                        " created_at) VALUES (?, ?, ?, ?, 0, '{}', ?)",
+                        (sku, product_key, f"var-{sku}", f"vk-{sku}", fixed),
+                    )
+    finally:
+        conn.close()
+
+
+def _set_on_hand(db: SQLiteDatabase, sku: str, value: int, suffix: str) -> None:
+    """把 SKU 余额设到目标值（真实 ledger ``commit_adjustment``；0 差额跳过）。"""
+    ledger = SQLiteInventoryLedgerRepository(db)
+    balance = ledger.get_balance(sku)
+    if balance is None:
+        raise AssertionError(f"sku {sku} has no ledger account")
+    delta = value - balance.on_hand
+    if delta == 0:
+        return
+    ledger.commit_adjustment(
+        InventoryAdjustmentRequest(
+            operation_id=f"op-onhand-{suffix}",
+            actor_id="bob",
+            reason="fixture sets on hand",
+            idempotency_key=f"idem-onhand-{suffix}",
+            occurred_at=t(1),
+            lines=(
+                InventoryAdjustmentLine(
+                    internal_sku=sku,
+                    movement_type=MovementType.MANUAL_ADJUSTMENT,
+                    quantity_delta=delta,
+                ),
+            ),
+        )
+    )
+
+
+def _ctx(actor: str, *, idempotency_key: str | None = None) -> ExecutionContext:
+    if actor not in DEMO_USERS:
+        raise ValueError("actor must be one of the demo users")
+    return ExecutionContext(
+        actor=actor,
+        source=Source.WEB,
+        capabilities=capabilities_for_role(DEMO_USERS[actor]),
+        request_id="fixture-rid",
+        idempotency_key=idempotency_key,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 真实服务/Worker 驱动的确定性 seed
+# ---------------------------------------------------------------------------
+
+
+def _content(channel: Channel, category_id: str, title: str) -> ListingContent:
+    return ListingContent(
+        category_id=category_id, title=title,
+        description="Calzas deportivas de alta compresión",
+        attributes={"COLOR": "rojo", "MARCA": "Sporty"},
+    )
+
+
+def _member(sku: str, price: int, quantity: int = 2, units: int = 1) -> PlanMember:
+    return PlanMember(
+        internal_sku=sku, variant_key=f"var-{sku}", price_clp=price,
+        publish_quantity=quantity, units_per_sale=units, seller_sku=None,
+    )
+
+
+class _SeedDriver:
+    """seed 编排：账号 / 售价 / 计划 / 确认 / 真实 Worker 执行（确定性顺序）。"""
+
+    def __init__(
+        self,
+        store: SQLiteChannelStore,
+        commands: ChannelCommandService,
+        worker: ChannelWorker,
+        adapters: Mapping[Channel, FakeMarketplaceAdapter],
+        clock: FixtureClock,
+    ) -> None:
+        self._store = store
+        self._commands = commands
+        self._worker = worker
+        self._adapters = dict(adapters)
+        self._clock = clock
+        self._publisher = _ctx("peter", idempotency_key=None)
+
+    def save_account(self, account: ChannelAccount) -> None:
+        self._store.save_account(account)
+
+    def price(self, account_key: str, sku: str, amount: int) -> None:
+        self._commands.set_channel_price(
+            _ctx("bob", idempotency_key=f"seed-price-{account_key}-{sku}-{amount}"),
+            channel_account_key=account_key, internal_sku=sku, amount=amount,
+            note="开售定价",
+        )
+
+    def plan_draft(
+        self, plan_id: str, account_key: str, product_key: str, revision_id: str,
+        channel: Channel, members: tuple[PlanMember, ...], content: ListingContent,
+        hero_refs: tuple[str, ...], version: tuple[str, str, str],
+    ) -> ListingPlan:
+        draft = self._commands.create_plan_draft(
+            _ctx("bob", idempotency_key=f"seed-plan-{plan_id}"),
+            plan_id=plan_id, channel_account_key=account_key,
+            product_key=product_key, source_revision_id=revision_id,
+            listing_mode=ListingMode.ONE_LISTING_WITH_VARIATIONS, members=members,
+            content=content, hero_version_refs=hero_refs,
+            adapter_version=version[0], rules_version=version[1],
+            schema_version=version[2], created_at=self._clock.now(),
+        )
+        return draft
+
+    def plan_checked(self, plan_id: str) -> None:
+        """把 DRAFT 附上全绿校验行（等价真实确认前 checks 全过的持久化结果）。"""
+        validation = PlanValidation()
+        for check in ("category_schema", "prices_set", "hero_selected", "final_preflight"):
+            validation = validation.append(
+                PlanCheck(check=check, ok=True, checked_at=self._clock.now()))
+        self._commands.update_plan_draft(
+            _ctx("peter", idempotency_key=f"seed-check-{plan_id}"),
+            plan_id=plan_id, validation=validation, at=self._clock.now(),
+        )
+
+    def confirm(self, plan_id: str) -> PlanConfirmResult:
+        plan = self._store.get_plan(plan_id)
+        assert plan is not None
+        self.plan_checked(plan_id)
+        doc = {
+            "schema_version": plan.schema_version,
+            "title": plan.content.title,
+            "category_id": plan.content.category_id,
+            "members": [
+                {"internal_sku": m.internal_sku, "price_clp": m.price_clp,
+                 "publish_quantity": m.publish_quantity,
+                 "units_per_sale": m.units_per_sale}
+                for m in plan.members
+            ],
+        }
+        return self._commands.confirm_plan(
+            _ctx("peter", idempotency_key=f"seed-confirm-{plan_id}"),
+            plan_id=plan_id, payload_document=doc, at=self._clock.now(),
+        )
+
+    def worker_drain(self, expected: int) -> int:
+        """循环真实 ``ChannelWorker.run_once`` 直到空闲；返回处理 Job 数。"""
+        processed = 0
+        while processed < expected and self._worker.run_once(at=self._clock.now()):
+            processed += 1
+        return processed
+
+    def register_publish_behavior(
+        self, plan_id: str, behavior: str,
+    ) -> None:
+        """按确认派生 listing_key 配置 publish 行为（worker 执行用）。"""
+        listing_key = f"lst-{plan_id}"
+        for adapter in self._adapters.values():
+            adapter.publish_behavior[listing_key] = behavior
+
+
+# ---------------------------------------------------------------------------
+# 组合容器
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ChannelFixtureComposition:
+    """S6-05C 浏览器 fixture 组合：真实临时 SQLite + 真实服务/Worker/只读服务。
+
+    ``close()`` 删除临时数据目录（幂等；进程退出 atexit 兜底）。测试可用
+    ``store`` / ``database`` 直接复核持久化状态（浏览器刷新等价于重读同一 SQLite）。
+    """
+
+    base_dir: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_fixture_environment()
+        base_dir = self.base_dir or tempfile.mkdtemp(prefix="pi-s6-05c-channel-")
+        db_dir = os.path.join(base_dir, "db")
+        os.makedirs(db_dir, exist_ok=True)
+        self.base_dir = base_dir
+        db_path = os.path.join(db_dir, "commerce-ops.sqlite3")
+        database = SQLiteDatabase(db_path)
+        applied = database.migrate()
+        assert applied, "migration must apply at least one version on a fresh root"
+        self.database = database
+        self.db_path = db_path
+
+        # 目录 / 台账管道（product/revision/sku/ledger）。
+        _seed_catalog_graph(database)
+        _set_on_hand(database, SKU_STD, 500, "std")
+        _set_on_hand(database, SKU_ROJ, 300, "roj")
+        _set_on_hand(database, SKU_NEG, 0, "neg")
+
+        # 真实存储面。
+        self.store = SQLiteChannelStore(database)
+        self.snapshot_repo = SQLiteObservedSnapshotRepository(database)
+
+        # 门禁 / 时钟 / 可用性（真实只读推导）。
+        self.gate = FixtureWriteGate()
+        self.clock = FixtureClock()
+        self.availability = SqliteAvailabilityPort(database)
+
+        # 真实 Application 服务。
+        self.query = ChannelQueryService(store=self.store)
+        self.commands = ChannelCommandService(store=self.store, write_gate=self.gate)
+
+        # fake marketplace + 真实 Bridge → 真实只读服务。
+        self.adapters: dict[Channel, FakeMarketplaceAdapter] = {
+            Channel.MERCADO_LIBRE: FakeMarketplaceAdapter(Channel.MERCADO_LIBRE),
+            Channel.PARIS: FakeMarketplaceAdapter(Channel.PARIS),
+        }
+        self.bridges: dict[Channel, ChannelAdapterBridge] = {
+            channel: ChannelAdapterBridge(
+                adapter=adapter, channel=channel,
+                failure_types=(FakeChannelFailure,),
+                transport_types=(FakeTransportError,),
+            )
+            for channel, adapter in self.adapters.items()
+        }
+        self.read_services = ChannelReadServices(
+            adapters=self.bridges,
+            snapshot_store=self.snapshot_repo,
+            now=self.clock.now,
+        )
+
+        # 真实 Worker（store + fake adapters + 真实可用性 Port + 测试门禁）。
+        self.worker = ChannelWorker(
+            store=self.store,
+            adapters={channel: adapter for channel, adapter in self.adapters.items()},
+            availability=self.availability,
+            write_gate=self.gate,
+            clock=self.clock.now,
+        )
+        self.seed_driver = _SeedDriver(
+            self.store, self.commands, self.worker, self.adapters, self.clock,
+        )
+        # 真实校验 / AI 建议。
+        self.hero_coverage: dict[str, tuple[str, ...]] = {
+            HERO_ML_1: (SKU_STD, SKU_ROJ), HERO_ML_2: (SKU_NEG,),
+            HERO_PARIS_1: (SKU_STD, SKU_ROJ),
+        }
+        checks_deps = FixturePlanChecksDeps(
+            self.store, self.availability, self.hero_coverage,
+        )
+        self.plan_checks = ChannelPlanChecksService(
+            accounts=checks_deps, prices=checks_deps, heroes=checks_deps,
+            inventory=checks_deps,
+            resolver=_Resolver(self.adapters), clock=self.clock,
+        )
+        provider = FixtureAiProvider()
+        self.ai_provider = provider
+        self.ai = ChannelAiSuggestionService(
+            ai=provider, profile=self._ai_profile(),
+            run_id_factory=lambda now: f"run-{now.strftime('%Y%m%d%H%M%S%f')}",
+            clock=self.clock.now, timeout_seconds=5.0,
+        )
+        self.composer = FixturePayloadComposer()
+
+        # 媒体/向导只读（商品目录内存视图；channel 实体不在媒体侧）。
+        self.products = _products_view()
+        self.heroes = {
+            HERO_ML_1: (PRODUCT_ROJAS, (SKU_STD, SKU_ROJ)),
+            HERO_ML_2: (PRODUCT_NEGRA, (SKU_NEG,)),
+            HERO_PARIS_1: (PRODUCT_ROJAS, (SKU_STD, SKU_ROJ)),
+        }
+        self.media_workspace_query = FixtureMediaWorkspaceQuery(self.products)
+        self.hero_query = FixtureHeroQuery(self.heroes)
+        self.unused_media = _DenyMediaService()
+
+        self._seed()
+
+    # ---- 真实 seed（账号经 store；售价/计划/执行经真实命令 + 真实 Worker） ------
+
+    def _seed(self) -> None:
+        driver = self.seed_driver
+        store = self.store
+        # 账号。
+        driver.save_account(_account(
+            ACCOUNT_ML, Channel.MERCADO_LIBRE,
+            config={"listing_type_id": "gold_pro"},
+        ))
+        driver.save_account(_account(
+            ACCOUNT_ML_OFF, Channel.MERCADO_LIBRE,
+            status=ChannelAccountStatus.DISABLED,
+        ))
+        driver.save_account(_account(
+            ACCOUNT_PARIS, Channel.PARIS,
+            config={"delivery_mode": "cencosud"},
+        ))
+        # 售价（真实命令服务追加；金额 = 计划 member 确认价）。
+        driver.price(ACCOUNT_ML, SKU_STD, 15990)
+        driver.price(ACCOUNT_ML, SKU_ROJ, 16990)
+        driver.price(ACCOUNT_ML, SKU_NEG, 9900)
+        driver.price(ACCOUNT_PARIS, SKU_STD, 15990)
+
+        ml_calzas = _content(Channel.MERCADO_LIBRE, CATEGORY_ML, "Calzas rojas de compresión")
+        ml_polera = _content(Channel.MERCADO_LIBRE, CATEGORY_ML_2, "Polera negra deportiva")
+        paris_calzas = _content(Channel.PARIS, CATEGORY_PARIS, "Calzas rojas de compresión")
+
+        def mk(
+            plan_id: str, product_key: str, revision_id: str, content: ListingContent,
+            members: tuple[PlanMember, ...], hero: tuple[str, ...],
+        ) -> None:
+            driver.plan_draft(
+                plan_id, ACCOUNT_ML, product_key, revision_id,
+                Channel.MERCADO_LIBRE, members, content, hero, ML_VERSION,
+            )
+
+        # P1 ok（Mercado calzas）：确认 + Worker 成功 → ACTIVE + SUCCEEDED 历史。
+        mk(PLAN_ML_OK, PRODUCT_ROJAS, REVISION_ROJAS, ml_calzas,
+           (_member(SKU_STD, 15990), _member(SKU_ROJ, 16990, 1)), (HERO_ML_1,))
+        driver.register_publish_behavior(PLAN_ML_OK, "ok")
+        driver.confirm(PLAN_ML_OK)
+        assert driver.worker_drain(1) == 1
+        # P2 live-fail：发布成功（外部 ID 已回填）但随后实时读取失败 → stale 演示。
+        mk(PLAN_ML_LIVEFAIL, PRODUCT_ROJAS, REVISION_ROJAS, ml_calzas,
+           (_member(SKU_STD, 15990),), (HERO_ML_1,))
+        driver.register_publish_behavior(PLAN_ML_LIVEFAIL, "ok")
+        driver.confirm(PLAN_ML_LIVEFAIL)
+        assert driver.worker_drain(1) == 1
+        livefail_listing = store.get_listing(ACCOUNT_ML, f"lst-{PLAN_ML_LIVEFAIL}")
+        assert livefail_listing is not None and livefail_listing.external_listing_id
+        # 真实快照仓库预置最近成功观测（随后失败时 stale 展示；不伪装实时）。
+        from commerce_ops.application.channel import ObservedSnapshot
+        self.snapshot_repo.put(ObservedSnapshot(
+            listing_key=livefail_listing.listing_key,
+            channel=livefail_listing.channel,
+            channel_account_key=ACCOUNT_ML,
+            observed_at=t(300),
+            external_listing_id=livefail_listing.external_listing_id,
+            values={"channel_status": "active", "available_units": 10},
+        ))
+        self.adapters[Channel.MERCADO_LIBRE].read_behavior[
+            str(livefail_listing.external_listing_id)] = "classified"
+        # P3 fail：Worker 已分类失败 → Submission FAILED（无外部 ID）。
+        mk(PLAN_ML_FAIL, PRODUCT_ROJAS, REVISION_ROJAS, ml_calzas,
+           (_member(SKU_ROJ, 16990, 1),), (HERO_ML_1,))
+        driver.register_publish_behavior(PLAN_ML_FAIL, "classified")
+        driver.confirm(PLAN_ML_FAIL)
+        assert driver.worker_drain(1) == 1
+        # P4 unknown：Worker 不确定传输 → Submission UNKNOWN（只读对账入口）。
+        mk(PLAN_ML_UNKNOWN, PRODUCT_ROJAS, REVISION_ROJAS, ml_calzas,
+           (_member(SKU_STD, 15990),), (HERO_ML_1,))
+        driver.register_publish_behavior(PLAN_ML_UNKNOWN, "transport")
+        driver.confirm(PLAN_ML_UNKNOWN)
+        assert driver.worker_drain(1) == 1
+        # P5 blocked（polera；SKU_NEG 可用 0）：Worker 发送前门禁 → BLOCKED 库存不足。
+        mk(PLAN_ML_BLOCKED, PRODUCT_NEGRA, REVISION_NEGRA, ml_polera,
+           (_member(SKU_NEG, 9900, 1),), (HERO_ML_2,))
+        driver.register_publish_behavior(PLAN_ML_BLOCKED, "ok")  # 门禁应拦截、不发
+        driver.confirm(PLAN_ML_BLOCKED)
+        assert driver.worker_drain(1) == 1
+        # P6 draft（向导恢复）+ negra draft（确认时 checks_failed 演示）。
+        mk(PLAN_ML_DRAFT, PRODUCT_ROJAS, REVISION_ROJAS, ml_calzas,
+           (_member(SKU_STD, 15990),), (HERO_ML_1,))
+        mk(PLAN_NEGRA_DRAFT, PRODUCT_NEGRA, REVISION_NEGRA, ml_polera,
+           (_member(SKU_NEG, 9900, 1),), (HERO_ML_2,))
+
+        # Paris：确认 + Worker 成功。
+        driver.plan_draft(
+            PLAN_PARIS_OK, ACCOUNT_PARIS, PRODUCT_ROJAS, REVISION_ROJAS,
+            Channel.PARIS, (_member(SKU_STD, 15990),), paris_calzas,
+            (HERO_PARIS_1,), PARIS_VERSION,
+        )
+        driver.register_publish_behavior(PLAN_PARIS_OK, "ok")
+        driver.confirm(PLAN_PARIS_OK)
+        assert driver.worker_drain(1) == 1
+        driver.plan_draft(
+            PLAN_PARIS_DRAFT, ACCOUNT_PARIS, PRODUCT_ROJAS, REVISION_ROJAS,
+            Channel.PARIS, (_member(SKU_STD, 15990),), paris_calzas,
+            (HERO_PARIS_1,), PARIS_VERSION,
+        )
+
+    # ---- Web 组合注入包 ------------------------------------------------
+
+    def channel_bundle(self) -> ChannelApiServices:
+        """渠道整组注入：查询/命令为真实 Application 服务；只读/校验/AI 真实。"""
+        return ChannelApiServices(
+            query=self.query,
+            commands=self.commands,
+            account_checks=self.read_services,
+            live_queries=self.read_services,
+            catalog=self.read_services,
+            plan_checks=self.plan_checks,
+            payload_composer=self.composer,
+            ai=self.ai,
+            clock=self.clock,
+        )
+
+    def media_bundle(self) -> MediaApiServices:
+        """媒体整组注入包（workspace + hero 只读可用；其余媒体端点拒绝）。"""
+        return MediaApiServices(
+            detail_action=self.unused_media,
+            gallery_upload=self.unused_media,
+            gallery_query=self.unused_media,
+            hero_query=self.hero_query,
+            hero_mutation=self.unused_media,
+            workspace_query=self.media_workspace_query,
+        )
+
+    @staticmethod
+    def _ai_profile() -> ProfileSnapshot:
+        return ProfileSnapshot(
+            profile_key="channel_suggest",
+            task_type="channel",
+            provider_kind=ProviderKind.OPENAI_COMPATIBLE,
+            base_url="https://api.example.com/v1",
+            model="fixture-model",
+            prompt_version="2026-09-07",
+            schema_version="2026-09-07",
+            capabilities=(AiCapability.TEXT,),
+            parameters={"temperature": 0.2},
+            credential_ref="fixture-openai-ref",
+        )
+
+    def close(self) -> None:
+        """删除临时数据目录（幂等；进程退出 atexit 兜底）。"""
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            self.database.close()
+        except Exception:  # noqa: BLE001
+            pass
+        base = getattr(self, "base_dir", None)
+        if base:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def __del__(self) -> None:  # pragma: no cover - 兜底清理
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class _Resolver:
+    """把计划渠道解析为 fake marketplace Adapter（真实计划校验服务 preflight）。"""
+
+    def __init__(self, adapters: Mapping[Channel, FakeMarketplaceAdapter]) -> None:
+        self._adapters = dict(adapters)
+
+    def adapter_for(self, channel: Channel) -> ChannelAdapter | None:
+        return self._adapters.get(channel)
+
+
+def _account(
+    key: str,
+    channel: Channel,
+    *,
+    status: ChannelAccountStatus = ChannelAccountStatus.ENABLED,
+    config: Mapping[str, Any] | None = None,
+) -> ChannelAccount:
+    return ChannelAccount(
+        channel=channel,
+        channel_account_key=key,
+        display_name=f"Tienda {key}",
+        credential_ref=f"cred-{key}",
+        status=status,
+        config_profile=dict(config or {}),
+        created_at=t(0),
+    )
+
+
+def _products_view() -> dict[str, dict[str, Any]]:
+    return {
+        PRODUCT_ROJAS: {
+            "name": "Calzas rojas de compresión",
+            "type_key": "calzas-deportivas",
+            "revision_id": REVISION_ROJAS,
+            "revision_number": 1,
+            "skus": (SKU_STD, SKU_ROJ),
+            "variants": {
+                SKU_STD: ("STD", {"color": "rojo", "size": "M"}),
+                SKU_ROJ: ("ROJ", {"color": "rojo", "size": "L"}),
+            },
+        },
+        PRODUCT_NEGRA: {
+            "name": "Polera negra deportiva",
+            "type_key": "poleras-deportivas",
+            "revision_id": REVISION_NEGRA,
+            "revision_number": 1,
+            "skus": (SKU_NEG,),
+            "variants": {SKU_NEG: ("NEG", {"color": "negro", "size": "M"})},
+        },
+    }
+
+
+def build_fixture_composition(
+    *, base_dir: str | None = None,
+) -> ChannelFixtureComposition:
+    """构造合成组合：真实临时 SQLite（迁移）→ 真实服务/Worker → 确定性 seed。"""
+    composition = ChannelFixtureComposition(base_dir=base_dir)
+    atexit.register(composition.close)
+    return composition
+
+
+# ---------------------------------------------------------------------------
+# 演示 helper（真实浏览器 / TestClient）
+# ---------------------------------------------------------------------------
+
+
+def demo_context(
+    *, actor: str = "peter", idempotency_key: str | None = None,
+) -> ExecutionContext:
+    return _ctx(actor, idempotency_key=idempotency_key)
+
+
+def demo_identity_app(app: Any, *, actor: str) -> Any:
+    if actor not in DEMO_USERS:
+        raise ValueError("demo actor must be one of the demo users")
+
+    async def wrapper(scope: dict[str, Any], receive: Callable,
+                      send: Callable) -> None:
+        if scope.get("type") == "http" and scope.get("method") in (
+                "GET", "POST", "PUT", "DELETE", "PATCH"):
+            client = scope.get("client")
+            peer_host = client[0] if client else None
+            if peer_host in ("127.0.0.1", "::1"):
+                headers = scope.setdefault("headers", [])
+                lowered = [key.lower() for key, _ in headers]
+                if b"x-authenticated-user" not in lowered:
+                    headers.append(
+                        (b"x-authenticated-user", actor.encode("utf-8")))
+        await app(scope, receive, send)
+
+    return wrapper
+
+
+def build_fixture_app(
+    composition: ChannelFixtureComposition | None = None,
+    *,
+    users: dict[str, Role] | None = None,
+    csrf_secret: str | bytes | None = FIXTURE_CSRF_SECRET,
+    trusted_proxy_hosts: set[str] | None = None,
+    allowed_hosts: set[str] | None = None,
+    demo_identity: bool = False,
+    demo_actor: str = "peter",
+    with_media: bool = True,
+) -> Any:
+    """用 ``create_app`` 显式组合装配渠道（页面 + 全部渠道 API 同时注册）。"""
+    composition = composition or build_fixture_composition()
+    users = dict(users) if users is not None else dict(DEMO_USERS)
+    app = create_app(
+        resolve_user_role=FixedUserAccessResolver(users),
+        csrf_secret=csrf_secret,
+        trusted_proxy_hosts=(
+            trusted_proxy_hosts if trusted_proxy_hosts is not None
+            else {"testclient", "127.0.0.1", "::1"}
+        ),
+        allowed_hosts=(
+            allowed_hosts if allowed_hosts is not None
+            else {
+                "127.0.0.1", "::1", "localhost",
+                "127.0.0.1:8879", "[::1]:8879", "localhost:8879", "testserver",
+            }
+        ),
+        channel_services=composition.channel_bundle(),
+        media_services=composition.media_bundle() if with_media else None,
+    )
+    if demo_identity:
+        return demo_identity_app(app, actor=demo_actor)
+    return app
+
+
+def start_fake_worker_thread(
+    composition: ChannelFixtureComposition,
+) -> tuple[threading.Thread, threading.Event]:
+    """后台线程循环真实 ``ChannelWorker.run_once``（uvicorn ``--with-fake-worker``）。
+
+    Worker 执行时间取真实时钟稍后时刻（Web 默认 utc_now 创建的 Job 晚于 seed
+    时钟；worker 时间必须 >= Job created_at）。
+    """
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+    stop = threading.Event()
+
+    def loop() -> None:
+        while not stop.wait(0.2):
+            try:
+                composition.worker.run_once(at=_dt.now(_tz.utc) + _td(seconds=2))
+            except Exception:  # pragma: no cover - 演示线程不因单步异常退出
+                continue
+
+    thread = threading.Thread(target=loop, name="channel-fake-worker", daemon=True)
+    thread.start()
+    return thread, stop
+
+
+def run_fixture_server(
+    *, host: str = "127.0.0.1", port: int = 8879, actor: str = "peter",
+    with_fake_worker: bool = False,
+) -> None:
+    """启动合成渠道运营 Web 服务（仅回环；真实临时 SQLite；真实 Worker 可选）。"""
+    validate_fixture_environment()
+    host = validate_loopback_host(host)
+    composition = build_fixture_composition()
+    app = build_fixture_app(
+        composition,
+        allowed_hosts={
+            "127.0.0.1", "::1", "localhost",
+            f"127.0.0.1:{port}", f"[::1]:{port}", f"localhost:{port}", "testserver",
+        },
+        demo_identity=True,
+        demo_actor=actor,
+    )
+    if with_fake_worker:
+        thread, stop = start_fake_worker_thread(composition)
+        print(f"[channel-fixture] real-worker thread started ({thread.name})")
+    import uvicorn
+
+    try:
+        uvicorn.run(app, host=host, port=port, log_level="info")
+    finally:
+        composition.close()
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="S6-05 渠道运营 Web 合成 fixture（真实临时 SQLite；仅监听回环）"
+    )
+    parser.add_argument("--host", default="127.0.0.1", choices=sorted(LOOPBACK_HOSTS))
+    parser.add_argument("--port", type=int, default=8879)
+    parser.add_argument(
+        "--actor", default="peter",
+        help="演示身份（alice / bob / peter / dana）",
+    )
+    parser.add_argument(
+        "--with-fake-worker", action="store_true",
+        help="后台线程循环真实 ChannelWorker.run_once（确认后的 Job 被真实执行）",
+    )
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    _args = parse_args()
+    run_fixture_server(
+        host=_args.host, port=_args.port, actor=_args.actor,
+        with_fake_worker=_args.with_fake_worker,
+    )

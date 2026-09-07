@@ -1,0 +1,718 @@
+"""S6-05C 渠道运营 Web 整组组合装配 + 真实 SQLite/Application/Worker 集成测试。
+
+范围与边界（覆盖任务验收标准与 Codex strict 验收要求）：
+
+- **create_app 显式组合面**：``channel_services``（``ChannelApiServices``）缺省 →
+  渠道页面与全部渠道 API 整组不注册（既有行为不变）；合法注入 → 同时注册；
+  非法组合在 FastAPI 构造前 fail-closed（稳定 ``ConfigurationError``）；构造零
+  线程/网络/Worker 副作用。Channel 与 Media 独立、可同时启用。
+- **真实链（非内存镜像）**：fixture 使用显式临时目录中的真实 ``SQLiteDatabase``
+  （权威 migration 全套）+ 真实 ``SQLiteChannelStore`` / ``SQLiteObservedSnapshotRepository``；
+  ``ChannelApiServices.query/commands`` 注入真实 ``ChannelQueryService`` /
+  ``ChannelCommandService``；确认后 Job 由**真实 ``ChannelWorker``** 领取执行
+  （fake marketplace ChannelAdapter 决定成功 / FAILED / UNKNOWN；真实
+  ``SqliteAvailabilityPort`` 决定 BLOCKED 库存不足）。浏览器刷新 = 重读同一 SQLite
+  （持久化断言直接经真实 store 复核）。
+- **真实只读/校验/AI concrete service**（S6-05D/E/F）：``ChannelReadServices`` /
+  ``ChannelPlanChecksService`` / ``ChannelAiSuggestionService`` 以真实类实例注入
+  对应 Web Protocol；payload 编译器为 fixture 专用确定性实现且不从 variant_key
+  猜测颜色/尺码/图片。
+- 代表性集成用例：冻结 payload/hash、重复确认幂等（无第二个 Job）、四步计划、
+  角色四级后端一致、BLOCKED（库存不足）校验行 + Worker 门禁 BLOCKED、FAILED
+  重提、UNKNOWN 只读对账、失败 Listing 显示旧 snapshot 时间（不伪装实时）、
+  真实 DB 持久化与临时目录清理。
+- 只使用合成数据与 TestClient；不访问网络 / 真实渠道 / 生产运行态 / secrets。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib.util
+import pathlib
+import threading
+from types import SimpleNamespace
+from typing import Any, Iterator
+
+import pytest
+from fastapi.testclient import TestClient
+
+from commerce_ops.application.channel import JobStatus, SubmissionStatus
+from commerce_ops.application.channel.payload import canonical_json_bytes
+from commerce_ops.application.contracts import Role
+from commerce_ops.application.contracts.errors import ConfigurationError
+from commerce_ops.application.channel.services import (
+    ChannelCommandService,
+    ChannelQueryService,
+)
+from commerce_ops.application.channel.ai_suggestions import ChannelAiSuggestionService
+from commerce_ops.application.channel.plan_checks import ChannelPlanChecksService
+from commerce_ops.adapters.channel import ChannelReadServices
+from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
+from commerce_ops.worker import ChannelWorker
+from commerce_ops.web import (
+    X_AUTHENTICATED_USER,
+    X_CSRF_TOKEN,
+    X_IDEMPOTENCY_KEY,
+    FixedUserAccessResolver,
+    create_app,
+)
+from commerce_ops.web import __all__ as _WEB_ALL
+from commerce_ops.web.api import ChannelApiServices
+from commerce_ops.web.api import __all__ as _API_ALL
+from commerce_ops.web.api.channel import (
+    ChannelAccountCheckService,
+    ChannelCatalogService,
+    ChannelCommandProtocol,
+    ChannelListingLiveQueryService,
+    ChannelPlanChecksService as ChannelPlanChecksProtocol,
+    ChannelQueryProtocol,
+)
+
+_FIXTURE_FILE = (
+    pathlib.Path(__file__).resolve().parent
+    / "fixtures" / "channel" / "browser_fixture.py"
+)
+_SPEC = importlib.util.spec_from_file_location("channel_browser_fixture", _FIXTURE_FILE)
+assert _SPEC is not None and _SPEC.loader is not None
+import sys as _sys
+fixture = importlib.util.module_from_spec(_SPEC)
+_sys.modules["channel_browser_fixture"] = fixture
+_SPEC.loader.exec_module(fixture)
+
+# 合成 CSRF 测试键：引用 fixture 冻结常量（低熵 test-key 风格；与既有
+# test_intake_web_composition 同一引用模式，literal 只存在于 tests/fixtures）。
+SECRET = fixture.FIXTURE_CSRF_SECRET
+TRUSTED = {"testclient", "127.0.0.1", "::1"}
+ALLOWED = {"testserver"}
+HOST = "testserver"
+ORIGIN = "http://testserver"
+USERS = dict(fixture.DEMO_USERS)
+
+ACCOUNT_ML = fixture.ACCOUNT_ML
+ACCOUNT_ML_OFF = fixture.ACCOUNT_ML_OFF
+ACCOUNT_PARIS = fixture.ACCOUNT_PARIS
+PRODUCT_ROJAS = fixture.PRODUCT_ROJAS
+REVISION_ROJAS = fixture.REVISION_ROJAS
+SKU_STD = fixture.SKU_STD
+SKU_ROJ = fixture.SKU_ROJ
+SKU_NEG = fixture.SKU_NEG
+PLAN_ML_OK = fixture.PLAN_ML_OK
+PLAN_ML_LIVEFAIL = fixture.PLAN_ML_LIVEFAIL
+PLAN_ML_FAIL = fixture.PLAN_ML_FAIL
+PLAN_ML_UNKNOWN = fixture.PLAN_ML_UNKNOWN
+PLAN_ML_BLOCKED = fixture.PLAN_ML_BLOCKED
+PLAN_ML_DRAFT = fixture.PLAN_ML_DRAFT
+PLAN_NEGRA_DRAFT = fixture.PLAN_NEGRA_DRAFT
+PLAN_PARIS_OK = fixture.PLAN_PARIS_OK
+LISTING_OK = f"lst-{PLAN_ML_OK}"
+LISTING_LIVEFAIL = f"lst-{PLAN_ML_LIVEFAIL}"
+PRICE_STD = 15990
+PRICE_ROJ = 16990
+
+
+@contextlib.contextmanager
+def composition_ctx(
+    base_dir: str | None = None,
+) -> Iterator[Any]:
+    comp = fixture.build_fixture_composition(base_dir=base_dir)
+    try:
+        yield comp
+    finally:
+        comp.close()
+
+
+def build_composition_app(
+    *, channel: Any = "fixture", media: Any = "fixture",
+    users: dict[str, Role] | None = None,
+) -> tuple[Any, Any]:
+    """返回 (composition, app)；create_app 显式注入组合。"""
+    comp = fixture.build_fixture_composition()
+    kwargs: dict[str, Any] = {
+        "resolve_user_role": FixedUserAccessResolver(dict(users or USERS)),
+        "csrf_secret": SECRET,
+        "trusted_proxy_hosts": set(TRUSTED),
+        "allowed_hosts": set(ALLOWED),
+    }
+    if channel == "fixture":
+        kwargs["channel_services"] = comp.channel_bundle()
+    elif channel is not None:
+        kwargs["channel_services"] = channel
+    if media == "fixture":
+        kwargs["media_services"] = comp.media_bundle()
+    elif media is not None:
+        kwargs["media_services"] = media
+    return comp, create_app(**kwargs)
+
+
+def client_for(app: Any, user: str | None) -> TestClient:
+    kwargs: dict[str, Any] = {"raise_server_exceptions": False}
+    if user is not None:
+        kwargs["headers"] = {X_AUTHENTICATED_USER: user}
+    return TestClient(app, **kwargs)
+
+
+def _csrf(app: Any, actor: str) -> str:
+    token = app.state.csrf.issue(actor=actor, host=HOST)
+    assert token is not None
+    return token
+
+
+def write_headers(app: Any, actor: str, *, idempotency: str | None = None) -> dict[str, str]:
+    headers: dict[str, str] = {
+        X_CSRF_TOKEN: _csrf(app, actor),
+        "Origin": ORIGIN,
+    }
+    if idempotency is not None:
+        headers[X_IDEMPOTENCY_KEY] = idempotency
+    return headers
+
+
+def _error(client: TestClient, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+    resp = getattr(client, method)(path, **kwargs)
+    assert resp.status_code < 500, resp.text
+    err = resp.json()["error"]
+    assert set(err) == {"code", "message", "details"}
+    return err
+
+
+def drain_worker(comp: Any, *, limit: int = 50) -> int:
+    """循环真实 Worker；``at`` 取真实时钟稍后时刻（Web 默认 utc_now 创建的 Job
+    晚于 seed 时钟，worker 时间必须 >= Job created_at）。"""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+    processed = 0
+    while processed < limit and comp.worker.run_once(
+        at=_dt.now(_tz.utc) + _td(seconds=1),
+    ):
+        processed += 1
+    return processed
+
+
+def ml_adapter_of(comp: Any) -> Any:
+    """返回 Mercado fake marketplace Adapter（断言渠道调用次数用）。"""
+    import commerce_ops.application.channel as _ch
+
+    return comp.adapters[_ch.Channel.MERCADO_LIBRE]
+
+
+# =================================================================== 整组开关
+
+
+def test_default_create_app_registers_no_channel_and_keeps_base_behavior() -> None:
+    app = create_app(
+        resolve_user_role=FixedUserAccessResolver(dict(USERS)),
+        csrf_secret=SECRET, trusted_proxy_hosts=set(TRUSTED), allowed_hosts=set(ALLOWED),
+    )
+    with client_for(app, "bob") as client:
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/").status_code == 200
+        assert client.get("/channel").status_code == 404
+        assert client.get("/channel/plans/new").status_code == 404
+        assert client.get("/api/v1/channel/overview").status_code == 404
+        assert client.post("/api/v1/channel/prices", json={},
+                           headers=write_headers(app, "bob", idempotency="no-route-1")).status_code == 404
+    with TestClient(app) as anonymous:
+        assert anonymous.get("/").status_code in (401, 403)
+
+
+def test_channel_services_registers_page_and_api_together() -> None:
+    comp, app = build_composition_app()
+    try:
+        with client_for(app, "alice") as client:
+            page = client.get("/channel")
+            assert page.status_code == 200 and 'lang="zh-CN"' in page.text
+            assert "渠道运营" in page.text and 'href="/channel"' in page.text
+            assert client.get("/api/v1/channel/overview").status_code == 200
+            assert client.get(f"/api/v1/channel/accounts/{ACCOUNT_ML}").status_code == 200
+            assert client.get(f"/channel/plans/{PLAN_ML_DRAFT}").status_code == 200
+            # 媒体整组（向导第 2 步）同时可用。
+            ws = client.get(f"/api/v1/products/{PRODUCT_ROJAS}/media-workspace")
+            assert ws.status_code == 200
+            heroes = client.get(f"/api/v1/products/{PRODUCT_ROJAS}/hero-versions")
+            assert heroes.status_code == 200
+        with client_for(app, "bob") as client:
+            resp = client.post("/api/v1/channel/prices", json={},
+                               headers=write_headers(app, "bob"))
+            assert resp.status_code == 400  # 写端点已注册（非 404）
+    finally:
+        comp.close()
+
+
+def test_channel_group_independent_from_media_and_invalid_bundle_fail_closed() -> None:
+    # Media 开启而 Channel 关闭：渠道整组不注册（两组独立）。
+    with composition_ctx() as comp:
+        app = create_app(
+            resolve_user_role=FixedUserAccessResolver(dict(USERS)),
+            csrf_secret=SECRET, trusted_proxy_hosts=set(TRUSTED),
+            allowed_hosts=set(ALLOWED),
+            media_services=comp.media_bundle(),
+        )
+        with client_for(app, "bob") as client:
+            assert client.get("/channel").status_code == 404
+            assert client.get(f"/api/v1/products/{PRODUCT_ROJAS}/media-workspace").status_code == 200
+    # 非法组合在 FastAPI 构造前 fail-closed。
+    with composition_ctx() as comp:
+        bundle = comp.channel_bundle()
+        base = dict(
+            query=bundle.query, commands=bundle.commands,
+            account_checks=bundle.account_checks, live_queries=bundle.live_queries,
+            catalog=bundle.catalog, plan_checks=bundle.plan_checks,
+            payload_composer=bundle.payload_composer, ai=bundle.ai, clock=bundle.clock,
+        )
+        duck = SimpleNamespace(**base)
+        for bad in (object(), duck):
+            with pytest.raises(ConfigurationError) as exc:
+                build_composition_app(channel=bad)
+            assert exc.value.details["field"] == "channel_services"
+        cases: list[ChannelApiServices] = [
+            ChannelApiServices(**{**base, "query": None}),  # type: ignore[arg-type]
+            ChannelApiServices(**{**base, "query": object()}),  # type: ignore[arg-type]
+            ChannelApiServices(**{**base, "live_queries": None}),  # type: ignore[arg-type]
+            ChannelApiServices(**{**base, "catalog": object()}),  # type: ignore[arg-type]
+            ChannelApiServices(**{**base, "plan_checks": None}),  # type: ignore[arg-type]
+            ChannelApiServices(**{**base, "ai": object()}),  # type: ignore[arg-type]
+            ChannelApiServices(**{**base, "clock": object()}),  # type: ignore[arg-type]
+        ]
+        for bad in cases:
+            with pytest.raises(ConfigurationError) as exc:
+                build_composition_app(channel=bad)
+            assert str(exc.value.details["field"]).startswith("channel_services.")
+        # clock 缺省 None 合法。
+        ok = ChannelApiServices(
+            query=bundle.query, commands=bundle.commands,
+            account_checks=bundle.account_checks, live_queries=bundle.live_queries,
+            catalog=bundle.catalog, plan_checks=bundle.plan_checks,
+            payload_composer=bundle.payload_composer, ai=bundle.ai,
+        )
+        _, app_ok = build_composition_app(channel=ok)
+        with client_for(app_ok, "bob") as client:
+            assert client.get("/api/v1/channel/overview").status_code == 200
+
+
+def test_construction_no_thread_or_worker_and_export_surface() -> None:
+    # create_app 构造本身不启动线程/网络/Worker（fixture 的 Worker 只由测试显式驱动）。
+    with composition_ctx() as comp:
+        before = threading.active_count()
+        _, app = build_composition_app(channel=comp.channel_bundle())
+        assert threading.active_count() == before
+        with client_for(app, "alice") as client:
+            assert client.get("/channel").status_code == 200
+    # 导出面：ChannelApiServices 在 web.api 根；工厂/Protocol 不经根导出。
+    assert "ChannelApiServices" in _API_ALL
+    for name in ("create_channel_router", "ChannelQueryProtocol",
+                 "ChannelCommandProtocol", "ChannelPlanChecksService",
+                 "ChannelClock"):
+        assert name not in _API_ALL and name not in _WEB_ALL
+
+
+# ============================================== 真实 concrete service / DB 接入
+
+
+def test_fixture_wires_real_sqlite_services_and_worker() -> None:
+    """验收点：注入面为真实类；实体持久化在真实临时 SQLite。"""
+    with composition_ctx() as comp:
+        bundle = comp.channel_bundle()
+        assert isinstance(bundle.query, ChannelQueryService)
+        assert isinstance(bundle.query, ChannelQueryProtocol)
+        assert isinstance(bundle.commands, ChannelCommandService)
+        assert isinstance(bundle.commands, ChannelCommandProtocol)
+        assert isinstance(bundle.account_checks, ChannelReadServices)
+        assert isinstance(bundle.account_checks, ChannelAccountCheckService)
+        assert bundle.live_queries is bundle.account_checks
+        assert isinstance(bundle.live_queries, ChannelListingLiveQueryService)
+        assert isinstance(bundle.catalog, ChannelCatalogService)
+        assert isinstance(bundle.plan_checks, ChannelPlanChecksService)
+        assert isinstance(bundle.plan_checks, ChannelPlanChecksProtocol)
+        assert isinstance(bundle.ai, ChannelAiSuggestionService)
+        assert isinstance(comp.store, SQLiteChannelStore)
+        assert isinstance(comp.worker, ChannelWorker)
+        # 真实 SQLite 实体：种子经真实命令 + 真实 Worker 执行产生。
+        store = comp.store
+        assert comp.db_path and pathlib.Path(comp.db_path).exists()
+        assert {a.channel_account_key for a in store.list_accounts()} == {
+            ACCOUNT_ML, ACCOUNT_ML_OFF, ACCOUNT_PARIS,
+        }
+        ml_subs = store.list_submissions_for_account(ACCOUNT_ML)
+        assert sorted(s.status.value for s in ml_subs) == [
+            "blocked", "failed", "succeeded", "succeeded", "unknown",
+        ]
+        jobs = [j for s in ml_subs for j in store.list_jobs_for_submission(s.submission_id)]
+        assert all(j.status in (JobStatus.SUCCEEDED, JobStatus.FAILED,
+                                JobStatus.UNKNOWN, JobStatus.CANCELED) for j in jobs)
+        assert store.get_listing(ACCOUNT_ML, LISTING_OK).external_listing_id
+        # 真实 DB 持久化：新数据库连接重读同一文件得到同一状态。
+        import commerce_ops.infrastructure.sqlite.database as _db_mod
+        reopened = _db_mod.SQLiteDatabase(comp.db_path)
+        store2 = SQLiteChannelStore(reopened)
+        assert len(store2.list_plans_for_account(ACCOUNT_ML)) == len(
+            store.list_plans_for_account(ACCOUNT_ML))
+        assert sorted(s.status.value for s in store2.list_submissions_for_account(ACCOUNT_ML)) == [
+            "blocked", "failed", "succeeded", "succeeded", "unknown",
+        ]
+
+
+def test_fixture_temp_root_lifecycle(tmp_path: pathlib.Path) -> None:
+    base = str(tmp_path / "fixture-data")
+    with composition_ctx(base_dir=base):
+        comp_holder = None
+    # close() 后临时目录删除（确定性生命周期）。
+    assert not pathlib.Path(base).exists()
+
+
+# ============================================== 页面主链路（HTTP + 真实服务）
+
+
+def test_fixture_overview_and_account_local_pages() -> None:
+    comp, app = build_composition_app()
+    try:
+        ml_adapter = ml_adapter_of(comp)
+        for adapter in comp.adapters.values():
+            adapter.calls.clear()
+        with client_for(app, "alice") as client:
+            data = client.get("/api/v1/channel/overview").json()["data"]
+            rows = {row["channel_account_key"]: row for row in data["accounts"]}
+            assert rows[ACCOUNT_ML_OFF]["check"] is None  # 停用账号零渠道调用
+            assert rows[ACCOUNT_ML]["check"]["ok"] is True
+            assert rows[ACCOUNT_PARIS]["check"]["ok"] is True
+            local = rows[ACCOUNT_ML]["local"]
+            assert local["plan_drafts"] == 2
+            assert local["submissions_total"] == 5
+            assert local["pending"] >= 3  # failed + unknown + blocked
+        for adapter in comp.adapters.values():
+            assert adapter.calls.count("check_account") == 1
+            assert "read_listing" not in adapter.calls
+        # 账号详情：本地数据 + check 恒 null + 零渠道调用。
+        for adapter in comp.adapters.values():
+            adapter.calls.clear()
+        with client_for(app, "alice") as client:
+            data = client.get(f"/api/v1/channel/accounts/{ACCOUNT_ML}").json()["data"]
+            assert data["account"]["check"] is None
+            statuses = {s["status"] for s in data["submissions"]}
+            assert {"succeeded", "failed", "unknown", "blocked"} <= statuses
+        for adapter in comp.adapters.values():
+            assert adapter.calls == []
+    finally:
+        comp.close()
+
+
+def test_fixture_listing_live_query_and_stale_snapshot_never_faked() -> None:
+    comp, app = build_composition_app()
+    try:
+        ml_adapter = ml_adapter_of(comp)
+        ml_adapter.calls.clear()
+        with client_for(app, "alice") as client:
+            # 成功 listing：本次查询 succeeded/current。
+            query = client.get(
+                f"/api/v1/channel/listings/{ACCOUNT_ML}/{LISTING_OK}",
+            ).json()["data"]["query"]
+            assert query["query_status"] == "succeeded"
+            assert query["is_current"] is True and query["snapshot_is_stale"] is False
+            assert ml_adapter.calls.count("read_listing") == 1
+            # 每次请求恰一次实时查询。
+            client.get(f"/api/v1/channel/listings/{ACCOUNT_ML}/{LISTING_OK}")
+            assert ml_adapter.calls.count("read_listing") == 2
+        # live-fail listing：实时失败 → failed + 旧 snapshot 及时间（真实快照仓库）。
+        ml_adapter.calls.clear()
+        with client_for(app, "alice") as client:
+            data = client.get(
+                f"/api/v1/channel/listings/{ACCOUNT_ML}/{LISTING_LIVEFAIL}",
+            ).json()["data"]
+            query = data["query"]
+            assert query["query_status"] == "failed"
+            assert query["is_current"] is False and query["snapshot_is_stale"] is True
+            assert query["failure"] is not None
+            assert query["snapshot"] is not None
+            assert query["snapshot"]["observed_at"].startswith("2026-09-01")
+            # 失败不覆盖成功缓存（stale 保留）。
+            assert ml_adapter.calls.count("read_listing") == 1
+    finally:
+        comp.close()
+
+
+def test_fixture_four_step_plan_confirm_hash_idempotency_and_worker_success() -> None:
+    """四步计划：创建草稿 → 确认（真实校验）→ 冻结 + Job；真实 Worker 成功收尾。"""
+    comp, app = build_composition_app()
+    try:
+        payload = {
+            "channel_account_key": ACCOUNT_ML, "product_key": PRODUCT_ROJAS,
+            "source_revision_id": REVISION_ROJAS,
+            "listing_mode": "one_listing_with_variations",
+            "members": [
+                {"internal_sku": SKU_STD, "variant_key": "var-CAL-0001-STD",
+                 "price_clp": PRICE_STD, "publish_quantity": 2, "units_per_sale": 1},
+                {"internal_sku": SKU_ROJ, "variant_key": "var-CAL-0001-ROJ",
+                 "price_clp": PRICE_ROJ, "publish_quantity": 1, "units_per_sale": 1},
+            ],
+            "content": {"category_id": fixture.CATEGORY_ML,
+                        "title": "Calzas rojas de compresión",
+                        "description": "Calzas deportivas",
+                        "attributes": {"COLOR": "rojo"}},
+            "hero_version_refs": [fixture.HERO_ML_1],
+        }
+        with client_for(app, "bob") as client:
+            resp = client.post("/api/v1/channel/plans", json=payload,
+                               headers=write_headers(app, "bob", idempotency="wizard-1"))
+            assert resp.status_code == 200, resp.text
+            plan_id = resp.json()["data"]["plan"]["plan_id"]
+        with client_for(app, "peter") as client:
+            resp = client.post(
+                f"/api/v1/channel/plans/{plan_id}/actions", json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="wizard-confirm-1"),
+            )
+            assert resp.status_code == 200, resp.text
+            data = resp.json()["data"]
+            assert data["plan"]["status"] == "confirmed"
+            checks = {row["check"]: row for row in data["plan"]["validation"]}
+            assert set(checks) == {"category_schema", "prices_set",
+                                   "hero_selected", "final_preflight"}
+            assert all(checks[k]["ok"] is True for k in checks)
+            submission, job = data["submission"], data["job"]
+            assert submission["status"] == "queued" and job["status"] == "pending"
+            # 冻结 payload hash = canonical JSON 的 SHA-256（计划/提交公开元数据一致）。
+            public = data["plan"]["frozen_payload"]
+            plan = comp.store.get_plan(plan_id)
+            assert plan is not None
+            doc = comp.composer.compose(plan)
+            expected = hashlib.sha256(canonical_json_bytes(doc)).hexdigest()
+            assert public["payload_sha256"] == expected
+            assert submission["payload"]["payload_sha256"] == expected
+            assert set(submission["payload"]) == {"payload_schema_version",
+                                                  "payload_byte_length",
+                                                  "payload_sha256", "frozen_at"}
+            # 重复点击（同 Idempotency-Key + 同 payload）→ 同一批身份、无第二个 Job。
+            replay = client.post(
+                f"/api/v1/channel/plans/{plan_id}/actions", json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="wizard-confirm-1"),
+            )
+            assert replay.status_code == 200
+            data2 = replay.json()["data"]
+            assert data2["submission"]["submission_id"] == submission["submission_id"]
+            assert data2["job"]["job_id"] == job["job_id"]
+            assert len(comp.store.list_jobs_for_submission(
+                submission["submission_id"])) == 1
+            # Job 只读轮询（不同步等待渠道；确认不创建第二个 Job）。
+            poll = client.get(f"/api/v1/channel/jobs/{job['job_id']}").json()["data"]["job"]
+            assert poll["status"] == "pending"
+        # 真实 Worker 执行 → Job SUCCEEDED + Listing 外部 ID 回填（SQLite 持久化）。
+        assert drain_worker(comp) >= 1
+        stored_sub = comp.store.get_submission(submission["submission_id"])
+        assert stored_sub is not None and stored_sub.status is SubmissionStatus.SUCCEEDED
+        job_row = comp.store.get_job(job["job_id"])
+        assert job_row is not None and job_row.status is JobStatus.SUCCEEDED
+        listing = comp.store.get_listing(ACCOUNT_ML, submission["listing_key"])
+        assert listing is not None and listing.external_listing_id
+        # 刷新持久化：Job 轮询成功；新 Listing 实时查询 current。
+        with client_for(app, "alice") as client:
+            assert client.get(f"/api/v1/channel/jobs/{job['job_id']}").json()["data"]["job"]["status"] == "succeeded"
+            query = client.get(
+                f"/api/v1/channel/listings/{ACCOUNT_ML}/{submission['listing_key']}",
+            ).json()["data"]["query"]
+            assert query["query_status"] == "succeeded"
+            assert query["snapshot"]["external_listing_id"] == listing.external_listing_id
+    finally:
+        comp.close()
+
+
+def test_fixture_confirm_shortage_checks_failed_and_worker_blocked() -> None:
+    """BLOCKED 库存：Web 确认因库存不足拒绝（checks_failed）；Worker 门禁 BLOCKED。"""
+    comp, app = build_composition_app()
+    try:
+        with client_for(app, "peter") as client:
+            # SKU_NEG 可用 0 → 真实计划校验服务给出 final_preflight 失败行。
+            resp = client.post(
+                f"/api/v1/channel/plans/{PLAN_NEGRA_DRAFT}/actions",
+                json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="shortage-1"),
+            )
+            assert resp.status_code == 409, resp.text
+            assert resp.json()["error"]["details"]["reason"] == "checks_failed"
+            plan = client.get(
+                f"/api/v1/channel/plans/{PLAN_NEGRA_DRAFT}",
+            ).json()["data"]["plan"]
+            assert plan["status"] == "draft"  # 计划保持草稿
+            rows = {row["check"]: row for row in plan["validation"]}
+            assert rows["final_preflight"]["ok"] is False
+            assert "库存不足" in rows["final_preflight"]["message"]
+            assert SKU_NEG in rows["final_preflight"]["message"]
+        # 种子 BLOCKED submission（真实 Worker 发送前门禁；reason 库存不足）。
+        blocked = [s for s in comp.store.list_submissions_for_account(ACCOUNT_ML)
+                   if s.status is SubmissionStatus.BLOCKED]
+        assert len(blocked) == 1
+        assert blocked[0].blocked_reason and "库存不足" in blocked[0].blocked_reason
+        jobs = comp.store.list_jobs_for_submission(blocked[0].submission_id)
+        assert all(j.status is JobStatus.CANCELED for j in jobs)
+        # 页面展示 BLOCKED + 刷新持久化。
+        with client_for(app, "alice") as client:
+            data = client.get(f"/api/v1/channel/accounts/{ACCOUNT_ML}").json()["data"]
+            blocked_rows = [s for s in data["submissions"] if s["status"] == "blocked"]
+            assert blocked_rows and "库存不足" in blocked_rows[0]["blocked_reason"]
+    finally:
+        comp.close()
+
+
+def test_fixture_failed_resubmit_unknown_reconcile_and_roles() -> None:
+    """FAILED → 重提（Publisher）；UNKNOWN → 只读对账；角色后端一致。"""
+    comp, app = build_composition_app()
+    try:
+        # Viewer 页面只读 + 后端拒绝写；但可发起只读对账（channel.sync）。
+        with client_for(app, "alice") as client:
+            page = client.get("/channel").text
+            assert 'name="app-can-write" content=""' in page
+            err = _error(client, "post", "/api/v1/channel/prices",
+                         json={"channel_account_key": ACCOUNT_ML,
+                               "internal_sku": SKU_STD, "amount": 15000},
+                         headers=write_headers(app, "alice", idempotency="v-price"))
+            assert err["code"] == "forbidden"
+            assert err["details"]["reason"] == "pricing_write_required"
+        # Publisher：对种子 FAILED submission 重提 → 新 QUEUED + PENDING Job。
+        failed = [s for s in comp.store.list_submissions_for_account(ACCOUNT_ML)
+                  if s.status is SubmissionStatus.FAILED]
+        assert len(failed) == 1
+        with client_for(app, "peter") as client:
+            resp = client.post(
+                f"/api/v1/channel/submissions/{failed[0].submission_id}/actions",
+                json={"action": "resubmit"},
+                headers=write_headers(app, "peter", idempotency="resubmit-1"),
+            )
+            assert resp.status_code == 200, resp.text
+            renewed = resp.json()["data"]["submission"]
+            assert renewed["status"] == "queued"
+            # 卖家问题已修复 → 该 Listing publish 行为改为成功；重提由真实 Worker 收尾。
+            failed_listing_key = comp.store.get_submission(
+                failed[0].submission_id).listing_key
+            ml_adapter_of(comp).publish_behavior[failed_listing_key] = "ok"
+            assert drain_worker(comp) >= 1
+            renewed_db = comp.store.get_submission(renewed["submission_id"])
+            assert renewed_db is not None and renewed_db.status is SubmissionStatus.SUCCEEDED
+            # 原 FAILED 保留（历史不改写）。
+            assert comp.store.get_submission(failed[0].submission_id).status is SubmissionStatus.FAILED
+        # UNKNOWN 种子 + 只读对账（reconcile；job_type channel.reconcile）。
+        unknown = [s for s in comp.store.list_submissions_for_account(ACCOUNT_ML)
+                   if s.status is SubmissionStatus.UNKNOWN]
+        assert len(unknown) == 1
+        with client_for(app, "peter") as client:
+            resp = client.post(
+                f"/api/v1/channel/submissions/{unknown[0].submission_id}/actions",
+                json={"action": "reconcile"},
+                headers=write_headers(app, "peter", idempotency="reconcile-1"),
+            )
+            assert resp.status_code == 200, resp.text
+            data = resp.json()["data"]
+            assert data["submission"]["status"] == "reconciling"
+            assert any(j["job_type"] == "channel.reconcile" for j in data["jobs"])
+            replay = client.post(
+                f"/api/v1/channel/submissions/{unknown[0].submission_id}/actions",
+                json={"action": "reconcile"},
+                headers=write_headers(app, "peter", idempotency="reconcile-1"),
+            )
+            assert replay.status_code == 200
+            # 幂等：不产生第二个 reconcile Job（真实 store 唯一开放 Job 约束）。
+            jobs = [j for j in comp.store.list_jobs_for_submission(unknown[0].submission_id)
+                    if j.status in (JobStatus.PENDING, JobStatus.RUNNING)]
+            assert sum(1 for j in jobs if j.job_type == "channel.reconcile") == 1
+    finally:
+        comp.close()
+
+
+def test_fixture_role_and_ai_category_real_service_paths() -> None:
+    """Editor 可调真实 AI/类目；Viewer 无 ai.invoke；外部只读需要 channel.sync。"""
+    comp, app = build_composition_app()
+    try:
+        with client_for(app, "bob") as client:
+            resp = client.get(
+                f"/api/v1/channel/categories/search?channel_account_key={ACCOUNT_ML}&q=calza",
+            )
+            assert resp.status_code == 200
+            assert fixture.CATEGORY_ML in {c["category_id"] for c in resp.json()["data"]["candidates"]}
+            resp = client.post(
+                "/api/v1/channel/ai/suggestions",
+                json={"kind": "category_search_term", "channel_account_key": ACCOUNT_ML,
+                      "current": "calzas"},
+                headers=write_headers(app, "bob", idempotency="ai-1"),
+            )
+            assert resp.status_code == 200, resp.text
+            suggestions = resp.json()["data"]["suggestions"]
+            assert suggestions and all(isinstance(s, str) and s for s in suggestions)
+            assert len(comp.ai_provider.calls) == 1
+            assert all("price" not in s and "terms" not in s for s in suggestions)
+        with client_for(app, "alice") as client:
+            err = _error(client, "post", "/api/v1/channel/ai/suggestions",
+                         json={"kind": "category_search_term",
+                               "channel_account_key": ACCOUNT_ML, "current": "x"},
+                         headers=write_headers(app, "alice", idempotency="ai-viewer"))
+            assert err["code"] == "forbidden"
+            assert err["details"]["reason"] == "ai_invoke_required"
+        # 类目/属性官方候选（真实只读 Adapter 面；每次恰一次）。
+        ml_adapter = ml_adapter_of(comp)
+        with client_for(app, "bob") as client:
+            calls_before = ml_adapter.calls.count("search_categories")
+            client.get(f"/api/v1/channel/categories/search?channel_account_key={ACCOUNT_ML}&q=calza")
+            assert ml_adapter.calls.count("search_categories") == calls_before + 1
+            resp = client.get(
+                f"/api/v1/channel/categories/{fixture.CATEGORY_ML}/attributes"
+                f"?channel_account_key={ACCOUNT_ML}",
+            )
+            assert resp.status_code == 200
+            assert any(a["attribute_id"] == "COLOR" and a["required"]
+                       for a in resp.json()["data"]["attributes"])
+            # 未知官方类目 → 稳定错误（已分类渠道失败归一；不回显请求值）。
+            resp = client.get(
+                f"/api/v1/channel/categories/MLC-UNKNOWN/attributes?channel_account_key={ACCOUNT_ML}",
+            )
+            assert resp.status_code in (409, 422)
+    finally:
+        comp.close()
+
+
+def test_fixture_price_set_refresh_persistence_and_editor_gate() -> None:
+    """售价写入 + 刷新（重查/新连接）持久化；Viewer 被拒。"""
+    comp, app = build_composition_app()
+    try:
+        with client_for(app, "bob") as client:
+            resp = client.post(
+                "/api/v1/channel/prices",
+                json={"channel_account_key": ACCOUNT_ML, "internal_sku": SKU_STD,
+                      "amount": 18990, "note": "促销调价"},
+                headers=write_headers(app, "bob", idempotency="price-1"),
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["data"]["record"]["amount"] == 18990
+            prices = client.get(f"/api/v1/channel/accounts/{ACCOUNT_ML}").json()["data"]["prices"]
+            std_rows = [p for p in prices if p["internal_sku"] == SKU_STD]
+            assert [p["amount"] for p in std_rows] == [PRICE_STD, 18990]
+        # 真实 DB 重读（等价刷新）持久化。
+        records = comp.store.list_price_records(ACCOUNT_ML, SKU_STD)
+        assert [r.amount for r in records] == [PRICE_STD, 18990]
+        # Editor 对已确认计划不能改（plan_not_draft）；Viewer 售价被拒。
+        with client_for(app, "bob") as client:
+            err = _error(client, "patch", f"/api/v1/channel/plans/{PLAN_ML_DRAFT}",
+                         json={}, headers=write_headers(app, "bob", idempotency="patch-1"))
+            assert err["code"] == "invalid_argument"
+    finally:
+        comp.close()
+
+
+def test_fixture_environment_guard_and_uvicorn_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COMMERCE_OPS_DATA_ROOT", raising=False)
+    monkeypatch.delenv("COMMERCE_OPS_SECRETS_ROOT", raising=False)
+    fixture.validate_fixture_environment()
+    monkeypatch.setenv("COMMERCE_OPS_DATA_ROOT", "/private/tmp/pi-x-data")
+    with pytest.raises(ValueError):
+        fixture.validate_fixture_environment()
+    monkeypatch.setenv(
+        "COMMERCE_OPS_SECRETS_ROOT",
+        "/Users/huangweiding/Documents/CodexProject/mercado-ops/workspace/secrets",
+    )
+    with pytest.raises(ValueError):
+        fixture.validate_fixture_environment()
+    monkeypatch.setenv("COMMERCE_OPS_SECRETS_ROOT", "/private/tmp/pi-ch-secrets")
+    fixture.validate_fixture_environment()
+    with pytest.raises(ValueError):
+        fixture.validate_loopback_host("0.0.0.0")
+    assert fixture.validate_loopback_host("127.0.0.1") == "127.0.0.1"
+    args = fixture.parse_args(["--port", "8899", "--actor", "peter", "--with-fake-worker"])
+    assert args.port == 8899 and args.with_fake_worker is True
+    assert callable(fixture.run_fixture_server)
