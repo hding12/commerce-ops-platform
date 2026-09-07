@@ -1,0 +1,41 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a-cli-skeleton",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a-cli-skeleton",
+  "objective": "实现 S7-01 统一 commerce-ops CLI 的串行 A1 骨架：console script、argparse 根、可组合命令注册机制、稳定退出码和安全错误面；只建立可供后续 web/worker/system/user/deploy 与 S7-02 命令接线的基础，不实现业务叶子。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/__init__.py",
+    "commerce-ops/src/commerce_ops/cli/_errors.py",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "commerce-ops/tests/test_cli_main.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/deploy_assets.py",
+    "commerce-ops/src/commerce_ops/cli/product_v1_migration.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv lock --project commerce-ops --check",
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_cli_main.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "pyproject 注册 commerce-ops = commerce_ops.cli.main:main，锁文件与声明一致；commerce-ops --version 和 -h/--help 成功、中文帮助、无导入期 env/文件/网络副作用。",
+    "提供窄面、确定性的命令注册机制，后续模块可以注册冻结的 web/worker/system/user/deploy/backup/restore/migration 命令；当前不得注册未实现叶子、不得创建 system enable-writes，也不得添加 product/intake/inventory/channel 运营叶子。",
+    "冻结公共退出码 0/1/2/3/130/143，并把 CommerceOpsError 中 configuration_error 映射为 3、其余受控运行态错误映射为 1；argparse 用法错误保持 2，未知异常不输出 traceback/路径/异常 repr。",
+    "main 支持显式 argv 与可注入 registrar/handler 的单元测试路径；正常输出到 stdout、诊断与错误到 stderr，错误只使用安全公共 message。",
+    "测试覆盖帮助/版本、未知命令、注册与分派、重复命令冲突、配置错误/业务错误/未知异常安全映射、导入零副作用；不读取正式数据或凭证。提交一笔 allowlist commit。"
+  ]
+}
