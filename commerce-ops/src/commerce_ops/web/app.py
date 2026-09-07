@@ -1,6 +1,7 @@
 """Web 应用工厂与安全中间件（S3-04A；S3-04D3 显式 Intake 组合装配；
 S4-02G1/02H1 显式 Media 整组组合装配；S4-03C 媒体页面 router 与五个媒体
-API Router 绑定同一整组开关）。
+API Router 绑定同一整组开关；S5-03C 显式 Inventory 整组组合装配：库存与成本
+页面 router 与四个库存 API Router 绑定同一整组开关）。
 
 ``create_app`` 接受显式依赖/配置注入：角色解析器、CSRF secret、可信回环代理
 Host 集、允许 Host 集、CSRF 有效期与时钟。导入/构造**不读取生产数据、不写目录、
@@ -34,7 +35,22 @@ Media（S4-02G1/02H1 + S4-03C 页面整组）：
   **FastAPI 构造与任何 include_router / mount 之前**完成，非法 / 缺失 / 半组
   启用抛 ``ConfigurationError`` fail-closed。页面为只读中文壳（商品图片管理
   页），其动态内容由前端经整组注册的媒体 API 载入，安全边界同其它页面。
-- Intake 与 Media 两组相互独立：可分别关闭、只启用一组或同时启用，彼此不耦合。
+
+Inventory（S5-03C 页面整组）：
+- ``inventory_services``（``InventoryApiServices``，定义于 ``web.api`` 根）
+  缺省为 None → 库存与成本**页面 router 与全部库存 API Router**（inventory
+  workspace / movements / actions / reallocations）**整组不注册**，既有 Web
+  行为不变。
+- ``inventory_services`` 合法注入 → **同时**注册库存页面 router
+  （``pages.inventory``）与 ``create_inventory_router(...)`` 四个端点（杜绝
+  页面/API 半启用），所有端点统一经过既有全局安全中间件；五个服务字段必须
+  满足 ``web.api.inventory`` 各注入 Protocol，``clock`` 可选（None → 回退系统
+  时钟）。组合校验（纯函数 ``_validate_inventory_composition``）同样在
+  **FastAPI 构造与任何 include_router / mount 之前**完成，非法 / 缺失 / 半组
+  启用抛 ``ConfigurationError`` fail-closed。
+
+Intake / Media / Inventory 三组相互独立：可分别关闭、只启用任一组或同时启用，
+彼此不耦合。
 """
 
 from __future__ import annotations
@@ -49,8 +65,28 @@ from starlette.staticfiles import StaticFiles
 from commerce_ops.application.contracts.errors import ConfigurationError
 
 from . import pages
-from .api import IntakeAiScheduler, IntakeApiServices, MediaApiServices, create_intake_router
+from .api import (
+    IntakeAiScheduler,
+    IntakeApiServices,
+    InventoryApiServices,
+    MediaApiServices,
+    create_intake_router,
+)
 from .pages.media import router as media_pages_router
+# S5-03C：库存与成本页面 router（与全部库存 API Router 绑定同一整组开关）。
+from .pages.inventory import router as inventory_pages_router
+# Inventory 组合内部：四个 Router 工厂与五个注入 Protocol 直接从
+# ``web.api.inventory`` 具体模块导入（供组合装配与构造期校验使用），不经
+# ``web.api`` 根公开（与 Media 组合同一纪律）。
+from .api.inventory import (
+    AllocationCommandProtocol,
+    AllocationQueryProtocol,
+    InventoryClockProtocol,
+    InventoryCommandProtocol,
+    InventoryQueryProtocol,
+    ProductWorkspaceQueryProtocol,
+    create_inventory_router,
+)
 # Media 组合内部：五个 Router 工厂与六字段 runtime Protocol 直接从各 ``media_*``
 # 具体模块导入（供组合装配与构造期校验使用），不经 ``web.api`` 根公开。
 from .api.media_detail import (
@@ -104,6 +140,50 @@ def _validate_collection(values: Any, label: str) -> None:
                 f"{label} entries must be non-empty strings",
                 details={"field": label, "reason": "invalid"},
             )
+
+
+#: Inventory 组合包五字段 → ``web.api.inventory`` 各注入 Protocol 的校验映射。
+#: ``clock`` 可选（None → ``create_inventory_router`` 回退系统时钟），单独校验。
+_INVENTORY_FIELD_PROTOCOLS: tuple[tuple[str, type], ...] = (
+    ("inventory_query", InventoryQueryProtocol),
+    ("inventory_commands", InventoryCommandProtocol),
+    ("allocation_query", AllocationQueryProtocol),
+    ("allocation_commands", AllocationCommandProtocol),
+    ("product_workspace_query", ProductWorkspaceQueryProtocol),
+)
+
+
+def _validate_inventory_composition(
+    inventory_services: InventoryApiServices | None,
+) -> None:
+    """S5-03C：Inventory 整组组合校验（纯函数，零副作用）。
+
+    必须在 FastAPI 构造与任何 ``include_router`` / ``mount`` **之前**调用：任何
+    非法组合（非 ``InventoryApiServices``、任一服务字段为 None / 缺失 / 不满足
+    相应 runtime Protocol、``clock`` 非 None 但不满足 ``InventoryClockProtocol``）
+    在此抛稳定 ``ConfigurationError`` fail-closed，保证非法 build 不会进入 app
+    构造与路由注册路径（不产生半启用 / 部分注册 app，也不触发构造副作用）。
+    缺省 None（整组关闭）合法。
+    """
+    if inventory_services is None:
+        return
+    if not isinstance(inventory_services, InventoryApiServices):
+        raise ConfigurationError(
+            "inventory_services must be an InventoryApiServices bundle",
+            details={"field": "inventory_services", "reason": "dependency_invalid"},
+        )
+    for field, protocol in _INVENTORY_FIELD_PROTOCOLS:
+        if not isinstance(getattr(inventory_services, field, None), protocol):
+            raise ConfigurationError(
+                f"inventory_services.{field} must satisfy {protocol.__name__}",
+                details={"field": f"inventory_services.{field}", "reason": "dependency_invalid"},
+            )
+    clock = inventory_services.clock
+    if clock is not None and not isinstance(clock, InventoryClockProtocol):
+        raise ConfigurationError(
+            "inventory_services.clock must satisfy InventoryClockProtocol",
+            details={"field": "inventory_services.clock", "reason": "dependency_invalid"},
+        )
 
 
 #: Media 组合包六字段 → 各 Router 模块 runtime Protocol 的校验映射。
@@ -218,6 +298,7 @@ def create_app(
     intake_services: IntakeApiServices | None = None,
     intake_ai_scheduler: IntakeAiScheduler | None = None,
     media_services: MediaApiServices | None = None,
+    inventory_services: InventoryApiServices | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
 
@@ -242,13 +323,26 @@ def create_app(
       缺失 / 不满足相应 runtime Protocol → ``ConfigurationError`` fail-closed。
       （页面与 API 共用同一整组开关：不会出现只挂页面或只挂 API 的半启用 app。）
 
-    Intake 与 Media 两组彼此独立：可分别关闭、只启用一组或同时启用。全部组合
-    校验由 ``_validate_intake_composition`` / ``_validate_media_composition`` 在
+    ``inventory_services``（S5-03C 可选注入，``InventoryApiServices`` 定义于
+    ``web.api`` 根）：
+
+    - 缺省 → 库存与成本页面与全部库存 Router（workspace / movements /
+      actions / reallocations）整组不注册（既有 Web 行为不变）。
+    - 合法注入 → **同时**注册库存与成本页面 router 与
+      ``create_inventory_router`` 四个端点；五个服务字段非
+      ``InventoryApiServices`` / 任一缺失或不满足 ``web.api.inventory`` 相应
+      注入 Protocol → ``ConfigurationError`` fail-closed；``clock`` 可选（None
+      → 回退系统 UTC 时钟）。页面与 API 共用同一整组开关，不半启用。
+
+    Intake / Media / Inventory 三组彼此独立：可分别关闭、只启用任一组或同时
+    启用。全部组合校验由 ``_validate_intake_composition`` /
+    ``_validate_media_composition`` / ``_validate_inventory_composition`` 在
     **FastAPI 构造与任何 include_router/mount 之前**完成（非法 build 不进入路由
     注册路径）。
     """
     _validate_intake_composition(intake_services, intake_ai_scheduler)
     _validate_media_composition(media_services)
+    _validate_inventory_composition(inventory_services)
     _validate_collection(trusted_proxy_hosts, "trusted_proxy_hosts")
     _validate_collection(allowed_hosts, "allowed_hosts")
 
@@ -304,4 +398,21 @@ def create_app(
         app.include_router(create_hero_query_router(media_services.hero_query))
         app.include_router(create_hero_actions_router(media_services.hero_mutation))
         app.include_router(create_workspace_router(media_services.workspace_query))
+
+    # -- S5-03C：Inventory 显式整组组合装配（校验已在 FastAPI 构造前完成）---
+    # 进入本段即代表组合合法：库存与成本页面 router 与全部库存 API Router 同时
+    # 注册（页面 → workspace → movements → actions → reallocations；不半启用），
+    # 端点统一经过既有 SecurityMiddleware。
+    if inventory_services is not None:
+        app.include_router(inventory_pages_router)
+        app.include_router(
+            create_inventory_router(
+                inventory_query=inventory_services.inventory_query,
+                inventory_commands=inventory_services.inventory_commands,
+                allocation_query=inventory_services.allocation_query,
+                allocation_commands=inventory_services.allocation_commands,
+                product_workspace_query=inventory_services.product_workspace_query,
+                clock=inventory_services.clock,
+            )
+        )
     return app

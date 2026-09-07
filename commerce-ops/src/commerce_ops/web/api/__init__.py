@@ -1,7 +1,7 @@
-"""``commerce_ops.web.api``：S3-04 Intake 与 S4-02G1 Media JSON API 包。
+"""``commerce_ops.web.api``：S3-04 Intake / S4-02G1 Media / S5-03C Inventory JSON API 包。
 
-本包提供两组**薄** FastAPI router（组合装配由 ``web.app.create_app`` 显式注入
-决定，二者相互独立、可分别关闭或同时启用）：
+本包提供三组**薄** FastAPI router（组合装配由 ``web.app.create_app`` 显式注入
+决定，三组相互独立、可分别关闭或同时启用）：
 
 Intake（``web.api.intake``）：
 - ``create_intake_router(services, *, ai_scheduler=None)``：工厂；显式注入
@@ -25,6 +25,18 @@ Media（``web.api.media``；S4-02G1 显式整组组合面）：
   ``web.app`` 直接从各 ``media_*`` 具体模块导入使用，各 ``media_*`` 模块自身
   的公开面保持不变。
 
+Inventory（``web.api.inventory``；S5-03C 显式整组组合面）：
+- ``InventoryApiServices``：frozen 注入包（定义于本包根，字段类型为
+  ``web.api.inventory`` 各注入 Protocol 的 runtime 类型标注）。
+  ``create_app`` 在 FastAPI 构造前对整组做纯校验，缺省 ``None`` → 库存与成本
+  页面 router 与全部库存 API（workspace / movements / actions /
+  reallocations）**整组不注册**；合法注入 → 页面与 API **同时**注册（同一整组
+  开关，杜绝半启用）。
+- ``web.api.inventory`` 模块自身的公开面（五个注入 Protocol / 常量 /
+  ``create_inventory_router`` 工厂）保持不变：本包根**不**复制、不经根导出
+  inventory 模块的内部工厂与 Protocol（组合内部由 ``web.app`` 直接从
+  ``web.api.inventory`` 具体模块导入使用）。
+
 安全边界（同 ``web/`` 其它模块）：身份 / CSRF / Origin / Host / Idempotency
 由全局安全中间件处理；能力授权由 Application Service 判定；错误只输出稳定
 ``{error:...}``。本包**不被 ``web/app.py`` 自动注册**——组合装配阶段由
@@ -32,6 +44,23 @@ Media（``web.api.media``；S4-02G1 显式整组组合面）：
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+# S5-03C：Inventory 组合注入包字段的 runtime Protocol 只作类型标注（``future
+# annotations`` 下延迟求值，不进入模块命名空间）：构造期校验由 ``web.app`` 从
+# ``web.api.inventory`` 具体模块导入相应 Protocol 执行（不复制 Application 接口
+# 或业务校验，也不经本包根泄漏工厂/Protocol 属性）。
+if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
+    from .inventory import (
+        AllocationCommandProtocol,
+        AllocationQueryProtocol,
+        InventoryClockProtocol,
+        InventoryCommandProtocol,
+        InventoryQueryProtocol,
+        ProductWorkspaceQueryProtocol,
+    )
 
 from .intake import (
     API_PREFIX,
@@ -59,6 +88,27 @@ from .intake import (
 )
 from .media import MediaApiServices
 
+
+@dataclass(frozen=True, slots=True)
+class InventoryApiServices:
+    """全部库存/成本 Router 的**注入服务**（``web.app.create_app`` 显式注入；S5-03C）。
+
+    五个服务字段（库存查询 / 库存命令 / 占用查询 / 占用命令 / 商品工作区查询）
+    必须同时提供且分别结构 conform ``web.api.inventory`` 相应注入 Protocol；
+    ``clock`` 可选（缺省 ``None`` → ``create_inventory_router`` 回退系统 UTC
+    时钟，测试可注入固定时钟保证确定性）。缺失或任一字段不满足都会让
+    ``create_app`` 在 FastAPI 构造前以稳定 ``ConfigurationError`` fail-closed
+    （不产生半启用 app，不触发任何构造副作用）。
+    """
+
+    inventory_query: InventoryQueryProtocol
+    inventory_commands: InventoryCommandProtocol
+    allocation_query: AllocationQueryProtocol
+    allocation_commands: AllocationCommandProtocol
+    product_workspace_query: ProductWorkspaceQueryProtocol
+    clock: InventoryClockProtocol | None = None
+
+
 __all__ = [
     # Intake API 组合面
     "API_PREFIX",
@@ -83,6 +133,8 @@ __all__ = [
     "ProductTypeOption",
     "project_session",
     "derive_intake_token",
-    # Media Web 组合注入面（S4-02G1；唯一新增公开组合注入面）
+    # Media Web 组合注入面（S4-02G1）
     "MediaApiServices",
+    # Inventory Web 组合注入面（S5-03C；页面/API 共用同一整组开关）
+    "InventoryApiServices",
 ]
