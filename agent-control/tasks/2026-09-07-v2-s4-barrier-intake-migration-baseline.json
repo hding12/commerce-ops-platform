@@ -1,0 +1,32 @@
+{
+  "task_id": "2026-09-07-v2-s4-barrier-intake-migration-baseline",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-barrier-intake-migration-baseline",
+  "objective": "修复 Stage 4 Barrier 中 intake Apply 真实栈仍硬编码 migration 1-8 导致的 9 个全量回归失败，使测试跟随权威迁移注册表且继续验证新数据库完成全部迁移。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_intake_apply_integration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/support/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s4-barrier-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s4-barrier-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s4-barrier-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_intake_apply_integration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只修改 test_intake_apply_integration.py，不改迁移、业务代码或 fixture。",
+    "移除对固定迁移元组 (1,2,3,4,5,6,7,8) 的依赖，改为从权威迁移注册表或当前 schema 合同派生期望值。",
+    "测试仍必须证明全新 SQLite 数据库应用了全部已注册迁移且最终 schema 版本正确，不能简单删除断言或放宽为非空。",
+    "该文件全部测试通过，Stage 4 新增 migration 9、10 被纳入验证。",
+    "只生成一个 allowlist 提交，报告命令退出码、越界与敏感路径声明。"
+  ]
+}
