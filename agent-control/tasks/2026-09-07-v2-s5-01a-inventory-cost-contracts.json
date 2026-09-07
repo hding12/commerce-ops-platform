@@ -1,0 +1,42 @@
+{
+  "task_id": "2026-09-07-v2-s5-01a-inventory-cost-contracts",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-01a-inventory-cost-contracts",
+  "objective": "冻结 V2 S5-01A 统一库存流水与采购成本的纯 Application 领域合同，为后续统一 SQLite Repository 和原子批量服务提供稳定边界；复用旧 product-core 库存的不变量思想但不依赖旧独立数据库或旧身份键。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/inventory/**",
+    "commerce-ops/tests/test_inventory_contracts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/application/product/**",
+    "commerce-ops/src/commerce_ops/application/contracts/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s501a-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s501a-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s501a-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_inventory_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增 commerce_ops.application.inventory 私有窄公共面；仅使用 Python 标准库与既有 Application 合同，不做 SQLite、文件、Web、CLI、AI 或渠道 IO，不从包根扩大导出面。",
+    "所有库存身份统一使用不可变 internal_sku，不解析 SKU 字符串推导事实；拒绝空白、控制字符和 bool 冒充整数，公开错误不回显输入值。",
+    "冻结 MovementType 至少包含 INITIAL、RECEIPT、MANUAL_ADJUSTMENT、STOCKTAKE_ADJUSTMENT、SKU_RECLASSIFY_OUT、SKU_RECLASSIFY_IN，并为未来销售/退货/渠道占用保留可扩展实现边界但首版不启用这些类型。",
+    "InventoryMovement 为不可变 DTO，至少含 movement_id、operation_id、internal_sku、movement_type、quantity_delta、resulting_balance、reference_type/reference_id、reason、actor_id、idempotency_key、occurred_at；校验前后余额公式。INITIAL 仅允许从无余额初始化为 0，普通变化不得产生负库存；盘点保存确定性差额和 resulting_balance。",
+    "InventoryBalance 为 SKU 当前库存缓存 DTO，至少含 internal_sku、on_hand、revision、updated_at；on_hand 非负、revision 为正整数。流水是权威事实，余额是可重算缓存，合同注释明确二者关系。",
+    "SKU_RECLASSIFY_OUT/IN 必须通过独立的成对合同表达：不同 internal_sku、同 operation_id、数量相等且大于 0、先出后入语义；禁止单条重分类被普通请求绕过成对约束。",
+    "采购成本 PurchaseCostRecord 为追加式不可变 DTO，至少含 cost_record_id、internal_sku、amount、currency、effective_at、recorded_by、reason、created_at、receipt_reference、set_as_current；currency 首版只允许 CLP，amount 必须为正整数，缺失成本由无记录/None 表示而非 0。",
+    "定义窄 Repository Protocol：库存余额/流水的按 SKU 与产品批量查询、幂等查询和原子提交所需最小方法；采购成本追加与当前参考/历史查询。不得暴露 update/delete/overwrite，也不得把事务 SQL 细节泄露给 Web/CLI。",
+    "定义批量库存调整、盘点、重分类及成本录入所需的不可变请求/结果 DTO；同 Product 多 SKU 原子提交和原因必填由合同表达，价格、售价、渠道发布决定不进入该模块，AI 不得生成或修改任何数值。",
+    "使用代表性正反例覆盖：CLP 整数与 0/负数/bool、负库存、余额公式、INITIAL、盘点、重分类成对不变量、幂等身份、时间必须带时区、不可变性和 Protocol runtime check；不做 fuzz 或万级随机输入。",
+    "仅生成一个 allowlist 提交，报告测试退出码、越界与敏感路径声明；不得读取正式运行态、凭证或商品媒体。"
+  ]
+}
