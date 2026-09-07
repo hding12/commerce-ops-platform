@@ -267,14 +267,18 @@ class SQLitePurchaseCostRepository:
 
     @staticmethod
     def _sku_assigned(conn: sqlite3.Connection, internal_sku: str) -> bool:
-        try:
-            row = conn.execute(
-                "SELECT 1 FROM sku_assignments WHERE internal_sku = ? LIMIT 1",
-                (internal_sku,),
-            ).fetchone()
-            return row is not None
-        except sqlite3.Error:
-            return False
+        """成员查询：internal_sku 是否已在不可变 ``sku_assignments`` 注册。
+
+        只对「查询成功且确实不存在」返回 False（调用方据此抛 unknown_internal_sku）；
+        底层 ``sqlite3.Error``（真实存储故障）**不在此吞掉**，向上传播到
+        ``append`` 外层统一映射为稳定 ``storage_failure``（fail-closed，绝不把存储
+        故障静默误报为 unknown_internal_sku）。
+        """
+        row = conn.execute(
+            "SELECT 1 FROM sku_assignments WHERE internal_sku = ? LIMIT 1",
+            (internal_sku,),
+        ).fetchone()
+        return row is not None
 
     # ------------------------------------------------------------ current
 

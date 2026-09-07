@@ -900,13 +900,15 @@ def test_cost_no_flagged_record_returns_none_never_zero(costs) -> None:
     assert [r.cost_record_id for r in costs.list(_SKU_A)] == ["c-unmarked"]
 
 
-def test_cost_unknown_skus_and_limit_validation(costs) -> None:
+def test_cost_unknown_skus_and_limit_validation(costs, db_path) -> None:
     with pytest.raises(InvalidStateError) as exc_info:
         costs.append(_cost_record("c-1", 5000, 1, sku="NOT-REGISTERED"))
     assert dict(exc_info.value.details) == {
         "field": "internal_sku",
         "reason": "unknown_internal_sku",
     }
+    # 真正未知 SKU：稳定 unknown_internal_sku，且事务零写入。
+    assert _movement_count(db_path, "purchase_cost_records") == 0
     assert costs.current("NOT-REGISTERED") is None
     assert costs.list("NOT-REGISTERED") == ()
     costs.append(_cost_record("c-a", 5000, 1))
@@ -933,3 +935,49 @@ def test_cost_rows_are_immutable_at_database_level(costs, db_path) -> None:
         ("c-2", 6000, True),
         ("c-1", 5000, True),
     ]
+
+
+class _FailingMembershipConnection:
+    """execute 代理：对 sku_assignments 成员查询注入 sqlite3.OperationalError。
+
+    其余语句（BEGIN/ROLLBACK/既有行查询/INSERT）原样转发，模拟“成员查询这一条
+    底层语句真实失败”的存储故障。
+    """
+
+    def __init__(self, inner: sqlite3.Connection) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+    def execute(self, sql: str, parameters: object = ()) -> object:
+        if "sku_assignments" in sql:
+            raise sqlite3.OperationalError("injected membership query failure")
+        return self._inner.execute(sql, parameters)
+
+
+class _FaultInjectingDatabase(SQLiteDatabase):
+    """测试专用：connect() 返回注入故障的连接（只破坏成员查询语句）。"""
+
+    def connect(self) -> object:
+        return _FailingMembershipConnection(super().connect())
+
+
+def test_cost_append_storage_failure_is_not_misreported_as_unknown_sku(
+    inventory_db, costs, db_path
+) -> None:
+    """成员查询底层故障必须映射 storage_failure，绝不静默误报 unknown_internal_sku。"""
+    fault_repo = SQLitePurchaseCostRepository(
+        _FaultInjectingDatabase(inventory_db.path)
+    )
+    record = _cost_record("c-1", 5000, 1)
+    with pytest.raises(ConfigurationError) as exc_info:
+        fault_repo.append(record)
+    assert dict(exc_info.value.details) == {"reason": "storage_failure"}
+    assert not isinstance(exc_info.value, InvalidStateError)
+    assert "c-1" not in str(exc_info.value)
+    # 故障发生在任何写语句之前：事务回滚、零写入（无半条成本行残留）。
+    assert _movement_count(db_path, "purchase_cost_records") == 0
+    # 数据库未被故障污染：正常 Repository 在同一文件上可继续干净追加。
+    assert costs.append(record) == record
+    assert _movement_count(db_path, "purchase_cost_records") == 1
