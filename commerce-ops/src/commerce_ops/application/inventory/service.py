@@ -95,6 +95,7 @@ from commerce_ops.application.inventory.contracts import (
     InventoryAdjustmentResult,
     InventoryBalance,
     InventoryLedgerRepository,
+    InventoryMovement,
     MovementType,
     PurchaseCostRecord,
     PurchaseCostRepository,
@@ -173,6 +174,8 @@ _REASON_PRODUCT_ALLOCATION_MISSING: Final[str] = "product_allocation_missing"
 _REASON_REGISTRY_INVALID: Final[str] = "registry_invalid"
 #: InventoryLedgerRepository 返回类型/同序/归属违约（fail-closed）。
 _REASON_LEDGER_INVALID: Final[str] = "ledger_invalid"
+#: 流水查询 limit 必须是**有界正整数**（None/0/负数/非 int 一律拒绝）。
+_REASON_LIMIT_INVALID: Final[str] = "limit_invalid"
 #: PurchaseCostRepository 返回类型/归属违约（fail-closed）。
 _REASON_COST_REPOSITORY_INVALID: Final[str] = "cost_repository_invalid"
 #: 视图 DTO 形状违约（防御性；值不回显）。
@@ -215,6 +218,10 @@ _MSG_REGISTRY_TYPE: Final[str] = "the sku registry returned an invalid value"
 _MSG_LEDGER_RESULT: Final[str] = (
     "the inventory ledger returned an invalid commit result"
 )
+_MSG_MOVEMENTS_RESULT: Final[str] = (
+    "the inventory ledger returned invalid movement rows"
+)
+_MSG_LIMIT: Final[str] = "limit must be a bounded positive integer"
 _MSG_COST_RESULT: Final[str] = (
     "the purchase cost repository returned an invalid append result"
 )
@@ -249,6 +256,19 @@ def _require_dependency(value: object, protocol: type[Any], field: str) -> None:
     if not isinstance(value, protocol):
         raise _invalid(field, _REASON_DEPENDENCY_INVALID,
                        f"the inventory service requires a {field} dependency")
+
+
+def _require_positive_limit(value: object, *, field: str) -> int:
+    """流水查询 limit 归一化：**有界正整数**（拒绝 None/0/负数/非 int/bool）。
+
+    返回原样 int 以透传给 Repository（``list_movements`` 的 ``limit`` 语义，按提交
+    升序返回最近 ``limit`` 条）。失败抛稳定 InvalidArgumentError（不回显输入值）。
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _invalid(field, _REASON_LIMIT_INVALID, _MSG_LIMIT)
+    if value < 1:
+        raise _invalid(field, _REASON_LIMIT_INVALID, _MSG_LIMIT)
+    return value
 
 
 def _normalize_view_records(value: object, *, sku: str) -> tuple[PurchaseCostRecord, ...]:
@@ -406,6 +426,70 @@ class InventoryQueryService:
                 )
             )
         return tuple(views)
+
+    def get_sku_movements(
+        self,
+        product_key: object,
+        internal_sku: object,
+        context: object,
+        limit: object,
+    ) -> tuple[InventoryMovement, ...]:
+        """返回指定 Product 下某 SKU 的库存流水历史（只读窄面；**不可变**序列）。
+
+        固定执行顺序（不可调换；任一校验失败在任何 Repository IO 之前抛出）：
+
+        1. 要求 ``Capability.READ``（Viewer 只读可调用，不调维护写门禁、无写方法）；
+        2. **SKU 归属**：``internal_sku`` 必须已注册且属于 ``product_key``（未知 →
+           稳定 ``NotFoundError``；跨 Product → 稳定 ``InvalidArgumentError``；两者
+           错误均不回显 SKU/Product 值）；
+        3. ``limit`` 归一化为**有界正整数**（None/0/负数/非 int/bool 一律拒绝）；
+        4. **恰一次** ``InventoryLedgerRepository.list_movements``，并保留其**按提交
+           升序**语义（最近 ``limit`` 条仍按升序返回，服务不重排序）。
+
+        返回逐项核验（坏类型/SKU 归属漂移 → 固定 ``InvalidStateError``，fail-closed）；
+        空历史返回空 tuple。本方法纯只读：不产生流水、不修改余额/成本、不调用维护
+        写门禁。
+        """
+        self._require_read(context)
+        key = clean_required_token(product_key, field="product_key")
+        sku = clean_required_token(internal_sku, field="internal_sku")
+        self._require_owned_sku(key, sku)
+        bound = _require_positive_limit(limit, field="limit")
+        return self._load_movements(sku, bound)
+
+    def _require_owned_sku(self, product_key: str, internal_sku: str) -> None:
+        """SKU 归属：SKU 必须已注册且属于 ``product_key``（校验失败零 IO）。"""
+        assignment = self._skus.get_by_internal_sku(internal_sku)
+        if assignment is None:
+            raise NotFoundError(
+                _MSG_SKU_NOT_FOUND,
+                details={"field": "internal_sku",
+                         "reason": _REASON_SKU_NOT_FOUND},
+            )
+        if not isinstance(assignment, SkuAssignment):
+            raise _state(_REASON_REGISTRY_INVALID, _MSG_REGISTRY_TYPE,
+                         field="sku_registry")
+        if assignment.product_key != product_key:
+            raise _invalid("internal_sku", _REASON_SKU_PRODUCT_MISMATCH,
+                           _MSG_SKU_PRODUCT_MISMATCH)
+
+    def _load_movements(self, internal_sku: str, limit: int) -> tuple[InventoryMovement, ...]:
+        """恰一次读取该 SKU 流水；类型/SKU 归属漂移 fail-closed。"""
+        movements = self._ledger.list_movements(internal_sku, limit=limit)
+        if isinstance(movements, (str, bytes, bytearray)) or not isinstance(
+            movements, Sequence
+        ):
+            raise _state(_REASON_LEDGER_INVALID, _MSG_MOVEMENTS_RESULT,
+                         field="ledger")
+        items = tuple(movements)
+        for item in items:
+            if not isinstance(item, InventoryMovement):
+                raise _state(_REASON_LEDGER_INVALID, _MSG_MOVEMENTS_RESULT,
+                             field="ledger")
+            if item.internal_sku != internal_sku:
+                raise _state(_REASON_LEDGER_INVALID, _MSG_MOVEMENTS_RESULT,
+                             field="ledger")
+        return items
 
     # ------------------------------------------------------------ 校验
 
