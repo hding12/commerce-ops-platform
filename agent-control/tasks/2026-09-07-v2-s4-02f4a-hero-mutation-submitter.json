@@ -1,0 +1,42 @@
+{
+  "task_id": "2026-09-07-v2-s4-02f4a-hero-mutation-submitter",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02f4a-hero-mutation-submitter",
+  "objective": "实现 Hero 八动作的 SQLite 原子提交器：统一媒体账本、Hero CAS 写入与 Audit 在同一事务提交，并支持门禁后预检和事务内最终重放。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/hero_mutation_submitter.py",
+    "commerce-ops/tests/test_sqlite_hero_mutation_submitter.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/hero_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/media_mutation_ledger.py",
+    "commerce-ops/src/commerce_ops/infrastructure/audit/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s402f4a-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402f4a-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402f4a-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_sqlite_hero_mutation_submitter.py commerce-ops/tests/test_media_hero_service.py commerce-ops/tests/test_sqlite_media_mutation_ledger.py commerce-ops/tests/test_sqlite_hero_repository.py commerce-ops/tests/test_sqlite_audit_repository.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、HeroMutationSubmitter/ReplayRequest/MutationRequest/SubmitResult、SQLiteDatabase.transaction、SQLiteMediaMutationLedger、SQLiteHeroVersionRepository 三个 locked 原语及 SQLiteAuditEventRepository.append_locked；只新增本提交器模块与定向测试，不修改冻结合同、schema、公共导出或 Web。",
+    "实现 runtime 兼容 HeroMutationSubmitter 的具体 SQLiteHeroMutationSubmitter；构造显式注入 SQLiteDatabase、SQLiteMediaMutationLedger、SQLiteHeroVersionRepository、SQLiteAuditEventRepository 与无参 clock callable，不读环境变量/系统默认时钟/路径，不自行做 capability 或维护模式判断。",
+    "resolve_replay(probe) 先严格校验 DTO，按 probe 的 context/action/request_fingerprint 构造 MediaMutationIdentity（operation=media.hero.mutate，object_id=hero_version_id），在独立 BEGIN IMMEDIATE 内恰调用 ledger.resolve_locked；未命中返回 None，命中仅接受终态记录并返回 replayed=true 的 HeroSubmitResult，保留原状态与身份，不读 clock、不写 Hero/Audit/ledger。",
+    "execute(request) 严格校验 DTO并构造同一 identity；单个 BEGIN IMMEDIATE 内必须再次 ledger.resolve_locked 关闭预检到提交的并发窗口。命中直接返回原终态 replay，且 clock/Hero/Audit/insert 全零调用；未命中后才恰读一次 clock，要求 timezone-aware 并规范化 UTC。",
+    "首次提交在同一事务内按固定顺序完成：insert_locked 一条 COMPLETED MediaMutationRecord（occurred_at=首次时钟）后，根据 request 形状调用恰一个 locked Hero 原语（create/clone -> create_draft_locked 且 source_hero_mutation_id=mutation_id；rename/set/remove/promote/archive -> save_locked；delete -> delete_draft_locked），最后 append_locked 一条 SUCCESS AuditEvent；任一步异常由事务整体回滚，零 ledger/Hero/Audit 半状态。先插 ledger 是 create/clone 的来源 FK 前提。",
+    "Audit event_id 以固定 purpose + mutation_id 的 UTF-8 SHA-256 稳定派生，不直接拼接动态 ID；身份全部从 ExecutionContext 派生，action 使用合法稳定机器 token media.hero.<action>，object_type 固定 hero.version，object_id=hero_version_id，occurred_at 与 ledger 相同；change_summary 只含 action/status 等非敏感机器事实，不含名称、SHA、绑定、路径、请求体或凭证。",
+    "不把稳定业务/CAS/幂等错误包装成未知异常；sqlite/clock 故障映射为既有安全稳定错误且不回显 SQL、路径、ID、actor、名称、SHA、底层异常正文。DTO/提交器 repr 不泄漏动态值。首次写只产生 COMPLETED，不发明 NEEDS_REVIEW；重放可忠实投影账本已有 COMPLETED/NEEDS_REVIEW。",
+    "测试使用真实 tmp_path SQLite+migrations 与合成 Hero 数据，覆盖八动作正确 locked 分支、首次提交三类记录原子可见、预检命中和 execute 内重放、request_id 改变仍重放、promote/archive/delete 状态已变化后可重放、actor/fingerprint/载荷冲突、clock 仅 miss 调用一次、各写阶段故障整体回滚、CAS 冲突零半状态、Audit 身份/时间/摘要、连接关闭和错误脱敏；不做 fuzz、不读正式数据。",
+    "只生成一个 allowlist 提交，报告测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}

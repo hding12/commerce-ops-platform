@@ -1,0 +1,42 @@
+{
+  "task_id": "2026-09-07-v2-s4-02f4b-gallery-mutation-submitter",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02f4b-gallery-mutation-submitter",
+  "objective": "实现 Gallery 上传登记的 SQLite 原子提交器：统一媒体账本、Gallery 事实关联与 Audit 在同一事务提交，并保证重放不受首次时间和新 request_id 影响。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/gallery_mutation_submitter.py",
+    "commerce-ops/tests/test_sqlite_gallery_mutation_submitter.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/gallery_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/media_mutation_ledger.py",
+    "commerce-ops/src/commerce_ops/infrastructure/audit/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s402f4b-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402f4b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402f4b-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_sqlite_gallery_mutation_submitter.py commerce-ops/tests/test_media_gallery_service.py commerce-ops/tests/test_sqlite_media_mutation_ledger.py commerce-ops/tests/test_sqlite_gallery_repository.py commerce-ops/tests/test_sqlite_audit_repository.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、GalleryMutationSubmitter/RegistrationRequest/RegistrationResult、ProductGalleryAsset、SQLiteDatabase.transaction、SQLiteMediaMutationLedger、SQLiteProductGalleryRepository.register_locked 与 SQLiteAuditEventRepository.append_locked；只新增本提交器模块与定向测试，不修改冻结合同、schema、公共导出或 Web。",
+    "实现 runtime 兼容 GalleryMutationSubmitter 的具体 SQLiteGalleryMutationSubmitter；构造显式注入 SQLiteDatabase、SQLiteMediaMutationLedger、SQLiteProductGalleryRepository、SQLiteAuditEventRepository 与无参 clock callable，不读环境变量/系统默认时钟/路径，不自行做 capability、尺寸或维护模式判断。",
+    "从 GalleryRegistrationRequest 以稳定紧凑键排序 JSON+UTF-8 SHA-256 派生小写 64 hex request_fingerprint；语义只含固定 operation、product_key、sha256、basename、image_format、width、height、byte_size，不含 mutation_id、ExecutionContext、request_id、idempotency_key、actor、capabilities、系统时间或存储状态。MediaMutationIdentity 固定 action=register、object_id=sha256。",
+    "submit(request) 严格校验 DTO，单个 BEGIN IMMEDIATE 内先 ledger.resolve_locked；命中只接受 COMPLETED 终态，直接返回账本首次 occurred_at 和 replayed=true，clock/Gallery/Audit/insert 全零调用；NEEDS_REVIEW 或身份违约 fail-closed，因为 GalleryRegistrationResult 不表达复核状态。request_id A 到 B/None 仍重放，首次 request_id 保留，其余身份/指纹变化仍冲突。",
+    "首次提交仅在 resolve miss 后恰读一次 clock（timezone-aware，规范化 UTC），构造 ProductGalleryAsset（created_by=context.actor，created_at=同一首次时间），并在同一事务固定执行 insert_locked COMPLETED ledger -> gallery.register_locked -> audit.append_locked；任一步异常整体回滚，零 ledger/Gallery/Audit 半状态。不得删除已在 Application 层内容寻址落盘的 Blob。",
+    "Audit event_id 以固定 purpose + mutation_id 的 UTF-8 SHA-256 稳定派生，不直接拼接动态 ID；身份全部从 ExecutionContext 派生，action 固定 media.gallery.register，object_type 固定 gallery.asset，object_id=sha256，occurred_at 与 ledger/asset created_at 相同；change_summary 只含格式/尺寸/字节数等非敏感事实，不含 basename、路径、请求体、凭证或媒体内容。",
+    "不把稳定冲突/幂等错误包装成未知异常；sqlite/clock 故障映射为既有安全稳定错误且不回显 SQL、路径、product、sha、actor、basename、底层异常正文。提交器 repr 不泄漏动态值。",
+    "测试使用真实 tmp_path SQLite+migrations 与合成请求，覆盖首次成功三类记录同事务可见、同请求和新 request_id 重放、重放不读 clock、不推进 created_at、不追加行、字段/actor/source/triggered_by/指纹冲突、同 SHA 跨 Product 正确复用、clock 非法、ledger/register/audit 各阶段故障整体回滚、并发同 key 单效果、Audit 身份/时间/摘要和错误脱敏；不做 fuzz、不读正式数据或 Blob。",
+    "只生成一个 allowlist 提交，报告测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}
