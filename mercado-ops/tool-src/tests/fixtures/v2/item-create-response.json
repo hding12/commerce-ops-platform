@@ -1,0 +1,47 @@
+{
+  "id": "MLC0000000000",
+  "site_id": "MLC",
+  "title": "Poncho Andino Alpaca",
+  "category_id": "MLC412051",
+  "price": 19990,
+  "currency_id": "CLP",
+  "available_quantity": 1,
+  "condition": "new",
+  "status": "active",
+  "sub_status": [],
+  "permalink": "https://articulo.mercadolibre.cl/MLC-0000000000-poncho-andino-alpaca-_JM",
+  "thumbnail": "https://http2.mlstatic.com/D-pid-rojo-1-O.jpg",
+  "listing_type_id": "gold_pro",
+  "pictures": [
+    {"id": "pid-rojo-1", "url": "https://http2.mlstatic.com/D-pid-rojo-1-O.jpg"},
+    {"id": "pid-negro-1", "url": "https://http2.mlstatic.com/D-pid-negro-1-O.jpg"}
+  ],
+  "attributes": [
+    {"id": "BRAND", "value_name": "Generica", "value_id": "5891"},
+    {"id": "MODEL", "value_name": "Poncho Alpaca"},
+    {"id": "GENDER", "value_name": "Hombre", "value_id": "6716"}
+  ],
+  "variations": [
+    {
+      "id": 9000012345,
+      "attribute_combinations": [
+        {"id": "COLOR", "name": "Rojo", "value_name": "Rojo", "value_id": "51993"},
+        {"id": "SIZE", "name": "Talla", "value_name": "M", "value_id": "44939"}
+      ],
+      "available_quantity": 5,
+      "price": 19990,
+      "picture_ids": ["pid-rojo-1", "pid-rojo-2"]
+    },
+    {
+      "id": 9000012346,
+      "attribute_combinations": [
+        {"id": "COLOR", "name": "Negro", "value_name": "Negro", "value_id": "52049"},
+        {"id": "SIZE", "name": "Talla", "value_name": "M", "value_id": "44939"}
+      ],
+      "available_quantity": 5,
+      "price": 19990,
+      "picture_ids": ["pid-negro-1", "pid-negro-2"]
+    }
+  ],
+  "shipping": {"mode": "not_specified", "local_pick_up": false, "free_shipping": false}
+}

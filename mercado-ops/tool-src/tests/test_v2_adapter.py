@@ -1,0 +1,1185 @@
+"""Mercado V2 Adapter 定向测试（fake HTTP + 脱敏 fixture；无真实网络/凭证）。
+
+覆盖：账号轻量检查、类目/属性查询、preflight（含历史失败固化规则）、
+publish/update 载荷守卫与发送、sync/read listing、发布后观测差异、4xx/5xx/
+超时/断线/响应丢失/解析失败映射、请求响应快照脱敏与白名单、变体图片与
+member↔外部变体 ID 回填，以及错误公开输出不含凭证/正文。
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import pytest
+
+from mercado_ops.adapters.v2 import (
+    AccountCheckResult,
+    AttributeSchemaResult,
+    CategorySearchResult,
+    ChannelError,
+    ChannelFailureKind,
+    ListingPublishResult,
+    ListingStatusResult,
+    ListingUpdateResult,
+    MercadoChannelAdapter,
+    PreflightResult,
+    UncertainReasonKind,
+    UncertainTransportError,
+    classify_failure_scope,
+)
+from mercado_ops.adapters.v2 import rules
+from mercado_ops.adapters.v2._clean import canonical_json_bytes
+from mercado_ops.adapters.v2.contracts import CategoryAttribute
+from mercado_ops.adapters.v2.errors import ErrorScope
+from mercado_ops.adapters.v2.sanitize import (
+    BODY_REDACTION_MARKER,
+    sanitize_body_bytes,
+    sanitize_headers,
+)
+from mercado_ops.adapters.v2.transport import (
+    FakeHttpTransport,
+    TransportFailure,
+    TransportFailureReason,
+)
+
+FIXTURES_V2 = Path(__file__).resolve().parent / "fixtures" / "v2"
+
+FAKE_TOKEN = "APP_USR-fake-access-token-0a1b2c3d4e5f"
+
+
+def load_fixture(name: str) -> Any:
+    return json.loads((FIXTURES_V2 / name).read_text(encoding="utf-8"))
+
+
+def t(seconds: int = 0) -> datetime:
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    return base.replace(second=base.second + seconds) if seconds else base
+
+
+# ---------------------------------------------------------------------------
+# 测试用 DTO 构造（结构只读面镜像：字段名与 S6-01 冻结合同一一对应）
+# ---------------------------------------------------------------------------
+
+
+class FakeTokenProvider:
+    def __init__(self, token: str = FAKE_TOKEN) -> None:
+        self._token = token
+
+    def token_for(self, credential_ref: str) -> str:
+        return self._token
+
+
+@dataclass(frozen=True)
+class FakeAccount:
+    channel: object = "mercado_libre"
+    channel_account_key: str = "ml-main-01"
+    display_name: str = "Tienda Ejemplo"
+    credential_ref: str = "cred-ref-001"
+    status: object = "enabled"
+    config_profile: Mapping[str, Any] | None = None
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class FakeMember:
+    member_key: str
+    product_key: str = "prod-1"
+    variant_key: str = "rojo"
+    internal_sku: str = "sku-1"
+    seller_sku: str | None = None
+    external_variant_id: str | None = None
+
+
+@dataclass(frozen=True)
+class FakeListing:
+    listing_key: str = "lis-1"
+    channel: object = "mercado_libre"
+    channel_account_key: str = "ml-main-01"
+    listing_mode: object = "one_listing_with_variations"
+    members: Sequence[FakeMember] = ()
+    product_key: str = "prod-1"
+    source_revision_id: str = "rev-9"
+    created_from_plan_id: str = "plan-1"
+    created_by: str = "alice"
+    created_at: datetime = field(default_factory=lambda: t(1))
+    lifecycle_status: object = "active"
+    external_listing_id: str | None = None
+    supersedes_listing_key: str | None = None
+
+
+@dataclass(frozen=True)
+class FakeContent:
+    category_id: str = "MLC412051"
+    title: str = "Poncho Andino Alpaca"
+    description: str = "Poncho de alpaca para adultos"
+    attributes: Mapping[str, str] | None = None
+    catalog_snapshot_hash: str | None = None
+
+
+@dataclass(frozen=True)
+class FakePlanMember:
+    internal_sku: str
+    variant_key: str
+    price_clp: int = 19990
+    publish_quantity: int = 5
+    units_per_sale: int = 1
+    seller_sku: str | None = None
+
+
+@dataclass(frozen=True)
+class FakePlan:
+    plan_id: str = "plan-1"
+    channel: object = "mercado_libre"
+    channel_account_key: str = "ml-main-01"
+    product_key: str = "prod-1"
+    source_revision_id: str = "rev-9"
+    listing_mode: object = "one_listing_with_variations"
+    members: Sequence[FakePlanMember] = ()
+    content: FakeContent = field(default_factory=FakeContent)
+    account_config_snapshot: Mapping[str, Any] | None = None
+    adapter_version: str = "mercado.adapter.v1"
+    rules_version: str = "rules.v3"
+    schema_version: str = "mercado.publish.v1"
+    created_by: str = "alice"
+    created_at: datetime = field(default_factory=lambda: t(1))
+    hero_version_refs: Sequence[str] = ("hero-v1",)
+    validation: object = None
+    status: object = "draft"
+    stale: bool = False
+    stale_reasons: tuple[str, ...] = ()
+    frozen_payload: Any = None
+
+
+@dataclass(frozen=True)
+class FakePayload:
+    payload_bytes: bytes
+    payload_schema_version: str = "mercado.publish.v1"
+    frozen_at: datetime | None = None
+
+
+def payload_bytes(doc: Mapping[str, Any]) -> bytes:
+    return canonical_json_bytes(doc)
+
+
+# ---------------------------------------------------------------------------
+# 标准 fixture 数据
+# ---------------------------------------------------------------------------
+
+CATEGORY_PONCHOS = load_fixture("category-ponchos.json")
+ATTRIBUTES_PONCHOS = load_fixture("attributes-ponchos.json")
+SEARCH_CANDIDATES = load_fixture("search-candidates.json")
+ITEM_CREATE_RESPONSE = load_fixture("item-create-response.json")
+ITEM_OBSERVED = load_fixture("item-observed.json")
+USERS_ME = load_fixture("users-me.json")
+
+
+def default_plan(**overrides: Any) -> FakePlan:
+    defaults: dict[str, Any] = {
+        "content": FakeContent(
+            category_id="MLC412051",
+            title="Poncho Andino Alpaca",
+            description="Poncho de alpaca para adultos",
+            attributes={
+                "BRAND": "Generica",
+                "MODEL": "Poncho Alpaca",
+                "GENDER": "Hombre",
+                "SIZE_GRID_ID": "5682895",
+            },
+        ),
+        "members": (
+            FakePlanMember(internal_sku="sku-rojo", variant_key="rojo", price_clp=19990),
+            FakePlanMember(internal_sku="sku-negro", variant_key="negro", price_clp=19990),
+        ),
+        "account_config_snapshot": {"listing_type_id": "gold_pro"},
+    }
+    defaults.update(overrides)
+    return FakePlan(**defaults)
+
+
+def variation_listing(
+    members: Sequence[FakeMember] | None = None, external_listing_id: str | None = None
+) -> FakeListing:
+    return FakeListing(
+        members=tuple(
+            members
+            or (
+                FakeMember(member_key="m1", variant_key="rojo", internal_sku="sku-rojo"),
+                FakeMember(member_key="m2", variant_key="negro", internal_sku="sku-negro"),
+            )
+        ),
+        external_listing_id=external_listing_id,
+    )
+
+
+def item_create_payload() -> dict[str, Any]:
+    return {
+        "category_id": "MLC412051",
+        "title": "Poncho Andino Alpaca",
+        "listing_type_id": "gold_pro",
+        "currency_id": "CLP",
+        "condition": "new",
+        "available_quantity": 1,
+        "pictures": [
+            {"source": "https://images.example.test/rojo-1.jpg"},
+            {"source": "https://images.example.test/negro-1.jpg"},
+        ],
+        "attributes": [
+            {"id": "BRAND", "value_name": "Generica"},
+            {"id": "MODEL", "value_name": "Poncho Alpaca"},
+            {"id": "GENDER", "value_name": "Hombre"},
+        ],
+        "variations": [
+            {
+                "attribute_combinations": [
+                    {"id": "COLOR", "value_name": "Rojo"},
+                    {"id": "SIZE", "value_name": "M"},
+                ],
+                "price": 19990,
+                "available_quantity": 5,
+                "picture_ids": ["pid-rojo-1", "pid-rojo-2"],
+            },
+            {
+                "attribute_combinations": [
+                    {"id": "COLOR", "value_name": "Negro"},
+                    {"id": "SIZE", "value_name": "M"},
+                ],
+                "price": 19990,
+                "available_quantity": 5,
+                "picture_ids": ["pid-negro-1", "pid-negro-2"],
+            },
+        ],
+    }
+
+
+def item_update_payload() -> dict[str, Any]:
+    doc = item_create_payload()
+    doc.pop("category_id")
+    doc.pop("listing_type_id")
+    doc["pictures"] = [
+        {"id": "pid-rojo-1"},
+        {"id": "pid-rojo-2"},
+        {"id": "pid-negro-1"},
+        {"id": "pid-negro-2"},
+    ]
+    return doc
+
+
+def make_transport(
+    responses: list[Any] | None = None, failures: list[BaseException] | None = None
+) -> FakeHttpTransport:
+    return FakeHttpTransport(responses=responses, failures=failures)
+
+
+def make_adapter(transport: FakeHttpTransport) -> MercadoChannelAdapter:
+    return MercadoChannelAdapter(
+        transport=transport,
+        token_provider=FakeTokenProvider(FAKE_TOKEN),
+        api_base_url="https://api.mercadolibre.test",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. 脱敏与错误分类（快照/白名单/稳定错误）
+# ---------------------------------------------------------------------------
+
+
+class TestSanitizeAndErrors:
+    def test_header_allowlist_drops_credentials(self) -> None:
+        headers = sanitize_headers(
+            {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-Request-Id": "req-1",
+                "Authorization": f"Bearer {FAKE_TOKEN}",
+                "Cookie": "session=abc",
+                "X-Api-Key": "secret-key",
+            }
+        )
+        assert set(headers) == {"content-type", "accept", "x-request-id"}
+        assert FAKE_TOKEN not in json.dumps(dict(headers))
+        assert "secret-key" not in json.dumps(dict(headers))
+
+    def test_body_redaction_is_recursive_and_canonical(self) -> None:
+        body = json.dumps(
+            {
+                "access_token": FAKE_TOKEN,
+                "nested": {"client_secret": "s3cr3t", "ok_value": "keep"},
+                "items": [{"authorization": "abc", "price": 19990}],
+            }
+        ).encode()
+        snapshot = sanitize_body_bytes(body)
+        assert snapshot.kind.value == "json"
+        stored_text = snapshot.stored.decode()
+        assert BODY_REDACTION_MARKER in stored_text
+        assert FAKE_TOKEN not in stored_text
+        assert "s3cr3t" not in stored_text
+        assert "abc" not in stored_text
+        assert "keep" in stored_text
+        assert "19990" in stored_text
+        # 确定性：同输入两次构造字节一致
+        assert sanitize_body_bytes(body).stored == snapshot.stored
+        assert snapshot.stored_sha256 is not None
+
+    def test_body_not_saved_for_non_json(self) -> None:
+        for raw in (b"\xff\xfe\x00binary", b"not json at all", b'"just a scalar"', b"null"):
+            snapshot = sanitize_body_bytes(raw)
+            assert snapshot.kind.value == "not_saved"
+            assert snapshot.stored is None
+            assert snapshot.stored_sha256 is None
+
+    def test_sanitized_body_public_repr_has_no_payload_content(self) -> None:
+        body = json.dumps({"access_token": FAKE_TOKEN}).encode()
+        snapshot = sanitize_body_bytes(body)
+        public = snapshot.to_public()
+        assert FAKE_TOKEN not in json.dumps(public)
+        assert FAKE_TOKEN not in repr(snapshot)
+
+    def test_classify_failure_scope_exact_match(self) -> None:
+        assert classify_failure_scope("sku") is ErrorScope.LOCAL
+        assert classify_failure_scope("listing") is ErrorScope.LOCAL
+        # 大小写/空白变体与未知值一律全局风险（fail-closed）
+        assert classify_failure_scope(" LISTING") is ErrorScope.GLOBAL
+        assert classify_failure_scope("Listing") is ErrorScope.GLOBAL
+        assert classify_failure_scope("account") is ErrorScope.GLOBAL
+        assert classify_failure_scope("unknown_kind") is ErrorScope.GLOBAL
+        assert classify_failure_scope(42) is ErrorScope.GLOBAL
+
+    def test_channel_error_rejects_sensitive_details_keys(self) -> None:
+        error = ChannelError(ChannelFailureKind.AUTHENTICATION, "credential rejected")
+        assert error.scope is ErrorScope.GLOBAL
+        assert error.is_global
+        with pytest.raises(Exception):
+            ChannelError(
+                ChannelFailureKind.LISTING,
+                "boom",
+                details={"nested": {"access_token": "value"}},
+            )
+        with pytest.raises(Exception):
+            ChannelError(ChannelFailureKind.LISTING, "boom", details={"token": "x"})
+
+    def test_channel_error_public_output_is_stable(self) -> None:
+        error = ChannelError(
+            ChannelFailureKind.LISTING,
+            "channel rejected the listing request",
+            code="item.rejected",
+            details={"http_status": 400},
+        )
+        public = error.to_public()
+        assert public["kind"] == "listing"
+        assert public["scope"] == "local"
+        assert public["code"] == "item.rejected"
+        assert FAKE_TOKEN not in json.dumps(public)
+
+    def test_uncertain_error_reason_tokens(self) -> None:
+        error = UncertainTransportError(
+            UncertainReasonKind.TIMEOUT, "channel request timed out; outcome unknown"
+        )
+        assert error.reason.value == "timeout"
+        assert error.to_public()["reason"] == "timeout"
+
+
+# ---------------------------------------------------------------------------
+# 2. 账号轻量检查
+# ---------------------------------------------------------------------------
+
+
+class TestCheckAccount:
+    def test_success(self) -> None:
+        transport = make_transport(responses=[(200, {"content-type": "application/json"}, USERS_ME)])
+        adapter = make_adapter(transport)
+        result = adapter.check_account(FakeAccount())
+        assert isinstance(result, AccountCheckResult)
+        assert result.ok
+        assert result.authorized
+        assert transport.calls[0]["url"].endswith("/users/me")
+        assert transport.calls[0]["headers"]["authorization"] == f"Bearer {FAKE_TOKEN}"
+
+    def test_disabled_locally_no_network(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        result = adapter.check_account(FakeAccount(status="disabled"))
+        assert not result.ok
+        assert not result.authorized
+        assert transport.calls == []
+
+    def test_unauthorized(self) -> None:
+        transport = make_transport(
+            responses=[(401, {}, load_fixture("meli-error-401.json"))]
+        )
+        adapter = make_adapter(transport)
+        result = adapter.check_account(FakeAccount())
+        assert not result.ok
+        assert not result.authorized
+
+    def test_server_error_is_global_channel_error(self) -> None:
+        transport = make_transport(
+            responses=[(500, {}, load_fixture("meli-error-500.json"))]
+        )
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.check_account(FakeAccount())
+        assert excinfo.value.kind is ChannelFailureKind.CHANNEL_UNAVAILABLE
+        assert excinfo.value.scope is ErrorScope.GLOBAL
+        assert FAKE_TOKEN not in excinfo.value.to_public()["message"]
+
+    def test_timeout_is_uncertain(self) -> None:
+        transport = make_transport(
+            failures=[TransportFailure(TransportFailureReason.TIMEOUT, "timed out")]
+        )
+        adapter = make_adapter(transport)
+        with pytest.raises(UncertainTransportError) as excinfo:
+            adapter.check_account(FakeAccount())
+        assert excinfo.value.reason is UncertainReasonKind.TIMEOUT
+
+    def test_disconnect_is_uncertain(self) -> None:
+        transport = make_transport(
+            failures=[TransportFailure(TransportFailureReason.DISCONNECT, "reset")]
+        )
+        adapter = make_adapter(transport)
+        with pytest.raises(UncertainTransportError) as excinfo:
+            adapter.check_account(FakeAccount())
+        assert excinfo.value.reason is UncertainReasonKind.DISCONNECT
+
+    def test_missing_credential(self) -> None:
+        transport = make_transport()
+        adapter = MercadoChannelAdapter(
+            transport=transport, api_base_url="https://api.mercadolibre.test"
+        )
+        result = adapter.check_account(FakeAccount())
+        assert not result.ok
+        assert transport.calls == []
+
+
+# ---------------------------------------------------------------------------
+# 3/4. 类目与属性实时查询
+# ---------------------------------------------------------------------------
+
+
+class TestCategoryQueries:
+    def test_search_categories_keeps_only_site_candidates(self) -> None:
+        transport = make_transport(responses=[(200, {}, SEARCH_CANDIDATES)])
+        adapter = make_adapter(transport)
+        result = adapter.search_categories(FakeAccount(), "poncho")
+        assert isinstance(result, CategorySearchResult)
+        ids = [candidate.category_id for candidate in result.candidates]
+        assert ids == ["MLC412051", "MLC111111"]  # MLA4084 被站点过滤
+        assert result.search_term == "poncho"
+        assert "q=poncho" in transport.calls[0]["url"]
+
+    def test_search_categories_empty_response(self) -> None:
+        transport = make_transport(responses=[(200, {}, [])])
+        adapter = make_adapter(transport)
+        result = adapter.search_categories(FakeAccount(), "no-such-term")
+        assert result.candidates == ()
+
+    def test_search_rate_limited_is_global(self) -> None:
+        transport = make_transport(
+            responses=[(429, {}, load_fixture("meli-error-429.json"))]
+        )
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.search_categories(FakeAccount(), "poncho")
+        assert excinfo.value.kind is ChannelFailureKind.RATE_LIMIT
+        assert excinfo.value.scope is ErrorScope.GLOBAL
+
+    def test_attribute_schema_maps_required_and_domain(self) -> None:
+        transport = make_transport(responses=[(200, {}, ATTRIBUTES_PONCHOS)])
+        adapter = make_adapter(transport)
+        result = adapter.get_attribute_schema(FakeAccount(), "MLC412051")
+        assert isinstance(result, AttributeSchemaResult)
+        by_id = {attr.attribute_id: attr for attr in result.attributes}
+        assert by_id["BRAND"].required
+        assert by_id["SIZE"].required
+        assert by_id["MODEL"].domain is None
+        assert by_id["GENDER"].domain == (
+            "Hombre",
+            "Mujer",
+            "Unisex",
+            "Bebes",
+            "Ninos",
+            "Ninas",
+        )
+        assert isinstance(by_id["COLOR"], CategoryAttribute)
+
+    def test_attribute_schema_category_not_found(self) -> None:
+        transport = make_transport(
+            responses=[
+                (
+                    404,
+                    {},
+                    {"code": "category.not_found", "message": "Category not found"},
+                )
+            ]
+        )
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.get_attribute_schema(FakeAccount(), "MLC999999")
+        assert excinfo.value.kind is ChannelFailureKind.LISTING
+        assert excinfo.value.scope is ErrorScope.LOCAL
+        assert excinfo.value.code == "category.not_found"
+
+    def test_attribute_schema_off_site_rejected_before_network(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.get_attribute_schema(FakeAccount(), "MLA4084")
+        assert excinfo.value.code == "category_off_site"
+        assert transport.calls == []
+
+
+# ---------------------------------------------------------------------------
+# 5. preflight（实时官方查询 + 历史失败规则）
+# ---------------------------------------------------------------------------
+
+
+def _preflight_transport(
+    *,
+    category_response: Any = None,
+    attributes_response: Any = None,
+    account_response: Any = None,
+) -> FakeHttpTransport:
+    responses: list[Any] = []
+    responses.append((200, {}, account_response if account_response is not None else USERS_ME))
+    if category_response is None:
+        responses.append((200, {}, CATEGORY_PONCHOS))
+    elif isinstance(category_response, tuple) and len(category_response) == 3:
+        responses.append(category_response)
+    else:
+        responses.append((200, {}, category_response))
+    if attributes_response is None:
+        responses.append((200, {}, ATTRIBUTES_PONCHOS))
+    elif isinstance(attributes_response, tuple) and len(attributes_response) == 3:
+        responses.append(attributes_response)
+    else:
+        responses.append((200, {}, attributes_response))
+    return make_transport(responses=responses)
+
+
+class TestPreflight:
+    def test_happy_path(self) -> None:
+        transport = _preflight_transport()
+        adapter = make_adapter(transport)
+        result = adapter.preflight(FakeAccount(), default_plan())
+        assert isinstance(result, PreflightResult)
+        assert result.ok, [(item.check, item.ok, item.message) for item in result.items]
+        checks = {item.check: item for item in result.items}
+        assert checks["account"].ok
+        assert checks["category_official"].ok
+        assert checks["size_chart_requirement"].ok
+        assert checks["gtin_empty_semantics"].ok
+        assert checks["listing_type"].ok
+
+    def test_category_not_found_blocks_confirm(self) -> None:
+        transport = _preflight_transport(
+            category_response=(404, {}, {"code": "category.not_found", "message": "x"})
+        )
+        adapter = make_adapter(transport)
+        result = adapter.preflight(FakeAccount(), default_plan())
+        assert not result.ok
+        category = [item for item in result.items if item.check == "category"][0]
+        assert not category.ok
+
+    def test_category_query_timeout_is_uncertain(self) -> None:
+        transport = make_transport(
+            responses=[(200, {}, USERS_ME)],
+            failures=[TransportFailure(TransportFailureReason.TIMEOUT, "timed out")],
+        )
+        adapter = make_adapter(transport)
+        with pytest.raises(UncertainTransportError):
+            adapter.preflight(FakeAccount(), default_plan())
+
+    def test_missing_required_attribute_fails(self) -> None:
+        plan = default_plan()
+        content = FakeContent(
+            category_id="MLC412051",
+            title="Poncho Andino Alpaca",
+            description="d",
+            attributes={"BRAND": "Generica", "GENDER": "Hombre", "SIZE_GRID_ID": "5682895"},
+        )
+        plan = FakePlan(**{**plan.__dict__, "content": content})
+        transport = _preflight_transport()
+        adapter = make_adapter(transport)
+        result = adapter.preflight(FakeAccount(), plan)
+        assert not result.ok
+        assert any(item.check == "required_attribute_missing" for item in result.items)
+
+    def test_attribute_value_out_of_domain_fails(self) -> None:
+        plan = default_plan()
+        content = FakeContent(
+            category_id="MLC412051",
+            title="Poncho Andino Alpaca",
+            description="d",
+            attributes={
+                "BRAND": "Generica",
+                "MODEL": "Poncho Alpaca",
+                "GENDER": "Femenino",  # 不在官方值域
+                "SIZE_GRID_ID": "5682895",
+            },
+        )
+        plan = FakePlan(**{**plan.__dict__, "content": content})
+        adapter = make_adapter(_preflight_transport())
+        result = adapter.preflight(FakeAccount(), plan)
+        assert not result.ok
+        assert any(item.check == "attribute_value_not_in_domain" for item in result.items)
+
+    def test_color_free_text_is_advisory_only(self) -> None:
+        plan = default_plan()
+        attributes = dict(plan.content.attributes)
+        attributes["COLOR"] = "Estampado Gatito"  # 自由文本：官方证实只提醒
+        content = FakeContent(
+            category_id="MLC412051",
+            title="Poncho Andino Alpaca",
+            description="d",
+            attributes=attributes,
+        )
+        plan = FakePlan(**{**plan.__dict__, "content": content})
+        adapter = make_adapter(_preflight_transport())
+        result = adapter.preflight(FakeAccount(), plan)
+        assert result.ok
+        assert any(item.check == "attribute_free_text" for item in result.items)
+
+    def test_fixed_attribute_conflict_fails(self) -> None:
+        plan = default_plan()
+        attributes = dict(plan.content.attributes)
+        attributes["ITEM_CONDITION"] = "Nuevo"  # 类目固定属性：计划不得设置
+        content = FakeContent(
+            category_id="MLC412051",
+            title="Poncho Andino Alpaca",
+            description="d",
+            attributes=attributes,
+        )
+        plan = FakePlan(**{**plan.__dict__, "content": content})
+        adapter = make_adapter(_preflight_transport())
+        result = adapter.preflight(FakeAccount(), plan)
+        assert not result.ok
+        assert any(item.check == "fixed_attribute_conflict" for item in result.items)
+
+    def test_size_grid_required_domain_missing_grid_fails(self) -> None:
+        plan = default_plan()
+        attributes = dict(plan.content.attributes)
+        del attributes["SIZE_GRID_ID"]  # MLC-PONCHOS 域强制要求 SIZE_GRID_ID
+        content = FakeContent(
+            category_id="MLC412051",
+            title="Poncho Andino Alpaca",
+            description="d",
+            attributes=attributes,
+        )
+        plan = FakePlan(**{**plan.__dict__, "content": content})
+        adapter = make_adapter(_preflight_transport())
+        result = adapter.preflight(FakeAccount(), plan)
+        assert not result.ok
+        assert any(item.check == "size_grid_missing" for item in result.items)
+
+    def test_gtin_empty_value_fails(self) -> None:
+        plan = default_plan()
+        attributes = dict(plan.content.attributes)
+        attributes["GTIN"] = "   "  # 空值语义：禁止空值
+        content = FakeContent(
+            category_id="MLC412051",
+            title="Poncho Andino Alpaca",
+            description="d",
+            attributes=attributes,
+        )
+        plan = FakePlan(**{**plan.__dict__, "content": content})
+        adapter = make_adapter(_preflight_transport())
+        result = adapter.preflight(FakeAccount(), plan)
+        assert not result.ok
+        assert any(item.check == "gtin_empty_value" for item in result.items)
+
+    def test_listing_type_config_invalid_fails(self) -> None:
+        plan = default_plan(account_config_snapshot={"listing_type_id": "not_a_type"})
+        adapter = make_adapter(_preflight_transport())
+        result = adapter.preflight(FakeAccount(), plan)
+        assert not result.ok
+        assert any(item.check == "listing_type_invalid" for item in result.items)
+
+    def test_title_too_long_fails(self) -> None:
+        content = FakeContent(
+            category_id="MLC412051",
+            title="Poncho Andino Alpaca con borde tejido a mano y flecos " * 2,
+            description="d",
+            attributes={
+                "BRAND": "Generica",
+                "MODEL": "Poncho Alpaca",
+                "GENDER": "Hombre",
+                "SIZE_GRID_ID": "5682895",
+            },
+        )
+        plan = default_plan(content=content)
+        adapter = make_adapter(_preflight_transport())
+        result = adapter.preflight(FakeAccount(), plan)
+        assert not result.ok
+        assert any(item.check == "title_too_long" for item in result.items)
+
+    def test_hero_version_required(self) -> None:
+        plan = default_plan(hero_version_refs=())
+        adapter = make_adapter(_preflight_transport())
+        result = adapter.preflight(FakeAccount(), plan)
+        assert not result.ok
+        assert any(item.check == "hero_version_selected" for item in result.items)
+
+    def test_no_variation_attribute_blocks_variation_listing(self) -> None:
+        # 一个没有变体属性的类目（无 allow_variations）不能做变体组合
+        minimal = [
+            {
+                "id": "BRAND",
+                "name": "Marca",
+                "tags": {"required": True},
+                "values": [],
+            }
+        ]
+        transport = _preflight_transport(attributes_response=minimal)
+        adapter = make_adapter(transport)
+        result = adapter.preflight(FakeAccount(), default_plan())
+        assert not result.ok
+        assert any(item.check == "no_variation_attribute" for item in result.items)
+
+
+# ---------------------------------------------------------------------------
+# 6. publish（载荷守卫 fail-closed + 发送 + 错误映射）
+# ---------------------------------------------------------------------------
+
+
+class TestPublish:
+    def test_success_backfills_external_ids(self) -> None:
+        transport = make_transport(responses=[(200, {}, ITEM_CREATE_RESPONSE)])
+        adapter = make_adapter(transport)
+        result = adapter.publish(
+            FakeAccount(), variation_listing(), FakePayload(payload_bytes(item_create_payload()))
+        )
+        assert isinstance(result, ListingPublishResult)
+        assert result.external_listing_id == "MLC0000000000"
+        assert result.platform_status == "active"
+        assert result.external_variant_ids == {"m1": "9000012345", "m2": "9000012346"}
+        assert transport.calls[0]["method"] == "POST"
+        assert transport.calls[0]["url"].endswith("/items")
+
+    def test_guard_rejects_warranty_without_network(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        doc = item_create_payload()
+        doc["warranty"] = "Sin garantía"
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(doc)))
+        assert excinfo.value.code == "warranty_forbidden"
+        assert excinfo.value.scope is ErrorScope.LOCAL
+        assert transport.calls == []  # 未发送任何写请求
+
+    def test_guard_rejects_too_many_listing_pictures(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        doc = item_create_payload()
+        doc["pictures"] = [{"source": f"https://images.example.test/{i}.jpg"} for i in range(13)]
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(doc)))
+        assert excinfo.value.code == "pictures_too_many"
+
+    def test_guard_rejects_variant_pictures_over_ten(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        doc = item_create_payload()
+        doc["variations"][0]["picture_ids"] = [f"pid-{i}" for i in range(11)]
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(doc)))
+        assert excinfo.value.code == "variant_pictures_too_many"
+
+    def test_guard_rejects_empty_gtin_value(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        doc = item_create_payload()
+        doc["attributes"].append({"id": "GTIN", "value_name": ""})
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(doc)))
+        assert excinfo.value.code == "gtin_empty_value"
+
+    def test_guard_rejects_gtin_exemption_conflict(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        doc = item_create_payload()
+        doc["attributes"].append({"id": "GTIN", "value_name": "7800000000000"})
+        doc["attributes"].append(
+            {"id": "EMPTY_GTIN_REASON", "value_name": "El producto no tiene codigo registrado"}
+        )
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(doc)))
+        assert excinfo.value.code == "gtin_exemption_conflict"
+
+    def test_guard_accepts_exemption_without_gtin(self) -> None:
+        transport = make_transport(responses=[(200, {}, ITEM_CREATE_RESPONSE)])
+        adapter = make_adapter(transport)
+        doc = item_create_payload()
+        doc["attributes"].append(
+            {"id": "EMPTY_GTIN_REASON", "value_name": "El producto no tiene codigo registrado"}
+        )
+        result = adapter.publish(
+            FakeAccount(), variation_listing(), FakePayload(payload_bytes(doc))
+        )
+        assert result.external_listing_id == "MLC0000000000"
+
+    def test_guard_rejects_missing_listing_type_on_create(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        doc = item_create_payload()
+        del doc["listing_type_id"]
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(doc)))
+        assert excinfo.value.code == "listing_type_invalid"
+
+    def test_guard_rejects_size_grid_row_format(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        doc = item_create_payload()
+        doc["attributes"].append({"id": "SIZE_GRID_ID", "value_name": "5682895"})
+        doc["variations"][0]["attributes"] = [
+            {"id": "SIZE_GRID_ROW_ID", "value_name": "5682895:5682895:1"}  # 历史 F：重复 grid
+        ]
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(doc)))
+        assert excinfo.value.code == "size_grid_row_invalid"
+
+    def test_guard_rejects_member_variation_count_mismatch(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        single_member_listing = FakeListing(
+            members=(FakeMember(member_key="m1", variant_key="rojo", internal_sku="sku-rojo"),)
+        )
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(
+                FakeAccount(), single_member_listing, FakePayload(payload_bytes(item_create_payload()))
+            )
+        assert excinfo.value.code == "payload_member_count_mismatch"
+        assert transport.calls == []
+
+    def test_post_lost_response_is_uncertain(self) -> None:
+        transport = make_transport(responses=[(200, {}, {})])  # 空对象：无 id
+        adapter = make_adapter(transport)
+        with pytest.raises(UncertainTransportError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(item_create_payload())))
+        assert excinfo.value.reason is UncertainReasonKind.RESPONSE_LOST
+
+    def test_post_400_is_local_with_safe_code(self) -> None:
+        transport = make_transport(responses=[(400, {}, load_fixture("meli-error-400.json"))])
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(item_create_payload())))
+        error = excinfo.value
+        assert error.kind is ChannelFailureKind.LISTING
+        assert error.scope is ErrorScope.LOCAL
+        assert error.code == "item.warranty.not_updatable"
+        # 错误公开输出不回显响应正文
+        assert "not_updatable" in error.to_public()["code"]
+        assert "Attribute warranty" not in error.message
+        assert FAKE_TOKEN not in error.message
+
+    def test_post_401_is_global_authentication(self) -> None:
+        transport = make_transport(responses=[(401, {}, load_fixture("meli-error-401.json"))])
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(item_create_payload())))
+        assert excinfo.value.kind is ChannelFailureKind.AUTHENTICATION
+        assert excinfo.value.scope is ErrorScope.GLOBAL
+
+    def test_post_500_is_global_channel_unavailable(self) -> None:
+        transport = make_transport(responses=[(500, {}, load_fixture("meli-error-500.json"))])
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(item_create_payload())))
+        assert excinfo.value.kind is ChannelFailureKind.CHANNEL_UNAVAILABLE
+        assert excinfo.value.scope is ErrorScope.GLOBAL
+
+    def test_disabled_account_blocks_write(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(
+                FakeAccount(status="disabled"),
+                variation_listing(),
+                FakePayload(payload_bytes(item_create_payload())),
+            )
+        assert excinfo.value.code == "account_disabled"
+        assert transport.calls == []
+
+    def test_write_timeout_is_uncertain_not_resent(self) -> None:
+        transport = make_transport(
+            failures=[TransportFailure(TransportFailureReason.TIMEOUT, "timed out")]
+        )
+        adapter = make_adapter(transport)
+        with pytest.raises(UncertainTransportError) as excinfo:
+            adapter.publish(FakeAccount(), variation_listing(), FakePayload(payload_bytes(item_create_payload())))
+        assert excinfo.value.reason is UncertainReasonKind.TIMEOUT
+        assert len(transport.calls) == 1  # 只尝试一次，禁止自动重发
+
+
+# ---------------------------------------------------------------------------
+# 7. update（含更新期变体图片包含关系守卫）
+# ---------------------------------------------------------------------------
+
+
+class TestUpdate:
+    def test_success(self) -> None:
+        transport = make_transport(responses=[(200, {}, ITEM_CREATE_RESPONSE)])
+        adapter = make_adapter(transport)
+        result = adapter.update(
+            FakeAccount(),
+            variation_listing(external_listing_id="MLC0000000000"),
+            FakePayload(payload_bytes(item_update_payload())),
+        )
+        assert isinstance(result, ListingUpdateResult)
+        assert result.external_listing_id == "MLC0000000000"
+        assert transport.calls[0]["method"] == "PUT"
+        assert transport.calls[0]["url"].endswith("/items/MLC0000000000")
+
+    def test_update_variation_pictures_must_be_in_item_pictures(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        doc = item_update_payload()
+        # 移除顶层一张变体图片 → 更新契约要求包含关系
+        doc["pictures"] = [{"id": "pid-rojo-1"}, {"id": "pid-rojo-2"}]
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.update(
+                FakeAccount(),
+                variation_listing(external_listing_id="MLC0000000000"),
+                FakePayload(payload_bytes(doc)),
+            )
+        assert excinfo.value.code == "variation_pictures_not_in_item"
+        assert transport.calls == []
+
+    def test_missing_external_id_blocks_update(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.update(
+                FakeAccount(),
+                variation_listing(),  # external_listing_id=None
+                FakePayload(payload_bytes(item_update_payload())),
+            )
+        assert excinfo.value.code == "external_id_missing"
+        assert transport.calls == []
+
+    def test_update_404_is_local_listing_error(self) -> None:
+        transport = make_transport(
+            responses=[(404, {}, {"code": "item.not_found", "message": "x"})]
+        )
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.update(
+                FakeAccount(),
+                variation_listing(external_listing_id="MLC0000000000"),
+                FakePayload(payload_bytes(item_update_payload())),
+            )
+        assert excinfo.value.kind is ChannelFailureKind.LISTING
+        assert excinfo.value.scope is ErrorScope.LOCAL
+
+
+# ---------------------------------------------------------------------------
+# 8. sync_status / read_listing（Observed Snapshot 数据来源）
+# ---------------------------------------------------------------------------
+
+
+class TestSyncAndRead:
+    def test_sync_status_observed_values(self) -> None:
+        transport = make_transport(responses=[(200, {}, ITEM_OBSERVED)])
+        adapter = make_adapter(transport)
+        result = adapter.sync_status(
+            FakeAccount(), variation_listing(external_listing_id="MLC0000000000")
+        )
+        assert isinstance(result, ListingStatusResult)
+        assert result.found
+        assert result.external_listing_id == "MLC0000000000"
+        assert result.values["status"] == "paused"
+        assert result.values["sub_status"] == "paused_by_seller"
+        assert result.values["price"] == 19990
+        assert result.values["available_quantity"] == 1
+        assert result.values["pictures_count"] == 2
+        assert result.values["variations_count"] == 2
+
+    def test_read_listing_externally_deleted_returns_not_found(self) -> None:
+        transport = make_transport(
+            responses=[(404, {}, {"code": "item.not_found", "message": "x"})]
+        )
+        adapter = make_adapter(transport)
+        result = adapter.read_listing(
+            FakeAccount(), variation_listing(external_listing_id="MLC0000000000")
+        )
+        assert not result.found
+        assert result.values == {}
+
+    def test_sync_server_error_is_global(self) -> None:
+        transport = make_transport(responses=[(500, {}, load_fixture("meli-error-500.json"))])
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.sync_status(
+                FakeAccount(), variation_listing(external_listing_id="MLC0000000000")
+            )
+        assert excinfo.value.kind is ChannelFailureKind.CHANNEL_UNAVAILABLE
+
+    def test_sync_malformed_response_is_uncertain(self) -> None:
+        transport = make_transport(responses=[(200, {}, b"\xff\xfe not json")])
+        adapter = make_adapter(transport)
+        with pytest.raises(UncertainTransportError) as excinfo:
+            adapter.sync_status(
+                FakeAccount(), variation_listing(external_listing_id="MLC0000000000")
+            )
+        assert excinfo.value.reason is UncertainReasonKind.MALFORMED_RESPONSE
+
+
+# ---------------------------------------------------------------------------
+# 9. 发布后观测差异（发布后实际值核对）
+# ---------------------------------------------------------------------------
+
+
+class TestObservedPublication:
+    def test_benign_divergences_are_data_not_failures(self) -> None:
+        payload_doc = item_create_payload()
+        payload_doc["attributes"].append(
+            {"id": "EMPTY_GTIN_REASON", "value_name": "El producto no tiene codigo registrado"}
+        )
+        findings = rules.check_observed_publication(payload_doc, ITEM_OBSERVED)
+        codes = {finding.code: finding for finding in findings}
+        assert all(finding.ok for finding in findings)  # 发布成功；差异以数据呈现
+        assert codes["observed_status"].ok
+        assert "seller_package_auto_added" in codes
+        assert "value_divergence" not in codes  # title 一致
+        assert "gtin_not_observed" not in codes  # 未发送 GTIN → 不报差异
+
+    def test_payload_gtin_absent_in_observed_flagged(self) -> None:
+        payload_doc = item_create_payload()
+        payload_doc["attributes"].append({"id": "GTIN", "value_name": "7800000000000"})
+        findings = rules.check_observed_publication(payload_doc, ITEM_OBSERVED)
+        assert any(finding.code == "gtin_not_observed" for finding in findings)
+
+    def test_title_divergence_flagged(self) -> None:
+        payload_doc = item_create_payload()
+        payload_doc["title"] = "Otro titulo distinto"
+        findings = rules.check_observed_publication(payload_doc, ITEM_OBSERVED)
+        assert any(finding.code == "value_divergence" for finding in findings)
+
+    def test_observed_values_are_scalar_only(self) -> None:
+        values = rules.observed_item_values(ITEM_OBSERVED)
+        for key, value in values.items():
+            assert isinstance(value, (int, str))
+            assert not isinstance(value, bool)
+
+
+# ---------------------------------------------------------------------------
+# 10. 图片计划（数量/变体图片/hero/回退 确定性规则）
+# ---------------------------------------------------------------------------
+
+
+class TestPicturePlan:
+    def test_caps_and_hero_coverage(self) -> None:
+        pictures = []
+        for i in range(11):
+            pictures.append(
+                {"variant_key": "rojo", "sub_role": "hero" if i == 0 else "detail", "picture_id": f"p{i}"}
+            )
+        findings = rules.check_picture_plan(pictures)
+        assert any(not finding.ok and finding.code == "variant_pictures_too_many" for finding in findings)
+
+    def test_missing_hero_per_variant_fails(self) -> None:
+        pictures = [
+            {"variant_key": "rojo", "sub_role": "detail", "picture_id": "p1"},
+            {"variant_key": "negro", "sub_role": "hero", "picture_id": "p2"},
+        ]
+        findings = rules.check_picture_plan(pictures)
+        assert any(not finding.ok and finding.code == "variant_missing_hero" for finding in findings)
+        assert any(
+            finding.ok and finding.code == "pictures_fallback" for finding in findings
+        ) or any(not finding.ok for finding in findings)
+
+    def test_all_variant_pictures_fallback_advisory(self) -> None:
+        pictures = [
+            {"variant_key": "rojo", "sub_role": "hero", "picture_id": "p1"},
+            {"variant_key": "negro", "sub_role": "hero", "picture_id": "p2"},
+        ]
+        findings = rules.check_picture_plan(pictures)
+        assert all(finding.ok for finding in findings)
+        assert any(finding.code == "pictures_fallback" for finding in findings)
+
+
+# ---------------------------------------------------------------------------
+# 11. 敏感泄漏端到端断言（token/secret 不出现在公开输出）
+# ---------------------------------------------------------------------------
+
+
+class TestNoLeakage:
+    def _capture_error_outputs(self, exception: BaseException) -> str:
+        parts = [str(exception)]
+        if hasattr(exception, "message"):
+            parts.append(str(exception.message))  # type: ignore[attr-defined]
+        if hasattr(exception, "to_public"):
+            parts.append(json.dumps(exception.to_public()))  # type: ignore[attr-defined]
+        if hasattr(exception, "details"):
+            parts.append(json.dumps(dict(exception.details)))  # type: ignore[attr-defined]
+        return "\n".join(parts)
+
+    def test_errors_never_echo_token(self) -> None:
+        transport = make_transport(
+            responses=[
+                (500, {}, load_fixture("meli-error-500.json")),
+                (500, {}, load_fixture("meli-error-500.json")),
+            ]
+        )
+        adapter = make_adapter(transport)
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.check_account(FakeAccount())
+        assert FAKE_TOKEN not in self._capture_error_outputs(excinfo.value)
+
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(
+                FakeAccount(), variation_listing(), FakePayload(payload_bytes(item_create_payload()))
+            )
+        assert FAKE_TOKEN not in self._capture_error_outputs(excinfo.value)
+
+    def test_transport_calls_carry_token_only_as_header(self) -> None:
+        transport = make_transport(responses=[(200, {}, USERS_ME)])
+        adapter = make_adapter(transport)
+        adapter.check_account(FakeAccount())
+        recorded_headers = transport.calls[0]["headers"]
+        assert recorded_headers["authorization"] == f"Bearer {FAKE_TOKEN}"
+        assert FAKE_TOKEN not in str(transport.calls[0]["body"])
+
+
+# ---------------------------------------------------------------------------
+# 12. Adapter 输入纪律（不决定组合/售价/库存/发布；只读输入对象）
+# ---------------------------------------------------------------------------
+
+
+class TestAdapterBoundary:
+    def test_adapter_never_mutates_plan_or_payload(self) -> None:
+        transport = make_transport(responses=[(200, {}, ITEM_CREATE_RESPONSE)])
+        adapter = make_adapter(transport)
+        plan = default_plan()
+        listing = variation_listing()
+        payload = FakePayload(payload_bytes(item_create_payload()))
+        result = adapter.publish(FakeAccount(), listing, payload)
+        assert result.external_listing_id == "MLC0000000000"
+        # 输入对象没有被改写
+        assert plan.content.category_id == "MLC412051"
+        assert len(listing.members) == 2
+        assert payload.payload_bytes == payload_bytes(item_create_payload())
+
+    def test_wrong_channel_is_rejected(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        with pytest.raises(Exception):
+            adapter.check_account(FakeAccount(channel="paris"))
+        assert transport.calls == []
+
+    def test_payload_guard_failures_are_deterministic_and_local(self) -> None:
+        transport = make_transport()
+        adapter = make_adapter(transport)
+        doc = item_create_payload()
+        doc["warranty"] = "x"
+        seen_codes = []
+        for _ in range(3):
+            with pytest.raises(ChannelError) as excinfo:
+                adapter.publish(
+                    FakeAccount(), variation_listing(), FakePayload(payload_bytes(doc))
+                )
+            seen_codes.append(excinfo.value.code)
+        assert seen_codes == ["warranty_forbidden", "warranty_forbidden", "warranty_forbidden"]
+        assert transport.calls == []

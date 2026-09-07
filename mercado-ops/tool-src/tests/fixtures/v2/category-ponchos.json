@@ -1,0 +1,17 @@
+{
+  "id": "MLC412051",
+  "name": "Ponchos",
+  "path_from_root": [
+    {"id": "MLC5674", "name": "Vestuario y Calzado"},
+    {"id": "MLC1246", "name": "Abrigos"},
+    {"id": "MLC1247", "name": "Chalecos, Sweaters y Cardigans"}
+  ],
+  "settings": {
+    "domain_id": "MLC-PONCHOS",
+    "max_pictures_per_item": 12,
+    "max_variations_allowed": 100,
+    "minimum_price": 1100
+  },
+  "children_categories": [],
+  "attribute_types": "variations"
+}

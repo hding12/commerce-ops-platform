@@ -1,0 +1,557 @@
+"""Mercado V2 Adapter 的纯合同面（镜像 S6-01 冻结 ``channel/adapter.py`` DTO）。
+
+背景与边界（本模块 docstring 即契约）：
+
+- S6-01 在 ``commerce_ops`` 冻结了窄 ChannelAdapter Port 与其**结果 DTO**
+  （``AccountCheckResult``/``CategoryCandidate``/``CategorySearchResult``/
+  ``CategoryAttribute``/``AttributeSchemaResult``/``PreflightItemResult``/
+  ``PreflightResult``/``ListingPublishResult``/``ListingUpdateResult``/
+  ``ListingStatusResult``）。mercado-ops 是独立包（测试 venv 不安装
+  ``commerce_ops``），故本包**镜像**这些结果 DTO（同名同字段同校验语义，
+  只用 Python 标准库），供 Adapter 构造输出；commerce-ops 侧接入时按冻结
+  合同的公开字段/``to_public()`` 结构映射，不改动 S6-01 合同本身。
+- **输入**（``ChannelAccount``/``ChannelListing``/``ListingPlan``/
+  ``FrozenPayload``）由 commerce-ops 构造后传入。本包以 **Protocol 读面**
+  （``ChannelAccountView``/``ChannelListingView``/``ListingPlanView``/…
+  及 ``FrozenPayloadView``）声明 Adapter 实际读取的字段（与 S6-01 字段名
+  逐一对应）；Adapter 只按这些字段名做结构访问，不 instanceof、不修改输入。
+- Adapter **不决定**组合方式、售价、库存或是否发布；输入输出均为纯 DTO。
+
+数值/文本纪律（与 S6-01 一致）：身份 token 非空无空白无控制字符；自由文本允许
+空格换行；时间必须 tz-aware；标量映射值只允许 str/int/bool。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Protocol, runtime_checkable
+
+from ._clean import (
+    InvalidArgumentError,
+    clean_identity_token,
+    clean_optional_free_text,
+    clean_required_free_text,
+    ensure_aware_datetime,
+    invalid,
+    normalize_scalar_mapping,
+    utc_now,
+)
+
+
+def _invalid(field: str, reason: str, message: str) -> InvalidArgumentError:
+    return invalid(field, reason, message)
+
+
+# ---------------------------------------------------------------------------
+# 轻量账号检查结果
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class AccountCheckResult:
+    """渠道侧账号轻量检查结果（不可变；不回显凭证）。"""
+
+    ok: bool
+    authorized: bool = True
+    credential_expires_at: datetime | None = None
+    message: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.ok, bool) or not isinstance(self.authorized, bool):
+            raise _invalid("ok", "not_a_bool", "ok and authorized must be bool")
+        expires_at = (
+            ensure_aware_datetime(self.credential_expires_at, field="credential_expires_at")
+            if self.credential_expires_at is not None
+            else None
+        )
+        message = clean_optional_free_text(self.message, field="message", max_length=500)
+        object.__setattr__(self, "ok", self.ok)
+        object.__setattr__(self, "authorized", self.authorized)
+        object.__setattr__(self, "credential_expires_at", expires_at)
+        object.__setattr__(self, "message", message)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "authorized": self.authorized,
+            "credential_expires_at": (
+                self.credential_expires_at.isoformat()
+                if self.credential_expires_at
+                else None
+            ),
+            "message": self.message,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 类目 / 属性实时查询结果
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryCandidate:
+    """一个官方类目候选（正式 category ID 只来自官方 API 实时查询）。"""
+
+    category_id: str
+    name: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "category_id",
+            clean_identity_token(self.category_id, field="category_id"),
+        )
+        object.__setattr__(
+            self, "name", clean_required_free_text(self.name, field="name", max_length=500)
+        )
+
+    def to_public(self) -> dict[str, str]:
+        return {"category_id": self.category_id, "name": self.name}
+
+
+@dataclass(frozen=True, slots=True)
+class CategorySearchResult:
+    """类目搜索结果（不可变；带查询时间，调用方不得标为缓存实时）。"""
+
+    search_term: str
+    candidates: tuple[CategoryCandidate, ...]
+    searched_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        search_term = clean_optional_free_text(self.search_term, field="search_term", max_length=200)
+        if search_term is None:
+            search_term = ""
+        if isinstance(self.candidates, str) or not isinstance(self.candidates, Sequence):
+            raise _invalid("candidates", "invalid_type", "candidates must be a sequence")
+        frozen = tuple(self.candidates)
+        for item in frozen:
+            if not isinstance(item, CategoryCandidate):
+                raise _invalid("candidates", "invalid_candidate", "candidates must be CategoryCandidate")
+        searched_at = (
+            ensure_aware_datetime(self.searched_at, field="searched_at")
+            if self.searched_at is not None
+            else utc_now()
+        )
+        object.__setattr__(self, "search_term", search_term)
+        object.__setattr__(self, "candidates", frozen)
+        object.__setattr__(self, "searched_at", searched_at)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "search_term": self.search_term,
+            "candidates": [candidate.to_public() for candidate in self.candidates],
+            "searched_at": self.searched_at.isoformat(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryAttribute:
+    """官方类目属性（必填性 + 官方值域；``domain`` 为 None 表示自由值域）。
+
+    ``domain`` 只接受非空字符串元组：逐项原样保存（不 str() 强制转换、不 trim），
+    拒绝 bool/int/None/空串/纯空白/控制字符/首尾空白/重复项（官方值域不允许重复
+    枚举）。
+    """
+
+    attribute_id: str
+    required: bool = False
+    domain: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "attribute_id",
+            clean_identity_token(self.attribute_id, field="attribute_id"),
+        )
+        if not isinstance(self.required, bool):
+            raise _invalid("required", "not_a_bool", "required must be a bool")
+        object.__setattr__(self, "domain", _normalize_domain_items(self.domain))
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "attribute_id": self.attribute_id,
+            "required": self.required,
+            "domain": list(self.domain) if self.domain is not None else None,
+        }
+
+
+def _normalize_domain_items(value: Any) -> tuple[str, ...] | None:
+    """严格归一属性值域（镜像 S6-01）：None=自由值；序列必须非空且逐项为原样
+    非空字符串；拒绝 bool/int/None/空串/纯空白/控制字符/首尾空白/重复项。"""
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise _invalid("domain", "not_a_sequence", "domain must be a sequence or None")
+    items = tuple(value)
+    if not items:
+        raise _invalid("domain", "empty", "domain must not be empty when provided")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, str):
+            raise _invalid("domain", "not_a_string", "domain values must be plain strings")
+        if not item:
+            raise _invalid("domain", "empty_value", "domain values must not be empty")
+        if item != item.strip() or not item.strip():
+            raise _invalid(
+                "domain", "invalid_value", "domain values must not carry leading/trailing whitespace"
+            )
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in item):
+            raise _invalid("domain", "control_characters", "domain values must not contain control characters")
+        if item in seen:
+            raise _invalid("domain", "duplicate_value", "domain values must not repeat")
+        seen.add(item)
+        normalized.append(item)
+    return tuple(normalized)
+
+
+@dataclass(frozen=True, slots=True)
+class AttributeSchemaResult:
+    """目标类目的属性 Schema 实时查询结果（官方必填属性/值域）。"""
+
+    category_id: str
+    attributes: tuple[CategoryAttribute, ...]
+    retrieved_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        category_id = clean_identity_token(self.category_id, field="category_id")
+        if isinstance(self.attributes, str) or not isinstance(self.attributes, Sequence):
+            raise _invalid("attributes", "invalid_type", "attributes must be a sequence")
+        frozen = tuple(self.attributes)
+        for item in frozen:
+            if not isinstance(item, CategoryAttribute):
+                raise _invalid("attributes", "invalid_attribute", "attributes must be CategoryAttribute")
+        retrieved_at = (
+            ensure_aware_datetime(self.retrieved_at, field="retrieved_at")
+            if self.retrieved_at is not None
+            else utc_now()
+        )
+        object.__setattr__(self, "category_id", category_id)
+        object.__setattr__(self, "attributes", frozen)
+        object.__setattr__(self, "retrieved_at", retrieved_at)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "category_id": self.category_id,
+            "attributes": [attribute.to_public() for attribute in self.attributes],
+            "retrieved_at": self.retrieved_at.isoformat(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Preflight 结果
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightItemResult:
+    """Preflight 的单项检查结果（可定位到 SKU；V2 12.3/13.5）。"""
+
+    ok: bool
+    check: str
+    internal_sku: str | None = None
+    message: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.ok, bool):
+            raise _invalid("ok", "not_a_bool", "ok must be a bool")
+        object.__setattr__(self, "check", clean_identity_token(self.check, field="check"))
+        object.__setattr__(
+            self,
+            "internal_sku",
+            clean_identity_token(self.internal_sku, field="internal_sku")
+            if self.internal_sku is not None
+            else None,
+        )
+        object.__setattr__(
+            self,
+            "message",
+            clean_optional_free_text(self.message, field="message", max_length=2000),
+        )
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "check": self.check,
+            "internal_sku": self.internal_sku,
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightResult:
+    """最终 Preflight 结果（不可变；``ok`` 要求全部单项通过且已实时执行）。"""
+
+    items: tuple[PreflightItemResult, ...]
+    performed_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.items, str) or not isinstance(self.items, Sequence):
+            raise _invalid("items", "invalid_type", "items must be a sequence")
+        frozen = tuple(self.items)
+        for item in frozen:
+            if not isinstance(item, PreflightItemResult):
+                raise _invalid("items", "invalid_item", "items must be PreflightItemResult")
+        if not frozen:
+            raise _invalid("items", "empty", "preflight items must not be empty")
+        performed_at = (
+            ensure_aware_datetime(self.performed_at, field="performed_at")
+            if self.performed_at is not None
+            else utc_now()
+        )
+        object.__setattr__(self, "items", frozen)
+        object.__setattr__(self, "performed_at", performed_at)
+
+    @property
+    def ok(self) -> bool:
+        return all(item.ok for item in self.items)
+
+    @property
+    def failed_items(self) -> tuple[PreflightItemResult, ...]:
+        return tuple(item for item in self.items if not item.ok)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "items": [item.to_public() for item in self.items],
+            "performed_at": self.performed_at.isoformat(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 写操作结果
+# ---------------------------------------------------------------------------
+
+
+def _normalize_member_external_map(value: Mapping[str, str]) -> Mapping[str, str]:
+    if not isinstance(value, Mapping):
+        raise _invalid("external_variant_ids", "not_a_mapping", "must be a mapping")
+    result: dict[str, str] = {}
+    for key, item in value.items():
+        member_key = clean_identity_token(key, field="external_variant_ids")
+        result[member_key] = clean_identity_token(item, field="external_variant_ids")
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class ListingPublishResult:
+    """渠道发布成功结果（不可变；外部 ID 回填源）。"""
+
+    external_listing_id: str
+    external_variant_ids: Mapping[str, str]
+    platform_status: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "external_listing_id",
+            clean_identity_token(self.external_listing_id, field="external_listing_id"),
+        )
+        object.__setattr__(
+            self,
+            "external_variant_ids",
+            _normalize_member_external_map(self.external_variant_ids),
+        )
+        object.__setattr__(
+            self,
+            "platform_status",
+            clean_identity_token(self.platform_status, field="platform_status")
+            if self.platform_status is not None
+            else None,
+        )
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "external_listing_id": self.external_listing_id,
+            "external_variant_ids": dict(self.external_variant_ids),
+            "platform_status": self.platform_status,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ListingUpdateResult:
+    """渠道更新成功结果（不可变）。"""
+
+    external_listing_id: str
+    platform_status: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "external_listing_id",
+            clean_identity_token(self.external_listing_id, field="external_listing_id"),
+        )
+        object.__setattr__(
+            self,
+            "platform_status",
+            clean_identity_token(self.platform_status, field="platform_status")
+            if self.platform_status is not None
+            else None,
+        )
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "external_listing_id": self.external_listing_id,
+            "platform_status": self.platform_status,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 状态 / Listing 只读查询结果
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ListingStatusResult:
+    """渠道侧 Listing 状态只读查询结果（Observed Snapshot 数据来源）。
+
+    - ``found``：渠道上是否仍存在该 Listing（外部删除 → False）。
+    - ``values``：观测到的渠道状态展示字段（int/str 标量）。
+    - ``observed_at``：查询时间。本结果不写回本地（V2 12.6）。
+    """
+
+    found: bool
+    external_listing_id: str
+    observed_at: datetime | None = None
+    values: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.found, bool):
+            raise _invalid("found", "not_a_bool", "found must be a bool")
+        external_listing_id = clean_identity_token(
+            self.external_listing_id, field="external_listing_id"
+        )
+        observed_at = (
+            ensure_aware_datetime(self.observed_at, field="observed_at")
+            if self.observed_at is not None
+            else utc_now()
+        )
+        values = normalize_scalar_mapping(self.values or {}, field="values")
+        for key, item in values.items():
+            if isinstance(item, bool) or not isinstance(item, (int, str)):
+                raise _invalid("values", "unsupported_value", "observed values must be int or str")
+        object.__setattr__(self, "found", self.found)
+        object.__setattr__(self, "external_listing_id", external_listing_id)
+        object.__setattr__(self, "observed_at", observed_at)
+        object.__setattr__(self, "values", values)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "found": self.found,
+            "external_listing_id": self.external_listing_id,
+            "observed_at": self.observed_at.isoformat(),
+            "values": dict(self.values),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 输入读面（Protocol；字段名与 S6-01 冻结合同逐一对应）
+# ---------------------------------------------------------------------------
+
+_MERCADO_LIBRE_TOKEN = "mercado_libre"
+_LISTING_MODE_WITH_VARIATIONS = "one_listing_with_variations"
+_LISTING_MODE_PER_SKU = "one_listing_per_sku"
+
+
+def token_value(value: object) -> str:
+    """把 StrEnum/Enum/str 归一为精确字符串 token（不 strip/不归一大小写）。"""
+    if isinstance(value, str):
+        return value
+    if hasattr(value, "value") and isinstance(getattr(value, "value"), str):
+        return getattr(value, "value")
+    raise _invalid("token", "invalid_type", "token must be a string or enum")
+
+
+def is_mercado_libre(value: object) -> bool:
+    return token_value(value) == _MERCADO_LIBRE_TOKEN
+
+
+@runtime_checkable
+class ChannelAccountView(Protocol):
+    """``commerce_ops`` ``ChannelAccount`` 读面（Adapter 只读这些字段）。"""
+
+    channel: object
+    channel_account_key: str
+    display_name: str
+    credential_ref: str
+    status: object
+    config_profile: Mapping[str, Any] | None
+    created_at: datetime | None
+
+
+@runtime_checkable
+class ListingContentView(Protocol):
+    """``commerce_ops`` ``ListingContent`` 读面。"""
+
+    category_id: str
+    title: str
+    description: str
+    attributes: Mapping[str, str] | None
+    catalog_snapshot_hash: str | None
+
+
+@runtime_checkable
+class PlanMemberView(Protocol):
+    """``commerce_ops`` ``PlanMember`` 读面。"""
+
+    internal_sku: str
+    variant_key: str
+    price_clp: int
+    publish_quantity: int
+    units_per_sale: int
+    seller_sku: str | None
+
+
+@runtime_checkable
+class ListingPlanView(Protocol):
+    """``commerce_ops`` ``ListingPlan`` 读面（Adapter 只读这些字段）。"""
+
+    plan_id: str
+    channel: object
+    channel_account_key: str
+    product_key: str
+    source_revision_id: str
+    listing_mode: object
+    members: Sequence[Any]
+    content: Any
+    account_config_snapshot: Mapping[str, Any] | None
+    adapter_version: str
+    rules_version: str
+    schema_version: str
+    hero_version_refs: Sequence[str]
+
+
+@runtime_checkable
+class ListingMemberView(Protocol):
+    """``commerce_ops`` ``ListingMember`` 读面。"""
+
+    member_key: str
+    product_key: str
+    variant_key: str
+    internal_sku: str
+    seller_sku: str | None
+    external_variant_id: str | None
+
+
+@runtime_checkable
+class ChannelListingView(Protocol):
+    """``commerce_ops`` ``ChannelListing`` 读面。"""
+
+    listing_key: str
+    channel: object
+    channel_account_key: str
+    listing_mode: object
+    members: Sequence[Any]
+    product_key: str
+    external_listing_id: str | None
+    lifecycle_status: object
+
+
+@runtime_checkable
+class FrozenPayloadView(Protocol):
+    """``commerce_ops`` ``FrozenPayload`` 读面（Adapter 只读字节与版本元数据）。"""
+
+    payload_bytes: bytes
+    payload_schema_version: str

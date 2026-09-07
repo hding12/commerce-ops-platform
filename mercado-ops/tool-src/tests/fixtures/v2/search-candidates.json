@@ -1,0 +1,20 @@
+[
+  {
+    "domain_id": "MLC-PONCHOS",
+    "category_id": "MLC412051",
+    "category_name": "Ponchos",
+    "path_from_root": ["Vestuario y Calzado", "Abrigos", "Chalecos, Sweaters y Cardigans", "Ponchos"]
+  },
+  {
+    "domain_id": "MLC-CHAQUETAS",
+    "category_id": "MLC111111",
+    "category_name": "Chaquetas de lana",
+    "path_from_root": ["Vestuario y Calzado", "Abrigos", "Chaquetas"]
+  },
+  {
+    "domain_id": "MLC-HOMBRE",
+    "category_id": "MLA4084",
+    "category_name": "Camisas",
+    "path_from_root": ["Ropa", "Camisas"]
+  }
+]

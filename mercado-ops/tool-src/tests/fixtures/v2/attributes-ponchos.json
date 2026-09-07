@@ -1,0 +1,67 @@
+[
+  {
+    "id": "BRAND",
+    "name": "Marca",
+    "value_type": "list",
+    "tags": {"required": true, "allow_variations": false, "read_only": false},
+    "values": [{"id": "5891", "name": "Generica"}]
+  },
+  {
+    "id": "MODEL",
+    "name": "Modelo",
+    "value_type": "string",
+    "tags": {"required": true, "allow_variations": false, "read_only": false},
+    "values": []
+  },
+  {
+    "id": "GENDER",
+    "name": "Genero",
+    "value_type": "list",
+    "tags": {"required": true, "allow_variations": false, "read_only": false},
+    "values": [
+      {"id": "6716", "name": "Hombre"},
+      {"id": "6717", "name": "Mujer"},
+      {"id": "6719", "name": "Unisex"},
+      {"id": "371795", "name": "Bebes"},
+      {"id": "371818", "name": "Ninos"},
+      {"id": "371820", "name": "Ninas"}
+    ]
+  },
+  {
+    "id": "COLOR",
+    "name": "Color",
+    "value_type": "list",
+    "tags": {"required": false, "allow_variations": true, "variation_attribute": true},
+    "values": [
+      {"id": "51993", "name": "Rojo"},
+      {"id": "52049", "name": "Negro"},
+      {"id": "52028", "name": "Azul"},
+      {"id": "283161", "name": "Azul marino"}
+    ]
+  },
+  {
+    "id": "SIZE",
+    "name": "Talla",
+    "value_type": "list",
+    "tags": {"required": true, "allow_variations": true, "variation_attribute": true},
+    "values": [
+      {"id": "44939", "name": "M"},
+      {"id": "44941", "name": "L"},
+      {"id": "44943", "name": "XL"}
+    ]
+  },
+  {
+    "id": "ITEM_CONDITION",
+    "name": "Condicion del item",
+    "value_type": "list",
+    "tags": {"required": true, "read_only": true, "fixed": true},
+    "values": [{"id": "2230284", "name": "Nuevo"}]
+  },
+  {
+    "id": "COMPOSITION",
+    "name": "Composicion",
+    "value_type": "string",
+    "tags": {"required": false},
+    "values": []
+  }
+]

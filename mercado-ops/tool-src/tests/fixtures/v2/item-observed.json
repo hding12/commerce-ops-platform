@@ -1,0 +1,51 @@
+{
+  "id": "MLC0000000000",
+  "site_id": "MLC",
+  "title": "Poncho Andino Alpaca",
+  "category_id": "MLC412051",
+  "price": 19990,
+  "currency_id": "CLP",
+  "available_quantity": 1,
+  "condition": "new",
+  "status": "paused",
+  "sub_status": ["paused_by_seller"],
+  "permalink": "https://articulo.mercadolibre.cl/MLC-0000000000-poncho-andino-alpaca-_JM",
+  "thumbnail": "https://http2.mlstatic.com/D-pid-rojo-1-O.jpg",
+  "listing_type_id": "gold_pro",
+  "seller_id": 912345678,
+  "pictures": [
+    {"id": "pid-rojo-1", "quality": "", "url": "https://http2.mlstatic.com/D-pid-rojo-1-O.jpg"},
+    {"id": "pid-negro-1", "quality": "", "url": "https://http2.mlstatic.com/D-pid-negro-1-O.jpg"}
+  ],
+  "attributes": [
+    {"id": "BRAND", "value_name": "Generica", "value_id": "5891"},
+    {"id": "MODEL", "value_name": "Poncho Alpaca"},
+    {"id": "GENDER", "value_name": "Hombre", "value_id": "6716"},
+    {"id": "SELLER_PACKAGE_WIDTH", "value_name": "29 cm", "value_struct": {"number": 29, "unit": "cm"}},
+    {"id": "SELLER_PACKAGE_LENGTH", "value_name": "5 cm", "value_struct": {"number": 5, "unit": "cm"}},
+    {"id": "SELLER_PACKAGE_HEIGHT", "value_name": "31 cm", "value_struct": {"number": 31, "unit": "cm"}},
+    {"id": "SELLER_PACKAGE_WEIGHT", "value_name": "190 g", "value_struct": {"number": 190, "unit": "g"}}
+  ],
+  "variations": [
+    {
+      "id": 9000012345,
+      "attribute_combinations": [
+        {"id": "COLOR", "value_name": "Rojo", "value_id": "51993"},
+        {"id": "SIZE", "value_name": "M", "value_id": "44939"}
+      ],
+      "available_quantity": 5,
+      "price": 19990,
+      "picture_ids": ["pid-rojo-1", "pid-rojo-2"]
+    },
+    {
+      "id": 9000012346,
+      "attribute_combinations": [
+        {"id": "COLOR", "value_name": "Negro", "value_id": "52049"},
+        {"id": "SIZE", "value_name": "M", "value_id": "44939"}
+      ],
+      "available_quantity": 5,
+      "price": 19990,
+      "picture_ids": ["pid-negro-1", "pid-negro-2"]
+    }
+  ]
+}
