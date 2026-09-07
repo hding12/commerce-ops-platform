@@ -1,0 +1,201 @@
+{% extends "base.html" %}
+{% block title %}库存与成本{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/inventory.css" />{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">库存与成本</span>
+  </nav>
+
+  {# 页面壳根节点：只透出商品 key 与当前任务区；JS/API 载入动态内容前绝不伪造事实。 #}
+  <div id="inventory-workspace" class="inventory-workspace"
+       data-product-key="{{ product_key }}" data-section="inventory">
+
+    {# ---- 商品身份栏：商品详情各任务区共用；初始为明确的“载入中”骨架 ---- #}
+    <header id="product-identity" class="product-identity" aria-label="商品身份" aria-busy="true">
+      <div id="product-cover" class="identity-cover" role="img" aria-label="后台识别封面缩略图">
+        <span class="cover-title">识别封面</span>
+        <span class="cover-state">正在载入…</span>
+      </div>
+      <div class="identity-main">
+        <p class="identity-kicker">库存与成本管理</p>
+        <h1 id="product-name" class="identity-name">正在载入商品名称…</h1>
+        <dl id="product-meta" class="identity-meta">
+          <div class="meta-cell"><dt>状态</dt><dd>正在载入…</dd></div>
+          <div class="meta-cell"><dt>类型</dt><dd>正在载入…</dd></div>
+          <div class="meta-cell"><dt>Revision</dt><dd>正在载入…</dd></div>
+        </dl>
+        <ul id="product-stats" class="identity-stats" aria-label="款式、变体与在库 SKU 统计">
+          <li class="stat-cell"><span class="stat-label">款式</span><strong class="stat-value">载入中</strong></li>
+          <li class="stat-cell"><span class="stat-label">变体</span><strong class="stat-value">载入中</strong></li>
+          <li class="stat-cell"><span class="stat-label">在库 SKU</span><strong class="stat-value">载入中</strong></li>
+        </ul>
+        <p class="identity-note muted">载入完成后，本栏动态内容将按商品原语言（es-CL）显示。</p>
+        <p id="inventory-live-status" class="live-status" role="status" aria-live="polite">正在载入商品库存与成本状态…</p>
+      </div>
+    </header>
+
+    <div id="inventory-alert" class="alert alert-error" role="alert" hidden></div>
+
+    {% if not can_write %}
+    <div class="notice notice-readonly" role="note">
+      <p><strong>只读查看</strong>：当前为「{{ role_label }}」角色，仅可浏览库存与成本、
+        查看历史与渠道占用；本页不提供入库、出库、盘点、成本录入或重分配入口，授权仍
+        以后端为准。</p>
+    </div>
+    {% endif %}
+
+    <div class="inventory-layout">
+      {# ---- 分组侧栏（V2 信息架构）：商品 / 图片 / 运营 / 记录 ---- #}
+      <nav class="side-nav" aria-label="商品详情分区导航">
+        <div class="side-group">
+          <h2 class="side-group-title">商品</h2>
+          <ul class="side-list">
+            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">商品资料<span class="soon-tag">后续开放</span></span></li>
+            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">款式与变体<span class="soon-tag">后续开放</span></span></li>
+            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">商品属性<span class="soon-tag">后续开放</span></span></li>
+          </ul>
+        </div>
+        <div class="side-group">
+          <h2 class="side-group-title">图片</h2>
+          <ul class="side-list">
+            <li><a class="side-link" href="/products/{{ product_key }}/media/gallery">素材库</a></li>
+            <li><a class="side-link" href="/products/{{ product_key }}/media/detail">详情图</a></li>
+            <li><a class="side-link" href="/products/{{ product_key }}/media/hero">主图版本</a></li>
+          </ul>
+        </div>
+        <div class="side-group">
+          <h2 class="side-group-title">运营</h2>
+          <ul class="side-list">
+            <li><a class="side-link is-active" href="/products/{{ product_key }}/inventory"
+                   aria-current="page">库存与成本</a></li>
+            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">渠道上架<span class="soon-tag">后续开放</span></span></li>
+          </ul>
+        </div>
+        <div class="side-group">
+          <h2 class="side-group-title">记录</h2>
+          <ul class="side-list">
+            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">版本记录<span class="soon-tag">后续开放</span></span></li>
+            <li><a class="side-link" href="/products/{{ product_key }}/media/diagnostics">诊断</a></li>
+          </ul>
+        </div>
+      </nav>
+
+      {# ---- 库存与成本任务区（单区；内部为若干子区块） ---- #}
+      <div class="inventory-sections">
+        <section id="panel-inventory" class="section-panel" data-section="inventory"
+                 aria-labelledby="inventory-title" aria-current="page">
+          <header class="panel-head">
+            <h2 id="inventory-title">库存与成本</h2>
+            <p class="panel-desc muted">按 SKU 维护本商品的总库存、渠道占用与采购成本：
+              可执行<span class="term">商品入库</span>、<span class="term">商品出库</span>与
+              <span class="term">库存盘点</span>，分别查看库存与成本历史，并在发布占用被阻断
+              （BLOCKED）时获得修复提示。缺采购成本只作提示，不阻断库存操作；本页不显示
+              渠道售价。</p>
+          </header>
+
+          {# ---- 概览 ---- #}
+          <section class="block" aria-labelledby="inventory-summary-title">
+            <h3 id="inventory-summary-title" class="block-title">概览</h3>
+            <ul id="summary-chips" class="chip-list" aria-label="库存概览统计">
+              <li class="chip"><span class="chip-label">SKU 数</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">商品总库存</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">占用</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">剩余可发布</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">缺成本 SKU</span><strong class="chip-value">载入中</strong></li>
+            </ul>
+          </section>
+
+          {# ---- BLOCKED 修复提示（动态；无计划缺口时明确空态） ---- #}
+          <section class="block" aria-labelledby="blocked-title">
+            <h3 id="blocked-title" class="block-title block-title-risk">被阻断的渠道计划（BLOCKED）</h3>
+            <p class="hint muted">当渠道发布占用超过总库存时，受影响计划进入 BLOCKED。逐计划给出
+              总库存、确认占用、不确定占用、剩余、本计划需要与缺口；可先为本 SKU 增加库存，
+              或到渠道上架工具调整发布数量 / 取消计划后重新发布。以下状态实时来自服务端。</p>
+            <ul id="blocked-list" class="blocked-list" aria-live="polite">
+              <li class="state-line muted">正在载入 BLOCKED 计划…</li>
+            </ul>
+          </section>
+
+          {# ---- SKU 库存与成本明细表 ---- #}
+          <section class="block" aria-labelledby="sku-title">
+            <h3 id="sku-title" class="block-title">SKU 库存与成本明细</h3>
+            <p class="hint muted">总库存 = 当前在库；确认占用与不确定占用来自渠道发布；剩余可发布 =
+              总库存 − 确认占用 − 不确定占用（不足时为 0 并进入 BLOCKED）。库存与成本内容为
+              商品原语言（es-CL），操作说明为中文。选择一行可展开对应 SKU 的库存 / 成本历史。</p>
+            <div class="table-scroll">
+              <table id="sku-table" class="sku-table">
+                <thead>
+                  <tr>
+                    <th scope="col">缩略图</th>
+                    <th scope="col">Variant · SKU</th>
+                    <th scope="col" class="num">总库存</th>
+                    <th scope="col" class="num">确认占用</th>
+                    <th scope="col" class="num">不确定占用</th>
+                    <th scope="col" class="num">剩余可发布</th>
+                    <th scope="col" class="num">当前采购成本</th>
+                    <th scope="col">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="sku-rows" aria-live="polite">
+                  <tr><td colspan="8" class="state-line muted">正在载入 SKU 明细…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {# ---- 库存操作（入库 / 出库 / 盘点 / 成本；表单由 JS 按角色与能力渲染） ---- #}
+          <section id="entry-region" class="block action-block" aria-labelledby="entry-title" hidden>
+            <h3 id="entry-title" class="block-title">库存操作</h3>
+            <p class="hint muted">操作类型：<span class="term">商品入库</span>（收货增加库存）、
+              <span class="term">商品出库</span>（发出减少库存）、<span class="term">库存盘点</span>
+              （以实盘数为准校正账面）与成本录入。盘点提交前实时显示系统数、实盘数、增减差额与
+              调整后数量；原因必填。提交期间按钮禁用，成功/失败状态以服务端返回为准。</p>
+            <div id="entry-body"></div>
+            <p id="entry-status" class="entry-status" role="status" aria-live="polite"></p>
+          </section>
+
+          {# ---- 历史：库存历史与成本历史清晰分区 ---- #}
+          <section class="block" aria-labelledby="history-title">
+            <h3 id="history-title" class="block-title" tabindex="-1">历史</h3>
+            <p class="hint muted">选择一个 SKU 后查看：库存历史为逐笔商品入库 / 商品出库 / 盘点 /
+              重分类等流水（只读）；成本历史为逐笔采购成本记录，最新设为“当前”的行作为当前参考。
+              历史只读展示，不在此编辑。</p>
+            <div class="history-grid">
+              <section class="history-col" aria-labelledby="stock-history-title">
+                <h4 id="stock-history-title" class="history-col-title">库存历史</h4>
+                <ul id="stock-history" class="history-list" aria-live="polite">
+                  <li class="state-line muted">正在载入库存流水…</li>
+                </ul>
+              </section>
+              <section class="history-col" aria-labelledby="cost-history-title">
+                <h4 id="cost-history-title" class="history-col-title">成本历史</h4>
+                <ul id="cost-history" class="history-list" aria-live="polite">
+                  <li class="state-line muted">正在载入成本记录…</li>
+                </ul>
+              </section>
+            </div>
+          </section>
+
+          {# ---- 重分配（先减后增；目标账号数量审核 + 一次确认） ---- #}
+          <section id="reallocation-region" class="block action-block" aria-labelledby="realloc-title">
+            <h3 id="realloc-title" class="block-title">渠道发布重分配</h3>
+            <p class="hint muted">在同一 SKU 的渠道发布账号之间安全调整发布数量：系统先减少超出目标
+              的账号（减量失败或状态未知时立即停止，原占用保留），再增加目标账号。运行中的步骤在
+              后台推进，本页如实展示当前状态（执行中 / 成功 / 失败 / 未知 / 需复核），不把未知
+              状态当作成功。确认前必须勾选并核对下方“先减后增”审核摘要；提交按钮只出现一次，
+              提交期间不可重复点击。</p>
+            <div id="realloc-host"></div>
+            <div id="realloc-review"></div>
+            <p id="realloc-result" class="entry-status" role="status" aria-live="polite"></p>
+          </section>
+        </section>
+      </div>
+    </div>
+  </div>
+{% endblock %}
+{% block scripts %}
+  {# S5-03B：库存与成本页经 base.html scripts block 引用随包本地 ES Module；无内联
+     脚本、无外部资源。页面壳不含任何原生按钮/输入框，写控件由模块按角色与能力渲染。 #}
+  <script type="module" src="/static/js/inventory.js"></script>
+{% endblock %}
