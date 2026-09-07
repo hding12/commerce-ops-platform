@@ -466,6 +466,34 @@ out.heroThrows = {
     { hero_version_id: "h-1", variant_id: "v-1" })),
 };
 
+// ---- Hero 版本名称规则（V2 10.3 / require_hero_version_name；后端仍为权威） ----
+out.nameRule = {
+  okCn: m.validateHeroVersionName("秋冬首版主图"),
+  okEn: m.validateHeroVersionName("Hero-2"),
+  okMix: m.validateHeroVersionName("秋冬2026_主"),
+  okBoundary60: m.validateHeroVersionName("a".repeat(60)),
+  badSpace: m.validateHeroVersionName("秋冬 首版"),
+  badIdeographicSpace: m.validateHeroVersionName("秋冬\u3000首版"),
+  badNbsp: m.validateHeroVersionName("Hero\u00A0-2"),
+  badTab: m.validateHeroVersionName("Hero\t2"),
+  badParens: m.validateHeroVersionName("秋冬（副本）"),
+  badDot: m.validateHeroVersionName("v1.2"),
+  badColon: m.validateHeroVersionName("秋冬:2"),
+  bad61: m.validateHeroVersionName("a".repeat(61)),
+  badEmpty: m.validateHeroVersionName(""),
+  badType: m.validateHeroVersionName(null),
+};
+out.cloneSuggestion = {
+  normal: m.cloneNameSuggestion("首版"),
+  long: m.cloneNameSuggestion("a".repeat(60)),
+  empty: m.cloneNameSuggestion(""),
+  longIsValid: (() => {
+    const s = m.cloneNameSuggestion("a".repeat(60));
+    return s.length === 60 && m.validateHeroVersionName(s).ok;
+  })(),
+  normalIsValid: m.validateHeroVersionName(m.cloneNameSuggestion("秋冬首版主图")).ok,
+};
+
 // ---- 时间 / 字节 / 用途筛选 ----
 const t = new Date(2026, 8, 7, 12, 30, 5);
 out.fmtTime = m.formatCheckTime(t);
@@ -794,6 +822,50 @@ def test_js_api_error_zh_whitelist(facts: dict[str, Any]) -> None:
     assert err["fallback"] == "操作未完成，请稍后重试"
     assert err["reason"] == "csrf_missing"
     assert err["reasonMissing"] is None
+
+
+def test_js_hero_version_name_rule_and_suggestion(facts: dict[str, Any]) -> None:
+    """V2 10.3 名称规则：1-60 字符，仅 Unicode 字母 / 十进制数字 / - / _，
+    不允许任何空白；克隆默认建议必须合法（后端仍为权威）。"""
+    n = facts["nameRule"]
+    for key in ("okCn", "okEn", "okMix", "okBoundary60"):
+        assert n[key]["ok"] is True, key
+    # 各种空白（ASCII 空格 / 表意空格 / NBSP / 制表符）一律拒绝
+    for key in ("badSpace", "badIdeographicSpace", "badNbsp", "badTab"):
+        assert n[key]["ok"] is False, key
+        assert isinstance(n[key]["message"], str) and n[key]["message"]
+        assert "空格" in n[key]["message"]
+    # 非法符号（括号 / 点 / 冒号）拒绝
+    for key in ("badParens", "badDot", "badColon"):
+        assert n[key]["ok"] is False, key
+    # 61 字符拒绝并给出长度提示；空名与非法类型拒绝
+    assert n["bad61"]["ok"] is False and "60" in n["bad61"]["message"]
+    assert n["badEmpty"]["ok"] is False and "不能为空" in n["badEmpty"]["message"]
+    assert n["badType"]["ok"] is False
+    c = facts["cloneSuggestion"]
+    assert c["normal"] == "首版-2"
+    assert len(c["long"]) == 60          # 原名超长时截断并预留 -2 后缀
+    assert c["longIsValid"] is True
+    assert c["normalIsValid"] is True
+    assert c["empty"] == ""
+
+
+def test_media_js_hero_version_name_frontend_uses_same_rule() -> None:
+    """前端输入与示例全部符合同一名称规则：maxlength=60、无含空格/中文括号示例、
+    创建/重命名/克隆提交前都做同规则校验并给中文提示。"""
+    src = _code_only()
+    assert "HERO_VERSION_NAME_MAX" in src and "HERO_VERSION_NAME_RE" in src
+    assert "validateHeroVersionName" in src and "cloneNameSuggestion" in src
+    # 不再使用旧 120 上限、含空格/括号的示例、trim 后直接提交
+    assert 'maxlength: "120"' not in src
+    assert "（副本）" not in src
+    assert 'input.value.trim()' not in src
+    # 占位只放合法无空格名称；输入框统一 60 上限；创建与行内编辑器都先校验
+    assert "秋冬首版主图" in src
+    assert 'maxlength: String(HERO_VERSION_NAME_MAX)' in src
+    assert src.count("validateHeroVersionName(input.value)") >= 2
+    assert "不能包含任何空格" in src
+    assert "最多 60 个字符" in src
 
 
 def test_js_hero_status_actions_ready_readonly(facts: dict[str, Any]) -> None:

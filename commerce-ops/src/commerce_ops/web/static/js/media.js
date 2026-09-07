@@ -63,6 +63,11 @@ export const HERO_ACTIONS = Object.freeze([
   "remove_binding", "promote", "archive", "delete_draft",
 ]);
 
+//: Hero 版本名称规则（V2 10.3 / require_hero_version_name；后端仍为权威）：
+//: 1-60 字符，仅 Unicode 字母（含中文）/ 十进制数字 / - / _，不允许任何空白。
+export const HERO_VERSION_NAME_MAX = 60;
+export const HERO_VERSION_NAME_RE = /^[\p{L}\p{Nd}_-]{1,60}$/u;
+
 //: 通用条目 / 商品状态 token → 中文（未知 token 保留原文，不伪造翻译）。
 export const ITEM_STATUS_ZH = Object.freeze({
   active: "活动", archived: "已归档", inactive: "停用", draft: "草稿",
@@ -111,6 +116,35 @@ export function isOpaqueToken(value) {
 
 export function isSha256(value) {
   return typeof value === "string" && SHA256_RE.test(value);
+}
+
+//: Hero 版本名称前端同规则校验（后端仍为权威）：返回 {ok:true} 或 {ok:false, message}，
+//: message 为明确中文提示；校验不依赖 trim（任何空白都拒绝）。
+export function validateHeroVersionName(name) {
+  if (typeof name !== "string") {
+    return { ok: false, message: "版本名称格式无效，请重新输入。" };
+  }
+  if (name.length === 0) {
+    return { ok: false, message: "版本名称不能为空。" };
+  }
+  if (name.length > HERO_VERSION_NAME_MAX) {
+    return { ok: false, message: "版本名称最多 60 个字符，请缩短后重试。" };
+  }
+  if (!HERO_VERSION_NAME_RE.test(name)) {
+    return { ok: false, message: "版本名称只允许中英文等字母、数字、-、_，"
+      + "且不能包含任何空格。" };
+  }
+  return { ok: true, message: "" };
+}
+
+//: 克隆新草稿的默认名称建议：原名加“-2”（保证合法无空格；原名超过 58 字符时
+//: 截断预留后缀，仍符合 1-60 规则）。
+export function cloneNameSuggestion(name) {
+  const base = typeof name === "string" ? name : "";
+  if (!base) return "";
+  const maxBase = HERO_VERSION_NAME_MAX - 2; // 预留 "-2" 两个字符
+  const trimmed = base.length > maxBase ? base.slice(0, maxBase) : base;
+  return `${trimmed}-2`;
 }
 
 //: 受控媒体相对路径：只由 encodeURIComponent(product_key / sha256) 组成。
@@ -1697,17 +1731,18 @@ function renderHeroCreate(create, actives) {
     return;
   }
   const input = el("input", {
-    type: "text", class: "md-name-input", maxlength: "120",
-    placeholder: "版本名称（如：秋冬首版主图）",
+    type: "text", class: "md-name-input", maxlength: String(HERO_VERSION_NAME_MAX),
+    placeholder: "秋冬首版主图",
     style: "padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;"
       + "min-width:220px;",
   });
   const createBtn = button("创建草稿", "md-primary", async () => {
-    const name = input.value.trim();
-    if (!name) {
-      alertError("请先输入版本名称。");
+    const check = validateHeroVersionName(input.value);
+    if (!check.ok) {
+      alertError(check.message);
       return;
     }
+    const name = input.value;
     try {
       await enqueueWrite("创建草稿", async () => {
         await postHeroAction("create_draft", { version_name: name });
@@ -1724,6 +1759,9 @@ function renderHeroCreate(create, actives) {
   };
   input.addEventListener("keydown", enter);
   create.append(input, createBtn);
+  create.append(el("p", { class: "md-name-rule",
+    text: `名称规则：1-${HERO_VERSION_NAME_MAX} 字符，仅中英文等字母、数字、`
+      + "-、_，不能包含任何空格。" }));
   create.append(el("p", { class: "md-create-hint",
     text: `新建空草稿后将逐一为 ${actives.length} 个活动变体绑定主图并发布（READY）。` }));
 }
@@ -1806,8 +1844,8 @@ function renderHeroList(listEl) {
     }
     if (allowed.indexOf("clone_draft") !== -1) {
       actionsLine.append(button("克隆为新草稿", "", () => {
-        inlineEditor(row, version.version_name ? version.version_name + "（副本）"
-          : "", "克隆为新草稿", (name) => runHeroAction("clone_draft",
+        inlineEditor(row, cloneNameSuggestion(version.version_name),
+          "克隆为新草稿", (name) => runHeroAction("clone_draft",
           { source_version_id: version.hero_version_id, version_name: name },
           "克隆草稿"));
       }));
@@ -1826,23 +1864,23 @@ function formatVersionTime(version) {
   return formatCheckTime(new Date(t));
 }
 
-//: 行内名称输入（重命名 / 克隆共用）。
+//: 行内名称输入（重命名 / 克隆共用；与 create 同规则校验）。
 function inlineEditor(host, initial, confirmText, onSubmit) {
   const editor = el("div", { class: "md-inline-name" });
   const input = el("input", {
     type: "text", class: "md-name-input", value: initial,
-    maxlength: "120",
+    maxlength: String(HERO_VERSION_NAME_MAX),
     style: "padding:4px 6px;border:1px solid #cbd5e1;border-radius:6px;"
       + "min-width:200px;",
   });
   const ok = button(confirmText, "md-primary", () => {
-    const name = input.value.trim();
-    if (!name) {
-      alertError("名称不能为空。");
+    const check = validateHeroVersionName(input.value);
+    if (!check.ok) {
+      alertError(check.message);
       return;
     }
     ok.disabled = true;
-    onSubmit(name).finally(() => { ok.disabled = false; });
+    onSubmit(input.value).finally(() => { ok.disabled = false; });
   });
   const cancel = button("取消", "", () => editor.remove());
   input.addEventListener("keydown", (e) => {
