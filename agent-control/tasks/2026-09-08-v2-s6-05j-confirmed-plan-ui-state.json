@@ -1,0 +1,35 @@
+{
+  "task_id": "2026-09-08-v2-s6-05j-confirmed-plan-ui-state",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s6-05j-confirmed-plan-ui-state",
+  "objective": "修复 Listing Plan 确认成功后 Job 已显示但页首仍显示草稿、校验区仍显示旧值的前端投影不同步问题。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/tests/test_channel_frontend_contracts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/tests/fixtures/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s605j-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s605j-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_frontend_contracts.py commerce-ops/tests/test_channel_web_composition.py commerce-ops/tests/test_channel_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "确认成功响应返回 confirmed plan 后，立即以该服务端计划重绘页首身份、状态、更新时间与校验区；不得等用户刷新才把草稿改为已确认。",
+    "Job 面板、Submission/Job 跟踪与成功/失败终态逻辑保持不变；确认成功后保存和确认按钮继续隐藏，不能产生第二次确认。",
+    "库存校验失败分支仍保持草稿并即时显示校验原因；Viewer/Editor/Publisher 权限、幂等键、数值归一化和后端合同不变。",
+    "补充直接约束成功分支重绘顺序的前端合同测试；仅生成一个 allowlist 提交，不访问真实渠道或生产运行态。"
+  ]
+}
