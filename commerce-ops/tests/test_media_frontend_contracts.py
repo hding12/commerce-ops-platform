@@ -220,6 +220,43 @@ out.noop = {
   real: !m.moveNoop(0, 2),
   crossType: m.moveNoop("2", 2),
 };
+
+// ---- 激活即用触发 pointer 事件算落点（快速松手回归） ----
+// 模拟：pointerdown 后一次大位移的首次 pointermove 即激活会话，随后立即 pointerup。
+const mkDragSession = (fromIndex, x, y) => ({
+  card: {}, pointerId: 1, index: fromIndex, fromIndex,
+  startX: x, startY: y, active: false, lastK: null,
+});
+out.quickRelease = (() => {
+  const s = mkDragSession(0, 100, 50);
+  // 首次 pointermove 位移 ~260px：激活函数必须用“触发事件”坐标立即算落点
+  const after = m.activateDragOnMove(s, 360, 60, cards);
+  const move = m.settleDrag(after); // 立刻松手（无后续 pointermove）
+  return {
+    changed: after !== s,
+    active: after.active,
+    lastK: after.lastK,
+    lastKFromEvent: after.lastK === m.dropIndexAtPointer(360, cards, 0),
+    settle: move,
+  };
+})();
+out.quickReleaseShort = (() => {
+  const s = mkDragSession(1, 100, 50);
+  const after = m.activateDragOnMove(s, 102, 51, cards); // 位移 2px：未达阈值
+  return { changed: after !== s, active: after.active, lastK: after.lastK,
+           settle: m.settleDrag(after) };
+})();
+out.quickReleaseOwnSlot = (() => {
+  const s = mkDragSession(1, 100, 50);
+  const after = m.activateDragOnMove(s, 150, 300, cards); // 位移达标但落回原位
+  return { active: after.active, lastK: after.lastK,
+           settle: m.settleDrag(after) };
+})();
+out.quickReleaseNoRects = (() => {
+  const s = mkDragSession(0, 100, 50);
+  const after = m.activateDragOnMove(s, 360, 60, null); // 无卡片几何：不能定落点
+  return { changed: after !== s, active: after.active, settle: m.settleDrag(after) };
+})();
 const base = ["A", "B", "C", "D"];
 out.move = {
   toEnd: m.arrayMove(base, 0, 3),
@@ -606,6 +643,59 @@ def test_js_drop_index_front_back_cross_card(facts: dict[str, Any]) -> None:
     assert drop["clampedBeyondEnd"] == 3       # 最右端边界 → 队尾
     noop = facts["noop"]
     assert noop["same"] is True and noop["real"] is True and noop["crossType"] is True
+
+
+def test_js_quick_release_uses_trigger_event_for_drop(facts: dict[str, Any]) -> None:
+    """回归：首次 pointermove 跨过阈值时即用触发事件算落点，大位移后立即松手也可提交。"""
+    q = facts["quickRelease"]
+    # 激活由触发事件完成（返回新会话），且落点由该事件坐标算出（而非留空待后续 move）
+    assert q["changed"] is True
+    assert q["active"] is True
+    assert q["lastK"] == 3
+    assert q["lastKFromEvent"] is True
+    # 立刻松手（无后续 pointermove）也能得出待提交 move
+    assert q["settle"] == {"fromIndex": 0, "toIndex": 3}
+    # 短拖（<4px）不激活、不写
+    short = facts["quickReleaseShort"]
+    assert short["changed"] is False and short["active"] is False
+    assert short["lastK"] is None and short["settle"] is None
+    # 位移达标但落回原位：激活但不写
+    own = facts["quickReleaseOwnSlot"]
+    assert own["active"] is True and own["lastK"] == 1
+    assert own["settle"] is None
+    # 无卡片几何（rects 缺失）：无法定落点 → 不激活、不写（防御分支）
+    none = facts["quickReleaseNoRects"]
+    assert none["changed"] is False and none["active"] is False
+    assert none["settle"] is None
+
+
+def test_media_js_drag_wiring_feeds_trigger_event_into_activation() -> None:
+    """浏览器接线层：window pointermove 必须把触发事件坐标交给激活函数（防回归）。"""
+    src = _code_only()
+    assert "const onWindowMove = (ev) => {" in src
+    assert "activateDragOnMove(drag, ev.clientX, ev.clientY," in src
+    assert "drag = next" in src and "activateDragCapture(drag, commitMove)" in src
+    # 松手只经 settleDrag 决定是否写（lastK 为空 / 原位 → 不写）。
+    assert "const move = settleDrag(session)" in src
+
+
+def test_media_js_file_triggers_are_independent_buttons() -> None:
+    """文件触发控件：独立 type=button 触发隐藏 input；input 不嵌套在 label/button 内，
+    避免原生 label 转发与手动 click 的重复激活；拖拽排除按钮与输入。"""
+    src = _code_only()
+    # 三个文件触发点（详情替换 / 添加详情图 / Hero 上传绑定）都是 md-file-trigger 按钮
+    assert src.count('class: "md-file-trigger') >= 3
+    assert src.count("input.click()") == 3
+    # input 与按钮/标签解耦：不存在把 file input 嵌套进 label/button 的拼接
+    assert "label.append(input)" not in src
+    assert "button.append(input)" not in src
+    assert 'for: ""' not in src
+    # 拖拽起点排除隐藏输入与触发按钮
+    assert '".md-file-input, .md-file-trigger"' in src
+    # 每个触发按钮都在点击时先做 busy 守卫
+    assert src.count("if (isBusy()) {") >= 3
+    # 选文件后立即执行 + 完成后清空以允许重选同文件
+    assert src.count('input.value = ""') >= 3
 
 
 def test_js_array_move_and_rollback_snapshot(facts: dict[str, Any]) -> None:

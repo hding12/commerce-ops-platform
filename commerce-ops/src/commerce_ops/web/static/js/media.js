@@ -1214,25 +1214,27 @@ function renderDetailList(listEl, variant) {
       const input = el("input", {
         type: "file", accept: "image/jpeg,image/png,image/webp",
         class: "md-file-input", "aria-label": `替换第 ${i + 1} 张详情图`,
+        tabindex: "-1",
         style: "position:absolute;width:1px;height:1px;overflow:hidden;"
           + "clip:rect(0 0 0 0);",
       });
-      card.append(input);
-      const label = el("label", {
-        for: "", class: "md-replace-label", text: "替换",
-        style: "cursor:pointer;font-size:12px;color:#0e7490;"
-          + "padding:1px 6px;border:1px solid #bcd7e0;border-radius:4px;"
-          + "background:#fff;",
+      const replaceBtn = el("button", {
+        type: "button", class: "md-file-trigger md-replace-btn",
+        text: "替换",
+        "aria-label": `选择新文件替换第 ${i + 1} 张详情图（选后立即生效）`,
+        style: "font-size:12px;color:#0e7490;padding:1px 6px;"
+          + "border:1px solid #bcd7e0;border-radius:4px;background:#fff;"
+          + "cursor:pointer;line-height:normal;",
       });
-      label.addEventListener("click", (ev) => {
+      replaceBtn.addEventListener("click", () => {
         if (isBusy()) {
-          ev.preventDefault();
           alertError("上一操作仍在保存，请稍候再试");
-        } else {
-          input.click();
+          return;
         }
+        input.click();
       });
-      head.append(label);
+      head.append(replaceBtn);
+      card.append(input);
       input.addEventListener("change", () => {
         if (!input.files || input.files.length === 0) return;
         const file = input.files[0];
@@ -1294,6 +1296,38 @@ function optimisticViewFor(stateNow, variantId, shas) {
 
 let drag = null;
 
+//: 当前详情卡片几何（真实 DOM 调用；Node 测试注入等价 rects）。
+function detailCardRects() {
+  const listEl = document.getElementById("detail-list");
+  if (!listEl) return null;
+  const cards = Array.from(listEl.querySelectorAll(".md-media-card"));
+  if (cards.length === 0) return null;
+  return cards.map((c) => c.getBoundingClientRect());
+}
+
+//: 阈值触发（激活即用触发 pointer 事件算落点）：位移达标时把该事件坐标交给落点
+//: 计算并置 ``lastK``，保证“大位移后立即松手”也能提交；未达阈值或无法定落点则
+//: 返回原会话（不激活、不写）。Node 可确定性测试（快速松手回归）。
+export function activateDragOnMove(session, clientX, clientY, cardRects,
+  threshold = DRAG_THRESHOLD_PX) {
+  if (!session || session.active || !session.card) return session;
+  if (!dragReached(clientX - session.startX, clientY - session.startY,
+    threshold)) {
+    return session;
+  }
+  const k = dropIndexAtPointer(clientX, cardRects, session.fromIndex);
+  if (k == null) return session; // 无法确定落点：保持未激活（不写）
+  return Object.assign({}, session, { active: true, lastK: k });
+}
+
+//: 松手结算：只有激活、落点明确且真实换位才返回待写 move（短拖 / 原位不写）。
+export function settleDrag(session) {
+  if (!session || !session.active) return null;
+  if (session.lastK == null) return null;
+  if (moveNoop(session.fromIndex, session.lastK)) return null;
+  return { fromIndex: session.fromIndex, toIndex: session.lastK };
+}
+
 function bindCardDrag(card, head, body, index, sha, commitMove) {
   const onPointerDown = (e) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
@@ -1301,7 +1335,7 @@ function bindCardDrag(card, head, body, index, sha, commitMove) {
       alertError("上一操作仍在保存，请稍候再试");
       return;
     }
-    if (e.target.closest(".md-file-input, label.md-replace-label")) return;
+    if (e.target.closest(".md-file-input, .md-file-trigger")) return;
     const startX = e.clientX;
     const startY = e.clientY;
     const session = {
@@ -1316,10 +1350,11 @@ function bindCardDrag(card, head, body, index, sha, commitMove) {
     card.classList.add("md-drag-source");
     const onWindowMove = (ev) => {
       if (!drag || drag !== session || drag.active) return;
-      if (dragReached(ev.clientX - drag.startX, ev.clientY - drag.startY)) {
-        drag.active = true;
-        activateDragCapture(drag, commitMove);
-      }
+      const next = activateDragOnMove(drag, ev.clientX, ev.clientY,
+        detailCardRects());
+      if (next === drag) return; // 未达阈值 / 无法定落点
+      drag = next; // 触发事件已算出 lastK：激活即展示落点，快速松手可提交
+      activateDragCapture(drag, commitMove);
     };
     // 未激活（短拖 / 取消）时的结束处理；激活后由捕获目标处理 up/cancel。
     const onWindowUp = () => {
@@ -1353,7 +1388,10 @@ function bindCardDrag(card, head, body, index, sha, commitMove) {
 
 function activateDragCapture(session, commitMove) {
   const listEl = document.getElementById("detail-list");
-  if (!listEl) return;
+  if (!listEl) {
+    finishDrag(false);
+    return;
+  }
   const card = session.card;
   try {
     card.setPointerCapture(session.pointerId);
@@ -1381,12 +1419,11 @@ function activateDragCapture(session, commitMove) {
   };
   session.place = place;
   session.commit = commitMove;
-  session.lastK = null;
   const onCardMove = (ev) => {
     if (!drag || drag !== session || !drag.active) return;
     if (ev.pointerId !== session.pointerId) return;
-    const cs = Array.from(listEl.querySelectorAll(".md-media-card"));
-    const rects = cs.map((c) => c.getBoundingClientRect());
+    const rects = detailCardRects();
+    if (!rects) return;
     const k = dropIndexAtPointer(ev.clientX, rects, session.fromIndex);
     if (k == null) return;
     if (session.lastK !== k) {
@@ -1396,6 +1433,8 @@ function activateDragCapture(session, commitMove) {
   };
   session._cardMove = onCardMove;
   card.addEventListener("pointermove", onCardMove);
+  // 激活事件已算好落点（activateDragOnMove 置 lastK）：立即展示，等待松手。
+  if (session.lastK != null) session.place(session.lastK);
 }
 
 function finishDrag(write) {
@@ -1415,11 +1454,10 @@ function finishDrag(write) {
   } catch {
     /* 释放失败忽略 */
   }
-  if (!write || !session.active || !session.commit) return;
-  const k = session.lastK;
-  if (k == null || moveNoop(session.fromIndex, k)) return; // 短拖 / 无换位不写
-  // 快速松手（激活后立刻释放）由真实执行时的下标重算兜底，此处仍按本次几何提交。
-  session.commit(session.sha, session.fromIndex, k).catch(() => {
+  if (!write) return;
+  const move = settleDrag(session);
+  if (!move) return; // 短拖 / 无落点 / 落回原位：不写
+  session.commit(session.sha, move.fromIndex, move.toIndex).catch(() => {
     /* 错误已提示并回滚 */
   });
 }
@@ -1552,29 +1590,32 @@ function bindAddInput() {
     });
     return;
   }
-  // 容器形态：内部渲染一个 file input
+  // 容器形态：内部渲染隐藏 file input + 独立按钮（input 不嵌套在按钮/label 内，
+  // 避免原生 label 转发与手动 input.click 重复激活）。
   clearNode(addInput);
   const input = el("input", {
     type: "file", accept: "image/jpeg,image/png,image/webp",
     class: "md-file-input",
     "aria-label": "添加详情图",
+    tabindex: "-1",
     style: "position:absolute;width:1px;height:1px;overflow:hidden;"
       + "clip:rect(0 0 0 0);",
   });
   input.dataset.mdBound = "1";
-  const label = el("label", {
-    class: "md-add-label", text: "添加详情图",
+  const addBtn = el("button", {
+    type: "button", class: "md-file-trigger md-add-label",
+    text: "添加详情图",
+    "aria-label": "选择文件为当前变体添加详情图（选后立即上传追加）",
     style: "cursor:pointer;display:inline-block;padding:6px 12px;"
       + "border:1px dashed #0e7490;border-radius:6px;color:#0e7490;"
       + "background:#f0f9fb;",
   });
-  label.addEventListener("click", (ev) => {
+  addBtn.addEventListener("click", () => {
     if (isBusy()) {
-      ev.preventDefault();
       alertError("上一操作仍在保存，请稍候再试");
-    } else {
-      input.click();
+      return;
     }
+    input.click();
   });
   input.addEventListener("change", () => {
     const variant = currentVariant(state);
@@ -1583,8 +1624,7 @@ function bindAddInput() {
     input.value = "";
     addDetailImage(variant, file).catch(() => { /* 错误已提示 */ });
   });
-  label.append(input);
-  addInput.append(label);
+  addInput.append(addBtn, input);
 }
 
 function applyToAllClicked() {
@@ -1909,29 +1949,31 @@ function renderHeroEditor(editor, actives) {
       choices.append(choice);
     }
     section.append(choices);
-    // 上传后 set_binding
+    // 上传后 set_binding（隐藏 input + 独立按钮，input 不嵌套于按钮/label）。
     const upWrap = el("div", { class: "md-bind-upload",
       style: "margin-top:6px;" });
     const input = el("input", {
       type: "file", accept: "image/jpeg,image/png,image/webp",
       class: "md-file-input",
       "aria-label": `上传并绑定 ${v.label} 的主图`,
+      tabindex: "-1",
       style: "position:absolute;width:1px;height:1px;overflow:hidden;"
         + "clip:rect(0 0 0 0);",
     });
-    const upLabel = el("label", {
-      class: "md-upload-bind-label", text: "上传图片并绑定",
+    const upBtn = el("button", {
+      type: "button", class: "md-file-trigger md-upload-bind-label",
+      text: "上传图片并绑定",
+      "aria-label": `选择图片上传并绑定为 ${v.label} 的主图`,
       style: "cursor:pointer;display:inline-block;padding:4px 10px;"
         + "border:1px solid #cbd5e1;border-radius:6px;color:#334155;"
         + "background:#fff;font-size:13px;",
     });
-    upLabel.addEventListener("click", (ev) => {
+    upBtn.addEventListener("click", () => {
       if (isBusy()) {
-        ev.preventDefault();
         alertError("上一操作仍在保存，请稍候再试");
-      } else {
-        input.click();
+        return;
       }
+      input.click();
     });
     input.addEventListener("change", () => {
       if (!input.files || input.files.length === 0) return;
@@ -1939,8 +1981,7 @@ function renderHeroEditor(editor, actives) {
       input.value = "";
       uploadThenBind(version, v, file).catch(() => { /* 错误已提示 */ });
     });
-    upLabel.append(input);
-    upWrap.append(upLabel);
+    upWrap.append(upBtn, input);
     section.append(upWrap);
     editor.append(section);
   }
