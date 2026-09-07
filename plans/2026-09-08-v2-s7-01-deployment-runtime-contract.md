@@ -1,0 +1,401 @@
+# S7-01 部署运行态与统一 CLI / 一键部署包合同
+
+> 文档角色：Stage 7 S7-01（部署包）的**冻结接口与验收边界**。本文件只定义 S7-01 实现的无歧义接口、语义、退出码、目录/权限、幂等与回滚合同，不改变任何既有 V2 架构决策。
+>
+> 权威依据（冲突以它们为准）：
+> - `plans/2026-09-02-commerce-ops-platform-v2-design.md`（V2 权威设计：§2.1/2.2 架构与入口、§5.1/5.3 认证与用户、§16.1-16.4 网络拓扑/CLI、§17.3 enable-writes、§18.5 安全决策记录、§20 OAuth 对齐待办）
+> - `plans/2026-09-02-commerce-ops-platform-v2-implementation.md`（§10.1 S7-01：写入 `deploy/commerce-ops/`、`commerce-ops/src/commerce_ops/cli/`、部署 tests/docs）
+> - 根 `AGENTS.md` 与 `commerce-ops/AGENTS.md`、`plans/evidence/v2-global-progress.md`（现状与证据台账）
+>
+> 本文档不构成最终验收；严格验收由 Codex 在正式树执行。本文档写入路径仅 `plans/` 下本文件；本任务未读取 `commerce-ops/src/**`、`commerce-ops/tests/**`、`deploy/**`、正式运行态与 secrets（§7 列出实现首日须在正式树核对的基线）。
+
+## 0. 冻结范围与关键边界
+
+S7-01 交付物 = 生产组合 bootstrap + 统一 `commerce-ops` CLI（web serve / worker run / system status+doctor / user add+update+disable）+ 一键部署包（systemd 单元、Caddy 配置、生命周期命令、env/权限模板）+ 对应测试与最小运维文档。边界：
+
+- **冻结**：命令树与退出码；数据根三入口一致性；部署目录/用户/权限/单元；生命周期动词语义与幂等/回滚；Caddy 监听与可信身份 Header 合同；OAuth/渠道凭证边界；并行实现拆分与验收方式。
+- **不实现（本阶段）**：`backup/restore/db migrate` 正式命令（S7-02 合同）；`system enable-writes`（S7-05 Admin 人工动作）；S7-03 验收测试套件本身；正式数据迁移读取与安装（S7-04，需用户授权）。
+- **禁止**：读取/写入任何 secrets、token、`.env`、正式 `workspace/state`、订单/日志/媒体；执行任何真实安装、`systemctl` 真实变更、Caddy 真实变更、生产 API 调用；修改 s-ui 80/443/VPN；把测试 fixture/fake adapter/内存 Repository 当作生产默认装配。
+- CLI 只暴露已在本合同冻结的公共面；**公共导出面保持狭窄**（对齐既有 create_app 收紧导出面惯例），不把内部组合物/协议扩散为公共 API。
+
+## 1. 现状盘点：已存在组件与 S7-01 必须新增的生产 composition
+
+> 来源：`commerce-ops/AGENTS.md`（源码形态与冻结合同）、`plans/evidence/v2-global-progress.md` §3-§8（各 Stage 能力与组合方式）、`commerce-ops/pyproject.toml`（依赖与脚本面）、`agent-control/` 阶段任务记录（create_app 注入组与 worker 执行环合同）。本文档编制时受写/读边界限制未直接读 `commerce-ops/src`；带 ⚠ 项为必须由实现首日在正式树核对的符号/位置（§7）。
+
+### 1.1 已存在（复用，不重写）
+
+| 层 | 已存在能力 | 证据/角色 |
+| --- | --- | --- |
+| 合同 | 纯合同层：Capability/Role、ExecutionContext（source=web/cli/worker）、稳定 ErrorCode、Mutation/Revision/文件侧 Port、Repository Port | AGENTS.md §3 |
+| 配置 | `RuntimeConfig.from_env()`：只解析两个数据根 env、词法 fail-closed、默认 `MAINTENANCE_READ_ONLY`、不建目录/不触符号链接 | AGENTS.md §3.6 |
+| 存储 | Files 侧 `DataPaths`（真实布局/符号链接防护/原子写）、Revision/MediaBlob 实现；SQLite（迁移/事务、SKU 注册、库存 ledger、渠道 store、审计、系统状态与持久运行模式、用户相关存储 ⚠）；全局跨进程写锁；启动恢复（只完成既有 pending intent） | AGENTS.md §2/§3.7；台账 §3-§8 |
+| 写门禁 | `require_write_allowed(context, operation)` fail-closed + 显式 allowlist；`MAINTENANCE_READ_ONLY` 持久、重启不可绕过 | S1-05 合同、Stage 1 计划 |
+| Application | mutation/system/media/inventory(+allocation)/channel/intake/ai 服务与仓库服务；AI Provider/Profile（S3-02）、Proposal/Apply（S3-03）；渠道只读服务 `ChannelReadServices`、`ChannelAiSuggestionService`、`ChannelPlanChecksService` 已作为 concrete 服务接入 Web Protocol | 台账 §3-§8 |
+| Web | `create_app` 应用工厂：显式依赖注入、导入/构造零 env/数据根/网络/线程副作用、`GET /healthz`、单一安全中间件门禁（可信回环代理身份 + `X-Authenticated-User`、CSRF/Origin/Host、稳定错误 JSON）；可选服务组整组开关：Intake(API+页面+scheduler)、Media(六字段组)、Inventory、Channel(仓库/服务/API/页面+可注入 Worker factory)；缺省整组关闭、非法组合 fail-closed、页面与 API 同组同挂载 | S3-04a/S4-02g1/S4-03c/S5-03c/S6-05c 任务记录与台账 |
+| Worker | 单 Worker 渠道执行环：Submission/Update/Sync/Reconcile、冻结 payload、原子领取/租约/心跳、每 SKU 串行、不自动重试、崩溃 fail-safe 为 UNKNOWN、仅查平台对账后重试 | S6-04b 记录与台账 §8 |
+| Adapter | `adapters/channel` 桥把组合根 → mercado/paris 本地路径包显式接线（不经 shell/HTTP）；combo 依赖已入 pyproject | pyproject S6-03D 注释；台账 §8 |
+| 兼容入口 | 旧 console scripts：`product-core`、`mercado-ops`、`paris-ops`（另有 `oauth-callback`/`oauth-callback-deploy`，独立 HTTPS OAuth 服务）；`commerce-ops` 尚无 console script | 各 pyproject |
+| 既有 CLI 物 | `commerce_ops.cli` 包内已有 `product_v1_migration`（`python -m commerce_ops.cli.product_v1_migration` dry-run 入口，未注册 console script；S2-04C4）与 `cli/__init__.py`（内容需实现首日核对）；`commerce-ops` 尚无 console script | S2-04C4 任务记录 |
+
+### 1.2 S7-01 必须新增（缺口）
+
+1. **生产 composition（bootstrap）**：把既有 concrete 实现按生产默认装配为 web/worker 启动可用的服务图（语义见 §3.1/§3.2）。当前不存在"生产 bootstrap"——浏览器/测试的"真实 SQLite+Worker"组合属于 fixture 装配，`create_app` 只接受显式注入。**不得把测试 fixture、fake Adapter、内存/测试专用 composer（如测试 PlanPayloadComposer）引入生产默认装配**；生产默认装配只允许导入真实实现与渠道 Adapter 桥。
+2. **统一 `commerce-ops` CLI**：console script、命令树、退出码、env/数据根一致性解析（§3）。
+3. **web serve / worker run 进程入口**：长期进程、信号、单 Worker 约束、只读模式行为（§3.1/§3.2）。
+4. **system status / doctor**（只读，见 §3.3）与 **user add/update/disable**（见 §3.4；若用户写入存储当前缺 SQLite 表，写集需 Codex 先行批准新增 migration——§7 核对项 1）。
+5. **一键部署包**：目录/用户/权限、systemd 单元、Caddyfile 模板与渲染、env 模板、生命周期命令、回滚/幂等合同（§4/§5）。
+6. 相应测试与最小运维文档（含部署形态说明与风险记录锚点）。
+
+### 1.3 现状形态约束（不变量，实现必须保持）
+
+- `create_app` 的"显式注入 + 构造零副作用 + 缺省整组关闭 + 单一安全中间件门禁"不变；S7-01 新增的是**调用方**（bootstrap），不改 create_app 既有签名语义（如需扩展签名，必须走 Codex 审核并保持 None 缺省兼容）。
+- CLI/Web/Worker 共用同一套校验、Mutation、Revision、审计、幂等；CLI 不绕过 Application Layer、不直接操作 Repository/product.json/平台 API。
+- 公共导出面不扩张；web 层已收紧的根导出不变（仅既有 MediaApiServices 等公共组）。
+- 迁移器 `product_v1_migration` 的 `python -m` dry-run 入口保持可用（S7-02 依赖），S7-01 不得删除/改名/改其参数。
+
+## 2. 统一 CLI 合同
+
+### 2.1 入口与全局行为
+
+- console script：`commerce-ops = "commerce_ops.cli.main:main"`（在 `commerce-ops/pyproject.toml` 的 `[project.scripts]` 注册；该改动是 S7-01 对 pyproject 的唯一修改，与 uv.lock 一起由 CLI 骨架任务独占）。
+- 版本：`commerce-ops --version` 输出包版本；`-h/--help` 输出中文用法，退出码 0。
+- 交互输出语言：中文（人读文本走 stdout；诊断/错误走 stderr）。错误信息遵循既有公开错误模型：只含安全 message，不回显路径值、异常 repr、secret 样式内容。
+- 所有命令在启动时按需解析数据根（§2.3）。非部署环境（开发机）下 `deploy` 组命令给出明确中文错误并退出 1（未安装/非 root 不静默降级）。
+- CLI 是 Admin-only 维护入口：写操作审计 `actor=当前 OS/SSH 用户`、`source=cli`；不要求登录口令，身份信任基于 OS 用户 + 命令自带能力门槛（user/system/deploy 仅限 root 或显式授权用户，由实现按部署形态冻结检查，非 root 拒绝并退出 1）。
+
+### 2.2 命令树冻结
+
+S7-01 冻结下列树。`[S7-01]`=本阶段实现；`[预留]`=命名空间保留、本阶段不注册叶命令（避免出现"半实现"的可执行入口）；`[S7-02/05]`=由对应阶段在既有命名空间下新增叶命令（本阶段不得创建同名叶）。
+
+```text
+commerce-ops
+├── web serve                 [S7-01]  启动 FastAPI 生产服务（仅 127.0.0.1）
+├── worker run                [S7-01]  启动单 Worker 长驻进程
+├── system
+│   ├── status                [S7-01]  平台只读状态（模式/数据根/db/服务）
+│   ├── doctor                [S7-01]  平台只读诊断（check id 清单见 §3.3）
+│   └── enable-writes         [S7-05]  预留：本阶段不创建叶命令（S7-05 Admin 动作）
+├── user
+│   ├── add                   [S7-01]  新增用户（Caddy 认证 + SQLite 角色原子双写）
+│   ├── update                [S7-01]  改角色/密码/启用态
+│   └── disable               [S7-01]  禁用登录（保留记录，不删 htpasswd）
+├── deploy                    [S7-01]  一键部署/管理组（见 §4）
+│   ├── install / apply / status / restart / logs
+│   ├── update / doctor / uninstall
+│   └──（每组动词支持 --dry-run，见 §4.7）
+├── backup / restore / db migrate    [S7-02] 预留命名空间（S7-02 合同新增叶命令）
+└── product / intake / inventory / channel …  [预留]  运营型 Admin CLI 面，
+     当前运营主入口为 Web；本阶段不注册叶命令，避免与页面/既有兼容壳重复
+```
+
+- 说明：设计 §16.4 的统一 CLI 面（product/intake/inventory/channel account/channel listing/channel submission/backup/restore/db/doctor/worker/user/system）为覆盖意图；S7-01 按任务范围实现上表 `[S7-01]` 叶。`doctor`、`worker` 按设计为顶级子命令，但**本阶段冻结为 `system status/doctor` 与 `worker run` 的显式路径**（与 Codex 任务合同一致）；如后续需要顶级 `commerce-ops doctor/worker` 别名，走 Codex 审核，不在本阶段发明双路径。
+- `web` 与 `deploy` 组是 S7-01 相对设计 §16.4 列表的新增叶（web serve 供 systemd 与运维直启；deploy 供一键生命周期），与设计 §2.1/§16.1/实施计划 §10.1 一致，属 Codex 已授权 S7-01 范围；实现不得再新增任何其它顶层命令。
+
+### 2.3 退出码与输出约定（冻结）
+
+| 退出码 | 含义 | 适用 |
+| --- | --- | --- |
+| 0 | 成功 / 健康 / 无问题 | 全部命令；doctor/status 全绿 |
+| 1 | 运行态失败：业务失败、不健康、操作失败、Doctor 发现问题、单 Worker 约束冲突、非 root 执行特权命令 | 全部命令 |
+| 2 | 用法错误：未知命令/参数/非法选项值（argparse 标准） | 全部命令 |
+| 3 | 配置错误：env 缺失/非法/不一致、数据根路径防护违规、`PUBLIC_ADDR` 撞 80/443、部署 env 键不完整等导致命令无法运行 | 全部命令 |
+| 130/143 | SIGINT/SIGTERM（systemd 正常停止路径，不算错误） | web serve / worker run |
+
+补充约定：
+
+- 输出约定：正常结果 stdout；错误/诊断 stderr；`system status`、`system doctor`、`deploy status`、`deploy doctor` 支持 `--json`（schema 见 §3.3/§4.4），无 `--json` 时输出中文摘要。所有输出不包含：路径值（公开错误面）、secret 值/token、payload 正文、原始渠道响应敏感字段。
+- 退出码是机器合同，输出文本只作人读；监控只依赖退出码与 `--json`。
+- 未冻结的错误码含义不得新增；确有需要时由 Codex 在正式树统一修订本表后再实现。
+
+### 2.4 环境与数据根一致性
+
+- 沿用 `COMMERCE_OPS_DATA_ROOT` / `COMMERCE_OPS_SECRETS_ROOT`；任何需要数据根的命令先经 `RuntimeConfig.from_env()` 解析（缺失/空/非绝对/相同/嵌套/控制字符 → `configuration_error` → 退出 3，错误不含路径值）。
+- 三入口一致性：同机部署下 web 与 worker 的 systemd 单元共享同一 `EnvironmentFile`（§4.3），因此天然同一数据根/secrets 根；CLI 手工执行使用当前 shell env。`system doctor` 校验"web/worker 生效 env 与配置期望一致"（见 §3.3 check id `runtime_consistency`）。
+- 只读命令（status/doctor）不创建目录；`web serve`/`worker run` 首次启动允许幂等初始化数据根布局（显式 `DataPaths.initialize()`，不创建/写入 secrets 根）。
+
+## 3. 命令语义（S7-01 叶命令）
+
+### 3.1 web serve
+
+```
+commerce-ops web serve [--host 127.0.0.1] [--port 8000]
+```
+
+- 冻结语义：生产 Web 进程入口。绑定默认 `127.0.0.1:8000`；**只允许回环地址**（`127.0.0.1`/`::1`），其它 host 一律用法错误退出 2（公网面只由 Caddy 承担，Web 永不直接对外）。
+- 启动序列（按序，任一步失败即退出并给出对应退出码）：
+  1. 解析数据根（失败退出 3）；`DataPaths` 初始化幂等（失败退出 1）；
+  2. 打开 SQLite、按权威迁移注册表检查 schema 版本：版本落后 → 进入"待迁移"状态：**拒绝业务写入**（healthz 与只读维持可用），记录日志与 `system status` 标记；不自动迁移（迁移属 S7-02 命令）；
+  3. 执行启动恢复：只完成既有 pending mutation intent（journal 驱动），**不创建任何新业务写入**；恢复语义复用既有 S1-04D 服务；
+  4. 读取持久运行模式（默认 `MAINTENANCE_READ_ONLY`）；在只读模式下 Web 写接口经 `require_write_allowed` 拒绝（`forbidden`/稳定错误），审计记录拒绝；
+  5. 生产 bootstrap 装配（§1.2）：真实 Repository/Service 全组注入 `create_app`（含 intake/media/inventory/channel 组、Worker factory 缺省接线真实 Adapter 桥、身份/角色解析、CSRF secret 注入）；
+  6. 以 uvicorn 单进程提供 ASGI 服务（本阶段冻结为单进程，不提供多 worker 参数）。`GET /healthz` 免数据根副作用返回存活；SIGTERM 优雅退出 0/143。
+- 日志：boot 事实（模式、schema 状态、恢复结果摘要、监听地址）走 stdout/stderr（systemd journald）；禁止记录 secret/token/payload/原始响应敏感字段（沿用 S6-04 脱敏边界）。
+- 验收正反例（代表性）：`--port 8000` 成功且 `127.0.0.1:8000/healthz` 200；`--host 0.0.0.0` 退出 2；env 缺失退出 3；只读模式下 POST 写接口返回稳定 `forbidden` 且审计可查；`COMMERCE_OPS_DATA_ROOT` 指向坏符号链接退出 3 且 stderr 无路径值；db 待迁移时健康检查 200、写接口仍拒绝。
+
+### 3.2 worker run
+
+```
+commerce-ops worker run [--poll-seconds N] [--once]   # --once 供定向测试
+```
+
+- 冻结语义：单 Worker 长驻进程。复用既有 S6-04B 渠道执行环（Submission/Update/Sync/Reconcile 与库存重分配类 Job，按现有 Job 类型清单核对，§7 核对项 4），本阶段只做**进程化入口与生命周期封装**，不重写执行环、不改变幂等/租约/心跳/UNKNOWN 语义。
+- 约束：
+  - **同一数据根只允许一个 Worker**：启动时经数据根下既有跨进程锁/租约机制领取单实例；第二个 `worker run` 拒绝启动退出 1（防双 Worker 违反设计 §13.5 单 Worker）。
+  - `MAINTENANCE_READ_ONLY` 下**不领取/执行任何渠道写类 Job**（发布/更新/重提/重分配），只做心跳与状态上报，避免"只读期伪成功"；只读查询类（sync 只读对账）行为按既有执行环分类执行。
+  - 崩溃/重启对未确认发送 fail-safe 为 `UNKNOWN`（沿用既有执行环），**绝不重放不确定写**；不自动重试。
+  - 停止：SIGTERM 停止领取新 Job、完成当前项后退出 0；SIGTERM 恰逢 SENDING 时按既有 fail-safe 语义落 UNKNOWN。
+  - 心跳/租约默认值对齐既有实现常量；如实现缺进程级默认，冻结：poll 2s、心跳 5s、租约 30s（实现须在正式树核对后把最终值写入本表对应注释并由 Codex 复核，避免双份常量）。
+- 验收正反例：正常启动后 status 显示心跳新鲜；`worker run` 二次启动退出 1；只读模式写 Job 保持 QUEUED 不被领取；fake Adapter 下成功/FAILED/UNKNOWN 流程与既有 S6-04B 一致；SIGTERM 优雅退出；坏 env 退出 3。
+
+### 3.3 system status / system doctor
+
+```
+commerce-ops system status [--json]
+commerce-ops system doctor [--json]
+```
+
+- 两者**绝对只读**：不修改任何数据/模式/审计/锁定；不调用渠道 API；不读取 secret 值（只允许 stat 存在性与权限、校验 `credential_ref` 引用的文件存在）。
+- `system status` 输出：数据根解析状态、运行模式（`MAINTENANCE_READ_ONLY` 等，**只读本身不是故障**）、DB schema 当前/期望与"待迁移"标记、遗留 pending/recovery 计数、web/worker 服务与心跳（部署环境经本机回环探测 + systemd 状态；本地开发显示"未部署"）、用户一致性摘要。退出 0=关键项全 ok，1=任一关键项非 ok。
+- `system doctor`：按 check id 输出问题（对齐 V2 §15.3 诊断合同：问题代码、严重程度、影响对象、当前事实、原因、建议修复入口、检查时间）。冻结 check id 起始集（`reserved` 项由后续阶段启用）：
+
+| check id | 内容 | severity 上限 |
+| --- | --- | --- |
+| `runtime_consistency` | 数据根/secrets 解析、realpath/符号链接/嵌套防护、web-worker env 一致 | error |
+| `sqlite_integrity` | `PRAGMA integrity_check`、外键（只读） | error |
+| `schema_version` | 当前 vs 权威迁移注册表尾号（从注册表派生，不硬编码） | error（待迁移=error） |
+| `pending_recovery` | 遗留 pending journal/恢复可处理性 | error/warning |
+| `lock_state` | 无异常残留写锁/单 Worker 租约 | warning |
+| `users_consistency` | SQLite 用户 ↔ htpasswd 一致性（见 §3.4）；孤儿 htpasswd 条目 | warning |
+| `credential_refs` | channel/AI credential_ref 引用文件存在与权限（不读内容） | warning |
+| `channel_accounts` | 账号启用状态一致性（本地只读） | warning |
+| `web_service` / `worker_service` | 部署环境：unit active、healthz 回环探测、心跳新鲜 | error |
+| `caddy_config` | 部署环境：`caddy validate`（只读）、监听面与 s-ui 边界（见 §5） | error |
+| `deploy_version` | 部署版本标记与当前 release 一致 | warning |
+| `backup_pending` | reserved（S7-02 启用） | – |
+| `audit_recent` | 最近审计可读性与连续性（只读） | info |
+
+- `--json` 顶层稳定 schema（冻结）：`{"schema_version":1,"command":"system doctor|system status","exit":<0|1>,"generated_at":"<UTC ISO8601>","mode":"...","summary":{"checks":<n>,"errors":<n>,"warnings":<n>},"checks":[{"id":"...","status":"ok|error|warning|info","severity":"...","subject":"...","current":"...","impact":"...","remediation":"..."}]}`；未知/新增 check id 由 status 字段表达，不破坏消费者。
+- 验收正反例：健康临时根 + 全迁移 db → 0 全绿；构造坏符号链接/嵌套数据根 → error 且退出 1、stderr 无路径值；手动把 db 尾号落后 → `schema_version` error；`--json` 可被 jq 解析且字段稳定；doctor 运行前后数据根文件清单与 mtime 不变（只读证明）。
+
+### 3.4 user add / update / disable
+
+```
+commerce-ops user add <username> --role viewer|editor|publisher|admin [--password-file <f>]
+commerce-ops user update <username> [--role <r>] [--password-file <f>] [--enabled true|false]
+commerce-ops user disable <username>
+```
+
+- 存储与双写合同（对齐设计 §5.3）：
+  - 角色（有效/禁用态）存 SQLite 用户记录（与 Web `UserAccessResolver` 同一存储，§7 核对项 1）；Caddy Basic Auth 密码哈希存 htpasswd 文件。
+  - htpasswd 默认路径来自 env `COMMERCE_OPS_HTPASSWD_FILE`（部署默认 `/etc/commerce-ops-platform/caddy/htpasswd`；开发/测试用临时 env 覆盖）。**代码不硬编码路径**（对齐设计 §16.2）。
+  - `add`/`update` 双写顺序与恢复：先在 SQLite 事务写角色记录 → 原子写 htpasswd（同目录临时文件+fsync+rename，0600/0640）→ 成功后审计；htpasswd 写失败则回滚刚提交的角色记录（第二事务），失败不留半配置；进程在两写之间崩溃 → 遗留不一致，由 `system doctor` 的 `users_consistency` 检出并给出修复入口（重跑该命令幂等收敛）。
+  - `disable`：只把 SQLite 记录置 `enabled=false`（**不删 htpasswd 条目**，保留密码哈希供日后启用）。Caddy 认证对禁用用户仍成功，但 FastAPI 因 SQLite 无有效用户拒绝（对齐设计 §5.3）——这是安全边界，不是可绕过路径。
+  - 一致性不变量：htpasswd 用户名集合 ⊆ SQLite 用户集合；孤儿 htpasswd 条目（SQLite 不存在）→ doctor warning。
+  - 密码来源：交互式 getpass 提示（不回显）或 `--password-file`（必须普通文件：拒绝 symlink、>4KB、非 UTF-8、多行；读后立即丢弃，不进 argv/日志/审计）。**禁止**命令行明文密码。
+  - username 规则：`[A-Za-z0-9._-]{1,64}`、大小写敏感、唯一；角色必须属于四角色枚举。
+  - 哈希算法由实现选择（bcrypt 库或调用既有 `caddy hash-password`），约束：不写明文、不落日志、文件原子替换、可被 Caddy htpasswd 直接读取。
+  - 生效即时性：角色变更无需重启 FastAPI（每次请求现读）；密码/新增用户需 Caddy 认证按 htpasswd 文件生效——若 Caddy 对文件有缓存导致延迟，`user` 命令负责触发受管 `caddy reload` 或等价机制，并把"add 后免重启即可认证、disable 后 Web 拒绝"作为验收项（实现首日核对 Caddy 版本行为后冻结机制）。
+- 审计：每次 add/update/disable 写审计（actor=OS 用户、source=cli、动作、对象 username、变更摘要、结果、原因字段可为"CLI 用户管理"）。
+- 验收正反例：add 后 htpasswd 与 SQLite 同时出现、Web 以该角色登录成功；重复 add 同名退出 1 且两侧无半状态；注入 htpasswd 写失败 → 命令失败且 SQLite 回滚一致；disable 后 Caddy 认证通过但 Web 拒绝（audit 有拒绝记录）；update --enabled true 恢复可用且无需重新设密；`--password-file` 指向符号链接退出 1；argv 不残留密码（进程列表检查）。
+- 权限门槛：user 命令仅限 root 或部署授权用户执行（非 root 退出 1），本地开发以临时数据根 + 临时 htpasswd 路径跑测试。
+
+### 3.5 旧兼容入口与内部调用边界
+
+- `commerce-ops` 内部代码（bootstrap/CLI）直接 import 渠道 Adapter 包（经 `adapters/channel` 桥）与各包，**不经 shell 调** `product-core`/`paris-ops`/`mercado-ops` 可执行文件；旧 console script 仅供人工终端使用，作为迁移期兼容壳保留并提示弃用（设计 §5.3/实施计划 §1.2）。
+- 兼容性：旧 CLI 的行为/错误码不变（S7-03 兼容门禁回归既有命令）；`commerce_ops.cli.product_v1_migration` 的 `python -m` dry-run 入口不变（S7-02 依赖）。
+- `product-ingest` 是内部模块，不是运营入口；本 CLI 不为其提供运营子命令。
+
+### 3.6 AI 决定权边界（价格/库存/发布不得交给 AI）
+
+- 冻结：CLI 全命令面（web serve/worker run/system/user/deploy）**不包含任何 AI 调用**；Worker 只执行已冻结的 payload，不重编译、不咨询模型。
+- 平台内 AI 仅限既有白名单场景：intake Proposal、翻译/解释/诊断说明、渠道**类目搜索词**建议（`ChannelAiSuggestionService`，复用统一 AiService）；AI 永不直接修改/生成采购成本、售价、库存、units_per_sale，永不执行 Publish/Resubmit/Update/重分配决定（设计 §18.2、实施计划 §1.3；S3-02 确定性过滤与 S6-01 冻结延续）。
+- 实现必须保持该边界不被新入口放宽；S7-03 验收矩阵将断言"任何可改变价格/库存/发布状态的代码路径不含 AI 调用"（引用本小节）。
+
+## 4. 一键部署包与生命周期
+
+### 4.1 部署形态与前置
+
+- 目标形态：**单机本地部署**（与 s-ui 同机共存），systemd 托管 web/worker/caddy 三个单元；Caddy 只监听可配置公网 HTTP 端口（默认 `:8080`）；**不修改、不接管、不依赖 s-ui 的 80/443/VPN**；不修改系统既有 Caddy/其它服务配置。
+- 前置（由 install/doctor 校验，**不自动下载**）：root；python3.12 与 uv 可用（离线/私有源策略按既有实际环境）；caddy 二进制存在（路径可配置）；80/443 未被本包绑定。
+- 生命周期命令统一为 `commerce-ops deploy <verb>`（Python 实现，复用统一 CLI 退出码/错误面/审计）；`deploy/commerce-ops/install.sh` 是**唯一 shell bootstrap**（在 `commerce-ops` 尚未安装时完成系统置备后交棒给 `commerce-ops deploy apply`）。不再提供其它零散运维脚本，避免多事实来源。
+
+### 4.2 目录、用户与权限（冻结；前缀均可用测试注入替换，见 §4.7）
+
+| 路径 | 用途 | owner:group | 权限 |
+| --- | --- | --- | --- |
+| `/var/lib/commerce-ops-platform` | 数据根 `COMMERCE_OPS_DATA_ROOT` | commerce-ops:commerce-ops | 0750 |
+| `/etc/commerce-ops-platform` | 配置根 | root:commerce-ops | 0750 |
+| `/etc/commerce-ops-platform/commerce-ops.env` | 环境文件（非敏感配置 + secrets 根引用） | root:commerce-ops | 0640 |
+| `/etc/commerce-ops-platform/secrets` | 凭证根 `COMMERCE_OPS_SECRETS_ROOT` | root:commerce-ops | 0700（文件 0600，仅由 user/credential CLI 写） |
+| `/etc/commerce-ops-platform/caddy/htpasswd` | Basic Auth 密码哈希 | root:commerce-ops | 0640 |
+| `/etc/commerce-ops-platform/caddy/Caddyfile` | 渲染后的 Caddy 配置 | root:commerce-ops | 0440 |
+| `/etc/commerce-ops-platform/units/` | 渲染后的 systemd 单元 | root:root | 0644 |
+| `/etc/commerce-ops-platform/deployed-version.json` | 版本/资产哈希/回滚指针 | root:root | 0644 |
+| `/etc/commerce-ops-platform/backups/` | apply/update/uninstall 自动备份 | root:root | 0750 |
+| `/opt/commerce-ops/venv/` | 安装的 release 虚拟环境（含 `bin/commerce-ops`） | root:root | 0755 |
+| `/opt/commerce-ops/share/deploy/` | 随包安装的部署资产副本（模板来源） | root:root | 0755 |
+
+- 专用用户：`commerce-ops`（system account、`nologin`、无密码、无 home 或受限 home）；三个 systemd 单元均以该用户运行（Caddy 绑定 ≥1024 端口无需特权）。
+- 部署根目录定义：`DEPLOY_CONFIG_ROOT=/etc/commerce-ops-platform`、`DEPLOY_DATA_ROOT=/var/lib/commerce-ops-platform`、`DEPLOY_SECRETS_ROOT=/etc/commerce-ops-platform/secrets`、`DEPLOY_RELEASE_ROOT=/opt/commerce-ops`——这四个默认值**只出现在部署 env/模板与 install 默认值中，代码内引用一律经 env 注入**。
+- 环境文件内容（冻结键集，全部非敏感；模板占位符不允许真实值入库）：`COMMERCE_OPS_DATA_ROOT`、`COMMERCE_OPS_SECRETS_ROOT`、`COMMERCE_OPS_HTPASSWD_FILE`、`WEB_BIND=127.0.0.1:8000`、`CADDY_PUBLIC_ADDR=:8080`、`CADDY_UPSTREAM=127.0.0.1:8000`、`CADDY_BIN=/usr/bin/caddy`、`RELEASE_ID`、`APP_VERSION`。env 文件不含任何明文 secret；渠道/AI 凭证由 CLI 写入 secrets 根，运行态只保存 `credential_ref`。
+
+### 4.3 systemd 单元合同
+
+三个单元模板/文件：`commerce-ops-web.service`、`commerce-ops-worker.service`、`commerce-ops-caddy.service`（部署资产随包安装并在 apply 时渲染）。冻结要点：
+
+| 属性 | web / worker | caddy |
+| --- | --- | --- |
+| User/Group | commerce-ops:commerce-ops | commerce-ops:commerce-ops |
+| EnvironmentFile | `/etc/commerce-ops-platform/commerce-ops.env` | 同左（经 env 传 `CADDY_*`） |
+| ExecStart | venv 内 `commerce-ops web serve` / `commerce-ops worker run`（绝对路径） | `$CADDY_BIN run --config /etc/commerce-ops-platform/caddy/Caddyfile` |
+| 网络 | 仅监听 127.0.0.1（web） | 仅 `CADDY_PUBLIC_ADDR`（默认 `:8080`） |
+| Restart / RestartSec | on-failure / 3 | on-failure / 3 |
+| KillSignal / TimeoutStopSec | SIGTERM / 30 | SIGTERM / 30 |
+| 加固 | NoNewPrivileges=true；ProtectHome=true；PrivateTmp=true；ProtectSystem=full + `ReadWritePaths=/var/lib/commerce-ops-platform`；CapabilityBoundingSet 清空 | NoNewPrivileges=true；ProtectSystem=full + ReadOnlyPaths=…（caddy 只读配置文件）；CapabilityBoundingSet 清空 |
+| 依赖 | web/worker 不互相依赖；三者 After=network.target | — |
+
+- 一致性：web 与 worker 共享同一 EnvironmentFile ⇒ 同一数据/secrets 根；`deploy doctor` 校验生效 env 与配置期望一致（`runtime_consistency`）。
+- web/worker/caddy 各自独立进程：Worker 绝不内嵌于 web 进程，web 进程内 `create_app` 构造不启动 Worker/线程/网络（沿用既有 create_app 零副作用约束）；AI scheduler 线程只在实际任务开始后由既有服务创建。
+
+### 4.4 生命周期动词语义（冻结）
+
+统一前缀 `commerce-ops deploy`（root 执行）；`--dry-run` 支持见 §4.7。动词表：
+
+| 动词 | 语义与动作 | 幂等 / 回滚 | 退出码关注 |
+| --- | --- | --- | --- |
+| `install` | bootstrap（也可是 `install.sh`）：校验 root/前置 → 创建 `commerce-ops` 用户（已存在则跳过）→ 创建目录与权限 → 从 `--release-dir` 安装 release 到 `/opt/commerce-ops`（venv 原子：先 `venv.next` 再切换）→ 落盘 env（仅当不存在；**不覆盖既有 env/secrets/htpasswd**）→ 安装部署资产。不 enable/start（交棒 `apply`）。 | 重复执行：已就绪项 no-op 成功 0（输出"已就绪"）；中途失败可安全重跑（剩余动作补齐），已写文件不损坏 | 3=env 键缺失/端口撞 80/443；1=前置失败/安装失败 |
+| `apply` | 前置预检（自动跑 deploy doctor --quick）→ 从部署资产+env 渲染 units/Caddyfile → `systemd-analyze verify` 与 `caddy validate` → 备份当前生效文件到 `backups/<ts>/` → 原子落盘（temp+rename）→ daemon-reload → enable+start 缺失单元。内容与生效一致 ⇒ no-op（不重启）。 | 相同内容 no-op；失败恢复备份并 reload 回旧配置，已运行服务不停止 | 1=预检/校验/落盘失败；3=配置非法 |
+| `status` | 三单元 active/enabled、web `127.0.0.1:8000/healthz`、worker 心跳、caddy 监听、模式、版本；`--json` 同 §3.3 schema（command=deploy status） | 只读 | 0=全 ok；1=任一关键非 ok |
+| `restart` | `[web\|worker\|caddy\|all]`（默认 all）：systemctl restart 对应单元 | 无副作用可重复 | 1=单元重启失败 |
+| `logs` | `[--service web\|worker\|caddy] [--lines N] [--follow]`：journalctl 只读跟随 | 只读 | 按 journalctl |
+| `update` | `--release-dir <新发布>`：预检 → 自动备份当前（units/env/Caddyfile/`deployed-version.json`/venv 版本清单+hash）→ 校验新发布（版本号、pyproject、资产完整性、模板可渲染可 validate）→ 同版本 ⇒ no-op → 安装新 release（原子 venv 切换）→ apply 新配置 → 冒烟（healthz/心跳/status）→ 写 `deployed-version.json`。**不执行数据迁移**（S7-02 独立命令）；存在待迁移 db 时 update 允许，但服务保持只读、`enable-writes` 不可用。 | 幂等（版本相同 no-op 0）；任一步失败：停新起旧（若已切换）+恢复备份+reload+doctor 复验+报告；update 前后各跑一次 doctor 并在报告附前后 hash | 1=失败（已回滚仍 1）；3=配置/发布非法 |
+| `doctor` | 部署层全检（§3.3 部署相关 check id + 单元状态、配置权限、env 键完整、htpasswd/Caddyfile 存在、caddy validate、s-ui 边界检查、端口占用）；`--quick` 供 apply 预检 | 只读 | 0=健康；1=存在问题 |
+| `uninstall` | 默认 `--keep-data`：停止+禁用三单元 → 移除 units/Caddyfile/env/部署资产与 venv → 输出保留位置（数据根/secrets/backups）。`--purge-all` 额外删除数据与 secrets：必须再次输入数据根完整路径二次确认，删除前自动完整备份 | 幂等（已卸载 no-op 0）；默认保留数据可恢复 | 1=失败 |
+
+- 自动审计：install/apply/update/uninstall/restart 与 user 命令一样写审计（source=cli；不含 secret/路径敏感面）。
+- 前置纪律：apply/update/restart 前自动执行 `deploy doctor --quick`，任一 error 级 check 阻断（exit 1），不提供跳过开关（防半状态运维）。
+- 与 s-ui 边界检查（doctor/apply 前置）：只读确认本包配置未绑定 80/443；`CADDY_PUBLIC_ADDR` 若落在 80/443 ⇒ 配置错误 exit 3；从不修改 s-ui 部署/面板/VPN 配置。
+
+### 4.5 env 模板与渲染
+
+- `deploy/commerce-ops/env/commerce-ops.env.template`：冻结键集 + 占位符（§4.2）；正式值由管理员在安装时经 `install --env-file` 提供，或由 apply 从既有 env 读取；env 写入 /etc 时校验键完整与端口边界。
+- 渲染器唯一（部署资产内一份 Python 模板渲染逻辑，install.sh 不重复实现）；输出 diff 可由 `--dry-run` 展示。
+- 部署资产布局（随包安装到 `/opt/commerce-ops/share/deploy/`，源码树对应 `deploy/commerce-ops/`）：
+
+```text
+deploy/commerce-ops/
+  README.md                       # 安装/升级/回滚/风险最小运维说明
+  install.sh                      # 唯一 shell bootstrap（幂等，§4.4 install）
+  env/commerce-ops.env.template
+  units/commerce-ops-web.service      # 模板（如需变量则 .template；无变量则静态）
+  units/commerce-ops-worker.service
+  units/commerce-ops-caddy.service
+  caddy/Caddyfile.template            # 只含 :8080 监听与可信 Header 覆盖（§5）
+  tests/                              # 部署合同定向测试（§6）
+```
+
+### 4.6 幂等与失败回滚合同（汇总）
+
+- **幂等重复执行**：install/apply/update/uninstall 均可安全重复；判定基准 = 内容/版本/状态比较（env 内容相同、渲染结果相同、版本相同、单元已卸载），相同则 no-op 成功 0；不得因重复执行产生重复备份堆积（每次变更前只保留上一份 + 本次两份轮换）或重复审计噪音。
+- **失败回滚**：apply/update 在改动前把"将被替换的生效文件"完整备份（含 hash）到 `backups/<ts>/`；失败按 §4.4 恢复；恢复本身失败时输出人工修复指引并保持 exit 1。uninstall 前自动完整备份。
+- **数据与 secrets 不变量**：任何生命周期命令都不得修改/删除数据根业务数据与 secrets（默认）；`--purge-all` 是唯一例外且需二次路径确认；回滚永不触碰数据根业务数据。
+
+### 4.7 dry-run 与测试注入面
+
+- 所有写动词支持 `--dry-run`：只打印将执行动作/渲染 diff，不落盘、不 systemctl、不创建用户。
+- 测试注入（只用于测试/验收，不改变生产默认）：`COMMERCE_OPS_DEPLOY_PREFIX=<tmp>`（替换 `/etc/commerce-ops-platform`、`/var/lib/commerce-ops-platform`、`/opt/commerce-ops` 前缀）、`COMMERCE_OPS_SYSTEMCTL=<fake|real path>`（systemctl 调用重定向）、`COMMERCE_OPS_CADDY_BIN`。生产路径下注入变量缺失即按冻结默认。
+- 定向测试覆盖：渲染 diff、幂等 no-op、备份/回滚注入失败（fake systemctl 返回非零、caddy validate 失败）、端口撞 80/443 拒绝、权限矩阵、env 键缺失 exit 3。
+
+## 5. Caddy 与网络边界合同
+
+### 5.1 监听与共存
+
+- Caddy（自管单元）**只监听** `CADDY_PUBLIC_ADDR`（默认 `:8080`，可配置；必须非 80/443）；不提供 TLS/HTTP→HTTPS 跳转（公网 HTTP 风险已接受，§5.4）；不监听、不修改 s-ui 的 80/443 与 VPN；不依赖 VPN 可达性。
+- Web(FastAPI) 只监听 `127.0.0.1`（`WEB_BIND`），防火墙/绑定双保险；公网唯一入口 = Caddy `:8080`。
+- s-ui/VPN 数据面不变更；部署 doctor 每次核验本包未绑定 80/443。
+
+### 5.2 Basic Auth 与可信身份 Header 覆盖序列（冻结）
+
+Caddyfile 中对该站点的处理顺序（不允许调换）：
+
+1. 删除客户端可能伪造的身份/代理头：`header_up -X-Authenticated-User`（及入站 `X-Forwarded-*` 等敏感头，由 Caddy 自己的代理管理再设置）；
+2. `basic_auth` 使用 htpasswd 文件（`/etc/commerce-ops-platform/caddy/htpasswd`）做 Basic Auth；失败返回 401，**不进入上游**；
+3. 认证成功后**重设**可信头 `header_up X-Authenticated-User {http.auth.user.id}`（值来自认证用户，不来自客户端输入）；
+4. `reverse_proxy 127.0.0.1:CADDY_UPSTREAM`（默认 8000）。
+
+Web 侧既有合同不变并作为双保险：FastAPI 只信任回环来源的身份头（S3-04a 已冻结）；**外部直连 8000 无效**（仅回环绑定）；Caddy 认证成功但 SQLite 无有效用户时 FastAPI 拒绝（设计 §5.3）。`X-Authenticated-User` 是 Web 身份唯一事实来源，值只由第 3 步写入。
+
+### 5.3 模板内容契约与校验
+
+- `Caddyfile.template` 只渲染 `CADDY_PUBLIC_ADDR`/`CADDY_UPSTREAM`/htpasswd 路径三个变量；不含任何 secret、不含 s-ui/其它站点片段、不 import 系统 Caddyfile。
+- apply 与 deploy doctor 必须执行 `caddy validate`（失败阻止 apply，doctor 报告 error）。
+- 新增用户后 Caddy 行为即时性按 §3.4 生效合同验收（免重启或受管 reload）。
+
+### 5.4 公网 HTTP 已接受风险与信任边界（安全决策记录锚点）
+
+- **已接受风险**（设计 §5.1/§16.1，本文件固化）：公网 HTTP 下 Basic Auth 密码、身份头、业务数据可被监听/篡改/重放；无 TLS 加密；Cookie/CSRF 与表单同明文信道。缓解边界（不消除风险）：凭证永不进 Browser/8080 链路（§5.5）；Web 只信回环；错误不泄漏秘密/路径；审计与角色门禁为真正安全边界。
+- 该风险记录必须随 S7-03 安全决策记录/运行手册归档（`deploy/commerce-ops/README.md` 与 S7-03 合同引用本小节）；产品面在取得 HTTPS 前不得声称"安全部署"。
+- 信任边界声明（供 S7-03 断言）：认证=Basic Auth 于 Caddy；授权=FastAPI Capability；身份事实=覆盖后的 `X-Authenticated-User`；攻击面=公网 HTTP 明文（已接受）。
+
+### 5.5 OAuth 回调与渠道凭证边界
+
+- **OAuth callback 保持独立 HTTPS 服务**（既有 `mercado-oauth-callback` 服务与独立部署/域名/证书），V2 部署包**不代理其回调**、不修改其 HTTPS 入口与证书、不把回调 code/token 引入 `:8080` Caddy 或 Browser 链路；对齐设计 §20：V2 多 Channel Account 凭证模型对齐为后续待办，本阶段只冻结"互不经过"边界。
+- 渠道凭证：Web 进程不解析渠道 token（只保存/传递 `credential_ref`）；Worker 在出站调用前于 secrets 根按 `credential_ref` 解析（脱敏日志）；Admin CLI（user/credential 命令）是唯一写 secrets 入口；token 永不经过 Browser/8080/审计明文。
+
+## 6. 验收与实现拆分
+
+### 6.1 分层门禁与本阶段测试定位
+
+- 本阶段属"平台内核已有、新增生产组合/运维面"，测试重点 = 定向单测（CLI 解析/退出码/渲染/幂等/回滚/权限注入）+ 服务级集成（web serve/worker run 在临时根真 SQLite 下启动、healthz、只读拒绝、单 Worker）+ 旧兼容与既有全量回归（Codex 在合并后跑 `uv run --project commerce-ops pytest -q commerce-ops/tests` 平台全量与 S7-03 引用门禁）；不引入万级随机输入。
+- 真实浏览器与 API 行为回归复用既有 S3-S6 fixture 链（本阶段无新页面）；浏览器主链路在 Stage 7 收尾 Barrier 再做整版验收（S7-03 合同）。
+
+### 6.2 并行实现工作包（每项最小写集）
+
+| 包 | 内容 | 写集（最小） | 依赖 | 屏障 |
+| --- | --- | --- | --- | --- |
+| A1（串行先） | CLI 骨架：console script、argparse 根、命令树注册表、全局退出码/错误面/帮助；pyproject+uv.lock | `commerce-ops/src/commerce_ops/cli/main.py`、`cli/__init__.py`（必要时）、`cli/_errors.py`（退出码映射）、`commerce-ops/pyproject.toml`、`commerce-ops/uv.lock`、CLI 定向测试 | 无 | **唯一可写 main.py/pyproject/锁文件的包** |
+| A2 | 生产 bootstrap（真实装配，§1.2）：数据根解析/初始化、SQLite+恢复、模式、服务图、身份/CSRF 来源 | `commerce-ops/src/commerce_ops/cli/bootstrap.py`（或同目录私有模块）+ 定向测试 | A1 | 独占 bootstrap 模块 |
+| A3 | `web serve`（含只回环校验、待迁移只读行为、uvicorn 生命周期） | `commerce-ops/src/commerce_ops/cli/web.py` + 测试 | A2 | 只在 main.py 追加 1-3 行注册 |
+| A4 | `worker run`（单实例、只读不领写 Job、信号、对齐既有执行环） | `commerce-ops/src/commerce_ops/cli/worker.py` + 测试 | A2 | 同上 |
+| A5 | `system status/doctor`（check id 集与 --json） | `commerce-ops/src/commerce_ops/cli/system.py` + 测试 | A2 | 同上 |
+| A6 | `user add/update/disable`（用户存储接线 ⚠§7-1、htpasswd 原子写、审计） | `commerce-ops/src/commerce_ops/cli/user.py` + （如需）Codex 批准的新增 users migration 写集 + 测试 | A2 | 同上；新增 migration 需 Codex 先行批准（串行屏障） |
+| A7 | 部署资产与生命周期：模板/单元/env、渲染、备份/回滚、`deploy.py`、install.sh、README、部署测试 | `deploy/commerce-ops/**`、`commerce-ops/src/commerce_ops/cli/deploy.py`、相关测试 | A1（注册）；A5 的 check id 复用 | 与 A3-A6 并行（写集不重叠）；真实安装类测试只走注入面 |
+
+- 执行次序建议：A1 → A2 → 并行组 {A3, A4, A5, A6, A7}；`cli/main.py`/`pyproject.toml`/`bootstrap.py` 为串行屏障文件；A3-A7 每包在 main.py 的注册追加 ≤5 行、由 Codex 逐批合并（避免并行冲突）。
+- 每个包的验收正反例取自对应 §3/§4 小节；测试只用临时数据根/注入前缀/fake systemctl，不触碰正式运行态。
+
+### 6.3 真实部署验收方式（不触碰正式环境）
+
+1. **dry-run 全链**：每个写动词在真实默认路径下 `--dry-run` 打印动作与渲染 diff，Codex 核对无越界动作。
+2. **临时前缀验收**：`COMMERCE_OPS_DEPLOY_PREFIX=<tmp>` + `COMMERCE_OPS_SYSTEMCTL=<本机 systemctl 或 fake>` + 高位端口（如 `127.0.0.1:18080`）跑 install→apply→status→restart→update(同/新版本)→doctor→uninstall 全生命周期，验证幂等、备份、注入失败回滚；不创建系统真实服务。
+3. **临时 systemd+Caddy 真实配置验收（Codex 执行）**：在隔离容器/VM（或本机临时前缀 + 独立 caddy 二进制副本，绑定高位端口）用真实 systemd unit 与渲染 Caddyfile 启动三服务：真实 `caddy run` + `basic_auth` 验证 §5.2 头覆盖（伪造 `X-Authenticated-User` 不生效）、`user add` 后免重启可认证、`disable` 后 FastAPI 拒绝、healthz/心跳、SIGTERM 优雅退出、s-ui 边界检查通过；数据根一律用临时合成根。
+4. 上述验收全部通过且 S7-03 门禁引用证据就绪前，**不执行正式安装、不触碰 80/443/8080 生产端口、不读取正式数据**；正式上线动作属 S7-04/05 且需用户授权。
+
+### 6.4 敏感边界与不变量（实现与验收共同遵守）
+
+- 不读取/不复制/不输出：secrets、token、`.env`、htpasswd 明文、原始渠道响应、订单/买家/生产日志/正式 state；doctor 对凭证只 stat。
+- 公开错误/日志不含：路径值、secret 样式内容、payload 正文、异常 repr。
+- 生产默认装配不含测试 fixture/fake/内存实现（A2 验收含"bootstrap 导入扫描"测试：bootstrap 可达模块集合不得引用 tests/fixtures/fake adapter/composer）。
+- 单 Worker、只读模式不领写 Job、enable-writes 不出现在 S7-01 命令面、CLI 不经 shell 调旧命令——均为门禁式不变量。
+
+### 6.5 范围外与本波合同引用
+
+- S7-02（`plans/2026-09-08-v2-s7-02-backup-migration-contract.md`）：backup/restore/db migrate 命令、数据迁移编排——本文件只预留命名空间并冻结"待迁移=只读"联动。
+- S7-03（`plans/2026-09-08-v2-s7-03-final-acceptance-contract.md`）：最终验收矩阵/门禁报告，消费本文件 check id、退出码与风险记录。
+- S7-04/S7-05：正式只读切换与 `enable-writes`（用户授权与 Admin 人工动作）。
+
+## 7. 实现首日必须在正式树核对的基线（本任务读源码受限，特此列明）
+
+1. ⚠ Web 用户/角色当前存储与 `UserAccessResolver` 实现位置；是否存在可写的 SQLite users 记录与迁移；决定 A6 写集是否需新增 migration（新增必须 Codex 批准，独立串行写集）。
+2. ⚠ `create_app` 当前实参与全部已接服务组的构造器符号清单（A2 据此写 bootstrap；Codex 在正式树读取后把"符号"列补全到本表对应小节，不改语义）。
+3. ⚠ `credential_ref` 在 secrets 根的实际布局与解析器符号（AI key/渠道凭证；A2/A7 只引用不写入）。
+4. ⚠ Worker 执行环公开入口、Job 类型清单与租约/心跳/领取既有常量（A4 对齐；防双份常量）。
+5. ⚠ 权威迁移注册表尾号（evidence 台账显示 S6 为 13；`schema_version` 从注册表派生，不硬编码）。
+6. ⚠ `healthz` 当前路径与响应内容、CSRF secret 当前注入来源（生产默认来源 = env/secrets 根）。
+7. ⚠ 现有测试启动 web/worker 的确切命令（uvicorn 参数等），保证 `web serve` 与既有 fixture 链兼容（fixture 与生产 bootstrap 并存互斥，不互相引用）。
+
+## 8. 交付自查与本文件已知风险
+
+- 自查：命令树/退出码与 Codex 任务合同一致；部署动词与 s-ui/8080/OAuth/MAINTENANCE_READ_ONLY 边界已冻结；正反例与验收方式落到可执行粒度；未新增公共导出面；未改变架构合同/认证/写门禁/依赖/数据根。
+- 已知风险与处理：用户存储位置不确定（§7-1）可能扩大 A6 写集 → 先 Codex 批准再实现；Caddy htpasswd 读取缓存行为影响"即时生效"机制 → 实现首日核对后冻结机制并写入 §3.4；bootstrap 装配面依赖 create_app 实参清单（§7-2）→ A2 以核对清单为前置；本文档基于文档证据的现状盘点若有出入，以 §7 核对与 Codex 正式树审查为准修正（不静默改本合同语义）。
+- 敏感声明：本任务未读取/修改任何 workspace、secrets、state、`.env`、正式运行态、`commerce-ops/src`、`commerce-ops/tests` 与 `deploy/` 内容；未执行安装、未调用生产 API、未触碰 80/443/8080；仅向 allowlist 单文件写入并生成单个提交。
