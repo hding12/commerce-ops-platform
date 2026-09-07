@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-08-v2-s6-05i-plan-feedback-cleanup",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s6-05i-plan-feedback-cleanup",
+  "objective": "修复 Listing Plan 页面初始化后残留加载提示，以及确认校验失败后必须刷新才能看到库存不足等已持久化校验结果的问题。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/tests/test_channel_frontend_contracts.py",
+    "commerce-ops/tests/test_channel_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/tests/fixtures/channel/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s605i-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s605i-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_frontend_contracts.py commerce-ops/tests/test_channel_web_composition.py commerce-ops/tests/test_channel_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "initPlanPage 无论恢复既有计划或新建计划、成功或可理解失败，初始化结束后都隐藏 plan-live-status；真实页面载入完成不得继续显示‘正在载入计划…’。",
+    "确认返回 invalid_state/checks_failed 时，前端只额外 GET 当前计划一次，读取服务端已持久化 validation 并立即重绘校验结果；用户无需刷新即可看到库存不足及相关 SKU，并明确提示先修正后再确认。",
+    "校验失败后计划保持 draft，不创建 Submission/Job，不自动重试确认或渠道请求；价格、库存、类目与发布决定仍仅来自用户和确定性服务。",
+    "错误处理仅使用稳定 error code/reason 分支和既有安全校验消息，不把任意服务端动态错误正文直接显示；其它错误仍使用白名单中文文案。",
+    "补充前端合同与真实 SQLite 同形测试；仅生成一个 allowlist 提交，不访问真实渠道或生产运行态。"
+  ]
+}
