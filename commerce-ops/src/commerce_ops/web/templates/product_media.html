@@ -1,0 +1,223 @@
+{% extends "base.html" %}
+{% block title %}商品图片{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/media.css" />{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">商品图片</span>
+  </nav>
+
+  {# 页面壳根节点：只透出商品 key 与当前任务区；JS/API 载入动态内容前绝不伪造事实。 #}
+  <div id="media-workspace" class="media-workspace"
+       data-product-key="{{ product_key }}" data-section="{{ section }}">
+
+    {# ---- 商品身份栏：四个任务区共用，始终可见；初始为明确的“载入中”骨架 ---- #}
+    <header id="product-identity" class="product-identity" aria-label="商品身份" aria-busy="true">
+      <div id="product-cover" class="identity-cover" role="img" aria-label="后台识别封面缩略图">
+        <span class="cover-title">识别封面</span>
+        <span class="cover-state">正在载入…</span>
+      </div>
+      <div class="identity-main">
+        <p class="identity-kicker">商品图片管理</p>
+        <h1 id="product-name" class="identity-name">正在载入商品名称…</h1>
+        <dl id="product-meta" class="identity-meta">
+          <div class="meta-cell"><dt>状态</dt><dd>正在载入…</dd></div>
+          <div class="meta-cell"><dt>类型</dt><dd>正在载入…</dd></div>
+          <div class="meta-cell"><dt>Revision</dt><dd>正在载入…</dd></div>
+        </dl>
+        <ul id="product-stats" class="identity-stats" aria-label="款式、变体与素材统计">
+          <li class="stat-cell"><span class="stat-label">款式</span><strong class="stat-value">载入中</strong></li>
+          <li class="stat-cell"><span class="stat-label">变体</span><strong class="stat-value">载入中</strong></li>
+          <li class="stat-cell"><span class="stat-label">素材</span><strong class="stat-value">载入中</strong></li>
+        </ul>
+        <p class="identity-note muted">载入完成后，本栏动态内容将按商品原语言（es-CL）显示。</p>
+        <p id="media-live-status" class="live-status" aria-live="polite">正在载入商品身份与图片状态…</p>
+      </div>
+    </header>
+
+    <div id="media-alert" class="alert alert-error" role="alert" hidden></div>
+
+    {% if not can_write %}
+    <div class="notice notice-readonly" role="note">
+      <p><strong>只读查看</strong>：当前为「{{ role_label }}」角色，仅可浏览素材库、查看详情图
+        与主图版本结构以及本页诊断；本页不提供写按钮或文件选择，授权仍以后端为准。</p>
+    </div>
+    {% endif %}
+
+    <div class="media-layout">
+      {# ---- 分组侧栏（V2 信息架构）：商品 / 图片 / 运营 / 记录 ---- #}
+      <nav class="side-nav" aria-label="商品详情分区导航">
+        <div class="side-group">
+          <h2 class="side-group-title">商品</h2>
+          <ul class="side-list">
+            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">商品资料<span class="soon-tag">后续开放</span></span></li>
+            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">款式与变体<span class="soon-tag">后续开放</span></span></li>
+            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">商品属性<span class="soon-tag">后续开放</span></span></li>
+          </ul>
+        </div>
+        <div class="side-group">
+          <h2 class="side-group-title">图片</h2>
+          <ul class="side-list">
+            <li><a class="side-link{% if section == 'gallery' %} is-active{% endif %}"
+                   href="/products/{{ product_key }}/media/gallery"
+                   {% if section == 'gallery' %}aria-current="page"{% endif %}>素材库</a></li>
+            <li><a class="side-link{% if section == 'detail' %} is-active{% endif %}"
+                   href="/products/{{ product_key }}/media/detail"
+                   {% if section == 'detail' %}aria-current="page"{% endif %}>详情图</a></li>
+            <li><a class="side-link{% if section == 'hero' %} is-active{% endif %}"
+                   href="/products/{{ product_key }}/media/hero"
+                   {% if section == 'hero' %}aria-current="page"{% endif %}>主图版本</a></li>
+          </ul>
+        </div>
+        <div class="side-group">
+          <h2 class="side-group-title">运营</h2>
+          <ul class="side-list">
+            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">库存与成本<span class="soon-tag">后续开放</span></span></li>
+            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">渠道上架<span class="soon-tag">后续开放</span></span></li>
+          </ul>
+        </div>
+        <div class="side-group">
+          <h2 class="side-group-title">记录</h2>
+          <ul class="side-list">
+            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">版本记录<span class="soon-tag">后续开放</span></span></li>
+            <li><a class="side-link{% if section == 'diagnostics' %} is-active{% endif %}"
+                   href="/products/{{ product_key }}/media/diagnostics"
+                   {% if section == 'diagnostics' %}aria-current="page"{% endif %}>诊断</a></li>
+          </ul>
+        </div>
+      </nav>
+
+      {# ---- 四个独立任务区：仅当前 section 显示并标记 aria-current ---- #}
+      <div class="media-sections">
+
+        {# ===== 素材库（只浏览） ===== #}
+        <section id="panel-gallery" class="section-panel" data-section="gallery"
+                 aria-labelledby="gallery-title"{% if section != 'gallery' %} hidden{% endif %}{% if section == 'gallery' %} aria-current="page"{% endif %}>
+          <header class="panel-head">
+            <h2 id="gallery-title">素材库</h2>
+            <p class="panel-desc muted">浏览本商品已入库的全部素材。素材库仅用于浏览与放大查看；
+              素材编辑请使用「详情图」与「主图版本」区域。</p>
+          </header>
+          <div id="gallery-summary" class="block">
+            <h3 class="block-title">素材概览</h3>
+            <p class="state-line muted">正在载入素材统计…</p>
+          </div>
+          <div id="gallery-filters" class="block" aria-label="用途筛选">
+            <h3 class="block-title">用途筛选</h3>
+            <p class="state-line muted">素材载入后提供用途筛选（主图 / 详情图 / 其他），仅归类查看。</p>
+          </div>
+          <div id="gallery-grid" class="block" aria-label="素材缩略图网格">
+            <h3 class="block-title">素材缩略图</h3>
+            <p class="state-line muted">正在载入素材网格…</p>
+          </div>
+          <div id="gallery-viewer" class="viewer-pane" aria-label="大图查看器">
+            <h3 class="block-title">大图查看器</h3>
+            <p class="state-line muted"><strong>只读查看</strong>：选择一张缩略图后在此放大查看素材与
+              元数据；查看器不提供写按钮与文件选择。</p>
+          </div>
+        </section>
+
+        {# ===== 详情图 ===== #}
+        <section id="panel-detail" class="section-panel" data-section="detail"
+                 aria-labelledby="detail-title"{% if section != 'detail' %} hidden{% endif %}{% if section == 'detail' %} aria-current="page"{% endif %}>
+          <header class="panel-head">
+            <h2 id="detail-title">详情图</h2>
+            <p class="panel-desc muted">每个款式与变体各自维护一组有序详情图；每张图顶部提供 ⋮⋮ 拖拽
+              手柄与「替换」入口，不使用上下箭头按钮。图片为商品原语言内容。</p>
+          </header>
+          <div class="detail-pick">
+            <div class="field-group">
+              <label class="field-label" for="detail-style-select">款式</label>
+              <select id="detail-style-select" disabled aria-busy="true">
+                <option value="">正在载入款式…</option>
+              </select>
+            </div>
+            <div id="detail-variant-list" class="variant-picker" aria-label="变体选择">
+              <p class="field-label">变体</p>
+              <p class="state-line muted">正在载入该款式的变体列表…</p>
+            </div>
+          </div>
+          <div id="detail-actions" class="block" aria-label="详情图编辑操作">
+            <h3 class="block-title">编辑操作</h3>
+            <div id="detail-add-input" class="action-entry">
+              <p class="action-name">添加图片</p>
+              <p class="hint muted">选择文件后立即追加到当前变体的详情图列表；文件选择入口随图片
+                编辑功能提供。</p>
+            </div>
+            <div id="detail-apply-all" class="action-entry">
+              <p class="action-name">应用到全部变体</p>
+              <p class="hint muted">把当前变体的详情图顺序应用到该款式下的其余变体；入口随图片编辑
+                功能提供。</p>
+            </div>
+          </div>
+          <div id="detail-list" class="block" aria-label="有序详情图列表">
+            <h3 class="block-title">有序图片列表</h3>
+            <p class="state-line muted">正在载入当前变体的详情图列表…</p>
+          </div>
+        </section>
+
+        {# ===== 主图版本 ===== #}
+        <section id="panel-hero" class="section-panel" data-section="hero"
+                 aria-labelledby="hero-title"{% if section != 'hero' %} hidden{% endif %}{% if section == 'hero' %} aria-current="page"{% endif %}>
+          <header class="panel-head">
+            <h2 id="hero-title">主图版本</h2>
+            <p class="panel-desc muted">命名主图版本覆盖商品全部活动款式与变体，每个变体恰好一张
+              主图；版本就绪后不可变。版本名称与素材为商品原语言内容。</p>
+          </header>
+          <ul class="hero-states" aria-label="主图版本状态说明">
+            <li>
+              <span class="hs-tag hs-draft"><span class="hs-glyph" aria-hidden="true">✎</span>草稿 DRAFT</span>
+              <span class="hs-desc muted">可编辑与继续调整；发布（就绪）前可任意修改。</span>
+            </li>
+            <li>
+              <span class="hs-tag hs-ready"><span class="hs-glyph" aria-hidden="true">✓</span>就绪 READY</span>
+              <span class="hs-desc muted">不可变；如需修改只能克隆为新版本，不能直接改动就绪版本。</span>
+            </li>
+            <li>
+              <span class="hs-tag hs-archived"><span class="hs-glyph" aria-hidden="true">!</span>已归档 ARCHIVED</span>
+              <span class="hs-desc muted">警示：归档版本仍可能被历史快照或渠道引用；继续使用需人工
+                确认。</span>
+            </li>
+          </ul>
+          <div id="hero-summary" class="block">
+            <h3 class="block-title">版本摘要</h3>
+            <p class="state-line muted">正在载入版本摘要…</p>
+          </div>
+          <div id="hero-create" class="block action-block">
+            <h3 class="block-title">创建版本</h3>
+            <p class="hint muted">创建入口随图片编辑功能提供：命名一个覆盖全部活动变体的新主图版本；
+              创建后为草稿（DRAFT）。</p>
+          </div>
+          <div id="hero-list" class="block">
+            <h3 class="block-title">版本列表</h3>
+            <p class="state-line muted">正在载入主图版本列表…</p>
+          </div>
+          <div id="hero-editor" class="block action-block">
+            <h3 class="block-title">版本编辑区</h3>
+            <p class="hint muted">草稿（DRAFT）版本的主图素材与顺序将在此编辑；就绪（READY）版本只读
+              不可变，如需修改请先克隆为新版本。</p>
+          </div>
+        </section>
+
+        {# ===== 诊断（只读） ===== #}
+        <section id="panel-diagnostics" class="section-panel" data-section="diagnostics"
+                 aria-labelledby="diagnostics-title"{% if section != 'diagnostics' %} hidden{% endif %}{% if section == 'diagnostics' %} aria-current="page"{% endif %}>
+          <header class="panel-head">
+            <h2 id="diagnostics-title">诊断</h2>
+            <p class="panel-desc muted">针对本商品图片的只读诊断：逐条给出问题、影响与建议方向并附
+              最近检查时间；诊断不修改任何数据，也不提供修复按钮。</p>
+          </header>
+          <div id="diagnostic-summary" class="block">
+            <h3 class="block-title">诊断摘要</h3>
+            <p class="state-line muted">正在载入诊断摘要…</p>
+          </div>
+          <div id="diagnostic-list" class="block">
+            <h3 class="block-title">问题列表</h3>
+            <p class="state-line muted">正在载入诊断问题…（问题、影响、建议与检查时间将逐条显示）</p>
+          </div>
+        </section>
+
+      </div>
+    </div>
+  </div>
+{% endblock %}
