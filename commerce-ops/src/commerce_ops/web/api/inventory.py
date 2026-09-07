@@ -1,22 +1,40 @@
 """``commerce_ops.web.api.inventory``：S5 库存与成本 JSON API 薄 FastAPI Router
 （S5-03A）。
 
-本模块把 S5-01C 库存/采购成本查询/命令服务（``inventory.service``）与 S5-02C
-可用量/占用查询与安全重分配服务（``inventory.allocation_service``）映射为商品
-「库存与成本」页的冻结 JSON API（路径与 S5-03B 前端 ``static/js/inventory.js``
-「冻结 API 面」对齐）。**不复制领域、校验、余额迁移、占用推导、权限、维护门禁、
-事务或时钟逻辑**；只做薄映射 + 严格请求形状 + 安全公开投影。
+本模块把 S5-01C 库存/采购成本查询/命令服务（``inventory.service``）、S5-02C
+可用量/占用查询与安全重分配服务（``inventory.allocation_service``）与既有媒体
+工作区查询服务（``media.workspace_query_service``，S4-02H1，商品级身份/变体
+媒体事实）映射为商品「库存与成本」页的冻结 JSON API（路径与 S5-03B 前端
+``static/js/inventory.js`` 「冻结 API 面」对齐）。**不复制领域、校验、余额迁移、
+占用推导、权限、维护门禁、事务或时钟逻辑**；只做薄映射 + 严格请求形状 + 安全
+公开投影。
 
 冻结端点（本模块实现；都位于 ``/api/v1/products`` 资源根下）：
 
 - ``GET  /{product_key}/inventory-workspace`` → 工作区视图 ``{data:{...}}``
-  （只读；Viewer 可调用）：逐 SKU（Registry 分配顺序）合并「库存/成本」
+  （只读；Viewer 可调用）：先经注入的媒体工作区查询服务取回该 Product 最新
+  Revision 的商品级事实（product_name / product_status / product_type_key /
+  revision_id / revision_number / style/variant 计数）与 style→variant 媒体结构，
+  再逐 SKU（Registry 分配顺序）合并「库存/成本」
   （``InventoryQueryService.get_product_inventory`` 的 ``SkuInventoryView``）
   与「占用/可用量」（``AllocationQueryService.get_product_availability`` 的
   ``SkuAllocationView``），投影 ``balance`` / ``cost_current`` /
-  ``cost_history`` / ``availability`` / ``allocations``；派生按请求角色能力的
-  ``capabilities`` 与 SKU 级 ``blocked`` 快捷修复清单。缺余额（账本未开户）=
-  0 库存语义、缺成本 = ``None``（绝不回退 0）——语义与 Application 完全一致。
+  ``cost_history`` / ``availability`` / ``allocations``，并按 ``internal_sku``
+  对齐 style/variant 投影 ``variant_label``（es-CL 款式名 + 维度值确定性组合）
+  与 ``thumbnail_sha256``（该 variant 有序 detail_media 首个可读 sha256，无则
+  null）；``cover_sha256`` = 首个活动 SKU 的缩略图（无则 null）；另派生按请求
+  角色能力的 ``capabilities`` 与 SKU 级 ``blocked`` 快捷修复清单。缺余额（账本
+  未开户）= 0 库存语义、缺成本 = ``None``（绝不回退 0）——语义与 Application
+  完全一致。**媒体工作区 SKU 集必须与 Registry SKU 集严格相等**，任一漂移
+  fail-closed（``service_result_invalid``），不投影跨 Revision 数据。
+- ``GET  /{product_key}/inventory/skus/{internal_sku}/movements`` → 单 SKU
+  库存流水历史 ``{data:[{...}]}``（只读；Viewer 可调用）：只调用
+  ``InventoryQueryService.get_sku_movements(product_key, internal_sku,
+  context, limit)`` 窄面（由并行 S5-03A1 追加），**不直接访问 Repository**；
+  安全投影前端所需字段（movement_type / quantity_delta /
+  resulting_balance / reason / actor_id / occurred_at），不回显内部
+  idempotency_key / operation_id / movement_id / 路径；可选 ``limit`` 查询参数
+  （正整数，0/负数在服务调用前拒绝）；空历史 = ``{data: []}``。
 - ``POST /{product_key}/inventory/actions`` → 库存/成本写动作
   （``InventoryCommandService``），动作白名单：``receive``（商品入库）/
   ``issue``（商品出库）/ ``stocktake``（库存盘点）/ ``record_cost``
@@ -30,9 +48,12 @@
 设计边界（薄映射；与既有 Hero / Gallery / Detail / Workspace Media API 约定
 一致）：
 
-- **薄映射**：router 由 ``create_inventory_router`` 工厂创建，显式注入五个最小
-  runtime Protocol（库存查询 / 库存命令 / 占用查询 / 占用命令 / 时钟），构造期
-  runtime_checkable fail-closed 校验。本模块**不访问** Repository、DataPaths、
+- **薄映射**：router 由 ``create_inventory_router`` 工厂创建，显式注入六个最小
+  runtime Protocol（库存查询 / 库存命令 / 占用查询 / 占用命令 / 商品工作区查询 /
+  时钟），构造期 runtime_checkable fail-closed 校验。库存查询 Protocol 额外声明
+  ``get_sku_movements``（真实面由并行 S5-03A1 在 ``InventoryQueryService`` 上
+  追加，组合验收在两者合并后接线）；商品工作区查询 Protocol 的真实对象为既有
+  ``MediaWorkspaceQueryService``。本模块**不访问** Repository、DataPaths、
   SQLite、Files、Product Revision 正文、环境变量或媒体 bytes；不导入
   Infrastructure / Repository / pages / ``web.app``。能力（READ /
   product.write / pricing.write）、维护只读门禁（库存写与成本写经
@@ -65,17 +86,14 @@
   internal_sku / product_key）一律抛稳定 ``InvalidStateError``（reason
   ``service_result_invalid``），不投影跨请求数据，值不回显。
 
-范围注记（对 Codex 组合验收透明的已知缺口）：S5-03B 前端冻结表里的
-``GET .../inventory/skus/{sku}/movements`` 需要逐 SKU 流水读取，而当前冻结的
-Application Query Service 面（``InventoryQueryService``）只提供
-``get_product_inventory``，未暴露流水查询方法；按「仅调用冻结 Application
-Query/Command Service、不直接操作 Repository」约束，本模块**不实现**该端点
-（前端点击历史会得到 404，待冻结/追加查询服务面后单独接线）。同理，工作区视图
-的商品级身份 / 缩略图 / 变体展示字段（product_name / revision / cover /
-variant_label / thumbnail_sha256 等）不在本模块注入服务的输出面内，投影里
-**不伪造**这些事实（前端对缺失字段均有「—」/ 空态回退）。本模块不注册到
-``web.app`` / ``web.api`` 根——组合装配阶段由 Codex 显式
-``app.include_router(create_inventory_router(...))`` 完成。
+范围注记（对 Codex 组合验收透明）：``GET .../inventory/skus/{sku}/movements``
+只经库存查询 Protocol 的 ``get_sku_movements`` 窄面消费（S5-03A1 负责在
+``InventoryQueryService`` 追加并定义 limit/错误/排序语义；本模块不直接操作
+Repository）；工作区视图的商品级身份 / 变体媒体 / 缩略图 / 封面全部来自注入的
+媒体工作区查询服务（无相应媒体时按 null/空态安全回退，不伪造事实）。本模块不
+注册到 ``web.app`` / ``web.api`` 根——组合装配阶段由 Codex 显式
+``app.include_router(create_inventory_router(...))`` 完成（须在 S5-03A1 合并
+后接线，真实 ``InventoryQueryService`` 才能满足库存查询 Protocol）。
 """
 
 from __future__ import annotations
@@ -86,7 +104,7 @@ import re
 from datetime import datetime, timezone
 from typing import Annotated, Any, Final, Literal, Protocol, Union, runtime_checkable
 
-from fastapi import APIRouter, Body, Depends, Response
+from fastapi import APIRouter, Body, Depends, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError
 
 from commerce_ops.application.contracts import (
@@ -106,12 +124,19 @@ from commerce_ops.application.inventory.allocation_service import (
 from commerce_ops.application.inventory.contracts import (
     InventoryAdjustmentLine,
     InventoryAdjustmentRequest,
+    InventoryMovement,
     MovementType,
     PurchaseCostRecord,
     StocktakeLine,
     StocktakeRequest,
 )
 from commerce_ops.application.inventory.service import SkuInventoryView
+from commerce_ops.application.media.workspace_query_service import (
+    MediaWorkspaceMediaView,
+    MediaWorkspaceStyleView,
+    MediaWorkspaceVariantView,
+    MediaWorkspaceView,
+)
 
 from ..deps import web_execution_context
 
@@ -123,6 +148,8 @@ from ..deps import web_execution_context
 API_PREFIX: Final[str] = "/api/v1/products"
 #: 工作区视图端点相对路径（product_key 来自 URL 路径）。
 WORKSPACE_PATH: Final[str] = "/{product_key}/inventory-workspace"
+#: 单 SKU 库存流水历史端点相对路径（product_key / internal_sku 来自 URL 路径）。
+SKU_MOVEMENTS_PATH: Final[str] = "/{product_key}/inventory/skus/{internal_sku}/movements"
 #: 库存/成本写动作端点相对路径。
 ACTIONS_PATH: Final[str] = "/{product_key}/inventory/actions"
 #: 重分配（创建）端点相对路径。
@@ -167,6 +194,7 @@ _REASON_OUT_OF_RANGE: Final[str] = "out_of_range"
 _REASON_INVALID_CURRENCY: Final[str] = "invalid_currency"
 _REASON_IDEMPOTENCY_KEY_MISSING: Final[str] = "idempotency_key_missing"
 _REASON_PRODUCT_NOT_FOUND: Final[str] = "product_not_found"
+_REASON_SKU_NOT_FOUND: Final[str] = "sku_not_found"
 _REASON_UNKNOWN_CHANNEL: Final[str] = "unknown_channel"
 _REASON_NO_CHANGE: Final[str] = "no_reallocation_change"
 _REASON_SERVICE_RESULT_INVALID: Final[str] = "service_result_invalid"
@@ -181,6 +209,8 @@ _MSG_INVALID_TOKEN: Final[str] = "an inventory identity field has an invalid for
 _MSG_INVALID_CURRENCY: Final[str] = "currency must be CLP in this version"
 _MSG_KEY_REQUIRED: Final[str] = "an idempotency-key header is required for deterministic tokens"
 _MSG_PRODUCT_NOT_FOUND: Final[str] = "no product found for the requested product_key"
+_MSG_SKU_NOT_FOUND: Final[str] = "no inventory ledger history for the requested internal sku"
+_MSG_LIMIT_RANGE: Final[str] = "the limit query parameter must be a positive integer"
 _MSG_RESULT_INVALID: Final[str] = "an inventory service returned a result that does not match this request"
 _MSG_DEPENDENCY_INVALID: Final[str] = "an inventory api requires conforming service dependencies"
 _MSG_PAYLOAD_INVALID: Final[str] = "the inventory action request is invalid"
@@ -228,6 +258,42 @@ def _require_product_key(value: object) -> str:
         raise _product_not_found()
     if re.fullmatch(_OPAQUE_PATTERN, value) is None:
         raise _product_not_found()
+    return value
+
+
+def _sku_not_found() -> NotFoundError:
+    """非法/缺失 internal_sku 路径段的稳定 404（未知 SKU 语义；不回显原值）。"""
+    return NotFoundError(
+        _MSG_SKU_NOT_FOUND,
+        details={"field": "internal_sku", "reason": _REASON_SKU_NOT_FOUND},
+    )
+
+
+def _require_internal_sku(value: object) -> str:
+    """internal_sku 路径段安全形状；非法 → 稳定 404（与未知 SKU 同语义）。
+
+    URL 路径段内不可能合法的形状（空 / 空白 / 控制字符 / 分隔符 / 超长等）一律
+    404；internal_sku 当不透明键使用，不解析。错误不回显原值。
+    """
+    if not isinstance(value, str) or not value or len(value) > _TOKEN_MAX:
+        raise _sku_not_found()
+    if re.fullmatch(_OPAQUE_PATTERN, value) is None:
+        raise _sku_not_found()
+    return value
+
+
+def _require_limit(value: object) -> int | None:
+    """movements 可选 ``limit`` 查询参数：缺省 None；给定必须是正整数。
+
+    0 / 负数 / bool / 非整数在**服务调用前**以稳定 ``out_of_range`` 拒绝；形状
+    已由 FastAPI 查询参数解析约束（非整数串在请求解析期 400）。不回显原值。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _invalid("limit", _REASON_INVALID_TYPE, _MSG_LIMIT_RANGE)
+    if value < 1:
+        raise _invalid("limit", _REASON_OUT_OF_RANGE, _MSG_LIMIT_RANGE)
     return value
 
 
@@ -442,6 +508,25 @@ class InventoryQueryProtocol(Protocol):
         """返回该 Product 逐 SKU 库存/成本视图（Registry 分配顺序）。"""
         ...
 
+    def get_sku_movements(
+        self,
+        product_key: object,
+        internal_sku: object,
+        context: object,
+        limit: int | None = None,
+    ) -> tuple[InventoryMovement, ...]:
+        """返回单 SKU 库存流水历史（窄面；由并行 S5-03A1 在
+        ``InventoryQueryService`` 追加实现）。
+
+        - 归属/存在性由服务权威判定（未知 SKU → NotFound；跨 Product →
+          InvalidArgument，不回显键值）；
+        - 顺序 = Repository 提交次序**升序**（最早在前）；``limit`` 为正整数时
+          只返回最近 ``limit`` 条（仍按升序）；无流水 = 空 tuple；
+        - 每条恒为 ``InventoryMovement``（含发生时间 / 原因 / actor，不含任何
+          路径 / 正文）；本 Router 只做类型核验与安全投影。
+        """
+        ...
+
 
 @runtime_checkable
 class InventoryCommandProtocol(Protocol):
@@ -515,6 +600,21 @@ class InventoryClockProtocol(Protocol):
 
     def now(self) -> datetime:
         """返回当前 UTC 时间（tz-aware）。"""
+        ...
+
+
+@runtime_checkable
+class ProductWorkspaceQueryProtocol(Protocol):
+    """商品工作区只读查询服务最小消费面（真实对象
+    ``MediaWorkspaceQueryService``；S4-02H1 冻结）。
+
+    只声明 ``query(product_key, context)`` 一个只读方法；要求 READ 能力并按
+    ``product_key`` 返回该 Product 最新 Revision 的媒体工作区视图（商品级身份
+    + style→variant 结构，variant 携带可空 ``internal_sku`` 与有序 detail_media）。
+    """
+
+    def query(self, product_key: object, context: object) -> MediaWorkspaceView:
+        """返回该 Product 最新 Revision 的商品媒体工作区安全公开视图。"""
         ...
 
 
@@ -809,6 +909,7 @@ def create_inventory_router(
     inventory_commands: object,
     allocation_query: object,
     allocation_commands: object,
+    product_workspace_query: object,
     clock: object | None = None,
 ) -> APIRouter:
     """构造 S5 库存与成本 JSON API router（显式注入；构造期 fail-closed 校验）。
@@ -816,17 +917,21 @@ def create_inventory_router(
     参数（全部 runtime_checkable fail-closed，类型不合抛稳定
     ``InvalidArgumentError``）：
 
-    - ``inventory_query``：库存/成本只读查询（真实 ``InventoryQueryService``）。
+    - ``inventory_query``：库存/成本只读查询（真实 ``InventoryQueryService``，
+      须含 S5-03A1 追加的 ``get_sku_movements`` 窄面）。
     - ``inventory_commands``：库存/成本写（真实 ``InventoryCommandService``）。
     - ``allocation_query``：可用量/占用只读查询（真实 ``AllocationQueryService``）。
     - ``allocation_commands``：重分配写（真实 ``AllocationCommandService``）。
+    - ``product_workspace_query``：商品工作区只读查询（真实
+      ``MediaWorkspaceQueryService``；S4-02H1）。
     - ``clock``：可选 tz-aware 时钟提供者（缺省回退系统 UTC 时钟；测试注入固定
       时钟保证确定性）。
 
     工厂不读取环境变量 / 数据根 / 文件；不注册到 ``create_app``（组合装配由
-    调用方显式 ``include_router``）；身份 / CSRF / Host / Idempotency-Key /
-    只读维护门禁由既有全局安全链与服务权威执行。注册三个端点：工作区只读查询、
-    库存/成本动作、重分配创建。
+    调用方显式 ``include_router``，须在 S5-03A1 合并后接线）；身份 / CSRF /
+    Host / Idempotency-Key / 只读维护门禁由既有全局安全链与服务权威执行。注册
+    四个端点：工作区只读查询、单 SKU 流水历史只读查询、库存/成本动作、重分配
+    创建。
     """
     if not isinstance(inventory_query, InventoryQueryProtocol):
         raise _invalid("inventory_query", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
@@ -836,6 +941,9 @@ def create_inventory_router(
         raise _invalid("allocation_query", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
     if not isinstance(allocation_commands, AllocationCommandProtocol):
         raise _invalid("allocation_commands", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+    if not isinstance(product_workspace_query, ProductWorkspaceQueryProtocol):
+        raise _invalid("product_workspace_query", _REASON_DEPENDENCY_INVALID,
+                       _MSG_DEPENDENCY_INVALID)
     if clock is None:
         clock_provider: InventoryClockProtocol = _SystemClock()
     else:
@@ -847,6 +955,7 @@ def create_inventory_router(
     command_service: InventoryCommandProtocol = inventory_commands
     availability_query: AllocationQueryProtocol = allocation_query
     allocation_command_service: AllocationCommandProtocol = allocation_commands
+    workspace_query: ProductWorkspaceQueryProtocol = product_workspace_query
 
     router = APIRouter(prefix=API_PREFIX)
 
@@ -858,8 +967,23 @@ def create_inventory_router(
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
         return _execute_workspace(
-            query_service, availability_query,
+            query_service, availability_query, workspace_query,
             product_key=product_key, ctx=ctx,
+        )
+
+    # ------------------------------------------------------- 单 SKU 流水（只读）
+
+    @router.get(SKU_MOVEMENTS_PATH, name="inventory:sku_movements")
+    def inventory_sku_movements(
+        product_key: str,
+        internal_sku: str,
+        limit: int | None = Query(default=None),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_sku_movements(
+            query_service,
+            product_key=product_key, internal_sku=internal_sku,
+            limit=limit, ctx=ctx,
         )
 
     # ------------------------------------------------------- 库存/成本动作
@@ -896,36 +1020,58 @@ def create_inventory_router(
 def _execute_workspace(
     query_service: InventoryQueryProtocol,
     availability_query: AllocationQueryProtocol,
+    workspace_query: ProductWorkspaceQueryProtocol,
     *,
     product_key: str,
     ctx: ExecutionContext,
 ) -> Response:
-    """工作区只读视图：合并库存/成本与可用量/占用两个查询服务（同序）。
+    """工作区只读视图：媒体商品事实 + 库存/成本 + 可用量/占用（严格 SKU 对齐）。
 
     固定顺序：
 
     1. product_key 路径 token 形状校验（非法 → 稳定 404）。
-    2. ``InventoryQueryService.get_product_inventory``（要求 READ；Viewer 可读）。
-    3. ``AllocationQueryService.get_product_availability``（要求 READ）。
-    4. 两个视图序列必须**同序等长**（都按 Registry 分配顺序）；任一漂移
+    2. ``MediaWorkspaceQueryService.query``（要求 READ；Viewer 可读）：该 Product
+       最新 Revision 的商品级事实与 style→variant 媒体结构。
+    3. ``InventoryQueryService.get_product_inventory`` 与
+       ``AllocationQueryService.get_product_availability``（均要求 READ）。
+    4. 三个来源必须**同序/同集对齐**：库存与占用两个视图序列**同序等长**（都按
+       Registry 分配顺序）；媒体工作区的 variant SKU 集与 Registry SKU 集必须
+       **严格相等**（媒体视图 product_key 也必须与请求一致）；任一漂移
        fail-closed（稳定 ``invalid_state``，reason ``service_result_invalid``），
-       不投影跨 Product / 错位数据。
-    5. 逐 SKU 投影 balance / cost_current / cost_history / availability /
-       allocations；SKU 级 ``blocked`` 快捷修复清单由可用量快照的 ``blocked``
-       事实确定性推导（逐计划归因属组合阶段数据，本版不伪造）。
-    6. ``capabilities`` 由可信请求上下文能力派生（只读角色全 false）。
+       不投影跨 Product / 跨 Revision / 错位数据。
+    5. 逐 SKU（Registry 顺序）投影 balance / cost_current / cost_history /
+       availability / allocations，并按 ``internal_sku`` 对齐 style/variant 投影
+       ``variant_label``（es-CL 款式名 + 维度值确定性组合；无内容 → null）与
+       ``thumbnail_sha256``（variant 有序 detail_media 首个可读 sha256；无媒体 →
+       null）；``cover_sha256`` = 首个**活动** SKU 的缩略图（无 → null）。
+    6. SKU 级 ``blocked`` 快捷修复清单由可用量快照的 ``blocked`` 事实确定性推导
+       （逐计划归因属组合阶段数据，本版不伪造）；``capabilities`` 由可信请求
+       上下文能力派生（只读角色全 false）。
 
     服务抛出的稳定错误（NotFound / PermissionDenied 等）原样交由统一错误处理器。
     """
     key = _require_product_key(product_key)
+    media_view = workspace_query.query(key, ctx)
+    if not isinstance(media_view, MediaWorkspaceView):
+        raise _invalid_state()
+    if media_view.product_key != key:
+        raise _invalid_state()
+    media_map, media_skus = _media_map_by_sku(media_view)
+
     inventory_views = query_service.get_product_inventory(key, ctx)
     allocation_views = availability_query.get_product_availability(key, ctx)
     inventory_rows = tuple(inventory_views)
     allocation_rows = tuple(allocation_views)
     if len(inventory_rows) != len(allocation_rows):
         raise _invalid_state()
+    registry_skus = {view.internal_sku for view in inventory_rows}
+    if registry_skus != media_skus:
+        # 媒体工作区（最新 Revision）与 SKU Registry 漂移：不投影跨 Revision 数据。
+        raise _invalid_state()
+
     skus: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
+    cover_sha256: str | None = None
     for inventory_view, allocation_view in zip(inventory_rows, allocation_rows):
         if not isinstance(inventory_view, SkuInventoryView) \
                 or not isinstance(allocation_view, SkuAllocationView):
@@ -934,9 +1080,18 @@ def _execute_workspace(
             raise _invalid_state()
         sku = inventory_view.internal_sku
         snapshot = allocation_view.snapshot
+        style_variant = media_map.get(sku)
+        variant_label: str | None = None
+        thumbnail_sha256: str | None = None
+        if style_variant is not None:
+            style, variant = style_variant
+            variant_label = _variant_label(style, variant)
+            thumbnail_sha256 = _first_thumbnail(variant)
         skus.append(
             {
                 "internal_sku": sku,
+                "variant_label": variant_label,
+                "thumbnail_sha256": thumbnail_sha256,
                 "balance": _project_balance_row(inventory_view.balance),
                 "cost_current": _project_cost_current(inventory_view.cost_current),
                 "cost_history": _project_cost_history(inventory_view.cost_history),
@@ -944,6 +1099,10 @@ def _execute_workspace(
                 "allocations": _project_accounts(tuple(allocation_view.accounts)),
             }
         )
+        if cover_sha256 is None and style_variant is not None:
+            _style, variant = style_variant
+            if variant.status == "active":
+                cover_sha256 = _first_thumbnail(variant)
         if bool(snapshot.blocked):
             blocked.append(
                 {
@@ -960,12 +1119,131 @@ def _execute_workspace(
             )
     return _json_data(
         {
-            "product_key": key,
+            "product_key": media_view.product_key,
+            "product_name": media_view.product_name,
+            "product_status": media_view.product_status,
+            "product_type_key": media_view.product_type_key,
+            "revision_id": media_view.revision_id,
+            "revision_number": int(media_view.revision_number),
+            "style_count": int(media_view.style_count),
+            "variant_count": int(media_view.variant_count),
+            "active_variant_count": int(media_view.active_variant_count),
+            "cover_sha256": cover_sha256,
             "capabilities": _workspace_capabilities(ctx),
             "skus": skus,
             "blocked": blocked,
         }
     )
+
+
+def _execute_sku_movements(
+    query_service: InventoryQueryProtocol,
+    *,
+    product_key: str,
+    internal_sku: str,
+    limit: int | None,
+    ctx: ExecutionContext,
+) -> Response:
+    """单 SKU 库存流水历史（只读；只经 ``get_sku_movements`` 窄面）。
+
+    顺序：
+
+    1. product_key / internal_sku 路径 token 形状校验（非法 → 稳定 404）。
+    2. ``limit`` 查询参数校验（0 / 负数在服务调用前稳定拒绝）。
+    3. ``InventoryQueryService.get_sku_movements(product_key, internal_sku,
+       context, limit)`` 恰一次调用（要求 READ；未知 SKU → NotFound、跨 Product
+       → InvalidArgument 由服务权威判定并原样透传）。
+    4. 返回逐项核验（恒为 ``InventoryMovement`` 且属于请求 SKU，fail-closed），
+       顺序透传（Repository 升序；limit 时只含最近 N 条仍升序）。
+    5. 安全投影：movement_type / quantity_delta / resulting_balance / reason /
+       actor_id / occurred_at（+ internal_sku）；**不回显** idempotency_key /
+       operation_id / movement_id / reference 内部字段或路径；空历史 = ``[]``。
+    """
+    key = _require_product_key(product_key)
+    sku = _require_internal_sku(internal_sku)
+    cleaned_limit = _require_limit(limit)
+    rows = query_service.get_sku_movements(key, sku, ctx, cleaned_limit)
+    items = tuple(rows)
+    projected = []
+    for movement in items:
+        if not isinstance(movement, InventoryMovement):
+            raise _invalid_state()
+        if movement.internal_sku != sku:
+            raise _invalid_state()
+        projected.append(
+            {
+                "internal_sku": movement.internal_sku,
+                "movement_type": movement.movement_type.value,
+                "quantity_delta": int(movement.quantity_delta),
+                "resulting_balance": int(movement.resulting_balance),
+                "reason": movement.reason,
+                "actor_id": movement.actor_id,
+                "occurred_at": _project_datetime(movement.occurred_at),
+            }
+        )
+    return _json_data(projected)
+
+
+def _media_map_by_sku(
+    view: MediaWorkspaceView,
+) -> tuple[dict[str, tuple[MediaWorkspaceStyleView, MediaWorkspaceVariantView]], set[str]]:
+    """把媒体工作区 style→variant 结构按 ``internal_sku`` 对齐为映射 + SKU 集。
+
+    只收录携带 ``internal_sku`` 的 variant（未分配 SKU 的 variant 不参与对齐）；
+    同一 SKU 在媒体视图出现多次 → fail-closed（registry 每 Product 的 SKU 唯一）。
+    """
+    mapping: dict[str, tuple[MediaWorkspaceStyleView, MediaWorkspaceVariantView]] = {}
+    media_skus: set[str] = set()
+    for style in view.styles:
+        if not isinstance(style, MediaWorkspaceStyleView):
+            raise _invalid_state()
+        for variant in style.variants:
+            if not isinstance(variant, MediaWorkspaceVariantView):
+                raise _invalid_state()
+            if variant.internal_sku is None:
+                continue
+            if variant.internal_sku in mapping:
+                raise _invalid_state()
+            mapping[variant.internal_sku] = (style, variant)
+            media_skus.add(variant.internal_sku)
+    return mapping, media_skus
+
+
+def _variant_label(
+    style: MediaWorkspaceStyleView, variant: MediaWorkspaceVariantView,
+) -> str | None:
+    """es-CL variant 展示标签（确定性组合，不伪造）。
+
+    组合规则：样式可编辑名称（非空时）+ 各维度值（dimensions 已是冻结的
+    color→size 顺序）；逐段去连续重复并去首尾空白；无任何内容 → None
+    （前端回退展示 internal_sku）。
+    """
+    parts: list[str] = []
+    name = style.name.strip() if isinstance(style.name, str) else ""
+    if name:
+        parts.append(name)
+    for _key, value in variant.dimensions:
+        text = str(value).strip() if value is not None else ""
+        if text and (not parts or parts[-1] != text):
+            parts.append(text)
+    if not parts:
+        return None
+    return " · ".join(parts)
+
+
+def _first_thumbnail(variant: MediaWorkspaceVariantView) -> str | None:
+    """variant 有序 detail_media 的首个可读 sha256（64 位小写十六进制）；无 → None。
+
+    不检查 Blob 存在性（本层无 Repository）；内容寻址 sha256 由
+    ``MediaWorkspaceMediaView`` 构造层校验为 64 位小写十六进制，此处只做防御。
+    """
+    for media in variant.detail_media:
+        if not isinstance(media, MediaWorkspaceMediaView):
+            raise _invalid_state()
+        sha = media.sha256
+        if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha) is not None:
+            return sha
+    return None
 
 
 def _execute_action(
@@ -1140,6 +1418,7 @@ __all__ = [
     # 常量
     "API_PREFIX",
     "WORKSPACE_PATH",
+    "SKU_MOVEMENTS_PATH",
     "ACTIONS_PATH",
     "REALLOCATIONS_PATH",
     # 派生
@@ -1149,6 +1428,7 @@ __all__ = [
     "InventoryCommandProtocol",
     "AllocationQueryProtocol",
     "AllocationCommandProtocol",
+    "ProductWorkspaceQueryProtocol",
     "InventoryClockProtocol",
     # 工厂
     "create_inventory_router",
