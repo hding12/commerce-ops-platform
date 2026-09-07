@@ -75,6 +75,28 @@
   显式标记行中按 ``(created_at DESC, cost_record_id DESC)`` 最新的记录，无标记返回
   None（绝不返回 0）；``list`` 同序返回完整历史；读回逐字段严格解码，损坏/篡改
   fail-closed。
+- ``SQLiteChannelAllocationRepository``（S5-02B，migration 12
+  ``create-channel-allocations-and-reallocation``）：``application.inventory.allocation``
+  ``ChannelAllocationRepository`` Protocol 的实现——在 ``channel_allocations``（当前
+  占用行缓存，带指向不可变历史的 writer 指针）+ ``occupancy_change_history``（追加式
+  (change_id, status) 快照：operation 身份/数量差/结果行快照/64 位指纹）之上实现
+  读取与 ``commit_change``；每次提交在单个 ``SQLiteDatabase.transaction``
+  （BEGIN IMMEDIATE）内「历史追加或幂等重放 + 占用行缓存同步」；以冻结纯函数
+  按存储基行确定性推导结果行并与调用方 ``resulting`` 比对（陈旧基行/取消或普通
+  释放删减 UNKNOWN/丢更新一律稳定 ``ConflictError``）；不超分配乐观 CAS（on_hand
+  来自 migration 11 ``inventory_balances`` 严格读 + SKU 全部渠道行合计，并发竞争
+  最后库存时最多一个成功）。读回逐行复核 writer 指向的历史快照一致，损坏/篡改/
+  未知枚举/负数量 fail-closed（``corrupt_stored_record``）。
+- ``SQLiteReallocationRepository``（S5-02B）：重分配计划持久化——计划静态内容
+  （operation/sku/有序步骤）建档后不可变；每次推进（中性状态推进或步骤结果/对账）
+  在同一事务内「追加 (plan_id, status, step_index) 推进历史 + 更新计划缓存 + 同步
+  步骤渠道占用行」，以冻结纯函数（``record_reallocation_step_outcome`` /
+  ``reconcile_reallocation_step``）按存储态重算并与调用方计划比对；断点恢复从已
+  提交状态继续，不重复已确认步骤，减量 FAILED/UNKNOWN 后不执行增量；终态不可再
+  推进。读侧复核缓存与最新推进历史一致、步骤有序、静态指纹一致，损坏 fail-closed。
+- ``SQLiteReconciliationRepository``（S5-02B）：``ReconciliationRepository`` Protocol
+  的实现——``reconcile_evidence`` 纯追加式；同 ``reconcile_id`` 同内容重放幂等、
+  异内容稳定 ``ConflictError``；``list`` 按 occurred_at/reconcile_id 升序返回。
 - ``SQLiteHeroVersionRepository``（S4-01c，migration 8 ``create-initial-hero-versions``）：
   ``application.media.repository.HeroVersionRepository`` Protocol 的实现——把 S4-01b
   纯状态机安全接入既有 ``hero_versions``/``hero_version_bindings`` 表：确定性读取
@@ -114,6 +136,11 @@ from .intake_repository import SQLiteIntakeSessionRepository
 from .hero_repository import SQLiteHeroVersionRepository
 from .inventory_repository import SQLiteInventoryLedgerRepository
 from .inventory_cost_repository import SQLitePurchaseCostRepository
+from .allocation_repository import (
+    SQLiteChannelAllocationRepository,
+    SQLiteReallocationRepository,
+    SQLiteReconciliationRepository,
+)
 from .repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
@@ -131,6 +158,9 @@ __all__ = [
     "SQLiteHeroVersionRepository",
     "SQLiteInventoryLedgerRepository",
     "SQLitePurchaseCostRepository",
+    "SQLiteChannelAllocationRepository",
+    "SQLiteReallocationRepository",
+    "SQLiteReconciliationRepository",
     "SQLiteSkuRegistryRepository",
     "SchemaMigration",
     "IntegrityIssue",

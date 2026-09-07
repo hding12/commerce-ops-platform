@@ -118,6 +118,28 @@ INITIAL=0 流水/余额（operation/movement/balance 三行一套，以各自 ``
 一致性（on_hand == 最新流水 resulting_balance、revision == 该 SKU 流水数、
 updated_at == 最新流水时间）由 Repository 读侧逐字段复核，损坏/篡改 fail-closed。
 
+版本 12（``create-channel-allocations-and-reallocation``，S5-02B）在末尾连续追加
+渠道库存占用/重分配/对账六表（全部 STRICT）：``channel_allocations``（当前占用
+**行缓存**：internal_sku + channel_account_key 双主键，均外键/不透明键规则见下；
+confirmed/unknown 非负 INTEGER，行不可删除；writer_type/writer_id/writer_state
+三列指向写入该行数量快照的不可变历史记录，读侧据此复核缓存与历史一致）、
+``occupancy_change_history``（**追加式占用变更历史**：(change_id, status) 复合主
+键；每行保存 operation_id/internal_sku/channel_account_key/quantity_delta、结果
+行数量快照与 64 位小写十六进制稳定请求指纹；trigger 拒绝 UPDATE/DELETE）、
+``reallocation_plans``（重分配**计划当前状态缓存**：plan_id 主键 + 静态内容
+指纹列；状态只允许八个重分配 token）、``reallocation_plan_steps``（计划的
+**有序步骤**：(plan_id, ordinal) 主键 + (plan_id, channel_account_key) 唯一；
+步骤行静态不可改写）与 ``reallocation_plan_history``（**追加式计划推进历史**：
+(plan_id, status, step_index) 复合主键，含执行/停滞步骤渠道与行数量快照及状态
+指纹；trigger 拒绝 UPDATE/DELETE），以及 ``reconcile_evidence``（**追加式对账
+证据**：reconcile_id 主键 + outcome token + 参考二元组成对 CHECK；trigger 拒绝
+UPDATE/DELETE）。身份与数量语义：internal_sku 一律外键引用不可变
+``sku_assignments``；channel_account_key 为**不透明账号键**（只做 token 形状
+约束，不存账号凭据/secret）；时间定宽 UTC 文本；历史行/证据行永不改写，读侧与
+写侧由 Repository 在 IMMEDIATE 事务内以乐观 CAS 复核占用合计不超过 on_hand
+（on_hand 来自 migration 11 ``inventory_balances``，超额的存量事实允许保存并进入
+BLOCKED，但后续增量一律拒绝）。
+
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
 """
@@ -1782,6 +1804,334 @@ END
 """ % (_SKU_INITIAL_OPEN_FINGERPRINT, _SKU_INITIAL_REASON, _SKU_INITIAL_ACTOR)
 
 
+# ---------------------------------------------------------------- 版本 12 DDL（S5-02B）
+
+# 渠道库存占用 / 安全重分配 / UNKNOWN 对账六表（全部 STRICT）。约定：
+#  - internal_sku 一律外键引用不可变 sku_assignments；channel_account_key 为不透明
+#    账号键，只做 token 形状约束（数据库层拒绝空文本与控制字符），不存任何凭据。
+#  - 历史/推进/证据行 append-only（trigger 拒绝 UPDATE/DELETE）；状态 token 与
+#    合同枚举精确一致；时间统一定宽 UTC 文本；指纹为 64 位小写十六进制。
+#  - 数量列 INTEGER（STRICT：文本/浮点/NULL 被列类型拒绝；bool 与任意文本由
+#    Repository/合同层在绑定前以类型检查拒绝）。
+
+# 当前占用行缓存：唯一身份 (internal_sku, channel_account_key)；confirmed 与
+# unknown 均为非负整数；行一经建立不可删除。writer_* 三列指向**写入该行当前
+# 数量快照**的不可变历史行（occupancy_change_history 或 reallocation_plan_history），
+# 供 Repository 读侧逐行复核缓存与历史一致（损坏/篡改 fail-closed）；Repository
+# 在同一 IMMEDIATE 事务内追加历史 + 更新缓存，绝不独立改写。
+_CHANNEL_ALLOCATIONS_DDL = """
+CREATE TABLE channel_allocations (
+    internal_sku              TEXT NOT NULL
+                              REFERENCES sku_assignments (internal_sku)
+                              CHECK (internal_sku <> ''
+                                     AND internal_sku NOT GLOB
+                                         '*[' || char(1) || '-' || char(32)
+                                         || char(127) || ']*'),
+    channel_account_key       TEXT NOT NULL
+                              CHECK (channel_account_key <> ''
+                                     AND channel_account_key NOT GLOB
+                                         '*[' || char(1) || '-' || char(32)
+                                         || char(127) || ']*'),
+    confirmed_quantity        INTEGER NOT NULL
+                              CHECK (confirmed_quantity >= 0),
+    unknown_exposure_quantity INTEGER NOT NULL
+                              CHECK (unknown_exposure_quantity >= 0),
+    writer_type               TEXT NOT NULL
+                              CHECK (writer_type IN ('change', 'plan')),
+    writer_id                 TEXT NOT NULL
+                              CHECK (writer_id <> ''
+                                     AND writer_id NOT GLOB
+                                         '*[' || char(1) || '-' || char(32)
+                                         || char(127) || ']*'),
+    writer_state              TEXT NOT NULL
+                              CHECK (writer_state <> ''
+                                     AND writer_state NOT GLOB
+                                         '*[' || char(1) || '-' || char(32)
+                                         || char(127) || ']*'),
+    PRIMARY KEY (internal_sku, channel_account_key)
+) STRICT
+"""
+
+# 占用行不可删除（占用历史/审计依赖行永久存续；归零行保留）。
+_CHANNEL_ALLOCATIONS_NO_DELETE_DDL = """
+CREATE TRIGGER channel_allocations_no_delete
+BEFORE DELETE ON channel_allocations
+BEGIN
+    SELECT RAISE(ABORT, 'channel allocation rows are not removable');
+END
+"""
+
+# 单渠道占用变更的**追加式历史**：(change_id, status) 复合主键保证每个计划状态至多
+# 落一次（状态机无环；同键重放由 Repository 判定幂等/漂移）。每行保存该提交的
+# operation 身份、目标行数量快照（结果占用行）与稳定请求指纹。
+_OCCUPANCY_CHANGE_HISTORY_DDL = """
+CREATE TABLE occupancy_change_history (
+    change_id              TEXT NOT NULL
+                           CHECK (change_id <> ''
+                                  AND change_id NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*'),
+    status                 TEXT NOT NULL
+                           CHECK (status IN ('draft', 'confirmed', 'queued',
+                                             'cancelled', 'succeeded', 'unknown',
+                                             'failed', 'needs_review')),
+    operation_id           TEXT NOT NULL
+                           CHECK (operation_id <> ''
+                                  AND operation_id NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*'),
+    internal_sku           TEXT NOT NULL
+                           REFERENCES sku_assignments (internal_sku)
+                           CHECK (internal_sku <> ''
+                                  AND internal_sku NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*'),
+    channel_account_key    TEXT NOT NULL
+                           CHECK (channel_account_key <> ''
+                                  AND channel_account_key NOT GLOB
+                                      '*[' || char(1) || '-' || char(32)
+                                      || char(127) || ']*'),
+    quantity_delta         INTEGER NOT NULL
+                           CHECK (quantity_delta <> 0),
+    confirmed_after        INTEGER NOT NULL
+                           CHECK (confirmed_after >= 0),
+    unknown_after          INTEGER NOT NULL
+                           CHECK (unknown_after >= 0),
+    request_fingerprint    TEXT NOT NULL
+                           CHECK (length(request_fingerprint) = 64
+                                  AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    PRIMARY KEY (change_id, status)
+) STRICT
+"""
+
+# append-only：占用变更历史一经写入不可改写、不可移除。
+_OCCUPANCY_CHANGE_HISTORY_NO_UPDATE_DDL = """
+CREATE TRIGGER occupancy_change_history_no_update
+BEFORE UPDATE ON occupancy_change_history
+BEGIN
+    SELECT RAISE(ABORT, 'occupancy change history is append-only');
+END
+"""
+
+_OCCUPANCY_CHANGE_HISTORY_NO_DELETE_DDL = """
+CREATE TRIGGER occupancy_change_history_no_delete
+BEFORE DELETE ON occupancy_change_history
+BEGIN
+    SELECT RAISE(ABORT, 'occupancy change history is append-only');
+END
+"""
+
+# 重分配计划**当前状态缓存**：plan_id 主键 + operation_id/internal_sku 静态身份 +
+# 八个状态 token + 步进下标；content_fingerprint 冻结计划静态内容（operation/sku/
+# 有序步骤）供读侧复核。状态/下标推进只允许 Repository 在同一 IMMEDIATE 事务内
+# 与 reallocation_plan_history 追加同步完成。
+_REALLOCATION_PLANS_DDL = """
+CREATE TABLE reallocation_plans (
+    plan_id             TEXT PRIMARY KEY NOT NULL
+                        CHECK (plan_id <> ''
+                               AND plan_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    operation_id        TEXT NOT NULL
+                        CHECK (operation_id <> ''
+                               AND operation_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    internal_sku        TEXT NOT NULL
+                        REFERENCES sku_assignments (internal_sku)
+                        CHECK (internal_sku <> ''
+                               AND internal_sku NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    status              TEXT NOT NULL
+                        CHECK (status IN ('draft', 'approved', 'decreasing',
+                                          'increasing', 'succeeded', 'unknown',
+                                          'failed', 'needs_review')),
+    step_index          INTEGER NOT NULL
+                        CHECK (step_index >= 0),
+    content_fingerprint TEXT NOT NULL
+                        CHECK (length(content_fingerprint) = 64
+                               AND content_fingerprint NOT GLOB '*[^0-9a-f]*')
+) STRICT
+"""
+
+# 计划缓存行不可删除（与历史/审计共存续）。
+_REALLOCATION_PLANS_NO_DELETE_DDL = """
+CREATE TRIGGER reallocation_plans_no_delete
+BEFORE DELETE ON reallocation_plans
+BEGIN
+    SELECT RAISE(ABORT, 'reallocation plan rows are not removable');
+END
+"""
+
+# 计划的**有序步骤**：先减后增排序（静态校验在 Repository 以合同 DTO 构造/读回
+# 复核；数据库层只约束单行形状）。(plan_id, ordinal) 主键、同一计划渠道唯一。
+_REALLOCATION_PLAN_STEPS_DDL = """
+CREATE TABLE reallocation_plan_steps (
+    plan_id             TEXT NOT NULL
+                        REFERENCES reallocation_plans (plan_id)
+                        CHECK (plan_id <> ''
+                               AND plan_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    ordinal             INTEGER NOT NULL
+                        CHECK (ordinal >= 0),
+    channel_account_key TEXT NOT NULL
+                        CHECK (channel_account_key <> ''
+                               AND channel_account_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    quantity_delta      INTEGER NOT NULL
+                        CHECK (quantity_delta <> 0),
+    PRIMARY KEY (plan_id, ordinal),
+    UNIQUE (plan_id, channel_account_key)
+) STRICT
+"""
+
+# 步骤静态不可改写（同一计划一旦建档，渠道/数量/顺序不再变化）。
+_REALLOCATION_PLAN_STEPS_NO_UPDATE_DDL = """
+CREATE TRIGGER reallocation_plan_steps_no_update
+BEFORE UPDATE ON reallocation_plan_steps
+BEGIN
+    SELECT RAISE(ABORT, 'reallocation plan steps are immutable');
+END
+"""
+
+_REALLOCATION_PLAN_STEPS_NO_DELETE_DDL = """
+CREATE TRIGGER reallocation_plan_steps_no_delete
+BEFORE DELETE ON reallocation_plan_steps
+BEGIN
+    SELECT RAISE(ABORT, 'reallocation plan steps are immutable');
+END
+"""
+
+# 重分配计划的**追加式推进历史**：(plan_id, status, step_index) 复合主键 —— 状态
+# 机无环且 step_index 单调推进，任一 (状态, 下标) 至多落一次；同键重放由 Repository
+# 判定幂等/漂移。DRAFT/APPROVED 中性推进行不涉占用行（channel/数量快照为 NULL）；
+# 执行/停滞/对账推进行记录该步骤渠道与结果行数量快照（与 channel_allocations 的
+# writer 指针互相对齐）。
+_REALLOCATION_PLAN_HISTORY_DDL = """
+CREATE TABLE reallocation_plan_history (
+    plan_id              TEXT NOT NULL
+                         CHECK (plan_id <> ''
+                                AND plan_id NOT GLOB
+                                    '*[' || char(1) || '-' || char(32)
+                                    || char(127) || ']*'),
+    status               TEXT NOT NULL
+                         CHECK (status IN ('draft', 'approved', 'decreasing',
+                                           'increasing', 'succeeded', 'unknown',
+                                           'failed', 'needs_review')),
+    step_index           INTEGER NOT NULL
+                         CHECK (step_index >= 0),
+    channel_account_key  TEXT
+                         CHECK (channel_account_key IS NULL
+                                OR (channel_account_key <> ''
+                                    AND channel_account_key NOT GLOB
+                                        '*[' || char(1) || '-' || char(32)
+                                        || char(127) || ']*')),
+    confirmed_after      INTEGER
+                         CHECK (confirmed_after IS NULL OR confirmed_after >= 0),
+    unknown_after        INTEGER
+                         CHECK (unknown_after IS NULL OR unknown_after >= 0),
+    request_fingerprint  TEXT NOT NULL
+                         CHECK (length(request_fingerprint) = 64
+                                AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    PRIMARY KEY (plan_id, status, step_index),
+    -- 执行/停滞行必须成对携带步骤渠道与行数量快照；中性行三者全空。
+    CHECK ((channel_account_key IS NULL) = (confirmed_after IS NULL)),
+    CHECK ((confirmed_after IS NULL) = (unknown_after IS NULL))
+) STRICT
+"""
+
+# append-only：计划推进历史一经写入不可改写、不可移除。
+_REALLOCATION_PLAN_HISTORY_NO_UPDATE_DDL = """
+CREATE TRIGGER reallocation_plan_history_no_update
+BEFORE UPDATE ON reallocation_plan_history
+BEGIN
+    SELECT RAISE(ABORT, 'reallocation plan history is append-only');
+END
+"""
+
+_REALLOCATION_PLAN_HISTORY_NO_DELETE_DDL = """
+CREATE TRIGGER reallocation_plan_history_no_delete
+BEFORE DELETE ON reallocation_plan_history
+BEGIN
+    SELECT RAISE(ABORT, 'reallocation plan history is append-only');
+END
+"""
+
+# 追加式对账证据：reconcile_id 主键；outcome 精确三 token；参考来源二元组成对出现；
+# occurred_at 定宽 UTC（时间由证据 DTO 携带，Repository 不读时钟）。
+_RECONCILE_EVIDENCE_DDL = """
+CREATE TABLE reconcile_evidence (
+    reconcile_id        TEXT PRIMARY KEY NOT NULL
+                        CHECK (reconcile_id <> ''
+                               AND reconcile_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    internal_sku        TEXT NOT NULL
+                        REFERENCES sku_assignments (internal_sku)
+                        CHECK (internal_sku <> ''
+                               AND internal_sku NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    channel_account_key TEXT NOT NULL
+                        CHECK (channel_account_key <> ''
+                               AND channel_account_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    outcome             TEXT NOT NULL
+                        CHECK (outcome IN ('confirmed', 'unknown', 'failed')),
+    reason              TEXT NOT NULL
+                        CHECK (reason <> ''),
+    actor_id            TEXT NOT NULL
+                        CHECK (actor_id <> ''
+                               AND actor_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    occurred_at         TEXT NOT NULL
+                        CHECK (occurred_at GLOB
+                               ('[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                                || 'T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+                                || '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+                                || '+00:00')),
+    reference_type      TEXT
+                        CHECK (reference_type IS NULL
+                               OR (reference_type <> ''
+                                   AND reference_type NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*')),
+    reference_id        TEXT
+                        CHECK (reference_id IS NULL
+                               OR (reference_id <> ''
+                                   AND reference_id NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*')),
+    request_fingerprint TEXT NOT NULL
+                        CHECK (length(request_fingerprint) = 64
+                               AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    CHECK ((reference_type IS NULL) = (reference_id IS NULL))
+) STRICT
+"""
+
+# append-only：对账证据一经写入不可改写、不可移除。
+_RECONCILE_EVIDENCE_NO_UPDATE_DDL = """
+CREATE TRIGGER reconcile_evidence_no_update
+BEFORE UPDATE ON reconcile_evidence
+BEGIN
+    SELECT RAISE(ABORT, 'reconcile evidence is append-only');
+END
+"""
+
+_RECONCILE_EVIDENCE_NO_DELETE_DDL = """
+CREATE TRIGGER reconcile_evidence_no_delete
+BEFORE DELETE ON reconcile_evidence
+BEGIN
+    SELECT RAISE(ABORT, 'reconcile evidence is append-only');
+END
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -1974,6 +2324,28 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _INVENTORY_INITIAL_BACKFILL_MOVEMENTS_DDL,
             _INVENTORY_INITIAL_BACKFILL_BALANCES_DDL,
             _SKU_ASSIGNMENTS_OPEN_INVENTORY_LEDGER_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=12,
+        name="create-channel-allocations-and-reallocation",
+        statements=(
+            _CHANNEL_ALLOCATIONS_DDL,
+            _CHANNEL_ALLOCATIONS_NO_DELETE_DDL,
+            _OCCUPANCY_CHANGE_HISTORY_DDL,
+            _OCCUPANCY_CHANGE_HISTORY_NO_UPDATE_DDL,
+            _OCCUPANCY_CHANGE_HISTORY_NO_DELETE_DDL,
+            _REALLOCATION_PLANS_DDL,
+            _REALLOCATION_PLANS_NO_DELETE_DDL,
+            _REALLOCATION_PLAN_STEPS_DDL,
+            _REALLOCATION_PLAN_STEPS_NO_UPDATE_DDL,
+            _REALLOCATION_PLAN_STEPS_NO_DELETE_DDL,
+            _REALLOCATION_PLAN_HISTORY_DDL,
+            _REALLOCATION_PLAN_HISTORY_NO_UPDATE_DDL,
+            _REALLOCATION_PLAN_HISTORY_NO_DELETE_DDL,
+            _RECONCILE_EVIDENCE_DDL,
+            _RECONCILE_EVIDENCE_NO_UPDATE_DDL,
+            _RECONCILE_EVIDENCE_NO_DELETE_DDL,
         ),
     ),
 )
