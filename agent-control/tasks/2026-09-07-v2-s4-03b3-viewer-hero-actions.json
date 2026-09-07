@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-07-v2-s4-03b3-viewer-hero-actions",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-03b3-viewer-hero-actions",
+  "objective": "修复媒体主图版本页 Viewer 仍渲染归档、克隆及其它写操作按钮的问题，使前端只读界面与后端能力门禁一致。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/static/js/media.js",
+    "commerce-ops/tests/test_media_frontend_contracts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/css/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s403b3-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s403b3-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s403b3-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_media_frontend_contracts.py commerce-ops/tests/test_media_pages.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只修复既有媒体主图版本页的 Viewer 前端授权渲染，不改变 API、领域合同、Hero 状态机、信息架构或视觉方向。",
+    "当 state.canWrite 为 false 时，DRAFT、READY、ARCHIVED 任一主图版本均不得渲染编辑绑定、重命名、发布、删除草稿、归档、克隆为新草稿或任何其它写操作按钮/输入框；只保留版本名称、状态、绑定计数、更新时间等只读事实。",
+    "Editor 现有行为保持不变：DRAFT 可编辑/重命名/发布/删除，READY 可归档/克隆，ARCHIVED 可按现有合同提供允许的写动作。后端授权仍是最终门禁。",
+    "Viewer 页面继续显示明确中文只读说明，版本名称可作为不可交互文本或禁用控件，但不能造成可编辑暗示。",
+    "补充定向测试覆盖 Viewer 在 DRAFT、READY、ARCHIVED 三种版本状态下均无写入口，并防止未来仅依赖 heroActionsFor(status) 绕过 state.canWrite。",
+    "仅生成一个 allowlist 提交，运行验证命令并报告退出码、越界与敏感路径声明。"
+  ]
+}
