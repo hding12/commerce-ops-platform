@@ -30,6 +30,16 @@
   sha / sort_order / 绑定时间、终态零绑定、重复绑定行 → get / list / save /
   delete_draft 一律稳定 ConfigurationError ``corrupt_stored_record``，不静默修复。
 - 公开错误不回显动态值（名称 / ID / mutation ID / SHA / variant_id / 时间 / 路径）。
+- S4-02F3 显式事务内原语（``create_draft_locked`` / ``save_locked`` /
+  ``delete_draft_locked``）：非事务连接拒绝；独立 create 只写
+  ``source_hero_mutation_id``（``source_mutation_id`` 恒 NULL）并在同事务内确认
+  来源 ``media_mutations`` 行满足 migration 10 来源约束（存在、同商品、同
+  object、hero mutate create_draft/clone_draft completed）；来源缺失 →
+  NotFoundError，错商品/错 object/错 action/错 operation/非 completed → 稳定
+  冲突，来源重复占用 → 稳定冲突；原语自身不 commit/rollback，外层回滚零残留；
+  save/delete 在外部事务内复用完整 CAS / 状态转换 / 绑定替换 / DRAFT 删除规则
+  （旧快照/缺失/终态/撞名 fail-closed）；两类来源 XOR 严格读回（含读侧
+  provenance 损坏 fail-closed）；既有 public API 回归不受影响。
 
 本文件只用 tmp_path SQLite 与标准库线程；不读取或写入任何正式 data root /
 workspace / state / secrets / 日志 / 媒体文件。
@@ -1383,3 +1393,710 @@ def test_full_lifecycle_create_edit_promote_archive_clone_delete(
     repo.delete_draft(edited)
     assert repo.get("hero-life-2") is None
     assert repo.get("hero-life").status is HeroVersionStatus.ARCHIVED
+
+
+# ================================================================ 独立媒体来源种子
+
+
+_FINGERPRINT = "ab" * 32  # 64 位小写十六进制（media_mutations CHECK）。
+
+
+def _seed_hero_source_mutation(db_path: str, mutation_id: str, *,
+                               product_key: str = PRODUCT_KEY,
+                               object_id: str, action: str = "create_draft",
+                               operation: str = "media.hero.mutate",
+                               status: str = "completed",
+                               needs_review_reason: str | None = None,
+                               idempotency_key: str | None = None) -> str:
+    """直接写入一条 media_mutations 台账行（completed create_draft 默认；独立
+    Hero mutation 来源种子），返回 mutation_id。"""
+    reason = needs_review_reason
+    if status == "needs_review" and reason is None:
+        reason = "policy-hold"
+    conn = _raw(db_path, foreign_keys=True)
+    try:
+        conn.execute(
+            "INSERT INTO media_mutations (mutation_id, operation, action,"
+            " idempotency_key, request_fingerprint, actor, source, request_id,"
+            " triggered_by, product_key, object_id, status, needs_review_reason,"
+            " occurred_at) VALUES (?, ?, ?, ?, ?, 'alice', 'web', ?, NULL, ?,"
+            " ?, ?, ?, ?)",
+            (mutation_id, operation, action,
+             idempotency_key if idempotency_key is not None
+             else f"idem-{mutation_id}",
+             _FINGERPRINT, f"req-{mutation_id}", product_key, object_id,
+             status, reason, _T_ENCODED),
+        )
+    finally:
+        conn.close()
+    return mutation_id
+
+
+def _locked_create(database: SQLiteDatabase, repo,
+                   version: HeroVersion, source_hero_mutation_id: str) -> None:
+    """在显式事务内 create_draft_locked 并正常提交（模拟媒体提交器外层事务）。"""
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            repo.create_draft_locked(conn, version,
+                                     source_hero_mutation_id=source_hero_mutation_id)
+    finally:
+        conn.close()
+
+
+def _source_columns(db_path: str, hero_version_id: str) -> tuple[object, object]:
+    row = _select(db_path,
+                  "SELECT source_mutation_id, source_hero_mutation_id"
+                  " FROM hero_versions WHERE hero_version_id = ?",
+                  (hero_version_id,))
+    assert len(row) == 1
+    return (row[0]["source_mutation_id"], row[0]["source_hero_mutation_id"])
+
+
+# ================================================================ 事务门禁
+
+
+def test_locked_writes_reject_connections_without_active_transaction(
+    database, repo, db_path,
+) -> None:
+    """非事务连接 / 非连接对象 → InvalidStateError requires_transaction（原语
+    自身不 begin/commit；也不允许在 autocommit 连接上裸写）。"""
+    _seed_hero_source_mutation(db_path, "mm-txn-1", object_id="hero-txn")
+    version = draft(hero_version_id="hero-txn")
+    conn = database.connect()
+    try:
+        assert not conn.in_transaction
+        with pytest.raises(InvalidStateError) as exc:
+            repo.create_draft_locked(conn, version,
+                                     source_hero_mutation_id="mm-txn-1")
+        assert exc.value.details == {"reason": "requires_transaction"}
+        _assert_no_echo(exc.value, "hero-txn", "mm-txn-1")
+        with pytest.raises(InvalidStateError) as exc:
+            repo.save_locked(conn, version, version)
+        assert exc.value.details == {"reason": "requires_transaction"}
+        with pytest.raises(InvalidStateError) as exc:
+            repo.delete_draft_locked(conn, version)
+        assert exc.value.details == {"reason": "requires_transaction"}
+    finally:
+        conn.close()
+    # 非连接对象同样稳定拒绝（getattr 门禁），不泄漏 AttributeError。
+    with pytest.raises(InvalidStateError) as exc:
+        repo.save_locked(object(), version, version)  # type: ignore[arg-type]
+    assert exc.value.details == {"reason": "requires_transaction"}
+    assert _count(db_path, "hero_versions") == 0
+    assert _count(db_path, "hero_version_bindings") == 0
+
+
+def test_locked_create_leaves_commit_decision_to_caller(
+    database, repo, db_path,
+) -> None:
+    """create_draft_locked 不 commit/rollback：调用方手工 BEGIN 后写入不可见，
+    ROLLBACK 整体丢弃；COMMIT 后严格读回。"""
+    _seed_hero_source_mutation(db_path, "mm-commit-1", object_id="hero-c1")
+    version = draft(hero_version_id="hero-c1",
+                    bindings=(binding("v-1", 1), binding("v-2", 2)))
+    conn = database.connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        repo.create_draft_locked(conn, version,
+                                 source_hero_mutation_id="mm-commit-1")
+        assert conn.in_transaction  # 原语没有擅自提交。
+        assert repo.get("hero-c1") is None  # 其他连接看不到未提交写入。
+        conn.execute("ROLLBACK")
+    finally:
+        conn.close()
+    assert _count(db_path, "hero_versions") == 0
+    assert _count(db_path, "hero_version_bindings") == 0
+    # 正向：调用方 COMMIT 后写入可见。
+    conn = database.connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        repo.create_draft_locked(conn, version,
+                                 source_hero_mutation_id="mm-commit-1")
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+    assert repo.get("hero-c1") == version
+    assert _source_columns(db_path, "hero-c1") == (None, "mm-commit-1")
+
+
+def test_locked_multi_step_composition_rolls_back_together(
+    database, repo, db_path,
+) -> None:
+    """模拟媒体提交器同事务多步组合：create_draft_locked 成功后后续一步稳定冲突
+    → 外层整体回滚，先写内容零残留。"""
+    _seed_hero_source_mutation(db_path, "mm-comp-1", object_id="hero-comp-1")
+    _seed_hero_source_mutation(db_path, "mm-comp-2", object_id="hero-comp-2")
+    first = draft(hero_version_id="hero-comp-1", version_name="版本A")
+    second = draft(hero_version_id="hero-comp-2", version_name="版本B")
+    conn = database.connect()
+    try:
+        with pytest.raises(ConflictError) as exc:
+            with database.transaction(conn):
+                repo.create_draft_locked(conn, first,
+                                         source_hero_mutation_id="mm-comp-1")
+                repo.create_draft_locked(conn, second,
+                                         source_hero_mutation_id="mm-comp-2")
+                # 先成功推进 first，随后用旧 first 快照做 CAS → 稳定冲突。
+                repo.save_locked(conn, first, first.rename("版本A2", at=T1))
+                repo.save_locked(conn, first, first.rename("版本A3", at=T2))
+    finally:
+        conn.close()
+    assert exc.value.details == {"reason": "hero_version_changed"}
+    assert _count(db_path, "hero_versions") == 0
+    assert _count(db_path, "hero_version_bindings") == 0
+
+
+# ================================================================ create_draft_locked
+
+
+def test_create_draft_locked_writes_draft_and_bindings_with_hero_source(
+    database, repo, db_path,
+) -> None:
+    """独立 Hero mutation 新建 DRAFT + 绑定：只写 source_hero_mutation_id
+    （source_mutation_id 恒 NULL），版本行/绑定同事务，严格读回。"""
+    _seed_hero_source_mutation(db_path, "mm-lk-1", object_id="hero-lk-1")
+    version = draft(hero_version_id="hero-lk-1",
+                    version_name="CampañaHero",
+                    bindings=(binding("v-2", 2), binding("v-1", 1)))
+    _locked_create(database, repo, version, "mm-lk-1")
+    fetched = repo.get("hero-lk-1")
+    assert fetched == version
+    assert fetched is not None
+    assert fetched.status is HeroVersionStatus.DRAFT
+    assert [b.variant_id for b in fetched.bindings] == ["v-1", "v-2"]
+    assert repo.list(PRODUCT_KEY) == (version,)
+    # XOR 严格读回：hero 来源列写入、Product Apply 来源列 NULL。
+    assert _source_columns(db_path, "hero-lk-1") == (None, "mm-lk-1")
+    rows = _select(db_path,
+                   "SELECT variant_id, sort_order FROM hero_version_bindings"
+                   " WHERE hero_version_id = ? ORDER BY variant_id",
+                   ("hero-lk-1",))
+    assert [(str(r["variant_id"]), int(r["sort_order"])) for r in rows] == [
+        ("v-1", 0), ("v-2", 1),
+    ]
+
+
+def test_create_draft_locked_accepts_clone_draft_source(database, repo) -> None:
+    """migration 10 允许 clone_draft 来源（台账 object = 克隆新版本 id）。"""
+    db_path = str(database.path)
+    _seed_hero_source_mutation(db_path, "mm-clone-src", action="clone_draft",
+                               object_id="hero-clone-lk")
+    clone = draft(hero_version_id="hero-clone-lk",
+                  version_name="克隆版本", bindings=(binding("v-1", 1),))
+    _locked_create(database, repo, clone, "mm-clone-src")
+    assert repo.get("hero-clone-lk") == clone
+    assert _source_columns(db_path, "hero-clone-lk") == (None, "mm-clone-src")
+
+
+def test_create_draft_locked_input_rejections(database, repo, db_path) -> None:
+    """非 DRAFT、非 HeroVersion、非法 source token 稳定拒绝（与 Product Apply
+    create_draft 同规则，不回显输入正文）。"""
+    _seed_hero_source_mutation(db_path, "mm-in-1", object_id="hero-in")
+    ready = draft(status=HeroVersionStatus.READY, bindings=(binding("v-1"),))
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            with pytest.raises(InvalidStateError) as exc:
+                repo.create_draft_locked(conn, ready,
+                                         source_hero_mutation_id="mm-in-1")
+            assert exc.value.details == {"field": "status",
+                                         "reason": "create_requires_draft"}
+            with pytest.raises(InvalidArgumentError):
+                repo.create_draft_locked(conn, "hero-in",  # type: ignore[arg-type]
+                                         source_hero_mutation_id="mm-in-1")
+            for bad in (None, 7, "", "   ", "bad\x01token"):
+                with pytest.raises(InvalidArgumentError):
+                    repo.create_draft_locked(conn, draft(hero_version_id="hero-in"),
+                                             source_hero_mutation_id=bad)
+    finally:
+        conn.close()
+    assert _count(db_path, "hero_versions") == 0
+
+
+def test_create_draft_locked_missing_source_is_not_found(database, repo) -> None:
+    """来源台账行不存在 → NotFoundError（不伪装不存在为冲突）。"""
+    version = draft(hero_version_id="hero-lost")
+    conn = database.connect()
+    try:
+        with pytest.raises(NotFoundError) as exc:
+            with database.transaction(conn):
+                repo.create_draft_locked(conn, version,
+                                         source_hero_mutation_id="mm-lost-1")
+    finally:
+        conn.close()
+    assert exc.value.code is ErrorCode.NOT_FOUND
+    assert exc.value.details == {"reason": "source_mutation_not_found"}
+    _assert_no_echo(exc.value, "mm-lost-1", "hero-lost")
+    assert repo.get("hero-lost") is None
+
+
+def test_create_draft_locked_forged_sources_mismatch_conflicts(
+    database, repo, db_path,
+) -> None:
+    """来源行存在但违反 migration 10 来源约束（错商品/错 object/错 action/错
+    operation/非 completed）→ 稳定 ConflictError hero_source_mutation_mismatch，
+    零残留、不回显值。"""
+    cases = [
+        # (种子覆盖, 版本覆盖)
+        ({"product_key": PRODUCT_OTHER},
+         {"product_key": PRODUCT_KEY, "hero_version_id": "hero-forge-1"}),
+        ({"object_id": "hero-other"},
+         {"hero_version_id": "hero-forge-2"}),
+        ({"action": "promote"},
+         {"hero_version_id": "hero-forge-3"}),
+        ({"operation": "media.gallery.register", "action": "register"},
+         {"hero_version_id": "hero-forge-4"}),
+        ({"status": "needs_review"},
+         {"hero_version_id": "hero-forge-5"}),
+    ]
+    for index, (seed_overrides, version_overrides) in enumerate(cases, start=1):
+        mutation_id = f"mm-forge-{index}"
+        seed_overrides = dict(seed_overrides)
+        object_id = str(seed_overrides.pop("object_id",
+                                          f"hero-forge-{index}"))
+        _seed_hero_source_mutation(db_path, mutation_id,
+                                   object_id=object_id, **seed_overrides)
+        version = draft(hero_version_id=str(version_overrides["hero_version_id"]),
+                        product_key=str(version_overrides.get("product_key",
+                                                              PRODUCT_KEY)))
+        conn = database.connect()
+        try:
+            with pytest.raises(ConflictError) as exc:
+                with database.transaction(conn):
+                    repo.create_draft_locked(
+                        conn, version,
+                        source_hero_mutation_id=mutation_id,
+                    )
+        finally:
+            conn.close()
+        assert exc.value.details == {
+            "reason": "hero_source_mutation_mismatch",
+        }
+        _assert_no_echo(exc.value, mutation_id, version.hero_version_id,
+                        version.product_key)
+        assert repo.get(version.hero_version_id) is None
+    assert _count(db_path, "hero_versions") == 0
+    assert _count(db_path, "hero_version_bindings") == 0
+
+
+def test_create_draft_locked_source_already_used_conflicts(
+    database, repo, db_path,
+) -> None:
+    """同一 media mutation 已产出另一版本时重复使用 → 稳定
+    source_mutation_already_used（与 Product Apply 来源占用同一 reason）。"""
+    _seed_hero_source_mutation(db_path, "mm-used-1", object_id="hero-used-1")
+    first = draft(hero_version_id="hero-used-1", version_name="版本Uno")
+    _locked_create(database, repo, first, "mm-used-1")
+    second = draft(hero_version_id="hero-used-2", version_name="版本Dos")
+    conn = database.connect()
+    try:
+        with pytest.raises(ConflictError) as exc:
+            with database.transaction(conn):
+                repo.create_draft_locked(conn, second,
+                                         source_hero_mutation_id="mm-used-1")
+    finally:
+        conn.close()
+    assert exc.value.details == {"reason": "source_mutation_already_used"}
+    _assert_no_echo(exc.value, "mm-used-1", "hero-used-2", "版本Dos")
+    assert repo.get("hero-used-2") is None
+    assert repo.get("hero-used-1") == first
+    # 台账行保持存在且未被改写（append-only）。
+    assert _count(db_path, "media_mutations",
+                  "mutation_id = ?", ("mm-used-1",)) == 1
+
+
+def test_create_draft_locked_id_and_name_conflicts_stable(
+    database, repo, db_path,
+) -> None:
+    """版本 ID 重放 / 同商品名称（casefold）冲突沿用既有稳定 reason。"""
+    _seed_hero_source_mutation(db_path, "mm-dup-1", object_id="hero-dup-1")
+    first = draft(hero_version_id="hero-dup-1", version_name="HeroV1",
+                  bindings=(binding("v-1", 1),))
+    _locked_create(database, repo, first, "mm-dup-1")
+    # 同 ID 重放（同内容）不得伪装新建成功 → duplicate_hero_version_id。
+    with pytest.raises(ConflictError) as exc:
+        _locked_create(database, repo, first, "mm-dup-1")
+    assert exc.value.details == {"reason": "duplicate_hero_version_id"}
+    # 同商品名称（不同 casefold）被另一来源占用 → duplicate_hero_version_name。
+    _seed_hero_source_mutation(db_path, "mm-dup-2", object_id="hero-dup-2")
+    second = draft(hero_version_id="hero-dup-2", version_name="herov1")
+    with pytest.raises(ConflictError) as exc:
+        _locked_create(database, repo, second, "mm-dup-2")
+    assert exc.value.details == {"reason": "duplicate_hero_version_name"}
+    assert _count(db_path, "hero_versions") == 1
+    assert repo.get("hero-dup-1") == first
+
+
+def test_create_draft_locked_probe_storage_failure_maps_to_storage_failure(
+    database, repo, db_path, monkeypatch,
+) -> None:
+    """来源探测查询本身的 sqlite3 故障 → 固定 storage_failure，不吞掉后误报
+    不存在/冲突/身份约束。"""
+    _seed_hero_source_mutation(db_path, "mm-probe-1", object_id="hero-probe-1")
+    version = draft(hero_version_id="hero-probe-1")
+    _install_oneshot_sql_failure(monkeypatch, database,
+                                 "SELECT 1 FROM media_mutations")
+    conn = database.connect()
+    try:
+        with pytest.raises(CommerceOpsError) as exc:
+            with database.transaction(conn):
+                repo.create_draft_locked(conn, version,
+                                         source_hero_mutation_id="mm-probe-1")
+    finally:
+        conn.close()
+    assert isinstance(exc.value, ConfigurationError)
+    assert exc.value.details == {"reason": "storage_failure"}
+    _assert_no_echo(exc.value, "injected", "not authorized",
+                    "hero-probe-1", "mm-probe-1")
+    assert _count(db_path, "hero_versions") == 0
+    assert _count(db_path, "hero_version_bindings") == 0
+
+
+def test_create_draft_locked_injected_binding_failure_rolls_back_all(
+    database, repo, db_path, monkeypatch,
+) -> None:
+    """版本行插入成功后在绑定重建处注入失败：同事务整体回滚零残留。"""
+    _seed_hero_source_mutation(db_path, "mm-rb-1", object_id="hero-rb-1")
+    version = draft(hero_version_id="hero-rb-1",
+                    bindings=(binding("v-1", 1), binding("v-2", 2)))
+    _install_oneshot_sql_failure(monkeypatch, database,
+                                 "INSERT INTO hero_version_bindings")
+    conn = database.connect()
+    try:
+        with pytest.raises(CommerceOpsError) as exc:
+            with database.transaction(conn):
+                repo.create_draft_locked(conn, version,
+                                         source_hero_mutation_id="mm-rb-1")
+    finally:
+        conn.close()
+    assert exc.value.details == {"reason": "storage_failure"}
+    assert _count(db_path, "hero_versions") == 0
+    assert _count(db_path, "hero_version_bindings") == 0
+
+
+def test_hero_sourced_row_fails_closed_when_media_source_disappears(
+    database, repo, db_path,
+) -> None:
+    """读侧 provenance：hero 来源行无法回溯到同商品/同版本的 completed
+    create/clone 台账 → get/list 一律 corrupt_stored_record（不改动 schema/台账）。"""
+    _seed_hero_source_mutation(db_path, "mm-prov-1", object_id="hero-prov-1")
+    version = draft(hero_version_id="hero-prov-1", version_name="版本Prov")
+    _locked_create(database, repo, version, "mm-prov-1")
+    assert repo.get("hero-prov-1") == version  # 正例：provenance 满足。
+    # 破坏性装配：移除 media_mutations append-only trigger 后删除来源行。
+    _drop_table_triggers(db_path, "media_mutations")
+    conn = _raw(db_path)  # 默认 foreign_keys=OFF：可删除被 hero 行引用的台账行。
+    try:
+        conn.execute("DELETE FROM media_mutations WHERE mutation_id = ?",
+                     ("mm-prov-1",))
+    finally:
+        conn.close()
+    with pytest.raises(ConfigurationError) as exc:
+        repo.get("hero-prov-1")
+    _assert_corrupt(exc.value)
+    with pytest.raises(ConfigurationError) as exc:
+        repo.list(PRODUCT_KEY)
+    _assert_corrupt(exc.value)
+
+
+# ================================================================ save_locked
+
+
+def test_save_locked_cas_content_update_promote_archive(
+    database, repo,
+) -> None:
+    """外部事务内 save_locked 复用完整 CAS：DRAFT 改名+绑定、DRAFT->READY、
+    READY->ARCHIVED 全链路可用且严格读回。"""
+    db_path = str(database.path)
+    _seed_hero_source_mutation(db_path, "mm-sv-1", object_id="hero-sv-1")
+    original = draft(hero_version_id="hero-sv-1",
+                     bindings=(binding("v-1", 1), binding("v-2", 2)))
+    _locked_create(database, repo, original, "mm-sv-1")
+    edited = original.rename("NuevoHero", at=T1)
+    edited = edited.set_binding(binding("v-3", 3), at=T1)
+    edited = edited.remove_binding("v-2", at=T1)
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            assert repo.save_locked(conn, original, edited) == edited
+    finally:
+        conn.close()
+    assert repo.get("hero-sv-1") == edited
+    ready = _ready(edited, active_variants=["v-1", "v-3"])
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            repo.save_locked(conn, edited, ready)
+    finally:
+        conn.close()
+    assert repo.get("hero-sv-1").status is HeroVersionStatus.READY
+    archived = ready.archive(at=T2)
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            repo.save_locked(conn, ready, archived)
+    finally:
+        conn.close()
+    assert repo.get("hero-sv-1") == archived
+    # 全程来源列不被改写（XOR 保持）。
+    assert _source_columns(db_path, "hero-sv-1") == (None, "mm-sv-1")
+
+
+def test_save_locked_stale_missing_and_name_conflict_fail_closed(
+    database, repo,
+) -> None:
+    """save_locked 与 standalone save 同合同：旧快照 / 缺失 / 撞名全部 fail-closed。"""
+    db_path = str(database.path)
+    _seed_hero_source_mutation(db_path, "mm-sv2-1", object_id="hero-sv2-1")
+    original = draft(hero_version_id="hero-sv2-1", version_name="版本Uno",
+                     bindings=(binding("v-1", 1),))
+    _locked_create(database, repo, original, "mm-sv2-1")
+    _seed_hero_source_mutation(db_path, "mm-sv2-2", object_id="hero-sv2-2")
+    other = draft(hero_version_id="hero-sv2-2", version_name="版本Ocupado",
+                  bindings=(binding("v-1", 1),))
+    _locked_create(database, repo, other, "mm-sv2-2")
+    # 已编辑 → 旧快照 save：稳定冲突，不 last-write-wins。
+    edited = original.rename("Primero", at=T1)
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            repo.save_locked(conn, original, edited)
+    finally:
+        conn.close()
+    stale = original.rename("Segundo", at=T2)
+    with pytest.raises(ConflictError) as exc:
+        _save_via_context(database, repo, original, stale)
+    assert exc.value.details == {"reason": "hero_version_changed"}
+    assert repo.get("hero-sv2-1") == edited
+    # 改名撞名 → duplicate_hero_version_name。
+    with pytest.raises(ConflictError) as exc:
+        _save_via_context(database, repo, other,
+                          other.rename("primero", at=T1))
+    assert exc.value.details == {"reason": "duplicate_hero_version_name"}
+    # 缺失 → NotFoundError。
+    ghost = draft(hero_version_id="hero-sv2-nil", version_name="Fantasma")
+    with pytest.raises(NotFoundError) as exc:
+        _save_via_context(database, repo, ghost, ghost.rename("Fantasma2", at=T1))
+    assert exc.value.details == {"reason": "hero_version_not_found"}
+    assert repo.get("hero-sv2-2") == other
+
+
+def _save_via_context(database: SQLiteDatabase, repo, previous: HeroVersion,
+                      current: HeroVersion) -> None:
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            repo.save_locked(conn, previous, current)
+    finally:
+        conn.close()
+
+
+def test_save_locked_does_not_relax_input_contract(database, repo) -> None:
+    """save_locked 沿用完整输入校验：身份/创建审计漂移、时间倒退、非法状态组合、
+    终态冻结与空 READY 一律稳定拒绝。"""
+    db_path = str(database.path)
+    _seed_hero_source_mutation(db_path, "mm-in2-1", object_id="hero-in2-1")
+    original = draft(hero_version_id="hero-in2-1",
+                     bindings=(binding("v-1", 1), binding("v-2", 2)))
+    _locked_create(database, repo, original, "mm-in2-1")
+    ready = _ready(original, active_variants=["v-1", "v-2"])
+    _save_via_context(database, repo, original, ready)
+
+    drifted = draft(hero_version_id="hero-in2-1", product_key=PRODUCT_OTHER,
+                    version_name=original.version_name,
+                    bindings=original.bindings)
+    with pytest.raises(InvalidArgumentError):
+        _save_via_context(database, repo, ready, drifted)
+    regressed = HeroVersion(
+        hero_version_id=ready.hero_version_id,
+        product_key=ready.product_key,
+        version_name="Atras",
+        created_by=ready.created_by,
+        created_at=ready.created_at,
+        status=HeroVersionStatus.READY,
+        bindings=ready.bindings,
+        updated_at=T0,
+    )
+    with pytest.raises(InvalidStateError):
+        _save_via_context(database, repo, ready, regressed)
+    # 终态改名/改绑定冻结（READY -> ARCHIVED 不得改名或改绑定）。
+    rebound = HeroVersion(
+        hero_version_id=ready.hero_version_id,
+        product_key=ready.product_key,
+        version_name=ready.version_name,
+        created_by=ready.created_by,
+        created_at=ready.created_at,
+        status=HeroVersionStatus.ARCHIVED,
+        bindings=(binding("v-9", 9),),
+        updated_at=T2,
+    )
+    renamed_archived = HeroVersion(
+        hero_version_id=ready.hero_version_id,
+        product_key=ready.product_key,
+        version_name="改名",
+        created_by=ready.created_by,
+        created_at=ready.created_at,
+        status=HeroVersionStatus.ARCHIVED,
+        bindings=ready.bindings,
+        updated_at=T2,
+    )
+    with pytest.raises(InvalidStateError):
+        _save_via_context(database, repo, ready, rebound)
+    with pytest.raises(InvalidStateError):
+        _save_via_context(database, repo, ready, renamed_archived)
+    assert repo.get("hero-in2-1") == ready
+
+
+# ================================================================ delete_draft_locked
+
+
+def test_delete_draft_locked_removes_hero_sourced_draft(database, repo) -> None:
+    """外部事务内 delete_draft_locked：与 previous 精确一致的 DRAFT 先删绑定再删
+    版本行；台账来源行保留（append-only）。"""
+    db_path = str(database.path)
+    _seed_hero_source_mutation(db_path, "mm-del-1", object_id="hero-del-1")
+    original = draft(hero_version_id="hero-del-1",
+                     bindings=(binding("v-1", 1), binding("v-2", 2)))
+    _locked_create(database, repo, original, "mm-del-1")
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            assert repo.delete_draft_locked(conn, original) is None
+    finally:
+        conn.close()
+    assert repo.get("hero-del-1") is None
+    assert repo.list(PRODUCT_KEY) == ()
+    assert _count(db_path, "hero_versions") == 0
+    assert _count(db_path, "hero_version_bindings") == 0
+    assert _count(db_path, "media_mutations", "mutation_id = ?",
+                  ("mm-del-1",)) == 1
+
+
+def test_delete_draft_locked_stale_terminal_missing_fail_closed(
+    database, repo,
+) -> None:
+    """旧快照 → 冲突；READY previous → InvalidStateError；缺失 → NotFoundError。"""
+    db_path = str(database.path)
+    _seed_hero_source_mutation(db_path, "mm-del2-1", object_id="hero-del2-1")
+    original = draft(hero_version_id="hero-del2-1",
+                     bindings=(binding("v-1", 1),))
+    _locked_create(database, repo, original, "mm-del2-1")
+    ready = _ready(original, active_variants=["v-1"])
+    _save_via_context(database, repo, original, ready)
+    # 已被 promote：旧 DRAFT 快照删除 → 冲突。
+    with pytest.raises(ConflictError) as exc:
+        _delete_via_context(database, repo, original)
+    assert exc.value.details == {"reason": "hero_version_changed"}
+    # READY 快照直接删除 → InvalidStateError。
+    with pytest.raises(InvalidStateError) as exc:
+        _delete_via_context(database, repo, ready)
+    assert exc.value.details == {"field": "status",
+                                 "reason": "delete_requires_draft"}
+    # 不存在 → NotFoundError。
+    ghost = draft(hero_version_id="hero-del2-nil", version_name="Fantasma")
+    with pytest.raises(NotFoundError) as exc:
+        _delete_via_context(database, repo, ghost)
+    assert exc.value.details == {"reason": "hero_version_not_found"}
+    assert repo.get("hero-del2-1") == ready
+
+
+def _delete_via_context(database: SQLiteDatabase, repo,
+                       previous: HeroVersion) -> None:
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            repo.delete_draft_locked(conn, previous)
+    finally:
+        conn.close()
+
+
+def test_delete_draft_locked_injected_failure_rolls_back_zero_deletion(
+    database, repo, monkeypatch,
+) -> None:
+    """删除路径中途注入失败：同事务回滚，版本行/绑定零删除。"""
+    db_path = str(database.path)
+    _seed_hero_source_mutation(db_path, "mm-del3-1", object_id="hero-del3-1")
+    original = draft(hero_version_id="hero-del3-1",
+                     bindings=(binding("v-1", 1),))
+    _locked_create(database, repo, original, "mm-del3-1")
+    _install_oneshot_sql_failure(monkeypatch, database,
+                                 "DELETE FROM hero_version_bindings")
+    conn = database.connect()
+    try:
+        with pytest.raises(CommerceOpsError) as exc:
+            with database.transaction(conn):
+                repo.delete_draft_locked(conn, original)
+    finally:
+        conn.close()
+    assert exc.value.details == {"reason": "storage_failure"}
+    assert repo.get("hero-del3-1") == original
+    assert _count(db_path, "hero_version_bindings",
+                  "hero_version_id = ?", ("hero-del3-1",)) == 1
+
+
+# ================================================================ 两类来源 XOR 与 public 兼容
+
+
+def test_public_api_works_on_hero_sourced_rows_and_keeps_xor(database, repo) -> None:
+    """独立 Hero 来源行与 Product Apply 来源行共存；public save/delete_draft 在
+    hero 来源行上语义一致且来源列永不被改写。"""
+    db_path = str(database.path)
+    _seed_mutation(database, "mut-xor-apply")  # Product Apply 来源（mutation_intents）。
+    applied = draft(hero_version_id="hero-xor-a", version_name="版本Apply",
+                    bindings=(binding("v-1", 1),))
+    repo.create_draft(applied, source_mutation_id="mut-xor-apply")
+    assert _source_columns(db_path, "hero-xor-a") == ("mut-xor-apply", None)
+    _seed_hero_source_mutation(db_path, "mm-xor-hero", object_id="hero-xor-h")
+    hero_sourced = draft(hero_version_id="hero-xor-h", version_name="版本Hero",
+                         bindings=(binding("v-2", 2),))
+    _locked_create(database, repo, hero_sourced, "mm-xor-hero")
+    assert _source_columns(db_path, "hero-xor-h") == (None, "mm-xor-hero")
+    # 读回两行都严格解码（各自来源都满足 provenance 约束）。
+    assert repo.get("hero-xor-a") == applied
+    assert repo.get("hero-xor-h") == hero_sourced
+    # public save/delete 在 hero 来源行上与 Product Apply 行语义一致。
+    ready = _ready(hero_sourced, active_variants=["v-2"])
+    repo.save(hero_sourced, ready)
+    assert repo.get("hero-xor-h").status is HeroVersionStatus.READY
+    assert _source_columns(db_path, "hero-xor-h") == (None, "mm-xor-hero")
+    with pytest.raises(ConflictError):
+        repo.delete_draft(hero_sourced)  # 旧 DRAFT 快照已被 promote → 冲突。
+    assert repo.get("hero-xor-h").status is HeroVersionStatus.READY
+    # public create_draft 产物仍只写 Product Apply 来源列（XOR 反向不漂移）。
+    _seed_mutation(database, "mut-xor-apply2")
+    applied2 = draft(hero_version_id="hero-xor-b", version_name="版本Apply2")
+    repo.create_draft(applied2, source_mutation_id="mut-xor-apply2")
+    assert _source_columns(db_path, "hero-xor-b") == ("mut-xor-apply2", None)
+
+
+def test_list_mixes_both_sources_with_stable_order(database, repo) -> None:
+    """同商品下 Product Apply 与独立 Hero 来源行可并列 list（created_at, id 排序）。"""
+    db_path = str(database.path)
+    _seed_mutation(database, "mut-mix-1")
+    applied = draft(hero_version_id="hero-mix-a", version_name="版本Apply")
+    repo.create_draft(applied, source_mutation_id="mut-mix-1")
+    _seed_hero_source_mutation(db_path, "mm-mix-2", object_id="hero-mix-b")
+    hero_sourced = draft(hero_version_id="hero-mix-b", version_name="版本Hero")
+    _locked_create(database, repo, hero_sourced, "mm-mix-2")
+    assert [v.hero_version_id for v in repo.list(PRODUCT_KEY)] == [
+        "hero-mix-a", "hero-mix-b",
+    ]
+
+
+def test_public_save_delete_regression_on_product_apply_rows(database, repo) -> None:
+    """回归锁定：public save/delete_draft 委托 locked 原语后，Product Apply 来源
+    行的既有行为（CAS/撞名/promote/删除）逐项不变。"""
+    _seed_mutation(database, "mut-reg-1")
+    original = draft(hero_version_id="hero-reg-1", version_name="版本Reg",
+                     bindings=(binding("v-1", 1),))
+    repo.create_draft(original, source_mutation_id="mut-reg-1")
+    edited = original.rename("版本Reg2", at=T1)
+    assert repo.save(original, edited) == edited
+    assert repo.get("hero-reg-1") == edited
+    stale = edited.rename("版本Reg3", at=T2)
+    with pytest.raises(ConflictError):
+        repo.save(original, stale)
+    assert repo.get("hero-reg-1") == edited
+    assert repo.delete_draft(edited) is None
+    assert repo.get("hero-reg-1") is None

@@ -29,6 +29,20 @@
   绝不 last-write-wins）、CAS ``delete_draft(previous)``（与 ``previous`` 精确
   一致的 DRAFT 才在同一事务**先删绑定再删版本行**；READY/ARCHIVED、旧快照、
   不存在一律 fail-closed）。
+- **显式事务内原语**（S4-02F3，供后续独立媒体提交器在同一 ``BEGIN IMMEDIATE``
+  事务内复用）：``create_draft_locked(conn, version, source_hero_mutation_id=...)``
+  / ``save_locked(conn, previous, current)`` /
+  ``delete_draft_locked(conn, previous)`` —— 调用方连接**必须已处于显式事务**
+  （``SQLiteDatabase.transaction`` 的 ``BEGIN IMMEDIATE``），方法自身不
+  begin/commit/rollback/close、不读时钟、不读环境；非事务连接稳定拒绝
+  （``InvalidStateError``，reason ``requires_transaction``）。独立 create 只写
+  ``source_hero_mutation_id``（``source_mutation_id`` 恒为 NULL），在同事务内
+  确定性确认来源 ``media_mutations`` 行**存在**且满足 migration 10 来源约束
+  （hero mutate + create_draft/clone_draft + completed + 同 product_key/object_id），
+  并维持版本 ID / 同商品 name_key / 来源唯一性的稳定冲突分类；
+  ``save_locked`` / ``delete_draft_locked`` 复用 ``save`` / ``delete_draft`` 的
+  完整快照 CAS、状态转换、绑定替换与 DRAFT 删除规则（同一套核心，无两套漂移
+  路径）。
 - 数据库层 trigger/CHECK（只允许 DRAFT 插入、draft->ready/ready->archived 单向
   迁移、终态行不可删除、绑定行不可 UPDATE、绑定只随 DRAFT 父版本增删）由本实现
   通过先探测后写入的方式遵守；**不解析 SQLite 异常正文**做分类（IntegrityError
@@ -163,6 +177,24 @@ def _source_mutation_already_used() -> ConflictError:
     return ConflictError(
         "the source mutation already produced a hero version",
         details={"reason": "source_mutation_already_used"},
+    )
+
+
+def _hero_source_mutation_mismatch() -> ConflictError:
+    """来源台账行存在但**不是**本版本自己的 create/clone 来源（migration 10 来源
+    约束：错商品/错 object/错 action/错 operation/非 completed）：稳定冲突。"""
+    return ConflictError(
+        "the source media mutation did not create this hero version",
+        details={"reason": "hero_source_mutation_mismatch"},
+    )
+
+
+def _transaction_required() -> InvalidStateError:
+    """transaction-only 原语门禁：调用方连接未处于显式事务。"""
+    return InvalidStateError(
+        "hero version locked writes require an active explicit transaction"
+        " on the connection",
+        details={"reason": "requires_transaction"},
     )
 
 
@@ -426,22 +458,84 @@ def _source_mutation_used(conn: sqlite3.Connection,
     )
 
 
+def _source_hero_mutation_exists(conn: sqlite3.Connection,
+                                 source_hero_mutation_id: str) -> bool:
+    """来源台账行（media_mutations）是否**存在**（任意 operation/action/状态）。"""
+    return _exists(
+        conn,
+        "SELECT 1 FROM media_mutations WHERE mutation_id = ? LIMIT 1",
+        (source_hero_mutation_id,),
+    )
+
+
+def _source_hero_mutation_used(conn: sqlite3.Connection,
+                               source_hero_mutation_id: str) -> bool:
+    """来源台账行是否已被任一版本行占用（UNIQUE(source_hero_mutation_id) 探测）。"""
+    return _exists(
+        conn,
+        "SELECT 1 FROM hero_versions WHERE source_hero_mutation_id = ? LIMIT 1",
+        (source_hero_mutation_id,),
+    )
+
+
+def _source_hero_mutation_eligible(conn: sqlite3.Connection,
+                                   source_hero_mutation_id: str,
+                                   product_key: str,
+                                   hero_version_id: str) -> bool:
+    """来源台账行是否可回溯为「本版本自己的 completed create_draft/clone_draft」
+    （operation = media.hero.mutate、action 为 create_draft/clone_draft、
+    status = completed、同 product_key、同 object_id）。谓词与 migration 10
+    来源身份 trigger 及读侧 provenance（``_HERO_SOURCE_PROVENANCE_SELECT``）
+    严格一致。"""
+    return _exists(
+        conn,
+        _HERO_SOURCE_PROVENANCE_SELECT,
+        (source_hero_mutation_id, product_key, hero_version_id),
+    )
+
+
+def _require_transaction(conn: object) -> "sqlite3.Connection":
+    """transaction-only 原语门禁：调用方连接必须处于显式事务（方法自身不
+    begin/commit/rollback/close，事务生命周期与写锁全归调用方）。非 sqlite3
+    连接、非连接对象或未处于事务的连接一律稳定拒绝（不回显连接值）。"""
+    # 用 ``in_transaction`` 鸭子判定（既有测试的故障注入代理连接包装真实
+    # sqlite3.Connection，非 isinstance 子类；与 ledger 的 transaction 门禁同
+    # 语义）；``getattr`` 默认 False 使任意非连接对象稳定落入拒绝分支。
+    if getattr(conn, "in_transaction", False) is not True:
+        raise _transaction_required()
+    return conn  # type: ignore[return-value]
+
+
 # ---------------------------------------------------------------- 写入原语
 
 
-def _insert_version_row(conn: sqlite3.Connection, version: HeroVersion,
-                        source_mutation_id: str) -> None:
-    """插入 DRAFT 版本行（schema trigger：版本只能以 draft 插入）。"""
+def _insert_version_row(
+    conn: sqlite3.Connection, version: HeroVersion, *,
+    source_mutation_id: str | None = None,
+    source_hero_mutation_id: str | None = None,
+) -> None:
+    """插入 DRAFT 版本行（schema trigger：版本只能以 draft 插入）。
+
+    两种来源列**恰好一个非空**（migration 10 行级 CHECK
+    ``(source_mutation_id IS NULL) <> (source_hero_mutation_id IS NULL)``
+    兜底）：Product Apply 来源写 ``source_mutation_id``（另一列 NULL）；独立
+    Hero mutation 来源写 ``source_hero_mutation_id``（另一列 NULL）。内部防御：
+    两列全空或全非空抛 ``ValueError``（调用方探测契约被破坏，属编程错误）。
+    """
+    if (source_mutation_id is None) == (source_hero_mutation_id is None):
+        raise ValueError("exactly one hero version source must be provided")
     conn.execute(
         "INSERT INTO hero_versions (hero_version_id, product_key, version_name,"
-        " name_key, source_mutation_id, status, created_by, created_at, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?)",
+        " name_key, source_mutation_id, source_hero_mutation_id, status,"
+        " created_by, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)",
         (
             version.hero_version_id,
             version.product_key,
             version.version_name,
             version.name_key,
             source_mutation_id,
+            source_hero_mutation_id,
             version.created_by,
             encode_datetime(version.created_at),
             encode_datetime(version.updated_at),
@@ -510,6 +604,14 @@ class SQLiteHeroVersionRepository:
     传播**并由本层统一映射为固定 ``storage_failure``，不吞掉、不误分类为
     不存在/冲突），不解析 SQLite 异常正文；损坏行
     fail-closed（reason ``corrupt_stored_record``），公开错误不回显动态值。
+
+    显式事务内原语（``create_draft_locked`` / ``save_locked`` /
+    ``delete_draft_locked``，S4-02F3）：供后续独立媒体提交器在调用方持有的
+    ``BEGIN IMMEDIATE`` 事务内复用；调用方连接必须已处于显式事务，方法自身不
+    begin/commit/rollback/close、不读时钟/环境；独立 create 经
+    ``media_mutations`` 来源（``source_hero_mutation_id``，另一来源列 NULL）写
+    入，save/delete 复用完整 CAS 核心（与 standalone ``create_draft``（Product
+    Apply 来源）/ ``save`` / ``delete_draft`` 同源、无两套漂移路径）。
     """
 
     def __init__(self, database: SQLiteDatabase) -> None:
@@ -588,7 +690,8 @@ class SQLiteHeroVersionRepository:
             try:
                 with self._database.transaction(conn):
                     self._require_create_free(conn, version, source_mutation_id)
-                    _insert_version_row(conn, version, source_mutation_id)
+                    _insert_version_row(conn, version,
+                                        source_mutation_id=source_mutation_id)
                     _replace_bindings(conn, version)
                 return version
             except sqlite3.IntegrityError as exc:
@@ -633,26 +736,125 @@ class SQLiteHeroVersionRepository:
             return _source_mutation_already_used()
         return _creation_conflict()
 
+    # ------------------------------------------------- create_draft_locked
+
+    def create_draft_locked(
+        self, conn: sqlite3.Connection, version: HeroVersion, *,
+        source_hero_mutation_id: object,
+    ) -> HeroVersion:
+        """显式事务内新建并持久化 DRAFT 版本（独立 Hero mutation 来源）。
+
+        供后续媒体提交器在同一 ``BEGIN IMMEDIATE`` 事务（先经台账 resolve/insert
+        ``media_mutations`` completed create_draft/clone_draft 行）内复用；调用方
+        连接**必须已处于显式事务**（否则 ``InvalidStateError`` reason
+        ``requires_transaction``），本方法不 begin/commit/rollback/close、不读
+        时钟、不读环境。只写 ``source_hero_mutation_id``，``source_mutation_id``
+        恒为 NULL（migration 10 两类来源 XOR）。
+
+        冲突探测顺序固定（确定性，探测与写入同事务、无窗口）：版本 ID 已存在 →
+        同 Product 名称（casefold）已被占用 → 来源 ``media_mutations`` 行不存在
+        （``NotFoundError`` source_mutation_not_found）→ 来源已被另一版本占用
+        （``ConflictError`` source_mutation_already_used）→ 来源不满足 migration
+        10 身份约束（错商品/错 object/错 action/错 operation/非 completed，
+        ``ConflictError`` hero_source_mutation_mismatch）→ 写入；任一失败由调用方
+        决定回滚，零残留。``IntegrityError``（防御路径：IMMEDIATE 串行化下正常
+        冲突已被探测覆盖）统一映射固定 ``ConflictError``
+        hero_version_creation_conflict，不做错误后查询。
+        """
+        if not isinstance(version, HeroVersion):
+            raise _invalid("version", "invalid_type",
+                           "version must be a validated HeroVersion")
+        if version.status is not HeroVersionStatus.DRAFT:
+            raise _invalid_state(
+                "status", "create_requires_draft",
+                "a new hero version must be created as draft",
+            )
+        source_hero_mutation_id = _clean_key(
+            source_hero_mutation_id, field="source_hero_mutation_id"
+        )
+        _require_transaction(conn)
+        try:
+            _require_schema(conn)
+            self._require_hero_source_free(
+                conn, version, source_hero_mutation_id
+            )
+            _insert_version_row(conn, version,
+                                source_hero_mutation_id=source_hero_mutation_id)
+            _replace_bindings(conn, version)
+            return version
+        except sqlite3.IntegrityError as exc:
+            raise _creation_conflict() from exc
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+
+    @staticmethod
+    def _require_hero_source_free(
+        conn: sqlite3.Connection, version: HeroVersion,
+        source_hero_mutation_id: str,
+    ) -> None:
+        """事务内确定性探测：任一占用即抛稳定冲突/缺失错误（零写入）。
+
+        顺序固定（见 ``create_draft_locked`` docstring）；探测查询的 sqlite3
+        故障向外传播，由方法外层统一映射为固定 storage_failure。来源占用探测
+        （第 4 步）先于身份约束探测（第 5 步）：同来源已被**另一版本**使用时
+        稳定报 ``source_mutation_already_used``（与既有 Product Apply 来源占用
+        同一 reason），只有来源空闲时才可能落到错商品/错 object/错 action 等
+        身份约束冲突。
+        """
+        if _version_id_exists(conn, version.hero_version_id):
+            raise _duplicate_hero_version_id()
+        if _name_exists(conn, version.product_key, version.name_key):
+            raise _duplicate_hero_version_name()
+        if not _source_hero_mutation_exists(conn, source_hero_mutation_id):
+            raise _source_mutation_not_found()
+        if _source_hero_mutation_used(conn, source_hero_mutation_id):
+            raise _source_mutation_already_used()
+        if not _source_hero_mutation_eligible(
+            conn, source_hero_mutation_id, version.product_key,
+            version.hero_version_id,
+        ):
+            raise _hero_source_mutation_mismatch()
+
     # ------------------------------------------------------------ save
 
     def save(self, previous: HeroVersion, current: HeroVersion) -> HeroVersion:
-        """CAS 保存：见 ``HeroVersionRepository.save`` docstring。"""
+        """CAS 保存（standalone 事务 API）：先做零 IO 输入校验，再在同一
+        ``BEGIN IMMEDIATE`` 事务内委托 ``save_locked``；行为/错误与既有合同一致。"""
         self._validate_save_inputs(previous, current)
         conn = self._database.connect()
         try:
             _require_schema(conn)
-            try:
-                with self._database.transaction(conn):
-                    self._apply_save(conn, previous, current)
-                return current
-            except sqlite3.IntegrityError as exc:
-                raise self._classify_save_conflict(
-                    conn, previous, current
-                ) from exc
+            with self._database.transaction(conn):
+                self.save_locked(conn, previous, current)
+            return current
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
             conn.close()
+
+    def save_locked(self, conn: sqlite3.Connection, previous: HeroVersion,
+                    current: HeroVersion) -> HeroVersion:
+        """显式事务内 CAS 保存（供媒体提交器复用；语义 = ``save``）。
+
+        要求调用方连接已处于显式事务（reason ``requires_transaction``）；方法自身
+        不 begin/commit/rollback/close。输入校验（类型/身份/创建审计/时间线/状态
+        机迁移/终态冻结）与落库核心 ``_apply_save`` 与 standalone ``save`` 共用
+        同一套代码：数据库快照与 ``previous`` 逐字段一致才写入 ``current``，旧快照
+        （``ConflictError`` hero_version_changed）、缺失
+        （``NotFoundError`` hero_version_not_found）与改名撞名
+        （``ConflictError`` duplicate_hero_version_name）全部 fail-closed。
+        ``IntegrityError``（防御路径，IMMEDIATE 串行化下正常冲突已被探测覆盖）
+        统一映射固定 ``hero_version_changed``，不做错误后查询。"""
+        self._validate_save_inputs(previous, current)
+        _require_transaction(conn)
+        try:
+            _require_schema(conn)
+            self._apply_save(conn, previous, current)
+            return current
+        except sqlite3.IntegrityError as exc:
+            raise _version_changed() from exc
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
 
     @staticmethod
     def _validate_save_inputs(previous: HeroVersion,
@@ -745,28 +947,13 @@ class SQLiteHeroVersionRepository:
         if row_changed:
             _update_version_row(conn, current, old_status_text)
 
-    def _classify_save_conflict(
-        self, conn: sqlite3.Connection, previous: HeroVersion,
-        current: HeroVersion,
-    ) -> ConflictError:
-        """save IntegrityError 稳定分类（防御路径；正常冲突在事务内经确定性探测
-        直接抛出）。改名与既有行同名是唯一可预期的唯一约束冲突；探测查询的
-        sqlite3 故障向外传播（外层统一映射为固定 storage_failure）。"""
-        if (
-            current.version_name != previous.version_name
-            and _name_exists_excluding(
-                conn, current.product_key, current.name_key,
-                current.hero_version_id,
-            )
-        ):
-            return _duplicate_hero_version_name()
-        return _version_changed()
-
     # ------------------------------------------------------------ delete_draft
 
     def delete_draft(self, previous: HeroVersion) -> None:
-        """CAS 删除：与 ``previous`` 精确一致的 DRAFT 才在同一事务先删绑定再删
-        版本行；READY/ARCHIVED、旧快照或不存在一律 fail-closed。"""
+        """CAS 删除（standalone 事务 API）：与 ``previous`` 精确一致的 DRAFT 才在
+        同一事务先删绑定再删版本行；READY/ARCHIVED、旧快照或不存在一律
+        fail-closed。本方法在同一 ``BEGIN IMMEDIATE`` 事务内委托
+        ``delete_draft_locked``（同一 CAS/删除核心，行为不变）。"""
         if not isinstance(previous, HeroVersion):
             raise _invalid("previous", "invalid_type",
                            "previous must be a validated HeroVersion")
@@ -778,29 +965,54 @@ class SQLiteHeroVersionRepository:
         conn = self._database.connect()
         try:
             _require_schema(conn)
-            try:
-                with self._database.transaction(conn):
-                    snapshot = _load_snapshot(conn, previous.hero_version_id)
-                    if snapshot is None:
-                        raise _version_not_found()
-                    if snapshot != previous:
-                        raise _version_changed()
-                    # 先删绑定（解除 FK 引用），再删版本行（DRAFT 可删）。
-                    conn.execute(
-                        "DELETE FROM hero_version_bindings"
-                        " WHERE hero_version_id = ?",
-                        (previous.hero_version_id,),
-                    )
-                    cursor = conn.execute(
-                        "DELETE FROM hero_versions"
-                        " WHERE hero_version_id = ? AND status = 'draft'",
-                        (previous.hero_version_id,),
-                    )
-                    if cursor.rowcount != 1:
-                        raise _version_changed()
-            except sqlite3.IntegrityError as exc:
-                raise _version_changed() from exc
+            with self._database.transaction(conn):
+                self.delete_draft_locked(conn, previous)
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
             conn.close()
+
+    def delete_draft_locked(self, conn: sqlite3.Connection,
+                            previous: HeroVersion) -> None:
+        """显式事务内 CAS 删除（供媒体提交器复用；语义 = ``delete_draft``）。
+
+        要求调用方连接已处于显式事务（reason ``requires_transaction``）；方法自身
+        不 begin/commit/rollback/close。与 ``previous`` 精确一致的 DRAFT 才在同一
+        事务**先删绑定再删版本行**；READY/ARCHIVED、旧快照
+        （``ConflictError`` hero_version_changed）、不存在
+        （``NotFoundError`` hero_version_not_found）或错误参数一律 fail-closed。
+        ``IntegrityError``（防御路径）统一映射固定 ``hero_version_changed``，不做
+        错误后查询。"""
+        if not isinstance(previous, HeroVersion):
+            raise _invalid("previous", "invalid_type",
+                           "previous must be a validated HeroVersion")
+        if previous.status is not HeroVersionStatus.DRAFT:
+            raise _invalid_state(
+                "status", "delete_requires_draft",
+                "only draft hero versions can be deleted",
+            )
+        _require_transaction(conn)
+        try:
+            _require_schema(conn)
+            snapshot = _load_snapshot(conn, previous.hero_version_id)
+            if snapshot is None:
+                raise _version_not_found()
+            if snapshot != previous:
+                raise _version_changed()
+            # 先删绑定（解除 FK 引用），再删版本行（DRAFT 可删）。
+            conn.execute(
+                "DELETE FROM hero_version_bindings"
+                " WHERE hero_version_id = ?",
+                (previous.hero_version_id,),
+            )
+            cursor = conn.execute(
+                "DELETE FROM hero_versions"
+                " WHERE hero_version_id = ? AND status = 'draft'",
+                (previous.hero_version_id,),
+            )
+            if cursor.rowcount != 1:
+                raise _version_changed()
+        except sqlite3.IntegrityError as exc:
+            raise _version_changed() from exc
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
