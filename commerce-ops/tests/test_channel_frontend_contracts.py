@@ -472,6 +472,34 @@ out.draft = {
   keys: Object.keys(m.planDraftBody(goodDraft)).sort().join(","),
   member: m.planDraftBody(goodDraft).members[0],
 };
+// 写路径必须把数值字段归一化为 JSON number（后端严格整数合同），且拒绝非法值。
+out.draftWire = (() => {
+  const body = m.planDraftBody(goodDraft);
+  const mem = body.members[0];
+  const json = JSON.stringify(body);
+  return {
+    types: [typeof mem.price_clp, typeof mem.publish_quantity, typeof mem.units_per_sale].join(","),
+    numericEncoding: json.indexOf('"price_clp":12990') !== -1 && json.indexOf('"price_clp":"12990"') === -1,
+  };
+})();
+out.draftStrict = (() => {
+  const r = {};
+  const member = { internal_sku: "SKU-1", variant_key: "azul" };
+  const mk = (price, qty, units) => m.planDraftBody(Object.assign({}, goodDraft, {
+    members: [Object.assign({}, member, { price_clp: price, publish_quantity: qty, units_per_sale: units })],
+  }));
+  const cases = [
+    ["zero", "0", "2", "3"], ["float", "12.5", "2", "3"],
+    ["negative", "-5", "2", "3"], ["space", " 12", "2", "3"],
+    ["blank", " ", "2", "3"], ["empty", "", "2", "3"],
+    ["qtyZero", "12990", "0", "3"], ["qtyFloat", "12990", "2.5", "3"],
+    ["unitsNeg", "12990", "2", "-1"], ["unitsBlank", "12990", "2", "  "],
+  ];
+  for (const [k, p, q, u] of cases) {
+    try { mk(p, q, u); r[k] = false; } catch { r[k] = true; }
+  }
+  return r;
+})();
 out.draftThrows = (() => {
   const r = {};
   const clone = (patch) => Object.assign({}, goodDraft, patch);
@@ -635,6 +663,19 @@ def test_channel_js_writes_have_idempotency_and_busy_guard() -> None:
     assert 'ERROR_FALLBACK_TEXT' in src
 
 
+def test_channel_js_plan_save_normalizes_through_plan_draft_body() -> None:
+    """防回归：保存/确认的 POST/PATCH 必须把 collectDraftInput 的输出先经唯一
+    planDraftBody 归一化（数值字段→number）再发送；不得直接把 DOM 收集的原始草稿
+    （字符串数值）当请求体提交给后端（后端严格整数合同不放宽）。"""
+    src = _src()
+    assert "const raw = collectDraftInput();" in src
+    assert "const body = planDraftBody(raw);" in src
+    # POST（新建）与 PATCH（恢复草稿）都发送归一化后的 body，而非原始 draft。
+    assert ('const payload = await apiFetch(CHANNEL_API.plans(), { method: "POST", body });' in src)
+    assert ('const payload = await apiFetch(CHANNEL_API.plan(state.planId), { method: "PATCH", body });' in src)
+    assert "body: draft" not in src, "不得把 collectDraftInput 原始输出直接当请求体发送"
+
+
 def test_plan_wizard_no_ai_for_title_or_description() -> None:
     """Codex 冻结决策：AI 只辅助类目搜索词；标题/描述不提供任何 AI 触发。"""
     app = build_app()
@@ -795,6 +836,15 @@ def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:
     member = facts["draft"]["member"]
     assert member["price_clp"] == 12990
     assert member["publish_quantity"] == 2 and member["units_per_sale"] == 3
+    # 写请求体三个数值字段必须为 number（JSON number），不放宽后端严格整数合同。
+    wire = facts["draftWire"]
+    assert wire["types"] == "number,number,number"
+    assert wire["numericEncoding"] is True
+    # 非法值前端阻断（不静默修正 / 不发送字符串）。
+    strict = facts["draftStrict"]
+    for key in ("zero", "float", "negative", "space", "blank", "empty",
+                "qtyZero", "qtyFloat", "unitsNeg", "unitsBlank"):
+        assert strict[key] is True, key
     assert facts["draftThrows"]["badPrice"] is True
     assert facts["draftThrows"]["emptyMembers"] is True
     # 类目必须存在且为受限身份 token（形如官方候选）；正式来源由后端 Capability 判定

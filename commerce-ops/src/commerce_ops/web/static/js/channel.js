@@ -2254,15 +2254,20 @@ async function initPlanPage() {
     host.append(list);
   }
 
+  //: 保存/确认的统一写路径：collectDraftInput 只做 DOM 收集（数值字段仍为表单字符串），
+  //: 唯一归一化由 planDraftBody 负责——把 price_clp / publish_quantity / units_per_sale
+  //: 解析为 JSON number 并在发送前做完整校验（后端严格整数合同不放宽），非法输入在此
+  //: 一并前端阻断并给出中文错误。新建与恢复草稿都走这里（POST/PATCH）。
   async function ensureDraft() {
-    const draft = collectDraftInput();
+    const raw = collectDraftInput();
+    const body = planDraftBody(raw);
     if (state.planId && isOpaqueToken(state.planId)) {
-      const payload = await apiFetch(CHANNEL_API.plan(state.planId), { method: "PATCH", body: draft });
+      const payload = await apiFetch(CHANNEL_API.plan(state.planId), { method: "PATCH", body });
       const data = requireObject(payload, "计划保存");
       state.planView = data.plan || null;
       return data.plan;
     }
-    const payload = await apiFetch(CHANNEL_API.plans(), { method: "POST", body: draft });
+    const payload = await apiFetch(CHANNEL_API.plans(), { method: "POST", body });
     const data = requireObject(payload, "计划创建");
     state.planView = data.plan || null;
     if (state.planView && isOpaqueToken(state.planView.plan_id)) {
@@ -2376,7 +2381,6 @@ async function initPlanPage() {
 
   async function runSaveDraft() {
     if (state.inFlight) return;
-    const draft = collectDraftInput();
     state.inFlight = true;
     setControlsBusy(true);
     setNotice("");

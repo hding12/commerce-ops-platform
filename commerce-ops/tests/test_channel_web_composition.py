@@ -556,6 +556,117 @@ def test_fixture_four_step_plan_confirm_hash_idempotency_and_worker_success() ->
         comp.close()
 
 
+def _plan_draft_body_from_public(plan: dict[str, Any]) -> dict[str, Any]:
+    """浏览器向导同形：恢复草稿后把 collectDraftInput 原始字段经 planDraftBody 归一化。
+
+    原始表单数值为字符串；归一化后写请求体三个数值字段为 JSON number（不放宽后端
+    严格整数合同）。这里直接以 GET 计划公开投影重建等价的数值归一化请求体（等价
+    channel.js ``planDraftBody`` 的输出）。
+    """
+    members = []
+    for member in plan["members"]:
+        row = {
+            "internal_sku": member["internal_sku"],
+            "variant_key": member["variant_key"],
+            "price_clp": int(member["price_clp"]),
+            "publish_quantity": int(member["publish_quantity"]),
+            "units_per_sale": int(member["units_per_sale"]),
+        }
+        if member.get("seller_sku"):
+            row["seller_sku"] = member["seller_sku"]
+        members.append(row)
+    body = {
+        "channel_account_key": plan["channel_account_key"],
+        "product_key": plan["product_key"],
+        "source_revision_id": plan["source_revision_id"],
+        "listing_mode": plan["listing_mode"],
+        "members": members,
+        "content": dict(plan["content"]),
+        "hero_version_refs": list(plan["hero_version_refs"]),
+    }
+    return body
+
+
+def test_fixture_resume_draft_patch_then_confirm_job_and_persistence() -> None:
+    """浏览器向导同形：恢复既有草稿 → PATCH（200）→ 确认（200）→ Job 运行/终态。
+
+    channel.js 保存/确认经唯一 ``planDraftBody`` 归一化（数值字段为 number）。此用例
+    以真实 SQLite fixture + 真实 Worker 验证恢复草稿链：GET 计划 → PATCH 数值归一化
+    草稿 200 → POST confirm 200（Submission queued + Job pending）→ 重复确认幂等无
+    第二个 Job → Worker 执行到终态 → 刷新重读同一 SQLite 计划/Job 持久化。
+    """
+    comp, app = build_composition_app()
+    try:
+        plan_url = f"/api/v1/channel/plans/{PLAN_ML_DRAFT}"
+        with client_for(app, "peter") as client:
+            # 恢复草稿（浏览器载入计划视图）。
+            plan = client.get(plan_url).json()["data"]["plan"]
+            assert plan["status"] == "draft"
+            assert all(m["price_clp"] > 0 and m["publish_quantity"] > 0
+                       and m["units_per_sale"] > 0 for m in plan["members"])
+            # 保存编辑后的草稿：三个数值字段必须为 number（后端严格整数合同）。
+            body = _plan_draft_body_from_public(plan)
+            for member in body["members"]:
+                assert all(isinstance(member[k], int) for k in
+                           ("price_clp", "publish_quantity", "units_per_sale"))
+            # 负例：字符串整数被后端严格合同拒绝（故前端必须先经 planDraftBody 归一化）。
+            string_body = _plan_draft_body_from_public(plan)
+            string_body["members"][0]["price_clp"] = str(string_body["members"][0]["price_clp"])
+            err = _error(client, "patch", plan_url, json=string_body,
+                         headers=write_headers(app, "peter", idempotency="resume-patch-bad"))
+            assert err["code"] == "invalid_argument"
+            patched = client.patch(
+                plan_url, json=body,
+                headers=write_headers(app, "peter", idempotency="resume-patch-1"),
+            )
+            assert patched.status_code == 200, patched.text
+            assert patched.json()["data"]["plan"]["status"] == "draft"
+            # 点击确认：必须先 PATCH 200 再 POST confirm 200，并返回 Job。
+            confirmed = client.post(
+                f"/api/v1/channel/plans/{PLAN_ML_DRAFT}/actions",
+                json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="resume-confirm-1"),
+            )
+            assert confirmed.status_code == 200, confirmed.text
+            data = confirmed.json()["data"]
+            assert data["plan"]["status"] == "confirmed"
+            submission, job = data["submission"], data["job"]
+            assert submission["status"] == "queued" and job["status"] == "pending"
+            assert job["job_type"] == "channel.publish"
+            # Job 明确可跟踪（轮询返回 pending 运行中）。
+            poll = client.get(f"/api/v1/channel/jobs/{job['job_id']}").json()["data"]["job"]
+            assert poll["status"] == "pending"
+            # 重复确认（同 Idempotency-Key）→ 同一 Submission/Job、无第二个 Job。
+            replay = client.post(
+                f"/api/v1/channel/plans/{PLAN_ML_DRAFT}/actions",
+                json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="resume-confirm-1"),
+            )
+            assert replay.status_code == 200, replay.text
+            data2 = replay.json()["data"]
+            assert data2["submission"]["submission_id"] == submission["submission_id"]
+            assert data2["job"]["job_id"] == job["job_id"]
+            assert len(comp.store.list_jobs_for_submission(
+                submission["submission_id"])) == 1
+        # 真实 Worker 领取执行 → Submission/Job 终态（SQLite 持久化）。
+        assert drain_worker(comp) >= 1
+        stored_sub = comp.store.get_submission(submission["submission_id"])
+        assert stored_sub is not None and stored_sub.status is SubmissionStatus.SUCCEEDED
+        job_row = comp.store.get_job(job["job_id"])
+        assert job_row is not None and job_row.status is JobStatus.SUCCEEDED
+        listing = comp.store.get_listing(ACCOUNT_ML, stored_sub.listing_key)
+        assert listing is not None and listing.external_listing_id
+        # 刷新（重读同一 SQLite）计划已确认、Job 已成功终态。
+        with client_for(app, "alice") as client:
+            plan_refreshed = client.get(plan_url).json()["data"]["plan"]
+            assert plan_refreshed["status"] == "confirmed"
+            job_refreshed = client.get(
+                f"/api/v1/channel/jobs/{job['job_id']}").json()["data"]["job"]
+            assert job_refreshed["status"] == "succeeded"
+    finally:
+        comp.close()
+
+
 def test_fixture_confirm_shortage_checks_failed_and_worker_blocked() -> None:
     """BLOCKED 库存：Web 确认因库存不足拒绝（checks_failed）；Worker 门禁 BLOCKED。"""
     comp, app = build_composition_app()
