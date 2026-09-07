@@ -1,0 +1,31 @@
+{
+  "task_id": "2026-09-07-v2-s5-migration-test-forward-compat",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-migration-test-forward-compat",
+  "objective": "修复 inventory migration v11 测试对全局最新版本数量的硬编码，使其继续严格验证 v11 且兼容后续只追加 migration。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_inventory_schema_migration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/test_inventory_allocation_schema.py",
+    "commerce-ops/tests/test_inventory_allocation_sqlite.py",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s5-migration-forward-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s5-migration-forward-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_inventory_schema_migration.py commerce-ops/tests/test_inventory_allocation_schema.py commerce-ops/tests/test_sqlite_database.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "仅修改 v11 测试断言，不改 migration 源码、生产代码或历史 migration。",
+    "v11 名称、语句、checksum、升级和回滚语义仍被精确验证；不能弱化为只检查测试不报错。",
+    "涉及全局当前版本的断言从硬编码 11 改为基于 get_migrations() 的连续追加事实，v10 升级应允许同时应用 11..latest。",
+    "v11 checksum drift 仍精确报告 version=11，台账长度按当前注册表验证。",
+    "v11、v12 与通用 SQLite 定向测试全部通过；只生成一个 allowlist 提交。"
+  ]
+}
