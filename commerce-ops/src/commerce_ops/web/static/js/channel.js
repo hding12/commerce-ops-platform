@@ -1810,6 +1810,7 @@ async function initPlanPage() {
     description: "",
     step: 1,
     inFlight: false,
+    confirmed: false,     // 已确认（幂等终态）：禁二次确认、禁继续编辑/导航
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1856,9 +1857,11 @@ async function initPlanPage() {
 
   function bindStepNav() {
     $("wizard-prev").addEventListener("click", () => {
+      if (state.confirmed) return; // 已确认：禁止回改编辑步骤
       if (state.step > 1) gotoStep(state.step - 1);
     });
     $("wizard-next").addEventListener("click", async () => {
+      if (state.confirmed) return; // 已确认：禁止继续前进
       const issue = currentStepIssue();
       if (issue) {
         setNotice(`第 ${state.step} 步：${issue}`, "editor");
@@ -2231,8 +2234,9 @@ async function initPlanPage() {
     paintChecks();
     const saveBtn = $("plan-save-draft");
     const confirmBtn = $("plan-confirm");
-    if (saveBtn) saveBtn.hidden = !caps.canWrite;
-    if (confirmBtn) confirmBtn.hidden = !caps.canPublish;
+    // 已确认计划是幂等终态：即使向导被重绘也不允许再次露出保存/确认（防二次确认）。
+    if (saveBtn) saveBtn.hidden = state.confirmed || !caps.canWrite;
+    if (confirmBtn) confirmBtn.hidden = state.confirmed || !caps.canPublish;
     const note = $("plan-write-note");
     if (!caps.canWrite) {
       note.textContent = "当前为只读角色：仅可复查计划内容，不能保存草稿或确认发布。";
@@ -2370,26 +2374,28 @@ async function initPlanPage() {
       const submission = data.submission || null;
       const job = data.job || null;
       // 确认成功：服务端已返回冻结的 confirmed 计划（携带最新 validation）。立即以该
-      // 服务端计划重绘页首身份/状态/更新时间并把页面从“草稿向导编辑”切到“只读复查”
-      // （renderReadonlyReview 依据 confirmedPlan.validation 重建校验结果），不等用户
-      // 刷新才把页首/校验区从草稿改成已确认。确认是幂等终态：成功后不再展示草稿向导。
+      // 服务端计划重绘页首身份/状态/更新时间（renderPlanIdentity）与校验区
+      // （paintChecks 依 state.planView.validation 重建），不等用户刷新才把页首/校验区
+      // 从草稿改成已确认。确认是幂等终态：标记 state.confirmed 以锁定向导。
       if (confirmedPlan) {
         state.planView = confirmedPlan;
+        state.confirmed = true;
         renderPlanIdentity(confirmedPlan);
-        wizard.hidden = true;
-        readonlyReview.hidden = false;
-        renderReadonlyReview(confirmedPlan);
-        setNotice("该计划已确认（确认即冻结 payload），只读复查。", "editor");
+        paintChecks();
+        setNotice("该计划已确认（确认即冻结 payload），只读复查；任务状态见下方。", "editor");
       }
       // 确认后明确显示 Job 正在运行，避免用户误以为无响应
       showJobPanel(job, submission);
       trackJob(job, submission);
       $("plan-job-refresh").hidden = false;
-      // 发布控件已用完：避免重复点击，禁止产生第二次确认
+      // 发布控件已用完：隐藏保存/确认并锁定向导导航，禁止二次确认。注意不能隐藏
+      // #plan-wizard：Job 面板位于向导内部，隐藏向导会让 Job 被祖先 hidden 遮住；
+      // 因此保持第 4 步/Job 所在向导可见，仅禁用无需继续编辑的导航控件。
       const saveBtn = $("plan-save-draft");
       const confirmBtn = $("plan-confirm");
       if (saveBtn) saveBtn.hidden = true;
       if (confirmBtn) confirmBtn.hidden = true;
+      lockWizardAfterConfirm();
     } catch (err) {
       //: 确认被服务端只读校验阻断：稳定分支 invalid_state + checks_failed。计划保持
       //: 草稿，未创建 Submission/Job，也不自动重试确认或渠道请求。后端已把最新校验
@@ -2419,6 +2425,17 @@ async function initPlanPage() {
       setControlsBusy(false);
       clearLiveStatus(live);
     }
+  }
+
+  //: 确认成功后锁定向导导航。不能隐藏 #plan-wizard（#plan-job 在向导内部，隐藏会让 Job
+  //: 被祖先 hidden 遮住）；只禁用无需继续编辑的上一步/下一步与步骤切换，保存/确认由调用
+  //: 方隐藏，确保不能二次确认。后续 gotoStep/paintStep4 亦受 state.confirmed 守卫。
+  function lockWizardAfterConfirm() {
+    const prevBtn = $("wizard-prev");
+    const nextBtn = $("wizard-next");
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+    if (nextBtn) nextBtn.hidden = true;
   }
 
   async function runSaveDraft() {
