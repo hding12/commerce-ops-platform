@@ -1,0 +1,26 @@
+# Commerce Ops Platform Worker 单元模板（S7-01 冻结；渲染后由 deploy apply 安装到 systemd）。
+# 专用服务用户 commerce-ops；同一数据根只允许一个 Worker（单实例领取/租约语义由 CLI 保证）。
+# 本文件不含任何 secret 与真实路径值以外的运行数据。
+[Unit]
+Description=Commerce Ops Platform Worker (single worker)
+After=network.target
+
+[Service]
+Type=simple
+User=commerce-ops
+Group=commerce-ops
+EnvironmentFile=__ENV_FILE__
+ExecStart=__CLI_BIN__ worker run
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=__DATA_ROOT__
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

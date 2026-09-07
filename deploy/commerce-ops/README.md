@@ -1,0 +1,92 @@
+# Commerce Ops Platform 一键部署资产（deploy/commerce-ops）
+
+> 文档角色：S7-01 可安装部署资产与纯静态渲染/preflight 内核的最小运维说明。冻结接口以
+> `plans/2026-09-08-v2-s7-01-deployment-runtime-contract.md` 为准；本目录只承载资产与
+> 模板，运行语义（生命周期命令、systemd/caddy 管理）由 `commerce-ops deploy` 命令族实现。
+
+## 1. 目录与安装形态
+
+部署资产随包安装到 `/opt/commerce-ops/share/deploy/`，源码树对应本目录：
+
+```text
+deploy/commerce-ops/
+  README.md                      # 本文件（安装/升级/回滚/风险最小运维说明）
+  install.sh                     # 唯一 shell bootstrap（骨架；前置校验后交棒 deploy install）
+  env/commerce-ops.env.template  # 环境文件模板：冻结键集 + 占位符，不含真实值
+  units/commerce-ops-web.service     # systemd 模板（web，回环）
+  units/commerce-ops-worker.service  # systemd 模板（worker，单实例）
+  units/commerce-ops-caddy.service   # systemd 模板（caddy，HTTP 反代 + basic auth）
+  caddy/Caddyfile.template       # Caddy 主配置模板（渲染 3 个标记；不含 secret/用户行）
+  tests/README.md                # 部署合同定向测试位置说明
+```
+
+统一数据根：`COMMERCE_OPS_DATA_ROOT=/var/lib/commerce-ops-platform`、
+`COMMERCE_OPS_SECRETS_ROOT=/etc/commerce-ops-platform/secrets`（二者相同/嵌套一律 fail-closed）。
+`env`/`units`/`caddy` 内的模板**只含默认值与占位符，不含真实值、密码或哈希**；真实值只在
+安装/用户命令运行时由管理员输入或由 CLI 原子写入。
+
+## 2. 目录、用户与权限（冻结矩阵摘要）
+
+| 路径 | 用途 | owner:group | 权限 |
+| --- | --- | --- | --- |
+| `/var/lib/commerce-ops-platform` | 数据根 | commerce-ops:commerce-ops | 0750 |
+| `/etc/commerce-ops-platform` | 配置根 | root:commerce-ops | 0750 |
+| `/etc/commerce-ops-platform/commerce-ops.env` | 环境文件（非敏感） | root:commerce-ops | 0640 |
+| `/etc/commerce-ops-platform/secrets` | 凭证根 | root:commerce-ops | 0700（文件 0600） |
+| `/etc/commerce-ops-platform/caddy/users.caddy` | Basic Auth 用户行（受管 snippet） | root:commerce-ops | 0640 |
+| `/etc/commerce-ops-platform/caddy/Caddyfile` | 渲染后的 Caddy 配置 | root:commerce-ops | 0440 |
+| `/etc/commerce-ops-platform/units/` | 渲染后的 systemd 单元 | root:root | 0644 |
+| `/etc/commerce-ops-platform/deployed-version.json` | 版本/资产哈希/回滚指针 | root:root | 0644 |
+| `/etc/commerce-ops-platform/backups/` | 生命周期自动备份 | root:root | 0750 |
+| `/opt/commerce-ops/venv/` | release 虚拟环境 | root:root | 0755 |
+| `/opt/commerce-ops/share/deploy/` | 随包安装的部署资产副本 | root:root | 0755 |
+
+专用用户 `commerce-ops`：system account、nologin、无密码；web/worker/caddy 三个 systemd
+单元均以该用户运行（Caddy 绑定高位端口无需特权）。测试注入：`COMMERCE_OPS_DEPLOY_PREFIX`、
+`COMMERCE_OPS_SYSTEMCTL`、`COMMERCE_OPS_CADDY_BIN`（生产路径下缺失即按冻结默认）。
+
+## 3. 首次部署 runbook（防鸡生蛋）
+
+1. `install.sh --release-dir <DIR>`（root；创建专用用户/目录与权限、原子安装 release、
+   落盘 env（仅当不存在）、初始化数据根与 schema（只读模式）、渲染候选配置；不 enable/start）；
+   已安装 CLI 时 install.sh 交棒 `commerce-ops deploy install`，语义唯一在 Python 侧。
+2. `commerce-ops user add <username> --role <role>`：创建首个启用用户，生成 users.caddy，
+   对候选组合 `caddy validate`；Caddy 未 active ⇒ 不 reload，记录 pending_apply。
+3. `commerce-ops deploy apply`：preflight 要求 ≥1 启用用户且 users.caddy 有对应条目，
+   通过后落盘生效配置并 enable+start，postflight 冒烟。
+
+任何阶段都不生成绕过 Basic Auth 的临时站点配置；`users.caddy` 不是模板产物，只由
+`commerce-ops user` 命令维护。
+
+## 4. Caddy 与网络边界
+
+- Caddy 只监听 `CADDY_PUBLIC_ADDR`（默认 `:8080`，可配置；禁止 80/443）；不提供加密跳转。
+- Web(FastAPI) 只监听回环（`WEB_BIND=127.0.0.1:8000`），公网唯一入口为 Caddy。
+- Basic Auth 在 `reverse_proxy` 之外（未认证返回 401 不进上游）；`reverse_proxy` 内以
+  `header_up X-Authenticated-User {http.auth.user.id}` 覆盖入站伪造身份头；FastAPI 只信回环来源。
+- 本部署包不修改、不接管系统内其它既有服务；OAuth 回调保持独立 HTTPS 服务（互不经过）。
+- 渲染产物在 apply/doctor/验收中一律先 `caddy validate` 再 enable，任何不存在语法都在
+  enable 前被拦截。
+
+## 5. 已接受风险记录（安全决策锚点，S7-01 合同 §5.4）
+
+公网明文 HTTP 面下，Basic Auth 口令、身份头与业务数据可被监听/篡改/重放（无加密传输，
+明文信道承载 Cookie/CSRF 与表单）。缓解边界不消除该风险：凭证永不进入浏览器/8080 链路；
+Web 只信回环；公开错误不泄漏秘密或路径；审计与角色门禁是真正的安全边界。产品面在取得
+HTTPS 前不得声称"安全部署"。本记录供 S7-03 安全决策归档引用。
+
+## 6. 渲染/preflight 内核与测试
+
+模板渲染、确定性路径/env 校验、内容哈希、静态 preflight 与安全文件写辅助的唯一实现位于
+`commerce-ops/src/commerce_ops/cli/deploy_assets.py`（stdlib + 平台错误模型，不读取环境隐式
+默认、不调用 systemctl/caddy、不创建系统用户）。部署合同定向测试：
+`commerce-ops/tests/test_deploy_assets.py`（仓库根执行
+`uv run --project commerce-ops pytest -q commerce-ops/tests/test_deploy_assets.py`）。
+
+## 7. 当前边界与已知状态（诚实声明）
+
+本阶段交付的是**可安装资产与纯静态渲染/preflight 内核**：不执行 systemctl、不实现生命周期
+CLI（`commerce-ops deploy <verb>` 命令族由后续会话落地后，install.sh 交棒路径生效）。
+模板/单元渲染后的最终语法（如 `header_up` 覆盖写法与可选加固行）须在真实部署机对应 Caddy
+版本上经 `caddy validate` + 伪造头实测收口（S7-01 合同 §7 核对项 8）；本仓库提交不包含真实
+部署机的二进制实测证据。真实安装、生产端口与正式运行态不在本阶段触碰。

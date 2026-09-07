@@ -1,0 +1,27 @@
+# Commerce Ops Platform Caddy 单元模板（S7-01 冻结；渲染后由 deploy apply 安装到 systemd）。
+# 专用服务用户 commerce-ops；只监听环境文件 CADDY_PUBLIC_ADDR（默认高位 HTTP 端口）；
+# Caddy 仅读取渲染后的主配置（只读路径），绑定 >=1024 端口无需特权。
+# 本文件不含任何 secret 与真实路径值以外的运行数据。
+[Unit]
+Description=Commerce Ops Platform Caddy (HTTP reverse proxy with basic auth)
+After=network.target
+
+[Service]
+Type=simple
+User=commerce-ops
+Group=commerce-ops
+EnvironmentFile=__ENV_FILE__
+ExecStart=__CADDY_BIN__ run --config __CADDY_CONFIG__
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+ProtectSystem=full
+ReadOnlyPaths=__CADDY_CONFIG__
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

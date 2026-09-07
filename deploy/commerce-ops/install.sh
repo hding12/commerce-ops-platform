@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Commerce Ops Platform 一键部署引导（install.sh）——唯一 shell bootstrap（S7-01 骨架）。
+#
+# 角色与边界（对齐 plans/2026-09-08-v2-s7-01-deployment-runtime-contract.md §4.1/§4.4）：
+#   * 本脚本是部署链路上唯一的 shell 入口；模板渲染、目录/权限矩阵、幂等与回滚的
+#     权威实现都在 Python 侧（commerce_ops.cli.deploy_assets 渲染/preflight 内核 +
+#     `commerce-ops deploy` 生命周期命令），本脚本**不重复实现**任何渲染或状态逻辑。
+#   * 引导顺序（runbook）：本脚本完成前置校验并把安装语义交棒给已安装的
+#     `commerce-ops deploy install`；首次部署顺序固定为
+#     install → user add（≥1 启用用户）→ apply，任何阶段都不生成绕过认证的站点配置。
+#   * 本脚本绝不：读取/写入 secrets 根、改写既有 env/users.caddy、改动系统内其它
+#     既有服务面、在缺少 CLI 时半程置备并谎称成功。
+#   * 退出码与统一 CLI 对齐：0=成功；1=前置/运行态失败；2=用法错误；3=配置错误。
+#
+# 用法：
+#   install.sh --release-dir <DIR> [--env-file <FILE>] [--dry-run] [--help]
+#   --release-dir：待安装 release 目录（含 venv 与 share/deploy 资产；首次安装必需）。
+#   --env-file   ：管理员提供的完整 env 覆盖文件（非敏感键集；缺省用模板默认+占位符）。
+#   --dry-run    ：只打印计划动作，不执行任何写操作、不要求 root。
+set -Eeuo pipefail
+
+readonly PROG="$(basename "$0")"
+
+# 部署默认（与 deploy_assets 常量一致；只作为诊断与提示使用，不在此实现安装）。
+readonly RELEASE_BIN_DEFAULT="/opt/commerce-ops/venv/bin/commerce-ops"
+readonly CADDY_BIN_DEFAULT="/usr/bin/caddy"
+
+RELEASE_DIR=""
+ENV_FILE=""
+DRY_RUN=0
+
+usage() {
+  cat <<EOF
+用法：$PROG --release-dir <DIR> [--env-file <FILE>] [--dry-run] [--help]
+
+Commerce Ops Platform 一键部署引导（唯一 shell bootstrap，S7-01）。
+
+选项：
+  --release-dir <DIR>  待安装 release 目录（含 venv 与 share/deploy 部署资产）
+  --env-file <FILE>    管理员提供的完整 env 覆盖文件（非敏感键集）
+  --dry-run            只打印将执行的动作，不落盘、不创建用户、不调用 systemctl
+  -h, --help           显示本帮助
+
+退出码：0 成功 / 1 前置或运行态失败 / 2 用法错误 / 3 配置错误。
+EOF
+}
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+# -- 参数解析（用法错误退出 2）------------------------------------------------
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --release-dir)
+      [[ $# -ge 2 ]] || { printf '用法错误：--release-dir 需要参数\n' >&2; exit 2; }
+      RELEASE_DIR="$2"
+      shift 2
+      ;;
+    --env-file)
+      [[ $# -ge 2 ]] || { printf '用法错误：--env-file 需要参数\n' >&2; exit 2; }
+      ENV_FILE="$2"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      printf '用法错误：未知参数 %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -n "$ENV_FILE" && ! -f "$ENV_FILE" ]]; then
+  printf '配置错误：--env-file 指向的文件不存在或不是普通文件\n' >&2
+  exit 3
+fi
+if [[ -n "$RELEASE_DIR" && ! -d "$RELEASE_DIR" ]]; then
+  printf '配置错误：--release-dir 指向的目录不存在\n' >&2
+  exit 3
+fi
+
+# -- root 门禁（特权命令非 root 拒绝，退出 1；--dry-run 不要求 root）------------
+if [[ $DRY_RUN -eq 0 && "$(id -u)" -ne 0 ]]; then
+  die "本命令需以 root 执行（部署类特权命令非 root 拒绝并退出 1）；如需预览请加 --dry-run"
+fi
+
+# -- 只读前置诊断（信息性；硬校验由 `commerce-ops deploy install` 的 preflight 执行）
+diagnose_prereqs() {
+  printf -- '-- 前置检查（只读诊断）--\n'
+  if command -v python3.12 >/dev/null 2>&1; then
+    printf '  python3.12：可用\n'
+  else
+    printf '  python3.12：未找到（release 安装需要）\n'
+  fi
+  if command -v uv >/dev/null 2>&1; then
+    printf '  uv：可用\n'
+  else
+    printf '  uv：未找到（release 安装需要）\n'
+  fi
+  local caddy_bin="${CADDY_BIN:-$CADDY_BIN_DEFAULT}"
+  if [[ -x "$caddy_bin" ]]; then
+    printf '  caddy（%s）：可用\n' "$caddy_bin"
+  else
+    printf '  caddy（%s）：未找到或不可执行\n' "$caddy_bin"
+  fi
+}
+
+# -- 定位已安装的统一 CLI（发现后交棒，语义唯一在 Python 侧）--------------------
+find_cli() {
+  if [[ -n "${COMMERCE_OPS_CLI:-}" && -x "${COMMERCE_OPS_CLI}" ]]; then
+    printf '%s\n' "$COMMERCE_OPS_CLI"
+    return 0
+  fi
+  if [[ -x "$RELEASE_BIN_DEFAULT" ]]; then
+    printf '%s\n' "$RELEASE_BIN_DEFAULT"
+    return 0
+  fi
+  if command -v commerce-ops >/dev/null 2>&1; then
+    command -v commerce-ops
+    return 0
+  fi
+  return 1
+}
+
+print_runbook() {
+  printf -- '-- 首次部署顺序（runbook，防鸡生蛋）--\n'
+  printf '  1) 本脚本（install.sh）前置校验后交棒 `commerce-ops deploy install`：\n'
+  printf '     创建 commerce-ops 专用用户/目录与权限、原子安装 release 到 /opt/commerce-ops、\n'
+  printf '     落盘 env（仅当不存在）、初始化数据根与 schema（只读模式）、渲染候选配置；\n'
+  printf '  2) `commerce-ops user add <username> --role <role>`：创建首个启用用户，\n'
+  printf '     生成 users.caddy 并对候选组合 validate（Caddy 未 active 不 reload，记 pending_apply）；\n'
+  printf '  3) `commerce-ops deploy apply`：preflight 通过后 enable+start 三单元并冒烟。\n'
+  printf '  任何阶段都不生成绕过认证的临时站点配置。\n'
+}
+
+# -- 主流程 -------------------------------------------------------------------
+CLI=""
+if ! CLI="$(find_cli)"; then
+  if [[ $DRY_RUN -eq 1 ]]; then
+    # --dry-run：只打印计划，不落盘、不创建用户、不调用 systemctl。
+    printf -- '-- 计划动作（dry-run，不执行任何写操作）--\n'
+    printf '  release 未安装或 CLI 不在 PATH：本阶段将需要 release 目录与已安装的\n'
+    printf '  commerce-ops CLI（默认 %s）才能继续安装语义。\n' "$RELEASE_BIN_DEFAULT"
+    diagnose_prereqs
+    print_runbook
+    printf -- '-- 结束（dry-run，无任何改动）--\n'
+    exit 0
+  fi
+  printf '前置失败：未找到已安装的 commerce-ops CLI（默认 %s），无法安全继续安装。\n' "$RELEASE_BIN_DEFAULT" >&2
+  printf '请先准备 release（含 venv 与 share/deploy 资产）并安装到 %s 后重试；\n' "$RELEASE_BIN_DEFAULT" >&2
+  printf '或把 CLI 放入 PATH 后再执行本脚本。本脚本不做半程置备以免与部署语义分叉。\n' >&2
+  exit 1
+fi
+
+if [[ $DRY_RUN -eq 1 ]]; then
+  printf -- '-- 计划动作（dry-run，不执行任何写操作）--\n'
+  printf '  将交棒给：%s deploy install' "$CLI"
+  [[ -n "$RELEASE_DIR" ]] && printf ' --release-dir %s' "$RELEASE_DIR"
+  [[ -n "$ENV_FILE" ]] && printf ' --env-file %s' "$ENV_FILE"
+  printf '\n'
+  diagnose_prereqs
+  print_runbook
+  printf -- '-- 结束（dry-run，无任何改动）--\n'
+  exit 0
+fi
+
+# 交棒：所有安装语义（用户/目录/权限、原子 release 安装、env 落盘、schema 初始化、
+# 候选渲染与 preflight）统一由 `commerce-ops deploy install` 实现并审计。
+printf '交棒给：%s deploy install' "$CLI" >&2
+args=(deploy install)
+[[ -n "$RELEASE_DIR" ]] && args+=(--release-dir "$RELEASE_DIR")
+[[ -n "$ENV_FILE" ]] && args+=(--env-file "$ENV_FILE")
+printf '\n' >&2
+exec "$CLI" "${args[@]}"
