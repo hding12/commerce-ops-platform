@@ -47,13 +47,14 @@ from commerce_ops.web import (
 from commerce_ops.web import __all__ as _WEB_ALL
 import commerce_ops.web.api as web_api
 from commerce_ops.web.api import __all__ as _API_ALL
-from commerce_ops.web.api import (
-    DetailMediaActionService,
+# 字段 runtime Protocol 直接从具体 ``media_*`` 模块导入（不经 web.api 根公开）。
+from commerce_ops.web.api.media_detail import DetailMediaActionService
+from commerce_ops.web.api.media_gallery import (
     GalleryQueryService,
     GalleryUploadService,
-    HeroMutationActionService,
-    HeroQueryProtocol,
 )
+from commerce_ops.web.api.media_hero import HeroQueryProtocol
+from commerce_ops.web.api.media_hero_actions import HeroMutationActionService
 
 # ---------------------------------------------------------------------------
 # fixture 装载（tests/support 非包：用文件路径加载，供 Intake+Media 联合测试）
@@ -430,12 +431,13 @@ def test_media_composition_construction_no_env_dir_or_thread_side_effects(
 
 
 def test_export_surface_media_bundle_and_existing_intake_regression() -> None:
-    # web 根公开 MediaApiServices 最小组合注入面（不导出 infra / Application 实现）。
-    assert "MediaApiServices" in _WEB_ALL
+    # web.api 根相对既有 Intake 公开面只新增 MediaApiServices（最小组合注入面）。
+    assert "MediaApiServices" in _API_ALL
     assert getattr(web_api, "MediaApiServices", None) is not None
-    # api 包公开 MediaApiServices + 四组 Router 工厂 + 字段 runtime Protocol。
-    for name in (
-        "MediaApiServices",
+    # web 根同样只新增 MediaApiServices。
+    assert "MediaApiServices" in _WEB_ALL
+    # 四个 Router 工厂与五个 runtime Protocol **不**经 web.api / web 根公开。
+    non_exported = (
         "create_detail_media_router",
         "create_gallery_router",
         "create_hero_query_router",
@@ -445,15 +447,40 @@ def test_export_surface_media_bundle_and_existing_intake_regression() -> None:
         "GalleryQueryService",
         "HeroQueryProtocol",
         "HeroMutationActionService",
-    ):
-        assert name in _API_ALL, name
-        assert getattr(web_api, name, None) is not None
+    )
+    for name in non_exported:
+        assert name not in _API_ALL, name
+        assert name not in _WEB_ALL, name
+        assert getattr(web_api, name, None) is None, name
+    # 各具体 ``media_*`` 模块自身公开面不受影响（组合内部由 app 直接取用）。
+    from commerce_ops.web.api import (
+        media_detail,
+        media_gallery,
+        media_hero,
+        media_hero_actions,
+    )
+    assert "MediaApiServices" not in media_detail.__all__
+    assert "MediaApiServices" not in media_gallery.__all__
+    assert "MediaApiServices" not in media_hero.__all__
+    assert "MediaApiServices" not in media_hero_actions.__all__
+    assert "create_detail_media_router" in media_detail.__all__
+    assert "DetailMediaActionService" in media_detail.__all__
+    assert "create_gallery_router" in media_gallery.__all__
+    assert "GalleryUploadService" in media_gallery.__all__
+    assert "GalleryQueryService" in media_gallery.__all__
+    assert "create_hero_query_router" in media_hero.__all__
+    assert "HeroQueryProtocol" in media_hero.__all__
+    assert "create_hero_actions_router" in media_hero_actions.__all__
+    assert "HeroMutationActionService" in media_hero_actions.__all__
+    # ``web.api.media`` 模块自身只公开 MediaApiServices。
+    from commerce_ops.web.api import media as media_api_composition
+    assert set(media_api_composition.__all__) == {"MediaApiServices"}
     # 既有 Intake 公开名回归（新组合面不破坏它们）。
     for name in ("IntakeApiServices", "IntakeAiScheduler", "create_intake_router",
                  "project_session", "derive_intake_token"):
         assert name in _API_ALL, name
         assert getattr(web_api, name, None) is not None
-    # 两个包都不导出 Repository / SQLite / Files / 具体 Application 实现。
+    # 两个根包都不导出 Repository / SQLite / Files / 具体 Application 实现。
     for pkg_all in (_WEB_ALL, _API_ALL):
         for item in pkg_all:
             assert "Repository" not in item, item

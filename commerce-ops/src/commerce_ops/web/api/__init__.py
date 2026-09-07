@@ -15,10 +15,15 @@ Intake（``web.api.intake``）：
 Media（``web.api.media``；S4-02G1 显式整组组合面）：
 - ``MediaApiServices``：frozen 注入包，同时携带 detail action / gallery
   upload / gallery query / hero query / hero mutation 五个服务（字段类型为各
-  Router 模块的 runtime Protocol，不复制 Application 接口）；
-- 四个既有媒体 Router 工厂（``create_detail_media_router`` /
+  Router 模块的 runtime Protocol，不复制 Application 接口）。这是本包根在
+  Intake 面之外新增的**唯一公开组合注入面**。
+- 四个媒体 Router 工厂与字段 runtime Protocol（``create_detail_media_router`` /
   ``create_gallery_router`` / ``create_hero_query_router`` /
-  ``create_hero_actions_router``）供 ``create_app`` 合法注入时整组注册。
+  ``create_hero_actions_router`` 与 ``DetailMediaActionService`` /
+  ``GalleryUploadService`` / ``GalleryQueryService`` / ``HeroQueryProtocol`` /
+  ``HeroMutationActionService``）**不**经 ``web.api`` 根公开：组合内部
+  ``web.app`` 直接从各 ``media_*`` 具体模块导入使用，各 ``media_*`` 模块自身
+  的公开面保持不变。
 
 安全边界（同 ``web/`` 其它模块）：身份 / CSRF / Origin / Host / Idempotency
 由全局安全中间件处理；能力授权由 Application Service 判定；错误只输出稳定
@@ -52,18 +57,7 @@ from .intake import (
     derive_intake_token,
     project_session,
 )
-from .media import (
-    DetailMediaActionService,
-    GalleryQueryService,
-    GalleryUploadService,
-    HeroMutationActionService,
-    HeroQueryProtocol,
-    MediaApiServices,
-    create_detail_media_router,
-    create_gallery_router,
-    create_hero_actions_router,
-    create_hero_query_router,
-)
+from .media import MediaApiServices
 
 __all__ = [
     # Intake API 组合面
@@ -89,15 +83,6 @@ __all__ = [
     "ProductTypeOption",
     "project_session",
     "derive_intake_token",
-    # Media Web 组合注入面（S4-02G1）
+    # Media Web 组合注入面（S4-02G1；唯一新增公开组合注入面）
     "MediaApiServices",
-    "create_detail_media_router",
-    "create_gallery_router",
-    "create_hero_query_router",
-    "create_hero_actions_router",
-    "DetailMediaActionService",
-    "GalleryUploadService",
-    "GalleryQueryService",
-    "HeroQueryProtocol",
-    "HeroMutationActionService",
 ]

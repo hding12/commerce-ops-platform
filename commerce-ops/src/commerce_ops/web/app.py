@@ -46,20 +46,22 @@ from starlette.staticfiles import StaticFiles
 from commerce_ops.application.contracts.errors import ConfigurationError
 
 from . import pages
-from .api import (
+from .api import IntakeAiScheduler, IntakeApiServices, MediaApiServices, create_intake_router
+# Media 组合内部：四个 Router 工厂与字段 runtime Protocol 直接从各 ``media_*``
+# 具体模块导入（供组合装配与构造期校验使用），不经 ``web.api`` 根公开。
+from .api.media_detail import (
     DetailMediaActionService,
+    create_detail_media_router,
+)
+from .api.media_gallery import (
     GalleryQueryService,
     GalleryUploadService,
-    HeroMutationActionService,
-    HeroQueryProtocol,
-    IntakeAiScheduler,
-    IntakeApiServices,
-    MediaApiServices,
-    create_detail_media_router,
     create_gallery_router,
+)
+from .api.media_hero import HeroQueryProtocol, create_hero_query_router
+from .api.media_hero_actions import (
+    HeroMutationActionService,
     create_hero_actions_router,
-    create_hero_query_router,
-    create_intake_router,
 )
 from .errors import register_error_handlers
 from .pages import STATIC_DIR

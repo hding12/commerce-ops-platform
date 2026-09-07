@@ -35,34 +35,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .media_detail import (
-    DetailMediaActionService,
-    create_detail_media_router,
-)
-from .media_gallery import (
-    GalleryQueryService,
-    GalleryUploadService,
-    create_gallery_router,
-)
-from .media_hero import HeroQueryProtocol, create_hero_query_router
-from .media_hero_actions import (
-    HeroMutationActionService,
-    create_hero_actions_router,
-)
+# 仅取五字段的 runtime Protocol 作为 ``MediaApiServices`` 的类型标注。
+# ``create_app`` 需要四个 Router 工厂与这些 Protocol 时**直接从各 ``media_*``
+# 具体模块导入**（组合内部可用，不经 ``web.api`` 根或本模块公开）。
+from .media_detail import DetailMediaActionService
+from .media_gallery import GalleryQueryService, GalleryUploadService
+from .media_hero import HeroQueryProtocol
+from .media_hero_actions import HeroMutationActionService
 
+#: 本模块最小公开组合面：只暴露 ``MediaApiServices`` 注入包。
 __all__ = [
     "MediaApiServices",
-    # 四组媒体 Router 工厂（组合装配用；字段取自各 Router 模块 runtime Protocol）
-    "create_detail_media_router",
-    "create_gallery_router",
-    "create_hero_query_router",
-    "create_hero_actions_router",
-    # 字段 runtime Protocol（纯接口，不复制 Application 实现）
-    "DetailMediaActionService",
-    "GalleryUploadService",
-    "GalleryQueryService",
-    "HeroQueryProtocol",
-    "HeroMutationActionService",
 ]
 
 
