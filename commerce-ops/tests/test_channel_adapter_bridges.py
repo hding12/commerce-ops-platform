@@ -734,6 +734,10 @@ def test_mercado_wiring_maps_real_exception_types() -> None:
 
 def test_paris_wiring_maps_real_exception_types() -> None:
     pytest.importorskip("paris_ops.adapters.v2", reason="paris-ops not installed")
+    from paris_ops.adapters.v2.contracts import (
+        ChannelError as ParisChannelError,
+        ChannelFailureKind as ParisChannelFailureKind,
+    )
     from paris_ops.adapters.v2.errors import (
         ParisChannelFailure,
         ParisTransportError,
@@ -746,8 +750,8 @@ def test_paris_wiring_maps_real_exception_types() -> None:
             self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
         ) -> ChannelResult:
             raise ParisChannelFailure(
-                ChannelError(
-                    kind=ChannelFailureKind.AUTHENTICATION,
+                ParisChannelError(
+                    kind=ParisChannelFailureKind.AUTHENTICATION,
                     message="channel rejected the credentials",
                     code="http_401",
                     details={"http_status": 401},
