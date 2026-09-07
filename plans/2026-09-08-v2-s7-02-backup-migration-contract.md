@@ -48,7 +48,7 @@ product_v1 迁移/证据链，接成 S7-04「正式只读切换」前可独立�
 | `RevisionSnapshotRepository` / `MediaBlobRepository`（`infrastructure/files/`） | 权威 Revision 两文档完整快照 + 内容哈希自洽；媒体 Blob 内容寻址、`get` 校验内容哈希、损坏 fail-closed | 备份/恢复/迁移 verify 的**引用与哈希校验**直接以只读 Repository 指向待校验树执行（逐 Revision 行 `get` 解码、逐 manifest 条目 Blob `get`），不重写 JSON/哈希/损坏判定 |
 | product_v1 迁移（`application/migration/product_v1/`：`source_inventory` / `source_payload` / `conversion` / `apply_service` / `run_evidence` / `contracts`） | 源只读盘点与 fd 锚定安全遍历、逐商品确定性转换、`rescan_source_tree`/`report_source_facts_bytes`/`source_facts_match`、整树 apply、run/item 证据、canonical JSON/hash | 统一迁移编排**原样调用**这些服务与 Port；源侧三哈希、run 身份派生、guard 判定、already_migrated 语义一律复用，不在 S7-02 重写 |
 | `MigrationTargetSqliteFilesGuard` / `MigrationTargetBootstrapperImpl`（`infrastructure/migration/product_v1/target_guard.py`） | 新空目标 vs 同一 run 受控续跑的 fail-closed 只读判定；bootstrap 例外；路径/DB 双锚定 | 迁移 apply 目标判定原样复用；恢复「新建空数据根」判定复用其 NEW_EMPTY 语义与只读 SQLite/Files 遍历纪律 |
-| `MaintenanceWriteGate` / `SystemStateRepository` / `AuditEventRepository` 与 `SystemStateAuditRepository`（`application/system`、`application/audit`、`infrastructure/system`、`infrastructure/audit`） | 持久模式状态；追加式审计；状态+审计同事务原子写 | 备份前读取源运行模式写入 manifest；备份/恢复/迁移每次尝试恰好一条审计事件（event_id 唯一，重试必须新 id）；**restore 目标只读校验与证据写盘不破坏源备份** |
+| `MaintenanceWriteGate` / `SystemStateRepository` / `AuditEventRepository` 与 `SystemStateAuditRepository`（`application/system`、`application/audit`、`infrastructure/system`、`infrastructure/audit`） | 持久模式状态；追加式审计；状态+审计同事务原子写 | 备份前读取源运行模式写入 manifest；备份/恢复每次尝试在**外部 evidence report / stdout** 记录（§5.3 模型）；Application audit 仅在显式注入可用管理审计端口且不破坏源/备份/目标时追加；迁移 apply 沿用既有目标侧 run/item evidence 与 audit 语义 |
 | `RunEvidence`（migration run/item intent、状态机 pending→completed/needs_review） | 崩溃续跑与重复运行判定的持久证据 | 统一迁移 report 直接落到该证据链；`migration_report_sha256` 面向 `WriteEnablePreconditions` 语义 |
 | `RuntimeConfig` / `RuntimeMode`（`config.py`） | 只解析两个数据根环境变量；默认 `MAINTENANCE_READ_ONLY`；不解析模式环境变量 | 备份/恢复/迁移所有实现只经显式注入的配置与临时数据根；实现不读环境变量 |
 | CLI 惯例（`cli/product_v1_migration.py`） | stdout 单行 canonical JSON、稳定退出码（0/2/64/70）、公开错误不回显路径/正文 | S7-02 全部新 CLI 沿用同一机器输出与退出码契约（见 §6） |
@@ -59,7 +59,7 @@ product_v1 迁移/证据链，接成 S7-04「正式只读切换」前可独立�
 | --- | --- | --- |
 | 没有「系统级一致备份」实现（`system.backup` 仅存在于 allowlist token，无服务） | `application/backup/`：manifest/DTO/稳定 reason 合同 + 备份/恢复/校验三个编排服务；CLI 叶子（§6） | 不复制 flock、事务、Repository 损坏判定、迁移转换等既有领域逻辑 |
 | 无「备份目录被机器校验且只认 verified」语义 | 备份产出固定布局（§4.1）：`manifest.json` + `manifest.sha256` + 原样 payload 树 + 自动 verify 报告；未通过自动 verify 不落位为正式备份 | 不把「目录复制」当备份；不引入后台守护/定时器 |
-| 无「恢复只到新空数据根」命令与 staging/清理 | `restore` 服务 + 恢复 staging 目录与失败清理；恢复目标防护（§5） | 不做原地覆盖/增量恢复/单商品恢复（单商品恢复=导入并创建新 Revision 属未来设计，不在本阶段） |
+| 无「恢复只到新空数据根」命令与 staging/清理 | `restore` 服务 + 同父目录 sibling staging 与失败清理、**根级单次原子激活**；恢复目标防护（§5） | 不做原地覆盖/增量恢复/单商品恢复（单商品恢复=导入并创建新 Revision 属未来设计，不在本阶段）；不做任何逐文件/逐组件落位 |
 | SQLite 在线备份原语缺失 | 在 `application/backup` 内用 sqlite3 backup API 的薄封装（经 `SQLiteDatabase` 只读连接获得源、对 staging 新文件落目标），做一致性快照 | 不改动 `SQLiteDatabase` 冻结公开面；不引入 WAL 切换 |
 | 无统一迁移编排与「两次确定性比对」工具 | `application/migration/unified/`：编排服务 + 双目标独立跑 + 规范化业务快照抽取与逐项比较 + 统一报告/hash；CLI（dry-run/apply/verify/report） | 不重写 product_v1 服务；不自行开启写入；不扩展 evidence schema（复用 run/item 证据表） |
 | 无 S7-04 机器证据装配 | 迁移 verify 输出固定证据集（§8.3）供 S7-04 Codex 授权后直接执行/回填 | S7-04 前不读取正式源、不执行正式 apply |
@@ -109,8 +109,10 @@ product_v1 迁移/证据链，接成 S7-04「正式只读切换」前可独立�
     未通过 → 清理 staging，返回 blocked（reason 携带 verify 摘要），不产生正式备份
 ```
 
-- 每次尝试恰好一条审计（action token `backup.create`，object_id=backup_id）；失败/被拒
-  尝试已记录，重试必须使用新的 event_id。锁等待期间不轮询状态输出。
+- 审计与证据面（备份）：每次尝试在**外部 evidence report / stdout** 记录一条（action
+  token `backup.create`、object_id=backup_id）；Application audit 仅在显式注入可用的
+  管理审计端口且写入不破坏源/备份时追加（event_id 唯一，重试必须新 id）；审计可用性
+  **不是**备份前置条件（与 §5.3 恢复同一模型）。锁等待期间不轮询状态输出。
 
 ### 3.3 SQLite 在线备份细则
 
@@ -143,6 +145,9 @@ product_v1 迁移/证据链，接成 S7-04「正式只读切换」前可独立�
   `verify-report.json` 并入正式备份目录；任何一项失败 → 该备份不成立（3.2 步骤 11）。
 - verify 是**只读且幂等**的：不写备份目录、不改变任何 mtime/内容；对同一备份重复执行
   输出字节一致（canonical JSON），可用作 S7-04/05 的复核命令。
+- verify-report schema（§4.4/§8.1）**不得包含每次执行易变的字段**（now/耗时/随机 id 等）；
+  如需观测时间只能放在**非哈希运行 envelope**（如外层 envelope 文件/文件名/stdout 头），
+  绝不进入确定性报告正文，否则重复执行字节不稳定即违反本条。
 
 ## 4. 备份产物布局与统一校验语义
 
@@ -197,47 +202,74 @@ product_v1 迁移/证据链，接成 S7-04「正式只读切换」前可独立�
 
 - 恢复源 = 一个通过 verify 的正式备份目录（restore 前**重新执行**完整 verify；任何失败
   都不进入恢复）。
-- 目标只允许两种形态之一：目录不存在（restore 创建之）；或存在且为**空目录**（除
-  `.`/`..` 外无任何条目，含隐藏文件）。其余一律拒绝：
-  `target_not_empty` / `target_symlink` / `target_ancestor_symlink`（目标自身或任意祖先
-  是符号链接）。
+- **激活模型（根级原子切换）**：目标数据根的激活只允许**一次原子
+  `rename(staging_root, target_root)`**（§5.2/§5.3）。**禁止逐文件/逐组件落位**——任何
+  时刻观察者只见「目标不存在」或「完整激活根」，不存在 db 后、revisions 前之类的中间
+  半根。
+- 目标路径形态与判定：
+  - **不存在** → 允许（staging 完成后单次 rename 创建目标根）。
+  - **已存在且为空目录** → 仅当调用方显式传入该路径时允许：先取**短时互斥**（复用
+    `GlobalWriteLock` 于目标父目录内的固定锁文件 `<parent>/.restore-lock-<目标 basename>`，
+    父目录必须真实且无符号链接；该锁文件 0o600、无业务内容，激活后保留在父目录，与数据
+    根锁文件同语义），在锁内复核仍为空（含隐藏文件）后，**安全移除空壳**
+    （只用受限 `rmdir` 删除该空目录；复核与移除之间出现任何条目 → 移除失败即中止
+    `target_not_empty`），随后执行同一次单次 rename。移除空壳后至 rename 前崩溃只留下
+    「目标不存在 + 残留 sibling staging」，由下次运行按 §5.2 清理，**绝不出现部分激活根**。
+  - **已存在且非空** → 一律 `target_not_empty` 拒绝，**唯一幂等例外**：目标**完整文件
+    集合与每项 size/sha256 与该备份 manifest 精确一致**（无多余、无缺失、无漂移）时，
+    只读返回 `already_restored`（exit 0；零写：不创建/不删除/不移动目标内任何文件）；
+    任何多余/缺失/漂移 → `activation_conflict`，绝不覆盖、绝不“修复”。
+- 符号链接防护：目标自身或任意祖先是符号链接 → `target_symlink` /
+  `target_ancestor_symlink`；staging 的父目录必须已存在且为真实目录，其路径组件不得为
+  符号链接。
 - 重叠防护（realpath 语义）：目标不得等于/嵌套**备份目录本身**或调用方显式传入的
   `--forbidden-root`（可重复；运维用它保护正在运行的数据根与 secrets_root，错误不回显
-  路径）。恢复是**离线维护命令**：叶子 CLI 不读环境变量（§7.1），对“正在运行的数据根”
+  路径）；恢复报告目录（§5.3 `--evidence-dir`）同样不得与目标/备份/forbidden-root
+  重叠。恢复是**离线维护命令**：叶子 CLI 不读环境变量（§7.1），对“正在运行的数据根”
   的保护由 runbook 先停止服务（S7-01 生命周期）+ 显式 `--forbidden-root` 双重承担。
 - 备份目录全程**只读打开**（源备份不变性：restore/verify 绝不写、不删、不移动备份目录
   内任何文件；任何对备份目录的写尝试由校验层以只读打开失败 fail-closed）。
 
-### 5.2 staging 与失败清理
+### 5.2 sibling staging 与失败清理
 
-- 恢复先把全部 payload 复制到 **staging 目录**：位于目标根内、名称带随机会话 token
-  （`<target>/.restore-staging-<nonce>`，`0o700`），创建与写入复用 `paths.py` 安全原语
-  （O_NOFOLLOW/O_EXCL、fsync 文件与父目录、原子 rename）；目标根先被创建为受限目录。
-- 复制全程逐文件对**备份 manifest** 复核（size+sha256 逐字节一致，`manifest_mismatch`
-  即中止）。
-- **任何失败**：只清理 staging 子树（该已知随机命名目录，绝不递归到别处），目标回到
-  「不存在或空目录」的初始形态；清理完成后允许以同一备份重试（重试收敛）。staging
-  不是目标内容，不参与 activate。
-- 落位次序：全部文件在 staging 内就绪并复核 → 逐组件原子 rename 进目标布局
-  （先 `db/`、`revisions/`、`media-blobs/`，manifest 相关证据不写入数据根）→ 全程目标
-  内每个 rename 目标必须不存在（`activation_conflict`，绝不覆盖既有路径）。目标布局内
-  不产生任何符号链接。
+- staging 目录 = 目标**同一父目录**下的 sibling：`<parent>/.restore-staging-<nonce>`
+  （`0o700`、`mkdir` 独占创建、命名带随机会话 token）；父目录由目标路径推导且必须已
+  存在、为真实目录（祖先不得符号链接，路径防护复用 `paths.py` 规则）。**绝不把 staging
+  建在目标根内**（避免半根内残留与递归清理风险）。
+- 全量复制 payload 到 sibling staging，全程逐文件对**备份 manifest** 复核（size+sha256
+  逐字节一致，`manifest_mismatch` 即中止）；复制完成后对 staging 树执行 §4.4 统一校验
+  （§5.3）。staging 树内不产生任何符号链接。
+- **任何失败（复制/校验/激活前）**：只清理该已知随机命名 sibling staging（受限递归，
+  绝不触碰其它路径），父目录恢复原状；目标路径保持「不存在」或「原样未动」（空壳仅在
+  §5.1 显式流程中于锁内移除）。清理完成后允许以同一备份重试（重试收敛）。
 
 ### 5.3 activate 前校验与 activate
 
-- 在 staging 完成但**尚未 rename 进目标**时，对 staging 树执行 §4.4 统一校验（SQLite
-  三查、Files hash 全量复核、引用完整性；只读 Repository 指向 staging 树，校验语义全部
-  复用既有组件）。恢复场景不额外执行业务快照比对（恢复是原样还原，不是迁移）。
-- 校验全部通过才 activate；任一失败 → 按 5.2 清理，不产生部分目标。
-- 恢复本身**不向目标数据根或目标 DB 写任何证据**（数据根保持与备份 manifest 字节级
-  一致的「备份原样」不变式；system_state/audit 随 DB 原样恢复）。恢复证据 = 输出恢复
-  报告（机器 JSON）并在**备份目录**追加 `restore-history.jsonl`（append-only，每次恢复
-  尝试一条：action=`restore`、object_id=backup_id、恢复时间、目标指纹摘要、报告
-  sha256），供运维审计；重试使用新的恢复报告与记录。备份目录仍是运维工件目录，不是
-  数据根。
-- 恢复成功返回 `status=restored`（exit 0）。同一备份恢复到**已含同一备份完整内容**的
-  空数据根（重复恢复同一目标）→ 幂等 `already_restored`（先完整 verify 目标与 manifest
-  一致才判定，任何差异 → `activation_conflict` 而非覆盖）。
+- 在 staging 全部就绪、**尚未 rename 进目标**时，对 staging 树执行 §4.4 统一校验
+  （SQLite 三查、Files hash 全量复核、引用完整性；只读 Repository 指向 staging 树，
+  校验语义全部复用既有组件）。恢复场景不额外执行业务快照比对（恢复是原样还原，不是
+  迁移）。
+- 校验全部通过才 activate；任一失败 → 按 §5.2 清理，不产生任何部分目标。
+- **activate = 唯一一步**：目标路径不存在时，对目标执行单次原子
+  `os.rename(staging_root, target_root)` 并 fsync 父目录；已存在空目录场景按 §5.1
+  先在锁内复核为空并移除空壳，再执行同一次 rename。**不存在任何逐组件中间态**；rename
+  后目标即完整激活根。并发语义：两个 restore 同时激活同一目标时，先完成者 rename 成功，
+  后到者见非空目标 → 按 §5.1 幂等例外只读 `already_restored` 或 `activation_conflict`
+  拒绝，绝不覆盖或产生混合内容。
+- 恢复本身**不向目标数据根、目标 DB 或备份目录写任何证据**（数据根保持与备份 manifest
+  字节级一致的「备份原样」不变式；system_state/audit 随 DB 原样恢复）。恢复证据 = 恢复
+  报告（机器 JSON）写入调用方**显式指定**的 `--evidence-dir`（可选；绝对路径、位于目标与
+  备份之外，父目录不存在可安全创建）；未指定时只输出 **stdout 单行 JSON**；restore/verify
+  **永不修改备份目录**（不存在任何追加/历史文件写入备份）。
+- 审计与证据面（与备份同一模型）：每次 restore 尝试（成功/失败/被拒/`already_restored`
+  幂等 no-op）都必须记录于外部 evidence report 与 stdout（action=`restore`、
+  object_id=backup_id、结果、目标指纹摘要、报告 sha256）；仅当调用方**显式注入**可用
+  的管理审计写端口（写入目标/备份/源之外的独立审计存储，不破坏源或目标）时才追加
+  Application audit（event_id 唯一，重试必须新 id）。**审计可用性不是恢复前置条件**：
+  无注入端口时 restore 照常执行，审计职责由 evidence report 承担，不得以“无审计端口”
+  阻塞恢复或伪造成功。
+- 恢复成功返回 `status=restored`（exit 0）；幂等例外按 §5.1 只读返回 `already_restored`
+  （exit 0，零写）。
 
 ## 6. 统一迁移编排合同（dry-run / apply / verify / report）
 
@@ -303,6 +335,7 @@ S7-04 正式迁移的机器核心判定，S7-02 以合成源演练并实现工�
 commerce-ops backup create  --data-root <源数据根> --backup-dir <绝对路径> [--label <token>]
 commerce-ops backup verify  --backup-dir <绝对路径>/<backup_id>
 commerce-ops restore        --backup-dir <绝对路径>/<backup_id> --target-data-root <新空根>
+                             [--evidence-dir <目标与备份之外的绝对路径>]
                              [--forbidden-root <绝对路径>]...
 commerce-ops migration dry-run   --source-products-root <旧products根> --target-data-root <根> --mapping-file <脱敏JSON>
 commerce-ops migration apply     --source-products-root <...> --target-data-root <新空根> --mapping-file <...>
@@ -320,7 +353,9 @@ commerce-ops migration report    --target-data-root <已apply目标>
   机器输出与退出码与既有 CLI 一致。
 - 审计 action token 建议（machine token 形态）：`backup.create` / `backup.verify` /
   `restore` / `migration.dry_run` / `migration.apply` / `migration.verify` /
-  `migration.report`；object_type 分别为 `backup` / `restore` / `migration`。
+  `migration.report`；object_type 分别为 `backup` / `restore` / `migration`。这些 token
+  是 evidence report 的记录面；Application audit 追加仅在显式注入管理审计端口时发生
+  （§5.3）。
 
 ### 7.2 退出码与输出（冻结；与 `cli/product_v1_migration.py` 常量一致）
 
@@ -359,6 +394,10 @@ commerce-ops migration report    --target-data-root <已apply目标>
   `canonical_json_bytes` 完全同算法）。备份 manifest 序列化器为 `application/backup`
   内部新增的小工具（编码工具，非领域逻辑复制）；迁移报告复用 product_v1 canonical 函数。
 - 任何「sha256」= sha256(canonical JSON 字节) 的 64 位小写 hex。
+- **确定性不变式**：可重复执行的机器输出（verify-report、重复 `backup verify` 等）
+  schema 不得包含每次执行易变的字段（now/耗时/随机 id 等）；观测时间等元数据只能放
+  在**非哈希运行 envelope**（外层 envelope 文件/文件名/stdout 头），不进入确定性报告
+  正文，否则重复执行字节不稳定即破坏该输出的复核语义（§3.5）。
 
 ### 8.2 备份 manifest（`schema_version: 1`，字段冻结）
 
@@ -436,11 +475,16 @@ commerce-ops migration report    --target-data-root <已apply目标>
   `-shm`/热 `-journal` 侧车存在；源根出现未知文件/符号链接（`unknown_source_content`）；
   复制中断/磁盘满（staging 清理、不产生正式备份）；同 backup_id 幂等 no-op 与内容不同
   冲突；verify 重复执行输出字节一致且备份目录 mtime/内容零变化（幂等+不变性）。
-- **恢复**：目标非空/隐藏文件非空；目标自身或祖先为符号链接；目标与备份目录/
-  `--forbidden-root` realpath 重叠；staging 写一半被杀（重试收敛到干净空目标）；
-  manifest 单条目 hash 篡改 → 中止并清理；DB 副本 integrity/FK/schema 任一失败 →
-  中止清理；重复恢复同一目标（`already_restored` 幂等）与内容漂移（`activation_conflict`
-  不覆盖）；备份目录只读校验（restore/verify 后备份文件 hash 不变）。
+- **恢复**：目标非空/隐藏文件非空 → `target_not_empty`（除非整树+每项 hash 与 manifest
+  精确一致 → 只读 `already_restored`）；目标自身或祖先为符号链接；目标与备份目录/
+  `--forbidden-root` realpath 重叠；**sibling staging 写一半被杀**（清理 staging，目标
+  保持不存在/原样，无半根）；**activate（rename）前 kill**（目标不存在或空壳已移除，
+  残留 sibling staging 由下次运行清理收敛，无部分激活根）；**rename 后 kill**（目标已是
+  完整激活根，重复 restore → `already_restored` 零写判定；目标被篡改 →
+  `activation_conflict` 不覆盖）；已存在空目录场景（锁内复核空 → 移除空壳 → 单次
+  rename，移除与 rename 之间崩溃只留 staging）；DB 副本 integrity/FK/schema 任一失败 →
+  中止清理；**备份目录只读不变**：restore/verify 后备份目录无任何新增/变更（hash 前后
+  一致），evidence 报告只写入 `--evidence-dir`/stdout。
 - **统一迁移**：dry-run 两次输出字节一致；双目标独立 apply 三时刻源 facts hash 不变、
   业务快照逐项一致（含故意注入一列漂移 → `unexplained_difference`/`compare_not_clean`）；
   同一目标重复 apply `already_migrated` 零新增；源在 dry-run 与 apply 之间漂移 →
@@ -456,8 +500,10 @@ commerce-ops migration report    --target-data-root <已apply目标>
   （无重复 flock/事务/Repository 损坏判定/转换/guard 实现）。
 - 备份：合成数据根（含代表性 revisions + blobs + audit）备份 → 自动 verify 通过 →
   独立 `backup verify` 输出一致；篡改任一文件/缺文件 → blocked + `corrupt_backup`。
-- 恢复：备份恢复到新建空根后与 manifest 逐字节一致（含 SQLite 三查、引用完整性）；
-  目标非空/符号链接/重叠/中断清理/重复恢复等正反例全部通过；备份目录 hash 前后不变。
+- 恢复：备份恢复到新建空根后与 manifest 逐字节一致（含 SQLite 三查、引用完整性），且
+  **只经单次根级原子 rename 激活**（无逐组件中间态）；目标非空/符号链接/重叠/中断清理/
+  activate 前后 kill/重复恢复等正反例全部通过；备份目录 hash 前后不变（restore/verify
+  零写）；evidence 报告写入目标与备份之外的 `--evidence-dir`/stdout。
 - 统一迁移：合成旧商品源完成 dry-run/apply(T1)/apply(T2)/verify/report 全链路，两次
   确定性比对零差异、三时刻源 facts hash 一致、报告 sha256 稳定；目标保持
   `MAINTENANCE_READ_ONLY`；无任何写门禁/allowlist/依赖变更。
