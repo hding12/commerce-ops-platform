@@ -1,0 +1,1563 @@
+"""S6-04C ``SQLiteChannelStore``（ChannelStore Port 的统一 SQLite 实现）测试。
+
+覆盖（真实 tmp_path SQLite + migration 12/13；确定性小规模正反例，无 fuzz）：
+
+- 运行时符合性：``isinstance(store, ChannelStore)`` 通过；确定性读取顺序与
+  身份不可覆盖；简单写（account/price/plan/listing/submission/job）同内容重放
+  幂等、内容/状态漂移稳定冲突、draft 删除幂等。
+- **成功发布主链路**：真实 SQLite Store + Application 服务 + 真实 Worker
+  （fake Adapter / 只读 SQLite Availability Port）——领取原子（Job RUNNING +
+  Submission SENDING）、冻结 payload 逐字节发送、终态 + Listing 外部 ID 回填 +
+  CONFIRM 占用与 Attempt **同事务**落库；不二次执行；可用量随占用消耗。
+- **精确重放幂等**：同内容 finalize 重放零变化（占用历史行数与占用行数量不
+  增加）；状态/内容漂移稳定 ``ConflictError`` 且零变化。
+- **超时 UNKNOWN 与对账**：超时 → Submission/Job UNKNOWN + MARK_UNKNOWN 安全占用
+  （change 历史 status ``unknown``）；不自动重发；只读对账确认 → SUCCEEDED，同一
+  change 沿历史推进到 ``succeeded``（unknown 转移 confirmed，不重复占用）；
+  reconcile not found → FAILED 且占用保留。
+- **多 SKU 第二项失败整笔回滚**：第二个 SKU 容量复核失败时，前一个 SKU 的占用、
+  Submission/Job/Listing/Attempt 全部零变化。
+- **事务注入失败回滚**：子类覆写占用批次叶方法在事务中途抛错 → 同库全部状态零
+  变化、错误上抛（不吞异常）。
+- **并发/CAS**：双连接双线程 claim_send 同一 Job 恰一个赢家；已取消的
+  Submission/Job 再领取稳定冲突；陈旧终态 finalize 稳定冲突。
+- **崩溃恢复幂等**：真实 Worker.recover 把遗留 RUNNING+SENDING 落为 UNKNOWN
+  （Attempt response_lost + 安全占用）；再次扫描 zero、不重复效果；对账中断 →
+  NEEDS_REVIEW。
+- 发送前门禁：库存不足 → BLOCKED + PENDING Job CANCELED（零发送零占用）；补货后
+  显式 requeue → 执行成功；售价漂移 → BLOCKED 且计划进入 blocked_price_changed。
+
+敏感路径声明：所有测试只用 ``tmp_path`` 临时数据库与合成值；不触碰正式 data
+root / workspace / state / secrets / 日志 / 网络。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import threading
+
+import pytest
+
+import commerce_ops.application.channel as ch
+from commerce_ops.application.channel import services as svc_mod
+from commerce_ops.application.channel.adapter import (
+    ListingPublishResult,
+    ListingStatusResult,
+    ListingUpdateResult,
+)
+from commerce_ops.application.channel.services import (
+    ChannelCommandService,
+    ChannelStore,
+    OccupancyEffectKind,
+    SkuOccupancyEffect,
+)
+from commerce_ops.application.contracts import (
+    Capability,
+    ExecutionContext,
+    Role,
+    Source,
+    capabilities_for_role,
+)
+from commerce_ops.application.contracts.errors import (
+    ConflictError,
+    InvalidStateError,
+)
+from commerce_ops.application.inventory import (
+    InventoryAdjustmentLine,
+    InventoryAdjustmentRequest,
+    MovementType,
+)
+from commerce_ops.infrastructure.sqlite import (
+    SQLiteChannelAllocationRepository,
+    SQLiteChannelStore,
+    SQLiteDatabase,
+    SQLiteInventoryLedgerRepository,
+)
+
+from commerce_ops.infrastructure.sqlite.channel_repository import (
+    _store_occupancy_change_id,
+)
+
+from commerce_ops.worker import ChannelWorker, build_occupancy_effects
+
+_SKU = "sku-1"
+_SKU2 = "sku-2"
+_ACCOUNT = "ml-main-01"
+_HEX64 = "1eb2c388e0c16bfaf65f9073e14ab237a24b35aece35a689fe90d7ad7a4269e8"
+_FIXED_TS = "2026-01-01T00:00:00.000000+00:00"
+
+
+def change_id_for(submission_id: str, sku: str = _SKU, account: str = _ACCOUNT) -> str:
+    """按 store 同一定性规则派生占用 change_id（哈希、定长、域隔离）。"""
+    derived, _ = _store_occupancy_change_id(submission_id, sku, account)
+    return derived
+
+
+def t(seconds: int = 0) -> dt.datetime:
+    return dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(
+        seconds=seconds
+    )
+
+
+def make_account(key: str = _ACCOUNT, **overrides: object) -> ch.ChannelAccount:
+    defaults: dict[str, object] = {
+        "channel": ch.Channel.MERCADO_LIBRE,
+        "channel_account_key": key,
+        "display_name": "Tienda Principal",
+        "credential_ref": "cred-ref-001",
+        "status": ch.ChannelAccountStatus.ENABLED,
+        "config_profile": {"listing_type_id": "gold_pro"},
+        "created_at": t(0),
+    }
+    defaults.update(overrides)
+    return ch.ChannelAccount(**defaults)  # type: ignore[arg-type]
+
+
+def make_payload(doc: object = None) -> ch.FrozenPayload:
+    if doc is None:
+        doc = {"title": "Polerón Azul", "price_clp": 10990, "publish": True}
+    return ch.freeze_payload(doc, payload_schema_version="mercado.publish.v1", frozen_at=t(5))
+
+
+def make_member(sku: str = _SKU, price: int = 10990, quantity: int = 5) -> ch.PlanMember:
+    return ch.PlanMember(
+        internal_sku=sku,
+        variant_key=f"var-{sku}",
+        price_clp=price,
+        publish_quantity=quantity,
+        units_per_sale=1,
+    )
+
+
+def make_content(**overrides: object) -> ch.ListingContent:
+    defaults: dict[str, object] = {
+        "category_id": "MLU465187",
+        "title": "Polerón Niño Azul",
+        "description": "Polerón de algodón para niños",
+        "attributes": {"color": "azul", "size": "10"},
+        "catalog_snapshot_hash": None,
+    }
+    defaults.update(overrides)
+    return ch.ListingContent(**defaults)  # type: ignore[arg-type]
+
+def green_validation() -> ch.PlanValidation:
+    validation = ch.PlanValidation()
+    for check in ("category_schema", "prices_set", "final_preflight"):
+        validation = validation.append(ch.PlanCheck(check=check, ok=True, checked_at=t(3)))
+    return validation
+
+
+
+class AllowWriteGate:
+    """维护只读门禁放行（测试默认）。"""
+
+    def require_write_allowed(self, context: ExecutionContext, operation: str) -> None:
+        return None
+
+
+def ctx_for(role: Role, actor: str = "alice") -> ExecutionContext:
+    return ExecutionContext(
+        actor=actor,
+        source=Source.WEB,
+        capabilities=capabilities_for_role(role),
+        idempotency_key=f"idem-{actor}",
+    )
+
+
+def ctx_writer(actor: str = "publisher-1") -> ExecutionContext:
+    return ExecutionContext(
+        actor=actor,
+        source=Source.WEB,
+        capabilities=frozenset(
+            {
+                Capability.READ,
+                Capability.PRODUCT_WRITE,
+                Capability.PRICING_WRITE,
+                Capability.CHANNEL_PUBLISH,
+                Capability.CHANNEL_SYNC,
+            }
+        ),
+        idempotency_key=f"idem-{actor}",
+    )
+
+
+def _raw(path: str):
+    import sqlite3
+
+    return sqlite3.connect(path, autocommit=True)
+
+
+def seed_graph(db_path: str, *, skus: tuple[str, ...] = (_SKU, _SKU2)) -> None:
+    """权威 FK 链：mutation → product → revision → 每 SKU（v11 trigger 开户 0）。"""
+    database = SQLiteDatabase(db_path)
+    database.migrate()
+    conn = _raw(db_path)
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO mutation_journal (mutation_id, operation, status,"
+                " idempotency_key, payload_ref, created_at, updated_at,"
+                " completed_at, needs_review_reason)"
+                " VALUES ('mut-1', 'product.apply', 'completed', 'idem-mut-1',"
+                " NULL, ?, ?, ?, NULL)",
+                (_FIXED_TS, _FIXED_TS, _FIXED_TS),
+            )
+            conn.execute(
+                "INSERT INTO sku_product_allocations (product_id, product_key,"
+                " product_type_key, category_code, product_number, legacy_key,"
+                " created_at) VALUES ('p1', 'pkey-1', 'chal', 'CHA', 1, 0, ?)",
+                (_FIXED_TS,),
+            )
+            conn.execute(
+                "INSERT INTO product_revisions (revision_id, product_key,"
+                " revision_number, parent_revision_id, product_sha256,"
+                " media_manifest_sha256, mutation_id, changed_by, change_reason,"
+                " restored_from_revision_id, created_at)"
+                " VALUES ('rev-1', 'pkey-1', 1, NULL, ?, ?, 'mut-1', 'alice',"
+                " NULL, NULL, ?)",
+                (_HEX64, _HEX64, _FIXED_TS),
+            )
+            for sku in skus:
+                conn.execute(
+                    "INSERT INTO sku_assignments (internal_sku, product_id,"
+                    " variant_id, variant_key, variant_legacy_key, basis_json,"
+                    " created_at) VALUES (?, 'p1', ?, ?, 0, '{}', ?)",
+                    (sku, f"var-{sku}", f"vk-{sku}", _FIXED_TS),
+                )
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    return str(tmp_path / "channel-store.db")
+
+
+def set_on_hand(db: SQLiteDatabase, sku: str, value: int, suffix: str) -> None:
+    """把 SKU 余额设到目标值（确定性 MANUAL_ADJUSTMENT；0 差额不提交）。"""
+    ledger = SQLiteInventoryLedgerRepository(db)
+    balance = ledger.get_balance(sku)
+    if balance is None:
+        raise AssertionError(f"sku {sku} has no ledger account")
+    delta = value - balance.on_hand
+    if delta == 0:
+        return
+    ledger.commit_adjustment(
+        InventoryAdjustmentRequest(
+            operation_id=f"op-onhand-{suffix}",
+            actor_id="alice",
+            reason="fixture sets on hand",
+            idempotency_key=f"idem-onhand-{suffix}",
+            occurred_at=t(1),
+            lines=(
+                InventoryAdjustmentLine(
+                    internal_sku=sku,
+                    movement_type=MovementType.MANUAL_ADJUSTMENT,
+                    quantity_delta=delta,
+                ),
+            ),
+        )
+    )
+
+
+def build_env(
+    db_path: str, *, on_hand: dict[str, int] | None = None
+) -> tuple[SQLiteDatabase, SQLiteChannelStore]:
+    """种子完整 FK 图 + 账号 + 指定 on_hand，返回 (db, store)。"""
+    seed_graph(db_path)
+    db = SQLiteDatabase(db_path)
+    for sku, value in (on_hand or {}).items():
+        set_on_hand(db, sku, value, suffix=sku)
+    store = SQLiteChannelStore(db)
+    store.save_account(make_account())
+    return db, store
+
+
+# ---------------------------------------------------------------------------
+# 只读 SQLite Availability Port（发送前检查；读取与 store 同一数据库）
+# ---------------------------------------------------------------------------
+
+
+class SqliteAvailabilityPort:
+    """实现 ``InventoryAvailabilityPort``：on_hand − 该 SKU 全部账号占用合计。"""
+
+    def __init__(self, db: SQLiteDatabase) -> None:
+        self._ledger = SQLiteInventoryLedgerRepository(db)
+        self._allocations = SQLiteChannelAllocationRepository(db)
+
+    def check_available_units(self, internal_sku: str) -> ch.InventoryAvailability:
+        balance = self._ledger.get_balance(internal_sku)
+        if balance is None:
+            raise InvalidStateError(
+                "sku ledger is unavailable",
+                details={"field": "internal_sku", "reason": "not_found"},
+            )
+        exposure = sum(
+            row.total_exposure_quantity
+            for row in self._allocations.get_allocations(internal_sku)
+        )
+        return ch.InventoryAvailability(
+            internal_sku=internal_sku,
+            available_base_units=max(balance.on_hand - exposure, 0),
+            checked_at=t(9),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Fake ChannelAdapter（记录调用；可注入成功/失败行为）
+# ---------------------------------------------------------------------------
+
+
+class AdapterHarness:
+    def __init__(
+        self,
+        *,
+        on_publish: object = None,
+        on_update: object = None,
+        on_status: object = None,
+    ) -> None:
+        self.calls: list[tuple[str, str, str, object]] = []
+        self.on_publish = on_publish
+        self.on_update = on_update
+        self.on_status = on_status
+
+    def _dispatch(self, behavior: object, *args: object) -> object:
+        if isinstance(behavior, BaseException):
+            raise behavior
+        if callable(behavior):
+            return behavior(*args)
+        return behavior
+
+    # -- 其余 Port 方法（测试不使用；实现存在以满足 runtime_checkable 结构检查） --
+    def check_account(self, account: ch.ChannelAccount) -> object:
+        self.calls.append(("check_account", account.channel_account_key, "", None))
+        from commerce_ops.application.channel.adapter import AccountCheckResult
+
+        return AccountCheckResult(ok=True, authorized=True)
+
+    def search_categories(self, account: ch.ChannelAccount, search_term: str) -> object:
+        raise NotImplementedError("not used in worker tests")
+
+    def get_attribute_schema(self, account: ch.ChannelAccount, category_id: str) -> object:
+        raise NotImplementedError("not used in worker tests")
+
+    def preflight(self, account: ch.ChannelAccount, plan: ch.ListingPlan) -> object:
+        raise NotImplementedError("not used in worker tests")
+
+    def read_listing(self, account: ch.ChannelAccount, listing: ch.ChannelListing) -> ListingStatusResult:
+        return self.sync_status(account, listing)
+
+    def publish(
+        self,
+        account: ch.ChannelAccount,
+        listing: ch.ChannelListing,
+        payload: ch.FrozenPayload,
+    ) -> ListingPublishResult:
+        self.calls.append(("publish", account.channel_account_key, listing.listing_key, payload))
+        if self.on_publish is None:
+            return ListingPublishResult(
+                external_listing_id="EXT-1",
+                external_variant_ids={m.member_key: f"EV-{m.member_key}" for m in listing.members},
+                platform_status="active",
+            )
+        result = self._dispatch(self.on_publish, account, listing, payload)
+        if isinstance(result, ListingPublishResult):
+            return result
+        raise TypeError("adapter publish returned an invalid result")
+
+    def update(
+        self,
+        account: ch.ChannelAccount,
+        listing: ch.ChannelListing,
+        payload: ch.FrozenPayload,
+    ) -> ListingUpdateResult:
+        self.calls.append(("update", account.channel_account_key, listing.listing_key, payload))
+        if self.on_update is None:
+            return ListingUpdateResult(external_listing_id=listing.external_listing_id or "EXT-1")
+        result = self._dispatch(self.on_update, account, listing, payload)
+        if isinstance(result, ListingUpdateResult):
+            return result
+        raise TypeError("adapter update returned an invalid result")
+
+    def sync_status(
+        self, account: ch.ChannelAccount, listing: ch.ChannelListing
+    ) -> ListingStatusResult:
+        self.calls.append(("status", account.channel_account_key, listing.listing_key, None))
+        if self.on_status is None:
+            return ListingStatusResult(
+                found=True,
+                external_listing_id=listing.external_listing_id or "EXT-1",
+                observed_at=t(9),
+                values={"channel_status": "active"},
+            )
+        result = self._dispatch(self.on_status, account, listing)
+        if isinstance(result, ListingStatusResult):
+            return result
+        raise TypeError("adapter status returned an invalid result")
+
+
+class _MonotonicClock:
+    def __init__(self, start: int) -> None:
+        self._next = t(start)
+
+    def __call__(self) -> dt.datetime:
+        now = self._next
+        self._next = now + dt.timedelta(seconds=1)
+        return now
+
+
+class WorkerBundle:
+    """(worker, adapter) 捆绑，便于测试取用。"""
+
+    def __init__(self, worker: ChannelWorker, adapter: AdapterHarness) -> None:
+        self.worker = worker
+        self.adapter = adapter
+
+
+def make_worker(db: SQLiteDatabase, store: SQLiteChannelStore) -> WorkerBundle:
+    adapter = AdapterHarness()
+    worker = ChannelWorker(
+        store=store,
+        adapters={ch.Channel.MERCADO_LIBRE: adapter},
+        availability=SqliteAvailabilityPort(db),
+        write_gate=AllowWriteGate(),
+        clock=_MonotonicClock(1000),
+    )
+    return WorkerBundle(worker, adapter)
+
+
+def confirm_scenario(
+    store: SQLiteChannelStore,
+    svc: ChannelCommandService,
+    *,
+    plan_id: str = "plan-1",
+    members: tuple[ch.PlanMember, ...] = (make_member(),),
+    price_amount: int = 10990,
+    account_key: str = _ACCOUNT,
+) -> svc_mod.PlanConfirmResult:
+    """草稿 → 全绿验证 → 售价 → 确认发布（variations 单 Listing）。"""
+    writer = ctx_writer()
+    for member in members:
+        svc.set_channel_price(
+            writer,
+            channel_account_key=account_key,
+            internal_sku=member.internal_sku,
+            amount=price_amount,
+            occurred_at=t(5),
+        )
+    svc.create_plan_draft(
+        writer,
+        plan_id=plan_id,
+        channel_account_key=account_key,
+        product_key="pkey-1",
+        source_revision_id="rev-1",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=members,
+        content=make_content(),
+        adapter_version="mercado.adapter.v1",
+        rules_version="rules.v3",
+        schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",),
+        created_at=t(2),
+    )
+    validation = ch.PlanValidation()
+    for check in ("category_schema", "prices_set", "final_preflight"):
+        validation = validation.append(ch.PlanCheck(check=check, ok=True, checked_at=t(3)))
+    svc.update_plan_draft(writer, plan_id=plan_id, validation=validation, at=t(4))
+    result = svc.confirm_plan(
+        writer,
+        plan_id=plan_id,
+        payload_document={
+            "title": "Polerón Azul",
+            "members": [{"sku": m.internal_sku, "price_clp": m.price_clp} for m in members],
+            "publish": True,
+        },
+        at=t(6),
+    )
+    return result
+
+
+def occupancy(db_path: str, sku: str = _SKU, account: str = _ACCOUNT) -> tuple[int, int]:
+    """读 (sku, account) 当前占用行 (confirmed, unknown)；无行 (0, 0)。"""
+    db = SQLiteDatabase(db_path)
+    row = SQLiteChannelAllocationRepository(db).get_allocation(sku, account)
+    if row is None:
+        return (0, 0)
+    return (row.confirmed_quantity, row.unknown_exposure_quantity)
+
+
+def change_history(db_path: str, change_id: str) -> list[tuple[str, int, int]]:
+    """某 change 的全部历史行：(status, confirmed_after, unknown_after) 按写入序。"""
+    conn = _raw(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT status, confirmed_after, unknown_after"
+            " FROM occupancy_change_history WHERE change_id = ? ORDER BY rowid",
+            (change_id,),
+        ).fetchall()
+        return [(str(r[0]), int(r[1]), int(r[2])) for r in rows]
+    finally:
+        conn.close()
+
+
+def history_count(db_path: str) -> int:
+    conn = _raw(db_path)
+    try:
+        row = conn.execute("SELECT count(*) FROM occupancy_change_history").fetchone()
+        return int(row[0])
+    finally:
+        conn.close()
+
+
+def allocation_row_count(db_path: str) -> int:
+    conn = _raw(db_path)
+    try:
+        row = conn.execute("SELECT count(*) FROM channel_allocations").fetchone()
+        return int(row[0])
+    finally:
+        conn.close()
+
+
+def make_attempt(
+    submission: ch.Submission,
+    kind: ch.AttemptKind,
+    outcome: ch.AttemptOutcome,
+    *,
+    sec: int = 30,
+    uncertain: ch.UncertainReason | None = None,
+    error: ch.ChannelError | None = None,
+) -> ch.SubmissionAttempt:
+    from commerce_ops.application.channel.exchange import sanitize_body
+
+    body = sanitize_body(submission.payload.payload_bytes)
+    return ch.SubmissionAttempt(
+        attempt_id=f"{submission.submission_id}.att.1",
+        submission_id=submission.submission_id,
+        sequence=1,
+        kind=kind,
+        outcome=outcome,
+        started_at=t(sec - 1),
+        finished_at=t(sec),
+        exchange=ch.SanitizedExchange(
+            request_headers={},
+            request_body=body,
+            response_headers=None,
+            response_body=None,
+            occurred_at=t(sec),
+            request_id=submission.submission_id,
+        ),
+        uncertain_reason=uncertain,
+        error=error,
+    )
+
+
+def effects_for(
+    submission: ch.Submission, plan: ch.ListingPlan | None, kind: OccupancyEffectKind
+) -> tuple:
+    if submission.operation is not ch.SubmissionOperation.PUBLISH or plan is None:
+        return ()
+    return build_occupancy_effects(submission, plan, kind)
+
+
+# ---------------------------------------------------------------------------
+# 1. 运行时符合性 / 确定性读取 / 简单写幂等
+# ---------------------------------------------------------------------------
+
+
+def test_store_conforms_to_runtime_channelstore_protocol(db_path: str) -> None:
+    _, store = build_env(db_path)
+    assert isinstance(store, ChannelStore)
+
+
+def test_store_simple_entity_write_replay_and_drift(db_path: str) -> None:
+    _, store = build_env(db_path)
+    account = make_account()
+    store.save_account(account)  # 幂等
+    assert store.get_account(_ACCOUNT) == account
+    disabled = make_account(status=ch.ChannelAccountStatus.DISABLED)
+    store.save_account(disabled)
+    assert store.get_account(_ACCOUNT).status is ch.ChannelAccountStatus.DISABLED
+    with pytest.raises(ConflictError):  # 身份漂移（channel 不可改写）
+        store.save_account(make_account(channel=ch.Channel.PARIS, key=_ACCOUNT))
+
+    # Plan：新建 DRAFT + 同内容重放幂等。
+    draft = ch.ListingPlan(
+        plan_id="plan-1",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key=_ACCOUNT,
+        product_key="pkey-1",
+        source_revision_id="rev-1",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member(),),
+        content=make_content(),
+        account_config_snapshot={"listing_type_id": "gold_pro"},
+        adapter_version="mercado.adapter.v1",
+        rules_version="rules.v3",
+        schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",),
+        validation=green_validation(),
+        created_by="alice",
+        created_at=t(2),
+    )
+    store.save_plan(draft)
+    store.save_plan(draft)
+    assert store.get_plan("plan-1") == draft
+    # 陈旧状态锚点（CONFIRMED 期望但存行仍 DRAFT）→ 稳定冲突。
+    confirmed = draft.confirm(payload=make_payload(), by="alice", at=t(4))
+    with pytest.raises(ConflictError):
+        store.save_plan(confirmed, expected_status=ch.ListingPlanStatus.CONFIRMED)
+    store.save_plan(confirmed, expected_status=ch.ListingPlanStatus.DRAFT)
+    assert store.get_plan("plan-1").status is ch.ListingPlanStatus.CONFIRMED
+
+    # Listing：新建（外部 ID 必须为空）；同内容重放幂等。
+    listing = ch.ChannelListing(
+        listing_key="lst-plan-1",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key=_ACCOUNT,
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(
+            ch.ListingMember(
+                member_key="lst-plan-1-sku-1",
+                product_key="pkey-1",
+                variant_key="var-sku-1",
+                internal_sku=_SKU,
+                seller_sku=None,
+            ),
+        ),
+        product_key="pkey-1",
+        source_revision_id="rev-1",
+        created_from_plan_id="plan-1",
+        created_by="alice",
+        created_at=t(2),
+    )
+    store.save_listing(listing)
+    store.save_listing(listing)
+    assert store.get_listing(_ACCOUNT, "lst-plan-1") == listing
+
+    # Submission：首个快照即 QUEUED（服务确认路径语义）；同内容重放幂等。
+    queued = ch.Submission(
+        submission_id="sub-lst-plan-1",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key=_ACCOUNT,
+        operation=ch.SubmissionOperation.PUBLISH,
+        listing_key="lst-plan-1",
+        payload=make_payload(),
+        created_by="alice",
+        created_at=t(2),
+        plan_id="plan-1",
+        source_revision_id="rev-1",
+    ).queue(at=t(3))
+    store.save_submission(queued)
+    store.save_submission(queued)
+    assert store.get_submission("sub-lst-plan-1") == queued
+
+    # Job：创建幂等；同一 Submission 第二个开放 Job 冲突；save_job 带期望状态 CAS。
+    job = ch.Job(
+        job_id="sub-lst-plan-1.job.1",
+        job_type="channel.publish",
+        submission_id="sub-lst-plan-1",
+        created_by="alice",
+        created_at=t(4),
+        status=ch.JobStatus.PENDING,
+    )
+    store.create_job(job)
+    store.create_job(job)
+    assert store.get_job(job.job_id) == job
+    second = ch.Job(
+        job_id="sub-lst-plan-1.job.2",
+        job_type="channel.publish",
+        submission_id="sub-lst-plan-1",
+        created_by="alice",
+        created_at=t(5),
+        status=ch.JobStatus.PENDING,
+    )
+    with pytest.raises(ConflictError):
+        store.create_job(second)
+    canceled = job.cancel(by="alice", at=t(6))
+    with pytest.raises(ConflictError):
+        store.save_job(canceled, expected_status=ch.JobStatus.RUNNING)
+    store.save_job(canceled, expected_status=ch.JobStatus.PENDING)
+    assert store.get_job(job.job_id).status is ch.JobStatus.CANCELED
+
+
+def test_store_reads_deterministic_ordering_and_missing(db_path: str) -> None:
+    _, store = build_env(db_path)
+    store.save_plan(
+        ch.ListingPlan(
+            plan_id="plan-a",
+            channel=ch.Channel.MERCADO_LIBRE,
+            channel_account_key=_ACCOUNT,
+            product_key="pkey-1",
+            source_revision_id="rev-1",
+            listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+            members=(make_member(),),
+            content=make_content(),
+            account_config_snapshot={"listing_type_id": "gold_pro"},
+            adapter_version="mercado.adapter.v1",
+            rules_version="rules.v3",
+            schema_version="mercado.publish.v1",
+            created_by="alice",
+            created_at=t(1),
+        )
+    )
+    store.save_plan(
+        ch.ListingPlan(
+            plan_id="plan-b",
+            channel=ch.Channel.MERCADO_LIBRE,
+            channel_account_key=_ACCOUNT,
+            product_key="pkey-1",
+            source_revision_id="rev-1",
+            listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+            members=(make_member(),),
+            content=make_content(),
+            account_config_snapshot={"listing_type_id": "gold_pro"},
+            adapter_version="mercado.adapter.v1",
+            rules_version="rules.v3",
+            schema_version="mercado.publish.v1",
+            created_by="alice",
+            created_at=t(2),
+        )
+    )
+    assert [p.plan_id for p in store.list_plans_for_account(_ACCOUNT)] == ["plan-a", "plan-b"]
+    assert store.list_plans_for_account("missing") == ()
+    assert store.get_plan("missing") is None
+    assert store.list_accounts()[0].channel_account_key == _ACCOUNT
+
+
+def test_store_delete_draft_plan_is_idempotent(db_path: str) -> None:
+    _, store = build_env(db_path)
+    draft = ch.ListingPlan(
+        plan_id="plan-del",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key=_ACCOUNT,
+        product_key="pkey-1",
+        source_revision_id="rev-1",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member(),),
+        content=make_content(),
+        account_config_snapshot={"listing_type_id": "gold_pro"},
+        adapter_version="mercado.adapter.v1",
+        rules_version="rules.v3",
+        schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",),
+        validation=green_validation(),
+        created_by="alice",
+        created_at=t(2),
+    )
+    store.save_plan(draft)
+    store.delete_draft_plan("plan-del")
+    store.delete_draft_plan("plan-del")  # 幂等：不存在视为已删除
+    assert store.get_plan("plan-del") is None
+    store.save_plan(draft)
+    store.save_plan(
+        draft.confirm(payload=make_payload(), by="alice", at=t(4)),
+        expected_status=ch.ListingPlanStatus.DRAFT,
+    )
+    with pytest.raises(InvalidStateError):
+        store.delete_draft_plan("plan-del")
+
+
+# ---------------------------------------------------------------------------
+# 2. 成功发布主链路（真实 SQLite Store + Application 服务 + 真实 Worker）
+# ---------------------------------------------------------------------------
+
+
+def test_worker_publish_mainline_with_real_sqlite_store(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc)
+    submission_id = result.submissions[0].submission_id
+    job_id = result.jobs[0].job_id
+
+    assert bundle.worker.run_once() is True
+    submission = store.get_submission(submission_id)
+    job = store.get_job(job_id)
+    listing = store.get_listing(_ACCOUNT, submission.listing_key)
+    assert submission.status is ch.SubmissionStatus.SUCCEEDED
+    assert len(submission.attempts) == 1
+    assert submission.attempts[0].kind is ch.AttemptKind.SEND
+    assert submission.attempts[0].outcome is ch.AttemptOutcome.SUCCEEDED
+    assert job.status is ch.JobStatus.SUCCEEDED
+    assert listing is not None and listing.external_listing_id == "EXT-1"
+    # 占用与终态同事务落库：confirmed 5 / unknown 0；change 历史恰一条 succeeded。
+    assert occupancy(db_path) == (5, 0)
+    change_id = change_id_for(submission_id, _SKU, _ACCOUNT)
+    assert change_history(db_path, change_id) == [("succeeded", 5, 0)]
+    # 冻结 payload 逐字节发送、不二次执行、可用量随占用消耗。
+    name, acct, key, payload = bundle.adapter.calls[0]
+    assert name == "publish" and payload is not None
+    assert payload.payload_bytes == submission.payload.payload_bytes
+    assert bundle.worker.run_once() is False
+    assert len(bundle.adapter.calls) == 1
+    assert SqliteAvailabilityPort(db).check_available_units(_SKU).available_base_units == 5
+
+
+def test_worker_attempt_exchange_is_sanitized(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc)
+    submission_id = result.submissions[0].submission_id
+    assert bundle.worker.run_once() is True
+    submission = store.get_submission(submission_id)
+    public = submission.attempts[0].to_public()
+    assert "payload_bytes" not in public["exchange"]
+    assert public["exchange"]["request_body"]["stored_sha256"] is not None
+
+
+def test_exact_finalize_replay_is_idempotent(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc)
+    submission_id = result.submissions[0].submission_id
+    assert bundle.worker.run_once() is True
+    plan = store.get_plan(result.plan.plan_id)
+    final_sub = store.get_submission(submission_id)
+    final_job = store.get_job(result.jobs[0].job_id)
+    listing = store.get_listing(_ACCOUNT, final_sub.listing_key)
+    effects = effects_for(final_sub, plan, OccupancyEffectKind.CONFIRM)
+    history_before = history_count(db_path)
+    # 精确同内容终结重放：成功返回、零变化（占用不重复、attempt 不追加）。
+    store.finalize_execution(
+        submission=final_sub,
+        job=final_job,
+        listing=listing,
+        occupancy_effects=effects,
+    )
+    assert store.get_submission(submission_id) == final_sub
+    assert store.get_job(result.jobs[0].job_id) == final_job
+    assert history_count(db_path) == history_before
+    assert occupancy(db_path) == (5, 0)
+    assert len(store.get_submission(submission_id).attempts) == 1
+
+
+def test_finalize_replay_with_drifted_content_conflicts_without_changes(db_path: str) -> None:
+    """同内容终结重放成功；同身份但携带漂移内容的终结重放 → 稳定冲突、零变化。"""
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc)
+    submission_id = result.submissions[0].submission_id
+    assert bundle.worker.run_once() is True
+    final_sub = store.get_submission(submission_id)
+    final_job = store.get_job(result.jobs[0].job_id)
+    final_listing = store.get_listing(_ACCOUNT, final_sub.listing_key)
+    effects = effects_for(final_sub, store.get_plan(result.plan.plan_id),
+                          OccupancyEffectKind.CONFIRM)
+    # 漂移：Listing 内容与存行不一致（生命周期被外部改动；纯 DTO 差异，不经领域
+    # 方法改写真实行 —— finalize 的重放复核必须以存行为准拒绝）。
+    import dataclasses
+
+    drifted_listing = dataclasses.replace(
+        final_listing, lifecycle_status=ch.ListingLifecycleStatus.STOPPED
+    )
+    with pytest.raises(ConflictError):
+        store.finalize_execution(
+            submission=final_sub,
+            job=final_job,
+            listing=drifted_listing,
+            occupancy_effects=effects,
+        )
+    assert store.get_submission(submission_id) == final_sub
+    assert store.get_job(result.jobs[0].job_id) == final_job
+    assert store.get_listing(_ACCOUNT, final_sub.listing_key) == final_listing
+    assert occupancy(db_path) == (5, 0)
+    assert history_count(db_path) == 1
+    assert len(final_sub.attempts) == 1
+
+
+# ---------------------------------------------------------------------------
+# 3. 超时 UNKNOWN 与只读对账
+# ---------------------------------------------------------------------------
+
+
+def _to_unknown(
+    db: SQLiteDatabase,
+    store: SQLiteChannelStore,
+    submission: ch.Submission,
+    *,
+    claim: int,
+    final: int,
+) -> None:
+    """模拟 Worker 崩溃现场并把终态 UNKNOWN 经真实 store 落库。"""
+    sending = submission.send_started(at=t(claim))
+    store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    (job,) = store.list_jobs_for_submission(submission.submission_id)
+    store.save_job(job.start(at=t(claim)), expected_status=ch.JobStatus.PENDING)
+    unknown = sending.mark_unknown(
+        make_attempt(
+            sending,
+            ch.AttemptKind.SEND,
+            ch.AttemptOutcome.UNKNOWN,
+            sec=final,
+            uncertain=ch.UncertainReason.TIMEOUT,
+        )
+    )
+    final_job = store.get_job(job.job_id).mark_unknown(at=t(final))
+    effects = effects_for(
+        sending, store.get_plan(submission.plan_id), OccupancyEffectKind.MARK_UNKNOWN
+    )
+    store.finalize_execution(submission=unknown, job=final_job, occupancy_effects=effects)
+
+
+def test_timeout_unknown_then_reconcile_confirms_same_change_history(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc, plan_id="plan-unk")
+    submission_id = result.submissions[0].submission_id
+    worker, adapter = bundle.worker, bundle.adapter
+    adapter.on_publish = TimeoutError("channel timed out")
+
+    assert worker.run_once() is True
+    submission = store.get_submission(submission_id)
+    job = store.get_job(result.jobs[0].job_id)
+    assert submission.status is ch.SubmissionStatus.UNKNOWN
+    assert job.status is ch.JobStatus.UNKNOWN
+    assert submission.attempts[0].uncertain_reason is ch.UncertainReason.TIMEOUT
+    change_id = change_id_for(submission_id, _SKU, _ACCOUNT)
+    assert occupancy(db_path) == (0, 5)  # 安全占用：unknown 5
+    assert change_history(db_path, change_id) == [("unknown", 0, 5)]
+
+    # UNKNOWN 不自动重发。
+    assert worker.run_once() is False
+    assert len(adapter.calls) == 1
+
+    # 显式只读对账（Viewer channel.sync）→ Worker 查询确认 → SUCCEEDED：同一
+    # change 沿历史推进 unknown → confirmed（不重复占用）。
+    action = svc.reconcile_submission(ctx_for(Role.VIEWER, actor="viewer-1"),
+                                      submission_id=submission_id, at=t(50))
+    assert action.submission.status is ch.SubmissionStatus.RECONCILING
+    assert worker.run_once() is True
+    reconciled = store.get_submission(submission_id)
+    assert reconciled.status is ch.SubmissionStatus.SUCCEEDED
+    assert reconciled.attempts[-1].kind is ch.AttemptKind.RECONCILE
+    assert store.get_listing(_ACCOUNT, submission.listing_key).external_listing_id == "EXT-1"
+    assert occupancy(db_path) == (5, 0)
+    assert change_history(db_path, change_id) == [
+        ("unknown", 0, 5),
+        ("succeeded", 5, 0),
+    ]
+    assert worker.run_once() is False
+    assert history_count(db_path) == 2
+
+
+def test_reconcile_not_found_fails_keeping_safe_occupancy(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc, plan_id="plan-nf")
+    submission_id = result.submissions[0].submission_id
+    submission = store.get_submission(submission_id)
+    _to_unknown(db, store, submission, claim=6, final=7)
+    bundle.adapter.on_status = ListingStatusResult(
+        found=False, external_listing_id="EXT-1", observed_at=t(9)
+    )
+    svc.reconcile_submission(ctx_for(Role.VIEWER, actor="viewer-1"),
+                             submission_id=submission_id, at=t(8))
+    assert bundle.worker.run_once() is True
+    failed = store.get_submission(submission_id)
+    assert failed.status is ch.SubmissionStatus.FAILED
+    assert failed.attempts[-1].kind is ch.AttemptKind.RECONCILE
+    # 对账失败不自动释放 UNKNOWN 暴露量。
+    assert occupancy(db_path) == (0, 5)
+
+
+# ---------------------------------------------------------------------------
+# 4. 原子性：多 SKU 第二项失败 / 事务注入失败 → 整笔回滚
+# ---------------------------------------------------------------------------
+
+
+def _to_sending(
+    store: SQLiteChannelStore, submission: ch.Submission
+) -> tuple[ch.Submission, ch.Job]:
+    """把 QUEUED submission + PENDING job 推到 SENDING + RUNNING（worker 领取形态）。"""
+    sending = submission.send_started(at=t(20))
+    store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    (job,) = store.list_jobs_for_submission(submission.submission_id)
+    store.save_job(job.start(at=t(20)), expected_status=ch.JobStatus.PENDING)
+    return store.get_submission(submission.submission_id), store.get_job(job.job_id)
+
+
+def test_multi_sku_second_effect_capacity_failure_rolls_back_everything(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10, _SKU2: 2})  # SKU-2 容量不足
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    result = confirm_scenario(
+        store, svc, plan_id="plan-two", members=(make_member(_SKU), make_member(_SKU2))
+    )
+    submission_id = result.submissions[0].submission_id
+    sending_sub, running_job = _to_sending(store, store.get_submission(submission_id))
+    listing = store.get_listing(_ACCOUNT, sending_sub.listing_key)
+    plan = store.get_plan(result.plan.plan_id)
+    # 手工构造“发布成功”终态 + 外部 ID 回填 + 双 SKU CONFIRM 效果批次。
+    succeeded = sending_sub.succeed(
+        make_attempt(sending_sub, ch.AttemptKind.SEND, ch.AttemptOutcome.SUCCEEDED, sec=30)
+    )
+    listing_after = listing.record_external_ids(
+        external_listing_id="EXT-2",
+        external_variant_ids={m.member_key: f"EV-{m.member_key}" for m in listing.members},
+        recorded_at=t(30),
+    )
+    final_job = running_job.succeed(at=t(30))
+    effects = effects_for(sending_sub, plan, OccupancyEffectKind.CONFIRM)
+    assert len(effects) == 2  # SKU-1 与 SKU-2
+    with pytest.raises(ConflictError):
+        store.finalize_execution(
+            submission=succeeded,
+            job=final_job,
+            listing=listing_after,
+            occupancy_effects=effects,
+        )
+    # 整笔回滚：Submission/Job/Listing 全部零变化，两个 SKU 都无占用/历史。
+    assert store.get_submission(submission_id) == sending_sub
+    assert store.get_job(result.jobs[0].job_id) == running_job
+    assert store.get_listing(_ACCOUNT, sending_sub.listing_key) == listing
+    assert store.get_submission(submission_id).status is ch.SubmissionStatus.SENDING
+    assert store.get_submission(submission_id).attempts == ()
+    assert occupancy(db_path, _SKU) == (0, 0)
+    assert occupancy(db_path, _SKU2) == (0, 0)
+    assert allocation_row_count(db_path) == 0
+    assert history_count(db_path) == 0
+
+
+class _BoomStore(SQLiteChannelStore):
+    """测试注入：占用批次叶方法先提交首条效果再抛错 → 验证整笔回滚。"""
+
+    def __init__(self, db: SQLiteDatabase) -> None:
+        super().__init__(db)
+        self.armed = False
+
+    def _apply_occupancy_effects_locked(self, conn, submission, effects) -> None:
+        if not self.armed:
+            return super()._apply_occupancy_effects_locked(conn, submission, effects)
+        if effects:
+            super()._apply_occupancy_effects_locked(conn, submission, effects[:1])
+        raise RuntimeError("injected mid-transaction failure")
+
+
+def test_transaction_injection_failure_rolls_back_partial_writes(db_path: str) -> None:
+    db, base = build_env(db_path, on_hand={_SKU: 10, _SKU2: 10})
+    svc = ChannelCommandService(store=base, write_gate=AllowWriteGate())
+    result = confirm_scenario(
+        base, svc, plan_id="plan-boom", members=(make_member(_SKU), make_member(_SKU2))
+    )
+    submission_id = result.submissions[0].submission_id
+    sending_sub, running_job = _to_sending(base, base.get_submission(submission_id))
+    succeeded = sending_sub.succeed(
+        make_attempt(sending_sub, ch.AttemptKind.SEND, ch.AttemptOutcome.SUCCEEDED, sec=30)
+    )
+    final_job = running_job.succeed(at=t(30))
+    effects = effects_for(
+        sending_sub, base.get_plan(result.plan.plan_id), OccupancyEffectKind.CONFIRM
+    )
+    boom = _BoomStore(db)
+    boom.armed = True
+    with pytest.raises(RuntimeError, match="injected"):
+        boom.finalize_execution(
+            submission=succeeded,
+            job=final_job,
+            listing=None,
+            occupancy_effects=effects,
+        )
+    # 首条效果已“提交”+ 实体行已写入同一事务 → 回滚后一切零变化。
+    assert base.get_submission(submission_id).status is ch.SubmissionStatus.SENDING
+    assert base.get_job(result.jobs[0].job_id).status is ch.JobStatus.RUNNING
+    assert base.get_submission(submission_id).attempts == ()
+    assert occupancy(db_path, _SKU) == (0, 0)
+    assert occupancy(db_path, _SKU2) == (0, 0)
+    assert history_count(db_path) == 0
+
+
+# ---------------------------------------------------------------------------
+# 5. 并发 / CAS
+# ---------------------------------------------------------------------------
+
+
+def test_claim_send_same_sku_serialized_until_terminal(db_path: str) -> None:
+    """同 SKU 串行：未终态的第一 Job 持租约时第二 Job 领取被拒；终态（租约
+    释放）后放行。"""
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    result_a = confirm_scenario(store, svc, plan_id="plan-s1")
+    result_b = confirm_scenario(store, svc, plan_id="plan-s2")
+    sub_a = store.get_submission(result_a.submissions[0].submission_id)
+    job_a = store.get_job(result_a.jobs[0].job_id)
+    sub_b = store.get_submission(result_b.submissions[0].submission_id)
+    job_b = store.get_job(result_b.jobs[0].job_id)
+
+    store.claim_send(job_a.start(at=t(30)), sub_a.send_started(at=t(30)))
+    # 同 SKU（sku-1）第二个 Job 在第一个未终态时领取 → 稳定冲突。
+    with pytest.raises(ConflictError):
+        store.claim_send(job_b.start(at=t(31)), sub_b.send_started(at=t(31)))
+    assert store.get_submission(sub_b.submission_id).status is ch.SubmissionStatus.QUEUED
+    assert store.get_job(job_b.job_id).status is ch.JobStatus.PENDING
+    # 第一 Job 终态（UNKNOWN + 安全占用；租约释放）→ 第二 Job 可领取。
+    sending_a = store.get_submission(sub_a.submission_id)
+    unknown_a = sending_a.mark_unknown(
+        make_attempt(
+            sending_a,
+            ch.AttemptKind.SEND,
+            ch.AttemptOutcome.UNKNOWN,
+            sec=32,
+            uncertain=ch.UncertainReason.TIMEOUT,
+        )
+    )
+    effects = effects_for(
+        sending_a, store.get_plan("plan-s1"), OccupancyEffectKind.MARK_UNKNOWN
+    )
+    store.finalize_execution(
+        submission=unknown_a,
+        job=store.get_job(job_a.job_id).mark_unknown(at=t(32)),
+        occupancy_effects=effects,
+    )
+    store.claim_send(job_b.start(at=t(33)), sub_b.send_started(at=t(33)))
+    assert store.get_job(job_b.job_id).status is ch.JobStatus.RUNNING
+    assert store.get_submission(sub_b.submission_id).status is ch.SubmissionStatus.SENDING
+    assert occupancy(db_path) == (0, 5)
+
+
+def test_concurrent_claim_send_single_winner(db_path: str) -> None:
+    _, store = build_env(db_path)
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    result = confirm_scenario(store, svc, plan_id="plan-cc")
+    submission_id = result.submissions[0].submission_id
+    submission = store.get_submission(submission_id)
+    job = store.get_job(result.jobs[0].job_id)
+
+    outcomes: list[str] = []
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def claim(seconds: int) -> None:
+        try:
+            sending = submission.send_started(at=t(seconds))
+            running = job.start(at=t(seconds))
+            SQLiteChannelStore(SQLiteDatabase(db_path)).claim_send(running, sending)
+            outcomes.append("won")
+        except ConflictError:
+            outcomes.append("conflict")
+        except BaseException as exc:  # noqa: BLE001 —— 记录后释放屏障
+            errors.append(exc)
+            outcomes.append("error")
+        finally:
+            barrier.wait()
+
+    threads = [threading.Thread(target=claim, args=(s,)) for s in (40, 41)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert sorted(outcomes) == ["conflict", "won"]
+    final_sub = store.get_submission(submission_id)
+    final_job = store.get_job(result.jobs[0].job_id)
+    assert final_sub.status is ch.SubmissionStatus.SENDING
+    assert final_job.status is ch.JobStatus.RUNNING
+
+
+def test_claim_send_rejected_after_cancel_without_changes(db_path: str) -> None:
+    _, store = build_env(db_path)
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    result = confirm_scenario(store, svc, plan_id="plan-cx")
+    submission_id = result.submissions[0].submission_id
+    action = svc.cancel_submission(ctx_for(Role.PUBLISHER, actor="publisher-1"),
+                                   submission_id=submission_id, reason="不再需要", at=t(7))
+    assert action.submission.status is ch.SubmissionStatus.CANCELED
+    # 直接以确认时刻的 QUEUED/PENDING DTO（陈旧）构造领取目标；store CAS 以存行
+    # 状态（已取消）拒绝，零变化。
+    original = result.submissions[0]
+    sending = original.send_started(at=t(8))
+    running = result.jobs[0].start(at=t(8))  # 陈旧 PENDING DTO（存行已 CANCELED）
+    with pytest.raises(ConflictError):
+        store.claim_send(running, sending)
+    assert store.get_submission(submission_id).status is ch.SubmissionStatus.CANCELED
+    assert store.get_job(result.jobs[0].job_id).status is ch.JobStatus.CANCELED
+
+
+def test_finalize_stale_running_job_conflicts(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc, plan_id="plan-stale")
+    submission_id = result.submissions[0].submission_id
+    assert bundle.worker.run_once() is True
+    # worker B 仍持有领取前的 QUEUED/PENDING DTO（陈旧），尝试收尾为 UNKNOWN。
+    stale_sending = result.submissions[0].send_started(at=t(60))
+    stale_running = result.jobs[0].start(at=t(60))
+    stale_unknown = stale_sending.mark_unknown(
+        make_attempt(
+            stale_sending,
+            ch.AttemptKind.SEND,
+            ch.AttemptOutcome.UNKNOWN,
+            sec=60,
+            uncertain=ch.UncertainReason.RESPONSE_LOST,
+        )
+    )
+    with pytest.raises(ConflictError):
+        store.finalize_execution(
+            submission=stale_unknown,
+            job=stale_running.mark_unknown(at=t(60)),
+        )
+    assert store.get_submission(submission_id).status is ch.SubmissionStatus.SUCCEEDED
+    assert occupancy(db_path) == (5, 0)
+    assert history_count(db_path) == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. 崩溃恢复幂等（真实 Worker + 真实 SQLite Store）
+# ---------------------------------------------------------------------------
+
+
+def test_worker_recovery_fail_safe_idempotent_and_never_replays(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc, plan_id="plan-crash")
+    submission_id = result.submissions[0].submission_id
+    worker, adapter = bundle.worker, bundle.adapter
+    # 崩溃现场：Job RUNNING + Submission SENDING（渠道写结果未知）。
+    _to_sending(store, store.get_submission(submission_id))
+    assert len(store.list_running_jobs()) == 1
+    assert worker.recover() == 1
+    recovered_sub = store.get_submission(submission_id)
+    recovered_job = store.get_job(result.jobs[0].job_id)
+    assert recovered_sub.status is ch.SubmissionStatus.UNKNOWN
+    assert recovered_sub.attempts[0].uncertain_reason is ch.UncertainReason.RESPONSE_LOST
+    assert recovered_job.status is ch.JobStatus.UNKNOWN
+    change_id = change_id_for(submission_id, _SKU, _ACCOUNT)
+    assert occupancy(db_path) == (0, 5)
+    assert change_history(db_path, change_id) == [("unknown", 0, 5)]
+    # 再次扫描不重复效果；不重放发送。
+    assert worker.recover() == 0
+    assert history_count(db_path) == 1
+    assert occupancy(db_path) == (0, 5)
+    assert len(adapter.calls) == 0
+    assert worker.run_once() is False
+    # 恢复后可只读对账正常推进（同一 change 历史）。
+    svc.reconcile_submission(ctx_for(Role.VIEWER, actor="viewer-1"),
+                             submission_id=submission_id, at=t(50))
+    assert worker.run_once() is True
+    assert store.get_submission(submission_id).status is ch.SubmissionStatus.SUCCEEDED
+    assert change_history(db_path, change_id) == [("unknown", 0, 5), ("succeeded", 5, 0)]
+
+
+def test_worker_recovery_of_interrupted_reconcile_marks_needs_review(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc, plan_id="plan-rc3")
+    submission_id = result.submissions[0].submission_id
+    worker = bundle.worker
+    _to_unknown(db, store, store.get_submission(submission_id), claim=6, final=7)
+    svc.reconcile_submission(ctx_for(Role.VIEWER, actor="viewer-1"),
+                             submission_id=submission_id, at=t(8))
+    reconcile_job = next(
+        j for j in store.list_jobs_for_submission(submission_id)
+        if j.job_type == "channel.reconcile"
+    )
+    store.save_job(reconcile_job.start(at=t(8)), expected_status=ch.JobStatus.PENDING)
+    assert store.get_submission(submission_id).status is ch.SubmissionStatus.RECONCILING
+    assert worker.recover() == 1
+    final_sub = store.get_submission(submission_id)
+    assert final_sub.status is ch.SubmissionStatus.NEEDS_REVIEW
+    assert final_sub.needs_review_reason
+    assert store.get_job(reconcile_job.job_id).status is ch.JobStatus.UNKNOWN
+    assert worker.recover() == 0
+    assert occupancy(db_path) == (0, 5)  # UNKNOWN 占用保留（无自动释放）
+
+
+# ---------------------------------------------------------------------------
+# 7. 发送前门禁（BLOCKED / 补货 requeue / 售价漂移阻断计划）
+# ---------------------------------------------------------------------------
+
+
+def test_worker_gate_blocks_stock_shortage_and_requeue_executes(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 8})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    confirm_scenario(store, svc, plan_id="plan-a")
+    result_b = confirm_scenario(store, svc, plan_id="plan-b")
+    worker, adapter = bundle.worker, bundle.adapter
+    assert worker.run_once() is True  # A 成功（占用 5）
+    assert occupancy(db_path) == (5, 0)
+    assert worker.run_once() is True  # B 门禁阻断：可分配 3 < 5
+    b_sub = store.get_submission(result_b.submissions[0].submission_id)
+    b_job = store.get_job(result_b.jobs[0].job_id)
+    assert b_sub.status is ch.SubmissionStatus.BLOCKED
+    assert b_job.status is ch.JobStatus.CANCELED
+    assert len(adapter.calls) == 1  # B 未发送
+    assert occupancy(db_path) == (5, 0)  # 阻断零占用
+    # 补货后显式「重新检查并执行」（新 PENDING Job；不自动重试）。
+    set_on_hand(db, _SKU, 10, "refill")
+    action = svc.requeue_submission(
+        ctx_for(Role.PUBLISHER, actor="publisher-1"),
+        submission_id=result_b.submissions[0].submission_id,
+        at=t(8),
+    )
+    assert action.submission.status is ch.SubmissionStatus.QUEUED
+    assert worker.run_once() is True
+    assert store.get_submission(result_b.submissions[0].submission_id).status \
+        is ch.SubmissionStatus.SUCCEEDED
+    assert occupancy(db_path) == (10, 0)
+    assert len(adapter.calls) == 2
+
+
+def test_worker_gate_blocks_price_change_and_marks_plan(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc, plan_id="plan-price")
+    submission_id = result.submissions[0].submission_id
+    # 确认后售价漂移（追加更高价；时间单调）。
+    svc.set_channel_price(
+        ctx_for(Role.EDITOR, actor="editor-2"),
+        channel_account_key=_ACCOUNT,
+        internal_sku=_SKU,
+        amount=13990,
+        occurred_at=t(7),
+    )
+    assert bundle.worker.run_once() is True
+    b_sub = store.get_submission(submission_id)
+    assert b_sub.status is ch.SubmissionStatus.BLOCKED
+    assert "售价" in b_sub.blocked_reason
+    assert store.get_job(result.jobs[0].job_id).status is ch.JobStatus.CANCELED
+    # 计划进入 blocked_price_changed（block_before_send 的 plan 变化同事务）。
+    plan = store.get_plan("plan-price")
+    assert plan.status is ch.ListingPlanStatus.BLOCKED_PRICE_CHANGED
+    assert occupancy(db_path) == (0, 0)
+    assert len(bundle.adapter.calls) == 0
+
+
+# ---------------------------------------------------------------------------
+# 8. finalize effects 严格绑定持久状态（Codex 高风险验收修正）
+# ---------------------------------------------------------------------------
+
+
+def _assert_drift_conflict(exc: ConflictError) -> None:
+    assert exc.details.get("reason") == "occupancy_effects_drift"
+
+
+def test_finalize_rejects_drifted_effects_before_any_write(db_path: str) -> None:
+    """CAS 路径：终态前携带“多 SKU / 改数量 / 错误 kind / 省略”effects 一律在
+    任何实体写之前以稳定冲突拒绝；只接受与持久 Plan/Submission 严格等价的批次。"""
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    result = confirm_scenario(store, svc, plan_id="plan-efx")
+    submission_id = result.submissions[0].submission_id
+    sending_sub, running_job = _to_sending(store, store.get_submission(submission_id))
+    plan = store.get_plan(result.plan.plan_id)
+    succeeded = sending_sub.succeed(
+        make_attempt(sending_sub, ch.AttemptKind.SEND, ch.AttemptOutcome.SUCCEEDED, sec=30)
+    )
+    final_job = running_job.succeed(at=t(30))
+    correct = effects_for(sending_sub, plan, OccupancyEffectKind.CONFIRM)
+    assert correct == (SkuOccupancyEffect(_SKU, _ACCOUNT, 5, OccupancyEffectKind.CONFIRM),)
+
+    def expect_rejected(effects: tuple) -> None:
+        with pytest.raises(ConflictError) as exc:
+            store.finalize_execution(submission=succeeded, job=final_job,
+                                     listing=None, occupancy_effects=effects)
+        _assert_drift_conflict(exc.value)
+        # 每次漂移尝试零变化：实体与占用/历史都保持在提交前状态。
+        assert store.get_submission(submission_id) == sending_sub
+        assert store.get_job(result.jobs[0].job_id) == running_job
+        assert store.get_submission(submission_id).attempts == ()
+        assert history_count(db_path) == 0
+        assert allocation_row_count(db_path) == 0
+
+    # 省略（空批次）。
+    expect_rejected(())
+    # 额外 SKU（sku-2 不在持久 Plan members）。
+    expect_rejected(
+        (
+            SkuOccupancyEffect(_SKU, _ACCOUNT, 5, OccupancyEffectKind.CONFIRM),
+            SkuOccupancyEffect(_SKU2, _ACCOUNT, 5, OccupancyEffectKind.CONFIRM),
+        )
+    )
+    # 改数量（6 ≠ 持久 member.required_base_units=5）。
+    expect_rejected((SkuOccupancyEffect(_SKU, _ACCOUNT, 6, OccupancyEffectKind.CONFIRM),))
+    # 错误 kind（MARK_UNKNOWN 代替 CONFIRM）。
+    expect_rejected((SkuOccupancyEffect(_SKU, _ACCOUNT, 5, OccupancyEffectKind.MARK_UNKNOWN),))
+    # 错误账号。
+    expect_rejected((SkuOccupancyEffect(_SKU, "another-account", 5, OccupancyEffectKind.CONFIRM),))
+    # 顺序颠倒无法构造（单元素），用重复元素验证去重/形状精确。
+    expect_rejected(
+        (
+            SkuOccupancyEffect(_SKU, _ACCOUNT, 5, OccupancyEffectKind.CONFIRM),
+            SkuOccupancyEffect(_SKU, _ACCOUNT, 5, OccupancyEffectKind.CONFIRM),
+        )
+    )
+    # 只接受精确期望批次 → 成功落库。
+    store.finalize_execution(submission=succeeded, job=final_job,
+                             listing=None, occupancy_effects=correct)
+    assert store.get_submission(submission_id).status is ch.SubmissionStatus.SUCCEEDED
+    assert occupancy(db_path) == (5, 0)
+    assert history_count(db_path) == 1
+
+
+def test_finalize_replay_drift_rejects_empty_extra_and_changed_effects(db_path: str) -> None:
+    """成功重放：省略 effects / 额外 SKU / 改数量 / 改 kind 的重放一律稳定冲突，
+    占用、历史与实体零变化；精确同内容重放仍然成功且幂等。"""
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc)
+    submission_id = result.submissions[0].submission_id
+    assert bundle.worker.run_once() is True
+    final_sub = store.get_submission(submission_id)
+    final_job = store.get_job(result.jobs[0].job_id)
+    final_listing = store.get_listing(_ACCOUNT, final_sub.listing_key)
+    plan = store.get_plan(result.plan.plan_id)
+    correct = effects_for(final_sub, plan, OccupancyEffectKind.CONFIRM)
+
+    def expect_rejected(effects: tuple) -> None:
+        with pytest.raises(ConflictError) as exc:
+            store.finalize_execution(
+                submission=final_sub,
+                job=final_job,
+                listing=final_listing,
+                occupancy_effects=effects,
+            )
+        _assert_drift_conflict(exc.value)
+        assert store.get_submission(submission_id) == final_sub
+        assert occupancy(db_path) == (5, 0)
+        assert history_count(db_path) == 1
+
+    expect_rejected(())  # 省略 effects（原漏洞：可漏占用）
+    expect_rejected(
+        (
+            SkuOccupancyEffect(_SKU, _ACCOUNT, 5, OccupancyEffectKind.CONFIRM),
+            SkuOccupancyEffect(_SKU2, _ACCOUNT, 5, OccupancyEffectKind.CONFIRM),
+        )
+    )  # 额外 SKU（原漏洞：可额外占用）
+    expect_rejected((SkuOccupancyEffect(_SKU, _ACCOUNT, 6, OccupancyEffectKind.CONFIRM),))
+    expect_rejected((SkuOccupancyEffect(_SKU, _ACCOUNT, 5, OccupancyEffectKind.MARK_UNKNOWN),))
+    # 精确重放（含正确 effects）依然成功、零变化。
+    store.finalize_execution(
+        submission=final_sub,
+        job=final_job,
+        listing=final_listing,
+        occupancy_effects=correct,
+    )
+    assert store.get_submission(submission_id) == final_sub
+    assert occupancy(db_path) == (5, 0)
+    assert history_count(db_path) == 1
+    assert len(final_sub.attempts) == 1
+
+
+def test_update_and_stop_finalize_require_empty_effects(db_path: str) -> None:
+    """update 操作（持久 Plan 缺省/非 publish）：即使终态 SUCCEEDED 也强制空
+    effects——携带任何占用批次都会在写前被拒绝。"""
+    _, store = build_env(db_path)
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    result = confirm_scenario(store, svc, plan_id="plan-up-empty")
+    submission_id = result.submissions[0].submission_id
+    listing = store.get_listing(_ACCOUNT, store.get_submission(submission_id).listing_key)
+    # 播种 UPDATE Submission（无 plan；与既有 S6-04B worker 测试同构）。
+    payload = make_payload({"title": "Nuevo", "price_clp": 11990, "update": True})
+    draft = ch.Submission(
+        submission_id="sub-update-empty",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key=_ACCOUNT,
+        operation=ch.SubmissionOperation.UPDATE,
+        listing_key=store.get_submission(submission_id).listing_key,
+        payload=payload,
+        created_by="alice",
+        created_at=t(10),
+        plan_id=None,
+    )
+    queued = draft.queue(at=t(10))
+    store.save_submission(queued)
+    update_job = ch.Job(
+        job_id="sub-update-empty.job.1",
+        job_type="channel.update",
+        submission_id="sub-update-empty",
+        created_by="alice",
+        created_at=t(10),
+        status=ch.JobStatus.PENDING,
+    )
+    store.create_job(update_job)
+    sending, running = _to_sending(store, store.get_submission("sub-update-empty"))
+    succeeded = sending.succeed(
+        make_attempt(sending, ch.AttemptKind.SEND, ch.AttemptOutcome.SUCCEEDED, sec=30)
+    )
+    final_job = running.succeed(at=t(30))
+    with pytest.raises(ConflictError) as exc:
+        store.finalize_execution(
+            submission=succeeded,
+            job=final_job,
+            listing=None,
+            occupancy_effects=(
+                SkuOccupancyEffect(_SKU, _ACCOUNT, 5, OccupancyEffectKind.CONFIRM),
+            ),
+        )
+    _assert_drift_conflict(exc.value)
+    assert store.get_submission("sub-update-empty") == sending
+    assert history_count(db_path) == 0
+    # update 成功终态必须空 effects → 成功落库。
+    store.finalize_execution(submission=succeeded, job=final_job, listing=None)
+    assert store.get_submission("sub-update-empty").status is ch.SubmissionStatus.SUCCEEDED
+    assert occupancy(db_path) == (0, 0)
+    del listing
+
+
+def test_long_token_occupancy_identity_is_bounded_and_stable(db_path: str) -> None:
+    """超长（仍合法）account/SKU/plan token 端到端发布成功：占用 change_id 与
+    operation_id 固定有界（68/75 字符），同一 (submission, SKU, account) 派生稳定，
+    精确重放同 ID 幂等、零重复占用。"""
+    long_account = "acct-" + "m" * 1200
+    long_sku = "sku-" + "s" * 1200
+    long_plan = "plan-" + "p" * 1200
+    seed_graph(db_path, skus=(long_sku,))
+    db = SQLiteDatabase(db_path)
+    set_on_hand(db, long_sku, 10, "long")
+    store = SQLiteChannelStore(db)
+    store.save_account(make_account(key=long_account))
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(
+        store,
+        svc,
+        plan_id=long_plan,
+        members=(make_member(long_sku),),
+        account_key=long_account,
+    )
+    submission_id = result.submissions[0].submission_id
+    # 长链派生（plan → listing_key → submission_id）确实超长：旧直拼身份会无界。
+    assert len(submission_id) > 1000
+    assert bundle.worker.run_once() is True
+    assert store.get_submission(submission_id).status is ch.SubmissionStatus.SUCCEEDED
+    assert occupancy(db_path, long_sku, long_account) == (5, 0)
+    change_id = change_id_for(submission_id, long_sku, long_account)
+    assert len(change_id) == len("occ-") + 64  # 固定有界（68）
+    assert change_history(db_path, change_id) == [("succeeded", 5, 0)]
+    # operation_id 同样有界（submission: + 64 hex）。
+    conn = _raw(db_path)
+    try:
+        row = conn.execute(
+            "SELECT operation_id FROM occupancy_change_history WHERE change_id = ?",
+            (change_id,),
+        ).fetchone()
+        assert row is not None and len(str(row[0])) == len("submission:") + 64
+    finally:
+        conn.close()
+    # 派生稳定：同一输入重复得到同一固定长度 ID。
+    again, op_again = _store_occupancy_change_id(submission_id, long_sku, long_account)
+    assert again == change_id
+    assert len(op_again) == len("submission:") + 64
+    # 精确同内容重放（同 change_id 同指纹）→ 幂等 no-op、不重复占用。
+    final_sub = store.get_submission(submission_id)
+    final_job = store.get_job(result.jobs[0].job_id)
+    final_listing = store.get_listing(long_account, final_sub.listing_key)
+    effects = effects_for(final_sub, store.get_plan(long_plan), OccupancyEffectKind.CONFIRM)
+    store.finalize_execution(
+        submission=final_sub,
+        job=final_job,
+        listing=final_listing,
+        occupancy_effects=effects,
+    )
+    assert history_count(db_path) == 1
+    assert occupancy(db_path, long_sku, long_account) == (5, 0)

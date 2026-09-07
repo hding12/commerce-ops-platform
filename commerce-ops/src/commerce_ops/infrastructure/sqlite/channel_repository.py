@@ -42,6 +42,13 @@ Observed Snapshot）。设计要点：
 本模块只依赖标准库 ``sqlite3``/``json``/``hashlib``/``base64`` 与已冻结
 Application 合同；不读取环境变量、不读时钟（时间只来自记录 DTO 与显式参数）、
 不做授权/运行模式判断、不发起任何渠道 IO。
+
+S6-04C 在同一文件追加了 ``SQLiteChannelStore``（``ChannelStore`` Port 的统一
+SQLite 实现，见文件末尾本段）：在 migration 12/13 之上把 Plan/Listing/Submission/
+Job/账号/售价与 SKU 占用效果打通为一个 store；Worker 原子方法
+（``claim_job``/``claim_send``/``block_before_send``/``finalize_execution``）各自在
+**单个** BEGIN IMMEDIATE 事务内完成存储态 CAS 与全量写入（含占用批次），任何失败
+整笔回滚、零部分占用。
 """
 
 from __future__ import annotations
@@ -80,6 +87,7 @@ from commerce_ops.application.channel import (
     SanitizedExchange,
     Submission,
     SubmissionAttempt,
+    SubmissionOperation,
     SubmissionStatus,
     UncertainReason,
     can_transition,
@@ -98,14 +106,31 @@ from commerce_ops.application.channel import (
     plan_can_transition,
 )
 from commerce_ops.application.channel.exchange import parse_body_snapshot_kind
+from commerce_ops.application.channel.services import (
+    OccupancyEffectKind,
+    SkuOccupancyEffect,
+)
 from commerce_ops.application.contracts.errors import (
     ConfigurationError,
     ConflictError,
     InvalidArgumentError,
     InvalidStateError,
 )
+from commerce_ops.application.inventory.allocation import (
+    ChannelAllocation,
+    ChannelMutationOutcome,
+    OccupancyChange,
+    OccupancyChangeStatus,
+    apply_outcome,
+    reconcile_change,
+)
 
 from ._time import decode_datetime, encode_datetime
+from .allocation_repository import (
+    SQLiteChannelAllocationRepository,
+    _read_allocation_row,
+    _require_schema as _require_allocation_schema,
+)
 from .database import SQLiteDatabase
 
 # ---------------------------------------------------------------- 表 / 稳定错误
@@ -556,6 +581,60 @@ def _decode_account_row(row: sqlite3.Row) -> ChannelAccount:
         raise _corrupt_record() from exc
 
 
+# ---------------------------------------------------------------- conn 级写辅助
+# （S6-04C SQLiteChannelStore 与窄 Repository 共用；每个写函数都假定调用方已在
+# 单个 BEGIN IMMEDIATE 事务内执行 —— 本模块不发隐式事务。）
+
+
+def _insert_account_row(conn: sqlite3.Connection, account: ChannelAccount) -> None:
+    """写入一条 Channel Account 行（身份/渠道/创建时间不可改写）。"""
+    conn.execute(
+        "INSERT INTO channel_accounts"
+        " (channel_account_key, channel, display_name, status,"
+        "  credential_ref, config_profile, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            account.channel_account_key,
+            account.channel.value,
+            account.display_name,
+            account.status.value,
+            account.credential_ref,
+            _doc_text(_account_doc(account)),
+            encode_datetime(account.created_at),
+        ),
+    )
+
+
+def _update_account_row(conn: sqlite3.Connection, current: ChannelAccount) -> None:
+    """受控更新账号可写字段（display_name/status/credential_ref/config_profile）。"""
+    conn.execute(
+        "UPDATE channel_accounts SET display_name = ?, status = ?,"
+        " credential_ref = ?, config_profile = ?"
+        " WHERE channel_account_key = ?",
+        (
+            current.display_name,
+            current.status.value,
+            current.credential_ref,
+            _doc_text(_account_doc(current)),
+            current.channel_account_key,
+        ),
+    )
+
+
+def _assert_account_change_allowed(
+    previous: ChannelAccount, current: ChannelAccount
+) -> None:
+    """账号受控更新校验：身份/渠道/创建时间不可改写（其余字段可更新）。"""
+    changed = {
+        field.name
+        for field in dataclasses.fields(ChannelAccount)
+        if getattr(previous, field.name) != getattr(current, field.name)
+    }
+    illegal = changed - set(_ACCOUNT_MUTABLE)
+    if illegal:
+        raise _conflict("account_identity_changed")
+
+
 class SQLiteChannelAccountRepository:
     """Channel Account 持久化（migration 13 ``channel_accounts``）。
 
@@ -588,21 +667,7 @@ class SQLiteChannelAccountRepository:
                     if stored == account:
                         return stored
                     raise _conflict("account_content_mismatch")
-                conn.execute(
-                    "INSERT INTO channel_accounts"
-                    " (channel_account_key, channel, display_name, status,"
-                    "  credential_ref, config_profile, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        account.channel_account_key,
-                        account.channel.value,
-                        account.display_name,
-                        account.status.value,
-                        account.credential_ref,
-                        _doc_text(_account_doc(account)),
-                        encode_datetime(account.created_at),
-                    ),
-                )
+                _insert_account_row(conn, account)
                 inserted = conn.execute(
                     _ACCOUNT_SELECT + " WHERE channel_account_key = ?",
                     (account.channel_account_key,),
@@ -662,25 +727,8 @@ class SQLiteChannelAccountRepository:
                     raise _conflict("account_state_conflict")
                 if stored == current:
                     return stored
-                changed = {
-                    field.name for field in dataclasses.fields(ChannelAccount)
-                    if getattr(previous, field.name) != getattr(current, field.name)
-                }
-                illegal = changed - set(_ACCOUNT_MUTABLE)
-                if illegal:
-                    raise _conflict("account_identity_changed")
-                conn.execute(
-                    "UPDATE channel_accounts SET display_name = ?, status = ?,"
-                    " credential_ref = ?, config_profile = ?"
-                    " WHERE channel_account_key = ?",
-                    (
-                        current.display_name,
-                        current.status.value,
-                        current.credential_ref,
-                        _doc_text(_account_doc(current)),
-                        current.channel_account_key,
-                    ),
-                )
+                _assert_account_change_allowed(previous, current)
+                _update_account_row(conn, current)
                 updated = conn.execute(
                     _ACCOUNT_SELECT + " WHERE channel_account_key = ?",
                     (current.channel_account_key,),
@@ -1553,6 +1601,92 @@ def _load_listing(
     return _decode_listing_row(conn, row)
 
 
+# ---------------------------------------------------------------- conn 级写辅助
+# （S6-04C SQLiteChannelStore 与窄 Repository 共用；调用方必须在单个事务内。）
+
+
+def _insert_listing_row(conn: sqlite3.Connection, listing: ChannelListing) -> None:
+    """写入 Listing 身份行 + member 行（外部 ID 恒为 NULL；FK 追踪在同一事务保持）。"""
+    _require_account(conn, listing.channel_account_key)
+    _require_plan_exists(conn, listing.created_from_plan_id)
+    _require_product(conn, listing.product_key)
+    _require_revision(conn, listing.product_key, listing.source_revision_id)
+    for member in listing.members:
+        _require_assigned(conn, member.internal_sku)
+    if listing.external_listing_id is not None:
+        raise _invalid_state("listing_external_id_on_create")
+    conn.execute(
+        "INSERT INTO channel_listings"
+        " (channel_account_key, listing_key, channel, listing_mode,"
+        "  product_key, source_revision_id, created_from_plan_id,"
+        "  created_by, created_at, lifecycle_status, external_listing_id,"
+        "  supersedes_listing_key)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+        (
+            listing.channel_account_key,
+            listing.listing_key,
+            listing.channel.value,
+            listing.listing_mode,
+            listing.product_key,
+            listing.source_revision_id,
+            listing.created_from_plan_id,
+            listing.created_by,
+            encode_datetime(listing.created_at),
+            listing.lifecycle_status.value,
+            listing.supersedes_listing_key,
+        ),
+    )
+    for member in listing.members:
+        conn.execute(
+            "INSERT INTO channel_listing_members"
+            " (channel_account_key, listing_key, member_key, product_key,"
+            "  variant_key, internal_sku, seller_sku, external_variant_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+            (
+                listing.channel_account_key,
+                listing.listing_key,
+                member.member_key,
+                member.product_key,
+                member.variant_key,
+                member.internal_sku,
+                member.seller_sku,
+            ),
+        )
+
+
+def _update_listing_row(
+    conn: sqlite3.Connection, previous: ChannelListing, current: ChannelListing
+) -> None:
+    """受控更新 Listing：lifecycle + external_listing_id 回填 + member 外部 ID 回填。"""
+    conn.execute(
+        "UPDATE channel_listings SET lifecycle_status = ?,"
+        " external_listing_id = ? WHERE channel_account_key = ?"
+        " AND listing_key = ?",
+        (
+            current.lifecycle_status.value,
+            current.external_listing_id,
+            current.channel_account_key,
+            current.listing_key,
+        ),
+    )
+    previous_by_key = {m.member_key: m for m in previous.members}
+    for member in current.members:
+        old = previous_by_key[member.member_key]
+        if old.external_variant_id == member.external_variant_id:
+            continue
+        conn.execute(
+            "UPDATE channel_listing_members SET external_variant_id = ?"
+            " WHERE channel_account_key = ? AND listing_key = ?"
+            " AND member_key = ?",
+            (
+                member.external_variant_id,
+                current.channel_account_key,
+                current.listing_key,
+                member.member_key,
+            ),
+        )
+
+
 class SQLiteChannelListingRepository:
     """Channel Listing / Member 持久化（migration 13）。
 
@@ -1581,51 +1715,7 @@ class SQLiteChannelListingRepository:
                     if existing == listing:
                         return existing
                     raise _conflict("listing_key_already_exists")
-                _require_account(conn, listing.channel_account_key)
-                _require_plan_exists(conn, listing.created_from_plan_id)
-                _require_product(conn, listing.product_key)
-                _require_revision(conn, listing.product_key, listing.source_revision_id)
-                for member in listing.members:
-                    _require_assigned(conn, member.internal_sku)
-                if listing.external_listing_id is not None:
-                    raise _invalid_state("listing_external_id_on_create")
-                conn.execute(
-                    "INSERT INTO channel_listings"
-                    " (channel_account_key, listing_key, channel, listing_mode,"
-                    "  product_key, source_revision_id, created_from_plan_id,"
-                    "  created_by, created_at, lifecycle_status, external_listing_id,"
-                    "  supersedes_listing_key)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
-                    (
-                        listing.channel_account_key,
-                        listing.listing_key,
-                        listing.channel.value,
-                        listing.listing_mode,
-                        listing.product_key,
-                        listing.source_revision_id,
-                        listing.created_from_plan_id,
-                        listing.created_by,
-                        encode_datetime(listing.created_at),
-                        listing.lifecycle_status.value,
-                        listing.supersedes_listing_key,
-                    ),
-                )
-                for member in listing.members:
-                    conn.execute(
-                        "INSERT INTO channel_listing_members"
-                        " (channel_account_key, listing_key, member_key, product_key,"
-                        "  variant_key, internal_sku, seller_sku, external_variant_id)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-                        (
-                            listing.channel_account_key,
-                            listing.listing_key,
-                            member.member_key,
-                            member.product_key,
-                            member.variant_key,
-                            member.internal_sku,
-                            member.seller_sku,
-                        ),
-                    )
+                _insert_listing_row(conn, listing)
                 loaded = _load_listing(conn, listing.channel_account_key, listing.listing_key)
                 if loaded is None:
                     raise _corrupt_record()
@@ -1650,33 +1740,7 @@ class SQLiteChannelListingRepository:
                 if stored == current:
                     return stored
                 self._assert_listing_change_allowed(previous, current)
-                conn.execute(
-                    "UPDATE channel_listings SET lifecycle_status = ?,"
-                    " external_listing_id = ? WHERE channel_account_key = ?"
-                    " AND listing_key = ?",
-                    (
-                        current.lifecycle_status.value,
-                        current.external_listing_id,
-                        current.channel_account_key,
-                        current.listing_key,
-                    ),
-                )
-                previous_by_key = {m.member_key: m for m in previous.members}
-                for member in current.members:
-                    old = previous_by_key[member.member_key]
-                    if old.external_variant_id == member.external_variant_id:
-                        continue
-                    conn.execute(
-                        "UPDATE channel_listing_members SET external_variant_id = ?"
-                        " WHERE channel_account_key = ? AND listing_key = ?"
-                        " AND member_key = ?",
-                        (
-                            member.external_variant_id,
-                            current.channel_account_key,
-                            current.listing_key,
-                            member.member_key,
-                        ),
-                    )
+                _update_listing_row(conn, previous, current)
                 loaded = _load_listing(conn, current.channel_account_key, current.listing_key)
                 if loaded is None:
                     raise _corrupt_record()
@@ -2427,6 +2491,106 @@ def _load_job(conn: sqlite3.Connection, job_id: str) -> Job | None:
     return _decode_job_row(row)
 
 
+# ---------------------------------------------------------------- conn 级写辅助
+# （S6-04C SQLiteChannelStore 与窄 Repository 共用；调用方必须在单个事务内。
+# lease 列是 DB 内部列：running 行必须有 lease，终态行释放租约。）
+
+
+def _insert_job_row(conn: sqlite3.Connection, job: Job) -> None:
+    """写入一条 PENDING Job 行（status/started/finished/lease 由后续 CAS 迁移）。"""
+    conn.execute(
+        "INSERT INTO channel_jobs"
+        " (job_id, job_type, submission_id, created_by, created_at,"
+        "  status, updated_at, started_at, finished_at, note,"
+        "  lease_owner, lease_expires_at)"
+        " VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL,"
+        "  NULL, NULL)",
+        (
+            job.job_id,
+            job.job_type,
+            job.submission_id,
+            job.created_by,
+            encode_datetime(job.created_at),
+            encode_datetime(job.updated_at),
+        ),
+    )
+
+
+def _job_lease_owner(job_type: str) -> str:
+    """Job 领取租约 owner token（与 Worker ``system:<job_type>`` 角色约定一致）。"""
+    return f"system:{job_type}"
+
+
+def _write_job_claim_locked(
+    conn: sqlite3.Connection, job: Job, *, claimed_at: datetime
+) -> None:
+    """原子 CAS 领取：pending → running（写 started_at/updated_at + 租约列）。
+
+    以 ``status = 'pending'`` 作为行级乐观锁：rowcount != 1 时调用方抛稳定冲突。
+    """
+    conn.execute(
+        "UPDATE channel_jobs SET status = 'running', started_at = ?,"
+        " updated_at = ?, lease_owner = ?, lease_expires_at = ?"
+        " WHERE job_id = ? AND status = 'pending'",
+        (
+            encode_datetime(claimed_at),
+            encode_datetime(job.updated_at),
+            _job_lease_owner(job.job_type),
+            encode_datetime(claimed_at + _JOB_LEASE_DELTA),
+            job.job_id,
+        ),
+    )
+
+
+def _write_job_terminal_locked(conn: sqlite3.Connection, job: Job) -> None:
+    """把 Job 行写为终态（status/updated_at/finished_at/note；释放租约）。"""
+    conn.execute(
+        "UPDATE channel_jobs SET status = ?, updated_at = ?,"
+        " finished_at = ?, note = ?, lease_owner = NULL,"
+        " lease_expires_at = NULL WHERE job_id = ?",
+        (
+            job.status.value,
+            encode_datetime(job.updated_at),
+            encode_datetime(job.finished_at) if job.finished_at is not None else None,
+            job.note,
+            job.job_id,
+        ),
+    )
+
+
+# Job 语义列中终态/领取允许变化的字段（其余恒定；started_at 领取后不改）。
+_JOB_TRANSITION_MUTABLE = frozenset(
+    {"status", "updated_at", "started_at", "finished_at", "note"}
+)
+
+
+def _assert_job_change_allowed(previous: Job, current: Job) -> None:
+    """冻结 Job 迁移 + 字段变化校验（身份/来源/created 不可改写）。"""
+    if not job_can_transition(previous.status, current.status):
+        raise _invalid_state("illegal_job_transition")
+    changed = {
+        field.name
+        for field in dataclasses.fields(Job)
+        if getattr(previous, field.name) != getattr(current, field.name)
+    }
+    illegal = changed - _JOB_TRANSITION_MUTABLE
+    if illegal:
+        raise _conflict("job_identity_changed")
+    if previous.status is JobStatus.PENDING and current.status is JobStatus.RUNNING:
+        if "started_at" not in changed and current.started_at is None:
+            raise _invalid_state("job_claim_requires_started_at")
+        return
+    if "started_at" in changed:
+        raise _conflict("job_started_at_frozen_after_claim")
+    if current.status not in (
+        JobStatus.SUCCEEDED,
+        JobStatus.FAILED,
+        JobStatus.UNKNOWN,
+        JobStatus.CANCELED,
+    ):
+        raise _invalid_state("job_transition_not_terminal")
+
+
 def _job_submission_skus(conn: sqlite3.Connection, submission_id: str) -> list[str]:
     """Job 所执行 Submission 的目标 Listing 成员 SKU 列表（同 SKU 串行依据）。"""
     rows = conn.execute(
@@ -2478,22 +2642,7 @@ class SQLiteChannelJobRepository:
                     (job.submission_id,),
                 ).fetchone() is None:
                     raise _not_found("submission_id", "submission_not_found")
-                conn.execute(
-                    "INSERT INTO channel_jobs"
-                    " (job_id, job_type, submission_id, created_by, created_at,"
-                    "  status, updated_at, started_at, finished_at, note,"
-                    "  lease_owner, lease_expires_at)"
-                    " VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL,"
-                    "  NULL, NULL)",
-                    (
-                        job.job_id,
-                        job.job_type,
-                        job.submission_id,
-                        job.created_by,
-                        encode_datetime(job.created_at),
-                        encode_datetime(job.updated_at),
-                    ),
-                )
+                _insert_job_row(conn, job)
                 loaded = _load_job(conn, job.job_id)
                 if loaded is None:
                     raise _corrupt_record()
@@ -2943,3 +3092,1065 @@ def _ensure_aware(value: datetime, *, field: str) -> datetime:
             details={"field": field, "reason": "naive_datetime"},
         )
     return value.astimezone(timezone.utc)
+
+
+# ===========================================================================
+# SQLiteChannelStore（S6-04C：ChannelStore Application Port 的统一 SQLite 实现）
+# ===========================================================================
+#
+# 在 migration 12（channel_allocations/occupancy_change_history）与 migration 13
+# （channel_accounts/…/channel_jobs）之上实现 ``application.channel.services``
+# 冻结的 ``ChannelStore`` Port（services/worker 唯一消费的 Repository 面）：
+#
+# - **读取顺序确定性 / 身份唯一不可覆盖**：全部 ``list_*`` 按 Port docstring 的
+#   created_at 升序、同刻身份升序；读取与简单写方法复用窄 Repository（本模块其余
+#   类）或在同一只读语句内执行，语义与 Port docstring 逐条一致。
+# - **单方法原子**：每个写方法都在单个 ``SQLiteDatabase.transaction``（BEGIN
+#   IMMEDIATE）内完成「读取存行 → 幂等/漂移/CAS 复核 → 落库」；同身份同内容重放
+#   幂等（零写入），内容/状态漂移抛稳定 ``ConflictError``（reason 固定）。
+# - **Worker 原子方法 = 同一事务**：``claim_job`` / ``claim_send`` /
+#   ``block_before_send`` / ``finalize_execution`` 各自把涉及的 Job / Submission /
+#   Listing / Plan 行与完整 ``occupancy_effects`` 占用批次放进**同一个** BEGIN
+#   IMMEDIATE 事务，以存储态（Job PENDING/RUNNING、Submission QUEUED/SENDING/
+#   RECONCILING）做乐观 CAS；任何失败（含任一条 SKU 的容量/暴露量复核）整笔回滚、
+#   零部分写入——绝不用多个各自提交的窄 Repository 调用伪装原子性。
+# - **占用写唯一入口 = finalize 的 effect 批次**：每批效果在事务内按
+#   ``(submission_id, internal_sku, channel_account_key)`` 做**域隔离 SHA-256**
+#   确定性派生 ``OccupancyChange.change_id``（``occ-`` + 64 位十六进制，固定有界；
+#   operation_id 同理有界），并复用 migration 12 的 conn 级
+#   ``_commit_change_locked``（同键同指纹重放幂等、漂移冲突、效果复核 +
+#   confirmed+unknown ≤ on_hand 乐观 CAS）；CONFIRM / MARK_UNKNOWN 走
+#   ``apply_outcome``，CONFIRM_UNKNOWN 走 ``reconcile_change``（要求该 change 既有
+#   unknown ≥ base_units；成功后沿同一 change 历史推进到 SUCCEEDED，重复终结不
+#   重复占用）。禁止自动释放/补偿写。
+# - **effects 与持久状态严格绑定（任何实体写前，含精确重放）**：finalize 先按
+#   冻结语义从存行 Submission + 持久 Plan 推导期望批次（SEND 成功=全部 member
+#   CONFIRM；SEND unknown=全部 member MARK_UNKNOWN；对账成功=全部 member
+#   CONFIRM_UNKNOWN；失败/NEEDS_REVIEW/非 publish=空），与调用方
+#   ``occupancy_effects`` 全序比较——省略/多 SKU/少项/数量/kind/顺序/账号漂移
+#   一律稳定 ``ConflictError``（reason ``occupancy_effects_drift``）、零写入；不
+#   信任可选 ``plan`` 参数代替持久 Plan。
+# - **失败注入测试缝**：``finalize_execution`` 内的占用批次经
+#   ``_apply_occupancy_effects_locked`` 应用；测试可子类化覆写该叶方法在事务中途
+#   抛错，验证整笔回滚。
+#
+# 本类不读取环境变量、不读时钟（时间全部来自 DTO / 显式参数）、不做授权或运行
+# 模式判断、不发起任何渠道 IO；所有键一律当不透明 token，不当路径解析。
+
+
+def _store_changed_fields(previous: object, current: object) -> set[str]:
+    """两个同型 frozen DTO 之间发生变化的字段名集合。"""
+    return {
+        field.name
+        for field in dataclasses.fields(previous)
+        if getattr(previous, field.name) != getattr(current, field.name)
+    }
+
+
+def _store_anchor(expected: object | None, stored: object) -> None:
+    """乐观 CAS 锚点：``expected`` 非 None 且与存行状态不一致 → 稳定陈旧写冲突。"""
+    if expected is not None and stored is not expected:
+        raise _conflict("stale_write")
+
+
+def _store_occupancy_change_id(
+    submission_id: str, internal_sku: str, channel_account_key: str
+) -> tuple[str, str]:
+    """确定性派生占用 change 身份：(change_id, operation_id)。
+
+    同一 ``(submission_id, internal_sku, channel_account_key)`` 永远映射到同一
+    占用 change —— UNKNOWN 后的 reconcile（CONFIRM_UNKNOWN）沿**同一历史**推进
+    到 SUCCEEDED，崩溃/重放重复终结不会建立第二条占用链。
+
+    **有界性（Codex 验收）**：三个输入 token 均为域合法身份、长度不受业务约束，
+    直接拼接会让派生 ID 随输入无界增长。因此身份改为对域隔离、换行定界、无歧义
+    的输入文本做 SHA-256：``change_id`` 固定为 ``occ-`` + 64 位小写十六进制（68
+    字符）、``operation_id`` 固定为 ``submission:`` + 64 位小写十六进制（75
+    字符）——与输入长度无关，重复输入重放得到逐字节相同 ID。token 由领域层保证
+    不含换行/空白/控制字符，因此该编码无歧义、确定性、可逆追溯（审计仍能按
+    submission/SKU/account 重建同一身份）。
+    """
+    digest = hashlib.sha256(
+        f"channel-store-occupancy\nsubmission={submission_id}\n"
+        f"sku={internal_sku}\naccount={channel_account_key}\n".encode("utf-8")
+    ).hexdigest()
+    return f"occ-{digest}", f"submission:{digest}"
+
+
+def _store_occupancy_result_locked(
+    conn: sqlite3.Connection,
+    *,
+    change_id: str,
+    operation_id: str,
+    internal_sku: str,
+    channel_account_key: str,
+    delta: int,
+    kind: OccupancyEffectKind,
+) -> tuple[OccupancyChange, ChannelAllocation]:
+    """按 S6 效果语义用冻结纯函数推导占用 change 与结果行（值域错误直接上抛）。
+
+    - ``CONFIRM``：目标 SUCCEEDED（``apply_outcome`` confirmed：confirmed += d；
+      若该 change 此前已是 UNKNOWN 只能经 reconcile 转入，见下）。
+    - ``MARK_UNKNOWN``：目标 UNKNOWN（``apply_outcome`` unknown：unknown += d，
+      安全占用，禁止自动释放）。
+    - ``CONFIRM_UNKNOWN``：目标 SUCCEEDED，只允许 **reconcile** 语义
+      （``reconcile_change`` confirmed：unknown -= d、confirmed += d，要求既有
+      unknown ≥ d，否则 ``InvalidStateError`` reason ``exposure_mismatch``）。
+    """
+    prior_status: OccupancyChangeStatus | None = None
+    rows = conn.execute(
+        "SELECT status FROM occupancy_change_history WHERE change_id = ?"
+        " ORDER BY rowid",
+        (change_id,),
+    ).fetchall()
+    if rows:
+        try:
+            prior_status = OccupancyChangeStatus.parse(_canonical_text(rows[-1], "status"))
+        except (TypeError, ValueError, InvalidArgumentError, InvalidStateError) as exc:
+            raise _corrupt_record() from exc
+    # 目标状态先定（CONFIRM/CONFIRM_UNKNOWN → SUCCEEDED；MARK_UNKNOWN → UNKNOWN）。
+    target_status = (
+        OccupancyChangeStatus.UNKNOWN
+        if kind is OccupancyEffectKind.MARK_UNKNOWN
+        else OccupancyChangeStatus.SUCCEEDED
+    )
+
+    def _change(status: OccupancyChangeStatus) -> OccupancyChange:
+        return OccupancyChange(
+            change_id=change_id,
+            operation_id=operation_id,
+            internal_sku=internal_sku,
+            channel_account_key=channel_account_key,
+            quantity_delta=delta,
+            status=status,
+        )
+
+    # 同键同状态已提交（精确重放）：结果行直接取自该历史快照 —— 指纹因此与首次
+    # 提交逐字节一致（no-op，不重复占用）；内容漂移留给 ``_commit_change_locked``
+    # 以同键不同指纹拒绝。
+    snapshot = conn.execute(
+        "SELECT confirmed_after, unknown_after FROM occupancy_change_history"
+        " WHERE change_id = ? AND status = ?",
+        (change_id, target_status.value),
+    ).fetchone()
+    if snapshot is not None:
+        try:
+            after_confirmed = _int_column(snapshot, "confirmed_after")
+            after_unknown = _int_column(snapshot, "unknown_after")
+        except (TypeError, ValueError) as exc:
+            raise _corrupt_record() from exc
+        return (
+            _change(target_status),
+            ChannelAllocation(
+                internal_sku=internal_sku,
+                channel_account_key=channel_account_key,
+                confirmed_quantity=after_confirmed,
+                unknown_exposure_quantity=after_unknown,
+            ),
+        )
+    base = _read_allocation_row(conn, internal_sku, channel_account_key)
+    base_row = (
+        base
+        if base is not None
+        else ChannelAllocation(
+            internal_sku=internal_sku,
+            channel_account_key=channel_account_key,
+            confirmed_quantity=0,
+            unknown_exposure_quantity=0,
+        )
+    )
+
+    if kind is OccupancyEffectKind.MARK_UNKNOWN:
+        _, resulting = apply_outcome(
+            _change(OccupancyChangeStatus.QUEUED),
+            base_row,
+            ChannelMutationOutcome.UNKNOWN,
+        )
+        return _change(OccupancyChangeStatus.UNKNOWN), resulting
+    if kind is OccupancyEffectKind.CONFIRM_UNKNOWN:
+        if prior_status is not OccupancyChangeStatus.UNKNOWN:
+            raise _invalid_state("confirm_unknown_requires_unknown")
+        _, resulting = reconcile_change(
+            _change(OccupancyChangeStatus.UNKNOWN),
+            base_row,
+            ChannelMutationOutcome.CONFIRMED,
+        )
+        return _change(OccupancyChangeStatus.SUCCEEDED), resulting
+    if prior_status is OccupancyChangeStatus.UNKNOWN:
+        # 该 submission 的占用此前已 UNKNOWN（数据漂移）：只能经 reconcile 转确认。
+        _, resulting = reconcile_change(
+            _change(OccupancyChangeStatus.UNKNOWN),
+            base_row,
+            ChannelMutationOutcome.CONFIRMED,
+        )
+    else:
+        _, resulting = apply_outcome(
+            _change(OccupancyChangeStatus.QUEUED),
+            base_row,
+            ChannelMutationOutcome.CONFIRMED,
+        )
+    return _change(OccupancyChangeStatus.SUCCEEDED), resulting
+
+
+def _store_expected_occupancy_effects_locked(
+    conn: sqlite3.Connection, submission: Submission
+) -> tuple[SkuOccupancyEffect, ...]:
+    """按冻结语义推导 finalize 的 Submission 终态**必须**携带的占用批次。
+
+    规则只读**持久化**状态（存行 Submission + 按其 ``plan_id`` 取持久 Plan 最新
+    快照；不使用调用方可选 ``plan`` 参数），与 ``commerce_ops.worker`` 的冻结行为
+    逐条一致（``build_occupancy_effects`` 是 worker 侧唯一解释处）：
+
+    - operation 非 PUBLISH（update/stop…）：任何终态都不带占用 → ``()``；
+    - operation PUBLISH 但缺 ``plan_id`` → fail-closed（``publish_submission_requires_plan``）；
+    - SEND 成功（status SUCCEEDED 且最后 Attempt.kind == SEND）→ 恰为全部持久
+      Plan member 的 ``CONFIRM``；
+    - SEND 不确定（status UNKNOWN）→ 恰为全部 member 的 ``MARK_UNKNOWN``；
+    - 只读对账成功（status SUCCEEDED 且最后 Attempt.kind == RECONCILE）→ 恰为
+      全部 member 的 ``CONFIRM_UNKNOWN``；
+    - 明确失败 / NEEDS_REVIEW / 其它终态 → ``()``（失败不改变占用、不自动释放）。
+
+    逐条精确：账号 = ``Submission.channel_account_key``；``base_units`` = 持久
+    Plan member 的 ``required_base_units``（拒绝实时/漂移数量）；顺序 = Plan member
+    顺序（去重由 Plan 快照 ``UNIQUE (plan_id, snapshot_seq, internal_sku)`` 保证，
+    重复/缺失/多 SKU/错 kind 都会与期望元组不等而漂移冲突）。
+    """
+    if submission.operation is not SubmissionOperation.PUBLISH:
+        return ()
+    if submission.plan_id is None:
+        raise _invalid_state("publish_submission_requires_plan")
+    plan = _load_latest_plan_snapshot(conn, submission.plan_id)
+    if plan is None:
+        raise _not_found("plan_id", "plan_not_found")
+    status = submission.status
+    attempts = submission.attempts
+    if status is SubmissionStatus.SUCCEEDED:
+        if not attempts:
+            raise _invalid_state("succeeded_submission_requires_attempt")
+        last_kind = attempts[-1].kind
+        if last_kind is AttemptKind.SEND:
+            kind = OccupancyEffectKind.CONFIRM
+        elif last_kind is AttemptKind.RECONCILE:
+            kind = OccupancyEffectKind.CONFIRM_UNKNOWN
+        else:
+            raise _invalid_state("unsupported_attempt_kind")
+    elif status is SubmissionStatus.UNKNOWN:
+        kind = OccupancyEffectKind.MARK_UNKNOWN
+    else:
+        return ()
+    return tuple(
+        SkuOccupancyEffect(
+            internal_sku=member.internal_sku,
+            channel_account_key=submission.channel_account_key,
+            base_units=member.required_base_units,
+            kind=kind,
+        )
+        for member in plan.members
+    )
+
+
+def _store_job_claim_same_sku_blocked(
+    conn: sqlite3.Connection, job_id: str, claimed_at: datetime
+) -> bool:
+    """同 SKU 串行：另一 RUNNING 且租约未过期的 Job 引用同一 SKU → 拒绝领取。"""
+    skus = _job_submission_skus(conn, _load_job(conn, job_id).submission_id) \
+        if _load_job(conn, job_id) is not None else []
+    if not skus:
+        return False
+    placeholders = ", ".join("?" for _ in skus)
+    blocker = conn.execute(
+        "SELECT 1 FROM channel_jobs AS b"
+        " JOIN submissions AS s ON s.submission_id = b.submission_id"
+        " JOIN channel_listing_members AS m"
+        "   ON m.channel_account_key = s.channel_account_key"
+        "  AND m.listing_key = s.listing_key"
+        f" WHERE b.status = 'running' AND b.job_id <> ?"
+        f" AND b.lease_expires_at > ? AND m.internal_sku IN ({placeholders})"
+        " LIMIT 1",
+        (job_id, encode_datetime(claimed_at), *skus),
+    ).fetchone()
+    return blocker is not None
+
+
+class SQLiteChannelStore:
+    """``ChannelStore`` Port（S6-04B services/worker 依赖）的 SQLite 实现。
+
+    构造只接受 ``SQLiteDatabase``。语义逐条对应 ``ChannelStore`` docstring（读取
+    确定性排序 / 身份唯一 / 单方法原子与幂等重放 / 期望状态乐观 CAS / Worker
+    原子方法与占用批次的**同一事务**原子性）；普通读写复用本模块窄 Repository 与
+    conn 级辅助，Worker 原子方法各自独占一个 BEGIN IMMEDIATE 事务，详见本段
+    模块 docstring。
+    """
+
+    __slots__ = (
+        "_database",
+        "_accounts",
+        "_prices",
+        "_plans",
+        "_listings",
+        "_submissions",
+        "_jobs",
+        "_snapshots",
+        "_allocations",
+    )
+
+    def __init__(self, database: SQLiteDatabase) -> None:
+        if not isinstance(database, SQLiteDatabase):
+            raise TypeError("database must be a SQLiteDatabase instance")
+        self._database = database
+        self._accounts = SQLiteChannelAccountRepository(database)
+        self._prices = SQLiteChannelPriceRepository(database)
+        self._plans = SQLiteListingPlanRepository(database)
+        self._listings = SQLiteChannelListingRepository(database)
+        self._submissions = SQLiteSubmissionRepository(database)
+        self._jobs = SQLiteChannelJobRepository(database)
+        self._snapshots = SQLiteObservedSnapshotRepository(database)
+        self._allocations = SQLiteChannelAllocationRepository(database)
+
+    # ------------------------------------------------------------------ 账号/读
+
+    def list_accounts(self) -> Sequence[ChannelAccount]:
+        """全部渠道账号（channel 升序、同渠道 account_key 升序）。"""
+        return self._accounts.list()
+
+    def get_account(self, channel_account_key: str) -> ChannelAccount | None:
+        return self._accounts.get(channel_account_key)
+
+    # ------------------------------------------------------------------ Plan
+
+    def get_plan(self, plan_id: str) -> ListingPlan | None:
+        return self._plans.get(plan_id)
+
+    def list_plans_for_account(self, channel_account_key: str) -> Sequence[ListingPlan]:
+        account_key = _clean_key(channel_account_key, field="channel_account_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                _PLAN_IDENTITY_SELECT
+                + " WHERE channel_account_key = ? ORDER BY created_at, plan_id",
+                (account_key,),
+            ).fetchall()
+            result: list[ListingPlan] = []
+            for row in rows:
+                plan = _load_latest_plan_snapshot(conn, str(row["plan_id"]))
+                if plan is None:
+                    raise _corrupt_record()
+                result.append(plan)
+            return tuple(result)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------ Listing
+
+    def get_listing(
+        self, channel_account_key: str, listing_key: str
+    ) -> ChannelListing | None:
+        return self._listings.get(channel_account_key, listing_key)
+
+    def list_listings_for_account(
+        self, channel_account_key: str
+    ) -> Sequence[ChannelListing]:
+        return self._listings.list_by_account(channel_account_key)
+
+    def list_listings_for_plan(self, plan_id: str) -> Sequence[ChannelListing]:
+        cleaned = _clean_key(plan_id, field="plan_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                _LISTING_SELECT
+                + " WHERE created_from_plan_id = ?"
+                + " ORDER BY created_at, listing_key",
+                (cleaned,),
+            ).fetchall()
+            return tuple(_decode_listing_row(conn, row) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------ Submission
+
+    def get_submission(self, submission_id: str) -> Submission | None:
+        return self._submissions.get(submission_id)
+
+    def list_submissions_for_account(
+        self, channel_account_key: str
+    ) -> Sequence[Submission]:
+        account_key = _clean_key(channel_account_key, field="channel_account_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                _SUBMISSION_SELECT
+                + " WHERE channel_account_key = ?"
+                + " ORDER BY created_at, submission_id",
+                (account_key,),
+            ).fetchall()
+            return tuple(_decode_submission_row(conn, row) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def list_submissions_for_plan(self, plan_id: str) -> Sequence[Submission]:
+        cleaned = _clean_key(plan_id, field="plan_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                _SUBMISSION_SELECT
+                + " WHERE plan_id = ? ORDER BY created_at, submission_id",
+                (cleaned,),
+            ).fetchall()
+            return tuple(_decode_submission_row(conn, row) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def list_submissions_for_listing(
+        self, channel_account_key: str, listing_key: str
+    ) -> Sequence[Submission]:
+        return self._submissions.list_by_listing(channel_account_key, listing_key)
+
+    # ------------------------------------------------------------------ Job
+
+    def list_jobs_for_submission(self, submission_id: str) -> Sequence[Job]:
+        cleaned = _clean_key(submission_id, field="submission_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                _JOB_SELECT
+                + " WHERE submission_id = ? ORDER BY created_at, job_id",
+                (cleaned,),
+            ).fetchall()
+            return tuple(_decode_job_row(row) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def list_jobs_for_account(self, channel_account_key: str) -> Sequence[Job]:
+        account_key = _clean_key(channel_account_key, field="channel_account_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                "SELECT j.job_id, j.job_type, j.submission_id, j.created_by,"
+                " j.created_at, j.status, j.updated_at, j.started_at,"
+                " j.finished_at, j.note, j.lease_owner, j.lease_expires_at"
+                " FROM channel_jobs AS j"
+                " JOIN submissions AS s ON s.submission_id = j.submission_id"
+                " WHERE s.channel_account_key = ?"
+                " ORDER BY j.created_at, j.job_id",
+                (account_key,),
+            ).fetchall()
+            return tuple(_decode_job_row(row) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_job(self, job_id: str) -> Job | None:
+        return self._jobs.get(job_id)
+
+    def list_price_records(
+        self, channel_account_key: str, internal_sku: str
+    ) -> Sequence[ChannelPriceRecord]:
+        return self._prices.list(channel_account_key, internal_sku)
+
+    def next_pending_job(self) -> Job | None:
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            row = conn.execute(
+                _JOB_SELECT
+                + " WHERE status = 'pending' ORDER BY created_at, job_id LIMIT 1"
+            ).fetchone()
+            return _decode_job_row(row) if row is not None else None
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def list_running_jobs(self) -> Sequence[Job]:
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                _JOB_SELECT
+                + " WHERE status = 'running' ORDER BY created_at, job_id"
+            ).fetchall()
+            return tuple(_decode_job_row(row) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------ 简单实体写
+
+    def save_account(self, account: ChannelAccount) -> None:
+        """创建/更新账号（同 key 同内容幂等；身份漂移稳定冲突；可更新字段受控）。"""
+        if not isinstance(account, ChannelAccount):
+            raise TypeError("account must be a ChannelAccount")
+        stored = self._accounts.get(account.channel_account_key)
+        if stored is None:
+            self._accounts.create(account)
+            return
+        if stored == account:
+            return
+        self._accounts.save(stored, account)
+
+    def save_plan(
+        self, plan: ListingPlan, *, expected_status: ListingPlanStatus | None = None
+    ) -> None:
+        """创建/更新 Plan（新计划必须 DRAFT 首快照；存量行按期望状态乐观 CAS）。"""
+        if not isinstance(plan, ListingPlan):
+            raise TypeError("plan must be a ListingPlan")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                stored = _load_latest_plan_snapshot(conn, plan.plan_id)
+                if stored is None:
+                    self._plans._insert_plan(conn, plan)
+                    return
+                if stored == plan:
+                    return
+                _store_anchor(expected_status, stored.status)
+                self._plans._assert_plan_mutation_allowed(stored, plan)
+                max_seq = conn.execute(
+                    "SELECT MAX(snapshot_seq) FROM listing_plan_snapshots"
+                    " WHERE plan_id = ?",
+                    (plan.plan_id,),
+                ).fetchone()
+                next_seq = int(max_seq[0]) + 1
+                self._plans._insert_snapshot(conn, plan, snapshot_seq=next_seq)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def delete_draft_plan(self, plan_id: str) -> None:
+        """删除 DRAFT 计划（幂等：不存在视为已删除；非 draft fail-closed）。"""
+        cleaned = _clean_key(plan_id, field="plan_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                snapshots = conn.execute(
+                    "SELECT status FROM listing_plan_snapshots WHERE plan_id = ?",
+                    (cleaned,),
+                ).fetchall()
+                if not snapshots:
+                    return
+                if any(str(row[0]) != "draft" for row in snapshots):
+                    raise _invalid_state("plan_not_draft")
+                conn.execute(
+                    "DELETE FROM listing_plan_members WHERE plan_id = ?", (cleaned,)
+                )
+                conn.execute(
+                    "DELETE FROM listing_plan_snapshots WHERE plan_id = ?", (cleaned,)
+                )
+                conn.execute("DELETE FROM listing_plans WHERE plan_id = ?", (cleaned,))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def save_listing(self, listing: ChannelListing) -> None:
+        """创建/更新 Listing（同内容幂等；外部 ID 回填规则由领域层先校验）。"""
+        if not isinstance(listing, ChannelListing):
+            raise TypeError("listing must be a ChannelListing")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                stored = _load_listing(
+                    conn, listing.channel_account_key, listing.listing_key
+                )
+                if stored is None:
+                    _insert_listing_row(conn, listing)
+                    return
+                if stored == listing:
+                    return
+                self._listings._assert_listing_change_allowed(stored, listing)
+                _update_listing_row(conn, stored, listing)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def save_submission(
+        self, submission: Submission, *, expected_status: SubmissionStatus | None = None
+    ) -> None:
+        """创建/更新 Submission（Attempt 追加式；expected_status 为乐观 CAS）。
+
+        新行接受任何领域合法状态（服务在首个快照即 QUEUED 时直接写入），FK 追溯
+        与冻结 payload 形状在事务内复核；存量行走冻结状态机校验 + 状态字段更新。
+        """
+        if not isinstance(submission, Submission):
+            raise TypeError("submission must be a Submission")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                stored = _load_submission(conn, submission.submission_id)
+                if stored is None:
+                    _require_listing(
+                        conn, submission.channel_account_key, submission.listing_key
+                    )
+                    if submission.plan_id is not None:
+                        _require_plan_exists(conn, submission.plan_id)
+                    if submission.source_revision_id is not None:
+                        revision = conn.execute(
+                            "SELECT 1 FROM product_revisions WHERE revision_id = ?"
+                            " LIMIT 1",
+                            (submission.source_revision_id,),
+                        ).fetchone()
+                        if revision is None:
+                            raise _not_found(
+                                "source_revision_id", "revision_not_found"
+                            )
+                    if not submission.payload.payload_bytes:
+                        raise _invalid_state("invalid_submission_payload")
+                    _insert_submission_row(conn, submission)
+                    return
+                if stored == submission:
+                    return
+                _store_anchor(expected_status, stored.status)
+                self._submissions._assert_submission_change_allowed(stored, submission)
+                SQLiteSubmissionRepository._update_submission_state(conn, submission)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def append_price_record(self, record: ChannelPriceRecord) -> None:
+        """追加一条售价记录（与尾部逐字节一致的重放幂等；时间回退拒绝）。"""
+        self._prices.append(record)
+
+    def create_job(self, job: Job) -> None:
+        """创建 PENDING Job（同 job_id 幂等；同一 Submission 已有开放 Job 拒绝）。"""
+        if not isinstance(job, Job):
+            raise TypeError("job must be a Job")
+        if job.status is not JobStatus.PENDING:
+            raise _invalid_state("job_must_be_created_pending")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                existing = _load_job(conn, job.job_id)
+                if existing is not None:
+                    if existing == job:
+                        return
+                    raise _conflict("job_id_already_exists")
+                open_row = conn.execute(
+                    "SELECT 1 FROM channel_jobs WHERE submission_id = ?"
+                    " AND status IN ('pending', 'running') AND job_id <> ? LIMIT 1",
+                    (job.submission_id, job.job_id),
+                ).fetchone()
+                if open_row is not None:
+                    raise _conflict("duplicate_open_job")
+                if conn.execute(
+                    "SELECT 1 FROM submissions WHERE submission_id = ? LIMIT 1",
+                    (job.submission_id,),
+                ).fetchone() is None:
+                    raise _not_found("submission_id", "submission_not_found")
+                _insert_job_row(conn, job)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def save_job(self, job: Job, *, expected_status: JobStatus | None = None) -> None:
+        """更新 Job（expected_status 乐观 CAS；冻结迁移 + 字段恒定校验）。"""
+        if not isinstance(job, Job):
+            raise TypeError("job must be a Job")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                stored = _load_job(conn, job.job_id)
+                if stored is None:
+                    raise _not_found("job_id", "job_not_found")
+                if stored == job:
+                    return
+                _store_anchor(expected_status, stored.status)
+                _assert_job_change_allowed(stored, job)
+                if job.status is JobStatus.RUNNING:
+                    if job.started_at is None:
+                        raise _invalid_state("job_running_requires_started_at")
+                    cursor = conn.execute(
+                        "UPDATE channel_jobs SET status = 'running',"
+                        " started_at = ?, updated_at = ?, lease_owner = ?,"
+                        " lease_expires_at = ? WHERE job_id = ?"
+                        " AND status = 'pending'",
+                        (
+                            encode_datetime(job.started_at),
+                            encode_datetime(job.updated_at),
+                            _job_lease_owner(job.job_type),
+                            encode_datetime(job.started_at + _JOB_LEASE_DELTA),
+                            job.job_id,
+                        ),
+                    )
+                    if cursor.rowcount != 1:
+                        raise _conflict("stale_write")
+                    return
+                _write_job_terminal_locked(conn, job)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------ Worker 原子方法
+
+    def claim_job(self, job: Job) -> None:
+        """原子领取 reconcile Job：当前 Job PENDING → RUNNING（CAS；冲突拒绝）。
+
+        领取只推进 Job 行；对应 Submission 必须已处于 RECONCILING（Worker 对账
+        流程在 ``reconcile_submission`` 时先行迁移），与 Job 行同一事务复核。
+        """
+        if not isinstance(job, Job):
+            raise TypeError("job must be a Job")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                stored = _load_job(conn, job.job_id)
+                if stored is None:
+                    raise _not_found("job_id", "job_not_found")
+                if stored.status is not JobStatus.PENDING:
+                    raise _conflict("job_not_pending")
+                if job.status is not JobStatus.RUNNING:
+                    raise _invalid_state("job_claim_target_must_be_running")
+                _assert_job_change_allowed(stored, job)
+                if job.started_at is None:
+                    raise _invalid_state("job_running_requires_started_at")
+                submission = _load_submission(conn, job.submission_id)
+                if submission is None:
+                    raise _not_found("submission_id", "submission_not_found")
+                if submission.status is not SubmissionStatus.RECONCILING:
+                    raise _conflict("submission_not_reconciling")
+                if _store_job_claim_same_sku_blocked(conn, job.job_id, job.started_at):
+                    raise _conflict("sku_busy")
+                cursor = conn.execute(
+                    "UPDATE channel_jobs SET status = 'running', started_at = ?,"
+                    " updated_at = ?, lease_owner = ?, lease_expires_at = ?"
+                    " WHERE job_id = ? AND status = 'pending'",
+                    (
+                        encode_datetime(job.started_at),
+                        encode_datetime(job.updated_at),
+                        _job_lease_owner(job.job_type),
+                        encode_datetime(job.started_at + _JOB_LEASE_DELTA),
+                        job.job_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise _conflict("stale_write")
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def claim_send(self, job: Job, submission: Submission) -> None:
+        """原子领取并标记发送：Job PENDING→RUNNING 且 Submission QUEUED→SENDING
+        在**同一事务**持久化（任一当前状态不匹配 → ConflictError；同 SKU 已有未
+        过期 running Job 时拒绝，稳定串行）。"""
+        if not isinstance(job, Job) or not isinstance(submission, Submission):
+            raise TypeError("job and submission must be Job/Submission instances")
+        if job.submission_id != submission.submission_id:
+            raise _invalid_state("claim_send_submission_mismatch")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                stored_job = _load_job(conn, job.job_id)
+                if stored_job is None:
+                    raise _not_found("job_id", "job_not_found")
+                if stored_job.status is not JobStatus.PENDING:
+                    raise _conflict("job_not_pending")
+                if job.status is not JobStatus.RUNNING:
+                    raise _invalid_state("job_claim_target_must_be_running")
+                _assert_job_change_allowed(stored_job, job)
+                if job.started_at is None:
+                    raise _invalid_state("job_running_requires_started_at")
+                stored_sub = _load_submission(conn, submission.submission_id)
+                if stored_sub is None:
+                    raise _not_found("submission_id", "submission_not_found")
+                if stored_sub.status is not SubmissionStatus.QUEUED:
+                    raise _conflict("submission_not_queued")
+                if submission.status is not SubmissionStatus.SENDING:
+                    raise _invalid_state("claim_send_target_must_be_sending")
+                self._submissions._assert_submission_change_allowed(
+                    stored_sub, submission
+                )
+                if _store_job_claim_same_sku_blocked(conn, job.job_id, job.started_at):
+                    raise _conflict("sku_busy")
+                cursor = conn.execute(
+                    "UPDATE channel_jobs SET status = 'running', started_at = ?,"
+                    " updated_at = ?, lease_owner = ?, lease_expires_at = ?"
+                    " WHERE job_id = ? AND status = 'pending'",
+                    (
+                        encode_datetime(job.started_at),
+                        encode_datetime(job.updated_at),
+                        _job_lease_owner(job.job_type),
+                        encode_datetime(job.started_at + _JOB_LEASE_DELTA),
+                        job.job_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise _conflict("stale_write")
+                SQLiteSubmissionRepository._update_submission_state(conn, submission)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def block_before_send(
+        self,
+        job: Job,
+        submission: Submission,
+        plan: ListingPlan | None = None,
+    ) -> None:
+        """发送前门禁失败落库：Submission → BLOCKED、其 PENDING Job → CANCELED
+        （可选 plan 变化）在同一事务持久化。CAS：Job 必须 PENDING、Submission 必须
+        QUEUED/CONFIRMED、plan（如提供）必须仍 CONFIRMED。"""
+        if not isinstance(job, Job) or not isinstance(submission, Submission):
+            raise TypeError("job and submission must be Job/Submission instances")
+        if plan is not None and not isinstance(plan, ListingPlan):
+            raise TypeError("plan must be a ListingPlan or None")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                stored_job = _load_job(conn, job.job_id)
+                if stored_job is None:
+                    raise _not_found("job_id", "job_not_found")
+                if stored_job.status is not JobStatus.PENDING:
+                    raise _conflict("job_not_pending")
+                if job.status is not JobStatus.CANCELED:
+                    raise _invalid_state("block_requires_canceled_job")
+                _assert_job_change_allowed(stored_job, job)
+                stored_sub = _load_submission(conn, submission.submission_id)
+                if stored_sub is None:
+                    raise _not_found("submission_id", "submission_not_found")
+                if stored_sub.status not in (
+                    SubmissionStatus.QUEUED,
+                    SubmissionStatus.CONFIRMED,
+                ):
+                    raise _conflict("submission_not_unsent")
+                if submission.status is not SubmissionStatus.BLOCKED:
+                    raise _invalid_state("block_requires_blocked_submission")
+                self._submissions._assert_submission_change_allowed(
+                    stored_sub, submission
+                )
+                if plan is not None:
+                    stored_plan = _load_latest_plan_snapshot(conn, plan.plan_id)
+                    if stored_plan is None:
+                        raise _not_found("plan_id", "plan_not_found")
+                    if stored_plan.status is not ListingPlanStatus.CONFIRMED:
+                        raise _conflict("stale_write")
+                    if stored_plan != plan:
+                        self._plans._assert_plan_mutation_allowed(stored_plan, plan)
+                        max_seq = conn.execute(
+                            "SELECT MAX(snapshot_seq) FROM listing_plan_snapshots"
+                            " WHERE plan_id = ?",
+                            (plan.plan_id,),
+                        ).fetchone()
+                        next_seq = int(max_seq[0]) + 1
+                        self._plans._insert_snapshot(
+                            conn, plan, snapshot_seq=next_seq
+                        )
+                _write_job_terminal_locked(conn, job)
+                SQLiteSubmissionRepository._update_submission_state(conn, submission)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def finalize_execution(
+        self,
+        submission: Submission,
+        job: Job,
+        *,
+        plan: ListingPlan | None = None,
+        listing: ChannelListing | None = None,
+        occupancy_effects: Sequence[SkuOccupancyEffect] = (),
+    ) -> None:
+        """执行终态**原子落库**（finalize 唯一入口；占用写唯一入口）。
+
+        Submission/Job 终态（含追加 Attempt）与可选的 plan/listing 变化以及
+        ``occupancy_effects`` 占用批次在**同一事务内全有或全无**提交；CAS：
+        当前 Job 必须 RUNNING、当前 Submission 必须 SENDING/RECONCILING。任一 SKU
+        的容量/暴露量复核失败（或事务中途任何错误）→ 整笔回滚、零部分占用。
+
+        **effects 前置绑定（任何实体写之前，含精确重放）**：调用方
+        ``occupancy_effects`` 必须与持久 Submission + 持久 Plan 严格一致——SEND
+        成功＝全部 Plan member CONFIRM、SEND unknown＝全部 member MARK_UNKNOWN、
+        对账成功＝全部 member CONFIRM_UNKNOWN、失败/NEEDS_REVIEW/非 publish＝空；
+        账号/SKU/``base_units``/顺序/去重逐条相等，省略/多 SKU/数量/kind 漂移 →
+        稳定 ``ConflictError``（reason ``occupancy_effects_drift``），不信任可选
+        ``plan`` 参数（期望值只读存行 Submission 及其持久 Plan）。
+
+        精确同内容重放幂等（存行相等跳过重写；占用同键同指纹重放不重复写）；
+        占用 change 身份由 (submission_id, SKU, account) 域隔离 SHA-256 确定性
+        派生，固定有界、重放逐字节相同。
+        """
+        if not isinstance(submission, Submission) or not isinstance(job, Job):
+            raise TypeError("submission and job must be Submission/Job instances")
+        if plan is not None and not isinstance(plan, ListingPlan):
+            raise TypeError("plan must be a ListingPlan or None")
+        if listing is not None and not isinstance(listing, ChannelListing):
+            raise TypeError("listing must be a ChannelListing or None")
+        if isinstance(occupancy_effects, (str, bytes, bytearray)) or not isinstance(
+            occupancy_effects, Sequence
+        ):
+            raise TypeError("occupancy_effects must be a sequence")
+        effects = tuple(occupancy_effects)
+        for effect in effects:
+            if not isinstance(effect, SkuOccupancyEffect):
+                raise TypeError(
+                    "occupancy_effects must contain SkuOccupancyEffect"
+                )
+        if job.submission_id != submission.submission_id:
+            raise _invalid_state("finalize_submission_mismatch")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            _require_allocation_schema(conn)
+            with self._database.transaction(conn):
+                self._finalize_execution_locked(
+                    conn,
+                    submission,
+                    job,
+                    plan=plan,
+                    listing=listing,
+                    effects=effects,
+                )
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def _finalize_execution_locked(
+        self,
+        conn: sqlite3.Connection,
+        submission: Submission,
+        job: Job,
+        *,
+        plan: ListingPlan | None,
+        listing: ChannelListing | None,
+        effects: tuple[SkuOccupancyEffect, ...],
+    ) -> None:
+        """finalize 的单事务核心（详见 public 方法 docstring）。
+
+        - **占用批次前置校验（任何实体写之前，含精确重放分支）**：调用方
+          ``occupancy_effects`` 必须与持久 Submission + 其持久 Plan 严格绑定
+          （账号/SKU/``base_units``/kind/顺序/去重逐条相等，期望由冻结语义从
+          持久状态推导，不信任可选 ``plan`` 参数）；省略、多 SKU、少项、数量
+          漂移或错误 kind → 稳定 ``ConflictError``（零写入）。
+        - 精确同内容重放（存行 Job/Submission 与传入终态逐字段一致）→ 只复核
+          plan/listing（如提供）仍与存行一致并重放占用批次（同键同指纹幂等），
+          零实体写入、成功返回；
+        - 否则乐观 CAS：当前 Job 必须 RUNNING、当前 Submission 必须
+          SENDING/RECONCILING；状态或内容漂移 → 稳定 ``ConflictError``。
+        """
+        stored_job = _load_job(conn, job.job_id)
+        if stored_job is None:
+            raise _not_found("job_id", "job_not_found")
+        stored_sub = _load_submission(conn, submission.submission_id)
+        if stored_sub is None:
+            raise _not_found("submission_id", "submission_not_found")
+        # 占用批次前置校验（任何实体写之前；精确重放同样执行）。期望批次从持久
+        # Submission/Plan 推导，与调用方 effects 全序比较；漂移 → 稳定冲突、零
+        # 写入（堵住“同终态携带空/不同 SKU/数量/kind → 漏占用或额外占用”）。
+        expected_effects = _store_expected_occupancy_effects_locked(conn, submission)
+        if tuple(effects) != expected_effects:
+            raise _conflict("occupancy_effects_drift")
+        exact_replay = stored_job == job and stored_sub == submission
+        if exact_replay:
+            if plan is not None:
+                stored_plan = _load_latest_plan_snapshot(conn, plan.plan_id)
+                if stored_plan is None:
+                    raise _not_found("plan_id", "plan_not_found")
+                if stored_plan != plan:
+                    raise _conflict("content_drift")
+            if listing is not None:
+                stored_listing = _load_listing(
+                    conn, listing.channel_account_key, listing.listing_key
+                )
+                if stored_listing is None:
+                    raise _not_found("listing_key", "listing_not_found")
+                if stored_listing != listing:
+                    raise _conflict("content_drift")
+            # 占用批次以相同 (change_id, status) 同指纹重放 → 幂等 no-op；漂移冲突。
+            self._apply_occupancy_effects_locked(conn, submission, effects)
+            return
+        if stored_job.status is not JobStatus.RUNNING:
+            raise _conflict("job_not_running")
+        if stored_sub.status not in (
+            SubmissionStatus.SENDING,
+            SubmissionStatus.RECONCILING,
+        ):
+            raise _conflict("submission_not_executing")
+        _assert_job_change_allowed(stored_job, job)
+        self._submissions._assert_submission_change_allowed(stored_sub, submission)
+        if plan is not None:
+            stored_plan = _load_latest_plan_snapshot(conn, plan.plan_id)
+            if stored_plan is None:
+                raise _not_found("plan_id", "plan_not_found")
+            if stored_plan != plan:
+                self._plans._assert_plan_mutation_allowed(stored_plan, plan)
+                max_seq = conn.execute(
+                    "SELECT MAX(snapshot_seq) FROM listing_plan_snapshots"
+                    " WHERE plan_id = ?",
+                    (plan.plan_id,),
+                ).fetchone()
+                next_seq = int(max_seq[0]) + 1
+                self._plans._insert_snapshot(conn, plan, snapshot_seq=next_seq)
+        if listing is not None:
+            stored_listing = _load_listing(
+                conn, listing.channel_account_key, listing.listing_key
+            )
+            if stored_listing is None:
+                raise _not_found("listing_key", "listing_not_found")
+            if stored_listing != listing:
+                self._listings._assert_listing_change_allowed(stored_listing, listing)
+                _update_listing_row(conn, stored_listing, listing)
+        _write_job_terminal_locked(conn, job)
+        SQLiteSubmissionRepository._update_submission_state(conn, submission)
+        # 占用批次：全量效果经 migration 12 conn 级 CAS 提交（任何失败回滚本事务
+        # 内已写入的实体行，零部分占用）。测试经此叶方法注入事务中途失败。
+        self._apply_occupancy_effects_locked(conn, submission, effects)
+
+    def _apply_occupancy_effects_locked(
+        self,
+        conn: sqlite3.Connection,
+        submission: Submission,
+        effects: tuple[SkuOccupancyEffect, ...],
+    ) -> None:
+        """在 finalize 事务内按顺序提交整批占用效果（占用写唯一入口）。"""
+        for effect in effects:
+            _require_assigned(conn, effect.internal_sku)
+            _require_account(conn, effect.channel_account_key)
+            change_id, operation_id = _store_occupancy_change_id(
+                submission.submission_id,
+                effect.internal_sku,
+                effect.channel_account_key,
+            )
+            change, resulting = _store_occupancy_result_locked(
+                conn,
+                change_id=change_id,
+                operation_id=operation_id,
+                internal_sku=effect.internal_sku,
+                channel_account_key=effect.channel_account_key,
+                delta=effect.base_units,
+                kind=effect.kind,
+            )
+            self._allocations._commit_change_locked(conn, change, resulting)
