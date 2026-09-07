@@ -176,6 +176,8 @@ _REASON_REGISTRY_INVALID: Final[str] = "registry_invalid"
 _REASON_LEDGER_INVALID: Final[str] = "ledger_invalid"
 #: 流水查询 limit 必须是**有界正整数**（None/0/负数/非 int 一律拒绝）。
 _REASON_LIMIT_INVALID: Final[str] = "limit_invalid"
+#: 流水查询窄面固定上限（有界正整数窗口；不在维护 allowlist/写门禁内）。
+MOVEMENTS_LIMIT_MAX: Final[int] = 500
 #: PurchaseCostRepository 返回类型/归属违约（fail-closed）。
 _REASON_COST_REPOSITORY_INVALID: Final[str] = "cost_repository_invalid"
 #: 视图 DTO 形状违约（防御性；值不回显）。
@@ -221,7 +223,9 @@ _MSG_LEDGER_RESULT: Final[str] = (
 _MSG_MOVEMENTS_RESULT: Final[str] = (
     "the inventory ledger returned invalid movement rows"
 )
-_MSG_LIMIT: Final[str] = "limit must be a bounded positive integer"
+_MSG_LIMIT: Final[str] = (
+    "limit must be a bounded positive integer within the fixed maximum"
+)
 _MSG_COST_RESULT: Final[str] = (
     "the purchase cost repository returned an invalid append result"
 )
@@ -261,12 +265,14 @@ def _require_dependency(value: object, protocol: type[Any], field: str) -> None:
 def _require_positive_limit(value: object, *, field: str) -> int:
     """流水查询 limit 归一化：**有界正整数**（拒绝 None/0/负数/非 int/bool）。
 
-    返回原样 int 以透传给 Repository（``list_movements`` 的 ``limit`` 语义，按提交
-    升序返回最近 ``limit`` 条）。失败抛稳定 InvalidArgumentError（不回显输入值）。
+    只接受 ``1 <= limit <= MOVEMENTS_LIMIT_MAX``（有界、固定上限；拒绝 None/0/负数/
+    非 int/bool/超过上限），返回原样 int 以透传给 Repository
+    （``list_movements`` 的 ``limit`` 语义，按提交升序返回最近 ``limit`` 条）。失败
+    抛稳定 InvalidArgumentError（不回显输入值）。
     """
     if isinstance(value, bool) or not isinstance(value, int):
         raise _invalid(field, _REASON_LIMIT_INVALID, _MSG_LIMIT)
-    if value < 1:
+    if value < 1 or value > MOVEMENTS_LIMIT_MAX:
         raise _invalid(field, _REASON_LIMIT_INVALID, _MSG_LIMIT)
     return value
 
@@ -439,11 +445,14 @@ class InventoryQueryService:
         固定执行顺序（不可调换；任一校验失败在任何 Repository IO 之前抛出）：
 
         1. 要求 ``Capability.READ``（Viewer 只读可调用，不调维护写门禁、无写方法）；
-        2. **SKU 归属**：``internal_sku`` 必须已注册且属于 ``product_key``（未知 →
-           稳定 ``NotFoundError``；跨 Product → 稳定 ``InvalidArgumentError``；两者
-           错误均不回显 SKU/Product 值）；
-        3. ``limit`` 归一化为**有界正整数**（None/0/负数/非 int/bool 一律拒绝）；
-        4. **恰一次** ``InventoryLedgerRepository.list_movements``，并保留其**按提交
+        2. token 形状校验（``product_key``/``internal_sku`` 清洗）；
+        3. ``limit`` 归一化为**有界正整数**（None/0/负数/非 int/bool/**超过固定上限
+           ``MOVEMENTS_LIMIT_MAX``** 一律拒绝）——任何非法输入都在**任何存储/Registry
+           IO 之前**失败（非法 limit 零 SKU 查询）；
+        4. **SKU 归属**：``internal_sku`` 必须已注册且属于 ``product_key``（未知 →
+           稳定 ``NotFoundError``；跨 Product → 稳定 ``InvalidArgumentError``；错误
+           不回显 SKU/Product 值）；
+        5. **恰一次** ``InventoryLedgerRepository.list_movements``，并保留其**按提交
            升序**语义（最近 ``limit`` 条仍按升序返回，服务不重排序）。
 
         返回逐项核验（坏类型/SKU 归属漂移 → 固定 ``InvalidStateError``，fail-closed）；
@@ -453,8 +462,8 @@ class InventoryQueryService:
         self._require_read(context)
         key = clean_required_token(product_key, field="product_key")
         sku = clean_required_token(internal_sku, field="internal_sku")
-        self._require_owned_sku(key, sku)
         bound = _require_positive_limit(limit, field="limit")
+        self._require_owned_sku(key, sku)
         return self._load_movements(sku, bound)
 
     def _require_owned_sku(self, product_key: str, internal_sku: str) -> None:

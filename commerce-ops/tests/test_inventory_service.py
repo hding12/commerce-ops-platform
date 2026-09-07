@@ -8,8 +8,9 @@
 - 授权与归属顺序：无 READ → ``PermissionDenied``；坏 context 类型 → 稳定
   ``InvalidArgument``；SKU 未知 → ``NotFoundError``；SKU 跨 Product → 稳定
   ``InvalidArgument``；全部在**任何 Repository IO 之前**失败（恰一次调用纪律）。
-- limit 只接受**有界正整数**：None/0/负数/非 int/bool 一律在 Repository 调用前拒绝；
-  正整数值透传 Repository（最近 N 条仍按升序）。
+- limit 只接受**有界正整数**（``1 <= limit <= MOVEMENTS_LIMIT_MAX``）：
+  None/0/负数/**超过固定上限**/非 int/bool 一律在**任何 Registry/Repository IO 前**拒绝
+  （零存储调用）；合法正整数值透传 Repository（最近 N 条仍按升序）。
 - 坏 Repository 返回 fail-closed（``InvalidStateError``）：非序列 / 元素坏类型 /
   SKU 归属漂移；Registry 坏类型同样 fail-closed。
 - 错误不回显 SKU/Product 输入值。
@@ -40,7 +41,10 @@ from commerce_ops.application.inventory.contracts import (
     MovementType,
     PurchaseCostRepository,
 )
-from commerce_ops.application.inventory.service import InventoryQueryService
+from commerce_ops.application.inventory.service import (
+    MOVEMENTS_LIMIT_MAX,
+    InventoryQueryService,
+)
 from commerce_ops.application.product.sku import (
     SkuAllocationResult,
     SkuAssignment,
@@ -349,6 +353,13 @@ class TestSkuMovementsReadOnly:
             world.product_a, world.sku_a, _viewer(), 100)
         assert [m.movement_id for m in movements] == [m.movement_id for m in seeded]
 
+    def test_limit_at_fixed_max_is_accepted(self, world: SimpleNamespace) -> None:
+        seeded = _seed_sku_a(world.ledger)
+        movements = world.query.get_sku_movements(
+            world.product_a, world.sku_a, _viewer(), MOVEMENTS_LIMIT_MAX)
+        assert [m.movement_id for m in movements] == [m.movement_id for m in seeded]
+        assert world.ledger.list_calls == [(world.sku_a, MOVEMENTS_LIMIT_MAX)]
+
     def test_limit_1_returns_only_most_recent_still_ascending(self, world: SimpleNamespace) -> None:
         _seed_sku_a(world.ledger)
         movements = world.query.get_sku_movements(
@@ -406,13 +417,16 @@ class TestSkuMovementsGuard:
     def test_limit_is_required_bounded_positive_before_repository_io(self, world: SimpleNamespace) -> None:
         _seed_sku_a(world.ledger)
         world.ledger.reset_calls()
-        for bad in (None, 0, -1, True, 1.5, "5", [], object()):
+        bad_limits = [None, 0, -1, MOVEMENTS_LIMIT_MAX + 1, True, 1.5, "5", [], object()]
+        for bad in bad_limits:
             with pytest.raises(InvalidArgumentError) as err:
                 world.query.get_sku_movements(  # type: ignore[arg-type]
                     world.product_a, world.sku_a, _viewer(), bad)
             assert err.value.details == {"field": "limit", "reason": "limit_invalid"}
-        # 全部在 Repository 调用前失败。
+        # limit 校验在 SKU Registry IO **之前**：全部非法 limit 产生零 Registry 与
+        # 零 Repository 调用（不泄露/查询归属、不触碰存储）。
         assert world.ledger.list_calls == []
+        assert world.registry.lookup_calls == []
 
 
 # --------------------------------------------------------------------------
