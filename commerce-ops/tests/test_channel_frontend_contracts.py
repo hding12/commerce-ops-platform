@@ -707,6 +707,47 @@ def test_channel_js_ai_only_category_search_term() -> None:
     assert 'addEventListener("click", requestAiSuggestion)' in src
 
 
+def test_channel_js_plan_init_hides_loading_status_after_ready() -> None:
+    """防回归：Listing Plan 页初始化（恢复/新建/守卫提前返回/可理解失败/异常）结束时
+    都必须隐藏默认加载提示 plan-live-status（模板默认正文为“正在载入计划…”），
+    真实页面载入完成不得残留 loading。"""
+    src = _code_only()
+    # 计划页读取自己的加载状态节点；守卫提前返回也先隐藏，避免残留。
+    assert 'const live = document.getElementById("plan-live-status")' in src
+    assert "clearLiveStatus(live); return;" in src
+    # 初始化两条分支均被 await；其外层有 finally 保证异常/成功都清除 loading。
+    assert "await initResume();" in src
+    assert "await initNew();" in src
+    assert "finally {" in src
+    assert "clearLiveStatus(live);" in src
+    # 旧缺陷形态：守卫直接 return 而未隐藏 loading，不得回退。
+    assert 'if (mode === "resume" && !isOpaqueToken(planId)) return;' not in src
+    assert 'if (mode === "new" && preselectAccount && !isOpaqueToken(preselectAccount)) return;' not in src
+
+
+def test_channel_js_confirm_checks_failed_refetches_once_and_repaints() -> None:
+    """防回归：确认返回 invalid_state/checks_failed（只读校验阻断）时，前端只额外 GET
+    当前计划一次、读取服务端已持久化 validation 并立即重绘校验结果（无需刷新即可看到
+    库存不足及相关 SKU）；计划保持草稿，不创建/展示 Submission/Job，不自动重试。
+    错误只走稳定 error code/reason 分支 + 白名单文案，绝不显示服务端动态正文。"""
+    src = _src()
+    # apiFetch 抛出的错误携带稳定 code/reason（message 仍为白名单中文）。
+    assert "err.code = code;" in src
+    assert "err.reason = reason;" in src
+    # 确认失败只对稳定分支处理；用当前计划 id 额外 GET 一次并重绘。
+    assert 'err.code === "invalid_state" && err.reason === "checks_failed"' in src
+    assert "state.planId && isOpaqueToken(state.planId)" in src
+    assert "CHANNEL_API.plan(state.planId)" in src
+    assert "paintChecks();" in src
+    # 明确的“先修正后再确认”白名单提示；不会展示服务端动态正文。
+    assert "请先修正后再确认" in src
+    assert "已更新。" in src
+    # 阻断路径不进入 Job 追踪/成功面板（不伪装成功、不自动重发）。
+    assert "showJobPanel(job, submission);" in src  # 成功分支仍存在
+    assert "trackJob(job, submission);" in src
+    assert "alertError(alertNode, LOAD_FALLBACK_TEXT);" in src  # 其它错误仍白名单
+
+
 # ---------------------------------------------------------------------------
 # 纯函数事实断言
 # ---------------------------------------------------------------------------

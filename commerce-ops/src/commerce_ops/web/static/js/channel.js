@@ -790,7 +790,13 @@ async function apiFetch(path, { method = "GET", body, idempotency } = {}) {
       window.location.reload();
       throw new Error("页面令牌已更新，正在刷新…");
     }
-    throw new Error(apiErrorZh(payload));
+    //: 抛出白名单中文错误；同时携带稳定 error code/reason，供调用方做确定性分支
+    //: （如 invalid_state + checks_failed）。服务端动态正文绝不进入 Error.message。
+    const err = new Error(apiErrorZh(payload));
+    const code = payload && payload.error ? payload.error.code : null;
+    if (typeof code === "string" && code) err.code = code;
+    if (typeof reason === "string" && reason) err.reason = reason;
+    throw err;
   }
   return payload;
 }
@@ -1764,12 +1770,15 @@ export function skuLabelText(option) {
 async function initPlanPage() {
   const root = document.getElementById("listing-plan");
   if (!root) return;
+  //: 页面默认正文为“正在载入计划…”（见模板）。新建/恢复/守卫提前结束/异常都必须
+  //: 在初始化结束后隐藏它，避免真实页面载入完成后仍残留加载提示。
+  const live = document.getElementById("plan-live-status");
   const mode = root.dataset.planMode || "new";
   const planId = root.dataset.planId || "";
   const preselectAccount = root.dataset.preselectAccount || "";
   const preselectProduct = root.dataset.preselectProduct || "";
-  if (mode === "resume" && !isOpaqueToken(planId)) return;
-  if (mode === "new" && preselectAccount && !isOpaqueToken(preselectAccount)) return;
+  if (mode === "resume" && !isOpaqueToken(planId)) { clearLiveStatus(live); return; }
+  if (mode === "new" && preselectAccount && !isOpaqueToken(preselectAccount)) { clearLiveStatus(live); return; }
 
   const caps = {
     canWrite: readMeta("app-can-write") === "1",
@@ -1778,7 +1787,6 @@ async function initPlanPage() {
   };
   const alertNode = document.getElementById("plan-alert");
   const noticeNode = document.getElementById("plan-notice");
-  const live = document.getElementById("plan-live-status");
   const wizard = document.getElementById("plan-wizard");
   const readonlyReview = document.getElementById("plan-readonly-review");
 
@@ -2371,7 +2379,29 @@ async function initPlanPage() {
       if (saveBtn) saveBtn.hidden = true;
       if (confirmBtn) confirmBtn.hidden = true;
     } catch (err) {
-      alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+      //: 确认被服务端只读校验阻断：稳定分支 invalid_state + checks_failed。计划保持
+      //: 草稿，未创建 Submission/Job，也不自动重试确认或渠道请求。后端已把最新校验
+      //: 结果（如 final_preflight 库存不足及相关 SKU）持久化到该计划，这里只额外 GET
+      //: 当前计划一次、读取服务端已持久化 validation 并立即重绘校验结果，用户无需刷新
+      //: 即可看到需要先修正的项，之后可手动再次确认。
+      if (err && err.code === "invalid_state" && err.reason === "checks_failed"
+          && state.planId && isOpaqueToken(state.planId)) {
+        try {
+          const refreshed = await apiFetch(CHANNEL_API.plan(state.planId));
+          const view = requireObject(refreshed, "计划校验");
+          const plan = view.plan || null;
+          if (plan) {
+            state.planView = plan;
+            paintChecks();
+          }
+        } catch {
+          // 读取最新校验失败：保留白名单提示，不显示服务端动态正文。
+        }
+        clearAlert(alertNode);
+        setNotice("确认被阻断：存在未通过的校验（如库存不足）。请先修正后再确认；下方校验结果已更新。", "editor");
+      } else {
+        alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+      }
     } finally {
       state.inFlight = false;
       setControlsBusy(false);
@@ -2855,11 +2885,19 @@ async function initPlanPage() {
     }
   }
 
-  bindStepNav();
-  if (mode === "resume") {
-    await initResume();
-  } else {
-    await initNew();
+  try {
+    bindStepNav();
+    if (mode === "resume") {
+      await initResume();
+    } else {
+      await initNew();
+    }
+  } catch (err) {
+    //: 初始化抛出的未预期异常也以白名单中文提示，不显示服务端动态正文。
+    alertError(alertNode, LOAD_FALLBACK_TEXT);
+  } finally {
+    //: 成功、分支内可理解失败或未预期异常：初始化结束后都隐藏默认加载提示。
+    clearLiveStatus(live);
   }
 }
 

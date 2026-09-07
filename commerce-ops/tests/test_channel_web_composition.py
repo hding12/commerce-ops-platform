@@ -704,6 +704,47 @@ def test_fixture_confirm_shortage_checks_failed_and_worker_blocked() -> None:
         comp.close()
 
 
+def test_fixture_confirm_checks_failed_keeps_draft_no_new_submission_oneshot() -> None:
+    """真实 SQLite 同形：库存不足确认被只读校验阻断（invalid_state/checks_failed）。
+    计划保持草稿、可继续修正后重提，且不新增任何 Submission/Job（前端无需伪装成功、
+    无自动重发物）；前端修复所需的“一次刷新”只需 GET 当前计划即可读到已持久化的
+    库存不足校验行与相关 SKU。"""
+    comp, app = build_composition_app()
+    try:
+        subs_before = {s.submission_id
+                       for s in comp.store.list_submissions_for_account(ACCOUNT_ML)}
+        jobs_before = sum(len(comp.store.list_jobs_for_submission(sid))
+                          for sid in subs_before)
+        with client_for(app, "peter") as client:
+            resp = client.post(
+                f"/api/v1/channel/plans/{PLAN_NEGRA_DRAFT}/actions",
+                json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="shortage-oneshot-1"),
+            )
+            assert resp.status_code == 409, resp.text
+            err = resp.json()["error"]
+            assert err["code"] == "invalid_state"
+            assert err["details"]["reason"] == "checks_failed"
+            # 计划保持草稿；一次 GET 即读到服务端已持久化的最新校验（库存不足 + 相关 SKU）。
+            plan = client.get(
+                f"/api/v1/channel/plans/{PLAN_NEGRA_DRAFT}",
+            ).json()["data"]["plan"]
+            assert plan["status"] == "draft"
+            rows = {row["check"]: row for row in plan["validation"]}
+            assert rows["final_preflight"]["ok"] is False
+            assert "库存不足" in rows["final_preflight"]["message"]
+            assert SKU_NEG in rows["final_preflight"]["message"]
+        # 校验失败的确认不产生 Submission/Job（可继续修正后手动重提；无自动重试）。
+        subs_after = {s.submission_id
+                      for s in comp.store.list_submissions_for_account(ACCOUNT_ML)}
+        assert subs_after == subs_before
+        jobs_after = sum(len(comp.store.list_jobs_for_submission(sid))
+                         for sid in subs_after)
+        assert jobs_after == jobs_before
+    finally:
+        comp.close()
+
+
 def test_fixture_failed_resubmit_unknown_reconcile_and_roles() -> None:
     """FAILED → 重提（Publisher）；UNKNOWN → 只读对账；角色后端一致。"""
     comp, app = build_composition_app()
