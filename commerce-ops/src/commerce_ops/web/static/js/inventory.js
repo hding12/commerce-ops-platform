@@ -5,7 +5,7 @@
  *   不直接拼写任何业务状态变更；写操作一律携带 X-CSRF-Token + Idempotency-Key。
  * - 页面状态以服务端为准：成功写之后重新拉取工作区渲染持久化结果；失败不改变本地
  *   数字（无乐观写，回滚即“保持不变”并展示中文错误）；写队列串行 + 按钮禁用防重复
- *   提交；UNKNOWN / NEEDS_REVIEW 等状态如实展示，绝不伪装成成功。
+ *   提交；unknown / needs_review 等状态如实展示，绝不伪装成成功。
  * - 界面语言为中文（商品内容字段为 es-CL 原语言）。SKU 行、操作与历史均使用
  *   「商品入库 / 商品出库 / 库存盘点」等业务语义中文，不向用户暴露底层流水字段词。
  * - Viewer（只读）不渲染任何写控件；编辑者仅按服务端能力提示显示可用的写入口
@@ -54,31 +54,41 @@
  * 重分配（先减后增，一次确认）：
  *   { action:"create", internal_sku, reason,
  *     targets:[{ channel_account_key, quantity:int>=0 }] }
+ * 冻结 token（与 Application 序列化 enum.value 精确一致，均为 lowercase）：
+ *   - 流水类型：initial / receipt / manual_adjustment / stocktake_adjustment /
+ *     sku_reclassify_out / sku_reclassify_in
+ *   - 重分配计划状态：draft / approved / decreasing / increasing / succeeded /
+ *     unknown / failed / needs_review（另有 blocked 作为渠道计划外部事实兼容项）
+ * 重分配预检的安全占用边界：目标确认分配合计 + 现存不确定占用合计 ≤ 总库存；
+ * UNKNOWN 安全占用不可释放（仅可经渠道侧对账收敛），前端在审核区明示不确定占用
+ * 并在超出时禁止确认（服务端仍为权威）。
  *
  * 模块顶层零 DOM 副作用；Node import 零副作用（纯函数可确定性测试）。
  */
 
 const SKU_ACTIONS = ["receive", "issue", "stocktake", "record_cost"];
 const REALLOC_ACTION = "create";
+// 冻结 token：与 S5-01A inventory/contracts.py MovementType.value 精确一致（lowercase）。
 const MOVEMENT_TYPE_ZH = Object.freeze({
-  INITIAL: "期初",
-  RECEIPT: "商品入库",
-  MANUAL_ADJUSTMENT: "手动调整",
-  RECLASSIFY_OUT: "重分类转出",
-  RECLASSIFY_IN: "重分类转入",
-  STOCKTAKE: "库存盘点",
+  initial: "期初",
+  receipt: "商品入库",
+  manual_adjustment: "手动调整",
+  stocktake_adjustment: "库存盘点",
+  sku_reclassify_out: "重分类转出",
+  sku_reclassify_in: "重分类转入",
 });
+// 冻结 token：与 S5-02A allocation 的 ReallocationStatus.value 精确一致（lowercase）；
+// blocked 属渠道计划外部事实的显式兼容项（不改变 Application token）。
 const PLAN_STATUS_ZH = Object.freeze({
-  DRAFT: "草稿",
-  APPROVED: "已批准 · 等待后台推进",
-  QUEUED: "排队中",
-  DECREASING: "执行中 · 先减",
-  INCREASING: "执行中 · 后增",
-  SUCCEEDED: "成功",
-  FAILED: "失败（原占用保留）",
-  UNKNOWN: "状态未知",
-  NEEDS_REVIEW: "需人工复核",
-  BLOCKED: "BLOCKED · 库存不足",
+  draft: "草稿",
+  approved: "已批准 · 等待后台推进",
+  decreasing: "执行中 · 先减",
+  increasing: "执行中 · 后增",
+  succeeded: "成功",
+  unknown: "状态未知",
+  failed: "失败（原占用保留）",
+  needs_review: "需人工复核",
+  blocked: "BLOCKED · 库存不足",
 });
 const PRODUCT_STATUS_ZH = Object.freeze({
   active: "活动",
@@ -271,23 +281,23 @@ export function planStatusZh(status) {
     ? PLAN_STATUS_ZH[status] : null;
 }
 
-//: 计划状态语气（chip 样式）；只有 SUCCEEDED 才视为成功。
+//: 计划状态语气（chip 样式）；只有 succeeded 才视为成功。
 export function planTone(status) {
-  if (status === "SUCCEEDED") return "ok";
-  if (status === "DRAFT" || status === "APPROVED" || status === "QUEUED") {
+  if (status === "succeeded") return "ok";
+  if (status === "draft" || status === "approved") {
     return "neutral";
   }
-  if (status === "DECREASING" || status === "INCREASING") return "warn";
-  if (status === "FAILED") return "err";
-  if (status === "UNKNOWN" || status === "NEEDS_REVIEW") return "risk";
-  if (status === "BLOCKED") return "err";
+  if (status === "decreasing" || status === "increasing") return "warn";
+  if (status === "failed") return "err";
+  if (status === "unknown" || status === "needs_review") return "risk";
+  if (status === "blocked") return "err";
   return "neutral";
 }
 
 //: 需要人工关注 / 不能当作成功的计划状态。
 export function planNeedsAttention(status) {
-  return status === "UNKNOWN" || status === "NEEDS_REVIEW"
-    || status === "FAILED" || status === "BLOCKED";
+  return status === "unknown" || status === "needs_review"
+    || status === "failed" || status === "blocked";
 }
 
 //: 只读 / 可写角色的 SKU 操作集合（稳定顺序；Viewer 恒为空）。
@@ -317,7 +327,17 @@ export function rowDelta(current, target) {
 }
 
 //: 重分配审核：rows=[{account,label,current,target}] → 先减后增有序步骤与合计。
-//: 非法目标 / 空列表 → {ok:false,message}；目标合计 > 总库存 → 附带提示（服务端仍权威）。
+//: 预检必须满足 S5-02 安全占用边界：目标确认分配合计 + 现存不确定占用合计 ≤ 总库存
+//: （UNKNOWN 安全占用不可释放）。每行 account.unknown_exposure_quantity：缺失按 0；
+//: 提供了但非严格非负整数 → review 失败，不得静默归零。非法目标 / 空列表同理。
+//: 服务端仍为权威边界。
+function unknownExposureOf(account) {
+  const value = account == null ? undefined : account.unknown_exposure_quantity;
+  if (value === undefined || value === null) return 0; // 字段缺失：按 0 兼容
+  if (!Number.isInteger(value) || value < 0) return null; // 非法值：不静默归零
+  return value;
+}
+
 export function reallocationReview(rows, totalStock) {
   if (!Array.isArray(rows) || rows.length === 0) {
     return { ok: false, message: "没有可调整的发布账号" };
@@ -326,6 +346,7 @@ export function reallocationReview(rows, totalStock) {
   let decrease = 0;
   let increase = 0;
   let targetSum = 0;
+  let unknownSum = 0;
   for (const row of rows) {
     if (!row || typeof row !== "object") {
       return { ok: false, message: "账号数据不完整，请刷新后重试" };
@@ -334,7 +355,12 @@ export function reallocationReview(rows, totalStock) {
     if (delta.kind === "invalid") {
       return { ok: false, message: "发布数量必须是大于等于 0 的整数" };
     }
+    const unknown = unknownExposureOf(row.account);
+    if (unknown === null) {
+      return { ok: false, message: "不确定占用数据非法，请刷新后重试" };
+    }
     targetSum += Number(row.target);
+    unknownSum += unknown;
     if (delta.kind === "decrease") {
       decrease += delta.delta;
       ordered.push({ ...row, kind: "decrease", delta: delta.delta, seq: decrease });
@@ -350,16 +376,19 @@ export function reallocationReview(rows, totalStock) {
     return ra - rb;
   });
   const stock = Number(totalStock);
-  const over = Number.isFinite(stock) && targetSum > stock;
+  // UNKNOWN 安全占用不可释放：确认目标合计必须先加现存不确定占用再与总库存比较。
+  const over = Number.isFinite(stock) && (targetSum + unknownSum) > stock;
   return {
     ok: true,
     ordered,
     decrease,
     increase,
     targetSum,
+    unknownExposureTotal: unknownSum,
     over,
     message: over
-      ? `目标分配合计 ${fmtInt(targetSum)} 超过总库存 ${fmtInt(stock)}，请减少发布数量`
+      ? `目标确认分配合计 ${fmtInt(targetSum)} 加不确定占用 ${fmtInt(unknownSum)}`
+        + ` 超过总库存 ${fmtInt(stock)}，请先处理不确定占用或减少发布数量`
       : null,
   };
 }
@@ -1621,10 +1650,15 @@ function renderReview(review, sku, reason) {
   wrap.append(seq);
   wrap.append(el("p", {
     class: "review-note",
-    text: `合计：先减 ${fmtInt(review.decrease)}，后增 ${fmtInt(review.increase)}。`
-      + "执行顺序为先减后增且不同步：减量失败或状态未知会立即停止，原占用保留，不会凭空增加总量。",
+    text: `合计：先减 ${fmtInt(review.decrease)}，后增 ${fmtInt(review.increase)}；`
+      + `现存不确定占用 ${fmtInt(review.unknownExposureTotal)}（UNKNOWN 安全占用不可释放，保持现状、不参与重分配）。`,
   }));
-  if (review.over) wrap.append(el("p", { class: "review-note", text: review.message }));
+  wrap.append(el("p", {
+    class: "review-note",
+    text: "执行顺序为先减后增且不同步：减量失败或状态未知会立即停止，原占用保留，"
+      + "不会凭空增加总量；服务端仍会复核安全占用边界。",
+  }));
+  if (review.over) wrap.append(el("p", { class: "review-note review-note-err", text: review.message }));
   const buttons = el("div", { class: "form-buttons" });
   const confirm = el("button", {
     class: "inv-btn inv-btn-danger", type: "button",
@@ -1695,7 +1729,7 @@ function renderPlanState(data, sku) {
     line.append(chip("状态未知", "risk", "?"));
   }
   card.append(line);
-  if (status === "SUCCEEDED") {
+  if (status === "succeeded") {
     card.append(el("p", { text: "重分配已完成：已按审核顺序先减后增调整各账号发布数量。" }));
   } else if (!zh || planNeedsAttention(status)) {
     card.append(el("p", {

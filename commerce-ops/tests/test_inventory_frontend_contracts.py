@@ -16,7 +16,7 @@ JS 纯函数事实 / 源码级安全与词汇合同）。
   静态文案词汇（商品入库/商品出库/库存盘点/BLOCKED/先减后增）；Viewer 无写控件与
   中文只读说明；服务器页面无原生写控件；安全路径（encodeURIComponent）、写请求头
   （X-CSRF-Token / Idempotency-Key / app-can-write）、动作白名单请求体、盘点差额与
-  调整后推导、错误码中文白名单、计划状态（UNKNOWN/NEEDS_REVIEW 不伪装成功）、
+  调整后推导、错误码中文白名单、计划状态（unknown/needs_review 不伪装成功）、
   先减后增排序、缺成本不阻断语义。
 - 源码级安全：不使用 ``innerHTML`` 等 HTML 拼接；无外部 URL；UI 字符串（含中文的
   字面量）不含 ``quantity_delta`` / ``movement`` 等内部词；模块顶层无 DOM 副作用。
@@ -412,14 +412,22 @@ out.qtyWord = { up: m.qtyWord(5), down: m.qtyWord(-3), zero: m.qtyWord(0) };
 const t = new Date(2026, 8, 7, 12, 30, 5);
 out.clock = { ok: m.fmtClock(t.toISOString()), bad: m.fmtClock("not-a-date") };
 
-// ---- 中文业务语义映射（白名单；未知不伪造） ----
+// ---- 中文业务语义映射（冻结 lowercase token；未知不伪造） ----
+// MovementType.value（S5-01A）：initial / receipt / manual_adjustment /
+// stocktake_adjustment / sku_reclassify_out / sku_reclassify_in
 out.movements = {
-  initial: m.movementTypeZh("INITIAL"),
-  receipt: m.movementTypeZh("RECEIPT"),
-  manual: m.movementTypeZh("MANUAL_ADJUSTMENT"),
-  out: m.movementTypeZh("RECLASSIFY_OUT"),
-  into: m.movementTypeZh("RECLASSIFY_IN"),
-  stocktake: m.movementTypeZh("STOCKTAKE"),
+  initial: m.movementTypeZh("initial"),
+  receipt: m.movementTypeZh("receipt"),
+  manual: m.movementTypeZh("manual_adjustment"),
+  stocktake: m.movementTypeZh("stocktake_adjustment"),
+  out: m.movementTypeZh("sku_reclassify_out"),
+  into: m.movementTypeZh("sku_reclassify_in"),
+  // 旧大写/错名一律不伪装翻译
+  oldUpperInitial: m.movementTypeZh("INITIAL"),
+  oldUpperReceipt: m.movementTypeZh("RECEIPT"),
+  oldManual: m.movementTypeZh("MANUAL_ADJUSTMENT"),
+  oldStocktake: m.movementTypeZh("STOCKTAKE"),
+  oldReclassifyOut: m.movementTypeZh("RECLASSIFY_OUT"),
   unknown: m.movementTypeZh("SOME_NEW_TYPE"),
   nonText: m.movementTypeZh(42),
 };
@@ -452,31 +460,44 @@ out.err = {
   reasonMissing: m.errorReason({ error: {} }),
 };
 
-// ---- 计划状态：只有 SUCCEEDED 才算成功；UNKNOWN / NEEDS_REVIEW 不伪装 ----
+// ---- 计划状态：冻结 lowercase token；只有 succeeded 才算成功；
+// unknown / needs_review / failed / blocked 需要人工关注（不伪装成功） ----
+// ReallocationStatus.value（S5-02A）：draft / approved / decreasing / increasing /
+// succeeded / unknown / failed / needs_review；blocked 为渠道计划外部事实兼容项。
 out.plan = {
-  succeeded: m.planStatusZh("SUCCEEDED"),
-  decreasing: m.planStatusZh("DECREASING"),
-  unknown: m.planStatusZh("UNKNOWN"),
-  needsReview: m.planStatusZh("NEEDS_REVIEW"),
-  failed: m.planStatusZh("FAILED"),
-  draft: m.planStatusZh("DRAFT"),
+  draft: m.planStatusZh("draft"),
+  approved: m.planStatusZh("approved"),
+  decreasing: m.planStatusZh("decreasing"),
+  increasing: m.planStatusZh("increasing"),
+  succeeded: m.planStatusZh("succeeded"),
+  unknown: m.planStatusZh("unknown"),
+  failed: m.planStatusZh("failed"),
+  needsReview: m.planStatusZh("needs_review"),
+  blocked: m.planStatusZh("blocked"),
+  // 旧大写/多余 token 一律不伪装翻译
+  upperSucceeded: m.planStatusZh("SUCCEEDED"),
+  upperUnknown: m.planStatusZh("UNKNOWN"),
+  upperNeedsReview: m.planStatusZh("NEEDS_REVIEW"),
+  queued: m.planStatusZh("queued"),
   bogus: m.planStatusZh("BOGUS"),
   nonText: m.planStatusZh(7),
 };
 out.planTone = {
-  succeeded: m.planTone("SUCCEEDED"),
-  unknown: m.planTone("UNKNOWN"),
-  needsReview: m.planTone("NEEDS_REVIEW"),
-  failed: m.planTone("FAILED"),
-  running: m.planTone("INCREASING"),
+  succeeded: m.planTone("succeeded"),
+  unknown: m.planTone("unknown"),
+  needsReview: m.planTone("needs_review"),
+  failed: m.planTone("failed"),
+  running: m.planTone("increasing"),
+  approved: m.planTone("approved"),
+  blocked: m.planTone("blocked"),
 };
 out.attention = {
-  unknown: m.planNeedsAttention("UNKNOWN"),
-  needsReview: m.planNeedsAttention("NEEDS_REVIEW"),
-  failed: m.planNeedsAttention("FAILED"),
-  blocked: m.planNeedsAttention("BLOCKED"),
-  succeeded: m.planNeedsAttention("SUCCEEDED"),
-  running: m.planNeedsAttention("DECREASING"),
+  unknown: m.planNeedsAttention("unknown"),
+  needsReview: m.planNeedsAttention("needs_review"),
+  failed: m.planNeedsAttention("failed"),
+  blocked: m.planNeedsAttention("blocked"),
+  succeeded: m.planNeedsAttention("succeeded"),
+  running: m.planNeedsAttention("decreasing"),
 };
 
 // ---- 渲染授权：写入口以 canWrite 为前提（Viewer 恒空）；服务端能力只减不放行 ----
@@ -488,7 +509,7 @@ out.renderable = {
   writerDisallowIssue: m.allowedSkuActions(true, { receive: true, issue: false }),
 };
 
-// ---- 行级增量与先减后增审核 ----
+// ---- 行级增量与先减后增审核（含 UNKNOWN 安全占用边界预检） ----
 out.rowDelta = {
   dec: m.rowDelta(10, 4),
   inc: m.rowDelta(3, 8),
@@ -496,27 +517,53 @@ out.rowDelta = {
   invalidNeg: m.rowDelta(5, -1),
   invalidFloat: m.rowDelta(5, 1.5),
 };
-const rows = [
+// 目标合计（confirmed）为 25：减 8 / 增 6 / 不变 7 / 增 4。
+const noUnknownRows = [
   { account: { channel_account_key: "ml-2" }, label: "Tienda B",
-    current: 12, target: 4 },   // 减 8
+    current: 12, target: 4 },
   { account: { channel_account_key: "ml-1" }, label: "Tienda A",
-    current: 3, target: 9 },    // 增 6
+    current: 3, target: 9 },
   { account: { channel_account_key: "ml-3" }, label: "Tienda C",
-    current: 7, target: 7 },    // 不变（应被忽略）
+    current: 7, target: 7 },
   { account: { channel_account_key: "ml-4" }, label: "Tienda D",
-    current: 1, target: 5 },    // 增 4
+    current: 1, target: 5 },
 ];
-const review = m.reallocationReview(rows, 30);
-const overReview = m.reallocationReview(rows, 20);
+// 同上，但两账号携带现存不确定占用（5 + 3 = 8；另一账号缺字段按 0）。
+const unknownRows = [
+  { account: { channel_account_key: "ml-2", unknown_exposure_quantity: 5 },
+    label: "Tienda B", current: 12, target: 4 },
+  { account: { channel_account_key: "ml-1", unknown_exposure_quantity: 3 },
+    label: "Tienda A", current: 3, target: 9 },
+  { account: { channel_account_key: "ml-3", unknown_exposure_quantity: 0 },
+    label: "Tienda C", current: 7, target: 7 },
+  { account: { channel_account_key: "ml-4" }, label: "Tienda D",
+    current: 1, target: 5 },
+];
+const baseReview = m.reallocationReview(noUnknownRows, 30);       // 25 <= 30 → 通过
+const tightReview = m.reallocationReview(unknownRows, 33);        // 25 + 8 <= 33 → 通过
+const unknownOverReview = m.reallocationReview(unknownRows, 30);  // 25 + 8 > 30 → 禁止
+const targetOverReview = m.reallocationReview(noUnknownRows, 20); // 25 > 20 → 禁止
+const badNegUnknown = m.reallocationReview(
+  [{ account: { channel_account_key: "ml-1", unknown_exposure_quantity: -1 },
+     label: "A", current: 1, target: 1 }], 10);
+const badFloatUnknown = m.reallocationReview(
+  [{ account: { channel_account_key: "ml-1", unknown_exposure_quantity: 1.5 },
+     label: "A", current: 1, target: 1 }], 10);
 out.review = {
-  ok: review.ok,
-  kinds: review.ordered.map((s) => s.kind).join(","),
-  decTotal: review.decrease,
-  incTotal: review.increase,
-  targetSum: review.targetSum,
-  over: overReview.ok && overReview.over,
-  overMsg: overReview.message,
+  ok: baseReview.ok,
+  kinds: baseReview.ordered.map((s) => s.kind).join(","),
+  decTotal: baseReview.decrease,
+  incTotal: baseReview.increase,
+  targetSum: baseReview.targetSum,
+  unknownZero: baseReview.unknownExposureTotal,
+  unknownTotal: tightReview.unknownExposureTotal,
   empty: m.reallocationReview([], 10),
+  tightOk: tightReview.ok && !tightReview.over,
+  unknownOver: unknownOverReview.ok && unknownOverReview.over,
+  unknownOverMsg: unknownOverReview.message,
+  targetOver: targetOverReview.over,
+  badNeg: badNegUnknown.ok,
+  badFloat: badFloatUnknown.ok,
 };
 out.reviewBad = {
   neg: m.reallocationReview([{ account: {}, label: "x", current: 5,
@@ -717,11 +764,12 @@ def test_inventory_js_action_whitelist_includes_all_ops() -> None:
 
 
 def test_inventory_js_no_fabricated_success_for_unknown() -> None:
-    """UNKNOWN / NEEDS_REVIEW 等状态只作警示展示，绝不当作成功（源码级证据）。"""
+    """unknown / needs_review 等状态只作警示展示，绝不当作成功（源码级证据）。"""
     src = _code_only()
-    assert "SUCCEEDED" in src
+    assert '"succeeded"' in src
+    assert '"unknown"' in src and '"needs_review"' in src
     assert "planNeedsAttention(status)" in src
-    # 只有 SUCCEEDED 分支描述“完成”
+    # 只有 succeeded 分支描述“完成”
     assert "重分配已完成" in src
     assert "当前不视为成功" in src
     assert "需人工核对渠道侧结果" in src
@@ -771,11 +819,19 @@ def test_js_number_and_clock_format(facts: dict[str, Any]) -> None:
 
 def test_js_movement_and_status_zh_maps(facts: dict[str, Any]) -> None:
     mv = facts["movements"]
+    # 冻结 token（lowercase）全部映射且非空：initial / receipt / manual_adjustment /
+    # stocktake_adjustment / sku_reclassify_out / sku_reclassify_in
     assert mv["initial"] == "期初"
     assert mv["receipt"] == "商品入库"
     assert mv["manual"] == "手动调整"
-    assert mv["out"] == "重分类转出" and mv["into"] == "重分类转入"
     assert mv["stocktake"] == "库存盘点"
+    assert mv["out"] == "重分类转出" and mv["into"] == "重分类转入"
+    for key in ("initial", "receipt", "manual", "stocktake", "out", "into"):
+        assert mv[key] is not None, key
+    # 旧大写 / 错名 token 一律不伪装翻译（返回 null）
+    for key in ("oldUpperInitial", "oldUpperReceipt", "oldManual",
+                "oldStocktake", "oldReclassifyOut"):
+        assert mv[key] is None, key
     # 未知 token 不伪造翻译
     assert mv["unknown"] is None and mv["nonText"] is None
     ps = facts["productStatus"]
@@ -803,17 +859,31 @@ def test_js_api_error_zh_whitelist(facts: dict[str, Any]) -> None:
 
 def test_js_plan_status_honest(facts: dict[str, Any]) -> None:
     p = facts["plan"]
-    assert p["succeeded"] == "成功"
-    assert p["decreasing"] == "执行中 · 先减"
-    assert p["unknown"] == "状态未知"
-    assert p["needsReview"] == "需人工复核"
-    assert p["failed"] == "失败（原占用保留）"
-    assert p["draft"] == "草稿"
-    assert p["bogus"] is None and p["nonText"] is None
+    # 冻结 token（lowercase）全部映射且非空：draft / approved / decreasing /
+    # increasing / succeeded / unknown / failed / needs_review（+ blocked 兼容）
+    expected = {
+        "draft": "草稿",
+        "approved": "已批准 · 等待后台推进",
+        "decreasing": "执行中 · 先减",
+        "increasing": "执行中 · 后增",
+        "succeeded": "成功",
+        "unknown": "状态未知",
+        "failed": "失败（原占用保留）",
+        "needsReview": "需人工复核",
+        "blocked": "BLOCKED · 库存不足",
+    }
+    for key, zh in expected.items():
+        assert p[key] == zh, key
+    # 旧大写 / 多余 token 一律不伪装翻译（返回 null）
+    for key in ("upperSucceeded", "upperUnknown", "upperNeedsReview",
+                "queued", "bogus"):
+        assert p[key] is None, key
+    assert p["nonText"] is None
     tone = facts["planTone"]
     assert tone["succeeded"] == "ok"
     assert tone["unknown"] == "risk" and tone["needsReview"] == "risk"
     assert tone["failed"] == "err" and tone["running"] == "warn"
+    assert tone["approved"] == "neutral" and tone["blocked"] == "err"
     att = facts["attention"]
     assert att["unknown"] is True and att["needsReview"] is True
     assert att["failed"] is True and att["blocked"] is True
@@ -844,8 +914,19 @@ def test_js_row_delta_and_reallocation_review(facts: dict[str, Any]) -> None:
     assert rv["decTotal"] == 8 and rv["incTotal"] == 10
     assert rv["targetSum"] == 25          # 12→4(4) 3→9(9) 7→7(7) 1→5(5)
     assert rv["empty"]["ok"] is False
-    # 目标合计超过总库存 → 明确提示（不提交）
-    assert rv["over"] is True and "总库存" in rv["overMsg"]
+    # 无 unknown 字段：按 0 兼容；有字段：合计如实返回
+    assert rv["unknownZero"] == 0
+    assert rv["unknownTotal"] == 8        # 5 + 3 + 0 + 缺失(0)
+    # 边界合法：目标确认合计 25 + 不确定占用 8 = 33 <= 总库存 33 → 允许
+    assert rv["tightOk"] is True
+    # 关键反例：确认目标合计未超总库存（25 <= 30），但加上 UNKNOWN 安全占用后
+    # 33 > 30 → over=true（UNKNOWN 不可释放，必须计入预检）
+    assert rv["unknownOver"] is True
+    assert "不确定占用" in rv["unknownOverMsg"]
+    # 仅确认目标合计超额 → 同样禁止
+    assert rv["targetOver"] is True
+    # 不确定占用非法值（负数 / 小数）→ review 失败，不静默归零
+    assert rv["badNeg"] is False and rv["badFloat"] is False
     bad = facts["reviewBad"]
     assert bad["neg"]["ok"] is False
 
