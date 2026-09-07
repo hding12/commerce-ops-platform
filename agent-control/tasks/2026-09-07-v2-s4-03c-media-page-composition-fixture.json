@@ -1,0 +1,43 @@
+{
+  "task_id": "2026-09-07-v2-s4-03c-media-page-composition-fixture",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-03c-media-page-composition-fixture",
+  "objective": "把商品图片管理页面与现有 MediaApiServices 整组装配，并提供只监听回环、全内存合成状态的真实浏览器验收 fixture。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/tests/test_media_web_composition.py",
+    "commerce-ops/tests/support/media_browser_fixture.py",
+    "commerce-ops/tests/test_media_browser_fixture.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s403c-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s403c-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s403c-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_media_web_composition.py commerce-ops/tests/test_media_browser_fixture.py commerce-ops/tests/test_media_pages.py commerce-ops/tests/test_media_frontend_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 设计 10/15.3、实施计划 S4-03、既有 Intake 浏览器 fixture、媒体 API/DTO 合同及已合并的页面/JS；不得修改冻结领域或 API 合同。",
+    "create_app 在 media_services=None 时继续整组关闭媒体 API 与媒体页面；合法 MediaApiServices 注入时同时挂载 media page router 与五个媒体 API router，杜绝页面/API 半启用。组合校验仍须在 FastAPI 构造与任何 include_router/mount 前 fail-closed；Intake/Media 独立性、安全中间件和根公开导出不变。",
+    "test_media_web_composition.py 增补页面整组开关、合法注入页面可达、Viewer 页面只读、非法组合构造前拒绝及 Intake+Media 共存回归；不得删除或放松既有断言。",
+    "新增 tests/support/media_browser_fixture.py：只使用内存、确定性合成 Product/Style/Variant/Gallery/Hero/Revision 状态和可解码本地图片 bytes；实现 MediaApiServices 六个最小 Protocol，使真实页面可完成 GET、Gallery 上传/读取、详情图 move/replace_at/set_ordered/apply_source_to_all 和 Hero 八动作。每次详情写递增并返回新的 source Revision；刷新可观察持久化后的内存状态。",
+    "fixture 必须提供至少 1 Product、1 Style、3 个活动 Variant、每 Variant 至少 3 张有序详情图、Gallery 多张素材、一个 READY Hero 版本和可创建 DRAFT；商品内容使用合成西语，界面仍为中文。",
+    "fixture 写服务必须遵循现有命令 DTO 与返回 DTO，不复制 Web 路由或生产 Application 代码；可在 Port 边界使用受控 fake。幂等键相同且载荷相同返回相同结果，载荷不同拒绝；source Revision 不匹配返回稳定 conflict。提供仅测试使用、受身份/CSRF 保护的 fail-next-detail 控制端点，以便真实浏览器验证乐观排序失败完整回滚；控制端点不得进入生产 app。",
+    "fixture 启动 CLI 只允许显式 127.0.0.1 或 ::1，默认端口 8878；回环缺身份头时仅由 fixture 包装注入可选演示 actor（viewer alice/editor bob/admin dana），非回环不注入。allowed_hosts/Origin/CSRF 必须支持带端口的真实浏览器同源写请求且不放松生产门禁。",
+    "test_media_browser_fixture.py 低层验证 fixture 的初始公开形状、可解码图片、详情动作后 Revision/顺序持久化、替换上传链路、apply-all、Hero create/bind/promote/clone/archive、幂等/冲突、fail-next 单次失败和 loopback-only；全部使用合成数据且不启动真实网络。",
+    "不得读取环境数据根、secrets、正式 state、真实图片或调用网络；fixture 构造零文件副作用。只生成一个 allowlist 提交并报告测试退出码、越界检查、风险与敏感路径声明。"
+  ]
+}
