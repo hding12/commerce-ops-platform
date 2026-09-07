@@ -14,8 +14,8 @@
   齐备、身份与创建审计一致、时间单调）/ delete（previous DRAFT + current=None）
   三种原子写入形状 fail-closed；``source_version_id`` 仅 clone；非终态
   ``MutationStatus.PENDING`` 拒绝出现在提交结果。
-- 服务固定顺序：Capability → 维护门禁 → 读取；Viewer / 维护只读在任何版本/
-  上下文读取前被拒（内容 no-op 同样拦截）。
+- 服务固定顺序：Capability → 维护门禁 → 幂等预检 → 读取；Viewer / 维护只读在
+  任何版本/上下文读取与预检前被拒（内容 no-op 同样拦截）。
 - 八动作成功路径：CREATE 空 DRAFT（调用方给定 id/name，时间为注入时钟）；
   CLONE 只接受 READY/ARCHIVED 来源；RENAME/SET/REMOVE 走 CAS save；PROMOTE
   从 Product context 读完整活动 variant 集合；ARCHIVE 只 READY；DELETE 只删
@@ -27,9 +27,17 @@
 - 重复请求透传：同一命令两次执行重建**相同** HeroMutationRequest 并恰一次/
   恰两次交给提交器；提交器返回 replayed 时结果投影 ``replayed=True`` 且只含
   安全身份。
+- 规范请求指纹：八动作各自稳定、载荷差异敏感；同命令不同 request_id / actor /
+  idempotency key / mutation_id / 时钟指纹不变；只含用户动作语义（独立镜像
+  派生比对）；探测与后续请求携带同一已计算指纹；指纹格式严格小写 64 hex。
+- 幂等预检：门禁后恰一次 ``resolve_replay``；promote/archive/delete 等八动作在
+  领域状态已变化（预检命中）时直接投影重放，版本/Product context/Blob/时钟/
+  execute 全部零调用；未命中才走既有八动作流程；错误身份/非终态/replayed=false
+  fail-closed；resolve_replay 自身稳定错误原样透传；capability/维护门禁前零预检。
+- 更新所有 submitter fake 到新 Protocol（``resolve_replay`` + ``execute``）。
 - 依赖违约：reader / product context / submitter / 时钟 返回类型或身份违约 →
   fail-closed 稳定错误。
-- 结果/错误脱敏：动态 id/名称/SHA/mutation_id 永不进入 ``repr``、公开错误与
+- 结果/错误脱敏：动态 id/名称/SHA/mutation_id/指纹永不进入 ``repr``、公开错误与
   ``to_public``。
 
 只使用内存对象与模块源码 AST 静态检查；不读取或写入任何正式 data root /
@@ -41,7 +49,10 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import hashlib
 import importlib
+import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -68,6 +79,7 @@ from commerce_ops.application.media.hero_service import (
     HeroMutationClock,
     HeroMutationCommand,
     HeroMutationRequest,
+    HeroMutationReplayRequest,
     HeroMutationResult,
     HeroMutationService,
     HeroMutationSubmitter,
@@ -89,6 +101,44 @@ T2 = T0 + dt.timedelta(seconds=2)
 
 PRODUCT_KEY = "bufandas-suaves"
 OTHER_PRODUCT = "poleras-algodon"
+
+#: 仅形状合法的指纹样本（服务 DTO 只做格式校验，不做语义比对）。
+FP_A = "a" * 64
+FP_B = "b" * 64
+
+_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def fingerprint_for(command: HeroMutationCommand) -> str:
+    """独立镜像文档合同：指纹 = 用户动作语义稳定紧凑 JSON 的 SHA-256。
+
+    与实现同算法但独立书写，供校验派生值；只含 action/product/version 与动作
+    允许载荷，不含 request_id/actor/idempotency key/mutation_id/时间/快照。
+    """
+    action = command.action
+    semantic: dict[str, object] = {
+        "action": action.value,
+        "product_key": command.product_key,
+        "hero_version_id": command.hero_version_id,
+    }
+    if action in (HeroMutationAction.CREATE_DRAFT,
+                  HeroMutationAction.CLONE_DRAFT,
+                  HeroMutationAction.RENAME_DRAFT):
+        assert command.version_name is not None
+        semantic["version_name"] = command.version_name
+    if action is HeroMutationAction.CLONE_DRAFT:
+        semantic["source_version_id"] = command.source_version_id
+    if action is HeroMutationAction.SET_BINDING:
+        assert command.binding is not None
+        semantic["binding"] = {
+            "variant_id": command.binding.variant_id,
+            "sha256": command.binding.sha256,
+        }
+    if action is HeroMutationAction.REMOVE_BINDING:
+        semantic["variant_id"] = command.variant_id
+    canonical = json.dumps(semantic, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def sha(tag: int) -> str:
@@ -257,12 +307,23 @@ class FixedClock:
 
 
 class RecordingSubmitter:
-    """Hero 原子提交 fake：记录请求；内层返回预置结果/抛错。"""
+    """Hero 原子提交 fake：记录预检探测与 execute 请求；可注入重放命中/错误。"""
 
     def __init__(self, inner: Any = None) -> None:
         self.inner = inner
         self.requests: list[HeroMutationRequest] = []
+        self.probes: list[HeroMutationReplayRequest] = []
         self.error: Exception | None = None
+        self.replay_error: Exception | None = None
+        self.replay: HeroSubmitResult | None = None
+
+    def resolve_replay(
+        self, probe: HeroMutationReplayRequest,
+    ) -> HeroSubmitResult | None:
+        self.probes.append(probe)
+        if self.replay_error is not None:
+            raise self.replay_error
+        return self.replay
 
     def execute(self, request: HeroMutationRequest) -> HeroSubmitResult:
         self.requests.append(request)
@@ -271,6 +332,38 @@ class RecordingSubmitter:
         if self.inner is not None:
             return self.inner.execute(request)
         return applied_result(request)
+
+
+def replay_result(probe: HeroMutationReplayRequest) -> HeroSubmitResult:
+    """默认预检命中结果：completed、replayed=True，身份取自探测。"""
+    return HeroSubmitResult(
+        mutation_id=probe.mutation_id,
+        product_key=probe.product_key,
+        hero_version_id=probe.hero_version_id,
+        status=MutationStatus.COMPLETED,
+        replayed=True,
+    )
+
+
+class ReplayCapturer:
+    """resolve_replay 恒命中：记录探测并返回 APPLIED 重放；execute 绝不被调。
+
+    用于指纹/探测内容观察：预检命中后流程短路，不依赖任何领域状态。
+    """
+
+    def __init__(self) -> None:
+        self.probes: list[HeroMutationReplayRequest] = []
+        self.executes = 0
+
+    def resolve_replay(
+        self, probe: HeroMutationReplayRequest,
+    ) -> HeroSubmitResult | None:
+        self.probes.append(probe)
+        return replay_result(probe)
+
+    def execute(self, request: HeroMutationRequest) -> HeroSubmitResult:
+        self.executes += 1
+        raise AssertionError("a preflight hit must not reach execute")
 
 
 def applied_result(request: HeroMutationRequest) -> HeroSubmitResult:
@@ -374,6 +467,7 @@ def test_public_symbols_and_operation_token() -> None:
         "HeroMutationApplyStatus",
         "HeroMutationCommand",
         "HeroMutationRequest",
+        "HeroMutationReplayRequest",
         "HeroSubmitResult",
         "HeroMutationResult",
         "HeroMutationService",
@@ -647,10 +741,12 @@ def test_request_create_shape_and_source_rule() -> None:
         context=ctx(),
         previous=None,
         current=created,
+        request_fingerprint=FP_A,
     )
     assert request.previous is None
     assert request.current is created
     assert request.source_version_id is None
+    assert request.request_fingerprint == FP_A
     # create 不允许 previous 快照。
     with pytest.raises(InvalidArgumentError):
         HeroMutationRequest(
@@ -660,6 +756,7 @@ def test_request_create_shape_and_source_rule() -> None:
             context=ctx(),
             previous=draft(),
             current=created,
+            request_fingerprint=FP_A,
         )
     # create 的 current 必须是 DRAFT。
     ready = draft(bindings=(binding(),)).promote(
@@ -672,6 +769,7 @@ def test_request_create_shape_and_source_rule() -> None:
             context=ctx(),
             previous=None,
             current=ready,
+            request_fingerprint=FP_A,
         )
     # CLONE 必须带 source_version_id 且不同于 current 身份。
     cloned = draft(hero_version_id="hero-9002", bindings=(binding(),))
@@ -684,6 +782,7 @@ def test_request_create_shape_and_source_rule() -> None:
             previous=None,
             current=cloned,
             source_version_id=None,
+            request_fingerprint=FP_A,
         )
     with pytest.raises(InvalidArgumentError):
         HeroMutationRequest(
@@ -694,6 +793,7 @@ def test_request_create_shape_and_source_rule() -> None:
             previous=None,
             current=cloned,
             source_version_id="hero-9002",
+            request_fingerprint=FP_A,
         )
 
 
@@ -707,9 +807,11 @@ def test_request_save_shape_consistency() -> None:
         context=ctx(),
         previous=previous,
         current=renamed,
+        request_fingerprint=FP_A,
     )
     assert request.previous is previous
     assert request.current is renamed
+    assert request.request_fingerprint == FP_A
     # 身份/商品漂移 → fail-closed。
     with pytest.raises(InvalidStateError):
         HeroMutationRequest(
@@ -719,6 +821,7 @@ def test_request_save_shape_consistency() -> None:
             context=ctx(),
             previous=draft(),
             current=draft(hero_version_id="hero-9999"),
+            request_fingerprint=FP_A,
         )
     with pytest.raises(InvalidStateError):
         HeroMutationRequest(
@@ -728,6 +831,7 @@ def test_request_save_shape_consistency() -> None:
             context=ctx(),
             previous=previous,
             current=draft(product_key=OTHER_PRODUCT),
+            request_fingerprint=FP_A,
         )
     # 缺少 previous / current → fail-closed。
     with pytest.raises(InvalidArgumentError):
@@ -738,6 +842,7 @@ def test_request_save_shape_consistency() -> None:
             context=ctx(),
             previous=previous,
             current=None,
+            request_fingerprint=FP_A,
         )
 
 
@@ -750,9 +855,11 @@ def test_request_delete_shape_and_draft_only() -> None:
         context=ctx(),
         previous=draft_target,
         current=None,
+        request_fingerprint=FP_A,
     )
     assert request.previous is draft_target
     assert request.current is None
+    assert request.request_fingerprint == FP_A
     # delete 不允许 current。
     with pytest.raises(InvalidArgumentError):
         HeroMutationRequest(
@@ -762,6 +869,7 @@ def test_request_delete_shape_and_draft_only() -> None:
             context=ctx(),
             previous=draft_target,
             current=draft(),
+            request_fingerprint=FP_A,
         )
     # delete 只允许 DRAFT。
     with pytest.raises(InvalidStateError):
@@ -772,6 +880,7 @@ def test_request_delete_shape_and_draft_only() -> None:
             context=ctx(),
             previous=ready_v12(),
             current=None,
+            request_fingerprint=FP_A,
         )
 
 
@@ -784,6 +893,7 @@ def test_request_rejects_garbage_identity_and_pending_submit() -> None:
             context=ctx(),
             previous=draft(),
             current=draft(hero_version_id="hero-9999"),
+            request_fingerprint=FP_A,
         )
     assert exc.value.details["field"] == "mutation_id"
     # operation 必须严格等于冻结常数（不只是 token 形状合法）。
@@ -797,6 +907,7 @@ def test_request_rejects_garbage_identity_and_pending_submit() -> None:
                 context=ctx(),
                 previous=draft(),
                 current=draft(hero_version_id="hero-9001"),
+                request_fingerprint=FP_A,
             )
         assert exc.value.details["field"] == "operation"
         assert exc.value.details["reason"] == "operation_mismatch"
@@ -823,9 +934,32 @@ def test_request_requires_non_empty_idempotency_key() -> None:
             context=context_no_key,
             previous=draft(),
             current=draft(hero_version_id="hero-9001"),
+            request_fingerprint=FP_A,
         )
     assert exc.value.details["field"] == "idempotency_key"
     assert exc.value.details["reason"] == "idempotency_key_missing"
+
+
+def test_request_rejects_bad_fingerprint_shapes() -> None:
+    """请求 DTO 严格校验指纹：小写 64 位十六进制，其余形状一律 fail-closed。"""
+    base = dict(
+        mutation_id="mut-1",
+        operation=HERO_MUTATION_OPERATION,
+        action=HeroMutationAction.ARCHIVE,
+        context=ctx(),
+        previous=draft(),
+        current=draft(hero_version_id="hero-9001"),
+    )
+    for bad in (None, "", "f" * 63, "f" * 65, "F" * 64, "g" + "f" * 63,
+                "ab " + "0" * 62):
+        with pytest.raises(InvalidArgumentError) as exc:
+            HeroMutationRequest(**base, request_fingerprint=bad)
+        assert exc.value.details["field"] == "request_fingerprint"
+        assert exc.value.details["reason"] == "invalid_fingerprint"
+        if isinstance(bad, str) and bad:
+            assert bad not in repr(exc.value.to_public())
+    assert HeroMutationRequest(**base, request_fingerprint=FP_A).request_fingerprint \
+        == FP_A
 
 
 def test_reader_returning_different_identity_fails_closed() -> None:
@@ -850,9 +984,11 @@ def test_request_repr_redacted() -> None:
         context=ctx(),
         previous=previous,
         current=renamed,
+        request_fingerprint=FP_A,
     )
     assert "mut-secreto" not in repr(request)
     assert "Nombre_Privado" not in repr(request)
+    assert FP_A not in repr(request)
 
 
 # ---------------------------------------------------------------------------
@@ -870,6 +1006,7 @@ def test_viewer_is_denied_before_any_read() -> None:
     assert exc.value.details["reason"] == "product_write_required"
     assert fakes["reader"].calls == []
     assert fakes["contexts"].calls == []
+    assert fakes["submitter"].probes == []
     assert fakes["submitter"].requests == []
     assert fakes["gate"].calls == []
 
@@ -885,6 +1022,7 @@ def test_maintenance_read_only_is_enforced_before_any_read() -> None:
         service.execute(base_command(action=HeroMutationAction.ARCHIVE))
     assert exc.value.details["reason"] == "maintenance_read_only"
     assert fakes["reader"].calls == []
+    assert fakes["submitter"].probes == []
     assert fakes["submitter"].requests == []
     assert fakes["gate"].calls == [(ctx(), HERO_MUTATION_OPERATION)]
 
@@ -902,6 +1040,7 @@ def test_no_change_content_cannot_bypass_capability_or_gate() -> None:
         service.execute(base_command(action=HeroMutationAction.RENAME_DRAFT,
                                      version_name="首版主图"))
     assert fakes["reader"].calls == []
+    assert fakes["submitter"].probes == []
     assert fakes["submitter"].requests == []
 
 
@@ -1511,6 +1650,10 @@ def test_clock_failures_are_configuration_errors() -> None:
 
 def test_submitter_wrong_return_type_fails_closed() -> None:
     class BadSubmitter:
+        def resolve_replay(self, probe: HeroMutationReplayRequest
+                           ) -> HeroSubmitResult | None:
+            return None
+
         def execute(self, request: HeroMutationRequest) -> object:
             return "not-a-result"
 
@@ -1524,6 +1667,10 @@ def test_submitter_wrong_return_type_fails_closed() -> None:
 
 def test_submitter_identity_mismatch_fails_closed() -> None:
     class WrongIdentitySubmitter:
+        def resolve_replay(self, probe: HeroMutationReplayRequest
+                           ) -> HeroSubmitResult | None:
+            return None
+
         def execute(self, request: HeroMutationRequest) -> HeroSubmitResult:
             return HeroSubmitResult(
                 mutation_id="mut-otro",
@@ -1551,6 +1698,10 @@ def test_submitter_stable_errors_propagate_unwrapped() -> None:
     class ConflictSubmitter:
         def __init__(self) -> None:
             self.calls = 0
+
+        def resolve_replay(self, probe: HeroMutationReplayRequest
+                           ) -> HeroSubmitResult | None:
+            return None
 
         def execute(self, request: HeroMutationRequest) -> HeroSubmitResult:
             self.calls += 1
@@ -1584,6 +1735,10 @@ def test_repeated_identical_create_rebuilds_same_request() -> None:
     class ReplayingSubmitter:
         def __init__(self) -> None:
             self.count = 0
+
+        def resolve_replay(self, probe: HeroMutationReplayRequest
+                           ) -> HeroSubmitResult | None:
+            return None
 
         def execute(self, request: HeroMutationRequest) -> HeroSubmitResult:
             store.append(request)
@@ -1628,6 +1783,10 @@ def test_repeated_save_request_passthrough_replayed() -> None:
         def __init__(self) -> None:
             self.count = 0
 
+        def resolve_replay(self, probe: HeroMutationReplayRequest
+                           ) -> HeroSubmitResult | None:
+            return None
+
         def execute(self, request: HeroMutationRequest) -> HeroSubmitResult:
             store.append(request)
             self.count += 1
@@ -1662,6 +1821,10 @@ def test_repeated_save_request_passthrough_replayed() -> None:
 
 def test_needs_review_result_is_projected() -> None:
     class ReviewSubmitter:
+        def resolve_replay(self, probe: HeroMutationReplayRequest
+                           ) -> HeroSubmitResult | None:
+            return None
+
         def execute(self, request: HeroMutationRequest) -> HeroSubmitResult:
             return HeroSubmitResult(
                 mutation_id=request.mutation_id,
@@ -1680,6 +1843,433 @@ def test_needs_review_result_is_projected() -> None:
     assert result.status is HeroMutationApplyStatus.NEEDS_REVIEW
     assert result.replayed is True
     assert result.mutation_id == "mut-hero-0001"
+
+
+# ---------------------------------------------------------------------------
+# 规范请求指纹：八动作稳定、载荷差异敏感、不含运行态/时间/身份
+# ---------------------------------------------------------------------------
+
+
+def replayable_commands() -> list[tuple[str, HeroMutationCommand]]:
+    """八动作各一条合法命令（探测短路，不依赖任何领域状态）。"""
+    return [
+        ("create_draft",
+         base_command(action=HeroMutationAction.CREATE_DRAFT,
+                      hero_version_id="hero-nuevo", version_name="Nuevo")),
+        ("clone_draft",
+         base_command(action=HeroMutationAction.CLONE_DRAFT,
+                      hero_version_id="hero-copia",
+                      source_version_id="hero-origen", version_name="Copia")),
+        ("rename_draft",
+         base_command(action=HeroMutationAction.RENAME_DRAFT,
+                      version_name="Nuevo_Nombre")),
+        ("set_binding",
+         base_command(action=HeroMutationAction.SET_BINDING,
+                      binding=binding("v1", 3))),
+        ("remove_binding",
+         base_command(action=HeroMutationAction.REMOVE_BINDING,
+                      variant_id="v1")),
+        ("promote", base_command(action=HeroMutationAction.PROMOTE)),
+        ("archive", base_command(action=HeroMutationAction.ARCHIVE)),
+        ("delete_draft", base_command(action=HeroMutationAction.DELETE_DRAFT)),
+    ]
+
+
+def captured_probe(command: HeroMutationCommand) -> HeroMutationReplayRequest:
+    """以恒命中提交器执行一次，返回记录下的唯一预检探测。"""
+    capturer = ReplayCapturer()
+    service, _fakes = build_ports(submitter=capturer)
+    result = service.execute(command)
+    assert result.replayed is True
+    assert len(capturer.probes) == 1
+    return capturer.probes[0]
+
+
+def test_eight_action_fingerprints_match_canonical_semantics() -> None:
+    """八动作指纹稳定且等于独立镜像派生的规范值（只含用户动作语义）。"""
+    for _name, command in replayable_commands():
+        probe = captured_probe(command)
+        assert _FINGERPRINT_RE.fullmatch(probe.request_fingerprint) is not None
+        assert probe.request_fingerprint == fingerprint_for(command)
+        # 指纹永远不进入探测 repr / 错误正文。
+        assert probe.request_fingerprint not in repr(probe)
+
+
+def test_fingerprint_ignores_runtime_request_id_actor_key_time_and_mutation() -> None:
+    """同语义命令：request_id / actor / idempotency key / mutation_id / 时钟变化
+    指纹完全不变；只依赖动作语义。"""
+    def build(*, context: ExecutionContext | None = None,
+              mutation_id: str = "mut-1", clock: FixedClock | None = None,
+              ) -> str:
+        command = base_command(
+            action=HeroMutationAction.CREATE_DRAFT,
+            context=context,
+            mutation_id=mutation_id,
+            hero_version_id="hero-nuevo",
+            version_name="Borrador_1")
+        capturer = ReplayCapturer()
+        service, _fakes = build_ports(
+            submitter=capturer,
+            clock=clock if clock is not None else FixedClock([T1]))
+        service.execute(command)
+        assert len(capturer.probes) == 1
+        return capturer.probes[0].request_fingerprint
+
+    base_fp = build()
+    assert _FINGERPRINT_RE.fullmatch(base_fp) is not None
+    assert base_fp == build(context=ctx(request_id="req-otro-9999"))
+    assert base_fp == build(context=ctx(actor="bob"))
+    assert base_fp == build(context=ctx(idempotency_key="idem-otra"))
+    assert base_fp == build(mutation_id="mut-9999")
+    assert base_fp == build(clock=FixedClock([T0]))
+    assert base_fp == fingerprint_for(
+        base_command(action=HeroMutationAction.CREATE_DRAFT,
+                     hero_version_id="hero-nuevo",
+                     version_name="Borrador_1"))
+
+
+def test_fingerprint_differs_when_user_semantics_change() -> None:
+    """任一用户语义维度的差异都必须产生不同指纹（载荷差异敏感）。"""
+    pairs: list[tuple[HeroMutationCommand, HeroMutationCommand]] = [
+        # 改名载荷
+        (base_command(action=HeroMutationAction.RENAME_DRAFT,
+                      version_name="A_Nombre"),
+         base_command(action=HeroMutationAction.RENAME_DRAFT,
+                      version_name="B_Nombre")),
+        # CLONE 来源身份
+        (base_command(action=HeroMutationAction.CLONE_DRAFT,
+                      source_version_id="hero-origen-1",
+                      version_name="Copia"),
+         base_command(action=HeroMutationAction.CLONE_DRAFT,
+                      source_version_id="hero-origen-2",
+                      version_name="Copia")),
+        # 绑定 SHA 差异
+        (base_command(action=HeroMutationAction.SET_BINDING,
+                      binding=binding("v1", 1)),
+         base_command(action=HeroMutationAction.SET_BINDING,
+                      binding=binding("v1", 2))),
+        # 绑定 variant 差异
+        (base_command(action=HeroMutationAction.SET_BINDING,
+                      binding=binding("v1", 3)),
+         base_command(action=HeroMutationAction.SET_BINDING,
+                      binding=binding("v2", 3))),
+        # 解绑 variant 差异
+        (base_command(action=HeroMutationAction.REMOVE_BINDING,
+                      variant_id="v1"),
+         base_command(action=HeroMutationAction.REMOVE_BINDING,
+                      variant_id="v2")),
+        # 商品差异
+        (base_command(action=HeroMutationAction.ARCHIVE,
+                      product_key=PRODUCT_KEY),
+         base_command(action=HeroMutationAction.ARCHIVE,
+                      product_key=OTHER_PRODUCT)),
+        # 版本身份差异
+        (base_command(action=HeroMutationAction.ARCHIVE,
+                      hero_version_id="hero-9001"),
+         base_command(action=HeroMutationAction.ARCHIVE,
+                      hero_version_id="hero-9002")),
+        # 动作差异（同商品/版本，无载荷）
+        (base_command(action=HeroMutationAction.ARCHIVE),
+         base_command(action=HeroMutationAction.DELETE_DRAFT)),
+    ]
+    for left, right in pairs:
+        left_fp = captured_probe(left).request_fingerprint
+        right_fp = captured_probe(right).request_fingerprint
+        assert left_fp != right_fp
+        assert left_fp == fingerprint_for(left)
+        assert right_fp == fingerprint_for(right)
+
+
+def test_preflight_probe_carries_command_identity_and_redaction() -> None:
+    """探测携带命令同一身份/上下文/operation/指纹；repr 恒脱敏。"""
+    command = base_command(
+        action=HeroMutationAction.RENAME_DRAFT,
+        mutation_id="mut-probe-secreto",
+        version_name="Nombre_Privado")
+    probe = captured_probe(command)
+    assert probe.mutation_id == command.mutation_id
+    assert probe.action is command.action
+    assert probe.operation == HERO_MUTATION_OPERATION
+    assert probe.product_key == command.product_key
+    assert probe.hero_version_id == command.hero_version_id
+    assert probe.context is command.context
+    assert probe.request_fingerprint == fingerprint_for(command)
+    assert repr(probe) == "HeroMutationReplayRequest(<redacted>)"
+    assert "mut-probe-secreto" not in repr(probe)
+    assert "Nombre_Privado" not in repr(probe)
+
+
+def test_replay_probe_dto_fails_closed_on_bad_shapes() -> None:
+    """探测 DTO 独立严格校验：身份/operation/幂等键/指纹形状 fail-closed。"""
+    base = dict(
+        mutation_id="mut-1",
+        operation=HERO_MUTATION_OPERATION,
+        action=HeroMutationAction.ARCHIVE,
+        context=ctx(),
+        product_key=PRODUCT_KEY,
+        hero_version_id="hero-9001",
+        request_fingerprint=FP_A,
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        HeroMutationReplayRequest(**dict(base, request_fingerprint=None))
+    assert exc.value.details["reason"] == "invalid_fingerprint"
+    for bad in ("", "f" * 63, "f" * 65, "F" * 64, "g" + "f" * 63):
+        with pytest.raises(InvalidArgumentError) as exc:
+            HeroMutationReplayRequest(**dict(base, request_fingerprint=bad))
+        assert exc.value.details["field"] == "request_fingerprint"
+        if bad:
+            assert bad not in repr(exc.value.to_public())
+    with pytest.raises(InvalidArgumentError) as exc:
+        HeroMutationReplayRequest(**dict(base, operation="media.detail.update"))
+    assert exc.value.details["reason"] == "operation_mismatch"
+    with pytest.raises(InvalidArgumentError) as exc:
+        HeroMutationReplayRequest(**dict(base, action="reorder"))
+    assert exc.value.details["reason"] == "unknown_action"
+    with pytest.raises(InvalidArgumentError) as exc:
+        HeroMutationReplayRequest(
+            **dict(base, context=ctx(idempotency_key=None)))
+    assert exc.value.details["reason"] == "idempotency_key_missing"
+    with pytest.raises(InvalidArgumentError) as exc:
+        HeroMutationReplayRequest(**dict(base, mutation_id=""))
+    assert exc.value.details["field"] == "mutation_id"
+    with pytest.raises(InvalidArgumentError) as exc:
+        HeroMutationReplayRequest(**dict(base, product_key=""))
+    assert exc.value.details["field"] == "product_key"
+    with pytest.raises(InvalidArgumentError) as exc:
+        HeroMutationReplayRequest(**dict(base, hero_version_id=""))
+    assert exc.value.details["field"] == "hero_version_id"
+    parsed = HeroMutationReplayRequest(**base)
+    assert parsed.request_fingerprint == FP_A
+
+
+# ---------------------------------------------------------------------------
+# 幂等预检：命中直接重放 / 未命中原流程 / fail-closed
+# ---------------------------------------------------------------------------
+
+
+def test_preflight_hit_short_circuits_every_action_with_zero_io() -> None:
+    """八动作预检命中：直接投影重放，版本/Product context/Blob/时钟/execute 全部
+    零调用（领域状态不可读也无需读取）。"""
+    for _name, command in replayable_commands():
+        capturer = ReplayCapturer()
+        service, fakes = build_ports(submitter=capturer,
+                                     clock=FixedClock([]))
+        result = service.execute(command)
+        assert result.status is HeroMutationApplyStatus.APPLIED
+        assert result.replayed is True
+        assert result.mutation_id == command.mutation_id
+        assert result.product_key == command.product_key
+        assert result.hero_version_id == command.hero_version_id
+        assert len(capturer.probes) == 1
+        assert capturer.executes == 0
+        assert fakes["reader"].calls == []
+        assert fakes["contexts"].calls == []
+        assert fakes["blobs"].checked == []
+        assert fakes["clock"].calls == []
+
+
+def test_preflight_replays_promote_archive_delete_after_state_change() -> None:
+    """promote/archive/delete 在领域状态已变化（原流程必错）时由预检直接重放。"""
+    cases: list[tuple[str, HeroMutationAction, dict[str, HeroVersion]]] = [
+        # 已 READY：原流程会抛 promote_requires_draft。
+        ("promote", HeroMutationAction.PROMOTE,
+         {"hero-9001": ready_v12()}),
+        # 已是 DRAFT：原流程会抛 archive_requires_ready。
+        ("archive", HeroMutationAction.ARCHIVE,
+         {"hero-9001": draft()}),
+        # 目标已不存在：原流程会抛 NotFoundError。
+        ("delete", HeroMutationAction.DELETE_DRAFT, {}),
+    ]
+    for _case, action, state in cases:
+        capturer = ReplayCapturer()
+        service, fakes = build_ports(versions=state, submitter=capturer,
+                                     clock=FixedClock([]))
+        command = base_command(action=action)
+        result = service.execute(command)
+        assert result.status is HeroMutationApplyStatus.APPLIED
+        assert result.replayed is True
+        assert len(capturer.probes) == 1
+        assert capturer.executes == 0
+        assert fakes["reader"].calls == []
+        assert fakes["contexts"].calls == []
+        assert fakes["blobs"].checked == []
+        assert fakes["clock"].calls == []
+
+
+def test_preflight_replay_projects_needs_review() -> None:
+    """预检命中 needs_review 终态 → NEEDS_REVIEW 投影（replayed=True）。"""
+    class ReviewHit:
+        def resolve_replay(self, probe: HeroMutationReplayRequest
+                           ) -> HeroSubmitResult | None:
+            return HeroSubmitResult(
+                mutation_id=probe.mutation_id,
+                product_key=probe.product_key,
+                hero_version_id=probe.hero_version_id,
+                status=MutationStatus.NEEDS_REVIEW,
+                replayed=True,
+            )
+
+        def execute(self, request: HeroMutationRequest) -> HeroSubmitResult:
+            raise AssertionError("execute must not be called on replay hit")
+
+    service, fakes = build_ports(submitter=ReviewHit(), clock=FixedClock([]))
+    command = base_command(action=HeroMutationAction.ARCHIVE,
+                           mutation_id="mut-arch-r")
+    result = service.execute(command)
+    assert result.status is HeroMutationApplyStatus.NEEDS_REVIEW
+    assert result.replayed is True
+    assert result.mutation_id == "mut-arch-r"
+    assert fakes["reader"].calls == []
+    assert fakes["clock"].calls == []
+
+
+def test_preflight_replay_fails_closed_on_invalid_returns() -> None:
+    """预检返回类型/身份/终态违约一律 fail-closed（不回显动态身份）。"""
+    def run(resolve: Any) -> None:
+        class Hit:
+            def resolve_replay(self, probe: HeroMutationReplayRequest
+                               ) -> Any:
+                return resolve(probe)
+
+            def execute(self, request: HeroMutationRequest) -> Any:
+                raise AssertionError("execute must not be called")
+
+        service, fakes = build_ports(submitter=Hit(), clock=FixedClock([]))
+        with pytest.raises(InvalidStateError):
+            service.execute(base_command(action=HeroMutationAction.ARCHIVE,
+                                         mutation_id="mut-arch-x"))
+        assert fakes["reader"].calls == []
+        assert fakes["clock"].calls == []
+
+    # 返回类型违约。
+    run(lambda probe: "not-a-result")  # type: ignore[arg-type]
+    # mutation 身份漂移。
+    run(lambda probe: HeroSubmitResult(
+        mutation_id="mut-otro",
+        product_key=probe.product_key,
+        hero_version_id=probe.hero_version_id,
+        status=MutationStatus.COMPLETED,
+        replayed=True))
+    # product 身份漂移。
+    run(lambda probe: HeroSubmitResult(
+        mutation_id=probe.mutation_id,
+        product_key=OTHER_PRODUCT,
+        hero_version_id=probe.hero_version_id,
+        status=MutationStatus.COMPLETED,
+        replayed=True))
+    # version 身份漂移。
+    run(lambda probe: HeroSubmitResult(
+        mutation_id=probe.mutation_id,
+        product_key=probe.product_key,
+        hero_version_id="hero-otro",
+        status=MutationStatus.COMPLETED,
+        replayed=True))
+    # 预检返回未标记重放的结果 → fail-closed。
+    run(lambda probe: HeroSubmitResult(
+        mutation_id=probe.mutation_id,
+        product_key=probe.product_key,
+        hero_version_id=probe.hero_version_id,
+        status=MutationStatus.COMPLETED,
+        replayed=False))
+
+
+def test_preflight_replay_identity_drift_never_echoes_values() -> None:
+    """身份漂移错误的公开投影不回显漂移值。"""
+    class DriftHit:
+        def resolve_replay(self, probe: HeroMutationReplayRequest
+                           ) -> HeroSubmitResult | None:
+            return HeroSubmitResult(
+                mutation_id="mut-super-secreto",
+                product_key=probe.product_key,
+                hero_version_id=probe.hero_version_id,
+                status=MutationStatus.COMPLETED,
+                replayed=True,
+            )
+
+        def execute(self, request: HeroMutationRequest) -> HeroSubmitResult:
+            raise AssertionError("execute must not be called")
+
+    service, _fakes = build_ports(submitter=DriftHit(), clock=FixedClock([]))
+    with pytest.raises(InvalidStateError) as exc:
+        service.execute(base_command(action=HeroMutationAction.ARCHIVE,
+                                     mutation_id="mut-arch-y"))
+    assert exc.value.details["reason"] == "submitter_invalid"
+    assert "mut-super-secreto" not in repr(exc.value.to_public())
+
+
+def test_resolve_replay_stable_errors_propagate_unwrapped() -> None:
+    """resolve_replay 自身稳定错误原样透传；零版本读取、零 execute。"""
+    from commerce_ops.application.contracts import ConflictError
+
+    class ConflictResolver:
+        def resolve_replay(self, probe: HeroMutationReplayRequest
+                           ) -> HeroSubmitResult | None:
+            raise ConflictError(
+                "this mutation id is already used by a different request",
+                details={"reason": "duplicate_mutation_id"})
+
+        def execute(self, request: HeroMutationRequest) -> HeroSubmitResult:
+            raise AssertionError("execute must not be called")
+
+    service, fakes = build_ports(submitter=ConflictResolver(),
+                                 clock=FixedClock([]))
+    with pytest.raises(ConflictError) as exc:
+        service.execute(base_command(action=HeroMutationAction.ARCHIVE))
+    assert exc.value.details["reason"] == "duplicate_mutation_id"
+    assert fakes["reader"].calls == []
+    assert fakes["contexts"].calls == []
+    assert fakes["blobs"].checked == []
+    assert fakes["clock"].calls == []
+
+
+def test_preflight_miss_reuses_same_fingerprint_in_probe_and_request() -> None:
+    """未命中走既有流程：探测与提交请求携带同一已计算指纹；提交恰一次。"""
+    target = draft(version_name="Antiguo")
+    service, fakes = build_ports(versions={"hero-9001": target},
+                                 clock=FixedClock([T1]))
+    command = base_command(action=HeroMutationAction.RENAME_DRAFT,
+                           version_name="Nuevo_Nombre",
+                           mutation_id="mut-rename-p")
+    result = service.execute(command)
+    assert result.status is HeroMutationApplyStatus.APPLIED
+    assert result.replayed is False
+    submitter = fakes["submitter"]
+    assert len(submitter.probes) == 1
+    assert len(submitter.requests) == 1
+    assert submitter.probes[0].request_fingerprint \
+        == submitter.requests[0].request_fingerprint
+    assert submitter.requests[0].request_fingerprint \
+        == fingerprint_for(command)
+    # 未命中仍完整走原流程（读取目标、时钟一次、恰一次 execute）。
+    assert fakes["reader"].calls == ["hero-9001"]
+    assert fakes["contexts"].calls == []
+
+
+def test_preflight_runs_exactly_once_even_when_flow_fails() -> None:
+    """门禁通过后每次 execute 恰一次 resolve_replay（流程随后抛错也不例外）。"""
+    service, fakes = build_ports()
+    with pytest.raises(NotFoundError):
+        service.execute(base_command(action=HeroMutationAction.ARCHIVE))
+    assert len(fakes["submitter"].probes) == 1
+    assert fakes["submitter"].requests == []
+    assert fakes["reader"].calls == ["hero-9001"]
+
+
+def test_preflight_miss_no_change_is_still_zero_execute() -> None:
+    """未命中 + 内容 no-op：预检恰一次、execute 零调用（NO_CHANGE）。"""
+    service, fakes = build_ports(versions={"hero-9001": draft()},
+                                 clock=FixedClock([T1]))
+    result = service.execute(base_command(
+        action=HeroMutationAction.RENAME_DRAFT, version_name="首版主图"))
+    assert result.status is HeroMutationApplyStatus.NO_CHANGE
+    assert result.replayed is False
+    submitter = fakes["submitter"]
+    assert len(submitter.probes) == 1
+    assert len(submitter.requests) == 0
+    assert submitter.probes[0].request_fingerprint \
+        == fingerprint_for(base_command(
+            action=HeroMutationAction.RENAME_DRAFT,
+            version_name="首版主图"))
 
 
 # ---------------------------------------------------------------------------

@@ -18,36 +18,58 @@ Port。**本服务不生成任何 Product Revision**，不走 Product Revision �
   目标/来源 version identity 与动作载荷。
 - ``HeroMutationRequest``：不可变原子写入 DTO —— ``mutation_id`` / ``operation``
   / ``action`` / ``context`` / ``previous``（可空）/ ``current``（可空）/
-  ``source_version_id``（仅 clone）。以 ``previous/current`` 形状精确表达
+  ``source_version_id``（仅 clone）/ ``request_fingerprint``（服务从命令预计算
+  的规范指纹，同一值已用于预检探测）。以 ``previous/current`` 形状精确表达
   **create / save / delete** 三种写入（对应 Repository Port ``create_draft`` /
   CAS ``save`` / CAS ``delete_draft``）。不含 Product Revision、路径、bytes、
   Repository 或异常对象。
+- ``HeroMutationReplayRequest``：**幂等预检**最小探测 DTO（不含任何带时间快照
+  或内容正文）：``mutation_id`` / ``operation`` / ``action`` / ``context`` /
+  ``product_key`` / ``hero_version_id`` / ``request_fingerprint``。服务在每次
+  门禁后的 execute 中**恰一次**交提交器 ``resolve_replay`` 判定该请求此前是否
+  已产生终态。
 - ``HeroMutationSubmitter``：runtime_checkable 原子提交 Port（真实对象将由后续
-  Infrastructure 层实现，负责 SQLite 事务、幂等、CAS 与审计）；服务在内容确有
-  变化时**恰一次**调用它，NO_CHANGE 时零调用。
+  Infrastructure 层实现，负责 SQLite 事务、幂等、CAS 与审计）：``resolve_replay``
+  （幂等预检；命中返回既有终态结果，未命中返回 None）+ ``execute``（提交完整
+  ``HeroMutationRequest``）；服务在内容确有变化时**恰一次**调用 ``execute``，
+  NO_CHANGE 时零调用，预检命中时对版本/Product context/Blob/clock/execute
+  全部零调用。
 
 固定执行顺序（不可调换；服务**在任何读取前**检查 Capability 与维护写门禁，
 内容 no-op 同样必须先过门禁）：
 
 1. 命令类型检查 → ``Capability.PRODUCT_WRITE`` → 注入维护门禁
    ``require_write_allowed(context, HERO_MUTATION_OPERATION)``。
-2. 按动作经注入只读 Port 读取 **命令指定**的版本快照（不存在 → ``NotFoundError``；
+2. 从命令派生**规范请求指纹**（只含用户动作语义：action / product_key /
+   hero_version_id 与该动作允许的 version_name / source_version_id /
+   binding variant+sha / variant_id；**不含** request_id、actor、capabilities、
+   idempotency key、mutation_id、系统时间、previous/current 快照或任何运行态）
+   → 构造 ``HeroMutationReplayRequest`` 交 ``submitter.resolve_replay`` **恰一次**
+   **幂等预检**：命中（返回既有终态结果）→ 核验返回类型 / mutation/product /
+   version 身份 / 终态 / ``replayed=true`` 后直接投影返回（不读取版本、Product
+   context、Blob、时钟，也不调用 ``execute``）；未命中（None）→ 进入步骤 3。
+3. 按动作经注入只读 Port 读取 **命令指定**的版本快照（不存在 → ``NotFoundError``；
    属其他商品 → 稳定错误；版本读取是 CAS 的 ``previous`` 输入，服务从不读取
-   “current/default” 主图版本，幂等重放语义由提交器经 journal 判定）。
-3. 显式时钟只读一次（``created_at``/``updated_at``/``at``），纯领域方法负责全部
+   “current/default” 主图版本）。
+4. 显式时钟只读一次（``created_at``/``updated_at``/``at``），纯领域方法负责全部
    状态机校验（改名/绑定需 DRAFT、promote 需 DRAFT+覆盖、archive 需 READY、
    clone 需 READY/ARCHIVED —— 服务**绝不复制**这些规则，领域抛错直接透传）。
-4. SET_BINDING 经注入 Product context 查询确认商品存在、版本属于该商品、
+5. SET_BINDING 经注入 Product context 查询确认商品存在、版本属于该商品、
    绑定的 variant 当前有效活动，并经注入 ``MediaBlobRepository`` 确认 SHA 已存
    blob；PROMOTE 从 Product context 读取**完整当前活动 variant 集合**后调用
    ``HeroVersion.promote``。SET_BINDING 的上下文/Blob 核验发生在任何内容
    no-op 判定**之前**（同 SHA 的重复绑定也必须先通过核验才可能返回
    NO_CHANGE）。ARCHIVE/DELETE 不隐式下架渠道、不删除 Blob。
-5. 内容比较（改名同名 / 绑定同 variant+sha / 移除未绑定 variant，且 SET_BINDING
+6. 内容比较（改名同名 / 绑定同 variant+sha / 移除未绑定 variant，且 SET_BINDING
    已先通过上述上下文/Blob 核验）→ 显式 ``NO_CHANGE``（零提交）。
-6. 内容变化 → 重建同一形状的 ``HeroMutationRequest`` 交提交器恰一次；提交结果
-   投影只含安全身份（``mutation_id``/``product_key``/``hero_version_id``）、
-   action、状态与 ``replayed``，**不含** SHA/文件名/绑定正文。
+7. 内容变化 → 重建同一形状的 ``HeroMutationRequest``（携带同一已计算指纹）交
+   提交器恰一次；提交结果投影只含安全身份（``mutation_id``/``product_key``/
+   ``hero_version_id``）、action、状态与 ``replayed``，**不含** SHA/文件名/
+   绑定正文。
+
+指纹派生与提交器都不会从带时间快照反推语义，也不猜测指纹：指纹唯一权威来源
+是步骤 2 从命令的稳定紧凑键排序 JSON + SHA-256 派生的小写 64 位十六进制；探测
+与后续请求必须携带同一已计算值。
 
 错误使用既有 ``CommerceOpsError`` 稳定码；错误 message 为静态文本，details 只含
 固定 ``field``/``reason``，**不回显**版本名 / actor / variant_id / SHA / 身份 /
@@ -62,6 +84,8 @@ adapters / infrastructure / web / cli / worker / SQLite / 路径 / 环境变量 
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -134,6 +158,8 @@ _REASON_DEPENDENCY_INVALID: Final[str] = "dependency_invalid"
 _REASON_CLOCK_FAILURE: Final[str] = "clock_failure"
 _REASON_CLOCK_INVALID_TYPE: Final[str] = "clock_invalid_type"
 _REASON_CLOCK_NAIVE: Final[str] = "clock_naive"
+#: request_fingerprint 形状非法（非小写 64 位十六进制）。
+_REASON_FINGERPRINT_INVALID: Final[str] = "invalid_fingerprint"
 
 #: 固定公开 message（不含任何用户输入/内容；保持稳定便于消费方匹配）。
 _MSG_REQUEST_TYPE: Final[str] = "command must be a HeroMutationCommand"
@@ -181,10 +207,18 @@ _MSG_SUBMITTER_IDENTITY: Final[str] = \
     "the submitted mutation result identity does not match the command"
 _MSG_SUBMITTER_STATUS: Final[str] = \
     "the mutation submitter returned an unsupported terminal status"
+_MSG_SUBMITTER_REPLAY: Final[str] = \
+    "a resolved replay result must carry replayed=true"
+_MSG_FINGERPRINT_FORMAT: Final[str] = \
+    "request fingerprint must be 64 lowercase hex characters"
 _MSG_DELETE_NOT_DRAFT: Final[str] = \
     "only draft hero versions can be deleted"
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+#: 规范请求指纹格式：严格小写 64 位十六进制（与统一媒体账本 request_fingerprint
+#: DDL 约束一致；不接受大写/非 hex/长度漂移输入）。
+_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 # ---------------------------------------------------------------------------
@@ -305,10 +339,17 @@ class HeroProductContextQuery(Protocol):
 class HeroMutationSubmitter(Protocol):
     """Hero 版本原子提交 Port（真实对象由后续 Infrastructure 层实现）。
 
-    提交器负责 SQLite 事务、幂等（journal）、CAS 与审计；服务只在其判定内容
-    变化后**恰一次**调用 ``execute``，并把返回的终态结果投影为安全结果。提交器
-    抛出的稳定错误（冲突/幂等冲突等）原样透传，不在此包装或泄漏 repr。
+    提交器负责 SQLite 事务、幂等（journal）、CAS 与审计。服务在门禁后**恰一次**
+    调用 ``resolve_replay`` 做幂等预检：命中返回该请求此前已产生的既有终态结果
+    （``replayed=True``，供服务直接投影返回），未命中返回 None；随后只在内容
+    确有变化时**恰一次**调用 ``execute`` 提交完整请求。提交器抛出的稳定错误
+    （冲突/幂等冲突等）原样透传，不在此包装或泄漏 repr。
     """
+
+    def resolve_replay(
+        self, probe: "HeroMutationReplayRequest",
+    ) -> "HeroSubmitResult | None":
+        """幂等预检：该请求此前是否已产生终态；命中返回既有结果，否则 None。"""
 
     def execute(self, request: "HeroMutationRequest") -> "HeroSubmitResult":
         """执行一次已校验的 ``HeroMutationRequest``；返回终态提交结果。"""
@@ -396,6 +437,14 @@ def _clean_operation_token(value: object) -> str:
         raise _invalid("operation", _REASON_OPERATION_MISMATCH,
                        _MSG_OPERATION_MISMATCH)
     return token
+
+
+def _clean_fingerprint(value: object) -> str:
+    """规范请求指纹：严格小写 64 位十六进制（不回显输入正文）。"""
+    if not isinstance(value, str) or _FINGERPRINT_RE.fullmatch(value) is None:
+        raise _invalid("request_fingerprint", _REASON_FINGERPRINT_INVALID,
+                       _MSG_FINGERPRINT_FORMAT)
+    return value
 
 
 def _clean_identity_set(value: object, field: str) -> frozenset[str]:
@@ -631,7 +680,10 @@ class HeroMutationRequest:
       Web 层共用同一键语义）；
     - ``operation`` 必须**严格等于** ``HERO_MUTATION_OPERATION``（不只校验
       token 形状）——任何其它合法 token 一律 ``InvalidArgumentError``
-      （``operation_mismatch``，不回显输入正文）。
+      （``operation_mismatch``，不回显输入正文）；
+    - ``request_fingerprint`` 必填且严格为小写 64 位十六进制（shape 校验；
+      语义一致性由服务保证——探测与请求必须携带同一已计算指纹，提交器不猜测、
+      不从带时间快照反推）。
     """
 
     mutation_id: str
@@ -641,6 +693,7 @@ class HeroMutationRequest:
     previous: HeroVersion | None
     current: HeroVersion | None
     source_version_id: str | None
+    request_fingerprint: str
 
     def __init__(
         self,
@@ -652,6 +705,7 @@ class HeroMutationRequest:
         previous: object,
         current: object,
         source_version_id: object = None,
+        request_fingerprint: object,
     ) -> None:
         cleaned_mutation = _clean_identity(mutation_id, "mutation_id")
         cleaned_operation = _clean_operation_token(operation)
@@ -693,6 +747,8 @@ class HeroMutationRequest:
         object.__setattr__(self, "previous", cleaned_previous)
         object.__setattr__(self, "current", cleaned_current)
         object.__setattr__(self, "source_version_id", cleaned_source)
+        object.__setattr__(self, "request_fingerprint",
+                           _clean_fingerprint(request_fingerprint))
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -788,6 +844,125 @@ def _require_delete_shape(
     if previous.status is not HeroVersionStatus.DRAFT:
         raise _invalid_state("previous", _REASON_DELETE_REQUIRES_DRAFT,
                              _MSG_DELETE_NOT_DRAFT)
+
+
+# ---------------------------------------------------------------------------
+# 规范请求指纹 / 幂等预检探测
+# ---------------------------------------------------------------------------
+
+
+def _derive_request_fingerprint(command: HeroMutationCommand) -> str:
+    """从命令派生**规范请求指纹**（纯函数；稳定紧凑键排序 JSON + SHA-256）。
+
+    只含用户动作语义（action / product_key / hero_version_id 与该动作允许的
+    载荷）；**不含** request_id、actor、capabilities、idempotency key、
+    mutation_id、系统时间、previous/current 快照或其它运行态。动作载荷：
+
+    - ``version_name``：CREATE_DRAFT / CLONE_DRAFT / RENAME_DRAFT。
+    - ``source_version_id``：仅 CLONE_DRAFT。
+    - ``binding``（只取 ``variant_id`` + ``sha256``）：仅 SET_BINDING。
+    - ``variant_id``：仅 REMOVE_BINDING。
+    - PROMOTE / ARCHIVE / DELETE_DRAFT：无载荷。
+
+    编码稳定：``json.dumps`` 键排序 + 紧凑分隔符 + ASCII 转义（非 ASCII 名以
+    ``\\uXXXX`` 转义序列稳定编码），UTF-8 字节 SHA-256 小写 64 hex。任何输入
+    在命令构造期已清洗/校验，本函数不抛错、不回显。
+    """
+    action = command.action
+    semantic: dict[str, object] = {
+        "action": action.value,
+        "product_key": command.product_key,
+        "hero_version_id": command.hero_version_id,
+    }
+    if action in (HeroMutationAction.CREATE_DRAFT,
+                  HeroMutationAction.CLONE_DRAFT,
+                  HeroMutationAction.RENAME_DRAFT):
+        semantic["version_name"] = command.version_name
+    if action is HeroMutationAction.CLONE_DRAFT:
+        semantic["source_version_id"] = command.source_version_id
+    elif action is HeroMutationAction.SET_BINDING:
+        bound = _require_binding(command)
+        semantic["binding"] = {
+            "variant_id": bound.variant_id,
+            "sha256": bound.sha256,
+        }
+    elif action is HeroMutationAction.REMOVE_BINDING:
+        semantic["variant_id"] = command.variant_id
+    canonical = json.dumps(semantic, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class HeroMutationReplayRequest:
+    """Hero 版本**幂等预检**探测（最小；不可变；构造即校验，fail-closed）。
+
+    由服务在每次 execute 的门禁后构造，恰一次交提交器 ``resolve_replay``，判定
+    同一语义请求此前是否已产生终态。字段：``mutation_id`` / ``operation`` /
+    ``action`` / ``context``（幂等键/actor 等身份取自其中，必须非空）/
+    ``product_key`` / ``hero_version_id`` / ``request_fingerprint``。
+
+    **不含**任何带时间快照（previous/current）、内容正文、SHA、版本名、绑定正文
+    或其它运行态；指纹由服务从命令派生并传入，提交器不猜测、不从快照反推。
+    ``repr`` 恒为 ``<redacted>``。
+    """
+
+    mutation_id: str
+    operation: str
+    action: HeroMutationAction
+    context: ExecutionContext
+    product_key: str
+    hero_version_id: str
+    request_fingerprint: str
+
+    def __init__(
+        self,
+        *,
+        mutation_id: object,
+        operation: object,
+        action: object,
+        context: object,
+        product_key: object,
+        hero_version_id: object,
+        request_fingerprint: object,
+    ) -> None:
+        cleaned_mutation = _clean_identity(mutation_id, "mutation_id")
+        cleaned_operation = _clean_operation_token(operation)
+        if not isinstance(action, HeroMutationAction):
+            raise _invalid("action", _REASON_UNKNOWN_ACTION, _MSG_ACTION_TYPE)
+        if not isinstance(context, ExecutionContext):
+            raise _invalid("context", _REASON_REQUEST_INVALID,
+                           _MSG_EXECUTION_CONTEXT_TYPE)
+        if context.idempotency_key is None:
+            raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_MISSING,
+                           _MSG_IDEMPOTENCY_MISSING)
+        cleaned_product = _clean_identity(product_key, "product_key")
+        cleaned_version = _clean_identity(hero_version_id, "hero_version_id")
+        cleaned_fingerprint = _clean_fingerprint(request_fingerprint)
+        object.__setattr__(self, "mutation_id", cleaned_mutation)
+        object.__setattr__(self, "operation", cleaned_operation)
+        object.__setattr__(self, "action", action)
+        object.__setattr__(self, "context", context)
+        object.__setattr__(self, "product_key", cleaned_product)
+        object.__setattr__(self, "hero_version_id", cleaned_version)
+        object.__setattr__(self, "request_fingerprint", cleaned_fingerprint)
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+def _replay_probe(command: HeroMutationCommand,
+                  request_fingerprint: str) -> HeroMutationReplayRequest:
+    """构造与命令同一身份的预检探测（指纹为 execute 已计算值）。"""
+    return HeroMutationReplayRequest(
+        mutation_id=command.mutation_id,
+        operation=HERO_MUTATION_OPERATION,
+        action=command.action,
+        context=command.context,
+        product_key=command.product_key,
+        hero_version_id=command.hero_version_id,
+        request_fingerprint=request_fingerprint,
+    )
 
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
@@ -969,7 +1144,8 @@ class HeroMutationService:
     - ``product_contexts``：``HeroProductContextQuery``（当前商品活动上下文）。
     - ``media_blobs``：``MediaBlobRepository``（MediaBlob 存在性，只读 contains）。
     - ``submitter``：``HeroMutationSubmitter``（原子提交 Port，真实对象为后续
-      Infrastructure 层实现）。
+      Infrastructure 层实现）：门禁后恰一次 ``resolve_replay`` 幂等预检，未命中
+      才在内容变化时恰一次 ``execute``。
     - ``maintenance_gate``：``HeroWriteGate``（维护只读门禁等价 Port）。
     - ``clock``：``HeroMutationClock``（created_at/updated_at/at 时间源）。
 
@@ -1017,11 +1193,13 @@ class HeroMutationService:
     def execute(self, command: HeroMutationCommand) -> HeroMutationResult:
         """执行一次 Hero 版本写命令（固定顺序见模块 docstring）。
 
-        Capability 与维护写门禁在**任何版本/上下文/Blob 读取前**判定（内容
-        no-op 也不例外）；随后按动作读取命令指定版本、经注入时钟与纯领域方法
-        派生候选，SET/PROMOTE 读取 Product context 与 MediaBlob 存在性；内容
-        无变化返回 ``NO_CHANGE``（零提交），否则构建 ``HeroMutationRequest``
-        并**恰一次**提交，结果投影只含安全身份/action/状态/replayed。
+        Capability 与维护写门禁在**任何读取前**判定（内容 no-op 也不例外）；门禁
+        后从命令派生规范请求指纹并构造探测，经 ``submitter.resolve_replay``
+        **恰一次**幂等预检：命中（既有终态）→ 核验后直接投影返回；未命中才按
+        动作读取命令指定版本、经注入时钟与纯领域方法派生候选，SET/PROMOTE 读取
+        Product context 与 MediaBlob 存在性；内容无变化返回 ``NO_CHANGE``
+        （零 execute），否则构建携带同一指纹的 ``HeroMutationRequest`` 并**恰一次**
+        提交，结果投影只含安全身份/action/状态/replayed。
         """
         if not isinstance(command, HeroMutationCommand):
             raise _invalid("command", _REASON_REQUEST_INVALID,
@@ -1029,23 +1207,28 @@ class HeroMutationService:
         self._require_product_write(command.context)
         self._maintenance_gate.require_write_allowed(
             command.context, HERO_MUTATION_OPERATION)
+        request_fingerprint = _derive_request_fingerprint(command)
+        resolved = self._submitter.resolve_replay(
+            _replay_probe(command, request_fingerprint))
+        if resolved is not None:
+            return self._project(command, resolved, replay=True)
         action = command.action
         if action is HeroMutationAction.CREATE_DRAFT:
-            return self._execute_create_draft(command)
+            return self._execute_create_draft(command, request_fingerprint)
         if action is HeroMutationAction.CLONE_DRAFT:
-            return self._execute_clone_draft(command)
+            return self._execute_clone_draft(command, request_fingerprint)
         if action is HeroMutationAction.RENAME_DRAFT:
-            return self._execute_rename(command)
+            return self._execute_rename(command, request_fingerprint)
         if action is HeroMutationAction.SET_BINDING:
-            return self._execute_set_binding(command)
+            return self._execute_set_binding(command, request_fingerprint)
         if action is HeroMutationAction.REMOVE_BINDING:
-            return self._execute_remove_binding(command)
+            return self._execute_remove_binding(command, request_fingerprint)
         if action is HeroMutationAction.PROMOTE:
-            return self._execute_promote(command)
+            return self._execute_promote(command, request_fingerprint)
         if action is HeroMutationAction.ARCHIVE:
-            return self._execute_archive(command)
+            return self._execute_archive(command, request_fingerprint)
         if action is HeroMutationAction.DELETE_DRAFT:
-            return self._execute_delete(command)
+            return self._execute_delete(command, request_fingerprint)
         raise _invalid("action", _REASON_UNKNOWN_ACTION, _MSG_ACTION_UNKNOWN)
 
     # ------------------------------------------------------------ 门禁
@@ -1113,10 +1296,15 @@ class HeroMutationService:
 
     # ------------------------------------------------------------ 提交与投影
 
-    def _submit(self, command: HeroMutationCommand,
-                request: HeroMutationRequest) -> HeroMutationResult:
-        """恰一次调用提交器并把终态结果投影为安全结果（身份核验 fail-closed）。"""
-        submitted = self._submitter.execute(request)
+    def _project(self, command: HeroMutationCommand,
+                 submitted: HeroSubmitResult, *,
+                 replay: bool) -> HeroMutationResult:
+        """把提交器返回的终态结果投影为安全结果（fail-closed 核验）。
+
+        核验返回类型、mutation/product/version 身份与终态；``replay=True``
+        （resolve_replay 命中路径）额外要求 ``replayed=True`` —— 预检返回的必须
+        是既有重放终态，不允许未标记重放的结果从预检路径漏出。
+        """
         if not isinstance(submitted, HeroSubmitResult):
             raise _invalid_state("submitter", _REASON_SUBMITTER_INVALID,
                                  _MSG_SUBMITTER_TYPE)
@@ -1132,6 +1320,9 @@ class HeroMutationService:
         else:
             raise _invalid_state("submitter", _REASON_SUBMITTER_INVALID,
                                  _MSG_SUBMITTER_STATUS)
+        if replay and not submitted.replayed:
+            raise _invalid_state("submitter", _REASON_SUBMITTER_INVALID,
+                                 _MSG_SUBMITTER_REPLAY)
         return HeroMutationResult(
             status=status,
             action=command.action,
@@ -1140,6 +1331,12 @@ class HeroMutationService:
             mutation_id=submitted.mutation_id,
             replayed=submitted.replayed,
         )
+
+    def _submit(self, command: HeroMutationCommand,
+                request: HeroMutationRequest) -> HeroMutationResult:
+        """恰一次调用提交器并把终态结果投影为安全结果（身份核验 fail-closed）。"""
+        submitted = self._submitter.execute(request)
+        return self._project(command, submitted, replay=False)
 
     def _no_change(self, command: HeroMutationCommand) -> HeroMutationResult:
         """内容无变化：显式 NO_CHANGE（不调用提交器）。"""
@@ -1153,7 +1350,7 @@ class HeroMutationService:
     # ------------------------------------------------------------ 各动作
 
     def _execute_create_draft(
-        self, command: HeroMutationCommand,
+        self, command: HeroMutationCommand, request_fingerprint: str,
     ) -> HeroMutationResult:
         """CREATE_DRAFT：以调用方给定 ID/名称生成空 DRAFT（时间来自注入时钟）。"""
         now = self._clock_now()
@@ -1174,11 +1371,12 @@ class HeroMutationService:
             previous=None,
             current=version,
             source_version_id=None,
+            request_fingerprint=request_fingerprint,
         )
         return self._submit(command, request)
 
     def _execute_clone_draft(
-        self, command: HeroMutationCommand,
+        self, command: HeroMutationCommand, request_fingerprint: str,
     ) -> HeroMutationResult:
         """CLONE_DRAFT：读取来源 READY/ARCHIVED 快照并克隆为新 DRAFT。
 
@@ -1202,10 +1400,13 @@ class HeroMutationService:
             previous=None,
             current=cloned,
             source_version_id=source_version_id,
+            request_fingerprint=request_fingerprint,
         )
         return self._submit(command, request)
 
-    def _execute_rename(self, command: HeroMutationCommand) -> HeroMutationResult:
+    def _execute_rename(
+        self, command: HeroMutationCommand, request_fingerprint: str,
+    ) -> HeroMutationResult:
         """RENAME_DRAFT：读目标快照 → 领域改名 → no-op 判定 → save 提交。"""
         target = self._load_version(command, command.hero_version_id)
         now = self._clock_now()
@@ -1213,10 +1414,11 @@ class HeroMutationService:
         if _same_version_content(target, renamed):
             return self._no_change(command)
         return self._submit(command, self._save_request(command, target,
-                                                        renamed))
+                                                        renamed,
+                                                        request_fingerprint))
 
     def _execute_set_binding(
-        self, command: HeroMutationCommand,
+        self, command: HeroMutationCommand, request_fingerprint: str,
     ) -> HeroMutationResult:
         """SET_BINDING：读目标 → 领域绑定 → **Product context/Blob 核验** →
         内容 no-op 判定 → save 提交。
@@ -1248,10 +1450,11 @@ class HeroMutationService:
         if _same_version_content(target, bound):
             return self._no_change(command)
         return self._submit(command, self._save_request(command, target,
-                                                        bound))
+                                                        bound,
+                                                        request_fingerprint))
 
     def _execute_remove_binding(
-        self, command: HeroMutationCommand,
+        self, command: HeroMutationCommand, request_fingerprint: str,
     ) -> HeroMutationResult:
         """REMOVE_BINDING：读目标 → 领域解绑 → no-op 判定 → save 提交。
 
@@ -1263,9 +1466,12 @@ class HeroMutationService:
         if _same_version_content(target, unbound):
             return self._no_change(command)
         return self._submit(command, self._save_request(command, target,
-                                                        unbound))
+                                                        unbound,
+                                                        request_fingerprint))
 
-    def _execute_promote(self, command: HeroMutationCommand) -> HeroMutationResult:
+    def _execute_promote(
+        self, command: HeroMutationCommand, request_fingerprint: str,
+    ) -> HeroMutationResult:
         """PROMOTE：读目标 → Product context（完整活动 variant 集合）→ 领域
         promote（DRAFT/覆盖校验全部由领域负责）→ save 提交。"""
         target = self._load_version(command, command.hero_version_id)
@@ -1274,9 +1480,12 @@ class HeroMutationService:
         active_ids = tuple(sorted(context.active_variant_ids))
         promoted = target.promote(active_variant_ids=active_ids, at=now)
         return self._submit(command, self._save_request(command, target,
-                                                        promoted))
+                                                        promoted,
+                                                        request_fingerprint))
 
-    def _execute_archive(self, command: HeroMutationCommand) -> HeroMutationResult:
+    def _execute_archive(
+        self, command: HeroMutationCommand, request_fingerprint: str,
+    ) -> HeroMutationResult:
         """ARCHIVE：读目标 → 领域 archive（只 READY 可归档）→ save 提交。
 
         归档是整理状态：不删除绑定、不隐式下架渠道、不删除 Blob。
@@ -1285,9 +1494,12 @@ class HeroMutationService:
         now = self._clock_now()
         archived = target.archive(at=now)
         return self._submit(command, self._save_request(command, target,
-                                                        archived))
+                                                        archived,
+                                                        request_fingerprint))
 
-    def _execute_delete(self, command: HeroMutationCommand) -> HeroMutationResult:
+    def _execute_delete(
+        self, command: HeroMutationCommand, request_fingerprint: str,
+    ) -> HeroMutationResult:
         """DELETE_DRAFT：读目标 DRAFT 快照 → delete 原子写入（CAS 删除）。
 
         只删除 DRAFT（Repository Port ``delete_draft`` 语义）；删除不隐式下架
@@ -1302,6 +1514,7 @@ class HeroMutationService:
             previous=target,
             current=None,
             source_version_id=None,
+            request_fingerprint=request_fingerprint,
         )
         return self._submit(command, request)
 
@@ -1312,6 +1525,7 @@ class HeroMutationService:
         command: HeroMutationCommand,
         previous: HeroVersion,
         current: HeroVersion,
+        request_fingerprint: str,
     ) -> HeroMutationRequest:
         """构造 save 形状的原子写入请求（previous/current 为 CAS 输入）。"""
         return HeroMutationRequest(
@@ -1322,6 +1536,7 @@ class HeroMutationService:
             previous=previous,
             current=current,
             source_version_id=None,
+            request_fingerprint=request_fingerprint,
         )
 
     def _require_product_context(
@@ -1350,6 +1565,7 @@ __all__ = [
     "HeroMutationApplyStatus",
     "HeroMutationCommand",
     "HeroMutationRequest",
+    "HeroMutationReplayRequest",
     "HeroSubmitResult",
     "HeroMutationResult",
     "HeroMutationService",
