@@ -1,0 +1,30 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a-deployment-contract",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a-deployment-contract",
+  "objective": "基于 V2 权威设计与当前源码冻结 S7-01 生产运行时、统一 CLI 和一键部署/管理包合同，为后续实现拆出无歧义接口与验收边界。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "plans/2026-09-08-v2-s7-01-deployment-runtime-contract.md"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/**",
+    "deploy/**",
+    "workspace/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "rg -n 'commerce-ops|127.0.0.1|8080|systemd|Caddy|Basic Auth|X-Authenticated-User|s-ui|OAuth|MAINTENANCE_READ_ONLY' plans/2026-09-08-v2-s7-01-deployment-runtime-contract.md",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先盘点当前 create_app 显式依赖、SQLite/Files/AI/Channel Adapter/Worker 能力和 CLI 缺口，区分已存在组件与 S7-01 必须新增的生产 composition；不得把测试 fixture 当生产 bootstrap。",
+    "冻结统一命令树及退出码：commerce-ops web serve、worker run、system status/doctor、user add/update/disable，并说明旧 product-core/paris-ops/mercado-ops 兼容入口不经 shell 被内部调用；价格、库存、发布决定不得交给 AI。",
+    "冻结部署包结构和生命周期命令（install/apply/status/restart/logs/update/doctor/uninstall），systemd 专用用户、Web 127.0.0.1、Worker 独立进程、环境文件/权限、MAINTENANCE_READ_ONLY 首启、失败回滚与幂等重复执行合同。",
+    "冻结 Caddy 只监听可配置公网 HTTP 端口默认 8080、Basic Auth、删除外部身份 Header 后重设可信 X-Authenticated-User，不修改或依赖 s-ui 80/443/VPN；明确公网 HTTP 已接受风险；OAuth callback 独立 HTTPS 且 token 不经过 Browser。",
+    "给出可并行实现拆分、每项最小写集、代表性正反例和真实部署 dry-run/临时 systemd-Caddy 配置验收方式；不读取正式数据/凭证，不执行安装或生产写。只生成一个 allowlist 提交。"
+  ]
+}

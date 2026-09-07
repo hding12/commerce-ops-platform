@@ -1,0 +1,30 @@
+{
+  "task_id": "2026-09-08-v2-s7-03a-acceptance-contract",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-03a-acceptance-contract",
+  "objective": "冻结 S7-03 安全、故障、兼容与整版验收合同和机器门禁报告，供 S7-01/02 实现后直接执行，不提前接触正式运行态。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "plans/2026-09-08-v2-s7-03-final-acceptance-contract.md"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/**",
+    "deploy/**",
+    "workspace/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "rg -n 'Git|数据|一致性|商品|AI|图片|库存|渠道|安全|部署|兼容|Web|回滚|gate' plans/2026-09-08-v2-s7-03-final-acceptance-contract.md",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "把 V2 最终验收矩阵转成可执行的分层门禁：Git、数据、一致性、商品、AI、图片、库存、渠道、安全、部署、兼容、Web、回滚；每项给出输入、命令/测试类型、通过条件和阻断原因。",
+    "覆盖认证 Header 伪造、Caddy 覆盖 Header、CSRF、四角色越权、路径/符号链接逃逸、secrets 隔离、日志/错误脱敏、崩溃恢复、重复迁移/恢复、UNKNOWN 不自动重发、库存与价格确定性边界。",
+    "定义机器可读 final-gate report schema、证据 hash/版本/数据根绑定、不可复用条件与 enable-writes 前置校验；任何 failed/unknown/missing/stale 证据都阻断，服务重启不得绕过。",
+    "真实浏览器只覆盖桌面主链路、错误可理解和刷新持久化；测试采用代表性正反例和关键边界，不引入万级随机输入或 fuzz；正式渠道写只使用 fake/脱敏 fixture。",
+    "给出可并行实现拆分和与 S7-01/02 的依赖屏障；S7-04/05 仍需用户授权和人工动作，不读取正式数据、不执行 enable-writes。只生成一个 allowlist 提交。"
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "task_id": "2026-09-08-v2-s7-02a-backup-migration-contract",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-02a-backup-migration-contract",
+  "objective": "冻结 S7-02 Files+SQLite 一致备份、校验、恢复到新空根和统一迁移编排合同，明确 S7-04 正式迁移前的机器证据。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "plans/2026-09-08-v2-s7-02-backup-migration-contract.md"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/**",
+    "deploy/**",
+    "workspace/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "rg -n 'SQLite|online backup|manifest|sha256|新空根|写屏障|restore|migration|determin' plans/2026-09-08-v2-s7-02-backup-migration-contract.md",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "盘点既有 GlobalWriteLock、MAINTENANCE_READ_ONLY、SQLiteDatabase、Files Repository、product_v1 migration/evidence，明确复用点与缺口，不复制已有领域逻辑。",
+    "冻结一致备份顺序：进入写屏障/持锁、处理 Worker/进行中 mutation、SQLite online backup、Files manifest/hash、机器可读 manifest 与自动 verify；备份默认不包含 secrets、凭证、日志或生产原始响应。",
+    "冻结恢复只允许新建空数据根、路径/符号链接/覆盖保护、临时 staging 与失败清理、SQLite integrity/foreign_key/schema checksum、Files hash/引用验证、重复 verify 幂等和源备份不变性。",
+    "冻结统一迁移 dry-run/apply/verify/report 两次确定性比对、源快照 hash 不变、零未解释差异、目标 MAINTENANCE_READ_ONLY；正式 workspace/state 读取与正式 apply 必须留到 S7-04 由 Codex 单独请求用户授权。",
+    "定义 CLI 接口、稳定错误码、报告 schema/hash 和可并行实现拆分及故障测试；只使用合成临时根，不读取正式数据/凭证，不启用写入。只生成一个 allowlist 提交。"
+  ]
+}
