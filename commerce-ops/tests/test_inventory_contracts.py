@@ -30,7 +30,7 @@ from enum import StrEnum
 import pytest
 
 import commerce_ops.application.inventory as inventory
-from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError
+from commerce_ops.application.contracts.errors import ConflictError, InvalidArgumentError, InvalidStateError
 from commerce_ops.application.inventory import (
     Currency,
     InventoryAdjustmentLine,
@@ -150,16 +150,31 @@ def test_future_movement_types_are_not_enabled_and_parse_rejects_unknown() -> No
     assert excinfo.value.details["reason"] == "invalid_type"
 
 
-def test_movement_type_parse_accepts_member_and_value_string() -> None:
+def test_movement_type_parse_accepts_member_and_exact_value_string() -> None:
     assert MovementType.parse(MovementType.RECEIPT) is MovementType.RECEIPT
-    assert MovementType.parse(" receipt ") is MovementType.RECEIPT
+    assert MovementType.parse("receipt") is MovementType.RECEIPT
+
+
+def test_machine_token_parse_rejects_surrounding_whitespace() -> None:
+    # 稳定机器 token 必须**精确匹配**：parse 不 trim、不静默去首尾空白。
+    for token in (" receipt ", "receipt ", " receipt"):
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            MovementType.parse(token)
+        assert excinfo.value.details == {
+            "field": "movement_type",
+            "reason": "invalid_movement_type",
+        }
+    for token in (" CLP ", "CLP ", " CLP"):
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            Currency.parse(token)
+        assert excinfo.value.details == {"field": "currency", "reason": "unsupported_currency"}
 
 
 def test_currency_only_clp_in_first_release() -> None:
     assert {member.value for member in Currency} == {"CLP"}
     assert Currency.parse(Currency.CLP) is Currency.CLP
     assert Currency.parse("CLP") is Currency.CLP
-    for token in ("USD", "EUR", "clp", " CLPx", "pesos"):
+    for token in ("USD", "EUR", "clp", " CLPx", " CLP ", "CLP ", "pesos"):
         with pytest.raises(InvalidArgumentError) as excinfo:
             Currency.parse(token)
         assert excinfo.value.details == {"field": "currency", "reason": "unsupported_currency"}
@@ -484,6 +499,27 @@ def test_adjustment_request_rejects_empty_and_duplicate_lines() -> None:
     assert excinfo.value.details == {"field": "lines", "reason": "duplicate_sku"}
     with pytest.raises(InvalidArgumentError):
         _adjustment_request(lines="not-lines")  # type: ignore[arg-type]
+
+
+def test_adjustment_line_accepts_exactly_the_three_direct_types() -> None:
+    # 白名单：INITIAL（差额 0）/ RECEIPT（正差额）/ MANUAL_ADJUSTMENT（非 0 差额）
+    # 可直接经批量调整请求提交。
+    InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.INITIAL, quantity_delta=0)
+    InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.RECEIPT, quantity_delta=5)
+    InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.MANUAL_ADJUSTMENT, quantity_delta=-2)
+
+
+@pytest.mark.parametrize("delta", [0, -2, 5])
+def test_adjustment_line_rejects_stocktake_type_regardless_of_delta(delta: int) -> None:
+    # 盘点不能绕过 StocktakeRequest 经普通调整请求单条提交。
+    with pytest.raises(InvalidArgumentError) as excinfo:
+        InventoryAdjustmentLine(
+            internal_sku=_SKU_A, movement_type=MovementType.STOCKTAKE_ADJUSTMENT, quantity_delta=delta
+        )
+    assert excinfo.value.details == {
+        "field": "movement_type",
+        "reason": "stocktake_request_required",
+    }
 
 
 def test_adjustment_line_rejects_reclassify_types_so_pair_contract_cannot_be_bypassed() -> None:
@@ -1103,6 +1139,86 @@ def test_purchase_cost_repository_runtime_checkable_and_none_for_missing() -> No
     public_methods = {name for name in dir(PurchaseCostRepository) if not name.startswith("_")}
     assert {"append", "current", "list"} <= public_methods
     assert not public_methods & {"update", "delete", "overwrite"}
+
+
+class _ReferenceCostRepository:
+    """按 PurchaseCostRepository 冻结语义的最小内存参考实现（**仅测试双**，非产品实现）。
+
+    行不可变：``append`` 只追加、从不改写/删除；``current`` 对全部显式标记
+    ``set_as_current=True`` 的行取 ``(created_at DESC, cost_record_id DESC)`` 最新的
+    一条（确定性推导，不修改任何既有行，也不维护“同时最多一条 current”的行级约束）。
+    """
+
+    def __init__(self) -> None:
+        self._rows: dict[str, PurchaseCostRecord] = {}
+
+    def append(self, record: PurchaseCostRecord) -> PurchaseCostRecord:
+        existing = self._rows.get(record.cost_record_id)
+        if existing is not None:
+            if existing != record:
+                raise ConflictError("a different record with this cost_record_id already exists")
+            return existing
+        self._rows[record.cost_record_id] = record
+        return record
+
+    def current(self, internal_sku: str) -> PurchaseCostRecord | None:
+        flagged = [
+            row
+            for row in self._rows.values()
+            if row.internal_sku == internal_sku and row.set_as_current
+        ]
+        if not flagged:
+            return None
+        return max(flagged, key=lambda row: (row.created_at, row.cost_record_id))
+
+    def list(self, internal_sku: str, *, limit: int | None = None) -> Sequence[PurchaseCostRecord]:
+        rows = [row for row in self._rows.values() if row.internal_sku == internal_sku]
+        rows.sort(key=lambda row: (row.created_at, row.cost_record_id), reverse=True)
+        return rows if limit is None else rows[:limit]
+
+
+def test_cost_repository_current_is_latest_flagged_row_without_mutating_history() -> None:
+    repo = _ReferenceCostRepository()
+    assert isinstance(repo, PurchaseCostRepository)
+    assert repo.current(_SKU_A) is None  # 没有任何标记记录 → 缺失成本 = None
+    older = _cost(cost_record_id="cost-1", amount=1000, created_at=_at(1), set_as_current=True)
+    repo.append(older)
+    assert repo.current(_SKU_A) == older
+    # 未标记为 current 的行不影响 current。
+    unmarked = _cost(cost_record_id="cost-2", amount=2000, created_at=_at(2), set_as_current=False)
+    repo.append(unmarked)
+    assert repo.current(_SKU_A) == older
+    # 更新的标记行成为 current；旧标记行**保持原样**（含 True 标记，历史不可变）。
+    newer = _cost(cost_record_id="cost-3", amount=3000, created_at=_at(3), set_as_current=True)
+    repo.append(newer)
+    assert repo.current(_SKU_A) == newer
+    history = repo.list(_SKU_A)
+    assert [row.cost_record_id for row in history] == ["cost-3", "cost-2", "cost-1"]
+    flags = {row.cost_record_id: row.set_as_current for row in history}
+    assert flags == {"cost-1": True, "cost-2": False, "cost-3": True}  # 无任何行被改写
+
+
+def test_cost_repository_current_tie_break_is_created_at_then_cost_record_id_desc() -> None:
+    repo = _ReferenceCostRepository()
+    # 同 created_at：cost_record_id 降序打破平局（与 list 排序一致）。
+    repo.append(_cost(cost_record_id="cost-a", amount=1000, created_at=_at(5), set_as_current=True))
+    repo.append(_cost(cost_record_id="cost-b", amount=2000, created_at=_at(5), set_as_current=True))
+    assert repo.current(_SKU_A).cost_record_id == "cost-b"
+    # created_at 更晚者优先于 cost_record_id 更大的旧行。
+    repo.append(_cost(cost_record_id="cost-c", amount=1500, created_at=_at(6), set_as_current=True))
+    assert repo.current(_SKU_A).cost_record_id == "cost-c"
+
+
+def test_cost_repository_append_is_append_only_and_idempotent() -> None:
+    repo = _ReferenceCostRepository()
+    record = _cost(cost_record_id="cost-1", amount=4500)
+    assert repo.append(record) is record
+    assert repo.append(record) is record  # 同 cost_record_id 同内容：幂等重放
+    assert len(repo.list(_SKU_A)) == 1
+    with pytest.raises(ConflictError):
+        repo.append(_cost(cost_record_id="cost-1", amount=9999))  # 同 id 不同内容
+    assert repo.current(_SKU_A).amount == 4500  # 原行未被改写
+    assert len(repo.list(_SKU_A)) == 1
 
 
 # --------------------------------------------------------------------------

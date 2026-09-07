@@ -218,13 +218,19 @@ class MovementType(StrEnum):
 
     @classmethod
     def parse(cls, token: object) -> "MovementType":
-        """解析流水类型 token；非成员/非法类型抛 InvalidArgumentError（不回显 token）。"""
+        """解析流水类型 token（**精确匹配**，稳定机器 token）。
+
+        只接受 ``MovementType`` 成员或其**精确** value 字符串：不 trim、不去
+        首尾空白（``" receipt "``/``"receipt "`` 一律拒绝，reason
+        ``invalid_movement_type``）；非成员/非法类型抛 ``InvalidArgumentError``
+        （不回显 token）。
+        """
         if isinstance(token, MovementType):
             return token
         if not isinstance(token, str):
             raise _invalid("movement_type", "invalid_type", "movement_type must be a MovementType member or value string")
         try:
-            return cls(token.strip())
+            return cls(token)
         except ValueError as exc:
             raise _invalid(
                 "movement_type",
@@ -244,13 +250,19 @@ class Currency(StrEnum):
 
     @classmethod
     def parse(cls, token: object) -> "Currency":
-        """解析币种 token；非成员/非法类型抛 InvalidArgumentError（不回显 token）。"""
+        """解析币种 token（**精确匹配**，稳定机器 token）。
+
+        只接受 ``Currency`` 成员或其**精确** value 字符串：不 trim、不去首尾
+        空白（``" CLP "``/``"CLP "`` 一律拒绝，reason
+        ``unsupported_currency``）；非成员/非法类型抛 ``InvalidArgumentError``
+        （不回显 token）。
+        """
         if isinstance(token, Currency):
             return token
         if not isinstance(token, str):
             raise _invalid("currency", "invalid_type", "currency must be a Currency member or value string")
         try:
-            return cls(token.strip())
+            return cls(token)
         except ValueError as exc:
             raise _invalid(
                 "currency",
@@ -474,14 +486,23 @@ def validate_balance_transition(
 # --------------------------------------------------------------------------
 
 
+# 可直接经批量库存调整请求提交的流水类型白名单（其余类型必须走专用请求合同）。
+_DIRECT_ADJUSTMENT_LINE_TYPES = frozenset(
+    {MovementType.INITIAL, MovementType.RECEIPT, MovementType.MANUAL_ADJUSTMENT}
+)
+
+
 @dataclass(frozen=True, slots=True)
 class InventoryAdjustmentLine:
     """批量库存调整请求中的一行（不可变；构造即校验）。
 
-    ``movement_type`` 只允许 ``INITIAL`` / ``RECEIPT`` / ``MANUAL_ADJUSTMENT``：
-    重分类类型（``SKU_RECLASSIFY_OUT`` / ``SKU_RECLASSIFY_IN``）**禁止**在此出现，
-    单条重分类必须走成对合同（``SkuReclassifyRequest``）——否则抛
-    ``InvalidArgumentError``（reason ``reclassify_pair_required``）。
+    ``movement_type`` 只接受 **恰好** ``INITIAL`` / ``RECEIPT`` /
+    ``MANUAL_ADJUSTMENT`` 三类：其余类型一律不能经普通调整请求单条提交，否则抛
+    ``InvalidArgumentError``——盘点（``STOCKTAKE_ADJUSTMENT``）必须走
+    ``StocktakeRequest``（reason ``stocktake_request_required``）；重分类
+    （``SKU_RECLASSIFY_OUT`` / ``SKU_RECLASSIFY_IN``）必须走成对合同
+    ``SkuReclassifyRequest``（reason ``reclassify_pair_required``）；未来新增
+    类型同样受白名单约束（reason ``dedicated_request_required``）。
     """
 
     internal_sku: str
@@ -494,11 +515,23 @@ class InventoryAdjustmentLine:
         object.__setattr__(self, "internal_sku", _clean_identity_token(self.internal_sku, field="internal_sku"))
         movement_type = MovementType.parse(self.movement_type)
         object.__setattr__(self, "movement_type", movement_type)
-        if movement_type in (MovementType.SKU_RECLASSIFY_OUT, MovementType.SKU_RECLASSIFY_IN):
+        if movement_type is MovementType.STOCKTAKE_ADJUSTMENT:
             raise _invalid(
                 "movement_type",
-                "reclassify_pair_required",
-                "reclassification must be submitted through the paired SkuReclassifyRequest contract",
+                "stocktake_request_required",
+                "a stocktake must be submitted through the StocktakeRequest contract",
+            )
+        if movement_type not in _DIRECT_ADJUSTMENT_LINE_TYPES:
+            if movement_type in (MovementType.SKU_RECLASSIFY_OUT, MovementType.SKU_RECLASSIFY_IN):
+                raise _invalid(
+                    "movement_type",
+                    "reclassify_pair_required",
+                    "reclassification must be submitted through the paired SkuReclassifyRequest contract",
+                )
+            raise _invalid(
+                "movement_type",
+                "dedicated_request_required",
+                "this movement type requires a dedicated request contract",
             )
         delta = _require_int(self.quantity_delta, field="quantity_delta")
         object.__setattr__(self, "quantity_delta", delta)
@@ -946,7 +979,8 @@ class PurchaseCostRecord:
     单位）；``effective_at`` 成本生效时间；``recorded_by`` 录入人；``reason`` 必填
     录入原因；``created_at`` 记录创建时间；``receipt_reference`` 可选的收货/来源
     单据 token（与流水 ``reference_id`` 可互相关联）；``set_as_current`` 为真时该
-    记录成为该 SKU 的**当前成本参考**（历史仍保留，见 ``PurchaseCostRepository``）。
+    记录被**显式标记**为该 SKU 的一个当前成本参考点（行本身不可变；读取侧
+    ``PurchaseCostRepository.current`` 对全部标记行取确定性最新者，见其 docstring）。
 
     缺失成本由「无记录 / ``None``」表示而非 0：``amount`` 构造层拒绝 0/负数/bool，
     从结构上杜绝“0 表示无成本”的哨兵歧义。成本金额是受控业务事实：AI 不得生成或
@@ -1087,28 +1121,52 @@ class InventoryLedgerRepository(Protocol):
 
 @runtime_checkable
 class PurchaseCostRepository(Protocol):
-    """采购成本存储 Port（追加式；无 update/delete/overwrite）。
+    """采购成本存储 Port（**纯追加式**；无 update/delete/overwrite）。
+
+    行不可变性：每条 ``PurchaseCostRecord``（含其 ``set_as_current`` 标记）一经
+    ``append`` 即**不可变**——存储层绝不原地改写、删除或覆盖任何历史行，也不维护
+    「同一 SKU 同时最多一条 current」的行级约束（多个历史行可以同时带有
+    ``set_as_current=True``，当前参考的取值是**读取侧的确定性推导**，不依赖也不
+    允许改写旧行）。
+
+    ``current`` 语义：``current(internal_sku)`` 返回该 SKU 全部**显式标记
+    ``set_as_current=True``** 的记录中按确定性排序最新的那条；排序键与 ``list``
+    一致：``created_at`` 降序，同刻按 ``cost_record_id`` 降序打破平局（即
+    ``(created_at, cost_record_id)`` 字典序最大者）。新追加一条带
+    ``set_as_current=True`` 的记录后，只要它的 ``(created_at, cost_record_id)``
+    更大，``current`` 自然落到它身上——**无需**也不允许改写更早标记行。
+    该 SKU 没有任何标记为 current 的记录时返回 ``None``——**缺失成本由
+    None/无记录表示，绝不返回 0**（``PurchaseCostRecord.amount`` 构造层已拒绝 0）。
 
     错误约定：``append`` 同 ``cost_record_id`` 且内容一致的重放 → 返回既有记录
     （幂等，不重复插入）；同 ``cost_record_id`` 内容不同 → ``ConflictError``。
-    ``set_as_current=True`` 的追加使该记录成为该 SKU 的**当前成本参考**（历史保留，
-    追加式语义：不做原地修改，前一次 current 自动退化为历史；同一 SKU 同时最多一
-    条 current）。``current`` 无任何当前参考时返回 ``None``——**缺失成本由
-    None/无记录表示，绝不返回 0**（``PurchaseCostRecord.amount`` 构造层已拒绝 0）。
     ``list`` 按 ``created_at`` 降序（最新在前），同刻按 ``cost_record_id`` 降序
     确定性打破平局；``limit`` 必须为正整数（缺省不限）。
     """
 
     def append(self, record: PurchaseCostRecord) -> PurchaseCostRecord:
-        """追加一条成本记录并返回存储结果；重复/冲突按类 docstring 处理。"""
+        """追加一条成本记录并返回存储结果。
+
+        行（含 ``set_as_current`` 标记）追加后不可变；带 ``set_as_current=True``
+        的追加只是落一条新的 current 参考点，是否成为 ``current`` 由读取侧按上述
+        确定性排序推导。重复/冲突按类 docstring 处理。
+        """
         ...
 
     def current(self, internal_sku: str) -> PurchaseCostRecord | None:
-        """返回该 SKU 的当前成本参考；无记录/从未置 current 时返回 None。"""
+        """返回该 SKU 的当前成本参考。
+
+        = 全部 ``set_as_current=True`` 记录中 ``(created_at DESC, cost_record_id
+        DESC)`` 最新的一条；没有任何标记记录时返回 None。读取不修改任何行。
+        """
         ...
 
     def list(
         self, internal_sku: str, *, limit: int | None = None
     ) -> Sequence[PurchaseCostRecord]:
-        """返回该 SKU 的成本历史（created_at 降序，最新在前）。"""
+        """返回该 SKU 的成本历史（created_at 降序、同刻 cost_record_id 降序）。
+
+        返回的每一行保持其被追加时的原始内容与 ``set_as_current`` 标记（含已被
+        更新的 current 参考覆盖的旧标记行）。
+        """
         ...
