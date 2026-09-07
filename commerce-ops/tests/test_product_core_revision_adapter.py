@@ -262,10 +262,14 @@ def test_pyproject_declares_direct_product_core_dependency() -> None:
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     with pyproject.open("rb") as handle:
         data = tomllib.load(handle)
-    # 精确冻结当前已批准的直接依赖等值列表，不放宽成任意依赖均可。
+    # 精确冻结当前已批准的直接依赖等值列表且顺序与 pyproject 一致，不放宽成
+    # 任意依赖均可。含四个本地包依赖：product-core / product-ingest（S2-03B /
+    # S3-04A）加 S6-03D 的 Mercado/Paris 独立渠道 v2 Adapter 包。
     assert data["project"]["dependencies"] == [
         "product-core",
         "product-ingest",
+        "mercado-ops",
+        "paris-ops",
         "fastapi",
         "jinja2",
         "uvicorn",
@@ -274,12 +278,20 @@ def test_pyproject_declares_direct_product_core_dependency() -> None:
         # JPEG/PNG/WEBP 解码）；与 pyproject 已批准直接依赖保持一致。
         "pillow>=10.0",
     ]
-    # 两个本地 path source 精确锁定：product-core → product-core/tool-src；
-    # product-ingest → ../product-ingest。不得混入其它 source 或改走 HTTP/git。
+    # 四个本地 path source 精确锁定：product-core → product-core/tool-src、
+    # product-ingest → ../product-ingest、mercado-ops → ../mercado-ops/tool-src、
+    # paris-ops → ../paris-ops/tool-src。不得混入其它 source 或改走 HTTP/git。
     sources = data["tool"]["uv"]["sources"]
-    assert set(sources) == {"product-core", "product-ingest"}
+    assert set(sources) == {
+        "product-core",
+        "product-ingest",
+        "mercado-ops",
+        "paris-ops",
+    }
     assert sources["product-core"] == {"path": "../product-core/tool-src"}
     assert sources["product-ingest"] == {"path": "../product-ingest"}
+    assert sources["mercado-ops"] == {"path": "../mercado-ops/tool-src"}
+    assert sources["paris-ops"] == {"path": "../paris-ops/tool-src"}
 
 
 def test_adapter_resolves_installed_product_core_distribution() -> None:
