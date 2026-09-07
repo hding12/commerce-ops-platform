@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-07-v2-s4-02g2-migration-guard-media-schema",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02g2-migration-guard-media-schema",
+  "objective": "修复 migrations 9/10 新媒体表导致 V1 离线迁移目标守卫误报 schema_mismatch 的集成回归，同时保持离线迁移目标对这些表业务行的 fail-closed 隔离。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/gallery_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/media_mutation_ledger.py",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s402g2-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402g2-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402g2-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_product_v1_migration_target_guard.py commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_media_mutation_schema.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、target_guard 当前 NEW_EMPTY/MATCHING_RUN 规则及 migrations 9/10 正式表名；不得改变迁移 schema、离线迁移写逻辑或错误码词表。",
+    "_EXPECTED_TABLES 必须认识 migrations 9/10 新增的 media_asset_facts、product_gallery_assets、media_mutations，当前完整 schema 不再误报 schema_mismatch；未知额外表仍稳定拒绝。",
+    "NEW_EMPTY 与 MATCHING_RUN 都必须要求上述三张交互媒体表零行；任一表存在行时稳定 ConflictError reason=unknown_rows，不得允许其与离线 V1 迁移目标混用。",
+    "使用最小辅助函数消除两条路径重复时，不扩大公开 API；既有 Intake/Hero 零行规则及原因保持不变。",
+    "新增定向回归覆盖当前 migrations 1..10 的合法空表集合、三张新表分别在 NEW_EMPTY/MATCHING_RUN 有行时拒绝、未知表仍拒绝；可复用现有种子辅助，不生成大规模随机测试。",
+    "复跑两个旧迁移测试文件及媒体 schema 测试，确保先前 9 个失败消失；只生成一个 allowlist 提交并报告退出码、越界检查、风险和敏感路径声明。"
+  ]
+}
