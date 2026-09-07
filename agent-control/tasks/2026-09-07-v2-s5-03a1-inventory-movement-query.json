@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-07-v2-s5-03a1-inventory-movement-query",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-03a1-inventory-movement-query",
+  "objective": "为 InventoryQueryService 增加按 Product/SKU 查询库存流水的只读窄面，供 S5 Web API 查看历史，不让入口直接访问 Repository。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/inventory/service.py",
+    "commerce-ops/tests/test_inventory_service.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s503a1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s503a1-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_inventory_service.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增 get_sku_movements(product_key, internal_sku, context, limit) 或等价窄方法；先要求 READ，再校验 Product/SKU 归属，最后调用 InventoryLedgerRepository.list_movements 恰一次。",
+    "limit 只接受有界正整数并保留 Repository 的按提交升序语义；入口不需要自行读取 Repository。",
+    "返回不可变 InventoryMovement 序列并逐项核验 SKU/类型；坏类型、跨 Product、漂移或依赖异常 fail-closed，公开错误不回显动态输入。",
+    "该方法纯只读，不调用维护写门禁、不产生流水、不修改余额或成本。",
+    "测试覆盖 Viewer、无权限、未知 Product/SKU、跨 Product、limit 边界、空历史、坏 Repository 返回和调用次数。",
+    "仅生成一个 allowlist 提交；报告退出码、越界和敏感路径声明。"
+  ]
+}
