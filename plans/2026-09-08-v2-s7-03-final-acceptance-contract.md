@@ -33,7 +33,7 @@
 
 - S7-01 交付部署包与统一 CLI（`commerce-ops web serve / worker run / system status / doctor / user / system enable-writes` 等，语义以 S7-01 合同冻结为准）；S7-03 对**成品**做安全与部署门禁（Caddy 配置、端口、身份 Header、首启只读等）。
 - S7-02 交付备份/恢复/统一迁移组件与报告；S7-03 对**成品**做故障、幂等、确定性、恢复与重复执行门禁。
-- S7-03 的机器门禁在两者合入 `main` 后于 Stage Barrier 执行；引用 S7-01/02 合入后存在的命令与 fixture。命令名如与 S7-01 合同最终冻结名不一致，以冻结名为准并在报告记录别名映射，不得静默改语义。
+- S7-03 的机器门禁在两者合入 `main` 后于 S7-03 pre-gate（L2）执行；引用 S7-01/02 合入后存在的命令与 fixture。命令名如与 S7-01 合同最终冻结名不一致，以冻结名为准并在报告记录别名映射，不得静默改语义。
 
 ## 1. 分层门禁与测试纪律（总则）
 
@@ -43,8 +43,8 @@
 | --- | --- | --- | --- |
 | L0 定向 | 纯领域/只读查询/局部 UI/无副作用重构的直接相关测试 | 实现 Session | 证据可被上层复用（见 1.2） |
 | L1 集成 | 同集成阶段相关全量测试、安全扫描、跨包回归，集中在串行屏障一次 | Codex 组织 | 每维度的集成证据 |
-| L2 阶段 Barrier | Stage 7 全部维度 + 机器 final-gate 报告 | Codex 执行 | 本合同第 2/3/4 章 |
-| L3 正式切换 | S7-04 迁移副本人工验收 + 真实回滚演练 | Codex 调度、用户授权 | 数据/回滚/Web(全页)/部署维度正式证据 |
+| L2 S7-03 pre-gate | S7-03 安全/故障/兼容与合成根机器门禁（synthetic_gate_root 报告） | Codex 执行 | 只算 pre-gate，不构成 Stage 7 Barrier（本合同第 2/3/4 章） |
+| L3 正式切换与最终验收 | S7-04 迁移副本人工验收 + 真实回滚演练 + migration_replica 最终报告 | Codex 调度、用户授权 | 13 维证据齐备；最终报告 13 维全通过后 Stage 7 Barrier 成立 |
 | L4 开放写入 | enable-writes 前置复验 + Admin 人工动作 | Admin + Codex | 本合同第 5 章 |
 
 ### 1.2 证据规则与不可复用条件
@@ -75,10 +75,10 @@
 | --- | --- |
 | 合同依据 | 设计 §4.3/§17.1；S0 基线 |
 | 输入 | 仓库根；`git status --porcelain`；`git ls-files` 全清单；`scripts/security/git_boundary.py`；干净 clone 副本 |
-| 命令/测试类型 | `git status --porcelain`；`git ls-files \| scripts/security/...`（或 git_boundary.py preview，危险 fixture 非零退出）；`git remote -v`；安全扫描 unittest；干净 clone 上 `uv sync` + 全量测试（Stage Barrier 已执行的可复用证据） |
+| 命令/测试类型 | `git status --porcelain`；`git ls-files \| scripts/security/...`（或 git_boundary.py preview，危险 fixture 非零退出）；`git remote -v`；安全扫描 unittest；干净 clone 上 `uv sync` + 全量测试（既有各 Stage Barrier 已执行的全量证据，同绑定可复用） |
 | 通过条件 | 禁止路径（任意 `workspace/`、state、secrets、`.env*`、SQLite、媒体、日志、缓存、备份、exports、experiments、agent-runs、.venv 等）**零跟踪**；唯一基线提交与各 Stage 提交存在且 HEAD 与证据绑定的 source_commit 一致；远端为私有仓库（S0 已确认，S7 复验 remote URL） |
 | 阻断原因 | 任一被禁路径/大文件/凭据候选被跟踪；HEAD 漂移导致证据不可绑定；远端缺失或非私有；克隆后无法复现测试 |
-| 执行时机 | Stage Barrier（L2） |
+| 执行时机 | S7-03 pre-gate（L2）；Git 证据复用进入 migration_replica 最终报告（§4.6） |
 
 ### 2.2 数据（迁移完整性）
 
@@ -212,7 +212,7 @@
 | 阻断原因 | 原地覆盖、非空根恢复、校验失败仍切换、旧根被改写、演练不一致 |
 | 执行时机 | 合成根演练 L2；正式回滚演练 S7-04（需授权），证据进入 `migration_replica` 最终报告（§4.6） |
 
-Stage 7 Barrier = 2.1–2.13 全部通过 + 第 4 章机器报告零阻断；任何一项不通过不执行 enable-writes，系统继续只读。
+Stage 7 Barrier（V2 最终验收）成立条件：S7-04 `migration_replica` 最终报告（§4.6）覆盖 2.1–2.13 全部 13 维且零阻断；S7-03 synthetic pre-gate 全部通过只是前置，**不构成 Stage 7 Barrier**。任何一项不通过不执行 enable-writes，系统继续只读。
 
 ## 3. 安全与故障专项门禁（高风险项逐条断言）
 
@@ -360,7 +360,7 @@ Stage 7 Barrier = 2.1–2.13 全部通过 + 第 4 章机器报告零阻断；任
 
 ### 4.1 目的
 
-S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/校验器（`commerce-ops/tests/acceptance/` 内支撑脚本或 S7-01 冻结 CLI 的 doctor/status 扩展，以 S7-01 合同为准）+ 每轮 Barrier 一份落盘报告。报告分两类：`synthetic_gate_root`（S7-03 机器门禁）与 `migration_replica`（S7-04 授权后生成的最终报告），关系见 4.6。机器报告用于：Stage 7 Barrier 判定、S7-04 只读切换前置、S7-05 enable-writes 复验（只接受 migration_replica 最终报告）。
+S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/校验器（`commerce-ops/tests/acceptance/` 内支撑脚本或 S7-01 冻结 CLI 的 doctor/status 扩展，以 S7-01 合同为准）+ 每轮 pre-gate/S7-04 切换各一份落盘报告。报告分两类：`synthetic_gate_root`（S7-03 **合成环境 pre-gate**，不构成 Stage 7 Barrier）与 `migration_replica`（S7-04 授权后生成的最终报告），关系见 4.6。机器报告用于：S7-03 pre-gate 判定（synthetic）、S7-04 只读切换前置与 **Stage 7 Barrier 判定（只依据 migration_replica 最终报告）**、S7-05 enable-writes 复验（只接受 migration_replica 最终报告）。Stage 7 Barrier 只能由 S7-04 migration_replica 最终报告 13 维全通过后成立。
 
 ### 4.2 报告身份与结构（schema v1，canonical JSON）
 
@@ -412,7 +412,7 @@ S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/�
 | `python_version` | 运行 Python 版本 | 运行时基线 |
 | `deps_lock_sha` | `uv.lock` 的 sha256 | 依赖基线 |
 | `config_hash` | 运行配置输入 canonical hash | 数据根之外影响行为的配置（环境/部署参数） |
-| `fixture_hash` | 本报告覆盖的验收 fixture manifest（union）canonical hash | 合成数据/媒体/浏览器 fixture 清单 |
+| `fixture_hash` | 本报告覆盖的验收输入/证据 manifest（union）canonical hash | synthetic_gate_root：合成数据/媒体/浏览器 fixture 清单；migration_replica：该轮 S7-04 验收输入与证据工件清单（含迁移副本来源指纹与人工验收工件），**不是合成 fixture**；保留字段名仅为 schema 一致 |
 | `data_root.realpath_hash` | `COMMERCE_OPS_DATA_ROOT` realpath 的 sha256 | 数据根位置指纹 |
 | `data_root.data_root_id` | 数据根稳定标识（迁移/初始化生成） | 同一根多次运行不变 |
 | `data_root.db_schema_version` | 当前 DB schema 版本 | 与迁移注册表一致 |
@@ -466,10 +466,10 @@ S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/�
 
 ### 4.6 报告类别、生成与保存
 
-- **S7-03 `synthetic_gate_root` 报告**：Stage 7 Barrier 时在合成临时根生成，覆盖可在合成根证明的全部机器证据（Git/安全/故障/一致性/商品/AI/图片/库存/渠道/部署/兼容等，含 Web 主链路）。
-- **S7-04 `migration_replica` 最终报告**：由 Codex 在用户授权 S7-04 后于正式迁移副本上生成，**必须覆盖全部 13 维**，并把 S7-04 正式迁移证据（源 hash 不变、全量实体/关系迁移、两次确定性比对、零未解释差异）、迁移副本 Web 全页人工验收证据与真实回滚演练证据纳入。S7-03 synthetic 报告只能作为其中**同绑定**可复用的机器证据来源（`reused_from`），**不得替代**正式迁移、Web 全页与回滚证据。
+- **S7-03 `synthetic_gate_root` 报告**：S7-03 收口时在合成临时根生成的 **pre-gate 报告（不构成 Stage 7 Barrier）**，覆盖可在合成根证明的全部机器证据（Git/安全/故障/一致性/商品/AI/图片/库存/渠道/部署/兼容等，含 Web 主链路）；通过只代表 pre-gate 通过。
+- **S7-04 `migration_replica` 最终报告**：由 Codex 在用户授权 S7-04 后于正式迁移副本上生成，**必须覆盖全部 13 维**，并把 S7-04 正式迁移证据（源 hash 不变、全量实体/关系迁移、两次确定性比对、零未解释差异）、迁移副本 Web 全页人工验收证据与真实回滚演练证据纳入。S7-03 synthetic 报告只能作为其中**同绑定**可复用的机器证据来源（`reused_from`），**不得替代**正式迁移、Web 全页与回滚证据。**Stage 7 Barrier 只能由该最终报告 13 维全通过后成立**；synthetic pre-gate 通过不产生阶段进度。
 - **S7-05 enable-writes 只接受 `migration_replica` 最终报告**（13 维齐全、已纳入 S7-04 证据）作为前置；synthetic 报告不满足该前置。S7-04 仍需用户授权，本报告生成不改变该授权边界。
-- 每轮 Barrier/切换生成一份报告；保存于验收运行目录/证据目录（不入 git 敏感区），`report_sha256` 与路径记录到进度台账。引用旧报告必须记录报告 id 并重新核验 hash 与绑定。
+- 每轮 pre-gate 收口（S7-03）与正式切换（S7-04）各生成一份报告；保存于验收运行目录/证据目录（不入 git 敏感区），`report_sha256` 与路径记录到进度台账。引用旧报告必须记录报告 id 并重新核验 hash 与绑定。
 
 ## 5. enable-writes 前置校验（S7-05 命令复验合同）
 
@@ -499,7 +499,7 @@ S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/�
 
 - 用同一组合成输入跑旧壳（product-core/mercado-ops/paris-ops CLI 壳）与新 Application 路径，输出 diff 与 S0/S3 基线比对；仅允许显式解释差异。
 - 弃用提示存在、退出码稳定、错误码枚举与公共导出面窄面测试通过（`test_public_surface.py` 等既有测试）。
-- 各项目全量与平台全量在 Stage Barrier 用 `uv run --project commerce-ops pytest -q commerce-ops/tests` 等既有命令执行；可复用同绑定既有证据（§1.2）。
+- 各项目全量与平台全量在 S7-03 pre-gate（L2）用 `uv run --project commerce-ops pytest -q commerce-ops/tests` 等既有命令执行；可复用同绑定既有证据（§1.2）。
 - product-ingest 不是运营入口：无对外 CLI/HTTP 承诺被破坏。
 
 ## 8. 执行顺序、依赖屏障与可并行拆分
@@ -509,7 +509,7 @@ S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/�
 1. S7-03a（本合同）与 S7-01a/S7-02a 并行冻结各自合同（三个文档互为只读引用，不重叠写）。
 2. S7-01（deploy+CLI）与 S7-02（backup/migration/restore）实现写集互斥，可并行；两者各自合同验收通过后按依赖合入 `main`。
 3. S7-03 实现的**串行前置**：Caddy/路由级与部署断言等 S7-01 合入；故障/迁移/恢复断言等 S7-02 合入；机器门禁与 enable-writes 复验等 CLI 面冻结（S7-01）。
-4. Stage 7 Barrier（L2 final-gate）只在 S7-01/02/03 全部合入且平台全量通过后执行。
+4. S7-03 合成 pre-gate（L2，synthetic_gate_root 报告）只在 S7-01/02/03 全部合入且平台全量通过后执行，**不构成 Stage 7 Barrier**；Stage 7 Barrier 由 S7-04（需用户授权）生成的 migration_replica 最终报告 13 维全通过后成立（§4.6）。
 
 ### 8.2 S7-03 内部可并行拆分（写集互斥；每个子任务独立合同+验收）
 
@@ -534,4 +534,4 @@ S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/�
 - 安全决策记录至少覆盖设计 §18.5 六项（公网 HTTP 风险接受、Basic Auth 与身份 Header 信任边界、CSRF 规则、secret 边界、AI 无凭据/无写权限边界、原始响应受限留存边界），并为部署维度（§2.10）提供“风险记录存在”的证据。
 - 运行手册说明：各门禁命令的执行方式、报告生成、阻断处理、回滚与恢复演练步骤；不含真实店铺/凭据/生产值。
 - 本合同任何验收结论都由 Codex 在正式树给出；代理不得自行宣称最终验收通过。
-- 进度台账同步：Barrier 通过后更新 `plans/evidence/v2-global-progress.md` 的 Stage 7 行与总进度。
+- 进度台账同步：只有 Stage 7 Barrier 成立（S7-04 `migration_replica` 最终报告 13 维全通过）后才把 Stage 7 计为通过并更新总进度；S7-03 synthetic pre-gate 通过只更新子项状态，**不累计阶段进度**。
