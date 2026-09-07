@@ -2366,14 +2366,26 @@ async function initPlanPage() {
       const payload = await apiFetch(CHANNEL_API.planAction(plan.plan_id),
         { method: "POST", body: { action: "confirm" } });
       const data = requireObject(payload, "发布确认");
-      state.planView = data.plan || state.planView;
+      const confirmedPlan = data.plan || null;
       const submission = data.submission || null;
       const job = data.job || null;
+      // 确认成功：服务端已返回冻结的 confirmed 计划（携带最新 validation）。立即以该
+      // 服务端计划重绘页首身份/状态/更新时间并把页面从“草稿向导编辑”切到“只读复查”
+      // （renderReadonlyReview 依据 confirmedPlan.validation 重建校验结果），不等用户
+      // 刷新才把页首/校验区从草稿改成已确认。确认是幂等终态：成功后不再展示草稿向导。
+      if (confirmedPlan) {
+        state.planView = confirmedPlan;
+        renderPlanIdentity(confirmedPlan);
+        wizard.hidden = true;
+        readonlyReview.hidden = false;
+        renderReadonlyReview(confirmedPlan);
+        setNotice("该计划已确认（确认即冻结 payload），只读复查。", "editor");
+      }
       // 确认后明确显示 Job 正在运行，避免用户误以为无响应
       showJobPanel(job, submission);
       trackJob(job, submission);
       $("plan-job-refresh").hidden = false;
-      // 发布控件已用完：避免重复点击
+      // 发布控件已用完：避免重复点击，禁止产生第二次确认
       const saveBtn = $("plan-save-draft");
       const confirmBtn = $("plan-confirm");
       if (saveBtn) saveBtn.hidden = true;

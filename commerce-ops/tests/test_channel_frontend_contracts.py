@@ -748,6 +748,35 @@ def test_channel_js_confirm_checks_failed_refetches_once_and_repaints() -> None:
     assert "alertError(alertNode, LOAD_FALLBACK_TEXT);" in src  # 其它错误仍白名单
 
 
+def test_channel_js_confirm_success_redraws_confirmed_plan_immediately() -> None:
+    """防回归：确认成功且服务端返回 confirmed 计划时，立即以该服务端计划重绘页首身份/
+    状态/更新时间和校验区，并把页面从“草稿向导编辑”切到“只读复查”；不等用户刷新才把
+    页首/校验从草稿改成已确认。该重绘必须发生在 Job 面板/追踪逻辑（showJobPanel/
+    trackJob）之前，保存与确认按钮仍隐藏、不产生第二次确认；Job 面板与成功/失败终态
+    判定逻辑保持不变。旧缺陷形态（仅赋值 state.planView 而不重绘页首/校验区）不得回退。"""
+    src = _src()
+    # 服务端返回冻结的 confirmed 计划（携带最新 validation）作为重绘来源。
+    assert "const confirmedPlan = data.plan || null;" in src
+    # 立即用 confirmed 计划重绘：页首身份/状态/更新时间 + 只读复查（重建校验结果）。
+    assert "state.planView = confirmedPlan;" in src
+    assert "renderPlanIdentity(confirmedPlan);" in src
+    assert "wizard.hidden = true;" in src
+    assert "readonlyReview.hidden = false;" in src
+    assert "renderReadonlyReview(confirmedPlan);" in src
+    # 重绘顺序约束：先把页首/校验区投影为已确认，再进行 Job 展示/追踪；用户无需刷新
+    # 即看到已确认态，同时确认按钮隐藏、防止第二次确认。
+    assert src.index("renderPlanIdentity(confirmedPlan);") < src.index("trackJob(job, submission);")
+    assert src.index("renderReadonlyReview(confirmedPlan);") < src.index("showJobPanel(job, submission);")
+    assert src.index("showJobPanel(job, submission);") < src.index("confirmBtn.hidden = true;")
+    # 只读复查提示与 Job 面板/按钮隐藏仍在成功分支（幂等终态，不产生第二次确认）。
+    assert "确认即冻结 payload" in src
+    assert "trackJob(job, submission);" in src
+    assert "if (saveBtn) saveBtn.hidden = true;" in src
+    assert "if (confirmBtn) confirmBtn.hidden = true;" in src
+    # 旧缺陷形态：只把 data.plan 赋值给 state.planView 而不同步重绘页首/校验区，不得回退。
+    assert "state.planView = data.plan || state.planView;" not in src
+
+
 # ---------------------------------------------------------------------------
 # 纯函数事实断言
 # ---------------------------------------------------------------------------
