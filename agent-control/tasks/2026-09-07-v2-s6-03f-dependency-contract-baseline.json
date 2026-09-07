@@ -1,0 +1,30 @@
+{
+  "task_id": "2026-09-07-v2-s6-03f-dependency-contract-baseline",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-03f-dependency-contract-baseline",
+  "objective": "同步 commerce-ops 依赖合同测试与已批准的 Mercado/Paris 单向本地 path 依赖，继续精确冻结依赖列表和来源路径。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_product_core_revision_adapter.py",
+    "commerce-ops/tests/test_public_surface.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s603f-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s603f-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_product_core_revision_adapter.py commerce-ops/tests/test_public_surface.py commerce-ops/tests/test_channel_adapter_bridges.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "依赖等值列表包含 product-core、product-ingest、mercado-ops、paris-ops 及现有 Web/媒体依赖，顺序与 pyproject 一致。",
+    "tool.uv.sources 等值集合精确包含四个本地包，Mercado/Paris 路径分别锁定 ../mercado-ops/tool-src 与 ../paris-ops/tool-src。",
+    "不修改依赖声明、锁文件或生产代码；仅一个 allowlist 提交。"
+  ]
+}

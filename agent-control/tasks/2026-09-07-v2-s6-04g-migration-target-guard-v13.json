@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-07-v2-s6-04g-migration-target-guard-v13",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-04g-migration-target-guard-v13",
+  "objective": "让 product-v1 非破坏迁移目标守卫适配当前 migration 13 完整 schema：允许新版本新增表在完全空状态下作为受管结构存在，但任何库存、渠道或其它新增业务行仍 fail-closed，恢复既有迁移编排测试。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_service.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_integration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/**",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s604g-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s604g-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_product_v1_migration_target_guard.py commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_product_v1_migration_apply_integration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "目标 schema 结构从当前权威 migration 结果/明确受管表合同识别，不再把 migration 11-13 的合法空表误判为 schema_mismatch。",
+    "NEW_EMPTY 与 MATCHING_RUN 只允许所有非迁移受管业务表为空；任一新增库存、成本、分配、渠道账号、计划、Listing、Submission、Job、snapshot 或占用历史行均以 unknown_target_content fail-closed。",
+    "既有未知文件、blob、staging、intake、媒体、SKU、journal、迁移证据及身份冲突拒绝语义不放宽，错误 reason 保持稳定。",
+    "所有测试只使用 tmp_path 与合成数据，不读取正式运行态；仅一个 allowlist 提交。"
+  ]
+}

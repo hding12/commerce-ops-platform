@@ -1,0 +1,31 @@
+{
+  "task_id": "2026-09-07-v2-s6-04f-migration-test-baselines",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-04f-migration-test-baselines",
+  "objective": "修复 migration 13 合入后两个旧迁移专项测试对全局尾版本的错误冻结：各测试继续严格验证自己负责的 v10/v12 结构、升级、回滚与 checksum，不再假设后续迁移不存在。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_media_mutation_schema.py",
+    "commerce-ops/tests/test_inventory_allocation_schema.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s604f-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s604f-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_media_mutation_schema.py commerce-ops/tests/test_inventory_allocation_schema.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "v10/v12 专项仍精确冻结对应 migration 的名称、checksum、DDL、升级、回滚、并发与约束，不削弱这些断言。",
+    "fresh/current-tail 类断言从权威 get_migrations 派生当前完整版本序列；模拟旧注册表的测试恢复后允许继续应用 v10/v12 之后已批准迁移。",
+    "checksum drift 测试只构造目标版本及其历史前缀，避免未来尾迁移导致 unknown_schema_version 掩盖目标断言。",
+    "不得修改生产代码、迁移注册表或依赖声明；仅一个 allowlist 提交。"
+  ]
+}
