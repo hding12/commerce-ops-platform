@@ -34,8 +34,11 @@
   / ``save_locked(conn, previous, current)`` /
   ``delete_draft_locked(conn, previous)`` —— 调用方连接**必须已处于显式事务**
   （``SQLiteDatabase.transaction`` 的 ``BEGIN IMMEDIATE``），方法自身不
-  begin/commit/rollback/close、不读时钟、不读环境；非事务连接稳定拒绝
-  （``InvalidStateError``，reason ``requires_transaction``）。独立 create 只写
+  begin/commit/rollback/close、不读时钟、不读环境；无 sqlite3 事务语义或伪
+  ``in_transaction=True`` 但无 callable ``execute`` 的（伪）连接稳定拒绝
+  （``InvalidArgumentError`` field=conn reason=invalid_type，零 SQL），真连接非
+  事务稳定拒绝（``InvalidStateError``，reason ``requires_transaction``）。独立
+  create 只写
   ``source_hero_mutation_id``（``source_mutation_id`` 恒为 NULL），在同事务内
   确定性确认来源 ``media_mutations`` 行**存在**且满足 migration 10 来源约束
   （hero mutate + create_draft/clone_draft + completed + 同 product_key/object_id），
@@ -494,16 +497,45 @@ def _source_hero_mutation_eligible(conn: sqlite3.Connection,
     )
 
 
-def _require_transaction(conn: object) -> "sqlite3.Connection":
-    """transaction-only 原语门禁：调用方连接必须处于显式事务（方法自身不
-    begin/commit/rollback/close，事务生命周期与写锁全归调用方）。非 sqlite3
-    连接、非连接对象或未处于事务的连接一律稳定拒绝（不回显连接值）。"""
-    # 用 ``in_transaction`` 鸭子判定（既有测试的故障注入代理连接包装真实
-    # sqlite3.Connection，非 isinstance 子类；与 ledger 的 transaction 门禁同
-    # 语义）；``getattr`` 默认 False 使任意非连接对象稳定落入拒绝分支。
-    if getattr(conn, "in_transaction", False) is not True:
+def _require_transaction(conn: object) -> None:
+    """transaction-only 原语门禁：``conn`` 必须暴露处于**显式事务**中的 sqlite3
+    连接语义（真实 ``sqlite3.Connection`` 或透明代理——含测试故障注入代理）以及
+    后续 SQL 实际依赖的最小能力（callable ``execute``），否则稳定拒绝且不触碰
+    任何 SQL（零写入、不隐式开/关事务）：
+
+    - 不暴露 ``in_transaction`` 状态或暴露非 bool（任意对象）→
+      ``InvalidArgumentError``（field=conn, reason=invalid_type）；
+    - 伪造 ``in_transaction=True`` 但**无 callable ``execute``** 的对象 → 同样
+      ``InvalidArgumentError``（field=conn, reason=invalid_type），防止后续
+      ``conn.execute`` 泄漏原始 ``AttributeError``；
+    - 读取连接状态/能力遇到 sqlite3 故障（如连接已关闭）→ 固定
+      ``storage_failure``；
+    - 连接有效但**未处于显式事务** → ``InvalidStateError``（reason
+      ``requires_transaction``）。
+
+    门禁与已修正的 Gallery ``register_locked`` 原语语义一致；只做状态/能力判定，
+    自身不 begin/commit/rollback/close，事务生命周期与写锁全归调用方。
+    """
+    try:
+        in_transaction = getattr(conn, "in_transaction", None)
+    except sqlite3.Error as exc:
+        raise _storage_error() from exc
+    if not isinstance(in_transaction, bool):
+        raise _invalid(
+            "conn", "invalid_type",
+            "conn must be a sqlite3 connection inside an explicit transaction",
+        )
+    if not in_transaction:
         raise _transaction_required()
-    return conn  # type: ignore[return-value]
+    try:
+        execute = getattr(conn, "execute", None)
+    except sqlite3.Error as exc:
+        raise _storage_error() from exc
+    if not callable(execute):
+        raise _invalid(
+            "conn", "invalid_type",
+            "conn must be a sqlite3 connection inside an explicit transaction",
+        )
 
 
 # ---------------------------------------------------------------- 写入原语
@@ -746,8 +778,10 @@ class SQLiteHeroVersionRepository:
 
         供后续媒体提交器在同一 ``BEGIN IMMEDIATE`` 事务（先经台账 resolve/insert
         ``media_mutations`` completed create_draft/clone_draft 行）内复用；调用方
-        连接**必须已处于显式事务**（否则 ``InvalidStateError`` reason
-        ``requires_transaction``），本方法不 begin/commit/rollback/close、不读
+        连接**必须已处于显式事务**（真连接非事务 → ``InvalidStateError``
+        requires_transaction；无 sqlite3 语义/无 callable execute 的（伪）连接 →
+        ``InvalidArgumentError`` field=conn reason=invalid_type，见
+        ``_require_transaction``），本方法不 begin/commit/rollback/close、不读
         时钟、不读环境。只写 ``source_hero_mutation_id``，``source_mutation_id``
         恒为 NULL（migration 10 两类来源 XOR）。
 
@@ -836,9 +870,12 @@ class SQLiteHeroVersionRepository:
                     current: HeroVersion) -> HeroVersion:
         """显式事务内 CAS 保存（供媒体提交器复用；语义 = ``save``）。
 
-        要求调用方连接已处于显式事务（reason ``requires_transaction``）；方法自身
-        不 begin/commit/rollback/close。输入校验（类型/身份/创建审计/时间线/状态
-        机迁移/终态冻结）与落库核心 ``_apply_save`` 与 standalone ``save`` 共用
+        要求调用方连接已处于显式事务（真连接非事务 → ``InvalidStateError``
+        requires_transaction；无 sqlite3 语义/无 callable execute 的（伪）连接 →
+        ``InvalidArgumentError`` field=conn reason=invalid_type，见
+        ``_require_transaction``）；方法自身不 begin/commit/rollback/close。输入
+        校验（类型/身份/创建审计/时间线/状态机迁移/终态冻结）与落库核心
+        ``_apply_save`` 与 standalone ``save`` 共用
         同一套代码：数据库快照与 ``previous`` 逐字段一致才写入 ``current``，旧快照
         （``ConflictError`` hero_version_changed）、缺失
         （``NotFoundError`` hero_version_not_found）与改名撞名
@@ -976,8 +1013,11 @@ class SQLiteHeroVersionRepository:
                             previous: HeroVersion) -> None:
         """显式事务内 CAS 删除（供媒体提交器复用；语义 = ``delete_draft``）。
 
-        要求调用方连接已处于显式事务（reason ``requires_transaction``）；方法自身
-        不 begin/commit/rollback/close。与 ``previous`` 精确一致的 DRAFT 才在同一
+        要求调用方连接已处于显式事务（真连接非事务 → ``InvalidStateError``
+        requires_transaction；无 sqlite3 语义/无 callable execute 的（伪）连接 →
+        ``InvalidArgumentError`` field=conn reason=invalid_type，见
+        ``_require_transaction``）；方法自身不 begin/commit/rollback/close。与
+        ``previous`` 精确一致的 DRAFT 才在同一
         事务**先删绑定再删版本行**；READY/ARCHIVED、旧快照
         （``ConflictError`` hero_version_changed）、不存在
         （``NotFoundError`` hero_version_not_found）或错误参数一律 fail-closed。

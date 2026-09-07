@@ -31,7 +31,10 @@
   delete_draft 一律稳定 ConfigurationError ``corrupt_stored_record``，不静默修复。
 - 公开错误不回显动态值（名称 / ID / mutation ID / SHA / variant_id / 时间 / 路径）。
 - S4-02F3 显式事务内原语（``create_draft_locked`` / ``save_locked`` /
-  ``delete_draft_locked``）：非事务连接拒绝；独立 create 只写
+  ``delete_draft_locked``）：连接门禁分类稳定（真连接非事务 →
+  requires_transaction；无 sqlite3 语义/伪 in_transaction 无 callable execute 的
+  （伪）连接 → InvalidArgumentError conn/invalid_type；已关闭连接读取故障 →
+  storage_failure，均零 SQL/零写入、不泄漏底层 AttributeError）；独立 create 只写
   ``source_hero_mutation_id``（``source_mutation_id`` 恒 NULL）并在同事务内确认
   来源 ``media_mutations`` 行满足 migration 10 来源约束（存在、同商品、同
   object、hero mutate create_draft/clone_draft completed）；来源缺失 →
@@ -1459,8 +1462,9 @@ def _source_columns(db_path: str, hero_version_id: str) -> tuple[object, object]
 def test_locked_writes_reject_connections_without_active_transaction(
     database, repo, db_path,
 ) -> None:
-    """非事务连接 / 非连接对象 → InvalidStateError requires_transaction（原语
-    自身不 begin/commit；也不允许在 autocommit 连接上裸写）。"""
+    """真连接未处于显式事务 → InvalidStateError requires_transaction；无 sqlite3
+    事务语义的任意对象 → InvalidArgumentError conn/invalid_type（原语自身不
+    begin/commit；也不允许在 autocommit 连接上裸写）。"""
     _seed_hero_source_mutation(db_path, "mm-txn-1", object_id="hero-txn")
     version = draft(hero_version_id="hero-txn")
     conn = database.connect()
@@ -1479,12 +1483,90 @@ def test_locked_writes_reject_connections_without_active_transaction(
         assert exc.value.details == {"reason": "requires_transaction"}
     finally:
         conn.close()
-    # 非连接对象同样稳定拒绝（getattr 门禁），不泄漏 AttributeError。
-    with pytest.raises(InvalidStateError) as exc:
+    # 非连接对象（无 sqlite3 事务语义）→ 稳定 InvalidArgumentError，不泄漏
+    # AttributeError。
+    with pytest.raises(InvalidArgumentError) as exc:
         repo.save_locked(object(), version, version)  # type: ignore[arg-type]
-    assert exc.value.details == {"reason": "requires_transaction"}
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+    assert exc.value.details == {"field": "conn", "reason": "invalid_type"}
+    _assert_no_echo(exc.value, "hero-txn", "mm-txn-1")
     assert _count(db_path, "hero_versions") == 0
     assert _count(db_path, "hero_version_bindings") == 0
+
+
+class _FakeInTransactionConnection:
+    """伪造 ``in_transaction=True`` 但**无 callable ``execute``** 的假连接（坏连接
+    稳定拒绝测试用：必须被门禁拒绝而非在首次 SQL 泄漏原始 AttributeError）。"""
+
+    @property
+    def in_transaction(self) -> bool:
+        return True
+
+
+def test_locked_writes_reject_fake_in_transaction_conn_without_execute(
+    database, repo, db_path,
+) -> None:
+    """伪造 in_transaction=True 但无 callable execute → 三个原语全部稳定
+    InvalidArgumentError（field=conn, reason=invalid_type，零 SQL/零写入），不泄漏
+    原始 AttributeError；真实连接（含透明代理路径）不受影响。"""
+    _seed_hero_source_mutation(db_path, "mm-fake-1", object_id="hero-fake")
+    version = draft(hero_version_id="hero-fake")
+    fake = _FakeInTransactionConnection()
+    calls = (
+        lambda: repo.create_draft_locked(
+            fake, version, source_hero_mutation_id="mm-fake-1"),
+        lambda: repo.save_locked(fake, version, version),
+        lambda: repo.delete_draft_locked(fake, version),
+    )
+    for call in calls:
+        with pytest.raises(InvalidArgumentError) as exc:
+            call()  # type: ignore[misc,arg-type]
+        assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+        assert exc.value.details == {"field": "conn", "reason": "invalid_type"}
+        _assert_no_echo(exc.value, "hero-fake", "mm-fake-1", "hero-repo.db")
+    # 拒绝发生在任何 SQL 之前：库中零残留（假连接从未被用于执行）。
+    assert _count(db_path, "hero_versions") == 0
+    assert _count(db_path, "hero_version_bindings") == 0
+    assert _count(db_path, "media_mutations", "mutation_id = ?",
+                  ("mm-fake-1",)) == 1
+    # 真实连接不受影响（透明代理仍可登记并读回）。
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            repo.create_draft_locked(conn, version,
+                                     source_hero_mutation_id="mm-fake-1")
+    finally:
+        conn.close()
+    assert repo.get("hero-fake") == version
+    assert _source_columns(db_path, "hero-fake") == (None, "mm-fake-1")
+
+
+def test_locked_writes_map_closed_connection_probe_to_storage_failure(
+    database, repo, db_path,
+) -> None:
+    """真连接已关闭：读取事务状态抛 sqlite3 故障 → 固定 storage_failure（不回显
+    底层正文、零写入），不误报为 requires_transaction/invalid_type。"""
+    _seed_hero_source_mutation(db_path, "mm-closed-1", object_id="hero-closed")
+    version = draft(hero_version_id="hero-closed")
+    conn = database.connect()
+    conn.close()
+    calls = (
+        lambda: repo.create_draft_locked(
+            conn, version, source_hero_mutation_id="mm-closed-1"),
+        lambda: repo.save_locked(conn, version, version),
+        lambda: repo.delete_draft_locked(conn, version),
+    )
+    for call in calls:
+        with pytest.raises(CommerceOpsError) as exc:
+            call()
+        assert isinstance(exc.value, ConfigurationError)
+        assert exc.value.code is ErrorCode.CONFIGURATION
+        assert exc.value.details == {"reason": "storage_failure"}
+        _assert_no_echo(exc.value, "closed", "Cannot operate on a closed")
+    assert _count(db_path, "hero_versions") == 0
+    assert _count(db_path, "hero_version_bindings") == 0
+    assert _count(db_path, "media_mutations", "mutation_id = ?",
+                  ("mm-closed-1",)) == 1
 
 
 def test_locked_create_leaves_commit_decision_to_caller(
