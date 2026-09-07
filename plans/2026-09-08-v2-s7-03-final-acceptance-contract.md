@@ -89,7 +89,7 @@
 | 命令/测试类型 | S7-02 合同冻结的 migrate/verify/report 命令（实现后）；SQLite `PRAGMA integrity_check`/外键/唯一约束/账本余额重算；媒体哈希与引用校验；规范化业务快照逐项 diff |
 | 通过条件 | 源 hash 迁移前后不变；全量实体/关系迁移且**零未解释差异**（解释差异须逐条列出原因并由 Codex 核签）；同一源快照重复迁移两次结果逐字节一致（确定性）；只迁入新空根；`legacy_key` 注册与 `internal_sku` 分配完整 |
 | 阻断原因 | 任何源 hash 漂移、未迁移实体、未解释差异、未知状态、损坏媒体、校验失败、非空目标根、两次迁移结果不一致 |
-| 执行时机 | 合成根演练 L2；正式源 S7-04（需授权） |
+| 执行时机 | 合成根演练 L2；正式迁移证据进入 S7-04 `migration_replica` 最终报告（§4.6，需授权） |
 
 ### 2.3 一致性（Files/SQLite/journal 故障与并发）
 
@@ -199,7 +199,7 @@
 | 命令/测试类型 | 真实浏览器主链路（第 6 章）；HTML 字符串断言只作低层测试 |
 | 通过条件 | 桌面浏览器完成各模块主链路（商品浏览/编辑、入库、媒体管理、库存与成本、渠道计划/确认/状态）、错误路径可理解、刷新后状态持久化正确；Viewer/Editor/Publisher 可见性与后端 Capability 一致 |
 | 阻断原因 | 用户无法完成任务、错误不可理解/泄露内部细节、刷新状态丢失、前端门禁与后端不一致 |
-| 执行时机 | L2（合成根主链路）；S7-04 迁移副本全页人工验收（需授权） |
+| 执行时机 | L2（合成根主链路）；S7-04 迁移副本全页人工验收（需授权），证据进入 `migration_replica` 最终报告（§4.6） |
 
 ### 2.13 回滚
 
@@ -210,7 +210,7 @@
 | 命令/测试类型 | `commerce-ops backup / restore`（实现后）；恢复到新空根完整校验；重复 restore 幂等；数据根切换失败回切演练（临时根）；旧根保持只读断言；恢复演练两次结果一致 |
 | 通过条件 | 恢复只到新空根、完整校验后切换；失败可切回旧数据根且旧根不被工具删除/覆盖；备份后自动可恢复性检查通过；两次恢复演练一致性 |
 | 阻断原因 | 原地覆盖、非空根恢复、校验失败仍切换、旧根被改写、演练不一致 |
-| 执行时机 | 合成根演练 L2；正式回滚演练 S7-04（需授权） |
+| 执行时机 | 合成根演练 L2；正式回滚演练 S7-04（需授权），证据进入 `migration_replica` 最终报告（§4.6） |
 
 Stage 7 Barrier = 2.1–2.13 全部通过 + 第 4 章机器报告零阻断；任何一项不通过不执行 enable-writes，系统继续只读。
 
@@ -360,7 +360,7 @@ Stage 7 Barrier = 2.1–2.13 全部通过 + 第 4 章机器报告零阻断；任
 
 ### 4.1 目的
 
-S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/校验器（`commerce-ops/tests/acceptance/` 内支撑脚本或 S7-01 冻结 CLI 的 doctor/status 扩展，以 S7-01 合同为准）+ 每个 Barrier 一份落盘报告。报告用于：Stage 7 Barrier 判定、S7-04 只读切换前置、S7-05 enable-writes 复验。
+S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/校验器（`commerce-ops/tests/acceptance/` 内支撑脚本或 S7-01 冻结 CLI 的 doctor/status 扩展，以 S7-01 合同为准）+ 每轮 Barrier 一份落盘报告。报告分两类：`synthetic_gate_root`（S7-03 机器门禁）与 `migration_replica`（S7-04 授权后生成的最终报告），关系见 4.6。机器报告用于：Stage 7 Barrier 判定、S7-04 只读切换前置、S7-05 enable-writes 复验（只接受 migration_replica 最终报告）。
 
 ### 4.2 报告身份与结构（schema v1，canonical JSON）
 
@@ -373,19 +373,21 @@ S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/�
   "generated_by": {"actor": "<codex|agent 名>", "source": "cli|codex_manual"},
   "target": {
     "kind": "synthetic_gate_root | migration_replica",
-    "source_commit": "<当前被测源码 commit sha>",
-    "package_version": "<commerce_ops __version__>",
-    "python_version": "<...>",
-    "deps_lock_sha": "<uv.lock 的 sha256>",
-    "config_hash": "<运行配置输入 canonical hash>",
-    "fixture_hash": "<验收所用 fixture manifest canonical hash>",
-    "data_root": {
-      "realpath_hash": "<COMMERCE_OPS_DATA_ROOT realpath 的 sha256>",
-      "data_root_id": "<数据根稳定标识，由迁移/初始化生成>",
-      "db_schema_version": "<当前 DB schema 版本>",
-      "migration_head": "<迁移头版本>",
-      "runtime_mode": "maintenance_read_only"
-    }
+    "binding": {
+      "source_commit": "<当前被测源码 commit sha>",
+      "package_version": "<commerce_ops __version__>",
+      "python_version": "<运行 Python 版本>",
+      "deps_lock_sha": "<uv.lock 的 sha256>",
+      "config_hash": "<运行配置输入 canonical hash>",
+      "fixture_hash": "<本报告覆盖的验收 fixture manifest union canonical hash>",
+      "data_root": {
+        "realpath_hash": "<COMMERCE_OPS_DATA_ROOT realpath 的 sha256>",
+        "data_root_id": "<数据根稳定标识，由迁移/初始化生成>",
+        "db_schema_version": "<当前 DB schema 版本>",
+        "migration_head": "<迁移头版本>"
+      }
+    },
+    "runtime_mode": "maintenance_read_only"
   },
   "evidence": [],
   "summary": {
@@ -397,7 +399,29 @@ S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/�
 ```
 
 - canonical JSON 规则沿用项目既有约定：key 排序、无重复 key、无 NaN/Infinity、UTF-8、无尾随空白；自哈希 sha256 小写 64 位十六进制。
-- `runtime_mode` 在报告生成时**必须**为 `maintenance_read_only`；报告不声称可写状态。
+- `binding` 是报告与 evidence 共用的**唯一绑定对象**，字段定义见 4.2.1；校验器只依赖该定义中的字段，禁止引入表外字段。
+- `target.runtime_mode` 在报告生成时**必须**为 `maintenance_read_only`；报告不声称可写状态。
+- 报告类别：`synthetic_gate_root` 报告在 S7-03 合成根生成；`migration_replica` 最终报告在 S7-04 授权后生成并纳入 S7-04 正式迁移/Web/回滚证据；synthetic 报告不得替代正式迁移证据（4.6）。
+
+### 4.2.1 binding 对象字段定义（target.binding 与 evidence.bound 共用）
+
+| 字段 | 含义 | 说明 |
+| --- | --- | --- |
+| `source_commit` | 被测源码 commit sha | 报告与 evidence 必须同源 |
+| `package_version` | `commerce_ops __version__` | 被测包版本 |
+| `python_version` | 运行 Python 版本 | 运行时基线 |
+| `deps_lock_sha` | `uv.lock` 的 sha256 | 依赖基线 |
+| `config_hash` | 运行配置输入 canonical hash | 数据根之外影响行为的配置（环境/部署参数） |
+| `fixture_hash` | 本报告覆盖的验收 fixture manifest（union）canonical hash | 合成数据/媒体/浏览器 fixture 清单 |
+| `data_root.realpath_hash` | `COMMERCE_OPS_DATA_ROOT` realpath 的 sha256 | 数据根位置指纹 |
+| `data_root.data_root_id` | 数据根稳定标识（迁移/初始化生成） | 同一根多次运行不变 |
+| `data_root.db_schema_version` | 当前 DB schema 版本 | 与迁移注册表一致 |
+| `data_root.migration_head` | 迁移头版本 | 与 db_schema_version 一致 |
+
+规则：
+
+- `binding` 是证据 hash/版本/数据根绑定的唯一事实源；校验器逐字段校验并**拒绝未定义字段**（防止 schema 与规则漂移）。
+- `evidence.bound` 缺省继承报告 `target.binding`；显式给出时必须是同一 `binding` 结构且与 `target.binding` 逐字段一致，任何字段不一致 → 该项 `stale`。同一报告内的 evidence 不允许携带不同于报告绑定的绑定。
 
 ### 4.3 evidence 项 schema
 
@@ -411,41 +435,49 @@ S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/�
   "exit_code": 0,
   "status": "passed | failed | unknown | missing | stale",
   "artifacts": [{"path": "<报告内相对路径>", "sha256": "<...>", "kind": "log|capture|report|fixture"}],
-  "bound": {"source_commit": "...", "data_root_fingerprint": "...", "migration_head": "...", "package_version": "..."},
+  "bound": {"<可选；同一 binding 结构（4.2.1），缺省继承 target.binding；显式给出必须逐字段一致>"},
   "reused_from": {"report_id": "...", "evidence_id": "..."},
   "note": "<中文说明；不含秘密>",
   "duration_ms": 0
 }
 ```
 
-- `status` 闭集为上述 5 值。要求项**未产出**记录 = `missing`；执行中断/未终止/结果无法判定 = `unknown`；产出但绑定漂移或早于基线 = `stale`。矩阵中不属于当前 gate 的项（如 S7-04 正式迁移项）**不进入**本报告，而进入对应子 gate 报告。
+- `status` 闭集为上述 5 值。要求项**未产出**记录 = `missing`；执行中断/未终止/结果无法判定 = `unknown`；产出但绑定漂移或早于基线 = `stale`。
+- `bound` 语义：缺省继承报告 `target.binding`；显式给出必须是同一 `binding` 结构（4.2.1）且逐字段一致，不一致 → 该项 `stale`；校验器只依赖 4.2.1 已定义字段。
+- 不属于当前报告类别的项**不进入**本报告：S7-03 synthetic 报告不含 S7-04 正式迁移/全页 Web/回滚项；这些项在 S7-04 `migration_replica` 最终报告中记录（4.6）。
 - `reused_from` 仅当 §1.2 复用条件全部成立且原 evidence 为 passed 时可填；复用仍计入当前报告并通过校验器核对原 artifact hash。
 
 ### 4.4 绑定、不可复用与阻断
 
-- **绑定**：每项 evidence 绑定 `(source_commit, package_version, migration_head, data_root_fingerprint, config_hash, fixture_hash)`。报告 target 与 evidence bound 不一致 → 该项 `stale`。
+- **绑定**：报告绑定 = `target.binding`（4.2.1：`source_commit / package_version / python_version / deps_lock_sha / config_hash / fixture_hash / data_root{realpath_hash, data_root_id, db_schema_version, migration_head}`）。每项 `evidence.bound` 必须等于报告绑定（缺省继承，显式给出须逐字段一致）；不一致 → 该项 `stale`。不再使用独立的 `data_root_fingerprint` 字段名。
 - **不可复用条件**（命中任一条即 stale/missing 阻断）：不同 commit/版本/锁文件；不同数据根或 root 标识；不同 migration head/schema 版本；fixture/config hash 不同；原 artifact 缺失或 hash 不符；产生时间早于证据所依赖的最近一次基线变更；运行环境无法说明。
 - **阻断**：summary 中 `failed + unknown + missing + stale > 0` → `blocked=true`，阻断原因逐条列出；任何维度阻断 → final gate 阻断。`passed` 的 evidence 若其 artifact 之后被修改/删除 → 复核时降级为 missing/stale。
 - 阶段内没触及的项目不重复回归，但其 final-gate evidence 必须复用**同绑定**既有通过证据并显式 `reused_from`；无法绑定的一律重跑。
 
-### 4.5 服务重启不得绕过
+### 4.5 服务重启与授权生命周期（fail-closed：重启不绕过，普通重启也不重复授权）
 
-- 系统启动始终解析持久化 runtime mode；没有任何环境变量能把系统置为可写（commerce-ops AGENTS §3.6）。
-- 若持久 mode 为只读：重启后仍只读，final-gate 阻断项不因重启消失。
-- 若此前 enable-writes 已通过且持久为可写：每次服务重启/更新（package_version 或 migration_head 或 source_commit 变化）后，写入开放前必须**重新执行 enable-writes 同款复验**（第 5 章）；任一证据 failed/unknown/missing/stale、报告 hash 不匹配或绑定漂移 → 降级 `MAINTENANCE_READ_ONLY` 并阻断业务写入，复验动作写入审计。因此“重启绕过门禁”不可行：绕过所需证据在重启后必须重新成立且可审计。
+- 系统启动始终解析持久化 runtime mode；没有任何环境变量能把系统置为可写（commerce-ops AGENTS §3.6）。持久 writable 授权 = “此前 enable-writes 复验通过后持久化的授权记录 + 其绑定的 migration_replica 最终报告”。
+- **每次启动自动执行 fail-closed 复验**（无需 Admin 手工操作）：重算报告 `report_sha256`，核对授权绑定（4.2.1 全字段：source_commit / package_version / python_version / deps_lock_sha / config_hash / fixture_hash / data_root 指纹与 schema/migration）与报告证据有效性（无 failed/unknown/missing/stale）。
+  - 从未授权 → 以 `MAINTENANCE_READ_ONLY` 启动。
+  - 已授权且绑定**完全一致**、证据有效 → 保持 writable；**普通服务重启（源码/版本/migration/data root/config 均未变化）不得再次要求 Admin 手工 enable-writes**。
+  - 任何漂移（commit/package/migration/data root/config/fixture/report hash）或证据 failed/unknown/missing/stale → **自动降级 `MAINTENANCE_READ_ONLY`** 并阻断业务写入，直到重新完成全部门禁并由 Admin 显式执行 enable-writes（第 5 章复验）。
+- 启动复验结论与任何降级原因写入审计（可追溯）。
+- 因此“重启绕过门禁”不可行：漂移不会因重启被放行（自动降级），普通重启也不会被要求重复授权（自动复验）；两条路径都无需人工干预且都可审计。
 
-### 4.6 报告生成与保存
+### 4.6 报告类别、生成与保存
 
-- 每轮 Barrier 生成一份报告；保存于验收运行目录/证据目录（不入 git 敏感区），`report_sha256` 与路径记录到进度台账。
-- S7-04 只读切换与 S7-05 enable-writes 均以**最新**报告为前置；引用旧报告必须记录报告 id 并重新核验 hash 与绑定。
+- **S7-03 `synthetic_gate_root` 报告**：Stage 7 Barrier 时在合成临时根生成，覆盖可在合成根证明的全部机器证据（Git/安全/故障/一致性/商品/AI/图片/库存/渠道/部署/兼容等，含 Web 主链路）。
+- **S7-04 `migration_replica` 最终报告**：由 Codex 在用户授权 S7-04 后于正式迁移副本上生成，**必须覆盖全部 13 维**，并把 S7-04 正式迁移证据（源 hash 不变、全量实体/关系迁移、两次确定性比对、零未解释差异）、迁移副本 Web 全页人工验收证据与真实回滚演练证据纳入。S7-03 synthetic 报告只能作为其中**同绑定**可复用的机器证据来源（`reused_from`），**不得替代**正式迁移、Web 全页与回滚证据。
+- **S7-05 enable-writes 只接受 `migration_replica` 最终报告**（13 维齐全、已纳入 S7-04 证据）作为前置；synthetic 报告不满足该前置。S7-04 仍需用户授权，本报告生成不改变该授权边界。
+- 每轮 Barrier/切换生成一份报告；保存于验收运行目录/证据目录（不入 git 敏感区），`report_sha256` 与路径记录到进度台账。引用旧报告必须记录报告 id 并重新核验 hash 与绑定。
 
 ## 5. enable-writes 前置校验（S7-05 命令复验合同）
 
 `commerce-ops system enable-writes`（S7-01 冻结 CLI；Admin-only、显式参数）在任何阶段只接受**当前处于 `MAINTENANCE_READ_ONLY`** 的状态执行，且必须按序复验：
 
-1. final-gate 报告存在、`schema_version == 1`、`gate == s7-final`、重算 `report_sha256` 一致。
+1. final-gate 报告存在且为 **`migration_replica` 最终报告**（4.6：13 维齐全、已纳入 S7-04 正式迁移/Web/回滚证据；synthetic 报告不满足）；`schema_version == 1`、`gate == s7-final`、重算 `report_sha256` 一致。
 2. `summary.blocked == false`：failed/unknown/missing/stale 全零；13 维全部 passed。
-3. 绑定核验：当前 `source_commit/package_version/migration_head/deps_lock_sha` == 报告 target；`COMMERCE_OPS_DATA_ROOT` realpath/data_root_id/db_schema_version == 报告 target。
+3. 绑定核验：当前 `source_commit/package_version/deps_lock_sha/config_hash/fixture_hash` 与 `COMMERCE_OPS_DATA_ROOT` 的 `realpath_hash/data_root_id/db_schema_version/migration_head` 逐字段 == 报告 `target.binding`（4.2.1 全字段）。
 4. 完整性：SQLite integrity/外键/唯一约束通过；migration journal 无 pending/needs_review；无未完成 restore；业务级 UNKNOWN/NEEDS_REVIEW 清单已声明（迁移/完整性未知状态零）。
 5. S7-04 人工验收清单（Codex + 用户授权记录）已归档；安全决策记录与运行手册存在。
 6. 写锁/租约无活动；审计可写；复验动作本身写审计。
@@ -492,7 +524,7 @@ S7-03 实现必须提供：报告 schema（本文档为准）+ 报告生成器/�
 
 ### 8.3 S7-04/05 边界（仍需用户授权与人工动作）
 
-- **S7-04**：由 Codex 单独向用户请求正式运行态读取/迁移授权后执行：源全量清单/大小/hash → 复制到新空根 → 迁移两次确定性比对 → SQLite/媒体/规范化快照校验 → 迁移副本只读 Browser 全页人工验收 → 真实回滚演练。任何错误/未解释差异/未知状态/损坏媒体阻止切换。
+- **S7-04**：由 Codex 单独向用户请求正式运行态读取/迁移授权后执行：源全量清单/大小/hash → 复制到新空根 → 迁移两次确定性比对 → SQLite/媒体/规范化快照校验 → 迁移副本只读 Browser 全页人工验收 → 真实回滚演练，并生成 `migration_replica` 最终报告（4.6，13 维 + S7-04 证据）。任何错误/未解释差异/未知状态/损坏媒体阻止切换。
 - **S7-05**：机器报告 + 人工验收都通过后，由 **Admin 人工执行** `commerce-ops system enable-writes`（第 5 章复验）；不是任何代理可自动执行的动作。
 - 本合同与 S7-03 执行期**不读取正式数据、不执行 enable-writes**；授权记录写入进度台账与安全决策记录。
 
