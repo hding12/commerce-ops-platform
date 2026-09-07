@@ -1,0 +1,280 @@
+"""Paris 平台响应/载荷的确定性解析（纯函数，S6-03）。
+
+只做**结构解析**与稳定 token 归一，不做 IO、不做任何写。所有字段名来自既有
+paris-ops 客户端/命令与设计记录中对 Paris 响应形状的约定；解析失败由调用方按
+合同分类（响应不可解析 → 不确定传输 ``response_parse_failed``；结构校验失败 →
+局部 ``ChannelError``）。示例/字段一律为渠道官方字段，不涉及真实凭据。
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from typing import Any
+
+# 创建响应中商品外部 id 的候选键（**确定性顺序**；允许嵌套在 product 对象内）。
+_PRODUCT_ID_KEYS: tuple[str, ...] = ("id", "productId", "product_id")
+
+# 审核态（statusApproval）与渠道态（status）的稳定 token 集合。
+_APPROVAL_TOKENS = frozenset({"approved", "pending", "rejected"})
+_STATUS_TOKENS = frozenset(
+    {"enabled", "disabled", "locked", "deleted", "inactive", "suspended"}
+)
+
+
+def parse_frozen_payload_document(payload_bytes: bytes) -> dict[str, Any]:
+    """把冻结 payload 字节解析为 JSON object（非 dict/非法 JSON 抛 ValueError）。
+
+    只接受顶层 object（Paris 写载荷均为 object）；错误信息不带正文内容。
+    """
+    try:
+        text = payload_bytes.decode("utf-8")
+        parsed = json.loads(text)
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("frozen payload is not utf-8 json") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("frozen payload must be a json object")
+    return parsed
+
+
+def extract_product_external_id(document: Mapping[str, Any]) -> str | None:
+    """从创建/读回响应确定性提取商品外部 id（候选键顺序固定，不猜测）。
+
+    顺序：顶层 ``id``/``productId``/``product_id`` → 嵌套 ``product`` 对象同键。
+    找到的第一个非空字符串即返回；都没有返回 None（调用方按不确定传输解析失败
+    处理，禁止猜测/拼装）。
+    """
+    for candidate in (document, document.get("product") if isinstance(document.get("product"), dict) else None):
+        if not isinstance(candidate, Mapping):
+            continue
+        for key in _PRODUCT_ID_KEYS:
+            value = candidate.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def _unwrap_list_container(data: Any) -> list[Any]:
+    """解析集合响应容器：``{results|data: [...]}`` 或直接 list。"""
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("results", "data"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return value
+    return []
+
+
+def _identity(value: Any) -> str:
+    """取条目稳定身份字段（id/familyId 等），非空字符串才返回。"""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return ""
+
+
+def family_candidates(data: Any, search_term: str) -> list[tuple[str, str]]:
+    """官方 families 结果按 term 过滤为 ``(category_id, name)`` 候选（保持顺序）。
+
+    Paris 的官方「类目」第一层 = family（root taxonomy，带官方 id 与名称）；
+    嵌套叶子 category 属编译映射事实，不在 AI 搜索面。term 为空时返回全部；
+    无 id/无名称的条目跳过。匹配对 family id 与 name 均大小写不敏感子串匹配。
+    """
+    term = (search_term or "").strip().lower()
+    candidates: list[tuple[str, str]] = []
+    for entry in _unwrap_list_container(data):
+        if not isinstance(entry, dict):
+            continue
+        category_id = _identity(entry.get("id") or entry.get("familyId"))
+        name = _identity(entry.get("name") or entry.get("label") or entry.get("description"))
+        if not category_id or not name:
+            continue
+        if term and term not in category_id.lower() and term not in name.lower():
+            continue
+        candidates.append((category_id, name))
+    return candidates
+
+
+def family_ids(data: Any) -> set[str]:
+    """官方 families 结果的所有 family id（用于类目存在性实时检查）。"""
+    result: set[str] = set()
+    for entry in _unwrap_list_container(data):
+        if not isinstance(entry, dict):
+            continue
+        category_id = _identity(entry.get("id") or entry.get("familyId"))
+        if category_id:
+            result.add(category_id)
+    return result
+
+
+def attribute_schema_items(data: Any) -> list[dict[str, Any]]:
+    """family 属性 Schema 解析 → ``[{attribute_id, required, ...}]``（保持顺序）。
+
+    ``required`` 只在响应显式给出 JSON true 时成立（不做自由文本猜测）；响应无
+    id 的条目跳过。值域（domain）不在 family 属性端点返回，置空由调用方处理。
+    """
+    items: list[dict[str, Any]] = []
+    for entry in _unwrap_list_container(data):
+        if not isinstance(entry, dict):
+            continue
+        attribute_id = _identity(entry.get("id"))
+        if not attribute_id:
+            continue
+        required = entry.get("required", entry.get("isRequired", entry.get("mandatory", False)))
+        items.append({"attribute_id": attribute_id, "required": required is True})
+    return items
+
+
+def parse_product_view(data: Any) -> dict[str, Any]:
+    """公共 ``GET /v2/products/{id}`` 读回的统一归一视图（纯解析）。
+
+    容忍 ``{...}`` 或 ``{product: {...}}`` 嵌套；变体列表取
+    ``variants``（可能位于 product 对象内）。返回：
+    ``{external_id, status, approval, variants: [...]}``，每个 variant 归一为
+    ``{external_id, sku, status, approval, media_count, quantity}``
+    （缺失字段为 None/0，不做默认猜测；sku 取 skuSeller/sku/skuId/id 首个非空）。
+    """
+    root: dict[str, Any] = {}
+    if isinstance(data, dict):
+        root = data
+        nested = root.get("product")
+        if isinstance(nested, dict):
+            merged: dict[str, Any] = dict(nested)
+            for key, value in root.items():
+                if key not in merged and key != "product":
+                    merged[key] = value
+            root = merged
+    if not isinstance(root, dict):
+        root = {}
+
+    variants: list[dict[str, Any]] = []
+    for entry in root.get("variants", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        variants.append(_normalize_variant(entry))
+
+    return {
+        "external_id": _identity(root.get("id") or root.get("productId")),
+        "status": _token_or_none(root.get("status")),
+        "approval": _token_or_none(root.get("statusApproval")),
+        "variants": variants,
+    }
+
+
+def _normalize_variant(entry: dict[str, Any]) -> dict[str, Any]:
+    sku = _identity(
+        entry.get("skuSeller")
+        or entry.get("sku")
+        or entry.get("skuId")
+        or entry.get("id")
+    )
+    media_count = 0
+    medias = entry.get("medias")
+    if isinstance(medias, list):
+        media_count = len(medias)
+    quantity: int | None = None
+    raw_quantity = entry.get("quantity", entry.get("stock"))
+    if isinstance(raw_quantity, int) and not isinstance(raw_quantity, bool):
+        quantity = raw_quantity
+    return {
+        "external_id": _identity(entry.get("id")),
+        "sku": sku,
+        "status": _token_or_none(entry.get("status")),
+        "approval": _token_or_none(entry.get("statusApproval")),
+        "media_count": media_count,
+        "quantity": quantity,
+    }
+
+
+def _token_or_none(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def normalize_platform_status(
+    *,
+    approval: str | None = None,
+    channel_status: str | None = None,
+) -> str:
+    """把 Paris 审核态/渠道态归一到稳定展示 token（确定性；未知 → ``pending``）。
+
+    - ``statusApproval`` 的 ``approved``/``pending``/``rejected`` 原样采用；
+    - 否则 ``status``（ENABLED/DISABLED/LOCKED/…）小写采用；
+    - 两者都不可识别 → ``pending``（观测为「传播/审核中」，不是失败、不自动重发）。
+    """
+    if approval is not None:
+        lowered = approval.lower()
+        if lowered in _APPROVAL_TOKENS:
+            return lowered
+    if channel_status is not None:
+        lowered = channel_status.lower()
+        if lowered in _STATUS_TOKENS:
+            return lowered
+    return "pending"
+
+
+def worst_approval(tokens: Sequence[str | None]) -> str:
+    """多变体审核态聚合为最差 token（拒绝 > 待审 > 通过 > unknown，确定性）。
+
+    ``None``/不可识别按 ``unknown`` 参与聚合（不伪装成实时通过）。
+    """
+    levels = {"rejected": 3, "pending": 2, "approved": 1}
+    worst = 0
+    result = "unknown"
+    for token in tokens:
+        if not isinstance(token, str):
+            continue
+        level = levels.get(token.lower())
+        if level is not None and level > worst:
+            worst = level
+            result = token.lower()
+    return result
+
+
+def parse_stock_by_sku(data: Any) -> tuple[bool, int | None]:
+    """``GET /v2/stock/sku/{sku}`` 响应解析 → ``(visible, quantity|None)``。
+
+    visible 仅在能定位到非空 quantity 时成立；找不到条目（新 SKU 传播中/不存在）
+    返回 ``(False, None)``——这是**观测事实**，调用方不得当作失败或触发重发。
+    """
+    candidates = _unwrap_list_container(data)
+    for entry in candidates:
+        if not isinstance(entry, dict):
+            continue
+        quantity = entry.get("quantity")
+        if isinstance(quantity, int) and not isinstance(quantity, bool):
+            return True, quantity
+    if isinstance(data, dict):
+        quantity = data.get("quantity")
+        if isinstance(quantity, int) and not isinstance(quantity, bool):
+            return True, quantity
+    return False, None
+
+
+def parse_jwt_exp(token: str | None) -> datetime | None:
+    """尽力解析 accessToken JWT payload 的 ``exp``（秒时间戳）→ tz-aware datetime。
+
+    解析失败/无 exp/非标准 JWT 一律返回 None（到期时间属可选信息，不猜测）。
+    """
+    if not isinstance(token, str) or not token:
+        return None
+    segments = token.split(".")
+    if len(segments) < 2:
+        return None
+    try:
+        padded = segments[1] + "=" * (-len(segments[1]) % 4)
+        payload_text = base64.urlsafe_b64decode(padded).decode("utf-8")
+        payload = json.loads(payload_text)
+    except (binascii.Error, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        return None
+    exp = payload.get("exp")
+    if not isinstance(exp, int) or isinstance(exp, bool):
+        return None
+    try:
+        return datetime.fromtimestamp(exp, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None

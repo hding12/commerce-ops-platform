@@ -1,0 +1,40 @@
+{
+  "product": {
+    "name": "Chal de Prueba Sintetico",
+    "sellerSku": "PCS-TEST-PRODUCT-001",
+    "description": "Producto de prueba sintetico para fixtures del adapter v2.",
+    "shortDescription": "Producto de prueba",
+    "familyId": "fam-00000000-0000-0000-0000-000000000001",
+    "category": "cat-00000000-0000-0000-0000-000000000002",
+    "attributes": [
+      {"id": "attr-00000000-0000-0000-0000-000000000101", "value": "Marca de Prueba"},
+      {"id": "attr-00000000-0000-0000-0000-000000000102", "value": "Algodon"}
+    ]
+  },
+  "variants": [
+    {
+      "sellerSku": "SKU-1",
+      "name": "Chal Azul - Talla Unica",
+      "attributes": [
+        {"id": "attr-00000000-0000-0000-0000-000000000201", "value": "option-azul"},
+        {"id": "attr-00000000-0000-0000-0000-000000000202", "value": "Unica"}
+      ],
+      "medias": [],
+      "ean": "7800000000001"
+    },
+    {
+      "sellerSku": "SKU-2",
+      "name": "Chal Verde - Talla Unica",
+      "attributes": [
+        {"id": "attr-00000000-0000-0000-0000-000000000201", "value": "option-verde"},
+        {"id": "attr-00000000-0000-0000-0000-000000000202", "value": "Unica"}
+      ],
+      "medias": [],
+      "ean": "7800000000002"
+    }
+  ],
+  "prices": [
+    {"value": 7990, "type": "base", "storePrice": ""},
+    {"value": 7990, "type": "base", "storePrice": ""}
+  ]
+}

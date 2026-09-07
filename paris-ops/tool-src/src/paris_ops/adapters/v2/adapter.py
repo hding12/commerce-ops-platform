@@ -1,0 +1,1143 @@
+"""Paris/Cencosud V2 Adapter：ChannelAdapter Port 的 Paris 实现（S6-03）。
+
+契约边界（全部行为冻结，见包 docstring 与各方法 docstring）：
+
+1. **只执行冻结载荷，不决定组合/售价/库存/发布**：``publish`` 把
+   ``FrozenPayload`` 原样发送到 ``POST /v2/products``；``update`` 按 schema 走
+   Public ``PATCH /v2/products/{id}`` 或 PIM BFF full-context
+   ``PATCH /api/products/{id}``；创建后只做**只读**回查，绝不写库存、绝不重发。
+2. **创建后传播/审核态**（pending/DISABLED/LOCKED/媒体与库存短暂不可见）只进入
+   观测状态（``ListingStatusResult.values`` / 结果 ``platform_status`` token），
+   不是失败：不误报、不自动重试。
+3. **失败分类**：明确 4xx/5xx/鉴权/限流 → ``ChannelError``（kind→scope 由合同
+   冻结）；超时/断线/响应解析失败/响应丢失 → ``ParisTransportError``（Adapter
+   自有异常，Worker 映射 ``UncertainReason`` → UNKNOWN，先只读对账）。
+4. **脱敏**：每次交互（若注入 recorder）只记录白名单 header 与结构化脱敏 body。
+5. 本 Adapter 不读 Repository、不做本地 IO、不读取凭据（client 由组合根注入）。
+"""
+
+from __future__ import annotations
+
+import http.client
+import socket
+import time as _time
+import urllib.error
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from commerce_ops.application.channel.accounts import Channel, ChannelAccount, ChannelAccountStatus
+from commerce_ops.application.channel.adapter import (
+    AccountCheckResult,
+    AttributeSchemaResult,
+    CategoryAttribute,
+    CategoryCandidate,
+    CategorySearchResult,
+    ListingPublishResult,
+    ListingStatusResult,
+    ListingUpdateResult,
+    PreflightItemResult,
+    PreflightResult,
+)
+from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
+from commerce_ops.application.channel.listings import ChannelListing
+from commerce_ops.application.channel.payload import FrozenPayload
+from commerce_ops.application.channel.plans import ListingPlan
+from commerce_ops.application.contracts.dto import utc_now
+from commerce_ops.application.contracts.errors import InvalidArgumentError
+
+from paris_ops.clients.http import ApiResult
+from paris_ops.commands.media import (
+    _medias_differ as media_differ,
+    _variant_sku as media_variant_sku,
+    _verify_sku_medias as verify_sku_medias,
+)
+
+from .capture import ExchangeRecorder, capture_exchange
+from .errors import ParisChannelFailure, ParisTransportError
+from .parse import (
+    attribute_schema_items,
+    extract_product_external_id,
+    family_candidates,
+    family_ids,
+    normalize_platform_status,
+    parse_frozen_payload_document,
+    parse_jwt_exp,
+    parse_product_view,
+    parse_stock_by_sku,
+    worst_approval,
+)
+from .session import ParisSession
+
+# ---------------------------------------------------------------------------
+# Schema / 常量
+# ---------------------------------------------------------------------------
+
+# 冻结载荷的 Paris schema token（与 ListingPlan.schema_version 一致；新增须审核）。
+SCHEMA_PUBLISH = "paris.publish.v1"      # POST /v2/products（建品）
+SCHEMA_PUBLIC_UPDATE = "paris.update.v1"  # PATCH /v2/products/{id}（内容/价格更新）
+SCHEMA_BFF_PATCH = "paris.bff_patch.v1"   # PATCH /api/products/{id}（补图/修图 full-context）
+
+_SUPPORTED_SCHEMAS = frozenset({SCHEMA_PUBLISH, SCHEMA_PUBLIC_UPDATE, SCHEMA_BFF_PATCH})
+
+# 渠道状态/审核 token 集（与 parse 模块一致）。
+_APPROVAL_TOKENS = frozenset({"approved", "pending", "rejected"})
+
+# 固定语言中性文案（ChannelError.message 不回显渠道原文）。
+_MSG = {
+    "authentication": "channel rejected the credentials",
+    "rate_limit": "channel rate limit reached",
+    "unavailable": "channel is unavailable",
+    "sku": "channel rejected a product variant",
+    "listing": "channel rejected the listing",
+    "account": "channel account is not usable",
+    "invalid_payload": "channel payload shape is invalid",
+    "unsupported_schema": "channel payload schema is not supported",
+    "already_published": "listing is already published",
+    "missing_external_id": "listing has no external id yet",
+    "external_not_found": "listing no longer exists on the channel",
+    "invalid_external_id": "channel returned an unusable external id",
+    "partial_context": "channel update payload is not full context",
+    "missing_variant_id": "channel update payload misses variant ids",
+    "multi_sku_media": "channel media patch touches more than one sku",
+    "category_not_found": "official category does not exist",
+    "empty_attribute_schema": "official category exposes no attributes",
+    "bff_capability_missing": "bff client is required for this payload",
+    "account_mismatch": "account does not match the listing",
+    "account_disabled": "channel account is disabled",
+    "stock_read_rejected": "channel rejected a stock read",
+}
+
+
+# ---------------------------------------------------------------------------
+# 已分类失败的本地异常构造（ChannelError 是 DTO，用 ParisChannelFailure 携带抛出）
+# ---------------------------------------------------------------------------
+
+
+def _raise_channel(
+    *,
+    kind: ChannelFailureKind,
+    message: str,
+    code: str | None = None,
+    details: Mapping[str, Any] | None = None,
+) -> ParisChannelFailure:
+    """构造已分类失败异常（包装合同 ``ChannelError`` DTO；Worker 记 Attempt FAILED）。"""
+    return ParisChannelFailure(
+        ChannelError(
+            kind=kind,
+            message=message,
+            code=code,
+            details=details,
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# 原始响应 helpers
+# ---------------------------------------------------------------------------
+
+
+def _raw_variants(data: Any) -> list[dict[str, Any]]:
+    """从公共读回原始 dict 提取未归一 variants（顶层或 ``product`` 嵌套）。"""
+    if not isinstance(data, dict):
+        return []
+    root = data
+    nested = data.get("product")
+    if isinstance(nested, dict) and not isinstance(root.get("variants"), list):
+        root = nested
+    variants = root.get("variants")
+    return variants if isinstance(variants, list) else []
+
+
+# ---------------------------------------------------------------------------
+# Adapter 执行策略（确定性常数，可注入以加速测试）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ParisAdapterPolicy:
+    """Paris Adapter 确定性执行策略（默认值即生产值；测试可注入短延迟）。
+
+    - ``observe_attempts``：写后只读回查的最大尝试次数（>0）。
+    - ``observe_delays``：第 N 次回查前的等待秒数（不足按 0 处理）。
+    - ``stock_observe``：只读查询是否顺带逐 SKU 观测库存可见性。
+    - ``strict_full_context``：BFF PATCH 默认要求 full-context（覆盖全部现存变体
+      且携带既有 id）；False 仅用于受控实验（显式放宽，默认 fail-closed）。
+    - ``allow_multi_sku_media``：BFF PATCH 默认一次只允许一个 SKU 的媒体变更
+      （串行逐 SKU 是安全路径）；False 为默认（拒绝会误删/重排变体的整组替换）。
+    """
+
+    observe_attempts: int = 3
+    observe_delays: tuple[float, ...] = (0.0, 2.0, 5.0)
+    stock_observe: bool = True
+    strict_full_context: bool = True
+    allow_multi_sku_media: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.observe_attempts, bool) or not isinstance(self.observe_attempts, int):
+            raise InvalidArgumentError("observe_attempts must be an int")
+        if self.observe_attempts < 1:
+            raise InvalidArgumentError("observe_attempts must be positive")
+        if isinstance(self.observe_delays, str) or not isinstance(self.observe_delays, Sequence):
+            raise InvalidArgumentError("observe_delays must be a sequence of floats")
+        object.__setattr__(
+            self, "observe_delays", tuple(float(v) for v in self.observe_delays)
+        )
+        for flag, name in (
+            (self.stock_observe, "stock_observe"),
+            (self.strict_full_context, "strict_full_context"),
+            (self.allow_multi_sku_media, "allow_multi_sku_media"),
+        ):
+            if not isinstance(flag, bool):
+                raise InvalidArgumentError(f"{name} must be a bool")
+
+
+# ---------------------------------------------------------------------------
+# Adapter
+# ---------------------------------------------------------------------------
+
+
+class ParisV2Adapter:
+    """实现 ``ChannelAdapter`` Port 的 Paris Adapter（结构化/运行时均可检查）。
+
+    构造注入：
+    - ``session``：``ParisSession``（public client 必选；bff 可选）。
+    - ``exchange_recorder``：可选；每次渠道交互的脱敏快照收集器。
+    - ``sleep``：等待函数（测试注入桩，默认 ``time.sleep``）。
+    - ``policy``：确定性执行策略（见 ``ParisAdapterPolicy``）。
+    """
+
+    adapter_id = "paris.v2"
+
+    def __init__(
+        self,
+        session: ParisSession,
+        *,
+        policy: ParisAdapterPolicy | None = None,
+        exchange_recorder: ExchangeRecorder | None = None,
+        sleep: Callable[[float], None] = _time.sleep,
+    ) -> None:
+        if not isinstance(session, ParisSession):
+            raise InvalidArgumentError("session must be a ParisSession")
+        self.session = session
+        self.policy = policy or ParisAdapterPolicy()
+        self._recorder = exchange_recorder
+        self._sleep = sleep
+
+    # -- 通用守卫 ---------------------------------------------------------
+
+    def _record(
+        self,
+        *,
+        method: str,
+        path: str,
+        request_headers: Mapping[str, Any] | None = None,
+        request_body: str | bytes | None = None,
+        response: ApiResult | None = None,
+    ) -> None:
+        capture_exchange(
+            self._recorder,
+            method=method,
+            path=path,
+            request_headers=request_headers,
+            request_body=request_body,
+            response=response,
+        )
+
+    def _call(
+        self,
+        client_call: Callable[[], ApiResult],
+        *,
+        method: str,
+        path: str,
+        request_headers: Mapping[str, Any] | None = None,
+        request_body: str | bytes | None = None,
+    ) -> ApiResult:
+        """执行一次渠道调用并把**不确定传输**映射为 ``ParisTransportError``。
+
+        捕获后统一记录脱敏快照（白名单 header + 结构化脱敏 body）。HTTP 层明确
+        错误不在本层分类（由调用方按语义用 ``_channel_failure`` 归一）。
+        """
+        try:
+            result = client_call()
+        except (socket.timeout, TimeoutError) as exc:
+            raise ParisTransportError("timeout") from exc
+        except (http.client.RemoteDisconnected, http.client.IncompleteRead) as exc:
+            raise ParisTransportError("response_lost") from exc
+        except urllib.error.URLError as exc:
+            raise ParisTransportError("connection_dropped") from exc
+        except (socket.error, OSError) as exc:
+            raise ParisTransportError("connection_dropped") from exc
+        self._record(
+            method=method,
+            path=path,
+            request_headers=request_headers,
+            request_body=request_body,
+            response=result,
+        )
+        if result.status_code == 0:
+            # 既有 HttpClient 把 URLError 包装成 status=0 的 ApiResult。
+            raise ParisTransportError("connection_dropped")
+        return result
+
+    def _channel_failure(
+        self,
+        result: ApiResult,
+        *,
+        member_skus: Sequence[str] = (),
+        not_found_allowed: bool = False,
+    ) -> None:
+        """把 ApiResult 明确失败确定性归一为 ``ChannelError``（可接受则返回 None）。
+
+        - 401/403 → authentication（GLOBAL）；429 → rate_limit；>=500 →
+          channel_unavailable；404 仅在 ``not_found_allowed`` 时放行。
+        - 其余 4xx / HTTP200-携带业务错误：错误键命中成员 SKU → ``sku``（LOCAL），
+          否则 ``listing``（LOCAL）。message 为固定中性文案；details 只带安全
+          标量（http_status/受影响 SKU），不回显渠道原文。
+        """
+        if result.ok:
+            return
+        status_code = result.status_code
+        if status_code == 404 and not_found_allowed:
+            return
+        sku_keys = self._business_error_skus(result)
+        sku_hits = sorted(set(sku_keys) & set(member_skus))
+
+        if status_code in (401, 403):
+            self._raise_kind(ChannelFailureKind.AUTHENTICATION, "authentication", status_code)
+        if status_code == 429:
+            self._raise_kind(ChannelFailureKind.RATE_LIMIT, "rate_limit", status_code)
+        if status_code >= 500:
+            self._raise_kind(ChannelFailureKind.CHANNEL_UNAVAILABLE, "unavailable", status_code)
+        kind = ChannelFailureKind.SKU if sku_hits else ChannelFailureKind.LISTING
+        code = f"http_{status_code}" if status_code else "business_error"
+        details: dict[str, Any] = {}
+        if status_code:
+            details["http_status"] = int(status_code)
+        if sku_hits:
+            details["affected_skus"] = sku_hits
+        raise _raise_channel(
+            kind=kind,
+            message=_MSG[kind.value],
+            code=code,
+            details=details,
+        )
+
+    @staticmethod
+    def _raise_kind(kind: ChannelFailureKind, key: str, status_code: int) -> None:
+        raise _raise_channel(
+            kind=kind,
+            message=_MSG[key],
+            code=f"http_{status_code}",
+            details={"http_status": int(status_code)},
+        )
+
+    @staticmethod
+    def _business_error_skus(result: ApiResult) -> set[str]:
+        """从 HTTP200/4xx 业务错误中提取疑似 SKU 键（message/errors 字典的键）。
+
+        只取**普通身份 token**（非空、无空白/控制字符）作为候选，避免把自由文本
+        当 SKU；不含 SKU 形状的键按 listing 级处理。
+        """
+        candidates: list[Any] = []
+        data = result.data
+        if isinstance(data, dict):
+            message = data.get("message")
+            if isinstance(message, dict):
+                candidates.extend(message.keys())
+            body_errors = data.get("errors")
+            if isinstance(body_errors, dict):
+                candidates.extend(body_errors.keys())
+        if isinstance(result.errors, dict):
+            candidates.extend(result.errors.keys())
+        found: set[str] = set()
+        for key in candidates:
+            if not isinstance(key, str) or not key:
+                continue
+            if any((ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace()) for ch in key):
+                continue
+            found.add(key)
+        return found
+
+    def _guard_identity(
+        self, account: ChannelAccount, listing: ChannelListing | None = None
+    ) -> None:
+        """Paris Adapter 只服务 ``paris`` 渠道与同一 channel_account_key。"""
+        if account.channel is not Channel.PARIS:
+            raise _raise_channel(
+                kind=ChannelFailureKind.ACCOUNT,
+                message=_MSG["account_mismatch"],
+                code="unsupported_channel",
+            )
+        if listing is not None and (
+            listing.channel is not Channel.PARIS
+            or listing.channel_account_key != account.channel_account_key
+        ):
+            raise _raise_channel(
+                kind=ChannelFailureKind.ACCOUNT,
+                message=_MSG["account_mismatch"],
+                code="account_mismatch",
+            )
+
+    def _require_account_enabled(self, account: ChannelAccount) -> None:
+        if account.status is not ChannelAccountStatus.ENABLED or not account.enabled:
+            raise _raise_channel(
+                kind=ChannelFailureKind.ACCOUNT,
+                message=_MSG["account_disabled"],
+                code="account_disabled",
+            )
+
+    def _parse_doc(self, payload: FrozenPayload) -> dict[str, Any]:
+        """解析冻结 payload 为 dict；失败 → 局部 ``listing`` 错误（不回显内容）。"""
+        try:
+            doc = parse_frozen_payload_document(payload.payload_bytes)
+        except ValueError:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["invalid_payload"],
+                code="invalid_payload",
+            ) from None
+        return doc
+
+    def _require_schema(self, payload: FrozenPayload, expected: str) -> None:
+        if payload.payload_schema_version not in _SUPPORTED_SCHEMAS:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["unsupported_schema"],
+                code="unsupported_schema",
+            )
+        if expected is not None and payload.payload_schema_version != expected:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["unsupported_schema"],
+                code="schema_mismatch",
+            )
+
+    @staticmethod
+    def _safe_result_dto(builder: Callable[[], Any]) -> Any:
+        """构造合同 DTO；外部 id 不合 token 形状时归为局部错误而非崩溃。"""
+        try:
+            return builder()
+        except InvalidArgumentError as exc:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["invalid_external_id"],
+                code="invalid_external_id",
+            ) from exc
+
+    def _member_skus(self, listing: ChannelListing) -> list[str]:
+        return [member.effective_seller_sku for member in listing.members]
+
+    def _public(self) -> Any:
+        return self.session.public
+
+    # -- check_account -----------------------------------------------------
+
+    def check_account(self, account: ChannelAccount) -> AccountCheckResult:
+        """轻量账号检查（无写操作）：公共鉴权 → seller_id 与 token 到期信息。
+
+        - 鉴权被拒（401/403/业务级拒绝）→ ``ok=False, authorized=False``（这是
+          「凭证不可用」的**结论**，不是传输异常）。
+        - 5xx/429/传输不确定 → 抛 ``ChannelError``/``ParisTransportError``。
+        - ``credential_expires_at`` 来自 accessToken JWT 的 ``exp``（尽力解析，
+          解析失败为 None，不做猜测）。
+        """
+        self._guard_identity(account)
+        result = self._call(
+            lambda: self._public().authenticate(),
+            method="POST",
+            path="/v1/auth/apiKey",
+            request_headers={"content-type": "application/json"},
+        )
+        if result.ok:
+            data = result.data if isinstance(result.data, dict) else {}
+            access_token = data.get("accessToken")
+            jwt = data.get("jwtPayload")
+            seller_id = ""
+            if isinstance(jwt, dict):
+                raw = jwt.get("seller_id")
+                if isinstance(raw, str):
+                    seller_id = raw.strip()
+            if isinstance(access_token, str) and access_token:
+                expires_at = parse_jwt_exp(access_token)
+            else:
+                expires_at = None
+            if seller_id:
+                return AccountCheckResult(
+                    ok=True,
+                    authorized=True,
+                    credential_expires_at=expires_at,
+                    message=None,
+                )
+            return AccountCheckResult(
+                ok=False,
+                authorized=False,
+                credential_expires_at=None,
+                message="seller identity missing in auth response",
+            )
+        status_code = result.status_code
+        if status_code in (401, 403):
+            return AccountCheckResult(
+                ok=False,
+                authorized=False,
+                credential_expires_at=None,
+                message="channel rejected the credentials",
+            )
+        if status_code == 429:
+            self._raise_kind(ChannelFailureKind.RATE_LIMIT, "rate_limit", status_code)
+        if status_code >= 500:
+            self._raise_kind(ChannelFailureKind.CHANNEL_UNAVAILABLE, "unavailable", status_code)
+        # 其余 4xx / HTTP200 业务错误：账号级不可用结论。
+        return AccountCheckResult(
+            ok=False,
+            authorized=False,
+            credential_expires_at=None,
+            message="channel account check failed",
+        )
+
+    # -- 类目/属性实时查询 --------------------------------------------------
+
+    def search_categories(
+        self, account: ChannelAccount, search_term: str
+    ) -> CategorySearchResult:
+        """类目实时查询（官方 API，每次调用都查询；调用方不得标为缓存实时）。
+
+        Paris 的官方类目搜索面 = families（``GET /v2/families``，官方 id/名称）：
+        叶子 category 属编译映射事实，不在 AI 搜索面。结果带 ``searched_at``。
+        """
+        self._guard_identity(account)
+        term_text = search_term if isinstance(search_term, str) else ""
+        result = self._call(
+            lambda: self._public().get_families(limit=500, offset=0),
+            method="GET",
+            path="/v2/families?limit=500&offset=0",
+        )
+        self._channel_failure(result, not_found_allowed=False)
+        data = result.data if result.ok else None
+        candidates = tuple(
+            CategoryCandidate(category_id=category_id, name=name)
+            for category_id, name in family_candidates(data, term_text)
+        )
+        return CategorySearchResult(
+            search_term=term_text,
+            candidates=candidates,
+            searched_at=utc_now(),
+        )
+
+    def get_attribute_schema(
+        self, account: ChannelAccount, category_id: str
+    ) -> AttributeSchemaResult:
+        """目标类目（family）的官方属性 Schema 实时查询。
+
+        ``category_id`` 必须是官方 families 中存在且带属性 Schema 的 id：查询失败、
+        空 Schema（family 无属性）→ 确定性局部错误（阻止确认、不自动重试）。
+        """
+        self._guard_identity(account)
+        result = self._call(
+            lambda: self._public().get_family_attributes(category_id),
+            method="GET",
+            path=f"/v2/attributes/product/family/{category_id}",
+        )
+        self._channel_failure(result, not_found_allowed=False)
+        data = result.data if result.ok else None
+        items = attribute_schema_items(data)
+        if not items:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["empty_attribute_schema"],
+                code="empty_attribute_schema",
+            )
+        attributes = tuple(
+            CategoryAttribute(
+                attribute_id=item["attribute_id"],
+                required=item["required"],
+                domain=None,
+            )
+            for item in items
+        )
+        return AttributeSchemaResult(
+            category_id=category_id,
+            attributes=attributes,
+            retrieved_at=utc_now(),
+        )
+
+    # -- Preflight ---------------------------------------------------------
+
+    def preflight(self, account: ChannelAccount, plan: ListingPlan) -> PreflightResult:
+        """最终 Preflight：实时校验账号能力/目标类目存在性与必填属性覆盖。
+
+        每次调用都实时查询一次目标类目与必填属性；查询失败（渠道错误/传输不确定）
+        直接抛分类异常（阻止确认、不自动重试）。单项失败返回 ``ok=False`` item：
+        ``account`` / ``category_exists`` / ``category_schema`` / ``required_attributes``。
+        本方法不做任何写操作、不决定组合/售价/库存。
+        """
+        self._guard_identity(account, listing=None)
+        if (
+            plan.channel is not Channel.PARIS
+            or plan.channel_account_key != account.channel_account_key
+        ):
+            raise _raise_channel(
+                kind=ChannelFailureKind.ACCOUNT,
+                message=_MSG["account_mismatch"],
+                code="account_mismatch",
+            )
+        items: list[PreflightItemResult] = []
+        if not account.enabled:
+            items.append(
+                PreflightItemResult(
+                    ok=False,
+                    check="account",
+                    message="channel account is disabled",
+                )
+            )
+        else:
+            items.append(PreflightItemResult(ok=True, check="account"))
+
+        category_id = plan.content.category_id
+        # 1) 目标类目实时存在性
+        families_result = self._call(
+            lambda: self._public().get_families(limit=500, offset=0),
+            method="GET",
+            path="/v2/families?limit=500&offset=0",
+        )
+        self._channel_failure(families_result, not_found_allowed=False)
+        known_ids = family_ids(families_result.data if families_result.ok else None)
+        if category_id not in known_ids:
+            items.append(
+                PreflightItemResult(
+                    ok=False,
+                    check="category_exists",
+                    message="official category does not exist",
+                )
+            )
+            return PreflightResult(items=tuple(items))
+        items.append(PreflightItemResult(ok=True, check="category_exists"))
+
+        # 2) 必填属性 Schema 实时查询与覆盖
+        schema_result = self._call(
+            lambda: self._public().get_family_attributes(category_id),
+            method="GET",
+            path=f"/v2/attributes/product/family/{category_id}",
+        )
+        self._channel_failure(schema_result, not_found_allowed=False)
+        schema_items = attribute_schema_items(schema_result.data if schema_result.ok else None)
+        if not schema_items:
+            items.append(
+                PreflightItemResult(
+                    ok=False,
+                    check="category_schema",
+                    message="official category exposes no attributes",
+                )
+            )
+            return PreflightResult(items=tuple(items))
+        items.append(PreflightItemResult(ok=True, check="category_schema"))
+
+        provided = set(plan.content.attributes.keys()) if plan.content.attributes else set()
+        missing_required = sorted(
+            item["attribute_id"] for item in schema_items
+            if item["required"] and item["attribute_id"] not in provided
+        )
+        if missing_required:
+            items.append(
+                PreflightItemResult(
+                    ok=False,
+                    check="required_attributes",
+                    message="required official attributes are missing from the plan",
+                )
+            )
+        else:
+            items.append(PreflightItemResult(ok=True, check="required_attributes"))
+        return PreflightResult(items=tuple(items))
+
+    # -- publish -----------------------------------------------------------
+
+    def publish(
+        self,
+        account: ChannelAccount,
+        listing: ChannelListing,
+        payload: FrozenPayload,
+    ) -> ListingPublishResult:
+        """发布：把冻结建品载荷原样 ``POST /v2/products``（不重编译、不写库存）。
+
+        成功后做**有界只读回查**（``GET /v2/products/{id}``）收集外部变体 id 与
+        审核态；回查不可用/传播中 → 返回 ``platform_status="pending"``（明确
+        observed 状态，供 Worker 只读对账），**绝不误报失败、绝不自动重发**。
+
+        分类：明确 4xx/5xx/鉴权 → ``ChannelError``；超时/断线/解析失败/响应丢失
+        → ``ParisTransportError``。创建响应无法解析出商品 id → 不确定传输
+        ``response_parse_failed``（禁止猜 id）。
+        """
+        self._guard_identity(account, listing)
+        self._require_account_enabled(account)
+        if listing.external_listing_id is not None:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["already_published"],
+                code="already_published",
+            )
+        self._require_schema(payload, SCHEMA_PUBLISH)
+        doc = self._parse_doc(payload)
+        if not isinstance(doc.get("product"), dict) or not isinstance(doc.get("variants"), list) \
+                or not doc.get("variants"):
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["invalid_payload"],
+                code="invalid_payload_shape",
+            )
+        member_skus = self._member_skus(listing)
+        result = self._call(
+            lambda: self._public().create_product(doc),
+            method="POST",
+            path="/v2/products",
+            request_headers={"content-type": "application/json"},
+            request_body=payload.payload_bytes,
+        )
+        self._channel_failure(result, member_skus=member_skus, not_found_allowed=False)
+        data = result.data if isinstance(result.data, dict) else {}
+        external_listing_id = extract_product_external_id(data)
+        if not external_listing_id:
+            raise ParisTransportError(
+                "response_parse_failed",
+                message="create response carries no product id",
+                code="missing_product_id",
+            )
+
+        # 有界只读回查（从不重写）。写已被渠道接受后，回查的任何失败/不确定都
+        # 只降级为 pending（accepted-but-unconfirmed），**绝不误报发布失败**。
+        try:
+            view, found = self._observe_created(external_listing_id, member_skus=member_skus)
+        except (ParisChannelFailure, ParisTransportError):
+            view, found = None, False
+        if not found:
+            return self._safe_result_dto(
+                lambda: ListingPublishResult(
+                    external_listing_id=external_listing_id,
+                    external_variant_ids={},
+                    platform_status="pending",
+                )
+            )
+        by_sku = {variant["sku"]: variant for variant in view["variants"] if variant["sku"]}
+        external_variant_ids: dict[str, str] = {}
+        for member in listing.members:
+            variant = by_sku.get(member.effective_seller_sku)
+            if variant and variant["external_id"]:
+                external_variant_ids[member.member_key] = variant["external_id"]
+        token = normalize_platform_status(
+            approval=view["approval"], channel_status=view["status"]
+        )
+        if not external_variant_ids:
+            # 商品可见但成员变体尚未全部传播 → 明确 pending（供只读对账）。
+            token = "pending"
+        return self._safe_result_dto(
+            lambda: ListingPublishResult(
+                external_listing_id=external_listing_id,
+                external_variant_ids=external_variant_ids,
+                platform_status=token,
+            )
+        )
+
+    def _observe_created(
+        self, external_listing_id: str, *, member_skus: Sequence[str]
+    ) -> tuple[dict[str, Any], bool]:
+        """创建后**有界只读**回查：直到商品可见或尝试耗尽。
+
+        回查期间传输不确定/明确渠道错误不吞掉（传播中的 404 除外，按未就绪继续）；
+        尝试耗尽未可见 → ``(None, False)``（调用方返回 pending，不抛失败）。
+        """
+        attempts = self.policy.observe_attempts
+        delays = self.policy.observe_delays
+        for index in range(attempts):
+            if index > 0:
+                delay = delays[index - 1] if index - 1 < len(delays) else 0.0
+                if delay > 0:
+                    self._sleep(float(delay))
+            read_result = self._call(
+                lambda: self._public().get_product(external_listing_id),
+                method="GET",
+                path=f"/v2/products/{external_listing_id}",
+            )
+            self._channel_failure(
+                read_result, member_skus=member_skus, not_found_allowed=True
+            )
+            if read_result.status_code == 404:
+                continue
+            if not read_result.ok:
+                continue
+            view = parse_product_view(read_result.data)
+            if view["external_id"] or view["variants"]:
+                return view, True
+        return {"external_id": external_listing_id, "status": None, "approval": None, "variants": []}, False
+
+    # -- update ------------------------------------------------------------
+
+    def update(
+        self,
+        account: ChannelAccount,
+        listing: ChannelListing,
+        payload: FrozenPayload,
+    ) -> ListingUpdateResult:
+        """更新：按 schema 发送冻结载荷（Public PATCH 或 BFF full-context PATCH）。
+
+        - ``paris.update.v1`` → ``PATCH /v2/products/{id}``（内容/价格）。
+        - ``paris.bff_patch.v1`` → ``PATCH /api/products/{id}``（补图/修图链）：
+          默认要求 full-context（覆盖全部现存变体并携带既有 id，防整组替换删除
+          变体），且一次只允许一个 SKU 的媒体变更（串行安全路径）；违背默认拒绝
+          （fail-closed，受控实验可显式放宽策略）。
+        - 写后被接受但只读回查未确认（如补图被静默丢弃/传播延迟）→ 返回
+          ``platform_status="pending"``（明确 pending/observed，不伪报成功、
+          不自动重发）；明确 4xx/5xx/鉴权 → ``ChannelError``；传输不确定 →
+          ``ParisTransportError``。
+        """
+        self._guard_identity(account, listing)
+        self._require_account_enabled(account)
+        external_id = listing.external_listing_id
+        if not external_id:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["missing_external_id"],
+                code="missing_external_id",
+            )
+        self._require_schema(payload, expected=None)
+        schema = payload.payload_schema_version
+        doc = self._parse_doc(payload)
+        member_skus = self._member_skus(listing)
+
+        if schema == SCHEMA_BFF_PATCH:
+            return self._update_bff(account, listing, external_id, doc, payload, member_skus)
+        # SCHEMA_PUBLIC_UPDATE（SCHEMA_PUBLISH 不允许走 update）
+        if schema == SCHEMA_PUBLISH:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["unsupported_schema"],
+                code="schema_mismatch",
+            )
+        if not isinstance(doc.get("product"), dict) and not doc.get("variants") and not doc.get("prices"):
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["invalid_payload"],
+                code="invalid_payload_shape",
+            )
+        result = self._call(
+            lambda: self._public().update_product(external_id, doc),
+            method="PATCH",
+            path=f"/v2/products/{external_id}",
+            request_headers={"content-type": "application/json"},
+            request_body=payload.payload_bytes,
+        )
+        self._channel_failure(result, member_skus=member_skus, not_found_allowed=False)
+        token = self._status_after_update(external_id, member_skus=member_skus)
+        return self._safe_result_dto(
+            lambda: ListingUpdateResult(
+                external_listing_id=external_id,
+                platform_status=token,
+            )
+        )
+
+    def _update_bff(
+        self,
+        account: ChannelAccount,
+        listing: ChannelListing,
+        external_id: str,
+        doc: dict[str, Any],
+        payload: FrozenPayload,
+        member_skus: Sequence[str],
+    ) -> ListingUpdateResult:
+        bff = self.session.bff
+        if bff is None:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["bff_capability_missing"],
+                code="bff_capability_missing",
+            )
+        # 读回现存商品（full-context 前置事实；404 → 外部 listing 已不存在）
+        live_result = self._call(
+            lambda: self._public().get_product(external_id),
+            method="GET",
+            path=f"/v2/products/{external_id}",
+        )
+        self._channel_failure(live_result, member_skus=member_skus, not_found_allowed=True)
+        if live_result.status_code == 404:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["external_not_found"],
+                code="external_not_found",
+            )
+        live_data = live_result.data if isinstance(live_result.data, dict) else {}
+        live_raw_variants = _raw_variants(live_data)
+        doc_variants = doc.get("variants")
+        if not isinstance(doc_variants, list) or not doc_variants:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["partial_context"],
+                code="missing_variants",
+            )
+        if self.policy.strict_full_context:
+            self._validate_full_context(doc_variants, live_raw_variants)
+        changed_skus = self._media_changed_skus(doc_variants, live_raw_variants)
+        if len(changed_skus) > 1 and not self.policy.allow_multi_sku_media:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["multi_sku_media"],
+                code="multi_sku_media_patch",
+            )
+        patch_result = self._call(
+            lambda: bff.patch_product(external_id, doc),
+            method="PATCH",
+            path=f"/api/products/{external_id}",
+            request_headers={"content-type": "application/json"},
+            request_body=payload.payload_bytes,
+        )
+        self._channel_failure(patch_result, member_skus=member_skus, not_found_allowed=False)
+
+        # 写后只读收敛校验（补图静默丢弃/传播延迟 → pending）
+        expected_by_sku: dict[str, list[dict[str, Any]]] = {}
+        for index, variant in enumerate(doc_variants):
+            medias = variant.get("medias")
+            if isinstance(medias, list) and medias:
+                expected_by_sku.setdefault(
+                    media_variant_sku(variant) or str(index), medias
+                )
+        converged, view = self._verify_after_update(external_id, expected_by_sku, changed_skus)
+        if converged:
+            token = normalize_platform_status(
+                approval=view.get("approval"), channel_status=view.get("status")
+            )
+        else:
+            token = "pending"
+        return self._safe_result_dto(
+            lambda: ListingUpdateResult(
+                external_listing_id=external_id,
+                platform_status=token,
+            )
+        )
+
+    @staticmethod
+    def _validate_full_context(
+        doc_variants: Sequence[dict[str, Any]], live_variants: Sequence[dict[str, Any]]
+    ) -> None:
+        """full-context 校验（fail-closed）：doc 必须覆盖全部现存变体并携带同 id。
+
+        现存变体（按 sku）未出现在 doc、或 doc 携带了不同 id → 拒绝（防整组替换
+        误删/重排）。doc 新增变体允许（其余现存全部在 doc 中）。
+        """
+        live_by_sku = {media_variant_sku(v): v for v in live_variants if media_variant_sku(v)}
+        doc_by_sku = {media_variant_sku(v): v for v in doc_variants if media_variant_sku(v)}
+        for sku, live in live_by_sku.items():
+            doc_variant = doc_by_sku.get(sku)
+            if doc_variant is None:
+                raise _raise_channel(
+                    kind=ChannelFailureKind.LISTING,
+                    message=_MSG["partial_context"],
+                    code="partial_context_missing_sku",
+                )
+            live_id = live.get("id")
+            doc_id = doc_variant.get("id")
+            if live_id and doc_id and str(live_id) != str(doc_id):
+                raise _raise_channel(
+                    kind=ChannelFailureKind.LISTING,
+                    message=_MSG["partial_context"],
+                    code="partial_context_id_mismatch",
+                )
+            if live_id and not doc_id:
+                raise _raise_channel(
+                    kind=ChannelFailureKind.LISTING,
+                    message=_MSG["missing_variant_id"],
+                    code="missing_variant_id",
+                )
+
+    @staticmethod
+    def _media_changed_skus(
+        doc_variants: Sequence[dict[str, Any]], live_variants: Sequence[dict[str, Any]]
+    ) -> list[str]:
+        """doc 与现存变体媒体不同的 SKU 列表（稳定排序；仅双方都存在的 SKU）。"""
+        live_by_sku = {media_variant_sku(v): v for v in live_variants if media_variant_sku(v)}
+        changed: list[str] = []
+        for doc_variant in doc_variants:
+            sku = media_variant_sku(doc_variant)
+            live = live_by_sku.get(sku)
+            if not sku or live is None:
+                continue
+            if media_differ(doc_variant.get("medias") or [], live.get("medias") or []):
+                changed.append(sku)
+        return sorted(changed)
+
+    def _status_after_update(
+        self, external_id: str, *, member_skus: Sequence[str]
+    ) -> str:
+        """写后只读回查商品状态 token；回查不可用 → ``pending``（不抛失败）。"""
+        try:
+            read_result = self._call(
+                lambda: self._public().get_product(external_id),
+                method="GET",
+                path=f"/v2/products/{external_id}",
+            )
+            self._channel_failure(
+                read_result, member_skus=member_skus, not_found_allowed=True
+            )
+            if read_result.status_code != 404 and read_result.ok:
+                view = parse_product_view(read_result.data)
+                return normalize_platform_status(
+                    approval=view["approval"], channel_status=view["status"]
+                )
+        except (ParisChannelFailure, ParisTransportError):
+            pass  # 写已被接受；回查失败只降级为 pending（accepted-but-unconfirmed）
+        return "pending"
+
+    def _verify_after_update(
+        self,
+        external_id: str,
+        expected_by_sku: Mapping[str, list[dict[str, Any]]],
+        changed_skus: Sequence[str],
+    ) -> tuple[bool, dict[str, Any]]:
+        """有界只读收敛校验（媒体按 position 集合收敛，src 相等**不是**判据）。
+
+        校验对象是公共读回的**原始**商品数据（含 medias）；任何读回失败/不确定
+        只导致「未确认」（返回 False），不抛错——写已被渠道接受。
+        """
+        target_skus = [sku for sku in changed_skus if sku in expected_by_sku]
+        if not target_skus:
+            return True, {"status": None, "approval": None, "variants": []}
+        attempts = self.policy.observe_attempts
+        delays = self.policy.observe_delays
+        empty_view: dict[str, Any] = {"status": None, "approval": None, "variants": []}
+        for index in range(attempts):
+            if index > 0:
+                delay = delays[index - 1] if index - 1 < len(delays) else 0.0
+                if delay > 0:
+                    self._sleep(float(delay))
+            try:
+                read_result = self._call(
+                    lambda: self._public().get_product(external_id),
+                    method="GET",
+                    path=f"/v2/products/{external_id}",
+                )
+                self._channel_failure(read_result, not_found_allowed=True)
+            except (ParisChannelFailure, ParisTransportError):
+                return False, empty_view
+            if read_result.status_code == 404 or not read_result.ok:
+                return False, empty_view
+            raw_data = read_result.data if isinstance(read_result.data, dict) else {}
+            view = parse_product_view(raw_data)
+            all_converged = True
+            for sku in target_skus:
+                check = verify_sku_medias(sku, expected_by_sku[sku], raw_data)
+                if not check.get("converged"):
+                    all_converged = False
+                    break
+            if all_converged:
+                return True, view
+        return False, empty_view
+
+    # -- sync_status / read_listing ----------------------------------------
+
+    def sync_status(
+        self, account: ChannelAccount, listing: ChannelListing
+    ) -> ListingStatusResult:
+        """状态只读查询（Worker 对账；不修改渠道与本地）。
+
+        - 商品外部不存在（404）→ ``found=False``（触发重发布决策入口，不抛错）。
+        - 明确 4xx/5xx/鉴权/限流 → ``ChannelError``；传输不确定 →
+          ``ParisTransportError``。
+        - 库存/审核传播态只进观测值（``stock_visible`` 等），**不误报失败**。
+        """
+        return self._observe_listing(account, listing, detail=False)
+
+    def read_listing(
+        self, account: ChannelAccount, listing: ChannelListing
+    ) -> ListingStatusResult:
+        """Listing 只读查询（渠道状态页每次进入执行一次；失败不伪装实时）。
+
+        比 ``sync_status`` 多返回变体/媒体观测明细；语义与失败分类一致。
+        """
+        return self._observe_listing(account, listing, detail=True)
+
+    def _observe_listing(
+        self, account: ChannelAccount, listing: ChannelListing, *, detail: bool
+    ) -> ListingStatusResult:
+        self._guard_identity(account, listing)
+        external_id = listing.external_listing_id
+        if not external_id:
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message=_MSG["missing_external_id"],
+                code="missing_external_id",
+            )
+        member_skus = self._member_skus(listing)
+        read_result = self._call(
+            lambda: self._public().get_product(external_id),
+            method="GET",
+            path=f"/v2/products/{external_id}",
+        )
+        self._channel_failure(read_result, member_skus=member_skus, not_found_allowed=True)
+        if read_result.status_code == 404:
+            return ListingStatusResult(
+                found=False,
+                external_listing_id=external_id,
+                observed_at=utc_now(),
+                values={},
+            )
+        view = parse_product_view(read_result.data)
+        values: dict[str, Any] = {}
+        status = normalize_platform_status(
+            approval=view["approval"], channel_status=view["status"]
+        )
+        values["channel_status"] = status
+        variants = view["variants"]
+        values["variants"] = len(variants)
+        approvals = [variant["approval"] for variant in variants]
+        values["variant_approval"] = worst_approval(approvals) if approvals else "unknown"
+        visible = sum(
+            1 for variant in variants
+            if (variant["status"] or "").lower() == "enabled"
+            or (variant["approval"] or "").lower() == "approved"
+        )
+        locked = sum(
+            1 for variant in variants if (variant["status"] or "").lower() == "locked"
+        )
+        values["visible_variants"] = visible
+        values["locked_variants"] = locked
+        if detail:
+            values["media_slots"] = sum(variant["media_count"] for variant in variants)
+        # 逐 SKU 库存可见性（只读观测；传播中/不存在 → 不可见，不是失败）
+        stock_visible, stock_visible_skus, stock_units = self._observe_stock(listing, view)
+        values["stock_skus"] = len(listing.members)
+        values["stock_visible_skus"] = stock_visible_skus
+        values["stock_units"] = stock_units
+        values["stock_visible"] = "true" if stock_visible else "false"
+        return ListingStatusResult(
+            found=True,
+            external_listing_id=external_id,
+            observed_at=utc_now(),
+            values=values,
+        )
+
+    def _observe_stock(
+        self, listing: ChannelListing, view: Mapping[str, Any]
+    ) -> tuple[bool, int, int]:
+        """逐成员 SKU 只读观测库存可见性（``GET /v2/stock/sku/{sku}``）。
+
+        规则：SKU 读回 404/查无条目 → 该 SKU 不可见（观测事实，不抛错）；明确
+        4xx（非 404）/5xx/鉴权/限流 → ``ChannelError``；传输不确定 →
+        ``ParisTransportError``。策略关闭库存观测时返回全量不可见（无副作用）。
+        """
+        if not self.policy.stock_observe:
+            return False, 0, 0
+        member_skus = self._member_skus(listing)
+        visible_skus = 0
+        total_units = 0
+        for sku in member_skus:
+            result = self._call(
+                lambda: self._public().get_stock_by_sku(sku),
+                method="GET",
+                path=f"/v2/stock/sku/{sku}",
+            )
+            self._channel_failure(result, member_skus=(sku,), not_found_allowed=True)
+            if result.status_code == 404:
+                continue
+            if not result.ok:
+                continue
+            visible, quantity = parse_stock_by_sku(result.data)
+            if visible:
+                visible_skus += 1
+                total_units += quantity or 0
+        return visible_skus == len(member_skus), visible_skus, total_units

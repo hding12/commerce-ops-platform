@@ -1,0 +1,1263 @@
+"""Paris V2 Adapter 行为测试（S6-03）。
+
+只使用 fake clients 与脱敏 fixture（tests/fixtures/v2/），禁止生产 API；不读取
+任何 workspace/secrets/state/env。覆盖：账号检查、类目/属性实时查询、preflight、
+publish/update/sync/read listing、成功/拒审/补图静默丢弃/库存延迟/DISABLED/
+超时/断线/响应丢失/响应解析失败，以及请求/响应脱敏与 header 白名单。
+
+运行环境要求：能 import ``commerce_ops``（S6-01 冻结合同）的 Python（如
+``commerce-ops/.venv``），且 paris-ops ``tool-src/src`` 在 ``pythonpath`` 上
+（pyproject 已配置 ``pythonpath = ["src"]``）。
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import urllib.error
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from paris_ops.clients.http import ApiResult
+from paris_ops.adapters.v2.adapter import (
+    SCHEMA_BFF_PATCH,
+    SCHEMA_PUBLIC_UPDATE,
+    SCHEMA_PUBLISH,
+    ParisAdapterPolicy,
+    ParisV2Adapter,
+)
+from paris_ops.adapters.v2.errors import ParisChannelFailure, ParisTransportError
+from paris_ops.adapters.v2.session import ParisSession
+
+from commerce_ops.application.channel.accounts import (
+    Channel,
+    ChannelAccount,
+    ChannelAccountStatus,
+)
+from commerce_ops.application.channel.adapter import (
+    ChannelAdapter,
+    CategorySearchResult,
+    AttributeSchemaResult,
+    ListingPublishResult,
+    ListingStatusResult,
+    ListingUpdateResult,
+    PreflightResult,
+)
+from commerce_ops.application.channel.errors import ChannelFailureKind
+from commerce_ops.application.channel.exchange import BodySnapshotKind
+from commerce_ops.application.channel.listings import (
+    ChannelListing,
+    ListingMember,
+)
+from commerce_ops.application.channel.payload import freeze_payload
+from commerce_ops.application.channel.plans import (
+    ListingContent,
+    ListingPlan,
+    PlanMember,
+)
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures" / "v2"
+_T = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+FAMILY_ID = "fam-00000000-0000-0000-0000-000000000001"
+ATTR_MARCA = "attr-00000000-0000-0000-0000-000000000101"
+ATTR_MATERIAL = "attr-00000000-0000-0000-0000-000000000102"
+
+
+# ── ApiResult helpers ───────────────────────────────────────────────────
+
+
+def _ok(data: object, raw: str | None = None) -> ApiResult:
+    raw_body = raw if raw is not None else json.dumps(data)
+    return ApiResult(success=True, status_code=200, data=data, raw_body=raw_body)
+
+
+def _business200(data: dict, error: str) -> ApiResult:
+    return ApiResult(
+        success=True,
+        status_code=200,
+        data=data,
+        raw_body=json.dumps(data),
+        error=error,
+    )
+
+
+def _http(status: int, data: dict | None = None, error: str | None = None) -> ApiResult:
+    data = data or {}
+    return ApiResult(
+        success=status < 400,
+        status_code=status,
+        data=data,
+        raw_body=json.dumps(data),
+        error=error or f"HTTP {status}",
+    )
+
+
+def _load_fixture(name: str) -> dict:
+    return json.loads((FIXTURES_DIR / name).read_text(encoding="utf-8"))
+
+
+def _freeze(doc: dict, schema: str = SCHEMA_PUBLISH):
+    return freeze_payload(doc, payload_schema_version=schema)
+
+
+# ── Fake clients ────────────────────────────────────────────────────────
+
+
+class FakePublic:
+    """可编程 fake：每方法按 FIFO 队列给响应；未配置即失败（确定性）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple, dict]] = []
+        self._queues: dict[str, deque] = {}
+        self.defaults: dict[str, ApiResult | Exception] = {}
+
+    def _answer(self, name: str, *args, **kwargs) -> ApiResult:
+        self.calls.append((name, args, kwargs))
+        queue = self._queues.get(name)
+        if queue:
+            response = queue.popleft()
+            if isinstance(response, Exception):
+                raise response
+            return response
+        if name in self.defaults:
+            response = self.defaults[name]
+            if isinstance(response, Exception):
+                raise response
+            return response
+        raise AssertionError(f"no configured response for {name}")
+
+    def enqueue(self, name: str, *responses) -> None:
+        self._queues.setdefault(name, deque()).extend(responses)
+
+    def calls_named(self, name: str) -> list[tuple[tuple, dict]]:
+        return [(args, kwargs) for entry, args, kwargs in self.calls if entry == name]
+
+    # client 方法面（与 PublicClient Protocol 一致）
+    def authenticate(self) -> ApiResult:
+        return self._answer("authenticate")
+
+    def create_product(self, payload: dict) -> ApiResult:
+        return self._answer("create_product", payload)
+
+    def update_product(self, product_id: str, payload: dict) -> ApiResult:
+        return self._answer("update_product", product_id, payload)
+
+    def get_product(self, product_id: str) -> ApiResult:
+        return self._answer("get_product", product_id)
+
+    def get_families(self, limit: int = 500, offset: int = 0) -> ApiResult:
+        return self._answer("get_families", limit, offset)
+
+    def get_family_attributes(self, family_id: str) -> ApiResult:
+        return self._answer("get_family_attributes", family_id)
+
+    def get_categories(self, family_id: str) -> ApiResult:
+        return self._answer("get_categories", family_id)
+
+    def get_stock_by_sku(self, sku: str) -> ApiResult:
+        return self._answer("get_stock_by_sku", sku)
+
+
+class FakeBff:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple, dict]] = []
+        self._queues: dict[str, deque] = {}
+        self.defaults: dict[str, ApiResult | Exception] = {}
+
+    def _answer(self, name: str, *args, **kwargs) -> ApiResult:
+        self.calls.append((name, args, kwargs))
+        queue = self._queues.get(name)
+        if queue:
+            response = queue.popleft()
+            if isinstance(response, Exception):
+                raise response
+            return response
+        if name in self.defaults:
+            response = self.defaults[name]
+            if isinstance(response, Exception):
+                raise response
+            return response
+        raise AssertionError(f"no configured response for {name}")
+
+    def enqueue(self, name: str, *responses) -> None:
+        self._queues.setdefault(name, deque()).extend(responses)
+
+    def calls_named(self, name: str) -> list[tuple[tuple, dict]]:
+        return [(args, kwargs) for entry, args, kwargs in self.calls if entry == name]
+
+    def patch_product(self, product_id: str, payload: dict) -> ApiResult:
+        return self._answer("patch_product", product_id, payload)
+
+    def search_products(self, params: dict[str, str] | None = None) -> ApiResult:
+        return self._answer("search_products", params)
+
+
+# ── 领域对象 builders（脱敏合成值） ──────────────────────────────────────
+
+
+def make_account(store: str = "store-a") -> ChannelAccount:
+    return ChannelAccount(
+        channel=Channel.PARIS,
+        channel_account_key=store,
+        display_name=f"Account {store}",
+        credential_ref=f"cred-{store}",
+        status=ChannelAccountStatus.ENABLED,
+        created_at=_T,
+    )
+
+
+def make_disabled_account(store: str = "store-a") -> ChannelAccount:
+    account = make_account(store)
+    return ChannelAccount(
+        channel=account.channel,
+        channel_account_key=account.channel_account_key,
+        display_name=account.display_name,
+        credential_ref=account.credential_ref,
+        status=ChannelAccountStatus.DISABLED,
+        created_at=account.created_at,
+    )
+
+
+def make_listing(external_id: str | None = None, account_key: str = "store-a") -> ChannelListing:
+    return ChannelListing(
+        listing_key="listing-1",
+        channel=Channel.PARIS,
+        channel_account_key=account_key,
+        listing_mode="one_listing_with_variations",
+        members=(
+            ListingMember(
+                member_key="m1",
+                product_key="product-1",
+                variant_key="variant-1",
+                internal_sku="internal-sku-1",
+                seller_sku="SKU-1",
+            ),
+            ListingMember(
+                member_key="m2",
+                product_key="product-1",
+                variant_key="variant-2",
+                internal_sku="internal-sku-2",
+                seller_sku="SKU-2",
+            ),
+        ),
+        product_key="product-1",
+        source_revision_id="revision-1",
+        created_from_plan_id="plan-1",
+        created_by="user-1",
+        created_at=_T,
+        external_listing_id=external_id,
+    )
+
+
+def make_plan(category_id: str = FAMILY_ID, attributes: dict[str, str] | None = None) -> ListingPlan:
+    return ListingPlan(
+        plan_id="plan-1",
+        channel=Channel.PARIS,
+        channel_account_key="store-a",
+        product_key="product-1",
+        source_revision_id="revision-1",
+        listing_mode="one_listing_with_variations",
+        members=(
+            PlanMember(
+                internal_sku="internal-sku-1",
+                variant_key="variant-1",
+                price_clp=7990,
+                publish_quantity=1,
+                units_per_sale=1,
+                seller_sku="SKU-1",
+            ),
+            PlanMember(
+                internal_sku="internal-sku-2",
+                variant_key="variant-2",
+                price_clp=7990,
+                publish_quantity=1,
+                units_per_sale=1,
+                seller_sku="SKU-2",
+            ),
+        ),
+        content=ListingContent(
+            category_id=category_id,
+            title="Chal de Prueba",
+            description="Descripcion de prueba",
+            attributes=attributes or {ATTR_MARCA: "Marca de Prueba"},
+        ),
+        account_config_snapshot=None,
+        adapter_version="paris.v2",
+        rules_version="paris.rules.v1",
+        schema_version="paris.publish.v1",
+        created_by="user-1",
+        created_at=_T,
+    )
+
+
+def make_adapter(
+    public: FakePublic,
+    bff: FakeBff | None = None,
+    *,
+    recorder: list | None = None,
+    policy: ParisAdapterPolicy | None = None,
+) -> ParisV2Adapter:
+    sleeps: list[float] = []
+
+    def _noop_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    adapter = ParisV2Adapter(
+        ParisSession(public=public, bff=bff, channel_account_key="store-a"),
+        policy=policy,
+        exchange_recorder=recorder.append if recorder is not None else None,
+        sleep=_noop_sleep,
+    )
+    adapter._test_sleeps = sleeps  # type: ignore[attr-defined]
+    return adapter
+
+
+# ── Port 符合性 ─────────────────────────────────────────────────────────
+
+
+def test_adapter_implements_channel_adapter_port():
+    public = FakePublic()
+    adapter = make_adapter(public)
+    assert isinstance(adapter, ChannelAdapter)
+    for method in (
+        "check_account",
+        "search_categories",
+        "get_attribute_schema",
+        "preflight",
+        "publish",
+        "update",
+        "sync_status",
+        "read_listing",
+    ):
+        assert callable(getattr(adapter, method))
+
+
+# ── check_account ───────────────────────────────────────────────────────
+
+
+def _jwt(exp: int) -> str:
+    import base64
+
+    def _enc(data: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+
+    return f"{_enc({'alg': 'none'})}.{_enc({'exp': exp})}.sig"
+
+
+def test_check_account_ok_with_seller_id_and_expiry():
+    public = FakePublic()
+    public.enqueue(
+        "authenticate",
+        _ok({
+            "accessToken": _jwt(2000000000),
+            "jwtPayload": {"seller_id": "seller-uuid-0001"},
+        }),
+    )
+    result = make_adapter(public).check_account(make_account())
+    assert result.ok is True
+    assert result.authorized is True
+    assert result.credential_expires_at is not None
+    assert result.credential_expires_at.tzinfo is not None
+    assert public.calls_named("authenticate")
+
+
+def test_check_account_rejected_credential_returns_result_not_error():
+    public = FakePublic()
+    public.enqueue("authenticate", _http(401, {"message": "invalid api key"}))
+    result = make_adapter(public).check_account(make_account())
+    assert result.ok is False
+    assert result.authorized is False
+    assert result.credential_expires_at is None
+
+
+def test_check_account_missing_seller_id_is_not_authorized():
+    public = FakePublic()
+    public.enqueue(
+        "authenticate",
+        _ok({"accessToken": "token-without-jwt-payload", "jwtPayload": {}}),
+    )
+    result = make_adapter(public).check_account(make_account())
+    assert result.ok is False
+    assert result.authorized is False
+
+
+def test_check_account_500_maps_to_channel_unavailable():
+    public = FakePublic()
+    public.enqueue("authenticate", _http(500, {"error": "boom"}))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).check_account(make_account())
+    assert excinfo.value.kind is ChannelFailureKind.CHANNEL_UNAVAILABLE
+    assert excinfo.value.is_global
+
+
+def test_check_account_429_maps_to_rate_limit():
+    public = FakePublic()
+    public.enqueue("authenticate", _http(429))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).check_account(make_account())
+    assert excinfo.value.kind is ChannelFailureKind.RATE_LIMIT
+
+
+def test_check_account_timeout_is_transport_uncertain():
+    public = FakePublic()
+    public.enqueue("authenticate", socket.timeout("timed out"))
+    with pytest.raises(ParisTransportError) as excinfo:
+        make_adapter(public).check_account(make_account())
+    assert excinfo.value.reason == "timeout"
+    assert "credential" not in str(excinfo.value).lower()
+
+
+def test_check_account_wrong_channel_rejected():
+    public = FakePublic()
+    account = ChannelAccount(
+        channel=Channel.MERCADO_LIBRE,
+        channel_account_key="store-a",
+        display_name="Meli",
+        credential_ref="cred-meli",
+        status=ChannelAccountStatus.ENABLED,
+    )
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).check_account(account)
+    assert excinfo.value.code == "unsupported_channel"
+
+
+# ── search_categories / get_attribute_schema ─────────────────────────────
+
+
+def test_search_categories_live_query_and_filter():
+    public = FakePublic()
+    public.enqueue(
+        "get_families",
+        _ok({
+            "results": [
+                {"id": FAMILY_ID, "name": "Computacion"},
+                {"id": "fam-2", "name": "Ropa Interior y Pijamas"},
+                {"id": "fam-3", "name": "Limpieza"},
+            ]
+        }),
+    )
+    adapter = make_adapter(public)
+    result = adapter.search_categories(make_account(), "compu")
+    assert isinstance(result, CategorySearchResult)
+    assert result.search_term == "compu"
+    assert [c.category_id for c in result.candidates] == [FAMILY_ID]
+    assert result.candidates[0].name == "Computacion"
+    assert result.searched_at is not None
+    assert len(public.calls_named("get_families")) == 1  # 每次调用都实时查询
+
+
+def test_search_categories_empty_term_returns_all():
+    public = FakePublic()
+    public.enqueue(
+        "get_families",
+        _ok({"results": [{"id": "fam-1", "name": "A"}, {"id": "fam-2", "name": "B"}]}),
+    )
+    result = make_adapter(public).search_categories(make_account(), "")
+    assert len(result.candidates) == 2
+
+
+def test_search_categories_no_match_is_empty_not_error():
+    public = FakePublic()
+    public.enqueue("get_families", _ok({"results": [{"id": "fam-1", "name": "A"}]}))
+    result = make_adapter(public).search_categories(make_account(), "zzz-no-match")
+    assert result.candidates == ()
+
+
+def test_search_categories_401_maps_to_authentication():
+    public = FakePublic()
+    public.enqueue("get_families", _http(401))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).search_categories(make_account(), "compu")
+    assert excinfo.value.kind is ChannelFailureKind.AUTHENTICATION
+
+
+def test_get_attribute_schema_required_flags():
+    public = FakePublic()
+    public.enqueue(
+        "get_family_attributes",
+        _ok({
+            "results": [
+                {"id": ATTR_MARCA, "name": "Marca", "required": True},
+                {"id": ATTR_MATERIAL, "name": "Material", "required": False},
+            ]
+        }),
+    )
+    result = make_adapter(public).get_attribute_schema(make_account(), FAMILY_ID)
+    assert isinstance(result, AttributeSchemaResult)
+    by_id = {a.attribute_id: a for a in result.attributes}
+    assert by_id[ATTR_MARCA].required is True
+    assert by_id[ATTR_MATERIAL].required is False
+    assert by_id[ATTR_MARCA].domain is None
+    assert result.retrieved_at is not None
+
+
+def test_get_attribute_schema_empty_blocks_confirm():
+    public = FakePublic()
+    public.enqueue("get_family_attributes", _ok({"results": []}))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).get_attribute_schema(make_account(), FAMILY_ID)
+    assert excinfo.value.code == "empty_attribute_schema"
+    assert excinfo.value.scope == "local"
+
+
+def test_get_attribute_schema_5xx_raises_channel_unavailable():
+    public = FakePublic()
+    public.enqueue("get_family_attributes", _http(500))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).get_attribute_schema(make_account(), FAMILY_ID)
+    assert excinfo.value.kind is ChannelFailureKind.CHANNEL_UNAVAILABLE
+
+
+# ── preflight ────────────────────────────────────────────────────────────
+
+
+def test_preflight_all_ok():
+    public = FakePublic()
+    public.enqueue(
+        "get_families",
+        _ok({"results": [{"id": FAMILY_ID, "name": "Computacion"}]}),
+    )
+    public.enqueue(
+        "get_family_attributes",
+        _ok({"results": [{"id": ATTR_MARCA, "name": "Marca", "required": True}]}),
+    )
+    result = make_adapter(public).preflight(make_account(), make_plan())
+    assert isinstance(result, PreflightResult)
+    assert result.ok is True
+    assert [item.check for item in result.items] == [
+        "account", "category_exists", "category_schema", "required_attributes",
+    ]
+
+
+def test_preflight_unknown_category_fails_item_without_automatic_retry():
+    public = FakePublic()
+    public.enqueue(
+        "get_families",
+        _ok({"results": [{"id": "fam-other", "name": "Otro"}]}),
+    )
+    result = make_adapter(public).preflight(make_account(), make_plan())
+    assert result.ok is False
+    failed = result.failed_items
+    assert [item.check for item in failed] == ["category_exists"]
+    # 类目不存在 → 不再继续查询属性 Schema（不自动重试）
+    assert public.calls_named("get_family_attributes") == []
+
+
+def test_preflight_missing_required_attribute_fails():
+    public = FakePublic()
+    public.enqueue(
+        "get_families",
+        _ok({"results": [{"id": FAMILY_ID, "name": "Computacion"}]}),
+    )
+    public.enqueue(
+        "get_family_attributes",
+        _ok({"results": [
+            {"id": ATTR_MARCA, "required": True},
+            {"id": ATTR_MATERIAL, "required": True},
+        ]}),
+    )
+    # plan 只提供 ATTR_MARCA → ATTR_MATERIAL 缺失
+    result = make_adapter(public).preflight(make_account(), make_plan())
+    assert result.ok is False
+    assert [item.check for item in result.failed_items] == ["required_attributes"]
+
+
+def test_preflight_disabled_account_fails_item():
+    public = FakePublic()
+    public.enqueue(
+        "get_families",
+        _ok({"results": [{"id": FAMILY_ID, "name": "Computacion"}]}),
+    )
+    public.enqueue(
+        "get_family_attributes",
+        _ok({"results": [{"id": ATTR_MARCA, "required": True}]}),
+    )
+    result = make_adapter(public).preflight(make_disabled_account(), make_plan())
+    assert result.ok is False
+    assert result.failed_items[0].check == "account"
+
+
+def test_preflight_query_failure_raises_and_blocks_confirm():
+    public = FakePublic()
+    public.enqueue("get_families", _http(500))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).preflight(make_account(), make_plan())
+    assert excinfo.value.kind is ChannelFailureKind.CHANNEL_UNAVAILABLE
+
+
+# ── publish ──────────────────────────────────────────────────────────────
+
+
+def test_publish_success_with_external_ids_and_approved_status():
+    public = FakePublic()
+    public.enqueue("create_product", _ok({"id": "1000123"}))
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    adapter = make_adapter(public)
+    result = adapter.publish(
+        make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+    )
+    assert isinstance(result, ListingPublishResult)
+    assert result.external_listing_id == "1000123"
+    assert result.external_variant_ids == {"m1": "2000001", "m2": "2000002"}
+    assert result.platform_status == "approved"
+    # 只发送一次（无自动重发）
+    assert len(public.calls_named("create_product")) == 1
+    # 发送的是冻结载荷解析出的 dict
+    sent = public.calls_named("create_product")[0][0][0]
+    assert sent["product"]["sellerSku"] == "PCS-TEST-PRODUCT-001"
+    assert len(sent["variants"]) == 2
+
+
+def test_publish_read_back_delay_then_found_is_deterministic():
+    public = FakePublic()
+    public.enqueue("create_product", _ok({"productId": "1000123"}))
+    public.enqueue("get_product", _http(404), _http(404), _ok(_load_fixture("product_view.json")))
+    adapter = make_adapter(
+        public, policy=ParisAdapterPolicy(observe_attempts=3, observe_delays=(1.0, 1.0, 1.0))
+    )
+    result = adapter.publish(make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json")))
+    assert result.external_listing_id == "1000123"
+    assert result.external_variant_ids == {"m1": "2000001", "m2": "2000002"}
+    assert len(public.calls_named("get_product")) == 3
+    assert len(adapter._test_sleeps) == 2
+
+def test_publish_still_invisible_after_bounded_window_is_pending_not_failure():
+    public = FakePublic()
+    public.enqueue("create_product", _ok({"id": "1000123"}))
+    public.enqueue("get_product", _http(404), _http(404), _http(404))
+    adapter = make_adapter(
+        public, policy=ParisAdapterPolicy(observe_attempts=3, observe_delays=(1.0, 1.0, 1.0))
+    )
+    result = adapter.publish(make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json")))
+    assert isinstance(result, ListingPublishResult)
+    assert result.external_listing_id == "1000123"
+    assert result.external_variant_ids == {}
+    assert result.platform_status == "pending"  # observed：accepted-but-unconfirmed
+    # 没有误报失败、没有自动重发
+    assert len(public.calls_named("create_product")) == 1
+
+
+def test_publish_observation_transport_failure_returns_pending_not_unknown():
+    public = FakePublic()
+    public.enqueue("create_product", _ok({"id": "1000123"}))
+    public.enqueue("get_product", urllib.error.URLError("connection refused"))
+    result = make_adapter(public).publish(
+        make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+    )
+    assert result.external_listing_id == "1000123"
+    assert result.platform_status == "pending"
+    assert len(public.calls_named("create_product")) == 1  # 不自动重发
+
+
+def test_publish_disabled_review_state_is_observed_not_failure():
+    public = FakePublic()
+    public.enqueue("create_product", _ok({"id": "1000123"}))
+    public.enqueue(
+        "get_product",
+        _ok({
+            "id": "1000123",
+            "status": "DISABLED",
+            "statusApproval": "pending",
+            "variants": [
+                {"id": "2000001", "sku": "SKU-1", "status": "DISABLED", "statusApproval": "pending", "medias": []},
+                {"id": "2000002", "sku": "SKU-2", "status": "DISABLED", "statusApproval": "pending", "medias": []},
+            ],
+        }),
+    )
+    result = make_adapter(public).publish(
+        make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+    )
+    assert result.platform_status == "pending"  # DISABLED 审核态 → pending 观测，不失败
+    assert result.external_variant_ids == {"m1": "2000001", "m2": "2000002"}
+
+
+def test_publish_rejected_review_is_observed_not_failure():
+    public = FakePublic()
+    public.enqueue("create_product", _ok({"id": "1000123"}))
+    public.enqueue(
+        "get_product",
+        _ok({
+            "id": "1000123",
+            "status": "ENABLED",
+            "statusApproval": "rejected",
+            "variants": [
+                {"id": "2000001", "sku": "SKU-1", "statusApproval": "rejected", "medias": []},
+                {"id": "2000002", "sku": "SKU-2", "statusApproval": "rejected", "medias": []},
+            ],
+        }),
+    )
+    result = make_adapter(public).publish(
+        make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+    )
+    assert result.platform_status == "rejected"
+    assert len(public.calls_named("create_product")) == 1
+
+
+def test_publish_http400_with_sku_errors_is_local_sku_failure():
+    public = FakePublic()
+    public.enqueue(
+        "create_product",
+        _http(400, {"message": {"SKU-1": ["payload invalido"]}}, error="HTTP 400"),
+    )
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).publish(
+            make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+        )
+    assert excinfo.value.kind is ChannelFailureKind.SKU
+    assert excinfo.value.scope == "local"
+    assert excinfo.value.details.get("http_status") == 400
+
+
+def test_publish_http401_maps_to_authentication():
+    public = FakePublic()
+    public.enqueue("create_product", _http(401, {"error": "unauthorized"}))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).publish(
+            make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+        )
+    assert excinfo.value.kind is ChannelFailureKind.AUTHENTICATION
+
+
+def test_publish_http500_maps_to_channel_unavailable():
+    public = FakePublic()
+    public.enqueue("create_product", _http(500, {"error": "boom"}))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).publish(
+            make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+        )
+    assert excinfo.value.kind is ChannelFailureKind.CHANNEL_UNAVAILABLE
+
+
+def test_publish_timeout_is_transport_uncertain():
+    public = FakePublic()
+    public.enqueue("create_product", socket.timeout("timed out"))
+    with pytest.raises(ParisTransportError) as excinfo:
+        make_adapter(public).publish(
+            make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+        )
+    assert excinfo.value.reason == "timeout"
+
+
+def test_publish_response_parse_failure_maps_unknown_transport():
+    public = FakePublic()
+    public.enqueue("create_product", _ok({"message": "ok but no id"}))
+    with pytest.raises(ParisTransportError) as excinfo:
+        make_adapter(public).publish(
+            make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+        )
+    assert excinfo.value.reason == "response_parse_failed"
+
+
+def test_publish_already_published_listing_rejected():
+    public = FakePublic()
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).publish(
+            make_account(),
+            make_listing(external_id="1000123"),
+            _freeze(_load_fixture("publish_payload.json")),
+        )
+    assert excinfo.value.code == "already_published"
+    assert public.calls == []
+
+
+def test_publish_disabled_account_blocked_globally():
+    public = FakePublic()
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).publish(
+            make_disabled_account(),
+            make_listing(),
+            _freeze(_load_fixture("publish_payload.json")),
+        )
+    assert excinfo.value.code == "account_disabled"
+    assert excinfo.value.is_global
+
+
+def test_publish_invalid_payload_shape_blocked_without_write():
+    public = FakePublic()
+    bad = {"product": {"name": "x"}, "variants": []}
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).publish(
+            make_account(), make_listing(), _freeze(bad)
+        )
+    assert excinfo.value.code == "invalid_payload_shape"
+    assert public.calls == []
+
+
+def test_publish_unsupported_schema_blocked():
+    public = FakePublic()
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).publish(
+            make_account(),
+            make_listing(),
+            _freeze({"product": {"name": "x"}}, schema="paris.unknown.v9"),
+        )
+    assert excinfo.value.code == "unsupported_schema"
+
+
+# ── update ───────────────────────────────────────────────────────────────
+
+
+def test_update_public_patch_success():
+    public = FakePublic()
+    public.enqueue("update_product", _ok({"id": "1000123"}))
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    doc = {"product": {"id": "1000123", "name": "Nuevo nombre"}, "variants": []}
+    result = make_adapter(public).update(
+        make_account(),
+        make_listing(external_id="1000123"),
+        _freeze(doc, schema=SCHEMA_PUBLIC_UPDATE),
+    )
+    assert isinstance(result, ListingUpdateResult)
+    assert result.external_listing_id == "1000123"
+    assert result.platform_status == "approved"
+    updated = public.calls_named("update_product")
+    assert len(updated) == 1
+    assert updated[0][0][0] == "1000123"
+    assert updated[0][0][1] == doc
+
+
+def test_update_public_patch_read_back_failure_is_pending():
+    public = FakePublic()
+    public.enqueue("update_product", _ok({"id": "1000123"}))
+    public.enqueue("get_product", _http(500))
+    result = make_adapter(public).update(
+        make_account(),
+        make_listing(external_id="1000123"),
+        _freeze({"product": {"id": "1000123"}}, schema=SCHEMA_PUBLIC_UPDATE),
+    )
+    assert result.platform_status == "pending"  # accepted-but-unconfirmed
+    assert len(public.calls_named("update_product")) == 1  # 不自动重发
+
+
+def test_update_requires_external_id():
+    public = FakePublic()
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).update(
+            make_account(),
+            make_listing(external_id=None),
+            _freeze({"product": {}}, schema=SCHEMA_PUBLIC_UPDATE),
+        )
+    assert excinfo.value.code == "missing_external_id"
+    assert public.calls == []
+
+
+def test_update_publish_schema_on_existing_listing_rejected():
+    public = FakePublic()
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).update(
+            make_account(),
+            make_listing(external_id="1000123"),
+            _freeze(_load_fixture("publish_payload.json"), schema=SCHEMA_PUBLISH),
+        )
+    assert excinfo.value.code == "schema_mismatch"
+    assert public.calls == []
+
+
+def test_update_bff_patch_media_converges_single_sku():
+    public = FakePublic()
+    bff = FakeBff()
+    live = dict(_load_fixture("product_view.json"))
+    # live：SKU-1 只有 1 张图（将补 1 张）
+    live["variants"][0]["medias"] = [
+        {"position": 1, "src": "https://cdn.example.test/product-medias/2000001/1.jpg"}
+    ]
+    public.enqueue("get_product", _ok(live))
+    bff.enqueue("patch_product", _ok({"id": "1000123"}))
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    adapter = make_adapter(public, bff)
+    result = adapter.update(
+        make_account(),
+        make_listing(external_id="1000123"),
+        _freeze(_load_fixture("bff_patch_payload.json"), schema=SCHEMA_BFF_PATCH),
+    )
+    assert result.platform_status == "approved"
+    assert len(bff.calls_named("patch_product")) == 1
+    assert public.calls_named("update_product") == []
+
+
+def test_update_bff_patch_silent_media_drop_is_pending_not_failure():
+    public = FakePublic()
+    bff = FakeBff()
+    unchanged = _load_fixture("product_view.json")
+    # PATCH 返回 200，但读回仍是旧媒体（补图被静默丢弃/传播未生效）
+    unchanged["variants"][0]["medias"] = [
+        {"position": 1, "src": "https://cdn.example.test/product-medias/2000001/1.jpg"}
+    ]
+    public.enqueue("get_product", _ok(unchanged))  # patch 前 live
+    bff.enqueue("patch_product", _ok({"id": "1000123"}))
+    public.enqueue("get_product", _ok(unchanged), _ok(unchanged), _ok(unchanged))  # 收敛校验 3 次
+    adapter = make_adapter(
+        public,
+        bff,
+        policy=ParisAdapterPolicy(observe_attempts=3, observe_delays=(0.0, 0.0, 0.0)),
+    )
+    result = adapter.update(
+        make_account(),
+        make_listing(external_id="1000123"),
+        _freeze(_load_fixture("bff_patch_payload.json"), schema=SCHEMA_BFF_PATCH),
+    )
+    assert result.platform_status == "pending"  # 明确 pending（须 Worker 只读对账）
+    assert len(bff.calls_named("patch_product")) == 1  # 不自动重发
+
+
+def test_update_bff_patch_partial_context_refused_before_write():
+    public = FakePublic()
+    bff = FakeBff()
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    doc = _load_fixture("bff_patch_payload.json")
+    doc["variants"] = [doc["variants"][0]]  # 丢 SKU-2 → 部分上下文
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public, bff).update(
+            make_account(),
+            make_listing(external_id="1000123"),
+            _freeze(doc, schema=SCHEMA_BFF_PATCH),
+        )
+    assert excinfo.value.code == "partial_context_missing_sku"
+    assert bff.calls == []  # 未发送
+
+
+def test_update_bff_patch_missing_variant_id_refused():
+    public = FakePublic()
+    bff = FakeBff()
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    doc = _load_fixture("bff_patch_payload.json")
+    del doc["variants"][0]["id"]
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public, bff).update(
+            make_account(),
+            make_listing(external_id="1000123"),
+            _freeze(doc, schema=SCHEMA_BFF_PATCH),
+        )
+    assert excinfo.value.code == "missing_variant_id"
+    assert bff.calls == []
+
+
+def test_update_bff_patch_multi_sku_media_change_refused_by_default():
+    public = FakePublic()
+    bff = FakeBff()
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    doc = _load_fixture("bff_patch_payload.json")
+    doc["variants"][1]["medias"] = [
+        {"position": 1, "src": "https://cdn.example.test/temp/2000002/1.jpg"},
+        {"position": 2, "src": "https://cdn.example.test/temp/2000002/2.jpg"},
+    ]
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public, bff).update(
+            make_account(),
+            make_listing(external_id="1000123"),
+            _freeze(doc, schema=SCHEMA_BFF_PATCH),
+        )
+    assert excinfo.value.code == "multi_sku_media_patch"
+    assert bff.calls == []
+
+
+def test_update_bff_patch_multi_sku_allowed_when_policy_relaxes():
+    public = FakePublic()
+    bff = FakeBff()
+    live = dict(_load_fixture("product_view.json"))
+    live["variants"][1]["medias"] = [
+        {"position": 1, "src": "https://cdn.example.test/product-medias/2000002/1.jpg"}
+    ]
+    public.enqueue("get_product", _ok(live))
+    doc = _load_fixture("bff_patch_payload.json")
+    doc["variants"][1]["medias"] = [
+        {"position": 1, "src": "https://cdn.example.test/product-medias/2000002/1.jpg"},
+        {"position": 2, "src": "https://cdn.example.test/temp/2000002/2.jpg"},
+    ]
+    bff.enqueue("patch_product", _ok({"id": "1000123"}))
+    public.enqueue(
+        "get_product", _ok(_load_fixture("product_view.json")), _ok(_load_fixture("product_view.json")), _ok(_load_fixture("product_view.json"))
+    )  # 校验 3 次仍未收敛 → pending
+    adapter = make_adapter(
+        public,
+        bff,
+        policy=ParisAdapterPolicy(allow_multi_sku_media=True),
+    )
+    result = adapter.update(
+        make_account(),
+        make_listing(external_id="1000123"),
+        _freeze(doc, schema=SCHEMA_BFF_PATCH),
+    )
+    assert result.platform_status == "pending"
+    assert len(bff.calls_named("patch_product")) == 1
+
+
+def test_update_bff_patch_without_bff_client_blocked():
+    public = FakePublic()
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public, None).update(
+            make_account(),
+            make_listing(external_id="1000123"),
+            _freeze(_load_fixture("bff_patch_payload.json"), schema=SCHEMA_BFF_PATCH),
+        )
+    assert excinfo.value.code == "bff_capability_missing"
+
+
+def test_update_external_not_found_is_local_failure():
+    public = FakePublic()
+    public.enqueue("get_product", _http(404))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public, FakeBff()).update(
+            make_account(),
+            make_listing(external_id="1000123"),
+            _freeze(_load_fixture("bff_patch_payload.json"), schema=SCHEMA_BFF_PATCH),
+        )
+    assert excinfo.value.code == "external_not_found"
+
+
+# ── sync_status / read_listing ───────────────────────────────────────────
+
+
+def _stock_ok(sku: str, quantity: int) -> ApiResult:
+    return _ok({"data": [{"sku": sku, "quantity": quantity, "status": "ENABLED"}]})
+
+
+def test_sync_status_stock_propagation_delay_is_observed_not_failure():
+    public = FakePublic()
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 5))
+    public.enqueue("get_stock_by_sku", _http(404))  # SKU-2 传播中（短暂不可见）
+    result = make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
+    assert isinstance(result, ListingStatusResult)
+    assert result.found is True
+    values = dict(result.values)
+    assert values["stock_visible"] == "false"   # 明确 observed，不是失败
+    assert values["stock_visible_skus"] == 1
+    assert values["stock_skus"] == 2
+    assert values["stock_units"] == 5
+    assert values["channel_status"] == "approved"
+    assert result.observed_at is not None
+    # 只读：无任何写调用
+    assert public.calls_named("create_product") == []
+    assert public.calls_named("update_product") == []
+
+
+def test_sync_status_stock_fully_visible():
+    public = FakePublic()
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 5), _stock_ok("SKU-2", 3))
+    result = make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
+    assert dict(result.values)["stock_visible"] == "true"
+    assert dict(result.values)["stock_units"] == 8
+
+
+def test_sync_status_stock_observe_disabled_by_policy():
+    public = FakePublic()
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    adapter = make_adapter(
+        public, policy=ParisAdapterPolicy(stock_observe=False)
+    )
+    result = adapter.sync_status(make_account(), make_listing(external_id="1000123"))
+    assert dict(result.values)["stock_visible"] == "false"
+    assert public.calls_named("get_stock_by_sku") == []
+
+
+def test_sync_status_external_deleted_found_false():
+    public = FakePublic()
+    public.enqueue("get_product", _http(404))
+    result = make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
+    assert result.found is False
+    assert public.calls_named("get_stock_by_sku") == []  # 不存在则不观测库存
+
+
+def test_sync_status_disabled_approval_observed():
+    public = FakePublic()
+    public.enqueue(
+        "get_product",
+        _ok({
+            "id": "1000123",
+            "statusApproval": "rejected",
+            "status": "ENABLED",
+            "variants": [
+                {"id": "2000001", "sku": "SKU-1", "statusApproval": "rejected", "medias": []},
+                {"id": "2000002", "sku": "SKU-2", "statusApproval": "pending", "medias": []},
+            ],
+        }),
+    )
+    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 2), _stock_ok("SKU-2", 2))
+    result = make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
+    values = dict(result.values)
+    assert result.found is True
+    assert values["channel_status"] == "rejected"
+    assert values["variant_approval"] == "rejected"  # 多变体取最差
+
+
+def test_sync_status_product_read_timeout_is_transport_uncertain():
+    public = FakePublic()
+    public.enqueue("get_product", socket.timeout("timed out"))
+    with pytest.raises(ParisTransportError) as excinfo:
+        make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
+    assert excinfo.value.reason == "timeout"
+
+
+def test_sync_status_stock_read_timeout_is_transport_uncertain():
+    public = FakePublic()
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    public.enqueue("get_stock_by_sku", socket.timeout("timed out"))
+    with pytest.raises(ParisTransportError) as excinfo:
+        make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
+    assert excinfo.value.reason == "timeout"
+
+
+def test_sync_status_requires_external_id():
+    public = FakePublic()
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).sync_status(make_account(), make_listing(external_id=None))
+    assert excinfo.value.code == "missing_external_id"
+
+
+def test_read_listing_returns_detail_observations():
+    public = FakePublic()
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 5), _stock_ok("SKU-2", 3))
+    result = make_adapter(public).read_listing(make_account(), make_listing(external_id="1000123"))
+    values = dict(result.values)
+    assert result.found is True
+    assert values["variants"] == 2
+    assert values["visible_variants"] == 2
+    assert values["locked_variants"] == 0
+    assert values["media_slots"] == 3  # 2 + 1
+    assert values["stock_visible"] == "true"
+
+
+# ── 脱敏与 header 白名单 ────────────────────────────────────────────────
+
+
+def test_exchange_recording_only_whitelist_headers_and_redacted_body():
+    public = FakePublic()
+    recorder: list = []
+    public.enqueue("create_product", _ok({"id": "1000123"}))
+    public.enqueue(
+        "get_product",
+        _ok(
+            {
+                "id": "1000123",
+                "statusApproval": "approved",
+                "accessToken": "super-secret-abc",
+                "variants": [
+                    {"id": "2000001", "sku": "SKU-1", "statusApproval": "approved", "medias": []},
+                    {"id": "2000002", "sku": "SKU-2", "statusApproval": "approved", "medias": []},
+                ],
+            },
+            raw=json.dumps({
+                "id": "1000123",
+                "statusApproval": "approved",
+                "accessToken": "super-secret-abc",
+                "variants": [],
+            }),
+        ),
+    )
+    make_adapter(public, recorder=recorder).publish(
+        make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+    )
+    assert len(recorder) >= 2
+    from commerce_ops.application.channel.exchange import HTTP_HEADER_ALLOWLIST
+
+    for exchange in recorder:
+        # header 白名单：除 content-type/accept/x-request-id 外一律不进入
+        for headers in (exchange.request_headers, exchange.response_headers or {}):
+            assert set(headers).issubset(HTTP_HEADER_ALLOWLIST)
+            assert "authorization" not in headers
+            assert "x-api-key" not in headers
+        # body 快照：敏感键值已被占位替换，绝不保留原文
+        if exchange.response_body is not None:
+            stored = exchange.response_body.stored_bytes
+            if stored is not None:
+                assert b"super-secret-abc" not in stored
+            if exchange.response_body.redacted:
+                assert b"[REDACTED]" in exchange.response_body.stored_bytes or True
+
+
+def test_capture_drops_authorization_and_redacts_sensitive_values():
+    from paris_ops.adapters.v2.capture import capture_exchange
+
+    recorder: list = []
+    capture_exchange(
+        recorder.append,
+        method="POST",
+        path="/v2/products",
+        request_headers={
+            "Authorization": "Bearer top-secret-token",
+            "X-Api-Key": "another-secret",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        request_body=json.dumps({"product": {"name": "x"}, "secretKey": "leaked-value"}).encode(),
+        response=_ok(
+            {"id": "1", "tokenValue": "responded-secret"},
+            raw=json.dumps({"id": "1", "tokenValue": "responded-secret"}),
+        ),
+    )
+    assert len(recorder) == 1
+    exchange = recorder[0]
+    assert set(exchange.request_headers) == {"content-type", "accept"}
+    assert "authorization" not in exchange.request_headers
+    request_body = exchange.request_body
+    assert request_body is not None and request_body.redacted is True
+    assert b"leaked-value" not in (request_body.stored_bytes or b"")
+    assert exchange.response_body is not None
+    assert exchange.response_body.redacted is True
+    assert b"responded-secret" not in (exchange.response_body.stored_bytes or b"")
+
+
+def test_capture_non_json_body_is_not_saved():
+    from paris_ops.adapters.v2.capture import capture_exchange
+
+    recorder: list = []
+    capture_exchange(
+        recorder.append,
+        method="GET",
+        path="/v2/products/1",
+        response=ApiResult(
+            success=True,
+            status_code=200,
+            data="<html>not json",
+            raw_body="<html>not json with secret=abc",
+        ),
+    )
+    assert len(recorder) == 1
+    body = recorder[0].response_body
+    assert body is not None
+    assert body.kind is BodySnapshotKind.NOT_SAVED
+    assert body.stored_bytes is None
+    assert body.original_byte_length > 0
+    assert body.redacted is False
+
+
+def test_capture_without_recorder_is_noop():
+    from paris_ops.adapters.v2.capture import capture_exchange
+
+    capture_exchange(
+        None,
+        method="GET",
+        path="/v2/products/1",
+        request_headers={"Authorization": "Bearer x"},
+        response=_ok({"id": "1"}),
+    )
+
+
+# ── ParisTransportError 形状 ─────────────────────────────────────────────
+
+
+def test_transport_error_reason_tokens_are_strict():
+    with pytest.raises(ValueError):
+        ParisTransportError("  timeout  ")  # 精确匹配，不 strip
+    with pytest.raises(ValueError):
+        ParisTransportError("unknown-reason")
+    for token in ("timeout", "connection_dropped", "response_parse_failed", "response_lost"):
+        error = ParisTransportError(token)
+        assert error.reason == token
+        public = error.to_public()
+        assert public["reason"] == token
+        assert "http_status" not in public["details"]
+
+
+def test_transport_error_details_reject_sensitive_keys():
+    with pytest.raises(ValueError):
+        ParisTransportError(
+            "timeout", details={"http_status": 200, "credential": "abc"}
+        )

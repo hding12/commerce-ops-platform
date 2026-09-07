@@ -1,0 +1,37 @@
+{
+  "product": {
+    "id": "1000123",
+    "name": "Chal de Prueba Sintetico",
+    "sellerSku": "PCS-TEST-PRODUCT-001",
+    "familyId": "fam-00000000-0000-0000-0000-000000000001",
+    "category": "cat-00000000-0000-0000-0000-000000000002",
+    "attributes": [
+      {"id": "attr-00000000-0000-0000-0000-000000000101", "value": "Marca de Prueba"}
+    ]
+  },
+  "variants": [
+    {
+      "id": "2000001",
+      "sku": "SKU-1",
+      "skuSeller": "SKU-1",
+      "status": "ENABLED",
+      "statusApproval": "approved",
+      "attributes": [],
+      "medias": [
+        {"position": 1, "src": "https://cdn.example.test/product-medias/2000001/1.jpg"},
+        {"position": 2, "src": "https://cdn.example.test/temp/product-medias/2000001/2.jpg"}
+      ]
+    },
+    {
+      "id": "2000002",
+      "sku": "SKU-2",
+      "skuSeller": "SKU-2",
+      "status": "ENABLED",
+      "statusApproval": "approved",
+      "attributes": [],
+      "medias": [
+        {"position": 1, "src": "https://cdn.example.test/product-medias/2000002/1.jpg"}
+      ]
+    }
+  ]
+}
