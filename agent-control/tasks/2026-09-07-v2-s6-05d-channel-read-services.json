@@ -1,0 +1,36 @@
+{
+  "task_id": "2026-09-07-v2-s6-05d-channel-read-services",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-05d-channel-read-services",
+  "objective": "实现基于已归一 ChannelAdapter Bridge 的账号轻量检查、官方类目查询和单 Listing 实时读取服务，并正确保存最近成功 Observed Snapshot、失败时显式返回历史快照。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/read_services.py",
+    "commerce-ops/src/commerce_ops/adapters/channel/__init__.py",
+    "commerce-ops/tests/test_channel_read_services.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s605d-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s605d-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_read_services.py commerce-ops/tests/test_channel_adapter_bridges.py commerce-ops/tests/test_channel_api.py commerce-ops/tests/test_channel_sqlite_repository.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "提供严格的 channel→ChannelAdapter 注册/分派；账号 channel 与已注册 Adapter 必须一致，缺失/漂移 fail-closed，repr/public 错误不包含 credential_ref 或 config 内容。",
+    "账号检查每次恰调用一次 adapter.check_account；已分类渠道失败或传输失败归一为 ok=false 的安全 AccountCheckResult，不自动重试；未知编程异常不得吞掉。",
+    "类目搜索和属性 schema 每次恰调用一次对应 Adapter 方法；返回冻结 DTO；已分类失败转换为稳定安全 CommerceOpsError，未知异常 fail-closed，不缓存为实时。",
+    "Listing 实时查询每次恰调用一次 adapter.read_listing；成功构造 ObservedSnapshot 并经注入 SnapshotStore.put 保存，返回 succeeded/current；失败读取 SnapshotStore.get 至多一次并返回 failed+安全 ChannelError+stale 历史或 None，绝不伪装实时、不自动重试。",
+    "SnapshotStore 是本模块声明的 runtime_checkable 最小 Port，真实 SQLiteObservedSnapshotRepository 结构兼容；成功结果的 listing/account/channel/external id 与请求身份严格一致，漂移拒绝。",
+    "测试覆盖 Mercado/Paris 分派、调用次数、成功缓存、失败有/无历史、认证失败与传输失败、未知异常、坏返回类型、敏感字段拒绝；仅一个 allowlist 提交。"
+  ]
+}

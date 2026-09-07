@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-07-v2-s6-05a1-channel-query-narrow",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-05a1-channel-query-narrow",
+  "objective": "补齐 ChannelQueryService 与 SQLiteChannelStore 的账号维度窄查询，使 S6 渠道账号详情 API 可只读查询 Listing、Submission、Job 与全部售价历史。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/services.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/channel_repository.py",
+    "commerce-ops/tests/test_channel_services.py",
+    "commerce-ops/tests/test_channel_store_sqlite.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s605a1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s605a1-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_services.py commerce-ops/tests/test_channel_store_sqlite.py commerce-ops/tests/test_channel_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "ChannelStore 新增 list_prices_for_account；SQLiteChannelStore 以 occurred_at、internal_sku、price_record_seq 稳定排序返回该账号全部追加式售价记录，不修改历史语义。",
+    "ChannelQueryService 新增 list_listings_for_account、list_submissions_for_account、list_jobs_for_account、list_prices_for_account；每个方法先要求 READ、严格清洗 account key、逐项类型核验并保持 Store 顺序。",
+    "非法 context、缺 READ、非法 key、Store 返回坏类型均 fail-closed，错误不回显输入值；查询不调用渠道 Adapter、不写数据。",
+    "runtime_checkable ChannelStore、SQLiteChannelStore 与 Web ChannelQueryProtocol 结构兼容；现有命令/Worker 接口无变化。",
+    "只生成一个 allowlist 提交；报告测试退出码、越界与敏感路径声明。"
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-07-v2-s6-05f-channel-plan-checks",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-05f-channel-plan-checks",
+  "objective": "实现 Listing Plan 确认前的只读确定性检查服务：官方类目/属性、正式售价、主图版本、库存可用量与渠道 Adapter preflight，输出四类可审核 PlanCheck。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/plan_checks.py",
+    "commerce-ops/tests/test_channel_plan_checks.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/services.py",
+    "commerce-ops/src/commerce_ops/application/inventory/**",
+    "commerce-ops/src/commerce_ops/application/media/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s605f-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s605f-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_plan_checks.py commerce-ops/tests/test_channel_contracts.py commerce-ops/tests/test_channel_services.py commerce-ops/tests/test_channel_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "服务结构兼容 Web ChannelPlanChecksService.run(plan)，仅接受 DRAFT 且非 stale 的 ListingPlan；通过注入的最小 runtime_checkable Ports 读取账号、当前正式售价、主图版本有效性、库存可用量和匹配 channel 的 Adapter，不直接导入 Repository/SQLite/Web/渠道包。",
+    "每次 run 对目标类目恰执行一次 adapter.get_attribute_schema 并核对返回 category_id、全部 required 属性存在且 domain 值合法；再恰执行一次 adapter.preflight；失败不重试。",
+    "prices_set 要求每个 member 当前 CLP 售价存在且与计划冻结 price_clp 精确一致；hero_selected 要求 hero_version_refs 非空且注入 Port 确认每个活动 member 具备有效主图；final_preflight 同时要求每 SKU available_units 足够 required_base_units 且 Adapter preflight 全部通过。",
+    "输出恰含 category_schema、prices_set、hero_selected、final_preflight 四个 PlanCheck，checked_at 来自一次注入时钟读取；失败 message 为安全中文摘要，可指出 internal_sku 但不包含 credential、渠道原始正文或请求 payload。",
+    "AI 不参与，不生成或修改价格、库存、数量、正式 category ID、计划内容；服务不写任何存储。",
+    "测试覆盖全通过、类目漂移/缺必填/非法值域、售价缺失或变化、主图缺失、库存不足、Adapter 局部/全局失败/传输失败、坏依赖返回与调用次数；仅一个 allowlist 提交。"
+  ]
+}
