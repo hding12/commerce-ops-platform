@@ -165,7 +165,7 @@ commerce-ops system doctor [--json]
 | `schema_version` | 当前 vs 权威迁移注册表尾号（从注册表派生，不硬编码） | error（待迁移=error） |
 | `pending_recovery` | 遗留 pending journal/恢复可处理性 | error/warning |
 | `lock_state` | 无异常残留写锁/单 Worker 租约 | warning |
-| `users_consistency` | SQLite 用户 ↔ Caddy users.caddy 条目一致性（见 §3.4）：孤儿/禁用残留条目 warning；SQLite 启用用户缺失条目 → error | warning/error |
+| `users_consistency` | SQLite 用户 ↔ Caddy users.caddy 条目/内容一致性（见 §3.4）：孤儿/禁用残留条目或两侧字节哈希与最近命令结果不符 → warning；SQLite 启用用户缺失条目或补偿失败遗留的不一致 → error | warning/error |
 | `credential_refs` | channel/AI credential_ref 引用文件存在与权限（不读内容） | warning |
 | `channel_accounts` | 账号启用状态一致性（本地只读） | warning |
 | `web_service` / `worker_service` | 部署环境：unit active、healthz 回环探测、心跳新鲜 | error |
@@ -189,15 +189,17 @@ commerce-ops user disable <username>
   - 角色（有效/禁用态）存 SQLite 用户记录（与 Web `UserAccessResolver` 同一存储，§7 核对项 1）；Caddy Basic Auth 密码哈希存**受管的 Caddy users snippet**（`users.caddy`）。
   - Caddy 官方 `basic_auth` 仅支持 Caddyfile 内联 `username hashed_password` 的用户行语法（哈希由 `caddy hash-password` 生成），不支持外部密码文件格式；因此用户行存放在独立 snippet 文件 `users.caddy` 中，由主 Caddyfile 在 `basic_auth { import ... }` 处引入（§5.2 结构）。
   - users.caddy 默认路径来自 env `COMMERCE_OPS_CADDY_USERS_FILE`（部署默认 `/etc/commerce-ops-platform/caddy/users.caddy`；开发/测试用临时 env 覆盖）。**代码不硬编码路径**（对齐设计 §16.2）。
-  - `add`/`update` 双写顺序与恢复：先在 SQLite 事务写角色记录 → 原子重写 users.caddy（同目录临时文件+fsync+rename，0640）→ 基于 env+模板渲染**候选主 Caddyfile**（含 `basic_auth import users.caddy`）并对候选组合跑 `caddy validate` → validate 通过后按 Caddy 运行态二选一：生效配置存在且单元 active ⇒ 受管 `caddy reload`；否则（首次 apply 前 Caddy 尚无生效配置/未 active）⇒ **不 reload**，记录 `pending_apply`（`deploy status` 提示待 apply）→ 成功后审计。users.caddy 写失败/validate 失败则回滚刚提交的角色记录（第二事务）并**不触发 reload/不记 pending_apply**，失败不留半配置；进程在两写之间崩溃 → 遗留不一致，由 `system doctor` 的 `users_consistency` 检出并给出修复入口（重跑该命令幂等收敛）。
+  - `add`/`update` 采用**可恢复事务**（任一侧失败必须两侧回到旧状态，不留半配置）：① 变更前快照：读受影响用户的旧 SQLite 状态与旧 users.caddy 字节（含 SHA-256，原缺失记为 empty）→ ② SQLite 事务写新角色记录 → ③ 原子重写 users.caddy（同目录临时文件+fsync+rename，0640）→ ④ 基于 env+模板渲染**候选主 Caddyfile**（含 `basic_auth import users.caddy`）并对候选组合跑 `caddy validate` → ⑤ 通过后按 Caddy 运行态二选一：生效配置存在且单元 active ⇒ 受管 `caddy reload`；否则（首次 apply 前）⇒ **不 reload**，记录 `pending_apply`（`deploy status` 提示待 apply）。任一步失败（②/③/④/⑤）⇒ **补偿恢复**：原子恢复旧 users.caddy（写回旧字节；原缺失则删回缺失）→ 补偿回滚 SQLite 到旧状态 → 复验两侧与旧态一致（字节/SHA-256 与记录比对）并对恢复后的候选组合再次 `caddy validate` → 命令以 exit 1 明确失败，审计记录失败原因与补偿结果，不记 `pending_apply`、**绝不声称成功**。
+  - **reload 失败语义（合同选定补偿恢复分支）**：reload 失败时 Caddy 已加载配置仍是旧配置，持久化两侧按上一条补偿恢复回旧态并复验旧配置、exit 1 明确失败——**不得**停留在“snippet/DB 已是新态、仅 reload 未生效”的中间态宣称生效。
+  - **补偿失败与进程崩溃**：补偿恢复本身失败 ⇒ 命令 exit 1 且不得声称成功；两侧不一致已持久化，由 `system doctor` 的 `users_consistency` 报 error；此后所有 `user`/`apply` 命令执行前做一致性自检（SQLite enabled 用户 ↔ users.caddy 条目/哈希），不一致即 fail-closed 拒绝（exit 1），直至人工修复或幂等重跑收敛。进程在②③之间崩溃 ⇒ 同样由 doctor 检出，重跑该命令（快照→执行）幂等收敛。
   - `disable`：只把 SQLite 记录置 `enabled=false`（**不删 users.caddy 条目**，保留哈希供日后启用）。Caddy 认证对禁用用户仍成功，但 FastAPI 因 SQLite 无有效用户拒绝（对齐设计 §5.3）——这是安全边界，不是可绕过路径。
   - 一致性不变量：users.caddy 用户名集合 ⊆ SQLite 用户集合；孤儿条目（SQLite 不存在）/缺失条目（SQLite 存在但 snippet 缺）→ doctor warning（缺失条目的启用用户无法登录，为 error 级）。
   - 密码来源：交互式 getpass 提示（不回显）或 `--password-file`（必须普通文件：拒绝 symlink、>4KB、非 UTF-8、多行；读后立即丢弃，不进 argv/日志/审计）。**禁止**命令行明文密码。
   - username 规则：`[A-Za-z0-9._-]{1,64}`、大小写敏感、唯一；角色必须属于四角色枚举。
   - 哈希统一用 `caddy hash-password` 生成（其 bcrypt 输出与 Caddy `basic_auth` 兼容；如需库实现须产出等价可验证哈希）：不写明文、不落日志、写入 users.caddy 的只有 `username hash` 行；`hash-password` 交互提示输入，明文不经 argv。
-  - 生效机制（不依赖 Caddy 对文件的读取缓存假设）：每次 add/update（涉 snippet 时）原子重写后对候选组合跑 `caddy validate`；生效 Caddy 已 active ⇒ 受管 `caddy reload`（以新配置为准生效），尚未 active ⇒ 记录 `pending_apply` 交由 `deploy apply` 统一加载；角色变更无需重启 FastAPI（每次请求现读 SQLite）。验收断言：首次 user add（Caddy 未 active）后 `deploy status` 显示 pending_apply 且 apply 后即可认证、运行中改密 reload 后生效、disable 后 Web 拒绝（§6.3 临时 Caddy 实测）。
-- 审计：每次 add/update/disable 写审计（actor=OS 用户、source=cli、动作、对象 username、变更摘要、结果、原因字段可为“CLI 用户管理”）；用户命令要求 Application DB 可用（用户存储本身在 SQLite），DB 不可用则命令失败退出 1，不伪称成功。
-- 验收正反例：add 后 users.caddy 与 SQLite 同时出现、候选组合 `caddy validate` 通过；重复 add 同名退出 1 且两侧无半状态；注入 users.caddy 写失败/validate 失败 → 命令失败且 SQLite 回滚一致、未触发 reload/未记 pending_apply；**首次 user add（Caddy 未 active）→ 不 reload、记录 pending_apply、deploy status 提示待 apply**；apply 后新增用户可认证；disable 后 Caddy 认证通过但 Web 拒绝（audit 有拒绝记录）；update --enabled true 恢复可用且无需重新设密；`--password-file` 指向符号链接退出 1；argv/日志不残留明文密码（进程列表与日志检查）。
+  - 生效机制（不依赖 Caddy 对文件的读取缓存假设）：每次 add/update（涉 snippet 时）原子重写后对候选组合跑 `caddy validate`；生效 Caddy 已 active ⇒ 受管 `caddy reload`（reload 失败按上条补偿恢复+复验、exit 1 明确失败），尚未 active ⇒ 记录 `pending_apply` 交由 `deploy apply` 统一加载；角色变更无需重启 FastAPI（每次请求现读 SQLite）。验收断言：首次 user add（Caddy 未 active）后 `deploy status` 显示 pending_apply 且 apply 后即可认证、运行中改密 reload 后生效、reload/validate 注入失败自动补偿回旧态、disable 后 Web 拒绝（§6.3 临时 Caddy 实测）。
+- 审计：每次 add/update/disable 写审计（actor=OS 用户、source=cli、动作、对象 username、变更摘要、结果、原因字段可为“CLI 用户管理”）；成功路径在补偿确认后记录成功；失败/补偿路径记录失败原因与补偿结果（或遗留不一致警告），**不伪称成功**；用户命令要求 Application DB 可用（用户存储本身在 SQLite），DB 不可用则命令失败退出 1。
+- 验收正反例：add 后 users.caddy 与 SQLite 同时出现、候选组合 `caddy validate` 通过；重复 add 同名退出 1 且两侧无半状态；**注入 snippet 原子替换后 validate 失败 ⇒ 旧 snippet 字节恢复 + SQLite 补偿回旧角色、字节/记录 hash 复验与旧态一致、exit 1、未记 pending_apply**；**注入 reload 失败 ⇒ 补偿恢复并复验旧配置、exit 1 明确失败、不称生效**；**注入补偿恢复失败 ⇒ exit 1 + doctor `users_consistency` error + 后续 user/apply 一致性自检 fail-closed 拒绝**；首次 user add（Caddy 未 active）→ 不 reload、记 pending_apply、deploy status 提示待 apply；apply 后新增用户可认证；disable 后 Caddy 认证通过但 Web 拒绝（audit 有拒绝记录）；update --enabled true 恢复可用且无需重新设密；`--password-file` 指向符号链接退出 1；argv/日志不残留明文密码（进程列表与日志检查）。
 - 权限门槛：user 命令仅限 root 或部署授权用户执行（非 root 退出 1），本地开发以临时数据根 + 临时 users.caddy 路径（`COMMERCE_OPS_CADDY_USERS_FILE`）跑测试。
 
 ### 3.5 旧兼容入口与内部调用边界
@@ -392,7 +394,7 @@ __CADDY_PUBLIC_ADDR__ {        # 渲染为监听地址，例：:8080；绝不出
 
 1. **dry-run 全链**：每个写动词在真实默认路径下 `--dry-run` 打印动作与渲染 diff，Codex 核对无越界动作。
 2. **临时前缀验收**：`COMMERCE_OPS_DEPLOY_PREFIX=<tmp>` + `COMMERCE_OPS_SYSTEMCTL=<本机 systemctl 或 fake>` + 高位端口（如 `127.0.0.1:18080`）按 runbook 顺序跑 install → user add（≥1 启用用户；断言首次 user add 不 reload、记 pending_apply）→ apply（断言缺失/空 users.caddy 或无启用用户时 preflight error 阻断）→ status → restart → update(同/新版本) → doctor → uninstall 全生命周期，验证幂等、备份、注入失败回滚；不创建系统真实服务。
-3. **临时 systemd+Caddy 真实配置验收（Codex 执行）**：在隔离容器/VM（或本机临时前缀 + 独立 caddy 二进制副本，绑定高位端口）用真实 systemd unit 与渲染 Caddyfile 启动三服务：按 §4.1 runbook——install（schema 初始化 + 候选渲染）→ user add（首次：候选组合 validate 通过、Caddy 未 active 不 reload、`deploy status` 显示 pending_apply）→ apply（≥1 用户前置通过后 enable 启动）；渲染产物先 `caddy validate` 再 enable；真实 `caddy run` + `basic_auth(import users.caddy)` 验证 §5.2 头覆盖（带 Basic Auth 伪造 `X-Authenticated-User` 请求，上游必须只见认证用户值）、运行中 user add/改密经受管 reload 即时生效、disable 后 FastAPI 拒绝、healthz/心跳、SIGTERM 优雅退出、s-ui 边界检查通过；数据根一律用临时合成根。
+3. **临时 systemd+Caddy 真实配置验收（Codex 执行）**：在隔离容器/VM（或本机临时前缀 + 独立 caddy 二进制副本，绑定高位端口）用真实 systemd unit 与渲染 Caddyfile 启动三服务：按 §4.1 runbook——install（schema 初始化 + 候选渲染）→ user add（首次：候选组合 validate 通过、Caddy 未 active 不 reload、`deploy status` 显示 pending_apply）→ apply（≥1 用户前置通过后 enable 启动）；渲染产物先 `caddy validate` 再 enable；真实 `caddy run` + `basic_auth(import users.caddy)` 验证 §5.2 头覆盖（带 Basic Auth 伪造 `X-Authenticated-User` 请求，上游必须只见认证用户值）、运行中 user add/改密经受管 reload 即时生效（注入 reload/validate 失败须自动补偿回旧 snippet+旧 SQLite 且 exit 1，补偿失败则 doctor error 并阻断后续 user/apply）、disable 后 FastAPI 拒绝、healthz/心跳、SIGTERM 优雅退出、s-ui 边界检查通过；数据根一律用临时合成根。
 4. 上述验收全部通过且 S7-03 门禁引用证据就绪前，**不执行正式安装、不触碰 80/443/8080 生产端口、不读取正式数据**；正式上线动作属 S7-04/05 且需用户授权。
 
 ### 6.4 敏感边界与不变量（实现与验收共同遵守）
@@ -400,7 +402,7 @@ __CADDY_PUBLIC_ADDR__ {        # 渲染为监听地址，例：:8080；绝不出
 - 不读取/不复制/不输出：secrets、token、`.env`、密码明文与 users.caddy 哈希内容、原始渠道响应、订单/买家/生产日志/正式 state；doctor 对凭证只 stat。
 - 公开错误/日志不含：路径值、secret 样式内容、payload 正文、异常 repr。
 - 生产默认装配不含测试 fixture/fake/内存实现（A2 验收含"bootstrap 导入扫描"测试：bootstrap 可达模块集合不得引用 tests/fixtures/fake adapter/composer）。
-- 单 Worker、只读模式不领写 Job、enable-writes 不出现在 S7-01 命令面、CLI 不经 shell 调旧命令——均为门禁式不变量。
+- 单 Worker、只读模式不领写 Job、enable-writes 不出现在 S7-01 命令面、CLI 不经 shell 调旧命令、user 变更任一侧失败后两侧回到旧状态（补偿失败进入 doctor error 阻断态且绝不声称成功）——均为门禁式不变量。
 
 ### 6.5 范围外与本波合同引用
 
