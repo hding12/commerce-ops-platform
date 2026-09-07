@@ -1250,12 +1250,21 @@ class TestReconcileStrictness:
         assert result.status == MigrationApplyStatus.NEEDS_REVIEW
         assert _evidence_items(stack.database) == [("chal-azul-001", "needs_review")]
 
-    def test_pending_reconcile_tampered_category_goes_needs_review(self, stack: Stack, monkeypatch) -> None:
+    def test_pending_reconcile_tampered_category_rejected_by_guard(self, stack: Stack, monkeypatch) -> None:
+        """pending reconcile + category 篡改：重写 assignment internal_sku 使 run 派生
+        的 inventory ledger（balances/movements/operations，行键=internal_sku）失配。
+        migration 11 起该篡改在续跑 guard 预检即以 ConfigurationError
+        ``unknown_target_content`` fail-closed（零写），不再走到服务层 reconcile
+        分类——不破坏 ledger 归属的 basis/type/intent 篡改仍由服务层 needs_review 覆盖。"""
         request = _complete_journal_with_pending_evidence(stack, monkeypatch)
         self._tamper_category(stack)
-        result = stack.service().execute(request)
-        assert result.status == MigrationApplyStatus.NEEDS_REVIEW
-        assert _evidence_items(stack.database) == [("chal-azul-001", "needs_review")]
+        with pytest.raises(ConfigurationError) as exc:
+            stack.service().execute(request)
+        assert exc.value.details["reason"] == "unknown_target_content"
+        # 零新增：guard 只读拒绝，journal/evidence 未被改写。
+        assert _journal_statuses(stack.database) == ["completed"]
+        assert _count(stack.database, "migration_run_intents") == 1
+        assert _count(stack.database, "migration_product_evidence") == 1
 
     def test_pending_reconcile_tampered_product_identity_goes_needs_review(
         self, stack: Stack, monkeypatch
@@ -1297,13 +1306,20 @@ class TestReconcileStrictness:
 
 
     def test_completed_item_tamper_category_fails_closed(self, stack: Stack) -> None:
+        """已完成 run 重放 + category 篡改：internal_sku 重写使 run 派生的 inventory
+        ledger 失配 → guard 预检以 ConfigurationError ``unknown_target_content``
+        fail-closed（零写）——不产生服务层 completed_apply_inconsistent；后者仍由
+        不破坏 ledger 归属的 basis/类型等篡改覆盖。"""
         request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
         write_legacy_product(stack.source, "chal-azul-001")
         assert stack.service().execute(request).status == MigrationApplyStatus.COMPLETED
         self._tamper_category(stack)
-        with pytest.raises(InvalidStateError) as exc:
+        with pytest.raises(ConfigurationError) as exc:
             stack.service().execute(request)
-        assert exc.value.details["reason"] == "completed_apply_inconsistent"
+        assert exc.value.details["reason"] == "unknown_target_content"
+        # 重放零写：guard 拒绝发生在任何写入前。
+        assert _count(stack.database, "migration_run_intents") == 1
+        assert _count(stack.database, "migration_product_evidence") == 1
 
     def test_completed_run_replay_corrupt_blob_not_already_migrated(self, stack: Stack) -> None:
         request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))

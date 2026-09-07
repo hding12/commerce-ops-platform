@@ -11,7 +11,9 @@ COMMERCE_OPS_SECRETS_ROOT）；不读取正式运行态。覆盖：
   conversion+mutation+revision——时间无关）完全一致 → ``matching_run``；
 - identity/items 冲突、多 run、损坏证据（SQLiteMigrationEvidenceRepository
   解码失败）→ 稳定冲突/损坏拒绝，零写；
-- media blob 内容与文件名不一致 → ``corrupt_target``。
+- media blob 内容与文件名不一致 → ``corrupt_target``；
+- migration 11-13 新增业务域表被识别为受管空结构（不误报 schema_mismatch），
+  NEW_EMPTY/MATCHING_RUN 出现不能归属的行 → 稳定 ``unknown_target_content``。
 """
 
 from __future__ import annotations
@@ -991,3 +993,431 @@ class TestStagingIntakeManagedLayout:
         with pytest.raises(CommerceOpsError) as exc:
             _guard(paths, database).inspect(expectation)
         assert exc.value.details["reason"] == "unknown_target_content"
+
+
+# ---------------------------------------------------------------------------
+# 回归：migration 11-13 新增业务域表（S5 库存/成本、S6 渠道运营）
+# ---------------------------------------------------------------------------
+
+
+def _operational_domain_tables() -> tuple[str, ...]:
+    """guard 认定的 migration 11-13 运营域表全集（与守卫实现单一来源对照）。"""
+    import commerce_ops.infrastructure.migration.product_v1.target_guard as guard_mod
+
+    return tuple(guard_mod._OPERATIONAL_DOMAIN_TABLES)
+
+
+#: 每张 migration 11-13 运营域表的最小合法合成行（裸连接 FK 关闭；guard 只按
+#: 行数/归属判定，种子无需满足祖先链）。值 = (sql, params)。
+_NEW_DOMAIN_SEED: dict[str, tuple[str, tuple]] = {
+    "inventory_balances": (
+        "INSERT INTO inventory_balances (internal_sku, on_hand, revision,"
+        " updated_at) VALUES (?, ?, ?, ?)",
+        ("CHA-0000001", 0, 1, _TS),
+    ),
+    "inventory_movements": (
+        "INSERT INTO inventory_movements (movement_id, operation_id, internal_sku,"
+        " movement_type, quantity_delta, resulting_balance, reason, actor_id,"
+        " idempotency_key, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("mov-0001", "op-0001", "CHA-0000001", "initial", 0, 0,
+         "opening balance", "inv-bot", "idem-0001", _TS),
+    ),
+    "inventory_operations": (
+        "INSERT INTO inventory_operations (operation_id, kind, idempotency_key,"
+        " request_fingerprint, occurred_at) VALUES (?, ?, ?, ?, ?)",
+        ("op-0001", "stocktake", "idem-op-0001", _sha("fingerprint-op"), _TS),
+    ),
+    "purchase_cost_records": (
+        "INSERT INTO purchase_cost_records (cost_record_id, internal_sku, amount,"
+        " currency, effective_at, recorded_by, reason, created_at,"
+        " receipt_reference, set_as_current) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("cost-0001", "CHA-0000001", 100, "CLP", _TS, "buyer-1", "restock", _TS,
+         None, 1),
+    ),
+    "reconcile_evidence": (
+        "INSERT INTO reconcile_evidence (reconcile_id, internal_sku,"
+        " channel_account_key, outcome, reason, actor_id, occurred_at,"
+        " reference_type, reference_id, request_fingerprint)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("rec-0001", "CHA-0000001", "ml-0001", "confirmed", "ok", "recon-bot",
+         _TS, None, None, _sha("fingerprint-recon")),
+    ),
+    "reallocation_plans": (
+        "INSERT INTO reallocation_plans (plan_id, operation_id, internal_sku,"
+        " status, step_index, content_fingerprint) VALUES (?, ?, ?, ?, ?, ?)",
+        ("plan-0001", "op-0001", "CHA-0000001", "draft", 0, _sha("fingerprint-plan")),
+    ),
+    "reallocation_plan_steps": (
+        "INSERT INTO reallocation_plan_steps (plan_id, ordinal,"
+        " channel_account_key, quantity_delta) VALUES (?, ?, ?, ?)",
+        ("plan-0001", 0, "ml-0001", 5),
+    ),
+    "reallocation_plan_history": (
+        "INSERT INTO reallocation_plan_history (plan_id, status, step_index,"
+        " channel_account_key, confirmed_after, unknown_after,"
+        " request_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("plan-0001", "draft", 0, None, None, None, _sha("fingerprint-hist")),
+    ),
+    "occupancy_change_history": (
+        "INSERT INTO occupancy_change_history (change_id, status, operation_id,"
+        " internal_sku, channel_account_key, quantity_delta, confirmed_after,"
+        " unknown_after, request_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("occ-0001", "draft", "op-0001", "CHA-0000001", "ml-0001", 5, 5, 0,
+         _sha("fingerprint-occ")),
+    ),
+    "channel_accounts": (
+        "INSERT INTO channel_accounts (channel_account_key, channel, display_name,"
+        " status, credential_ref, config_profile, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("ml-0001", "mercado_libre", "Cuenta ML", "enabled", "cred-ref-0001",
+         "{}", _TS),
+    ),
+    "channel_allocations": (
+        "INSERT INTO channel_allocations (internal_sku, channel_account_key,"
+        " confirmed_quantity, unknown_exposure_quantity, writer_type, writer_id,"
+        " writer_state) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("CHA-0000001", "ml-0001", 5, 0, "plan", "plan-0001", "approved"),
+    ),
+    "channel_price_records": (
+        "INSERT INTO channel_price_records (channel_account_key, channel,"
+        " internal_sku, price_record_seq, amount, currency, set_by, occurred_at,"
+        " note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("ml-0001", "mercado_libre", "CHA-0000001", 1, 100, "CLP", "", _TS, None),
+    ),
+    "channel_listings": (
+        "INSERT INTO channel_listings (channel_account_key, listing_key, channel,"
+        " listing_mode, product_key, source_revision_id, created_from_plan_id,"
+        " created_by, created_at, lifecycle_status, external_listing_id,"
+        " supersedes_listing_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("ml-0001", "lst-0001", "mercado_libre", "one_listing_per_sku",
+         "chal-azul-001", "rev-0001", "plan-0001", "operator", _TS, "active",
+         None, None),
+    ),
+    "channel_listing_members": (
+        "INSERT INTO channel_listing_members (channel_account_key, listing_key,"
+        " member_key, product_key, variant_key, internal_sku, seller_sku,"
+        " external_variant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("ml-0001", "lst-0001", "mem-0001", "chal-azul-001", "var-0001",
+         "CHA-0000001", None, None),
+    ),
+    "channel_observed_snapshots": (
+        "INSERT INTO channel_observed_snapshots (channel_account_key, listing_key,"
+        " channel, external_listing_id, observed_at, values_json)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        ("ml-0001", "lst-0001", "mercado_libre", None, _TS, "{}"),
+    ),
+    "listing_plans": (
+        "INSERT INTO listing_plans (plan_id, channel, channel_account_key,"
+        " product_key, source_revision_id, listing_mode, adapter_version,"
+        " rules_version, schema_version, created_by, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("plan-0001", "mercado_libre", "ml-0001", "chal-azul-001", "rev-0001",
+         "one_listing_per_sku", "adapter-v1", "rules-v1", "schema-v1",
+         "operator", _TS),
+    ),
+    "listing_plan_members": (
+        "INSERT INTO listing_plan_members (plan_id, snapshot_seq, member_ordinal,"
+        " internal_sku, variant_key, price_clp, publish_quantity, units_per_sale,"
+        " seller_sku) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("plan-0001", 1, 1, "CHA-0000001", "var-0001", 100, 1, 1, None),
+    ),
+    "listing_plan_snapshots": (
+        "INSERT INTO listing_plan_snapshots (plan_id, snapshot_seq, status, stale,"
+        " stale_reasons_json, content_json, account_config_json,"
+        " hero_version_refs_json, validation_json, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("plan-0001", 1, "draft", 0, "[]", "{}", "{}", "[]", "[]", _TS),
+    ),
+    "submissions": (
+        "INSERT INTO submissions (submission_id, channel, channel_account_key,"
+        " operation, listing_key, plan_id, source_revision_id, payload_bytes,"
+        " payload_sha256, payload_schema, payload_frozen_at, idempotency_key,"
+        " resubmits_submission_id, created_by, created_at, status, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("sub-0001", "mercado_libre", "ml-0001", "publish", "lst-0001", None, None,
+         b"{}", _sha("fingerprint-sub"), "schema-v1", _TS, None, None,
+         "operator", _TS, "succeeded", _TS),
+    ),
+    "submission_attempts": (
+        "INSERT INTO submission_attempts (attempt_id, submission_id, sequence,"
+        " kind, outcome, started_at, finished_at, exchange_json, error_json,"
+        " uncertain_reason, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("att-0001", "sub-0001", 1, "send", "succeeded", _TS, _TS, "{}", None,
+         None, None),
+    ),
+    "channel_jobs": (
+        "INSERT INTO channel_jobs (job_id, job_type, submission_id, created_by,"
+        " created_at, status, updated_at, started_at, finished_at, note,"
+        " lease_owner, lease_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+        " ?, ?)",
+        ("job-0001", "publish", "sub-0001", "operator", _TS, "pending", _TS, None,
+         None, None, None, None),
+    ),
+}
+
+assert set(_NEW_DOMAIN_SEED) == set(_operational_domain_tables())
+
+
+class TestOperationalDomainTablesMigration13:
+    """migration 11-13 业务域表与完整（1..13）schema：空表作为受管结构被识别
+    （不误报 schema_mismatch）；NEW_EMPTY / MATCHING_RUN 出现任何不能归属的行
+    都以稳定 ConfigurationError reason=``unknown_target_content`` fail-closed。
+
+    注：MATCHING_RUN 中 run 自己派生的 SKU 开户台账行（assignment INSERT 触发
+    器生成的 inventory balances/movements/operations）合法存在；本类种子行都不
+    属于 run（无 SKU assignment），因此对三张台账表也稳定触发归属拒绝。
+    """
+
+    def test_guard_recognizes_exact_current_schema_table_set(self, tmp_path, monkeypatch) -> None:
+        """防漂移：guard 期望表集 == 当前权威 migration（1..13）产出的真实表集
+        （未来追加 migration 时本测试先于运行期误判暴露缺口）。"""
+        import commerce_ops.infrastructure.migration.product_v1.target_guard as guard_mod
+
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            actual = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    " AND name NOT LIKE 'sqlite_%'"
+                )
+            }
+        finally:
+            conn.close()
+        assert actual == set(guard_mod._EXPECTED_TABLES)
+        assert set(_operational_domain_tables()) <= actual
+
+    @pytest.mark.parametrize("table", _operational_domain_tables())
+    def test_new_empty_operational_row_rejected(self, tmp_path, monkeypatch, table: str) -> None:
+        """NEW_EMPTY：migration 11-13 任一运营域表存在行 → unknown_target_content。
+
+        零写：guard 只读拒绝后行数与 run 证据都不变。
+        """
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        sql, params = _NEW_DOMAIN_SEED[table]
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute(sql, params)
+        finally:
+            conn.close()
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_target_content"
+        assert _count(database, table) == 1
+        assert _count(database, "migration_run_intents") == 0
+
+    @pytest.mark.parametrize("table", _operational_domain_tables())
+    def test_matching_run_operational_row_rejected(self, tmp_path, monkeypatch, table: str) -> None:
+        """MATCHING_RUN：单 run 目标混入 migration 11-13 任一行 → unknown_target_content。
+
+        即使 run evidence 完全匹配也必须拒绝；guard 只读拒绝后零新增。
+        """
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation()
+        from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+        SQLiteMigrationEvidenceRepository(database).create_run(
+            expectation.run, expectation.items
+        )
+        sql, params = _NEW_DOMAIN_SEED[table]
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute(sql, params)
+        finally:
+            conn.close()
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_target_content"
+        assert _count(database, table) == 1
+        assert _count(database, "migration_run_intents") == 1
+
+
+# ---------------------------------------------------------------------------
+# 回归：migration 11 SKU 开户台账精确冻结（每个 assignment 恰一组自动开户行）
+# ---------------------------------------------------------------------------
+
+
+_TS_LATER = "2026-01-02T00:00:00.000000+00:00"
+
+
+class TestSkuOpenLedgerExactAttribution:
+    """MATCHING_RUN 的 SKU 开户台账：只允许每个 run assignment 恰一条自动开户
+    balance/movement/operation（字段逐字节冻结 = 软件触发器产物）；任何缺失、
+    额外（含合法 SKU 上的正式 receipt 流水）或字段漂移都以 ConfigurationError
+    reason=unknown_target_content fail-closed，且 guard 只读（零写）。
+
+    构造方式：裸 INSERT 一个 sku_assignment（created_at=_TS）即触发软件侧
+    ``sku_assignments_open_inventory_ledger`` 触发器，自动生成与真实软件产物
+    逐字节一致的 balance/movement/operation（id、时间、reason/actor/
+    fingerprint 全部冻结）。
+    """
+
+    @staticmethod
+    def _seed_assignment(
+        database, sku: str, *, created_at: str = _TS, variant_key: str = "vkey-0001"
+    ) -> None:
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute(
+                "INSERT INTO sku_assignments (internal_sku, product_id,"
+                " variant_id, variant_key, variant_legacy_key, basis_json,"
+                " created_at) VALUES (?, 'pid-001', ?, ?, 0, '{}', ?)",
+                (sku, "var-" + variant_key, variant_key, created_at),
+            )
+        finally:
+            conn.close()
+
+    def _legit(self, tmp_path: Path, monkeypatch) -> tuple[DataPaths, SQLiteDatabase, TargetExpectation]:
+        """run evidence + 一个合法 assignment（自动开户三行）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation()
+        from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+        SQLiteMigrationEvidenceRepository(database).create_run(
+            expectation.run, expectation.items
+        )
+        self._seed_assignment(database, "CHA-0001-EST-AZU-M")
+        return paths, database, expectation
+
+    @staticmethod
+    def _drop_triggers(database: SQLiteDatabase, *names: str) -> None:
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            for name in names:
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+        finally:
+            conn.close()
+
+    def test_matching_run_accepts_exact_auto_open_rows(self, tmp_path: Path, monkeypatch) -> None:
+        """合法软件形状（assignment + 三表各一条自动开户行）→ MATCHING_RUN。"""
+        paths, database, expectation = self._legit(tmp_path, monkeypatch)
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+        assert _count(database, "inventory_balances") == 1
+        assert _count(database, "inventory_movements") == 1
+        assert _count(database, "inventory_operations") == 1
+
+    def test_matching_run_accepts_per_sku_open_times(self, tmp_path: Path, monkeypatch) -> None:
+        """多 SKU 且 created_at 各异：时间逐 assignment 耦合（不是统一时刻）。"""
+        paths, database, expectation = self._legit(tmp_path, monkeypatch)
+        self._seed_assignment(
+            database, "CHA-0001-EST-AZU-L",
+            created_at=_TS_LATER, variant_key="vkey-0002",
+        )
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            rows = conn.execute(
+                "SELECT b.internal_sku, b.updated_at, m.occurred_at,"
+                " o.occurred_at FROM inventory_balances AS b"
+                " JOIN inventory_movements AS m USING (internal_sku)"
+                " JOIN inventory_operations AS o"
+                " ON o.operation_id = 'inv-op-initial-' || b.internal_sku"
+            ).fetchall()
+        finally:
+            conn.close()
+        assert sorted((str(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in rows) == [
+            ("CHA-0001-EST-AZU-L", _TS_LATER, _TS_LATER, _TS_LATER),
+            ("CHA-0001-EST-AZU-M", _TS, _TS, _TS),
+        ]
+
+    def test_matching_run_extra_receipt_rows_rejected(self, tmp_path: Path, monkeypatch) -> None:
+        """反例（Codex 缺口）：同一合法 SKU 上额外正式 receipt operation + movement
+        → unknown_target_content fail-closed；guard 零写。"""
+        paths, database, expectation = self._legit(tmp_path, monkeypatch)
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute(
+                "INSERT INTO inventory_operations (operation_id, kind,"
+                " idempotency_key, request_fingerprint, occurred_at)"
+                " VALUES ('inv-op-receipt-CHA-0001-EST-AZU-M', 'adjustment',"
+                " 'inv-op-receipt-CHA-0001-EST-AZU-M', ?, ?)",
+                (_sha("receipt-fingerprint"), _TS),
+            )
+            conn.execute(
+                "INSERT INTO inventory_movements (movement_id, operation_id,"
+                " internal_sku, movement_type, quantity_delta, resulting_balance,"
+                " reason, actor_id, idempotency_key, occurred_at,"
+                " reference_type, reference_id) VALUES"
+                " ('inv-mv-receipt-CHA-0001-EST-AZU-M',"
+                " 'inv-op-receipt-CHA-0001-EST-AZU-M',"
+                " 'CHA-0001-EST-AZU-M', 'receipt', 5, 5, 'GRN-0001', 'alice',"
+                " 'inv-op-receipt-CHA-0001-EST-AZU-M', ?, NULL, NULL)",
+                (_TS,),
+            )
+        finally:
+            conn.close()
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_target_content"
+        # 零写：guard 只读拒绝，额外行/自动开户行/run 证据都未被触碰。
+        assert _count(database, "inventory_movements") == 2
+        assert _count(database, "inventory_operations") == 2
+        assert _count(database, "inventory_balances") == 1
+        assert _count(database, "migration_run_intents") == 1
+
+    @pytest.mark.parametrize(
+        ("drop_triggers", "sql", "params"),
+        [
+            # balance 无 no_update 触发器：直接字段漂移。
+            ((), "UPDATE inventory_balances SET on_hand = ?", (7,)),
+            ((), "UPDATE inventory_balances SET revision = ?", (2,)),
+            ((), "UPDATE inventory_balances SET updated_at = ?", (_TS_LATER,)),
+            # movement / operation 有 no_update 触发器：测试先撤（镜像既有篡改测试）。
+            (("inventory_movements_no_update",), "UPDATE inventory_movements SET reason = ?", ("tampered",)),
+            (("inventory_movements_no_update",), "UPDATE inventory_movements SET occurred_at = ?", (_TS_LATER,)),
+            (("inventory_movements_no_update",), "UPDATE inventory_movements SET reference_type = ?, reference_id = ?", ("po-0001", "po-0001")),
+            (("inventory_operations_no_update",), "UPDATE inventory_operations SET kind = ?", ("stocktake",)),
+            (("inventory_operations_no_update",), "UPDATE inventory_operations SET request_fingerprint = ?", ("f" * 64,)),
+            (("inventory_operations_no_update",), "UPDATE inventory_operations SET occurred_at = ?", (_TS_LATER,)),
+        ],
+        ids=[
+            "balance_on_hand",
+            "balance_revision",
+            "balance_updated_at",
+            "movement_reason",
+            "movement_occurred_at",
+            "movement_reference",
+            "operation_kind",
+            "operation_fingerprint",
+            "operation_occurred_at",
+        ],
+    )
+    def test_matching_run_open_row_field_drift_rejected(
+        self, tmp_path: Path, monkeypatch, drop_triggers: tuple[str, ...], sql: str, params: tuple
+    ) -> None:
+        """反例：自动开户行逐字段冻结——任一字段漂移 → unknown_target_content。"""
+        paths, database, expectation = self._legit(tmp_path, monkeypatch)
+        if drop_triggers:
+            self._drop_triggers(database, *drop_triggers)
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute(sql, params)
+        finally:
+            conn.close()
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_target_content"
+        assert _count(database, "migration_run_intents") == 1
+        assert _count(database, "migration_product_evidence") == 1
+
+    def test_matching_run_missing_auto_open_row_rejected(self, tmp_path: Path, monkeypatch) -> None:
+        """反例：自动开户行缺失（movement 被删）→ count 不匹配 fail-closed。"""
+        paths, database, expectation = self._legit(tmp_path, monkeypatch)
+        self._drop_triggers(database, "inventory_movements_no_delete")
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute("DELETE FROM inventory_movements")
+        finally:
+            conn.close()
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_target_content"
+        assert _count(database, "inventory_movements") == 0
+        assert _count(database, "migration_run_intents") == 1

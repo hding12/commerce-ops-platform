@@ -18,7 +18,9 @@
   intent（run_id、三个整树指纹、product_count）与全部逐商品 intent
   （product_key、source/conversion 哈希、mutation/revision 身份）**时间无关地**
   完全一致；数据库其它行、权威/暂存 Revision、media Blob、staging 全部属于该
-  run 的期望集合（SKU 归属按 ``product_key → product_id`` 精确配对校验）；
+  run 的期望集合（SKU 归属按 ``product_key → product_id`` 精确配对校验；
+  migration 11 SKU 开户台账三表只允许每个 run assignment 恰一组自动开户行，
+  逐字段冻结）；
   ``staging/intake`` 同样只允许为空（不得与交互入库运行态混用）。
 
 拒绝（稳定 ``CommerceOpsError``，details.reason 区分；公开错误不含路径/正文）：
@@ -28,6 +30,8 @@
 - 数据库含未知表、schema 版本与当前注册表不一致、business 行不属于该 run 的
   mutation/revision/product/media/audit 集合 → ``unknown_target_content`` /
   ``schema_mismatch`` / ``unknown_rows``。
+- migration 11-13 运营域行（库存/成本/再分配/占用/渠道运营表；含 SKU 开户台账
+  的缺失、额外、重复或字段漂移）→ ``unknown_target_content``。
 - run 存在但 identity/items 与期望不一致、存在多个 run → ``run_identity_conflict``
   / ``run_items_conflict`` / ``multiple_runs``。
 - 损坏状态（行解码/证据 decode 失败、blob 内容与名字不符、残缺 staging/权威
@@ -120,13 +124,17 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
     {frozenset(), frozenset({"revisions"}), frozenset({"revisions", "intake"})}
 )
 
-#: schema_migrations 之外的期望业务表（迁移 1..10 固定词表）。
-#: migration 7 的 ``intake_sessions``、migration 8 的三张初始主图表
-#: （``product_initial_hero_intents`` / ``hero_versions`` /
-#: ``hero_version_bindings``）与 migration 9/10 的三张交互媒体表
+#: schema_migrations 之外的期望业务表（迁移 1..13 完整固定词表，与当前权威
+#: migration 结果精确一致）：migration 7 的 ``intake_sessions``、migration 8
+#: 的三张初始主图表（``product_initial_hero_intents`` / ``hero_versions`` /
+#: ``hero_version_bindings``）、migration 9/10 的三张交互媒体表
 #: （``media_asset_facts`` / ``product_gallery_assets`` /
-#: ``media_mutations``）属交互入库/媒体编辑运行态，可被当前软件识别为合法
-#: schema 表，但不得与离线迁移目标混用（NEW_EMPTY/MATCHING_RUN 均要求零行）。
+#: ``media_mutations``）属交互入库/媒体编辑运行态；migration 11-13 新增的
+#: S5 库存/成本/分配与 S6 渠道运营业务域表见 ``_OPERATIONAL_DOMAIN_TABLES``。
+#: 它们都可被当前软件识别为合法 schema 表，但不得与离线迁移目标混用（行级
+#: 拒绝 reason 见各检查：交互运行态表零行 → unknown_rows；运营域表零行/归属
+#: 性 → unknown_target_content——SKU 开户台账行在 MATCHING_RUN 允许 run 自行
+#: 派生的部分，其余运营域表两形态均必须零行）。
 _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
     {
         "schema_migrations",
@@ -148,6 +156,28 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "media_asset_facts",
         "product_gallery_assets",
         "media_mutations",
+        # ---- migration 11/12/13 新增业务域表（S5 库存/成本、S6 渠道运营）----
+        "inventory_balances",
+        "inventory_movements",
+        "inventory_operations",
+        "purchase_cost_records",
+        "reconcile_evidence",
+        "reallocation_plans",
+        "reallocation_plan_steps",
+        "reallocation_plan_history",
+        "occupancy_change_history",
+        "channel_accounts",
+        "channel_allocations",
+        "channel_price_records",
+        "channel_listings",
+        "channel_listing_members",
+        "channel_observed_snapshots",
+        "listing_plans",
+        "listing_plan_members",
+        "listing_plan_snapshots",
+        "submissions",
+        "submission_attempts",
+        "channel_jobs",
     }
 )
 
@@ -159,6 +189,90 @@ _MEDIA_INTERACTIVE_TABLES: Final[tuple[str, ...]] = (
     "product_gallery_assets",
     "media_mutations",
 )
+
+#: migration 11-13 新增的运营业务域表。V1 离线迁移 run **不主动写这些域**；
+#: 例外是 migration 11 的 SKU 开户台账：SKU assignment 的 INSERT 触发器会自动
+#: 打开 inventory ledger（``_INVENTORY_LEDGER_TABLES`` 三表各一行，行由 run 的
+#: assignment SKU 派生）。它们作为受管结构允许以完全空状态存在（不再误报
+#: schema_mismatch），但出现**不能归属于 run 的行**一律以稳定
+#: ``unknown_target_content``（ConfigurationError）fail-closed——与同 run 可
+#: 归属表的 ``unknown_rows`` 语义区分：这些行意味着目标承载了迁移期之后的
+#: 运营内容（等价文件侧未知内容），不是「未归属到本 run 的 evidence 行」。
+#:
+#: - ``_INVENTORY_LEDGER_TABLES``：MATCHING_RUN 对每个 run assignment 精确要求且
+#:   只允许三张表各一条自动开户行（逐字段冻结，见下方 ``_SKU_OPEN_*`` 常量与
+#:   ``_require_inventory_ledger_rows``），NEW_EMPTY 必须零行；
+#: - ``_FOREIGN_OPERATIONAL_TABLES``：NEW_EMPTY/MATCHING_RUN 均必须零行
+#:   （成本/对账/再分配/占用 + 渠道账号/分配/价格/Listing/snapshot/计划/
+#:   Submission/Job 等域，迁移 run 永不写）。
+_INVENTORY_LEDGER_TABLES: Final[tuple[str, ...]] = (
+    "inventory_balances",
+    "inventory_movements",
+    "inventory_operations",
+)
+
+#: migration 11-13 其余运营域表（run 永不写；NEW_EMPTY/MATCHING_RUN 零行）。
+_FOREIGN_OPERATIONAL_TABLES: Final[tuple[str, ...]] = (
+    # S5 成本 / 对账 / 再分配 / 占用历史
+    "purchase_cost_records",
+    "reconcile_evidence",
+    "reallocation_plans",
+    "reallocation_plan_steps",
+    "reallocation_plan_history",
+    "occupancy_change_history",
+    # S6 渠道账号 / 分配 / 价格
+    "channel_accounts",
+    "channel_allocations",
+    "channel_price_records",
+    # S6 Listing / observed snapshot
+    "channel_listings",
+    "channel_listing_members",
+    "channel_observed_snapshots",
+    # S6 Listing 计划（plan/snapshot/member）
+    "listing_plans",
+    "listing_plan_members",
+    "listing_plan_snapshots",
+    # S6 Submission / Job
+    "submissions",
+    "submission_attempts",
+    "channel_jobs",
+)
+
+#: NEW_EMPTY 零行全集（含台账三表：无 run 即无 assignment，台账必须为空）。
+_OPERATIONAL_DOMAIN_TABLES: Final[tuple[str, ...]] = (
+    _INVENTORY_LEDGER_TABLES + _FOREIGN_OPERATIONAL_TABLES
+)
+
+#: SKU 开户自动行（migration 11）的冻结派生值：migration 11 在
+#: ``sku_assignments`` 的 INSERT 触发器与 v10→v11 backfill 中，为每个
+#: assignment 在**同一事务**内确定性生成恰好一组「自动开户」行（balance +
+#: initial movement + adjustment operation 各一条），id 与时间都由该
+#: assignment 派生：时间 = ``assignment.created_at``；reason/actor/fingerprint
+#: 为软件固定串（跨 SKU/run/商品恒定，行为实测确认）。MATCHING_RUN 逐字段
+#: 冻结这些值：任何其它形态（正式 receipt/manual_adjustment/stocktake 流水、
+#: 字段漂移、缺失、额外）都是未知内容。
+_SKU_OPEN_OP_ID_PREFIX: Final[str] = "inv-op-initial-"
+_SKU_OPEN_MV_ID_PREFIX: Final[str] = "inv-mv-initial-"
+_SKU_OPEN_OPERATION_KIND: Final[str] = "adjustment"
+_SKU_OPEN_MOVEMENT_TYPE: Final[str] = "initial"
+_SKU_OPEN_REASON: Final[str] = (
+    "sku apply opens the inventory ledger at zero balance"
+)
+_SKU_OPEN_ACTOR: Final[str] = "system:product-apply"
+#: 软件侧固定的开户 request_fingerprint（固定开户内容的 64 位小写 hex，跨
+#: SKU/run 恒定；不是 reason 的 sha256，作为独立常量冻结）。
+_SKU_OPEN_FINGERPRINT: Final[str] = (
+    "1eb2c388e0c16bfaf65f9073e14ab237a24b35aece35a689fe90d7ad7a4269e8"
+)
+
+
+def _sku_open_sku(prefix: str, identifier: str) -> str | None:
+    """自动开户行 id → assignment sku（id 必须恰为 ``prefix + sku``）。
+
+    非该前缀的 id（正式库存流水、漂移形态）返回 None。"""
+    if not identifier.startswith(prefix):
+        return None
+    return identifier[len(prefix):]
 
 
 def _raise(configuration: bool, *, reason: str, message: str = "") -> None:
@@ -686,6 +800,11 @@ class MigrationTargetSqliteFilesGuard:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
             if int(row[0]) != 0:
                 _conflict(reason=R_UNKNOWN_ROWS, message="database rows exist without run evidence")
+        # migration 11-13 运营业务域表（含 SKU 开户台账三表）：NEW_EMPTY 目标同样
+        # 零行（无 run 即无 assignment，台账必空）；任一新增行都以稳定
+        # unknown_target_content fail-closed（这些域行存在即目标承载了迁移期
+        # 之后的运营内容，等价文件侧未知内容，与可归属表的 unknown_rows 区分）。
+        self._require_zero_operational_domain_rows(conn)
         # staging 顶层形状（受管组合 + intake 空桶）在任何 verdict 前一致 fail-closed。
         _require_managed_staging_shape(
             staging_entries=content.staging_entries,
@@ -730,6 +849,15 @@ class MigrationTargetSqliteFilesGuard:
         self._require_no_hero_rows(conn)
         # MATCHING_RUN 续跑目标同样零交互媒体行（migration 9/10 三表）。
         self._require_no_media_rows(conn)
+        # migration 11 SKU 开户台账行（balances/movements/operations）由 run 的
+        # assignment SKU 派生：逐行归属校验（本方法在 _require_sku_rows 之后调用，
+        # sku_assignments 已确认全部属于 run），不能归属的台账行 →
+        # unknown_target_content fail-closed。
+        self._require_inventory_ledger_rows(conn)
+        # MATCHING_RUN 续跑目标同样零其余运营域行（migration 11-13 成本/对账/
+        # 再分配/占用 + 渠道账号/分配/价格/Listing/snapshot/计划/Submission/Job）：
+        # 即使 run evidence 完全匹配也必须拒绝（unknown_target_content）。
+        self._require_no_foreign_operational_rows(conn)
 
     def _require_no_intake_rows(self, conn: sqlite3.Connection) -> None:
         row = conn.execute("SELECT count(*) FROM intake_sessions").fetchone()
@@ -753,6 +881,149 @@ class MigrationTargetSqliteFilesGuard:
             _MEDIA_INTERACTIVE_TABLES,
             "media rows must not mix with an offline migration target",
         )
+
+    def _require_zero_operational_domain_rows(self, conn: sqlite3.Connection) -> None:
+        """NEW_EMPTY：migration 11-13 全部运营域表（含 SKU 开户台账三表）必须零行。
+
+        无 run 即无 SKU assignment，因而台账也必须为空；任一新增行都以稳定
+        ConfigurationError reason ``unknown_target_content`` fail-closed。
+        """
+        for table in _OPERATIONAL_DOMAIN_TABLES:
+            row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+            if int(row[0]) != 0:
+                _configuration(
+                    reason=R_UNKNOWN_TARGET_CONTENT,
+                    message="operational domain rows must not mix with an offline migration target",
+                )
+
+    def _require_inventory_ledger_rows(self, conn: sqlite3.Connection) -> None:
+        """MATCHING_RUN：migration 11 SKU 开户台账**精确冻结**校验。
+
+        SKU assignment 的 INSERT 触发器（及 v10→v11 backfill）为每个 run
+        assignment 在**同一事务**内确定性生成恰好一组自动开户行：balance
+        （on_hand=0/revision=1）、initial movement（delta/result=0）与
+        adjustment operation 各一条，occurred_at/updated_at 都等于该
+        assignment 的 ``created_at``。
+
+        本方法在 ``_require_sku_rows`` 之后调用（此时 ``sku_assignments`` 的
+        全部行已确认属于 run），对**每个** assignment 精确要求且**只允许**：
+
+        - balance：恰一条 (internal_sku=sku, on_hand=0, revision=1,
+          updated_at=assignment.created_at)；
+        - movement：恰一条（movement_id=``inv-mv-initial-``+sku、
+          operation_id=``inv-op-initial-``+sku、internal_sku=sku、
+          movement_type=``initial``、quantity_delta=0、resulting_balance=0、
+          reason/actor_id=固定串、idempotency_key=``inv-op-initial-``+sku、
+          occurred_at=assignment.created_at、reference_type/reference_id
+          均 NULL）；
+        - operation：恰一条（operation_id=``inv-op-initial-``+sku、
+          kind=``adjustment``、idempotency_key 同 operation_id、
+          request_fingerprint=固定串、occurred_at=assignment.created_at）。
+
+        三表行数必须精确等于 assignment 数且逐行逐字段一致：**任何缺失、
+        额外、重复或字段漂移**（包括合法 SKU 上的正式
+        receipt/manual_adjustment/stocktake 等库存流水）都以稳定
+        ``unknown_target_content`` fail-closed。
+        """
+        assignments = {
+            str(row["internal_sku"]): str(row["created_at"])
+            for row in conn.execute(
+                "SELECT internal_sku, created_at FROM sku_assignments"
+            )
+        }
+        count = len(assignments)
+
+        def _reject(message: str) -> None:
+            _configuration(reason=R_UNKNOWN_TARGET_CONTENT, message=message)
+
+        if count == 0:
+            # 无 assignment 即无开户行：任一自动开户表出现行 → fail-closed。
+            for table in _INVENTORY_LEDGER_TABLES:
+                row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+                if int(row[0]) != 0:
+                    _reject("inventory ledger rows exist without sku assignments")
+            return
+
+        # balances：internal_sku 主键唯一 → 行数 == count 且逐行属于某个
+        # assignment 即构成双射（无额外/缺失），字段再精确冻结。
+        balance_rows = conn.execute(
+            "SELECT internal_sku, on_hand, revision, updated_at"
+            " FROM inventory_balances"
+        ).fetchall()
+        if len(balance_rows) != count:
+            _reject("inventory balance rows do not match this run's sku count")
+        for row in balance_rows:
+            created_at = assignments.get(str(row["internal_sku"]))
+            if (
+                created_at is None
+                or int(row["on_hand"]) != 0
+                or int(row["revision"]) != 1
+                or str(row["updated_at"]) != created_at
+            ):
+                _reject("an inventory balance is not this run's auto-open row")
+
+        # movements：movement_id 主键唯一；每条必须是本 run 某 assignment 的
+        # 自动开户 movement（id=inv-mv-initial-<sku>）且逐字段冻结。行数 ==
+        # count 且前缀+sku 单射 ⇒ 每个 assignment 恰有一条（无缺失/额外）。
+        movement_rows = conn.execute(
+            "SELECT movement_id, operation_id, internal_sku, movement_type,"
+            " quantity_delta, resulting_balance, reason, actor_id,"
+            " idempotency_key, occurred_at, reference_type, reference_id"
+            " FROM inventory_movements"
+        ).fetchall()
+        if len(movement_rows) != count:
+            _reject("inventory movement rows do not match this run's sku count")
+        for row in movement_rows:
+            sku = _sku_open_sku(_SKU_OPEN_MV_ID_PREFIX, str(row["movement_id"]))
+            created_at = assignments.get(sku) if sku is not None else None
+            if (
+                created_at is None
+                or str(row["internal_sku"]) != sku
+                or str(row["operation_id"]) != _SKU_OPEN_OP_ID_PREFIX + sku
+                or str(row["movement_type"]) != _SKU_OPEN_MOVEMENT_TYPE
+                or int(row["quantity_delta"]) != 0
+                or int(row["resulting_balance"]) != 0
+                or str(row["reason"]) != _SKU_OPEN_REASON
+                or str(row["actor_id"]) != _SKU_OPEN_ACTOR
+                or str(row["idempotency_key"]) != _SKU_OPEN_OP_ID_PREFIX + sku
+                or str(row["occurred_at"]) != created_at
+                or row["reference_type"] is not None
+                or row["reference_id"] is not None
+            ):
+                _reject("an inventory movement is not this run's auto-open row")
+
+        # operations：operation_id 主键唯一；同上逐字段冻结。
+        operation_rows = conn.execute(
+            "SELECT operation_id, kind, idempotency_key, request_fingerprint,"
+            " occurred_at FROM inventory_operations"
+        ).fetchall()
+        if len(operation_rows) != count:
+            _reject("inventory operation rows do not match this run's sku count")
+        for row in operation_rows:
+            sku = _sku_open_sku(_SKU_OPEN_OP_ID_PREFIX, str(row["operation_id"]))
+            created_at = assignments.get(sku) if sku is not None else None
+            if (
+                created_at is None
+                or str(row["kind"]) != _SKU_OPEN_OPERATION_KIND
+                or str(row["idempotency_key"]) != _SKU_OPEN_OP_ID_PREFIX + sku
+                or str(row["request_fingerprint"]) != _SKU_OPEN_FINGERPRINT
+                or str(row["occurred_at"]) != created_at
+            ):
+                _reject("an inventory operation is not this run's auto-open row")
+
+    def _require_no_foreign_operational_rows(self, conn: sqlite3.Connection) -> None:
+        """MATCHING_RUN：migration 11-13 其余运营域表（非 SKU 开户台账）必须零行。
+
+        V1 迁移 run 永不写成本/对账/再分配/占用与渠道运营域；任一新增行都以
+        稳定 ConfigurationError reason ``unknown_target_content`` fail-closed。
+        """
+        for table in _FOREIGN_OPERATIONAL_TABLES:
+            row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+            if int(row[0]) != 0:
+                _configuration(
+                    reason=R_UNKNOWN_TARGET_CONTENT,
+                    message="operational domain rows must not mix with an offline migration target",
+                )
 
     @staticmethod
     def _require_zero_rows(
