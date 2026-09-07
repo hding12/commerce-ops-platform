@@ -322,12 +322,16 @@ _REASON_NOT_IN_TRANSACTION = "not_in_transaction"
 
 def _require_locked_connection(conn: object) -> None:
     """``register_locked`` 的连接门禁：``conn`` 必须暴露处于**显式事务**中的
-    sqlite3 连接语义（真实 ``sqlite3.Connection`` 或透明代理），否则稳定拒绝且
-    不触碰任何业务表（零 SQL 写、不隐式开/关事务）：
+    sqlite3 连接语义（真实 ``sqlite3.Connection`` 或透明代理）以及后续逻辑实际
+    依赖的最小连接能力（callable ``execute``），否则稳定拒绝且不触碰任何业务表
+    （零 SQL、不隐式开/关事务）：
 
     - 不暴露 ``in_transaction`` 状态（任意对象/错误类型）→
       ``InvalidArgumentError``（field=conn, reason=invalid_type）；
-    - 读取事务状态遇到 sqlite3 故障（如连接已关闭）→ 固定
+    - 伪造 ``in_transaction=True`` 但**无 callable ``execute``** 的对象 → 同样
+      ``InvalidArgumentError``（field=conn, reason=invalid_type），防止后续
+      ``conn.execute`` 泄漏原始 ``AttributeError``；
+    - 读取连接状态/能力遇到 sqlite3 故障（如连接已关闭）→ 固定
       ``storage_failure``；
     - 连接有效但**未处于显式事务** → ``InvalidStateError``（reason
       ``not_in_transaction``）。
@@ -345,6 +349,15 @@ def _require_locked_connection(conn: object) -> None:
         raise InvalidStateError(
             "gallery asset registration requires an explicit transaction",
             details={"reason": _REASON_NOT_IN_TRANSACTION},
+        )
+    try:
+        execute = getattr(conn, "execute", None)
+    except sqlite3.Error as exc:
+        raise _storage_error() from exc
+    if not callable(execute):
+        raise _invalid(
+            "conn", "invalid_type",
+            "conn must be a sqlite3 connection inside an explicit transaction",
         )
 
 
@@ -463,11 +476,13 @@ class SQLiteProductGalleryRepository:
         前置/契约：
 
         - ``conn`` 必须已处于调用方开启的**显式事务**（``BEGIN IMMEDIATE`` 或
-          等价手动 BEGIN；读取事务状态零 SQL）。非事务连接 → 稳定
-          ``InvalidStateError``（reason ``not_in_transaction``）；不暴露 sqlite3
-          事务语义的连接（任意对象）→ ``InvalidArgumentError``（field=conn,
-          reason=invalid_type）；读取事务状态遇 sqlite3 故障（连接已关闭）→
-          ``storage_failure``。
+          等价手动 BEGIN；读取事务状态零 SQL），并暴露后续登记依赖的最小连接
+          能力（callable ``execute``）。非事务连接 → 稳定 ``InvalidStateError``
+          （reason ``not_in_transaction``）；不暴露 sqlite3 事务语义或伪
+          ``in_transaction=True`` 但无 callable ``execute`` 的对象 →
+          ``InvalidArgumentError``（field=conn, reason=invalid_type，零 SQL、不
+          泄漏原始 AttributeError）；读取事务状态遇 sqlite3 故障（连接已关闭）
+          → ``storage_failure``。
         - 本方法**不** begin/commit/rollback/close ``conn``，也不读时钟/环境：
           提交或回滚完全由调用方事务上下文决定——成功只登记当前事务的未提交
           行，调用方 COMMIT 才可见；调用方 ROLLBACK 或异常退出（含本方法抛出的

@@ -1322,6 +1322,40 @@ def test_register_locked_rejects_invalid_connection_and_asset(
     assert _count(db_path, "product_gallery_assets") == 0
 
 
+class _FakeInTransactionConnection:
+    """伪造 ``in_transaction=True`` 但无 callable ``execute`` 的假连接（坏连接
+    稳定拒绝测试用：必须被门禁拒绝而非泄漏原始 AttributeError）。"""
+
+    @property
+    def in_transaction(self) -> bool:
+        return True
+
+
+def test_register_locked_rejects_fake_in_transaction_conn_without_execute(
+    database, repo, db_path,
+) -> None:
+    """伪造 in_transaction=True 但无 callable execute → 稳定 InvalidArgumentError
+    （field=conn, invalid_type，零 SQL/零写入），不泄漏原始 AttributeError。"""
+    fake = _FakeInTransactionConnection()
+    with pytest.raises(InvalidArgumentError) as exc:
+        repo.register_locked(fake, asset())  # type: ignore[arg-type]
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+    assert exc.value.details == {"field": "conn", "reason": "invalid_type"}
+    _assert_no_echo(exc.value, PRODUCT_KEY, sha_tag(1), "foto-principal.jpg")
+    # 拒绝发生在任何 SQL 之前：库中零行（假连接从未被用于执行）。
+    assert _count(db_path, "media_asset_facts") == 0
+    assert _count(db_path, "product_gallery_assets") == 0
+    # 真实连接不受影响（透明代理仍可登记）。
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            assert repo.register_locked(conn, asset()) == asset()
+    finally:
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 1
+    assert _count(db_path, "product_gallery_assets") == 1
+
+
 def test_register_locked_external_transaction_success_and_does_not_commit(
     database, repo, db_path,
 ) -> None:
