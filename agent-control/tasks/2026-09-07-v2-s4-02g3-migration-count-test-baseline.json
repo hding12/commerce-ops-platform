@@ -1,0 +1,29 @@
+{
+  "task_id": "2026-09-07-v2-s4-02g3-migration-count-test-baseline",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02g3-migration-count-test-baseline",
+  "objective": "移除 V1 迁移 Apply 测试中已过时的 schema migration 数量 8 硬编码，使断言跟随正式 migration registry。",
+  "mode": "implementation",
+  "thinking": "off",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_product_v1_migration_apply_service.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s402g3-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402g3-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402g3-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_product_v1_migration_apply_service.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只修改 TestBootstrapExceptionConvergence.test_empty_unmigrated_db_file_converges 的过时 schema_migrations 数量断言及最小必要 import；用 len(get_migrations()) 表达当前正式 registry 数量，不把 10 换成另一个硬编码。",
+    "不得改变测试业务语义、生产代码、fixture、迁移实现或其它断言；只生成一个 allowlist 提交并报告退出码与敏感路径声明。"
+  ]
+}
