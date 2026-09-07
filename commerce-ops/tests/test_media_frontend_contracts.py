@@ -1,0 +1,785 @@
+"""S4-03B 图片管理页 ES Module（media.js）前端合同回归测试。
+
+范围与边界：
+
+- **只测 media.js 导出的纯函数与源码级合同**：Node 把 ``media.js`` 复制为临时
+  ``.mjs`` 后执行确定性事实脚本（无 DOM / 无网络 / 无外部依赖），pytest 对事实断言；
+  无 Node 时跳过纯函数部分（真实浏览器验收由 Codex 主代理执行）。
+- 覆盖验收标准要求的关键规则：安全路径构造（只经 ``encodeURIComponent`` 的受控相对
+  路径）、拖拽 4px 短拖阈值 / 前后与跨卡片索引 / 快速松手无写 / 数组 move 与快照回滚 /
+  越界与同位边界、管理缩略图 fallback 顺序、媒体就绪诊断派生（含 DRAFT 覆盖缺口与
+  引用不在素材库）、API 错误码中文白名单映射、READY 不可编辑与动作集合、详情 / Hero
+  写动作请求体关键字段与 extra-forbid。
+- 源码级检查：不使用 ``innerHTML`` / ``outerHTML`` / ``insertAdjacentHTML`` /
+  ``document.write``、不使用 HTML5 ``dataTransfer`` / drop 事件、不出现外部 URL
+  （``http(s)://``）、媒体 URL 只由 ``encodeURIComponent(product_key / sha256)``
+  组成、写动作只走冻结动作白名单、模块顶层无 DOM 副作用。
+- 只使用合成数据；不读取正式数据根 / workspace / state / secrets / 日志 / 媒体 /
+  环境变量，不访问网络。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_JS_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src" / "commerce_ops" / "web" / "static" / "js" / "media.js"
+)
+
+# ================================================================ fixture 素材
+
+#: 合成 sha256（tag 0..9 → '0X' + '0'*62）。
+def _sha(tag: int) -> str:
+    assert 0 <= tag <= 9
+    return f"0{tag}" + "0" * 62
+
+
+SHA0, SHA1, SHA2, SHA3 = (_sha(i) for i in range(4))
+
+#: 冻结 media-workspace DTO 形状（S4-02H1）的合成视图：归档样式遮蔽活动变体、
+#: 归档变体、详情图有序列表（含重复 sha 不应被前端折叠）。
+def _workspace_view() -> dict[str, Any]:
+    return {
+        "product_key": "calzas-rojas",
+        "product_name": "Calzas rojas",
+        "product_status": "active",
+        "product_type_key": "calzas",
+        "revision_id": "rev-0001",
+        "revision_number": 3,
+        "style_count": 2,
+        "variant_count": 4,
+        "active_variant_count": 2,
+        "styles": [
+            {
+                "style_id": "s-1", "style_key": "default", "name": "Dinosaurio",
+                "status": "active",
+                "variants": [
+                    {"variant_id": "v-1", "variant_key": "azul",
+                     "status": "active",
+                     "dimensions": {"color": "azul", "size": "m"},
+                     "internal_sku": "SKU-1",
+                     "detail_media": [
+                         {"sha256": SHA1, "filename": "a.png"},
+                         {"sha256": SHA1, "filename": None},
+                     ]},
+                    {"variant_id": "v-2", "variant_key": "verde",
+                     "status": "active",
+                     "dimensions": {"color": "verde"},
+                     "internal_sku": None,
+                     "detail_media": [{"sha256": SHA2, "filename": "c.png"}]},
+                    {"variant_id": "v-3", "variant_key": "rojo",
+                     "status": "archived", "dimensions": {},
+                     "internal_sku": None, "detail_media": []},
+                ],
+            },
+            {
+                "style_id": "s-2", "style_key": "viejo", "name": "Viejo",
+                "status": "archived",
+                "variants": [
+                    {"variant_id": "v-4", "variant_key": "negro",
+                     "status": "active", "dimensions": {"size": "uni"},
+                     "internal_sku": None,
+                     "detail_media": [{"sha256": SHA1, "filename": None}]},
+                ],
+            },
+        ],
+    }
+
+
+def _hero(hero_version_id: str, *, name: str, status: str, tag: int,
+          variant_id: str = "v-1", updated_tag: int | None = None,
+          bindings: tuple[tuple[str, str], ...] | None = None) -> dict[str, Any]:
+    updated = _sha(updated_tag) if updated_tag is not None else _sha(9)
+    return {
+        "hero_version_id": hero_version_id,
+        "product_key": "calzas-rojas",
+        "version_name": name,
+        "status": status,
+        "created_by": "alice",
+        "created_at": "2026-09-01T08:00:00Z",
+        "updated_at": f"2026-09-0{tag}T08:00:00Z",
+        "bindings": list(bindings or [(variant_id, _sha(tag))]),
+    }
+
+
+# ================================================================ Node 事实脚本
+
+_JS_FACT_SCRIPT = r'''
+import * as m from "./media.mjs";
+
+const SHA1 = "01" + "0".repeat(62);
+const SHA2 = "02" + "0".repeat(62);
+const SHA3 = "03" + "0".repeat(62);
+const SHA9 = "09" + "0".repeat(62);
+
+const view = {
+  product_key: "calzas-rojas", product_name: "Calzas rojas",
+  product_status: "active", product_type_key: "calzas",
+  revision_id: "rev-0001", revision_number: 3,
+  style_count: 2, variant_count: 4, active_variant_count: 2,
+  styles: [
+    { style_id: "s-1", style_key: "default", name: "Dinosaurio",
+      status: "active", variants: [
+        { variant_id: "v-1", variant_key: "azul", status: "active",
+          dimensions: { color: "azul", size: "m" }, internal_sku: "SKU-1",
+          detail_media: [{ sha256: SHA1, filename: "a.png" },
+                         { sha256: SHA1, filename: null }] },
+        { variant_id: "v-2", variant_key: "verde", status: "active",
+          dimensions: { color: "verde" }, internal_sku: null,
+          detail_media: [{ sha256: SHA2, filename: "c.png" }] },
+        { variant_id: "v-3", variant_key: "rojo", status: "archived",
+          dimensions: {}, internal_sku: null, detail_media: [] },
+      ] },
+    { style_id: "s-2", style_key: "viejo", name: "Viejo",
+      status: "archived", variants: [
+        { variant_id: "v-4", variant_key: "negro", status: "active",
+          dimensions: { size: "uni" }, internal_sku: null,
+          detail_media: [{ sha256: SHA1, filename: null }] },
+      ] },
+  ],
+};
+
+const actives = m.activeVariantsOf(view);
+
+const readyOld = { hero_version_id: "h-old", product_key: "calzas-rojas",
+  version_name: "旧版", status: "ready", created_by: "alice",
+  created_at: "2026-09-01T08:00:00Z", updated_at: "2026-09-02T08:00:00Z",
+  bindings: [{ variant_id: "v-1", sha256: SHA9 }] };
+const readyNew = { hero_version_id: "h-new", product_key: "calzas-rojas",
+  version_name: "新版", status: "ready", created_by: "alice",
+  created_at: "2026-09-01T08:00:00Z", updated_at: "2026-09-05T08:00:00Z",
+  bindings: [{ variant_id: "v-2", sha256: SHA2 },
+             { variant_id: "v-1", sha256: SHA1 }] };
+const draftGap = { hero_version_id: "h-draft", product_key: "calzas-rojas",
+  version_name: "补缺草稿", status: "draft", created_by: "bob",
+  created_at: "2026-09-06T08:00:00Z", updated_at: "2026-09-06T09:00:00Z",
+  bindings: [{ variant_id: "v-1", sha256: SHA1 }] };
+
+const gallery = [
+  { sha256: SHA1, basename: "a.png", image_format: "png", width: 800,
+    height: 800, byte_size: 2048, created_at: "2026-09-01T08:00:00Z" },
+  { sha256: SHA2, basename: "c.png", image_format: "png", width: 900,
+    height: 1200, byte_size: 4096, created_at: "2026-09-02T08:00:00Z" },
+];
+
+const cards = [
+  { left: 0, right: 100 }, { left: 100, right: 200 },
+  { left: 200, right: 300 }, { left: 300, right: 400 },
+];
+
+const out = {};
+
+// ---- 校验与受控路径 ----
+const SHA_AB = "ab" + "0".repeat(62);   // 含十六进制字母，可验证大小写规则
+out.shaOk = m.isSha256(SHA1);
+out.shaAbcOk = m.isSha256(SHA_AB);
+out.shaBadUpper = m.isSha256(SHA_AB.toUpperCase());
+out.shaBadLen = m.isSha256("ab");
+out.shaBadNonHex = m.isSha256("zz".repeat(32));
+out.shaBadType = m.isSha256(42);
+out.tokenOk = m.isOpaqueToken("hero-0001") && m.isOpaqueToken("rev_1.x");
+out.tokenBadSpace = !m.isOpaqueToken("bad key");
+out.urls = {
+  plain: m.mediaUrls("calzas-rojas", SHA1),
+  enc: m.mediaUrls("a/b c", SHA1),
+  badSha: m.mediaUrls("k", "not-a-sha"),
+};
+out.urlNoRawSpace = !out.urls.enc.read.includes("a/b") && !out.urls.enc.read.includes(" ");
+out.urlHasEncoded = out.urls.enc.read.includes("%2F") && out.urls.enc.read.includes("%20");
+
+// ---- 拖拽纯规则 ----
+out.drag = {
+  below: m.dragReached(3, 0),
+  hitX: m.dragReached(4, 0),
+  hitNeg: m.dragReached(-5, 1),
+  hitY: m.dragReached(0, 4),
+  diagonalSmall: m.dragReached(2, 2),      // 2.83px < 4px
+  diagonalBig: m.dragReached(3, 3),        // 4.24px >= 4px
+  nan: m.dragReached(NaN, 0),
+  customTight: m.dragReached(4, 0, 5),   // 4px < 自定义 5px → 未激活
+  customHit: m.dragReached(5, 0, 5),     // 5px >= 5px → 激活
+};
+out.drop = {
+  dragLastToFront: m.dropIndexAtPointer(40, cards, 2),   // → 0
+  dragFirstToEnd: m.dropIndexAtPointer(360, cards, 0),   // → 3
+  ownSlot: m.dropIndexAtPointer(150, cards, 1),          // → 1（无换位）
+  betweenTwo: m.dropIndexAtPointer(251, cards, 1),       // → 2
+  draggedIgnored: m.dropIndexAtPointer(90, cards, 0),    // → 0（其它卡片中心都不在左）
+  clampedBeyondEnd: m.dropIndexAtPointer(9999, cards, 2),// → 3
+};
+out.noop = {
+  same: m.moveNoop(1, 1),
+  real: !m.moveNoop(0, 2),
+  crossType: m.moveNoop("2", 2),
+};
+const base = ["A", "B", "C", "D"];
+out.move = {
+  toEnd: m.arrayMove(base, 0, 3),
+  toFront: m.arrayMove(base, 3, 0),
+  adjacent: m.arrayMove(base, 1, 2),
+  sameIndex: m.arrayMove(base, 1, 1),
+  outOfRange: m.arrayMove(base, 0, 7),
+  negative: m.arrayMove(base, -1, 2),
+  noMutate: base.join("") === "ABCD",
+  rollback: m.sameShaOrder(m.arrayMove(m.arrayMove(base, 1, 3), 3, 1), base),
+  dupPreserved: m.arrayMove(["x", "x", "y"], 0, 2),
+};
+out.sameOrder = {
+  yes: m.sameShaOrder(["a", "b"], ["a", "b"]),
+  no: m.sameShaOrder(["a", "b"], ["b", "a"]),
+  len: m.sameShaOrder(["a"], ["a", "b"]),
+};
+
+// ---- 变体展开 / 尺寸 / 状态 ----
+out.activeIds = actives.map((v) => v.variant_id);
+out.activeCount = actives.length;
+out.dupDetailKept = actives[0].shas.length === 2;
+out.dims = m.dimensionText({ color: "azul", size: "m" });
+out.dimsEmpty = m.dimensionText({});
+out.dimsArr = m.dimensionText([{ color: "negro" }, { size: "uni" }]);
+out.dimsNull = m.dimensionText(null);
+out.statusZh = { active: m.itemStatusZh("active"), archived: m.itemStatusZh("archived"),
+                 unknown: m.itemStatusZh("mystery"), heroDraft: m.heroStatusZh("draft") };
+
+// ---- 管理缩略图 fallback ----
+// 1) 最近 updated_at 的 READY 版本中第一个活动 Variant 绑定（h-new 更新更晚）
+const coverNewest = m.coverPick({ view, versions: [readyOld, readyNew], gallery });
+// 只绑定归档样式变体（v-4）的 READY 不用于封面 → 落到详情图
+const coverArchiveOnly = m.coverPick({
+  view,
+  versions: [{ ...readyNew, bindings: [{ variant_id: "v-4", sha256: SHA2 }] }],
+  gallery,
+});
+// 2) 无 READY 绑定 → 第一个活动 Variant 详情图第一项
+const coverDetail = m.coverPick({ view, versions: [], gallery: [] });
+// 无详情图商品的独立视图（活动变体 detail_media 为空）
+const noDetailView = {
+  product_key: "p", styles: [
+    { style_id: "s", style_key: "sk", name: "S", status: "active",
+      variants: [
+        { variant_id: "v1", variant_key: "k1", status: "active",
+          dimensions: {}, internal_sku: null, detail_media: [] },
+      ] },
+  ],
+};
+// 3) 无详情图 → Gallery 第一项
+const coverGallery = m.coverPick({
+  view: noDetailView, versions: [], gallery: [gallery[1]],
+});
+// 4) 全部缺失 → 中文占位
+const coverNone = m.coverPick({ view: { styles: [] }, versions: [], gallery: [] });
+// 详情图优先于 Gallery；READY 绑定优先于详情图（同一含详情视图下对比）
+const detailView = {
+  product_key: "p", styles: [
+    { style_id: "s", style_key: "sk", name: "S", status: "active",
+      variants: [
+        { variant_id: "v1", variant_key: "k1", status: "active",
+          dimensions: {}, internal_sku: null,
+          detail_media: [{ sha256: SHA1, filename: null }] },
+      ] },
+  ],
+};
+out.cover = {
+  heroNewest: coverNewest,
+  heroOnlyArchiveStyle: coverArchiveOnly,
+  detailFallback: coverDetail,
+  galleryFallback: coverGallery,
+  none: coverNone,
+  detailBeatsGallery: m.coverPick({ view: detailView, versions: [],
+    gallery: [gallery[1]] }).kind === "detail",
+  readyBeatsDetail: m.coverPick({ view: detailView, versions:
+    [{ ...readyOld, bindings: [{ variant_id: "v1", sha256: SHA9 }] }],
+    gallery: [gallery[1]] }).kind === "hero",
+};
+
+// ---- 诊断派生 ----
+const activesNorm = (vs) => vs.map((v) => ({ variant_id: v.variant_id,
+  label: v.label, shas: v.shas }));
+out.diag = {
+  healthy: m.deriveMediaDiagnostics({
+    activeVariants: activesNorm(actives),
+    heroVersions: [readyNew],
+    galleryShas: [SHA1, SHA2],
+  }),
+  missingDetail: m.deriveMediaDiagnostics({
+    activeVariants: [{ variant_id: "v-x", label: "D / k", shas: [] }],
+    heroVersions: [{ ...readyOld, bindings: [{ variant_id: "v-x",
+      sha256: SHA1 }] }],
+    galleryShas: [SHA1],
+  }),
+  missingAllBinding: m.deriveMediaDiagnostics({
+    activeVariants: [{ variant_id: "v-x", label: "D / k", shas: [SHA1] }],
+    heroVersions: [], galleryShas: [SHA1],
+  }),
+  draftCovers: m.deriveMediaDiagnostics({
+    activeVariants: [{ variant_id: "v-1", label: "D / azul", shas: [SHA1] }],
+    heroVersions: [draftGap], galleryShas: [SHA1, SHA2],
+  }),
+  orphanDetail: m.deriveMediaDiagnostics({
+    activeVariants: [{ variant_id: "v-1", label: "D / azul",
+      shas: ["05" + "0".repeat(62)] }],
+    heroVersions: [readyNew], galleryShas: [SHA1, SHA2],
+  }),
+  orphanBinding: m.deriveMediaDiagnostics({
+    activeVariants: [{ variant_id: "v-1", label: "D / azul", shas: [SHA1] }],
+    heroVersions: [
+      { ...readyNew, bindings: [{ variant_id: "v-1", sha256: SHA1 }] },
+      { hero_version_id: "h-orphan", product_key: "calzas-rojas",
+        version_name: "孤版", status: "archived", created_by: "alice",
+        created_at: "2026-09-01T08:00:00Z",
+        updated_at: "2026-09-03T08:00:00Z",
+        bindings: [{ variant_id: "v-2", sha256: "06" + "0".repeat(62) }] },
+    ],
+    galleryShas: [SHA1, SHA2],
+  }),
+  ordered: m.deriveMediaDiagnostics({
+    activeVariants: [
+      { variant_id: "v-1", label: "D / azul", shas: [] },
+      { variant_id: "v-2", label: "D / verde",
+        shas: ["07" + "0".repeat(62)] },
+    ],
+    heroVersions: [draftGap, { ...readyNew, bindings: [] }],
+    galleryShas: [SHA1, SHA2],
+  }),
+};
+
+// ---- 错误码中文映射 ----
+out.err = {
+  codeText: m.apiErrorZh({ error: { code: "forbidden", message: "top secret" } }),
+  unknownCode: m.apiErrorZh({ error: { code: "wat", message: "x" } }),
+  fallback: m.apiErrorZh(null),
+  reason: m.errorReason({ error: { details: { reason: "csrf_missing" } } }),
+  reasonMissing: m.errorReason({ error: {} }),
+};
+
+// ---- Hero 按状态动作 ----
+out.heroActions = {
+  draft: m.heroActionsFor("draft"),
+  ready: m.heroActionsFor("ready"),
+  archived: m.heroActionsFor("archived"),
+  unknown: m.heroActionsFor("bogus"),
+};
+out.readyNotEditable =
+  ["set_binding", "remove_binding", "rename_draft", "promote", "delete_draft"]
+    .every((a) => out.heroActions.ready.indexOf(a) === -1);
+
+// ---- 动作请求体（extra forbid 关键字段） ----
+const src = { revision_id: "rev-0001", revision_number: 3 };
+out.detailBody = {
+  move: m.detailActionBody("move", src,
+    { variant_id: "v-1", from_index: 1, to_index: 2 }),
+  replace: m.detailActionBody("replace_at", src,
+    { variant_id: "v-1", index: 0, sha256: SHA1 }),
+  ordered: m.detailActionBody("set_ordered", src,
+    { variant_id: "v-1", sha256s: [SHA2, SHA1, SHA1] }),
+  applyAll: m.detailActionBody("apply_source_to_all", src,
+    { source_variant_id: "v-1" }),
+  withReason: m.detailActionBody("move", { ...src, change_reason: "调整顺序" },
+    { variant_id: "v-1", from_index: 1, to_index: 0 }),
+};
+out.detailBodyKeys = {
+  move: Object.keys(out.detailBody.move).sort().join(","),
+  replace: Object.keys(out.detailBody.replace).sort().join(","),
+  applyAll: Object.keys(out.detailBody.applyAll).sort().join(","),
+  noReason: !("change_reason" in out.detailBody.move),
+};
+out.detailTypes = {
+  revNumberIsNumber: typeof out.detailBody.move.source_revision_number === "number",
+  indexesAreNumbers: typeof out.detailBody.move.from_index === "number"
+    && typeof out.detailBody.move.to_index === "number"
+    && typeof out.detailBody.replace.index === "number",
+};
+out.detailThrows = {
+  badAction: throws(() => m.detailActionBody("delete", src, {})),
+  extraField: throws(() => m.detailActionBody("move", src,
+    { variant_id: "v-1", from_index: 0, to_index: 1, mutation_id: "x" })),
+  noRevision: throws(() => m.detailActionBody("move", {}, {})),
+};
+
+out.heroBody = {
+  create: m.heroActionBody("create_draft", { version_name: "首版" }),
+  clone: m.heroActionBody("clone_draft",
+    { source_version_id: "h-ready", version_name: "副本" }),
+  rename: m.heroActionBody("rename_draft",
+    { hero_version_id: "h-1", version_name: "新名" }),
+  binding: m.heroActionBody("set_binding",
+    { hero_version_id: "h-1", variant_id: "v-1", sha256: SHA1 }),
+  promote: m.heroActionBody("promote", { hero_version_id: "h-1" }),
+};
+out.heroBodyKeys = {
+  create: Object.keys(out.heroBody.create).sort().join(","),
+  clone: Object.keys(out.heroBody.clone).sort().join(","),
+  promote: Object.keys(out.heroBody.promote).sort().join(","),
+  createHasNoId: !("hero_version_id" in out.heroBody.create),
+  cloneHasNoNewId: !("hero_version_id" in out.heroBody.clone),
+};
+out.heroThrows = {
+  badAction: throws(() => m.heroActionBody("activate", {})),
+  createWithId: throws(() => m.heroActionBody("create_draft",
+    { version_name: "x", hero_version_id: "h-9" })),
+  bindingMissingSha: throws(() => m.heroActionBody("set_binding",
+    { hero_version_id: "h-1", variant_id: "v-1" })),
+};
+
+// ---- 时间 / 字节 / 用途筛选 ----
+const t = new Date(2026, 8, 7, 12, 30, 5);
+out.fmtTime = m.formatCheckTime(t);
+out.fmtTimeBad = m.formatCheckTime(new Date(NaN));
+out.bytes = { b: m.fmtBytes(500), kb: m.fmtBytes(200 * 1024),
+              mb: m.fmtBytes(1024 * 1024) };
+const used = m.usedShas(view, [readyNew, readyOld]);
+out.used = {
+  containsDetail: used.indexOf(SHA1) !== -1 && used.indexOf(SHA2) !== -1,
+  containsHeroOnly: used.indexOf(SHA9) !== -1,
+  unique: new Set(used).size === used.length,
+};
+out.galleryFilter = {
+  all: m.galleryFilter(gallery, used, "all").length,
+  used: m.galleryFilter(gallery, used, "used").length,
+  unused: m.galleryFilter(gallery, used, "unused").length,
+};
+
+function throws(fn) {
+  try { fn(); return false; } catch { return true; }
+}
+
+console.log(JSON.stringify(out));
+'''
+
+# ================================================================ 运行器
+
+def _run_media_js_facts(tmp_path: Path) -> dict[str, Any]:
+    """把 media.js 复制为 .mjs 并由 Node 执行事实脚本；无 Node 则跳过。"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node 不可用，跳过 JS 纯函数确定性测试（真实浏览器验收由 Codex 执行）")
+    copy = tmp_path / "media.mjs"
+    copy.write_bytes(_JS_PATH.read_bytes())
+    driver = tmp_path / "driver.mjs"
+    driver.write_text(_JS_FACT_SCRIPT, encoding="utf-8")
+    proc = subprocess.run(
+        [node, str(driver)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"node 失败：{proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+@pytest.fixture(scope="module")
+def facts(tmp_path_factory: Any) -> dict[str, Any]:
+    return _run_media_js_facts(tmp_path_factory.mktemp("media-js-facts"))
+
+
+def _src() -> str:
+    return _JS_PATH.read_text(encoding="utf-8")
+
+
+def _code_only() -> str:
+    """去掉注释后再做词面扫描（注释里的说明性文字不算代码级使用）。"""
+    src = _src()
+    src = re.sub(r"/\*[\s\S]*?\*/", "", src)
+    src = re.sub(r"//[^\n]*", "", src)
+    return src
+
+
+# ================================================================ 源码级合同
+
+def test_media_js_exists_and_is_es_module() -> None:
+    assert _JS_PATH.exists()
+    src = _src()
+    assert src.startswith("/*")
+    assert "export function" in src
+    # 顶层 DOM 副作用守卫：Node import 零副作用。
+    assert 'if (typeof document !== "undefined")' in src
+    assert 'document.addEventListener("DOMContentLoaded", initMediaPage)' in src
+
+
+def test_media_js_no_innerhtml_no_external_urls_no_html5_dnd() -> None:
+    """动态内容只用 DOM API；无 HTML 字符串拼接、无外部资源、无原生 drag/drop。"""
+    src = _code_only()
+    for token in ("innerHTML", "outerHTML", "insertAdjacentHTML",
+                  "document.write", "eval(", "new Function",
+                  "dataTransfer", 'addEventListener("drop"',
+                  "addEventListener('drop'", "draggable: true",
+                  "http://", "https://", "//cdn."):
+        assert token not in src, f"media.js 代码禁止出现：{token}"
+    # 拖拽只使用 Pointer Events 词面（pointerdown/pointermove/pointerup/cancel/
+    # setPointerCapture）且没有上下箭头 UI 的上下移动动作。
+    for token in ("pointerdown", "pointermove", "setPointerCapture",
+                  "pointerup", "pointercancel"):
+        assert token in src
+    # 领域无 current/default/activate 语义：动作名不做切换/默认激活。
+    for token in ('"activate"', "current/default", 'action: "activate"',
+                  '"current_version"', "default_version"):
+        assert token not in src, f"禁止出现语义词：{token}"
+
+
+def test_media_js_controlled_relative_urls_and_write_action_whitelist() -> None:
+    src = _src()
+    # 媒体 URL 只由 encodeURIComponent(product_key/sha256) 组成的受控相对路径。
+    assert src.count("encodeURIComponent(") >= 6
+    assert "/api/v1/products/" in src and "/gallery" in src
+    assert "/media-workspace" in src and "/hero-versions" in src
+    assert "/detail-media/actions" in src and "/hero-versions/actions" in src
+    for action in ("set_ordered", "replace_at", "move", "apply_source_to_all"):
+        assert action in src
+    for action in ("create_draft", "clone_draft", "rename_draft",
+                   "set_binding", "remove_binding", "promote", "archive",
+                   "delete_draft"):
+        assert action in src
+    # 不实现 current/default/activate 语义（动作白名单见 HERO_ACTIONS 冻结数组）。
+    assert src.count('"create_draft"') >= 1 and src.count('"delete_draft"') >= 1
+    for token in ('"activate"', "current/default"):
+        assert token not in _code_only(), f"禁止出现语义词：{token}"
+
+
+def test_media_js_uses_frozen_dom_contract_ids() -> None:
+    src = _src()
+    # media.js 消费 S4-03A 冻结 DOM 合同中的内容区 / 控件 id（#product-identity 等
+    # 区块容器由页面壳持有，media.js 只填其子节点）。
+    for ident in ("media-workspace", "product-cover",
+                  "product-name", "product-meta", "product-stats",
+                  "media-alert", "media-live-status", "panel-gallery",
+                  "panel-detail", "panel-hero", "panel-diagnostics",
+                  "gallery-summary", "gallery-filters", "gallery-grid",
+                  "detail-style-select", "detail-variant-list",
+                  "detail-actions", "detail-add-input", "detail-apply-all",
+                  "detail-list", "hero-summary", "hero-create", "hero-list",
+                  "hero-editor", "diagnostic-summary", "diagnostic-list"):
+        assert f'"{ident}"' in src or f"'{ident}'" in src or f"#{ident}" in src, \
+            f"应引用冻结 DOM id：{ident}"
+
+
+def test_media_js_reads_csrf_and_idempotency_headers_on_writes() -> None:
+    src = _src()
+    assert 'X-CSRF-Token' in src and 'readMeta("csrf-token")' in src
+    assert "Idempotency-Key" in src
+    assert 'readMeta("app-can-write")' in src
+    assert "textContent" in src
+
+
+# ================================================================ 纯函数事实断言
+
+def test_js_validators_and_controlled_urls(facts: dict[str, Any]) -> None:
+    assert facts["shaOk"] is True and facts["shaAbcOk"] is True
+    assert facts["shaBadUpper"] is False and facts["shaBadLen"] is False
+    assert facts["shaBadNonHex"] is False and facts["shaBadType"] is False
+    assert facts["tokenOk"] is True and facts["tokenBadSpace"] is True
+    # 受控相对路径：普通 key 原样，特殊字符经 encodeURIComponent，无裸空白/分隔符。
+    assert facts["urls"]["plain"] == {
+        "read": f"/api/v1/products/calzas-rojas/gallery/{'01' + '0' * 62}"}
+    assert facts["urlNoRawSpace"] is True
+    assert facts["urlHasEncoded"] is True
+    # 非法 sha → 拒绝进入受控读取段（不拼接任意用户串）。
+    assert facts["urls"]["badSha"]["read"].endswith("/gallery/")
+
+
+def test_js_drag_threshold_short_drag(facts: dict[str, Any]) -> None:
+    d = facts["drag"]
+    assert d["below"] is False and d["hitX"] is True and d["hitNeg"] is True
+    assert d["hitY"] is True
+    assert d["diagonalSmall"] is False   # 2.83px < 4px → 短拖
+    assert d["diagonalBig"] is True      # 4.24px >= 4px → 真正拖拽
+    assert d["nan"] is False
+    assert d["customTight"] is False   # 自定义阈值 5px：4px 位移不算拖拽
+    assert d["customHit"] is True
+
+
+def test_js_drop_index_front_back_cross_card(facts: dict[str, Any]) -> None:
+    drop = facts["drop"]
+    assert drop["dragLastToFront"] == 0        # 最后一张拖到最前
+    assert drop["dragFirstToEnd"] == 3         # 第一张拖到最后
+    assert drop["ownSlot"] == 1                # 落回原位（下标相同 → 不写）
+    assert drop["betweenTwo"] == 2             # 跨卡片：拖到第二、三张之间
+    assert drop["draggedIgnored"] == 0         # 拖动卡片自身中心不参与计数
+    assert drop["clampedBeyondEnd"] == 3       # 最右端边界 → 队尾
+    noop = facts["noop"]
+    assert noop["same"] is True and noop["real"] is True and noop["crossType"] is True
+
+
+def test_js_array_move_and_rollback_snapshot(facts: dict[str, Any]) -> None:
+    mv = facts["move"]
+    assert mv["toEnd"] == ["B", "C", "D", "A"]
+    assert mv["toFront"] == ["D", "A", "B", "C"]
+    assert mv["adjacent"] == ["A", "C", "B", "D"]
+    assert mv["sameIndex"] == ["A", "B", "C", "D"]
+    assert mv["outOfRange"] == ["A", "B", "C", "D"]   # 越界边界：安全拷贝
+    assert mv["negative"] == ["A", "B", "C", "D"]
+    assert mv["noMutate"] is True
+    assert mv["rollback"] is True                       # move 后反向 move 完整恢复
+    assert mv["dupPreserved"] == ["x", "y", "x"]        # 重复项不折叠
+    so = facts["sameOrder"]
+    assert so["yes"] is True and so["no"] is False and so["len"] is False
+
+
+def test_js_active_variants_dimension_and_status(facts: dict[str, Any]) -> None:
+    assert facts["activeIds"] == ["v-1", "v-2"]   # 归档样式（含活动变体）被遮蔽
+    assert facts["activeCount"] == 2
+    assert facts["dupDetailKept"] is True         # 详情图重复 sha 原样保留
+    assert facts["dims"] == "azul · m"
+    assert facts["dimsEmpty"] == ""
+    assert facts["dimsArr"] == "negro · uni"
+    assert facts["dimsNull"] == ""
+    zh = facts["statusZh"]
+    assert zh["active"] == "活动" and zh["archived"] == "已归档"
+    assert zh["unknown"] == "mystery"             # 未知 token 不伪造翻译
+    assert zh["heroDraft"] == "草稿"
+
+
+def test_js_cover_fallback_order(facts: dict[str, Any]) -> None:
+    cover = facts["cover"]
+    # 1) 最近 updated_at 的 READY 版本中第一个活动 Variant 绑定
+    assert cover["heroNewest"]["kind"] == "hero"
+    assert cover["heroNewest"]["sha256"] == "02" + "0" * 62   # 新版 h-new 第一个活动绑定
+    # 只绑定归档样式变体（v-4）的 READY 不用于封面
+    assert cover["heroOnlyArchiveStyle"]["kind"] == "detail"
+    # 2) 无 READY 绑定 → 第一个活动 Variant 详情图第一项
+    assert cover["detailFallback"]["kind"] == "detail"
+    assert cover["detailFallback"]["sha256"] == "01" + "0" * 62
+    # 3) 无详情图 → Gallery 第一项
+    assert cover["galleryFallback"]["kind"] == "gallery"
+    assert cover["galleryFallback"]["sha256"] == "02" + "0" * 62
+    # 4) 全部缺失 → 中文占位（只用于后台识别）
+    assert cover["none"]["kind"] == "none"
+    assert cover["none"]["placeholder"] == "暂无图片"
+    assert cover["none"]["sha256"] is None
+    # 详情图优先于 Gallery；READY 绑定优先于详情图
+    assert cover["detailBeatsGallery"] is True
+    assert cover["readyBeatsDetail"] is True
+
+
+def test_js_diagnostics_derivation(facts: dict[str, Any]) -> None:
+    diag = facts["diag"]
+    assert diag["healthy"] == []
+    # 每个活动变体必须至少 1 张详情图
+    missing_detail = diag["missingDetail"]
+    assert len(missing_detail) == 1
+    issue = missing_detail[0]
+    assert issue["severity"] == "high"
+    assert issue["code"] == "variant_missing_detail_media"
+    assert issue["impact"] and issue["fact"] and issue["suggestion"]
+    assert issue["entry"] == "详情图"
+    # 没有任何绑定（无 DRAFT/READY）→ 高
+    assert diag["missingAllBinding"][0]["code"] == "variant_missing_hero_binding"
+    assert diag["missingAllBinding"][0]["severity"] == "high"
+    # DRAFT 覆盖缺口 → 中（可经发布草稿消除）
+    draft = diag["draftCovers"]
+    assert len(draft) == 1
+    assert draft[0]["code"] == "variant_missing_ready_binding"
+    assert draft[0]["severity"] == "medium"
+    assert "补缺草稿" in draft[0]["fact"]
+    # 引用 sha 不在 Gallery → 高（详情图引用与 Hero 绑定引用分别定位影响对象）
+    orphan_detail = diag["orphanDetail"][0]
+    assert orphan_detail["code"] == "sha_not_in_gallery"
+    assert orphan_detail["severity"] == "high"
+    assert "详情图" in orphan_detail["impact"]
+    orphan_binding = diag["orphanBinding"][0]
+    assert orphan_binding["code"] == "sha_not_in_gallery"
+    assert "主图版本" in orphan_binding["impact"]
+    # 严重程度排序稳定：high 全部在 medium 之前
+    ordered = diag["ordered"]
+    ranks = [("high", "medium", "low").index(i["severity"]) for i in ordered]
+    assert ranks == sorted(ranks)
+    codes = [i["code"] for i in ordered]
+    assert codes[0] == "variant_missing_detail_media" or codes[0] == "sha_not_in_gallery"
+
+
+def test_js_api_error_zh_whitelist(facts: dict[str, Any]) -> None:
+    err = facts["err"]
+    # 只显示白名单中文，服务端动态正文（message）绝不上屏
+    assert err["codeText"] == "当前账号无此操作权限"
+    assert "top secret" not in err["codeText"]
+    assert err["unknownCode"] == "操作未完成，请稍后重试"
+    assert err["fallback"] == "操作未完成，请稍后重试"
+    assert err["reason"] == "csrf_missing"
+    assert err["reasonMissing"] is None
+
+
+def test_js_hero_status_actions_ready_readonly(facts: dict[str, Any]) -> None:
+    actions = facts["heroActions"]
+    assert set(actions["draft"]) == {
+        "set_binding", "remove_binding", "rename_draft", "promote",
+        "delete_draft"}
+    assert set(actions["ready"]) == {"clone_draft", "archive"}
+    assert set(actions["archived"]) == {"clone_draft"}
+    assert actions["unknown"] == []
+    assert facts["readyNotEditable"] is True  # READY 不可绑定 / 改名 / 发布 / 删除
+
+
+def test_js_detail_action_bodies_payload_keys(facts: dict[str, Any]) -> None:
+    b = facts["detailBody"]
+    assert b["move"] == {
+        "action": "move", "source_revision_id": "rev-0001",
+        "source_revision_number": 3, "variant_id": "v-1",
+        "from_index": 1, "to_index": 2,
+    }
+    assert b["replace"] == {
+        "action": "replace_at", "source_revision_id": "rev-0001",
+        "source_revision_number": 3, "variant_id": "v-1", "index": 0,
+        "sha256": "01" + "0" * 62,
+    }
+    assert b["ordered"]["sha256s"] == ["02" + "0" * 62, "01" + "0" * 62,
+                                       "01" + "0" * 62]
+    assert b["applyAll"] == {
+        "action": "apply_source_to_all", "source_revision_id": "rev-0001",
+        "source_revision_number": 3, "source_variant_id": "v-1",
+    }
+    # 每次用户意图提供可选 change_reason；未提供时绝不出现该键
+    assert b["withReason"]["change_reason"] == "调整顺序"
+    keys = facts["detailBodyKeys"]
+    assert keys["move"] == "action,from_index,source_revision_id,source_revision_number,to_index,variant_id"
+    assert keys["applyAll"] == "action,source_revision_id,source_revision_number,source_variant_id"
+    assert keys["noReason"] is True
+    types = facts["detailTypes"]
+    assert types["revNumberIsNumber"] is True
+    assert types["indexesAreNumbers"] is True
+    throws = facts["detailThrows"]
+    assert throws["badAction"] and throws["extraField"] and throws["noRevision"]
+
+
+def test_js_hero_action_bodies_payload_keys(facts: dict[str, Any]) -> None:
+    b = facts["heroBody"]
+    assert b["create"] == {"action": "create_draft", "version_name": "首版"}
+    assert b["clone"] == {"action": "clone_draft",
+                          "source_version_id": "h-ready",
+                          "version_name": "副本"}
+    assert b["rename"]["hero_version_id"] == "h-1"
+    assert b["binding"] == {"action": "set_binding", "hero_version_id": "h-1",
+                            "variant_id": "v-1", "sha256": "01" + "0" * 62}
+    assert b["promote"] == {"action": "promote", "hero_version_id": "h-1"}
+    keys = facts["heroBodyKeys"]
+    assert keys["create"] == "action,version_name"
+    assert keys["clone"] == "action,source_version_id,version_name"
+    assert keys["promote"] == "action,hero_version_id"
+    # create/clone 不接受客户端 hero_version_id（服务端确定性派生）
+    assert keys["createHasNoId"] is True and keys["cloneHasNoNewId"] is True
+    throws = facts["heroThrows"]
+    assert throws["badAction"] and throws["createWithId"]
+    assert throws["bindingMissingSha"]
+
+
+def test_js_time_bytes_and_gallery_usage_filter(facts: dict[str, Any]) -> None:
+    # 检查时间展示：本地时区固定格式
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
+                        facts["fmtTime"])
+    assert facts["fmtTimeBad"] == "—"
+    assert facts["bytes"]["b"] == "500 B"
+    assert facts["bytes"]["kb"] == "200 KB"
+    assert facts["bytes"]["mb"] == "1.0 MB"
+    used = facts["used"]
+    assert used["containsDetail"] is True       # 详情图引用计入已使用
+    assert used["containsHeroOnly"] is True     # 只被 Hero 绑定引用的 sha 也计入
+    assert used["unique"] is True
+    g = facts["galleryFilter"]
+    assert g["all"] == 2 and g["used"] == 2 and g["unused"] == 0
