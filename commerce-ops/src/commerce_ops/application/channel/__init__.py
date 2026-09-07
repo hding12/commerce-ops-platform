@@ -73,8 +73,11 @@ from .errors import (
     parse_failure_kind,
 )
 from .exchange import (
+    BODY_REDACTION_MARKER,
     BODY_SNAPSHOT_LIMIT,
+    BodySnapshotKind,
     HTTP_HEADER_ALLOWLIST,
+    SanitizedBody,
     SanitizedExchange,
     sanitize_body,
     sanitize_headers,
@@ -205,6 +208,9 @@ __all__ = [
     "parse_failure_kind",
     "classify_failure_scope",
     "SanitizedExchange",
+    "SanitizedBody",
+    "BodySnapshotKind",
+    "BODY_REDACTION_MARKER",
     "HTTP_HEADER_ALLOWLIST",
     "BODY_SNAPSHOT_LIMIT",
     "sanitize_headers",

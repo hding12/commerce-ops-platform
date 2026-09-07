@@ -855,6 +855,40 @@ def test_failure_scope_classification() -> None:
     assert not error.is_global
 
 
+def test_channel_error_details_reject_sensitive_keys_recursively() -> None:
+    # 任意层级（含 list 内嵌套 mapping）的敏感键都进不了 details
+    for bad_details in (
+        {"access_token": "x"},
+        {"nested": {"client_secret": "x"}},
+        {"list": [{"password": "x"}]},
+        {"a": {"b": {"private_key": "x"}}},
+        {"x-api-key": "x"},
+        {"authorization": "x"},
+    ):
+        with pytest.raises(InvalidArgumentError) as exc:
+            ch.ChannelError(
+                kind=ch.ChannelFailureKind.LISTING,
+                message="stable message",
+                details=bad_details,  # type: ignore[arg-type]
+                occurred_at=t(1),
+            )
+        assert exc.value.details["reason"] == "sensitive_key"
+    # 非敏感嵌套 details 正常工作，公开输出不出现敏感键名/值
+    error = ch.ChannelError(
+        kind=ch.ChannelFailureKind.SKU,
+        message="sku attribute rejected",
+        code="bad_attribute",
+        details={"code": 400, "nested": {"sku_index": 1, "tags": ["a", "b"]}},
+        occurred_at=t(1),
+    )
+    public = error.to_public()
+    assert public["details"]["nested"]["tags"] == ["a", "b"]
+    assert "secret" not in str(public).lower()
+    assert "token" not in str(public).lower()
+    # message 属 Adapter 提供的稳定安全文案：只出现在公开输出，不代表正文/凭证回显
+    assert "sku attribute rejected" in public["message"]
+
+
 def test_sanitized_exchange_only_allowlisted_headers() -> None:
     exchange = ch.SanitizedExchange(
         request_headers={
@@ -876,14 +910,122 @@ def test_sanitized_exchange_only_allowlisted_headers() -> None:
     assert "top-secret" not in repr(exchange)
 
 
-def test_sanitize_body_truncates_and_rejects_binary() -> None:
-    huge = b"x" * (ch.BODY_SNAPSHOT_LIMIT + 10)
-    assert len(ch.sanitize_body(huge)) == ch.BODY_SNAPSHOT_LIMIT
+def test_sanitize_body_fail_closed_for_non_json_or_unsafe_body() -> None:
+    # None/空 body → 无快照；非 str/bytes 类型输入属编程错误
     assert ch.sanitize_body(None) is None
-    with pytest.raises(InvalidArgumentError):
-        ch.sanitize_body(b"\xff\xfe invalid utf8")
+    assert ch.sanitize_body(b"") is None
+    assert ch.sanitize_body("") is None
     with pytest.raises(InvalidArgumentError):
         ch.sanitize_body(123)
+    # 无法安全解析/键控脱敏的非空 body：正文**不保存**（kind=not_saved），
+    # 只保留原始长度元数据；不伪造已保存长度/哈希。
+    huge = b"x" * (ch.BODY_SNAPSHOT_LIMIT + 10)
+    not_saved = ch.sanitize_body(huge)
+    assert not_saved is not None
+    assert not_saved.kind is ch.BodySnapshotKind.NOT_SAVED
+    assert not_saved.original_byte_length == ch.BODY_SNAPSHOT_LIMIT + 10
+    assert not_saved.stored_bytes is None
+    assert not_saved.stored_byte_length is None
+    assert not_saved.stored_sha256 is None
+    assert not_saved.redacted is False
+    # 非 UTF-8 / 顶层非 object / 顶层数组 / 顶层标量同样不保存正文
+    for unsafe in (b"\xff\xfe invalid", "plain text secret 123", b"[1, 2]", "\"raw-token\""):
+        body = ch.sanitize_body(unsafe)
+        assert body is not None and body.kind is ch.BodySnapshotKind.NOT_SAVED
+        assert body.stored_bytes is None
+        assert "plain" not in str(body.to_public()) and "token" not in str(body.to_public())
+
+
+def test_sanitize_body_redacts_json_sensitive_keys_recursively() -> None:
+    import json as _json
+
+    document = {
+        "listing": {"id": "L1", "price_clp": 10990.5, "ok": True},
+        "attributes": [{"name": "color", "value": "azul"}],
+        "authorization": "Bearer top-secret",
+        "nested": {
+            "access_token": "t-1",
+            "client_secret": "s3cr3t",
+            "password": "pw",
+        },
+    }
+    original = _json.dumps(document).encode("utf-8")
+    body = ch.sanitize_body(original)
+    assert body is not None
+    assert body.kind is ch.BodySnapshotKind.JSON
+    assert body.redacted is True
+    assert body.original_byte_length == len(original)
+    assert body.stored_bytes is not None
+    stored = body.stored_bytes
+    # 敏感键值被**固定占位**替换，原文（Bearer/token 值等）不进已保存字节
+    for leaked in (b"Bearer", b"top-secret", b"t-1", b"s3cr3t", b"pw"):
+        assert leaked not in stored
+    assert b'"authorization":"[REDACTED]"' in stored
+    parsed = _json.loads(stored.decode("utf-8"))
+    assert parsed["authorization"] == ch.BODY_REDACTION_MARKER
+    assert parsed["nested"] == {
+        "access_token": ch.BODY_REDACTION_MARKER,
+        "client_secret": ch.BODY_REDACTION_MARKER,
+        "password": ch.BODY_REDACTION_MARKER,
+    }
+    # 非敏感内容原样保留（含有限 float 与布尔），canonical 输出确定性
+    assert parsed["listing"]["id"] == "L1"
+    assert parsed["listing"]["price_clp"] == 10990.5
+    assert parsed["listing"]["ok"] is True
+    assert parsed["attributes"] == [{"name": "color", "value": "azul"}]
+    again = ch.sanitize_body(original)
+    assert again is not None and again.stored_bytes == stored
+
+
+def test_sanitize_body_oversized_json_truncates_after_redaction() -> None:
+    import json as _json
+
+    document = {
+        "authorization": "Bearer xyz-oversized",
+        "data": "y" * (ch.BODY_SNAPSHOT_LIMIT * 2),
+    }
+    original = _json.dumps(document).encode("utf-8")
+    body = ch.sanitize_body(original)
+    assert body is not None
+    assert body.kind is ch.BodySnapshotKind.JSON
+    assert body.redacted is True
+    assert body.original_byte_length == len(original)
+    assert body.stored_byte_length == ch.BODY_SNAPSHOT_LIMIT  # 先脱敏再按上限截断
+    assert body.stored_bytes is not None and b"Bearer xyz-oversized" not in body.stored_bytes
+    assert body.stored_sha256 is not None
+
+
+def test_sanitized_exchange_public_and_repr_do_not_leak_json_body_secrets() -> None:
+    exchange = ch.SanitizedExchange(
+        request_headers={
+            "content-type": "application/json",
+            "Authorization": "Bearer header-secret",
+            "x-api-key": "header-api-key",
+            "x-request-id": "req-1",
+        },
+        request_body=(
+            b'{"client_secret": "body-secret", "title": "Poler\xc3\xb3n", "nested": {"password": "p"}}'
+        ),
+        response_headers={"x-request-id": "resp-1"},
+        response_body=b'{"id": "EXT-1"}',
+        occurred_at=t(6),
+        request_id="req-1",
+    )
+    assert set(exchange.request_headers) == {"content-type", "x-request-id"}
+    assert exchange.request_body is not None
+    assert exchange.request_body.redacted is True
+    public = exchange.to_public()
+    text = str(public)
+    assert "Bearer header-secret" not in text
+    assert "body-secret" not in text
+    assert "header-api-key" not in text
+    assert repr(exchange).find("body-secret") < 0
+    assert public["request_body"]["stored_sha256"] == exchange.request_body.stored_sha256
+    assert public["response_body"]["kind"] == "json"
+    # 已保存/原始长度语义分开：请求正文原始长度比脱敏后的已保存长度更小（脱敏后
+    # canonical 可能略增/略减），二者都明确标注、不混淆。
+    assert "original_byte_length" in public["request_body"]
+    assert "stored_byte_length" in public["request_body"]
 
 
 # ---------------------------------------------------------------------------

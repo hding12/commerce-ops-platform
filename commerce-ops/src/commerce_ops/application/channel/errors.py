@@ -34,7 +34,7 @@ from typing import Any
 from commerce_ops.application.contracts.dto import ensure_aware_datetime, to_iso8601, utc_now
 from commerce_ops.application.contracts.errors import InvalidArgumentError
 
-from ._common import clean_optional_identity_token, clean_optional_free_text
+from ._common import SENSITIVE_KEY_PATTERNS, clean_optional_identity_token, clean_optional_free_text
 
 # 局部 kind：只影响当前 SKU/Listing 项。
 _LOCAL_KINDS = frozenset({"sku", "listing"})
@@ -99,7 +99,12 @@ def classify_failure_scope(token: Any) -> ErrorScope:
 
 
 def _deep_validate_scalar_copy(value: Any, *, depth: int = 0) -> Any:
-    """校验 details 只含 JSON 安全标量并返回深拷贝（拒绝 datetime/bytes/对象）。"""
+    """校验 details 只含 JSON 安全标量并返回深拷贝（拒绝 datetime/bytes/对象）。
+
+    **递归拒绝敏感键**：任意层级的 mapping 键（含 list 内嵌套 mapping）若命中敏感
+    键检测器（token/secret/password/credential/…）即抛 ``ValueError``，从结构上
+    保证敏感值不进 ``ChannelError`` 及其公开输出。
+    """
     if depth > 32:
         raise ValueError("details nesting is too deep")
     if value is None or isinstance(value, bool):
@@ -117,6 +122,8 @@ def _deep_validate_scalar_copy(value: Any, *, depth: int = 0) -> Any:
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ValueError("details mapping keys must be strings")
+            if SENSITIVE_KEY_PATTERNS.matches(key):
+                raise ValueError("details mapping keys must not be sensitive")
             result[key] = _deep_validate_scalar_copy(item, depth=depth + 1)
         return result
     if isinstance(value, (list, tuple)):
@@ -124,13 +131,34 @@ def _deep_validate_scalar_copy(value: Any, *, depth: int = 0) -> Any:
     raise ValueError("details must only contain JSON-safe scalar values")
 
 
+_SENSITIVE_DETAILS_REASON = "sensitive_key"
+
+
+def _deep_validate_details(value: Any) -> Mapping[str, Any]:
+    """把 details 深拷贝校验为 JSON 安全只含非敏感键的映射；失败抛
+    ``InvalidArgumentError``（reason 稳定：``sensitive_key``/``invalid_details``）。"""
+    try:
+        result = _deep_validate_scalar_copy(value)
+    except ValueError as exc:
+        sensitive = str(exc).startswith("details") and "sensitive" in str(exc)
+        reason = _SENSITIVE_DETAILS_REASON if sensitive else "invalid_details"
+        raise InvalidArgumentError(
+            "details must only contain safe non-sensitive JSON values",
+            details={"field": "details", "reason": reason},
+        ) from exc
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class ChannelError:
     """一个已分类的渠道失败（安全 DTO；V2 13.5）。
 
     ``kind`` 必须为 ``ChannelFailureKind`` 成员；``scope`` 由 kind 确定性派生
-    （``LOCAL``/``GLOBAL``）。``code``/``message`` 为稳定或语言中性值；
-    ``details`` 深拷贝保存，只允许 JSON 安全标量。公开输出不含请求内容与凭证。
+    （``LOCAL``/``GLOBAL``）。``message`` 是**语言中性、稳定安全文案**：Adapter
+    必须提供不含请求内容/凭证/原文回显的固定文案（本模块不做自由文本 secret
+    猜测，只要求调用方遵守）。``details`` 深拷贝保存，只允许 JSON 安全标量且
+    **任意层级的敏感键（token/secret/password/credential/…）递归拒绝**，敏感值
+    无法进入 ``to_public()``/``repr``。
     """
 
     kind: ChannelFailureKind
@@ -155,7 +183,7 @@ class ChannelError:
                     "details must be a mapping",
                     details={"field": "details", "reason": "invalid_type"},
                 )
-            details = _deep_validate_scalar_copy(dict(details))
+            details = _deep_validate_details(dict(details))
         else:
             details = {}
         occurred_at = (
