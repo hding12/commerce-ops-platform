@@ -1,0 +1,43 @@
+"""Mercado Libre ChannelAdapter Bridge 接线（S6-03D）。
+
+只做**最小装配**：把 ``mercado_ops.adapters.v2`` 的已分类失败异常
+（``ChannelError``）与不确定传输异常（``UncertainTransportError``）注册进通用
+``ChannelAdapterBridge``，并固定渠道 token = ``mercado_libre``。无任何业务规则
+（不复制类目/图片/价格/库存/发布规则）；成功结果重建、错误/传输归一与 fail-closed
+规则全部在 ``bridge.py`` 基础中共享（Mercado 与 Paris 同一 Bridge 基础规则）。
+
+``mercado_ops.adapters.v2`` 是独立镜像包（只用标准库，不导入 commerce-ops）；
+本模块直接导入它，是 pyproject 本地路径依赖「组合根 → 渠道包」的接线点。
+"""
+
+from __future__ import annotations
+
+from mercado_ops.adapters.v2 import (
+    ChannelError as _MercadoChannelError,
+    UncertainTransportError as _MercadoUncertainTransportError,
+)
+
+from commerce_ops.application.channel.accounts import Channel
+
+from .bridge import ChannelAdapterBridge
+
+_MERCADO_FAILURE_TYPES: tuple[type[BaseException], ...] = (_MercadoChannelError,)
+_MERCADO_TRANSPORT_TYPES: tuple[type[BaseException], ...] = (_MercadoUncertainTransportError,)
+
+
+class MercadoChannelAdapterBridge(ChannelAdapterBridge):
+    """包装一个 Mercado Libre v2 Adapter 实例的平台 Bridge。
+
+    构造只要求注入已构建的渠道 Adapter（transport/token provider 等真实依赖由
+    组合根 Infrastructure 注入；本类不构造渠道客户端、不读取凭证）。渠道 Adapter
+    抛出的 ``mercado_ops...ChannelError``（已分类）→ 平台 ``ChannelError`` 数据 →
+    ``ChannelBridgeError``；``UncertainTransportError`` → ``ChannelBridgeTransportError``。
+    """
+
+    def __init__(self, *, adapter: object) -> None:
+        super().__init__(
+            adapter=adapter,
+            channel=Channel.MERCADO_LIBRE,
+            failure_types=_MERCADO_FAILURE_TYPES,
+            transport_types=_MERCADO_TRANSPORT_TYPES,
+        )

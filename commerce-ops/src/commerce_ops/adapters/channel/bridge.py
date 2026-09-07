@@ -1,0 +1,457 @@
+"""ChannelAdapter Bridge 通用基础（S6-03D；V2 3.2/13.5）。
+
+定位：commerce-ops 组合根与独立渠道包（``mercado-ops``/``paris-ops`` v2 Adapter）
+之间的**显式装配与类型转换层**。渠道包实现的是同一窄 Port 语义，但成功结果与
+失败异常各有其包内形态（Mercado 镜像 DTO + 自有异常；Paris 直接使用平台合同 DTO
+并以自有异常包装），Bridge 统一归一为平台冻结 DTO / 平台错误数据。
+
+边界与纪律（本模块 docstring 即契约）：
+
+1. **只做跨包装配与类型转换**：不复制类目、图片、价格、库存或发布规则；不新增
+   生产 API 写入口；不读取 Repository / 不做本地 IO / 不重编译冻结 payload。
+   平台 ``ChannelAccount``/``ListingPlan``/``ChannelListing``/``FrozenPayload``
+   只读透传给渠道 Adapter。
+2. **成功结果重新构造**：渠道返回对象必须提供 ``to_public()``（其公开结构形状与
+   平台冻结 DTO 一致，Mercado 镜像与 Paris 平台 DTO 均满足）；Bridge 按平台
+   构造器逐字段重建平台 DTO，时间（ISO-8601 → tz-aware datetime）、枚举、Mapping
+   全部经平台构造器**再次校验**。镜像 DTO 对象在转换后即被丢弃，不泄漏给
+   Application/Worker。
+3. **已分类失败**：渠道抛出的**注册过的**确定性失败异常 → 读取其 ``to_public()``
+   安全结构（kind/code/message/details/occurred_at；不读取异常正文/args）→
+   重建平台 ``ChannelError`` 数据 → 以 ``ChannelBridgeError`` 抛出。scope 由平台
+   kind→scope 映射确定性派生（无法分类按全局风险）。重建失败（如敏感 details、
+   未知 kind）**原样抛出**平台校验错误，不吞掉。
+4. **不确定传输**：渠道抛出的**注册过的**传输异常 → 读取 ``to_public()`` 的
+   ``reason`` token（平台 ``UncertainReason`` 精确 token，或
+   ``disconnect``/``malformed_response`` 两个渠道别名）→ 映射平台
+   ``UncertainReason`` → 以 ``ChannelBridgeTransportError`` 抛出（固定安全文案；
+   Worker 唯一映射 Submission UNKNOWN，禁止自动重试）。
+5. **fail-closed**：未知渠道 token 拒绝；Adapter 对象缺 8 方法面在构造期拒绝；
+   未注册的未知异常**原样传播**（编程错误不吞、不确定写不误报 FAILED）；
+   镜像泄漏防御：Bridge 永远不把渠道包异常/DTO 实例放入返回值或公开结构。
+
+本模块只依赖平台纯合同层（``commerce_ops.application.channel`` 只读导入）与标准
+库；**不导入任何渠道包**。渠道包的真实异常类型由接线子模块（``mercado.py``/
+``paris.py``）在构造时注册。测试用同接口 fake Adapter / fake 异常（同构
+``to_public()``），不访问网络与真实凭证。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from datetime import datetime
+from typing import Any
+
+from commerce_ops.application.channel.accounts import Channel, ChannelAccount, parse_channel
+from commerce_ops.application.channel.adapter import (
+    AccountCheckResult,
+    AttributeSchemaResult,
+    CategoryAttribute,
+    CategoryCandidate,
+    CategorySearchResult,
+    ListingPublishResult,
+    ListingStatusResult,
+    ListingUpdateResult,
+    PreflightItemResult,
+    PreflightResult,
+)
+from commerce_ops.application.channel.attempts import UncertainReason, parse_uncertain_reason
+from commerce_ops.application.channel.errors import ChannelError
+from commerce_ops.application.channel.listings import ChannelListing
+from commerce_ops.application.channel.payload import FrozenPayload
+from commerce_ops.application.channel.plans import ListingPlan
+from commerce_ops.application.contracts.errors import InvalidArgumentError
+
+# 冻结 Port 的 8 个方法面（构造期门禁；与 application/channel/adapter.py 一致）。
+_PORT_METHODS: tuple[str, ...] = (
+    "check_account",
+    "search_categories",
+    "get_attribute_schema",
+    "preflight",
+    "publish",
+    "update",
+    "sync_status",
+    "read_listing",
+)
+
+# 渠道包传输 reason → 平台 UncertainReason 的**渠道别名**映射（非别名 token 走
+# 平台精确解析：timeout/connection_dropped/response_parse_failed/response_lost）。
+_TRANSPORT_REASON_ALIASES: Mapping[str, UncertainReason] = {
+    "disconnect": UncertainReason.CONNECTION_DROPPED,
+    "malformed_response": UncertainReason.RESPONSE_PARSE_FAILED,
+}
+
+# 语言中性固定文案（平台 Bridge 自有；不回显渠道原文/请求内容）。
+_TRANSPORT_MESSAGES: Mapping[UncertainReason, str] = {
+    UncertainReason.TIMEOUT: "channel request timed out; outcome unknown",
+    UncertainReason.CONNECTION_DROPPED: "channel connection was lost; outcome unknown",
+    UncertainReason.RESPONSE_PARSE_FAILED: "channel response could not be parsed; outcome unknown",
+    UncertainReason.RESPONSE_LOST: "channel response was lost; outcome unknown",
+}
+
+
+def _invalid(message: str, *, field: str, reason: str) -> InvalidArgumentError:
+    """构造带稳定 details（field+reason）的 InvalidArgumentError。"""
+    return InvalidArgumentError(message, details={"field": field, "reason": reason})
+
+
+def _iso_to_aware(value: object) -> datetime | None:
+    """把 ``to_public()`` 的 ISO-8601 时间字符串解析为 tz-aware datetime。
+
+    None 原样返回；非字符串/解析失败属渠道结果契约违背，抛出清晰错误
+    （不携带内容回显）。解析出的 naive 时间由平台构造器拒绝。
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        raise _invalid(
+            "channel result timestamp must be an ISO-8601 string or null",
+            field="timestamp",
+            reason="invalid_type",
+        )
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise _invalid(
+            "channel result timestamp is not valid ISO-8601",
+            field="timestamp",
+            reason="invalid_timestamp",
+        ) from exc
+
+
+def _doc(result: object) -> Mapping[str, Any]:
+    """读取渠道结果/异常的公开结构（``to_public()`` 必须是 Mapping）。
+
+    失败抛清晰错误，不回显对象内容。
+    """
+    public = getattr(result, "to_public", None)
+    if not callable(public):
+        raise TypeError("channel result must expose a to_public() mapping")
+    doc = public()
+    if not isinstance(doc, Mapping):
+        raise TypeError("channel result to_public() must return a mapping")
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# 成功结果重建（平台构造器再次校验；镜像 DTO 不泄漏）
+# ---------------------------------------------------------------------------
+
+
+def _rebuild_account_check_result(doc: Mapping[str, Any]) -> AccountCheckResult:
+    return AccountCheckResult(
+        ok=doc["ok"],
+        authorized=doc.get("authorized", True),
+        credential_expires_at=_iso_to_aware(doc.get("credential_expires_at")),
+        message=doc.get("message"),
+    )
+
+
+def _rebuild_category_candidate(doc: Mapping[str, Any]) -> CategoryCandidate:
+    return CategoryCandidate(
+        category_id=doc["category_id"],
+        name=doc["name"],
+    )
+
+
+def _rebuild_category_search_result(doc: Mapping[str, Any]) -> CategorySearchResult:
+    candidates = doc.get("candidates") or ()
+    if isinstance(candidates, str) or not isinstance(candidates, (list, tuple)):
+        raise TypeError("channel search result candidates must be a sequence")
+    return CategorySearchResult(
+        search_term=doc.get("search_term", ""),
+        candidates=tuple(_rebuild_category_candidate(item) for item in candidates),
+        searched_at=_iso_to_aware(doc.get("searched_at")),
+    )
+
+
+def _rebuild_category_attribute(doc: Mapping[str, Any]) -> CategoryAttribute:
+    return CategoryAttribute(
+        attribute_id=doc["attribute_id"],
+        required=doc.get("required", False),
+        domain=doc.get("domain"),
+    )
+
+
+def _rebuild_attribute_schema_result(doc: Mapping[str, Any]) -> AttributeSchemaResult:
+    attributes = doc.get("attributes") or ()
+    if isinstance(attributes, str) or not isinstance(attributes, (list, tuple)):
+        raise TypeError("channel schema attributes must be a sequence")
+    return AttributeSchemaResult(
+        category_id=doc["category_id"],
+        attributes=tuple(_rebuild_category_attribute(item) for item in attributes),
+        retrieved_at=_iso_to_aware(doc.get("retrieved_at")),
+    )
+
+
+def _rebuild_preflight_item_result(doc: Mapping[str, Any]) -> PreflightItemResult:
+    return PreflightItemResult(
+        ok=doc["ok"],
+        check=doc["check"],
+        internal_sku=doc.get("internal_sku"),
+        message=doc.get("message"),
+    )
+
+
+def _rebuild_preflight_result(doc: Mapping[str, Any]) -> PreflightResult:
+    items = doc.get("items") or ()
+    if isinstance(items, str) or not isinstance(items, (list, tuple)):
+        raise TypeError("channel preflight items must be a sequence")
+    return PreflightResult(
+        items=tuple(_rebuild_preflight_item_result(item) for item in items),
+        performed_at=_iso_to_aware(doc.get("performed_at")),
+    )
+
+
+def _rebuild_listing_publish_result(doc: Mapping[str, Any]) -> ListingPublishResult:
+    variant_ids = doc.get("external_variant_ids") or {}
+    if not isinstance(variant_ids, Mapping):
+        raise TypeError("channel publish external_variant_ids must be a mapping")
+    return ListingPublishResult(
+        external_listing_id=doc["external_listing_id"],
+        # 键/值必须已是字符串：非字符串键由平台构造器拒绝（不静默强制转换）。
+        external_variant_ids=dict(variant_ids),
+        platform_status=doc.get("platform_status"),
+    )
+
+
+def _rebuild_listing_update_result(doc: Mapping[str, Any]) -> ListingUpdateResult:
+    return ListingUpdateResult(
+        external_listing_id=doc["external_listing_id"],
+        platform_status=doc.get("platform_status"),
+    )
+
+
+def _rebuild_listing_status_result(doc: Mapping[str, Any]) -> ListingStatusResult:
+    values = doc.get("values")
+    if values is None:
+        values = {}
+    if not isinstance(values, Mapping):
+        raise TypeError("channel status values must be a mapping or null")
+    return ListingStatusResult(
+        found=doc["found"],
+        external_listing_id=doc["external_listing_id"],
+        observed_at=_iso_to_aware(doc.get("observed_at")),
+        values=dict(values),
+    )
+
+
+# 方法名 → 平台结果重建函数（成功路径统一入口；平台构造器再次校验）。
+_SUCCESS_REBUILDERS: Mapping[str, Callable[[Mapping[str, Any]], Any]] = {
+    "check_account": _rebuild_account_check_result,
+    "search_categories": _rebuild_category_search_result,
+    "get_attribute_schema": _rebuild_attribute_schema_result,
+    "preflight": _rebuild_preflight_result,
+    "publish": _rebuild_listing_publish_result,
+    "update": _rebuild_listing_update_result,
+    "sync_status": _rebuild_listing_status_result,
+    "read_listing": _rebuild_listing_status_result,
+}
+
+
+# ---------------------------------------------------------------------------
+# Bridge 异常（Application/Worker 可见的失败/不确定面）
+# ---------------------------------------------------------------------------
+
+
+class ChannelBridgeError(Exception):
+    """**确定性已分类**渠道失败（Bridge 统一异常；Worker → Submission FAILED）。
+
+    携带平台 ``ChannelError`` 数据（kind/code/safe details/scope 语义冻结在平台
+    构造器）。``str``/``repr``/``to_public()`` 只含安全字段，不携带原异常正文、
+    渠道原文或凭证值。
+    """
+
+    channel_error: ChannelError
+
+    def __init__(self, channel_error: ChannelError) -> None:
+        if not isinstance(channel_error, ChannelError):
+            raise TypeError("channel_error must be a platform ChannelError")
+        super().__init__(channel_error.message)
+        self.channel_error = channel_error
+
+    @property
+    def kind(self) -> object:
+        return self.channel_error.kind
+
+    @property
+    def is_global(self) -> bool:
+        return self.channel_error.is_global
+
+    def to_public(self) -> dict[str, Any]:
+        return self.channel_error.to_public()
+
+    def __str__(self) -> str:
+        return self.channel_error.message
+
+    def __repr__(self) -> str:
+        return f"ChannelBridgeError(kind={self.channel_error.kind.value!r}, code={self.channel_error.code!r})"
+
+
+class ChannelBridgeTransportError(Exception):
+    """**不确定传输**失败（Bridge 统一异常；Worker 唯一映射 Submission UNKNOWN）。
+
+    携带平台 ``UncertainReason``（``timeout``/``connection_dropped``/
+    ``response_parse_failed``/``response_lost``）；message 为语言中性固定文案，
+    不回显渠道原文。禁止自动重试（先只读对账）。
+    """
+
+    reason: UncertainReason
+    message: str
+
+    def __init__(self, reason: UncertainReason) -> None:
+        parsed = parse_uncertain_reason(reason)
+        try:
+            text = _TRANSPORT_MESSAGES[parsed]
+        except KeyError as exc:  # 平台只允许四个传输 reason 进入本异常
+            raise _invalid(
+                "unsupported uncertain transport reason",
+                field="reason",
+                reason="unknown_reason",
+            ) from exc
+        super().__init__(text)
+        self.reason = parsed
+        self.message = text
+
+    def to_public(self) -> dict[str, Any]:
+        return {"reason": self.reason.value, "message": self.message}
+
+    def __repr__(self) -> str:
+        return f"ChannelBridgeTransportError(reason={self.reason.value!r})"
+
+
+def _channel_error_from_doc(doc: Mapping[str, Any]) -> ChannelError:
+    """把渠道已分类失败的安全结构重建为平台 ``ChannelError`` 数据。
+
+    只读取公开结构（kind/code/message/details/occurred_at），不读取异常正文；
+    平台构造器再次校验 kind token、message、details（递归拒绝敏感键）。
+    校验失败原样抛出（不吞掉契约违背）。
+    """
+    return ChannelError(
+        kind=doc["kind"],
+        message=doc["message"],
+        code=doc.get("code"),
+        details=doc.get("details"),
+        occurred_at=_iso_to_aware(doc.get("occurred_at")),
+    )
+
+
+def _uncertain_reason_from_doc(doc: Mapping[str, Any]) -> UncertainReason:
+    """读取渠道传输异常的 reason token → 平台 ``UncertainReason``。
+
+    精确解析平台 token（``timeout``/``connection_dropped``/
+    ``response_parse_failed``/``response_lost``）；另接受 Mercado 渠道别名
+    ``disconnect``/``malformed_response``。未知 token fail-closed：抛出清晰
+    校验错误（不猜测、不把不确定写误报为 FAILED）。
+    """
+    raw = doc.get("reason")
+    if isinstance(raw, UncertainReason):
+        return raw
+    alias = _TRANSPORT_REASON_ALIASES.get(raw) if isinstance(raw, str) else None
+    if alias is not None:
+        return alias
+    return parse_uncertain_reason(raw)
+
+
+# ---------------------------------------------------------------------------
+# Bridge 基础
+# ---------------------------------------------------------------------------
+
+
+class ChannelAdapterBridge:
+    """实现平台 ``ChannelAdapter`` Port 的通用 Bridge（S6-03D）。
+
+    构造参数：
+
+    - ``adapter``：已注入的渠道 Adapter 实例（真实渠道包 Adapter 或同接口
+      fake）；必须暴露冻结 Port 的全部 8 个方法面，否则构造期拒绝。
+    - ``channel``：平台 ``Channel`` token（首版只接受 ``mercado_libre``/
+      ``paris``；``parse_channel`` 精确匹配，未知渠道构造期拒绝）。
+    - ``failure_types``/``transport_types``：该渠道包的**已分类失败异常类型**
+      与**不确定传输异常类型**（由接线子模块提供真实类型；测试提供同构 fake
+      类型）。默认空——不注册任何类型时未知异常一律原样传播（fail-closed）。
+
+    调用语义：成功 → 重建后的平台冻结 DTO；已分类失败 → ``ChannelBridgeError``；
+    不确定传输 → ``ChannelBridgeTransportError``；其余异常原样传播。
+    """
+
+    def __init__(
+        self,
+        *,
+        adapter: object,
+        channel: Channel | str,
+        failure_types: tuple[type[BaseException], ...] = (),
+        transport_types: tuple[type[BaseException], ...] = (),
+    ) -> None:
+        parsed_channel = parse_channel(channel)
+        self._channel = parsed_channel
+        if adapter is None:
+            raise _invalid("channel adapter is required", field="adapter", reason="missing")
+        for method_name in _PORT_METHODS:
+            method = getattr(adapter, method_name, None)
+            if not callable(method):
+                raise _invalid(
+                    "channel adapter must implement the full ChannelAdapter port",
+                    field="adapter",
+                    reason="missing_method",
+                )
+        self._adapter = adapter
+        self._failure_types = failure_types
+        self._transport_types = transport_types
+
+    @property
+    def channel(self) -> Channel:
+        """本 Bridge 服务的渠道 token（平台冻结枚举）。"""
+        return self._channel
+
+    # -- 平台 ChannelAdapter Port 方法面（输入只读透传） --------------------
+
+    def check_account(self, account: ChannelAccount) -> AccountCheckResult:
+        return self._run("check_account", account)
+
+    def search_categories(self, account: ChannelAccount, search_term: str) -> CategorySearchResult:
+        return self._run("search_categories", account, search_term)
+
+    def get_attribute_schema(self, account: ChannelAccount, category_id: str) -> AttributeSchemaResult:
+        return self._run("get_attribute_schema", account, category_id)
+
+    def preflight(self, account: ChannelAccount, plan: ListingPlan) -> PreflightResult:
+        return self._run("preflight", account, plan)
+
+    def publish(
+        self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
+    ) -> ListingPublishResult:
+        return self._run("publish", account, listing, payload)
+
+    def update(
+        self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
+    ) -> ListingUpdateResult:
+        return self._run("update", account, listing, payload)
+
+    def sync_status(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
+        return self._run("sync_status", account, listing)
+
+    def read_listing(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
+        return self._run("read_listing", account, listing)
+
+    # -- 内部执行 -----------------------------------------------------------
+
+    def _run(self, method_name: str, *args: Any) -> Any:
+        """执行一次渠道调用：异常归一 + 成功结果重建（平台构造器再次校验）。"""
+        try:
+            result = getattr(self._adapter, method_name)(*args)
+        except self._failure_types as exc:
+            raise ChannelBridgeError(_channel_error_from_doc(_doc(exc))) from exc
+        except self._transport_types as exc:
+            raise ChannelBridgeTransportError(_uncertain_reason_from_doc(_doc(exc))) from exc
+        try:
+            rebuilder = _SUCCESS_REBUILDERS[method_name]
+        except KeyError as exc:  # 本 Bridge 只实现冻结 Port 方法面
+            raise _invalid(
+                "unsupported channel adapter method",
+                field="method",
+                reason="unsupported_method",
+            ) from exc
+        return rebuilder(_doc(result))

@@ -10,6 +10,12 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "product-core",
     "product-ingest",
+    # S6-03D：组合根对独立渠道 v2 Adapter 包的本地路径直接依赖（不经 shell/HTTP
+    # 调旧 CLI）。Mercado 包镜像 Port 结果 DTO 且只用标准库；Paris 包直接使用
+    # 平台纯合同层；均由 adapters/channel Bridge 显式接线，依赖方向仅为
+    # 组合根 → 渠道包。
+    "mercado-ops",
+    "paris-ops",
     # S3-04A：Web 基础依赖。FastAPI（应用/路由/中间件/异常处理）、Jinja2（中文
     # 页面模板）、uvicorn（127.0.0.1 进程内服务入口，仅监听回环）。
     "fastapi",
@@ -29,6 +35,9 @@ dependencies = [
 product-core = { path = "../product-core/tool-src" }
 # S3-04A：product-ingest 本地路径依赖，供后续商品入库组合装配阶段直连（S3-04C/D）。
 product-ingest = { path = "../product-ingest" }
+# S6-03D：Mercado/Paris 独立渠道 v2 Adapter 包（本地路径依赖；见上方 dependencies）。
+mercado-ops = { path = "../mercado-ops/tool-src" }
+paris-ops = { path = "../paris-ops/tool-src" }
 
 [dependency-groups]
 dev = [

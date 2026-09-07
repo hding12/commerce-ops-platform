@@ -1,0 +1,44 @@
+"""Paris/Cencosud ChannelAdapter Bridge 接线（S6-03D）。
+
+只做**最小装配**：把 ``paris_ops.adapters.v2`` 的已分类失败异常
+（``ParisChannelFailure``，携带平台 ``ChannelError`` 数据抛出）与不确定传输异常
+（``ParisTransportError``，reason 为平台 ``UncertainReason`` 精确 token）注册进
+通用 ``ChannelAdapterBridge``，并固定渠道 token = ``paris``。无任何业务规则；
+成功结果重建、错误/传输归一与 fail-closed 规则全部在 ``bridge.py`` 基础中共享
+（Mercado 与 Paris 同一 Bridge 基础规则）。
+
+``paris_ops.adapters.v2`` 直接使用平台纯合同层（只读导入）并经由本模块被组合根
+接线，依赖方向保持「组合根 → 渠道包」；本模块是 pyproject 本地路径依赖的接线点。
+"""
+
+from __future__ import annotations
+
+from paris_ops.adapters.v2.errors import (
+    ParisChannelFailure as _ParisChannelFailure,
+    ParisTransportError as _ParisTransportError,
+)
+
+from commerce_ops.application.channel.accounts import Channel
+
+from .bridge import ChannelAdapterBridge
+
+_PARIS_FAILURE_TYPES: tuple[type[BaseException], ...] = (_ParisChannelFailure,)
+_PARIS_TRANSPORT_TYPES: tuple[type[BaseException], ...] = (_ParisTransportError,)
+
+
+class ParisV2AdapterBridge(ChannelAdapterBridge):
+    """包装一个 Paris v2 Adapter 实例的平台 Bridge。
+
+    构造只要求注入已构建的渠道 Adapter（session/public 等真实依赖由组合根
+    Infrastructure 注入；本类不构造渠道客户端、不读取凭证）。渠道 Adapter 抛出的
+    ``ParisChannelFailure``（已分类）→ 平台 ``ChannelError`` 数据 →
+    ``ChannelBridgeError``；``ParisTransportError`` → ``ChannelBridgeTransportError``。
+    """
+
+    def __init__(self, *, adapter: object) -> None:
+        super().__init__(
+            adapter=adapter,
+            channel=Channel.PARIS,
+            failure_types=_PARIS_FAILURE_TYPES,
+            transport_types=_PARIS_TRANSPORT_TYPES,
+        )
