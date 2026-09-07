@@ -430,6 +430,48 @@ def test_fixture_listing_live_query_and_stale_snapshot_never_faked() -> None:
         comp.close()
 
 
+def test_fixture_listing_detail_publish_failed_without_external_id_no_live_call() -> None:
+    """发布失败（无外部 ID）Listing 详情：完整本地详情 + query failed/unavailable。
+
+    真实 SQLite 浏览器 fixture：Listing/来源计划/FAILED Submission-Job 历史照常投影；
+    query snapshot 恒 None、实时服务零调用（不读 SnapshotStore / 不访问渠道）。
+    """
+    comp, app = build_composition_app()
+    try:
+        listing_key = f"lst-{PLAN_ML_FAIL}"
+        listing = comp.store.get_listing(ACCOUNT_ML, listing_key)
+        assert listing is not None and listing.external_listing_id is None
+        subs = [s for s in comp.store.list_submissions_for_account(ACCOUNT_ML)
+                if s.listing_key == listing_key]
+        assert subs and subs[0].status is SubmissionStatus.FAILED
+        adapter = ml_adapter_of(comp)
+        adapter.calls.clear()
+        with client_for(app, "alice") as client:  # Viewer 可读（channel.sync）。
+            resp = client.get(
+                f"/api/v1/channel/listings/{ACCOUNT_ML}/{listing_key}",
+            )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        # 完整本地详情：Listing + 来源计划 + FAILED Submission 历史。
+        assert data["listing"]["listing_key"] == listing_key
+        assert data["listing"]["external_listing_id"] is None
+        assert data["listing"]["created_from_plan_id"] == PLAN_ML_FAIL
+        assert data["plan"]["plan_id"] == PLAN_ML_FAIL
+        groups = data["submissions"]
+        assert any(g["submission"]["status"] == "failed" for g in groups)
+        # query failed/unavailable + snapshot null，不伪装实时或历史快照。
+        query = data["query"]
+        assert query["query_status"] == "failed"
+        assert query["is_current"] is False and query["snapshot_is_stale"] is False
+        assert query["snapshot"] is None
+        assert query["failure"]["details"]["reason"] == "listing_not_published"
+        assert "尚无外部渠道 ID" in query["failure"]["message"]
+        # 实时服务零调用、不读取快照仓库。
+        assert adapter.calls.count("read_listing") == 0
+    finally:
+        comp.close()
+
+
 def test_fixture_four_step_plan_confirm_hash_idempotency_and_worker_success() -> None:
     """四步计划：创建草稿 → 确认（真实校验）→ 冻结 + Job；真实 Worker 成功收尾。"""
     comp, app = build_composition_app()

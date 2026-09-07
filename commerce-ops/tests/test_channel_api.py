@@ -1620,6 +1620,7 @@ def test_listing_detail_requires_sync_before_live_query() -> None:
         channel_api._execute_listing_detail(
             harness.queries, harness.live,
             channel_account_key=ACCOUNT, listing_key=LISTING_1, ctx=_read_only_ctx(),
+            clock=harness.clock,
         )
     assert exc.value.details["reason"] == "channel_sync_required"
     assert harness.live.calls == []  # 实时查询零调用
@@ -1785,6 +1786,49 @@ def test_listing_detail_live_failure_without_history_snapshot_is_null() -> None:
     query = resp.json()["data"]["query"]
     assert query["query_status"] == "failed"
     assert query["snapshot"] is None and query["snapshot_is_stale"] is False
+
+
+def test_listing_detail_unpublished_without_external_id_keeps_full_local_detail() -> None:
+    """发布失败、本地无 external_listing_id 的 Listing 详情仍 200 且完整投影。
+
+    实时服务零调用、不读 SnapshotStore；query 返回 failed/unavailable、snapshot
+    恒 None，不伪装实时或历史快照；Viewer 可读。
+    """
+    harness = make_harness()
+    # 发布失败、尚未回填外部 ID 的 Listing（生命周期保持 active，本地可继续重提）。
+    harness.store.listings[(ACCOUNT, "LST-unpublished")] = _listing(
+        "LST-unpublished", plan_id=PLAN_CONF, created=40, external=None,
+    )
+    harness.store.submissions["sub-unpub"] = _submission(
+        "sub-unpub", "LST-unpublished", SubmissionStatus.FAILED, created=41, updated=41,
+    )
+    harness.store.jobs["job-unpub"] = _job(
+        "job-unpub", "sub-unpub", JobStatus.FAILED, created=41, updated=41,
+    )
+    with harness.client("alice") as client:  # Viewer 可读（channel.sync）。
+        resp = client.get(listing_url(listing="LST-unpublished"))
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    # 完整本地详情：Listing + 来源计划 + Submission/Job 历史。
+    assert data["listing"]["listing_key"] == "LST-unpublished"
+    assert data["listing"]["external_listing_id"] is None
+    assert data["plan"]["plan_id"] == PLAN_CONF
+    groups = data["submissions"]
+    assert [g["submission"]["submission_id"] for g in groups] == ["sub-unpub"]
+    assert groups[0]["submission"]["status"] == "failed"
+    assert [j["job_id"] for j in groups[0]["jobs"]] == ["job-unpub"]
+    # query 区 failed/unavailable：snapshot 恒 None，不伪装实时或历史快照。
+    query = data["query"]
+    assert query["query_status"] == "failed"
+    assert query["is_current"] is False and query["snapshot_is_stale"] is False
+    assert query["snapshot"] is None
+    assert query["failure"] is not None
+    assert query["failure"]["kind"] == "listing"
+    assert query["failure"]["scope"] == "local"
+    assert query["failure"]["details"]["reason"] == "listing_not_published"
+    assert "尚无外部渠道 ID" in query["failure"]["message"]
+    # 实时服务零调用（不访问渠道、不读取 SnapshotStore）。
+    assert harness.live.calls == []
 
 
 def test_listing_detail_missing_plan_returns_null_plan() -> None:

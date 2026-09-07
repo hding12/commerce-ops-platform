@@ -19,9 +19,11 @@
   product 聚合 products 摘要 + 本地 account 静态字段）；``account.check`` 恒为
   ``null``（页面按「无检查记录」空态渲染）。
 - ``GET  /listings/{channel_account_key}/{listing_key}`` → Listing 本地身份 + 来源
-  计划 + **本次请求恰一次实时 read/sync**（``ChannelListingLiveQueryService``；
+  计划 + **本次请求至多一次实时 read/sync**（``ChannelListingLiveQueryService``；
   属于 channel.sync 只读同步；失败返回 ``query_status=failed`` 与旧 snapshot 时间、
-  绝不伪装实时）+ 逐 Submission 的 Job 分组历史。
+  绝不伪装实时）+ 逐 Submission 的 Job 分组历史。尚未发布成功（本地无
+  ``external_listing_id``）的 Listing 保留完整本地详情、实时服务零调用并返回
+  failed/unavailable 语义（snapshot 恒 None）。
 - ``POST /prices`` → 设置渠道售价（``pricing.write``；CLP 正整数，追加式）。
 - ``GET  /categories/search`` / ``GET /categories/{category_id}/attributes`` →
   官方类目候选/属性 Schema 的**实时**只读查询（channel.sync 渠道读取；正式
@@ -113,6 +115,8 @@ from commerce_ops.application.channel import (
     CategorySearchResult,
     Channel,
     ChannelAccount,
+    ChannelError,
+    ChannelFailureKind,
     ChannelListing,
     ChannelPriceRecord,
     Job,
@@ -126,6 +130,7 @@ from commerce_ops.application.channel import (
 from commerce_ops.application.channel.snapshots import (
     ChannelQueryResult,
     ObservedSnapshot,
+    QueryStatus,
 )
 
 from ..deps import web_execution_context
@@ -223,6 +228,8 @@ _REASON_SERVICE_RESULT_INVALID: Final[str] = "service_result_invalid"
 _REASON_UNKNOWN_CHANNEL: Final[str] = "unsupported_channel"
 _REASON_UNSUPPORTED_KIND: Final[str] = "unsupported_kind"
 _REASON_ACCOUNT_DISABLED: Final[str] = "account_disabled"
+#: Listing 尚未发布成功、本地尚无外部渠道 ID（实时查询不可执行）。
+_REASON_LISTING_NOT_PUBLISHED: Final[str] = "listing_not_published"
 
 _MSG_DEPENDENCY_INVALID: Final[str] = "a channel api requires conforming service dependencies"
 _MSG_RESULT_INVALID: Final[str] = (
@@ -253,6 +260,10 @@ _MSG_ACTION_MISSING: Final[str] = "the action request is missing a required fiel
 _MSG_ACTION_EXTRA: Final[str] = "the action request carries a field that is not allowed"
 _MSG_SEARCH_TERM: Final[str] = "category search requires a non-empty search term"
 _MSG_ACCOUNT_DISABLED: Final[str] = "the channel account is disabled"
+#: 尚无外部 ID 的 Listing 无法实时查询渠道；安全中文说明（用户可见，非回显）。
+_MSG_LISTING_NOT_PUBLISHED: Final[str] = (
+    "该 Listing 本地尚无外部渠道 ID（渠道发布尚未成功），暂无法实时查询渠道状态"
+)
 
 #: 越界错误类型词表（Field ge/gt/le/lt 违约）。
 _RANGE_ERROR_TYPES: Final[frozenset[str]] = frozenset(
@@ -1093,14 +1104,48 @@ def _account_check(
     return check_service.check(account)
 
 
+def _unpublished_query(now: datetime) -> ChannelQueryResult:
+    """本地 Listing 尚无外部渠道 ID：返回 failed/unavailable（snapshot 恒 None）。
+
+    不调用实时服务、不读取 SnapshotStore、不伪装实时或历史快照；failure 为安全
+    中文说明（无外部 ID，发布尚未成功）。
+    """
+    return ChannelQueryResult(
+        query_status=QueryStatus.FAILED,
+        queried_at=now,
+        snapshot=None,
+        failure=ChannelError(
+            kind=ChannelFailureKind.LISTING,
+            message=_MSG_LISTING_NOT_PUBLISHED,
+            code=None,
+            details={
+                "field": "external_listing_id",
+                "reason": _REASON_LISTING_NOT_PUBLISHED,
+            },
+            occurred_at=now,
+        ),
+    )
+
+
 def _listing_live_query(
     live_service: ChannelListingLiveQueryService,
     account: ChannelAccount,
     listing: ChannelListing,
+    *,
+    clock: ChannelClock,
 ) -> Any:
-    """单 Listing 实时 read/sync：停用账号不调用渠道（安全门禁；返回失败结果）。"""
+    """单 Listing 实时 read/sync 门禁（调用方须先经 ``_require_sync``）。
+
+    - 停用账号不调用渠道（安全门禁）→ 返回 ``None``（无查询记录，页面空态）；
+    - Listing 尚无 ``external_listing_id``（渠道发布尚未成功）→ 不调用实时服务、
+      不读取 SnapshotStore，返回 failed/unavailable 结果（snapshot 恒 None，不
+      伪装实时或历史快照）；
+    - 否则调用实时服务**恰一次**。
+    """
     if not account.enabled:
         return None
+    if listing.external_listing_id is None:
+        return _unpublished_query(clock.now())
     return live_service.query(account, listing)
 
 
@@ -1201,11 +1246,14 @@ def _execute_listing_detail(
     channel_account_key: str,
     listing_key: str,
     ctx: ExecutionContext,
+    clock: ChannelClock,
 ) -> Response:
-    """Listing 详情：本地身份/来源计划/提交历史 + **每次请求恰一次实时 read/sync**。
+    """Listing 详情：本地身份/来源计划/提交历史 + 本次请求**至多一次**实时 read/sync。
 
     实时 read/sync 属于渠道**只读同步**（channel.sync）：任何外部查询前先 READ
     再显式 ``_require_sync``；缺少 channel.sync 时稳定 403 且 live_queries 零调用。
+    Listing 尚未发布成功（本地无 ``external_listing_id``）时保留完整本地详情，
+    实时服务零调用并返回 failed/unavailable 语义（snapshot 恒 None）。
     """
     _require_read(ctx)
     _require_sync(ctx)
@@ -1219,7 +1267,7 @@ def _execute_listing_detail(
             plan = query_service.get_plan(ctx, listing.created_from_plan_id)
         except NotFoundError:
             plan = None  # 来源计划缺失（历史迁移）：本地无记录 → null，不伪造
-    query = _listing_live_query(live_service, account, listing)
+    query = _listing_live_query(live_service, account, listing, clock=clock)
     submissions = _checked_rows(
         query_service.list_submissions_for_listing(ctx, channel_account_key, listing_key),
         Submission, "submission",
@@ -1697,6 +1745,7 @@ def create_channel_router(
             channel_account_key=_require_account_key(channel_account_key),
             listing_key=_require_listing_key(listing_key),
             ctx=ctx,
+            clock=clock_provider,
         )
 
     # ------------------------------------------------------- 设置渠道售价
