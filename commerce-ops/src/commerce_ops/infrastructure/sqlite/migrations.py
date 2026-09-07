@@ -179,6 +179,19 @@ lease_owner/lease_expires_at 为 DB 内部列（不属于 Job DTO），原子 cl
 不删除旧快照、不保存历史/原始响应；Listing 外键保证只对本地 Listing 缓存）。
 时间统一定宽 UTC 文本；身份 token 拒绝空白/控制字符；审计/历史行不可改写。
 
+版本 14（``create-user-accounts``，S7-01）在末尾连续追加单张 STRICT
+``users`` 表（平台**用户权威事实**；Application 合同见
+``application.system.users``）：只保存非敏感身份事实——``username``（主键，
+冻结规则 ``^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$``：首字符字母/数字、1–128 个
+ASCII 字符，与 Web 受信身份 token 同形，DB CHECK 强制；**不含密码/hash/token/
+密钥列**）、``role``（固定四角色 viewer/editor/publisher/admin）、``enabled``
+（0/1）与创建/更新元数据（``created_at``/``created_by``、
+``updated_at``/``updated_by`` 均 NOT NULL 且各自成对，``updated_at`` 不得早于
+``created_at``；时间为定宽 UTC 文本）。``username`` 一经写入不可改写
+（``users_username_immutable`` trigger 拒绝改名）且**无 delete 路径**
+（``users_no_delete`` trigger 拒绝 DELETE）；行的删除/改名只能经未来受控演进
+（须 Codex 审核），普通 Repository 只提供 add/update/disable/get/list/resolve。
+
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
 """
@@ -3221,6 +3234,61 @@ END
 """
 
 
+# ---------------------------------------------------------------- 版本 14 DDL（S7-01）
+
+# 平台用户权威事实（``application.system.users`` 冻结合同）：只保存非敏感身份
+# 事实，无密码/hash/token/密钥列。username 与 Web 受信身份 token 同形（首字符
+# 字母/数字、仅 [A-Za-z0-9._@+-]、最长 128）；role 只允许固定四角色；enabled 为
+# 0/1；created_by/updated_by 为非空身份 token（拒绝空白/控制字符，允许
+# system:... 自动化身份）。username 不可改写且行不可删除（无 delete 路径）。
+_USERS_DDL = """
+CREATE TABLE users (
+    username   TEXT PRIMARY KEY NOT NULL
+               CHECK (username <> ''
+                      AND username GLOB '[A-Za-z0-9]*'
+                      AND username NOT GLOB '*[^A-Za-z0-9._@+-]*'
+                      AND length(username) <= 128),
+    role       TEXT NOT NULL
+               CHECK (role IN ('viewer', 'editor', 'publisher', 'admin')),
+    enabled    INTEGER NOT NULL
+               CHECK (enabled IN (0, 1)),
+    -- 定宽 UTC 文本（文本比较即时间比较）。
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL
+               CHECK (created_by <> ''
+                      AND created_by NOT GLOB
+                          '*[' || char(1) || '-' || char(32) || char(127) || ']*'),
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL
+               CHECK (updated_by <> ''
+                      AND updated_by NOT GLOB
+                          '*[' || char(1) || '-' || char(32) || char(127) || ']*'),
+    -- 更新元数据成对且不早于创建时间。
+    CHECK (updated_at >= created_at)
+) STRICT
+"""
+
+# username 一经写入不可改写（改名等于删除重建，无该路径）。
+_USERS_USERNAME_IMMUTABLE_DDL = """
+CREATE TRIGGER users_username_immutable
+BEFORE UPDATE ON users
+FOR EACH ROW
+WHEN NEW.username <> OLD.username
+BEGIN
+    SELECT RAISE(ABORT, 'user usernames are immutable');
+END
+"""
+
+# 无 delete 路径：用户账号一旦建立只能 update/disable，不可删除。
+_USERS_NO_DELETE_DDL = """
+CREATE TRIGGER users_no_delete
+BEFORE DELETE ON users
+BEGIN
+    SELECT RAISE(ABORT, 'users are not removable');
+END
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -3476,6 +3544,15 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _UQ_CHANNEL_JOBS_ACTIVE_SUBMISSION_DDL,
             _CHANNEL_OBSERVED_SNAPSHOTS_DDL,
             _CHANNEL_OBSERVED_SNAPSHOTS_NO_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=14,
+        name="create-user-accounts",
+        statements=(
+            _USERS_DDL,
+            _USERS_USERNAME_IMMUTABLE_DDL,
+            _USERS_NO_DELETE_DDL,
         ),
     ),
 )

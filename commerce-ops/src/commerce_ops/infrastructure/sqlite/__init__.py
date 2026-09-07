@@ -124,6 +124,16 @@
   再删版本行）。损坏行/坏状态/坏时间/重复绑定/非法 sha/name 一律 fail-closed
   （ConfigurationError ``corrupt_stored_record``），不解析 SQLite 异常正文，不回显
   动态名称/ID/SHA/时间。
+- ``SQLiteUserRepository``（S7-01，migration 14 ``create-user-accounts``）：
+  ``application.system.users`` ``UserRepository`` Protocol 的实现——平台**用户权威
+  存储**：只保存非敏感身份事实（username/四角色/enabled/创建与更新时间元数据，无
+  密码/hash/token/密钥列）；写操作（add/update/disable）各自在单个
+  ``SQLiteDatabase.transaction``（BEGIN IMMEDIATE）内原子完成（重复 add → 稳定
+  ConflictError、目标缺失 → NotFoundError、无实际变化幂等 no-op、IntegrityError
+  防御路径确定性分类、不解析 SQLite 正文）；get/list 确定性只读；``resolve(actor)``
+  满足 Web ``UserAccessResolver``——存在且 enabled 的合法用户返回 Role，未知/禁用/
+  非法 actor 返回 None（fail-closed），损坏行抛 ConfigurationError
+  （``corrupt_stored_record``）。
 
 本模块只使用 Python 标准库 ``sqlite3``；不提前实现 Files（S1-03）、Mutation 执行器
 （S1-04C/D）、恢复服务（S1-04D）或任何尚未冻结的 V2 领域表。
@@ -170,6 +180,7 @@ from .repositories import (
     SQLiteRevisionMetadataRepository,
 )
 from .sku_repository import SQLiteSkuRegistryRepository
+from .user_repository import SQLiteUserRepository
 
 __all__ = [
     "SQLiteDatabase",
@@ -186,6 +197,7 @@ __all__ = [
     "SQLiteReallocationRepository",
     "SQLiteReconciliationRepository",
     "SQLiteSkuRegistryRepository",
+    "SQLiteUserRepository",
     "SQLiteChannelAccountRepository",
     "SQLiteChannelPriceRepository",
     "SQLiteListingPlanRepository",
