@@ -40,6 +40,7 @@ from commerce_ops.application.contracts.errors import (
     NotFoundError,
 )
 from commerce_ops.application.system.users import (
+    _USERNAME_RE,
     UserAccount,
     UserRepository,
     clean_actor,
@@ -253,6 +254,23 @@ def _times() -> tuple[str, str, str, str]:
 
 
 # ---------------------------------------------------------------- DTO / 清洗规则
+
+
+def test_username_frozen_regex_is_pinned() -> None:
+    """用户名正则必须**精确**为 ^[A-Za-z0-9._-]{1,64}$（冻结合同，防漂移）。
+
+    允许首字符为点/下划线/连字符；不允许 @/+；最长 64。直接断言模式文本与
+    关键边界，任何对冻结正则的改动都会在此暴露。
+    """
+    assert _USERNAME_RE.pattern == r"^[A-Za-z0-9._-]{1,64}$"
+    # 首字符为点/下划线/连字符（或字母/数字）均允许。
+    for name in (".a", "_a", "-a", "alice", "1a", "a.b_c-d"):
+        assert _USERNAME_RE.fullmatch(name) is not None, name
+    # 最长 64；@/+ 任意位置不允许。
+    assert _USERNAME_RE.fullmatch("a" * 64) is not None
+    assert _USERNAME_RE.fullmatch("a" * 65) is None
+    assert _USERNAME_RE.fullmatch("a@b") is None
+    assert _USERNAME_RE.fullmatch("a+b") is None
 
 
 def test_username_frozen_rule_boundaries() -> None:
