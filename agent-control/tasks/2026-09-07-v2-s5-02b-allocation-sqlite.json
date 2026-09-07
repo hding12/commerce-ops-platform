@@ -1,0 +1,44 @@
+{
+  "task_id": "2026-09-07-v2-s5-02b-allocation-sqlite",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-02b-allocation-sqlite",
+  "objective": "实现 S5-02 渠道库存占用、重分配计划/步骤与 UNKNOWN 对账的统一 SQLite migration 和 Repository，保证并发不超分配与操作可恢复。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/allocation_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_inventory_allocation_schema.py",
+    "commerce-ops/tests/test_inventory_allocation_sqlite.py",
+    "commerce-ops/tests/test_sqlite_database.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s502b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s502b-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_inventory_allocation_schema.py commerce-ops/tests/test_inventory_allocation_sqlite.py commerce-ops/tests/test_sqlite_database.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "依赖已合并 S5-01B migration 和 S5-02A 合同；新增连续单一 migration，不修改已发布 migration，不自行改变合同。",
+    "持久化 allocation、reallocation plan、ordered step、operation fingerprint 与 reconciliation evidence；外键引用 internal_sku，账号键保持不透明且不存 secret。",
+    "以 SQLite 原子事务/CAS 保证同一 SKU confirmed+unknown 不因新增/增量超过 on_hand；盘点造成超额时允许保存事实并进入 BLOCKED，但禁止后续增加占用。",
+    "同 operation/idempotency/fingerprint 重放不重复写；身份漂移稳定冲突；并发两个请求竞争最后库存时最多一个成功。",
+    "重分配只在渠道步骤确认后推进本地状态，先减后增顺序持久化；减量 FAILED/UNKNOWN 不执行增量，断点恢复不重复已确认步骤。",
+    "UNKNOWN 占用不可经取消或普通释放删除，只能由对账结果确定或进入 NEEDS_REVIEW；历史行追加式、状态转换可审计。",
+    "读取遇到损坏枚举、负数、步骤乱序、余额不一致或未知账号引用时 fail-closed，不泄露 SQL/路径。",
+    "测试覆盖迁移、并发超分配、盘点后 BLOCKED、幂等漂移、重分配故障注入、UNKNOWN 恢复、重启续跑和数据库篡改；使用临时 SQLite。",
+    "仅生成一个 allowlist 提交；报告退出码、越界和敏感路径声明。"
+  ]
+}

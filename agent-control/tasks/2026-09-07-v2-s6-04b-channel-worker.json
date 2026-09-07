@@ -1,0 +1,43 @@
+{
+  "task_id": "2026-09-07-v2-s6-04b-channel-worker",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-04b-channel-worker",
+  "objective": "实现 S6 单 Worker 的渠道 Submission/Update/Sync/Reconcile 执行循环和发送前安全门禁，使用冻结 payload，不自动重试 UNKNOWN。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/application/channel/services.py",
+    "commerce-ops/src/commerce_ops/application/channel/__init__.py",
+    "commerce-ops/tests/test_channel_services.py",
+    "commerce-ops/tests/test_channel_worker.py",
+    "commerce-ops/tests/test_channel_worker_faults.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/web/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s604b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s604b-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_services.py commerce-ops/tests/test_channel_worker.py commerce-ops/tests/test_channel_worker_faults.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "Application Service 创建持久化 Plan/Submission/Job；Browser/CLI 不直接等待平台 IO；Worker 只经 ChannelAdapter Port 和 Repository Port。",
+    "发送前只检查账号启用、credential 可用、Submission 未执行、库存/占用合法、价格未变化、payload hash 一致，不重编译或修改冻结 payload。",
+    "每 SKU 串行；成功后才确认占用与 Listing，明确失败进入 FAILED，超时/断线/响应解析失败进入 UNKNOWN 并保留安全占用。",
+    "无自动 retry；重复点击由幂等键/状态机阻止二次发送；FAILED 仅用户显式重提生成新 Submission/Attempt，UNKNOWN 必须先只读 reconcile。",
+    "取消只影响未发送 DRAFT/CONFIRMED/QUEUED/BLOCKED；SENDING/UNKNOWN/SUCCEEDED 不可取消，多 Submission 可 PARTIALLY_CANCELED。",
+    "Job 运行中状态明确持久化；Worker 崩溃/重启对未确认发送 fail-safe 为 UNKNOWN，不将不确定写重放。",
+    "Viewer 可 sync 不可 publish；Editor 可草稿/价格不可 publish/resubmit；Publisher/Admin 可确认发布，所有入口后端强制 Capability。",
+    "fake Adapter/Repository 覆盖成功、4xx、5xx、超时、断线、响应丢失、重复点击、取消、价格变化、库存不足与 reconcile；禁止真实 API。",
+    "仅生成一个 allowlist 提交；报告退出码、越界及未读取正式凭证/运行态声明。"
+  ]
+}

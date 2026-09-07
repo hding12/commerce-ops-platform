@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-07-v2-s6-03-paris-adapter",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-03-paris-adapter",
+  "objective": "基于 S6-01 ChannelAdapter Port 实现 Paris/Cencosud V2 Adapter，复用 public_api/pim_bff/registry/catalog/media/stock 能力并固化已知审核、补图与库存可见性行为。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "paris-ops/tool-src/src/paris_ops/adapters/v2/**",
+    "paris-ops/tool-src/tests/test_v2_adapter.py",
+    "paris-ops/tool-src/tests/fixtures/v2/**",
+    "paris-ops/tool-src/pyproject.toml"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/**",
+    "mercado-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "paris-ops/workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 /Users/huangweiding/Documents/CodexProject/mercado-ops/paris-ops/tool-src/.venv/bin/python -m pytest -q paris-ops/tool-src/tests/test_v2_adapter.py paris-ops/tool-src/tests/test_catalog.py paris-ops/tool-src/tests/test_catalog_create.py paris-ops/tool-src/tests/test_media_payloads.py paris-ops/tool-src/tests/test_media_patch_product.py paris-ops/tool-src/tests/test_stock.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "实现冻结 ChannelAdapter Port，不改 commerce-ops 合同；直接复用 Python client/command 组件，不以 shell 调旧 CLI，不读取真实 credential。",
+    "支持账号检查、类目/属性查询、preflight、publish/update/sync/read listing，并保持 Adapter 不决定组合、售价、库存和发布。",
+    "确定性处理创建后库存短暂不可见、补图链、public API 与 PIM BFF 差异、pending/DISABLED 审核态、完整 PATCH 上下文和平台 UUID 解析。",
+    "库存短暂不可见不得误报发布失败或自动重发；返回明确 pending/observed 状态供 Worker 后续只读对账。",
+    "超时/断线/响应解析失败映射 UNKNOWN，明确 4xx/5xx/鉴权按合同分类；请求/响应脱敏且 header 白名单。",
+    "测试仅用 fake clients/脱敏 fixture 覆盖成功、拒审、补图静默丢弃、库存延迟、DISABLED、超时/断线/响应丢失；禁止生产 API。",
+    "保持旧 CLI/既有测试兼容，依赖变化仅限必要补丁级。",
+    "仅生成一个 allowlist 提交；报告退出码、越界和未读取正式运行态/凭证声明。"
+  ]
+}

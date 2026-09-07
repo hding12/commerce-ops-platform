@@ -1,0 +1,41 @@
+{
+  "task_id": "2026-09-07-v2-s5-02c-reallocation-service",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-02c-reallocation-service",
+  "objective": "实现 S5-02 库存可用量、渠道占用与错误重分配 Application Service，编排先减后增、BLOCKED 修复提示和 UNKNOWN 对账，不直接调用具体渠道。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/inventory/allocation_service.py",
+    "commerce-ops/src/commerce_ops/application/inventory/__init__.py",
+    "commerce-ops/tests/test_inventory_allocation_service.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s502c-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s502c-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_inventory_allocation_service.py commerce-ops/tests/test_inventory_allocation_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只依赖冻结合同和 Ports；不导入 SQLite/FastAPI/具体 Mercado/Paris client，不持锁等待渠道 IO。",
+    "Query 按 Product/SKU 返回总库存、confirmed、unknown、剩余可发布、缺口、涉及账号和历史时间；Viewer 可读。",
+    "创建/批准/推进重分配要求 inventory.write 且维护写门禁通过；actor/idempotency 与 ExecutionContext 一致，原因必填。",
+    "批准前重新校验目标合计，执行严格先减后增；对每一步只生成持久化 Job/命令，不在 Application Service 同步等待渠道。",
+    "FAILED 保持原确认占用，UNKNOWN 停止后续步骤并禁止释放；显式对账后才可继续或进入 NEEDS_REVIEW。",
+    "BLOCKED 结果包含当前总库存、confirmed、unknown、remaining、本次需要和 shortage，提供增加总库存/降低数量/取消计划三种确定性修复语义。",
+    "AI 不参与数量、成本、分配和执行决定；错误不回显 secret、payload 或原始输入。",
+    "fake Ports 覆盖权限、维护模式、并发陈旧读、一步失败、UNKNOWN、重启续跑、幂等重放和无隐式增量；不做网络 IO。",
+    "仅生成一个 allowlist 提交；报告退出码、越界和敏感路径声明。"
+  ]
+}

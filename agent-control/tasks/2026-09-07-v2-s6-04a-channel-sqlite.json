@@ -1,0 +1,45 @@
+{
+  "task_id": "2026-09-07-v2-s6-04a-channel-sqlite",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-04a-channel-sqlite",
+  "objective": "实现 S6 Channel Account、售价历史、Listing Plan/Member/Listing、Submission/Attempt/Job、Observed Snapshot 的统一 SQLite migration 与 Repository。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/channel/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/channel_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_channel_schema_migration.py",
+    "commerce-ops/tests/test_channel_sqlite_repository.py",
+    "commerce-ops/tests/test_sqlite_database.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s604a-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s604a-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_schema_migration.py commerce-ops/tests/test_channel_sqlite_repository.py commerce-ops/tests/test_sqlite_database.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "依赖已冻结 S6-01 合同和此前全部 migration；新增连续 migration，不改历史 migration，不存真实 secret，仅保存 credential_ref。",
+    "Channel Account 多账号无 tenant_id；价格记录、Plan、Submission、Attempt 与审计快照追加式，确认 Plan/payload/hash 后不可覆盖。",
+    "Repository 用 FK/唯一约束/事务保持 Product→Revision→Plan→Member→Listing→Submission→Attempt 可追溯；外部删除重发用新 listing_key 与 supersedes。",
+    "Job claim/finish 使用原子 CAS，单 Worker 重启可恢复；同 SKU 待发送工作可稳定串行，不把渠道 IO 放进数据库事务。",
+    "Observed Snapshot 只覆盖同 Listing 的最近成功缓存；查询失败不删除旧 snapshot，QueryResult 在 Application 层可明确本次失败和旧时间。",
+    "价格 current 由 CLP 追加历史确定性选取；缺失为 None，0/bool/文本拒绝；计划确认后价格变化可被发送前 gate 检出。",
+    "所有请求/响应字段只允许脱敏结构和白名单 header；损坏状态/hash/枚举/外键 fail-closed。",
+    "测试覆盖迁移、幂等、并发 claim、不可覆盖历史、snapshot 成功后失败、重启恢复、篡改与 secret 字段缺席；临时 SQLite。",
+    "仅生成一个 allowlist 提交；报告退出码、越界和敏感路径声明。"
+  ]
+}

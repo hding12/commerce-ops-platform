@@ -1,0 +1,41 @@
+{
+  "task_id": "2026-09-07-v2-s5-02a-allocation-contracts",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-02a-allocation-contracts",
+  "objective": "冻结 S5-02 渠道库存占用与安全重分配纯 Application 合同：总库存不被超分配、UNKNOWN 安全占用、BLOCKED 缺口、先减后增重分配状态机与对账边界。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/inventory/allocation.py",
+    "commerce-ops/src/commerce_ops/application/inventory/__init__.py",
+    "commerce-ops/tests/test_inventory_allocation_contracts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s502a-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s502a-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_inventory_allocation_contracts.py commerce-ops/tests/test_inventory_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只实现不可变 DTO、状态机、纯校验和窄 Repository/ChannelMutation Port；不得做 SQLite、HTTP、文件、AI 或渠道 IO，不解析 internal_sku。",
+    "ChannelAllocation 以 internal_sku + channel_account_key 为身份，区分 confirmed_quantity 与 unknown_exposure_quantity；二者均为非负整数，UNKNOWN 不得被当作可释放库存。",
+    "AvailabilitySnapshot 确定性给出 on_hand、confirmed_allocated、unknown_exposure、remaining_publishable、shortage 与 blocked；硬约束 confirmed+unknown 不得因新发布/增量超过总库存。",
+    "计划 DRAFT/CONFIRMED/QUEUED 不占用；只有平台确认成功后增加 confirmed，UNKNOWN 增加安全占用且禁止自动释放；取消未发送请求不产生占用。",
+    "ReallocationPlan 限同一 internal_sku，共享 operation_id，目标分配合计不超过总库存，允许保留未分配库存；状态严格 DRAFT→APPROVED→DECREASING→INCREASING→SUCCEEDED，分支 UNKNOWN/FAILED/NEEDS_REVIEW。",
+    "重分配步骤按先减后增排序且不可并行；减量 UNKNOWN 立即停止，失败保留原占用，只有渠道确认后才能改变本地 confirmed；任何路径不得凭空增加总量。",
+    "提供对账所需纯 DTO/Port，UNKNOWN 只能经显式 reconcile 进入确定结果或 NEEDS_REVIEW，不允许自动重发；价格、成本、商品 Revision 不进入本合同。",
+    "测试覆盖超分配、UNKNOWN 安全占用、BLOCKED 缺口、允许未分配、先减后增、失败零漂移、UNKNOWN 停止、非法迁移、严格整数/bool/时区与 Protocol；不做 fuzz。",
+    "仅生成一个 allowlist 提交；报告测试退出码、越界和未读取敏感/正式运行态声明。"
+  ]
+}

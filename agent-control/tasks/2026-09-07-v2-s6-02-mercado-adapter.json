@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-07-v2-s6-02-mercado-adapter",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-02-mercado-adapter",
+  "objective": "基于 S6-01 ChannelAdapter Port 实现 Mercado Libre V2 Adapter，复用现有 client/category/title/publish 能力，并将历史上架失败沉淀为确定性 preflight 与脱敏 fixtures。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "mercado-ops/tool-src/src/mercado_ops/adapters/v2/**",
+    "mercado-ops/tool-src/tests/test_v2_adapter.py",
+    "mercado-ops/tool-src/tests/fixtures/v2/**",
+    "mercado-ops/tool-src/pyproject.toml"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "mercado-ops/workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 /Users/huangweiding/Documents/CodexProject/mercado-ops/mercado-ops/tool-src/.venv/bin/python -m pytest -q mercado-ops/tool-src/tests/test_v2_adapter.py mercado-ops/tool-src/tests/test_publish_create.py mercado-ops/tool-src/tests/test_publish_create_extended.py mercado-ops/tool-src/tests/test_publish_prepare.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "实现冻结 ChannelAdapter Port，不改 commerce-ops 合同；通过包依赖/适配边界复用旧实现，不以 shell 调旧 CLI，不读取真实 token。",
+    "支持账号轻量检查、类目/属性查询、preflight、publish/update/sync/read listing；输入输出仅合同 DTO，Adapter 不决定组合、售价、库存或是否发布。",
+    "preflight 固化已知失败：正式 category_id 来自官方响应、必填属性与尺码表、图片数量/变体图片、warranty、listing_type、GTIN 空值语义与发布后实际值核对。",
+    "网络超时/断线/响应解析失败映射 UNKNOWN；明确 4xx 映射局部或全局稳定错误，5xx/鉴权/限流按合同 scope；不得自动重发写请求。",
+    "请求/响应快照严格脱敏，header 白名单，不输出 Authorization/token/client secret/买家或订单数据。",
+    "测试只使用 fake HTTP/脱敏 fixture，覆盖成功、4xx、5xx、超时、断线、响应丢失、变体图片和发布后观测差异；禁止真实生产写。",
+    "保持旧 CLI/现有测试兼容，依赖变化仅在必要且补丁级时发生。",
+    "仅生成一个 allowlist 提交；报告退出码、越界及未读取正式运行态/凭证声明。"
+  ]
+}
