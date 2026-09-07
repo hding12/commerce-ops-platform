@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-08-v2-s6-05h-plan-ui-strict-integers",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s6-05h-plan-ui-strict-integers",
+  "objective": "修复恢复或新建 Listing Plan 时浏览器保存/确认把正整数表单值作为字符串提交而被后端严格校验拒绝的问题，确保真实点击可完成保存、确认和 Job 跟踪。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/tests/test_channel_frontend_contracts.py",
+    "commerce-ops/tests/test_channel_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/tests/fixtures/channel/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s605h-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s605h-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_frontend_contracts.py commerce-ops/tests/test_channel_web_composition.py commerce-ops/tests/test_channel_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新建和恢复草稿的保存/确认路径必须把 collectDraftInput 先经过唯一 planDraftBody 归一化，再发送 POST/PATCH；三个数值字段在 JSON 中为 number，不放宽后端严格整数合同。",
+    "非法空值、0、小数、负数或空格仍在前端阻断并显示中文可理解错误；不得静默修正用户输入决定。",
+    "恢复已有草稿后点击确认必须先 PATCH 200，再 POST confirm 200，并显示 Job 明确运行/终态提示；真实 SQLite fixture 刷新后计划/Job 状态持久化。",
+    "重复确认不产生第二个 Submission/Job；Viewer/Editor/Publisher 权限和价格、库存、发布决定边界不变。",
+    "补充前端纯合同测试与真实浏览器同形集成测试；仅生成一个 allowlist 提交，不访问真实渠道或生产运行态。"
+  ]
+}
