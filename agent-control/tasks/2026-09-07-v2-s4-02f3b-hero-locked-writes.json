@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-07-v2-s4-02f3b-hero-locked-writes",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02f3b-hero-locked-writes",
+  "objective": "为 SQLite Hero Version Repository 增加独立媒体 mutation 可复用的显式事务内 create/save/delete CAS 原语，保持既有 Product Apply 来源路径兼容。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/hero_repository.py",
+    "commerce-ops/tests/test_sqlite_hero_repository.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/media_mutation_ledger.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s402f3b-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402f3b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402f3b-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_sqlite_hero_repository.py commerce-ops/tests/test_media_hero.py commerce-ops/tests/test_media_mutation_schema.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、Hero Repository Port/领域状态机、migration 8/10 Hero DDL 与当前 repository；不得修改 schema、Application 或媒体账本。",
+    "增加 create_draft_locked(conn, version, source_hero_mutation_id=...)、save_locked(conn, previous, current)、delete_draft_locked(conn, previous) 或语义等价的明确实例方法；调用方连接必须已处于显式事务，方法不得 begin/commit/rollback/close、读时钟或读环境。",
+    "独立 create 必须只写 source_hero_mutation_id，source_mutation_id 为 NULL；在同事务内确认来源 media_mutations 行存在且 operation/action/product_key/object_id 与新 Hero 版本身份满足 migration 10 来源约束，并维持版本 ID、同商品 name_key、来源唯一性的稳定冲突分类。",
+    "save/delete 复用现有完整快照 CAS、状态转换、绑定替换和 DRAFT 删除规则；旧快照、版本不存在、终态非法或名称冲突全部 fail-closed，失败零残留。",
+    "既有 create_draft(version, source_mutation_id=...) 的 Product Apply 来源语义与公开结果保持完全兼容；既有 save/delete_draft 可委托事务原语，但不得放宽输入或错误合同。",
+    "测试覆盖独立 mutation 新建 DRAFT 与 bindings、save CAS、delete CAS、来源缺失/错商品/错 object/action/重复使用、事务回滚、非事务拒绝、两类来源 XOR、现有 public API 回归和严格读回；不读正式数据。",
+    "只生成一个 allowlist 提交，报告测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}

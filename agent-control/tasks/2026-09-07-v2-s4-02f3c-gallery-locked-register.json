@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-07-v2-s4-02f3c-gallery-locked-register",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02f3c-gallery-locked-register",
+  "objective": "为 SQLite Product Gallery Repository 增加可由统一媒体提交器复用的显式事务内登记原语，并保持现有 register API 兼容。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/gallery_repository.py",
+    "commerce-ops/tests/test_sqlite_gallery_repository.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/media_mutation_ledger.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s402f3c-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402f3c-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402f3c-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_sqlite_gallery_repository.py commerce-ops/tests/test_media_gallery_service.py commerce-ops/tests/test_media_gallery_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、ProductGalleryAsset/Repository Port、migration 9 Gallery DDL、SQLiteDatabase.transaction 和当前 repository；不得修改 schema、Application 或媒体账本。",
+    "增加 register_locked(conn, asset) 或语义等价的明确实例方法；要求 conn 当前处于显式事务，方法自身不得 begin/commit/rollback/close、读时钟或读环境。",
+    "事务内原语必须复用现有固定分支：既有关联 canonical 相同即返回既有行；内容事实冲突与关联事实冲突稳定区分；新 SHA 先写全局事实再写 Product 关联；跨 Product 同 SHA 只复用一致事实。",
+    "现有 register(asset) 继续作为独立事务 API，并委托同一事务内原语；既有返回、错误码、幂等与严格解码语义不得变化，不能保留两套漂移的登记逻辑。",
+    "非事务调用稳定拒绝；事务外异常整体回滚；IntegrityError 不解析 SQLite 正文，正常 BEGIN IMMEDIATE 路径依赖写前确定性探测关闭竞争窗口。",
+    "测试覆盖外部事务成功、外层异常零残留、原语不提交连接、同一/跨 Product 幂等与冲突、非事务拒绝、现有 public API 回归和损坏读取；不读正式数据。",
+    "只生成一个 allowlist 提交，报告测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}

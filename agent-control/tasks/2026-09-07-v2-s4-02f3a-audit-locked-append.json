@@ -1,0 +1,36 @@
+{
+  "task_id": "2026-09-07-v2-s4-02f3a-audit-locked-append",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02f3a-audit-locked-append",
+  "objective": "为 SQLite Audit Repository 增加可由媒体提交器复用的显式事务内 append 原语，并保持现有 append API 与错误合同兼容。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/audit/sqlite_repository.py",
+    "commerce-ops/tests/test_sqlite_audit_repository.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s402f3a-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402f3a-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402f3a-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_sqlite_audit_repository.py commerce-ops/tests/test_audit_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、AuditEvent 合同、migration 2 audit_events DDL、SQLiteDatabase.transaction 和现有 repository 测试；不得改变 Application 或 schema 合同。",
+    "增加明确命名的 append_locked(conn, event) 实例方法或等价公开事务内原语；要求 conn 当前处于显式事务，方法自身不得 begin/commit/rollback/close，也不得读取时钟或环境。",
+    "事务内原语必须复用与现有 append 完全相同的严格 AuditEvent 类型校验、canonical JSON 编码、敏感键防御和稳定错误；不得出现两套漂移的编码路径。",
+    "现有 append(event) 继续作为独立事务 API，并改为在 SQLiteDatabase.transaction 内委托同一事务原语；对既有调用者的成功值、重复 event_id 冲突和错误码不得变化。",
+    "BEGIN IMMEDIATE 下写前按 event_id 做确定性占用探测；重复一律稳定 ConflictError duplicate_event_id，不把重复当幂等重放，不解析 SQLite 错误正文；其他存储故障脱敏为既有 storage_failure。",
+    "测试覆盖非事务调用拒绝、外部事务成功、外层异常整体回滚、重复 ID、编码失败零写入、原语不提交连接、现有 append 回归及损坏读取；不读正式数据。",
+    "只生成一个 allowlist 提交，报告测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}
