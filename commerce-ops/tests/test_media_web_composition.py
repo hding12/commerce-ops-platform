@@ -1,11 +1,11 @@
-"""S4-02G1 Media Web 显式整组组合装配集成测试（create_app MediaApiServices 面）。
+"""S4-02G1/02H1 Media Web 显式整组组合装配集成测试（create_app MediaApiServices 面）。
 
 范围与边界（覆盖任务验收标准）：
 
-- 覆盖 S4-02G1 组合合同：``media_services`` 缺省 → 四组媒体 Router
-  （detail / gallery / hero query / hero actions）**整组不注册**，既有首页 / Intake /
-  健康检查与安全行为不变；合法注入 → 依次注册四个 Router、全部端点可达且统一经过
-  既有全局安全中间件。
+- 覆盖 S4-02G1/02H1 组合合同：``media_services`` 缺省 → 全部媒体 Router
+  （detail / gallery / hero query / hero actions / workspace）**整组不注册**，既有
+  首页 / Intake / 健康检查与安全行为不变；合法注入 → 依次注册五个 Router、全部
+  端点可达且统一经过既有全局安全中间件。
 - 非法组合（非 ``MediaApiServices``、任一字段为 None / 缺失 / 不满足相应 runtime
   Protocol）在 FastAPI 构造与任何 include_router/mount 之前由纯校验 fail-closed 抛
   稳定 ``ConfigurationError``，不产生部分注册 app；Intake 与 Media 两组独立可关闭 /
@@ -19,7 +19,8 @@
 
 说明：各媒体 Router 的逐项业务语义（解析 / 清洗 / 身份核验 / 投影脱敏 / 错误码）
 已有专属回归（test_media_detail_api / test_media_gallery_api / test_media_hero_api /
-test_media_hero_actions_api）；本模块只做组合层面断言，不重复逐项 API 语义。
+test_media_hero_actions_api / test_media_workspace_api）；本模块只做组合层面断言，
+不重复逐项 API 语义。
 """
 
 from __future__ import annotations
@@ -47,6 +48,12 @@ from commerce_ops.web import (
 from commerce_ops.web import __all__ as _WEB_ALL
 import commerce_ops.web.api as web_api
 from commerce_ops.web.api import __all__ as _API_ALL
+from commerce_ops.application.media.workspace_query_service import (
+    MediaWorkspaceMediaView,
+    MediaWorkspaceStyleView,
+    MediaWorkspaceVariantView,
+    MediaWorkspaceView,
+)
 # 字段 runtime Protocol 直接从具体 ``media_*`` 模块导入（不经 web.api 根公开）。
 from commerce_ops.web.api.media_detail import DetailMediaActionService
 from commerce_ops.web.api.media_gallery import (
@@ -55,6 +62,7 @@ from commerce_ops.web.api.media_gallery import (
 )
 from commerce_ops.web.api.media_hero import HeroQueryProtocol
 from commerce_ops.web.api.media_hero_actions import HeroMutationActionService
+from commerce_ops.web.api.media_workspace import WorkspaceQueryProtocol
 
 # ---------------------------------------------------------------------------
 # fixture 装载（tests/support 非包：用文件路径加载，供 Intake+Media 联合测试）
@@ -82,9 +90,42 @@ GALLERY_LIST = f"/api/v1/products/{KEY}/gallery"
 HERO_LIST = f"/api/v1/products/{KEY}/hero-versions"
 DETAIL_ACTIONS = f"/api/v1/products/{KEY}/detail-media/actions"
 HERO_ACTIONS = f"/api/v1/products/{KEY}/hero-versions/actions"
+MEDIA_WORKSPACE = f"/api/v1/products/{KEY}/media-workspace"
 
 
 # ================================================================= helpers
+
+
+def workspace_view() -> MediaWorkspaceView:
+    """组合测试用的合成合法工作区视图（含单个活动 Style/Variant + 一项详情图）。"""
+    style = MediaWorkspaceStyleView(
+        style_id="s-1",
+        style_key="DEFAULT",
+        name="Básico",
+        status="active",
+        variants=(
+            MediaWorkspaceVariantView(
+                variant_id="v-1",
+                variant_key="DEFAULT",
+                status="active",
+                detail_media=(
+                    MediaWorkspaceMediaView(sha256="0" * 64, filename="a.jpg"),
+                ),
+            ),
+        ),
+    )
+    return MediaWorkspaceView(
+        product_key=KEY,
+        product_name="Calzas rojas",
+        product_status="active",
+        product_type_key="leggings",
+        revision_id="rev-0001",
+        revision_number=1,
+        style_count=1,
+        variant_count=1,
+        active_variant_count=1,
+        styles=(style,),
+    )
 
 
 class FakeDetailAction:
@@ -150,6 +191,17 @@ class FakeHeroMutation:
         raise AssertionError("hero mutation fake should not be reached in composition tests")
 
 
+class FakeWorkspaceQuery:
+    """结构 conform ``WorkspaceQueryProtocol``（query 记录；返回合成合法视图）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[Any] = []
+
+    def query(self, product_key: object, context: object) -> Any:
+        self.calls.append((product_key, context))
+        return workspace_view()
+
+
 class Services:
     """结构 conform 的记录 fake 容器，供装配 ``MediaApiServices``。"""
 
@@ -159,6 +211,7 @@ class Services:
         self.query = FakeGalleryQuery()
         self.hero_query = FakeHeroQuery()
         self.hero_mutation = FakeHeroMutation()
+        self.workspace_query = FakeWorkspaceQuery()
 
     def bundle(self) -> MediaApiServices:
         return MediaApiServices(
@@ -167,6 +220,7 @@ class Services:
             gallery_query=self.query,
             hero_query=self.hero_query,
             hero_mutation=self.hero_mutation,
+            workspace_query=self.workspace_query,
         )
 
 
@@ -234,9 +288,10 @@ def test_default_create_app_registers_no_media_routes_and_keeps_base_behavior() 
         # 既有基础行为不变：健康探针 / 首页仍可用。
         assert client.get("/healthz").status_code == 200
         assert client.get("/").status_code == 200
-        # 四组媒体 Router 均未注册（GET/POST → 404，不发生半启用）。
+        # 全部媒体 Router 均未注册（GET/POST → 404，不发生半启用）。
         assert client.get(GALLERY_LIST).status_code == 404
         assert client.get(HERO_LIST).status_code == 404
+        assert client.get(MEDIA_WORKSPACE).status_code == 404
         # 写端点：合法身份 + 完整安全头后仍 404（先过门禁、路由不存在）。
         assert client.post(DETAIL_ACTIONS, json={}, headers=write_headers(app, "bob")).status_code == 404
         assert client.post(HERO_ACTIONS, json={}, headers=write_headers(app, "bob")).status_code == 404
@@ -245,7 +300,7 @@ def test_default_create_app_registers_no_media_routes_and_keeps_base_behavior() 
         assert anonymous.get("/").status_code in (401, 403)
 
 
-def test_media_services_registers_all_four_routers_reachable() -> None:
+def test_media_services_registers_all_five_routers_reachable() -> None:
     services = Services()
     app = build_app(media=services.bundle())
     with client_for(app, "alice") as client:  # Viewer 含 READ → 只读端点可达
@@ -259,8 +314,19 @@ def test_media_services_registers_all_four_routers_reachable() -> None:
         assert resp.status_code == 200
         assert resp.json() == {"data": []}
         assert len(services.hero_query.list_calls) == 1
+        # media workspace 可达：Viewer 读取 → {data: view.to_public()}（合成视图）。
+        resp = client.get(MEDIA_WORKSPACE)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert set(body) == {"data"}
+        assert body["data"]["product_key"] == KEY
+        assert body["data"]["styles"][0]["variants"][0]["detail_media"] == [
+            {"sha256": "0" * 64, "filename": "a.jpg"}]
+        assert len(services.workspace_query.calls) == 1
+        assert services.workspace_query.calls[0][0] == KEY
         # 非法 product_key（非 opaque 形状）→ 稳定 404（仍证明路由已注册、可达）。
         assert client.get("/api/v1/products/bad key/gallery").status_code == 404
+        assert client.get("/api/v1/products/bad key/media-workspace").status_code == 404
 
     # 写端点可达：合法安全头 + 非法载荷 → 路由已注册（稳定 4xx，非 404），且
     # 构造期零服务调用（载荷在解析层被拒，服务 fake 不触达）。
@@ -280,7 +346,6 @@ def test_media_services_registers_all_four_routers_reachable() -> None:
 
 def test_invalid_media_bundle_rejected_before_fastapi_construction() -> None:
     services = Services()
-    valid = services.bundle()
     # 1) 非 MediaApiServices 的鸭子对象（即使字段齐全）→ 拒绝。
     duck = SimpleNamespace(
         detail_action=services.detail,
@@ -288,34 +353,28 @@ def test_invalid_media_bundle_rejected_before_fastapi_construction() -> None:
         gallery_query=services.query,
         hero_query=services.hero_query,
         hero_mutation=services.hero_mutation,
+        workspace_query=services.workspace_query,
     )
     for bad in (object(), duck):
         with pytest.raises(ConfigurationError) as exc:
             build_app(media=bad)  # type: ignore[arg-type]
         assert exc.value.details["field"] == "media_services"
     # 2) MediaApiServices 实例但某字段为 None / 不满足 Protocol → 拒绝。
+    base = dict(
+        detail_action=services.detail,
+        gallery_upload=services.upload,
+        gallery_query=services.query,
+        hero_query=services.hero_query,
+        hero_mutation=services.hero_mutation,
+        workspace_query=services.workspace_query,
+    )
     cases: list[MediaApiServices] = [
-        MediaApiServices(
-            detail_action=None,  # type: ignore[arg-type]
-            gallery_upload=services.upload,
-            gallery_query=services.query,
-            hero_query=services.hero_query,
-            hero_mutation=services.hero_mutation,
-        ),
-        MediaApiServices(
-            detail_action=object(),  # type: ignore[arg-type]
-            gallery_upload=services.upload,
-            gallery_query=services.query,
-            hero_query=services.hero_query,
-            hero_mutation=services.hero_mutation,
-        ),
-        MediaApiServices(
-            detail_action=services.detail,
-            gallery_upload=services.upload,
-            gallery_query=services.query,
-            hero_query=services.hero_query,
-            hero_mutation=object(),  # type: ignore[arg-type]
-        ),
+        MediaApiServices(**{**base, "detail_action": None}),  # type: ignore[arg-type]
+        MediaApiServices(**{**base, "detail_action": object()}),  # type: ignore[arg-type]
+        MediaApiServices(**{**base, "hero_mutation": object()}),  # type: ignore[arg-type]
+        MediaApiServices(**{**base, "workspace_query": None}),  # type: ignore[arg-type]
+        MediaApiServices(**{**base, "workspace_query": object()}),  # type: ignore[arg-type]
+        MediaApiServices(**{**base, "workspace_query": services.detail}),  # type: ignore[arg-type]
     ]
     for bad in cases:
         with pytest.raises(ConfigurationError) as exc:
@@ -328,6 +387,7 @@ def test_invalid_media_bundle_rejected_before_fastapi_construction() -> None:
     assert isinstance(services.query, GalleryQueryService)
     assert isinstance(services.hero_query, HeroQueryProtocol)
     assert isinstance(services.hero_mutation, HeroMutationActionService)
+    assert isinstance(services.workspace_query, WorkspaceQueryProtocol)
 
 
 def test_invalid_media_rejected_even_when_intake_enabled() -> None:
@@ -367,10 +427,12 @@ def test_intake_and_media_enabled_together() -> None:
         # Media 整组注册可达（彼此不耦合）。
         assert client.get(GALLERY_LIST).status_code == 200
         assert client.get(HERO_LIST).status_code == 200
+        assert client.get(MEDIA_WORKSPACE).status_code == 200
         assert client.post(DETAIL_ACTIONS, json={}, headers=write_headers(app, "bob", idempotency="c-detail-1")).status_code == 400
         assert client.post(HERO_ACTIONS, json={}, headers=write_headers(app, "bob", idempotency="c-hero-1")).status_code == 400
     assert services.detail.calls == []
     assert services.hero_mutation.calls == []
+    assert len(services.workspace_query.calls) == 1
 
 
 # ==================================================== 既有安全门禁处理写端点
@@ -436,17 +498,21 @@ def test_export_surface_media_bundle_and_existing_intake_regression() -> None:
     assert getattr(web_api, "MediaApiServices", None) is not None
     # web 根同样只新增 MediaApiServices。
     assert "MediaApiServices" in _WEB_ALL
-    # 四个 Router 工厂与五个 runtime Protocol **不**经 web.api / web 根公开。
+    # 五个 Router 工厂与六个 runtime Protocol **不**经 web.api / web 根公开。
     non_exported = (
         "create_detail_media_router",
         "create_gallery_router",
         "create_hero_query_router",
         "create_hero_actions_router",
+        "create_workspace_router",
         "DetailMediaActionService",
         "GalleryUploadService",
         "GalleryQueryService",
         "HeroQueryProtocol",
         "HeroMutationActionService",
+        "WorkspaceQueryProtocol",
+        "MediaWorkspaceView",
+        "MediaWorkspaceQueryService",
     )
     for name in non_exported:
         assert name not in _API_ALL, name
@@ -458,11 +524,13 @@ def test_export_surface_media_bundle_and_existing_intake_regression() -> None:
         media_gallery,
         media_hero,
         media_hero_actions,
+        media_workspace,
     )
     assert "MediaApiServices" not in media_detail.__all__
     assert "MediaApiServices" not in media_gallery.__all__
     assert "MediaApiServices" not in media_hero.__all__
     assert "MediaApiServices" not in media_hero_actions.__all__
+    assert "MediaApiServices" not in media_workspace.__all__
     assert "create_detail_media_router" in media_detail.__all__
     assert "DetailMediaActionService" in media_detail.__all__
     assert "create_gallery_router" in media_gallery.__all__
@@ -472,9 +540,14 @@ def test_export_surface_media_bundle_and_existing_intake_regression() -> None:
     assert "HeroQueryProtocol" in media_hero.__all__
     assert "create_hero_actions_router" in media_hero_actions.__all__
     assert "HeroMutationActionService" in media_hero_actions.__all__
-    # ``web.api.media`` 模块自身只公开 MediaApiServices。
+    assert "create_workspace_router" in media_workspace.__all__
+    assert "WorkspaceQueryProtocol" in media_workspace.__all__
+    # ``web.api.media`` 模块自身只公开 MediaApiServices（含新增第六字段）。
     from commerce_ops.web.api import media as media_api_composition
     assert set(media_api_composition.__all__) == {"MediaApiServices"}
+    fields = [f.name for f in media_api_composition.MediaApiServices.__dataclass_fields__.values()]
+    assert fields == ["detail_action", "gallery_upload", "gallery_query",
+                      "hero_query", "hero_mutation", "workspace_query"]
     # 既有 Intake 公开名回归（新组合面不破坏它们）。
     for name in ("IntakeApiServices", "IntakeAiScheduler", "create_intake_router",
                  "project_session", "derive_intake_token"):

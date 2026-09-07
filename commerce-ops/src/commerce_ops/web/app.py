@@ -1,5 +1,5 @@
 """Web 应用工厂与安全中间件（S3-04A；S3-04D3 显式 Intake 组合装配；
-S4-02G1 显式 Media 整组组合装配）。
+S4-02G1 显式 Media 整组组合装配；S4-02H1 媒体工作区只读 Router 加入整组）。
 
 ``create_app`` 接受显式依赖/配置注入：角色解析器、CSRF secret、可信回环代理
 Host 集、允许 Host 集、CSRF 有效期与时钟。导入/构造**不读取生产数据、不写目录、
@@ -22,13 +22,13 @@ Intake（S3-04D3）：
   ``create_intake_router`` 的进程内线程调度器，其线程**只在实际 AI start 成功
   后**（``schedule``）创建，构造与 create_app 均无线程/网络副作用。
 
-Media（S4-02G1）：
-- ``media_services``（``MediaApiServices``）缺省为 None → 四组媒体 Router
-  （detail / gallery / hero query / hero actions）**整组不注册**，既有 Web 行为
-  不变。
+Media（S4-02G1/02H1）：
+- ``media_services``（``MediaApiServices``）缺省为 None → 全部媒体 Router
+  （detail / gallery / hero query / hero actions / workspace）**整组不注册**，
+  既有 Web 行为不变。
 - ``media_services`` 合法注入 → 依次注册 detail、gallery、hero query、hero
-  actions 四个 Router，所有端点统一经过既有全局安全中间件；五字段必须同时满足
-  各 Router 模块的 runtime Protocol。组合校验（纯函数
+  actions、workspace 五个 Router，所有端点统一经过既有全局安全中间件；六字段
+  必须同时满足各 Router 模块的 runtime Protocol。组合校验（纯函数
   ``_validate_media_composition``）同样在 **FastAPI 构造与任何 include_router /
   mount 之前**完成，非法 / 缺失 / 半组启用抛 ``ConfigurationError`` fail-closed。
 - Intake 与 Media 两组相互独立：可分别关闭、只启用一组或同时启用，彼此不耦合。
@@ -62,6 +62,10 @@ from .api.media_hero import HeroQueryProtocol, create_hero_query_router
 from .api.media_hero_actions import (
     HeroMutationActionService,
     create_hero_actions_router,
+)
+from .api.media_workspace import (
+    WorkspaceQueryProtocol,
+    create_workspace_router,
 )
 from .errors import register_error_handlers
 from .pages import STATIC_DIR
@@ -98,20 +102,21 @@ def _validate_collection(values: Any, label: str) -> None:
             )
 
 
-#: Media 组合包五字段 → 各 Router 模块 runtime Protocol 的校验映射。
+#: Media 组合包六字段 → 各 Router 模块 runtime Protocol 的校验映射。
 _MEDIA_FIELD_PROTOCOLS: tuple[tuple[str, type], ...] = (
     ("detail_action", DetailMediaActionService),
     ("gallery_upload", GalleryUploadService),
     ("gallery_query", GalleryQueryService),
     ("hero_query", HeroQueryProtocol),
     ("hero_mutation", HeroMutationActionService),
+    ("workspace_query", WorkspaceQueryProtocol),
 )
 
 
 def _validate_media_composition(
     media_services: MediaApiServices | None,
 ) -> None:
-    """S4-02G1：Media 整组组合校验（纯函数，零副作用）。
+    """S4-02G1/02H1：Media 整组组合校验（纯函数，零副作用）。
 
     必须在 FastAPI 构造与任何 ``include_router`` / ``mount`` **之前**调用：任何
     非法组合（非 ``MediaApiServices``、任一字段为 None / 缺失 / 不满足相应
@@ -225,12 +230,12 @@ def create_app(
       fail-closed；``intake_ai_scheduler`` 无 ``schedule`` 方法或
       ``intake_services`` 非 ``IntakeApiServices`` 同理拒绝。
 
-    ``media_services``（S4-02G1 可选注入）：
+    ``media_services``（S4-02G1/02H1 可选注入）：
 
-    - 缺省 → 四组媒体 Router 整组不注册（既有 Web 行为不变）。
-    - 合法注入 → 依次注册 detail / gallery / hero query / hero actions 四个
-      Router；任一字段非 ``MediaApiServices`` / 缺失 / 不满足相应 runtime
-      Protocol → ``ConfigurationError`` fail-closed。
+    - 缺省 → 全部媒体 Router 整组不注册（既有 Web 行为不变）。
+    - 合法注入 → 依次注册 detail / gallery / hero query / hero actions /
+      workspace 五个 Router；任一字段非 ``MediaApiServices`` / 缺失 / 不满足相应
+      runtime Protocol → ``ConfigurationError`` fail-closed。
 
     Intake 与 Media 两组彼此独立：可分别关闭、只启用一组或同时启用。全部组合
     校验由 ``_validate_intake_composition`` / ``_validate_media_composition`` 在
@@ -277,9 +282,10 @@ def create_app(
         app.include_router(intake_pages_router)
         app.include_router(create_intake_router(intake_services, ai_scheduler=intake_ai_scheduler))
 
-    # -- S4-02G1：Media 显式整组组合装配（校验已在 FastAPI 构造前完成） -----
-    # 进入本段即代表组合合法：四组媒体 Router 全部注册（detail → gallery →
-    # hero query → hero actions；不半启用），端点统一经过既有 SecurityMiddleware。
+    # -- S4-02G1/02H1：Media 显式整组组合装配（校验已在 FastAPI 构造前完成） --
+    # 进入本段即代表组合合法：全部媒体 Router 注册（detail → gallery →
+    # hero query → hero actions → workspace；不半启用），端点统一经过既有
+    # SecurityMiddleware。
     if media_services is not None:
         app.include_router(create_detail_media_router(media_services.detail_action))
         app.include_router(
@@ -290,4 +296,5 @@ def create_app(
         )
         app.include_router(create_hero_query_router(media_services.hero_query))
         app.include_router(create_hero_actions_router(media_services.hero_mutation))
+        app.include_router(create_workspace_router(media_services.workspace_query))
     return app
