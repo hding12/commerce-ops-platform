@@ -753,12 +753,32 @@ def test_reallocation_targets_reject_exceeding_on_hand() -> None:
     _assert_details(exc.value, "targets_exceed_on_hand", "steps")
 
 
-def test_reallocation_targets_reject_blocked_current_state() -> None:
+def test_reallocation_allowed_on_blocked_state_when_final_within_on_hand() -> None:
+    # 盘点/缩量后当前占用 20 > on_hand 15（BLOCKED）：渠道减量重分配是修复入口。
     rows = (_allocation(channel=_CHANNEL_A, confirmed=10, unknown=8), _allocation(channel=_CHANNEL_B, confirmed=2))
-    # 当前 20 > on_hand 15（BLOCKED）：重分配不是修复手段 → 拒绝
+    # 例一：纯减量（净 -6）→ 最终 14 ≤ 15，可通过。
+    validate_reallocation_targets(_plan(_step(_CHANNEL_A, -6)), rows, 15)
+    # 例二：先减后增（A -8 已确认恢复容量后再 B +3）→ 净 -5，最终 15 ≤ 15，可通过；
+    # 减量只来自 A 的 confirmed（10 ≥ 8），UNKNOWN(8) 未被触碰。
+    validate_reallocation_targets(_plan(_step(_CHANNEL_A, -8), _step(_CHANNEL_B, 3)), rows, 15)
+    # 例三：减量全部来自 confirmed（A 全量释放 10，不碰 UNKNOWN(8)），
+    # 再在剩余容量内增量 B +4 → 净 -6，最终 14 ≤ 15，可通过。
+    validate_reallocation_targets(_plan(_step(_CHANNEL_A, -10), _step(_CHANNEL_B, 4)), rows, 15)
+
+
+def test_reallocation_rejected_when_final_target_still_exceeds_on_hand() -> None:
+    rows = (_allocation(channel=_CHANNEL_A, confirmed=10, unknown=8), _allocation(channel=_CHANNEL_B, confirmed=2))
+    # 当前 20 > on_hand 15（BLOCKED），净减量不足：最终 20-3=17 仍 > 15 → 拒绝。
     with pytest.raises(InvalidStateError) as exc:
-        validate_reallocation_targets(_plan(_step(_CHANNEL_A, -5)), rows, 15)
-    _assert_details(exc.value, "current_over_allocated", "on_hand")
+        validate_reallocation_targets(_plan(_step(_CHANNEL_A, -3)), rows, 15)
+    _assert_details(exc.value, "targets_exceed_on_hand", "steps")
+    # 先减后增但净增（-5+6=+1）→ 最终 21 仍 > 15 → 拒绝。
+    with pytest.raises(InvalidStateError) as exc:
+        validate_reallocation_targets(_plan(_step(_CHANNEL_A, -5), _step(_CHANNEL_B, 6)), rows, 15)
+    _assert_details(exc.value, "targets_exceed_on_hand", "steps")
+    # 纯增量计划在 BLOCKED 下必然仍 > on_hand → 拒绝。
+    with pytest.raises(InvalidStateError):
+        validate_reallocation_targets(_plan(_step(_CHANNEL_B, 4)), rows, 15)
 
 
 def test_reallocation_decrease_may_not_reach_into_unknown() -> None:

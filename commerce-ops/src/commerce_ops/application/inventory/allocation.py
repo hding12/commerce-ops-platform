@@ -24,8 +24,9 @@
   on_hand / confirmed_allocated / unknown_exposure / remaining_publishable /
   shortage / blocked 六值。硬约束：**confirmed + unknown 不得因新发布/增量超过
   总库存**（``validate_publish_increment``，Repository 提交侧以乐观 CAS 复核）；
-  盘点造成超额时超额事实可保存并进入 ``blocked``（shortage>0），但此后任何新增/
-  增量占用一律拒绝，只能先修复总库存/降低数量。
+  盘点造成超额时超额事实可保存并进入 ``blocked``（shortage>0）；此后任何新增/
+  增量占用一律拒绝，**渠道减量/先减后增重分配是降低占用的修复入口**（重分配最终
+  confirmed+unknown 须回到 ≤ on_hand，见 ``validate_reallocation_targets``）。
 - 单渠道占用变更计划（``OccupancyChange``）在 **DRAFT / CONFIRMED / QUEUED**
   三个未生效状态**不占用**库存；取消未发送请求（这三态内取消）不产生占用。只有
   渠道平台确认成功后才按方向增加/减少本地 ``confirmed``（``apply_outcome``）；
@@ -34,8 +35,10 @@
   绝不自动释放）。FAILED → 占用零变化（失败保留原占用）。任何结果都不自动重发。
 - ``ReallocationPlan`` 限同一 ``internal_sku``、共享 ``operation_id``，携带
   **先减后增排序**的步骤（负 delta 全部在正 delta 之前）。批准时以当前占用与
-  总库存校验**目标合计不得超过总库存**，允许保留未分配库存（合计可小于
-  on_hand）。状态严格 DRAFT→APPROVED→DECREASING→INCREASING→SUCCEEDED，
+  总库存校验**重分配后占用合计不得超过总库存**，允许保留未分配库存（合计可小于
+  on_hand）；盘点造成当前已超额（BLOCKED）时，先减后增/纯减量计划是**允许的修复
+  入口**——只要重分配最终 confirmed+unknown ≤ on_hand，减量仍只来自 confirmed。
+  状态严格 DRAFT→APPROVED→DECREASING→INCREASING→SUCCEEDED，
   分支 UNKNOWN / FAILED / NEEDS_REVIEW。步骤**串行执行**（至多一个在途），
   只有渠道确认后才推进本地状态；减量 UNKNOWN **立即停止**，其余步骤不执行；
   失败步骤不改变原占用；任何路径不得凭空增加总量（增量只发生在对应已确认减量
@@ -288,7 +291,8 @@ class AvailabilitySnapshot:
       unknown, 0)``。
     - ``shortage``：缺口 = ``max(confirmed + unknown - on_hand, 0)``。
     - ``blocked``：``shortage > 0``（BLOCKED）。盘点/缩量造成超额时超额事实可保存
-      并进入 BLOCKED，但此后任何新增/增量占用一律拒绝。
+      并进入 BLOCKED；此后新增/增量占用一律拒绝，但**渠道减量（含先减后增重分配）
+      是允许的修复路径**（重分配后占用须回到 ≤ on_hand）。
 
     一致性不变量（构造器交叉校验，保证派生字段互相自洽）：``blocked`` 当且仅当
     ``shortage > 0``；``shortage == 0`` 时 ``remaining_publishable == on_hand -
@@ -361,7 +365,9 @@ def validate_publish_increment(
     ``InvalidStateError``（details ``{field: "increment", reason:
     "would_over_allocate"}``，不回显数值）。发布/占用的 Application Service 与
     Repository 提交（乐观 CAS 复核）共用本函数；**超额的存量事实**（如盘点后
-    总库存下降）由快照进入 BLOCKED，但后续任何增量在本函数处一律拒绝。
+    总库存下降）由快照进入 BLOCKED，但后续任何增量在本函数处一律拒绝；减量/
+    释放不经过本函数——走 ``validate_release_quantity`` 与重分配路径，是 BLOCKED
+    的修复入口。
     """
     on_hand_int = _require_int(on_hand, field="on_hand", minimum=0)
     confirmed_int = _require_int(confirmed_allocated, field="confirmed_allocated", minimum=0)
@@ -964,16 +970,23 @@ def validate_reallocation_targets(
 
     1. 行必须都属于计划 SKU 且 (sku, channel) 唯一（``InvalidArgumentError``，
        reason ``sku_mismatch``/``duplicate_channel``）。
-    2. 当前 confirmed+unknown 已超总库存（BLOCKED）→ reason ``current_over_allocated``：
-       重分配不是 BLOCKED 的修复手段（修复语义见 Service：增加总库存/降低数量/
-       取消计划），不允许在这种状态下批准/继续。
-    3. 每个受影响渠道必须已有占用行 → reason ``channel_not_allocated``。
-    4. 减量步骤不得伸入 UNKNOWN：释放量必须 ≤ 该行 confirmed（复用
+    2. 每个受影响渠道必须已有占用行 → reason ``channel_not_allocated``。
+    3. 减量步骤不得伸入 UNKNOWN：释放量必须 ≤ 该行 confirmed（复用
        ``validate_release_quantity``；reason ``unknown_not_releasable`` /
-       ``release_exceeds_allocation``）。
-    5. **目标合计不得超过总库存**（含未受影响渠道的既有占用与 UNKNOWN 暴露）：
-       ``当前全部行占用之和 + Σ步骤delta ≤ on_hand`` → 否则 reason
-       ``targets_exceed_on_hand``。合计小于总库存被允许（**允许保留未分配库存**）。
+       ``release_exceeds_allocation``）。UNKNOWN 暴露不是可释放库存。
+    4. **重分配后占用不得超过总库存**（含未受影响渠道的既有占用与 UNKNOWN
+       暴露）：``当前全部行占用之和 + Σ步骤delta ≤ on_hand`` → 否则 reason
+       ``targets_exceed_on_hand``。占用合计小于总库存被允许（**允许保留未分配
+       库存**）。
+
+    BLOCKED 语义：盘点/缩量导致当前占用已超总库存（shortage>0）时，**允许并优先
+    创建先减后增/纯减量重分配计划作为修复入口**——只要求重分配后（最终）
+    confirmed+unknown ≤ on_hand（第 4 条自然覆盖：净减量足以把占用拉回总库存内）。
+    减量仍只能来自 confirmed（UNKNOWN 不可释放，第 3 条）；步骤先减后增排序保证
+    任何增量都只发生在已确认减量恢复容量之后（步骤静态排序 + 执行期逐步骤确认，
+    见 ``record_reallocation_step_outcome``）。重分配后占用仍 > on_hand 的计划
+    （净减量不足）一律拒绝——与 BLOCKED 下新增/增量占用一律拒绝（
+    ``validate_publish_increment``）的语义一致。
 
     本函数是静态的“设计期”校验；执行期的每步确认仍由 Repository 乐观 CAS 复核
     同一硬约束，杜绝并发超分配。
@@ -984,12 +997,6 @@ def validate_reallocation_targets(
     rows = _clean_allocation_rows(current_allocations, internal_sku=plan.internal_sku)
     by_channel = {row.channel_account_key: row for row in rows}
     current_total = sum(row.total_exposure_quantity for row in rows)
-    if current_total > on_hand_int:
-        raise _state(
-            "on_hand",
-            "current_over_allocated",
-            "a reallocation plan is not allowed while the SKU is over-allocated (BLOCKED)",
-        )
     for step in plan.steps:
         row = by_channel.get(step.channel_account_key)
         if row is None:
