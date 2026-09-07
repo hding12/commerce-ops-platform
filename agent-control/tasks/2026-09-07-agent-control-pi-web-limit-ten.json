@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-07-agent-control-pi-web-limit-ten",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-agent-control-pi-web-limit-ten",
+  "objective": "将 pi-web 受控入口的批量任务上限从 6 提升到 10，使实际调度能力与根 AGENTS.md 已确认规则一致。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "agent-control/pi_web_task_runner.py",
+    "agent-control/tests/test_pi_web_task_runner.py"
+  ],
+  "forbidden_paths": [
+    "AGENTS.md",
+    "plans/**",
+    "commerce-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "python -m pytest -q agent-control/tests/test_pi_web_task_runner.py",
+    "scripts/agents/pi-web-task --help",
+    "scripts/agents/pi-web-task dispatch --help",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "统一把 MAX_TASKS 与所有用户可见 1..6 帮助/注释改为 10，不改变固定仓库、分支、pi-web 地址或删除安全边界。",
+    "测试证明批量 dispatch 最多 10 个任务可接受，第 11 个拒绝；status、inspect、follow-up、merge、cleanup 的批量上限继续统一由 MAX_TASKS 控制。",
+    "不通过复制条件或散落魔法数字实现上限；检查既有测试无回归。",
+    "仅生成一个 allowlist 提交；报告命令退出码、越界和敏感路径声明。"
+  ]
+}
