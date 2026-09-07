@@ -755,7 +755,9 @@ class MigrationTargetSqliteFilesGuard:
         )
 
     @staticmethod
-    def _require_zero_rows(conn: sqlite3.Connection, tables, message: str) -> None:
+    def _require_zero_rows(
+        conn: sqlite3.Connection, tables: tuple[str, ...], message: str
+    ) -> None:
         """任一给定业务表存在行 → 稳定 unknown_rows（NEW_EMPTY/MATCHING_RUN 共用）。"""
         for table in tables:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()

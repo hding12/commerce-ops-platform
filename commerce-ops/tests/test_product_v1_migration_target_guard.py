@@ -208,25 +208,30 @@ _MEDIA_TABLE_BY_KIND = {
 def _seed_media_family(db: SQLiteDatabase, kind: str) -> None:
     """向目标插入一条 migration 9/10 交互媒体族行（asset fact / gallery / mutation）。
 
-    使用裸连接：guard 只按行数判定零行不变量，种子无需满足祖先链（gallery 行
-    仍先插 facts 以满足引用；media_mutations 有 CHECK 约束，给全合法列即可）。
+    每种 kind 只写自己的那张表：facts case 只插 media_asset_facts、gallery case 只插
+    product_gallery_assets、mutations case 只插 media_mutations——这样守卫对目标表
+    zero-row 分支被**独立**触发，不会被更早遍历的其它表行提前截获（NEW_EMPTY 的
+    empty_tables 顺序中 media_asset_facts 排在 product_gallery_assets 之前）。裸
+    sqlite 连接默认 foreign_keys 关闭：gallery 行可不插 facts 父行即被接受；这是用于
+    隔离 guard 行计数分支的受控种子，不反映真实交互入库的引用完整写路径。
+    media_mutations 有 CHECK 约束，给全合法列即可。
     """
     conn = sqlite3.connect(db.path, autocommit=True)
     try:
-        if kind in ("facts", "gallery"):
+        if kind == "facts":
             conn.execute(
                 "INSERT INTO media_asset_facts (sha256, image_format, width,"
                 " height, byte_size, created_at) VALUES (?, 'png', 1, 1, 1, ?)",
                 ("a" * 64, _TS),
             )
-        if kind == "gallery":
+        elif kind == "gallery":
             conn.execute(
                 "INSERT INTO product_gallery_assets (product_key, sha256, basename,"
                 " created_by, created_at) VALUES ('cal-0001', ?, 'gallery.png',"
                 " 'media-bot', ?)",
                 ("a" * 64, _TS),
             )
-        if kind == "mutations":
+        elif kind == "mutations":
             conn.execute(
                 "INSERT INTO media_mutations (mutation_id, operation, action,"
                 " idempotency_key, request_fingerprint, actor, source, product_key,"
