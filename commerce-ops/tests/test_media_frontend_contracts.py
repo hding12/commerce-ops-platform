@@ -286,18 +286,16 @@ out.dimsNull = m.dimensionText(null);
 out.statusZh = { active: m.itemStatusZh("active"), archived: m.itemStatusZh("archived"),
                  unknown: m.itemStatusZh("mystery"), heroDraft: m.heroStatusZh("draft") };
 
-// ---- 管理缩略图 fallback ----
+// ---- 商品头缩略图（V2 10.4：只来自最近未归档 READY 版本的有效 Variant 绑定） ----
 // 1) 最近 updated_at 的 READY 版本中第一个活动 Variant 绑定（h-new 更新更晚）
-const coverNewest = m.coverPick({ view, versions: [readyOld, readyNew], gallery });
-// 只绑定归档样式变体（v-4）的 READY 不用于封面 → 落到详情图
+const coverNewest = m.coverPick({ view, versions: [readyOld, readyNew] });
+// 只绑定归档样式变体（v-4）的 READY：无有效活动绑定 → 占位（不回退详情图）
 const coverArchiveOnly = m.coverPick({
   view,
   versions: [{ ...readyNew, bindings: [{ variant_id: "v-4", sha256: SHA2 }] }],
-  gallery,
 });
-// 2) 无 READY 绑定 → 第一个活动 Variant 详情图第一项
-const coverDetail = m.coverPick({ view, versions: [], gallery: [] });
-// 无详情图商品的独立视图（活动变体 detail_media 为空）
+// 无 READY 版本（但商品有详情图 / 素材库）：一律占位，不回退
+const coverDetailOnly = m.coverPick({ view, versions: [] });
 const noDetailView = {
   product_key: "p", styles: [
     { style_id: "s", style_key: "sk", name: "S", status: "active",
@@ -307,13 +305,11 @@ const noDetailView = {
       ] },
   ],
 };
-// 3) 无详情图 → Gallery 第一项
-const coverGallery = m.coverPick({
-  view: noDetailView, versions: [], gallery: [gallery[1]],
+const coverGalleryOnly = m.coverPick({
+  view: noDetailView, versions: [],
 });
-// 4) 全部缺失 → 中文占位
-const coverNone = m.coverPick({ view: { styles: [] }, versions: [], gallery: [] });
-// 详情图优先于 Gallery；READY 绑定优先于详情图（同一含详情视图下对比）
+const coverNone = m.coverPick({ view: { styles: [] }, versions: [] });
+// 存在 READY 有效绑定时：即使详情图 / Gallery 存在也只取 READY 绑定
 const detailView = {
   product_key: "p", styles: [
     { style_id: "s", style_key: "sk", name: "S", status: "active",
@@ -324,17 +320,45 @@ const detailView = {
       ] },
   ],
 };
+const coverReadyWithActive = m.coverPick({ view: detailView, versions:
+  [{ ...readyOld, bindings: [{ variant_id: "v1", sha256: SHA9 }] }] });
+const coverReadyNoBinding = m.coverPick({ view: detailView, versions:
+  [{ ...readyOld, bindings: [] }] });
 out.cover = {
   heroNewest: coverNewest,
-  heroOnlyArchiveStyle: coverArchiveOnly,
-  detailFallback: coverDetail,
-  galleryFallback: coverGallery,
+  heroArchiveVariantOnly: coverArchiveOnly,
+  detailOnly: coverDetailOnly,
+  galleryOnly: coverGalleryOnly,
   none: coverNone,
-  detailBeatsGallery: m.coverPick({ view: detailView, versions: [],
-    gallery: [gallery[1]] }).kind === "detail",
-  readyBeatsDetail: m.coverPick({ view: detailView, versions:
-    [{ ...readyOld, bindings: [{ variant_id: "v1", sha256: SHA9 }] }],
-    gallery: [gallery[1]] }).kind === "hero",
+  readyWithActive: { kind: coverReadyWithActive.kind,
+    sha256: coverReadyWithActive.sha256 },
+  readyNoBinding: { kind: coverReadyNoBinding.kind,
+    sha256: coverReadyNoBinding.sha256 },
+};
+
+// ---- 乐观移动：按 sha 重组 detail_media（filename 跟随 sha，不按旧下标错配） ----
+const optimisticView = {
+  product_key: "p", styles: [
+    { style_id: "s", style_key: "sk", name: "S", status: "active",
+      variants: [
+        { variant_id: "v1", variant_key: "k1", status: "active",
+          dimensions: {}, internal_sku: null,
+          detail_media: [
+            { sha256: SHA1, filename: "a.png" },
+            { sha256: SHA2, filename: "b.png" },
+            { sha256: SHA3, filename: "c.png" },
+            { sha256: SHA1, filename: "a.png" }, // 重复引用同一 sha
+          ] },
+      ] },
+  ],
+};
+out.optimistic = {
+  moved: m.optimisticViewFor(optimisticView, "v1",
+    [SHA3, SHA1, SHA2, SHA1]).styles[0].variants[0].detail_media,
+  untouched: m.optimisticViewFor(optimisticView, "other-v", [SHA1])
+    .styles[0].variants[0].detail_media.length,
+  unknownSha: m.optimisticViewFor(optimisticView, "v1",
+    [SHA3, "04" + "0".repeat(62)]).styles[0].variants[0].detail_media,
 };
 
 // ---- 诊断派生 ----
@@ -755,26 +779,45 @@ def test_js_active_variants_dimension_and_status(facts: dict[str, Any]) -> None:
     assert zh["heroDraft"] == "草稿"
 
 
-def test_js_cover_fallback_order(facts: dict[str, Any]) -> None:
+def test_js_cover_only_ready_binding(facts: dict[str, Any]) -> None:
+    """V2 10.4：商品头缩略图只来自最近未归档 READY 版本的有效活动 Variant 绑定；
+    无可用版本显示占位，不回退详情图 / Gallery。"""
     cover = facts["cover"]
     # 1) 最近 updated_at 的 READY 版本中第一个活动 Variant 绑定
     assert cover["heroNewest"]["kind"] == "hero"
-    assert cover["heroNewest"]["sha256"] == "02" + "0" * 62   # 新版 h-new 第一个活动绑定
-    # 只绑定归档样式变体（v-4）的 READY 不用于封面
-    assert cover["heroOnlyArchiveStyle"]["kind"] == "detail"
-    # 2) 无 READY 绑定 → 第一个活动 Variant 详情图第一项
-    assert cover["detailFallback"]["kind"] == "detail"
-    assert cover["detailFallback"]["sha256"] == "01" + "0" * 62
-    # 3) 无详情图 → Gallery 第一项
-    assert cover["galleryFallback"]["kind"] == "gallery"
-    assert cover["galleryFallback"]["sha256"] == "02" + "0" * 62
-    # 4) 全部缺失 → 中文占位（只用于后台识别）
+    assert cover["heroNewest"]["sha256"] == "02" + "0" * 62   # 新版 h-new 首个活动绑定
+    # READY 只绑定归档样式变体（v-4）→ 无有效绑定：占位（不回退详情图）
+    assert cover["heroArchiveVariantOnly"]["kind"] == "none"
+    assert cover["heroArchiveVariantOnly"]["sha256"] is None
+    # 无 READY 版本，即使商品有详情图 / Gallery → 占位（不回退）
+    assert cover["detailOnly"]["kind"] == "none"
+    assert cover["detailOnly"]["sha256"] is None
+    assert cover["galleryOnly"]["kind"] == "none"
+    assert cover["galleryOnly"]["sha256"] is None
+    # 空商品 / 无版本 → 中文占位（只用于后台识别）
     assert cover["none"]["kind"] == "none"
-    assert cover["none"]["placeholder"] == "暂无图片"
+    assert cover["none"]["placeholder"] == "暂无可用主图"
     assert cover["none"]["sha256"] is None
-    # 详情图优先于 Gallery；READY 绑定优先于详情图
-    assert cover["detailBeatsGallery"] is True
-    assert cover["readyBeatsDetail"] is True
+    # 存在 READY 有效绑定时只取该绑定；无绑定的 READY 即使有详情图也占位
+    assert cover["readyWithActive"] == {"kind": "hero",
+                                        "sha256": "09" + "0" * 62}
+    assert cover["readyNoBinding"] == {"kind": "none", "sha256": None}
+
+
+def test_js_optimistic_move_keeps_sha_filename_mapping(facts: dict[str, Any]) -> None:
+    """乐观重排按 sha 重组 detail_media：filename 跟随 sha，不按旧下标错配；
+    其它变体不受影响；列表外的 sha 安全补 null。"""
+    moved = facts["optimistic"]["moved"]
+    # 旧序 [a(SHA1), b(SHA2), c(SHA3), a(SHA1)] → 新序 [SHA3, SHA1, SHA2, SHA1]
+    assert moved == [
+        {"sha256": "03" + "0" * 62, "filename": "c.png"},
+        {"sha256": "01" + "0" * 62, "filename": "a.png"},
+        {"sha256": "02" + "0" * 62, "filename": "b.png"},
+        {"sha256": "01" + "0" * 62, "filename": "a.png"},
+    ]
+    assert facts["optimistic"]["untouched"] == 4   # 其它变体保持原状
+    unknown = facts["optimistic"]["unknownSha"]
+    assert unknown[1] == {"sha256": "04" + "0" * 62, "filename": None}
 
 
 def test_js_diagnostics_derivation(facts: dict[str, Any]) -> None:

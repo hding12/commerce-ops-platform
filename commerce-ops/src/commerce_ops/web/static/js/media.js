@@ -315,13 +315,10 @@ export function variantLabel(v, style) {
   return styleName ? `${styleName} / ${base}` : base;
 }
 
-//: 管理缩略图 fallback（只用于后台识别，不写回）：
-//:   1) 最近 updated_at 的非 ARCHIVED READY 版本中第一个活动 Variant 绑定；
-//:   2) 第一个活动 Variant 的详情图第一项；
-//:   3) Gallery 第一项；
-//:   4) 中文占位。
-//: 返回 {kind, sha256, label, placeholder}；kind ∈ hero|detail|gallery|none。
-export function coverPick({ view, versions, gallery }) {
+//: 商品头缩略图（V2 10.4；只用于后台识别，不写回）：只取最近 updated_at 的
+//: 未归档 READY 版本中第一个有效活动 Variant 绑定；无可用 READY 绑定 →
+//: 中文占位图。不回退详情图 / Gallery。
+export function coverPick({ view, versions }) {
   const actives = activeVariantsOf(view);
   const activeIds = new Set(actives.map((v) => v.variant_id));
   const heroList = Array.isArray(versions) ? versions : [];
@@ -343,27 +340,8 @@ export function coverPick({ view, versions, gallery }) {
       }
     }
   }
-  const firstWithMedia = actives.find(
-    (v) => Array.isArray(v.detail_media) && v.detail_media.length > 0
-      && v.detail_media[0] && typeof v.detail_media[0] === "object"
-      && isSha256(v.detail_media[0].sha256));
-  if (firstWithMedia) {
-    return {
-      kind: "detail",
-      sha256: firstWithMedia.detail_media[0].sha256,
-      label: `${firstWithMedia.label} 详情图`,
-      placeholder: "",
-    };
-  }
-  const assets = Array.isArray(gallery) ? gallery : [];
-  const first = assets.find(
-    (a) => a && typeof a === "object" && isSha256(a.sha256));
-  if (first) {
-    return { kind: "gallery", sha256: first.sha256, label: "素材库图片",
-             placeholder: "" };
-  }
-  return { kind: "none", sha256: null, label: "暂无图片",
-           placeholder: "暂无图片" };
+  return { kind: "none", sha256: null, label: "暂无可用主图",
+           placeholder: "暂无可用主图" };
 }
 
 //: Hero 版本按状态允许的动作（READY / ARCHIVED 只读；READY 只可克隆 / 归档）。
@@ -884,7 +862,7 @@ function renderCover() {
   const coverEl = document.getElementById("product-cover");
   if (!coverEl) return;
   const cover = coverPick({
-    view: state.view, versions: state.hero, gallery: state.gallery,
+    view: state.view, versions: state.hero,
   });
   if (coverEl.tagName === "IMG") {
     if (cover.sha256) {
@@ -1199,7 +1177,7 @@ function renderDetailList(listEl, variant) {
       if (moveNoop(fromIndex, toIndex)) return; // 快速松手 / 实际无换位：不写
       const snapshot = current.slice();
       const optimistic = arrayMove(current, fromIndex, toIndex);
-      state.view = optimisticViewFor(state, variant.variant_id, optimistic);
+      state.view = optimisticViewFor(state.view, variant.variant_id, optimistic);
       renderDetailPanel();
       try {
         await postDetailAction("move", {
@@ -1209,7 +1187,7 @@ function renderDetailList(listEl, variant) {
         });
       } catch (err) {
         // 仅动作失败才完整回滚到原快照；回滚后与最新服务端状态一致。
-        state.view = optimisticViewFor(state, variant.variant_id, snapshot);
+        state.view = optimisticViewFor(state.view, variant.variant_id, snapshot);
         renderDetailPanel();
         alertError(`调整详情图顺序失败：${err.message}`);
         throw err;
@@ -1307,21 +1285,34 @@ function renderDetailList(listEl, variant) {
   listEl.append(marker);
 }
 
-//: 用新有序 sha 数组覆盖 state.view 中指定变体的详情图（乐观显示 / 回滚共用）。
-function optimisticViewFor(stateNow, variantId, shas) {
-  const styles = (stateNow.view.styles || []).map((style) => {
-    const variants = (style.variants || []).map((v) => {
-      if (v.variant_id !== variantId) return v;
-      const detailMedia = shas.map((sha, idx) => {
-        const old = Array.isArray(v.detail_media) ? v.detail_media[idx] : null;
-        return { sha256: sha, filename: old && old.filename != null
-          ? old.filename : null };
-      });
-      return { ...v, detail_media: detailMedia };
+//: 用新有序 sha 数组生成指定变体的详情图视图（乐观显示 / 回滚共用；入参为纯
+//: media-workspace view，不含模块运行态）。元数据（filename 等）按 sha 建立映射后
+//: 重组，保证乐观态 sha ↔ filename 对应，移动后不出现“新顺序配旧文件名”错位。
+//: 导出供 Node 定向测试。
+export function optimisticViewFor(view, variantId, shas) {
+  const styles = (view && Array.isArray(view.styles) ? view.styles : [])
+    .map((style) => {
+      const variants = (Array.isArray(style.variants) ? style.variants : [])
+        .map((v) => {
+          if (v.variant_id !== variantId) return v;
+          const metaBySha = new Map();
+          for (const item of (Array.isArray(v.detail_media)
+            ? v.detail_media : [])) {
+            if (!item || typeof item !== "object") continue;
+            if (typeof item.sha256 === "string" && !metaBySha.has(item.sha256)) {
+              metaBySha.set(item.sha256, item);
+            }
+          }
+          const detailMedia = shas.map((sha) => {
+            const meta = metaBySha.get(sha);
+            return { sha256: sha, filename: meta
+              && typeof meta.filename === "string" ? meta.filename : null };
+          });
+          return { ...v, detail_media: detailMedia };
+        });
+      return { ...style, variants };
     });
-    return { ...style, variants };
-  });
-  return { ...stateNow.view, styles };
+  return { ...(view || {}), styles };
 }
 
 /* ---------------------------------------------------------------------------
