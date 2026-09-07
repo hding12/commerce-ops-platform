@@ -4,7 +4,7 @@
 >
 > 本计划负责实施顺序、任务边界和验收门禁，不改变权威设计。与 V2 冲突的旧 Pi 计划及旧 Task 12/13/14 执行说明由本计划覆盖，但历史文件保留供审计。
 >
-> 执行原则：Pi-web 启动的 Pi + `deepseek-v4-flash` 隔离 Session 负责边界明确的实现；Luna 只做简单只读核对和辅助测试；Codex 负责合同、风险、补丁审查、浏览器验证和最终验收。当前 Pi 并发上限为 6；可解耦任务按互斥写集直接并行，同一合同、migration、schema、模板或兼容入口设置串行屏障。
+> 执行原则：Pi-web 启动的 Pi + `deepseek-v4-flash` 隔离 Session 负责边界明确的实现；Luna 只做简单只读核对和辅助测试；Codex 负责合同、风险、补丁审查、浏览器验证和最终验收。当前 Pi 并发上限为 10；可解耦任务按互斥写集直接并行，同一合同、migration、schema、模板或兼容入口设置串行屏障。
 >
 > 全局进度：以 `plans/evidence/v2-global-progress.md` 为唯一进度台账。只有 Codex 严格验收并合入主线的子项才计为完成，Pi Session 显示完成不等于项目完成。
 
@@ -440,4 +440,4 @@ Stage 7 Barrier 即 V2 最终验收：任何一项不通过，不执行 `enable-
 
 ## 12. 立即下一步
 
-Stage 0 至 Stage 4 已通过 Codex 严格验收，累计 Stage Gate 能力进度为 62.5%（5/8 阶段通过 Barrier）；顶层子项 26/39。Stage 4 Barrier 已通过，验收证据见 `plans/evidence/v2-global-progress.md` §6：commerce-ops `4638 passed`、product-core 媒体核心 `131 passed`、安全扫描 `49 passed`；真实浏览器完成详情图短拖/快速松手/跨卡片/顶部手柄/刷新持久化/选文件立即替换/失败回滚/应用到全部 Variant，并验证主图命名版本与 Viewer/Editor 权限。首次平台全量测试曾因 intake 集成栈硬编码迁移 1-8 出现 9 个失败（其余 4629 通过）；修复为从权威迁移注册表派生迁移期望后，9 个定向与 4638 全量通过，属基线口径修正而非业务行为回归。下一步为 S5-01 库存/成本领域（Stage 5 总库存、采购成本与渠道分配开始，S5-02/S5-03 待其冻结后按串行屏障推进）；AI 仍不得直接修改正式商品、成本、价格、库存或发布决定。
+Stage 0 至 Stage 5 已通过 Codex 严格验收，累计 Stage Gate 能力进度为 75%（6/8 阶段通过 Barrier）；顶层子项 33/39。Stage 5（总库存、采购成本与渠道分配）Barrier 已通过，验收证据见 `plans/evidence/v2-global-progress.md` §7：平台全量 `5581 passed / 4 skipped`、安全扫描 `49 passed`；真实浏览器完成入库/成本/盘点/重分配主链路、BLOCKED 剩余量与修复入口及 Viewer/Editor 权限。首次平台全量曾因 migration 10/12 旧尾版本断言、migration 13 目标 guard 与新渠道 path 依赖测试基线等三处基线出现 78 个失败（属基线口径修正，非库存行为回归），修复后 5581 全绿。当前进入 Stage 6 渠道运营（S6-01 合同、S6-02 Mercado、S6-03 Paris、S6-04 Repository/Worker 已完成），下一步为完成 S6-05 渠道页面真实浏览器组合，随后由 Codex 做双 Adapter/fake server/浏览器/全量回归的 Stage 6 Barrier 验收；Stage 6 Barrier 通过前 Stage Gate 不累计至 87.5%。AI 仍不得直接修改正式商品、成本、价格、库存或发布决定。

@@ -6,11 +6,11 @@
 
 ## 1. 全局摘要
 
-- Stage Gate 能力进度：`62.5%`（5/8 阶段通过 Barrier）。Stage 0、Stage 1、Stage 2、Stage 3、Stage 4 已完整通过阶段 Barrier；当前进入 Stage 5。百分比按已过阶段累计，不因单个子项完成而虚增。
-- 子项进度：`26/39`。
-- 当前阶段：Stage 5 库存与成本，`0/3`，开始（Stage 4 Barrier 已通过；S5-01 库存/成本领域待启动）。
-- 当前执行波次：S4-02 媒体 Application/API 与 S4-03 中文图片管理页均已收口，Stage 4 Barrier 已通过；下一步为 S5-01 库存/成本领域。
-- 并发策略：上限 6 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
+- Stage Gate 能力进度：`75%`（6/8 阶段通过 Barrier）。Stage 0 至 Stage 5 已完整通过阶段 Barrier（Git 与安全基线、统一平台内核、商品模型/迁移器、Web 入库与远端 AI、图片管理、库存与成本/渠道分配）；当前进入 Stage 6 渠道运营。百分比按已过阶段累计，不因单个子项完成而虚增；Stage 6 Barrier 尚未通过，不提升至 87.5%。
+- 子项进度：`33/39`。
+- 当前阶段：Stage 6 渠道运营，`4/5`，进行中（S6-01 合同、S6-02 Mercado、S6-03 Paris、S6-04 Repository/Worker 已完成；S6-05 页面与真实组合进行中）。
+- 当前执行波次：Stage 5 库存/成本 Barrier 已通过；S6-01 至 S6-04 已收口，S6-05A/A1/B 已落页面壳与 JSON API；下一步为完成 S6-05 页面真实浏览器组合并进入 Stage 6 Barrier。
+- 并发策略：上限 10 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
 
@@ -21,8 +21,8 @@
 | 2 | 商品模型与迁移器 | 4 | 4 | 已通过 Barrier | 无 |
 | 3 | 商品入库与 AI | 4 | 4 | 已通过 Barrier | 无 |
 | 4 | 图片管理 | 3 | 3 | 已通过 Barrier | 无 |
-| 5 | 库存与成本 | 3 | 0 | 开始 | 下一步 S5-01 库存/成本领域 |
-| 6 | 渠道运营 | 5 | 0 | 未开始 | S6-01，等待 Stage 5 Barrier |
+| 5 | 库存与成本 | 3 | 3 | 已通过 Barrier | 无 |
+| 6 | 渠道运营 | 5 | 4 | 进行中 | 下一步 S6-05 页面与真实组合（随后 Stage 6 Barrier） |
 | 7 | 上线、迁移与整版验收 | 5 | 0 | 未开始 | S7-01，等待 Stage 6 Barrier |
 
 Stage 0 和 Stage 1 的子项数量已经冻结。Stage 2 至 Stage 7 的数量是当前实施计划规划值；进入对应 Stage 前可按互斥写集继续细分，细分后同步修订总数与分母，不追溯伪造历史进度。
@@ -93,9 +93,32 @@ Stage 4 Barrier（2026-09-07）已通过，证据：
 - 真实浏览器验收完成：详情图**短拖**、**快速松手**、**跨卡片**、**顶部手柄**拖拽、**刷新后持久化**、**选文件立即替换**、**失败回滚**与**应用到全部 Variant**；并验证主图**命名版本**（READY 后仅克隆、命名规则）与 **Viewer/Editor 权限**（Viewer 主图写动作按 canWrite 门禁不可用，Editor 可编辑）。
 - 首次平台全量测试曾因 intake 集成栈将迁移期望**硬编码为 1-8**（而 S4-02 新增媒体迁移 9/10）出现 **9 个失败**（其余 `4629` 通过）；修复为从权威迁移注册表派生迁移期望（`eaa83d7` 为代表）后，**9 个定向**与 **4638 全量**通过。属基线口径修正，**非业务行为回归**。
 
-> Stage 4 Barrier 已单独通过，Stage Gate 累计为 62.5%（5/8）。Stage 5 子项尚未计入完成；百分比按已过阶段累计，不因 Stage 5 子项启动而增加。
+## 7. Stage 5 明细
 
-## 7. 更新规则
+| 子项 | 内容 | 状态 | 验收证据 |
+| --- | --- | --- | --- |
+| S5-01 | 库存/采购成本领域（SKU 级总库存流水与余额、CLP 整数、成本 NULL 语义、不可覆盖历史） | 已完成 | 冻结合同 `2dcdb65`、Codex 修正 `bee0cb4`；S5-01B 统一 SQLite ledger/余额/采购成本 `1329243`；S5-01C Query/Command 服务 `b226b7c` |
+| S5-02 | 渠道分配/占用与错误重分配（先减后增、共享操作号可对账、UNKNOWN/NEEDS_REVIEW、不凭空增加总量） | 已完成 | S5-02A 冻结合同 `08f9486`、BLOCKED 修复入口 `1398158`；S5-02B 统一 SQLite `0b37e04`；S5-02C availability 与安全重分配服务 `4c336c4` |
+| S5-03 | 库存与成本 API/中文页面组合（缩略图、总量、可分配、账号占用、成本历史、BLOCKED 提示） | 已完成 | S5-03A JSON API `609d08a`/`1a75971`；movements 只读窄面与有界 limit `14c4051`/`a8e6999`/`b3eb0f4`；S5-03B 页面 `1de81a4`/`4d6fc2e`；S5-03C 组合入 create_app + 浏览器 fixture `94a3ab7` |
+
+Stage 5 Barrier（2026-09-07）已通过，证据：
+- 平台全量 `5581 passed / 4 skipped`；安全扫描 `49 passed`。
+- 真实浏览器验收完成：入库/成本/盘点/重分配主链路、**BLOCKED** 剩余量与修复入口、Viewer/Editor 权限。
+- 首次平台全量曾出现 **78 个失败**，归因为三处基线而非库存行为回归：migration 10/12 旧尾版本断言沿用旧全局迁移尾（`94d8e97`/`ee406a7`）、migration 13 目标 guard 未适配完整新 schema（S6-04G repair `e2119d9`）、以及新渠道 path 依赖测试基线（S6-03D `5819c8f` 等）。修复后 5581 全绿。
+
+## 8. Stage 6 明细
+
+| 子项 | 内容 | 状态 | 验收证据 |
+| --- | --- | --- | --- |
+| S6-01 | Channel Application 合同（Channel Port、错误分类、状态机、payload hash、平台 gate 与响应脱敏纯合同） | 已完成 | 冻结纯合同 `b824b5a`；AI 辅助范围收敛 `dc54069`（Codex 冻结决策） |
+| S6-02 | Mercado Adapter | 已完成 | Mercado Libre V2 ChannelAdapter `b5dc493`；历史失败人工整理为确定性校验与 fixtures 已冻结 |
+| S6-03 | Paris Adapter | 已完成 | Paris/Cencosud V2 adapter `2ddf03f`；Paris 独立性修正 `97c184a`；显式 ChannelAdapter 桥 `a37e754`/`558b4ba`；单向本地 path 依赖合同 `5819c8f` |
+| S6-04 | Repository/Worker | 已完成 | migration 13 + 统一 SQLite Repository `3fec4f9`、敏感键 fail-closed `c4ff82d`；Worker 执行环与原子 finalize `e66a99e`/`15a3e6b`；ChannelStore Port 接通 migration 12/13 `624d25b`；v13 目标 guard 修复 `e2119d9` |
+| S6-05 | 渠道页面与真实组合 | 进行中 | JSON API `bcd1431`；账号级窄读 `40b7de7`；三级页面壳与 Listing Plan 四步向导前端合同 `61fbd9f`；去重 channel preflight 读 `0bbc9dd` |
+
+Stage 6 Barrier 尚未通过：S6-05 真实浏览器组合（双 Adapter/fake server、浏览器、全量 Barrier）完成后 Stage Gate 才累计至 87.5%。
+
+## 9. 更新规则
 
 1. 启动 Session 只更新“当前执行波次”，不增加完成数。
 2. 代理输出后先检查 allowlist、补丁、测试、敏感边界和不变量，再决定是否合入。

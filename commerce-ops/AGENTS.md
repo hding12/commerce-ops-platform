@@ -13,7 +13,7 @@
 - 本目录是 V2 **平台组合根（模块化单体）**：统一 Application Layer / Infrastructure / Web / CLI / Worker / Adapters（V2 2.1、实施计划 1.2）。直接导入各包（product-core / product-ingest / 渠道包），不经 shell 调旧 CLI。
 - Web / CLI / Worker 三个入口共用同一套 Application 校验、Mutation、Revision、审计、幂等逻辑，均不得直接操作 Repository、product.json 或平台 API（V2 2.2）。
 - 分层总览：Browser → Caddy（Basic Auth + 覆盖身份 Header）→ FastAPI（仅监听 127.0.0.1）→ Authorization → Application Layer → Product/Channel/AI Service → Domain / Adapter / Model Provider → Files + SQLite。
-- 阶段状态：Stage 0 至 Stage 4 已完整通过 Codex 严格验收（统一平台内核、商品模型/非破坏迁移、Web 商品入库与远端 AI、图片管理均合入 `main` 并过 Barrier）；下一阶段为 Stage 5 库存/成本（总库存、采购成本、渠道分配），随后 Stage 6 渠道运营。逐阶段子项进度与验收证据以根目录 `plans/evidence/v2-global-progress.md` 为唯一台账；Stage 1-3 各 Application/Infrastructure 子系统已落地实现（mutation/journal、全局锁、审计/维护门禁、Files+SQLite 等）及冻结合同见下方 §2-§5 与 `plans/` 计划，不在此重复。正式数据全量迁移、Admin `enable-writes` 与渠道生产写仍属 Stage 7 及受生产写门禁约束，尚未执行。
+- 阶段状态：Stage 0 至 Stage 5 已完整通过 Codex 严格验收（统一平台内核、商品模型/非破坏迁移、Web 商品入库与远端 AI、图片管理、库存与成本/渠道分配均合入 `main` 并过 Barrier）；当前进入 Stage 6 渠道运营（S6-01 合同、S6-02 Mercado、S6-03 Paris、S6-04 Repository/Worker 已完成，S6-05 页面与真实组合进行中），Stage 6 Barrier 尚未通过。逐阶段子项进度与验收证据以根目录 `plans/evidence/v2-global-progress.md` 为唯一台账；Stage 1-5 各 Application/Infrastructure 子系统已落地实现（mutation/journal、全局锁、审计/维护门禁、Files+SQLite、库存 ledger 等）及冻结合同见下方 §2-§5 与 `plans/` 计划，不在此重复。正式数据全量迁移、Admin `enable-writes` 与渠道生产写仍属 Stage 7 及受生产写门禁约束，尚未执行。
 
 ## 2. 目录形态与阶段状态
 
