@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-07-v2-s4-02b4-hero-idempotency-preflight",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02b4-hero-idempotency-preflight",
+  "objective": "为 Hero 八动作补齐门禁后的幂等预检与不含系统时间的规范请求指纹，使 promote/archive/delete 等成功请求可在状态变化后稳定重放。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/media/hero_service.py",
+    "commerce-ops/tests/test_media_hero_service.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/application/contracts/**",
+    "commerce-ops/src/commerce_ops/application/media/hero.py",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s402b4-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402b4-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402b4-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_media_hero_service.py commerce-ops/tests/test_media_hero_actions_api.py commerce-ops/tests/test_media_hero_query_service.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、Hero 服务全部八动作、SecurityGate 随机 request_id、现有 Hero API 确定性 mutation id 与 V2 幂等要求；只修改 Hero Application 服务合同及其测试。",
+    "定义 frozen/repr-redacted 的最小 HeroMutationReplayRequest（或等价 DTO），包含 mutation_id/operation/action/context/product_key/hero_version_id/request_fingerprint；扩展 HeroMutationSubmitter runtime Protocol，增加 resolve_replay(probe)->HeroSubmitResult|None，execute 继续提交完整 HeroMutationRequest。",
+    "从 HeroMutationCommand 以稳定紧凑键排序 JSON + SHA-256 派生小写 64 hex 指纹；只包含用户动作语义：action/product/version 与该动作允许的 version_name/source_version_id/binding variant+sha/variant_id，不含 request_id、actor、capabilities、idempotency key、mutation_id、系统时间、previous/current 快照或其它运行态。",
+    "HeroMutationRequest 增加并严格校验 request_fingerprint；服务在构造 probe 与后续 request 时必须使用同一已计算指纹，不允许提交器猜测或从带时间快照反推。",
+    "execute 固定顺序为命令类型、PRODUCT_WRITE capability、维护写门禁、恰一次 resolve_replay；命中重放后核验返回类型、mutation/product/version 身份、终态及 replayed=true，直接投影并返回，且版本/Product context/Blob/clock/execute 全部零调用。",
+    "未命中才执行既有八动作流程；内容 NO_CHANGE 仍零 execute，首次真实变化 execute 恰一次；resolve_replay 自身稳定错误原样透传。不得绕过 capability/维护门禁来读取重放记录。",
+    "测试覆盖八动作指纹稳定与载荷差异、同命令不同 request_id/时钟指纹不变、promote/archive/delete 在领域状态已变化前由预检直接重放、错误身份/非终态/replayed=false fail-closed、未命中原流程及门禁前零预检；更新所有 submitter fake 为新 Protocol。",
+    "只生成一个 allowlist 提交，报告定向测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}

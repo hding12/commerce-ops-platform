@@ -1,0 +1,36 @@
+{
+  "task_id": "2026-09-07-v2-s4-02f2b-ledger-request-id-replay",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02f2b-ledger-request-id-replay",
+  "objective": "修正媒体账本的 Web 重试语义：request_id 保留首次审计值但不参与同一幂等请求的语义冲突判定，其余身份与指纹仍严格一致。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/media_mutation_ledger.py",
+    "commerce-ops/tests/test_sqlite_media_mutation_ledger.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s402f2b-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402f2b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402f2b-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_sqlite_media_mutation_ledger.py commerce-ops/tests/test_media_mutation_schema.py commerce-ops/tests/test_web_foundation.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、SecurityGate request_id 生成逻辑、V2 幂等要求、migration 10 与现有 ledger；不得修改 schema/Application/Web。",
+    "media_mutations 仍保存首次请求的 request_id，严格解码和只读返回不变；不得删除字段或改 DDL。",
+    "resolve_locked 对同一 (operation,idempotency_key) 的语义相等比较必须忽略候选与存储行的 request_id 差异，因为 Web 每次请求生成新 request_id；返回既有记录时保留首次存储 request_id，不覆盖、不追加新行。",
+    "mutation_id、operation/action、idempotency_key、request_fingerprint、actor/source/triggered_by、product_key/object_id 任一变化仍稳定 IdempotencyConflictError；不同 actor/source 不得因 request_id 放宽而重放。",
+    "提供显式命名的语义比较助手或方法，禁止依赖 dataclass 全等后再做例外；文档明确 request_id 是观测关联而非幂等语义字段。",
+    "测试覆盖 request_id A 到 B/None 的同 key Web 重放、首次 request_id 保留、其余全部身份冲突矩阵、worker triggered_by 冲突、零新增行和原有严格解码/事务测试；不读正式数据。",
+    "只生成一个 allowlist 提交，报告测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}
