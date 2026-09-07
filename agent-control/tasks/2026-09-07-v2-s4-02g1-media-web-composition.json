@@ -1,0 +1,45 @@
+{
+  "task_id": "2026-09-07-v2-s4-02g1-media-web-composition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02g1-media-web-composition",
+  "objective": "为已完成的详情图、Gallery、Hero 查询与八动作 API 增加 create_app 显式整组组合入口，保持缺省关闭和全局安全中间件单一门禁。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/api/media.py",
+    "commerce-ops/src/commerce_ops/web/api/__init__.py",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/__init__.py",
+    "commerce-ops/tests/test_media_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/api/media_detail.py",
+    "commerce-ops/src/commerce_ops/web/api/media_gallery.py",
+    "commerce-ops/src/commerce_ops/web/api/media_hero.py",
+    "commerce-ops/src/commerce_ops/web/api/media_hero_actions.py",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s402g1-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402g1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402g1-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_media_web_composition.py commerce-ops/tests/test_media_detail_api.py commerce-ops/tests/test_media_gallery_api.py commerce-ops/tests/test_media_hero_api.py commerce-ops/tests/test_media_hero_actions_api.py commerce-ops/tests/test_intake_web_composition.py commerce-ops/tests/test_web_foundation.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、web.app 的 Intake 显式组合模式及四个既有 media Router 工厂；只做 Web 组合接线，不构造基础设施、不读取环境/数据根、不增加页面或业务逻辑。",
+    "新增 frozen MediaApiServices 注入包，必须同时包含 detail action、gallery upload、gallery query、hero query、hero mutation 五个服务；字段使用既有 Router 模块的 runtime Protocol，禁止复制 Application 接口或业务校验。",
+    "create_app 新增可选 media_services=None；None 时四组媒体 Router 全部不注册，既有首页/Intake/健康检查与安全行为不变；合法注入时依次注册 detail、gallery、hero query、hero actions 四个 Router，所有端点仍统一经过既有 SecurityMiddleware。",
+    "非法组合必须在 FastAPI 构造和任何 include_router/mount 之前由纯校验 fail-closed 为稳定 ConfigurationError：非 MediaApiServices、任一字段不满足相应 Protocol、缺失或半组启用均拒绝；不得产生部分已注册 app。Intake 与 Media 两组可独立关闭或同时启用，彼此不耦合。",
+    "api 包与 web 包只公开 MediaApiServices 最小组合面，不把各 Repository、SQLite、Files 或具体 Application 实现从 Web 根导出；更新模块 docstring 为 Intake+Media 可选组合语义。",
+    "测试使用结构 conform 的记录 fake 和 TestClient，覆盖缺省 404、合法整组所有 Router 可达、非法字段在 FastAPI 构造前拒绝、Intake+Media 同时启用、匿名/Viewer/CSRF/Idempotency 仍由现有门禁处理、构造零环境/目录/线程副作用、导出面与既有 API 回归；不做真实写入、不读正式数据。",
+    "只生成一个 allowlist 提交，报告测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}
