@@ -1,0 +1,36 @@
+{
+  "task_id": "2026-09-07-v2-s5-barrier-progress-docs",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-barrier-progress-docs",
+  "objective": "归档已通过的 Stage 5 Barrier，并把 V2 全局进度同步到 Stage 6 前四项已完成、S6-05 页面组合进行中。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "plans/evidence/v2-global-progress.md",
+    "plans/2026-09-02-commerce-ops-platform-v2-implementation.md",
+    "commerce-ops/AGENTS.md"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/**",
+    "product-core/**",
+    "product-ingest/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "rg -n '75%|33/39|Stage 5|3/3|Stage 6|4/5|5581 passed|49 passed|S6-05' plans/evidence/v2-global-progress.md plans/2026-09-02-commerce-ops-platform-v2-implementation.md commerce-ops/AGENTS.md",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "全局 Stage Gate 更新为 75%（6/8），子项更新为 33/39；Stage 5 为 3/3 且已通过 Barrier，Stage 6 为 4/5、S6-05 进行中。",
+    "Stage 5 以能力层级简述库存/采购成本领域、渠道占用与重分配、API/中文页面组合，不罗列内部任务合同；记录平台全量 5581 passed/4 skipped、49 安全测试和真实浏览器入库/成本/盘点/重分配/BLOCKED/Viewer 证据。",
+    "记录 Stage 5 首次全量 78 failures 是 migration 10/12 旧尾版本断言、v13 目标 guard 和新渠道 path 依赖测试基线导致；修复后 5581 全绿，不误报为库存行为回归。",
+    "Stage 6 明细将 S6-01 合同、S6-02 Mercado、S6-03 Paris、S6-04 Repository/Worker 标为已完成，S6-05 页面与真实组合标为进行中；Stage 6 Barrier 尚未通过，不提升至 87.5%。",
+    "并发上限描述同步为 10；下一步明确为完成 S6-05 真实组合、双 Adapter/fake server/浏览器/全量 Barrier。",
+    "只生成一个 allowlist 文档提交，不修改 V2 已确认决策或生产代码。"
+  ]
+}
