@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-07-v2-s6-05g-listing-without-external-id",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-05g-listing-without-external-id",
+  "objective": "修复渠道 Listing 详情页在发布失败、尚无 external_listing_id 时整体返回 400 的问题：保留完整本地详情，实时查询显示明确不可用且外部服务零调用。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/api/channel.py",
+    "commerce-ops/tests/test_channel_api.py",
+    "commerce-ops/tests/test_channel_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "commerce-ops/tests/fixtures/channel/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s605g-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s605g-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_api.py commerce-ops/tests/test_channel_web_composition.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "GET Listing 详情在本地 Listing 没有 external_listing_id 时仍返回 200，并完整投影本地 Listing、来源计划、Submission 与 Job 历史。",
+    "query 区明确返回 failed/unavailable 语义、snapshot 为 null、安全中文说明表示尚无外部 ID；不得伪装实时或历史快照。",
+    "该路径对 ChannelListingLiveQueryService 零调用，也不读取 SnapshotStore；已有 external_listing_id 的实时成功、失败历史回退和一次调用语义不变。",
+    "Viewer 可读取该详情；不改变写能力、维护门禁、错误脱敏或其它端点合同。",
+    "测试覆盖 API DTO 和真实 SQLite 浏览器 fixture 的发布失败 Listing；只生成一个 allowlist 提交，不访问真实渠道或生产运行态。"
+  ]
+}
