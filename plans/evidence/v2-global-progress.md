@@ -118,8 +118,8 @@ Stage 5 Barrier（2026-09-07）已通过，证据：
 
 Stage 6 Barrier（2026-09-08）已通过，证据：
 - 平台全量 `5782 passed / 1 skipped / 2 warnings`；安全测试 `49 passed`；既有 Mercado `250 passed`、Paris `310 passed`、跨 Adapter bridge `33 passed` 证据可复用。唯一 skip 是同进程内已导入 infrastructure/web/cli 的既有导入顺序用例，**不是渠道缺口**。
-- 真实浏览器（临时数据根 + 真实 SQLite/Application/Worker + fake 外部 Adapter，无生产渠道写入）验收完成：成功确认 Job，刷新后 Job 状态同步持久化；库存不足即时阻断且不产生 Job；失败/未知/阻断记录；成功/失败详情区分；无 external ID 记录不展示伪造详情；历史 snapshot 语义（明确标注为历史时间而非伪装实时）；Viewer/Editor/Publisher 权限（Viewer 可看不可发布、Editor 可编辑不可 Publish/Resubmit、Publisher 才能触发生产动作）；Editor 保存 CLP 售价后刷新仍持久化。
-- 浏览器验收发现并修复：无 external ID 的成功 Job 详情不伪造；价格/库存采用整数提交避免小数误差；表单校验即时反馈；确认弹窗的状态与后端最终状态同步。阶段收尾共含 3 个修复 Session（并行处理）+ 真实浏览器发现后补齐；全部完成验收。首次全量回归中的失败均为既有或基线口径，不作为 Stage 6 行为回归。
+- 真实浏览器（临时数据根 + 真实 SQLite/Application/Worker + fake 外部 Adapter，无生产渠道写入）验收完成：成功确认 Job，刷新后 Job 状态同步持久化；库存不足即时阻断且不产生 Job；失败/未知/阻断记录；无 external_listing_id 的失败发布 Listing 完整展示本地 Listing/来源计划/Submission/Job，同时 query 明确 failed/unavailable、snapshot null、实时服务零调用；历史 snapshot 语义（明确标注为历史时间而非伪装实时）；Viewer/Editor/Publisher 权限（Viewer 可看不可发布、Editor 可编辑，Publisher 才能执行确认/重提等受权动作——测试 fixture 不称“生产动作”）；Editor 保存 CLP 售价后刷新仍持久化。
+- 浏览器验收发现并修复（共 **4 项 / 4 个 Session**，因共享写集按顺序收口，非并行）：05G 无外部 ID（失败发布 Listing 完整展示本地信息并 query failed、snapshot null）；05H 整数请求体（浏览器保存/确认把表单正整数作为字符串发送导致后端 400，修复为发送前归一化为 JSON number）；05I 加载提示与 checks_failed 即时反馈；05J 确认成功状态同步（无确认弹窗，修复为确认成功后页首/校验区即时同步，已确认状态与 Job 同时可见）。全部完成验收。本章节 5782 passed / 1 skipped 为最终平台全量，无失败记录。
 
 ## 9. 更新规则
 
