@@ -8,7 +8,10 @@ Observed Snapshot）。设计要点：
 - **多账号、无 tenant_id**：``channel_accounts`` 以 channel_account_key 为主键且
   跨渠道唯一，同属单一内部经营主体；任何表都没有 tenant/organization 字段；真实
   secret 不入库 —— 只保存 ``credential_ref`` **不透明引用** token，config 类 JSON
-  列由合同层结构拒绝敏感命名键（本模块读取侧同样复核，不回显内容）。
+  列由合同层结构拒绝敏感命名键；Observed Snapshot 的 ``values`` 由本模块在保存前
+  （任何写入之前，零写入）拒绝 access_token/client_secret/password/credential/
+  private_key/api_key/authorization/auth/session/cookie 等敏感命名键，读取侧对
+  绕过 Repository 的篡改同样 fail-closed（不回显内容）。
 - **追加式历史 / 不可覆盖**：售价记录与 Plan 快照与 Attempt 行以 trigger 拒绝
   UPDATE/DELETE —— 保存即创建新记录/新快照，绝无原地改写；Submission 的冻结
   payload bytes + sha256 与 Listing 的外部 ID / member seller_sku 由 trigger 锁定
@@ -474,19 +477,36 @@ def _fail() -> None:
 
 # ---------------------------------------------------------------- 文档形状辅助
 
+# 敏感命名键检测器（与合同层 ``_common.SENSITIVE_KEY_PATTERNS`` 同一语义：大小写
+# 无关、忽略 _/-，按子串命中 token/secret/password/credential/private_key/
+# api_key/authorization/auth/access_key/session/cookie 等）。config/observed 等
+# JSON 列**不得承载真实 secret**：写侧（Repository put/保存前）拒绝落库，读侧
+# （解码）对绕过 Repository 的篡改 fail-closed。
 _ACCOUNT_CONFIG_SENSITIVE = ("token", "secret", "password", "credential", "privatekey",
                              "apikey", "authorization", "auth", "accesskey", "session",
                              "cookie")
 
 
+def _matches_sensitive_key(key: str) -> bool:
+    lowered = key.lower().replace("_", "").replace("-", "")
+    return any(pattern in lowered for pattern in _ACCOUNT_CONFIG_SENSITIVE)
+
+
 def _ensure_no_sensitive_keys(doc: Mapping[object, object], *, field: str) -> None:
-    """读取侧复核：配置/观测等 JSON 列不允许敏感命名键（与合同层同一检测器语义）。"""
+    """读侧复核：JSON 列出现敏感命名键（或非法键）即视为损坏（fail-closed）。"""
     for raw_key in doc:
-        if not isinstance(raw_key, str):
+        if not isinstance(raw_key, str) or _matches_sensitive_key(raw_key):
             _fail()
-        lowered = raw_key.lower().replace("_", "").replace("-", "")
-        if any(pattern in lowered for pattern in _ACCOUNT_CONFIG_SENSITIVE):
-            _fail()
+
+
+def _reject_sensitive_keys(doc: Mapping[object, object], *, field: str) -> None:
+    """写侧门禁：保存前拒绝敏感命名键（稳定 InvalidArgumentError，不回显键值）。"""
+    for raw_key in doc:
+        if not isinstance(raw_key, str) or _matches_sensitive_key(raw_key):
+            raise InvalidArgumentError(
+                f"{field} must not carry sensitive values",
+                details={"field": field, "reason": "sensitive_key"},
+            )
 
 
 def _doc_mapping(doc: object, *, field: str) -> dict[str, object]:
@@ -2783,6 +2803,7 @@ def _decode_snapshot_row(row: sqlite3.Row) -> ObservedSnapshot:
     try:
         values_doc = _doc_column(row, "values_json")
         values = _doc_mapping(values_doc, field="values")
+        _ensure_no_sensitive_keys(values, field="values")
         for item in values.values():
             if isinstance(item, bool) or not isinstance(item, (int, str)):
                 raise ValueError("invalid stored observed value")
@@ -2816,8 +2837,15 @@ class SQLiteObservedSnapshotRepository:
         self._database = database
 
     def put(self, snapshot: ObservedSnapshot) -> ObservedSnapshot:
+        """保存一次成功观测（只允许以更晚的 observed_at 覆盖同一 Listing）。
+
+        写侧门禁：``values`` 出现敏感命名键（access_token/client_secret/…）在
+        **任何数据库写入前**拒绝（InvalidArgumentError ``sensitive_key``，零写入）；
+        合法观测键（channel_status/price_clp/available_units…）不受影响。
+        """
         if not isinstance(snapshot, ObservedSnapshot):
             raise TypeError("snapshot must be an ObservedSnapshot")
+        _reject_sensitive_keys(dict(snapshot.values or {}), field="values")
         conn = self._database.connect()
         try:
             _require_schema(conn)

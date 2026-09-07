@@ -1233,6 +1233,71 @@ def test_snapshot_values_scalar_and_tamper(database, db_path) -> None:
 # ===========================================================================
 
 
+def test_snapshot_rejects_sensitive_value_keys_zero_write(database) -> None:
+    """ObservedSnapshot.values 敏感命名键在任何 DB 写入前拒绝（零写入）；
+    已有最近成功快照不被破坏；普通观测键不受影响。"""
+    _seed_listing(database)
+    repo = SQLiteObservedSnapshotRepository(database)
+    baseline = make_snapshot(
+        sec=50, values={"channel_status": "active", "price_clp": 10990,
+                        "available_units": 3}
+    )
+    stored = repo.put(baseline)
+    assert stored == baseline
+    sensitive_keys = (
+        "access_token",
+        "client_secret",
+        "password",
+        "credential",
+        "private_key",
+        "api_key",
+        "authorization",
+        "auth",
+        "session",
+        "cookie",
+        "AccessToken",
+        "client-secret",
+    )
+    for key in sensitive_keys:
+        hostile = make_snapshot(sec=200, values={key: "dGVzdC1zZWNyZXQ="})
+        with pytest.raises(InvalidArgumentError) as exc:
+            repo.put(hostile)
+        assert exc.value.details == {"field": "values", "reason": "sensitive_key"}
+        # 零写入：旧快照原样保留，无新行/覆盖。
+        assert repo.get("acct-1", "L-1") == baseline
+    conn = _raw(db_path_for(database))
+    try:
+        count = conn.execute(
+            "SELECT count(*) FROM channel_observed_snapshots"
+            " WHERE channel_account_key = 'acct-1' AND listing_key = 'L-1'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 1
+    # 无敏感键的普通观测照常可写（含大小写无关的合法键）。
+    normal = make_snapshot(
+        sec=210, values={"channel_status": "paused", "price_clp": 12990}
+    )
+    assert repo.put(normal) == normal
+
+
+def test_snapshot_tampered_sensitive_value_keys_fail_closed(database, db_path) -> None:
+    """绕过 Repository 篡改入库的敏感命名键：读回报稳定 corrupt 错误。"""
+    _seed_listing(database)
+    repo = SQLiteObservedSnapshotRepository(database)
+    repo.put(make_snapshot(sec=50, values={"channel_status": "active"}))
+    conn = _raw(db_path)
+    conn.execute(
+        "UPDATE channel_observed_snapshots SET values_json ="
+        " '{\"channel_status\":\"active\",\"access_token\":\"x\"}'"
+        " WHERE channel_account_key = 'acct-1' AND listing_key = 'L-1'"
+    )
+    conn.close()
+    with pytest.raises(ConfigurationError) as exc:
+        repo.get("acct-1", "L-1")
+    assert exc.value.details["reason"] == "corrupt_stored_record"
+
+
 def test_full_publish_chain_persistence_shape(database, db_path) -> None:
     """Plan 确认 → Listing → Submission → Job → Attempt/观测 —— 全部经 Repository
     持久化且读回一致（追踪链 FK/唯一约束保持）。"""
