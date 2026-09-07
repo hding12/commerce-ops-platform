@@ -1,0 +1,474 @@
+"""窄 ChannelAdapter Port 合同（S6-01，V2 3.2 / 13.5）。
+
+Application 通过稳定 Channel Port 调用渠道 Adapter（``mercado-ops``/``paris-ops``
+的 v2 Adapter 在 S6-02/S6-03 实现本 Protocol）。边界（本模块 docstring 即契约）：
+
+- **Adapter 不决定**组合方式、售价、库存、发布：发布/更新收到的 payload 是已冻结
+  的最终渠道 payload（``FrozenPayload``，见 ``payload.py``，由用户确认生成），
+  Adapter 只做渠道侧执行与结果返回，不读取最新 Product/价格/库存重编译。
+- **不读取 Repository、不做本地 IO**：所有输入输出均为纯 DTO；实时查询（类目/属性/
+  状态）每次调用都访问渠道，返回值带时间戳，调用方不得把结果缓存为「实时」。
+- 失败分类由 Adapter **确定性**归一为 ``ChannelError``（局部 SKU/Listing vs 全局
+  账号/鉴权/限流/渠道不可用；无法分类按全局风险，见 ``errors.py``）。超时/断线/
+  响应解析失败/响应丢失等**不确定传输**由 Adapter 以其自有异常表达，Worker 统一映射
+  为 ``UncertainReason`` → Submission UNKNOWN（禁止自动重发，先只读对账）。
+
+Port 方法面（窄）：
+
+- ``check_account``：轻量账号检查（凭证有效/到期/授权状态；**不**做写操作）。
+- ``search_categories``/``get_attribute_schema``：类目/属性的**实时**官方查询
+  （正式 category ID、必填属性、值域只来自官方 API；AI 只建议搜索词，不提供 ID）。
+- ``preflight``：最终 Preflight（每次实时查询一次目标类目与必填属性；查询失败阻止
+  确认、不自动重试）。
+- ``publish``/``update``：渠道写（只发送冻结 payload；系统不自动重试）。
+- ``sync_status``/``read_listing``：渠道状态/Listing 的只读查询（Observed
+  Snapshot 数据来源；不写回本地、不修改渠道）。
+
+本模块只用 Python 标准库与既有 ``application.contracts``；无存储/IO/渠道 SDK。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Protocol, runtime_checkable
+
+from commerce_ops.application.contracts.dto import ensure_aware_datetime, to_iso8601, utc_now
+
+from ._common import (
+    _invalid,
+    clean_identity_token,
+    clean_optional_free_text,
+    clean_required_free_text,
+    normalize_scalar_mapping,
+)
+from .accounts import ChannelAccount
+from .listings import ChannelListing
+from .payload import FrozenPayload
+from .plans import ListingPlan
+
+
+# ---------------------------------------------------------------------------
+# 轻量账号检查
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class AccountCheckResult:
+    """渠道侧账号轻量检查结果（不可变；V2 12.1/13.3 发送前门禁依据之一）。
+
+    ``ok`` 表示账号可用且凭证有效；``credential_expires_at`` 可选到期时间；
+    ``authorized``/``message`` 提供授权状态与安全说明（不回显凭证）。
+    """
+
+    ok: bool
+    authorized: bool = True
+    credential_expires_at: datetime | None = None
+    message: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.ok, bool) or not isinstance(self.authorized, bool):
+            raise _invalid("ok", "not_a_bool", "ok and authorized must be bool")
+        expires_at = (
+            ensure_aware_datetime(self.credential_expires_at, field="credential_expires_at")
+            if self.credential_expires_at is not None
+            else None
+        )
+        message = clean_optional_free_text(self.message, field="message", max_length=500)
+        object.__setattr__(self, "ok", self.ok)
+        object.__setattr__(self, "authorized", self.authorized)
+        object.__setattr__(self, "credential_expires_at", expires_at)
+        object.__setattr__(self, "message", message)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "authorized": self.authorized,
+            "credential_expires_at": (
+                to_iso8601(self.credential_expires_at) if self.credential_expires_at else None
+            ),
+            "message": self.message,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 类目 / 属性实时查询
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryCandidate:
+    """一个官方类目候选（正式 category ID 只来自官方 API 实时查询）。"""
+
+    category_id: str
+    name: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "category_id",
+            clean_identity_token(self.category_id, field="category_id"),
+        )
+        object.__setattr__(
+            self, "name", clean_required_free_text(self.name, field="name", max_length=500)
+        )
+
+    def to_public(self) -> dict[str, str]:
+        return {"category_id": self.category_id, "name": self.name}
+
+
+@dataclass(frozen=True, slots=True)
+class CategorySearchResult:
+    """类目搜索结果（不可变；带查询时间，调用方不得标为缓存实时）。"""
+
+    search_term: str
+    candidates: tuple[CategoryCandidate, ...]
+    searched_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        search_term = clean_optional_free_text(self.search_term, field="search_term", max_length=200)
+        if search_term is None:
+            search_term = ""
+        if isinstance(self.candidates, str) or not isinstance(self.candidates, Sequence):
+            raise _invalid("candidates", "invalid_type", "candidates must be a sequence")
+        frozen = tuple(self.candidates)
+        for item in frozen:
+            if not isinstance(item, CategoryCandidate):
+                raise _invalid("candidates", "invalid_candidate", "candidates must be CategoryCandidate")
+        searched_at = (
+            ensure_aware_datetime(self.searched_at, field="searched_at")
+            if self.searched_at is not None
+            else utc_now()
+        )
+        object.__setattr__(self, "search_term", search_term)
+        object.__setattr__(self, "candidates", frozen)
+        object.__setattr__(self, "searched_at", searched_at)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "search_term": self.search_term,
+            "candidates": [candidate.to_public() for candidate in self.candidates],
+            "searched_at": to_iso8601(self.searched_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryAttribute:
+    """官方类目属性（必填性 + 官方值域；值域 None 表示自由值）。"""
+
+    attribute_id: str
+    required: bool = False
+    domain: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "attribute_id",
+            clean_identity_token(self.attribute_id, field="attribute_id"),
+        )
+        if not isinstance(self.required, bool):
+            raise _invalid("required", "not_a_bool", "required must be a bool")
+        if self.domain is not None:
+            if isinstance(self.domain, str) or not isinstance(self.domain, Sequence):
+                raise _invalid("domain", "invalid_type", "domain must be a sequence or None")
+            object.__setattr__(
+                self, "domain", tuple(str(item).strip() for item in self.domain)
+            )
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "attribute_id": self.attribute_id,
+            "required": self.required,
+            "domain": list(self.domain) if self.domain is not None else None,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AttributeSchemaResult:
+    """目标类目的属性 Schema 实时查询结果（官方必填属性/值域）。"""
+
+    category_id: str
+    attributes: tuple[CategoryAttribute, ...]
+    retrieved_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        category_id = clean_identity_token(self.category_id, field="category_id")
+        if isinstance(self.attributes, str) or not isinstance(self.attributes, Sequence):
+            raise _invalid("attributes", "invalid_type", "attributes must be a sequence")
+        frozen = tuple(self.attributes)
+        for item in frozen:
+            if not isinstance(item, CategoryAttribute):
+                raise _invalid("attributes", "invalid_attribute", "attributes must be CategoryAttribute")
+        retrieved_at = (
+            ensure_aware_datetime(self.retrieved_at, field="retrieved_at")
+            if self.retrieved_at is not None
+            else utc_now()
+        )
+        object.__setattr__(self, "category_id", category_id)
+        object.__setattr__(self, "attributes", frozen)
+        object.__setattr__(self, "retrieved_at", retrieved_at)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "category_id": self.category_id,
+            "attributes": [attribute.to_public() for attribute in self.attributes],
+            "retrieved_at": to_iso8601(self.retrieved_at),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightItemResult:
+    """Preflight 的单项检查结果（可定位到 SKU；V2 12.3/13.5）。"""
+
+    ok: bool
+    check: str
+    internal_sku: str | None = None
+    message: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.ok, bool):
+            raise _invalid("ok", "not_a_bool", "ok must be a bool")
+        object.__setattr__(self, "check", clean_identity_token(self.check, field="check"))
+        object.__setattr__(
+            self,
+            "internal_sku",
+            clean_identity_token(self.internal_sku, field="internal_sku")
+            if self.internal_sku is not None
+            else None,
+        )
+        object.__setattr__(
+            self,
+            "message",
+            clean_optional_free_text(self.message, field="message", max_length=2000),
+        )
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "check": self.check,
+            "internal_sku": self.internal_sku,
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightResult:
+    """最终 Preflight 结果（不可变；V2 12.3/13.1）。
+
+    ``ok`` 要求全部单项通过且已实时执行；任一失败（或查询失败）都会阻止确认。
+    """
+
+    items: tuple[PreflightItemResult, ...]
+    performed_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.items, str) or not isinstance(self.items, Sequence):
+            raise _invalid("items", "invalid_type", "items must be a sequence")
+        frozen = tuple(self.items)
+        for item in frozen:
+            if not isinstance(item, PreflightItemResult):
+                raise _invalid("items", "invalid_item", "items must be PreflightItemResult")
+        if not frozen:
+            raise _invalid("items", "empty", "preflight items must not be empty")
+        performed_at = (
+            ensure_aware_datetime(self.performed_at, field="performed_at")
+            if self.performed_at is not None
+            else utc_now()
+        )
+        object.__setattr__(self, "items", frozen)
+        object.__setattr__(self, "performed_at", performed_at)
+
+    @property
+    def ok(self) -> bool:
+        return all(item.ok for item in self.items)
+
+    @property
+    def failed_items(self) -> tuple[PreflightItemResult, ...]:
+        return tuple(item for item in self.items if not item.ok)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "items": [item.to_public() for item in self.items],
+            "performed_at": to_iso8601(self.performed_at),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 写操作结果
+# ---------------------------------------------------------------------------
+
+
+def _normalize_member_external_map(value: Mapping[str, str]) -> Mapping[str, str]:
+    if not isinstance(value, Mapping):
+        raise _invalid("external_variant_ids", "not_a_mapping", "must be a mapping")
+    result: dict[str, str] = {}
+    for key, item in value.items():
+        member_key = clean_identity_token(key, field="external_variant_ids")
+        result[member_key] = clean_identity_token(item, field="external_variant_ids")
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class ListingPublishResult:
+    """渠道发布成功结果（不可变；外部 ID 回填源）。"""
+
+    external_listing_id: str
+    external_variant_ids: Mapping[str, str]
+    platform_status: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "external_listing_id",
+            clean_identity_token(self.external_listing_id, field="external_listing_id"),
+        )
+        object.__setattr__(
+            self,
+            "external_variant_ids",
+            _normalize_member_external_map(self.external_variant_ids),
+        )
+        object.__setattr__(
+            self,
+            "platform_status",
+            clean_identity_token(self.platform_status, field="platform_status")
+            if self.platform_status is not None
+            else None,
+        )
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "external_listing_id": self.external_listing_id,
+            "external_variant_ids": dict(self.external_variant_ids),
+            "platform_status": self.platform_status,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ListingUpdateResult:
+    """渠道更新成功结果（不可变）。"""
+
+    external_listing_id: str
+    platform_status: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "external_listing_id",
+            clean_identity_token(self.external_listing_id, field="external_listing_id"),
+        )
+        object.__setattr__(
+            self,
+            "platform_status",
+            clean_identity_token(self.platform_status, field="platform_status")
+            if self.platform_status is not None
+            else None,
+        )
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "external_listing_id": self.external_listing_id,
+            "platform_status": self.platform_status,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 状态 / Listing 只读查询
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ListingStatusResult:
+    """渠道侧 Listing 状态只读查询结果（Observed Snapshot 的数据来源）。
+
+    - ``found``：渠道上是否仍存在该 Listing（外部删除 → False，触发重发布决策）。
+    - ``values``：观测到的渠道状态展示字段（int/str 标量）。
+    - ``observed_at``：查询时间。本结果不写回本地（V2 12.6）。
+    """
+
+    found: bool
+    external_listing_id: str
+    observed_at: datetime | None = None
+    values: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.found, bool):
+            raise _invalid("found", "not_a_bool", "found must be a bool")
+        external_listing_id = clean_identity_token(
+            self.external_listing_id, field="external_listing_id"
+        )
+        observed_at = (
+            ensure_aware_datetime(self.observed_at, field="observed_at")
+            if self.observed_at is not None
+            else utc_now()
+        )
+        values = normalize_scalar_mapping(self.values or {}, field="values")
+        for key, item in values.items():
+            if isinstance(item, bool) or not isinstance(item, (int, str)):
+                raise _invalid(
+                    "values", "unsupported_value", "observed values must be int or str"
+                )
+        object.__setattr__(self, "found", self.found)
+        object.__setattr__(self, "external_listing_id", external_listing_id)
+        object.__setattr__(self, "observed_at", observed_at)
+        object.__setattr__(self, "values", values)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "found": self.found,
+            "external_listing_id": self.external_listing_id,
+            "observed_at": to_iso8601(self.observed_at),
+            "values": dict(self.values),
+        }
+
+
+# ---------------------------------------------------------------------------
+# ChannelAdapter Port
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class ChannelAdapter(Protocol):
+    """渠道 Adapter 的窄 Port（S6-02 Mercado / S6-03 Paris 实现本 Protocol）。
+
+    契约（详见模块 docstring）：输入输出均为纯 DTO；Adapter 不决定组合方式/售价/
+    库存/发布，不读取 Repository，不做本地 IO；失败确定性分类为
+    ``ChannelError``；不确定传输由 Adapter 自有异常表达，Worker 映射为
+    ``UncertainReason``（禁止自动重发）。
+    """
+
+    def check_account(self, account: ChannelAccount) -> AccountCheckResult:
+        """轻量账号检查（凭证有效/授权/到期；无写操作）。"""
+
+    def search_categories(self, account: ChannelAccount, search_term: str) -> CategorySearchResult:
+        """类目实时查询（官方 API；AI 只建议 search_term，不提供正式 ID）。"""
+
+    def get_attribute_schema(
+        self, account: ChannelAccount, category_id: str
+    ) -> AttributeSchemaResult:
+        """目标类目的必填属性/值域实时查询。"""
+
+    def preflight(self, account: ChannelAccount, plan: ListingPlan) -> PreflightResult:
+        """最终 Preflight：实时校验类目/必填属性/账号能力/组合方式等。"""
+
+    def publish(
+        self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
+    ) -> ListingPublishResult:
+        """发布：只发送已冻结 payload（不重编译、不读取最新数据）。"""
+
+    def update(
+        self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
+    ) -> ListingUpdateResult:
+        """更新（价格/内容等）：只发送已冻结 payload。"""
+
+    def sync_status(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
+        """状态只读查询（对账/观测；不修改渠道与本地）。"""
+
+    def read_listing(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
+        """Listing 只读查询（渠道状态页每次进入执行一次；失败不伪装实时）。"""
