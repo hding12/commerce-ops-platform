@@ -15,6 +15,12 @@
   （内容事实冲突 ``media_asset_fact_conflict`` / 关联事实漂移
   ``gallery_asset_conflict``）且零变化；跨 Product 同 SHA 全局事实一致 → 复用同一
   份事实只追加关联行，不一致 → 事实冲突零写入。
+- ``register_locked``（事务内登记原语，供统一媒体提交器复用；``register`` 在
+  独立事务内委托同一原语）：非事务/坏连接稳定拒绝（``not_in_transaction`` /
+  field=conn）；外部事务成功且原语不提交连接；显式 ROLLBACK / 外层异常 / 冲突
+  中止整体零残留；同一事务内 canonical 重放幂等与跨 Product 同 SHA 复用；与已
+  提交行冲突分类与独立事务语义一致；IntegrityError 防御分类（确定性探测、不解析
+  SQLite 正文）与分类探测故障映射；损坏/孤儿行与关闭连接 fail-closed。
 - 读取：``get``/``list`` 只读且严格解码；``list`` 固定 ``created_at``、``sha256``
   升序并返回 tuple；按 Product 隔离。
 - 并发登记：不同素材全部成功；同身份同内容双线程幂等单行；同身份异事实恰好一胜
@@ -46,6 +52,7 @@ from commerce_ops.application.contracts.errors import (
     ConflictError,
     ErrorCode,
     InvalidArgumentError,
+    InvalidStateError,
 )
 from commerce_ops.application.media.assets import (
     ProductGalleryAsset,
@@ -1251,3 +1258,368 @@ def test_storage_and_corrupt_errors_never_echo_paths_or_sqlite_text(
     _assert_no_echo(exc.value, secret_basename, PRODUCT_KEY, sha_tag(3),
                     db_path, "injected", "OperationalError", "sqlite3",
                     "no such table", "UNIQUE")
+
+
+# ================================================================ register_locked
+
+
+class _ProxyConnection:
+    """连接级 SQL 故障代理：透明转发真实 sqlite3.Connection，可按前缀注入
+    一次性 sqlite3 错误（register_locked 事务内故障注入用；透明代理仍通过
+    连接门禁的 ``in_transaction`` duck-typing）。"""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
+
+    def execute(self, sql: object, *parameters: object):
+        return self._conn.execute(sql, *parameters)
+
+
+def test_register_locked_rejects_non_transaction_connection(database, db_path) -> None:
+    """非事务调用稳定拒绝：conn 未处于显式事务 → InvalidStateError
+    （reason=not_in_transaction），不隐式开事务、零写入。"""
+    repo = SQLiteProductGalleryRepository(database)
+    conn = database.connect()
+    try:
+        assert conn.in_transaction is False
+        with pytest.raises(InvalidStateError) as exc:
+            repo.register_locked(conn, asset())
+        assert exc.value.code is ErrorCode.INVALID_STATE
+        assert exc.value.details == {"reason": "not_in_transaction"}
+        _assert_no_echo(exc.value, PRODUCT_KEY, sha_tag(1), "foto-principal.jpg")
+        # 拒绝发生在任何 SQL 写之前，也不隐式开启事务。
+        assert conn.in_transaction is False
+    finally:
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 0
+    assert _count(db_path, "product_gallery_assets") == 0
+
+
+def test_register_locked_rejects_invalid_connection_and_asset(
+    database, repo, db_path,
+) -> None:
+    """连接/素材类型非法稳定拒绝：不暴露 sqlite3 事务语义的连接 → InvalidArgumentError
+    （field=conn, invalid_type）；合法事务连接 + 非素材 → 与 register 同值
+    InvalidArgumentError（field=asset, invalid_type），零写入。"""
+    with pytest.raises(InvalidArgumentError) as exc:
+        repo.register_locked(object(), asset())  # type: ignore[arg-type]
+    assert exc.value.details == {"field": "conn", "reason": "invalid_type"}
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            with pytest.raises(InvalidArgumentError) as exc:
+                repo.register_locked(conn, object())  # type: ignore[arg-type]
+            assert exc.value.details == {"field": "asset", "reason": "invalid_type"}
+            # 非法素材不触碰任何业务表。
+            assert conn.execute(
+                "SELECT count(*) FROM product_gallery_assets").fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 0
+    assert _count(db_path, "product_gallery_assets") == 0
+
+
+def test_register_locked_external_transaction_success_and_does_not_commit(
+    database, repo, db_path,
+) -> None:
+    """外部事务成功：原语只登记调用方事务内的未提交行——返回规范化素材后事务仍
+    活动（in_transaction=True）、外部读取仍为零行；调用方 COMMIT 后才落库。"""
+    item = asset()
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            returned = repo.register_locked(conn, item)
+            assert returned == item
+            assert conn.in_transaction is True        # 原语未提交连接
+            # 未提交行对外部连接不可见（原语没有隐式 COMMIT）。
+            assert _count(db_path, "media_asset_facts") == 0
+            assert _count(db_path, "product_gallery_assets") == 0
+        assert conn.in_transaction is False           # 调用方事务已 COMMIT
+    finally:
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 1
+    assert _count(db_path, "product_gallery_assets") == 1
+    assert repo.get(PRODUCT_KEY, sha_tag(1)) == item
+
+
+def test_register_locked_external_rollback_and_outer_exception_leave_zero_residue(
+    database, repo, db_path,
+) -> None:
+    """原语不提交连接：调用方显式 ROLLBACK，或成功登记后外层抛异常 → 整事务
+    回滚零残留。"""
+    # 场景 1：调用方显式 ROLLBACK 丢弃原语登记。
+    conn = database.connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        assert repo.register_locked(conn, asset()) == asset()
+        conn.execute("ROLLBACK")
+    finally:
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 0
+    assert _count(db_path, "product_gallery_assets") == 0
+    # 场景 2：原语成功后外层（提交器）抛普通异常 → with 整体回滚。
+    conn = database.connect()
+    try:
+        with pytest.raises(RuntimeError, match="outer failure"):
+            with database.transaction(conn):
+                repo.register_locked(conn, asset(sha256=sha_tag(2)))
+                raise RuntimeError("outer failure")
+    finally:
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 0
+    assert _count(db_path, "product_gallery_assets") == 0
+
+
+def test_register_locked_conflict_aborts_whole_external_transaction(
+    database, repo, db_path,
+) -> None:
+    """事务内先成功登记、随后同身份内容冲突 → 稳定 ConflictError
+    （media_asset_fact_conflict）且**整事务**（含先前成功登记）回滚零残留。"""
+    conn = database.connect()
+    try:
+        with pytest.raises(ConflictError) as exc:
+            with database.transaction(conn):
+                repo.register_locked(conn, asset())
+                repo.register_locked(conn, asset(width=900))
+        assert exc.value.code is ErrorCode.CONFLICT
+        assert exc.value.details == {"reason": "media_asset_fact_conflict"}
+        _assert_no_echo(exc.value, PRODUCT_KEY, sha_tag(1), "900", "1200")
+    finally:
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 0
+    assert _count(db_path, "product_gallery_assets") == 0
+
+
+def test_register_locked_single_transaction_idempotent_and_cross_product_reuse(
+    database, repo, db_path,
+) -> None:
+    """同一外部事务内多次登记：canonical 重放幂等返回既有行（单关联行）；跨
+    Product 同 SHA 内容一致 → 复用同一份全局事实只追加关联行；复用不推进时间。"""
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            first = repo.register_locked(conn, asset())
+            assert first == asset()
+            replay = repo.register_locked(conn, asset())   # canonical 重放
+            assert replay == first == asset()
+            other = repo.register_locked(
+                conn,
+                asset(product_key=PRODUCT_OTHER, sha256=sha_tag(1),
+                      basename="foto-b.jpg", created_by="bob", created_at=T1),
+            )
+            assert other.basename == "foto-b.jpg"
+            assert other.created_by == "bob"
+            assert conn.in_transaction is True
+    finally:
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 1
+    assert _count(db_path, "product_gallery_assets") == 2
+    assert repo.get(PRODUCT_KEY, sha_tag(1)) == asset()
+    other_row = repo.get(PRODUCT_OTHER, sha_tag(1))
+    assert other_row is not None
+    assert (other_row.basename, other_row.created_by) == ("foto-b.jpg", "bob")
+    facts = _raw(db_path).execute(
+        "SELECT created_at FROM media_asset_facts").fetchone()
+    assert str(facts["created_at"]) == _T_ENCODED
+
+
+def test_register_locked_conflicts_with_committed_rows_are_zero_change(
+    database, repo, db_path,
+) -> None:
+    """与已提交行冲突（同/跨 Product）→ 稳定 ConflictError 且原因与独立 register
+    语义一致；冲突事务整体回滚，基线零变化。"""
+    item = asset()
+    repo.register(item)
+    conn = database.connect()
+    try:
+        # 同身份内容事实漂移。
+        with pytest.raises(ConflictError) as exc:
+            with database.transaction(conn):
+                repo.register_locked(conn, asset(width=900))
+        assert exc.value.details == {"reason": "media_asset_fact_conflict"}
+        # 同身份关联事实漂移（basename / created_by / created_at）。
+        for overrides in (
+            {"basename": "otro-nombre.jpg"},
+            {"created_by": "bob"},
+            {"created_at": T1},
+        ):
+            with pytest.raises(ConflictError) as exc:
+                with database.transaction(conn):
+                    repo.register_locked(conn, asset(**overrides))
+            assert exc.value.details == {"reason": "gallery_asset_conflict"}
+            _assert_no_echo(exc.value, PRODUCT_KEY, sha_tag(1),
+                            "otro-nombre.jpg", "bob")
+        # 跨 Product 同 SHA 内容事实不一致 → 事实冲突（关联不存在也不追加）。
+        repo.register(asset(product_key=PRODUCT_OTHER, sha256=sha_tag(5),
+                            width=1200, basename="foto-5.jpg"))
+        with pytest.raises(ConflictError) as exc:
+            with database.transaction(conn):
+                repo.register_locked(
+                    conn,
+                    asset(product_key=PRODUCT_KEY, sha256=sha_tag(5), width=900))
+        assert exc.value.details == {"reason": "media_asset_fact_conflict"}
+    finally:
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 2
+    assert _count(db_path, "product_gallery_assets") == 2
+    assert repo.get(PRODUCT_KEY, sha_tag(1)) == item
+    # 幂等重放（读回既有行）在外部事务内仍成功、零写入。
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            replayed = repo.register_locked(conn, item)
+            assert replayed == item
+    finally:
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 2
+    assert _count(db_path, "product_gallery_assets") == 2
+
+
+def test_register_locked_integrity_error_defensive_classification(
+    database, repo, db_path,
+) -> None:
+    """IntegrityError 防御路径在外部事务内确定性分类（不解析 SQLite 正文）：
+    归因冲突 → ConflictError 整体回滚；分类探测故障 → storage_failure。"""
+    # 场景 1：注入事实行唯一约束冲突（空库）→ 兜底冲突分类，零残留。
+    conn = database.connect()
+    state = {"armed": True}
+
+    def failing_execute(sql: object, *parameters: object):
+        text = sql if isinstance(sql, str) else ""
+        if state["armed"] and text.lstrip().startswith(
+            "INSERT INTO media_asset_facts"
+        ):
+            state["armed"] = False
+            raise sqlite3.IntegrityError("UNIQUE constraint failed (injected)")
+        return conn.execute(sql, *parameters)
+
+    proxy = _ProxyConnection(conn)
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(proxy, "execute", failing_execute)
+    try:
+        with pytest.raises(ConflictError) as exc:
+            with database.transaction(proxy):
+                repo.register_locked(proxy, asset())
+        assert exc.value.code is ErrorCode.CONFLICT
+        assert exc.value.details == {"reason": "gallery_register_conflict"}
+        assert isinstance(exc.value.__cause__, sqlite3.IntegrityError)
+        _assert_no_echo(exc.value, PRODUCT_KEY, sha_tag(1),
+                        "UNIQUE constraint failed (injected)")
+    finally:
+        monkeypatch.undo()
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 0
+    assert _count(db_path, "product_gallery_assets") == 0
+
+
+def test_register_locked_classification_probe_failure_maps_to_storage_failure(
+    database, repo, db_path,
+) -> None:
+    """IntegrityError 后的分类探测再失败 → 固定 storage_failure（不吞掉、不误报
+    冲突/不存在），整事务回滚零残留。"""
+    conn = database.connect()
+    state = {"phase": 1}
+
+    def failing_execute(sql: object, *parameters: object):
+        text = sql if isinstance(sql, str) else ""
+        if state["phase"] == 1 and text.lstrip().startswith(
+            "INSERT INTO media_asset_facts"
+        ):
+            state["phase"] = 2
+            raise sqlite3.IntegrityError("UNIQUE constraint failed (injected)")
+        if state["phase"] == 2 and text.lstrip().startswith(
+            "SELECT product_key, sha256"
+        ):
+            state["phase"] = 3
+            raise sqlite3.OperationalError("probe unavailable (injected)")
+        return conn.execute(sql, *parameters)
+
+    proxy = _ProxyConnection(conn)
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(proxy, "execute", failing_execute)
+    try:
+        with pytest.raises(CommerceOpsError) as exc:
+            with database.transaction(proxy):
+                repo.register_locked(proxy, asset())
+        assert isinstance(exc.value, ConfigurationError)
+        assert exc.value.code is ErrorCode.CONFIGURATION
+        assert exc.value.details == {"reason": "storage_failure"}
+        _assert_no_echo(exc.value, PRODUCT_KEY, sha_tag(1), "injected",
+                        "UNIQUE", "probe unavailable")
+    finally:
+        monkeypatch.undo()
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 0
+    assert _count(db_path, "product_gallery_assets") == 0
+
+
+def test_register_locked_corrupt_rows_and_closed_connection_fail_closed(
+    database, repo, db_path,
+) -> None:
+    """事务内命中损坏/孤儿既有行 → corrupt_stored_record 零写入；关闭连接 →
+    storage_failure。"""
+    # 孤儿关联（缺失全局事实）。
+    _insert_assoc(db_path)
+    conn = database.connect()
+    try:
+        with pytest.raises(CommerceOpsError) as exc:
+            with database.transaction(conn):
+                repo.register_locked(conn, asset())
+        _assert_corrupt(exc.value)
+    finally:
+        conn.close()
+    assert _count(db_path, "media_asset_facts") == 0
+    assert _count(db_path, "product_gallery_assets") == 1
+    # 事实被外部改坏（非定宽时间）→ 幂等重放也 corrupt。
+    _purge_tag_rows(db_path, sha_tag(1))
+    item = asset()
+    repo.register(item)
+    _drop_table_triggers(db_path, "product_gallery_assets")
+    _update(db_path,
+            "UPDATE product_gallery_assets SET created_at = ?"
+            " WHERE sha256 = ?", ("not-a-time", sha_tag(1)))
+    conn = database.connect()
+    try:
+        with pytest.raises(CommerceOpsError) as exc:
+            with database.transaction(conn):
+                repo.register_locked(conn, item)
+        _assert_corrupt(exc.value)
+    finally:
+        conn.close()
+    assert _count(db_path, "product_gallery_assets") == 1
+    # 已关闭连接：读取事务状态遇 sqlite3 故障 → storage_failure。
+    conn = database.connect()
+    conn.close()
+    with pytest.raises(CommerceOpsError) as exc:
+        repo.register_locked(conn, asset())
+    assert isinstance(exc.value, ConfigurationError)
+    assert exc.value.code is ErrorCode.CONFIGURATION
+    assert exc.value.details == {"reason": "storage_failure"}
+
+
+def test_register_delegates_to_shared_locked_primitive(
+    database, repo, monkeypatch,
+) -> None:
+    """register 是 register_locked 的独立事务包装：恰好委托一次同一原语，调用时
+    连接处于显式事务；不保留第二套登记逻辑。"""
+    calls: list[tuple[object, ProductGalleryAsset, bool]] = []
+    original = repo.register_locked
+
+    def recording(conn: object, item: ProductGalleryAsset) -> ProductGalleryAsset:
+        calls.append((conn, item, conn.in_transaction))  # type: ignore[attr-defined]
+        return original(conn, item)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(repo, "register_locked", recording)
+    item = asset()
+    assert repo.register(item) == item
+    assert len(calls) == 1
+    conn, seen, in_transaction = calls[0]
+    assert seen == item
+    # 委托发生在 register 自己开启的独立 BEGIN IMMEDIATE 事务内。
+    assert in_transaction is True
+    assert repo.get(PRODUCT_KEY, sha_tag(1)) == item
+    assert _count(database.path, "media_asset_facts") == 1
+    assert _count(database.path, "product_gallery_assets") == 1
