@@ -255,6 +255,13 @@ class FakeChannelStore:
     ) -> Sequence[ch.ChannelPriceRecord]:
         return tuple(self._prices.get((channel_account_key, internal_sku), ()))
 
+    def list_prices_for_account(
+        self, channel_account_key: str
+    ) -> Sequence[ch.ChannelPriceRecord]:
+        rows = [r for (acct, _), recs in self._prices.items() if acct == channel_account_key
+                for r in recs]
+        return tuple(sorted(rows, key=lambda r: (r.occurred_at, r.internal_sku)))
+
     def next_pending_job(self) -> ch.Job | None:
         rows = [j for j in self._jobs.values() if j.status is ch.JobStatus.PENDING]
         if not rows:
@@ -1246,6 +1253,87 @@ def test_query_store_drift_fails_closed() -> None:
     query = ChannelQueryService(store=store)  # type: ignore[arg-type]
     with pytest.raises(InvalidStateError):
         query.get_plan(ctx_for(Role.VIEWER), "bad")
+
+
+# --- S6-05A1 账号级只读窄面：list_listings/submissions/jobs/prices_for_account ---
+
+
+def test_query_account_detail_lists_are_read_scoped_and_account_limited() -> None:
+    """确认发布后，账号级只读窄面能按账号聚合 Listing/Submission/Job；缺 READ、
+    脏 key、不存在账号都稳定失败，且不写数据（store 不变）。"""
+    command, query, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-1")
+    assert result.plan.channel_account_key == "ml-main-01"
+    submission_ids = {s.submission_id for s in result.submissions}
+    job_ids = {j.job_id for j in result.jobs}
+    viewer = ctx_for(Role.VIEWER)
+
+    listings = query.list_listings_for_account(viewer, "ml-main-01")
+    submissions = query.list_submissions_for_account(viewer, "ml-main-01")
+    jobs = query.list_jobs_for_account(viewer, "ml-main-01")
+    assert len(listings) == len(result.submissions)
+    assert {s.submission_id for s in submissions} == submission_ids
+    assert {j.job_id for j in jobs} == job_ids
+    assert all(l.channel_account_key == "ml-main-01" for l in listings)
+    # 其它账号/不存在账号不越界返回本账号行：
+    assert query.list_listings_for_account(viewer, "other-acct") == ()
+    assert query.list_submissions_for_account(viewer, "other-acct") == ()
+    assert query.list_jobs_for_account(viewer, "other-acct") == ()
+    # 缺 READ 一律拒绝：
+    no_read = ctx_with_capabilities(Capability.CHANNEL_PUBLISH)
+    for call in (
+        lambda: query.list_listings_for_account(no_read, "ml-main-01"),
+        lambda: query.list_submissions_for_account(no_read, "ml-main-01"),
+        lambda: query.list_jobs_for_account(no_read, "ml-main-01"),
+        lambda: query.list_prices_for_account(no_read, "ml-main-01"),
+    ):
+        with pytest.raises(PermissionDeniedError):
+            call()
+    # 脏 key 清洗失败（fail-closed，不回显输入值）：
+    for call in (
+        lambda: query.list_listings_for_account(viewer, " bad key "),
+        lambda: query.list_submissions_for_account(viewer, " bad key "),
+        lambda: query.list_jobs_for_account(viewer, " bad key "),
+        lambda: query.list_prices_for_account(viewer, " bad key "),
+    ):
+        with pytest.raises(InvalidArgumentError):
+            call()
+
+
+def test_query_prices_for_account_is_account_scoped_and_stable() -> None:
+    """list_prices_for_account 返回该账号全部售价历史（occurred_at 稳定排序），
+    跨 SKU 聚合但不改单 SKU 追加语义。"""
+    command, query, store = service_pair()
+    editor = ctx_for(Role.EDITOR)
+    set_price(command, editor, sku="sku-1", amount=10000, at=t(5))
+    set_price(command, editor, sku="sku-2", amount=11000, at=t(6))
+    set_price(command, editor, sku="sku-1", amount=12000, at=t(7))
+    viewer = ctx_for(Role.VIEWER)
+    rows = query.list_prices_for_account(viewer, "ml-main-01")
+    assert [(r.internal_sku, r.amount) for r in rows] == [
+        ("sku-1", 10000), ("sku-2", 11000), ("sku-1", 12000),
+    ]
+    assert query.list_prices_for_account(viewer, "other-acct") == ()
+
+
+def test_query_account_detail_store_drift_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """账号级窄面逐项核验：Store 返回坏类型行 fail-closed（不回显输入值）。"""
+    store = FakeChannelStore()
+    query = ChannelQueryService(store=store)  # type: ignore[arg-type]
+    viewer = ctx_for(Role.VIEWER)
+    bad = (object(),)  # 坏类型行：store 方法返回但逐项类型核验失败
+    cases = [
+        ("list_listings_for_account", "listing"),
+        ("list_submissions_for_account", "submission"),
+        ("list_jobs_for_account", "job"),
+        ("list_prices_for_account", "price"),
+    ]
+    for method, _kind in cases:
+        monkeypatch.setattr(store, method, lambda _key: bad)
+        with pytest.raises(InvalidStateError):
+            getattr(query, method)(viewer, "ml-main-01")
+        monkeypatch.undo()
 
 
 # ---------------------------------------------------------------------------

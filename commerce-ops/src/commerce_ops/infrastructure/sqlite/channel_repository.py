@@ -3564,6 +3564,27 @@ class SQLiteChannelStore:
     ) -> Sequence[ChannelPriceRecord]:
         return self._prices.list(channel_account_key, internal_sku)
 
+    def list_prices_for_account(
+        self, channel_account_key: str
+    ) -> Sequence[ChannelPriceRecord]:
+        """该账号的全部售价记录（occurred_at 升序、同刻 internal_sku 升序、同
+        (账号, SKU) 按 price_record_seq 升序，稳定排序；追加式历史不改写）。"""
+        account_key = _clean_key(channel_account_key, field="channel_account_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                _PRICE_SELECT
+                + " WHERE channel_account_key = ?"
+                + " ORDER BY occurred_at, internal_sku, price_record_seq",
+                (account_key,),
+            ).fetchall()
+            return tuple(_decode_price_row(row) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
     def next_pending_job(self) -> Job | None:
         conn = self._database.connect()
         try:

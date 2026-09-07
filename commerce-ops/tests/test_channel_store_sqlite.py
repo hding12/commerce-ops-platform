@@ -758,6 +758,35 @@ def test_store_delete_draft_plan_is_idempotent(db_path: str) -> None:
         store.delete_draft_plan("plan-del")
 
 
+def test_store_list_prices_for_account_is_account_scoped_and_stable(db_path: str) -> None:
+    """账号级售价聚合：occurred_at / internal_sku / price_record_seq 稳定排序，
+    只含该账号记录，且不改单 SKU 追加式历史语义。"""
+    _, store = build_env(db_path)
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    writer = ctx_writer()
+    svc.set_channel_price(writer, channel_account_key=_ACCOUNT, internal_sku=_SKU,
+                          amount=10000, occurred_at=t(5))
+    svc.set_channel_price(writer, channel_account_key=_ACCOUNT, internal_sku=_SKU2,
+                          amount=11000, occurred_at=t(6))
+    # 同刻同 SKU 追加：同 occurred_at 两条 → 以 price_record_seq 稳定定序。
+    svc.set_channel_price(writer, channel_account_key=_ACCOUNT, internal_sku=_SKU,
+                          amount=12000, occurred_at=t(7))
+    svc.set_channel_price(writer, channel_account_key=_ACCOUNT, internal_sku=_SKU,
+                          amount=99999, note="dup-time", occurred_at=t(7))
+
+    rows = store.list_prices_for_account(_ACCOUNT)
+    assert [(r.internal_sku, r.amount, r.note) for r in rows] == [
+        (_SKU, 10000, None),
+        (_SKU2, 11000, None),
+        (_SKU, 12000, None),
+        (_SKU, 99999, "dup-time"),
+    ]
+    assert store.list_prices_for_account("missing-acct") == ()
+    # 单 (账号, SKU) 历史 API 语义不被账号级聚合改写：
+    single = store.list_price_records(_ACCOUNT, _SKU)
+    assert [r.amount for r in single] == [10000, 12000, 99999]
+
+
 # ---------------------------------------------------------------------------
 # 2. 成功发布主链路（真实 SQLite Store + Application 服务 + 真实 Worker）
 # ---------------------------------------------------------------------------

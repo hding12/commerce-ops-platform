@@ -495,6 +495,13 @@ class ChannelStore(Protocol):
     ) -> Sequence[ChannelPriceRecord]:
         """该 (账号, SKU) 的全部售价记录（occurred_at 升序；追加式历史）。"""
 
+    def list_prices_for_account(
+        self, channel_account_key: str
+    ) -> Sequence[ChannelPriceRecord]:
+        """该账号的**全部**售价记录（追加式；occurred_at 升序、同刻 internal_sku
+        升序、同 (账号, SKU) 按 price_record_seq 升序，稳定排序；供账号页售价历史
+        聚合，不做跨 SKU 去重、不修改单 SKU 历史语义）。"""
+
     def next_pending_job(self) -> Job | None:
         """返回最早的 PENDING Job（created_at 升序、同刻 job_id 升序；只读扫描）。
 
@@ -727,6 +734,63 @@ class ChannelQueryService:
             raise _state("store", _REASON_STORE_INVALID,
                          "the store returned an invalid job row")
         return job
+
+    # ---------------------------------------------- 账号级只读窄面（S6-05A1）
+    # 渠道账号详情只读聚合：Listings / Submissions / Jobs / 全部售价历史。每个方法
+    # 与其它只读方法一致 —— 先要求 ``Capability.READ``、严格清洗 account key、逐项
+    # 类型核验并**保持存储顺序**；不调用 Adapter、不做平台 IO、不写数据。
+
+    def list_listings_for_account(
+        self, context: object, channel_account_key: object
+    ) -> tuple[ChannelListing, ...]:
+        """某账号的全部 Listing（存储顺序；账号页只读聚合）。"""
+        self._require_read(context)
+        return _checked_tuple(
+            self._store.list_listings_for_account(
+                clean_identity_token(channel_account_key, field="channel_account_key")
+            ),
+            ChannelListing,
+            "listing",
+        )
+
+    def list_submissions_for_account(
+        self, context: object, channel_account_key: object
+    ) -> tuple[Submission, ...]:
+        """某账号的全部 Submission（存储顺序；账号页只读聚合）。"""
+        self._require_read(context)
+        return _checked_tuple(
+            self._store.list_submissions_for_account(
+                clean_identity_token(channel_account_key, field="channel_account_key")
+            ),
+            Submission,
+            "submission",
+        )
+
+    def list_jobs_for_account(
+        self, context: object, channel_account_key: object
+    ) -> tuple[Job, ...]:
+        """某账号的全部 Job（存储顺序；账号页 Job 聚合）。"""
+        self._require_read(context)
+        return _checked_tuple(
+            self._store.list_jobs_for_account(
+                clean_identity_token(channel_account_key, field="channel_account_key")
+            ),
+            Job,
+            "job",
+        )
+
+    def list_prices_for_account(
+        self, context: object, channel_account_key: object
+    ) -> tuple[ChannelPriceRecord, ...]:
+        """某账号的**全部**售价历史（存储顺序；账号页售价聚合，追加式只读）。"""
+        self._require_read(context)
+        return _checked_tuple(
+            self._store.list_prices_for_account(
+                clean_identity_token(channel_account_key, field="channel_account_key")
+            ),
+            ChannelPriceRecord,
+            "price",
+        )
 
 
 def _checked_tuple(rows: object, row_type: type, kind: str) -> tuple[Any, ...]:
