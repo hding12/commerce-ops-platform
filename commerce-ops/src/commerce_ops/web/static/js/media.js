@@ -359,6 +359,17 @@ export function heroActionsFor(status) {
   return [];
 }
 
+//: 渲染用写动作集合：写入口以“当前会话可写”为前提，再按版本状态取 heroActionsFor 子集。
+//: 只读视图（Viewer / canWrite=false）对 DRAFT、READY、ARCHIVED 任一版本都无写动作，
+//: 仅保留版本名称 / 状态 / 绑定计数 / 更新时间等只读事实。不要把 heroActionsFor(status)
+//: 单独当作渲染授权依据——它只描述“该状态技术上允许哪些动作”，不描述会话是否可写。
+export function renderableHeroActions(status, canWrite) {
+  if (!canWrite) {
+    return [];
+  }
+  return heroActionsFor(status);
+}
+
 //: 错误 reason 读取（只用于语义判断，不做展示正文）。
 export function errorReason(payload) {
   if (payload && payload.error && payload.error.details
@@ -1876,59 +1887,66 @@ function renderHeroList(listEl) {
         + `更新 ${formatVersionTime(version)}` }));
     head.append(el("span", { class: "md-hero-fill", style: "flex:1;" }));
     row.append(head);
-    const actionsLine = el("div", { class: "md-hero-actions" });
-    const allowed = heroActionsFor(version.status);
-    if (allowed.indexOf("set_binding") !== -1) {
-      actionsLine.append(button("编辑绑定", "", () => {
-        state.selectedHeroId = version.hero_version_id;
-        renderHeroPanel();
-      }));
+    // 写入口渲染以“当前会话可写”为前提：只读视图（Viewer / canWrite=false）对 DRAFT、
+    // READY、ARCHIVED 任一版本都不渲染编辑绑定 / 重命名 / 发布 / 删除草稿 / 归档 /
+    // 克隆为新草稿等写操作控件，仅展示名称 / 状态 / 绑定计数 / 更新时间等只读事实。
+    // renderableHeroActions 先判 canWrite 再按状态取 heroActionsFor 子集；不得把
+    // heroActionsFor(status) 单独当作渲染授权依据，否则会绕过 state.canWrite。
+    const allowed = renderableHeroActions(version.status, state.canWrite);
+    if (allowed.length > 0) {
+      const actionsLine = el("div", { class: "md-hero-actions" });
+      if (allowed.indexOf("set_binding") !== -1) {
+        actionsLine.append(button("编辑绑定", "", () => {
+          state.selectedHeroId = version.hero_version_id;
+          renderHeroPanel();
+        }));
+      }
+      if (allowed.indexOf("rename_draft") !== -1) {
+        actionsLine.append(button("重命名", "", () => {
+          inlineEditor(row, version.version_name || "", "保存名称",
+            (name) => runHeroAction("rename_draft", { hero_version_id:
+              version.hero_version_id, version_name: name }, "重命名草稿"));
+        }));
+      }
+      if (allowed.indexOf("promote") !== -1) {
+        actionsLine.append(button("发布（READY）", "md-primary", () => {
+          const missing = actives.filter((v) => !(version.bindings || [])
+            .some((b) => b && b.variant_id === v.variant_id));
+          if (missing.length > 0) {
+            alertError(`还有 ${missing.length} 个活动变体未绑定主图`
+              + "（如：" + missing[0].label + "），建议先绑定完整再发布。");
+            return;
+          }
+          runHeroAction("promote", { hero_version_id: version.hero_version_id },
+            "发布草稿");
+        }));
+      }
+      if (allowed.indexOf("delete_draft") !== -1) {
+        actionsLine.append(button("删除草稿", "md-danger", () => {
+          if (!window.confirm(`确定删除草稿「${version.version_name || ""}」？`
+            + "删除后不可恢复。")) return;
+          runHeroAction("delete_draft", { hero_version_id:
+            version.hero_version_id }, "删除草稿");
+        }));
+      }
+      if (allowed.indexOf("archive") !== -1) {
+        actionsLine.append(button("归档", "", () => {
+          if (!window.confirm(`确定归档版本「${version.version_name || ""}」？`
+            + "归档后仍可被渠道计划选用但会警示。")) return;
+          runHeroAction("archive", { hero_version_id: version.hero_version_id },
+            "归档版本");
+        }));
+      }
+      if (allowed.indexOf("clone_draft") !== -1) {
+        actionsLine.append(button("克隆为新草稿", "", () => {
+          inlineEditor(row, cloneNameSuggestion(version.version_name),
+            "克隆为新草稿", (name) => runHeroAction("clone_draft",
+            { source_version_id: version.hero_version_id, version_name: name },
+            "克隆草稿"));
+        }));
+      }
+      row.append(actionsLine);
     }
-    if (allowed.indexOf("rename_draft") !== -1) {
-      actionsLine.append(button("重命名", "", () => {
-        inlineEditor(row, version.version_name || "", "保存名称",
-          (name) => runHeroAction("rename_draft", { hero_version_id:
-            version.hero_version_id, version_name: name }, "重命名草稿"));
-      }));
-    }
-    if (allowed.indexOf("promote") !== -1) {
-      actionsLine.append(button("发布（READY）", "md-primary", () => {
-        const missing = actives.filter((v) => !(version.bindings || [])
-          .some((b) => b && b.variant_id === v.variant_id));
-        if (missing.length > 0) {
-          alertError(`还有 ${missing.length} 个活动变体未绑定主图`
-            + "（如：" + missing[0].label + "），建议先绑定完整再发布。");
-          return;
-        }
-        runHeroAction("promote", { hero_version_id: version.hero_version_id },
-          "发布草稿");
-      }));
-    }
-    if (allowed.indexOf("delete_draft") !== -1) {
-      actionsLine.append(button("删除草稿", "md-danger", () => {
-        if (!window.confirm(`确定删除草稿「${version.version_name || ""}」？`
-          + "删除后不可恢复。")) return;
-        runHeroAction("delete_draft", { hero_version_id:
-          version.hero_version_id }, "删除草稿");
-      }));
-    }
-    if (allowed.indexOf("archive") !== -1) {
-      actionsLine.append(button("归档", "", () => {
-        if (!window.confirm(`确定归档版本「${version.version_name || ""}」？`
-          + "归档后仍可被渠道计划选用但会警示。")) return;
-        runHeroAction("archive", { hero_version_id: version.hero_version_id },
-          "归档版本");
-      }));
-    }
-    if (allowed.indexOf("clone_draft") !== -1) {
-      actionsLine.append(button("克隆为新草稿", "", () => {
-        inlineEditor(row, cloneNameSuggestion(version.version_name),
-          "克隆为新草稿", (name) => runHeroAction("clone_draft",
-          { source_version_id: version.hero_version_id, version_name: name },
-          "克隆草稿"));
-      }));
-    }
-    row.append(actionsLine);
     if (version.hero_version_id === state.selectedHeroId) {
       row.classList.add("selected");
     }

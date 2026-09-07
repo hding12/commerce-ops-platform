@@ -432,6 +432,35 @@ out.readyNotEditable =
   ["set_binding", "remove_binding", "rename_draft", "promote", "delete_draft"]
     .every((a) => out.heroActions.ready.indexOf(a) === -1);
 
+// ---- 渲染授权：写入口必须以 canWrite 为前提（只读 Viewer 对任何状态都无写动作） ----
+// renderableHeroActions(status, canWrite)：Viewer（canWrite=false）→ []；
+// Editor（canWrite=true）→ 与 heroActionsFor(status) 一致，绝不靠状态单因子放行。
+out.renderable = {
+  viewer: {
+    draft: m.renderableHeroActions("draft", false),
+    ready: m.renderableHeroActions("ready", false),
+    archived: m.renderableHeroActions("archived", false),
+    bogus: m.renderableHeroActions("bogus", false),
+  },
+  editor: {
+    draft: m.renderableHeroActions("draft", true),
+    ready: m.renderableHeroActions("ready", true),
+    archived: m.renderableHeroActions("archived", true),
+  },
+};
+out.viewerReadOnly =
+  out.renderable.viewer.draft.length === 0
+  && out.renderable.viewer.ready.length === 0
+  && out.renderable.viewer.archived.length === 0
+  && out.renderable.viewer.bogus.length === 0;
+// Editor 行为保持不变：可写时渲染集合与 heroActionsFor 完全一致
+out.editorMatchesHeroActions =
+  JSON.stringify(out.renderable.editor) === JSON.stringify({
+    draft: out.heroActions.draft,
+    ready: out.heroActions.ready,
+    archived: out.heroActions.archived,
+  });
+
 // ---- 动作请求体（extra forbid 关键字段） ----
 const src = { revision_id: "rev-0001", revision_number: 3 };
 out.detailBody = {
@@ -920,6 +949,41 @@ def test_js_hero_status_actions_ready_readonly(facts: dict[str, Any]) -> None:
     assert set(actions["archived"]) == {"clone_draft"}
     assert actions["unknown"] == []
     assert facts["readyNotEditable"] is True  # READY 不可绑定 / 改名 / 发布 / 删除
+
+
+def test_js_viewer_renderable_hero_actions_all_status_readonly(facts: dict[str, Any]) -> None:
+    """Viewer（canWrite=false）在 DRAFT / READY / ARCHIVED 任一主图版本下都没有写入口。
+    渲染用动作集（renderableHeroActions）必须以 canWrite 为前提，不能单靠 heroActionsFor
+    (status) 放行——否则 READY/ARCHIVED 的克隆 / 归档会绕过只读门禁。"""
+    r = facts["renderable"]
+    # 只读视图对三种状态（含未知状态）均无写动作
+    assert facts["viewerReadOnly"] is True
+    for status in ("draft", "ready", "archived"):
+        assert r["viewer"][status] == [], f"Viewer {status} 不应有写入口：{r['viewer'][status]}"
+    # Editor（可写）行为保持：渲染集合与 heroActionsFor(status) 完全一致
+    assert facts["editorMatchesHeroActions"] is True
+    assert set(r["editor"]["draft"]) == {
+        "set_binding", "remove_binding", "rename_draft", "promote",
+        "delete_draft"}
+    assert set(r["editor"]["ready"]) == {"clone_draft", "archive"}
+    assert set(r["editor"]["archived"]) == {"clone_draft"}
+
+
+def test_media_js_hero_list_write_controls_gated_by_canwrite() -> None:
+    """源码级防回归：主图版本列表的写操作控件必须经 renderableHeroActions(status,
+    canWrite) 授权渲染，不能直接以 heroActionsFor(status) 作为渲染依据（否则会绕过
+    state.canWrite 让 Viewer 看到归档 / 克隆等按钮）。"""
+    src = _src()
+    # 纯函数存在且同时消费状态与可写标志
+    assert "export function renderableHeroActions(status, canWrite)" in src
+    assert "if (!canWrite)" in src and "return [];" in src
+    # 列表渲染把 status 与会话 canWrite 一起交给授权 helper
+    assert "renderableHeroActions(version.status, state.canWrite)" in src
+    # 旧绕过形态必须消失：不再用 heroActionsFor(version.status) 单因子决定按钮
+    assert "const allowed = heroActionsFor(version.status);" not in src
+    # 渲染只保留只读事实区，写控件整体只在可写前提下构建
+    assert "if (allowed.length > 0)" in src
+    assert 'class: "md-hero-actions"' in src
 
 
 def test_js_detail_action_bodies_payload_keys(facts: dict[str, Any]) -> None:
