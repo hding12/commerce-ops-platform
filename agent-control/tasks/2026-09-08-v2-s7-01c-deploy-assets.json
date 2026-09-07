@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-08-v2-s7-01c-deploy-assets",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01c-deploy-assets",
+  "objective": "实现 S7-01 可安装部署资产与纯静态渲染/预检内核，冻结 systemd/Caddy/env 的真实产物；本任务不执行 systemctl、不实现生命周期 CLI。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "deploy/commerce-ops/**",
+    "commerce-ops/src/commerce_ops/cli/deploy_assets.py",
+    "commerce-ops/tests/test_deploy_assets.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/deploy.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_deploy_assets.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "提供 web/worker/caddy 三个专用 commerce-ops 用户 systemd 模板、env 正式占位模板、Caddyfile 模板、唯一 install.sh bootstrap 骨架和最小中文 README；模板不含真实值/密码/hash。",
+    "Caddy 默认仅监听可配置 HTTP :8080，Basic Auth 从 users.caddy snippet import，reverse_proxy 内覆盖 X-Authenticated-User，FastAPI 上游固定回环；模板不得包含 80/443、TLS、s-ui/VPN 修改或 OAuth token。",
+    "deploy_assets.py 只做确定性路径/env 校验、模板渲染、内容 hash、preflight 计划与安全文件写辅助；不读取环境隐式默认、不调用 systemctl/caddy、不创建真实系统用户。",
+    "测试覆盖渲染快照、缺键/80或443端口/非回环上游/路径重叠拒绝、伪造 Header 覆盖结构、专用用户与权限声明、重复渲染字节一致；必要时只对合成 Caddy token 做静态断言。",
+    "不读取正式数据/凭证，不运行真实安装，不触碰生产端口，不修改主 CLI 注册。提交一笔 allowlist commit。"
+  ]
+}

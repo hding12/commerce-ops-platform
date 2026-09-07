@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-08-v2-s7-03b-final-gate-report",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-03b-final-gate-report",
+  "objective": "实现 S7-03 final-gate 机器报告的纯领域生成/校验内核，严格区分 synthetic pre-gate 与 migration_replica 最终报告；不执行测试命令或 enable-writes。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/acceptance/**",
+    "commerce-ops/tests/test_final_gate_report.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/system/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_final_gate_report.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "实现冻结 schema v1：13 个维度、五种 evidence 状态、统一 binding、artifact hash、canonical self-hash；未知字段/重复 evidence/坏 hash/绑定漂移全部 fail-closed。",
+    "synthetic_gate_root 只能生成 S7-03 pre-gate 结论，绝不声称 Stage 7 Barrier；migration_replica 只有 13 维齐全且 failed/unknown/missing/stale 全零才可形成最终通过候选。",
+    "支持同绑定 passed evidence 的显式复用并校验原 artifact/hash；不同 commit/package/python/lock/config/input/data-root/schema/migration 任何一项漂移均标记 stale 或拒绝。",
+    "本模块只组装和验证调用方提供的证据，不运行 shell、不读取 env/正式数据、不改变 system runtime mode、不调用 enable-writes。",
+    "测试覆盖代表性通过报告及每个阻断状态、缺维度、synthetic 冒充最终、artifact 篡改、绑定漂移、自哈希篡改和 canonical 确定性。提交一笔 allowlist commit。"
+  ]
+}

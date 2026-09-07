@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-08-v2-s7-02b-backup-core",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-02b-backup-core",
+  "objective": "按冻结合同实现 V2 Files+SQLite 一致备份、manifest 与确定性 verify 内核；不实现 restore、migration 或 CLI。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/backup/**",
+    "commerce-ops/tests/test_backup_core.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/**",
+    "commerce-ops/src/commerce_ops/infrastructure/files/**",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_backup_core.py commerce-ops/tests/test_global_write_lock.py commerce-ops/tests/test_sqlite_database.py commerce-ops/tests/test_file_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "实现不可变 manifest/DTO、canonical JSON/hash、稳定 reason 与显式端口；备份只接受显式数据根/备份根和注入依赖，不读取正式 env，不扩展维护只读 allowlist。",
+    "备份在 GlobalWriteLock 内复核静止点、用 sqlite3 online backup 形成 DB 快照并枚举权威 Files，锁外按 inode/size/hash 复制；任何并发漂移、非终态、未知文件、符号链接或 DB 侧车 fail-closed。",
+    "正式备份只含 manifest、manifest.sha256、db/revisions/media-blobs payload 与确定性 verify-report；secrets/staging/logs/.env/原始响应绝不读取或复制。",
+    "独立 verify 纯只读且重复输出字节一致：重算 payload 校验结果并逐字节比对落盘 verify-report；报告或 payload 缺失/篡改/额外未知文件均 corrupt_backup。",
+    "测试使用合成临时根覆盖成功、重复 backup_id、锁超时、in-flight、源漂移、符号链接、复制中断清理、DB/FK/schema/hash/引用失败与报告篡改；不实现 restore/migration/CLI。提交一笔 allowlist commit。"
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "task_id": "2026-09-08-v2-s7-01b-user-store",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01b-user-store",
+  "objective": "落地 S7-01 生产用户权威存储：新增 SQLite schema v14、用户领域/仓库与可直接注入 Web UserAccessResolver 的生产只读解析能力，不在本任务处理 Caddy 文件或 CLI。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/system/users.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/user_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_user_accounts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_user_accounts.py commerce-ops/tests/test_sqlite_database.py commerce-ops/tests/test_web_foundation.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增连续 schema v14 用户表，只保存 username、四角色、enabled 与非敏感更新时间元数据；不保存密码/hash/token，username 使用冻结规则且无 delete 路径。",
+    "Application 用户 DTO/Port 与 SQLite 实现支持 add、update role/enabled、disable、get/list、resolve；所有写操作单事务，重复 add/不存在用户/并发冲突使用既有稳定错误，不泄漏 SQL 或路径。",
+    "resolve(actor) 可直接满足 web.security.roles.UserAccessResolver：只有存在且 enabled 的合法用户返回 Role，未知/禁用返回 None，损坏行 fail-closed 而不是静默授权。",
+    "测试覆盖 migration 14 幂等/checksum、四角色、禁用与恢复、重复/并发、损坏行、用户名边界；不修改既有角色/Capability/维护只读语义。",
+    "只使用临时 SQLite；不读取正式数据或凭证，不触碰 Caddy/部署/CLI，不执行 enable-writes。提交一笔 allowlist commit。"
+  ]
+}
