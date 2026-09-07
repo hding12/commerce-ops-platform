@@ -1,0 +1,42 @@
+{
+  "task_id": "2026-09-07-v2-s5-03b-inventory-ui",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-03b-inventory-ui",
+  "objective": "按既定中文 Product Browser 信息架构实现“库存与成本”页面：SKU 缩略图、库存/占用/剩余、入出库/盘点、成本历史、重分配与 BLOCKED 修复提示。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/pages/inventory.py",
+    "commerce-ops/src/commerce_ops/web/templates/product_inventory.html",
+    "commerce-ops/src/commerce_ops/web/static/css/inventory.css",
+    "commerce-ops/src/commerce_ops/web/static/js/inventory.js",
+    "commerce-ops/tests/test_inventory_frontend_contracts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/deps.py",
+    "commerce-ops/src/commerce_ops/web/templates/base.html",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s503b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s503b-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_inventory_frontend_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先按根 AGENTS.md 使用 ui-ux-pro-max 与 frontend-design 审查；延续现有 Product Browser 视觉语言，界面中文，商品内容保留西班牙语。",
+    "页面属于商品详情的“库存与成本”区块；每 SKU 行展示可辨识缩略图、Variant/SKU、总库存、确认占用、不确定占用、剩余可发布和当前采购成本。",
+    "界面使用‘商品入库/商品出库/库存盘点’，不暴露 quantity_delta/movement；盘点实时展示系统数、实盘数、增减差额、调整后和必填原因。",
+    "成本历史与库存历史清晰分区；渠道售价不进入本页；缺成本仅警告，不阻断库存操作。",
+    "重分配提供目标账号数量审核与一次确认，明确先减后增；运行中有可见状态，UNKNOWN/NEEDS_REVIEW 不伪装成功。",
+    "BLOCKED 卡片必须中文展示总库存、确认占用、不确定占用、剩余、本计划需要、缺口，并给出增加库存/降低发布数量/取消计划入口。",
+    "Viewer 只读且不渲染写控件；Editor/有权限角色按服务端能力显示；loading/empty/error/conflict/提交中/成功状态可理解，键盘 focus 可见。",
+    "JS 使用 API，不直接拼写业务状态变更；失败回滚 UI，刷新显示持久化结果，防重复提交。",
+    "仅生成一个 allowlist 提交；低层合同测试通过，真实浏览器由后续组合任务/Codex 验收。"
+  ]
+}

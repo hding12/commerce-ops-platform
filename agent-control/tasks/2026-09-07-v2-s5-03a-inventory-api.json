@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-07-v2-s5-03a-inventory-api",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-03a-inventory-api",
+  "objective": "实现 S5 库存与成本 JSON API：查询 SKU 库存/成本/占用，提交入库、出库、盘点、成本录入与重分配命令；仅调用 Application Service。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/api/inventory.py",
+    "commerce-ops/tests/test_inventory_api.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/deps.py",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s503a-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s503a-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_inventory_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "使用独立 APIRouter 和依赖注入，仅调用冻结 Application Query/Command Service，不直接访问 SQLite、文件或渠道 API。",
+    "读接口 Viewer 可用；入库/出库/盘点要求 product.write，成本要求 pricing.write，重分配要求 inventory.write；维护只读门禁与 CSRF/身份由既有 Web 安全链强制。",
+    "所有数量/成本/分配来自用户请求的严格整数，bool/字符串/0 或负数按合同拒绝；AI 不参与任何数值。",
+    "中文稳定错误结构区分校验、权限、只读维护、冲突、库存不足/BLOCKED 与 UNKNOWN；不回显 secret、SQL、路径或原始 payload。",
+    "幂等键、actor 和 revision 由可信请求上下文传给 Service；重复点击不产生重复写。",
+    "测试覆盖角色、CSRF、输入边界、成功/冲突/BLOCKED/UNKNOWN、无直接 Repository 调用和响应不含敏感字段。",
+    "仅生成一个 allowlist 提交；报告退出码、越界和敏感路径声明。"
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "task_id": "2026-09-07-v2-s6-05a-channel-api",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-05a-channel-api",
+  "objective": "实现 S6 渠道总览、账号售价、Listing Plan、Submission/Job 与单 Listing 实时查询 JSON API，仅经 Channel Application Service。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/api/channel.py",
+    "commerce-ops/tests/test_channel_api.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/deps.py",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s605a-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s605a-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "独立 APIRouter，仅依赖 Application Service；不得直接访问 SQLite、adapter client、credential 或文件。",
+    "总览触发每账号一次轻量检查；账号详情读本地数据；单 Listing 详情进入时执行一次实时 read/sync，失败返回 query_status=failed 与旧 snapshot 时间。",
+    "价格、发布数量、units_per_sale 和发布确认仅接收严格用户值；AI 只可请求类目候选/解释，不生成正式 category_id 或数值。",
+    "Viewer 可读/sync 不可发布；Editor 可草稿/价格不可 confirm/publish/resubmit；Publisher/Admin 才能触发发布动作，后端显式校验。",
+    "确认只创建冻结 Submission/Job，不同步等待渠道；重复点击幂等；Job 运行状态明确返回，UNKNOWN 不提供自动重试。",
+    "错误响应中文可理解且区分 BLOCKED_PRICE_CHANGED、库存不足、FAILED、UNKNOWN、NEEDS_REVIEW；不泄露 payload/response/secret。",
+    "测试覆盖角色、CSRF、轻量/实时查询边界、snapshot 失败回退、确认幂等、取消与运行态错误。",
+    "仅生成一个 allowlist 提交；报告退出码、越界和敏感路径声明。"
+  ]
+}

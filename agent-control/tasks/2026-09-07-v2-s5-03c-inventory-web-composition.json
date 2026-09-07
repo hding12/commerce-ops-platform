@@ -1,0 +1,41 @@
+{
+  "task_id": "2026-09-07-v2-s5-03c-inventory-web-composition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-03c-inventory-web-composition",
+  "objective": "组合 S5 库存/成本 Repository、Service、API 与页面到 FastAPI，建立全合成浏览器验收 fixture 和入口导航，不读取正式商品库。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/deps.py",
+    "commerce-ops/src/commerce_ops/web/api/__init__.py",
+    "commerce-ops/src/commerce_ops/web/pages/__init__.py",
+    "commerce-ops/src/commerce_ops/web/templates/base.html",
+    "commerce-ops/tests/test_inventory_web_composition.py",
+    "commerce-ops/tests/fixtures/inventory/**"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/api/inventory.py",
+    "commerce-ops/src/commerce_ops/web/pages/inventory.py",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "commerce-ops/src/commerce_ops/web/templates/product_inventory.html",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s503c-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s503c-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_inventory_web_composition.py commerce-ops/tests/test_inventory_api.py commerce-ops/tests/test_inventory_frontend_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "注册 Repository/Service/API/Page，启动时统一数据根并执行 migration；入口仍经既有认证、角色、维护门禁和 CSRF。",
+    "提供仅临时数据根可使用的合成 Product/Variant/SKU/缩略图/库存/成本/账号分配 fixture；禁止复制正式 workspace/state、媒体或凭证。",
+    "商品详情导航包含‘库存与成本’，页面可完成查询、入库、出库、盘点、成本录入、历史查看和错误重分配主链路。",
+    "测试验证 Viewer 只读、Editor 写权限、幂等重复提交、刷新持久化、BLOCKED/UNKNOWN 和本地错误中文展示。",
+    "提供可由 Codex 启动的 uvicorn 验收方式；真实浏览器验收必须覆盖缩略图、录入、调整、历史、重分配和 BLOCKED。",
+    "仅生成一个 allowlist 提交；报告退出码、越界和合成 fixture 范围。"
+  ]
+}

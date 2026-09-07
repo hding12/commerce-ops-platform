@@ -1,0 +1,45 @@
+{
+  "task_id": "2026-09-07-v2-s6-05c-channel-web-composition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-05c-channel-web-composition",
+  "objective": "组合 S6 Channel Repository/Service/Worker adapters、API 与页面到平台，建立全合成 fake-server 浏览器 fixture 和入口导航。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/deps.py",
+    "commerce-ops/src/commerce_ops/web/api/__init__.py",
+    "commerce-ops/src/commerce_ops/web/pages/__init__.py",
+    "commerce-ops/src/commerce_ops/web/templates/base.html",
+    "commerce-ops/tests/test_channel_web_composition.py",
+    "commerce-ops/tests/fixtures/channel/**"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/web/api/channel.py",
+    "commerce-ops/src/commerce_ops/web/pages/channel.py",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "commerce-ops/src/commerce_ops/web/templates/channel_*.html",
+    "commerce-ops/src/commerce_ops/web/templates/listing_plan.html",
+    "mercado-ops/workspace/**",
+    "paris-ops/workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s605c-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s605c-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_web_composition.py commerce-ops/tests/test_channel_api.py commerce-ops/tests/test_channel_frontend_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "注册 Channel Repository/Service/API/Page 与 Worker factory，所有入口使用统一数据根、认证授权、维护门禁、审计和幂等。",
+    "使用临时数据根和 fake Mercado/Paris server 创建两个账号、价格、计划、Listing、成功/FAILED/UNKNOWN/snapshot 历史 fixture；不读取真实 token/state。",
+    "总览只轻量检查，账号页本地查询，Listing 详情一次实时查询；失败显示旧 snapshot 及时间而不伪装实时。",
+    "真实浏览器主链路可覆盖售价、四步计划、确认后 Job 提示、角色权限、BLOCKED 库存、FAILED、UNKNOWN 与对账入口。",
+    "测试确认冻结 payload/hash、重复点击无二次发送、Viewer/Editor/Publisher/Admin 后端与前端一致。",
+    "提供 Codex 可启动的 uvicorn/fake worker 验收方式；绝不调用生产渠道写 API。",
+    "仅生成一个 allowlist 提交；报告退出码、越界和合成 fixture 范围。"
+  ]
+}

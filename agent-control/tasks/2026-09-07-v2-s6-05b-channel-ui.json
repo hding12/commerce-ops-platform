@@ -1,0 +1,46 @@
+{
+  "task_id": "2026-09-07-v2-s6-05b-channel-ui",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-05b-channel-ui",
+  "objective": "实现中文渠道三级页面与 Listing Plan 四步向导：渠道总览、账号详情、Listing 详情实时状态、售价维护、计划确认和 Job 明示。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/pages/channel.py",
+    "commerce-ops/src/commerce_ops/web/templates/channel_overview.html",
+    "commerce-ops/src/commerce_ops/web/templates/channel_account.html",
+    "commerce-ops/src/commerce_ops/web/templates/channel_listing.html",
+    "commerce-ops/src/commerce_ops/web/templates/listing_plan.html",
+    "commerce-ops/src/commerce_ops/web/static/css/channel.css",
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/tests/test_channel_frontend_contracts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/deps.py",
+    "commerce-ops/src/commerce_ops/web/templates/base.html",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s605b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s605b-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_frontend_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先使用 ui-ux-pro-max 与 frontend-design 审查；中文界面、商品内容西班牙语，延续现有 Product Browser 的清晰分区和视觉语言。",
+    "总览展示账号轻量状态和本地统计，不逐 Listing 实时请求；账号页展示本地 Listing Plans/Listings/Submissions/渠道售价/待处理。",
+    "Listing 详情加载时只实时查询一次；成功标注观测时间，失败醒目标注‘本次查询失败’，旧数据明确为历史记录并显示时间，无历史展示空态。",
+    "四步向导严格为发布目标→发布内容→售价与库存→检查并确认；用户决定账号/SKU/组合/category_id/价格/数量/units_per_sale/发布。",
+    "类目可由 AI/系统辅助候选，但正式 ID 必须用户确认；AI 不填价格、库存、数量或发布决定。",
+    "确认后明确显示 Job 正在运行，避免用户误以为无响应；FAILED/UNKNOWN/BLOCKED/NEEDS_REVIEW 提供中文解释和允许动作。",
+    "Viewer 不渲染发布控件；Editor 可编辑草稿和售价但不可发布/重提；Publisher/Admin 才显示确认发布。",
+    "loading/empty/error/stale/conflict/提交中/完成状态清晰，焦点可见、防重复提交；不展示 secret 或原始响应。",
+    "仅生成一个 allowlist 提交；低层合同测试通过，真实浏览器由组合任务/Codex 验收。"
+  ]
+}
