@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-07-v2-s6-04c-channel-store-atomic-integration",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s6-04c-channel-store-atomic-integration",
+  "objective": "把 S6 ChannelStore Application Port 与 migration 12/13 的统一 SQLite 存储真正接通，并保证 Worker 终态、Attempt、Listing 与多 SKU 占用效果在同一事务中全有或全无。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/channel_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/allocation_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_channel_store_sqlite.py",
+    "commerce-ops/tests/test_channel_sqlite_repository.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s604c-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s604c-secrets /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_store_sqlite.py commerce-ops/tests/test_channel_sqlite_repository.py commerce-ops/tests/test_channel_worker.py commerce-ops/tests/test_channel_worker_faults.py commerce-ops/tests/test_channel_services.py commerce-ops/tests/test_inventory_allocation_sqlite.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "提供可被 runtime_checkable ChannelStore 接受的 SQLiteChannelStore（或等价统一实现），完整映射账号、售价、Plan、Listing、Submission、Job 的冻结读写面；普通方法可复用现有窄 Repository，但不得改变 Application Port。",
+    "claim_job、claim_send、block_before_send、finalize_execution 均使用单个 BEGIN IMMEDIATE 事务与存储态 CAS；任何失败整笔回滚，不能通过调用多个各自提交的 Repository 方法伪装原子性。",
+    "finalize_execution 在同一事务内提交 Submission/新增 Attempt、Job 终态、可选 Listing/Plan 与完整 occupancy_effects 批次；第二个 SKU 校验或写入失败时前一 SKU、Submission、Attempt、Job、Listing 全部零变化。",
+    "CONFIRM 增 confirmed、MARK_UNKNOWN 增 unknown、CONFIRM_UNKNOWN 只把同一 Submission/SKU 既有 unknown 转 confirmed；使用由 submission_id+SKU+account 确定性派生的占用 change 身份，使 UNKNOWN 后 reconcile 可沿同一历史推进且重复终结不重复占用。",
+    "每个占用效果提交前在事务内复核 SKU 存在、总库存、该 SKU 所有账号占用和旧行；confirmed+unknown 不得超过 on_hand，confirm_unknown 要求既有 unknown 足够；不允许 UNKNOWN 自动释放或补偿写。",
+    "精确同内容终结重放幂等，状态或内容漂移稳定冲突；崩溃恢复再次扫描不重复效果。敏感 payload 仅以既有 SanitizedExchange/FrozenPayload 规则保存，不新增凭据字段。",
+    "测试至少覆盖真实 SQLite 的成功发布、超时 UNKNOWN、UNKNOWN 对账确认、多 SKU 第二项失败整笔回滚、事务注入失败回滚、并发/CAS、精确重放和 Worker 使用真实 SQLite Store 的恢复幂等主链路。",
+    "不修改 migration 12/13，不读取正式数据或 secrets；仅生成一个 allowlist 提交并报告退出码、越界与敏感路径声明。"
+  ]
+}
