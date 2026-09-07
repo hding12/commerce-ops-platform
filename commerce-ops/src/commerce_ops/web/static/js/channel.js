@@ -9,8 +9,9 @@
  *         一次实时渠道查询；query 与 snapshot 独立返回）
  *       · POST /api/v1/channel/prices                     设置渠道售价（pricing.write）
  *       · GET  /api/v1/channel/categories/search          官方类目候选（只读，渠道实时）
- *       · POST /api/v1/channel/ai/suggestions             AI 建议搜索词 / 文案（editor+，
- *         ai.invoke；只产生文本建议，绝不产生正式 category_id / 价格 / 数量）
+ *       · POST /api/v1/channel/ai/suggestions             AI 类目搜索词建议（仅
+ *         kind=category_search_term；Editor+ / ai.invoke；只产生建议文本，绝不产生
+ *         正式 category_id / 标题 / 描述 / 价格 / 数量）
  *       · GET/POST/PATCH /api/v1/channel/plans[…]/actions 草稿与确认动作
  *       · POST /api/v1/channel/submissions/{id}/actions   cancel/requeue/resubmit/
  *         reconcile
@@ -69,8 +70,10 @@
  *        → {data:{"category_id":token,"retrieved_at":ISO,
  *                 "attributes":[{"attribute_id":token,"required":bool,
  *                                 "domain":[str]|null}]}}
- *   POST /api/v1/channel/ai/suggestions {kind, channel_account_key, product_key?,
- *        current?} → {data:{"suggestions":[str]}}    // 只产生文本建议
+ *   POST /api/v1/channel/ai/suggestions {kind:"category_search_term",
+ *        channel_account_key, current?} → {data:{"suggestions":[str]}}
+ *        // AI 只辅助类目搜索词；标题/描述等发布内容来自正式商品数据与用户编辑，
+ *        // 不经 AI（V2/Codex 冻结决策），AI 也不产生价格/数量/发布决定。
  *
  *   GET    /api/v1/channel/plans/{plan_id} → {data:{"plan": ListingPlan 公开字段…}}
  *   POST   /api/v1/channel/plans {channel_account_key, product_key,
@@ -103,7 +106,9 @@
  *       · Viewer 不渲染发布控件；Editor 可编辑草稿与售价但不可发布/重提；仅
  *         Publisher/Admin 显示确认发布/重提/取消（后端 Capability 仍为权威）。
  *   - 角色/能力取自 base.html meta（app-can-write / app-can-publish / app-role）；
- *     AI 建议与候选只可被用户采纳，正式 category_id / 价格 / 数量 / 发布决定一律由用户决定。
+ *     AI 只辅助类目搜索词（kind=category_search_term）且建议只可被用户采纳；标题/描述
+ *     等发布内容来自正式商品数据与用户编辑，不经 AI；正式 category_id / 价格 / 数量 /
+ *     发布决定一律由用户决定。
  *   - 写请求串行单飞、带每次用户意图唯一 Idempotency-Key 与 X-CSRF-Token；提交中明确
  *     提示并禁用按钮，防重复提交；不展示 secret 或原始响应（错误只走白名单中文映射 +
  *     领域安全 message，绝不上屏原始 JSON）。
@@ -519,19 +524,21 @@ export function accountCheckInfo(check) {
   };
 }
 
-//: AI 建议种类白名单（只产生文本建议，绝不产生 category_id / 数值）。
+//: AI 建议种类白名单（Codex 冻结决策：渠道层 AI 只辅助类目搜索词，不得辅助
+//: 标题/描述等发布内容，也不产生 category_id / 数值）。
 export const AI_SUGGESTION_KINDS = Object.freeze([
-  "category_search_term", "title", "description",
+  "category_search_term",
 ]);
 
-/** 建议请求体：只携带白名单文本/身份字段（无价格、数量、类目 ID 决定）。 */
-export function aiSuggestionBody(kind, { channel_account_key, product_key, current } = {}) {
-  if (AI_SUGGESTION_KINDS.indexOf(kind) === -1) {
+/** 建议请求体：只允许 category_search_term；只携带账号/搜索上下文文本。 */
+export function aiSuggestionBody(kind, { channel_account_key, current } = {}) {
+  if (kind !== "category_search_term") {
     throw new Error(`unsupported ai suggestion kind: ${kind}`);
   }
-  const body = { kind };
-  if (isOpaqueToken(channel_account_key)) body.channel_account_key = channel_account_key;
-  if (isOpaqueToken(product_key)) body.product_key = product_key;
+  if (!isOpaqueToken(channel_account_key)) {
+    throw new Error("invalid channel_account_key");
+  }
+  const body = { kind, channel_account_key };
   if (typeof current === "string" && current.length > 0 && current.length <= 200) {
     body.current = current;
   }
@@ -2503,63 +2510,47 @@ async function initPlanPage() {
     host.append(grid);
   }
 
-  function applySuggestion(text, targetId) {
-    const target = $(targetId);
-    if (targetId === "category-search-input") {
-      target.value = text;
-      state.category = null;
-      state.categorySchema = [];
-      state.attributes = {};
-      const host = $("category-attributes");
-      clearNode(host);
-      host.append(el("p", { class: "state-line muted", text: "搜索词已填入：请点击「搜索类目」后从官方候选中确认。" }));
-      target.focus();
-      return;
-    }
-    if (targetId === "plan-title-input") {
-      target.value = text;
-      target.focus();
-      return;
-    }
-    if (targetId === "plan-description-input") {
-      target.value = text;
-      target.focus();
-    }
+  function applySuggestion(text) {
+    const target = $("category-search-input");
+    if (!target) return;
+    target.value = text;
+    state.category = null;
+    state.categorySchema = [];
+    state.attributes = {};
+    const host = $("category-attributes");
+    clearNode(host);
+    host.append(el("p", { class: "state-line muted", text: "搜索词已填入：请点击「搜索类目」后从官方候选中确认。" }));
+    target.focus();
   }
 
-  async function requestAiSuggestion(kind, targetId) {
+  async function requestAiSuggestion() {
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
-    const productKey = state.targetProductKey || (state.planView && state.planView.product_key);
     if (!accountKey) { setNotice("请先在第 1 步选择发布账号。", "editor"); return; }
-    if (kind !== "category_search_term" && !productKey) { setNotice("请先选择商品。", "editor"); return; }
-    const current = kind === "category_search_term"
-      ? ($("category-search-input").value || "").trim()
-      : kind === "title" ? ($("plan-title-input").value || "").trim()
-        : ($("plan-description-input").value || "").trim();
-    const body = aiSuggestionBody(kind, { channel_account_key: accountKey, product_key: productKey, current });
+    const current = ($("category-search-input").value || "").trim();
+    const body = aiSuggestionBody("category_search_term", { channel_account_key: accountKey, current });
     const host = $("ai-suggestion-host");
     host.hidden = false;
     clearNode(host);
-    host.append(el("p", { class: "ai-suggestion-title", text: "AI 建议（只作为可采纳文本；正式值由你确认）" }));
-    host.append(el("p", { class: "state-line muted", text: "正在请求建议…" }));
+    host.append(el("p", { class: "ai-suggestion-title", text: "AI 类目搜索词建议（仅供采纳；不代填正式类目）" }));
+    host.append(el("p", { class: "state-line muted", text: "正在请求类目搜索词建议…" }));
     try {
       const payload = await apiFetch(CHANNEL_API.aiSuggestions(), { method: "POST", body });
       const data = requireObject(payload, "AI 建议");
       const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
       clearNode(host);
       if (suggestions.length === 0) {
-        host.append(el("p", { class: "state-line muted", text: "暂无可用建议，请稍后重试或手动输入。" }));
+        host.append(el("p", { class: "state-line muted", text: "暂无可用建议，请稍后重试或手动输入搜索词。" }));
         return;
       }
       for (const text of suggestions) {
-        if (typeof text !== "string" || text.length === 0 || text.length > 20000) continue;
+        if (typeof text !== "string" || text.length === 0 || text.length > 200) continue;
         const row = el("div", { class: "suggestion-row" }, [
           el("span", { text: text }),
-          button("采纳", "", () => applySuggestion(text, targetId)),
+          button("采纳", "", () => applySuggestion(text)),
         ]);
         host.append(row);
       }
-      host.append(el("p", { class: "ai-note", text: "AI 建议仅供采纳；正式类目 ID、价格、数量与发布决定仍由你完成。" }));
+      host.append(el("p", { class: "ai-note", text: "AI 只辅助类目搜索词；正式类目 ID、标题/描述等发布内容、价格、数量与发布决定仍由你完成，不通过 AI。" }));
     } catch (err) {
       alertError(alertNode, (err && err.message) || "AI 建议请求失败");
       clearNode(host);
@@ -2567,12 +2558,7 @@ async function initPlanPage() {
   }
 
   $("category-search-btn").addEventListener("click", searchCategories);
-  $("category-ai-suggest").addEventListener("click", () =>
-    requestAiSuggestion("category_search_term", "category-search-input"));
-  $("content-ai-title").addEventListener("click", () =>
-    requestAiSuggestion("title", "plan-title-input"));
-  $("content-ai-description").addEventListener("click", () =>
-    requestAiSuggestion("description", "plan-description-input"));
+  $("category-ai-suggest").addEventListener("click", requestAiSuggestion);
 
   // 第 3 步输入变化收集（只更新受影响单元格与合计，避免重建输入框打断输入）
   document.addEventListener("input", (event) => {

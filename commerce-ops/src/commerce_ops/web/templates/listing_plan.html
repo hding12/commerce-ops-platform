@@ -124,8 +124,9 @@
         <header class="panel-head">
           <h2 id="step-2-title">第 2 步 · 发布内容</h2>
           <p class="panel-desc muted">组合方式、SKU 组合、主图版本与商品内容。商品内容为原语言
-            （es-CL）文案；界面为中文。正式类目 ID 只来自官方候选并由你确认，AI 只能建议搜索词
-            与文案，不能代替你填写正式 ID、价格、数量或发布决定。</p>
+            （es-CL）文案；界面为中文。正式类目 ID 只来自官方候选并由你确认；AI 只辅助类目
+            搜索词。标题/描述等发布内容来自正式商品数据或你的编辑，不通过 AI；价格、数量与
+            发布决定同样由你完成。</p>
         </header>
 
         <div class="block">
@@ -187,7 +188,7 @@
               <input id="category-search-input" type="text" autocomplete="off" maxlength="200"
                      aria-describedby="category-search-hint" />
               <p id="category-search-hint" class="hint muted">输入关键词后从渠道官方候选中选择；
-                AI 不能直接填写正式类目 ID。</p>
+                AI 只辅助类目搜索词，不直接填写正式类目 ID，也不参与标题/描述等发布内容。</p>
             </div>
             <div class="button-row button-row-nowrap">
               <button id="category-search-btn" class="button button-ghost" type="button">搜索类目</button>
@@ -195,6 +196,7 @@
                       data-ai-role="1">AI 建议搜索词</button>
             </div>
           </div>
+          <div id="ai-suggestion-host" class="ai-suggestion" aria-live="polite" hidden></div>
           <div id="category-candidates" class="candidate-list" aria-label="官方类目候选">
             <p class="state-line muted">尚无候选。搜索后在此选择（正式 ID 只来自候选列表）。</p>
           </div>
@@ -205,24 +207,19 @@
         </div>
 
         <div class="block">
-          <h3 class="block-title">标题与描述（原语言 es-CL；AI 只建议、由你确认）</h3>
+          <h3 class="block-title">标题与描述（原语言 es-CL；来自正式商品数据与你的编辑，不通过 AI）</h3>
           <div class="field-group">
             <label class="field-label" for="plan-title-input">标题</label>
             <input id="plan-title-input" type="text" autocomplete="off" maxlength="500"
                    aria-describedby="plan-title-hint" />
-            <p id="plan-title-hint" class="hint muted"></p>
+            <p id="plan-title-hint" class="hint muted">正式商品数据已有标题时作为默认值；内容由你编辑确认。</p>
           </div>
           <div class="field-group">
             <label class="field-label" for="plan-description-input">描述</label>
             <textarea id="plan-description-input" rows="6" maxlength="20000"
                       aria-describedby="plan-desc-hint"></textarea>
-            <p id="plan-desc-hint" class="hint muted"></p>
+            <p id="plan-desc-hint" class="hint muted">描述来自正式商品数据或你的编辑；本向导不提供 AI 生成文案。</p>
           </div>
-          <div class="button-row">
-            <button id="content-ai-title" class="button button-ghost" type="button" data-ai-role="1">AI 建议标题文案</button>
-            <button id="content-ai-description" class="button button-ghost" type="button" data-ai-role="1">AI 建议描述文案</button>
-          </div>
-          <div id="ai-suggestion-host" class="ai-suggestion" aria-live="polite" hidden></div>
         </div>
       </section>
 

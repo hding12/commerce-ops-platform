@@ -76,7 +76,7 @@ PLAN_IDS = ("listing-plan", "plan-identity", "plan-status", "plan-alert", "plan-
             "plan-mode-per-sku", "plan-members-body", "plan-hero-select",
             "category-search-input", "category-search-btn", "category-ai-suggest",
             "category-candidates", "category-attributes", "plan-title-input",
-            "plan-description-input", "content-ai-title", "content-ai-description",
+            "plan-description-input",
             "plan-step3-members", "plan-review", "plan-checks", "plan-job",
             "plan-job-status", "plan-job-refresh", "wizard-prev", "wizard-next")
 
@@ -455,8 +455,11 @@ out.priceThrows = (() => {
   return r;
 })();
 out.ai = {
-  bodyKeys: Object.keys(m.aiSuggestionBody("category_search_term", { channel_account_key: "acct-1", product_key: "p", current: "zapato" })).sort().join(","),
+  bodyKeys: Object.keys(m.aiSuggestionBody("category_search_term", { channel_account_key: "acct-1", current: "zapato" })).sort().join(","),
+  throwsTitle: (() => { try { m.aiSuggestionBody("title", { channel_account_key: "acct-1" }); return false; } catch { return true; } })(),
+  throwsDescription: (() => { try { m.aiSuggestionBody("description", { channel_account_key: "acct-1" }); return false; } catch { return true; } })(),
   throwsBadKind: (() => { try { m.aiSuggestionBody("price", {}); return false; } catch { return true; } })(),
+  throwsBadAccount: (() => { try { m.aiSuggestionBody("category_search_term", { channel_account_key: "bad key" }); return false; } catch { return true; } })(),
 };
 const goodDraft = {
   channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-0001",
@@ -632,6 +635,37 @@ def test_channel_js_writes_have_idempotency_and_busy_guard() -> None:
     assert 'ERROR_FALLBACK_TEXT' in src
 
 
+def test_plan_wizard_no_ai_for_title_or_description() -> None:
+    """Codex 冻结决策：AI 只辅助类目搜索词；标题/描述不提供任何 AI 触发。"""
+    app = build_app()
+    for user in ("bob", "peter"):
+        with client_for(app, user) as client:
+            for url in (URLS["plan_resume"], URLS["plan_new"]):
+                text = client.get(url).text
+                assert 'id="content-ai-title"' not in text
+                assert 'id="content-ai-description"' not in text
+                assert "AI 建议标题" not in text
+                assert "AI 建议描述" not in text
+                # 仅剩类目搜索词的 AI 入口与明确的「不通过 AI」说明
+                assert 'id="category-ai-suggest"' in text
+                assert "AI 建议搜索词" in text
+                assert "不通过 AI" in text
+
+
+def test_channel_js_ai_only_category_search_term() -> None:
+    """channel.js 源码级防回归：AI 请求只允许 category_search_term，无 title/description
+    的 AI 触发与处理分支。"""
+    src = _src()
+    for token in ('"content-ai-title"', '"content-ai-description"',
+                  'kind === "title"', 'kind === "description"',
+                  'requestAiSuggestion("title"', 'requestAiSuggestion("description"',
+                  '"title", "plan-title-input"', '"description", "plan-description-input"'):
+        assert token not in src, f"channel.js 不应再包含 AI 辅助 title/description：{token}"
+    assert 'kind !== "category_search_term"' in src
+    assert "AI 只辅助类目搜索词" in src
+    assert 'addEventListener("click", requestAiSuggestion)' in src
+
+
 # ---------------------------------------------------------------------------
 # 纯函数事实断言
 # ---------------------------------------------------------------------------
@@ -745,8 +779,12 @@ def test_js_price_and_ai_bodies_strict(facts: dict[str, Any]) -> None:
     }
     assert facts["priceThrows"]["badAccount"] is True
     assert facts["priceThrows"]["badAmount"] is True
-    assert facts["ai"]["bodyKeys"] == "channel_account_key,current,kind,product_key"
+    # Codex 冻结决策：AI 只辅助类目搜索词；title/description 等发布内容不通过 AI
+    assert facts["ai"]["bodyKeys"] == "channel_account_key,current,kind"
+    assert facts["ai"]["throwsTitle"] is True
+    assert facts["ai"]["throwsDescription"] is True
     assert facts["ai"]["throwsBadKind"] is True
+    assert facts["ai"]["throwsBadAccount"] is True
 
 
 def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:
