@@ -1,0 +1,1847 @@
+"""``commerce_ops.web.api.channel``：S6 渠道运营 JSON API 薄 FastAPI Router（S6-05A）。
+
+本模块把 S6-04B 冻结的渠道 Application 批量服务（``application.channel.services``
+的 ``ChannelQueryService``/``ChannelCommandService``）与 S6-01 纯合同 DTO 映射为
+渠道运营页面（S6-05B ``static/js/channel.js`` 头部「冻结 API 面」）所需的 JSON API。
+**不复制**领域校验、状态迁移、能力/维护门禁、幂等、事务、时间或渠道 IO 逻辑；
+只做薄映射 + 严格请求形状 + 安全公开投影 + 确定性错误。
+
+冻结端点（全部位于 ``/api/v1/channel`` 资源根下；成功统一 ``{data:…}``；错误由全局
+异常处理器输出稳定 ``{error:{code,message,details}}``）：
+
+- ``GET  /overview`` → ``{data:{fetched_at, accounts:[…]}}``：全部账号 + **每启用账号
+  恰一次轻量检查**（``ChannelAccountCheckService``；属于 channel.sync 渠道只读
+  访问，本地停用账号跳过渠道调用并返回 ``check: null``）+ 本地统计（草稿/已确认/
+  价格阻断计划、活动 Listing、待处理、运行中 Job、提交总数；待处理语义与
+  ``channel.js`` 一致：计划价格阻断、Listing 下架中、开放 Submission）。
+- ``GET  /accounts/{channel_account_key}`` → 账号**本地运营数据**（V2 §15.5：不做
+  任何实时检查/同步；plans/listings/submissions/jobs/prices 全按存储升序透传 + 按
+  product 聚合 products 摘要 + 本地 account 静态字段）；``account.check`` 恒为
+  ``null``（页面按「无检查记录」空态渲染）。
+- ``GET  /listings/{channel_account_key}/{listing_key}`` → Listing 本地身份 + 来源
+  计划 + **本次请求恰一次实时 read/sync**（``ChannelListingLiveQueryService``；
+  属于 channel.sync 只读同步；失败返回 ``query_status=failed`` 与旧 snapshot 时间、
+  绝不伪装实时）+ 逐 Submission 的 Job 分组历史。
+- ``POST /prices`` → 设置渠道售价（``pricing.write``；CLP 正整数，追加式）。
+- ``GET  /categories/search`` / ``GET /categories/{category_id}/attributes`` →
+  官方类目候选/属性 Schema 的**实时**只读查询（channel.sync 渠道读取；正式
+  category ID 只来自官方候选）。
+- ``POST /ai/suggestions`` → AI 类目搜索词建议（仅 ``kind=category_search_term``；
+  需要 ``ai.invoke``；**只产生建议文本**，绝不产生正式 category_id/标题/描述/价格/
+  数量，也不参与任何发布决定）。
+- ``GET /plans/{plan_id}`` / ``POST /plans`` / ``PATCH /plans/{plan_id}`` /
+  ``POST /plans/{plan_id}/actions``：草稿读/建/改与动作（confirm/cancel）。
+- ``POST /submissions/{submission_id}/actions``：cancel/requeue/resubmit/reconcile。
+- ``GET  /jobs/{job_id}``：Job 状态只读轮询。
+
+**角色与能力（后端权威；UI 隐藏不代替授权）**：售价/草稿 = Editor+；confirm/cancel/
+requeue/resubmit = Publisher+；reconcile 与只读查询/实时观测 = Viewer+；AI 建议 =
+Editor+（``ai.invoke``）。本模块在所有入口显式校验 READ；**任何外部渠道只读访问
+（总览每账号轻量检查 / Listing 实时 read/sync / 官方类目与属性查询）在调用外部
+服务前都显式要求 channel.sync（先 READ 再 sync，缺一即稳定 403 且外部服务零调
+用）**——注入的检查/实时/类目服务不携带 ExecutionContext，无法自行判权，故由本
+层统一执行；账号详情（V2 §15.5）只读本地运营数据，不要求 sync、不调用外部服务。
+写能力与维护只读门禁由注入的 ``ChannelCommandService`` 权威判定（本 Router 不
+复制、不绕过）。
+
+**错误与脱敏**：错误消息为静态语言中性文案；结构化状态差异经稳定
+``details.reason`` token 与数据字段透传区分（如 ``submission_not_cancellable`` /
+``plan_not_draft`` / ``unknown_status`` / Submission 状态 FAILED/UNKNOWN/
+NEEDS_REVIEW 与 ``blocked_reason``「库存不足」文本均原样来自本地记录）。任何错误
+响应与成功正文都**不**回显：Idempotency-Key、actor、原始请求正文、payload 内容
+（FrozenPayload 只投影 schema 版本/长度/哈希）、渠道响应原文或 secret。
+
+**组合与注入（对 Codex 组合验收透明）**：本模块不注册到 ``web.app``/``web.api`` 根
+（与既有 ``web.api.inventory`` 同一纪律：组合装配阶段由调用方显式
+``app.include_router(create_channel_router(...))``）。``create_channel_router``
+显式注入下列 runtime Protocol（构造期 fail-closed 校验；真实对象类型见各 Protocol
+docstring）：
+
+- ``query``（``ChannelQueryProtocol``）：本地只读查询。真实对象
+  ``ChannelQueryService``；其中账号级只读窄面（``list_listings_for_account`` /
+  ``list_submissions_for_account`` / ``list_jobs_for_account`` /
+  ``list_prices_for_account``）为 **S6-05A1 待接线窄面**（真实服务随后续窄面任务
+  补齐，与 S5-03A/03A1 ``get_sku_movements`` 同一协作模式），组合须在其合并后接线。
+- ``commands``（``ChannelCommandProtocol``）：全部写命令。真实对象
+  ``ChannelCommandService``（能力 + 维护只读门禁 + 幂等权威判定）。
+- ``plan_checks``（``ChannelPlanChecksService``）：确认时对计划执行一次**只读**
+  校验（实时官方类目/属性 + 本地售价/主图 + 库存可用量；查询失败阻止确认、不自动
+  重试）并把校验行持久化到草稿（校验未通过计划保持草稿并返回 ``checks_failed``，
+  供第 4 步复查展示「库存不足」等原因）。
+- ``account_checks``（``ChannelAccountCheckService``）：账号轻量检查。真实对象为
+  组合提供的账号检查服务（经 S6-03D Bridge/渠道 Adapter 的 ``check_account``；
+  任何失败都必须归一为失败的 ``AccountCheckResult``，绝不抛渠道异常）。**只在
+  总览使用**——账号详情（§15.5）不调用本服务。
+- ``live_queries``（``ChannelListingLiveQueryService``）：单 Listing 实时
+  read/sync + ObservedSnapshot 最近成功缓存读/写（S6-01 ``ChannelQueryResult``
+  语义；失败携带旧 snapshot 时 ``snapshot_is_stale``，从不伪装实时）。
+- ``catalog``（``ChannelCatalogService``）：官方类目候选/属性 Schema 实时查询。
+- ``ai``（``ChannelAiSuggestionService``）：类目搜索词 AI 建议（文本 only）。
+- ``payload_composer``（``PlanPayloadComposer``）：确认时由计划确定性派生正式发布
+  payload 文档（schema 版本 = 计划 schema 版本；失败 → 稳定错误，不回显内容）。
+- ``clock``：可选 tz-aware 时钟（``fetched_at`` 与草稿显式时间；测试注入固定时钟）。
+
+工厂不读取环境变量 / 数据根 / 文件；本模块不导入 Infrastructure / Repository /
+SQLite / Files / Worker / pages / ``web.app``，不访问 adapter client、credential
+或任何本地文件。身份 / Host / Origin / CSRF / Idempotency-Key / 维护只读门禁由既有
+全局安全链与注入服务执行。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from typing import Annotated, Any, Final, Literal, Protocol, runtime_checkable
+
+from fastapi import APIRouter, Body, Depends, Query, Response
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError
+
+from commerce_ops.application.contracts import (
+    Capability,
+    ExecutionContext,
+    InvalidArgumentError,
+    InvalidStateError,
+    NotFoundError,
+    PermissionDeniedError,
+)
+from commerce_ops.application.channel import (
+    AccountCheckResult,
+    AttributeSchemaResult,
+    CategorySearchResult,
+    Channel,
+    ChannelAccount,
+    ChannelListing,
+    ChannelPriceRecord,
+    Job,
+    ListingContent,
+    ListingPlan,
+    ListingPlanStatus,
+    PlanMember,
+    PlanValidation,
+    Submission,
+)
+from commerce_ops.application.channel.snapshots import (
+    ChannelQueryResult,
+    ObservedSnapshot,
+)
+
+from ..deps import web_execution_context
+
+# ---------------------------------------------------------------------------
+# 路由常量（S6-05B channel.js「冻结 API 面」；改动须 Codex 审核）
+# ---------------------------------------------------------------------------
+
+#: API 资源根（与 channel.js CHANNEL_API 精确一致）。
+API_PREFIX: Final[str] = "/api/v1/channel"
+#: 总览端点相对路径。
+OVERVIEW_PATH: Final[str] = "/overview"
+#: 账号详情端点相对路径（channel_account_key 来自 URL 路径）。
+ACCOUNT_PATH: Final[str] = "/accounts/{channel_account_key}"
+#: 单 Listing 详情 + 实时查询端点相对路径。
+LISTING_PATH: Final[str] = "/listings/{channel_account_key}/{listing_key}"
+#: 设置渠道售价端点相对路径。
+PRICES_PATH: Final[str] = "/prices"
+#: 官方类目候选实时查询端点相对路径。
+CATEGORY_SEARCH_PATH: Final[str] = "/categories/search"
+#: 目标类目属性 Schema 实时查询端点相对路径。
+CATEGORY_ATTRIBUTES_PATH: Final[str] = "/categories/{category_id}/attributes"
+#: AI 类目搜索词建议端点相对路径。
+AI_SUGGESTIONS_PATH: Final[str] = "/ai/suggestions"
+#: 计划详情（GET/PATCH）端点相对路径。
+PLAN_PATH: Final[str] = "/plans/{plan_id}"
+#: 计划创建端点相对路径。
+PLANS_PATH: Final[str] = "/plans"
+#: 计划动作端点相对路径。
+PLAN_ACTIONS_PATH: Final[str] = "/plans/{plan_id}/actions"
+#: Submission 动作端点相对路径。
+SUBMISSION_ACTIONS_PATH: Final[str] = "/submissions/{submission_id}/actions"
+#: Job 状态轮询端点相对路径。
+JOB_PATH: Final[str] = "/jobs/{job_id}"
+
+#: token 形状（与 Application 身份清洗兼容的不透明 token 超集：
+#: 字母数字开头、仅 ``[A-Za-z0-9._-]``、最长 256）。
+_OPAQUE_PATTERN: Final[str] = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$"
+#: 路径段 token 长度上限（URL 路径段内不可能合法的超长 → fail-closed）。
+_TOKEN_MAX: Final[int] = 200
+#: 派生 token 截断位长（48 hex = 192 bit，与既有确定性派生一致）。
+_DERIVE_DIGEST_BITS: Final[int] = 48
+#: 计划草稿/克隆一次性请求上限（与成员/SKU 上限对齐，防超长正文）。
+_MAX_MEMBERS: Final[int] = 200
+#: 单条属性值长度上限（与前端输入一致；正文上限，防超长正文）。
+_MAX_ATTRIBUTES: Final[int] = 200
+_MAX_ATTRIBUTE_VALUE: Final[int] = 2000
+_MAX_DESCRIPTION: Final[int] = 20000
+_MAX_TITLE: Final[int] = 500
+_MAX_NOTE: Final[int] = 500
+_MAX_REASON: Final[int] = 500
+_MAX_SEARCH_TERM: Final[int] = 200
+_MAX_AI_CURRENT: Final[int] = 200
+_MAX_HERO_REFS: Final[int] = 200
+
+#: 计划 schema/adapter/rules 版本 token（按渠道；S6-01 冻结 token 形状）。
+#: 注意：Paris 值在组合时须与 Paris v2 Adapter 冻结的发布/规则版本一致（Codex
+#: 审核点）；Mercado 值沿用渠道层既有测试/仓库 token（``mercado.adapter.v1`` /
+#: ``rules.v3`` / ``mercado.publish.v1``）。
+_PLAN_SCHEMA_VERSIONS: Final[dict[str, tuple[str, str, str]]] = {
+    Channel.MERCADO_LIBRE.value: (
+        "mercado.adapter.v1",
+        "rules.v3",
+        "mercado.publish.v1",
+    ),
+    Channel.PARIS.value: (
+        "paris.adapter.v1",
+        "rules.v3",
+        "paris.publish.v1",
+    ),
+}
+
+# ---------------------------------------------------------------------------
+# 稳定 reason / message（改动须 Codex 审核；错误不回显输入正文）
+# ---------------------------------------------------------------------------
+
+_REASON_REQUEST_INVALID: Final[str] = "request_invalid"
+_REASON_UNKNOWN_ACTION: Final[str] = "unknown_action"
+_REASON_MISSING_FIELD: Final[str] = "missing_field"
+_REASON_EXTRA_FIELD: Final[str] = "extra_field"
+_REASON_INVALID_TYPE: Final[str] = "invalid_type"
+_REASON_INVALID_TOKEN: Final[str] = "invalid_token"
+_REASON_OUT_OF_RANGE: Final[str] = "out_of_range"
+_REASON_NOT_FOUND: Final[str] = "not_found"
+_REASON_READ_REQUIRED: Final[str] = "read_required"
+_REASON_AI_REQUIRED: Final[str] = "ai_invoke_required"
+_REASON_SYNC_REQUIRED: Final[str] = "channel_sync_required"
+_REASON_PUBLISH_REQUIRED: Final[str] = "channel_publish_required"
+_REASON_IDEMPOTENCY_KEY_MISSING: Final[str] = "idempotency_key_missing"
+_REASON_EMPTY: Final[str] = "empty"
+_REASON_PLAN_MODE_MISMATCH: Final[str] = "plan_mode_mismatch"
+_REASON_PLAN_ACCOUNT_MISMATCH: Final[str] = "plan_account_mismatch"
+_REASON_DEPENDENCY_INVALID: Final[str] = "dependency_invalid"
+_REASON_SERVICE_RESULT_INVALID: Final[str] = "service_result_invalid"
+_REASON_UNKNOWN_CHANNEL: Final[str] = "unsupported_channel"
+_REASON_UNSUPPORTED_KIND: Final[str] = "unsupported_kind"
+_REASON_ACCOUNT_DISABLED: Final[str] = "account_disabled"
+
+_MSG_DEPENDENCY_INVALID: Final[str] = "a channel api requires conforming service dependencies"
+_MSG_RESULT_INVALID: Final[str] = (
+    "a channel service returned a result that does not match this request"
+)
+_MSG_KEY_REQUIRED: Final[str] = (
+    "an idempotency-key header is required for deterministic channel tokens"
+)
+_MSG_ACCOUNT_NOT_FOUND: Final[str] = "the channel account does not exist"
+_MSG_PLAN_NOT_FOUND: Final[str] = "the listing plan does not exist"
+_MSG_LISTING_NOT_FOUND: Final[str] = "the channel listing does not exist"
+_MSG_SUBMISSION_NOT_FOUND: Final[str] = "the submission does not exist"
+_MSG_JOB_NOT_FOUND: Final[str] = "the worker job does not exist"
+_MSG_PAYLOAD_INVALID: Final[str] = "the channel request payload is invalid"
+_MSG_READ_CAPABILITY: Final[str] = "actor lacks the read capability"
+_MSG_AI_CAPABILITY: Final[str] = "actor lacks the ai.invoke capability"
+_MSG_SYNC_CAPABILITY: Final[str] = "actor lacks the channel.sync capability"
+_MSG_PUBLISH_CAPABILITY: Final[str] = "actor lacks the channel.publish capability"
+_MSG_PLAN_MODE_MISMATCH: Final[str] = (
+    "a draft cannot change its listing mode; create a new plan to change the mode"
+)
+_MSG_PLAN_ACCOUNT_MISMATCH: Final[str] = (
+    "the draft payload does not belong to the plan being edited"
+)
+_MSG_EMPTY_REASON: Final[str] = "a cancel action requires a non-empty reason"
+_MSG_UNKNOWN_ACTION: Final[str] = "unknown channel action"
+_MSG_ACTION_MISSING: Final[str] = "the action request is missing a required field"
+_MSG_ACTION_EXTRA: Final[str] = "the action request carries a field that is not allowed"
+_MSG_SEARCH_TERM: Final[str] = "category search requires a non-empty search term"
+_MSG_ACCOUNT_DISABLED: Final[str] = "the channel account is disabled"
+
+#: 越界错误类型词表（Field ge/gt/le/lt 违约）。
+_RANGE_ERROR_TYPES: Final[frozenset[str]] = frozenset(
+    {"greater_than_equal", "greater_than", "less_than_equal", "less_than"}
+)
+_TYPE_ERROR_SUFFIX: Final[str] = "_type"
+_TYPE_ERROR_EXTRA: Final[frozenset[str]] = frozenset(
+    {"int_parsing", "int_from_float", "int_from_str", "bool_parsing", "str_parsing"}
+)
+
+
+def _invalid(field: str, reason: str, message: str) -> InvalidArgumentError:
+    """稳定 InvalidArgumentError（details 只含 field + reason，不回显输入值）。"""
+    return InvalidArgumentError(message, details={"field": field, "reason": reason})
+
+
+def _invalid_state() -> InvalidStateError:
+    """稳定 InvalidStateError（服务返回类型/身份漂移；值不回显）。"""
+    return InvalidStateError(
+        _MSG_RESULT_INVALID, details={"reason": _REASON_SERVICE_RESULT_INVALID}
+    )
+
+
+def _not_found(field: str, message: str) -> NotFoundError:
+    """稳定 404（未知/非法资源统一语义；不回显原值）。"""
+    return NotFoundError(message, details={"field": field, "reason": _REASON_NOT_FOUND})
+
+
+def _permission(reason: str, message: str, capability: str) -> PermissionDeniedError:
+    return PermissionDeniedError(
+        message, details={"reason": reason, "capability": capability}
+    )
+
+
+# ---------------------------------------------------------------------------
+# 路径 token 安全形状（非法一律稳定 404；与未知资源同语义）
+# ---------------------------------------------------------------------------
+
+
+def _require_token(value: object, *, field: str, message: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > _TOKEN_MAX:
+        raise _not_found(field, message)
+    if re.fullmatch(_OPAQUE_PATTERN, value) is None:
+        raise _not_found(field, message)
+    return value
+
+
+def _require_account_key(value: object) -> str:
+    return _require_token(value, field="channel_account_key", message=_MSG_ACCOUNT_NOT_FOUND)
+
+
+def _require_listing_key(value: object) -> str:
+    return _require_token(value, field="listing_key", message=_MSG_LISTING_NOT_FOUND)
+
+
+def _require_plan_id(value: object) -> str:
+    return _require_token(value, field="plan_id", message=_MSG_PLAN_NOT_FOUND)
+
+
+def _require_submission_id(value: object) -> str:
+    return _require_token(value, field="submission_id", message=_MSG_SUBMISSION_NOT_FOUND)
+
+
+def _require_job_id(value: object) -> str:
+    return _require_token(value, field="job_id", message=_MSG_JOB_NOT_FOUND)
+
+
+def _require_category_id(value: object) -> str:
+    return _require_token(value, field="category_id", message=_MSG_PAYLOAD_INVALID)
+
+
+# ---------------------------------------------------------------------------
+# 确定性身份派生（plan_id / clone 新 plan_id；域隔离 kind）
+# ---------------------------------------------------------------------------
+
+
+def derive_channel_token(
+    kind: str, *, actor: str, idempotency_key: str | None,
+) -> str:
+    """从 (kind, actor, Idempotency-Key) **单向确定性**派生计划草稿身份。
+
+    - 相同输入 → 相同输出（同请求重试映射到同一 plan_id）；
+    - 不可逆（SHA-256），原始 Idempotency-Key / actor 不回显；
+    - ``kind`` 域隔离（新建草稿与克隆草稿互不碰撞）；
+    - 输出为 ``<kind>-<48 hex>``，满足不透明 token 形状。
+
+    输入形状非法时抛稳定 ``InvalidArgumentError``（不回显 key / actor 内容）。
+    """
+    if not isinstance(kind, str) or not kind.strip():
+        raise _invalid("kind", _REASON_INVALID_TOKEN, _MSG_PAYLOAD_INVALID)
+    cleaned_kind = kind.strip()
+    if len(cleaned_kind) > 48 or re.fullmatch(_OPAQUE_PATTERN, cleaned_kind) is None:
+        raise _invalid("kind", _REASON_INVALID_TOKEN, _MSG_PAYLOAD_INVALID)
+    if not isinstance(actor, str) or not actor.strip():
+        raise _invalid("actor", _REASON_INVALID_TOKEN, _MSG_PAYLOAD_INVALID)
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_MISSING, _MSG_KEY_REQUIRED)
+    raw_key = idempotency_key.strip()
+    if re.fullmatch(_OPAQUE_PATTERN, raw_key) is None:
+        raise _invalid("idempotency_key", _REASON_INVALID_TOKEN, _MSG_KEY_REQUIRED)
+    digest = hashlib.sha256(
+        f"{cleaned_kind}\x00{actor.strip()}\x00{raw_key}".encode("utf-8")
+    ).hexdigest()
+    return f"{cleaned_kind}-{digest[:_DERIVE_DIGEST_BITS]}"
+
+
+def _utc_now() -> datetime:
+    """系统 UTC 时钟（仅作未注入时钟时的回退；测试一律注入固定时钟）。"""
+    return datetime.now(timezone.utc)
+
+
+def _plan_version_tokens(channel: Channel) -> tuple[str, str, str]:
+    """按渠道返回 ``(adapter_version, rules_version, schema_version)``。
+
+    渠道 token 已由 S6-01 ``parse_channel`` 限定；未知渠道 fail-closed（正常不可达）。
+    """
+    tokens = _PLAN_SCHEMA_VERSIONS.get(channel.value)
+    if tokens is None:
+        raise _invalid("channel", _REASON_UNKNOWN_CHANNEL, _MSG_PAYLOAD_INVALID)
+    return tokens
+
+
+# ---------------------------------------------------------------------------
+# 严格 Pydantic 请求（extra forbid + strict；数值只接收严格用户值）
+# ---------------------------------------------------------------------------
+
+_Opaque = Annotated[str, StringConstraints(pattern=_OPAQUE_PATTERN)]
+
+
+class _StrictBody(BaseModel):
+    """公共配置：严格类型 + 拒绝额外字段（所有请求模型继承）。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _MemberRow(_StrictBody):
+    """草稿成员：全部为严格用户决定值（CLP 正整数 / 正整数 / 可选 seller_sku）。"""
+
+    internal_sku: _Opaque
+    variant_key: _Opaque
+    price_clp: int = Field(ge=1, le=2147483647)
+    publish_quantity: int = Field(ge=1, le=2147483647)
+    units_per_sale: int = Field(ge=1, le=2147483647)
+    seller_sku: _Opaque | None = None
+
+
+class _ContentBody(_StrictBody):
+    """草稿内容：类目 ID 为受限身份 token（正式来源由官方候选判定）；文本为用户值。"""
+
+    category_id: _Opaque
+    title: str = Field(min_length=1, max_length=_MAX_TITLE)
+    description: str = Field(max_length=_MAX_DESCRIPTION)
+    attributes: dict[str, str] = Field(default_factory=dict, max_length=_MAX_ATTRIBUTES)
+    catalog_snapshot_hash: str | None = Field(default=None, max_length=64)
+
+
+class _PlanDraftBody(_StrictBody):
+    """新建/编辑草稿请求（与 channel.js ``planDraftBody`` 一致；无任何内部/AI 字段）。
+
+    ``hero_version_refs`` 可选；全部为受限身份 token。数值字段经严格整数解析
+    （bool/float/字符串/0/负数按各自合同拒绝）。
+    """
+
+    channel_account_key: _Opaque
+    product_key: _Opaque
+    source_revision_id: _Opaque
+    listing_mode: Literal["one_listing_with_variations", "one_listing_per_sku"]
+    members: list[_MemberRow] = Field(min_length=1, max_length=_MAX_MEMBERS)
+    content: _ContentBody
+    hero_version_refs: list[_Opaque] = Field(default_factory=list, max_length=_MAX_HERO_REFS)
+
+
+class _ClonePlanBody(_StrictBody):
+    """克隆价格阻断/已确认计划为新草稿请求（Publisher+；携带唯一来源计划 id）。"""
+
+    clone_of_plan_id: _Opaque
+
+
+class _PriceSetBody(_StrictBody):
+    """设置渠道售价：CLP 正整数 + 可选备注（只含用户显式输入）。"""
+
+    channel_account_key: _Opaque
+    internal_sku: _Opaque
+    amount: int = Field(ge=1, le=2147483647)
+    note: str | None = Field(default=None, max_length=_MAX_NOTE)
+
+
+class _AiSuggestionBody(_StrictBody):
+    """AI 类目搜索词建议（Codex 冻结：只允许 ``category_search_term``；只产生文本）。"""
+
+    kind: Literal["category_search_term"]
+    channel_account_key: _Opaque
+    current: str | None = Field(default=None, max_length=_MAX_AI_CURRENT)
+
+
+class _PlanActionBody(_StrictBody):
+    """计划动作（confirm 无正文；cancel 必须 reason；未知动作拒绝）。"""
+
+    action: Literal["confirm", "cancel"]
+    reason: str | None = Field(default=None, max_length=_MAX_REASON)
+
+
+class _SubmissionActionBody(_StrictBody):
+    """Submission 动作：cancel 必须 reason；requeue/resubmit/reconcile 无 reason。"""
+
+    action: Literal["cancel", "requeue", "resubmit", "reconcile"]
+    reason: str | None = Field(default=None, max_length=_MAX_REASON)
+
+
+_DRAFT_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanDraftBody)
+_CLONE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_ClonePlanBody)
+_PRICE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PriceSetBody)
+_AI_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AiSuggestionBody)
+_PLAN_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanActionBody)
+_SUBMISSION_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_SubmissionActionBody)
+
+
+def _parse_body(adapter: TypeAdapter[Any], raw: dict[str, Any]) -> BaseModel:
+    """严格解析请求正文；失败映射稳定 InvalidArgumentError（不回显输入值）。"""
+    try:
+        parsed = adapter.validate_python(raw)
+    except ValidationError as exc:
+        raise _validation_error_to_invalid(exc) from None
+    return parsed
+
+
+def _validation_error_to_invalid(exc: ValidationError) -> InvalidArgumentError:
+    """把 pydantic ``ValidationError`` 映射为稳定错误（不回显任何输入值）。
+
+    映射按稳定词表（见模块常量）；未知 pydantic 内部类型落到
+    ``request_invalid``（防御分支）。只取首条错误（确定性输出）。
+    """
+    errors = exc.errors(include_url=False)
+    if not errors:
+        return _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    first = errors[0]
+    etype = str(first.get("type") or "")
+    loc = [part for part in (first.get("loc") or ()) if isinstance(part, str)]
+    field = loc[-1] if loc else "payload"
+    if etype == "literal_error":
+        if field == "action":
+            return _invalid("action", _REASON_UNKNOWN_ACTION, _MSG_UNKNOWN_ACTION)
+        if field == "kind":
+            return _invalid("kind", _REASON_UNSUPPORTED_KIND, _MSG_PAYLOAD_INVALID)
+        if field == "listing_mode":
+            return _invalid("listing_mode", _REASON_INVALID_TOKEN, _MSG_PAYLOAD_INVALID)
+        return _invalid(field, _REASON_INVALID_TYPE, _MSG_PAYLOAD_INVALID)
+    if etype == "missing":
+        return _invalid(field, _REASON_MISSING_FIELD, _MSG_PAYLOAD_INVALID)
+    if etype == "extra_forbidden":
+        return _invalid(field, _REASON_EXTRA_FIELD, _MSG_PAYLOAD_INVALID)
+    if etype == "string_pattern_mismatch":
+        return _invalid(field, _REASON_INVALID_TOKEN, _MSG_PAYLOAD_INVALID)
+    if etype in _RANGE_ERROR_TYPES:
+        return _invalid(field, _REASON_OUT_OF_RANGE, _MSG_PAYLOAD_INVALID)
+    if etype == "string_too_short":
+        return _invalid(field, _REASON_MISSING_FIELD, _MSG_PAYLOAD_INVALID)
+    if etype.endswith(_TYPE_ERROR_SUFFIX) or etype in _TYPE_ERROR_EXTRA:
+        return _invalid(field, _REASON_INVALID_TYPE, _MSG_PAYLOAD_INVALID)
+    return _invalid(field or "payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+
+
+# ---------------------------------------------------------------------------
+# 服务消费面（最小 runtime Protocol；真实对象类型见模块 docstring）
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class ChannelQueryProtocol(Protocol):
+    """渠道本地只读查询服务最小消费面。
+
+    真实对象 ``application.channel.services.ChannelQueryService``（方法签名一一
+    对应）；其中账号级窄面（``list_listings_for_account`` /
+    ``list_submissions_for_account`` / ``list_jobs_for_account`` /
+    ``list_prices_for_account``）为 **S6-05A1 待接线窄面**——由后续窄面任务在
+    ``ChannelQueryService`` 上追加（与 S5-03A/03A1 ``get_sku_movements`` 同一协作
+    模式），组合验收须在其合并后接线。每方法都要求 READ 能力并做本地存储读取
+    （不含任何渠道实时 IO）。
+    """
+
+    def list_accounts(self, context: object) -> Sequence[ChannelAccount]:
+        """全部渠道账号（存储顺序）。"""
+
+    def get_account(self, context: object, channel_account_key: object) -> ChannelAccount:
+        """按账号键精确返回；不存在/非法 → NotFoundError。"""
+
+    def get_plan(self, context: object, plan_id: object) -> ListingPlan:
+        """按 plan_id 精确返回；不存在 → NotFoundError。"""
+
+    def list_plans_for_account(
+        self, context: object, channel_account_key: object,
+    ) -> Sequence[ListingPlan]:
+        """该账号全部 Plan（created_at 升序）。"""
+
+    def get_listing(
+        self, context: object, channel_account_key: object, listing_key: object,
+    ) -> ChannelListing:
+        """按 (账号, Listing) 精确返回；不存在 → NotFoundError。"""
+
+    def list_listings_for_account(
+        self, context: object, channel_account_key: object,
+    ) -> Sequence[ChannelListing]:
+        """该账号全部 Listing（created_at 升序；S6-05A1 窄面）。"""
+
+    def list_submissions_for_listing(
+        self, context: object, channel_account_key: object, listing_key: object,
+    ) -> Sequence[Submission]:
+        """指向某 Listing 的全部 Submission（created_at 升序）。"""
+
+    def list_submissions_for_account(
+        self, context: object, channel_account_key: object,
+    ) -> Sequence[Submission]:
+        """该账号全部 Submission（created_at 升序；S6-05A1 窄面）。"""
+
+    def get_submission(self, context: object, submission_id: object) -> Submission:
+        """按 submission_id 精确返回；不存在 → NotFoundError。"""
+
+    def list_jobs_for_submission(self, context: object, submission_id: object) -> Sequence[Job]:
+        """该 Submission 的全部 Job（created_at 升序）。"""
+
+    def list_jobs_for_account(
+        self, context: object, channel_account_key: object,
+    ) -> Sequence[Job]:
+        """该账号全部 Job（created_at 升序；S6-05A1 窄面）。"""
+
+    def get_job(self, context: object, job_id: object) -> Job:
+        """按 job_id 精确返回；不存在 → NotFoundError。"""
+
+    def list_prices_for_account(
+        self, context: object, channel_account_key: object,
+    ) -> Sequence[ChannelPriceRecord]:
+        """该账号全部售价记录（occurred_at 升序；S6-05A1 窄面）。"""
+
+
+@runtime_checkable
+class ChannelCommandProtocol(Protocol):
+    """渠道写命令服务最小消费面。
+
+    真实对象 ``application.channel.services.ChannelCommandService``：每个方法在
+    任何 Repository IO 前完成 ExecutionContext 类型 → Capability → 维护只读门禁
+    校验；同业务身份 + 同内容重放幂等返回既有状态；内容漂移/状态违约抛稳定
+    ``ConflictError``/``InvalidStateError``。
+    """
+
+    def set_channel_price(
+        self,
+        context: object,
+        *,
+        channel_account_key: object,
+        internal_sku: object,
+        amount: object,
+        note: object | None = None,
+        occurred_at: object | None = None,
+    ) -> ChannelPriceRecord:
+        """录入一条渠道售价（``pricing.write``；CLP 正整数追加式）。"""
+
+    def create_plan_draft(
+        self,
+        context: object,
+        *,
+        plan_id: object,
+        channel_account_key: object,
+        product_key: object,
+        source_revision_id: object,
+        listing_mode: object,
+        members: object,
+        content: object,
+        account_config_snapshot: Mapping[str, object] | None = None,
+        adapter_version: object,
+        rules_version: object,
+        schema_version: object,
+        hero_version_refs: object = (),
+        created_at: object | None = None,
+    ) -> ListingPlan:
+        """创建 Listing Plan 草稿（``product.write``；同 plan_id 同内容幂等）。"""
+
+    def update_plan_draft(
+        self,
+        context: object,
+        *,
+        plan_id: object,
+        content: object | None = None,
+        members: object | None = None,
+        hero_version_refs: object | None = None,
+        validation: object | None = None,
+        at: object | None = None,
+    ) -> ListingPlan:
+        """编辑草稿（``product.write``；只允许 DRAFT）。"""
+
+    def clone_plan(
+        self, context: object, *, plan_id: object, new_plan_id: object,
+        at: object | None = None,
+    ) -> ListingPlan:
+        """克隆已确认/价格阻断计划为新草稿（``channel.publish``）。"""
+
+    def confirm_plan(
+        self, context: object, *, plan_id: object, payload_document: object,
+        at: object | None = None,
+    ) -> object:
+        """确认并冻结 payload、创建持久化 Submission + Job（``channel.publish``）。"""
+
+    def cancel_plan(
+        self, context: object, *, plan_id: object, reason: object,
+        at: object | None = None,
+    ) -> ListingPlan:
+        """取消已确认计划（``channel.publish``）。"""
+
+    def cancel_submission(
+        self, context: object, *, submission_id: object, reason: object,
+        at: object | None = None,
+    ) -> object:
+        """取消 Submission 并取消其 PENDING Job（``channel.publish``）。"""
+
+    def requeue_submission(
+        self, context: object, *, submission_id: object, at: object | None = None,
+    ) -> object:
+        """把 BLOCKED Submission 重新入队（``channel.publish``）。"""
+
+    def resubmit_submission(
+        self, context: object, *, submission_id: object, at: object | None = None,
+    ) -> object:
+        """显式重新提交（``channel.publish``；只从 failed/needs_review 终态发起）。"""
+
+    def reconcile_submission(
+        self, context: object, *, submission_id: object, at: object | None = None,
+    ) -> object:
+        """发起 UNKNOWN 的只读对账（``channel.sync``）。"""
+
+
+@runtime_checkable
+class ChannelAccountCheckService(Protocol):
+    """账号轻量检查服务（真实对象：组合提供的账号检查服务）。
+
+    ``check`` 在调用时刻访问一次渠道侧轻量检查（凭证有效/授权/到期；无写操作）。
+    任何渠道失败（已分类 / 不确定传输 / 渠道不可用）都必须**归一为失败的
+    ``AccountCheckResult``**（``ok=False``、安全静态 message）返回，绝不抛渠道
+    异常、绝不泄漏凭证/响应正文；本服务不读取 Repository / 文件。
+    """
+
+    def check(self, account: ChannelAccount) -> AccountCheckResult:
+        """返回该账号的一次渠道轻量检查结果（永不抛渠道失败异常）。"""
+
+
+@runtime_checkable
+class ChannelListingLiveQueryService(Protocol):
+    """单 Listing 实时 read/sync 服务（真实对象：组合提供的实时观测服务）。
+
+    ``query`` 每次调用**恰执行一次**实时渠道只读查询（S6-01 ``read_listing``
+    语义）并返回 ``ChannelQueryResult``：
+
+    - 成功：``query_status=succeeded`` + 本次实时 ObservedSnapshot；实现可把成功
+      观测写入最近成功缓存（S6-04A ``channel_observed_snapshots``），供后续失败
+      时作 stale 展示；
+    - 失败：``query_status=failed`` + ``ChannelError``（安全）**至多**携带上次
+      成功历史快照（``snapshot_is_stale`` 由 ``ChannelQueryResult`` 派生），从不
+      把缓存伪装为实时；从未成功查询过 → ``snapshot=None``。
+    - 网络超时/断线**不自动重试**（返回 FAILED，禁止把不确定写表达为成功）。
+
+    本服务不读取 Repository / 文件；失败信息安全（不回显渠道响应正文/凭证）。
+    """
+
+    def query(
+        self, account: ChannelAccount, listing: ChannelListing,
+    ) -> ChannelQueryResult:
+        """对该 Listing 执行一次实时渠道只读查询并返回独立结果。"""
+
+
+@runtime_checkable
+class ChannelCatalogService(Protocol):
+    """官方类目/属性实时查询服务（真实对象：组合提供的渠道类目读取服务）。
+
+    每次调用访问渠道官方 API；失败必须以稳定 ``CommerceOpsError`` 表达（不回显
+    渠道响应正文）；正式 category ID / 必填属性 / 值域只来自官方结果。
+    """
+
+    def search_categories(
+        self, account: ChannelAccount, search_term: str,
+    ) -> CategorySearchResult:
+        """官方类目候选实时查询（正式 ID 只来自官方 API）。"""
+
+    def attribute_schema(
+        self, account: ChannelAccount, category_id: str,
+    ) -> AttributeSchemaResult:
+        """目标类目的必填属性/值域实时查询。"""
+
+
+@runtime_checkable
+class ChannelPlanChecksService(Protocol):
+    """计划校验执行服务（真实对象：组合提供的 S6 校验服务）。
+
+    ``run`` 对计划执行一次**只读**校验并返回 ``PlanValidation``：
+
+    - ``category_schema``：实时官方类目/必填属性查询结果（查询失败阻止确认、
+      不自动重试）；
+    - ``prices_set`` / ``hero_selected``：本地正式售价与主图版本记录检查；
+    - ``final_preflight``：库存可用量等最终检查（消息可含「库存不足」安全文本）。
+
+    每条 ``PlanCheck`` 带 ``checked_at`` 与安全 message；任何渠道失败都表现为
+    failed 检查或稳定 ``CommerceOpsError``，绝不泄漏渠道响应正文/凭证；本服务不
+    读取 Repository / 文件，不做任何渠道写。
+    """
+
+    def run(self, plan: ListingPlan) -> PlanValidation:
+        """返回该计划的一次确定性校验结果（含检查时间与安全消息）。"""
+
+
+@runtime_checkable
+class ChannelAiSuggestionService(Protocol):
+    """渠道 AI 建议服务（真实对象：组合提供的类目搜索词 AI 服务）。
+
+    只用于**类目搜索词**建议；绝不产生正式 category_id、标题/描述等发布内容、
+    价格、数量或发布决定。建议为短文本（1..200 字符）。失败以稳定
+    ``CommerceOpsError`` 表达（不回显模型原文）。
+    """
+
+    def suggest_category_search_terms(
+        self, account: ChannelAccount, current: str,
+    ) -> tuple[str, ...]:
+        """返回该账号上下文下的类目搜索词建议文本（每项非空、长度 ≤ 200）。"""
+
+
+@runtime_checkable
+class PlanPayloadComposer(Protocol):
+    """确认时的正式发布 payload 编译器（真实对象：组合提供的计划 → 渠道 payload
+    映射，按 ``plan.schema_version`` 输出严格 JSON 安全文档）。
+
+    ``compose`` 输入已校验的计划（冻结字段）；输出文档只含
+    dict（键 str）/list/str/int/bool/None，随后由 Command 服务严格 canonical
+    冻结。任何无法编译的失败必须抛稳定 ``CommerceOpsError``（不回显计划内容）。
+    """
+
+    def compose(self, plan: ListingPlan) -> dict[str, Any]:
+        """从计划确定性派生正式发布 payload 文档。"""
+
+
+@runtime_checkable
+class ChannelClock(Protocol):
+    """tz-aware 时钟提供者（返回 UTC；测试注入固定时钟）。"""
+
+    def now(self) -> datetime:
+        """返回当前 UTC 时间（tz-aware）。"""
+
+
+class _SystemClock:
+    """未显式注入时钟时的回退实现（只读系统 UTC 时钟；无其它副作用）。"""
+
+    def now(self) -> datetime:
+        return _utc_now()
+
+
+# ---------------------------------------------------------------------------
+# 能力门禁（AI / 实时读等注入服务不携带 context 的读面；写面由 Command 权威判定）
+# ---------------------------------------------------------------------------
+
+
+def _require_read(ctx: ExecutionContext) -> None:
+    if not ctx.has_capability(Capability.READ):
+        raise _permission(_REASON_READ_REQUIRED, _MSG_READ_CAPABILITY, Capability.READ.value)
+
+
+def _require_ai_invoke(ctx: ExecutionContext) -> None:
+    if not ctx.has_capability(Capability.AI_INVOKE):
+        raise _permission(_REASON_AI_REQUIRED, _MSG_AI_CAPABILITY, Capability.AI_INVOKE.value)
+
+
+def _require_sync(ctx: ExecutionContext) -> None:
+    if not ctx.has_capability(Capability.CHANNEL_SYNC):
+        raise _permission(_REASON_SYNC_REQUIRED, _MSG_SYNC_CAPABILITY,
+                          Capability.CHANNEL_SYNC.value)
+
+
+# ---------------------------------------------------------------------------
+# 公开投影 / 派生（DTO 已有 to_public；此处只做类型核验与派生聚合）
+# ---------------------------------------------------------------------------
+
+
+def _project_account_row(account: Any, check: Any) -> dict[str, Any]:
+    """总览行公开投影（本地静态字段 + 该账号轻量检查结果）。
+
+    总览的检查属于 channel.sync 渠道只读访问；账号详情不调用本 helper（§15.5
+    本地运营数据，check 恒 null）。
+    """
+    if not isinstance(account, ChannelAccount):
+        raise _invalid_state()
+    row = _account_public(account)
+    row["check"] = _project_check(check)
+    return row
+
+
+def _account_public(account: ChannelAccount) -> dict[str, Any]:
+    """账号公开投影（显式字段 allowlist）。
+
+    只投影页面展示所需的非敏感静态字段；**不回显** ``credential_ref``（凭证引用）、
+    ``config_profile`` 或创建时间——凭证引用不承载 secret 值，但浏览器与页面都不
+    需要它，逐字段 allowlist 从结构上杜绝任何引用/配置内容进入响应。
+    """
+    return {
+        "channel": account.channel.value,
+        "channel_account_key": account.channel_account_key,
+        "display_name": account.display_name,
+        "status": account.status.value,
+    }
+
+
+def _project_check(check: Any) -> dict[str, Any] | None:
+    if check is None:
+        return None
+    if not isinstance(check, AccountCheckResult):
+        raise _invalid_state()
+    return check.to_public()
+
+
+def _project_plan(plan: Any) -> dict[str, Any]:
+    if not isinstance(plan, ListingPlan):
+        raise _invalid_state()
+    return plan.to_public()
+
+
+def _project_listing(listing: Any) -> dict[str, Any]:
+    if not isinstance(listing, ChannelListing):
+        raise _invalid_state()
+    return listing.to_public()
+
+
+def _project_submission(submission: Any) -> dict[str, Any]:
+    if not isinstance(submission, Submission):
+        raise _invalid_state()
+    return submission.to_public()
+
+
+def _project_job(job: Any) -> dict[str, Any]:
+    if not isinstance(job, Job):
+        raise _invalid_state()
+    return job.to_public()
+
+
+def _project_price(record: Any) -> dict[str, Any]:
+    if not isinstance(record, ChannelPriceRecord):
+        raise _invalid_state()
+    return record.to_public()
+
+
+def _project_query(query: Any) -> dict[str, Any]:
+    if not isinstance(query, ChannelQueryResult):
+        raise _invalid_state()
+    return query.to_public()
+
+
+def _checked_rows(rows: object, row_type: type, kind: str) -> list[Any]:
+    """防御核验服务返回序列（坏类型 fail-closed；值不回显）。"""
+    if isinstance(rows, (str, bytes, bytearray)) or not isinstance(rows, Sequence):
+        raise _invalid_state()
+    frozen = tuple(rows)
+    for row in frozen:
+        if not isinstance(row, row_type):
+            raise _invalid_state()
+    return list(frozen)
+
+
+def _account_products(
+    plans: Sequence[ListingPlan], listings: Sequence[ChannelListing],
+) -> list[dict[str, Any]]:
+    """账号下按 product 聚合的商品摘要（确定性：product_key 升序）。
+
+    ``listing_count`` = 该商品本地 Listing 数；``draft_plan_count`` = 该商品
+    DRAFT 计划数；``source_revision_id`` = 该商品**最新**计划（created_at 升序、
+    同刻 plan_id 升序取末）的来源 Revision；该商品无任何计划时回退最新 Listing
+    的来源 Revision（无记录则 None）。
+    """
+    per_listing: dict[str, int] = {}
+    for listing in listings:
+        if not isinstance(listing, ChannelListing):
+            raise _invalid_state()
+        per_listing[listing.product_key] = per_listing.get(listing.product_key, 0) + 1
+    plans_by_product: dict[str, list[ListingPlan]] = {}
+    for plan in plans:
+        if not isinstance(plan, ListingPlan):
+            raise _invalid_state()
+        plans_by_product.setdefault(plan.product_key, []).append(plan)
+    latest_listing_by_product: dict[str, ChannelListing] = {}
+    for listing in listings:
+        if not isinstance(listing, ChannelListing):
+            raise _invalid_state()
+        previous = latest_listing_by_product.get(listing.product_key)
+        if previous is None or (listing.created_at, listing.listing_key) > (
+            previous.created_at, previous.listing_key
+        ):
+            latest_listing_by_product[listing.product_key] = listing
+    product_keys = sorted(set(per_listing) | set(plans_by_product))
+    result: list[dict[str, Any]] = []
+    for product_key in product_keys:
+        rows = tuple(sorted(plans_by_product.get(product_key, ()),
+                            key=lambda plan: (plan.created_at, plan.plan_id)))
+        source = rows[-1].source_revision_id if rows else (
+            latest_listing_by_product.get(product_key).source_revision_id
+            if product_key in latest_listing_by_product else None
+        )
+        result.append(
+            {
+                "product_key": product_key,
+                "listing_count": per_listing.get(product_key, 0),
+                "draft_plan_count": sum(
+                    1 for plan in rows if plan.status.value == "draft"
+                ),
+                "source_revision_id": source,
+            }
+        )
+    return result
+
+
+def _is_open_submission_status(status: object) -> bool:
+    """待处理 Submission 判定（与 channel.js ``submissionIsOpen`` 一致）。
+
+    开放 = queued/blocked/sending/unknown/reconciling/needs_review/failed；
+    draft/succeeded/canceled 不计入待处理。
+    """
+    if not isinstance(status, str):
+        return False
+    return status in (
+        "queued", "blocked", "sending", "unknown", "reconciling",
+        "needs_review", "failed",
+    )
+
+
+def _account_local_stats(
+    plans: Sequence[ListingPlan],
+    listings: Sequence[ChannelListing],
+    submissions: Sequence[Submission],
+    jobs: Sequence[Job],
+) -> dict[str, int]:
+    """账号本地统计（与 channel.js ``deriveStats``/``pendingItemsOf`` 同一规则）。
+
+    ``pending`` 统计需要人工关注的事项：计划价格阻断、Listing 下架中、开放
+    Submission（queued/blocked/sending/unknown/reconciling/needs_review/failed）。
+    """
+    plan_drafts = plans_confirmed = plans_blocked = 0
+    for plan in plans:
+        if not isinstance(plan, ListingPlan):
+            raise _invalid_state()
+        if plan.status.value == "draft":
+            plan_drafts += 1
+        elif plan.status.value == "confirmed":
+            plans_confirmed += 1
+        elif plan.status.value == "blocked_price_changed":
+            plans_blocked += 1
+    listings_active = listings_total = 0
+    for listing in listings:
+        if not isinstance(listing, ChannelListing):
+            raise _invalid_state()
+        listings_total += 1
+        if listing.lifecycle_status.value == "active":
+            listings_active += 1
+    pending = plans_blocked
+    for listing in listings:
+        if listing.lifecycle_status.value == "stopping":
+            pending += 1
+    for submission in submissions:
+        if not isinstance(submission, Submission):
+            raise _invalid_state()
+        if _is_open_submission_status(submission.status.value):
+            pending += 1
+    jobs_running = submissions_total = 0
+    for job in jobs:
+        if not isinstance(job, Job):
+            raise _invalid_state()
+        if job.status.value in ("pending", "running"):
+            jobs_running += 1
+    for submission in submissions:
+        submissions_total += 1
+    return {
+        "plan_drafts": plan_drafts,
+        "plans_confirmed": plans_confirmed,
+        "plans_blocked_price_changed": plans_blocked,
+        "listings_active": listings_active,
+        "listings_total": listings_total,
+        "pending": pending,
+        "jobs_running": jobs_running,
+        "submissions_total": submissions_total,
+    }
+
+
+def _project_submission_groups(
+    query_service: ChannelQueryProtocol,
+    ctx: ExecutionContext,
+    submissions: Sequence[Submission],
+) -> list[dict[str, Any]]:
+    """把 Submission 序列投影为 ``[{submission, jobs}]`` 分组（逐条查询其 Job）。"""
+    groups: list[dict[str, Any]] = []
+    for submission in submissions:
+        if not isinstance(submission, Submission):
+            raise _invalid_state()
+        jobs = _checked_rows(
+            query_service.list_jobs_for_submission(ctx, submission.submission_id),
+            Job,
+            "job",
+        )
+        groups.append(
+            {
+                "submission": _project_submission(submission),
+                "jobs": [_project_job(job) for job in jobs],
+            }
+        )
+    return groups
+
+
+def _json_data(data: Any) -> Response:
+    """统一成功响应（恒 ``{data: ...}``；ensure_ascii=False 保留中文）。"""
+    return Response(
+        content=json.dumps({"data": data}, ensure_ascii=False),
+        media_type="application/json",
+    )
+
+
+def _clean_reason(value: str | None, *, message: str) -> str:
+    """cancel 类动作的必填 reason：空白/空串 → 稳定错误（不回显输入值）。"""
+    if value is None or not value.strip():
+        raise _invalid("reason", _REASON_EMPTY, message)
+    return value.strip()
+
+
+def _require_account_row(
+    query_service: ChannelQueryProtocol, ctx: ExecutionContext, channel_account_key: str,
+) -> ChannelAccount:
+    return query_service.get_account(ctx, channel_account_key)
+
+
+def _account_check(
+    check_service: ChannelAccountCheckService,
+    account: ChannelAccount,
+) -> Any:
+    """启用账号执行一次轻量检查；本地停用账号不调用渠道并返回 None（无检查记录）。
+
+    只在**总览**（每启用账号恰一次）使用；账号详情（V2 §15.5）只投影本地运营
+    数据，不执行任何实时检查。调用方必须先经 ``_require_sync``。
+    """
+    if not account.enabled:
+        return None
+    return check_service.check(account)
+
+
+def _listing_live_query(
+    live_service: ChannelListingLiveQueryService,
+    account: ChannelAccount,
+    listing: ChannelListing,
+) -> Any:
+    """单 Listing 实时 read/sync：停用账号不调用渠道（安全门禁；返回失败结果）。"""
+    if not account.enabled:
+        return None
+    return live_service.query(account, listing)
+
+
+# ---------------------------------------------------------------------------
+# 执行函数（薄映射；各端点独立）
+# ---------------------------------------------------------------------------
+
+
+def _execute_overview(
+    query_service: ChannelQueryProtocol,
+    check_service: ChannelAccountCheckService,
+    clock: ChannelClock,
+    *,
+    ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    # 每账号轻量检查属于渠道**只读同步**（channel.sync）：任何外部检查前显式校验。
+    _require_sync(ctx)
+    accounts = _checked_rows(query_service.list_accounts(ctx), ChannelAccount, "account")
+    rows: list[dict[str, Any]] = []
+    for account in accounts:
+        check = _account_check(check_service, account)
+        plans = _checked_rows(
+            query_service.list_plans_for_account(ctx, account.channel_account_key),
+            ListingPlan, "plan",
+        )
+        listings = _checked_rows(
+            query_service.list_listings_for_account(ctx, account.channel_account_key),
+            ChannelListing, "listing",
+        )
+        submissions = _checked_rows(
+            query_service.list_submissions_for_account(ctx, account.channel_account_key),
+            Submission, "submission",
+        )
+        jobs = _checked_rows(
+            query_service.list_jobs_for_account(ctx, account.channel_account_key),
+            Job, "job",
+        )
+        row = _project_account_row(account, check)
+        row["local"] = _account_local_stats(plans, listings, submissions, jobs)
+        rows.append(row)
+    return _json_data({"fetched_at": clock.now().isoformat(), "accounts": rows})
+
+
+def _execute_account_detail(
+    query_service: ChannelQueryProtocol,
+    *,
+    channel_account_key: str,
+    ctx: ExecutionContext,
+) -> Response:
+    """账号详情（V2 §15.5）：**只用本地运营数据**，不执行任何实时检查/同步。
+
+    即使账号启用也不调用 ``account_checks``/渠道：``account.check`` 恒为 null
+    （页面按「无检查记录」空态渲染）；只读门禁仍先校验 READ，但不要求
+    channel.sync（本地读取不是渠道访问）。
+    """
+    _require_read(ctx)
+    account = _require_account_row(query_service, ctx, channel_account_key)
+    plans = _checked_rows(
+        query_service.list_plans_for_account(ctx, channel_account_key),
+        ListingPlan, "plan",
+    )
+    listings = _checked_rows(
+        query_service.list_listings_for_account(ctx, channel_account_key),
+        ChannelListing, "listing",
+    )
+    submissions = _checked_rows(
+        query_service.list_submissions_for_account(ctx, channel_account_key),
+        Submission, "submission",
+    )
+    jobs = _checked_rows(
+        query_service.list_jobs_for_account(ctx, channel_account_key),
+        Job, "job",
+    )
+    prices = _checked_rows(
+        query_service.list_prices_for_account(ctx, channel_account_key),
+        ChannelPriceRecord, "price",
+    )
+    row = _account_public(account)
+    row["check"] = None  # 账号详情不做实时检查（V2 §15.5 本地运营数据）
+    return _json_data(
+        {
+            "account": row,
+            "products": _account_products(plans, listings),
+            "plans": [_project_plan(plan) for plan in plans],
+            "listings": [_project_listing(listing) for listing in listings],
+            "submissions": [_project_submission(submission) for submission in submissions],
+            "jobs": [_project_job(job) for job in jobs],
+            "prices": [_project_price(record) for record in prices],
+        }
+    )
+
+
+def _execute_listing_detail(
+    query_service: ChannelQueryProtocol,
+    live_service: ChannelListingLiveQueryService,
+    *,
+    channel_account_key: str,
+    listing_key: str,
+    ctx: ExecutionContext,
+) -> Response:
+    """Listing 详情：本地身份/来源计划/提交历史 + **每次请求恰一次实时 read/sync**。
+
+    实时 read/sync 属于渠道**只读同步**（channel.sync）：任何外部查询前先 READ
+    再显式 ``_require_sync``；缺少 channel.sync 时稳定 403 且 live_queries 零调用。
+    """
+    _require_read(ctx)
+    _require_sync(ctx)
+    account = _require_account_row(query_service, ctx, channel_account_key)
+    listing = query_service.get_listing(ctx, channel_account_key, listing_key)
+    if not isinstance(listing, ChannelListing):
+        raise _not_found("listing_key", _MSG_LISTING_NOT_FOUND)
+    plan = None
+    if listing.created_from_plan_id:
+        try:
+            plan = query_service.get_plan(ctx, listing.created_from_plan_id)
+        except NotFoundError:
+            plan = None  # 来源计划缺失（历史迁移）：本地无记录 → null，不伪造
+    query = _listing_live_query(live_service, account, listing)
+    submissions = _checked_rows(
+        query_service.list_submissions_for_listing(ctx, channel_account_key, listing_key),
+        Submission, "submission",
+    )
+    return _json_data(
+        {
+            "listing": _project_listing(listing),
+            "plan": _project_plan(plan) if plan is not None else None,
+            "query": _project_query(query) if query is not None else None,
+            "submissions": _project_submission_groups(query_service, ctx, submissions),
+        }
+    )
+
+
+def _execute_set_price(
+    query_service: ChannelQueryProtocol,
+    command_service: ChannelCommandProtocol,
+    *,
+    payload: dict[str, Any],
+    ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    body = _parse_body(_PRICE_ADAPTER, payload)
+    if not isinstance(body, _PriceSetBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    # 账号归属/启用与能力（pricing.write）由 Command 服务权威判定；此处先做本地
+    # 读面一致性核验（未知账号 404 与写前检查同一语义）。
+    _require_account_row(query_service, ctx, body.channel_account_key)
+    record = command_service.set_channel_price(
+        ctx,
+        channel_account_key=body.channel_account_key,
+        internal_sku=body.internal_sku,
+        amount=body.amount,
+        note=body.note,
+    )
+    return _json_data({"record": _project_price(record)})
+
+
+def _execute_category_search(
+    query_service: ChannelQueryProtocol,
+    catalog_service: ChannelCatalogService,
+    *,
+    channel_account_key: str,
+    search_term: str,
+    ctx: ExecutionContext,
+) -> Response:
+    """官方类目候选实时查询（渠道读取；READ 后显式要求 channel.sync）。"""
+    _require_read(ctx)
+    _require_sync(ctx)
+    account = _require_account_row(query_service, ctx, channel_account_key)
+    cleaned = (search_term or "").strip()
+    if not cleaned or len(cleaned) > _MAX_SEARCH_TERM:
+        raise _invalid("q", _REASON_EMPTY, _MSG_SEARCH_TERM)
+    result = catalog_service.search_categories(account, cleaned)
+    if not isinstance(result, CategorySearchResult):
+        raise _invalid_state()
+    return _json_data(result.to_public())
+
+
+def _execute_category_attributes(
+    query_service: ChannelQueryProtocol,
+    catalog_service: ChannelCatalogService,
+    *,
+    channel_account_key: str,
+    category_id: str,
+    ctx: ExecutionContext,
+) -> Response:
+    """目标类目属性 Schema 实时查询（渠道读取；READ 后显式要求 channel.sync）。"""
+    _require_read(ctx)
+    _require_sync(ctx)
+    account = _require_account_row(query_service, ctx, channel_account_key)
+    cleaned = _require_category_id(category_id)
+    result = catalog_service.attribute_schema(account, cleaned)
+    if not isinstance(result, AttributeSchemaResult):
+        raise _invalid_state()
+    return _json_data(result.to_public())
+
+
+def _execute_ai_suggestions(
+    query_service: ChannelQueryProtocol,
+    ai_service: ChannelAiSuggestionService,
+    *,
+    payload: dict[str, Any],
+    ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    _require_ai_invoke(ctx)
+    body = _parse_body(_AI_ADAPTER, payload)
+    if not isinstance(body, _AiSuggestionBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    account = _require_account_row(query_service, ctx, body.channel_account_key)
+    current = (body.current or "").strip()
+    if len(current) > _MAX_AI_CURRENT:
+        raise _invalid("current", _REASON_OUT_OF_RANGE, _MSG_PAYLOAD_INVALID)
+    suggestions = tuple(ai_service.suggest_category_search_terms(account, current))
+    cleaned: list[str] = []
+    for text in suggestions:
+        if not isinstance(text, str) or not text or len(text) > _MAX_SEARCH_TERM:
+            raise _invalid_state()
+        cleaned.append(text)
+    return _json_data({"suggestions": cleaned})
+
+
+def _draft_dto(content: _ContentBody) -> ListingContent:
+    """把严格内容模型构造为 ``ListingContent``（DTO 构造即清洗/校验；值不回显）。"""
+    return ListingContent(
+        category_id=content.category_id,
+        title=content.title,
+        description=content.description,
+        attributes=dict(content.attributes),
+        catalog_snapshot_hash=content.catalog_snapshot_hash,
+    )
+
+
+def _members_dto(rows: Sequence[_MemberRow]) -> tuple[PlanMember, ...]:
+    """把严格成员模型序列构造为 ``PlanMember`` tuple（DTO 构造即清洗/校验）。"""
+    members: list[PlanMember] = []
+    for row in rows:
+        members.append(
+            PlanMember(
+                internal_sku=row.internal_sku,
+                variant_key=row.variant_key,
+                price_clp=row.price_clp,
+                publish_quantity=row.publish_quantity,
+                units_per_sale=row.units_per_sale,
+                seller_sku=row.seller_sku,
+            )
+        )
+    return tuple(members)
+
+
+def _execute_get_plan(
+    query_service: ChannelQueryProtocol, *, plan_id: str, ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    plan = query_service.get_plan(ctx, plan_id)
+    return _json_data({"plan": _project_plan(plan)})
+
+
+def _execute_create_plan(
+    query_service: ChannelQueryProtocol,
+    command_service: ChannelCommandProtocol,
+    clock: ChannelClock,
+    *,
+    payload: dict[str, Any],
+    ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    if isinstance(payload, Mapping) and "clone_of_plan_id" in payload:
+        return _execute_clone_plan(
+            query_service, command_service, payload=dict(payload), ctx=ctx,
+        )
+    body = _parse_body(_DRAFT_ADAPTER, payload)
+    if not isinstance(body, _PlanDraftBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    account = _require_account_row(query_service, ctx, body.channel_account_key)
+    if not account.enabled:
+        raise _invalid("status", _REASON_ACCOUNT_DISABLED, _MSG_ACCOUNT_DISABLED)
+    adapter_version, rules_version, schema_version = _plan_version_tokens(account.channel)
+    plan_id = derive_channel_token(
+        "channel.plan", actor=ctx.actor, idempotency_key=ctx.idempotency_key,
+    )
+    plan = command_service.create_plan_draft(
+        ctx,
+        plan_id=plan_id,
+        channel_account_key=body.channel_account_key,
+        product_key=body.product_key,
+        source_revision_id=body.source_revision_id,
+        listing_mode=body.listing_mode,
+        members=_members_dto(body.members),
+        content=_draft_dto(body.content),
+        hero_version_refs=tuple(body.hero_version_refs),
+        adapter_version=adapter_version,
+        rules_version=rules_version,
+        schema_version=schema_version,
+        created_at=clock.now(),
+    )
+    return _json_data({"plan": _project_plan(plan)})
+
+
+def _execute_clone_plan(
+    query_service: ChannelQueryProtocol,
+    command_service: ChannelCommandProtocol,
+    *,
+    payload: dict[str, Any],
+    ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    body = _parse_body(_CLONE_ADAPTER, payload)
+    if not isinstance(body, _ClonePlanBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    source = query_service.get_plan(ctx, body.clone_of_plan_id)
+    account = query_service.get_account(ctx, source.channel_account_key)
+    if not account.enabled:
+        raise _invalid("status", _REASON_ACCOUNT_DISABLED, _MSG_ACCOUNT_DISABLED)
+    new_plan_id = derive_channel_token(
+        "channel.plan-clone", actor=ctx.actor, idempotency_key=ctx.idempotency_key,
+    )
+    plan = command_service.clone_plan(
+        ctx, plan_id=body.clone_of_plan_id, new_plan_id=new_plan_id,
+    )
+    return _json_data({"plan": _project_plan(plan)})
+
+
+def _execute_update_plan(
+    query_service: ChannelQueryProtocol,
+    command_service: ChannelCommandProtocol,
+    *,
+    plan_id: str,
+    payload: dict[str, Any],
+    ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    body = _parse_body(_DRAFT_ADAPTER, payload)
+    if not isinstance(body, _PlanDraftBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    existing = query_service.get_plan(ctx, plan_id)
+    if existing.channel_account_key != body.channel_account_key:
+        raise InvalidArgumentError(
+            _MSG_PLAN_ACCOUNT_MISMATCH,
+            details={"field": "channel_account_key", "reason": _REASON_PLAN_ACCOUNT_MISMATCH},
+        )
+    if existing.product_key != body.product_key \
+            or existing.source_revision_id != body.source_revision_id:
+        raise InvalidArgumentError(
+            _MSG_PLAN_ACCOUNT_MISMATCH,
+            details={"field": "product_key", "reason": _REASON_PLAN_ACCOUNT_MISMATCH},
+        )
+    if existing.listing_mode.value != body.listing_mode:
+        raise InvalidArgumentError(
+            _MSG_PLAN_MODE_MISMATCH,
+            details={"field": "listing_mode", "reason": _REASON_PLAN_MODE_MISMATCH},
+        )
+    plan = command_service.update_plan_draft(
+        ctx,
+        plan_id=plan_id,
+        content=_draft_dto(body.content),
+        members=_members_dto(body.members),
+        hero_version_refs=tuple(body.hero_version_refs),
+    )
+    return _json_data({"plan": _project_plan(plan)})
+
+
+def _execute_plan_action(
+    query_service: ChannelQueryProtocol,
+    command_service: ChannelCommandProtocol,
+    checks_service: ChannelPlanChecksService,
+    payload_composer: PlanPayloadComposer,
+    *,
+    plan_id: str,
+    payload: dict[str, Any],
+    ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    body = _parse_body(_PLAN_ACTION_ADAPTER, payload)
+    if not isinstance(body, _PlanActionBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    if body.action == "cancel":
+        if not ctx.has_capability(Capability.CHANNEL_PUBLISH):
+            raise _permission(_REASON_PUBLISH_REQUIRED, _MSG_PUBLISH_CAPABILITY,
+                              Capability.CHANNEL_PUBLISH.value)
+        if not isinstance(ctx.idempotency_key, str) or not ctx.idempotency_key:
+            raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_MISSING, _MSG_KEY_REQUIRED)
+        reason = _clean_reason(body.reason, message=_MSG_EMPTY_REASON)
+        plan = command_service.cancel_plan(ctx, plan_id=plan_id, reason=reason)
+        return _json_data({"plan": _project_plan(plan)})
+    if not ctx.has_capability(Capability.CHANNEL_PUBLISH):
+        raise _permission(_REASON_PUBLISH_REQUIRED, _MSG_PUBLISH_CAPABILITY,
+                          Capability.CHANNEL_PUBLISH.value)
+    if body.reason is not None:
+        raise _invalid("reason", _REASON_EXTRA_FIELD, _MSG_ACTION_EXTRA)
+    # action == confirm：只读校验（把最新校验行持久化到草稿）→ 由计划确定性派生
+    # payload → 冻结并创建持久化 Submission + Job。**不做任何渠道写、不同步等待
+    # 渠道**（Worker 异步领取执行；重复确认幂等由 Command 保证）。校验未通过时
+    # 计划保持草稿，错误 ``checks_failed`` 与草稿上的校验行（含「库存不足」等安全
+    # 消息）供页面复查展示。
+    plan = query_service.get_plan(ctx, plan_id)
+    if plan.status is ListingPlanStatus.DRAFT:
+        validation = checks_service.run(plan)
+        if not isinstance(validation, PlanValidation):
+            raise _invalid_state()
+        command_service.update_plan_draft(
+            ctx, plan_id=plan_id, validation=validation,
+        )
+        plan = query_service.get_plan(ctx, plan_id)  # 以持久化后的计划继续
+    payload_document = payload_composer.compose(plan)
+    result = command_service.confirm_plan(
+        ctx, plan_id=plan_id, payload_document=payload_document,
+    )
+    plan_result = getattr(result, "plan", None)
+    submissions = getattr(result, "submissions", None)
+    jobs = getattr(result, "jobs", None)
+    if not isinstance(plan_result, ListingPlan):
+        raise _invalid_state()
+    rows = _checked_rows(submissions, Submission, "submission")
+    job_rows = _checked_rows(jobs, Job, "job")
+    if len(rows) != len(job_rows):
+        raise _invalid_state()
+    first_submission = rows[0] if rows else None
+    first_job = job_rows[0] if job_rows else None
+    return _json_data(
+        {
+            "plan": _project_plan(plan_result),
+            "submission": _project_submission(first_submission) if first_submission else None,
+            "job": _project_job(first_job) if first_job else None,
+            "submissions": [_project_submission(submission) for submission in rows],
+            "jobs": [_project_job(job) for job in job_rows],
+        }
+    )
+
+
+def _execute_submission_action(
+    query_service: ChannelQueryProtocol,
+    command_service: ChannelCommandProtocol,
+    *,
+    submission_id: str,
+    payload: dict[str, Any],
+    ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    body = _parse_body(_SUBMISSION_ACTION_ADAPTER, payload)
+    if not isinstance(body, _SubmissionActionBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    if body.action == "cancel":
+        if not ctx.has_capability(Capability.CHANNEL_PUBLISH):
+            raise _permission(_REASON_PUBLISH_REQUIRED, _MSG_PUBLISH_CAPABILITY,
+                              Capability.CHANNEL_PUBLISH.value)
+        reason = _clean_reason(body.reason, message=_MSG_EMPTY_REASON)
+        result = command_service.cancel_submission(
+            ctx, submission_id=submission_id, reason=reason,
+        )
+    elif body.action in ("requeue", "resubmit"):
+        if not ctx.has_capability(Capability.CHANNEL_PUBLISH):
+            raise _permission(_REASON_PUBLISH_REQUIRED, _MSG_PUBLISH_CAPABILITY,
+                              Capability.CHANNEL_PUBLISH.value)
+        if body.reason is not None:
+            raise _invalid("reason", _REASON_EXTRA_FIELD, _MSG_ACTION_EXTRA)
+        if body.action == "requeue":
+            result = command_service.requeue_submission(ctx, submission_id=submission_id)
+        else:
+            result = command_service.resubmit_submission(ctx, submission_id=submission_id)
+    else:  # reconcile（只读对账：channel.sync，Viewer+ 可发起）
+        if not ctx.has_capability(Capability.CHANNEL_SYNC):
+            raise _permission(_REASON_SYNC_REQUIRED, _MSG_SYNC_CAPABILITY,
+                              Capability.CHANNEL_SYNC.value)
+        if body.reason is not None:
+            raise _invalid("reason", _REASON_EXTRA_FIELD, _MSG_ACTION_EXTRA)
+        result = command_service.reconcile_submission(ctx, submission_id=submission_id)
+    submission = getattr(result, "submission", None)
+    jobs = getattr(result, "jobs", None)
+    if not isinstance(submission, Submission):
+        raise _invalid_state()
+    job_rows = _checked_rows(jobs, Job, "job")
+    return _json_data(
+        {
+            "submission": _project_submission(submission),
+            "jobs": [_project_job(job) for job in job_rows],
+        }
+    )
+
+
+def _execute_get_job(
+    query_service: ChannelQueryProtocol, *, job_id: str, ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    job = query_service.get_job(ctx, job_id)
+    return _json_data({"job": _project_job(job)})
+
+
+# ---------------------------------------------------------------------------
+# Router 工厂
+# ---------------------------------------------------------------------------
+
+
+def create_channel_router(
+    *,
+    query: object,
+    commands: object,
+    account_checks: object,
+    live_queries: object,
+    catalog: object,
+    plan_checks: object,
+    payload_composer: object,
+    ai: object,
+    clock: object | None = None,
+) -> APIRouter:
+    """构造 S6 渠道运营 JSON API router（显式注入；构造期 fail-closed 校验）。
+
+    参数（全部 runtime_checkable fail-closed，类型不合抛稳定
+    ``InvalidArgumentError``）：
+
+    - ``query``：渠道本地只读查询（真实 ``ChannelQueryService``；账号级窄面为
+      S6-05A1 待接线窄面，组合须在其合并后接线）。
+    - ``commands``：渠道写命令（真实 ``ChannelCommandService``）。
+    - ``account_checks``：账号轻量检查服务（失败归一为失败 ``AccountCheckResult``）；
+      只用于总览（每启用账号恰一次）；账号详情不调用。
+    - ``live_queries``：单 Listing 实时 read/sync 服务（``ChannelQueryResult``）。
+    - ``catalog``：官方类目/属性实时查询服务。
+    - ``plan_checks``：确认时计划只读校验服务（``ChannelPlanChecksService``）。
+    - ``payload_composer``：确认时计划 → 正式发布 payload 编译器。
+    - ``ai``：AI 类目搜索词建议服务（文本 only）。
+    - ``clock``：可选 tz-aware 时钟提供者（缺省回退系统 UTC 时钟；测试注入固定
+      时钟保证确定性）。
+
+    工厂不读取环境变量 / 数据根 / 文件；不注册到 ``create_app``（组合装配由
+    调用方显式 ``include_router``）；身份 / CSRF / Host / Idempotency-Key / 只读
+    维护门禁由既有全局安全链与服务权威执行。注册端点见模块 docstring。
+    """
+    if not isinstance(query, ChannelQueryProtocol):
+        raise _invalid("query", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+    if not isinstance(commands, ChannelCommandProtocol):
+        raise _invalid("commands", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+    if not isinstance(account_checks, ChannelAccountCheckService):
+        raise _invalid("account_checks", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+    if not isinstance(live_queries, ChannelListingLiveQueryService):
+        raise _invalid("live_queries", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+    if not isinstance(catalog, ChannelCatalogService):
+        raise _invalid("catalog", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+    if not isinstance(plan_checks, ChannelPlanChecksService):
+        raise _invalid("plan_checks", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+    if not isinstance(payload_composer, PlanPayloadComposer):
+        raise _invalid("payload_composer", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+    if not isinstance(ai, ChannelAiSuggestionService):
+        raise _invalid("ai", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+    if clock is None:
+        clock_provider: ChannelClock = _SystemClock()
+    else:
+        if not isinstance(clock, ChannelClock):
+            raise _invalid("clock", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+        clock_provider = clock
+
+    query_service: ChannelQueryProtocol = query
+    command_service: ChannelCommandProtocol = commands
+    check_service: ChannelAccountCheckService = account_checks
+    live_service: ChannelListingLiveQueryService = live_queries
+    catalog_service: ChannelCatalogService = catalog
+    checks_service: ChannelPlanChecksService = plan_checks
+    composer: PlanPayloadComposer = payload_composer
+    ai_service: ChannelAiSuggestionService = ai
+
+    router = APIRouter(prefix=API_PREFIX)
+
+    # ------------------------------------------------------- 总览（每账号一次轻量检查）
+
+    @router.get(OVERVIEW_PATH, name="channel:overview")
+    def channel_overview(
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_overview(
+            query_service, check_service, clock_provider, ctx=ctx,
+        )
+
+    # ------------------------------------------------------- 账号详情（只读本地运营数据；§15.5）
+
+    @router.get(ACCOUNT_PATH, name="channel:account")
+    def channel_account(
+        channel_account_key: str,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_account_detail(
+            query_service,
+            channel_account_key=_require_account_key(channel_account_key), ctx=ctx,
+        )
+
+    # ------------------------------------------------------- Listing 详情（每次请求恰一次实时 read/sync）
+
+    @router.get(LISTING_PATH, name="channel:listing")
+    def channel_listing(
+        channel_account_key: str,
+        listing_key: str,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_listing_detail(
+            query_service, live_service,
+            channel_account_key=_require_account_key(channel_account_key),
+            listing_key=_require_listing_key(listing_key),
+            ctx=ctx,
+        )
+
+    # ------------------------------------------------------- 设置渠道售价
+
+    @router.post(PRICES_PATH, name="channel:prices")
+    def channel_prices(
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_set_price(
+            query_service, command_service, payload=payload, ctx=ctx,
+        )
+
+    # ------------------------------------------------------- 官方类目/属性实时查询
+
+    @router.get(CATEGORY_SEARCH_PATH, name="channel:category_search")
+    def channel_category_search(
+        channel_account_key: str = Query(default=""),
+        q: str = Query(default=""),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_category_search(
+            query_service, catalog_service,
+            channel_account_key=_require_account_key(channel_account_key),
+            search_term=q,
+            ctx=ctx,
+        )
+
+    @router.get(CATEGORY_ATTRIBUTES_PATH, name="channel:category_attributes")
+    def channel_category_attributes(
+        category_id: str,
+        channel_account_key: str = Query(default=""),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_category_attributes(
+            query_service, catalog_service,
+            channel_account_key=_require_account_key(channel_account_key),
+            category_id=category_id,
+            ctx=ctx,
+        )
+
+    # ------------------------------------------------------- AI 类目搜索词建议
+
+    @router.post(AI_SUGGESTIONS_PATH, name="channel:ai_suggestions")
+    def channel_ai_suggestions(
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_ai_suggestions(
+            query_service, ai_service, payload=payload, ctx=ctx,
+        )
+
+    # ------------------------------------------------------- 计划读/建/改/动作
+
+    @router.get(PLAN_PATH, name="channel:plan")
+    def channel_plan(
+        plan_id: str,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_get_plan(
+            query_service, plan_id=_require_plan_id(plan_id), ctx=ctx,
+        )
+
+    @router.post(PLANS_PATH, name="channel:plans")
+    def channel_plans(
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_create_plan(
+            query_service, command_service, clock_provider,
+            payload=payload, ctx=ctx,
+        )
+
+    @router.patch(PLAN_PATH, name="channel:plan_patch")
+    def channel_plan_patch(
+        plan_id: str,
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_update_plan(
+            query_service, command_service,
+            plan_id=_require_plan_id(plan_id), payload=payload, ctx=ctx,
+        )
+
+    @router.post(PLAN_ACTIONS_PATH, name="channel:plan_actions")
+    def channel_plan_actions(
+        plan_id: str,
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_plan_action(
+            query_service, command_service, checks_service, composer,
+            plan_id=_require_plan_id(plan_id), payload=payload, ctx=ctx,
+        )
+
+    # ------------------------------------------------------- Submission 动作
+
+    @router.post(SUBMISSION_ACTIONS_PATH, name="channel:submission_actions")
+    def channel_submission_actions(
+        submission_id: str,
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_submission_action(
+            query_service, command_service,
+            submission_id=_require_submission_id(submission_id), payload=payload, ctx=ctx,
+        )
+
+    # ------------------------------------------------------- Job 状态轮询
+
+    @router.get(JOB_PATH, name="channel:job")
+    def channel_job(
+        job_id: str,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_get_job(
+            query_service, job_id=_require_job_id(job_id), ctx=ctx,
+        )
+
+    return router
+
+
+__all__ = [
+    "API_PREFIX",
+    "OVERVIEW_PATH",
+    "ACCOUNT_PATH",
+    "LISTING_PATH",
+    "PRICES_PATH",
+    "CATEGORY_SEARCH_PATH",
+    "CATEGORY_ATTRIBUTES_PATH",
+    "AI_SUGGESTIONS_PATH",
+    "PLAN_PATH",
+    "PLANS_PATH",
+    "PLAN_ACTIONS_PATH",
+    "SUBMISSION_ACTIONS_PATH",
+    "JOB_PATH",
+    "ChannelQueryProtocol",
+    "ChannelCommandProtocol",
+    "ChannelAccountCheckService",
+    "ChannelListingLiveQueryService",
+    "ChannelCatalogService",
+    "ChannelPlanChecksService",
+    "ChannelAiSuggestionService",
+    "PlanPayloadComposer",
+    "ChannelClock",
+    "derive_channel_token",
+    "create_channel_router",
+]
