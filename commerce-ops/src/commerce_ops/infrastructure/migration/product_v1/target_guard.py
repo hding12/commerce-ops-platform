@@ -120,10 +120,12 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
     {frozenset(), frozenset({"revisions"}), frozenset({"revisions", "intake"})}
 )
 
-#: schema_migrations 之外的期望业务表（迁移 1..8 固定词表）。
-#: migration 7 的 ``intake_sessions`` 与 migration 8 的三张初始主图表
+#: schema_migrations 之外的期望业务表（迁移 1..10 固定词表）。
+#: migration 7 的 ``intake_sessions``、migration 8 的三张初始主图表
 #: （``product_initial_hero_intents`` / ``hero_versions`` /
-#: ``hero_version_bindings``）属交互入库运行态，可被当前软件识别为合法
+#: ``hero_version_bindings``）与 migration 9/10 的三张交互媒体表
+#: （``media_asset_facts`` / ``product_gallery_assets`` /
+#: ``media_mutations``）属交互入库/媒体编辑运行态，可被当前软件识别为合法
 #: schema 表，但不得与离线迁移目标混用（NEW_EMPTY/MATCHING_RUN 均要求零行）。
 _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
     {
@@ -143,7 +145,19 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "product_initial_hero_intents",
         "hero_versions",
         "hero_version_bindings",
+        "media_asset_facts",
+        "product_gallery_assets",
+        "media_mutations",
     }
+)
+
+#: 交互媒体运行态三张表（migration 9/10）：media asset 事实 / product gallery
+#: 显式关联 / media mutation 台账。NEW_EMPTY 与 MATCHING_RUN 均要求零行——媒体
+#: 编辑/入库运行态不得与离线 V1 迁移目标混用。
+_MEDIA_INTERACTIVE_TABLES: Final[tuple[str, ...]] = (
+    "media_asset_facts",
+    "product_gallery_assets",
+    "media_mutations",
 )
 
 
@@ -665,6 +679,9 @@ class MigrationTargetSqliteFilesGuard:
             "hero_versions",
             "hero_version_bindings",
         )
+        # migration 9/10 交互媒体运行态（media asset 事实 / gallery 关联 /
+        # media mutation 台账）：NEW_EMPTY 目标同样三表零行。
+        empty_tables = empty_tables + _MEDIA_INTERACTIVE_TABLES
         for table in empty_tables:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
             if int(row[0]) != 0:
@@ -711,6 +728,8 @@ class MigrationTargetSqliteFilesGuard:
         self._require_no_intake_rows(conn)
         # MATCHING_RUN 续跑目标同样零初始主图行（migration 8 三表）。
         self._require_no_hero_rows(conn)
+        # MATCHING_RUN 续跑目标同样零交互媒体行（migration 9/10 三表）。
+        self._require_no_media_rows(conn)
 
     def _require_no_intake_rows(self, conn: sqlite3.Connection) -> None:
         row = conn.execute("SELECT count(*) FROM intake_sessions").fetchone()
@@ -720,17 +739,28 @@ class MigrationTargetSqliteFilesGuard:
     def _require_no_hero_rows(self, conn: sqlite3.Connection) -> None:
         """初始主图三表（migration 8）必须零行：初始 Hero intent/版本/绑定属交互
         入库 Apply 运行态，不得与离线迁移目标混用。"""
-        for table in (
-            "product_initial_hero_intents",
-            "hero_versions",
-            "hero_version_bindings",
-        ):
+        self._require_zero_rows(
+            conn,
+            ("product_initial_hero_intents", "hero_versions", "hero_version_bindings"),
+            "initial hero rows must not mix with an offline migration target",
+        )
+
+    def _require_no_media_rows(self, conn: sqlite3.Connection) -> None:
+        """交互媒体三表（migration 9/10）必须零行：media asset 事实 / gallery 关联 /
+        media mutation 台账属交互媒体编辑/入库运行态，不得与离线迁移目标混用。"""
+        self._require_zero_rows(
+            conn,
+            _MEDIA_INTERACTIVE_TABLES,
+            "media rows must not mix with an offline migration target",
+        )
+
+    @staticmethod
+    def _require_zero_rows(conn: sqlite3.Connection, tables, message: str) -> None:
+        """任一给定业务表存在行 → 稳定 unknown_rows（NEW_EMPTY/MATCHING_RUN 共用）。"""
+        for table in tables:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
             if int(row[0]) != 0:
-                _conflict(
-                    reason=R_UNKNOWN_ROWS,
-                    message="initial hero rows must not mix with an offline migration target",
-                )
+                _conflict(reason=R_UNKNOWN_ROWS, message=message)
 
     def _require_journal_rows(self, conn: sqlite3.Connection, mutation_ids: set[str]) -> None:
         rows = conn.execute("SELECT mutation_id, operation FROM mutation_journal").fetchall()

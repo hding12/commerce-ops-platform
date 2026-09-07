@@ -197,6 +197,48 @@ def _seed_hero_family(db: SQLiteDatabase, kind: str) -> None:
         conn.close()
 
 
+#: migration 9/10 交互媒体族：kind → 表名。
+_MEDIA_TABLE_BY_KIND = {
+    "facts": "media_asset_facts",
+    "gallery": "product_gallery_assets",
+    "mutations": "media_mutations",
+}
+
+
+def _seed_media_family(db: SQLiteDatabase, kind: str) -> None:
+    """向目标插入一条 migration 9/10 交互媒体族行（asset fact / gallery / mutation）。
+
+    使用裸连接：guard 只按行数判定零行不变量，种子无需满足祖先链（gallery 行
+    仍先插 facts 以满足引用；media_mutations 有 CHECK 约束，给全合法列即可）。
+    """
+    conn = sqlite3.connect(db.path, autocommit=True)
+    try:
+        if kind in ("facts", "gallery"):
+            conn.execute(
+                "INSERT INTO media_asset_facts (sha256, image_format, width,"
+                " height, byte_size, created_at) VALUES (?, 'png', 1, 1, 1, ?)",
+                ("a" * 64, _TS),
+            )
+        if kind == "gallery":
+            conn.execute(
+                "INSERT INTO product_gallery_assets (product_key, sha256, basename,"
+                " created_by, created_at) VALUES ('cal-0001', ?, 'gallery.png',"
+                " 'media-bot', ?)",
+                ("a" * 64, _TS),
+            )
+        if kind == "mutations":
+            conn.execute(
+                "INSERT INTO media_mutations (mutation_id, operation, action,"
+                " idempotency_key, request_fingerprint, actor, source, product_key,"
+                " object_id, status, occurred_at) VALUES ('mut-media-0001',"
+                " 'media.gallery.register', 'register', 'idem-media-0001', ?,"
+                " 'media-bot', 'cli', 'cal-0001', 'gal-0001', 'completed', ?)",
+                ("b" * 64, _TS),
+            )
+    finally:
+        conn.close()
+
+
 class TestNewEmptyTargets:
     def test_missing_target_is_new_empty(self, tmp_path: Path, monkeypatch) -> None:
         paths, database = _create_target(tmp_path, monkeypatch)
@@ -339,6 +381,26 @@ class TestUnknownDatabaseContent:
         assert _count(database, tables[kind]) == 1
         assert _count(database, "migration_run_intents") == 0
 
+    @pytest.mark.parametrize("kind", ["facts", "gallery", "mutations"])
+    def test_media_row_without_run_rejected(
+        self, tmp_path: Path, monkeypatch, kind: str
+    ) -> None:
+        """NEW_EMPTY：migration 9/10 三张交互媒体表存在任何行 → unknown_rows。
+
+        离线迁移目标对三张新表同样要求零行（media asset 事实 / gallery 关联 /
+        media mutation 台账属交互媒体编辑/入库运行态，不与离线迁移目标混用）。
+        当前完整 schema（迁移 1..10）被 guard 认识，不再误报 schema_mismatch，
+        而由行级 zero-row 门禁稳定拒绝。
+        """
+        paths, database = self._prepared(tmp_path, monkeypatch)
+        _seed_media_family(database, kind)
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_rows"
+        # 零写：guard 只读复核后仍未触碰任何业务行。
+        assert _count(database, _MEDIA_TABLE_BY_KIND[kind]) == 1
+        assert _count(database, "migration_run_intents") == 0
+
 
 class TestMatchingRun:
     def _store_run(self, database: SQLiteDatabase, expectation: TargetExpectation) -> None:
@@ -429,6 +491,28 @@ class TestMatchingRun:
         with pytest.raises(ConflictError) as exc:
             _guard(paths, database).inspect(expectation)
         assert exc.value.details["reason"] == "unknown_rows"
+
+    @pytest.mark.parametrize("kind", ["facts", "gallery", "mutations"])
+    def test_matching_run_with_media_rows_rejected(
+        self, tmp_path: Path, monkeypatch, kind: str
+    ) -> None:
+        """MATCHING_RUN：单 run 目标混入 migration 9/10 交互媒体行 → unknown_rows。
+
+        续跑目标对三张新表同样要求零行：离线迁移目标不得携带任何 media asset
+        事实/gallery 关联/media mutation 台账，即使该 run 的 evidence 完全匹配
+        也必须拒绝。
+        """
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation()
+        self._store_run(database, expectation)
+        _seed_media_family(database, kind)
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+        # 零写：guard 只读复核后仍未触碰任何业务行 / run evidence。
+        assert _count(database, _MEDIA_TABLE_BY_KIND[kind]) == 1
+        assert _count(database, "migration_run_intents") == 1
 
     def test_identity_conflict_raises(self, tmp_path: Path, monkeypatch) -> None:
         paths, database = _create_target(tmp_path, monkeypatch)
@@ -678,9 +762,13 @@ class TestEmptyDatabaseBootstrappable:
         conn.close()
         inspection = _guard(paths, database).inspect(_expectation())
         assert inspection.verdict == TargetVerdict.NEW_EMPTY
-        # 幂等引导收敛：migrate 后 guard 仍判 NEW_EMPTY（业务零写）。
+        # 幂等引导收敛：migrate 到当前完整 schema（迁移 1..10）后 guard 仍判
+        # NEW_EMPTY（业务零写），且不再误报 schema_mismatch——guard 完整认识
+        # migrations 9/10 新增的三张交互媒体表。
         MigrationTargetBootstrapperImpl(paths, database).ensure_initialized()
-        assert _count(database, "schema_migrations") == 8
+        from commerce_ops.infrastructure.sqlite.migrations import get_migrations
+
+        assert _count(database, "schema_migrations") == len(get_migrations())
         assert _guard(paths, database).inspect(_expectation()).verdict == TargetVerdict.NEW_EMPTY
 
 
