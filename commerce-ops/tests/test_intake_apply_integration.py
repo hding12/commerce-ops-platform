@@ -126,6 +126,8 @@ from commerce_ops.infrastructure.sqlite import (
     SQLiteMutationUnitOfWork,
     SQLiteProductApplyIntentRepository,
     SQLiteRevisionMetadataRepository,
+    current_schema_version,
+    get_migrations,
 )
 from commerce_ops.infrastructure.system import (
     SQLiteSystemStateAuditRepository,
@@ -419,7 +421,19 @@ class _Stack:
         self.paths.initialize()
         self.database = SQLiteDatabase(self.paths.db_path)
         migrated = self.database.migrate()
-        assert migrated == (1, 2, 3, 4, 5, 6, 7, 8), migrated
+        # 期望值派生自**权威迁移注册表**（而非硬编码迁移元组）：全新 SQLite 库必须
+        # 应用注册表中每一个版本（含 Stage 4 新增的 migration 9/10，未来新版本也会
+        # 自动纳入），且最终 schema 版本与当前软件合同一致。migrate() 在全新库上
+        # 逐版本连续应用并返回本次新应用版本元组，故严格等于全部已注册版本。
+        registered_versions = tuple(m.version for m in get_migrations())
+        assert migrated == registered_versions, migrated
+        # 台账与当前软件 schema 合同一致（无缺漏、无多余、最终版本正确）。
+        assert current_schema_version() == registered_versions[-1]
+        ledger = _rows(
+            self.database,
+            "SELECT version FROM schema_migrations ORDER BY version",
+        )
+        assert tuple(int(row["version"]) for row in ledger) == registered_versions
         self.journal = SQLiteMutationJournalRepository(self.database)
         self.metadata = SQLiteRevisionMetadataRepository(self.database)
         self.audit = SQLiteAuditEventRepository(self.database)
