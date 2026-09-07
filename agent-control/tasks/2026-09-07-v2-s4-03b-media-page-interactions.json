@@ -1,0 +1,43 @@
+{
+  "task_id": "2026-09-07-v2-s4-03b-media-page-interactions",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-03b-media-page-interactions",
+  "objective": "实现图片管理页 ES Module：安全加载媒体工作区/Gallery/Hero，Variant 详情图 Pointer 拖拽与选文件即替换，以及命名主图版本完整工作流。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/static/js/media.js",
+    "commerce-ops/tests/test_media_frontend_contracts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/css/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s403b-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s403b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s403b-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_media_frontend_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、现有 intake.js 风格、冻结媒体 API 和实施计划 S4-03；只写原生 ES Module 与 Node 可执行纯函数测试，不引入依赖、HTML5 drag/drop、框架或外部资源。",
+    "模块从 #media-workspace 的 data-product-key/data-section 启动；并行 GET /api/v1/products/{key}/media-workspace、/gallery、/hero-versions，统一校验 {data:...} 形状。所有动态文本用 textContent/DOM API，不用 innerHTML 拼接用户数据；媒体 URL 只由 encodeURIComponent(product_key/sha256) 组成受控相对路径。加载失败显示中文错误，不伪造成功。",
+    "按任务 A 的固定 DOM id 渲染身份栏、只读 Gallery、款式/变体详情列表、Hero 版本和只读图片诊断。管理缩略图 fallback：最近 updated_at 的非 ARCHIVED READY 版本中第一个活动 Variant 绑定，其次第一个活动 Variant 详情图，再次 Gallery 第一项，否则中文占位；只用于后台识别，不写回。",
+    "详情图只操作所选 Variant 的独立有序列表。拖拽必须使用 Pointer Events：图片本体与顶部 ⋮⋮ 手柄都可 pointerdown；4px 位移阈值后 setPointerCapture，按指针相对卡片中心实时计算插入位置，不依赖原生透明拖影或 drop 命中；pointerup/cancel 在捕获目标处理。短拖不写；真正换位先保存原快照、乐观显示并 POST action=move，失败完整回滚并中文报错，成功重新加载最新 workspace Revision。无上下箭头。",
+    "替换图片为单次交互：每张详情图的文件选择 change 后立即 POST multipart file 到 Gallery，再用返回 sha256 POST action=replace_at；不出现也不需要第二个 Replace 点击。添加详情图同样先上传再 action=set_ordered 追加；文件 input 每次完成清空以允许重选同文件。链路任一步失败保留原列表并显示具体中文阶段，不把上传成功误报成替换成功。",
+    "详情写动作始终取当前 workspace 的 source_revision_id/source_revision_number，使用每次用户意图唯一 Idempotency-Key 与 CSRF；写请求串行，保存中明确显示并暂时阻止第二次重排，完成后重载服务端状态。提供 action=apply_source_to_all，仅上传/编辑角色可用，并二次中文确认影响全量活动 Variant。",
+    "Hero 工作流支持：用户输入名称 create_draft；DRAFT 对每个活动 Variant 从 Gallery 选择或上传后 set_binding，可 rename_draft、promote、delete_draft；READY/ARCHIVED 只读，可 clone_draft 为新名称；READY 可 archive 并明确‘归档后仍可被渠道计划选用但会警示’。READY 不提供绑定/改名编辑，所有动作完成后重新 GET 列表，不实现 current/default/activate 语义。",
+    "诊断只从当前查询事实生成媒体就绪问题：每个活动 Variant 必须 1 个可用 Hero 绑定且至少 1 张详情图，DRAFT 覆盖缺口，引用 sha 不在 Gallery 等；输出严重程度、影响对象、事实、建议入口和本次检查时间，只读且无自动修复。",
+    "导出小型纯函数供 Node 定向测试：安全路径构造、插入索引计算、数组 move/回滚快照、管理缩略图 fallback、诊断派生、API error 中文映射；浏览器自启动需在 document 存在时才执行，Node import 零副作用。测试覆盖短拖阈值、前后/跨卡片索引、快速松手状态、重复/边界、READY 不可编辑与 payload 关键字段；不做 fuzz。",
+    "只生成一个 allowlist 提交，报告测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}

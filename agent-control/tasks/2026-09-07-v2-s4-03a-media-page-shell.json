@@ -1,0 +1,44 @@
+{
+  "task_id": "2026-09-07-v2-s4-03a-media-page-shell",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-03a-media-page-shell",
+  "objective": "实现商品图片管理的中文页面壳与清晰信息架构：固定商品身份栏、分组侧栏、素材库/详情图/主图版本/图片诊断四个独立任务区。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/pages/media.py",
+    "commerce-ops/src/commerce_ops/web/templates/product_media.html",
+    "commerce-ops/src/commerce_ops/web/static/css/media.css",
+    "commerce-ops/tests/test_media_pages.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/static/js/**",
+    "commerce-ops/src/commerce_ops/web/templates/base.html",
+    "commerce-ops/src/commerce_ops/web/static/css/app.css",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s403a-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s403a-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s403a-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_media_pages.py commerce-ops/tests/test_web_foundation.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、V2 设计 15.3、实施计划 S4-03、旧中文 IA 文档，以及 ui-ux-pro-max/frontend-design 约束；保留现有 Jinja + ES Module 技术栈，不引入 Node/SPA/外部 CDN。",
+    "新增只渲染页面壳的 router：GET /products/{product_key}/media 重定向到 /products/{product_key}/media/gallery；GET /products/{product_key}/media/{section} 只接受 gallery/detail/hero/diagnostics，非法 product_key 或 section 返回安全 404，不回显路径；模板只透出 data-product-key/data-section，不读取业务数据。",
+    "模板固定 DOM 合同：根 #media-workspace；#product-identity、#product-cover、#product-name、#product-meta、#product-stats；#media-alert、#media-live-status；四区 #panel-gallery/#panel-detail/#panel-hero/#panel-diagnostics；Gallery 用 #gallery-summary/#gallery-filters/#gallery-grid；详情图用 #detail-style-select/#detail-variant-list/#detail-actions/#detail-add-input/#detail-apply-all/#detail-list；主图用 #hero-summary/#hero-create/#hero-list/#hero-editor；诊断用 #diagnostic-summary/#diagnostic-list。仅当前 section 显示并标记 aria-current。",
+    "左侧导航按 V2 分组展示 商品/图片/运营/记录；当前实现的素材库、详情图、主图版本、诊断为真实链接，商品资料/款式与变体/商品属性/库存与成本/渠道上架/版本记录明确标注后续开放且不可点击；不使用旧术语‘当前商品图片’。",
+    "商品身份栏在四区始终可见，初始骨架明确正在加载而不伪造商品事实；显示后台识别缩略图、原语言名称、状态/类型/Revision 与款式/变体/素材统计槽位。UI 控件、帮助、状态、错误全部中文，商品动态内容保留原语言。Viewer 显示只读说明且模板不提供写按钮/文件输入；授权仍以后端为准。",
+    "Gallery 只浏览：可见缩略图网格、用途筛选和大图查看器骨架，不出现上传/替换/删除/排序按钮。详情图区显示款式与变体选择、有序图片列表、添加、应用到全部变体、每张图顶部 ⋮⋮ 手柄及替换入口；不出现上下箭头。主图区清楚表达一个命名版本覆盖全量活动变体、DRAFT 可编辑、READY 不可变需克隆、ARCHIVED 警示。诊断只展示问题/影响/建议/检查时间，不提供修复按钮。",
+    "视觉采用清晰的内部电商工作台方向：暖中性色背景、深墨色导航、青绿色状态强调与橙色风险提示，严格区块层级，避免紫色/纯卡片堆叠；沿用本地中文字体栈，提供 focus-visible、非颜色状态、合理桌面密度与基础窄屏降级。不得使用内联脚本或外部资源。",
+    "test_media_pages.py 通过手动 include_router 测页面壳，覆盖四区路由/重定向/非法 section、中文 IA、DOM 合同、Gallery 无写控件、详情无上下箭头、Viewer 无写控件、本地 CSS/JS 引用与无外部 URL；不测试 JS 行为。",
+    "只生成一个 allowlist 提交，报告测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}
