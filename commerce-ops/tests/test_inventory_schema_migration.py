@@ -224,11 +224,17 @@ def _insert(conn: sqlite3.Connection, table: str, row: dict[str, object]) -> Non
 
 def test_migration_11_registry_tail_is_contiguous_and_frozen() -> None:
     registered = get_migrations()
-    assert [migration.version for migration in registered] == list(range(1, 12))
-    assert len({migration.name for migration in registered}) == 11
+    assert registered  # 注册表非空（至少含 v1..v11）。
+    # 版本从 1 起连续尾部追加 1..N：当前全局最新版本 = 版本数 N（不硬编码 11），
+    # 兼容后续只追加新版本（v11 无需再假定自己是全局末尾）。
+    assert [migration.version for migration in registered] == list(
+        range(1, len(registered) + 1)
+    )
+    assert len({migration.name for migration in registered}) == len(registered)
+    # v11 按连续索引 position-1 == 10 精确命中；后续版本只允许在其后追加、不改写。
     assert registered[10].version == 11
     assert registered[10].name == _V11_NAME
-    # v1-v10 名称冻结（尾部连续追加 v11，前 10 版不被改写）。
+    # 既有 1–10 名称冻结（v11 只做一次尾部追加，前 10 版不被改写）。
     assert registered[0].name == "create-mutation-journal-and-product-revisions"
     assert registered[3].name == "create-sku-registry"
     assert registered[9].name == "enable-independent-media-mutations"
@@ -271,10 +277,12 @@ def test_migration_11_statements_cover_tables_backfill_and_trigger() -> None:
 
 
 def test_fresh_migrate_applies_through_v11_and_is_idempotent(db_path) -> None:
+    # 全局最新版本由注册表派生（1..latest 连续追加），不硬编码 11，兼容后续只追加。
+    latest = len(get_migrations())
     database = SQLiteDatabase(db_path)
     assert database.schema_version() == 0
-    assert database.migrate() == tuple(range(1, 12))
-    assert database.schema_version() == 11
+    assert database.migrate() == tuple(range(1, latest + 1))
+    assert database.schema_version() == latest
     assert _INVENTORY_TABLES <= _tables(db_path)
     assert _V11_TRIGGERS <= _triggers(db_path)
     # 无临时表残留。
@@ -286,7 +294,7 @@ def test_fresh_migrate_applies_through_v11_and_is_idempotent(db_path) -> None:
     assert database.foreign_key_check() == ()
     # 幂等重跑：版本台账保证不重复执行、不重复生成任何流水。
     assert database.migrate() == ()
-    assert len(_ledger(db_path)) == 11
+    assert len(_ledger(db_path)) == latest
     assert _count(db_path, _OPERATION_TABLE) == 0
     assert _count(db_path, _MOVEMENT_TABLE) == 0
     assert _count(db_path, _BALANCE_TABLE) == 0
@@ -403,10 +411,12 @@ def test_v10_era_skus_are_backfilled_at_v11_with_assignment_time(db_path, monkey
     _seed_sku(db_path, "SKU-A", created_at=_FIXED_TS)
     _seed_sku(db_path, "SKU-B", created_at=_LATER_TS)
     assert _count(db_path, _SKU_TABLE) == 2
-    # 升级版软件只追加缺失的 version 11：为既有 2 个 SKU backfill。
+    # 升级版软件一次同时应用缺失的 11..latest（v11 为既有 2 个 SKU backfill；
+    # 更靠后的只追加版本不回放历史、不新增库存行）。
+    latest = len(real)
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
-    assert db.migrate() == (11,)
-    assert db.schema_version() == 11
+    assert db.migrate() == tuple(range(11, latest + 1))
+    assert db.schema_version() == latest
     assert _count(db_path, _OPERATION_TABLE) == 2
     assert _count(db_path, _MOVEMENT_TABLE) == 2
     assert _count(db_path, _BALANCE_TABLE) == 2
@@ -881,15 +891,18 @@ def test_v10_ledger_upgrades_cleanly_and_v11_rolls_back_as_whole_batch(
     assert not (_INVENTORY_TABLES & _tables(db_path))
     assert _ledger(db_path) == []
     monkeypatch.undo()
-    # 恢复真实注册表后可完整迁移到当前版本（不残留半版状态）。
-    assert db.migrate() == tuple(range(1, 12))
-    assert db.schema_version() == 11
+    # 恢复真实注册表后一次完整迁移到当前全局最新版本（不残留半版状态）；
+    # 全局版本与台账长度由注册表（1..latest 连续追加）派生，不硬编码 11。
+    latest = len(real)
+    assert db.migrate() == tuple(range(1, latest + 1))
+    assert db.schema_version() == latest
     assert "partial_v11_table" not in _tables(db_path)
     assert _INVENTORY_TABLES <= _tables(db_path)
-    assert [row[0] for row in _ledger(db_path)] == list(range(1, 12))
+    assert [row[0] for row in _ledger(db_path)] == list(range(1, latest + 1))
 
 
 def test_migrate_fails_closed_on_v11_checksum_drift(db_path) -> None:
+    latest = len(get_migrations())
     SQLiteDatabase(db_path).migrate()
     conn = _raw(db_path)
     conn.execute(
@@ -898,5 +911,6 @@ def test_migrate_fails_closed_on_v11_checksum_drift(db_path) -> None:
     conn.close()
     with pytest.raises(ConfigurationError) as exc_info:
         SQLiteDatabase(db_path).migrate()
+    # v11 漂移仍精确报告 version=11；台账长度按当前注册表（1..latest）验证。
     assert exc_info.value.details == {"reason": "checksum_drift", "version": 11}
-    assert len(_ledger(db_path)) == 11
+    assert len(_ledger(db_path)) == latest
