@@ -19,9 +19,11 @@
   构造成功的 identity 都保证可落库，INSERT 不会因 CHECK 意外失败。
 - **终态记录**（``MediaMutationRecord``，frozen slots）：完整 identity +
   终态 ``MutationStatus``（仅 COMPLETED/NEEDS_REVIEW）+ needs_review_reason +
-  aware UTC occurred_at；原因与状态严格配对（与 MutationJournalRecord 同语义）。
-  记录不含 bytes、路径、basename、Product/Revision 正文、凭证、异常或任意结果
-  正文（DDL 不存这些内容）。
+  **显式必填**的 aware UTC occurred_at；原因与状态严格配对（与
+  MutationJournalRecord 同语义）。ledger **不读取时钟**：occurred_at 不接受
+  None、没有隐式默认，构造时不调用任何时钟/now 函数；缺失/None/naive 一律
+  稳定拒绝。记录不含 bytes、路径、basename、Product/Revision 正文、凭证、
+  异常或任意结果正文（DDL 不存这些内容）。
 - **repr 一律脱敏**：DTO 的 ``repr()`` 恒为 ``<redacted>``（沿用既有
   web/内部 DTO 约定），任何公开输出不回显身份 token / 存储值。
 - **transaction-only 写入原语**（``resolve_locked`` / ``insert_locked``）：
@@ -64,7 +66,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from commerce_ops.application.contracts.context import ExecutionContext, Source
-from commerce_ops.application.contracts.dto import utc_now
 from commerce_ops.application.contracts.errors import (
     ConfigurationError,
     IdempotencyConflictError,
@@ -478,23 +479,26 @@ class MediaMutationIdentity:
         return _redacted_repr(self)
 
 
-@dataclass(frozen=True, slots=True, repr=False)
+@dataclass(frozen=True, slots=True, repr=False, kw_only=True)
 class MediaMutationRecord:
     """一条媒体写 mutation 的**终态台账记录**（不可变；构造即校验配对）。
 
     含完整 ``MediaMutationIdentity``、终态 ``MutationStatus``（仅 COMPLETED /
-    NEEDS_REVIEW）、与状态配对的 needs_review_reason，以及 aware UTC
-    occurred_at。不含 bytes、路径、basename、Product/Revision 正文、凭证、
-    异常或任意结果正文。
+    NEEDS_REVIEW）、与状态配对的 needs_review_reason，以及**显式必填**的 aware
+    UTC occurred_at。ledger 不读取时钟：occurred_at 不接受 None、无隐式默认，
+    缺失/None/naive 一律稳定拒绝。不含 bytes、路径、basename、Product/Revision
+    正文、凭证、异常或任意结果正文。
     """
 
     identity: MediaMutationIdentity
     status: MutationStatus
     needs_review_reason: str | None = None
-    occurred_at: datetime | None = None
+    occurred_at: datetime
 
     def __post_init__(self) -> None:
-        # occurred_at 归一化为 aware UTC；needs_review_reason 清洗后与状态配对。
+        # kw_only 使字段顺序与 DDL 身份列顺序一致（needs_review_reason 可空默认位
+        # 不影响其后必填 occurred_at）；occurred_at 显式必填、归一化为 aware UTC，
+        # needs_review_reason 清洗后与状态配对；不读取时钟、无隐式时间默认。
         if not isinstance(self.identity, MediaMutationIdentity):
             raise _invalid(
                 "identity", "invalid_type",
@@ -509,11 +513,12 @@ class MediaMutationRecord:
                 "status", "invalid_status",
                 "media mutation ledger records only store terminal statuses",
             )
-        occurred_at = (
-            utc_now()
-            if self.occurred_at is None
-            else _normalize_occurred_at(self.occurred_at)
-        )
+        if self.occurred_at is None:
+            raise _invalid(
+                "occurred_at", "missing",
+                "media mutation records require an explicit occurred_at",
+            )
+        occurred_at = _normalize_occurred_at(self.occurred_at)
         reason = _clean_reason(self.needs_review_reason)
         if self.status is MutationStatus.NEEDS_REVIEW and reason is None:
             raise _invalid(

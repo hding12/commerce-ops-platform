@@ -31,8 +31,10 @@ secrets / 日志 / 媒体文件。
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -49,6 +51,7 @@ from commerce_ops.application.contracts.errors import (
     InvalidStateError,
 )
 from commerce_ops.infrastructure.sqlite import SQLiteDatabase
+from commerce_ops.infrastructure.sqlite import media_mutation_ledger as ledger_module
 from commerce_ops.infrastructure.sqlite.media_mutation_ledger import (
     GALLERY_REGISTER_OPERATION,
     HERO_MUTATE_OPERATION,
@@ -415,6 +418,35 @@ def test_record_occurred_at_must_be_aware_and_normalized_to_utc(db_path) -> None
     record = _record(identity, occurred_at=aware_offset)
     assert record.occurred_at == aware_offset
     assert record.occurred_at.utcoffset() == dt.timedelta(0)
+
+
+def test_record_occurred_at_is_explicit_required_without_implicit_clock(
+    db_path,
+) -> None:
+    """occurred_at 显式必填：ledger 不读取时钟、无隐式时间默认。
+
+    - dataclass 字段无默认值（省略即 TypeError，而不是悄悄取当前时间）；
+    - 显式 None → 稳定 InvalidArgumentError（``missing``）；
+    - 模块源码不引用任何 ``utc_now``/时钟函数（AST 级别审计）。
+    """
+    del db_path
+    identity = _identity()
+    occurred_at_field = MediaMutationRecord.__dataclass_fields__["occurred_at"]
+    assert occurred_at_field.default is dataclasses.MISSING
+    with pytest.raises(TypeError):
+        MediaMutationRecord(  # type: ignore[call-arg]
+            identity=identity, status=MutationStatus.COMPLETED,
+        )
+    with pytest.raises(InvalidArgumentError) as exc:
+        MediaMutationRecord(
+            identity=identity, status=MutationStatus.COMPLETED,
+            occurred_at=None,
+        )
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+    assert exc.value.details == {"field": "occurred_at", "reason": "missing"}
+    assert "utc_now" not in Path(ledger_module.__file__).read_text(
+        encoding="utf-8"
+    )
 
 
 # ---------------------------------------------------------------- 正例与读回
