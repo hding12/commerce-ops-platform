@@ -1,0 +1,49 @@
+{
+  "task_id": "2026-09-07-v2-s4-02h1-media-workspace-query",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s4-02h1-media-workspace-query",
+  "objective": "为中文图片管理页提供只读媒体工作区查询：最新商品 Revision 摘要、款式/变体身份与各 Variant 有序详情图，并接入现有 MediaApiServices 整组组合。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/media/workspace_query_service.py",
+    "commerce-ops/src/commerce_ops/web/api/media_workspace.py",
+    "commerce-ops/src/commerce_ops/web/api/media.py",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/tests/test_media_workspace_query_service.py",
+    "commerce-ops/tests/test_media_workspace_api.py",
+    "commerce-ops/tests/test_media_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/pages/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "commerce-ops/src/commerce_ops/web/api/__init__.py",
+    "commerce-ops/src/commerce_ops/web/__init__.py",
+    "commerce-ops/src/commerce_ops/web/api/media_detail.py",
+    "commerce-ops/src/commerce_ops/web/api/media_gallery.py",
+    "commerce-ops/src/commerce_ops/web/api/media_hero.py",
+    "commerce-ops/src/commerce_ops/web/api/media_hero_actions.py",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s402h1-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s402h1-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s402h1-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_media_workspace_query_service.py commerce-ops/tests/test_media_workspace_api.py commerce-ops/tests/test_media_web_composition.py commerce-ops/tests/test_media_detail_api.py commerce-ops/tests/test_media_gallery_api.py commerce-ops/tests/test_media_hero_api.py commerce-ops/tests/test_media_hero_actions_api.py commerce-ops/tests/test_web_foundation.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取根/commerce-ops AGENTS.md、core.v2 Product/Style/Variant/MediaRef、RevisionMetadataRepository、现有媒体 API 与 MediaApiServices；只做只读 Application 查询、薄 API 和组合接线，不读取环境/路径，不写 Repository，不复制详情图 mutation 逻辑。",
+    "新增纯只读 MediaWorkspaceQueryService，构造注入 RevisionMetadataRepository 与最小 ProductRevisionReader Protocol；query(product_key, context) 必须先校验 ExecutionContext 与 Capability.READ，再调用 latest 一次并按 metadata.revision_id 严格读取 core.v2 Product；不存在返回稳定 NotFoundError，坏类型、身份漂移、依赖异常 fail-closed 且不回显动态值。",
+    "冻结公开 DTO：顶层包含 product_key、product_name、product_status、product_type_key、revision_id、revision_number、style_count、variant_count、active_variant_count、styles；每个 style 含 style_id/style_key/name/status/variants；每个 variant 含 variant_id/variant_key/status/dimensions（只含非空 color/size）、internal_sku（可空）、detail_media（按 Product 原顺序，每项只含 sha256/filename 可空）。字段必须 JSON 安全，不含绝对路径、bytes、fields 正文、SupplementalFact、actor、Repository 或渠道概念。",
+    "保留 core.v2 styles/variants/detail_media_refs 的权威顺序；计数由同一已解码 Product 严格派生；重复 style_id/variant_id、坏状态/名字/MediaRef/结构一律 fail-closed，不静默跳过、排序或修复。",
+    "新增 GET /api/v1/products/{product_key}/media-workspace 薄 Router，显式注入 runtime Protocol，复用 web_execution_context；合法结果仅返回 {data: view.to_public()}，严格复核 product_key；非法路径与坏 service 结果稳定拒绝且不回显输入。无写端点、无时钟、无 ID 生成。",
+    "MediaApiServices 新增 workspace_query 第六字段；create_app 在 FastAPI 构造前一并校验，合法时把 workspace Router 与既有四 Router 整组注册，None 仍整组关闭。web.api 与 web 根的新增公共导出仍只有 MediaApiServices，不导出新 Router/Protocol/DTO/具体服务。",
+    "测试覆盖授权先于 IO、not found、metadata/product 漂移、坏结构、顺序和计数、公开投影卫生、API 404/成功/Viewer 读取/坏结果、组合缺字段 fail-closed、Intake 共存、构造零副作用与既有媒体端点回归；只用内存 fake/合成数据。",
+    "只生成一个 allowlist 提交，报告测试退出码、越界检查、风险和未读取敏感路径声明。"
+  ]
+}
