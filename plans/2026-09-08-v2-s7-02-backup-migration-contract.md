@@ -104,9 +104,11 @@ product_v1 迁移/证据链，接成 S7-04「正式只读切换」前可独立�
 9. 写 manifest.json（canonical JSON；含 backup_id、schema_version、源模式与运行元数据、
    清单与逐文件 sha256、DB 台账校验摘要、排除说明），fsync 文件与父目录后落位
    manifest.sha256（manifest 字节的 sha256）
-10. 自动 verify（对 staging 副本整体执行 §4.4 统一校验；见 3.5）
-11. 通过 → 原子提升为正式备份目录（manifest 最后落位、父目录 fsync）；
-    未通过 → 清理 staging，返回 blocked（reason 携带 verify 摘要），不产生正式备份
+10. 自动 verify：依据 manifest + staging payload 整体执行 §4.4 统一校验，**在内存**
+    生成确定性 verify-report（不落盘中间态；见 3.5）
+11. 通过 → 写 verify-report.json（fsync 文件与父目录）→ 原子提升为正式备份目录
+    （父目录 fsync）；未通过 → 清理 staging，返回 blocked（reason 携带 verify 摘要），
+    不产生正式备份
 ```
 
 - 审计与证据面（备份）：每次尝试在**外部 evidence report / stdout** 记录一条（action
@@ -137,17 +139,28 @@ product_v1 迁移/证据链，接成 S7-04「正式只读切换」前可独立�
   delete、同内容幂等、覆盖冲突拒绝），故锁外 hash 安全；逐文件 inode+size 复核把
   「枚举后被替换」竞态转为 `source_drift` 拒绝。
 
-### 3.5 机器 manifest 与自动 verify
+### 3.5 机器 manifest、自动 verify 与完整性规则（无循环）
 
 - manifest 是备份的机器真值：校验方（备份自动 verify、restore 前校验、独立
   `backup verify`、doctor 复用）**只信任 manifest + manifest.sha256**。
-- 自动 verify（步骤 10）至少完成 §4.4 统一校验中适用于备份副本的全部项目，输出
-  `verify-report.json` 并入正式备份目录；任何一项失败 → 该备份不成立（3.2 步骤 11）。
+- **manifest 只锚定 payload**：`manifest.files` 仅含 db/revisions/media-blobs 条目；
+  `verify-report.json` **不纳入** manifest files——自动 verify 在 manifest 之后才产生该
+  报告，无法也不应把它自锚定进 manifest（避免循环）。
+- **自动 verify（步骤 10）**：依据 manifest + staging payload 完成 §4.4 统一校验中适用
+  于备份副本的全部项目，**在内存生成确定性 verify-report**；通过后（步骤 11）才落盘
+  `verify-report.json`。任何一项校验失败 → 该备份不成立，不写 report、清理 staging。
+- **verify-report 的完整性 = 可重算等价性证明**：独立 verify / restore 前重验对同一
+  备份重新执行同一确定性计算（manifest + payload → §4.4 结果 → canonical 字节），再把
+  重算结果与落盘 `verify-report.json` **逐字节比较**；报告缺失、不可解析或与重算结果
+  不一致 → `corrupt_backup`（fail-closed）。因此无需（也不可能）把 report 的 hash 放进
+  manifest——任何对 report 的篡改都在字节比较时暴露。
+- 备份目录仍**拒绝其它额外文件**：manifest/manifest.sha256/payload/verify-report.json
+  之外的任何条目 → `corrupt_backup`。
 - verify 是**只读且幂等**的：不写备份目录、不改变任何 mtime/内容；对同一备份重复执行
   输出字节一致（canonical JSON），可用作 S7-04/05 的复核命令。
 - verify-report schema（§4.4/§8.1）**不得包含每次执行易变的字段**（now/耗时/随机 id 等）；
   如需观测时间只能放在**非哈希运行 envelope**（如外层 envelope 文件/文件名/stdout 头），
-  绝不进入确定性报告正文，否则重复执行字节不稳定即违反本条。
+  绝不进入确定性报告正文，否则重算等价性（字节一致）即被破坏。
 
 ## 4. 备份产物布局与统一校验语义
 
@@ -160,10 +173,14 @@ product_v1 迁移/证据链，接成 S7-04「正式只读切换」前可独立�
   db/commerce-ops.sqlite3
   revisions/...          # 与源布局同构的权威 Revision 树
   media-blobs/...        # 内容寻址 Blob 树
-  verify-report.json     # 自动 verify 报告（canonical JSON，含 status=verified）
+  verify-report.json     # 自动 verify 的确定性结果（canonical JSON，含 status=verified；
+                         # 不纳入 manifest.files；正确性由与 manifest+payload 的
+                         # 可重算等价性证明，见 3.5）
 ```
 
-- 正式备份目录内**只有**上表文件；任何额外/缺失/篡改条目由 verify 判为
+- 正式备份目录内**只有**上表文件。完整性边界：manifest/manifest.sha256 与 payload
+  （db/revisions/media-blobs）直接受 manifest 锚定；`verify-report.json` 缺失/不可解析/
+  与确定性重算字节不一致 → `corrupt_backup`；目录中任何额外未知条目同样 →
   `corrupt_backup`（fail-closed），不提供“尽力恢复”。
 
 ### 4.2 备份目录位置约束
@@ -417,6 +434,8 @@ commerce-ops migration report    --target-data-root <已apply目标>
 ```
 
 - `manifest.sha256` = 上表 canonical 字节的 sha256（自校验锚点）。
+- `files` 只锚定 **payload**（db/revisions/media-blobs）；`verify-report.json` 不入
+  manifest.files——其完整性由 §3.5 的可重算等价性证明保证（无循环）。
 
 ### 8.3 统一迁移最终报告（`schema_version: 1`）与 S7-04 机器证据集
 
@@ -474,7 +493,9 @@ commerce-ops migration report    --target-data-root <已apply目标>
   锁竞争超时（`wait_timeout`）；枚举后文件被替换/尺寸变化（`source_drift`）；`-wal`/
   `-shm`/热 `-journal` 侧车存在；源根出现未知文件/符号链接（`unknown_source_content`）；
   复制中断/磁盘满（staging 清理、不产生正式备份）；同 backup_id 幂等 no-op 与内容不同
-  冲突；verify 重复执行输出字节一致且备份目录 mtime/内容零变化（幂等+不变性）。
+  冲突；verify 重复执行输出字节一致且备份目录 mtime/内容零变化（幂等+不变性）；篡改/
+  删除/字节漂移 `verify-report.json` → 独立 verify 重算比对失败 → blocked +
+  `corrupt_backup`；目录出现额外未知文件 → `corrupt_backup`。
 - **恢复**：目标非空/隐藏文件非空 → `target_not_empty`（除非整树+每项 hash 与 manifest
   精确一致 → 只读 `already_restored`）；目标自身或祖先为符号链接；目标与备份目录/
   `--forbidden-root` realpath 重叠；**sibling staging 写一半被杀**（清理 staging，目标
@@ -499,7 +520,9 @@ commerce-ops migration report    --target-data-root <已apply目标>
 - §2 盘点结论落地：备份/恢复/迁移实现全部消费既有组件，代码审查确认无领域逻辑复制
   （无重复 flock/事务/Repository 损坏判定/转换/guard 实现）。
 - 备份：合成数据根（含代表性 revisions + blobs + audit）备份 → 自动 verify 通过 →
-  独立 `backup verify` 输出一致；篡改任一文件/缺文件 → blocked + `corrupt_backup`。
+  独立 `backup verify` 重算结果与落盘 `verify-report.json` 字节一致；篡改/删除/损坏
+  `verify-report.json`（或字节漂移）→ 重算比对失败 → blocked + `corrupt_backup`；篡改
+  payload 任一文件/缺文件/目录出现额外未知文件 → blocked + `corrupt_backup`。
 - 恢复：备份恢复到新建空根后与 manifest 逐字节一致（含 SQLite 三查、引用完整性），且
   **只经单次根级原子 rename 激活**（无逐组件中间态）；目标非空/符号链接/重叠/中断清理/
   activate 前后 kill/重复恢复等正反例全部通过；备份目录 hash 前后不变（restore/verify
