@@ -1,0 +1,44 @@
+{
+  "task_id": "2026-09-07-v2-s5-01b-inventory-cost-sqlite",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-01b-inventory-cost-sqlite",
+  "objective": "基于已冻结 S5-01A 合同，在 commerce-ops 统一 SQLite 数据库中实现 SKU 库存流水/余额缓存与采购成本历史的 migration 和 Repository；流水/成本历史追加式，批量提交原子、幂等、可重放。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/inventory_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/inventory_cost_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_inventory_schema_migration.py",
+    "commerce-ops/tests/test_inventory_sqlite_repository.py",
+    "commerce-ops/tests/test_sqlite_database.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s501b-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s501b-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s501b-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_inventory_schema_migration.py commerce-ops/tests/test_inventory_sqlite_repository.py commerce-ops/tests/test_sqlite_database.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "严格实现合入 main 后的 commerce_ops.application.inventory 合同，不自行修改合同或 V2 设计；使用统一 SQLiteDatabase，不创建旧 product-core 独立库存数据库。",
+    "新增连续单一 migration，表至少覆盖 inventory_operations、inventory_movements、inventory_balances、purchase_cost_records；internal_sku 外键引用不可变 sku_assignments，数量与 CLP 用 SQLite INTEGER 且 bool/文本无法通过约束。",
+    "inventory_movements 与 purchase_cost_records 均禁止 UPDATE/DELETE；余额是可重算缓存，只能在 Repository 原子事务中与流水同步更新。operation 行保存稳定请求指纹，operation_id 和 idempotency_key 均阻止身份漂移。",
+    "migration 为全部既有 sku_assignments 确定性建立 INITIAL=0 余额/流水，并用 AFTER INSERT trigger 使未来首次 SKU Apply 在同一 SQLite 事务自动建立 0 库存；使用 assigned_at 作为时间，不依赖迁移执行时钟。重复 migrate 不重复生成流水。",
+    "commit_adjustment、commit_stocktake、commit_reclassify 在单事务内追加全部流水并 CAS 更新全部余额；任一 SKU 失败整批零写入。重分类严格先 OUT 后 IN，同 operation，两侧数量守恒；source 不足整体拒绝。",
+    "相同 operation_id + idempotency_key + 请求指纹重放返回已有结果，不追加、不 bump revision；operation 内容漂移或 idempotency_key 被其它 operation 占用返回既有稳定冲突错误且不泄露 SQL/路径。",
+    "Repository 读回逐字段严格解码并验证合同；损坏/未知枚举/余额与最新流水不一致 fail-closed。流水按提交顺序稳定返回，重分类 OUT 在 IN 前。",
+    "采购成本 append-only：同 cost_record_id 同内容幂等、异内容冲突；current 只读选择最新明确 set_as_current=true 的记录，旧行不更新，排序与 S5-01A 合同一致；无记录返回 None，0 或非 CLP 被拒绝。",
+    "测试覆盖全新迁移、既有 SKU backfill、未来 SKU trigger、FK/触发器、批量全有或全无、幂等漂移、并发冲突、盘点 0 差额、重分类守恒、成本 current/history 和 DB 篡改 fail-closed；代表性用例即可，不做 fuzz。",
+    "仅生成一个 allowlist 提交，报告定向测试退出码、越界和敏感路径声明；只使用 tmp_path/合成 SKU，不读取正式运行态。"
+  ]
+}

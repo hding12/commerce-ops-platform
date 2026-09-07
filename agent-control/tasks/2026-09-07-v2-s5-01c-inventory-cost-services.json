@@ -1,0 +1,42 @@
+{
+  "task_id": "2026-09-07-v2-s5-01c-inventory-cost-services",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-07-v2-s5-01c-inventory-cost-services",
+  "objective": "基于已冻结 S5-01A 合同实现库存与采购成本 Application Query/Command Service，统一能力、维护只读、SKU 归属、批量原子请求和调用者身份边界，不依赖具体 SQLite/Web/CLI。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/inventory/service.py",
+    "commerce-ops/src/commerce_ops/application/inventory/__init__.py",
+    "commerce-ops/tests/test_inventory_services.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/application/inventory/contracts.py",
+    "commerce-ops/src/commerce_ops/application/product/**",
+    "product-core/**",
+    "product-ingest/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "env PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR=/private/tmp/pi-s501c-uv COMMERCE_OPS_DATA_ROOT=/private/tmp/pi-s501c-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/pi-s501c-secrets uv run --project commerce-ops pytest -q -p no:cacheprovider commerce-ops/tests/test_inventory_contracts.py commerce-ops/tests/test_inventory_services.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只依赖 S5-01A Repository Protocol、既有 ExecutionContext/Capability/SkuRegistryPort/维护门禁抽象；不导入 SQLite、FastAPI、文件、AI 或渠道 Adapter。",
+    "提供窄 Query Service：按 product_key 经 SKU Registry 获取 SKU，再返回同序余额、成本当前值和历史；缺余额/成本明确为 None/0 库存语义，不解析 internal_sku。Viewer 只读可调用。",
+    "提供 Command Service 覆盖商品入库、商品出库、盘点、SKU 重分类和成本录入；库存写要求 product.write，成本写要求 pricing.write，且所有写在 Repository IO 前经过维护只读门禁。",
+    "调用方不能伪造 actor/idempotency：请求 actor_id 必须与 ExecutionContext.actor 一致，幂等键必须与 Context 一致或由 Context 明确提供；错误不回显输入值。",
+    "每次批量库存/盘点请求的全部 internal_sku 必须存在于 SkuRegistryPort、属于调用的同一 product_key，且同 Product 可只填写一个或多个 SKU；未知、跨 Product、重复 SKU 在 Repository 写前拒绝。",
+    "商品出库只能生成确定性负 MANUAL_ADJUSTMENT，商品入库只能生成正 RECEIPT；盘点只走 StocktakeRequest，重分类只走成对 SkuReclassifyRequest。数量、成本和执行决定完全来自请求与用户操作，不调用 AI、不推断数值。",
+    "Service 不自行拆分 Repository 原子批次；任一校验失败零 commit 调用。Repository 的幂等重放结果原样返回，不增加额外写入。",
+    "成本录入构造/校验追加式 PurchaseCostRecord；CLP 正整数，set_as_current 显式布尔，缺成本不阻断库存操作。应用到全部 Variant 由调用方显式展开为多条记录，不做隐式继承。",
+    "测试使用 fake Ports 覆盖角色门禁、维护只读、未知/跨商品 SKU、入库出库方向、盘点专用路径、重分类、成本、幂等身份与 Repository 单次调用；不做 IO/fuzz。",
+    "仅生成一个 allowlist 提交，报告定向测试退出码、越界与敏感路径声明。"
+  ]
+}
