@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controlled pi-web / Git Session lifecycle CLI (stdlib only).
 
-把最多 6 个任务的 dispatch / status / inspect / follow-up / merge / cleanup
+把最多 10 个任务的 dispatch / status / inspect / follow-up / merge / cleanup
 收敛为固定安全命令。CLI 入口固定为 `scripts/agents/pi-web-task`，本模块为该入口
 的 runner；实现只使用 Python 标准库（urllib / subprocess / argparse 等）。
 
@@ -97,7 +97,7 @@ MODEL = "deepseek-v4-flash"
 DEFAULT_THINKING = "high"
 THINKING_LEVELS = frozenset({"off", "low", "high", "max"})
 
-MAX_TASKS = 6
+MAX_TASKS = 10
 MAX_FOLLOW_UP_LENGTH = 4000
 MAX_HTTP_BODY_BYTES = 1_000_000
 
@@ -1186,7 +1186,7 @@ class _SetupFailure(Exception):
 
 
 def dispatch(config: Config, contract_paths: list[Path]) -> int:
-    """Dispatch 1..6 frozen contracts. Prints per-task lines; returns exit code.
+    """Dispatch 1..10 frozen contracts. Prints per-task lines; returns exit code.
 
     Contract files are validated up front (a broken contract aborts the whole
     batch before any git/HTTP side effect); runtime failures stay per-task.
@@ -1755,27 +1755,27 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     parser_dispatch = subparsers.add_parser(
-        "dispatch", help="dispatch 1..6 frozen contracts to pi-web sessions"
+        "dispatch", help="dispatch 1..10 frozen contracts to pi-web sessions"
     )
     parser_dispatch.add_argument(
-        "contracts", nargs="+", type=Path, help="contract file under agent-control/tasks (1..6)"
+        "contracts", nargs="+", type=Path, help="contract file under agent-control/tasks (1..10)"
     )
 
     parser_status = subparsers.add_parser(
         "status", help="show mapped session/git state for task ids"
     )
-    parser_status.add_argument("task_ids", nargs="+", help="task ids (1..6)")
+    parser_status.add_argument("task_ids", nargs="+", help="task ids (1..10)")
 
     parser_inspect = subparsers.add_parser(
         "inspect", help="detailed inspection (commits, assistant messages)"
     )
-    parser_inspect.add_argument("task_ids", nargs="+", help="task ids (1..6)")
+    parser_inspect.add_argument("task_ids", nargs="+", help="task ids (1..10)")
 
     parser_merge = subparsers.add_parser(
         "merge",
         help="cherry-pick a verified single allowlist commit (not Codex acceptance)",
     )
-    parser_merge.add_argument("task_ids", nargs="+", help="task ids (1..6)")
+    parser_merge.add_argument("task_ids", nargs="+", help="task ids (1..10)")
 
     parser_cleanup = subparsers.add_parser(
         "cleanup", help="archive session and remove derived worktree/branch"
@@ -1783,7 +1783,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser_cleanup.add_argument(
         "--force", action="store_true", help="discard uncommitted worktree changes"
     )
-    parser_cleanup.add_argument("task_ids", nargs="+", help="task ids (1..6)")
+    parser_cleanup.add_argument("task_ids", nargs="+", help="task ids (1..10)")
 
     parser_follow_up = subparsers.add_parser(
         "follow-up", help="send a follow-up message to mapped sessions"
@@ -1794,7 +1794,7 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="follow-up text (repeat per task, or once to broadcast)",
     )
-    parser_follow_up.add_argument("task_ids", nargs="+", help="task ids (1..6)")
+    parser_follow_up.add_argument("task_ids", nargs="+", help="task ids (1..10)")
     return parser
 
 

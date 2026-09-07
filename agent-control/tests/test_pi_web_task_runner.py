@@ -667,18 +667,25 @@ def test_dispatch_respects_contract_thinking_level(tmp_path, fake_server) -> Non
     assert state["thinking_level"] == "off"
 
 
-def test_dispatch_batch_two_and_refuses_seven(tmp_path, fake_server) -> None:
+def test_dispatch_accepts_max_batch_and_refuses_beyond(tmp_path, fake_server) -> None:
     config, repo_root, state_root, worktrees_root = make_config(tmp_path, fake_server)
-    paths = [
-        write_contract(worktrees_root, repo_root, task_id=f"demo-batch-00{i}")
-        for i in (1, 2)
-    ]
+    # MAX_TASKS contracts all accepted in one batch (limit is single-source).
+    task_ids = [f"demo-batch-{i:03d}" for i in range(1, runner.MAX_TASKS + 1)]
+    paths = [write_contract(worktrees_root, repo_root, task_id=tid) for tid in task_ids]
     assert runner.dispatch(config, paths) == 0
-    assert runner.state_exists(config, "demo-batch-001")
-    assert runner.state_exists(config, "demo-batch-002")
+    for tid in task_ids:
+        assert runner.state_exists(config, tid)
 
+    # One more beyond the cap is refused up front (no side effects on the extra).
+    extra = write_contract(worktrees_root, repo_root, task_id="demo-batch-extra")
     with pytest.raises(runner.UsageError):
-        runner.dispatch(config, paths * 4)  # 8 contracts
+        runner.dispatch(config, paths + [extra])
+    assert not runner.state_exists(config, "demo-batch-extra")
+    assert not (worktrees_root / "demo-batch-extra").exists()
+    branch = git(
+        repo_root, "rev-parse", "--verify", "--quiet", "refs/heads/codex/demo-batch-extra"
+    )
+    assert branch.returncode != 0
 
 
 def test_dispatch_refuses_when_level_unavailable(tmp_path, fake_server) -> None:
