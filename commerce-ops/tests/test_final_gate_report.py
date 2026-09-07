@@ -1226,6 +1226,109 @@ def test_authorization_fails_when_report_blocked_or_tampered() -> None:
     assert "report_blocked" in verdict4.reasons
 
 
+def _reused_final_report() -> tuple[FinalGateReport, FinalGateReport, dict[str, str]]:
+    """migration_replica 最终候选（git 由同绑定 passed origin 显式复用）。
+
+    返回 (final, origin, manifest)。manifest 覆盖 final 与 origin 声明的全部
+    artifact 路径。
+    """
+    origin = _origin_report()
+    reused = one_passed_evidence("git", seq="02", artifact_path="evidence/git/scan.log", artifact_label="log")
+    reused["reused_from"] = {"report_id": origin.report_id, "evidence_id": "s7.git.01"}
+    manifest = manifest_for(("evidence/git/scan.log", h("log")))
+    final = assemble(
+        ReportKind.MIGRATION_REPLICA,
+        evidence_list=[reused, *full_dimension_evidence()[1:]],
+        report_id="final-0001",
+        artifact_manifest=manifest,
+        reuse_origins={origin.report_id: origin},
+    )
+    return final, origin, manifest
+
+
+def test_authorization_holds_for_reused_final_with_origins_and_manifest() -> None:
+    """合法 reused 最终报告：同绑定 origin + origins + 完整匹配 manifest → holds。"""
+    final, origin, manifest = _reused_final_report()
+    verdict = check_writable_authorization(
+        final.canonical_json,
+        current_binding=binding(),
+        artifact_manifest=manifest,
+        reuse_origins={origin.report_id: origin},
+    )
+    assert verdict.holds is True
+    assert verdict.reasons == ()
+
+
+def test_authorization_rejects_reused_final_without_origins() -> None:
+    """相同报告遗漏 origins → 复用出处不可证明 → fail-closed 拒绝。"""
+    final, _origin, manifest = _reused_final_report()
+    verdict = check_writable_authorization(
+        final.canonical_json,
+        current_binding=binding(),
+        artifact_manifest=manifest,
+        reuse_origins=None,
+    )
+    assert verdict.holds is False
+    assert "report_blocked" in verdict.reasons
+    assert "not_final_pass_candidate" in verdict.reasons
+
+
+def test_authorization_rejects_reused_final_without_manifest() -> None:
+    """含 artifacts / 复用出处的报告遗漏 artifact_manifest → 明确拒绝（不跳过完整性）。"""
+    final, origin, _manifest = _reused_final_report()
+    verdict = check_writable_authorization(
+        final.canonical_json,
+        current_binding=binding(),
+        artifact_manifest=None,
+        reuse_origins={origin.report_id: origin},
+    )
+    assert verdict.holds is False
+    assert "artifact_manifest_required" in verdict.reasons
+
+
+def test_authorization_rejects_artifact_bearing_report_without_manifest() -> None:
+    """非复用但声明 artifacts 的最终报告：无 manifest 同样拒绝。"""
+    items = full_dimension_evidence()
+    items[0]["artifacts"] = [
+        {"path": "evidence/git/scan.log", "sha256": h("log"), "kind": "log"}
+    ]
+    final = assemble(ReportKind.MIGRATION_REPLICA, evidence_list=items, report_id="final-0001")
+    assert final.is_final_pass_candidate is True
+    verdict = check_writable_authorization(final.canonical_json, current_binding=binding(), artifact_manifest=None)
+    assert verdict.holds is False
+    assert "artifact_manifest_required" in verdict.reasons
+    # 提供不完整/不匹配 manifest → 明确阻断（不是跳过）
+    verdict_bad = check_writable_authorization(
+        final.canonical_json,
+        current_binding=binding(),
+        artifact_manifest=manifest_for(("evidence/git/scan.log", h("evil"))),
+    )
+    assert verdict_bad.holds is False
+    assert "report_blocked" in verdict_bad.reasons
+    # 提供完整匹配 manifest → 继续
+    verdict_ok = check_writable_authorization(
+        final.canonical_json,
+        current_binding=binding(),
+        artifact_manifest=manifest_for(("evidence/git/scan.log", h("log"))),
+    )
+    assert verdict_ok.holds is True
+
+
+def test_authorization_rejects_tampered_reuse_origin() -> None:
+    """篡改仍拒绝：origin 自哈希被破坏 → 复用不可证明 → fail-closed。"""
+    final, origin, manifest = _reused_final_report()
+    tampered_origin = origin.to_report_mapping()
+    tampered_origin["generated_at"] = "2026-09-09T00:00:00+00:00"  # 破坏原报告自哈希
+    verdict = check_writable_authorization(
+        final.canonical_json,
+        current_binding=binding(),
+        artifact_manifest=manifest,
+        reuse_origins={origin.report_id: tampered_origin},
+    )
+    assert verdict.holds is False
+    assert "report_blocked" in verdict.reasons
+
+
 def test_derive_summary_is_pure_and_consistent() -> None:
     evs = [Evidence.from_mapping(one_passed_evidence("git"))]
     summary = derive_summary(evs, ReportKind.SYNTHETIC_GATE_ROOT)

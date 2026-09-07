@@ -143,6 +143,8 @@ class Verification:
     ``valid`` 表示存储内容结构/自哈希/summary 一致性全部成立；
     ``blocked``/``conclusion``/``is_final_pass_candidate`` 等语义判定基于
     “有效视图”（含 artifact/binding/reuse 降级后的 effective 状态）。
+    ``evidence`` 为存储声明的 evidence（declared 视图），供授权层判断
+    完整性前置（artifacts / reuse 声明需要 manifest 证明）。
     """
 
     valid: bool
@@ -161,6 +163,7 @@ class Verification:
     artifact_checked: bool
     artifact_issues: tuple[str, ...]
     effective_summary: Summary | None
+    evidence: tuple[Evidence, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -784,6 +787,7 @@ def verify_report(
         artifact_checked=manifest is not None,
         artifact_issues=tuple(sorted(artifact_issues)),
         effective_summary=effective_summary,
+        evidence=parsed.evidence,
     )
 
 
@@ -832,6 +836,7 @@ def check_writable_authorization(
     *,
     current_binding: Binding | Mapping[str, Any] | None = None,
     artifact_manifest: Mapping[str, str] | None = None,
+    reuse_origins: Mapping[str, Any] | None = None,
 ) -> AuthorizationVerdict:
     """enable-writes/重启授权复验的纯判定（§4.5/§5；无任何副作用）。
 
@@ -840,12 +845,24 @@ def check_writable_authorization(
     （synthetic pre-gate 不满足）；绑定与当前绑定逐字段一致（无漂移）；
     有效视图 13 维齐全且 failed/unknown/missing/stale 全零
     （``is_final_pass_candidate``）。任一不满足给出稳定 reason。
+
+    完整性前置（fail-closed，不跳过）：
+
+    - 任一 evidence 声明 ``artifacts`` 或 ``reused_from`` 时，必须提供
+      ``artifact_manifest``（当前文件的权威哈希），缺失 → ``holds == False``
+      且给出 ``artifact_manifest_required``；manifest 不完整/不匹配的条目由
+      ``verify_report`` 降级为 ``stale`` → 阻断。
+    - ``reused_from`` evidence 必须提供 ``reuse_origins``（原报告数据）并
+      通过同绑定/原报告有效/原 artifact 有效校验；origin 缺失、非法、漂移
+      或原 evidence 非 passed → fail-closed（复用项降级 stale 或校验失败）。
+
     本函数不改变运行模式、不调用 enable-writes。
     """
     verification = verify_report(
         data,
         current_binding=current_binding,
         artifact_manifest=artifact_manifest,
+        reuse_origins=reuse_origins,
     )
     reasons: list[str] = []
     if not verification.valid:
@@ -856,6 +873,13 @@ def check_writable_authorization(
         reasons.append("current_binding_required")
     if verification.binding_drift:
         reasons.append(f"binding_drift:{','.join(verification.binding_drift)}")
+    # 完整性前置：任何声明 artifacts / 复用出处的 evidence 都需要当前 manifest
+    # 证明其 artifact 未被修改/删除；缺失时明确拒绝，不允许跳过完整性检查。
+    requires_manifest = any(
+        bool(item.artifacts) or item.reused_from is not None for item in verification.evidence
+    )
+    if requires_manifest and artifact_manifest is None:
+        reasons.append("artifact_manifest_required")
     if verification.blocked:
         reasons.append("report_blocked")
     if not verification.is_final_pass_candidate:
