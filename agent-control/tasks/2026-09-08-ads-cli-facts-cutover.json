@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-08-ads-cli-facts-cutover",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-ads-cli-facts-cutover",
+  "objective": "完成当前独立 mercado-ops ads snapshot CLI 到 schema v2 事实采集器的直接切换；不提供 v1 兼容模式，不接 Commerce Ops Platform V2。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "mercado-ops/tool-src/src/mercado_ops/cli/main.py",
+    "mercado-ops/tool-src/tests/test_ads_cli.py",
+    "mercado-ops/tool-src/README.md"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/**",
+    "mercado-ops/tool-src/src/mercado_ops/core/**",
+    "mercado-ops/tool-src/src/mercado_ops/meli/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/mercado-ops-uv-cache PYTHONPATH=mercado-ops/tool-src/src python3 -m pytest -q mercado-ops/tool-src/tests/test_ads_api.py mercado-ops/tool-src/tests/test_ads_facts.py mercado-ops/tool-src/tests/test_ads_snapshot.py mercado-ops/tool-src/tests/test_ads_cli.py mercado-ops/tool-src/tests/test_api_client_response.py",
+    "PYTHONPATH=mercado-ops/tool-src/src python3 -m mercado_ops.cli.main ads snapshot --help",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "ads snapshot 仍接受现有 store/workspace/date_from/date_to 参数，stdout 恰好输出一份 schema_version=2 JSON。",
+    "SUCCESS 返回 0、FAILED 返回 1、PARTIAL_SUCCESS 返回 2；参数/配置错误继续走既有安全 CLI 错误面，不输出凭证。",
+    "不新增 legacy/compatibility 选项，不残留对 v1 products/product_ads/metrics_summary 状态的判断。",
+    "README 说明事实层边界、默认三个完整自然日、最长 90 日分窗、退出码和分析不在范围内；离线定向测试全部通过。"
+  ]
+}
