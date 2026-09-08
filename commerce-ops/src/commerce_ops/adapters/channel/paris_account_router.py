@@ -33,6 +33,18 @@
 details；**不回显** ``credential_ref``、URL、账号名、``channel_account_key`` 值、
 config 内容或底层异常正文。reject 路径发生在任何 session/adapter 构造之前。
 
+共享公开面（S7-01p：``paris_account_media_upload`` 媒体上传生产路由与本模块
+**共用同一套规则实现，不复制漂移**）：
+
+- ``SENSITIVE_KEY_PATTERNS`` / ``is_sensitive_key``：账号 config 敏感命名键守卫。
+- ``require_https_endpoint``：HTTPS public/bff 端点结构校验（含 query/fragment/
+  userinfo/端口拒绝规则）。
+- ``ResolvedParisAccount`` / ``resolve_paris_account``：一次请求账号的最小安全
+  解析（渠道/状态/credential_ref/HTTPS 端点/敏感键规则全在此实现）。
+- ``default_session_builder``：默认逐次 session builder（= 既有
+  ``build_paris_session``，经 resolver 按该次 credential_ref 解析）；媒体上传
+  路由复用同一 builder 保证账号之间绝不串用 session/凭证。
+
 Builder 注入（测试/组合均可替换；构造只做 callable 形状检查）：
 
 - ``resolver``：鸭子 ``paris_credentials_for(credential_ref)``（真实实现 =
@@ -108,7 +120,8 @@ _OWNED_ARG: Mapping[str, tuple[int, str]] = {
 #: 与平台 ``application.channel._common.SENSITIVE_KEY_PATTERNS`` **完全一致**的
 #: 敏感命名键守卫（防御纵深：平台 ChannelAccount 构造已拒绝，本处对任何形态的
 #: 账号输入再拒一次；归一方式与模式串保持一致，避免误伤合法非敏感键）。
-_SENSITIVE_KEY_PATTERNS: tuple[str, ...] = (
+#: 公开只读（S7-01p：ParisAccountRouter 与 ParisAccountMediaUploader 共用）。
+SENSITIVE_KEY_PATTERNS: tuple[str, ...] = (
     "token",
     "secret",
     "password",
@@ -123,9 +136,9 @@ _SENSITIVE_KEY_PATTERNS: tuple[str, ...] = (
 )
 
 
-def _is_sensitive_key(key: str) -> bool:
+def is_sensitive_key(key: str) -> bool:
     lowered = key.lower().replace("_", "").replace("-", "")
-    return any(pattern in lowered for pattern in _SENSITIVE_KEY_PATTERNS)
+    return any(pattern in lowered for pattern in SENSITIVE_KEY_PATTERNS)
 
 
 def _config_error(field: str, reason: str, message: str) -> ConfigurationError:
@@ -136,7 +149,7 @@ def _argument_error(field: str, reason: str) -> InvalidArgumentError:
     return InvalidArgumentError(_UNOWNED_TARGET_MESSAGE, details={"field": field, "reason": reason})
 
 
-def _require_https_endpoint(value: object, *, field: str) -> str:
+def require_https_endpoint(value: object, *, field: str) -> str:
     """HTTPS 端点词法/结构校验（fail-closed，错误不回显值）。
 
     必须为去除首尾空白后非空的 ``str``（首尾空白/空串拒绝，不悄悄 trim）、不含
@@ -166,8 +179,13 @@ def _require_https_endpoint(value: object, *, field: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class _ResolvedAccount:
-    """账号门禁通过后、可用于构造 session 的最小安全值（不含任何 secret）。"""
+class ResolvedParisAccount:
+    """账号门禁通过后、可用于构造 session 的最小安全值（不含任何 secret）。
+
+    公开只读承载：``channel_account_key``/``credential_ref``/
+    ``public_base_url``/可选 ``bff_base_url``；由 ``resolve_paris_account``
+    产出，供 ParisAccountRouter 与 ParisAccountMediaUploader 共用。
+    """
 
     channel_account_key: str
     credential_ref: str
@@ -175,8 +193,16 @@ class _ResolvedAccount:
     bff_base_url: str | None
 
 
-def _validate_account(account: object) -> _ResolvedAccount:
-    """校验一次请求的账号并解析端点配置（fail-closed；零凭证 IO/零网络）。"""
+def resolve_paris_account(account: object) -> ResolvedParisAccount:
+    """校验一次请求的账号并解析端点配置（fail-closed；零凭证 IO/零网络）。
+
+    共享规则（S7-01p）：ParisAccountRouter 的八方法面与
+    ParisAccountMediaUploader 的媒体上传路由都经本函数做渠道/状态/
+    credential_ref/HTTPS public/bff URL、敏感键与 query/fragment 拒绝校验，
+    不复制漂移实现。业务级条件（非 Paris 渠道/本地禁用）在此以稳定异常拒绝
+    （Router 语义）；媒体上传路由先做自身业务级 FAILED 判定再调用本函数，
+    不会让禁用/非 Paris 账号到达这里。
+    """
     channel = parse_channel(getattr(account, "channel", None))
     if channel is not Channel.PARIS:
         raise ConfigurationError(
@@ -208,20 +234,20 @@ def _validate_account(account: object) -> _ResolvedAccount:
     for key in config:
         if not isinstance(key, str):
             raise _config_error("config_profile", "invalid_type", _UNUSABLE_CONFIG_MESSAGE)
-        if _is_sensitive_key(key):
+        if is_sensitive_key(key):
             raise _config_error("config_profile", "sensitive_key", _UNUSABLE_CONFIG_MESSAGE)
 
     missing = object()
     public_value = config.get("public_base_url", missing)
     if public_value is missing or public_value is None:
         raise _config_error("public_base_url", "missing", _MISSING_PUBLIC_URL_MESSAGE)
-    public_base_url = _require_https_endpoint(public_value, field="public_base_url")
+    public_base_url = require_https_endpoint(public_value, field="public_base_url")
 
     bff_value = config.get("bff_base_url", missing)
     bff_base_url: str | None = None
     if bff_value is not missing and bff_value is not None:
-        bff_base_url = _require_https_endpoint(bff_value, field="bff_base_url")
-    return _ResolvedAccount(
+        bff_base_url = require_https_endpoint(bff_value, field="bff_base_url")
+    return ResolvedParisAccount(
         channel_account_key=channel_account_key,
         credential_ref=credential_ref,
         public_base_url=public_base_url,
@@ -251,7 +277,7 @@ def _require_owned_target(
 # ---------------------------------------------------------------------------
 
 
-def _default_session_builder(
+def default_session_builder(
     *,
     resolver: object,
     credential_ref: str,
@@ -267,7 +293,7 @@ def _default_session_builder(
     )
 
 
-def _default_adapter_builder(session: object) -> object:
+def default_adapter_builder(session: object) -> object:
     """默认 adapter builder：延迟导入既有 ``ParisV2Adapter`` 并以 session 构造。
 
     真实组合如需显式 policy/exchange_recorder，经注入的 ``adapter_builder`` seam
@@ -318,10 +344,10 @@ class ParisAccountRouter:
             raise TypeError("adapter_builder must be callable")
         self._resolver = resolver
         self._session_builder = (
-            _default_session_builder if session_builder is None else session_builder
+            default_session_builder if session_builder is None else session_builder
         )
         self._adapter_builder = (
-            _default_adapter_builder if adapter_builder is None else adapter_builder
+            default_adapter_builder if adapter_builder is None else adapter_builder
         )
 
     def __repr__(self) -> str:
@@ -362,7 +388,7 @@ class ParisAccountRouter:
     # -- 内部执行 -----------------------------------------------------------
 
     def _execute(self, method_name: str, account: object, *args: object) -> Any:
-        resolved = _validate_account(account)
+        resolved = resolve_paris_account(account)
         owned = _OWNED_ARG.get(method_name)
         if owned is not None:
             arg_index, field = owned
@@ -383,4 +409,13 @@ class ParisAccountRouter:
         return getattr(bridge, method_name)(account, *args)
 
 
-__all__ = ["ParisAccountRouter"]
+__all__ = [
+    "ParisAccountRouter",
+    "ResolvedParisAccount",
+    "SENSITIVE_KEY_PATTERNS",
+    "default_adapter_builder",
+    "default_session_builder",
+    "is_sensitive_key",
+    "require_https_endpoint",
+    "resolve_paris_account",
+]

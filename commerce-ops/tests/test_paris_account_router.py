@@ -899,7 +899,7 @@ def test_default_adapter_builder_constructs_existing_paris_v2_adapter() -> None:
     pytest.importorskip("paris_ops.adapters.v2", reason="paris-ops not installed")
     from paris_ops.adapters.v2 import ParisV2Adapter
 
-    from commerce_ops.adapters.channel.paris_account_router import _default_adapter_builder
+    from commerce_ops.adapters.channel.paris_account_router import default_adapter_builder
 
     resolver = CountingParisResolver({"pa_a": _paris_credential(FAKE_KEY_A)})
     # 全部缺省：默认 session_builder + 默认 adapter_builder（既有 ParisV2Adapter）。
@@ -910,7 +910,7 @@ def test_default_adapter_builder_constructs_existing_paris_v2_adapter() -> None:
         public_base_url=PUBLIC_A,
         bff_base_url=None,
     )
-    adapter = _default_adapter_builder(session)
+    adapter = default_adapter_builder(session)
     assert isinstance(adapter, ParisV2Adapter)
 
 

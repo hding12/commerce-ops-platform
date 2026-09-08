@@ -1,9 +1,17 @@
-"""Paris 渠道会话：结构化的 client 组合（S6-03）。
+"""Paris 渠道会话：结构化的 client 组合（S6-03；S7-01p 认证注入面）。
 
 真实运行由组合根把既有 ``paris_ops.clients.public_api.PublicApiClient`` /
 ``paris_ops.clients.pim_bff.PimBffClient`` 实例注入 ``ParisSession``；本包**不**
 导入、不构造带凭据读取的 client（凭据解析在包外/组合根，Adapter 不读取真实
 credential）。测试注入同接口的 fake client（见 tests/test_v2_adapter.py）。
+
+S7-01p：``BffClient`` 窄协议补齐 ``set_token``/``set_seller_id`` 两个**认证注入**
+方法面 —— 多账号媒体上传路由先经 ``public.authenticate()`` 换发 token 并把
+``jwtPayload.seller_id`` 注入该次 BFF client。既有 ``PimBffClient`` 已实现同名
+方法且行为不变（协议只声明方法面，不新建 client、不读取凭证、不改客户端
+行为）；补齐后协议要求的完整方法面 =
+``patch_product``/``search_products``/``upload_temp_media``/
+``set_token``/``set_seller_id``。
 """
 
 from __future__ import annotations
@@ -45,7 +53,19 @@ class PublicClient(Protocol):
 
 @runtime_checkable
 class BffClient(Protocol):
-    """``PimBffClient`` 的窄结构接口（仅 Adapter 用到的方法面）。"""
+    """``PimBffClient`` 的窄结构接口（仅 Adapter 用到的方法面）。
+
+    S7-01p 起包含认证注入面：``set_token``/``set_seller_id``（方法签名与既有
+    ``PimBffClient`` 同名方法一致；媒体上传路由在 ``public.authenticate()``
+    成功后调用）。协议只声明方法面，不创建 client、不读取凭证；真实 client
+    行为不变。
+    """
+
+    def set_token(self, token: str) -> None:
+        """注入 bearer access token（来自 Public API 认证；auth 后调用）。"""
+
+    def set_seller_id(self, seller_id: str) -> None:
+        """注入 seller_id（来自认证响应 ``jwtPayload.seller_id``）。"""
 
     def patch_product(self, product_id: str, payload: dict) -> ApiResult:
         """PATCH /api/products/{id} — PIM BFF full-context 更新（补图/修图链）。"""
