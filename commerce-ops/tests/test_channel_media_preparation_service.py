@@ -19,6 +19,13 @@
   异常无法分类 → 安全 UNKNOWN）；任一非 READY → 稳定阻断，**绝不返回部分映射**；
   UNKNOWN/FAILED 后再次 prepare 不重试。
 - settle 冲突（Repository ``ConflictError``）稳定传播且不返回映射。
+- ``inspect``（S7-01k 只读）：计划门禁/解析/selection 绑定与 prepare 同序；按唯一
+  内容键归类 MISSING/PENDING/READY/FAILED/UNKNOWN 计数，total = 唯一内容数；
+  全程零 claim/settle/上传/写库（uploader/clock 零调用）；全部 READY →
+  overall_ready 且携带与 READY 缓存下 prepare 相同的编译映射；否则 mapping None。
+- ``inspect`` fail-closed：非 Plan/stale/非可编译计划在任何读取前阻断；selection
+  漂移阻断；Repository ``find_content`` 返回漂移 → ``InvalidStateError``、未知
+  异常 → 稳定 ``ConfigurationError``；FAILED/UNKNOWN 公开输出只含安全计数。
 - 依赖漂移/未知异常 fail-closed：resolver/repository 返回类型或归属漂移 →
   ``InvalidStateError``；resolver/repository/clock/factory 未知异常或非法 upload_id
   → 稳定 ``ConfigurationError``；selection 与计划身份/成员漂移在**任何上传之前**
@@ -277,21 +284,24 @@ class FakeUploadRepository:
     ``claim`` 语义镜像 S7-01g2 合同：不存在 → 创建 PENDING；既有同内容 PENDING/
     READY → 幂等返回既有记录（READY 即缓存复用）；media 漂移或既有 FAILED/UNKNOWN
     （禁止自动重试）→ ``ConflictError``。``settle`` 只从 PENDING 落终态（等内容
-    幂等、漂移/终态改写 fail-closed）。``find_ready`` 只返回 READY。
+    幂等、漂移/终态改写 fail-closed）。``find_ready`` 只返回 READY。S7-01k 追加
+    ``find_content``（只读）：按内容键返回**任意状态**记录或 None。
     """
 
     def __init__(self, order: list[tuple[str, str]] | None = None) -> None:
         self._by_upload: dict[str, ch.ChannelMediaUploadRecord] = {}
         self._by_content: dict[tuple[str, str], ch.ChannelMediaUploadRecord] = {}
-        # (tag, sha256) 顺序事件（tag ∈ find_ready/claim/settle/upload）。
+        # (tag, sha256) 顺序事件（tag ∈ find_ready/find_content/claim/settle/upload）。
         # 可传入共享 order（与 uploader 共用）以做跨依赖顺序断言。
         self.order: list[tuple[str, str]] = order if order is not None else []
         # 故障注入（None = 正常）。
         self.find_ready_error: Exception | None = None
+        self.find_content_error: Exception | None = None
         self.claim_error: Exception | None = None
         self.settle_error: Exception | None = None
         self.settle_error_upload_ids: set[str] = set()
         self.find_ready_drift: bool = False
+        self.find_content_drift: bool = False
         self.claim_drift: bool = False
         self.settle_drift: bool = False
 
@@ -424,6 +434,20 @@ class FakeUploadRepository:
         if item is not None and item.status is ch.UploadStatus.READY:
             return item
         return None
+
+    def find_content(
+        self,
+        *,
+        channel_account_key: str,
+        sha256: str,
+    ) -> object:
+        """S7-01k 只读：按内容键读取任意状态记录；无记录 → None。"""
+        self._event("find_content", sha256)
+        if self.find_content_error is not None:
+            raise self.find_content_error
+        if self.find_content_drift:
+            return object()
+        return self._by_content.get((channel_account_key, sha256))
 
 
 # ---------------------------------------------------------------------------
@@ -1081,3 +1105,298 @@ def test_clock_and_upload_id_factory_failures_are_stable() -> None:
     assert exc.value.details["reason"] == "upload_id_factory_failure"
     assert uploader.calls == []
     assert all(tag != "claim" for tag, _ in repo3.order)
+
+
+# ---------------------------------------------------------------------------
+# 9. inspect（S7-01k 纯只读状态查询；零 claim/settle/上传/写库）
+# ---------------------------------------------------------------------------
+
+
+def _unique_content_shas(assets: list[ch.PlanMediaAssetRef]) -> list[str]:
+    """assets canonical 顺序下唯一内容 sha（与 inspect/上传去重键一致）。"""
+    seen: list[str] = []
+    for item in assets:
+        if item.sha256 not in seen:
+            seen.append(item.sha256)
+    return seen
+
+
+def test_inspect_counts_each_state_zero_side_effects_and_is_refreshable() -> None:
+    plan = make_plan("sku-a", "sku-b")
+    assets = assets_for_skus("sku-a", "sku-b")  # 6 个唯一内容
+    repo = FakeUploadRepository()
+    uploader = FakeMediaUploader()
+    service, resolver, clock = make_service(
+        repo=repo, uploader=uploader, selection=selection_for(plan, assets)
+    )
+    # 五类状态各就位：READY/PENDING/FAILED/UNKNOWN 各一，其余 MISSING。
+    repo.seed_terminal(
+        upload_id="upl-ready",
+        account=ACCOUNT,
+        media_id=assets[0].media_id,
+        sha256=assets[0].sha256,
+        status=ch.UploadStatus.READY,
+        external_picture_id=f"PIC-{assets[0].media_id}",
+    )
+    repo.seed_pending(
+        upload_id="upl-pending",
+        account=ACCOUNT,
+        media_id=assets[1].media_id,
+        sha256=assets[1].sha256,
+    )
+    repo.seed_terminal(
+        upload_id="upl-failed",
+        account=ACCOUNT,
+        media_id=assets[2].media_id,
+        sha256=assets[2].sha256,
+        status=ch.UploadStatus.FAILED,
+        failure_kind=ch.UploadFailureKind.REJECTED,
+    )
+    repo.seed_terminal(
+        upload_id="upl-unknown",
+        account=ACCOUNT,
+        media_id=assets[3].media_id,
+        sha256=assets[3].sha256,
+        status=ch.UploadStatus.UNKNOWN,
+    )
+    status = service.inspect(plan)
+    assert resolver.calls == 1
+    # 只读：只发 find_content 查询事件，无 claim/settle；uploader/clock 零调用。
+    assert repo.order == [
+        ("find_content", sha) for sha in _unique_content_shas(assets)
+    ]
+    assert uploader.calls == []
+    assert clock.reads == 0
+    assert status.total == 6
+    assert status.missing == 2
+    assert status.pending == 1
+    assert status.ready == 1
+    assert status.failed == 1
+    assert status.unknown == 1
+    assert status.overall_ready is False
+    assert status.mapping is None
+    # 可刷新：重复查询返回相等汇总，仍零副作用。
+    again = service.inspect(plan)
+    assert again == status
+    assert resolver.calls == 2
+    assert uploader.calls == []
+    assert clock.reads == 0
+    assert all(tag == "find_content" for tag, _ in repo.order)
+
+
+def test_inspect_all_ready_overall_ready_mapping_equals_prepare_cache() -> None:
+    plan = make_plan("sku-a")
+    assets = single_sku_assets()  # hero + detail
+    repo = FakeUploadRepository()
+    uploader = FakeMediaUploader()
+    service, resolver, clock = make_service(
+        repo=repo, uploader=uploader, selection=selection_for(plan, assets)
+    )
+    for index, item in enumerate(assets):
+        repo.seed_terminal(
+            upload_id=f"upl-seed-{index}",
+            account=ACCOUNT,
+            media_id=item.media_id,
+            sha256=item.sha256,
+            status=ch.UploadStatus.READY,
+            external_picture_id=f"PIC-{item.media_id}",
+        )
+    status = service.inspect(plan)
+    assert status.overall_ready is True
+    assert status.mapping is not None
+    assert status.total == 2
+    assert status.ready == 2
+    assert status.missing == status.pending == status.failed == status.unknown == 0
+    assert repo.order == [("find_content", item.sha256) for item in assets]
+    assert uploader.calls == [] and clock.reads == 0
+    # 全部 READY 时携带的映射 = READY 缓存下 prepare 的返回值（幂等、零上传）。
+    assert service.prepare(plan) == status.mapping
+    assert uploader.calls == []
+    assert dict(status.mapping.pictures_by_sku)["sku-a"] == (
+        "PIC-m-sku-a-hero-0",
+        "PIC-m-sku-a-detail-0",
+    )
+
+
+def test_inspect_counts_shared_media_once_per_unique_content() -> None:
+    plan = make_plan("sku-a", "sku-b")
+    assets = shared_hero_assets()  # 4 个素材、3 个唯一内容（共享 hero）
+    repo = FakeUploadRepository()
+    uploader = FakeMediaUploader()
+    service, _, _ = make_service(
+        repo=repo, uploader=uploader, selection=selection_for(plan, assets)
+    )
+    unique = _unique_content_shas(assets)
+    assert len(unique) == 3 and len(assets) == 4
+    # 共享 hero 与 detail-b READY；detail-a 未准备。
+    ready_items = [assets[0], assets[3]]
+    for index, item in enumerate(ready_items):
+        repo.seed_terminal(
+            upload_id=f"upl-s-{index}",
+            account=ACCOUNT,
+            media_id=item.media_id,
+            sha256=item.sha256,
+            status=ch.UploadStatus.READY,
+            external_picture_id=f"PIC-{item.media_id}",
+        )
+    status = service.inspect(plan)
+    assert status.total == 3
+    assert status.ready == 2
+    assert status.missing == 1
+    assert status.overall_ready is False and status.mapping is None
+    # 补齐 detail-a → 全部 READY：共享内容只计一次仍 overall ready，映射完整。
+    repo.seed_terminal(
+        upload_id="upl-s-detail-a",
+        account=ACCOUNT,
+        media_id=assets[2].media_id,
+        sha256=assets[2].sha256,
+        status=ch.UploadStatus.READY,
+        external_picture_id=f"PIC-{assets[2].media_id}",
+    )
+    status = service.inspect(plan)
+    assert status.overall_ready is True
+    assert status.mapping is not None
+    assert status.mapping.pictures_for("sku-a")[0] == "PIC-m-sku-a-hero-0"
+    assert status.mapping.pictures_for("sku-b")[0] == "PIC-m-sku-a-hero-0"
+    assert uploader.calls == []
+
+
+def test_inspect_rejects_garbage_and_uncompilable_plans_before_any_read() -> None:
+    plan = make_plan("sku-a")
+    assets = single_sku_assets()
+    repo = FakeUploadRepository()
+    uploader = FakeMediaUploader()
+    service, resolver, _ = make_service(
+        repo=repo, uploader=uploader, selection=selection_for(plan, assets)
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        service.inspect("not-a-plan")  # type: ignore[arg-type]
+    assert exc.value.details["reason"] == "invalid_plan"
+    stale = plan.mark_stale(reason="source_media_changed", at=t(2))
+    with pytest.raises(InvalidStateError) as exc:
+        service.inspect(stale)
+    assert exc.value.details["reason"] == "plan_stale"
+    payload = ch.freeze_payload(
+        {"title": "x"}, payload_schema_version="mercado.publish.v1", frozen_at=t(2)
+    )
+    canceled = make_plan(
+        "sku-a",
+        status=ch.ListingPlanStatus.CANCELED,
+        frozen_payload=payload,
+        canceled_reason="duplicate",
+        canceled_by="alice",
+        canceled_at=t(2),
+        updated_at=t(2),
+    )
+    with pytest.raises(InvalidStateError) as exc:
+        service.inspect(canceled)
+    assert exc.value.details["reason"] == "plan_not_ready"
+    # 所有阻断都发生在任何解析/读取副作用之前。
+    assert resolver.calls == 0
+    assert repo.order == []
+    assert uploader.calls == []
+
+
+def test_inspect_selection_drift_blocks_before_any_read() -> None:
+    plan = make_plan("sku-a", "sku-b")
+    assets = assets_for_skus("sku-a", "sku-b")
+    drifted_plan_id = ch.PlanMediaSelection(
+        plan_id="plan-9",
+        source_revision_id=plan.source_revision_id,
+        channel_account_key=plan.channel_account_key,
+        assets=tuple(assets),
+    )
+    partial = ch.PlanMediaSelection(
+        plan_id=plan.plan_id,
+        source_revision_id=plan.source_revision_id,
+        channel_account_key=plan.channel_account_key,
+        assets=tuple(single_sku_assets()),
+    )
+    for selection, reason in (
+        (drifted_plan_id, "selection_plan_mismatch"),
+        (partial, "selection_missing_sku"),
+    ):
+        repo = FakeUploadRepository()
+        uploader = FakeMediaUploader()
+        service, _, _ = make_service(
+            repo=repo, uploader=uploader, resolver=FakeSelectionResolver(selection)
+        )
+        with pytest.raises(InvalidStateError) as exc:
+            service.inspect(plan)
+        assert exc.value.details["reason"] == reason
+        assert repo.order == []
+        assert uploader.calls == []
+
+
+def test_inspect_repository_read_error_and_drift_fail_closed() -> None:
+    plan = make_plan("sku-a")
+    assets = single_sku_assets()
+    uploader = FakeMediaUploader()
+    # find_content 未知异常 → ConfigurationError（repository_failure），零副作用。
+    repo = FakeUploadRepository()
+    repo.find_content_error = RuntimeError("repo boom")
+    service, _, _ = make_service(
+        repo=repo, uploader=uploader, selection=selection_for(plan, assets)
+    )
+    with pytest.raises(ConfigurationError) as exc:
+        service.inspect(plan)
+    assert exc.value.details["reason"] == "repository_failure"
+    assert uploader.calls == []
+    # find_content 返回类型/内容键漂移 → InvalidStateError（dependency_invalid）。
+    repo2 = FakeUploadRepository()
+    repo2.find_content_drift = True
+    service2, _, _ = make_service(
+        repo=repo2, uploader=uploader, selection=selection_for(plan, assets)
+    )
+    with pytest.raises(InvalidStateError) as exc:
+        service2.inspect(plan)
+    assert exc.value.details["reason"] == "dependency_invalid"
+    assert uploader.calls == []
+
+
+def test_inspect_public_output_hides_failed_unknown_content_identity() -> None:
+    plan = make_plan("sku-a", "sku-b")
+    assets = assets_for_skus("sku-a", "sku-b", details=1)  # 4 个唯一内容
+    repo = FakeUploadRepository()
+    uploader = FakeMediaUploader()
+    service, _, _ = make_service(
+        repo=repo, uploader=uploader, selection=selection_for(plan, assets)
+    )
+    repo.seed_terminal(
+        upload_id="upl-f",
+        account=ACCOUNT,
+        media_id=assets[0].media_id,
+        sha256=assets[0].sha256,
+        status=ch.UploadStatus.FAILED,
+        failure_kind=ch.UploadFailureKind.CHANNEL_ERROR,
+    )
+    repo.seed_terminal(
+        upload_id="upl-u",
+        account=ACCOUNT,
+        media_id=assets[1].media_id,
+        sha256=assets[1].sha256,
+        status=ch.UploadStatus.UNKNOWN,
+    )
+    status = service.inspect(plan)
+    public = status.to_public()
+    # 公开结构只含固定键（计数/布尔/身份），回显文本不含素材/外部身份。
+    assert set(public) == {
+        "plan_id",
+        "source_revision_id",
+        "channel_account_key",
+        "total",
+        "missing",
+        "pending",
+        "ready",
+        "failed",
+        "unknown",
+        "overall_ready",
+    }
+    text = str(public)
+    for item in assets:
+        assert item.media_id not in text
+        assert item.sha256 not in text
+    assert "m-sku" not in text
+    assert "rejected" not in text and "channel_error" not in text
+    assert "external" not in text and "picture_id" not in text
+    assert status.overall_ready is False and status.mapping is None

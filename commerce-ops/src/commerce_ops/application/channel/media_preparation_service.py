@@ -4,8 +4,10 @@
 ``ChannelMediaUploadRecord`` / ``PlanMediaSelectionResolver`` /
 ``ChannelMediaUploadRepository`` / ``ChannelMediaUploader`` /
 ``compile_external_picture_mapping``）之上，为**确认前显式执行**的渠道图片准备动作
-冻结唯一编排入口：``ChannelMediaPreparationService.prepare(plan)``。本模块只做编排，
-**不复制/不重写**任何冻结合同校验；状态机/编译全部调用 S7-01g2 纯函数/方法。
+冻结唯一编排入口：``ChannelMediaPreparationService.prepare(plan)``；S7-01k 追加
+同一服务的**纯只读**查询入口 ``ChannelMediaPreparationService.inspect(plan)``。
+本模块只做编排，**不复制/不重写**任何冻结合同校验；状态机/编译全部调用 S7-01g2
+纯函数/方法。
 
 流程契约（本模块 docstring 即契约）：
 
@@ -36,6 +38,20 @@
   记录缺失或漂移、计划/selection 违约 → 稳定 ``CommerceOpsError`` 阻断，**绝不返回
   部分可发布映射**；全部 READY 才返回 ``ExternalPictureMapping``。在 READY 缓存下
   重复 ``prepare`` 零 claim、零上传并返回**相同**映射（幂等）。
+
+S7-01k ``inspect(plan)`` 只读查询契约：
+
+- **零副作用**：只经注入 Repository 的**只读** ``find_content`` 逐唯一内容键读取
+  记录并归类计数；**不 claim、不 settle、不上传、不写库**，uploader / clock /
+  upload_id_factory 全程零调用（查询可随时刷新）。门禁顺序与 ``prepare`` 完全一致
+  （计划类型/stale/状态 → 解析 → selection 绑定复核）并在任何读取前 fail-fast。
+- 返回不可变 ``ChannelMediaPreparationStatus``：五类安全计数（MISSING 未准备 /
+  PENDING 进行中 / READY 已就绪 / FAILED 明确失败 / UNKNOWN 结果未知）与
+  ``total`` = 素材唯一内容数；只有全部唯一内容 READY 才 ``overall_ready`` 并携带
+  编译完整的 ``ExternalPictureMapping``（与 READY 缓存下 ``prepare`` 返回一致），
+  否则 ``mapping`` 为 None —— **绝不返回部分映射**。FAILED/UNKNOWN 只进入安全
+  计数，不回显 media id / hash / 外部 id / 路径 / 原始错误；Repository 返回漂移 /
+  损坏记录 fail-closed（``InvalidStateError`` / ``ConfigurationError``）。
 
 依赖与纪律：
 
@@ -68,6 +84,7 @@ from typing import Final
 
 from commerce_ops.application.channel._common import _invalid, clean_identity_token
 from commerce_ops.application.channel.media_preparation import (
+    ChannelMediaPreparationStatus,
     ChannelMediaUploadRecord,
     ChannelMediaUploadRepository,
     ChannelMediaUploader,
@@ -118,7 +135,9 @@ class ChannelMediaPreparationService:
 
     ``prepare(plan)`` 把所有素材推进到 READY 后返回 ``ExternalPictureMapping``；
     任何素材非 READY / 违约一律以稳定 ``CommerceOpsError`` 阻断且**不返回部分映射**
-    （见模块 docstring）。上传与落账只经由注入的 uploader/repository Port；本服务
+    （见模块 docstring）。``inspect(plan)``（S7-01k）为**纯只读**状态查询：不
+    claim/settle/上传/写库，返回 ``ChannelMediaPreparationStatus``（全部 READY 时
+    附带编译完整映射）。上传与落账只经由注入的 uploader/repository Port；本服务
     持锁语义依赖 Repository 的原子 claim/settle CAS，自身不做任何事务/锁/重试。
     """
 
@@ -213,6 +232,103 @@ class ChannelMediaPreparationService:
         # 全部素材处理完成后 → 纯编译（任一非 READY/漂移 → 稳定阻断，无部分映射）。
         return compile_external_picture_mapping(
             plan=plan, selection=selection, upload_records=records
+        )
+
+    def inspect(self, plan: ListingPlan) -> ChannelMediaPreparationStatus:
+        """纯只读状态查询（S7-01k）：可刷新、供 Web 展示与确认前门禁，零副作用。
+
+        与 ``prepare`` 相同顺序的 fail-fast 门禁（计划类型 / stale / 状态 → 解析 →
+        selection 绑定复核），随后按 canonical 顺序逐**唯一** ``(channel_account_key,
+        sha256)`` 调用 Repository **只读** ``find_content`` 归类计数。**绝不**
+        claim / settle / 上传 / 写库：uploader / clock / upload_id_factory 全程
+        零调用。只有全部唯一内容 READY 才 ``overall_ready`` 并携带编译完整的
+        ``ExternalPictureMapping``（与 READY 缓存下 ``prepare`` 返回一致），否则
+        ``mapping`` 为 None —— 绝不返回部分映射。FAILED/UNKNOWN 只进入安全计数，
+        不回显 media id / hash / 外部 id / 路径 / 原始错误；Repository 返回漂移
+        或损坏记录 fail-closed（``InvalidStateError`` / ``ConfigurationError``）。
+        """
+        if not isinstance(plan, ListingPlan):
+            raise _invalid("plan", "invalid_plan", "plan must be a ListingPlan")
+        # 计划状态门禁（与 prepare/编译一致）：在任何读取副作用之前 fail-fast。
+        if plan.stale:
+            raise _state(
+                "status",
+                "plan_stale",
+                "stale plans cannot have their media status inspected",
+            )
+        if plan.status not in _COMPILABLE_PLAN_STATUSES:
+            raise _state(
+                "status",
+                "plan_not_ready",
+                "media status inspection requires a draft or confirmed plan",
+            )
+        selection = self._resolve_selection(plan)
+        self._check_selection_binding(plan, selection)
+        account = selection.channel_account_key
+        # 逐唯一 (账号, sha) 归类计数（canonical 顺序；跨 SKU 共享内容只计一次）。
+        records: dict[str, ChannelMediaUploadRecord] = {}
+        counts: dict[UploadStatus, int] = {status: 0 for status in UploadStatus}
+        missing = 0
+        processed: set[tuple[str, str]] = set()
+        for asset in selection.assets:
+            content_key = (account, asset.sha256)
+            if content_key in processed:
+                continue
+            processed.add(content_key)
+            record = self._read_content(
+                channel_account_key=content_key[0], sha256=content_key[1]
+            )
+            if record is None:
+                missing += 1
+                continue
+            if not isinstance(record, ChannelMediaUploadRecord):
+                raise _state(
+                    "repository",
+                    _REASON_DEPENDENCY_INVALID,
+                    "find_content must return a ChannelMediaUploadRecord or None",
+                )
+            if (
+                record.channel_account_key != account
+                or record.sha256 != asset.sha256
+            ):
+                # 内容键归属漂移（依赖违约）：查询键与返回记录身份不一致，fail-closed。
+                raise _state(
+                    "repository",
+                    _REASON_DEPENDENCY_INVALID,
+                    "find_content returned a record for another content key",
+                )
+            records[record.sha256] = record
+            counts[record.status] += 1
+        ready = counts[UploadStatus.READY]
+        pending = counts[UploadStatus.PENDING]
+        failed = counts[UploadStatus.FAILED]
+        unknown = counts[UploadStatus.UNKNOWN]
+        total = len(processed)
+        # 只有全部唯一内容 READY 才编译完整映射（compile 层对计划/selection/记录
+        # 再次全量校验，任何漂移/损坏在此稳定阻断 —— 绝无部分映射）。
+        mapping: ExternalPictureMapping | None = None
+        if (
+            missing == 0
+            and pending == 0
+            and failed == 0
+            and unknown == 0
+            and ready == total
+            and total > 0
+        ):
+            mapping = compile_external_picture_mapping(
+                plan=plan, selection=selection, upload_records=records
+            )
+        return ChannelMediaPreparationStatus(
+            plan_id=plan.plan_id,
+            source_revision_id=plan.source_revision_id,
+            channel_account_key=account,
+            total=total,
+            missing=missing,
+            pending=pending,
+            ready=ready,
+            failed=failed,
+            unknown=unknown,
+            mapping=mapping,
         )
 
     # -- 单个 (账号, sha) 内容处理 ---------------------------------------------
@@ -374,6 +490,22 @@ class ChannelMediaPreparationService:
     ) -> ChannelMediaUploadRecord | None:
         try:
             return self._repository.find_ready(
+                channel_account_key=channel_account_key, sha256=sha256
+            )
+        except CommerceOpsError:
+            raise
+        except Exception as exc:
+            raise ConfigurationError(
+                "the media upload repository failed unexpectedly",
+                details={"field": "repository", "reason": _REASON_REPOSITORY_FAILURE},
+            ) from exc
+
+    def _read_content(
+        self, *, channel_account_key: str, sha256: str
+    ) -> object:
+        """Repository 只读查询窄调用（S7-01k；未知异常收敛为稳定错误）。"""
+        try:
+            return self._repository.find_content(
                 channel_account_key=channel_account_key, sha256=sha256
             )
         except CommerceOpsError:

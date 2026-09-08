@@ -34,9 +34,19 @@
   重复落终态幂等（返回原实例），任何内容漂移 fail-closed（``ConflictError``）。
 - Port（全部 ``runtime_checkable``，最小区面）：``PlanMediaSelectionResolver``、
   ``ChannelMediaUploadRepository``（IO 前原子 ``claim`` CAS、上传后 ``settle``
-  CAS 落终态、``find_ready`` READY 缓存查询）、``ChannelMediaUploader``
-  （锁外上传一次，返回 ``MediaUploadOutcome``）。后续服务流程：READY 命中缓存
-  复用 → 否则 claim 拿到唯一 PENDING → 锁外上传一次 → settle CAS 落终态。
+  CAS 落终态、``find_ready`` READY 缓存查询、S7-01k 只读 ``find_content``
+  任意状态读取）、``ChannelMediaUploader``（锁外上传一次，返回
+  ``MediaUploadOutcome``）。后续服务流程：READY 命中缓存复用 → 否则 claim
+  拿到唯一 PENDING → 锁外上传一次 → settle CAS 落终态。
+- ``ChannelMediaPreparationStatus``（S7-01k 新增，纯只读查询结果 DTO）：Plan
+  绑定身份 + ``total``（素材**唯一内容数**）+ 五类**安全计数**（
+  ``missing``/``pending``/``ready``/``failed``/``unknown``，分别对应未准备 /
+  进行中 / 明确失败 / 结果未知 / 已就绪）+ ``overall_ready`` 布尔 + 可选
+  ``mapping``（仅当全部 READY 携带编译完整的 ``ExternalPictureMapping``，否则
+  恒为 None）。计数不区分具体素材：FAILED/UNKNOWN 永不回显 media id / hash /
+  外部 id / 路径 / 原始错误。本 DTO 由 ``media_preparation_service`` 的
+  ``inspect`` 只读入口产生（不 claim/settle/上传/写库）；是否加入
+  ``channel/__init__.py`` 公共面导出由 Codex 接线审核。
 - ``compile_external_picture_mapping``：纯确定性编译 —— 把 plan selection 与
   READY 记录编译为按 SKU（hero-first，detail 按 ordinal 升序）的外部 picture id
   映射。缺失 / PENDING / FAILED / UNKNOWN / 账号 / 哈希 / 媒体漂移一律以稳定
@@ -51,7 +61,9 @@
   ``invalid_sha256`` / ``ready_missing_external_id`` / ``ready_with_failure_kind`` /
   ``failed_without_kind`` / ``failed_with_external_id`` /
   ``result_without_ready`` / ``outcome_not_terminal`` / ``timeline_reversed`` /
-  ``sku_not_covered``。
+  ``sku_not_covered``；S7-01k 汇总 DTO 追加：``count_mismatch`` /
+  ``mapping_without_ready`` / ``ready_without_mapping`` /
+  ``mapping_identity_mismatch``。
 - 迁移/编译阻断：``illegal_transition`` / ``terminal_immutable`` /
   ``content_drift`` / ``plan_stale`` / ``plan_not_ready`` /
   ``selection_plan_mismatch`` / ``selection_source_mismatch`` /
@@ -694,6 +706,10 @@ class ChannelMediaUploadRepository(Protocol):
       漂移 → ``ConflictError``（并发/崩溃后重试安全）。
     - ``find_ready``：READY 缓存查询（``channel_account_key + sha256`` 复用键）；
       无 READY 记录返回 None。
+    - ``find_content``（S7-01k 新增，只读）：按同一 ``channel_account_key + sha256``
+      复用键读取**任意状态**记录 —— 无记录返回 None；存在则逐字段严格解码并原样
+      返回（PENDING/READY/FAILED/UNKNOWN 不筛选）。**只读**：不 claim、不
+      settle、不写库。``find_ready`` 是该查询的 READY 特化。
     """
 
     def claim(
@@ -723,6 +739,14 @@ class ChannelMediaUploadRepository(Protocol):
         sha256: str,
     ) -> ChannelMediaUploadRecord | None:
         """按 READY 缓存键查询；不存在/非 READY 一律返回 None。"""
+
+    def find_content(
+        self,
+        *,
+        channel_account_key: str,
+        sha256: str,
+    ) -> ChannelMediaUploadRecord | None:
+        """按内容键读取任意状态记录（只读）；无记录 → None，存在 → 严格解码返回。"""
 
 
 @runtime_checkable
@@ -949,3 +973,154 @@ def compile_external_picture_mapping(
         source_revision_id=plan.source_revision_id,
         pictures_by_sku={sku: tuple(pictures) for sku, pictures in pictures_by_sku.items()},
     )
+
+
+# ---------------------------------------------------------------------------
+# S7-01k：渠道图片准备只读状态汇总 DTO（查询结果；不触发任何上传）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelMediaPreparationStatus:
+    """渠道图片准备**只读状态汇总**（S7-01k；不可变、构造即校验）。
+
+    由 ``ChannelMediaPreparationService.inspect(plan)`` 产生（**不 claim、不
+    settle、不上传、不写库**），供 Web 展示与确认前门禁使用。语义：
+
+    - 身份字段与计划绑定；``total`` = 素材**唯一内容数**（同一
+      ``(channel_account_key, sha256)`` 只计一次，与 claim/settle/编译去重键
+      一致）；``missing``/``pending``/``ready``/``failed``/``unknown`` 为五类
+      安全计数（分别对应未准备 / 进行中 / 已就绪 / 明确失败 / 结果未知）。
+    - ``overall_ready`` 当且仅当 ``total > 0`` 且全部唯一内容均已 READY
+      （其余四类计数为 0）；只有此时 ``mapping`` 才携带编译完整的
+      ``ExternalPictureMapping``（与 ``compile_external_picture_mapping`` 输出
+      完全一致），否则恒为 None —— 门禁可直接依赖「mapping is None ⟺ 未全部
+      就绪」，绝无部分映射。
+    - **公开纪律**：计数与汇总不区分具体素材 —— FAILED/UNKNOWN 永不回显
+      media id / hash / 外部 id / 路径 / 原始错误；``to_public`` 只含身份、
+      计数与 ``overall_ready``，不含 ``mapping``（映射仅供 Application 层
+      composer 消费，不由本 DTO 直接公开序列化）。损坏/漂移记录由读取侧
+      fail-closed，本 DTO 不承载损坏值。
+    """
+
+    plan_id: str
+    source_revision_id: str
+    channel_account_key: str
+    total: int
+    missing: int
+    pending: int
+    ready: int
+    failed: int
+    unknown: int
+    mapping: ExternalPictureMapping | None = None
+
+    def __post_init__(self) -> None:
+        plan_id = clean_identity_token(self.plan_id, field="plan_id")
+        source_revision_id = clean_identity_token(
+            self.source_revision_id, field="source_revision_id"
+        )
+        channel_account_key = clean_identity_token(
+            self.channel_account_key, field="channel_account_key"
+        )
+        total = validate_nonnegative_int(self.total, field="total")
+        missing = validate_nonnegative_int(self.missing, field="missing")
+        pending = validate_nonnegative_int(self.pending, field="pending")
+        ready = validate_nonnegative_int(self.ready, field="ready")
+        failed = validate_nonnegative_int(self.failed, field="failed")
+        unknown = validate_nonnegative_int(self.unknown, field="unknown")
+        mapping = self.mapping
+        if mapping is not None and not isinstance(mapping, ExternalPictureMapping):
+            raise _invalid(
+                "mapping", "invalid_type", "mapping must be an ExternalPictureMapping or None"
+            )
+        if total != missing + pending + ready + failed + unknown:
+            raise InvalidArgumentError(
+                "the status total must equal the sum of the per-state counts",
+                details={"field": "counts", "reason": "count_mismatch"},
+            )
+        if mapping is not None:
+            # 只有全部 READY 才允许携带编译映射（门禁绝不暴露部分映射）。
+            if not (
+                missing == 0
+                and pending == 0
+                and failed == 0
+                and unknown == 0
+                and ready > 0
+                and ready == total
+            ):
+                raise InvalidArgumentError(
+                    "a compiled picture mapping requires every content to be READY",
+                    details={"field": "mapping", "reason": "mapping_without_ready"},
+                )
+            if (
+                mapping.plan_id != plan_id
+                or mapping.channel_account_key != channel_account_key
+                or mapping.source_revision_id != source_revision_id
+            ):
+                raise InvalidArgumentError(
+                    "the compiled picture mapping belongs to another plan identity",
+                    details={"field": "mapping", "reason": "mapping_identity_mismatch"},
+                )
+        elif (
+            missing == 0
+            and pending == 0
+            and failed == 0
+            and unknown == 0
+            and ready > 0
+            and ready == total
+        ):
+            raise InvalidArgumentError(
+                "an overall ready status requires its compiled picture mapping",
+                details={"field": "mapping", "reason": "ready_without_mapping"},
+            )
+        object.__setattr__(self, "plan_id", plan_id)
+        object.__setattr__(self, "source_revision_id", source_revision_id)
+        object.__setattr__(self, "channel_account_key", channel_account_key)
+        object.__setattr__(self, "total", total)
+        object.__setattr__(self, "missing", missing)
+        object.__setattr__(self, "pending", pending)
+        object.__setattr__(self, "ready", ready)
+        object.__setattr__(self, "failed", failed)
+        object.__setattr__(self, "unknown", unknown)
+        object.__setattr__(self, "mapping", mapping)
+
+    @property
+    def overall_ready(self) -> bool:
+        """是否全部唯一内容均已 READY（``total > 0`` 且其余四类计数为 0）。"""
+        return (
+            self.missing == 0
+            and self.pending == 0
+            and self.failed == 0
+            and self.unknown == 0
+            and self.ready > 0
+            and self.ready == self.total
+        )
+
+    @property
+    def counts(self) -> Mapping[str, int]:
+        """五类状态计数（稳定顺序；只读映射；不暴露具体素材身份）。"""
+        return MappingProxyType(
+            {
+                "missing": self.missing,
+                "pending": self.pending,
+                "ready": self.ready,
+                "failed": self.failed,
+                "unknown": self.unknown,
+            }
+        )
+
+    def to_public(self) -> dict[str, Any]:
+        """确定性 JSON 安全公开结构：身份 + total + 五类计数 + overall_ready。
+
+        **不含** ``mapping``（外部 picture id 属 Application composer 消费值，
+        由确认/发送链经编译层传递，不经本公开面回显）。
+        """
+        result: dict[str, Any] = {
+            "plan_id": self.plan_id,
+            "source_revision_id": self.source_revision_id,
+            "channel_account_key": self.channel_account_key,
+            "total": self.total,
+            "overall_ready": self.overall_ready,
+        }
+        result.update(self.counts)
+        return result

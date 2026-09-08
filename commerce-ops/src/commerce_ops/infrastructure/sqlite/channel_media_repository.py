@@ -27,6 +27,10 @@
   0 的防御路径在同一事务内重读，仅对完全相等终态幂等返回，其余稳定冲突。
 - ``find_ready``：READY 缓存查询（``channel_account_key + sha256``）；无行或行非
   READY 一律返回 None。
+- ``find_content``（S7-01k 新增，**只读**）：按同一 ``channel_account_key +
+  sha256`` 键读取**任意状态**记录 —— 无行返回 None；有行则逐字段严格解码后原样
+  返回（PENDING/READY/FAILED/UNKNOWN 不筛选）。不 claim、不 settle、不写库；
+  ``find_ready`` 是该查询的 READY 特化（两者共用读路径与严格解码）。
 - 状态/跨字段不变量由**数据库与 DTO 双重约束**：DB 层 CHECK + trigger
   （pending-only insert、无 DELETE、只允许一次 pending → 终态 settle）在绕过
   Repository 的写入面前 fail-closed；Repository 读回逐字段严格解码并经冻结 DTO
@@ -407,6 +411,36 @@ class SQLiteChannelMediaUploadRepository:
             if record.status is not UploadStatus.READY:
                 return None
             return record
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------ find_content
+
+    def find_content(
+        self,
+        *,
+        channel_account_key: str,
+        sha256: str,
+    ) -> ChannelMediaUploadRecord | None:
+        """按内容键读取**任意状态**记录（S7-01k 只读；无行 → None）。
+
+        与 ``find_ready`` 共用读路径与严格解码（损坏行同样 fail-closed），但对
+        记录状态**不做筛选**（PENDING/READY/FAILED/UNKNOWN 原样返回）。纯只读：
+        不 claim、不 settle、不写库。
+        """
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            row = conn.execute(
+                f"SELECT {_UPLOAD_COLUMNS} FROM {_UPLOADS_TABLE}"
+                " WHERE channel_account_key = ? AND sha256 = ?",
+                (channel_account_key, sha256),
+            ).fetchone()
+            if row is None:
+                return None
+            return _decode_row(row)
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:

@@ -11,8 +11,14 @@
 - 状态机：只允许 PENDING → READY/FAILED/UNKNOWN；终态不可改写；等内容重复落账
   幂等；任何内容漂移 fail-closed。
 - Port：PlanMediaSelectionResolver / ChannelMediaUploadRepository（claim 原子
-  CAS、settle CAS、find_ready 缓存）/ ChannelMediaUploader 为 runtime_checkable；
-  claim → 锁外上传一次 → settle 与 READY 缓存复用流程可表达。
+  CAS、settle CAS、find_ready 缓存、S7-01k 只读 ``find_content`` 任意状态读取）
+  / ChannelMediaUploader 为 runtime_checkable；
+  claim → 锁外上传一次 → settle 与 READY 缓存复用流程可表达；缺少任意方法的
+  对象不通过 runtime check（fail-closed 的组合前提）。
+- ``ChannelMediaPreparationStatus``（S7-01k 只读汇总 DTO）：身份清洗、total 与
+  五类安全计数一致性、``overall_ready`` 与 ``mapping`` 相关性（全部 READY 必携带
+  编译完整映射、否则必无映射、映射身份一致）；``to_public`` 只含固定键计数与
+  布尔，不回显 media id / hash / 外部 id / 路径。
 - ``compile_external_picture_mapping``：按 SKU（hero-first + detail ordinal）编译；
   缺失/PENDING/FAILED/UNKNOWN/账号/哈希/媒体漂移与 selection 漂移一律稳定
   ``CommerceOpsError`` 阻断，绝不返回部分可发布映射。
@@ -30,6 +36,9 @@ import pytest
 
 import commerce_ops.application.contracts as contracts
 import commerce_ops.application.channel as ch
+from commerce_ops.application.channel.media_preparation import (
+    ChannelMediaPreparationStatus,
+)
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
     ConflictError,
@@ -725,6 +734,15 @@ class _FakeUploadRepository:
             return item
         return None
 
+    def find_content(
+        self,
+        *,
+        channel_account_key: str,
+        sha256: str,
+    ) -> ch.ChannelMediaUploadRecord | None:
+        """按内容键读取任意状态记录（S7-01k 只读；无记录 → None）。"""
+        return self._by_content.get((channel_account_key, sha256))
+
 
 def test_media_preparation_ports_are_runtime_checkable() -> None:
     plan_a = make_plan("sku-a")
@@ -743,6 +761,18 @@ def test_media_preparation_ports_are_runtime_checkable() -> None:
             raise NotImplementedError
 
     assert not isinstance(_MissingSettle(), ch.ChannelMediaUploadRepository)
+
+    class _MissingFindContent:  # noqa: D401 - S7-01k 只读查询为 Port 必带方法
+        def claim(self, **_: object) -> object:  # type: ignore[empty-body]
+            raise NotImplementedError
+
+        def settle(self, **_: object) -> object:  # type: ignore[empty-body]
+            raise NotImplementedError
+
+        def find_ready(self, **_: object) -> object:  # type: ignore[empty-body]
+            raise NotImplementedError
+
+    assert not isinstance(_MissingFindContent(), ch.ChannelMediaUploadRepository)
 
 
 def test_claim_settle_flow_upload_once_and_reuse_ready_cache() -> None:
@@ -1083,3 +1113,203 @@ def test_external_picture_mapping_invariants() -> None:
     plan_a = make_plan("sku-a")
     mapping, _, _ = _mapping(plan_a, assets_for_skus("sku-a"))
     assert dict(mapping.pictures_by_sku)["sku-a"][0] == "PIC-m-sku-a-hero-0"
+
+
+# ---------------------------------------------------------------------------
+# 11. ChannelMediaPreparationStatus（S7-01k 只读汇总 DTO）
+# ---------------------------------------------------------------------------
+
+
+def _status(
+    plan: ch.ListingPlan,
+    *,
+    missing: int = 0,
+    pending: int = 0,
+    ready: int = 0,
+    failed: int = 0,
+    unknown: int = 0,
+    mapping: ch.ExternalPictureMapping | None = None,
+) -> ChannelMediaPreparationStatus:
+    total = missing + pending + ready + failed + unknown
+    return ChannelMediaPreparationStatus(
+        plan_id=plan.plan_id,
+        source_revision_id=plan.source_revision_id,
+        channel_account_key=plan.channel_account_key,
+        total=total,
+        missing=missing,
+        pending=pending,
+        ready=ready,
+        failed=failed,
+        unknown=unknown,
+        mapping=mapping,
+    )
+
+
+def test_preparation_status_all_ready_carries_full_mapping() -> None:
+    plan = make_plan("sku-a", "sku-b")
+    assets = assets_for_skus("sku-a", "sku-b")
+    selection = ch.build_media_selection(plan=plan, assets=assets)
+    mapping = ch.compile_external_picture_mapping(
+        plan=plan, selection=selection, upload_records=ready_records_for(assets)
+    )
+    status = _status(plan, ready=len(assets), mapping=mapping)
+    assert status.overall_ready is True
+    assert status.mapping is mapping
+    assert status.total == len(assets)
+    assert dict(status.counts) == {
+        "missing": 0,
+        "pending": 0,
+        "ready": len(assets),
+        "failed": 0,
+        "unknown": 0,
+    }
+    public = status.to_public()
+    assert public["overall_ready"] is True
+    # 公开输出只含固定计数键与身份/布尔：不回显 media/hash/外部 id/映射。
+    assert set(public) == {
+        "plan_id",
+        "source_revision_id",
+        "channel_account_key",
+        "total",
+        "missing",
+        "pending",
+        "ready",
+        "failed",
+        "unknown",
+        "overall_ready",
+    }
+    assert all(isinstance(public[name], int) for name in ("total", "missing", "ready"))
+
+
+def test_preparation_status_not_ready_has_no_mapping() -> None:
+    plan = make_plan("sku-a")
+    # 未全部就绪（缺一、一张在途）→ overall_ready False、mapping 恒 None。
+    for status in (
+        _status(plan, missing=1, ready=2),
+        _status(plan, pending=1, ready=2),
+        _status(plan, failed=1, ready=2),
+        _status(plan, unknown=1, ready=2),
+    ):
+        assert status.overall_ready is False
+        assert status.mapping is None
+    # 全是进行中/失败/未知也绝不 READY。
+    assert _status(plan, pending=3).overall_ready is False
+    assert _status(plan, failed=3).overall_ready is False
+    assert _status(plan, unknown=3).overall_ready is False
+    assert _status(plan, missing=3).overall_ready is False
+
+
+def test_preparation_status_counts_invariants() -> None:
+    plan = make_plan("sku-a")
+    # total 必须等于五类计数之和（防止漏计/重复计）。
+    with pytest.raises(InvalidArgumentError) as exc:
+        ChannelMediaPreparationStatus(
+            plan_id=plan.plan_id,
+            source_revision_id=plan.source_revision_id,
+            channel_account_key=plan.channel_account_key,
+            total=4,
+            missing=1,
+            pending=0,
+            ready=2,
+            failed=0,
+            unknown=0,
+        )
+    assert exc.value.details["reason"] == "count_mismatch"
+    # 计数必须是严格非负 int（bool/float/负数拒绝）。
+    for overrides in (
+        {"ready": -1},
+        {"ready": 1.5},
+        {"pending": True},
+        {"missing": "1"},
+    ):
+        kwargs = {
+            "plan_id": "plan-1",
+            "source_revision_id": SOURCE_REVISION,
+            "channel_account_key": ACCOUNT,
+            "total": 1,
+            "missing": 0,
+            "pending": 0,
+            "ready": 0,
+            "failed": 0,
+            "unknown": 0,
+        }
+        kwargs.update(overrides)
+        with pytest.raises(InvalidArgumentError):
+            ChannelMediaPreparationStatus(**kwargs)  # type: ignore[arg-type]
+
+
+def test_preparation_status_mapping_correlation_fail_closed() -> None:
+    plan = make_plan("sku-a")
+    assets = assets_for_skus("sku-a")
+    selection = ch.build_media_selection(plan=plan, assets=assets)
+    mapping = ch.compile_external_picture_mapping(
+        plan=plan, selection=selection, upload_records=ready_records_for(assets)
+    )
+    # 全部 READY 却未携带编译映射 → 结构不一致（门禁不可信），fail-closed。
+    with pytest.raises(InvalidArgumentError) as exc:
+        _status(plan, ready=len(assets))
+    assert exc.value.details["reason"] == "ready_without_mapping"
+    # 未全部 READY 却携带编译映射 → 绝不暴露部分映射。
+    with pytest.raises(InvalidArgumentError) as exc:
+        _status(plan, missing=1, ready=len(assets) - 1, mapping=mapping)
+    assert exc.value.details["reason"] == "mapping_without_ready"
+    # mapping 类型漂移。
+    with pytest.raises(InvalidArgumentError) as exc:
+        _status(plan, ready=len(assets), mapping="not-a-mapping")  # type: ignore[arg-type]
+    assert exc.value.details["reason"] == "invalid_type"
+
+
+def test_preparation_status_rejects_foreign_mapping_identity() -> None:
+    plan = make_plan("sku-a")
+    assets = assets_for_skus("sku-a")
+    selection = ch.build_media_selection(plan=plan, assets=assets)
+    foreign_plan = make_plan("sku-a", plan_id="plan-9", account="ml-main-02")
+    foreign = ch.compile_external_picture_mapping(
+        plan=foreign_plan,
+        selection=ch.build_media_selection(plan=foreign_plan, assets=assets),
+        upload_records=ready_records_for(assets, account="ml-main-02"),
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        _status(plan, ready=len(assets), mapping=foreign)
+    assert exc.value.details["reason"] == "mapping_identity_mismatch"
+
+
+def test_preparation_status_is_frozen_and_identity_cleaned() -> None:
+    plan = make_plan("sku-a")
+    status = _status(plan, missing=1, ready=2)
+    with pytest.raises(FrozenInstanceError):
+        status.missing = 0  # type: ignore[misc]
+    # 身份字段清洗（与既有合同 DTO 一致）。
+    raw = ChannelMediaPreparationStatus(
+        plan_id=" plan-1 ",
+        source_revision_id=SOURCE_REVISION,
+        channel_account_key=ACCOUNT,
+        total=0,
+        missing=0,
+        pending=0,
+        ready=0,
+        failed=0,
+        unknown=0,
+    )
+    assert raw.plan_id == "plan-1"
+    assert raw.overall_ready is False
+
+
+def test_preparation_status_public_output_never_echoes_media_identity() -> None:
+    plan = make_plan("sku-a")
+    assets = assets_for_skus("sku-a")
+    selection = ch.build_media_selection(plan=plan, assets=assets)
+    mapping = ch.compile_external_picture_mapping(
+        plan=plan, selection=selection, upload_records=ready_records_for(assets)
+    )
+    status = _status(plan, ready=len(assets), mapping=mapping)
+    public = status.to_public()
+    text = str(public)
+    # 公开结构与 repr 不含 media_id/sha/外部 picture id/失败分类等业务身份回显。
+    for asset in assets:
+        assert asset.media_id not in text
+        assert asset.sha256 not in text
+        assert f"PIC-{asset.media_id}" not in text
+    assert "m-sku-a-hero-0" not in text
+    assert "external" not in text and "failure" not in text and "picture_id" not in text
+    assert "mapping" not in text

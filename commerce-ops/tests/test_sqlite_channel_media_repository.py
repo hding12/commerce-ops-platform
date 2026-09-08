@@ -15,6 +15,9 @@
   非法（READY 缺外部 id/FAILED 缺分类/UNKNOWN 带结果/PENDING 目标）→ 稳定
   InvalidArgument/InvalidStateError 且零写入。
 - find_ready：只返回 READY；缺失/PENDING/FAILED/UNKNOWN → None。
+- find_content（S7-01k 只读）：按 channel_account_key+sha256 读取**任意状态**
+  记录（PENDING/READY/FAILED/UNKNOWN 原样返回，不筛选）；缺失 → None；重建
+  SQLiteDatabase/Repository 后读回相等（刷新持久化）。
 - 时间往返：注入 clock 的 aware UTC 时间经定宽 UTC 文本落库并读回相等；重建
   SQLiteDatabase/Repository 后记录完全相等（刷新持久化）。
 - 并发：双连接同时 claim 同内容 → 单行且两个调用都成功返回同一条 PENDING；
@@ -25,7 +28,8 @@
   ``schema_not_initialized``；DB 写入失败 → 稳定 ConfigurationError
   ``storage_failure``，不解析 SQLite 正文。
 - 不变量/越界：Repository 不提供 update/delete/重试/重置 UNKNOWN 接口（面 =
-  claim/settle/find_ready）；错误 details 只含固定 field/reason，不回显业务值。
+  claim/settle/find_ready/find_content）；错误 details 只含固定 field/reason，
+  不回显业务值。
 
 本文件只用 tmp_path SQLite 与标准库；不读取或写入任何正式 data root / workspace /
 state / secrets / 日志。
@@ -159,10 +163,10 @@ def test_repository_implements_frozen_runtime_protocol(db_path) -> None:
     assert isinstance(repo, ch.ChannelMediaUploadRepository)
 
 
-def test_repository_exposes_only_claim_settle_find_ready(db_path) -> None:
+def test_repository_exposes_only_claim_settle_find_ready_find_content(db_path) -> None:
     repo = make_repo(db_path)
     public = {name for name in dir(repo) if not name.startswith("_")}
-    assert {"claim", "settle", "find_ready"} <= public
+    assert {"claim", "settle", "find_ready", "find_content"} <= public
     # 不提供 update/delete/重试/重置接口（自动重试禁止）。
     assert not {"update", "delete", "retry", "reset", "unclaim"} & public
 
@@ -470,6 +474,82 @@ def test_find_ready_only_returns_ready(db_path) -> None:
     assert repo.find_ready(channel_account_key=ACCOUNT, sha256=_HEX64_OTHER) is None
 
 
+# ---------------------------------------------------------------- find_content
+
+
+def test_find_content_reads_any_state_and_missing_is_none(db_path) -> None:
+    clock = _Clock(1)
+    repo = make_repo(db_path, clock=clock)
+    # 缺失 → None（不区分状态，只按内容键）。
+    assert repo.find_content(channel_account_key=ACCOUNT, sha256=_HEX64) is None
+    pending = claim(repo)
+    # PENDING → 命中且等于 claim 返回记录（find_ready 仍为 None）。
+    assert repo.find_content(channel_account_key=ACCOUNT, sha256=_HEX64) == pending
+    assert repo.find_ready(channel_account_key=ACCOUNT, sha256=_HEX64) is None
+    # FAILED/UNKNOWN → 原样返回终态记录（不筛选）。
+    clock.advance(1)
+    failed_pending = repo.claim(
+        upload_id="upl-f",
+        channel_account_key=ACCOUNT,
+        media_id=MEDIA_A,
+        sha256=_HEX64_OTHER,
+    )
+    failed = repo.settle(
+        upload_id=failed_pending.upload_id,
+        status=UploadStatus.FAILED,
+        failure_kind=ch.UploadFailureKind.INVALID_MEDIA,
+    )
+    assert repo.find_content(channel_account_key=ACCOUNT, sha256=_HEX64_OTHER) == failed
+    assert failed.status is UploadStatus.FAILED
+    # 内容键不含账号 → None（异账号/异 hash 都不是该记录）。
+    assert repo.find_content(channel_account_key="acct-2", sha256=_HEX64_OTHER) is None
+    assert repo.find_content(channel_account_key=ACCOUNT, sha256=_HEX64) is not None
+
+
+def test_find_content_returns_ready_and_refreshed_equal_records(db_path) -> None:
+    clock = _Clock(1)
+    repo_a = make_repo(db_path, clock=clock)
+    pending = claim(repo_a)
+    clock.advance(5)
+    ready = settle_ready(repo_a, pending)
+    # 任意状态读取命中 READY（与 find_ready 结果一致）。
+    assert repo_a.find_content(channel_account_key=ACCOUNT, sha256=_HEX64) == ready
+    # 全新 SQLiteDatabase + Repository（同一文件）：读回完全相等（刷新持久化）。
+    repo_b = make_repo(db_path)
+    replayed = repo_b.find_content(channel_account_key=ACCOUNT, sha256=_HEX64)
+    assert replayed == ready
+    assert replayed is not None
+    assert replayed.status is UploadStatus.READY
+    assert replayed.external_picture_id == "PIC-m-1"
+    assert replayed.created_at.utcoffset() == dt.timedelta(0)
+
+
+def test_find_content_corrupt_row_and_schema_fail_closed(db_path) -> None:
+    repo = make_repo(db_path)
+    claim(repo)
+    # 绕过 Repository 写入解码失败的行（坏时间文本）→ 严格解码 fail-closed。
+    conn = _raw(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO channel_media_uploads (upload_id, channel_account_key,"
+            " media_id, sha256, status, created_at, updated_at,"
+            " external_picture_id, failure_kind)"
+            " VALUES ('upl-corrupt', 'acct-1', 'm-sku-a-hero', '"
+            + _HEX64_OTHER
+            + "', 'pending', 'ZZZ-not-a-time-1', 'ZZZ-not-a-time-2', NULL, NULL)"
+        )
+    finally:
+        conn.close()
+    with pytest.raises(ConfigurationError) as exc:
+        repo.find_content(channel_account_key=ACCOUNT, sha256=_HEX64_OTHER)
+    assert exc.value.details["reason"] == "corrupt_stored_record"
+    # 未迁移库 → schema_not_initialized（不泄漏 'no such table' 细节）。
+    unmigrated = SQLiteChannelMediaUploadRepository(SQLiteDatabase(db_path + ".fresh"))
+    with pytest.raises(ConfigurationError) as exc:
+        unmigrated.find_content(channel_account_key=ACCOUNT, sha256=_HEX64)
+    assert exc.value.details["reason"] == "schema_not_initialized"
+
+
 # ---------------------------------------------------------------- 时间/持久化往返
 
 
@@ -701,6 +781,7 @@ def test_storage_failure_maps_to_stable_error(db_path) -> None:
     for operation in (
         lambda: claim(repo),
         lambda: repo.find_ready(channel_account_key=ACCOUNT, sha256=_HEX64),
+        lambda: repo.find_content(channel_account_key=ACCOUNT, sha256=_HEX64),
     ):
         with pytest.raises(ConfigurationError) as exc:
             operation()
