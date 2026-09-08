@@ -36,12 +36,12 @@
   自动装配真实 bundle。
 - **CSRF 默认来源（S7-01v）**：``csrf_secret`` 与 ``csrf_secret_provider`` 都未
   显式注入时，生产默认 provider 只读取 ``<COMMERCE_OPS_SECRETS_ROOT>/web/
-  csrf.secret``（lstat 必须为非符号链接普通文件、内容达到 ``CSRF_SECRET_MIN_``
-  ``BYTES`` 安全最小长度、权限不允许组写/其它读写；任何失败错误安全且不回显
-  路径或内容，缺文件 → ``csrf_secret_required``，形态/权限/长度不安全 →
-  ``csrf_secret_invalid``）。该受控文件由 ``deploy install/apply`` 幂等原子
-  ensure（S7-01v）；**显式注入 ``csrf_secret``/``csrf_secret_provider`` 时注入
-  优先且绝不读取文件**。禁止 fake、固定 secret、弱默认或静默关闭服务组。
+  csrf.secret``（``os.open(..., O_NOFOLLOW)`` 打开后在同一 fd 上复核：非符号
+  链接普通文件、内容长度在安全上下限内、权限不允许组写/其它读写；任何失败错误
+  安全且不回显路径或内容，缺文件 → ``csrf_secret_required``，形态/权限/长度不
+  安全 → ``csrf_secret_invalid``）。该受控文件由 ``deploy install/apply`` 幂等
+  原子 ensure（S7-01v）；**显式注入 ``csrf_secret``/``csrf_secret_provider`` 时
+  注入优先且绝不读取文件**。禁止 fake、固定 secret、弱默认或静默关闭服务组。
 - **注入缝（app/runtime/server）**：``serve``/``dispatch`` 提供窄注入关键字——
   ``csrf_secret`` / ``csrf_secret_provider`` / ``allowed_hosts`` /
   ``trusted_proxy_hosts`` / ``clock`` / 四组服务 bundle（intake/media/inventory/
@@ -66,6 +66,7 @@ import argparse
 import errno
 import functools
 import os
+import stat
 import sys
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
@@ -244,35 +245,56 @@ def resolve_env_allowed_hosts(
 def read_production_csrf_secret(config: RuntimeConfig) -> bytes:
     """生产默认 CSRF 值：只读 ``<COMMERCE_OPS_SECRETS_ROOT>/web/csrf.secret``。
 
-    安全约束（S7-01v，策略实现在 ``deploy_assets.check_csrf_secret_file``）：
-    lstat 必须为非符号链接普通文件；内容长度 ≥ ``CSRF_SECRET_MIN_BYTES``；
-    权限不允许组写或其它读写。任何失败 fail-closed 且公开信息**不回显路径或
-    内容**：文件缺失 → ``csrf_secret_required``；符号链接/目录/弱权限/过短/
-    不可读 → ``csrf_secret_invalid``。本函数只被 ``serve`` 在 ``csrf_secret`` 与
-    ``csrf_secret_provider`` 都未显式注入时调用；显式注入优先且绝不读文件。
+    防替换（TOCTOU）语义（S7-01v 返修）：以 ``os.open(path, O_RDONLY|O_NOFOLLOW)``
+    （O_NOFOLLOW 平台可用时必定使用）打开目标后，在**同一 fd** 上 ``os.fstat``
+    复核——普通文件、权限不允许组写或其它读写、长度落在
+    ``[CSRF_SECRET_MIN_BYTES, CSRF_SECRET_MAX_BYTES]``，随后从该 fd 限长读取；
+    fd 一律在 ``finally`` 中关闭。任何替换/不安全形态（符号链接 ELOOP、目录、
+    弱权限、过短、过长、读取失败）稳定 ``configuration_error``/``csrf_secret_``
+    ``invalid``；文件缺失 → ``csrf_secret_required``；公开信息**不回显路径或内容**。
+    本函数只被 ``serve`` 在 ``csrf_secret`` 与 ``csrf_secret_provider`` 都未显式
+    注入时调用；显式注入优先且绝不读文件。
     """
     path = deploy_assets.csrf_secret_path(config.secrets_root)
+    flags = os.O_RDONLY | int(getattr(os, "O_NOFOLLOW", 0))
     try:
-        deploy_assets.check_csrf_secret_file(path)
-    except ConfigurationError as exc:
-        if exc.details.get("reason") == deploy_assets.REASON_CSRF_SECRET_MISSING:
-            raise ConfigurationError(
-                "web serve 需要可用的 CSRF secret（secrets 根下受管 CSRF 文件"
-                "当前缺失；请先执行 commerce-ops deploy install/apply 生成）",
-                details={"reason": _REASON_CSRF_REQUIRED},
-            ) from None
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise ConfigurationError(
+            "web serve 需要可用的 CSRF secret（secrets 根下受管 CSRF 文件"
+            "当前缺失；请先执行 commerce-ops deploy install/apply 生成）",
+            details={"reason": _REASON_CSRF_REQUIRED},
+        ) from None
+    except OSError:
+        # ELOOP（最终节点为符号链接）/ EACCES 等一律不安全形态
         raise ConfigurationError(
             "CSRF secret 文件形态/权限/长度不安全，拒绝启动",
             details={"reason": _REASON_CSRF_FILE_UNSAFE},
         ) from None
     try:
-        with open(path, "rb") as handle:
-            data = handle.read()
-    except OSError:
-        raise ConfigurationError(
-            "CSRF secret 文件不可读，拒绝启动",
-            details={"reason": _REASON_CSRF_FILE_UNSAFE},
-        ) from None
+        info = os.fstat(fd)
+        mode = stat.S_IMODE(info.st_mode)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or bool(mode & (stat.S_IWGRP | stat.S_IROTH | stat.S_IWOTH))
+            or info.st_size < deploy_assets.CSRF_SECRET_MIN_BYTES
+            or info.st_size > deploy_assets.CSRF_SECRET_MAX_BYTES
+        ):
+            raise ConfigurationError(
+                "CSRF secret 文件形态/权限/长度不安全，拒绝启动",
+                details={"reason": _REASON_CSRF_FILE_UNSAFE},
+            )
+        remaining = int(info.st_size)
+        chunks: list[bytes] = []
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break  # 防御：EOF 早于预期 → 下方长度复核兜底
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
     if len(data) < deploy_assets.CSRF_SECRET_MIN_BYTES:
         raise ConfigurationError(
             "CSRF secret 内容过短（未达到安全最小长度）",

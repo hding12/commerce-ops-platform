@@ -686,6 +686,29 @@ def test_install_creates_csrf_secret_managed_file(
     assert "csrf.secret" not in out and str(csrf) not in out
 
 
+def test_install_creates_service_account_before_first_group_chown(
+    tmp_path: Path, fake_caddy: Path, release1: Path
+) -> None:
+    """反例（S7-01v 返修）：首次全新安装时专用账号/组必须先于任何
+    ``apply_ownership(group=commerce-ops)`` 创建，否则 root 下 chgrp 会因组不存在
+    失败。FakeRunner 记录调用顺序：create_service_account 必须位于首次组归属之前。"""
+    env_file, roots, runner = make_env(tmp_path, fake_caddy)
+    ctx = m.DeployContext(roots=roots, runner=runner, out=io.StringIO())
+    rc = run(ctx, "install", release_dir=str(release1), env_file=str(env_file))
+    assert rc == 0
+    calls = list(runner.calls)
+    account_index = calls.index(("create_service_account", "commerce-ops"))
+    first_group_ownership = next(
+        i
+        for i, c in enumerate(calls)
+        if c[0] == "apply_ownership" and len(c) >= 3 and c[2] == "commerce-ops"
+    )
+    assert account_index < first_group_ownership
+    # 账号创建在 csrf ensure 的 chown 之前，且 ensure 只发生在写阶段（非 dry-run）
+    csrf = _csrf_file(roots)
+    assert csrf.is_file() and _stat_mode(csrf) == 0o640
+
+
 def test_install_noop_does_not_touch_existing_csrf(
     tmp_path: Path, fake_caddy: Path, release1: Path
 ) -> None:
@@ -787,13 +810,15 @@ def test_install_fails_closed_on_short_csrf_before_any_write(
         run(ctx, "install", release_dir=str(release1), env_file=str(env_file))
     _assert_csrf_unsafe_config_error(err.value)
     assert csrf.read_bytes() == b"short"  # 绝不轮换/覆盖
-    # fail-closed：未写 env/状态/release，零系统动作（测试自建 secrets 父目录除外）
+    # fail-closed：账号创建先于 ensure（幂等且无害），但 secret 未写/未 chown，
+    # env/状态/release 未落盘，零系统动作（测试自建 secrets 父目录除外）
     config_root = Path(roots.config_root)
+    assert runner.calls == [("create_service_account", "commerce-ops")]
+    assert not any(c[0] == "apply_ownership" for c in runner.calls)
+    assert runner.sys_calls() == []
     assert not (config_root / "commerce-ops.env").exists()
     assert not (config_root / "deployed-version.json").exists()
     assert not Path(roots.release_root).exists()
-    assert runner.calls == []
-    assert runner.sys_calls() == []
 
 
 def test_dry_run_install_never_creates_csrf(

@@ -1543,10 +1543,12 @@ def cmd_install(
         return int(0)
 
     # —— 写阶段 ——
-    # CSRF secret 幂等 ensure 最先执行：不安全/写入失败时零写入、零系统动作 fail-closed。
-    _ensure_csrf_secret(ctx)
+    # 先确保专用服务账号/组存在（apply_ownership 需要 root:commerce-ops 中的组），
+    # 再对 CSRF secret 做幂等原子 ensure：不安全/写入失败时 fail-closed（不轮换、
+    # 不覆盖、不产生备份/系统动作），账号创建幂等无副作用。dry-run 不进入写阶段。
     if not ctx.runner.user_exists(SERVICE_USER):
         ctx.runner.create_service_account(SERVICE_USER, SERVICE_GROUP)
+    _ensure_csrf_secret(ctx)
     _ensure_deploy_directories(ctx, create_secrets_container=True)
     staging: str | None = None
     previous: str | None = None
@@ -1763,7 +1765,11 @@ def cmd_apply(ctx: DeployContext, *, dry_run: bool) -> int:
         _line(ctx, "-- 结束（dry-run，未执行任何写操作）--")
         return int(0)
 
-    # CSRF secret 幂等 ensure 先于备份/落盘：失败 fail-closed（配置错误），不产生备份/回滚噪音。
+    # CSRF secret 幂等 ensure 先于备份/落盘：失败 fail-closed（配置错误），不产生
+    # 备份/回滚噪音。ensure 内 apply_ownership 需要 root:commerce-ops 组已存在，
+    # 故先保证专用服务账号（幂等；install 已建时零动作）。
+    if not ctx.runner.user_exists(SERVICE_USER):
+        ctx.runner.create_service_account(SERVICE_USER, SERVICE_GROUP)
     _ensure_csrf_secret(ctx)
     snapshot = take_config_snapshot(ctx)
     backup_dir = _backup_dir_for(ctx)

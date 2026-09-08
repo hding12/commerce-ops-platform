@@ -40,6 +40,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import os
 import re
 import stat as stat_module
@@ -84,6 +85,11 @@ CSRF_SECRET_REL: tuple[str, str] = ("web", "csrf.secret")
 #: CSRF secret 内容最小安全长度（字节；读取侧与部署 ensure 共用同一策略）。
 #: 文件内容低于该长度即视为不可信（fail-closed）。
 CSRF_SECRET_MIN_BYTES = 32
+
+#: CSRF secret 内容最大安全长度（字节；S7-01v 返修）。防止异常膨胀/替换为大文件：
+#: 读取侧在同一 fd 上按该上限复核并限长读取；部署 ensure 对已存在文件同样拒绝
+#: 超限（fail-closed，绝不轮换）。
+CSRF_SECRET_MAX_BYTES = 4096
 
 #: 部署 ensure 首次生成时写入的高熵字节数（Python ``secrets.token_bytes``；
 #: 超出最小长度留足余量）。
@@ -489,13 +495,16 @@ def parse_env_text(text: str) -> dict[str, str]:
 #
 # - 域名：ASCII 字母/数字/连字符标签（点分；单标签也允许），大小写不敏感；
 # - IPv4：点分十进制四段（每段 0–255）；
-# - 方括号 IPv6：``[::1]`` / ``[2001:db8::1]`` 形态（禁止未括 IPv6 裸写）。
+# - 方括号 IPv6：``[::1]`` / ``[2001:db8::1]`` 形态（禁止未括 IPv6 裸写）；内容经
+#   标准库 ``ipaddress.IPv6Address`` 做**语义校验**，规范化统一为压缩小写形式
+#   （如展开/压缩等价写法折叠为同一 canonical，命中重复歧义拒绝）。
 #
 # 一律拒绝：控制字符、空白（条目内）、scheme（``://``）、path（``/``）、
-# query（``?``）、fragment（``#``）、通配符（``*``）、空条目，以及规范化后
-# 重复/歧义的条目（大小写折叠后相同视为重复）。规范化 = 去首尾空白 +
-# 小写（IPv6 十六进制一并小写）+ 端口归一为十进制。空/全空白输入返回空元组
-# （部署 env 允许留空，运行时 web serve 对空 allowlist 另行 fail-closed）。
+# query（``?``）、fragment（``#``）、通配符（``*``）、空条目、非法 IPv6
+# （如 ``[::::]``），以及规范化后重复/歧义的条目（大小写折叠/IPv6 语义等价后
+# 相同视为重复）。规范化 = 去首尾空白 + 域名/IPv4 小写 + IPv6 语义压缩 + 端口
+# 归一为十进制。空/全空白输入返回空元组（部署 env 允许留空，运行时 web serve
+# 对空 allowlist 另行 fail-closed）。
 
 # 域名标签：字母/数字开头结尾，中间可含连字符，单标签 1–63 字符（整体点分）
 _HOSTNAME_RE = re.compile(
@@ -503,7 +512,6 @@ _HOSTNAME_RE = re.compile(
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
 )
 _IPV4_RE = re.compile(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}")
-_IPV6_INNER_RE = re.compile(r"[0-9A-Fa-f:]+(?::[0-9A-Fa-f]+)*")
 _PORT_RE = re.compile(r"[0-9]{1,5}")
 
 # Host 条目内允许的全部字符（用于快速拒绝控制字符与其它不可见形态）
@@ -556,18 +564,23 @@ def _canonical_host_entry(raw: str) -> str:
     port: str | None = None
     host_part: str = entry
     if entry.startswith("["):
-        match = re.fullmatch(r"\[([0-9A-Fa-f:]+)\](?::([0-9]{1,5}))?", entry)
+        match = re.fullmatch(r"\[([^\[\]]+)\](?::([0-9]{1,5}))?", entry)
         if not match:
             raise _config("Host IPv6 方括号形态非法", reason=REASON_ALLOWED_HOST_INVALID)
         inner = match.group(1)
         port_text = match.group(2)
-        if not _IPV6_INNER_RE.fullmatch(inner) or ":" not in inner:
-            raise _config("Host IPv6 方括号内容非法", reason=REASON_ALLOWED_HOST_INVALID)
+        try:
+            address = ipaddress.IPv6Address(inner)
+        except ValueError:
+            raise _config(
+                "Host IPv6 地址非法", reason=REASON_ALLOWED_HOST_INVALID
+            ) from None
         if port_text is not None:
-            port = str(int(port_text))
-            if not 1 <= int(port) <= 65535:
+            port_value = int(port_text)
+            if not 1 <= port_value <= 65535:
                 raise _config("Host 端口必须为 1–65535 整数", reason=REASON_ALLOWED_HOST_INVALID)
-        host_canonical = f"[{inner.lower()}]"
+            port = str(port_value)
+        host_canonical = f"[{address.compressed}]"
         return host_canonical if port is None else f"{host_canonical}:{port}"
     host_part, port = _parse_host_port(entry)
     if _IPV4_RE.fullmatch(host_part):
@@ -931,8 +944,9 @@ def check_csrf_secret_file(path: str | os.PathLike[str]) -> int:
 
     - 文件缺失 → ``ConfigurationError``/``csrf_secret_missing``（调用方决定创建）；
     - 符号链接 / 非普通文件 / 权限允许组写或其它读写 / 长度低于
-      ``CSRF_SECRET_MIN_BYTES`` / 其它不可读 → ``ConfigurationError`` /
-      ``csrf_secret_unsafe``（fail-closed，**绝不轮换或覆盖**）；
+      ``CSRF_SECRET_MIN_BYTES`` 或高于 ``CSRF_SECRET_MAX_BYTES`` / 其它不可读
+      → ``ConfigurationError`` / ``csrf_secret_unsafe``（fail-closed，**绝不轮换
+      或覆盖**）；
     - 公开错误不回显路径或内容。
     """
     target = os.path.abspath(os.fspath(path))
@@ -960,6 +974,11 @@ def check_csrf_secret_file(path: str | os.PathLike[str]) -> int:
     if info.st_size < CSRF_SECRET_MIN_BYTES:
         raise _config(
             "CSRF secret 内容过短（未达到安全最小长度）",
+            reason=REASON_CSRF_SECRET_UNSAFE,
+        )
+    if info.st_size > CSRF_SECRET_MAX_BYTES:
+        raise _config(
+            "CSRF secret 内容过长（超过安全最大长度）",
             reason=REASON_CSRF_SECRET_UNSAFE,
         )
     return int(info.st_size)

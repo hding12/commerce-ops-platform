@@ -627,6 +627,77 @@ def test_production_csrf_symlink_directory_short_fail_closed(tmp_path) -> None:
     assert exc.value.details["reason"] == "csrf_secret_invalid"
 
 
+def test_production_csrf_oversized_rejected(tmp_path) -> None:
+    """内容超过安全最大长度 → fail-closed（csrf_secret_invalid），不回显路径。"""
+    from commerce_ops.cli import deploy_assets as _da
+
+    config = _config(tmp_path)
+    _write_csrf_secret(config, size=_da.CSRF_SECRET_MAX_BYTES + 1)
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.read_production_csrf_secret(config)
+    assert exc.value.details["reason"] == "csrf_secret_invalid"
+    assert config.secrets_root not in f"{exc.value}"
+
+
+def test_csrf_read_rejects_swap_to_symlink_between_open_and_fstat(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TOCTOU 反例：旧实现 lstat 校验与 open 之间存在替换窗口。新实现以
+    ``os.open(O_NOFOLLOW)`` + 同一 fd 复核：在 open 前一刻把目标替换为符号链接
+    （指向另一个合法 secret）也必须稳定 ``csrf_secret_invalid``，绝不跟随读取。"""
+    config = _config(tmp_path)
+    path = _write_csrf_secret(config)  # 初始为普通 48B 文件（旧实现 lstat 会通过）
+    real_open = os.open
+    swapped = False
+
+    def racing_open(target: str, flags: int, *args: object) -> int:
+        nonlocal swapped
+        if not swapped and os.path.abspath(target) == os.path.abspath(path):
+            swapped = True
+            os.unlink(path)
+            other = path + ".other"
+            with open(other, "wb") as handle:
+                handle.write(b"o" * 48)
+            os.chmod(other, 0o600)
+            os.symlink(other, path)
+        return real_open(target, flags, *args)
+
+    monkeypatch.setattr(os, "open", racing_open)
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.read_production_csrf_secret(config)
+    assert exc.value.details["reason"] == "csrf_secret_invalid"
+    assert swapped
+    # 文件保持符号链接原样（未读/未改）
+    assert os.path.islink(path)
+
+
+def test_csrf_read_swap_to_different_regular_file_still_verified(tmp_path, monkeypatch) -> None:
+    """同一 fd 复核反例：open 前把文件替换为另一个**普通但超长/弱权限**的文件，
+    fstat 必须基于被打开的那个 inode 拒绝（而非路径上的新状态）。"""
+    config = _config(tmp_path)
+    path = _write_csrf_secret(config)
+    real_open = os.open
+    swapped = False
+
+    def racing_open(target: str, flags: int, *args: object) -> int:
+        nonlocal swapped
+        if not swapped and os.path.abspath(target) == os.path.abspath(path):
+            swapped = True
+            os.unlink(path)
+            other = path + ".other"
+            with open(other, "wb") as handle:
+                handle.write(b"x" * 5000)  # 超过安全最大长度
+            os.chmod(other, 0o666)  # 且弱权限
+            os.replace(other, path)
+        return real_open(target, flags, *args)
+
+    monkeypatch.setattr(os, "open", racing_open)
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.read_production_csrf_secret(config)
+    assert exc.value.details["reason"] == "csrf_secret_invalid"
+    assert swapped
+
+
 def test_production_default_csrf_file_reaches_groups_gate(tmp_path) -> None:
     """生产缺省（无 seams）且 CSRF 文件合法：读文件成功后进入组门禁
     （intake/channel 未注入 → unavailable_dependencies，证明文件已被接受）。"""

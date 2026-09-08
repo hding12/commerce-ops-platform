@@ -299,6 +299,12 @@ def test_allowed_hosts_valid_forms_canonicalized() -> None:
     assert m.parse_allowed_hosts_text("127.0.0.1:09000") == ("127.0.0.1:9000",)
     assert m.parse_allowed_hosts_text("[::1]") == ("[::1]",)
     assert m.parse_allowed_hosts_text("[2001:Db8::1]:8443") == ("[2001:db8::1]:8443",)
+    # IPv6 语义校验：展开/压缩等价写法 → 统一压缩小写 canonical
+    assert m.parse_allowed_hosts_text("[2001:0DB8:0:0:0:0:0:1]") == ("[2001:db8::1]",)
+    assert m.parse_allowed_hosts_text("[0:0:0:0:0:0:0:1]") == ("[::1]",)
+    assert m.parse_allowed_hosts_text("[0000:0000:0000:0000:0000:0000:0000:0001]:8080") == (
+        "[::1]:8080",
+    )
     assert m.parse_allowed_hosts_text("a.example.com, b.example.com") == (
         "a.example.com",
         "b.example.com",
@@ -343,6 +349,13 @@ def test_allowed_hosts_blank_returns_empty() -> None:
         "bad-.example.com",          # 标签连字符结尾
         "exa_mple.com",              # 下划线
         "user@example.com",          # userinfo
+        "[::::]",                    # IPv6 无效（空组/纯冒号）
+        "[:::]",                     # IPv6 无效
+        "[1:2]",                     # IPv6 组数不足（无 :: 压缩）
+        "[1:2:3:4:5:6:7:8:9]",       # IPv6 组数超限
+        "[12345::]",                 # IPv6 hextet 超过 4 位
+        "[::1:]",                    # IPv6 尾随冒号
+        "[2001:db8::1::2]",          # IPv6 双压缩歧义
     ],
 )
 def test_allowed_hosts_invalid_forms_rejected(bad: str) -> None:
@@ -367,6 +380,32 @@ def test_allowed_hosts_ambiguous_duplicates_rejected(dup: str) -> None:
         m.parse_allowed_hosts_text(dup)
     assert err.value.details["reason"] == m.REASON_ALLOWED_HOST_DUPLICATE
     assert dup not in err.value.message
+
+
+@pytest.mark.parametrize(
+    "dup",
+    [
+        "[::1],[0:0:0:0:0:0:0:1]",                 # 压缩/展开语义等价
+        "[2001:db8::1],[2001:0db8:0000:0000:0000:0000:0000:0001]",
+        "[::ffff:192.168.1.1],[0:0:0:0:0:ffff:c0a8:101]",
+        "[::1]:8000,[0:0:0:0:0:0:0:1]:8000",
+    ],
+)
+def test_allowed_hosts_ipv6_semantic_equivalence_duplicates_rejected(dup: str) -> None:
+    """S7-01v 返修：IPv6 语义等价（压缩/展开/大小写/尾缀点分）折叠后视为重复歧义。"""
+    with pytest.raises(ConfigurationError) as err:
+        m.parse_allowed_hosts_text(dup)
+    assert err.value.details["reason"] == m.REASON_ALLOWED_HOST_DUPLICATE
+    assert dup not in err.value.message
+
+
+def test_allowed_hosts_ipv6_semantically_distinct_are_not_duplicates() -> None:
+    # 语义不同（不同地址/不同端口）不是歧义
+    assert m.parse_allowed_hosts_text("[::1],[::2]") == ("[::1]", "[::2]")
+    assert m.parse_allowed_hosts_text("[::1]:8000,[::1]:9000") == (
+        "[::1]:8000",
+        "[::1]:9000",
+    )
 
 
 def test_allowed_hosts_distinct_port_forms_are_not_duplicates() -> None:
@@ -476,9 +515,19 @@ def test_csrf_secret_short_content_rejected(tmp_path: Path) -> None:
     assert str(target) not in err.value.message  # 不回显路径
 
 
+def test_csrf_secret_oversized_content_rejected(tmp_path: Path) -> None:
+    target = _csrf_ok(tmp_path)
+    target.write_bytes(b"x" * (m.CSRF_SECRET_MAX_BYTES + 1))
+    with pytest.raises(ConfigurationError) as err:
+        m.check_csrf_secret_file(str(target))
+    _assert_config_error(err.value, m.REASON_CSRF_SECRET_UNSAFE)
+    assert str(target) not in err.value.message
+
+
 def test_csrf_min_length_policy_frozen() -> None:
-    # 冻结：默认生成 48 字节高熵（>= 最小 32），两端共用同一策略常量
+    # 冻结：默认生成 48 字节高熵（>= 最小 32）；两端共用同一策略常量
     assert m.CSRF_SECRET_GENERATED_BYTES >= m.CSRF_SECRET_MIN_BYTES >= 32
+    assert m.CSRF_SECRET_MAX_BYTES > m.CSRF_SECRET_GENERATED_BYTES
     assert m.CSRF_SECRET_REL == ("web", "csrf.secret")
     assert m.DEFAULT_CSRF_SECRET_FILE == os.path.join(
         m.DEFAULT_SECRETS_ROOT, "web", "csrf.secret"
