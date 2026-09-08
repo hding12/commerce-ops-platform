@@ -1,0 +1,35 @@
+{
+  "task_id": "2026-09-08-ads-cli-facts-api",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-ads-cli-facts-api",
+  "objective": "仅重构当前 mercado-ops CLI 的 Product Ads HTTP 适配器：实现官方 Product Ads v2 的 Campaign DAILY、Campaign 下单日 Ad Group metrics、Ad Group 下单日 Ads/Items facts，完善分页、90 天闭区间拆窗、请求审计和 raw response hash。不得修改 Commerce Ops Platform V2、CLI 编排或事实解释逻辑。先读取根 AGENTS.md、mercado-ops/AGENTS.md 和已批准的 Ads v2 设计/计划。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "mercado-ops/tool-src/src/mercado_ops/meli/ads_api.py",
+    "mercado-ops/tool-src/tests/test_ads_api.py",
+    "mercado-ops/tool-src/tests/fixtures/ads/**"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/**",
+    "product-core/**",
+    "mercado-ops/tool-src/src/mercado_ops/core/**",
+    "mercado-ops/tool-src/src/mercado_ops/cli/**",
+    "mercado-ops/workspace/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "cd mercado-ops/tool-src && PYTHONPATH=src python3 -m pytest -q tests/test_ads_api.py tests/test_api_client_response.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "advertiser discovery 继续使用 Api-Version 1；所有当前 Product Ads 请求使用 Api-Version 2，不调用 deprecated Ads Metrics endpoint。",
+    "Campaign DAILY 显式发送 aggregation_type=DAILY；Campaign Ad Group metrics 和 Ad Group Ads 支持单日事实请求，空 results 保持为空。",
+    "每个请求审计包含稳定 request_id、UTC 请求/响应时间、api_version、path、脱敏 query、日期、aggregation、metrics、filters、分页、HTTP 状态、结果数量/空标志、retry_count、compatibility_fallback 和 raw_response_hash；不包含 token/header。",
+    "分页未完整、重复页或非法 paging 必须 fail-closed；大于 90 天的闭区间可确定性拆窗且不重叠、不静默截断。",
+    "只提交 allowlist 文件，测试全离线，不读取真实 workspace/state/secrets，不调用真实 API。"
+  ]
+}
