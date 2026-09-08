@@ -590,8 +590,8 @@ class CommandRunner:
     """
 
     def __init__(self) -> None:
-        self._systemctl = _tool_path(ENV_SYSTEMCTL, "systemctl")
-        self._journalctl = _tool_path(ENV_JOURNALCTL, "journalctl")
+        self._systemctl_bin = _tool_path(ENV_SYSTEMCTL, "systemctl")
+        self._journalctl_bin = _tool_path(ENV_JOURNALCTL, "journalctl")
 
     # ---- 门禁 ------------------------------------------------------------
 
@@ -704,22 +704,22 @@ class CommandRunner:
 
     # ---- systemd ---------------------------------------------------------
 
-    def _systemctl(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def _run_systemctl(self, *args: str) -> subprocess.CompletedProcess[str]:
         return self._run(
-            [self._systemctl, *args],
+            [self._systemctl_bin, *args],
             action_reason=REASON_SYSTEM_ACTION_FAILED,
             check=False,
         )
 
     def unit_exists(self, name: str) -> bool:
-        return self._systemctl("cat", name).returncode == 0
+        return self._run_systemctl("cat", name).returncode == 0
 
     def unit_enabled(self, name: str) -> bool:
-        result = self._systemctl("is-enabled", name)
+        result = self._run_systemctl("is-enabled", name)
         return result.returncode == 0 and result.stdout.strip() != "disabled"
 
     def unit_active(self, name: str) -> bool:
-        result = self._systemctl("is-active", name)
+        result = self._run_systemctl("is-active", name)
         return result.returncode == 0 and result.stdout.strip() == "active"
 
     def _require_root_mutation(self, verb: str) -> None:
@@ -727,30 +727,30 @@ class CommandRunner:
 
     def daemon_reload(self) -> None:
         self._require_root_mutation("daemon-reload")
-        if self._systemctl("daemon-reload").returncode != 0:
+        if self._run_systemctl("daemon-reload").returncode != 0:
             raise _state("daemon-reload 失败", reason=REASON_SYSTEM_ACTION_FAILED)
 
     def enable_unit(self, name: str) -> None:
         self._require_root_mutation("enable")
-        if self._systemctl("enable", name).returncode != 0:
+        if self._run_systemctl("enable", name).returncode != 0:
             raise _state("enable 失败", reason=REASON_SYSTEM_ACTION_FAILED)
 
     def start_unit(self, name: str) -> None:
         self._require_root_mutation("start")
-        if self._systemctl("start", name).returncode != 0:
+        if self._run_systemctl("start", name).returncode != 0:
             raise _state("start 失败", reason=REASON_SYSTEM_ACTION_FAILED)
 
     def stop_unit(self, name: str) -> None:
         self._require_root_mutation("stop")
-        self._systemctl("stop", name)
+        self._run_systemctl("stop", name)
 
     def disable_unit(self, name: str) -> None:
         self._require_root_mutation("disable")
-        self._systemctl("disable", name)
+        self._run_systemctl("disable", name)
 
     def restart_unit(self, name: str) -> None:
         self._require_root_mutation("restart")
-        if self._systemctl("restart", name).returncode != 0:
+        if self._run_systemctl("restart", name).returncode != 0:
             raise _state("restart 失败", reason=REASON_SYSTEM_ACTION_FAILED)
 
     # ---- caddy / 日志 ----------------------------------------------------
@@ -769,7 +769,7 @@ class CommandRunner:
         self, unit_name: str, *, tail: int, follow: bool
     ) -> Iterable[str]:
         argv = [
-            self._journalctl,
+            self._journalctl_bin,
             "-u",
             unit_name,
             "-n",

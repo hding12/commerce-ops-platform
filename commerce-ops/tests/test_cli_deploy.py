@@ -1112,3 +1112,105 @@ def test_command_runner_is_never_required_in_tests() -> None:
     command = m.make_deploy_command(runner=FakeRunner(), prefix="/tmp/never-created")
     registrar.register(command)
     assert command.name == "deploy"
+
+
+# ---------------------------------------------------------------------------
+# J. 生产 CommandRunner 定向测试（mock subprocess；绝不执行真实 systemctl）
+# ---------------------------------------------------------------------------
+
+
+def _completed(argv: list[str], rc: int, stdout: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(
+        args=argv, returncode=rc, stdout=stdout, stderr=""
+    )
+
+
+def _make_command_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> tuple[m.CommandRunner, Path, list[list[str]]]:
+    """构造 CommandRunner：systemctl/journalctl 指向 tmp 假路径 + mock subprocess.run。
+
+    返回 (runner, 假 systemctl 路径, 记录 argv 的列表)。本测试不调用真实二进制。
+    """
+    rt = _real(tmp_path)
+    fake_systemctl = rt / "systemctl"
+    fake_journalctl = rt / "journalctl"
+    monkeypatch.setenv(m.ENV_SYSTEMCTL, str(fake_systemctl))
+    monkeypatch.setenv(m.ENV_JOURNALCTL, str(fake_journalctl))
+    runner = m.CommandRunner()
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        verb = argv[1] if len(argv) > 1 else ""
+        if verb == "cat":
+            return _completed(argv, 0 if argv[-1] == "commerce-ops-web.service" else 1)
+        if verb == "is-active":
+            return _completed(argv, 0 if argv[-1] in ("commerce-ops-web.service", "commerce-ops-caddy.service") else 1, stdout="active" if argv[-1] == "commerce-ops-web.service" else "inactive")
+        if verb == "is-enabled":
+            return _completed(argv, 0, stdout="enabled" if argv[-1] == "commerce-ops-web.service" else "disabled")
+        if verb == "daemon-reload":
+            return _completed(argv, 0 if argv[-1] == "daemon-reload" else 1)
+        return _completed(argv, 1)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return runner, fake_systemctl, calls
+
+
+def test_command_runner_unit_exists_uses_injected_systemctl(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """真实 CommandRunner.unit_exists：经注入二进制 argv 调用，按 returncode 判定。"""
+    runner, fake_systemctl, calls = _make_command_runner(monkeypatch, tmp_path)
+    assert runner.unit_exists("commerce-ops-web.service") is True
+    assert runner.unit_exists("missing.service") is False
+    assert calls == [
+        [str(fake_systemctl), "cat", "commerce-ops-web.service"],
+        [str(fake_systemctl), "cat", "missing.service"],
+    ]
+    # 读操作不要求 root、不抛错
+    assert runner.unit_active("commerce-ops-web.service") is True
+    assert runner.unit_active("commerce-ops-worker.service") is False
+    assert runner.unit_enabled("commerce-ops-web.service") is True
+    assert runner.unit_enabled("commerce-ops-caddy.service") is False
+
+
+def test_command_runner_daemon_reload_success_and_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """真实 CommandRunner.daemon_reload：rc=0 成功；rc!=0 抛受控 invalid_state。"""
+    runner, fake_systemctl, calls = _make_command_runner(monkeypatch, tmp_path)
+    # 只读门禁替换：daemon-reload 属写动作，非 root 需先放行以验证子进程面
+    monkeypatch.setattr(m.CommandRunner, "_require_root", lambda self, action: None)
+    runner.daemon_reload()  # 不抛即通过
+    assert calls == [[str(fake_systemctl), "daemon-reload"]]
+    calls.clear()
+
+    def fake_fail(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        return _completed(argv, 1, stdout="Failed")
+
+    monkeypatch.setattr(subprocess, "run", fake_fail)
+    with pytest.raises(InvalidStateError) as err:
+        runner.daemon_reload()
+    assert err.value.public_code == "invalid_state"
+    assert err.value.details["reason"] == m.REASON_SYSTEM_ACTION_FAILED
+    assert calls == [[str(fake_systemctl), "daemon-reload"]]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 环境下无法验证非 root 门禁")
+def test_command_runner_mutating_action_root_gate_before_subprocess(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """真实 CommandRunner 写动作：非 root 在调用子进程前 fail-closed。"""
+    runner, _fake_systemctl, calls = _make_command_runner(monkeypatch, tmp_path)
+
+    def boom(_argv: object, **_kwargs: object) -> object:
+        raise AssertionError("root 门禁必须拦截在子进程之前")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    with pytest.raises(ConfigurationError) as err:
+        runner.daemon_reload()
+    assert err.value.details["reason"] == m.REASON_ROOT_REQUIRED
+    assert calls == []
