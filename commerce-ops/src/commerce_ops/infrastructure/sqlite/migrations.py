@@ -215,6 +215,30 @@ draft/approved）**且从未入队任何 occupancy change** 时删除：occupanc
   受控删除必然是**单事务内按子表到父表顺序**（steps → history → plans）；history
   无外键、只允许随未启动父计划一起移除，杜绝单独清除审计推进历史的通用入口。
 
+版本 16（``create-channel-media-uploads``，S7-01g3）在末尾连续追加单张 STRICT
+``channel_media_uploads`` 表（**账号级渠道媒体上传记录**；Application 合同见
+``application.channel.media_preparation`` 的 ``ChannelMediaUploadRecord`` /
+``ChannelMediaUploadRepository``，S7-01g2 冻结）：
+
+- 身份/内容：``upload_id`` 主键；``channel_account_key``/``media_id`` 为不透明
+  token（DB 层拒绝空/控制字符/空白，与合同 identity token 规则一致）；
+  ``sha256`` 为 64 位小写十六进制（DB CHECK 强制，内容寻址）；READY 缓存键
+  ``(channel_account_key, sha256)`` 由 UNIQUE 约束唯一——同账号同内容只允许
+  一行，重复 claim 不产生第二行；``status`` 只允许
+  pending/ready/failed/unknown；行级 CHECK 强制跨字段不变量（READY 必须携带
+  清洗后外部 picture id 且无失败分类、FAILED 必须携带固定失败分类且无外部
+  id、PENDING/UNKNOWN 两者皆无），``failure_kind`` 只允许闭合三值；时间为
+  定宽 UTC 文本且 ``updated_at`` 不早于 ``created_at``。
+- 防线（trigger）：行只能以 ``pending`` 创建（``claim`` 先落 PENDING 才可能
+  落终态，绕过 Repository 直接写 READY/FAILED/UNKNOWN 一律 ABORT）；任意行
+  拒绝 DELETE（无删除路径）；UPDATE 只允许一次 ``pending``
+  →ready/failed/unknown 落终态——身份/内容/``created_at`` 不可改写、终态行
+  完全冻结（终态不可改写）、``updated_at`` 不倒退。
+- 实现（``infrastructure/sqlite/channel_media_repository.py``）实现冻结
+  ``ChannelMediaUploadRepository`` Port（``claim``/``settle``/``find_ready``）：
+  唯一冲突/并发竞争/损坏行 fail-closed，稳定错误不解析 SQLite 正文、不回显
+  值/SQL/路径；不提供 update/delete/重试/重置 UNKNOWN 接口（自动重试禁止）。
+
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
 """
@@ -3369,6 +3393,110 @@ END
 """
 
 
+# ---------------------------------------------------------------- 版本 16 DDL（S7-01g3）
+
+# 账号级渠道媒体上传记录（``application.channel.media_preparation`` 冻结的
+# ``ChannelMediaUploadRecord`` 持久化）。READY 缓存键 = (channel_account_key,
+# sha256) 由 UNIQUE 约束唯一；行级 CHECK 强制四状态与跨字段不变量（READY 必须
+# 携带清洗后外部 picture id 且无失败分类、FAILED 必须携带固定分类且无外部 id、
+# PENDING/UNKNOWN 两者皆无）；身份 token 拒绝空/控制字符/空白，sha256 为 64 位
+# 小写十六进制，时间为定宽 UTC 文本且 updated_at 不早于 created_at。表不存
+# 媒体 bytes、路径、basename、凭证或渠道原始响应。
+_CHANNEL_MEDIA_UPLOADS_DDL = """
+CREATE TABLE channel_media_uploads (
+    upload_id           TEXT PRIMARY KEY NOT NULL
+                        CHECK (upload_id <> ''
+                               AND upload_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    channel_account_key TEXT NOT NULL
+                        CHECK (channel_account_key <> ''
+                               AND channel_account_key NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    media_id            TEXT NOT NULL
+                        CHECK (media_id <> ''
+                               AND media_id NOT GLOB
+                                   '*[' || char(1) || '-' || char(32)
+                                   || char(127) || ']*'),
+    sha256              TEXT NOT NULL
+                        CHECK (length(sha256) = 64
+                               AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    status              TEXT NOT NULL
+                        CHECK (status IN ('pending', 'ready', 'failed',
+                                          'unknown')),
+    -- 定宽 UTC 文本（文本比较即时间比较）。
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    -- 可选结果：READY 携带安全外部 picture id；FAILED 只携带固定失败分类。
+    external_picture_id TEXT
+                        CHECK (external_picture_id IS NULL
+                               OR (external_picture_id <> ''
+                                   AND external_picture_id NOT GLOB
+                                       '*[' || char(1) || '-' || char(32)
+                                       || char(127) || ']*')),
+    failure_kind        TEXT
+                        CHECK (failure_kind IS NULL OR failure_kind IN
+                               ('invalid_media', 'rejected', 'channel_error')),
+    CHECK (updated_at >= created_at),
+    -- 跨字段不变量：READY 必须有外部 id 且无分类；FAILED 必须有分类且无外部
+    -- id；PENDING/UNKNOWN 两者皆无（同时强制 status 必须命中上方四值之一）。
+    CHECK ((status = 'pending' AND external_picture_id IS NULL
+            AND failure_kind IS NULL)
+           OR (status = 'ready' AND external_picture_id IS NOT NULL
+               AND failure_kind IS NULL)
+           OR (status = 'failed' AND external_picture_id IS NULL
+               AND failure_kind IS NOT NULL)
+           OR (status = 'unknown' AND external_picture_id IS NULL
+               AND failure_kind IS NULL)),
+    -- READY 缓存键：同账号同内容至多一行（重复 claim 复用现有行）。
+    UNIQUE (channel_account_key, sha256)
+) STRICT
+"""
+
+# 只能以 pending 创建：claim 先原子落 PENDING，之后才能 settle 落终态；绕过
+# Repository 直接写 READY/FAILED/UNKNOWN 行一律拒绝（防止伪造终态/结果）。
+_CHANNEL_MEDIA_UPLOADS_PENDING_ONLY_INSERT_DDL = """
+CREATE TRIGGER channel_media_uploads_pending_only_insert
+BEFORE INSERT ON channel_media_uploads
+FOR EACH ROW
+WHEN NEW.status <> 'pending'
+BEGIN
+    SELECT RAISE(ABORT, 'channel media upload rows must be claimed as pending');
+END
+"""
+
+# 无 delete 路径：上传记录一经 claim 只能 settle 落终态，不可删除。
+_CHANNEL_MEDIA_UPLOADS_NO_DELETE_DDL = """
+CREATE TRIGGER channel_media_uploads_no_delete
+BEFORE DELETE ON channel_media_uploads
+BEGIN
+    SELECT RAISE(ABORT, 'channel media upload rows are not removable');
+END
+"""
+
+# UPDATE 只允许一次 pending → ready/failed/unknown 落终态：身份/内容/created_at
+# 不可改写、终态行完全冻结（终态不可改写，等内容重试由 Repository 零写入幂等
+# 返回，不产生 UPDATE）、updated_at 不倒退。其余一律 ABORT。
+_CHANNEL_MEDIA_UPLOADS_SETTLE_ONLY_UPDATE_DDL = """
+CREATE TRIGGER channel_media_uploads_settle_only_update
+BEFORE UPDATE ON channel_media_uploads
+FOR EACH ROW
+WHEN NOT (OLD.status = 'pending'
+          AND NEW.status IN ('ready', 'failed', 'unknown')
+          AND NEW.upload_id = OLD.upload_id
+          AND NEW.channel_account_key = OLD.channel_account_key
+          AND NEW.media_id = OLD.media_id
+          AND NEW.sha256 = OLD.sha256
+          AND NEW.created_at = OLD.created_at
+          AND NEW.updated_at >= OLD.updated_at)
+BEGIN
+    SELECT RAISE(ABORT,
+                 'channel media upload rows only allow a single pending to terminal settle');
+END
+"""
+
+
 # ---------------------------------------------------------------- 注册表
 
 
@@ -3648,6 +3776,16 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _REALLOCATION_PLAN_STEPS_GUARDED_DELETE_DDL,
             _REALLOCATION_PLAN_HISTORY_GUARDED_DELETE_DDL,
             _REALLOCATION_PLANS_GUARDED_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=16,
+        name="create-channel-media-uploads",
+        statements=(
+            _CHANNEL_MEDIA_UPLOADS_DDL,
+            _CHANNEL_MEDIA_UPLOADS_PENDING_ONLY_INSERT_DDL,
+            _CHANNEL_MEDIA_UPLOADS_NO_DELETE_DDL,
+            _CHANNEL_MEDIA_UPLOADS_SETTLE_ONLY_UPDATE_DDL,
         ),
     ),
 )

@@ -162,6 +162,18 @@
   错误并关闭连接（绝不留下已提交的半变更），``rollback()`` 真实回滚（协调方禁止
   用 DELETE 补偿新用户），提交/回滚后事务结束；未 begin 时任何操作 →
   InvalidStateError（``user_transaction_not_active``）。
+- ``SQLiteChannelMediaUploadRepository``（S7-01g3，migration 16
+  ``create-channel-media-uploads``）：``application.channel.media_preparation``
+  （S7-01g2 冻结）``ChannelMediaUploadRepository`` Protocol 的实现——单张 STRICT
+  ``channel_media_uploads`` 表以 ``(channel_account_key, sha256)`` UNIQUE 唯一承载
+  账号级上传记录（PENDING/READY/FAILED/UNKNOWN）；``claim`` 在单个 IMMEDIATE
+  事务内先读后写（不存在 → 创建 PENDING；同内容 PENDING/READY 幂等复用；内容漂移
+  稳定 ConflictError；FAILED/UNKNOWN 禁止自动重试），``settle`` 同一事务内
+  pending → ready/failed/unknown CAS（等内容终态零写入幂等、漂移 fail-closed），
+  ``find_ready`` 只返回 READY；状态/跨字段不变量由 DB CHECK + trigger 与冻结 DTO
+  双重约束（pending-only insert、无 delete、终态不可改写防线），损坏/篡改/并发
+  竞争 fail-closed（ConfigurationError ``corrupt_stored_record``/``storage_failure``、
+  ConflictError，不回显 SQL/路径/值）；不提供 update/delete/重试/重置 UNKNOWN 接口。
 
 本模块只使用 Python 标准库 ``sqlite3``；不提前实现 Files（S1-03）、Mutation 执行器
 （S1-04C/D）、恢复服务（S1-04D）或任何尚未冻结的 V2 领域表。
@@ -211,6 +223,7 @@ from .repositories import (
 from .sku_repository import SQLiteSkuRegistryRepository
 from .user_repository import SQLiteUserRepository
 from .user_transaction import SQLiteUserTransaction
+from .channel_media_repository import SQLiteChannelMediaUploadRepository
 
 __all__ = [
     "SQLiteDatabase",
@@ -230,6 +243,7 @@ __all__ = [
     "SQLiteSkuRegistryRepository",
     "SQLiteUserRepository",
     "SQLiteUserTransaction",
+    "SQLiteChannelMediaUploadRepository",
     "SQLiteChannelAccountRepository",
     "SQLiteChannelPriceRepository",
     "SQLiteListingPlanRepository",
