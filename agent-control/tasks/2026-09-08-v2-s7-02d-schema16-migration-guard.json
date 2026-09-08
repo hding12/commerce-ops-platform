@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-08-v2-s7-02d-schema16-migration-guard",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-02d-schema16-migration-guard",
+  "objective": "修复 schema migration 16 新增 channel_media_uploads 后，Product V1 离线迁移目标守卫与统一业务快照仍停留在旧表集合而误报 schema_mismatch 的集成回归。必须把新表作为受管业务表纳入精确 schema、零行门禁与规范化快照；离线迁移 run 永不写该表，任意非空行必须继续 fail-closed。只使用临时 SQLite，不读取正式运行态。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "commerce-ops/src/commerce_ops/application/migration/unified/snapshot.py",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py",
+    "commerce-ops/tests/test_unified_migration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_product_v1_migration_target_guard.py commerce-ops/tests/test_unified_migration.py commerce-ops/tests/test_product_v1_migration_apply_integration.py commerce-ops/tests/test_cli_maintenance_composition.py commerce-ops/tests/test_cli_backup_restore_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "精确 schema 表集合包含 channel_media_uploads；新空与合法 matching-run 目标不再因该空表误报 schema_mismatch，既有所有表集合检查继续严格。",
+    "channel_media_uploads 被归类为离线 Product V1 迁移不会写入的渠道运行态表；NEW_EMPTY 与 MATCHING_RUN 均要求零行，任意合法形状的非空上传记录都以稳定 unknown_target_content 阻断。",
+    "统一业务快照新增 channel_media_uploads 的确定性字段投影与稳定主键顺序，排除 created_at/updated_at；两目标空表快照一致，单字段或额外行漂移可被报告，不忽略该表。",
+    "更新陈旧的 v14/v15 文档字符串与测试命名到当前 schema 语义，避免硬编码错误描述；不改 migration 16 checksum 或其它业务状态机。",
+    "重跑此前失败的 target guard、unified migration、apply integration、maintenance composition 与 CLI migration 代表性集合，全部通过；只使用临时数据根且不访问网络、凭证或正式运行态。"
+  ]
+}
