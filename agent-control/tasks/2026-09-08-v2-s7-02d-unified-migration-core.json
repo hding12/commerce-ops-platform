@@ -1,0 +1,35 @@
+{
+  "task_id": "2026-09-08-v2-s7-02d-unified-migration-core",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-02d-unified-migration-core",
+  "objective": "实现 S7-02 统一迁移纯 Application 编排：dry-run、独立目标 apply、verify、规范化快照 compare 与确定性 report；复用既有 product v1 迁移和备份校验原语，不实现 CLI。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/unified/**",
+    "commerce-ops/tests/test_unified_migration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/backup/**",
+    "commerce-ops/src/commerce_ops/application/migration/__init__.py",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/application/product/**",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_unified_migration.py commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_product_v1_migration_apply_contracts.py commerce-ops/tests/test_backup_core.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "以显式 SourceInventory/ApplyTarget/Verification Port 编排，不复制 product 转换、Mutation、Repository、全局锁或恢复规则；不读取 env、正式 workspace 或 secrets，不调用渠道 API。",
+    "dry-run 只读且重复 canonical 输出字节一致；apply 前、每个产品处理边界、完成后三时刻复核源全量清单/大小/hash，任一漂移以 source_hash_changed 阻断，源目录全程零写。",
+    "同一合成源可对两个全新独立目标 T1/T2 各执行一次，目标始终 maintenance_read_only；同目标同 run 重复 apply 返回 already_migrated 零新增，关键中断复用既有 apply/recovery 语义收敛。",
+    "verify 对每个目标执行 SQLite integrity/FK/schema/唯一约束、Revision/media 引用与孤立文件检查；迁移语义比备份更严，拒绝未引用 blob、未知文件、未解释状态。规范化业务快照排除 wall-clock/运行元数据但保留实体关系、业务值与计数。",
+    "compare 必须逐项列出差异且零差异才 identical；report schema/canonical/hash 稳定并包含源事实、T1/T2 run/业务快照 hash、计数与验证摘要。测试含故意单字段漂移、源漂移、孤立 blob、重复 apply 和报告确定性。提交一笔 allowlist commit。"
+  ]
+}

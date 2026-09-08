@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-08-v2-s7-02c-atomic-restore",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-02c-atomic-restore",
+  "objective": "按冻结 S7-02 合同实现只读校验后的 Files+SQLite 根级原子恢复内核；不实现 CLI、迁移或修改备份创建逻辑。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/backup/restore.py",
+    "commerce-ops/tests/test_backup_restore.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/backup/__init__.py",
+    "commerce-ops/src/commerce_ops/application/backup/contracts.py",
+    "commerce-ops/src/commerce_ops/application/backup/service.py",
+    "commerce-ops/src/commerce_ops/application/backup/verify.py",
+    "commerce-ops/src/commerce_ops/application/migration/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_backup_restore.py commerce-ops/tests/test_backup_core.py commerce-ops/tests/test_global_write_lock.py commerce-ops/tests/test_file_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "恢复只接受显式 backup_root、target_data_root、secrets_root/forbidden_roots、evidence_dir 与注入锁/审计；Admin + system.restore 门禁在任何目标写入前，绝不读取 env 或 secret 内容。",
+    "先用既有 verify_backup 重算并确认备份，再在目标父目录创建 sibling staging，逐文件 O_NOFOLLOW 复制并按 manifest 校验，执行 SQLite integrity/FK/schema/引用校验，最后只用一次根级 os.rename/os.replace 激活完整目标；禁止逐组件激活。",
+    "目标必须不存在或为空真实目录，拒绝目标/祖先符号链接、与备份/secrets/forbidden root realpath 重叠、非空/隐藏内容和未知类型；既有目标与 manifest 整树精确一致时返回 already_restored 且零写，漂移则 activation_conflict。",
+    "任意复制/校验/rename 前故障清理 sibling staging 且不留半根；rename 后故障由重复调用识别 already_restored；备份目录在 restore 前后文件内容、mtime、树结构完全不变，证据只写显式 evidence_dir 或由调用方输出。",
+    "测试用合成备份覆盖成功、空目录、非空/符号链接/重叠、篡改、copy 中断、activate 前后故障、重复恢复、SQLite 三查失败、备份零写；不执行正式恢复。提交一笔 allowlist commit。"
+  ]
+}
