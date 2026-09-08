@@ -1400,6 +1400,120 @@ def test_confirm_payload_set_subdocument_drift_conflicts_without_partial_jobs() 
                   for j in store.list_jobs_for_submission(s.submission_id)) == before_jobs
 
 
+def _snapshot_confirm_rows(
+    store: FakeChannelStore, plan_id: str, account_key: str = "ml-main-01"
+) -> tuple[frozenset[tuple[str, str]], frozenset[tuple[str, str]], frozenset[tuple[str, str]]]:
+    """确认路径行快照（身份集合）：(Listings, Submissions, Jobs)，用于原子性比对。"""
+    listings = frozenset(
+        (row.channel_account_key, row.listing_key)
+        for row in store.list_listings_for_account(account_key)
+    )
+    plan_submissions = store.list_submissions_for_plan(plan_id)
+    submissions = frozenset(
+        (row.submission_id, row.listing_key) for row in plan_submissions
+    )
+    jobs = frozenset(
+        (job.job_id, job.submission_id)
+        for row in plan_submissions
+        for job in store.list_jobs_for_submission(row.submission_id)
+    )
+    return listings, submissions, jobs
+
+
+def test_confirm_payload_set_drift_fails_before_filling_missing_listing() -> None:
+    """原子性定向反例：第一个派生 Listing/Submission 缺失、第二个既有 Submission
+    payload 漂移 → 预检先失败，零新增 Listing/Submission/Job（绝不先补齐前项再
+    抛错成半批）。"""
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    docs = {
+        "sku-a": {"title": "Azul", "price_clp": 10990, "quantity": 5},
+        "sku-b": {"title": "Negro", "price_clp": 9990, "quantity": 2},
+    }
+    plan, submissions, jobs = _confirm_per_sku_pair(
+        command, publisher, plan_id="plan-atom", docs=docs
+    )
+    assert len(submissions) == 2 and len(jobs) == 2
+    listing_a, listing_b = (s.listing_key for s in submissions)  # 派生顺序：sku-a 在前
+    sub_a_id = submissions[0].submission_id
+    sub_b = store.get_submission(submissions[1].submission_id)
+    job_a = store.get_job(jobs[0].job_id)
+    # 制造崩溃收敛现场：第一个（sku-a）Listing/Submission/Job 全部缺失；第二个
+    # （sku-b）既有 Submission 的 payload 被污染（数据完整性异常）。
+    store._listings.pop(("ml-main-01", listing_a))
+    store._submissions.pop(sub_a_id)
+    store._jobs.pop(job_a.job_id)
+    drifted = ch.Submission(
+        submission_id=sub_b.submission_id,
+        channel=sub_b.channel,
+        channel_account_key=sub_b.channel_account_key,
+        operation=sub_b.operation,
+        listing_key=sub_b.listing_key,
+        payload=make_payload({"title": "Drifted", "publish": True}),
+        created_by=sub_b.created_by,
+        created_at=sub_b.created_at,
+        plan_id=sub_b.plan_id,
+        source_revision_id=sub_b.source_revision_id,
+    ).queue(at=t(7))
+    store._submissions[sub_b.submission_id] = drifted
+    before = _snapshot_confirm_rows(store, plan.plan_id)
+    with pytest.raises(InvalidStateError) as exc:
+        command.confirm_plan(
+            publisher, plan_id="plan-atom",
+            payloads=ch.ComposedPlanPayloads.per_sku(
+                [(m.internal_sku, docs[m.internal_sku]) for m in plan.members]
+            ),
+            at=t(9),
+        )
+    assert exc.value.details == {
+        "field": "submission", "reason": "submission_payload_drift"
+    }
+    # 集合完全不变：sku-a 未被打补、无任何新增 Listing/Submission/Job。
+    assert _snapshot_confirm_rows(store, plan.plan_id) == before
+    assert store.get_listing("ml-main-01", listing_a) is None
+    assert store.get_submission(sub_a_id) is None
+    assert store.get_job(job_a.job_id) is None
+
+
+def test_confirm_payload_set_rejects_plan_submission_outside_derived() -> None:
+    """计划既有 Submission 不归属任何派生 Listing → 预检 fail-closed、零写入。"""
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    docs = {
+        "sku-a": {"title": "Azul", "price_clp": 10990},
+        "sku-b": {"title": "Negro", "price_clp": 9990},
+    }
+    plan, submissions, _ = _confirm_per_sku_pair(
+        command, publisher, plan_id="plan-rogue", docs=docs
+    )
+    base = submissions[0]
+    rogue = ch.Submission(
+        submission_id="sub-rogue",
+        channel=base.channel,
+        channel_account_key=base.channel_account_key,
+        operation=ch.SubmissionOperation.PUBLISH,
+        listing_key="lst-plan-rogue-outside",
+        payload=make_payload({"title": "Rogue", "publish": True}),
+        created_by=base.created_by,
+        created_at=t(5),
+        plan_id=plan.plan_id,
+        source_revision_id=plan.source_revision_id,
+    ).queue(at=t(6))
+    store._submissions["sub-rogue"] = rogue
+    before = _snapshot_confirm_rows(store, plan.plan_id)
+    with pytest.raises(InvalidStateError) as exc:
+        command.confirm_plan(
+            publisher, plan_id="plan-rogue",
+            payloads=ch.ComposedPlanPayloads.per_sku(
+                [(m.internal_sku, docs[m.internal_sku]) for m in plan.members]
+            ),
+            at=t(9),
+        )
+    assert exc.value.details == {"field": "submission", "reason": "submission_not_derived"}
+    assert _snapshot_confirm_rows(store, plan.plan_id) == before
+    assert store.get_submission("sub-rogue") == rogue  # 原样保留（含失败前快照行）
+
+
 def test_confirm_payload_set_sku_attribution_drift_rejected() -> None:
     """SKU 归属/顺序/覆盖漂移（换序、缺项、多成员混入）→ 稳定 invalid_argument，
     零 store IO（计划保持草稿）。"""

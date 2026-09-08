@@ -169,6 +169,8 @@ _REASON_PAYLOAD_SET_REQUIRED: Final[str] = "payload_set_required"
 _REASON_PAYLOAD_COUNT_MISMATCH: Final[str] = "payload_count_mismatch"
 _REASON_PAYLOAD_SKU_MISMATCH: Final[str] = "payload_sku_mismatch"
 _REASON_SUBMISSION_PAYLOAD_DRIFT: Final[str] = "submission_payload_drift"
+_REASON_SUBMISSION_NOT_DERIVED: Final[str] = "submission_not_derived"
+_REASON_LISTING_NOT_DERIVED: Final[str] = "listing_not_derived"
 
 
 _MSG_CONTEXT_TYPE: Final[str] = "context must be an ExecutionContext"
@@ -1218,24 +1220,79 @@ class ChannelCommandService:
     ) -> tuple[tuple[Submission, ...], tuple[Job, ...]]:
         """为已确认计划逐 Listing 持久化 Listing + Submission(QUEUED) + Job(PENDING)。
 
-        每个派生 Listing 选择自己的 ``entries`` 条目，并以 ``plan.schema_version``
-        **独立冻结**该 Listing 自己的渠道文档到 Submission（Worker 只发送该文档，
-        不解析计划清单）。确定性收敛：已存在的 Listing/Submission/开放 Job 跳过、
-        缺失的补齐（崩溃重放安全）；既有 Submission 的 payload 必须与本 Listing
-        对应子文档逐字节一致，否则 ``InvalidStateError``（fail-closed）——同计划同
-        整组重放返回既有 Submission/Job，内容漂移不可能产生半批新 Job。
+        **两阶段（原子性纪律）**：任何写入之前先完成**零写入预检**——把该计划既有
+        的 Listing/Submission 与当前派生集逐一核对：既有 Submission 必须归属当前
+        derived Listing，且其 payload 与对应 ``entries`` 子文档冻结结果逐字节一致
+        （既有 Listing 必须归属本计划）；任何漂移先抛稳定 ``InvalidStateError``，
+        不新增任何 Listing/Submission/Job（绝不先补齐再抛错、绝不半批）。
+
+        预检通过后进入**补齐阶段**：每个派生 Listing 选择自己的 ``entries`` 条目，
+        并以 ``plan.schema_version`` **独立冻结**该 Listing 自己的渠道文档到
+        Submission（Worker 只发送该文档，不解析计划清单）；已存在的
+        Listing/Submission/开放 Job 跳过、缺失的补齐（崩溃重放安全）——同计划同整组
+        重放返回既有 Submission/Job，内容漂移不可能产生半批新 Job。
         """
         derived = _derive_listing_keys(plan)
         if len(entries) != len(derived):
             raise _state("payloads", "payload_listing_mismatch",
                          "per-listing payloads must align with the derived listings")
-        existing = {
-            row.listing_key: row
-            for row in self._store.list_submissions_for_plan(plan.plan_id)
-        }
+        derived_keys = frozenset(listing_key for listing_key, _member in derived)
+        at_aware = _resolve_at(at)
+
+        # ---- 预检阶段（只读；任何漂移先失败，零写入）------------------------
+        plan_submissions = tuple(self._store.list_submissions_for_plan(plan.plan_id))
+        for row in plan_submissions:
+            if row.listing_key not in derived_keys:
+                raise _state(
+                    "submission",
+                    _REASON_SUBMISSION_NOT_DERIVED,
+                    "a plan submission does not belong to any derived listing",
+                )
+        plan_listings = tuple(self._store.list_listings_for_plan(plan.plan_id))
+        for listing in plan_listings:
+            if listing.listing_key not in derived_keys:
+                raise _state(
+                    "listing",
+                    _REASON_LISTING_NOT_DERIVED,
+                    "a plan listing does not match the derived listing set",
+                )
+        by_listing = {row.listing_key: row for row in plan_submissions}
+        frozen_own: list[FrozenPayload] = []
+        for (listing_key, _member), entry in zip(derived, entries):
+            # 每个 Submission 独立冻结自己的子文档（同一 schema 版本；内容确定性）。
+            own_payload = freeze_payload(
+                entry.document,
+                payload_schema_version=plan.schema_version,
+                frozen_at=at_aware,
+            )
+            frozen_own.append(own_payload)
+            existing_listing = self._store.get_listing(
+                plan.channel_account_key, listing_key
+            )
+            if (
+                existing_listing is not None
+                and existing_listing.created_from_plan_id != plan.plan_id
+            ):
+                raise _state(
+                    "listing",
+                    _REASON_LISTING_NOT_DERIVED,
+                    "an existing listing identity does not belong to this plan",
+                )
+            submission = by_listing.get(listing_key)
+            if (
+                submission is not None
+                and submission.payload.payload_bytes != own_payload.payload_bytes
+            ):
+                raise _state(
+                    "submission",
+                    _REASON_SUBMISSION_PAYLOAD_DRIFT,
+                    "an existing submission does not carry this listing's frozen payload",
+                )
+
+        # ---- 补齐阶段（预检已全绿；不再有校验失败路径）----------------------
         submissions: list[Submission] = []
         jobs: list[Job] = []
-        for (listing_key, member), entry in zip(derived, entries):
+        for index, (listing_key, member) in enumerate(derived):
             listing = self._store.get_listing(plan.channel_account_key, listing_key)
             if listing is None:
                 listing = self._build_listing_for_confirm(
@@ -1246,13 +1303,8 @@ class ChannelCommandService:
                     at=at,
                 )
                 self._store.save_listing(listing)
-            submission = existing.get(listing_key)
-            # 每个 Submission 独立冻结自己的子文档（同一 schema 版本；内容确定性）。
-            own_payload = freeze_payload(
-                entry.document,
-                payload_schema_version=plan.schema_version,
-                frozen_at=at,
-            )
+            own_payload = frozen_own[index]
+            submission = by_listing.get(listing_key)
             if submission is None:
                 created = create_submission(
                     context,
@@ -1266,14 +1318,6 @@ class ChannelCommandService:
                 )
                 submission = queue_submission(context, created, at=at)
                 self._store.save_submission(submission, expected_status=SubmissionStatus.DRAFT)
-            elif submission.payload.payload_bytes != own_payload.payload_bytes:
-                # 防御：既有 Submission 必须持有本 Listing 自己的冻结文档（内容
-                # 漂移/历史半状态 → 稳定 invalid_state，绝不补齐成半批新 Job）。
-                raise _state(
-                    "submission",
-                    _REASON_SUBMISSION_PAYLOAD_DRIFT,
-                    "an existing submission does not carry this listing's frozen payload",
-                )
             submissions.append(submission)
             open_jobs = [
                 row for row in self._store.list_jobs_for_submission(submission.submission_id)
