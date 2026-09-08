@@ -104,14 +104,17 @@ def upload(
 def expected_multipart_body(
     boundary: str, filename: str, content_type: str, data: bytes
 ) -> bytes:
-    """测试侧独立重建期望 multipart 正文（字段名固定 ``file``）。"""
+    """测试侧独立重建期望 multipart 正文（字段名固定 ``file``）。
+
+    与实现一致：正文以 closing boundary 加最终 CRLF 结束（``\r\n--<boundary>--\r\n``）。
+    """
     head = (
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
         f"Content-Type: {content_type}\r\n"
         "\r\n"
     ).encode("ascii")
-    tail = f"\r\n--{boundary}--".encode("ascii")
+    tail = f"\r\n--{boundary}--\r\n".encode("ascii")
     return head + data + tail
 
 
@@ -154,9 +157,11 @@ class TestUploadSuccess:
         assert "x-request-id" in headers
         boundary = headers["content-type"].split("boundary=", 1)[1]
 
-        # body：与独立重建的期望 multipart 正文逐字节一致
+        # body：与独立重建的期望 multipart 正文逐字节一致，且以最终 CRLF 结束
         body = call["body"]
         assert body == expected_multipart_body(boundary, filename, part_content_type, data)
+        assert body.endswith(b"\r\n")
+        assert body.endswith(f"\r\n--{boundary}--\r\n".encode("ascii"))
         assert body.count(b'name="file"') == 1
         assert body.count(data) == 1
         assert FAKE_TOKEN not in str(body)

@@ -464,7 +464,8 @@ def _build_picture_multipart(
     """构造单 part 的 multipart/form-data 正文（标准库无 multipart 编码器）。
 
     part 结构：``--<boundary>`` 开头，固定 ``name=<field_name>`` 与受控
-    ``filename``，随后原样携带 ``data``，以 closing boundary 结束；字段名与
+    ``filename``，随后原样携带 ``data``；正文以 closing boundary 加**最终 CRLF**
+    结束（``\r\n--<boundary>--\r\n``，与仓库既有实测上传实现一致）。字段名与
     文件名均为受控常量，不拼接任何用户输入。boundary 由调用方以 uuid hex 生成。
     """
     head = (
@@ -474,5 +475,5 @@ def _build_picture_multipart(
         f"Content-Type: {content_type}\r\n"
         "\r\n"
     ).encode("ascii")
-    tail = f"\r\n--{boundary}--".encode("ascii")
+    tail = f"\r\n--{boundary}--\r\n".encode("ascii")
     return head + data + tail
