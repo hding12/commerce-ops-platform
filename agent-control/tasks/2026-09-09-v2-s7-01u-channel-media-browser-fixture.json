@@ -1,0 +1,29 @@
+{
+  "task_id": "2026-09-09-v2-s7-01u-channel-media-browser-fixture",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01u-channel-media-browser-fixture",
+  "objective": "补齐渠道浏览器合成夹具的媒体准备闭环，使 Codex 能在真实浏览器验证未准备、显式准备、READY 硬门禁和 UNKNOWN 人工对账，不接触真实渠道或媒体。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/fixtures/channel/browser_fixture.py",
+    "commerce-ops/tests/test_channel_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_web_composition.py commerce-ops/tests/test_channel_api.py commerce-ops/tests/test_channel_frontend_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "ChannelFixtureComposition 使用真实 ChannelMediaPreparationService 与确定性的内存 selection/status repository；上传器仅为合成 fake，默认把每个媒体推进 READY，不读取文件、不联网、不访问凭证。",
+    "现有草稿计划均有至少一张 hero 和一张 detail 的确定性媒体选择，channel_bundle 注入必需 media_preparation 后 build_fixture_app 可启动；既有 confirmed seed 可通过预置 READY 状态继续创建，不绕过生产代码硬门禁。",
+    "提供仅测试用的显式方式将一个草稿计划配置为 UNKNOWN，以便真实浏览器验证固定中文人工对账提示与不自动重试；不得把内部 mapping、sha256、URL 或路径暴露给 Web 响应或页面。",
+    "测试覆盖 fixture app 可构造、GET 草稿初始 MISSING、POST prepare 后 READY、confirm 只在 READY 后成功，以及 UNKNOWN 零自动重试；只提交 allowlist 文件，不修改生产源码、不访问真实运行态、网络、凭证或媒体。"
+  ]
+}
