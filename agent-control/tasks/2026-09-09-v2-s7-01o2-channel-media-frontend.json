@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-09-v2-s7-01o2-channel-media-frontend",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01o2-channel-media-frontend",
+  "objective": "在现有中文 Listing Plan 第 4 步加入清晰独立的渠道图片准备区块：显式准备、持久状态、失败/未知解释与确认按钮硬联动，不改变既有四步信息架构。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/templates/listing_plan.html",
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/src/commerce_ops/web/static/css/channel.css",
+    "commerce-ops/tests/test_channel_frontend_contracts.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_frontend_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "保持发布目标→发布内容→售价与库存→检查并确认四步结构；在第 4 步按计划复查、渠道图片准备、校验结果、写入操作的严格区块顺序呈现，不把图片准备混进商品资料或通用 Gallery。",
+    "模板新增唯一且可访问的渠道图片准备区：中文标题、状态说明、数量统计、状态提示与按钮；现有字体/色彩/间距设计系统保持一致，桌面和窄屏可读，具备 aria-live、键盘焦点和禁用状态。Viewer/Editor 服务端不渲染准备按钮，Publisher/Admin 才渲染。",
+    "CHANNEL_API 新增 /api/v1/channel/plans/{id}/media/actions；恢复草稿时读取 GET 返回的 data.media_preparation 并绘制 MISSING/PENDING/READY/FAILED/UNKNOWN，明确区分未准备、正在处理、已就绪、确定失败、结果未知。UNKNOWN 中文提示必须说明需人工对账且系统不会自动重试；FAILED 不展示服务端动态错误正文。",
+    "点击准备先通过既有 ensureDraft 获取真实 draft plan_id，再只发送一次 {action: prepare}；运行中按钮禁用且明确显示‘正在上传渠道图片’，成功使用响应 media_preparation 立即重绘并把 READY 与确认按钮联动。不得自动 prepare、自动重试或把确认动作兼作上传。",
+    "确认按钮仅 Publisher/Admin、草稿且 media_preparation.overall_ready=true 时可用；未 READY 时保留按钮但禁用并有中文原因。runConfirm 前端再次检查，后端 media_not_ready 阻断后只重新 GET 一次并重绘状态，不创建前端重试循环；已确认终态保持原有锁定行为。",
+    "补充确定性前端合同测试覆盖区块顺序、角色 gating、API 路径、状态中文、单次 prepare、加载/错误/UNKNOWN/READY 与确认联动；只生成一个 allowlist 提交，不访问网络、正式数据、凭证或真实媒体。"
+  ]
+}
