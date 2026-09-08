@@ -53,6 +53,16 @@ class BffClient(Protocol):
     def search_products(self, params: dict[str, str] | None = None) -> ApiResult:
         """GET /api/products/search — seller-center 商品搜索（只读）。"""
 
+    def upload_temp_media(self, image_data: bytes, filename: str = "image.jpg") -> ApiResult:
+        """POST /api/medias/upload-temp — 单文件临时媒体上传（补图链前先传图）。
+
+        与既有 ``PimBffClient.upload_temp_media`` 相同的窄签名：上传单张图片
+        （multipart 单文件，Content-Type 由 ``filename`` 扩展名推导），返回
+        已清洗的 ``ApiResult``（临时媒体 URL 见响应 ``data``）。协议只声明
+        方法面，**不创建 client、不读取凭证**（真实 client 由组合根注入并
+        认证）。
+        """
+
 
 @dataclass(frozen=True, slots=True)
 class ParisSession:
