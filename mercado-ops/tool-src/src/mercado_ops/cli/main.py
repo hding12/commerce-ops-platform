@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from mercado_ops.core.insights_aggregator import compute_aggregated
@@ -20,7 +20,17 @@ from mercado_ops.core.claim_timeline import build_claim_timeline
 from mercado_ops.core.order_cancel_diagnosis import (
     build_order_cancellation_diagnosis,
 )
-from mercado_ops.core.ads_snapshot import AdsSnapshotRequest, _safe_message, build_ads_snapshot
+from mercado_ops.core.ads_snapshot import (
+    AdsSnapshotRequest,
+    SCHEMA_VERSION,
+    COLLECTOR_VERSION,
+    STATUS_FAILED,
+    STATUS_PARTIAL_SUCCESS,
+    STATUS_SUCCESS,
+    _ARRAY_KEYS,
+    _safe_message,
+    build_ads_snapshot,
+)
 from mercado_ops.core.publish_prepare import (
     PublishPrepareError,
     PublishPrepareRequest,
@@ -79,6 +89,57 @@ def cmd_auth_print_url(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ads_utc_now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _ads_snapshot_unexpected_failure(args: argparse.Namespace, exc: Exception) -> dict:
+    """Return a schema-v2 FAILED document for an unexpected collector raise.
+
+    The schema-v2 collector returns a ``FAILED`` document for every operational
+    error, so this only guards against a genuine unexpected raise (a bug).  It
+    never emits the v1 ``products``/``product_ads`` shape and sanitises the
+    exception message so no credential can reach stdout.
+    """
+    arrays = {key: [] for key in _ARRAY_KEYS}
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "collector_version": COLLECTOR_VERSION,
+        "status": STATUS_FAILED,
+        "snapshot_metadata": {
+            "generated_at": _ads_utc_now_iso(),
+            "store_key": args.store_key,
+            "site_id": None,
+            "site_timezone": None,
+            "period": {
+                "date_from": args.date_from,
+                "date_to": args.date_to,
+                "defaulted": False,
+            },
+            "windows": [],
+        },
+        **arrays,
+        "api_request_audits": [],
+        "raw_responses": [],
+        "collector_errors": [
+            {
+                "error_type": "cli_unexpected_build_failure",
+                "scope": "snapshot",
+                "operation": "build",
+                "request_id": None,
+                "http_status": None,
+                "retryable": False,
+                "message": _safe_message(exc),
+            }
+        ],
+    }
+
+
 def cmd_ads_snapshot(args: argparse.Namespace) -> int:
     if (args.date_from is None) != (args.date_to is None):
         args._ads_snapshot_parser.error("--date-from 和 --date-to 必须同时提供")
@@ -93,21 +154,13 @@ def cmd_ads_snapshot(args: argparse.Namespace) -> int:
             date_to=args.date_to,
         ))
     except Exception as exc:
-        result = {
-            "schema_version": 1,
-            "status": "failed",
-            "generated_at": datetime.now().astimezone().isoformat(),
-            "store_key": args.store_key,
-            "site_id": None,
-            "timezone": None,
-            "period": {"date_from": args.date_from, "date_to": args.date_to, "defaulted": False},
-            "products": {},
-            "product_ads": {"metrics_summary": {}, "campaigns": [], "ad_groups": []},
-            "api_calls": [],
-            "errors": [{"scope": "snapshot", "operation": "build", "http_status": getattr(exc, "status", None), "code": type(exc).__name__, "message": _safe_message(exc), "retryable": False}],
-        }
+        result = _ads_snapshot_unexpected_failure(args, exc)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return {"success": 0, "failed": 1, "partial": 2}.get(result.get("status"), 1)
+    return {
+        STATUS_SUCCESS: 0,
+        STATUS_PARTIAL_SUCCESS: 2,
+        STATUS_FAILED: 1,
+    }.get(result.get("status"), 1)
 
 
 def cmd_publish_prepare(args: argparse.Namespace) -> int:

@@ -86,7 +86,16 @@ mercado-ops auth print-url --store-key jingjing-mlc
 
 ## 2. ads snapshot — Ads 只读快照
 
-查询店铺当前可访问的 Ads 产品，并汇总 Product Ads 的 Campaign、Ad Group、Ads/Items 和指标。该命令只调用 GET，不创建或修改广告。
+查询店铺当前可访问的 Product Ads（PADS），用 schema v2 事实采集器输出一份不可变的 JSON 事实文档。该命令只调用 GET，不创建或修改广告；它只采集客观事实观测，不计算周期汇总、不写入平台，也不做分析解释（分析属上层/消费方职责，不在本命令范围内）。
+
+### 事实层边界
+
+返回的是 **schema v2 事实束**，而不是报表或已汇总视图：
+
+- 只记录 advertiser / campaign / ad_group / ad 的当前状态观测，以及按日的 campaign / ad_group / ad 指标观测。
+- 每条观测带 `request_id`、`observed_at_utc`、`observed_at_site_timezone`、`site_id`、`site_timezone`，可追溯到产生它的请求审计与原始响应体。
+- **不做**周期聚合、不产出“区间汇总指标”、不补零、不推断、不解释；空结果保持为空。
+- 文档可原样持久化；跨 `metric_date` 重叠的重复调用能共存（每条观测自带 `observed_at`/`request_id`）。
 
 ### 基本用法
 
@@ -117,49 +126,53 @@ mercado-ops ads snapshot \
 
 日期规则：
 
-- 未传日期时查询店铺站点时区的昨天；`MLC` 使用 `America/Santiago`。
+- 未传日期时默认采集店铺站点时区的**最近三个完整自然日**，止于昨天；`MLC` 使用 `America/Santiago`。
 - `--date-from` 和 `--date-to` 必须同时提供，格式必须是 `YYYY-MM-DD`。
-- `--date-from` 不能晚于 `--date-to`；参数错误写入 stderr 并退出 `2`。
+- 显式区间**超过 90 天**会被确定性拆分为最多 90 天、互不重叠的分窗（`snapshot_metadata.windows`）逐窗采集。
+- `--date-from` 不能晚于 `--date-to`；参数/配置错误写入 stderr 并退出 `2`，不向 stdout 输出任何内容。
 
 ### 查询范围
 
-- 发现 `PADS`、`BADS`、`DISPLAY` advertiser。
-- Product Ads 全量分页查询 Campaign 及区间指标。
-- 查询每个 Campaign 的详情和按日 Ad Group 指标。
-- 全量分页查询 Ad Group 及区间指标。
-- 查询每个 Ad Group 下的 Ads/Items。
-- 支持 `ITEM`、`FAMILY`，并透传未来可能出现的 `CATALOG` 类型。
+- 只做 PADS 的 advertiser 发现（`Api-Version: 1`）。
+- 其余 Product Ads 请求全部使用 `Api-Version: 2`。
+- 对每个分窗做 campaign 状态列、ad group 状态列、campaign 详情（`aggregation_type=DAILY`）与按日 ad group 指标。
+- 查询每个 ad group 下的 ads/items 及其按日 item 指标。
+- 分页不完整会留下采集完整性错误，但已采集的行仍会被映射保留。
 
 Jingjing 是智利本土店，命令使用 `/advertising/{site_id}/...` 本土店路径，不使用 Global Selling `/marketplace/advertising/...` 路径。
 
 ### JSON 输出
 
-stdout 只包含一个 JSON 文档，不混入日志，也不生成 Ads 结果文件。主要字段：
+stdout 只包含一个 JSON 文档（`schema_version=2`），不混入日志，也不生成 Ads 结果文件。顶层字段：
 
 | 字段 | 说明 |
 |------|------|
-| `schema_version` | 当前为 `1` |
-| `status` | `success`、`partial` 或 `failed` |
-| `period` | 查询起止日期、站点时区及是否使用默认日期 |
-| `products` | PADS/BADS/DISPLAY 的可用状态和 advertiser id |
-| `product_ads.metrics_summary` | Product Ads 区间汇总指标 |
-| `product_ads.campaigns` | Campaign、详情、指标和按日 Ad Group 指标 |
-| `product_ads.ad_groups` | Ad Group、指标和组内 Ads/Items |
-| `api_calls` | 脱敏后的 GET 调用、状态码、耗时、分页和重试信息 |
-| `errors` | 局部或整体失败的结构化错误 |
+| `schema_version` | 固定为 `2` |
+| `collector_version` | 采集器版本 |
+| `status` | `SUCCESS`、`PARTIAL_SUCCESS` 或 `FAILED` |
+| `snapshot_metadata` | `generated_at`、`store_key`、`site_id`、`site_timezone`、`period`（起止日期与 `defaulted`）及 `windows`（分窗列表） |
+| `advertiser_state_observations` | advertiser 当前状态观测 |
+| `campaign_state_observations` | campaign 当前状态观测 |
+| `ad_group_state_observations` | ad group 当前状态观测 |
+| `ad_state_observations` | ad/item 当前状态观测 |
+| `campaign_daily_metric_observations` | 按日 campaign 指标观测 |
+| `ad_group_daily_metric_observations` | 按日 ad group 指标观测 |
+| `ad_daily_metric_observations` | 按日 item 指标观测 |
+| `api_request_audits` | 脱敏后的 GET 请求审计（含 `request_id`、路径、状态码等） |
+| `raw_responses` | 与审计对应、按 `request_id` 保留的原始响应体 |
+| `collector_errors` | 采集完整性/局部失败的结构化错误（已脱敏） |
 
-常用汇总：
+事实层不产出分析视图；以下 `jq` 只是对已采集观测做顶层计数示例：
 
 ```bash
 mercado-ops ads snapshot --store-key jingjing-mlc | jq '{
+  schema_version,
   status,
-  period,
-  products,
-  campaign_count: (.product_ads.campaigns | length),
-  ad_group_count: (.product_ads.ad_groups | length),
-  ads_count: ([.product_ads.ad_groups[].ads[]] | length),
-  metrics: .product_ads.metrics_summary,
-  errors
+  snapshot_metadata,
+  campaign_count: (.campaign_state_observations | length),
+  ad_group_count: (.ad_group_state_observations | length),
+  ad_count: (.ad_state_observations | length),
+  collector_error_count: (.collector_errors | length)
 }'
 ```
 
@@ -167,11 +180,11 @@ mercado-ops ads snapshot --store-key jingjing-mlc | jq '{
 
 | 状态 | 退出码 | 含义 |
 |------|------:|------|
-| `success` | `0` | Product Ads 查询完整；BADS/DISPLAY 产品级 404 仍属于成功 |
-| `failed` | `1` | 配置、认证、PADS 或主列表失败，不能形成可信快照 |
-| `partial` | `2` | 主体可用，但部分 Campaign、Ad Group、Ads/Items 或可选产品查询失败 |
+| `SUCCESS` | `0` | 每个必需请求与分页都完成且无错误；空结果不算错误 |
+| `FAILED` | `1` | advertiser 发现、站点/时段解析或主列（campaign/ad group）失败，不能形成可信事实束 |
+| `PARTIAL_SUCCESS` | `2` | 主体事实可用，但至少一个 campaign/ad group/按日请求或映射完整性检查失败 |
 
-排错时先看顶层 `status`、`products` 和 `errors`。BADS/DISPLAY 的 `unavailable` 不是 token 失效；PADS 为 `error` 或 `unavailable` 时再检查广告权限、token 和店铺身份。
+排错时先看顶层 `status`、`snapshot_metadata` 和 `collector_errors`。PADS advertiser 不可用/缺失、无 advertiser 或站点不支持等会整体 `FAILED`；个别请求失败但已有事实仍有效时保持 `PARTIAL_SUCCESS`。
 
 ### 运行依赖与副作用
 
