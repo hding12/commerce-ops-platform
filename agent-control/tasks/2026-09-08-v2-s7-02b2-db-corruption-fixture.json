@@ -1,0 +1,31 @@
+{
+  "task_id": "2026-09-08-v2-s7-02b2-db-corruption-fixture",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-02b2-db-corruption-fixture",
+  "objective": "修复 backup core 的 SQLite corruption 反例对数据库文件布局敏感的问题，使 schema v14 及后续尾版都稳定命中 integrity_failure；不修改生产代码。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_backup_core.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/test_sqlite_database.py",
+    "commerce-ops/tests/test_user_accounts.py",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_backup_core.py commerce-ops/tests/test_user_accounts.py commerce-ops/tests/test_sqlite_database.py commerce-ops/tests/test_channel_schema_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只修改 test_db_integrity_corruption 及必要的局部测试 helper/comment，不改 verify 顺序、reason 或生产实现。",
+    "不要翻转依赖文件大小/页布局的任意中间字节；应确定性破坏 SQLite header 或其它保证数据库不可读/完整性失败的结构，同时保留备份目录形状，使 check_database_three 稳定映射为 integrity_failure。",
+    "反例在当前 schema v14 下重复运行稳定通过，且 payload 普通篡改仍由既有测试覆盖 manifest_mismatch；指定交叉测试全部通过。",
+    "不读取正式数据/凭证，不写生产运行态；提交一笔 allowlist commit。"
+  ]
+}
