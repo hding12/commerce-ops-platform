@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-09-v2-s7-01y-channel-composition-support",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01y-channel-composition-support",
+  "objective": "补齐生产 Channel 组合所需的确定性薄适配层：账号读取、当前售价读取、渠道 Adapter 注册表与基于 SKU/Hero 仓库的主图覆盖检查，不引入 Web、CLI、网络或凭证读取。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/production_support.py",
+    "commerce-ops/src/commerce_ops/adapters/channel/__init__.py",
+    "commerce-ops/tests/test_channel_production_support.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_production_support.py commerce-ops/tests/test_channel_plan_checks.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "提供 ChannelAccountReader：构造注入带 get_account 的真实 store，公开 get_account 与 account_for 两个只读同义面；不存在原样返回 None，返回非 ChannelAccount 或身份漂移时 fail-closed，不缓存、不读取凭证。",
+    "提供 CurrentPriceReader：构造注入带 current(account, sku) 的真实售价仓库，公开 current_price(account, sku) 并严格复核返回 ChannelPriceRecord 的账号与 SKU 归属；None 原样返回，坏类型/漂移稳定 fail-closed。",
+    "提供 ChannelAdapterRegistry：构造时把 Channel/字符串 key 规范为唯一 Channel，逐项验证真实 ChannelAdapter Protocol；adapter_for 只读返回，无注册返回 None，重复规范 key 或错误 adapter 拒绝，不做动态导入或网络访问。",
+    "提供 ProductCoreHeroSelectionChecker：构造注入 get_by_internal_sku 与 hero get 两个只读仓库；check_members 按 1 个共享 ref 或与 members 等长的一一对应 ref 解析，每个 member 以 SKU assignment 的 variant_id 检查 READY/ARCHIVED HeroVersion 绑定，并复核 assignment 的 SKU/variant_key/product_key 与 HeroVersion.product_key 归属。缺绑定返回 ok=false + 对应 missing_internal_skus；版本缺失、DRAFT、ref 数量无效返回 ok=false 空缺失；仓库坏类型/漂移或依赖异常稳定 fail-closed，不猜测 variant_key=variant_id。",
+    "测试覆盖共享版本、多版本一一对应、ARCHIVED 可用、缺绑定、DRAFT/缺版本、ref 数量错误、SKU/variant/product 漂移、价格漂移、重复渠道 key 和未知渠道；全部使用合成内存 fixture，不访问网络、凭证、正式运行态，只提交 allowlist 文件。"
+  ]
+}
