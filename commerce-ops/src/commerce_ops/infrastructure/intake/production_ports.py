@@ -1,4 +1,4 @@
-"""Intake 生产 Port 收敛模块（S7-01e）。
+"""Intake 生产 Port 收敛模块（S7-01e + S7-01e2）。
 
 本模块是 Stage 7 Intake **生产 Port** 的独立基础设施层：只做「盘点复用 +
 最小新增适配」，**不**实现 Web/CLI 组合、**不**接真实模型、**不**修改共享
@@ -38,7 +38,28 @@ bootstrap。消费面见 ``application.intake``：
   测试消费，本模块不重复导出（infrastructure.sqlite 与 infrastructure.intake
   各自的权威位置）。
 
-本模块新增的两个最小生产适配器都有明确缺口（全仓库 ``src`` 无生产实现）：
+S7-01e2 新增三个生产接缝（全仓库 ``src`` 无生产实现；fixture/内存实现只在 tests）：
+
+- ``IntakeGenerationSettings`` + ``ConfiguredIntakeGenerationResolver``：
+  ``IntakeGenerationConfigResolver`` 的生产实现。远端模型 profile/base_url/
+  model/credential_ref/受控 prompt/schema 版本与每个 product type 的
+  ``adapter_version`` 全部来自**显式非敏感配置对象**（``IntakeGenerationSettings``，
+  组合方构造时逐字提供）；模型 Profile 冻结为 ``ProfileSnapshot``（构造即校验：
+  remote 仅 HTTPS、LM Studio 仅 loopback；未知/不安全配置 fail-closed）。API key
+  永不进入配置对象——只经统一 ``FileCredentialResolver`` 在 Provider 实际调用时按
+  ``credential_ref`` 解析。
+- ``IntakeSubmissionPreparationAdapter``：``IntakeSubmissionPreparationPort`` 的
+  生产实现——只从当前 Session/Proposal/manifest 与幂等键**确定性**生成正式
+  mutation/product/revision/hero 标识与 Style/Variant 映射行及脱敏媒体事实
+  （固定域 SHA-256，无 AI/随机/时钟/存储）；重复请求幂等；proposal 结构或媒体
+  事实漂移由既有 Apply 计划哈希/身份核对 fail-closed。SKU 特征代码只做可逆安全
+  的确定性映射（大写 ASCII 字母数字 ≤5），无法安全映射（超长/非法）或需要未受控
+  代码确认的命名 Style 结构一律 fail-closed（不猜测、不截断伪造）。
+- ``intake_manifest_media``：Session manifest 的 strict 读取助手（product-ingest
+  intake v1 canonical 合同精确键集/类型校验；损坏漂移 fail-closed），供提交准备
+  与媒体查询共用同一解析面，不复制领域逻辑。
+
+本模块新增的两个 S7-01e 生产适配器有明确缺口（全仓库 ``src`` 无生产实现）：
 
 - ``IntakeProductKeyAllocator``：``ProductKeyAllocator`` 的生产实现 —— 基于
   权威 ``RevisionMetadataRepository`` 只读面（``latest(product_key)``，与
@@ -55,19 +76,23 @@ bootstrap。消费面见 ``application.intake``：
   的字段，任何试图携带此类决定的字段都会命中 ``unknown_field`` 而阻断 —— 双
   层防护，AI 永远不能决定这些正式值。
 
-依赖纪律：本模块只 import Python 标准库 + product-core public API + 已冻结
-``application.contracts`` / ``application.product`` / ``application.mutation`` /
-``application.intake`` public 面与既有 ``adapters.product_core`` 适配器；不导入
-infrastructure.sqlite / infrastructure.files / product-ingest / web / worker /
-渠道 / AI Provider 实现，不读取环境变量、路径、媒体或数据根。公开错误 details
-只含稳定 field / reason；消息静态；不包含任何输入正文、candidate key、字段值、
-路径或 repr（``repr`` 恒为 ``<redacted>``）。
+依赖纪律：本模块只 import Python 标准库 + product-core public API +
+product-ingest ``contracts``（纯常量 DTO 模块，无 IO/Pillow）+ 已冻结
+``application.contracts`` / ``application.ai`` / ``application.product`` /
+``application.mutation`` / ``application.intake`` public 面与既有
+``adapters.product_core`` 适配器；不导入 infrastructure.sqlite /
+infrastructure.files / web / worker / 渠道 / AI Provider 实现，不读取环境变量、
+路径、媒体或数据根。公开错误 details 只含稳定 field / reason；消息静态；不包含
+任何输入正文、candidate key、字段值、路径、模型配置或 repr（``repr`` 恒为
+``<redacted>``）。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
@@ -76,21 +101,44 @@ from core.product_types import (
     FieldType,
     ProductTypeDefinition,
 )
+from core.v2 import DEFAULT_KEY
 from core.v2.enums import FieldScope, FieldState
 from core.v2.errors import InvalidArgumentError as CoreInvalidArgumentError
 
 from commerce_ops.adapters.product_core import ProductCoreRevisionAdapter
+from commerce_ops.application.ai.contracts import (
+    AiCapability,
+    ProfileSnapshot,
+)
 from commerce_ops.application.contracts import RevisionMetadataRepository
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
+    ConfigurationError,
     ConflictError,
     ErrorCode,
     InvalidArgumentError,
+    InvalidStateError,
 )
 from commerce_ops.application.intake.compile import (
+    IntakeIdentityPlan,
+    MediaFact,
     ProductTypeResolver,
     SnapshotFactory,
+    StyleIdentity,
+    VariantIdentity,
 )
+from commerce_ops.application.intake.workflow_generation import (
+    IntakeGenerationConfig,
+)
+from commerce_ops.application.intake.workflow_submission import (
+    PreparedSubmission,
+)
+from product_ingest.contracts import (
+    ALLOWED_MIMES,
+    MANIFEST_KIND,
+    MANIFEST_SCHEMA_VERSION,
+)
+
 from commerce_ops.application.intake.contracts import (
     DraftVariant,
     IntakeSession,
@@ -106,12 +154,28 @@ __all__ = [
     "IntakeProductKeyAllocator",
     "IntakeProposalValidationAdapter",
     "build_snapshot_factory",
+    # S7-01e2 生产接缝
+    "IntakeGenerationSettings",
+    "ConfiguredIntakeGenerationResolver",
+    "IntakeSubmissionPreparationAdapter",
+    "ManifestMediaRecord",
+    "intake_manifest_media",
     # 稳定 reason / issue token（追加须 Codex 审核）
     "REASON_DEPENDENCY_INVALID",
     "REASON_SESSION_INVALID",
     "REASON_INVALID_CANDIDATE",
     "REASON_METADATA_READ_FAILURE",
     "REASON_KEY_EXHAUSTED",
+    "REASON_MANIFEST_CORRUPT",
+    "REASON_MEDIA_FACT_INVALID",
+    "REASON_FEATURE_CODE_UNSAFE",
+    "REASON_NAMED_STYLES_UNCONFIRMED",
+    "REASON_PRODUCT_TYPE_UNCONFIGURED",
+    "REASON_GENERATION_VISION_REQUIRED",
+    "REASON_GENERATION_SETTINGS_INVALID",
+    "REASON_PREPARATION_INPUT_INVALID",
+    "REASON_PREPARATION_NO_PROPOSAL",
+    "REASON_PREPARATION_SESSION_NOT_APPLICABLE",
     "ISSUE_PRODUCT_TYPE_NOT_REGISTERED",
     "ISSUE_UNKNOWN_FIELD",
     "ISSUE_MISSING_SCOPE_POLICY",
@@ -588,3 +652,809 @@ def _coerce_field_state(token: str) -> FieldState | None:
         if member.value == token:
             return member
     return None
+
+
+# ===========================================================================
+# S7-01e2 生产接缝：受控生成配置 / 提交准备 / Session manifest 读取
+# ===========================================================================
+#
+# 以下三个缺口（全仓库 ``src`` 无生产实现，fixture 只在 tests）在本节收敛。
+# 全部对象构造**零 IO/零网络/零环境副作用**；所有正式身份/代码/事实只由
+# 确定性纯函数从「当前 Session/Proposal/manifest + 幂等键」派生；失败一律
+# fail-closed 且不回显输入正文 / 路径 / 配置值。
+# ---------------------------------------------------------------------------
+
+#: Intake Proposal 生成任务的固定 task_type（Profile 摘要白名单 token）。
+TASK_TYPE_INTAKE_PROPOSAL: Final[str] = "intake_proposal"
+#: IntakeGenerationSettings 缺省 prompt_version（非敏感标签；变更须 Codex 审核）。
+DEFAULT_PROMPT_VERSION: Final[str] = "v1"
+#: IntakeGenerationSettings 缺省 schema_version（非敏感标签；冻结的
+#: ``INTAKE_PROPOSAL_SCHEMA`` 属 application.intake 合同，本层只引用其版本标签）。
+DEFAULT_SCHEMA_VERSION: Final[str] = "v1"
+#: 默认单次生成超时（秒；与 workflow_generation.DEFAULT_TIMEOUT_SECONDS 同值）。
+DEFAULT_GENERATION_TIMEOUT_SECONDS: Final[float] = 60.0
+
+#: session manifest 违反 strict JSON / product-ingest intake v1 合同。
+REASON_MANIFEST_CORRUPT: Final[str] = "intake_manifest_corrupt"
+#: manifest 条目无法确定性映射为脱敏媒体事实。
+REASON_MEDIA_FACT_INVALID: Final[str] = "media_fact_invalid"
+#: 维度事实无法安全映射为 1–5 位大写 ASCII 字母数字 SKU 特征代码。
+REASON_FEATURE_CODE_UNSAFE: Final[str] = "feature_code_mapping_unsafe"
+#: 多命名 Style 提案：正式 style_key/style_code 需人工确认接缝（Web 尚无），
+#: 生产准备一律 fail-closed，绝不自行发明款式代码。
+REASON_NAMED_STYLES_UNCONFIRMED: Final[str] = "named_styles_unconfirmed"
+#: product type 没有受控生成配置（adapter_versions 未声明）。
+REASON_PRODUCT_TYPE_UNCONFIGURED: Final[str] = "product_type_unconfigured"
+#: 输入含媒体但配置 Profile 无 vision 能力（先于 AI_RUNNING 持久化拒绝）。
+REASON_GENERATION_VISION_REQUIRED: Final[str] = "vision_required"
+#: IntakeGenerationSettings 构造违约（配置缺失/不安全/漂移）。
+REASON_GENERATION_SETTINGS_INVALID: Final[str] = "generation_settings_invalid"
+#: 提交准备入参形状非法（非 IntakeSession / 非法幂等键）。
+REASON_PREPARATION_INPUT_INVALID: Final[str] = "preparation_input_invalid"
+#: 提交准备时 Session 无 Proposal（无法确定性生成正式身份）。
+REASON_PREPARATION_NO_PROPOSAL: Final[str] = "preparation_no_proposal"
+#: Session 状态/身份不适合正式首次提交（防御；Apply 服务仍为权威门禁）。
+REASON_PREPARATION_SESSION_NOT_APPLICABLE: Final[str] = "session_not_applicable"
+
+#: 正式身份派生的固定域前缀（与既有 web ``derive_intake_token`` / migration
+#: ``_derive`` 同一“固定域 + 分隔符”纪律；本域与 migration 域隔离）。
+_ID_DOMAIN: Final[str] = "commerce-ops/v2/intake/apply/v1/"
+_ID_SEPARATOR: Final[str] = "\x1f"
+
+#: 受控媒体条目（product-ingest intake v1）精确字段集合。
+_MANIFEST_TOP_KEYS: Final[frozenset[str]] = frozenset({
+    "schema_version",
+    "manifest_kind",
+    "media",
+    "exact_duplicates",
+    "near_duplicates",
+})
+_MEDIA_ENTRY_KEYS: Final[frozenset[str]] = frozenset({
+    "index",
+    "media_id",
+    "original_path",
+    "staging_relative_path",
+    "detected_mime",
+    "width",
+    "height",
+    "raw_sha256",
+    "normalized_sha256",
+})
+#: 不透明 token / 64 位小写 hex（与 application.ai / intake 同形）。
+_OPAQUE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
+_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+#: 合法 machine token（product_type_key / adapter_version 等）。
+_MACHINE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$")
+_VERSION_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+#: original_path 的固定序号前缀（product-ingest 相对名由
+#: ``infrastructure.intake.upload`` 加 ``<index>-`` 前缀保证唯一）。
+_INDEX_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9]{1,8}-")
+#: SKU 特征代码合同（与 application.product.sku 同形：1–5 位大写 ASCII 字母/数字）。
+_FEATURE_CODE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z0-9]{1,5}$")
+_UPPER_ALNUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+#: detected_mime → MediaFact.image_format 稳定小写码（与 upload adapter 同值）。
+_MIME_TO_FORMAT: Final[dict[str, str]] = {
+    "image/jpeg": "jpeg",
+    "image/png": "png",
+    "image/webp": "webp",
+}
+
+#: manifest 顶层 schema 违约哨兵（映射 REASON_MANIFEST_CORRUPT）。
+class _StrictManifestError(Exception):
+    pass
+
+
+def _manifest_corrupt() -> InvalidStateError:
+    return InvalidStateError(
+        "the intake session manifest is not a valid product-ingest intake "
+        "manifest",
+        details={"reason": REASON_MANIFEST_CORRUPT},
+    )
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """strict JSON：任意层级重复键一律拒绝。"""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _StrictManifestError()
+        result[key] = value
+    return result
+
+
+def _reject_binary_float(token: str) -> object:
+    """拒绝 NaN/Infinity/-Infinity（含 ``1e999`` 溢出形态）等 binary float。"""
+    if token in ("NaN", "Infinity", "-Infinity"):
+        raise _StrictManifestError()
+    return json.loads(token)
+
+
+def _decode_strict_object(raw: bytes) -> dict[str, object]:
+    """strict JSON object 解码（重复键/非有限常量/非 object → 违约）。"""
+    if not isinstance(raw, bytes):
+        raise _StrictManifestError()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _StrictManifestError() from None
+    try:
+        parsed = json.loads(
+            text,
+            parse_constant=_reject_binary_float,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        raise _StrictManifestError() from None
+    if type(parsed) is not dict:
+        raise _StrictManifestError()
+    return parsed
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class ManifestMediaRecord:
+    """manifest 中一条受控媒体的事实（不可变；构造即类型校验，fail-closed）。
+
+    - ``media_id``：受控媒体不透明 token（读取/绑定键）。
+    - ``filename``：脱敏原文件名（剥离 product-ingest 序号前缀后的 basename；
+      不含路径分隔符/控制字符）。
+    - ``mime_type``：detected MIME（受限白名单）；``width`` / ``height``：正整
+      数像素尺寸；``sha256``：暂存归一化内容哈希（内容寻址引用）。
+    """
+
+    media_id: str
+    filename: str
+    mime_type: str
+    width: int
+    height: int
+    sha256: str
+
+    def __init__(
+        self,
+        *,
+        media_id: object,
+        filename: object,
+        mime_type: object,
+        width: object,
+        height: object,
+        sha256: object,
+    ) -> None:
+        if not isinstance(media_id, str) \
+                or _OPAQUE_TOKEN_RE.fullmatch(media_id) is None:
+            raise _manifest_corrupt()
+        if not isinstance(filename, str) or not filename \
+                or "/" in filename or "\\" in filename \
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in filename):
+            raise _manifest_corrupt()
+        if not isinstance(mime_type, str) or mime_type not in ALLOWED_MIMES:
+            raise _manifest_corrupt()
+        if isinstance(width, bool) or not isinstance(width, int) or width <= 0 \
+                or isinstance(height, bool) or not isinstance(height, int) \
+                or height <= 0:
+            raise _manifest_corrupt()
+        if not isinstance(sha256, str) or _SHA256_RE.fullmatch(sha256) is None:
+            raise _manifest_corrupt()
+        object.__setattr__(self, "media_id", media_id)
+        object.__setattr__(self, "filename", filename)
+        object.__setattr__(self, "mime_type", mime_type)
+        object.__setattr__(self, "width", width)
+        object.__setattr__(self, "height", height)
+        object.__setattr__(self, "sha256", sha256)
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+def _clean_original_filename(original_path: object) -> str:
+    """original_path → 脱敏原文件名（剥离 product-ingest ``<index>-`` 前缀）。
+
+    original_path 必须是单路径组件（无分隔符/控制字符/超长）；前缀剥离只发生
+    一次且结果必须仍是非空单组件，否则 fail-closed（不回显文件名）。
+    """
+    if not isinstance(original_path, str) or not original_path \
+            or "/" in original_path or "\\" in original_path \
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in original_path) \
+            or len(original_path.encode("utf-8")) > 260:
+        raise _StrictManifestError()
+    name = _INDEX_PREFIX_RE.sub("", original_path, count=1)
+    if not name or "/" in name or "\\" in name \
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+        raise _StrictManifestError()
+    return name
+
+
+def intake_manifest_media(session: IntakeSession) -> tuple[ManifestMediaRecord, ...]:
+    """strict 读取 ``session.input_manifest_json`` 的受控媒体（product-ingest v1）。
+
+    - Session 缺失/非法 → 稳定 ``InvalidArgumentError``（reason
+      ``session_invalid``）；manifest 违约（未知/缺失/多余键、重复键、非有限
+      数、非法 MIME/哈希/尺寸/路径、重复 media_id）→ 稳定 ``InvalidStateError``
+      （reason ``intake_manifest_corrupt``），绝不猜测/归一。
+    - 返回按 manifest 顺序的唯一受控媒体事实（不含 duplicate 记录、不含路径
+      原文、不含 bytes）；零 IO。
+    """
+    if not isinstance(session, IntakeSession):
+        raise _invalid("session", REASON_SESSION_INVALID,
+                       "session must be an IntakeSession")
+    try:
+        document = _decode_strict_object(session.input_manifest_json)
+    except _StrictManifestError:
+        raise _manifest_corrupt() from None
+    if set(document) != _MANIFEST_TOP_KEYS:
+        raise _manifest_corrupt()
+    schema_version = document.get("schema_version")
+    if document.get("manifest_kind") != MANIFEST_KIND \
+            or type(schema_version) is not int \
+            or schema_version != MANIFEST_SCHEMA_VERSION:
+        raise _manifest_corrupt()
+    media = document.get("media")
+    if not isinstance(media, list):
+        raise _manifest_corrupt()
+    records: list[ManifestMediaRecord] = []
+    seen: set[str] = set()
+    try:
+        for index, entry in enumerate(media):
+            if type(entry) is not dict or set(entry) != _MEDIA_ENTRY_KEYS:
+                raise _manifest_corrupt()
+            media_id = entry.get("media_id")
+            if not isinstance(media_id, str) or media_id in seen:
+                raise _manifest_corrupt()
+            seen.add(media_id)
+            filename = _clean_original_filename(entry.get("original_path"))
+            records.append(ManifestMediaRecord(
+                media_id=media_id,
+                filename=filename,
+                mime_type=entry.get("detected_mime"),
+                width=entry.get("width"),
+                height=entry.get("height"),
+                sha256=entry.get("normalized_sha256"),
+            ))
+    except _StrictManifestError:
+        raise _manifest_corrupt() from None
+    return tuple(records)
+
+
+# ---------------------------------------------------------------------------
+# 受控生成配置（IntakeGenerationSettings）与 Resolver 生产实现
+# ---------------------------------------------------------------------------
+
+
+class IntakeGenerationSettings:
+    """远端模型生成任务的**显式非敏感配置**（S7-01e2；构造即校验，fail-closed）。
+
+    只携带非敏感值：``profile_key`` / ``provider_kind`` / ``base_url`` /
+    ``model`` / ``capabilities`` / 可选 ``credential_ref``（**只引用**，永不携带
+    key 本身）/ ``prompt``（受控提示正文）/ ``prompt_version`` /
+    ``schema_version`` / ``adapter_versions``（每个可生成 product type 的受控
+    adapter 版本）/ 可选 ``parameters``。API key 只经统一
+    ``FileCredentialResolver`` 在实际模型调用时按 ``credential_ref`` 解析。
+
+    构造期（组合方/调用方显式提供；本对象不读环境变量/文件/网络）：
+
+    - 必填 profile_key / base_url / model / prompt / adapter_versions；不提供
+      缺省值（不默认真实 key / 模型 / prompt / base_url）。
+    - ``base_url`` 经 ``ProfileSnapshot`` 构造器按 provider kind 校验：
+      ``openai_compatible`` 仅 HTTPS；``lm_studio`` 仅 loopback HTTP(S)——
+      HTTP remote 一律 fail-closed。
+    - ``parameters`` 必须为 JSON-safe 映射且不含保留键（model/messages/stream）
+      与敏感键名；capabilities 必须含 ``text``（可含 ``vision``）。
+    - adapter_versions 至少一项；key/version 均按受控 token 校验。
+    - 任何违约 → 稳定 ``ConfigurationError``（reason ``generation_settings_``
+      ``invalid``；details 只含 field/reason），不回显配置值。
+    """
+
+    __slots__ = (
+        "_profile",
+        "_prompt",
+        "_adapter_rows",
+        "_adapter_by_type",
+        "_timeout_seconds",
+    )
+
+    def __init__(
+        self,
+        *,
+        profile_key: object,
+        provider_kind: object,
+        base_url: object,
+        model: object,
+        prompt: object,
+        adapter_versions: object,
+        capabilities: object = ("text",),
+        credential_ref: object = None,
+        prompt_version: object = DEFAULT_PROMPT_VERSION,
+        schema_version: object = DEFAULT_SCHEMA_VERSION,
+        timeout_seconds: object = DEFAULT_GENERATION_TIMEOUT_SECONDS,
+        parameters: object = None,
+    ) -> None:
+        try:
+            if not isinstance(profile_key, str) \
+                    or _MACHINE_TOKEN_RE.fullmatch(profile_key) is None:
+                raise _invalid("profile_key", REASON_GENERATION_SETTINGS_INVALID,
+                               "profile_key must be a machine token")
+            rows = _clean_adapter_rows(adapter_versions)
+            capabilities_set = _clean_capabilities(capabilities)
+            if AiCapability.TEXT not in capabilities_set:
+                raise _invalid("capabilities",
+                               REASON_GENERATION_SETTINGS_INVALID,
+                               "capabilities must include text")
+            cleaned_prompt = _clean_settings_prompt(prompt)
+            cleaned_ref = _clean_settings_credential_ref(credential_ref)
+            cleaned_version = _clean_settings_version_token
+            version_probe = cleaned_version(prompt_version, field="prompt_version")
+            schema_probe = cleaned_version(schema_version, field="schema_version")
+            timeout = _clean_settings_timeout(timeout_seconds)
+            cleaned_parameters = _clean_settings_parameters(parameters)
+            profile = ProfileSnapshot(
+                profile_key=profile_key,
+                task_type=TASK_TYPE_INTAKE_PROPOSAL,
+                provider_kind=provider_kind,
+                base_url=base_url,
+                model=model,
+                prompt_version=version_probe,
+                schema_version=schema_probe,
+                capabilities=capabilities_set,
+                parameters=cleaned_parameters,
+                credential_ref=cleaned_ref,
+            )
+        except ConfigurationError:
+            raise
+        except CommerceOpsError as exc:
+            raise ConfigurationError(
+                "the intake generation settings are invalid",
+                details={"reason": REASON_GENERATION_SETTINGS_INVALID},
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - 构造违约统一 fail-closed
+            raise ConfigurationError(
+                "the intake generation settings are invalid",
+                details={"reason": REASON_GENERATION_SETTINGS_INVALID},
+            ) from exc
+        self._profile = profile
+        self._prompt = cleaned_prompt
+        self._adapter_rows = rows
+        self._adapter_by_type = {key: version for key, version in rows}
+        self._timeout_seconds = timeout
+
+    # ------------------------------------------------------------ 只读面
+
+    @property
+    def profile(self) -> ProfileSnapshot:
+        """本次部署的模型 Profile 快照（不可变；无 secret）。"""
+        return self._profile
+
+    @property
+    def prompt(self) -> str:
+        """受控 Prompt 正文（只来自本配置）。"""
+        return self._prompt
+
+    @property
+    def adapter_rows(self) -> tuple[tuple[str, str], ...]:
+        """(product_type_key, adapter_version) 受控行（确定性排序；只读元组）。"""
+        return self._adapter_rows
+
+    @property
+    def timeout_seconds(self) -> float:
+        return self._timeout_seconds
+
+    def adapter_version_for(self, product_type_key: object) -> str | None:
+        """某 product type 的受控 adapter_version；未配置 → None。"""
+        if not isinstance(product_type_key, str):
+            return None
+        return self._adapter_by_type.get(product_type_key)
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+def _clean_adapter_rows(value: object) -> tuple[tuple[str, str], ...]:
+    """adapter_versions：非空映射；key/version 受控 token；确定性排序。"""
+    if isinstance(value, (str, bytes)) or not isinstance(value, Mapping):
+        raise _invalid("adapter_versions", REASON_GENERATION_SETTINGS_INVALID,
+                       "adapter_versions must be a mapping of product type "
+                       "keys to adapter versions")
+    if not value:
+        raise _invalid("adapter_versions", REASON_GENERATION_SETTINGS_INVALID,
+                       "adapter_versions must not be empty")
+    rows: list[tuple[str, str]] = []
+    for raw_key, raw_version in value.items():
+        if not isinstance(raw_key, str) \
+                or _MACHINE_TOKEN_RE.fullmatch(raw_key) is None:
+            raise _invalid("adapter_versions",
+                           REASON_GENERATION_SETTINGS_INVALID,
+                           "adapter version keys must be machine tokens")
+        if not isinstance(raw_version, str) \
+                or _VERSION_TOKEN_RE.fullmatch(raw_version) is None:
+            raise _invalid("adapter_versions",
+                           REASON_GENERATION_SETTINGS_INVALID,
+                           "adapter versions must be version tokens")
+        rows.append((raw_key, raw_version))
+    return tuple(sorted(rows))
+
+
+def _clean_capabilities(value: object) -> frozenset[AiCapability]:
+    """capabilities：非空可迭代，成员 ∈ {text, vision}。"""
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise _invalid("capabilities", REASON_GENERATION_SETTINGS_INVALID,
+                       "capabilities must be an iterable of capability tokens")
+    cleaned: set[AiCapability] = set()
+    for index, item in enumerate(value):
+        if isinstance(item, AiCapability):
+            member = item
+        elif isinstance(item, str):
+            try:
+                member = AiCapability(item)
+            except ValueError:
+                raise _invalid(f"capabilities[{index}]",
+                               REASON_GENERATION_SETTINGS_INVALID,
+                               "unknown capability token") from None
+        else:
+            raise _invalid(f"capabilities[{index}]",
+                           REASON_GENERATION_SETTINGS_INVALID,
+                           "capabilities must be tokens or members")
+        cleaned.add(member)
+    return frozenset(cleaned)
+
+
+def _clean_settings_prompt(value: object) -> str:
+    """Prompt：必填非空字符串；只允许 \\t/\\n/\\r 控制字符；限长。"""
+    if not isinstance(value, str):
+        raise _invalid("prompt", REASON_GENERATION_SETTINGS_INVALID,
+                       "prompt must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise _invalid("prompt", REASON_GENERATION_SETTINGS_INVALID,
+                       "prompt must not be empty")
+    for ch in stripped:
+        if (ord(ch) < 0x20 or ord(ch) == 0x7F) and ch not in "\t\n\r":
+            raise _invalid("prompt", REASON_GENERATION_SETTINGS_INVALID,
+                           "prompt must not contain control characters")
+    if len(stripped) > 200_000:
+        raise _invalid("prompt", REASON_GENERATION_SETTINGS_INVALID,
+                       "prompt is too long")
+    return stripped
+
+
+def _clean_settings_credential_ref(value: object) -> str | None:
+    """credential_ref：None 或合法不透明 token（只引用 secrets，不携带值）。"""
+    if value is None:
+        return None
+    if not isinstance(value, str) \
+            or _OPAQUE_TOKEN_RE.fullmatch(value) is None:
+        raise _invalid("credential_ref", REASON_GENERATION_SETTINGS_INVALID,
+                       "credential_ref must be an opaque token or None")
+    return value
+
+
+def _clean_settings_version_token(value: object, *, field: str) -> str:
+    if not isinstance(value, str) \
+            or _VERSION_TOKEN_RE.fullmatch(value) is None:
+        raise _invalid(field, REASON_GENERATION_SETTINGS_INVALID,
+                       f"{field} must be a version token")
+    return value
+
+
+def _clean_settings_timeout(value: object) -> float:
+    """timeout：有限正数（bool/NaN/∞/<=0 拒绝）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _invalid("timeout_seconds", REASON_GENERATION_SETTINGS_INVALID,
+                       "timeout_seconds must be a positive finite number")
+    if isinstance(value, float) and not _isfinite(value):
+        raise _invalid("timeout_seconds", REASON_GENERATION_SETTINGS_INVALID,
+                       "timeout_seconds must be a positive finite number")
+    if value <= 0:
+        raise _invalid("timeout_seconds", REASON_GENERATION_SETTINGS_INVALID,
+                       "timeout_seconds must be a positive finite number")
+    return float(value)
+
+
+def _isfinite(value: float) -> bool:
+    return value == value and value not in (float("inf"), float("-inf"))
+
+
+_RESERVED_BODY_KEYS = frozenset({"model", "messages", "stream"})
+
+
+def _clean_settings_parameters(value: object) -> dict[str, object]:
+    """parameters：None → {}；否则 JSON-safe 深拷贝且无敏感键/保留键。"""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise _invalid("parameters", REASON_GENERATION_SETTINGS_INVALID,
+                       "parameters must be a mapping or None")
+    collisions = [key for key in value if key in _RESERVED_BODY_KEYS]
+    if collisions:
+        raise _invalid("parameters", REASON_GENERATION_SETTINGS_INVALID,
+                       "parameters must not override reserved request keys")
+    from commerce_ops.application.ai.validation import is_sensitive_key_name
+
+    def deep_copy(item: object) -> object:
+        if item is None or isinstance(item, (bool, int, str)):
+            return item
+        if isinstance(item, float):
+            if not _isfinite(item):
+                raise _invalid("parameters",
+                               REASON_GENERATION_SETTINGS_INVALID,
+                               "parameters must be JSON-safe")
+            return item
+        if isinstance(item, Mapping):
+            result: dict[str, object] = {}
+            for key, child in item.items():
+                if not isinstance(key, str):
+                    raise _invalid("parameters",
+                                   REASON_GENERATION_SETTINGS_INVALID,
+                                   "parameters must be JSON-safe")
+                if is_sensitive_key_name(key):
+                    raise _invalid("parameters",
+                                   REASON_GENERATION_SETTINGS_INVALID,
+                                   "parameters must not carry sensitive keys")
+                result[key] = deep_copy(child)
+            return result
+        if isinstance(item, (list, tuple)):
+            return [deep_copy(child) for child in item]
+        raise _invalid("parameters", REASON_GENERATION_SETTINGS_INVALID,
+                       "parameters must be JSON-safe")
+
+    return dict(deep_copy(dict(value)))
+
+
+class ConfiguredIntakeGenerationResolver:
+    """``IntakeGenerationConfigResolver`` 生产实现（只读受控配置）。
+
+    构造注入 ``IntakeGenerationSettings``（显式非敏感配置；类型不满足 →
+    稳定 ``InvalidArgumentError``，reason ``dependency_invalid``）。每次
+    ``resolve`` 返回冻结 ``IntakeGenerationConfig``：
+
+    - ``product_type_key`` 未在配置声明 → 稳定 ``ConfigurationError``
+      （reason ``product_type_unconfigured``；不回显 key）。
+    - ``has_media=True`` 但 Profile 无 vision 能力 → 稳定
+      ``ConfigurationError``（reason ``vision_required``）——在 AI_RUNNING
+      持久化之前 fail-closed（Application 层以同一语义兜底）。
+    - Prompt / adapter_version / timeout 只来自配置；ProfileSnapshot 在配置
+      构造期已校验（remote HTTPS / LM Studio loopback / 无 secret）。
+    ``repr`` 恒 ``<redacted>``；无任何 IO/网络副作用。
+    """
+
+    __slots__ = ("_settings",)
+
+    def __init__(self, settings: object) -> None:
+        if type(settings) is not IntakeGenerationSettings:
+            raise _invalid("settings", REASON_DEPENDENCY_INVALID,
+                           "the resolver requires IntakeGenerationSettings")
+        self._settings = settings
+
+    def resolve(
+        self,
+        *,
+        product_type_key: str,
+        has_media: bool,
+    ) -> IntakeGenerationConfig:
+        if not isinstance(product_type_key, str) \
+                or _MACHINE_TOKEN_RE.fullmatch(product_type_key) is None:
+            raise _invalid("product_type_key", REASON_DEPENDENCY_INVALID,
+                           "product_type_key must be a machine token")
+        if type(has_media) is not bool:
+            raise _invalid("has_media", REASON_DEPENDENCY_INVALID,
+                           "has_media must be a boolean")
+        adapter_version = self._settings.adapter_version_for(product_type_key)
+        if adapter_version is None:
+            raise ConfigurationError(
+                "no generation configuration is declared for this product type",
+                details={"reason": REASON_PRODUCT_TYPE_UNCONFIGURED,
+                         "field": "product_type_key"},
+            )
+        profile = self._settings.profile
+        if has_media and not profile.supports_vision:
+            raise ConfigurationError(
+                "media input requires a vision-capable generation profile",
+                details={"reason": REASON_GENERATION_VISION_REQUIRED},
+            )
+        try:
+            return IntakeGenerationConfig(
+                profile=profile,
+                prompt=self._settings.prompt,
+                adapter_version=adapter_version,
+                timeout_seconds=self._settings.timeout_seconds,
+            )
+        except CommerceOpsError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 配置违约防御
+            raise ConfigurationError(
+                "the generation configuration is not usable",
+                details={"reason": REASON_GENERATION_SETTINGS_INVALID},
+            ) from exc
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+# ---------------------------------------------------------------------------
+# 提交准备生产实现（IntakeSubmissionPreparationAdapter）
+# ---------------------------------------------------------------------------
+
+
+def _derive_identity(*parts: str) -> str:
+    """固定域 + ``\\x1f`` 分隔段的完整 SHA-256（64 位小写 hex）。
+
+    与既有 web ``derive_intake_token`` / migration ``_derive`` 同一确定性纪律；
+    输入非法（非字符串/控制字符）由调用方先行清洗。
+    """
+    digest = hashlib.sha256()
+    digest.update(_ID_DOMAIN.encode("utf-8"))
+    for index, part in enumerate(parts):
+        if index:
+            digest.update(_ID_SEPARATOR.encode("utf-8"))
+        digest.update(part.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _feature_code(value: object, *, field: str) -> str | None:
+    """维度当前 code → SKU 特征代码（大写 ASCII 字母/数字，1–5 位）。
+
+    确定性映射：保留大写 ASCII 字母/数字；空/非 ASCII 后为空或超 5 位一律
+    fail-closed（reason ``feature_code_mapping_unsafe``）——**不截断、不猜码**，
+    避免静默代码冲突。None（维度无当前值）→ None。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidStateError(
+            "a dimension code cannot be mapped to a safe SKU feature code",
+            details={"field": field, "reason": REASON_FEATURE_CODE_UNSAFE},
+        )
+    mapped = "".join(ch for ch in value.upper() if ch in _UPPER_ALNUM)
+    if not mapped or _FEATURE_CODE_RE.fullmatch(mapped) is None:
+        raise InvalidStateError(
+            "a dimension code cannot be mapped to a safe SKU feature code",
+            details={"field": field, "reason": REASON_FEATURE_CODE_UNSAFE},
+        )
+    return mapped
+
+
+class IntakeSubmissionPreparationAdapter:
+    """``IntakeSubmissionPreparationPort`` 生产实现（确定性正式身份/媒体事实）。
+
+    无状态；``prepare(session, idempotency_key)`` 只从**当前** Session /
+    Proposal / manifest 与幂等键生成 ``PreparedSubmission``：
+
+    - ``mutation_id`` / ``product_id`` / ``revision_id`` / ``hero_version_id``
+      = 固定域 SHA-256(session_id, idempotency_key)（同请求重复调用/崩溃重试
+      逐字节相等；proposal 结构漂移由既有 Apply 计划哈希/身份核对 fail-closed，
+      本层不重复校验内容）。
+    - Style/Variant 映射行逐条覆盖 Proposal（缺/多 → 稳定错误）。单 Style 提案
+      → 正式 ``DEFAULT`` style（无 style_code）；**多个命名 Style** 需要受控
+      style_key/style_code 人工确认（Web 尚无此接缝）→ 稳定
+      ``InvalidStateError``（reason ``named_styles_unconfirmed``），绝不自行
+      发明款式代码。variant_key 由确认的维度事实确定性派生（``<color>-<size>``
+      组合，无维度时 ``DEFAULT``）；color/size 特征代码 = 维度当前 code 的
+      大写 ASCII 映射（不安全映射 fail-closed）。
+    - 媒体事实 = Session manifest 的全部受控媒体（strict 解析；损坏 fail-
+      closed），sha256 引用暂存归一化内容；Apply 期以实际 bytes 复核。
+    - AI/Web/时钟/随机/存储一律不参与身份派生。
+
+    错误 details 只含稳定 field/reason；``repr`` 恒 ``<redacted>``。
+    """
+
+    __slots__ = ()
+
+    def prepare(
+        self, *, session: IntakeSession, idempotency_key: str,
+    ) -> PreparedSubmission:
+        if not isinstance(session, IntakeSession):
+            raise _invalid("session", REASON_PREPARATION_INPUT_INVALID,
+                           "session must be an IntakeSession")
+        if not isinstance(idempotency_key, str) or not idempotency_key \
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in idempotency_key):
+            raise _invalid("idempotency_key", REASON_PREPARATION_INPUT_INVALID,
+                           "idempotency_key must be a non-empty token")
+        proposal = session.proposal
+        if proposal is None:
+            raise InvalidStateError(
+                "an intake submission requires a reviewed proposal",
+                details={"reason": REASON_PREPARATION_NO_PROPOSAL},
+            )
+        # 状态机由 Apply 服务按既有会话状态权威分派（REVIEW 首次 / APPLYING
+        # 崩溃重试 / APPLIED 同请求重放都携带同一 proposal 与身份输入，本层不做
+        # 二次状态门禁——会话推进或漂移由既有计划哈希/身份核对 fail-closed）。
+        facts = tuple(
+            MediaFact(
+                media_id=record.media_id,
+                sha256=record.sha256,
+                filename=record.filename,
+                image_format=_MIME_TO_FORMAT.get(record.mime_type),
+                width=record.width,
+                height=record.height,
+            )
+            for record in intake_manifest_media(session)
+        )
+        mutation_id = _derive_identity(
+            "mutation", session.session_id, idempotency_key)
+        product_id = _derive_identity(
+            "product", session.session_id, idempotency_key)
+        revision_id = _derive_identity(
+            "revision", session.session_id, idempotency_key)
+        hero_version_id = _derive_identity(
+            "hero-version", session.session_id, idempotency_key)
+        styles, variants = self._identity_rows(proposal, mutation_id)
+        return PreparedSubmission(
+            mutation_id=mutation_id,
+            identity_plan=IntakeIdentityPlan(
+                product_id=product_id,
+                revision_id=revision_id,
+                hero_version_id=hero_version_id,
+                styles=styles,
+                variants=variants,
+            ),
+            media_facts=facts,
+        )
+
+    # ------------------------------------------------------------ 内部
+
+    @staticmethod
+    def _identity_rows(
+        proposal: ProposalDraft, mutation_id: str,
+    ) -> tuple[tuple[StyleIdentity, ...], tuple[VariantIdentity, ...]]:
+        """Proposal → 正式 Style/Variant 映射行（确定性；覆盖不全 fail-closed）。"""
+        if len(proposal.styles) != 1:
+            raise InvalidStateError(
+                "named multi-style proposals need a style-code confirmation "
+                "seam that is not part of the intake review flow",
+                details={"reason": REASON_NAMED_STYLES_UNCONFIRMED},
+            )
+        draft_style = proposal.styles[0]
+        style_row = StyleIdentity(
+            draft_style_id=draft_style.style_id,
+            style_id=_derive_identity(
+                "style", mutation_id, draft_style.style_id),
+            style_key=DEFAULT_KEY,
+        )
+        variant_rows: list[VariantIdentity] = []
+        for variant in draft_style.variants:
+            variant_rows.append(VariantIdentity(
+                draft_variant_id=variant.variant_id,
+                variant_id=_derive_identity(
+                    "variant", mutation_id, draft_style.style_id,
+                    variant.variant_id),
+                variant_key=_variant_key(variant),
+                color_code=_feature_code(
+                    _dimension_code(variant, "color"), field="color_code"),
+                size_code=_feature_code(
+                    _dimension_code(variant, "size"), field="size_code"),
+            ))
+        return (style_row,), tuple(variant_rows)
+
+
+def _dimension_code(variant: object, kind: str) -> str | None:
+    """Variant 当前维度 code（kind ∈ color/size）；无维度/无当前值 → None。"""
+    if kind == "color":
+        dimension = getattr(variant, "color_dimension", None)
+    else:
+        dimension = getattr(variant, "size_dimension", None)
+    if dimension is None:
+        return None
+    current = getattr(dimension, "current", None)
+    if current is None:
+        return None
+    return getattr(current, "code", None)
+
+
+def _variant_key(variant: object) -> str:
+    """Variant 正式 key：由确认维度事实确定性派生（无维度 → DEFAULT）。"""
+    color = _dimension_code(variant, "color")
+    size = _dimension_code(variant, "size")
+    if color is None and size is None:
+        return DEFAULT_KEY
+    parts = []
+    if color is not None:
+        parts.append(color)
+    if size is not None:
+        parts.append(size)
+    key = "-".join(parts)
+    if not key or len(key) > 200 \
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key):
+        raise InvalidStateError(
+            "a variant key cannot be derived from its dimension facts",
+            details={"reason": REASON_FEATURE_CODE_UNSAFE},
+        )
+    return key
