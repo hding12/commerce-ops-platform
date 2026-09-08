@@ -1,21 +1,24 @@
-"""S7-02 restore 内核测试（C2：只读校验后的 Files+SQLite 根级原子恢复）。
+"""S7-02 restore 内核测试（依 plans/2026-09-08-v2-s7-02-backup-migration-contract.md §5）。
 
 只使用 ``tmp_path`` 与合成临时根（显式 ``COMMERCE_OPS_DATA_ROOT`` /
 ``COMMERCE_OPS_SECRETS_ROOT``）；不读取正式运行态/secrets/媒体/日志。覆盖：
 
-- 成功：缺失目标与空真实目录目标 → ``restored``（manifest 整树精确一致、DB 行
-  一致、restore-report 证据只写显式 evidence_dir、备份目录零写、无残留 staging）；
-  空数据根备份恢复（空受管目录）；audit 成功事件。
-- 幂等/漂移：重复调用 → ``already_restored`` 零写且报告字节确定；既有目标带多余
-  内容/隐藏内容/多余空目录 → ``activation_conflict``（绝不覆盖）；目标为文件/
-  符号链接、父目录缺失/符号链接 → fail-closed；目标与备份/secrets/forbidden root
-  realpath 重叠 → ``target_overlap``。
-- 门禁：注入门禁以 ``system.restore`` 在写前被消费并原样传播拒绝；真实门禁在
-  write_enabled 状态放行；非 CLI/非 Admin 拒绝（含 denied 审计）；失败审计
-  best-effort 不掩盖原始错误。
+- 成功：缺失目标与空真实目录目标 → ``restored``（空壳经受限 rmdir 移除后单次
+  rename，绝不 rename 覆盖）；空数据根备份恢复；manifest 整树精确一致；证据报告
+  只写显式 evidence_dir（缺失父目录安全创建）；备份目录零写。
+- 幂等/漂移（合同 §5.1）：既有非空目标（垃圾/隐藏/多余空目录/文件占位）→
+  ``target_not_empty``；既有目标整树与 manifest 精确一致 → ``already_restored``
+  零写；激活期 rename 竞态（非精确现状）→ ``activation_conflict``。
+- 离线命令模型（合同 §5.1/§7.1，冻结）：RestoreService **不消费
+  ``MaintenanceWriteGate``**（无 gate 依赖、无伪造 gate；allowlist 未扩展）；只要求
+  CLI + Admin；在默认 maintenance（无 system_state 行）下照常执行。
+- 符号链接/重叠：目标自身 symlink → ``target_symlink``；父目录/中间祖先 symlink →
+  ``target_ancestor_symlink``；目标/证据目录与备份、secrets、forbidden root 及
+  相互之间 realpath 重叠 → ``target_overlap``；证据祖先 symlink → 拒绝。
 - 篡改与故障：备份 payload/verify-report 篡改 → restore 前 verify 阻断；copy 中断
-  / staging SQLite 三查失败 → 清理 sibling staging、不留半根；rename 竞态占用 →
-  按现状分类（漂移 → activation_conflict）；激活后 fsync 故障 → 重复调用识别
+  / staging SQLite 三查失败 → 清理 staging、不留半根；空壳复核与受限 rmdir 之间
+  出现条目 → ``target_not_empty`` 中止（绝不 rename 覆盖）；rmdir 不可执行 →
+  fail-closed；rename 竞态占用 → 按现状分类；激活后 fsync 故障 → 重复调用识别
   ``already_restored``。
 - 不实现 CLI / 迁移；不执行正式恢复。
 """
@@ -24,6 +27,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import inspect
 import json
 import os
 import sqlite3
@@ -44,7 +48,6 @@ from commerce_ops.application.backup import (
 import commerce_ops.application.backup.restore as restore_module
 from commerce_ops.application.contracts import (
     Capability,
-    ConflictError,
     ExecutionContext,
     PermissionDeniedError,
     Role,
@@ -54,6 +57,7 @@ from commerce_ops.application.contracts import (
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
     ConfigurationError,
+    ConflictError,
     ErrorCode,
     InvalidStateError,
 )
@@ -122,36 +126,17 @@ class _FakeAudit:
         return list(reversed(self.events))[:limit]
 
 
-class _AllowRestoreGate(MaintenanceWriteGate):
-    """记录型门禁替身：记录 (context, operation) 并按 allow 决定是否放行。
-
-    构造不触碰父类仓库依赖（isinstance(MaintenanceWriteGate) 仍成立），只用于
-    验证本内核确实在写前以 ``system.restore`` 消费注入门禁并原样传播拒绝。
-    """
-
-    def __init__(self, *, allow: bool = True) -> None:
-        self.allow = allow
-        self.calls: list[tuple[object, str]] = []
-
-    def require_write_allowed(self, context: ExecutionContext, operation: str) -> None:
-        self.calls.append((context, operation))
-        if not self.allow:
-            raise PermissionDeniedError(
-                "operation is not allowed while the system is in maintenance read-only mode",
-                details={"reason": "maintenance_read_only"},
-            )
-
-
 @dataclass
 class Stack:
     base: Path
     paths: DataPaths
     database: SQLiteDatabase
-    gate: MaintenanceWriteGate
+    gate: MaintenanceWriteGate  # 真实门禁：仅用于 fixture 栈（备份 create）；恢复不消费
     audit: _FakeAudit
     service: BackupCreateService
     backups_dir: Path
     secrets_root: Path
+    lock_root: Path
 
 
 def _make_stack(base: Path) -> Stack:
@@ -179,6 +164,8 @@ def _make_stack(base: Path) -> Stack:
         audit_repository=fake_audit,
     )
     backups_dir = base / "backups"
+    lock_root = base / "locks"
+    lock_root.mkdir(exist_ok=True)
     return Stack(
         base=base,
         paths=paths,
@@ -188,13 +175,14 @@ def _make_stack(base: Path) -> Stack:
         service=service,
         backups_dir=backups_dir,
         secrets_root=secrets_root,
+        lock_root=lock_root,
     )
 
 
 @pytest.fixture
 def stack(tmp_path) -> Stack:
-    # macOS 的 /tmp 与 /var 是系统级 symlink（/private/tmp、/private/var）；恢复内核
-    # 逐级拒绝任一既存祖先 symlink，测试基座须用解析后的真实路径。
+    # macOS 的 /tmp 与 /var 是系统级 symlink（/private/tmp、/private/var）；祖先链
+    # 检查逐级拒绝 symlink，测试基座须用解析后的真实路径。
     return _make_stack(Path(os.path.realpath(tmp_path)))
 
 
@@ -339,6 +327,10 @@ def _entries(directory: Path) -> set[str]:
     return set(os.listdir(directory))
 
 
+def _staging_leftovers(parent: Path) -> list[str]:
+    return [name for name in _entries(parent) if name.startswith(".restore-staging-")]
+
+
 def _reason(exc: BaseException) -> str:
     assert isinstance(exc, CommerceOpsError)
     details = exc.details
@@ -359,13 +351,10 @@ def _create_backup(stack: Stack, backup_id: str = "bck-restore-001") -> Path:
     return Path(result.backup_dir)
 
 
-def _make_restore_service(
-    stack: Stack, *, gate: MaintenanceWriteGate | None = None
-) -> restore_module.RestoreService:
-    selected = gate if gate is not None else _AllowRestoreGate()
-    lock = GlobalWriteLock(Path(stack.base / "restore.lock"))
+def _make_restore_service(stack: Stack) -> restore_module.RestoreService:
+    """恢复服务：只注入短时互斥锁 + 审计；**不注入/不消费任何 MaintenanceWriteGate**。"""
+    lock = GlobalWriteLock(Path(stack.lock_root / "restore.lock"))
     return restore_module.RestoreService(
-        gate=selected,
         write_lock=lock,
         audit_repository=stack.audit,
     )
@@ -398,6 +387,12 @@ def _call_restore(
     }
     values.update(overrides)
     return service.restore(_cli(), **values)  # type: ignore[arg-type]
+
+
+def _restore_events(stack: Stack) -> list[object]:
+    return [
+        event for event in stack.audit.events if getattr(event, "action") == "restore"
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -455,21 +450,21 @@ class TestRestoreSuccess:
         assert result.report.files_expected == len(manifest.files)
         assert result.report.references_revisions == 2
         assert result.report.references_blobs == 2
-        # 审计成功事件（仅本恢复尝试追加 1 条；备份 create 事件已在上文）。
-        restore_events = [
-            event for event in stack.audit.events
-            if getattr(event, "action") == "backup.restore"
-        ]
-        assert len(restore_events) == 1
-        event = restore_events[0]
-        assert event.action == "backup.restore"
+        # 审计成功事件（action/object_type = restore；仅本恢复尝试追加 1 条）。
+        events = _restore_events(stack)
+        assert len(events) == 1
+        event = events[0]
+        assert event.action == "restore"
+        assert event.object_type == "restore"
         assert event.object_id == "bck-restore-001"
         assert event.result.value == "success"
         # 备份零写：内容/mtime/树结构完全不变；父目录无残留 staging。
         assert _tree_snapshot(backup) == backup_before
         assert _entries(target_parent) == {"restored-root"}
+        assert _staging_leftovers(target_parent) == []
 
     def test_restore_into_existing_empty_directory(self, stack: Stack) -> None:
+        """空真实目录目标：空壳经受限 rmdir 移除后单次 rename 激活。"""
         backup = _create_backup(stack, backup_id="bck-restore-empty-target")
         target_parent, evidence_dir = _restore_env(stack)
         target = target_parent / "precreated-empty"
@@ -480,6 +475,86 @@ class TestRestoreSuccess:
         assert result.status == "restored"
         manifest = BackupManifest.parse_bytes((backup / MANIFEST_FILENAME).read_bytes())
         assert restore_module._tree_matches_manifest(str(target), manifest)
+
+    def test_activation_removes_empty_shell_via_restricted_rmdir_before_rename(
+        self, stack: Stack, monkeypatch
+    ) -> None:
+        """反例：空壳必须在 rename 前经受限 rmdir 移除——绝不允许 rename 覆盖。
+
+        以调用计数包装 ``os.rmdir``：正确流程在激活期对目标空壳恰好调用一次
+        ``rmdir``（随后 rename 落在缺失目标上）；若实现直接 rename 覆盖既有空目录
+        则不会调用 ``rmdir(target)`` → 断言失败（red）。
+        """
+        backup = _create_backup(stack, backup_id="bck-restore-rmdir-flow")
+        target_parent, evidence_dir = _restore_env(stack)
+        target = target_parent / "shell-root"
+        target.mkdir()
+        real_rmdir = restore_module.os.rmdir
+        calls: list[str] = []
+
+        def recording_rmdir(path: str) -> None:
+            calls.append(path)
+            return real_rmdir(path)
+
+        monkeypatch.setattr(restore_module.os, "rmdir", recording_rmdir)
+        result = _call_restore(stack, _make_restore_service(stack), backup, target, evidence_dir)
+        assert result.status == "restored"
+        assert calls.count(str(target)) == 1  # 空壳只经一次受限 rmdir 移除
+
+    def test_activation_fails_closed_if_empty_shell_cannot_be_removed(
+        self, stack: Stack, monkeypatch
+    ) -> None:
+        """反例：空壳无法 rmdir（注入 EACCES）→ 恢复必须 fail-closed（绝不 rename
+        覆盖）；目标空壳原样保留、staging 清理干净。"""
+        backup = _create_backup(stack, backup_id="bck-restore-rmdir-denied")
+        backup_before = _tree_snapshot(backup)
+        target_parent, _evidence_dir = _restore_env(stack)
+        target = target_parent / "denied-shell-root"
+        target.mkdir()
+        real_rmdir = restore_module.os.rmdir
+
+        def denying_rmdir(path: str) -> None:
+            if os.path.normpath(path) == str(target):
+                raise OSError(errno.EACCES, "permission denied")
+            return real_rmdir(path)
+
+        monkeypatch.setattr(restore_module.os, "rmdir", denying_rmdir)
+        with pytest.raises(CommerceOpsError) as caught:
+            _call_restore(stack, _make_restore_service(stack), backup, target)
+        assert caught.value.code is ErrorCode.INTERNAL_ERROR
+        # 空壳未被 rename 覆盖：原样保留（仍为空目录）；无 staging 残留；备份零写。
+        assert target.is_dir()
+        assert _entries(target) == set()
+        assert _entries(target_parent) == {"denied-shell-root"}
+        assert _staging_leftovers(target_parent) == []
+        assert _tree_snapshot(backup) == backup_before
+
+    def test_entry_appearing_between_recheck_and_rmdir_aborts_target_not_empty(
+        self, stack: Stack, monkeypatch
+    ) -> None:
+        """反例（合同 §5.1）：空壳复核与受限 rmdir 之间出现条目 → 中止
+        ``target_not_empty``，绝不 rename 覆盖；既有内容原样保留。"""
+        backup = _create_backup(stack, backup_id="bck-restore-rmdir-race")
+        backup_before = _tree_snapshot(backup)
+        target_parent, _evidence_dir = _restore_env(stack)
+        target = target_parent / "race-shell-root"
+        target.mkdir()
+        real_rmdir = restore_module.os.rmdir
+
+        def filling_rmdir(path: str) -> None:
+            if os.path.normpath(path) == str(target):
+                with open(os.path.join(path, "racer.txt"), "w") as handle:
+                    handle.write("concurrent writer")
+            return real_rmdir(path)  # 非空 → ENOTEMPTY
+
+        monkeypatch.setattr(restore_module.os, "rmdir", filling_rmdir)
+        with pytest.raises(ConfigurationError) as caught:
+            _call_restore(stack, _make_restore_service(stack), backup, target)
+        assert _reason(caught.value) == "target_not_empty"
+        # 空壳内容（racer.txt）保留；无半根/staging 残留；备份零写。
+        assert _entries(target) == {"racer.txt"}
+        assert _staging_leftovers(target_parent) == []
+        assert _tree_snapshot(backup) == backup_before
 
     def test_restore_of_empty_data_root_backup(self, empty_stack: Stack) -> None:
         """空数据根备份：恢复产物 = db payload + 空受管目录 revisions/media-blobs。"""
@@ -524,9 +599,6 @@ class TestRestoreSuccess:
         assert second.manifest_sha256 == first.manifest_sha256
         assert second.report.status == "already_restored"
         # 证据确定性：already_restored 的报告与 restored 报告仅 status 不同，其余一致。
-        assert (
-            second.report.canonical_bytes != first.report.canonical_bytes
-        )
         restored_json = json.loads(first.report.canonical_bytes)
         again_json = json.loads(second.report.canonical_bytes)
         restored_json.pop("status")
@@ -535,11 +607,11 @@ class TestRestoreSuccess:
         # 零写：目标/备份树快照完全不变；父目录无残留 staging/重复目录。
         assert _tree_snapshot(target) == target_before
         assert _tree_snapshot(backup) == backup_before
-        # 证据内容确定：证据文件 = 最近一次完成尝试（already_restored）的确定性报告；
-        # 目标/备份域保持零写。
+        # 证据内容确定：证据文件 = 最近一次完成尝试（already_restored）的确定性报告。
         evidence_file = evidence_dir / "restore-report-bck-restore-repeat.json"
         assert evidence_file.read_bytes() == second.report.canonical_bytes
         assert _entries(target_parent) == {"repeat-root"}
+        assert _staging_leftovers(target_parent) == []
 
     def test_evidence_report_is_deterministic_across_restores(
         self, stack: Stack
@@ -561,58 +633,50 @@ class TestRestoreSuccess:
         assert _entries(evidence_dir) == {"restore-report-bck-restore-determinism.json"}
 
 
-class TestRestoreGateAndAuth:
-    def test_gate_consulted_with_system_restore_before_any_write(self, stack: Stack) -> None:
-        backup = _create_backup(stack, backup_id="bck-restore-gate")
-        spy = _AllowRestoreGate()
+# ---------------------------------------------------------------------------
+# 离线命令模型（合同 §5.1/§7.1：不消费 MaintenanceWriteGate、只要求 CLI Admin）
+# ---------------------------------------------------------------------------
+
+
+class TestOfflineCommandNoGate:
+    def test_restore_service_has_no_gate_dependency(self) -> None:
+        """冻结：RestoreService 不依赖 MaintenanceWriteGate（构造面与执行面都没有）。"""
+        signature = inspect.signature(restore_module.RestoreService.__init__)
+        assert "gate" not in signature.parameters
+        parameters = set(signature.parameters)
+        assert {"self", "write_lock", "audit_repository"} <= parameters
+
+    def test_offline_restore_runs_in_maintenance_mode_without_gate(
+        self, stack: Stack
+    ) -> None:
+        """真实反例：默认 maintenance（源 DB 无 system_state 行、真实 gate 若被调用会
+        拒绝 system.restore）下，恢复作为离线命令仍照常成功——证明不读门禁/模式、
+        不依赖 allowlist。"""
+        backup = _create_backup(stack, backup_id="bck-restore-offline")
+        # 明确：源 DB 不写 system_state 行 → 持久状态为 maintenance_read_only 默认；
+        # 真实 MaintenanceWriteGate（供备份 create 使用）若被 restore 消费将拒绝。
+        row = stack.database
+        conn = sqlite3.connect(row.path, autocommit=True)
+        try:
+            count = conn.execute("SELECT count(*) FROM system_state").fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 0  # maintenance_read_only（无显式 enable-writes）
         target_parent, evidence_dir = _restore_env(stack)
-        target = target_parent / "gate-root"
-        service = _make_restore_service(stack, gate=spy)
-
-        _call_restore(stack, service, backup, target, evidence_dir)
-        assert spy.calls == [(_cli(), "system.restore")]
-        # 门禁消费先于目标写入：第一次调用时目标尚不存在。
-        assert target.exists()
-
-    def test_gate_denial_propagates_without_any_write(self, stack: Stack) -> None:
-        backup = _create_backup(stack, backup_id="bck-restore-gate-denied")
-        spy = _AllowRestoreGate(allow=False)
-        target_parent, evidence_dir = _restore_env(stack)
-        target = target_parent / "gate-denied-root"
-        service = _make_restore_service(stack, gate=spy)
-        events_before = len(stack.audit.events)
-
-        with pytest.raises(PermissionDeniedError) as caught:
-            _call_restore(stack, service, backup, target, evidence_dir)
-        assert _reason(caught.value) == "maintenance_read_only"
-        assert spy.calls == [(_cli(), "system.restore")]
-        # 零写：无目标、无 staging、备份不变；门禁拒绝不经本内核审计（与备份一致）。
-        assert not target.exists()
-        assert _entries(target_parent) == set()
-        assert len(stack.audit.events) == events_before
-        assert _entries(evidence_dir) == set()
-
-    def test_real_gate_allows_restore_when_write_enabled(self, stack: Stack) -> None:
-        """真实 MaintenanceWriteGate：write_enabled 状态下 system.restore 放行。"""
-        backup = _create_backup(stack, backup_id="bck-restore-real-gate")
-        _run_sql(
-            stack.database,
-            "INSERT INTO system_state (id, mode, updated_at, updated_by, reason)"
-            " VALUES (1, 'write_enabled', '" + _iso(90) + "', 'admin-1', 'fixture switch')",
-        )
-        target_parent, evidence_dir = _restore_env(stack)
-        target = target_parent / "real-gate-root"
-        service = _make_restore_service(stack, gate=stack.gate)
+        target = target_parent / "offline-root"
+        service = _make_restore_service(stack)
 
         result = _call_restore(stack, service, backup, target, evidence_dir)
         assert result.status == "restored"
+        manifest = BackupManifest.parse_bytes((backup / MANIFEST_FILENAME).read_bytes())
+        assert restore_module._tree_matches_manifest(str(target), manifest)
 
     def test_non_cli_and_non_admin_contexts_denied_with_audit(self, stack: Stack) -> None:
         backup = _create_backup(stack, backup_id="bck-restore-auth")
-        target_parent, evidence_dir = _restore_env(stack)
+        target_parent, _evidence_dir = _restore_env(stack)
         target = target_parent / "auth-root"
         service = _make_restore_service(stack)
-        events_before = len(stack.audit.events)
+        events_before = len(_restore_events(stack))
 
         web_admin = _cli(source=Source.WEB)
         with pytest.raises(PermissionDeniedError) as caught:
@@ -636,7 +700,7 @@ class TestRestoreGateAndAuth:
             )
         assert _reason(caught.value) == "admin_capability_required"
         # 两次 denied 均审计（仅本恢复尝试新增 2 条）；零写。
-        assert len(stack.audit.events) == events_before + 2
+        assert len(_restore_events(stack)) == events_before + 2
         assert not target.exists()
         assert _entries(target_parent) == set()
 
@@ -652,11 +716,10 @@ class TestRestoreGateAndAuth:
                 raise ConflictError("duplicate event_id", details={"reason": "duplicate_event_id"})
 
         failing_service = restore_module.RestoreService(
-            gate=_AllowRestoreGate(),
-            write_lock=GlobalWriteLock(Path(stack.base / "restore-fail.lock")),
+            write_lock=GlobalWriteLock(Path(stack.lock_root / "restore-fail.lock")),
             audit_repository=_FailingAudit(),
         )
-        with pytest.raises(ConflictError) as caught:
+        with pytest.raises(ConfigurationError) as caught:
             failing_service.restore(
                 _cli(),
                 backup_root=str(backup),
@@ -665,18 +728,19 @@ class TestRestoreGateAndAuth:
                 occurred_at=_at(300),
                 event_id="evt-dup-fixed-1",
             )
-        assert _reason(caught.value) == "activation_conflict"
+        assert _reason(caught.value) == "target_not_empty"
         # 失败审计抛错被吞掉；目标未被触碰。
         assert (target / "stray.txt").read_text() == "drift"
 
 
 # ---------------------------------------------------------------------------
-# 目标安全性
+# 目标形态与符号链接
 # ---------------------------------------------------------------------------
 
 
-class TestTargetSafety:
-    def test_target_with_drift_content_conflicts_without_overwrite(self, stack: Stack) -> None:
+class TestTargetShapes:
+    def test_target_with_drift_content_rejected_target_not_empty(self, stack: Stack) -> None:
+        """合同 §5.1：既有非空目标（未精确一致）→ target_not_empty，绝不覆盖。"""
         backup = _create_backup(stack, backup_id="bck-restore-drift")
         target_parent, evidence_dir = _restore_env(stack)
         target = target_parent / "drift-root"
@@ -684,26 +748,28 @@ class TestTargetSafety:
         (target / "unexpected.txt").write_text("user data")
         backup_before = _tree_snapshot(backup)
 
-        with pytest.raises(ConflictError) as caught:
+        with pytest.raises(ConfigurationError) as caught:
             _call_restore(stack, _make_restore_service(stack), backup, target, evidence_dir)
-        assert _reason(caught.value) == "activation_conflict"
+        assert _reason(caught.value) == "target_not_empty"
         # 既有内容原样保留（绝不覆盖）；无 staging 残留；备份零写。
         assert _entries(target) == {"unexpected.txt"}
         assert _entries(target_parent) == {"drift-root"}
+        assert _staging_leftovers(target_parent) == []
         assert _tree_snapshot(backup) == backup_before
 
-    def test_target_with_hidden_content_conflicts(self, stack: Stack) -> None:
+    def test_target_with_hidden_content_rejected(self, stack: Stack) -> None:
+        """空目录复核包含隐藏文件：`.hidden` 使目录非空 → target_not_empty。"""
         backup = _create_backup(stack, backup_id="bck-restore-hidden")
         target_parent, _evidence_dir = _restore_env(stack)
         target = target_parent / "hidden-root"
         target.mkdir()
         (target / ".hidden").write_text("metadata")
-        with pytest.raises(ConflictError) as caught:
+        with pytest.raises(ConfigurationError) as caught:
             _call_restore(stack, _make_restore_service(stack), backup, target)
-        assert _reason(caught.value) == "activation_conflict"
+        assert _reason(caught.value) == "target_not_empty"
 
-    def test_target_with_extra_empty_dir_is_drift(self, stack: Stack) -> None:
-        """整树精确一致含目录集合：多出 staging 等空目录即漂移（fail-closed）。"""
+    def test_target_with_extra_empty_dir_is_not_empty(self, stack: Stack) -> None:
+        """整树精确一致含目录集合：多出 staging 等空目录即不精确 → target_not_empty。"""
         backup = _create_backup(stack, backup_id="bck-restore-extra-dir")
         target_parent, evidence_dir = _restore_env(stack)
         target = target_parent / "extra-dir-root"
@@ -713,22 +779,22 @@ class TestTargetSafety:
         (target / "staging").mkdir()
         backup_before = _tree_snapshot(backup)
 
-        with pytest.raises(ConflictError) as caught:
+        with pytest.raises(ConfigurationError) as caught:
             _call_restore(stack, service, backup, target, evidence_dir)
-        assert _reason(caught.value) == "activation_conflict"
+        assert _reason(caught.value) == "target_not_empty"
         assert (target / "staging").is_dir()
         assert _tree_snapshot(backup) == backup_before
 
-    def test_target_occupied_by_regular_file_is_unsafe(self, stack: Stack) -> None:
+    def test_target_occupied_by_regular_file_rejected(self, stack: Stack) -> None:
         backup = _create_backup(stack, backup_id="bck-restore-file-target")
         target_parent, _evidence_dir = _restore_env(stack)
         target = target_parent / "file-target"
         target.write_text("occupied")
         with pytest.raises(ConfigurationError) as caught:
             _call_restore(stack, _make_restore_service(stack), backup, target)
-        assert _reason(caught.value) == "unsafe_target"
+        assert _reason(caught.value) == "target_not_empty"
 
-    def test_target_symlink_is_unsafe(self, stack: Stack) -> None:
+    def test_target_symlink_rejected(self, stack: Stack) -> None:
         backup = _create_backup(stack, backup_id="bck-restore-link-target")
         target_parent, _evidence_dir = _restore_env(stack)
         link_target = stack.base / "outside-dir"
@@ -738,13 +804,13 @@ class TestTargetSafety:
         backup_before = _tree_snapshot(backup)
         with pytest.raises(ConfigurationError) as caught:
             _call_restore(stack, _make_restore_service(stack), backup, target)
-        assert _reason(caught.value) == "unsafe_target"
+        assert _reason(caught.value) == "target_symlink"
         # 链接本身与目标内容都未被触碰。
         assert os.path.islink(target)
         assert _tree_snapshot(backup) == backup_before
         assert _entries(link_target) == set()
 
-    def test_target_parent_symlink_is_unsafe(self, stack: Stack) -> None:
+    def test_target_parent_symlink_rejected(self, stack: Stack) -> None:
         backup = _create_backup(stack, backup_id="bck-restore-parent-link")
         real_parent = stack.base / "real-parent"
         real_parent.mkdir()
@@ -757,7 +823,7 @@ class TestTargetSafety:
                 backup,
                 fake_parent / "restored-root",
             )
-        assert _reason(caught.value) == "unsafe_target_parent"
+        assert _reason(caught.value) == "target_ancestor_symlink"
         assert _entries(real_parent) == set()
 
     def test_target_with_intermediate_ancestor_symlink_rejected(
@@ -781,16 +847,191 @@ class TestTargetSafety:
 
         with pytest.raises(ConfigurationError) as caught:
             _call_restore(stack, _make_restore_service(stack), backup, target)
-        assert _reason(caught.value) == "unsafe_target_parent"
+        assert _reason(caught.value) == "target_ancestor_symlink"
         # 链接指向处零写（无 staging/目标）；链接本身与备份不变。
         assert _entries(real_area / "mid") == set()
         assert os.path.islink(alias)
         assert _tree_snapshot(backup) == backup_before
 
+    def test_target_parent_missing_rejected(self, stack: Stack) -> None:
+        backup = _create_backup(stack, backup_id="bck-restore-parent-missing")
+        missing_parent = stack.base / "does-not-exist"
+        with pytest.raises(ConfigurationError) as caught:
+            _call_restore(
+                stack,
+                _make_restore_service(stack),
+                backup,
+                missing_parent / "restored-root",
+            )
+        assert _reason(caught.value) == "target_parent_missing"
+
+
+# ---------------------------------------------------------------------------
+# 重叠防护
+# ---------------------------------------------------------------------------
+
+
+class TestOverlapProtection:
+    def test_target_overlapping_backup_root_rejected(self, stack: Stack) -> None:
+        backup = _create_backup(stack, backup_id="bck-restore-overlap-backup")
+        for target in (backup, backup / "nested-target"):
+            with pytest.raises(ConfigurationError) as caught:
+                _call_restore(
+                    stack,
+                    _make_restore_service(stack),
+                    backup,
+                    target,
+                )
+            assert _reason(caught.value) == "target_overlap"
+        # 备份目录零写且无残留 staging。
+        assert _entries(backup) == {
+            "manifest.json",
+            "manifest.sha256",
+            "verify-report.json",
+            "db",
+            "revisions",
+            "media-blobs",
+        }
+
+    def test_target_overlapping_secrets_root_rejected(self, stack: Stack) -> None:
+        backup = _create_backup(stack, backup_id="bck-restore-overlap-secrets")
+        secrets = stack.base / "secrets-root"
+        secrets.mkdir(parents=True, exist_ok=True)
+        (secrets / "credential.txt").write_text("synthetic-fixture")
+        for target in (secrets, secrets / "restored-root"):
+            with pytest.raises(ConfigurationError) as caught:
+                _call_restore(
+                    stack,
+                    _make_restore_service(stack),
+                    backup,
+                    target,
+                )
+            assert _reason(caught.value) == "target_overlap"
+
+    def test_target_overlapping_forbidden_root_rejected(self, stack: Stack) -> None:
+        backup = _create_backup(stack, backup_id="bck-restore-overlap-forbidden")
+        forbidden = stack.base / "forbidden-area"
+        forbidden.mkdir()
+        nested = forbidden / "restored-root"
+        with pytest.raises(ConfigurationError) as caught:
+            _call_restore(
+                stack,
+                _make_restore_service(stack),
+                backup,
+                nested,
+                forbidden_roots=(str(forbidden),),
+            )
+        assert _reason(caught.value) == "target_overlap"
+        # 目标父目录内正常目标不受 forbidden 影响。
+        target_parent, _evidence_dir = _restore_env(stack)
+        ok_target = target_parent / "ok-root"
+        result = _call_restore(
+            stack,
+            _make_restore_service(stack),
+            backup,
+            ok_target,
+            forbidden_roots=(str(forbidden),),
+        )
+        assert result.status == "restored"
+
+    def test_evidence_dir_overlapping_backup_rejected(self, stack: Stack) -> None:
+        backup = _create_backup(stack, backup_id="bck-restore-ev-overlap-backup")
+        backup_entries = _entries(backup)
+        target_parent, _evidence_dir = _restore_env(stack)
+        evidence_inside_backup = backup / "evidence"  # 父目录不存在：创建前必须先拒绝
+        with pytest.raises(ConfigurationError) as caught:
+            _call_restore(
+                stack,
+                _make_restore_service(stack),
+                backup,
+                target_parent / "ok-root",
+                evidence_dir=evidence_inside_backup,
+            )
+        assert _reason(caught.value) == "target_overlap"
+        # 绝不在备份目录内创建任何目录。
+        assert _entries(backup) == backup_entries
+
+    def test_evidence_dir_overlapping_secrets_rejected(self, stack: Stack) -> None:
+        backup = _create_backup(stack, backup_id="bck-restore-ev-overlap-secrets")
+        secrets = stack.base / "secrets-root"
+        secrets.mkdir(parents=True, exist_ok=True)
+        target_parent, _evidence_dir = _restore_env(stack)
+        with pytest.raises(ConfigurationError) as caught:
+            _call_restore(
+                stack,
+                _make_restore_service(stack),
+                backup,
+                target_parent / "ok-root",
+                evidence_dir=secrets,  # 证据目录 == secrets 根
+            )
+        assert _reason(caught.value) == "target_overlap"
+        assert _entries(secrets) == set()
+
+    def test_evidence_dir_overlapping_target_rejected(self, stack: Stack) -> None:
+        """反例：证据目录 == 目标 或 为目标的祖先（嵌套）→ target_overlap。"""
+        backup = _create_backup(stack, backup_id="bck-restore-ev-overlap-target")
+        target_parent, _evidence_dir = _restore_env(stack)
+        target = target_parent / "overlap-root"
+        cases = [target, target_parent]  # 相等 / 证据为包含目标的祖先目录
+        for evidence in cases:
+            with pytest.raises(ConfigurationError) as caught:
+                _call_restore(
+                    stack,
+                    _make_restore_service(stack),
+                    backup,
+                    target,
+                    evidence_dir=evidence,
+                )
+            assert _reason(caught.value) == "target_overlap"
+
+
+# ---------------------------------------------------------------------------
+# 证据目录（合同 §5.3：显式指定、位于目标与备份之外、父目录可安全创建）
+# ---------------------------------------------------------------------------
+
+
+class TestEvidenceDirectory:
+    def test_evidence_dir_with_missing_parents_created_safely(self, stack: Stack) -> None:
+        """合同 §5.3：证据目录缺失时安全创建缺失父目录/目录（逐级真实目录创建）。"""
+        backup = _create_backup(stack, backup_id="bck-restore-ev-create")
+        target_parent, _evidence_dir = _restore_env(stack)
+        evidence = stack.base / "evidence-deep" / "nested" / "out"  # 整条父链缺失
+        assert not evidence.exists()
+
+        result = _call_restore(
+            stack,
+            _make_restore_service(stack),
+            backup,
+            target_parent / "ev-created-root",
+            evidence_dir=evidence,
+        )
+        assert result.status == "restored"
+        # 缺失父链已逐级创建；报告落在显式证据目录内。
+        assert evidence.is_dir()
+        report = evidence / "restore-report-bck-restore-ev-create.json"
+        assert report.read_bytes() == result.report.canonical_bytes
+        assert _entries(evidence) == {"restore-report-bck-restore-ev-create.json"}
+
+    def test_evidence_dir_occupied_by_file_rejected(self, stack: Stack) -> None:
+        backup = _create_backup(stack, backup_id="bck-restore-ev-file")
+        target_parent, _evidence_dir = _restore_env(stack)
+        evidence = stack.base / "evidence-file"
+        evidence.write_text("occupied")
+        with pytest.raises(ConfigurationError) as caught:
+            _call_restore(
+                stack,
+                _make_restore_service(stack),
+                backup,
+                target_parent / "ev-file-root",
+                evidence_dir=evidence,
+            )
+        assert _reason(caught.value) == "invalid_evidence_dir"
+        assert evidence.read_text() == "occupied"
+
     def test_evidence_dir_with_intermediate_ancestor_symlink_rejected(
         self, stack: Stack
     ) -> None:
-        """反例：证据目录自身是真实目录、但其祖先含 symlink → 逐级祖先检查拒绝
+        """反例：证据目录自身是真实目录、但其祖先含 symlink → 逐级检查拒绝
         （防止 restore-report 经中间 symlink 写入链接指向处）。"""
         backup = _create_backup(stack, backup_id="bck-restore-evidence-ancestor-link")
         real_area = stack.base / "real-evidence-area"
@@ -815,158 +1056,6 @@ class TestTargetSafety:
         assert _entries(real_area / "evidence") == set()
         assert not target.exists()
         assert _entries(target_parent) == set()
-
-    def test_target_parent_missing_is_rejected(self, stack: Stack) -> None:
-        backup = _create_backup(stack, backup_id="bck-restore-parent-missing")
-        missing_parent = stack.base / "does-not-exist"
-        with pytest.raises(ConfigurationError) as caught:
-            _call_restore(
-                stack,
-                _make_restore_service(stack),
-                backup,
-                missing_parent / "restored-root",
-            )
-        assert _reason(caught.value) == "target_parent_missing"
-
-    def test_target_overlapping_backup_root_rejected(self, stack: Stack) -> None:
-        backup = _create_backup(stack, backup_id="bck-restore-overlap-backup")
-        with pytest.raises(ConfigurationError) as caught:
-            _call_restore(
-                stack,
-                _make_restore_service(stack),
-                backup,
-                backup,  # 目标 == 备份根
-            )
-        assert _reason(caught.value) == "target_overlap"
-        nested = backup / "nested-target"
-        with pytest.raises(ConfigurationError) as caught:
-            _call_restore(
-                stack,
-                _make_restore_service(stack),
-                backup,
-                nested,
-            )
-        assert _reason(caught.value) == "target_overlap"
-        # 备份目录零写且无残留 staging。
-        assert _entries(backup) == {
-            "manifest.json",
-            "manifest.sha256",
-            "verify-report.json",
-            "db",
-            "revisions",
-            "media-blobs",
-        }
-
-    def test_target_overlapping_secrets_root_rejected(self, stack: Stack) -> None:
-        backup = _create_backup(stack, backup_id="bck-restore-overlap-secrets")
-        secrets = stack.base / "secrets-root"
-        secrets.mkdir(parents=True, exist_ok=True)
-        (secrets / "credential.txt").write_text("synthetic-fixture")
-        with pytest.raises(ConfigurationError) as caught:
-            _call_restore(
-                stack,
-                _make_restore_service(stack),
-                backup,
-                secrets,  # 目标 == secrets 根
-            )
-        assert _reason(caught.value) == "target_overlap"
-        nested = secrets / "restored-root"
-        with pytest.raises(ConfigurationError) as caught:
-            _call_restore(
-                stack,
-                _make_restore_service(stack),
-                backup,
-                nested,
-            )
-        assert _reason(caught.value) == "target_overlap"
-
-    def test_target_overlapping_forbidden_root_rejected(self, stack: Stack) -> None:
-        backup = _create_backup(stack, backup_id="bck-restore-overlap-forbidden")
-        forbidden = stack.base / "forbidden-area"
-        forbidden.mkdir()
-        target_parent, _evidence_dir = _restore_env(stack)
-        nested = forbidden / "restored-root"
-        with pytest.raises(ConfigurationError) as caught:
-            _call_restore(
-                stack,
-                _make_restore_service(stack),
-                backup,
-                nested,
-                forbidden_roots=(str(forbidden),),
-            )
-        assert _reason(caught.value) == "target_overlap"
-        # 目标父目录内正常目标不受 forbidden 影响。
-        ok_target = target_parent / "ok-root"
-        result = _call_restore(
-            stack,
-            _make_restore_service(stack),
-            backup,
-            ok_target,
-            forbidden_roots=(str(forbidden),),
-        )
-        assert result.status == "restored"
-
-    def test_evidence_dir_missing_rejected(self, stack: Stack) -> None:
-        backup = _create_backup(stack, backup_id="bck-restore-evidence-missing")
-        target_parent, _evidence_dir = _restore_env(stack)
-        with pytest.raises(ConfigurationError) as caught:
-            _call_restore(
-                stack,
-                _make_restore_service(stack),
-                backup,
-                target_parent / "ev-root",
-                evidence_dir=stack.base / "no-evidence-here",
-            )
-        assert _reason(caught.value) == "invalid_evidence_dir"
-
-
-class TestArgumentValidation:
-    def test_relative_or_invalid_paths_rejected(self, stack: Stack) -> None:
-        backup = _create_backup(stack, backup_id="bck-restore-args")
-        service = _make_restore_service(stack)
-        target_parent, _evidence_dir = _restore_env(stack)
-        target = target_parent / "args-root"
-        for relative in ("relative/backup", "relative/target"):
-            with pytest.raises(CommerceOpsError):
-                service.restore(
-                    _cli(),
-                    backup_root=relative,
-                    target_data_root=str(target),
-                    secrets_root=str(stack.secrets_root),
-                    occurred_at=_at(300),
-                    event_id=_next_event(),
-                )
-        with pytest.raises(CommerceOpsError):
-            service.restore(
-                _cli(),
-                backup_root=str(backup),
-                target_data_root=str(backup),
-                secrets_root=str(stack.secrets_root),
-                occurred_at=_at(300),
-                event_id=_next_event(),
-            )
-        assert not target.exists()
-
-    def test_audit_injected_requires_event_id_and_occurred_at(self, stack: Stack) -> None:
-        backup = _create_backup(stack, backup_id="bck-restore-audit-required")
-        target_parent, _evidence_dir = _restore_env(stack)
-        service = _make_restore_service(stack)
-        with pytest.raises(CommerceOpsError):
-            service.restore(
-                _cli(),
-                backup_root=str(backup),
-                target_data_root=str(target_parent / "missing-event-root"),
-                secrets_root=str(stack.secrets_root),
-                occurred_at=_at(300),
-            )
-        with pytest.raises(CommerceOpsError):
-            service.restore(
-                _cli(),
-                backup_root=str(backup),
-                target_data_root=str(target_parent / "missing-time-root"),
-                secrets_root=str(stack.secrets_root),
-                event_id=_next_event(),
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -1042,6 +1131,7 @@ class TestCopyAndStagingFailures:
         # 无目标、无半根、无残留 staging；备份零写。
         assert not target.exists()
         assert _entries(target_parent) == set()
+        assert _staging_leftovers(target_parent) == []
         assert _tree_snapshot(backup) == backup_before
 
     def test_staging_sqlite_three_check_failure_cleans_up(
@@ -1077,7 +1167,6 @@ class TestActivationFailures:
         target_parent, _evidence_dir = _restore_env(stack)
         target = target_parent / "race-root"
         backup_before = _tree_snapshot(backup)
-        real_rename = restore_module.os.rename
 
         def racing_rename(source: str, destination: str) -> None:
             os.mkdir(destination)
@@ -1089,10 +1178,9 @@ class TestActivationFailures:
         with pytest.raises(ConflictError) as caught:
             _call_restore(stack, _make_restore_service(stack), backup, target)
         assert _reason(caught.value) == "activation_conflict"
-        monkeypatch.setattr(restore_module.os, "rename", real_rename)
         # 竞态写入者的内容保留；本实现的 staging 已清理；备份零写。
         assert _entries(target) == {"racer.txt"}
-        assert _entries(target_parent) == {"race-root"}
+        assert _staging_leftovers(target_parent) == []
         assert _tree_snapshot(backup) == backup_before
 
     def test_post_activation_failure_converges_on_retry(
@@ -1111,9 +1199,7 @@ class TestActivationFailures:
             if (
                 os.path.normpath(str(directory)) == parent
                 and target.is_dir()
-                and not any(
-                    name.startswith(".restore-staging-") for name in os.listdir(parent)
-                )
+                and not _staging_leftovers(target_parent)
             ):
                 raise OSError("injected post-activation fsync failure")
             real_fsync(directory)
@@ -1135,6 +1221,7 @@ class TestActivationFailures:
         assert _tree_snapshot(target) == target_before
         assert _tree_snapshot(backup) == backup_before
         assert _entries(target_parent) == {"post-activate-root"}
+        assert _staging_leftovers(target_parent) == []
 
     def test_activation_into_empty_target_then_verify_backup_still_reads(
         self, stack: Stack
@@ -1153,17 +1240,63 @@ class TestActivationFailures:
 
 
 # ---------------------------------------------------------------------------
-# 参数 / 门禁 token 边界
+# 参数 / 合同表面
 # ---------------------------------------------------------------------------
 
 
+class TestArgumentValidation:
+    def test_relative_or_invalid_paths_rejected(self, stack: Stack) -> None:
+        backup = _create_backup(stack, backup_id="bck-restore-args")
+        service = _make_restore_service(stack)
+        target_parent, _evidence_dir = _restore_env(stack)
+        target = target_parent / "args-root"
+        for relative in ("relative/backup", "relative/target"):
+            with pytest.raises(CommerceOpsError):
+                service.restore(
+                    _cli(),
+                    backup_root=relative,
+                    target_data_root=str(target),
+                    secrets_root=str(stack.secrets_root),
+                    occurred_at=_at(300),
+                    event_id=_next_event(),
+                )
+        assert not target.exists()
+
+    def test_audit_injected_requires_event_id_and_occurred_at(self, stack: Stack) -> None:
+        backup = _create_backup(stack, backup_id="bck-restore-audit-required")
+        target_parent, _evidence_dir = _restore_env(stack)
+        service = _make_restore_service(stack)
+        with pytest.raises(CommerceOpsError):
+            service.restore(
+                _cli(),
+                backup_root=str(backup),
+                target_data_root=str(target_parent / "missing-event-root"),
+                secrets_root=str(stack.secrets_root),
+                occurred_at=_at(300),
+            )
+        with pytest.raises(CommerceOpsError):
+            service.restore(
+                _cli(),
+                backup_root=str(backup),
+                target_data_root=str(target_parent / "missing-time-root"),
+                secrets_root=str(stack.secrets_root),
+                event_id=_next_event(),
+            )
+
+
 class TestContractSurface:
-    def test_operation_token_is_frozen(self) -> None:
-        assert restore_module.RESTORE_OPERATION == "system.restore"
+    def test_frozen_tokens_and_statuses(self) -> None:
         assert restore_module.STATUS_RESTORED == "restored"
         assert restore_module.STATUS_ALREADY_RESTORED == "already_restored"
+        assert restore_module.REASON_TARGET_NOT_EMPTY == "target_not_empty"
+        assert restore_module.REASON_TARGET_SYMLINK == "target_symlink"
+        assert restore_module.REASON_TARGET_ANCESTOR_SYMLINK == "target_ancestor_symlink"
+        assert restore_module.REASON_TARGET_OVERLAP == "target_overlap"
         assert restore_module.REASON_ACTIVATION_CONFLICT == "activation_conflict"
+        assert restore_module.ACTION_RESTORE == "restore"
         assert restore_module.RESTORE_REPORT_SCHEMA_VERSION == 1
+        # 冻结：本模块不得再出现 MaintenanceWriteGate / system.restore 依赖。
+        assert not hasattr(restore_module, "RESTORE_OPERATION")
 
     def test_manifest_loaded_only_after_verification(self, stack: Stack) -> None:
         """篡改 manifest（不同步 manifest.sha256）→ 验证阶段 corrupt_backup。"""

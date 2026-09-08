@@ -1,59 +1,61 @@
-"""只读校验后的 Files+SQLite 根级原子恢复内核（S7-02 restore，C2）。
+"""Files+SQLite 根级原子恢复内核（S7-02 restore；依 plans/2026-09-08-v2-s7-02-backup-migration-contract.md §5）。
 
 角色与边界：
 
 - 本模块实现**恢复内核**：只接受调用方显式传入的 ``backup_root`` /
   ``target_data_root`` / ``secrets_root`` / ``forbidden_roots`` / ``evidence_dir``
-  与注入的写锁/门禁/审计；**绝不读取环境变量、不创建或读取 secrets、不触碰任何
-  正式运行态**。目标数据根必须是全新空目录（或与 manifest 整树精确一致），本内核
-  不实现 CLI、迁移或对备份创建逻辑的任何修改。
-- 冻结顺序（接受标准 §4.4/§4.5 恢复语义）：CLI Admin + ``system.restore`` 门禁
-  （在任何目标写入/创建 staging 之前）→ 复用既有 ``verify_backup`` 对备份做完整
-  只读重算确认（含落盘 verify-report 逐字节比对）→ 在**目标父目录**创建 sibling
-  staging → 逐文件 ``O_NOFOLLOW`` 复制并按 manifest 校验 → 整树自洽 + SQLite
-  integrity/FK/schema 三查 + DB 行↔Revision↔blob 引用校验 → **只经一次根级
-  ``os.rename`` 激活完整目标**（禁止逐组件激活；``os.replace`` 目录语义与
-  ``os.rename`` 一致，均为单次目录交换）。
-- 目标约束（fail-closed）：目标必须不存在或为**空真实目录**；目标自身与**任一既存
-  祖先**（从文件系统根逐级向下 lstat，不只查直接父目录）不得是符号链接、父目录
-  必须为已存在真实目录，拒绝非空/隐藏内容与未知类型；目标与备份/secrets/forbidden
-  root 的 realpath 重叠一律拒绝（``target_overlap``）。既有目标与 manifest **整树
-  精确一致**
-  （文件集合/大小/哈希一致、目录集合与恢复产物形状一致、无多余目录/未知占位）→
-  ``already_restored`` 零写；任何漂移 → ``activation_conflict``，绝不覆盖。
-- 祖先链检查同义覆盖 ``evidence_dir``：报告只写入显式证据目录，且该目录连同全部
-  既存祖先必须是真实目录（无中间符号链接），防止证据经中间 symlink 逃逸到非预期
-  位置。调用方应传解析后的真实路径（开发机 macOS 的 ``/tmp``/``/var`` 属系统
-  别名 symlink，传 ``/private/tmp``/``/private/var`` 形态的真实路径）。
-- 原子边界：复制/校验/rename 前的任意故障都清理 sibling staging、不留半根；
-  ``os.rename`` 是单次原子目录交换——激活后故障（父目录 fsync/证据/审计失败）由
-  **重复调用**经整树精确比对识别为 ``already_restored`` 收敛；rename 因目标被并发
-  写方占用而失败时按目标现状分类（精确一致 → ``already_restored``；漂移 →
-  ``activation_conflict``）。备份目录在 restore 前后内容/mtime/树结构完全不变
-  （本模块对备份只读）；证据只写显式 ``evidence_dir``（确定性 restore-report）或
-  经 ``RestoreResult.report`` 交回调用方输出。
-- 恢复产物的树形状 = manifest 锚定的 payload 树 + 固定受管空目录
-  （``db`` / ``revisions`` / ``media-blobs``）：不含 manifest/verify-report 等备份
-  元数据，也不含 ``staging``（非权威、从不备份）。目录按平台约定 ``0o700``、
-  文件 ``0o600``。
-- 门禁边界：本内核只**消费**注入门禁的 ``require_write_allowed(context,
-  "system.restore")`` 判定并原样传播其拒绝。``system.restore`` 是否进入
-  ``MAINTENANCE_READ_ONLY_ALLOWLIST`` 属 Stage 7 门禁/CLI 组合波次决策（本模块
-  不修改 ``write_gate``）；注入的写锁用于串行化整段目标写区间（并发 restore /
-  平台写方互斥，锁对象由组合根构造——本服务不创建/不写任何数据根）。
-- 稳定 reason token：复用 ``contracts`` 既有 token（``cli_source_required`` /
-  ``admin_capability_required`` / ``storage_failure`` / ``corrupt_backup`` /
-  ``manifest_mismatch`` / SQLite 三查 token 等）。恢复专属 token
-  （``activation_conflict`` / ``target_overlap`` / ``unsafe_target`` /
-  ``unsafe_target_parent`` / ``target_parent_missing`` / ``invalid_evidence_dir``）
-  为本模块局部冻结，待后续波次升入 ``contracts`` 前由 Codex 审核。公开错误
-  message 稳定、details 只含 reason，不携带路径/正文/哈希对应内容。
+  与注入的短时互斥写锁/审计端口；**绝不读取环境变量、不创建或读取 secrets、不触碰
+  任何正式运行态**。目标是**新建空数据根**（或与 manifest 整树精确一致的既有根）。
+  本内核不实现 CLI、迁移或对备份创建逻辑的任何修改。
+- **离线命令模型（合同 §5.1/§7.1，冻结）**：恢复是显式路径的离线维护命令，只要求
+  CLI + ``Capability.ADMIN`` 上下文。它**不消费 ``MaintenanceWriteGate``**：恢复类
+  写操作不是 ``MAINTENANCE_READ_ONLY_ALLOWLIST`` 的成员（allowlist 只含
+  ``system.status``/``system.doctor``/``system.backup``），本模块**不扩展 allowlist、
+  不注入伪造 gate**、不读取 ``system_state``。对"正在运行的数据根"的保护由调用方先
+  停止服务 + 显式 ``--forbidden-root`` 双重承担（runbook 职责）。
+- 冻结顺序（合同 §5.1-§5.3）：CLI Admin（任何写之前）→ 复用既有 ``verify_backup``
+  对备份做完整只读重算确认（含 verify-report 逐字节比对）→ 在**目标同一父目录**
+  建 sibling staging（``<parent>/.restore-staging-<nonce>``，``0o700`` 独占创建）
+  → 逐文件 ``O_NOFOLLOW`` 复制并按 manifest 校验 → 整树自洽 + SQLite
+  integrity/FK/schema 三查 + DB 行↔Revision↔blob 引用校验 → **唯一一次根级
+  ``os.rename`` 激活完整目标**（禁止逐组件/直接 rename 覆盖）。
+- 目标形态（合同 §5.1）：
+  - **不存在** → 允许（staging 完成后单次 rename 创建目标根）。
+  - **已存在且为空目录**（含隐藏文件为空的复核）→ 在写锁内复核仍为空后，用受限
+    ``rmdir`` 移除空壳（复核与移除之间出现任何条目 → ``target_not_empty`` 中止，
+    绝不 rename 覆盖既有空目录），随后执行同一次单次 rename；移除空壳后至 rename 前
+    崩溃只留下「目标不存在 + 残留 sibling staging」，由下次运行清理收敛。
+  - **已存在且非空** → ``target_not_empty`` 拒绝；**唯一幂等例外**：目标整树（完整
+    文件集合 + 每项 size/sha256 + 目录集合，无多余/缺失/漂移/隐藏/未知占位）与该
+    备份 manifest 精确一致时只读返回 ``already_restored``（零写）。激活期（rename
+    原子失败、并发/被篡改）的非精确现状 → ``activation_conflict``（绝不覆盖）。
+- 符号链接与重叠防护（fail-closed）：目标自身 symlink → ``target_symlink``；目标
+  父目录或**任一既存祖先** symlink → ``target_ancestor_symlink``（从文件系统根逐级
+  lstat，不依赖 realpath 的最长既存前缀解析）。目标/``evidence_dir`` 与
+  备份/secrets/forbidden root 的 realpath 相同或嵌套 → ``target_overlap``；证据目录
+  同样不得与目标重叠。
+- 证据面（合同 §5.3）：恢复证据 = 确定性 restore-report，写入调用方**显式**指定的
+  ``--evidence-dir``（位于目标与备份之外；缺失的父目录/目录可**安全创建**——逐级
+  lstat，既存组件必须是真实目录，任何 symlink → 拒绝）；未指定时只经
+  ``RestoreResult.report`` 交回调用方输出。restore 成功后不向目标/备份写任何证据。
+  审计与备份同一模型：仅当显式注入可用的管理审计端口（写入源/目标/备份之外的独立
+  存储）才追加（action ``restore``、object_type ``restore``、object_id=backup_id、
+  event_id 唯一）；审计可用性不是恢复前置条件。
+- 稳定 reason token：恢复冻结集为 ``target_not_empty`` / ``target_symlink`` /
+  ``target_ancestor_symlink`` / ``target_overlap`` / ``activation_conflict`` /
+  ``already_restored``（status）。本模块局部扩展（升入合同前由 Codex 审核）：
+  ``target_parent_missing``（目标父目录缺失；§5.2 要求父目录已存在）与
+  ``invalid_evidence_dir``（证据目录结构非法）。备份 verify 相关失败（``corrupt_backup``
+  / ``manifest_mismatch`` / SQLite 三查 token 等）与上下文拒绝（``cli_source_required``
+  / ``admin_capability_required``）原样复用 ``contracts`` 冻结 token。公开错误 message
+  稳定、details 只含 reason，不携带路径/正文/哈希对应内容。
 
 只使用 Python 标准库 + 既有 Application 合同/路径布局常量/备份内核只读原语。
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import secrets
 import stat
@@ -77,7 +79,6 @@ from commerce_ops.application.contracts.errors import (
     InvalidStateError,
     PermissionDeniedError,
 )
-from commerce_ops.application.system import MaintenanceWriteGate
 from commerce_ops.infrastructure.paths import (
     atomic_write_bytes,
     fsync_directory,
@@ -108,30 +109,30 @@ from .verify import check_database_three, verify_backup
 # 冻结常量（本模块局部；见模块 docstring）
 # ---------------------------------------------------------------------------
 
-#: 注入门禁消费的操作 token（精确字符串；门禁判定原样传播）。
-RESTORE_OPERATION: Final[str] = "system.restore"
-
-#: 审计 action / object token（与 backup.create 同族）。
-ACTION_RESTORE: Final[str] = "backup.restore"
-OBJECT_TYPE_BACKUP: Final[str] = "backup"
+#: 审计 action / object token（合同 §7.1：restore 命令的机器记录面）。
+ACTION_RESTORE: Final[str] = "restore"
+OBJECT_TYPE_RESTORE: Final[str] = "restore"
 
 #: restore-report 机器 schema（确定性证据；新增字段须 Codex 审核）。
 RESTORE_REPORT_SCHEMA_VERSION: Final[int] = 1
 KIND_RESTORE_REPORT: Final[str] = "commerce-ops-restore-report"
 
-#: 结果状态 token（frozen；``already_restored`` = 幂等零写）。
+#: 结果状态 token（合同 §5.3/§7.3：``already_restored`` = 幂等零写，exit 0）。
 STATUS_RESTORED: Final[str] = "restored"
 STATUS_ALREADY_RESTORED: Final[str] = "already_restored"
 
-#: 恢复专属稳定 reason token（本模块局部冻结；升入 contracts 前由 Codex 审核）。
-REASON_ACTIVATION_CONFLICT: Final[str] = "activation_conflict"
+#: 恢复冻结 reason token（合同 §7.3 恢复集）。
+REASON_TARGET_NOT_EMPTY: Final[str] = "target_not_empty"
+REASON_TARGET_SYMLINK: Final[str] = "target_symlink"
+REASON_TARGET_ANCESTOR_SYMLINK: Final[str] = "target_ancestor_symlink"
 REASON_TARGET_OVERLAP: Final[str] = "target_overlap"
-REASON_UNSAFE_TARGET: Final[str] = "unsafe_target"
-REASON_UNSAFE_TARGET_PARENT: Final[str] = "unsafe_target_parent"
+REASON_ACTIVATION_CONFLICT: Final[str] = "activation_conflict"
+
+#: 本模块局部扩展 reason token（升入合同前由 Codex 审核；见模块 docstring）。
 REASON_TARGET_PARENT_MISSING: Final[str] = "target_parent_missing"
 REASON_INVALID_EVIDENCE_DIR: Final[str] = "invalid_evidence_dir"
 
-#: sibling staging 前缀（与备份 create 的 ``.backup-staging-`` 区分）。
+#: sibling staging 前缀（``<parent>/.restore-staging-<nonce>``；§5.2）。
 _STAGING_PREFIX: Final[str] = ".restore-staging-"
 _DIR_MODE: Final[int] = 0o700
 _FILE_MODE: Final[int] = 0o600
@@ -140,10 +141,11 @@ _FILE_MODE: Final[int] = 0o600
 #: 不透明 token 校验，可安全作单文件名组件）。
 RESTORE_REPORT_FILENAME_PREFIX: Final[str] = "restore-report-"
 
-#: 目标前置评估的内部状态 token（非公开机器码）。
-_TARGET_PROCEED: Final[str] = "proceed"
-_TARGET_CONFLICT: Final[str] = "conflict"
-_TARGET_UNSAFE: Final[str] = "unsafe"
+#: 目标前置/激活期评估的内部状态 token（非公开机器码）。
+_TARGET_MISSING: Final[str] = "missing"
+_TARGET_EMPTY: Final[str] = "empty"
+_TARGET_OCCUPIED: Final[str] = "occupied"
+_TARGET_SYMLINK: Final[str] = "symlink"
 
 
 # ---------------------------------------------------------------------------
@@ -176,50 +178,6 @@ def _ls_kind(path: str) -> str:
     return "other"
 
 
-def _require_real_directory_chain(
-    path: str, *, what: str, missing_reason: str, unsafe_reason: str
-) -> None:
-    """要求 ``path`` 存在且其自身与**全部既存祖先**都是真实目录（无符号链接）。
-
-    从文件系统根向 ``path`` 逐级 ``lstat``：任一既存组件是符号链接或非目录 →
-    ``ConfigurationError``（``unsafe_reason``）——直接父目录与任意**中间祖先**
-    symlink 都被拒绝，不依赖 ``os.path.realpath`` 的最长既存前缀解析，防止写入经
-    中间 symlink 逃逸到调用方未指定的位置。
-
-    - 只接受已 ``normpath`` 的绝对路径；逐级向下的过程中第一个缺失组件即说明
-      ``path`` 不存在 → ``ConfigurationError``（``missing_reason``）；
-    - 检查窗口与路径写操作之间的 TOCTOU 竞态与同仓其它路径式写入原语同风险
-      （写方应持全局写锁并配合 forbidden/backup realpath 重叠收口）。
-    """
-    components = path.split(os.sep)
-    if not components or components[0] != "":
-        raise _storage_error()
-    probe = os.sep
-    for part in components[1:]:
-        if not part:
-            continue
-        probe = os.path.join(probe, part)
-        try:
-            info = os.lstat(probe)
-        except FileNotFoundError:
-            raise ConfigurationError(
-                f"{what} does not exist",
-                details={"reason": missing_reason},
-            ) from None
-        except OSError as exc:
-            raise _storage_error() from exc
-        if stat.S_ISLNK(info.st_mode):
-            raise ConfigurationError(
-                f"{what} must not have symbolic-link ancestors",
-                details={"reason": unsafe_reason},
-            )
-        if not stat.S_ISDIR(info.st_mode):
-            raise ConfigurationError(
-                f"{what} must be a real directory",
-                details={"reason": unsafe_reason},
-            )
-
-
 def _clean_explicit_path(value: object, *, field: str) -> str:
     """显式路径的调用方清洗：字符串、非空、无控制字符、绝对路径、normpath。"""
     if not isinstance(value, str):
@@ -247,7 +205,7 @@ def _clean_explicit_path(value: object, *, field: str) -> str:
 
 
 def _require_cli_admin(context: ExecutionContext) -> None:
-    """恢复只接受 CLI Admin 上下文（与备份/写门禁切换同语义）。"""
+    """恢复只接受 CLI Admin 上下文（合同 §1/§5.1：内部维护面的离线命令）。"""
     if context.source is not Source.CLI:
         raise PermissionDeniedError(
             "restore requires a cli execution context",
@@ -316,6 +274,77 @@ def _fsync_staging_directories(staging_root: str, directories: frozenset[str]) -
             fsync_directory(path)
         except CommerceOpsError:
             raise
+        except OSError as exc:
+            raise _storage_error() from exc
+
+
+def _remove_empty_target_shell(target: str) -> None:
+    """锁内复核目标仍为空（含隐藏文件）后用受限 ``rmdir`` 移除空壳（§5.1）。
+
+    - 先 ``listdir`` 复核为空；复核与移除之间出现任何条目 → ``rmdir`` 以
+      ``ENOTEMPTY``/``EEXIST`` 失败 → ``target_not_empty`` 中止（绝不 rename 覆盖）；
+    - ``rmdir`` 的其它系统失败（权限等）→ 稳定内部错误。
+    """
+    try:
+        names = os.listdir(target)
+    except OSError as exc:
+        raise _storage_error() from exc
+    if names:
+        raise ConfigurationError(
+            "the restore target must be an empty real directory",
+            details={"reason": REASON_TARGET_NOT_EMPTY},
+        )
+    try:
+        os.rmdir(target)
+    except OSError as exc:
+        if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            raise ConfigurationError(
+                "the restore target became non-empty before activation",
+                details={"reason": REASON_TARGET_NOT_EMPTY},
+            ) from exc
+        raise _storage_error() from exc
+
+
+def _ensure_evidence_directory(evidence: str) -> None:
+    """安全创建缺失的 evidence_dir 父目录链/目录（合同 §5.3；允许创建）。
+
+    从文件系统根逐级处理：既存组件必须是真实目录（任一 symlink/非目录 →
+    ``invalid_evidence_dir``）；缺失组件以 ``0o700`` 创建并 fsync 父目录。绝不
+    跟随符号链接创建。
+    """
+    probe = os.sep
+    for part in evidence.split(os.sep)[1:]:
+        if not part:
+            continue
+        probe = os.path.join(probe, part)
+        kind = _ls_kind(probe)
+        if kind == "dir":
+            continue
+        if kind == "symlink":
+            raise ConfigurationError(
+                "the evidence directory must not have symbolic-link components",
+                details={"reason": REASON_INVALID_EVIDENCE_DIR},
+            )
+        if kind != "missing":
+            raise ConfigurationError(
+                "the evidence directory path is occupied by a non-directory entry",
+                details={"reason": REASON_INVALID_EVIDENCE_DIR},
+            )
+        try:
+            os.mkdir(probe, _DIR_MODE)
+        except FileExistsError:
+            # 并发创建：复核竞争者留下的是真实目录。
+            again = _ls_kind(probe)
+            if again == "dir":
+                continue
+            raise ConfigurationError(
+                "the evidence directory path is occupied by an unsafe entry",
+                details={"reason": REASON_INVALID_EVIDENCE_DIR},
+            ) from None
+        except OSError as exc:
+            raise _storage_error() from exc
+        try:
+            fsync_directory(os.path.dirname(probe))
         except OSError as exc:
             raise _storage_error() from exc
 
@@ -416,7 +445,7 @@ def _tree_matches_manifest(root: str, manifest: BackupManifest) -> bool:
 
 
 def _new_sibling_staging(parent: str) -> str:
-    """在目标父目录内创建随机私有 sibling staging（``0o700``；命名带稳定前缀）。"""
+    """在目标同一父目录内创建随机私有 sibling staging（``0o700``，独占 mkdir）。"""
     for _ in range(100):
         candidate = os.path.join(parent, f"{_STAGING_PREFIX}{secrets.token_hex(8)}")
         try:
@@ -588,35 +617,34 @@ def _build_report(
 
 
 class RestoreService:
-    """根级原子恢复服务：只读确认备份 → sibling staging → 整树校验 → 一次 rename。
+    """根级原子恢复服务（离线维护命令内核）：只读确认备份 → sibling staging →
+    整树校验 → 空壳受限 rmdir（如需要）→ 唯一一次 rename。
 
-    依赖注入（真实对象在组合根注入，结构满足即可）：
+    依赖注入：
 
-    - ``gate``：``MaintenanceWriteGate``（消费 ``require_write_allowed`` 的
-      ``system.restore`` 判定；判定失败原样传播，不扩展 allowlist）。
-    - ``write_lock``：全局跨进程写锁（进入/退出上下文；真实实现
-      ``infrastructure.locking.GlobalWriteLock``，锁文件路径由组合根提供——本服务
-      不创建/不写任何数据根，锁父目录须已存在）。
+    - ``write_lock``：短时跨进程互斥（真实实现 ``infrastructure.locking.
+      GlobalWriteLock``）。合同 §5.1 要求锁为**目标父目录内固定锁文件**
+      ``<parent>/.restore-lock-<目标 basename>``（0o600、无业务内容、激活后保留，
+      与数据根锁文件同语义）；该锁由组合根按此路径构造后注入，本服务只把它当作
+      不透明互斥，在**整个目标写区间**（评估/空壳移除/复制/校验/rename）持有。
     - ``audit_repository``（可选）：管理审计端口（``AuditEventRepository``）；未注入
-      时照常执行（审计可用性不是恢复前置条件）。
+      时照常执行（审计可用性不是恢复前置条件，证据由 evidence report/stdout 承担）。
 
-    本服务不构造 ``DataPaths``/``RuntimeConfig``、不读环境变量、不读 secrets。
+    本服务**不消费 ``MaintenanceWriteGate``**（离线命令，见模块 docstring），不构造
+    ``DataPaths``/``RuntimeConfig``、不读环境变量、不读 secrets。CLI Admin 上下文
+    在任何目标/证据/staging 写入之前校验。
     """
 
     def __init__(
         self,
         *,
-        gate: MaintenanceWriteGate,
         write_lock: object,
         audit_repository: AuditEventRepository | None = None,
     ) -> None:
-        if not isinstance(gate, MaintenanceWriteGate):
-            raise TypeError("gate must be a MaintenanceWriteGate instance")
         if write_lock is None or not hasattr(write_lock, "acquire"):
             raise TypeError("write_lock must provide the global write lock protocol")
         if audit_repository is not None and not isinstance(audit_repository, AuditEventRepository):
             raise TypeError("audit_repository must implement the AuditEventRepository protocol")
-        self._gate = gate
         self._write_lock = write_lock
         self._audit_repository = audit_repository
 
@@ -638,9 +666,10 @@ class RestoreService:
 
         - 只接受显式路径；``secrets_root``/``forbidden_roots`` 未提供时跳过对应
           重叠检查（调用方仍负责不传入敏感路径）。
-        - ``evidence_dir`` 提供时必须是已存在真实目录（含全部既存祖先无符号链接）；
-          成功结果（含幂等 ``already_restored``）把确定性 restore-report 原子写入
-          该目录。
+        - ``evidence_dir`` 提供时必须与目标/备份/secrets/forbidden root 全部不重叠
+          （realpath 相同或嵌套即拒绝）；缺失的父目录/目录会被**安全创建**（既存
+          组件必须真实目录，祖先 symlink 拒绝）。成功结果（含幂等
+          ``already_restored``）把确定性 restore-report 原子写入该目录。
         - 注入审计端口时要求显式 ``event_id`` 与 timezone-aware ``occurred_at``
           （每次尝试必须使用新的 ``event_id``，审计为追加式）。
         """
@@ -670,12 +699,6 @@ class RestoreService:
         cleaned_evidence: str | None = None
         if evidence_dir is not None:
             cleaned_evidence = _clean_explicit_path(evidence_dir, field="evidence_dir")
-            _require_real_directory_chain(
-                cleaned_evidence,
-                what="the evidence directory",
-                missing_reason=REASON_INVALID_EVIDENCE_DIR,
-                unsafe_reason=REASON_INVALID_EVIDENCE_DIR,
-            )
 
         # 审计参数（event_id/occurred_at 只在注入审计端口时必需；逐次尝试唯一）。
         cleaned_event_id: str | None = None
@@ -700,18 +723,19 @@ class RestoreService:
                     details={"field": "occurred_at", "reason": "not_a_datetime"},
                 ) from exc
 
-        # 目标写区间（目标 realpath 及其父目录内 staging）与备份、secrets、forbidden
-        # root 的 realpath 严格不相交（fail-closed；词法+解析，零写）。
+        # 重叠防护（realpath；合同 §5.1）：目标/证据目录不得等于或嵌套
+        # 备份、secrets、forbidden root，证据目录同样不得与目标重叠。
         self._require_no_overlap(
             target=cleaned_target,
             backup=cleaned_backup,
             secrets=cleaned_secrets,
             forbidden=cleaned_forbidden,
+            evidence=cleaned_evidence,
         )
-        # 目标父目录必须已存在且为真实目录（staging 建在其内；含最近祖先符号链接拒绝）。
+        # 目标父目录必须已存在且为真实目录、连同全部既存祖先无符号链接（§5.2）。
         self._require_target_parent(os.path.dirname(cleaned_target))
 
-        # CLI Admin + system.restore 门禁（任何目标写入/创建 staging 之前）。
+        # CLI Admin（任何写之前；离线命令不消费 MaintenanceWriteGate）。
         try:
             _require_cli_admin(context)
         except PermissionDeniedError:
@@ -723,7 +747,10 @@ class RestoreService:
                     backup_id=_backup_id_or_none(cleaned_backup),
                 )
             raise
-        self._gate.require_write_allowed(context, RESTORE_OPERATION)
+
+        # 证据目录：安全创建缺失父目录/目录（§5.3；只读链检查 + 受限创建）。
+        if cleaned_evidence is not None:
+            _ensure_evidence_directory(cleaned_evidence)
 
         # 尝试主体：任何目标写入前的失败不产生 staging/目标（零写）。
         result: RestoreResult | None = None
@@ -732,13 +759,13 @@ class RestoreService:
             verify_backup(cleaned_backup)
             manifest = self._load_manifest(cleaned_backup)
 
-            # 2-6. 目标前置评估 + staging 构建/校验 + 单次根级激活（写锁内串行）。
-            outcome = self._restore_under_lock(
+            # 2-6. 目标前置评估 + staging 构建/校验 + 空壳受限移除 + 单次根级
+            #      rename 激活（短时互斥内串行）。
+            state = self._restore_under_lock(
                 backup_root=cleaned_backup,
                 target_data_root=cleaned_target,
                 manifest=manifest,
             )
-            state = outcome
 
             # 证据只写显式 evidence_dir（确定性 restore-report；原子落位）。
             report = _build_report(
@@ -804,9 +831,10 @@ class RestoreService:
         backup: str,
         secrets: str | None,
         forbidden: tuple[str, ...],
+        evidence: str | None,
     ) -> None:
-        """目标（含其父目录内 staging 写区间）与备份/secrets/forbidden 根 realpath
-        相同或嵌套一律拒绝（``target_overlap``；绝不向备份或敏感根写入）。"""
+        """目标/证据目录与备份、secrets、forbidden root 及两者之间 realpath 相同或
+        嵌套一律拒绝（``target_overlap``；绝不向备份或敏感根写入，证据不落目标内）。"""
         target_real = os.path.realpath(target)
         if _overlaps(target_real, os.path.realpath(backup)):
             raise ConfigurationError(
@@ -824,72 +852,117 @@ class RestoreService:
                     "the restore target must not overlap a forbidden root",
                     details={"reason": REASON_TARGET_OVERLAP},
                 )
+        if evidence is not None:
+            evidence_real = os.path.realpath(evidence)
+            if _overlaps(evidence_real, os.path.realpath(backup)):
+                raise ConfigurationError(
+                    "the evidence directory must not overlap the backup directory",
+                    details={"reason": REASON_TARGET_OVERLAP},
+                )
+            if secrets is not None and _overlaps(evidence_real, os.path.realpath(secrets)):
+                raise ConfigurationError(
+                    "the evidence directory must not overlap a forbidden root",
+                    details={"reason": REASON_TARGET_OVERLAP},
+                )
+            for root in forbidden:
+                if _overlaps(evidence_real, os.path.realpath(root)):
+                    raise ConfigurationError(
+                        "the evidence directory must not overlap a forbidden root",
+                        details={"reason": REASON_TARGET_OVERLAP},
+                    )
+            if _overlaps(evidence_real, target_real):
+                raise ConfigurationError(
+                    "the evidence directory must not overlap the restore target",
+                    details={"reason": REASON_TARGET_OVERLAP},
+                )
 
     def _require_target_parent(self, parent: str) -> None:
         """目标父目录必须已存在且为真实目录，且连同全部既存祖先都无符号链接
-        （staging 建在其内；不自动创建）。"""
-        _require_real_directory_chain(
-            parent,
-            what="the restore target parent",
-            missing_reason=REASON_TARGET_PARENT_MISSING,
-            unsafe_reason=REASON_UNSAFE_TARGET_PARENT,
-        )
+        （staging 建在其内；不自动创建——合同 §5.2）。"""
+        components = parent.split(os.sep)
+        if not components or components[0] != "":
+            raise _storage_error()
+        probe = os.sep
+        for part in components[1:]:
+            if not part:
+                continue
+            probe = os.path.join(probe, part)
+            try:
+                info = os.lstat(probe)
+            except FileNotFoundError:
+                raise ConfigurationError(
+                    "the restore target parent directory does not exist",
+                    details={"reason": REASON_TARGET_PARENT_MISSING},
+                ) from None
+            except OSError as exc:
+                raise _storage_error() from exc
+            if stat.S_ISLNK(info.st_mode):
+                raise ConfigurationError(
+                    "the restore target parent must not have symbolic-link ancestors",
+                    details={"reason": REASON_TARGET_ANCESTOR_SYMLINK},
+                )
+            if not stat.S_ISDIR(info.st_mode):
+                raise ConfigurationError(
+                    "the restore target parent must be a real directory",
+                    details={"reason": REASON_TARGET_ANCESTOR_SYMLINK},
+                )
 
     # ------------------------------------------------------------ 目标评估
 
     def _evaluate_target(self, target: str, manifest: BackupManifest) -> str:
-        """目标前置/激活期状态评估（只读）。
+        """目标现状评估（只读；lstat + 目录枚举 + 需要时整树 hash 比对）。
 
-        - 符号链接/文件/未知占位 → ``_TARGET_UNSAFE``；
-        - 缺失或空真实目录 → ``_TARGET_PROCEED``（staging 激活的前置）；
-        - 非空真实目录：整树与 manifest 精确一致 → ``already_restored``；
-          任何漂移/多余目录/隐藏内容/未知类型 → ``_TARGET_CONFLICT``。
+        - symlink / 文件 / 未知占位：symlink → ``_TARGET_SYMLINK``（``target_symlink``）；
+          文件或其它占位 → ``_TARGET_OCCUPIED``（``target_not_empty`` 语义）；
+        - 缺失 → ``_TARGET_MISSING``；空真实目录（含隐藏文件为空）→ ``_TARGET_EMPTY``；
+        - 非空真实目录：整树与 manifest 精确一致 → ``STATUS_ALREADY_RESTORED``，
+          任何漂移/多余/隐藏 → ``_TARGET_OCCUPIED``。
         """
         kind = _ls_kind(target)
-        if kind == "symlink" or kind == "file" or kind == "other":
-            return _TARGET_UNSAFE
+        if kind == "symlink":
+            return _TARGET_SYMLINK
         if kind == "missing":
-            return _TARGET_PROCEED
+            return _TARGET_MISSING
+        if kind == "file" or kind == "other":
+            return _TARGET_OCCUPIED
         try:
             names = os.listdir(target)
         except OSError as exc:
             raise _storage_error() from exc
         if not names:
-            return _TARGET_PROCEED
+            return _TARGET_EMPTY
         if _tree_matches_manifest(target, manifest):
             return STATUS_ALREADY_RESTORED
-        return _TARGET_CONFLICT
+        return _TARGET_OCCUPIED
 
     # ------------------------------------------------------------ 核心流程
 
     def _restore_under_lock(
         self, *, backup_root: str, target_data_root: str, manifest: BackupManifest
     ) -> dict[str, object]:
-        """写锁内：目标评估 → sibling staging → 整树校验 → 单次根级激活。
+        """短时互斥内：目标前置评估 → sibling staging → 整树校验 → 空壳受限移除
+        → 单次根级 rename。
 
         返回 ``state`` dict：``{"status", "facts", "references_revisions",
-        "references_blobs"}``（``facts`` 为已校验 DB 的三查事实）。staging 的清理
-        由本方法内部保证：任何故障都不留 sibling staging/半根；``already_restored``
-        是零写路径（不创建 staging）。
+        "references_blobs"}``。staging 清理由本方法内部保证：任何故障都不留
+        sibling staging/半根；``already_restored`` 是零写路径（不创建 staging）。
         """
         parent = os.path.dirname(target_data_root)
         with self._write_lock:  # type: ignore[attr-defined]
-            # 目标前置评估（fail-fast；already_restored/漂移在创建 staging 前判定）。
+            # 目标前置评估（fail-fast；已精确一致 / 非空 / symlink 在创建 staging 前判定）。
             state = self._evaluate_target(target_data_root, manifest)
             if state == STATUS_ALREADY_RESTORED:
                 facts, references = self._inspect_restored_tree(target_data_root, manifest)
-                return self._state(
-                    STATUS_ALREADY_RESTORED, facts, references
-                )
-            if state == _TARGET_CONFLICT:
-                raise ConflictError(
-                    "the restore target carries content that drifts from the manifest",
-                    details={"reason": REASON_ACTIVATION_CONFLICT},
-                )
-            if state == _TARGET_UNSAFE:
+                return self._state(STATUS_ALREADY_RESTORED, facts, references)
+            if state == _TARGET_OCCUPIED:
                 raise ConfigurationError(
-                    "the restore target must be a real directory or not exist",
-                    details={"reason": REASON_UNSAFE_TARGET},
+                    "the restore target must be an empty real directory or not exist",
+                    details={"reason": REASON_TARGET_NOT_EMPTY},
+                )
+            if state == _TARGET_SYMLINK:
+                raise ConfigurationError(
+                    "the restore target must not be a symbolic link",
+                    details={"reason": REASON_TARGET_SYMLINK},
                 )
 
             # sibling staging + 逐文件 O_NOFOLLOW 复制（按 manifest 校验）。
@@ -901,41 +974,75 @@ class RestoreService:
                 # 整树自洽 + SQLite 三查 + DB 行↔Revision↔blob 引用校验。
                 facts, references = self._verify_staging_tree(staging_root, manifest)
 
-                # 目录项持久化后单次根级 rename 激活完整目标（禁止逐组件激活）。
+                # 目录项持久化后执行唯一一次根级激活（空壳受限 rmdir + 单次 rename）。
                 _fsync_staging_directories(staging_root, _expected_restored_shape(manifest))
-                try:
-                    os.rename(staging_root, target_data_root)
-                except OSError as exc:
-                    # rename 原子失败（目标被并发写方占用等）：按目标现状分类。
-                    current = self._evaluate_target(target_data_root, manifest)
-                    if _ls_kind(staging_root) == "dir":
-                        _remove_tree(staging_root)
-                    if current == STATUS_ALREADY_RESTORED:
-                        facts, references = self._inspect_restored_tree(
-                            target_data_root, manifest
-                        )
-                        return self._state(STATUS_ALREADY_RESTORED, facts, references)
-                    if current == _TARGET_CONFLICT:
-                        raise ConflictError(
-                            "the restore target carries content that drifts from the manifest",
-                            details={"reason": REASON_ACTIVATION_CONFLICT},
-                        ) from exc
-                    if current == _TARGET_UNSAFE:
-                        raise ConfigurationError(
-                            "the restore target must be a real directory or not exist",
-                            details={"reason": REASON_UNSAFE_TARGET},
-                        ) from exc
-                    raise _storage_error() from exc
+                outcome = self._activate_tree(staging_root, target_data_root, manifest)
             except BaseException:
                 if _ls_kind(staging_root) == "dir":
                     _remove_tree(staging_root)
                 raise
+            if outcome == STATUS_ALREADY_RESTORED:
+                facts, references = self._inspect_restored_tree(target_data_root, manifest)
+                return self._state(STATUS_ALREADY_RESTORED, facts, references)
             # rename 已成功：持久化父目录目录项；失败上抛，重试经整树比对收敛。
             try:
                 fsync_directory(parent)
             except OSError as exc:
                 raise _storage_error() from exc
             return self._state(STATUS_RESTORED, facts, references)
+
+    def _activate_tree(self, staging_root: str, target: str, manifest: BackupManifest) -> str:
+        """激活 = 唯一一步：锁内复核目标现状 →（空目录时受限 rmdir 空壳）→ 单次
+        根级 ``os.rename``（绝不 rename 覆盖既有目录）。返回 ``restored`` 或
+        ``already_restored``；激活期竞态按现状分类（绝不覆盖/混合）。
+
+        - rename 原子失败后复核现状：精确一致 → ``already_restored``（移除本 staging）；
+          漂移/多余 → ``activation_conflict``；symlink → ``target_symlink``；
+          空目录 → 移除空壳后重试同一次 rename；目标缺失但仍失败 → 内部错误。
+        """
+        state = self._evaluate_target(target, manifest)
+        if state == STATUS_ALREADY_RESTORED:
+            _remove_tree(staging_root)
+            return STATUS_ALREADY_RESTORED
+        if state == _TARGET_SYMLINK:
+            raise ConfigurationError(
+                "the restore target must not be a symbolic link",
+                details={"reason": REASON_TARGET_SYMLINK},
+            )
+        if state == _TARGET_OCCUPIED:
+            raise ConflictError(
+                "the restore target carries content that drifted from the manifest",
+                details={"reason": REASON_ACTIVATION_CONFLICT},
+            )
+        if state == _TARGET_EMPTY:
+            # 空壳只在激活前于锁内受限移除（§5.1；出现条目 → target_not_empty 中止）。
+            _remove_empty_target_shell(target)
+        try:
+            os.rename(staging_root, target)
+        except OSError as exc:
+            current = self._evaluate_target(target, manifest)
+            if current == STATUS_ALREADY_RESTORED:
+                _remove_tree(staging_root)
+                return STATUS_ALREADY_RESTORED
+            if current == _TARGET_SYMLINK:
+                raise ConfigurationError(
+                    "the restore target must not be a symbolic link",
+                    details={"reason": REASON_TARGET_SYMLINK},
+                ) from exc
+            if current == _TARGET_OCCUPIED:
+                raise ConflictError(
+                    "the restore target carries content that drifted from the manifest",
+                    details={"reason": REASON_ACTIVATION_CONFLICT},
+                ) from exc
+            if current == _TARGET_EMPTY:
+                _remove_empty_target_shell(target)
+                try:
+                    os.rename(staging_root, target)
+                except OSError as exc2:
+                    raise _storage_error() from exc2
+                return STATUS_RESTORED
+            raise _storage_error() from exc
+        return STATUS_RESTORED
 
     @staticmethod
     def _state(status: str, facts: object, references: tuple[int, int]) -> dict[str, object]:
@@ -1005,7 +1112,7 @@ class RestoreService:
             context,
             event_id=event_id,
             action=ACTION_RESTORE,
-            object_type=OBJECT_TYPE_BACKUP,
+            object_type=OBJECT_TYPE_RESTORE,
             object_id=result.backup_id,
             result=AuditResult.SUCCESS,
             change_summary={
@@ -1035,7 +1142,7 @@ class RestoreService:
                 context,
                 event_id=event_id,
                 action=ACTION_RESTORE,
-                object_type=OBJECT_TYPE_BACKUP,
+                object_type=OBJECT_TYPE_RESTORE,
                 object_id=backup_id,
                 result=AuditResult.FAILURE,
                 change_summary={"backup_id": backup_id, "reason": reason},
@@ -1061,7 +1168,7 @@ class RestoreService:
                 context,
                 event_id=event_id,
                 action=ACTION_RESTORE,
-                object_type=OBJECT_TYPE_BACKUP,
+                object_type=OBJECT_TYPE_RESTORE,
                 object_id=backup_id,
                 result=AuditResult.DENIED,
                 reason="restore requires a cli admin context",
@@ -1092,16 +1199,16 @@ def _failure_reason(exc: BaseException) -> str:
 
 
 __all__ = [
-    "RESTORE_OPERATION",
     "ACTION_RESTORE",
     "RESTORE_REPORT_SCHEMA_VERSION",
     "KIND_RESTORE_REPORT",
     "STATUS_RESTORED",
     "STATUS_ALREADY_RESTORED",
-    "REASON_ACTIVATION_CONFLICT",
+    "REASON_TARGET_NOT_EMPTY",
+    "REASON_TARGET_SYMLINK",
+    "REASON_TARGET_ANCESTOR_SYMLINK",
     "REASON_TARGET_OVERLAP",
-    "REASON_UNSAFE_TARGET",
-    "REASON_UNSAFE_TARGET_PARENT",
+    "REASON_ACTIVATION_CONFLICT",
     "REASON_TARGET_PARENT_MISSING",
     "REASON_INVALID_EVIDENCE_DIR",
     "RESTORE_REPORT_FILENAME_PREFIX",
