@@ -16,6 +16,10 @@ Product 混 SKU）；单一账号；用户选择 ``ONE_LISTING_WITH_VARIATIONS``
   库存数值；AI 只能建议类目**搜索词**与文案内容，**不能**提供正式 category ID
   （正式类目与属性值域必须来自渠道官方 API/Adapter 实时查询，Plan 只保存用户从
   官方候选中选择的结果与最近成功类目快照哈希）。
+- **每 SKU 变体属性组合随计划冻结**：``ListingContent.variation_attributes`` 按
+  ``internal_sku → attribute_id → 西语字符串值`` 冻结每个成员 SKU 的渠道变体属性
+  组合（值域来自官方候选，用户选择；不做 AI 推断/类型强转）；只允许引用计划自身
+  member SKU，确认后随内容快照一起不可改写，最终 payload 可只依赖已确认 Plan。
 - 源数据变化后草稿标记 ``stale``（禁止直接发布）；重新生成**不覆盖**旧计划。
 
 状态集（只增不改；字符串值为稳定机器码）：
@@ -35,12 +39,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any
 
 from commerce_ops.application.contracts.dto import ensure_aware_datetime, to_iso8601, utc_now
 from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError
 
 from ._common import (
+    MAX_LONG_TEXT_LENGTH,
     _invalid,
     clean_identity_token,
     clean_optional_identity_token,
@@ -177,6 +183,99 @@ def _normalize_plan_members(value: Any) -> tuple[PlanMember, ...]:
     return tuple(members)
 
 
+#: 变体属性值上限（与 ``attributes`` 字符串值一致；拒绝无界超长值）。
+_VARIATION_VALUE_MAX_LENGTH = MAX_LONG_TEXT_LENGTH
+#: 变体属性值拒绝全部控制字符（含 \t/\n/\r；值是官方候选的西语值名，非自由文本）。
+_VARIATION_VALUE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _clean_variation_attribute_value(value: Any) -> str:
+    """清洗一个变体属性值：必须是字符串、非空、无控制字符；不做类型强转。"""
+    if not isinstance(value, str):
+        raise _invalid(
+            "variation_attributes",
+            "unsupported_value",
+            "variation attribute values must be strings",
+        )
+    # 控制字符检查在 strip 之前：值内任何位置（含首尾 \t/\r/\n）一律拒绝。
+    if _VARIATION_VALUE_CONTROL_RE.search(value) is not None:
+        raise _invalid(
+            "variation_attributes",
+            "control_characters",
+            "variation attribute values must not contain control characters",
+        )
+    stripped = value.strip()
+    if not stripped:
+        raise _invalid(
+            "variation_attributes",
+            "empty_value",
+            "variation attribute values must not be empty",
+        )
+    if len(stripped) > _VARIATION_VALUE_MAX_LENGTH:
+        raise _invalid(
+            "variation_attributes",
+            "too_long",
+            "variation attribute values are too long",
+        )
+    return stripped
+
+
+def _normalize_variation_attributes(
+    value: Any,
+) -> Mapping[str, Mapping[str, str]]:
+    """把变体属性组合归一为**不可变规范映射**（键内部升序、确定性输出）。
+
+    ``internal_sku → {attribute_id → 值}``：外层与内层键都清洗为身份 token（拒绝
+    空白/控制字符/坏类型）；值只允许非空、无控制字符的字符串。归一后重复身份
+    （如 ``COLOR`` 与 `` COLOR`` 同归一到 ``COLOR``）fail-closed —— 不静默覆盖、
+    不丢值。默认（``None``）→ 空映射，向后兼容。
+    """
+    if value is None:
+        return MappingProxyType({})
+    if not isinstance(value, Mapping):
+        raise _invalid(
+            "variation_attributes",
+            "not_a_mapping",
+            "variation_attributes must be a mapping by internal_sku",
+        )
+    working: dict[str, dict[str, str]] = {}
+    for raw_sku, per_sku in value.items():
+        sku = clean_identity_token(raw_sku, field="variation_attributes")
+        if sku in working:
+            raise _invalid(
+                "variation_attributes",
+                "duplicate_sku",
+                "internal_sku must not repeat in variation_attributes",
+            )
+        if not isinstance(per_sku, Mapping):
+            raise _invalid(
+                "variation_attributes",
+                "not_a_mapping",
+                "each sku value must be a mapping of attribute ids to strings",
+            )
+        inner_working: dict[str, str] = {}
+        for raw_attribute_id, item in per_sku.items():
+            attribute_id = clean_identity_token(
+                raw_attribute_id, field="variation_attributes"
+            )
+            if attribute_id in inner_working:
+                raise _invalid(
+                    "variation_attributes",
+                    "duplicate_attribute",
+                    "attribute ids must not repeat for one internal_sku",
+                )
+            inner_working[attribute_id] = _clean_variation_attribute_value(item)
+        working[sku] = inner_working
+    return MappingProxyType(
+        {
+            sku: MappingProxyType(
+                {attribute_id: working[sku][attribute_id] for attribute_id in sorted(working[sku])}
+            )
+            for sku in sorted(working)
+        }
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ListingContent:
     """Plan 冻结的类目/内容/属性/描述（不可变；V2 12.3）。
@@ -185,6 +284,14 @@ class ListingContent:
       AI 不得提供正式 category ID。ID 清洗为无空白/控制字符 token。
     - ``title``/``description``：用户确定（AI 只能建议文案，决定权在用户）。
     - ``attributes``：渠道属性值（键 token → 字符串值；值域来自官方 API）。
+    - ``variation_attributes``：**每成员 SKU 的渠道变体属性组合**（V2 12.3；变体
+      组合事实由官方属性 schema 的 ``allow_variations`` 决定，见 S7-01s）。不可变
+      规范映射：``internal_sku → attribute_id → 西语字符串值``；默认空（向后兼容，
+      未选择变体属性时无变体维度）；SKU/attribute id 为清洗后身份 token，值只允许
+      非空、无控制字符的字符串（不做 AI 推断或类型强转；同一成员内归一后重复的
+      attribute id 一律拒绝）；只允许引用计划自身 member SKU —— 该成员一致性由
+      ``ListingPlan`` 构造校验。完整性（每渠道/模式是否必须有变体属性）由渠道
+      Preflight/composer 按官方 schema 判断，本合同不强行要求非空。
     - ``catalog_snapshot_hash``：可选；最近成功类目/属性快照的内容哈希（小写 64 位
       十六进制），Plan 确认时冻结所用快照的哈希。
     """
@@ -194,6 +301,7 @@ class ListingContent:
     description: str
     attributes: Mapping[str, str] | None = None
     catalog_snapshot_hash: str | None = None
+    variation_attributes: Mapping[str, Mapping[str, str]] | None = None
 
     def __post_init__(self) -> None:
         category_id = clean_identity_token(self.category_id, field="category_id")
@@ -219,11 +327,33 @@ class ListingContent:
                     "catalog_snapshot_hash must be a 64-character lowercase hex sha256",
                 )
             catalog_hash = lowered
+        variation_attributes = _normalize_variation_attributes(self.variation_attributes)
         object.__setattr__(self, "category_id", category_id)
         object.__setattr__(self, "title", title)
         object.__setattr__(self, "description", description)
         object.__setattr__(self, "attributes", attributes)
         object.__setattr__(self, "catalog_snapshot_hash", catalog_hash)
+        object.__setattr__(self, "variation_attributes", variation_attributes)
+
+    def to_public(self) -> dict[str, Any]:
+        """确定性 JSON 安全公开结构（普通 dict；``variation_attributes`` 为普通
+        JSON object，无 MappingProxy/枚举残留）。
+
+        ``ListingPlan.to_public`` 目前把 content 内联为既有**五键**形状（Web 恢复
+        草稿的 PATCH 内容模型尚未接受第六键）；本方法是 content 的完整公开投影，
+        供 Web/入口在内容模型同步后直接使用。
+        """
+        return {
+            "category_id": self.category_id,
+            "title": self.title,
+            "description": self.description,
+            "attributes": dict(self.attributes),
+            "variation_attributes": {
+                sku: dict(per_sku)
+                for sku, per_sku in self.variation_attributes.items()
+            },
+            "catalog_snapshot_hash": self.catalog_snapshot_hash,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,6 +526,14 @@ class ListingPlan:
         members = _normalize_plan_members(self.members)
         if not isinstance(self.content, ListingContent):
             raise _invalid("content", "invalid_content", "content must be a ListingContent")
+        member_skus = frozenset(member.internal_sku for member in members)
+        for sku in self.content.variation_attributes:
+            if sku not in member_skus:
+                raise _invalid(
+                    "variation_attributes",
+                    "unknown_internal_sku",
+                    "variation_attributes may only reference plan member internal_skus",
+                )
         config = normalize_scalar_mapping(
             self.account_config_snapshot or {}, field="account_config_snapshot"
         )

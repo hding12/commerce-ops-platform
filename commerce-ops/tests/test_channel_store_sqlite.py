@@ -758,6 +758,89 @@ def test_store_delete_draft_plan_is_idempotent(db_path: str) -> None:
         store.delete_draft_plan("plan-del")
 
 
+def _store_va_content() -> ch.ListingContent:
+    return make_content(
+        title="Polerón Niño Azul",
+        variation_attributes={  # type: ignore[arg-type]
+            "sku-1": {"COLOR": "Azul Marino", "SIZE": "Talle 10"},
+            "sku-2": {"COLOR": "Negro", "SIZE": "Talle 12"},
+        },
+    )
+
+
+def test_store_plan_variation_attributes_roundtrip_and_freeze(db_path: str) -> None:
+    """SQLiteChannelStore 全链路：新建/重放/草稿编辑/确认/克隆保留每 SKU 变体
+    组合；确认后内容（含组合）冻结不可改写；价格/库存/发布决定不变。"""
+    _, store = build_env(db_path)
+    draft = ch.ListingPlan(
+        plan_id="plan-va",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key=_ACCOUNT,
+        product_key="pkey-1",
+        source_revision_id="rev-1",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member(_SKU), make_member(_SKU2, price=11990)),
+        content=_store_va_content(),
+        account_config_snapshot={"listing_type_id": "gold_pro"},
+        adapter_version="mercado.adapter.v1",
+        rules_version="rules.v3",
+        schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",),
+        validation=green_validation(),
+        created_by="alice",
+        created_at=t(2),
+    )
+    store.save_plan(draft)
+    store.save_plan(draft)  # 同内容重放幂等
+    assert store.get_plan("plan-va").content.variation_attributes["sku-1"]["SIZE"] == "Talle 10"
+    # 草稿编辑：替换内容（新组合）→ 新快照，读回一致；旧快照保留。
+    edited = draft.update_draft(
+        content=make_content(
+            title="Polerón Azul Marino",
+            variation_attributes={  # type: ignore[arg-type]
+                "sku-1": {"COLOR": "Azul Marino"},
+                "sku-2": {"COLOR": "Negro"},
+            },
+        ),
+        at=t(5),
+    )
+    store.save_plan(edited, expected_status=ch.ListingPlanStatus.DRAFT)
+    loaded = store.get_plan("plan-va")
+    assert loaded.content.variation_attributes == {
+        "sku-1": {"COLOR": "Azul Marino"}, "sku-2": {"COLOR": "Negro"}
+    }
+    # 确认冻结（草稿 → confirmed；组合随快照保留）。
+    confirmed = edited.confirm(payload=make_payload(), by="alice", at=t(6))
+    store.save_plan(confirmed, expected_status=ch.ListingPlanStatus.DRAFT)
+    stored_confirmed = store.get_plan("plan-va")
+    assert stored_confirmed.status is ch.ListingPlanStatus.CONFIRMED
+    assert stored_confirmed.content.variation_attributes == loaded.content.variation_attributes
+    # 确认后改内容 → 冻结冲突（组合不可改写）；价格/数量等 member 数值也未变化。
+    import dataclasses
+
+    with pytest.raises(ConflictError) as exc:
+        store.save_plan(
+            dataclasses.replace(
+                stored_confirmed,
+                content=make_content(
+                    title="Otro",
+                    variation_attributes={"sku-1": {"COLOR": "Rojo"}},  # type: ignore[arg-type]
+                ),
+            ),
+            expected_status=ch.ListingPlanStatus.CONFIRMED,
+        )
+    assert exc.value.details["reason"] == "plan_frozen_after_confirm"
+    assert store.get_plan("plan-va") == stored_confirmed
+    assert stored_confirmed.members[0].price_clp == 10990
+    assert stored_confirmed.members[1].price_clp == 11990
+    # 克隆新草稿：组合随内容复制；克隆可继续编辑且不改原计划。
+    clone = stored_confirmed.clone_as_draft(new_plan_id="plan-va-clone", by="alice", at=t(7))
+    store.save_plan(clone)
+    stored_clone = store.get_plan("plan-va-clone")
+    assert stored_clone.content.variation_attributes == stored_confirmed.content.variation_attributes
+    assert store.get_plan("plan-va").content.variation_attributes == stored_confirmed.content.variation_attributes
+
+
 def test_store_list_prices_for_account_is_account_scoped_and_stable(db_path: str) -> None:
     """账号级售价聚合：occurred_at / internal_sku / price_record_seq 稳定排序，
     只含该账号记录，且不改单 SKU 追加式历史语义。"""

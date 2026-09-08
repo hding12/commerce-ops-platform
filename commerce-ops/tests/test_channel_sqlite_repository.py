@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import json
 import sqlite3
 import threading
 
@@ -653,6 +654,295 @@ def test_plan_list_latest_orders_and_filters(database) -> None:
         "plan-a",
     ]
     assert repo.list_latest(channel_account_key="acct-2") == ()
+
+
+# ---------------------------------------------------------------------------
+# ListingContent variation_attributes 持久化（S7-01t）
+# ---------------------------------------------------------------------------
+
+
+def _canonical_text(doc: object) -> str:
+    """与存储 canonical 序列化器完全一致的文本（紧凑分隔符 + 键排序 + UTF-8）。"""
+    import json as _json
+
+    return _json.dumps(doc, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _variation_content(
+    mapping: object = None, skus: tuple[str, ...] = ("SKU-1", "SKU-2")
+) -> ch.ListingContent:
+    if mapping is None:
+        mapping = {
+            "SKU-1": {"COLOR": "Azul Marino", "SIZE": "Talle 10"},
+            "SKU-2": {"COLOR": "Negro", "SIZE": "Talle 12"},
+        }
+    return make_content(
+        category_id="MLU465187",
+        title="Polerón Niño Azul",
+        description="Polerón de algodón",
+        attributes={"color": "azul", "size": "10"},
+        variation_attributes=mapping,  # type: ignore[arg-type]
+    )
+
+
+def _register_second_sku(database: SQLiteDatabase) -> None:
+    """注册 SKU-2（与 seed_graph 同一确定性形态：v11 trigger 自动开户）。"""
+    conn = _raw(db_path_for(database))
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO sku_assignments (internal_sku, product_id, variant_id,"
+                " variant_key, variant_legacy_key, basis_json, created_at)"
+                " VALUES ('SKU-2', 'p1', 'var-SKU-2', 'vk-SKU-2', 0, '{}', ?)",
+                (_FIXED_TS,),
+            )
+    finally:
+        conn.close()
+
+
+def _content_doc_for(content: ch.ListingContent) -> dict[str, object]:
+    return {
+        "category_id": content.category_id,
+        "title": content.title,
+        "description": content.description,
+        "attributes": dict(content.attributes),
+        "catalog_snapshot_hash": content.catalog_snapshot_hash,
+        "variation_attributes": {
+            sku: dict(per_sku) for sku, per_sku in content.variation_attributes.items()
+        },
+    }
+
+
+def _insert_plan_rows(
+    database: SQLiteDatabase,
+    plan_id: str,
+    *,
+    content_doc: object,
+    status: str = "draft",
+    member_skus: tuple[str, ...] = ("SKU-1",),
+) -> None:
+    """以 v13 形状直接落身份 + 快照 + 成员行（模拟旧版/被篡改写入，绕过 Repository）。"""
+    conn = _raw(db_path_for(database))
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO listing_plans (plan_id, channel, channel_account_key,"
+                " product_key, source_revision_id, listing_mode, adapter_version,"
+                " rules_version, schema_version, created_by, created_at)"
+                " VALUES (?, 'mercado_libre', 'acct-1', 'pkey-1', 'rev-1',"
+                " 'one_listing_with_variations', 'mercado.adapter.v1', 'rules.v3',"
+                " 'mercado.publish.v1', 'alice', ?)",
+                (plan_id, _FIXED_TS),
+            )
+            has_payload = status != "draft"
+            conn.execute(
+                "INSERT INTO listing_plan_snapshots (plan_id, snapshot_seq, status,"
+                " stale, stale_reasons_json, content_json, account_config_json,"
+                " hero_version_refs_json, validation_json, updated_at,"
+                " frozen_payload_bytes, frozen_payload_sha256, payload_schema_version,"
+                " payload_frozen_at, confirmed_by, confirmed_at, canceled_reason,"
+                " canceled_by, canceled_at) VALUES (?, 1, ?, 0, '[]', ?, '{}',"
+                " '[]', '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    plan_id,
+                    status,
+                    _canonical_text(content_doc),
+                    _FIXED_TS,
+                    b'{"price_clp":10990}' if has_payload else None,
+                    _HEX64 if has_payload else None,
+                    "mercado.publish.v1" if has_payload else None,
+                    _FIXED_TS if has_payload else None,
+                    "alice" if status == "confirmed" else None,
+                    _LATER_TS if status == "confirmed" else None,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            for ordinal, sku in enumerate(member_skus, start=1):
+                conn.execute(
+                    "INSERT INTO listing_plan_members (plan_id, snapshot_seq,"
+                    " member_ordinal, internal_sku, variant_key, price_clp,"
+                    " publish_quantity, units_per_sale, seller_sku)"
+                    " VALUES (?, 1, ?, ?, ?, 10990, 5, 1, NULL)",
+                    (plan_id, ordinal, sku, f"var-{sku}"),
+                )
+    finally:
+        conn.close()
+
+
+def test_plan_content_doc_is_canonical_six_keys_and_deterministic(database, db_path) -> None:
+    """content_json 以**六键 canonical 文本**落库：键序确定、与输入顺序无关。"""
+    repo = SQLiteListingPlanRepository(database)
+    _register_second_sku(database)
+    content = _variation_content(skus=("SKU-1", "SKU-2"))
+    draft = validated_plan(
+        plan_id="plan-va", members=(make_member("SKU-1"), make_member("SKU-2")), content=content
+    )
+    repo.create(draft)
+    conn = _raw(db_path)
+    try:
+        row = conn.execute(
+            "SELECT content_json FROM listing_plan_snapshots WHERE plan_id = 'plan-va'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    text = str(row[0])
+    parsed = json.loads(text)
+    # canonical 顺序：顶层六键升序、嵌套 SKU/attribute id 升序。
+    assert list(parsed) == [
+        "attributes", "catalog_snapshot_hash", "category_id",
+        "description", "title", "variation_attributes",
+    ]
+    assert list(parsed["variation_attributes"]) == ["SKU-1", "SKU-2"]
+    assert list(parsed["variation_attributes"]["SKU-1"]) == ["COLOR", "SIZE"]
+    # 文本即 canonical 重编码（无空白/无转义漂移），读回 == 原草稿。
+    assert text == _canonical_text(json.loads(text))
+    assert repo.get("plan-va") == draft
+    # 任意输入顺序 → 逐字节相同 content_json（规范化顺序 + canonical 序列化）。
+    reordered = validated_plan(
+        plan_id="plan-va-reordered",
+        members=(make_member("SKU-1"), make_member("SKU-2")),
+        content=_variation_content(
+            {"SKU-2": {"SIZE": "Talle 12", "COLOR": "Negro"},
+             "SKU-1": {"SIZE": "Talle 10", "COLOR": "Azul Marino"}},
+            skus=("SKU-1", "SKU-2"),
+        ),
+    )
+    assert reordered.content == draft.content
+    repo.create(reordered)
+    conn = _raw(db_path)
+    try:
+        row2 = conn.execute(
+            "SELECT content_json FROM listing_plan_snapshots WHERE plan_id = 'plan-va-reordered'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row2 is not None and str(row2[0]) == text
+
+
+def test_plan_content_variation_attributes_draft_edit_confirm_clone_freeze(database) -> None:
+    """草稿编辑/确认/克隆保留变体组合；确认后内容改动被存储层冻结拒绝。"""
+    repo = SQLiteListingPlanRepository(database)
+    _register_second_sku(database)
+    draft = validated_plan(
+        plan_id="plan-va2",
+        members=(make_member("SKU-1"), make_member("SKU-2")),
+        content=_variation_content(skus=("SKU-1", "SKU-2")),
+    )
+    created = repo.create(draft)
+    assert created.content.variation_attributes["SKU-1"]["COLOR"] == "Azul Marino"
+    # 草稿编辑（内容替换，含新变体组合）→ 新快照、读回一致。
+    edited = created.update_draft(
+        content=_variation_content(
+            {"SKU-1": {"COLOR": "Verde"}, "SKU-2": {"COLOR": "Negro"}},
+            skus=("SKU-1", "SKU-2"),
+        ),
+        at=t(5),
+    )
+    stored_edit = repo.save(created, edited)
+    assert repo.get("plan-va2").content.variation_attributes == {
+        "SKU-1": {"COLOR": "Verde"}, "SKU-2": {"COLOR": "Negro"}
+    }
+    # 确认冻结：变体组合随快照保留。
+    confirmed = stored_edit.confirm(payload=make_payload(sec=6), by="alice", at=t(6))
+    stored_confirmed = repo.save(stored_edit, confirmed)
+    assert stored_confirmed.content.variation_attributes["SKU-1"]["COLOR"] == "Verde"
+    with pytest.raises(ConflictError) as exc:
+        repo.save(
+            stored_confirmed,
+            dataclasses.replace(
+                stored_confirmed,
+                content=_variation_content(
+                    {"SKU-1": {"COLOR": "Rojo"}, "SKU-2": {"COLOR": "Negro"}},
+                    skus=("SKU-1", "SKU-2"),
+                ),
+            ),
+        )
+    assert exc.value.details["reason"] == "plan_frozen_after_confirm"
+    # 克隆新草稿：变体组合随内容复制且可再次编辑（原计划不变）。
+    clone = stored_confirmed.clone_as_draft(new_plan_id="plan-va2-clone", by="alice", at=t(7))
+    stored_clone = repo.create(clone)
+    assert stored_clone.content.variation_attributes == stored_confirmed.content.variation_attributes
+    assert repo.get("plan-va2").content.variation_attributes == {
+        "SKU-1": {"COLOR": "Verde"}, "SKU-2": {"COLOR": "Negro"}
+    }
+
+
+def test_plan_legacy_five_key_content_doc_reads_losslessly(database) -> None:
+    """v13-v16 历史**五键** content_json → 按空映射升级读取（不丢任何既有值）。"""
+    repo = SQLiteListingPlanRepository(database)
+    legacy = make_content()  # 历史五键内容（无 variation_attributes）
+    _insert_plan_rows(database, "plan-legacy", content_doc=_content_doc_for(legacy))
+    loaded = repo.get("plan-legacy")
+    assert loaded is not None
+    assert loaded.content.variation_attributes == {}
+    assert loaded.content == legacy
+    assert loaded.status is ch.ListingPlanStatus.DRAFT
+
+
+def test_plan_six_key_content_doc_roundtrips_multi_sku_isolation(database) -> None:
+    """新**六键**行 roundtrip：两 SKU 各自组合独立、互不串值。"""
+    repo = SQLiteListingPlanRepository(database)
+    _register_second_sku(database)
+    content = _variation_content(skus=("SKU-1", "SKU-2"))
+    _insert_plan_rows(
+        database,
+        "plan-six",
+        content_doc=_content_doc_for(content),
+        member_skus=("SKU-1", "SKU-2"),
+    )
+    loaded = repo.get("plan-six")
+    assert loaded is not None
+    assert loaded.content == content
+    assert loaded.content.variation_attributes["SKU-1"]["SIZE"] == "Talle 10"
+    assert loaded.content.variation_attributes["SKU-2"]["SIZE"] == "Talle 12"
+    assert loaded.content.variation_attributes["SKU-1"] != loaded.content.variation_attributes["SKU-2"]
+
+
+def test_plan_content_doc_rejects_unknown_and_malformed_variation_shapes(database) -> None:
+    """严格解码：未知键 / 坏形状 / 越界 SKU / 非法值一律 corrupt，不静默丢值。"""
+    repo = SQLiteListingPlanRepository(database)
+    base = _content_doc_for(make_content())
+    bad_docs: dict[str, dict[str, object]] = {
+        "unknown_seventh_key": {**base, "future_field": 1},
+        "variation_not_mapping": {**base, "variation_attributes": []},
+        "variation_value_not_string": {
+            **base, "variation_attributes": {"SKU-1": {"COLOR": 7}}
+        },
+        "variation_value_empty": {
+            **base, "variation_attributes": {"SKU-1": {"COLOR": ""}}
+        },
+        "variation_attribute_whitespace_token": {
+            **base, "variation_attributes": {"SKU-1": {"COLOR AZUL": "Azul"}}
+        },
+        "variation_unknown_sku": {
+            **base, "variation_attributes": {"SKU-NOPE": {"COLOR": "Azul"}}
+        },
+        "variation_inner_not_mapping": {
+            **base, "variation_attributes": {"SKU-1": "Azul"}
+        },
+        "variation_duplicate_normalized_attribute": {
+            **base, "variation_attributes": {"SKU-1": {"COLOR": "Azul", " COLOR": "Negro"}}
+        },
+    }
+    for name, doc in bad_docs.items():
+        plan_id = f"plan-bad-{name}"
+        _insert_plan_rows(database, plan_id, content_doc=doc)
+        with pytest.raises(ConfigurationError) as exc:
+            repo.get(plan_id)
+        assert exc.value.details == {"reason": "corrupt_stored_record"}, name
+        with pytest.raises(ConfigurationError):
+            repo.history(plan_id)
+    # 缺失必填键也拒绝（不静默丢值）。
+    missing_title = {k: v for k, v in base.items() if k != "title"}
+    _insert_plan_rows(database, "plan-bad-missing-title", content_doc=missing_title)
+    with pytest.raises(ConfigurationError) as exc:
+        repo.get("plan-bad-missing-title")
+    assert exc.value.details["reason"] == "corrupt_stored_record"
 
 
 # ===========================================================================

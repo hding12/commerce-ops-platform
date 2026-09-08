@@ -958,22 +958,57 @@ _PLAN_MEMBER_SELECT = (
 )
 
 
+# content_json 文档键：必填五键（category_id/title/description/attributes/
+# catalog_snapshot_hash）；``variation_attributes`` 为 S7-01t 新增第六键。字段属于
+# 既有 canonical content_json 快照（不新增 SQL 列/migration），历史五键文档
+# 读取时按空映射升级；v13-v16 既有数据可无损读取。
+_CONTENT_DOC_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "category_id",
+        "title",
+        "description",
+        "attributes",
+        "catalog_snapshot_hash",
+    }
+)
+_CONTENT_DOC_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"variation_attributes"} | _CONTENT_DOC_REQUIRED_KEYS
+)
+
+
 def _content_doc(content: ListingContent) -> dict[str, object]:
+    """ListingContent → content_json 文档（六键；落库键序由 canonical 序列化器确定）。"""
     return {
         "category_id": content.category_id,
         "title": content.title,
         "description": content.description,
         "attributes": dict(content.attributes),
         "catalog_snapshot_hash": content.catalog_snapshot_hash,
+        "variation_attributes": {
+            sku: dict(per_sku)
+            for sku, per_sku in content.variation_attributes.items()
+        },
     }
 
 
 def _decode_content_doc(doc: object) -> ListingContent:
+    """严格解码 content_json（canonical 文本已由 ``_doc_column`` 复核）。
+
+    - 接受历史**五键**文档（缺 ``variation_attributes`` → 按空映射升级）与当前
+      **六键**文档；未知键 / 缺必填键 / 坏形状一律损坏（fail-closed，不静默丢值）。
+    - 嵌套结构只透传 JSON 安全标量：SKU/attribute id 与值 token 语义（空白/控制
+      字符/重复归一身份/值类型）与成员 SKU 引用一致性交由 ``ListingContent`` /
+      ``ListingPlan`` 构造器复核（失败 → corrupt_stored_record）。
+    """
     mapping = _doc_mapping(doc, field="content")
     if not isinstance(mapping, dict):
         _fail()
+    if not _CONTENT_DOC_REQUIRED_KEYS.issubset(mapping) or (
+        set(mapping) - _CONTENT_DOC_ALLOWED_KEYS
+    ):
+        _fail()
     for key in ("category_id", "title", "description"):
-        if key not in mapping or not isinstance(mapping[key], str):
+        if not isinstance(mapping[key], str):
             _fail()
     if not isinstance(mapping["attributes"], Mapping):
         _fail()
@@ -985,12 +1020,34 @@ def _decode_content_doc(doc: object) -> ListingContent:
     catalog_hash = mapping["catalog_snapshot_hash"]
     if catalog_hash is not None and not isinstance(catalog_hash, str):
         _fail()
+    variation_doc = mapping.get("variation_attributes")
+    variation_attributes: dict[str, dict[str, str]] = {}
+    if variation_doc is not None:
+        if not isinstance(variation_doc, Mapping):
+            _fail()
+        for raw_sku, per_sku in variation_doc.items():
+            if not isinstance(raw_sku, str) or not raw_sku or raw_sku != raw_sku.strip():
+                _fail()
+            if not isinstance(per_sku, Mapping):
+                _fail()
+            per_sku_doc: dict[str, str] = {}
+            for raw_attribute_id, item in per_sku.items():
+                if (
+                    not isinstance(raw_attribute_id, str)
+                    or not raw_attribute_id
+                    or raw_attribute_id != raw_attribute_id.strip()
+                    or not isinstance(item, str)
+                ):
+                    _fail()
+                per_sku_doc[raw_attribute_id] = item
+            variation_attributes[raw_sku] = per_sku_doc
     return ListingContent(
         category_id=mapping["category_id"],
         title=mapping["title"],
         description=mapping["description"],
         attributes=attributes,
         catalog_snapshot_hash=catalog_hash,
+        variation_attributes=variation_attributes,
     )
 
 

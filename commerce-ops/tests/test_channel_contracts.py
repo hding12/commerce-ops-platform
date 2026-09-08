@@ -487,7 +487,231 @@ def test_plan_cancel_and_partial_cancel() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Channel Listing / Member / supersede
+# 5. ListingContent variation_attributes 冻结（S7-01t）
+# ---------------------------------------------------------------------------
+
+
+def variation_content(
+    mapping: object = None,
+    skus: tuple[str, ...] = ("sku-1", "sku-2"),
+    **overrides: object,
+) -> ch.ListingContent:
+    """带西语变体属性组合的 ListingContent（值含空格/重音，模拟官方值名）。"""
+    if mapping is None:
+        mapping = {
+            "sku-1": {"COLOR": "Azul Marino", "SIZE": "Talle 10"},
+            "sku-2": {"COLOR": "Negro", "SIZE": "Talle 12"},
+        }
+    return ch.ListingContent(
+        **{
+            "category_id": "MLU465187",
+            "title": "Polerón Niño Azul",
+            "description": "Polerón de algodón",
+            "attributes": {"color": "azul"},
+            "catalog_snapshot_hash": None,
+            "variation_attributes": mapping,
+            **overrides,
+        }
+    )
+
+
+def test_content_variation_attributes_default_empty_and_backward_compatible() -> None:
+    # 未传 / None / 显式空：全部归一为空规范映射（既有构造完全向后兼容）。
+    assert make_content().variation_attributes == {}
+    assert ch.ListingContent(
+        category_id="MLU465187", title="T", description="",
+        variation_attributes=None,
+    ).variation_attributes == {}
+    assert ch.ListingContent(
+        category_id="MLU465187", title="T", description="",
+        variation_attributes={},
+    ).variation_attributes == {}
+
+
+def test_content_variation_attributes_normalizes_immutable_canonical_mapping() -> None:
+    from collections.abc import Mapping as _Mapping
+
+    ordered_a = variation_content(
+        {"sku-1": {"SIZE": "Talle 10", "COLOR": "Azul Marino"}, "sku-2": {}},
+        skus=("sku-1", "sku-2"),
+    )
+    ordered_b = variation_content(
+        {"sku-2": {}, "sku-1": {"COLOR": "Azul Marino", "SIZE": "Talle 10"}},
+        skus=("sku-1", "sku-2"),
+    )
+    assert ordered_a == ordered_b  # 任意输入顺序 → 同一内容
+    assert isinstance(ordered_a.variation_attributes, _Mapping)
+    # 规范顺序：外层按 internal_sku 升序、内层按 attribute_id 升序。
+    assert list(ordered_a.variation_attributes) == ["sku-1", "sku-2"]
+    assert list(ordered_a.variation_attributes["sku-1"]) == ["COLOR", "SIZE"]
+    # 值保留西语空格/重音；值清洗后仍相等。
+    assert ordered_a.variation_attributes["sku-1"]["SIZE"] == "Talle 10"
+    assert ordered_a.variation_attributes["sku-1"]["COLOR"] == "Azul Marino"
+    # 不可变：内容 dataclass 冻结；映射本身只读。
+    with pytest.raises(Exception):
+        ordered_a.variation_attributes["sku-1"]["COLOR"] = "Rojo"  # type: ignore[index]
+    with pytest.raises(Exception):
+        ordered_a.variation_attributes["sku-3"] = {"COLOR": "Azul"}  # type: ignore[index]
+    with pytest.raises(Exception):
+        ordered_a.attributes = {"color": "rojo"}  # type: ignore[misc]
+
+
+def test_content_variation_attributes_public_is_plain_json_object() -> None:
+    import json
+
+    content = variation_content(skus=("sku-1", "sku-2"))
+    public = content.to_public()["variation_attributes"]
+    assert public == {
+        "sku-1": {"COLOR": "Azul Marino", "SIZE": "Talle 10"},
+        "sku-2": {"COLOR": "Negro", "SIZE": "Talle 12"},
+    }
+    # 普通 dict（dict of dict of str）：JSON 往返一致，无 MappingProxy/枚举残留。
+    assert json.loads(json.dumps(content.to_public())) == content.to_public()
+    assert isinstance(public, dict) and all(isinstance(v, dict) for v in public.values())
+    # Web 恢复草稿的 PATCH 内容模型尚未接受第六键：ListingPlan.to_public 的 content
+    # 继续内联既有五键公开形状（不破坏 GET→PATCH 往返）；六键完整投影走
+    # ListingContent.to_public（内容模型同步后由 Web 任务切换）。
+    plan = validated_plan(members=(make_member("sku-1"), make_member("sku-2")),
+                          content=content)
+    assert set(plan.to_public()["content"]) == {
+        "category_id", "title", "description", "attributes", "catalog_snapshot_hash"
+    }
+    assert json.loads(json.dumps(plan.to_public()))["content"] == {
+        "category_id": "MLU465187",
+        "title": "Polerón Niño Azul",
+        "description": "Polerón de algodón",
+        "attributes": {"color": "azul"},
+        "catalog_snapshot_hash": None,
+    }
+
+
+def test_content_variation_attributes_rejects_non_mapping_and_bad_tokens() -> None:
+    for bad in ("sku-1", ["sku-1"], 5, True):
+        with pytest.raises(InvalidArgumentError):
+            variation_content(bad)
+    # 坏 SKU token（内部空白/非空白控制字符/空）与坏内层形状。
+    for bad_mapping in (
+        {"sku 1": {"COLOR": "Azul"}},
+        {"sku\x00-1": {"COLOR": "Azul"}},
+        {"": {"COLOR": "Azul"}},
+        {"sku-1": "azul"},
+        {"sku-1": ["azul"]},
+        {"sku-1": 5},
+    ):
+        with pytest.raises(InvalidArgumentError):
+            variation_content(bad_mapping)
+    # 首尾空白按身份 token 既有语义归一（同 clean_identity_token），不单独拒绝。
+    normalized = variation_content({"sku-1 \n": {"COLOR": "Azul"}})
+    assert list(normalized.variation_attributes) == ["sku-1"]
+    # 坏 attribute id token。
+    for bad_mapping in (
+        {"sku-1": {"COLOR 1": "Azul"}},
+        {"sku-1": {"COLOR\x00": "Azul"}},
+        {"sku-1": {"": "Azul"}},
+        {"sku-1": {1: "Azul"}},
+    ):
+        with pytest.raises(InvalidArgumentError):
+            variation_content(bad_mapping)
+
+
+def test_content_variation_attributes_rejects_non_string_empty_control_values() -> None:
+    for bad in (5, 5.5, True, None, ["Azul"], {"x": "y"}):
+        with pytest.raises(InvalidArgumentError):
+            variation_content({"sku-1": {"COLOR": bad}})
+    for bad in ("", "   ", "\t", "\n"):
+        with pytest.raises(InvalidArgumentError):
+            variation_content({"sku-1": {"COLOR": bad}})
+    # 控制字符值（自由文本允许的换行/制表在变体属性值里一律拒绝）。
+    for bad in ("Azul\nMarino", "Azul\r", "Azul\t", "Azul\x00", "Azul\x7f"):
+        with pytest.raises(InvalidArgumentError):
+            variation_content({"sku-1": {"COLOR": bad}})
+
+
+def test_content_variation_attributes_rejects_duplicate_normalized_identities() -> None:
+    # 归一同构（首尾空白折叠）导致的内层/外层重复身份 → fail-closed，不静默覆盖。
+    with pytest.raises(InvalidArgumentError) as exc:
+        variation_content({"sku-1": {"COLOR": "Azul", " COLOR": "Negro"}})
+    assert exc.value.details == {"field": "variation_attributes", "reason": "duplicate_attribute"}
+    with pytest.raises(InvalidArgumentError) as exc:
+        variation_content({"sku-1": {"COLOR": "Azul", "COLOR ": "Negro"}})
+    assert exc.value.details["reason"] == "duplicate_attribute"
+    with pytest.raises(InvalidArgumentError) as exc:
+        variation_content({"sku-1": {"COLOR": "Azul"}, " sku-1": {"COLOR": "Negro"}})
+    assert exc.value.details == {"field": "variation_attributes", "reason": "duplicate_sku"}
+
+
+def test_content_variation_attributes_multi_sku_values_stay_isolated() -> None:
+    content = variation_content(skus=("sku-1", "sku-2"))
+    assert content.variation_attributes["sku-1"] != content.variation_attributes["sku-2"]
+    # 同一 attribute id 在不同 SKU 可有不同值；替换一个 SKU 不动另一个。
+    changed = variation_content(
+        {"sku-1": {"COLOR": "Verde"}, "sku-2": {"COLOR": "Negro", "SIZE": "Talle 12"}},
+        skus=("sku-1", "sku-2"),
+    )
+    assert changed.variation_attributes["sku-1"] == {"COLOR": "Verde"}
+    assert changed.variation_attributes["sku-2"] == content.variation_attributes["sku-2"]
+
+
+def test_plan_requires_variation_attributes_reference_own_members() -> None:
+    # 引用非 member SKU → 构造即拒绝（未知 SKU/非法引用）。
+    with pytest.raises(InvalidArgumentError) as exc:
+        validated_plan(
+            members=(make_member("sku-1"),),
+            content=variation_content({"sku-1": {"COLOR": "Azul"}, "sku-9": {"SIZE": "M"}},
+                                      skus=("sku-1",)),
+        )
+    assert exc.value.details == {
+        "field": "variation_attributes", "reason": "unknown_internal_sku"
+    }
+    # 只引用自身 member → 通过；未选择变体属性（空）任意 members 均通过。
+    plan = validated_plan(
+        members=(make_member("sku-1"), make_member("sku-2")),
+        content=variation_content(skus=("sku-1", "sku-2")),
+    )
+    assert plan.content.variation_attributes["sku-2"]["COLOR"] == "Negro"
+    # 不强行要求每个渠道/模式都非空：空组合 + 单 SKU 也合法（完整性由渠道判断）。
+    assert validated_plan().content.variation_attributes == {}
+
+
+def test_plan_variation_attributes_preserved_across_edits_clone_and_freeze() -> None:
+    content = variation_content(skus=("sku-1", "sku-2"))
+    plan = validated_plan(
+        members=(make_member("sku-1"), make_member("sku-2")), content=content
+    )
+    # 草稿编辑：只换标题 → 变体组合原样保留。
+    edited = plan.update_draft(content=make_content(title="Otro Título"), at=t(5))
+    assert edited.content.variation_attributes == {}
+    edited_va = plan.update_draft(
+        content=variation_content(
+            {"sku-1": {"COLOR": "Verde"}, "sku-2": {"COLOR": "Negro"}},
+            skus=("sku-1", "sku-2"),
+        ),
+        at=t(5),
+    )
+    assert edited_va.content.variation_attributes == {
+        "sku-1": {"COLOR": "Verde"}, "sku-2": {"COLOR": "Negro"}
+    }
+    # 确认即冻结：内容（含变体组合）不再可改。
+    validated = plan.update_draft(validation=None, at=t(2))
+    confirmed = validated.confirm(make_payload(sec=6), by="bob", at=t(6))
+    assert confirmed.content.variation_attributes == content.variation_attributes
+    with pytest.raises(InvalidStateError):
+        confirmed.update_draft(
+            content=variation_content({"sku-1": {"COLOR": "Rojo"}, "sku-2": {}},
+                                      skus=("sku-1", "sku-2")),
+            at=t(7),
+        )
+    # 克隆保留组合（新草稿内容一致）；blocked/cancel 原样保留。
+    blocked = confirmed.mark_blocked_price_changed(at=t(8))
+    clone = blocked.clone_as_draft(new_plan_id="plan-clone", by="alice", at=t(9))
+    assert clone.content.variation_attributes == content.variation_attributes
+    assert clone.status is ch.ListingPlanStatus.DRAFT
+    canceled = confirmed.cancel(reason="cambio de estrategia", by="carol", at=t(9))
+    assert canceled.content.variation_attributes == content.variation_attributes
+
+
+# ---------------------------------------------------------------------------
+# 6. Channel Listing / Member / supersede
 # ---------------------------------------------------------------------------
 
 
@@ -562,7 +786,7 @@ def test_supersede_creates_new_listing_key_keeping_old_identity() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. Submission 状态机
+# 7. Submission 状态机
 # ---------------------------------------------------------------------------
 
 
@@ -803,7 +1027,7 @@ def test_attempt_outcome_requires_consistent_error_or_reason() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Job 状态机
+# 8. Job 状态机
 # ---------------------------------------------------------------------------
 
 
@@ -835,7 +1059,7 @@ def test_job_state_machine() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 8. 错误分类与脱敏快照
+# 9. 错误分类与脱敏快照
 # ---------------------------------------------------------------------------
 
 
@@ -1029,7 +1253,7 @@ def test_sanitized_exchange_public_and_repr_do_not_leak_json_body_secrets() -> N
 
 
 # ---------------------------------------------------------------------------
-# 9. Observed Snapshot 语义
+# 10. Observed Snapshot 语义
 # ---------------------------------------------------------------------------
 
 
@@ -1109,7 +1333,7 @@ def test_observed_snapshot_is_cache_not_fact() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 10. Port Protocol runtime check
+# 11. Port Protocol runtime check
 # ---------------------------------------------------------------------------
 
 
@@ -1170,7 +1394,7 @@ def test_inventory_availability_port_runtime_check_and_helpers() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 11. 角色能力与动作门禁
+# 12. 角色能力与动作门禁
 # ---------------------------------------------------------------------------
 
 
@@ -1284,7 +1508,7 @@ def test_operations_are_gated_by_capability_not_ui() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 12. 严格时间 / token / 不扩大既有公共面
+# 13. 严格时间 / token / 不扩大既有公共面
 # ---------------------------------------------------------------------------
 
 
@@ -1304,7 +1528,7 @@ def test_naive_datetimes_are_rejected_everywhere() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 13. 机器 token parser 精确匹配 / domain 严格校验 / 方法签名语义
+# 14. 机器 token parser 精确匹配 / domain 严格校验 / 方法签名语义
 # ---------------------------------------------------------------------------
 
 

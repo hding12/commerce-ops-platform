@@ -3,9 +3,10 @@
 覆盖（真实 tmp_path SQLite + 显式迁移；确定性小规模正反例，无 fuzz）：
 
 - 注册表：migration 13 名称固定 ``create-channel-account-listing-submission-storage``
-  且在 index 12 冻结（尾部追加 v13 后又追加 v14，当前尾版为 v14）；历史
-  migration 1–12 名称/checksum/语句继续冻结（重建校验）。
-- fresh 0→当前尾版（v14）：整批应用、幂等重跑、schema_version、十一张渠道表结构
+  且在 index 12 冻结、内容未漂移（checksum/语句条数冻结）；完整连续范围与当前
+  尾版一律从权威注册表 ``get_migrations()`` 派生（不硬编码）；历史 migration 1–12
+  名称/checksum/语句继续冻结（重建校验）。
+- fresh 0→权威尾版：整批应用、幂等重跑、schema_version、十一张渠道表结构
   （列形状/主键/外键/唯一/部分唯一索引）、23 个 trigger、integrity 与
   foreign_key_check。
 - v12→v13 单步升级：仅注册表冻结到 v13 时只追加应用 version 13（旧版软件数据不动）。
@@ -404,23 +405,35 @@ def _valid_price_row(**overrides: object) -> dict[str, object]:
     return row
 
 
-# ------------------------------------------------------------ 注册表（v13 冻结位置；当前尾版 v14）
+# ------------------------------------------------------------ 注册表（migration 13 冻结在 index 12；尾版从权威注册表派生）
+
+#: migration 13（S6-04A 渠道存储）语句的冻结 checksum（由语句唯一决定；改写即漂移）。
+_V13_CHECKSUM = "b52aa046c6aa73fc24f3213332c422fc5297f9d5b609504cecafea4be10583f6"
+#: migration 13 语句条数（冻结）。
+_V13_STATEMENT_COUNT = 35
 
 
-def test_registry_is_contiguous_and_v13_stays_frozen_below_v14_tail() -> None:
-    """完整注册表连续且 migration 13 在 index 12 保持冻结；当前尾版已是 v14。"""
+def test_registry_is_contiguous_and_migration_13_stays_frozen_at_index_12() -> None:
+    """注册表完整连续（版本 1..N）；migration 13 仍冻结在 index 12 且内容未漂移。
+
+    当前尾版**不硬编码**（主线推进时可能大于 16）：版本必须 1..N 连续、名称唯一，
+    index 12 之前的名称锚点与 v13 本身（语句条数/checksum）冻结；index 12 之后的
+    追加（v14+）由各自领域 schema 测试负责冻结。
+    """
     registered = get_migrations()
-    assert [migration.version for migration in registered] == list(range(1, 15))
-    assert len({migration.name for migration in registered}) == 14
+    tail = len(registered)
+    assert [migration.version for migration in registered] == list(range(1, tail + 1))
+    assert len({migration.name for migration in registered}) == tail
+    # migration 13（渠道存储）仍冻结在 index 12；名称不被改写。
     assert registered[12].version == 13
     assert registered[12].name == _V13_NAME
-    # v13 不再是当前尾版：v14（users）在 index 13 连续追加，v13 名称不被改写。
-    assert registered[13].version == 14
-    assert registered[13].name == "create-user-accounts"
-    # 历史 v1-v12 名称冻结（尾部先追加 v13，其后又追加 v14）。
+    # 历史 v1/v4/v12 名称冻结（index 0/3/11；v13 尾部追加不触碰它们）。
     assert registered[0].name == "create-mutation-journal-and-product-revisions"
     assert registered[3].name == "create-sku-registry"
     assert registered[11].name == "create-channel-allocations-and-reallocation"
+    # v13 内容未漂移：语句条数与 checksum 冻结（checksum 由语句唯一决定）。
+    assert len(registered[12].statements) == _V13_STATEMENT_COUNT
+    assert registered[12].checksum == _V13_CHECKSUM
     rebuilt = tuple(
         SchemaMigration(version=m.version, name=m.name, statements=m.statements)
         for m in registered
@@ -455,22 +468,43 @@ def test_migration_13_statements_cover_all_channel_tables_and_triggers() -> None
         assert fragment in text, fragment
 
 
-# ------------------------------------------------------------ fresh 0→当前尾版（v14）
+def test_variation_attributes_ride_canonical_content_json_without_schema_change(db_path) -> None:
+    """S7-01t 不新增 SQL 列或 schema migration：每 SKU 变体组合属于既有
+    ``listing_plan_snapshots.content_json`` canonical 快照（新第六键）。"""
+    SQLiteDatabase(db_path).migrate()
+    # 任何渠道表都没有 variation_attributes 列（字段只存在于 content_json 文档内）。
+    for table in sorted(_CHANNEL_TABLES):
+        columns = {column for column, *_ in _table_columns(db_path, table)}
+        assert "variation_attributes" not in columns, table
+    # 任意 migration 语句都不引用该名字（不含新建列/触发器/索引）。
+    for migration in get_migrations():
+        text = "\n".join(migration.statements).lower()
+        assert "variation_attributes" not in text, migration.version
+    # content_json 继续是 Plan 快照承载内容的 JSON 列（列形状不变）。
+    assert "content_json" in {
+        column for column, *_ in _table_columns(db_path, _PLAN_SNAPSHOT_TABLE)
+    }
 
 
-def test_fresh_migrate_applies_through_current_tail_and_is_idempotent(db_path) -> None:
-    """fresh migrate 完整应用至当前尾版 v14；渠道表/trigger 齐备且幂等、只读检查 ok。"""
+# ------------------------------------------------------------ fresh 0→权威注册表尾版
+
+
+def test_fresh_migrate_applies_through_authoritative_tail_and_is_idempotent(db_path) -> None:
+    """fresh migrate 完整应用至**权威注册表尾版**；渠道表/trigger 齐备且幂等、只读 ok。"""
+    expected = tuple(migration.version for migration in get_migrations())
+    assert expected == tuple(range(1, len(expected) + 1))
+    tail = expected[-1]
     database = SQLiteDatabase(db_path)
     assert database.schema_version() == 0
-    assert database.migrate() == tuple(range(1, 15))
-    assert database.schema_version() == 14
+    assert database.migrate() == expected
+    assert database.schema_version() == tail
     assert _CHANNEL_TABLES <= _tables(db_path)
     assert _V13_TRIGGERS <= _triggers(db_path)
     assert {name for name in _tables(db_path) if name.endswith("_old") or name.endswith("_new")} == set()
     assert database.integrity_check()[0].detail == "ok"
     assert database.foreign_key_check() == ()
     assert database.migrate() == ()
-    assert len(_ledger(db_path)) == 14
+    assert [row[0] for row in _ledger(db_path)] == list(expected)
     assert sum(_count(db_path, table) for table in _CHANNEL_TABLES) == 0
 
 

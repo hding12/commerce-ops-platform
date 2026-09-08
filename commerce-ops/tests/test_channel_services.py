@@ -875,6 +875,121 @@ def test_clone_blocked_plan_creates_fresh_draft() -> None:
         command.clone_plan(publisher, plan_id="plan-cl", new_plan_id="plan-cl-new", at=t(9))
 
 
+def _svc_va_content(**overrides: object) -> ch.ListingContent:
+    defaults: dict[str, object] = {
+        "category_id": "MLU465187",
+        "title": "Polerón Niño Azul",
+        "description": "Polerón de algodón",
+        "attributes": {"color": "azul"},
+        "variation_attributes": {
+            "sku-1": {"COLOR": "Azul Marino", "SIZE": "Talle 10"},
+            "sku-2": {"COLOR": "Negro", "SIZE": "Talle 12"},
+        },
+    }
+    defaults.update(overrides)
+    return ch.ListingContent(**defaults)  # type: ignore[arg-type]
+
+
+def test_create_and_update_draft_preserve_variation_attributes() -> None:
+    """服务创建/编辑草稿原样保留每 SKU 变体组合；未知 SKU 引用在持久化前拒绝。"""
+    command, query, store = service_pair()
+    editor = ctx_for(Role.EDITOR)
+    members = (make_member("sku-1"), make_member("sku-2"))
+    draft = command.create_plan_draft(
+        editor, plan_id="plan-va", channel_account_key="ml-main-01", product_key="prod-1",
+        source_revision_id="rev-9", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=members, content=_svc_va_content(), adapter_version="mercado.adapter.v1",
+        rules_version="rules.v3", schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",), created_at=t(1),
+    )
+    assert store.get_plan("plan-va") == draft
+    assert draft.content.variation_attributes == {
+        "sku-1": {"COLOR": "Azul Marino", "SIZE": "Talle 10"},
+        "sku-2": {"COLOR": "Negro", "SIZE": "Talle 12"},
+    }
+    # 只改验证（不动内容）→ 组合原样保留。
+    checks = ch.PlanValidation()
+    for name in ("category_schema", "prices_set", "final_preflight"):
+        checks = checks.append(ch.PlanCheck(check=name, ok=True, checked_at=t(3)))
+    updated = command.update_plan_draft(editor, plan_id="plan-va", validation=checks, at=t(4))
+    assert updated.content.variation_attributes == draft.content.variation_attributes
+    assert query.get_plan(editor, "plan-va") == updated
+    # 全量替换内容（新组合）→ 持久化为新草稿内容。
+    replaced = command.update_plan_draft(
+        editor, plan_id="plan-va",
+        content=_svc_va_content(
+            title="Polerón Azul Marino",
+            variation_attributes={"sku-1": {"COLOR": "Verde"}, "sku-2": {"COLOR": "Negro"}},
+        ),
+        at=t(5),
+    )
+    assert store.get_plan("plan-va") == replaced
+    assert replaced.content.variation_attributes == {
+        "sku-1": {"COLOR": "Verde"}, "sku-2": {"COLOR": "Negro"}
+    }
+
+
+def test_create_plan_draft_rejects_variation_attributes_outside_members() -> None:
+    """引用非 member SKU 的组合在服务持久化前被领域校验拒绝（零写入）。"""
+    command, _, store = service_pair()
+    editor = ctx_for(Role.EDITOR)
+    with pytest.raises(InvalidArgumentError) as exc:
+        command.create_plan_draft(
+            editor, plan_id="plan-bad-va", channel_account_key="ml-main-01",
+            product_key="prod-1", source_revision_id="rev-9",
+            listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+            members=(make_member("sku-1"),),
+            content=_svc_va_content(variation_attributes={
+                "sku-1": {"COLOR": "Azul"}, "sku-9": {"SIZE": "M"}
+            }),
+            adapter_version="mercado.adapter.v1", rules_version="rules.v3",
+            schema_version="mercado.publish.v1", hero_version_refs=("hero-v1",),
+            created_at=t(1),
+        )
+    assert exc.value.details == {
+        "field": "variation_attributes", "reason": "unknown_internal_sku"
+    }
+    assert store.get_plan("plan-bad-va") is None  # 零写入
+
+
+def test_confirm_and_clone_keep_variation_attributes() -> None:
+    """确认冻结与克隆保留变体组合；确认后内容冻结不可改写（服务层）。"""
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    members = (make_member("sku-1"), make_member("sku-2"))
+    draft = command.create_plan_draft(
+        publisher, plan_id="plan-vac", channel_account_key="ml-main-01", product_key="prod-1",
+        source_revision_id="rev-9", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=members, content=_svc_va_content(), adapter_version="mercado.adapter.v1",
+        rules_version="rules.v3", schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",), created_at=t(1),
+    )
+    checks = ch.PlanValidation()
+    for name in ("category_schema", "prices_set", "final_preflight"):
+        checks = checks.append(ch.PlanCheck(check=name, ok=True, checked_at=t(3)))
+    command.update_plan_draft(publisher, plan_id="plan-vac", validation=checks, at=t(4))
+    payload_doc = {"title": "Polerón Azul", "members": [m.internal_sku for m in members],
+                   "publish": True}
+    result = command.confirm_plan(publisher, plan_id="plan-vac", payload_document=payload_doc, at=t(6))
+    assert result.plan.status is ch.ListingPlanStatus.CONFIRMED
+    assert result.plan.content.variation_attributes == draft.content.variation_attributes
+    assert store.get_plan("plan-vac").content.variation_attributes == draft.content.variation_attributes
+    # 确认后内容冻结（update 拒绝）。
+    with pytest.raises(InvalidStateError):
+        command.update_plan_draft(
+            publisher, plan_id="plan-vac",
+            content=_svc_va_content(variation_attributes={
+                "sku-1": {"COLOR": "Rojo"}, "sku-2": {"COLOR": "Negro"}
+            }),
+            at=t(7),
+        )
+    # 克隆保留组合；克隆为新草稿且内容一致。
+    clone = command.clone_plan(publisher, plan_id="plan-vac", new_plan_id="plan-vac-clone", at=t(8))
+    assert clone.content.variation_attributes == draft.content.variation_attributes
+    assert clone.frozen_payload is None
+    assert store.get_plan("plan-vac").content.variation_attributes == draft.content.variation_attributes
+
+
 # ---------------------------------------------------------------------------
 # 3. 确认并发布（持久化 Submission + Job；幂等）
 # ---------------------------------------------------------------------------
