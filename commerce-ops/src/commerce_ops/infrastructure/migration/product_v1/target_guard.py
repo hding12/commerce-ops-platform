@@ -31,7 +31,8 @@
   mutation/revision/product/media/audit 集合 → ``unknown_target_content`` /
   ``schema_mismatch`` / ``unknown_rows``。
 - migration 11-13 运营域行（库存/成本/再分配/占用/渠道运营表；含 SKU 开户台账
-  的缺失、额外、重复或字段漂移）→ ``unknown_target_content``；migration 14
+  的缺失、额外、重复或字段漂移）与 migration 16 账号级渠道媒体上传运行态
+  （``channel_media_uploads``）→ ``unknown_target_content``；migration 14
   平台用户账号域（``users``）任意行同样 → ``unknown_target_content``（空表作为
   受管结构接受）。
 - run 存在但 identity/items 与期望不一致、存在多个 run → ``run_identity_conflict``
@@ -126,14 +127,16 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
     {frozenset(), frozenset({"revisions"}), frozenset({"revisions", "intake"})}
 )
 
-#: schema_migrations 之外的期望业务表（迁移 1..14 完整固定词表，与当前权威
+#: schema_migrations 之外的期望业务表（迁移 1..16 完整固定词表，与当前权威
 #: migration 结果精确一致）：migration 7 的 ``intake_sessions``、migration 8
 #: 的三张初始主图表（``product_initial_hero_intents`` / ``hero_versions`` /
 #: ``hero_version_bindings``）、migration 9/10 的三张交互媒体表
 #: （``media_asset_facts`` / ``product_gallery_assets`` /
 #: ``media_mutations``）属交互入库/媒体编辑运行态；migration 11-13 新增的
-#: S5 库存/成本/分配与 S6 渠道运营业务域表见 ``_OPERATIONAL_DOMAIN_TABLES``；
-#: migration 14 新增的平台用户账号域 ``users`` 见 ``_ACCOUNT_DOMAIN_TABLES``。
+#: S5 库存/成本/分配与 S6 渠道运营业务域表、migration 16 新增的账号级渠道
+#: 媒体上传记录（``channel_media_uploads``，S7-01g）见
+#: ``_OPERATIONAL_DOMAIN_TABLES``；migration 14 新增的平台用户账号域
+#: ``users`` 见 ``_ACCOUNT_DOMAIN_TABLES``。
 #: 它们都可被当前软件识别为合法 schema 表，但不得与离线迁移目标混用（行级
 #: 拒绝 reason 见各检查：交互运行态表零行 → unknown_rows；运营域表零行/归属
 #: 性 → unknown_target_content——SKU 开户台账行在 MATCHING_RUN 允许 run 自行
@@ -183,6 +186,8 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "channel_jobs",
         # ---- migration 14 新增平台用户账号域（S7-01）----
         "users",
+        # ---- migration 16 新增账号级渠道媒体上传运行态（S7-01g3）----
+        "channel_media_uploads",
     }
 )
 
@@ -195,9 +200,10 @@ _MEDIA_INTERACTIVE_TABLES: Final[tuple[str, ...]] = (
     "media_mutations",
 )
 
-#: migration 11-13 新增的运营业务域表。V1 离线迁移 run **不主动写这些域**；
-#: 例外是 migration 11 的 SKU 开户台账：SKU assignment 的 INSERT 触发器会自动
-#: 打开 inventory ledger（``_INVENTORY_LEDGER_TABLES`` 三表各一行，行由 run 的
+#: migration 11-13 新增的运营业务域表与 migration 16 新增的账号级渠道媒体上传
+#: 记录（``channel_media_uploads``）。V1 离线迁移 run **不主动写这些域**；例外
+#: 是 migration 11 的 SKU 开户台账：SKU assignment 的 INSERT 触发器会自动打开
+#: inventory ledger（``_INVENTORY_LEDGER_TABLES`` 三表各一行，行由 run 的
 #: assignment SKU 派生）。它们作为受管结构允许以完全空状态存在（不再误报
 #: schema_mismatch），但出现**不能归属于 run 的行**一律以稳定
 #: ``unknown_target_content``（ConfigurationError）fail-closed——与同 run 可
@@ -209,14 +215,16 @@ _MEDIA_INTERACTIVE_TABLES: Final[tuple[str, ...]] = (
 #:   ``_require_inventory_ledger_rows``），NEW_EMPTY 必须零行；
 #: - ``_FOREIGN_OPERATIONAL_TABLES``：NEW_EMPTY/MATCHING_RUN 均必须零行
 #:   （成本/对账/再分配/占用 + 渠道账号/分配/价格/Listing/snapshot/计划/
-#:   Submission/Job 等域，迁移 run 永不写）。
+#:   Submission/Job + 账号级渠道媒体上传记录等渠道运行态域，迁移 run 永不写）。
 _INVENTORY_LEDGER_TABLES: Final[tuple[str, ...]] = (
     "inventory_balances",
     "inventory_movements",
     "inventory_operations",
 )
 
-#: migration 11-13 其余运营域表（run 永不写；NEW_EMPTY/MATCHING_RUN 零行）。
+#: migration 11-13 其余运营域表与 migration 16 新增的账号级渠道媒体上传运行态
+#: 表（``channel_media_uploads``，S7-01g3）：V1 离线迁移 run **永不写**这些域，
+#: NEW_EMPTY/MATCHING_RUN 均必须零行。
 _FOREIGN_OPERATIONAL_TABLES: Final[tuple[str, ...]] = (
     # S5 成本 / 对账 / 再分配 / 占用历史
     "purchase_cost_records",
@@ -241,6 +249,9 @@ _FOREIGN_OPERATIONAL_TABLES: Final[tuple[str, ...]] = (
     "submissions",
     "submission_attempts",
     "channel_jobs",
+    # S7-01g 账号级渠道媒体上传记录（claim→settle 媒体准备/上传结果缓存；
+    # 离线迁移 run 永不写，非空行 = 迁移期后的渠道运行态内容 → fail-closed）
+    "channel_media_uploads",
 )
 
 #: NEW_EMPTY 零行全集（含台账三表：无 run 即无 assignment，台账必须为空）。
@@ -813,10 +824,12 @@ class MigrationTargetSqliteFilesGuard:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
             if int(row[0]) != 0:
                 _conflict(reason=R_UNKNOWN_ROWS, message="database rows exist without run evidence")
-        # migration 11-13 运营业务域表（含 SKU 开户台账三表）：NEW_EMPTY 目标同样
-        # 零行（无 run 即无 assignment，台账必空）；任一新增行都以稳定
-        # unknown_target_content fail-closed（这些域行存在即目标承载了迁移期
-        # 之后的运营内容，等价文件侧未知内容，与可归属表的 unknown_rows 区分）。
+        # migration 11-13 运营业务域表（含 SKU 开户台账三表）与 migration 16
+        # 账号级渠道媒体上传运行态（``channel_media_uploads``）：NEW_EMPTY 目标
+        # 同样零行（无 run 即无 assignment，台账必空；媒体上传记录是迁移期之后
+        # 的渠道运行态内容）；任一新增行都以稳定 unknown_target_content
+        # fail-closed（这些域行存在即目标承载了迁移期之后的运营内容，等价文件
+        # 侧未知内容，与可归属表的 unknown_rows 区分）。
         self._require_zero_operational_domain_rows(conn)
         # staging 顶层形状（受管组合 + intake 空桶）在任何 verdict 前一致 fail-closed。
         _require_managed_staging_shape(
@@ -867,9 +880,10 @@ class MigrationTargetSqliteFilesGuard:
         # sku_assignments 已确认全部属于 run），不能归属的台账行 →
         # unknown_target_content fail-closed。
         self._require_inventory_ledger_rows(conn)
-        # MATCHING_RUN 续跑目标同样零其余运营域行（migration 11-13 成本/对账/
-        # 再分配/占用 + 渠道账号/分配/价格/Listing/snapshot/计划/Submission/Job）：
-        # 即使 run evidence 完全匹配也必须拒绝（unknown_target_content）。
+        # MATCHING_RUN 续跑目标同样零其余运营/渠道运行态域行（migration 11-13
+        # 成本/对账/再分配/占用 + 渠道账号/分配/价格/Listing/snapshot/计划/
+        # Submission/Job + migration 16 账号级渠道媒体上传记录）：即使 run
+        # evidence 完全匹配也必须拒绝（unknown_target_content）。
         self._require_no_foreign_operational_rows(conn)
 
     def _require_no_intake_rows(self, conn: sqlite3.Connection) -> None:
@@ -896,10 +910,14 @@ class MigrationTargetSqliteFilesGuard:
         )
 
     def _require_zero_operational_domain_rows(self, conn: sqlite3.Connection) -> None:
-        """NEW_EMPTY：migration 11-13 全部运营域表（含 SKU 开户台账三表）必须零行。
+        """NEW_EMPTY：migration 11-13 全部运营域表（含 SKU 开户台账三表）与
+        migration 16 账号级渠道媒体上传运行态表（``channel_media_uploads``）
+        必须零行。
 
-        无 run 即无 SKU assignment，因而台账也必须为空；任一新增行都以稳定
-        ConfigurationError reason ``unknown_target_content`` fail-closed。
+        无 run 即无 SKU assignment，因而台账也必须为空；channel_media_uploads
+        是迁移期之后的渠道媒体准备/上传运行态，V1 离线迁移 run 永不写。任一
+        新增行都以稳定 ConfigurationError reason ``unknown_target_content``
+        fail-closed。
         """
         for table in _OPERATIONAL_DOMAIN_TABLES:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
@@ -1044,10 +1062,12 @@ class MigrationTargetSqliteFilesGuard:
                 _reject("an inventory operation is not this run's auto-open row")
 
     def _require_no_foreign_operational_rows(self, conn: sqlite3.Connection) -> None:
-        """MATCHING_RUN：migration 11-13 其余运营域表（非 SKU 开户台账）必须零行。
+        """MATCHING_RUN：V1 迁移 run 永不写的其余运营/渠道运行态域表必须零行。
 
-        V1 迁移 run 永不写成本/对账/再分配/占用与渠道运营域；任一新增行都以
-        稳定 ConfigurationError reason ``unknown_target_content`` fail-closed。
+        覆盖 migration 11-13 成本/对账/再分配/占用与渠道账号/分配/价格/Listing/
+        snapshot/计划/Submission/Job 域，以及 migration 16 新增的账号级渠道
+        媒体上传记录（``channel_media_uploads``）；任一新增行都以稳定
+        ConfigurationError reason ``unknown_target_content`` fail-closed。
         """
         for table in _FOREIGN_OPERATIONAL_TABLES:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()

@@ -3,10 +3,11 @@
 角色与边界：
 
 - 从目标 SQLite（只读）与权威 Revision 文档抽取 **canonical 规范化业务快照**
-  （§6.3）：**覆盖当前 schema（v14）全部业务事实表族**（product/SKU/mutation/
+  （§6.3）：**覆盖当前 schema（v16）全部业务事实表族**（product/SKU/mutation/
   migration 证据与 run 头、intake、gallery/hero/media mutation、inventory/cost、
   allocation/reconciliation、channel account/price/plan/listing/submission/job/
-  observed snapshot、users/system_state），保留实体关系、业务值与确定性指纹；
+  observed snapshot、账号级渠道媒体上传记录（channel_media_uploads）、
+  users/system_state），保留实体关系、业务值与确定性指纹；
   journal/intent/evidence 只保留确定性身份/指纹/状态面。排除面 = wall-clock/
   时间锚列（任何 ``*_at`` 与 created/updated/completed 等）与 BLOB payload 字节
   副本；审计事件整表不逐行进入，以确定性计数（audit_events 条数）纳入快照。
@@ -46,11 +47,12 @@ from .contracts import (
 )
 
 # ---------------------------------------------------------------------------
-# 冻结逐表投影（schema v14 全业务表族，§6.3「覆盖全部冻结业务事实表」）
+# 冻结逐表投影（schema v16 全业务表族，§6.3「覆盖全部冻结业务事实表」）
 #
 # - 逐表覆盖 product/SKU/mutation/evidence、migration run 头、intake、
 #   gallery/hero/media mutation、inventory/cost、allocation/reconciliation、
-#   channel account/price/plan/listing/submission/job/observed snapshot 与
+#   channel account/price/plan/listing/submission/job/observed snapshot、
+#   账号级渠道媒体上传记录（channel_media_uploads）与
 #   users/system_state 全部**业务事实表族**；行按主键升序、逐列 canonical
 #   投影（跨目标字节可比）。
 # - **排除面（两 run 合法不同的易变面）**：所有 wall-clock/时间锚列（任何
@@ -89,6 +91,11 @@ _SNAPSHOT_TABLES: Final[tuple[dict[str, Any], ...]] = (
         "columns": ("channel_account_key", "listing_key", "channel", "listing_mode", "product_key", "source_revision_id", "created_from_plan_id", "created_by", "lifecycle_status", "external_listing_id", "supersedes_listing_key"),
         "json_columns": (),
         "order": ("channel_account_key", "listing_key"),
+    },
+    {"table": "channel_media_uploads",
+        "columns": ("upload_id", "channel_account_key", "media_id", "sha256", "status", "external_picture_id", "failure_kind"),
+        "json_columns": (),
+        "order": ("upload_id",),
     },
     {"table": "channel_observed_snapshots",
         "columns": ("channel_account_key", "listing_key", "channel", "external_listing_id", "values_json"),

@@ -18,10 +18,13 @@
 只使用 pytest ``tmp_path`` 与合成 fixture；不读取正式运行态/secrets/.env/媒体/
 日志，不执行生产 API。
 
-说明：既有 target guard 的 v14 ``users`` 表登记由并行修复提交
+说明：既有 target guard 的 schema 14 ``users`` 表登记由并行修复提交
 ``fix(product_v1): add schema14 users table to target guard exact schema set``
-（含空表接受与非空行 ``unknown_target_content`` 拒绝）落地，本测试**不再做任何
-测试内修补**，直接依赖真实 guard 通过。
+（含空表接受与非空行 ``unknown_target_content`` 拒绝）落地。当前软件 schema 已
+到 v16（migration 16 新增账号级渠道媒体上传记录 ``channel_media_uploads``，
+S7-01g3）：guard 把它登记进精确 schema 集并按渠道运行态零行 fail-closed，统一
+快照把它纳入全业务表投影。本测试**不再做任何测试内修补**，直接依赖真实 guard
+与快照实现通过。
 """
 
 from __future__ import annotations
@@ -859,6 +862,28 @@ FAMILY_INSERT_CASES = [
         ],
         id="users",
     ),
+    pytest.param(
+        "channel-media-uploads",
+        "channel_media_uploads",
+        [
+            (
+                "channel_media_uploads",
+                (
+                    "upload_id",
+                    "channel_account_key",
+                    "media_id",
+                    "sha256",
+                    "status",
+                    "created_at",
+                    "updated_at",
+                    "external_picture_id",
+                    "failure_kind",
+                ),
+                ("up-0001", "acc-1", "media-1", _SHA64, "pending", _TS, _TS, None, None),
+            )
+        ],
+        id="channel-media-uploads",
+    ),
 ]
 
 # 迁移已产出的业务行（product/SKU/ledger/mutation 家族）：修改一个合法业务字段。
@@ -913,9 +938,9 @@ def _insert_case_values() -> list[tuple[str, str, list[tuple[str, tuple[str, ...
 
 
 class TestSnapshotSchemaCompleteness:
-    """快照投影词表与当前软件 schema（v14）的完整业务表集一致（§6.3）。"""
+    """快照投影词表与当前软件 schema（v16）的完整业务表集一致（§6.3）。"""
 
-    def test_snapshot_tables_cover_all_v14_business_tables(self, tmp_path: Path) -> None:
+    def test_snapshot_tables_cover_all_v16_business_tables(self, tmp_path: Path) -> None:
         from commerce_ops.application.migration.unified.snapshot import _SNAPSHOT_TABLES
         from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 
@@ -949,8 +974,8 @@ class TestSnapshotSchemaCompleteness:
 
 
 class TestBusinessTableFamilyCoverage:
-    """§6.3 全 v14 业务表族进入规范化快照：意外行/字段漂移必须被发现，
-    纯 wall-clock 变化必须零差异（39 张业务表投影全覆盖的代表性反例）。
+    """§6.3 全 v16 业务表族进入规范化快照：意外行/字段漂移必须被发现，
+    纯 wall-clock 变化必须零差异（40 张业务表投影全覆盖的代表性反例）。
     对 FK 归属复杂、无法单行构造合法内容的表族（listing/observed/job 等），
     verify 的 SQLite 三查以 foreign_key_violation fail-closed；凡能构造合法行
     的表族在 compare 层给出 row_extra/field_drift。"""
@@ -1041,6 +1066,7 @@ class TestBusinessTableFamilyCoverage:
         [
             pytest.param("media_asset_facts", "created_at", id="media-facts"),
             pytest.param("channel_accounts", "created_at", id="channel-account"),
+            pytest.param("channel_media_uploads", "updated_at", id="channel-media-upload"),
         ],
     )
     def test_symmetric_row_wall_clock_diff_never_drifts(
@@ -1082,7 +1108,7 @@ class TestBusinessTableFamilyCoverage:
     def test_non_empty_users_compared_not_ignored(
         self, tmp_path: Path, source_with_two_products: Path
     ) -> None:
-        """users（S7-01b v14 表族）行参与快照比对：非空 users 的意外行/字段
+        """users（S7-01b，migration 14 表族）行参与快照比对：非空 users 的意外行/字段
         漂移在两目标间被发现（row_extra / field_drift），绝不被静默忽略。"""
         source = source_with_two_products
         t1 = _make_stack(tmp_path / "t1")
@@ -1118,6 +1144,74 @@ class TestBusinessTableFamilyCoverage:
             difference.code == "field_drift"
             and difference.table == "users"
             and difference.field == "role"
+            for difference in compare.differences
+        )
+
+    def test_channel_media_uploads_compared_not_ignored(
+        self, tmp_path: Path, source_with_two_products: Path
+    ) -> None:
+        """channel_media_uploads（S7-01g3 migration 16 表族）行参与快照比对：
+        非空上传记录的额外行/单字段漂移在两目标间被发现（row_extra /
+        field_drift），绝不被静默忽略；两目标空表本身保持一致。"""
+        source = source_with_two_products
+        t1 = _make_stack(tmp_path / "t1")
+        t2 = _make_stack(tmp_path / "t2")
+        pair = _clean_pair(source, t1, t2)
+        assert pair.compare.identical
+        assert (
+            pair.verify_a.business_snapshot.payload["tables"]["channel_media_uploads"]
+            == []
+        )
+        upload_row = (
+            "channel_media_uploads",
+            (
+                "upload_id",
+                "channel_account_key",
+                "media_id",
+                "sha256",
+                "status",
+                "created_at",
+                "updated_at",
+                "external_picture_id",
+                "failure_kind",
+            ),
+            ("up-0001", "acc-1", "media-1", _SHA64, "pending", _TS, _TS, None, None),
+        )
+        # T2 出现未知上传记录（合法 claim pending 行）→ row_extra。
+        _insert_rows(t2.target_path, [upload_row])
+        verify_a = verify_target(os.fspath(t1.target_path), extra_attributed=_disk_blobs(t2))
+        verify_b = verify_target(os.fspath(t2.target_path), extra_attributed=_disk_blobs(t1))
+        compare = compare_targets(verify_a, verify_b)
+        assert not compare.identical
+        assert any(
+            difference.code == "row_extra"
+            and difference.table == "channel_media_uploads"
+            for difference in compare.differences
+        )
+        # 同一 pending 行对称写入 T1 → 业务值可比（快照一致）。
+        _insert_rows(t1.target_path, [upload_row])
+        verify_a_sym = verify_target(os.fspath(t1.target_path), extra_attributed=_disk_blobs(t2))
+        assert compare_targets(verify_a_sym, verify_b).identical
+        # 单字段漂移：两目标各自 settle 到 ready，仅 external_picture_id 不同
+        # （wall-clock updated_at 不进入投影）→ field_drift，不被忽略。
+        _update(
+            t1.target_path,
+            "UPDATE channel_media_uploads SET status = 'ready',"
+            " external_picture_id = 'pic-t1' WHERE upload_id = 'up-0001'",
+        )
+        _update(
+            t2.target_path,
+            "UPDATE channel_media_uploads SET status = 'ready',"
+            " external_picture_id = 'pic-t2' WHERE upload_id = 'up-0001'",
+        )
+        verify_a_ready = verify_target(os.fspath(t1.target_path), extra_attributed=_disk_blobs(t2))
+        verify_b_ready = verify_target(os.fspath(t2.target_path), extra_attributed=_disk_blobs(t1))
+        compare = compare_targets(verify_a_ready, verify_b_ready)
+        assert not compare.identical
+        assert any(
+            difference.code == "field_drift"
+            and difference.table == "channel_media_uploads"
+            and difference.field == "external_picture_id"
             for difference in compare.differences
         )
 

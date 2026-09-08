@@ -12,9 +12,10 @@ COMMERCE_OPS_SECRETS_ROOT）；不读取正式运行态。覆盖：
 - identity/items 冲突、多 run、损坏证据（SQLiteMigrationEvidenceRepository
   解码失败）→ 稳定冲突/损坏拒绝，零写；
 - media blob 内容与文件名不一致 → ``corrupt_target``；
-- migration 11-13 新增业务域表与 migration 14 平台用户账号域（``users``）被
-  识别为受管空结构（不误报 schema_mismatch），NEW_EMPTY/MATCHING_RUN 出现
-  任何行 → 稳定 ``unknown_target_content``。
+- migration 11-13 新增业务域表、migration 14 平台用户账号域（``users``）与
+  migration 16 账号级渠道媒体上传运行态（``channel_media_uploads``）被识别为
+  受管空结构（不误报 schema_mismatch），NEW_EMPTY/MATCHING_RUN 出现任何行 →
+  稳定 ``unknown_target_content``。
 """
 
 from __future__ import annotations
@@ -397,7 +398,7 @@ class TestUnknownDatabaseContent:
 
         离线迁移目标对三张新表同样要求零行（media asset 事实 / gallery 关联 /
         media mutation 台账属交互媒体编辑/入库运行态，不与离线迁移目标混用）。
-        当前完整 schema（迁移 1..10）被 guard 认识，不再误报 schema_mismatch，
+        当前完整 schema（迁移 1..16）被 guard 认识，不再误报 schema_mismatch，
         而由行级 zero-row 门禁稳定拒绝。
         """
         paths, database = self._prepared(tmp_path, monkeypatch)
@@ -770,9 +771,9 @@ class TestEmptyDatabaseBootstrappable:
         conn.close()
         inspection = _guard(paths, database).inspect(_expectation())
         assert inspection.verdict == TargetVerdict.NEW_EMPTY
-        # 幂等引导收敛：migrate 到当前完整 schema（迁移 1..10）后 guard 仍判
-        # NEW_EMPTY（业务零写），且不再误报 schema_mismatch——guard 完整认识
-        # migrations 9/10 新增的三张交互媒体表。
+        # 幂等引导收敛：migrate 到当前完整 schema（迁移 1..16，含 migration 16
+        # 的 channel_media_uploads 表）后 guard 仍判 NEW_EMPTY（业务零写），且
+        # 不再误报 schema_mismatch。
         MigrationTargetBootstrapperImpl(paths, database).ensure_initialized()
         from commerce_ops.infrastructure.sqlite.migrations import get_migrations
 
@@ -997,19 +998,21 @@ class TestStagingIntakeManagedLayout:
 
 
 # ---------------------------------------------------------------------------
-# 回归：migration 11-13 新增业务域表（S5 库存/成本、S6 渠道运营）
+# 回归：migration 11-13 运营业务域表 + migration 16 账号级渠道媒体上传运行态
+# （S5 库存/成本、S6 渠道运营、S7-01g 渠道媒体上传）
 # ---------------------------------------------------------------------------
 
 
 def _operational_domain_tables() -> tuple[str, ...]:
-    """guard 认定的 migration 11-13 运营域表全集（与守卫实现单一来源对照）。"""
+    """guard 认定的运营/渠道运行态域表全集（migration 11-13 + migration 16 的
+    ``channel_media_uploads``；与守卫实现单一来源对照）。"""
     import commerce_ops.infrastructure.migration.product_v1.target_guard as guard_mod
 
     return tuple(guard_mod._OPERATIONAL_DOMAIN_TABLES)
 
 
-#: 每张 migration 11-13 运营域表的最小合法合成行（裸连接 FK 关闭；guard 只按
-#: 行数/归属判定，种子无需满足祖先链）。值 = (sql, params)。
+#: 每张运营/渠道运行态域表的最小合法合成行（裸连接 FK 关闭；guard 只按行数/
+#: 归属判定，种子无需满足祖先链）。值 = (sql, params)。
 _NEW_DOMAIN_SEED: dict[str, tuple[str, tuple]] = {
     "inventory_balances": (
         "INSERT INTO inventory_balances (internal_sku, on_hand, revision,"
@@ -1154,24 +1157,36 @@ _NEW_DOMAIN_SEED: dict[str, tuple[str, tuple]] = {
         ("job-0001", "publish", "sub-0001", "operator", _TS, "pending", _TS, None,
          None, None, None, None),
     ),
+    # migration 16 账号级渠道媒体上传记录：最小合法 claim（pending）行。行级
+    # trigger 只允许 pending insert，终态只能经 settle；guard 只按行数判定
+    # 零行不变量，因此一个合法 pending 行即可代表任意合法形状的非空上传记录。
+    "channel_media_uploads": (
+        "INSERT INTO channel_media_uploads (upload_id, channel_account_key,"
+        " media_id, sha256, status, created_at, updated_at, external_picture_id,"
+        " failure_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("up-0001", "ml-0001", "media-0001", "a" * 64, "pending", _TS, _TS,
+         None, None),
+    ),
 }
 
 assert set(_NEW_DOMAIN_SEED) == set(_operational_domain_tables())
 
 
-class TestOperationalDomainTablesSchema14:
-    """migration 11-13 业务域表在当前 schema 14 guard 下的空结构识别：空表作为
-    受管结构被识别（不误报 schema_mismatch）；NEW_EMPTY / MATCHING_RUN 出现任何
-    行都以稳定 ConfigurationError reason=``unknown_target_content`` fail-closed。
+class TestOperationalDomainTablesSchema16:
+    """migration 11-13 运营业务域表与 migration 16 账号级渠道媒体上传运行态
+    （``channel_media_uploads``）在当前 schema 16 guard 下的空结构识别：空表
+    作为受管结构被识别（不误报 schema_mismatch）；NEW_EMPTY / MATCHING_RUN
+    出现任何行都以稳定 ConfigurationError reason=``unknown_target_content``
+    fail-closed。
 
     注：MATCHING_RUN 中 run 自己派生的 SKU 开户台账行（assignment INSERT 触发
     器生成的 inventory balances/movements/operations）合法存在；本类种子行都不
     属于 run（无 SKU assignment），因此对三张台账表也稳定触发归属拒绝。migration
-    14 新增的 ``users`` 账号域表由 ``TestUsersAccountDomainSchema14`` 单独覆盖。
+    14 新增的 ``users`` 账号域表由 ``TestUsersAccountDomainSchema16`` 单独覆盖。
     """
 
     def test_guard_recognizes_exact_current_schema_table_set(self, tmp_path, monkeypatch) -> None:
-        """防漂移：guard 期望表集 == 当前权威 migration（1..14）产出的真实表集
+        """防漂移：guard 期望表集 == 当前权威 migration（1..16）产出的真实表集
         （未来追加 migration 时本测试先于运行期误判暴露缺口）。"""
         import commerce_ops.infrastructure.migration.product_v1.target_guard as guard_mod
 
@@ -1194,9 +1209,11 @@ class TestOperationalDomainTablesSchema14:
 
     @pytest.mark.parametrize("table", _operational_domain_tables())
     def test_new_empty_operational_row_rejected(self, tmp_path, monkeypatch, table: str) -> None:
-        """NEW_EMPTY：migration 11-13 任一运营域表存在行 → unknown_target_content。
+        """NEW_EMPTY：任一运营/渠道运行态域表存在行 → unknown_target_content。
 
-        零写：guard 只读拒绝后行数与 run 证据都不变。
+        覆盖 migration 11-13 运营域表（含 SKU 开户台账三表）与 migration 16
+        的 ``channel_media_uploads``（账号级渠道媒体上传运行态）。零写：guard
+        只读拒绝后行数与 run 证据都不变。
         """
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
@@ -1214,7 +1231,8 @@ class TestOperationalDomainTablesSchema14:
 
     @pytest.mark.parametrize("table", _operational_domain_tables())
     def test_matching_run_operational_row_rejected(self, tmp_path, monkeypatch, table: str) -> None:
-        """MATCHING_RUN：单 run 目标混入 migration 11-13 任一行 → unknown_target_content。
+        """MATCHING_RUN：单 run 目标混入任一运营/渠道运行态域行 →
+        unknown_target_content（含 migration 16 ``channel_media_uploads``）。
 
         即使 run evidence 完全匹配也必须拒绝；guard 只读拒绝后零新增。
         """
@@ -1239,8 +1257,8 @@ class TestOperationalDomainTablesSchema14:
         assert _count(database, "migration_run_intents") == 1
 
 
-class TestUsersAccountDomainSchema14:
-    """migration 14 ``users`` 表在当前 schema 14 guard 下的空结构识别：空表被识别
+class TestUsersAccountDomainSchema16:
+    """migration 14 ``users`` 表在当前 schema 16 guard 下的空结构识别：空表被识别
     为受管结构（NEW_EMPTY / MATCHING_RUN 都接受，不误报 schema_mismatch）；出现
     任意用户行（目标承载了平台身份/账号事实）→ 稳定 ConfigurationError reason=
     ``unknown_target_content`` fail-closed，guard 只读（零写）。
@@ -1260,7 +1278,7 @@ class TestUsersAccountDomainSchema14:
             conn.close()
 
     def test_new_empty_empty_users_accepted(self, tmp_path, monkeypatch) -> None:
-        """NEW_EMPTY：schema 14 空 ``users`` 表（受管结构）被接受 → new_empty。"""
+        """NEW_EMPTY：当前 schema 下空 ``users`` 表（受管结构）被接受 → new_empty。"""
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
         assert _count(database, "users") == 0
