@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-08-v2-s7-01m-paris-account-router",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01m-paris-account-router",
+  "objective": "实现多 Paris Channel Account 的生产 Adapter 路由：每次操作按传入账号 credential_ref 与非敏感 config_profile 构造独立 ParisSession/Bridge，消除单一固定 session 只能服务一个账号的缺口。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/paris_account_router.py",
+    "commerce-ops/tests/test_paris_account_router.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "paris-ops/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_paris_account_router.py commerce-ops/tests/test_channel_adapter_bridges.py commerce-ops/tests/test_channel_worker.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "实现完整 ChannelAdapter 八方法面；每次方法只按该次 ChannelAccount 的 credential_ref 和 config_profile 解析 public_base_url、可选 bff_base_url，并经既有 build_paris_session + ParisV2Adapter + ParisV2AdapterBridge 执行。",
+    "拒绝非 Paris、禁用账号、缺 credential_ref、缺/非法 HTTPS public_base_url、配置出现敏感键或账号归属漂移；错误不回显 ref、URL、账号名或底层异常正文。",
+    "不同 Paris 账号连续调用必须分别解析各自凭证并构造各自 session，不能缓存/串用 key；构造 router 零凭证 IO、零网络，实际方法调用才解析凭证并发请求。",
+    "不复制渠道 DTO/错误转换规则；成功与已分类失败继续由既有 Bridge 归一，不确定传输保持 UNKNOWN 语义。",
+    "只生成一个 allowlist 提交，测试使用 fake resolver/session/adapter，不访问真实网络、正式数据或凭证。"
+  ]
+}
