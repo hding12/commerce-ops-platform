@@ -26,6 +26,29 @@ from paris_ops.runtime.env import (
 _SENSITIVE_HEADER_KEYS = frozenset({"authorization", "apikey", "x-api-key"})
 
 
+def _require_explicit_value(value: object, field: str) -> str:
+    """显式注入字段校验：必须严格 ``str``、去除首尾空白后非空。
+
+    - 拒绝 bool/int/object 等任意对象（不做 ``str()`` 兜底）；
+    - 拒绝含首尾空白的值（fail-closed，不悄悄 trim）；
+    - 错误消息只含字段名与类型，不含值本身（值可能是凭据）。
+    """
+    if not isinstance(value, str):
+        raise ValueError(
+            f"PimBffClient: {field} 必须是 str 类型（收到 {type(value).__name__}），"
+            "不允许 bool/int/object 等非 str 对象"
+        )
+    if value != value.strip():
+        raise ValueError(
+            f"PimBffClient: {field} 不得包含首尾空白"
+        )
+    if not value:
+        raise ValueError(
+            f"PimBffClient: {field} 不能为空"
+        )
+    return value
+
+
 class PimBffClient:
     """Client for Paris PIM BFF (seller-center) API.
 
@@ -61,7 +84,7 @@ class PimBffClient:
             missing = [
                 name
                 for name, value in (("base_url", base_url), ("api_key", api_key))
-                if value is None or not str(value).strip()
+                if value is None
             ]
             if missing:
                 raise ValueError(
@@ -69,8 +92,8 @@ class PimBffClient:
                     f"api_key；缺少: {', '.join(missing)}"
                 )
             self.store = None
-            self.base_url = str(base_url)
-            self.pim_apikey = str(api_key)
+            self.base_url = _require_explicit_value(base_url, "base_url")
+            self.pim_apikey = _require_explicit_value(api_key, "api_key")
         else:
             self.store = store
             # 旧 store 模式：凭据从 store credentials env 文件解析。
@@ -92,11 +115,13 @@ class PimBffClient:
         return f"<PimBffClient base_url={self.base_url!r}>"
 
     def _scrub_result(self, result: ApiResult) -> ApiResult:
-        """把凭据 header 值从返回结果的请求快照中剔除。
+        """清理返回结果中的凭据 header 快照，并在清理后按需落盘。
 
         Transport 层只剔除 ``authorization``；PIM BFF 的 ``apikey``（即
-        ``self.pim_apikey``）也属于凭据，必须由本 client 在结果向上返回前清除，
-        保证 ApiResult/repr/save_raw 等表面不输出 API key 或 Authorization 值。
+        ``self.pim_apikey``）也属于凭据，必须在结果向上返回前清除，保证
+        ApiResult/repr 与落盘 raw 内容不输出 API key / Authorization 值。
+        所有返回 ApiResult 的网络方法都必须经过本方法；``save_raw_dir`` 的保存
+        也在此（清理后）统一执行。
         """
         info = result.request_info
         headers = info.get("headers") if isinstance(info, dict) else None
@@ -106,17 +131,41 @@ class PimBffClient:
                 for key, value in headers.items()
                 if key.lower() not in _SENSITIVE_HEADER_KEYS
             }
+        # 所有返回 ApiResult 的网络方法都经过本方法：清理后才按需落盘。
+        if self._save_raw_dir is not None:
+            result.save_raw(self._save_raw_dir)
         return result
 
     @property
     def http(self) -> HttpClient:
-        """Lazy-initialized HTTP client."""
+        """Lazy-initialized HTTP client.
+
+        ``save_raw_dir`` 不交给 transport：HttpClient 会在结果返回前自动落盘
+        （早于本 client 的凭据清理），会泄漏 ``apikey`` header。raw 保存统一在
+        ``_scrub_result`` 清理完成后由本 client 自行执行（见 ``_save_raw_dir``）。
+        """
         if self._http is None:
-            self._http = HttpClient(base_url=self.base_url, save_raw_dir=self._save_raw_dir, timeout=self._http_timeout)
+            self._http = HttpClient(
+                base_url=self.base_url,
+                save_raw_dir=None,
+                timeout=self._http_timeout,
+            )
         return self._http
 
     def set_token(self, token: str):
-        """Set bearer token directly (from PublicApiClient auth)."""
+        """Set bearer token directly (from PublicApiClient auth).
+
+        token 必须是去除首尾空白后非空的 str；空串/纯空白/非 str 一律拒绝
+        （错误消息不含 token 值）。
+        """
+        if (
+            not isinstance(token, str)
+            or not token.strip()
+            or token != token.strip()
+        ):
+            raise ValueError(
+                "PimBffClient.set_token: token 必须是去除首尾空白后非空的 str"
+            )
         self._token = token
 
     def set_seller_id(self, seller_id: str):

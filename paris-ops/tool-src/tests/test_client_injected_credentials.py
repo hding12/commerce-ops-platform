@@ -5,8 +5,12 @@
   runtime.env；旧 store 模式仍从 store credentials env 读取（含新的必填
   ``PARIS_PIM_BFF_API_KEY``）；混用/缺字段被拒绝。
 - 源码不再包含固定 PIM BFF 凭证值。
+- 显式注入 base_url/api_key 必须严格 str、去除首尾空白后非空（拒绝 bool/int/
+  object 与首尾空白）；set_token 与 authenticate 拒绝空 token。
 - fake HttpClient/transport 证明认证 header 构造正确；client repr、异常、
-  ApiResult 与 raw capture 不输出 API key / Authorization 值。
+  ApiResult 与 raw capture 不输出 API key / Authorization 值。PimBffClient 的
+  transport 不自动落盘，raw 由 client 在凭据清理后自行 save_raw（真实管线测试
+  断言落盘文件存在且不含 PIM key/token/apikey/authorization）。
 - 全程不调用网络、不读取真实 .env/secrets/workspace；旧 store 模式只读取测试
   自建的临时假凭据 env fixture（monkeypatch 到临时路径）。
 """
@@ -109,6 +113,27 @@ class RecordingTransport:
 
     def patch(self, path, **kwargs):
         return self._run("PATCH", path, **kwargs)
+
+
+class SnapshotTransport(RecordingTransport):
+    """模拟 http.py 的快照语义：request_info.headers 只剔除 authorization，
+
+    其余 header（含 BFF 的 ``apikey`` 凭据）原样进入返回结果的请求快照。
+    """
+
+    def _run(self, method, path, headers=None, body=None):
+        result = super()._run(method, path, headers=headers, body=body)
+        result.request_info = {
+            "method": method,
+            "path": path,
+            "headers": {
+                key: value
+                for key, value in dict(headers or {}).items()
+                if key.lower() != "authorization"
+            },
+            "body_preview": "",
+        }
+        return result
 
 
 # ── 源码不含固定 PIM BFF 凭证值 ───────────────────────────────────────────
@@ -314,6 +339,98 @@ def test_pim_repr_hides_credentials():
     assert client.base_url in text
 
 
+# ── 严格注入校验：必须 str、无首尾空白、去除空白后非空 ──────────────────────
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [True, False, 1, 3.14, object(), ["u"], {"u": 1}, b"key"],
+)
+def test_public_rejects_non_str_injection_fields(bad):
+    """base_url/api_key 拒绝 bool/int/object 等非 str（不得 str() 兜底）。"""
+    with pytest.raises(ValueError) as exc:
+        PublicApiClient(base_url=bad, api_key=FAKE_API_KEY)
+    assert "base_url" in str(exc.value)
+    assert "str" in str(exc.value)
+    with pytest.raises(ValueError) as exc2:
+        PublicApiClient(base_url=FAKE_PUBLIC_BASE_URL, api_key=bad)
+    assert "api_key" in str(exc2.value)
+    assert "str" in str(exc2.value)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", "   ", "\t", "\n", "  https://api.paris.invalid", "https://api.paris.invalid  "],
+)
+def test_public_rejects_blank_or_whitespace_padded_injection(bad):
+    """拒绝空串、纯空白与带首尾空白的注入值（fail-closed，不悄悄 trim）。"""
+    with pytest.raises(ValueError):
+        PublicApiClient(base_url=bad, api_key=FAKE_API_KEY)
+    with pytest.raises(ValueError):
+        PublicApiClient(base_url=FAKE_PUBLIC_BASE_URL, api_key=bad)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [True, False, 1, 3.14, object(), ["u"], {"u": 1}, b"key"],
+)
+def test_pim_rejects_non_str_injection_fields(bad):
+    with pytest.raises(ValueError) as exc:
+        PimBffClient(base_url=bad, api_key=FAKE_PIM_KEY)
+    assert "base_url" in str(exc.value)
+    assert "str" in str(exc.value)
+    with pytest.raises(ValueError) as exc2:
+        PimBffClient(base_url=FAKE_BFF_BASE_URL, api_key=bad)
+    assert "api_key" in str(exc2.value)
+    assert "str" in str(exc2.value)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", "   ", "\t", "\n", "  https://bff.paris.invalid", "https://bff.paris.invalid  "],
+)
+def test_pim_rejects_blank_or_whitespace_padded_injection(bad):
+    with pytest.raises(ValueError):
+        PimBffClient(base_url=bad, api_key=FAKE_PIM_KEY)
+    with pytest.raises(ValueError):
+        PimBffClient(base_url=FAKE_BFF_BASE_URL, api_key=bad)
+
+
+@pytest.mark.parametrize("bad", [None, "", "   ", "\t\n", 123, True, ["t"]])
+def test_pim_set_token_rejects_blank_or_non_str(bad):
+    """set_token 拒绝空串/纯空白/非 str；失败后仍视为未认证。"""
+    client = PimBffClient(base_url=FAKE_BFF_BASE_URL, api_key=FAKE_PIM_KEY)
+    with pytest.raises(ValueError):
+        client.set_token(bad)
+    assert client._token is None
+    with pytest.raises(RuntimeError):
+        client._headers()
+
+
+def test_pim_set_token_rejects_whitespace_padded_token():
+    client = PimBffClient(base_url=FAKE_BFF_BASE_URL, api_key=FAKE_PIM_KEY)
+    with pytest.raises(ValueError):
+        client.set_token(f"  {FAKE_TOKEN}")
+    with pytest.raises(ValueError):
+        client.set_token(f"{FAKE_TOKEN}  ")
+
+
+def test_public_authenticate_ignores_empty_access_token():
+    """accessToken 为空/缺失时不视为已认证，避免发送空 Bearer。"""
+    transport = RecordingTransport(data={"accessToken": ""})
+    client = PublicApiClient(base_url=FAKE_PUBLIC_BASE_URL, api_key=FAKE_API_KEY)
+    client._http = transport  # fake transport 注入点
+    result = client.authenticate()
+    assert result.ok
+    assert client._token is None
+
+    transport2 = RecordingTransport(data={"accessToken": None})
+    client2 = PublicApiClient(base_url=FAKE_PUBLIC_BASE_URL, api_key=FAKE_API_KEY)
+    client2._http = transport2  # fake transport 注入点
+    client2.authenticate()
+    assert client2._token is None
+
+
 # ── fake transport：认证 header 构造正确且不向其他表面泄漏 ──────────────────
 
 
@@ -397,29 +514,11 @@ def test_pim_unauthenticated_error_has_no_key():
 def test_pim_result_scrub_keeps_apikey_off_returned_surfaces(tmp_path):
     """返回的 ApiResult/repr/save_raw 不输出 apikey 或 Authorization 值。
 
-    fake transport 模拟 http.py 的快照语义（剔除 authorization，保留其余 header，
-    其中 apikey 是 BFF 凭据）——client 必须在结果返回前把 apikey 一并清除。
+    fake transport（SnapshotTransport）模拟 http.py 的快照语义（剔除
+    authorization，保留其余 header，其中 apikey 是 BFF 凭据）——client 必须在
+    结果返回前把 apikey 一并清除。
     """
-
-    class CapturingTransport(RecordingTransport):
-        def _run(self, method, path, headers=None, body=None):
-            # 与 paris_ops.clients.http.HttpClient.request 相同的快照规则：
-            # 只剔除 authorization，其它 header（含 apikey）原样保留。
-            request_info = {
-                "method": method,
-                "url": f"{FAKE_BFF_BASE_URL}{path}",
-                "headers": {
-                    key: value
-                    for key, value in (headers or {}).items()
-                    if key.lower() != "authorization"
-                },
-                "body_preview": "",
-            }
-            result = super()._run(method, path, headers=headers, body=body)
-            result.request_info = request_info
-            return result
-
-    transport = CapturingTransport(data={"results": []})
+    transport = SnapshotTransport(data={"results": []})
     client = PimBffClient(base_url=FAKE_BFF_BASE_URL, api_key=FAKE_PIM_KEY, seller_id=FAKE_SELLER)
     client.set_token(FAKE_TOKEN)
     client._http = transport  # fake transport 注入点
@@ -534,3 +633,91 @@ def test_real_http_pipeline_pim_wire_and_result_clean(monkeypatch, tmp_path):
     assert "apikey" not in {key.lower() for key in snapshot_headers}
     assert "authorization" not in {key.lower() for key in snapshot_headers}
     assert FAKE_PIM_KEY not in repr(result)
+
+
+def test_pim_transport_never_autosaves_before_scrub(tmp_path):
+    """PimBffClient 的底层 HttpClient 不接收 save_raw_dir（不得提前落盘）。
+
+    落盘只能发生在 _scrub_result 清理凭据 header 之后（client 自行 save_raw）。
+    """
+    client = PimBffClient(
+        base_url=FAKE_BFF_BASE_URL,
+        api_key=FAKE_PIM_KEY,
+        save_raw_dir=str(tmp_path),
+    )
+    assert client._save_raw_dir == str(tmp_path)
+    assert client.http.save_raw_dir is None, "transport 不得自动落盘"
+
+
+def test_real_http_pipeline_pim_save_raw_dir_clean(monkeypatch, tmp_path):
+    """真实 HttpClient + save_raw_dir：落盘文件存在且不含 PIM key/token。
+
+    wire 上 apikey/Authorization 仍按契约携带；落盘在 client 清理后执行，
+    文件内容不得出现 PIM key、bearer token、authorization 或 apikey。
+    """
+    body = json.dumps({"results": []}).encode()
+    requests = _install_fake_urlopen(monkeypatch, 200, body)
+
+    client = PimBffClient(
+        base_url=FAKE_BFF_BASE_URL,
+        api_key=FAKE_PIM_KEY,
+        seller_id=FAKE_SELLER,
+        save_raw_dir=str(tmp_path),
+    )
+    client.set_token(FAKE_TOKEN)
+    result = client.search_products({"search": "SKU-1"})
+    assert result.ok
+
+    # wire 契约：apikey 与 bearer token 仍出现在真实请求 header。
+    wire_headers = _request_headers(requests[0])
+    assert wire_headers["apikey"] == FAKE_PIM_KEY
+    assert wire_headers["authorization"] == f"Bearer {FAKE_TOKEN}"
+
+    saved_files = list(tmp_path.glob("api_*.json"))
+    assert saved_files, "client 应在清理后自行落盘"
+    for file in saved_files:
+        raw = file.read_text(encoding="utf-8")
+        assert FAKE_PIM_KEY not in raw
+        assert FAKE_TOKEN not in raw
+        assert "authorization" not in raw.lower()
+        assert "apikey" not in raw.lower()
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(lambda c: c.search_products({"search": "SKU-1"}), id="search_products"),
+        pytest.param(lambda c: c.upload_temp_media(b"fake-jpg", filename="a.jpg"), id="upload_temp_media"),
+        pytest.param(lambda c: c.patch_product("1000123", {"product": {"name": "x"}}), id="patch_product"),
+        pytest.param(lambda c: c.search_attribute_options("attr-1", query="x"), id="search_attribute_options"),
+    ],
+)
+def test_pim_all_returning_methods_persist_scrubbed_raw(tmp_path, caller):
+    """所有返回 ApiResult 的 PIM 方法都经过 scrub+自行落盘路径。"""
+    out_dir = tmp_path / "capture"
+    transport = SnapshotTransport(data={})
+    client = PimBffClient(
+        base_url=FAKE_BFF_BASE_URL,
+        api_key=FAKE_PIM_KEY,
+        seller_id=FAKE_SELLER,
+        save_raw_dir=str(out_dir),
+    )
+    client.set_token(FAKE_TOKEN)
+    client._http = transport  # fake transport 注入点
+
+    result = caller(client)
+    assert result.ok
+
+    # wire 仍携带 apikey（API 契约）；返回快照与落盘内容不含凭据。
+    assert transport.calls[0]["headers"]["apikey"] == FAKE_PIM_KEY
+    snapshot_keys = {key.lower() for key in result.request_info["headers"]}
+    assert "apikey" not in snapshot_keys
+    assert "authorization" not in snapshot_keys
+
+    saved_files = list(out_dir.glob("api_*.json"))
+    assert len(saved_files) == 1, "每个请求应清理后落盘一个文件"
+    raw = saved_files[0].read_text(encoding="utf-8")
+    assert FAKE_PIM_KEY not in raw
+    assert FAKE_TOKEN not in raw
+    assert "authorization" not in raw.lower()
+    assert "apikey" not in raw.lower()

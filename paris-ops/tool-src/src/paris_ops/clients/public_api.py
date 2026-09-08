@@ -26,6 +26,29 @@ from paris_ops.runtime.env import (
 )
 
 
+def _require_explicit_value(value: object, field: str) -> str:
+    """显式注入字段校验：必须严格 ``str``、去除首尾空白后非空。
+
+    - 拒绝 bool/int/object 等任意对象（不做 ``str()`` 兜底）；
+    - 拒绝含首尾空白的值（fail-closed，不悄悄 trim）；
+    - 错误消息只含字段名与类型，不含值本身（值可能是凭据）。
+    """
+    if not isinstance(value, str):
+        raise ValueError(
+            f"PublicApiClient: {field} 必须是 str 类型（收到 {type(value).__name__}），"
+            "不允许 bool/int/object 等非 str 对象"
+        )
+    if value != value.strip():
+        raise ValueError(
+            f"PublicApiClient: {field} 不得包含首尾空白"
+        )
+    if not value:
+        raise ValueError(
+            f"PublicApiClient: {field} 不能为空"
+        )
+    return value
+
+
 class PublicApiClient:
     """Client for Paris Public Developers API.
 
@@ -54,7 +77,7 @@ class PublicApiClient:
             missing = [
                 name
                 for name, value in (("base_url", base_url), ("api_key", api_key))
-                if value is None or not str(value).strip()
+                if value is None
             ]
             if missing:
                 raise ValueError(
@@ -62,8 +85,8 @@ class PublicApiClient:
                     f"api_key；缺少: {', '.join(missing)}"
                 )
             self.store = None
-            self.base_url = str(base_url)
-            self.api_key = str(api_key)
+            self.base_url = _require_explicit_value(base_url, "base_url")
+            self.api_key = _require_explicit_value(api_key, "api_key")
         else:
             self.store = store
             # 旧 store 模式：凭据从 store credentials env 文件解析。
@@ -100,7 +123,11 @@ class PublicApiClient:
             },
         )
         if result.ok and isinstance(result.data, dict):
-            self._token = result.data.get("accessToken")
+            token = result.data.get("accessToken")
+            # 拒绝空/非 str token：accessToken 缺失或为空时不视为已认证，
+            # 避免后续请求发出 ``Authorization: Bearer <空>``。
+            if isinstance(token, str) and token.strip():
+                self._token = token
         return result
 
     def _ensure_auth(self):
