@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-08-v2-s7-01o-channel-media-web-api",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01o-channel-media-web-api",
+  "objective": "为 Listing Plan 增加渠道图片准备 Web API 与确认硬门禁：GET 计划返回安全持久状态，显式 prepare 动作才上传，confirm 在后端要求全部 READY，绝不在确认中隐式上传。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/api/__init__.py",
+    "commerce-ops/src/commerce_ops/web/api/channel.py",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/tests/test_channel_api.py",
+    "commerce-ops/tests/test_channel_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/templates/**",
+    "commerce-ops/src/commerce_ops/web/static/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_api.py commerce-ops/tests/test_channel_web_composition.py commerce-ops/tests/test_channel_media_preparation_service.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "ChannelApiServices 新增完整 media_preparation 注入 Protocol，至少提供 inspect(plan) 与 prepare(plan)；create_app 在构造前严格校验，缺失或半组依赖 fail-closed。",
+    "GET /api/v1/channel/plans/{plan_id} 在 plan 外附带 media_preparation 安全公开状态，只含身份、total、missing/pending/ready/failed/unknown/overall_ready，不暴露 mapping、媒体身份、hash、URL、路径或错误原文。",
+    "新增 POST /api/v1/channel/plans/{plan_id}/media/actions，只接受精确 {action: prepare}；要求 read + channel.publish、Idempotency-Key 与草稿非 stale，调用 prepare 恰一次后再 inspect 恰一次并返回安全状态。Viewer/Editor 被拒且 service 零调用。",
+    "confirm 在任何 payload compose/Submission/Job 前先 inspect 恰一次；非 overall_ready 用稳定 media_not_ready 阻断且不上传、不 compose、不创建提交。READY 才继续，确认路径本身绝不调用 prepare。",
+    "FAILED/UNKNOWN/MISSING/PENDING 均可区分且错误使用固定中文安全说明；UNKNOWN 明确要求人工对账、禁止自动重试。只生成一个 allowlist 提交，不访问真实网络、凭证、生产数据或正式运行态。"
+  ]
+}
