@@ -26,6 +26,12 @@
 每渠道的接线子模块（``mercado.py`` / ``paris.py``）只做「导入渠道包并注册其真实
 异常类型 + 固定渠道 token」的最小装配，不包含业务规则；本包 ``__init__`` 刻意不
 导入接线子模块，避免在渠道包缺失时拖垮本包导入。
+
+``credential_injection``（S7-01c4b）是**窄凭证注入适配**：把统一
+``FileCredentialResolver`` 适配为 Mercado V2 string ``TokenProvider``、提供 Paris
+显式 key client/session 构造的只读解析面（不注册 bootstrap、不读真实凭证、不调
+真实网络）。它**顶层不导入任何渠道包**（paris client 在 builder 内延迟导入），
+因此可由本包 ``__init__`` 无条件再导出而不改变「渠道包缺失可导入」的隔离属性。
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ from .bridge import (
     ChannelBridgeError,
     ChannelBridgeTransportError,
 )
+from .credential_injection import MercadoStringTokenProvider, build_paris_session
 from .read_services import ChannelReadServices, SnapshotStore
 
 __all__ = [
@@ -43,4 +50,6 @@ __all__ = [
     "ChannelBridgeTransportError",
     "ChannelReadServices",
     "SnapshotStore",
+    "MercadoStringTokenProvider",
+    "build_paris_session",
 ]
