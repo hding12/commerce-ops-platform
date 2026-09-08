@@ -1,0 +1,30 @@
+{
+  "task_id": "2026-09-08-v2-s7-01b2-schema-v14-test-compat",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01b2-schema-v14-test-compat",
+  "objective": "修复 users schema v14 合入后既有 SQLite/channel migration 测试仍把 v13 当作最新版本的问题；保留 v1-v13 历史迁移合同，不修改生产代码。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_sqlite_database.py",
+    "commerce-ops/tests/test_channel_schema_migration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_sqlite_database.py commerce-ops/tests/test_channel_schema_migration.py commerce-ops/tests/test_user_accounts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只调整因 schema v14 连续追加而过时的测试预期、命名和注释，不修改生产 migration、Repository 或领域行为。",
+    "把代表当前注册表尾部/完整 migrate 的断言更新为 v14；v13 渠道迁移本身的名称、checksum、DDL、v12→v13 单步升级和 v1-v13 历史不可改写检查仍保留明确覆盖，不做无差别数字替换。",
+    "测试继续验证 fresh migrate、幂等、并发、checksum drift、失败回滚与历史升级；新增 v14 后旧反例不得被删除或放宽。",
+    "指定三份测试全部通过，git diff --check 通过；不读取正式数据/凭证，不写生产运行态。提交一笔 allowlist commit。"
+  ]
+}
