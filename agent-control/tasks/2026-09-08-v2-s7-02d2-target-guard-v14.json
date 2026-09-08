@@ -1,0 +1,32 @@
+{
+  "task_id": "2026-09-08-v2-s7-02d2-target-guard-v14",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-02d2-target-guard-v14",
+  "objective": "修复 product_v1 迁移 target guard 与当前 schema v14 的生产兼容性：把 users 表纳入精确 schema 集并保持新用户数据 fail-closed，使统一迁移无需测试 monkeypatch 即可运行。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/application/migration/**",
+    "commerce-ops/tests/test_unified_migration.py",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_product_v1_migration_target_guard.py commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_product_v1_migration_apply_integration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "_EXPECTED_TABLES 与 current schema v14 精确一致，新增 users 表后不再把新空目标误判为 schema_mismatch。",
+    "users 表为空时保持既有新空目标与 matching-run 行为；出现任意用户行时 target guard 必须 fail-closed 拒绝为业务漂移，不可忽略该表内容。",
+    "测试名称和说明从 migration 13 更新为当前 schema 14，并覆盖 users 空表接受及非空表拒绝。",
+    "不修改 migration schema、Application 迁移逻辑或统一迁移测试，不使用 monkeypatch 掩盖生产兼容问题；提交一笔 allowlist commit。"
+  ]
+}
