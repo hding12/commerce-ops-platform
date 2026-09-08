@@ -317,13 +317,23 @@ def build_parser(*, prog: str = PROG_CREDENTIAL) -> argparse.ArgumentParser:
 # ---------------------------------------------------------------------------
 
 
-def _dispatch(namespace: argparse.Namespace, context: CredentialCommandContext) -> int:
+def _dispatch(
+    namespace: argparse.Namespace,
+    context: CredentialCommandContext | None = None,
+) -> int:
+    """按命名空间分派到叶子动作（put/rotate/inspect）。
+
+    ``context=None``（main 默认 registrar 接线形态）时只在**确有动作执行**时才经
+    ``build_default_context()`` 惰性构造真实默认上下文：无动作 / 帮助路径零 env /
+    secrets 根副作用；显式传入 ``context`` 的行为与既有测试一致。
+    """
     action = getattr(namespace, "credential_action", None)
     handler = _HANDLERS.get(action)
     if handler is None:
         build_parser().print_help(sys.stdout)
         return 0
-    return handler(namespace, context)
+    effective = context if context is not None else build_default_context()
+    return handler(namespace, effective)
 
 
 def _map_error(error: CommerceOpsError) -> int:
@@ -367,8 +377,15 @@ def run(
         return int(ExitCode.ERROR)
 
 
-def credential_command(context: CredentialCommandContext) -> Any:
-    """返回可注册进 main ``Registrar`` 的冻结 ``Command``（延迟导入避免包级耦合）。"""
+def credential_command(context: CredentialCommandContext | None = None) -> Any:
+    """返回可注册进 main ``Registrar`` 的冻结 ``Command``（延迟导入避免包级耦合）。
+
+    - ``context`` 缺省 / ``None``：真实默认上下文（``build_default_context``）在
+      **首次实际执行**叶子动作时才构造——注册、``--help``、根帮助与无动作帮助
+      零 env / secrets 根 / 文件副作用（main 默认 registrar 即以此形态接线）。
+    - 显式传入 ``context`` 的行为保持不变（测试注入 fake 上下文；与既有
+      ``credential_command(context)`` 调用面完全兼容）。
+    """
     from commerce_ops.cli.main import Command
 
     return Command(

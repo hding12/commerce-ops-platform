@@ -1,29 +1,33 @@
-"""commerce_ops.cli.main —— 统一 ``commerce-ops`` CLI 根（S7-01 A1 骨架）。
+"""commerce_ops.cli.main —— 统一 ``commerce-ops`` CLI 根（S7-01 接线）。
 
-定位：为后续 ``web`` / ``worker`` / ``system`` / ``user`` / ``deploy`` 以及
-S7-02 及之后的命令建立**可组合接线骨架**；本文件不实现任何业务叶子。
+定位与承诺:
 
-骨架承诺（本期）:
-
-- 通过 ``[project.scripts]`` 暴露 ``commerce-ops = commerce_ops.cli.main:main``。
-- ``main`` 是唯一进程入口：可解析显式 ``argv``，支持注入 ``Registrar`` 与
+- 通过 ``[project.scripts]`` 暴露 ``commerce-ops = commerce_ops.cli.main:main``；
+  ``main`` 是唯一进程入口，可解析显式 ``argv``，支持注入 ``Registrar`` 与
   分派函数（``dispatch``）以支撑确定性单元测试。
-- 提供窄面、确定性的命令注册机制（``Registrar`` / ``Command``）：后续模块把
-  冻结命令（如 ``web``/``worker``/``system``/``user``/``deploy``/``backup``/
-  ``restore``/``migration``）注册进根；本期**不注册**任何未实现叶子，不创建
-  ``system enable-writes``，也不添加 product/intake/inventory/channel 运营叶子。
+- 提供窄面、确定性的命令注册机制（``Registrar`` / ``Command``）与**默认生产注册
+  组合**（``register_default_commands``）：把当前已实现的 ``backup`` /
+  ``credential`` / ``deploy`` / ``migration`` / ``restore`` / ``system`` /
+  ``user`` 七个叶命令接入默认 Registrar。不注册尚未可生产运行的 ``web`` /
+  ``worker`` 进程命令，也绝不创建 ``system enable-writes`` 叶。
 - 冻结公共退出码 ``0/1/2/3/130/143``：``CommerceOpsError`` 中 ``configuration_error``
   映射 ``3``，其余受控运行态错误映射 ``1``；argparse 用法错误保持 ``2``；未知异常
   不输出 traceback / 路径 / 异常 repr，只写固定安全文案。
 - 正常输出到 ``stdout``，诊断与错误到 ``stderr``；错误只使用安全公共 ``message``。
 
-无副作用约束：导入本模块与包（以及 ``--version``/``-h``/``--help`` 执行）不读取
-环境变量、不触碰文件系统、不联网；数据根解析与正式能力留待后续接线阶段。
+无副作用约束：
+
+- 导入本模块零环境变量/文件/网络副作用；``--version`` / ``-h`` / ``--help``、根帮助
+  与各命令子树帮助**不解析 env、不触碰数据根/secrets、不初始化 SQLite、不联网、
+  不执行 systemctl/Caddy**。每个命令的上下文（数据根解析 / 服务实例）一律在
+  **实际执行**叶命令时才经惰性 handler/factory 构造；``--version`` 走无子命令的
+  轻量根 parser，连叶子模块都不导入（见 ``_run_version_only``）。
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -41,6 +45,8 @@ __all__ = [
     "Registrar",
     "main",
     "PROG",
+    "DEFAULT_COMMAND_NAMES",
+    "register_default_commands",
 ]
 
 
@@ -161,7 +167,7 @@ class Registrar:
             dest="command",
             metavar="COMMAND",
             title="命令",
-            description="可用命令（后续阶段将接入 web/worker/system/user/deploy 等）。",
+            description="可用命令：当前已实现并接入的叶命令（离线维护与平台运维）。",
         )
         for command in self.commands:
             sub = subparsers.add_parser(
@@ -173,6 +179,128 @@ class Registrar:
                 command.configure(sub)
             sub.set_defaults(_commerce_cli_command=command)
         return parser
+
+
+# ---------------------------------------------------------------------------
+# 默认生产注册组合（S7-01 接线；main 无显式 registrar 时使用）
+# ---------------------------------------------------------------------------
+
+#: 默认注册的冻结叶命令集（字典序；与 ``Registrar.commands`` 输出排序一致）。
+#: 不含尚未可生产运行的 ``web``/``worker`` 进程命令，也绝不注册
+#: ``system enable-writes``。
+DEFAULT_COMMAND_NAMES: tuple[str, ...] = (
+    "backup",
+    "credential",
+    "deploy",
+    "migration",
+    "restore",
+    "system",
+    "user",
+)
+
+
+def _register_offline_leaf(
+    registrar: Registrar,
+    module: Any,
+    *,
+    service: Any,
+    service_kwarg: str,
+) -> None:
+    """注册一条 ``NAME/HELP/configure/dispatch`` 形态的离线维护叶命令。
+
+    ``service`` 非 ``None`` 时以 ``functools.partial`` 把注入实例绑定到
+    ``dispatch`` 的该关键字；``None`` 保持叶子自身默认（必需服务未接线时由叶子
+    按既有 ``dependency_unavailable`` 语义 fail-closed，见各叶模块 docstring）。
+    """
+    handler: Callable[[argparse.Namespace], int]
+    if service is None:
+        handler = module.dispatch
+    else:
+        handler = functools.partial(module.dispatch, **{service_kwarg: service})
+    registrar.register(
+        Command(
+            name=module.NAME,
+            help=module.HELP,
+            handler=handler,
+            configure=module.configure,
+        )
+    )
+
+
+def register_default_commands(
+    registrar: Registrar,
+    *,
+    credential_context: Any = None,
+    user_context: Any = None,
+    deploy_runner: Any = None,
+    deploy_prefix: str | None = None,
+    backup_create_service: Any = None,
+    restore_service: Any = None,
+    migration_executor_factory: Any = None,
+) -> Registrar:
+    """把当前已实现的叶命令接入给定 Registrar（默认生产注册组合）。
+
+    **注册零副作用**：只构造 ``Command`` / argparse 结构；不解析 env、不触碰
+    数据根/secrets、不初始化 SQLite、不联网、不执行 systemctl/Caddy。各命令的
+    上下文一律由命令自身的惰性 handler/factory 在**实际执行**时构造：
+
+    - ``system``：叶子自带 ``register``；status/doctor 分派时才经 bootstrap
+      解析数据根（只读评估）。
+    - ``deploy``：``make_deploy_command`` 的 runner/roots 在首次分派时才解析
+      （注入 ``deploy_runner`` / ``deploy_prefix`` 仅供测试；缺省走环境/生产默认
+      且写动词自带 root 门禁与 ``--dry-run``）。
+    - ``user`` / ``credential``：``context=None`` 时首次实际执行叶子动作才调用
+      叶子 ``build_default_context()``（真实 OS 用户/root 门禁 + 数据根解析）；
+      显式注入上下文的行为与既有测试一致。
+    - ``backup`` / ``restore`` / ``migration``：其 ``dispatch`` 必需的服务/执行器
+      （``backup_create_service`` / ``restore_service`` /
+      ``migration_executor_factory``）注入前保持未接线——对应写/迁移动作按叶子
+      既有 ``dependency_unavailable``（配置错误，退出 3）fail-closed，不触碰任何
+      运行态；正式服务装配由后续接线按既有 DataPaths/门禁/锁/审计组合提供，本
+      函数即该装配的注入缝。
+
+    ``registrar`` 上已存在的同名命令会触发 ``DuplicateCommandError``（与各叶模块
+    既有语义一致）。返回同一 ``registrar`` 便于链式调用。
+    """
+    if not isinstance(registrar, Registrar):
+        raise TypeError("registrar must be a Registrar instance")
+
+    # 惰性导入：本函数首次调用才加载叶模块（保持 cli.main 导入零副作用）。
+    from . import backup as _backup
+    from . import credential as _credential
+    from . import deploy as _deploy
+    from . import migration as _migration
+    from . import restore as _restore
+    from . import system as _system
+    from . import user as _user
+
+    _system.register(registrar)
+    _deploy.register_deploy(
+        registrar,
+        runner=deploy_runner,
+        prefix=deploy_prefix,
+    )
+    registrar.register(_credential.credential_command(credential_context))
+    registrar.register(_user.user_command(user_context))
+    _register_offline_leaf(
+        registrar,
+        _backup,
+        service=backup_create_service,
+        service_kwarg="create_service",
+    )
+    _register_offline_leaf(
+        registrar,
+        _restore,
+        service=restore_service,
+        service_kwarg="restore_service",
+    )
+    _register_offline_leaf(
+        registrar,
+        _migration,
+        service=migration_executor_factory,
+        service_kwarg="executor_factory",
+    )
+    return registrar
 
 
 def _exit_value(code: Any) -> int:
@@ -236,6 +364,26 @@ def _run(
     return int(result)
 
 
+def _run_version_only(argv: list[str]) -> int:
+    """``--version`` 快速路径：版本输出不依赖子命令注册。
+
+    用一个不含子命令的轻量根 parser 复刻 argparse 版本动作（stdout 文本与退出码
+    同完整 parser 一致），使 ``--version`` 不导入任何叶子模块、不解析 env/文件/
+    网络——维持统一 CLI 入口的零副作用面（A1 契约）。
+    """
+    parser = argparse.ArgumentParser(prog=PROG, add_help=False)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"{PROG} {_PACKAGE_VERSION}",
+    )
+    try:
+        parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return _exit_value(exc.code)
+    return int(ExitCode.OK)
+
+
 def main(
     argv: list[str] | tuple[str, ...] | None = None,
     *,
@@ -245,7 +393,9 @@ def main(
     """统一 ``commerce-ops`` 进程入口。
 
     - ``argv``：显式参数（含程序名时请传入其后的部分）；``None`` 时取 ``sys.argv[1:]``。
-    - ``registrar``：命令注册表；``None`` 表示空注册表（本期不注册任何叶子）。
+    - ``registrar``：命令注册表；``None`` 时使用**默认生产注册组合**
+      （经 ``register_default_commands`` 接入 ``DEFAULT_COMMAND_NAMES`` 的七个
+      已实现叶命令；见该函数）。
     - ``dispatch``：可选注入的分派函数，测试可借此绕过 ``Command`` 直接驱动错误面；
       ``None`` 时按解析出的命令分派到其 ``handler``。
 
@@ -253,7 +403,14 @@ def main(
     ``stdout`` 并返回 ``0``。
     """
     effective_argv = sys.argv[1:] if argv is None else list(argv)
-    registrar_impl = registrar if registrar is not None else Registrar()
+    if registrar is None and effective_argv and effective_argv[0] == "--version":
+        return _run_version_only(effective_argv)
+    registrar_impl: Registrar
+    if registrar is None:
+        registrar_impl = Registrar()
+        register_default_commands(registrar_impl)
+    else:
+        registrar_impl = registrar
     return _run(registrar_impl, effective_argv, dispatch)
 
 

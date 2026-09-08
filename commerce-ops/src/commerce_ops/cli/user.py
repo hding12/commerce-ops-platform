@@ -495,14 +495,22 @@ def build_parser(*, prog: str = PROG_USER) -> argparse.ArgumentParser:
 
 
 def _dispatch(
-    namespace: argparse.Namespace, context: UserCommandContext
+    namespace: argparse.Namespace,
+    context: UserCommandContext | None = None,
 ) -> int:
+    """按命名空间分派到叶子动作（add/update/disable）。
+
+    ``context=None``（main 默认 registrar 接线形态）时只在**确有动作执行**时才经
+    ``build_default_context()`` 惰性构造真实默认上下文：无动作 / 帮助路径零 env /
+    数据根副作用；显式传入 ``context`` 的行为与既有测试一致。
+    """
     action = getattr(namespace, "user_action", None)
     handler = _HANDLERS.get(action)
     if handler is None:
         build_parser().print_help(sys.stdout)
         return 0
-    return handler(namespace, context)
+    effective = context if context is not None else build_default_context()
+    return handler(namespace, effective)
 
 
 def _map_error(error: CommerceOpsError) -> int:
@@ -545,8 +553,15 @@ def run(
         return 1
 
 
-def user_command(context: UserCommandContext) -> Any:
-    """返回可注册进 main ``Registrar`` 的冻结 ``Command``（延迟导入避免包级耦合）。"""
+def user_command(context: UserCommandContext | None = None) -> Any:
+    """返回可注册进 main ``Registrar`` 的冻结 ``Command``（延迟导入避免包级耦合）。
+
+    - ``context`` 缺省 / ``None``：真实默认上下文（``build_default_context``）在
+      **首次实际执行**叶子动作时才构造——注册、``--help``、根帮助与无动作帮助
+      零 env / 数据根 / SQLite 副作用（main 默认 registrar 即以此形态接线）。
+    - 显式传入 ``context`` 的行为保持不变（测试注入 fake 上下文；与既有
+      ``user_command(context)`` 调用面完全兼容）。
+    """
     from commerce_ops.cli.main import Command
 
     return Command(
