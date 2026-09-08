@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-08-v2-s7-01n-builtin-product-types",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01n-builtin-product-types",
+  "objective": "建立随 product-core 版本发布的正式 V2 Product Type 定义目录与严格加载器，并落地已通过历史实测的 leggings、shawl 两个首批定义，供生产 Intake Registry 使用。",
+  "mode": "implementation",
+  "thinking": "max",
+  "allowed_write_paths": [
+    "product-core/tool-src/pyproject.toml",
+    "product-core/tool-src/src/core/product_types/__init__.py",
+    "product-core/tool-src/src/core/product_types/catalog.py",
+    "product-core/tool-src/src/core/product_types/definitions/leggings.v1.json",
+    "product-core/tool-src/src/core/product_types/definitions/shawl.v1.json",
+    "product-core/tool-src/tests/test_v2_builtin_product_type_catalog.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "product-core/workspace/**",
+    "product-core/tool-src/src/runtime/product_types/**",
+    "commerce-ops/**",
+    "deploy/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "cd product-core/tool-src && ../.venv/bin/python -m pytest -q tests/test_v2_builtin_product_type_catalog.py tests/test_v2_product_type_definition.py tests/test_v2_product_type_serialization.py tests/test_v2_product_type_registry.py tests/test_v2_product_validator.py",
+    "python -m build --wheel product-core/tool-src --outdir /tmp/product-core-wheel-check",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "严格加载器只从 importlib.resources 下固定 definitions 目录读取 *.json，文件名升序、逐份使用既有 definition_from_json、最终构造 ProductTypeRegistry；未知文件类型忽略，重复/损坏/空目录 fail-closed，错误不回显文件路径或正文。",
+    "JSON 定义使用既有 canonical V2 ProductTypeDefinition schema 并纳入 wheel package data；安装后的 wheel 在脱离源码目录时仍能加载相同 registry 指纹。",
+    "leggings 定义使用 product_type_key=leggings、稳定 2-5 位 SKU code，颜色与尺码为身份维度，覆盖品牌/型号/性别/主材质/打底裤类型/适配范围/保修等中西文正式字段；shawl 使用 product_type_key=shawl，覆盖品牌/型号/性别/主材质/长宽/克重/保修与颜色/尺码身份维度。不得加入渠道类目、售价、库存或发布决定字段。",
+    "两个定义都保持基础媒体硬门槛：每个 Variant 恰 1 主图、至少 1 详情图、JPEG/PNG/WebP、方形或竖版、最小边 800；正式值西语、中文仅标签/解释。",
+    "测试覆盖成功加载、精确版本查找、自检、canonical roundtrip、wheel 资源包含、目录内容损坏与重复冲突；只生成一个 allowlist 提交，不读取旧运行态配置、正式商品数据、图片、凭证或网络。"
+  ]
+}
