@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-08-v2-s7-01g2-channel-media-contracts",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01g2-channel-media-contracts",
+  "objective": "冻结渠道图片准备的纯 Application 合同：ListingPlan 仍只冻结 source_revision_id、hero_version_refs 和素材顺序，不新增可变字段；确认前由账号级内容哈希上传记录把本地不可变媒体解析为外部 picture id，只有 READY 映射可被后续 payload composer 消费。实现纯 DTO、状态迁移、Port 和确定性校验，不实现 IO、SQLite、Web、CLI 或渠道 SDK。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/media_preparation.py",
+    "commerce-ops/src/commerce_ops/application/channel/__init__.py",
+    "commerce-ops/tests/test_channel_media_preparation_contracts.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_media_preparation_contracts.py commerce-ops/tests/test_channel_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "定义严格不可变的 PlanMediaAssetRef：internal_sku、media_id、64位小写 sha256、hero/detail role、非负 ordinal；同一 SKU+role 的 ordinal 不重复，至少覆盖每个 Plan member 的 1 hero + 1 detail，hero 每 SKU 恰好一张。",
+    "定义账号级 ChannelMediaUploadRecord，身份至少含 upload_id、channel_account_key、media_id、sha256；状态固定 PENDING/READY/FAILED/UNKNOWN。只有 READY 可含安全 external_picture_id，PENDING 不含结果，FAILED 只含固定失败分类，UNKNOWN 表示可能已发送且禁止自动重试。",
+    "状态迁移只允许 PENDING 到 READY/FAILED/UNKNOWN；终态不可改写。重复 READY 仅在完整内容相等时幂等，任何漂移 fail-closed。",
+    "定义 PlanMediaSelectionResolver、ChannelMediaUploadRepository/claim CAS、ChannelMediaUploader 等最小 runtime-checkable Port，使后续服务能在 IO 前原子 claim、锁外上传一次、再 CAS 落终态；并明确 READY 缓存按 channel_account_key+sha256 复用。",
+    "提供纯函数或小型纯服务，将 plan selection 与 READY 记录编译为按 SKU、hero-first、detail ordinal 的外部 picture id 映射；缺失、PENDING、FAILED、UNKNOWN、账号/哈希/媒体漂移都以稳定 CommerceOpsError 阻断，绝不返回部分可发布映射。",
+    "不修改 ListingPlan、固定四行 PlanValidation 或确认流程；不做自动重试、不读取路径/bytes、不导入 IO/SQLite/Web/CLI/渠道包；公开输出和 repr 不泄漏路径、凭证、原始响应；只提交 allowlist 文件。"
+  ]
+}
