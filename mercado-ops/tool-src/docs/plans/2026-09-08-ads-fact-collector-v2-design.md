@@ -65,6 +65,34 @@ collector_errors
 
 `raw_responses` 中每项保存 `request_id`、`raw_response_hash` 和 API body，允许未来修复 parser 后重放。旧 `products`、`product_ads`、`metrics_summary`、嵌套 campaign/ad_group 汇总结构全部删除。
 
+## Health 指标、预算快照与预算变更日志的口径
+
+为避免把导出遗漏误判为采集遗漏，本节澄清三类数据的边界。collector 只回答 API 在某次请求返回了什么，不做经营解释，也不自称拥有权威的预算变更日志。
+
+### campaign_daily_metric_observations：保留的日级健康指标与原值
+
+- 该数组保留与 Campaign Health 直接相关的**按日原始指标**：`impression_share`、`top_impression_share`、`lost_impression_share_by_budget`、`lost_impression_share_by_ad_rank`、`acos_benchmark` 等（具体以该次响应实际返回为准）。
+- 份额类字段以 `*_api_raw` 后缀保存 API 返回的**原值**，不做百分比换算、不归一化。
+- collector **不**据此自算、也不输出任何红黄绿 / 健康分 / 0–100 的 `health_score`。若上层需要派生健康评级，必须由消费方基于这些原始事实另行定义，不属于本事实束。
+
+### campaign_state_observations：当前配置快照，非变更事件
+
+- 该数组记录每次 campaign search/detail 调用返回的**当前配置事实快照**（当下值，不追溯历史）。
+- 当某次响应确实包含相应字段时，原样保留 `budget`、`daily_budget`、`automatic_budget`、`strategy`、`acos_target`、`roas_target`、`last_updated` 等当前配置值。
+- **不保证每个账号/每条 API 响应都返回全部字段**：响应缺失的字段保持缺失，collector 不补默认值、不推断。
+- 一次运行只生成一个“此刻观测”；仅当调用方把多次运行产生的不可变输出（按 `generated_at`/`observed_at` 持久化）保存下来，才形成本地的 observed snapshot 历史。
+- 该本地历史只是采集方按可访问时点记录到的当前配置序列，**不是 Mercado Libre 权威的预算变更事件日志**：不能据此宣称掌握了平台每一次 budget 变更，也不能反向推断任何未采集时点一定没有发生变更。
+
+### 预算变更历史端点口径
+
+- 依据当前官方 Product Ads 阅读文档，collector 设计**未发现/未文档化**专门的预算变更历史（budget change history）读取端点。
+- 这是对当前公开文档的事实描述，**不断言平台绝对不存在**该类能力；若后续官方文档或账号侧出现该类端点，应作为独立的配置/审计事实来源另行设计与验收。
+
+官方当前文档直链（本土卖家 Product Ads 阅读）：
+
+- https://developers.mercadolibre.cl/es_ar/atributos-y-variaciones/product-ads-para-catalogo-y-user-products-lectura
+- https://developers.mercadolibre.cl/es_ar/publica-productos/product-ads-para-catalogo-y-user-products-lectura（同一主题的地区路由页面）
+
 ## 错误与状态
 
 - discovery 或 Product Ads 主查询失败且无法形成可信事实集：`FAILED`，CLI 退出 1。
