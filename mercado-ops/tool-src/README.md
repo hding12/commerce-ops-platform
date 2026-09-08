@@ -102,7 +102,7 @@ mercado-ops auth print-url --store-key jingjing-mlc
 - `campaign_daily_metric_observations` 保留与 Campaign Health 直接相关的按日原始指标 `impression_share`、`top_impression_share`、`lost_impression_share_by_budget`、`lost_impression_share_by_ad_rank`、`acos_benchmark` 等。份额字段一律用 `*_api_raw` 后缀保存**原值**，不做百分比换算；本命令不据其自算、也不输出红黄绿 / 0–100 的 `health_score`。
 - `campaign_state_observations` 记录每次 campaign search/detail 返回的**当前配置事实快照**（当下值，非历史）：某次响应包含时原样保留 `budget`、`daily_budget`、`automatic_budget`、`strategy`、`acos_target`、`roas_target`、`last_updated` 等。响应缺失的字段保持缺失，**不保证每个账号/每条响应都返回全部字段**。
 - 多次运行后由调用方保存不可变输出（按 `generated_at`/`observed_at`）才形成本地 observed snapshot 历史；这只是按可访问时点记录的当前配置序列，**不是 Mercado Libre 权威的预算变更事件日志**，不反向推断未采集时点一定没有变更。
-- 依据当前官方 Product Ads 阅读文档，未发现/未文档化专用预算变更历史读取端点（此为非权威描述，不断言平台绝对不存在）；官方当前文档直链：https://developers.mercadolibre.cl/es_ar/atributos-y-variaciones/product-ads-para-catalogo-y-user-products-lectura
+- 依据当前官方 Product Ads 阅读文档，未发现/未文档化专用预算变更历史读取端点（此为非权威描述，不断言平台绝对不存在）。官方当前文档直链（页面标注更新于 2026-07-06）：[Product Ads for Catalog and User Products - Lectura](https://developers.mercadolibre.cl/es_ar/atributos-y-variaciones/product-ads-para-catalogo-y-user-products-lectura)
 
 ### 基本用法
 

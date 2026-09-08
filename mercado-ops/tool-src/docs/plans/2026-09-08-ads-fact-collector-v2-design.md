@@ -88,10 +88,9 @@ collector_errors
 - 依据当前官方 Product Ads 阅读文档，collector 设计**未发现/未文档化**专门的预算变更历史（budget change history）读取端点。
 - 这是对当前公开文档的事实描述，**不断言平台绝对不存在**该类能力；若后续官方文档或账号侧出现该类端点，应作为独立的配置/审计事实来源另行设计与验收。
 
-官方当前文档直链（本土卖家 Product Ads 阅读）：
+官方当前文档直链（Product Ads 阅读，页面标注更新于 2026-07-06）：
 
 - https://developers.mercadolibre.cl/es_ar/atributos-y-variaciones/product-ads-para-catalogo-y-user-products-lectura
-- https://developers.mercadolibre.cl/es_ar/publica-productos/product-ads-para-catalogo-y-user-products-lectura（同一主题的地区路由页面）
 
 ## 错误与状态
 
