@@ -1133,3 +1133,169 @@ def test_fixture_media_unknown_state_forbids_auto_retry_and_reconcile_text() -> 
             assert resp.json()["data"]["plan"]["status"] == "confirmed"
     finally:
         comp.close()
+
+
+# ====================== 真实 fixture 媒体准备闭环（真实 ChannelMediaPreparationService）
+
+
+def build_real_app() -> tuple[Any, Any]:
+    """用真实 fixture 整组（``channel_bundle`` 已注入真实 media_preparation）建 app。
+
+    与 ``build_composition_app``（注入测试用 fake ``CompositionMediaPreparation``）
+    不同：本 helper 走 ``fixture.build_fixture_app``，直接消费 ``ChannelFixtureComposition``
+    自带的真实 ``ChannelMediaPreparationService`` + 确定性内存 repo + 合成 uploader。
+    """
+    comp = fixture.build_fixture_composition()
+    app = fixture.build_fixture_app(comp)
+    return comp, app
+
+
+def test_real_fixture_media_prep_wired_confirmed_ready_draft_missing_and_constructible() -> None:
+    """真实媒体准备链接线：build_fixture_app 可启动；confirmed 种子 READY、draft MISSING。"""
+    from commerce_ops.application.channel.media_preparation_service import (
+        ChannelMediaPreparationService as RealMediaPreparationService,
+    )
+
+    comp, app = build_real_app()
+    try:
+        prep = comp.media_preparation
+        assert isinstance(prep, RealMediaPreparationService)
+        assert isinstance(comp.channel_bundle().media_preparation, RealMediaPreparationService)
+        # 既有 confirmed 种子计划经预置 READY 状态可继续创建（未绕过硬门禁：
+        # inspect 照常读回 overall_ready）。
+        ok = comp.store.get_plan(PLAN_ML_OK)
+        assert ok is not None
+        st_ok = prep.inspect(ok)
+        assert st_ok.overall_ready is True and st_ok.ready == st_ok.total > 0
+        assert st_ok.missing == st_ok.pending == st_ok.failed == st_ok.unknown == 0
+        # 草稿（非 stale）未预置 → 初始 MISSING。
+        draft = comp.store.get_plan(PLAN_ML_DRAFT)
+        assert draft is not None
+        st_draft = prep.inspect(draft)
+        assert st_draft.overall_ready is False
+        assert st_draft.missing > 0 and st_draft.ready == 0
+        # build_fixture_app 用真实整组可启动；媒体页面/API 可用。
+        with client_for(app, "alice") as client:
+            assert client.get("/channel").status_code == 200
+            assert client.get("/api/v1/channel/overview").status_code == 200
+        # 公开响应只含安全计数，不含内部 mapping/sha/media_id/url/路径。
+        with client_for(app, "alice") as client:
+            data = client.get(
+                f"/api/v1/channel/plans/{PLAN_ML_DRAFT}",
+            ).json()["data"]
+            assert set(data) == {"plan", "media_preparation"}
+            block = data["media_preparation"]
+            assert set(block) == {
+                "plan_id", "source_revision_id", "channel_account_key",
+                "total", "missing", "pending", "ready", "failed", "unknown",
+                "overall_ready",
+            }
+            for token in ("sha256", "external_picture_id", "media_id",
+                          "mapping", "fxm-", "/api/", "http"):
+                assert token not in client.get(
+                    f"/api/v1/channel/plans/{PLAN_ML_DRAFT}",
+                ).text
+    finally:
+        comp.close()
+
+
+def test_real_fixture_draft_missing_then_prepare_ready_then_confirm_succeeds() -> None:
+    """真实闭环：GET 草稿初始 MISSING → confirm 被 media_not_ready 阻断（零提交）→
+    显式 POST prepare → READY → 再次 confirm 成功；确认路径绝不隐式 prepare。"""
+    comp, app = build_real_app()
+    try:
+        url = f"/api/v1/channel/plans/{PLAN_ML_DRAFT}"
+        subs_before = {s.submission_id
+                       for s in comp.store.list_submissions_for_account(ACCOUNT_ML)}
+        with client_for(app, "peter") as client:
+            # 1) 初始 MISSING。
+            data = client.get(url).json()["data"]
+            mp = data["media_preparation"]
+            assert mp["plan_id"] == PLAN_ML_DRAFT
+            assert mp["overall_ready"] is False
+            assert mp["missing"] > 0 and mp["ready"] == 0
+            # 2) READY 前 confirm → 409 media_not_ready（missing 文案引导「准备图片」）。
+            resp = client.post(
+                f"{url}/actions", json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="real-miss-1"),
+            )
+            assert resp.status_code == 409, resp.text
+            err = resp.json()["error"]
+            assert err["details"] == {
+                "field": "media", "reason": "media_not_ready", "state": "missing",
+            }
+            assert "准备图片" in err["message"]
+            # 3) 显式 prepare → READY（确认路径零 upload；仅 media/actions 触发）。
+            assert comp.media_uploader.uploads == []
+            resp = client.post(
+                f"{url}/media/actions", json={"action": "prepare"},
+                headers=write_headers(app, "peter", idempotency="real-prep-1"),
+            )
+            assert resp.status_code == 200, resp.text
+            mp2 = resp.json()["data"]["media_preparation"]
+            assert mp2["overall_ready"] is True and mp2["ready"] == mp2["total"]
+            assert comp.media_uploader.uploads  # 显式 prepare 触发了真实服务上传。
+            # 4) GET 刷新读回同一内存 repo → READY。
+            mp3 = client.get(url).json()["data"]["media_preparation"]
+            assert mp3["overall_ready"] is True
+            # 5) READY 后 confirm → 成功（确认本身不再触发 prepare/upload）。
+            uploads_after = list(comp.media_uploader.uploads)
+            resp = client.post(
+                f"{url}/actions", json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="real-confirm-1"),
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["data"]["plan"]["status"] == "confirmed"
+            assert comp.media_uploader.uploads == uploads_after
+        # 阻断期间未产生任何新 Submission（真实 store 复核）。
+        assert len(comp.store.list_submissions_for_account(ACCOUNT_ML)) == len(
+            subs_before) + 1  # 仅 READY 后那次 confirm 产生新 Submission。
+    finally:
+        comp.close()
+
+
+def test_real_fixture_unknown_state_manual_reconcile_and_zero_auto_retry() -> None:
+    """真实 UNKNOWN（测试专用配置）：固定中文人工对账提示、零自动重试、不产生提交。"""
+    comp, app = build_real_app()
+    try:
+        # 仅测试专用显式方式：把一个草稿计划的素材内容配置为 UNKNOWN。
+        comp.set_media_unknown(fixture.PLAN_PARIS_DRAFT)
+        url = f"/api/v1/channel/plans/{fixture.PLAN_PARIS_DRAFT}"
+        subs_before = {s.submission_id
+                       for s in comp.store.list_submissions_for_account(ACCOUNT_PARIS)}
+        with client_for(app, "peter") as client:
+            data = client.get(url).json()["data"]
+            mp = data["media_preparation"]
+            assert mp["overall_ready"] is False
+            assert mp["unknown"] > 0 and mp["missing"] == 0
+            # confirm → 409 media_not_ready unknown：文案要求人工与渠道核对、禁止自动重试。
+            resp = client.post(
+                f"{url}/actions", json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="real-unk-confirm"),
+            )
+            assert resp.status_code == 409, resp.text
+            err = resp.json()["error"]
+            assert err["details"]["reason"] == "media_not_ready"
+            assert err["details"]["state"] == "unknown"
+            for token in ("人工", "核对", "自动重试"):
+                assert token in err["message"]
+            # 显式 prepare 零自动重试：真实服务 claim 命中 UNKNOWN → 稳定 conflict。
+            resp = client.post(
+                f"{url}/media/actions", json={"action": "prepare"},
+                headers=write_headers(app, "peter", idempotency="real-unk-prepare"),
+            )
+            assert resp.status_code == 409, resp.text
+            assert resp.json()["error"]["code"] == "conflict"
+            # 状态保持 UNKNOWN（未被 prepare 自动改写）。
+            assert client.get(url).json()["data"]["media_preparation"]["unknown"] > 0
+            # 公开响应不含内部 token（mapping/sha/media_id/url/路径）。
+            text = client.get(url).text
+            for token in ("sha256", "mapping", "media_id", "external_picture_id",
+                          "fxm-", "/api/"):
+                assert token not in text
+        # 全程零自动重试：不产生任何 Submission/Job。
+        subs_after = {s.submission_id
+                      for s in comp.store.list_submissions_for_account(ACCOUNT_PARIS)}
+        assert subs_after == subs_before
+    finally:
+        comp.close()

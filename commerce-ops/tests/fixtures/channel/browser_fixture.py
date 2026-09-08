@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import hashlib
 import os
 import shutil
 import sys
@@ -105,14 +106,28 @@ from commerce_ops.application.channel.plan_checks import (  # noqa: E402
     ChannelPlanChecksService,
     HeroCheckResult,
 )
+from commerce_ops.application.channel.media_preparation import (  # noqa: E402
+    ChannelMediaUploadRecord,
+    MediaRole,
+    MediaUploadOutcome,
+    PlanMediaAssetRef,
+    PlanMediaSelection,
+    UploadStatus,
+    build_media_selection,
+)
+from commerce_ops.application.channel.media_preparation_service import (  # noqa: E402
+    ChannelMediaPreparationService,
+)
 from commerce_ops.application.channel.services import (  # noqa: E402
     ChannelCommandService,
     ChannelQueryService,
     PlanConfirmResult,
 )
 from commerce_ops.application.contracts import (  # noqa: E402
+    ConflictError,
     ExecutionContext,
     InvalidArgumentError,
+    InvalidStateError,
     NotFoundError,
     PermissionDeniedError,
     Role,
@@ -618,6 +633,205 @@ class FixturePayloadComposer:
 
 
 # ---------------------------------------------------------------------------
+# S7-01o 渠道图片准备真实链（真实 ChannelMediaPreparationService + 内存 repo）
+# ---------------------------------------------------------------------------
+# （仅供测试 / 真实浏览器验收；不读取文件、不联网、不访问凭证。）
+#
+# ``ChannelFixtureComposition`` 注入**真实** ``ChannelMediaPreparationService``
+# （S7-01g4），后端携带：
+#   - ``FixtureMediaSelectionResolver``（PlanMediaSelectionResolver）：从每个
+#     ListingPlan.members 确定性派生完整媒体选择（每 SKU 一张 hero + 一张
+#     detail），不读取磁盘媒体 / hero 版本清单；
+#   - ``FixtureMediaUploadRepository``（ChannelMediaUploadRepository）：确定性的
+#     内存 claim/settle/find_ready/find_content 实现（(channel_account_key,
+#     sha256) 内容键；FAILED/UNKNOWN 命中 claim → ``ConflictError`` 禁止自动重试）；
+#   - ``FixtureMediaUploader``（ChannelMediaUploader）：合成 fake，把每个媒体
+#     直接推进 READY（不读文件 / 不联网 / 无凭证）。
+# 确认前 Web ``POST .../media/actions {prepare}`` 的显式上传走真实服务；seed 的
+# confirmed 计划以**预置 READY 状态**继续创建（不绕过 Web / 编译硬门禁 ——
+# confirm 的只读 inspect 与编译层照常读取本 repo 判定 overall_ready）。
+
+
+def _media_content_sha256(media_id: str) -> str:
+    """内容寻址 sha256（确定性；只由合成 media_id 派生，不读取任何文件）。"""
+    return hashlib.sha256(media_id.encode("utf-8")).hexdigest()
+
+
+def _media_ref(
+    owner: str, sku: str, role: MediaRole, ordinal: int,
+) -> PlanMediaAssetRef:
+    """单个 SKU 的确定性素材引用（media_id/sha256 全合成）。
+
+    ``owner`` = 计划 ``plan_id``：每个计划的素材内容键 (account, sha256) 相互独立
+    （同一 SKU 不跨计划共享 READY），使 seed 的每个 draft 都以 MISSING 起始、可被
+    单独显式 prepare / 配置为 UNKNOWN —— fixture 仅作 UI 状态演示，不做跨计划内容
+    去重。
+    """
+    media_id = f"fxm-{owner}-{sku}-{role.value}-{ordinal}"
+    return PlanMediaAssetRef(
+        internal_sku=sku,
+        media_id=media_id,
+        sha256=_media_content_sha256(media_id),
+        role=role,
+        ordinal=ordinal,
+    )
+
+
+def _selection_assets(plan: ListingPlan) -> tuple[PlanMediaAssetRef, ...]:
+    """为计划生成 canonical 选择（每 SKU 一张 hero[0] + 一张 detail[0]，按计划隔离）。"""
+    return tuple(
+        _media_ref(plan.plan_id, member.internal_sku, role, ordinal)
+        for member in plan.members
+        for role, ordinal in ((MediaRole.HERO, 0), (MediaRole.DETAIL, 0))
+    )
+
+
+def _media_external_picture_id(media_id: str) -> str:
+    """合成安全外部 picture id（READY 记录/uploader 共用；只含合成 token）。"""
+    return f"fxm-pic-{media_id}"
+
+
+class FixtureMediaSelectionResolver:
+    """确定性 PlanMediaSelectionResolver：从计划 members 派生完整媒体选择。
+
+    不读取 hero / Revision 媒体清单或任何文件；只按成员 SKU 生成一张 hero + 一张
+    detail 引用（media_id / sha256 全为合成、确定性、与计划身份无关）。返回的选择
+    覆盖每个 member（缺失/覆盖漂移由 ``build_media_selection`` 稳定阻断），供真实
+    ``ChannelMediaPreparationService`` 消费。
+    """
+
+    def resolve_media_selection(self, plan: ListingPlan) -> PlanMediaSelection:
+        if not isinstance(plan, ListingPlan):
+            raise InvalidArgumentError(
+                "plan must be a ListingPlan",
+                details={"field": "plan", "reason": "invalid_type"},
+            )
+        return build_media_selection(
+            plan=plan, assets=_selection_assets(plan),
+        )
+
+
+class FixtureMediaUploadRepository:
+    """确定性内存 ChannelMediaUploadRepository（仅测试；零文件 / 零 SQLite）。
+
+    内容键 = ``(channel_account_key, sha256)``；claim 原子 CAS、settle CAS 落终态、
+    find_ready READY 特化、find_content 任意状态只读。语义与 S7-01g2 冻结合同一致：
+    FAILED / UNKNOWN 命中 claim → ``ConflictError``（禁止自动重试）。时间取自注入
+    时钟（每次读取推进一次，保持 seed 确定性）。
+    """
+
+    def __init__(self, clock: Callable[[], datetime]) -> None:
+        self._clock = clock
+        self._records: dict[tuple[str, str], ChannelMediaUploadRecord] = {}
+        self._by_upload_id: dict[str, tuple[str, str]] = {}
+
+    # -- 只读 -------------------------------------------------------------
+
+    def find_ready(
+        self, *, channel_account_key: str, sha256: str,
+    ) -> ChannelMediaUploadRecord | None:
+        record = self.find_content(
+            channel_account_key=channel_account_key, sha256=sha256,
+        )
+        if record is not None and record.status is UploadStatus.READY:
+            return record
+        return None
+
+    def find_content(
+        self, *, channel_account_key: str, sha256: str,
+    ) -> ChannelMediaUploadRecord | None:
+        return self._records.get((channel_account_key, sha256))
+
+    # -- claim（IO 前原子 CAS；内容键去重 / 复用 / 自动重试拒绝） -------------
+
+    def claim(
+        self, *, upload_id: str, channel_account_key: str,
+        media_id: str, sha256: str,
+    ) -> ChannelMediaUploadRecord:
+        key = (channel_account_key, sha256)
+        existing = self._records.get(key)
+        if existing is None:
+            record = ChannelMediaUploadRecord(
+                upload_id=upload_id,
+                channel_account_key=channel_account_key,
+                media_id=media_id,
+                sha256=sha256,
+                status=UploadStatus.PENDING,
+                created_at=self._clock(),
+                updated_at=self._clock(),
+            )
+            self._records[key] = record
+            self._by_upload_id[upload_id] = key
+            return record
+        if existing.status in (UploadStatus.FAILED, UploadStatus.UNKNOWN):
+            # 可能已尝试 / 已发送：禁止自动重试，须显式人工对账后以新意图处理。
+            raise ConflictError(
+                "a channel media upload already reached a terminal non-ready state; "
+                "automatic retry is not allowed",
+                details={"field": "status", "reason": "automatic_retry_forbidden"},
+            )
+        if (
+            existing.channel_account_key != channel_account_key
+            or existing.media_id != media_id
+            or existing.sha256 != sha256
+        ):
+            raise ConflictError(
+                "a channel media upload record drifted for the same content key",
+                details={"field": "status", "reason": "content_drift"},
+            )
+        return existing  # PENDING 幂等复用；READY 缓存复用（内容相等已复核）。
+
+    # -- settle（CAS 落终态；终态等内容幂等返回原记录） -----------------------
+
+    def settle(
+        self, *, upload_id: str, status: UploadStatus,
+        external_picture_id: str | None = None, failure_kind: object = None,
+    ) -> ChannelMediaUploadRecord:
+        key = self._by_upload_id.get(upload_id)
+        if key is None:
+            raise NotFoundError(
+                "a channel media upload record was not found for settle",
+                details={"field": "upload_id", "reason": "upload_record_not_found"},
+            )
+        existing = self._records[key]
+        if status is UploadStatus.READY:
+            updated = existing.mark_ready(
+                external_picture_id=external_picture_id, at=self._clock(),
+            )
+        elif status is UploadStatus.FAILED:
+            updated = existing.mark_failed(kind=failure_kind, at=self._clock())
+        elif status is UploadStatus.UNKNOWN:
+            updated = existing.mark_unknown(at=self._clock())
+        else:
+            raise InvalidStateError(
+                "settle requires a terminal upload status",
+                details={"field": "status", "reason": "illegal_transition"},
+            )
+        self._records[key] = updated
+        return updated
+
+
+class FixtureMediaUploader:
+    """合成 ChannelMediaUploader：把每个媒体直接推进 READY（不读文件 / 不联网）。
+
+    ``upload`` 只返回 READY ``MediaUploadOutcome``（external_picture_id 为合成
+    token）；``uploads`` 记录每次调用（测试可复核显式 prepare 触发的上传次数）。
+    """
+
+    def __init__(self) -> None:
+        self.uploads: list[tuple[str, str, str]] = []
+
+    def upload(
+        self, *, channel_account_key: str, media_id: str, sha256: str,
+    ) -> MediaUploadOutcome:
+        self.uploads.append((channel_account_key, media_id, sha256))
+        return MediaUploadOutcome(
+            status=UploadStatus.READY,
+            external_picture_id=_media_external_picture_id(media_id),
+        )
+
+
+# ---------------------------------------------------------------------------
 # 媒体组受控实现（向导第 2 步：工作区 + Hero 只读；其余媒体端点拒绝）
 # ---------------------------------------------------------------------------
 
@@ -1054,6 +1268,18 @@ class ChannelFixtureComposition:
         )
         self.composer = FixturePayloadComposer()
 
+        # ---- S7-01o 真实渠道图片准备链（确定性内存 repo + 合成 fake uploader）----
+        self.media_repo = FixtureMediaUploadRepository(clock=self.clock.now)
+        self.media_resolver = FixtureMediaSelectionResolver()
+        self.media_uploader = FixtureMediaUploader()
+        self.media_preparation = ChannelMediaPreparationService(
+            resolver=self.media_resolver,
+            repository=self.media_repo,
+            uploader=self.media_uploader,
+            upload_id_factory=self._upload_id_factory,
+            clock=self.clock.now,
+        )
+
         # 媒体/向导只读（商品目录内存视图；channel 实体不在媒体侧）。
         self.products = _products_view()
         self.heroes = {
@@ -1108,13 +1334,13 @@ class ChannelFixtureComposition:
         mk(PLAN_ML_OK, PRODUCT_ROJAS, REVISION_ROJAS, ml_calzas,
            (_member(SKU_STD, 15990), _member(SKU_ROJ, 16990, 1)), (HERO_ML_1,))
         driver.register_publish_behavior(PLAN_ML_OK, "ok")
-        driver.confirm(PLAN_ML_OK)
+        self._confirm_seed(PLAN_ML_OK)
         assert driver.worker_drain(1) == 1
         # P2 live-fail：发布成功（外部 ID 已回填）但随后实时读取失败 → stale 演示。
         mk(PLAN_ML_LIVEFAIL, PRODUCT_ROJAS, REVISION_ROJAS, ml_calzas,
            (_member(SKU_STD, 15990),), (HERO_ML_1,))
         driver.register_publish_behavior(PLAN_ML_LIVEFAIL, "ok")
-        driver.confirm(PLAN_ML_LIVEFAIL)
+        self._confirm_seed(PLAN_ML_LIVEFAIL)
         assert driver.worker_drain(1) == 1
         livefail_listing = store.get_listing(ACCOUNT_ML, f"lst-{PLAN_ML_LIVEFAIL}")
         assert livefail_listing is not None and livefail_listing.external_listing_id
@@ -1134,19 +1360,19 @@ class ChannelFixtureComposition:
         mk(PLAN_ML_FAIL, PRODUCT_ROJAS, REVISION_ROJAS, ml_calzas,
            (_member(SKU_ROJ, 16990, 1),), (HERO_ML_1,))
         driver.register_publish_behavior(PLAN_ML_FAIL, "classified")
-        driver.confirm(PLAN_ML_FAIL)
+        self._confirm_seed(PLAN_ML_FAIL)
         assert driver.worker_drain(1) == 1
         # P4 unknown：Worker 不确定传输 → Submission UNKNOWN（只读对账入口）。
         mk(PLAN_ML_UNKNOWN, PRODUCT_ROJAS, REVISION_ROJAS, ml_calzas,
            (_member(SKU_STD, 15990),), (HERO_ML_1,))
         driver.register_publish_behavior(PLAN_ML_UNKNOWN, "transport")
-        driver.confirm(PLAN_ML_UNKNOWN)
+        self._confirm_seed(PLAN_ML_UNKNOWN)
         assert driver.worker_drain(1) == 1
         # P5 blocked（polera；SKU_NEG 可用 0）：Worker 发送前门禁 → BLOCKED 库存不足。
         mk(PLAN_ML_BLOCKED, PRODUCT_NEGRA, REVISION_NEGRA, ml_polera,
            (_member(SKU_NEG, 9900, 1),), (HERO_ML_2,))
         driver.register_publish_behavior(PLAN_ML_BLOCKED, "ok")  # 门禁应拦截、不发
-        driver.confirm(PLAN_ML_BLOCKED)
+        self._confirm_seed(PLAN_ML_BLOCKED)
         assert driver.worker_drain(1) == 1
         # P6 draft（向导恢复）+ negra draft（确认时 checks_failed 演示）。
         mk(PLAN_ML_DRAFT, PRODUCT_ROJAS, REVISION_ROJAS, ml_calzas,
@@ -1161,7 +1387,7 @@ class ChannelFixtureComposition:
             (HERO_PARIS_1,), PARIS_VERSION,
         )
         driver.register_publish_behavior(PLAN_PARIS_OK, "ok")
-        driver.confirm(PLAN_PARIS_OK)
+        self._confirm_seed(PLAN_PARIS_OK)
         assert driver.worker_drain(1) == 1
         driver.plan_draft(
             PLAN_PARIS_DRAFT, ACCOUNT_PARIS, PRODUCT_ROJAS, REVISION_ROJAS,
@@ -1182,6 +1408,7 @@ class ChannelFixtureComposition:
             plan_checks=self.plan_checks,
             payload_composer=self.composer,
             ai=self.ai,
+            media_preparation=self.media_preparation,
             clock=self.clock,
         )
 
@@ -1195,6 +1422,83 @@ class ChannelFixtureComposition:
             hero_mutation=self.unused_media,
             workspace_query=self.media_workspace_query,
         )
+
+    # ---- S7-01o 媒体准备 helper（seed 预置 / 测试专用 UNKNOWN） -------------
+
+    def ensure_media_ready(self, plan_id: str) -> None:
+        """把指定计划的全部素材内容预置为 READY（幂等；只落合法终态）。
+
+        供 seed 的 confirmed 计划继续创建与浏览器验收复用；等价一个合法上传已把
+        媒体推进 READY（不经确认链、不绕过 Web/编译硬门禁 —— inspect/compile
+        仍照常读回本内存 repo 判定 overall_ready）。
+        """
+        self._provision_media(plan_id, UploadStatus.READY)
+
+    def set_media_unknown(self, plan_id: str) -> None:
+        """**仅测试专用**：把一个草稿计划的全部素材内容显式配置为 UNKNOWN。
+
+        供真实浏览器验证固定中文人工对账提示与「禁止自动重试」：此后 confirm 被
+        只读 inspect 的 ``media_not_ready``/unknown 稳定阻断；Web ``prepare`` 经
+        真实服务 claim 命中 UNKNOWN → ``ConflictError`` 拒绝（零自动重试）。本
+        方法不属于任何 Web/CLI/Worker 入口，只能由测试/验收脚本显式调用，不得用
+        于绕过门禁。
+        """
+        self._provision_media(plan_id, UploadStatus.UNKNOWN)
+
+    def _provision_media(self, plan_id: str, status: UploadStatus) -> None:
+        """把计划 media selection 的每个唯一内容经 repo claim → settle 落为终态。
+
+        只操作注入内存 repository（零文件/网络/凭证），不调用
+        ``ChannelMediaPreparationService``。共享内容已 READY 时幂等跳过；试图把
+        已 READY 内容改写为 UNKNOWN、或命中 FAILED/UNKNOWN 一律由 repo 的稳定
+        ``ConflictError`` 阻断（禁止自动重试）。
+        """
+        plan = self.store.get_plan(plan_id)
+        if plan is None:
+            raise NotFoundError(
+                "the requested plan does not exist",
+                details={"field": "plan_id", "reason": "not_found"},
+            )
+        selection = self.media_resolver.resolve_media_selection(plan)
+        account = selection.channel_account_key
+        for index, asset in enumerate(selection.assets):
+            uid = f"fxm-seed-{plan_id}-{index}"
+            claimed = self.media_repo.claim(
+                upload_id=uid, channel_account_key=account,
+                media_id=asset.media_id, sha256=asset.sha256,
+            )
+            if claimed.status is UploadStatus.READY:
+                if status is UploadStatus.READY:
+                    continue  # 内容已 READY：幂等跳过（不再重复落账）。
+                raise ConflictError(
+                    "a media content is already READY and cannot become unknown",
+                    details={"field": "status", "reason": "terminal_immutable"},
+                )
+            if claimed.upload_id != uid:
+                continue  # 既有 PENDING（非本次 claim）：不盲目改写，交由编译层稳定阻断。
+            if status is UploadStatus.READY:
+                self.media_repo.settle(
+                    upload_id=uid, status=UploadStatus.READY,
+                    external_picture_id=_media_external_picture_id(asset.media_id),
+                )
+            elif status is UploadStatus.UNKNOWN:
+                self.media_repo.settle(upload_id=uid, status=UploadStatus.UNKNOWN)
+            else:
+                raise ValueError("provisioning requires READY or UNKNOWN terminal state")
+
+    def _confirm_seed(self, plan_id: str) -> PlanConfirmResult:
+        """seed 确认封装：先预置媒体 READY（等价合法上传已就绪）再真实命令确认。
+
+        不绕过生产硬门禁 —— confirmed 种子计划以 READY 状态存在，后续经 Web confirm
+        的只读 inspect 照常通过；draft 计划不预置，供浏览器演示「未准备 → 显式
+        prepare → READY」闭环。
+        """
+        self.ensure_media_ready(plan_id)
+        return self.seed_driver.confirm(plan_id)
+
+    @staticmethod
+    def _upload_id_factory(now: datetime) -> str:
+        return f"fxm-up-{now.strftime('%Y%m%d%H%M%S%f')}"
 
     @staticmethod
     def _ai_profile() -> ProfileSnapshot:
