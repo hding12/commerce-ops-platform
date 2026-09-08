@@ -97,6 +97,24 @@
 - ``SQLiteReconciliationRepository``（S5-02B）：``ReconciliationRepository`` Protocol
   的实现——``reconcile_evidence`` 纯追加式；同 ``reconcile_id`` 同内容重放幂等、
   异内容稳定 ``ConflictError``；``list`` 按 occurred_at/reconcile_id 升序返回。
+- ``SQLiteReallocationStore``（S5-02C，migration 12）：
+  ``application.inventory.allocation_service.ReallocationStore`` Protocol 的统一
+  SQLite 实现（Web/CLI/Worker 重分配编排的**唯一存储写面**）——九个方法各自在单
+  个 ``SQLiteDatabase.transaction``（BEGIN IMMEDIATE）内原子更新所需计划（追加
+  reallocation_plan_history + 更新缓存）、步骤命令（追加 occupancy_change_history）
+  与占用行（channel_allocations，plan-writer 指向推进历史）；直接复用
+  ``allocation_repository`` 模块级 helper（严格读、指纹、不超分配乐观 CAS），不
+  实例化任何自提交 Repository，无半状态。计划按 (plan_id, operation_id/内容) 幂等、
+  命令按 (change_id, status)+指纹幂等；身份/内容漂移与并发陈旧基行稳定
+  ``ConflictError``；增方向结果经乐观 CAS 复核总库存（越界 ``would_over_allocate``）；
+  UNKNOWN 只能经显式 reconcile 离开、FAILED/终态不再推进，冻结语义保持。discard_plan
+  先执行冻结守卫（只丢弃未启动且无命令的计划；缺失幂等；已启动/终止拒绝），再在单
+  事务内按 FK 安全顺序删除计划行；当前 schema（迁移 12 三张 plan 表均无条件
+  append-only trigger）对**已持久化**计划的删除被数据库拒绝 → 稳定
+  ``ConfigurationError``（``plan_records_immutable``，fail-closed，不假装成功），
+  删除逻辑待 guarded-delete 迁移放开后即真实生效。读回逐行复核 writer 历史/缓存/
+  静态指纹一致，损坏/篡改/未知 token/负数量 fail-closed
+  （``corrupt_stored_record``）。
 - ``SQLiteChannelAccountRepository`` / ``SQLiteChannelPriceRepository`` /
   ``SQLiteListingPlanRepository`` / ``SQLiteChannelListingRepository`` /
   ``SQLiteSubmissionRepository`` / ``SQLiteChannelJobRepository`` /
@@ -175,6 +193,7 @@ from .allocation_repository import (
     SQLiteReallocationRepository,
     SQLiteReconciliationRepository,
 )
+from .reallocation_store import SQLiteReallocationStore
 from .channel_repository import (
     SQLiteChannelAccountRepository,
     SQLiteChannelJobRepository,
@@ -207,6 +226,7 @@ __all__ = [
     "SQLiteChannelAllocationRepository",
     "SQLiteReallocationRepository",
     "SQLiteReconciliationRepository",
+    "SQLiteReallocationStore",
     "SQLiteSkuRegistryRepository",
     "SQLiteUserRepository",
     "SQLiteUserTransaction",
