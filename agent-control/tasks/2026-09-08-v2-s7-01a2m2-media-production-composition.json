@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a2m2-media-production-composition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a2m2-media-production-composition",
+  "objective": "完成 S7-01 A2 的生产 Media Web 服务组合。复用已合并的 DetailMediaPreconditionChecker、MutationExecutor、ProductCoreRevisionAdapter、MediaProductContextAdapter、PillowGalleryImageProbe、SQLite Gallery/Hero submitter 与 Runtime 单例仓库，构造完整真实 MediaApiServices；默认 web_dependencies 在未显式注入 media_services 时使用该真实 bundle，并从 media blocker 表移除已解决项。不得触碰 Intake/Inventory/Channel 组合或 CLI 命令注册。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/src/commerce_ops/cli/media_composition.py",
+    "commerce-ops/tests/test_cli_bootstrap_media.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "deploy/**",
+    "mercado-ops/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache PYTHONDONTWRITEBYTECODE=1 uv run --project commerce-ops pytest -q commerce-ops/tests/test_cli_bootstrap_media.py commerce-ops/tests/test_cli_bootstrap.py commerce-ops/tests/test_media_detail_service.py commerce-ops/tests/test_media_gallery_service.py commerce-ops/tests/test_media_hero_actions_api.py commerce-ops/tests/test_media_workspace_query_service.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "Runtime 能构造字段完整且通过既有 runtime Protocol 校验的真实 MediaApiServices，不使用 fake、None 或 unconditional allow checker。",
+    "Detail mutation 使用 DetailMediaPreconditionChecker 与现有全局锁/Revision/Journal/UoW/审计/维护门禁；Gallery/Hero/Workspace 复用同一 Runtime 数据库与文件仓库。",
+    "web_dependencies 未显式注入 media_services 时自动使用真实 bundle；显式合法注入仍可覆盖；media 不再出现在 blockers，其他三组 blocker 保持不变。",
+    "构造不读取 secrets、不启动网络、不绕过 MAINTENANCE_READ_ONLY；测试只用显式临时数据根并覆盖 create_app 媒体路由完整注册。",
+    "只提交 allowlist 文件，不读取正式数据或 secrets。"
+  ]
+}
