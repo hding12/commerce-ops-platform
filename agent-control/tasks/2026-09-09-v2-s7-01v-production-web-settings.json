@@ -1,0 +1,43 @@
+{
+  "task_id": "2026-09-09-v2-s7-01v-production-web-settings",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01v-production-web-settings",
+  "objective": "补齐可部署的生产 Web 启动配置：让 systemd 声明的 WEB_BIND 真正生效，从显式 Host allowlist 与 secrets 根内受控 CSRF 文件安全启动，并把 web serve 接入统一 CLI。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/web.py",
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/deploy_assets.py",
+    "commerce-ops/src/commerce_ops/cli/deploy.py",
+    "commerce-ops/tests/test_cli_web_serve.py",
+    "commerce-ops/tests/test_cli_default_registration.py",
+    "commerce-ops/tests/test_deploy_assets.py",
+    "commerce-ops/tests/test_cli_deploy.py",
+    "deploy/commerce-ops/env/commerce-ops.env.template",
+    "deploy/commerce-ops/README.md"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "deploy/commerce-ops/units/**",
+    "deploy/commerce-ops/caddy/**",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_cli_web_serve.py commerce-ops/tests/test_cli_default_registration.py commerce-ops/tests/test_deploy_assets.py commerce-ops/tests/test_cli_deploy.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "默认 commerce-ops CLI 注册 web 命令，但 import、--help 与 --version 仍零 env/文件/网络副作用；worker 与 system enable-writes 仍不在本任务注册。",
+    "web serve 实际分派时才从同一 environ 解析 WEB_BIND 与新增 WEB_ALLOWED_HOSTS；WEB_BIND 只允许既有回环地址与合法端口，显式 CLI --host/--port 可覆盖相应环境值；缺失/非法 Host allowlist 稳定 configuration_error，Host 需支持域名、IPv4、方括号 IPv6及可选端口并拒绝控制字符、scheme、path、query、fragment、通配符和重复歧义。",
+    "生产默认 CSRF provider 只读取 <COMMERCE_OPS_SECRETS_ROOT>/web/csrf.secret；必须 lstat 为非符号链接普通文件、内容达到既有安全最小长度、权限不允许组写/其它读写，错误安全且不回显路径或内容。显式测试注入 csrf_secret/provider 时注入优先且不读文件。",
+    "deploy install/apply 在 root 门禁内对 CSRF 文件执行幂等原子 ensure：不存在时使用 Python secrets 生成高熵值，经同目录临时文件+fsync+rename 落盘为 root:commerce-ops 0640；已存在且安全时绝不轮换，符号链接、目录、弱权限、短内容或写入失败均 fail-closed，不读取/输出内容。dry-run 不创建文件。",
+    "部署 env 模板和 EnvConfig 冻结键集加入 WEB_ALLOWED_HOSTS，文档明确填写公网域名/IP及带端口 Host（HTTP 8080 示例同时包含 example.com 与 example.com:8080）；WEB_BIND 定制值与 systemd web serve 实际监听一致。",
+    "不改变 Caddy 80/443 边界、不启用 TLS、不修改生产写门禁、不装配尚未完成的 intake/channel 服务；只提交 allowlist 文件，测试使用临时根，不读取真实 secrets、正式运行态或网络。"
+  ]
+}
