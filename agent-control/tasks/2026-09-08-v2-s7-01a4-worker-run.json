@@ -1,0 +1,40 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a4-worker-run",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a4-worker-run",
+  "objective": "实现冻结合同中的 commerce-ops worker run 进程叶：同一数据根单实例、启动恢复、维护只读时不领取写 Job、轮询与 --once、SIGTERM/SIGINT 优雅停止。只封装既有 ChannelWorker 执行环和可注入生产 worker factory，不重写 Job/租约/UNKNOWN 语义；该任务不修改共享 CLI 注册器。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/worker.py",
+    "commerce-ops/tests/test_cli_worker_run.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "deploy/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_cli_worker_run.py commerce-ops/tests/test_channel_worker.py commerce-ops/tests/test_cli_bootstrap.py commerce-ops/tests/test_cli_main.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "导出 NAME/HELP/configure/dispatch 或 make_command，命令面严格为 worker run [--poll-seconds N] [--once]；默认 poll 2 秒，非有限正数/未知参数用法错误退出 2；导入、注册、帮助零 env/文件/线程副作用。",
+    "实际 run 才解析并初始化 Runtime，执行一次 recovery_service.recover，再从显式窄 worker_factory(Runtime.worker_bundle()) 构造真实既有执行环；缺少生产 worker 组合时稳定 configuration_error，禁止 fake 或空成功。",
+    "同一真实数据根只允许一个进程：使用 db 受管目录内独立 worker-process.lock 的非阻塞 POSIX flock，第二实例稳定退出 1；锁路径受 DataPaths 边界/符号链接防护约束，绝不复用或长期占有 mutation 全局写锁，退出和异常均释放。",
+    "每次领取前读取持久 system runtime state；maintenance_read_only 时不得调用 ChannelWorker.run_once，不得领取任何渠道写 Job，只等待/响应停止；write_enabled 才调用既有 run_once。--once 在只读下零领取后成功退出，在可写下最多调用一次。不得自动 enable-writes、自动重试或更改 UNKNOWN 语义。",
+    "SIGTERM/SIGINT 设置停止标记并停止领取新 Job；当前 run_once 返回后退出，finally 释放单实例锁并恢复进程 signal handler。轮询 sleep/clock/signal 安装可注入；日志只输出固定安全状态，不含路径、凭证、payload 或原始异常。",
+    "测试使用临时根、合成 worker/gate/state 和无等待 sleeper，覆盖帮助零副作用、参数边界、坏 env、启动恢复顺序、单实例冲突、只读零领取、可写一次/循环、停止、worker 异常锁释放及安全错误面；不调用真实渠道、凭证或正式运行态。"
+  ]
+}

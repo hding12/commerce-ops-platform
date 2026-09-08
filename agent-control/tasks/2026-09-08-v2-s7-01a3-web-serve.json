@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a3-web-serve",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a3-web-serve",
+  "objective": "实现冻结合同中的 commerce-ops web serve 进程叶：只允许回环地址，实际执行时才解析并初始化 Runtime、执行启动恢复、构造完整 ASGI app，并以 uvicorn 单进程运行；提供窄的 app/runtime/server 工厂注入面，使生产组合尚未齐备时明确 fail-closed，测试不启动真实外网。该任务不修改共享 CLI 注册器，后续由独立接线任务注册。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/web.py",
+    "commerce-ops/tests/test_cli_web_serve.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "deploy/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_cli_web_serve.py commerce-ops/tests/test_cli_bootstrap.py commerce-ops/tests/test_cli_main.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "导出 NAME/HELP/configure/dispatch 或 make_command，命令面严格为 web serve [--host 127.0.0.1] [--port 8000]；只允许 127.0.0.1 与 ::1，0.0.0.0、主机名、非法端口由 argparse/稳定受控错误拒绝，退出码对齐根 CLI。",
+    "导入、注册、根/子命令帮助零 env/文件/网络副作用；只有 serve handler 才 resolve_config、显式 initialize_runtime/open_runtime、执行一次既有 recovery_service.recover，并构建 app。不得自动迁移既有落后 DB、不得 enable-writes。",
+    "ASGI app 只经 commerce_ops.web.create_app 与 Runtime.web_dependencies 的完整真实服务组构造；csrf secret/allowed hosts/trusted proxy/clock/app 服务组合必须来自显式窄配置或工厂。缺少完整 intake/channel/CSRF 生产依赖时稳定 configuration_error，禁止 fake、固定 secret、弱默认或静默关闭服务组。",
+    "uvicorn 仅惰性导入，固定单进程，不暴露 workers/reload/public bind；server runner 可注入供测试，SIGINT/SIGTERM 正常退出语义与 0/130/143 合同兼容，异常输出不得泄漏路径、secret、token、payload 或 traceback。",
+    "测试使用显式临时 data/secrets 根与合成依赖，覆盖帮助零副作用、默认值、IPv4/IPv6 回环、非回环拒绝、坏 env、恢复先于 app、完整依赖传递、uvicorn 单进程参数、服务构造 blocker 和安全错误面；不访问真实数据、凭证或网络。"
+  ]
+}
