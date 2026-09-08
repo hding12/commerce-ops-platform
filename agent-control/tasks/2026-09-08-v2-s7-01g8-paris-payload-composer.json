@@ -1,0 +1,29 @@
+{
+  "task_id": "2026-09-08-v2-s7-01g8-paris-payload-composer",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01g8-paris-payload-composer",
+  "objective": "实现 Paris/Cencosud 发布 payload 的确定性 composer：只消费已确认 ListingPlan 冻结快照、显式 CLP 价格库存和 READY ExternalPictureMapping，输出既有 Paris v2 Adapter 可发送的 FrozenPayload；不联网、不上传、不实时重读商品。若 Paris Adapter 客观要求图片 URL 而非外部 picture id，必须稳定 blocker，不得用本地/公开假 URL 绕过。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/paris_payload.py",
+    "commerce-ops/tests/test_paris_payload_composer.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/__init__.py",
+    "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/cli/**", "commerce-ops/src/commerce_ops/web/**",
+    "mercado-ops/**", "paris-ops/**", "product-core/**", "product-ingest/**",
+    "workspace/**", "plans/**", "AGENTS.md", "**/.env", "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:paris-ops/tool-src/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_paris_payload_composer.py commerce-ops/tests/test_channel_media_preparation_contracts.py paris-ops/tool-src/tests/test_v2_adapter.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先核对 Paris v2 Adapter 的真实 publish payload/schema 与既有测试 fixture；只输出 Adapter 支持字段，不复制网络/错误归一逻辑。",
+    "仅接受 status=CONFIRMED、channel=paris、非 stale 且 plan/source/account/媒体映射一致；每个 member 的价格为正整数 CLP、库存由显式 publish_quantity，seller SKU 不含空格。",
+    "保持已冻结组合模式与图片顺序；若 Paris 当前 API 合同不能消费 external picture id，返回明确 configuration/invalid-state blocker 并以反例测试固定，绝不使用本地路径、内部 media_id、测试 URL 或未上传公共 URL。",
+    "可生成时输出 canonical FrozenPayload 与稳定 schema/hash，重复输入幂等；任何字段缺失、漂移或不支持组合 fail-closed，不返回部分 payload。",
+    "测试覆盖支持路径或精确 blocker、两种 ListingMode、CLP/库存边界、图片顺序、漂移、重复确定性；纯内存、无网络。"
+  ]
+}

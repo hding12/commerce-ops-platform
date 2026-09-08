@@ -1,0 +1,29 @@
+{
+  "task_id": "2026-09-08-v2-s7-01g5-media-selection-resolver",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01g5-media-selection-resolver",
+  "objective": "实现 PlanMediaSelectionResolver 的真实 product-core/Files 适配：按 ListingPlan 冻结的 source_revision_id、hero_version_refs 与 member SKU 解析每个变体一张主图和独立有序详情图，输出 media_id+sha256 的不可变选择；只读、不上传、不改任何商品数据。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/product_core/channel_media_selection.py",
+    "commerce-ops/tests/test_channel_media_selection_adapter.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/adapters/product_core/__init__.py",
+    "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/cli/**", "commerce-ops/src/commerce_ops/web/**",
+    "mercado-ops/**", "paris-ops/**", "product-core/**", "product-ingest/**",
+    "workspace/**", "plans/**", "AGENTS.md", "**/.env", "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_media_selection_adapter.py commerce-ops/tests/test_channel_media_preparation_contracts.py commerce-ops/tests/test_product_core_revision_adapter.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先复用现有 Revision/Hero/Gallery/MediaManifest 只读 Port 与 codec，不解析网页、不猜图片、不从目录名推断 SKU；所有依赖显式注入，导入/构造零文件 IO。",
+    "每个 plan member 仅使用该 member 对应 hero_version_ref 选择的一张主图；详情图来自 source_revision 冻结的该 Variant 独立有序列表，同一媒体允许跨 Variant 复用绑定；顺序 hero ordinal 0、detail 从 0 递增。",
+    "严格核对 plan product/source revision、hero version product/style/variant/SKU、媒体清单、blob sha256 与引用归属；缺失、重复、漂移、未批准版本、少于 1 主图或 1 详情图稳定 fail-closed，不返回部分 selection。",
+    "不读取原图 bytes、不写数据库/Files、不访问渠道；错误与 repr 不含本地路径或商品自由文本。",
+    "测试使用临时/合成只读仓库覆盖多 style/variant、每变体独立详情顺序、共享媒体、错误归属、revision/hero/hash 漂移、缺图和确定性重复调用。"
+  ]
+}

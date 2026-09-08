@@ -1,0 +1,29 @@
+{
+  "task_id": "2026-09-08-v2-s7-01g7-mercado-payload-composer",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01g7-mercado-payload-composer",
+  "objective": "实现 Mercado Libre 发布 payload 的确定性 composer：只消费已确认 ListingPlan 冻结快照、用户/确定性产生的 CLP 价格库存和 READY ExternalPictureMapping，输出既有 Mercado v2 Adapter 可发送的 FrozenPayload；不得联网、上传图片、实时重读商品或让 AI 决定价格库存发布。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/mercado_payload.py",
+    "commerce-ops/tests/test_mercado_payload_composer.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/__init__.py",
+    "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/cli/**", "commerce-ops/src/commerce_ops/web/**",
+    "mercado-ops/**", "paris-ops/**", "product-core/**", "product-ingest/**",
+    "workspace/**", "plans/**", "AGENTS.md", "**/.env", "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_mercado_payload_composer.py commerce-ops/tests/test_channel_media_preparation_contracts.py mercado-ops/tool-src/tests/test_v2_adapter.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先核对 Mercado v2 adapter 真实 publish payload 契约与既有实测文档/fixture；composer 不改 Adapter，不发明未支持字段，schema version 使用稳定 mercado.publish.v1。",
+    "仅接受 status=CONFIRMED、channel=mercado_libre、非 stale 且 plan/source/account 与 ExternalPictureMapping 完全一致；每个 member 必须有正整数 CLP 价格、明确 publish_quantity、seller SKU、1 hero+>=1 detail 的外部 picture id。",
+    "单 listing/multi-variation 两种 ListingMode 均确定性生成；标题、描述、category、attributes、listing_type 等只来自冻结 plan/account snapshot；价格、库存仅来自显式确定性输入，AI 无入口。",
+    "输出 canonical FrozenPayload 与 hash 稳定；输入顺序变化不影响规范字段，图片保持 hero-first/detail ordinal；缺失/漂移/重复/不支持组合稳定 fail-closed，不返回半成品。",
+    "测试覆盖两个模式、多变体、多图顺序、CLP、无品牌/GTIN 缺失表达、重复调用 hash、价格库存边界和所有关键漂移；纯内存、无网络。"
+  ]
+}

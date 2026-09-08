@@ -1,0 +1,30 @@
+{
+  "task_id": "2026-09-08-v2-s7-01g4-channel-media-service",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01g4-channel-media-service",
+  "objective": "实现确认前显式执行的渠道图片准备 Application Service：解析 ListingPlan 媒体，按账号+hash 复用 READY；否则先 claim、锁外恰好上传一次、再 settle 终态；最终只在全部 READY 时返回 ExternalPictureMapping。不得把上传塞进确认或发布发送链，不自动重试 UNKNOWN。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/media_preparation_service.py",
+    "commerce-ops/tests/test_channel_media_preparation_service.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/__init__.py",
+    "commerce-ops/src/commerce_ops/application/channel/media_preparation.py",
+    "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/adapters/**",
+    "mercado-ops/**", "paris-ops/**", "product-core/**", "product-ingest/**",
+    "workspace/**", "plans/**", "AGENTS.md", "**/.env", "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_media_preparation_service.py commerce-ops/tests/test_channel_media_preparation_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "服务只依赖 PlanMediaSelectionResolver、ChannelMediaUploadRepository、ChannelMediaUploader、ID/clock 窄注入；构造与 repr 零 IO 且不暴露路径/凭证。",
+    "prepare(plan) 先解析完整 selection；每个唯一账号+sha 先 find_ready，命中即复用；未命中 claim，只有本次新建 PENDING 才允许上传。既有 PENDING、FAILED、UNKNOWN 均阻断，绝不盲目重发。",
+    "上传调用发生在 repository claim/settle 事务之外，且每个未缓存 hash 恰好一次；MediaUploadOutcome 终态精确 settle，上传抛不确定传输时必须安全落 UNKNOWN；确定性失败按固定 FAILED 分类。无法可靠分类时 UNKNOWN。",
+    "所有素材处理完成后调用纯 compile_external_picture_mapping；任一素材非 READY 不返回部分映射。重复 prepare 在 READY 缓存下零上传并返回相同映射。",
+    "测试覆盖多 SKU、同 hash 去重、READY 缓存、双请求竞争、PENDING/FAILED/UNKNOWN、上传 READY/FAILED/UNKNOWN/异常、settle 冲突、无部分结果与重复幂等；只用内存 fake Ports，不访问网络/文件。"
+  ]
+}

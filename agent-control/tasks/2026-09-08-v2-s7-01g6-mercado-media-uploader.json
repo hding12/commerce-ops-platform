@@ -1,0 +1,29 @@
+{
+  "task_id": "2026-09-08-v2-s7-01g6-mercado-media-uploader",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01g6-mercado-media-uploader",
+  "objective": "实现 ChannelMediaUploader 的 Mercado Libre 真实适配：从显式账号解析器取得 active Mercado account 与 credential_ref，从不可变 blob 读面按 media_id+sha256 读取 bytes/MIME，经已实现 MeliClient.upload_picture 单次发送，并把结果/失败确定性归一为 MediaUploadOutcome。不得支持 Paris 假实现。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/mercado_media_upload.py",
+    "commerce-ops/tests/test_mercado_media_upload_adapter.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/__init__.py",
+    "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/cli/**", "commerce-ops/src/commerce_ops/web/**",
+    "mercado-ops/**", "paris-ops/**", "product-core/**", "product-ingest/**",
+    "workspace/**", "plans/**", "AGENTS.md", "**/.env", "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_mercado_media_upload_adapter.py mercado-ops/tool-src/tests/test_v2_picture_upload.py commerce-ops/tests/test_channel_credential_injection.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "适配器依赖窄 AccountResolver、ImmutableMediaBlobSource、MeliClient/工厂；自身不读取 env/路径/credential 文件，API key/token 仍由 MeliClient 注入 provider 惰性解析。",
+    "账号必须存在、active、channel=mercado_libre；media_id 与请求 sha256 必须匹配 blob 元数据并在读后重新校验内容 hash；只接受 Meli 支持的 JPEG/PNG/WebP，任何本地确定性问题在 HTTP 前返回固定 FAILED 分类。",
+    "每次 upload 最多调用一次 MeliClient.upload_picture；成功返回 READY+安全 picture id；明确 HTTP 4xx 归 FAILED（按现有错误分类）；timeout/disconnect/response_lost/malformed 以及无法判定是否已接收的 5xx 归 UNKNOWN，绝不自动重试。",
+    "凭证/provider/account 配置错误不泄漏 ref/token/path；适配器公开异常或 outcome 仅含固定分类。不得把 public URL、内部 media_id 或测试 id 当 external picture id。",
+    "测试用合成 bytes、fake account/blob/client，覆盖成功、hash/MIME/账号漂移、token 失败、4xx/5xx/timeout/畸形响应、单次调用与无自动重试；不访问真实凭证、媒体或网络。"
+  ]
+}

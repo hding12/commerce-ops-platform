@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-08-v2-s7-01g3-channel-media-sqlite",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01g3-channel-media-sqlite",
+  "objective": "为已冻结的 ChannelMediaUploadRepository 实现真实 SQLite 持久化与尾迁移。账号+sha256 唯一缓存，claim/settle 必须单事务 CAS，PENDING/READY/FAILED/UNKNOWN 不变量由数据库与 DTO 双重约束；不实现上传网络或业务编排。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/channel_media_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_channel_media_schema.py",
+    "commerce-ops/tests/test_sqlite_channel_media_repository.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "mercado-ops/**", "paris-ops/**", "product-core/**", "product-ingest/**",
+    "workspace/**", "plans/**", "AGENTS.md", "**/.env", "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_media_schema.py commerce-ops/tests/test_sqlite_channel_media_repository.py commerce-ops/tests/test_channel_schema_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "追加且仅追加 schema version 16；不改写既有 migration/checksum。新表以 (channel_account_key, sha256) 唯一，字段完整承载合同记录并有状态/跨字段 CHECK、不可删除和终态不可改写防线。",
+    "SQLiteChannelMediaUploadRepository 严格实现 runtime-checkable Port：claim 不存在时创建 PENDING；相同 PENDING/READY 幂等；FAILED/UNKNOWN 禁止再次 claim；账号/hash/media/content 漂移稳定冲突。",
+    "settle 仅 PENDING 到 READY/FAILED/UNKNOWN，CAS 并发失败后重读并仅对完全相等终态幂等；find_ready 只返回 READY；时间以 UTC aware DTO 往返且连接/事务遵循现有 SQLiteDatabase 模式。",
+    "任何数据库损坏、非法状态、唯一冲突或并发竞争 fail-closed 为稳定 CommerceOpsError，不回显 SQL、路径、账号值或外部响应；不提供 update/delete/重试/重置 UNKNOWN 接口。",
+    "测试覆盖空库迁移、旧 v15 升 v16、checksum/幂等、DB CHECK/trigger、claim/settle 正反例、并发双 claim 单行、READY 缓存、FAILED/UNKNOWN 禁止重试、刷新持久化；只使用临时 SQLite。"
+  ]
+}
