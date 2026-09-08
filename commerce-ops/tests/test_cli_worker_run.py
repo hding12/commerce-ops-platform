@@ -5,10 +5,12 @@
 - 命令面：``worker run [--poll-seconds N] [--once]``；默认 poll 2 秒；非有限/
   非正数 poll、未知参数/未知叶/缺叶 → 用法错误（退出 2）。
 - 导入、注册、帮助（根与 run 叶）零 env/文件/线程副作用（隔离子进程 + 进程内
-  断言）；只有实际 run 才解析 env / 打开 Runtime / 触碰运行态。
-- 启动恢复顺序：真实数据根上先执行既有启动恢复（``recover_pending``），再经
-  注入的窄 ``worker_factory(Runtime.worker_bundle())`` 构造执行环，随后对环执行
-  一次 ``recover()``，之后才按模式轮询/领取。
+  断言）；只有实际 run 才解析 env / 显式幂等初始化数据根 / 打开 Runtime / 触碰
+  运行态。
+- 固定启动顺序（冻结）：resolve → initialize（幂等；新空根引导、既有落后库
+  fail-closed、绝不自动迁移/不 enable-writes）→ open → 单实例进程锁 → 启动
+  恢复（先 recover_pending，再经注入窄 worker_factory(Runtime.worker_bundle())
+  构造执行环并对其执行一次 recover()）→ 之后才按模式轮询/领取。
 - 单实例：db 受管目录内独立 ``worker-process.lock`` 非阻塞 flock；第二实例退出
   1；与 mutation 全局写锁（``<db>.lock``）互不复用/不长期占有；退出/异常释放。
 - 领取门禁：每次领取前实时读持久 system runtime state；maintenance_read_only
@@ -363,8 +365,57 @@ def test_bad_env_fails_closed_without_leaking_paths(tmp_path, capsys) -> None:
     assert config.data_root not in blob
 
 
-def test_uninitialized_data_root_fails_closed(tmp_path, capsys) -> None:
+def test_fresh_empty_root_is_idempotently_initialized_and_stays_read_only(
+    tmp_path, capsys
+) -> None:
+    """全新空数据根：实际 run 显式幂等 initialize_runtime（引导新库）后正常启动；
+    绝不自动 enable-writes（持久模式仍 maintenance_read_only）。"""
     config = _config(tmp_path)
+    ring = _Ring()
+    code = _drive(
+        ["worker", "run", "--once"],
+        environ=_env(config),
+        worker_factory=lambda bundle: ring,
+    )
+    assert code == int(ExitCode.OK)
+    captured = capsys.readouterr()
+    blob = captured.out + captured.err
+    assert config.data_root not in blob and _MARKER not in blob
+    # 幂等初始化副作用：受管布局 + 新库已创建，模式保持只读（无自动 enable-writes）
+    from commerce_ops.cli import bootstrap
+
+    facts = bootstrap.inspect_runtime(config)
+    assert facts.schema_status is bootstrap.SchemaStatus.CURRENT
+    assert facts.persisted_mode is SystemRuntimeMode.MAINTENANCE_READ_ONLY
+    # 已初始化后再次运行（worker 内 initialize 幂等 no-op）不改变状态
+    code = _drive(
+        ["worker", "run", "--once"],
+        environ=_env(config),
+        worker_factory=lambda bundle: ring,
+    )
+    assert code == int(ExitCode.OK)
+    assert ring.events == ["ring-recover", "ring-recover"]  # 环 recover 每进程一次
+
+
+def test_behind_existing_db_is_never_auto_migrated(tmp_path, capsys) -> None:
+    """既有落后 DB：显式 initialize 仍 fail-closed（needs_migration，退出 3），
+    绝不自动迁移、绝不 enable-writes。"""
+    import sqlite3
+
+    config = _config(tmp_path)
+    from commerce_ops.infrastructure.paths import DataPaths
+
+    paths = DataPaths(config)
+    paths.initialize()
+    database_path = paths.db_path
+    conn = sqlite3.connect(database_path)
+    try:
+        conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO schema_migrations (version) VALUES (2)")
+        conn.commit()
+    finally:
+        conn.close()
+
     ring = _Ring()
     code = _drive(
         ["worker", "run"],
@@ -372,9 +423,16 @@ def test_uninitialized_data_root_fails_closed(tmp_path, capsys) -> None:
         worker_factory=lambda bundle: ring,
     )
     assert code == int(ExitCode.CONFIGURATION)
-    captured = capsys.readouterr()
-    blob = captured.out + captured.err
+    blob = capsys.readouterr().out + capsys.readouterr().err
     assert config.data_root not in blob and _MARKER not in blob
+    # 既有落后库未被自动迁移（版本仍为 2），且模式未被 enable-writes
+    conn = sqlite3.connect(database_path)
+    try:
+        version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+    finally:
+        conn.close()
+    assert version == 2
+    assert ring.events == []
 
 
 # ---------------------------------------------------------------------------
@@ -485,13 +543,22 @@ def test_worker_process_lock_rejects_symlink_and_reentrancy(tmp_path) -> None:
 
 
 def test_startup_recovery_order_before_factory_before_any_claim(tmp_path) -> None:
-    """真实 Runtime：启动恢复（recover_pending）先于工厂构造；环 recover 先于
-    run_once；maintenance_read_only 下 run_once 零调用。"""
+    """真实 Runtime 固定启动顺序：单实例锁先于启动恢复；恢复先于工厂构造；环
+    recover 先于 run_once；maintenance_read_only 下 run_once 零调用。
+
+    顺序（冻结）：resolve → initialize（幂等）→ open → 单实例锁 → recover →
+    工厂 → 环 recover → 轮询。"""
     config, runtime = _init_root(tmp_path)  # 默认 maintenance_read_only
     events: list[str] = []
 
     def recovery_runner(bundle):
         assert bundle.config == config
+        # 单实例进程锁必须先于启动恢复取得：此刻第二把锁必须冲突
+        probe = WorkerProcessLock(bundle.data_paths)
+        with pytest.raises(Exception) as exc_info:
+            probe.acquire()
+        assert "already running" in str(exc_info.value)
+        assert not probe.held
         events.append("recover")
 
     ring = _Ring()

@@ -10,10 +10,15 @@
 - **导入/注册/帮助零副作用**：模块导入、构造 ``Command``、任何 ``-h/--help``
   都不解析环境变量、不触碰数据根/secrets、不初始化 SQLite、不安装 signal handler、
   不启动线程/网络。环境与 Runtime 只在 ``run`` 实际分派时解析。
-- 进程语义（单实例 / 恢复 / 领取 / 停止）：
+- 进程语义（单实例 / 恢复 / 领取 / 停止），固定顺序：
 
-  1. 解析并打开同一真实数据根（``resolve_config`` → ``open_runtime``；schema
-     非 CURRENT/未初始化一律 fail-closed，**绝不自动迁移、绝不 enable-writes**）。
+  ``resolve_config`` → ``initialize_runtime``（幂等）→ ``open_runtime`` →
+  单实例进程锁 → 启动恢复 → 工厂构造执行环 → 环启动恢复 → 轮询/领取。
+
+  1. 解析并**显式初始化**同一真实数据根（``resolve_config`` →
+     ``bootstrap.initialize_runtime(config)``（幂等；只允许新空数据根迁移，
+     既有落后 DB 一律 fail-closed，**绝不自动迁移既有库、绝不 enable-writes**）
+     → ``open_runtime``）。
   2. 获取 **db 受管目录内独立 ``worker-process.lock``** 的单实例排他锁（非阻塞
      POSIX ``flock``；第二实例稳定退出 1）。锁路径经 ``DataPaths.require_ready``
      （固定受管相对路径 + lstat 符号链接/目录占位防护）派生；本锁**绝不复用、
@@ -35,6 +40,10 @@
   5. SIGTERM/SIGINT 只设置停止标记（不中断当前 ``run_once``）；当前调用返回后
      退出，``finally`` 释放单实例锁并**恢复进程 signal handler**；退出码按冻结
      语义 130/143（``ExitCode.SIGINT``/``ExitCode.SIGTERM``）。
+- **已知集成边界（后续接线关注，本叶不发明 schema）**：Worker 心跳/运行状态
+  上报、health 探针与监控集成属部署层后续任务（``WorkerBundle`` 不携带心跳
+  schema）；本叶正常输出为空、不写心跳文件/状态端点，只以退出码与安全错误面
+  表达进程结果。
 - 轮询 sleep / clock / signal 安装可注入（测试用无等待 sleeper 与合成时钟/
   installer）；本模块正常输出为空，错误只经统一 CLI 安全错误面输出——**日志/输出
   不含路径、凭证、payload 或原始异常**（不输出 traceback / repr）。
@@ -502,7 +511,14 @@ def _run_worker_run(
     signal_installer: Callable[[Callable[[int, Any], None]], Any] | None,
     recovery_runner: Callable[[Any], Any] | None,
 ) -> int:
-    """``worker run`` 实际执行（才解析环境 / 打开 Runtime / 触碰运行态）。"""
+    """``worker run`` 实际执行（才解析环境 / 初始化数据根 / 触碰运行态）。
+
+    固定启动顺序（冻结）：工厂未接线 fail-closed → poll 参数校验 →
+    ``resolve_config`` → ``initialize_runtime``（幂等：只允许新空数据根引导迁移，
+    既有落后 DB 一律 fail-closed，绝不自动迁移既有库/绝不 enable-writes）→
+    ``open_runtime`` → 单实例进程锁 → 启动恢复 → 工厂构造环 → 环启动恢复 →
+    轮询/领取。
+    """
     # 工厂未接线优先 fail-closed（不触碰 env/数据根/恢复）。
     if worker_factory is None:
         raise _dependency_unavailable_error()
@@ -516,6 +532,9 @@ def _run_worker_run(
     from commerce_ops.cli import bootstrap
 
     config = bootstrap.resolve_config(environ)
+    # 显式幂等初始化（与 A3 web serve 同一冻结约定）：只迁移新空数据根；
+    # 既有落后/损坏库由 initialize_runtime 本身 fail-closed，绝不自动迁移。
+    bootstrap.initialize_runtime(config)
     runtime = bootstrap.open_runtime(config)
     stop_state = _StopState()
     lock = WorkerProcessLock(runtime.data_paths)
