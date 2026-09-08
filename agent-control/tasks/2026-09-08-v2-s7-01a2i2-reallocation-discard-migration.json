@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a2i2-reallocation-discard-migration",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a2i2-reallocation-discard-migration",
+  "objective": "新增连续 schema 15 迁移，修复 migration 12 无条件 no-delete trigger 与 ReallocationStore.discard_plan 冻结语义冲突：只允许删除 DRAFT/APPROVED 且从未入队任何 occupancy change 的完整计划，执行态/终态/有命令计划仍由数据库 fail-closed；更新 Store 测试使当前 schema 下真实取消成功。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/tests/test_sqlite_database.py",
+    "commerce-ops/tests/test_inventory_allocation_schema.py",
+    "commerce-ops/tests/test_sqlite_reallocation_store.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/reallocation_store.py",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_sqlite_database.py commerce-ops/tests/test_inventory_allocation_schema.py commerce-ops/tests/test_sqlite_reallocation_store.py commerce-ops/tests/test_inventory_allocation_service.py commerce-ops/tests/test_inventory_allocation_sqlite.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "迁移版本从 14 连续增加到 15，不改写既有迁移 checksum；升级全新库与既有 v14 库均可重复执行。",
+    "schema 15 用 guarded delete triggers 替换三张 reallocation plan 表的无条件 delete trigger，仅允许未启动且无 occupancy_change_history 的计划在单事务内按子表到父表删除。",
+    "DRAFT/APPROVED 无命令计划可由 SQLiteReallocationStore.discard_plan 真实删除并幂等重放；执行态、终态和任何已有命令历史的计划仍拒绝。",
+    "迁移失败原子回滚，schema/Store/Service 定向测试全部通过，不新增清除审计历史的通用入口。"
+  ]
+}

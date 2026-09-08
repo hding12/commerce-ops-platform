@@ -1,0 +1,32 @@
+{
+  "task_id": "2026-09-08-ads-cli-facts-snapshot",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-ads-cli-facts-snapshot",
+  "objective": "按照已冻结 Ads Fact Collector V2 设计，彻底重写当前独立 mercado-ops ads snapshot 编排为 schema_version=2 客观事实包；不兼容 v1、不接 Commerce Ops V2、不做真实网络调用。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "mercado-ops/tool-src/src/mercado_ops/core/ads_snapshot.py",
+    "mercado-ops/tool-src/tests/test_ads_snapshot.py",
+    "mercado-ops/tool-src/tests/fixtures/ads/**"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/**",
+    "mercado-ops/tool-src/src/mercado_ops/cli/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/mercado-ops-uv-cache uv run --project mercado-ops/tool-src pytest -q mercado-ops/tool-src/tests/test_ads_api.py mercado-ops/tool-src/tests/test_ads_facts.py mercado-ops/tool-src/tests/test_ads_snapshot.py mercado-ops/tool-src/tests/test_api_client_response.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "输出只有冻结 schema v2 顶层结构和 uppercase SUCCESS/PARTIAL_SUCCESS/FAILED；不保留 v1 metrics_summary、嵌套聚合或分析结论。",
+    "默认采集 America/Santiago 最近三个完整自然日；显式闭区间按最多 90 天窗口切分，并对 campaign/ad-group/ad 每日事实逐日保留历史请求上下文。",
+    "当前状态、daily observations、request audits、raw responses 和 errors 可追溯关联；空 results 保持空，不生成零指标行。",
+    "campaign-ad-group 历史事实使用发起 metrics 请求时的 campaign_id，不用当前 membership 回填；ad 事实以 item_id 为唯一权威身份。",
+    "异常脱敏、部分失败可见，测试覆盖设计中的八类验收场景且全程 fake client/offline。"
+  ]
+}

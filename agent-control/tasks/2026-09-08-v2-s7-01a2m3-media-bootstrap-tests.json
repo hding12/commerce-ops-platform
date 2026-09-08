@@ -1,0 +1,27 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a2m3-media-bootstrap-tests",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a2m3-media-bootstrap-tests",
+  "objective": "修正 production media composition 合入后 test_cli_bootstrap.py 中三条已过时断言：media 不再是 blocker，默认缺组只包含 intake/inventory/channel，显式 partial 模式仍装配真实 media services。只改测试，不改变生产实现。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_cli_bootstrap.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_cli_bootstrap.py commerce-ops/tests/test_cli_bootstrap_media.py commerce-ops/tests/test_media_web_composition.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "仅修正三条与 media production composition 新语义冲突的旧断言和对应说明，不弱化其它 blocker/fail-closed 断言。",
+    "显式 partial 模式断言 media_services 为真实非 None bundle，同时 intake/inventory/channel 仍保持当前冻结状态。",
+    "定向测试全部通过且无源码修改。"
+  ]
+}
