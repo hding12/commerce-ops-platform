@@ -1,0 +1,37 @@
+{
+  "task_id": "2026-09-08-ads-ad-group-daily-date-buckets",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-ads-ad-group-daily-date-buckets",
+  "objective": "修复 campaign_ad_group_metrics 真实 API 日期桶响应的 adapter 归一化缺口：把外层 date + results[] 展开为逐 ad_group 行，再交给既有事实 mapper；补真实形状集成回归，不调用真实 API。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "mercado-ops/tool-src/src/mercado_ops/meli/ads_api.py",
+    "mercado-ops/tool-src/tests/test_ads_api.py",
+    "mercado-ops/tool-src/tests/test_ads_snapshot.py",
+    "mercado-ops/tool-src/tests/fixtures/ads/campaign-ad-groups-daily.json"
+  ],
+  "forbidden_paths": [
+    "mercado-ops/tool-src/src/mercado_ops/core/ads_facts.py",
+    "mercado-ops/tool-src/src/mercado_ops/core/ads_snapshot.py",
+    "mercado-ops/tool-src/README.md",
+    "mercado-ops/tool-src/docs/**",
+    "commerce-ops/**",
+    "product-core/**",
+    "paris-ops/**",
+    "workspace/**",
+    "AGENTS.md",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "cd mercado-ops/tool-src && ../../product-core/.venv/bin/python -m pytest -q tests/test_ads_api.py tests/test_ads_facts.py tests/test_ads_snapshot.py tests/test_ads_cli.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "campaign_ad_group_metrics 使用端点专用归一化，不改变通用 _as_result_rows 对其它端点的语义。",
+    "真实形状 [{date, results:[{ad_group_id, metrics}, ...]}] 展开为逐 ad_group 行；每行继承外层 date，保留 ad_group_id、metrics 及其它 API 字段，不修改 raw_responses 中的原始 body。",
+    "空顶层数组和日期桶内空 results 均保持空结果；多日期桶按原顺序稳定展开。",
+    "日期桶非 object、缺失/错误类型的 date 或 results、混合扁平行与日期桶、内层非 object、内外 date 冲突等歧义结构 fail-closed 为 AdsApiError，不静默丢行或制造 identity。",
+    "测试 fixture 改为用户已确认的真实日期桶形状；API 测试覆盖展开与畸形结构，snapshot 集成测试证明 ad_group_daily_metric_observations 有正确 identity/date/嵌套 metrics，且 collector_errors 不再出现对应 missing_identity。",
+    "全部测试只用合成数据/fake request，不读取正式 state、raw response 或凭证，不调用真实 Mercado Libre API。"
+  ]
+}
