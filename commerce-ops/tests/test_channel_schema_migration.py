@@ -3,10 +3,12 @@
 覆盖（真实 tmp_path SQLite + 显式迁移；确定性小规模正反例，无 fuzz）：
 
 - 注册表：migration 13 名称固定 ``create-channel-account-listing-submission-storage``
-  且只做一次尾部追加；历史 migration 1–12 名称/checksum/语句继续冻结（重建校验）。
-- fresh 0→13：整批应用、幂等重跑、schema_version、十一张渠道表结构（列形状/主键/
-  外键/唯一/部分唯一索引）、23 个 trigger、integrity 与 foreign_key_check。
-- v12 升级：只追加应用 version 13（旧版软件数据不动）。
+  且在 index 12 冻结（尾部追加 v13 后又追加 v14，当前尾版为 v14）；历史
+  migration 1–12 名称/checksum/语句继续冻结（重建校验）。
+- fresh 0→当前尾版（v14）：整批应用、幂等重跑、schema_version、十一张渠道表结构
+  （列形状/主键/外键/唯一/部分唯一索引）、23 个 trigger、integrity 与
+  foreign_key_check。
+- v12→v13 单步升级：仅注册表冻结到 v13 时只追加应用 version 13（旧版软件数据不动）。
 - FK 追溯断言：listing_plans / channel_listings → product 分配与修订；
   plan/member/listing/member → sku_assignments；listing → plan；
   submission → listing/plan/修订；attempt/job → submission；job 部分唯一索引；
@@ -402,16 +404,20 @@ def _valid_price_row(**overrides: object) -> dict[str, object]:
     return row
 
 
-# ------------------------------------------------------------ 注册表（version 13 尾部）
+# ------------------------------------------------------------ 注册表（v13 冻结位置；当前尾版 v14）
 
 
-def test_migration_13_registry_tail_is_contiguous_and_frozen() -> None:
+def test_registry_is_contiguous_and_v13_stays_frozen_below_v14_tail() -> None:
+    """完整注册表连续且 migration 13 在 index 12 保持冻结；当前尾版已是 v14。"""
     registered = get_migrations()
-    assert [migration.version for migration in registered] == list(range(1, 14))
-    assert len({migration.name for migration in registered}) == 13
+    assert [migration.version for migration in registered] == list(range(1, 15))
+    assert len({migration.name for migration in registered}) == 14
     assert registered[12].version == 13
     assert registered[12].name == _V13_NAME
-    # 历史 v1-v12 名称冻结（尾部连续追加 v13）。
+    # v13 不再是当前尾版：v14（users）在 index 13 连续追加，v13 名称不被改写。
+    assert registered[13].version == 14
+    assert registered[13].name == "create-user-accounts"
+    # 历史 v1-v12 名称冻结（尾部先追加 v13，其后又追加 v14）。
     assert registered[0].name == "create-mutation-journal-and-product-revisions"
     assert registered[3].name == "create-sku-registry"
     assert registered[11].name == "create-channel-allocations-and-reallocation"
@@ -449,25 +455,27 @@ def test_migration_13_statements_cover_all_channel_tables_and_triggers() -> None
         assert fragment in text, fragment
 
 
-# ------------------------------------------------------------ fresh 0→13
+# ------------------------------------------------------------ fresh 0→当前尾版（v14）
 
 
-def test_fresh_migrate_applies_through_v13_and_is_idempotent(db_path) -> None:
+def test_fresh_migrate_applies_through_current_tail_and_is_idempotent(db_path) -> None:
+    """fresh migrate 完整应用至当前尾版 v14；渠道表/trigger 齐备且幂等、只读检查 ok。"""
     database = SQLiteDatabase(db_path)
     assert database.schema_version() == 0
-    assert database.migrate() == tuple(range(1, 14))
-    assert database.schema_version() == 13
+    assert database.migrate() == tuple(range(1, 15))
+    assert database.schema_version() == 14
     assert _CHANNEL_TABLES <= _tables(db_path)
     assert _V13_TRIGGERS <= _triggers(db_path)
     assert {name for name in _tables(db_path) if name.endswith("_old") or name.endswith("_new")} == set()
     assert database.integrity_check()[0].detail == "ok"
     assert database.foreign_key_check() == ()
     assert database.migrate() == ()
-    assert len(_ledger(db_path)) == 13
+    assert len(_ledger(db_path)) == 14
     assert sum(_count(db_path, table) for table in _CHANNEL_TABLES) == 0
 
 
 def test_v12_era_ledger_upgrades_cleanly_to_v13_only(db_path, monkeypatch) -> None:
+    """v12 旧台账升级只追加应用 version 13（channel），旧版软件数据不动。"""
     real = get_migrations()
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:12])
     db = SQLiteDatabase(db_path)
@@ -475,7 +483,8 @@ def test_v12_era_ledger_upgrades_cleanly_to_v13_only(db_path, monkeypatch) -> No
     assert db.schema_version() == 12
     assert not (_CHANNEL_TABLES & _tables(db_path))
     _seed_sku(db_path, "SKU-A")
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
+    # 新软件（channel v13 时代）只认到 v13：v12 → v13 保持单步升级断言。
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:13])
     assert db.migrate() == (13,)
     assert db.schema_version() == 13
     assert _CHANNEL_TABLES <= _tables(db_path)
