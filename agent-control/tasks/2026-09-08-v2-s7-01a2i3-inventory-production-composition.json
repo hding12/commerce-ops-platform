@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a2i3-inventory-production-composition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a2i3-inventory-production-composition",
+  "objective": "实现 Stage 7 库存与成本 Web 生产组合：基于 Runtime 共享的真实 SQLite/Files/维护门禁装配 InventoryApiServices，接入 schema 15 后的 SQLiteReallocationStore，并从 bootstrap blocker 中移除 inventory。不得使用 fixture/fake/内存存储。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/inventory_composition.py",
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/tests/test_cli_bootstrap_inventory.py",
+    "commerce-ops/tests/test_cli_bootstrap.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_cli_bootstrap_inventory.py commerce-ops/tests/test_cli_bootstrap.py commerce-ops/tests/test_inventory_web_composition.py commerce-ops/tests/test_inventory_services.py commerce-ops/tests/test_inventory_allocation_service.py commerce-ops/tests/test_sqlite_reallocation_store.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "build_inventory_api_services(runtime) 只装配真实 SQLiteInventoryLedgerRepository、SQLitePurchaseCostRepository、SQLiteSkuRegistryRepository、SQLiteReallocationStore、SQLiteReconciliationRepository、ProductCoreRevisionAdapter/MediaWorkspaceQueryService 和既有 Application 服务。",
+    "所有服务共享 Runtime 的 database/data root/maintenance gate；构造不读取 secrets、不访问网络、不执行业务写入，写服务仍由维护门禁和 Capability 约束。",
+    "Runtime.web_dependencies 默认装配真实 inventory_services，显式注入仍优先；inventory 从 blockers 与缺组错误中移除，intake/channel 保持 fail-closed。",
+    "测试证明真实类型、共享存储、只读查询、维护模式写拒绝、显式覆盖和旧 blocker 语义更新；不得引用 tests fixture 或 fake。"
+  ]
+}
