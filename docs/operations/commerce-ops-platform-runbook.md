@@ -34,7 +34,7 @@
 - 生产用户权威存储（schema v14、用户 add/update/disable、resolve、无密码/hash/token、无 delete）**✅ 已实现内核**（S7-01b）。
 - final-gate 纯领域报告内核（synthetic pre-gate 与 `migration_replica` 最终报告区分）**✅ 已实现内核**（S7-03b）。
 - production bootstrap（Web/Worker 真实运行时依赖图装配）**⚠️/⏳**：为待接线/A2 支线，未合入 `main`。
-- 一致备份/恢复内核 **⚠️/⏳**（S7-02b 支线），统一迁移编排 **⚠️/⏳**（S7-02）。
+- 一致备份 + 确定性 verify 内核 **✅ 已实现内核**（S7-02 backup core，已合入 `main`）；`restore` 恢复与统一迁移编排 **⚠️/⏳**（S7-02 支线，尚未合入 `main`）。
 - Web 认证 Header 覆盖、CSRF、四角色越权等安全验收 **⏳ 待执行**（S7-03a1 支线）；本手册与安全决策文档据此不把其写成「已通过验收」。
 - **正式数据迁移、`enable-writes`、生产渠道写 🚫 不得执行**：必须先由用户对 S7-04/05 单独授权；服务重启不能绕过该授权（见 §6、§8、安全决策文档 §8）。
 
@@ -51,14 +51,14 @@
 | --- | --- |
 | `COMMERCE_OPS_DATA_ROOT` | 平台正式运行态数据根（Files + SQLite 统一根）。CLI / Web / Worker 启动时必须解析到**同一**数据根；不一致启动失败。 |
 | `COMMERCE_OPS_SECRETS_ROOT` | 凭证 / API Key 根。与数据根**相互独立且不得嵌套**；平台初始化、备份默认**不写入/不包含**该根。 |
-| 专用用户 | 运行 Web/Worker/Caddy 的**非特权**系统账户（详见 §8）；service 文件在此用户下运行。 |
+| 专用用户 | 冻结的系统用户 **`commerce-ops`**（非 root）；Web/Worker/Caddy 三个单元**均以 `commerce-ops` 运行**，service 文件在其下运行（详见 §8）。 |
 | FastAPI 上游 | 平台 HTTP 服务，**仅监听回环 `127.0.0.1`**。 |
 | Caddy 反向代理 | 唯一对外 HTTP 入口；默认高位端口 `8080`，Basic Auth + 覆盖可信身份 Header，转发到回环 FastAPI。 |
-| `users.caddy` | Caddy Basic Auth 用户凭据片段（仅放凭据派生值，**不入库不入 Git**），见 §8 与安全决策文档 §4。 |
-| `apply` | 将已冻结/经核对的运行配置或迁移**确定性应用到当前根**的动作（本文特指首次部署把已安装资产的应用）。 |
+| `users.caddy` | Caddy Basic Auth 用户凭据片段，**不在 `COMMERCE_OPS_SECRETS_ROOT`**；固定部署默认 `/etc/commerce-ops-platform/caddy/users.caddy`，属主 `root:commerce-ops`、权限 `0640`，不入库不入 Git（见 §8 与安全决策文档 §7/S-5）。 |
+| `apply` | 部署级 `deploy apply`：**只负责首次安装 / 加载 Caddy 配置**（启用 Basic Auth 与可信身份 Header 覆盖）；它**不改变**用户角色/禁用（用户解析由 FastAPI 每请求现读 SQLite，已即时生效）。与迁移场景的 `migration apply`（§6.2）区分。 |
 | `migration_replica` | S7-03 final-gate 的**最终报告复制根**：只有 13 维齐全且 failed/unknown/missing/stale 全零才可形成最终通过候选；`synthetic_gate_root` 只能生成 S7-03 pre-gate，绝不声称 Stage 7 Barrier。 |
 
-**首启/身份时序（已冻结，解决先有鸡还是先有蛋）**：新系统以只读模式启动即可先建立平台；`user add` 在本地/受信上下文内由 **Admin** 用统一 CLI 直接（不经 HTTP）创建首批权威用户，再进入浏览器登录流程（`apply` 使新增/禁用用户对 Web 身份解析生效）。
+**首启/身份时序（已冻结，解决先有鸡还是先有蛋）**：新系统以只读模式启动即可先建立平台；`user add` 由 **Admin** 经统一 CLI 直接（不经 HTTP）写入 SQLite 建立首批权威用户。`user add/update` 写库后，FastAPI 身份 resolver **每请求现读** SQLite，因此角色变更与 `disable` **立即生效、无需 `apply`**（`disable` 后 Caddy Basic Auth 认证仍可通过，但 FastAPI 立即拒绝该身份）。`deploy apply` **只负责首次安装 / 加载 Caddy 配置**以启用 Basic Auth；因此首个用户在 Caddy 未 active 时处于 `pending_apply`，`apply` 加载配置后浏览器 Basic Auth 才可登录。
 
 ---
 
@@ -97,10 +97,10 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 
 ### 3.1 准备（一次性，人工/受信上下文）
 
-1. 在目标服务器创建**专用非特权系统用户**（示例用户名 `commerce-ops-runner` —— 无效占位，实际按企业命名替换），用于运行 Web/Worker/Caddy。
+1. 使用冻结的**专用非特权系统用户 `commerce-ops`**（非 root）；Web/Worker/Caddy 三个单元均以 `commerce-ops` 运行，用户由 `install.sh`/systemd 模板建立，**不要求另选用户名**。
 2. 规划并创建两个**相互独立、不嵌套**的绝对目录根：
    - 数据根（`COMMERCE_OPS_DATA_ROOT`）：存放 Files + SQLite。
-   - 凭证根（`COMMERCE_OPS_SECRETS_ROOT`）：存放 API Key / 渠道凭证 / Caddy 凭据派生片段等（默认不被备份、不入 Git）。
+   - 凭证根（`COMMERCE_OPS_SECRETS_ROOT`）：**仅**存放渠道 / API 凭据（目录 `0700`、文件 `0600`，默认不被备份、不入 Git）。Caddy 的 `users.caddy` **不在**凭证根，见 §8 与安全决策文档 §7/S-5。
    - 该两个环境变量必须为绝对路径、互不相同、互不嵌套；解析不一致则 CLI/Web/Worker 启动失败。
 3. 把两份权威文档（数据根配置、用户名冻结规则）与部署资产的 **env 占位模板**复制为正式 env，填入**服务器实际路径**（本文仅示意占位，不写真实值）。
 
@@ -113,9 +113,11 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 
 ### 3.3 `user add`（建立首批权威用户）
 
-- 在本地/受信上下文由 **Admin** 直接经统一 CLI（不经 HTTP）创建首批用户。
+- 在本地/受信上下文由 **Admin** 直接经统一 CLI（不经 HTTP）创建首批权威用户；`user add/update` 把用户写入 SQLite 权威存储。
 - 用户权威存储（schema v14）只保存 `username`、四角色（`viewer`/`editor`/`publisher`/`admin`，等级单调）、`enabled` 与非敏感时间元数据；**不保存密码/hash/token**；username 使用冻结规则；**无 delete 路径**（用 disable）。
+- **生效语义**：`user add/update` 写 SQLite 后，FastAPI 身份 resolver **每请求现读**，故角色变更与 `disable` **立即生效、无需 `apply`**；`disable` 后 Caddy Basic Auth 认证仍可通过，但 FastAPI 立即拒绝该身份。
 - 建议首批至少创建一名 `admin` 用于后续管理，以及按职责分派 `viewer/editor/publisher`。
+- Basic Auth 登录所需凭据派生值写入 `users.caddy`；首个用户在 Caddy 尚未 active 时处于 `pending_apply`，需经 §3.4 `apply` 加载 Caddy 配置后浏览器 Basic Auth 才可登录（见 §1 首启/身份时序）。
 - 示例（**用户名与密码为无效占位，运行前替换**）：
   ```
   commerce-ops user add admin --role admin
@@ -125,9 +127,9 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 
 ### 3.4 `apply`
 
-- 目标：把已安装的 Caddy/systemd/env 配置与首启身份**确定性应用到当前根**，使新/禁用用户对 Web 身份解析生效，并使服务进入可服务状态。
+- 目标：`deploy apply` **只负责首次安装 / 加载 Caddy 配置**（启用 Basic Auth 与可信身份 Header 覆盖），使浏览器经 Basic Auth 可登录；**不负责**让新增/禁用用户在 Web 上“生效”——用户角色/禁用经 SQLite resolver 每请求现读，`user add/update` 后已立即生效，与 `apply` 无关。
 - `apply` 必须可**重复执行且幂等**；对既有配置做确定性渲染，不产生逐次漂移。
-- `apply` 完成后进入浏览器主链路登录验证（首启只读下可登录浏览；正式写仍被门禁）。
+- `apply` 完成后进入浏览器 Basic Auth 主链路登录验证（首启只读下可登录浏览；正式写仍被门禁）。首个用户此前为 `pending_apply`，本步加载 Caddy 配置后才可 Basic Auth 登录。
 
 ### 3.5 首次部署后的最小自检（dry-run / doctor）
 
@@ -148,17 +150,17 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 | `commerce-ops deploy update` | 升级到新版本 | 需停机窗口内原子替换、失败回滚与幂等；升级后重跑 doctor。 |
 | `commerce-ops deploy restart` | 重启服务 | 服务重启**不能绕过** `enable-writes` 门禁（重启后仍须由 Admin 显式打开写入才可写）。 |
 | `commerce-ops deploy logs` | 查看运行日志 | 日志**不得**含 secrets / 真实凭据 / hash / 原始敏感返回（见 §8）。 |
-| `commerce-ops deploy uninstall` | 移除安装 | 移除前需先做一致备份并核对；不删除 `secrets_root` 内容（由凭证根单独管理）。 |
+| `commerce-ops deploy uninstall` | 移除安装 | 停止并禁用三个单元、备份 Caddy/systemd/env 配置资产、移除安装文件；**固定保留**数据根（`COMMERCE_OPS_DATA_ROOT`）、`secrets_root` 与既有备份，不清除其中内容。 |
 
 - Web 服务与 Worker 是**独立进程**，分别由 systemd service 管理（专用用户、环境文件）。
 - 所有生命周期操作须可**回滚**、可**幂等重复**；更新/回滚遵循 §6/§7 的原子与一致性约定。
-- `restart` / `uninstall` 涉及服务可用性，需确认数据已备份（见 §5）。
+- `restart` 仅重载服务；`uninstall` 停止/禁用单元并保留数据根、`secrets_root` 与既有备份（移除仅针对安装资产），**不要求预先做业务数据备份**。
 
 ---
 
 ## 5. 备份 / 校验 / 恢复
 
-> 一致备份/恢复内核为 ⚠️/⏳（S7-02b 支线）——冻结合同已锁定其语义与顺序，`main` 尚未合入编排。当前不得用未接线命令对正式数据做备份/恢复；正式备份/恢复与迁移须在 S7-02 机器证据与 S7-04 授权具备后由 Admin 在正式树执行。
+> 一致备份 + 确定性 verify 内核 **✅ 已合入 `main`**（S7-02 backup core）；`restore` 恢复与统一迁移编排仍为 ⚠️/⏳（S7-02 支线，尚未合入 `main`）。当前不得用未接线命令对正式数据做备份/恢复；正式备份/恢复与迁移须在 S7-02 机器证据与 S7-04 授权具备后由 Admin 在正式树执行。
 
 ### 5.1 一致备份（冻结语义）
 
@@ -173,7 +175,9 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 - 重复 verify 幂等；任何 hash 漂移、绑定不一致、损坏都 **fail-closed**。
 - 校验通过可作为后续迁移/恢复的证据（final-gate evidence，见 §6.3 与安全决策文档 §8）。
 
-### 5.3 恢复（restore）
+### 5.3 恢复（restore，⚠️/⏳ 未合入 `main`，仅冻结语义）
+
+> `restore` 恢复内核尚未合入 `main`（S7-02 支线），以下为其冻结语义；接入前不得对正式数据执行恢复。
 
 - **只允许恢复到新建的空数据根**；对已有/非空根拒绝（避免覆盖业务数据）。
 - 路径/符号链接/覆盖保护：受管根与后代不得是符号链接，解析保持在真实数据根内；发现逃逸即拒绝。
@@ -234,11 +238,11 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 > 以下为部署与运维必须遵守的边界；决策依据见《Commerce Ops Platform 安全决策记录》。
 
 - **数据根与凭证根分离且不嵌套**：平台 Files+SQLite 只在 `COMMERCE_OPS_DATA_ROOT`；初始化绝不创建/写 `secrets_root`；启动解析不一致则失败。
-- **专用非特权用户**：Web/Worker/Caddy 各以专用用户（systemd 模板定义，非 root）运行，降低越权面。
+- **专用非特权用户**：冻结为系统用户 `commerce-ops`（非 root）；Web/Worker/Caddy 三个单元**均以 `commerce-ops` 运行**，降低越权面。
 - **Caddy 只在高位 HTTP 端口 `8080`**（默认，可配置），Basic Auth 凭据从 **`users.caddy` snippet import**；FastAPI 上游固定回环；不触碰 s-ui/VPN 的 `80/443`。
-- **`users.caddy` / 凭据 / 备份边界**：
-  - `users.caddy`（Caddy Basic Auth 凭据派生片段）与各类 API Key 放 **`COMMERCE_OPS_SECRETS_ROOT`**，**不入库、不入 Git**（见根 `.gitignore` 的 secrets/env/数据库/备份排除）。
-  - 权限收紧：专用用户与 root 之外不可读；目录/文件按最小权限（示例占位 `0600`/`0700`，实际以系统规范为准）。
+- **`users.caddy` / 凭证根 / 备份边界**：
+  - `users.caddy`（Caddy Basic Auth 凭据派生片段）**不在 `COMMERCE_OPS_SECRETS_ROOT`**；固定部署默认 `/etc/commerce-ops-platform/caddy/users.caddy`，属主 `root:commerce-ops`、权限 `0640`，仅 `commerce-ops`/root 可读，不入库不入 Git。
+  - `COMMERCE_OPS_SECRETS_ROOT` **仅**存放渠道 / API 凭据（目录 `0700`、文件 `0600`），与数据根分离且不嵌套；默认不被备份、不入 Git。
   - 备份默认**不包含** secrets/凭据/日志/原始敏感返回；这些由各自边界单独管理。
 - **日志/错误脱敏**：日志与异常公开输出不携带 secrets、真实路径、token、密码/hash；`to_public` 只含安全 message。
 - **原始渠道响应脱敏留存**：渠道写入测试只用 fake server / 记录脱敏 fixture；生产原始响应如需留存必须**脱敏**后才可入存储，见安全决策文档 §7。
@@ -257,7 +261,8 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 | final-gate 纯领域报告内核（pre-gate / migration_replica） | ✅ 已实现内核 |
 | `install / apply / status / restart / logs / update / doctor / uninstall` 命令叶 | ⚠️ 待接线 |
 | production bootstrap（Web/Worker 依赖图装配） | ⚠️/⏳ 待接线（A2 支线） |
-| 一致备份/恢复内核 | ⚠️/⏳ 待接线（S7-02b 支线） |
+| 一致备份 + 确定性 verify 内核 | ✅ 已实现内核（S7-02 backup core） |
+| `restore` 恢复内核 | ⚠️/⏳ 待接线（S7-02 支线） |
 | 统一迁移编排（dry-run/apply/verify/report） | ⚠️/⏳ 待接线（S7-02） |
 | Web 认证/CSRF/越权等安全验收 | ⏳ 待执行（S7-03a1） |
 | 正式数据迁移 | 🚫 不得执行（待 S7-04/05 授权） |

@@ -67,8 +67,8 @@
 - **决策**：Caddy 提供 **Basic Auth**（凭据从 `users.caddy` snippet import），通过后**删除外部传入的身份 Header，再覆盖设置可信 `X-Authenticated-User`**，并 reverse_proxy 到**固定回环** FastAPI。
 - **授权判定位置**：FastAPI 侧 Authorization 依据**可信身份 Header** 解析出用户角色（`viewer`→`editor`→`publisher`→`admin`，单调）并做能力（Capability）检查。Caddy 不是授权边界。
 - **覆盖规则**：外部/上游伪造的身份 Header 一律被剥离覆盖；不允许客户端自报身份。覆盖结构由部署资产内核保证（反例：夹带伪造 Header 必须被 Caddy 覆盖结构拒绝）。
-- **用户权威存储**（schema v14）只保存 username、角色、enabled、非敏感时间；**不保存密码/hash/token**；username 使用冻结规则；**无 delete**（用 disable）。密码/Basic Auth 派生值存于 `users.caddy`（见 §7），不在用户库。
-- **首启身份时序**：新系统只读启动；Admin 经统一 CLI（不经 HTTP）直接 `user add` 建立首批权威用户，Web 通过用户 resolver 解析启用用户。禁用/未知用户 resolve 返回 None（不授权）；损坏行 fail-closed 而非静默授权。
+- **用户权威存储**（schema v14）只保存 username、角色、enabled、非敏感时间；**不保存密码/hash/token**；username 使用冻结规则；**无 delete**（用 disable）。密码/Basic Auth 派生值存于 `users.caddy`（固定路径，见 §7），不在用户库。
+- **首启身份时序**：新系统只读启动；Admin 经统一 CLI（不经 HTTP）`user add` 写 SQLite 建立首批权威用户。`user add/update` 后 FastAPI 身份 resolver **每请求现读** SQLite，故角色变更与 `disable` **立即生效、无需 `apply`**：禁用/未知用户 resolve 返回 None（Caddy Basic Auth 认证仍可通过，但 FastAPI 立即拒绝该身份）；损坏行 fail-closed 而非静默授权。`deploy apply` **只负责首次安装 / 加载 Caddy 配置**以启用 Basic Auth（首个用户处于 `pending_apply`，`apply` 后才可 Basic Auth 登录）。
 - **状态**：覆盖结构、用户存储 ✅ 内核；认证 Header 伪造 / 四角色越权等 Web 安全验收 ⏳ 待执行（S7-03a1 支线）。
 
 ---
@@ -96,10 +96,10 @@
 
 ### S-5 secret 边界
 
-- **数据根与凭证根分离且不嵌套**：Files + SQLite 只在 `COMMERCE_OPS_DATA_ROOT`；`COMMERCE_OPS_SECRETS_ROOT` 独立存 API Key/渠道凭证/`users.caddy` 凭据派生片段。初始化、备份**不写、不含** secrets 根。
+- **数据根与凭证根分离且不嵌套**：Files + SQLite 只在 `COMMERCE_OPS_DATA_ROOT`；`COMMERCE_OPS_SECRETS_ROOT` 独立存**仅渠道/API 凭据**，**不含 `users.caddy`**。初始化、备份**不写、不含** secrets 根。
 - 平台启动/初始化**绝不静默 enable-writes、绝不创建/写 secrets_root**。
-- **不入库、不入 Git**：secrets、`.env`、`users.caddy`、*.db、备份、日志等在根 `.gitignore` 全局排除；任何真实值不得进入文档/交付物。
-- **权限**：secrets 根与 `users.caddy` 收紧为专用用户与 root 可读（最小权限，示例占位 `0700` 目录 / `0600` 文件，按系统规范落实）；备份不含 secrets。
+- **不入库、不入 Git**：secrets、`.env`、`users.caddy`、*.db、备份、日志等的真实值不得进入 Git/交付物（根 `.gitignore` 全局排除 secrets/env/数据库/备份）。
+- **权限与固定路径**：系统专用用户冻结为 **`commerce-ops`**（非 root），Web/Worker/Caddy 三单元均以 `commerce-ops` 运行。`users.caddy` 固定部署默认 `/etc/commerce-ops-platform/caddy/users.caddy`，属主 `root:commerce-ops`、权限 `0640`；`COMMERCE_OPS_SECRETS_ROOT`（渠道/API 凭据）目录 `0700`、文件 `0600`。两者均仅专用用户与 root 可读；备份不含 secrets。
 - **日志/错误脱敏**：日志与异常公开输出不携带 secrets、真实路径、token、密码/hash；`to_public` 深拷贝安全标量。
 - **状态**：数据根/凭证根分离、gitignore、权限边界 ✅；生产正式凭证根使用与校验 ⏳/🚫（待 bootstrap 接线 + S7-04/05）。
 
