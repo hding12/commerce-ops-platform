@@ -590,18 +590,20 @@ def test_rejects_missing_public_base_url() -> None:
         ("https://", "invalid_value"),
         ("https://user:pass@api.paris.example.test/v2", "invalid_value"),
         ("https://api.paris.example.test/v2#fragment", "invalid_value"),
+        ("https://api.paris.example.test/v2?campaign=summer", "invalid_value"),
+        ("https://api.paris.example.test/v2?x=1&y=2", "invalid_value"),
     ],
 )
 def test_rejects_invalid_or_non_https_public_base_url(bad_url: str, expected_reason: str) -> None:
-    router, _, session_rec, adapter_rec = make_router()
+    router, resolver, session_rec, adapter_rec = make_router()
     account = make_account(profile={"public_base_url": bad_url})
     with pytest.raises(ConfigurationError) as exc:
         router.check_account(account)
     assert exc.value.details["field"] == "public_base_url"
     assert _reason(exc.value) == expected_reason
-    # 错误不回显 URL 值。
+    # 错误不回显 URL 值；reject 路径零 session/零 adapter/零 resolver。
     assert bad_url not in _public(exc.value)
-    assert session_rec.kwargs == [] and adapter_rec.sessions == []
+    assert session_rec.kwargs == [] and adapter_rec.sessions == [] and resolver.calls == []
 
 
 @pytest.mark.parametrize(
@@ -620,15 +622,25 @@ def test_rejects_endpoint_values_unusable_even_through_duck_accounts(bad_value: 
     assert session_rec.kwargs == [] and adapter_rec.sessions == []
 
 
-@pytest.mark.parametrize("bad_url", ["http://bff.paris.example.test", "not-a-url", "https://"])
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://bff.paris.example.test",
+        "not-a-url",
+        "https://",
+        "https://bff.paris.example.test/api?store=1",
+        "https://bff.paris.example.test/api?v=2026&lang=es",
+    ],
+)
 def test_rejects_invalid_bff_base_url_when_provided(bad_url: str) -> None:
-    router, _, session_rec, adapter_rec = make_router()
+    router, resolver, session_rec, adapter_rec = make_router()
     account = make_account(profile={"public_base_url": PUBLIC_A, "bff_base_url": bad_url})
     with pytest.raises(ConfigurationError) as exc:
         router.check_account(account)
     assert exc.value.details["field"] == "bff_base_url"
     assert bad_url not in _public(exc.value)
-    assert session_rec.kwargs == [] and adapter_rec.sessions == []
+    # reject 路径零 session/零 adapter/零 resolver（带 query 也须零 IO）。
+    assert session_rec.kwargs == [] and adapter_rec.sessions == [] and resolver.calls == []
 
 
 def test_duck_account_without_bff_key_resolves_without_bff() -> None:

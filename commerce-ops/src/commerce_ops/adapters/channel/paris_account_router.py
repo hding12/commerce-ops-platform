@@ -141,10 +141,10 @@ def _require_https_endpoint(value: object, *, field: str) -> str:
 
     必须为去除首尾空白后非空的 ``str``（首尾空白/空串拒绝，不悄悄 trim）、不含
     控制字符；``urlsplit`` 后 scheme 必须为 ``https``、必须有 host、不得携带
-    userinfo 或 fragment（凭证不在 URL 中传输；base url 不含片段）。缺失
-    （``None`` 由调用方先行处理）之外，非字符串/空/空白/控制字符/畸形 →
-    ``invalid_value``；scheme 非 https → ``not_https``。错误固定文案 + 稳定
-    reason，不回显值。
+    userinfo、fragment 或 query（base URL 后续拼接 API path；带 query 会形成
+    错误/歧义请求）。缺失（``None`` 由调用方先行处理）之外，非字符串/空/空白/
+    控制字符/畸形 → ``invalid_value``；scheme 非 https → ``not_https``。错误
+    固定文案 + 稳定 reason，不回显值。
     """
     if isinstance(value, bool) or not isinstance(value, str) or not value:
         raise _config_error(field, "invalid_value", _INVALID_ENDPOINT_MESSAGE)
@@ -160,7 +160,7 @@ def _require_https_endpoint(value: object, *, field: str) -> str:
         raise _config_error(field, "not_https", _HTTP_ENDPOINT_MESSAGE)
     if not parts.hostname or parts.username is not None or parts.password is not None:
         raise _config_error(field, "invalid_value", _INVALID_ENDPOINT_MESSAGE)
-    if parts.fragment:
+    if parts.fragment or parts.query:
         raise _config_error(field, "invalid_value", _INVALID_ENDPOINT_MESSAGE)
     return value
 
