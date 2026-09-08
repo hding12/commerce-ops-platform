@@ -1,0 +1,31 @@
+{
+  "task_id": "2026-09-08-ads-campaign-observation-docs",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-ads-campaign-observation-docs",
+  "objective": "补充 Ads schema v2 文档，清晰说明 Campaign Health 原始日级指标、Campaign 当前预算配置快照及预算历史边界，避免把导出遗漏误判为采集遗漏。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "mercado-ops/tool-src/README.md",
+    "mercado-ops/tool-src/docs/plans/2026-09-08-ads-fact-collector-v2-design.md"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/**",
+    "product-core/**",
+    "paris-ops/**",
+    "mercado-ops/tool-src/src/**",
+    "mercado-ops/tool-src/tests/**",
+    "workspace/**",
+    "AGENTS.md",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "说明 campaign_daily_metric_observations 保留 impression_share、top_impression_share、lost_impression_share_by_budget、lost_impression_share_by_ad_rank、acos_benchmark，并使用 *_api_raw 原值，不换算、不生成红黄绿或 0-100 health score。",
+    "说明 campaign_state_observations 保存每次 campaign search/detail 返回的当前配置事实，包括存在时的 budget、daily_budget、automatic_budget、strategy、acos_target、last_updated 等，但不保证每个账号/API 响应都包含全部字段。",
+    "明确多次运行并由调用方保存不可变输出才能形成本地 observed snapshot 历史；这不是 Mercado Libre 权威预算变更事件日志。",
+    "依据当前官方 Product Ads 阅读文档，只能表述为未发现/未文档化专用预算变更历史端点，不能断言平台绝对不存在；附官方当前文档直链。",
+    "保持文档中文、最小充分，不写真实店铺、campaign、预算或凭证数据；diff check 通过。"
+  ]
+}
