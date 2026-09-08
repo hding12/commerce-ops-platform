@@ -1,25 +1,30 @@
 """``commerce_ops.cli.web`` —— S7-01 A3 ``web serve`` 进程叶（仅本地回环）。
 
-定位与边界（本文件即 A3 契约面）：
+定位与边界（本文件即 A3 契约面；S7-01v 生产 Web 启动设置）：
 
 - 提供统一 ``commerce-ops`` 的 ``web serve`` 命令叶（``--host`` 只允许
-  ``127.0.0.1`` / ``::1``；``--port`` 1–65535；默认 127.0.0.1:8000）。本模块
-  **不注册到共享 CLI 注册器**（``cli.main.register_default_commands``），也不修改
-  ``cli.main``；注册由后续独立接线任务经 ``register`` / ``make_command`` /
-  ``Command(name=NAME, ..., handler=dispatch, configure=configure)`` 完成。
+  ``127.0.0.1`` / ``::1``；``--port`` 1–65535；默认 127.0.0.1:8000）。默认
+  生产注册组合（``cli.main.register_default_commands``，S7-01v 起）把本命令
+  接入统一 CLI；本模块自身**不**在导入时自注册，注册经 ``register`` /
+  ``make_command`` / ``Command(name=NAME, ..., handler=dispatch,
+  configure=configure)`` 完成（worker 与 ``system enable-writes`` 均不在本
+  模块，也不由本任务注册）。
 - **命令面**：``configure`` 只追加 ``serve`` 叶与 ``--host``/``--port``；不暴露
   ``--workers`` / ``--reload`` / 公网绑定参数。host 由 argparse ``choices`` 拒绝
   非回环值（用法错误退出 2）；port 由 argparse 自定义类型拒绝非法值（同 2）。
-  核心校验（``_validate_bind``）在任何引导之前再执行一次（程序化路径稳定受控
-  错误、reason 冻结 token），与 argparse 语义一致。
-- **导入/帮助零副作用**：导入本模块（含 ``register``/``configure``/命令构建）零
-  env/文件/网络副作用；web 工厂（``commerce_ops.web.create_app``）与 uvicorn 只在
-  实际构建/运行时惰性导入。只有 ``serve`` 叶的 ``dispatch`` 才解析配置
-  （``bootstrap.resolve_config``）、显式引导（``bootstrap.initialize_runtime`` →
-  ``bootstrap.open_runtime``）、执行**一次**启动恢复
-  （``runtime.recovery_service.recover_pending()``），随后经
-  ``Runtime.web_dependencies`` 构建完整真实 Web 依赖并 ``create_app``，最后由
-  单进程 uvicorn 运行。
+  ``--host``/``--port`` 只在**显式给出**时出现在 Namespace（默认不发值）；实际
+  绑定由分派时从同一 environ 解析（见下）。核心校验（``_validate_bind``）在任
+  何引导之前再执行一次（程序化路径稳定受控错误、reason 冻结 token）。
+- **分派才解析环境（S7-01v）**：只有 ``serve`` 叶的 ``dispatch`` 才
+  ``resolve_config`` 并从**同一 environ** 解析 ``WEB_BIND``（只允许回环地址与
+  合法端口；缺省/空白取默认 127.0.0.1:8000）与新增 ``WEB_ALLOWED_HOSTS``
+  （Host allowlist；缺失/空白/非法 → 稳定 ``configuration_error``）。显式 CLI
+  ``--host``/``--port`` 逐字段覆盖对应环境值；显式注入的 ``allowed_hosts``
+  seams 覆盖环境解析（注入优先）。其余副作用（显式引导
+  ``bootstrap.initialize_runtime`` → ``bootstrap.open_runtime``、执行**一次**
+  启动恢复 ``runtime.recovery_service.recover_pending()``、经
+  ``Runtime.web_dependencies`` 构建完整真实 Web 依赖并 ``create_app``）只发
+  生在 ``serve`` 实际运行时；uvicorn 惰性导入、单进程。
 - **引导纪律**：初始化只允许新空数据根（幂等）；既有数据库 schema 落后（BEHIND）
   / 未初始化 / 不可读一律 fail-closed（``configuration_error``，退出 3），**绝不
   自动迁移既有落后 DB、绝不静默 enable-writes**（运行模式只读自持久 system state，
@@ -28,11 +33,15 @@
   ``require_all_groups=True`` 固定）构造：intake/channel 两组缺省（未显式注入完整
   bundle）时按该组已核实缺失的生产 Port 实现抛稳定 ``configuration_error``
   （details 带 ``groups``/``blockers`` 精确符号）；media/inventory 组由生产代码
-  自动装配真实 bundle。CSRF secret 只接受调用方显式注入的窄值/provider（本模块
-  不发明、不读取任何 secrets 文件布局），缺省（两者均未注入）抛
-  ``configuration_error``/``csrf_secret_required``——**禁止 fake、固定 secret、
-  弱默认或静默关闭服务组**。allowed hosts 缺省空集（fail-closed，须显式放行真实
-  Host）；可信代理缺省只信回环（``127.0.0.1``/``::1``）。
+  自动装配真实 bundle。
+- **CSRF 默认来源（S7-01v）**：``csrf_secret`` 与 ``csrf_secret_provider`` 都未
+  显式注入时，生产默认 provider 只读取 ``<COMMERCE_OPS_SECRETS_ROOT>/web/
+  csrf.secret``（lstat 必须为非符号链接普通文件、内容达到 ``CSRF_SECRET_MIN_``
+  ``BYTES`` 安全最小长度、权限不允许组写/其它读写；任何失败错误安全且不回显
+  路径或内容，缺文件 → ``csrf_secret_required``，形态/权限/长度不安全 →
+  ``csrf_secret_invalid``）。该受控文件由 ``deploy install/apply`` 幂等原子
+  ensure（S7-01v）；**显式注入 ``csrf_secret``/``csrf_secret_provider`` 时注入
+  优先且绝不读取文件**。禁止 fake、固定 secret、弱默认或静默关闭服务组。
 - **注入缝（app/runtime/server）**：``serve``/``dispatch`` 提供窄注入关键字——
   ``csrf_secret`` / ``csrf_secret_provider`` / ``allowed_hosts`` /
   ``trusted_proxy_hosts`` / ``clock`` / 四组服务 bundle（intake/media/inventory/
@@ -46,7 +55,8 @@
   （配置/依赖/存储）→ 3 或 1；**任何异常输出不含路径、secret、token、payload 或
   traceback**（只输出安全公开 message 或固定文案）。
 
-本模块只使用 Python 标准库 + 既有冻结合同/CLI 骨架/bootstrap/`_errors`；
+本模块只使用 Python 标准库 + 既有冻结合同/CLI 骨架/bootstrap/`_errors`/
+``deploy_assets``（Host allowlist 语法与 CSRF 文件策略的唯一静态实现）；
 ``commerce_ops.web``、FastAPI 与 uvicorn 均在需要时才惰性导入。
 """
 
@@ -55,6 +65,7 @@ from __future__ import annotations
 import argparse
 import errno
 import functools
+import os
 import sys
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
@@ -65,6 +76,7 @@ from commerce_ops.application.contracts import (
     ErrorCode,
 )
 from commerce_ops.cli import bootstrap
+from commerce_ops.cli import deploy_assets
 from commerce_ops.cli._errors import ExitCode
 from commerce_ops.cli.main import Command, Registrar
 from commerce_ops.config import RuntimeConfig
@@ -83,6 +95,9 @@ __all__ = [
     "serve",
     "register",
     "make_command",
+    "read_production_csrf_secret",
+    "resolve_env_bind",
+    "resolve_env_allowed_hosts",
 ]
 
 #: 顶层子命令名（registrar 注册的 ``Command.name``）。
@@ -99,6 +114,10 @@ DEFAULT_PORT = 8000
 MIN_PORT = 1
 MAX_PORT = 65535
 
+#: 分派时从同一 environ 解析的运行环境变量（S7-01v）。
+ENV_WEB_BIND = "WEB_BIND"
+ENV_ALLOWED_HOSTS = "WEB_ALLOWED_HOSTS"
+
 #: 允许的 ``--host`` 值：只含 IPv4/IPv6 回环（拒绝 0.0.0.0 / 主机名）。
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 
@@ -107,8 +126,12 @@ _HOST_CHOICES: tuple[str, ...] = tuple(sorted(LOOPBACK_HOSTS))
 
 # 受控失败 details 的稳定 reason token（冻结；新增须 Codex 审核）。
 _REASON_CSRF_REQUIRED = "csrf_secret_required"
+_REASON_CSRF_FILE_UNSAFE = "csrf_secret_invalid"
 _REASON_NON_LOOPBACK_HOST = "non_loopback_host"
 _REASON_INVALID_PORT = "invalid_port"
+_REASON_INVALID_WEB_BIND = "invalid_web_bind"
+_REASON_ALLOWED_HOSTS_REQUIRED = "allowed_hosts_required"
+_REASON_ALLOWED_HOSTS_INVALID = "invalid_allowed_hosts"
 
 # 安全固定文案（不携带任何内部细节）。
 _UNEXPECTED_ERROR_TEXT = "发生未预期的内部错误。"
@@ -151,6 +174,111 @@ def _validate_bind(host: str, port: int) -> None:
             "端口必须是 1–65535 之间的整数",
             details={"field": "port", "reason": _REASON_INVALID_PORT},
         )
+
+
+def _effective_environ(environ: Mapping[str, str] | None) -> Mapping[str, str]:
+    """environ 归一：``None`` 时取进程环境（与 ``resolve_config`` 同一来源）。"""
+    return os.environ if environ is None else environ
+
+
+def resolve_env_bind(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, int] | None:
+    """从 environ 解析 ``WEB_BIND`` → ``(host, port)``（零 IO；只允许回环）。
+
+    - 环境变量缺失或空白 → 返回 ``None``（调用方取冻结默认值）；
+    - 值存在但非「回环地址 + 合法端口」→ 稳定 ``configuration_error`` /
+      ``invalid_web_bind``（公开信息不回显环境值；语法策略复用
+      ``deploy_assets.parse_upstream``——只允许字面回环 127.0.0.1 / ::1）。
+    """
+    env = _effective_environ(environ)
+    raw = env.get(ENV_WEB_BIND)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        spec = deploy_assets.parse_upstream(raw)
+    except ConfigurationError:
+        raise ConfigurationError(
+            "WEB_BIND 必须是回环地址:端口（仅 127.0.0.1 或 ::1）",
+            details={"field": ENV_WEB_BIND, "reason": _REASON_INVALID_WEB_BIND},
+        ) from None
+    assert spec.host is not None
+    return spec.host, spec.port
+
+
+def resolve_env_allowed_hosts(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """从 environ 解析 ``WEB_ALLOWED_HOSTS`` → 规范化 Host 条目元组（零 IO）。
+
+    - 缺失/空白 → 稳定 ``configuration_error``/``allowed_hosts_required``
+      （fail-closed：生产 web 必须显式放行真实 Host）；
+    - 值非法（语法/形态/重复歧义；策略在 ``deploy_assets.parse_allowed_hosts_``
+      ``text``）→ ``configuration_error``/``invalid_allowed_hosts``，公开信息
+      不回显条目内容。
+    """
+    env = _effective_environ(environ)
+    raw = env.get(ENV_ALLOWED_HOSTS)
+    if raw is None or not raw.strip():
+        raise ConfigurationError(
+            "缺少 Host allowlist：必须显式设置 WEB_ALLOWED_HOSTS"
+            "（公网域名/IP，可含 :端口）",
+            details={"field": ENV_ALLOWED_HOSTS, "reason": _REASON_ALLOWED_HOSTS_REQUIRED},
+        )
+    try:
+        entries = deploy_assets.parse_allowed_hosts_text(raw)
+    except ConfigurationError:
+        raise ConfigurationError(
+            "WEB_ALLOWED_HOSTS 含非法 Host（拒绝 scheme/path/query/fragment/"
+            "通配符/控制字符/未括 IPv6/重复歧义条目）",
+            details={"field": ENV_ALLOWED_HOSTS, "reason": _REASON_ALLOWED_HOSTS_INVALID},
+        ) from None
+    if not entries:
+        raise ConfigurationError(
+            "缺少 Host allowlist：WEB_ALLOWED_HOSTS 必须含至少一个合法 Host",
+            details={"field": ENV_ALLOWED_HOSTS, "reason": _REASON_ALLOWED_HOSTS_REQUIRED},
+        )
+    return entries
+
+
+def read_production_csrf_secret(config: RuntimeConfig) -> bytes:
+    """生产默认 CSRF 值：只读 ``<COMMERCE_OPS_SECRETS_ROOT>/web/csrf.secret``。
+
+    安全约束（S7-01v，策略实现在 ``deploy_assets.check_csrf_secret_file``）：
+    lstat 必须为非符号链接普通文件；内容长度 ≥ ``CSRF_SECRET_MIN_BYTES``；
+    权限不允许组写或其它读写。任何失败 fail-closed 且公开信息**不回显路径或
+    内容**：文件缺失 → ``csrf_secret_required``；符号链接/目录/弱权限/过短/
+    不可读 → ``csrf_secret_invalid``。本函数只被 ``serve`` 在 ``csrf_secret`` 与
+    ``csrf_secret_provider`` 都未显式注入时调用；显式注入优先且绝不读文件。
+    """
+    path = deploy_assets.csrf_secret_path(config.secrets_root)
+    try:
+        deploy_assets.check_csrf_secret_file(path)
+    except ConfigurationError as exc:
+        if exc.details.get("reason") == deploy_assets.REASON_CSRF_SECRET_MISSING:
+            raise ConfigurationError(
+                "web serve 需要可用的 CSRF secret（secrets 根下受管 CSRF 文件"
+                "当前缺失；请先执行 commerce-ops deploy install/apply 生成）",
+                details={"reason": _REASON_CSRF_REQUIRED},
+            ) from None
+        raise ConfigurationError(
+            "CSRF secret 文件形态/权限/长度不安全，拒绝启动",
+            details={"reason": _REASON_CSRF_FILE_UNSAFE},
+        ) from None
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        raise ConfigurationError(
+            "CSRF secret 文件不可读，拒绝启动",
+            details={"reason": _REASON_CSRF_FILE_UNSAFE},
+        ) from None
+    if len(data) < deploy_assets.CSRF_SECRET_MIN_BYTES:
+        raise ConfigurationError(
+            "CSRF secret 内容过短（未达到安全最小长度）",
+            details={"reason": _REASON_CSRF_FILE_UNSAFE},
+        )
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -250,13 +378,19 @@ def serve(
     app_factory: Callable[..., Any] = _default_app_factory,
     runner: Callable[..., None] = _default_runner,
 ) -> None:
-    """执行 ``web serve``：绑定校验 → 显式引导 → 一次启动恢复 → 完整依赖 → app。
+    """执行 ``web serve``：绑定校验 → CSRF 可用性 → 显式引导 → 一次恢复 → 完整依赖。
 
+    ``host``/``port``/``allowed_hosts`` 由调用方（``dispatch``）解析好再传入：
+    生产路径在分派时从同一 environ 解析 ``WEB_BIND`` 与 ``WEB_ALLOWED_HOSTS``
+    （显式 CLI ``--host``/``--port`` 逐字段覆盖环境值）；本函数不读取环境。
     顺序（冻结；恢复必须发生在任何 app 构造之前）：
 
     1. ``_validate_bind(host, port)``：只允许回环；非回环/非法端口 → 稳定受控错误。
-    2. CSRF 显式注入检查：``csrf_secret`` 与 ``csrf_secret_provider`` 都缺省 →
-       ``configuration_error``/``csrf_secret_required``（无固定/弱默认 secret）。
+    2. CSRF 可用性：``csrf_secret`` 与 ``csrf_secret_provider`` 都缺省 → 生产默认
+       provider 读取 ``<COMMERCE_OPS_SECRETS_ROOT>/web/csrf.secret``（缺失 →
+       ``configuration_error``/``csrf_secret_required``；符号链接/目录/弱权限/过短
+       /不可读 → ``csrf_secret_invalid``；公开信息不回显路径/内容）——先于任何
+       引导 fail-closed；**显式注入时注入优先且绝不读文件**（无固定/弱默认 secret）。
     3. ``initialize(config)``：显式引导（幂等；既有落后 DB fail-closed，不自动迁移、
        不 enable-writes）。
     4. ``open_runtime(config)``：打开真实运行时（schema 必须 CURRENT）。
@@ -275,11 +409,7 @@ def serve(
     """
     _validate_bind(host, port)
     if csrf_secret is None and csrf_secret_provider is None:
-        raise ConfigurationError(
-            "web serve 需要显式注入 CSRF secret（csrf_secret 值或"
-            " csrf_secret_provider 工厂）；缺少时 Web 写面无法安全开启，拒绝启动",
-            details={"reason": _REASON_CSRF_REQUIRED},
-        )
+        csrf_secret = read_production_csrf_secret(config)
     if not callable(app_factory) or not callable(runner):
         raise ConfigurationError(
             "app_factory 与 runner 必须可调用",
@@ -319,8 +449,13 @@ def configure(subparser: argparse.ArgumentParser) -> None:
     """为 ``web`` 命令追加 ``serve`` 叶与 ``--host``/``--port``（argparse 嵌套）。
 
     ``--host`` 以 ``choices`` 拒绝 0.0.0.0/主机名/其它地址（用法错误退出 2）；
-    ``--port`` 以自定义类型拒绝非 1–65535 整数（同 2）。**不暴露** workers/reload/
-    公网绑定/CSRF 等参数（注入面在 ``dispatch``/``serve`` 关键字）。
+    ``--port`` 以自定义类型拒绝非 1–65535 整数（同 2）。
+
+    - 两个参数默认都不发值到 Namespace（``argparse.SUPPRESS``）：只有**显式给出**
+      才出现在 namespace，从而分派时可逐字段覆盖 ``WEB_BIND`` 环境值；未给出时
+      由分派从同一 environ 解析（环境缺失/空白取冻结默认 127.0.0.1:8000）。
+    - **不暴露** workers/reload/公网绑定/CSRF 等参数（注入面在
+      ``dispatch``/``serve`` 关键字；Host allowlist 经环境 ``WEB_ALLOWED_HOSTS``）。
     """
     leaves = subparser.add_subparsers(
         dest="web_leaf",
@@ -333,23 +468,31 @@ def configure(subparser: argparse.ArgumentParser) -> None:
         SERVE_LEAF,
         help="启动 Web 服务进程（仅本地回环监听；单进程 uvicorn）",
         description=(
-            "引导数据根并执行启动恢复后，以单进程 uvicorn 在回环地址上运行完整"
-            " Web 应用；生产组合未齐备（intake/channel/CSRF 未注入）时 fail-closed。"
+            "分派时从同一 environ 解析 WEB_BIND 与 WEB_ALLOWED_HOSTS 后，引导数据根"
+            "并执行启动恢复，以单进程 uvicorn 在回环地址上运行完整 Web 应用；"
+            "CSRF 默认读 secrets 根受管文件；生产组合未齐备（intake/channel）时"
+            " fail-closed。"
         ),
     )
     serve_parser.add_argument(
         "--host",
-        default=DEFAULT_HOST,
         choices=_HOST_CHOICES,
+        default=argparse.SUPPRESS,
         metavar="HOST",
-        help=f"监听地址（只允许回环；默认 {DEFAULT_HOST}）",
+        help=(
+            f"监听地址（只允许回环 127.0.0.1/::1；显式给出时覆盖 WEB_BIND 的"
+            f"主机部分；缺省取 WEB_BIND，无环境时默认 {DEFAULT_HOST}）"
+        ),
     )
     serve_parser.add_argument(
         "--port",
-        default=DEFAULT_PORT,
         type=_argparse_port,
+        default=argparse.SUPPRESS,
         metavar="PORT",
-        help=f"监听端口（1–65535；默认 {DEFAULT_PORT}）",
+        help=(
+            f"监听端口（1–65535；显式给出时覆盖 WEB_BIND 的端口部分；缺省取"
+            f"WEB_BIND，无环境时默认 {DEFAULT_PORT}）"
+        ),
     )
 
 
@@ -366,7 +509,7 @@ def dispatch(
     environ: Mapping[str, str] | None = None,
     csrf_secret: str | bytes | None = None,
     csrf_secret_provider: Callable[[], str | bytes] | None = None,
-    allowed_hosts: Iterable[str] = (),
+    allowed_hosts: Iterable[str] | None = None,
     trusted_proxy_hosts: Iterable[str] | None = None,
     clock: Callable[[], float] | None = None,
     intake_services: Any | None = None,
@@ -381,31 +524,55 @@ def dispatch(
 ) -> int:
     """``web`` 命令分派：``serve`` 叶实际执行（其余/缺省叶为用法错误）。
 
-    只在 serve 叶才 ``resolve_config`` 并引导/恢复/构建/运行；任何解析与运行
-    失败都输出**安全公开**文本到 stderr 并返回冻结退出码，不外抛、不泄漏路径/
-    secret/token/payload/traceback：
+    **只在 serve 叶**才 ``resolve_config``，并从**同一 environ**（``environ`` 为
+    ``None`` 时取进程环境）解析 ``WEB_BIND``（缺省/空白取冻结默认；非回环/非法
+    → ``invalid_web_bind``）与新增 ``WEB_ALLOWED_HOSTS``（缺失/空白 →
+    ``allowed_hosts_required``；非法/重复歧义 → ``invalid_allowed_hosts``）；显式
+    CLI ``--host``/``--port`` 逐字段覆盖 ``WEB_BIND`` 对应部分；显式注入的
+    ``allowed_hosts`` seams 覆盖环境解析（注入优先）。随后才引导/恢复/构建/运行；
+    任何解析与运行失败都输出**安全公开**文本到 stderr 并返回冻结退出码，不外抛、
+    不泄漏路径/secret/token/payload/traceback：
 
-    - ``configuration_error``（坏 env / 未初始化 / schema 落后 / 依赖缺失 / CSRF
-      缺失 / 非回环绑定）→ 3；其余受控 ``CommerceOpsError`` → 1。
+    - ``configuration_error``（坏 env / ``WEB_BIND`` 非法 / Host allowlist 缺失或
+      非法 / 未初始化 / schema 落后 / 依赖缺失 / CSRF 缺失或不安全 / 非回环绑定）
+      → 3；其余受控 ``CommerceOpsError`` → 1。
     - 绑定失败（EADDRINUSE/EACCES）→ 固定安全文案 + 1。
     - ``KeyboardInterrupt`` → 130；未知异常 → 固定安全文案 + 1（无 traceback）。
     - 正常（含 uvicorn 优雅停机）→ 0；argparse 用法错误在解析层 → 2。
 
-    全部注入关键字（CSRF/服务组/工厂/runner）与 ``serve`` 一一对应；后续接线可用
-    ``functools.partial(dispatch, ...)`` 或 ``make_command`` 绑定生产窄 provider。
+    全部注入关键字（CSRF/服务组/工厂/runner）与 ``serve`` 一一对应；默认生产
+    注册组合不加任何 seams（CSRF 由 ``serve`` 缺省读 secrets 根受控文件，Host
+    allowlist 由分派读环境）；后续接线可用 ``functools.partial(dispatch, ...)``
+    或 ``make_command`` 绑定窄注入。
     """
     if getattr(ns, "web_leaf", None) != SERVE_LEAF:
         sys.stderr.write(_LEAF_USAGE_TEXT)
         return int(ExitCode.USAGE)
     try:
         config = bootstrap.resolve_config(environ)
+        env_bind = resolve_env_bind(environ)
+        env_host, env_port = env_bind if env_bind is not None else (None, None)
+        host = (
+            getattr(ns, "host", None)
+            if getattr(ns, "host", None) is not None
+            else (DEFAULT_HOST if env_host is None else env_host)
+        )
+        port = (
+            getattr(ns, "port", None)
+            if getattr(ns, "port", None) is not None
+            else (DEFAULT_PORT if env_port is None else env_port)
+        )
+        if allowed_hosts is None:
+            hosts: Iterable[str] = resolve_env_allowed_hosts(environ)
+        else:
+            hosts = allowed_hosts
         serve(
             config,
-            host=getattr(ns, "host", DEFAULT_HOST),
-            port=getattr(ns, "port", DEFAULT_PORT),
+            host=host,
+            port=port,
             csrf_secret=csrf_secret,
             csrf_secret_provider=csrf_secret_provider,
-            allowed_hosts=allowed_hosts,
+            allowed_hosts=hosts,
             trusted_proxy_hosts=trusted_proxy_hosts,
             clock=clock,
             intake_services=intake_services,

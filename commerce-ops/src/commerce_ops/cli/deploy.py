@@ -45,6 +45,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import stat as stat_module
 import subprocess
@@ -1405,6 +1406,7 @@ def _install_plan_lines(
     else:
         lines.append("  来源：沿用已安装 release store")
     lines.append(f"  env 文件：{env_action}")
+    lines.append("  CSRF secret：secrets 根受控文件幂等原子 ensure（缺失生成高熵值；已存在且安全不轮换）")
     lines.append(f"  数据根初始化（空根建库；既有 CURRENT no-op）：{data_action}")
     lines.append("  渲染并落盘候选配置（env/单元/Caddyfile；不 enable、不 start、不 reload）")
     lines.append("  记录 installed 版本状态（deployed-version.json）")
@@ -1541,6 +1543,8 @@ def cmd_install(
         return int(0)
 
     # —— 写阶段 ——
+    # CSRF secret 幂等 ensure 最先执行：不安全/写入失败时零写入、零系统动作 fail-closed。
+    _ensure_csrf_secret(ctx)
     if not ctx.runner.user_exists(SERVICE_USER):
         ctx.runner.create_service_account(SERVICE_USER, SERVICE_GROUP)
     _ensure_deploy_directories(ctx, create_secrets_container=True)
@@ -1644,6 +1648,34 @@ def _apply_ownership_rules(ctx: DeployContext, paths: DeployPaths) -> None:
             )
 
 
+def _ensure_csrf_secret(ctx: DeployContext) -> None:
+    """对 ``<secrets_root>/web/csrf.secret`` 执行幂等原子 ensure（S7-01v）。
+
+    - 文件**不存在**：用 Python ``secrets.token_bytes`` 生成高熵值，经同目录
+      临时文件 + fsync + rename（``deploy_assets.write_atomic_bytes``）落盘；
+      父目录 ``web/`` 以 0750 创建；随后按矩阵校正归属/权限（文件
+      root:commerce-ops 0640、目录 root:commerce-ops 0750，root 语义在 runner）。
+    - 文件**已存在且安全**（``deploy_assets.check_csrf_secret_file``：非符号链接
+      普通文件、长度 ≥ ``CSRF_SECRET_MIN_BYTES``、权限不允许组写/其它读写）：
+      **绝不轮换或覆盖**，只做归属/权限矩阵校正。
+    - 符号链接 / 目录 / 弱权限 / 过短 / 写入失败一律 fail-closed（稳定
+      ``ConfigurationError``，reason 见 ``deploy_assets``；公开信息不回显路径或
+      内容）。本函数**从不读取或输出文件内容**。
+    """
+    path = da.csrf_secret_path(ctx.roots.secrets_root)
+    csrf_dir = os.path.dirname(path)
+    try:
+        da.check_csrf_secret_file(path)
+    except ConfigurationError as exc:
+        if exc.details.get("reason") != da.REASON_CSRF_SECRET_MISSING:
+            raise  # 已存在但不安全：fail-closed，绝不轮换/覆盖
+        da.ensure_directory(csrf_dir, mode=0o750)
+        data = secrets.token_bytes(da.CSRF_SECRET_GENERATED_BYTES)
+        da.write_atomic_bytes(path, data, mode=0o640)
+    ctx.runner.apply_ownership(path, owner="root", group=SERVICE_GROUP, mode=0o640)
+    ctx.runner.apply_ownership(csrf_dir, owner="root", group=SERVICE_GROUP, mode=0o750)
+
+
 # ---------------------------------------------------------------------------
 # apply / update 共享编排
 # ---------------------------------------------------------------------------
@@ -1685,6 +1717,7 @@ def _apply_plan_lines(ctx: DeployContext, *, state: DeployedState, needs_change:
         lines.append("  静态 preflight → caddy validate 候选 → 原子落盘 Caddyfile/单元")
         lines.append("  daemon-reload → enable +（active? restart : start）三单元 → postflight 冒烟")
     lines.append("  记录 applied 版本状态")
+    lines.append("  CSRF secret：secrets 根受控文件幂等原子 ensure（缺失生成高熵值；已存在且安全不轮换）")
     if state.pending_reload:
         lines.append("  检测到 pending_reload（外部变更待生效）→ 强制重新集成")
     return lines
@@ -1730,6 +1763,8 @@ def cmd_apply(ctx: DeployContext, *, dry_run: bool) -> int:
         _line(ctx, "-- 结束（dry-run，未执行任何写操作）--")
         return int(0)
 
+    # CSRF secret 幂等 ensure 先于备份/落盘：失败 fail-closed（配置错误），不产生备份/回滚噪音。
+    _ensure_csrf_secret(ctx)
     snapshot = take_config_snapshot(ctx)
     backup_dir = _backup_dir_for(ctx)
     write_backup(ctx, snapshot, backup_dir=backup_dir)

@@ -1,12 +1,13 @@
 """默认生产注册组合测试（S7-01f CLI registration）。
 
 覆盖：默认 ``main()`` 的 Registrar 只注册已实现的
-``credential / system / user / deploy / backup / restore / migration`` 七个叶命令
-（不注册 web/worker 进程命令，绝不注册 ``system enable-writes``）；帮助 / 版本零
-env / 文件 / 网络副作用；命令上下文惰性构造（导入、帮助、根帮助不解析 env，只有
-实际执行叶命令才构造）；未接线服务 fail-closed（``dependency_unavailable`` → 3，
-零写运行态）；注入 fake 上下文 / 服务时默认组合可分派且不执行任何生产写、服务
-管理与正式迁移；显式传入 registrar 的兼容行为保持不变。
+``credential / system / user / deploy / backup / restore / migration / web``
+八个叶命令（S7-01v 起含 ``web``；不注册 ``worker`` 进程命令，绝不注册
+``system enable-writes``）；帮助 / 版本零 env / 文件 / 网络副作用；命令上下文
+惰性构造（导入、帮助、根帮助不解析 env，只有实际执行叶命令才构造）；
+未接线服务 fail-closed（``dependency_unavailable`` → 3，零写运行态）；注入 fake
+上下文 / 服务时默认组合可分派且不执行任何生产写、服务管理与正式迁移；显式传入
+registrar 的兼容行为保持不变。
 
 纪律：只使用 ``tmp_path`` / ``monkeypatch`` / 内存 fake；不设置或依赖正式数据根；
 不触碰 secrets / 正式 state / 网络。子进程用例显式继承运行环境（含
@@ -37,7 +38,7 @@ from commerce_ops.cli.main import (
 )
 from commerce_ops.cli.user import UserCommandContext
 
-FROZEN_COMMANDS = ("backup", "credential", "deploy", "migration", "restore", "system", "user")
+FROZEN_COMMANDS = ("backup", "credential", "deploy", "migration", "restore", "system", "user", "web")
 
 _ENV_DATA_ROOT = "COMMERCE_OPS_DATA_ROOT"
 _ENV_SECRETS_ROOT = "COMMERCE_OPS_SECRETS_ROOT"
@@ -72,8 +73,8 @@ def test_default_command_names_frozen() -> None:
 def test_register_default_commands_wires_exactly_frozen_set() -> None:
     registrar = register_default_commands(Registrar())
     assert [command.name for command in registrar.commands] == list(FROZEN_COMMANDS)
-    assert "web" not in registrar.commands
-    assert "worker" not in registrar.commands
+    # S7-01v：web 已注册；worker 与 enable-writes 仍未接线
+    assert "worker" not in [command.name for command in registrar.commands]
     assert "enable-writes" not in [command.name for command in registrar.commands]
 
 
@@ -102,8 +103,8 @@ def test_default_root_help_lists_commands_and_no_forbidden(
     out = capsys.readouterr().out
     for name in FROZEN_COMMANDS:
         assert name in out
-    # 不出现尚未可生产运行的进程命令与 enable-writes 叶。
-    assert "web" not in out
+    # web serve 已注册；尚未可生产运行的 worker 进程命令与 enable-writes 叶不出现。
+    assert "web" in out
     assert "worker" not in out
     assert "enable-writes" not in out
     assert "usage: commerce-ops" in out

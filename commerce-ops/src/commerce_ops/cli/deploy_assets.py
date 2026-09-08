@@ -75,12 +75,30 @@ DEFAULT_CADDY_PUBLIC_ADDR = ":8080"
 DEFAULT_CADDY_UPSTREAM = "127.0.0.1:8000"
 DEFAULT_ENV_FILE = os.path.join(DEFAULT_CONFIG_ROOT, "commerce-ops.env")
 
+#: CSRF secret 受控文件（S7-01v）：位于 secrets 根下的固定相对路径。
+#: 该文件由 ``deploy install/apply`` 幂等原子 ensure（生成/校验，绝不读取内容），
+#: 由 ``web serve`` 的生产默认 CSRF provider 只读消费；文件与父目录按
+#: ``OWNERSHIP_RULES`` 落为 root:commerce-ops（组只读）。
+CSRF_SECRET_REL: tuple[str, str] = ("web", "csrf.secret")
+
+#: CSRF secret 内容最小安全长度（字节；读取侧与部署 ensure 共用同一策略）。
+#: 文件内容低于该长度即视为不可信（fail-closed）。
+CSRF_SECRET_MIN_BYTES = 32
+
+#: 部署 ensure 首次生成时写入的高熵字节数（Python ``secrets.token_bytes``；
+#: 超出最小长度留足余量）。
+CSRF_SECRET_GENERATED_BYTES = 48
+
+# 默认受管 CSRF 文件（remap_default_path 可整体平移到前缀根）
+DEFAULT_CSRF_SECRET_FILE = os.path.join(DEFAULT_SECRETS_ROOT, *CSRF_SECRET_REL)
+
 # env 冻结键集与顺序（§4.2；与 env/commerce-ops.env.template 行序一致）
 ENV_TEMPLATE_KEYS: tuple[str, ...] = (
     "COMMERCE_OPS_DATA_ROOT",
     "COMMERCE_OPS_SECRETS_ROOT",
     "COMMERCE_OPS_CADDY_USERS_FILE",
     "WEB_BIND",
+    "WEB_ALLOWED_HOSTS",
     "CADDY_PUBLIC_ADDR",
     "CADDY_UPSTREAM",
     "CADDY_BIN",
@@ -139,6 +157,10 @@ REASON_MARKER_MISSING = "marker_missing"
 REASON_UNEXPECTED_MARKER = "unexpected_marker"
 REASON_PORT_FORBIDDEN = "port_forbidden"
 REASON_PORT_INVALID = "port_invalid"
+REASON_ALLOWED_HOST_INVALID = "invalid_allowed_host"
+REASON_ALLOWED_HOST_DUPLICATE = "duplicate_allowed_host"
+REASON_CSRF_SECRET_MISSING = "csrf_secret_missing"
+REASON_CSRF_SECRET_UNSAFE = "csrf_secret_unsafe"
 REASON_NOT_LOOPBACK = "not_loopback"
 REASON_PATH_OVERLAP = "path_overlap"
 REASON_ASSET_MISSING = "asset_missing"
@@ -205,13 +227,16 @@ class EnvConfig:
     """已校验的部署 env（§4.2 冻结键集；字段为规范值，不含占位符/secret）。
 
     ``web_bind`` / ``caddy_public_addr`` / ``caddy_upstream`` 为 ``ListenSpec``；
-    ``as_env_mapping()`` 返回冻结键序的规范字符串映射。
+    ``web_allowed_hosts`` 为 ``WEB_ALLOWED_HOSTS`` 的规范化逗号分隔文本
+    （S7-01v；允许留空表示未配置，运行时 web serve 对空 allowlist 另行
+    fail-closed）；``as_env_mapping()`` 返回冻结键序的规范字符串映射。
     """
 
     data_root: str
     secrets_root: str
     caddy_users_file: str
     web_bind: ListenSpec
+    web_allowed_hosts: str
     caddy_public_addr: ListenSpec
     caddy_upstream: ListenSpec
     caddy_bin: str
@@ -248,6 +273,7 @@ class EnvConfig:
             raise _config("用户文件不得位于数据根之内", reason=REASON_PATH_OVERLAP)
 
         web_bind = _parse_loopback(mapping["WEB_BIND"], key="WEB_BIND")
+        web_allowed_hosts = ",".join(parse_allowed_hosts_text(mapping["WEB_ALLOWED_HOSTS"]))
         public_addr = _parse_listen(
             mapping["CADDY_PUBLIC_ADDR"], key="CADDY_PUBLIC_ADDR", forbid=True
         )
@@ -262,6 +288,7 @@ class EnvConfig:
             secrets_root=secrets_root,
             caddy_users_file=users_file,
             web_bind=web_bind,
+            web_allowed_hosts=web_allowed_hosts,
             caddy_public_addr=public_addr,
             caddy_upstream=upstream,
             caddy_bin=caddy_bin,
@@ -276,6 +303,7 @@ class EnvConfig:
             "COMMERCE_OPS_SECRETS_ROOT": self.secrets_root,
             "COMMERCE_OPS_CADDY_USERS_FILE": self.caddy_users_file,
             "WEB_BIND": self.web_bind.text,
+            "WEB_ALLOWED_HOSTS": self.web_allowed_hosts,
             "CADDY_PUBLIC_ADDR": self.caddy_public_addr.text,
             "CADDY_UPSTREAM": self.caddy_upstream.text,
             "CADDY_BIN": self.caddy_bin,
@@ -451,6 +479,134 @@ def parse_env_text(text: str) -> dict[str, str]:
             raise _config("环境文件值含控制字符", reason=REASON_INVALID_VALUE)
         result[key] = value
     return result
+
+
+# ---------------------------------------------------------------------------
+# WEB_ALLOWED_HOSTS（S7-01v）：Host allowlist 语法与规范化（纯函数、确定性）
+# ---------------------------------------------------------------------------
+#
+# 每个条目接受三种 Host 形态（可带可选 ``:port``，端口 1–65535）：
+#
+# - 域名：ASCII 字母/数字/连字符标签（点分；单标签也允许），大小写不敏感；
+# - IPv4：点分十进制四段（每段 0–255）；
+# - 方括号 IPv6：``[::1]`` / ``[2001:db8::1]`` 形态（禁止未括 IPv6 裸写）。
+#
+# 一律拒绝：控制字符、空白（条目内）、scheme（``://``）、path（``/``）、
+# query（``?``）、fragment（``#``）、通配符（``*``）、空条目，以及规范化后
+# 重复/歧义的条目（大小写折叠后相同视为重复）。规范化 = 去首尾空白 +
+# 小写（IPv6 十六进制一并小写）+ 端口归一为十进制。空/全空白输入返回空元组
+# （部署 env 允许留空，运行时 web serve 对空 allowlist 另行 fail-closed）。
+
+# 域名标签：字母/数字开头结尾，中间可含连字符，单标签 1–63 字符（整体点分）
+_HOSTNAME_RE = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+)
+_IPV4_RE = re.compile(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}")
+_IPV6_INNER_RE = re.compile(r"[0-9A-Fa-f:]+(?::[0-9A-Fa-f]+)*")
+_PORT_RE = re.compile(r"[0-9]{1,5}")
+
+# Host 条目内允许的全部字符（用于快速拒绝控制字符与其它不可见形态）
+_HOST_ENTRY_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:[]-"
+)
+
+
+def _parse_host_port(raw: str) -> tuple[str, str | None]:
+    """解析一个无括号 host 条目（域名/IPv4）与可选端口；非法即抛。
+
+    返回 (host 原样, 端口十进制串或 None)。host 只做词法/结构校验，大小写
+    规范化由调用方负责；任何含 scheme/path/query/fragment/通配符/空白/
+    控制字符或未括 IPv6 的形态都在此拒绝。
+    """
+    if not raw:
+        raise _config("Host allowlist 含空条目", reason=REASON_ALLOWED_HOST_INVALID)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise _config("Host allowlist 含非法控制字符", reason=REASON_ALLOWED_HOST_INVALID)
+    if any(ch not in _HOST_ENTRY_CHARS for ch in raw):
+        raise _config("Host 含非法字符（拒绝 scheme/path/query/fragment/通配符/空白）", reason=REASON_ALLOWED_HOST_INVALID)
+    if raw.count(":") > 1:
+        raise _config("IPv6 必须使用方括号形态 [addr]:port", reason=REASON_ALLOWED_HOST_INVALID)
+    host_part = raw
+    port_part: str | None = None
+    if ":" in raw:
+        host_part, port_text = raw.rsplit(":", 1)
+        if not host_part or not _PORT_RE.fullmatch(port_text):
+            raise _config("Host 端口必须为 1–65535 整数", reason=REASON_ALLOWED_HOST_INVALID)
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise _config("Host 端口必须为 1–65535 整数", reason=REASON_ALLOWED_HOST_INVALID)
+        port_part = str(port)
+    if not host_part:
+        raise _config("Host 条目缺失主机部分", reason=REASON_ALLOWED_HOST_INVALID)
+    return host_part, port_part
+
+
+def _canonical_host_entry(raw: str) -> str:
+    """把单个 Host 条目规范化为小写标准形态（确定性；供去重与运行时比较）。"""
+    if not isinstance(raw, str):
+        raise _config("Host allowlist 值非法", reason=REASON_ALLOWED_HOST_INVALID)
+    entry = raw.strip()
+    if not entry:
+        raise _config("Host allowlist 含空条目", reason=REASON_ALLOWED_HOST_INVALID)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in entry):
+        raise _config("Host allowlist 含非法控制字符", reason=REASON_ALLOWED_HOST_INVALID)
+    if any(ch not in _HOST_ENTRY_CHARS for ch in entry):
+        raise _config("Host 含非法字符（拒绝 scheme/path/query/fragment/通配符/空白）", reason=REASON_ALLOWED_HOST_INVALID)
+    port: str | None = None
+    host_part: str = entry
+    if entry.startswith("["):
+        match = re.fullmatch(r"\[([0-9A-Fa-f:]+)\](?::([0-9]{1,5}))?", entry)
+        if not match:
+            raise _config("Host IPv6 方括号形态非法", reason=REASON_ALLOWED_HOST_INVALID)
+        inner = match.group(1)
+        port_text = match.group(2)
+        if not _IPV6_INNER_RE.fullmatch(inner) or ":" not in inner:
+            raise _config("Host IPv6 方括号内容非法", reason=REASON_ALLOWED_HOST_INVALID)
+        if port_text is not None:
+            port = str(int(port_text))
+            if not 1 <= int(port) <= 65535:
+                raise _config("Host 端口必须为 1–65535 整数", reason=REASON_ALLOWED_HOST_INVALID)
+        host_canonical = f"[{inner.lower()}]"
+        return host_canonical if port is None else f"{host_canonical}:{port}"
+    host_part, port = _parse_host_port(entry)
+    if _IPV4_RE.fullmatch(host_part):
+        octets = host_part.split(".")
+        if any(int(part) > 255 for part in octets):
+            raise _config("Host IPv4 段越界（0–255）", reason=REASON_ALLOWED_HOST_INVALID)
+    elif _HOSTNAME_RE.fullmatch(host_part):
+        pass
+    else:
+        raise _config("Host 必须为域名、IPv4 或方括号 IPv6", reason=REASON_ALLOWED_HOST_INVALID)
+    host_canonical = host_part.lower()
+    return host_canonical if port is None else f"{host_canonical}:{port}"
+
+
+def parse_allowed_hosts_text(value: object) -> tuple[str, ...]:
+    """解析 ``WEB_ALLOWED_HOSTS`` 逗号分隔值 → 规范化条目元组（确定性）。
+
+    - 空/全空白值返回空元组（部署 env 允许留空；运行时消费侧自行 fail-closed）；
+    - 条目以逗号切分；空条目（首尾逗号/连续逗号）拒绝；
+    - 每条目经 ``_canonical_host_entry`` 语法与形态校验（域名 / IPv4 /
+      方括号 IPv6 / 可选端口，拒绝控制字符、scheme、path、query、fragment、
+      通配符、未括 IPv6）；规范化后重复条目（含大小写折叠后相同）视为歧义拒绝。
+    - 公开错误不回显输入值。
+    """
+    if not isinstance(value, str):
+        raise _config("Host allowlist 值非法", reason=REASON_ALLOWED_HOST_INVALID)
+    if not value.strip():
+        return ()
+    if any(ord(ch) < 32 for ch in value):
+        raise _config("Host allowlist 含非法控制字符", reason=REASON_ALLOWED_HOST_INVALID)
+    entries: list[str] = []
+    for piece in value.split(","):
+        entries.append(_canonical_host_entry(piece))
+    seen: set[str] = set()
+    for entry in entries:
+        if entry in seen:
+            raise _config("Host allowlist 存在重复/歧义条目", reason=REASON_ALLOWED_HOST_DUPLICATE)
+        seen.add(entry)
+    return tuple(entries)
 
 
 # ---------------------------------------------------------------------------
@@ -764,6 +920,51 @@ def remap_default_path(path: str, roots: DeployRoots) -> str:
     return path
 
 
+def csrf_secret_path(secrets_root: str | os.PathLike[str]) -> str:
+    """受管 CSRF 文件绝对路径：``<secrets_root>/web/csrf.secret``（纯词法拼接）。"""
+    root = os.path.abspath(os.fspath(secrets_root))
+    return os.path.join(root, *CSRF_SECRET_REL)
+
+
+def check_csrf_secret_file(path: str | os.PathLike[str]) -> int:
+    """只读 lstat 校验受管 CSRF 文件并返回其字节长度（**绝不读取内容**）。
+
+    - 文件缺失 → ``ConfigurationError``/``csrf_secret_missing``（调用方决定创建）；
+    - 符号链接 / 非普通文件 / 权限允许组写或其它读写 / 长度低于
+      ``CSRF_SECRET_MIN_BYTES`` / 其它不可读 → ``ConfigurationError`` /
+      ``csrf_secret_unsafe``（fail-closed，**绝不轮换或覆盖**）；
+    - 公开错误不回显路径或内容。
+    """
+    target = os.path.abspath(os.fspath(path))
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        raise _config(
+            "CSRF secret 文件缺失", reason=REASON_CSRF_SECRET_MISSING
+        ) from None
+    except OSError:
+        raise _config(
+            "CSRF secret 文件不可读（状态检查失败）", reason=REASON_CSRF_SECRET_UNSAFE
+        ) from None
+    if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISREG(info.st_mode):
+        raise _config(
+            "CSRF secret 必须为非符号链接的普通文件",
+            reason=REASON_CSRF_SECRET_UNSAFE,
+        )
+    mode = stat_module.S_IMODE(info.st_mode)
+    if mode & (stat_module.S_IWGRP | stat_module.S_IROTH | stat_module.S_IWOTH):
+        raise _config(
+            "CSRF secret 权限不安全（不允许组写或其它读写）",
+            reason=REASON_CSRF_SECRET_UNSAFE,
+        )
+    if info.st_size < CSRF_SECRET_MIN_BYTES:
+        raise _config(
+            "CSRF secret 内容过短（未达到安全最小长度）",
+            reason=REASON_CSRF_SECRET_UNSAFE,
+        )
+    return int(info.st_size)
+
+
 # ---------------------------------------------------------------------------
 # 权限声明表（§4.2 冻结；只声明，本模块不 chown/不建用户）
 # ---------------------------------------------------------------------------
@@ -804,6 +1005,22 @@ OWNERSHIP_RULES: tuple[OwnershipRule, ...] = (
         SERVICE_GROUP,
         0o750,
         "凭证目录（credential CLI 以 root 创建；凭证文件 0640 仅 owner 写、组只读）",
+    ),
+    OwnershipRule(
+        os.path.join(DEFAULT_SECRETS_ROOT, *CSRF_SECRET_REL[:1]),
+        "config",
+        "root",
+        SERVICE_GROUP,
+        0o750,
+        "CSRF secret 目录（S7-01v；root 管理写、组只读遍历）",
+    ),
+    OwnershipRule(
+        DEFAULT_CSRF_SECRET_FILE,
+        "config",
+        "root",
+        SERVICE_GROUP,
+        0o640,
+        "CSRF secret 文件（S7-01v；install/apply 幂等原子 ensure；组只读）",
     ),
     OwnershipRule(
         DEFAULT_CADDY_USERS_FILE, "config", "root", SERVICE_GROUP, 0o640, "Basic Auth 用户行 snippet"

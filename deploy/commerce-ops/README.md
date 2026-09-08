@@ -33,6 +33,8 @@ deploy/commerce-ops/
 | `/etc/commerce-ops-platform` | 配置根 | root:commerce-ops | 0750 |
 | `/etc/commerce-ops-platform/commerce-ops.env` | 环境文件（非敏感） | root:commerce-ops | 0640 |
 | `/etc/commerce-ops-platform/secrets` | 凭证根 | root:commerce-ops | 0750（root 管理写；组只读遍历） |
+| `/etc/commerce-ops-platform/secrets/web/` | CSRF secret 目录（S7-01v） | root:commerce-ops | 0750（root 管理写；组只读遍历） |
+| `/etc/commerce-ops-platform/secrets/web/csrf.secret` | CSRF secret（S7-01v；install/apply 幂等原子 ensure，绝不读取/输出内容） | root:commerce-ops | 0640 |
 | `/etc/commerce-ops-platform/secrets/credentials/` | 凭证文件目录（`credential` CLI 以 root 创建；部署规则兜底校正） | root:commerce-ops | 0750（凭证文件 0640：仅 owner 写、组只读、other 零权限） |
 | `/etc/commerce-ops-platform/caddy/users.caddy` | Basic Auth 用户行（受管 snippet） | root:commerce-ops | 0640 |
 | `/etc/commerce-ops-platform/caddy/Caddyfile` | 渲染后的 Caddy 配置 | root:commerce-ops | 0440 |
@@ -59,12 +61,19 @@ chmod 0640 /etc/commerce-ops-platform/secrets/credentials/*.json` 校正（此�
 ## 3. 首次部署 runbook（防鸡生蛋）
 
 1. `install.sh --release-dir <DIR>`（root；创建专用用户/目录与权限、原子安装 release、
-   落盘 env（仅当不存在）、初始化数据根与 schema（只读模式）、渲染候选配置；不 enable/start）；
+   落盘 env（仅当不存在）、初始化数据根与 schema（只读模式）、渲染候选配置、
+   幂等生成 CSRF secret（`<secrets_root>/web/csrf.secret`，root:commerce-ops 0640；
+   已存在且安全绝不轮换）；不 enable/start）；
    已安装 CLI 时 install.sh 交棒 `commerce-ops deploy install`，语义唯一在 Python 侧。
-2. `commerce-ops user add <username> --role <role>`：创建首个启用用户，生成 users.caddy，
+2. 在 env 中填写 `WEB_ALLOWED_HOSTS`：公网经 Caddy 访问的实际 Host——HTTP 8080
+   形态须同时包含裸域名与带端口两种（示例 `WEB_ALLOWED_HOSTS=example.com,
+   example.com:8080`）；`WEB_BIND` 定制值即 systemd web serve 实际监听的回环地址。
+   留空/缺失时 web serve 启动即 fail-closed（`deploy apply` 后 web 单元会以
+   configuration_error 退出，属预期安全行为——补齐 env 后 `deploy apply` 生效）。
+3. `commerce-ops user add <username> --role <role>`：创建首个启用用户，生成 users.caddy，
    对候选组合 `caddy validate`；Caddy 未 active ⇒ 不 reload，记录 pending_apply。
-3. `commerce-ops deploy apply`：preflight 要求 ≥1 启用用户且 users.caddy 有对应条目，
-   通过后落盘生效配置并 enable+start，postflight 冒烟。
+4. `commerce-ops deploy apply`：preflight 要求 ≥1 启用用户且 users.caddy 有对应条目，
+   通过后幂等 ensure CSRF secret 并落盘生效配置 enable+start，postflight 冒烟。
 
 任何阶段都不生成绕过 Basic Auth 的临时站点配置；`users.caddy` 不是模板产物，只由
 `commerce-ops user` 命令维护。
@@ -72,9 +81,18 @@ chmod 0640 /etc/commerce-ops-platform/secrets/credentials/*.json` 校正（此�
 ## 4. Caddy 与网络边界
 
 - Caddy 只监听 `CADDY_PUBLIC_ADDR`（默认 `:8080`，可配置；禁止 80/443）；不提供加密跳转。
-- Web(FastAPI) 只监听回环（`WEB_BIND=127.0.0.1:8000`），公网唯一入口为 Caddy。
+- Web(FastAPI) 只监听回环（`WEB_BIND`，默认 `127.0.0.1:8000`；只允许回环地址+合法
+  端口），公网唯一入口为 Caddy。S7-01v 起 `web serve` 在**实际分派时**从同一 environ
+  解析 `WEB_BIND` 生效（显式 CLI `--host`/`--port` 可逐字段覆盖），因此 systemd 声明的
+  `WEB_BIND` 定制值即 web 进程实际监听地址；同时从同一 environ 读取
+  `WEB_ALLOWED_HOSTS` Host allowlist（缺失/非法 → 启动 fail-closed）——必须在 env 中
+  填写公网域名/IP 及带端口 Host（HTTP 8080 示例：`example.com,example.com:8080`）。
 - Basic Auth 在 `reverse_proxy` 之外（未认证返回 401 不进上游）；`reverse_proxy` 内以
   `header_up X-Authenticated-User {http.auth.user.id}` 覆盖入站伪造身份头；FastAPI 只信回环来源。
+- CSRF secret 由 `deploy install/apply` 幂等原子 ensure 于
+  `<secrets_root>/web/csrf.secret`（root:commerce-ops 0640；Python `secrets` 高熵生成、
+  同目录临时文件+fsync+rename；已存在且安全绝不轮换；符号链接/目录/弱权限/过短
+  fail-closed）；`web serve` 生产缺省只读该受控文件（显式注入 seam 时优先且不读文件）。
 - 本部署包不修改、不接管系统内其它既有服务；OAuth 回调保持独立 HTTPS 服务（互不经过）。
 - 渲染产物在 apply/doctor/验收中一律先 `caddy validate` 再 enable，任何不存在语法都在
   enable 前被拦截。

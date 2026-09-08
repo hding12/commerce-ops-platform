@@ -8,8 +8,12 @@
 - 提供窄面、确定性的命令注册机制（``Registrar`` / ``Command``）与**默认生产注册
   组合**（``register_default_commands``）：把当前已实现的 ``backup`` /
   ``credential`` / ``deploy`` / ``migration`` / ``restore`` / ``system`` /
-  ``user`` 七个叶命令接入默认 Registrar。不注册尚未可生产运行的 ``web`` /
-  ``worker`` 进程命令，也绝不创建 ``system enable-writes`` 叶。
+  ``user`` 与 **``web``（S7-01v 起）** 八个叶命令接入默认 Registrar。不注册尚未
+  可生产运行的 ``worker`` 进程命令，也绝不创建 ``system enable-writes`` 叶。
+  ``web`` 命令默认**不带任何 seams**：CSRF 由 ``cli.web.serve`` 在生产缺省下从
+  secrets 根受控 CSRF 文件读取，Host allowlist / ``WEB_BIND`` 由分派从同一
+  environ 解析（见 ``cli.web`` 契约面）；import/``--help``/``--version`` 零
+  env/文件/网络副作用不变。
 - **离线维护默认组合（S7-01f2）**：``backup`` / ``restore`` / ``migration``
   缺省时经 ``cli.maintenance_composition`` 接真实既有内核（不再
   ``dependency_unavailable``）：backup create 实际执行时才
@@ -195,8 +199,8 @@ class Registrar:
 # ---------------------------------------------------------------------------
 
 #: 默认注册的冻结叶命令集（字典序；与 ``Registrar.commands`` 输出排序一致）。
-#: 不含尚未可生产运行的 ``web``/``worker`` 进程命令，也绝不注册
-#: ``system enable-writes``。
+#: S7-01v 起含 ``web``（serve 进程叶；生产默认 CSRF/Host/Bind 设置见 ``cli.web``）；
+#: 不含尚未可生产运行的 ``worker`` 进程命令，也绝不注册 ``system enable-writes``。
 DEFAULT_COMMAND_NAMES: tuple[str, ...] = (
     "backup",
     "credential",
@@ -205,6 +209,7 @@ DEFAULT_COMMAND_NAMES: tuple[str, ...] = (
     "restore",
     "system",
     "user",
+    "web",
 )
 
 
@@ -266,9 +271,12 @@ def register_default_commands(
       ——backup create 实际执行时才 resolve_config/open_runtime 并装配真实
       ``BackupCreateService``；restore 实际执行时按显式目标动态构造恢复专用全局锁
       再装配真实 ``RestoreService``（不读 env、不打开 Runtime）；migration 的
-      dry-run/verify 纯只读，apply/report 执行器工厂因缺生产 Port 实现保持精确
-      blocker（reason ``executor_unavailable``，details.blockers 给缺失符号）。
+      dry-run/verify 纯只读，apply/report 走目标专用真实执行器组合（S7-02c）。
       显式注入 fake/真实 service/factory 时**注入优先**，行为与既有测试一致。
+    - ``web``（S7-01v 默认生产组合）：注册 ``cli.web`` 的 ``web serve`` 命令叶，
+      不加任何 seams——CSRF 由 ``serve`` 在生产缺省下读取 secrets 根受控文件，
+      ``WEB_BIND`` / ``WEB_ALLOWED_HOSTS`` 由分派从同一 environ 解析；注册本身零
+      副作用（env/文件/网络/数据根一律只在 serve 实际分派时解析）。
 
     ``registrar`` 上已存在的同名命令会触发 ``DuplicateCommandError``（与各叶模块
     既有语义一致）。返回同一 ``registrar`` 便于链式调用。
@@ -294,6 +302,7 @@ def register_default_commands(
     from . import restore as _restore
     from . import system as _system
     from . import user as _user
+    from . import web as _web
 
     _system.register(registrar)
     _deploy.register_deploy(
@@ -321,6 +330,7 @@ def register_default_commands(
         service=migration_executor_factory,
         service_kwarg="executor_factory",
     )
+    _web.register(registrar)
     return registrar
 
 
@@ -415,8 +425,9 @@ def main(
 
     - ``argv``：显式参数（含程序名时请传入其后的部分）；``None`` 时取 ``sys.argv[1:]``。
     - ``registrar``：命令注册表；``None`` 时使用**默认生产注册组合**
-      （经 ``register_default_commands`` 接入 ``DEFAULT_COMMAND_NAMES`` 的七个
-      已实现叶命令；见该函数）。
+      （经 ``register_default_commands`` 接入 ``DEFAULT_COMMAND_NAMES`` 的八个
+      已实现叶命令——backup/credential/deploy/migration/restore/system/user/web；
+      见该函数）。
     - ``dispatch``：可选注入的分派函数，测试可借此绕过 ``Command`` 直接驱动错误面；
       ``None`` 时按解析出的命令分派到其 ``handler``。
 

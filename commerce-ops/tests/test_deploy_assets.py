@@ -287,6 +287,205 @@ def test_env_text_parser_rejects_duplicate_and_malformed_lines() -> None:
 
 
 # ---------------------------------------------------------------------------
+# WEB_ALLOWED_HOSTS（S7-01v）：Host allowlist 语法/规范化/去重
+# ---------------------------------------------------------------------------
+
+
+def test_allowed_hosts_valid_forms_canonicalized() -> None:
+    # 逐条合法条目独立断言（去首尾空白、大小写折叠、IPv6 方括号、端口归一）
+    assert m.parse_allowed_hosts_text("Example.com") == ("example.com",)
+    assert m.parse_allowed_hosts_text(" example.com:8080 ") == ("example.com:8080",)
+    assert m.parse_allowed_hosts_text("127.0.0.1") == ("127.0.0.1",)
+    assert m.parse_allowed_hosts_text("127.0.0.1:09000") == ("127.0.0.1:9000",)
+    assert m.parse_allowed_hosts_text("[::1]") == ("[::1]",)
+    assert m.parse_allowed_hosts_text("[2001:Db8::1]:8443") == ("[2001:db8::1]:8443",)
+    assert m.parse_allowed_hosts_text("a.example.com, b.example.com") == (
+        "a.example.com",
+        "b.example.com",
+    )
+    assert m.parse_allowed_hosts_text("localhost") == ("localhost",)
+    # 域名各形态大小写折叠 + 端口保留
+    assert m.parse_allowed_hosts_text("EXAMPLE.COM") == ("example.com",)
+    assert m.parse_allowed_hosts_text("Example.Com:8080") == ("example.com:8080",)
+
+
+def test_allowed_hosts_blank_returns_empty() -> None:
+    assert m.parse_allowed_hosts_text("") == ()
+    assert m.parse_allowed_hosts_text("   ") == ()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "http://example.com",        # scheme
+        "https://example.com:8080",  # scheme
+        "example.com/path",          # path
+        "example.com?q=1",           # query
+        "example.com#frag",          # fragment
+        "*.example.com",             # 通配符
+        "example.*",                 # 通配符
+        "exa mple.com",              # 条目内空白
+        "exa\tmple.com",            # 条目内控制字符
+        "::1",                       # 未括 IPv6
+        "2001:db8::1",               # 未括 IPv6
+        "2001:db8::1:8000",          # 未括 IPv6 + 端口
+        "[::1x]",                    # 方括号内非法 IPv6 字符
+        "[]",                        # 空方括号
+        ",example.com",             # 首部空条目
+        "example.com,",              # 尾部空条目
+        "a,,b",                      # 连续空条目
+        "example.com:0",             # 端口越界下
+        "example.com:65536",         # 端口越界上
+        "example.com:8x",            # 端口非数字
+        "example.com:",              # 空端口
+        "256.1.1.1",                 # IPv4 段越界
+        "-bad.example.com",          # 标签连字符开头
+        "bad-.example.com",          # 标签连字符结尾
+        "exa_mple.com",              # 下划线
+        "user@example.com",          # userinfo
+    ],
+)
+def test_allowed_hosts_invalid_forms_rejected(bad: str) -> None:
+    with pytest.raises(ConfigurationError) as err:
+        m.parse_allowed_hosts_text(bad)
+    assert err.value.details["reason"] == m.REASON_ALLOWED_HOST_INVALID
+    assert bad not in err.value.message  # 不回显输入
+
+
+@pytest.mark.parametrize(
+    "dup",
+    [
+        "example.com,example.com",
+        "example.com,EXAMPLE.com",       # 大小写折叠后重复
+        "example.com:8080,EXAMPLE.com:8080",
+        "[::1],[::1]",
+        "127.0.0.1, 127.0.0.1",
+    ],
+)
+def test_allowed_hosts_ambiguous_duplicates_rejected(dup: str) -> None:
+    with pytest.raises(ConfigurationError) as err:
+        m.parse_allowed_hosts_text(dup)
+    assert err.value.details["reason"] == m.REASON_ALLOWED_HOST_DUPLICATE
+    assert dup not in err.value.message
+
+
+def test_allowed_hosts_distinct_port_forms_are_not_duplicates() -> None:
+    # 裸域名与带端口域名语义不同（Caddy :8080 转发形态），可同时列出
+    assert m.parse_allowed_hosts_text("example.com,example.com:8080") == (
+        "example.com",
+        "example.com:8080",
+    )
+
+
+def test_env_config_web_allowed_hosts_parse_and_roundtrip() -> None:
+    # 模板默认留空：EnvConfig 接受（运行期由 web serve 另行 fail-closed）
+    cfg = m.EnvConfig.parse(_env_mapping())
+    assert cfg.web_allowed_hosts == ""
+    # 非空值：规范化并回写；canonical 往返稳定
+    canonical = m.EnvConfig.parse(
+        _env_mapping(WEB_ALLOWED_HOSTS="Example.com, example.com:8080")
+    )
+    assert canonical.web_allowed_hosts == "example.com,example.com:8080"
+    assert (
+        canonical.as_env_mapping()["WEB_ALLOWED_HOSTS"]
+        == "example.com,example.com:8080"
+    )
+    again = m.EnvConfig.parse(canonical.as_env_mapping())
+    assert again.web_allowed_hosts == canonical.web_allowed_hosts
+    # 非法值在 EnvConfig 解析期即拒绝（部署面 fail-closed）
+    with pytest.raises(ConfigurationError) as err:
+        m.EnvConfig.parse(_env_mapping(WEB_ALLOWED_HOSTS="http://example.com"))
+    assert err.value.details["reason"] == m.REASON_ALLOWED_HOST_INVALID
+
+
+def test_env_missing_allowed_hosts_key_rejected() -> None:
+    mapping = _env_mapping()
+    del mapping["WEB_ALLOWED_HOSTS"]
+    with pytest.raises(ConfigurationError) as err:
+        m.EnvConfig.parse(mapping)
+    _assert_config_error(err.value, m.REASON_MISSING_KEY)
+
+
+# ---------------------------------------------------------------------------
+# CSRF secret 受控文件策略（S7-01v）：lstat 校验，绝不读取内容
+# ---------------------------------------------------------------------------
+
+
+def _csrf_ok(tmp_path: Path) -> Path:
+    rt = _rt(tmp_path)
+    target = rt / "secrets" / "web" / "csrf.secret"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"s" * m.CSRF_SECRET_MIN_BYTES)
+    target.chmod(0o640)
+    return target
+
+
+def test_csrf_secret_path_builder() -> None:
+    assert m.csrf_secret_path("/srv/secrets") == os.path.join(
+        "/srv/secrets", "web", "csrf.secret"
+    )
+
+
+def test_csrf_secret_file_safe_regular_returns_size(tmp_path: Path) -> None:
+    target = _csrf_ok(tmp_path)
+    size = m.check_csrf_secret_file(str(target))
+    assert size == m.CSRF_SECRET_MIN_BYTES
+    # 组可读/owner 读写等安全模式均通过（0640 / 0600 / 0440）
+    for mode in (0o640, 0o600, 0o440):
+        target.chmod(mode)
+        assert m.check_csrf_secret_file(str(target)) == m.CSRF_SECRET_MIN_BYTES
+
+
+def test_csrf_secret_missing_reports_missing(tmp_path: Path) -> None:
+    rt = _rt(tmp_path)
+    with pytest.raises(ConfigurationError) as err:
+        m.check_csrf_secret_file(str(rt / "secrets" / "web" / "csrf.secret"))
+    _assert_config_error(err.value, m.REASON_CSRF_SECRET_MISSING)
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o664, 0o666, 0o604, 0o624])
+def test_csrf_secret_weak_mode_rejected(tmp_path: Path, mode: int) -> None:
+    target = _csrf_ok(tmp_path)
+    target.chmod(mode)
+    with pytest.raises(ConfigurationError) as err:
+        m.check_csrf_secret_file(str(target))
+    _assert_config_error(err.value, m.REASON_CSRF_SECRET_UNSAFE)
+
+
+def test_csrf_secret_symlink_and_directory_rejected(tmp_path: Path) -> None:
+    rt = _rt(tmp_path)
+    real = rt / "real-secret"
+    real.write_bytes(b"s" * m.CSRF_SECRET_MIN_BYTES)
+    real.chmod(0o600)
+    link = rt / "csrf-link"
+    link.symlink_to(real)
+    with pytest.raises(ConfigurationError) as err:
+        m.check_csrf_secret_file(str(link))
+    _assert_config_error(err.value, m.REASON_CSRF_SECRET_UNSAFE)
+    with pytest.raises(ConfigurationError) as err:
+        m.check_csrf_secret_file(str(rt))
+    _assert_config_error(err.value, m.REASON_CSRF_SECRET_UNSAFE)
+
+
+def test_csrf_secret_short_content_rejected(tmp_path: Path) -> None:
+    target = _csrf_ok(tmp_path)
+    target.write_bytes(b"x" * (m.CSRF_SECRET_MIN_BYTES - 1))
+    with pytest.raises(ConfigurationError) as err:
+        m.check_csrf_secret_file(str(target))
+    _assert_config_error(err.value, m.REASON_CSRF_SECRET_UNSAFE)
+    assert str(target) not in err.value.message  # 不回显路径
+
+
+def test_csrf_min_length_policy_frozen() -> None:
+    # 冻结：默认生成 48 字节高熵（>= 最小 32），两端共用同一策略常量
+    assert m.CSRF_SECRET_GENERATED_BYTES >= m.CSRF_SECRET_MIN_BYTES >= 32
+    assert m.CSRF_SECRET_REL == ("web", "csrf.secret")
+    assert m.DEFAULT_CSRF_SECRET_FILE == os.path.join(
+        m.DEFAULT_SECRETS_ROOT, "web", "csrf.secret"
+    )
+
+
+# ---------------------------------------------------------------------------
 # C. DeployRoots 路径重叠 / 前缀注入
 # ---------------------------------------------------------------------------
 

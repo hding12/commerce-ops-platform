@@ -110,6 +110,7 @@ ENV_TEMPLATE = (
     "COMMERCE_OPS_SECRETS_ROOT=" + da.DEFAULT_SECRETS_ROOT + "\n"
     "COMMERCE_OPS_CADDY_USERS_FILE=" + da.DEFAULT_CADDY_USERS_FILE + "\n"
     "WEB_BIND=" + da.DEFAULT_WEB_BIND + "\n"
+    "WEB_ALLOWED_HOSTS=\n"
     "CADDY_PUBLIC_ADDR=" + da.DEFAULT_CADDY_PUBLIC_ADDR + "\n"
     "CADDY_UPSTREAM=" + da.DEFAULT_CADDY_UPSTREAM + "\n"
     "CADDY_BIN=" + da.DEFAULT_CADDY_BIN + "\n"
@@ -278,6 +279,7 @@ def write_env_file(
     app_version: str = APP_VERSION,
     public_addr: str = ":8080",
     upstream: str = "127.0.0.1:8000",
+    allowed_hosts: str = "",
 ) -> None:
     """写完整 env 文件（默认值 + 假 caddy 路径；键序与冻结键集一致）。"""
     pairs = (
@@ -285,6 +287,7 @@ def write_env_file(
         ("COMMERCE_OPS_SECRETS_ROOT", da.DEFAULT_SECRETS_ROOT),
         ("COMMERCE_OPS_CADDY_USERS_FILE", da.DEFAULT_CADDY_USERS_FILE),
         ("WEB_BIND", da.DEFAULT_WEB_BIND),
+        ("WEB_ALLOWED_HOSTS", allowed_hosts),
         ("CADDY_PUBLIC_ADDR", public_addr),
         ("CADDY_UPSTREAM", upstream),
         ("CADDY_BIN", str(fake_caddy)),
@@ -648,6 +651,174 @@ def test_install_renders_template_default_when_tokens_given(
     assert state.release_id == "rel-tpl" and state.app_version == "9.9.9"
     env_text = (config_root / "commerce-ops.env").read_text(encoding="utf-8")
     assert "RELEASE_ID=rel-tpl" in env_text
+
+
+# ---------------------------------------------------------------------------
+# CSRF secret 幂等原子 ensure（S7-01v；install/apply 写路径内）
+# ---------------------------------------------------------------------------
+
+
+def _csrf_file(roots: da.DeployRoots) -> Path:
+    return Path(roots.secrets_root) / "web" / "csrf.secret"
+
+
+def _stat_mode(path: Path) -> int:
+    return os.stat(path).st_mode & 0o777
+
+
+def test_install_creates_csrf_secret_managed_file(
+    tmp_path: Path, fake_caddy: Path, release1: Path
+) -> None:
+    env_file, roots, runner = make_env(tmp_path, fake_caddy)
+    ctx = m.DeployContext(roots=roots, runner=runner, out=io.StringIO())
+    rc = run(ctx, "install", release_dir=str(release1), env_file=str(env_file))
+    assert rc == 0
+    csrf = _csrf_file(roots)
+    assert csrf.is_file() and not csrf.is_symlink()
+    assert _stat_mode(csrf) == 0o640  # root 语义在 runner；本地测试只验证模式落位
+    assert _stat_mode(csrf.parent) == 0o750
+    assert csrf.stat().st_size == da.CSRF_SECRET_GENERATED_BYTES  # 高熵长度
+    # 归属动作已委托 runner（root:commerce-ops 0640 / 0750）
+    assert ("apply_ownership", "root", "commerce-ops", 0o640) in runner.calls
+    assert ("apply_ownership", "root", "commerce-ops", 0o750) in runner.calls
+    # 输出/实现不回显文件路径或内容
+    out = ctx.out.getvalue()
+    assert "csrf.secret" not in out and str(csrf) not in out
+
+
+def test_install_noop_does_not_touch_existing_csrf(
+    tmp_path: Path, fake_caddy: Path, release1: Path
+) -> None:
+    ctx, roots, _cfg, _rel = installed_ctx(tmp_path, fake_caddy, release=release1)
+    csrf = _csrf_file(roots)
+    before = csrf.read_bytes()
+    env_file = _real(tmp_path) / "env-file"
+    write_env_file(env_file, fake_caddy=fake_caddy)
+    calls_before = len(ctx.runner.calls)  # type: ignore[attr-defined]
+    ctx2 = m.DeployContext(roots=roots, runner=ctx.runner, out=io.StringIO())  # type: ignore[attr-defined]
+    rc = run(ctx2, "install", release_dir=str(release1), env_file=str(env_file))
+    assert rc == 0 and "no-op" in ctx2.out.getvalue()
+    assert ctx2.runner.calls[calls_before:] == []  # type: ignore[attr-defined]
+    assert csrf.read_bytes() == before  # 绝不轮换/重写
+
+
+def test_apply_preserves_existing_safe_csrf_no_rotate(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    ctx, roots, config_root, _rel = installed_ctx(tmp_path, fake_caddy)
+    csrf = _csrf_file(roots)
+    before = csrf.read_bytes()
+    add_users_file(config_root)
+    ctx2 = m.DeployContext(roots=roots, runner=ctx.runner, out=io.StringIO())  # type: ignore[attr-defined]
+    rc = run(ctx2, "apply")
+    assert rc == 0
+    assert csrf.read_bytes() == before  # 已存在且安全 → 绝不轮换
+
+
+def test_apply_recreates_missing_csrf_secret(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    ctx, roots, config_root, _rel = installed_ctx(tmp_path, fake_caddy)
+    csrf = _csrf_file(roots)
+    csrf.unlink()
+    assert not csrf.exists()
+    add_users_file(config_root)
+    ctx2 = m.DeployContext(roots=roots, runner=ctx.runner, out=io.StringIO())  # type: ignore[attr-defined]
+    rc = run(ctx2, "apply")
+    assert rc == 0
+    assert csrf.is_file() and csrf.stat().st_size == da.CSRF_SECRET_GENERATED_BYTES
+    assert _stat_mode(csrf) == 0o640
+
+
+def _assert_csrf_unsafe_config_error(err: BaseException) -> None:
+    assert isinstance(err, ConfigurationError)
+    assert err.details["reason"] == da.REASON_CSRF_SECRET_UNSAFE
+    assert "csrf.secret" not in err.message  # 不回显路径
+
+
+def test_apply_fails_closed_on_weak_mode_csrf_without_repair(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    ctx, roots, config_root, _rel = installed_ctx(tmp_path, fake_caddy)
+    csrf = _csrf_file(roots)
+    csrf.chmod(0o666)  # 弱权限（其它可读写）
+    before = csrf.read_bytes()
+    add_users_file(config_root)
+    runner = ctx.runner  # type: ignore[attr-defined]
+    ctx2 = m.DeployContext(roots=roots, runner=runner, out=io.StringIO())
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx2, "apply")
+    _assert_csrf_unsafe_config_error(err.value)
+    # fail-closed：不修复/不轮换、零系统动作、状态/配置未推进
+    assert _stat_mode(csrf) == 0o666 and csrf.read_bytes() == before
+    assert runner.sys_calls() == []
+    assert state_of(config_root).status == "installed"
+
+
+def test_apply_fails_closed_on_symlink_csrf(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    ctx, roots, config_root, _rel = installed_ctx(tmp_path, fake_caddy)
+    csrf = _csrf_file(roots)
+    real = _real(tmp_path) / "outside-secret"
+    real.write_bytes(b"x" * 64)
+    real.chmod(0o600)
+    csrf.unlink()
+    csrf.symlink_to(real)
+    add_users_file(config_root)
+    ctx2 = m.DeployContext(roots=roots, runner=ctx.runner, out=io.StringIO())  # type: ignore[attr-defined]
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx2, "apply")
+    _assert_csrf_unsafe_config_error(err.value)
+    assert csrf.is_symlink()  # 未替换符号链接
+    assert state_of(config_root).status == "installed"
+
+
+def test_install_fails_closed_on_short_csrf_before_any_write(
+    tmp_path: Path, fake_caddy: Path, release1: Path
+) -> None:
+    env_file, roots, runner = make_env(tmp_path, fake_caddy)
+    csrf = _csrf_file(roots)
+    csrf.parent.mkdir(parents=True)
+    csrf.write_bytes(b"short")
+    csrf.chmod(0o600)
+    ctx = m.DeployContext(roots=roots, runner=runner, out=io.StringIO())
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx, "install", release_dir=str(release1), env_file=str(env_file))
+    _assert_csrf_unsafe_config_error(err.value)
+    assert csrf.read_bytes() == b"short"  # 绝不轮换/覆盖
+    # fail-closed：未写 env/状态/release，零系统动作（测试自建 secrets 父目录除外）
+    config_root = Path(roots.config_root)
+    assert not (config_root / "commerce-ops.env").exists()
+    assert not (config_root / "deployed-version.json").exists()
+    assert not Path(roots.release_root).exists()
+    assert runner.calls == []
+    assert runner.sys_calls() == []
+
+
+def test_dry_run_install_never_creates_csrf(
+    tmp_path: Path, fake_caddy: Path, release1: Path
+) -> None:
+    env_file, roots, runner = make_env(tmp_path, fake_caddy)
+    ctx = m.DeployContext(roots=roots, runner=runner, out=io.StringIO())
+    rc = run(ctx, "install", release_dir=str(release1), env_file=str(env_file), dry_run=True)
+    assert rc == 0
+    assert "CSRF secret" in ctx.out.getvalue()  # 计划可见
+    assert not _csrf_file(roots).exists()
+    assert not Path(roots.secrets_root).exists()
+
+
+def test_install_rejects_invalid_allowed_hosts_env(
+    tmp_path: Path, fake_caddy: Path, release1: Path
+) -> None:
+    env_file, roots, runner = make_env(tmp_path, fake_caddy)
+    write_env_file(env_file, fake_caddy=fake_caddy, allowed_hosts="http://example.com")
+    ctx = m.DeployContext(roots=roots, runner=runner, out=io.StringIO())
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx, "install", release_dir=str(release1), env_file=str(env_file))
+    assert err.value.details["reason"] == da.REASON_ALLOWED_HOST_INVALID
+    assert not Path(roots.config_root).exists()
+    assert runner.calls == []
 
 
 # ---------------------------------------------------------------------------

@@ -47,9 +47,14 @@ from commerce_ops.config import RuntimeConfig
 
 ENV_DATA_ROOT = "COMMERCE_OPS_DATA_ROOT"
 ENV_SECRETS_ROOT = "COMMERCE_OPS_SECRETS_ROOT"
+ENV_WEB_BIND = "WEB_BIND"
+ENV_ALLOWED_HOSTS = "WEB_ALLOWED_HOSTS"
 
 #: 合成 CSRF 测试键（tests 专用 fixture；与既有 web 组合测试同一引用模式）。
 _CSRF = b"test-csrf-secret-0123456789abcdef"
+
+#: 测试常用 Host allowlist（HTTP :8080 形态同时含裸域名与带端口两种，见任务验收）。
+_TEST_HOSTS = "example.com, example.com:8080"
 
 
 # --------------------------------------------------------------------------- #
@@ -68,9 +73,58 @@ def _env(data_root: str, secrets_root: str) -> dict[str, str]:
     return {ENV_DATA_ROOT: data_root, ENV_SECRETS_ROOT: secrets_root}
 
 
+def _serve_env(
+    config: RuntimeConfig,
+    *,
+    hosts: str = _TEST_HOSTS,
+    bind: str | None = None,
+) -> dict[str, str]:
+    """完整 serve 环境映射：数据根 + Host allowlist（+ 可选 WEB_BIND）。"""
+    env = _env(config.data_root, config.secrets_root)
+    env[ENV_ALLOWED_HOSTS] = hosts
+    if bind is not None:
+        env[ENV_WEB_BIND] = bind
+    return env
+
+
 def _set_env(monkeypatch: pytest.MonkeyPatch, config: RuntimeConfig) -> None:
     monkeypatch.setenv(ENV_DATA_ROOT, config.data_root)
     monkeypatch.setenv(ENV_SECRETS_ROOT, config.secrets_root)
+
+
+def _set_serve_env(
+    monkeypatch: pytest.MonkeyPatch,
+    config: RuntimeConfig,
+    *,
+    hosts: str = _TEST_HOSTS,
+    bind: str | None = None,
+) -> None:
+    """设置完整 serve 进程 env（数据根 + WEB_ALLOWED_HOSTS + 可选 WEB_BIND）。"""
+    _set_env(monkeypatch, config)
+    monkeypatch.setenv(ENV_ALLOWED_HOSTS, hosts)
+    if bind is not None:
+        monkeypatch.setenv(ENV_WEB_BIND, bind)
+    else:
+        monkeypatch.delenv(ENV_WEB_BIND, raising=False)
+
+
+def _csrf_file_path(config: RuntimeConfig) -> str:
+    return os.path.join(config.secrets_root, "web", "csrf.secret")
+
+
+def _write_csrf_secret(
+    config: RuntimeConfig,
+    *,
+    size: int = 48,
+    mode: int = 0o600,
+) -> str:
+    """在显式临时 secrets 根写一个测试自建受控 CSRF 文件（默认 0o600/48B）。"""
+    path = _csrf_file_path(config)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(b"t" * size)
+    os.chmod(path, mode)
+    return path
 
 
 def _web_registrar(**seams: Any) -> Registrar:
@@ -142,6 +196,18 @@ def _intake_services() -> Any:
 def _channel_services() -> Any:
     from commerce_ops.web.api import ChannelApiServices
 
+    class _MediaPreparation:
+        """结构 conform ``ChannelMediaPreparationService``（S7-01o 组合启用必需字段）。
+
+        本测试不发起渠道请求：只要求构造期形状满足 Web 组合校验。
+        """
+
+        def inspect(self, plan: object) -> object:
+            return _noop()
+
+        def prepare(self, plan: object) -> object:
+            return _noop()
+
     return ChannelApiServices(
         query=_ns(*_CHANNEL_QUERY_MEMBERS),
         commands=_ns(*_CHANNEL_COMMAND_MEMBERS),
@@ -151,6 +217,7 @@ def _channel_services() -> Any:
         plan_checks=_ns("run"),
         payload_composer=_ns("compose"),
         ai=_ns("suggest_category_search_terms"),
+        media_preparation=_MediaPreparation(),
     )
 
 
@@ -239,18 +306,237 @@ def test_web_without_leaf_is_usage_error(capsys: pytest.CaptureFixture[str]) -> 
     assert "serve" in captured.err or "required" in captured.err
 
 
-def test_parse_defaults_and_loopback_hosts() -> None:
+def test_parse_explicit_flags_only_not_defaults() -> None:
+    """argparse 不预先填充默认值：未显式给出 --host/--port 时 Namespace 不含对应
+    属性（默认绑定由分派从 WEB_BIND/冻结默认解析）；显式回环/边界值照常接受。"""
     registrar = _web_registrar()
     parser = registrar.build_parser()
     ns = parser.parse_args(["web", "serve"])
-    assert ns.host == cli_web.DEFAULT_HOST == "127.0.0.1"
-    assert ns.port == cli_web.DEFAULT_PORT == 8000
-    # IPv6 回环与边界端口
+    assert not hasattr(ns, "host") and not hasattr(ns, "port")
+    # IPv6 回环与边界端口（显式给出才出现）
     for host in ("127.0.0.1", "::1"):
         ns = parser.parse_args(["web", "serve", "--host", host, "--port", "1"])
         assert ns.host == host and ns.port == 1
     ns = parser.parse_args(["web", "serve", "--host", "::1", "--port", "65535"])
     assert ns.host == "::1" and ns.port == 65535
+    ns = parser.parse_args(["web", "serve", "--host", "127.0.0.1"])
+    assert ns.host == "127.0.0.1" and not hasattr(ns, "port")
+    ns = parser.parse_args(["web", "serve", "--port", "8000"])
+    assert ns.port == 8000 and not hasattr(ns, "host")
+
+
+def test_resolve_env_bind_unit_cases() -> None:
+    """WEB_BIND 环境解析：缺失/空白 → None（冻结默认）；回环+端口通过；非法拒绝。"""
+    assert cli_web.resolve_env_bind({}) is None
+    assert cli_web.resolve_env_bind({ENV_WEB_BIND: "  "}) is None
+    assert cli_web.resolve_env_bind({ENV_WEB_BIND: "127.0.0.1:8000"}) == (
+        "127.0.0.1",
+        8000,
+    )
+    assert cli_web.resolve_env_bind({ENV_WEB_BIND: "[::1]:9000"}) == ("::1", 9000)
+    for bad in (
+        "0.0.0.0:8000",
+        "localhost:8000",
+        "example.com:8000",
+        "::1:9000",  # 未括 IPv6
+        "127.0.0.1:0",
+        "127.0.0.1",
+        "127.0.0.1:99999",
+        "x",
+    ):
+        with pytest.raises(ConfigurationError) as exc:
+            cli_web.resolve_env_bind({ENV_WEB_BIND: bad})
+        assert exc.value.details["reason"] == "invalid_web_bind"
+        if bad not in ("127.0.0.1", "::1"):  # 固定文案含允许回环字面量，非回显
+            assert bad not in exc.value.message  # 不回显环境值
+
+
+def test_resolve_env_allowed_hosts_unit_cases() -> None:
+    """WEB_ALLOWED_HOSTS 环境解析：规范化通过；缺失/空白/非法/重复 → 稳定 reason。"""
+    assert cli_web.resolve_env_allowed_hosts(
+        {ENV_ALLOWED_HOSTS: "Example.com, example.com:8080"}
+    ) == ("example.com", "example.com:8080")
+    for missing in (None, "", "   "):
+        env = {} if missing is None else {ENV_ALLOWED_HOSTS: missing}
+        with pytest.raises(ConfigurationError) as exc:
+            cli_web.resolve_env_allowed_hosts(env)
+        assert exc.value.details["reason"] == "allowed_hosts_required"
+    for bad in ("http://example.com", "example.com/path", "*.example.com", "a,,b"):
+        with pytest.raises(ConfigurationError) as exc:
+            cli_web.resolve_env_allowed_hosts({ENV_ALLOWED_HOSTS: bad})
+        assert exc.value.details["reason"] == "invalid_allowed_hosts"
+        assert bad not in exc.value.message
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.resolve_env_allowed_hosts({ENV_ALLOWED_HOSTS: "example.com,EXAMPLE.com"})
+    assert exc.value.details["reason"] == "invalid_allowed_hosts"
+
+
+def _dispatch_bootless(
+    environ: dict[str, str],
+    argv: list[str],
+) -> tuple[int, dict[str, Any], list[tuple[Any, Any]]]:
+    """用替身 initialize/open/recover/app/runner 驱动 dispatch，捕获流入 serve 的值。
+
+    记录：``record["web_kwargs"]`` = 注入 ``runtime.web_dependencies`` 的参数；
+    ``runs`` = runner 收到的 ``(host, port)``。数据根只做词法校验，不真实引导。
+    """
+    record: dict[str, Any] = {}
+    runs: list[tuple[Any, Any]] = []
+
+    class _Deps:
+        def to_create_app_kwargs(self) -> dict[str, Any]:
+            return dict(record.get("web_kwargs", {}))
+
+    def fake_web_dependencies(**kwargs: Any) -> _Deps:
+        record["web_kwargs"] = kwargs
+        return _Deps()
+
+    registrar = _web_registrar()
+    parser = registrar.build_parser()
+    ns = parser.parse_args(argv)
+    rc = cli_web.dispatch(
+        ns,
+        environ=environ,
+        csrf_secret=_CSRF,
+        intake_services=_intake_services(),
+        channel_services=_channel_services(),
+        initialize=_noop,
+        open_runtime=lambda _cfg: SimpleNamespace(web_dependencies=fake_web_dependencies),
+        recover=_noop,
+        app_factory=lambda **_kwargs: object(),
+        runner=lambda _app, *, host, port: runs.append((host, port)),
+    )
+    return rc, record, runs
+
+
+def test_dispatch_bind_env_and_cli_override(tmp_path) -> None:
+    """serve 实际分派时 WEB_BIND 生效；显式 CLI --host/--port 逐字段覆盖环境值。"""
+    config = _config(tmp_path)
+
+    # 无 WEB_BIND → 冻结默认 127.0.0.1:8000
+    rc, record, runs = _dispatch_bootless(_serve_env(config), ["web", "serve"])
+    assert rc == int(ExitCode.OK)
+    assert runs == [(cli_web.DEFAULT_HOST, cli_web.DEFAULT_PORT)]
+    assert record["web_kwargs"]["allowed_hosts"] == (
+        "example.com",
+        "example.com:8080",
+    )
+
+    # WEB_BIND 生效：IPv6 回环 + 9000
+    rc, _record, runs = _dispatch_bootless(
+        _serve_env(config, bind="[::1]:9000"), ["web", "serve"]
+    )
+    assert rc == int(ExitCode.OK)
+    assert runs == [("::1", 9000)]
+
+    # 显式 --host 覆盖主机部分；端口仍来自环境
+    rc, _record, runs = _dispatch_bootless(
+        _serve_env(config, bind="[::1]:9000"), ["web", "serve", "--host", "127.0.0.1"]
+    )
+    assert rc == int(ExitCode.OK)
+    assert runs == [("127.0.0.1", 9000)]
+
+    # 显式 --port 覆盖端口部分；主机仍来自环境
+    rc, _record, runs = _dispatch_bootless(
+        _serve_env(config, bind="[::1]:9000"), ["web", "serve", "--port", "7000"]
+    )
+    assert rc == int(ExitCode.OK)
+    assert runs == [("::1", 7000)]
+
+    # 显式 --host 与 --port 同时覆盖环境
+    rc, _record, runs = _dispatch_bootless(
+        _serve_env(config, bind="[::1]:9000"),
+        ["web", "serve", "--host", "::1", "--port", "8001"],
+    )
+    assert rc == int(ExitCode.OK)
+    assert runs == [("::1", 8001)]
+
+
+def test_dispatch_bad_web_bind_env_exit_3(
+    tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """WEB_BIND 非回环/非法 → configuration_error（退出 3），不回显环境值。"""
+    config = _config(tmp_path)
+    env = _serve_env(config, bind="0.0.0.0:8000")
+    rc, _record, runs = _dispatch_bootless(env, ["web", "serve"])
+    assert rc == int(ExitCode.CONFIGURATION)
+    captured = capsys.readouterr()
+    assert runs == []
+    assert "0.0.0.0" not in captured.err
+    assert "Traceback" not in captured.err
+    assert config.data_root not in captured.err
+
+
+def test_dispatch_missing_or_invalid_hosts_env_exit_3(
+    tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Host allowlist 缺失/非法 → 稳定 configuration_error（退出 3）。"""
+    config = _config(tmp_path)
+    # 缺失
+    env = _env(config.data_root, config.secrets_root)
+    rc, _record, runs = _dispatch_bootless(env, ["web", "serve"])
+    assert rc == int(ExitCode.CONFIGURATION)
+    assert runs == []
+    captured = capsys.readouterr()
+    assert ENV_ALLOWED_HOSTS in captured.err  # 只允许安全变量名
+    assert "Traceback" not in captured.err
+    # 非法（scheme）与重复歧义
+    for bad in ("http://example.com", "example.com,example.com"):
+        rc, _record, runs = _dispatch_bootless(
+            _serve_env(config, hosts=bad), ["web", "serve"]
+        )
+        assert rc == int(ExitCode.CONFIGURATION)
+        assert runs == []
+        captured = capsys.readouterr()
+        assert bad not in captured.err  # 不回显输入
+        assert "Traceback" not in captured.err
+
+
+def test_dispatch_injected_allowed_hosts_seam_wins_over_env(tmp_path) -> None:
+    """显式注入 allowed_hosts seams 优先于环境解析（注入优先）。"""
+    config = _config(tmp_path)
+    env = _serve_env(config, hosts="http://would-fail-if-read")
+    record: dict[str, Any] = {}
+    runs: list[tuple[Any, Any]] = []
+
+    class _Deps:
+        def to_create_app_kwargs(self) -> dict[str, Any]:
+            return dict(record.get("web_kwargs", {}))
+
+    def fake_web_dependencies(**kwargs: Any) -> _Deps:
+        record["web_kwargs"] = kwargs
+        return _Deps()
+
+    registrar = _web_registrar()
+    parser = registrar.build_parser()
+    ns = parser.parse_args(["web", "serve"])
+    rc = cli_web.dispatch(
+        ns,
+        environ=env,
+        allowed_hosts={"seam.example.com"},
+        csrf_secret=_CSRF,
+        initialize=_noop,
+        open_runtime=lambda _cfg: SimpleNamespace(web_dependencies=fake_web_dependencies),
+        recover=_noop,
+        app_factory=lambda **_kwargs: object(),
+        runner=lambda _app, *, host, port: runs.append((host, port)),
+    )
+    assert rc == int(ExitCode.OK)
+    assert record["web_kwargs"]["allowed_hosts"] == {"seam.example.com"}
+
+
+def test_core_bind_validation_fail_closed() -> None:
+    for bad_host in ("0.0.0.0", "localhost", "::", "127.0.0.2"):
+        with pytest.raises(ConfigurationError) as exc:
+            cli_web._validate_bind(bad_host, 8000)
+        assert exc.value.details["reason"] == "non_loopback_host"
+    for bad_port in (0, -1, 65536, "8000", True):
+        with pytest.raises(ConfigurationError) as exc:
+            cli_web._validate_bind("127.0.0.1", bad_port)  # type: ignore[arg-type]
+        assert exc.value.details["reason"] == "invalid_port"
+    # 合法回环不抛
+    cli_web._validate_bind("127.0.0.1", 1)
+    cli_web._validate_bind("::1", 65535)
 
 
 @pytest.mark.parametrize("bad_host", ["0.0.0.0", "localhost", "::", "example.com", "127.0.0.2", ""])
@@ -279,18 +565,124 @@ def test_invalid_port_rejected_as_usage_error(
     assert "Traceback" not in captured.err
 
 
-def test_core_bind_validation_fail_closed() -> None:
-    for bad_host in ("0.0.0.0", "localhost", "::", "127.0.0.2"):
-        with pytest.raises(ConfigurationError) as exc:
-            cli_web._validate_bind(bad_host, 8000)
-        assert exc.value.details["reason"] == "non_loopback_host"
-    for bad_port in (0, -1, 65536, "8000", True):
-        with pytest.raises(ConfigurationError) as exc:
-            cli_web._validate_bind("127.0.0.1", bad_port)  # type: ignore[arg-type]
-        assert exc.value.details["reason"] == "invalid_port"
-    # 合法回环不抛
-    cli_web._validate_bind("127.0.0.1", 1)
-    cli_web._validate_bind("::1", 65535)
+# --------------------------------------------------------------------------- #
+# CSRF 生产默认来源（S7-01v）：只读 <secrets_root>/web/csrf.secret，注入优先
+# --------------------------------------------------------------------------- #
+
+
+def test_production_csrf_read_ok_and_safe_surfaces(tmp_path) -> None:
+    """合法文件 → 返回内容（48B）；错误消息不回显路径/内容。"""
+    config = _config(tmp_path)
+    _write_csrf_secret(config)
+    data = cli_web.read_production_csrf_secret(config)
+    assert len(data) == 48
+
+
+def test_production_csrf_missing_maps_to_csrf_secret_required(tmp_path) -> None:
+    config = _config(tmp_path)
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.read_production_csrf_secret(config)
+    error = exc.value
+    assert error.details["reason"] == "csrf_secret_required"
+    blob = f"{error}"
+    assert config.secrets_root not in blob  # 不回显路径
+    assert "csrf.secret" not in blob  # 不回显文件名/路径片段
+
+
+@pytest.mark.parametrize("mode", [0o666, 0o664, 0o644, 0o604])
+def test_production_csrf_weak_mode_fails_closed(tmp_path, mode: int) -> None:
+    config = _config(tmp_path)
+    _write_csrf_secret(config, mode=mode)
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.read_production_csrf_secret(config)
+    error = exc.value
+    assert error.details["reason"] == "csrf_secret_invalid"
+    assert config.secrets_root not in f"{error}"
+
+
+def test_production_csrf_symlink_directory_short_fail_closed(tmp_path) -> None:
+    config = _config(tmp_path)
+    # 符号链接
+    _write_csrf_secret(config)
+    real = _csrf_file_path(config)
+    link = real + ".link"
+    os.symlink(real, link)
+    link_config = _config(tmp_path, name="linked")
+    os.makedirs(os.path.dirname(_csrf_file_path(link_config)), exist_ok=True)
+    os.symlink(real, _csrf_file_path(link_config))
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.read_production_csrf_secret(link_config)
+    assert exc.value.details["reason"] == "csrf_secret_invalid"
+    # 目录占位
+    dir_config = _config(tmp_path, name="dir")
+    os.makedirs(_csrf_file_path(dir_config), exist_ok=True)
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.read_production_csrf_secret(dir_config)
+    assert exc.value.details["reason"] == "csrf_secret_invalid"
+    # 内容过短
+    short_config = _config(tmp_path, name="short")
+    _write_csrf_secret(short_config, size=8)
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.read_production_csrf_secret(short_config)
+    assert exc.value.details["reason"] == "csrf_secret_invalid"
+
+
+def test_production_default_csrf_file_reaches_groups_gate(tmp_path) -> None:
+    """生产缺省（无 seams）且 CSRF 文件合法：读文件成功后进入组门禁
+    （intake/channel 未注入 → unavailable_dependencies，证明文件已被接受）。"""
+    config = _config(tmp_path)
+    _write_csrf_secret(config)
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.serve(config)
+    error = exc.value
+    assert error.details["reason"] == "unavailable_dependencies"
+    assert sorted(error.details["groups"]) == ["channel_services", "intake_services"]
+
+
+def test_injected_csrf_secret_priority_dispatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """完整 CLI 路径：注入 csrf_secret（symlink 占位文件存在）→ 正常启动到 runner。"""
+    config = _config(tmp_path)
+    real = os.path.join(config.secrets_root, "web", "real-secret.bin")
+    os.makedirs(os.path.dirname(real), exist_ok=True)
+    with open(real, "wb") as handle:
+        handle.write(b"r" * 48)
+    os.chmod(real, 0o600)
+    os.symlink(real, _csrf_file_path(config))
+
+    _set_serve_env(monkeypatch, config)
+    registrar = _web_registrar(**_full_injections(), runner=_noop)
+    rc = main(["web", "serve"], registrar=registrar)
+    assert rc == int(ExitCode.OK)
+    captured = capsys.readouterr()
+    assert "已就绪" in captured.out
+    assert "Traceback" not in captured.err
+    # 文件保持符号链接原样（绝未读/未改）
+    assert os.path.islink(_csrf_file_path(config))
+
+
+def test_injected_csrf_provider_priority(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """显式注入 csrf_secret_provider 时同样不读文件（provider 返回值生效）。"""
+    config = _config(tmp_path)
+    _write_csrf_secret(config, mode=0o666)  # 弱权限：若读文件必失败
+    called: list[bool] = []
+
+    def provider() -> bytes:
+        called.append(True)
+        return _CSRF
+
+    registrar = _web_registrar(
+        csrf_secret_provider=provider,
+        intake_services=_intake_services(),
+        channel_services=_channel_services(),
+        runner=_noop,
+    )
+    _set_serve_env(monkeypatch, config)
+    assert main(["web", "serve"], registrar=registrar) == int(ExitCode.OK)
+    assert called == [True]
 
 
 # --------------------------------------------------------------------------- #
@@ -358,14 +750,33 @@ def test_default_production_serve_fails_closed_exit_3(
     tmp_path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """默认生产组合（无注入）经完整 CLI 路径 → configuration_error 退出 3。"""
+    """默认生产组合（无 seams）经完整 CLI 路径：Host allowlist 合法但 secrets 根
+    CSRF 文件缺失 → 生产默认 provider fail-closed（configuration_error 退出 3）。"""
+    config = _config(tmp_path)
+    _set_serve_env(monkeypatch, config)
+    registrar = _web_registrar()
+    assert main(["web", "serve"], registrar=registrar) == int(ExitCode.CONFIGURATION)
+    captured = capsys.readouterr()
+    assert "CSRF" in captured.err  # 明确指向 CSRF 默认来源缺失
+    assert "Traceback" not in captured.err
+    assert config.data_root not in captured.err  # 无路径泄漏
+    assert config.secrets_root not in captured.err
+
+
+def test_default_production_serve_missing_hosts_first_exit_3(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Host allowlist 未配置时在 CSRF/引导前先 fail-closed（缺失 → 退出 3）。"""
     config = _config(tmp_path)
     _set_env(monkeypatch, config)
     registrar = _web_registrar()
     assert main(["web", "serve"], registrar=registrar) == int(ExitCode.CONFIGURATION)
     captured = capsys.readouterr()
+    assert ENV_ALLOWED_HOSTS in captured.err
     assert "Traceback" not in captured.err
-    assert config.data_root not in captured.err  # 无路径泄漏
+    assert config.data_root not in captured.err
 
 
 def test_serve_behind_database_fails_closed_without_migrating(
@@ -375,6 +786,7 @@ def test_serve_behind_database_fails_closed_without_migrating(
 ) -> None:
     """schema 落后 DB：显式初始化拒绝自动迁移（只读事实 + 退出 3，文件不变）。"""
     config = _config(tmp_path)
+    _write_csrf_secret(config)  # 越过生产默认 CSRF 门禁，直达引导
     from commerce_ops.infrastructure.paths import DataPaths
 
     paths = DataPaths(config)
@@ -382,7 +794,7 @@ def test_serve_behind_database_fails_closed_without_migrating(
     db_path = str(paths.db_path)
     _craft_behind_db(db_path)
     raw_before = open(db_path, "rb").read()
-    _set_env(monkeypatch, config)
+    _set_serve_env(monkeypatch, config)
     registrar = _web_registrar()
     assert main(["web", "serve"], registrar=registrar) == int(ExitCode.CONFIGURATION)
     captured = capsys.readouterr()
@@ -559,7 +971,7 @@ def test_unknown_app_factory_error_safe_surface(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     config = _config(tmp_path)
-    _set_env(monkeypatch, config)
+    _set_serve_env(monkeypatch, config)
 
     def boom(**_kwargs: Any) -> Any:
         raise RuntimeError(f"秘密 {config.data_root} 泄漏")
@@ -578,7 +990,7 @@ def test_bind_failure_safe_surface(
     monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config = _config(tmp_path)
-    _set_env(monkeypatch, config)
+    _set_serve_env(monkeypatch, config)
 
     def bind_fail(app: Any, *, host: str, port: int) -> None:
         raise OSError(errno.EADDRINUSE, "Address already in use", "0.0.0.0", 8000)
@@ -603,7 +1015,7 @@ def test_keyboard_interrupt_maps_to_sigint_130(
     monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config = _config(tmp_path)
-    _set_env(monkeypatch, config)
+    _set_serve_env(monkeypatch, config)
 
     def interrupted(app: Any, *, host: str, port: int) -> None:
         raise KeyboardInterrupt
@@ -617,7 +1029,7 @@ def test_keyboard_interrupt_maps_to_sigint_130(
 
 def test_normal_shutdown_returns_zero(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     config = _config(tmp_path)
-    _set_env(monkeypatch, config)
+    _set_serve_env(monkeypatch, config)
 
     def ok_runner(app: Any, *, host: str, port: int) -> None:
         return None
