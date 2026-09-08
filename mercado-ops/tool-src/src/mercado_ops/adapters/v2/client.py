@@ -2,9 +2,10 @@
 
 - URL 构造集中在 ``MeliClient``；站点固定为 ``MLC``（本 Adapter 首版只支持
   Mercado Libre Chile，V2 14 渠道 token 首版仅 ``mercado_libre``）。
-- 认证：只有需要写/账号的端点（``/users/me``、``/items*``）注入
-  ``Authorization: Bearer <token>``，token 由注入的 ``TokenProvider`` 按
-  ``credential_ref`` 解析——Adapter 与 client **从不持有/记录 token 值**。
+- 认证：只有需要写/账号的端点（``/users/me``、``/items*``、
+  ``/pictures/items/upload``）注入 ``Authorization: Bearer <token>``，token 由
+  注入的 ``TokenProvider`` 按 ``credential_ref`` 解析——Adapter 与 client **从不
+  持有/记录 token 值**。
 - 凭证失败边界：auth_required 请求解析 token 时，provider 缺失/抛任意异常/返回
   非法 token（非 str、空值、首尾或任意空白/控制字符、超长）一律映射为固定安全
   的 ``CredentialFailure``，且**每次请求恰好调用一次** TokenProvider；失败发生在
@@ -29,6 +30,9 @@
 - ``POST /items``（写）→ item 文档（含 ``id``/``status``/``permalink``）。
 - ``PUT /items/{id}``（写）→ 更新后 item 文档。
 - ``GET /items/{id}``（读）→ item 文档。
+- ``POST /pictures/items/upload``（写；multipart/form-data，字段名固定 ``file``）
+  → JSON object；只校验并返回其 ``id``（渠道 picture_id，标识符形状）。文件名
+  由受控 MIME 决定；空/畸形/不安全响应映射为既有稳定 ``TransportFailure``。
 """
 
 from __future__ import annotations
@@ -39,7 +43,7 @@ import uuid
 from enum import Enum
 from typing import Any, Protocol
 
-from ._clean import is_identifier_shaped
+from ._clean import invalid, is_identifier_shaped
 from .transport import (
     HttpExchange,
     HttpTransport,
@@ -64,6 +68,18 @@ DEFAULT_SITE_ID = "MLC"
 DOMAIN_DISCOVERY_LIMIT = 8
 ITEM_STATUS_ACTIVE = "active"
 ITEM_STATUS_PAUSED = "paused"
+
+# 官方图片上传端点路径（multipart/form-data，需账号 token）。
+PICTURE_UPLOAD_PATH = "/pictures/items/upload"
+# multipart 固定字段名：只允许 "file"，绝不使用任何用户提供的字段名。
+PICTURE_UPLOAD_FIELD_NAME = "file"
+# 受控 MIME 白名单 → （固定文件名, 发送的 part content-type）。文件名只由受控
+# MIME 派生（image.jpg/png/webp），不读取、不采用用户输入的文件名或路径。
+_PICTURE_UPLOAD_PARTS: dict[str, tuple[str, str]] = {
+    "image/jpeg": ("image.jpg", "image/jpeg"),
+    "image/png": ("image.png", "image/png"),
+    "image/webp": ("image.webp", "image/webp"),
+}
 
 # Authorization header 中访问 token 的合理上界（超长一律按非法 token 拒绝，
 # 避免畸形/滥用值进入 header）。
@@ -282,6 +298,68 @@ class MeliClient:
             )
         return doc
 
+    def upload_picture(
+        self, *, data: bytes, mime_type: str, credential_ref: str
+    ) -> str:
+        """上传单张内存图片到 Meli（``POST /pictures/items/upload``）。
+
+        窄安全原语：
+
+        - 输入仅为内存 ``data`` 字节、受控 ``mime_type`` 与 ``credential_ref``；
+          不接受、不读取任何文件路径，不记录原图/token/credential_ref/响应正文。
+        - multipart 字段名固定为 ``file``；文件名只由受控 MIME 决定
+          （image.jpg / image.png / image.webp）。
+        - 非 bytes / 空内容 / 未知 MIME 一律在解析 token 与发送 HTTP **之前**
+          fail-closed（``InvalidArgumentError``；details 只含 field/reason，不回显
+          输入值）。
+        - token 恰好解析一次；恰好发送一次 POST；4xx/5xx/timeout/disconnect 原样
+          透出（``HttpFailure``/``TransportFailure``），**绝不自动重试**。
+        - 成功：仅当 2xx 正文为 JSON object 且 ``id`` 为安全非空标识符时返回该
+          ``picture_id`` 字符串；空正文/非 JSON/错误形状/不安全 id 映射为既有稳定
+          ``TransportFailure``（RESPONSE_LOST/MALFORMED_RESPONSE），不回显正文。
+        """
+        filename, part_content_type = _picture_upload_part(mime_type)
+        if not isinstance(data, bytes):
+            raise invalid("data", "not_bytes", "picture data must be raw bytes")
+        if not data:
+            raise invalid("data", "empty", "picture data must not be empty")
+        token = self._resolve_token(credential_ref)
+        boundary = uuid.uuid4().hex
+        body = _build_picture_multipart(
+            boundary=boundary,
+            field_name=PICTURE_UPLOAD_FIELD_NAME,
+            filename=filename,
+            content_type=part_content_type,
+            data=data,
+        )
+        url = self._api_base_url + PICTURE_UPLOAD_PATH
+        headers: dict[str, str] = {
+            "accept": "application/json",
+            "content-type": f"multipart/form-data; boundary={boundary}",
+            "x-request-id": uuid.uuid4().hex,
+            "authorization": f"Bearer {token}",
+        }
+        exchange = self._transport.request(
+            "POST", url, headers=headers, body_bytes=body
+        )
+        doc = self._decode_json(exchange, method="POST")
+        if not isinstance(doc, dict):
+            raise TransportFailure(
+                TransportFailureReason.MALFORMED_RESPONSE,
+                "channel returned a non-object picture upload document",
+                method="POST",
+                endpoint=_path_token(exchange),
+            )
+        picture_id = doc.get("id")
+        if not isinstance(picture_id, str) or not is_identifier_shaped(picture_id):
+            raise TransportFailure(
+                TransportFailureReason.MALFORMED_RESPONSE,
+                "channel returned an invalid picture id",
+                method="POST",
+                endpoint=_path_token(exchange),
+            )
+        return picture_id
+
     # -- 内部 ---------------------------------------------------------------
 
     def _request_json(
@@ -359,3 +437,42 @@ class MeliClient:
 
 def _path_token(exchange: HttpExchange) -> str | None:
     return None
+
+
+def _picture_upload_part(mime_type: object) -> tuple[str, str]:
+    """受控 MIME 白名单查找（fail-closed）。
+
+    只接受精确的规范小写 MIME（image/jpeg|png|webp）；未知/变体/非 str 一律抛
+    ``InvalidArgumentError``（details 只含 field/reason，不回显输入值）。返回
+    （固定文件名, 发送的 part content-type），文件名不来自任何用户输入。
+    """
+    if not isinstance(mime_type, str) or mime_type not in _PICTURE_UPLOAD_PARTS:
+        raise invalid(
+            "mime_type", "unsupported", "picture mime type is not supported"
+        )
+    return _PICTURE_UPLOAD_PARTS[mime_type]
+
+
+def _build_picture_multipart(
+    *,
+    boundary: str,
+    field_name: str,
+    filename: str,
+    content_type: str,
+    data: bytes,
+) -> bytes:
+    """构造单 part 的 multipart/form-data 正文（标准库无 multipart 编码器）。
+
+    part 结构：``--<boundary>`` 开头，固定 ``name=<field_name>`` 与受控
+    ``filename``，随后原样携带 ``data``，以 closing boundary 结束；字段名与
+    文件名均为受控常量，不拼接任何用户输入。boundary 由调用方以 uuid hex 生成。
+    """
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{field_name}"; '
+        f'filename="{filename}"\r\n'
+        f"Content-Type: {content_type}\r\n"
+        "\r\n"
+    ).encode("ascii")
+    tail = f"\r\n--{boundary}--".encode("ascii")
+    return head + data + tail
