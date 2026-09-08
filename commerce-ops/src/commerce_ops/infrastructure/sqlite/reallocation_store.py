@@ -875,5 +875,3 @@ class SQLiteReallocationStore:
         except sqlite3.IntegrityError as exc:
             # 迁移 12 的无条件 append-only trigger 拒绝删除任何计划行。
             raise _discard_blocked() from exc
-
-
