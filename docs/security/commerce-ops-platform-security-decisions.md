@@ -41,7 +41,7 @@
 | 公网窃听（HTTP 明文） | 内部私有 + 决策 S-1 风险接受；敏感数据不在公网传输 | ✅/⏳ 决策冻结，端口边界 ✅ 资产内核 |
 | 身份伪造 / Header 伪造 | 决策 S-2：剥离外部身份 Header 后覆盖可信值 | ⚠️/⏳ 覆盖结构内核 ✅，Web 验收 ⏳ |
 | 无授权访问数据/接口 | 决策 S-3：Authorization 是真正边界，能力最小化 | ⏳（依赖 bootstrap/验收接线） |
-| CSRF（表单/状态变更被跨站触发） | 决策 S-4：CSRF token + 会话绑定 | ⏳ 待执行验收 |
+| CSRF（表单/状态变更被跨站触发） | 决策 S-4：短期 HMAC token（绑定 actor+host+到期时间）+ Origin/Host 校验 | ⏳ 待执行验收 |
 | 机密/凭据外泄到库或 Git | 决策 S-5/S-7：secrets 根分离、脱敏、不入 Git | ✅ 边界已冻结并落实于 gitignore |
 | AI 越权发布/定价/改库存 | 决策 S-6：AI 只产出 Proposal/Derived Data | ✅ 领域语义冻结 |
 | 崩溃/中断产生半状态或脏数据 | 决策 S-8 + runbook §6/§7 | ✅ 内核 + ⏳ 验收 |
@@ -55,7 +55,7 @@
 - **理由**：内部私有平台、数据量小、用户 ≤ 5；避免与既有 `80`/`443` / VPN 服务冲突是更高优先的运维约束。真正的访问控制后置到回环 FastAPI 的 Authorization 层。
 - **接受的风险与缓解**：
   - 明文 HTTP 可被同网段窃听 → 业务数据不在公网明文传递敏感机密；内部网络信任；OAuth 走独立 HTTPS 回调。
-  - CSRF 需额外防护（决策 S-4），因无 TLS 的会话 cookie 更需依赖 CSRF token 与严格同源/header 校验。
+  - CSRF 需额外防护（决策 S-4），因无 TLS 环境更需要短时 HMAC token 与 Origin/Host 校验，不依赖同源 cookie 策略。
   - 明文环境下的身份依赖 Basic Auth + 可信 Header 覆盖（决策 S-2）。
 - **范围说明**：OAuth callback 为**独立 HTTPS 中转**（`mercado-oauth-callback`），token 不经过 Browser、不在本 HTTP 主链路。
 - **状态**：端口/模板边界 ✅（部署资产内核）；对 CSRF 等受控风险的验收 ⏳。
@@ -85,9 +85,10 @@
 
 ## 6. CSRF 防护（决策 S-4）
 
-- **决策**：对**跨站请求伪造**（改变状态的表单/API 被第三方站点触发）实施防护：**CSRF token** 与会话绑定，状态变更请求必须携带与当前身份会话一致的 token；服务器对缺失/不匹配 token 拒绝。
-- **理由**：平台虽经 Basic Auth（本身有 CSRF 缓解效果），但无 TLS 的 HTTP 会话仍需要显式 CSRF 防护，且不应仅依赖同源策略。
-- **边界**：CSRF 校验只作用于认证后的状态变更；token 不落日志、不出现在只读 GET 之外。
+- **决策**：对**跨站请求伪造**（改变状态的表单/API 被第三方站点触发）实施防护：发放**短期 HMAC token**，其载荷绑定 **actor + host + 到期时间（expiry）**；状态变更请求必须携带有效 token，服务端对缺失、token 与绑定不匹配或已到期的请求一律拒绝。**不是**基于会话 cookie 绑定（本平台 Basic Auth 无会话 cookie，不虚构会话机制）。
+- **配合校验**：结合 **Origin / Host 校验**——服务端核对请求来源 Origin/Host 与预期一致，阻止跨站携带 token 的伪造请求；跨站页无法获知绑定当前 actor/host/到期时间的有效 token。
+- **理由**：平台经 Basic Auth（本身有 CSRF 缓解效果），但无 TLS 的 HTTP 环境仍需要显式 CSRF 防护；用短时 HMAC + Origin/Host 绑定而非同源 cookie。
+- **边界**：CSRF 校验只作用于认证后的状态变更；token 短时有效、绑定不变时不落日志，不出现在只读 GET 之外。
 - **状态**：CSRF 具体接线与浏览器验收 ⏳ **待执行**（S7-03a1 安全验收支线）；当前记录为已冻结决策，不写成已通过验收。
 
 ---
@@ -98,7 +99,7 @@
 
 - **数据根与凭证根分离且不嵌套**：Files + SQLite 只在 `COMMERCE_OPS_DATA_ROOT`；`COMMERCE_OPS_SECRETS_ROOT` 独立存**仅渠道/API 凭据**，**不含 `users.caddy`**。初始化、备份**不写、不含** secrets 根。
 - 平台启动/初始化**绝不静默 enable-writes、绝不创建/写 secrets_root**。
-- **不入库、不入 Git**：secrets、`.env`、`users.caddy`、*.db、备份、日志等的真实值不得进入 Git/交付物（根 `.gitignore` 全局排除 secrets/env/数据库/备份）。
+- **不入库、不入 Git**：secrets、`.env`、*.db、备份、日志等的真实值不得进入 Git/交付物（根 `.gitignore` 已排除 secrets/env/数据库/备份等）。`users.caddy` 属**部署时生成的运行文件**，默认位于仓库外（`/etc/commerce-ops-platform/caddy/`），无需依赖 `.gitignore`；仅按规则禁止其入 Git。
 - **权限与固定路径**：系统专用用户冻结为 **`commerce-ops`**（非 root），Web/Worker/Caddy 三单元均以 `commerce-ops` 运行。`users.caddy` 固定部署默认 `/etc/commerce-ops-platform/caddy/users.caddy`，属主 `root:commerce-ops`、权限 `0640`；`COMMERCE_OPS_SECRETS_ROOT`（渠道/API 凭据）目录 `0700`、文件 `0600`。两者均仅专用用户与 root 可读；备份不含 secrets。
 - **日志/错误脱敏**：日志与异常公开输出不携带 secrets、真实路径、token、密码/hash；`to_public` 深拷贝安全标量。
 - **状态**：数据根/凭证根分离、gitignore、权限边界 ✅；生产正式凭证根使用与校验 ⏳/🚫（待 bootstrap 接线 + S7-04/05）。
