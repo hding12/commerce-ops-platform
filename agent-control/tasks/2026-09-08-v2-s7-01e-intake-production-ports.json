@@ -1,0 +1,40 @@
+{
+  "task_id": "2026-09-08-v2-s7-01e-intake-production-ports",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01e-intake-production-ports",
+  "objective": "收敛 Stage 7 Intake 生产 Port：盘点并复用已存在的 SQLiteIntakeSessionRepository、IntakeUploadAdapter、IntakeAiInputAdapter、ProductApplyExecutor、MutationRecoveryService、ProductCoreRevisionAdapter 与 ProductTypeRegistry，新增最小生产适配器以满足 ProductKeyAllocator、ProductTypeResolver、SnapshotFactory、ProposalValidation 和 Apply/Recovery 消费面。只实现独立 ports 模块，不改共享 bootstrap、不接真实模型。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/intake/production_ports.py",
+    "commerce-ops/src/commerce_ops/infrastructure/intake/__init__.py",
+    "commerce-ops/tests/test_intake_production_ports.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/**",
+    "commerce-ops/src/commerce_ops/infrastructure/files/**",
+    "product-core/**",
+    "product-ingest/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_intake_production_ports.py commerce-ops/tests/test_intake_apply.py commerce-ops/tests/test_intake_compile.py commerce-ops/tests/test_intake_validation_service.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先证明每个新增适配器确有生产缺口；已有对象已结构满足 Protocol 时直接复用，不复制实现、不制造无价值 wrapper。",
+    "ProductTypeResolver 只做 exact product_type_key+adapter_version 解析，不回退 latest；ProductKeyAllocator 基于权威 Revision/metadata 读面确定性选择小写 kebab key，重复 candidate 使用稳定最小可用后缀，不依赖 AI/随机/时钟。",
+    "SnapshotFactory 复用 ProductCoreRevisionAdapter.make_snapshot；Apply/Recovery 只做窄结构适配，不绕过 ProductApplyExecutor、MutationRecoveryService、维护门禁、全局锁或审计。",
+    "ProposalValidation 使用现有 ProductValidator/Product Type 定义与 intake compile/validation 合同，未知或歧义事实形成稳定 findings，不猜测正式值；不得让 AI 决定价格、库存、成本或发布。",
+    "测试只用临时 SQLite/Files、合成 Product Type 和合成 Proposal，覆盖成功、重复 key、未知类型、无效 Proposal、维护只读与错误脱敏；不读取正式数据或真实媒体。",
+    "如果某项因现有接口缺少必要事实无法安全实现，保留 fail-closed 的明确 blocker 和测试，不得以 fake/unconditional allow 冒充生产实现；只提交 allowlist 文件。"
+  ]
+}

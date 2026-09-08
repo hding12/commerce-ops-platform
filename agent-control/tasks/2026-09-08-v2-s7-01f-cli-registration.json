@@ -1,0 +1,45 @@
+{
+  "task_id": "2026-09-08-v2-s7-01f-cli-registration",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01f-cli-registration",
+  "objective": "实现统一 commerce-ops CLI 的生产命令注册组合：把当前已经实现的 credential、system、user、deploy、backup、restore、migration 叶命令接入默认 Registrar；帮助和 version 仍零环境/文件/网络副作用，只有实际执行叶命令才延迟构造上下文。不得实现 enable-writes、web/worker 进程或修改业务内核。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/backup.py",
+    "commerce-ops/src/commerce_ops/cli/restore.py",
+    "commerce-ops/src/commerce_ops/cli/migration.py",
+    "commerce-ops/src/commerce_ops/cli/system.py",
+    "commerce-ops/src/commerce_ops/cli/deploy.py",
+    "commerce-ops/src/commerce_ops/cli/user.py",
+    "commerce-ops/src/commerce_ops/cli/credential.py",
+    "commerce-ops/tests/test_cli_default_registration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "deploy/**",
+    "product-core/**",
+    "product-ingest/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_cli_default_registration.py commerce-ops/tests/test_cli_main.py commerce-ops/tests/test_cli_credential.py commerce-ops/tests/test_cli_system.py commerce-ops/tests/test_cli_user.py commerce-ops/tests/test_cli_deploy.py commerce-ops/tests/test_cli_backup.py commerce-ops/tests/test_cli_restore.py commerce-ops/tests/test_cli_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "默认 main() 的根帮助稳定列出当前可执行的 credential/system/user/deploy/backup/restore/migration；不注册不存在或尚未可生产运行的 web/worker，也绝不注册 system enable-writes。",
+    "每个命令上下文使用惰性 handler/factory：导入、--help、--version、根帮助均不解析 env、不触碰数据根/secrets、不初始化 SQLite、不联网、不执行 systemctl/Caddy。",
+    "实际叶命令沿用其既有参数、授权、稳定退出码与安全错误面；不得复制业务实现，必要时只补最小 Command factory 接口。",
+    "显式传入 registrar 的测试/兼容行为保持不变；重复命令、未知命令、缺参、SIGINT 与未知异常映射不漂移。",
+    "测试证明帮助零副作用、每个默认命令可分派到注入 fake 上下文或既有安全只读路径，不执行任何生产写、服务管理或正式迁移；只提交 allowlist 文件。"
+  ]
+}
