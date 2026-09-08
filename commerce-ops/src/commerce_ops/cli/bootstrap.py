@@ -25,10 +25,12 @@
 - ``Runtime.web_dependencies(...)`` → ``WebDependencies``：字段名与
   ``commerce_ops.web.create_app`` 的注入参数一一对应（身份解析 / CSRF / 可信
   代理 / 允许 Host / 四组服务 bundle），可直接
-  ``create_app(**deps.to_create_app_kwargs())``。intake / media / inventory /
-  channel 服务整组缺省关闭（``None``，与 ``web.app`` 的整组开关语义一致），由
-  调用方经既有 bundle 类型（``IntakeApiServices`` / ``MediaApiServices`` /
-  ``InventoryApiServices`` / ``ChannelApiServices``）显式注入；形状不符 fail-closed。
+  ``create_app(**deps.to_create_app_kwargs())``。四组生产服务图默认
+  **fail-closed**：未显式注入的组抛 ``configuration_error``（details 带
+  ``web_group_blockers()`` 的精确阻塞符号，绝不静默 None/fake）；只有显式
+  ``require_all_groups=False`` 才允许部分/空 Web。已注入组按既有 bundle 类型
+  （``IntakeApiServices`` / ``MediaApiServices`` / ``InventoryApiServices`` /
+  ``ChannelApiServices``）窄校验，形状不符 fail-closed。
 - ``Runtime.worker_bundle()`` → ``WorkerBundle``：复用同一 ``SQLiteDatabase`` /
   ``DataPaths`` / 全局锁 / 维护门禁 / 审计 / 用户存储与既有
   ``MutationRecoveryService`` 启动恢复服务；不创建任何新业务写入入口。
@@ -87,9 +89,72 @@ _REASON_NONEMPTY_DATA_ROOT = "nonempty_data_root"
 _REASON_DEPENDENCY_INVALID = "dependency_invalid"
 _REASON_INVALID_SECRET = "invalid_secret"
 _REASON_CONFLICTING_SECRETS = "conflicting_secrets"
+_REASON_UNAVAILABLE_GROUPS = "unavailable_dependencies"
 
 #: 全局写锁文件约定：与数据库文件同目录、``<db file>.lock``（S1-04B 同规则）。
 _LOCK_SUFFIX = ".lock"
+
+# ---------------------------------------------------------------------------
+# Web 四组生产服务图的阻塞符号表（本模块公开契约；变更须 Codex 审核）
+# ---------------------------------------------------------------------------
+#
+# 背景：既有生产代码（``commerce-ops/src``）不含任何完整的“四组 Web 服务组合
+# 工厂”。本模块不会用 fake/静默 None 冒充缺失依赖：对每一组，要么调用方显式
+# 注入完整 bundle（本模块做既有 bundle 类型窄校验），要么默认装配 fail-closed
+# 并给出该组**已核实不存在生产实现**的阻塞符号。
+#
+# 核实方式：对符号做全仓库（``src/``，不含 tests）引用搜索——只搜到 Protocol
+# 定义/类型标注、或实现仅存在于 tests/fixtures 的，判为阻塞；CSRF/渠道/AI 等
+# secret 由任务合同规定只接受显式注入的窄 provider/value，本模块不读取任何
+# secrets 文件布局。
+#
+# 当前已核实阻塞（可读符号名）：
+# - intake：AI 生成/校验/Apply 侧生产实现缺失——
+#   ``IntakeProposalValidationPort``、``IntakeGenerationConfigResolver``、
+#   ``ProductTypeResolver``、``ProductKeyAllocator``、``SnapshotFactory``、
+#   ``IntakeTemporaryStorage``、``IntakeRecoveryService``、
+#   ``IntakeProductApplyExecutor``（各符号在 application/intake 仅存 Protocol
+#   定义或私有辅助；无导出生产实现）。
+# - channel：发布 payload 编译器与具体 marketplace 适配器缺失——
+#   ``PlanPayloadComposer``（全仓库无 ``compose(plan)`` 生产实现）、
+#   per-marketplace ``ChannelAdapter``（adapters/channel 只有 Bridge，SDK
+#   适配器/凭据属渠道包与 secrets 布局，不在 commerce-ops src）。
+# - media/inventory：S4/S5 的仓库（gallery/hero/ledger/cost/allocation/sku）、
+#   文件 Blob/Revision 仓库与写门禁均有真实生产类；本表不含其符号。
+
+#: 组名 → 阻塞符号（确定性、可读、稳定；用于默认装配失败与诊断）。
+_BLOCKED_GROUP_SYMBOLS: dict[str, tuple[str, ...]] = {
+    "intake": (
+        "IntakeProposalValidationPort",
+        "IntakeGenerationConfigResolver",
+        "ProductTypeResolver",
+        "ProductKeyAllocator",
+        "SnapshotFactory",
+        "IntakeTemporaryStorage",
+        "IntakeRecoveryService",
+        "IntakeProductApplyExecutor",
+    ),
+    "channel": (
+        "PlanPayloadComposer",
+        "ChannelAdapter(per-marketplace production SDK adapter)",
+        "CredentialResolver(channel/AI secrets)",
+    ),
+}
+
+
+def web_group_blockers() -> dict[str, tuple[str, ...]]:
+    """返回 Web 四组生产服务图的**阻塞符号表**（只读、确定性）。
+
+    键为 ``intake`` / ``media`` / ``inventory`` / ``channel``；值为该组在当前
+    仓库生产代码中**已核实缺失**的生产 Port 实现符号（可读名）。不含缺失项的
+    组不会出现在结果里。
+    """
+    return {
+        group: symbols
+        for group, symbols in _BLOCKED_GROUP_SYMBOLS.items()
+        if symbols
+    }
+
 
 
 class SchemaStatus(StrEnum):
@@ -607,6 +672,7 @@ class Runtime:
     def web_dependencies(
         self,
         *,
+        require_all_groups: bool = True,
         csrf_secret: str | bytes | None = None,
         csrf_secret_provider: Callable[[], str | bytes] | None = None,
         trusted_proxy_hosts: Iterable[str] | None = None,
@@ -620,20 +686,34 @@ class Runtime:
     ) -> "WebDependencies":
         """构建可直接传给 ``create_app`` 的 Web 依赖（字段名一一对应）。
 
-        - CSRF secret 只接受显式注入：``csrf_secret`` 值或 ``csrf_secret_provider``
-          （无参可调用，构建时恰好调用一次取回 secret）；两者都提供 →
-          ``configuration_error``/``conflicting_secrets``；都缺省 → secret 为
-          ``None``（写面 fail-closed：``create_app`` 不签发 CSRF token，写请求
-          稳定 ``csrf_unavailable``）。provider 返回值非 str/bytes →
-          ``configuration_error``/``invalid_secret``。
-        - ``trusted_proxy_hosts`` / ``csrf_max_age_seconds`` 缺省取 ``web`` 冻结
-          默认（只信回环 / 既有最大有效期；惰性导入避免污染本模块导入面）；
-          ``allowed_hosts`` 缺省为空集（fail-closed，须调用方显式放行真实 Host）。
-        - 四组服务 bundle 缺省 ``None``（与 ``web.app`` 整组关闭语义一致）；非
-          None 时必须分别是 ``IntakeApiServices`` / ``MediaApiServices`` /
-          ``InventoryApiServices`` / ``ChannelApiServices`` 实例，形状不符在
-          构建期抛 ``configuration_error``/``dependency_invalid``（字段级校验仍
-          由 ``create_app`` 在 FastAPI 构造前完成）。
+        **组依赖纪律（不静默关闭）**：intake/media/inventory/channel 四组的生产
+        服务图要么由调用方显式注入完整 bundle，要么——当本仓库生产代码缺少所需
+        Port 实现时——默认装配 **fail-closed**（绝不返回静默 ``None`` / fake）。
+
+        - ``require_all_groups=True``（默认）：任何未显式注入的组都会抛稳定
+          ``configuration_error``／``unavailable_dependencies``；``details``
+          携带 ``groups``（缺失组名）与 ``blockers``（该组已核实缺失的生产
+          Port 实现符号，见 ``web_group_blockers()``）。调用方（后续 web 命令叶）
+          必须显式注入完整真实 bundle 或显式决定部分启用。
+        - ``require_all_groups=False``：显式选择部分/空 Web（例如仅身份/CSRF/
+          维护页面的部署形态，或测试只验证安全依赖）；未注入组保持 ``None``
+          （create_app 整组关闭语义），属**显式**而非静默缺省。
+        - 无论哪种模式，已注入的组 bundle 都先经既有 bundle 类型窄校验，形状
+          不符在构建期抛 ``configuration_error``／``dependency_invalid``（字段级
+          校验由 ``create_app`` 在 FastAPI 构造前完成）。
+
+        **CSRF secret 只接受显式注入**：``csrf_secret`` 值或 ``csrf_secret_``
+        ``provider``（无参可调用，构建时恰好调用一次取回 secret）；两者都提供 →
+        ``configuration_error``/``conflicting_secrets``；都缺省 → secret 为
+        ``None``（写面 fail-closed：``create_app`` 不签发 CSRF token，写请求稳定
+        ``csrf_unavailable``）。provider 返回值非 str/bytes →
+        ``configuration_error``/``invalid_secret``。
+
+        ``trusted_proxy_hosts`` / ``csrf_max_age_seconds`` 缺省取 ``web`` 冻结
+        默认（只信回环 / 既有最大有效期；惰性导入避免污染本模块导入面）；
+        ``allowed_hosts`` 缺省为空集（fail-closed，须调用方显式放行真实 Host）。
+        渠道/AI secret 按任务合同只接受显式窄 provider/value，不在本模块读取
+        任何 secrets 文件布局。
         """
         from commerce_ops.web.security.csrf import DEFAULT_CSRF_MAX_AGE_SECONDS
         from commerce_ops.web.security.gate import DEFAULT_TRUSTED_PROXY_HOSTS
@@ -721,6 +801,37 @@ class Runtime:
                             "expected": expected.__name__,
                         },
                     )
+
+        # —— 组依赖纪律：默认 require_all_groups=True —— 任何未显式注入的组
+        # fail-closed，绝不静默 None（创建半启用/空 Web）。
+        provided_labels = {label for label, _ in provided_groups}
+        if require_all_groups:
+            missing = sorted(
+                group
+                for group in ("intake_services", "media_services", "inventory_services", "channel_services")
+                if group not in provided_labels
+            )
+            if missing:
+                group_key = {
+                    "intake_services": "intake",
+                    "media_services": "media",
+                    "inventory_services": "inventory",
+                    "channel_services": "channel",
+                }
+                blockers = {
+                    group_key[name]: list(web_group_blockers().get(group_key[name], ()))
+                    for name in missing
+                }
+                raise ConfigurationError(
+                    "web dependency groups are not provided and cannot be assembled from"
+                    " production code; inject complete real bundles (blocked symbols are"
+                    " listed in details)",
+                    details={
+                        "reason": _REASON_UNAVAILABLE_GROUPS,
+                        "groups": missing,
+                        "blockers": blockers,
+                    },
+                )
         return WebDependencies(
             resolve_user_role=self._user_resolver,
             csrf_secret=csrf_secret,
@@ -754,7 +865,8 @@ class WebDependencies:
 
     通过 ``Runtime.web_dependencies`` 构建（本 dataclass 不独立做字段级校验，
     缺省值均为 fail-closed 安全值）；``repr`` 不暴露 CSRF secret / 根路径 /
-    凭据。服务 bundle 整组缺省关闭。
+    凭据。服务 bundle 只在调用方显式注入时非 None（默认 ``require_all_groups``
+    保证未注入组直接 fail-closed，不产生静默半启用/空 Web）。
     """
 
     resolve_user_role: Any
@@ -883,4 +995,5 @@ __all__ = [
     "inspect_runtime",
     "initialize_runtime",
     "open_runtime",
+    "web_group_blockers",
 ]

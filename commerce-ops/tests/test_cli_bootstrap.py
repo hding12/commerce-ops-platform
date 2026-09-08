@@ -417,9 +417,58 @@ def test_user_resolver_is_real_and_fail_closed(tmp_path) -> None:
     assert repr(resolver) == "DatabaseUserResolver()"
 
 
-def test_web_dependencies_defaults_fail_closed_and_normalizes_hosts(tmp_path) -> None:
+def test_web_group_blockers_lists_verified_missing_production_symbols() -> None:
+    """公开阻塞符号表：只含已核实缺失生产实现的组与符号（绝不 fake/None 冒充）。"""
+    blockers = bootstrap.web_group_blockers()
+    assert set(blockers) == {"intake", "channel"}
+    # intake：生成/校验/Apply 侧生产实现缺失
+    for symbol in (
+        "IntakeProposalValidationPort",
+        "IntakeGenerationConfigResolver",
+        "ProductTypeResolver",
+        "ProductKeyAllocator",
+        "SnapshotFactory",
+        "IntakeTemporaryStorage",
+        "IntakeRecoveryService",
+        "IntakeProductApplyExecutor",
+    ):
+        assert symbol in blockers["intake"]
+    # channel：payload 编译器与具体 marketplace 适配器/SDK 适配器缺失
+    assert "PlanPayloadComposer" in blockers["channel"]
+    assert any("ChannelAdapter" in symbol for symbol in blockers["channel"])
+    # 无已知缺失符号的组不出现（不做“缺证据即阻塞”的过度申报）
+    assert "media" not in blockers and "inventory" not in blockers
+
+
+def test_web_dependencies_default_requires_all_groups_fail_closed(tmp_path) -> None:
+    """默认不再静默返回全 None bundle：缺组即 fail-closed 并给出精确阻塞符号。"""
     runtime = _seeded_runtime(tmp_path)
-    deps = runtime.web_dependencies()
+    with pytest.raises(ConfigurationError) as exc_info:
+        runtime.web_dependencies()
+    error = exc_info.value
+    assert error.details["reason"] == "unavailable_dependencies"
+    assert sorted(error.details["groups"]) == [
+        "channel_services",
+        "intake_services",
+        "inventory_services",
+        "media_services",
+    ]
+    blockers = error.details["blockers"]
+    assert "IntakeProposalValidationPort" in blockers["intake"]
+    assert "PlanPayloadComposer" in blockers["channel"]
+    blob = f"{error} | {json.dumps(error.details)}"
+    assert _config(tmp_path).data_root not in blob
+    # 部分注入也 fail-closed（不允许半启用静默缺口）
+    with pytest.raises(ConfigurationError) as exc_info_partial:
+        runtime.web_dependencies(csrf_secret=_CSRF)
+    assert exc_info_partial.value.details["reason"] == "unavailable_dependencies"
+    assert "media_services" in exc_info_partial.value.details["groups"]
+
+
+def test_web_dependencies_explicit_partial_allows_empty_web(tmp_path) -> None:
+    """显式 require_all_groups=False 才允许部分/空 Web（不静默）。"""
+    runtime = _seeded_runtime(tmp_path)
+    deps = runtime.web_dependencies(require_all_groups=False)
     kwargs = deps.to_create_app_kwargs()
     assert kwargs["csrf_secret"] is None  # 未显式注入 secret → 写面关闭
     assert kwargs["intake_services"] is None
@@ -431,6 +480,7 @@ def test_web_dependencies_defaults_fail_closed_and_normalizes_hosts(tmp_path) ->
     assert kwargs["allowed_hosts"] == frozenset()
     assert kwargs["csrf_max_age_seconds"] > 0
     deps_hosts = runtime.web_dependencies(
+        require_all_groups=False,
         allowed_hosts={"TESTserver", " 127.0.0.1 "},
         trusted_proxy_hosts={"TestClient", "::1"},
     )
@@ -440,7 +490,7 @@ def test_web_dependencies_defaults_fail_closed_and_normalizes_hosts(tmp_path) ->
 
 def test_web_dependencies_accept_only_explicit_csrf_value_or_provider(tmp_path) -> None:
     runtime = _seeded_runtime(tmp_path)
-    by_value = runtime.web_dependencies(csrf_secret=_CSRF)
+    by_value = runtime.web_dependencies(require_all_groups=False, csrf_secret=_CSRF)
     assert by_value.csrf_secret == _CSRF
     seen = []
 
@@ -448,18 +498,18 @@ def test_web_dependencies_accept_only_explicit_csrf_value_or_provider(tmp_path) 
         seen.append(1)
         return _CSRF.encode("utf-8")
 
-    by_provider = runtime.web_dependencies(csrf_secret_provider=provider)
+    by_provider = runtime.web_dependencies(require_all_groups=False, csrf_secret_provider=provider)
     assert by_provider.csrf_secret == _CSRF.encode("utf-8")
     assert len(seen) == 1  # 恰好调用一次
     # 冲突 / 类型不符 fail-closed
     with pytest.raises(ConfigurationError) as exc:
-        runtime.web_dependencies(csrf_secret=_CSRF, csrf_secret_provider=provider)
+        runtime.web_dependencies(require_all_groups=False, csrf_secret=_CSRF, csrf_secret_provider=provider)
     assert exc.value.details["reason"] == "conflicting_secrets"
     with pytest.raises(ConfigurationError) as exc:
-        runtime.web_dependencies(csrf_secret_provider=lambda: 42)
+        runtime.web_dependencies(require_all_groups=False, csrf_secret_provider=lambda: 42)
     assert exc.value.details["reason"] == "invalid_secret"
     with pytest.raises(ConfigurationError) as exc:
-        runtime.web_dependencies(csrf_secret=123)
+        runtime.web_dependencies(require_all_groups=False, csrf_secret=123)
     assert exc.value.details["reason"] == "invalid_secret"
 
 
@@ -467,7 +517,7 @@ def test_web_dependencies_reject_wrong_group_bundle_shapes(tmp_path) -> None:
     runtime = _seeded_runtime(tmp_path)
     for label in ("intake_services", "media_services", "inventory_services", "channel_services"):
         with pytest.raises(ConfigurationError) as exc:
-            runtime.web_dependencies(csrf_secret=_CSRF, **{label: object()})
+            runtime.web_dependencies(require_all_groups=False, csrf_secret=_CSRF, **{label: object()})
         assert exc.value.details["reason"] == "dependency_invalid"
         assert exc.value.details["field"] == label
 
@@ -475,6 +525,7 @@ def test_web_dependencies_reject_wrong_group_bundle_shapes(tmp_path) -> None:
 def test_web_dependencies_repr_never_leaks_secret_or_paths(tmp_path) -> None:
     runtime = _seeded_runtime(tmp_path)
     deps = runtime.web_dependencies(
+        require_all_groups=False,
         csrf_secret=_CSRF,
         allowed_hosts={"testserver"},
         trusted_proxy_hosts={"testclient"},
@@ -485,7 +536,7 @@ def test_web_dependencies_repr_never_leaks_secret_or_paths(tmp_path) -> None:
     assert config.data_root not in blob
     assert "users=<redacted>" in blob and "csrf_secret=<redacted>" in blob
     # 无 secret 的缺省依赖同样不回显路径
-    assert "<redacted>" in repr(runtime.web_dependencies())
+    assert "<redacted>" in repr(runtime.web_dependencies(require_all_groups=False))
     # 公开字符串面（str/repr）一致；kwargs 字典是传给 create_app 的载体，secret
     # 必须原样在内（本断言只针对公开 repr 面）。
     assert str(deps) == blob
@@ -510,6 +561,7 @@ def test_web_dependencies_forward_to_create_app_with_real_resolver_and_csrf(
     runtime = _seeded_runtime(tmp_path)
 
     deps = runtime.web_dependencies(
+        require_all_groups=False,
         csrf_secret=None,
         allowed_hosts={"testserver"},
         trusted_proxy_hosts={"testclient", "127.0.0.1"},
@@ -542,6 +594,7 @@ def test_web_dependencies_forward_to_create_app_with_real_resolver_and_csrf(
 
     # 显式注入 CSRF secret → token 流程可用；bob(editor) 可写、alice(viewer) 被拒
     deps_on = runtime.web_dependencies(
+        require_all_groups=False,
         csrf_secret=_CSRF,
         allowed_hosts={"testserver"},
         trusted_proxy_hosts={"testclient", "127.0.0.1"},
@@ -583,7 +636,7 @@ def test_worker_bundle_reuses_same_database_data_root_and_execution_services(
     tmp_path,
 ) -> None:
     runtime = _seeded_runtime(tmp_path)
-    deps = runtime.web_dependencies(csrf_secret=_CSRF)
+    runtime.web_dependencies(require_all_groups=False, csrf_secret=_CSRF)
     bundle = runtime.worker_bundle()
     # 同一 DB / 数据根（与 Web 依赖同源）
     assert bundle.database is runtime.database
