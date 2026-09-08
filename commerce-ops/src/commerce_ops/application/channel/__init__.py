@@ -136,7 +136,14 @@ from .operations import (
     supersede_listing,
     update_plan_draft,
 )
-from .payload import FrozenPayload, canonical_json_bytes, freeze_payload
+from .payload import (
+    ComposedPlanPayloads,
+    FrozenPayload,
+    ListingPayload,
+    canonical_json_bytes,
+    compose_plan_freeze_document,
+    freeze_payload,
+)
 from .permissions import (
     require_admin,
     require_channel_read,
@@ -194,6 +201,10 @@ __all__ = [
     "FrozenPayload",
     "canonical_json_bytes",
     "freeze_payload",
+    # 逐 Listing payload 集（S7-01w）
+    "ListingPayload",
+    "ComposedPlanPayloads",
+    "compose_plan_freeze_document",
     # Listing Plan
     "ListingMode",
     "ListingPlanStatus",

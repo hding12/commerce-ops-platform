@@ -1093,6 +1093,70 @@ def test_submission_payload_and_identity_immutable(database) -> None:
         repo.save(stored, dataclasses.replace(stored, listing_key="L-2"))
 
 
+def test_plan_manifest_envelope_payload_roundtrip(database) -> None:
+    """计划冻结 payload 可以是逐 Listing 整组清单 envelope（嵌套数组/映射）：
+    Repository 持久化逐字节一致，不限制 payload 形状。"""
+    repo = SQLiteListingPlanRepository(database)
+    draft = validated_plan(plan_id="plan-manifest")
+    repo.create(draft)
+    edited = draft.update_draft(content=make_content(title="Manifesto"), at=t(5))
+    repo.save(draft, edited)
+    envelope = {
+        "listing_payloads": [
+            {"internal_sku": "SKU-1",
+             "payload": {"title": "A", "pictures": ["p1", "p2"], "attrs": {"x": 1}}},
+            {"internal_sku": "SKU-2",
+             "payload": {"title": "B", "pictures": ["p3"], "attrs": {"y": 2}}},
+        ]
+    }
+    confirmed = edited.confirm(payload=make_payload(doc=envelope, sec=6), by="alice", at=t(6))
+    stored = repo.save(edited, confirmed)
+    assert stored.status is ListingPlanStatus.CONFIRMED
+    loaded = repo.get("plan-manifest")
+    assert loaded is not None and loaded.frozen_payload is not None
+    assert loaded.frozen_payload.payload_bytes == ch.canonical_json_bytes(envelope)
+    assert loaded.frozen_payload.payload_bytes == stored.frozen_payload.payload_bytes
+    # 不同 envelope（任一子文档漂移）→ payload 不可覆盖。
+    drifted_envelope = dataclasses.replace(
+        stored,
+        frozen_payload=make_payload(
+            doc={"listing_payloads": [{"internal_sku": "SKU-1",
+                                        "payload": {"title": "C", "pictures": []}}]},
+            sec=7,
+        ),
+    )
+    with pytest.raises(ConflictError):
+        repo.save(stored, drifted_envelope)
+
+
+def test_submission_per_listing_documents_roundtrip_byte_exact(database) -> None:
+    """不同 Listing 的 Submission 携带各自逐 Listing 文档（含图片数组等嵌套）：
+    Repository roundtrip 逐字节一致、互不串线；payload 一经写入不可覆盖。"""
+    listing = _seed_submission_context(database)
+    listing_repo = SQLiteChannelListingRepository(database)
+    listing_repo.create(make_listing(listing_key="L-2", plan_id="plan-1"))
+    assert listing is not None
+    repo = SQLiteSubmissionRepository(database)
+    doc_a = {"title": "A", "price_clp": 10990, "quantity": 5,
+             "pictures": ["img-a-1", "img-a-2"], "attrs": {"color": "azul"}}
+    doc_b = {"title": "B", "price_clp": 9990, "quantity": 2,
+             "pictures": ["img-b-1"], "attrs": {"color": "negro"}}
+    sub_a = make_submission(submission_id="sub-per-a", listing_key="L-1", plan_id="plan-1",
+                            payload=make_payload(doc=doc_a, sec=5))
+    sub_b = make_submission(submission_id="sub-per-b", listing_key="L-2", plan_id="plan-1",
+                            payload=make_payload(doc=doc_b, sec=6))
+    stored_a = repo.create(sub_a)
+    stored_b = repo.create(sub_b)
+    assert stored_a.payload.payload_bytes == ch.canonical_json_bytes(doc_a)
+    assert stored_b.payload.payload_bytes == ch.canonical_json_bytes(doc_b)
+    assert stored_a.payload.payload_bytes != stored_b.payload.payload_bytes
+    assert repo.get("sub-per-a").payload.payload_bytes == ch.canonical_json_bytes(doc_a)
+    assert repo.get("sub-per-b").payload.payload_bytes == ch.canonical_json_bytes(doc_b)
+    # 各自 payload 一经写入不可覆盖（内容漂移 → conflict）。
+    with pytest.raises(ConflictError):
+        repo.save(stored_a, dataclasses.replace(stored_a, payload=make_payload(doc_b, sec=9)))
+
+
 def test_submission_illegal_transitions_and_attempt_rules(database) -> None:
     _seed_submission_context(database)
     repo = SQLiteSubmissionRepository(database)

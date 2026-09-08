@@ -70,7 +70,13 @@ from commerce_ops.application.channel.operations import (
     set_channel_price,
     update_plan_draft,
 )
-from commerce_ops.application.channel.payload import FrozenPayload, freeze_payload
+from commerce_ops.application.channel.payload import (
+    ComposedPlanPayloads,
+    FrozenPayload,
+    ListingPayload,
+    compose_plan_freeze_document,
+    freeze_payload,
+)
 from commerce_ops.application.channel.plans import (
     ListingMode,
     ListingPlan,
@@ -158,6 +164,11 @@ _REASON_ACCOUNT_NOT_FOUND: Final[str] = "account_not_found"
 _REASON_ACCOUNT_DISABLED: Final[str] = "account_disabled"
 _REASON_LISTING_DERIVATION: Final[str] = "listing_key_derivation"
 _REASON_PLAN_CANCEL_STATE: Final[str] = "plan_cancel_state"
+_REASON_PAYLOAD_INPUT_INVALID: Final[str] = "one_payload_input_expected"
+_REASON_PAYLOAD_SET_REQUIRED: Final[str] = "payload_set_required"
+_REASON_PAYLOAD_COUNT_MISMATCH: Final[str] = "payload_count_mismatch"
+_REASON_PAYLOAD_SKU_MISMATCH: Final[str] = "payload_sku_mismatch"
+_REASON_SUBMISSION_PAYLOAD_DRIFT: Final[str] = "submission_payload_drift"
 
 
 _MSG_CONTEXT_TYPE: Final[str] = "context must be an ExecutionContext"
@@ -232,6 +243,79 @@ def _derive_listing_token(value: str) -> str:
             _REASON_LISTING_DERIVATION,
             "cannot derive a listing identity from this plan",
         ) from None
+
+
+def _resolve_confirm_entries(
+    plan: ListingPlan,
+    *,
+    payload_document: object | None,
+    payloads: object | None,
+) -> tuple[ListingPayload, ...]:
+    """把确认请求归一为与派生 Listing 对齐的逐 Listing payload 条目（严格校验）。
+
+    - ``payload_document``（单文档旧调用）只在**单 Listing 语义**下向后兼容：
+      派生 Listing 恰好一个时接受为整组（其冻结清单即该文档本身）；多 Listing
+      派生（多成员 ``one_listing_per_sku``）传单文档一律 fail-closed —— 绝不把
+      单文档复制到多个 Submission。
+    - ``payloads``（``ComposedPlanPayloads``）与计划组合严格对应：
+      ``one_listing_with_variations`` 必须恰好一项且 ``internal_sku=None``；
+      ``one_listing_per_sku`` 必须每个 plan member 恰好一项、``internal_sku``
+      精确覆盖成员、顺序按 ``plan.members`` 确定（索引即归属，杜绝跨 SKU 串线）。
+
+    校验失败在**任何 store IO 之前**抛稳定 ``InvalidArgumentError``（不回显内容）。
+    """
+    if not isinstance(plan, ListingPlan):
+        raise _invalid("plan", "invalid_plan", "plan must be a ListingPlan")
+    if (payload_document is None) == (payloads is None):
+        raise _invalid(
+            "payloads",
+            _REASON_PAYLOAD_INPUT_INVALID,
+            "confirm requires exactly one of payload_document or payloads",
+        )
+    derived = _derive_listing_keys(plan)
+    if payload_document is not None:
+        if len(derived) != 1:
+            raise _invalid(
+                "payload_document",
+                _REASON_PAYLOAD_SET_REQUIRED,
+                "a single payload document requires a single-listing plan",
+            )
+        return (ListingPayload(internal_sku=None, document=payload_document),)
+    if not isinstance(payloads, ComposedPlanPayloads):
+        raise _invalid(
+            "payloads", "invalid_type", "payloads must be a ComposedPlanPayloads"
+        )
+    items = payloads.items
+    mode = parse_listing_mode(plan.listing_mode)
+    if mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
+        if len(items) != 1:
+            raise _invalid(
+                "payloads",
+                _REASON_PAYLOAD_COUNT_MISMATCH,
+                "one_listing_with_variations requires exactly one listing payload",
+            )
+        if items[0].internal_sku is not None:
+            raise _invalid(
+                "payloads",
+                _REASON_PAYLOAD_SKU_MISMATCH,
+                "one_listing_with_variations payload must not carry an internal_sku",
+            )
+        return items
+    # one_listing_per_sku：每 member 恰一项；顺序/归属按 plan.members 精确对齐。
+    if len(items) != len(plan.members):
+        raise _invalid(
+            "payloads",
+            _REASON_PAYLOAD_COUNT_MISMATCH,
+            "one_listing_per_sku requires exactly one payload per plan member",
+        )
+    for item, member in zip(items, plan.members):
+        if item.internal_sku != member.internal_sku:
+            raise _invalid(
+                "payloads",
+                _REASON_PAYLOAD_SKU_MISMATCH,
+                "each payload must be attributed to its member in plan.members order",
+            )
+    return items
 
 
 # ---------------------------------------------------------------------------
@@ -1047,19 +1131,32 @@ class ChannelCommandService:
         context: object,
         *,
         plan_id: object,
-        payload_document: object,
+        payload_document: object | None = None,
+        payloads: object | None = None,
         at: object | None = None,
     ) -> PlanConfirmResult:
-        """确认 Listing Plan 并**冻结 payload**、创建持久化 Submission + Job。
+        """确认 Listing Plan 并**冻结整组逐 Listing payload**、创建 Submission + Job。
 
-        需要 ``channel.publish``（Publisher/Admin）。payload 由调用方文档严格
-        canonical 冻结（schema 版本必须与计划一致，V2 13.1）。确认成功即创建：
-        计划 CONFIRMED、按组合方式派生的 Listing（外部 ID 未回填）、QUEUED
-        Submission（operation publish）、PENDING Job（job_type
-        ``channel.publish``）——Browser/CLI **不等待平台 IO**，Job 由 Worker 领取。
+        需要 ``channel.publish``（Publisher/Admin）。两种输入（**二选一**）：
 
-        幂等：同计划 + 同 payload 重放返回既有 Submission/Job（不产生第二个 Job）；
-        同计划但 payload 漂移 → ``ConflictError``；已取消/价格阻断计划 → 稳定错误。
+        - ``payloads``（``ComposedPlanPayloads``，推荐）：与计划组合严格对应
+          （``one_listing_with_variations`` 恰好一项且 ``internal_sku=None``；
+          ``one_listing_per_sku`` 每个 plan member 恰好一项、SKU 精确覆盖成员、
+          顺序按 ``plan.members`` 确定）。确认时先编译整组为确定性 canonical
+          **计划冻结清单**（单 Listing 时即文档本身，hash 与旧语义逐字节兼容；
+          多 Listing 时为含 SKU 归属的 envelope），冻结于计划用于幂等/重放判等。
+        - ``payload_document``（单文档旧调用）：**只在单 Listing 语义**下向后
+          兼容；多成员 ``one_listing_per_sku`` 传单文档一律 fail-closed，绝不
+          复制到多个 Submission。
+
+        确认成功即创建：计划 CONFIRMED、按组合方式派生的 Listing（外部 ID 未回填）、
+        QUEUED Submission（operation publish）、PENDING Job（job_type
+        ``channel.publish``）——Browser/CLI **不等待平台 IO**，Job 由 Worker 领取；
+        Worker 不解析计划清单，只发送每个 Submission 自己的原始渠道 payload。
+
+        幂等：同计划 + 同整组 payload 重放返回既有 Submission/Job（不产生第二个
+        Job）；任一子文档、顺序或 SKU 归属漂移 → ``ConflictError``（绝不半批）；
+        已取消/价格阻断计划 → 稳定错误。
         """
         context = self._require_write(context, Capability.CHANNEL_PUBLISH)
         plan = self._store.get_plan(clean_identity_token(plan_id, field="plan_id"))
@@ -1068,9 +1165,20 @@ class ChannelCommandService:
                 "the listing plan does not exist",
                 details={"field": "plan_id", "reason": _REASON_NOT_FOUND},
             )
+        if not isinstance(plan, ListingPlan):
+            raise _state("store", _REASON_STORE_INVALID,
+                         "the store returned an invalid plan row")
         at = _resolve_at(at)
-        frozen = freeze_payload(
-            payload_document,
+        entries = _resolve_confirm_entries(
+            plan,
+            payload_document=payload_document,
+            payloads=payloads,
+        )
+        # 整组 → 确定性 canonical 计划冻结清单（幂等/hash 锚点；单 Listing 时即
+        # 该 Listing 文档本身，保持既有冻结 hash 语义）。
+        manifest_document = compose_plan_freeze_document(entries)
+        frozen_manifest = freeze_payload(
+            manifest_document,
             payload_schema_version=plan.schema_version,
             frozen_at=at,
         )
@@ -1078,22 +1186,25 @@ class ChannelCommandService:
             confirmed = confirm_listing_plan(
                 context,
                 plan,
-                payload_document=payload_document,
+                payload_document=manifest_document,
                 at=at,
             )
             self._store.save_plan(confirmed, expected_status=ListingPlanStatus.DRAFT)
             plan = confirmed
         elif plan.status is ListingPlanStatus.CONFIRMED:
-            if plan.frozen_payload is None or plan.frozen_payload.payload_sha256 != frozen.payload_sha256:
+            if (
+                plan.frozen_payload is None
+                or plan.frozen_payload.payload_sha256 != frozen_manifest.payload_sha256
+            ):
                 raise ConflictError(
-                    "the plan payload has already been frozen with different content",
-                    details={"field": "payload_document", "reason": _REASON_CONTENT_DRIFT},
+                    "the plan payload set has already been frozen with different content",
+                    details={"field": "payloads", "reason": _REASON_CONTENT_DRIFT},
                 )
         else:
             raise _state("plan", _REASON_PLAN_NOT_CONFIRMED,
                          "only draft or confirmed plans may be confirmed")
         submissions, jobs = self._persist_confirm_publish(
-            context, plan, payload=frozen, at=at
+            context, plan, entries=entries, at=at
         )
         return PlanConfirmResult(plan=plan, submissions=submissions, jobs=jobs)
 
@@ -1102,22 +1213,29 @@ class ChannelCommandService:
         context: ExecutionContext,
         plan: ListingPlan,
         *,
-        payload: FrozenPayload,
+        entries: Sequence[ListingPayload],
         at: object | None,
     ) -> tuple[tuple[Submission, ...], tuple[Job, ...]]:
         """为已确认计划逐 Listing 持久化 Listing + Submission(QUEUED) + Job(PENDING)。
 
-        确定性收敛：已存在的 Listing/Submission/开放 Job 跳过、缺失的补齐（崩溃
-        重放安全）；QUEUED Submission 已有 PENDING/RUNNING Job 时不创建第二个 Job。
+        每个派生 Listing 选择自己的 ``entries`` 条目，并以 ``plan.schema_version``
+        **独立冻结**该 Listing 自己的渠道文档到 Submission（Worker 只发送该文档，
+        不解析计划清单）。确定性收敛：已存在的 Listing/Submission/开放 Job 跳过、
+        缺失的补齐（崩溃重放安全）；既有 Submission 的 payload 必须与本 Listing
+        对应子文档逐字节一致，否则 ``InvalidStateError``（fail-closed）——同计划同
+        整组重放返回既有 Submission/Job，内容漂移不可能产生半批新 Job。
         """
+        derived = _derive_listing_keys(plan)
+        if len(entries) != len(derived):
+            raise _state("payloads", "payload_listing_mismatch",
+                         "per-listing payloads must align with the derived listings")
         existing = {
             row.listing_key: row
             for row in self._store.list_submissions_for_plan(plan.plan_id)
         }
-        derived = _derive_listing_keys(plan)
         submissions: list[Submission] = []
         jobs: list[Job] = []
-        for listing_key, member in derived:
+        for (listing_key, member), entry in zip(derived, entries):
             listing = self._store.get_listing(plan.channel_account_key, listing_key)
             if listing is None:
                 listing = self._build_listing_for_confirm(
@@ -1129,19 +1247,33 @@ class ChannelCommandService:
                 )
                 self._store.save_listing(listing)
             submission = existing.get(listing_key)
+            # 每个 Submission 独立冻结自己的子文档（同一 schema 版本；内容确定性）。
+            own_payload = freeze_payload(
+                entry.document,
+                payload_schema_version=plan.schema_version,
+                frozen_at=at,
+            )
             if submission is None:
                 created = create_submission(
                     context,
                     submission_id=f"sub-{listing_key}",
                     operation=SubmissionOperation.PUBLISH,
                     listing=listing,
-                    payload=payload,
+                    payload=own_payload,
                     plan=plan,
                     source_revision_id=plan.source_revision_id,
                     created_at=at,
                 )
                 submission = queue_submission(context, created, at=at)
                 self._store.save_submission(submission, expected_status=SubmissionStatus.DRAFT)
+            elif submission.payload.payload_bytes != own_payload.payload_bytes:
+                # 防御：既有 Submission 必须持有本 Listing 自己的冻结文档（内容
+                # 漂移/历史半状态 → 稳定 invalid_state，绝不补齐成半批新 Job）。
+                raise _state(
+                    "submission",
+                    _REASON_SUBMISSION_PAYLOAD_DRIFT,
+                    "an existing submission does not carry this listing's frozen payload",
+                )
             submissions.append(submission)
             open_jobs = [
                 row for row in self._store.list_jobs_for_submission(submission.submission_id)

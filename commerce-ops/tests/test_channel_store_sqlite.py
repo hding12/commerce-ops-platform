@@ -60,6 +60,7 @@ from commerce_ops.application.contracts import (
 )
 from commerce_ops.application.contracts.errors import (
     ConflictError,
+    InvalidArgumentError,
     InvalidStateError,
 )
 from commerce_ops.application.inventory import (
@@ -476,6 +477,167 @@ def confirm_scenario(
         at=t(6),
     )
     return result
+
+
+def per_sku_confirm_scenario(
+    store: SQLiteChannelStore,
+    svc: ChannelCommandService,
+    *,
+    plan_id: str,
+    members: tuple[ch.PlanMember, ...],
+    docs: dict[str, dict[str, object]],
+) -> svc_mod.PlanConfirmResult:
+    """多成员 per-sku 确认：售价 → 草稿 → 全绿验证 → 逐 Listing payload 集确认。"""
+    writer = ctx_writer()
+    for member in members:
+        svc.set_channel_price(
+            writer, channel_account_key=_ACCOUNT, internal_sku=member.internal_sku,
+            amount=member.price_clp, occurred_at=t(5),
+        )
+    svc.create_plan_draft(
+        writer,
+        plan_id=plan_id,
+        channel_account_key=_ACCOUNT,
+        product_key="pkey-1",
+        source_revision_id="rev-1",
+        listing_mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=members,
+        content=make_content(),
+        adapter_version="mercado.adapter.v1",
+        rules_version="rules.v3",
+        schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",),
+        created_at=t(2),
+    )
+    svc.update_plan_draft(writer, plan_id=plan_id, validation=green_validation(), at=t(4))
+    return svc.confirm_plan(
+        writer,
+        plan_id=plan_id,
+        payloads=ch.ComposedPlanPayloads.per_sku(
+            [(m.internal_sku, docs[m.internal_sku]) for m in members]
+        ),
+        at=t(6),
+    )
+
+
+def _per_sku_docs() -> dict[str, dict[str, object]]:
+    return {
+        _SKU: {
+            "title": "Polerón Azul Marino", "price_clp": 10990, "quantity": 5,
+            "pictures": ["img-a-1"],
+        },
+        _SKU2: {
+            "title": "Polerón Negro Rayado", "price_clp": 9990, "quantity": 2,
+            "pictures": ["img-b-1", "img-b-2"],
+        },
+    }
+
+
+def test_store_per_sku_payload_set_freeze_replay_and_drift(db_path: str) -> None:
+    """真实 SQLite：per-sku 多成员确认持久化整组清单与逐 Listing 冻结文档；
+    同整组重放幂等（不产生第二个 Job）；单子文档漂移 Conflict 且零新增。"""
+    _, store = build_env(db_path)
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    members = (make_member(_SKU, price=10990, quantity=5),
+               make_member(_SKU2, price=9990, quantity=2))
+    docs = _per_sku_docs()
+    result = per_sku_confirm_scenario(
+        store, svc, plan_id="plan-psk", members=members, docs=docs
+    )
+    assert len(result.submissions) == 2 and len(result.jobs) == 2
+    plan = store.get_plan("plan-psk")
+    assert plan.status is ch.ListingPlanStatus.CONFIRMED
+    assert plan.frozen_payload is not None
+    # 计划持久化的是整组清单（SKU 归属 + 顺序），不是任何单个 Listing 文档。
+    expected_set = ch.ComposedPlanPayloads.per_sku(
+        [(m.internal_sku, docs[m.internal_sku]) for m in members]
+    )
+    assert plan.frozen_payload.payload_bytes == ch.canonical_json_bytes(
+        ch.compose_plan_freeze_document(expected_set.items)
+    )
+    by_listing = {s.listing_key: s for s in result.submissions}
+    assert set(by_listing) == {"lst-plan-psk-sku-1", "lst-plan-psk-sku-2"}
+    # 每个 Submission 持久化自己的冻结文档（roundtrip 逐字节一致、互不串线）。
+    sub_a = store.get_submission(by_listing["lst-plan-psk-sku-1"].submission_id)
+    sub_b = store.get_submission(by_listing["lst-plan-psk-sku-2"].submission_id)
+    assert sub_a.payload.payload_bytes == ch.canonical_json_bytes(docs[_SKU])
+    assert sub_b.payload.payload_bytes == ch.canonical_json_bytes(docs[_SKU2])
+    assert sub_a.payload.payload_bytes != sub_b.payload.payload_bytes
+    assert sub_a.payload.payload_bytes != plan.frozen_payload.payload_bytes
+    # 同整组重放（不同 at）→ 同一批身份，Job 数量不变（不产生半批）。
+    replay = svc.confirm_plan(
+        ctx_writer(), plan_id="plan-psk",
+        payloads=ch.ComposedPlanPayloads.per_sku(
+            [(m.internal_sku, docs[m.internal_sku]) for m in members]
+        ),
+        at=t(9),
+    )
+    assert [s.submission_id for s in replay.submissions] == \
+        [s.submission_id for s in result.submissions]
+    assert len(replay.jobs) == 2
+    assert sum(len(store.list_jobs_for_submission(s.submission_id))
+               for s in store.list_submissions_for_plan("plan-psk")) == 2
+    # 单个子文档漂移 → Conflict；既存行与开放 Job 完全不变。
+    drifted = dict(docs)
+    drifted[_SKU2] = {"title": "Otro Título", "price_clp": 1, "publish": True}
+    with pytest.raises(ConflictError) as exc:
+        svc.confirm_plan(
+            ctx_writer(), plan_id="plan-psk",
+            payloads=ch.ComposedPlanPayloads.per_sku(
+                [(m.internal_sku, drifted[m.internal_sku]) for m in members]
+            ),
+            at=t(9),
+        )
+    assert exc.value.details == {"field": "payloads", "reason": "content_drift"}
+    assert [s.submission_id for s in store.list_submissions_for_plan("plan-psk")] == \
+        [s.submission_id for s in result.submissions]
+    assert sum(len(store.list_jobs_for_submission(s.submission_id))
+               for s in store.list_submissions_for_plan("plan-psk")) == 2
+
+
+def test_store_per_sku_single_document_fail_closed(db_path: str) -> None:
+    """多成员 per-sku 传单文档 → fail-closed（稳定 invalid_argument，零写入）；
+    改用逐 Listing payload 集后正常确认。"""
+    _, store = build_env(db_path)
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    writer = ctx_writer()
+    members = (make_member(_SKU), make_member(_SKU2, price=9990))
+    for member in members:
+        svc.set_channel_price(writer, channel_account_key=_ACCOUNT,
+                              internal_sku=member.internal_sku,
+                              amount=member.price_clp, occurred_at=t(5))
+    svc.create_plan_draft(
+        writer, plan_id="plan-psk-single", channel_account_key=_ACCOUNT,
+        product_key="pkey-1", source_revision_id="rev-1",
+        listing_mode=ch.ListingMode.ONE_LISTING_PER_SKU, members=members,
+        content=make_content(), adapter_version="mercado.adapter.v1",
+        rules_version="rules.v3", schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",), created_at=t(2),
+    )
+    svc.update_plan_draft(writer, plan_id="plan-psk-single",
+                          validation=green_validation(), at=t(4))
+    with pytest.raises(InvalidArgumentError) as exc:
+        svc.confirm_plan(
+            writer, plan_id="plan-psk-single",
+            payload_document={"title": "Una sola", "publish": True},
+            at=t(6),
+        )
+    assert exc.value.details == {"field": "payload_document", "reason": "payload_set_required"}
+    assert store.get_plan("plan-psk-single").status is ch.ListingPlanStatus.DRAFT
+    assert store.list_submissions_for_plan("plan-psk-single") == ()
+    # 同一计划改用逐 Listing payload 集 → 每个 SKU 一份，正常确认。
+    docs = {_SKU: {"title": "A"}, _SKU2: {"title": "B"}}
+    ok = svc.confirm_plan(
+        writer, plan_id="plan-psk-single",
+        payloads=ch.ComposedPlanPayloads.per_sku(
+            [(m.internal_sku, docs[m.internal_sku]) for m in members]
+        ),
+        at=t(7),
+    )
+    assert len(ok.submissions) == 2
+    assert {s.listing_key for s in ok.submissions} == {
+        "lst-plan-psk-single-sku-1", "lst-plan-psk-single-sku-2"
+    }
 
 
 def occupancy(db_path: str, sku: str = _SKU, account: str = _ACCOUNT) -> tuple[int, int]:

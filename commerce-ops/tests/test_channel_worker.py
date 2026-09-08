@@ -209,13 +209,14 @@ class Harness:
                                    internal_sku=sku, amount=amount, occurred_at=t(5))
 
     def confirm(self, plan_id: str = "plan-1", sku: str = "sku-1", quantity: int = 5,
-                price: int = 10990) -> svc_mod.PlanConfirmResult:
-        """草稿 → 售价 → 确认发布（variations 单 Listing）。"""
+                price: int = 10990, doc: object | None = None) -> svc_mod.PlanConfirmResult:
+        """草稿 → 售价 → 确认发布（单 Listing；可显式传该 Listing 的渠道文档）。"""
         return confirm_scenario(
             self.store,
             _publisher_ctx(),
             plan_id=plan_id,
             members=(make_member(sku, price=price, publish_quantity=quantity),),
+            payload_doc=doc,
             price_amount=price,
         )[0]
 
@@ -331,6 +332,38 @@ def test_worker_update_operation_executes_via_adapter_update() -> None:
     assert env.ledger.exposure("sku-1") == (5, 0)
     # Listing 外部 ID 未被覆盖。
     assert env.store.get_listing("ml-main-01", original.listing_key).external_listing_id == "EXT-1"
+
+
+def test_worker_sends_each_job_its_own_frozen_payload_without_crossing() -> None:
+    """Worker 按 Job 逐条发送**各自 Submission 的冻结文档**：两个 SKU 的 title/
+    price/quantity/pictures 互不串线，Adapter 收到逐字节对应的原文档。"""
+    env = Harness(on_hand={"sku-a": 10, "sku-b": 10})
+    doc_a = {
+        "title": "Polerón Azul Marino", "price_clp": 10990, "quantity": 5,
+        "pictures": ["img-a-1", "img-a-2"],
+    }
+    doc_b = {
+        "title": "Polerón Negro Rayado", "price_clp": 9990, "quantity": 2,
+        "pictures": ["img-b-1"],
+    }
+    a = env.confirm(plan_id="plan-sa", sku="sku-a", quantity=5, price=10990, doc=doc_a)
+    b = env.confirm(plan_id="plan-sb", sku="sku-b", quantity=2, price=9990, doc=doc_b)
+    sub_a = env.store.get_submission(a.submissions[0].submission_id)
+    sub_b = env.store.get_submission(b.submissions[0].submission_id)
+    assert sub_a.payload.payload_bytes == ch.canonical_json_bytes(doc_a)
+    assert sub_b.payload.payload_bytes == ch.canonical_json_bytes(doc_b)
+    assert sub_a.payload.payload_bytes != sub_b.payload.payload_bytes
+    # 两个 Job 依次执行（创建顺序 = 派生顺序，确定性）。
+    assert env.worker.run_once() is True
+    assert env.worker.run_once() is True
+    assert env.worker.run_once() is False
+    by_listing = {c[2]: c[3] for c in env.adapter.calls}
+    assert len(by_listing) == 2
+    # 每个 Job 发送的正是其 Submission 自己的冻结文档（不猜测、不互换、不重编译）：
+    assert by_listing[sub_a.listing_key].payload_bytes == sub_a.payload.payload_bytes
+    assert by_listing[sub_b.listing_key].payload_bytes == sub_b.payload.payload_bytes
+    assert by_listing[sub_a.listing_key].payload_bytes == ch.canonical_json_bytes(doc_a)
+    assert by_listing[sub_b.listing_key].payload_bytes == ch.canonical_json_bytes(doc_b)
 
 
 # ---------------------------------------------------------------------------

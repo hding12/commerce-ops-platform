@@ -10,6 +10,10 @@
 - 确认发布：Plan → CONFIRMED + Listing（按组合方式派生）+ QUEUED Submission +
   PENDING Job 全部持久化（两组合方式）；同 payload 重放幂等（不产生第二个 Job）、
   payload 漂移 Conflict。
+- 逐 Listing payload 集（S7-01w）：per-sku 多成员确认整组冻结清单 + 每 Submission
+  只冻结自己的文档；同整组重放幂等、任一子文档/SKU 归属/顺序漂移 fail-closed（不
+  产生半批 Job）；多成员 per-sku 单文档旧调用 fail-closed（绝不复制到多 Submission）；
+  单 Listing 语义冻结 hash 向后兼容。
 - 取消：Submission 取消只允许 confirmed/queued/blocked（→ canceled + PENDING Job
   取消）；sending/unknown/succeeded 不可取消；多 Submission 计划 PARTIALLY_CANCELED。
 - requeue/resubmit/reconcile：BLOCKED→QUEUED + 新 Job；FAILED/NEEDS_REVIEW →
@@ -677,6 +681,26 @@ def set_price(
     )
 
 
+def _legacy_confirm_doc(members: Sequence[ch.PlanMember]) -> dict[str, object]:
+    """单 Listing 语义的旧默认 payload 文档（与既有测试断言字节一致）。"""
+    return {
+        "title": "Polerón Azul",
+        "members": [{"sku": m.internal_sku, "price_clp": m.price_clp} for m in members],
+        "publish": True,
+    }
+
+
+def _per_member_payload(member: ch.PlanMember) -> dict[str, object]:
+    """按 member 合成独立的逐 Listing 默认渠道文档（含 SKU 归属、价格与数量）。"""
+    return {
+        "title": f"Polerón {member.internal_sku}",
+        "internal_sku": member.internal_sku,
+        "price_clp": member.price_clp,
+        "publish_quantity": member.publish_quantity,
+        "publish": True,
+    }
+
+
 def confirm_scenario(
     store: FakeChannelStore,
     ctx: ExecutionContext,
@@ -686,9 +710,15 @@ def confirm_scenario(
     mode: ch.ListingMode = ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
     members: Sequence[ch.PlanMember] | None = None,
     payload_doc: object | None = None,
+    payloads: ch.ComposedPlanPayloads | None = None,
     price_amount: int = 10990,
 ) -> tuple[svc_mod.PlanConfirmResult, ChannelCommandService]:
-    """经服务完成 草稿→验证→售价→确认发布 全流程；返回 (确认结果, 命令服务)。"""
+    """经服务完成 草稿→验证→售价→确认发布 全流程；返回 (确认结果, 命令服务)。
+
+    逐 Listing payload 集（``payloads``）优先；缺省时：单 Listing 语义走旧单文档
+    调用（``payload_document``），多成员 ``one_listing_per_sku`` 自动为每个 member
+    合成独立子文档（单文档在此语义下 fail-closed，绝不复制到多个 Submission）。
+    """
     svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
     ctx_writer = ctx_with_capabilities(
         Capability.READ, Capability.PRODUCT_WRITE, Capability.PRICING_WRITE,
@@ -701,16 +731,23 @@ def confirm_scenario(
     draft = create_validated_draft(svc, ctx_writer, plan_id=plan_id, account_key=account_key,
                                    mode=mode, members=members)
     assert draft.status is ch.ListingPlanStatus.DRAFT
-    result = svc.confirm_plan(
-        ctx_writer,
-        plan_id=plan_id,
-        payload_document=payload_doc or {
-            "title": "Polerón Azul",
-            "members": [{"sku": m.internal_sku, "price_clp": m.price_clp} for m in members],
-            "publish": True,
-        },
-        at=t(6),
-    )
+    if payloads is None and mode is ch.ListingMode.ONE_LISTING_PER_SKU and len(members) > 1:
+        if payload_doc is not None:
+            raise AssertionError(
+                "per-sku multi-member plans require an explicit per-member payload set"
+            )
+        payloads = ch.ComposedPlanPayloads.per_sku(
+            [(member.internal_sku, _per_member_payload(member)) for member in members]
+        )
+    if payloads is not None:
+        result = svc.confirm_plan(ctx_writer, plan_id=plan_id, payloads=payloads, at=t(6))
+    else:
+        result = svc.confirm_plan(
+            ctx_writer,
+            plan_id=plan_id,
+            payload_document=payload_doc or _legacy_confirm_doc(members),
+            at=t(6),
+        )
     return result, svc
 
 
@@ -995,6 +1032,31 @@ def test_confirm_and_clone_keep_variation_attributes() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _assert_per_listing_documents(
+    plan: ch.ListingPlan,
+    submissions: Sequence[ch.Submission],
+    *,
+    members: Sequence[ch.PlanMember],
+    docs: dict[str, dict[str, object]],
+) -> None:
+    """断言逐 Listing 冻结：每个 Submission 只携带自己的子文档，不串线。"""
+    by_listing = {s.listing_key: s for s in submissions}
+    # 计划冻结的是**整组清单**（含 SKU 归属 + 顺序；多 Listing 时不是任何单文档）。
+    expected_manifest = ch.ComposedPlanPayloads.per_sku(
+        [(m.internal_sku, docs[m.internal_sku]) for m in members]
+    )
+    assert plan.frozen_payload is not None
+    assert plan.frozen_payload.payload_bytes == ch.canonical_json_bytes(
+        ch.compose_plan_freeze_document(expected_manifest.items)
+    )
+    for member in members:
+        listing_key = f"lst-{plan.plan_id}-{member.internal_sku}"
+        submission = by_listing[listing_key]
+        assert submission.payload.payload_bytes == ch.canonical_json_bytes(
+            docs[member.internal_sku]
+        )
+
+
 def test_confirm_plan_persists_plan_listing_submission_job() -> None:
     command, query, store = service_pair()
     publisher = ctx_for(Role.PUBLISHER)
@@ -1018,12 +1080,28 @@ def test_confirm_plan_persists_plan_listing_submission_job() -> None:
 
 
 def test_confirm_per_sku_mode_creates_one_submission_per_member() -> None:
+    """多成员 per-sku 计划：每个 Listing/Submission/Job 一份，且每个 Submission
+    冻结并携带自己的渠道文档（两个 SKU 的 title/price/quantity 不串线）。"""
     command, _, store = service_pair()
     publisher = ctx_for(Role.PUBLISHER)
+    members = (make_member("sku-a"), make_member("sku-b", price=9990))
+    docs = {
+        "sku-a": {
+            "title": "Polerón Azul Marino", "price_clp": 10990,
+            "quantity": 5, "pictures": ["img-a-1", "img-a-2"],
+        },
+        "sku-b": {
+            "title": "Polerón Negro Rayado", "price_clp": 9990,
+            "quantity": 2, "pictures": ["img-b-1"],
+        },
+    }
     result, _ = confirm_scenario(
         store, publisher, plan_id="plan-multi",
         mode=ch.ListingMode.ONE_LISTING_PER_SKU,
-        members=(make_member("sku-a"), make_member("sku-b", price=9990)),
+        members=members,
+        payloads=ch.ComposedPlanPayloads.per_sku(
+            [(member.internal_sku, docs[member.internal_sku]) for member in members]
+        ),
         price_amount=10990,
     )
     assert len(result.submissions) == 2 and len(result.jobs) == 2
@@ -1034,6 +1112,17 @@ def test_confirm_per_sku_mode_creates_one_submission_per_member() -> None:
         listing = store.get_listing("ml-main-01", submission.listing_key)
         assert listing is not None and len(listing.members) == 1
         assert submission.status is ch.SubmissionStatus.QUEUED
+    _assert_per_listing_documents(
+        result.plan, result.submissions, members=members, docs=docs
+    )
+    # 两个子文档逐字节不同（不再复用同一 payload），且与整组清单不同：
+    sub_a = next(s for s in result.submissions if s.listing_key.endswith("sku-a"))
+    sub_b = next(s for s in result.submissions if s.listing_key.endswith("sku-b"))
+    assert sub_a.payload.payload_bytes != sub_b.payload.payload_bytes
+    assert sub_a.payload.payload_bytes != result.plan.frozen_payload.payload_bytes
+    # 每个 Job 只引用自己的 Submission（其携带该 SKU 的冻结文档）：
+    for submission, job in zip(result.submissions, result.jobs):
+        assert job.submission_id == submission.submission_id
 
 
 def test_confirm_plan_replay_is_idempotent_single_job() -> None:
@@ -1215,6 +1304,246 @@ def test_confirm_plan_replay_after_terminal_publish_creates_no_second_job() -> N
     jobs = store.list_jobs_for_submission(base.submission_id)
     assert len(jobs) == 1
     assert jobs[0].status is ch.JobStatus.SUCCEEDED
+
+
+# ---------------------------------------------------------------------------
+# 3b. 逐 Listing payload 集合（S7-01w）：整组冻结 / 重放幂等 / 漂移 fail-closed
+# ---------------------------------------------------------------------------
+
+
+def _confirm_per_sku_pair(
+    command: ChannelCommandService,
+    publisher: ExecutionContext,
+    *,
+    plan_id: str,
+    docs: dict[str, dict[str, object]],
+) -> tuple[ch.ListingPlan, tuple[ch.Submission, ...], tuple[ch.Job, ...]]:
+    """创建 2 成员 per-sku 草稿并确认（逐 Listing payload 集）；返回 (plan, submissions, jobs)。"""
+    members = (make_member("sku-a", price=10990), make_member("sku-b", price=9990))
+    for member in members:
+        set_price(command, publisher, sku=member.internal_sku, amount=member.price_clp, at=t(5))
+    create_validated_draft(
+        command, publisher, plan_id=plan_id,
+        mode=ch.ListingMode.ONE_LISTING_PER_SKU, members=members,
+    )
+    result = command.confirm_plan(
+        publisher, plan_id=plan_id,
+        payloads=ch.ComposedPlanPayloads.per_sku(
+            [(m.internal_sku, docs[m.internal_sku]) for m in members]
+        ),
+        at=t(6),
+    )
+    return result.plan, result.submissions, result.jobs
+
+
+def test_confirm_payload_set_replay_is_idempotent_within_group() -> None:
+    """同一计划 + 同一整组重放 → 返回既有 Submission/Job，不产生第二个 Job。"""
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    docs = {
+        "sku-a": {"title": "Azul", "price_clp": 10990, "quantity": 5},
+        "sku-b": {"title": "Negro", "price_clp": 9990, "quantity": 2},
+    }
+    plan, submissions, jobs = _confirm_per_sku_pair(
+        command, publisher, plan_id="plan-set-idem", docs=docs
+    )
+    assert len(submissions) == 2 and len(jobs) == 2
+    replay = command.confirm_plan(
+        publisher, plan_id="plan-set-idem",
+        payloads=ch.ComposedPlanPayloads.per_sku(
+            [(m.internal_sku, docs[m.internal_sku]) for m in plan.members]
+        ),
+        at=t(9),
+    )
+    assert [s.submission_id for s in replay.submissions] == [s.submission_id for s in submissions]
+    assert [j.job_id for j in replay.jobs] == [j.job_id for j in jobs]
+    pending_total = sum(
+        1 for s in store.list_submissions_for_plan("plan-set-idem")
+        for j in store.list_jobs_for_submission(s.submission_id)
+        if j.status is ch.JobStatus.PENDING
+    )
+    assert pending_total == 2  # 重放不产生第三个/第四个 Job
+
+
+def test_confirm_payload_set_subdocument_drift_conflicts_without_partial_jobs() -> None:
+    """整组中任一子文档漂移 → Conflict（计划冻结清单 hash 不同）；任何已存在行
+    与开放 Job 保持原样，绝不产生半批新 Job。"""
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    docs = {
+        "sku-a": {"title": "Azul", "price_clp": 10990, "quantity": 5},
+        "sku-b": {"title": "Negro", "price_clp": 9990, "quantity": 2},
+    }
+    plan, submissions, _ = _confirm_per_sku_pair(
+        command, publisher, plan_id="plan-set-drift", docs=docs
+    )
+    before_submissions = [s.submission_id for s in submissions]
+    before_jobs = sorted(j.job_id for s in submissions
+                         for j in store.list_jobs_for_submission(s.submission_id))
+    drifted = {
+        "sku-a": {"title": "Azul Marino", "price_clp": 10990, "quantity": 5},
+        "sku-b": docs["sku-b"],
+    }
+    with pytest.raises(ConflictError) as exc:
+        command.confirm_plan(
+            publisher, plan_id="plan-set-drift",
+            payloads=ch.ComposedPlanPayloads.per_sku(
+                [(m.internal_sku, drifted[m.internal_sku]) for m in plan.members]
+            ),
+            at=t(9),
+        )
+    assert exc.value.details == {"field": "payloads", "reason": "content_drift"}
+    # 零新增：行身份与 Job 数量不变（任一漂移都不能产生半批）。
+    assert [s.submission_id for s in store.list_submissions_for_plan("plan-set-drift")] == \
+        before_submissions
+    assert sorted(j.job_id for s in store.list_submissions_for_plan("plan-set-drift")
+                  for j in store.list_jobs_for_submission(s.submission_id)) == before_jobs
+
+
+def test_confirm_payload_set_sku_attribution_drift_rejected() -> None:
+    """SKU 归属/顺序/覆盖漂移（换序、缺项、多成员混入）→ 稳定 invalid_argument，
+    零 store IO（计划保持草稿）。"""
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    docs = {
+        "sku-a": {"title": "Azul", "price_clp": 10990},
+        "sku-b": {"title": "Negro", "price_clp": 9990},
+    }
+    members = (make_member("sku-a", price=10990), make_member("sku-b", price=9990))
+    for member in members:
+        set_price(command, publisher, sku=member.internal_sku, amount=member.price_clp, at=t(5))
+    create_validated_draft(
+        command, publisher, plan_id="plan-set-sku",
+        mode=ch.ListingMode.ONE_LISTING_PER_SKU, members=members,
+    )
+    bad_inputs = [
+        # 换序：sku-b 文档被归属到 sku-a 位置（跨 SKU 串线形态）
+        [(m.internal_sku, docs[m.internal_sku]) for m in reversed(members)],
+        # 缺一个成员
+        [("sku-a", docs["sku-a"])],
+        # 多一个未知成员
+        [("sku-a", docs["sku-a"]), ("sku-b", docs["sku-b"]), ("sku-c", {"x": 1})],
+        # 单文档旧调用（多 Listing 语义）
+        None,
+    ]
+    for index, bad in enumerate(bad_inputs):
+        with pytest.raises(InvalidArgumentError):
+            if bad is None:
+                command.confirm_plan(publisher, plan_id="plan-set-sku",
+                                     payload_document={"title": "Unico"}, at=t(9))
+            else:
+                command.confirm_plan(publisher, plan_id="plan-set-sku",
+                                     payloads=ch.ComposedPlanPayloads.per_sku(bad), at=t(9))
+    assert store.get_plan("plan-set-sku").status is ch.ListingPlanStatus.DRAFT  # 零写入
+    assert store.list_submissions_for_plan("plan-set-sku") == ()
+
+
+def test_confirm_single_document_fail_closed_for_multi_member_per_sku() -> None:
+    """多成员 one_listing_per_sku 传单文档 → fail-closed（绝不复制到多个 Submission）。"""
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    members = (make_member("sku-a"), make_member("sku-b", price=9990))
+    for member in members:
+        set_price(command, publisher, sku=member.internal_sku, amount=10990, at=t(5))
+    create_validated_draft(
+        command, publisher, plan_id="plan-single-doc",
+        mode=ch.ListingMode.ONE_LISTING_PER_SKU, members=members,
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        command.confirm_plan(
+            publisher, plan_id="plan-single-doc",
+            payload_document={"title": "Una sola", "publish": True},
+            at=t(6),
+        )
+    assert exc.value.details == {"field": "payload_document", "reason": "payload_set_required"}
+    assert store.get_plan("plan-single-doc").status is ch.ListingPlanStatus.DRAFT
+    assert store.list_submissions_for_plan("plan-single-doc") == ()
+    # 同一计划改用逐 Listing payload 集 → 正常确认（每个 SKU 一份）。
+    result = command.confirm_plan(
+        publisher, plan_id="plan-single-doc",
+        payloads=ch.ComposedPlanPayloads.per_sku(
+            [(m.internal_sku, {"title": f"Doc-{m.internal_sku}", "publish": True})
+             for m in members]
+        ),
+        at=t(7),
+    )
+    assert len(result.submissions) == 2
+    assert [s.listing_key for s in result.submissions] == [
+        "lst-plan-single-doc-sku-a", "lst-plan-single-doc-sku-b"
+    ]
+
+
+def test_confirm_variations_payload_set_and_single_listing_hash_compat() -> None:
+    """payload 集形式与旧单文档调用在单 Listing 语义下互相兼容：
+    - variations：恰好一项且无 SKU；计划冻结 == Submission 文档 == freeze(doc)。
+    - per-sku 单成员旧调用：冻结 hash 语义不变（plan.frozen_payload == 子文档）。"""
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    # variations + payload 集（单一项无归属）。
+    members = (make_member("sku-1"), make_member("sku-2", price=11990))
+    for member in members:
+        set_price(command, publisher, sku=member.internal_sku, amount=10990, at=t(5))
+    create_validated_draft(
+        command, publisher, plan_id="plan-var-set",
+        mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, members=members,
+    )
+    doc = {"title": "Polerón con Variaciones", "publish": True}
+    result = command.confirm_plan(
+        publisher, plan_id="plan-var-set", payloads=ch.ComposedPlanPayloads.single(doc), at=t(6)
+    )
+    (submission,) = result.submissions
+    assert result.plan.frozen_payload is not None
+    assert submission.payload.payload_bytes == ch.canonical_json_bytes(doc)
+    assert result.plan.frozen_payload.payload_bytes == ch.canonical_json_bytes(doc)
+    # variations payload 集不允许 SKU 归属 / 多项。
+    create_validated_draft(
+        command, publisher, plan_id="plan-var-bad",
+        mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, members=members,
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        command.confirm_plan(
+            publisher, plan_id="plan-var-bad",
+            payloads=ch.ComposedPlanPayloads([
+                ch.ListingPayload(internal_sku="sku-1", document={"x": 1}),
+            ]),
+            at=t(6),
+        )
+    assert exc.value.details["reason"] == "payload_sku_mismatch"
+    with pytest.raises(InvalidArgumentError) as exc:
+        command.confirm_plan(
+            publisher, plan_id="plan-var-bad",
+            payloads=ch.ComposedPlanPayloads.per_sku(
+                [("sku-1", {"x": 1}), ("sku-2", {"y": 2})]
+            ),
+            at=t(6),
+        )
+    assert exc.value.details["reason"] == "payload_count_mismatch"
+    assert store.get_plan("plan-var-bad").status is ch.ListingPlanStatus.DRAFT
+    # per-sku 单成员旧单文档调用：计划冻结与 Submission 文档一致（hash 兼容）。
+    result2, _ = confirm_scenario(
+        store, publisher, plan_id="plan-per-sku-one",
+        mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=(make_member("sku-1"),),
+    )
+    (sub2,) = result2.submissions
+    assert result2.plan.frozen_payload is not None
+    assert sub2.payload.payload_bytes == result2.plan.frozen_payload.payload_bytes
+
+
+def test_confirm_requires_exactly_one_payload_input() -> None:
+    """payload_document 与 payloads 必须二选一（都不给或都给 → invalid_argument）。"""
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    confirm_scenario(store, publisher, plan_id="plan-one-input")
+    with pytest.raises(InvalidArgumentError) as exc:
+        command.confirm_plan(publisher, plan_id="plan-one-input", at=t(7))
+    assert exc.value.details == {"field": "payloads", "reason": "one_payload_input_expected"}
+    with pytest.raises(InvalidArgumentError):
+        command.confirm_plan(
+            publisher, plan_id="plan-one-input",
+            payload_document={"title": "A"}, payloads=ch.ComposedPlanPayloads.single({"title": "A"}),
+            at=t(7),
+        )
 
 
 # ---------------------------------------------------------------------------
