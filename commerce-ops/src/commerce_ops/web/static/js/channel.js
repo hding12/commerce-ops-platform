@@ -75,7 +75,14 @@
  *        // AI 只辅助类目搜索词；标题/描述等发布内容来自正式商品数据与用户编辑，
  *        // 不经 AI（V2/Codex 冻结决策），AI 也不产生价格/数量/发布决定。
  *
- *   GET    /api/v1/channel/plans/{plan_id} → {data:{"plan": ListingPlan 公开字段…}}
+ *   GET    /api/v1/channel/plans/{plan_id} → {data:{"plan": ListingPlan 公开字段…,
+ *        "media_preparation": 安全状态|null}}  // S7-01o：草稿非 stale/已确认窗口内
+ *        附带渠道图片准备状态（只含身份/total/五类计数/overall_ready；窗口外 null）
+ *   POST   /api/v1/channel/plans/{plan_id}/media/actions
+ *        {"action":"prepare"} → {data:{"media_preparation": 安全状态}}
+ *        // S7-01o2：显式渠道图片上传（Publisher+，channel.publish）。prepare 是 Web
+ *        // 层唯一触发上传的动作；点击确认**绝不**隐式上传。前端只发送一次，成功后以
+ *        // 响应安全状态立即重绘并联动确认按钮（overall_ready=true 才允许确认）。
  *   POST   /api/v1/channel/plans {channel_account_key, product_key,
  *        source_revision_id, listing_mode, members:[{internal_sku, variant_key,
  *        price_clp, publish_quantity, units_per_sale, seller_sku?}],
@@ -141,6 +148,8 @@ export const CHANNEL_API = {
   plans: () => `/api/v1/channel/plans`,
   planAction: (planId) =>
     `/api/v1/channel/plans/${encodeURIComponent(planId)}/actions`,
+  planMediaAction: (planId) =>
+    `/api/v1/channel/plans/${encodeURIComponent(planId)}/media/actions`,
   submissionAction: (submissionId) =>
     `/api/v1/channel/submissions/${encodeURIComponent(submissionId)}/actions`,
   job: (jobId) => `/api/v1/channel/jobs/${encodeURIComponent(jobId)}`,
@@ -176,6 +185,15 @@ export const PLAN_STATUS_ZH = Object.freeze({
   blocked_price_changed: "价格阻断",
   partially_canceled: "部分取消",
   canceled: "已取消",
+});
+//: 渠道图片准备状态 → 中文（S7-01o2：未准备 / 正在处理 / 已就绪 / 确定失败 /
+//: 结果未知；与后端上传记录状态与安全计数一一对应）。
+export const MEDIA_PREP_STATE_ZH = Object.freeze({
+  missing: "未准备",
+  pending: "正在处理",
+  ready: "已就绪",
+  failed: "确定失败",
+  unknown: "结果未知",
 });
 //: 组合方式 → 中文。
 export const LISTING_MODE_ZH = Object.freeze({
@@ -315,6 +333,7 @@ export const planStatusZh = zhLookup(PLAN_STATUS_ZH);
 export const listingModeZh = zhLookup(LISTING_MODE_ZH);
 export const submissionStatusZh = zhLookup(SUBMISSION_STATUS_ZH);
 export const operationZh = zhLookup(OPERATION_ZH);
+export const mediaStateZh = zhLookup(MEDIA_PREP_STATE_ZH);
 export const jobStatusZh = zhLookup(JOB_STATUS_ZH);
 export const queryStatusZh = zhLookup(QUERY_STATUS_ZH);
 export const uncertainReasonZh = zhLookup(UNCERTAIN_REASON_ZH);
@@ -631,6 +650,86 @@ export function planDraftBody({
     hero_version_refs: heroRefs,
   };
   return body;
+}
+
+/* ---------------------------------------------------------------------------
+ * 渠道图片准备（S7-01o2）：安全公开状态归一 / 状态机 / 固定中文说明 / 确认门禁
+ * ------------------------------------------------------------------------- */
+
+/** 服务端 media_preparation 安全公开状态 → 归一计数对象（防御：坏值归 0；
+ * 非对象/空 → null）。身份/计数之外不做透传，服务端动态正文绝不上屏。 */
+export function mediaPrepOf(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const num = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
+  };
+  return {
+    total: num(value.total),
+    missing: num(value.missing),
+    pending: num(value.pending),
+    ready: num(value.ready),
+    failed: num(value.failed),
+    unknown: num(value.unknown),
+    overall_ready: value.overall_ready === true,
+  };
+}
+
+/** 主导状态 token（与后端阻断优先级一致，确定性）：
+ * READY（整体就绪）> UNKNOWN > FAILED > PENDING > MISSING；无可用状态 → "none"。 */
+export function mediaPrepState(media) {
+  const m = mediaPrepOf(media);
+  if (!m) return "none";
+  if (
+    m.overall_ready && m.ready > 0
+    && m.missing === 0 && m.pending === 0
+    && m.failed === 0 && m.unknown === 0
+  ) return "ready";
+  if (m.unknown > 0) return "unknown";
+  if (m.failed > 0) return "failed";
+  if (m.pending > 0) return "pending";
+  return "missing";
+}
+
+/** 主导状态 → chip tone（ok / warn / error / neutral）。 */
+export function mediaPrepTone(media) {
+  switch (mediaPrepState(media)) {
+    case "ready": return "ok";
+    case "unknown": return "warn";
+    case "failed": return "error";
+    default: return "neutral";
+  }
+}
+
+/** 状态提示固定中文：READY 说明 / 非 READY 的确认阻断原因 / 无可用状态说明。
+ * 全部为白名单固定文案（不携带服务端动态正文）；UNKNOWN 明确要求人工对账且
+ * 系统不会自动重试；FAILED 只引导修正后重新执行显式准备，不展示错误正文。 */
+export function mediaPrepHintText(media) {
+  switch (mediaPrepState(media)) {
+    case "ready":
+      return "全部渠道图片已就绪（READY），可以确认发布。";
+    case "unknown":
+      return "渠道图片存在结果未知项：渠道可能已收到图片，需人工与渠道核对后再确认；系统不会自动重试。";
+    case "failed":
+      return "渠道图片存在确定失败项：请修正素材后重新执行「准备渠道图片」后再确认。";
+    case "pending":
+      return "渠道图片准备正在进行中：请稍后刷新查看结果后再确认。";
+    case "missing":
+      return "渠道图片尚未准备：请先执行「准备渠道图片」上传后再确认。";
+    default:
+      return "渠道图片准备状态暂不可用：草稿保存后可执行「准备渠道图片」；若源数据已变化，请基于最新源数据重新创建计划。确认仍由后端校验。";
+  }
+}
+
+/** 确认按钮可用门禁（前端只用于禁用/启用；后端 Capability + media_not_ready 仍为
+ * 权威，绝不代替后端）：Publisher/Admin、计划为草稿、未确认且
+ * media_preparation.overall_ready === true 才可用。 */
+export function mediaConfirmEnabled(caps, planStatus, media, confirmed = false) {
+  if (!caps || caps.canPublish !== true) return false;
+  if (confirmed) return false;
+  if (planStatus !== "draft") return false;
+  const m = mediaPrepOf(media);
+  return !!(m && m.overall_ready === true);
 }
 
 /** 计划复查所需的展示摘要（纯派生；供第 4 步与只读复查共用）。 */
@@ -1811,6 +1910,8 @@ async function initPlanPage() {
     step: 1,
     inFlight: false,
     confirmed: false,     // 已确认（幂等终态）：禁二次确认、禁继续编辑/导航
+    mediaPrep: null,      // 渠道图片准备安全状态（服务端 GET / prepare 响应权威）
+    mediaBusy: false,     // prepare 运行中：按钮禁用并明示“正在上传渠道图片”
   };
 
   const $ = (id) => document.getElementById(id);
@@ -2231,12 +2332,98 @@ async function initPlanPage() {
       ]));
     }
     reviewHost.append(dl, members);
+    // 第 4 步固定区块顺序（模板 DOM 顺序）：计划复查 → 渠道图片准备 → 校验结果 →
+    // 写入操作（确认按钮与渠道图片就绪硬联动）。
+    paintMediaPrep();
     paintChecks();
+    paintWriteControls();
+  }
+
+  //: 渠道图片准备区块（S7-01o2）：安全计数统计 + 固定中文状态提示 + 显式准备按钮。
+  //: 状态只来自服务端权威投影（GET 计划 / prepare 响应 / 阻断后只读回读一次）；
+  //: 本区块绝不自动 prepare、不自动重试、不承载服务端动态错误正文。
+  function paintMediaPrep() {
+    const host = $("plan-media-status");
+    if (!host) return;
+    clearNode(host);
+    const media = mediaPrepOf(state.mediaPrep);
+    const token = mediaPrepState(media);
+    if (!media) {
+      host.append(el("p", { class: "state-line muted", text: "正在载入渠道图片准备状态…" }));
+    } else {
+      const overall = el("p", { class: "media-prep-overall" });
+      overall.append(chip(mediaStateZh(token), mediaPrepTone(media)));
+      overall.append(el("span", { class: "muted", text: `共 ${media.total} 张渠道图片` }));
+      host.append(overall);
+      const list = el("ul", { class: "media-prep-counts" });
+      let shown = 0;
+      const order = [
+        ["ready", "ok"], ["missing", "neutral"], ["pending", "neutral"],
+        ["failed", "error"], ["unknown", "warn"],
+      ];
+      for (const [key, tone] of order) {
+        const count = media[key] || 0;
+        if (count <= 0) continue;
+        list.append(el("li", {}, [chip(`${mediaStateZh(key)} ${count}`, tone)]));
+        shown += 1;
+      }
+      if (shown === 0) {
+        list.append(el("li", { class: "muted", text: "尚无渠道图片可上传" }));
+      }
+      host.append(list);
+    }
+    const hint = $("plan-media-hint");
+    if (hint) {
+      hint.textContent = mediaPrepHintText(media);
+      hint.className = "media-prep-hint "
+        + (token === "ready" ? "media-hint-ok"
+          : token === "unknown" ? "media-hint-warn"
+            : token === "failed" ? "media-hint-error" : "media-hint-neutral");
+    }
+    // Editor/Viewer 提示补充：本角色不能触发上传，需发布者/管理员处理。
+    const roleNote = $("plan-media-role-note");
+    if (roleNote) {
+      const missingUploadRole = !caps.canPublish && (!media || !media.overall_ready);
+      roleNote.hidden = !missingUploadRole;
+      roleNote.textContent = missingUploadRole
+        ? "当前角色不能上传渠道图片：需发布者/管理员执行「准备渠道图片」后再确认（后端同样校验）。"
+        : "";
+    }
+    // 准备按钮：服务端已按角色 gating（Viewer/Editor 不渲染）；运行中禁用并明示。
+    const btn = $("plan-media-prepare");
+    if (btn) {
+      btn.hidden = !!state.confirmed || !caps.canPublish;
+      btn.disabled = !!state.mediaBusy;
+      btn.textContent = state.mediaBusy ? "正在上传渠道图片…" : "准备渠道图片";
+    }
+  }
+
+  //: prepare 运行中专用 UI（只改按钮与提示，不整区重绘，保证“正在上传渠道图片”明示）。
+  function setPrepareBusyUI(on) {
+    const btn = $("plan-media-prepare");
+    if (btn) {
+      btn.disabled = on;
+      btn.textContent = on ? "正在上传渠道图片…" : "准备渠道图片";
+    }
+    const hint = $("plan-media-hint");
+    if (hint && on) {
+      hint.textContent = "正在上传渠道图片…（显式动作只执行一次，不会自动重复上传）";
+      hint.className = "media-prep-hint media-hint-neutral";
+    }
+  }
+
+  //: 第 4 步写控件（保存/确认/准备 + 写入说明）：幂等终态守卫 + 角色门禁 +
+  //: 渠道图片就绪联动（media_preparation.overall_ready=true 才可用确认；未就绪时
+  //: 保留确认按钮但禁用并给出中文原因，绝不把确认动作兼作上传）。
+  function paintWriteControls() {
     const saveBtn = $("plan-save-draft");
     const confirmBtn = $("plan-confirm");
     // 已确认计划是幂等终态：即使向导被重绘也不允许再次露出保存/确认（防二次确认）。
     if (saveBtn) saveBtn.hidden = state.confirmed || !caps.canWrite;
     if (confirmBtn) confirmBtn.hidden = state.confirmed || !caps.canPublish;
+    const media = mediaPrepOf(state.mediaPrep);
+    const planStatus = state.planView ? state.planView.status : "";
+    const canConfirm = mediaConfirmEnabled(caps, planStatus, media, state.confirmed);
     const note = $("plan-write-note");
     if (!caps.canWrite) {
       note.textContent = "当前为只读角色：仅可复查计划内容，不能保存草稿或确认发布。";
@@ -2245,8 +2432,18 @@ async function initPlanPage() {
     } else if (!caps.canPublish) {
       note.textContent = "当前为编辑者：可保存草稿，但确认发布/重提需要发布者或管理员权限（后端同样校验）。";
       if (confirmBtn) confirmBtn.disabled = true;
+    } else if (state.mediaBusy) {
+      note.textContent = "正在上传渠道图片：完成后才可确认发布。";
+      if (confirmBtn) confirmBtn.disabled = true;
+    } else if (!canConfirm) {
+      // 未就绪（或尚无可用状态）：保留确认按钮但禁用并说明中文原因；前端不自动准备。
+      if (confirmBtn) confirmBtn.disabled = true;
+      note.textContent = planStatus !== "draft" && media && media.overall_ready
+        ? "渠道图片已全部就绪，但当前计划不是可确认草稿，请刷新查看。"
+        : `确认发布前需渠道图片全部就绪（READY）：${mediaPrepHintText(state.mediaPrep)}`;
     } else {
       note.textContent = "";
+      if (confirmBtn) confirmBtn.disabled = false;
     }
   }
 
@@ -2354,6 +2551,18 @@ async function initPlanPage() {
     if (isOpaqueToken(jobTracker.jobId)) refreshJobOnce();
   }
 
+  //: 只读 GET 当前计划一次并写回权威状态（plan + media_preparation）。用于确认被
+  //: 阻断（media_not_ready）与 prepare 失败后的状态校准：恰一次、无轮询、不构成
+  //: 自动重试循环；计划 id 不可用时直接返回 null。
+  async function fetchPlanViewOnce() {
+    if (!state.planId || !isOpaqueToken(state.planId)) return null;
+    const payload = await apiFetch(CHANNEL_API.plan(state.planId));
+    const view = requireObject(payload, "计划状态");
+    if (view.plan) state.planView = view.plan;
+    state.mediaPrep = mediaPrepOf(view.media_preparation);
+    return view;
+  }
+
   async function runConfirm() {
     if (state.inFlight) return;
     state.inFlight = true;
@@ -2388,13 +2597,16 @@ async function initPlanPage() {
       showJobPanel(job, submission);
       trackJob(job, submission);
       $("plan-job-refresh").hidden = false;
-      // 发布控件已用完：隐藏保存/确认并锁定向导导航，禁止二次确认。注意不能隐藏
+      // 发布控件已用完：隐藏保存/确认/准备并锁定向导导航，禁止二次确认。注意不能隐藏
       // #plan-wizard：Job 面板位于向导内部，隐藏向导会让 Job 被祖先 hidden 遮住；
       // 因此保持第 4 步/Job 所在向导可见，仅禁用无需继续编辑的导航控件。
       const saveBtn = $("plan-save-draft");
       const confirmBtn = $("plan-confirm");
+      const mediaPrepareBtn = $("plan-media-prepare");
       if (saveBtn) saveBtn.hidden = true;
       if (confirmBtn) confirmBtn.hidden = true;
+      // 计划已确认：准备动作不再适用（后端也拒绝非草稿 prepare），一并隐藏。
+      if (mediaPrepareBtn) mediaPrepareBtn.hidden = true;
       lockWizardAfterConfirm();
     } catch (err) {
       //: 确认被服务端只读校验阻断：稳定分支 invalid_state + checks_failed。计划保持
@@ -2417,6 +2629,23 @@ async function initPlanPage() {
         }
         clearAlert(alertNode);
         setNotice("确认被阻断：存在未通过的校验（如库存不足）。请先修正后再确认；下方校验结果已更新。", "editor");
+      } else if (err && err.code === "invalid_state" && err.reason === "media_not_ready"
+          && state.planId && isOpaqueToken(state.planId)) {
+        //: 渠道图片硬门禁阻断（media_not_ready）：后端在 compose/Submission/Job 前
+        //: inspect 一次，非 overall_ready 即阻断且绝不隐式上传。前端只额外 GET 当前
+        //: 计划一次、读取服务端权威 media_preparation 并立即重绘状态与确认禁用原因
+        //: （不会创建前端重试循环）；图片仍由用户显式「准备渠道图片」后再确认。
+        try {
+          await fetchPlanViewOnce();
+        } catch {
+          // 读取失败：保留白名单提示，不显示服务端动态正文。
+        }
+        paintMediaPrep();
+        paintWriteControls();
+        clearAlert(alertNode);
+        const hint = $("plan-media-hint");
+        if (hint) hint.focus({ preventScroll: false });
+        setNotice("确认被阻断：渠道图片尚未全部就绪（READY）。请完成「准备渠道图片」后再确认；系统不会自动重试，下方状态已更新。", "editor");
       } else {
         alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
       }
@@ -2463,10 +2692,63 @@ async function initPlanPage() {
     }
   }
 
+  //: 显式渠道图片准备（S7-01o2；仅 Publisher/Admin 渲染按钮）。点击后先经既有
+  //: ensureDraft 取得真实 draft plan_id（新建/恢复统一），随后对 /media/actions
+  //: 只发送一次 {action: "prepare"}；运行中按钮禁用并明示“正在上传渠道图片”。
+  //: 成功以响应 media_preparation 立即重绘并把 READY 与确认按钮联动；失败不自动
+  //: 重试，只做一次只读 GET 校准状态并给出白名单中文提示（无重试循环）。
+  async function runPrepare() {
+    if (state.inFlight) return;
+    if (!caps.canPublish) return;
+    const btn = $("plan-media-prepare");
+    if (btn && btn.disabled) return;
+    state.inFlight = true;
+    state.mediaBusy = true;
+    setNotice("");
+    clearAlert(alertNode);
+    setPrepareBusyUI(true);
+    try {
+      liveStatus(live, "正在上传渠道图片…");
+      const plan = await ensureDraft();
+      if (!plan || plan.status !== "draft") {
+        setNotice("计划已不是草稿状态（可能已被确认或取消），请刷新查看。", "editor");
+        return;
+      }
+      const payload = await apiFetch(CHANNEL_API.planMediaAction(plan.plan_id),
+        { method: "POST", body: { action: "prepare" } });
+      const data = requireObject(payload, "渠道图片准备");
+      state.mediaPrep = mediaPrepOf(data.media_preparation) || state.mediaPrep;
+      paintMediaPrep();
+      paintWriteControls();
+      if (state.mediaPrep && state.mediaPrep.overall_ready) {
+        setNotice("渠道图片已全部就绪（READY），可以确认发布。", "editor");
+      }
+    } catch (err) {
+      //: 准备失败：只给白名单中文提示，绝不展示服务端动态正文；不自动重试。准备可能
+      //: 已把部分内容推进终态（READY/FAILED/UNKNOWN），只读 GET 一次校准展示状态。
+      setNotice((err && err.message) || "渠道图片准备未完成，请稍后重试。", "editor");
+      try {
+        await fetchPlanViewOnce();
+      } catch {
+        // 校准失败：保留现有状态与白名单提示。
+      }
+      paintMediaPrep();
+      paintWriteControls();
+    } finally {
+      state.inFlight = false;
+      state.mediaBusy = false;
+      setPrepareBusyUI(false);
+      paintWriteControls();
+      clearLiveStatus(live);
+    }
+  }
+
   const saveDraftBtn = $("plan-save-draft");
   if (saveDraftBtn) saveDraftBtn.addEventListener("click", runSaveDraft);
   const confirmBtn = $("plan-confirm");
   if (confirmBtn) confirmBtn.addEventListener("click", runConfirm);
+  const mediaPrepareBtn = $("plan-media-prepare");
+  if (mediaPrepareBtn) mediaPrepareBtn.addEventListener("click", runPrepare);
   $("plan-job-refresh").addEventListener("click", () => {
     if (!isOpaqueToken(jobTracker.jobId)) {
       setNotice("尚无运行中的任务可刷新。", "editor");
@@ -2675,6 +2957,9 @@ async function initPlanPage() {
     const payload = await apiFetch(CHANNEL_API.plan(state.planId));
     const data = requireObject(payload, "计划数据");
     const plan = data.plan || null;
+    // S7-01o2：草稿恢复时读取 GET 返回的 data.media_preparation（安全计数；窗口外
+    // null），由 paintMediaPrep 绘制未准备/正在处理/已就绪/确定失败/结果未知。
+    state.mediaPrep = mediaPrepOf(data.media_preparation);
     const identity = document.getElementById("plan-identity");
     identity.removeAttribute("aria-busy");
     if (!plan) {

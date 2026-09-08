@@ -80,6 +80,10 @@ PLAN_IDS = ("listing-plan", "plan-identity", "plan-status", "plan-alert", "plan-
             "plan-step3-members", "plan-review", "plan-checks", "plan-job",
             "plan-job-status", "plan-job-refresh", "wizard-prev", "wizard-next")
 
+# S7-01o2：第 4 步渠道图片准备区块固定 DOM 合同（准备按钮按角色条件渲染，不在其中）
+PLAN_MEDIA_IDS = ("plan-media-block", "plan-media-status", "plan-media-loading",
+                  "plan-media-hint", "plan-media-role-note")
+
 _JS_PATH = (
     Path(__file__).resolve().parents[1]
     / "src" / "commerce_ops" / "web" / "static" / "js" / "channel.js"
@@ -277,11 +281,48 @@ def test_plan_wizard_role_gated_controls_server_side() -> None:
         assert 'id="plan-confirm"' in text
         assert 'name="app-can-publish" content="1"' in text
         assert "notice notice-editor" not in text
+        # S7-01o2：Publisher 才渲染显式「准备渠道图片」按钮（Web 层唯一上传入口）
+        assert 'id="plan-media-prepare"' in text
+        assert "准备渠道图片" in text
     with client_for(app, "dana") as client:
         text = client.get(url).text
         assert 'id="plan-confirm"' in text
         assert 'name="app-can-publish" content="1"' in text
         assert 'name="app-can-admin" content="1"' in text
+        assert 'id="plan-media-prepare"' in text
+
+
+def test_plan_step4_media_block_order_and_contract() -> None:
+    """第 4 步固定区块顺序：计划复查 → 渠道图片准备 → 校验结果 → 写入操作；
+    渠道图片准备是独立区块（中文标题/状态容器/aria-live/提示/角色说明），不混入
+    商品资料或通用 Gallery。Viewer/Editor 服务端不渲染准备按钮。"""
+    app = build_app()
+    with client_for(app, "peter") as client:
+        text = client.get(URLS["plan_resume"]).text
+        _ids_count_once(text, PLAN_IDS)
+        _ids_count_once(text, PLAN_MEDIA_IDS)
+        # 严格顺序（同在第 4 步向导内）：复查 → 渠道图片准备 → 校验 → 写入控件
+        order = ["id=\"plan-review\"", "id=\"plan-media-block\"",
+                 "id=\"plan-checks\"", "id=\"plan-write-controls\""]
+        positions = [text.index(needle) for needle in order]
+        assert positions == sorted(positions), "第 4 步区块顺序必须固定"
+        # 中文标题与能力说明（准备只发生在点击后；不会自动上传/重试）
+        for needle in ("渠道图片准备", "主图 + 详情图", "READY",
+                       "不会自动上传", "不会自动重试失败/未知项"):
+            assert needle in text, needle
+        # 可访问性：状态区 aria-live；提示 role=status + 键盘焦点 tabindex；按钮可禁用
+        assert 'id="plan-media-status" class="media-prep-status" aria-live="polite"' in text
+        assert 'id="plan-media-hint"' in text and 'role="status"' in text
+        assert 'tabindex="-1"' in text
+        assert 'id="plan-media-prepare"' in text
+    with client_for(app, "bob") as client:
+        text = client.get(URLS["plan_resume"]).text
+        _ids_count_once(text, PLAN_MEDIA_IDS)  # 区块仍在（编辑器可见状态）
+        assert 'id="plan-media-prepare"' not in text  # Editor 服务端不渲染上传按钮
+        assert 'id="plan-media-role-note"' in text
+    with client_for(app, "alice") as client:
+        text = client.get(URLS["plan_resume"]).text
+        assert 'id="plan-media-prepare"' not in text  # Viewer 服务端不渲染上传按钮
 
 
 def test_channel_local_static_assets_and_no_inline_scripts() -> None:
@@ -570,6 +611,55 @@ out.err = {
   unknownCode: m.apiErrorZh({ error: { code: "wat", message: "x" } }),
   reason: m.errorReason({ error: { details: { reason: "csrf_missing" } } }),
 };
+
+// ---- 渠道图片准备（S7-01o2）：安全状态归一 / 状态机 / 中文 / 确认联动 ----
+const readyMedia = { total: 6, ready: 6, missing: 0, pending: 0, failed: 0, unknown: 0, overall_ready: true };
+const missingMedia = { total: 6, ready: 1, missing: 5, pending: 0, failed: 0, unknown: 0, overall_ready: false };
+const pendingMedia = { total: 6, ready: 1, missing: 0, pending: 5, failed: 0, unknown: 0, overall_ready: false };
+const failedMedia = { total: 6, ready: 1, missing: 0, pending: 0, failed: 5, unknown: 0, overall_ready: false };
+const unknownMedia = { total: 6, ready: 1, missing: 0, pending: 0, failed: 0, unknown: 5, overall_ready: false };
+const mixedMedia = { total: 6, ready: 0, missing: 1, pending: 1, failed: 2, unknown: 2, overall_ready: false };
+out.media = {
+  zh: {
+    missing: m.mediaStateZh("missing"), pending: m.mediaStateZh("pending"),
+    ready: m.mediaStateZh("ready"), failed: m.mediaStateZh("failed"),
+    unknown: m.mediaStateZh("unknown"), none: m.mediaStateZh("none"),
+  },
+  stateOf: {
+    ready: m.mediaPrepState(readyMedia),
+    missing: m.mediaPrepState(missingMedia),
+    pending: m.mediaPrepState(pendingMedia),
+    failed: m.mediaPrepState(failedMedia),
+    unknown: m.mediaPrepState(unknownMedia),
+    mixed: m.mediaPrepState(mixedMedia),
+    none: m.mediaPrepState(null),
+  },
+  tones: {
+    ready: m.mediaPrepTone(readyMedia),
+    failed: m.mediaPrepTone(failedMedia),
+    unknown: m.mediaPrepTone(unknownMedia),
+    missing: m.mediaPrepTone(missingMedia),
+  },
+  hint: {
+    unknown: m.mediaPrepHintText(unknownMedia),
+    failed: m.mediaPrepHintText(failedMedia),
+    pending: m.mediaPrepHintText(pendingMedia),
+    missing: m.mediaPrepHintText(missingMedia),
+    ready: m.mediaPrepHintText(readyMedia),
+    none: m.mediaPrepHintText(null),
+  },
+  norm: m.mediaPrepOf({ total: "6", ready: 6, missing: "", pending: 0, failed: 0, unknown: 0, overall_ready: true }),
+  normNull: m.mediaPrepOf(null),
+  confirm: {
+    publisherReady: m.mediaConfirmEnabled({ canPublish: true }, "draft", readyMedia, false),
+    publisherMissing: m.mediaConfirmEnabled({ canPublish: true }, "draft", missingMedia, false),
+    publisherUnknown: m.mediaConfirmEnabled({ canPublish: true }, "draft", unknownMedia, false),
+    editorReady: m.mediaConfirmEnabled({ canPublish: false }, "draft", readyMedia, false),
+    confirmed: m.mediaConfirmEnabled({ canPublish: true }, "draft", readyMedia, true),
+    notDraft: m.mediaConfirmEnabled({ canPublish: true }, "confirmed", readyMedia, false),
+    noMedia: m.mediaConfirmEnabled({ canPublish: true }, "draft", null, false),
+  },
+};
 console.log(JSON.stringify(out));
 """
 
@@ -790,6 +880,76 @@ def test_channel_js_confirm_success_redraws_confirmed_plan_immediately() -> None
     assert "state.planView = data.plan || state.planView;" not in src
 
 
+def test_channel_js_media_prep_path_and_explicit_single_prepare() -> None:
+    """S7-01o2 源码级防回归：CHANNEL_API 提供 /media/actions；显式准备只经
+    runPrepare 发送恰一次 {action: prepare}——先用既有 ensureDraft 拿到真实
+    draft plan_id 再 POST；任何加载/恢复/绘制路径都不得自动 prepare（也不把确认
+    动作兼作上传），没有自动重试循环。"""
+    src = _code_only()
+    # 端点路径
+    assert "planMediaAction: (planId) =>" in src
+    assert "/media/actions" in src
+    assert "encodeURIComponent(planId)}/media/actions" in src
+    # 整个模块只有 runPrepare 一处发送 prepare 动作；且只发送一次
+    assert src.count('CHANNEL_API.planMediaAction(plan.plan_id)') == 1
+    assert src.count('{ action: "prepare" }') == 1
+    assert src.count('body: { action: "prepare" }') == 1
+    # prepare 前先经既有 ensureDraft 拿真实 plan_id（新建/恢复统一）
+    prep_start = src.index("async function runPrepare")
+    assert "const plan = await ensureDraft();" in src[prep_start:]
+    assert "plan.status !== \"draft\"" in src[prep_start:]
+    # 运行中按钮禁用并明示“正在上传渠道图片”
+    assert "正在上传渠道图片…" in src
+    assert "mediaBusy" in src
+    # 不自动重试：prepare 失败只做一次只读 GET 校准（fetchPlanViewOnce），无轮询
+    assert "fetchPlanViewOnce" in src
+    # 确认路径绝不调用 prepare（runConfirm 到 confirm 动作之间无 mediaAction）
+    run_confirm = src[src.index("async function runConfirm"):src.index("async function runPrepare")]
+    assert "planMediaAction" not in run_confirm
+    # 恢复草稿从 GET data.media_preparation 读取权威状态（窗口外 null 安全）
+    full = _src()
+    assert "state.mediaPrep = mediaPrepOf(data.media_preparation);" in full
+    assert "mediaPrepOf(" in full
+
+
+def test_channel_js_media_not_ready_refetch_once_and_confirm_linkage() -> None:
+    """S7-01o2 防回归：确认被后端 media_not_ready 阻断后只重新 GET 当前计划一次并
+    重绘状态（无前端重试循环）；确认按钮仅 Publisher/Admin + 草稿 + overall_ready
+    才可用，未就绪保留按钮但禁用并给中文原因；后端仍为权威。"""
+    src = _src()
+    # 阻断分支：稳定 code/reason + 单次只读 GET（fetchPlanViewOnce）+ 重绘状态
+    assert 'err.reason === "media_not_ready"' in src
+    assert 'err.code === "invalid_state" && err.reason === "media_not_ready"' in src
+    assert "await fetchPlanViewOnce();" in src
+    assert "paintMediaPrep();" in src
+    assert "paintWriteControls();" in src
+    # 白名单阻断文案：不展示服务端动态正文，且明确不会自动重试
+    assert "渠道图片尚未全部就绪（READY）" in src
+    assert "系统不会自动重试" in src
+    # 确认可用门禁（纯函数 + 写控件应用）；未就绪不自动上传/不兼作上传
+    assert "mediaConfirmEnabled(caps, planStatus, media, state.confirmed)" in src
+    assert "确认发布前需渠道图片全部就绪（READY）" in src
+    # 成功确认后隐藏准备按钮（终态不再适用）
+    assert "mediaPrepareBtn.hidden = true;" in src
+    # runConfirm 中不存在任何 fetch 循环/定时重试
+    confirm_tail = src[src.index("async function runConfirm"):src.index("async function runSaveDraft")]
+    assert "setTimeout" not in confirm_tail
+
+
+def test_channel_js_media_paint_loading_error_unknown_zh() -> None:
+    """S7-01o2：加载态/固定中文提示/UNKNOWN 说明/角色补充说明均以 textContent/DOM
+    API 写入，不使用 HTML 字符串拼接；提示不携带服务端动态正文。"""
+    src = _code_only()
+    assert "正在载入渠道图片准备状态…" in src
+    assert "mediaPrepHintText(media)" in src
+    # 文本写入只走 textContent / DOM API（el 助手白名单属性）
+    assert "hint.textContent =" in src
+    assert "hint.className =" in src
+    assert "roleNote.textContent" in src
+    # 状态中文只在白名单常量中出现
+    assert "MEDIA_PREP_STATE_ZH" in _src()
+
+
 # ---------------------------------------------------------------------------
 # 纯函数事实断言
 # ---------------------------------------------------------------------------
@@ -936,6 +1096,55 @@ def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:
     assert facts["draftThrows"]["badMode"] is True
     assert facts["aiSuggestNotInDraft"]["hasNoAi"] is True
     assert facts["aiSuggestNotInDraft"]["hasNoSecret"] is True
+
+
+def test_js_media_prep_state_zh_and_confirm_gate(facts: dict[str, Any]) -> None:
+    """渠道图片准备（S7-01o2）纯函数：五类状态中文、状态机（UNKNOWN 优先、READY 仅
+    整体就绪）、归一防御、固定中文提示（UNKNOWN 需人工对账且不会自动重试、FAILED
+    不展示动态错误正文）与确认按钮门禁联动。"""
+    media = facts["media"]
+    zh = media["zh"]
+    assert zh == {
+        "missing": "未准备", "pending": "正在处理", "ready": "已就绪",
+        "failed": "确定失败", "unknown": "结果未知", "none": "none",
+    }
+    state = media["stateOf"]
+    assert state == {
+        "ready": "ready", "missing": "missing", "pending": "pending",
+        "failed": "failed", "unknown": "unknown",
+        "mixed": "unknown",  # UNKNOWN 优先（确定性阻断优先级）
+        "none": "none",
+    }
+    assert media["tones"] == {"ready": "ok", "failed": "error",
+                               "unknown": "warn", "missing": "neutral"}
+    hint = media["hint"]
+    assert "READY" in hint["ready"]
+    assert "人工与渠道核对" in hint["unknown"]
+    assert "不会自动重试" in hint["unknown"]
+    # FAILED 只给固定说明：引导修正后重新执行显式准备，不含任何服务端动态错误正文
+    assert "确定失败项" in hint["failed"]
+    assert "重新执行「准备渠道图片」" in hint["failed"]
+    assert "{" not in hint["failed"]  # 不内插任何服务端动态字段
+    assert "exception" not in hint["failed"].lower()
+    assert "http" not in hint["failed"]
+    assert "进行中" in hint["pending"]
+    assert "尚未准备" in hint["missing"]
+    assert "后端校验" in hint["none"]
+    # 归一：total 字符串与空串计数都防御为安全数字
+    assert media["norm"] == {
+        "total": 6, "ready": 6, "missing": 0, "pending": 0,
+        "failed": 0, "unknown": 0, "overall_ready": True,
+    }
+    assert media["normNull"] is None
+    # 确认联动：仅 Publisher/Admin + 草稿 + 未确认 + overall_ready=true 才可用
+    conf = media["confirm"]
+    assert conf["publisherReady"] is True
+    assert conf["publisherMissing"] is False
+    assert conf["publisherUnknown"] is False
+    assert conf["editorReady"] is False
+    assert conf["confirmed"] is False
+    assert conf["notDraft"] is False
+    assert conf["noMedia"] is False
 
 
 def test_js_job_status_lines_explain_failure_and_unknown(facts: dict[str, Any]) -> None:

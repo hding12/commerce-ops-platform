@@ -261,6 +261,25 @@
         <div id="plan-review" class="review-box" aria-live="polite">
           <p class="state-line muted">正在汇总计划内容…</p>
         </div>
+        {# 渠道图片准备：位于计划复查与校验结果之间（S7-01o2）。独立于商品资料与
+           通用 Gallery：只处理“上传到渠道账号并解析为渠道图片”这一准备动作。 #}
+        <div id="plan-media-block" class="block media-prep-block" aria-label="渠道图片准备">
+          <h3 class="block-title">渠道图片准备</h3>
+          <p class="hint muted">确认发布前，本计划渠道图片（主图 + 详情图）必须先上传到
+            渠道账号并解析为渠道图片（READY）。上传只在你点击「准备渠道图片」后发生：
+            系统不会自动上传，也不会自动重试失败/未知项。</p>
+          <div id="plan-media-status" class="media-prep-status" aria-live="polite">
+            <p id="plan-media-loading" class="state-line muted">正在载入渠道图片准备状态…</p>
+          </div>
+          <p id="plan-media-hint" class="media-prep-hint media-hint-neutral"
+             role="status" tabindex="-1"></p>
+          <p id="plan-media-role-note" class="hint muted" hidden></p>
+          {% if can_publish %}
+          <div class="button-row">
+            <button id="plan-media-prepare" class="button button-primary" type="button">准备渠道图片</button>
+          </div>
+          {% endif %}
+        </div>
         <div id="plan-checks" class="block">
           <h3 class="block-title">校验结果</h3>
           <p class="state-line muted">保存草稿/确认前执行校验。</p>
