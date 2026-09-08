@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-09-v2-s7-01t-plan-variation-attributes",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01t-plan-variation-attributes",
+  "objective": "补齐 Listing Plan 冻结每个成员 SKU 渠道变体属性组合的领域与 SQLite 持久化合同，使最终 payload 可只依赖已确认 Plan 而无需额外测试参数。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/plans.py",
+    "commerce-ops/src/commerce_ops/application/channel/services.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/channel_repository.py",
+    "commerce-ops/tests/test_channel_contracts.py",
+    "commerce-ops/tests/test_channel_services.py",
+    "commerce-ops/tests/test_channel_sqlite_repository.py",
+    "commerce-ops/tests/test_channel_store_sqlite.py",
+    "commerce-ops/tests/test_channel_schema_migration.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_contracts.py commerce-ops/tests/test_channel_services.py commerce-ops/tests/test_channel_sqlite_repository.py commerce-ops/tests/test_channel_store_sqlite.py commerce-ops/tests/test_channel_schema_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "ListingContent 新增 variation_attributes：internal_sku→attribute_id→西语字符串值的不可变规范映射，默认空且向后兼容；拒绝非 Mapping、坏 token、非字符串/空/控制字符值、重复归一身份，不做 AI 推断或类型强转；to_public 固定输出普通 JSON object。",
+    "ListingPlan 构造校验 variation_attributes 只能引用自身 members 的 internal_sku；不强行要求每个渠道/模式都非空，完整性由渠道 Preflight/composer 按官方 schema 判断。草稿更新、克隆、确认与状态转换必须原样保留，确认后随计划快照冻结不可改写。",
+    "SQLite content_json 编码写入 variation_attributes；严格解码同时接受历史五键文档（按空映射升级）与新六键文档，拒绝未知/坏形状且不静默丢值。不新增 SQL 列或 schema migration，因为字段属于既有 canonical content_json 快照；既有 v13-v16 数据可无损读取。",
+    "测试覆盖 canonical 顺序、历史行读取、新行 roundtrip、多 SKU 值隔离、未知 SKU/非法值拒绝、草稿更新/克隆/确认保留与 confirmed 冻结；不改变价格/库存/发布决定，不访问网络、凭证或正式数据；只生成一个 allowlist 提交。"
+  ]
+}
