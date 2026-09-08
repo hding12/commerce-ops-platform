@@ -1,34 +1,21 @@
 [
   {
-    "date": "2026-08-25",
-    "results": [
-      {
-        "ad_group_id": "g-item",
-        "metrics": {
-          "clicks": 1,
-          "prints": 10,
-          "cost": 55.5
-        }
-      },
-      {
-        "ad_group_id": "g-fam",
-        "metrics": {
-          "clicks": 2,
-          "prints": 20,
-          "cost": 66.6
-        }
-      }
-    ]
-  },
-  {
     "date": "2026-08-26",
     "results": [
       {
         "ad_group_id": "g-item",
         "metrics": {
+          "clicks": 2,
+          "prints": 40,
+          "cost": 120.5
+        }
+      },
+      {
+        "ad_group_id": "g-fam",
+        "metrics": {
           "clicks": 3,
-          "prints": 30,
-          "cost": 77.7
+          "prints": 60,
+          "cost": 180.5
         }
       }
     ]

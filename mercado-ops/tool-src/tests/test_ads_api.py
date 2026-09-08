@@ -281,7 +281,9 @@ class AdsApiTests(AuditAssertions):
             filters=None,
         )
 
-    def test_real_date_bucket_fixture_expands_to_flat_rows(self):
+    def test_real_date_bucket_fixture_matches_single_day_flow_request(self):
+        # the fixture mirrors the single-day 2026-08-26 metrics requests of
+        # the ads flow/snapshot collectors, so its bucket must carry that date
         buckets = fixture("campaign-ad-groups-daily.json")
 
         def request(path, workspace, store, *, headers):
@@ -289,17 +291,15 @@ class AdsApiTests(AuditAssertions):
 
         client = AdsApiClient(Path("/tmp"), "shop", request)
         rows = client.campaign_ad_group_metrics(
-            "MLC", "100", date_from="2026-08-25", date_to="2026-08-26",
+            "MLC", "100", date_from="2026-08-26", date_to="2026-08-26",
             metrics=AD_GROUP_METRICS,
         )
-        # every result row keeps its fields and inherits the bucket date;
-        # multi-day buckets expand in their original order
+        # every result row keeps its fields and inherits the single bucket date
         self.assertEqual(
             rows,
             [
-                {"date": "2026-08-25", "ad_group_id": "g-item", "metrics": {"clicks": 1, "prints": 10, "cost": 55.5}},
-                {"date": "2026-08-25", "ad_group_id": "g-fam", "metrics": {"clicks": 2, "prints": 20, "cost": 66.6}},
-                {"date": "2026-08-26", "ad_group_id": "g-item", "metrics": {"clicks": 3, "prints": 30, "cost": 77.7}},
+                {"date": "2026-08-26", "ad_group_id": "g-item", "metrics": {"clicks": 2, "prints": 40, "cost": 120.5}},
+                {"date": "2026-08-26", "ad_group_id": "g-fam", "metrics": {"clicks": 3, "prints": 60, "cost": 180.5}},
             ],
         )
         # the raw date-bucket body is retained untouched under the request id
@@ -308,10 +308,40 @@ class AdsApiTests(AuditAssertions):
         self.assertIs(raw.body, buckets)
         self.assertEqual(raw.body, buckets)
         for bucket in buckets:
-            self.assertIn("date", bucket)
+            self.assertEqual(bucket["date"], "2026-08-26")
             self.assertIn("results", bucket)
         self.assertEqual(audit["operation"], "campaign_ad_group_metrics")
         self.assert_audit(audit, http_status=200, filters=None)
+
+    def test_multiple_date_buckets_expand_in_request_order(self):
+        buckets = [
+            {"date": "2026-08-25", "results": [
+                {"ad_group_id": "g-a", "metrics": {"clicks": 1}, "status": "ACTIVE"},
+            ]},
+            {"date": "2026-08-26", "results": [
+                {"ad_group_id": "g-b", "metrics": {"clicks": 2}},
+                {"ad_group_id": "g-c", "metrics": {"clicks": 3}},
+            ]},
+        ]
+
+        def request(path, workspace, store, *, headers):
+            return MeliApiResponse(200, buckets, {})
+
+        client = AdsApiClient(Path("/tmp"), "shop", request)
+        rows = client.campaign_ad_group_metrics(
+            "MLC", "100", date_from="2026-08-25", date_to="2026-08-26"
+        )
+        # buckets and inner rows expand in their original order, each row
+        # inheriting its enclosing bucket date and keeping its own fields
+        self.assertEqual(
+            rows,
+            [
+                {"date": "2026-08-25", "ad_group_id": "g-a", "metrics": {"clicks": 1}, "status": "ACTIVE"},
+                {"date": "2026-08-26", "ad_group_id": "g-b", "metrics": {"clicks": 2}},
+                {"date": "2026-08-26", "ad_group_id": "g-c", "metrics": {"clicks": 3}},
+            ],
+        )
+        self.assertIs(client.raw_responses[client.api_calls[-1]["request_id"]].body, buckets)
 
     def test_campaign_ad_group_metrics_empty_bucket_containers_stay_empty(self):
         for body, empty in (
@@ -367,6 +397,7 @@ class AdsApiTests(AuditAssertions):
             "non-object result row": [{"date": "2026-08-26", "results": ["g-1", None]}],
             "conflicting row date": [{"date": "2026-08-26", "results": [{"ad_group_id": "g-1", "date": "2026-08-25"}]}],
             "non-string row date": [{"date": "2026-08-26", "results": [{"ad_group_id": "g-1", "date": 20260826}]}],
+            "bucket date outside window": [{"date": "2026-08-25", "results": []}],
         }
         for label, body in cases.items():
             with self.subTest(label=label):
@@ -399,6 +430,70 @@ class AdsApiTests(AuditAssertions):
             error=None,
         )
         self.assertEqual(raised.exception.request_id, audit["request_id"])
+
+    def test_bucket_date_outside_request_window_is_rejected(self):
+        cases = [
+            ("single-day window", "2026-08-26", "2026-08-26",
+             [{"date": "2026-08-25", "results": []}]),
+            ("before window", "2026-08-25", "2026-08-26",
+             [{"date": "2026-08-24", "results": []}]),
+            ("after window", "2026-08-25", "2026-08-26",
+             [{"date": "2026-08-27", "results": []}]),
+        ]
+        for label, date_from, date_to, body in cases:
+            with self.subTest(label=label):
+                def request(path, workspace, store, *, headers, _body=body):
+                    return MeliApiResponse(200, _body, {})
+
+                client = AdsApiClient(Path("/tmp"), "shop", request)
+                with self.assertRaises(AdsApiError) as raised:
+                    client.campaign_ad_group_metrics("MLC", "100", date_from=date_from, date_to=date_to)
+                self.assertIn("outside the requested date window", str(raised.exception))
+
+    def test_campaign_ad_group_metrics_request_window_is_validated(self):
+        cases = [
+            ("non-iso date_from", "2026/08/26", "2026-08-26"),
+            ("non-string date_to", "2026-08-26", 20260826),
+            ("missing date_from", None, "2026-08-26"),
+            ("inverted window", "2026-08-27", "2026-08-26"),
+        ]
+        for label, date_from, date_to in cases:
+            with self.subTest(label=label):
+                def request(path, workspace, store, *, headers):
+                    return MeliApiResponse(200, [], {})
+
+                client = AdsApiClient(Path("/tmp"), "shop", request)
+                with self.assertRaises(AdsApiError):
+                    client.campaign_ad_group_metrics("MLC", "100", date_from=date_from, date_to=date_to)
+
+    def test_campaign_ad_group_metrics_errors_never_echo_channel_values(self):
+        # failures carry fixed text plus safe indexes only: channel dates,
+        # identifiers or body fragments never appear in the public message,
+        # and the raw body stays retained and untouched under the request id
+        cases = [
+            ("non-iso bucket date", "2026-08-26", "2026-08-26",
+             [{"date": "2026/08/26", "results": [{"ad_group_id": "g-1", "metrics": {"clicks": 1}}]}]),
+            ("out-of-window bucket date", "2026-08-26", "2026-08-26",
+             [{"date": "2026-08-25", "results": [{"ad_group_id": "g-1", "metrics": {"clicks": 1}}]}]),
+            ("conflicting row date", "2026-08-26", "2026-08-26",
+             [{"date": "2026-08-26", "results": [{"ad_group_id": "g-1", "date": "2026-08-25"}]}]),
+            ("invalid request date_from", "2026/08/26", "2026-08-26", []),
+            ("inverted request window", "2026-08-27", "2026-08-26", []),
+            ("text root with body values", "2026-08-26", "2026-08-26", "2026-08-26 g-1 boom"),
+        ]
+        for label, date_from, date_to, body in cases:
+            with self.subTest(label=label):
+                def request(path, workspace, store, *, headers, _body=body):
+                    return MeliApiResponse(200, _body, {})
+
+                client = AdsApiClient(Path("/tmp"), "shop", request)
+                with self.assertRaises(AdsApiError) as raised:
+                    client.campaign_ad_group_metrics("MLC", "100", date_from=date_from, date_to=date_to)
+                message = str(raised.exception)
+                for forbidden in ("2026/08/26", "2026-08-25", "2026-08-27", "g-1", "boom"):
+                    self.assertNotIn(forbidden, message, label)
+                raw = client.raw_responses[client.api_calls[-1]["request_id"]]
+                self.assertIs(raw.body, body)
 
     def test_ad_group_ads_single_day_and_empty_page_stays_empty(self):
         responses = [

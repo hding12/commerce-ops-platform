@@ -321,8 +321,39 @@ def _as_result_rows(body: Any, *, request_id: str, operation: str) -> list[Any]:
     )
 
 
+def _parse_metric_request_date(
+    value: Any, label: str, *, request_id: str, operation: str
+) -> date:
+    """Parse one request window bound with a fixed, value-free error.
+
+    The error message never echoes the offending request value (it may be an
+    arbitrary API input), so it stays safe to surface in collector errors.
+    """
+    if not isinstance(value, str) or not value:
+        raise AdsApiError(
+            f"Ads API campaign ad group metrics request {label} must be a "
+            "YYYY-MM-DD date",
+            request_id=request_id,
+            operation=operation,
+        )
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise AdsApiError(
+            f"Ads API campaign ad group metrics request {label} must be a "
+            "YYYY-MM-DD date",
+            request_id=request_id,
+            operation=operation,
+        ) from exc
+
+
 def _expand_ad_group_metric_date_buckets(
-    body: Any, *, request_id: str, operation: str
+    body: Any,
+    *,
+    date_from: Any,
+    date_to: Any,
+    request_id: str,
+    operation: str,
 ) -> list[dict[str, Any]]:
     """Expand the official campaign Ad Group daily metrics payload to rows.
 
@@ -339,12 +370,28 @@ def _expand_ad_group_metric_date_buckets(
     bucket with an empty ``results`` list both stay empty, and multiple date
     buckets expand in their original order.
 
-    Ambiguous structures fail closed with ``AdsApiError`` instead of silently
-    dropping rows or inventing identities: non-array roots, non-object
-    buckets, missing or wrongly typed ``date``/``results``, flat rows mixed
-    into the bucket list, non-object result rows, and result rows that carry
-    their own ``date`` conflicting with the enclosing bucket.
+    Failures are closed and value-free: the request window bounds must parse
+    as ``YYYY-MM-DD`` (with ``date_from`` not after ``date_to``), every bucket
+    ``date`` must be a ``YYYY-MM-DD`` date inside the closed request window
+    (for the collector's single-day requests this forces the bucket date to
+    equal the request day, so an anomalous API date can never pollute the
+    daily facts), and buckets, result rows and their dates must be well
+    formed.  All error messages carry only fixed text plus safe numeric
+    indexes (``#N`` / ``N.M``); channel values are never echoed.
     """
+    start = _parse_metric_request_date(
+        date_from, "date_from", request_id=request_id, operation=operation
+    )
+    end = _parse_metric_request_date(
+        date_to, "date_to", request_id=request_id, operation=operation
+    )
+    if start > end:
+        raise AdsApiError(
+            "Ads API campaign ad group metrics request window is inverted",
+            body=body,
+            request_id=request_id,
+            operation=operation,
+        )
     if not isinstance(body, list):
         raise AdsApiError(
             "Ads API campaign ad group metrics response must be an array of "
@@ -373,16 +420,23 @@ def _expand_ad_group_metric_date_buckets(
                 operation=operation,
             )
         try:
-            date.fromisoformat(bucket_date)
+            parsed_bucket_date = date.fromisoformat(bucket_date)
         except ValueError as exc:
             raise AdsApiError(
                 f"Ads API campaign ad group metrics date bucket "
-                f"#{bucket_index} date must use YYYY-MM-DD, got "
-                f"{bucket_date!r}",
+                f"#{bucket_index} date must use YYYY-MM-DD",
                 body=body,
                 request_id=request_id,
                 operation=operation,
             ) from exc
+        if parsed_bucket_date < start or parsed_bucket_date > end:
+            raise AdsApiError(
+                f"Ads API campaign ad group metrics date bucket "
+                f"#{bucket_index} date is outside the requested date window",
+                body=body,
+                request_id=request_id,
+                operation=operation,
+            )
         results = bucket.get("results")
         if not isinstance(results, list):
             raise AdsApiError(
@@ -408,7 +462,7 @@ def _expand_ad_group_metric_date_buckets(
                 raise AdsApiError(
                     f"Ads API campaign ad group metrics row "
                     f"{bucket_index}.{row_index} carries a date that conflicts "
-                    f"with its bucket date {bucket_date!r}",
+                    f"with its bucket date",
                     body=body,
                     request_id=request_id,
                     operation=operation,
@@ -737,8 +791,10 @@ class AdsApiClient:
         The official response is an array of daily date buckets
         (``{"date": ..., "results": [...]}``); the adapter expands every bucket
         into one flat row per ad group so the response ``date`` plus the request
-        ``campaign_id`` stay the historical attribution keys.  Empty top-level
-        arrays and buckets with empty ``results`` stay empty.
+        ``campaign_id`` stay the historical attribution keys.  Every bucket
+        date must lie inside the closed request window (equal to the request
+        day for the collector's single-day facts) and malformed payloads fail
+        closed with ``AdsApiError``.  Empty result lists stay empty.
         """
         path = f"/advertising/{site_id}/product_ads/campaigns/{campaign_id}/ad_groups/metrics"
         body = self._require(
@@ -749,6 +805,8 @@ class AdsApiClient:
         )
         return _expand_ad_group_metric_date_buckets(
             body,
+            date_from=date_from,
+            date_to=date_to,
             request_id=self.api_calls[-1]["request_id"],
             operation="campaign_ad_group_metrics",
         )
