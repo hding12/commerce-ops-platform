@@ -50,7 +50,9 @@ from commerce_ops.application.channel.plans import (
     ListingMode,
     ListingPlan,
     ListingPlanStatus,
+    PlanCheck,
     PlanMember,
+    PlanValidation,
 )
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
@@ -336,6 +338,11 @@ def test_module_imports_only_stdlib_and_commerce_ops_contracts() -> None:
     )
     script = (
         "import sys\n"
+        # 被测对象是 composer 子模块自身：先导入父包（adapters.channel 装配面含
+        # 平台 product-core 依赖，属于装配链而非 composer 自身导入），再对 composer
+        # 子模块单独做隔离快照 —— 断言 composer 只依赖 stdlib + commerce_ops 纯
+        # 合同，不引入任何第三方/独立渠道包。
+        "import commerce_ops.adapters.channel\n"
         "before = set(sys.modules)\n"
         "import commerce_ops.adapters.channel.paris_payload\n"
         "after = set(sys.modules)\n"
@@ -1013,3 +1020,114 @@ def test_error_public_output_is_stable_and_content_free() -> None:
         )
     assert exc.value.details == {"field": "price_clp", "reason": "invalid_price_clp"}
     assert str(exc.value) == exc.value.message
+
+
+# ---------------------------------------------------------------------------
+# 9. document 级纯入口（S7-01aa）：确认前已校验 DRAFT / 单 member 裁剪
+# ---------------------------------------------------------------------------
+
+
+def _validated_draft(plan: ListingPlan) -> ListingPlan:
+    """把 DRAFT 追加「确认前已校验」结果（update_draft 领域只读编辑）。"""
+    assert plan.status is ListingPlanStatus.DRAFT
+    return plan.update_draft(
+        validation=PlanValidation(
+            checks=(PlanCheck(check="final_preflight", ok=True, checked_at=t(1)),)
+        ),
+        at=t(2),
+    )
+
+
+def test_document_entry_compiles_validated_draft_without_mutating_plan() -> None:
+    """已通过确认前校验的 DRAFT → document dict；与 CONFIRMED 入口逐字节一致。"""
+    draft = _validated_draft(make_confirmed_plan("sku-a", "sku-b", status=ListingPlanStatus.DRAFT))
+    picture_mapping = mapping_for(draft)
+    document = compose_paris_publish_document(plan=draft, picture_mapping=picture_mapping)
+    assert isinstance(document, dict)
+    # compose 不修改计划：仍为 DRAFT、无冻结 payload。
+    assert draft.status is ListingPlanStatus.DRAFT
+    assert draft.frozen_payload is None
+    # document 严格 canonical 冻结 == 同输入 CONFIRMED payload 入口输出。
+    refrozen = freeze_payload(
+        document, payload_schema_version=SCHEMA_PARIS_PUBLISH, frozen_at=t(9)
+    )
+    confirmed_result = compose_paris_publish_payload(
+        plan=make_confirmed_plan("sku-a", "sku-b"),
+        picture_mapping=picture_mapping,
+        frozen_at=t(9),
+    )
+    assert refrozen.payload_bytes == confirmed_result.payload_bytes
+    assert refrozen.payload_sha256 == confirmed_result.payload_sha256
+
+
+def test_document_entry_requires_pre_confirmation_validation() -> None:
+    """DRAFT 未通过确认前校验 → 稳定阻断（不伪造 CONFIRMED 绕过领域不变量）。"""
+    unvalidated = make_confirmed_plan("sku-a", status=ListingPlanStatus.DRAFT)
+    with pytest.raises(InvalidStateError) as exc:
+        compose_paris_publish_document(plan=unvalidated, picture_mapping=mapping_for(unvalidated))
+    assert exc.value.details == {"field": "validation", "reason": "plan_validation_failed"}
+    # duck 快照（无 validation）同样阻断。
+    with pytest.raises(InvalidStateError) as exc:
+        compose_paris_publish_document(plan=duck_plan(status="draft"))
+    assert exc.value.details == {"field": "validation", "reason": "plan_validation_failed"}
+    # 同一已校验 DRAFT 在 payload 级入口仍然按既有语义拒绝（CONFIRMED 门禁不变）。
+    draft = _validated_draft(make_confirmed_plan("sku-a", status=ListingPlanStatus.DRAFT))
+    with pytest.raises(InvalidStateError) as exc:
+        compose_paris_publish_payload(plan=draft)
+    assert exc.value.details == {"field": "status", "reason": "plan_not_confirmed"}
+
+
+def test_document_entry_rejects_non_draft_confirmed_states() -> None:
+    confirmed_plan = make_confirmed_plan("sku-a", "sku-b")
+    canceled = confirmed_plan.cancel(reason="duplicate", by="alice", at=t(3))
+    with pytest.raises(InvalidStateError) as exc:
+        compose_paris_publish_document(plan=canceled)
+    assert exc.value.details["reason"] == "plan_not_composable"
+    blocked = confirmed_plan.mark_blocked_price_changed(at=t(4))
+    with pytest.raises(InvalidStateError) as exc:
+        compose_paris_publish_document(plan=blocked)
+    assert exc.value.details["reason"] == "plan_not_composable"
+
+
+def test_document_entry_scopes_documents_per_member_in_per_sku_mode() -> None:
+    """per-sku 计划 + internal_sku → 单 member 独立建品文档（READMEY URL 完整）。"""
+    plan = make_confirmed_plan(
+        "sku-a",
+        "sku-b",
+        mode=ListingMode.ONE_LISTING_PER_SKU,
+        sellers={"sku-a": "SKU-A-001", "sku-b": "SKU-B-001"},
+        prices={"sku-a": 7990, "sku-b": 15990},
+    )
+    urls_by_sku = {
+        "sku-a": ("https://cdn.example.test/uploads/sku-a/hero.jpg",),
+        "sku-b": ("https://cdn.example.test/uploads/sku-b/hero.jpg",),
+    }
+    picture_mapping = media_mapping(plan, urls_by_sku)
+    doc_a = compose_paris_publish_document(
+        plan=plan, picture_mapping=picture_mapping, internal_sku="sku-a"
+    )
+    # 文档 = product（计划 content）+ 单 member variant/price + 该 member medias。
+    assert [v["sellerSku"] for v in doc_a["variants"]] == ["SKU-A-001"]
+    assert doc_a["prices"] == [{"value": 7990, "type": "base", "storePrice": ""}]
+    assert doc_a["variants"][0]["medias"] == [
+        {"position": 1, "src": urls_by_sku["sku-a"][0]}
+    ]
+    assert doc_a["product"]["familyId"] == plan.content.category_id
+    doc_b = compose_paris_publish_document(
+        plan=plan, picture_mapping=picture_mapping, internal_sku="sku-b"
+    )
+    assert [v["sellerSku"] for v in doc_b["variants"]] == ["SKU-B-001"]
+    assert doc_b["prices"] == [{"value": 15990, "type": "base", "storePrice": ""}]
+
+
+def test_document_entry_scope_gates_fail_closed() -> None:
+    """internal_sku 只允许 per-sku 模式引用计划内 member。"""
+    variations = make_confirmed_plan("sku-a", "sku-b")
+    with pytest.raises(InvalidStateError) as exc:
+        compose_paris_publish_document(plan=variations, internal_sku="sku-a")
+    assert exc.value.details["reason"] == "internal_sku_unsupported"
+    per_sku = make_confirmed_plan("sku-a", mode=ListingMode.ONE_LISTING_PER_SKU)
+    for sku in ("sku-zz", "not clean sku"):
+        with pytest.raises(InvalidStateError) as exc:
+            compose_paris_publish_document(plan=per_sku, internal_sku=sku)  # type: ignore[arg-type]
+        assert exc.value.details["reason"] == "internal_sku_unknown"

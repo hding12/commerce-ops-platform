@@ -2,13 +2,21 @@
 
 定位与数据纪律：
 
-- 本模块只做 **确定性编译**：消费已确认 ``ListingPlan`` 冻结快照（标题/类目/
+- 本模块只做 **确定性编译**：消费非 stale 的 ``ListingPlan`` 冻结快照（标题/类目/
   attributes/账号配置快照/成员数值）与 ``ExternalPictureMapping``（READY 媒体
   上传后的外部 picture id，见 ``application.channel.media_preparation``），输出
-  **既有 Mercado v2 Adapter 可直接发送**的 create item ``FrozenPayload``
-  （schema 版本固定 ``mercado.publish.v1``）。本模块不联网、不上传图片、不实时
-  重读商品、不调用任何 AI/价格/库存派生入口；价格与库存数值只来自冻结 plan 成员
-  的显式确定性值（PlanMember 构造已拒绝 bool/float/0/负数与字符串）。
+  **既有 Mercado v2 Adapter 可直接发送**的 create item 文档。本模块不联网、不
+  上传图片、不实时重读商品、不调用任何 AI/价格/库存派生入口；价格与库存数值只
+  来自冻结 plan 成员的显式确定性值（PlanMember 构造已拒绝 bool/float/0/负数与
+  字符串）。
+- 两个公开入口（共享同一内部编译核心与字段映射，禁止在调用侧复制 payload 逻辑）：
+
+  - ``compose_mercado_publish_payload``（既有，语义不变）：只接受 ``CONFIRMED``
+    计划并返回 canonical ``FrozenPayload``（schema ``mercado.publish.v1``）。
+  - ``compose_mercado_publish_document``（S7-01aa document 级纯入口）：只接受
+    **已确认**或**确认前已校验**（``status=draft`` 且 ``validation.all_ok``）的
+    计划并返回 JSON-safe 文档 dict（不冻结）；供生产 PlanPayloadComposer 在确认前
+    确定性编译整组逐 Listing payload（不伪造 CONFIRMED 计划、不改写计划）。
 - 输出契约以 Mercado v2 Adapter 的真实发布 payload 契约为准（
   ``mercado_ops.adapters.v2.rules.check_item_payload`` + ``tool-src/tests`` 的
   create fixture + 既有上架实测记录）：顶层只含 Adapter/渠道支持的字段
@@ -46,6 +54,8 @@
 - DTO/输入清洗：``invalid_value``。
 - 输入/身份：``invalid_plan`` / ``invalid_mapping`` /
   ``channel_mismatch`` / ``plan_stale`` / ``plan_not_confirmed`` /
+  ``plan_not_composable``（S7-01aa document 入口：状态不在 draft/confirmed）/
+  ``plan_validation_failed``（S7-01aa document 入口：DRAFT 未通过确认前校验）/
   ``schema_unsupported`` / ``mapping_plan_mismatch`` / ``mapping_source_mismatch`` /
   ``mapping_account_mismatch`` / ``mapping_unknown_sku`` / ``mapping_missing_sku`` /
   ``internal_sku_unknown`` / ``internal_sku_unsupported`` /
@@ -561,43 +571,61 @@ def _build_seller_sku_attributes(
 
 
 # ---------------------------------------------------------------------------
+# 计划状态门禁（payload 入口与 document 入口各自冻结语义）
+# ---------------------------------------------------------------------------
+
+
+def _require_confirmed_status(plan: ListingPlan) -> None:
+    """payload 级入口状态门禁：只接受 ``CONFIRMED``（既有语义，保持不变）。"""
+    if plan.status is not ListingPlanStatus.CONFIRMED:
+        raise _invalid_state(
+            "status",
+            "plan_not_confirmed",
+            "payload composition requires a confirmed listing plan",
+        )
+
+
+def _require_document_status(plan: ListingPlan) -> None:
+    """document 级入口状态门禁：``CONFIRMED`` 或「确认前已校验 DRAFT」.
+
+    允许已确认计划（幂等重放）与**确认前已校验**草稿（``validation.all_ok``，确认
+    前确定性编译路径）；其余状态（canceled / blocked_price_changed /
+    partially_canceled）与未通过校验的 DRAFT 一律 fail-closed —— 绝不伪造
+    CONFIRMED 计划绕过领域不变量。
+    """
+    if plan.status is ListingPlanStatus.CONFIRMED:
+        return
+    if plan.status is not ListingPlanStatus.DRAFT:
+        raise _invalid_state(
+            "status",
+            "plan_not_composable",
+            "document composition requires a confirmed plan or a validated draft",
+        )
+    if not plan.validation.all_ok:
+        raise _invalid_state(
+            "validation",
+            "plan_validation_failed",
+            "draft plans must pass every pre-confirmation check before document composition",
+        )
+
+
+# ---------------------------------------------------------------------------
 # 公开入口
 # ---------------------------------------------------------------------------
 
 
-def compose_mercado_publish_payload(
+def _compose_mercado_document_core(
     *,
     plan: ListingPlan,
     picture_mapping: ExternalPictureMapping,
-    variation_combinations: Mapping[str, Sequence[MercadoCombinationValue]] | None = None,
-    internal_sku: str | None = None,
-    frozen_at: datetime | None = None,
-) -> FrozenPayload:
-    """从已确认计划快照 + READY 图片映射确定性编译 Mercado create payload。
+    variation_combinations: Mapping[str, Sequence[MercadoCombinationValue]] | None,
+    internal_sku: str | None,
+    status_gate: Any,
+) -> dict[str, Any]:
+    """共享编译核心：document/payload 两个入口共用的全部校验与字段映射。
 
-    输入只允许冻结/显式确定性数据；输出为 canonical ``FrozenPayload``
-    （schema ``mercado.publish.v1``；字节与哈希由内容计算、重复调用稳定）。
-
-    门禁（任一失败即 fail-closed）：
-
-    - ``plan`` 必须为 ``ListingPlan``、``channel=mercado_libre``、非 stale、
-      ``status=CONFIRMED``、``schema_version=mercado.publish.v1``；
-    - ``picture_mapping`` 的 plan/source/account 身份与计划完全一致，且正好覆盖
-      计划 member 的 SKU；每个 member 图片序列 hero-first、至少 1 hero + 1 detail
-      （compile 层保证；本函数复核数量边界）；
-    - 每个 member 有正整数 CLP 价格、显式 ``publish_quantity``、可用 seller SKU；
-    - 组合方式：
-
-      - ``one_listing_with_variations``：``variation_combinations`` 必须提供并正好
-        覆盖全部 member（每 member 至少一个组合值、attribute_id 不重复）；
-      - ``one_listing_per_sku``：单 item 发布；计划多 member 时必须用
-        ``internal_sku`` 显式选定要编译的 SKU（未提供且多 member → 阻断）。
-
-    产物字段只来自冻结 plan/account snapshot 与显式确定性输入：标题/类目/
-    attributes/listing_type_id（账号配置快照）只来自 plan；价格/数量只来自 plan
-    member 显式值；组合值只来自 ``variation_combinations``；图片只来自 mapping 的
-    READY 外部 picture id。不包含 description（create item 文档无此字段，实测经
-    独立 description 资源维护）、warranty、shipping 等未支持字段。
+    ``status_gate`` 由各入口注入（payload = 只接受 CONFIRMED；document = 已确认
+    或确认前已校验 DRAFT）；其余门禁与字段映射两边完全一致（不复制 payload 逻辑）。
     """
     if not isinstance(plan, ListingPlan):
         raise _invalid("plan", "invalid_plan", "plan must be a ListingPlan")
@@ -613,12 +641,7 @@ def compose_mercado_publish_payload(
         raise _invalid_state(
             "stale", "plan_stale", "stale plans cannot be composed into a publish payload"
         )
-    if plan.status is not ListingPlanStatus.CONFIRMED:
-        raise _invalid_state(
-            "status",
-            "plan_not_confirmed",
-            "payload composition requires a confirmed listing plan",
-        )
+    status_gate(plan)
     if plan.schema_version != MERCADO_PUBLISH_SCHEMA_VERSION:
         raise _invalid_state(
             "schema_version",
@@ -716,6 +739,74 @@ def compose_mercado_publish_payload(
         )
 
     _verify_sendable_create(document)
+    return document
+
+
+def compose_mercado_publish_document(
+    *,
+    plan: ListingPlan,
+    picture_mapping: ExternalPictureMapping,
+    variation_combinations: Mapping[str, Sequence[MercadoCombinationValue]] | None = None,
+    internal_sku: str | None = None,
+) -> dict[str, Any]:
+    """document 级纯入口：从**已确认或确认前已校验 DRAFT** 计划确定性编译文档。
+
+    与 ``compose_mercado_publish_payload`` 共享同一内部编译核心与字段映射（不复制
+    payload 逻辑）：只增加「已确认或已校验 DRAFT」状态语义，返回 JSON-safe 文档
+    dict（不冻结、不带 ``frozen_at``）。其余门禁（mapping 身份/覆盖、member 数据
+    纪律、combos、发送性镜像）与 payload 入口完全一致 —— 失败一律 fail-closed，
+    绝不返回半成品。
+    """
+    return _compose_mercado_document_core(
+        plan=plan,
+        picture_mapping=picture_mapping,
+        variation_combinations=variation_combinations,
+        internal_sku=internal_sku,
+        status_gate=_require_document_status,
+    )
+
+
+def compose_mercado_publish_payload(
+    *,
+    plan: ListingPlan,
+    picture_mapping: ExternalPictureMapping,
+    variation_combinations: Mapping[str, Sequence[MercadoCombinationValue]] | None = None,
+    internal_sku: str | None = None,
+    frozen_at: datetime | None = None,
+) -> FrozenPayload:
+    """从已确认计划快照 + READY 图片映射确定性编译 Mercado create payload。
+
+    输入只允许冻结/显式确定性数据；输出为 canonical ``FrozenPayload``
+    （schema ``mercado.publish.v1``；字节与哈希由内容计算、重复调用稳定）。
+
+    门禁（任一失败即 fail-closed）：
+
+    - ``plan`` 必须为 ``ListingPlan``、``channel=mercado_libre``、非 stale、
+      ``status=CONFIRMED``、``schema_version=mercado.publish.v1``；
+    - ``picture_mapping`` 的 plan/source/account 身份与计划完全一致，且正好覆盖
+      计划 member 的 SKU；每个 member 图片序列 hero-first、至少 1 hero + 1 detail
+      （compile 层保证；本函数复核数量边界）；
+    - 每个 member 有正整数 CLP 价格、显式 ``publish_quantity``、可用 seller SKU；
+    - 组合方式：
+
+      - ``one_listing_with_variations``：``variation_combinations`` 必须提供并正好
+        覆盖全部 member（每 member 至少一个组合值、attribute_id 不重复）；
+      - ``one_listing_per_sku``：单 item 发布；计划多 member 时必须用
+        ``internal_sku`` 显式选定要编译的 SKU（未提供且多 member → 阻断）。
+
+    产物字段只来自冻结 plan/account snapshot 与显式确定性输入：标题/类目/
+    attributes/listing_type_id（账号配置快照）只来自 plan；价格/数量只来自 plan
+    member 显式值；组合值只来自 ``variation_combinations``；图片只来自 mapping 的
+    READY 外部 picture id。不包含 description（create item 文档无此字段，实测经
+    独立 description 资源维护）、warranty、shipping 等未支持字段。
+    """
+    document = _compose_mercado_document_core(
+        plan=plan,
+        picture_mapping=picture_mapping,
+        variation_combinations=variation_combinations,
+        internal_sku=internal_sku,
+        status_gate=_require_confirmed_status,
+    )
     return freeze_payload(
         document,
         payload_schema_version=MERCADO_PUBLISH_SCHEMA_VERSION,
@@ -819,5 +910,6 @@ def _compose_single_item(
 __all__ = [
     "MERCADO_PUBLISH_SCHEMA_VERSION",
     "MercadoCombinationValue",
+    "compose_mercado_publish_document",
     "compose_mercado_publish_payload",
 ]

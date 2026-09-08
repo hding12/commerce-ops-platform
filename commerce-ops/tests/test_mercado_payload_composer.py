@@ -37,6 +37,7 @@ import commerce_ops.application.channel as ch
 from commerce_ops.adapters.channel.mercado_payload import (
     MERCADO_PUBLISH_SCHEMA_VERSION,
     MercadoCombinationValue,
+    compose_mercado_publish_document,
     compose_mercado_publish_payload,
 )
 from commerce_ops.application.contracts.errors import (
@@ -232,6 +233,7 @@ def test_composer_public_exports() -> None:
     assert module.__all__ == [
         "MERCADO_PUBLISH_SCHEMA_VERSION",
         "MercadoCombinationValue",
+        "compose_mercado_publish_document",
         "compose_mercado_publish_payload",
     ]
     assert MERCADO_PUBLISH_SCHEMA_VERSION == "mercado.publish.v1"
@@ -967,3 +969,118 @@ def test_compose_result_is_sendable_through_real_v2_adapter_rules() -> None:
         )
     )
     assert adapter_failures(single) == []
+
+
+# ---------------------------------------------------------------------------
+# 8. document 级纯入口（S7-01aa）：确认前已校验 DRAFT / 门禁不变式
+# ---------------------------------------------------------------------------
+
+
+def test_document_entry_compiles_validated_draft_without_mutating_plan() -> None:
+    """已通过确认前校验的 DRAFT → document dict；冻结结果与 CONFIRMED 入口逐字节一致。"""
+    draft = make_plan("sku-a", "sku-b")  # make_plan 默认 validation all_ok
+    picture_mapping = mapping(draft)
+    variation_combinations = combos("sku-a", "sku-b")
+    document = compose_mercado_publish_document(
+        plan=draft,
+        picture_mapping=picture_mapping,
+        variation_combinations=variation_combinations,
+    )
+    assert isinstance(document, dict)
+    # compose 不修改计划：仍为 DRAFT、无冻结 payload、成员/内容不变。
+    assert draft.status is ch.ListingPlanStatus.DRAFT
+    assert draft.frozen_payload is None
+    assert draft.validation is not None and draft.validation.all_ok
+    # document 严格 canonical 冻结 == 同输入 CONFIRMED payload 入口输出（逐字节）。
+    refrozen = ch.freeze_payload(
+        document,
+        payload_schema_version=MERCADO_PUBLISH_SCHEMA_VERSION,
+        frozen_at=t(10),
+    )
+    confirmed_result = compose(
+        confirmed(make_plan("sku-a", "sku-b")),
+        picture_mapping=picture_mapping,
+        variation_combinations=variation_combinations,
+    )
+    assert refrozen.payload_bytes == confirmed_result.payload_bytes
+    assert adapter_failures(refrozen) == []
+
+
+def test_document_entry_requires_pre_confirmation_validation() -> None:
+    """DRAFT 未通过确认前校验 → 稳定阻断（不伪造 CONFIRMED 绕过领域不变量）。"""
+    unvalidated = make_plan(
+        "sku-a", "sku-b", validation=ch.PlanValidation()
+    )
+    with pytest.raises(InvalidStateError) as exc:
+        compose_mercado_publish_document(
+            plan=unvalidated,
+            picture_mapping=mapping(unvalidated),
+            variation_combinations=combos("sku-a", "sku-b"),
+        )
+    assert reason_of(exc.value) == "plan_validation_failed"
+    failed = make_plan(
+        "sku-a",
+        "sku-b",
+        validation=ch.PlanValidation(
+            checks=(ch.PlanCheck(check="final_preflight", ok=False, checked_at=t(1)),)
+        ),
+    )
+    with pytest.raises(InvalidStateError) as exc:
+        compose_mercado_publish_document(
+            plan=failed,
+            picture_mapping=mapping(failed),
+            variation_combinations=combos("sku-a", "sku-b"),
+        )
+    assert reason_of(exc.value) == "plan_validation_failed"
+    # 同一已校验 DRAFT 在 payload 级入口仍然按既有语义拒绝（CONFIRMED 门禁不变）。
+    draft = make_plan("sku-a", "sku-b")
+    with pytest.raises(InvalidStateError) as exc:
+        compose_mercado_publish_payload(
+            plan=draft,
+            picture_mapping=mapping(draft),
+            variation_combinations=combos("sku-a", "sku-b"),
+        )
+    assert reason_of(exc.value) == "plan_not_confirmed"
+
+
+def test_document_entry_rejects_non_draft_confirmed_states() -> None:
+    confirmed_plan = confirmed(make_plan("sku-a", "sku-b"))
+    canceled = confirmed_plan.cancel(reason="duplicate", by="alice", at=t(3))
+    with pytest.raises(InvalidStateError) as exc:
+        compose_mercado_publish_document(
+            plan=canceled,
+            picture_mapping=mapping(canceled),
+            variation_combinations=combos("sku-a", "sku-b"),
+        )
+    assert reason_of(exc.value) == "plan_not_composable"
+    blocked = confirmed_plan.mark_blocked_price_changed(at=t(3))
+    with pytest.raises(InvalidStateError) as exc:
+        compose_mercado_publish_document(
+            plan=blocked,
+            picture_mapping=mapping(blocked),
+            variation_combinations=combos("sku-a", "sku-b"),
+        )
+    assert reason_of(exc.value) == "plan_not_composable"
+    partial = confirmed_plan.cancel(reason="partial", by="alice", at=t(3), partial=True)
+    with pytest.raises(InvalidStateError) as exc:
+        compose_mercado_publish_document(
+            plan=partial,
+            picture_mapping=mapping(partial),
+            variation_combinations=combos("sku-a", "sku-b"),
+        )
+    assert reason_of(exc.value) == "plan_not_composable"
+
+
+def test_document_entry_combos_extra_sku_fails_closed() -> None:
+    """组合输入引用计划外 SKU（额外 SKU）→ 稳定阻断，不回显值。"""
+    plan = make_plan("sku-a", "sku-b")
+    extra = {"sku-a": combos_for(("COLOR", "Rojo")), "sku-zz": combos_for(("COLOR", "Raro"))}
+    with pytest.raises(InvalidStateError) as exc:
+        compose_mercado_publish_document(
+            plan=plan,
+            picture_mapping=mapping(plan),
+            variation_combinations=extra,  # type: ignore[arg-type]
+        )
+    assert reason_of(exc.value) == "combos_unknown_sku"
+    text = json.dumps(exc.value.to_public())
+    assert "sku-zz" not in text and "Raro" not in text

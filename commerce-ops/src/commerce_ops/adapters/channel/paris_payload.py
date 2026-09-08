@@ -2,12 +2,27 @@
 
 定位与输入纪律（V2 13.1「确认即冻结」的发布侧编译边界）：
 
-- 本模块是**纯内存、确定性**的 publish payload 编译层：只消费一个已经确认的
-  ListingPlan 冻结快照（``status=confirmed``、``channel=paris``、非 stale）与其
-  成员**显式冻结**的 CLP 正整数价格 / ``publish_quantity`` / seller SKU，输出
-  Paris v2 Adapter 可直接发送（``POST /v2/products``）的 canonical
-  ``FrozenPayload``。**不联网、不上传、不实时重读商品、不读 Repository / Files /
-  SQLite / 渠道 SDK**；AI 无入口，价格/库存只来自计划成员显式字段。
+- 本模块是**纯内存、确定性**的 publish payload 编译层：只消费一个 ListingPlan
+  冻结快照（``channel=paris``、非 stale）与其成员**显式冻结**的 CLP 正整数价格 /
+  ``publish_quantity`` / seller SKU，输出 Paris v2 Adapter 可直接发送
+  （``POST /v2/products``）的文档。**不联网、不上传、不实时重读商品、不读
+  Repository / Files / SQLite / 渠道 SDK**；AI 无入口，价格/库存只来自计划成员
+  显式字段。
+- 两个公开入口（共享同一 ``_read_plan_snapshot`` / ``_compose_document`` 内部
+  编译核心与字段映射，禁止在调用侧复制 payload 逻辑）：
+
+  - ``compose_paris_publish_payload``（既有，语义不变）：只接受 ``confirmed``
+    计划并返回 canonical ``FrozenPayload``（schema ``paris.publish.v1``）。
+  - ``compose_paris_publish_document``（document 级纯入口）：只接受**已确认**或
+    **确认前已校验**（``status=draft`` 且 ``validation.all_ok``）的计划并返回
+    JSON-safe 文档 dict（不冻结）；供生产 PlanPayloadComposer 在确认前确定性编译
+    整组逐 Listing payload（不伪造 CONFIRMED 计划、不改写计划）。
+- 逐 Listing 文档裁剪（S7-01aa）：``compose_paris_publish_document`` 的
+  ``internal_sku`` 可选参数把文档裁剪为**该 member 的独立建品文档**（product 仍
+  来自计划冻结 content，variants/prices/medias 只含该 member）——只用于
+  ``one_listing_per_sku`` 模式；``one_listing_with_variations`` 模式必须省略
+  （单 Listing 语义整组一份文档）。既有整组文档语义（两模式省略 ``internal_sku``
+  时输出全部 member）保持不变。
 - 输入按与 ``ListingPlan`` 同名字段的**只读视图**读取（duck typing；不修改输入，
   兼容平台具体 DTO 与测试/迁移快照），并在编译前对计划身份/状态与成员数据纪律
   做完整校验——任何缺失、漂移或不支持组合 **fail-closed**（抛稳定
@@ -64,7 +79,11 @@
 
 - 计划身份/状态（``InvalidStateError``）：``plan_not_confirmed`` /
   ``plan_stale`` / ``plan_channel_mismatch`` / ``unsupported_schema`` /
-  ``unsupported_mode``。
+  ``unsupported_mode`` / ``plan_not_composable``（S7-01aa document 入口：状态
+  不在 draft/confirmed）/
+  ``plan_validation_failed``（S7-01aa document 入口：DRAFT 未通过确认前校验）/
+  ``internal_sku_unsupported``（S7-01aa：变体组合模式不接受单 SKU 裁剪）/
+  ``internal_sku_unknown``（S7-01aa：裁剪 SKU 不在计划 member 内）。
 - 计划/成员输入（``InvalidArgumentError``）：``invalid_plan`` /
   ``invalid_content`` / ``empty`` / ``invalid_member`` / ``invalid_token`` /
   ``duplicate_sku`` / ``invalid_price_clp`` / ``invalid_publish_quantity`` /
@@ -249,25 +268,22 @@ def _read_member_discipline(member: object) -> tuple[str, str, int, int]:
     return internal_sku, effective, price, quantity
 
 
-def _read_plan_snapshot(plan: object) -> dict[str, Any]:
+def _read_plan_snapshot(plan: object, *, status_gate: Any) -> dict[str, Any]:
     """读取并校验一个 ListingPlan 冻结快照（状态/身份/组合/内容/成员纪律）。
 
     只读视图读取：兼容平台具体 ``ListingPlan`` DTO、只读 Protocol 视图与经仓库
     重建的冻结快照；任何字段缺失、状态不允许或成员纪律违反都 fail-closed。
+    ``status_gate`` 由入口注入（payload = 只接受 confirmed；document = 已确认或
+    确认前已校验 DRAFT）。
     """
     if plan is None or not hasattr(plan, "members"):
         raise _invalid("plan", "invalid_plan", "plan must be a listing plan snapshot")
-    # 状态/身份门禁（只接受已确认、非 stale、paris、paris.publish.v1 计划）。
+    # 状态门禁（先 stale 后状态，与既有顺序一致）：payload 入口只接受已确认计划；
+    # document 入口接受已确认或确认前已校验 DRAFT。
     stale = getattr(plan, "stale", False)
     if stale:
         raise _state("stale", "plan_stale", "stale plans cannot be published")
-    status = _token_value(getattr(plan, "status", None))
-    if status != "confirmed":
-        raise _state(
-            "status",
-            "plan_not_confirmed",
-            "payload composition requires a confirmed plan",
-        )
+    status_gate(plan)
     if _channel_token(getattr(plan, "channel", None)) != "paris":
         raise _state(
             "channel",
@@ -288,6 +304,7 @@ def _read_plan_snapshot(plan: object) -> dict[str, Any]:
             "unsupported_mode",
             "the plan listing mode is not supported for paris publish",
         )
+    assert mode is not None
     plan_id = _required_token(
         getattr(plan, "plan_id", None), field="plan_id", message="the plan requires an id"
     )
@@ -359,6 +376,7 @@ def _read_plan_snapshot(plan: object) -> dict[str, Any]:
         "plan_id": plan_id,
         "channel_account_key": account,
         "source_revision_id": source_revision,
+        "mode": mode,
         "category_id": category_id,
         "title": title_text,
         "description": description_text,
@@ -421,6 +439,43 @@ def _read_picture_mapping(mapping: object) -> dict[str, tuple[str, ...]]:
     return result
 
 
+def _require_confirmed_duck(plan: object) -> None:
+    """payload 级入口状态门禁（duck）：只接受 ``confirmed``（既有语义不变）。"""
+    status = _token_value(getattr(plan, "status", None))
+    if status != "confirmed":
+        raise _state(
+            "status",
+            "plan_not_confirmed",
+            "payload composition requires a confirmed plan",
+        )
+
+
+def _require_composable_duck(plan: object) -> None:
+    """document 级入口状态门禁（duck）：``confirmed`` 或「确认前已校验 DRAFT」.
+
+    允许已确认计划（幂等重放）与**确认前已校验**草稿（``validation.all_ok``，确认
+    前确定性编译路径）；其余状态（canceled / blocked_price_changed /
+    partially_canceled）与未通过校验的 DRAFT 一律 fail-closed —— 绝不伪造
+    CONFIRMED 计划绕过领域不变量。
+    """
+    status = _token_value(getattr(plan, "status", None))
+    if status == "confirmed":
+        return
+    if status != "draft":
+        raise _state(
+            "status",
+            "plan_not_composable",
+            "document composition requires a confirmed plan or a validated draft",
+        )
+    validation = getattr(plan, "validation", None)
+    if not getattr(validation, "all_ok", False):
+        raise _state(
+            "validation",
+            "plan_validation_failed",
+            "draft plans must pass every pre-confirmation check before document composition",
+        )
+
+
 # ---------------------------------------------------------------------------
 # 编译入口
 # ---------------------------------------------------------------------------
@@ -430,9 +485,16 @@ def _compose_document(
     *,
     plan: object,
     picture_mapping: object | None,
+    internal_sku: str | None = None,
+    status_gate: Any = _require_confirmed_duck,
 ) -> dict[str, Any]:
-    """编译 Paris publish 载荷文档（纯内存；失败抛稳定 CommerceOpsError）。"""
-    snapshot = _read_plan_snapshot(plan)
+    """编译 Paris publish 载荷文档（纯内存；失败抛稳定 CommerceOpsError）。
+
+    ``status_gate`` 由入口注入（payload = 只接受 confirmed；document = 已确认或
+    确认前已校验 DRAFT）；``internal_sku`` 非 None 时把文档裁剪为该 member 的独立
+    建品文档（只允许 ``one_listing_per_sku`` 模式）。
+    """
+    snapshot = _read_plan_snapshot(plan, status_gate=status_gate)
     media_by_sku: dict[str, tuple[str, ...]] | None = None
     if picture_mapping is not None:
         pictures_by_sku = _read_picture_mapping(picture_mapping)
@@ -491,13 +553,40 @@ def _compose_document(
             {"id": key, "value": attributes[key]} for key in sorted(attributes)
         ]
 
+    # 逐 Listing 裁剪：``internal_sku`` 只允许在 per-sku 模式引用计划内 member；
+    # 缺省时保持既有整组文档语义（全部 member 作为 variants/prices）。
+    selected: list[tuple[str, str, int, int]] = []
+    if internal_sku is not None:
+        if snapshot["mode"] != "one_listing_per_sku":
+            raise _state(
+                "internal_sku",
+                "internal_sku_unsupported",
+                "single-sku scoping requires a one_listing_per_sku plan",
+            )
+        cleaned = _token_value(internal_sku)
+        if cleaned is None:
+            raise _state(
+                "internal_sku",
+                "internal_sku_unknown",
+                "internal_sku must be an identity token",
+            )
+        selected = [member for member in snapshot["members"] if member[0] == cleaned]
+        if not selected:
+            raise _state(
+                "internal_sku",
+                "internal_sku_unknown",
+                "internal_sku does not belong to the plan members",
+            )
+    else:
+        selected = list(snapshot["members"])
+
     variants: list[dict[str, Any]] = []
     prices: list[dict[str, Any]] = []
-    for internal_sku, effective, price, _quantity in snapshot["members"]:
+    for internal_sku_value, effective, price, _quantity in selected:
         medias: list[dict[str, Any]] = []
         if media_by_sku is not None:
             # 覆盖校验保证每个 member 都在映射中；顺序 = 映射内 hero-first 顺序。
-            for position, src in enumerate(media_by_sku[internal_sku], start=1):
+            for position, src in enumerate(media_by_sku[internal_sku_value], start=1):
                 medias.append({"position": position, "src": src})
         variants.append({"sellerSku": effective, "medias": medias})
         prices.append({"value": price, "type": "base", "storePrice": ""})
@@ -513,22 +602,32 @@ def compose_paris_publish_document(
     *,
     plan: object,
     picture_mapping: object | None = None,
+    internal_sku: str | None = None,
 ) -> dict[str, Any]:
-    """从已确认 Paris ListingPlan 冻结快照确定性编译 publish 载荷**文档**。
+    """document 级纯入口：从**已确认或确认前已校验 DRAFT** Paris 计划编译文档。
 
-    - ``plan``：``status=confirmed``、``channel=paris``、非 stale、schema
-      ``paris.publish.v1`` 的计划快照（只读视图/平台 DTO）。
+    - ``plan``：``channel=paris``、非 stale 的计划快照（只读视图/平台 DTO）；状态
+      只接受 ``confirmed`` 或 ``status=draft`` 且 ``validation.all_ok``（确认前已
+      校验）；其余状态/未通过校验的 DRAFT 一律 fail-closed。
     - ``picture_mapping``：可选 READY 媒体映射（``pictures_by_sku`` 值为 Paris
       upload-temp 返回的绝对 HTTPS 媒体 URL、成员内 hero-first 有序）。提供时先
       通过 plan/source/account 身份与 SKU 覆盖绑定校验，再按计划 member 顺序把
       每成员引用编译为 ``medias``（position 从 1 连续递增、src = 对应 URL，
       query 原样保留）；任何非法/不安全 URL fail-closed（不回显被拒值）。不提供
       时沿用无图输出（``medias: []``，仅限确认链显式无图的 schema 兼容）。
+    - ``internal_sku``：可选裁剪为单 member 独立建品文档（只允许
+      ``one_listing_per_sku`` 模式引用计划内 member；变体组合模式与计划外 SKU
+      一律阻断）。缺省 = 整组文档（全部 member）。
     - 返回 JSON 安全 dict（仅 dict/list/str/int/bool/None；随后由调用方或
       ``compose_paris_publish_payload`` 严格 canonical 冻结）。任何失败抛稳定
       ``CommerceOpsError``，不返回部分载荷。
     """
-    return _compose_document(plan=plan, picture_mapping=picture_mapping)
+    return _compose_document(
+        plan=plan,
+        picture_mapping=picture_mapping,
+        internal_sku=internal_sku,
+        status_gate=_require_composable_duck,
+    )
 
 
 def compose_paris_publish_payload(
@@ -543,7 +642,11 @@ def compose_paris_publish_payload(
     相同 ``payload_sha256``（幂等；``frozen_at`` 只影响冻结时间元数据）。失败
     抛稳定 ``CommerceOpsError``（同 ``compose_paris_publish_document``）。
     """
-    document = _compose_document(plan=plan, picture_mapping=picture_mapping)
+    document = _compose_document(
+        plan=plan,
+        picture_mapping=picture_mapping,
+        status_gate=_require_confirmed_duck,
+    )
     return freeze_payload(
         document,
         payload_schema_version=SCHEMA_PARIS_PUBLISH,

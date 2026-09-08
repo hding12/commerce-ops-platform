@@ -30,6 +30,14 @@
   不引入 Web / CLI / 网络 / 凭证读取。本模块只依赖平台纯合同层（channel /
   media.hero / contracts）与标准库，顶层不导入任何渠道包。
 
+- ``production_payload``（S7-01aa）：生产 PlanPayloadComposer 与只读媒体检查
+  Port（``MediaPreparationInspector``）——从已通过确认前校验的 DRAFT（或已确认）
+  ListingPlan + 只读 READY 媒体映射确定性编译整组逐 Listing payload
+  （``ComposedPlanPayloads``）；复用既有 Mercado/Paris composer 的 document 级
+  纯入口（不复制字段映射），不修改计划、不写库、不上传、不读凭证、不访问网络。
+  本模块只依赖平台纯合同层、标准库与同包两个 composer 模块（同样只依赖纯合同），
+  顶层不导入任何渠道包。
+
 每渠道的接线子模块（``mercado.py`` / ``paris.py``）只做「导入渠道包并注册其真实
 异常类型 + 固定渠道 token」的最小装配，不包含业务规则；本包 ``__init__`` 刻意不
 导入接线子模块，避免在渠道包缺失时拖垮本包导入。
@@ -49,6 +57,10 @@ from .bridge import (
     ChannelBridgeTransportError,
 )
 from .credential_injection import MercadoStringTokenProvider, build_paris_session
+from .production_payload import (
+    MediaPreparationInspector,
+    ProductionPlanPayloadComposer,
+)
 from .production_support import (
     ChannelAccountReader,
     ChannelAccountSource,
@@ -78,4 +90,7 @@ __all__ = [
     "ProductCoreHeroSelectionChecker",
     "SkuAssignmentSource",
     "HeroVersionSource",
+    # S7-01aa 生产 PlanPayloadComposer
+    "MediaPreparationInspector",
+    "ProductionPlanPayloadComposer",
 ]
