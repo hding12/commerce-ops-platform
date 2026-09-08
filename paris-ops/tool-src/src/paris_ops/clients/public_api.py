@@ -27,15 +27,57 @@ from paris_ops.runtime.env import (
 
 
 class PublicApiClient:
-    """Client for Paris Public Developers API."""
+    """Client for Paris Public Developers API.
 
-    def __init__(self, store: str, save_raw_dir: Optional[str] = None):
-        self.store = store
-        self.base_url = get_paris_base_url(store)
-        self.api_key = get_paris_api_key(store)
+    两种互斥构造模式（二选一，混用或缺字段即报错）：
+
+    - 旧 store 模式（既有 CLI）：``PublicApiClient(store)`` —— ``store`` 必填，
+      base_url/api_key 从旧 store credentials env 解析（``paris_ops.runtime.env``）。
+    - V2 显式注入：``PublicApiClient(base_url=..., api_key=...)`` —— 不触发
+      runtime.env，base_url 与 api_key 由组合根注入（凭据来自 V2 secrets root）。
+    """
+
+    def __init__(
+        self,
+        store: Optional[str] = None,
+        *,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        save_raw_dir: Optional[str] = None,
+    ):
+        if store is not None and (base_url is not None or api_key is not None):
+            raise ValueError(
+                "PublicApiClient: store 模式与显式 base_url/api_key 注入不能混用；"
+                "要么 PublicApiClient(store=...)，要么 PublicApiClient(base_url=..., api_key=...)。"
+            )
+        if store is None:
+            missing = [
+                name
+                for name, value in (("base_url", base_url), ("api_key", api_key))
+                if value is None or not str(value).strip()
+            ]
+            if missing:
+                raise ValueError(
+                    "PublicApiClient: 未提供 store 时，显式注入必须同时给出 base_url 与 "
+                    f"api_key；缺少: {', '.join(missing)}"
+                )
+            self.store = None
+            self.base_url = str(base_url)
+            self.api_key = str(api_key)
+        else:
+            self.store = store
+            # 旧 store 模式：凭据从 store credentials env 文件解析。
+            self.base_url = get_paris_base_url(store)
+            self.api_key = get_paris_api_key(store)
         self._save_raw_dir = save_raw_dir
         self._http: Optional[HttpClient] = None
         self._token: Optional[str] = None
+
+    def __repr__(self) -> str:
+        """Debug 表示不含 api key / Authorization 值。"""
+        if self.store:
+            return f"<PublicApiClient store={self.store!r} base_url={self.base_url!r}>"
+        return f"<PublicApiClient base_url={self.base_url!r}>"
 
     @property
     def http(self) -> HttpClient:

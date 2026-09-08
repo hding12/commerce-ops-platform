@@ -20,18 +20,62 @@ from paris_ops.clients.http import ApiResult, HttpClient
 from paris_ops.runtime.env import (
     get_pim_bff_apikey,
     get_pim_bff_base_url,
-    get_paris_api_key,
-    get_paris_base_url,
 )
+
+# 请求快照/raw capture 时不得落盘的敏感 header 名（值即凭据）。
+_SENSITIVE_HEADER_KEYS = frozenset({"authorization", "apikey", "x-api-key"})
 
 
 class PimBffClient:
-    """Client for Paris PIM BFF (seller-center) API."""
+    """Client for Paris PIM BFF (seller-center) API.
 
-    def __init__(self, store: str, seller_id: Optional[str] = None, save_raw_dir: Optional[str] = None, http_timeout: int = 30):
-        self.store = store
-        self.base_url = get_pim_bff_base_url(store)
-        self.pim_apikey = get_pim_bff_apikey(store)
+    两种互斥构造模式（二选一，混用或缺字段即报错）：
+
+    - 旧 store 模式（既有 CLI）：``PimBffClient(store, seller_id=...)`` ——
+      ``store`` 必填，base_url / PIM BFF apikey 从旧 store credentials env 解析
+      （``PARIS_PIM_BFF_BASE_URL`` 可覆盖默认端点；``PARIS_PIM_BFF_API_KEY``
+      必填）。
+    - V2 显式注入：``PimBffClient(base_url=..., api_key=...)`` —— 不触发
+      runtime.env，base_url 与 PIM BFF apikey（发送到 ``apikey`` header）由组合
+      根注入；bearer access token 仍通过 ``set_token()`` 提供。
+
+    ``api_key`` 即 PIM BFF apikey；源码不包含任何固定凭证值。
+    """
+
+    def __init__(
+        self,
+        store: Optional[str] = None,
+        *,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        seller_id: Optional[str] = None,
+        save_raw_dir: Optional[str] = None,
+        http_timeout: int = 30,
+    ):
+        if store is not None and (base_url is not None or api_key is not None):
+            raise ValueError(
+                "PimBffClient: store 模式与显式 base_url/api_key 注入不能混用；"
+                "要么 PimBffClient(store=...)，要么 PimBffClient(base_url=..., api_key=...)。"
+            )
+        if store is None:
+            missing = [
+                name
+                for name, value in (("base_url", base_url), ("api_key", api_key))
+                if value is None or not str(value).strip()
+            ]
+            if missing:
+                raise ValueError(
+                    "PimBffClient: 未提供 store 时，显式注入必须同时给出 base_url 与 "
+                    f"api_key；缺少: {', '.join(missing)}"
+                )
+            self.store = None
+            self.base_url = str(base_url)
+            self.pim_apikey = str(api_key)
+        else:
+            self.store = store
+            # 旧 store 模式：凭据从 store credentials env 文件解析。
+            self.base_url = get_pim_bff_base_url(store)
+            self.pim_apikey = get_pim_bff_apikey(store)
         self._save_raw_dir = save_raw_dir
         self._http_timeout = http_timeout
         self._http: Optional[HttpClient] = None
@@ -40,6 +84,29 @@ class PimBffClient:
 
         # We also need the public API client for initial auth
         self._public_token: Optional[str] = None
+
+    def __repr__(self) -> str:
+        """Debug 表示不含 PIM BFF apikey / Authorization 值。"""
+        if self.store:
+            return f"<PimBffClient store={self.store!r} base_url={self.base_url!r}>"
+        return f"<PimBffClient base_url={self.base_url!r}>"
+
+    def _scrub_result(self, result: ApiResult) -> ApiResult:
+        """把凭据 header 值从返回结果的请求快照中剔除。
+
+        Transport 层只剔除 ``authorization``；PIM BFF 的 ``apikey``（即
+        ``self.pim_apikey``）也属于凭据，必须由本 client 在结果向上返回前清除，
+        保证 ApiResult/repr/save_raw 等表面不输出 API key 或 Authorization 值。
+        """
+        info = result.request_info
+        headers = info.get("headers") if isinstance(info, dict) else None
+        if isinstance(headers, dict):
+            info["headers"] = {
+                key: value
+                for key, value in headers.items()
+                if key.lower() not in _SENSITIVE_HEADER_KEYS
+            }
+        return result
 
     @property
     def http(self) -> HttpClient:
@@ -91,10 +158,11 @@ class PimBffClient:
         - offset=0
         """
         qs = _build_query_string(params or {})
-        return self.http.get(
+        result = self.http.get(
             f"/api/products/search{qs}",
             headers=self._headers(),
         )
+        return self._scrub_result(result)
 
     def get_product_search_by_sku(
         self,
@@ -155,11 +223,12 @@ class PimBffClient:
         headers = self._headers({
             "Content-Type": f"multipart/form-data; boundary={boundary}",
         })
-        return self.http.post(
+        result = self.http.post(
             "/api/medias/upload-temp",
             headers=headers,
             body=body,
         )
+        return self._scrub_result(result)
 
     # ── PATCH product (BFF) ──────────────────────────────────────────
 
@@ -173,11 +242,12 @@ class PimBffClient:
         Returns:
             ApiResult — note that HTTP 200 may mask business errors
         """
-        return self.http.patch(
+        result = self.http.patch(
             f"/api/products/{product_id}",
             headers=self._headers(),
             body=payload,
         )
+        return self._scrub_result(result)
 
     # ── Attribute options ─────────────────────────────────────────────
 
@@ -188,10 +258,11 @@ class PimBffClient:
     ) -> ApiResult:
         """GET /api/attribute-options/attribute/{attributeId}?q={query}"""
         qs = f"?q={query}" if query else ""
-        return self.http.get(
+        result = self.http.get(
             f"/api/attribute-options/attribute/{attribute_id}{qs}",
             headers=self._headers(),
         )
+        return self._scrub_result(result)
 
 
 def _build_query_string(params: dict[str, str]) -> str:
