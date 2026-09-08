@@ -5,9 +5,8 @@
 - 默认注册绑定真实组合：backup create 的默认 ``create_service`` 为真实惰性
   Runtime 适配；restore 的默认 ``restore_service`` 每次实际执行按显式
   ``target_data_root`` 的真实父目录 + basename 动态构造**专用** ``GlobalWriteLock``
-  （``<parent>/.restore-lock-<basename>``）；migration 的默认 executor 工厂为
-  **精确 blocker**（reason ``executor_unavailable``；``migration_executor_blockers()``
-  暴露已核实缺失的生产 Port 符号）。
+  （``<parent>/.restore-lock-<basename>``）；migration 的默认 executor 工厂对
+  每个显式目标装配**真实目标专用执行器**（不再有 blocker）。
 - 帮助零副作用 / 默认注册集合 / 显式注入兼容沿用 ``test_cli_default_registration``
   （本文件只补真实动作面，不重复帮助用例）。
 - 默认 backup create 最小真实链路：临时数据根经 ``bootstrap.initialize_runtime``
@@ -18,8 +17,13 @@
   （目标 db 目录无锁文件：不打开/初始化目标 Runtime、不复用源 Runtime 锁）；
   同目标重放 → ``already_restored``（幂等零写）；restore 不读取 env（env 指向
   不存在的 sentinel 根仍成功）。
-- 默认 migration：dry-run 真实纯只读（合成双商品源 fixture：重复执行字节一致、
-  零写源/目标）；verify 缺目标根为受控只读错误（真实内核）；apply 走精确 blocker。
+- 默认 migration：工厂/执行器**构造零副作用**（不读 env、不创建目标）；apply /
+  report 对每个显式目标做真实只读三审（只放行新空或既有合法 V2；落后/未知/
+  损坏/写启用目标 fail-closed）后装配真实 ``ProductV1MigrationApplyService``；
+  dry-run 真实纯只读；最小链路：dry-run → apply（completed）→ 同目标重放
+  （already_migrated 同 run_id）→ verify（verified）→ 双目标 report（同一执行器
+  组合）。真实 ``MigrationTargetReadOnlyPreconditionChecker`` 在写启用目标上按
+  内核 token 阻断。
 - 错误面不回显路径/正文/异常 repr；不触碰正式 workspace/secrets/state/.env；
   不调用网络；不执行生产写。
 """
@@ -27,6 +31,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as _dt
 import functools
 import io
 import json
@@ -115,7 +120,7 @@ def _default_backup_create(
 # --------------------------------------------------------------------------- #
 
 
-def test_default_registration_binds_real_maintenance_composition() -> None:
+def test_default_registration_binds_real_maintenance_composition(tmp_path: Path) -> None:
     registrar = register_default_commands(Registrar())
     commands = {command.name: command for command in registrar.commands}
     backup_handler = commands["backup"].handler
@@ -132,13 +137,16 @@ def test_default_registration_binds_real_maintenance_composition() -> None:
     assert isinstance(
         restore_handler.keywords["restore_service"], maintenance.DefaultRestoreService
     )
-    # migration：默认 executor 工厂绑定（精确 blocker，见工厂调用测试）。
+    # migration：默认 executor 工厂绑定（真实目标专用组合，见后续真实链路测试）。
     assert isinstance(migration_handler, functools.partial)
     factory = migration_handler.keywords["executor_factory"]
     assert callable(factory)
-    with pytest.raises(ConfigurationError) as excinfo:
-        factory("/irrelevant/absolute/target")
-    assert excinfo.value.details.get("reason") == "executor_unavailable"
+    # 对尚不存在的新空绝对目标：工厂放行并绑定目标真实路径（零创建）。
+    target = Path(os.path.realpath(tmp_path)) / "fresh-target"
+    executor = factory(str(target))
+    assert isinstance(executor, maintenance.MigrationTargetExecutor)
+    assert executor.data_root == str(target)
+    assert not target.exists()
 
 
 def test_default_service_factories_are_side_effect_free() -> None:
@@ -156,11 +164,104 @@ def test_restore_lock_path_is_target_scoped() -> None:
     assert lock.parent == pathlib.Path(os.path.realpath("/nonexistent-parent/targets"))
 
 
-def test_default_migration_executor_blockers_exposed() -> None:
-    """迁移 apply/report 真实执行器组合的已核实缺失符号表（精确 blocker 依据）。"""
-    blockers = maintenance.migration_executor_blockers()
-    assert blockers
-    assert any("ProductApplyPreconditionChecker" in symbol for symbol in blockers)
+def test_default_migration_executor_factory_is_target_scoped_and_env_free(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """默认迁移工厂/执行器：构造零副作用；绑定显式目标真实路径；不读取进程
+    ``COMMERCE_OPS_DATA_ROOT`` 决定目标（env 指向不存在的 sentinel 仍成功且
+    sentinel 零创建）；同目标重复构造安全。"""
+    base = _real(tmp_path)
+    # env 指向不存在的 sentinel：若工厂/执行器解析 env 决定目标必然失败。
+    monkeypatch.setenv(_ENV_DATA_ROOT, str(base / "no-such-data"))
+    monkeypatch.setenv(_ENV_SECRETS_ROOT, str(base / "no-such-secrets"))
+    factory = maintenance.default_migration_executor_factory()
+    assert callable(maintenance.default_migration_executor_factory())
+    target = base / "exec-target"
+    first = factory(str(target))
+    assert isinstance(first, maintenance.MigrationTargetExecutor)
+    assert first.data_root == str(target)
+    assert not target.exists()  # 工厂零写：只绑定，不初始化
+    second = factory(str(target))
+    assert second.data_root == str(target)
+    assert not target.exists()
+    assert not (base / "no-such-data").exists()
+    assert not (base / "no-such-secrets").exists()
+    # secrets root 由显式目标派生（惰性；与目标同级且前缀固定），不来自 env。
+    derived = maintenance.migration_target_secrets_root(str(target))
+    assert Path(derived).name.startswith(maintenance.MIGRATION_TARGET_SECRETS_PREFIX)
+    assert not os.path.exists(derived)
+
+
+def test_stale_migration_blocker_symbols_removed() -> None:
+    """过时 blocker 常量/说明已删除；模块不再暴露 executor_unavailable 面。"""
+    assert not hasattr(maintenance, "REASON_MIGRATION_EXECUTOR_UNAVAILABLE")
+    assert not hasattr(maintenance, "migration_executor_blockers")
+    assert not hasattr(maintenance, "_MIGRATION_EXECUTOR_BLOCKERS")
+    assert "migration_executor_blockers" not in maintenance.__all__
+    assert "REASON_MIGRATION_EXECUTOR_UNAVAILABLE" not in maintenance.__all__
+
+
+def _factory_error(target: Path, tmp_base: Path) -> ConfigurationError:
+    with pytest.raises(ConfigurationError) as excinfo:
+        maintenance.default_migration_executor_factory()(str(target))
+    assert str(tmp_base) not in json.dumps(excinfo.value.to_public())
+    return excinfo.value
+
+
+def test_default_migration_target_triage_fail_closed(tmp_path: Path) -> None:
+    """工厂目标三审（只读、零写）：非绝对/空值/普通文件/顶层未知内容/符号链接/
+    损坏 db/落后 schema → 精确 reason token（guard 同词表），错误不回显路径。"""
+    base = _real(tmp_path)
+    factory = maintenance.default_migration_executor_factory()
+
+    # 词法：非绝对 / 空值。
+    with pytest.raises(ConfigurationError) as excinfo:
+        factory("relative/target")
+    assert excinfo.value.details.get("reason") == "not_absolute"
+    with pytest.raises(ConfigurationError) as excinfo:
+        factory("   ")
+    assert excinfo.value.details.get("reason") == "invalid_value"
+
+    # 目标是普通文件。
+    file_target = base / "plain-file"
+    file_target.write_text("x", encoding="utf-8")
+    assert _factory_error(file_target, base).details.get("reason") == "not_a_directory"
+
+    # 顶层未知内容。
+    junk = base / "junk-target"
+    junk.mkdir()
+    (junk / "stray.txt").write_text("x", encoding="utf-8")
+    assert _factory_error(junk, base).details.get("reason") == "unknown_target_content"
+
+    # 受管顶层目录是符号链接。
+    linked = base / "link-target"
+    outside = base / "outside-dir"
+    outside.mkdir()
+    linked.mkdir()
+    (linked / "db").symlink_to(outside, target_is_directory=True)
+    assert _factory_error(linked, base).details.get("reason") == "target_symlink"
+
+    # 数据库文件损坏（非 sqlite 正文）。
+    corrupt = base / "corrupt-target"
+    (corrupt / "db").mkdir(parents=True)
+    (corrupt / "db" / "commerce-ops.sqlite3").write_bytes(b"not-a-sqlite-database")
+    assert _factory_error(corrupt, base).details.get("reason") == "corrupt_target"
+
+    # schema 落后（只有 schema_migrations 且版本 1）：绝不自动迁移既有数据库。
+    behind = base / "behind-target"
+    (behind / "db").mkdir(parents=True)
+    conn = sqlite3.connect(str(behind / "db" / "commerce-ops.sqlite3"))
+    try:
+        conn.execute("CREATE TABLE schema_migrations (version INTEGER NOT NULL)")
+        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)")
+        conn.commit()
+    finally:
+        conn.close()
+    err = _factory_error(behind, base)
+    assert err.details.get("reason") == "schema_mismatch"
+    # 失败路径零写：数据库文件与创建时逐字节一致（未被自动迁移）。
+    raw = (behind / "db" / "commerce-ops.sqlite3").read_bytes()
+    assert raw.startswith(b"SQLite format 3")
 
 
 # --------------------------------------------------------------------------- #
@@ -356,7 +457,7 @@ class TestDefaultRestoreRealChain:
 
 
 # --------------------------------------------------------------------------- #
-# 默认 migration：dry-run/verify 纯只读真实编排；apply 精确 blocker
+# 默认 migration：dry-run/verify 纯只读真实编排；apply/report 真实目标专用执行器
 # --------------------------------------------------------------------------- #
 
 
@@ -429,11 +530,197 @@ class TestDefaultMigrationActions:
         assert not target.exists()
         assert str(base) not in out
 
-    def test_default_migration_apply_precise_blocker_no_write(self, tmp_path: Path) -> None:
+    def test_default_migration_apply_new_empty_target_completed_env_free(self, tmp_path: Path) -> None:
+        """对不存在的新空目标，默认执行器真实初始化并
+        完成（completed；零 env 依赖——env 指向不存在的 sentinel 仍成功）。"""
+        base = _real(tmp_path)
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setenv(_ENV_DATA_ROOT, str(base / "no-such-data"))
+        monkeypatch.setenv(_ENV_SECRETS_ROOT, str(base / "no-such-secrets"))
+        try:
+            source = _write_synthetic_source(base)
+            mapping_path = _write_mapping(base)
+            target = base / "apply-target"
+            before = _source_bytes(source)
+            code, out = _run(
+                ["migration", "apply",
+                 "--source-products-root", str(source),
+                 "--target-data-root", str(target),
+                 "--mapping-file", str(mapping_path)]
+            )
+        finally:
+            monkeypatch.undo()
+        assert code == 0, out
+        payload = _json(out)
+        assert payload["kind"] == "commerce-ops-migration-apply"
+        assert payload["status"] == "completed"
+        assert payload["completed_products"] == 2
+        assert payload["run_id"]
+        # env sentinel 从未被创建（零 env 依赖）；源树零写。
+        assert not (base / "no-such-data").exists()
+        assert _source_bytes(source) == before
+        assert str(base) not in out
+        # 目标运行模式保持 MAINTENANCE_READ_ONLY（system_state 零行）。
+        conn = sqlite3.connect(str(target / "db" / "commerce-ops.sqlite3"))
+        try:
+            state_rows = conn.execute("SELECT count(*) FROM system_state").fetchone()[0]
+        finally:
+            conn.close()
+        assert state_rows == 0
+
+    def test_default_migration_apply_idempotent_and_verify_then_report(
+        self, tmp_path: Path
+    ) -> None:
+        """最小真实链路（默认 registrar、真实执行器组合、零 env）：
+        apply completed → 同目标重放 already_migrated（同 run_id、零新增）→
+        verify verified → 双目标 report（T1 重放 + T2 全新，同一执行器组合跑通
+        apply/verify/compare 全链路）。"""
         base = _real(tmp_path)
         source = _write_synthetic_source(base)
         mapping_path = _write_mapping(base)
-        target = base / "apply-target"
+        target_a = base / "target-a"
+        argv_a = ["migration", "apply",
+                  "--source-products-root", str(source),
+                  "--target-data-root", str(target_a),
+                  "--mapping-file", str(mapping_path)]
+        code, out = _run(argv_a)
+        assert code == 0, out
+        first = _json(out)
+        assert first["status"] == "completed"
+        run_id = first["run_id"]
+        assert first["completed_products"] == 2
+
+        # 重复幂等：同 run_id already_migrated；journal/revision 零新增。
+        code2, out2 = _run(argv_a)
+        assert code2 == 0, out2
+        replay = _json(out2)
+        assert replay["status"] == "already_migrated"
+        assert replay["run_id"] == run_id
+        conn = sqlite3.connect(str(target_a / "db" / "commerce-ops.sqlite3"))
+        try:
+            journal_count = conn.execute(
+                "SELECT count(*) FROM mutation_journal"
+            ).fetchone()[0]
+            revision_count = conn.execute(
+                "SELECT count(*) FROM product_revisions"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert journal_count == 2 and revision_count == 2
+
+        # 先把独立目标 T2 也 apply（对端归因需要的独立复现）。
+        target_b = base / "target-b"
+        code_b, out_b = _run(
+            ["migration", "apply",
+             "--source-products-root", str(source),
+             "--target-data-root", str(target_b),
+             "--mapping-file", str(mapping_path)]
+        )
+        assert code_b == 0, out_b
+        assert _json(out_b)["status"] == "completed"
+        assert _json(out_b)["run_id"] == run_id
+
+        # verify：T1 以对端 T2 blob 归因校验通过（冻结 §6.2 语义：跨目标共享的
+        # 计划媒体由对端复现集合归因；单目标无对端时共享 hero blob 属未归因）。
+        code3, out3 = _run(
+            ["migration", "verify", "--target-data-root", str(target_a),
+             "--peer-target", str(target_b)]
+        )
+        assert code3 == 0, out3
+        assert _json(out3)["status"] == "verified"
+        assert _json(out3)["run_id"] == run_id
+
+        # report：同一源在 T1（重放）与 T2（重放）上跑双目标独立 apply + verify +
+        # compare。证据指纹把 assigned_at（显式时钟字段）编入
+        # migration_product_evidence.sku_allocation_sha256，而两目标各自独立真实
+        # 时钟必然不同 → 逐商品 evidence 行 field_drift（冻结 §6.2 语义；纯时间
+        # 列已被投影排除，该哈希列不是 wall-clock 列）。断言：报告链完整跑通、
+        # 两目标都经默认执行器（run_ids 相同且计数完整）、确定性 not_clean。
+        code4, out4 = _run(
+            ["migration", "report",
+             "--source-products-root", str(source),
+             "--mapping-file", str(mapping_path),
+             "--target-a", str(target_a),
+             "--target-b", str(target_b)]
+        )
+        payload4 = _json(out4)
+        assert payload4["kind"] == "commerce-ops-migration-report"
+        assert code4 == 1  # 确定性 not_clean（证据时钟字段；退出码冻结面）
+        assert payload4["status"] == "not_clean"
+        assert payload4["identical"] is False
+        assert payload4["run_ids"] == [run_id, run_id]
+        assert payload4["counts"]["products"] == 2
+        assert payload4["report_sha256"]
+        assert all(
+            diff["table"] == "migration_product_evidence" and diff["code"] == "field_drift"
+            for diff in payload4["differences"]
+        )
+        assert str(base) not in json.dumps(payload4)
+
+    def test_default_migration_apply_write_enabled_target_blocked_zero_business_write(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """写启用目标阻断：既有合法 V2 目标但持久 SystemRuntimeMode 已
+        WRITE_ENABLED → 工厂只读三审按内核 token ``target_runtime_mode_not_read_only``
+        阻断（退出 1），零业务写（无 migration/journal/revision 行、无权威内容）。"""
+        from commerce_ops.application.system import (
+            SystemRuntimeMode,
+            SystemRuntimeState,
+        )
+        from commerce_ops.infrastructure.sqlite import SQLiteDatabase
+        from commerce_ops.infrastructure.system import SQLiteSystemStateRepository
+
+        base = _real(tmp_path)
+        data_root = base / "w-enabled-data"
+        secrets_root = base / "w-enabled-secrets"
+        bootstrap.initialize_runtime(
+            RuntimeConfig(data_root=str(data_root), secrets_root=str(secrets_root))
+        )
+        SQLiteSystemStateRepository(SQLiteDatabase(str(data_root / "db" / "commerce-ops.sqlite3"))).replace(
+            SystemRuntimeState(
+                mode=SystemRuntimeMode.WRITE_ENABLED,
+                updated_at=_dt.datetime(2026, 9, 8, 2, 0, 0, tzinfo=_dt.timezone.utc),
+                updated_by="operator",
+                reason="test enable writes",
+            )
+        )
+        source = _write_synthetic_source(base)
+        mapping_path = _write_mapping(base)
+        code, out = _run(
+            ["migration", "apply",
+             "--source-products-root", str(source),
+             "--target-data-root", str(data_root),
+             "--mapping-file", str(mapping_path)]
+        )
+        assert code == 1
+        payload = _json(out)
+        assert payload["code"] == "forbidden"
+        assert payload["reason"] == "target_runtime_mode_not_read_only"
+        assert payload["reason"] != "executor_unavailable"
+        assert str(base) not in out
+        conn = sqlite3.connect(str(data_root / "db" / "commerce-ops.sqlite3"))
+        try:
+            for table in ("mutation_journal", "product_revisions", "migration_run_intents"):
+                assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+        finally:
+            conn.close()
+        # 只读门禁实时读同一持久状态：不改变运行模式、不调用 enable-writes。
+        state = SQLiteSystemStateRepository(
+            SQLiteDatabase(str(data_root / "db" / "commerce-ops.sqlite3"))
+        ).get()
+        assert state.mode is SystemRuntimeMode.WRITE_ENABLED
+
+    def test_default_migration_apply_bad_target_fails_closed_no_write(
+        self, tmp_path: Path
+    ) -> None:
+        """坏目标经 CLI 阻断：既有未知内容目录 → exit 3（unknown_target_content），
+        源树与目标既有内容零改动。"""
+        base = _real(tmp_path)
+        source = _write_synthetic_source(base)
+        mapping_path = _write_mapping(base)
+        target = base / "bad-target"
+        target.mkdir()
+        (target / "stray.txt").write_text("keep-me", encoding="utf-8")
         before = _source_bytes(source)
         code, out = _run(
             ["migration", "apply",
@@ -444,8 +731,50 @@ class TestDefaultMigrationActions:
         assert code == 3
         payload = _json(out)
         assert payload["code"] == "configuration_error"
-        assert payload["reason"] == "executor_unavailable"
-        # 阻断点先于任何源/目标写入。
-        assert not target.exists()
+        assert payload["reason"] == "unknown_target_content"
+        assert (target / "stray.txt").read_text(encoding="utf-8") == "keep-me"
         assert _source_bytes(source) == before
         assert str(base) not in out
+
+    def test_default_precondition_checker_is_real_and_read_only(
+        self, tmp_path: Path
+    ) -> None:
+        """真实 ProductApplyPreconditionChecker 单元面：只复核持久
+        SystemRuntimeMode；MAINTENANCE_READ_ONLY 放行、WRITE_ENABLED 按内核 token
+        拒绝、不可读 fail-closed；绝不 unconditional allow / enable-writes。"""
+        from commerce_ops.application.system import (
+            SystemRuntimeMode,
+            SystemRuntimeState,
+        )
+        from commerce_ops.infrastructure.sqlite import SQLiteDatabase
+        from commerce_ops.infrastructure.system import SQLiteSystemStateRepository
+
+        base = _real(tmp_path)
+        data_root = base / "chk-data"
+        secrets_root = base / "chk-secrets"
+        bootstrap.initialize_runtime(
+            RuntimeConfig(data_root=str(data_root), secrets_root=str(secrets_root))
+        )
+        database = SQLiteDatabase(str(data_root / "db" / "commerce-ops.sqlite3"))
+        system = SQLiteSystemStateRepository(database)
+        checker = maintenance.MigrationTargetReadOnlyPreconditionChecker(system)
+        # 默认首启 = MAINTENANCE_READ_ONLY：放行（真实复核，不是 unconditional allow）。
+        assert system.get().mode is SystemRuntimeMode.MAINTENANCE_READ_ONLY
+        checker.check(object(), None)
+        # 写启用：拒绝（reason 与内核/工厂同 token；PermissionDenied）。
+        from commerce_ops.application.contracts.errors import PermissionDeniedError
+
+        system.replace(
+            SystemRuntimeState(
+                mode=SystemRuntimeMode.WRITE_ENABLED,
+                updated_at=_dt.datetime(2026, 9, 8, 2, 0, 0, tzinfo=_dt.timezone.utc),
+                updated_by="operator",
+                reason="test enable",
+            )
+        )
+        with pytest.raises(PermissionDeniedError) as excinfo:
+            checker.check(object(), None)
+        assert excinfo.value.details.get("reason") == "target_runtime_mode_not_read_only"
+        assert str(base) not in json.dumps(excinfo.value.to_public())
+        # checker 从不改变运行模式。
+        assert system.get().mode is SystemRuntimeMode.WRITE_ENABLED

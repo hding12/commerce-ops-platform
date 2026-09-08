@@ -18,14 +18,20 @@
     （不注入审计——证据由确定性 restore-report/stdout 承担）；**绝不复用源 Runtime
     锁**；
   - **migration**：dry-run / verify 保持纯只读真实编排（不需要注入依赖）；
-    apply / report 需要的 ``executor_factory`` 本应按既有
-    ``ProductV1MigrationApplyService`` 的真实目标依赖装配，但**当前仓库 src 缺失
-    必要 Port 的生产实现**——``ProductApplyPreconditionChecker``（产品首次 Apply
-    业务前置检查注入 Port；``src`` 中只有 Protocol 定义，无实现类，既有测试只注入
-    fake）——导致真实执行器无法安全构造；此时对应动作保留**精确 blocker**
-    （稳定 reason ``executor_unavailable``、``details.blockers`` 给出已核实的缺失
-    符号，见 ``migration_executor_blockers()``），绝不注入 fake / 放行全部 checker、
-    不改变目标 ``MAINTENANCE_READ_ONLY`` 语义、不 enable-writes。
+    apply / report 经 ``default_migration_executor_factory`` 对**每个显式
+    ``target_data_root``** 装配目标专用执行器：先对目标做**只读三审**，放行
+    「新空目标 / 既有合法 V2 目标」两类（落后/未知/损坏/写启用目标 fail-closed），
+    再以**同一** ``DataPaths`` + ``SQLiteDatabase`` 装配既有
+    ``ProductV1MigrationApplyService``——真实 target guard、目标专用全局写锁、
+    journal/UoW、Revision 文件、media Blob、SKU registry（真实 fail-closed 写门
+    禁适配）、审计、持久系统状态与新空引导 bootstrapper，schema 初始化只遵循既有
+    迁移服务允许的新空引导，**不复制迁移领域逻辑**；
+    ``ProductApplyPreconditionChecker`` 由真实 ``MigrationTargetReadOnlyPreconditionChecker``
+    满足（逐商品首次 Apply 复核同一目标持久 ``SystemRuntimeMode`` 仍为
+    ``MAINTENANCE_READ_ONLY``，source/latest/计划约束由既有迁移内核核验），绝不
+    注入 fake / unconditional allow、不改变目标只读语义、不调用 enable-writes。
+    工厂对象构造零副作用；工厂/执行器**绝不读取进程 ``COMMERCE_OPS_DATA_ROOT``
+    决定目标**（``secrets_root`` 由显式目标惰性派生，永不创建/读取）。
 - **注册/帮助/版本零副作用**：模块顶层只 import Python 标准库与 typing；被
   ``cli.main.register_default_commands`` 在缺省注入时引用——构造默认适配对象零
   env / 文件 / SQLite / 网络副作用；真实依赖只在**对应动作实际执行**时解析。帮助/
@@ -41,6 +47,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import stat
 from collections.abc import Callable
 from typing import Any
 
@@ -48,39 +55,32 @@ from typing import Any
 #: 0o600、无业务内容、激活后保留）。锁由目标数据根决定，与源 Runtime 锁隔离。
 RESTORE_LOCK_PREFIX: str = ".restore-lock-"
 
-#: 迁移 apply/report 默认执行器生产组合未就绪的稳定 reason token（冻结；追加须
-#: Codex 审核）。CLI 叶错误 JSON 的 ``reason`` 即此值。
-REASON_MIGRATION_EXECUTOR_UNAVAILABLE: str = "executor_unavailable"
+#: 迁移目标合成 secrets root 前缀：``<realpath(parent)>/.migration-secrets-<basename>``
+#: （见 ``migration_target_secrets_root``；惰性、永不创建/读取）。
+MIGRATION_TARGET_SECRETS_PREFIX: str = ".migration-secrets-"
 
-#: 已核实的迁移 apply 真实执行器组合缺失符号（全仓库 ``src`` 无生产实现；判定
-#: 依据与 ``cli.bootstrap.web_group_blockers`` 同方法：只搜到 Protocol 定义、
-#: 实现仅存在于 tests/fixtures 的判为阻塞）。新增须 Codex 审核。
-_MIGRATION_EXECUTOR_BLOCKERS: tuple[str, ...] = (
-    "ProductApplyPreconditionChecker"
-    "（ProductApply 业务前置检查注入 Port：逐商品首次 Apply 无条件调用，"
-    "src 仅存 Protocol 定义，无生产实现）",
+#: 迁移目标受管顶层目录（与 migration target guard ``_ROOT_DIRS`` 一致）。
+_MANAGED_ROOT_DIRS: frozenset[str] = frozenset(
+    {"db", "revisions", "media-blobs", "staging"}
 )
+
+#: 迁移目标持久运行模式必须保持的值（与既有迁移内核同语义，见
+#: ``_preflight_target`` 与 ``MigrationTargetReadOnlyPreconditionChecker``）。
+_TARGET_MAINTENANCE_REASON: str = "target_runtime_mode_not_read_only"
 
 __all__ = [
     "RESTORE_LOCK_PREFIX",
-    "REASON_MIGRATION_EXECUTOR_UNAVAILABLE",
+    "MIGRATION_TARGET_SECRETS_PREFIX",
     "DefaultBackupCreateService",
     "DefaultRestoreService",
+    "MigrationTargetExecutor",
+    "MigrationTargetReadOnlyPreconditionChecker",
     "default_backup_create_service",
     "default_restore_service",
     "default_migration_executor_factory",
-    "migration_executor_blockers",
+    "migration_target_secrets_root",
     "restore_lock_path",
 ]
-
-
-def migration_executor_blockers() -> tuple[str, ...]:
-    """迁移 apply/report 执行器生产组合的**已核实缺失符号表**（只读、确定性）。
-
-    为空时表示真实执行器可安全构造；当前返回
-    ``("ProductApplyPreconditionChecker ...",)``（见模块 docstring）。
-    """
-    return _MIGRATION_EXECUTOR_BLOCKERS
 
 
 # ---------------------------------------------------------------------------
@@ -226,34 +226,408 @@ def default_restore_service() -> DefaultRestoreService:
 
 
 # ---------------------------------------------------------------------------
-# migration：dry-run/verify 纯只读；apply/report 执行器保持精确 blocker
+# migration：dry-run/verify 纯只读；apply/report 经真实目标专用执行器
 # ---------------------------------------------------------------------------
 
 
-class _MigrationExecutorFactory:
-    """默认迁移 executor 工厂：当前因必要 Port 缺生产实现而精确阻断。
+def migration_target_secrets_root(target_data_root: str) -> str:
+    """迁移目标专用 secrets root 派生（词法、惰性；见 ``DataPaths`` 构造需要）。
 
-    只在实际 ``apply`` / ``report`` 动作要求绑定目标执行器时被调用；dry-run /
-    verify 不经过本工厂。阻断抛稳定 ``ConfigurationError``（reason
-    ``executor_unavailable``、details.blockers 为已核实缺失符号表），绝不返回
-    fake / None 执行器、不改目标运行模式。
+    迁移 apply/report CLI 只显式给出 ``target_data_root``；``DataPaths`` 只接受
+    完整 ``RuntimeConfig``（data/secrets 两值须绝对、不同、不嵌套）。本函数按恢复
+    锁同款纪律从显式目标派生一个**惰性** sibling
+    （``<realpath(parent)>/.migration-secrets-<basename>``）：迁移组合全程不创建、
+    不读取该路径（离线迁移不触碰 secrets），派生值只用于满足 ``RuntimeConfig`` /
+    ``DataPaths`` 的相同/嵌套 fail-closed 校验。纯路径计算：零文件系统写、零环境
+    变量读取。
+    """
+    parent_real = os.path.realpath(os.path.dirname(target_data_root))
+    basename = os.path.basename(target_data_root)
+    return os.path.join(parent_real, f"{MIGRATION_TARGET_SECRETS_PREFIX}{basename}")
+
+
+def _require_absolute_target(value: object, *, field: str) -> str:
+    """迁移目标词法校验（与 ``cli.migration`` 叶同语义）：绝对、无控制字符。"""
+    from commerce_ops.application.contracts.errors import ConfigurationError
+
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigurationError(
+            "参数缺失或为空", details={"field": field, "reason": "invalid_value"}
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ConfigurationError(
+            "参数含非法控制字符", details={"field": field, "reason": "invalid_value"}
+        )
+    if not os.path.isabs(value):
+        raise ConfigurationError(
+            "路径参数必须是绝对路径", details={"field": field, "reason": "not_absolute"}
+        )
+    return os.path.normpath(value)
+
+
+def _lstat_kind(path: str) -> str | None:
+    """lstat 判定：'dir'/'file'/'symlink'/'other'；不存在 None；失败 'unreadable'。"""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink"
+    if stat.S_ISDIR(st.st_mode):
+        return "dir"
+    if stat.S_ISREG(st.st_mode):
+        return "file"
+    return "other"
+
+
+def _schema_state(db_path: str) -> str:
+    """只读判定既有 db 文件 schema：'empty'/'current'/'behind'/'corrupt'。
+
+    - 空 sqlite（无任何表）→ 'empty'（既有迁移引导允许的新空形态）；
+    - ``schema_migrations`` 版本序列与当前注册表**精确一致** → 'current'；
+    - 其它（落后/缺表/未知表集）→ 'behind'；文件非可读 sqlite → 'corrupt'。
+    全部经 ``mode=ro`` 只读连接：不创建文件、零写。
+    """
+    import sqlite3
+    from urllib.parse import quote
+
+    uri = f"file:{quote(os.path.abspath(db_path), safe='/')}?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, autocommit=True)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
+        ).fetchone()
+        if int(row[0]) == 0:
+            return "empty"
+    except sqlite3.Error:
+        return "corrupt"
+    finally:
+        if conn is not None:
+            conn.close()
+    try:
+        conn = sqlite3.connect(uri, uri=True, autocommit=True)
+        conn.row_factory = sqlite3.Row
+        versions = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            )
+        ]
+    except sqlite3.Error:
+        return "behind"
+    finally:
+        if conn is not None:
+            conn.close()
+    from commerce_ops.infrastructure.sqlite.migrations import get_migrations
+
+    registered = [migration.version for migration in get_migrations()]
+    return "current" if versions == registered else "behind"
+
+
+def _preflight_target(paths: Any) -> None:
+    """工厂侧真实目标三审（只读、零写；fail-closed）。
+
+    只放行**新空目标**（目录不存在 / 空 sqlite 或尚未迁移的受管布局）与**既有合法
+    V2 目标**（schema 与注册表精确一致，且持久 ``SystemRuntimeMode`` 仍为
+    ``MAINTENANCE_READ_ONLY``）。落后/未知/损坏/写启用目标在此以稳定受控错误拒绝
+    （reason token 与 target guard 同词表）；公开面不回显路径/正文/异常 repr。
+    schema 之外的行级/文件级归属校验不在此复制——由执行内部的既有 target guard
+    在**任何写入前**以同样语义零写拒绝。
+    """
+    from commerce_ops.application.contracts.errors import (
+        ConfigurationError,
+        InvalidStateError,
+        PermissionDeniedError,
+    )
+    from commerce_ops.application.system import SystemRuntimeMode
+    from commerce_ops.infrastructure.migration.product_v1.target_guard import (
+        R_CORRUPT_TARGET,
+        R_NOT_DIRECTORY,
+        R_SCHEMA_MISMATCH,
+        R_TARGET_SYMLINK,
+        R_UNKNOWN_TARGET_CONTENT,
+    )
+
+    real_root = paths.real_data_root
+    kind = _lstat_kind(real_root)
+    if kind is None:
+        return  # 新空目标：根目录尚不存在（执行内部引导创建）
+    if kind != "dir":
+        raise ConfigurationError(
+            "迁移目标必须是空目录或已初始化数据根",
+            details={"reason": R_NOT_DIRECTORY},
+        )
+    try:
+        entries = list(os.scandir(real_root))
+    except OSError:
+        raise ConfigurationError(
+            "迁移目标不可读", details={"reason": R_UNKNOWN_TARGET_CONTENT}
+        ) from None
+    for entry in entries:
+        if entry.name not in _MANAGED_ROOT_DIRS:
+            raise ConfigurationError(
+                "迁移目标含未知内容", details={"reason": R_UNKNOWN_TARGET_CONTENT}
+            )
+        ekind = _lstat_kind(entry.path)
+        if ekind == "symlink":
+            raise ConfigurationError(
+                "迁移目标含符号链接", details={"reason": R_TARGET_SYMLINK}
+            )
+        if ekind != "dir":
+            raise ConfigurationError(
+                "迁移目标布局非法", details={"reason": R_NOT_DIRECTORY}
+            )
+    db_path = paths.db_path
+    db_kind = _lstat_kind(db_path)
+    if db_kind is None:
+        return  # 尚无数据库：新空目标（布局归属由执行内 guard 复核）
+    if db_kind == "symlink":
+        raise ConfigurationError(
+            "迁移目标数据库是符号链接", details={"reason": R_TARGET_SYMLINK}
+        )
+    if db_kind != "file":
+        raise ConfigurationError(
+            "迁移目标数据库形态非法", details={"reason": R_CORRUPT_TARGET}
+        )
+    schema = _schema_state(db_path)
+    if schema == "empty":
+        return  # 空 sqlite：既有迁移引导允许的新空形态（幂等收敛）
+    if schema == "corrupt":
+        raise ConfigurationError(
+            "迁移目标数据库损坏", details={"reason": R_CORRUPT_TARGET}
+        )
+    if schema == "behind":
+        # 落后/缺表/未知表集：绝不自动迁移既有数据库（fail-closed）。
+        raise ConfigurationError(
+            "迁移目标数据库 schema 与当前软件不一致",
+            details={"reason": R_SCHEMA_MISMATCH},
+        )
+    # 既有合法 V2 目标：持久运行模式必须仍为 MAINTENANCE_READ_ONLY（实时只读复核；
+    # 与既有迁移内核同 token/类型，绝不 enable-writes）。
+    from commerce_ops.infrastructure.sqlite import SQLiteDatabase
+    from commerce_ops.infrastructure.system import SQLiteSystemStateRepository
+
+    try:
+        state = SQLiteSystemStateRepository(SQLiteDatabase(db_path)).get()
+    except Exception as exc:
+        raise InvalidStateError(
+            "the target system state could not be read",
+            details={"reason": "system_state_unreadable"},
+        ) from exc
+    if state.mode is not SystemRuntimeMode.MAINTENANCE_READ_ONLY:
+        raise PermissionDeniedError(
+            "offline migration requires the target to remain in maintenance"
+            " read-only mode",
+            details={"reason": _TARGET_MAINTENANCE_REASON},
+        )
+
+
+class _SkuRegistryMigrationGate:
+    """SKU Registry 写面（``allocate_batch``）的目标专用真实 fail-closed 门禁。
+
+    离线迁移自身从不经 ``allocate_batch`` 写 SKU（分配只在迁移专用原子 UoW 内
+    完成）；仓库构造要求注入无参 ``write_guard``。本适配每次调用实时读取同一目标
+    SQLiteDatabase 的持久运行模式：非 ``WRITE_ENABLED`` 一律拒绝（与既有维护门禁
+    语义一致，reason ``maintenance_read_only``）——绝不借迁移组合在维护期放行普通
+    SKU 分配写。构造零 IO；公开错误不含路径/输入值。
+    """
+
+    __slots__ = ("_system_state_repository",)
+
+    def __init__(self, database: Any) -> None:
+        from commerce_ops.infrastructure.system import SQLiteSystemStateRepository
+
+        if database is None:
+            raise TypeError("a SQLiteDatabase is required for the sku registry write guard")
+        self._system_state_repository = SQLiteSystemStateRepository(database)
+
+    def __call__(self) -> None:
+        from commerce_ops.application.contracts.errors import PermissionDeniedError
+        from commerce_ops.application.system import SystemRuntimeMode
+
+        if self._system_state_repository.get().mode is not SystemRuntimeMode.WRITE_ENABLED:
+            raise PermissionDeniedError(
+                "sku allocation requires a write-enabled runtime mode",
+                details={"reason": "maintenance_read_only"},
+            )
+
+    def __repr__(self) -> str:
+        return "SkuRegistryMigrationGate(maintenance-fail-closed)"
+
+
+class MigrationTargetReadOnlyPreconditionChecker:
+    """真实 ``ProductApplyPreconditionChecker``：目标最终前置复核（只读、fail-closed）。
+
+    由目标专用执行器注入既有 ``ProductV1MigrationApplyService``；逐商品首次 Apply
+    无条件调用。source/latest/计划/幂等约束由既有迁移内核核验，本 checker 只复核
+    真实目标状态：持久 ``SystemRuntimeMode`` 必须仍为 ``MAINTENANCE_READ_ONLY``
+    （经**同一目标** SQLiteDatabase 的 ``SQLiteSystemStateRepository`` 实时读；
+    不可读 fail-closed）。绝不 unconditional allow、绝不调用 enable-writes、绝
+    不改变运行模式；失败抛稳定 ``CommerceOpsError``，公开面不含路径/正文/异常 repr。
+    """
+
+    __slots__ = ("_system_state_repository",)
+
+    def __init__(self, system_state_repository: Any) -> None:
+        if system_state_repository is None:
+            raise TypeError("a system state repository is required")
+        self._system_state_repository = system_state_repository
+
+    def check(self, request: object, latest: object) -> None:
+        """业务前置检查：目标持久运行模式仍为 MAINTENANCE_READ_ONLY（否则中止）。"""
+        from commerce_ops.application.contracts.errors import (
+            InvalidStateError,
+            PermissionDeniedError,
+        )
+        from commerce_ops.application.system import SystemRuntimeMode
+
+        try:
+            state = self._system_state_repository.get()
+        except Exception as exc:
+            raise InvalidStateError(
+                "the target system state could not be read",
+                details={"reason": "system_state_unreadable"},
+            ) from exc
+        if state.mode is not SystemRuntimeMode.MAINTENANCE_READ_ONLY:
+            raise PermissionDeniedError(
+                "offline migration requires the target to remain in maintenance"
+                " read-only mode",
+                details={"reason": _TARGET_MAINTENANCE_REASON},
+            )
+
+    def __repr__(self) -> str:
+        return "MigrationTargetReadOnlyPreconditionChecker(maintenance-read-only)"
+
+
+class MigrationTargetExecutor:
+    """绑定单一目标数据根的真实迁移执行器（``ApplyTargetExecutor`` 生产实现）。
+
+    ``data_root`` 为显式目标数据根的真实路径（``DataPaths.real_data_root``）；
+    ``execute`` 原样委托既有 ``ProductV1MigrationApplyService``（同一目标专用组合）。
+    构造零 IO/环境/网络副作用；schema/业务约束由执行内部既有 guard/锁/前置复核
+    保证，本类不复制任何迁移领域逻辑。
+    """
+
+    __slots__ = ("_data_root", "_service")
+
+    def __init__(self, *, data_root: str, service: Any) -> None:
+        if not isinstance(data_root, str) or not data_root:
+            raise TypeError("data_root must be a non-empty string")
+        if service is None:
+            raise TypeError("a product v1 migration apply service is required")
+        self._data_root = data_root
+        self._service = service
+
+    @property
+    def data_root(self) -> str:
+        return self._data_root
+
+    def execute(self, request: Any) -> Any:
+        return self._service.execute(request)
+
+    def __repr__(self) -> str:
+        return "MigrationTargetExecutor(target-bound real service)"
+
+
+class _MigrationExecutorFactory:
+    """默认迁移 executor 工厂：对每个显式 ``target_data_root`` 装配目标专用执行器。
+
+    工厂对象构造零副作用；每次 ``__call__`` 才校验显式绝对目标、构造
+    ``RuntimeConfig``/``DataPaths``、做只读目标三审（``_preflight_target``：只放行
+    新空或既有合法 V2 目标），随后以**同一** ``SQLiteDatabase``/``DataPaths`` 装配
+    既有 ``ProductV1MigrationApplyService``（真实 guard / 全局锁 / journal-UoW /
+    Revision 文件 / media Blob / SKU registry / 审计 / 持久系统状态 + 真实
+    ``MigrationTargetReadOnlyPreconditionChecker``）。dry-run / verify 不经过本工厂。
     """
 
     __slots__ = ()
 
-    def __call__(self, target_data_root: str) -> Any:
-        from commerce_ops.application.contracts.errors import ConfigurationError
+    def __call__(self, target_data_root: str) -> MigrationTargetExecutor:
+        target = _require_absolute_target(target_data_root, field="target_data_root")
+        from commerce_ops.config import RuntimeConfig
+        from commerce_ops.infrastructure.paths import DataPaths
 
-        raise ConfigurationError(
-            "迁移执行器生产组合未就绪：必要 Port 无生产实现（见 details.blockers）。",
-            details={
-                "reason": REASON_MIGRATION_EXECUTOR_UNAVAILABLE,
-                "blockers": list(migration_executor_blockers()),
-            },
+        config = RuntimeConfig(
+            data_root=target,
+            secrets_root=migration_target_secrets_root(target),
         )
+        paths = DataPaths(config)
+        _preflight_target(paths)
+        return _build_target_executor(paths)
 
     def __repr__(self) -> str:
-        return "MigrationExecutorFactory(blocked: missing production ports)"
+        return "MigrationExecutorFactory(real target-bound service composition)"
+
+
+def _build_target_executor(paths: Any) -> MigrationTargetExecutor:
+    """以同一 DataPaths/SQLiteDatabase 装配真实目标专用执行器（零 IO/环境副作用）。
+
+    依赖清单镜像既有迁移服务测试栈：target guard / 全局写锁 / journal / intent /
+    product-apply SKU intent / Revision metadata / 完成审计 / Revision 文件 /
+    media Blob / migration evidence / SKU registry（真实 fail-closed 写门禁）/
+    持久系统状态 / 真实只读前置 checker。构造不打开数据库、不创建文件、不读环境。
+    """
+    from commerce_ops.application.contracts.dto import utc_now
+    from commerce_ops.application.migration.product_v1.apply_service import (
+        ProductV1MigrationApplyService,
+    )
+    from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+    from commerce_ops.infrastructure.files import (
+        MediaBlobFileRepository,
+        RevisionFileRepository,
+    )
+    from commerce_ops.infrastructure.locking import GlobalWriteLock
+    from commerce_ops.infrastructure.migration.product_v1 import (
+        MigrationTargetBootstrapperImpl,
+        MigrationTargetSqliteFilesGuard,
+    )
+    from commerce_ops.infrastructure.sqlite import (
+        SQLiteDatabase,
+        SQLiteMigrationEvidenceRepository,
+        SQLiteMutationUnitOfWork,
+        SQLiteProductApplyIntentRepository,
+        SQLiteSkuRegistryRepository,
+    )
+    from commerce_ops.infrastructure.sqlite.repositories import (
+        SQLiteMutationJournalRepository,
+        SQLiteRevisionMetadataRepository,
+    )
+    from commerce_ops.infrastructure.system import SQLiteSystemStateRepository
+
+    database = SQLiteDatabase(paths.db_path)
+    unit_of_work = SQLiteMutationUnitOfWork(database)
+    system_state_repository = SQLiteSystemStateRepository(database)
+    service = ProductV1MigrationApplyService(
+        evidence_repository=SQLiteMigrationEvidenceRepository(database),
+        journal_repository=SQLiteMutationJournalRepository(database),
+        intent_repository=unit_of_work,
+        product_apply_intent_repository=SQLiteProductApplyIntentRepository(database),
+        revision_metadata_repository=SQLiteRevisionMetadataRepository(database),
+        audit_event_repository=SQLiteAuditEventRepository(database),
+        snapshot_repository=RevisionFileRepository(paths),
+        media_blob_repository=MediaBlobFileRepository(paths),
+        sku_registry=SQLiteSkuRegistryRepository(
+            database,
+            clock=utc_now,
+            write_guard=_SkuRegistryMigrationGate(database),
+        ),
+        unit_of_work=unit_of_work,
+        target_guard=MigrationTargetSqliteFilesGuard(paths, database),
+        bootstrapper=MigrationTargetBootstrapperImpl(paths, database),
+        write_lock=GlobalWriteLock(pathlib.Path(paths.db_path + ".lock")),
+        system_state_repository=system_state_repository,
+        precondition_checker=MigrationTargetReadOnlyPreconditionChecker(
+            system_state_repository
+        ),
+    )
+    return MigrationTargetExecutor(
+        data_root=paths.real_data_root,
+        service=service,
+    )
 
 
 def default_migration_executor_factory() -> Callable[[str], Any]:
