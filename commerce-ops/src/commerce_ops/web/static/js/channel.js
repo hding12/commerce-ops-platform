@@ -839,20 +839,20 @@ export function mediaPrepTone(media) {
 }
 
 /** 状态提示固定中文：READY 说明 / 非 READY 的确认阻断原因 / 无可用状态说明。
- * 全部为白名单固定文案（不携带服务端动态正文）；UNKNOWN 明确要求人工对账且
- * 系统不会自动重试；FAILED 只引导修正后重新执行显式准备，不展示错误正文。 */
+ * 全部为白名单固定文案（不携带服务端动态正文）；UNKNOWN 明确要求人工对账且禁止
+ * 自动/盲目重试；FAILED 明确需人工处理后再尝试、不暗示自动重试；均不展示错误正文。 */
 export function mediaPrepHintText(media) {
   switch (mediaPrepState(media)) {
     case "ready":
       return "全部渠道图片已就绪（READY），可以确认发布。";
     case "unknown":
-      return "渠道图片存在结果未知项：渠道可能已收到图片，需人工与渠道核对后再确认；系统不会自动重试。";
+      return "渠道图片存在结果未知项：渠道可能已收到图片，需人工与渠道核对确认后再决定下一步（禁止自动/盲目重试）；系统不会自动重试。";
     case "failed":
-      return "渠道图片存在确定失败项：请修正素材后重新执行「准备渠道图片」后再确认。";
+      return "渠道图片存在确定失败项：请先人工处理（如素材或账号问题）后再重新执行「准备渠道图片」；系统不会自动重试。";
     case "pending":
-      return "渠道图片准备正在进行中：请稍后刷新查看结果后再确认。";
+      return "渠道图片准备正在进行中：请稍后刷新查看结果后再确认；不会自动重复准备。";
     case "missing":
-      return "渠道图片尚未准备：请先执行「准备渠道图片」上传后再确认。";
+      return "渠道图片尚未准备：请点击「准备渠道图片」执行一次显式上传。";
     default:
       return "渠道图片准备状态暂不可用：草稿保存后可执行「准备渠道图片」；若源数据已变化，请基于最新源数据重新创建计划。确认仍由后端校验。";
   }
@@ -867,6 +867,34 @@ export function mediaConfirmEnabled(caps, planStatus, media, confirmed = false) 
   if (planStatus !== "draft") return false;
   const m = mediaPrepOf(media);
   return !!(m && m.overall_ready === true);
+}
+
+/** 准备按钮可点击门禁（S7-01x 返修；状态机纪律）：只有 MISSING（尚未准备）才允许点击
+ * 「准备渠道图片」。PENDING（处理中）与 READY（已就绪）禁用（READY 由绘制层隐藏）；
+ * UNKNOWN 与 FAILED 一律禁用——后端禁止自动/盲目重试（409 门禁不变），前端不提供可
+ * 点击的盲重重试入口。无可检查状态（如新建草稿尚未保存）允许发起首次显式准备；已确认
+ * /上传运行中/角色不足同样禁用。 */
+export function mediaPrepareEnabled(caps, media, { confirmed = false, busy = false } = {}) {
+  if (!caps || caps.canPublish !== true) return false;
+  if (confirmed || busy) return false;
+  const token = mediaPrepState(media);
+  if (token === "none") return true;  // 尚无服务端状态：允许首次显式准备（新建流程）
+  return token === "missing";
+}
+
+/** 准备按钮固定中文（白名单；S7-01x）：按主导状态给动作标签，不携带服务端动态正文。
+ * UNKNOWN 明示“需人工核对、禁止重试”；FAILED 明示“需人工处理后再尝试”（不暗示自动
+ * 重试）；PENDING 处理中；READY 已就绪；MISSING/无状态保持可点击的“准备渠道图片”。 */
+export function mediaPrepareLabel(media, { busy = false } = {}) {
+  if (busy) return "正在上传渠道图片…";
+  switch (mediaPrepState(media)) {
+    case "ready": return "渠道图片已就绪";
+    case "pending": return "渠道图片处理中";
+    case "unknown": return "结果未知，需人工核对，禁止重试";
+    case "failed": return "准备失败，需人工处理后再尝试";
+    case "missing": return "准备渠道图片";
+    default: return "准备渠道图片";
+  }
 }
 
 /** 计划复查所需的展示摘要（纯派生；供第 4 步与只读复查共用）。
@@ -2630,11 +2658,14 @@ async function initPlanPage() {
     }
     const hint = $("plan-media-hint");
     if (hint) {
-      hint.textContent = mediaPrepHintText(media);
+      hint.textContent = state.mediaBusy
+        ? "正在上传渠道图片…（显式动作只执行一次，不会自动重复上传）"
+        : mediaPrepHintText(media);
       hint.className = "media-prep-hint "
-        + (token === "ready" ? "media-hint-ok"
-          : token === "unknown" ? "media-hint-warn"
-            : token === "failed" ? "media-hint-error" : "media-hint-neutral");
+        + (state.mediaBusy ? "media-hint-neutral"
+          : token === "ready" ? "media-hint-ok"
+            : token === "unknown" ? "media-hint-warn"
+              : token === "failed" ? "media-hint-error" : "media-hint-neutral");
     }
     // Editor/Viewer 提示补充：本角色不能触发上传，需发布者/管理员处理。
     const roleNote = $("plan-media-role-note");
@@ -2645,27 +2676,27 @@ async function initPlanPage() {
         ? "当前角色不能上传渠道图片：需发布者/管理员执行「准备渠道图片」后再确认（后端同样校验）。"
         : "";
     }
-    // 准备按钮：服务端已按角色 gating（Viewer/Editor 不渲染）；运行中禁用并明示。
+    // 准备按钮（S7-01x 返修）：可点击门禁按主导状态——MISSING/无状态才允许点击；
+    // PENDING（处理中）禁用；READY（已就绪）隐藏；UNKNOWN/FAILED 禁用并给出“需人工
+    // 核对/处理、禁止重试”的明确文案（不产生自动/盲目重试入口）。后端 409 门禁不变。
     const btn = $("plan-media-prepare");
     if (btn) {
-      btn.hidden = !!state.confirmed || !caps.canPublish;
-      btn.disabled = !!state.mediaBusy;
-      btn.textContent = state.mediaBusy ? "正在上传渠道图片…" : "准备渠道图片";
+      const prepareBusy = !!state.mediaBusy;
+      const tokenNow = mediaPrepState(media);
+      btn.hidden = !!state.confirmed || !caps.canPublish || tokenNow === "ready";
+      btn.disabled = !mediaPrepareEnabled(caps, state.mediaPrep, {
+        confirmed: !!state.confirmed, busy: prepareBusy,
+      });
+      btn.textContent = mediaPrepareLabel(state.mediaPrep, { busy: prepareBusy });
     }
   }
 
-  //: prepare 运行中专用 UI（只改按钮与提示，不整区重绘，保证“正在上传渠道图片”明示）。
+  //: prepare 运行中/结束专用重绘：唯一入口统一重绘按钮/提示/确认联动（按当前权威状态
+  //: 派生，杜绝“准备渠道图片”默认文案覆盖 UNKNOWN/FAILED 禁用态）。
   function setPrepareBusyUI(on) {
-    const btn = $("plan-media-prepare");
-    if (btn) {
-      btn.disabled = on;
-      btn.textContent = on ? "正在上传渠道图片…" : "准备渠道图片";
-    }
-    const hint = $("plan-media-hint");
-    if (hint && on) {
-      hint.textContent = "正在上传渠道图片…（显式动作只执行一次，不会自动重复上传）";
-      hint.className = "media-prep-hint media-hint-neutral";
-    }
+    state.mediaBusy = !!on;
+    paintMediaPrep();
+    paintWriteControls();
   }
 
   //: 第 4 步写控件（保存/确认/准备 + 写入说明）：幂等终态守卫 + 角色门禁 +

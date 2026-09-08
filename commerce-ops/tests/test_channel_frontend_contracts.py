@@ -698,6 +698,30 @@ out.media = {
     notDraft: m.mediaConfirmEnabled({ canPublish: true }, "confirmed", readyMedia, false),
     noMedia: m.mediaConfirmEnabled({ canPublish: true }, "draft", null, false),
   },
+  // S7-01x 返修：准备按钮只在 MISSING（或无服务端状态的首建草稿）可点击；
+  // PENDING 处理中禁用、READY 就绪（绘制层隐藏）、UNKNOWN/FAILED 禁用并明示中文。
+  prepare: {
+    enabled: {
+      missing: m.mediaPrepareEnabled({ canPublish: true }, missingMedia, {}),
+      pending: m.mediaPrepareEnabled({ canPublish: true }, pendingMedia, {}),
+      ready: m.mediaPrepareEnabled({ canPublish: true }, readyMedia, {}),
+      failed: m.mediaPrepareEnabled({ canPublish: true }, failedMedia, {}),
+      unknown: m.mediaPrepareEnabled({ canPublish: true }, unknownMedia, {}),
+      none: m.mediaPrepareEnabled({ canPublish: true }, null, {}),
+      editorMissing: m.mediaPrepareEnabled({ canPublish: false }, missingMedia, {}),
+      confirmed: m.mediaPrepareEnabled({ canPublish: true }, missingMedia, { confirmed: true }),
+      busy: m.mediaPrepareEnabled({ canPublish: true }, missingMedia, { busy: true }),
+    },
+    label: {
+      missing: m.mediaPrepareLabel(missingMedia, {}),
+      pending: m.mediaPrepareLabel(pendingMedia, {}),
+      ready: m.mediaPrepareLabel(readyMedia, {}),
+      failed: m.mediaPrepareLabel(failedMedia, {}),
+      unknown: m.mediaPrepareLabel(unknownMedia, {}),
+      none: m.mediaPrepareLabel(null, {}),
+      busy: m.mediaPrepareLabel(missingMedia, { busy: true }),
+    },
+  },
 };
 
 // ---- 变体属性（S7-01x）：官方 allow_variations 事实 / planDraftBody 变体归一 / ----
@@ -1282,6 +1306,55 @@ def test_js_media_prep_state_zh_and_confirm_gate(facts: dict[str, Any]) -> None:
     assert conf["confirmed"] is False
     assert conf["notDraft"] is False
     assert conf["noMedia"] is False
+
+
+def test_js_media_prepare_button_gate_and_zh(facts: dict[str, Any]) -> None:
+    """S7-01x 返修：准备按钮只在 MISSING（或无服务端状态的首建草稿）可点击；
+    PENDING 处理中禁用；READY 已就绪（绘制层隐藏）；UNKNOWN/FAILED 一律禁用，按钮与
+    邻近提示明确“需人工核对、禁止重试”/“需人工处理后再尝试”，绝不暗示自动重试。"""
+    prep = facts["media"]["prepare"]
+    assert prep["enabled"] == {
+        "missing": True, "pending": False, "ready": False, "failed": False,
+        "unknown": False, "none": True, "editorMissing": False,
+        "confirmed": False, "busy": False,
+    }
+    label = prep["label"]
+    assert label["missing"] == "准备渠道图片"
+    assert "处理中" in label["pending"]
+    assert "已就绪" in label["ready"]
+    assert "需人工核对" in label["unknown"]
+    assert "禁止重试" in label["unknown"]
+    assert "需人工处理" in label["failed"]
+    assert label["none"] == "准备渠道图片"
+    assert "正在上传渠道图片" in label["busy"]
+    # 邻近中文提示（mediaPrepHintText）同样明确禁止自动/盲目重试与需人工处理
+    hint = facts["media"]["hint"]
+    assert "禁止自动/盲目重试" in hint["unknown"]
+    assert "需人工与渠道核对" in hint["unknown"]
+    assert "不会自动重试" in hint["unknown"]
+    assert "人工处理" in hint["failed"]
+    assert "重新执行「准备渠道图片」" in hint["failed"]
+
+
+def test_channel_js_media_prepare_button_derived_state_gate() -> None:
+    """S7-01x 返修源码级防回归：准备按钮的隐藏/禁用/文案由主导状态纯函数派生
+    （mediaPrepareEnabled + mediaPrepareLabel），不再无条件可点击；UNKNOWN/FAILED 明示
+    “禁止重试 / 需人工处理”；运行中 UI 改为按当前状态统一重绘，避免把禁用态/文案
+    覆盖回“准备渠道图片”。后端 409 门禁保持不变（本层不改任何服务端语义）。"""
+    src = _src()
+    assert "mediaPrepareEnabled(caps, state.mediaPrep, {" in src
+    assert "btn.disabled = !mediaPrepareEnabled(caps, state.mediaPrep, {" in src
+    assert "btn.textContent = mediaPrepareLabel(state.mediaPrep, { busy: prepareBusy });" in src
+    assert 'btn.hidden = !!state.confirmed || !caps.canPublish || tokenNow === "ready";' in src
+    # 白名单中文（固定文案，不携带服务端动态正文）
+    assert "结果未知，需人工核对，禁止重试" in src
+    assert "准备失败，需人工处理后再尝试" in src
+    assert "渠道图片处理中" in src
+    assert "禁止自动/盲目重试" in src
+    # 运行中 UI：统一重绘派生（禁止把非 MISSING 状态覆盖回默认可点击文案）
+    assert "function setPrepareBusyUI(on) {" in src
+    assert "state.mediaBusy = !!on;" in src
+    assert "mediaPrepareEnabled(caps, media" in src
 
 
 def test_js_job_status_lines_explain_failure_and_unknown(facts: dict[str, Any]) -> None:
