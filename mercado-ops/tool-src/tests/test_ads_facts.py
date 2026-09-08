@@ -179,18 +179,24 @@ def test_ad_group_state_observation_keeps_type_status_and_campaign_attribution()
     assert observation["item_ids"] == ["MLC1", "MLC2"]
 
 
-def test_ad_state_observation_keeps_item_id_and_request_provenance():
+def test_ad_state_observation_uses_item_id_identity_and_request_provenance():
     context = ctx(advertiser_id=3267878, campaign_id="200", ad_group_id="g-item-1")
-    result = map_ad_state_observations([{"id": "ad-1", "item_id": "MLC123", "status": "ACTIVE"}], context)
+    # official Ad Group Ads shape: rows carry item_id and no reliable ad_id
+    result = map_ad_state_observations([{"item_id": "MLC123", "status": "ACTIVE"}], context)
     assert result.errors == ()
     observation = result.observations[0]
-    assert observation["ad_id"] == "ad-1"
     assert observation["item_id"] == "MLC123"
+    assert observation["status"] == "ACTIVE"
     assert observation["ad_group_id"] == "g-item-1"
     assert observation["campaign_id"] == "200"
     assert observation["advertiser_id"] == 3267878
-    assert observation["status"] == "ACTIVE"
-    assert "id" not in observation
+    assert "ad_id" not in observation
+    # a raw `id` field, when present, is preserved as an ordinary row field
+    with_id = map_ad_state_observations(
+        [{"item_id": "MLC456", "id": "ad-internal-9", "status": "ACTIVE"}], context
+    ).observations[0]
+    assert with_id["item_id"] == "MLC456"
+    assert with_id["id"] == "ad-internal-9"
 
 
 def test_all_state_kinds_reject_missing_identity_without_observations():
@@ -198,7 +204,7 @@ def test_all_state_kinds_reject_missing_identity_without_observations():
         (map_advertiser_state_observations, [{"name": "x"}], ctx()),
         (map_campaign_state_observations, [{"name": "x"}], ctx(advertiser_id=1)),
         (map_ad_group_state_observations, [{"type": "ITEM"}], ctx(advertiser_id=1, campaign_id="2")),
-        (map_ad_state_observations, [{"item_id": "MLC1"}], ctx(advertiser_id=1, campaign_id="2", ad_group_id="3")),
+        (map_ad_state_observations, [{"status": "ACTIVE"}], ctx(advertiser_id=1, campaign_id="2", ad_group_id="3")),
     ]
     for mapper, rows, context in cases:
         result = mapper(rows, context)
@@ -374,12 +380,11 @@ def test_ad_group_daily_rows_without_request_campaign_use_row_campaign():
     assert observation["campaign_id"] == "200"
 
 
-def test_ad_daily_observation_keeps_ad_and_item_identity_with_request_provenance():
+def test_ad_daily_observation_uses_item_id_identity_with_request_provenance():
     context = ctx(advertiser_id=3267878, campaign_id="200", ad_group_id="g-item-1", metric_date="2026-08-26")
     result = map_ad_daily_metric_observations(
         [
             {
-                "ad_id": "ad-1",
                 "item_id": "MLC123",
                 "date": "2026-08-26",
                 "prints": 50,
@@ -391,23 +396,49 @@ def test_ad_daily_observation_keeps_ad_and_item_identity_with_request_provenance
     )
     assert result.errors == ()
     observation = result.observations[0]
-    assert observation["ad_id"] == "ad-1"
     assert observation["item_id"] == "MLC123"
     assert observation["ad_group_id"] == "g-item-1"
     assert observation["campaign_id"] == "200"
     assert observation["metric_date"] == "2026-08-26"
     assert observation["prints"] == 50
     assert observation["cost"] == 500.0
+    assert "ad_id" not in observation
 
 
-def test_ad_daily_rows_missing_ad_identity_or_date_are_errors():
+def test_ad_daily_official_shape_without_id_alias_or_request_metric_date():
+    # single-day request: rows carry item_id + metrics, no date, no id
+    context = ctx(advertiser_id=3267878, campaign_id="200", ad_group_id="g-item-1", metric_date="2026-08-26")
+    result = map_ad_daily_metric_observations(
+        [{"item_id": "MLC789", "prints": 3, "clicks": 1}], context
+    )
+    assert result.errors == ()
+    observation = result.observations[0]
+    assert observation["item_id"] == "MLC789"
+    assert observation["metric_date"] == "2026-08-26"
+    assert observation["prints"] == 3
+
+
+def test_ad_daily_rows_missing_item_identity_or_date_are_errors():
     context = ctx(advertiser_id=3267878, campaign_id="200", ad_group_id="g-item-1", metric_date="2026-08-26")
     missing_id = map_ad_daily_metric_observations([{"date": "2026-08-26", "prints": 1}], context)
     assert missing_id.observations == ()
     assert error_types(missing_id) == [ERROR_MISSING_IDENTITY]
-    missing_date = map_ad_daily_metric_observations([{"ad_id": "ad-1", "prints": 1}], ctx(advertiser_id=1))
+    missing_date = map_ad_daily_metric_observations([{"item_id": "MLC123", "prints": 1}], ctx(advertiser_id=1))
     assert missing_date.observations == ()
     assert error_types(missing_date) == [ERROR_MISSING_METRIC_DATE]
+
+
+def test_ad_daily_same_item_and_date_is_duplicate_but_distinct_dates_or_items_are_not():
+    rows = [
+        {"item_id": "MLC123", "date": "2026-08-26", "prints": 1},
+        {"item_id": "MLC123", "date": "2026-08-26", "prints": 2},
+        {"item_id": "MLC123", "date": "2026-08-25", "prints": 3},
+        {"item_id": "MLC124", "date": "2026-08-26", "prints": 4},
+    ]
+    result = map_ad_daily_metric_observations(rows, ctx(advertiser_id=1, campaign_id="200", ad_group_id="g-item-1"))
+    assert len(result.observations) == 3
+    assert [o["item_id"] for o in result.observations] == ["MLC123", "MLC123", "MLC124"]
+    assert error_types(result) == [ERROR_DUPLICATE_OBSERVATION]
 
 
 # ---------------------------------------------------------------------------
@@ -508,7 +539,7 @@ def test_clean_collection_never_contains_analytical_keys():
     observations += map_advertiser_state_observations([{"advertiser_id": 3267878, "status": "ACTIVE"}], ctx()).observations
     observations += map_campaign_state_observations([{"campaign_id": "200", "status": "paused", "roas_target": 5}], context).observations
     observations += map_ad_group_state_observations([{"ad_group_id": "g-item-1", "campaign_id": "200", "type": "ITEM"}], context).observations
-    observations += map_ad_state_observations([{"ad_id": "ad-1", "item_id": "MLC1"}], context).observations
+    observations += map_ad_state_observations([{"item_id": "MLC1"}], context).observations
     observations += map_campaign_daily_metric_observations(
         [{"date": "2026-08-26", "prints": 1, "clicks": 0}], context
     ).observations
@@ -516,7 +547,7 @@ def test_clean_collection_never_contains_analytical_keys():
         [{"ad_group_id": "g-item-1", "date": "2026-08-26", "prints": 1}], context
     ).observations
     observations += map_ad_daily_metric_observations(
-        [{"ad_id": "ad-1", "date": "2026-08-26", "prints": 1}], context
+        [{"item_id": "MLC1", "date": "2026-08-26", "prints": 1}], context
     ).observations
     assert observations
     assert_no_analytical_keys(observations)
@@ -607,10 +638,10 @@ def test_every_observation_carries_full_request_linkage():
         (map_advertiser_state_observations, [{"advertiser_id": 3267878}]),
         (map_campaign_state_observations, [{"campaign_id": "200"}]),
         (map_ad_group_state_observations, [{"ad_group_id": "g-item-1"}]),
-        (map_ad_state_observations, [{"ad_id": "ad-1"}]),
+        (map_ad_state_observations, [{"item_id": "MLC1"}]),
         (map_campaign_daily_metric_observations, [{"date": "2026-08-26", "prints": 1}]),
         (map_ad_group_daily_metric_observations, [{"ad_group_id": "g-item-1", "date": "2026-08-26"}]),
-        (map_ad_daily_metric_observations, [{"ad_id": "ad-1", "date": "2026-08-26"}]),
+        (map_ad_daily_metric_observations, [{"item_id": "MLC1", "date": "2026-08-26"}]),
     ]
     for mapper, rows in mappers:
         for observation in mapper(rows, context).observations:

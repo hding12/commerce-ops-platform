@@ -55,8 +55,8 @@ Each public ``map_*_observations(rows, context)`` function takes:
     One :class:`ObservationContext` describing that request.
 
 Identity keys per observation kind (canonical name; the mapper also accepts
-the raw API key ``id`` as an alias, because several Product Ads list
-endpoints identify entities with ``id``):
+the raw API key ``id`` as an alias where the endpoint is documented to
+identify entities with ``id``):
 
 ===============  =============================  =========================
 kind             canonical identity key         date requirement
@@ -64,15 +64,19 @@ kind             canonical identity key         date requirement
 advertiser       ``advertiser_id``              no (state)
 campaign state   ``campaign_id``                no (state)
 ad_group state   ``ad_group_id``                no (state)
-ad state         ``ad_id``                      no (state)
+ad state         ``item_id``                    no (state)
 campaign daily   ``campaign_id`` (request ctx)  yes
 ad_group daily   ``ad_group_id`` (row)          yes
-ad daily         ``ad_id`` (row)                yes
+ad daily         ``item_id`` (row)              yes
 ===============  =============================  =========================
 
-When both the canonical key and the alias are present with different values
-the row fails with ``ambiguous_identity``.  When a required identity key is
-absent the row fails with ``missing_identity``.
+The two ad-level kinds are keyed by ``item_id``: official Ad Group Ads
+responses identify each promoted item with ``item_id`` and provide no
+reliable ``ad_id``, so the mapper uses ``item_id`` as the sole authoritative
+identity and never fabricates an ``ad_id``.  For the other kinds, when both
+the canonical key and the alias are present with different values the row
+fails with ``ambiguous_identity``.  When a required identity key is absent
+the row fails with ``missing_identity``.
 
 Daily metric rows are dated by the row's own ``date`` field when present
 (the response ``date`` is the authoritative attribution), otherwise by
@@ -297,7 +301,7 @@ def _row_identity(row: Mapping[str, Any], candidates: Sequence[str]):
 def _identity_hint(row: Mapping[str, Any]) -> dict[str, str]:
     """Best-effort, JSON-safe identity hint for error entries."""
     hint = {}
-    for key in ("advertiser_id", "campaign_id", "ad_group_id", "ad_id", _ROW_IDENTITY_ALIAS):
+    for key in ("advertiser_id", "campaign_id", "ad_group_id", "item_id", _ROW_IDENTITY_ALIAS):
         value = row.get(key)
         if _is_present(value):
             hint[key] = _scalar(value)
@@ -345,8 +349,12 @@ def _map_rows(
         return MappingResult(tuple(observations), tuple(errors))
 
     # Row keys whose meaning is fixed by the observation envelope for this
-    # kind: they are never copied verbatim a second time.
+    # kind: they are never copied verbatim a second time.  The raw ``id``
+    # alias is only dropped when the mapper accepts it as an identity
+    # candidate (for those kinds any differing ``id`` already failed as
+    # ambiguous_identity); otherwise ``id`` is an ordinary raw field.
     reserved_row_keys = {identity_key, "date", "metric_date"} | set(enrichment_keys)
+    drop_id_alias = _ROW_IDENTITY_ALIAS in identity_candidates
 
     for row in rows:
         try:
@@ -396,12 +404,13 @@ def _map_rows(
             for key, item in row.items():
                 if not isinstance(key, str):
                     continue
-                if key in reserved_row_keys or key == _ROW_IDENTITY_ALIAS:
+                if key in reserved_row_keys or (key == _ROW_IDENTITY_ALIAS and drop_id_alias):
                     # identity/date/enrichment values already placed.  The
-                    # raw ``id`` alias never appears twice: it was either
-                    # consumed as the identity or is guaranteed to carry the
-                    # same value as the canonical identity key (a differing
-                    # value already failed as ambiguous_identity).
+                    # raw ``id`` alias never appears twice when it is an
+                    # identity candidate: it was either consumed as the
+                    # identity or is guaranteed to carry the same value as
+                    # the canonical identity key (a differing value already
+                    # failed as ambiguous_identity).
                     continue
                 if key in OBSERVATION_CONTEXT_KEYS:
                     ctx_v = _ctx(context, key)
@@ -531,18 +540,19 @@ def map_ad_state_observations(
 ) -> MappingResult:
     """Map ad group ads rows to ad state observations.
 
-    Each row is one ad/item object (``ad_id`` or alias ``id``; ``item_id`` is
-    preserved as a plain row field).  ``advertiser_id``/``campaign_id``/
-    ``ad_group_id`` provenance is attached when the request context or the
-    row provides it.  All remaining row fields (status, ...) are copied
-    verbatim.
+    Each row is one item returned by the Ad Group Ads endpoint, identified
+    by its ``item_id`` (official identity; the mapper never fabricates an
+    ``ad_id``).  A raw ``id`` field, when present, is preserved as an
+    ordinary row field.  ``advertiser_id``/``campaign_id``/``ad_group_id``
+    provenance is attached when the request context or the row provides it.
+    All remaining row fields (status, ...) are copied verbatim.
     """
     return _map_rows(
         rows,
         context,
         kind=KIND_AD_STATE,
-        identity_key="ad_id",
-        identity_candidates=("ad_id", _ROW_IDENTITY_ALIAS),
+        identity_key="item_id",
+        identity_candidates=("item_id",),
         allow_context_identity=False,
         enrichment_keys=("advertiser_id", "campaign_id", "ad_group_id"),
         with_date=False,
@@ -614,20 +624,20 @@ def map_ad_daily_metric_observations(
 ) -> MappingResult:
     """Map single-day ad-group ads metric rows to ad daily metric observations.
 
-    One row per ad and day.  ``ad_id`` (or alias ``id``) comes from the row;
-    ``item_id`` is preserved as a plain row field.  Provenance
-    (``advertiser_id``/``campaign_id``/``ad_group_id``) is attached from the
-    request context first, then from the row.  The daily ``date`` is the
-    row's ``date`` field when present, otherwise ``context.metric_date``
-    (single-day requests).  All other row fields are metric values copied
-    verbatim.
+    One row per item and day.  ``item_id`` is the sole authoritative identity
+    (official Ad Group Ads responses expose no reliable ``ad_id``; the mapper
+    never fabricates one).  Provenance (``advertiser_id``/``campaign_id``/
+    ``ad_group_id``) is attached from the request context first, then from
+    the row.  The daily ``date`` is the row's ``date`` field when present,
+    otherwise ``context.metric_date`` (single-day requests).  All other row
+    fields are metric values copied verbatim.
     """
     return _map_rows(
         rows,
         context,
         kind=KIND_AD_DAILY_METRIC,
-        identity_key="ad_id",
-        identity_candidates=("ad_id", _ROW_IDENTITY_ALIAS),
+        identity_key="item_id",
+        identity_candidates=("item_id",),
         allow_context_identity=False,
         enrichment_keys=("advertiser_id", "campaign_id", "ad_group_id"),
         with_date=True,
