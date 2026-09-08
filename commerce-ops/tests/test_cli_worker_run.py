@@ -20,8 +20,13 @@
 - 停止：SIGTERM/SIGINT 设停止标记、当前 ``run_once`` 返回后退出（退出码
   130/143）；finally 释放单实例锁并恢复 signal handler。
 - 安全错误面：错误输出不含路径/凭证/payload/原始异常（traceback/repr）。
+- S7-01ab 生产组合接线：``worker_factory`` 未注入时默认路由到真实生产组合工厂
+  （``cli.worker_composition.build_channel_worker``，收到真实 ``WorkerBundle``）；
+  默认 run 在临时空库 + **不存在**的 secrets_root 上零凭证 IO 成功退出（任何
+  构造/领取期读取都会在缺失根上 fail-closed）；显式注入的窄工厂仍优先。
 - 只使用临时数据根 + 合成 worker/gate/state + 无等待 sleeper/合成时钟；不调用
-  真实渠道/凭证/正式运行态；真实既有执行环只以空库装配验证（不造渠道 Job）。
+  真实渠道/凭证/正式运行态；真实既有执行环只以空库装配验证（不造渠道 Job），
+  默认生产组合测试不访问真实凭证/渠道网络。
 
 本文件只用 ``tmp_path``/monkeypatch 与标准库；不读取/写入任何正式 data root /
 workspace / state / secrets / 日志。
@@ -38,7 +43,6 @@ from pathlib import Path
 
 import pytest
 
-from commerce_ops.application.contracts.errors import ConfigurationError
 from commerce_ops.application.channel import Channel
 from commerce_ops.application.channel.inventory_port import InventoryAvailability
 from commerce_ops.application.system import SystemRuntimeMode, SystemRuntimeState
@@ -317,28 +321,91 @@ def test_unknown_argument_or_leaf_is_usage_error(capsys) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_unwired_default_factory_fails_closed_with_configuration_error(
-    capsys,
+def test_default_factory_routes_to_real_production_composition(
+    tmp_path, monkeypatch
 ) -> None:
-    """未接线（默认）工厂：稳定 configuration_error（退出 3），不碰 env/运行态。"""
-    code = _drive(["worker", "run"])
+    """worker_factory 未注入 → worker run 惰性使用真实生产组合工厂
+    （cli.worker_composition.build_channel_worker），并把真实 WorkerBundle 传给它；
+    显式注入的窄工厂仍优先（不触碰默认组合）。"""
+    import commerce_ops.cli.worker_composition as worker_composition_mod
+    from commerce_ops.cli.bootstrap import WorkerBundle
+
+    config = _config(tmp_path)
+    received: list[object] = []
+    ring = _Ring()
+
+    def recorder(bundle):
+        received.append(bundle)
+        return ring
+
+    monkeypatch.setattr(worker_composition_mod, "build_channel_worker", recorder)
+    code = _drive(["worker", "run", "--once"], environ=_env(config))
+    assert code == int(ExitCode.OK)
+    # 默认工厂被调用一次、收到真实 WorkerBundle（同一数据根）；环 recover 一次
+    assert len(received) == 1 and isinstance(received[0], WorkerBundle)
+    from commerce_ops.infrastructure.paths import DataPaths
+
+    assert received[0].data_paths.db_path == DataPaths(config).db_path
+    assert received[0].config == config
+    assert ring.events == ["ring-recover"]  # 只读下 --once 零领取
+    # 显式注入的旧工厂优先：不调用默认生产组合
+    explicit = _Ring()
+    code = _drive(
+        ["worker", "run", "--once"],
+        environ=_env(config),
+        worker_factory=lambda bundle: explicit,
+    )
+    assert code == int(ExitCode.OK)
+    assert len(received) == 1 and explicit.events == ["ring-recover"]
+
+
+def test_default_run_with_bad_env_fails_closed_before_composition(
+    tmp_path, capsys
+) -> None:
+    """坏 env（缺 secrets 根 / data==secrets）：默认组合路径同样在解析阶段
+    fail-closed（退出 3），不回显路径，不触碰运行态/凭证。"""
+    config = _config(tmp_path)
+    env_missing = {_DATA_ROOT: config.data_root}
+    code = _drive(["worker", "run"], environ=env_missing)
     assert code == int(ExitCode.CONFIGURATION)
     captured = capsys.readouterr()
     blob = captured.out + captured.err
-    assert "worker factory" in blob
-    assert _MARKER not in blob
-    # details 携带精确阻塞符号与稳定 reason（不进 stdout/stderr，属结构化面）
-    import argparse as _argparse
+    assert config.data_root not in blob
+    assert config.secrets_root not in blob
+    env_identical = {_DATA_ROOT: config.data_root, _SECRETS_ROOT: config.data_root}
+    code = _drive(["worker", "run"], environ=env_identical)
+    assert code == int(ExitCode.CONFIGURATION)
+    captured = capsys.readouterr()
+    blob = captured.out + captured.err
+    assert config.data_root not in blob
 
-    with pytest.raises(ConfigurationError) as exc_info:
-        worker_mod.dispatch(
-            _argparse.Namespace(worker_leaf="run", poll_seconds=2, once=False)
-        )
-    error = exc_info.value
-    assert error.public_code == "configuration_error"
-    assert error.details["reason"] == "dependency_unavailable"
-    for token in ("InventoryAvailabilityPort", "ChannelAdapter"):
-        assert any(blocker.startswith(token) for blocker in error.details["blockers"])
+
+def test_default_production_composition_runs_with_zero_credential_io(
+    tmp_path, capsys
+) -> None:
+    """默认生产组合（真实工厂，不做任何注入）在 secrets_root 不存在的空库上
+    正常 run：构造零凭证 IO/零文件读（任何 build 期读取都会在缺失根上
+    fail-closed 退出 3）、只读 --once 零领取；run 从不创建/写入 secrets 根。"""
+    config = _config(tmp_path)
+    assert not os.path.exists(config.secrets_root)
+    code = _drive(["worker", "run", "--once"], environ=_env(config))
+    assert code == int(ExitCode.OK)
+    captured = capsys.readouterr()
+    blob = captured.out + captured.err
+    assert config.data_root not in blob and _MARKER not in blob
+    assert not os.path.exists(config.secrets_root)  # 从不创建/写 secrets 根
+
+    # write_enabled + --once：真实执行环 run_once 在空库上至多一次（空闲 False）
+    config2, runtime2 = _init_root(tmp_path / "w", write_enabled=True)
+    assert not os.path.exists(config2.secrets_root)
+    code = _drive(["worker", "run", "--once"], environ=_env(config2))
+    assert code == int(ExitCode.OK)
+    assert not os.path.exists(config2.secrets_root)
+    # 持久模式未被默认 run 改动（仍 write_enabled；语义由既有 gate 决定）
+    from commerce_ops.infrastructure.system import SQLiteSystemStateRepository
+
+    state = SQLiteSystemStateRepository(runtime2.database).get()
+    assert state.mode is SystemRuntimeMode.WRITE_ENABLED
 
 
 def test_bad_env_fails_closed_without_leaking_paths(tmp_path, capsys) -> None:

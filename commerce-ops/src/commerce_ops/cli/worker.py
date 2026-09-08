@@ -30,9 +30,10 @@
      （``worker_factory(Runtime.worker_bundle())``）构造真实既有执行环
      （``ChannelWorker`` 形态：``recover()`` + ``run_once()``），随后对环执行
      一次 ``recover()``（遗留 RUNNING Job fail-safe 为 UNKNOWN，**不重放不确定
-     写、不自动重试**）。默认（未接线）工厂一律稳定 ``configuration_error``
-     （``dependency_unavailable``，blockers 见 ``worker_composition_blockers``），
-     禁止 fake / 空成功。
+     写、不自动重试**）。``worker_factory`` 未显式注入时默认使用**真实生产组合
+     工厂**（``cli.worker_composition.build_channel_worker``，惰性导入：构造零
+     env/文件/凭证/网络副作用，实际 run 才解析 Runtime 与渠道依赖），显式注入
+     的窄工厂仍优先；组合失败/结果非执行环一律 fail-closed（无 fake/空成功）。
   4. 轮询（每次领取前**实时读持久 system runtime state**）：
      ``write_enabled`` 才调用既有 ``run_once``；``maintenance_read_only``
      不领取任何渠道写 Job，只按 poll 等待/响应停止。``--once`` 只做至多一次
@@ -47,13 +48,17 @@
 - 轮询 sleep / clock / signal 安装可注入（测试用无等待 sleeper 与合成时钟/
   installer）；本模块正常输出为空，错误只经统一 CLI 安全错误面输出——**日志/输出
   不含路径、凭证、payload 或原始异常**（不输出 traceback / repr）。
-- 本模块只使用 Python 标准库 + 既有冻结合同/bootstrap 面；不直接操作
-  Repository、不导入渠道 SDK、不读取任何 secrets 文件布局。
+- 本模块顶层只 import Python 标准库 + 既有冻结合同/bootstrap 面；不直接操作
+  Repository、不读取任何 secrets 文件布局。渠道 SDK 与生产 worker 组合只经
+  惰性导入的 ``cli.worker_composition`` 在实际 run 时才加载（模块导入零副作用）。
 
 公开符号（本模块契约面）：``NAME`` / ``HELP`` / ``RUN_COMMAND`` /
 ``DEFAULT_POLL_SECONDS`` / ``WORKER_PROCESS_LOCK_FILE`` / ``poll_seconds_type`` /
-``configure`` / ``dispatch`` / ``worker_command`` / ``WorkerProcessLock`` /
-``worker_composition_blockers``。
+``configure`` / ``dispatch`` / ``worker_command`` / ``WorkerProcessLock``。
+
+S7-01ab 起生产 worker 组合已接线（见 ``cli.worker_composition``），A6b 的临时
+``worker_composition_blockers`` 阻塞符号表（InventoryAvailabilityPort /
+ChannelAdapter 缺失）已随真实组合落地删除，不再保留陈旧 blocker。
 """
 
 from __future__ import annotations
@@ -109,7 +114,6 @@ _DB_MANAGED_DIR_RELATIVE = os.path.dirname(DB_RELATIVE)
 _LOCK_FILE_MODE = 0o600
 
 # 稳定 details reason token（本模块冻结；新增须 Codex 审核）
-_REASON_DEPENDENCY_UNAVAILABLE = "dependency_unavailable"
 _REASON_DEPENDENCY_INVALID = "dependency_invalid"
 _REASON_WORKER_ALREADY_RUNNING = "worker_already_running"
 _REASON_WORKER_LOCK_SYMLINK = "worker_lock_symlink"
@@ -132,33 +136,7 @@ __all__ = [
     "dispatch",
     "worker_command",
     "WorkerProcessLock",
-    "worker_composition_blockers",
 ]
-
-
-def worker_composition_blockers() -> tuple[str, ...]:
-    """worker 生产组合的**阻塞符号表**（只读、确定性；见模块 docstring）。
-
-    在当前仓库生产代码（``src/``）中，从 ``Runtime.worker_bundle()`` 组合出真实
-    ``ChannelWorker`` 仍缺少的可核实生产实现/装配（可读名）。将来对应实现落地后
-    由接线任务从本表移除并装配默认工厂；未注入显式工厂时本叶保持 fail-closed。
-    """
-    return (
-        "InventoryAvailabilityPort(库存可分配件数只读实现)",
-        "ChannelAdapter(账号→marketplace 生产 SDK 适配器装配)",
-    )
-
-
-def _dependency_unavailable_error() -> ConfigurationError:
-    """稳定 ``configuration_error``：生产 worker 组合未接线（无 fake/空成功）。"""
-    return ConfigurationError(
-        "worker run 的生产 worker 组合未接线：需要显式注入真实 worker factory"
-        "（经 worker_factory(Runtime.worker_bundle()) 构造既有 ChannelWorker 执行环）",
-        details={
-            "reason": _REASON_DEPENDENCY_UNAVAILABLE,
-            "blockers": list(worker_composition_blockers()),
-        },
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -513,15 +491,17 @@ def _run_worker_run(
 ) -> int:
     """``worker run`` 实际执行（才解析环境 / 初始化数据根 / 触碰运行态）。
 
-    固定启动顺序（冻结）：工厂未接线 fail-closed → poll 参数校验 →
-    ``resolve_config`` → ``initialize_runtime``（幂等：只允许新空数据根引导迁移，
-    既有落后 DB 一律 fail-closed，绝不自动迁移既有库/绝不 enable-writes）→
-    ``open_runtime`` → 单实例进程锁 → 启动恢复 → 工厂构造环 → 环启动恢复 →
-    轮询/领取。
+    固定启动顺序（冻结）：poll 参数校验 → ``resolve_config`` →
+    ``initialize_runtime``（幂等：只允许新空数据根引导迁移，既有落后 DB 一律
+    fail-closed，绝不自动迁移既有库/绝不 enable-writes）→ ``open_runtime`` →
+    单实例进程锁 → 启动恢复 → 工厂构造环 → 环启动恢复 → 轮询/领取。
     """
-    # 工厂未接线优先 fail-closed（不触碰 env/数据根/恢复）。
+    # 工厂未显式注入 → 惰性取真实生产组合工厂（导入零副作用；本函数首次运行
+    # 才导入 cli.worker_composition，实际 run 才解析 Runtime 与渠道依赖）。
     if worker_factory is None:
-        raise _dependency_unavailable_error()
+        from commerce_ops.cli import worker_composition
+
+        worker_factory = worker_composition.build_channel_worker
     try:
         poll_seconds = _poll_seconds_value(getattr(ns, "poll_seconds", None))
     except (TypeError, ValueError, argparse.ArgumentTypeError):
@@ -601,8 +581,9 @@ def dispatch(
 
     注入面（供生产接线/确定性测试；均为可选）：
 
-    - ``worker_factory``：``Callable[[WorkerBundle], ring]``；``None`` 表示生产
-      组合未接线 → 稳定 ``configuration_error``（退出 3）。
+    - ``worker_factory``：``Callable[[WorkerBundle], ring]``；``None`` = 默认使用
+      真实生产组合工厂（``cli.worker_composition.build_channel_worker``，惰性导入；
+      构造零 env/文件/凭证/网络副作用，实际 run 才解析 Runtime 与渠道依赖）。
     - ``environ``：数据根环境 Mapping（``None`` = 读进程环境）。
     - ``sleeper`` / ``clock`` / ``signal_installer``：轮询与信号安装注入。
     - ``recovery_runner``：启动恢复注入（``None`` = 默认
