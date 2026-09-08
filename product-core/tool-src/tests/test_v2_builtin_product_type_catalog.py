@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -35,19 +36,26 @@ from pathlib import Path
 
 import pytest
 
-from core.v2.enums import FieldScope
+from core.v2.enums import FieldScope, FieldState, ItemStatus, ProductStatus
 from core.v2.errors import (
     ConflictError,
     InvalidArgumentError,
     ValidationFailedError,
 )
+from core.v2.fields import FieldValue, FormalText
+from core.v2.models import MediaRef, Product, Style, Variant, VariantDims
+from core.v2.values import EnumValue
 from core.product_types import (
     BASE_HERO_IMAGES_PER_VARIANT,
     BASE_IMAGE_ORIENTATION,
     BASE_MIN_DETAIL_IMAGES,
     BASE_MIN_IMAGE_SIDE_PX,
+    HeroImageEvidence,
+    ImageEvidence,
     MediaRequirements,
+    ProductMediaEvidence,
     ProductTypeRegistry,
+    ProductValidator,
     catalog_fingerprint,
     definition_from_json,
     definition_to_dict,
@@ -272,13 +280,121 @@ def test_leggings_definition_contract() -> None:
                 BASE_HERO_IMAGES_PER_VARIANT, BASE_MIN_DETAIL_IMAGES,
                 BASE_MIN_IMAGE_SIDE_PX)
     assert media.orientation is BASE_IMAGE_ORIENTATION
-    # 必填合同：品牌/型号/性别/主材质/打底裤类型为产品级必填。
+    # 必填合同：型号/性别/主材质/打底裤类型为产品级必填；品牌保持字段
+    # 存在但非必填（无品牌实测商品允许 UNSET，不阻塞 Apply/验证）。
     required = {field.field_key for field in definition.fields
                 if any(policy.scope is FieldScope.PRODUCT
                        and policy.required
                        for policy in field.scope_policies)}
-    assert required == {"marca", "modelo", "genero", "material_principal",
+    assert required == {"modelo", "genero", "material_principal",
                         "tipo_calza"}
+    marca = next(field for field in definition.fields
+                 if field.field_key == "marca")
+    marca_by_scope = {policy.scope: policy for policy
+                      in marca.scope_policies}
+    marca_product = marca_by_scope[FieldScope.PRODUCT]
+    assert marca_product.required is False
+    assert FieldState.UNSET in marca_product.allowed_states
+    assert marca_by_scope[FieldScope.STYLE].allowed_states == frozenset(
+        (FieldState.INHERIT,))
+    assert marca_by_scope[FieldScope.VARIANT].allowed_states == frozenset(
+        (FieldState.INHERIT,))
+
+
+# ---------------------------------------------------------------------------
+# 领域模型构造助手：无品牌（marca UNSET）不阻塞 ProductValidator 验证
+# ---------------------------------------------------------------------------
+
+
+def _es(text: str) -> FormalText:
+    return FormalText(text)
+
+
+def _fv(state: FieldState, value: object = None) -> FieldValue:
+    return FieldValue(state, value=value)
+
+
+def _dims(color: str, size: str) -> VariantDims:
+    return VariantDims(color=color, size=size)
+
+
+def _media_ref(seed: str) -> MediaRef:
+    return MediaRef(sha256=hashlib.sha256(seed.encode("utf-8")).hexdigest(),
+                    filename="imagen.jpg")
+
+
+def _leggings_fields(marca_state: FieldState) -> dict[str, FieldValue]:
+    """leggings 商品字段：marca 按传入状态，其余必填产品字段给 VALUE。"""
+    return {
+        "marca": _fv(marca_state),
+        "modelo": _fv(FieldState.VALUE, _es("Modelo térmico")),
+        "genero": _fv(FieldState.VALUE, EnumValue("mujer", "Mujer")),
+        "material_principal": _fv(FieldState.VALUE,
+                                   EnumValue("poliester", "Poliéster")),
+        "tipo_calza": _fv(FieldState.VALUE,
+                           EnumValue("termica", "Térmica")),
+        "rango_ajuste": _fv(FieldState.UNSET),
+        "plazo_garantia": _fv(FieldState.UNSET),
+    }
+
+
+def _leggings_product(
+        fields: dict[str, FieldValue]) -> Product:
+    """最小合规结构：单活动 Style + 单活动 Variant（color+size 维度）。"""
+    variant = Variant(
+        "v-1", "negro-unica", status=ItemStatus.ACTIVE,
+        dimensions=_dims("negro", "unica"), fields={},
+        detail_media_refs=(_media_ref("detail:v-1"),))
+    style = Style("s-1", "DEFAULT", name="Calza única",
+                  variants=(variant,))
+    return Product(
+        product_id="p-leg-1", product_key="leg-1",
+        name="Calza térmica mujer", product_type_key="leggings",
+        adapter_version="1.0.0", status=ProductStatus.ACTIVE,
+        fields=fields, styles=(style,))
+
+
+def _leggings_evidence(variant_id: str) -> ProductMediaEvidence:
+    hero_seed = f"hero:{variant_id}"
+    hero_sha = hashlib.sha256(hero_seed.encode("utf-8")).hexdigest()
+    detail_sha = hashlib.sha256(
+        "detail:v-1".encode("utf-8")).hexdigest()
+    return ProductMediaEvidence(
+        hero_images=(HeroImageEvidence(variant_id=variant_id,
+                                       sha256=hero_sha),),
+        images=(
+            ImageEvidence(variant_id=variant_id, sha256=hero_sha,
+                          image_format="jpeg", width=800, height=800),
+            ImageEvidence(variant_id=variant_id, sha256=detail_sha,
+                          image_format="jpeg", width=800, height=800),
+        ))
+
+
+def test_unbranded_leggings_value_does_not_block_validation() -> None:
+    # 无品牌商品（marca=UNSET，实测场景）：必填齐备时验证全绿。
+    definition = definition_by_key(load_builtin_catalog(), "leggings")
+    product = _leggings_product(_leggings_fields(FieldState.UNSET))
+    result = ProductValidator().validate(product, definition,
+                                         _leggings_evidence("v-1"))
+    assert result.ok is True, repr(result.issues)
+    assert not any("marca" in issue.field for issue in result.issues)
+
+
+def test_missing_required_fields_still_block_but_brand_never_does() -> None:
+    # 控制组：必填字段缺失仍阻断（required_value_missing），品牌不在其列。
+    definition = definition_by_key(load_builtin_catalog(), "leggings")
+    fields = _leggings_fields(FieldState.UNSET)
+    for key in ("modelo", "genero", "material_principal", "tipo_calza"):
+        fields[key] = _fv(FieldState.UNSET)
+    product = _leggings_product(fields)
+    result = ProductValidator().validate(product, definition,
+                                         _leggings_evidence("v-1"))
+    assert result.ok is False
+    missing = {issue.field for issue in result.issues
+               if issue.code == "required_value_missing"}
+    assert "fields.marca" not in missing
+    assert {"fields.modelo", "fields.genero",
+            "fields.material_principal", "fields.tipo_calza"} <= missing
 
 
 def test_shawl_definition_contract() -> None:

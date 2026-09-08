@@ -88,7 +88,7 @@
       "constraints": {
         "max_length": 120
       },
-      "explanation_zh": "品牌正式西语名称。打底裤产品必填；款式与变体默认继承产品值，需要时可在下层覆盖。",
+      "explanation_zh": "品牌正式西语名称；无品牌或未提供时留空（UNSET），款式与变体默认继承产品值。",
       "field_key": "marca",
       "field_type": "text",
       "label_es": {
@@ -98,8 +98,10 @@
       "label_zh": "品牌",
       "scope_policies": [
         {
-          "allowed_states": [],
-          "required": true,
+          "allowed_states": [
+            "unset"
+          ],
+          "required": false,
           "scope": "product"
         },
         {
