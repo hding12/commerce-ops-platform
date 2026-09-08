@@ -18,6 +18,12 @@
 - ``plans.py``：Listing Plan（单 Product、单一账号、两种组合方式、member SKU、
   类目/内容/属性/描述、hero 版本顺序、账号配置快照、版本与验证结果；确认即冻结
   canonical payload + SHA-256）。
+- ``media_preparation.py``（S7-01g2）：渠道图片准备纯合同 —— Plan 媒体选择
+  （``PlanMediaAssetRef``/``PlanMediaSelection``）、账号级内容哈希上传记录
+  （``ChannelMediaUploadRecord``，PENDING/READY/FAILED/UNKNOWN，READY 缓存键 =
+  channel_account_key + sha256）、claim/settle CAS 与上传 Port、以及把 selection +
+  READY 记录编译为按 SKU（hero-first + detail ordinal）外部 picture id 映射的
+  纯函数（缺失/未 READY/账号·哈希·媒体漂移一律稳定阻断，绝不返回部分映射）。
 - ``listings.py``：Channel Listing / Member（稳定内部身份；外部删除后重新发布必须
   新 ``listing_key`` + ``supersedes_listing_key``，不覆盖历史身份）。
 - ``submissions.py``/``attempts.py``/``jobs.py``：Submission/Attempt/Job 状态机
@@ -95,6 +101,25 @@ from .listings import (
     ListingLifecycleStatus,
     ListingMember,
     parse_listing_lifecycle_status,
+)
+from .media_preparation import (
+    ChannelMediaUploadRecord,
+    ChannelMediaUploadRepository,
+    ChannelMediaUploader,
+    ExternalPictureMapping,
+    MediaRole,
+    MediaUploadOutcome,
+    PlanMediaAssetRef,
+    PlanMediaSelection,
+    PlanMediaSelectionResolver,
+    UploadFailureKind,
+    UploadStatus,
+    build_media_selection,
+    compile_external_picture_mapping,
+    parse_media_role,
+    parse_upload_failure_kind,
+    parse_upload_status,
+    upload_can_transition,
 )
 from .operations import (
     append_price_history,
@@ -180,6 +205,24 @@ __all__ = [
     "parse_listing_mode",
     "parse_listing_plan_status",
     "plan_can_transition",
+    # 渠道媒体准备（S7-01g2）
+    "MediaRole",
+    "parse_media_role",
+    "PlanMediaAssetRef",
+    "PlanMediaSelection",
+    "build_media_selection",
+    "UploadStatus",
+    "UploadFailureKind",
+    "parse_upload_status",
+    "parse_upload_failure_kind",
+    "upload_can_transition",
+    "ChannelMediaUploadRecord",
+    "MediaUploadOutcome",
+    "PlanMediaSelectionResolver",
+    "ChannelMediaUploadRepository",
+    "ChannelMediaUploader",
+    "ExternalPictureMapping",
+    "compile_external_picture_mapping",
     # Channel Listing / Member
     "ListingLifecycleStatus",
     "ListingMember",
