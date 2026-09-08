@@ -53,6 +53,17 @@ from commerce_ops.infrastructure.sqlite.repositories import (
     SQLiteRevisionMetadataRepository,
 )
 from commerce_ops.infrastructure.system import SQLiteSystemStateRepository
+from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteChannelStore
+from commerce_ops.infrastructure.sqlite.hero_repository import SQLiteHeroVersionRepository
+from commerce_ops.infrastructure.sqlite.gallery_repository import (
+    SQLiteProductGalleryRepository,
+)
+from commerce_ops.infrastructure.sqlite.inventory_repository import (
+    SQLiteInventoryLedgerRepository,
+)
+from commerce_ops.infrastructure.sqlite.inventory_cost_repository import (
+    SQLitePurchaseCostRepository,
+)
 
 _DATA_ROOT = "COMMERCE_OPS_DATA_ROOT"
 _SECRETS_ROOT = "COMMERCE_OPS_SECRETS_ROOT"
@@ -395,6 +406,12 @@ def test_runtime_graph_is_real_and_repr_hides_paths(tmp_path) -> None:
     assert isinstance(runtime.user_repository, SQLiteUserRepository)
     assert isinstance(runtime.maintenance_gate, MaintenanceWriteGate)
     assert isinstance(runtime.recovery_service, MutationRecoveryService)
+    # 真实领域仓库单例（同一 Runtime 供 Web/Worker 复用）
+    assert isinstance(runtime.channel_store, SQLiteChannelStore)
+    assert isinstance(runtime.hero_versions, SQLiteHeroVersionRepository)
+    assert isinstance(runtime.product_gallery, SQLiteProductGalleryRepository)
+    assert isinstance(runtime.inventory_ledger, SQLiteInventoryLedgerRepository)
+    assert isinstance(runtime.purchase_costs, SQLitePurchaseCostRepository)
     # repr 不暴露根路径/数据库路径
     for value in (runtime, runtime.facts, runtime.config, runtime.data_paths, runtime.lock):
         blob = repr(value)
@@ -418,10 +435,14 @@ def test_user_resolver_is_real_and_fail_closed(tmp_path) -> None:
 
 
 def test_web_group_blockers_lists_verified_missing_production_symbols() -> None:
-    """公开阻塞符号表：只含已核实缺失生产实现的组与符号（绝不 fake/None 冒充）。"""
+    """公开阻塞符号表：只含已核实缺失生产实现的组与符号（绝不 fake/None 冒充）。
+
+    四组均做过方法面核实：media 缺 ``MutationExecutor`` 所需业务前置检查器；
+    inventory 缺 web 分配服务的 ``ReallocationStore`` 生产实现（infra 仓库方法
+    面不匹配）；intake/channel 缺对应生产 Port 实现。
+    """
     blockers = bootstrap.web_group_blockers()
-    assert set(blockers) == {"intake", "channel"}
-    # intake：生成/校验/Apply 侧生产实现缺失
+    assert set(blockers) == {"intake", "media", "inventory", "channel"}
     for symbol in (
         "IntakeProposalValidationPort",
         "IntakeGenerationConfigResolver",
@@ -433,11 +454,10 @@ def test_web_group_blockers_lists_verified_missing_production_symbols() -> None:
         "IntakeProductApplyExecutor",
     ):
         assert symbol in blockers["intake"]
-    # channel：payload 编译器与具体 marketplace 适配器/SDK 适配器缺失
+    assert blockers["media"] == ("MutationPreconditionChecker(product.apply detail mutation)",)
+    assert "ReallocationStore" in blockers["inventory"]
     assert "PlanPayloadComposer" in blockers["channel"]
     assert any("ChannelAdapter" in symbol for symbol in blockers["channel"])
-    # 无已知缺失符号的组不出现（不做“缺证据即阻塞”的过度申报）
-    assert "media" not in blockers and "inventory" not in blockers
 
 
 def test_web_dependencies_default_requires_all_groups_fail_closed(tmp_path) -> None:
@@ -455,6 +475,7 @@ def test_web_dependencies_default_requires_all_groups_fail_closed(tmp_path) -> N
     ]
     blockers = error.details["blockers"]
     assert "IntakeProposalValidationPort" in blockers["intake"]
+    assert "ReallocationStore" in blockers["inventory"]
     assert "PlanPayloadComposer" in blockers["channel"]
     blob = f"{error} | {json.dumps(error.details)}"
     assert _config(tmp_path).data_root not in blob
@@ -649,6 +670,12 @@ def test_worker_bundle_reuses_same_database_data_root_and_execution_services(
     assert bundle.lock is runtime.lock
     assert bundle.user_repository is runtime.user_repository
     assert bundle.audit_repository is runtime.audit_repository
+    # 真实领域仓库单例共享（Worker 执行服务可直接装配；同一 DB/数据根）
+    assert bundle.channel_store is runtime.channel_store
+    assert bundle.hero_versions is runtime.hero_versions
+    assert bundle.product_gallery is runtime.product_gallery
+    assert bundle.inventory_ledger is runtime.inventory_ledger
+    assert bundle.purchase_costs is runtime.purchase_costs
     # 启动恢复：委托既有 MutationRecoveryService（空库零 pending → 零动作）
     summary = bundle.recover_pending()
     assert summary.scanned == 0

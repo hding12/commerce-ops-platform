@@ -72,6 +72,19 @@ from commerce_ops.infrastructure.sqlite.repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
 )
+from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteChannelStore
+from commerce_ops.infrastructure.sqlite.gallery_repository import (
+    SQLiteProductGalleryRepository,
+)
+from commerce_ops.infrastructure.sqlite.hero_repository import (
+    SQLiteHeroVersionRepository,
+)
+from commerce_ops.infrastructure.sqlite.inventory_repository import (
+    SQLiteInventoryLedgerRepository,
+)
+from commerce_ops.infrastructure.sqlite.inventory_cost_repository import (
+    SQLitePurchaseCostRepository,
+)
 from commerce_ops.infrastructure.system import (
     SQLiteSystemStateAuditRepository,
     SQLiteSystemStateRepository,
@@ -108,19 +121,29 @@ _LOCK_SUFFIX = ".lock"
 # secret 由任务合同规定只接受显式注入的窄 provider/value，本模块不读取任何
 # secrets 文件布局。
 #
-# 当前已核实阻塞（可读符号名）：
+# 当前已核实阻塞（可读符号名；均为“方法面无法由 src 生产类满足”的核实结论）：
 # - intake：AI 生成/校验/Apply 侧生产实现缺失——
 #   ``IntakeProposalValidationPort``、``IntakeGenerationConfigResolver``、
 #   ``ProductTypeResolver``、``ProductKeyAllocator``、``SnapshotFactory``、
 #   ``IntakeTemporaryStorage``、``IntakeRecoveryService``、
-#   ``IntakeProductApplyExecutor``（各符号在 application/intake 仅存 Protocol
-#   定义或私有辅助；无导出生产实现）。
+#   ``IntakeProductApplyExecutor``（在 application/intake 仅存 Protocol 定义
+#   或私有辅助，无导出生产实现）。
+# - media：detail/gallery/hero 的仓库、文件 Blob、媒体上下文适配器与写门禁
+#   均有真实生产类，但 **detail 提交面**缺生产实现：detail action 提交的是
+#   产品 Mutation（``DetailMutationSubmitter`` 需注入通用 ``MutationExecutor``），
+#   而 ``MutationExecutor`` 的 ``precondition_checker``（Use Case 业务前置检查）
+#   在 src 只有 Protocol、没有任何生产实现（S2 屏障以来一直由测试替身注入）——
+#   阻塞符号 ``MutationPreconditionChecker``。
+# - inventory：ledger/cost/sku registry 仓库均有真实生产类，但 web 分配面所需
+#   ``ReallocationStore`` 生产实现缺失：``allocation_service`` 的分配服务要求
+#   的 store 方法面（save_plan/enqueue_step/apply_step_outcome/reconcile_step/
+#   discard_plan/get_plan/get_allocations/get_change…）在全部 src 中没有任何
+#   生产类实现（infra 的 ``SQLiteReallocationRepository`` 只有另一套
+#   create_plan/commit_* 方法面，与 web 分配服务不匹配）。
 # - channel：发布 payload 编译器与具体 marketplace 适配器缺失——
 #   ``PlanPayloadComposer``（全仓库无 ``compose(plan)`` 生产实现）、
 #   per-marketplace ``ChannelAdapter``（adapters/channel 只有 Bridge，SDK
 #   适配器/凭据属渠道包与 secrets 布局，不在 commerce-ops src）。
-# - media/inventory：S4/S5 的仓库（gallery/hero/ledger/cost/allocation/sku）、
-#   文件 Blob/Revision 仓库与写门禁均有真实生产类；本表不含其符号。
 
 #: 组名 → 阻塞符号（确定性、可读、稳定；用于默认装配失败与诊断）。
 _BLOCKED_GROUP_SYMBOLS: dict[str, tuple[str, ...]] = {
@@ -133,6 +156,12 @@ _BLOCKED_GROUP_SYMBOLS: dict[str, tuple[str, ...]] = {
         "IntakeTemporaryStorage",
         "IntakeRecoveryService",
         "IntakeProductApplyExecutor",
+    ),
+    "media": (
+        "MutationPreconditionChecker(product.apply detail mutation)",
+    ),
+    "inventory": (
+        "ReallocationStore",
     ),
     "channel": (
         "PlanPayloadComposer",
@@ -512,6 +541,11 @@ class Runtime:
         "_maintenance_gate",
         "_recovery_service",
         "_persisted_state",
+        "_channel_store",
+        "_hero_versions",
+        "_product_gallery",
+        "_inventory_ledger",
+        "_purchase_costs",
     )
 
     def __init__(self, *, config: RuntimeConfig, facts: RuntimeFacts) -> None:
@@ -570,6 +604,12 @@ class Runtime:
         self._maintenance_gate = maintenance_gate
         self._recovery_service = recovery_service
         self._persisted_state = persisted_state
+        # —— 真实业务仓库单例（Web/Worker 复用同一实例；构造零 IO 副作用）——
+        self._channel_store = SQLiteChannelStore(database)
+        self._hero_versions = SQLiteHeroVersionRepository(database)
+        self._product_gallery = SQLiteProductGalleryRepository(database)
+        self._inventory_ledger = SQLiteInventoryLedgerRepository(database)
+        self._purchase_costs = SQLitePurchaseCostRepository(database)
 
     # ------------------------------------------------------------ 共享基础
 
@@ -633,6 +673,29 @@ class Runtime:
     def user_repository(self) -> SQLiteUserRepository:
         """生产用户权威存储（migration 14；用户管理写操作入口，供 CLI admin 叶）。"""
         return self._user_repository
+
+    # ------------------------------------------------------------ 领域仓库面
+
+    @property
+    def channel_store(self) -> SQLiteChannelStore:
+        """渠道 Plan/Listing/Submission/Job/账号窄仓库（真实 SQLite 单例）。"""
+        return self._channel_store
+
+    @property
+    def hero_versions(self) -> SQLiteHeroVersionRepository:
+        return self._hero_versions
+
+    @property
+    def product_gallery(self) -> SQLiteProductGalleryRepository:
+        return self._product_gallery
+
+    @property
+    def inventory_ledger(self) -> SQLiteInventoryLedgerRepository:
+        return self._inventory_ledger
+
+    @property
+    def purchase_costs(self) -> SQLitePurchaseCostRepository:
+        return self._purchase_costs
 
     # ------------------------------------------------------------ 服务面
 
@@ -970,6 +1033,27 @@ class WorkerBundle:
     @property
     def audit_repository(self) -> SQLiteAuditEventRepository:
         return self.runtime.audit_repository
+
+    @property
+    def channel_store(self) -> "SQLiteChannelStore":
+        """真实渠道窄仓库单例（与 Web 侧共享同一数据库实例）。"""
+        return self.runtime.channel_store
+
+    @property
+    def hero_versions(self) -> "SQLiteHeroVersionRepository":
+        return self.runtime.hero_versions
+
+    @property
+    def product_gallery(self) -> "SQLiteProductGalleryRepository":
+        return self.runtime.product_gallery
+
+    @property
+    def inventory_ledger(self) -> "SQLiteInventoryLedgerRepository":
+        return self.runtime.inventory_ledger
+
+    @property
+    def purchase_costs(self) -> "SQLitePurchaseCostRepository":
+        return self.runtime.purchase_costs
 
     @property
     def runtime_mode(self) -> SystemRuntimeMode:
