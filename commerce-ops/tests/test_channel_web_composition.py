@@ -31,13 +31,18 @@ import hashlib
 import importlib.util
 import pathlib
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Iterator
 
 import pytest
 from fastapi.testclient import TestClient
 
-from commerce_ops.application.channel import JobStatus, SubmissionStatus
+from commerce_ops.application.channel import ListingPlan, JobStatus, SubmissionStatus
+from commerce_ops.application.channel.media_preparation import (
+    ChannelMediaPreparationStatus,
+    ExternalPictureMapping,
+)
 from commerce_ops.application.channel.payload import canonical_json_bytes
 from commerce_ops.application.contracts import Role
 from commerce_ops.application.contracts.errors import ConfigurationError
@@ -111,6 +116,67 @@ PRICE_STD = 15990
 PRICE_ROJ = 16990
 
 
+class CompositionMediaPreparation:
+    """组合测试用渠道图片准备服务（结构 conform Web 注入面；默认全部 READY）。
+
+    fixture 未持有媒体上传仓库/解析器，本 fake 按计划身份确定性返回安全状态：
+    默认 ``state='ready'``（overall_ready + 编译完整 mapping）保证既有确认主链路
+    不受影响；测试可切换 missing/pending/failed/unknown 观察 ``media_not_ready``
+    门禁、计数每次 inspect/prepare 调用（顺序敏感）并注入 prepare 失败。
+    """
+
+    def __init__(self, state: str = "ready") -> None:
+        self.state = state
+        self.prepare_calls: list[str] = []
+        self.inspect_calls: list[str] = []
+        self.prepare_error: Exception | None = None
+
+    def _mapping(self, plan: ListingPlan) -> ExternalPictureMapping:
+        return ExternalPictureMapping(
+            plan_id=plan.plan_id,
+            channel_account_key=plan.channel_account_key,
+            source_revision_id=plan.source_revision_id,
+            pictures_by_sku={
+                member.internal_sku: (f"ext-{member.internal_sku}-1",)
+                for member in plan.members
+            },
+        )
+
+    def _status(self, plan: ListingPlan) -> ChannelMediaPreparationStatus:
+        identity = {
+            "plan_id": plan.plan_id,
+            "source_revision_id": plan.source_revision_id,
+            "channel_account_key": plan.channel_account_key,
+        }
+        if self.state == "ready":
+            return ChannelMediaPreparationStatus(
+                **identity, total=1, missing=0, pending=0,
+                ready=1, failed=0, unknown=0, mapping=self._mapping(plan),
+            )
+        counts: dict[str, int] = {"missing": 0, "pending": 0, "ready": 0,
+                                 "failed": 0, "unknown": 0}
+        counts[self.state] = 1
+        return ChannelMediaPreparationStatus(
+            **identity, total=1, mapping=None, **counts,
+        )
+
+    def inspect(self, plan: ListingPlan) -> ChannelMediaPreparationStatus:
+        self.inspect_calls.append(plan.plan_id)
+        return self._status(plan)
+
+    def prepare(self, plan: ListingPlan) -> ExternalPictureMapping:
+        self.prepare_calls.append(plan.plan_id)
+        if self.prepare_error is not None:
+            raise self.prepare_error
+        self.state = "ready"
+        return self._mapping(plan)
+
+
+def channel_bundle_with_media(comp: Any, media: CompositionMediaPreparation) -> ChannelApiServices:
+    """fixture 渠道整组 + S7-01o 媒体准备服务（fixture 未提供真实上传仓库）。"""
+    return replace(comp.channel_bundle(), media_preparation=media)
+
+
 @contextlib.contextmanager
 def composition_ctx(
     base_dir: str | None = None,
@@ -124,9 +190,15 @@ def composition_ctx(
 
 def build_composition_app(
     *, channel: Any = "fixture", media: Any = "fixture",
+    media_prep: CompositionMediaPreparation | None = None,
     users: dict[str, Role] | None = None,
 ) -> tuple[Any, Any]:
-    """返回 (composition, app)；create_app 显式注入组合。"""
+    """返回 (composition, app)；create_app 显式注入组合。
+
+    ``channel='fixture'`` 时自动把渠道整组与一个新的媒体准备服务组合（默认
+    READY，既有确认主链路不受影响）；``media_prep`` 可注入自定义/有状态实例。
+    显式传入非 ``'fixture'`` 的 bundle/对象时按原样使用（不自动补字段）。
+    """
     comp = fixture.build_fixture_composition()
     kwargs: dict[str, Any] = {
         "resolve_user_role": FixedUserAccessResolver(dict(users or USERS)),
@@ -135,7 +207,8 @@ def build_composition_app(
         "allowed_hosts": set(ALLOWED),
     }
     if channel == "fixture":
-        kwargs["channel_services"] = comp.channel_bundle()
+        prep = media_prep if media_prep is not None else CompositionMediaPreparation()
+        kwargs["channel_services"] = channel_bundle_with_media(comp, prep)
     elif channel is not None:
         kwargs["channel_services"] = channel
     if media == "fixture":
@@ -251,14 +324,17 @@ def test_channel_group_independent_from_media_and_invalid_bundle_fail_closed() -
         with client_for(app, "bob") as client:
             assert client.get("/channel").status_code == 404
             assert client.get(f"/api/v1/products/{PRODUCT_ROJAS}/media-workspace").status_code == 200
-    # 非法组合在 FastAPI 构造前 fail-closed。
+    # 非法组合在 FastAPI 构造前 fail-closed（S7-01o：media_preparation 为组合
+    # 启用时的必需字段；缺失/不满足协议同样拒绝）。
     with composition_ctx() as comp:
         bundle = comp.channel_bundle()
+        media = CompositionMediaPreparation()
         base = dict(
             query=bundle.query, commands=bundle.commands,
             account_checks=bundle.account_checks, live_queries=bundle.live_queries,
             catalog=bundle.catalog, plan_checks=bundle.plan_checks,
-            payload_composer=bundle.payload_composer, ai=bundle.ai, clock=bundle.clock,
+            payload_composer=bundle.payload_composer, ai=bundle.ai,
+            media_preparation=media, clock=bundle.clock,
         )
         duck = SimpleNamespace(**base)
         for bad in (object(), duck):
@@ -272,18 +348,21 @@ def test_channel_group_independent_from_media_and_invalid_bundle_fail_closed() -
             ChannelApiServices(**{**base, "catalog": object()}),  # type: ignore[arg-type]
             ChannelApiServices(**{**base, "plan_checks": None}),  # type: ignore[arg-type]
             ChannelApiServices(**{**base, "ai": object()}),  # type: ignore[arg-type]
+            ChannelApiServices(**{**base, "media_preparation": None}),  # type: ignore[arg-type]
+            ChannelApiServices(**{**base, "media_preparation": object()}),  # type: ignore[arg-type]
             ChannelApiServices(**{**base, "clock": object()}),  # type: ignore[arg-type]
         ]
         for bad in cases:
             with pytest.raises(ConfigurationError) as exc:
                 build_composition_app(channel=bad)
             assert str(exc.value.details["field"]).startswith("channel_services.")
-        # clock 缺省 None 合法。
+        # clock 缺省 None 合法；media_preparation 必需且满足 Protocol。
         ok = ChannelApiServices(
             query=bundle.query, commands=bundle.commands,
             account_checks=bundle.account_checks, live_queries=bundle.live_queries,
             catalog=bundle.catalog, plan_checks=bundle.plan_checks,
             payload_composer=bundle.payload_composer, ai=bundle.ai,
+            media_preparation=media,
         )
         _, app_ok = build_composition_app(channel=ok)
         with client_for(app_ok, "bob") as client:
@@ -294,7 +373,8 @@ def test_construction_no_thread_or_worker_and_export_surface() -> None:
     # create_app 构造本身不启动线程/网络/Worker（fixture 的 Worker 只由测试显式驱动）。
     with composition_ctx() as comp:
         before = threading.active_count()
-        _, app = build_composition_app(channel=comp.channel_bundle())
+        bundle = channel_bundle_with_media(comp, CompositionMediaPreparation())
+        _, app = build_composition_app(channel=bundle)
         assert threading.active_count() == before
         with client_for(app, "alice") as client:
             assert client.get("/channel").status_code == 200
@@ -910,3 +990,146 @@ def test_fixture_environment_guard_and_uvicorn_entry(
     args = fixture.parse_args(["--port", "8899", "--actor", "peter", "--with-fake-worker"])
     assert args.port == 8899 and args.with_fake_worker is True
     assert callable(fixture.run_fixture_server)
+
+
+# ============================ S7-01o 媒体准备 Web 链路（真实 SQLite + 确认门禁）
+
+
+def test_fixture_get_plan_media_status_safe_on_real_store() -> None:
+    """真实 SQLite fixture：GET 计划在 plan 外返回安全媒体状态（窗口内 inspect
+    恰一次）；窗口外（canceled 等）返回 null 且零 inspect。"""
+    prep = CompositionMediaPreparation()
+    comp, app = build_composition_app(media_prep=prep)
+    try:
+        with client_for(app, "alice") as client:
+            data = client.get(f"/api/v1/channel/plans/{PLAN_ML_DRAFT}").json()["data"]
+            assert set(data) == {"plan", "media_preparation"}
+            block = data["media_preparation"]
+            assert set(block) == {
+                "plan_id", "source_revision_id", "channel_account_key",
+                "total", "missing", "pending", "ready", "failed", "unknown",
+                "overall_ready",
+            }
+            assert block["plan_id"] == PLAN_ML_DRAFT
+            assert block["overall_ready"] is True
+            confirmed = client.get(f"/api/v1/channel/plans/{PLAN_ML_OK}").json()["data"]
+            assert confirmed["media_preparation"]["overall_ready"] is True
+        # 窗口外：取消已确认计划 → partially_canceled/canceled → 媒体状态 null
+        # 且零 inspect（窗口外计划不做媒体准备）。
+        with client_for(app, "peter") as client:
+            resp = client.post(
+                f"/api/v1/channel/plans/{PLAN_ML_OK}/actions",
+                json={"action": "cancel", "reason": "测试下架"},
+                headers=write_headers(app, "peter", idempotency="media-cancel-1"),
+            )
+            assert resp.status_code == 200, resp.text
+        assert prep.inspect_calls == [PLAN_ML_DRAFT, PLAN_ML_OK]
+        with client_for(app, "alice") as client:
+            canceled = client.get(f"/api/v1/channel/plans/{PLAN_ML_OK}").json()["data"]
+            assert canceled["plan"]["status"] in ("canceled", "partially_canceled")
+            assert canceled["media_preparation"] is None  # 窗口外 → null
+            # canceled 计划的 GET 不触发 inspect（零新增调用）。
+            assert prep.inspect_calls == [PLAN_ML_DRAFT, PLAN_ML_OK]
+            # 安全：正文不含 mapping/媒体身份/hash/路径。
+            text = client.get(f"/api/v1/channel/plans/{PLAN_ML_DRAFT}").text
+            for token in ("sha256", "external_picture_id", "media_id", "mapping"):
+                assert token not in text
+    finally:
+        comp.close()
+
+
+def test_fixture_media_not_ready_blocks_confirm_then_prepare_unblocks_with_worker() -> None:
+    """真实链路：媒体未就绪 → confirm 阻断（零 Submission/Job）；显式 prepare →
+    重新 confirm 成功 → 真实 Worker 执行到终态。确认路径绝不隐式 prepare。"""
+    prep = CompositionMediaPreparation(state="missing")
+    comp, app = build_composition_app(media_prep=prep)
+    try:
+        subs_before = {s.submission_id
+                       for s in comp.store.list_submissions_for_account(ACCOUNT_ML)}
+        jobs_before = {j.job_id for s in subs_before
+                       for j in comp.store.list_jobs_for_submission(s)}
+        with client_for(app, "peter") as client:
+            # 1) 未就绪 → media_not_ready（state=missing）；无任何提交/Job/上传。
+            resp = client.post(
+                f"/api/v1/channel/plans/{PLAN_ML_DRAFT}/actions",
+                json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="media-confirm-1"),
+            )
+            assert resp.status_code == 409, resp.text
+            err = resp.json()["error"]
+            assert err["details"] == {
+                "field": "media", "reason": "media_not_ready", "state": "missing",
+            }
+            assert "尚未准备" in err["message"]
+            assert prep.inspect_calls == [PLAN_ML_DRAFT]
+            assert prep.prepare_calls == []
+            subs_after = {s.submission_id
+                          for s in comp.store.list_submissions_for_account(ACCOUNT_ML)}
+            assert subs_after == subs_before
+            # 2) 显式 prepare（唯一上传入口）→ inspect 恰一次，状态 READY。
+            resp = client.post(
+                f"/api/v1/channel/plans/{PLAN_ML_DRAFT}/media/actions",
+                json={"action": "prepare"},
+                headers=write_headers(app, "peter", idempotency="media-prepare-1"),
+            )
+            assert resp.status_code == 200, resp.text
+            assert prep.prepare_calls == [PLAN_ML_DRAFT]
+            assert prep.inspect_calls == [PLAN_ML_DRAFT, PLAN_ML_DRAFT]
+            # 3) 重新 confirm：提交前 inspect 恰一次；确认路径绝不 prepare。
+            resp = client.post(
+                f"/api/v1/channel/plans/{PLAN_ML_DRAFT}/actions",
+                json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="media-confirm-2"),
+            )
+            assert resp.status_code == 200, resp.text
+            data = resp.json()["data"]
+            assert data["plan"]["status"] == "confirmed"
+            submission = data["submission"]
+            assert submission["status"] == "queued"
+            assert prep.inspect_calls == [PLAN_ML_DRAFT, PLAN_ML_DRAFT, PLAN_ML_DRAFT]
+            assert prep.prepare_calls == [PLAN_ML_DRAFT]
+        # 真实 Worker 领取执行 → 终态（SQLite 持久化刷新）。
+        assert drain_worker(comp) >= 1
+        stored = comp.store.get_submission(submission["submission_id"])
+        assert stored is not None and stored.status is SubmissionStatus.SUCCEEDED
+        with client_for(app, "alice") as client:
+            plan = client.get(f"/api/v1/channel/plans/{PLAN_ML_DRAFT}").json()["data"]["plan"]
+            assert plan["status"] == "confirmed"
+    finally:
+        comp.close()
+
+
+def test_fixture_media_unknown_state_forbids_auto_retry_and_reconcile_text() -> None:
+    """UNKNOWN：确认阻断文案明确人工与渠道核对、禁止自动重试；不创建任何提交。"""
+    prep = CompositionMediaPreparation(state="unknown")
+    comp, app = build_composition_app(media_prep=prep)
+    try:
+        with client_for(app, "peter") as client:
+            resp = client.post(
+                f"/api/v1/channel/plans/{PLAN_ML_DRAFT}/actions",
+                json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="media-unknown-1"),
+            )
+            assert resp.status_code == 409
+            err = resp.json()["error"]
+            assert err["details"]["reason"] == "media_not_ready"
+            assert err["details"]["state"] == "unknown"
+            assert "人工" in err["message"] and "核对" in err["message"]
+            assert "自动重试" in err["message"]
+            assert prep.prepare_calls == []
+        # 不产生任何新 Submission（真实 store 复核）。
+        ml_subs = {s.submission_id
+                   for s in comp.store.list_submissions_for_account(ACCOUNT_ML)}
+        assert len(ml_subs) == 5
+        # 人工对账后把素材修正为 READY 才能继续（显式再次 prepare 由 Web 动作提供）。
+        prep.state = "ready"
+        with client_for(app, "peter") as client:
+            resp = client.post(
+                f"/api/v1/channel/plans/{PLAN_ML_DRAFT}/actions",
+                json={"action": "confirm"},
+                headers=write_headers(app, "peter", idempotency="media-unknown-2"),
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["data"]["plan"]["status"] == "confirmed"
+    finally:
+        comp.close()

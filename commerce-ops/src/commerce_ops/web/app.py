@@ -52,13 +52,14 @@ Inventory（S5-03C 页面整组）：
 Channel（S6-05C 页面整组）：
 - ``channel_services``（``ChannelApiServices``，定义于 ``web.api`` 根）缺省为
   None → 渠道运营**页面 router（``pages.channel``）与全部渠道 API Router**
-  （``create_channel_router`` 的 13 个冻结端点）**整组不注册**，既有 Web 行为
-  不变。
+  （``create_channel_router`` 的 14 个冻结端点，含 S7-01o 计划媒体准备动作）
+  **整组不注册**，既有 Web 行为不变。
 - ``channel_services`` 合法注入 → **同时**注册渠道页面 router 与
   ``create_channel_router(...)`` 全部端点（杜绝页面/API 半启用），所有端点统一
-  经过既有全局安全中间件；八个服务字段（本地查询 / 写命令 / 账号轻量检查 /
-  单 Listing 实时查询 / 官方类目 / 计划校验 / payload 编译器 / AI 建议）必须满足
-  ``web.api.channel`` 各注入 Protocol，``clock`` 可选（None → 回退系统时钟）。
+  经过既有全局安全中间件；九个服务字段（本地查询 / 写命令 / 账号轻量检查 /
+  单 Listing 实时查询 / 官方类目 / 计划校验 / payload 编译器 / AI 建议 /
+  S7-01o 渠道图片准备服务）必须满足 ``web.api.channel`` 各注入 Protocol，
+  ``clock`` 可选（None → 回退系统时钟）。
   组合校验（纯函数 ``_validate_channel_composition``）同样在 **FastAPI 构造与
   任何 include_router / mount 之前**完成，非法 / 缺失 / 半组启用抛
   ``ConfigurationError`` fail-closed。生产默认装配只做**显式依赖注入**：
@@ -116,6 +117,7 @@ from .api.channel import (
     ChannelClock,
     ChannelCommandProtocol,
     ChannelListingLiveQueryService,
+    ChannelMediaPreparationService,
     ChannelPlanChecksService,
     ChannelQueryProtocol,
     PlanPayloadComposer,
@@ -176,8 +178,10 @@ def _validate_collection(values: Any, label: str) -> None:
             )
 
 
-#: Channel 组合包八字段 → ``web.api.channel`` 各注入 Protocol 的校验映射。
+#: Channel 组合包九字段 → ``web.api.channel`` 各注入 Protocol 的校验映射。
 #: ``clock`` 可选（None → ``create_channel_router`` 回退系统时钟），单独校验。
+#: S7-01o：``media_preparation`` 为必需服务字段——组合启用而缺失/不满足 Protocol
+#: 一律在此 fail-closed（Web 层绝不半启用渠道图片门禁）。
 _CHANNEL_FIELD_PROTOCOLS: tuple[tuple[str, type], ...] = (
     ("query", ChannelQueryProtocol),
     ("commands", ChannelCommandProtocol),
@@ -187,6 +191,7 @@ _CHANNEL_FIELD_PROTOCOLS: tuple[tuple[str, type], ...] = (
     ("plan_checks", ChannelPlanChecksService),
     ("payload_composer", PlanPayloadComposer),
     ("ai", ChannelAiSuggestionService),
+    ("media_preparation", ChannelMediaPreparationService),
 )
 
 
@@ -200,6 +205,8 @@ def _validate_channel_composition(
     相应 runtime Protocol、``clock`` 非 None 但不满足 ``ChannelClock``）在此抛
     稳定 ``ConfigurationError`` fail-closed，保证非法 build 不会进入 app 构造
     与路由注册路径（不产生半启用 / 部分注册 app，也不触发构造副作用）。
+    S7-01o：``media_preparation`` 是组合启用时的必需字段（缺失/不满足协议一律
+    拒绝，杜绝「页面/API 已挂、媒体门禁缺失」的半启用状态）。
     缺省 None（整组关闭）合法。
     """
     if channel_services is None:
@@ -420,12 +427,14 @@ def create_app(
     ``web.api`` 根）：
 
     - 缺省 → 渠道运营页面与全部渠道 API Router（``create_channel_router`` 的
-      13 个冻结端点）整组不注册（既有 Web 行为不变）。
+      14 个冻结端点，含 S7-01o ``.../media/actions``）整组不注册（既有 Web 行为
+      不变）。
     - 合法注入 → **同时**注册渠道页面 router（``pages.channel``）与
-      ``create_channel_router`` 全部端点；八个服务字段非 ``ChannelApiServices``
-      / 任一缺失或不满足 ``web.api.channel`` 相应注入 Protocol →
-      ``ConfigurationError`` fail-closed；``clock`` 可选（None → 回退系统 UTC
-      时钟）。页面与 API 共用同一整组开关，不半启用。
+      ``create_channel_router`` 全部端点；九个服务字段非 ``ChannelApiServices``
+      / 任一缺失或不满足 ``web.api.channel`` 相应注入 Protocol（S7-01o 起含
+      ``media_preparation`` 必需字段）→ ``ConfigurationError`` fail-closed；
+      ``clock`` 可选（None → 回退系统 UTC 时钟）。页面与 API 共用同一整组开关，
+      不半启用。
 
     Intake / Media / Inventory / Channel 四组彼此独立：可分别关闭、只启用任一组
     或同时启用。全部组合校验由 ``_validate_intake_composition`` /
@@ -436,11 +445,14 @@ def create_app(
     ``channel_services`` 注入的 ``payload_composer`` 是**唯一**的正式发布 payload
     编译器来源（Web 层不推断生产渠道 payload，也不从 variant_key 猜测颜色 / 尺码
     / 图片映射）；``account_checks`` / ``live_queries`` / ``catalog`` /
-    ``plan_checks`` / ``ai`` 分别为账号轻量检查 / 单 Listing 实时查询 / 官方类目
-    / 确认前计划校验 / 类目搜索词 AI 建议的**真实 concrete service**（如
-    ``adapters.channel.ChannelReadServices`` /
+    ``plan_checks`` / ``ai`` / ``media_preparation`` 分别为账号轻量检查 / 单
+    Listing 实时查询 / 官方类目 / 确认前计划校验 / 类目搜索词 AI 建议 / 渠道图片
+    准备编排（只读 ``inspect`` 门禁 + 显式 ``prepare``）的**真实 concrete
+    service**（如 ``adapters.channel.ChannelReadServices`` /
     ``application.channel.ChannelPlanChecksService`` /
-    ``application.channel.ChannelAiSuggestionService``），由组合方显式提供。
+    ``application.channel.ChannelAiSuggestionService`` /
+    ``application.channel.ChannelMediaPreparationService``），由组合方显式提供。
+    Web 层绝不隐式上传：渠道图片只经 ``.../media/actions`` 的显式 ``prepare``。
     """
     _validate_intake_composition(intake_services, intake_ai_scheduler)
     _validate_media_composition(media_services)
@@ -538,6 +550,7 @@ def create_app(
                 plan_checks=channel_services.plan_checks,
                 payload_composer=channel_services.payload_composer,
                 ai=channel_services.ai,
+                media_preparation=channel_services.media_preparation,
                 clock=channel_services.clock,
             )
         )

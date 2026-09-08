@@ -90,6 +90,10 @@ from commerce_ops.application.channel.operations import (
     resubmit_submission as ops_resubmit_submission,
     set_channel_price as ops_set_channel_price,
 )
+from commerce_ops.application.channel.media_preparation import (
+    ChannelMediaPreparationStatus,
+    ExternalPictureMapping,
+)
 from commerce_ops.application.channel.payload import FrozenPayload
 from commerce_ops.application.channel.services import (
     CHANNEL_WRITE_OPERATION,
@@ -118,6 +122,7 @@ from commerce_ops.web.api.channel import (
     CATEGORY_SEARCH_PATH,
     JOB_PATH,
     LISTING_PATH,
+    MEDIA_ACTIONS_PATH,
     OVERVIEW_PATH,
     PLAN_ACTIONS_PATH,
     PLAN_PATH,
@@ -130,6 +135,7 @@ from commerce_ops.web.api.channel import (
     ChannelClock,
     ChannelCommandProtocol,
     ChannelListingLiveQueryService,
+    ChannelMediaPreparationService,
     ChannelPlanChecksService,
     ChannelQueryProtocol,
     PlanPayloadComposer,
@@ -220,6 +226,10 @@ def plans_url() -> str:
 
 def plan_action_url(plan_id: str = PLAN_DRAFT) -> str:
     return _url(PLAN_ACTIONS_PATH, plan_id=plan_id)
+
+
+def media_action_url(plan_id: str = PLAN_DRAFT) -> str:
+    return _url(MEDIA_ACTIONS_PATH, plan_id=plan_id)
 
 
 def submission_action_url(submission_id: str) -> str:
@@ -1285,7 +1295,11 @@ class FakeChecks:
 class FakeComposer:
     """确认时由计划确定性派生正式发布 payload 文档（不含任何内部身份/密钥）。"""
 
+    def __init__(self) -> None:
+        self.calls: int = 0
+
     def compose(self, plan: ListingPlan) -> dict[str, Any]:
+        self.calls += 1
         return {
             "schema_version": plan.schema_version,
             "plan_id": plan.plan_id,
@@ -1310,6 +1324,67 @@ class FakeClock:
         return _at(2000)
 
 
+class FakeMediaPreparation:
+    """结构 conform ``ChannelMediaPreparationService``（S7-01o Web 面测试）。
+
+    行为镜像 Application 编排的**结果语义**（本测试不复制 claim/settle 逻辑）：
+
+    - ``state``：``ready`` / ``missing`` / ``pending`` / ``failed`` /
+      ``unknown`` —— ``inspect(plan)`` 按该状态返回安全 ``ChannelMediaPreparationStatus``
+      （默认 ready → ``overall_ready`` 且携带编译完整 mapping，与真实服务一致；
+      其余状态 → 对应计数为 1、mapping None）。
+    - ``prepare(plan)``：记录调用；缺省成功后把状态推进到 ``ready``（镜像真实
+      prepare 把所有素材推进 READY）；可注入 ``prepare_error`` 验证失败路径。
+    - 全程只记录 plan_id，不回显/不暴露任何媒体身份 / hash / URL / 路径。
+    """
+
+    def __init__(self, state: str = "ready") -> None:
+        self.state = state
+        self.prepare_calls: list[str] = []
+        self.inspect_calls: list[str] = []
+        self.prepare_error: Exception | None = None
+
+    def _mapping(self, plan: ListingPlan) -> ExternalPictureMapping:
+        return ExternalPictureMapping(
+            plan_id=plan.plan_id,
+            channel_account_key=plan.channel_account_key,
+            source_revision_id=plan.source_revision_id,
+            pictures_by_sku={
+                member.internal_sku: (f"ext-{member.internal_sku}-1",)
+                for member in plan.members
+            },
+        )
+
+    def _status(self, plan: ListingPlan) -> ChannelMediaPreparationStatus:
+        identity = {
+            "plan_id": plan.plan_id,
+            "source_revision_id": plan.source_revision_id,
+            "channel_account_key": plan.channel_account_key,
+        }
+        if self.state == "ready":
+            return ChannelMediaPreparationStatus(
+                **identity, total=1, missing=0, pending=0,
+                ready=1, failed=0, unknown=0, mapping=self._mapping(plan),
+            )
+        counts: dict[str, int] = {"missing": 0, "pending": 0, "ready": 0,
+                                 "failed": 0, "unknown": 0}
+        counts[self.state] = 1
+        return ChannelMediaPreparationStatus(
+            **identity, total=1, mapping=None, **counts,
+        )
+
+    def inspect(self, plan: ListingPlan) -> ChannelMediaPreparationStatus:
+        self.inspect_calls.append(plan.plan_id)
+        return self._status(plan)
+
+    def prepare(self, plan: ListingPlan) -> ExternalPictureMapping:
+        self.prepare_calls.append(plan.plan_id)
+        if self.prepare_error is not None:
+            raise self.prepare_error
+        self.state = "ready"
+        return self._mapping(plan)
+
+
 # ---------------------------------------------------------------------------
 # Web 壳与请求辅助
 # ---------------------------------------------------------------------------
@@ -1331,6 +1406,7 @@ class _Harness:
         self.ai = FakeAi()
         self.composer = FakeComposer()
         self.clock = FakeClock()
+        self.media = FakeMediaPreparation()
         app = create_app(
             resolve_user_role=FixedUserAccessResolver(dict(USERS)),
             csrf_secret=SECRET,
@@ -1347,6 +1423,7 @@ class _Harness:
                 plan_checks=self.plan_checks,
                 payload_composer=self.composer,
                 ai=self.ai,
+                media_preparation=self.media,
                 clock=self.clock,
             )
         )
@@ -1491,6 +1568,7 @@ def test_factory_rejects_missing_or_non_conforming_dependencies() -> None:
         plan_checks=harness.plan_checks,
         payload_composer=harness.composer,
         ai=harness.ai,
+        media_preparation=harness.media,
         clock=harness.clock,
     )
     for name in kwargs:
@@ -2591,3 +2669,359 @@ def test_success_payloads_contain_no_internal_identities_or_secrets() -> None:
                                 "payload_sha256", "frozen_at"}
         assert '"publish": true' not in str(payload)
         assert "price_clp" not in str(payload)
+
+
+# ---------------------------------------------------------------------------
+# S7-01o：GET 计划媒体准备安全公开状态
+# ---------------------------------------------------------------------------
+
+_MEDIA_PUBLIC_KEYS = {
+    "plan_id", "source_revision_id", "channel_account_key",
+    "total", "missing", "pending", "ready", "failed", "unknown",
+    "overall_ready",
+}
+
+
+def _assert_media_public(block: Any, *, plan: dict[str, Any]) -> None:
+    """媒体公开状态只含身份/计数/overall_ready，绝不泄漏 mapping/媒体/hash/路径。"""
+    assert set(block) == _MEDIA_PUBLIC_KEYS
+    assert block["plan_id"] == plan["plan_id"]
+    assert block["source_revision_id"] == plan["source_revision_id"]
+    assert block["channel_account_key"] == plan["channel_account_key"]
+    assert isinstance(block["total"], int)
+    assert isinstance(block["overall_ready"], bool)
+    for key in ("missing", "pending", "ready", "failed", "unknown"):
+        assert isinstance(block[key], int)
+    body = json.dumps(block, ensure_ascii=False)
+    for token in ("mapping", "sha256", "http", "media_id", "external_picture_id",
+                  "failure", "error"):
+        assert token not in body
+
+
+def _stale_draft() -> ListingPlan:
+    """把种子草稿标记 stale（源数据变化后禁止直接发布/准备）。"""
+    store = make_store()
+    draft = store.plans[PLAN_DRAFT]
+    stale = draft.mark_stale(reason="source_changed", at=_at(600))
+    store.plans[PLAN_DRAFT] = stale
+    return stale
+
+
+def test_get_plan_media_status_shape_and_window() -> None:
+    harness = make_harness()
+    with harness.client("alice") as client:  # viewer 只读可用（无需 channel.sync）
+        resp = client.get(plan_url(PLAN_DRAFT))
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert set(data) == {"plan", "media_preparation"}
+        _assert_media_public(data["media_preparation"], plan=data["plan"])
+        assert data["media_preparation"]["overall_ready"] is True
+        assert data["media_preparation"]["ready"] == 1
+        assert data["media_preparation"]["total"] == 1
+        # 已确认计划也在准备窗口内：inspect 恰一次并返回安全状态。
+        resp = client.get(plan_url(PLAN_CONF))
+        assert resp.status_code == 200
+        confirmed = resp.json()["data"]
+        assert confirmed["media_preparation"] is not None
+        _assert_media_public(confirmed["media_preparation"], plan=confirmed["plan"])
+        # 窗口外（blocked_price_changed）→ null，且不调用 inspect。
+        resp = client.get(plan_url(PLAN_BLOCKED))
+        assert resp.status_code == 200
+        assert resp.json()["data"]["media_preparation"] is None
+        assert harness.media.inspect_calls == [PLAN_DRAFT, PLAN_CONF]
+        resp = client.get(plan_url("no-such-plan"))
+        assert resp.status_code == 404
+
+
+def test_get_plan_media_status_distinguishes_each_state() -> None:
+    for state in ("missing", "pending", "failed", "unknown"):
+        harness = make_harness()
+        harness.media.state = state
+        with harness.client("alice") as client:
+            data = client.get(plan_url(PLAN_DRAFT)).json()["data"]
+        block = data["media_preparation"]
+        _assert_media_public(block, plan=data["plan"])
+        assert block["overall_ready"] is False
+        assert block[state] == 1
+        assert block["total"] == 1
+        others = [k for k in ("missing", "pending", "ready", "failed", "unknown")
+                  if k != state]
+        assert all(block[k] == 0 for k in others)
+        assert harness.media.inspect_calls == [PLAN_DRAFT]
+        assert harness.media.prepare_calls == []
+
+
+def test_get_plan_stale_draft_media_null_without_inspect() -> None:
+    stale = _stale_draft()
+    harness = make_harness()
+    harness.store.plans[PLAN_DRAFT] = stale
+    with harness.client("alice") as client:
+        resp = client.get(plan_url(PLAN_DRAFT))
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["plan"]["status"] == "draft"
+    assert data["plan"]["stale"] is True
+    assert data["media_preparation"] is None  # stale 草稿不适用媒体准备
+    assert harness.media.inspect_calls == []
+    assert harness.media.prepare_calls == []
+
+
+# ---------------------------------------------------------------------------
+# S7-01o：显式媒体准备动作（唯一上传入口）
+# ---------------------------------------------------------------------------
+
+
+def test_media_prepare_success_prepare_then_inspect_once_safe_response() -> None:
+    harness = make_harness()
+    harness.media.state = "missing"
+    with harness.client("peter") as client:
+        resp = client.post(media_action_url(PLAN_DRAFT), json={"action": "prepare"},
+                           headers=harness.write_headers("peter", idem="media-1"))
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        assert set(data) == {"media_preparation"}
+        _assert_media_public(data["media_preparation"],
+                             plan=_plan_public_of(harness))
+        assert data["media_preparation"]["overall_ready"] is True
+        # prepare 恰一次 → 随后 inspect 恰一次（顺序敏感）。
+        assert harness.media.prepare_calls == [PLAN_DRAFT]
+        assert harness.media.inspect_calls == [PLAN_DRAFT]
+        # 显式重放（新 Idempotency-Key）：每次请求都显式 prepare 一次（幂等服务）。
+        resp2 = client.post(media_action_url(PLAN_DRAFT), json={"action": "prepare"},
+                            headers=harness.write_headers("peter", idem="media-2"))
+        assert resp2.status_code == 200
+        assert harness.media.prepare_calls == [PLAN_DRAFT, PLAN_DRAFT]
+        assert harness.media.inspect_calls == [PLAN_DRAFT, PLAN_DRAFT]
+        # 计划本身保持草稿；未创建 Submission/Job。
+        plan = client.get(plan_url(PLAN_DRAFT)).json()["data"]["plan"]
+        assert plan["status"] == "draft"
+        assert len(harness.store.submissions) == 6 and len(harness.store.jobs) == 6
+
+
+def _plan_public_of(harness: _Harness) -> dict[str, Any]:
+    plan = harness.store.plans[PLAN_DRAFT]
+    return plan.to_public()
+
+
+def test_media_prepare_requires_publish_viewer_editor_zero_service() -> None:
+    harness = make_harness()
+    with harness.client("alice") as client:  # viewer
+        resp = client.post(media_action_url(PLAN_DRAFT), json={"action": "prepare"},
+                           headers=harness.write_headers("alice", idem="mp-view"))
+        assert_error_json(resp, code="forbidden", reason="channel_publish_required")
+    with harness.client("bob") as client:  # editor
+        resp = client.post(media_action_url(PLAN_DRAFT), json={"action": "prepare"},
+                           headers=harness.write_headers("bob", idem="mp-edit"))
+        assert_error_json(resp, code="forbidden", reason="channel_publish_required")
+    assert harness.media.prepare_calls == []
+    assert harness.media.inspect_calls == []
+    assert len(harness.store.submissions) == 6  # 零写副作用
+
+
+def test_media_prepare_body_strict_only_action_prepare() -> None:
+    harness = make_harness()
+    before = len(harness.commands.write_calls)
+    cases: list[tuple[str, dict[str, Any]]] = [
+        ("mp-wat", {"action": "wat"}),
+        ("mp-confirm", {"action": "confirm"}),
+        ("mp-cancel", {"action": "cancel"}),
+        ("mp-empty", {}),
+        ("mp-junk", {"action": "prepare", "junk": 1}),
+        ("mp-reason", {"action": "prepare", "reason": "x"}),
+        ("mp-type", {"action": 5}),
+    ]
+    with harness.client("peter") as client:
+        for index, (key, body) in enumerate(cases):
+            resp = client.post(media_action_url(PLAN_DRAFT), json=body,
+                               headers=harness.write_headers("peter", idem=key))
+            assert resp.status_code == 400, (key, resp.text)
+            assert resp.json()["error"]["code"] == "invalid_argument"
+    assert harness.media.prepare_calls == []
+    assert harness.media.inspect_calls == []
+    assert len(harness.commands.write_calls) == before
+
+
+def test_media_prepare_plan_state_gates_stale_and_non_draft() -> None:
+    # 已确认计划不可显式准备（plan_not_draft，与草稿编辑语义一致）。
+    harness = make_harness()
+    with harness.client("peter") as client:
+        resp = client.post(media_action_url(PLAN_CONF), json={"action": "prepare"},
+                           headers=harness.write_headers("peter", idem="mp-conf"))
+        assert_error_json(resp, code="invalid_state", reason="plan_not_draft")
+        resp = client.post(media_action_url(PLAN_BLOCKED), json={"action": "prepare"},
+                           headers=harness.write_headers("peter", idem="mp-blocked"))
+        assert_error_json(resp, code="invalid_state", reason="plan_not_draft")
+    assert harness.media.prepare_calls == []
+    assert harness.media.inspect_calls == []
+    # stale 草稿 → plan_stale（prepare/inspect 零调用；固定中文说明）。
+    stale = _stale_draft()
+    harness.store.plans[PLAN_DRAFT] = stale
+    with harness.client("peter") as client:
+        resp = client.post(media_action_url(PLAN_DRAFT), json={"action": "prepare"},
+                           headers=harness.write_headers("peter", idem="mp-stale"))
+        details = assert_error_json(resp, code="invalid_state", reason="plan_stale")
+        assert details == {"field": "stale", "reason": "plan_stale"}
+        assert "源数据已发生变化" in resp.json()["error"]["message"]
+    assert harness.media.prepare_calls == []
+    assert harness.media.inspect_calls == []
+    # 计划不存在 → 404（稳定语义）。
+    with harness.client("peter") as client:
+        resp = client.post(media_action_url("no-such"), json={"action": "prepare"},
+                           headers=harness.write_headers("peter", idem="mp-missing-plan"))
+        assert_error_json(resp, code="not_found", reason="not_found")
+
+
+def test_media_prepare_missing_idempotency_key_rejected_before_service() -> None:
+    harness = make_harness()
+    headers = {X_CSRF_TOKEN: harness.csrf("peter"), "Origin": "http://testserver"}
+    with harness.client("peter") as client:
+        resp = client.post(media_action_url(PLAN_DRAFT), json={"action": "prepare"},
+                           headers=headers)
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "invalid_argument"
+    assert harness.media.prepare_calls == []
+    assert harness.media.inspect_calls == []
+
+
+def test_media_prepare_service_failure_propagates_and_no_inspect() -> None:
+    harness = make_harness()
+    harness.media.state = "missing"
+    harness.media.prepare_error = InvalidStateError(
+        "channel media upload is pending elsewhere",
+        details={"field": "upload", "reason": "upload_pending"},
+    )
+    with harness.client("peter") as client:
+        resp = client.post(media_action_url(PLAN_DRAFT), json={"action": "prepare"},
+                           headers=harness.write_headers("peter", idem="mp-fail"))
+        details = assert_error_json(resp, code="invalid_state", reason="upload_pending")
+        assert details["field"] == "upload"
+        assert "upload_pending" in resp.text
+        assert "sha" not in resp.text
+    # prepare 被调用恰一次；失败后不再 inspect；无任何写副作用。
+    assert harness.media.prepare_calls == [PLAN_DRAFT]
+    assert harness.media.inspect_calls == []
+    assert len(harness.store.submissions) == 6 and len(harness.store.jobs) == 6
+    assert harness.media.state == "missing"
+
+
+# ---------------------------------------------------------------------------
+# S7-01o：confirm 确认媒体硬门禁（只读 inspect；绝不隐式 prepare/上传）
+# ---------------------------------------------------------------------------
+
+_ML_STATE_TOKENS = ("missing", "pending", "failed", "unknown")
+
+
+def test_confirm_media_gate_blocks_each_state_stable_message_and_no_side_effects() -> None:
+    for state in _ML_STATE_TOKENS:
+        harness = make_harness()
+        harness.media.state = state
+        with harness.client("peter") as client:
+            resp = client.post(plan_action_url(PLAN_DRAFT), json={"action": "confirm"},
+                               headers=harness.write_headers("peter", idem=f"mg-{state}"))
+        assert resp.status_code == 409, (state, resp.text)
+        err = resp.json()["error"]
+        details = err["details"]
+        assert details == {"field": "media", "reason": "media_not_ready", "state": state}
+        message = err["message"]
+        assert message  # 固定中文安全说明（非回显）
+        if state == "unknown":
+            assert "人工" in message and "核对" in message and "自动重试" in message
+        elif state == "failed":
+            assert "明确失败" in message
+        elif state == "pending":
+            assert "进行中" in message
+        else:
+            assert "尚未准备" in message and "准备图片" in message
+        # 确认只 inspect 恰一次；prepare/compose/校验/提交零调用；计划保持草稿。
+        assert harness.media.inspect_calls == [PLAN_DRAFT]
+        assert harness.media.prepare_calls == []
+        assert harness.composer.calls == 0
+        assert harness.plan_checks.calls == 0
+        assert len(harness.store.submissions) == 6
+        assert len(harness.store.jobs) == 6
+        assert harness.store.plans[PLAN_DRAFT].status is ListingPlanStatus.DRAFT
+
+
+def test_confirm_gate_blocks_then_explicit_prepare_unblocks_and_never_implicit_upload() -> None:
+    """向导主链路：媒体未就绪 → confirm 阻断；显式 prepare 后 confirm 成功。
+
+    全程确认路径绝不调用 prepare（prepare_calls 只来自显式动作）；每次 confirm
+    请求恰好 inspect 一次。
+    """
+    harness = make_harness()
+    harness.media.state = "missing"
+    with harness.client("peter") as client:
+        # 1) 未准备 → media_not_ready 阻断（不上传、不 compose、无 Submission）。
+        resp = client.post(plan_action_url(PLAN_DRAFT), json={"action": "confirm"},
+                           headers=harness.write_headers("peter", idem="seq-cf-1"))
+        assert_error_json(resp, code="invalid_state", reason="media_not_ready")
+        assert harness.media.inspect_calls == [PLAN_DRAFT]
+        assert harness.media.prepare_calls == []
+        assert harness.composer.calls == 0
+        assert len(harness.store.submissions) == 6
+        # 2) 显式 prepare（唯一上传入口）→ inspect 恰一次，状态 READY。
+        resp = client.post(media_action_url(PLAN_DRAFT), json={"action": "prepare"},
+                           headers=harness.write_headers("peter", idem="seq-prep-1"))
+        assert resp.status_code == 200
+        assert harness.media.prepare_calls == [PLAN_DRAFT]
+        assert harness.media.inspect_calls == [PLAN_DRAFT, PLAN_DRAFT]
+        # 3) confirm 成功：提交前 inspect 恰一次；确认路径零 prepare。
+        resp = client.post(plan_action_url(PLAN_DRAFT), json={"action": "confirm"},
+                           headers=harness.write_headers("peter", idem="seq-cf-2"))
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        assert data["plan"]["status"] == "confirmed"
+        assert data["submission"]["status"] == "queued"
+        assert harness.media.inspect_calls == [PLAN_DRAFT, PLAN_DRAFT, PLAN_DRAFT]
+        assert harness.media.prepare_calls == [PLAN_DRAFT]
+        assert len(harness.store.submissions) == 7 and len(harness.store.jobs) == 7
+
+
+def test_confirm_readiness_checks_on_replay_without_implicit_upload() -> None:
+    """重复确认（幂等重放）也先 inspect 恰一次；不调用 prepare。"""
+    harness = make_harness()
+    with harness.client("peter") as client:
+        resp = client.post(plan_action_url(PLAN_DRAFT), json={"action": "confirm"},
+                           headers=harness.write_headers("peter", idem="rp-cf-1"))
+        assert resp.status_code == 200
+        submission_id = resp.json()["data"]["submission"]["submission_id"]
+        replay = client.post(plan_action_url(PLAN_DRAFT), json={"action": "confirm"},
+                             headers=harness.write_headers("peter", idem="rp-cf-1"))
+        assert replay.status_code == 200
+        assert replay.json()["data"]["submission"]["submission_id"] == submission_id
+    # 每次 confirm 请求 inspect 恰一次；确认路径绝不 prepare。
+    assert harness.media.inspect_calls == [PLAN_DRAFT, PLAN_DRAFT]
+    assert harness.media.prepare_calls == []
+    assert len(harness.store.submissions) == 7
+
+
+def test_confirm_stale_draft_preserves_stale_draft_block_without_media_gate() -> None:
+    """stale 草稿确认：媒体门禁跳过（inspect 零调用），下游以 stale_draft 阻断。"""
+    stale = _stale_draft()
+    harness = make_harness()
+    harness.store.plans[PLAN_DRAFT] = stale
+    with harness.client("peter") as client:
+        resp = client.post(plan_action_url(PLAN_DRAFT), json={"action": "confirm"},
+                           headers=harness.write_headers("peter", idem="stale-cf-1"))
+        assert_error_json(resp, code="invalid_state", reason="stale_draft")
+    assert harness.media.inspect_calls == []
+    assert harness.media.prepare_calls == []
+    assert len(harness.store.submissions) == 6 and len(harness.store.jobs) == 6
+    assert harness.store.plans[PLAN_DRAFT].stale is True
+    assert harness.store.plans[PLAN_DRAFT].status is ListingPlanStatus.DRAFT
+
+
+def test_confirm_role_gates_leave_media_service_untouched() -> None:
+    """Viewer/Editor 确认被拒在媒体服务零调用下发生（角色门禁先于计划/媒体读取）。"""
+    harness = make_harness()
+    with harness.client("alice") as client:
+        resp = client.post(plan_action_url(PLAN_DRAFT), json={"action": "confirm"},
+                           headers=harness.write_headers("alice", idem="rg-v"))
+        assert_error_json(resp, code="forbidden", reason="channel_publish_required")
+    with harness.client("bob") as client:
+        resp = client.post(plan_action_url(PLAN_DRAFT), json={"action": "confirm"},
+                           headers=harness.write_headers("bob", idem="rg-e"))
+        assert_error_json(resp, code="forbidden", reason="channel_publish_required")
+    assert harness.media.inspect_calls == []
+    assert harness.media.prepare_calls == []
+    assert len(harness.store.submissions) == 6

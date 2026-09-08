@@ -42,10 +42,15 @@ Channel（``web.api.channel``；S6-05C 显式整组组合面）：
   ``web.api.channel`` 各注入 Protocol 的 runtime 类型标注）。
   ``create_app`` 在 FastAPI 构造前对整组做纯校验，缺省 ``None`` → 渠道运营
   页面 router（``web.pages.channel``）与全部渠道 API（``create_channel_router``
-  的 13 个冻结端点）**整组不注册**；合法注入 → 页面与 API **同时**注册（同一
-  整组开关，杜绝半启用）。
-- ``web.api.channel`` 模块自身的公开面（九个注入 Protocol / ``ChannelClock`` /
-  ``create_channel_router`` 工厂）保持不变：本包根**不**复制、不经根导出
+  的 14 个冻结端点，含 S7-01o ``.../media/actions`` 显式准备动作）**整组不注
+  册**；合法注入 → 页面与 API **同时**注册（同一整组开关，杜绝半启用）。
+- S7-01o：``ChannelApiServices.media_preparation`` 是渠道整组的**必需**服务
+  字段（组合启用时缺失/半组一律 ``ConfigurationError`` fail-closed）；GET 计划
+  附带安全媒体状态、``.../media/actions`` 为唯一显式上传入口、confirm 确认在
+  compose 前执行只读 ``inspect`` 硬门禁（绝不在确认路径隐式上传）。
+- ``web.api.channel`` 模块自身的公开面（十个注入 Protocol，含 S7-01o 新增的
+  ``ChannelMediaPreparationService`` / ``ChannelClock`` / ``create_channel_router``
+  工厂）保持不变：本包根**不**复制、不经根导出
   channel 模块的内部工厂与 Protocol（组合内部由 ``web.app`` 直接从
   ``web.api.channel`` 具体模块导入使用）。
 
@@ -72,6 +77,7 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
         ChannelClock,
         ChannelCommandProtocol,
         ChannelListingLiveQueryService,
+        ChannelMediaPreparationService,
         ChannelPlanChecksService,
         ChannelQueryProtocol,
         PlanPayloadComposer,
@@ -116,18 +122,19 @@ from .media import MediaApiServices
 class ChannelApiServices:
     """全部渠道运营 Router 的**注入服务**（``web.app.create_app`` 显式注入；S6-05C）。
 
-    九个字段（本地只读查询 / 写命令 / 账号轻量检查 / 单 Listing 实时查询 /
-    官方类目查询 / 计划校验 / 确认 payload 编译器 / AI 建议）必须同时提供且分别
-    structure conform ``web.api.channel`` 相应注入 Protocol；``clock`` 可选
-    （缺省 ``None`` → ``create_channel_router`` 回退系统 UTC 时钟，测试可注入
-    固定时钟保证确定性）。
+    十个字段（本地只读查询 / 写命令 / 账号轻量检查 / 单 Listing 实时查询 /
+    官方类目查询 / 计划校验 / 确认 payload 编译器 / AI 建议 / S7-01o 渠道图片
+    准备服务）必须同时提供且分别 structure conform ``web.api.channel`` 相应注入
+    Protocol；``clock`` 可选（缺省 ``None`` → ``create_channel_router`` 回退系统
+    UTC 时钟，测试可注入固定时钟保证确定性）。
 
     生产默认装配原则：只注入**显式依赖**，不在 Web 层推断生产渠道 payload——
     ``payload_composer`` 由组合方按计划 schema 确定性派生正式发布文档，页面 /
-    API 均不猜测颜色、尺码或图片映射；测试专用 composer 只能在 fixture 中注入，
-    生产默认装配不得引用。缺失或任一字段不满足都会让 ``create_app`` 在 FastAPI
-    构造前以稳定 ``ConfigurationError`` fail-closed（不产生半启用 app，不触发
-    任何构造副作用）。
+    API 均不猜测颜色、尺码或图片映射；渠道图片**只经显式 ``prepare`` 上传**，
+    确认由 ``media_preparation`` 的只读 ``inspect`` 门禁把关（本层绝不隐式上传）；
+    测试专用 composer 只能在 fixture 中注入，生产默认装配不得引用。缺失或任一
+    字段不满足都会让 ``create_app`` 在 FastAPI 构造前以稳定 ``ConfigurationError``
+    fail-closed（不产生半启用 app，不触发任何构造副作用）。
     """
 
     query: ChannelQueryProtocol
@@ -138,6 +145,8 @@ class ChannelApiServices:
     plan_checks: ChannelPlanChecksService
     payload_composer: PlanPayloadComposer
     ai: ChannelAiSuggestionService
+    #: S7-01o：渠道图片准备服务（组合启用时必需；None → ``create_app`` fail-closed）。
+    media_preparation: ChannelMediaPreparationService | None = None
     clock: ChannelClock | None = None
 
 

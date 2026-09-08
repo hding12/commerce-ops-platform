@@ -33,8 +33,24 @@
   数量，也不参与任何发布决定）。
 - ``GET /plans/{plan_id}`` / ``POST /plans`` / ``PATCH /plans/{plan_id}`` /
   ``POST /plans/{plan_id}/actions``：草稿读/建/改与动作（confirm/cancel）。
+  ``GET`` 在计划公开投影外附带 ``media_preparation`` 安全状态（S7-01o；草稿非
+  stale / 已确认计划在本次请求内调用 ``inspect`` 恰一次；其余状态与 stale 草稿
+  返回 ``null``——媒体准备只适用于可确认窗口内的计划）。
+- ``POST /plans/{plan_id}/media/actions``（S7-01o）：显式渠道图片准备动作——
+  只接受精确 ``{action: "prepare"}``；要求 read + ``channel.publish`` +
+  Idempotency-Key，且计划必须为**非 stale 草稿**。**prepare 是 Web 层唯一触发
+  上传的动作**：调用注入 ``prepare`` 恰一次后再 ``inspect`` 恰一次并返回安全
+  状态；confirm 确认路径**绝不**调用 ``prepare``、绝不隐式上传。
 - ``POST /submissions/{submission_id}/actions``：cancel/requeue/resubmit/reconcile。
 - ``GET  /jobs/{job_id}``：Job 状态只读轮询。
+
+**S7-01o 确认硬门禁**：confirm 在任何 payload compose / Submission / Job 创建
+**之前**先对计划 ``inspect`` 恰一次（仅草稿非 stale 与已确认计划；stale 草稿由
+下游 ``stale_draft`` 阻断、非 DRAFT/CONFIRMED 状态由下游 ``plan_not_confirmed``
+等阻断，语义保持不变）；非 ``overall_ready`` 以稳定 ``media_not_ready`` 阻断且
+不上传、不 compose、不创建 Submission/Job。错误按确定性优先级（UNKNOWN →
+FAILED → PENDING → MISSING）区分状态并输出固定中文安全说明；UNKNOWN 明确要求
+人工与渠道核对、禁止自动重试。
 
 **角色与能力（后端权威；UI 隐藏不代替授权）**：售价/草稿 = Editor+；confirm/cancel/
 requeue/resubmit = Publisher+；reconcile 与只读查询/实时观测 = Viewer+；AI 建议 =
@@ -81,6 +97,10 @@ docstring）：
 - ``ai``（``ChannelAiSuggestionService``）：类目搜索词 AI 建议（文本 only）。
 - ``payload_composer``（``PlanPayloadComposer``）：确认时由计划确定性派生正式发布
   payload 文档（schema 版本 = 计划 schema 版本；失败 → 稳定错误，不回显内容）。
+- ``media_preparation``（``ChannelMediaPreparationService``，S7-01o）：渠道图片
+  准备编排服务最小消费面（``inspect(plan)`` / ``prepare(plan)``）。GET 计划 / 确认
+  硬门禁只调用只读 ``inspect``；``POST .../media/actions`` 才是显式上传入口
+  （``prepare``）。本层绝不隐式上传、绝不在确认路径调用 ``prepare``。
 - ``clock``：可选 tz-aware 时钟（``fetched_at`` 与草稿显式时间；测试注入固定时钟）。
 
 工厂不读取环境变量 / 数据根 / 文件；本模块不导入 Infrastructure / Repository /
@@ -127,6 +147,10 @@ from commerce_ops.application.channel import (
     PlanValidation,
     Submission,
 )
+from commerce_ops.application.channel.media_preparation import (
+    ChannelMediaPreparationStatus,
+    ExternalPictureMapping,
+)
 from commerce_ops.application.channel.snapshots import (
     ChannelQueryResult,
     ObservedSnapshot,
@@ -161,6 +185,8 @@ PLAN_PATH: Final[str] = "/plans/{plan_id}"
 PLANS_PATH: Final[str] = "/plans"
 #: 计划动作端点相对路径。
 PLAN_ACTIONS_PATH: Final[str] = "/plans/{plan_id}/actions"
+#: 计划媒体准备动作端点相对路径（S7-01o；唯一显式上传入口）。
+MEDIA_ACTIONS_PATH: Final[str] = "/plans/{plan_id}/media/actions"
 #: Submission 动作端点相对路径。
 SUBMISSION_ACTIONS_PATH: Final[str] = "/submissions/{submission_id}/actions"
 #: Job 状态轮询端点相对路径。
@@ -231,6 +257,11 @@ _REASON_ACCOUNT_DISABLED: Final[str] = "account_disabled"
 #: Listing 尚未发布成功、本地尚无外部渠道 ID（实时查询不可执行）。
 _REASON_LISTING_NOT_PUBLISHED: Final[str] = "listing_not_published"
 
+#: S7-01o：确认前媒体未全部就绪（只读 inspect 门禁阻断）。
+_REASON_MEDIA_NOT_READY: Final[str] = "media_not_ready"
+#: S7-01o：媒体动作拒绝 stale 草稿（与媒体准备服务 ``plan_stale`` 同 token）。
+_REASON_PLAN_STALE: Final[str] = "plan_stale"
+
 _MSG_DEPENDENCY_INVALID: Final[str] = "a channel api requires conforming service dependencies"
 _MSG_RESULT_INVALID: Final[str] = (
     "a channel service returned a result that does not match this request"
@@ -263,6 +294,41 @@ _MSG_ACCOUNT_DISABLED: Final[str] = "the channel account is disabled"
 #: 尚无外部 ID 的 Listing 无法实时查询渠道；安全中文说明（用户可见，非回显）。
 _MSG_LISTING_NOT_PUBLISHED: Final[str] = (
     "该 Listing 本地尚无外部渠道 ID（渠道发布尚未成功），暂无法实时查询渠道状态"
+)
+
+#: S7-01o：媒体动作拒绝非草稿计划（与既有草稿编辑 plan_not_draft 语义一致）。
+_MSG_MEDIA_PREPARE_NOT_DRAFT: Final[str] = (
+    "只有草稿计划可以显式准备渠道图片；已确认/已取消计划请先克隆为新草稿"
+)
+#: S7-01o：媒体动作拒绝 stale 草稿（源数据变化后必须先重建计划）。
+_MSG_MEDIA_PREPARE_STALE: Final[str] = (
+    "该草稿的源数据已发生变化（stale），不能准备图片：请基于最新源数据重新创建计划"
+)
+
+#: S7-01o：确认前媒体门禁按状态输出的固定中文安全说明（状态 token → 文案；
+#: 阻断优先级见 ``_media_block_state``）。UNKNOWN 文案明确要求人工与渠道核对并
+#: 禁止自动重试；MISSING 引导执行显式「准备图片」动作；PENDING 提示等待刷新。
+_MEDIA_STATE_MESSAGES: Final[dict[str, str]] = {
+    "unknown": (
+        "该计划的渠道图片存在结果未知项：渠道可能已收到图片，请人工与渠道核对后"
+        "再确认；系统不会自动重试"
+    ),
+    "failed": (
+        "该计划的渠道图片存在明确失败项，请修正素材后重新执行「准备图片」再确认"
+    ),
+    "pending": (
+        "该计划的渠道图片准备正在进行中，请稍后刷新查看结果后再确认"
+    ),
+    "missing": (
+        "该计划的渠道图片尚未准备完成，请先执行「准备图片」上传后再确认"
+    ),
+}
+
+#: S7-01o：媒体状态 inspect 可计算/确认门禁适用的计划窗口（草稿/已确认）。
+#: stale 草稿与其它状态（canceled/blocked 等）不适用：GET 返回 null、确认由下游
+#: 既有稳定阻断（``stale_draft`` / ``plan_not_confirmed``）负责，不改变其语义。
+_MEDIA_READY_WINDOW: Final[frozenset[ListingPlanStatus]] = frozenset(
+    {ListingPlanStatus.DRAFT, ListingPlanStatus.CONFIRMED}
 )
 
 #: 越界错误类型词表（Field ge/gt/le/lt 违约）。
@@ -466,6 +532,16 @@ class _PlanActionBody(_StrictBody):
     reason: str | None = Field(default=None, max_length=_MAX_REASON)
 
 
+class _MediaActionBody(_StrictBody):
+    """计划媒体准备动作（S7-01o）：只接受精确 ``action: prepare``。
+
+    显式准备是 **Web 层唯一** 触发渠道图片上传的动作；本端点不接受其它 action，
+    任何额外字段（如 reason）按 extra_forbid 拒绝（不回显输入正文）。
+    """
+
+    action: Literal["prepare"]
+
+
 class _SubmissionActionBody(_StrictBody):
     """Submission 动作：cancel 必须 reason；requeue/resubmit/reconcile 无 reason。"""
 
@@ -478,6 +554,7 @@ _CLONE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_ClonePlanBody)
 _PRICE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PriceSetBody)
 _AI_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AiSuggestionBody)
 _PLAN_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanActionBody)
+_MEDIA_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_MediaActionBody)
 _SUBMISSION_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_SubmissionActionBody)
 
 
@@ -797,6 +874,32 @@ class PlanPayloadComposer(Protocol):
 
     def compose(self, plan: ListingPlan) -> dict[str, Any]:
         """从计划确定性派生正式发布 payload 文档。"""
+
+
+@runtime_checkable
+class ChannelMediaPreparationService(Protocol):
+    """渠道图片准备编排服务最小消费面（S7-01o；真实对象 = 组合注入的
+    ``application.channel.media_preparation_service.ChannelMediaPreparationService``）。
+
+    - ``inspect(plan)``：**纯只读**状态查询（零 claim/settle/上传/写库），返回
+      ``ChannelMediaPreparationStatus``（安全五类计数 + ``overall_ready``；全部
+      READY 时内部携带编译完整映射，映射只供 Application composer 消费，**不经
+      本 Web 层回显**）。GET 计划与 confirm 确认硬门禁只调用本方法（每次请求恰
+      一次）。
+    - ``prepare(plan)``：**显式上传**编排（Web 层唯一上传入口；幂等，READY 缓存
+      下零 claim/上传）；成功返回编译完整 ``ExternalPictureMapping``（调用方不回
+      显），任何素材非 READY / 既有 FAILED / UNKNOWN（禁止自动重试）以稳定
+      ``CommerceOpsError`` 阻断。
+
+    本服务不做 Web 层能力判定；read / channel.publish 由本 Router 显式执行。失败
+    信息稳定（不回显媒体身份 / hash / URL / 路径 / 原始错误 / 凭证）。
+    """
+
+    def inspect(self, plan: ListingPlan) -> ChannelMediaPreparationStatus:
+        """返回该计划的媒体准备只读状态（安全计数 + overall_ready）。"""
+
+    def prepare(self, plan: ListingPlan) -> ExternalPictureMapping:
+        """显式准备（上传）并返回编译完整外部图片映射；失败以稳定错误阻断。"""
 
 
 @runtime_checkable
@@ -1150,6 +1253,110 @@ def _listing_live_query(
 
 
 # ---------------------------------------------------------------------------
+# S7-01o 媒体状态辅助（安全投影 / 确认硬门禁；本层绝不调用 prepare/上传）
+# ---------------------------------------------------------------------------
+
+
+def _media_block_state(status: ChannelMediaPreparationStatus) -> str:
+    """确认阻断分类（确定性优先级：UNKNOWN > FAILED > PENDING > MISSING）。
+
+    任何非 READY 状态都阻断确认；多类并存时输出**最保守**类别（UNKNOWN 要求人工
+    对账且禁止自动重试、FAILED 需修复、PENDING 等待、MISSING 引导准备），保证
+    前端始终得到可执行的固定中文说明（不区分具体素材、不回显媒体身份）。
+    """
+    if status.unknown > 0:
+        return "unknown"
+    if status.failed > 0:
+        return "failed"
+    if status.pending > 0:
+        return "pending"
+    return "missing"
+
+
+def _media_public(status: object, *, plan: ListingPlan) -> dict[str, Any]:
+    """媒体准备**安全公开投影**（固定键 allowlist，见验收合同）。
+
+    只输出身份（plan_id / source_revision_id / channel_account_key）、total、五类
+    安全计数（missing/pending/ready/failed/unknown）与 ``overall_ready``；**绝不**
+    透传 mapping、媒体身份、hash、URL、路径或任何依赖错误原文。状态与请求计划
+    身份漂移 → fail-closed（稳定错误，不回显值）。
+    """
+    if not isinstance(status, ChannelMediaPreparationStatus):
+        raise _invalid_state()
+    if (
+        status.plan_id != plan.plan_id
+        or status.channel_account_key != plan.channel_account_key
+        or status.source_revision_id != plan.source_revision_id
+    ):
+        raise _invalid_state()
+    return {
+        "plan_id": status.plan_id,
+        "source_revision_id": status.source_revision_id,
+        "channel_account_key": status.channel_account_key,
+        "total": status.total,
+        "missing": status.missing,
+        "pending": status.pending,
+        "ready": status.ready,
+        "failed": status.failed,
+        "unknown": status.unknown,
+        "overall_ready": status.overall_ready,
+    }
+
+
+def _inspect_media(
+    media_service: ChannelMediaPreparationService, plan: ListingPlan,
+) -> ChannelMediaPreparationStatus:
+    """调用注入服务 ``inspect`` 恰一次并核验返回类型（坏类型 fail-closed）。"""
+    status = media_service.inspect(plan)
+    if not isinstance(status, ChannelMediaPreparationStatus):
+        raise _invalid_state()
+    return status
+
+
+def _media_status_or_none(
+    media_service: ChannelMediaPreparationService, plan: ListingPlan,
+) -> dict[str, Any] | None:
+    """GET 计划：准备窗口内（非 stale 草稿 / 已确认）inspect 恰一次并安全投影。
+
+    stale 草稿与窗口外状态（canceled / blocked_price_changed 等）→ ``None``
+    （媒体状态不适用，既不调用 inspect 也不伪造计数）；窗口内依赖/归属异常按既有
+    纪律 fail-closed（稳定错误），绝不静默伪装就绪。
+    """
+    if plan.stale or plan.status not in _MEDIA_READY_WINDOW:
+        return None
+    return _media_public(_inspect_media(media_service, plan), plan=plan)
+
+
+def _require_media_ready(
+    media_service: ChannelMediaPreparationService, plan: ListingPlan,
+) -> None:
+    """S7-01o **确认硬门禁**：任何 payload compose / Submission / Job 之前先对
+    非 stale 的 DRAFT/CONFIRMED 计划 ``inspect`` 恰一次。
+
+    - 非 ``overall_ready`` → 稳定 ``media_not_ready`` 阻断（按确定性优先级区分
+      UNKNOWN/FAILED/PENDING/MISSING 并输出固定中文安全说明）；**不上传、不
+      compose、不创建 Submission/Job**。
+    - 确认路径**绝不**调用 ``prepare``（显式上传只发生在 ``.../media/actions``）。
+    - stale 草稿（下游以 ``stale_draft`` 阻断）与窗口外状态（下游以
+      ``plan_not_confirmed`` 等阻断）不调用 inspect，保持既有稳定语义。
+    """
+    if plan.stale or plan.status not in _MEDIA_READY_WINDOW:
+        return
+    status = _inspect_media(media_service, plan)
+    if status.overall_ready:
+        return
+    state = _media_block_state(status)
+    raise InvalidStateError(
+        _MEDIA_STATE_MESSAGES[state],
+        details={
+            "field": "media",
+            "reason": _REASON_MEDIA_NOT_READY,
+            "state": state,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
 # 执行函数（薄映射；各端点独立）
 # ---------------------------------------------------------------------------
 
@@ -1400,11 +1607,24 @@ def _members_dto(rows: Sequence[_MemberRow]) -> tuple[PlanMember, ...]:
 
 
 def _execute_get_plan(
-    query_service: ChannelQueryProtocol, *, plan_id: str, ctx: ExecutionContext,
+    query_service: ChannelQueryProtocol,
+    media_service: ChannelMediaPreparationService,
+    *,
+    plan_id: str,
+    ctx: ExecutionContext,
 ) -> Response:
     _require_read(ctx)
     plan = query_service.get_plan(ctx, plan_id)
-    return _json_data({"plan": _project_plan(plan)})
+    if not isinstance(plan, ListingPlan):
+        raise _invalid_state()
+    # S7-01o：计划公开投影外附带媒体准备安全状态（准备窗口内 inspect 恰一次；
+    # 窗口外 null）。状态只含身份/计数/overall_ready，不含 mapping 或媒体身份。
+    return _json_data(
+        {
+            "plan": _project_plan(plan),
+            "media_preparation": _media_status_or_none(media_service, plan),
+        }
+    )
 
 
 def _execute_create_plan(
@@ -1516,6 +1736,7 @@ def _execute_plan_action(
     command_service: ChannelCommandProtocol,
     checks_service: ChannelPlanChecksService,
     payload_composer: PlanPayloadComposer,
+    media_service: ChannelMediaPreparationService,
     *,
     plan_id: str,
     payload: dict[str, Any],
@@ -1539,12 +1760,15 @@ def _execute_plan_action(
                           Capability.CHANNEL_PUBLISH.value)
     if body.reason is not None:
         raise _invalid("reason", _REASON_EXTRA_FIELD, _MSG_ACTION_EXTRA)
-    # action == confirm：只读校验（把最新校验行持久化到草稿）→ 由计划确定性派生
-    # payload → 冻结并创建持久化 Submission + Job。**不做任何渠道写、不同步等待
-    # 渠道**（Worker 异步领取执行；重复确认幂等由 Command 保证）。校验未通过时
-    # 计划保持草稿，错误 ``checks_failed`` 与草稿上的校验行（含「库存不足」等安全
-    # 消息）供页面复查展示。
+    # action == confirm：**S7-01o 媒体硬门禁**（任何 compose/Submission/Job 之前
+    # inspect 恰一次；非 READY → ``media_not_ready`` 阻断、绝不隐式上传）→ 只读
+    # 校验（把最新校验行持久化到草稿）→ 由计划确定性派生 payload → 冻结并创建
+    # 持久化 Submission + Job。**不做任何渠道写、不同步等待渠道**（Worker 异步
+    # 领取执行；重复确认幂等由 Command 保证）。校验未通过时计划保持草稿，错误
+    # ``checks_failed`` 与草稿上的校验行（含「库存不足」等安全消息）供页面复查
+    # 展示。
     plan = query_service.get_plan(ctx, plan_id)
+    _require_media_ready(media_service, plan)
     if plan.status is ListingPlanStatus.DRAFT:
         validation = checks_service.run(plan)
         if not isinstance(validation, PlanValidation):
@@ -1577,6 +1801,52 @@ def _execute_plan_action(
             "jobs": [_project_job(job) for job in job_rows],
         }
     )
+
+
+def _execute_media_action(
+    query_service: ChannelQueryProtocol,
+    media_service: ChannelMediaPreparationService,
+    *,
+    plan_id: str,
+    payload: dict[str, Any],
+    ctx: ExecutionContext,
+) -> Response:
+    """计划媒体动作（S7-01o）：**唯一显式上传入口**（``action: prepare``）。
+
+    顺序（任何服务调用前 fail-fast）：READ → channel.publish → Idempotency-Key
+    → 计划存在 → 非 stale 草稿门禁 → ``prepare`` 恰一次（成功即全部 READY）→
+    ``inspect`` 恰一次 → 返回安全公开状态。Viewer/Editor（无 channel.publish）
+    与缺 Idempotency-Key 的请求在媒体服务零调用下稳定拒绝。prepare 把素材推进
+    到 READY（READY 缓存幂等）；既有 FAILED/UNKNOWN 由注入服务稳定阻断（禁止
+    自动重试，需人工对账）。
+    """
+    _require_read(ctx)
+    body = _parse_body(_MEDIA_ACTION_ADAPTER, payload)
+    if not isinstance(body, _MediaActionBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    if not ctx.has_capability(Capability.CHANNEL_PUBLISH):
+        raise _permission(_REASON_PUBLISH_REQUIRED, _MSG_PUBLISH_CAPABILITY,
+                          Capability.CHANNEL_PUBLISH.value)
+    if not isinstance(ctx.idempotency_key, str) or not ctx.idempotency_key:
+        raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_MISSING, _MSG_KEY_REQUIRED)
+    plan = query_service.get_plan(ctx, plan_id)
+    if not isinstance(plan, ListingPlan):
+        raise _invalid_state()
+    if plan.stale:
+        raise InvalidStateError(
+            _MSG_MEDIA_PREPARE_STALE,
+            details={"field": "stale", "reason": _REASON_PLAN_STALE},
+        )
+    if plan.status is not ListingPlanStatus.DRAFT:
+        raise InvalidStateError(
+            _MSG_MEDIA_PREPARE_NOT_DRAFT,
+            details={"field": "status", "reason": "plan_not_draft"},
+        )
+    # 显式 prepare（恰一次；任何非 READY / 既有 FAILED/UNKNOWN 由服务稳定阻断）。
+    media_service.prepare(plan)
+    # 准备后 inspect 恰一次并返回安全公开状态（只含身份/计数/overall_ready）。
+    status = _inspect_media(media_service, plan)
+    return _json_data({"media_preparation": _media_public(status, plan=plan)})
 
 
 def _execute_submission_action(
@@ -1652,6 +1922,7 @@ def create_channel_router(
     plan_checks: object,
     payload_composer: object,
     ai: object,
+    media_preparation: object,
     clock: object | None = None,
 ) -> APIRouter:
     """构造 S6 渠道运营 JSON API router（显式注入；构造期 fail-closed 校验）。
@@ -1669,6 +1940,9 @@ def create_channel_router(
     - ``plan_checks``：确认时计划只读校验服务（``ChannelPlanChecksService``）。
     - ``payload_composer``：确认时计划 → 正式发布 payload 编译器。
     - ``ai``：AI 类目搜索词建议服务（文本 only）。
+    - ``media_preparation``（S7-01o）：渠道图片准备编排服务（``inspect`` /
+      ``prepare``）。GET 计划与确认硬门禁只调用只读 ``inspect``；显式上传只经
+      ``POST .../media/actions`` 的 ``prepare``。
     - ``clock``：可选 tz-aware 时钟提供者（缺省回退系统 UTC 时钟；测试注入固定
       时钟保证确定性）。
 
@@ -1692,6 +1966,10 @@ def create_channel_router(
         raise _invalid("payload_composer", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
     if not isinstance(ai, ChannelAiSuggestionService):
         raise _invalid("ai", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+    if not isinstance(media_preparation, ChannelMediaPreparationService):
+        raise _invalid(
+            "media_preparation", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID
+        )
     if clock is None:
         clock_provider: ChannelClock = _SystemClock()
     else:
@@ -1707,6 +1985,7 @@ def create_channel_router(
     checks_service: ChannelPlanChecksService = plan_checks
     composer: PlanPayloadComposer = payload_composer
     ai_service: ChannelAiSuggestionService = ai
+    media_service: ChannelMediaPreparationService = media_preparation
 
     router = APIRouter(prefix=API_PREFIX)
 
@@ -1806,7 +2085,8 @@ def create_channel_router(
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
         return _execute_get_plan(
-            query_service, plan_id=_require_plan_id(plan_id), ctx=ctx,
+            query_service, media_service,
+            plan_id=_require_plan_id(plan_id), ctx=ctx,
         )
 
     @router.post(PLANS_PATH, name="channel:plans")
@@ -1838,6 +2118,20 @@ def create_channel_router(
     ) -> Response:
         return _execute_plan_action(
             query_service, command_service, checks_service, composer,
+            media_service,
+            plan_id=_require_plan_id(plan_id), payload=payload, ctx=ctx,
+        )
+
+    # ----------------------------------------- 计划媒体动作（唯一显式上传入口）
+
+    @router.post(MEDIA_ACTIONS_PATH, name="channel:media_actions")
+    def channel_media_actions(
+        plan_id: str,
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_media_action(
+            query_service, media_service,
             plan_id=_require_plan_id(plan_id), payload=payload, ctx=ctx,
         )
 
@@ -1880,6 +2174,7 @@ __all__ = [
     "PLAN_PATH",
     "PLANS_PATH",
     "PLAN_ACTIONS_PATH",
+    "MEDIA_ACTIONS_PATH",
     "SUBMISSION_ACTIONS_PATH",
     "JOB_PATH",
     "ChannelQueryProtocol",
@@ -1890,6 +2185,7 @@ __all__ = [
     "ChannelPlanChecksService",
     "ChannelAiSuggestionService",
     "PlanPayloadComposer",
+    "ChannelMediaPreparationService",
     "ChannelClock",
     "derive_channel_token",
     "create_channel_router",
