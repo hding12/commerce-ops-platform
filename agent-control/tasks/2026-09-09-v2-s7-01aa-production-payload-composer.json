@@ -1,0 +1,41 @@
+{
+  "task_id": "2026-09-09-v2-s7-01aa-production-payload-composer",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01aa-production-payload-composer",
+  "objective": "实现生产 PlanPayloadComposer：从已通过确认前校验的 DRAFT ListingPlan、只读 READY 媒体映射和计划内每 SKU 变体属性，确定性编译 Mercado/Paris 的整组逐 Listing payload；不修改计划、不上传媒体、不访问网络，并复用既有渠道 composer 而非复制字段映射。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/production_payload.py",
+    "commerce-ops/src/commerce_ops/adapters/channel/mercado_payload.py",
+    "commerce-ops/src/commerce_ops/adapters/channel/paris_payload.py",
+    "commerce-ops/src/commerce_ops/adapters/channel/__init__.py",
+    "commerce-ops/tests/test_channel_production_payload.py",
+    "commerce-ops/tests/test_mercado_payload_composer.py",
+    "commerce-ops/tests/test_paris_payload_composer.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_production_payload.py commerce-ops/tests/test_mercado_payload_composer.py commerce-ops/tests/test_paris_payload_composer.py commerce-ops/tests/test_channel_payload.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增 ProductionPlanPayloadComposer，构造只注入符合 inspect(plan) 的只读媒体准备服务；compose(plan) 返回 ComposedPlanPayloads，不修改计划、不写库、不上传、不读凭证、不访问网络。",
+    "只接受非 stale、status=draft 或 confirmed、validation.all_ok 的 ListingPlan；调用 inspect 恰一次，并严格要求 overall_ready=true、mapping 非空且与 plan/source/account 完全绑定，否则稳定 fail-closed。不得用 dataclasses.replace 或伪造 CONFIRMED 计划绕过领域不变量。",
+    "为 Mercado/Paris 既有 composer 提取最小可复用的 document 级纯入口：允许确认前已校验 DRAFT 生成文档，但原有 compose_*_publish_payload 的 CONFIRMED 门禁与返回 FrozenPayload 语义保持不变；共享同一内部字段映射，禁止复制整套 payload 逻辑。",
+    "Mercado one_listing_with_variations 输出恰一个 ListingPayload(internal_sku=None)，variation_combinations 只由 plan.content.variation_attributes 转成 MercadoCombinationValue；必须精确覆盖全部 member、每 SKU 维度集合一致且非空，不从 variant_key/title/图片猜测颜色尺码。one_listing_per_sku 按 plan.members 顺序每 SKU 输出一份独立文档。",
+    "Paris 按既有 schema/listing-mode 合同输出对应逐 Listing 文档，并使用 READY mapping 的 HTTPS URL；不能恢复无图兼容路径。所有 ComposedPlanPayloads 顺序严格等于 plan.members，失败不返回部分集合。",
+    "测试覆盖双 SKU Mercado 变体、双 SKU per-SKU、Paris 图片映射、DRAFT 文档编译但不变更计划、CONFIRMED 原接口兼容、校验未通过、媒体非 READY、mapping 身份漂移、变体属性缺失/维度不一致/额外 SKU；只用合成内存 fixture，不访问正式运行态、凭证或网络。"
+  ]
+}

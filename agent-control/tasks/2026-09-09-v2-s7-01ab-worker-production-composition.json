@@ -1,0 +1,40 @@
+{
+  "task_id": "2026-09-09-v2-s7-01ab-worker-production-composition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01ab-worker-production-composition",
+  "objective": "补齐 commerce-ops Worker 的真实生产组合工厂：用同一 Runtime/WorkerBundle 的 SQLite ChannelStore、库存可用量、维护门禁、统一凭证解析和 Mercado/Paris Adapter 构造真实 ChannelWorker；构造零网络，正式写仍仅由 write-enabled 下的 Worker Job 触发。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/worker_composition.py",
+    "commerce-ops/src/commerce_ops/cli/worker.py",
+    "commerce-ops/tests/test_worker_production_composition.py",
+    "commerce-ops/tests/test_cli_worker_run.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_worker_production_composition.py commerce-ops/tests/test_cli_worker_run.py commerce-ops/tests/test_channel_worker.py commerce-ops/tests/test_channel_credential_injection.py commerce-ops/tests/test_paris_account_router.py commerce-ops/tests/test_inventory_channel_availability.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增 build_channel_worker(bundle) 或等价窄工厂，返回真实 ChannelWorker，store/write_gate/database/data root 全部来自同一 WorkerBundle；库存使用既有生产 InventoryAvailability 实现，不使用 stub、fake、内存仓库或固定库存。",
+    "Mercado 使用统一 FileCredentialResolver + MercadoStringTokenProvider 构造真实 mercado_ops.adapters.v2.MercadoChannelAdapter，再经 MercadoChannelAdapterBridge；Paris 使用同一 resolver 构造可服务多个账号的 ParisAccountRouter。两渠道以 Channel key 注册，构造期不解析任何 credential_ref、不读取 secret、不发网络请求。",
+    "worker run 未显式注入 worker_factory 时使用该真实生产工厂；导入、--help、--version 仍零 env/文件/凭证/网络副作用，实际 run 才解析 Runtime。worker_composition_blockers 在真实组合可用后清空或删除陈旧 blocker，不允许空成功。",
+    "维护只读下 --once 不领取 Job，因此不读凭证、不调用渠道；write-enabled 下由既有 ChannelWorker 发送，UNKNOWN、不自动重试、占用原子提交和生产写 gate 语义不得改变。",
+    "若 Mercado adapter 构造需要非敏感 endpoint/version，必须只使用渠道包冻结安全默认或显式常量；不得新增真实 secret/env 旁路。Paris endpoint 继续只从每次 ChannelAccount.config_profile 解析。",
+    "测试以临时 Runtime、合成账号/凭证文件或可记录 resolver、fake transport/adapter builder 隔离网络，证明真实对象图、双渠道注册、构造零 IO、只读零发送、坏凭证在 HTTP 前稳定失败及旧显式 factory 注入优先；不访问真实凭证、正式运行态或渠道网络。"
+  ]
+}
