@@ -886,8 +886,93 @@ def test_apply_noop_when_identical_and_running(
     rc = run(ctx2, "apply")
     assert rc == 0
     assert "no-op" in ctx2.out.getvalue()
-    assert ctx2.runner.calls[calls_before:] == []  # type: ignore[attr-defined]
+    # 仅允许 CSRF ensure 的归属/权限矩阵校正（幂等 no-op 的既定例外）
+    new_calls = ctx2.runner.calls[calls_before:]  # type: ignore[attr-defined]
+    assert sorted(new_calls) == [
+        ("apply_ownership", "root", "commerce-ops", 0o640),
+        ("apply_ownership", "root", "commerce-ops", 0o750),
+    ]
+    assert ctx2.runner.sys_calls(calls_before) == []  # type: ignore[attr-defined]
     assert sorted(p.name for p in backups.iterdir()) == backup_entries
+
+
+def test_apply_noop_recreates_missing_csrf_secret(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    """已 applied/运行中安装丢失 csrf.secret：no-op apply 仍须重建（S7-01v 返修）。"""
+    ctx, roots, config_root, _rel = applied_ctx(tmp_path, fake_caddy)
+    csrf = _csrf_file(roots)
+    assert csrf.is_file()
+    csrf.unlink()
+    backups = config_root / "backups"
+    backup_entries = sorted(p.name for p in backups.iterdir())
+    calls_before = len(ctx.runner.calls)  # type: ignore[attr-defined]
+    caddy_before = (config_root / "caddy" / "Caddyfile").read_bytes()
+    state_before = state_of(config_root)
+    ctx2 = m.DeployContext(roots=roots, runner=ctx.runner, out=io.StringIO())  # type: ignore[attr-defined]
+    rc = run(ctx2, "apply")
+    assert rc == 0
+    assert "no-op" in ctx2.out.getvalue()
+    assert csrf.is_file() and not csrf.is_symlink()
+    assert csrf.stat().st_size == da.CSRF_SECRET_GENERATED_BYTES
+    assert _stat_mode(csrf) == 0o640
+    # 无备份/系统动作/配置写入；仅 CSRF ensure 的归属校正
+    new_calls = ctx2.runner.calls[calls_before:]  # type: ignore[attr-defined]
+    assert all(c[0] == "apply_ownership" for c in new_calls)
+    assert ctx2.runner.sys_calls(calls_before) == []  # type: ignore[attr-defined]
+    assert sorted(p.name for p in backups.iterdir()) == backup_entries
+    assert (config_root / "caddy" / "Caddyfile").read_bytes() == caddy_before
+    assert state_of(config_root) == state_before
+
+
+def test_apply_noop_unsafe_csrf_fails_closed_without_actions(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    """已 applied/运行中安装的 csrf.secret 变弱权限：no-op apply 稳定 fail-closed，
+    无备份/系统动作，不修复/不轮换（S7-01v 返修）。"""
+    ctx, roots, config_root, _rel = applied_ctx(tmp_path, fake_caddy)
+    csrf = _csrf_file(roots)
+    csrf.chmod(0o666)
+    before = csrf.read_bytes()
+    backups = config_root / "backups"
+    backup_entries = sorted(p.name for p in backups.iterdir())
+    calls_before = len(ctx.runner.calls)  # type: ignore[attr-defined]
+    ctx2 = m.DeployContext(roots=roots, runner=ctx.runner, out=io.StringIO())  # type: ignore[attr-defined]
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx2, "apply")
+    _assert_csrf_unsafe_config_error(err.value)
+    assert "no-op" not in ctx2.out.getvalue()  # ensure 失败先于 no-op 行
+    assert _stat_mode(csrf) == 0o666 and csrf.read_bytes() == before  # 不修复/不轮换
+    assert ctx2.runner.calls[calls_before:] == []  # type: ignore[attr-defined]
+    assert ctx2.runner.sys_calls(calls_before) == []  # type: ignore[attr-defined]
+    assert sorted(p.name for p in backups.iterdir()) == backup_entries
+    assert state_of(config_root).status == "applied"  # 状态未推进/未回退
+
+
+def test_apply_noop_safe_csrf_never_rotated(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    """已 applied/运行中 + 安全 csrf.secret：内容绝不变更，无系统/备份动作
+    （归属/权限矩阵校正可接受）。"""
+    ctx, roots, config_root, _rel = applied_ctx(tmp_path, fake_caddy)
+    csrf = _csrf_file(roots)
+    before = csrf.read_bytes()
+    backups = config_root / "backups"
+    backup_entries = sorted(p.name for p in backups.iterdir())
+    calls_before = len(ctx.runner.calls)  # type: ignore[attr-defined]
+    ctx2 = m.DeployContext(roots=roots, runner=ctx.runner, out=io.StringIO())  # type: ignore[attr-defined]
+    rc = run(ctx2, "apply")
+    assert rc == 0
+    assert "no-op" in ctx2.out.getvalue()
+    assert csrf.read_bytes() == before  # 绝不轮换
+    new_calls = ctx2.runner.calls[calls_before:]  # type: ignore[attr-defined]
+    assert sorted(new_calls) == [
+        ("apply_ownership", "root", "commerce-ops", 0o640),
+        ("apply_ownership", "root", "commerce-ops", 0o750),
+    ]
+    assert ctx2.runner.sys_calls(calls_before) == []  # type: ignore[attr-defined]
+    assert sorted(p.name for p in backups.iterdir()) == backup_entries
+    assert state_of(config_root).status == "applied"
 
 
 def test_apply_requires_enabled_user(tmp_path: Path, fake_caddy: Path) -> None:

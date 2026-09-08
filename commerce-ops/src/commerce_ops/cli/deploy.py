@@ -1753,7 +1753,18 @@ def cmd_apply(ctx: DeployContext, *, dry_run: bool) -> int:
     )
 
     if no_op:
-        _line(ctx, "deploy apply：配置与运行状态一致 → no-op（无写入、无系统动作）")
+        if not dry_run:
+            # 契约要求：即使配置/运行状态一致（no-op），仍须先对 CSRF secret 做幂等
+            # ensure——缺失则重建、不安全则 fail-closed；绝不产生备份/系统动作/配置
+            # 写入，绝不轮换安全既有 secret（允许归属/权限矩阵校正）。
+            if not ctx.runner.user_exists(SERVICE_USER):
+                ctx.runner.create_service_account(SERVICE_USER, SERVICE_GROUP)
+            _ensure_csrf_secret(ctx)
+        _line(
+            ctx,
+            "deploy apply：配置与运行状态一致 → no-op"
+            "（无配置写入、无系统动作；CSRF secret 已幂等 ensure）",
+        )
         if not dry_run:
             return int(0)
         _line(ctx, "-- 结束（dry-run，未执行任何写操作）--")
