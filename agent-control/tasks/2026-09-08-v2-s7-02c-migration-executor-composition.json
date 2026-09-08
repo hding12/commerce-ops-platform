@@ -1,0 +1,30 @@
+{
+  "task_id": "2026-09-08-v2-s7-02c-migration-executor-composition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-02c-migration-executor-composition",
+  "objective": "消除默认 migration apply/report 的 executor_unavailable blocker：针对每个显式 target_data_root，使用现有 ProductV1MigrationApplyService、Files/SQLite/锁/审计/恢复/维护只读门禁和真实 ProductApplyPreconditionChecker 组合一个目标专用执行器。不得读取正式源或执行正式迁移；只在临时根验证。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/maintenance_composition.py",
+    "commerce-ops/tests/test_cli_maintenance_composition.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "mercado-ops/**", "paris-ops/**", "product-core/**", "product-ingest/**",
+    "workspace/**", "plans/**", "AGENTS.md", "**/.env", "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_cli_maintenance_composition.py commerce-ops/tests/test_cli_backup_restore_migration.py commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_product_v1_migration_apply_integration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "default_migration_executor_factory 构造零 env/文件副作用；只有 factory(target_data_root) 才校验显式绝对目标、构造 RuntimeConfig/DataPaths，并且只允许新空或既有合法 V2 目标，绝不读取进程 COMMERCE_OPS_DATA_ROOT 决定目标。",
+    "目标专用依赖全部共享同一 SQLiteDatabase/DataPaths；按现有迁移服务构造真实 ProductV1MigrationApplyService，包括 target guard、global lock、journal/UoW/revision/files/blob/SKU/initial hero/audit/system state 与 product type registry/allocator 等现有要求，不复制迁移领域逻辑。",
+    "ProductApplyPreconditionChecker 只做真实目标最终前置复核：目标仍在允许状态、source/latest/计划约束由既有迁移内核核验，持久 SystemRuntimeMode 必须 MAINTENANCE_READ_ONLY；不得 unconditional allow，也不得调用 enable-writes。",
+    "factory 对相同目标重复构造安全且执行器可用于 apply/report；目标 schema 初始化只能遵循既有迁移服务允许的新空引导，落后/未知/损坏目标 fail-closed，错误不回显路径或异常 repr。",
+    "删除过时 blocker 常量/说明并更新测试；覆盖构造零副作用、目标隔离、只读模式、临时合成 dry-run->apply->report 最小链路、重复幂等、坏目标/写启用目标阻断、无正式数据/网络访问。若发现除 precondition 外仍有客观缺失生产 Port，必须提交精确新 blocker 反例而不是 fake，但先实际证明。"
+  ]
+}
