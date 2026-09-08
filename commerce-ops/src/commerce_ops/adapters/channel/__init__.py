@@ -23,6 +23,13 @@
   Observed Snapshot 保存/历史回退语义；``SnapshotStore`` 为模块内声明的
   runtime_checkable 最小 Port。
 
+- ``production_support``（S7-01y）：生产 Channel 组合的**确定性薄适配层**
+  ``ChannelAccountReader`` / ``CurrentPriceReader`` / ``ChannelAdapterRegistry`` /
+  ``ProductCoreHeroSelectionChecker``——把组合注入的真实只读仓库/服务转成带严格
+  复核（账号 / 售价 / 渠道 Adapter 注册表 / SKU+Hero 主图覆盖）的稳定只读面；
+  不引入 Web / CLI / 网络 / 凭证读取。本模块只依赖平台纯合同层（channel /
+  media.hero / contracts）与标准库，顶层不导入任何渠道包。
+
 每渠道的接线子模块（``mercado.py`` / ``paris.py``）只做「导入渠道包并注册其真实
 异常类型 + 固定渠道 token」的最小装配，不包含业务规则；本包 ``__init__`` 刻意不
 导入接线子模块，避免在渠道包缺失时拖垮本包导入。
@@ -42,6 +49,16 @@ from .bridge import (
     ChannelBridgeTransportError,
 )
 from .credential_injection import MercadoStringTokenProvider, build_paris_session
+from .production_support import (
+    ChannelAccountReader,
+    ChannelAccountSource,
+    ChannelAdapterRegistry,
+    ChannelPriceSource,
+    CurrentPriceReader,
+    HeroVersionSource,
+    ProductCoreHeroSelectionChecker,
+    SkuAssignmentSource,
+)
 from .read_services import ChannelReadServices, SnapshotStore
 
 __all__ = [
@@ -52,4 +69,13 @@ __all__ = [
     "SnapshotStore",
     "MercadoStringTokenProvider",
     "build_paris_session",
+    # S7-01y 生产 Channel 组合薄适配层
+    "ChannelAccountReader",
+    "ChannelAccountSource",
+    "CurrentPriceReader",
+    "ChannelPriceSource",
+    "ChannelAdapterRegistry",
+    "ProductCoreHeroSelectionChecker",
+    "SkuAssignmentSource",
+    "HeroVersionSource",
 ]
