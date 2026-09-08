@@ -10,6 +10,15 @@
   ``credential`` / ``deploy`` / ``migration`` / ``restore`` / ``system`` /
   ``user`` 七个叶命令接入默认 Registrar。不注册尚未可生产运行的 ``web`` /
   ``worker`` 进程命令，也绝不创建 ``system enable-writes`` 叶。
+- **离线维护默认组合（S7-01f2）**：``backup`` / ``restore`` / ``migration``
+  缺省时经 ``cli.maintenance_composition`` 接真实既有内核（不再
+  ``dependency_unavailable``）：backup create 实际执行时才
+  resolve_config/open_runtime 并装配 ``BackupCreateService``（paths / 维护门禁 /
+  源全局锁 / audit）；restore 实际执行时按显式 ``target_data_root`` 的真实父目录
+  + basename 动态构造恢复专用 ``GlobalWriteLock`` 再装配 ``RestoreService``（零
+  env、零 Runtime）；migration dry-run/verify 纯只读，apply/report 执行器因缺
+  生产 Port 实现保持精确 blocker（reason ``executor_unavailable``）。显式注入
+  fake/真实 service/factory 的兼容面保持不变（注入优先）。
 - 冻结公共退出码 ``0/1/2/3/130/143``：``CommerceOpsError`` 中 ``configuration_error``
   映射 ``3``，其余受控运行态错误映射 ``1``；argparse 用法错误保持 ``2``；未知异常
   不输出 traceback / 路径 / 异常 repr，只写固定安全文案。
@@ -252,18 +261,30 @@ def register_default_commands(
     - ``user`` / ``credential``：``context=None`` 时首次实际执行叶子动作才调用
       叶子 ``build_default_context()``（真实 OS 用户/root 门禁 + 数据根解析）；
       显式注入上下文的行为与既有测试一致。
-    - ``backup`` / ``restore`` / ``migration``：其 ``dispatch`` 必需的服务/执行器
-      （``backup_create_service`` / ``restore_service`` /
-      ``migration_executor_factory``）注入前保持未接线——对应写/迁移动作按叶子
-      既有 ``dependency_unavailable``（配置错误，退出 3）fail-closed，不触碰任何
-      运行态；正式服务装配由后续接线按既有 DataPaths/门禁/锁/审计组合提供，本
-      函数即该装配的注入缝。
+    - ``backup`` / ``restore`` / ``migration``（S7-01f2 默认生产组合）：未显式注入
+      时缺省绑定 ``cli.maintenance_composition`` 的默认适配对象/工厂（构造零副作用）
+      ——backup create 实际执行时才 resolve_config/open_runtime 并装配真实
+      ``BackupCreateService``；restore 实际执行时按显式目标动态构造恢复专用全局锁
+      再装配真实 ``RestoreService``（不读 env、不打开 Runtime）；migration 的
+      dry-run/verify 纯只读，apply/report 执行器工厂因缺生产 Port 实现保持精确
+      blocker（reason ``executor_unavailable``，details.blockers 给缺失符号）。
+      显式注入 fake/真实 service/factory 时**注入优先**，行为与既有测试一致。
 
     ``registrar`` 上已存在的同名命令会触发 ``DuplicateCommandError``（与各叶模块
     既有语义一致）。返回同一 ``registrar`` 便于链式调用。
     """
     if not isinstance(registrar, Registrar):
         raise TypeError("registrar must be a Registrar instance")
+
+    # 默认离线维护组合（S7-01f2）：构造零副作用；真实依赖只在动作执行时解析。
+    from . import maintenance_composition as _maintenance
+
+    if backup_create_service is None:
+        backup_create_service = _maintenance.default_backup_create_service()
+    if restore_service is None:
+        restore_service = _maintenance.default_restore_service()
+    if migration_executor_factory is None:
+        migration_executor_factory = _maintenance.default_migration_executor_factory()
 
     # 惰性导入：本函数首次调用才加载叶模块（保持 cli.main 导入零副作用）。
     from . import backup as _backup

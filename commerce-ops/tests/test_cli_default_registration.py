@@ -267,7 +267,9 @@ def test_default_credential_dispatch_without_env_is_config_error(
 
 
 # --------------------------------------------------------------------------- #
-# 未接线服务：fail-closed，零写运行态 / 服务管理 / 正式迁移
+# 默认离线维护组合（S7-01f2）：backup/restore/migration 缺省接真实内核（不再
+# ``dependency_unavailable``），但全部依赖延迟到实际动作执行；帮助/其它命令仍零
+# env/文件副作用，错误路径零写运行态 / 服务管理 / 正式迁移。
 # --------------------------------------------------------------------------- #
 
 
@@ -276,36 +278,51 @@ def _json_error(capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
     return payload
 
 
-def test_default_backup_create_unwired_fails_closed(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_default_backup_create_resolves_config_only_on_execution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """默认 backup create 已真实接线：依赖在**实际执行**时才解析——缺 env 时
+    resolve_config 抛稳定配置错误（退出 3，reason ``missing``），备份目录零写。"""
+    _strip_roots(monkeypatch)
     out_dir = tmp_path / "backup-out"
     assert main(["backup", "create", "--backup-dir", str(out_dir), "--backup-id", "bk1"]) == 3
     payload = _json_error(capsys)
     assert payload["code"] == "configuration_error"
-    assert payload["reason"] == "dependency_unavailable"
-    assert not out_dir.exists()  # 未接线 → 零写
+    assert payload["reason"] == "missing"
+    assert payload["reason"] != "dependency_unavailable"
+    assert not out_dir.exists()  # 配置失败在服务构造前 → 零写
 
 
-def test_default_restore_unwired_fails_closed(
+def test_default_restore_missing_backup_fails_closed_real_kernel(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    target = tmp_path / "target"
+    """默认 restore 走真实恢复内核（不再 dependency_unavailable）：备份缺失 → 受控
+    ``corrupt_backup``（退出 1），目标不创建、父目录内不产生专用锁文件（备份只读
+    确认先于取锁）。零 env 依赖（本测试不设数据根 env）。"""
+    base = Path(os.path.realpath(tmp_path))
+    target = base / "target"
     assert main(
-        ["restore", "--backup-root", str(tmp_path / "bk"), "--target-data-root", str(target)]
-    ) == 3
+        ["restore", "--backup-root", str(base / "bk"), "--target-data-root", str(target)]
+    ) == 1
     payload = _json_error(capsys)
-    assert payload["code"] == "configuration_error"
-    assert payload["reason"] == "dependency_unavailable"
+    assert payload["code"] == "invalid_state"
+    assert payload["reason"] == "corrupt_backup"
+    assert payload["reason"] != "dependency_unavailable"
     assert not target.exists()
+    assert not (base / ".restore-lock-target").exists()
 
 
-def test_default_migration_apply_unwired_fails_closed(
+def test_default_migration_apply_keeps_precise_executor_blocker(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    source = tmp_path / "source"
-    target = tmp_path / "target"
-    mapping = tmp_path / "mapping.json"
+    """默认 migration apply 不再 dependency_unavailable：显式路径与映射解析通过后，
+    因既有执行器组合缺生产 Port 实现而**精确阻断**（reason ``executor_unavailable``，
+    退出 3）；源/目标零写，错误面不回显路径。"""
+    base = Path(os.path.realpath(tmp_path))
+    source = base / "source"
+    target = base / "target"
+    mapping = base / "mapping.json"
+    mapping.write_text('{"schema_version": 1}', encoding="utf-8")
     assert main(
         [
             "migration", "apply",
@@ -316,9 +333,12 @@ def test_default_migration_apply_unwired_fails_closed(
     ) == 3
     payload = _json_error(capsys)
     assert payload["code"] == "configuration_error"
-    assert payload["reason"] == "dependency_unavailable"
-    # 依赖检查先于任何文件读取/写入：源/映射不存在也不会被触碰。
-    assert not source.exists() and not target.exists() and not mapping.exists()
+    assert payload["reason"] == "executor_unavailable"
+    assert payload["reason"] != "dependency_unavailable"
+    blob = json.dumps(payload)
+    assert str(base) not in blob
+    assert "Traceback" not in capsys.readouterr().err
+    assert not source.exists() and not target.exists()
 
 
 def test_default_deploy_status_read_only_under_prefix(
@@ -496,9 +516,10 @@ def test_default_restore_dispatch_with_injected_service(
     assert not target.exists()  # 恢复全程零写（fake 服务）
 
 
-def test_default_migration_injected_executor_factory_binding() -> None:
+def test_default_migration_executor_factory_binding() -> None:
     """注入的 executor factory 绑定到默认 migration Command 的 dispatch 关键字
-    （注册组合注入缝）；缺省保持叶子 dispatch 原样（未接线 → 见上面 fail-closed）。"""
+    （注册组合注入缝，注入优先）；缺省绑定默认 blocker 工厂（不再保持叶子原样
+    未接线）。"""
     marker = object()
     registrar = register_default_commands(
         Registrar(), migration_executor_factory=marker
@@ -510,8 +531,15 @@ def test_default_migration_injected_executor_factory_binding() -> None:
 
     plain = register_default_commands(Registrar())
     plain_migration = {c.name: c for c in plain.commands}["migration"]
-    assert plain_migration.handler is migration_cli.dispatch
+    assert isinstance(plain_migration.handler, functools.partial)
+    assert plain_migration.handler.func is migration_cli.dispatch
     assert plain_migration.configure is migration_cli.configure
+    factory = plain_migration.handler.keywords.get("executor_factory")
+    assert callable(factory)
+    # 缺省工厂精确阻断：稳定 reason，不返回 fake/None 执行器。
+    with pytest.raises(ConfigurationError) as excinfo:
+        factory("/irrelevant/absolute/target")  # type: ignore[operator]
+    assert excinfo.value.details.get("reason") == "executor_unavailable"
 
 
 class _FakeAuthorization:
