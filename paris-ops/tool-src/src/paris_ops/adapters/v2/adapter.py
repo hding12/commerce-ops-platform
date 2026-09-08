@@ -583,11 +583,14 @@ class ParisV2Adapter:
                 message=_MSG["empty_attribute_schema"],
                 code="empty_attribute_schema",
             )
+        # Paris family 属性端点响应目前不含「可作为变体维度」的官方事实，恒定 False
+        #（不猜测；渠道日后提供该事实时再接入）。
         attributes = tuple(
             CategoryAttribute(
                 attribute_id=item["attribute_id"],
                 required=item["required"],
                 domain=None,
+                allow_variations=False,
             )
             for item in items
         )

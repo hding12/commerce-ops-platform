@@ -508,6 +508,12 @@ def test_get_attribute_schema_required_flags():
     assert by_id[ATTR_MARCA].required is True
     assert by_id[ATTR_MATERIAL].required is False
     assert by_id[ATTR_MARCA].domain is None
+    # family 属性响应无「可作为变体维度」事实：恒定 False，不猜测。
+    assert by_id[ATTR_MARCA].allow_variations is False
+    assert by_id[ATTR_MATERIAL].allow_variations is False
+    public_by_id = {a["attribute_id"]: a for a in result.to_public()["attributes"]}
+    assert public_by_id[ATTR_MARCA]["allow_variations"] is False
+    assert "allow_variations" in public_by_id[ATTR_MATERIAL]
     assert result.retrieved_at is not None
 
 

@@ -243,6 +243,9 @@ class MercadoChannelAdapter:
             raise self._channel_error_from_http(exc) from exc
         attributes: list[CategoryAttribute] = []
         seen: set[str] = set()
+        # 官方变体维度事实（tags.allow_variations / tags.variation_attribute 为
+        # JSON true 的属性 id；复用 preflight 同源唯一规则，不从属性名/值域猜测）。
+        variation_capable_ids = frozenset(rules.variation_attribute_ids(raw_attributes))
         for attribute in raw_attributes:
             if not isinstance(attribute, Mapping):
                 continue
@@ -255,7 +258,12 @@ class MercadoChannelAdapter:
             domain = rules.attribute_domain_names(attribute)
             try:
                 attributes.append(
-                    CategoryAttribute(attribute_id=attr_id, required=required, domain=domain)
+                    CategoryAttribute(
+                        attribute_id=attr_id,
+                        required=required,
+                        domain=domain,
+                        allow_variations=attr_id in variation_capable_ids,
+                    )
                 )
             except Exception:
                 continue

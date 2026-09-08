@@ -168,9 +168,16 @@ def _rebuild_category_search_result(doc: Mapping[str, Any]) -> CategorySearchRes
 
 
 def _rebuild_category_attribute(doc: Mapping[str, Any]) -> CategoryAttribute:
+    """逐字段重建平台 ``CategoryAttribute``（含变体维度事实逐项保留）。
+
+    ``allow_variations`` 在渠道 doc 中缺失时按平台向后兼容默认 ``False``（旧渠道
+    结果不拒绝）；显式给出但非 bool（坏渠道 DTO）时由平台构造器 fail-closed 拒绝，
+    不静默回落为 False。
+    """
     return CategoryAttribute(
         attribute_id=doc["attribute_id"],
         required=doc.get("required", False),
+        allow_variations=doc.get("allow_variations", False),
         domain=doc.get("domain"),
     )
 

@@ -219,7 +219,9 @@ def _success_docs() -> dict[str, dict[str, Any]]:
         },
         "get_attribute_schema": {
             "category_id": "MLC1144",
-            "attributes": [{"attribute_id": "BRAND", "required": True, "domain": ["A", "B"]}],
+            "attributes": [
+                {"attribute_id": "BRAND", "required": True, "allow_variations": False, "domain": ["A", "B"]}
+            ],
             "retrieved_at": _TS,
         },
         "preflight": {
@@ -378,6 +380,137 @@ def test_inputs_passed_through_read_only_never_recompiled() -> None:
     assert seen["read_listing"][1] is listing
     # 冻结 payload 不被重新编译（字节与哈希原样到达渠道 Adapter）。
     assert seen["publish"][2].payload_bytes == payload.payload_bytes
+
+
+def test_schema_attribute_allow_variations_preserved_per_item() -> None:
+    # Bridge 逐项保留 allow_variations（true/false 都穿透，不被默认为 False 吞掉）。
+    docs = _success_docs()
+    docs["get_attribute_schema"]["attributes"] = [
+        {
+            "attribute_id": "SIZE",
+            "required": True,
+            "allow_variations": True,
+            "domain": ["M", "L"],
+        },
+        {
+            "attribute_id": "BRAND",
+            "required": True,
+            "allow_variations": False,
+            "domain": ["A", "B"],
+        },
+    ]
+    bridge = ChannelAdapterBridge(adapter=FakeOkAdapter(docs), channel=Channel.MERCADO_LIBRE)
+    result = bridge.get_attribute_schema(make_account(), "MLC1144")
+    assert isinstance(result, AttributeSchemaResult)
+    assert result.to_public() == {
+        "category_id": "MLC1144",
+        "attributes": [
+            {
+                "attribute_id": "SIZE",
+                "required": True,
+                "allow_variations": True,
+                "domain": ["M", "L"],
+            },
+            {
+                "attribute_id": "BRAND",
+                "required": True,
+                "allow_variations": False,
+                "domain": ["A", "B"],
+            },
+        ],
+        "retrieved_at": _TS,
+    }
+    by_id = {attribute.attribute_id: attribute for attribute in result.attributes}
+    assert by_id["SIZE"].allow_variations is True
+    assert by_id["BRAND"].allow_variations is False
+
+
+def test_schema_attribute_old_channel_doc_without_field_defaults_false() -> None:
+    # 旧渠道结果（无 allow_variations 键）向后兼容：平台公开 JSON 固定输出 False。
+    docs = _success_docs()
+    docs["get_attribute_schema"]["attributes"] = [
+        {"attribute_id": "MARCA", "required": True, "domain": ["A"]}
+    ]
+    bridge = ChannelAdapterBridge(adapter=FakeOkAdapter(docs), channel=Channel.PARIS)
+    result = bridge.get_attribute_schema(make_account(channel=Channel.PARIS), "fam-1")
+    assert result.attributes[0].allow_variations is False
+    assert result.to_public()["attributes"][0]["allow_variations"] is False
+    assert result.to_public()["attributes"][0]["required"] is True
+    assert result.to_public()["attributes"][0]["domain"] == ["A"]
+
+
+@pytest.mark.parametrize("bad_value", ["yes", "true", 1, 0, None, [], {}])
+def test_schema_attribute_bad_allow_variations_fails_closed(bad_value: object) -> None:
+    # 坏渠道 DTO：allow_variations 显式给出但非 bool → fail-closed 拒绝，不静默回落 False。
+    docs = _success_docs()
+    docs["get_attribute_schema"]["attributes"] = [
+        {
+            "attribute_id": "SIZE",
+            "required": True,
+            "allow_variations": bad_value,  # type: ignore[dict-item]
+            "domain": ["M", "L"],
+        }
+    ]
+    bridge = ChannelAdapterBridge(adapter=FakeOkAdapter(docs), channel=Channel.MERCADO_LIBRE)
+    with pytest.raises(InvalidArgumentError):
+        bridge.get_attribute_schema(make_account(), "MLC1144")
+
+
+def test_mercado_allow_variations_reaches_platform_public_json() -> None:
+    # 端到端（真实 Mercado Adapter + fake 官方属性响应）：官方 tags 中的变体维度
+    # 事实经 Bridge 重建后出现在平台公开 JSON（true 穿透；无事实属性保持 False）。
+    mercado_v2 = pytest.importorskip("mercado_ops.adapters.v2", reason="mercado-ops not installed")
+    from mercado_ops.adapters.v2.transport import FakeHttpTransport
+
+    from commerce_ops.adapters.channel.mercado import MercadoChannelAdapterBridge
+
+    official_attributes = [
+        {
+            "id": "BRAND",
+            "name": "Marca",
+            "value_type": "list",
+            "tags": {"required": True, "allow_variations": False, "read_only": False},
+            "values": [{"id": "5891", "name": "Generica"}],
+        },
+        {
+            "id": "COLOR",
+            "name": "Color",
+            "value_type": "list",
+            "tags": {"required": False, "allow_variations": True, "variation_attribute": True},
+            "values": [{"id": "51993", "name": "Rojo"}],
+        },
+        {
+            "id": "SIZE",
+            "name": "Talla",
+            "value_type": "list",
+            "tags": {"required": True, "allow_variations": True, "variation_attribute": True},
+            "values": [{"id": "44939", "name": "M"}, {"id": "44941", "name": "L"}],
+        },
+        {
+            "id": "ITEM_CONDITION",
+            "name": "Condicion del item",
+            "value_type": "list",
+            "tags": {"required": True, "read_only": True, "fixed": True},
+            "values": [{"id": "2230284", "name": "Nuevo"}],
+        },
+    ]
+    adapter = mercado_v2.MercadoChannelAdapter(
+        transport=FakeHttpTransport(responses=[(200, {}, official_attributes)]),
+        api_base_url="https://api.mercadolibre.test",
+        site_id="MLC",
+    )
+    bridge = MercadoChannelAdapterBridge(adapter=adapter)
+    result = bridge.get_attribute_schema(make_account(), "MLC1144")
+    assert isinstance(result, AttributeSchemaResult)
+    public = result.to_public()
+    assert public["category_id"] == "MLC1144"
+    by_id = {attribute["attribute_id"]: attribute for attribute in public["attributes"]}
+    assert by_id["COLOR"]["allow_variations"] is True
+    assert by_id["SIZE"]["allow_variations"] is True
+    assert by_id["BRAND"]["allow_variations"] is False
+    assert by_id["ITEM_CONDITION"]["allow_variations"] is False
+    assert by_id["SIZE"]["required"] is True
+    assert by_id["COLOR"]["domain"] == ["Rojo"]
 
 
 # ---------------------------------------------------------------------------

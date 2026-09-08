@@ -1387,6 +1387,33 @@ def test_category_attribute_domain_strict_validation() -> None:
         ch.CategoryAttribute(attribute_id="A", domain={"x", "y"})  # type: ignore[arg-type]
 
 
+def test_category_attribute_allow_variations_backward_compatible_bool() -> None:
+    # allow_variations 向后兼容：既有未传调用保持 False；to_public 固定输出该字段。
+    assert ch.CategoryAttribute(attribute_id="TITLE", required=True).allow_variations is False
+    assert ch.CategoryAttribute(attribute_id="TITLE").allow_variations is False
+    assert ch.CategoryAttribute(
+        attribute_id="COLOR", required=False, domain=("Rojo", "Azul"), allow_variations=True
+    ).allow_variations is True
+    assert ch.CategoryAttribute(
+        attribute_id="SIZE", allow_variations=False
+    ).to_public() == {
+        "attribute_id": "SIZE",
+        "required": False,
+        "allow_variations": False,
+        "domain": None,
+    }
+    public_true = ch.CategoryAttribute(
+        attribute_id="SIZE", required=True, domain=("M", "L"), allow_variations=True
+    ).to_public()
+    assert public_true["allow_variations"] is True
+    assert public_true["required"] is True
+    assert public_true["domain"] == ["M", "L"]
+    # 构造严格拒绝非 bool（含 int/None/字符串/序列），不静默强制转换。
+    for bad in (None, 0, 1, "yes", "true", [], ()):
+        with pytest.raises(InvalidArgumentError):
+            ch.CategoryAttribute(attribute_id="A", allow_variations=bad)  # type: ignore[arg-type]
+
+
 def test_submission_terminal_methods_do_not_take_unused_time_argument() -> None:
     # succeed/fail/mark_unknown 时间以 attempt 为准：不接受额外 at 参数（防静默忽略）。
     import inspect

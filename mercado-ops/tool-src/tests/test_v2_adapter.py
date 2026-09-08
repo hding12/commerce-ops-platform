@@ -509,6 +509,26 @@ class TestCategoryQueries:
         )
         assert isinstance(by_id["COLOR"], CategoryAttribute)
 
+    def test_attribute_schema_allow_variations_comes_from_official_tags(self) -> None:
+        # 变体维度事实只来自官方 tags：allow_variations/variation_attribute 为
+        # JSON true 的属性 → True；否则（含无 tags、仅 false）→ False。
+        transport = make_transport(responses=[(200, {}, ATTRIBUTES_PONCHOS)])
+        adapter = make_adapter(transport)
+        result = adapter.get_attribute_schema(FakeAccount(), "MLC412051")
+        by_id = {attr.attribute_id: attr for attr in result.attributes}
+        assert by_id["COLOR"].allow_variations is True  # tags.allow_variations=true
+        assert by_id["SIZE"].allow_variations is True  # tags.variation_attribute=true
+        assert by_id["BRAND"].allow_variations is False  # tags.allow_variations=false
+        assert by_id["GENDER"].allow_variations is False
+        # 无变体 tags 的属性不得被猜测为可作变体维度（即使其值域是官方枚举）。
+        assert by_id["ITEM_CONDITION"].allow_variations is False
+        assert by_id["COMPOSITION"].allow_variations is False
+        # to_public 固定输出该字段（含 False）。
+        public_by_id = {a["attribute_id"]: a for a in result.to_public()["attributes"]}
+        assert public_by_id["SIZE"]["allow_variations"] is True
+        assert public_by_id["BRAND"]["allow_variations"] is False
+        assert "allow_variations" in public_by_id["ITEM_CONDITION"]
+
     def test_attribute_schema_category_not_found(self) -> None:
         transport = make_transport(
             responses=[

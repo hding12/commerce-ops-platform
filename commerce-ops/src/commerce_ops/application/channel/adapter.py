@@ -155,7 +155,12 @@ class CategorySearchResult:
 
 @dataclass(frozen=True, slots=True)
 class CategoryAttribute:
-    """官方类目属性（必填性 + 官方值域；``domain`` 为 None 表示自由值域）。
+    """官方类目属性（必填性 + 官方值域 + 官方变体维度事实）。
+
+    ``domain`` 为 None 表示自由值域；``allow_variations`` 表示官方是否允许把该
+    属性作为**变体维度**（冻结 Listing Plan 每 SKU 变体组合的官方依据；只反映
+    渠道官方响应中的客观事实，不从属性名/值域猜测）。该字段为向后兼容默认：
+    未传时保持 ``False``；构造严格拒绝非 bool。
 
     ``domain`` 只接受**非空字符串元组**：逐项必须是普通非空字符串（原样保存，
     不做 ``str()`` 强制转换、不 trim），拒绝 bool/int/None/空串/纯空白串/含控制
@@ -165,6 +170,7 @@ class CategoryAttribute:
     attribute_id: str
     required: bool = False
     domain: tuple[str, ...] | None = None
+    allow_variations: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -174,6 +180,10 @@ class CategoryAttribute:
         )
         if not isinstance(self.required, bool):
             raise _invalid("required", "not_a_bool", "required must be a bool")
+        if not isinstance(self.allow_variations, bool):
+            raise _invalid(
+                "allow_variations", "not_a_bool", "allow_variations must be a bool"
+            )
         object.__setattr__(
             self, "domain", _normalize_domain_items(self.domain)
         )
@@ -182,6 +192,7 @@ class CategoryAttribute:
         return {
             "attribute_id": self.attribute_id,
             "required": self.required,
+            "allow_variations": self.allow_variations,
             "domain": list(self.domain) if self.domain is not None else None,
         }
 
