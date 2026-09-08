@@ -73,10 +73,10 @@ LISTING_IDS = ("channel-listing", "listing-identity", "listing-title", "listing-
 PLAN_IDS = ("listing-plan", "plan-identity", "plan-status", "plan-alert", "plan-notice",
             "plan-wizard", "plan-step-1", "plan-step-2", "plan-step-3", "plan-step-4",
             "plan-account-select", "plan-product-select", "plan-mode-variations",
-            "plan-mode-per-sku", "plan-members-body", "plan-hero-select",
+            "plan-mode-per-sku", "plan-mode-note", "plan-members-body", "plan-hero-select",
             "category-search-input", "category-search-btn", "category-ai-suggest",
-            "category-candidates", "category-attributes", "plan-title-input",
-            "plan-description-input",
+            "category-candidates", "category-attributes", "plan-variation-block",
+            "plan-title-input", "plan-description-input",
             "plan-step3-members", "plan-review", "plan-checks", "plan-job",
             "plan-job-status", "plan-job-refresh", "wizard-prev", "wizard-next")
 
@@ -87,6 +87,10 @@ PLAN_MEDIA_IDS = ("plan-media-block", "plan-media-status", "plan-media-loading",
 _JS_PATH = (
     Path(__file__).resolve().parents[1]
     / "src" / "commerce_ops" / "web" / "static" / "js" / "channel.js"
+)
+_CSS_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src" / "commerce_ops" / "web" / "static" / "css" / "channel.css"
 )
 
 
@@ -323,6 +327,41 @@ def test_plan_step4_media_block_order_and_contract() -> None:
     with client_for(app, "alice") as client:
         text = client.get(URLS["plan_resume"]).text
         assert 'id="plan-media-prepare"' not in text  # Viewer 服务端不渲染上传按钮
+
+
+def test_plan_wizard_variation_block_dom_contract() -> None:
+    """S7-01x：第 2 步类目区“商品级属性 / 变体属性（每 SKU 值）”分块 DOM 合同。
+
+    #plan-variation-block 固定存在于类目块内且缺省 hidden（由 JS 在官方 Schema 载入
+    后绘制）；组合方式说明含 allow_variations/变体维度语义；channel.js 源码提供中文
+    「作为变体维度」入口与每 SKU 填写说明，且明确不自动选择、不自动代填。低层
+    HTML/源码断言；真实点击/输入/刷新由 Codex 浏览器验收。
+    """
+    app = build_app()
+    with client_for(app, "bob") as client:
+        text = client.get(URLS["plan_resume"]).text
+        _ids_count_once(text, PLAN_IDS)
+        # 变体属性容器：初始 hidden，位于类目属性区之后（同在第 2 步类目块内）
+        variation_tag = text[text.index('<div id="plan-variation-block"'):]
+        variation_tag = variation_tag[:variation_tag.index(">")]
+        assert 'aria-label="变体属性（每 SKU 值）"' in variation_tag
+        assert "hidden" in variation_tag
+        pos_candidates = text.index('id="category-candidates"')
+        pos_attrs = text.index('id="category-attributes"')
+        pos_variation = text.index('id="plan-variation-block"')
+        assert pos_candidates < pos_attrs < pos_variation
+        # 组合方式锁定提示容器（创建后不可改；JS 控制文本）
+        assert 'id="plan-mode-note"' in text
+    js = _JS_PATH.read_text(encoding="utf-8")
+    for needle in ("作为变体维度", "变体属性（每 SKU 值）", "allow_variations",
+                   "variation_attributes", "不自动选择维度", "不自动代填",
+                   "每个维度每个 SKU 均必填", "只能选择官方西语值",
+                   "该草稿/计划的组合方式已锁定"):
+        assert needle in js, f"channel.js 缺少中文文案/标识：{needle}"
+    css = _CSS_PATH.read_text(encoding="utf-8")
+    for needle in ("variation-block", "variation-dim-option", "variation-table-wrap",
+                   "variation-combo", "variation-dim-choice"):
+        assert needle in css, needle
 
 
 def test_channel_local_static_assets_and_no_inline_scripts() -> None:
@@ -659,6 +698,59 @@ out.media = {
     notDraft: m.mediaConfirmEnabled({ canPublish: true }, "confirmed", readyMedia, false),
     noMedia: m.mediaConfirmEnabled({ canPublish: true }, "draft", null, false),
   },
+};
+
+// ---- 变体属性（S7-01x）：官方 allow_variations 事实 / planDraftBody 变体归一 / ----
+const varSchema = [
+  { attribute_id: "COLOR", required: true, allow_variations: true, domain: ["rojo", "azul"] },
+  { attribute_id: "TALLA", required: true, allow_variations: true, domain: ["S", "M"] },
+  { attribute_id: "MARCA", required: false, allow_variations: false, domain: null },
+];
+const twoMembers = [
+  { internal_sku: "SKU-1", variant_key: "azul", price_clp: "12990", publish_quantity: "2", units_per_sale: "3" },
+  { internal_sku: "SKU-2", variant_key: "rojo", price_clp: "13990", publish_quantity: "1", units_per_sale: "3" },
+];
+const varGoodDraft = Object.assign({}, goodDraft, {
+  members: twoMembers,
+  content: Object.assign({}, goodDraft.content, {
+    variation_attributes: {
+      "SKU-1": { COLOR: " rojo ", TALLA: "M" },
+      "SKU-2": { COLOR: "azul", TALLA: "S" },
+    },
+  }),
+});
+const varBody = m.planDraftBody(varGoodDraft);
+const varContentPatch = (variation_attributes) => m.planDraftBody(Object.assign({}, varGoodDraft, {
+  content: Object.assign({}, varGoodDraft.content, { variation_attributes }),
+}));
+out.variation = {
+  capable: m.variationCapableAttrs(varSchema).map((a) => a.attribute_id).join(","),
+  kind: {
+    official: m.variationValueKind(varSchema[0]),
+    free: m.variationValueKind(varSchema[2]),
+    none: m.variationValueKind(null),
+    freeEmptyDomain: m.variationValueKind({ attribute_id: "X", domain: [] }),
+  },
+  dimsUnion: m.variationDimsUnion({ "SKU-2": { TALLA: "S", COLOR: "azul" } }, ["SKU-1", "SKU-2"]).join(","),
+  attrsOf: m.variationAttrsOf({ "SKU-1": { COLOR: "" }, "SKU-2": { TALLA: "S", COLOR: 5 }, "bad key": { X: "1" } }),
+  skuText: m.skuVariationText(varBody.content.variation_attributes, "SKU-1"),
+  values: JSON.stringify(varBody.content.variation_attributes),
+  empty: JSON.stringify(m.planDraftBody(goodDraft).content.variation_attributes),
+  perSku: JSON.stringify(m.planDraftBody(Object.assign({}, varGoodDraft, { listing_mode: "one_listing_per_sku" })).content.variation_attributes),
+  throws: {
+    incomplete: (() => { try { varContentPatch({ "SKU-1": { COLOR: "rojo", TALLA: "M" } }); return false; } catch { return true; } })(),
+    unknownSku: (() => { try { varContentPatch(Object.assign({}, varGoodDraft.content.variation_attributes, { "SKU-9": { COLOR: "rojo", TALLA: "M" } })); return false; } catch { return true; } })(),
+    control: (() => { try { varContentPatch({ "SKU-1": { COLOR: "ro\njo", TALLA: "M" }, "SKU-2": { COLOR: "azul", TALLA: "S" } }); return false; } catch { return true; } })(),
+    emptyValue: (() => { try { varContentPatch({ "SKU-1": { COLOR: "", TALLA: "M" }, "SKU-2": { COLOR: "azul", TALLA: "S" } }); return false; } catch { return true; } })(),
+    extraDim: (() => { try { varContentPatch({ "SKU-1": { COLOR: "rojo", TALLA: "M" }, "SKU-2": { COLOR: "azul", TALLA: "S", EXTRA: "x" } }); return false; } catch { return true; } })(),
+    nonText: (() => { try { varContentPatch({ "SKU-1": { COLOR: 7, TALLA: "M" }, "SKU-2": { COLOR: "azul", TALLA: "S" } }); return false; } catch { return true; } })(),
+  },
+  review: m.planVariationRows({ listing_mode: "one_listing_with_variations", members: [{ internal_sku: "SKU-1" }], content: { variation_attributes: { "SKU-1": { COLOR: "rojo" } } } }),
+  reviewPerSku: m.planVariationRows({ listing_mode: "one_listing_per_sku", members: [{ internal_sku: "SKU-1" }], content: { variation_attributes: { "SKU-1": { COLOR: "rojo" } } } }),
+  noGuess: (() => {
+    const json = JSON.stringify(m.planDraftBody(varGoodDraft));
+    return { noAi: json.indexOf("ai_") === -1, noSecret: json.toLowerCase().indexOf("token") === -1 };
+  })(),
 };
 console.log(JSON.stringify(out));
 """
@@ -1096,6 +1188,51 @@ def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:
     assert facts["draftThrows"]["badMode"] is True
     assert facts["aiSuggestNotInDraft"]["hasNoAi"] is True
     assert facts["aiSuggestNotInDraft"]["hasNoSecret"] is True
+
+
+def test_js_variation_attributes_pure_facts(facts: dict[str, Any]) -> None:
+    """S7-01x：官方 allow_variations 事实 → 变体维度候选；每 SKU 映射归一；
+    planDraftBody 内容模型带出 variation_attributes（写请求体含第六键）。"""
+    var = facts["variation"]
+    # 只有 allow_variations === true 才作为变体维度候选（false 属性保持商品级）
+    assert var["capable"] == "COLOR,TALLA"
+    # 取值纪律：官方值域存在 → official（只能选官方西语值）；无值域/空值域 → free 文本
+    assert var["kind"] == {"official": "official", "free": "free",
+                            "none": "free", "freeEmptyDomain": "free"}
+    # 恢复草稿：按成员顺序并集确定维度（不产生新值）
+    assert var["dimsUnion"] == "TALLA,COLOR"
+    # 防御性归一：空值/非字符串/坏 SKU 丢弃
+    assert var["attrsOf"] == {"SKU-2": {"TALLA": "S"}}
+    assert var["skuText"] == "COLOR=rojo、TALLA=M"
+    # 值 trim 后原样保留（不猜测、不补默认值）
+    assert json.loads(var["values"]) == {
+        "SKU-1": {"COLOR": "rojo", "TALLA": "M"},
+        "SKU-2": {"COLOR": "azul", "TALLA": "S"},
+    }
+    # 无变体值/每 SKU 独立模式 → 空映射（内容模型向后兼容第六键）
+    assert var["empty"] == "{}"
+    assert var["perSku"] == "{}"
+    # 复查摘要：只在 one_listing_with_variations 且存在值时输出每 SKU 变体行
+    assert var["review"] == [{"label": "变体属性（SKU-1）", "value": "COLOR=rojo"}]
+    assert var["reviewPerSku"] == []
+
+
+def test_js_variation_draft_body_strict_and_no_guess(facts: dict[str, Any]) -> None:
+    """S7-01x：planDraftBody 对每 SKU 变体组合的严格性与“禁止猜测”纪律。
+
+    同一计划全部 SKU 必须使用完全相同的维度集合且每 SKU 每维度必填；拒绝未选成员
+    SKU、控制字符、空值、非文本值与跨 SKU 不统一维度。写请求体只含用户决定字段
+    （无 AI/无 secret），变体值只能来自用户显式选择/填写（本测试不构造任何猜测源）。"""
+    var = facts["variation"]
+    throws = var["throws"]
+    assert throws["incomplete"] is True     # 维度存在而某 SKU 未填
+    assert throws["unknownSku"] is True     # 未知 SKU
+    assert throws["control"] is True        # 控制字符值
+    assert throws["emptyValue"] is True     # 空值
+    assert throws["extraDim"] is True       # 某 SKU 多出其它 SKU 没有的维度
+    assert throws["nonText"] is True        # 非文本值
+    assert var["noGuess"]["noAi"] is True
+    assert var["noGuess"]["noSecret"] is True
 
 
 def test_js_media_prep_state_zh_and_confirm_gate(facts: dict[str, Any]) -> None:

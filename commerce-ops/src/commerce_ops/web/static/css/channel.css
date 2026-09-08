@@ -455,6 +455,62 @@
   gap: var(--space-2);
 }
 
+/* 变体属性（每 SKU 值；S7-01x）：与商品级属性明确分区、可横向滚动、窄屏可读 */
+.variation-block {
+  margin-top: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  padding: var(--space-2);
+}
+.variation-block .block-subtitle { margin-top: 0; }
+.variation-dims {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.variation-dim-option {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.variation-dim-option:hover { background: var(--primary-soft); }
+.variation-dim-option input { width: auto; margin-right: 4px; }
+.variation-dim-name { font-weight: 600; }
+.variation-dim-meta {
+  color: var(--muted);
+  font-size: 0.82em;
+  flex: 1 1 220px;
+}
+.variation-dim-choice { color: var(--primary); font-weight: 700; font-size: 0.9em; }
+.variation-table-wrap { margin-top: var(--space-1); overflow-x: auto; }
+.variation-table th,
+.variation-table td { min-width: 120px; }
+.variation-table th:first-child,
+.variation-table td:first-child { min-width: 150px; }
+.variation-table .sku-cell { min-width: 170px; }
+.variation-table select,
+.variation-table input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+}
+
+/* 复查/摘要中的每 SKU 变体组合文本 */
+.variation-combo {
+  display: block;
+  font-size: 0.9em;
+  color: var(--primary);
+  margin-top: 2px;
+}
+.variation-combo::before { content: "变体组合："; color: var(--muted); }
 /* AI 建议只作为可采纳文本（不直接落到正式字段） */
 .ai-suggestion {
   margin-top: var(--space-2);
@@ -591,6 +647,7 @@
   .wizard-step { border-right: 0; border-bottom: 1px solid var(--border); }
   .wizard-step:last-child { border-bottom: 0; }
   .table-scroll { overflow-x: auto; }
+  .variation-table-wrap { overflow-x: auto; }
   .identity-name { font-size: 1.15rem; }
   .entity-identity { padding: var(--space-2); }
   .account-tab { flex: 1 1 auto; text-align: center; }

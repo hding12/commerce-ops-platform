@@ -477,12 +477,24 @@ class _MemberRow(_StrictBody):
 
 
 class _ContentBody(_StrictBody):
-    """草稿内容：类目 ID 为受限身份 token（正式来源由官方候选判定）；文本为用户值。"""
+    """草稿内容：类目 ID 为受限身份 token（正式来源由官方候选判定）；文本为用户值。
+
+    ``variation_attributes``（S7-01x）为**每 SKU 变体属性组合**：
+    ``internal_sku → attribute_id → 西语字符串值``（键均为受限身份 token；值为用户从
+    官方 Schema 选择的西语值或自由西语文本）。缺省（旧五键草稿）视为空组合、向后兼容；
+    ``None`` 与 ``{}`` 等价，由 ``ListingContent`` 归一为空映射。结构坏值（非
+    dict / 非字符串值 / 空串 / 控制字符 / 坏 token）在此层或 ``_draft_dto`` 构造时
+    稳定拒绝；未知 SKU（不在请求 members 内）由 ``_require_variation_member_refs`` 与
+    ListingPlan 构造校验拒绝（``unknown_internal_sku``）。
+    """
 
     category_id: _Opaque
     title: str = Field(min_length=1, max_length=_MAX_TITLE)
     description: str = Field(max_length=_MAX_DESCRIPTION)
     attributes: dict[str, str] = Field(default_factory=dict, max_length=_MAX_ATTRIBUTES)
+    variation_attributes: dict[str, dict[str, str]] | None = Field(
+        default=None, max_length=_MAX_MEMBERS,
+    )
     catalog_snapshot_hash: str | None = Field(default=None, max_length=64)
 
 
@@ -982,7 +994,14 @@ def _project_check(check: Any) -> dict[str, Any] | None:
 def _project_plan(plan: Any) -> dict[str, Any]:
     if not isinstance(plan, ListingPlan):
         raise _invalid_state()
-    return plan.to_public()
+    public = plan.to_public()
+    # S7-01x：Web 内容模型已接受第六键 ``variation_attributes``（见 ``_ContentBody``），
+    # 恢复草稿 GET/PATCH 必须原样往返、不得丢每 SKU 变体组合。Application 侧
+    # ``ListingPlan.to_public`` 暂把 content 内联为既有五键形状（S7-01t 冻结），故这里以
+    # ``ListingContent`` 的完整公开投影覆盖 content：旧草稿（无该键）按空映射输出，
+    # 计划创建/读取/克隆/确认/取消等全部 Web 投影统一带出第六键。
+    public["content"] = plan.content.to_public()
+    return public
 
 
 def _project_listing(listing: Any) -> dict[str, Any]:
@@ -1579,14 +1598,37 @@ def _execute_ai_suggestions(
 
 
 def _draft_dto(content: _ContentBody) -> ListingContent:
-    """把严格内容模型构造为 ``ListingContent``（DTO 构造即清洗/校验；值不回显）。"""
+    """把严格内容模型构造为 ``ListingContent``（DTO 构造即清洗/校验；值不回显）。
+
+    ``variation_attributes`` **原样**传入（不做本层加工/猜测）：清洗、去重、token 校验、
+    空值/控制字符拒绝与不可变归一全部由 ``ListingContent`` 构造完成。
+    """
     return ListingContent(
         category_id=content.category_id,
         title=content.title,
         description=content.description,
         attributes=dict(content.attributes),
         catalog_snapshot_hash=content.catalog_snapshot_hash,
+        variation_attributes=content.variation_attributes,
     )
+
+
+def _require_variation_member_refs(content: _ContentBody, members: Sequence[_MemberRow]) -> None:
+    """草稿请求一致性：``content.variation_attributes`` 只能引用本请求 ``members`` 的 SKU。
+
+    ListingPlan 构造只在**创建**时校验成员引用；草稿 PATCH 经 ``dataclasses.replace`` 不
+    触发该校验，故本层在服务调用前统一校验（创建与编辑同一稳定 reason
+    ``unknown_internal_sku``），避免草稿保存后留下引用非成员 SKU 的脏变体值。
+    """
+    if not content.variation_attributes:
+        return
+    member_skus = {row.internal_sku for row in members}
+    for sku in content.variation_attributes:
+        if sku not in member_skus:
+            raise InvalidArgumentError(
+                "variation_attributes may only reference plan member internal_skus",
+                details={"field": "variation_attributes", "reason": "unknown_internal_sku"},
+            )
 
 
 def _members_dto(rows: Sequence[_MemberRow]) -> tuple[PlanMember, ...]:
@@ -1647,6 +1689,7 @@ def _execute_create_plan(
     if not account.enabled:
         raise _invalid("status", _REASON_ACCOUNT_DISABLED, _MSG_ACCOUNT_DISABLED)
     adapter_version, rules_version, schema_version = _plan_version_tokens(account.channel)
+    _require_variation_member_refs(body.content, body.members)
     plan_id = derive_channel_token(
         "channel.plan", actor=ctx.actor, idempotency_key=ctx.idempotency_key,
     )
@@ -1721,6 +1764,9 @@ def _execute_update_plan(
             _MSG_PLAN_MODE_MISMATCH,
             details={"field": "listing_mode", "reason": _REASON_PLAN_MODE_MISMATCH},
         )
+    # S7-01x：编辑请求一致性（创建后 dataclasses.replace 不再校验成员引用，故本层统一拒绝
+    # 引用非成员 SKU 的变体值，避免草稿保存后留下脏值）。
+    _require_variation_member_refs(body.content, body.members)
     plan = command_service.update_plan_draft(
         ctx,
         plan_id=plan_id,

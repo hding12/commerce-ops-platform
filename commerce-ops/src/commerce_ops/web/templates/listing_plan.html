@@ -137,15 +137,17 @@
               <input type="radio" name="plan_mode" id="plan-mode-variations"
                      value="one_listing_with_variations" checked />
               <span class="radio-label">一个 Listing 含全部所选变体</span>
-              <span class="radio-desc muted">适用同商品多规格：渠道侧表现为单 Listing 多变体。</span>
+              <span class="radio-desc muted">适用同商品多规格：渠道侧表现为单 Listing 多变体。
+                可把官方允许的类目属性（allow_variations）选为变体维度并为每个 SKU 填写西语值。</span>
             </label>
             <label class="radio-card">
               <input type="radio" name="plan_mode" id="plan-mode-per-sku"
                      value="one_listing_per_sku" />
               <span class="radio-label">每个 SKU 独立 Listing</span>
-              <span class="radio-desc muted">所选每个 SKU 分别生成一个 Listing。</span>
+              <span class="radio-desc muted">所选每个 SKU 分别生成一个 Listing；属性按商品级填写。</span>
             </label>
           </fieldset>
+          <p id="plan-mode-note" class="hint muted"></p>
         </div>
 
         <div id="plan-members-block" class="block">
@@ -203,6 +205,9 @@
           <div id="category-attributes" class="attributes-block">
             <h4 class="block-subtitle">类目属性</h4>
             <p class="state-line muted">选中候选类目后载入官方属性 Schema。</p>
+          </div>
+          <div id="plan-variation-block" class="attributes-block variation-block"
+               aria-label="变体属性（每 SKU 值）" hidden>
           </div>
         </div>
 

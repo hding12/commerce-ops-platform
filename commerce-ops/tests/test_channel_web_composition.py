@@ -684,8 +684,12 @@ def test_fixture_resume_draft_patch_then_confirm_job_and_persistence() -> None:
             assert plan["status"] == "draft"
             assert all(m["price_clp"] > 0 and m["publish_quantity"] > 0
                        and m["units_per_sale"] > 0 for m in plan["members"])
+            # S7-01x：内容模型公开投影带出第六键 variation_attributes（旧草稿缺失 →
+            # 空映射兼容）；恢复后的 PATCH 原样往返（真实 SQLite content_json 六键编码）。
+            assert plan["content"]["variation_attributes"] == {}
             # 保存编辑后的草稿：三个数值字段必须为 number（后端严格整数合同）。
             body = _plan_draft_body_from_public(plan)
+            assert body["content"]["variation_attributes"] == {}
             for member in body["members"]:
                 assert all(isinstance(member[k], int) for k in
                            ("price_clp", "publish_quantity", "units_per_sale"))
@@ -701,6 +705,7 @@ def test_fixture_resume_draft_patch_then_confirm_job_and_persistence() -> None:
             )
             assert patched.status_code == 200, patched.text
             assert patched.json()["data"]["plan"]["status"] == "draft"
+            assert patched.json()["data"]["plan"]["content"]["variation_attributes"] == {}
             # 点击确认：必须先 PATCH 200 再 POST confirm 200，并返回 Job。
             confirmed = client.post(
                 f"/api/v1/channel/plans/{PLAN_ML_DRAFT}/actions",
@@ -743,6 +748,79 @@ def test_fixture_resume_draft_patch_then_confirm_job_and_persistence() -> None:
             job_refreshed = client.get(
                 f"/api/v1/channel/jobs/{job['job_id']}").json()["data"]["job"]
             assert job_refreshed["status"] == "succeeded"
+    finally:
+        comp.close()
+
+
+def test_fixture_variation_attributes_persist_across_save_reload_patch() -> None:
+    """S7-01x：每 SKU 变体属性组合在真实 SQLite 链路持久化并原样往返。
+
+    真实 SQLiteChannelStore（六键 content_json）+ 真实 Query/Command：POST 带每 SKU
+    变体值 → GET 公开投影带出 → PATCH 编辑值 → 重新 GET/直读 store 验证持久化与值
+    更新一致；未知 SKU 的变体值在服务写调用前拒绝（reason unknown_internal_sku），
+    不落库不留脏值。"""
+    comp, app = build_composition_app()
+    try:
+        payload = {
+            "channel_account_key": ACCOUNT_ML, "product_key": PRODUCT_ROJAS,
+            "source_revision_id": REVISION_ROJAS,
+            "listing_mode": "one_listing_with_variations",
+            "members": [
+                {"internal_sku": SKU_STD, "variant_key": "var-CAL-0001-STD",
+                 "price_clp": PRICE_STD, "publish_quantity": 2, "units_per_sale": 1},
+                {"internal_sku": SKU_ROJ, "variant_key": "var-CAL-0001-ROJ",
+                 "price_clp": PRICE_ROJ, "publish_quantity": 1, "units_per_sale": 1},
+            ],
+            "content": {"category_id": fixture.CATEGORY_ML,
+                        "title": "Calzas rojas de compresión",
+                        "description": "Calzas deportivas",
+                        "attributes": {"MARCA": "Sporty"},
+                        "variation_attributes": {
+                            SKU_STD: {"COLOR": "rojo"},
+                            SKU_ROJ: {"COLOR": "azul"},
+                        }},
+            "hero_version_refs": [fixture.HERO_ML_1],
+        }
+        with client_for(app, "bob") as client:
+            resp = client.post("/api/v1/channel/plans", json=payload,
+                               headers=write_headers(app, "bob", idempotency="var-persist-1"))
+            assert resp.status_code == 200, resp.text
+            plan_id = resp.json()["data"]["plan"]["plan_id"]
+            saved = resp.json()["data"]["plan"]["content"]["variation_attributes"]
+            assert saved == {SKU_STD: {"COLOR": "rojo"}, SKU_ROJ: {"COLOR": "azul"}}
+            # 恢复（模拟浏览器刷新）：公开投影原样带出每 SKU 组合。
+            view = client.get(f"/api/v1/channel/plans/{plan_id}").json()["data"]["plan"]
+            assert view["content"]["variation_attributes"] == saved
+            # PATCH 编辑值：SKU_STD 改 negro，其余保持（不猜测、不自动选择维度）。
+            edited = _plan_draft_body_from_public(view)
+            edited["content"]["variation_attributes"][SKU_STD] = {"COLOR": "negro"}
+            patched = client.patch(
+                f"/api/v1/channel/plans/{plan_id}", json=edited,
+                headers=write_headers(app, "bob", idempotency="var-persist-2"),
+            )
+            assert patched.status_code == 200, patched.text
+            assert patched.json()["data"]["plan"]["content"]["variation_attributes"] == {
+                SKU_STD: {"COLOR": "negro"}, SKU_ROJ: {"COLOR": "azul"},
+            }
+        # 直读 SQLite：持久化内容与 Web 公开投影一致（刷新持久化证据）。
+        stored = comp.store.get_plan(plan_id)
+        assert stored is not None
+        assert dict(stored.content.variation_attributes) == {
+            SKU_STD: {"COLOR": "negro"}, SKU_ROJ: {"COLOR": "azul"},
+        }
+        # 未知 SKU（不属于本请求 members）→ 400 invalid_argument + unknown_internal_sku，
+        # 服务零写（真实命令服务不落库、不留脏值）。
+        with client_for(app, "bob") as client:
+            view = client.get(f"/api/v1/channel/plans/{plan_id}").json()["data"]["plan"]
+            bad = _plan_draft_body_from_public(view)
+            bad["content"]["variation_attributes"]["CAL-9999"] = {"COLOR": "rojo"}
+            err = _error(client, "patch", f"/api/v1/channel/plans/{plan_id}", json=bad,
+                         headers=write_headers(app, "bob", idempotency="var-persist-3"))
+            assert err["code"] == "invalid_argument"
+            assert err["details"]["reason"] == "unknown_internal_sku"
+        stored2 = comp.store.get_plan(plan_id)
+        assert stored2 is not None
+        assert stored2.content.variation_attributes == stored.content.variation_attributes
     finally:
         comp.close()
 

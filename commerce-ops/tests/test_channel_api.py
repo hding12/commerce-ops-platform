@@ -1240,8 +1240,13 @@ class FakeCatalog:
         return AttributeSchemaResult(
             category_id=category_id,
             attributes=(
-                CategoryAttribute(attribute_id="COLOR", required=True, domain=("rojo", "azul")),
-                CategoryAttribute(attribute_id="MARCA", required=False, domain=None),
+                # S7-01s/01x：官方 allow_variations 事实透传（COLOR/TALLA 可作变体维度）
+                CategoryAttribute(attribute_id="COLOR", required=True,
+                                  domain=("rojo", "azul"), allow_variations=True),
+                CategoryAttribute(attribute_id="TALLA", required=True,
+                                  domain=("S", "M", "L"), allow_variations=True),
+                CategoryAttribute(attribute_id="MARCA", required=False,
+                                  domain=None, allow_variations=False),
             ),
             retrieved_at=_at(2000),
         )
@@ -2052,6 +2057,10 @@ def test_category_search_and_attributes_shape() -> None:
     assert data["category_id"] == CATEGORY
     assert data["attributes"][0]["required"] is True
     assert data["attributes"][0]["domain"] == ["rojo", "azul"]
+    # S7-01s：官方 allow_variations 事实经 Web API 原样输出（true/false 均可作变体维度）
+    assert data["attributes"][0]["allow_variations"] is True
+    assert data["attributes"][1]["allow_variations"] is True
+    assert data["attributes"][2]["allow_variations"] is False
     assert harness.catalog.schemas == [(ACCOUNT, CATEGORY)]
 
 
@@ -2262,6 +2271,149 @@ def test_plan_patch_updates_draft_and_identity_guards() -> None:
         resp = client.patch(plan_url(PLAN_CONF), json=updated,
                             headers=harness.write_headers("bob", idem="patch-4"))
         assert_error_json(resp, code="invalid_state", reason="plan_not_draft")
+
+
+def _draft_two_sku_body(**overrides: Any) -> dict[str, Any]:
+    """双成员 + 每 SKU 变体属性组合的草稿正文（S7-01x 合成数据）。"""
+    body = _draft_body()
+    body["members"] = [
+        {"internal_sku": SKU_1, "variant_key": "var-azul", "price_clp": 15990,
+         "publish_quantity": 2, "units_per_sale": 3},
+        {"internal_sku": SKU_2, "variant_key": "var-rojo", "price_clp": 16990,
+         "publish_quantity": 1, "units_per_sale": 3},
+    ]
+    body["content"]["variation_attributes"] = {
+        SKU_1: {"COLOR": "rojo", "TALLA": "M"},
+        SKU_2: {"COLOR": "azul", "TALLA": "S"},
+    }
+    body.update(overrides)
+    return body
+
+
+def test_plan_variation_attributes_roundtrip_create_get_patch() -> None:
+    """S7-01x：content.variation_attributes（internal_sku → attribute_id → 值）经
+    创建/读取/恢复/编辑全链路原样保留；旧五键草稿按空映射兼容。"""
+    harness = make_harness()
+    body = _draft_two_sku_body()
+    with harness.client("bob") as client:
+        resp = client.post(plans_url(), json=body,
+                           headers=harness.write_headers("bob", idem="var-create-1"))
+    assert resp.status_code == 200
+    plan = resp.json()["data"]["plan"]
+    plan_id = plan["plan_id"]
+    assert plan["content"]["variation_attributes"] == {
+        SKU_1: {"COLOR": "rojo", "TALLA": "M"},
+        SKU_2: {"COLOR": "azul", "TALLA": "S"},
+    }
+    # 恢复 GET：公开投影输出第六键（服务端权威）
+    with harness.client("alice") as client:
+        resp = client.get(plan_url(plan_id))
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["plan"]["content"]["variation_attributes"] == {
+        SKU_1: {"COLOR": "rojo", "TALLA": "M"},
+        SKU_2: {"COLOR": "azul", "TALLA": "S"},
+    }
+    assert data["plan"]["members"][1]["internal_sku"] == SKU_2
+    # PATCH 编辑变体值（原样保留/更新；不猜测、不回写 attributes）
+    updated = _draft_two_sku_body()
+    updated["content"]["variation_attributes"][SKU_1]["TALLA"] = "L"
+    with harness.client("bob") as client:
+        resp = client.patch(plan_url(plan_id), json=updated,
+                            headers=harness.write_headers("bob", idem="var-patch-1"))
+    assert resp.status_code == 200
+    assert resp.json()["data"]["plan"]["content"]["variation_attributes"][SKU_1]["TALLA"] == "L"
+    # 旧五键草稿（无 variation_attributes）→ 公开投影空映射，可无损往返
+    legacy = _draft_body()
+    with harness.client("bob") as client:
+        resp = client.post(plans_url(), json=legacy,
+                           headers=harness.write_headers("bob", idem="var-legacy-1"))
+    assert resp.status_code == 200
+    legacy_id = resp.json()["data"]["plan"]["plan_id"]
+    with harness.client("alice") as client:
+        view = client.get(plan_url(legacy_id)).json()["data"]["plan"]
+    assert view["content"]["variation_attributes"] == {}
+    with harness.client("bob") as client:
+        # 恢复后按五键内容保存（不含第六键）：仍等价空映射
+        legacy_body = _draft_body()
+        resp = client.patch(plan_url(legacy_id), json=legacy_body,
+                            headers=harness.write_headers("bob", idem="var-legacy-2"))
+    assert resp.status_code == 200
+    assert resp.json()["data"]["plan"]["content"]["variation_attributes"] == {}
+
+
+def test_plan_variation_attributes_bad_values_rejected_before_service() -> None:
+    """S7-01x：未知 SKU 与坏变体值在服务写调用前稳定拒绝（400 invalid_argument），
+    不留脏值、不回显输入。"""
+    harness = make_harness()
+    before = len(harness.commands.write_calls)
+    body = _draft_two_sku_body()
+    valid_map = body["content"]["variation_attributes"]
+
+    def with_variation(mapping: Any) -> dict[str, Any]:
+        content = dict(body["content"])
+        content["variation_attributes"] = mapping
+        return _draft_two_sku_body(content=content)
+
+    # 域层稳定 reason（ListingContent/ListingPlan 构造即校验）
+    cases_reason = (
+        (with_variation({**valid_map, "CAL-9999": {"COLOR": "rojo"}}),
+         "unknown_internal_sku"),
+        (with_variation({SKU_1: {"COLOR": "rojo", "TALLA": ""},
+                         SKU_2: {"COLOR": "azul", "TALLA": "S"}}),
+         "empty_value"),
+        (with_variation({SKU_1: {"COLOR": "rojo", "TALLA": "   "},
+                         SKU_2: {"COLOR": "azul", "TALLA": "S"}}),
+         "empty_value"),
+        (with_variation({SKU_1: {"COLOR": "ro\njo", "TALLA": "M"},
+                         SKU_2: {"COLOR": "azul", "TALLA": "S"}}),
+         "control_characters"),
+    )
+    with harness.client("bob") as client:
+        for index, (bad, reason) in enumerate(cases_reason):
+            resp = client.post(plans_url(), json=bad,
+                               headers=harness.write_headers("bob", idem=f"var-reason-{index}"))
+            err = assert_error_json(resp, code="invalid_argument", reason=reason)
+            assert err["field"] == "variation_attributes"
+        # 结构坏值由严格请求模型/域构造拒绝（reason 按层映射，不逐一绑定）：
+        # 只断言稳定 400 invalid_argument 且服务零写调用。
+        bad_structural = (
+            # 坏 attribute_id token（键含空白）
+            with_variation({SKU_1: {"COL OR": "rojo", "TALLA": "M"},
+                            SKU_2: {"COLOR": "azul", "TALLA": "S"}}),
+            # 值不是字符串
+            with_variation({SKU_1: {"COLOR": 7, "TALLA": "M"},
+                            SKU_2: {"COLOR": "azul", "TALLA": "S"}}),
+            # 行不是映射
+            with_variation({SKU_1: ["COLOR"], SKU_2: {"COLOR": "azul", "TALLA": "S"}}),
+            # variation_attributes 本身不是映射
+            with_variation([SKU_1]),
+        )
+        for index, bad in enumerate(bad_structural):
+            resp = client.post(plans_url(), json=bad,
+                               headers=harness.write_headers("bob", idem=f"var-struct-{index}"))
+            assert resp.status_code == 400
+            assert resp.json()["error"]["code"] == "invalid_argument"
+    assert len(harness.commands.write_calls) == before
+
+
+def test_plan_patch_variation_unknown_sku_rejected() -> None:
+    """S7-01x：草稿编辑（PATCH）引用非成员 SKU 的变体值 → 服务调用前稳定拒绝
+    （domain update 用 dataclasses.replace 不再校验，Web 层统一拦截避免脏值）。"""
+    harness = make_harness()
+    body = _draft_two_sku_body()
+    with harness.client("bob") as client:
+        resp = client.post(plans_url(), json=body,
+                           headers=harness.write_headers("bob", idem="var-create-2"))
+    plan_id = resp.json()["data"]["plan"]["plan_id"]
+    before = len(harness.commands.write_calls)
+    bad = _draft_two_sku_body()
+    bad["content"]["variation_attributes"]["CAL-9999"] = {"COLOR": "rojo"}
+    with harness.client("bob") as client:
+        resp = client.patch(plan_url(plan_id), json=bad,
+                            headers=harness.write_headers("bob", idem="var-patch-unknown"))
+    assert_error_json(resp, code="invalid_argument", reason="unknown_internal_sku")
+    assert len(harness.commands.write_calls) == before
 
 
 def test_plan_clone_requires_publisher_and_clones_blocked_plan() -> None:
