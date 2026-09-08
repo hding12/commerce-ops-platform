@@ -5,8 +5,12 @@
 - 认证：只有需要写/账号的端点（``/users/me``、``/items*``）注入
   ``Authorization: Bearer <token>``，token 由注入的 ``TokenProvider`` 按
   ``credential_ref`` 解析——Adapter 与 client **从不持有/记录 token 值**。
+- 凭证失败边界：auth_required 请求解析 token 时，provider 缺失/抛任意异常/返回
+  非法 token（非 str、空值、首尾或任意空白/控制字符、超长）一律映射为固定安全
+  的 ``CredentialFailure``，且**每次请求恰好调用一次** TokenProvider；失败发生在
+  任何 HTTP 发送之前，异常 str/repr 不含 credential_ref、token 值或底层异常。
 - 类目/属性只读端点（``/categories*``、``/sites/*/domain_discovery*``）为官方
-  公开端点，不注入凭证 header。
+  公开端点，不解析 token、不注入凭证 header。
 - 成功：返回解码后的 JSON 文档（dict/list）。失败：直接透出传输层的
   ``HttpFailure``/``TransportFailure``（由 Adapter 按合同归一）；2xx 但正文
   丢失/不可解码按不确定传输处理（``response_lost``/``malformed_response``）。
@@ -30,7 +34,9 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 import uuid
+from enum import Enum
 from typing import Any, Protocol
 
 from ._clean import is_identifier_shaped
@@ -58,6 +64,74 @@ DEFAULT_SITE_ID = "MLC"
 DOMAIN_DISCOVERY_LIMIT = 8
 ITEM_STATUS_ACTIVE = "active"
 ITEM_STATUS_PAUSED = "paused"
+
+# Authorization header 中访问 token 的合理上界（超长一律按非法 token 拒绝，
+# 避免畸形/滥用值进入 header）。
+MAX_TOKEN_LENGTH = 512
+
+
+def _token_character_unsafe(ch: str) -> bool:
+    """token 字符守卫：空白字符或 Unicode 控制/格式类字符一律禁止。
+
+    覆盖首尾及内部空白（Zs/Zl/Zp 及 \\t\\n\\v\\f\\r）与控制类字符
+    （Cc 含 NUL/DEL/C1、Cf 含零宽格式符），杜绝 header 注入与不可见字符混入。
+    """
+    if ch.isspace():
+        return True
+    return unicodedata.category(ch) in {"Cc", "Cf"}
+
+
+def _token_shape_invalid(token: str) -> bool:
+    """token 形状守卫：空值/首尾空白/任意空白或控制字符/超长一律非法。
+
+    返回 True 时由调用方统一抛 ``CredentialFailure``；函数自身不记录 token。
+    """
+    if not token:
+        return True
+    if token != token.strip():
+        return True
+    if len(token) > MAX_TOKEN_LENGTH:
+        return True
+    return any(_token_character_unsafe(ch) for ch in token)
+
+
+class CredentialFailureReason(str, Enum):
+    """凭证解析失败的固定 token（client 内部边界；不携带凭证/路径信息）。"""
+
+    PROVIDER_MISSING = "provider_missing"
+    PROVIDER_ERROR = "provider_error"
+    INVALID_TOKEN = "invalid_token"
+
+
+class CredentialFailure(Exception):
+    """渠道凭证解析失败（client 层内部边界；固定安全）。
+
+    auth_required 请求解析访问 token 失败时由 ``MeliClient`` 抛出：provider
+    缺失、provider 抛任意异常、或返回非法 token（非 str、空值、含首尾/任意
+    空白或控制字符、超长）。
+
+    安全：异常只携带固定 reason token 与稳定 message；``str``/``repr`` 永不含
+    credential_ref、token 值或底层异常（底层异常可能携带路径/secret，故不回显
+    也不链入 cause）。Adapter 收到后转为已分类的 ``ChannelError``（check_account
+    则返回 authorized=false 的安全结果），不发送任何 HTTP。
+    """
+
+    def __init__(self, reason: object, message: str) -> None:
+        if isinstance(reason, CredentialFailureReason):
+            parsed = reason
+        elif isinstance(reason, str):
+            try:
+                parsed = CredentialFailureReason(reason)
+            except ValueError as exc:
+                raise ValueError(f"unknown credential failure reason: {reason!r}") from exc
+        else:
+            raise ValueError("reason must be a string")
+        super().__init__(message)
+        self.reason = parsed
+        self.message = message
+
+    def __repr__(self) -> str:
+        return f"CredentialFailure(reason={self.reason.value})"
 
 
 def extract_error_identifier(body_bytes: bytes) -> str | None:
@@ -227,11 +301,7 @@ class MeliClient:
         }
         body_bytes: bytes | None = None
         if auth_required:
-            if self._token_provider is None:
-                raise ValueError("auth-required call without a token provider")
-            token = self._token_provider.token_for(credential_ref or "")
-            if not token or not isinstance(token, str):
-                raise ValueError("token provider returned an empty token")
+            token = self._resolve_token(credential_ref or "")
             headers["authorization"] = f"Bearer {token}"
         if body_doc is not None:
             body_bytes = json.dumps(body_doc, ensure_ascii=False).encode("utf-8")
@@ -239,6 +309,33 @@ class MeliClient:
             method, url, headers=headers, body_bytes=body_bytes
         )
         return self._decode_json(exchange, method=method)
+
+    def _resolve_token(self, credential_ref: str) -> str:
+        """auth_required 请求的 token 解析：**恰好一次** provider 调用。
+
+        provider 缺失、provider 抛任意异常、或返回非法 token（非 str、空值、
+        首尾/任意空白或控制字符、超长）统一映射为 ``CredentialFailure``；任何
+        失败都发生在 HTTP 发送之前，异常不含 credential_ref/token 值/底层异常
+        （底层异常可能携带路径/secret，不链入 cause）。
+        """
+        if self._token_provider is None:
+            raise CredentialFailure(
+                CredentialFailureReason.PROVIDER_MISSING,
+                "no credential provider is configured",
+            )
+        try:
+            token = self._token_provider.token_for(credential_ref)
+        except Exception:
+            raise CredentialFailure(
+                CredentialFailureReason.PROVIDER_ERROR,
+                "credential provider failed to resolve the account token",
+            ) from None
+        if not isinstance(token, str) or _token_shape_invalid(token):
+            raise CredentialFailure(
+                CredentialFailureReason.INVALID_TOKEN,
+                "credential provider returned an invalid token",
+            )
+        return token
 
     def _decode_json(self, exchange: HttpExchange, *, method: str) -> Any:
         body = exchange.body_bytes

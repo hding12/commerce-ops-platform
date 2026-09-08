@@ -13,7 +13,10 @@ read_listing）。包边界与纪律：
   ``TokenProvider`` 按 ``credential_ref`` 解析）。
 - **失败归一**（V2 13.5）：确定性 4xx → 局部（listing）/全局（鉴权/限流）；5xx →
   全局渠道不可用；超时/断线/响应解析失败/响应丢失 → ``UncertainTransportError``
-  （Worker 映射 Submission UNKNOWN；**禁止自动重发**，先只读对账）。
+  （Worker 映射 Submission UNKNOWN；**禁止自动重发**，先只读对账）；凭证解析失败
+  （provider 缺失/抛错/非法 token）→ ``CredentialFailure``，check_account 返回
+  authorized=false 的安全结果，publish/update/sync/read 转为已分类的
+  ``ChannelError(AUTHENTICATION)``——都发生在发送任何 HTTP 之前。
 - **快照安全**：错误 message/细节永不携带请求正文、Authorization/token/client
   secret/买家或订单数据；诊断正文按 ``sanitize.py`` 白名单+敏感键占位脱敏。
 - 站点固定 MLC（``site_id`` 可注入）；渠道 token 首版只接受 ``mercado_libre``。
@@ -30,6 +33,8 @@ from ._clean import clean_optional_free_text, clean_required_free_text, utc_now
 from .client import (
     DEFAULT_API_BASE_URL,
     DEFAULT_SITE_ID,
+    CredentialFailure,
+    CredentialFailureReason,
     MeliClient,
     TokenProvider,
     extract_error_identifier,
@@ -151,26 +156,17 @@ class MercadoChannelAdapter:
                 message="account is disabled locally",
             )
         try:
-            token = self._token_for(account)
-        except (ValueError, KeyError, OSError):
-            # 凭证源错误/缺失：稳定文案（不回显底层异常，可能含路径/secret）
-            return AccountCheckResult(
-                ok=False,
-                authorized=False,
-                message=(
-                    "no credential provider is configured"
-                    if self._token_provider is None
-                    else "credential for the account is unavailable"
-                ),
-            )
-        if not token:
-            return AccountCheckResult(
-                ok=False,
-                authorized=False,
-                message="credential for the account is unavailable",
-            )
-        try:
             user = self._client.get_current_user(credential_ref=account.credential_ref)
+        except CredentialFailure as exc:
+            # 凭证源缺失/抛错/非法 token：固定安全结果（不发 HTTP；不回显
+            # credential_ref/token/底层异常）。token 只由 client 解析一次，
+            # 不再在 Adapter 侧预读。
+            message = (
+                "no credential provider is configured"
+                if exc.reason is CredentialFailureReason.PROVIDER_MISSING
+                else "credential for the account is unavailable"
+            )
+            return AccountCheckResult(ok=False, authorized=False, message=message)
         except TransportFailure as exc:
             raise self._uncertain_from_transport(exc) from exc
         except HttpFailure as exc:
@@ -398,6 +394,8 @@ class MercadoChannelAdapter:
         self._validate_member_variation_counts(listing, payload_doc)
         try:
             response = self._client.post_item(payload_doc, credential_ref=account.credential_ref)
+        except CredentialFailure as exc:
+            raise self._channel_error_from_credential(exc) from exc
         except TransportFailure as exc:
             raise self._uncertain_from_transport(exc) from exc
         except HttpFailure as exc:
@@ -439,6 +437,8 @@ class MercadoChannelAdapter:
             response = self._client.put_item(
                 external_id, payload_doc, credential_ref=account.credential_ref
             )
+        except CredentialFailure as exc:
+            raise self._channel_error_from_credential(exc) from exc
         except TransportFailure as exc:
             raise self._uncertain_from_transport(exc) from exc
         except HttpFailure as exc:
@@ -483,6 +483,8 @@ class MercadoChannelAdapter:
         external_id = self._listing_external_id(listing)
         try:
             item = self._client.get_item(external_id, credential_ref=account.credential_ref)
+        except CredentialFailure as exc:
+            raise self._channel_error_from_credential(exc) from exc
         except HttpFailure as exc:
             if exc.status == 404:
                 return ListingStatusResult(
@@ -501,14 +503,6 @@ class MercadoChannelAdapter:
             observed_at=utc_now(),
             values=values,
         )
-
-    def _token_for(self, account: ChannelAccountView) -> str:
-        if self._token_provider is None:
-            raise ValueError("no token provider configured")
-        token = self._token_provider.token_for(account.credential_ref)
-        if not isinstance(token, str):
-            raise ValueError("token provider returned a non-string token")
-        return token
 
     @staticmethod
     def _decode_payload(payload: FrozenPayloadView) -> Any:
@@ -645,6 +639,18 @@ class MercadoChannelAdapter:
             else fallback_check,
             internal_sku=finding.internal_sku,
             message=finding.message,
+        )
+
+    @staticmethod
+    def _channel_error_from_credential(exc: CredentialFailure) -> ChannelError:
+        """凭证解析失败（provider 缺失/抛错/非法 token）→ 已分类鉴权失败。
+
+        稳定映射为 ``AUTHENTICATION``（全局）ChannelError，供既有 Bridge 稳定
+        归为 FAILED；发生自 HTTP 发送之前，不自动重试、不发请求。
+        """
+        return ChannelError(
+            ChannelFailureKind.AUTHENTICATION,
+            "credential for the account is unavailable",
         )
 
     @staticmethod

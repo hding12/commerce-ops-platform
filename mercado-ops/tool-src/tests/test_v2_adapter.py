@@ -3,7 +3,9 @@
 覆盖：账号轻量检查、类目/属性查询、preflight（含历史失败固化规则）、
 publish/update 载荷守卫与发送、sync/read listing、发布后观测差异、4xx/5xx/
 超时/断线/响应丢失/解析失败映射、请求响应快照脱敏与白名单、变体图片与
-member↔外部变体 ID 回填，以及错误公开输出不含凭证/正文。
+member↔外部变体 ID 回填、错误公开输出不含凭证/正文，以及凭证失败边界
+（provider 缺失/抛错/非法 token → 固定安全异常、零 HTTP、每次请求单次解析、
+Bridge 可分类）。
 """
 from __future__ import annotations
 
@@ -21,6 +23,8 @@ from mercado_ops.adapters.v2 import (
     CategorySearchResult,
     ChannelError,
     ChannelFailureKind,
+    CredentialFailure,
+    CredentialFailureReason,
     ListingPublishResult,
     ListingStatusResult,
     ListingUpdateResult,
@@ -32,6 +36,7 @@ from mercado_ops.adapters.v2 import (
 )
 from mercado_ops.adapters.v2 import rules
 from mercado_ops.adapters.v2._clean import canonical_json_bytes
+from mercado_ops.adapters.v2.client import MeliClient
 from mercado_ops.adapters.v2.contracts import CategoryAttribute
 from mercado_ops.adapters.v2.errors import ErrorScope
 from mercado_ops.adapters.v2.sanitize import (
@@ -1183,3 +1188,260 @@ class TestAdapterBoundary:
             seen_codes.append(excinfo.value.code)
         assert seen_codes == ["warranty_forbidden", "warranty_forbidden", "warranty_forbidden"]
         assert transport.calls == []
+
+
+# ---------------------------------------------------------------------------
+# 13. CredentialFailure 边界（provider 缺失/抛错/非法 token；单次解析；零 HTTP）
+# ---------------------------------------------------------------------------
+
+# 假 secret/ref/path 哨兵（测试自造；非真实凭证）
+SECRET_SENTINEL = "super-secret-value-7f3d9c"
+SECRET_PATH_SENTINEL = "/srv/secrets/mercado/accounts/cred-ref-001/token"
+LEAKING_PROVIDER_ERROR = RuntimeError(
+    f"permission denied reading {SECRET_PATH_SENTINEL} "
+    f"(secret={SECRET_SENTINEL}, ref=cred-ref-001)"
+)
+
+# 非法 token 代表性变体：非 str / 空值 / 纯空白 / 首尾空白 / 内部空白 /
+# 控制字符 / header 注入 / 零宽格式符 / 超长
+INVALID_TOKENS: list[Any] = [
+    None,
+    42,
+    b"raw-token-bytes",
+    "",
+    "   ",
+    " lead-space",
+    "trail-space ",
+    "inner token",
+    "tab\there",
+    "newline\nhere",
+    "nul\x00here",
+    "inject\r\nX-Evil: 1",
+    "zero\u200bwidth",
+    "T" * 600,
+]
+
+
+class StubTokenProvider:
+    """可配 result/error 的计数 provider（测试自建；不读真实凭证）。"""
+
+    def __init__(self, result: Any = FAKE_TOKEN, error: BaseException | None = None) -> None:
+        self._result = result
+        self._error = error
+        self.calls: list[str] = []
+
+    def token_for(self, credential_ref: str) -> str:
+        self.calls.append(credential_ref)
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+
+def make_adapter_with(
+    transport: FakeHttpTransport, provider: StubTokenProvider
+) -> MercadoChannelAdapter:
+    return MercadoChannelAdapter(
+        transport=transport,
+        token_provider=provider,
+        api_base_url="https://api.mercadolibre.test",
+    )
+
+
+class TestCredentialFailureBoundary:
+    @staticmethod
+    def _error_outputs(exc: BaseException) -> str:
+        parts = [str(exc), repr(exc)]
+        if hasattr(exc, "message"):
+            parts.append(str(exc.message))  # type: ignore[attr-defined]
+        if hasattr(exc, "to_public"):
+            parts.append(json.dumps(exc.to_public()))  # type: ignore[attr-defined]
+        if hasattr(exc, "details"):
+            parts.append(json.dumps(dict(exc.details)))  # type: ignore[attr-defined]
+        return "\n".join(parts)
+
+    # -- client 层：provider 缺失 / 抛错 / 非法 token → CredentialFailure -----
+
+    def test_client_provider_missing_raises_credential_failure_no_http(self) -> None:
+        transport = make_transport()
+        client = MeliClient(
+            transport=transport, api_base_url="https://api.mercadolibre.test"
+        )
+        with pytest.raises(CredentialFailure) as excinfo:
+            client.get_current_user(credential_ref="cred-ref-001")
+        assert excinfo.value.reason is CredentialFailureReason.PROVIDER_MISSING
+        assert excinfo.value.message == "no credential provider is configured"
+        assert transport.calls == []
+
+    def test_client_provider_error_is_sanitized_no_http(self) -> None:
+        transport = make_transport()
+        provider = StubTokenProvider(error=LEAKING_PROVIDER_ERROR)
+        client = MeliClient(
+            transport=transport,
+            token_provider=provider,
+            api_base_url="https://api.mercadolibre.test",
+        )
+        with pytest.raises(CredentialFailure) as excinfo:
+            client.post_item({}, credential_ref="cred-ref-001")
+        error = excinfo.value
+        assert error.reason is CredentialFailureReason.PROVIDER_ERROR
+        # str/repr/message 不含底层异常携带的 secret/路径/ref/token
+        output = self._error_outputs(error)
+        assert SECRET_SENTINEL not in output
+        assert SECRET_PATH_SENTINEL not in output
+        assert "cred-ref-001" not in output
+        assert FAKE_TOKEN not in output
+        assert transport.calls == []  # 失败发生在 HTTP 发送之前
+        assert provider.calls == ["cred-ref-001"]  # 每次认证请求只解析一次
+
+    @pytest.mark.parametrize("bad_token", INVALID_TOKENS)
+    def test_client_invalid_token_variants_raise_credential_failure(
+        self, bad_token: Any
+    ) -> None:
+        transport = make_transport()
+        provider = StubTokenProvider(result=bad_token)
+        client = MeliClient(
+            transport=transport,
+            token_provider=provider,
+            api_base_url="https://api.mercadolibre.test",
+        )
+        with pytest.raises(CredentialFailure) as excinfo:
+            client.get_current_user(credential_ref="cred-ref-001")
+        error = excinfo.value
+        assert error.reason is CredentialFailureReason.INVALID_TOKEN
+        assert error.message == "credential provider returned an invalid token"
+        output = self._error_outputs(error)
+        assert FAKE_TOKEN not in output
+        assert transport.calls == []
+        assert provider.calls == ["cred-ref-001"]  # 单次解析后即判定非法
+
+    # -- check_account：CredentialFailure → authorized=false 安全结果 ----------
+
+    def test_check_account_provider_missing_safe_result_no_http(self) -> None:
+        transport = make_transport()
+        adapter = MercadoChannelAdapter(
+            transport=transport, api_base_url="https://api.mercadolibre.test"
+        )
+        result = adapter.check_account(FakeAccount())
+        assert not result.ok
+        assert not result.authorized
+        assert result.message == "no credential provider is configured"
+        assert transport.calls == []
+
+    def test_check_account_provider_error_safe_result_no_http(self) -> None:
+        transport = make_transport()
+        provider = StubTokenProvider(error=LEAKING_PROVIDER_ERROR)
+        adapter = make_adapter_with(transport, provider)
+        result = adapter.check_account(FakeAccount())
+        assert not result.ok
+        assert not result.authorized
+        assert result.message == "credential for the account is unavailable"
+        assert SECRET_SENTINEL not in result.message
+        assert SECRET_PATH_SENTINEL not in result.message
+        assert transport.calls == []
+        assert provider.calls == ["cred-ref-001"]  # 失败也只解析一次
+
+    @pytest.mark.parametrize("bad_token", INVALID_TOKENS)
+    def test_check_account_invalid_token_safe_result_no_http(self, bad_token: Any) -> None:
+        transport = make_transport()
+        adapter = make_adapter_with(transport, StubTokenProvider(result=bad_token))
+        result = adapter.check_account(FakeAccount())
+        assert not result.ok
+        assert not result.authorized
+        assert result.message == "credential for the account is unavailable"
+        assert transport.calls == []
+
+    # -- 单次解析（成功路径；check_account 不再预读 token） -------------------
+
+    def test_check_account_resolves_token_exactly_once(self) -> None:
+        transport = make_transport(responses=[(200, {}, USERS_ME)])
+        provider = StubTokenProvider()
+        adapter = make_adapter_with(transport, provider)
+        result = adapter.check_account(FakeAccount())
+        assert result.ok
+        assert result.authorized
+        assert provider.calls == ["cred-ref-001"]  # 不再 Adapter 预读 + client 再读
+        assert len(transport.calls) == 1
+        assert transport.calls[0]["headers"]["authorization"] == f"Bearer {FAKE_TOKEN}"
+
+    def test_publish_resolves_token_exactly_once(self) -> None:
+        transport = make_transport(responses=[(200, {}, ITEM_CREATE_RESPONSE)])
+        provider = StubTokenProvider()
+        adapter = make_adapter_with(transport, provider)
+        result = adapter.publish(
+            FakeAccount(), variation_listing(), FakePayload(payload_bytes(item_create_payload()))
+        )
+        assert result.external_listing_id == "MLC0000000000"
+        assert provider.calls == ["cred-ref-001"]
+        assert len(transport.calls) == 1
+
+    def test_disabled_account_never_resolves_token(self) -> None:
+        transport = make_transport()
+        provider = StubTokenProvider()
+        adapter = make_adapter_with(transport, provider)
+        result = adapter.check_account(FakeAccount(status="disabled"))
+        assert not result.authorized
+        assert provider.calls == []
+        assert transport.calls == []
+
+    # -- 公开类目/属性请求：不解析 token、不发送 Authorization ---------------
+
+    def test_public_category_queries_never_resolve_token_or_authorization(self) -> None:
+        transport = make_transport(
+            responses=[(200, {}, SEARCH_CANDIDATES), (200, {}, ATTRIBUTES_PONCHOS)]
+        )
+        provider = StubTokenProvider()
+        adapter = make_adapter_with(transport, provider)
+        adapter.search_categories(FakeAccount(), "poncho")
+        adapter.get_attribute_schema(FakeAccount(), "MLC412051")
+        assert provider.calls == []
+        assert transport.calls
+        for call in transport.calls:
+            assert "authorization" not in call["headers"]
+
+    # -- publish/update/sync_status/read_listing：CredentialFailure →
+    #    已分类 AUTHENTICATION ChannelError（Bridge 稳定映射 FAILED） ---------
+
+    @pytest.mark.parametrize("operation", ["publish", "update", "sync_status", "read_listing"])
+    def test_write_read_credential_failure_is_classified_no_http(self, operation: str) -> None:
+        account = FakeAccount()
+        listing = variation_listing(external_listing_id="MLC0000000000")
+        transport = make_transport()
+        provider = StubTokenProvider(error=LEAKING_PROVIDER_ERROR)
+        adapter = make_adapter_with(transport, provider)
+        with pytest.raises(ChannelError) as excinfo:
+            if operation == "publish":
+                adapter.publish(
+                    account, listing, FakePayload(payload_bytes(item_create_payload()))
+                )
+            elif operation == "update":
+                adapter.update(
+                    account, listing, FakePayload(payload_bytes(item_update_payload()))
+                )
+            elif operation == "sync_status":
+                adapter.sync_status(account, listing)
+            else:
+                adapter.read_listing(account, listing)
+        error = excinfo.value
+        assert error.kind is ChannelFailureKind.AUTHENTICATION
+        assert error.scope is ErrorScope.GLOBAL
+        assert error.to_public()["kind"] == "authentication"
+        assert error.message == "credential for the account is unavailable"
+        output = self._error_outputs(error)
+        assert SECRET_SENTINEL not in output
+        assert SECRET_PATH_SENTINEL not in output
+        assert "cred-ref-001" not in output
+        assert FAKE_TOKEN not in output
+        assert transport.calls == []  # 零 HTTP；不自动重试
+        assert provider.calls == ["cred-ref-001"]  # 每次认证请求恰好一次
+
+    def test_credential_failure_is_not_uncertain_or_unknown(self) -> None:
+        # CredentialFailure 不落入 UncertainTransportError/未知异常：publish 抛出的
+        # 必须是已分类 ChannelError（scope global → Bridge FAILED）
+        transport = make_transport()
+        adapter = make_adapter_with(transport, StubTokenProvider(result="  "))
+        with pytest.raises(ChannelError) as excinfo:
+            adapter.publish(
+                FakeAccount(), variation_listing(), FakePayload(payload_bytes(item_create_payload()))
+            )
+        assert excinfo.value.kind is ChannelFailureKind.AUTHENTICATION
+        assert not isinstance(excinfo.value, UncertainTransportError)

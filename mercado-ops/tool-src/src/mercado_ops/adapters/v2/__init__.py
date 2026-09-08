@@ -9,7 +9,8 @@
 - ``rules``：历史失败确定性规则（warranty/图片/尺码表/GTIN/listing_type/发布后核对）。
 - ``errors``：ChannelError（scope 分类）与 UncertainTransportError（UNKNOWN）。
 - ``sanitize``：header 白名单 + body 敏感键占位脱敏。
-- ``client`` / ``transport``：直连官方 REST 的薄执行面（无自动重试、注入式凭证）。
+- ``client`` / ``transport``：直连官方 REST 的薄执行面（无自动重试、注入式凭证；
+  ``client`` 定义固定安全的 ``CredentialFailure`` 凭证解析失败边界）。
 
 包边界：只改本目录；不读真实 token/凭证/运行态；Adapter 不决定组合、售价、库存
 或是否发布；测试只用 fake HTTP 与脱敏 fixture。
@@ -21,6 +22,7 @@ from __future__ import annotations
 MERCADO_ADAPTER_VERSION = "mercado.adapter.v1"
 
 from .adapter import MercadoChannelAdapter  # noqa: E402
+from .client import CredentialFailure, CredentialFailureReason  # noqa: E402
 from .contracts import (  # noqa: E402
     AccountCheckResult,
     AttributeSchemaResult,
@@ -59,6 +61,8 @@ __all__ = [
     "AdapterInputError",
     "ChannelError",
     "ChannelFailureKind",
+    "CredentialFailure",
+    "CredentialFailureReason",
     "ErrorScope",
     "UncertainReasonKind",
     "UncertainTransportError",
