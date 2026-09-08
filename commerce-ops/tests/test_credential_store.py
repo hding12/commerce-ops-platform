@@ -38,6 +38,7 @@ from commerce_ops.infrastructure.credentials import (
     FileCredentialResolver,
     MercadoToken,
     ParisCredential,
+    parse_document,
 )
 from commerce_ops.infrastructure.credentials.model import kind_of
 from commerce_ops.infrastructure.credentials.resolver import (
@@ -493,6 +494,79 @@ def test_optional_secret_absent_maps_none_but_explicit_null_rejected(
     assert _entries(store) == {"absent.json", "null.json"}
 
 
+_MALICIOUS_UNKNOWN_KEYS = [
+    FAKE_AI,                      # 未知键名恰好等于假 secret 原文
+    FAKE_ML_ACCESS,
+    FAKE_PARIS_PUBLIC,
+    "sk-'x'; DROP TABLE--\"\\n",
+]
+
+
+@pytest.mark.parametrize("key", _MALICIOUS_UNKNOWN_KEYS)
+def test_unknown_field_never_echoes_key_name(tmp_path, key: str) -> None:
+    """unknown_field 公开 details 只留稳定 reason；正文未知键原文不得出现在错误输出。"""
+    store = _store(tmp_path)
+    for scope in ("top", "secret"):
+        doc = _shell("ai_api_key", {"api_key": "k", key: "v"}) if scope == "secret" else {
+            "schema_version": 1, "kind": "ai_api_key", "secret": {"api_key": "k"}, key: "v"
+        }
+        raw = _raw(doc)
+        _write_raw(store, f"x_{scope}", raw)
+        with pytest.raises(ConfigurationError) as exc:
+            store.read(f"x_{scope}")
+        assert _reason(exc.value) == "unknown_field"
+        assert key not in _public(exc.value)
+        assert exc.value.details.get("field") is None  # 不带正文来源的字段名
+    # parse_document 同一规则且同样不泄密
+    for scope in ("top", "secret"):
+        doc = _shell("mercado_libre_oauth", {"access_token": "at", key: "v"}) if scope == "secret" else {
+            "schema_version": 1, "kind": "mercado_libre_oauth", "secret": {"access_token": "at"}, key: "v"
+        }
+        with pytest.raises(InvalidArgumentError) as exc:
+            parse_document(_raw(doc))
+        assert exc.value.public_code == "invalid_argument"
+        assert exc.value.details.get("reason") == "unknown_field"
+        assert key not in _public(exc.value)
+        assert exc.value.details.get("field") is None
+
+
+def test_parse_document_round_trips_and_reuses_strict_decode() -> None:
+    """parse_document：复用唯一严格解码规则，encode→parse 全 kind 往返一致。"""
+    from commerce_ops.infrastructure.credentials.model import encode_document
+
+    cases = [
+        AICredential(api_key=FAKE_AI),
+        _mercado(refresh_token=FAKE_ML_REFRESH, expires_at=_FUTURE, client_id=FAKE_ML_CLIENT_ID, client_secret=FAKE_ML_CLIENT_SECRET),
+        _paris(pim_bff_api_key=FAKE_PARIS_PIM),
+        _paris(),
+    ]
+    for dto in cases:
+        assert parse_document(encode_document(dto)) == dto
+
+
+def test_parse_document_rejects_oversize_nonbytes_and_corrupt_without_echo() -> None:
+    # 超限（与读取同一 64 KiB 上限）
+    with pytest.raises(InvalidArgumentError) as exc:
+        parse_document(b"x" * (64 * 1024 + 1))
+    assert exc.value.details.get("reason") == "too_large"
+    # 非 bytes → invalid_type；错误不含输入内容
+    for bad in ("{\"schema_version\":1}", None, 42, [1]):
+        with pytest.raises(InvalidArgumentError) as exc:
+            parse_document(bad)  # type: ignore[arg-type]
+        assert exc.value.public_code == "invalid_argument"
+        assert exc.value.details.get("reason") == "invalid_type"
+        assert "schema_version" not in _public(exc.value)
+    # 损坏文档（重复键）：稳定 reason，正文片段绝不回显
+    poisoned = (
+        b'{"schema_version":1,"kind":"ai_api_key",'
+        b'"secret":{"api_key":"SECRET-POISON","api_key":"dup"}}'
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        parse_document(poisoned)
+    assert exc.value.details.get("reason") == "duplicate_key"
+    assert "SECRET-POISON" not in _public(exc.value)
+
+
 def test_read_accepts_semantic_equivalents_and_leaves_tampering_untouched(tmp_path) -> None:
     store = _store(tmp_path)
     pretty = (
@@ -647,6 +721,26 @@ def test_rotate_replaces_in_place_and_missing_is_not_found(tmp_path) -> None:
     with pytest.raises(NotFoundError) as exc:
         store.rotate("never_stored", _ai())
     assert exc.value.public_code == "not_found"
+
+
+def test_rotate_success_never_writes_old_secret_copy(tmp_path, monkeypatch) -> None:
+    """成功 rotate 不落旧 secret 副本：目标 replace 落位时目录无任何 .cred- 文件。"""
+    store = _store(tmp_path)
+    store.put("cred_1", _ai())
+    snapshots: list[set[str]] = []
+    real_replace = os.replace
+
+    def spy(src: str, dst: str) -> None:
+        real_replace(src, dst)
+        snapshots.append(_entries(store))  # 每个 replace 完成后的目录快照
+
+    monkeypatch.setattr(os, "replace", spy)
+    store.rotate("cred_1", AICredential(api_key="sk-rotated"))
+    assert snapshots
+    for snapshot in snapshots:
+        assert not any(entry.startswith(".cred-") for entry in snapshot)
+    assert _entries(store) == {"cred_1.json"}
+    assert store.read("cred_1") == AICredential(api_key="sk-rotated")
 
 
 def test_atomic_replace_failure_keeps_old_and_no_temp(tmp_path, monkeypatch) -> None:

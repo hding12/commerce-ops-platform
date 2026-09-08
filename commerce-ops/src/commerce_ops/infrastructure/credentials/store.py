@@ -17,17 +17,17 @@ RuntimeConfig、不导入 ``paths.py``/``sqlite``/CLI/Web/Worker**）：
 - 读取限制 64 KiB；只接受规范可解析且字段白名单完全匹配的文档。拒绝非 UTF-8、
   非法 JSON、任意层级重复键、顶层非 object、未知/缺失键、schema/kind/secret
   类型或内容漂移——全部映射为稳定 ConfigurationError，错误**不回显 ref/路径/
-  secret**，只带固定 message 与稳定 reason token。
+  secret/正文/未知键原文**，只带固定 message 与稳定 reason token。
 - 文件级：写入一律先写**同目录** 0600 临时文件 → fsync 文件 → ``os.replace``
-  原子落位 → 目录 fsync。目录 fsync 失败（后替换）时恢复旧状态：``put``
-  （原本不存在）移除新目标；``rotate``（原本存在）用**同目录安全备份**原子恢复
-  旧内容，随后重试目录 fsync——恢复成功则旧值保留并持久化（抛稳定 storage
-  错误）；恢复本身失败则抛 ``outcome_unknown`` 内部错误，**绝不声称旧值已保留**。
-  replace 前任何失败都不改变旧文件；所有失败路径清理临时/备份文件（无可读残留）。
-  ``put`` 创建（已存在同内容幂等、异内容 ``conflict``）；``rotate`` 替换已有文件
-  （缺失 ``not_found``）。读取/落位都拒绝符号链接与非常规文件目标。并发写同一
-  ref 时每个提交原子且结果为完整旧态或完整新态（后者胜）；如需跨进程互斥由上层
-  全局写锁协调，本层不承担。
+  原子落位 → 目录 fsync。**成功路径不落旧 secret 副本**（旧内容只读入内存）；仅当
+  **后替换**目录 fsync 失败时才把内存中的旧内容写入同目录 0600 临时恢复文件并
+  原子换回（``put`` 移除新目标），随后重试目录 fsync——恢复成功则旧值保留并持久化
+  （抛稳定 storage 错误）；恢复本身失败则抛 ``outcome_unknown`` 内部错误，**绝不
+  声称旧值已保留**。replace 前任何失败都不改变旧文件；所有失败路径清理临时文件
+  （无可读残留）。``put`` 创建（已存在同内容幂等、异内容 ``conflict``）；
+  ``rotate`` 替换已有文件（缺失 ``not_found``）。读取/落位都拒绝符号链接与非常规
+  文件目标。并发写同一 ref 时每个提交原子且结果为完整旧态或完整新态（后者胜）；
+  如需跨进程互斥由上层全局写锁协调，本层不承担。
 - ``inspect`` 返回合同非敏感 metadata：脱敏 ref 指纹（SHA-256 截断）、存在性、
   kind、schema、权限状态与更新时间，不含原 ref/路径/secret 值；文件缺失/损坏/
   过大/不安全都通过 exists + permission_status 表达，不抛配置错误（ref 语法非法
@@ -358,12 +358,14 @@ class CredentialStore:
     def _atomic_commit(self, ref: str, payload: bytes) -> None:
         """同目录 0600 临时文件 + fsync + os.replace + 目录 fsync 的原子提交。
 
-        后替换目录 fsync 失败（新文件已落位但持久性未确认）时恢复旧状态：
-        ``put``（目标原本不存在）移除新目标；``rotate``（目标原本存在）用同目录
-        安全备份原子恢复旧内容；随后重试目录 fsync。恢复成功才抛稳定
-        storage 错误（此时旧值已保留且持久化）；恢复本身失败（最终落盘状态无法
-        确定）抛 ``outcome_unknown`` 内部错误，**绝不声称旧值已被保留**。replace
-        之前任何失败都不触碰旧文件；所有失败路径尽力清理临时/备份文件。
+        **成功路径不落旧 secret 副本**：既有目标内容只读入内存（≤64 KiB），目录
+        里除目标外不出现旧 secret 临时文件。仅当**后替换**目录 fsync 失败（新
+        文件已落位但持久性未确认）进入恢复时才把 old_bytes 写入同目录 0600 临时
+        恢复文件并原子 ``os.replace`` 换回（``put`` 则直接移除新目标），随后重试
+        目录 fsync。恢复成功才抛稳定 storage 错误（旧值已保留且持久化）；恢复
+        本身失败（最终落盘状态无法确定）抛 ``outcome_unknown`` 内部错误，**绝不
+        声称旧值已被保留**。replace 之前任何失败都不触碰旧文件；所有失败路径
+        （含恢复）尽力清理临时文件。
         """
         credentials = self._require_ready()
         target = os.path.join(credentials, f"{ref}.json")
@@ -382,59 +384,66 @@ class CredentialStore:
                 raise _config_error(REASON_NOT_A_REGULAR_FILE)
             had_old = True
             old_bytes = self._read_target_bytes(target, info)
-        fd: int = -1
         tmp_path: str | None = None
-        backup_path: str | None = None
         try:
-            # 临时文件只要求同目录 + 0600 + 随机唯一名；名称**不得依赖 ref**，
-            # 避免超长 ref 使临时文件名越过 NAME_MAX。
-            fd, tmp_path = tempfile.mkstemp(prefix=".cred-", suffix=".tmp", dir=credentials)
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                fd = -1
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            tmp_info = os.lstat(tmp_path)
-            if not stat.S_ISREG(tmp_info.st_mode) or tmp_info.st_size != len(payload):
-                raise _internal_error(REASON_STORAGE_FAILURE)
-            # 既有目标：先在同目录落一份 fsync 过的安全备份（0600），供后替换
-            # 目录 fsync 失败时原子恢复。
-            if had_old:
-                backup_path = self._write_backup(credentials, old_bytes or b"")
+            # 新内容临时文件：同目录 + 0600 + 随机唯一名；名称不依赖 ref
+            # （避免超长 ref 使临时文件名越过 NAME_MAX）。成功路径无其它落盘副本。
+            tmp_path = self._stage_temp(credentials, payload)
             os.replace(tmp_path, target)
-            tmp_path = None  # 已消费（不再单独清理）
+            tmp_path = None  # 已消费
             try:
                 self._fsync_directory(credentials)
             except OSError as exc:
                 # 新文件已落位但持久性未确认：恢复旧状态；恢复失败 → outcome_unknown
-                try:
-                    self._restore_after_sync_failure(credentials, target, backup_path, had_old)
-                except CommerceOpsError:
-                    raise
-                except OSError as exc2:
-                    raise _internal_error(REASON_OUTCOME_UNKNOWN) from exc2
+                self._restore_after_sync_failure(
+                    credentials, target, had_old=had_old, old_bytes=old_bytes
+                )
                 raise _internal_error(REASON_STORAGE_FAILURE) from exc
         except OSError as exc:
             # replace 前失败：旧文件从未被触碰
             raise _internal_error(REASON_STORAGE_FAILURE) from exc
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _stage_temp(self, credentials: str, content: bytes) -> str:
+        """同目录写 0600 临时文件并 fsync 内容（供提交与恢复复用）。
+
+        失败时清理自身临时文件后向上抛 OSError，不留可读残留。
+        """
+        fd = -1
+        temp_path: str | None = None
+        try:
+            fd, temp_path = tempfile.mkstemp(prefix=".cred-", suffix=".tmp", dir=credentials)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+                if os.fstat(handle.fileno()).st_size != len(content):
+                    raise OSError("short write to staged credential file")
+            return temp_path
+        except BaseException:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+            raise
         finally:
             if fd >= 0:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-            for leftover in (tmp_path, backup_path):
-                if leftover is None:
-                    continue
-                try:
-                    os.unlink(leftover)
-                except OSError:
-                    pass
 
     @staticmethod
     def _read_target_bytes(path: str, info: os.stat_result) -> bytes:
-        """读取既有目标原始字节（inspect 同款有界读，64 KiB 上限）。"""
+        """读取既有目标原始字节（有界读，64 KiB 上限；只入内存，不落盘）。"""
         if info.st_size > MAX_CREDENTIAL_FILE_BYTES:
             raise _config_error(REASON_TOO_LARGE)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -451,55 +460,38 @@ class CredentialStore:
             raise _config_error(REASON_TOO_LARGE)
         return content
 
-    def _write_backup(self, credentials: str, content: bytes) -> str:
-        """同目录写 0600 备份（fsync 内容后返回路径，供恢复）。
-
-        失败时不留可读残留：写入/fsync 异常先清理自身临时文件再向上抛。
-        """
-        fd = -1
-        backup_path: str | None = None
-        try:
-            fd, backup_path = tempfile.mkstemp(
-                prefix=".cred-bak-", suffix=".tmp", dir=credentials
-            )
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                fd = -1
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-            return backup_path
-        except BaseException:
-            if backup_path is not None:
-                try:
-                    os.unlink(backup_path)
-                except OSError:
-                    pass
-            raise
-        finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-
-    @staticmethod
     def _restore_after_sync_failure(
-        credentials: str, target: str, backup_path: str | None, had_old: bool
+        self,
+        credentials: str,
+        target: str,
+        *,
+        had_old: bool,
+        old_bytes: bytes | None,
     ) -> None:
-        """后替换目录 fsync 失败后的旧状态恢复（失败向上抛 OSError）。
+        """后替换目录 fsync 失败后的旧状态恢复；任何失败 → outcome_unknown。
 
-        ``had_old``：rotate 用备份原子换回旧内容；``put`` 直接移除新目标。随后
-        重试目录 fsync 使恢复持久化。任何一步失败由调用方映射为
-        ``outcome_unknown``。
+        ``had_old``（rotate）：把内存中的 old_bytes 写入同目录 0600 临时恢复文件
+        并原子 ``os.replace`` 换回旧内容；``put`` 直接移除新目标。随后重试目录
+        fsync 使恢复持久化。每步失败都映射为 ``outcome_unknown`` 内部错误，绝不
+        声称旧值保留；临时恢复文件在 finally 尽力清理。
         """
-        if had_old:
-            if backup_path is None:
-                raise OSError("backup missing while restoring previous credential")
-            os.replace(backup_path, target)
-        else:
-            os.unlink(target)
-        CredentialStore._fsync_directory(credentials)
+        restore_path: str | None = None
+        try:
+            if had_old:
+                restore_path = self._stage_temp(credentials, old_bytes or b"")
+                os.replace(restore_path, target)
+                restore_path = None  # 已消费
+            else:
+                os.unlink(target)
+            self._fsync_directory(credentials)
+        except OSError as exc:
+            raise _internal_error(REASON_OUTCOME_UNKNOWN) from exc
+        finally:
+            if restore_path is not None:
+                try:
+                    os.unlink(restore_path)
+                except OSError:
+                    pass
 
     @staticmethod
     def _assert_encoded_size(payload: bytes) -> None:

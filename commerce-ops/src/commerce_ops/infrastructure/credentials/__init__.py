@@ -12,6 +12,8 @@
   ``paris_credentials_for(ref)``（kind=``paris_api``，返回 ``ParisCredential``）。
   对应窄接口 Protocol：``AICredentialResolver`` / ``MercadoTokenProvider`` /
   ``ParisCredentialResolver``。
+- ``parse_document(raw: bytes)``：公开窄解析接口（供 Admin CLI 写入口校验，避免
+  复制 JSON schema），复用唯一严格解码规则，失败为不泄密的 InvalidArgumentError。
 - 数据模型：``CredentialKind``（合同冻结：``ai_api_key`` / ``mercado_libre_oauth``
   / ``paris_api``）、文档外壳 ``{"schema_version": 1, "kind": ..., "secret": {...}}``、
   不可变 DTO（``AICredential``/``MercadoToken``/``ParisCredential``）、
@@ -26,8 +28,8 @@
 - 目录 0700、文件 0600；符号链接、非当前用户、权限过宽、未初始化一律 fail-closed。
 - 单文件上限 64 KiB；严格校验 UTF-8 / JSON object / **任意层级**重复键 / 顶层与
   secret 字段白名单 / schema_version、kind、字段类型与内容漂移。
-- 所有公开错误为稳定配置/输入错误，**不回显 ref/路径/secret/正文**；DTO/Store/
-  Resolver 的 repr 不泄漏 secret。
+- 所有公开错误为稳定配置/输入错误，**不回显 ref/路径/secret/正文/未知键原文**；
+  DTO/Store/Resolver 的 repr 不泄漏 secret。
 - 本包只处理测试自建的临时假凭证；不读取、不修改任何真实 secrets/正式运行态。
 
 测试入口：``commerce-ops/tests/test_credential_store.py``（只用 tmp_path）。
@@ -51,6 +53,7 @@ from .model import (
     CredentialPermissionStatus,
     MercadoToken,
     ParisCredential,
+    parse_document,
 )
 from .resolver import (
     AICredentialResolver,
@@ -79,6 +82,7 @@ __all__ = [
     # 存储与解析
     "CredentialStore",
     "FileCredentialResolver",
+    "parse_document",
     "AICredentialResolver",
     "MercadoTokenProvider",
     "ParisCredentialResolver",

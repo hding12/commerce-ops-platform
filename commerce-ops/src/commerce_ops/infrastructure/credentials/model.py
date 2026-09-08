@@ -46,6 +46,7 @@ from typing import Any, Final
 from commerce_ops.application.contracts.errors import InvalidArgumentError
 
 from ._common import (
+    MAX_CREDENTIAL_FILE_BYTES,
     MAX_SECRET_CHARS,
     clean_secret_value,
     format_iso_datetime,
@@ -58,6 +59,7 @@ from ._common import (
     REASON_INVALID_UTF8,
     REASON_MISSING_FIELD,
     REASON_NOT_OBJECT,
+    REASON_TOO_LARGE,
     REASON_TOO_LONG,
     REASON_UNKNOWN_FIELD,
     REASON_UNKNOWN_KIND,
@@ -183,9 +185,11 @@ def decode_document(content: bytes) -> "AICredential | MercadoToken | ParisCrede
     data = _decode_strict_object(content)
     unknown = set(data) - _TOP_LEVEL_FIELDS
     if unknown:
-        _fail(REASON_UNKNOWN_FIELD, field=sorted(unknown)[0])
+        # 未知键原文属于凭证正文，**绝不回显**：details 只保留稳定 reason。
+        _fail(REASON_UNKNOWN_FIELD)
     missing = _TOP_LEVEL_FIELDS - set(data)
     if missing:
+        # 缺失字段名来自冻结白名单（静态、可回显），用于运维定位。
         _fail(REASON_MISSING_FIELD, field=sorted(missing)[0])
     schema_value = data["schema_version"]
     if not isinstance(schema_value, int) or isinstance(schema_value, bool):
@@ -201,7 +205,8 @@ def decode_document(content: bytes) -> "AICredential | MercadoToken | ParisCrede
     allowed = required | optional
     secret_unknown = set(secret) - allowed
     if secret_unknown:
-        _fail(REASON_UNKNOWN_FIELD, field=sorted(secret_unknown)[0])
+        # 未知键原文属于凭证正文，**绝不回显**：details 只保留稳定 reason。
+        _fail(REASON_UNKNOWN_FIELD)
     secret_missing = required - set(secret)
     if secret_missing:
         _fail(REASON_MISSING_FIELD, field=sorted(secret_missing)[0])
@@ -234,6 +239,34 @@ def _optional_present_secret(data: dict[str, Any], key: str) -> str | None:
     if key not in data:
         return None
     return _ensure_secret_string(data[key], field=key)
+
+
+def parse_document(raw: bytes) -> CredentialDocument:
+    """公开窄解析接口（供 Admin CLI 等写入口校验使用，**避免复制 JSON schema**）。
+
+    与读取路径复用**同一份**严格解码规则（``decode_document``）：UTF-8、任意层级
+    重复键、未知键（不回显原文）、缺失键、schema_version/kind/secret 漂移等全部
+    一致；并强制单文档 64 KiB 上限。失败映射为不泄密的 ``InvalidArgumentError``：
+    message 为固定文案，details 只含稳定 reason（+来自冻结白名单的 field），
+    str/repr/details **不含正文内容或未知键原文**。
+    """
+    if not isinstance(raw, bytes):
+        raise InvalidArgumentError(
+            "credential document must be bytes",
+            details={"reason": REASON_INVALID_TYPE},
+        )
+    if len(raw) > MAX_CREDENTIAL_FILE_BYTES:
+        raise InvalidArgumentError(
+            "credential document exceeds the size limit",
+            details={"reason": REASON_TOO_LARGE},
+        )
+    try:
+        return decode_document(raw)
+    except _InvalidDocument as exc:
+        details: dict[str, str] = {"reason": exc.reason}
+        if exc.field is not None:
+            details["field"] = exc.field
+        raise InvalidArgumentError("credential document is not usable", details=details) from None
 
 
 def encode_document(credential: "AICredential | MercadoToken | ParisCredential") -> bytes:
