@@ -13,6 +13,17 @@
 - ``MaintenanceWriteGate``（S1-05B）：持久 MAINTENANCE_READ_ONLY 门禁
   （fail-closed 写入口 + CLI Admin 显式模式切换）。
 
+S7-01a6a 追加（用户管理可恢复事务内核，Application 纯编排）：
+
+- ``UserManagementService``：跨 SQLite（权威身份）与 users.caddy（Basic Auth
+  凭据 snippet）两侧的可恢复用户变更编排——显式事务 begin → SQLite 写（未提交）
+  → 原子替换 users.caddy → 候选 validate → active 时 reload / inactive 记
+  ``pending_apply`` → 最后 commit；任一失败补偿恢复（恢复旧 snippet + 真实
+  ROLLBACK + 必要时 reload 旧配置 + 字节复验），不伪称成功。
+- ``UserTransaction`` / ``CaddyUsersStore`` / ``CaddyLifecycle``：注入式 Port
+  （实现位于 ``infrastructure.sqlite`` / ``infrastructure.caddy``）；服务只依赖
+  Port/DTO，不导入 SQLite/文件/subprocess，只接受预先生成的密码 hash。
+
 存储实现位于 ``infrastructure.system``；denied/failure 审计经注入的
 ``AuditEventRepository`` 追加，成功切换经 ``SystemStateAuditRepository`` 原子写。
 """
@@ -20,6 +31,17 @@
 from __future__ import annotations
 
 from .contracts import SystemRuntimeMode, SystemRuntimeState, SystemStateRepository
+from .user_management import (
+    CaddyLifecycle,
+    CaddyRunResult,
+    CaddyUsersStore,
+    SnippetRow,
+    SnippetSnapshot,
+    UserChangeResult,
+    UserManagementService,
+    UserTransaction,
+    UsersConsistency,
+)
 from .write_gate import (
     MAINTENANCE_READ_ONLY_ALLOWLIST,
     MaintenanceWriteGate,
@@ -35,4 +57,13 @@ __all__ = [
     "SystemStateAuditRepository",
     "MaintenanceWriteGate",
     "MAINTENANCE_READ_ONLY_ALLOWLIST",
+    "UserManagementService",
+    "UserTransaction",
+    "CaddyUsersStore",
+    "CaddyLifecycle",
+    "CaddyRunResult",
+    "SnippetRow",
+    "SnippetSnapshot",
+    "UsersConsistency",
+    "UserChangeResult",
 ]

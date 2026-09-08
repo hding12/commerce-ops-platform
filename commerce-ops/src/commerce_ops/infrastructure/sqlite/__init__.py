@@ -134,6 +134,16 @@
   满足 Web ``UserAccessResolver``——存在且 enabled 的合法用户返回 Role，未知/禁用/
   非法 actor 返回 None（fail-closed），损坏行抛 ConfigurationError
   （``corrupt_stored_record``）。
+- ``SQLiteUserTransaction``（S7-01a6a，migration 14 ``users`` 表之上）：
+  ``application.system.user_management`` ``UserTransaction`` Protocol 的实现——
+  供跨 users.caddy 协调的用户变更可恢复事务使用的**显式 begin/commit/rollback**
+  用户事务（与 ``SQLiteUserRepository`` 读-改-写语义一致：重复 add/NotFound/幂等
+  no-op/``stale_updated_at``，不解析 SQLite 正文）；``begin()`` 单连接
+  BEGIN IMMEDIATE，此后 add/update/disable 在同一未提交事务内执行，协调方在外部
+  Caddy validate/reload 成功前**不得 commit**；``commit()`` 失败抛稳定 storage
+  错误并关闭连接（绝不留下已提交的半变更），``rollback()`` 真实回滚（协调方禁止
+  用 DELETE 补偿新用户），提交/回滚后事务结束；未 begin 时任何操作 →
+  InvalidStateError（``user_transaction_not_active``）。
 
 本模块只使用 Python 标准库 ``sqlite3``；不提前实现 Files（S1-03）、Mutation 执行器
 （S1-04C/D）、恢复服务（S1-04D）或任何尚未冻结的 V2 领域表。
@@ -181,6 +191,7 @@ from .repositories import (
 )
 from .sku_repository import SQLiteSkuRegistryRepository
 from .user_repository import SQLiteUserRepository
+from .user_transaction import SQLiteUserTransaction
 
 __all__ = [
     "SQLiteDatabase",
@@ -198,6 +209,7 @@ __all__ = [
     "SQLiteReconciliationRepository",
     "SQLiteSkuRegistryRepository",
     "SQLiteUserRepository",
+    "SQLiteUserTransaction",
     "SQLiteChannelAccountRepository",
     "SQLiteChannelPriceRepository",
     "SQLiteListingPlanRepository",
