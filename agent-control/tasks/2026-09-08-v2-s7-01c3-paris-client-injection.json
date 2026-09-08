@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-08-v2-s7-01c3-paris-client-injection",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01c3-paris-client-injection",
+  "objective": "为 Paris Public/PIM BFF client 增加 V2 生产组合可用的显式 base_url 与凭证注入构造路径；V2 路径不得读取旧 store .env，并移除源码中的 PIM BFF 凭证常量。保持渠道 Adapter 与现有旧 CLI 可用。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "paris-ops/tool-src/src/paris_ops/clients/public_api.py",
+    "paris-ops/tool-src/src/paris_ops/clients/pim_bff.py",
+    "paris-ops/tool-src/src/paris_ops/runtime/env.py",
+    "paris-ops/tool-src/tests/test_client_injected_credentials.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/**",
+    "mercado-ops/**",
+    "paris-ops/tool-src/src/paris_ops/adapters/**",
+    "paris-ops/tool-src/src/paris_ops/cli/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/credentials.production.env"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=paris-ops/tool-src/src python3 -m pytest -q paris-ops/tool-src/tests/test_client_injected_credentials.py paris-ops/tool-src/tests/test_v2_adapter.py paris-ops/tool-src/tests/test_v2_adapter_independence.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "PublicApiClient 和 PimBffClient 提供显式注入 base_url/api key 的构造路径，并拒绝旧 store 模式与注入模式混用或缺字段；V2 可完全不触发 runtime.env。",
+    "旧 store 构造入口保持可用，但 PIM BFF key 改为从 PARIS_PIM_BFF_API_KEY 读取并纳入必填校验；源码不再包含固定凭证值。",
+    "fake HttpClient/transport 证明认证 header 正确构造；异常、ApiResult、repr 与 raw capture 不输出 API key 或 Authorization 值。",
+    "不改变 ParisV2Adapter 对外合同，不调用网络，不读取真实 .env/secrets；相关 Adapter 回归通过。"
+  ]
+}

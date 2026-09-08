@@ -415,7 +415,10 @@ __CADDY_PUBLIC_ADDR__ {        # 渲染为监听地址，例：:8080；绝不出
 
 1. ⚠ Web 用户/角色当前存储与 `UserAccessResolver` 实现位置；是否存在可写的 SQLite users 记录与迁移；决定 A6 写集是否需新增 migration（新增必须 Codex 批准，独立串行写集）。
 2. ⚠ `create_app` 当前实参与全部已接服务组的构造器符号清单（A2 据此写 bootstrap；Codex 在正式树读取后把"符号"列补全到本表对应小节，不改语义）。
-3. ⚠ `credential_ref` 在 secrets 根的实际布局与解析器符号（AI key/渠道凭证；A2/A7 只引用不写入）。
+3. ✅ `credential_ref` 在 secrets 根的布局、文件合同与解析边界已由
+   `plans/2026-09-08-v2-s7-01-production-closure-contract.md` §2 冻结；渠道图片上传与
+   最终 payload 之间的既有缺口由该合同 §4 显式保持 fail-closed，在媒体准备合同和
+   实现完成前不得移除 `channel` bootstrap blocker。
 4. ⚠ Worker 执行环公开入口、Job 类型清单与租约/心跳/领取既有常量（A4 对齐；防双份常量）。
 5. ⚠ 权威迁移注册表尾号（evidence 台账显示 S6 为 13；`schema_version` 从注册表派生，不硬编码）。
 6. ⚠ `healthz` 当前路径与响应内容、CSRF secret 当前注入来源（生产默认来源 = env/secrets 根）。
