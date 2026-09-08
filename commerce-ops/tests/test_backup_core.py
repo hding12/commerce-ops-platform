@@ -990,10 +990,21 @@ class TestVerifyFailClosed:
         assert _reason(caught.value) == "manifest_mismatch"
 
     def test_db_integrity_corruption(self, stack: Stack) -> None:
+        """确定性破坏 SQLite header（file-format magic），使 payload 不可读。
+
+        header magic 固定位于文件首 16 字节，与数据库文件大小/页布局无关；逐字节
+        篡改数据区可能落在 SQLite integrity_check 不校验的字节上（此时文件内容哈希
+        变化先被 manifest 复核捕获 → manifest_mismatch）。覆盖 magic 后 SQLite 在
+        任何查询时都判定 ``file is not a database``，而 SQLite 三查（第 1 项）位于
+        manifest 文件哈希复核（第 2 项）之前，故 ``check_database_three`` 稳定映射
+        为 ``integrity_failure``。
+        """
         root = _create_verified_backup(stack, "bck-db-corrupt-001")
         db_file = root / "db" / "commerce-ops.sqlite3"
         content = bytearray(db_file.read_bytes())
-        content[len(content) // 2] ^= 0xFF
+        # SQLite header 前 16 字节为格式 magic（"SQLite format 3\x00"）。
+        # 覆盖为无效值 → 文件被判不可读，与大小/页布局无关。
+        content[0:16] = b"\x00" * 16
         db_file.write_bytes(bytes(content))
         with pytest.raises(CommerceOpsError) as caught:
             verify_backup(root)
