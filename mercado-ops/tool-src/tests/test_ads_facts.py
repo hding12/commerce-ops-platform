@@ -70,13 +70,24 @@ def walk_keys(value):
             yield from walk_keys(item)
 
 
+def _parts_contain(parts, needle):
+    """True when ``needle`` appears as a contiguous run inside ``parts``."""
+    return any(parts[i : i + len(needle)] == needle for i in range(len(parts) - len(needle) + 1))
+
+
 def assert_no_analytical_keys(observations):
-    """Acceptance gate: no output field carries collector-analytical tokens."""
+    """Acceptance gate: no output field carries collector-analytical tokens.
+
+    Tokens are matched as contiguous underscore-separated phrases so combined
+    analytical semantics (e.g. ``change_event``) are caught, not just single
+    words.
+    """
     for observation in observations:
         for key in walk_keys(observation):
             parts = key.lower().split("_")
             for token in FORBIDDEN_ANALYTICAL_TOKENS:
-                assert token not in parts, f"forbidden analytical field {key!r} emitted in {observation!r}"
+                token_parts = token.lower().split("_")
+                assert not _parts_contain(parts, token_parts), f"forbidden analytical field {key!r} emitted in {observation!r}"
 
 
 def ctx_keys_present(observation, context):
@@ -161,6 +172,43 @@ def test_campaign_state_observation_with_id_alias_and_advertiser_provenance():
 def test_campaign_state_without_advertiser_provenance_omits_the_key():
     observation = map_campaign_state_observations([{"campaign_id": "200", "status": "active"}], ctx()).observations[0]
     assert "advertiser_id" not in observation
+
+
+def test_campaign_state_keeps_salesforce_event_id_and_full_budget_config():
+    """salesforce_event_id is an API objective field: it must survive mapping.
+
+    Previously its ``event`` part matched a forbidden analytical token and the
+    whole campaign_state_observation was dropped together with its budget
+    configuration.  The full row must map to exactly one state observation
+    with values preserved verbatim.
+    """
+    context = ctx(advertiser_id=3267878)
+    result = map_campaign_state_observations(
+        [
+            {
+                "id": "200",
+                "salesforce_event_id": "sf-ev-1000",
+                "budget": {"type": "daily", "amount": 5000, "currency": "CLP"},
+                "daily_budget": 5000,
+                "automatic_budget": True,
+                "strategy": "salesforce",
+                "acos_target": 0.3,
+            }
+        ],
+        context,
+    )
+    assert result.errors == ()
+    assert len(result.observations) == 1
+    observation = result.observations[0]
+    assert observation["campaign_id"] == "200"
+    assert observation["salesforce_event_id"] == "sf-ev-1000"
+    assert observation["budget"] == {"type": "daily", "amount": 5000, "currency": "CLP"}
+    assert observation["daily_budget"] == 5000
+    assert observation["automatic_budget"] is True
+    assert observation["strategy"] == "salesforce"
+    assert observation["acos_target"] == 0.3
+    assert "id" not in observation
+    assert_no_analytical_keys(result.observations)
 
 
 def test_ad_group_state_observation_keeps_type_status_and_campaign_attribution():
@@ -531,6 +579,44 @@ def test_analytical_fields_nested_inside_raw_objects_are_rejected_too():
     )
     assert result.observations == ()
     assert error_types(result) == [ERROR_UNEXPECTED_ANALYTICAL_FIELD]
+
+
+def test_change_event_phrase_is_rejected_but_standalone_event_passes():
+    """Relaxing standalone ``event``/``change`` must not open the collector's
+    Change Event analysis: any key carrying the contiguous ``change_event``
+    phrase (at any nesting depth) still fails with a stable error."""
+    rejected_rows = [
+        # `change_event_count` is exactly what a change-event analysis would
+        # emit; it must stay rejected even though plain `event` is now allowed.
+        {"campaign_id": "200", "date": "2026-08-26", "change_event_count": 2},
+        {"campaign_id": "200", "date": "2026-08-26", "change_event_id": "x", "prints": 1},
+        {"campaign_id": "200", "date": "2026-08-26", "metrics": {"change_event_count": 1}},
+    ]
+    for row in rejected_rows:
+        result = map_campaign_daily_metric_observations([row], ctx())
+        assert result.observations == ()
+        assert error_types(result) == [ERROR_UNEXPECTED_ANALYTICAL_FIELD]
+        assert "change_event" in result.errors[0]["message"]
+
+
+def test_salesforce_event_id_passes_for_daily_rows_too():
+    # objective API fields that merely contain an `event` part survive mapping
+    result = map_campaign_daily_metric_observations(
+        [
+            {
+                "campaign_id": "200",
+                "date": "2026-08-26",
+                "prints": 1,
+                "salesforce_event_id": "sf-ev-9",
+                "event_name": "launch",
+            }
+        ],
+        ctx(),
+    )
+    assert result.errors == ()
+    observation = result.observations[0]
+    assert observation["salesforce_event_id"] == "sf-ev-9"
+    assert observation["event_name"] == "launch"
 
 
 def test_clean_collection_never_contains_analytical_keys():

@@ -33,7 +33,12 @@ experiment/treatment grouping, baseline comparison, 3d/7d/14d/lifetime/
 rolling windows and change-event analysis.  The mapper never emits
 collector-computed fields with those semantics, and a raw row field whose
 name matches a forbidden analytical token fails the row with a stable
-``unexpected_analytical_field`` error instead of being passed through.
+``unexpected_analytical_field`` error instead of being passed through.  The
+forbidden analytical set is matched as contiguous underscore-separated
+phrases: standalone ``event``/``change`` (e.g. ``salesforce_event_id``) are
+ordinary API-verbatim objective fields and pass through, while the collector's
+Change Event analysis (``change_event``, e.g. ``change_event_count``) stays
+rejected.
 
 I/O discipline
 --------------
@@ -133,9 +138,26 @@ CAMPAIGN_SHARE_BENCHMARK_API_RAW_FIELDS: frozenset = frozenset(
 )
 
 # Collector-analytical semantics the schema v2 contract forbids the collector
-# from emitting (3d/7d/14d/lifetime/rolling/baseline/treatment/change event).
+# from emitting.  A key is rejected when one of these phrases appears as a
+# contiguous sequence of its underscore-separated parts.
+#
+# ``event`` and ``change`` alone are *not* forbidden: the campaign objective
+# surface legitimately carries API-verbatim fields such as ``salesforce_event_id``.
+# Only their collector-analytical combination as ``change_event`` (Change Event
+# analysis) is forbidden, so a field like ``change_event_count`` is still
+# rejected without rejecting ``salesforce_event_id``.
 FORBIDDEN_ANALYTICAL_TOKENS: frozenset = frozenset(
-    ("3d", "7d", "14d", "lifetime", "rolling", "baseline", "treatment", "change", "event")
+    (
+        "3d",
+        "7d",
+        "14d",
+        "lifetime",
+        "rolling",
+        "baseline",
+        "window",
+        "treatment",
+        "change_event",
+    )
 )
 
 # Stable collection-integrity error types.
@@ -230,13 +252,35 @@ def _scalar(value: Any) -> str:
     return str(value)
 
 
+def _parts_contain(parts: Sequence[str], needle: Sequence[str]) -> bool:
+    """True when ``needle`` appears as a contiguous run inside ``parts``.
+
+    Enables combined analytical phrases (e.g. ``change_event`` must appear as
+    the two adjacent parts ``change``, ``event``) while single-word tokens
+    behave exactly as a simple membership test.
+    """
+    needle_len = len(needle)
+    for i in range(len(parts) - needle_len + 1):
+        if parts[i : i + needle_len] == needle:
+            return True
+    return False
+
+
 def _analytical_violation(key: str) -> Optional[str]:
-    """Return the forbidden analytical token present in ``key``, if any."""
+    """Return the forbidden analytical token present in ``key``, if any.
+
+    A token is matched against the underscore-separated parts of ``key`` as a
+    contiguous run, so combined phrases like ``change_event`` only match keys
+    that actually carry the ``change`` + ``event`` sequence (rejecting
+    ``change_event_count``) while a single ``event`` (e.g. in
+    ``salesforce_event_id``) passes through.
+    """
     if not isinstance(key, str):
         return None
     parts = key.lower().split("_")
     for token in FORBIDDEN_ANALYTICAL_TOKENS:
-        if token in parts:
+        token_parts = token.lower().split("_")
+        if _parts_contain(parts, token_parts):
             return token
     return None
 
