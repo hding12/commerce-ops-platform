@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-09-v2-s7-01q-immutable-media-blob-source",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01q-immutable-media-blob-source",
+  "objective": "实现渠道上传共用的不可变媒体 Blob Source：按 media_id=sha256 从正式内容寻址 Blob 仓库读取字节，通过既有确定性图片探测恢复受控 MIME，并返回 Mercado/Paris 上传 Port 均可消费的结构对象。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/media_blob_source.py",
+    "commerce-ops/tests/test_channel_media_blob_source.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/adapters/channel/mercado_media_upload.py",
+    "commerce-ops/src/commerce_ops/adapters/channel/paris_media_upload.py",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_media_blob_source.py commerce-ops/tests/test_media_blob_repository.py commerce-ops/tests/test_media_image_probe.py commerce-ops/tests/test_mercado_media_upload_adapter.py commerce-ops/tests/test_paris_media_upload_adapter.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "ContentAddressedMediaBlobSource 构造只注入既有 MediaBlobRepository.get 与 GalleryImageProbe.probe 窄 Port；构造和 repr 零 IO、零路径泄漏，不读取 Revision、Gallery、环境或凭证。",
+    "read 只接受严格 64 位小写 sha256，且 media_id 必须与 sha256 完全相等；不匹配在任何 Blob IO 前稳定拒绝。仓库不存在返回 None，仓库/探测器既有 CommerceOpsError 原样透传，未知依赖异常 fail-closed 为安全稳定错误且不回显正文。",
+    "读取非空 bytes 后重新计算 sha256；再用既有图片探测器完整解码，image_format 只映射 jpeg/png/webp 到 image/jpeg,image/png,image/webp，未知格式 fail-closed；返回不可变安全对象包含相同 media_id/sha256、受控 mime_type 与原样 bytes，可结构匹配 Mercado/Paris ImmutableMediaBlobSource。",
+    "测试覆盖成功三格式、缺失、identity 漂移、内容 hash 漂移、空/非 bytes、非法参数、未知格式、依赖稳定/未知异常与调用次数；只生成一个 allowlist 提交，不读取真实媒体、正式运行态、凭证或网络。"
+  ]
+}

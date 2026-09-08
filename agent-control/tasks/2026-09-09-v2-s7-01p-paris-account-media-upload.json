@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-09-v2-s7-01p-paris-account-media-upload",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01p-paris-account-media-upload",
+  "objective": "实现 Paris 多账号媒体上传生产路由：每次上传只解析目标账号配置与凭证，先通过 Public API 认证并把 token/seller_id 注入该次 BFF client，再恰好一次上传；账号之间绝不复用 session 或凭证。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/paris_account_router.py",
+    "commerce-ops/src/commerce_ops/adapters/channel/paris_account_media_upload.py",
+    "commerce-ops/tests/test_paris_account_router.py",
+    "commerce-ops/tests/test_paris_account_media_upload.py",
+    "paris-ops/tool-src/src/paris_ops/adapters/v2/session.py",
+    "paris-ops/tool-src/tests/test_v2_session.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_paris_account_router.py commerce-ops/tests/test_paris_account_media_upload.py commerce-ops/tests/test_paris_media_upload_adapter.py commerce-ops/tests/test_channel_media_preparation_service.py",
+    "cd paris-ops/tool-src && ../.venv/bin/python -m pytest -q tests/test_v2_session.py tests/test_v2_adapter.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "把 Paris 账号路由解析收敛为可复用的公开安全值/函数，现有 ParisAccountRouter 与媒体上传路由共用同一套渠道、状态、credential_ref、HTTPS public/bff URL、敏感键和 query/fragment 拒绝规则，不复制漂移实现。",
+    "ParisAccountMediaUploader 实现 ChannelMediaUploader：构造零凭证 IO/零网络；upload 每次只读取目标 ChannelAccount 一次，经既有 build_paris_session 按该 credential_ref 构造全新 session，不缓存、不跨账号复用。",
+    "上传前必须要求 session.bff 存在；调用 public.authenticate 恰一次，只接受 ok 且 data.accessToken 为无首尾空白非空字符串、data.jwtPayload.seller_id 为非空字符串或正整数，再调用 bff.set_token/set_seller_id；认证或形状失败时零 BFF 上传并返回稳定 FAILED/CHANNEL_ERROR。",
+    "认证成功后复用既有 ParisMediaUploader 完成本地 Blob/MIME/hash 门禁、单次 upload-temp 与 READY/FAILED/UNKNOWN 归一；本路由不得复制响应 URL 解析或不确定上传分类。不同账号测试证明 resolver/session/token/seller/client 全部分离，错误与 repr 不泄漏 credential、token、URL 或响应正文。",
+    "Paris BffClient 窄协议补齐 set_token/set_seller_id 方法面且不改变客户端行为；只生成一个 allowlist 提交，测试全为 fake，不访问真实网络、凭证、正式数据或生产 API。"
+  ]
+}
