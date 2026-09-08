@@ -33,12 +33,15 @@ experiment/treatment grouping, baseline comparison, 3d/7d/14d/lifetime/
 rolling windows and change-event analysis.  The mapper never emits
 collector-computed fields with those semantics, and a raw row field whose
 name matches a forbidden analytical token fails the row with a stable
-``unexpected_analytical_field`` error instead of being passed through.  The
-forbidden analytical set is matched as contiguous underscore-separated
-phrases: standalone ``event``/``change`` (e.g. ``salesforce_event_id``) are
-ordinary API-verbatim objective fields and pass through, while the collector's
-Change Event analysis (``change_event``, e.g. ``change_event_count``) stays
-rejected.
+``unexpected_analytical_field`` error instead of being passed through.
+Forbidden analytical semantics are matched as contiguous underscore-separated
+phrases plus a restricted numeric day-window rule: the standalone words
+``baseline``/``lifetime``/``rolling``/``treatment``, the combined phrases
+``change_event`` and ``transition_timeline``, and any ``<digits>d`` part
+(3d/7d/14d/...) are rejected.  Standalone ``event``/``change``/``window``/
+``transition``/``timeline`` (e.g. ``salesforce_event_id``,
+``attribution_window``) are ordinary API-verbatim objective fields and pass
+through.
 
 I/O discipline
 --------------
@@ -138,25 +141,24 @@ CAMPAIGN_SHARE_BENCHMARK_API_RAW_FIELDS: frozenset = frozenset(
 )
 
 # Collector-analytical semantics the schema v2 contract forbids the collector
-# from emitting.  A key is rejected when one of these phrases appears as a
-# contiguous sequence of its underscore-separated parts.
+# from emitting.  A literal token is matched as a contiguous sequence of its
+# underscore-separated parts, so combined phrases like ``change_event`` and
+# ``transition_timeline`` are only rejected when their words appear adjacent.
 #
-# ``event`` and ``change`` alone are *not* forbidden: the campaign objective
-# surface legitimately carries API-verbatim fields such as ``salesforce_event_id``.
-# Only their collector-analytical combination as ``change_event`` (Change Event
-# analysis) is forbidden, so a field like ``change_event_count`` is still
-# rejected without rejecting ``salesforce_event_id``.
+# ``event``/``change``/``window``/``transition``/``timeline`` alone are *not*
+# forbidden: the campaign objective surface legitimately carries API-verbatim
+# fields such as ``salesforce_event_id`` and ``attribution_window``.  Numeric
+# day-window tokens (``3d``/``5d``/``7d``/``14d``/``30d``/...) are not listed
+# here; they are recognised by the restricted ``<digits>d`` part rule in
+# ``_analytical_violation``.
 FORBIDDEN_ANALYTICAL_TOKENS: frozenset = frozenset(
     (
-        "3d",
-        "7d",
-        "14d",
+        "baseline",
         "lifetime",
         "rolling",
-        "baseline",
-        "window",
         "treatment",
         "change_event",
+        "transition_timeline",
     )
 )
 
@@ -266,22 +268,32 @@ def _parts_contain(parts: Sequence[str], needle: Sequence[str]) -> bool:
     return False
 
 
+def _is_day_window_part(part: str) -> bool:
+    """Restricted ``<digits>d`` day-window token (3d/5d/7d/14d/30d/...)."""
+    if len(part) < 2 or part[-1] != "d":
+        return False
+    return part[:-1].isascii() and part[:-1].isdigit()
+
+
 def _analytical_violation(key: str) -> Optional[str]:
     """Return the forbidden analytical token present in ``key``, if any.
 
-    A token is matched against the underscore-separated parts of ``key`` as a
-    contiguous run, so combined phrases like ``change_event`` only match keys
-    that actually carry the ``change`` + ``event`` sequence (rejecting
-    ``change_event_count``) while a single ``event`` (e.g. in
-    ``salesforce_event_id``) passes through.
+    A literal token is matched against the underscore-separated parts of
+    ``key`` as a contiguous run, so combined phrases like ``change_event`` or
+    ``transition_timeline`` only match when their words appear adjacent
+    (rejecting ``change_event_count``) while a single ``event`` or ``window``
+    (e.g. ``salesforce_event_id``, ``attribution_window``) passes through.  A
+    numeric day-window part (``<digits>d``) is also a violation.
     """
     if not isinstance(key, str):
         return None
     parts = key.lower().split("_")
     for token in FORBIDDEN_ANALYTICAL_TOKENS:
-        token_parts = token.lower().split("_")
-        if _parts_contain(parts, token_parts):
+        if _parts_contain(parts, token.lower().split("_")):
             return token
+    for part in parts:
+        if _is_day_window_part(part):
+            return part
     return None
 
 

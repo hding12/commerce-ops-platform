@@ -75,19 +75,24 @@ def _parts_contain(parts, needle):
     return any(parts[i : i + len(needle)] == needle for i in range(len(parts) - len(needle) + 1))
 
 
-def assert_no_analytical_keys(observations):
-    """Acceptance gate: no output field carries collector-analytical tokens.
+def _is_day_window_part(part):
+    """Mirror of core `_is_day_window_part`: restricted ``<digits>d`` token."""
+    return len(part) >= 2 and part[-1] == "d" and part[:-1].isascii() and part[:-1].isdigit()
 
-    Tokens are matched as contiguous underscore-separated phrases so combined
-    analytical semantics (e.g. ``change_event``) are caught, not just single
-    words.
+
+def assert_no_analytical_keys(observations):
+    """Acceptance gate: no output field carries collector-analytical semantics.
+
+    Literal tokens are matched as contiguous underscore-separated phrases (so
+    combined phrases like ``change_event``/``transition_timeline`` are caught,
+    not single words), and numeric ``<digits>d`` day-window parts are caught too.
     """
     for observation in observations:
         for key in walk_keys(observation):
             parts = key.lower().split("_")
             for token in FORBIDDEN_ANALYTICAL_TOKENS:
-                token_parts = token.lower().split("_")
-                assert not _parts_contain(parts, token_parts), f"forbidden analytical field {key!r} emitted in {observation!r}"
+                assert not _parts_contain(parts, token.lower().split("_")), f"forbidden analytical field {key!r} emitted in {observation!r}"
+            assert not any(_is_day_window_part(p) for p in parts), f"forbidden day-window field {key!r} emitted in {observation!r}"
 
 
 def ctx_keys_present(observation, context):
@@ -560,7 +565,21 @@ def test_no_synthetic_zero_rows_or_metric_defaults():
 
 @pytest.mark.parametrize(
     "field",
-    ["baseline_acos", "acos_7d", "prints_3d", "roas_14d", "lifetime_prints", "rolling_acos", "treatment", "change_event_count"],
+    [
+        "baseline_acos",
+        "lifetime_prints",
+        "rolling_acos",
+        "treatment",
+        # numeric day-window parts
+        "acos_3d",
+        "acos_5d",
+        "prints_7d",
+        "roas_14d",
+        "acos_30d",
+        # combined analytical phrases
+        "change_event_count",
+        "transition_timeline",
+    ],
 )
 def test_analytical_fields_are_rejected_with_a_stable_error(field):
     result = map_campaign_daily_metric_observations(
@@ -581,42 +600,63 @@ def test_analytical_fields_nested_inside_raw_objects_are_rejected_too():
     assert error_types(result) == [ERROR_UNEXPECTED_ANALYTICAL_FIELD]
 
 
-def test_change_event_phrase_is_rejected_but_standalone_event_passes():
-    """Relaxing standalone ``event``/``change`` must not open the collector's
-    Change Event analysis: any key carrying the contiguous ``change_event``
-    phrase (at any nesting depth) still fails with a stable error."""
+def test_change_event_and_transition_timeline_phrases_are_rejected():
+    """Relaxing the standalone words must not open the collector's analytical
+    phrases: any key carrying the contiguous ``change_event`` or
+    ``transition_timeline`` phrase (at any nesting depth) still fails with a
+    stable error."""
     rejected_rows = [
         # `change_event_count` is exactly what a change-event analysis would
-        # emit; it must stay rejected even though plain `event` is now allowed.
+        # emit; it must stay rejected even though plain `event` is allowed.
         {"campaign_id": "200", "date": "2026-08-26", "change_event_count": 2},
         {"campaign_id": "200", "date": "2026-08-26", "change_event_id": "x", "prints": 1},
         {"campaign_id": "200", "date": "2026-08-26", "metrics": {"change_event_count": 1}},
+        {"campaign_id": "200", "date": "2026-08-26", "transition_timeline": "fast"},
+        {"campaign_id": "200", "date": "2026-08-26", "transition_timeline_id": 7},
     ]
     for row in rejected_rows:
         result = map_campaign_daily_metric_observations([row], ctx())
         assert result.observations == ()
         assert error_types(result) == [ERROR_UNEXPECTED_ANALYTICAL_FIELD]
-        assert "change_event" in result.errors[0]["message"]
+        assert any(p in result.errors[0]["message"] for p in ("change_event", "transition_timeline"))
 
 
-def test_salesforce_event_id_passes_for_daily_rows_too():
-    # objective API fields that merely contain an `event` part survive mapping
-    result = map_campaign_daily_metric_observations(
-        [
-            {
-                "campaign_id": "200",
-                "date": "2026-08-26",
-                "prints": 1,
-                "salesforce_event_id": "sf-ev-9",
-                "event_name": "launch",
-            }
-        ],
-        ctx(),
-    )
+def test_numeric_day_window_fields_are_rejected():
+    # 5d / 30d (and any other <digits>d part) are forbidden day-window semantics
+    for field in ("acos_5d", "acos_30d", "prints_30d"):
+        result = map_campaign_daily_metric_observations(
+            [{"campaign_id": "200", "date": "2026-08-26", "prints": 1, field: 0.5}],
+            ctx(),
+        )
+        assert result.observations == ()
+        assert error_types(result) == [ERROR_UNEXPECTED_ANALYTICAL_FIELD]
+        assert field in result.errors[0]["message"]
+
+
+def test_standalone_event_change_window_transition_timeline_pass_through():
+    # objective API fields that merely contain one of the standalone words
+    # survive mapping verbatim; `window` in particular must not be forbidden.
+    row = {
+        "campaign_id": "200",
+        "date": "2026-08-26",
+        "prints": 1,
+        "salesforce_event_id": "sf-ev-9",
+        "event_name": "launch",
+        "attribution_window": 30,
+        "change_log": "c-1",
+        "transition_rate": 0.2,
+        "timeline": "q3",
+    }
+    result = map_campaign_daily_metric_observations([row], ctx())
     assert result.errors == ()
     observation = result.observations[0]
     assert observation["salesforce_event_id"] == "sf-ev-9"
     assert observation["event_name"] == "launch"
+    assert observation["attribution_window"] == 30
+    assert observation["change_log"] == "c-1"
+    assert observation["transition_rate"] == 0.2
+    assert observation["timeline"] == "q3"
+    assert_no_analytical_keys(result.observations)
 
 
 def test_clean_collection_never_contains_analytical_keys():
