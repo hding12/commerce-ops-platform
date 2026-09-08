@@ -1,0 +1,21 @@
+{
+  "task_id": "2026-09-08-v2-s7-02e-maintenance-cli-leaves",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-02e-maintenance-cli-leaves",
+  "objective": "为已合入 backup core、atomic restore、unified migration 实现 S7-02 离线维护 CLI 叶模块；全部路径显式、env-free，不注册 main.py，不读取正式数据。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/backup.py",
+    "commerce-ops/src/commerce_ops/cli/restore.py",
+    "commerce-ops/src/commerce_ops/cli/migration.py",
+    "commerce-ops/tests/test_cli_backup_restore_migration.py"
+  ],
+  "forbidden_paths": ["commerce-ops/src/commerce_ops/cli/main.py", "commerce-ops/src/commerce_ops/cli/bootstrap.py", "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/**", "workspace/**", "plans/**", "AGENTS.md", "**/secrets/**", "**/.env"],
+  "verification_commands": ["UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_cli_backup_restore_migration.py commerce-ops/tests/test_backup_core.py commerce-ops/tests/test_backup_restore.py commerce-ops/tests/test_unified_migration.py", "git diff --check"],
+  "acceptance_criteria": [
+    "提供可供最终 registrar 接线的 backup create/verify、restore、migration dry-run/apply/verify/report handlers；不修改 main.py。",
+    "所有源/目标/备份/evidence/mapping 参数为显式绝对路径，模块不读 RuntimeConfig env；Admin ExecutionContext 明确构造且不扩大维护 allowlist。",
+    "stdout 单行 canonical JSON，稳定退出码与公开错误面不泄漏路径/正文；dry-run/verify/report 只读，restore 只到新空根。",
+    "测试仅用合成临时根，覆盖成功、用法/配置失败、幂等和路径拒绝，不接触正式 workspace/secrets。"
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a2i-reallocation-store",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a2i-reallocation-store",
+  "objective": "实现 application.inventory.allocation_service.ReallocationStore 的真实统一 SQLite 实现，复用 migration 12 既有表、冻结纯函数和现有 repository helper；补齐计划、步骤命令、占用行的单事务原子与幂等语义，为生产 InventoryApiServices 装配解除阻塞。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/reallocation_store.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/tests/test_sqlite_reallocation_store.py"
+  ],
+  "forbidden_paths": ["commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/cli/**", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py", "commerce-ops/src/commerce_ops/infrastructure/sqlite/allocation_repository.py", "workspace/**", "plans/**", "AGENTS.md", "**/secrets/**", "**/.env"],
+  "verification_commands": ["UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_sqlite_reallocation_store.py commerce-ops/tests/test_inventory_allocation_service.py commerce-ops/tests/test_inventory_allocation_sqlite.py", "git diff --check"],
+  "acceptance_criteria": [
+    "实现 ReallocationStore 全部九个方法并通过 runtime Protocol；构造只接受 SQLiteDatabase。",
+    "save/enqueue/outcome/reconcile 各自使用单个 BEGIN IMMEDIATE 事务原子更新所需计划、change 历史与 allocation；不得串联多个自提交 Repository 制造半状态。",
+    "同身份同内容重放零新增，身份或内容漂移冲突；增方向不可超总库存；UNKNOWN/FAILED/终态及 discard 规则保持冻结语义。",
+    "读取坏行 fail-closed，公开错误不泄漏 SQL/路径/输入；测试覆盖成功、幂等、回滚、并发/漂移、超分配和损坏行。"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a6b-user-cli",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a6b-user-cli",
+  "objective": "在已合入 UserManagementService/SQLiteUserTransaction/CaddyUsersFileStore 上实现真实但可注入的 Caddy lifecycle runner 与 user add/update/disable CLI 子树；不注册 main.py。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/caddy/lifecycle.py",
+    "commerce-ops/src/commerce_ops/infrastructure/caddy/__init__.py",
+    "commerce-ops/src/commerce_ops/cli/user.py",
+    "commerce-ops/tests/test_caddy_lifecycle.py",
+    "commerce-ops/tests/test_cli_user.py"
+  ],
+  "forbidden_paths": ["commerce-ops/src/commerce_ops/cli/main.py", "commerce-ops/src/commerce_ops/cli/bootstrap.py", "commerce-ops/src/commerce_ops/application/system/user_management.py", "commerce-ops/src/commerce_ops/infrastructure/sqlite/**", "deploy/**", "workspace/**", "plans/**", "AGENTS.md", "**/secrets/**", "**/.env"],
+  "verification_commands": ["UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_caddy_lifecycle.py commerce-ops/tests/test_cli_user.py commerce-ops/tests/test_user_management_service.py commerce-ops/tests/test_caddy_user_store.py", "git diff --check"],
+  "acceptance_criteria": [
+    "CLI 叶要求显式授权 OS 用户/root 检查，add/update/disable 参数与冻结合同一致；明文密码只从 prompt 或 --password-file 读取，拒绝 symlink，不进入 argv/日志/结果。",
+    "密码 hash 仅通过注入 runner 或 caddy hash-password 获取并传给 Application；CLI 不自行实现散列算法，SQLite 不保存 hash。",
+    "Caddy validate 严格先于 reload，runner 使用无 shell 参数数组、固定超时、捕获并脱敏输出；inactive 返回 pending_apply。",
+    "所有测试使用 fake runner/tmp 文件，不调用真实 caddy/systemctl，不修改 main.py/正式配置。"
+  ]
+}

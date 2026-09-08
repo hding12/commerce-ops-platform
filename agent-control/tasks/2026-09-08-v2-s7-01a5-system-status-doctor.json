@@ -1,0 +1,16 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a5-system-status-doctor",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a5-system-status-doctor",
+  "objective": "实现 S7-01 system status/doctor 独立命令模块与机器 DTO，复用 bootstrap 只读 facts 和既有检查，不注册到 main.py，不实现 enable-writes。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/cli/system.py", "commerce-ops/tests/test_cli_system.py"],
+  "forbidden_paths": ["commerce-ops/src/commerce_ops/cli/main.py", "commerce-ops/src/commerce_ops/cli/bootstrap.py", "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/**", "deploy/**", "workspace/**", "plans/**", "AGENTS.md", "**/secrets/**", "**/.env"],
+  "verification_commands": ["UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_cli_system.py commerce-ops/tests/test_cli_bootstrap.py commerce-ops/tests/test_sqlite_system_state_repository.py", "git diff --check"],
+  "acceptance_criteria": [
+    "提供可由最终 registrar 接线的 system 子树配置/handler；status 与 doctor 绝对只读且支持中文和 --json 稳定 schema/退出码。",
+    "至少实现 runtime_consistency、sqlite_integrity、schema_version、pending_recovery、users_consistency 的本地只读检查；部署专属检查可明确 unavailable/reserved，不伪称健康。",
+    "不读 secret 内容、不调用渠道 API、不修改模式/审计/数据库/文件；错误不输出路径值或异常 repr。",
+    "不创建 enable-writes 叶，不修改 main.py；测试用临时数据根覆盖健康、待迁移、损坏、用户不一致和零写。"
+  ]
+}

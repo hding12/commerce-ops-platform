@@ -1,0 +1,20 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a2m-media-production-precondition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a2m-media-production-precondition",
+  "objective": "补齐生产 Media 组合唯一缺失的 Detail Mutation 业务前置检查实现。实现只接受 detail media operation，要求持锁重查到的 latest 存在且与请求 product/revision parent 一致；不得以无条件 allow checker 冒充生产实现，不在本任务修改 bootstrap 或 Web。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/media/detail_precondition.py",
+    "commerce-ops/src/commerce_ops/application/media/__init__.py",
+    "commerce-ops/tests/test_media_detail_precondition.py"
+  ],
+  "forbidden_paths": ["commerce-ops/src/commerce_ops/cli/**", "commerce-ops/src/commerce_ops/web/**", "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/application/mutation/executor.py", "workspace/**", "plans/**", "AGENTS.md", "**/secrets/**", "**/.env"],
+  "verification_commands": ["UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_media_detail_precondition.py commerce-ops/tests/test_media_detail_service.py commerce-ops/tests/test_mutation_executor.py", "git diff --check"],
+  "acceptance_criteria": [
+    "实现 runtime conform MutationPreconditionChecker，不导入 Infrastructure/Web/CLI，不执行 IO。",
+    "只允许冻结 detail media operation；latest 缺失、product_key 漂移、parent/revision 漂移均以稳定 CommerceOpsError fail-closed，合法请求零副作用通过。",
+    "错误不回显输入值；测试覆盖合法、错误 operation、缺 latest、产品与父修订漂移。",
+    "仅提交 allowlist 文件，不读取正式数据或 secrets。"
+  ]
+}

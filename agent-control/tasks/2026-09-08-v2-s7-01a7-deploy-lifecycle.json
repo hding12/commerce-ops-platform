@@ -1,0 +1,16 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a7-deploy-lifecycle",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a7-deploy-lifecycle",
+  "objective": "在既有 deploy_assets 静态内核和冻结合同上实现 deploy install/apply/status/restart/logs/update/doctor/uninstall 生命周期命令模块；全部系统动作经可注入 runner，生产默认安全，测试不得操作真实系统。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/cli/deploy.py", "commerce-ops/tests/test_cli_deploy.py"],
+  "forbidden_paths": ["commerce-ops/src/commerce_ops/cli/main.py", "commerce-ops/src/commerce_ops/cli/deploy_assets.py", "commerce-ops/src/commerce_ops/cli/bootstrap.py", "commerce-ops/src/commerce_ops/application/**", "commerce-ops/src/commerce_ops/infrastructure/**", "deploy/**", "workspace/**", "plans/**", "AGENTS.md", "**/secrets/**", "**/.env"],
+  "verification_commands": ["UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_cli_deploy.py commerce-ops/tests/test_deploy_assets.py", "git diff --check"],
+  "acceptance_criteria": [
+    "实现冻结七类生命周期动词和 --dry-run；系统命令仅经无 shell 的注入 runner，生产路径要求 root，测试前缀只能落临时根。",
+    "apply/update 先静态 preflight 后原子落盘/daemon-reload/start/postflight，失败恢复旧配置；相同内容 no-op；不触碰业务数据或 secrets 内容。",
+    "uninstall 只移除程序/配置并保留 data/secrets/backups，绝无 purge；80/443 和非 loopback upstream 持续 fail-closed。",
+    "不注册 main.py，不调用真实 systemctl/caddy/useradd；测试覆盖 dry-run、幂等、失败回滚、端口边界、首次未运行服务和保留数据。"
+  ]
+}
