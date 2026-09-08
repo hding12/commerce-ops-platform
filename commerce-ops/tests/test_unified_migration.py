@@ -18,13 +18,10 @@
 只使用 pytest ``tmp_path`` 与合成 fixture；不读取正式运行态/secrets/.env/媒体/
 日志，不执行生产 API。
 
-说明（重要，供 Codex 验收）：本仓库当前基线 schema 已到 v14（含 ``users`` 表），
-但 ``infrastructure/migration/product_v1/target_guard.py`` 的 ``_EXPECTED_TABLES``
-尚未登记 v14 ``users``（基础设施写集不在本任务允许范围），导致既有 product_v1
-apply 的真实 target guard 会在任何目标上以 ``schema_mismatch`` 拒绝。本测试模块
-以 autouse fixture 在测试内把该冻结词表补上 ``users``（只影响本测试进程，不改
-生产文件）；Codex / Barrier 阶段应在基础设施侧正式修复（target_guard 补
-``users``），届时该 fixture 可移除。
+说明：既有 target guard 的 v14 ``users`` 表登记由并行修复提交
+``fix(product_v1): add schema14 users table to target guard exact schema set``
+（含空表接受与非空行 ``unknown_target_content`` 拒绝）落地，本测试**不再做任何
+测试内修补**，直接依赖真实 guard 通过。
 """
 
 from __future__ import annotations
@@ -175,18 +172,6 @@ def _disk_blobs(stack: Stack) -> frozenset[str]:
 def _counterpart_blobs(stack: Stack) -> frozenset[str]:
     """对端归因：把该目标自身 blob 当作对端确认集（仅测试内便捷等价物）。"""
     return _disk_blobs(stack)
-
-
-@pytest.fixture(autouse=True)
-def _patch_guard_for_v14(monkeypatch: pytest.MonkeyPatch) -> None:
-    """测试内修补既有基础设施漂移（见模块 docstring）。"""
-    import commerce_ops.infrastructure.migration.product_v1.target_guard as guard_module
-
-    monkeypatch.setattr(
-        guard_module,
-        "_EXPECTED_TABLES",
-        frozenset(guard_module._EXPECTED_TABLES | {"users"}),
-    )
 
 
 @pytest.fixture
@@ -687,6 +672,454 @@ class TestInjectedSourceInventoryPort:
         assert outcome.status == MigrationApplyStatus.COMPLETED
         assert recorder.run_calls >= 1
         assert recorder.rescan_calls >= 1
+
+
+_TS = "2026-01-01T00:00:00.000000+00:00"
+_TS2 = "2026-02-02T00:00:00.000000+00:00"
+_SHA64 = "a" * 64
+
+#: 迁移夹具源中的既有 SKU（apply 后确定性存在，供 FK 指向 sku_assignments）。
+_MIGRATED_SKU = "CHA-0001-EST-AZU-M"
+
+
+def _insert_rows(target: Path, rows: list[tuple[str, tuple[str, ...], tuple[object, ...]]]) -> None:
+    """按顺序插入一组合法业务行（测试夹具；行内满足 NOT NULL/CHECK/trigger，
+    FK 指向迁移既有行或同一闭包内先插入的锚点行）。"""
+    conn = sqlite3.connect(os.fspath(target / "db" / "commerce-ops.sqlite3"))
+    try:
+        for table, columns, values in rows:
+            conn.execute(
+                f'INSERT INTO "{table}" ({", ".join(columns)}) VALUES ({", ".join("?" for _ in columns)})',
+                values,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _update(target: Path, sql: str) -> None:
+    _sqlite_update(target / "db" / "commerce-ops.sqlite3", sql)
+
+
+# 空表族（干净迁移目标零行）的代表性合法业务行闭包。每个参数 =
+# (family, 期望 row_extra 的 family 代表表, 插入闭包)。
+FAMILY_INSERT_CASES = [
+    pytest.param(
+        "intake",
+        "intake_sessions",
+        [
+            (
+                "intake_sessions",
+                ("session_id", "version", "mutation_id", "canonical_document"),
+                ("sess-1", 1, None, '{"schema_version":1}'),
+            )
+        ],
+        id="intake",
+    ),
+    pytest.param(
+        "gallery-hero-media",
+        "media_asset_facts",
+        [
+            (
+                "media_asset_facts",
+                ("sha256", "image_format", "width", "height", "byte_size", "created_at"),
+                (_SHA64, "png", 100, 100, 10, _TS),
+            )
+        ],
+        id="gallery-hero-media",
+    ),
+    pytest.param(
+        "inventory-cost",
+        "purchase_cost_records",
+        [
+            (
+                "purchase_cost_records",
+                (
+                    "cost_record_id",
+                    "internal_sku",
+                    "amount",
+                    "currency",
+                    "effective_at",
+                    "recorded_by",
+                    "reason",
+                    "created_at",
+                    "receipt_reference",
+                    "set_as_current",
+                ),
+                ("cost-1", _MIGRATED_SKU, 100, "CLP", _TS, "operator", "initial", _TS, None, 0),
+            )
+        ],
+        id="inventory-cost",
+    ),
+    pytest.param(
+        "allocation-reconciliation",
+        "channel_allocations",
+        [
+            (
+                "channel_accounts",
+                (
+                    "channel_account_key",
+                    "channel",
+                    "display_name",
+                    "status",
+                    "credential_ref",
+                    "config_profile",
+                    "created_at",
+                ),
+                ("fx-acc-allocation", "mercado_libre", "fx", "enabled", "cred-1", "{}", _TS),
+            ),
+            (
+                "channel_allocations",
+                (
+                    "internal_sku",
+                    "channel_account_key",
+                    "confirmed_quantity",
+                    "unknown_exposure_quantity",
+                    "writer_type",
+                    "writer_id",
+                    "writer_state",
+                ),
+                (_MIGRATED_SKU, "fx-acc-allocation", 0, 0, "plan", "plan-1", "active"),
+            ),
+        ],
+        id="allocation-reconciliation",
+    ),
+    pytest.param(
+        "channel",
+        "channel_accounts",
+        [
+            (
+                "channel_accounts",
+                (
+                    "channel_account_key",
+                    "channel",
+                    "display_name",
+                    "status",
+                    "credential_ref",
+                    "config_profile",
+                    "created_at",
+                ),
+                ("acc-1", "mercado_libre", "acc-1", "enabled", "cred-1", "{}", _TS),
+            )
+        ],
+        id="channel",
+    ),
+    pytest.param(
+        "channel",
+        "channel_price_records",
+        [
+            (
+                "channel_accounts",
+                (
+                    "channel_account_key",
+                    "channel",
+                    "display_name",
+                    "status",
+                    "credential_ref",
+                    "config_profile",
+                    "created_at",
+                ),
+                ("fx-acc-price", "mercado_libre", "fx", "enabled", "cred-1", "{}", _TS),
+            ),
+            (
+                "channel_price_records",
+                (
+                    "channel_account_key",
+                    "channel",
+                    "internal_sku",
+                    "price_record_seq",
+                    "amount",
+                    "currency",
+                    "set_by",
+                    "occurred_at",
+                    "note",
+                ),
+                ("fx-acc-price", "mercado_libre", _MIGRATED_SKU, 1, 1, "CLP", "operator", _TS, None),
+            ),
+        ],
+        id="channel-price",
+    ),
+    pytest.param(
+        "users",
+        "users",
+        [
+            (
+                "users",
+                (
+                    "username",
+                    "role",
+                    "enabled",
+                    "created_at",
+                    "created_by",
+                    "updated_at",
+                    "updated_by",
+                ),
+                ("operator-x", "viewer", 1, _TS, "system:seed", _TS, "system:seed"),
+            )
+        ],
+        id="users",
+    ),
+]
+
+# 迁移已产出的业务行（product/SKU/ledger/mutation 家族）：修改一个合法业务字段。
+FAMILY_UPDATE_CASES = [
+    pytest.param(
+        "product_revisions", "change_reason",
+        "UPDATE product_revisions SET change_reason = 'review-drift'",
+        id="product",
+    ),
+    pytest.param(
+        "mutation_journal", "operation",
+        "UPDATE mutation_journal SET operation = 'product.apply.reviewed' "
+        "WHERE mutation_id = (SELECT mutation_id FROM mutation_journal ORDER BY mutation_id LIMIT 1)",
+        id="mutation",
+    ),
+    pytest.param(
+        "sku_counters", "last_product_number",
+        "UPDATE sku_counters SET last_product_number = last_product_number + 1",
+        id="sku",
+    ),
+    pytest.param(
+        "inventory_balances", "on_hand",
+        "UPDATE inventory_balances SET on_hand = on_hand + 1",
+        id="inventory-ledger",
+    ),
+]
+
+# 纯时间列变化（同内容、不同 wall-clock）必须零差异。
+TIME_ONLY_CASES = [
+    pytest.param("product_revisions", "created_at", id="product-time"),
+    pytest.param("mutation_journal", "updated_at", id="mutation-time"),
+    pytest.param("sku_counters", "updated_at", id="sku-time"),
+    pytest.param("inventory_balances", "updated_at", id="ledger-time"),
+]
+
+
+def _family_closure(table: str) -> list[tuple[str, tuple[str, ...], tuple[object, ...]]]:
+    """取 FAMILY_INSERT_CASES 中包含指定表的闭包行（测试夹具）。"""
+    for _family, _table, rows in _insert_case_values():
+        for row in rows:
+            if row[0] == table:
+                return [row]
+    raise AssertionError(f"no fixture row for {table}")
+
+
+def _insert_case_values() -> list[tuple[str, str, list[tuple[str, tuple[str, ...], tuple[object, ...]]]]]:
+    cases: list[tuple[str, str, list[tuple[str, tuple[str, ...], tuple[object, ...]]]]] = []
+    for param in FAMILY_INSERT_CASES:
+        family, expected_table, rows = param.values
+        cases.append((family, expected_table, rows))
+    return cases
+
+
+class TestSnapshotSchemaCompleteness:
+    """快照投影词表与当前软件 schema（v14）的完整业务表集一致（§6.3）。"""
+
+    def test_snapshot_tables_cover_all_v14_business_tables(self, tmp_path: Path) -> None:
+        from commerce_ops.application.migration.unified.snapshot import _SNAPSHOT_TABLES
+        from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+
+        db_path = tmp_path / "schema.sqlite3"
+        SQLiteDatabase(os.fspath(db_path)).migrate()
+        conn = _db_connection(db_path)
+        try:
+            all_tables = {
+                str(row["name"])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                    " AND name NOT LIKE 'sqlite_%'"
+                )
+            }
+        finally:
+            conn.close()
+        # 排除非业务行面：台账表（schema 校验承担）与审计事件（计数面）。
+        expected = all_tables - {"schema_migrations", "audit_events"}
+        projected = {spec["table"] for spec in _SNAPSHOT_TABLES}
+        assert projected == expected
+        # 词法护栏：投影列不得含 wall-clock/时间锚列；JSON 文本列已在词表中登记。
+        wall_clock = ("created_at", "updated_at", "completed_at", "occurred_at")
+        for spec in _SNAPSHOT_TABLES:
+            for column in spec["columns"]:
+                assert not column.endswith("_at"), (spec["table"], column)
+                assert column not in wall_clock, (spec["table"], column)
+                if column.endswith("_json") or column == "canonical_document":
+                    assert column in spec["json_columns"]
+            assert spec["order"]
+            assert set(spec["order"]).issubset(set(spec["columns"]))
+
+
+class TestBusinessTableFamilyCoverage:
+    """§6.3 全 v14 业务表族进入规范化快照：意外行/字段漂移必须被发现，
+    纯 wall-clock 变化必须零差异（39 张业务表投影全覆盖的代表性反例）。
+    对 FK 归属复杂、无法单行构造合法内容的表族（listing/observed/job 等），
+    verify 的 SQLite 三查以 foreign_key_violation fail-closed；凡能构造合法行
+    的表族在 compare 层给出 row_extra/field_drift。"""
+
+    @pytest.mark.parametrize(
+        "family,expected_table,rows", [c.values for c in FAMILY_INSERT_CASES],
+        ids=[c.id for c in FAMILY_INSERT_CASES],
+    )
+    def test_unexpected_row_in_family_is_listed(
+        self,
+        tmp_path: Path,
+        source_with_two_products: Path,
+        family: str,
+        expected_table: str,
+        rows: list[tuple[str, tuple[str, ...], tuple[object, ...]]],
+    ) -> None:
+        del family
+        source = source_with_two_products
+        t1 = _make_stack(tmp_path / "t1")
+        t2 = _make_stack(tmp_path / "t2")
+        pair = _clean_pair(source, t1, t2)
+        assert pair.compare.identical
+        # 目标 T2 出现本应空表族的合法业务行（未解释业务事实 → 必须被比对）。
+        _insert_rows(t2.target_path, rows)
+        verify_a = verify_target(os.fspath(t1.target_path), extra_attributed=_disk_blobs(t2))
+        verify_b = verify_target(os.fspath(t2.target_path), extra_attributed=_disk_blobs(t1))
+        assert verify_b.payload["status"] == "verified"
+        compare = compare_targets(verify_a, verify_b)
+        assert not compare.identical
+        assert any(
+            difference.code == "row_extra" and difference.table == expected_table
+            for difference in compare.differences
+        )
+
+    @pytest.mark.parametrize("table,field,sql", FAMILY_UPDATE_CASES)
+    def test_business_field_drift_on_migrated_rows_is_listed(
+        self,
+        tmp_path: Path,
+        source_with_two_products: Path,
+        table: str,
+        field: str,
+        sql: str,
+    ) -> None:
+        source = source_with_two_products
+        t1 = _make_stack(tmp_path / "t1")
+        t2 = _make_stack(tmp_path / "t2")
+        pair = _clean_pair(source, t1, t2)
+        assert pair.compare.identical
+        _update(t2.target_path, sql)
+        verify_a = verify_target(os.fspath(t1.target_path), extra_attributed=_disk_blobs(t2))
+        verify_b = verify_target(os.fspath(t2.target_path), extra_attributed=_disk_blobs(t1))
+        compare = compare_targets(verify_a, verify_b)
+        assert not compare.identical
+        assert any(
+            difference.code == "field_drift"
+            and difference.table == table
+            and difference.field == field
+            for difference in compare.differences
+        )
+
+    @pytest.mark.parametrize("table,column", TIME_ONLY_CASES)
+    def test_wall_clock_change_only_never_drifts(
+        self,
+        tmp_path: Path,
+        source_with_two_products: Path,
+        table: str,
+        column: str,
+    ) -> None:
+        source = source_with_two_products
+        t1 = _make_stack(tmp_path / "t1")
+        t2 = _make_stack(tmp_path / "t2")
+        pair = _clean_pair(source, t1, t2)
+        assert pair.compare.identical
+        _update(
+            t2.target_path,
+            f"UPDATE {table} SET {column} = '2099-01-01T00:00:00.000000+00:00'",
+        )
+        verify_a = verify_target(os.fspath(t1.target_path), extra_attributed=_disk_blobs(t2))
+        verify_b = verify_target(os.fspath(t2.target_path), extra_attributed=_disk_blobs(t1))
+        assert (
+            verify_a.business_snapshot.canonical_bytes
+            == verify_b.business_snapshot.canonical_bytes
+        )
+        assert compare_targets(verify_a, verify_b).identical
+
+    @pytest.mark.parametrize(
+        "table,time_column",
+        [
+            pytest.param("media_asset_facts", "created_at", id="media-facts"),
+            pytest.param("channel_accounts", "created_at", id="channel-account"),
+        ],
+    )
+    def test_symmetric_row_wall_clock_diff_never_drifts(
+        self,
+        tmp_path: Path,
+        source_with_two_products: Path,
+        table: str,
+        time_column: str,
+    ) -> None:
+        """同一合法行对称写入两个目标（业务面一致、仅 wall-clock 不同）→
+        快照字节一致、compare 零差异（时间列不参与字节比较）。
+
+        注：media/gallery/channel 记录表族带 no-update/immutable trigger，业务
+        字段的 field_drift 代表性反例由 ``FAMILY_UPDATE_CASES`` 与 users 用例
+        （UPDATE 允许的行）覆盖；此处证明 wall-clock 不制造假阳性。"""
+        source = source_with_two_products
+        t1 = _make_stack(tmp_path / "t1")
+        t2 = _make_stack(tmp_path / "t2")
+        pair = _clean_pair(source, t1, t2)
+        assert pair.compare.identical
+        rows = _family_closure(table)
+        row_table, row_columns, row_values = rows[0]
+        assert row_table == table
+        values_t2 = list(row_values)
+        time_index = list(row_columns).index(time_column)
+        values_t2[time_index] = _TS2
+        _insert_rows(t1.target_path, [(row_table, row_columns, row_values)])
+        _insert_rows(t2.target_path, [(row_table, row_columns, tuple(values_t2))])
+        verify_a = verify_target(os.fspath(t1.target_path), extra_attributed=_disk_blobs(t2))
+        verify_b = verify_target(os.fspath(t2.target_path), extra_attributed=_disk_blobs(t1))
+        assert verify_a.payload["status"] == "verified"
+        assert verify_b.payload["status"] == "verified"
+        assert (
+            verify_a.business_snapshot.canonical_bytes
+            == verify_b.business_snapshot.canonical_bytes
+        )
+        assert compare_targets(verify_a, verify_b).identical
+
+    def test_non_empty_users_compared_not_ignored(
+        self, tmp_path: Path, source_with_two_products: Path
+    ) -> None:
+        """users（S7-01b v14 表族）行参与快照比对：非空 users 的意外行/字段
+        漂移在两目标间被发现（row_extra / field_drift），绝不被静默忽略。"""
+        source = source_with_two_products
+        t1 = _make_stack(tmp_path / "t1")
+        t2 = _make_stack(tmp_path / "t2")
+        pair = _clean_pair(source, t1, t2)
+        assert pair.compare.identical
+        assert pair.verify_a.business_snapshot.payload["tables"]["users"] == []
+        user_row = (
+            "users",
+            ("username", "role", "enabled", "created_at", "created_by", "updated_at", "updated_by"),
+            ("ghost-user", "viewer", 1, _TS, "system:unknown", _TS, "system:unknown"),
+        )
+        # T2 出现未知用户行 → row_extra。
+        _insert_rows(t2.target_path, [user_row])
+        verify_a = verify_target(os.fspath(t1.target_path), extra_attributed=_disk_blobs(t2))
+        verify_b = verify_target(os.fspath(t2.target_path), extra_attributed=_disk_blobs(t1))
+        compare = compare_targets(verify_a, verify_b)
+        assert not compare.identical
+        assert any(
+            difference.code == "row_extra" and difference.table == "users"
+            for difference in compare.differences
+        )
+        # 同一用户行对称写入 T1 → 一致（业务值可比）；随后 T2 role 漂移 →
+        # field_drift。
+        _insert_rows(t1.target_path, [user_row])
+        verify_a_sym = verify_target(os.fspath(t1.target_path), extra_attributed=_disk_blobs(t2))
+        assert compare_targets(verify_a_sym, verify_b).identical
+        _update(t2.target_path, "UPDATE users SET role = 'editor' WHERE username = 'ghost-user'")
+        verify_b2 = verify_target(os.fspath(t2.target_path), extra_attributed=_disk_blobs(t1))
+        compare = compare_targets(verify_a_sym, verify_b2)
+        assert not compare.identical
+        assert any(
+            difference.code == "field_drift"
+            and difference.table == "users"
+            and difference.field == "role"
+            for difference in compare.differences
+        )
 
 
 class TestSingleFieldDriftAndWallClock:
