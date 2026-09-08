@@ -1,0 +1,41 @@
+{
+  "task_id": "2026-09-08-v2-s7-01f2-maintenance-cli-composition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01f2-maintenance-cli-composition",
+  "objective": "把已经注册到 commerce-ops 默认 CLI 的 backup/restore/migration 从 dependency_unavailable 空壳接到现有真实 Application 内核。保持帮助/导入零副作用；只有实际动作才解析显式参数和必要环境、打开 Runtime 或目标组合。不得执行正式备份、恢复或迁移，只用临时根验证。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/maintenance_composition.py",
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/tests/test_cli_maintenance_composition.py",
+    "commerce-ops/tests/test_cli_default_registration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/cli/backup.py",
+    "commerce-ops/src/commerce_ops/cli/restore.py",
+    "commerce-ops/src/commerce_ops/cli/migration.py",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_cli_maintenance_composition.py commerce-ops/tests/test_cli_default_registration.py commerce-ops/tests/test_cli_backup_restore_migration.py commerce-ops/tests/test_backup_restore.py commerce-ops/tests/test_unified_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "默认 backup create 在实际执行时才 resolve_config/open_runtime，并构造 BackupCreateService(paths、maintenance gate、当前全局锁、audit)；帮助/版本/其它命令不读 env、不触碰数据根。",
+    "默认 restore 在实际执行时依据 target_data_root 的真实父目录和 basename 动态构造合同要求的专用 GlobalWriteLock，再构造 RestoreService；不得复用源 Runtime 锁，不打开/初始化目标 Runtime，不读取 env 才能决定目标。",
+    "默认 migration dry-run/verify 继续纯只读；apply/report 的 executor_factory 针对每个显式 target_data_root 构造既有 ProductV1MigrationApplyService 所需真实目标依赖，目标保持 MAINTENANCE_READ_ONLY，绝不 enable-writes。",
+    "main 默认注册仍只有七个既有命令，不新增 web/worker/enable-writes；显式注入 fake service/factory 的兼容面保持不变。",
+    "所有实际动作继续由叶命令做 Admin/capability、绝对路径、退出码和安全 JSON 输出；组合错误不回显路径、凭证或异常 repr。",
+    "测试只在临时根执行合成备份/恢复/迁移最小链路，覆盖帮助零副作用、默认服务不再 dependency_unavailable、错误门禁和 restore 锁路径隔离；不读取正式数据、不调用网络、不开放写入。若 migration 真实 executor 组合因现有必要 Port 缺失无法安全构造，只允许该动作保留精确 blocker，backup/restore 仍须真实接线。"
+  ]
+}

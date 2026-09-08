@@ -1,0 +1,40 @@
+{
+  "task_id": "2026-09-08-v2-s7-01e2-intake-production-composition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01e2-intake-production-composition",
+  "objective": "完成 Intake Web 的真实生产组合：基于 bootstrap.Runtime、统一 FileCredentialResolver、OpenAICompatibleProvider、ProductTypeRegistry 和既有 Intake/Application/Files/SQLite 实现，构造字段完整的 IntakeApiServices。先盘点并最小补齐仍缺失的受控生成配置、提交准备、Product Apply 与媒体/初始 Hero 原子落地接缝；禁止 fake、内存仓库、固定 Proposal 或 unconditional allow。该任务只提供组合工厂与必要窄适配，不修改共享 bootstrap/web 路由。",
+  "mode": "implementation",
+  "thinking": "max",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/intake_composition.py",
+    "commerce-ops/src/commerce_ops/infrastructure/intake/production_ports.py",
+    "commerce-ops/src/commerce_ops/infrastructure/intake/__init__.py",
+    "commerce-ops/tests/test_intake_production_composition.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/application/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "product-core/**",
+    "product-ingest/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src product-core/.venv/bin/python -m pytest -q commerce-ops/tests/test_intake_production_composition.py commerce-ops/tests/test_intake_production_ports.py commerce-ops/tests/test_intake_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "build_intake_api_services(runtime, ...) 返回九字段全真实 IntakeApiServices；所有 SQLite/Files/锁/门禁/审计对象来自同一已打开 Runtime，构造期不读真实媒体、不调用网络、不启动线程、不写运行态。",
+    "生产组合使用 SQLiteIntakeSessionRepository、IntakeUploadAdapter、IntakeAiInputAdapter、OpenAICompatibleProvider/IntakeAiWorkflowService、真实 Review/Validation/Apply 服务和 product-core ProductTypeRegistry；不得引用 tests/support fixture 或内存仓库。",
+    "远端模型 profile、base_url、model、credential_ref、受控 system prompt/schema 必须由显式非敏感配置对象注入；API key 只经统一 resolver 在实际模型调用时解析。配置缺失/不安全/HTTP remote 非 HTTPS fail-closed，不允许默认真实 key、模型或 prompt。",
+    "Product Apply 路径复用既有 ProductApplyExecutor、MutationRecoveryService、全局锁、MaintenanceWriteGate、Revision/Blob/SKU/初始 Hero/Audit 原子能力；不能绕过 MAINTENANCE_READ_ONLY。若现有 Runtime 缺少某个权威仓库，只做最小真实构造并共享 runtime.database，不复制领域逻辑。",
+    "提交准备只从当前 Session/Proposal/manifest 与确定性 allocator/compiler 生成 mutation/revision/hero 标识和 payload，不让 AI 产生价格、库存、成本或发布决定；重复请求幂等，结构或媒体漂移 fail-closed。",
+    "AI 后台使用既有 InProcessAiBackgroundScheduler，用户触发时明确进入 AI_RUNNING；失败不重试、不切模型，回到可审核状态并保留旧 Proposal。",
+    "测试用显式临时 data/secrets 根、合成凭证和 fake AI transport，覆盖构造零副作用、完整 Protocol、创建上传、生成成功/失败、人工审核、维护只读阻断 Apply、写启用下合成 Apply 与刷新持久化；不访问真实网络/凭证/媒体。若既有合同客观无法安全完成某条路径，提交前必须保留精确 blocker 和反例测试并在交付中明确，禁止假实现。"
+  ]
+}
