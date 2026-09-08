@@ -138,19 +138,18 @@ class Backend:
 
     def ad_group_metrics(self, query):
         campaign_id = query.get("campaign_id", "200")
-        rows = []
+        day = query["date_from"]
+        results = []
         for group in self.ad_group_rows:
             if str(group.get("campaign_id")) == campaign_id:
-                rows.append(
+                results.append(
                     {
-                        "date": query["date_from"],
                         "ad_group_id": group["id"],
-                        "clicks": 2,
-                        "prints": 40,
-                        "cost": 120.5,
+                        "metrics": {"clicks": 2, "prints": 40, "cost": 120.5},
                     }
                 )
-        return self.ok(rows)
+        # official date-bucket shape: one bucket per requested day
+        return self.ok([{"date": day, "results": results}])
 
     def ads_state(self, query):
         ad_group_id = query.get("ad_group_id")
@@ -445,6 +444,45 @@ class EmptyResultTests(unittest.TestCase):
         self.assertTrue(audit["results_empty"])
 
 
+class DateBucketMetricsIntegrationTests(unittest.TestCase):
+    def test_real_date_bucket_payload_maps_to_identity_date_and_nested_metrics(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as raw:
+            out = build(Backend(), raw)
+
+        self.assertEqual(out["status"], "SUCCESS")
+        group_daily = out["ad_group_daily_metric_observations"]
+        self.assertEqual(len(group_daily), 6)
+        by_group_day = {(o["ad_group_id"], o["metric_date"]): o for o in group_daily}
+        self.assertEqual(
+            set(by_group_day),
+            {(g, d) for g in ("g-1", "g-fam") for d in DEFAULT_DAYS},
+        )
+        for observation in group_daily:
+            self.assertEqual(observation["campaign_id"], "200")
+            self.assertEqual(observation["advertiser_id"], ADV)
+            # the bucket result row becomes a nested-metrics fact carrying the
+            # inherited response date; the bucket wrapper never leaks through
+            self.assertEqual(
+                observation["metrics"], {"clicks": 2, "prints": 40, "cost": 120.5}
+            )
+            self.assertNotIn("results", observation)
+        # expanding the official buckets drops no ad group row and invents no
+        # identity: no missing_identity error reaches the collector
+        self.assertEqual(out["collector_errors"], [])
+        self.assertNotIn("missing_identity", json.dumps(out))
+        # raw responses still carry the official bucket shape untouched
+        raw_by_id = {entry["request_id"]: entry for entry in out["raw_responses"]}
+        for audit in audits_by(out, "campaign_ad_group_metrics"):
+            body = raw_by_id[audit["request_id"]]["body"]
+            self.assertIsInstance(body, list)
+            self.assertEqual(len(body), 1)  # one bucket per single-day request
+            bucket = body[0]
+            self.assertEqual(bucket["date"], audit["date_from"])
+            self.assertEqual(sorted(bucket), ["date", "results"])
+            self.assertIsInstance(bucket["results"], list)
+
+
 class WindowSplittingTests(unittest.TestCase):
     RANGE = ("2026-06-01", "2026-08-31")  # 92 natural days -> 90 + 2
 
@@ -513,10 +551,14 @@ class MigrationAttributionTests(unittest.TestCase):
                     [
                         {
                             "date": query["date_from"],
-                            "ad_group_id": "g-1",
-                            "campaign_id": "300",
-                            "clicks": 2,
-                            "prints": 40,
+                            "results": [
+                                {
+                                    "ad_group_id": "g-1",
+                                    "campaign_id": "300",
+                                    "clicks": 2,
+                                    "prints": 40,
+                                }
+                            ],
                         }
                     ]
                 )

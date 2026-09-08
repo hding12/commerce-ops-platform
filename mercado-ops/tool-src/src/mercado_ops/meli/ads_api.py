@@ -13,8 +13,12 @@ interpretation.
   deprecated item/ads metrics endpoints removed in 2026-05-27..30;
 - campaign detail can explicitly request daily aggregation
   (``aggregation_type=DAILY``);
-- campaign Ad Group metrics and Ad Group Ads endpoints support single-day fact
-  requests (``date_from == date_to``) and an empty ``results`` stays empty;
+- campaign Ad Group metrics answers official daily date buckets
+  (``[{"date": ..., "results": [...]}]``); the adapter expands every bucket
+  into one flat row per ad group (each row inherits the enclosing bucket
+  ``date``) before any fact mapper sees it;
+- Ad Group Ads endpoints support single-day fact requests
+  (``date_from == date_to``) and an empty ``results`` stays empty;
 - report windows are capped at ``MAX_REPORT_WINDOW_DAYS`` calendar days per
   request; longer closed intervals must be split with
   ``split_closed_date_interval`` (deterministic, non-overlapping, no silent
@@ -315,6 +319,104 @@ def _as_result_rows(body: Any, *, request_id: str, operation: str) -> list[Any]:
         request_id=request_id,
         operation=operation,
     )
+
+
+def _expand_ad_group_metric_date_buckets(
+    body: Any, *, request_id: str, operation: str
+) -> list[dict[str, Any]]:
+    """Expand the official campaign Ad Group daily metrics payload to rows.
+
+    The endpoint answers one date bucket per requested day::
+
+        [{"date": "YYYY-MM-DD",
+          "results": [{"ad_group_id": "...", "metrics": {...}, ...}, ...]},
+         ...]
+
+    Every result row keeps its own fields verbatim and inherits the enclosing
+    bucket ``date``, so downstream daily facts keep the response date as the
+    attribution key and the existing fact mapper keeps seeing one flat row per
+    ad group.  The raw body is never mutated.  An empty top-level array and a
+    bucket with an empty ``results`` list both stay empty, and multiple date
+    buckets expand in their original order.
+
+    Ambiguous structures fail closed with ``AdsApiError`` instead of silently
+    dropping rows or inventing identities: non-array roots, non-object
+    buckets, missing or wrongly typed ``date``/``results``, flat rows mixed
+    into the bucket list, non-object result rows, and result rows that carry
+    their own ``date`` conflicting with the enclosing bucket.
+    """
+    if not isinstance(body, list):
+        raise AdsApiError(
+            "Ads API campaign ad group metrics response must be an array of "
+            "daily date buckets",
+            body=body,
+            request_id=request_id,
+            operation=operation,
+        )
+    rows: list[dict[str, Any]] = []
+    for bucket_index, bucket in enumerate(body):
+        if not isinstance(bucket, dict):
+            raise AdsApiError(
+                f"Ads API campaign ad group metrics date bucket "
+                f"#{bucket_index} is not an object",
+                body=body,
+                request_id=request_id,
+                operation=operation,
+            )
+        bucket_date = bucket.get("date")
+        if not isinstance(bucket_date, str) or not bucket_date:
+            raise AdsApiError(
+                f"Ads API campaign ad group metrics date bucket "
+                f"#{bucket_index} has no ISO date",
+                body=body,
+                request_id=request_id,
+                operation=operation,
+            )
+        try:
+            date.fromisoformat(bucket_date)
+        except ValueError as exc:
+            raise AdsApiError(
+                f"Ads API campaign ad group metrics date bucket "
+                f"#{bucket_index} date must use YYYY-MM-DD, got "
+                f"{bucket_date!r}",
+                body=body,
+                request_id=request_id,
+                operation=operation,
+            ) from exc
+        results = bucket.get("results")
+        if not isinstance(results, list):
+            raise AdsApiError(
+                f"Ads API campaign ad group metrics date bucket "
+                f"#{bucket_index} has no results list",
+                body=body,
+                request_id=request_id,
+                operation=operation,
+            )
+        for row_index, row in enumerate(results):
+            if not isinstance(row, dict):
+                raise AdsApiError(
+                    f"Ads API campaign ad group metrics row "
+                    f"{bucket_index}.{row_index} is not an object",
+                    body=body,
+                    request_id=request_id,
+                    operation=operation,
+                )
+            row_date = row.get("date")
+            if row_date is not None and (
+                not isinstance(row_date, str) or row_date != bucket_date
+            ):
+                raise AdsApiError(
+                    f"Ads API campaign ad group metrics row "
+                    f"{bucket_index}.{row_index} carries a date that conflicts "
+                    f"with its bucket date {bucket_date!r}",
+                    body=body,
+                    request_id=request_id,
+                    operation=operation,
+                )
+            expanded = dict(row)
+            expanded["date"] = bucket_date
+            rows.append(expanded)
+    return rows
 
 
 class AdsApiClient:
@@ -629,11 +731,14 @@ class AdsApiClient:
         date_from,
         date_to,
         metrics=None,
-    ) -> list[Any]:
-        """Daily ad group metrics for a campaign window (single day for facts).
+    ) -> list[dict[str, Any]]:
+        """Daily ad group metrics for a campaign window, one row per ad group.
 
-        The response ``date`` plus the request ``campaign_id`` are the historical
-        attribution keys.  An empty result list stays empty.
+        The official response is an array of daily date buckets
+        (``{"date": ..., "results": [...]}``); the adapter expands every bucket
+        into one flat row per ad group so the response ``date`` plus the request
+        ``campaign_id`` stay the historical attribution keys.  Empty top-level
+        arrays and buckets with empty ``results`` stay empty.
         """
         path = f"/advertising/{site_id}/product_ads/campaigns/{campaign_id}/ad_groups/metrics"
         body = self._require(
@@ -642,7 +747,7 @@ class AdsApiClient:
             ),
             operation="campaign_ad_group_metrics",
         )
-        return _as_result_rows(
+        return _expand_ad_group_metric_date_buckets(
             body,
             request_id=self.api_calls[-1]["request_id"],
             operation="campaign_ad_group_metrics",
