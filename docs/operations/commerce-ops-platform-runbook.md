@@ -33,10 +33,14 @@
 - 可安装部署资产（systemd/Caddy/env 模板、`users.caddy` import、preflight 渲染内核）**✅ 已实现内核**（S7-01c）。
 - 生产用户权威存储（schema v14、用户 add/update/disable、resolve、无密码/hash/token、无 delete）**✅ 已实现内核**（S7-01b）。
 - final-gate 纯领域报告内核（synthetic pre-gate 与 `migration_replica` 最终报告区分）**✅ 已实现内核**（S7-03b）。
-- production bootstrap（Web/Worker 真实运行时依赖图装配）**⚠️/⏳**：为待接线/A2 支线，未合入 `main`。
-- 一致备份 + 确定性 verify 内核 **✅ 已实现内核**（S7-02 backup core，已合入 `main`）；`restore` 恢复与统一迁移编排 **⚠️/⏳**（S7-02 支线，尚未合入 `main`）。
-- Web 认证 Header 覆盖、CSRF、四角色越权等安全验收 **⏳ 待执行**（S7-03a1 支线）；本手册与安全决策文档据此不把其写成「已通过验收」。
-- **正式数据迁移、`enable-writes`、生产渠道写 🚫 不得执行**：必须先由用户对 S7-04/05 单独授权；服务重启不能绕过该授权（见 §6、§8、安全决策文档 §8）。
+- production bootstrap 基线（真实 Web/Worker 共享领域存储装配、缺失生产端口 fail-closed）**✅ 已实现内核**（S7-01 A2，已合入 `main`）；**完整四组 production web composition 仍 ⚠️/⏳ 验收/实施中，不写成完成**。
+- 用户管理可恢复事务 **✅ 已实现内核**（S7-01a6a，已合入 `main`）。
+- `system status` / `doctor` 只读命令模块与机器 DTO **✅ 已实现内核**（S7-01 A5，已合入 `main`）。
+- user CLI 子树 + 可注入 Caddy lifecycle runner **✅ 已实现内核**（S7-01a6b，已合入 `main`）。
+- 一致备份 + 确定性 verify、原子 root restore、统一迁移纯应用编排内核及 **offline maintenance CLI leaves**（backup/restore/migration）**✅ 已实现内核并合入 `main`**（S7-02 backup/restore/M1 + offline maintenance CLI），已通过主线定向回归。
+- S7-03A 应用层安全验收测试集 **✅ 已合入 `main`**；完整浏览器主链路 / 整版最终验收仍 **⏳ 待执行**，本手册不把其写成已通过 Stage 7 Barrier。
+- **deploy lifecycle（`install/apply/status/restart/logs/update/doctor/uninstall` 全套命令叶）与完整四组 production web composition 仍在验收 / 实施（⚠️/⏳），不能写成完成**；命令形态以冻结命令树为准。
+- **正式数据迁移（S7-04 只读切换）与 `enable-writes`（S7-05）🚫 未执行**：均需用户显式授权后才由 Admin 在正式树执行；服务重启不能绕过该授权（见 §6、§8、安全决策文档 §8）。
 
 ### 0.3 安全基线前提
 
@@ -93,7 +97,7 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 
 ## 3. 首次部署顺序：`install → user add → apply`
 
-> 所有命令假设统一 CLI 已安装（`commerce-ops` console script）。生命周期叶子命令（`install/apply/status/...`）为 ⚠️ 待接线；实际接入后按本顺序执行，尚未接入前**不要**在正式服务器执行安装动作。以下命令形态与步骤来自冻结的 S7-01 部署生命周期合同。
+> 所有命令假设统一 CLI 已安装（`commerce-ops` console script）。`system status`/`doctor`、user CLI、offline maintenance（backup/restore/migration）命令叶已实现并合入 `main`；**deploy lifecycle 命令叶（`install/apply/update/restart/logs/uninstall`）仍在验收 / 实施（⚠️/⏳）**。实际接入/验收通过前**不要**在正式服务器执行安装动作。以下命令形态与步骤来自冻结的 S7-01 部署生命周期合同。
 
 ### 3.1 准备（一次性，人工/受信上下文）
 
@@ -141,16 +145,16 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 
 ## 4. 运行生命周期：`status / doctor / update / restart / logs / uninstall`
 
-> 生命周期叶子命令（`install/apply/status/restart/logs/update/doctor/uninstall`）为 ⚠️ 待接线命令叶；本手册记录冻结的部署包生命周期合同，作为接线后的运行基准。命令形态以冻结命令树为准。
+> `system status`/`doctor` 只读命令模块与机器 DTO **✅ 已实现内核**（S7-01 A5，已合入 `main`）；`user CLI + Caddy lifecycle runner` **✅ 已实现内核**（S7-01a6b，已合入 `main`）。`deploy lifecycle` 命令叶（`install/apply/update/restart/logs/uninstall`）仍在验收 / 实施（⚠️/⏳），本手册记录冻结的部署包生命周期合同作为接线后的运行基准；命令形态以冻结命令树为准。
 
 | 命令 | 用途 | 说明 |
 | --- | --- | --- |
-| `commerce-ops system status` | 查看服务/数据根/运行模式状态 | 区分 Web / Worker 进程与只读/写模式；Worker 独立进程。 |
-| `commerce-ops system doctor` | 健康预检 | schema 最新性、数据根一致性、依赖完整性、端口边界；失败给可读诊断与阻断原因。 |
-| `commerce-ops deploy update` | 升级到新版本 | 需停机窗口内原子替换、失败回滚与幂等；升级后重跑 doctor。 |
-| `commerce-ops deploy restart` | 重启服务 | 服务重启**不能绕过** `enable-writes` 门禁（重启后仍须由 Admin 显式打开写入才可写）。 |
-| `commerce-ops deploy logs` | 查看运行日志 | 日志**不得**含 secrets / 真实凭据 / hash / 原始敏感返回（见 §8）。 |
-| `commerce-ops deploy uninstall` | 移除安装 | 停止并禁用三个单元、备份 Caddy/systemd/env 配置资产、移除安装文件；**固定保留**数据根（`COMMERCE_OPS_DATA_ROOT`）、`secrets_root` 与既有备份，不清除其中内容。 |
+| `commerce-ops system status` | 查看服务/数据根/运行模式状态 | ✅ 已实现（S7-01 A5）；区分 Web / Worker 进程与只读/写模式；Worker 独立进程。 |
+| `commerce-ops system doctor` | 健康预检 | ✅ 已实现（S7-01 A5）；schema 最新性、数据根一致性、依赖完整性、端口边界；失败给可读诊断与阻断原因。 |
+| `commerce-ops deploy update` | 升级到新版本 | ⚠️ 命令叶待接线；需停机窗口内原子替换、失败回滚与幂等；升级后重跑 doctor。 |
+| `commerce-ops deploy restart` | 重启服务 | ⚠️ 命令叶待接线；服务重启**不能绕过** `enable-writes` 门禁（重启后仍须由 Admin 显式打开写入才可写）。 |
+| `commerce-ops deploy logs` | 查看运行日志 | ⚠️ 命令叶待接线；日志**不得**含 secrets / 真实凭据 / hash / 原始敏感返回（见 §8）。 |
+| `commerce-ops deploy uninstall` | 移除安装 | ⚠️ 命令叶待接线；停止并禁用三个单元、备份 Caddy/systemd/env 配置资产、移除安装文件；**固定保留**数据根（`COMMERCE_OPS_DATA_ROOT`）、`secrets_root` 与既有备份，不清除其中内容。 |
 
 - Web 服务与 Worker 是**独立进程**，分别由 systemd service 管理（专用用户、环境文件）。
 - 所有生命周期操作须可**回滚**、可**幂等重复**；更新/回滚遵循 §6/§7 的原子与一致性约定。
@@ -160,7 +164,7 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 
 ## 5. 备份 / 校验 / 恢复
 
-> 一致备份 + 确定性 verify 内核 **✅ 已合入 `main`**（S7-02 backup core）；`restore` 恢复与统一迁移编排仍为 ⚠️/⏳（S7-02 支线，尚未合入 `main`）。当前不得用未接线命令对正式数据做备份/恢复；正式备份/恢复与迁移须在 S7-02 机器证据与 S7-04 授权具备后由 Admin 在正式树执行。
+> 一致备份 + 确定性 verify、原子 root restore、统一迁移纯应用编排内核及 **offline maintenance CLI leaves**（backup/restore/migration）**✅ 已实现内核并合入 `main`**（S7-02 backup/restore/M1 + offline maintenance CLI），已通过主线定向回归。**正式数据**的备份/恢复/迁移执行须在 S7-04 用户授权与机器证据具备后由 Admin 在正式树进行（见 §6）；当前任何阶段不得对正式数据执行。
 
 ### 5.1 一致备份（冻结语义）
 
@@ -175,9 +179,9 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 - 重复 verify 幂等；任何 hash 漂移、绑定不一致、损坏都 **fail-closed**。
 - 校验通过可作为后续迁移/恢复的证据（final-gate evidence，见 §6.3 与安全决策文档 §8）。
 
-### 5.3 恢复（restore，⚠️/⏳ 未合入 `main`，仅冻结语义）
+### 5.3 恢复（restore）
 
-> `restore` 恢复内核尚未合入 `main`（S7-02 支线），以下为其冻结语义；接入前不得对正式数据执行恢复。
+> `restore` 原子恢复内核（只读校验、空根激活）**✅ 已实现内核并合入 `main`**（S7-02 restore）；offline maintenance CLI 已含 restore 叶。以下为其冻结语义；**正式数据恢复须在 S7-04 授权后由 Admin 执行**，当前不得对正式数据执行。
 
 - **只允许恢复到新建的空数据根**；对已有/非空根拒绝（避免覆盖业务数据）。
 - 路径/符号链接/覆盖保护：受管根与后代不得是符号链接，解析保持在真实数据根内；发现逃逸即拒绝。
@@ -190,12 +194,15 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 
 ### 6.1 核心约束
 
-- **🚫 不得执行**：正式数据全量迁移、`enable-writes` 及一切生产渠道写，**必须等待 S7-04/05 用户显式授权**；当前任何阶段、任何执行代理都不得执行。本手册只是记录**待授权后**的迁移编排流程，不构成提前授权。
+- **🚫 未执行且需授权**：**S7-04 正式只读迁移切换**与 **S7-05 `enable-writes`** 均**未执行**，必须先由用户显式授权；当前任何阶段、任何执行代理都不得替用户执行正式数据迁移或启用写入。本手册只是记录**待授权后**的迁移编排流程，不构成提前授权。
+- 迁移/恢复/启用写入的**内核与 offline maintenance CLI 已实现**（见 §5），但**对正式数据的执行**仍受上述门禁约束，须在授权后由 Admin 在正式树进行。
 - 目标全程保持在 **`MAINTENANCE_READ_ONLY`**；全部机器门禁与 Stage 7 人工验收前不得开放写入。
 - 迁移写**不得**加入 `MAINTENANCE_READ_ONLY_ALLOWLIST`；普通 Product Apply 在维护只读下仍必须拒绝。迁移写仅允许由**不对 Web/Worker/普通 Application 入口导出**的离线迁移服务，在确认目标为新空根并持有受控迁移身份后调用专用原子 UoW；它不改变运行模式。
 - 启动恢复只能完成**已有 pending 迁移**，不能借恢复链路创建新的迁移或普通业务写入。
 
-### 6.2 统一迁移编排流程（冻结语义，待授权后执行）
+### 6.2 统一迁移编排流程（内核 ✅ 已实现，正式执行待 S7-04 授权）
+
+> 统一迁移纯应用编排（M1）、backup/restore 及 offline maintenance CLI 已合入 `main` 并通过主线定向回归；以下为冻结流程。**对正式数据的执行必须等 S7-04 用户授权，由 Admin 在正式树进行。**
 
 1. `migration dry-run`：只读源清单 + 确定性转换计划，输出机器可读报告（含源指纹/转换计划）。
 2. **两次确定性比对**：源快照 hash 在 dry-run 前后、以及 apply 前后保持不变；零未解释差异。
@@ -258,15 +265,21 @@ CLI（commerce-ops） / Worker  ──直接经 Application Layer──（不经
 | 统一 CLI 骨架（`--version`/`-h`、退出码、注册机制） | ✅ 已实现内核 |
 | 可安装部署资产 / preflight 渲染内核 | ✅ 已实现内核 |
 | 用户权威存储 schema v14（add/update/disable/resolve，无 delete） | ✅ 已实现内核 |
+| 用户管理可恢复事务 | ✅ 已实现内核（S7-01a6a） |
+| `system status`/`doctor` 只读命令模块 | ✅ 已实现内核（S7-01 A5） |
+| user CLI 子树 + Caddy lifecycle runner | ✅ 已实现内核（S7-01a6b） |
+| production bootstrap 基线（真实共享领域存储装配） | ✅ 已实现内核（S7-01 A2） |
+| 完整四组 production web composition | ⚠️/⏳ 验收/实施中，不写成完成 |
 | final-gate 纯领域报告内核（pre-gate / migration_replica） | ✅ 已实现内核 |
-| `install / apply / status / restart / logs / update / doctor / uninstall` 命令叶 | ⚠️ 待接线 |
-| production bootstrap（Web/Worker 依赖图装配） | ⚠️/⏳ 待接线（A2 支线） |
 | 一致备份 + 确定性 verify 内核 | ✅ 已实现内核（S7-02 backup core） |
-| `restore` 恢复内核 | ⚠️/⏳ 待接线（S7-02 支线） |
-| 统一迁移编排（dry-run/apply/verify/report） | ⚠️/⏳ 待接线（S7-02） |
-| Web 认证/CSRF/越权等安全验收 | ⏳ 待执行（S7-03a1） |
-| 正式数据迁移 | 🚫 不得执行（待 S7-04/05 授权） |
-| `system enable-writes` / 生产渠道写 | 🚫 不得执行（待 S7-04/05 授权） |
+| 原子 `restore` 恢复内核 | ✅ 已实现内核（S7-02 restore） |
+| 统一迁移纯应用编排（M1） | ✅ 已实现内核 |
+| offline maintenance CLI leaves（backup/restore/migration） | ✅ 已实现内核（S7-02 offline maintenance CLI） |
+| deploy lifecycle 命令叶（install/apply/update/restart/logs/uninstall） | ⚠️/⏳ 待接线（仍在验收/实施） |
+| S7-03A 应用层安全验收测试集 | ✅ 已合入 `main` |
+| 完整浏览器主链路 / 整版最终验收 | ⏳ 待执行 |
+| S7-04 正式数据只读迁移切换 | 🚫 未执行（待 S7-04 用户授权） |
+| S7-05 `system enable-writes` / 生产渠道写 | 🚫 未执行（待 S7-05 用户授权） |
 
 ---
 
