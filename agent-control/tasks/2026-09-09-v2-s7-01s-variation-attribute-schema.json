@@ -1,0 +1,44 @@
+{
+  "task_id": "2026-09-09-v2-s7-01s-variation-attribute-schema",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01s-variation-attribute-schema",
+  "objective": "修复官方类目属性在 Adapter→Bridge→平台 DTO 归一时丢失‘可作为变体维度’事实的问题，为后续 Listing Plan 冻结每 SKU 变体组合提供确定性官方依据。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/adapter.py",
+    "commerce-ops/src/commerce_ops/adapters/channel/bridge.py",
+    "commerce-ops/tests/test_channel_contracts.py",
+    "commerce-ops/tests/test_channel_adapter_bridges.py",
+    "mercado-ops/tool-src/src/mercado_ops/adapters/v2/contracts.py",
+    "mercado-ops/tool-src/src/mercado_ops/adapters/v2/adapter.py",
+    "mercado-ops/tool-src/tests/test_v2_contracts.py",
+    "mercado-ops/tool-src/tests/test_v2_adapter.py",
+    "paris-ops/tool-src/src/paris_ops/adapters/v2/contracts.py",
+    "paris-ops/tool-src/src/paris_ops/adapters/v2/adapter.py",
+    "paris-ops/tool-src/tests/test_v2_contracts.py",
+    "paris-ops/tool-src/tests/test_v2_adapter.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/channel/plans.py",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_contracts.py commerce-ops/tests/test_channel_adapter_bridges.py",
+    "cd mercado-ops/tool-src && ../.venv/bin/python -m pytest -q tests/test_v2_contracts.py tests/test_v2_adapter.py",
+    "cd paris-ops/tool-src && ../.venv/bin/python -m pytest -q tests/test_v2_contracts.py tests/test_v2_adapter.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "平台与两渠道镜像 CategoryAttribute 新增向后兼容的 bool 字段 allow_variations=false，构造严格拒绝非 bool，to_public 固定输出该字段；既有未传调用保持 false。",
+    "Mercado Adapter 只根据官方属性 tags 中 allow_variations 或 variation_attribute 的客观事实设置 allow_variations=true，复用既有 rules.variation_attribute_ids 或等价唯一规则，不从属性名/值域猜测；Paris 当前 family 属性响应无该事实，明确保持 false。",
+    "ChannelAdapterBridge 重建 DTO 时逐项保留 allow_variations，坏渠道 DTO fail-closed，不静默回落；测试证明 true 从 Mercado 穿透到平台公开 JSON，Paris/旧构造为 false。",
+    "不改变 required/domain 语义，不保存完整官方原始响应，不引入 AI、价格、库存或发布决定；只生成一个 allowlist 提交，不访问网络、凭证、正式数据或运行态。"
+  ]
+}
