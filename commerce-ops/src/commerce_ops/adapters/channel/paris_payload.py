@@ -1,0 +1,494 @@
+"""Paris/Cencosud 发布 payload 确定性 composer（S7-01g8）。
+
+定位与输入纪律（V2 13.1「确认即冻结」的发布侧编译边界）：
+
+- 本模块是**纯内存、确定性**的 publish payload 编译层：只消费一个已经确认的
+  ListingPlan 冻结快照（``status=confirmed``、``channel=paris``、非 stale）与其
+  成员**显式冻结**的 CLP 正整数价格 / ``publish_quantity`` / seller SKU，输出
+  Paris v2 Adapter 可直接发送（``POST /v2/products``）的 canonical
+  ``FrozenPayload``。**不联网、不上传、不实时重读商品、不读 Repository / Files /
+  SQLite / 渠道 SDK**；AI 无入口，价格/库存只来自计划成员显式字段。
+- 输入按与 ``ListingPlan`` 同名字段的**只读视图**读取（duck typing；不修改输入，
+  兼容平台具体 DTO 与测试/迁移快照），并在编译前对计划身份/状态与成员数据纪律
+  做完整校验——任何缺失、漂移或不支持组合 **fail-closed**（抛稳定
+  ``CommerceOpsError``，details 只含固定 ``field``+``reason``，不回显业务值），
+  **绝不返回部分 payload**。
+
+对 Paris 官方发布载荷的客观事实（据此确定可输出字段，不复制网络/错误归一逻辑）：
+
+- Paris v2 Adapter ``publish`` 只对载荷做结构读取：顶层 ``product`` 对象 + 非空
+  ``variants`` 列表，其余字段原样 ``POST /v2/products``（见
+  ``paris_ops.adapters.v2`` 实测 fixture ``publish_payload.json`` 与 Adapter
+  ``_parse_doc``/``publish`` 形状守卫）。因此本 composer 只输出**冻结快照可确定
+  派生**且与既有 fixture 字段一致的键，不发明字段。
+- 冻结快照可确定派生的建品内容：``product.name``（content title）、
+  ``product.description``（非空才输出）、``product.familyId``（content
+  category_id —— v2 Preflight 用同一 id 在官方 families 中做存在性检查）、
+  ``product.attributes``（content 属性 id→值，按 id 排序输出对象数组）；
+  ``variants[]`` 每成员一项（顺序 = 计划 member 顺序）：``sellerSku`` =
+  member 的 ``seller_sku``（未覆盖时为 ``internal_sku``，均无空白 token）、
+  ``medias: []``；``prices[]`` 与变体同序，每项 ``{value: price_clp, type:
+  "base", storePrice: ""}``。
+- 快照中**不存在**且本 composer **绝不猜测/派生**的字段一律不输出：商品级
+  ``sellerSku``、叶子 ``category``、``shortDescription``、变体展示名 / 变体选项
+  属性（id+option 值域）/ EAN / 库存数量（Paris 建品载荷无库存字段；库存经渠道
+  独立 stock 端点维护，Adapter 约定「创建后绝不写库存」）。上述字段属后续带完整
+  类目/变体元数据的 schema 扩展范围，须 Codex 审核新 schema 后再支持。
+
+图片纪律（Paris 媒体模型 = URL，不是外部 picture id）：
+
+- 既有 v2 fixture / BFF PATCH 链（``paris_ops`` 实测记录）中，Paris 商品/变体
+  媒体恒为 ``medias: [{position, src}]``，``src`` 是**已经上传**的图片 URL
+  （upload-temp 返回 URL，补图走 ``PATCH /api/products/{id}`` full-context）；
+  当前 API 合同**不存在**「把外部 picture id（如 Mercado 上传记录 READY 的
+  不透明 id）嵌入建品载荷」的字段。
+- 因此：publish 载荷恒为**不带图**（变体 ``medias: []``；图片经渠道侧独立媒体
+  链附加，不属于本 schema）；调用方若把一张 READY ``ExternalPictureMapping``
+  传入 composer（publish 级图片意图），composer 先做映射身份/覆盖一致性校验，
+  然后**稳定阻断**（``ConfigurationError``，reason
+  ``paris_publish_media_url_required``）——**绝不**用本地路径、内部 media_id、
+  测试 URL 或未上传公共 URL 充当 ``src``，也**绝不**把外部 picture id 当 URL，
+  **绝不**静默丢弃已就绪图片。
+
+稳定错误约定（details 只含 ``field`` + ``reason``；追加须 Codex 审核）：
+
+- 计划身份/状态（``InvalidStateError``）：``plan_not_confirmed`` /
+  ``plan_stale`` / ``plan_channel_mismatch`` / ``unsupported_schema`` /
+  ``unsupported_mode``。
+- 计划/成员输入（``InvalidArgumentError``）：``invalid_plan`` /
+  ``invalid_content`` / ``empty`` / ``invalid_member`` / ``invalid_token`` /
+  ``duplicate_sku`` / ``invalid_price_clp`` / ``invalid_publish_quantity`` /
+  ``invalid_seller_sku`` / ``invalid_attribute``。
+- 图片映射（``InvalidStateError`` 或 ``ConfigurationError``）：
+  ``invalid_mapping`` / ``mapping_plan_mismatch`` / ``mapping_source_mismatch`` /
+  ``mapping_account_mismatch`` / ``mapping_unknown_sku`` /
+  ``mapping_missing_sku`` / ``paris_publish_media_url_required``。
+
+本模块只用 Python 标准库与既有 ``commerce_ops.application.channel`` 纯合同
+（payload 冻结 / media 映射 / errors）；不导入 IO、Infrastructure、Web、CLI、
+渠道 SDK。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from typing import Any
+
+from commerce_ops.application.channel.payload import FrozenPayload, freeze_payload
+from commerce_ops.application.contracts.errors import (
+    ConfigurationError,
+    InvalidArgumentError,
+    InvalidStateError,
+)
+
+__all__ = [
+    "SCHEMA_PARIS_PUBLISH",
+    "compose_paris_publish_document",
+    "compose_paris_publish_payload",
+]
+
+#: Paris 建品（POST /v2/products）schema token；与平台 ``ListingPlan.schema_version``
+#: 及 Paris v2 Adapter 冻结的 ``SCHEMA_PUBLISH`` 完全一致（新增 schema 须 Codex 审核）。
+SCHEMA_PARIS_PUBLISH: str = "paris.publish.v1"
+
+#: 商品名（title）与描述的上限，与 ListingContent 构造约束一致（防御快照漂移）。
+_TITLE_MAX = 500
+_DESCRIPTION_MAX = 20000
+
+
+def _invalid(field: str, reason: str, message: str) -> InvalidArgumentError:
+    """稳定 InvalidArgumentError（只含固定 field+reason；不回显输入值）。"""
+    return InvalidArgumentError(message, details={"field": field, "reason": reason})
+
+
+def _state(field: str, reason: str, message: str) -> InvalidStateError:
+    """稳定 InvalidStateError（只含固定 field+reason；不回显输入值）。"""
+    return InvalidStateError(message, details={"field": field, "reason": reason})
+
+
+# ---------------------------------------------------------------------------
+# token / 标量清洗（只读校验，与 plans.py/_common 同一规则；拒绝即失败）
+# ---------------------------------------------------------------------------
+
+
+def _channel_token(channel: object) -> str | None:
+    """取渠道 token 的字符串值：StrEnum 成员取 ``value``，字符串原样；否则 None。"""
+    if isinstance(channel, str) and not isinstance(channel, bool):
+        return channel
+    value = getattr(channel, "value", None)
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _token_value(value: object) -> str | None:
+    """取身份/键 token：非空字符串（StrEnum/str 均可）；首尾空白剥离后不得含空白。"""
+    if isinstance(value, str) and not isinstance(value, bool):
+        cleaned = value.strip()
+    else:
+        raw = getattr(value, "value", None)
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if any((ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace()) for ch in cleaned):
+        return None
+    return cleaned
+
+
+def _required_token(value: object, *, field: str, message: str) -> str:
+    token = _token_value(value)
+    if token is None:
+        raise _invalid(field, "invalid_token", message)
+    return token
+
+
+# ---------------------------------------------------------------------------
+# 计划快照只读校验
+# ---------------------------------------------------------------------------
+
+
+def _read_member_discipline(member: object) -> tuple[str, str, int, int]:
+    """读取并校验一个计划 member 快照的发布纪律（内部 SKU / seller SKU / CLP 价 /
+    publish_quantity），返回 ``(internal_sku, effective_seller_sku, price_clp,
+    publish_quantity)``。违反纪律 → ``InvalidArgumentError``（稳定 reason）。
+    """
+    internal_sku = _token_value(getattr(member, "internal_sku", None))
+    if internal_sku is None:
+        raise _invalid("internal_sku", "invalid_token", "a plan member requires an internal sku")
+    raw_seller_sku = getattr(member, "seller_sku", None)
+    if raw_seller_sku is not None:
+        seller_sku = _token_value(raw_seller_sku)
+        if seller_sku is None:
+            raise _invalid(
+                "seller_sku",
+                "invalid_seller_sku",
+                "the seller sku must be a non-empty token without whitespace",
+            )
+        effective = seller_sku
+    else:
+        effective = internal_sku
+    price = getattr(member, "price_clp", None)
+    if isinstance(price, bool) or not isinstance(price, int):
+        raise _invalid(
+            "price_clp",
+            "invalid_price_clp",
+            "each member price must be an integer amount in CLP",
+        )
+    if price <= 0:
+        raise _invalid(
+            "price_clp",
+            "invalid_price_clp",
+            "each member price must be a positive integer amount in CLP",
+        )
+    quantity = getattr(member, "publish_quantity", None)
+    if isinstance(quantity, bool) or not isinstance(quantity, int):
+        raise _invalid(
+            "publish_quantity",
+            "invalid_publish_quantity",
+            "each member requires an explicit integer publish quantity",
+        )
+    if quantity <= 0:
+        raise _invalid(
+            "publish_quantity",
+            "invalid_publish_quantity",
+            "the publish quantity must be a positive integer",
+        )
+    return internal_sku, effective, price, quantity
+
+
+def _read_plan_snapshot(plan: object) -> dict[str, Any]:
+    """读取并校验一个 ListingPlan 冻结快照（状态/身份/组合/内容/成员纪律）。
+
+    只读视图读取：兼容平台具体 ``ListingPlan`` DTO、只读 Protocol 视图与经仓库
+    重建的冻结快照；任何字段缺失、状态不允许或成员纪律违反都 fail-closed。
+    """
+    if plan is None or not hasattr(plan, "members"):
+        raise _invalid("plan", "invalid_plan", "plan must be a listing plan snapshot")
+    # 状态/身份门禁（只接受已确认、非 stale、paris、paris.publish.v1 计划）。
+    stale = getattr(plan, "stale", False)
+    if stale:
+        raise _state("stale", "plan_stale", "stale plans cannot be published")
+    status = _token_value(getattr(plan, "status", None))
+    if status != "confirmed":
+        raise _state(
+            "status",
+            "plan_not_confirmed",
+            "payload composition requires a confirmed plan",
+        )
+    if _channel_token(getattr(plan, "channel", None)) != "paris":
+        raise _state(
+            "channel",
+            "plan_channel_mismatch",
+            "the plan channel must be paris",
+        )
+    schema = _token_value(getattr(plan, "schema_version", None))
+    if schema != SCHEMA_PARIS_PUBLISH:
+        raise _state(
+            "schema_version",
+            "unsupported_schema",
+            "the plan schema version must be paris.publish.v1",
+        )
+    mode = _token_value(getattr(plan, "listing_mode", None))
+    if mode not in ("one_listing_with_variations", "one_listing_per_sku"):
+        raise _state(
+            "listing_mode",
+            "unsupported_mode",
+            "the plan listing mode is not supported for paris publish",
+        )
+    plan_id = _required_token(
+        getattr(plan, "plan_id", None), field="plan_id", message="the plan requires an id"
+    )
+    account = _required_token(
+        getattr(plan, "channel_account_key", None),
+        field="channel_account_key",
+        message="the plan requires a channel account",
+    )
+    source_revision = _required_token(
+        getattr(plan, "source_revision_id", None),
+        field="source_revision_id",
+        message="the plan requires a source revision",
+    )
+    # 内容（标题/类目/描述/属性）只来自冻结 content。
+    content = getattr(plan, "content", None)
+    if content is None or not hasattr(content, "category_id"):
+        raise _invalid("content", "invalid_content", "the plan content snapshot is missing")
+    category_id = _required_token(
+        getattr(content, "category_id", None),
+        field="category_id",
+        message="the plan content requires an official category id",
+    )
+    title = getattr(content, "title", None)
+    if not isinstance(title, str) or not title.strip() or len(title.strip()) > _TITLE_MAX:
+        raise _invalid("content", "invalid_content", "the plan content requires a product name")
+    title_text = title.strip()
+    description = getattr(content, "description", None)
+    if description is None:
+        description = ""
+    if not isinstance(description, str):
+        raise _invalid(
+            "content", "invalid_content", "the plan content description must be text"
+        )
+    description_text = description.strip()
+    if len(description_text) > _DESCRIPTION_MAX:
+        raise _invalid(
+            "content", "invalid_content", "the plan content description is too long"
+        )
+    raw_attributes = getattr(content, "attributes", None) or {}
+    if not isinstance(raw_attributes, Mapping):
+        raise _invalid("content", "invalid_content", "content attributes must be a mapping")
+    attributes: dict[str, str] = {}
+    for raw_key, item in raw_attributes.items():
+        key = _token_value(raw_key)
+        if key is None:
+            raise _invalid("attributes", "invalid_attribute", "attribute ids must be tokens")
+        if not isinstance(item, str) or not item.strip():
+            raise _invalid(
+                "attributes", "invalid_attribute", "attribute values must be non-empty text"
+            )
+        attributes[key] = item
+    # 成员：非空、内部 SKU 不重复、每成员价格/库存/seller SKU 纪律。
+    members = getattr(plan, "members", None)
+    if isinstance(members, str) or not isinstance(members, Sequence) or not members:
+        raise _invalid("members", "empty", "the plan must carry at least one member")
+    normalized_members: list[tuple[str, str, int, int]] = []
+    seen: set[str] = set()
+    for member in members:
+        if member is None or not hasattr(member, "internal_sku"):
+            raise _invalid("members", "invalid_member", "plan members must be member snapshots")
+        internal_sku, effective, price, quantity = _read_member_discipline(member)
+        if internal_sku in seen:
+            raise _invalid(
+                "members", "duplicate_sku", "internal skus must be unique within a plan"
+            )
+        seen.add(internal_sku)
+        normalized_members.append((internal_sku, effective, price, quantity))
+    return {
+        "plan_id": plan_id,
+        "channel_account_key": account,
+        "source_revision_id": source_revision,
+        "category_id": category_id,
+        "title": title_text,
+        "description": description_text,
+        "attributes": attributes,
+        "members": normalized_members,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 图片映射一致性校验（publish 载荷本身不带图，但映射身份/覆盖必须一致）
+# ---------------------------------------------------------------------------
+
+
+def _read_picture_mapping(mapping: object) -> dict[str, tuple[str, ...]]:
+    """只读读取一张 ``ExternalPictureMapping`` 快照（或同名字段只读视图）。
+
+    类型错误 → ``InvalidArgumentError``（``invalid_mapping``）。返回
+    ``{internal_sku: (picture_id, ...)}``，键顺序 = 映射声明顺序（g2 编译产物为
+    SKU 升序，composer 只校验一致性，不依赖键顺序语义）。
+    """
+    if mapping is None or not hasattr(mapping, "pictures_by_sku"):
+        raise _invalid(
+            "picture_mapping",
+            "invalid_mapping",
+            "picture_mapping must be an ExternalPictureMapping snapshot",
+        )
+    pictures_by_sku = getattr(mapping, "pictures_by_sku", None)
+    if not isinstance(pictures_by_sku, Mapping):
+        raise _invalid(
+            "picture_mapping",
+            "invalid_mapping",
+            "picture_mapping must expose pictures_by_sku",
+        )
+    result: dict[str, tuple[str, ...]] = {}
+    for raw_sku, pictures in pictures_by_sku.items():
+        sku = _token_value(raw_sku)
+        if sku is None:
+            raise _invalid(
+                "picture_mapping",
+                "invalid_mapping",
+                "picture mapping skus must be identity tokens",
+            )
+        if isinstance(pictures, str) or not isinstance(pictures, Sequence):
+            raise _invalid(
+                "picture_mapping",
+                "invalid_mapping",
+                "each picture mapping sku requires a picture sequence",
+            )
+        cleaned = tuple(
+            _token_value(picture) for picture in pictures
+        )
+        if any(item is None for item in cleaned):
+            raise _invalid(
+                "picture_mapping",
+                "invalid_mapping",
+                "external picture ids must be identity tokens",
+            )
+        result[sku] = tuple(cleaned)  # type: ignore[arg-type]
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 编译入口
+# ---------------------------------------------------------------------------
+
+
+def _compose_document(
+    *,
+    plan: object,
+    picture_mapping: object | None,
+) -> dict[str, Any]:
+    """编译 Paris publish 载荷文档（纯内存；失败抛稳定 CommerceOpsError）。"""
+    snapshot = _read_plan_snapshot(plan)
+    if picture_mapping is not None:
+        pictures_by_sku = _read_picture_mapping(picture_mapping)
+        mapping_plan = _token_value(getattr(picture_mapping, "plan_id", None))
+        mapping_source = _token_value(getattr(picture_mapping, "source_revision_id", None))
+        mapping_account = _token_value(getattr(picture_mapping, "channel_account_key", None))
+        if mapping_plan != snapshot["plan_id"]:
+            raise _state(
+                "plan_id",
+                "mapping_plan_mismatch",
+                "the picture mapping belongs to another plan",
+            )
+        if mapping_source != snapshot["source_revision_id"]:
+            raise _state(
+                "source_revision_id",
+                "mapping_source_mismatch",
+                "the picture mapping was compiled from another source revision",
+            )
+        if mapping_account != snapshot["channel_account_key"]:
+            raise _state(
+                "channel_account_key",
+                "mapping_account_mismatch",
+                "the picture mapping belongs to another channel account",
+            )
+        member_skus = {member[0] for member in snapshot["members"]}
+        unknown = set(pictures_by_sku) - member_skus
+        if unknown:
+            raise _state(
+                "picture_mapping",
+                "mapping_unknown_sku",
+                "the picture mapping covers skus outside the plan members",
+            )
+        missing = member_skus - set(pictures_by_sku)
+        if missing:
+            raise _state(
+                "picture_mapping",
+                "mapping_missing_sku",
+                "the picture mapping does not cover every plan member sku",
+            )
+        # 巴黎建品载荷无法消费外部 picture id：带图发布意图必须稳定阻断。
+        raise ConfigurationError(
+            "the paris publish schema cannot consume external picture ids; "
+            "media urls are not producible in this stage",
+            details={
+                "field": "medias",
+                "reason": "paris_publish_media_url_required",
+            },
+        )
+
+    attributes = snapshot["attributes"]
+    product: dict[str, Any] = {
+        "name": snapshot["title"],
+        "familyId": snapshot["category_id"],
+    }
+    if snapshot["description"]:
+        product["description"] = snapshot["description"]
+    if attributes:
+        product["attributes"] = [
+            {"id": key, "value": attributes[key]} for key in sorted(attributes)
+        ]
+
+    variants: list[dict[str, Any]] = []
+    prices: list[dict[str, Any]] = []
+    for _internal_sku, effective, price, _quantity in snapshot["members"]:
+        variants.append({"sellerSku": effective, "medias": []})
+        prices.append({"value": price, "type": "base", "storePrice": ""})
+
+    return {
+        "product": product,
+        "variants": variants,
+        "prices": prices,
+    }
+
+
+def compose_paris_publish_document(
+    *,
+    plan: object,
+    picture_mapping: object | None = None,
+) -> dict[str, Any]:
+    """从已确认 Paris ListingPlan 冻结快照确定性编译 publish 载荷**文档**。
+
+    - ``plan``：``status=confirmed``、``channel=paris``、非 stale、schema
+      ``paris.publish.v1`` 的计划快照（只读视图/平台 DTO）。
+    - ``picture_mapping``：可选；READY 外部 picture id 映射。Paris 建品载荷无法
+      消费外部 picture id，传入映射时先做身份/覆盖一致性校验，再以稳定
+      ``ConfigurationError`` 阻断（绝不伪造 URL、绝不静默丢弃图片）。
+    - 返回 JSON 安全 dict（仅 dict/list/str/int/bool/None；随后由调用方或
+      ``compose_paris_publish_payload`` 严格 canonical 冻结）。任何失败抛稳定
+      ``CommerceOpsError``，不返回部分载荷。
+    """
+    return _compose_document(plan=plan, picture_mapping=picture_mapping)
+
+
+def compose_paris_publish_payload(
+    *,
+    plan: object,
+    picture_mapping: object | None = None,
+    frozen_at: datetime | None = None,
+) -> FrozenPayload:
+    """从已确认 Paris ListingPlan 冻结快照确定性编译 canonical ``FrozenPayload``。
+
+    schema 版本恒为 ``paris.publish.v1``；同一输入重复调用产生逐字节相同载荷与
+    相同 ``payload_sha256``（幂等；``frozen_at`` 只影响冻结时间元数据）。失败
+    抛稳定 ``CommerceOpsError``（同 ``compose_paris_publish_document``）。
+    """
+    document = _compose_document(plan=plan, picture_mapping=picture_mapping)
+    return freeze_payload(
+        document,
+        payload_schema_version=SCHEMA_PARIS_PUBLISH,
+        frozen_at=frozen_at,
+    )
