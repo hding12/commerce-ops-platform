@@ -27,28 +27,38 @@
   ``product.attributes``（content 属性 id→值，按 id 排序输出对象数组）；
   ``variants[]`` 每成员一项（顺序 = 计划 member 顺序）：``sellerSku`` =
   member 的 ``seller_sku``（未覆盖时为 ``internal_sku``，均无空白 token）、
-  ``medias: []``；``prices[]`` 与变体同序，每项 ``{value: price_clp, type:
-  "base", storePrice: ""}``。
+  ``medias`` = 提供 READY 图片映射时为 ``[{position, src}]``（src = 该成员在
+  映射中的 hero-first 有序 upload-temp HTTPS URL；position 从 1 连续递增），
+  否则为 ``[]``（显式无图 schema 兼容，见「图片纪律」）；``prices[]`` 与变体
+  同序，每项 ``{value: price_clp, type: "base", storePrice: ""}``。
 - 快照中**不存在**且本 composer **绝不猜测/派生**的字段一律不输出：商品级
   ``sellerSku``、叶子 ``category``、``shortDescription``、变体展示名 / 变体选项
   属性（id+option 值域）/ EAN / 库存数量（Paris 建品载荷无库存字段；库存经渠道
   独立 stock 端点维护，Adapter 约定「创建后绝不写库存」）。上述字段属后续带完整
   类目/变体元数据的 schema 扩展范围，须 Codex 审核新 schema 后再支持。
 
-图片纪律（Paris 媒体模型 = URL，不是外部 picture id）：
+图片纪律（Paris 媒体模型 = URL，READY 映射值 = upload-temp HTTPS URL）：
 
 - 既有 v2 fixture / BFF PATCH 链（``paris_ops`` 实测记录）中，Paris 商品/变体
   媒体恒为 ``medias: [{position, src}]``，``src`` 是**已经上传**的图片 URL
   （upload-temp 返回 URL，补图走 ``PATCH /api/products/{id}`` full-context）；
-  当前 API 合同**不存在**「把外部 picture id（如 Mercado 上传记录 READY 的
-  不透明 id）嵌入建品载荷」的字段。
-- 因此：publish 载荷恒为**不带图**（变体 ``medias: []``；图片经渠道侧独立媒体
-  链附加，不属于本 schema）；调用方若把一张 READY ``ExternalPictureMapping``
-  传入 composer（publish 级图片意图），composer 先做映射身份/覆盖一致性校验，
-  然后**稳定阻断**（``ConfigurationError``，reason
-  ``paris_publish_media_url_required``）——**绝不**用本地路径、内部 media_id、
-  测试 URL 或未上传公共 URL 充当 ``src``，也**绝不**把外部 picture id 当 URL，
-  **绝不**静默丢弃已就绪图片。
+  Paris API 合同**不存在**「把不透明外部 picture id 嵌入建品载荷」的字段。媒体
+  闭环因此以 **READY 映射自带 URL** 实现：确认前媒体准备（上传/状态）链只在该
+  账号/计划的全部成员图片 upload-temp READY（external id 即绝对 HTTPS 媒体
+  URL）时才编译完整 ``ExternalPictureMapping``，本 composer 消费的就是该形态。
+- 因此：调用方提供 READY ``picture_mapping``（publish 级图片意图）时，composer
+  先做映射身份/覆盖一致性校验，再**按计划 member 顺序**把每个成员的 hero-first
+  有序 URL 引用编译为 ``medias``（position 从 1 连续递增、src = 对应 URL）——
+  **不联网、不上传、不读 Repository/Files/SQLite/渠道 SDK**，也不发明字段。
+- URL 守卫（fail-closed；任何违反都抛稳定错误且**绝不回显被拒值**，含 query）：
+  只接受 scheme 为 ``https`` 且带 host 的**绝对** URL；拒绝 userinfo、fragment、
+  控制字符、空白以及非 http(s) 方案。``query`` **原样保留**在 ``src``
+  （upload-temp 媒体 URL 可能依赖 query 访问），但 query 与整个 URL 都不进入
+  错误 details/message/repr。
+- 不提供映射：沿用旧的无图输出（变体 ``medias: []``），只保留给确认链**显式
+  判定无图**的 schema 兼容；生产确认链在媒体准备门禁（确认前媒体准备服务 /
+  媒体状态检查）**要求** READY 映射后才放行确认，composer 只是编译端兜底，
+  不自行判定何时需要图片。提供映射时**绝不静默丢图**（每成员逐 URL 编译）。
 
 稳定错误约定（details 只含 ``field`` + ``reason``；追加须 Codex 审核）：
 
@@ -59,10 +69,11 @@
   ``invalid_content`` / ``empty`` / ``invalid_member`` / ``invalid_token`` /
   ``duplicate_sku`` / ``invalid_price_clp`` / ``invalid_publish_quantity`` /
   ``invalid_seller_sku`` / ``invalid_attribute``。
-- 图片映射（``InvalidStateError`` 或 ``ConfigurationError``）：
+- 图片映射（``InvalidStateError`` 或 ``InvalidArgumentError``）：
   ``invalid_mapping`` / ``mapping_plan_mismatch`` / ``mapping_source_mismatch`` /
   ``mapping_account_mismatch`` / ``mapping_unknown_sku`` /
-  ``mapping_missing_sku`` / ``paris_publish_media_url_required``。
+  ``mapping_missing_sku`` / ``invalid_media_url``（被拒媒体 URL 一律不回显，
+  含 query 内容）。
 
 本模块只用 Python 标准库与既有 ``commerce_ops.application.channel`` 纯合同
 （payload 冻结 / media 映射 / errors）；不导入 IO、Infrastructure、Web、CLI、
@@ -74,10 +85,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from commerce_ops.application.channel.payload import FrozenPayload, freeze_payload
 from commerce_ops.application.contracts.errors import (
-    ConfigurationError,
     InvalidArgumentError,
     InvalidStateError,
 )
@@ -142,6 +153,45 @@ def _required_token(value: object, *, field: str, message: str) -> str:
     token = _token_value(value)
     if token is None:
         raise _invalid(field, "invalid_token", message)
+    return token
+
+
+# ---------------------------------------------------------------------------
+# 媒体 URL 守卫（只读校验；被拒值——含 query——绝不回显）
+# ---------------------------------------------------------------------------
+
+_MEDIA_URL_ERROR = (
+    "each paris media src must be an absolute https url without userinfo, "
+    "fragment, whitespace or control characters"
+)
+
+
+def _media_url(value: object) -> str:
+    """把 READY 映射中的一个媒体引用校验为可写入 ``src`` 的绝对 HTTPS URL。
+
+    只接受 scheme 为 ``https`` 且带可解析 host 的绝对 URL；拒绝 userinfo /
+    fragment / 控制字符 / 空白 / 非 http(s) 方案 / 畸形 netloc（如未闭合的 IPv6
+    方括号，``urlsplit`` 会抛 ``ValueError``）。``query`` **原样保留**（upload-temp
+    返回的媒体 URL 可能依赖 query 访问）。任何违反都抛稳定
+    ``InvalidArgumentError``（``invalid_media_url``，field ``medias``），错误
+    details/message 只含固定文本，被拒 URL 与 query 内容一律不回显。
+    """
+    token = _token_value(value)
+    if token is None:
+        raise _invalid("medias", "invalid_media_url", _MEDIA_URL_ERROR)
+    try:
+        parsed = urlsplit(token)
+        hostname = parsed.hostname
+    except ValueError:
+        # urllib.parse 对畸形 URL（如未闭合 IPv6 方括号）抛 ValueError；必须归一为
+        # 稳定 CommerceOpsError，不让原始异常类型逃逸。
+        raise _invalid("medias", "invalid_media_url", _MEDIA_URL_ERROR) from None
+    if parsed.scheme != "https" or not parsed.netloc or hostname is None:
+        raise _invalid("medias", "invalid_media_url", _MEDIA_URL_ERROR)
+    if parsed.username is not None or parsed.password is not None:
+        raise _invalid("medias", "invalid_media_url", _MEDIA_URL_ERROR)
+    if parsed.fragment:
+        raise _invalid("medias", "invalid_media_url", _MEDIA_URL_ERROR)
     return token
 
 
@@ -318,7 +368,7 @@ def _read_plan_snapshot(plan: object) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 图片映射一致性校验（publish 载荷本身不带图，但映射身份/覆盖必须一致）
+# 图片映射一致性校验（身份/覆盖绑定必须先于 URL 编译；提供映射即带图意图）
 # ---------------------------------------------------------------------------
 
 
@@ -326,8 +376,9 @@ def _read_picture_mapping(mapping: object) -> dict[str, tuple[str, ...]]:
     """只读读取一张 ``ExternalPictureMapping`` 快照（或同名字段只读视图）。
 
     类型错误 → ``InvalidArgumentError``（``invalid_mapping``）。返回
-    ``{internal_sku: (picture_id, ...)}``，键顺序 = 映射声明顺序（g2 编译产物为
-    SKU 升序，composer 只校验一致性，不依赖键顺序语义）。
+    ``{internal_sku: (media_url, ...)}``，键顺序 = 映射声明顺序（编译产物为 SKU
+    升序、成员内 hero-first；composer 只校验身份/覆盖绑定，不依赖键顺序语义；
+    URL 纪律由编译阶段的 ``_media_url`` 守卫校验）。
     """
     if mapping is None or not hasattr(mapping, "pictures_by_sku"):
         raise _invalid(
@@ -364,7 +415,7 @@ def _read_picture_mapping(mapping: object) -> dict[str, tuple[str, ...]]:
             raise _invalid(
                 "picture_mapping",
                 "invalid_mapping",
-                "external picture ids must be identity tokens",
+                "media references must be identity tokens",
             )
         result[sku] = tuple(cleaned)  # type: ignore[arg-type]
     return result
@@ -382,6 +433,7 @@ def _compose_document(
 ) -> dict[str, Any]:
     """编译 Paris publish 载荷文档（纯内存；失败抛稳定 CommerceOpsError）。"""
     snapshot = _read_plan_snapshot(plan)
+    media_by_sku: dict[str, tuple[str, ...]] | None = None
     if picture_mapping is not None:
         pictures_by_sku = _read_picture_mapping(picture_mapping)
         mapping_plan = _token_value(getattr(picture_mapping, "plan_id", None))
@@ -420,15 +472,12 @@ def _compose_document(
                 "mapping_missing_sku",
                 "the picture mapping does not cover every plan member sku",
             )
-        # 巴黎建品载荷无法消费外部 picture id：带图发布意图必须稳定阻断。
-        raise ConfigurationError(
-            "the paris publish schema cannot consume external picture ids; "
-            "media urls are not producible in this stage",
-            details={
-                "field": "medias",
-                "reason": "paris_publish_media_url_required",
-            },
-        )
+        # READY 映射值 = upload-temp HTTPS URL：逐条过 URL 守卫后按成员引用编译
+        # medias；任何非法/不安全值 fail-closed（绝不回显被拒值、绝不静默丢图）。
+        media_by_sku = {
+            sku: tuple(_media_url(item) for item in urls)
+            for sku, urls in pictures_by_sku.items()
+        }
 
     attributes = snapshot["attributes"]
     product: dict[str, Any] = {
@@ -444,8 +493,13 @@ def _compose_document(
 
     variants: list[dict[str, Any]] = []
     prices: list[dict[str, Any]] = []
-    for _internal_sku, effective, price, _quantity in snapshot["members"]:
-        variants.append({"sellerSku": effective, "medias": []})
+    for internal_sku, effective, price, _quantity in snapshot["members"]:
+        medias: list[dict[str, Any]] = []
+        if media_by_sku is not None:
+            # 覆盖校验保证每个 member 都在映射中；顺序 = 映射内 hero-first 顺序。
+            for position, src in enumerate(media_by_sku[internal_sku], start=1):
+                medias.append({"position": position, "src": src})
+        variants.append({"sellerSku": effective, "medias": medias})
         prices.append({"value": price, "type": "base", "storePrice": ""})
 
     return {
@@ -464,9 +518,12 @@ def compose_paris_publish_document(
 
     - ``plan``：``status=confirmed``、``channel=paris``、非 stale、schema
       ``paris.publish.v1`` 的计划快照（只读视图/平台 DTO）。
-    - ``picture_mapping``：可选；READY 外部 picture id 映射。Paris 建品载荷无法
-      消费外部 picture id，传入映射时先做身份/覆盖一致性校验，再以稳定
-      ``ConfigurationError`` 阻断（绝不伪造 URL、绝不静默丢弃图片）。
+    - ``picture_mapping``：可选 READY 媒体映射（``pictures_by_sku`` 值为 Paris
+      upload-temp 返回的绝对 HTTPS 媒体 URL、成员内 hero-first 有序）。提供时先
+      通过 plan/source/account 身份与 SKU 覆盖绑定校验，再按计划 member 顺序把
+      每成员引用编译为 ``medias``（position 从 1 连续递增、src = 对应 URL，
+      query 原样保留）；任何非法/不安全 URL fail-closed（不回显被拒值）。不提供
+      时沿用无图输出（``medias: []``，仅限确认链显式无图的 schema 兼容）。
     - 返回 JSON 安全 dict（仅 dict/list/str/int/bool/None；随后由调用方或
       ``compose_paris_publish_payload`` 严格 canonical 冻结）。任何失败抛稳定
       ``CommerceOpsError``，不返回部分载荷。

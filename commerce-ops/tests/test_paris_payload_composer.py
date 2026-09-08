@@ -7,16 +7,18 @@
 - 支持路径：已确认（``status=confirmed``）Paris 计划（两种 ListingMode）→
   canonical ``FrozenPayload``（schema ``paris.publish.v1``），字段只来自冻结快照，
   只输出既有 v2 Adapter fixture 支持的键；属性按 id 排序；变体/价格与计划 member
-  顺序一致；``medias: []``；重复调用逐字节/哈希幂等。
+  顺序一致；不提供映射时变体 ``medias: []``（显式无图 schema 兼容）；重复调用
+  逐字节/哈希幂等。
 - 纪律阻断：DRAFT/CANCELED/…状态、非 paris 渠道、非 ``paris.publish.v1`` schema、
   未知组合模式；member 价格必须为正整数 CLP、库存必须为显式正整数
   ``publish_quantity``、seller SKU / internal SKU 不含空白；内容/属性缺失或类型
   非法一律 fail-closed，不返回部分载荷。
 - 图片映射：READY ``ExternalPictureMapping`` 与计划身份/覆盖不一致 → 精确漂移
-  阻断；即使完全一致也因 Paris 建品载荷无法消费外部 picture id 而稳定阻断
-  （``ConfigurationError``，``paris_publish_media_url_required``）——绝不把外部
-  id、本地路径、内部 media_id、测试 URL 或未上传公共 URL 写成 ``medias``，绝不
-  静默丢弃已就绪图片。
+  阻断（不变）；一致时按计划 member 顺序把每成员 hero-first 的 upload-temp HTTPS
+  URL 引用编译为 ``medias``（position 从 1 连续递增、src = 对应 URL、query 原样
+  保留）。URL 守卫只接受绝对 HTTPS，拒绝 userinfo/fragment/控制字符/空白/非
+  https 方案且不回显被拒值（含 query）；提供映射时绝不静默丢图，显式空序列编译
+  为该变体 ``medias: []``。
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ import json
 import os
 import subprocess
 import sys
+
+from collections.abc import Mapping, Sequence
 
 import pytest
 
@@ -50,7 +54,6 @@ from commerce_ops.application.channel.plans import (
 )
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
-    ConfigurationError,
     InvalidArgumentError,
     InvalidStateError,
 )
@@ -245,16 +248,50 @@ def duck_member(**overrides: object) -> DuckMember:
     return DuckMember(**overrides)
 
 
+class DuckPictureMapping:
+    """绕过 ``ExternalPictureMapping`` DTO 构造校验的只读视图（模拟仓库解码/漂移快照）。
+
+    真实 DTO 构造时已强制每 SKU ≥1 个无空白/控制字符的 token；composer 按 duck
+    typing 读取，本视图用于固定 composer 对越界/非 token 值自身防线（invalid_mapping
+    / invalid_media_url）。
+    """
+
+    def __init__(
+        self,
+        plan: ListingPlan,
+        pictures_by_sku: Mapping[str, Sequence[object]],
+    ) -> None:
+        self.plan_id = plan.plan_id
+        self.channel_account_key = plan.channel_account_key
+        self.source_revision_id = plan.source_revision_id
+        self.pictures_by_sku = pictures_by_sku
+
+
 def mapping_for(plan: ListingPlan) -> ExternalPictureMapping:
-    """按计划身份构造一张一致的 READY 图片映射（外部 picture id 不透明）。"""
+    """按计划身份构造一张一致的 READY 媒体映射（值 = upload-temp HTTPS URL）。"""
     return ExternalPictureMapping(
         plan_id=plan.plan_id,
         channel_account_key=plan.channel_account_key,
         source_revision_id=plan.source_revision_id,
         pictures_by_sku={
-            member.internal_sku: (f"PIC-{member.internal_sku}-hero",)
+            member.internal_sku: (
+                f"https://cdn.example.test/uploads/{member.internal_sku}/hero.jpg",
+            )
             for member in plan.members
         },
+    )
+
+
+def media_mapping(
+    plan: ListingPlan,
+    urls_by_sku: dict[str, tuple[str, ...]],
+) -> ExternalPictureMapping:
+    """按计划身份构造一张 READY 媒体映射并显式给定每个 SKU 的 hero-first URL 列表。"""
+    return ExternalPictureMapping(
+        plan_id=plan.plan_id,
+        channel_account_key=plan.channel_account_key,
+        source_revision_id=plan.source_revision_id,
+        pictures_by_sku=urls_by_sku,
     )
 
 
@@ -650,7 +687,7 @@ def test_description_must_be_text() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. 图片映射：身份/覆盖漂移 + Paris 图片阻断
+# 7. 图片映射：身份/覆盖漂移 + READY URL 编译 + URL 守卫
 # ---------------------------------------------------------------------------
 
 
@@ -662,45 +699,246 @@ def test_invalid_mapping_input_fails_closed() -> None:
         assert exc.value.details["reason"] == "invalid_mapping"
 
 
-def test_consistent_mapping_is_a_stable_blocker_never_embedded() -> None:
-    """Paris 建品载荷无法消费外部 picture id → 稳定 configuration blocker。"""
+def test_ready_mapping_compiles_medias_hero_first() -> None:
+    """一致的 READY 映射 → 每变体 medias 用 hero-first 有序引用，position 从 1 递增。"""
+    plan = make_confirmed_plan(
+        "sku-a",
+        "sku-b",
+        sellers={"sku-a": "SKU-A-001", "sku-b": "SKU-B-001"},
+    )
+    urls_by_sku = {
+        "sku-a": (
+            "https://cdn.example.test/uploads/sku-a/hero.jpg",
+            "https://cdn.example.test/uploads/sku-a/2.jpg",
+            "https://cdn.example.test/uploads/sku-a/3.jpg",
+        ),
+        "sku-b": (
+            "https://cdn.example.test/uploads/sku-b/hero.jpg",
+            "https://cdn.example.test/uploads/sku-b/2.jpg",
+        ),
+    }
+    mapping = media_mapping(plan, urls_by_sku)
+    payload = compose_paris_publish_payload(
+        plan=plan, picture_mapping=mapping, frozen_at=t(9)
+    )
+    doc = parse_payload(payload)
+    assert [v["sellerSku"] for v in doc["variants"]] == ["SKU-A-001", "SKU-B-001"]
+    # 每个变体的 medias 是映射中该 SKU 的 hero-first 有序引用：position 从 1 连续递增。
+    assert doc["variants"][0]["medias"] == [
+        {"position": 1, "src": urls_by_sku["sku-a"][0]},
+        {"position": 2, "src": urls_by_sku["sku-a"][1]},
+        {"position": 3, "src": urls_by_sku["sku-a"][2]},
+    ]
+    assert doc["variants"][1]["medias"] == [
+        {"position": 1, "src": urls_by_sku["sku-b"][0]},
+        {"position": 2, "src": urls_by_sku["sku-b"][1]},
+    ]
+    assert [m["position"] for m in doc["variants"][0]["medias"]] == [1, 2, 3]
+    for media in doc["variants"][0]["medias"]:
+        assert set(media) == {"position", "src"}
+    # 图片不改变价格/类目/发布纪律：prices 仍与变体同序，变体键不新增。
+    assert doc["prices"] == [
+        {"value": 10990, "type": "base", "storePrice": ""},
+        {"value": 10990, "type": "base", "storePrice": ""},
+    ]
+    assert set(doc["variants"][0]) == {"sellerSku", "medias"}
+
+
+def test_mapping_compile_is_idempotent_and_media_complete() -> None:
+    """同一输入重复编译逐字节一致；提供映射时绝不静默丢图（每个 URL 都出现）。"""
     plan = make_confirmed_plan("sku-a", "sku-b")
-    mapping = mapping_for(plan)
-    with pytest.raises(ConfigurationError) as exc:
-        compose_paris_publish_payload(plan=plan, picture_mapping=mapping)
-    assert exc.value.details["field"] == "medias"
-    assert exc.value.details["reason"] == "paris_publish_media_url_required"
-    assert exc.value.public_code == "configuration_error"
-    # 公开输出不回显映射内容（图片 id 不进入错误文本/结构）。
-    public = exc.value.to_public()
-    assert "PIC-" not in json.dumps(public)
-    # 带图映射绝不静默丢弃也绝不伪造 URL：compose 只抛错，不返回部分载荷。
-    with pytest.raises(CommerceOpsError):
-        compose_paris_publish_document(plan=plan, picture_mapping=mapping)
+    urls_by_sku = {
+        "sku-a": (
+            "https://cdn.example.test/uploads/sku-a/hero.jpg",
+            "https://cdn.example.test/uploads/sku-a/2.jpg",
+        ),
+        "sku-b": ("https://cdn.example.test/uploads/sku-b/hero.jpg",),
+    }
+    mapping = media_mapping(plan, urls_by_sku)
+    first = compose_paris_publish_payload(
+        plan=plan, picture_mapping=mapping, frozen_at=t(9)
+    )
+    second = compose_paris_publish_payload(
+        plan=plan, picture_mapping=mapping, frozen_at=t(9)
+    )
+    assert first.payload_bytes == second.payload_bytes
+    assert first.payload_sha256 == second.payload_sha256
+    doc = parse_payload(first)
+    all_srcs = [m["src"] for v in doc["variants"] for m in v["medias"]]
+    assert all_srcs == [
+        urls_by_sku["sku-a"][0],
+        urls_by_sku["sku-a"][1],
+        urls_by_sku["sku-b"][0],
+    ]
 
 
-def test_mapping_with_url_or_path_values_is_still_blocked() -> None:
-    """即使映射值长得像 URL/路径，也不得写入 medias src（无上传能力可证明）。"""
+def test_query_is_preserved_in_src_but_never_echoed_on_rejection() -> None:
+    """query 保留在 src（媒体访问可能依赖）；错误 details/message/public/repr 不回显。"""
     plan = make_confirmed_plan("sku-a")
-    url_mapping = ExternalPictureMapping(
-        plan_id=plan.plan_id,
-        channel_account_key=plan.channel_account_key,
-        source_revision_id=plan.source_revision_id,
-        pictures_by_sku={
-            "sku-a": ("https://cdn.example.test/product-medias/sku-a/1.jpg",)
+    good_url = (
+        "https://cdn.example.test/uploads/sku-a/hero.jpg?token=sekret&sig=abc123"
+    )
+    mapping = media_mapping(plan, {"sku-a": (good_url,)})
+    doc = parse_payload(compose_paris_publish_payload(plan=plan, picture_mapping=mapping))
+    assert doc["variants"][0]["medias"] == [{"position": 1, "src": good_url}]
+    # 被拒 URL 带 query 与 userinfo：任何公开面都不得出现 URL / query 内容。
+    bad_mapping = media_mapping(
+        plan,
+        {
+            "sku-a": (
+                "http://user:secret@cdn.example.test/uploads/sku-a/hero.jpg?token=sekret",
+            )
         },
     )
-    with pytest.raises(ConfigurationError) as exc:
-        compose_paris_publish_payload(plan=plan, picture_mapping=url_mapping)
-    assert exc.value.details["reason"] == "paris_publish_media_url_required"
-    path_mapping = ExternalPictureMapping(
-        plan_id=plan.plan_id,
-        channel_account_key=plan.channel_account_key,
-        source_revision_id=plan.source_revision_id,
-        pictures_by_sku={"sku-a": ("/var/lib/media/sku-a/1.jpg",)},
+    with pytest.raises(InvalidArgumentError) as exc:
+        compose_paris_publish_payload(plan=plan, picture_mapping=bad_mapping)
+    assert exc.value.details == {"field": "medias", "reason": "invalid_media_url"}
+    assert exc.value.public_code == "invalid_argument"
+    assert str(exc.value) == exc.value.message
+    for leaked in ("sekret", "secret", "token", "sig", "cdn.example.test", "://"):
+        assert leaked not in json.dumps(exc.value.to_public())
+        assert leaked not in repr(exc.value)
+
+
+def test_document_api_fails_closed_on_bad_media_url() -> None:
+    """document 入口同样 fail-closed：坏 URL 抛稳定错误，不返回部分载荷。"""
+    plan = make_confirmed_plan("sku-a")
+    mapping = media_mapping(
+        plan, {"sku-a": ("https://cdn.example.test/uploads/sku-a/hero.jpg#frag",)}
     )
-    with pytest.raises(ConfigurationError):
-        compose_paris_publish_payload(plan=plan, picture_mapping=path_mapping)
+    with pytest.raises(CommerceOpsError) as exc:
+        compose_paris_publish_document(plan=plan, picture_mapping=mapping)
+    assert isinstance(exc.value, InvalidArgumentError)
+    assert exc.value.details["reason"] == "invalid_media_url"
+
+
+def test_explicitly_empty_sku_media_compiles_empty_medias() -> None:
+    """Duck 视图显式声明某 SKU 零图片 → 该变体 medias: []（无图声明，不是丢图）。
+
+    真实 ``ExternalPictureMapping`` DTO 构造已要求每 SKU ≥1 图；此处用只读 duck
+    视图固定 composer 对显式空声明的编译语义（SKU 仍算覆盖，不静默丢图）。
+    """
+    plan = make_confirmed_plan("sku-a", "sku-b")
+    mapping = DuckPictureMapping(
+        plan,
+        {
+            "sku-a": ("https://cdn.example.test/uploads/sku-a/hero.jpg",),
+            "sku-b": (),
+        },
+    )
+    doc = parse_payload(compose_paris_publish_payload(plan=plan, picture_mapping=mapping))
+    assert doc["variants"][0]["medias"] == [
+        {"position": 1, "src": "https://cdn.example.test/uploads/sku-a/hero.jpg"}
+    ]
+    assert doc["variants"][1]["medias"] == []
+
+
+def test_mapping_references_must_be_token_values() -> None:
+    """结构纪律（duck 视图）：媒体序列必须是 token 序列，否则 invalid_mapping。
+
+    DTO 构造层已把标量/空/含空白/控制字符值挡在外；composer 自身仍按 duck
+    typing 防御仓库解码等越界快照。
+    """
+    plan = make_confirmed_plan("sku-a")
+    for pictures in (
+        "https://cdn.example.test/u/1.jpg",  # 标量字符串整体 → 非序列
+        42,  # 标量 → 非序列
+        (None,),  # 非 token 项
+        (123,),  # 非 token 项
+        ("a b",),  # 含空白 → 非 token 项
+    ):
+        with pytest.raises(InvalidArgumentError) as exc:
+            compose_paris_publish_payload(
+                plan=plan,
+                picture_mapping=DuckPictureMapping(
+                    plan, {"sku-a": pictures}  # type: ignore[arg-type]
+                ),
+            )
+        assert exc.value.details["reason"] == "invalid_mapping"
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://cdn.example.test/u/1.jpg",  # 非 HTTPS 方案
+        "https://cdn.example.test/u/1.jpg#frag",  # fragment
+        "https://cdn.example.test/u/1.jpg?x=1#frag",  # fragment + query
+        "https://user@cdn.example.test/u/1.jpg",  # userinfo
+        "https://user:pass@cdn.example.test/u/1.jpg",  # userinfo
+        "ftp://cdn.example.test/u/1.jpg",  # 非 http(s) 方案
+        "file:///var/lib/media/1.jpg",  # 本地文件方案
+        "javascript:alert(1)",  # 危险方案
+        "data:image/png;base64,AAAA",  # 危险方案
+        "//cdn.example.test/u/1.jpg",  # 非绝对（无 scheme）
+        "https:///u/1.jpg",  # 无 host
+        "https://:443/u/1.jpg",  # 无 host
+        "https://[::1/u/1.jpg",  # 畸形 IPv6（urlsplit 抛 ValueError → 稳定拒绝）
+        "/var/lib/media/sku-a/1.jpg",  # 本地路径
+        "PIC-sku-a-hero",  # 旧形态外部 picture id（非 URL）
+    ],
+)
+def test_media_url_guard_rejects_unsafe_values(bad_url: str) -> None:
+    """URL 守卫只接受绝对 HTTPS（这些值都通过 DTO token 层，由 composer 拒绝）。"""
+    plan = make_confirmed_plan("sku-a")
+    mapping = media_mapping(plan, {"sku-a": (bad_url,)})
+    with pytest.raises(InvalidArgumentError) as exc:
+        compose_paris_publish_payload(plan=plan, picture_mapping=mapping)
+    assert exc.value.details == {"field": "medias", "reason": "invalid_media_url"}
+    assert bad_url not in json.dumps(exc.value.to_public())
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "https://cdn.example.test/u/1 2.jpg",  # 内部空白
+        "https://cdn.example.test/u/\n1.jpg",  # 换行
+        "https://cdn.example.test/u/\x001.jpg",  # 控制字符
+        "",
+        "   ",
+    ],
+)
+def test_mapping_tokens_with_whitespace_or_control_are_rejected(bad_token: str) -> None:
+    """空白/控制字符在任何层都不可成为媒体引用（duck 视图下 composer 拒绝）。
+
+    真实 DTO 构造层同样拒绝（见 DTO 外层防线测试）；本测试固定 composer 自身对
+    仓库解码/只读视图越界快照的 token 纪律。
+    """
+    plan = make_confirmed_plan("sku-a")
+    mapping = DuckPictureMapping(plan, {"sku-a": (bad_token,)})
+    with pytest.raises(InvalidArgumentError) as exc:
+        compose_paris_publish_payload(plan=plan, picture_mapping=mapping)
+    assert exc.value.details["reason"] == "invalid_mapping"
+    # 非空 token 不回显；空/纯空白 token 本身无内容可比，只断言公开面是固定结构。
+    if bad_token.strip():
+        assert bad_token not in json.dumps(exc.value.to_public())
+
+
+def test_mapping_dto_outer_guard_rejects_unsafe_tokens() -> None:
+    """DTO 构造层（外层防线）同样拒绝空白/控制字符/空媒体引用，且不回显。"""
+    plan = make_confirmed_plan("sku-a")
+    for bad in (
+        "https://cdn.example.test/u/1 2.jpg",
+        "https://cdn.example.test/u/\x001.jpg",
+        "",
+    ):
+        with pytest.raises(InvalidArgumentError) as exc:
+            ExternalPictureMapping(
+                plan_id=plan.plan_id,
+                channel_account_key=plan.channel_account_key,
+                source_revision_id=plan.source_revision_id,
+                pictures_by_sku={"sku-a": (bad,)},
+            )
+        if bad.strip():
+            assert bad not in json.dumps(exc.value.to_public())
+
+
+def test_consistent_mapping_url_is_written_verbatim_without_normalization() -> None:
+    """通过的 URL 原样写入 src（含端口/query/路径大小写），不做归一化重写。"""
+    plan = make_confirmed_plan("sku-a")
+    url = "https://cdn.example.test:8443/Uploads/SKU-A/Hero.JPG?size=full&expires=1750000000"
+    mapping = media_mapping(plan, {"sku-a": (url,)})
+    doc = parse_payload(compose_paris_publish_payload(plan=plan, picture_mapping=mapping))
+    assert doc["variants"][0]["medias"] == [{"position": 1, "src": url}]
 
 
 def test_mapping_identity_drift_fails_closed() -> None:
@@ -735,9 +973,9 @@ def test_mapping_coverage_drift_fails_closed() -> None:
         channel_account_key=plan.channel_account_key,
         source_revision_id=plan.source_revision_id,
         pictures_by_sku={
-            "sku-a": ("PIC-a",),
-            "sku-b": ("PIC-b",),
-            "sku-zz": ("PIC-z",),
+            "sku-a": ("https://cdn.example.test/u/sku-a/hero.jpg",),
+            "sku-b": ("https://cdn.example.test/u/sku-b/hero.jpg",),
+            "sku-zz": ("https://cdn.example.test/u/sku-zz/hero.jpg",),
         },
     )
     with pytest.raises(InvalidStateError) as exc:
@@ -748,7 +986,7 @@ def test_mapping_coverage_drift_fails_closed() -> None:
         plan_id=plan.plan_id,
         channel_account_key=plan.channel_account_key,
         source_revision_id=plan.source_revision_id,
-        pictures_by_sku={"sku-a": ("PIC-a",)},
+        pictures_by_sku={"sku-a": ("https://cdn.example.test/u/sku-a/hero.jpg",)},
     )
     with pytest.raises(InvalidStateError) as exc:
         compose_paris_publish_payload(plan=plan, picture_mapping=partial)
