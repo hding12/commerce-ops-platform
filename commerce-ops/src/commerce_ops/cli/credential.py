@@ -20,7 +20,12 @@
   空输入、超限、非 bytes、损坏/未知/重复字段全部**复用 ``parse_document`` 严格
   校验**（UTF-8、任意层级重复键、字段白名单、schema/kind 漂移等，错误不回显
   正文/未知键原文），CLI 不复制任何 schema 规则。
-- **写语义委托**：``put`` 在授权后**显式 initialize** 安全凭证目录，再调用
+- **ref 语法预检（只读，不复制 regex）**：put/rotate 在授权后、读取 stdin /
+  initialize 之前先经 ``CredentialStore.inspect(ref)`` 做只读语法预检并丢弃结果
+  ——非法 ref 立即以 ``invalid_argument`` 失败（**不读 stdin、不 initialize、不创建
+  credentials 目录**）；合法 ref 的目录/存在性状态不影响后续写语义（put 仍显式
+  initialize，rotate 仍由 Store 判定未初始化/缺失）。
+- **写语义委托**：``put`` 在预检后**显式 initialize** 安全凭证目录，再调用
   ``CredentialStore.put``（已存在同内容幂等、异内容 ``conflict``）；``rotate``
   调用 ``CredentialStore.rotate``（缺失 ``not_found``），两者都不自行实现路径/
   schema/原子写/kind 逻辑。
@@ -190,6 +195,9 @@ def _handle_put(namespace: argparse.Namespace, context: CredentialCommandContext
     """``credential put``：以 stdin 文档创建凭证（显式 initialize 后委托 Store）。"""
     context.authorization.require_system_operator()
     ref = namespace.ref
+    # 只读语法预检（不复制 regex）：非法 ref 授权后立即失败，不读 stdin、不
+    # initialize、不创建 credentials 目录；合法 ref 时 inspect 只读、无副作用。
+    context.store.inspect(ref)
     document = _read_document(context)
     # put 是“创建”语义：显式 initialize 安全凭证目录后再委托 CredentialStore.put
     # （幂等；已存在同内容幂等成功、异内容 conflict——规则全部在 Store，不复制）。
@@ -203,10 +211,12 @@ def _handle_rotate(namespace: argparse.Namespace, context: CredentialCommandCont
     """``credential rotate``：以 stdin 文档轮换既有凭证（委托 ``Store.rotate``）。
 
     不自行 initialize（轮换对象必须已存在；未初始化/缺失由 Store 稳定报错），
-    不复制路径、schema、原子写或 kind 规则。
+    不复制路径、schema、原子写或 kind 规则；非法 ref 预检后不读 stdin。
     """
     context.authorization.require_system_operator()
     ref = namespace.ref
+    # 只读语法预检（同 put）：非法 ref 授权后立即失败，不读 stdin。
+    context.store.inspect(ref)
     document = _read_document(context)
     context.store.rotate(ref, document)
     _emit_metadata(context.store.inspect(ref))
@@ -381,9 +391,13 @@ def build_default_context(
 ) -> CredentialCommandContext:
     """真实默认上下文（供最终 registrar 接线；显式调用才解析 env / secrets 根）。
 
-    - 经 ``bootstrap.resolve_config``（显式 ``config`` 优先）解析环境，再经
-      ``DataPaths`` 取 realpath 后的 ``secrets_root``（不做任何创建/写入）；
-      **不打开 Web/Worker、不初始化数据根、不联网**。
+    - 经 ``bootstrap.resolve_config``（显式 ``config`` 优先）解析环境，再构造
+      ``DataPaths`` 做根边界校验（data_root / secrets_root 相同或相互嵌套即
+      fail-closed），**取词法 ``secrets_root`` 传给 ``CredentialStore``**：保留配置
+      路径中的 symlink 组件，使 Store 的路径链 symlink fail-closed（inspect 以
+      ``unsafe_symlink`` 表达、put/rotate fail-closed）可见可执行；**绝不传
+      realpath 解析结果**（那会消除 symlink，绕过 Store 的链校验）。不做任何
+      创建/写入；**不打开 Web/Worker、不初始化数据根、不联网**。
     - 授权门禁：真实 OS 用户/root 检查（``SystemOperatorAuthorization``，root 或
       部署服务用户放行，否则 fail-closed ``os_user_not_authorized``）。
     - stdin reader：默认有界读取 ``sys.stdin.buffer``（至多 64 KiB+1 字节）。
@@ -393,9 +407,9 @@ def build_default_context(
     from commerce_ops.infrastructure.paths import DataPaths
 
     runtime_config = config if config is not None else resolve_config()
-    secrets_root = DataPaths(runtime_config).real_secrets_root
+    paths = DataPaths(runtime_config)
     return CredentialCommandContext(
-        store=CredentialStore(secrets_root),
+        store=CredentialStore(paths.secrets_root),
         authorization=SystemOperatorAuthorization(),
         stdin_reader=read_stdin_bounded,
     )

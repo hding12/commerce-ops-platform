@@ -8,6 +8,9 @@ secrets/环境变量/正式运行态**、不修改 main.py/credential store）�
   错误 2；无 ACTION 输出子树帮助并成功（0）。
 - 授权先于一切：每个叶子最先调用注入的 ``require_system_operator``；未授权
   退出 3 且**不读取 stdin、不初始化目录、不访问 Store**。
+- ref 语法预检：put/rotate 在授权后先经 ``CredentialStore.inspect(ref)`` 做只读
+  语法预检（不复制 regex）；非法 ref 立即失败（退出 1），**不读 stdin、不
+  initialize、不创建 credentials 目录**。
 - 正文纪律：put/rotate 只经注入的有界 stdin reader 读取；空输入、超限
   （>64 KiB）、非 bytes、损坏/未知/重复字段、schema/kind 漂移全部复用
   ``parse_document`` 严格校验 → 退出 1，正文/未知键/secret 不回显，不产生
@@ -19,6 +22,9 @@ secrets/环境变量/正式运行态**、不修改 main.py/credential store）�
   内容 conflict 保留旧值）；rotate 只调用 ``CredentialStore.rotate``（不
   initialize；缺失 not_found；未初始化 not_initialized → 配置错误 3）；
   inspect 只读（不 initialize、不读 stdin）。
+- build_default_context：构造 ``DataPaths`` 做根边界校验后**传词法
+  secrets_root**（保留配置路径 symlink，使 Store 链 fail-closed 可见可执行），
+  绝不传 realpath 解析结果。
 - 错误映射：配置类 3 / 运行态 1 / 用法 2；未知异常只输出固定安全文案。
 - registrar 接线：``credential_command`` 返回冻结 ``Command`` 可直接注册进
   main Registrar 并经 ``main`` 正常分派；导入零 env/文件/网络副作用。
@@ -374,16 +380,34 @@ def test_put_supports_each_kind_via_document(tmp_path, capsys) -> None:
     assert stored.access_token == FAKE_ML_ACCESS
 
 
-def test_put_invalid_ref_never_echoes_ref(tmp_path, capsys) -> None:
+def test_put_invalid_ref_fails_before_stdin_initialize_or_directory(
+    tmp_path, capsys
+) -> None:
+    """非法 ref：授权后只做只读语法预检即失败——不读 stdin、不 initialize、
+    不创建 credentials 目录；错误不回显 ref。"""
     env = _env(tmp_path)
-    ctx = make_context(env, stdin_reader=FakeStdinReader(_ai_doc()))
+    reader = FakeStdinReader(_ai_doc())
+    ctx = make_context(env, stdin_reader=reader)
     assert run(["put", "bad ref/../x"], context=ctx) == 1
     captured = capsys.readouterr()
     assert "Traceback" not in captured.err
     assert "bad ref/../x" not in captured.err
-    # ref 校验发生在 Store.put 内（initialize 已幂等跑完）；无任何文件写入
-    assert env.calls == ["initialize", "put"]
-    assert os.listdir(env.credentials_dir) == []
+    assert reader.calls == 0  # 不读 stdin
+    assert env.calls == ["inspect"]  # 只做只读 ref 语法预检（Store 公共面）
+    assert not os.path.exists(env.credentials_dir)  # 未 initialize / 未创建目录
+
+
+def test_rotate_invalid_ref_fails_before_stdin(tmp_path, capsys) -> None:
+    """rotate 非法 ref：同样授权后立即失败，不读 stdin、不 initialize。"""
+    env = _env(tmp_path)
+    reader = FakeStdinReader(_ai_doc())
+    ctx = make_context(env, stdin_reader=reader)
+    assert run(["rotate", "bad ref/../x"], context=ctx) == 1
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert reader.calls == 0
+    assert env.calls == ["inspect"]
+    assert not os.path.exists(env.credentials_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -424,7 +448,7 @@ def test_put_rejects_invalid_documents_without_echo_or_side_effects(
         context=make_context(env, stdin_reader=FakeStdinReader(payload)),
     )
     assert code == 1, label
-    assert env.calls == [], label  # 校验失败在 initialize/put 之前
+    assert env.calls == ["inspect"], label  # 只做只读 ref 预检；正文校验失败在 initialize/put 之前
     assert not os.path.exists(env.credentials_dir), label
     captured = capsys.readouterr()
     assert captured.out == "", label
@@ -442,7 +466,7 @@ def test_put_rejects_non_bytes_stdin(tmp_path, capsys) -> None:
             context=make_context(env, stdin_reader=FakeStdinReader(bad)),
         )
         assert code == 1
-        assert env.calls == []
+        assert env.calls == ["inspect"]  # 只做只读 ref 预检；正文非 bytes 在 initialize 前失败
         captured = capsys.readouterr()
         assert "Traceback" not in captured.err
         assert "text-not-bytes" not in captured.err
@@ -474,8 +498,8 @@ def test_rotate_success_replaces_secret_and_outputs_metadata(
     assert payload["kind"] == CredentialKind.AI_API_KEY.value
     stored = env.read(REF_A)
     assert isinstance(stored, AICredential) and stored.api_key == FAKE_AI_B
-    # rotate 不自行 initialize：调用序列只有 rotate → inspect
-    assert env.calls == ["rotate", "inspect"]
+    # rotate 不自行 initialize：调用序列 = 只读 ref 预检 → rotate → 成功后 inspect
+    assert env.calls == ["inspect", "rotate", "inspect"]
     captured = _captured(capsys)
     assert REF_A not in captured
     assert FAKE_AI_B not in captured
@@ -511,7 +535,7 @@ def test_rotate_on_uninitialized_store_is_configuration_error(
         context=make_context(env, stdin_reader=FakeStdinReader(_ai_doc())),
     )
     assert code == 3  # 配置错误（store 未初始化，rotate 不自行 initialize）
-    assert env.calls == ["rotate"]
+    assert env.calls == ["inspect", "rotate"]  # 只读 ref 预检通过后才到 rotate 报错
     captured = capsys.readouterr()
     assert "Traceback" not in captured.err
 
@@ -741,6 +765,50 @@ def test_import_has_no_env_file_or_network_side_effect() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "OK" in proc.stdout
+
+
+def test_build_default_context_preserves_lexical_symlink_secrets_root(
+    tmp_path, capsys
+) -> None:
+    """返修回归：build_default_context 传**词法** secrets_root（symlink 组件保留），
+    绝不传 realpath 解析结果——Store 的路径链 symlink fail-closed 必须可见可执行
+    （inspect 报 unsafe_symlink、put 拒绝、目录不被创建）。"""
+    from commerce_ops.config import RuntimeConfig
+
+    data_root = str(tmp_path / "data")
+    target = tmp_path / "real-secrets"
+    target.mkdir()
+    os.chmod(target, 0o700)
+    link = tmp_path / "secrets-link"
+    link.symlink_to(target.name, target_is_directory=True)
+    lexical_secrets = str(link)
+    config = RuntimeConfig(data_root=data_root, secrets_root=lexical_secrets)
+    context = build_default_context(config=config)
+    # 词法路径被保留（symlink 组件仍可见；realpath 会把 "secrets-link" 消除）
+    assert context.store._secrets_root == os.path.normpath(lexical_secrets)
+    # inspect：只读，symlink 可见 → unsafe_symlink 表达（不抛）
+    meta = context.store.inspect("ref-a")
+    assert meta.exists is False
+    assert meta.permission_status is CredentialPermissionStatus.UNSAFE_SYMLINK
+    assert not os.path.exists(context.store._credentials_root)
+    # initialize fail-closed
+    with pytest.raises(ConfigurationError) as err:
+        context.store.initialize()
+    assert err.value.details["reason"] == "unsafe_symlink"
+    # CLI 面：inspect 输出 unsafe_symlink；put 在预检后 initialize fail-closed → 3
+    cli_ctx = CredentialCommandContext(
+        store=context.store,
+        authorization=FakeAuthorization(),
+        stdin_reader=FakeStdinReader(_ai_doc()),
+    )
+    assert run(["inspect", "ref-a"], context=cli_ctx) == 0
+    payload = _stdout_json(capsys)
+    assert payload["permission_status"] == CredentialPermissionStatus.UNSAFE_SYMLINK.value
+    assert payload["exists"] is False
+    assert run(["put", "ref-a"], context=cli_ctx) == 3
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert not os.path.exists(context.store._credentials_root)
 
 
 def test_build_default_context_resolves_only_when_called(
