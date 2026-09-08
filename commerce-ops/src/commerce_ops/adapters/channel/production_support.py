@@ -10,11 +10,14 @@
   **只读同义面**：不存在原样返回 None；返回**非 ``ChannelAccount``** 或返回
   账号的 ``channel_account_key`` 与请求键**漂移** → 稳定 ``CommerceOpsError``
   fail-closed；**不缓存、不读取凭证**。
-- ``CurrentPriceReader``：包装带 ``current(account, internal_sku)`` 的真实当前
-  售价只读仓库。公开 ``current_price(account, internal_sku)``：None 原样返回；
-  严格复核返回 ``ChannelPriceRecord`` 的 ``channel``/``channel_account_key``/
-  ``internal_sku`` 与请求账号、SKU 归属一致；坏类型 / 归属漂移 → 稳定
-  ``CommerceOpsError`` fail-closed。
+- ``CurrentPriceReader``：包装带 ``current(channel_account_key, internal_sku)``
+  的真实当前售价只读仓库（与 ``plan_checks.CurrentPricePort`` / 真实
+  ``SQLiteChannelPriceRepository`` 同签名）。公开
+  ``current_price(channel_account_key, internal_sku)``：None 原样返回；严格复核
+  返回 ``ChannelPriceRecord`` 的 ``channel_account_key`` 与 ``internal_sku`` 与
+  请求键一致（**不猜 channel**：窄面不携带账号/channel）；坏类型 / 归属漂移 →
+  稳定 ``CommerceOpsError`` fail-closed。本 Reader 直接 conform
+  ``plan_checks.CurrentPricePort``，可注入 ``ChannelPlanChecksService``。
 - ``ChannelAdapterRegistry``：构造时把 ``Channel`` / 字符串 key 经平台
   ``parse_channel`` **规范为唯一 ``Channel``**，逐项按 ``ChannelAdapter`` Protocol
   复核；重复规范 key 或非 ``ChannelAdapter`` 对象在**构造期拒绝**（fail-closed）。
@@ -187,15 +190,17 @@ class ChannelAccountSource(Protocol):
 
 @runtime_checkable
 class ChannelPriceSource(Protocol):
-    """当前正式售价只读仓库 Port（真实对象：组合提供的售价读取窄面）。
+    """当前正式售价只读仓库 Port（真实对象：组合提供的售价读取窄面，签名与
+    ``plan_checks.CurrentPricePort`` / ``SQLiteChannelPriceRepository.current``
+    对齐：``(channel_account_key, internal_sku)`` 均为**严格字符串键**）。
 
     ``ChannelPriceRecord`` 粒度为 ``(channel, channel_account_key, internal_sku,
-    CLP)``；本方法按 ``(account, internal_sku)`` 返回最近一次保存的正式售价记录
-    （无记录返回 None）。实现不做本地写。
+    CLP)``；本方法按 ``(channel_account_key, internal_sku)`` 返回最近一次保存的
+    正式售价记录（无记录返回 None）。实现不做本地写。
     """
 
     def current(
-        self, account: ChannelAccount, internal_sku: str
+        self, channel_account_key: str, internal_sku: str
     ) -> ChannelPriceRecord | None:
         """返回当前正式售价记录（无记录 None；归属漂移由 Reader 复核拒绝）。"""
 
@@ -280,14 +285,17 @@ _MSG_CURRENT_TYPE: Final[str] = _MSG_PRICE_TYPE
 
 
 class CurrentPriceReader:
-    """当前正式售价只读薄适配层（生产 Channel 组合）。
+    """当前正式售价只读薄适配层（生产 Channel 组合；``plan_checks.CurrentPricePort``
+    同构实现候选，可直接注入 ``ChannelPlanChecksService`` 的 ``prices``）。
 
-    包装真实售价仓库的 ``current(account, internal_sku)``；公开
-    ``current_price(account, internal_sku)``：None 原样返回；否则严格复核返回
-    ``ChannelPriceRecord`` 的 ``channel`` == ``account.channel``、
-    ``channel_account_key`` == ``account.channel_account_key``、
+    与真实冻结 Port / ``SQLiteChannelPriceRepository`` 对齐：售价键为**严格字符串**
+    ``channel_account_key`` + ``internal_sku``。包装真实售价仓库的
+    ``current(channel_account_key, internal_sku)``；公开
+    ``current_price(channel_account_key, internal_sku)``：None 原样返回；否则复核
+    返回 ``ChannelPriceRecord`` 的 ``channel_account_key`` == 请求键 与
     ``internal_sku`` == 请求 SKU；坏类型 / 归属漂移 → 稳定 ``CommerceOpsError``
-    fail-closed。不缓存、不读取凭证；每次调用至多读取一次注入仓库。
+    fail-closed。**窄面不携带 account/channel，故不猜 channel**（只按键复核
+    account key 与 SKU）。不缓存、不读取凭证；每次调用至多读取一次注入仓库。
     """
 
     __slots__ = ("_prices",)
@@ -297,26 +305,30 @@ class CurrentPriceReader:
         self._prices = prices
 
     def current_price(
-        self, account: ChannelAccount, internal_sku: str
+        self, channel_account_key: str, internal_sku: str
     ) -> ChannelPriceRecord | None:
-        """返回当前正式售价记录；无记录返回 None，归属漂移 fail-closed。"""
-        if not isinstance(account, ChannelAccount):
+        """返回 ``(channel_account_key, internal_sku)`` 的当前正式售价记录。
+
+        无记录返回 None；坏类型或 ``channel_account_key`` / ``internal_sku``
+        归属漂移 → 稳定 ``CommerceOpsError`` fail-closed（不猜 channel）。
+        """
+        if not isinstance(channel_account_key, str):
             raise _invalid(
-                "account", "invalid_account",
-                "account must be a ChannelAccount")
+                "channel_account_key", "invalid_key",
+                "channel_account_key must be a string")
         if not isinstance(internal_sku, str):
             raise _invalid(
                 "internal_sku", "invalid_sku", "internal_sku must be a string")
         value = _call(
-            self._prices.current, account, internal_sku, field="prices"
+            self._prices.current, channel_account_key, internal_sku,
+            field="prices",
         )
         if value is None:
             return None
         if not isinstance(value, ChannelPriceRecord):
             raise _state("prices", _REASON_PRICE_TYPE, _MSG_CURRENT_TYPE)
         if (
-            value.channel != account.channel
-            or value.channel_account_key != account.channel_account_key
+            value.channel_account_key != channel_account_key
             or value.internal_sku != internal_sku
         ):
             raise _state(
@@ -448,6 +460,9 @@ class ProductCoreHeroSelectionChecker:
             raise _invalid(
                 "hero_version_refs", _REASON_REFS_INVALID, _MSG_REFS_INVALID)
         member_count = len(members)
+        if member_count == 0:
+            # 正常 Plan 永非空；薄适配 fail-closed：不把「无 member」判为全通过。
+            return HeroCheckResult(ok=False)
         refs = list(hero_version_refs)
         if len(refs) == 1:
             chosen = [refs[0]] * member_count

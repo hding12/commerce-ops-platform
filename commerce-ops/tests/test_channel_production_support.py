@@ -7,9 +7,13 @@
 - ``ChannelAccountReader``：``get_account`` 与 ``account_for`` 为只读同义面；
   不存在返回 None；返回非 ``ChannelAccount`` 或 ``channel_account_key`` 身份漂移
   → fail-closed 稳定错误；依赖抛非稳定异常 → 稳定 ``InvalidStateError``（不回显）。
-- ``CurrentPriceReader``：``current_price(account, sku)`` None 原样返回；严格复核
-  返回 ``ChannelPriceRecord`` 的 channel / channel_account_key / internal_sku 与
-  请求账号 / SKU 归属一致；坏类型 / 任一归属漂移 → fail-closed。
+- ``CurrentPriceReader``：签名与真实冻结 Port / ``SQLiteChannelPriceRepository``
+  对齐（``current_price(channel_account_key, internal_sku)`` 严格字符串键，经
+  ``prices.current(channel_account_key, internal_sku)`` 调用，不传 account 对象）；
+  None 原样返回；严格复核返回 ``ChannelPriceRecord`` 的 channel_account_key /
+  internal_sku 与请求键一致（不猜 channel）；坏类型 / 归属漂移 → fail-closed。
+  另断言 conform ``plan_checks.CurrentPricePort`` 且可直接注入
+  ``ChannelPlanChecksService``（组合测试）。
 - ``ChannelAdapterRegistry``：``Channel``/字符串 key 规范为唯一 ``Channel``，逐项
   复核真实 ``ChannelAdapter`` Protocol；``adapter_for`` 只读返回、无注册 None、
   未知渠道 None/拒绝、重复规范 key 或错误 adapter 构造期拒绝；不动态导入/网络。
@@ -17,8 +21,9 @@
   每 member 以 SKU assignment 的 ``variant_id`` 检查 READY/ARCHIVED HeroVersion
   绑定，复核 assignment 的 SKU/variant_key/product_key 与 HeroVersion.product_key
   归属；缺绑定 → ok=False + 对应 missing_internal_skus；版本缺失 / DRAFT / ref 数
-  量无效 → ok=False 空缺失；仓库坏类型 / SKU/variant/product 漂移 / 依赖非稳定
-  异常 → fail-closed（不猜测 variant_key == variant_id）。
+  量无效 → ok=False 空缺失；**空 members 一律 ok=False（绝不虚判全通过）**；仓库
+  坏类型 / SKU/variant/product 漂移 / 依赖非稳定异常 → fail-closed（不猜测
+  variant_key == variant_id）。
 
 全部使用内存 fake 与显式构造的平台 DTO；不导入 / 不读取正式运行态、workspace、
 secrets、state、日志、.env、凭证；不访问网络；只提交 allowlist 文件。
@@ -207,15 +212,16 @@ class FakeAccountStore:
 
 
 class FakePriceStore:
-    """conform ``ChannelPriceSource``：按 (account, sku) 返回可配置记录。"""
+    """conform ``ChannelPriceSource``：按 (channel_account_key, sku) 返回可配置
+    记录（与真实冻结 Port / ``SQLiteChannelPriceRepository`` 精确同签名）。"""
 
     def __init__(self, fn: Any) -> None:
         self.fn = fn
-        self.calls: list[tuple[Any, str]] = []
+        self.calls: list[tuple[str, str]] = []
 
-    def current(self, account: Any, internal_sku: str) -> Any:
-        self.calls.append((account, internal_sku))
-        return self.fn(account, internal_sku)
+    def current(self, channel_account_key: str, internal_sku: str) -> Any:
+        self.calls.append((channel_account_key, internal_sku))
+        return self.fn(channel_account_key, internal_sku)
 
 
 class FakeHeroStore:
@@ -322,53 +328,86 @@ class TestCurrentPriceReader:
     def _reader(self, fn: Any) -> CurrentPriceReader:
         return CurrentPriceReader(prices=FakePriceStore(fn))
 
-    def test_happy_returns_matching_record(self) -> None:
+    def test_happy_returns_matching_record_and_passes_string_keys(self) -> None:
         rec = price_record()
-        reader = self._reader(lambda a, s: rec)
-        acc = account()
-        assert reader.current_price(acc, CATALOG_SKU_1) is rec
+        store = FakePriceStore(lambda k, s: rec)
+        reader = CurrentPriceReader(prices=store)
+        # 键严格为字符串 channel_account_key + internal_sku（不传 account 对象）。
+        assert reader.current_price(ACCOUNT_KEY, CATALOG_SKU_1) is rec
+        assert store.calls == [(ACCOUNT_KEY, CATALOG_SKU_1)]
+        # 复核只按键：返回记录的 channel_account_key / internal_sku 必须匹配。
+        assert reader.current_price(ACCOUNT_KEY, CATALOG_SKU_1) is rec
 
     def test_none_returned_as_is(self) -> None:
-        reader = self._reader(lambda a, s: None)
-        assert reader.current_price(account(), CATALOG_SKU_1) is None
+        reader = self._reader(lambda k, s: None)
+        assert reader.current_price(ACCOUNT_KEY, CATALOG_SKU_1) is None
 
     def test_non_price_record_fail_closed(self) -> None:
-        reader = self._reader(lambda a, s: "junk")
+        reader = self._reader(lambda k, s: "junk")
         with pytest.raises(InvalidStateError) as exc:
-            reader.current_price(account(), CATALOG_SKU_1)
+            reader.current_price(ACCOUNT_KEY, CATALOG_SKU_1)
         assert exc.value.details == {"field": "prices", "reason": "price_invalid_type"}
 
     def test_price_sku_drift_fail_closed(self) -> None:
         rec = price_record(internal_sku="OTHER-SKU")
-        reader = self._reader(lambda a, s: rec)
+        reader = self._reader(lambda k, s: rec)
         with pytest.raises(InvalidStateError) as exc:
-            reader.current_price(account(), CATALOG_SKU_1)
-        assert exc.value.details == {"field": "prices", "reason": "price_identity_drift"}
-
-    def test_price_channel_drift_fail_closed(self) -> None:
-        rec = price_record(channel=Channel.PARIS)
-        reader = self._reader(lambda a, s: rec)
-        with pytest.raises(InvalidStateError) as exc:
-            reader.current_price(account(), CATALOG_SKU_1)
+            reader.current_price(ACCOUNT_KEY, CATALOG_SKU_1)
         assert exc.value.details == {"field": "prices", "reason": "price_identity_drift"}
 
     def test_price_account_key_drift_fail_closed(self) -> None:
         rec = price_record(account_key="another-account")
-        reader = self._reader(lambda a, s: rec)
+        reader = self._reader(lambda k, s: rec)
         with pytest.raises(InvalidStateError) as exc:
-            reader.current_price(account(), CATALOG_SKU_1)
+            reader.current_price(ACCOUNT_KEY, CATALOG_SKU_1)
         assert exc.value.details == {"field": "prices", "reason": "price_identity_drift"}
 
-    def test_invalid_account_or_sku_argument(self) -> None:
-        reader = self._reader(lambda a, s: None)
+    def test_invalid_key_or_sku_argument(self) -> None:
+        reader = self._reader(lambda k, s: None)
         with pytest.raises(InvalidArgumentError):
-            reader.current_price("not-an-account", CATALOG_SKU_1)  # type: ignore[arg-type]
+            reader.current_price(123, CATALOG_SKU_1)  # type: ignore[arg-type]
         with pytest.raises(InvalidArgumentError):
-            reader.current_price(account(), 42)  # type: ignore[arg-type]
+            reader.current_price(ACCOUNT_KEY, 42)  # type: ignore[arg-type]
 
     def test_missing_method_dependency_rejected(self) -> None:
         with pytest.raises(InvalidArgumentError):
             CurrentPriceReader(prices=object())  # type: ignore[arg-type]
+
+    def test_conforms_current_price_port_and_injects_into_plan_checks(self) -> None:
+        # CurrentPriceReader 结构兼容 plan_checks.CurrentPricePort，可直接作为
+        # ChannelPlanChecksService 的 prices 依赖（构造校验通过即证明可注入）。
+        from commerce_ops.application.channel.plan_checks import (
+            ChannelPlanChecksService,
+            CurrentPricePort,
+        )
+
+        reader = CurrentPriceReader(prices=FakePriceStore(lambda k, s: price_record()))
+        assert isinstance(reader, CurrentPricePort)
+
+        class _AccountPortStub:
+            def get_account(self, channel_account_key: str) -> Any:
+                return None
+
+        class _HeroPortStub:
+            def check_members(self, members: Any, hero_version_refs: Any) -> HeroCheckResult:
+                return HeroCheckResult(ok=True)
+
+        class _InventoryPortStub:
+            def check_available_units(self, internal_sku: str) -> Any:
+                return None
+
+        class _ResolverStub:
+            def adapter_for(self, channel: Any) -> Any:
+                return None
+
+        service = ChannelPlanChecksService(
+            accounts=_AccountPortStub(),
+            prices=reader,
+            heroes=_HeroPortStub(),
+            inventory=_InventoryPortStub(),
+            resolver=_ResolverStub(),
+        )
+        assert service is not None
 
 
 # ===================================================================
@@ -573,6 +612,15 @@ class TestProductCoreHeroSelectionChecker:
         # 空 refs / 数量非 1 也非 members 数 → 无法确定归属。
         for refs in ([], ["h1", "h2", "h3"]):
             result = checker.check_members(members, refs)
+            assert result.ok is False
+            assert result.missing_internal_skus == ()
+
+    def test_empty_members_never_ok(self) -> None:
+        # 正常 Plan 永非空；薄适配 fail-closed：空 members（无论 refs 数量）
+        # 一律 ok=False 空缺失，绝不把「无 member」判为全通过。
+        checker = _checker(FakeSkuStore({}), FakeHeroStore({}))
+        for refs in ([], ["h1"]):
+            result = checker.check_members([], refs)
             assert result.ok is False
             assert result.missing_internal_skus == ()
 
