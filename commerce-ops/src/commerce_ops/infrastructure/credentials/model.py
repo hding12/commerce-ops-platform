@@ -1,27 +1,38 @@
-"""Credentials 数据模型与文档编解码（kind 白名单与 schema 冻结）。
+"""Credentials 数据模型与文档编解码（S7-01 合同 §2.2）。
 
-凭证文档 = ``secrets_root/credentials/<ref>.json`` 中的**单个 JSON object**，字段
-集合严格按 kind 白名单冻结：
+凭证文档 = ``secrets_root/credentials/<ref>.json`` 中的**单个 JSON object**，
+公共外壳与嵌套 secret 字段集合按合同严格固定：
 
-- 公共字段：``schema``（固定 ``CREDENTIAL_SCHEMA`` = ``commerce-ops.credential.v1``）
-  与 ``kind``（固定三种 kind 之一）。
-- kind = ``ai``：只允许 ``schema``/``kind``/``api_key``（AI Provider Bearer key）。
-- kind = ``mercado``：只允许 ``schema``/``kind``/``access_token``（必填）、
-  ``refresh_token``/``expires_at``（可选，均为非敏感空位不写）。
-- kind = ``paris``：只允许 ``schema``/``kind``/``api_key``。
+.. code-block:: json
+
+   {
+     "schema_version": 1,
+     "kind": "ai_api_key | mercado_libre_oauth | paris_api",
+     "secret": { ... }
+   }
+
+- 顶层只允许 ``schema_version``（整型 == ``CREDENTIAL_SCHEMA_VERSION`` 1）、
+  ``kind`` 与 ``secret``（object）；任何其它键一律未知键拒绝。
+- ``secret`` 字段集合按 kind 严格固定：
+  - ``ai_api_key``：``api_key``。
+  - ``mercado_libre_oauth``：``access_token``（必填），可选 ``refresh_token``、
+    ``expires_at``（ISO-8601 带时区）、``client_id``、``client_secret``。
+  - ``paris_api``：``public_api_key``（必填），可选 ``pim_bff_api_key``。
+  - ``base_url``/``seller_id``/site/country 等非敏感配置不属于凭证文件（存
+    Channel Account ``config_profile``），不得写入 secret。
 
 约束与不变量：
 
-- 解析/解码（decode）：拒绝非 UTF-8、顶层非 object、任意层级重复键、非有限数值
-  常量、未知键、缺失必填键、schema/kind 值漂移以及 secret 字段类型/内容漂移。
-  内部以 ``_InvalidDocument``（携带稳定 reason token）失败，由存储层统一映射为
-  稳定 ConfigurationError；公开错误**不回显 ref/路径/secret**。
-- 编码（encode）：只接受三个不可变 DTO 实例之一，输出确定性规范 JSON
-  （``sort_keys`` + 紧凑分隔符 + UTF-8），同对象必同字节。
-- 三个 DTO 全部不可变；secret 字段 ``repr=False``，repr 不泄漏 secret；错误
-  message/details 语言中性。
-- ``expires_at`` 为 tz-aware datetime，编码为 UTC ISO-8601；仅作**显式过期**
-  判定依据，不参与其它语义。
+- 读取/解码：拒绝非 UTF-8、顶层非 object、**任意层级**重复键与非有限数值常量、
+  未知/缺失键、``schema_version``/``kind`` 值漂移、secret 非 object、以及字段
+  空值/控制字符/类型漂移。内部以 ``_InvalidDocument``（携带稳定 reason）失败，
+  由存储层映射为稳定 ConfigurationError；公开错误不回显 ref/路径/secret/正文。
+- 编码：只接受三个不可变 DTO 之一，输出确定性规范 JSON（``sort_keys`` + 紧凑
+  分隔符 + UTF-8），同对象必同字节；None 可选字段不写入。
+- 三个 DTO 不可变且 secret 字段 ``repr=False``；``expires_at`` 为 UTC aware
+  datetime。Mercado Resolver 只按“未明确过期”返回 access_token，不做刷新。
+- ``CredentialMetadata`` 是 inspect 的非敏感输出：ref 脱敏指纹（SHA-256 截断）、
+  存在性、kind、schema、权限状态与更新时间；不含原 ref/路径/secret 值。
 """
 
 from __future__ import annotations
@@ -54,28 +65,34 @@ from ._common import (
     mapping_reason,
 )
 
-#: 凭证文档 schema 标识（冻结；变更须 Codex 审核并显式引入新 schema 版本）。
-CREDENTIAL_SCHEMA: Final[str] = "commerce-ops.credential.v1"
+#: 文档 schema_version（合同 §2.2 冻结整型标识）。
+CREDENTIAL_SCHEMA_VERSION: Final[int] = 1
+
+#: 顶层外壳允许的键（冻结；新增须 Codex 审核）。
+_TOP_LEVEL_FIELDS = frozenset({"schema_version", "kind", "secret"})
 
 
 class CredentialKind(StrEnum):
-    """凭证 kind（冻结白名单：只允许这三种）。"""
+    """凭证 kind（合同 §2.2 冻结白名单）。"""
 
-    AI = "ai"
-    MERCADO = "mercado"
-    PARIS = "paris"
+    AI_API_KEY = "ai_api_key"
+    MERCADO_LIBRE_OAUTH = "mercado_libre_oauth"
+    PARIS_API = "paris_api"
 
 
-# kind → (必填字段, 可选字段)（字段名冻结；新增须 Codex 审核）。
-_REQUIRED_FIELDS: dict[CredentialKind, frozenset[str]] = {
-    CredentialKind.AI: frozenset({"schema", "kind", "api_key"}),
-    CredentialKind.MERCADO: frozenset({"schema", "kind", "access_token"}),
-    CredentialKind.PARIS: frozenset({"schema", "kind", "api_key"}),
+#: kind → secret 必填字段（冻结）。
+_SECRET_REQUIRED: dict[CredentialKind, frozenset[str]] = {
+    CredentialKind.AI_API_KEY: frozenset({"api_key"}),
+    CredentialKind.MERCADO_LIBRE_OAUTH: frozenset({"access_token"}),
+    CredentialKind.PARIS_API: frozenset({"public_api_key"}),
 }
-_OPTIONAL_FIELDS: dict[CredentialKind, frozenset[str]] = {
-    CredentialKind.AI: frozenset(),
-    CredentialKind.MERCADO: frozenset({"refresh_token", "expires_at"}),
-    CredentialKind.PARIS: frozenset(),
+#: kind → secret 可选字段（冻结）。
+_SECRET_OPTIONAL: dict[CredentialKind, frozenset[str]] = {
+    CredentialKind.AI_API_KEY: frozenset(),
+    CredentialKind.MERCADO_LIBRE_OAUTH: frozenset(
+        {"refresh_token", "expires_at", "client_id", "client_secret"}
+    ),
+    CredentialKind.PARIS_API: frozenset({"pim_bff_api_key"}),
 }
 
 
@@ -98,6 +115,7 @@ def _reject_constant(_: str) -> Any:
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """任意层级重复键一律拒绝（json.loads 对每个嵌套 object 调用本 hook）。"""
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
@@ -139,11 +157,11 @@ def _ensure_datetime(value: object, *, field: str) -> _dt.datetime | None:
     try:
         return parse_iso_datetime_value(value, field=field)
     except InvalidArgumentError as exc:
-        _fail(mapping_reason(exc) or REASON_INVALID_DATETIME, field=field)
+        _fail(mapping_reason(exc), field=field)
 
 
 def _ensure_secret_string(value: object, *, field: str) -> str:
-    """把文档中的 secret 字段值清洗为 str；内容/类型漂移 → 稳定 reason。"""
+    """把文档 secret 字段值清洗为 str；空值/控制字符/类型/长度漂移 → 稳定 reason。"""
     if not isinstance(value, str):
         _fail(REASON_INVALID_TYPE, field=field)
     if not value:
@@ -159,81 +177,120 @@ def _ensure_secret_string(value: object, *, field: str) -> str:
 def decode_document(content: bytes) -> "AICredential | MercadoToken | ParisCredential":
     """把凭证文件字节解析为不可变 DTO；任何漂移以 ``_InvalidDocument`` 失败。
 
-    只做语义校验：不要求规范序列化形态（允许键序/空白差异），但字段集合、
-    schema/kind 值与字段类型/内容必须与冻结白名单完全一致。
+    只做语义校验：不要求规范序列化形态（允许键序/空白差异），但顶层外壳、
+    schema_version/kind 值、secret 字段集合与字段类型/内容必须与合同完全一致。
     """
     data = _decode_strict_object(content)
-    schema_value = data.get("schema")
-    if schema_value != CREDENTIAL_SCHEMA:
-        _fail(REASON_UNKNOWN_SCHEMA, field="schema")
-    kind = _require_kind_value(data.get("kind"))
-    required = _REQUIRED_FIELDS[kind]
-    optional = _OPTIONAL_FIELDS[kind]
-    allowed = required | optional
-    unknown = set(data) - allowed
+    unknown = set(data) - _TOP_LEVEL_FIELDS
     if unknown:
         _fail(REASON_UNKNOWN_FIELD, field=sorted(unknown)[0])
-    missing = required - set(data)
+    missing = _TOP_LEVEL_FIELDS - set(data)
     if missing:
         _fail(REASON_MISSING_FIELD, field=sorted(missing)[0])
-    if kind is CredentialKind.AI:
-        api_key = _ensure_secret_string(data["api_key"], field="api_key")
-        return AICredential(api_key=api_key)
-    if kind is CredentialKind.PARIS:
-        api_key = _ensure_secret_string(data["api_key"], field="api_key")
-        return ParisCredential(api_key=api_key)
-    access_token = _ensure_secret_string(data["access_token"], field="access_token")
-    refresh_value = data.get("refresh_token")
-    refresh_token = None if refresh_value is None else _ensure_secret_string(
-        refresh_value, field="refresh_token"
-    )
-    expires_at = _ensure_datetime(data.get("expires_at"), field="expires_at")
+    schema_value = data["schema_version"]
+    if not isinstance(schema_value, int) or isinstance(schema_value, bool):
+        _fail(REASON_INVALID_TYPE, field="schema_version")
+    if schema_value != CREDENTIAL_SCHEMA_VERSION:
+        _fail(REASON_UNKNOWN_SCHEMA, field="schema_version")
+    kind = _require_kind_value(data.get("kind"))
+    secret = data.get("secret")
+    if not isinstance(secret, dict):
+        _fail(REASON_INVALID_TYPE, field="secret")
+    required = _SECRET_REQUIRED[kind]
+    optional = _SECRET_OPTIONAL[kind]
+    allowed = required | optional
+    secret_unknown = set(secret) - allowed
+    if secret_unknown:
+        _fail(REASON_UNKNOWN_FIELD, field=sorted(secret_unknown)[0])
+    secret_missing = required - set(secret)
+    if secret_missing:
+        _fail(REASON_MISSING_FIELD, field=sorted(secret_missing)[0])
+    if kind is CredentialKind.AI_API_KEY:
+        return AICredential(api_key=_ensure_secret_string(secret["api_key"], field="api_key"))
+    if kind is CredentialKind.PARIS_API:
+        pim = secret.get("pim_bff_api_key")
+        return ParisCredential(
+            public_api_key=_ensure_secret_string(secret["public_api_key"], field="public_api_key"),
+            pim_bff_api_key=None
+            if pim is None
+            else _ensure_secret_string(pim, field="pim_bff_api_key"),
+        )
+    access_token = _ensure_secret_string(secret["access_token"], field="access_token")
+    refresh_token = _optional_secret(secret, "refresh_token")
+    client_id = _optional_secret(secret, "client_id")
+    client_secret = _optional_secret(secret, "client_secret")
+    expires_at = _ensure_datetime(secret.get("expires_at"), field="expires_at")
     return MercadoToken(
         access_token=access_token,
         refresh_token=refresh_token,
         expires_at=expires_at,
+        client_id=client_id,
+        client_secret=client_secret,
     )
 
 
-def encode_document(
-    credential: "AICredential | MercadoToken | ParisCredential",
-) -> bytes:
+def _optional_secret(data: dict[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    return None if value is None else _ensure_secret_string(value, field=key)
+
+
+def encode_document(credential: "AICredential | MercadoToken | ParisCredential") -> bytes:
     """把已解析 DTO 编码为确定性规范 JSON 字节（存储唯一形态）。"""
-    document = _document_mapping(credential)
-    return json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return json.dumps(_document_mapping(credential), sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
 
 
 def _document_mapping(
     credential: "AICredential | MercadoToken | ParisCredential",
-) -> dict[str, str]:
-    """DTO → 冻结字段字典（None 可选字段不写入文档）。"""
+) -> dict[str, object]:
+    """DTO → 合同外壳字典（None 可选字段不写入 secret）。"""
     if isinstance(credential, AICredential):
-        return {"schema": CREDENTIAL_SCHEMA, "kind": CredentialKind.AI.value, "api_key": credential.api_key}
-    if isinstance(credential, ParisCredential):
-        return {"schema": CREDENTIAL_SCHEMA, "kind": CredentialKind.PARIS.value, "api_key": credential.api_key}
-    if isinstance(credential, MercadoToken):
-        document: dict[str, str] = {
-            "schema": CREDENTIAL_SCHEMA,
-            "kind": CredentialKind.MERCADO.value,
-            "access_token": credential.access_token,
+        return {
+            "schema_version": CREDENTIAL_SCHEMA_VERSION,
+            "kind": CredentialKind.AI_API_KEY.value,
+            "secret": {"api_key": credential.api_key},
         }
+    if isinstance(credential, ParisCredential):
+        secret: dict[str, str] = {"public_api_key": credential.public_api_key}
+        if credential.pim_bff_api_key is not None:
+            secret["pim_bff_api_key"] = credential.pim_bff_api_key
+        return {
+            "schema_version": CREDENTIAL_SCHEMA_VERSION,
+            "kind": CredentialKind.PARIS_API.value,
+            "secret": secret,
+        }
+    if isinstance(credential, MercadoToken):
+        secret = {"access_token": credential.access_token}
         if credential.refresh_token is not None:
-            document["refresh_token"] = credential.refresh_token
+            secret["refresh_token"] = credential.refresh_token
         if credential.expires_at is not None:
-            document["expires_at"] = format_iso_datetime(credential.expires_at)
-        return document
+            secret["expires_at"] = format_iso_datetime(credential.expires_at)
+        if credential.client_id is not None:
+            secret["client_id"] = credential.client_id
+        if credential.client_secret is not None:
+            secret["client_secret"] = credential.client_secret
+        return {
+            "schema_version": CREDENTIAL_SCHEMA_VERSION,
+            "kind": CredentialKind.MERCADO_LIBRE_OAUTH.value,
+            "secret": secret,
+        }
     raise TypeError("credential must be an AICredential, MercadoToken or ParisCredential")
 
 
 def kind_of(credential: object) -> CredentialKind:
     """返回已解析 DTO 的 kind；未知类型抛 TypeError（编程错误）。"""
     if isinstance(credential, AICredential):
-        return CredentialKind.AI
+        return CredentialKind.AI_API_KEY
     if isinstance(credential, MercadoToken):
-        return CredentialKind.MERCADO
+        return CredentialKind.MERCADO_LIBRE_OAUTH
     if isinstance(credential, ParisCredential):
-        return CredentialKind.PARIS
+        return CredentialKind.PARIS_API
     raise TypeError("credential must be an AICredential, MercadoToken or ParisCredential")
+
+
+def _secret_field(value: object, *, field: str) -> str:
+    return clean_secret_value(value, field=field)
 
 
 # ---------------------------------------------------------------------------
@@ -243,44 +300,49 @@ def kind_of(credential: object) -> CredentialKind:
 
 @dataclass(frozen=True, slots=True)
 class AICredential:
-    """kind=``ai`` 凭证：AI Provider 的 Bearer API key。
+    """kind=``ai_api_key`` 凭证：AI Provider 的 Bearer API key。
 
-    只含一个 secret 字段 ``api_key``；构造即做完整校验（str、非空、
-    ≤4096 字符、不含空白/控制字符）。对应公开解析接口 ``resolve(ref)``。
+    对应公开解析接口 ``resolve(ref)``。只含一个 secret 字段 ``api_key``。
     """
 
     api_key: str = field(repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "api_key", clean_secret_value(self.api_key, field="api_key"))
+        object.__setattr__(self, "api_key", _secret_field(self.api_key, field="api_key"))
 
     @property
     def kind(self) -> CredentialKind:
-        return CredentialKind.AI
+        return CredentialKind.AI_API_KEY
 
 
 @dataclass(frozen=True, slots=True)
 class MercadoToken:
-    """kind=``mercado`` 凭证（Mercado Libre OAuth token 窄 DTO）。
+    """kind=``mercado_libre_oauth`` 凭证（Mercado OAuth 窄 DTO）。
 
-    ``access_token`` 必填；``refresh_token`` 与 ``expires_at`` 可选
-    （``expires_at`` 为 tz-aware datetime，缺失表示无显式过期语义）。
-    对应公开解析接口 ``token_for(ref)``。
+    ``access_token`` 必填；``refresh_token``/``expires_at``/``client_id``/
+    ``client_secret`` 可选（``expires_at`` 为 tz-aware datetime）。Resolve 侧
+    只返回未明确过期的 access_token；本 DTO 不承担刷新语义。
     """
 
     access_token: str = field(repr=False)
     refresh_token: str | None = field(default=None, repr=False)
     expires_at: _dt.datetime | None = None
+    client_id: str | None = field(default=None, repr=False)
+    client_secret: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(
-            self, "access_token", clean_secret_value(self.access_token, field="access_token")
+            self, "access_token", _secret_field(self.access_token, field="access_token")
         )
         if self.refresh_token is not None:
             object.__setattr__(
-                self,
-                "refresh_token",
-                clean_secret_value(self.refresh_token, field="refresh_token"),
+                self, "refresh_token", _secret_field(self.refresh_token, field="refresh_token")
+            )
+        if self.client_id is not None:
+            object.__setattr__(self, "client_id", _secret_field(self.client_id, field="client_id"))
+        if self.client_secret is not None:
+            object.__setattr__(
+                self, "client_secret", _secret_field(self.client_secret, field="client_secret")
             )
         if self.expires_at is not None:
             if not isinstance(self.expires_at, _dt.datetime):
@@ -297,47 +359,89 @@ class MercadoToken:
 
     @property
     def kind(self) -> CredentialKind:
-        return CredentialKind.MERCADO
+        return CredentialKind.MERCADO_LIBRE_OAUTH
 
 
 @dataclass(frozen=True, slots=True)
 class ParisCredential:
-    """kind=``paris`` 凭证（Paris API key 窄 DTO）。
+    """kind=``paris_api`` 凭证（Paris API key 窄 DTO）。
 
-    只含一个 secret 字段 ``api_key``；对应公开解析接口 ``paris_credentials_for(ref)``。
+    ``public_api_key`` 必填；``pim_bff_api_key`` 可选——两者在 DTO 中分字段
+    表达，调用方/装配方可区分 Public API 与 PIM BFF 两套 key。
     """
 
-    api_key: str = field(repr=False)
+    public_api_key: str = field(repr=False)
+    pim_bff_api_key: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "api_key", clean_secret_value(self.api_key, field="api_key"))
+        object.__setattr__(
+            self,
+            "public_api_key",
+            _secret_field(self.public_api_key, field="public_api_key"),
+        )
+        if self.pim_bff_api_key is not None:
+            object.__setattr__(
+                self,
+                "pim_bff_api_key",
+                _secret_field(self.pim_bff_api_key, field="pim_bff_api_key"),
+            )
 
     @property
     def kind(self) -> CredentialKind:
-        return CredentialKind.PARIS
+        return CredentialKind.PARIS_API
 
 
 CredentialDocument = AICredential | MercadoToken | ParisCredential
 
 
-@dataclass(frozen=True, slots=True)
-class CredentialMetadata:
-    """inspect 的非敏感 metadata（不含 secret、不含 ref、不含路径）。
+class CredentialPermissionStatus(StrEnum):
+    """inspect 权限状态稳定 token（冻结；新增须 Codex 审核）。
 
-    ``modified_at`` 为 tz-aware datetime（来自文件 mtime）。公开序列化安全。
+    ``OK`` 表示凭证路径（目录/文件）属主与权限合规；其余 token 精确对应
+    fail-closed 拒绝原因，供运维 inspect 直接展示。
     """
 
-    kind: CredentialKind
-    schema: str
-    byte_size: int
-    modified_at: _dt.datetime
+    OK = "ok"
+    NOT_INITIALIZED = "not_initialized"
+    NOT_A_DIRECTORY = "not_a_directory"
+    NOT_A_REGULAR_FILE = "not_a_regular_file"
+    UNSAFE_SYMLINK = "unsafe_symlink"
+    UNSAFE_OWNER = "unsafe_owner"
+    UNSAFE_PERMISSIONS = "unsafe_permissions"
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialMetadata:
+    """inspect 的非敏感 metadata（S7-01 合同 §2.3）。
+
+    只含：脱敏 ref 指纹（SHA-256 截断，确定性）、存在性、kind、schema
+    （即文档 ``schema_version`` 值）、权限状态与更新时间；**不含**原 ref、解析
+    路径或任何 secret 值。文件存在但损坏/过大/不安全时 kind/schema 为 None，
+    由 permission_status 表达原因；文件缺失时 exists=False。
+    """
+
+    ref_fingerprint: str
+    exists: bool
+    kind: CredentialKind | None
+    schema_version: int | None
+    permission_status: CredentialPermissionStatus
+    updated_at: _dt.datetime | None
+
+    @property
+    def schema(self) -> int | None:
+        """schema 别名：与 ``schema_version`` 同值（即文档 schema_version）。"""
+        return self.schema_version
 
     def __post_init__(self) -> None:
-        if not isinstance(self.kind, CredentialKind):
-            raise TypeError("kind must be a CredentialKind member")
-        if not isinstance(self.schema, str) or not self.schema:
-            raise ValueError("schema must be a non-empty string")
-        if not isinstance(self.byte_size, int) or self.byte_size < 0:
-            raise ValueError("byte_size must be a non-negative int")
-        if not isinstance(self.modified_at, _dt.datetime):
-            raise TypeError("modified_at must be a datetime")
+        if not isinstance(self.ref_fingerprint, str) or not self.ref_fingerprint:
+            raise ValueError("ref_fingerprint must be a non-empty string")
+        if not isinstance(self.exists, bool):
+            raise TypeError("exists must be a bool")
+        if self.kind is not None and not isinstance(self.kind, CredentialKind):
+            raise TypeError("kind must be a CredentialKind member or None")
+        if self.schema_version is not None and self.schema_version != CREDENTIAL_SCHEMA_VERSION:
+            raise ValueError("schema_version must equal the frozen schema version or be None")
+        if not isinstance(self.permission_status, CredentialPermissionStatus):
+            raise TypeError("permission_status must be a CredentialPermissionStatus member")
+        if self.updated_at is not None and not isinstance(self.updated_at, _dt.datetime):
+            raise TypeError("updated_at must be a datetime or None")

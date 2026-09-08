@@ -1,19 +1,23 @@
 """公开 FileCredentialResolver 与三个窄接口（AI / Mercado TokenProvider / Paris）。
 
-``FileCredentialResolver`` 是读取侧统一公开解析器，**同时满足**三个窄接口：
+``FileCredentialResolver`` 是读取侧统一公开解析器，**同时满足**三个窄接口（合同
+§2.2/§2.3）：
 
-- ``resolve(credential_ref) -> str``：kind=``ai`` 凭证的 Bearer API key
+- ``resolve(credential_ref) -> str``：kind=``ai_api_key`` 凭证的 Bearer API key
   （结构化满足 ``application.ai.contracts.CredentialResolver`` Provider 侧 Port；
   LM Studio 无 ``credential_ref`` 时不调用本 Port）。
-- ``token_for(credential_ref) -> MercadoToken``：kind=``mercado`` OAuth token 窄
-  DTO（实现 ``MercadoTokenProvider``）。
-- ``paris_credentials_for(credential_ref) -> ParisCredential``：kind=``paris``
-  API key 窄 DTO（实现 ``ParisCredentialResolver``）。
+- ``token_for(credential_ref) -> MercadoToken``：kind=``mercado_libre_oauth``
+  OAuth token 窄 DTO（实现 ``MercadoTokenProvider``）；只返回未明确过期的
+  access_token，不做刷新。
+- ``paris_credentials_for(credential_ref) -> ParisCredential``：kind=``paris_api``
+  窄 DTO（实现 ``ParisCredentialResolver``），DTO 分别承载 ``public_api_key``
+  与可选 ``pim_bff_api_key``，装配方可区分两套 key。
 
 失败语义（全部 fail-closed，稳定 ``configuration_error``，**不回显 ref/路径/
-secret**，只含固定 message 与稳定 reason token）：
+secret/正文**，只含固定 message 与稳定 reason token）：
 
-- 未初始化 / 目录或路径链不安全 / 文件损坏 / 解析漂移：透传 Store 的稳定原因。
+- 未初始化 / 目录或路径链不安全 / 权限过宽 / 文件损坏 / 解析漂移：透传 Store
+  的稳定原因。
 - ref 不存在（缺失）：``missing``。
 - 文档 kind 与窄接口要求的 kind 错配：``kind_mismatch``（details 只含稳定 kind
   token）。
@@ -88,16 +92,20 @@ class FileCredentialResolver:
     # ------------------------------------------------------------ AI 窄接口
 
     def resolve(self, credential_ref: str) -> str:
-        """kind=ai：返回 Bearer API key 字符串。"""
-        document = self._resolve_document(credential_ref, expected=CredentialKind.AI)
+        """kind=ai_api_key：返回 Bearer API key 字符串。"""
+        document = self._resolve_document(
+            credential_ref, expected=CredentialKind.AI_API_KEY
+        )
         assert isinstance(document, AICredential)
         return document.api_key
 
     # ------------------------------------------------------------ Mercado TokenProvider
 
     def token_for(self, credential_ref: str) -> MercadoToken:
-        """kind=mercado：返回 MercadoToken 窄 DTO；明确过期抛配置错误。"""
-        document = self._resolve_document(credential_ref, expected=CredentialKind.MERCADO)
+        """kind=mercado_libre_oauth：返回 MercadoToken 窄 DTO；明确过期抛配置错误。"""
+        document = self._resolve_document(
+            credential_ref, expected=CredentialKind.MERCADO_LIBRE_OAUTH
+        )
         assert isinstance(document, MercadoToken)
         if document.expires_at is not None and document.expires_at <= now_utc():
             raise ConfigurationError(
@@ -109,8 +117,8 @@ class FileCredentialResolver:
     # ------------------------------------------------------------ Paris 窄接口
 
     def paris_credentials_for(self, credential_ref: str) -> ParisCredential:
-        """kind=paris：返回 ParisCredential 窄 DTO。"""
-        document = self._resolve_document(credential_ref, expected=CredentialKind.PARIS)
+        """kind=paris_api：返回 ParisCredential 窄 DTO（区分 public/pim_bff key）。"""
+        document = self._resolve_document(credential_ref, expected=CredentialKind.PARIS_API)
         assert isinstance(document, ParisCredential)
         return document
 

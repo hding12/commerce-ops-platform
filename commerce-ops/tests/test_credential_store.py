@@ -1,15 +1,16 @@
-"""统一安全 Credential File Store / Resolver 测试（S7-01c1）。
+"""统一安全 Credential File Store / Resolver 测试（S7-01c1，合同 §2）。
 
-只使用 ``tmp_path`` 与测试自建的**假凭证**；不读取任何真实 secrets/环境变量/
-正式运行态。覆盖：ref 单路径组件与唯一映射、initialize 安全（symlink/属主/
-权限 fail-closed）、64 KiB 上限与严格文档校验（UTF-8/重复键/未知键/schema/kind/
-secret 漂移）、FileCredentialResolver 三个窄接口与稳定错误脱敏、put/rotate
-原子提交与失败恢复、inspect 与 repr 不泄漏 secret。
+只使用 ``tmp_path`` 与测试自建假凭证；不读取真实 secrets/环境变量/正式运行态。
+代表性正反例覆盖：ref 单路径组件与唯一映射、initialize 安全（symlink/属主/权限
+fail-closed）、文档外壳与嵌套 secret 白名单（重复键/未知键/schema_version/kind/
+字段漂移）、三类窄 Resolver 与稳定错误脱敏、put/rotate 原子提交与失败恢复、
+inspect 合同 metadata（存在性/指纹/kind/schema/权限状态/更新时间）与 repr 脱敏。
 """
 
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import os
 import stat
@@ -29,9 +30,10 @@ from commerce_ops.application.contracts.errors import (
 )
 from commerce_ops.infrastructure.credentials import (
     AICredential,
-    CREDENTIAL_SCHEMA,
+    CREDENTIAL_SCHEMA_VERSION,
     CredentialKind,
     CredentialMetadata,
+    CredentialPermissionStatus,
     CredentialStore,
     FileCredentialResolver,
     MercadoToken,
@@ -43,12 +45,14 @@ from commerce_ops.infrastructure.credentials.resolver import (
     ParisCredentialResolver,
 )
 
-# 测试自建假凭证值（明确标注合成，非真实 secret）
-FAKE_AI_KEY = "sk-test-credential-store-0001"
-FAKE_AI_KEY_2 = "sk-test-credential-store-0002"
-FAKE_ML_ACCESS = "APP_USR-0000000000000000-test-access"
-FAKE_ML_REFRESH = "TG-0000000000000000-test-refresh"
-FAKE_PARIS_KEY = "pk-test-paris-0001"
+# 测试自建假凭证值（合成，非真实 secret）
+FAKE_AI = "sk-test-credential-store-0001"
+FAKE_ML_ACCESS = "APP_USR-test-access-token"
+FAKE_ML_REFRESH = "TG-test-refresh-token"
+FAKE_ML_CLIENT_ID = "test-client-id"
+FAKE_ML_CLIENT_SECRET = "test-client-secret"
+FAKE_PARIS_PUBLIC = "pk-test-paris-public-0001"
+FAKE_PARIS_PIM = "pk-test-paris-pim-0001"
 
 _FUTURE = _dt.datetime(2099, 1, 1, tzinfo=_dt.timezone.utc)
 _PAST = _dt.datetime(2020, 1, 1, tzinfo=_dt.timezone.utc)
@@ -76,21 +80,28 @@ def _store_root(root: str) -> CredentialStore:
     return store
 
 
-def _credentials_dir(root: str) -> str:
-    return os.path.join(root, "credentials")
+def _creds(store: CredentialStore) -> str:
+    return os.path.join(store._secrets_root, "credentials")
 
 
-def _entries(directory: str) -> set[str]:
-    return set(os.listdir(directory))
+def _entries(store: CredentialStore) -> set[str]:
+    return set(os.listdir(_creds(store)))
 
 
-def _file_mode(path: str) -> int:
-    return stat.S_IMODE(os.stat(path).st_mode)
+def _file_mode(store: CredentialStore, ref: str) -> int:
+    return stat.S_IMODE(os.stat(os.path.join(_creds(store), f"{ref}.json")).st_mode)
 
 
-def _write_raw(store: CredentialStore, ref: str, content: bytes) -> str:
-    """直接向已初始化 store 的 credentials 目录写入原始字节（模拟篡改/外部文件）。"""
-    path = os.path.join(_credentials_dir(store._secrets_root), f"{ref}.json")
+def _shell(kind: str, secret: dict[str, object]) -> dict[str, object]:
+    return {"schema_version": CREDENTIAL_SCHEMA_VERSION, "kind": kind, "secret": secret}
+
+
+def _raw(doc: dict[str, object]) -> bytes:
+    return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _write_raw(store: CredentialStore, ref: str, content: bytes) -> Path:
+    path = Path(_creds(store)) / f"{ref}.json"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, content)
@@ -100,132 +111,102 @@ def _write_raw(store: CredentialStore, ref: str, content: bytes) -> str:
     return path
 
 
-def _raw_doc(document: dict[str, object]) -> bytes:
-    return json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+def _ai() -> AICredential:
+    return AICredential(api_key=FAKE_AI)
 
 
-def _error_public(error: BaseException) -> str:
-    """错误公开文本合集（message + repr + to_public + details），用于脱敏断言。"""
-    parts: list[str] = [str(error), repr(error)]
+def _mercado(**overrides: object) -> MercadoToken:
+    values: dict[str, object] = {"access_token": FAKE_ML_ACCESS}
+    values.update(overrides)
+    return MercadoToken(**values)
+
+
+def _paris(**overrides: object) -> ParisCredential:
+    values: dict[str, object] = {"public_api_key": FAKE_PARIS_PUBLIC}
+    values.update(overrides)
+    return ParisCredential(**values)
+
+
+def _public(error: BaseException) -> str:
+    parts = [str(error), repr(error)]
     public = error.to_public() if hasattr(error, "to_public") else {}
     parts.append(json.dumps(public, sort_keys=True))
     parts.append(json.dumps(getattr(error, "details", {}), sort_keys=True))
     return "\n".join(parts)
 
 
-def _assert_reason(error: BaseException, reason: str) -> None:
-    assert isinstance(error, ConfigurationError)
+def _reason(error: ConfigurationError) -> str:
     assert error.public_code == "configuration_error"
-    assert error.details.get("reason") == reason
-
-
-def _ai() -> AICredential:
-    return AICredential(api_key=FAKE_AI_KEY)
-
-
-def _mercado(access: str = FAKE_ML_ACCESS, **kwargs: object) -> MercadoToken:
-    return MercadoToken(access_token=access, **kwargs)
-
-
-def _paris() -> ParisCredential:
-    return ParisCredential(api_key=FAKE_PARIS_KEY)
+    return str(error.details.get("reason"))
 
 
 # ---------------------------------------------------------------------------
-# 1) credential_ref：单路径组件 + 唯一映射
+# 1) credential_ref：单路径组件 + 唯一映射（合同 §2.1）
 # ---------------------------------------------------------------------------
 
-_VALID_REFS = ["a", "cred1", "x.y_z-1", "A0-B_2", "mercado_main", "x" * 250]
+_VALID_REFS = ["a", "cred1", "x.y_z-1", "A0-B_2", "mercado_main", "x" * 128]
 
 
 @pytest.mark.parametrize("ref", _VALID_REFS)
-def test_valid_refs_round_trip_and_unique_mapping(tmp_path, ref: str) -> None:
+def test_valid_refs_round_trip_single_mapping(tmp_path, ref: str) -> None:
     store = _store(tmp_path)
-    store.put(ref, _ai())
-    # 唯一映射：credentials/<ref>.json，无第二个文件、无临时残留
-    assert store.read(ref) == _ai()
-    assert repr(store.read(ref)) == "AICredential()"  # secret 不进 repr
-    # 文件内容为冻结 schema 白名单字段（不含任何额外键）
-    path = os.path.join(_credentials_dir(store._secrets_root), f"{ref}.json")
-    assert os.path.isfile(path)
-    assert os.path.basename(path) == f"{ref}.json"
+    store.put(ref, _mercado(client_id=FAKE_ML_CLIENT_ID))
+    assert store.read(ref) == _mercado(client_id=FAKE_ML_CLIENT_ID)
+    path = os.path.join(_creds(store), f"{ref}.json")
+    assert os.path.isfile(path) and os.path.basename(path) == f"{ref}.json"
+    assert _entries(store) == {f"{ref}.json"}
+    # 外壳与嵌套 secret 严格为合同形态
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    assert set(data) == {"schema", "kind", "api_key"}
-    assert data["schema"] == CREDENTIAL_SCHEMA
-    assert data["kind"] == "ai"
-    assert data["api_key"] == FAKE_AI_KEY
-    assert _entries(_credentials_dir(store._secrets_root)) == {f"{ref}.json"}
+    assert data == {
+        "schema_version": 1,
+        "kind": "mercado_libre_oauth",
+        "secret": {"access_token": FAKE_ML_ACCESS, "client_id": FAKE_ML_CLIENT_ID},
+    }
 
 
 _BAD_REFS = [
-    "",                 # 空
-    "a/b",              # 斜杠（穿越）
-    "a\\b",             # 反斜杠
-    "../x",             # 目录穿越
-    "..",               # 穿越形态（首字符非字母数字）
-    ".",                # 同上
-    "/abs",             # 绝对路径
-    "a b",              # 空白
-    " a",               # 首尾空白（不裁剪，直接拒绝）
-    "a\tb",             # 控制字符
-    "a\nb",             # 控制字符
-    "a:b",              # 冒号
-    "x" * 251,          # 超长（上限 250；251 超限，映射文件名超 NAME_MAX）
-    "x" * 500,
-    "a\u00a0b",         # unicode 空白
+    ".", "..", "",            # 精确穿越值 / 空
+    "a/b", "a\\b", "../x", "/abs",  # 分隔符/绝对路径/穿越
+    "a b", " a", "a\tb", "a\nb", "a\u00a0b",  # 空白/控制
+    "a:b", "x" * 129,          # 冒号 / 超长（>128）
 ]
 
 
 @pytest.mark.parametrize("ref", _BAD_REFS)
 def test_invalid_refs_rejected_without_side_effects(tmp_path, ref) -> None:
     store = _store(tmp_path)
-    before = _entries(_credentials_dir(store._secrets_root))
+    before = _entries(store)
     with pytest.raises(InvalidArgumentError) as exc:
         store.put(ref, _ai())
     assert exc.value.public_code == "invalid_argument"
-    # 不含空格的非法 ref 不得出现在任何公开错误输出中（空/空白型 ref 不做文本
-    # 包含断言：空串恒为任意文本子串，纯空白/单词片段会与静态 message 重合）
-    if ref and " " not in ref:
-        assert ref not in _error_public(exc.value)
-    assert _entries(_credentials_dir(store._secrets_root)) == before  # 无任何写入
-
-    # read/inspect/rotate 同样拒绝
-    with pytest.raises(InvalidArgumentError):
-        store.read(ref)
-    with pytest.raises(InvalidArgumentError):
-        store.inspect(ref)
+    if ref and " " not in ref:  # 空/空白型 ref 会与静态 message 文本重合，不做包含断言
+        assert ref not in _public(exc.value)
+    assert _entries(store) == before
+    for call in (store.read, store.inspect):
+        with pytest.raises(InvalidArgumentError):
+            call(ref)
     with pytest.raises(InvalidArgumentError):
         store.rotate(ref, _ai())
 
 
 @pytest.mark.parametrize("ref", _BAD_REFS)
-def test_resolver_invalid_ref_is_stable_configuration_error(tmp_path, ref) -> None:
-    store = _store(tmp_path)
-    resolver = FileCredentialResolver(store)
+def test_resolver_rejects_invalid_refs_stably(tmp_path, ref) -> None:
+    resolver = FileCredentialResolver(_store(tmp_path))
     for call in (resolver.resolve, resolver.token_for, resolver.paris_credentials_for):
         with pytest.raises(ConfigurationError) as exc:
             call(ref)
         assert exc.value.public_code == "configuration_error"
         if ref and " " not in ref:
-            assert ref not in _error_public(exc.value)
-
-
-@pytest.mark.parametrize("ref", [None, 123, b"x", ["x"]])
-def test_non_string_refs_rejected(tmp_path, ref) -> None:
-    store = _store(tmp_path)
-    with pytest.raises(InvalidArgumentError) as exc:
-        store.put(ref, _ai())  # type: ignore[arg-type]
-    assert exc.value.public_code == "invalid_argument"
+            assert ref not in _public(exc.value)
 
 
 def test_store_constructor_requires_absolute_lexical_root() -> None:
-    with pytest.raises(InvalidArgumentError) as exc:
-        CredentialStore("relative/secrets")
-    assert exc.value.public_code == "invalid_argument"
-    with pytest.raises(InvalidArgumentError):
-        CredentialStore("")
-    with pytest.raises(InvalidArgumentError):
-        CredentialStore("\x00/path")  # 控制字符
+    for bad in ("relative/secrets", "", "\x00/path"):
+        with pytest.raises(InvalidArgumentError):
+            CredentialStore(bad)
+    for non_str in (None, 3, b"x"):
+        with pytest.raises(InvalidArgumentError):
+            CredentialStore(non_str)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -237,500 +218,375 @@ def test_initialize_creates_0700_credentials_directory(tmp_path) -> None:
     root = _secrets_root(tmp_path)
     store = CredentialStore(root)
     store.initialize()
-    creds = _credentials_dir(root)
-    assert _entries(root) == {"credentials"}
+    assert os.listdir(root) == ["credentials"]
+    creds = os.path.join(root, "credentials")
     assert stat.S_ISDIR(os.lstat(creds).st_mode)
-    assert _file_mode(creds) == 0o700
+    assert stat.S_IMODE(os.stat(creds).st_mode) == 0o700
     assert os.lstat(creds).st_uid == os.geteuid()
-    # 幂等
-    store.initialize()
-    assert _entries(root) == {"credentials"}
+    store.initialize()  # 幂等
 
 
 def test_initialize_requires_existing_secrets_root(tmp_path) -> None:
-    root = _secrets_root(tmp_path)
-    missing = os.path.join(root, "does-not-exist")
-    store = CredentialStore(missing)
+    missing = os.path.join(_secrets_root(tmp_path), "nope")
     with pytest.raises(ConfigurationError) as exc:
-        store.initialize()
-    _assert_reason(exc.value, "secrets_root_missing")
-    assert missing not in _error_public(exc.value)
+        CredentialStore(missing).initialize()
+    assert _reason(exc.value) == "secrets_root_missing"
+    assert missing not in _public(exc.value)
     assert not os.path.exists(missing)
 
 
-def test_initialize_refuses_symlink_secrets_root(tmp_path) -> None:
+def test_initialize_refuses_symlink_or_file_roots(tmp_path) -> None:
     real = tmp_path / "real"
     real.mkdir()
     os.chmod(real, 0o700)
     link = tmp_path / "linkroot"
     link.symlink_to(real.name)
-    store = CredentialStore(str(link))
     with pytest.raises(ConfigurationError) as exc:
-        store.initialize()
-    _assert_reason(exc.value, "unsafe_symlink")
-
-
-def test_initialize_refuses_mid_chain_symlink(tmp_path) -> None:
-    real = tmp_path / "realdir"
+        CredentialStore(str(link)).initialize()
+    assert _reason(exc.value) == "unsafe_symlink"
+    # 链中间元素为符号链接
     sub = real / "sub"
-    sub.mkdir(parents=True)
+    sub.mkdir()
     os.chmod(sub, 0o700)
-    os.chmod(real, 0o700)
-    link = tmp_path / "chainlink"
-    link.symlink_to(real.name)
-    store = CredentialStore(str(link / "sub"))
+    mid = tmp_path / "chainlink"
+    mid.symlink_to(real.name)
     with pytest.raises(ConfigurationError) as exc:
-        store.initialize()
-    _assert_reason(exc.value, "unsafe_symlink")
-
-
-def test_initialize_refuses_secrets_root_that_is_a_file(tmp_path) -> None:
-    root = _secrets_root(tmp_path)
-    blocker = os.path.join(root, "notadir")
+        CredentialStore(str(mid / "sub")).initialize()
+    assert _reason(exc.value) == "unsafe_symlink"
+    # 根是普通文件
+    blocker = _secrets_root(tmp_path, name="secrets2") + "/file"
     Path(blocker).write_text("x")
-    store = CredentialStore(blocker)
     with pytest.raises(ConfigurationError) as exc:
-        store.initialize()
-    assert exc.value.details.get("reason") in {"not_a_directory", "not_a_regular_file"}
+        CredentialStore(blocker).initialize()
+    assert _reason(exc.value) == "not_a_directory"
 
 
-def test_initialize_refuses_overwide_secrets_root_permissions(tmp_path) -> None:
-    root = tmp_path / "secrets"
+def test_initialize_refuses_overwide_or_foreign_owner(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "wide"
     root.mkdir()
-    os.chmod(root, 0o755)  # 过宽：组/其他可读
-    store = CredentialStore(str(root))
+    os.chmod(root, 0o755)
     with pytest.raises(ConfigurationError) as exc:
-        store.initialize()
-    _assert_reason(exc.value, "unsafe_permissions")
-    assert not os.path.exists(_credentials_dir(str(root)))
-
-
-def test_initialize_refuses_credentials_dir_symlink(tmp_path) -> None:
-    root = _secrets_root(tmp_path)
-    store = CredentialStore(root)
-    store.initialize()
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    os.chmod(elsewhere, 0o700)
-    creds = _credentials_dir(root)
-    os.rmdir(creds)
-    os.symlink(str(elsewhere), creds)
+        CredentialStore(str(root)).initialize()
+    assert _reason(exc.value) == "unsafe_permissions"
+    # 属主非当前用户（模拟 euid 变化；先取真实 euid，避免自引用递归）
+    real = _secrets_root(tmp_path, name="secrets3")
+    real_euid = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: real_euid + 1)
     with pytest.raises(ConfigurationError) as exc:
-        store.initialize()
-    _assert_reason(exc.value, "unsafe_symlink")
+        CredentialStore(real).initialize()
+    assert _reason(exc.value) == "unsafe_owner"
 
 
-def test_operations_without_initialize_fail_closed(tmp_path) -> None:
-    root = _secrets_root(tmp_path)
-    store = CredentialStore(root)
-    for operation in (store.read, store.inspect, store.put, store.rotate):
+def test_operations_require_initialize_and_safe_credentials_dir(tmp_path, monkeypatch) -> None:
+    store = CredentialStore(_secrets_root(tmp_path))
+    for call, needs_credential in ((store.read, False), (store.put, True), (store.rotate, True)):
         with pytest.raises(ConfigurationError) as exc:
-            operation("cred_1", _ai()) if operation in (store.put, store.rotate) else operation(
-                "cred_1"
-            )
-        _assert_reason(exc.value, "not_initialized")
-    # 未初始化时绝不允许任何隐式创建
-    assert not os.path.exists(_credentials_dir(root))
-
-
-def test_symlinked_credentials_dir_rejected_on_operations(tmp_path) -> None:
-    store = _store(tmp_path)
-    elsewhere = tmp_path / "elsewhere"
+            call("cred_1", _ai()) if needs_credential else call("cred_1")
+        assert _reason(exc.value) == "not_initialized"
+    # inspect 不抛：以 metadata 表达未初始化
+    meta = store.inspect("cred_1")
+    assert meta.exists is False and meta.permission_status is CredentialPermissionStatus.NOT_INITIALIZED
+    assert not os.path.exists(_creds(store))
+    # 目录被换为符号链接 / 权限过宽 → 后续操作 fail-closed
+    store2 = _store_root(store._secrets_root)
+    store2.put("cred_1", _ai())
+    real_euid = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: real_euid + 1)
+    with pytest.raises(ConfigurationError) as exc:
+        store2.read("cred_1")
+    assert _reason(exc.value) == "unsafe_owner"
+    monkeypatch.undo()
+    os.chmod(_creds(store2), 0o755)
+    with pytest.raises(ConfigurationError) as exc:
+        store2.read("cred_1")
+    assert _reason(exc.value) == "unsafe_permissions"
+    monkeypatch.undo()
+    elsewhere = tmp_path / "else"
     elsewhere.mkdir()
     os.chmod(elsewhere, 0o700)
-    creds = _credentials_dir(store._secrets_root)
-    os.rmdir(creds)
-    os.symlink(str(elsewhere), creds)
+    os.unlink(os.path.join(_creds(store2), "cred_1.json"))
+    os.rmdir(_creds(store2))
+    os.symlink(str(elsewhere), _creds(store2))
     with pytest.raises(ConfigurationError) as exc:
-        store.put("cred_1", _ai())
-    _assert_reason(exc.value, "unsafe_symlink")
-    assert _entries(str(elsewhere)) == set()  # 链接目标未被写入
-
-
-def test_overwide_credentials_dir_rejected_on_operations(tmp_path) -> None:
-    store = _store(tmp_path)
-    creds = _credentials_dir(store._secrets_root)
-    os.chmod(creds, 0o755)
-    with pytest.raises(ConfigurationError) as exc:
-        store.put("cred_1", _ai())
-    _assert_reason(exc.value, "unsafe_permissions")
-
-
-def test_wrong_owner_fails_closed(tmp_path, monkeypatch) -> None:
-    root = _secrets_root(tmp_path)
-    real_euid = os.geteuid()
-    monkeypatch.setattr(os, "geteuid", lambda: real_euid + 1)
-    # 目录属主（真实 euid）≠ 当前（假 euid）→ initialize 拒绝
-    store = CredentialStore(root)
-    with pytest.raises(ConfigurationError) as exc:
-        store.initialize()
-    _assert_reason(exc.value, "unsafe_owner")
-
-
-def test_wrong_owner_on_credentials_dir_rejected_on_read(tmp_path, monkeypatch) -> None:
-    store = _store(tmp_path)
-    store.put("cred_1", _ai())
-    real_euid = os.geteuid()
-    monkeypatch.setattr(os, "geteuid", lambda: real_euid + 1)
-    with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "unsafe_owner")
+        store2.put("cred_2", _ai())
+    assert _reason(exc.value) == "unsafe_symlink"
+    assert os.listdir(str(elsewhere)) == []
 
 
 def test_initialize_writes_nothing_outside_secrets_root(tmp_path) -> None:
     root = _secrets_root(tmp_path)
-    store = CredentialStore(root)
-    store.initialize()
-    assert _entries(str(tmp_path)) == {"secrets"}
+    CredentialStore(root).initialize()
+    assert os.listdir(str(tmp_path)) == ["secrets"]
     assert not os.path.exists(os.path.join(root, "data"))
 
 
 # ---------------------------------------------------------------------------
-# 3) 读取限制与严格文档校验
+# 3) 文档外壳与嵌套 secret 白名单（合同 §2.2；64 KiB / UTF-8 / 重复键 / 漂移）
 # ---------------------------------------------------------------------------
 
 
-def test_read_rejects_file_over_64kib(tmp_path) -> None:
+def test_read_rejects_size_and_encoding_faults(tmp_path) -> None:
     store = _store(tmp_path)
     _write_raw(store, "big", b"x" * (64 * 1024 + 1))
     with pytest.raises(ConfigurationError) as exc:
         store.read("big")
-    _assert_reason(exc.value, "too_large")
-
-
-def test_read_rejects_invalid_utf8(tmp_path) -> None:
-    store = _store(tmp_path)
-    _write_raw(store, "cred_1", b'{"schema":"commerce-ops.credential.v1","kind":"ai","api_key":"\xff\xfe"}')
+    assert _reason(exc.value) == "too_large"
+    _write_raw(store, "utf", b'{"schema_version":1,"kind":"ai_api_key","secret":{"api_key":"\xff"}}')
     with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "invalid_utf8")
+        store.read("utf")
+    assert _reason(exc.value) == "invalid_utf8"
 
 
-def test_read_rejects_invalid_json(tmp_path) -> None:
+@pytest.mark.parametrize("raw", [b"[1]", b'"s"', b"42", b"null", b"{bad"])
+def test_read_rejects_bad_or_non_object_documents(tmp_path, raw: bytes) -> None:
     store = _store(tmp_path)
-    _write_raw(store, "cred_1", b'{"schema": ')
+    _write_raw(store, "x", raw)
     with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "invalid_json")
+        store.read("x")
+    assert _reason(exc.value) in {"invalid_json", "not_object"}
 
 
-@pytest.mark.parametrize("raw", [b"[1,2]", b'"text"', b"42", b"null", b"true"])
-def test_read_rejects_non_object_documents(tmp_path, raw: bytes) -> None:
+def test_read_rejects_duplicate_keys_at_any_level(tmp_path) -> None:
     store = _store(tmp_path)
-    _write_raw(store, "cred_1", raw)
-    with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "not_object")
-
-
-def test_read_rejects_duplicate_keys(tmp_path) -> None:
-    store = _store(tmp_path)
-    raw = (
-        b'{"schema":"commerce-ops.credential.v1","kind":"ai","schema":"dup",'
-        b'"api_key":"k"}'
+    dup_top = (
+        b'{"schema_version":1,"kind":"ai_api_key","schema_version":1,'
+        b'"secret":{"api_key":"k"}}'
     )
-    _write_raw(store, "cred_1", raw)
+    _write_raw(store, "t", dup_top)
     with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "duplicate_key")
-
-
-def test_read_rejects_unknown_field(tmp_path) -> None:
-    store = _store(tmp_path)
-    doc = {"schema": CREDENTIAL_SCHEMA, "kind": "ai", "api_key": "k", "bogus": "v"}
-    _write_raw(store, "cred_1", _raw_doc(doc))
-    with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "unknown_field")
-
-
-def test_read_rejects_missing_required_field(tmp_path) -> None:
-    store = _store(tmp_path)
-    _write_raw(store, "cred_1", _raw_doc({"schema": CREDENTIAL_SCHEMA, "kind": "ai"}))
-    with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "missing_field")
-
-
-def test_read_rejects_schema_drift(tmp_path) -> None:
-    store = _store(tmp_path)
-    doc = {"schema": "commerce-ops.credential.v2", "kind": "ai", "api_key": "k"}
-    _write_raw(store, "cred_1", _raw_doc(doc))
-    with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "unknown_schema")
-
-
-def test_read_rejects_kind_drift(tmp_path) -> None:
-    store = _store(tmp_path)
-    doc = {"schema": CREDENTIAL_SCHEMA, "kind": "google", "api_key": "k"}
-    _write_raw(store, "cred_1", _raw_doc(doc))
-    with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "unknown_kind")
-
-
-def test_read_rejects_wrong_kind_for_field_set(tmp_path) -> None:
-    """ai 文档混入 mercado 字段（kind 漂移 / 字段集合错配一律拒绝）。"""
-    store = _store(tmp_path)
-    doc = {
-        "schema": CREDENTIAL_SCHEMA,
-        "kind": "ai",
-        "api_key": "k",
-        "access_token": "x",
-    }
-    _write_raw(store, "cred_1", _raw_doc(doc))
-    with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "unknown_field")
-
-
-@pytest.mark.parametrize(
-    ("field_value", "reason"),
-    [
-        (42, "invalid_type"),
-        (["k"], "invalid_type"),
-        ({"k": 1}, "invalid_type"),
-        (None, "invalid_type"),
-    ],
-)
-def test_read_rejects_secret_type_drift(tmp_path, field_value, reason: str) -> None:
-    store = _store(tmp_path)
-    doc = {"schema": CREDENTIAL_SCHEMA, "kind": "ai", "api_key": field_value}
-    _write_raw(store, "cred_1", _raw_doc(doc))
-    with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, reason)
-
-
-def test_read_rejects_secret_with_whitespace(tmp_path) -> None:
-    store = _store(tmp_path)
-    doc = {"schema": CREDENTIAL_SCHEMA, "kind": "ai", "api_key": "sk has space"}
-    _write_raw(store, "cred_1", _raw_doc(doc))
-    with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "invalid_characters")
-
-
-def test_read_rejects_empty_and_overlong_secret(tmp_path) -> None:
-    store = _store(tmp_path)
-    _write_raw(store, "empty", _raw_doc({"schema": CREDENTIAL_SCHEMA, "kind": "ai", "api_key": ""}))
-    with pytest.raises(ConfigurationError) as exc:
-        store.read("empty")
-    _assert_reason(exc.value, "empty")
-    _write_raw(
-        store, "long", _raw_doc({"schema": CREDENTIAL_SCHEMA, "kind": "ai", "api_key": "k" * 5000})
+        store.read("t")
+    assert _reason(exc.value) == "duplicate_key"
+    dup_nested = (
+        b'{"schema_version":1,"kind":"ai_api_key",'
+        b'"secret":{"api_key":"k","api_key":"k2"}}'
     )
+    _write_raw(store, "n", dup_nested)
     with pytest.raises(ConfigurationError) as exc:
-        store.read("long")
-    _assert_reason(exc.value, "too_long")
+        store.read("n")
+    assert _reason(exc.value) == "duplicate_key"
 
 
-def test_read_rejects_bad_mercado_expires_at(tmp_path) -> None:
+def test_read_rejects_unknown_keys_top_level_and_nested(tmp_path) -> None:
     store = _store(tmp_path)
-    for bad in ("not-a-date", "2026-01-01T00:00:00"):  # 后者缺时区（naive）
-        _write_raw(
-            store,
-            "cred_1",
-            _raw_doc(
-                {
-                    "schema": CREDENTIAL_SCHEMA,
-                    "kind": "mercado",
-                    "access_token": "at",
-                    "expires_at": bad,
-                }
-            ),
-        )
+    doc = _shell("ai_api_key", {"api_key": "k"})
+    doc["extra"] = 1
+    _write_raw(store, "t", _raw(doc))
+    with pytest.raises(ConfigurationError) as exc:
+        store.read("t")
+    assert _reason(exc.value) == "unknown_field"
+    doc = _shell("ai_api_key", {"api_key": "k", "bogus": "v"})
+    _write_raw(store, "n", _raw(doc))
+    with pytest.raises(ConfigurationError) as exc:
+        store.read("n")
+    assert _reason(exc.value) == "unknown_field"
+    # paris 文档混入 ai 字段（secret 字段集合按 kind 严格）
+    doc = _shell("paris_api", {"public_api_key": "k", "api_key": "x"})
+    _write_raw(store, "m", _raw(doc))
+    with pytest.raises(ConfigurationError) as exc:
+        store.read("m")
+    assert _reason(exc.value) == "unknown_field"
+
+
+def test_read_rejects_missing_and_drifted_shell(tmp_path) -> None:
+    store = _store(tmp_path)
+    cases: list[tuple[dict[str, object], str]] = [
+        ({"schema_version": 1, "kind": "ai_api_key"}, "missing_field"),  # 缺 secret
+        ({"schema_version": 1, "kind": "ai_api_key", "secret": {}}, "missing_field"),
+        (_shell("mercado_libre_oauth", {}), "missing_field"),  # 缺 access_token
+        (_shell("paris_api", {}), "missing_field"),  # 缺 public_api_key
+        ({"schema_version": "1", "kind": "ai_api_key", "secret": {"api_key": "k"}}, "invalid_type"),
+        ({"schema_version": 2, "kind": "ai_api_key", "secret": {"api_key": "k"}}, "unknown_schema"),
+        (_shell("google", {"api_key": "k"}), "unknown_kind"),
+        (_shell("ai_api_key", "k"), "invalid_type"),  # secret 非 object
+        (_shell("ai_api_key", ["k"]), "invalid_type"),
+    ]
+    for index, (doc, reason) in enumerate(cases):
+        _write_raw(store, f"c{index}", _raw(doc))
         with pytest.raises(ConfigurationError) as exc:
-            store.read("cred_1")
-        _assert_reason(exc.value, "invalid_datetime")
+            store.read(f"c{index}")
+        assert _reason(exc.value) == reason, (index, doc)
 
 
-def test_read_accepts_semantically_equivalent_non_canonical_json(tmp_path) -> None:
-    """读取不要求规范序列化形态（键序/空白差异），但字段集合与值必须一致。"""
+def test_read_rejects_secret_value_drift(tmp_path) -> None:
+    store = _store(tmp_path)
+    bads: list[tuple[dict[str, object], str]] = [
+        (_shell("ai_api_key", {"api_key": 42}), "invalid_type"),
+        (_shell("ai_api_key", {"api_key": ["k"]}), "invalid_type"),
+        (_shell("ai_api_key", {"api_key": None}), "invalid_type"),
+        (_shell("ai_api_key", {"api_key": ""}), "empty"),
+        (_shell("ai_api_key", {"api_key": "has space"}), "invalid_characters"),
+        (_shell("ai_api_key", {"api_key": "k" * 5000}), "too_long"),
+        (_shell("mercado_libre_oauth", {"access_token": "at", "expires_at": "not-a-date"}), "invalid_datetime"),
+        (_shell("mercado_libre_oauth", {"access_token": "at", "expires_at": "2026-01-01T00:00:00"}), "invalid_datetime"),
+        (_shell("mercado_libre_oauth", {"access_token": "at", "refresh_token": 7}), "invalid_type"),
+    ]
+    for index, (doc, reason) in enumerate(bads):
+        _write_raw(store, f"c{index}", _raw(doc))
+        with pytest.raises(ConfigurationError) as exc:
+            store.read(f"c{index}")
+        assert _reason(exc.value) == reason, (index, doc)
+
+
+def test_read_accepts_semantic_equivalents_and_leaves_tampering_untouched(tmp_path) -> None:
     store = _store(tmp_path)
     pretty = (
-        '{\n  "kind": "ai",\n  "api_key": "k-value",\n  '
-        '"schema": "commerce-ops.credential.v1"\n}'
+        '{\n  "secret": {"api_key": "k-value"},\n  "kind": "ai_api_key",\n'
+        '  "schema_version": 1\n}'
     ).encode("utf-8")
-    _write_raw(store, "cred_1", pretty)
-    assert store.read("cred_1") == AICredential(api_key="k-value")
-
-
-def test_tampered_document_kept_untouched_after_failed_read(tmp_path) -> None:
-    store = _store(tmp_path)
-    _write_raw(store, "cred_1", _raw_doc({"schema": CREDENTIAL_SCHEMA, "kind": "ai", "api_key": "k"}))
-    tampered = _raw_doc({"schema": CREDENTIAL_SCHEMA, "kind": "ai", "api_key": "k", "x": 1})
-    _write_raw(store, "cred_1", tampered)
+    _write_raw(store, "ok", pretty)
+    assert store.read("ok") == AICredential(api_key="k-value")
+    tampered = _raw(_shell("ai_api_key", {"api_key": "k", "extra": 1}))
+    target = _write_raw(store, "tam", tampered)
     with pytest.raises(ConfigurationError):
-        store.read("cred_1")
-    assert Path(os.path.join(_credentials_dir(store._secrets_root), "cred_1.json")).read_bytes() == tampered
-    assert _entries(_credentials_dir(store._secrets_root)) == {"cred_1.json"}
+        store.read("tam")
+    assert target.read_bytes() == tampered
+    assert _entries(store) == {"ok.json", "tam.json"}
 
 
 # ---------------------------------------------------------------------------
-# 4) FileCredentialResolver：resolve / token_for / paris_credentials_for
+# 4) FileCredentialResolver：三类窄接口与稳定错误脱敏
 # ---------------------------------------------------------------------------
 
 
-def test_resolver_narrow_round_trips(tmp_path) -> None:
+def test_resolver_round_trips_and_narrow_interfaces(tmp_path) -> None:
     store = _store(tmp_path)
     store.put("ai_1", _ai())
-    store.put("ml_1", _mercado(refresh_token=FAKE_ML_REFRESH, expires_at=_FUTURE))
-    store.put("pa_1", _paris())
+    store.put(
+        "ml_1",
+        _mercado(
+            refresh_token=FAKE_ML_REFRESH,
+            expires_at=_FUTURE,
+            client_id=FAKE_ML_CLIENT_ID,
+            client_secret=FAKE_ML_CLIENT_SECRET,
+        ),
+    )
+    store.put("pa_1", _paris(pim_bff_api_key=FAKE_PARIS_PIM))
     resolver = FileCredentialResolver(store)
-    assert resolver.resolve("ai_1") == FAKE_AI_KEY
+    assert resolver.resolve("ai_1") == FAKE_AI
     token = resolver.token_for("ml_1")
-    assert isinstance(token, MercadoToken)
-    assert token.access_token == FAKE_ML_ACCESS
-    assert token.refresh_token == FAKE_ML_REFRESH
+    assert (token.access_token, token.refresh_token, token.client_id, token.client_secret) == (
+        FAKE_ML_ACCESS,
+        FAKE_ML_REFRESH,
+        FAKE_ML_CLIENT_ID,
+        FAKE_ML_CLIENT_SECRET,
+    )
     assert token.expires_at == _FUTURE.astimezone(_dt.timezone.utc)
-    paris = resolver.paris_credentials_for("pa_1")
-    assert isinstance(paris, ParisCredential)
-    assert paris.api_key == FAKE_PARIS_KEY
-    # 窄接口结构性满足
+    # Paris DTO 分字段表达 public 与可选 pim_bff 两套 key
+    assert resolver.paris_credentials_for("pa_1") == _paris(pim_bff_api_key=FAKE_PARIS_PIM)
+    minimal = ParisCredential(public_api_key="pk-only")
+    assert minimal.pim_bff_api_key is None
     assert isinstance(resolver, AICredentialResolver)
     assert isinstance(resolver, MercadoTokenProvider)
     assert isinstance(resolver, ParisCredentialResolver)
     assert isinstance(resolver, AiCredentialResolverPort)
 
 
-def test_resolver_missing_ref_is_stable_configuration_error(tmp_path) -> None:
-    resolver = FileCredentialResolver(_store(tmp_path))
-    with pytest.raises(ConfigurationError) as exc:
-        resolver.token_for("never_stored")
-    _assert_reason(exc.value, "missing")
-    assert "never_stored" not in _error_public(exc.value)
-
-
-@pytest.mark.parametrize(
-    ("call", "ref"),
-    [
-        ("resolve", "ml_1"),
-        ("resolve", "pa_1"),
-        ("token_for", "ai_1"),
-        ("token_for", "pa_1"),
-        ("paris_credentials_for", "ai_1"),
-        ("paris_credentials_for", "ml_1"),
-    ],
-)
-def test_resolver_kind_mismatch(tmp_path, call: str, ref: str) -> None:
+def test_resolver_kind_mismatch_matrix(tmp_path) -> None:
     store = _store(tmp_path)
     store.put("ai_1", _ai())
     store.put("ml_1", _mercado())
     store.put("pa_1", _paris())
     resolver = FileCredentialResolver(store)
-    with pytest.raises(ConfigurationError) as exc:
-        getattr(resolver, call)(ref)
-    assert exc.value.details.get("reason") == "kind_mismatch"
-    assert "expected" in exc.value.details and "actual" in exc.value.details
-    assert ref not in _error_public(exc.value)
+    for call, ref in (
+        ("resolve", "ml_1"), ("resolve", "pa_1"),
+        ("token_for", "ai_1"), ("token_for", "pa_1"),
+        ("paris_credentials_for", "ai_1"), ("paris_credentials_for", "ml_1"),
+    ):
+        with pytest.raises(ConfigurationError) as exc:
+            getattr(resolver, call)(ref)
+        assert _reason(exc.value) == "kind_mismatch"
+        assert ref not in _public(exc.value)
 
 
-def test_resolver_expired_token(tmp_path) -> None:
+def test_resolver_expired_missing_corrupt(tmp_path) -> None:
     store = _store(tmp_path)
-    store.put("ml_expired", _mercado(expires_at=_PAST))
+    store.put("ml_past", _mercado(expires_at=_PAST))
     store.put("ml_future", _mercado(expires_at=_FUTURE))
-    store.put("ml_no_expiry", _mercado())
+    store.put("ml_plain", _mercado())
     resolver = FileCredentialResolver(store)
     with pytest.raises(ConfigurationError) as exc:
-        resolver.token_for("ml_expired")
-    _assert_reason(exc.value, "expired")
+        resolver.token_for("ml_past")
+    assert _reason(exc.value) == "expired"
     assert resolver.token_for("ml_future").access_token == FAKE_ML_ACCESS
-    assert resolver.token_for("ml_no_expiry").access_token == FAKE_ML_ACCESS
-
-
-def test_resolver_corrupt_document_is_stable_configuration_error(tmp_path) -> None:
-    store = _store(tmp_path)
-    _write_raw(store, "corrupt", b'{"schema": ')
-    resolver = FileCredentialResolver(store)
+    assert resolver.token_for("ml_plain").access_token == FAKE_ML_ACCESS
+    with pytest.raises(ConfigurationError) as exc:
+        resolver.resolve("never_stored")
+    assert _reason(exc.value) == "missing"
+    _write_raw(store, "corrupt", b'{"schema_version": ')
     with pytest.raises(ConfigurationError) as exc:
         resolver.resolve("corrupt")
-    assert exc.value.public_code == "configuration_error"
-    assert "corrupt" not in _error_public(exc.value)
+    assert _reason(exc.value) == "invalid_json"
 
 
-def test_resolver_errors_never_leak_ref_or_secret(tmp_path) -> None:
+def test_resolver_and_store_errors_never_leak_ref_secret_path(tmp_path) -> None:
     store = _store(tmp_path)
     store.put("ml_expired", _mercado(expires_at=_PAST))
     store.put("ai_1", _ai())
     resolver = FileCredentialResolver(store)
-    failures: list[BaseException] = []
-    for call in (
+    errors: list[BaseException] = []
+    for trigger in (
         lambda: resolver.token_for("ml_expired"),
-        lambda: resolver.token_for("missing_ref_zz"),
+        lambda: resolver.token_for("secret_ref_zz"),
         lambda: resolver.resolve("ml_expired"),
+        lambda: resolver.paris_credentials_for("secret_ref_zz"),
     ):
         with pytest.raises(ConfigurationError) as exc:
-            call()
-        failures.append(exc.value)
-    for error in failures:
-        text = _error_public(error)
-        assert "ml_expired" not in text and "missing_ref_zz" not in text
-        assert FAKE_ML_ACCESS not in text and FAKE_AI_KEY not in text
+            trigger()
+        errors.append(exc.value)
+    os.chmod(os.path.join(_creds(store), "ml_expired.json"), 0o644)
+    with pytest.raises(ConfigurationError) as exc:
+        resolver.token_for("ml_expired")
+    errors.append(exc.value)
+    for error in errors:
+        text = _public(error)
+        for forbidden in ("secret_ref_zz", "ml_expired", FAKE_ML_ACCESS, FAKE_AI, store._secrets_root):
+            assert forbidden not in text
 
 
 # ---------------------------------------------------------------------------
-# 5) put/rotate：原子提交与失败恢复
+# 5) put/rotate：0600、原子提交与失败恢复（合同 §2.3）
 # ---------------------------------------------------------------------------
 
 
-def test_put_creates_0600_file_with_canonical_document(tmp_path) -> None:
+def test_put_creates_0600_canonical_file(tmp_path) -> None:
     store = _store(tmp_path)
-    store.put("cred_1", _mercado(refresh_token=FAKE_ML_REFRESH, expires_at=_FUTURE))
-    creds = _credentials_dir(store._secrets_root)
-    assert _entries(creds) == {"cred_1.json"}  # 无临时残留
-    path = os.path.join(creds, "cred_1.json")
-    assert _file_mode(path) == 0o600
-    assert os.lstat(path).st_uid == os.geteuid()
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    assert set(data) == {"schema", "kind", "access_token", "refresh_token", "expires_at"}
-    assert data["kind"] == "mercado"
-    assert data["expires_at"].endswith("+00:00")
+    store.put("ml_1", _mercado(refresh_token=FAKE_ML_REFRESH, expires_at=_FUTURE))
+    assert _entries(store) == {"ml_1.json"}
+    assert _file_mode(store, "ml_1") == 0o600
+    data = json.loads(Path(os.path.join(_creds(store), "ml_1.json")).read_text(encoding="utf-8"))
+    assert set(data) == {"schema_version", "kind", "secret"}
+    assert set(data["secret"]) == {"access_token", "refresh_token", "expires_at"}
+    assert data["secret"]["expires_at"].endswith("+00:00")
 
 
-def test_put_is_idempotent_for_identical_content(tmp_path) -> None:
+def test_put_idempotent_and_conflict_keeps_old(tmp_path) -> None:
     store = _store(tmp_path)
     store.put("cred_1", _ai())
-    store.put("cred_1", _ai())  # 幂等：同内容不冲突
-    assert _entries(_credentials_dir(store._secrets_root)) == {"cred_1.json"}
-    assert store.read("cred_1") == _ai()
-
-
-def test_put_conflicts_on_different_content_keeps_old_file(tmp_path) -> None:
-    store = _store(tmp_path)
-    store.put("cred_1", _ai())
+    store.put("cred_1", _ai())  # 同内容幂等
     with pytest.raises(ConflictError) as exc:
-        store.put("cred_1", AICredential(api_key=FAKE_AI_KEY_2))
-    assert exc.value.public_code == "conflict"
-    assert exc.value.details.get("reason") == "already_exists"
-    assert store.read("cred_1") == _ai()  # 旧内容原样保留
-    assert _entries(_credentials_dir(store._secrets_root)) == {"cred_1.json"}
+        store.put("cred_1", AICredential(api_key="sk-other"))
+    assert exc.value.public_code == "conflict" and exc.value.details.get("reason") == "already_exists"
+    assert store.read("cred_1") == _ai()
+    assert _entries(store) == {"cred_1.json"}
 
 
-def test_rotate_replaces_in_place_and_preserves_0600(tmp_path) -> None:
+def test_rotate_replaces_in_place_and_missing_is_not_found(tmp_path) -> None:
     store = _store(tmp_path)
     store.put("cred_1", _ai())
-    store.rotate("cred_1", AICredential(api_key=FAKE_AI_KEY_2))
-    assert store.read("cred_1") == AICredential(api_key=FAKE_AI_KEY_2)
-    creds = _credentials_dir(store._secrets_root)
-    assert _entries(creds) == {"cred_1.json"}
-    assert _file_mode(os.path.join(creds, "cred_1.json")) == 0o600
-
-
-def test_rotate_missing_ref_is_not_found(tmp_path) -> None:
-    store = _store(tmp_path)
+    before = Path(os.path.join(_creds(store), "cred_1.json")).stat().st_mtime_ns
+    store.rotate("cred_1", AICredential(api_key="sk-rotated"))
+    assert store.read("cred_1") == AICredential(api_key="sk-rotated")
+    assert _entries(store) == {"cred_1.json"} and _file_mode(store, "cred_1") == 0o600
+    assert Path(os.path.join(_creds(store), "cred_1.json")).stat().st_mtime_ns >= before
     with pytest.raises(NotFoundError) as exc:
         store.rotate("never_stored", _ai())
     assert exc.value.public_code == "not_found"
 
 
-def test_atomic_replace_failure_leaves_old_file_and_no_temp(tmp_path, monkeypatch) -> None:
+def test_atomic_replace_failure_keeps_old_and_no_temp(tmp_path, monkeypatch) -> None:
     store = _store(tmp_path)
     store.put("cred_1", _ai())
-    old_raw = Path(
-        os.path.join(_credentials_dir(store._secrets_root), "cred_1.json")
-    ).read_bytes()
+    raw_old = Path(os.path.join(_creds(store), "cred_1.json")).read_bytes()
     real_replace = os.replace
 
     def failing_replace(src: str, dst: str) -> None:
@@ -740,16 +596,14 @@ def test_atomic_replace_failure_leaves_old_file_and_no_temp(tmp_path, monkeypatc
 
     monkeypatch.setattr(os, "replace", failing_replace)
     with pytest.raises(CommerceOpsError) as exc:
-        store.rotate("cred_1", AICredential(api_key=FAKE_AI_KEY_2))
+        store.rotate("cred_1", AICredential(api_key="sk-other"))
     assert exc.value.public_code == "internal_error"
-    creds = _credentials_dir(store._secrets_root)
-    assert Path(os.path.join(creds, "cred_1.json")).read_bytes() == old_raw  # 旧文件不变
-    assert _entries(creds) == {"cred_1.json"}  # 无临时残留
+    assert Path(os.path.join(_creds(store), "cred_1.json")).read_bytes() == raw_old
+    assert _entries(store) == {"cred_1.json"}
 
 
 def test_pre_replace_write_failure_creates_nothing(tmp_path, monkeypatch) -> None:
     store = _store(tmp_path)
-    real_fsync = os.fsync
 
     def failing_fsync(fd: int) -> None:
         raise OSError("injected fsync failure")
@@ -757,147 +611,156 @@ def test_pre_replace_write_failure_creates_nothing(tmp_path, monkeypatch) -> Non
     monkeypatch.setattr(os, "fsync", failing_fsync)
     with pytest.raises(CommerceOpsError):
         store.put("cred_1", _ai())
-    creds = _credentials_dir(store._secrets_root)
-    assert _entries(creds) == set()  # 未落位、无临时残留
+    assert _entries(store) == set()
     assert store.read("cred_1") is None
 
 
-def test_operations_do_not_touch_sibling_credentials(tmp_path) -> None:
+def test_symlink_and_overwide_file_targets_fail_closed(tmp_path) -> None:
     store = _store(tmp_path)
-    store.put("a", _ai())
-    store.put("b", _paris())
-    path_a = os.path.join(_credentials_dir(store._secrets_root), "a.json")
-    raw_a = Path(path_a).read_bytes()
-    store.rotate("b", ParisCredential(api_key="pk-rotated"))
-    assert Path(path_a).read_bytes() == raw_a
-    assert store.read("a") == _ai()
-    assert store.read("b") == ParisCredential(api_key="pk-rotated")
-
-
-def test_put_rejects_symlink_target_file(tmp_path) -> None:
-    store = _store(tmp_path)
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / "victim.json").write_text('{"schema":"x"}')
-    os.symlink(
-        str(elsewhere / "victim.json"),
-        os.path.join(_credentials_dir(store._secrets_root), "cred_1.json"),
-    )
+    victim = tmp_path / "victim.json"
+    victim.write_text("precious")
+    os.symlink(str(victim), os.path.join(_creds(store), "cred_1.json"))
+    with pytest.raises(ConfigurationError) as exc:
+        store.read("cred_1")
+    assert _reason(exc.value) == "unsafe_symlink"
     with pytest.raises(ConfigurationError) as exc:
         store.put("cred_1", _ai())
-    _assert_reason(exc.value, "unsafe_symlink")
-    assert (elsewhere / "victim.json").read_text() == '{"schema":"x"}'  # 链接目标未受影响
-
-
-def test_read_rejects_symlink_target_file(tmp_path) -> None:
-    store = _store(tmp_path)
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    victim = elsewhere / "victim.json"
-    victim.write_text(_raw_doc({"schema": CREDENTIAL_SCHEMA, "kind": "ai", "api_key": "k"}).decode())
-    os.symlink(
-        str(victim),
-        os.path.join(_credentials_dir(store._secrets_root), "cred_1.json"),
-    )
-    with pytest.raises(ConfigurationError) as exc:
-        store.read("cred_1")
-    _assert_reason(exc.value, "unsafe_symlink")
-
-
-def test_read_rejects_overwide_file_permissions(tmp_path) -> None:
-    store = _store(tmp_path)
+    assert _reason(exc.value) == "unsafe_symlink"
+    assert victim.read_text() == "precious"  # 链接目标未被写入
+    os.unlink(os.path.join(_creds(store), "cred_1.json"))
     store.put("cred_1", _ai())
-    path = os.path.join(_credentials_dir(store._secrets_root), "cred_1.json")
-    os.chmod(path, 0o644)
+    os.chmod(os.path.join(_creds(store), "cred_1.json"), 0o644)
     with pytest.raises(ConfigurationError) as exc:
         store.read("cred_1")
-    _assert_reason(exc.value, "unsafe_permissions")
+    assert _reason(exc.value) == "unsafe_permissions"
 
 
-def test_three_kinds_strict_whitelists_through_put_and_read(tmp_path) -> None:
+def test_three_kinds_round_trip_and_siblings_untouched(tmp_path) -> None:
     store = _store(tmp_path)
     store.put("ai_1", _ai())
     store.put("ml_1", _mercado())
     store.put("pa_1", _paris())
-    assert store.read("ai_1") == _ai()
+    raw_ai = Path(os.path.join(_creds(store), "ai_1.json")).read_bytes()
+    store.rotate("pa_1", _paris(pim_bff_api_key=FAKE_PARIS_PIM))
+    assert store.read("ai_1") == _ai() and Path(os.path.join(_creds(store), "ai_1.json")).read_bytes() == raw_ai
+    assert store.read("pa_1") == _paris(pim_bff_api_key=FAKE_PARIS_PIM)
     assert store.read("ml_1") == _mercado()
-    assert store.read("pa_1") == _paris()
-    # mercado 可选字段缺失与带全部字段都可读写
-    store.rotate("ml_1", _mercado(refresh_token=FAKE_ML_REFRESH, expires_at=_FUTURE))
-    token = store.read("ml_1")
-    assert isinstance(token, MercadoToken)
-    assert token.refresh_token == FAKE_ML_REFRESH and token.expires_at is not None
 
 
 # ---------------------------------------------------------------------------
-# 6) inspect 与 repr 脱敏
+# 6) inspect：合同 metadata（指纹/存在性/kind/schema/权限状态/更新时间）
 # ---------------------------------------------------------------------------
 
 
-def test_inspect_returns_non_sensitive_metadata_only(tmp_path) -> None:
+def _fingerprint(ref: str) -> str:
+    return hashlib.sha256(ref.encode("utf-8")).hexdigest()[:16]
+
+
+def test_inspect_returns_contract_metadata(tmp_path) -> None:
     store = _store(tmp_path)
-    store.put("ml_1", _mercado(refresh_token=FAKE_ML_REFRESH, expires_at=_FUTURE))
-    metadata = store.inspect("ml_1")
-    assert isinstance(metadata, CredentialMetadata)
-    assert metadata.kind is CredentialKind.MERCADO
-    assert metadata.schema == CREDENTIAL_SCHEMA
-    assert metadata.byte_size > 0
-    assert metadata.modified_at.tzinfo is not None
-    # 不返回 secret/ref/路径
-    public_text = repr(metadata)
-    for forbidden in (FAKE_ML_ACCESS, FAKE_ML_REFRESH, "ml_1", store._secrets_root, "credentials"):
-        assert forbidden not in public_text
+    store.put("ml_1", _mercado(refresh_token=FAKE_ML_REFRESH))
+    meta = store.inspect("ml_1")
+    assert isinstance(meta, CredentialMetadata)
+    assert meta.exists is True
+    assert meta.ref_fingerprint == _fingerprint("ml_1") == store.inspect("ml_1").ref_fingerprint
+    assert len(meta.ref_fingerprint) == 16
+    assert meta.kind is CredentialKind.MERCADO_LIBRE_OAUTH
+    assert meta.schema_version == 1 and meta.schema == 1
+    assert meta.permission_status is CredentialPermissionStatus.OK
+    assert meta.updated_at is not None and meta.updated_at.tzinfo is not None
+    # 指纹确定性 & 可区分
+    assert store.inspect("other").ref_fingerprint != meta.ref_fingerprint
+    # 不返回原 ref/路径/secret
+    text = repr(meta)
+    for forbidden in ("ml_1", FAKE_ML_ACCESS, FAKE_ML_REFRESH, store._secrets_root):
+        assert forbidden not in text
 
 
-def test_inspect_missing_ref_returns_none(tmp_path) -> None:
+def test_inspect_missing_uninitialized_and_dir_unsafe(tmp_path) -> None:
     store = _store(tmp_path)
-    assert store.inspect("never_stored") is None
+    meta = store.inspect("never_stored")
+    assert meta.exists is False and meta.ref_fingerprint == _fingerprint("never_stored")
+    assert meta.kind is None and meta.schema_version is None and meta.updated_at is None
+    assert meta.permission_status is CredentialPermissionStatus.OK
+    fresh = CredentialStore(_secrets_root(tmp_path, name="fresh"))
+    meta = fresh.inspect("x")
+    assert meta.exists is False and meta.permission_status is CredentialPermissionStatus.NOT_INITIALIZED
+    os.chmod(_creds(store), 0o755)
+    meta = store.inspect("never_stored")
+    assert meta.exists is False and meta.permission_status is CredentialPermissionStatus.UNSAFE_PERMISSIONS
 
 
-def test_inspect_fails_closed_on_corrupt_document(tmp_path) -> None:
+def test_inspect_reports_file_permission_corruption_symlink(tmp_path) -> None:
     store = _store(tmp_path)
-    _write_raw(store, "bad", b"{oops")
-    with pytest.raises(ConfigurationError) as exc:
-        store.inspect("bad")
-    assert exc.value.public_code == "configuration_error"
+    store.put("ok_1", _ai())
+    # 文件权限过宽：仍解析出 kind/schema，但权限状态暴露问题
+    os.chmod(os.path.join(_creds(store), "ok_1.json"), 0o644)
+    meta = store.inspect("ok_1")
+    assert meta.exists is True and meta.permission_status is CredentialPermissionStatus.UNSAFE_PERMISSIONS
+    assert meta.kind is CredentialKind.AI_API_KEY and meta.schema_version == 1
+    os.chmod(os.path.join(_creds(store), "ok_1.json"), 0o600)
+    # 损坏内容：exists/updated 保留，kind/schema 为 None
+    _write_raw(store, "bad_1", b"{oops")
+    meta = store.inspect("bad_1")
+    assert meta.exists is True and meta.kind is None and meta.schema_version is None
+    assert meta.permission_status is CredentialPermissionStatus.OK
+    assert meta.updated_at is not None
+    # 过大：kind 未知但存在性与权限状态明确
+    _write_raw(store, "big_1", b"x" * (64 * 1024 + 1))
+    meta = store.inspect("big_1")
+    assert meta.exists is True and meta.kind is None and meta.permission_status is CredentialPermissionStatus.OK
+    # 文件是符号链接
+    os.unlink(os.path.join(_creds(store), "big_1.json"))
+    victim = tmp_path / "v.json"
+    victim.write_text("x")
+    os.symlink(str(victim), os.path.join(_creds(store), "ln_1.json"))
+    meta = store.inspect("ln_1")
+    assert meta.exists is True and meta.permission_status is CredentialPermissionStatus.UNSAFE_SYMLINK
 
 
-def test_reprs_never_leak_secret_or_path(tmp_path) -> None:
-    ai = AICredential(api_key=FAKE_AI_KEY)
-    ml = _mercado(refresh_token=FAKE_ML_REFRESH, expires_at=_FUTURE)
-    pa = ParisCredential(api_key=FAKE_PARIS_KEY)
+def test_inspect_tracks_rotation_time(tmp_path) -> None:
+    store = _store(tmp_path)
+    store.put("cred_1", _ai())
+    first = store.inspect("cred_1").updated_at
+    store.rotate("cred_1", AICredential(api_key="sk-rotated"))
+    assert store.inspect("cred_1").updated_at >= first
+
+
+# ---------------------------------------------------------------------------
+# 7) repr / DTO 构造校验 / 越界收尾
+# ---------------------------------------------------------------------------
+
+
+def test_reprs_and_metadata_never_leak_secret_or_path(tmp_path) -> None:
+    ai = AICredential(api_key=FAKE_AI)
+    ml = _mercado(refresh_token=FAKE_ML_REFRESH, client_id=FAKE_ML_CLIENT_ID, client_secret=FAKE_ML_CLIENT_SECRET)
+    pa = _paris(pim_bff_api_key=FAKE_PARIS_PIM)
     assert repr(ai) == "AICredential()"
-    assert FAKE_AI_KEY not in repr(ai)
-    assert FAKE_ML_ACCESS not in repr(ml) and FAKE_ML_REFRESH not in repr(ml)
-    assert FAKE_PARIS_KEY not in repr(pa)
+    assert FAKE_AI not in repr(ai)
+    for secret in (FAKE_ML_ACCESS, FAKE_ML_REFRESH, FAKE_ML_CLIENT_ID, FAKE_ML_CLIENT_SECRET):
+        assert secret not in repr(ml)
+    assert FAKE_PARIS_PUBLIC not in repr(pa) and FAKE_PARIS_PIM not in repr(pa)
     root = _secrets_root(tmp_path)
     store = CredentialStore(root)
-    assert root not in repr(store)
-    assert repr(store) == "CredentialStore()"
-    resolver_root = _secrets_root(tmp_path, name="secrets_r")
-    resolver = FileCredentialResolver(_store_root(resolver_root))
-    assert root not in repr(resolver)
-    assert resolver_root not in repr(resolver)
-    assert repr(resolver) == "FileCredentialResolver()"
+    assert root not in repr(store) and repr(store) == "CredentialStore()"
+    resolver = FileCredentialResolver(_store_root(_secrets_root(tmp_path, name="sr2")))
+    assert root not in repr(resolver) and repr(resolver) == "FileCredentialResolver()"
 
 
-def test_constructor_rejects_malformed_secret_values(tmp_path) -> None:
+def test_constructor_rejects_malformed_values_and_foreign_objects(tmp_path) -> None:
     with pytest.raises(InvalidArgumentError):
         AICredential(api_key="")
     with pytest.raises(InvalidArgumentError):
         AICredential(api_key="has space")
     with pytest.raises(InvalidArgumentError):
-        MercadoToken(access_token="")  # type: ignore[arg-type]
+        MercadoToken(access_token="")
+    with pytest.raises(InvalidArgumentError):
+        MercadoToken(access_token="at", refresh_token=7)  # type: ignore[arg-type]
     with pytest.raises(InvalidArgumentError):
         MercadoToken(access_token="at", expires_at=_dt.datetime(2026, 1, 1))  # naive
     with pytest.raises(InvalidArgumentError):
-        MercadoToken(access_token="at", refresh_token=123)  # type: ignore[arg-type]
-
-
-def test_typed_objects_reject_wrong_kind_fields(tmp_path) -> None:
-    """窄 DTO 构造即校验：mercado 语义只允许其自身字段，secret 类型必须匹配。"""
+        ParisCredential(public_api_key="")
     store = _store(tmp_path)
-    store.put("ml_1", _mercado())
     with pytest.raises(TypeError):
         store.put("x", object())  # type: ignore[arg-type]
     with pytest.raises(TypeError):

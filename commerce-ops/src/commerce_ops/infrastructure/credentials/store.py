@@ -22,8 +22,11 @@ RuntimeConfig、不导入 ``paths.py``/``sqlite``/CLI/Web/Worker**）：
   （缺失 ``not_found``）。读取/落位都拒绝符号链接与非常规文件目标。并发写同一 ref
   时每个提交原子且结果为完整旧态或完整新态（后者胜）；如需跨进程互斥由上层全局
   写锁协调，本层不承担。
-- ``inspect`` 只返回非敏感 metadata（kind/schema/byte_size/modified_at），不含
-  secret/ref/路径；所有 DTO、Store、Resolver 的 repr 不泄漏 secret/路径。
+- ``inspect`` 返回合同非敏感 metadata：脱敏 ref 指纹（SHA-256 截断）、存在性、
+  kind、schema、权限状态与更新时间，不含原 ref/路径/secret 值；文件缺失/损坏/
+  过大/不安全都通过 exists + permission_status 表达，不抛配置错误（ref 语法非法
+  仍抛 ``invalid_argument``）。所有 DTO、Store、Resolver 的 repr 不泄漏
+  secret/路径。
 
 本模块只用 Python 标准库 + ``application.contracts.errors``/本包 model；
 不做任何网络、shell、SQLite 或数据根写入。
@@ -73,13 +76,16 @@ from ._common import (
     REASON_UNSAFE_PERMISSIONS,
     REASON_UNSAFE_SYMLINK,
     ensure_absolute_lexical_root,
+    ref_fingerprint,
     validate_credential_ref,
 )
 from .model import (
     AICredential,
-    CREDENTIAL_SCHEMA,
+    CREDENTIAL_SCHEMA_VERSION,
     CredentialDocument,
+    CredentialKind,
     CredentialMetadata,
+    CredentialPermissionStatus,
     MercadoToken,
     ParisCredential,
     _InvalidDocument,
@@ -411,29 +417,164 @@ class CredentialStore:
 
     # ------------------------------------------------------------ inspect
 
-    def inspect(self, credential_ref: str) -> CredentialMetadata | None:
-        """只返回非敏感 metadata（kind/schema/byte_size/modified_at）。
+    def inspect(self, credential_ref: str) -> CredentialMetadata:
+        """返回合同非敏感 metadata（合同 §2.3），恒不抛配置错误。
 
-        不返回 secret、ref 或路径；不存在返回 None；文档损坏/不安全 fail-closed
-        （与读取同一套校验）。
+        输出只含：脱敏 ref 指纹、存在性、kind、schema（schema_version）、权限
+        状态与更新时间；**不含**原 ref/解析路径/secret 值。行为：
+
+        - 目录/链未初始化或不安全：exists=False + 对应 permission_status，
+          不跟随不可信路径读取。
+        - 文件缺失：exists=False；文件为符号链接/非常规：exists=True + 不安全
+          状态 token。
+        - 常规文件：owner/mode 决定 permission_status（OK/UNSAFE_OWNER/
+          UNSAFE_PERMISSIONS）；大小超限或文档损坏时 kind/schema 为 None，
+          但 exists=True 且保留更新时间/权限状态，供运维诊断。
+        - ref 语法非法仍抛 ``invalid_argument``；底层存储 IO 错误仍抛内部错误。
         """
         ref = validate_credential_ref(credential_ref)
-        raw = self._read_raw_bytes(ref)
-        if raw is None:
-            return None
-        document = self._decode(raw)
+        fingerprint = ref_fingerprint(ref)
+        status, creds = self._directory_status()
+        if status is not CredentialPermissionStatus.OK or creds is None:
+            return self._inspect_metadata(
+                fingerprint=fingerprint,
+                exists=False,
+                kind=None,
+                schema_version=None,
+                permission_status=status,
+                updated_at=None,
+            )
+        path = os.path.join(creds, f"{ref}.json")
         try:
-            info = os.lstat(os.path.join(self._credentials_root, f"{ref}.json"))
-        except FileNotFoundError as exc:
-            raise _config_error(REASON_MISSING) from exc
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return self._inspect_metadata(
+                fingerprint=fingerprint,
+                exists=False,
+                kind=None,
+                schema_version=None,
+                permission_status=CredentialPermissionStatus.OK,
+                updated_at=None,
+            )
         except OSError as exc:
             raise _internal_error(REASON_STORAGE_FAILURE) from exc
-        return CredentialMetadata(
-            kind=kind_of(document),
-            schema=CREDENTIAL_SCHEMA,
-            byte_size=len(raw),
-            modified_at=_dt.datetime.fromtimestamp(info.st_mtime, tz=_dt.timezone.utc),
+        updated_at = _dt.datetime.fromtimestamp(info.st_mtime, tz=_dt.timezone.utc)
+        if stat.S_ISLNK(info.st_mode):
+            return self._inspect_metadata(
+                fingerprint=fingerprint,
+                exists=True,
+                kind=None,
+                schema_version=None,
+                permission_status=CredentialPermissionStatus.UNSAFE_SYMLINK,
+                updated_at=None,
+            )
+        if not stat.S_ISREG(info.st_mode):
+            return self._inspect_metadata(
+                fingerprint=fingerprint,
+                exists=True,
+                kind=None,
+                schema_version=None,
+                permission_status=CredentialPermissionStatus.NOT_A_REGULAR_FILE,
+                updated_at=None,
+            )
+        permission_status = CredentialPermissionStatus.OK
+        if info.st_uid != os.geteuid():
+            permission_status = CredentialPermissionStatus.UNSAFE_OWNER
+        elif stat.S_IMODE(info.st_mode) & 0o077:
+            permission_status = CredentialPermissionStatus.UNSAFE_PERMISSIONS
+        if info.st_size > MAX_CREDENTIAL_FILE_BYTES:
+            return self._inspect_metadata(
+                fingerprint=fingerprint,
+                exists=True,
+                kind=None,
+                schema_version=None,
+                permission_status=permission_status,
+                updated_at=updated_at,
+            )
+        raw = self._read_bounded(path)
+        if len(raw) > MAX_CREDENTIAL_FILE_BYTES:
+            return self._inspect_metadata(
+                fingerprint=fingerprint,
+                exists=True,
+                kind=None,
+                schema_version=None,
+                permission_status=permission_status,
+                updated_at=updated_at,
+            )
+        try:
+            document = decode_document(raw)
+        except _InvalidDocument:
+            kind_value: CredentialKind | None = None
+            schema_value: int | None = None
+        else:
+            kind_value = kind_of(document)
+            schema_value = CREDENTIAL_SCHEMA_VERSION
+        return self._inspect_metadata(
+            fingerprint=fingerprint,
+            exists=True,
+            kind=kind_value,
+            schema_version=schema_value,
+            permission_status=permission_status,
+            updated_at=updated_at,
         )
+
+    @staticmethod
+    def _inspect_metadata(
+        *,
+        fingerprint: str,
+        exists: bool,
+        kind: CredentialKind | None,
+        schema_version: int | None,
+        permission_status: CredentialPermissionStatus,
+        updated_at: _dt.datetime | None,
+    ) -> CredentialMetadata:
+        return CredentialMetadata(
+            ref_fingerprint=fingerprint,
+            exists=exists,
+            kind=kind,
+            schema_version=schema_version,
+            permission_status=permission_status,
+            updated_at=updated_at,
+        )
+
+    def _directory_status(self) -> tuple[CredentialPermissionStatus, str | None]:
+        """credentials 目录就绪状态：OK+目录路径，或策略拒绝状态+None。
+
+        只读诊断用途：把 ConfigurationError 的稳定 reason 映射为权限状态 token，
+        不抛配置错误；底层存储 IO 失败仍抛内部错误。
+        """
+        try:
+            creds = self._require_ready()
+        except ConfigurationError as exc:
+            return (self._permission_from_reason(exc.details.get("reason")), None)
+        return (CredentialPermissionStatus.OK, creds)
+
+    @staticmethod
+    def _permission_from_reason(reason: object) -> CredentialPermissionStatus:
+        mapping: dict[object, CredentialPermissionStatus] = {
+            REASON_NOT_INITIALIZED: CredentialPermissionStatus.NOT_INITIALIZED,
+            REASON_UNSAFE_SYMLINK: CredentialPermissionStatus.UNSAFE_SYMLINK,
+            REASON_NOT_A_DIRECTORY: CredentialPermissionStatus.NOT_A_DIRECTORY,
+            REASON_UNSAFE_OWNER: CredentialPermissionStatus.UNSAFE_OWNER,
+            REASON_UNSAFE_PERMISSIONS: CredentialPermissionStatus.UNSAFE_PERMISSIONS,
+        }
+        status = mapping.get(reason)
+        if status is None:
+            return CredentialPermissionStatus.NOT_A_DIRECTORY
+        return status
+
+    def _read_bounded(self, path: str) -> bytes:
+        """读文件但**不**做策略/解析校验（inspect 专用，上限 64 KiB）。"""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            raise _internal_error(REASON_STORAGE_FAILURE) from exc
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                return handle.read(MAX_CREDENTIAL_FILE_BYTES + 1)
+        except OSError as exc:
+            raise _internal_error(REASON_STORAGE_FAILURE) from exc
 
 
 def _require_credential_object(credential: object) -> None:

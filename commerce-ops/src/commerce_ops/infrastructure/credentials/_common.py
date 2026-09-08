@@ -26,18 +26,23 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import os
 import re
 from typing import Any
 
 from commerce_ops.application.contracts.errors import InvalidArgumentError
 
-#: credential_ref 单路径组件模式（与 payload_ref 等不透明 token 同一规则；
-#: 总长上限收紧为 250，保证 ``<ref>.json`` 文件名 ≤ 255 字节，兼容 POSIX NAME_MAX）。
-_OPAQUE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,249}$")
+#: credential_ref 单路径组件模式（S7-01 合同 §2.1 冻结）：
+#: ``^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$``，总长 ≤ 128；另显式拒绝精确值
+#: ``.`` 与 ``..``。映射文件名 ``<ref>.json`` ≤ 133 字节，兼容 POSIX NAME_MAX。
+_OPAQUE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
-#: credential_ref 最大字符数（250；``<ref>.json`` ≤ 255 字节文件名字节上限）。
-MAX_CREDENTIAL_REF_CHARS = 250
+#: credential_ref 最大总长（128；合同 §2.1 冻结，不得放宽）。
+MAX_CREDENTIAL_REF_CHARS = 128
+
+#: 脱敏 ref 指纹保留的十六进制字符数（SHA-256 截断；不可逆、确定性）。
+REF_FINGERPRINT_HEX_CHARS = 16
 
 #: credentials 目录名（固定于 secrets_root 之下）。
 CREDENTIALS_DIRNAME = "credentials"
@@ -86,10 +91,10 @@ REASON_ALREADY_EXISTS = "already_exists"
 def validate_credential_ref(value: object) -> str:
     """校验 credential_ref 为单路径组件不透明 token；失败抛 InvalidArgumentError。
 
-    拒绝非字符串、空串、任意空白、``/``、``\\``、``:``、控制字符、首字符非
-    字母/数字（含 ``.``/``..`` 穿越形态）以及超过 250 字符的超长值；不做首尾
-    空白剥离（带空白即非法）。上限 250 保证映射文件 ``<ref>.json`` 不超过
-    255 字节文件名上限（POSIX NAME_MAX）。公开错误不含输入值。
+    合同 §2.1：模式 ``[A-Za-z0-9][A-Za-z0-9._-]{0,127}``（总长 ≤ 128）；拒绝
+    ``/``、``\\``、``:``、任意空白、控制字符、精确值 ``.`` 与 ``..``（后两者
+    同时不满足首字符规则，此处仍显式拒绝），以及绝对/相对路径形态；不做首尾
+    空白剥离（带空白即非法）。公开错误不含输入值。
     """
     if not isinstance(value, str):
         raise InvalidArgumentError(
@@ -101,6 +106,11 @@ def validate_credential_ref(value: object) -> str:
             "credential_ref must not be empty",
             details={"field": "credential_ref", "reason": REASON_EMPTY},
         )
+    if value in (".", ".."):
+        raise InvalidArgumentError(
+            "credential_ref must not be a dot or dot-dot reference",
+            details={"field": "credential_ref", "reason": "invalid_token"},
+        )
     if _OPAQUE_REF_RE.fullmatch(value) is None:
         raise InvalidArgumentError(
             "credential_ref must be an opaque single path component without "
@@ -108,6 +118,16 @@ def validate_credential_ref(value: object) -> str:
             details={"field": "credential_ref", "reason": "invalid_token"},
         )
     return value
+
+
+def ref_fingerprint(credential_ref: str) -> str:
+    """ref 的不可逆脱敏指纹：SHA-256 后截断为 ``REF_FINGERPRINT_HEX_CHARS``
+    个十六进制字符（确定性；不含任何可还原 ref 的信息）。
+
+    ``credential_ref`` 必须已通过 ``validate_credential_ref``（调用方保证）。
+    """
+    digest = hashlib.sha256(credential_ref.encode("utf-8")).hexdigest()
+    return digest[:REF_FINGERPRINT_HEX_CHARS]
 
 
 def clean_secret_value(value: object, *, field: str) -> str:
