@@ -148,10 +148,10 @@ def _require_kind_value(value: object) -> CredentialKind:
     _fail(REASON_UNKNOWN_KIND)
 
 
-def _ensure_datetime(value: object, *, field: str) -> _dt.datetime | None:
-    """可选 expires_at：None 返回 None；否则按 ISO-8601 解析（须带时区）。"""
-    if value is None:
-        return None
+def _ensure_datetime(value: object, *, field: str) -> _dt.datetime:
+    """expires_at：按 ISO-8601 解析（须带时区）；None/非 str 一律 invalid_type。
+
+    调用方只在字段**存在**时调用本函数；显式 null 同样按类型漂移拒绝。"""
     if not isinstance(value, str):
         _fail(REASON_INVALID_TYPE, field=field)
     try:
@@ -208,18 +208,17 @@ def decode_document(content: bytes) -> "AICredential | MercadoToken | ParisCrede
     if kind is CredentialKind.AI_API_KEY:
         return AICredential(api_key=_ensure_secret_string(secret["api_key"], field="api_key"))
     if kind is CredentialKind.PARIS_API:
-        pim = secret.get("pim_bff_api_key")
         return ParisCredential(
             public_api_key=_ensure_secret_string(secret["public_api_key"], field="public_api_key"),
-            pim_bff_api_key=None
-            if pim is None
-            else _ensure_secret_string(pim, field="pim_bff_api_key"),
+            pim_bff_api_key=_optional_present_secret(secret, "pim_bff_api_key"),
         )
     access_token = _ensure_secret_string(secret["access_token"], field="access_token")
-    refresh_token = _optional_secret(secret, "refresh_token")
-    client_id = _optional_secret(secret, "client_id")
-    client_secret = _optional_secret(secret, "client_secret")
-    expires_at = _ensure_datetime(secret.get("expires_at"), field="expires_at")
+    refresh_token = _optional_present_secret(secret, "refresh_token")
+    client_id = _optional_present_secret(secret, "client_id")
+    client_secret = _optional_present_secret(secret, "client_secret")
+    expires_at = None
+    if "expires_at" in secret:
+        expires_at = _ensure_datetime(secret["expires_at"], field="expires_at")
     return MercadoToken(
         access_token=access_token,
         refresh_token=refresh_token,
@@ -229,9 +228,12 @@ def decode_document(content: bytes) -> "AICredential | MercadoToken | ParisCrede
     )
 
 
-def _optional_secret(data: dict[str, Any], key: str) -> str | None:
-    value = data.get(key)
-    return None if value is None else _ensure_secret_string(value, field=key)
+def _optional_present_secret(data: dict[str, Any], key: str) -> str | None:
+    """可选 secret 字段：**字段不存在**才映射 None；存在但值为 null/非 str 一律
+    按类型漂移拒绝（合同拒绝空值与类型漂移，显式 null 不得当作 omitted）。"""
+    if key not in data:
+        return None
+    return _ensure_secret_string(data[key], field=key)
 
 
 def encode_document(credential: "AICredential | MercadoToken | ParisCredential") -> bytes:

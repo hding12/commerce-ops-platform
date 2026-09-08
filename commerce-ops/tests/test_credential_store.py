@@ -39,6 +39,7 @@ from commerce_ops.infrastructure.credentials import (
     MercadoToken,
     ParisCredential,
 )
+from commerce_ops.infrastructure.credentials.model import kind_of
 from commerce_ops.infrastructure.credentials.resolver import (
     AICredentialResolver,
     MercadoTokenProvider,
@@ -320,6 +321,33 @@ def test_initialize_writes_nothing_outside_secrets_root(tmp_path) -> None:
     assert not os.path.exists(os.path.join(root, "data"))
 
 
+def test_initialize_never_modifies_symlink_target_mode(tmp_path) -> None:
+    """credentials 目录被符号链接占位时 initialize fail-closed，且绝不修改链接目标。"""
+    root = _secrets_root(tmp_path)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    os.chmod(victim, 0o700)
+    os.symlink(str(victim), os.path.join(root, "credentials"))
+    store = CredentialStore(root)
+    with pytest.raises(ConfigurationError) as exc:
+        store.initialize()
+    assert _reason(exc.value) == "unsafe_symlink"
+    assert os.path.islink(os.path.join(root, "credentials"))  # 未被替换为真实目录
+    assert stat.S_IMODE(os.stat(victim).st_mode) == 0o700  # 链接目标模式未被修改
+    assert os.listdir(str(victim)) == []
+
+
+def test_initialize_creates_exact_0700_under_tightening_umask(tmp_path) -> None:
+    """mkdir(0o700) 受 umask 只会收紧：无按路径 chmod 也能落位 0700。"""
+    root = _secrets_root(tmp_path, name="secrets_u")
+    previous = os.umask(0o077)
+    try:
+        CredentialStore(root).initialize()
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(os.stat(os.path.join(root, "credentials")).st_mode) == 0o700
+
+
 # ---------------------------------------------------------------------------
 # 3) 文档外壳与嵌套 secret 白名单（合同 §2.2；64 KiB / UTF-8 / 重复键 / 漂移）
 # ---------------------------------------------------------------------------
@@ -425,6 +453,44 @@ def test_read_rejects_secret_value_drift(tmp_path) -> None:
         with pytest.raises(ConfigurationError) as exc:
             store.read(f"c{index}")
         assert _reason(exc.value) == reason, (index, doc)
+
+
+_OPTIONAL_SECRET_ROWS = [
+    (CredentialKind.MERCADO_LIBRE_OAUTH, "refresh_token"),
+    (CredentialKind.MERCADO_LIBRE_OAUTH, "expires_at"),
+    (CredentialKind.MERCADO_LIBRE_OAUTH, "client_id"),
+    (CredentialKind.MERCADO_LIBRE_OAUTH, "client_secret"),
+    (CredentialKind.PARIS_API, "pim_bff_api_key"),
+]
+
+_REQUIRED_BY_KIND: dict[CredentialKind, dict[str, str]] = {
+    CredentialKind.MERCADO_LIBRE_OAUTH: {"access_token": "at"},
+    CredentialKind.PARIS_API: {"public_api_key": "pk"},
+}
+
+
+@pytest.mark.parametrize(("kind", "field"), _OPTIONAL_SECRET_ROWS)
+def test_optional_secret_absent_maps_none_but_explicit_null_rejected(
+    tmp_path, kind: CredentialKind, field: str
+) -> None:
+    """可选字段：字段**不存在**才映射 None；存在但显式 null 属类型漂移拒绝。"""
+    store = _store(tmp_path)
+    required = _REQUIRED_BY_KIND[kind]
+    # 1) 字段缺省：解码成功，DTO 对应字段为 None
+    absent = _shell(kind.value, dict(required))
+    _write_raw(store, "absent", _raw(absent))
+    document = store.read("absent")
+    assert document is not None
+    assert kind_of(document) is kind
+    assert getattr(document, field) is None
+    # 2) 字段存在但值为 null：stable invalid_type，不得当作 omitted
+    with_null = _shell(kind.value, {**required, field: None})
+    _write_raw(store, "null", _raw(with_null))
+    with pytest.raises(ConfigurationError) as exc:
+        store.read("null")
+    assert _reason(exc.value) == "invalid_type"
+    # 失败读取不修改损坏文件，目录无新增物
+    assert _entries(store) == {"absent.json", "null.json"}
 
 
 def test_read_accepts_semantic_equivalents_and_leaves_tampering_untouched(tmp_path) -> None:
@@ -613,6 +679,80 @@ def test_pre_replace_write_failure_creates_nothing(tmp_path, monkeypatch) -> Non
         store.put("cred_1", _ai())
     assert _entries(store) == set()
     assert store.read("cred_1") is None
+
+
+def _patch_dir_fsync(monkeypatch, *, always_fail: bool):
+    """注入目录 fd 的 fsync 失败（常规文件 fd 不受影响）。
+
+    ``always_fail=False``：只让首次目录 fsync 失败（恢复重试可成功）；
+    ``always_fail=True``：目录 fsync 持续失败（恢复本身也失败 → outcome_unknown）。
+    """
+    real_fsync = os.fsync
+    state = {"failed": False}
+
+    def flaky(fd: int) -> None:
+        is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if is_dir and (always_fail or not state["failed"]):
+            state["failed"] = True
+            raise OSError("injected directory fsync failure")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", flaky)
+
+
+def _no_hidden_temps(store: CredentialStore) -> set[str]:
+    return {entry for entry in _entries(store) if not entry.startswith(".cred-")}
+
+
+def test_put_recovers_when_post_replace_dir_fsync_fails_once(tmp_path, monkeypatch) -> None:
+    """put：后替换目录 fsync 单次失败 → 移除新目标，无临时/备份残留。"""
+    store = _store(tmp_path)
+    _patch_dir_fsync(monkeypatch, always_fail=False)
+    with pytest.raises(CommerceOpsError) as exc:
+        store.put("cred_1", _ai())
+    assert exc.value.public_code == "internal_error"
+    assert _entries(store) == set()  # 新目标已移除
+    assert store.read("cred_1") is None
+
+
+def test_rotate_recovers_when_post_replace_dir_fsync_fails_once(tmp_path, monkeypatch) -> None:
+    """rotate：后替换目录 fsync 单次失败 → 用同目录备份原子恢复旧内容。"""
+    store = _store(tmp_path)
+    store.put("cred_1", _ai())
+    raw_old = Path(os.path.join(_creds(store), "cred_1.json")).read_bytes()
+    _patch_dir_fsync(monkeypatch, always_fail=False)
+    with pytest.raises(CommerceOpsError) as exc:
+        store.rotate("cred_1", AICredential(api_key="sk-other"))
+    assert exc.value.public_code == "internal_error"
+    assert Path(os.path.join(_creds(store), "cred_1.json")).read_bytes() == raw_old
+    assert _no_hidden_temps(store) == {"cred_1.json"} and _entries(store) == {"cred_1.json"}
+    assert store.read("cred_1") == _ai()
+
+
+@pytest.mark.parametrize("operation", ["put", "rotate"])
+def test_recovery_failure_reports_outcome_unknown(
+    tmp_path, monkeypatch, operation: str
+) -> None:
+    """恢复本身失败（目录 fsync 持续失败）→ stable outcome_unknown，不声称保留旧值。"""
+    store = _store(tmp_path)
+    store.put("cred_1", _ai())
+    raw_old = Path(os.path.join(_creds(store), "cred_1.json")).read_bytes()
+    _patch_dir_fsync(monkeypatch, always_fail=True)
+    with pytest.raises(CommerceOpsError) as exc:
+        if operation == "put":
+            store.put("cred_2", _ai())
+        else:
+            store.rotate("cred_1", AICredential(api_key="sk-other"))
+    assert exc.value.public_code == "internal_error"
+    assert exc.value.details.get("reason") == "outcome_unknown"
+    assert "outcome" in str(exc.value) and "outcome_unknown" not in str(exc.value)
+    # 清理尽力而为：无隐藏临时/备份残留
+    if operation == "put":
+        assert _entries(store) == {"cred_1.json"}
+    else:
+        # 确定性实现已把备份原子换回：内容为旧值且目录无残留
+        assert _no_hidden_temps(store) == {"cred_1.json"}
+        assert Path(os.path.join(_creds(store), "cred_1.json")).read_bytes() == raw_old
 
 
 def test_symlink_and_overwide_file_targets_fail_closed(tmp_path) -> None:
