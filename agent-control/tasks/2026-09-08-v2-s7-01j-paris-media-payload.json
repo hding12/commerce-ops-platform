@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-08-v2-s7-01j-paris-media-payload",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01j-paris-media-payload",
+  "objective": "修正 Paris 发布 payload composer 的媒体闭环：把 READY ExternalPictureMapping 中 Paris upload-temp 返回的 HTTPS URL 按 SKU、hero-first 有序编译为 variants[].medias，而不是稳定阻断或静默输出空数组。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/channel/paris_payload.py",
+    "commerce-ops/tests/test_paris_payload_composer.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "paris-ops/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_paris_payload_composer.py commerce-ops/tests/test_cross_adapter_v2_contract.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "mapping 仍需完整通过 plan/source/account/SKU 覆盖绑定校验；每个成员 medias 使用 mapping 的 hero-first 有序引用并编译为 position 从 1 连续递增、src 为对应 URL。",
+    "只接受绝对 HTTPS URL，拒绝 userinfo、fragment、控制字符、空白和非 http(s) 方案；不回显被拒绝 URL。是否保留 query 必须明确且测试覆盖，不能把 query 内容写入错误或 repr。",
+    "提供 mapping 时不得静默丢图；不提供 mapping 的旧空 medias 行为可保留用于明确的无图 schema 兼容，但文档必须说明生产确认链将在媒体准备门禁要求 mapping。",
+    "价格、库存、类目和发布决定仍只来自冻结计划；不读取网络、文件、SQLite 或 AI。",
+    "只生成一个 allowlist 提交，不读取正式数据、凭证或网络。"
+  ]
+}

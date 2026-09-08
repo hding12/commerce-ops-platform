@@ -1,0 +1,36 @@
+{
+  "task_id": "2026-09-08-v2-s7-01k-channel-media-status",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01k-channel-media-status",
+  "objective": "为渠道图片准备增加纯只读、可刷新持久状态查询：按 Plan 解析完整媒体选择并读取每个账号级内容记录，返回 READY/PENDING/FAILED/UNKNOWN/MISSING 汇总，供 Web 展示与确认前门禁，不触发上传。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/media_preparation.py",
+    "commerce-ops/src/commerce_ops/application/channel/media_preparation_service.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/channel_media_repository.py",
+    "commerce-ops/tests/test_channel_media_preparation_contracts.py",
+    "commerce-ops/tests/test_channel_media_preparation_service.py",
+    "commerce-ops/tests/test_channel_media_repository_sqlite.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_media_preparation_contracts.py commerce-ops/tests/test_channel_media_preparation_service.py commerce-ops/tests/test_channel_media_repository_sqlite.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "Repository 新增按 channel_account_key+sha256 读取任意状态的只读方法；不存在返回 None，存在则严格解码，不改变原 find_ready/claim/settle 语义。",
+    "新增不可变公开状态 DTO 与 ChannelMediaPreparationService.inspect(plan) 或等价窄入口；查询先解析并复核 selection 绑定，按唯一内容键统计 MISSING/PENDING/READY/FAILED/UNKNOWN，总数与素材唯一内容数一致。",
+    "状态必须能明确区分未准备、进行中、明确失败和结果未知；只有全部 READY 才 overall READY，并可返回/编译完整 ExternalPictureMapping；任何查询都不 claim、不 settle、不上传、不写库。",
+    "FAILED/UNKNOWN 只公开固定分类和安全计数，不回显媒体 id/hash/外部 URL/路径/原始错误；损坏记录 fail-closed。",
+    "只生成一个 allowlist 提交，不读取正式数据、凭证或网络。"
+  ]
+}

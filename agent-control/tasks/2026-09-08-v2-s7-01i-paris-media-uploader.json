@@ -1,0 +1,35 @@
+{
+  "task_id": "2026-09-08-v2-s7-01i-paris-media-uploader",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01i-paris-media-uploader",
+  "objective": "实现 Paris ChannelMediaUploader 生产适配器：从受控本地媒体 Port 读取不可变 bytes，经注入 Paris BFF upload-temp 单图上传，归一为 READY/FAILED/UNKNOWN，READY external_picture_id 使用返回的 HTTPS 临时媒体 URL。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "paris-ops/tool-src/src/paris_ops/adapters/v2/session.py",
+    "paris-ops/tool-src/tests/test_v2_media_upload_protocol.py",
+    "commerce-ops/src/commerce_ops/adapters/channel/paris_media_upload.py",
+    "commerce-ops/tests/test_paris_media_upload_adapter.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_paris_media_upload_adapter.py",
+    "cd paris-ops/tool-src && ../.venv/bin/python -m pytest -q tests/test_v2_media_upload_protocol.py tests/test_v2_adapter.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "BffClient Protocol 只增加既有 PimBffClient.upload_temp_media 的窄签名，不创建 client、不读取凭证。",
+    "适配器严格校验 account/media/hash，读取 bytes 后复核 sha256，并使用安全确定性文件名与可识别 MIME；不接受路径输入。",
+    "ApiResult 成功且响应恰好解析出一个绝对 HTTPS URL才返回 READY；明确 4xx/5xx/业务拒绝返回固定 FAILED 分类；超时、断线、响应形状不确定返回 UNKNOWN，禁止自动重试。",
+    "公开 DTO/错误/repr 不泄漏 URL query 中的敏感信息、原始响应、路径、凭证或图片 bytes；测试仅用 fake BFF 与合成 bytes。",
+    "只生成一个 allowlist 提交，不访问真实网络、正式数据或凭证。"
+  ]
+}

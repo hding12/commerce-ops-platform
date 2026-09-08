@@ -1,0 +1,31 @@
+{
+  "task_id": "2026-09-08-v2-s7-01h-inventory-availability-adapter",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01h-inventory-availability-adapter",
+  "objective": "实现生产 InventoryAvailabilityPort 只读适配器，把真实库存余额与全部渠道占用按既有 derive_availability_snapshot 规则组合，供 Channel Plan Checks 与 Worker 发送前门禁复用。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/adapters/inventory/channel_availability.py",
+    "commerce-ops/tests/test_channel_inventory_availability_adapter.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_inventory_availability_adapter.py commerce-ops/tests/test_channel_plan_checks.py commerce-ops/tests/test_channel_worker.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "构造依赖既有 InventoryLedgerRepository 与 ChannelAllocationRepository 的只读窄面，check_available_units 只读且返回冻结 InventoryAvailability DTO。",
+    "SKU 未开户不得伪装为 0，必须用既有安全 CommerceOpsError fail-closed；仓库异常不泄漏路径或业务值。",
+    "available_base_units 必须精确等于 derive_availability_snapshot 的 remaining_publishable，包含 confirmed allocation 与 unknown exposure，不能只做 on_hand - confirmed。",
+    "代表性测试覆盖无占用、已确认占用、UNKNOWN 暴露、超分配归零、SKU 缺失和依赖形状错误；不修改库存或分配状态。",
+    "只生成一个 allowlist 提交，不读取正式数据、凭证或网络。"
+  ]
+}
