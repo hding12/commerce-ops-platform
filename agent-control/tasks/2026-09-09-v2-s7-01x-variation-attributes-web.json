@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-09-v2-s7-01x-variation-attributes-web",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01x-variation-attributes-web",
+  "objective": "把官方 allow_variations 属性接入 Listing Plan 中文向导：用户显式选择变体维度并为每个 SKU 填写西语值，保存、恢复和复查时完整保留，禁止从 variant_key 猜测。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/api/channel.py",
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/src/commerce_ops/web/static/css/channel.css",
+    "commerce-ops/src/commerce_ops/web/templates/listing_plan.html",
+    "commerce-ops/tests/test_channel_api.py",
+    "commerce-ops/tests/test_channel_frontend_contracts.py",
+    "commerce-ops/tests/test_channel_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_api.py commerce-ops/tests/test_channel_frontend_contracts.py commerce-ops/tests/test_channel_web_composition.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "严格请求模型 content 接受 variation_attributes: internal_sku→attribute_id→string，_draft_dto 原样传入 ListingContent；计划公开投影与恢复 GET 输出该字段，旧草稿缺失时按空映射兼容，拒绝额外字段、未知 SKU 和坏值。",
+    "官方属性响应中 allow_variations=false 的属性继续作为商品级属性；在 one_listing_with_variations 模式下，allow_variations=true 的属性提供清晰中文‘作为变体维度’选择，选中后按当前成员 SKU 逐行填写，不得同时写入 item attributes。one_listing_per_sku 模式不要求变体组合并保持商品级填写语义。",
+    "同一计划所有 SKU 使用完全相同的已选择维度集合；每个选中维度每个 SKU 均必填，domain 存在时只能选择官方西语值，无 domain 时接受用户西语文本。不得自动选择维度、从 variant_key/颜色名/尺码名猜测、调用 AI 或修改价格库存。",
+    "切换成员、模式、类目或取消维度时以明确可理解方式清理不再有效的 variation_attributes，不能留下隐藏脏值；保存草稿、刷新恢复、克隆复查和第 4 步摘要均显示每 SKU 组合。",
+    "遵循既有中文设计系统并明确区分商品级属性与变体属性；加载、空态、错误、键盘焦点和窄屏可读。测试覆盖多 SKU/domain/自由值、保存恢复、未知 SKU、维度不完整、模式切换与禁止猜测；不访问网络、凭证、正式数据或生产 API，只提交 allowlist 文件。"
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-09-v2-s7-01w-per-listing-payload-set",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01w-per-listing-payload-set",
+  "objective": "修复 one_listing_per_sku 多成员确认时复用同一 payload 的领域缺口：引入强类型逐 Listing payload 集合，计划冻结整组清单，每个 Submission 只冻结并发送自己的渠道文档。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/payload.py",
+    "commerce-ops/src/commerce_ops/application/channel/services.py",
+    "commerce-ops/src/commerce_ops/application/channel/__init__.py",
+    "commerce-ops/tests/test_channel_payload.py",
+    "commerce-ops/tests/test_channel_services.py",
+    "commerce-ops/tests/test_channel_worker.py",
+    "commerce-ops/tests/test_channel_sqlite_repository.py",
+    "commerce-ops/tests/test_channel_store_sqlite.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_payload.py commerce-ops/tests/test_channel_services.py commerce-ops/tests/test_channel_worker.py commerce-ops/tests/test_channel_sqlite_repository.py commerce-ops/tests/test_channel_store_sqlite.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增不可变 ComposedPlanPayloads/等价强类型 DTO：每项由可选 internal_sku 与 JSON-safe payload document 构成；构造 canonical 深拷贝并拒绝重复/坏 SKU、非 JSON 值、空集合或可变引用漂移，不导入渠道、Web、存储或 AI。",
+    "与 ListingPlan 组合严格对应：one_listing_with_variations 必须恰好一项且 internal_sku=None；one_listing_per_sku 必须每个 plan member 恰好一项且 internal_sku 精确覆盖成员，顺序按 plan.members 确定。单文档旧调用仅在单 Listing 语义下向后兼容，多成员 one_listing_per_sku 传单文档必须 fail-closed，绝不复制到多个 Submission。",
+    "confirm_plan 对整组 payload 生成确定性 canonical 计划冻结清单用于幂等/hash；_persist_confirm_publish 为每个派生 Listing 选择对应子文档并以 plan.schema_version 独立 freeze 到 Submission。Worker 不解析清单，只发送 Submission 自己的原始渠道 payload。",
+    "同一计划同一组重放返回既有 Submission/Job；任一子文档、顺序、SKU 归属漂移均 conflict 或稳定 invalid_state，不能产生半批新 Job。现有单 Listing 行为和冻结 hash 语义保持可解释兼容。",
+    "测试明确证明两个 SKU 的不同 title/price/quantity/pictures 不串线，Worker 对两个 Job 分别发送对应文档；不从 variant_key 猜测属性，不生成价格/库存，不访问网络、凭证、正式数据或运行态；只提交 allowlist 文件。"
+  ]
+}
