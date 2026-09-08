@@ -14,11 +14,17 @@
   integrity/FK/schema 三查 + DB 行↔Revision↔blob 引用校验 → **只经一次根级
   ``os.rename`` 激活完整目标**（禁止逐组件激活；``os.replace`` 目录语义与
   ``os.rename`` 一致，均为单次目录交换）。
-- 目标约束（fail-closed）：目标必须不存在或为**空真实目录**；拒绝目标自身/最近
-  祖先符号链接、非空/隐藏内容与未知类型；目标与备份/secrets/forbidden root 的
-  realpath 重叠一律拒绝（``target_overlap``）。既有目标与 manifest **整树精确一致**
+- 目标约束（fail-closed）：目标必须不存在或为**空真实目录**；目标自身与**任一既存
+  祖先**（从文件系统根逐级向下 lstat，不只查直接父目录）不得是符号链接、父目录
+  必须为已存在真实目录，拒绝非空/隐藏内容与未知类型；目标与备份/secrets/forbidden
+  root 的 realpath 重叠一律拒绝（``target_overlap``）。既有目标与 manifest **整树
+  精确一致**
   （文件集合/大小/哈希一致、目录集合与恢复产物形状一致、无多余目录/未知占位）→
   ``already_restored`` 零写；任何漂移 → ``activation_conflict``，绝不覆盖。
+- 祖先链检查同义覆盖 ``evidence_dir``：报告只写入显式证据目录，且该目录连同全部
+  既存祖先必须是真实目录（无中间符号链接），防止证据经中间 symlink 逃逸到非预期
+  位置。调用方应传解析后的真实路径（开发机 macOS 的 ``/tmp``/``/var`` 属系统
+  别名 symlink，传 ``/private/tmp``/``/private/var`` 形态的真实路径）。
 - 原子边界：复制/校验/rename 前的任意故障都清理 sibling staging、不留半根；
   ``os.rename`` 是单次原子目录交换——激活后故障（父目录 fsync/证据/审计失败）由
   **重复调用**经整树精确比对识别为 ``already_restored`` 收敛；rename 因目标被并发
@@ -168,6 +174,50 @@ def _ls_kind(path: str) -> str:
     if stat.S_ISREG(info.st_mode):
         return "file"
     return "other"
+
+
+def _require_real_directory_chain(
+    path: str, *, what: str, missing_reason: str, unsafe_reason: str
+) -> None:
+    """要求 ``path`` 存在且其自身与**全部既存祖先**都是真实目录（无符号链接）。
+
+    从文件系统根向 ``path`` 逐级 ``lstat``：任一既存组件是符号链接或非目录 →
+    ``ConfigurationError``（``unsafe_reason``）——直接父目录与任意**中间祖先**
+    symlink 都被拒绝，不依赖 ``os.path.realpath`` 的最长既存前缀解析，防止写入经
+    中间 symlink 逃逸到调用方未指定的位置。
+
+    - 只接受已 ``normpath`` 的绝对路径；逐级向下的过程中第一个缺失组件即说明
+      ``path`` 不存在 → ``ConfigurationError``（``missing_reason``）；
+    - 检查窗口与路径写操作之间的 TOCTOU 竞态与同仓其它路径式写入原语同风险
+      （写方应持全局写锁并配合 forbidden/backup realpath 重叠收口）。
+    """
+    components = path.split(os.sep)
+    if not components or components[0] != "":
+        raise _storage_error()
+    probe = os.sep
+    for part in components[1:]:
+        if not part:
+            continue
+        probe = os.path.join(probe, part)
+        try:
+            info = os.lstat(probe)
+        except FileNotFoundError:
+            raise ConfigurationError(
+                f"{what} does not exist",
+                details={"reason": missing_reason},
+            ) from None
+        except OSError as exc:
+            raise _storage_error() from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise ConfigurationError(
+                f"{what} must not have symbolic-link ancestors",
+                details={"reason": unsafe_reason},
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            raise ConfigurationError(
+                f"{what} must be a real directory",
+                details={"reason": unsafe_reason},
+            )
 
 
 def _clean_explicit_path(value: object, *, field: str) -> str:
@@ -588,8 +638,9 @@ class RestoreService:
 
         - 只接受显式路径；``secrets_root``/``forbidden_roots`` 未提供时跳过对应
           重叠检查（调用方仍负责不传入敏感路径）。
-        - ``evidence_dir`` 提供时必须是已存在真实目录；成功结果（含幂等
-          ``already_restored``）把确定性 restore-report 原子写入该目录。
+        - ``evidence_dir`` 提供时必须是已存在真实目录（含全部既存祖先无符号链接）；
+          成功结果（含幂等 ``already_restored``）把确定性 restore-report 原子写入
+          该目录。
         - 注入审计端口时要求显式 ``event_id`` 与 timezone-aware ``occurred_at``
           （每次尝试必须使用新的 ``event_id``，审计为追加式）。
         """
@@ -619,12 +670,12 @@ class RestoreService:
         cleaned_evidence: str | None = None
         if evidence_dir is not None:
             cleaned_evidence = _clean_explicit_path(evidence_dir, field="evidence_dir")
-            kind = _ls_kind(cleaned_evidence)
-            if kind == "symlink" or kind != "dir":
-                raise ConfigurationError(
-                    "the evidence directory must be a real existing directory",
-                    details={"reason": REASON_INVALID_EVIDENCE_DIR},
-                )
+            _require_real_directory_chain(
+                cleaned_evidence,
+                what="the evidence directory",
+                missing_reason=REASON_INVALID_EVIDENCE_DIR,
+                unsafe_reason=REASON_INVALID_EVIDENCE_DIR,
+            )
 
         # 审计参数（event_id/occurred_at 只在注入审计端口时必需；逐次尝试唯一）。
         cleaned_event_id: str | None = None
@@ -775,18 +826,14 @@ class RestoreService:
                 )
 
     def _require_target_parent(self, parent: str) -> None:
-        """目标父目录必须已存在且为真实目录（staging 建在其内；不自动创建）。"""
-        kind = _ls_kind(parent)
-        if kind == "missing":
-            raise ConfigurationError(
-                "the restore target parent directory does not exist",
-                details={"reason": REASON_TARGET_PARENT_MISSING},
-            )
-        if kind == "symlink" or kind != "dir":
-            raise ConfigurationError(
-                "the restore target parent must be a real directory without symbolic links",
-                details={"reason": REASON_UNSAFE_TARGET_PARENT},
-            )
+        """目标父目录必须已存在且为真实目录，且连同全部既存祖先都无符号链接
+        （staging 建在其内；不自动创建）。"""
+        _require_real_directory_chain(
+            parent,
+            what="the restore target parent",
+            missing_reason=REASON_TARGET_PARENT_MISSING,
+            unsafe_reason=REASON_UNSAFE_TARGET_PARENT,
+        )
 
     # ------------------------------------------------------------ 目标评估
 

@@ -193,12 +193,14 @@ def _make_stack(base: Path) -> Stack:
 
 @pytest.fixture
 def stack(tmp_path) -> Stack:
-    return _make_stack(tmp_path)
+    # macOS 的 /tmp 与 /var 是系统级 symlink（/private/tmp、/private/var）；恢复内核
+    # 逐级拒绝任一既存祖先 symlink，测试基座须用解析后的真实路径。
+    return _make_stack(Path(os.path.realpath(tmp_path)))
 
 
 @pytest.fixture
 def empty_stack(tmp_path) -> Stack:
-    return _make_stack(tmp_path)
+    return _make_stack(Path(os.path.realpath(tmp_path)))
 
 
 def _conn(db: SQLiteDatabase) -> sqlite3.Connection:
@@ -757,6 +759,62 @@ class TestTargetSafety:
             )
         assert _reason(caught.value) == "unsafe_target_parent"
         assert _entries(real_parent) == set()
+
+    def test_target_with_intermediate_ancestor_symlink_rejected(
+        self, stack: Stack
+    ) -> None:
+        """反例：直接父目录是真实目录、但其祖先含 symlink → 逐级祖先检查拒绝。
+
+        修复前 ``_require_target_parent`` 只 lstat 直接父目录会放行此类路径，staging
+        创建与 rename 会经中间 symlink 逃逸到链接指向处。
+        """
+        backup = _create_backup(stack, backup_id="bck-restore-ancestor-link")
+        backup_before = _tree_snapshot(backup)
+        real_area = stack.base / "real-area"
+        real_area.mkdir()
+        (real_area / "mid").mkdir()
+        alias = stack.base / "alias-area"
+        os.symlink(real_area, alias)
+        # parent（alias/mid）在词法上是真实目录，但中间祖先 alias 是 symlink。
+        target = alias / "mid" / "restored-root"
+        assert os.path.isdir(target.parent)  # 直接父目录本身确为真实目录
+
+        with pytest.raises(ConfigurationError) as caught:
+            _call_restore(stack, _make_restore_service(stack), backup, target)
+        assert _reason(caught.value) == "unsafe_target_parent"
+        # 链接指向处零写（无 staging/目标）；链接本身与备份不变。
+        assert _entries(real_area / "mid") == set()
+        assert os.path.islink(alias)
+        assert _tree_snapshot(backup) == backup_before
+
+    def test_evidence_dir_with_intermediate_ancestor_symlink_rejected(
+        self, stack: Stack
+    ) -> None:
+        """反例：证据目录自身是真实目录、但其祖先含 symlink → 逐级祖先检查拒绝
+        （防止 restore-report 经中间 symlink 写入链接指向处）。"""
+        backup = _create_backup(stack, backup_id="bck-restore-evidence-ancestor-link")
+        real_area = stack.base / "real-evidence-area"
+        real_area.mkdir()
+        (real_area / "evidence").mkdir()
+        alias = stack.base / "alias-evidence"
+        os.symlink(real_area, alias)
+        evidence = alias / "evidence"
+        target_parent, _evidence_dir = _restore_env(stack)
+        target = target_parent / "ev-ancestor-root"
+
+        with pytest.raises(ConfigurationError) as caught:
+            _call_restore(
+                stack,
+                _make_restore_service(stack),
+                backup,
+                target,
+                evidence_dir=evidence,
+            )
+        assert _reason(caught.value) == "invalid_evidence_dir"
+        # 链接指向处未被写入任何报告；目标未创建；备份不变。
+        assert _entries(real_area / "evidence") == set()
+        assert not target.exists()
+        assert _entries(target_parent) == set()
 
     def test_target_parent_missing_is_rejected(self, stack: Stack) -> None:
         backup = _create_backup(stack, backup_id="bck-restore-parent-missing")
