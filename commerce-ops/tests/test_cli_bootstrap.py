@@ -437,12 +437,14 @@ def test_user_resolver_is_real_and_fail_closed(tmp_path) -> None:
 def test_web_group_blockers_lists_verified_missing_production_symbols() -> None:
     """公开阻塞符号表：只含已核实缺失生产实现的组与符号（绝不 fake/None 冒充）。
 
-    四组均做过方法面核实：media 缺 ``MutationExecutor`` 所需业务前置检查器；
-    inventory 缺 web 分配服务的 ``ReallocationStore`` 生产实现（infra 仓库方法
-    面不匹配）；intake/channel 缺对应生产 Port 实现。
+    media 已合入真实生产组合（``cli.media_composition`` / ``cli.bootstrap`` 默认
+    装配，见 ``test_cli_bootstrap_media``），不再出现在 blockers；其余三组均做过
+    方法面核实：inventory 缺 web 分配服务的 ``ReallocationStore`` 生产实现
+    （infra 仓库方法面不匹配）；intake/channel 缺对应生产 Port 实现。
     """
     blockers = bootstrap.web_group_blockers()
-    assert set(blockers) == {"intake", "media", "inventory", "channel"}
+    assert set(blockers) == {"intake", "inventory", "channel"}
+    assert "media" not in blockers
     for symbol in (
         "IntakeProposalValidationPort",
         "IntakeGenerationConfigResolver",
@@ -454,14 +456,16 @@ def test_web_group_blockers_lists_verified_missing_production_symbols() -> None:
         "IntakeProductApplyExecutor",
     ):
         assert symbol in blockers["intake"]
-    assert blockers["media"] == ("MutationPreconditionChecker(product.apply detail mutation)",)
     assert "ReallocationStore" in blockers["inventory"]
     assert "PlanPayloadComposer" in blockers["channel"]
     assert any("ChannelAdapter" in symbol for symbol in blockers["channel"])
 
 
 def test_web_dependencies_default_requires_all_groups_fail_closed(tmp_path) -> None:
-    """默认不再静默返回全 None bundle：缺组即 fail-closed 并给出精确阻塞符号。"""
+    """默认不再静默返回全 None bundle：缺组即 fail-closed 并给出精确阻塞符号。
+
+    media 组为真实默认装配，不在缺组集合；intake/inventory/channel 仍为 blocker。
+    """
     runtime = _seeded_runtime(tmp_path)
     with pytest.raises(ConfigurationError) as exc_info:
         runtime.web_dependencies()
@@ -471,31 +475,45 @@ def test_web_dependencies_default_requires_all_groups_fail_closed(tmp_path) -> N
         "channel_services",
         "intake_services",
         "inventory_services",
-        "media_services",
     ]
     blockers = error.details["blockers"]
+    assert set(blockers) == {"intake", "inventory", "channel"}
     assert "IntakeProposalValidationPort" in blockers["intake"]
     assert "ReallocationStore" in blockers["inventory"]
     assert "PlanPayloadComposer" in blockers["channel"]
     blob = f"{error} | {json.dumps(error.details)}"
     assert _config(tmp_path).data_root not in blob
-    # 部分注入也 fail-closed（不允许半启用静默缺口）
+    # 部分注入也 fail-closed（不允许半启用静默缺口）；media 已默认装配故不在缺组
     with pytest.raises(ConfigurationError) as exc_info_partial:
         runtime.web_dependencies(csrf_secret=_CSRF)
     assert exc_info_partial.value.details["reason"] == "unavailable_dependencies"
-    assert "media_services" in exc_info_partial.value.details["groups"]
+    assert "media_services" not in exc_info_partial.value.details["groups"]
 
 
 def test_web_dependencies_explicit_partial_allows_empty_web(tmp_path) -> None:
-    """显式 require_all_groups=False 才允许部分/空 Web（不静默）。"""
+    """显式 require_all_groups=False 才允许部分/空 Web（不静默）。
+
+    media 组属真实默认装配随 partial 一起给出（真实非 None bundle），未注入的
+    intake/inventory/channel 保持 None（详见 ``test_cli_bootstrap_media``）。
+    """
     runtime = _seeded_runtime(tmp_path)
     deps = runtime.web_dependencies(require_all_groups=False)
     kwargs = deps.to_create_app_kwargs()
     assert kwargs["csrf_secret"] is None  # 未显式注入 secret → 写面关闭
     assert kwargs["intake_services"] is None
-    assert kwargs["media_services"] is None
     assert kwargs["inventory_services"] is None
     assert kwargs["channel_services"] is None
+    # media 组默认装配真实非 None bundle（字段完整生产服务，绝不 None/fake）
+    from commerce_ops.web.api import MediaApiServices
+
+    media = kwargs["media_services"]
+    assert isinstance(media, MediaApiServices)
+    assert media.detail_action is not None
+    assert media.gallery_upload is not None
+    assert media.gallery_query is not None
+    assert media.hero_query is not None
+    assert media.hero_mutation is not None
+    assert media.workspace_query is not None
     # 缺省只信回环代理；允许 Host 空集（fail-closed，须显式放行）
     assert kwargs["trusted_proxy_hosts"] == {"127.0.0.1", "::1"}
     assert kwargs["allowed_hosts"] == frozenset()
