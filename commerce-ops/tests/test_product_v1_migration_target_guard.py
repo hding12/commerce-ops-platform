@@ -12,8 +12,9 @@ COMMERCE_OPS_SECRETS_ROOT）；不读取正式运行态。覆盖：
 - identity/items 冲突、多 run、损坏证据（SQLiteMigrationEvidenceRepository
   解码失败）→ 稳定冲突/损坏拒绝，零写；
 - media blob 内容与文件名不一致 → ``corrupt_target``；
-- migration 11-13 新增业务域表被识别为受管空结构（不误报 schema_mismatch），
-  NEW_EMPTY/MATCHING_RUN 出现不能归属的行 → 稳定 ``unknown_target_content``。
+- migration 11-13 新增业务域表与 migration 14 平台用户账号域（``users``）被
+  识别为受管空结构（不误报 schema_mismatch），NEW_EMPTY/MATCHING_RUN 出现
+  任何行 → 稳定 ``unknown_target_content``。
 """
 
 from __future__ import annotations
@@ -1158,18 +1159,19 @@ _NEW_DOMAIN_SEED: dict[str, tuple[str, tuple]] = {
 assert set(_NEW_DOMAIN_SEED) == set(_operational_domain_tables())
 
 
-class TestOperationalDomainTablesMigration13:
-    """migration 11-13 业务域表与完整（1..13）schema：空表作为受管结构被识别
-    （不误报 schema_mismatch）；NEW_EMPTY / MATCHING_RUN 出现任何不能归属的行
-    都以稳定 ConfigurationError reason=``unknown_target_content`` fail-closed。
+class TestOperationalDomainTablesSchema14:
+    """migration 11-13 业务域表在当前 schema 14 guard 下的空结构识别：空表作为
+    受管结构被识别（不误报 schema_mismatch）；NEW_EMPTY / MATCHING_RUN 出现任何
+    行都以稳定 ConfigurationError reason=``unknown_target_content`` fail-closed。
 
     注：MATCHING_RUN 中 run 自己派生的 SKU 开户台账行（assignment INSERT 触发
     器生成的 inventory balances/movements/operations）合法存在；本类种子行都不
-    属于 run（无 SKU assignment），因此对三张台账表也稳定触发归属拒绝。
+    属于 run（无 SKU assignment），因此对三张台账表也稳定触发归属拒绝。migration
+    14 新增的 ``users`` 账号域表由 ``TestUsersAccountDomainSchema14`` 单独覆盖。
     """
 
     def test_guard_recognizes_exact_current_schema_table_set(self, tmp_path, monkeypatch) -> None:
-        """防漂移：guard 期望表集 == 当前权威 migration（1..13）产出的真实表集
+        """防漂移：guard 期望表集 == 当前权威 migration（1..14）产出的真实表集
         （未来追加 migration 时本测试先于运行期误判暴露缺口）。"""
         import commerce_ops.infrastructure.migration.product_v1.target_guard as guard_mod
 
@@ -1188,6 +1190,7 @@ class TestOperationalDomainTablesMigration13:
             conn.close()
         assert actual == set(guard_mod._EXPECTED_TABLES)
         assert set(_operational_domain_tables()) <= actual
+        assert set(guard_mod._ACCOUNT_DOMAIN_TABLES) <= actual
 
     @pytest.mark.parametrize("table", _operational_domain_tables())
     def test_new_empty_operational_row_rejected(self, tmp_path, monkeypatch, table: str) -> None:
@@ -1233,6 +1236,82 @@ class TestOperationalDomainTablesMigration13:
             _guard(paths, database).inspect(expectation)
         assert exc.value.details["reason"] == "unknown_target_content"
         assert _count(database, table) == 1
+        assert _count(database, "migration_run_intents") == 1
+
+
+class TestUsersAccountDomainSchema14:
+    """migration 14 ``users`` 表在当前 schema 14 guard 下的空结构识别：空表被识别
+    为受管结构（NEW_EMPTY / MATCHING_RUN 都接受，不误报 schema_mismatch）；出现
+    任意用户行（目标承载了平台身份/账号事实）→ 稳定 ConfigurationError reason=
+    ``unknown_target_content`` fail-closed，guard 只读（零写）。
+    """
+
+    @staticmethod
+    def _seed_user(database: SQLiteDatabase) -> None:
+        """插入一条最小合法用户行（合成；guard 只按行数判定，无需真实账号语义）。"""
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute(
+                "INSERT INTO users (username, role, enabled, created_at, created_by,"
+                " updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("migrator", "admin", 1, _TS, "system:seed", _TS, "system:seed"),
+            )
+        finally:
+            conn.close()
+
+    def test_new_empty_empty_users_accepted(self, tmp_path, monkeypatch) -> None:
+        """NEW_EMPTY：schema 14 空 ``users`` 表（受管结构）被接受 → new_empty。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        assert _count(database, "users") == 0
+        inspection = _guard(paths, database).inspect(_expectation())
+        assert inspection.verdict == TargetVerdict.NEW_EMPTY
+
+    def test_matching_run_empty_users_accepted(self, tmp_path, monkeypatch) -> None:
+        """MATCHING_RUN：续跑目标空 ``users`` 表（受管结构）被接受 → matching_run。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation()
+        from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+        SQLiteMigrationEvidenceRepository(database).create_run(
+            expectation.run, expectation.items
+        )
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    def test_new_empty_user_row_rejected(self, tmp_path, monkeypatch) -> None:
+        """NEW_EMPTY：空目标混入任意用户行 → unknown_target_content（业务漂移）。
+
+        零写：guard 只读拒绝后行数与 run 证据都不变。
+        """
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        self._seed_user(database)
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_target_content"
+        assert _count(database, "users") == 1
+        assert _count(database, "migration_run_intents") == 0
+
+    def test_matching_run_user_row_rejected(self, tmp_path, monkeypatch) -> None:
+        """MATCHING_RUN：单 run 目标混入任意用户行 → unknown_target_content。
+
+        即使 run evidence 完全匹配也必须拒绝；guard 只读拒绝后零新增。
+        """
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation()
+        from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+        SQLiteMigrationEvidenceRepository(database).create_run(
+            expectation.run, expectation.items
+        )
+        self._seed_user(database)
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_target_content"
+        assert _count(database, "users") == 1
         assert _count(database, "migration_run_intents") == 1
 
 

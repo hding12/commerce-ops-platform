@@ -31,7 +31,9 @@
   mutation/revision/product/media/audit 集合 → ``unknown_target_content`` /
   ``schema_mismatch`` / ``unknown_rows``。
 - migration 11-13 运营域行（库存/成本/再分配/占用/渠道运营表；含 SKU 开户台账
-  的缺失、额外、重复或字段漂移）→ ``unknown_target_content``。
+  的缺失、额外、重复或字段漂移）→ ``unknown_target_content``；migration 14
+  平台用户账号域（``users``）任意行同样 → ``unknown_target_content``（空表作为
+  受管结构接受）。
 - run 存在但 identity/items 与期望不一致、存在多个 run → ``run_identity_conflict``
   / ``run_items_conflict`` / ``multiple_runs``。
 - 损坏状态（行解码/证据 decode 失败、blob 内容与名字不符、残缺 staging/权威
@@ -124,13 +126,14 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
     {frozenset(), frozenset({"revisions"}), frozenset({"revisions", "intake"})}
 )
 
-#: schema_migrations 之外的期望业务表（迁移 1..13 完整固定词表，与当前权威
+#: schema_migrations 之外的期望业务表（迁移 1..14 完整固定词表，与当前权威
 #: migration 结果精确一致）：migration 7 的 ``intake_sessions``、migration 8
 #: 的三张初始主图表（``product_initial_hero_intents`` / ``hero_versions`` /
 #: ``hero_version_bindings``）、migration 9/10 的三张交互媒体表
 #: （``media_asset_facts`` / ``product_gallery_assets`` /
 #: ``media_mutations``）属交互入库/媒体编辑运行态；migration 11-13 新增的
-#: S5 库存/成本/分配与 S6 渠道运营业务域表见 ``_OPERATIONAL_DOMAIN_TABLES``。
+#: S5 库存/成本/分配与 S6 渠道运营业务域表见 ``_OPERATIONAL_DOMAIN_TABLES``；
+#: migration 14 新增的平台用户账号域 ``users`` 见 ``_ACCOUNT_DOMAIN_TABLES``。
 #: 它们都可被当前软件识别为合法 schema 表，但不得与离线迁移目标混用（行级
 #: 拒绝 reason 见各检查：交互运行态表零行 → unknown_rows；运营域表零行/归属
 #: 性 → unknown_target_content——SKU 开户台账行在 MATCHING_RUN 允许 run 自行
@@ -178,6 +181,8 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "submissions",
         "submission_attempts",
         "channel_jobs",
+        # ---- migration 14 新增平台用户账号域（S7-01）----
+        "users",
     }
 )
 
@@ -242,6 +247,14 @@ _FOREIGN_OPERATIONAL_TABLES: Final[tuple[str, ...]] = (
 _OPERATIONAL_DOMAIN_TABLES: Final[tuple[str, ...]] = (
     _INVENTORY_LEDGER_TABLES + _FOREIGN_OPERATIONAL_TABLES
 )
+
+#: migration 14 平台用户账号域（``users`` 单表）。V1 离线迁移 run **永不写**；
+#: NEW_EMPTY 与 MATCHING_RUN 目标都必须**零行**——该域承载的是平台身份/账号
+#: 事实，任何用户行都意味着目标携带了迁移期之后的业务/身份内容（等价文件侧
+#: 未知内容），以稳定 ``unknown_target_content``（ConfigurationError）
+#: fail-closed（与 ``_FOREIGN_OPERATIONAL_TABLES`` 相同的零行门禁语义；空表则
+#: 作为受管结构被识别，不误报 schema_mismatch）。
+_ACCOUNT_DOMAIN_TABLES: Final[tuple[str, ...]] = ("users",)
 
 #: SKU 开户自动行（migration 11）的冻结派生值：migration 11 在
 #: ``sku_assignments`` 的 INSERT 触发器与 v10→v11 backfill 中，为每个
@@ -895,6 +908,25 @@ class MigrationTargetSqliteFilesGuard:
                     reason=R_UNKNOWN_TARGET_CONTENT,
                     message="operational domain rows must not mix with an offline migration target",
                 )
+        # migration 14 平台用户账号域同样必须零行（NEW_EMPTY 目标不得携带任何
+        # 身份/账号事实；无 run 即无账号创建路径，空表是受管结构的合法默认）。
+        self._require_zero_account_domain_rows(conn)
+
+    def _require_zero_account_domain_rows(self, conn: sqlite3.Connection) -> None:
+        """NEW_EMPTY/MATCHING_RUN 共用：migration 14 ``users`` 表必须零行。
+
+        V1 迁移 run 永不写平台用户账号域；出现任意用户行即目标承载了迁移期
+        之后的身份/业务内容，以稳定 ConfigurationError reason
+        ``unknown_target_content`` fail-closed（空表作为受管结构被识别，不误报
+        schema_mismatch）。
+        """
+        for table in _ACCOUNT_DOMAIN_TABLES:
+            row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+            if int(row[0]) != 0:
+                _configuration(
+                    reason=R_UNKNOWN_TARGET_CONTENT,
+                    message="account rows must not mix with an offline migration target",
+                )
 
     def _require_inventory_ledger_rows(self, conn: sqlite3.Connection) -> None:
         """MATCHING_RUN：migration 11 SKU 开户台账**精确冻结**校验。
@@ -1024,6 +1056,9 @@ class MigrationTargetSqliteFilesGuard:
                     reason=R_UNKNOWN_TARGET_CONTENT,
                     message="operational domain rows must not mix with an offline migration target",
                 )
+        # MATCHING_RUN 续跑目标同样零用户账号行（migration 14）：即使 run evidence
+        # 完全匹配，出现任意用户行也必须拒绝（unknown_target_content）。
+        self._require_zero_account_domain_rows(conn)
 
     @staticmethod
     def _require_zero_rows(
