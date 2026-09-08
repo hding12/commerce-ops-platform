@@ -475,7 +475,18 @@ def test_ownership_rules_declare_frozen_matrix() -> None:
     env_rule = rules[m.DEFAULT_ENV_FILE]
     assert (env_rule.owner, env_rule.group, env_rule.mode) == ("root", "commerce-ops", 0o640)
     secrets_rule = rules[m.DEFAULT_SECRETS_ROOT]
-    assert (secrets_rule.owner, secrets_rule.mode) == ("root", 0o700)
+    assert (secrets_rule.owner, secrets_rule.group, secrets_rule.mode) == (
+        "root",
+        "commerce-ops",
+        0o750,
+    )
+    # S7-01l：凭证目录纳入部署矩阵（root:commerce-ops 0750，组只读遍历）
+    creds_dir_rule = rules[os.path.join(m.DEFAULT_SECRETS_ROOT, "credentials")]
+    assert (creds_dir_rule.owner, creds_dir_rule.group, creds_dir_rule.mode) == (
+        "root",
+        "commerce-ops",
+        0o750,
+    )
     users_rule = rules[m.DEFAULT_CADDY_USERS_FILE]
     assert (users_rule.owner, users_rule.group, users_rule.mode) == ("root", "commerce-ops", 0o640)
     caddy_config_rule = rules[m.DEFAULT_CADDY_CONFIG]

@@ -5,6 +5,12 @@
 fail-closed）、文档外壳与嵌套 secret 白名单（重复键/未知键/schema_version/kind/
 字段漂移）、三类窄 Resolver 与稳定错误脱敏、put/rotate 原子提交与失败恢复、
 inspect 合同 metadata（存在性/指纹/kind/schema/权限状态/更新时间）与 repr 脱敏。
+
+S7-01l（服务组模式/只读 Reader）：服务组矩阵（目录 0750/文件 0640/owner+组精确
+校验、管理员写入后 group/模式恒符合矩阵、目录初始化自动校正）、组模式 fail-
+closed（符号链接、错误 owner/组、组写/other 位）、rotate 对漂移旧目标的矩阵化
+替换，以及 ``ServiceCredentialReader`` 只读面（可读 root:service-group 凭证、
+initialize/put/rotate 调用即拒绝、可注入 FileCredentialResolver）。
 """
 
 from __future__ import annotations
@@ -34,11 +40,15 @@ from commerce_ops.infrastructure.credentials import (
     CredentialKind,
     CredentialMetadata,
     CredentialPermissionStatus,
+    CredentialSecurityProfile,
     CredentialStore,
     FileCredentialResolver,
     MercadoToken,
     ParisCredential,
+    ServiceCredentialReader,
     parse_document,
+    private_owner_profile,
+    service_group_profile,
 )
 from commerce_ops.infrastructure.credentials.model import kind_of
 from commerce_ops.infrastructure.credentials.resolver import (
@@ -999,3 +1009,385 @@ def test_constructor_rejects_malformed_values_and_foreign_objects(tmp_path) -> N
         store.put("x", object())  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         FileCredentialResolver(object())  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 8) S7-01l：服务组模式（root:commerce-ops 0750/0640）与只读 ServiceCredentialReader
+# ---------------------------------------------------------------------------
+
+
+def _service_group_root(tmp_path: Path, name: str = "secrets") -> str:
+    """构造服务组模式 secrets 根：0750、组=当前进程主组（测试以当前用户模拟
+    root 管理员与专用组的读侧；不改动主机任何真实组）。"""
+    root = tmp_path / name
+    root.mkdir(exist_ok=True)
+    os.chmod(root, 0o750)
+    gid = os.getgid()
+    if os.stat(root).st_gid != gid:
+        os.chown(root, -1, gid)  # owner 可把组校正回自身主组（无特权需求）
+    assert os.stat(root).st_uid == os.geteuid()
+    return str(root)
+
+
+def _service_profile() -> CredentialSecurityProfile:
+    """测试注入的等价 profile：owner==当前 euid、组==当前 gid（模拟矩阵）。"""
+    return service_group_profile(owner_uid=os.geteuid(), group_gid=os.getgid())
+
+
+def test_profiles_are_frozen_matrices(tmp_path) -> None:
+    private = private_owner_profile()
+    assert (private.dir_mode, private.file_mode) == (0o700, 0o600)
+    assert private.owner_uid is None and private.group_gid is None
+    service = _service_profile()
+    assert (service.dir_mode, service.file_mode) == (0o750, 0o640)
+    assert service.owner_uid == os.geteuid() and service.group_gid == os.getgid()
+    # 非法 profile 值构造拒绝（确定性）
+    with pytest.raises(ValueError):
+        CredentialSecurityProfile(dir_mode=-1, file_mode=0o600, owner_uid=None, group_gid=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        CredentialSecurityProfile(dir_mode=0o700, file_mode=0o600, owner_uid=-2, group_gid=None)  # type: ignore[arg-type]
+    # CredentialStore 缺省 = 私有模式（既有行为不变）
+    store = CredentialStore(_secrets_root(tmp_path))
+    assert store._profile == private
+    assert store._profile.group_gid is None
+
+
+def test_service_group_initialize_creates_0750_dir_with_group(tmp_path) -> None:
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    creds = os.path.join(root, "credentials")
+    info = os.stat(creds)
+    assert stat.S_ISDIR(info.st_mode)
+    assert stat.S_IMODE(info.st_mode) == 0o750
+    assert info.st_uid == os.geteuid() and info.st_gid == os.getgid()
+    store.initialize()  # 幂等
+
+
+def test_service_group_initialize_repairs_drifted_dir_matrix(tmp_path) -> None:
+    """组模式 initialize 把既有（属主=调用者）目录的组/模式校正回矩阵。"""
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    creds = os.path.join(root, "credentials")
+    os.chmod(creds, 0o700)  # 漂移：组无遍历位（模拟旧版 0700 目录）
+    store.initialize()
+    assert stat.S_IMODE(os.stat(creds).st_mode) == 0o750  # 已校正
+    store.put("a", _ai())
+    assert store.read("a") == _ai()
+
+
+def test_service_group_initialize_refuses_foreign_owner_dir(tmp_path) -> None:
+    """写面守卫：固定 owner 矩阵不代管他人属主目录——initialize/put 以
+    writer_mismatch 在任何 fs 访问前拒绝；读面以 unsafe_owner fail-closed。"""
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    store.put("a", _ai())
+    # 换一个“矩阵 owner”预期（模拟读侧把 owner 认作别的管理员）
+    foreign = CredentialStore(
+        root,
+        profile=service_group_profile(
+            owner_uid=os.geteuid() + 1, group_gid=os.getgid()
+        ),
+    )
+    with pytest.raises(ConfigurationError) as exc:
+        foreign.initialize()
+    assert _reason(exc.value) == "writer_mismatch"
+    with pytest.raises(ConfigurationError) as exc:
+        foreign.put("b", _ai())
+    assert _reason(exc.value) == "writer_mismatch"
+    # 读面（非写面）仍逐目录复核矩阵：属主不符 → unsafe_owner
+    with pytest.raises(ConfigurationError) as exc:
+        foreign.read("a")
+    assert _reason(exc.value) == "unsafe_owner"
+
+
+def test_service_group_put_rotate_keep_matrix_and_group(tmp_path) -> None:
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    store.put("ml_1", _mercado())
+    path = os.path.join(root, "credentials", "ml_1.json")
+    info = os.stat(path)
+    assert stat.S_IMODE(info.st_mode) == 0o640
+    assert info.st_uid == os.geteuid() and info.st_gid == os.getgid()
+    store.put("ml_1", _mercado())  # 同内容幂等（不重写）
+    store.rotate("ml_1", _mercado(refresh_token=FAKE_ML_REFRESH))
+    info = os.stat(path)
+    assert stat.S_IMODE(info.st_mode) == 0o640
+    assert info.st_gid == os.getgid()
+    assert store.read("ml_1") == _mercado(refresh_token=FAKE_ML_REFRESH)
+    assert _entries(store) == {"ml_1.json"}
+    assert not any(e.startswith(".cred-") for e in _entries(store))
+
+
+def test_service_group_put_respects_tightening_umask(tmp_path) -> None:
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    previous = os.umask(0o077)
+    try:
+        store.initialize()
+        store.put("a", _ai())
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(os.stat(os.path.join(root, "credentials")).st_mode) == 0o750
+    assert stat.S_IMODE(os.stat(os.path.join(root, "credentials", "a.json")).st_mode) == 0o640
+
+
+def test_service_group_mode_drift_fail_closed(tmp_path) -> None:
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    store.put("a", _ai())
+    creds = os.path.join(root, "credentials")
+    file_path = os.path.join(creds, "a.json")
+    # 目录 other 位 → 拒绝
+    os.chmod(creds, 0o755)
+    with pytest.raises(ConfigurationError) as exc:
+        store.read("a")
+    assert _reason(exc.value) == "unsafe_permissions"
+    os.chmod(creds, 0o750)
+    # 文件组写/other 位 → 拒绝（0644：group write? 0644 组只读——other 位非零）
+    os.chmod(file_path, 0o644)
+    with pytest.raises(ConfigurationError) as exc:
+        store.read("a")
+    assert _reason(exc.value) == "unsafe_permissions"
+    # 目录组写位（0770）→ 拒绝
+    os.chmod(file_path, 0o640)
+    os.chmod(creds, 0o770)
+    with pytest.raises(ConfigurationError) as exc:
+        store.put("b", _ai())
+    assert _reason(exc.value) == "unsafe_permissions"
+    os.chmod(creds, 0o750)
+
+
+def test_service_group_owner_and_group_mismatch_reasons(tmp_path) -> None:
+    """错误 owner/group 分别以 unsafe_owner / unsafe_group 稳定表达（读侧视角）。"""
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    store.put("a", _ai())
+    # owner 预期不符（读侧把 root 认成别的 uid）→ unsafe_owner
+    wrong_owner = CredentialStore(
+        root,
+        profile=service_group_profile(
+            owner_uid=os.geteuid() + 1, group_gid=os.getgid()
+        ),
+    )
+    with pytest.raises(ConfigurationError) as exc:
+        wrong_owner.read("a")
+    assert _reason(exc.value) == "unsafe_owner"
+    # 组预期不符（非成员 gid，只读校验不涉及 chown）→ unsafe_group
+    wrong_group = CredentialStore(
+        root,
+        profile=service_group_profile(
+            owner_uid=os.geteuid(), group_gid=os.getgid() + 1
+        ),
+    )
+    with pytest.raises(ConfigurationError) as exc:
+        wrong_group.read("a")
+    assert _reason(exc.value) == "unsafe_group"
+    # inspect 软表达：组漂移映射 UNSAFE_OWNER（model 状态枚举冻结，无独立 token）
+    meta = wrong_group.inspect("a")
+    assert meta.exists is False
+    assert meta.permission_status is CredentialPermissionStatus.UNSAFE_OWNER
+    # 私有模式行为不变：组/其他位非零 → unsafe_permissions
+    private = _store_root(_secrets_root(tmp_path, name="private_side"))
+    private.put("a", _ai())
+    os.chmod(os.path.join(private._credentials_root, "a.json"), 0o640)
+    with pytest.raises(ConfigurationError) as exc:
+        private.read("a")
+    assert _reason(exc.value) == "unsafe_permissions"
+
+
+def test_service_group_symlink_and_irregular_fail_closed(tmp_path) -> None:
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    victim = tmp_path / "victim.json"
+    victim.write_text("precious")
+    os.symlink(str(victim), os.path.join(root, "credentials", "a.json"))
+    with pytest.raises(ConfigurationError) as exc:
+        store.read("a")
+    assert _reason(exc.value) == "unsafe_symlink"
+    assert victim.read_text() == "precious"
+    with pytest.raises(ConfigurationError) as exc:
+        store.put("a", _ai())
+    assert _reason(exc.value) == "unsafe_symlink"
+
+
+def test_rotate_heals_drifted_target_to_matrix(tmp_path) -> None:
+    """rotate 的旧目标只需结构安全：矩阵/组漂移随替换校正回矩阵。"""
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    store.put("a", _ai())
+    path = os.path.join(root, "credentials", "a.json")
+    os.chmod(path, 0o644)  # 漂移（other 位）——private 与组模式都不该阻塞轮换
+    store.rotate("a", _ai())  # 同内容轮换：替换落位为矩阵文件
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o640
+    assert os.stat(path).st_gid == os.getgid()
+    assert store.read("a") == _ai()
+    # 私有模式同样矩阵化回 0600
+    private = _store_root(_secrets_root(tmp_path, name="private_side"))
+    private.put("a", _ai())
+    private_path = os.path.join(private._credentials_root, "a.json")
+    os.chmod(private_path, 0o644)
+    private.rotate("a", _ai())
+    assert stat.S_IMODE(os.stat(private_path).st_mode) == 0o600
+
+
+def test_service_group_rotate_recovers_after_dir_fsync_failure(tmp_path, monkeypatch) -> None:
+    """组模式 rotate 的后替换目录 fsync 恢复路径仍保持矩阵。"""
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    store.put("a", _ai())
+    _patch_dir_fsync(monkeypatch, always_fail=False)
+    with pytest.raises(CommerceOpsError):
+        store.rotate("a", AICredential(api_key="sk-rotated"))
+    path = os.path.join(root, "credentials", "a.json")
+    assert store.read("a") == _ai()  # 旧值已恢复
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o640
+    assert os.stat(path).st_gid == os.getgid()
+    assert _no_hidden_temps(store) == {"a.json"}
+
+
+# ---------------------------------------------------------------------------
+# 9) S7-01l：ServiceCredentialReader（服务只读解析面，无写入口）
+# ---------------------------------------------------------------------------
+
+
+def test_service_reader_reads_group_credentials_without_write_entries(tmp_path) -> None:
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    store.put("ai_1", _ai())
+    store.put("ml_1", _mercado(refresh_token=FAKE_ML_REFRESH))
+    reader = ServiceCredentialReader(root, profile=_service_profile())
+    assert reader.read("ai_1") == _ai()
+    assert reader.read("ml_1") == _mercado(refresh_token=FAKE_ML_REFRESH)
+    assert reader.read("never") is None
+    # 无写入口：三个写方法调用即 TypeError，且零文件系统副作用
+    meta_before = reader.inspect("ai_1")
+    fresh_root = _service_group_root(tmp_path, name="fresh_secrets")
+    fresh = ServiceCredentialReader(fresh_root, profile=_service_profile())
+    for call in (
+        lambda: fresh.initialize(),
+        lambda: fresh.put("x", _ai()),
+        lambda: fresh.rotate("x", _ai()),
+        lambda: reader.rotate("ai_1", _ai()),
+        lambda: reader.put("ai_1", _ai()),
+    ):
+        with pytest.raises(TypeError):
+            call()
+    assert os.listdir(os.path.join(fresh._secrets_root)) == []  # 未创建目录
+    assert _entries(reader) == {"ai_1.json", "ml_1.json"}  # 既有凭证未被改写
+    assert meta_before == reader.inspect("ai_1")
+
+
+def test_service_reader_requires_service_group_profile(tmp_path) -> None:
+    root = _service_group_root(tmp_path)
+    with pytest.raises(TypeError):
+        ServiceCredentialReader(root)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        ServiceCredentialReader(root, profile=private_owner_profile())  # type: ignore[arg-type]
+    # repr 不泄漏路径/secret
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    store.put("ai_1", _ai())
+    reader = ServiceCredentialReader(root, profile=_service_profile())
+    assert repr(reader) == "ServiceCredentialReader()"
+    for forbidden in (root, FAKE_AI):
+        assert forbidden not in repr(reader)
+
+
+def test_service_reader_fail_closed_on_unsafe_layout(tmp_path) -> None:
+    """读侧同样拒绝：未初始化 / 目录组位漂移 / owner 非矩阵。"""
+    reader = ServiceCredentialReader(
+        _service_group_root(tmp_path), profile=_service_profile()
+    )
+    with pytest.raises(ConfigurationError) as exc:
+        reader.read("a")
+    assert _reason(exc.value) == "not_initialized"
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    store.put("a", _ai())
+    os.chmod(os.path.join(root, "credentials"), 0o755)  # other 位
+    with pytest.raises(ConfigurationError) as exc:
+        reader2 = ServiceCredentialReader(root, profile=_service_profile())
+        reader2.read("a")
+    assert _reason(exc.value) == "unsafe_permissions"
+    os.chmod(os.path.join(root, "credentials"), 0o750)
+    wrong_owner = ServiceCredentialReader(
+        root,
+        profile=service_group_profile(
+            owner_uid=os.geteuid() + 1, group_gid=os.getgid()
+        ),
+    )
+    with pytest.raises(ConfigurationError) as exc:
+        wrong_owner.read("a")
+    assert _reason(exc.value) == "unsafe_owner"
+
+
+def test_file_credential_resolver_wraps_service_reader(tmp_path) -> None:
+    """FileCredentialResolver 可直接注入服务只读面（isinstance 面兼容）。"""
+    root = _service_group_root(tmp_path)
+    store = CredentialStore(root, profile=_service_profile())
+    store.initialize()
+    store.put("ai_1", _ai())
+    store.put("ml_1", _mercado())
+    store.put("pa_1", _paris(pim_bff_api_key=FAKE_PARIS_PIM))
+    reader = ServiceCredentialReader(root, profile=_service_profile())
+    resolver = FileCredentialResolver(reader)
+    assert resolver.resolve("ai_1") == FAKE_AI
+    assert resolver.token_for("ml_1").access_token == FAKE_ML_ACCESS
+    assert resolver.paris_credentials_for("pa_1") == _paris(pim_bff_api_key=FAKE_PARIS_PIM)
+    assert isinstance(reader, CredentialStore)  # resolver 注入面兼容（只读使用）
+    with pytest.raises(ConfigurationError) as exc:
+        resolver.resolve("never_stored")
+    assert _reason(exc.value) == "missing"
+    # 读侧失败不回显 ref/secret/路径
+    text = _public(exc.value)
+    for forbidden in ("never_stored", FAKE_AI, root):
+        assert forbidden not in text
+
+
+def test_store_write_face_refuses_foreign_writer_identity(tmp_path) -> None:
+    """写面身份守卫：固定 owner 矩阵（root:commerce-ops）只允许 owner 身份本身
+    执行 initialize/put/rotate；服务身份误注入管理员 Store 也在任何文件系统访问
+    前 fail-closed（writer_mismatch），不能借组权限改写凭证。"""
+    root = _service_group_root(tmp_path)
+    root_stat = os.stat(root)
+    bound = CredentialStore(
+        root,
+        profile=service_group_profile(
+            owner_uid=root_stat.st_uid + 1,  # 把“管理员”认成另一个 uid（非本人）
+            group_gid=root_stat.st_gid,
+        ),
+    )
+    for call in (
+        lambda: bound.initialize(),
+        lambda: bound.put("a", _ai()),
+        lambda: bound.rotate("a", _ai()),
+    ):
+        with pytest.raises(ConfigurationError) as exc:
+            call()
+        assert _reason(exc.value) == "writer_mismatch"
+    assert os.listdir(root) == []  # 零文件系统副作用
+    # 服务只读面不受影响（读是允许面；写入口仍为 TypeError）
+    bound_reader = ServiceCredentialReader(
+        root,
+        profile=service_group_profile(
+            owner_uid=root_stat.st_uid + 1, group_gid=root_stat.st_gid
+        ),
+    )
+    with pytest.raises(TypeError):
+        bound_reader.initialize()
+    # owner 与当前身份一致时守卫放行（组模式正常写流程）
+    own = CredentialStore(root, profile=_service_profile())
+    own.initialize()
+    own.put("a", _ai())
+    assert own.read("a") == _ai()

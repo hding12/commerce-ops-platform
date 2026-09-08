@@ -1,11 +1,17 @@
-"""统一安全 Credential File Store / Resolver 包（S7-01c1，合同 §2）。
+"""统一安全 Credential File Store / Resolver 包（S7-01c1/S7-01l，合同 §2）。
 
 范围（Stage 7 生产闭环，凭证侧只处理显式临时假凭证）：
 
-- ``CredentialStore``：统一安全凭证文件存储——显式 ``initialize`` 创建 0700
-  ``credentials`` 目录；``put``/``rotate`` 原子提交（同目录 0600 临时文件 +
+- ``CredentialStore``：管理员写面统一安全凭证文件存储——显式 ``initialize``
+  就绪 ``credentials`` 目录；``put``/``rotate`` 原子提交（同目录矩阵临时文件 +
   fsync + ``os.replace`` + 目录 fsync）；``read`` 严格读取；``inspect`` 返回
-  合同 metadata。
+  合同 metadata。安全模式二选一：缺省**严格私有**（0700/0600、owner==当前
+  euid、无组/其他位；单用户本地开发）；显式 ``service_group_profile`` 为
+  **服务组模式**（root:commerce-ops：目录 0750/文件 0640，属主与组精确校验，
+  管理员写入后目录与文件 group/模式恒符合矩阵）。
+- ``ServiceCredentialReader``：**服务只读解析面**（S7-01l）——Web/Worker 专用，
+  只提供 ``read``/``inspect``；initialize/put/rotate 调用即 TypeError（零文件
+  副作用），与 OS 层组只读位共同保证服务进程不能创建/轮换/覆盖凭证。
 - ``FileCredentialResolver``：公开读取解析器，同时满足三个窄接口——
   ``resolve(ref)``（kind=``ai_api_key``，返回 Bearer API key）、
   ``token_for(ref)``（kind=``mercado_libre_oauth``，返回 ``MercadoToken``）、
@@ -25,11 +31,14 @@
 - ``secrets_root/credentials/<credential_ref>.json``；``credential_ref`` 为单路径
   组件不透明 token（模式 ``[A-Za-z0-9][A-Za-z0-9._-]{0,127}``，显式拒绝 ``.``/
   ``..``；穿越/绝对路径/斜杠/反斜杠/空白/超长一律拒绝）。
-- 目录 0700、文件 0600；符号链接、非当前用户、权限过宽、未初始化一律 fail-closed。
+- 安全矩阵两种显式模式（S7-01l）：私有模式目录 0700、文件 0600（无组/其他位）；
+  服务组模式目录 0750、文件 0640（root:commerce-ops，组只读）。符号链接、非常规
+  文件、错误属主/组、组写位、other 位、未初始化一律 fail-closed；每次公开操作
+  重新验证路径链与矩阵（防 TOCTOU）。
 - 单文件上限 64 KiB；严格校验 UTF-8 / JSON object / **任意层级**重复键 / 顶层与
   secret 字段白名单 / schema_version、kind、字段类型与内容漂移。
 - 所有公开错误为稳定配置/输入错误，**不回显 ref/路径/secret/正文/未知键原文**；
-  DTO/Store/Resolver 的 repr 不泄漏 secret。
+  DTO/Store/Reader/Resolver 的 repr 不泄漏 secret。
 - 本包只处理测试自建的临时假凭证；不读取、不修改任何真实 secrets/正式运行态。
 
 测试入口：``commerce-ops/tests/test_credential_store.py``（只用 tmp_path）。
@@ -61,7 +70,13 @@ from .resolver import (
     MercadoTokenProvider,
     ParisCredentialResolver,
 )
-from .store import CredentialStore
+from .store import (
+    CredentialSecurityProfile,
+    CredentialStore,
+    ServiceCredentialReader,
+    private_owner_profile,
+    service_group_profile,
+)
 
 __all__ = [
     # 常量
@@ -79,8 +94,13 @@ __all__ = [
     "CredentialDocument",
     "CredentialMetadata",
     "CredentialPermissionStatus",
-    # 存储与解析
+    # 安全模式（S7-01l）
+    "CredentialSecurityProfile",
+    "private_owner_profile",
+    "service_group_profile",
+    # 存储与解析（管理员写面 / 服务只读面）
     "CredentialStore",
+    "ServiceCredentialReader",
     "FileCredentialResolver",
     "parse_document",
     "AICredentialResolver",

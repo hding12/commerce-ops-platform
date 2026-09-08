@@ -1610,7 +1610,9 @@ def _ensure_deploy_directories(ctx: DeployContext, *, create_secrets_container: 
     if create_secrets_container:
         secrets_root = ctx.roots.secrets_root
         if not os.path.exists(secrets_root):
-            da.ensure_directory(secrets_root, mode=0o700)
+            # 0750：root 管理写；组只读遍历（S7-01l 矩阵——专用服务用户必须能
+            # 遍历到 secrets_root/credentials/ 才能经只读 Reader 解析凭证）。
+            da.ensure_directory(secrets_root, mode=0o750)
     release_parent = os.path.dirname(ctx.roots.release_root)
     if release_parent:
         da.ensure_directory(release_parent, mode=0o755)

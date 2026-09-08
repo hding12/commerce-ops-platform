@@ -9,6 +9,14 @@
 
 本波只使用临时数据根、假凭证和 fake transport 验证；不读取正式 secrets/state，不调用真实渠道，不执行 S7-04 正式迁移，不执行 S7-05 `enable-writes`。
 
+> **S7-01l 修订（凭证权限矛盾修复）**：专用 systemd 用户（commerce-ops）此前无法读取
+> root 管理员按 0700/0600 写入的凭证。本修订把 §2 收敛为**写/读分离 + 双安全矩阵**：
+> 管理员写 Store（root，OS 授权）按 **root:commerce-ops 服务组模式**（目录 0750、
+> 凭证文件 0640：仅 owner 写、组只读、other 零权限）写入并保证写入后 group/模式恒
+> 符合矩阵；Web/Worker 经**无写入口的服务只读 Reader**（`ServiceCredentialReader`）
+> 解析；单用户本地开发保持**严格私有 0700/0600** 显式路径。涉及 §2.1/§2.3 与新 §2.4；
+> 部署目录矩阵同步修订见 deployment-runtime-contract §4.2 与部署 README。
+
 ## 2. 凭证存储合同
 
 ### 2.1 引用与路径
@@ -16,7 +24,13 @@
 - SQLite、Profile 与 Channel Account 只保存不透明 `credential_ref`。
 - `credential_ref` 必须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，禁止 `/`、`\\`、空白、控制字符、`.` 与 `..`。
 - 唯一映射路径为 `<COMMERCE_OPS_SECRETS_ROOT>/credentials/<credential_ref>.json`；调用方不能提交相对或绝对路径。
-- `credentials/` 必须是当前用户拥有的真实目录、权限不宽于 `0700`；凭证必须是当前用户拥有的普通文件、权限不宽于 `0600`。目录、文件或解析链中任一符号链接均 fail-closed。
+- 安全矩阵按两种显式模式（S7-01l 修订；见 §2.4）：**严格私有模式**（单用户本地
+  开发/缺省）下 `credentials/` 必须是当前用户拥有的真实目录、权限不宽于 `0700`，
+  凭证必须是当前用户拥有的普通文件、权限不宽于 `0600`（组/其他位为零）；
+  **服务组模式**（生产 root:commerce-ops 部署）下收敛为目录 0750、凭证文件 0640
+  （仅 owner 写、组只读、other 零权限），由专用组遍历读取。目录、文件或解析链中
+  任一符号链接均 fail-closed；服务组模式同时拒绝错误 owner/group、组写位与 other
+  位（保持原子写与逐操作复核）。
 - 单文件最大 64 KiB；只接受 UTF-8 JSON object，拒绝重复键、未知顶层键、空值、控制字符和类型漂移。
 
 ### 2.2 文件公共外壳
@@ -37,12 +51,37 @@
 
 ### 2.3 读取、写入与公开错误
 
-- AI Resolver、Mercado `TokenProvider` 和 Paris 凭证 Resolver 共享同一个只读文件 Store，但按 kind 返回窄 DTO；kind 不匹配、过期、缺失、权限过宽、格式损坏均抛稳定配置错误。
+- AI Resolver、Mercado `TokenProvider` 和 Paris 凭证 Resolver 共享同一个只读解析面
+  （`FileCredentialResolver` 可注入管理员 Store 或服务只读 Reader），但按 kind 返回
+  窄 DTO；kind 不匹配、过期、缺失、权限过宽、格式损坏均抛稳定配置错误。
 - 所有异常、`repr`、日志、审计和 Web 响应不得包含 ref、解析路径、secret 值或文件正文。
-- Admin CLI 是唯一写入口；只从 stdin 读取完整 JSON secret，不接受命令行 secret 参数，不回显正文。
-- 写入/轮换使用同目录 `0600` 临时文件、flush+fsync、原子 replace、目录 fsync；校验成功后才替换。失败保留旧文件且不得产生可读临时残留。
+- Admin CLI 是唯一写入口（生产以 root 执行并按 §2.4 服务组矩阵写入）；只从 stdin
+  读取完整 JSON secret，不接受命令行 secret 参数，不回显正文。
+- 写入/轮换使用同目录矩阵临时文件（服务组模式 0640 且提交前先落服务组 gid；私有
+  模式 0600）、flush+fsync、原子 replace、目录 fsync；replace 落位后即矩阵文件
+  （rotate 的旧目标只需结构安全，组/模式漂移随替换校正回矩阵）。失败保留旧文件且
+  不得产生可读临时残留。
 - `inspect` 只输出 ref 的脱敏指纹、kind、schema、存在性、权限状态和更新时间，不读取后输出 secret 字段。
-- Web 进程不构造渠道凭证 Resolver；Worker 与 Admin CLI 才能构造。AI Provider 仅在执行模型请求的服务进程内按 ref 瞬时解析。
+- Web/Worker 进程只经服务只读 Reader（§2.4）解析渠道/AI 凭证；AI Provider 仅在
+  执行模型请求的服务进程内按 ref 瞬时解析。
+
+### 2.4 写/读分离与安全矩阵（S7-01l 修订）
+
+- **管理员写 Store**（`CredentialStore`）：生产以 root 执行（CLI 叶子先做 OS 授权
+  `require_system_operator`），按**服务组模式**（`service_group_profile(owner_uid=0,
+  group_gid=<commerce-ops gid>)`）操作：`credentials/` 目录 0750、凭证文件 0640。
+  `initialize` 对目录做组/模式矩阵校正（属主为 root 时）；put/rotate 提交先把临时
+  文件落组再 replace；**写入成功后目录与文件 group 必为 commerce-ops 且模式符合
+  矩阵**。组模式逐操作 fail-closed 拒绝：符号链接、非常规文件、错误 owner/group、
+  组写位、other 位与模式漂移。
+- **服务只读 Reader**（`ServiceCredentialReader`）：Web/Worker 专用解析面，只提供
+  `read`/`inspect`；`initialize`/`put`/`rotate` 在类型面被拒绝（调用即 TypeError、
+  零文件系统副作用）。OS 层组位只有只读（目录/文件均无组写位）作第二重保险——
+  服务进程**绝无创建、轮换或覆盖凭证的路径**，不能借组权限改写凭证。
+- **单用户本地开发**：非 root 或非冻结部署凭证根时，CLI/Store 保持**严格私有模式**
+  （0700/0600、owner==当前用户、无组/其他位），生产检查不降级。
+- 部署目录矩阵与既有凭证的一次性升级说明见 deployment-runtime-contract §4.2 与
+  `deploy/commerce-ops/README.md`。
 
 ## 3. Paris 客户端生产注入
 

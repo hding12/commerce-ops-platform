@@ -33,12 +33,20 @@
   时一致的**单行 canonical JSON metadata**，字段白名单固定为
   ``ref_fingerprint``、``exists``、``kind``、``schema_version``、
   ``permission_status``、``updated_at``，**不输出原 ref/路径/secret 值**。
+- **写/读安全分离（S7-01l）**：写面只经管理员 ``CredentialStore`` 执行且先过
+  OS 授权；``build_default_context`` 按运行身份选择安全模式——root 且凭证根为
+  冻结部署默认（``/etc/commerce-ops-platform/secrets``）时用**服务组模式**
+  （root:commerce-ops，目录 0750/文件 0640），Store 保证每次写入后目录与文件
+  group/模式符合矩阵（专用 systemd 用户由此可组只读解析）；其余（开发机/临时
+  根/非 root）一律**严格私有模式**（0700/0600 owner==当前用户，不降低单用户
+  本地开发检查）。
 - 受控错误使用既有稳定退出码：配置错误 3、其它运行态错误 1、argparse 用法
   错误 2；错误只输出安全公开 ``message``；未知异常只输出固定安全文案（无
   traceback/ref/路径/正文/secret）。
 - 本模块导入零 env/文件/网络副作用；数据根/凭证根解析只在显式调用
   ``build_default_context`` 时经 ``bootstrap.resolve_config`` + ``DataPaths``
-  取得（不打开 Web/Worker、不联网）。
+  取得（不打开 Web/Worker、不联网）。服务进程不得使用本模块；Web/Worker 读取
+  凭证走 ``infrastructure.credentials.ServiceCredentialReader``（无写入口）。
 """
 
 from __future__ import annotations
@@ -46,6 +54,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import os
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -53,6 +62,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
+    ConfigurationError,
     ErrorCode,
 )
 from commerce_ops.cli._errors import ExitCode
@@ -60,8 +70,11 @@ from commerce_ops.infrastructure.credentials import (
     MAX_CREDENTIAL_FILE_BYTES,
     CredentialDocument,
     CredentialMetadata,
+    CredentialSecurityProfile,
     CredentialStore,
     parse_document,
+    private_owner_profile,
+    service_group_profile,
 )
 
 # ---------------------------------------------------------------------------
@@ -72,6 +85,9 @@ PROG_CREDENTIAL = "commerce-ops credential"
 
 #: 未知异常的安全固定文案（不携带任何内部细节；与 cli.main 一致）。
 _UNEXPECTED_ERROR_TEXT = "发生未预期的内部错误。"
+
+#: S7-01l：部署服务组缺失的稳定 reason（root + 冻结部署凭证根时要求组已创建）。
+REASON_SERVICE_GROUP_MISSING = "service_group_missing"
 
 #: inspect/put/rotate 成功输出的 metadata 字段白名单（合同 §2.3 非敏感输出；
 #: **不得新增会携带原 ref/路径/secret 的字段**）。
@@ -402,9 +418,49 @@ def credential_command(context: CredentialCommandContext | None = None) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _default_credential_profile(*, secrets_root: str) -> CredentialSecurityProfile:
+    """缺省安全模式选择（S7-01l）。
+
+    规则（确定性，无环境变量介入）：
+
+    - 进程 euid 为 0（root）**且** secrets_root 词法等于冻结部署默认凭证根
+      （``deploy_assets.DEFAULT_SECRETS_ROOT``，install/env 模板的正式路径）→
+      **服务组模式**（owner root、组 commerce-ops、目录 0750/文件 0640）——
+      生产管理员写路径由此保证专用 systemd 用户（组只读）可读取；服务组缺失时
+      fail-closed（``configuration_error``/``service_group_missing``，提示先跑
+      deploy install）。
+    - 其余（开发机、临时/测试根、非 root）一律**严格私有模式**（0700/0600、
+      owner==当前 euid），单用户本地开发不被改变、生产检查不降级。
+
+    生产组模式只为 root + 冻结部署根选择：组模式目录只允许 owner 写，非 root
+    授权用户在正式目录下本就无法写入（fail-closed 由文件系统保证）。
+    """
+    if os.geteuid() != 0:
+        return private_owner_profile()
+    from commerce_ops.cli.deploy_assets import (  # 惰性：仅 root 路径需要
+        DEFAULT_SECRETS_ROOT,
+        SERVICE_GROUP,
+    )
+
+    if os.path.normpath(secrets_root) != os.path.normpath(DEFAULT_SECRETS_ROOT):
+        return private_owner_profile()
+    import grp
+
+    try:
+        gid = grp.getgrnam(SERVICE_GROUP).gr_gid
+    except KeyError as exc:
+        raise ConfigurationError(
+            "credential administration on the deployment secrets root requires "
+            "the service group; run deploy install to create it first",
+            details={"reason": REASON_SERVICE_GROUP_MISSING},
+        ) from exc
+    return service_group_profile(owner_uid=0, group_gid=int(gid))
+
+
 def build_default_context(
     *,
     config: Any | None = None,
+    store_profile: CredentialSecurityProfile | None = None,
 ) -> CredentialCommandContext:
     """真实默认上下文（供最终 registrar 接线；显式调用才解析 env / secrets 根）。
 
@@ -415,6 +471,9 @@ def build_default_context(
       ``unsafe_symlink`` 表达、put/rotate fail-closed）可见可执行；**绝不传
       realpath 解析结果**（那会消除 symlink，绕过 Store 的链校验）。不做任何
       创建/写入；**不打开 Web/Worker、不初始化数据根、不联网**。
+    - 安全模式（S7-01l）：显式 ``store_profile`` 优先（测试/受控验收注入）；否则
+      按 ``_default_credential_profile`` 选择（root + 冻结部署凭证根 →
+      root:commerce-ops 服务组矩阵；其余 → 严格私有 0700/0600）。
     - 授权门禁：真实 OS 用户/root 检查（``SystemOperatorAuthorization``，root 或
       部署服务用户放行，否则 fail-closed ``os_user_not_authorized``）。
     - stdin reader：默认有界读取 ``sys.stdin.buffer``（至多 64 KiB+1 字节）。
@@ -425,8 +484,13 @@ def build_default_context(
 
     runtime_config = config if config is not None else resolve_config()
     paths = DataPaths(runtime_config)
+    effective_profile = (
+        store_profile
+        if store_profile is not None
+        else _default_credential_profile(secrets_root=paths.secrets_root)
+    )
     return CredentialCommandContext(
-        store=CredentialStore(paths.secrets_root),
+        store=CredentialStore(paths.secrets_root, profile=effective_profile),
         authorization=SystemOperatorAuthorization(),
         stdin_reader=read_stdin_bounded,
     )

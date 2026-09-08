@@ -32,7 +32,8 @@ deploy/commerce-ops/
 | `/var/lib/commerce-ops-platform` | 数据根 | commerce-ops:commerce-ops | 0750 |
 | `/etc/commerce-ops-platform` | 配置根 | root:commerce-ops | 0750 |
 | `/etc/commerce-ops-platform/commerce-ops.env` | 环境文件（非敏感） | root:commerce-ops | 0640 |
-| `/etc/commerce-ops-platform/secrets` | 凭证根 | root:commerce-ops | 0700（文件 0600） |
+| `/etc/commerce-ops-platform/secrets` | 凭证根 | root:commerce-ops | 0750（root 管理写；组只读遍历） |
+| `/etc/commerce-ops-platform/secrets/credentials/` | 凭证文件目录（`credential` CLI 以 root 创建；部署规则兜底校正） | root:commerce-ops | 0750（凭证文件 0640：仅 owner 写、组只读、other 零权限） |
 | `/etc/commerce-ops-platform/caddy/users.caddy` | Basic Auth 用户行（受管 snippet） | root:commerce-ops | 0640 |
 | `/etc/commerce-ops-platform/caddy/Caddyfile` | 渲染后的 Caddy 配置 | root:commerce-ops | 0440 |
 | `/etc/commerce-ops-platform/units/` | 渲染后的 systemd 单元 | root:root | 0644 |
@@ -44,6 +45,16 @@ deploy/commerce-ops/
 专用用户 `commerce-ops`：system account、nologin、无密码；web/worker/caddy 三个 systemd
 单元均以该用户运行（Caddy 绑定高位端口无需特权）。测试注入：`COMMERCE_OPS_DEPLOY_PREFIX`、
 `COMMERCE_OPS_SYSTEMCTL`、`COMMERCE_OPS_CADDY_BIN`（生产路径下缺失即按冻结默认）。
+
+**凭证写/读分离（S7-01l 修订）**：`credential put/rotate` 以 root 执行（先过 OS 授权），
+写入后目录与文件 group=commerce-ops 且模式符合矩阵；web/worker（commerce-ops 专用用户）
+只经无写入口的只读解析面（`ServiceCredentialReader`）读取凭证——OS 组位只有只读、类型面
+无写方法，不能借组权限改写。单用户本地开发（非 root 或非冻结部署凭证根）保持严格私有
+0700/0600（owner==当前用户）。早于本修订的 root:root 布局：`credentials/` 目录由
+`deploy apply` 自动校正；既有凭证文件由 root 一次性执行
+`chgrp commerce-ops /etc/commerce-ops-platform/secrets/credentials/*.json &&
+chmod 0640 /etc/commerce-ops-platform/secrets/credentials/*.json` 校正（此后 CLI 写入自动
+维持矩阵）。
 
 ## 3. 首次部署 runbook（防鸡生蛋）
 

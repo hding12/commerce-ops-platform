@@ -577,6 +577,10 @@ def test_install_lands_full_layout(tmp_path: Path, fake_caddy: Path, release1: P
     assert "create_service_account" in [c[0] for c in runner.calls]
     assert ("chown_tree", "commerce-ops") in runner.calls
     assert Path(roots.secrets_root).is_dir()
+    # S7-01l：secrets 容器 0750（root 管理写、组只读遍历），并记录矩阵落位
+    secrets_mode = os.stat(roots.secrets_root).st_mode & 0o777
+    assert secrets_mode == 0o750
+    assert ("apply_ownership", "root", "commerce-ops", 0o750) in runner.calls
     # 候选阶段不得 enable/start/reload
     assert runner.sys_calls() == []
 

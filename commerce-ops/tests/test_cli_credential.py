@@ -62,8 +62,12 @@ from commerce_ops.infrastructure.credentials import (
     CredentialKind,
     CredentialMetadata,
     CredentialPermissionStatus,
+    CredentialSecurityProfile,
     CredentialStore,
     MercadoToken,
+    ServiceCredentialReader,
+    private_owner_profile,
+    service_group_profile,
 )
 
 # 测试自建假凭证值（合成，非真实 secret）
@@ -155,8 +159,13 @@ class RecordingStore:
         secrets_root: str,
         *,
         fail_inspect: BaseException | None = None,
+        profile: object = None,
     ) -> None:
-        self.inner = CredentialStore(secrets_root)
+        self.inner = (
+            CredentialStore(secrets_root)
+            if profile is None
+            else CredentialStore(secrets_root, profile=profile)  # type: ignore[arg-type]
+        )
         self.calls: list[str] = []
         self.fail_inspect = fail_inspect
 
@@ -834,3 +843,104 @@ def test_build_default_context_resolves_only_when_called(
     # 缺环境变量且未给 config → 显式调用时报配置错误（缺两个变量）
     with pytest.raises(ConfigurationError):
         build_default_context()
+
+
+# ---------------------------------------------------------------------------
+# S7-01l：服务组模式（root:commerce-ops 矩阵）与管理/服务写读分离
+# ---------------------------------------------------------------------------
+
+
+def _service_group_secrets_root(tmp_path: Path) -> str:
+    """0750 且组=当前进程主组的 secrets 根（测试以当前用户模拟部署管理员）。"""
+    root = tmp_path / "secrets"
+    root.mkdir(exist_ok=True)
+    os.chmod(root, 0o750)
+    if os.stat(root).st_gid != os.getgid():
+        os.chown(root, -1, os.getgid())
+    return str(root)
+
+
+def _service_profile_for_tests() -> CredentialSecurityProfile:
+    """等价矩阵注入：owner==当前 euid、组==当前 gid（模拟 root:commerce-ops）。"""
+    return service_group_profile(owner_uid=os.geteuid(), group_gid=os.getgid())
+
+
+def test_cli_put_under_service_group_mode_writes_matrix_files(
+    tmp_path, capsys
+) -> None:
+    """CLI（管理员上下文）以服务组模式写：目录 0750、文件 0640、组==服务组 gid；
+    rotate 保持矩阵；成功后服务只读 Reader 可解析、且无写入口。"""
+    import stat as stat_module
+
+    root = _service_group_secrets_root(tmp_path)
+    env = RecordingStore(root, profile=_service_profile_for_tests())
+    ctx = make_context(env, stdin_reader=FakeStdinReader(_ai_doc(FAKE_AI_A)))
+    assert run(["put", REF_A], context=ctx) == 0
+    payload = _stdout_json(capsys)
+    assert payload["exists"] is True and payload["permission_status"] == "ok"
+    creds = os.path.join(root, "credentials")
+    info = os.stat(creds)
+    assert stat_module.S_IMODE(info.st_mode) == 0o750
+    assert info.st_uid == os.geteuid() and info.st_gid == os.getgid()
+    file_info = os.stat(os.path.join(creds, f"{REF_A}.json"))
+    assert stat_module.S_IMODE(file_info.st_mode) == 0o640
+    assert file_info.st_gid == os.getgid()
+    # rotate 后矩阵保持
+    capsys.readouterr()
+    assert run(
+        ["rotate", REF_A],
+        context=make_context(env, stdin_reader=FakeStdinReader(_ai_doc(FAKE_AI_B))),
+    ) == 0
+    file_info = os.stat(os.path.join(creds, f"{REF_A}.json"))
+    assert stat_module.S_IMODE(file_info.st_mode) == 0o640
+    assert file_info.st_gid == os.getgid()
+    # 服务只读面（同一矩阵）可解析；写入口全部被拒
+    reader = ServiceCredentialReader(root, profile=_service_profile_for_tests())
+    assert reader.read(REF_A) == AICredential(api_key=FAKE_AI_B)
+    for call in (lambda: reader.initialize(), lambda: reader.put(REF_A, _ai_doc())):
+        with pytest.raises(TypeError):
+            call()
+    with pytest.raises(TypeError):
+        reader.rotate(REF_A, object())  # type: ignore[arg-type]
+
+
+def test_build_default_context_profile_selection(tmp_path, monkeypatch) -> None:
+    """缺省安全模式选择（S7-01l）：非 root 或非冻结部署根 → 私有 0700/0600；
+    root + 冻结部署凭证根 → 服务组 root:commerce-ops 矩阵；显式 store_profile 优先。"""
+    from types import SimpleNamespace
+
+    from commerce_ops.config import RuntimeConfig
+
+    data = str(tmp_path / "data")
+    tmp_secrets = str(tmp_path / "secrets")
+    config = RuntimeConfig(data_root=data, secrets_root=tmp_secrets)
+    # 非 root：严格私有（本测试环境 euid != 0）
+    ctx = build_default_context(config=config)
+    assert ctx.store._profile == private_owner_profile()
+    # 显式注入优先（无论 euid）
+    explicit = service_group_profile(owner_uid=1234, group_gid=4321)
+    ctx = build_default_context(config=config, store_profile=explicit)
+    assert ctx.store._profile == explicit
+    # root + 非冻结部署根：仍私有（开发机 root 不静默切到服务组矩阵）
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    ctx = build_default_context(config=config)
+    assert ctx.store._profile == private_owner_profile()
+    # root + 冻结部署凭证根：服务组矩阵（组 gid 来自系统组数据库）
+    import grp
+
+    default_config = RuntimeConfig(data_root=data, secrets_root="/etc/commerce-ops-platform/secrets")
+    monkeypatch.setattr(grp, "getgrnam", lambda name: SimpleNamespace(gr_gid=4242))
+    ctx = build_default_context(config=default_config)
+    assert ctx.store._profile.group_gid == 4242
+    assert ctx.store._profile.owner_uid == 0
+    assert (ctx.store._profile.dir_mode, ctx.store._profile.file_mode) == (0o750, 0o640)
+    # 服务组缺失：fail-closed（configuration_error / service_group_missing）
+    def missing(_name: str) -> object:
+        raise KeyError("no such group")
+
+    monkeypatch.setattr(grp, "getgrnam", missing)
+    with pytest.raises(ConfigurationError) as exc:
+        build_default_context(config=default_config)
+    assert exc.value.details.get("reason") == "service_group_missing"
+    assert exc.value.public_code == "configuration_error"
+    assert "/etc/commerce-ops-platform" not in str(exc.value)

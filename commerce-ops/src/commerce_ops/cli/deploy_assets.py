@@ -795,7 +795,15 @@ OWNERSHIP_RULES: tuple[OwnershipRule, ...] = (
         DEFAULT_ENV_FILE, "config", "root", SERVICE_GROUP, 0o640, "环境文件（非敏感键集）"
     ),
     OwnershipRule(
-        DEFAULT_SECRETS_ROOT, "config", "root", SERVICE_GROUP, 0o700, "凭证根（文件 0600，仅 CLI 写）"
+        DEFAULT_SECRETS_ROOT, "config", "root", SERVICE_GROUP, 0o750, "凭证根（root 管理写；组只读遍历；服务仅经只读 Reader 解析）"
+    ),
+    OwnershipRule(
+        os.path.join(DEFAULT_SECRETS_ROOT, "credentials"),
+        "config",
+        "root",
+        SERVICE_GROUP,
+        0o750,
+        "凭证目录（credential CLI 以 root 创建；凭证文件 0640 仅 owner 写、组只读）",
     ),
     OwnershipRule(
         DEFAULT_CADDY_USERS_FILE, "config", "root", SERVICE_GROUP, 0o640, "Basic Auth 用户行 snippet"

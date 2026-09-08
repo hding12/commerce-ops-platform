@@ -1,4 +1,4 @@
-"""统一安全 Credential File Store（S7-01c1）。
+"""统一安全 Credential File Store / 服务只读 Reader（S7-01c1/S7-01l）。
 
 物理布局与安全边界（真实 secrets_root 之下；本模块**不触碰数据根、不解析
 RuntimeConfig、不导入 ``paths.py``/``sqlite``/CLI/Web/Worker**）：
@@ -6,28 +6,41 @@ RuntimeConfig、不导入 ``paths.py``/``sqlite``/CLI/Web/Worker**）：
 - 布局：``secrets_root/credentials/<credential_ref>.json``。``credential_ref`` 为
   单路径组件不透明 token（见 ``_common``），文件路径由 ref 唯一确定，不存在第二
   种映射；ref 带路径分隔符/空白/超长即拒绝（``invalid_argument``）。
-- ``initialize()`` 是**显式**初始化：只允许在**已存在且安全**的 secrets_root 下
-  创建 0700 ``credentials`` 目录（``os.mkdir(path, 0o700)``，umask 只会收紧，
-  不做按路径 ``chmod``，避免目录被替换为符号链接后跟随修改链接目标）。构造/
-  目录/文件或任一路径链元素为符号链接、非当前用户属主、权限过宽（组/其他位非
-  零）一律 fail-closed；store 从不自动创建 secrets_root，也不在未初始化状态下写
-  任何文件。
-- 每次公开操作（读/写/inspect）都重新验证 ``credentials`` 目录路径链（无符号
-  链接、真实目录、属主为当前用户、无组/其他权限位），防 TOCTOU 换链。
+- **安全模式按显式 ``CredentialSecurityProfile`` 选择（S7-01l）**：
+  * 私有模式（缺省；单用户本地开发/管理员自持）：``initialize()`` 只允许在
+    **已存在且安全**的 secrets_root 下创建 0700 ``credentials`` 目录
+    （``os.mkdir(path, 0o700)``，umask 只会收紧，不做按路径 ``chmod``，避免目录
+    被替换为符号链接后跟随修改链接目标）；属主=当前用户、无组/其他权限位。
+  * 服务组模式（生产部署 root:commerce-ops）：目录 0750、凭证文件 0640（仅
+    owner 写、组只读、other 零权限）；``initialize`` 对新建或既有（属主为调用者
+    的）目录把组与模式校正到矩阵，每次原子提交先把临时文件 ``fchown``/``chmod``
+    到矩阵再 ``os.replace``——**管理员写入后目录与文件的 group 与模式恒符合矩阵**。
+  两种模式共同的 fail-closed：构造/目录/文件或任一路径链元素为符号链接、非常规
+  文件、错误属主/组、组写位、other 位一律拒绝；store 从不自动创建 secrets_root，
+  也不在未初始化状态下写任何文件。
+- **每次公开操作（读/写/inspect）都重新验证** ``credentials`` 目录路径链（无符号
+  链接、真实目录、矩阵属主/组/模式），防 TOCTOU 换链。
+- **写/读分离**：管理员经 ``CredentialStore``（initialize/put/rotate，需 OS
+  授权）写入；Web/Worker 等专用服务进程经只读 ``ServiceCredentialReader``
+  （只提供 read/inspect，initialize/put/rotate 调用即拒绝、零文件系统副作用）
+  解析 root 写入的 root:commerce-ops 凭证——OS 层组无写位与类型面无写入口双保险，
+  服务模式**绝无改写凭证的路径**。
 - 读取限制 64 KiB；只接受规范可解析且字段白名单完全匹配的文档。拒绝非 UTF-8、
   非法 JSON、任意层级重复键、顶层非 object、未知/缺失键、schema/kind/secret
   类型或内容漂移——全部映射为稳定 ConfigurationError，错误**不回显 ref/路径/
   secret/正文/未知键原文**，只带固定 message 与稳定 reason token。
-- 文件级：写入一律先写**同目录** 0600 临时文件 → fsync 文件 → ``os.replace``
-  原子落位 → 目录 fsync。**成功路径不落旧 secret 副本**（旧内容只读入内存）；仅当
+- 文件级：写入一律先写**同目录**矩阵临时文件（私有 0600；服务组 0640 且提交前
+  先 ``fchown`` 到服务组）→ fsync 文件 → ``os.replace`` 原子落位 → 目录 fsync。
+  **成功路径不落旧 secret 副本**（旧内容只读入内存）；仅当
   **后替换**目录 fsync 失败时才把内存中的旧内容写入同目录 0600 临时恢复文件并
   原子换回（``put`` 移除新目标），随后重试目录 fsync——恢复成功则旧值保留并持久化
   （抛稳定 storage 错误）；恢复本身失败则抛 ``outcome_unknown`` 内部错误，**绝不
   声称旧值已保留**。replace 前任何失败都不改变旧文件；所有失败路径清理临时文件
   （无可读残留）。``put`` 创建（已存在同内容幂等、异内容 ``conflict``）；
-  ``rotate`` 替换已有文件（缺失 ``not_found``）。读取/落位都拒绝符号链接与非常规
-  文件目标。并发写同一 ref 时每个提交原子且结果为完整旧态或完整新态（后者胜）；
-  如需跨进程互斥由上层全局写锁协调，本层不承担。
+  ``rotate`` 替换已有文件（缺失 ``not_found``；旧目标只需结构安全，矩阵漂移随
+  替换校正）。读取/落位都拒绝符号链接与非常规文件目标。并发写同一 ref 时每个
+  提交原子且结果为完整旧态或完整新态（后者胜）；如需跨进程互斥由上层全局写锁
+  协调，本层不承担。
 - ``inspect`` 返回合同非敏感 metadata：脱敏 ref 指纹（SHA-256 截断）、存在性、
   kind、schema、权限状态与更新时间，不含原 ref/路径/secret 值；文件缺失/损坏/
   过大/不安全都通过 exists + permission_status 表达，不抛配置错误（ref 语法非法
@@ -44,6 +57,7 @@ import datetime as _dt
 import os
 import stat
 import tempfile
+from dataclasses import dataclass
 
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
@@ -101,6 +115,84 @@ from .model import (
     kind_of,
 )
 
+# ---------------------------------------------------------------------------
+# S7-01l：安全模式（私有 0700/0600 与 root:commerce-ops 服务组 0750/0640）
+# 本模块冻结；新增须 Codex 审核。
+# ---------------------------------------------------------------------------
+
+#: 私有模式目录/文件模式（无组/其他位；与既有测试与合同一致）。
+PRIVATE_DIR_MODE = 0o700
+PRIVATE_FILE_MODE = 0o600
+
+#: 服务组模式目录/文件模式（组只读遍历；other 零权限；无 setuid/setgid/sticky）。
+SERVICE_GROUP_DIR_MODE = 0o750
+SERVICE_GROUP_FILE_MODE = 0o640
+
+#: S7-01l 新增稳定 reason token：路径元素组与矩阵不符（冻结集合见 _common；
+#: 本 token 只由本模块新增的组校验使用，作为错误 details 的机器 token）。
+REASON_UNSAFE_GROUP = "unsafe_group"
+
+#: S7-01l 新增稳定 reason token：写面身份与矩阵 owner 不符（服务进程即使误构造
+#: 管理员 Store 也立即 fail-closed，不能借组权限改写凭证）。
+REASON_WRITER_MISMATCH = "writer_mismatch"
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialSecurityProfile:
+    """凭证目录/文件安全矩阵（S7-01l；构造后不可变）。
+
+    - ``dir_mode``/``file_mode``：目录与凭证文件必须符合的模式位组合。
+    - ``owner_uid``：要求属主 uid；``None`` 表示“属主必须等于进程 euid”（管理员
+      以自身身份写入/读取）。
+    - ``group_gid``：要求组 gid；``None`` 表示私有模式——不校验组（组/其他位
+      必须为零）；固定 gid 表示服务组模式——目录/文件组必须精确匹配。
+
+    repr 不含任何路径/secret。两种工厂即唯一受支持矩阵：
+    ``private_owner_profile()``（0700/0600）与
+    ``service_group_profile(owner_uid=..., group_gid=...)``（0750/0640）。
+    """
+
+    dir_mode: int
+    file_mode: int
+    owner_uid: int | None
+    group_gid: int | None
+
+    def __post_init__(self) -> None:
+        for name, value in (("dir_mode", self.dir_mode), ("file_mode", self.file_mode)):
+            if type(value) is not int or not 0 <= value <= 0o777:
+                raise ValueError(f"{name} must be an int mode within 0o000..0o777")
+        for name, value in (("owner_uid", self.owner_uid), ("group_gid", self.group_gid)):
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"{name} must be a non-negative int or None")
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(owner_uid={self.owner_uid}, group_gid={self.group_gid})"
+
+
+#: 缺省私有模式（单用户本地开发/管理员自持）：目录 0700、文件 0600、属主=当前
+#: euid、无组/其他位（``CredentialStore`` 缺省即此模式，保持既有行为不变）。
+def private_owner_profile() -> CredentialSecurityProfile:
+    return CredentialSecurityProfile(
+        dir_mode=PRIVATE_DIR_MODE,
+        file_mode=PRIVATE_FILE_MODE,
+        owner_uid=None,
+        group_gid=None,
+    )
+
+
+#: 生产服务组模式（部署矩阵 root:commerce-ops）：目录 0750、文件 0640、属主与组
+#: 精确校验；owner 固定（生产 root 写者为 0）、组固定为专用服务组 gid。
+def service_group_profile(
+    *, owner_uid: int, group_gid: int
+) -> CredentialSecurityProfile:
+    return CredentialSecurityProfile(
+        dir_mode=SERVICE_GROUP_DIR_MODE,
+        file_mode=SERVICE_GROUP_FILE_MODE,
+        owner_uid=owner_uid,
+        group_gid=group_gid,
+    )
+
+
 #: 稳定 message（公开错误只含固定文案 + reason token，不携带 ref/路径/secret）。
 _MESSAGES = {
     REASON_NOT_INITIALIZED: "the credential store has not been initialized",
@@ -108,7 +200,9 @@ _MESSAGES = {
     REASON_UNSAFE_SYMLINK: "a credential path element must not be a symbolic link",
     REASON_NOT_A_DIRECTORY: "a credential directory path element is not a directory",
     REASON_NOT_A_REGULAR_FILE: "a credential entry is not a regular file",
-    REASON_UNSAFE_OWNER: "a credential path element is not owned by the current user",
+    REASON_UNSAFE_OWNER: "a credential path element is not owned by the expected user",
+    REASON_UNSAFE_GROUP: "a credential path element does not belong to the expected group",
+    REASON_WRITER_MISMATCH: "credential write operations require the profile owner identity",
     REASON_UNSAFE_PERMISSIONS: "a credential path element has overly wide permissions",
     REASON_STORAGE_FAILURE: "filesystem storage operation failed",
     REASON_OUTCOME_UNKNOWN: "the storage outcome cannot be guaranteed after a sync failure",
@@ -147,19 +241,34 @@ def _internal_error(reason: str) -> CommerceOpsError:
 
 
 class CredentialStore:
-    """统一安全 Credential File Store（构造零 IO；须显式 ``initialize``）。
+    """统一安全 Credential File Store（管理员写面；构造零 IO；须显式 ``initialize``）。
 
     构造只做词法校验（secrets_root 必须为绝对路径，不解析符号链接、不创建目录、
     不读取内容）；所有目录/文件安全与写入都发生在显式 ``initialize`` 或后续
     公开操作中。repr 不包含任何路径。
+
+    安全模式（S7-01l）：``profile=None``（缺省）为**严格私有模式**（目录 0700、
+    文件 0600、属主==当前 euid、无组/其他位——单用户本地开发）；显式传入
+    ``service_group_profile`` 为**服务组模式**（生产 root:commerce-ops：目录
+    0750、文件 0640，属主与组精确校验）。写面只供经 OS 授权（root/部署管理员）
+    的管理 CLI 使用；Web/Worker 等专用服务进程一律使用无写入口的只读
+    ``ServiceCredentialReader``。
     """
 
-    __slots__ = ("_secrets_root", "_credentials_root")
+    __slots__ = ("_secrets_root", "_credentials_root", "_profile")
 
-    def __init__(self, secrets_root: str | os.PathLike[str]) -> None:
+    def __init__(
+        self,
+        secrets_root: str | os.PathLike[str],
+        *,
+        profile: CredentialSecurityProfile | None = None,
+    ) -> None:
         root = ensure_absolute_lexical_root(secrets_root)
         self._secrets_root = root
         self._credentials_root = os.path.join(root, CREDENTIALS_DIRNAME)
+        # 安全模式：None（缺省）= 严格私有（0700/0600、owner==euid、无组/其他位），
+        # 保持既有单用户行为不变；服务组模式由调用方显式传入。
+        self._profile = profile if profile is not None else private_owner_profile()
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
@@ -167,24 +276,27 @@ class CredentialStore:
     # ------------------------------------------------------------ 初始化
 
     def initialize(self) -> None:
-        """显式初始化：在已存在且安全的 secrets_root 下创建 0700 credentials 目录。
+        """显式初始化：在已存在且安全且符合安全矩阵的 secrets_root 下就绪
+        credentials 目录。
 
-        幂等：目录已存在且安全时直接通过。根/目录/文件/任一路径链元素为符号链接、
-        非当前用户、权限过宽均 fail-closed；secrets_root 缺失时抛
-        ``configuration_error``。绝不创建或修改 secrets_root 之外的内容。
+        私有模式（缺省）：创建 0700 目录（mkdir 受 umask 只会收紧；**不做按路径
+        os.chmod**，避免目录被替换为符号链接后跟随修改链接目标）。服务组模式：
+        新建目录立即把组与模式校正到矩阵（chown/chmod 前 lstat 复核非链接；随后
+        ``_require_ready`` 整体复核）；目录已存在且属主为矩阵 owner 时同样校正组
+        与模式——CLI 管理员写入路径由此保证**最终目录 group 为服务组且模式符合
+        矩阵**。属主不符/符号链接/无法校正一律 fail-closed；secrets_root 缺失时
+        抛 ``configuration_error``。绝不创建或修改 secrets_root 之外的内容。
         """
+        self._require_writer_identity()
         self._require_secure_root()
         credentials = self._credentials_root
         try:
             info = os.lstat(credentials)
         except FileNotFoundError:
-            # mkdir(0o700)：umask 只会收紧权限，因此落位目录天然不宽于 0700；
-            # **不做按路径 os.chmod**，避免目录被替换为符号链接后跟随修改链接
-            # 目标。最终安全状态由下方 _require_ready 整体复核。
             try:
-                os.mkdir(credentials, 0o700)
+                os.mkdir(credentials, self._profile.dir_mode)
             except FileExistsError:
-                pass  # 并发 initialize：走下方统一校验
+                pass  # 并发 initialize：走下方统一校正/复核
             except OSError as exc:
                 raise _internal_error(REASON_STORAGE_FAILURE) from exc
             try:
@@ -193,13 +305,50 @@ class CredentialStore:
                 raise _internal_error(REASON_STORAGE_FAILURE) from exc
         except OSError as exc:
             raise _internal_error(REASON_STORAGE_FAILURE) from exc
-        # 落位后整体复核（含链、目录、属主、权限）
+        # 服务组模式：校正新建/既有目录的组与模式（私有模式 no-op）
+        self._repair_credentials_dir_matrix()
+        # 落位后整体复核（含链、目录、属主、组、模式）
         self._require_ready()
+
+    def _repair_credentials_dir_matrix(self) -> None:
+        """服务组模式目录矩阵校正（私有模式 no-op）。
+
+        目标目录属主为矩阵 owner（管理员/root）时，把组与模式校正到矩阵；
+        chown/chmod 前 lstat 复核仍为真实目录且非符号链接（防 TOCTOU 换链后
+        跟随修改链接目标），随后由 ``_require_ready`` 整体复核。属主不符或
+        校正失败一律 fail-closed（前者由最终复核报 unsafe_owner，后者抛稳定
+        storage 错误）。
+        """
+        profile = self._profile
+        if profile.group_gid is None:
+            return  # 私有模式：无组位要求，不做任何按路径 chown/chmod
+        credentials = self._credentials_root
+        try:
+            info = os.lstat(credentials)
+        except OSError:
+            return  # 缺失/不可达：由 _require_ready 给出稳定原因
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return  # 不安全形态：由 _require_ready fail-closed
+        if info.st_uid != self._expected_owner_uid():
+            return  # 非本人属主：不代管，最终复核报 unsafe_owner
+        if (
+            info.st_gid == profile.group_gid
+            and stat.S_IMODE(info.st_mode) == profile.dir_mode
+        ):
+            return
+        try:
+            probe = os.lstat(credentials)
+            if stat.S_ISLNK(probe.st_mode) or not stat.S_ISDIR(probe.st_mode):
+                return
+            os.chown(credentials, -1, profile.group_gid)
+            os.chmod(credentials, profile.dir_mode)
+        except OSError as exc:
+            raise _internal_error(REASON_STORAGE_FAILURE) from exc
 
     # ------------------------------------------------------------ 安全路径校验
 
     def _require_secure_root(self) -> None:
-        """secrets_root 必须已存在、为真实目录、属主当前用户、无组/其他权限位。"""
+        """secrets_root 必须已存在、为真实目录，且符合安全矩阵的属主/组/模式。"""
         root = self._secrets_root
         self._walk_chain(root, missing_reason=REASON_SECRETS_ROOT_MISSING)
         try:
@@ -208,7 +357,7 @@ class CredentialStore:
             raise _config_error(REASON_SECRETS_ROOT_MISSING) from exc
         except OSError as exc:
             raise _internal_error(REASON_STORAGE_FAILURE) from exc
-        self._verify_private_directory(info)
+        self._verify_directory_security(info)
 
     def _require_ready(self) -> str:
         """返回已就绪的 credentials 目录；未初始化/不安全一律 fail-closed。"""
@@ -220,7 +369,7 @@ class CredentialStore:
             raise _config_error(REASON_NOT_INITIALIZED) from exc
         except OSError as exc:
             raise _internal_error(REASON_STORAGE_FAILURE) from exc
-        self._verify_private_directory(info)
+        self._verify_directory_security(info)
         return credentials
 
     def _walk_chain(self, path: str, *, missing_reason: str) -> None:
@@ -240,16 +389,59 @@ class CredentialStore:
             if not stat.S_ISDIR(info.st_mode):
                 raise _config_error(REASON_NOT_A_DIRECTORY)
 
-    @staticmethod
-    def _verify_private_directory(info: os.stat_result) -> None:
-        """目录必须为真实目录、属主当前用户、无组/其他权限位（fail-closed）。"""
+    def _expected_owner_uid(self) -> int:
+        """矩阵要求的目录/文件属主：profile 固定 owner uid，否则当前进程 euid。"""
+        owner = self._profile.owner_uid
+        return os.geteuid() if owner is None else owner
+
+    def _require_writer_identity(self) -> None:
+        """写面前置（initialize/put/rotate 最先调用）：固定 owner 矩阵只允许 owner
+        身份本身执行写操作（fail-closed）。
+
+        服务进程即使误把管理员 ``CredentialStore``（服务组矩阵、owner 固定为
+        root）注入写路径，也会在任何文件系统访问前以稳定
+        ``writer_mismatch`` 配置错误拒绝——配合 OS 组只读位，**不能借组权限改写
+        凭证**。私有模式 owner=None（写者即属主）不额外检查，逐操作复核已覆盖。
+        """
+        owner = self._profile.owner_uid
+        if owner is not None and os.geteuid() != owner:
+            raise _config_error(REASON_WRITER_MISMATCH)
+
+    def _mode_conforms(self, mode: int, *, directory: bool) -> bool:
+        """模式是否符合安全矩阵：私有=无组/其他位；服务组=目录/文件恰为矩阵位。
+
+        服务组模式用精确比较（``stat.S_IMODE`` 含 setuid/setgid/sticky 位，因此
+        额外位一并拒绝），保证组只读、other 零权限且无组写。
+        """
+        profile = self._profile
+        bits = stat.S_IMODE(mode)
+        if profile.group_gid is None:
+            return not (bits & 0o077)
+        expected = profile.dir_mode if directory else profile.file_mode
+        return bits == expected
+
+    def _verify_directory_security(self, info: os.stat_result) -> None:
+        """目录安全：真实目录 + 矩阵属主/组/模式（fail-closed；链由调用方先行）。"""
         if stat.S_ISLNK(info.st_mode):
             raise _config_error(REASON_UNSAFE_SYMLINK)
         if not stat.S_ISDIR(info.st_mode):
             raise _config_error(REASON_NOT_A_DIRECTORY)
-        if info.st_uid != os.geteuid():
+        self._verify_identity_matrix(info, directory=True)
+
+    def _verify_file_security(self, info: os.stat_result) -> None:
+        """凭证文件安全：矩阵属主/组/模式（读取即校验，fail-closed）。"""
+        self._verify_identity_matrix(info, directory=False)
+
+    def _verify_identity_matrix(self, info: os.stat_result, *, directory: bool) -> None:
+        """按安全矩阵校验属主/组/模式（私有：owner==euid、无组/其他位；
+        服务组：owner/组精确匹配、模式恰为矩阵）。
+        """
+        profile = self._profile
+        if info.st_uid != self._expected_owner_uid():
             raise _config_error(REASON_UNSAFE_OWNER)
-        if stat.S_IMODE(info.st_mode) & 0o077:
+        if profile.group_gid is not None and info.st_gid != profile.group_gid:
+            raise _config_error(REASON_UNSAFE_GROUP)
+        if not self._mode_conforms(info.st_mode, directory=directory):
             raise _config_error(REASON_UNSAFE_PERMISSIONS)
 
     # ------------------------------------------------------------ 读取
@@ -283,7 +475,7 @@ class CredentialStore:
             raise _config_error(REASON_UNSAFE_SYMLINK)
         if not stat.S_ISREG(info.st_mode):
             raise _config_error(REASON_NOT_A_REGULAR_FILE)
-        self._verify_private_file(info)
+        self._verify_file_security(info)
         if info.st_size > MAX_CREDENTIAL_FILE_BYTES:
             raise _config_error(REASON_TOO_LARGE)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -299,14 +491,6 @@ class CredentialStore:
         if len(content) > MAX_CREDENTIAL_FILE_BYTES:
             raise _config_error(REASON_TOO_LARGE)
         return content
-
-    @staticmethod
-    def _verify_private_file(info: os.stat_result) -> None:
-        """凭证文件必须属主当前用户且无组/其他权限位（读取即校验，fail-closed）。"""
-        if info.st_uid != os.geteuid():
-            raise _config_error(REASON_UNSAFE_OWNER)
-        if stat.S_IMODE(info.st_mode) & 0o077:
-            raise _config_error(REASON_UNSAFE_PERMISSIONS)
 
     def _decode(self, raw: bytes) -> CredentialDocument:
         try:
@@ -325,6 +509,7 @@ class CredentialStore:
         ``conflict``（旧文件不变）。任何 replace 前失败都不改变既有文件且不遗留
         临时文件。未 initialize 或目录不安全一律 fail-closed。
         """
+        self._require_writer_identity()
         ref = validate_credential_ref(credential_ref)
         _require_credential_object(credential)
         payload = encode_document(credential)
@@ -342,12 +527,19 @@ class CredentialStore:
     def rotate(
         self, credential_ref: str, credential: "AICredential | MercadoToken | ParisCredential"
     ) -> None:
-        """轮换凭证：原子替换已有文件（文档先完整校验；缺失 ``not_found``）。"""
+        """轮换凭证：原子替换已有文件（文档先完整校验；缺失 ``not_found``）。
+
+        旧目标只需**结构安全**（普通文件、非符号链接、≤64 KiB 可读）；旧目标的
+        属主/组/模式漂移不阻塞轮换——替换落位的新文件恒符合安全矩阵（私有 0600
+        或服务组 0640+组），轮换即把漂移文件校正回矩阵。未初始化/目录不安全/
+        目标是符号链接或非常规文件一律 fail-closed。
+        """
+        self._require_writer_identity()
         ref = validate_credential_ref(credential_ref)
         _require_credential_object(credential)
         payload = encode_document(credential)
         self._assert_encoded_size(payload)
-        existing = self._read_raw_bytes(ref)
+        existing = self._probe_target(ref)
         if existing is None:
             raise NotFoundError(
                 "no credential exists under this reference to rotate",
@@ -355,17 +547,40 @@ class CredentialStore:
             )
         self._atomic_commit(ref, payload)
 
-    def _atomic_commit(self, ref: str, payload: bytes) -> None:
-        """同目录 0600 临时文件 + fsync + os.replace + 目录 fsync 的原子提交。
+    def _probe_target(self, ref: str) -> bytes | None:
+        """结构性目标探测（rotate 专用）：返回既有目标字节或 None。
 
-        **成功路径不落旧 secret 副本**：既有目标内容只读入内存（≤64 KiB），目录
-        里除目标外不出现旧 secret 临时文件。仅当**后替换**目录 fsync 失败（新
-        文件已落位但持久性未确认）进入恢复时才把 old_bytes 写入同目录 0600 临时
-        恢复文件并原子 ``os.replace`` 换回（``put`` 则直接移除新目标），随后重试
-        目录 fsync。恢复成功才抛稳定 storage 错误（旧值已保留且持久化）；恢复
-        本身失败（最终落盘状态无法确定）抛 ``outcome_unknown`` 内部错误，**绝不
-        声称旧值已被保留**。replace 之前任何失败都不触碰旧文件；所有失败路径
-        （含恢复）尽力清理临时文件。
+        只做结构安全校验（目录已就绪、目标非常规文件/符号链接拒绝、≤64 KiB
+        有界读），**不做**属主/组/模式矩阵校验——旧目标随轮换被矩阵文件整体
+        替换，漂移不阻塞替换；旧字节只入内存供失败恢复回写。
+        """
+        credentials = self._require_ready()
+        target = os.path.join(credentials, f"{ref}.json")
+        try:
+            info = os.lstat(target)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise _internal_error(REASON_STORAGE_FAILURE) from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise _config_error(REASON_UNSAFE_SYMLINK)
+        if not stat.S_ISREG(info.st_mode):
+            raise _config_error(REASON_NOT_A_REGULAR_FILE)
+        return self._read_target_bytes(target, info)
+
+    def _atomic_commit(self, ref: str, payload: bytes) -> None:
+        """同目录矩阵临时文件 + fsync + os.replace + 目录 fsync 的原子提交。
+
+        临时文件按安全矩阵落位（私有 0600；服务组 0640 + 提交前先 ``fchown``
+        到服务组），因此 replace 后目标即矩阵文件。**成功路径不落旧 secret
+        副本**：既有目标内容只读入内存（≤64 KiB），目录里除目标外不出现旧
+        secret 临时文件。仅当**后替换**目录 fsync 失败（新文件已落位但持久性未
+        确认）进入恢复时才把 old_bytes 写入同目录矩阵临时恢复文件并原子
+        ``os.replace`` 换回（``put`` 则直接移除新目标），随后重试目录 fsync。
+        恢复成功才抛稳定 storage 错误（旧值已保留且持久化）；恢复本身失败（最终
+        落盘状态无法确定）抛 ``outcome_unknown`` 内部错误，**绝不声称旧值已被
+        保留**。replace 之前任何失败都不触碰旧文件；所有失败路径（含恢复）尽力
+        清理临时文件。
         """
         credentials = self._require_ready()
         target = os.path.join(credentials, f"{ref}.json")
@@ -410,15 +625,19 @@ class CredentialStore:
                     pass
 
     def _stage_temp(self, credentials: str, content: bytes) -> str:
-        """同目录写 0600 临时文件并 fsync 内容（供提交与恢复复用）。
+        """同目录写矩阵临时文件并 fsync 内容（供提交与恢复复用）。
 
+        服务组模式在写入前先把临时文件组校正到服务组（``fchown``）并按矩阵
+        ``fchmod``（私有模式只 ``fchmod`` 0600），使 replace 落位即矩阵文件。
         失败时清理自身临时文件后向上抛 OSError，不留可读残留。
         """
         fd = -1
         temp_path: str | None = None
         try:
             fd, temp_path = tempfile.mkstemp(prefix=".cred-", suffix=".tmp", dir=credentials)
-            os.fchmod(fd, 0o600)
+            os.fchmod(fd, self._profile.file_mode)
+            if self._profile.group_gid is not None:
+                os.fchown(fd, -1, self._profile.group_gid)
             with os.fdopen(fd, "wb") as handle:
                 fd = -1
                 handle.write(content)
@@ -470,7 +689,7 @@ class CredentialStore:
     ) -> None:
         """后替换目录 fsync 失败后的旧状态恢复；任何失败 → outcome_unknown。
 
-        ``had_old``（rotate）：把内存中的 old_bytes 写入同目录 0600 临时恢复文件
+        ``had_old``（rotate）：把内存中的 old_bytes 写入同目录矩阵临时恢复文件
         并原子 ``os.replace`` 换回旧内容；``put`` 直接移除新目标。随后重试目录
         fsync 使恢复持久化。每步失败都映射为 ``outcome_unknown`` 内部错误，绝不
         声称旧值保留；临时恢复文件在 finally 尽力清理。
@@ -519,9 +738,10 @@ class CredentialStore:
           不跟随不可信路径读取。
         - 文件缺失：exists=False；文件为符号链接/非常规：exists=True + 不安全
           状态 token。
-        - 常规文件：owner/mode 决定 permission_status（OK/UNSAFE_OWNER/
-          UNSAFE_PERMISSIONS）；大小超限或文档损坏时 kind/schema 为 None，
-          但 exists=True 且保留更新时间/权限状态，供运维诊断。
+        - 常规文件：owner/group/mode 决定 permission_status（OK/UNSAFE_OWNER/
+          UNSAFE_PERMISSIONS；组漂移以 UNSAFE_OWNER 表达——状态枚举冻结于
+          model，无独立 group token）；大小超限或文档损坏时 kind/schema 为
+          None，但 exists=True 且保留更新时间/权限状态，供运维诊断。
         - ref 语法非法仍抛 ``invalid_argument``；底层存储 IO 错误仍抛内部错误。
         """
         ref = validate_credential_ref(credential_ref)
@@ -570,9 +790,13 @@ class CredentialStore:
                 updated_at=None,
             )
         permission_status = CredentialPermissionStatus.OK
-        if info.st_uid != os.geteuid():
+        profile = self._profile
+        if info.st_uid != self._expected_owner_uid():
             permission_status = CredentialPermissionStatus.UNSAFE_OWNER
-        elif stat.S_IMODE(info.st_mode) & 0o077:
+        elif profile.group_gid is not None and info.st_gid != profile.group_gid:
+            # 组漂移：状态枚举冻结于 model（无 UNSAFE_GROUP），以 UNSAFE_OWNER 表达
+            permission_status = CredentialPermissionStatus.UNSAFE_OWNER
+        elif not self._mode_conforms(info.st_mode, directory=False):
             permission_status = CredentialPermissionStatus.UNSAFE_PERMISSIONS
         if info.st_size > MAX_CREDENTIAL_FILE_BYTES:
             return self._inspect_metadata(
@@ -648,6 +872,8 @@ class CredentialStore:
             REASON_UNSAFE_SYMLINK: CredentialPermissionStatus.UNSAFE_SYMLINK,
             REASON_NOT_A_DIRECTORY: CredentialPermissionStatus.NOT_A_DIRECTORY,
             REASON_UNSAFE_OWNER: CredentialPermissionStatus.UNSAFE_OWNER,
+            # 组漂移：状态枚举冻结于 model（无 UNSAFE_GROUP），以 UNSAFE_OWNER 表达
+            REASON_UNSAFE_GROUP: CredentialPermissionStatus.UNSAFE_OWNER,
             REASON_UNSAFE_PERMISSIONS: CredentialPermissionStatus.UNSAFE_PERMISSIONS,
         }
         status = mapping.get(reason)
@@ -675,5 +901,64 @@ def _require_credential_object(credential: object) -> None:
         raise TypeError("credential must be an AICredential, MercadoToken or ParisCredential")
 
 
-# 便于外部仅作类型判定的别名（不加其它符号）。
-__all__ = ["CredentialStore"]
+class ServiceCredentialReader(CredentialStore):
+    """服务只读解析面（S7-01l）：Web/Worker 专用；**无任何写入口**。
+
+    - 构造只接受显式 ``service_group_profile``（owner 固定 + 服务组 gid +
+      0750/0640 矩阵）；``read``/``inspect`` 语义与管理员 ``CredentialStore``
+      完全一致（逐操作复核路径链与矩阵、64 KiB 上限、严格文档解码）。
+    - ``initialize``/``put``/``rotate`` 在类型面被覆盖为**调用即 TypeError**
+      （零文件系统副作用、不触碰 secrets 目录）——服务进程不能借组权限创建、
+      轮换或覆盖凭证；OS 层组位只有只读（目录 0750/文件 0640）作为第二重保险。
+    - 与 ``CredentialStore`` 的继承关系仅为满足 ``FileCredentialResolver`` 的
+      isinstance 注入面（其只调用 read）；类型名与写入口拒绝构成隔离边界。
+    - repr 不泄漏路径/secret。
+    """
+
+    def __init__(
+        self,
+        secrets_root: str | os.PathLike[str],
+        *,
+        profile: CredentialSecurityProfile,
+    ) -> None:
+        if not isinstance(profile, CredentialSecurityProfile):
+            raise TypeError("profile must be a CredentialSecurityProfile")
+        if profile.group_gid is None or profile.owner_uid is None:
+            raise TypeError(
+                "ServiceCredentialReader requires an explicit service_group_profile "
+                "(fixed owner uid + service group gid + 0750/0640 matrix)"
+            )
+        super().__init__(secrets_root, profile=profile)
+
+    # ---- 写入口显式拒绝（类型面无写语义；调用即失败，零副作用） ----------
+
+    def initialize(self) -> None:
+        raise TypeError(
+            "ServiceCredentialReader is a read-only service face and exposes "
+            "no initialize entry; use the admin CredentialStore under OS authorization"
+        )
+
+    def put(
+        self, credential_ref: str, credential: "AICredential | MercadoToken | ParisCredential"
+    ) -> None:
+        raise TypeError(
+            "ServiceCredentialReader is a read-only service face and exposes "
+            "no put entry; use the admin CredentialStore under OS authorization"
+        )
+
+    def rotate(
+        self, credential_ref: str, credential: "AICredential | MercadoToken | ParisCredential"
+    ) -> None:
+        raise TypeError(
+            "ServiceCredentialReader is a read-only service face and exposes "
+            "no rotate entry; use the admin CredentialStore under OS authorization"
+        )
+
+
+__all__ = [
+    "CredentialStore",
+    "ServiceCredentialReader",
+    "CredentialSecurityProfile",
+    "private_owner_profile",
+    "service_group_profile",
+]

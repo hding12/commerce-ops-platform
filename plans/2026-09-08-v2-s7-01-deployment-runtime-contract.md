@@ -231,7 +231,8 @@ commerce-ops user disable <username>
 | `/var/lib/commerce-ops-platform` | 数据根 `COMMERCE_OPS_DATA_ROOT` | commerce-ops:commerce-ops | 0750 |
 | `/etc/commerce-ops-platform` | 配置根 | root:commerce-ops | 0750 |
 | `/etc/commerce-ops-platform/commerce-ops.env` | 环境文件（非敏感配置 + secrets 根引用） | root:commerce-ops | 0640 |
-| `/etc/commerce-ops-platform/secrets` | 凭证根 `COMMERCE_OPS_SECRETS_ROOT` | root:commerce-ops | 0700（文件 0600，仅由 user/credential CLI 写） |
+| `/etc/commerce-ops-platform/secrets` | 凭证根 `COMMERCE_OPS_SECRETS_ROOT` | root:commerce-ops | 0750（root 管理写；组只读遍历；S7-01l 修订） |
+| `/etc/commerce-ops-platform/secrets/credentials/` | 凭证文件目录（由 `credential` CLI 以 root 创建；OWNERSHIP_RULES 兜底校正） | root:commerce-ops | 0750（凭证文件 0640：仅 owner 写、组只读、other 零权限） |
 | `/etc/commerce-ops-platform/caddy/users.caddy` | Caddy Basic Auth 用户行（`username hashed_password`，哈希由 `caddy hash-password` 生成；受管 snippet，主 Caddyfile `basic_auth { import ... }`） | root:commerce-ops | 0640 |
 | `/etc/commerce-ops-platform/caddy/Caddyfile` | 渲染后的 Caddy 配置 | root:commerce-ops | 0440 |
 | `/etc/commerce-ops-platform/units/` | 渲染后的 systemd 单元 | root:root | 0644 |
@@ -241,6 +242,8 @@ commerce-ops user disable <username>
 | `/opt/commerce-ops/share/deploy/` | 随包安装的部署资产副本（模板来源） | root:root | 0755 |
 
 - 专用用户：`commerce-ops`（system account、`nologin`、无密码、无 home 或受限 home）；三个 systemd 单元均以该用户运行（Caddy 绑定 ≥1024 端口无需特权）。
+- **凭证写/读分离（S7-01l 修订）**：`credential` 写命令（`put`/`rotate`/`inspect` 以 root 执行，先过 OS 授权）按**服务组安全矩阵**写入（上述 `credentials/` 0750、凭证文件 0640）；`CredentialStore` 保证每次写入后目录与文件 group=commerce-ops 且模式符合矩阵（`initialize` 校正目录、原子提交先落组再 replace）。web/worker（commerce-ops 用户）只经 `infrastructure.credentials.ServiceCredentialReader`（无 initialize/put/rotate 写入口）解析凭证；OS 层组位只有只读（无组写位）——不能借组权限改写凭证。单用户本地开发（非 root 或非冻结部署凭证根）保持严格私有 0700/0600（owner==当前用户）。
+- **既有凭证升级（S7-01l）**：早于本修订的 root:root 0700/0600 布局中，`credentials/` 目录由 `deploy apply` 的 OWNERSHIP_RULES 自动校正为 root:commerce-ops 0750；**既有凭证文件**由 root 一次性执行 `chgrp commerce-ops /etc/commerce-ops-platform/secrets/credentials/*.json && chmod 0640 …`（此后 CLI put/rotate 自动维持矩阵；rotate 会把漂移旧文件整体替换回矩阵）。
 - 部署根目录定义：`DEPLOY_CONFIG_ROOT=/etc/commerce-ops-platform`、`DEPLOY_DATA_ROOT=/var/lib/commerce-ops-platform`、`DEPLOY_SECRETS_ROOT=/etc/commerce-ops-platform/secrets`、`DEPLOY_RELEASE_ROOT=/opt/commerce-ops`——这四个默认值**只出现在部署 env/模板与 install 默认值中，代码内引用一律经 env 注入**。
 - 环境文件内容（冻结键集，全部非敏感；模板占位符不允许真实值入库）：`COMMERCE_OPS_DATA_ROOT`、`COMMERCE_OPS_SECRETS_ROOT`、`COMMERCE_OPS_CADDY_USERS_FILE`（默认 `/etc/commerce-ops-platform/caddy/users.caddy`）、`WEB_BIND=127.0.0.1:8000`、`CADDY_PUBLIC_ADDR=:8080`、`CADDY_UPSTREAM=127.0.0.1:8000`、`CADDY_BIN=/usr/bin/caddy`、`RELEASE_ID`、`APP_VERSION`。env 文件不含任何明文 secret；渠道/AI 凭证由 CLI 写入 secrets 根，运行态只保存 `credential_ref`；users.caddy 由 `commerce-ops user` 命令维护，不经 env/模板渲染。
 
