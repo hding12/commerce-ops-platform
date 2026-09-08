@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a2-production-bootstrap",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a2-production-bootstrap",
+  "objective": "实现 S7-01 A2 生产 bootstrap：把已冻结的 RuntimeConfig/DataPaths/SQLite/Files/Application 服务装配成 Web 与 Worker 可复用的真实运行时依赖图；不实现命令叶或进程生命周期。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/tests/test_cli_bootstrap.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/web.py",
+    "commerce-ops/src/commerce_ops/cli/worker.py",
+    "commerce-ops/src/commerce_ops/cli/system.py",
+    "commerce-ops/src/commerce_ops/cli/user.py",
+    "commerce-ops/src/commerce_ops/cli/deploy.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/pyproject.toml",
+    "commerce-ops/uv.lock",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_cli_bootstrap.py commerce-ops/tests/test_web_foundation.py commerce-ops/tests/test_worker_channel.py commerce-ops/tests/test_stage1_kernel_barrier.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "bootstrap 调用时才解析 RuntimeConfig.from_env（支持显式 Mapping 注入）；import 零 env/文件/网络副作用，公开对象 repr 不暴露根路径、secret 或凭据。",
+    "构造唯一 DataPaths 与 SQLiteDatabase，并提供严格区分的只读 inspect 路径和显式 initialize 路径；初始化只创建数据根布局并把新空 DB migrate 到注册表尾部，绝不创建/写 secrets_root，绝不静默 enable-writes。",
+    "真实 Repository/Application 服务按既有端口装配，不复制领域规则；Web bundle 能直接传给 create_app 的 intake/media/inventory/channel/身份解析依赖，Worker bundle 复用同一 DB/数据根与既有执行服务。CSRF secret 与渠道/AI secret 只接受显式注入的窄 provider/value，不在本任务发明或读取 secrets 文件布局。",
+    "schema 落后时返回明确只读/needs_migration 事实而不自动迁移既有 DB；新空数据根显式初始化允许迁移到尾部。启动恢复复用既有 MutationRecoveryService，且不创建新业务写入；依赖不完整或坏 schema fail-closed。",
+    "测试只用显式临时数据根和合成依赖，覆盖 import 零副作用、初始化幂等、三入口同根、首启 maintenance_read_only、schema 落后、用户 resolver、CSRF fail-closed、Web/Worker bundle 可装配与敏感值不泄漏。提交一笔 allowlist commit。"
+  ]
+}

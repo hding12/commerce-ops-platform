@@ -1,0 +1,31 @@
+{
+  "task_id": "2026-09-08-v2-s7-03c1-operations-security-docs",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-03c1-operations-security-docs",
+  "objective": "基于冻结 S7-01/02/03 合同编写最小可执行的 Commerce Ops Platform 部署运行手册与安全决策记录；仅记录当前已冻结流程，不虚构尚未实现或验收通过的能力。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "docs/operations/commerce-ops-platform-runbook.md",
+    "docs/security/commerce-ops-platform-security-decisions.md"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/**",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "git diff --check",
+    "rg -n '80|443|8080|MAINTENANCE_READ_ONLY|enable-writes|backup|restore|migration_replica|Basic Auth|CSRF' docs/operations/commerce-ops-platform-runbook.md docs/security/commerce-ops-platform-security-decisions.md"
+  ],
+  "acceptance_criteria": [
+    "运行手册用中文给出 install → user add → apply 的首次部署顺序、status/doctor/update/restart/uninstall、备份/校验/恢复、迁移、回滚和阻断处理；生产迁移与 enable-writes 明确必须等待 S7-04/05 用户授权，当前不得执行。",
+    "明确数据根/凭证根、专用用户、Caddy HTTP 高位端口默认 8080、FastAPI 回环、与 s-ui/VPN 80/443 完全隔离，以及 users.caddy/凭据/备份的权限与不入库边界；示例只用无效占位值。",
+    "安全决策至少覆盖公网 HTTP 风险接受、Basic Auth 与可信身份 Header、SQLite 授权、CSRF、secret 边界、AI 无凭据/无价格库存发布决定权、原始渠道响应脱敏留存、维护只读与 migration_replica 门禁。",
+    "文档明确区分已实现内核、待接线命令、待执行验收，不把 synthetic pre-gate 写成 Stage 7 Barrier；不包含真实路径值、店铺、账号、token、密码/hash。提交一笔 allowlist commit。"
+  ]
+}

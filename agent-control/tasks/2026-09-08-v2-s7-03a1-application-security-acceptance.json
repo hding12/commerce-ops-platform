@@ -1,0 +1,30 @@
+{
+  "task_id": "2026-09-08-v2-s7-03a1-application-security-acceptance",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-03a1-application-security-acceptance",
+  "objective": "实现 S7-03A 可先行的应用层安全验收集，证明角色/能力、维护只读、CSRF、可信代理身份、AI 决定权与公开错误脱敏的跨模块不变量；不覆盖尚未完成的真实 Caddy/部署验收。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/tests/acceptance/security/**"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/acceptance/faults/**",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/acceptance/security",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先盘点并复用既有 fixture/公开端口，新增的是跨模块验收而不是复制各单元测试；用代表性正反例覆盖 Viewer 不写、Editor 不发布、Publisher/Admin 边界以及维护只读在任何业务 IO 前拒绝。",
+    "覆盖 Web 只信回环代理覆盖身份、未知/禁用用户 fail-closed、CSRF actor+host+过期绑定、伪造身份头不可授权；尚未完成的真实 Caddy header 覆盖明确标记为后续部署验收，不伪造通过证据。",
+    "覆盖 AI 不决定价格/库存/发布且不接收渠道凭据，公开 API/CLI 错误与 repr 不泄漏路径、secret、token、payload/原始响应；只使用合成 token 和临时根。",
+    "测试保持确定性和最小充分，不新增万级随机/fuzz，不修改生产代码；指定测试通过并提交一笔 allowlist commit。"
+  ]
+}
