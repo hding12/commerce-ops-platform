@@ -1,0 +1,42 @@
+{
+  "task_id": "2026-09-08-v2-s7-01a6a-user-management-transaction",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-08-v2-s7-01a6a-user-management-transaction",
+  "objective": "实现 S7-01 用户管理可恢复事务内核：Application 服务协调 SQLite 用户事务、users.caddy 原子快照/替换、候选 Caddy validate、active 时 reload 与 pending_apply；任一失败恢复两侧旧态，不实现 CLI 注册。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/system/user_management.py",
+    "commerce-ops/src/commerce_ops/application/system/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/user_transaction.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/caddy/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/caddy/users.py",
+    "commerce-ops/tests/test_user_management_service.py",
+    "commerce-ops/tests/test_caddy_user_store.py",
+    "commerce-ops/tests/test_sqlite_user_transaction.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/user_repository.py",
+    "commerce-ops/src/commerce_ops/application/system/users.py",
+    "commerce-ops/src/commerce_ops/application/system/write_gate.py",
+    "deploy/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/secrets/**",
+    "**/.env"
+  ],
+  "verification_commands": [
+    "UV_CACHE_DIR=/tmp/commerce-ops-uv-cache uv run --project commerce-ops pytest -q commerce-ops/tests/test_user_management_service.py commerce-ops/tests/test_caddy_user_store.py commerce-ops/tests/test_sqlite_user_transaction.py commerce-ops/tests/test_user_accounts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "Application 层只依赖 Port/DTO，不导入 SQLite、文件或 subprocess；只接受预先生成的密码 hash，任何 repr/错误/审计摘要不含 hash、密码、路径或命令输出。",
+    "SQLite 实现提供显式 begin/commit/rollback 的用户事务 Port；add/update 在外部 Caddy validate/reload 成功前不得提交。失败或 commit 失败时恢复旧 users.caddy、必要时 reload 旧配置并回滚未提交 DB，不能用 DELETE 补偿新用户。",
+    "users.caddy 只允许冻结 username 与受限单行 hash，确定性排序；读取/写入拒绝 symlink、未知格式、多行注入和宽权限，原子同目录 replace+fsync，0640。password/hash 不写 SQLite。disable 只更新 SQLite enabled=false，不删除 snippet 行。",
+    "Caddy validate 先于 reload；active=false 返回 pending_apply 且不 reload，active=true 时 reload。validate/reload/文件替换/DB commit 各故障点均有反例，成功、幂等、重复用户、补偿失败和一致性检查结果可机器判定且不伪称成功。",
+    "不读取真实 env/secrets/state，不执行真实 Caddy/systemctl；所有测试使用 tmp_path 和注入 fake runner，提交一笔或少量可追溯 allowlist commit。"
+  ]
+}
