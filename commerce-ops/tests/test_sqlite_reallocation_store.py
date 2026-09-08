@@ -15,9 +15,10 @@
   reconcile（confirmed 继续主链 / unknown/failed → NEEDS_REVIEW）；终态不可再推进。
 - 重启续跑：同库新实例读取已提交状态继续，不重复已确认步骤。
 - discard 冻结守卫：已启动/终止计划与带命令计划拒绝（InvalidStateError）；缺失
-  记录幂等视为已丢弃；**当前 schema**（迁移 12 三张 plan 表均无条件 append-only
-  trigger）对已持久化计划 → 稳定 ConfigurationError（``plan_records_immutable``，
-  fail-closed 不假装成功）；放开删除守卫后物理删除生效且 plan_id 可复用。
+  记录幂等视为已丢弃；**当前 schema**（migration 15 guarded delete：仅未启动且无
+  occupancy_change_history 的计划可删）下 DRAFT/APPROVED 无命令计划被
+  ``discard_plan`` 真实物理删除（单事务子表到父表），plan_id 可复用、重放幂等；
+  执行态/终态/任何已留命令历史的计划仍由数据库 fail-closed（无通用审计清理入口）。
 - 读回 fail-closed：占用行与 writer 历史快照不一致、命令历史身份漂移、计划缓存与
   最新推进历史不一致 → ConfigurationError（corrupt_stored_record），不泄漏
   SQL/路径/输入值。
@@ -928,7 +929,7 @@ def test_restart_continues_from_persisted_state(db_path) -> None:
 
 
 # ==========================================================================
-# discard（冻结守卫 + 当前 schema 能力边界 + 放开守卫后物理删除）
+# discard（冻结守卫 + migration 15 guarded delete 真实删除）
 # ==========================================================================
 
 
@@ -937,7 +938,9 @@ def test_discard_missing_is_idempotent(db, store) -> None:
     store.discard_plan("never-created")
 
 
-def test_discard_rejects_started_and_terminal_plans(db, store, ledger, sibling_allocations) -> None:
+def test_discard_rejects_started_and_terminal_plans(
+    db_path, db, store, ledger, sibling_allocations
+) -> None:
     _world(db, store, ledger, sibling_allocations)
     draft = _plan("plan-1", "op-1", _step(_CHANNEL_A, -3), _step(_CHANNEL_B, 2))
     approved = _create_and_approve(store, draft)
@@ -945,6 +948,8 @@ def test_discard_rejects_started_and_terminal_plans(db, store, ledger, sibling_a
     with pytest.raises(InvalidStateError) as exc:
         store.discard_plan("plan-1")
     assert exc.value.details == {"field": "status", "reason": "plan_not_cancellable"}
+    # 拒绝不产生任何删除：已启动计划族仍在。
+    assert store.get_plan("plan-1") is not None
     # 终止计划（SUCCEEDED）同样拒绝。
     _apply_outcome(store, "plan-1", 0, ChannelMutationOutcome.CONFIRMED)
     _start_step(store, store.get_plan("plan-1"), index=1)
@@ -952,53 +957,55 @@ def test_discard_rejects_started_and_terminal_plans(db, store, ledger, sibling_a
     assert store.get_plan("plan-1").status is ReallocationStatus.SUCCEEDED
     with pytest.raises(InvalidStateError):
         store.discard_plan("plan-1")
+    # 已入队命令历史与终态计划族完整保留（数据库 fail-closed，无审计清理）。
+    assert _history_count(db_path, "occupancy_change_history",
+                          change_id="plan-1.step.0") > 0
+    assert _history_count(db_path, "reallocation_plans", plan_id="plan-1") == 1
+    assert _history_count(db_path, "reallocation_plan_steps", plan_id="plan-1") == 2
+    assert _history_count(db_path, "reallocation_plan_history", plan_id="plan-1") > 0
 
 
-def test_discard_of_persisted_plan_is_schema_gated_on_current_migration(
-    db, store, ledger
-) -> None:
-    """迁移 12 三张 plan 表均为无条件 append-only：已持久化未启动计划不可删除。
-
-    该行为是**当前 schema 的能力边界**（见模块 docstring）：删除代码路径已就绪，
-    待 guarded-delete 迁移（仅未启动计划可删，参照 migration 13）放开后真实生效。
-    """
-    _set_on_hand(ledger, _SKU, 10, "a")
-    draft = _plan("plan-d", "op-d", _step(_CHANNEL_A, -3))
-    store.save_plan(draft)
-    with pytest.raises(ConfigurationError) as exc:
-        store.discard_plan("plan-d")
-    assert exc.value.details == {"reason": "plan_records_immutable"}
-    assert "plan-d" not in str(exc.value)
-    assert "DELETE" not in str(exc.value)
-    # 失败回滚：计划仍在、无任何部分删除。
-    assert store.get_plan("plan-d") == draft
-
-
-def test_discard_removes_plan_when_schema_allows(db_path) -> None:
-    """放开 append-only 守卫（模拟 guarded-delete 迁移）后，discard 真实物理删除。"""
+def test_discard_of_unstarted_draft_plan_removes_rows_and_is_idempotent(db_path) -> None:
+    """当前 schema（migration 15 guarded delete）下，已持久化且从未入队命令的 DRAFT
+    计划被 discard_plan 真实物理删除（steps/history/缓存行全部移除）；重复 discard
+    幂等成功；plan_id 可复用重新建档。"""
     database = SQLiteDatabase(db_path)
     database.migrate()
     _seed_sku(db_path, _SKU)
     store = SQLiteReallocationStore(database)
     draft = _plan("plan-1", "op-1", _step(_CHANNEL_A, -3))
     store.save_plan(draft)
-    store.save_plan(transition_reallocation(draft, ReallocationStatus.APPROVED))
-    # 测试专用：删除三张 plan 表的无条件 no-delete trigger（与既有篡改测试同技术）。
-    conn = sqlite3.connect(db_path, autocommit=True)
-    try:
-        for trigger in (
-            "reallocation_plan_steps_no_delete",
-            "reallocation_plan_history_no_delete",
-            "reallocation_plans_no_delete",
-        ):
-            conn.execute(f"DROP TRIGGER {trigger}")
-    finally:
-        conn.close()
+    assert _history_count(db_path, "reallocation_plans", plan_id="plan-1") == 1
+    assert _history_count(db_path, "reallocation_plan_steps", plan_id="plan-1") == 1
+    assert _history_count(db_path, "reallocation_plan_history", plan_id="plan-1") == 1
     store.discard_plan("plan-1")
     assert store.get_plan("plan-1") is None
-    assert _history_count(db_path, "reallocation_plans") == 0
+    assert _history_count(db_path, "reallocation_plans", plan_id="plan-1") == 0
+    assert _history_count(db_path, "reallocation_plan_steps", plan_id="plan-1") == 0
+    assert _history_count(db_path, "reallocation_plan_history", plan_id="plan-1") == 0
     # 幂等：再丢弃成功；plan_id 可复用建档。
     store.discard_plan("plan-1")
+    store.save_plan(draft)
+    assert store.get_plan("plan-1") == draft
+
+
+def test_discard_of_approved_plan_without_commands_removes_rows(db_path) -> None:
+    """APPROVED（已批准但从未启动/从未入队命令）计划同样真实删除并保持幂等；两条
+    中性推进历史（draft + approved）随计划一并移除。"""
+    database = SQLiteDatabase(db_path)
+    database.migrate()
+    _seed_sku(db_path, _SKU)
+    store = SQLiteReallocationStore(database)
+    draft = _plan("plan-1", "op-1", _step(_CHANNEL_A, -3), _step(_CHANNEL_B, 2))
+    _create_and_approve(store, draft)
+    assert store.get_plan("plan-1").status is ReallocationStatus.APPROVED
+    assert _history_count(db_path, "reallocation_plan_history", plan_id="plan-1") == 2
+    store.discard_plan("plan-1")
+    assert store.get_plan("plan-1") is None
+    assert _history_count(db_path, "reallocation_plans", plan_id="plan-1") == 0
+    assert _history_count(db_path, "reallocation_plan_steps", plan_id="plan-1") == 0
+    assert _history_count(db_path, "reallocation_plan_history", plan_id="plan-1") == 0
+    store.discard_plan("plan-1")  # 幂等重放。
     store.save_plan(draft)
     assert store.get_plan("plan-1") == draft
 

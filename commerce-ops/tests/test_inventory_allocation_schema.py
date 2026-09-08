@@ -6,8 +6,14 @@
   只冻结在历史下标 11（不再假设它是全局尾版本）；历史 migration 1–11 名称/
   checksum/语句继续冻结（重建校验），当前完整版本序列由权威 get_migrations 派生。
 - fresh：从空库整批应用到当前完整版本序列（由 get_migrations 派生）、幂等重跑，在
-  最终 schema 上严格校验六张新表结构（列形状/主键/外键/唯一索引）、append-only 与
-  no-delete trigger、integrity 与 foreign_key_check。
+  最终 schema 上严格校验六张新表结构（列形状/主键/外键/唯一索引）、append-only
+  trigger、integrity 与 foreign_key_check。
+- migration 15 guarded delete：migration 12 建在三张 reallocation plan 表上的无条
+  件 no-delete trigger 在最终 schema 被替换为 guarded delete——仅未启动
+  （DRAFT/APPROVED）且从未入队任何 occupancy change 的计划可按子表到父表顺序在
+  单事务内删除；执行态/终态/任何已留命令历史（occupancy_change_history 以
+  operation_id 关联计划）的计划仍由数据库 fail-closed 拒绝；history 行只允许随未
+  启动父计划一起移除，无单独清除审计推进历史的入口。
 - 数值列约束：数量/下标为 SQLite INTEGER（STRICT 存储）；文本/浮点/NULL/负数在
   数据库层被拒（bool 由 Repository/合同层在绑定前以类型检查拒绝——SQLite 无法在
   存储层区分 bool(1) 与 int(1)，本文件相应只断言 DB 能拒的形态）。
@@ -66,6 +72,23 @@ _V12_TRIGGERS = frozenset(
         "reallocation_plan_history_no_delete",
         "reconcile_evidence_no_update",
         "reconcile_evidence_no_delete",
+    }
+)
+
+# migration 15 把下面三个无条件 no-delete trigger 替换为 guarded delete（仅未启动
+# 且无 occupancy_change_history 的计划可删），最终 schema 中旧名不再存在。
+_V15_REPLACED_PLAN_TRIGGERS = frozenset(
+    {
+        "reallocation_plans_no_delete",
+        "reallocation_plan_steps_no_delete",
+        "reallocation_plan_history_no_delete",
+    }
+)
+_V15_GUARDED_DELETE_TRIGGERS = frozenset(
+    {
+        "reallocation_plans_guarded_delete",
+        "reallocation_plan_steps_guarded_delete",
+        "reallocation_plan_history_guarded_delete",
     }
 )
 
@@ -303,7 +326,11 @@ def test_fresh_migrate_applies_current_tail_with_v12_invariants(db_path) -> None
     assert database.migrate() == current
     assert database.schema_version() == current[-1]
     assert _V12_TABLES <= _tables(db_path)
-    assert _V12_TRIGGERS <= _triggers(db_path)
+    # migration 12 其余 trigger 在最终 schema 保持；三张 plan 表的无条件 no-delete
+    # 由 migration 15 替换为 guarded delete（仅未启动且无命令历史的计划可删）。
+    assert _V12_TRIGGERS - _V15_REPLACED_PLAN_TRIGGERS <= _triggers(db_path)
+    assert _V15_GUARDED_DELETE_TRIGGERS <= _triggers(db_path)
+    assert not (_V15_REPLACED_PLAN_TRIGGERS & _triggers(db_path))
     # 无临时表残留。
     assert {
         name for name in _tables(db_path)
@@ -457,7 +484,10 @@ def test_allocation_history_and_evidence_are_append_only(db_path) -> None:
             )
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(f"DELETE FROM {_EVIDENCE_TABLE} WHERE reconcile_id = 'rec-1'")
-        # 占用行与计划/步骤不可删除；步骤不可改写。
+        # 占用行不可删除；计划步骤不可改写。计划族（步骤/推进历史/缓存行）在最终
+        # schema 受 migration 15 guarded delete 约束：把缓存行推进到终态
+        # （succeeded）后，步骤/历史/缓存行删除一律被数据库拒绝（未启动计划可删的
+        # 正向场景见下方 migration 15 专测）。
         _insert(
             conn,
             _ALLOCATION_TABLE,
@@ -502,18 +532,25 @@ def test_allocation_history_and_evidence_are_append_only(db_path) -> None:
             conn.execute(
                 f"UPDATE {_STEP_TABLE} SET quantity_delta = -3 WHERE plan_id = 'plan-1'"
             )
+        # 缓存状态推进到终态后计划族整体 fail-closed（guarded delete）。
+        conn.execute(
+            "UPDATE reallocation_plans SET status = 'succeeded' WHERE plan_id = 'plan-1'"
+        )
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(f"DELETE FROM {_STEP_TABLE} WHERE plan_id = 'plan-1'")
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(f"DELETE FROM {_PLAN_TABLE} WHERE plan_id = 'plan-1'")
-        # 计划推进历史 append-only。
+        # 计划推进历史不可改写；终态计划的历史行不可单独移除（无审计清理入口）。
         _insert(
             conn,
             _PLAN_HISTORY_TABLE,
             {
                 "plan_id": "plan-1",
-                "status": "draft",
+                "status": "succeeded",
                 "step_index": 0,
+                "channel_account_key": "ml-1",
+                "confirmed_after": 2,
+                "unknown_after": 0,
                 "request_fingerprint": _HEX64,
             },
         )
@@ -907,3 +944,181 @@ def test_v12_checksum_drift_fails_closed(db_path, monkeypatch) -> None:
     assert exc_info.value.details == {"reason": "checksum_drift", "version": 12}
     # 漂移不改写台账。
     assert len(_ledger(db_path)) == 12
+
+
+# ------------------------------------------------------------ migration 15（guarded delete）
+
+
+_V15_NAME = "enable-discard-of-unstarted-reallocation-plans"
+
+
+def _insert_plan_family(
+    conn: sqlite3.Connection, plan_id: str, status: str
+) -> None:
+    """最小计划族：缓存行 + 一个有序步骤 + 一条推进历史（中性形状，三快照列全空）。"""
+    _insert(
+        conn,
+        _PLAN_TABLE,
+        {
+            "plan_id": plan_id,
+            "operation_id": f"op-{plan_id}",
+            "internal_sku": "SKU-A",
+            "status": status,
+            "step_index": 0,
+            "content_fingerprint": _HEX64,
+        },
+    )
+    _insert(
+        conn,
+        _STEP_TABLE,
+        {
+            "plan_id": plan_id,
+            "ordinal": 0,
+            "channel_account_key": "ml-1",
+            "quantity_delta": -5,
+        },
+    )
+    _insert(
+        conn,
+        _PLAN_HISTORY_TABLE,
+        {
+            "plan_id": plan_id,
+            "status": status,
+            "step_index": 0,
+            "channel_account_key": None,
+            "confirmed_after": None,
+            "unknown_after": None,
+            "request_fingerprint": _HEX64,
+        },
+    )
+
+
+def test_migration_15_registry_entry_replaces_plan_no_delete_triggers() -> None:
+    """v15 在注册表 index 14 连续追加（不改写 v1-v14）；语句按子表到父表顺序 DROP
+    三张 plan 表的无条件 no-delete trigger 并重建 guarded delete。"""
+    registered = get_migrations()
+    assert registered[-1].version == 15
+    migration = registered[-1]
+    assert migration.name == _V15_NAME
+    text = "\n".join(migration.statements)
+    for fragment in (
+        "DROP TRIGGER reallocation_plan_steps_no_delete",
+        "DROP TRIGGER reallocation_plan_history_no_delete",
+        "DROP TRIGGER reallocation_plans_no_delete",
+        "CREATE TRIGGER reallocation_plans_guarded_delete",
+        "CREATE TRIGGER reallocation_plan_steps_guarded_delete",
+        "CREATE TRIGGER reallocation_plan_history_guarded_delete",
+    ):
+        assert fragment in text, fragment
+    # 历史 migration 1-14 名称/checksum 冻结（同语句重建即稳定）。
+    for index, historical in enumerate(registered[:-1]):
+        rebuilt = SchemaMigration(
+            version=historical.version,
+            name=historical.name,
+            statements=historical.statements,
+        )
+        assert rebuilt.checksum == historical.checksum, index
+
+
+def test_guarded_delete_removes_unstarted_plan_family_child_to_parent(db_path) -> None:
+    """最终 schema 下 DRAFT/APPROVED（未启动）且从未入队命令的计划族可按子表到
+    父表顺序在单事务内删除（steps → history → plans）；父子行守卫都在父计划仍可删
+    时放行，删除后无孤儿残留。"""
+    SQLiteDatabase(db_path).migrate()
+    _seed_sku(db_path, "SKU-A")
+    conn = _raw(db_path, foreign_keys=True)
+    try:
+        _insert_plan_family(conn, "plan-draft", "draft")
+        _insert_plan_family(conn, "plan-approved", "approved")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "DELETE FROM reallocation_plan_steps"
+            " WHERE plan_id IN ('plan-draft', 'plan-approved')"
+        )
+        conn.execute(
+            "DELETE FROM reallocation_plan_history"
+            " WHERE plan_id IN ('plan-draft', 'plan-approved')"
+        )
+        conn.execute(
+            "DELETE FROM reallocation_plans"
+            " WHERE plan_id IN ('plan-draft', 'plan-approved')"
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+    assert _count(db_path, _PLAN_TABLE) == 0
+    assert _count(db_path, _STEP_TABLE) == 0
+    assert _count(db_path, _PLAN_HISTORY_TABLE) == 0
+
+
+def test_guarded_delete_rejects_started_terminal_and_commanded_plans(db_path) -> None:
+    """执行态（decreasing）、终态（succeeded）以及任何已留命令历史的计划（含缓存
+    状态被篡改回 draft 但 occupancy_change_history 以 operation_id 关联命令的形
+    状）删除一律被数据库拒绝且整批回滚，不产生部分删除；孤儿推进历史行不可单独
+    清除（无通用审计清理入口）。"""
+    SQLiteDatabase(db_path).migrate()
+    _seed_sku(db_path, "SKU-A")
+    conn = _raw(db_path, foreign_keys=True)
+    try:
+        _insert_plan_family(conn, "plan-terminal", "succeeded")
+        _insert_plan_family(conn, "plan-exec", "decreasing")
+        _insert_plan_family(conn, "plan-commanded", "draft")
+        _insert(
+            conn,
+            _CHANGE_HISTORY_TABLE,
+            {
+                "change_id": "plan-commanded.step.0",
+                "status": "queued",
+                "operation_id": "op-plan-commanded",
+                "internal_sku": "SKU-A",
+                "channel_account_key": "ml-1",
+                "quantity_delta": -5,
+                "confirmed_after": 0,
+                "unknown_after": 0,
+                "request_fingerprint": _HEX64,
+            },
+        )
+        for plan_id in ("plan-terminal", "plan-exec", "plan-commanded"):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "DELETE FROM reallocation_plan_steps WHERE plan_id = ?",
+                    (plan_id,),
+                )
+                conn.execute(
+                    "DELETE FROM reallocation_plan_history WHERE plan_id = ?",
+                    (plan_id,),
+                )
+                conn.execute(
+                    "DELETE FROM reallocation_plans WHERE plan_id = ?", (plan_id,)
+                )
+                conn.execute("COMMIT")
+            except sqlite3.IntegrityError:
+                conn.execute("ROLLBACK")
+            else:
+                raise AssertionError(f"guarded delete must reject plan {plan_id}")
+        # 全部拒绝且零部分删除：三计划族与命令历史行数保持。
+        assert _count(db_path, _PLAN_TABLE) == 3
+        assert _count(db_path, _STEP_TABLE) == 3
+        assert _count(db_path, _PLAN_HISTORY_TABLE) == 3
+        assert _count(db_path, _CHANGE_HISTORY_TABLE) == 1
+        # 孤儿推进历史行（父计划不存在）不可单独清除。
+        _insert(
+            conn,
+            _PLAN_HISTORY_TABLE,
+            {
+                "plan_id": "ghost-plan",
+                "status": "draft",
+                "step_index": 0,
+                "request_fingerprint": _HEX64,
+            },
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "DELETE FROM reallocation_plan_history WHERE plan_id = 'ghost-plan'"
+            )
+    finally:
+        conn.close()

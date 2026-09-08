@@ -193,6 +193,28 @@ viewer/editor/publisher/admin）、``enabled``
 （``users_no_delete`` trigger 拒绝 DELETE）；行的删除/改名只能经未来受控演进
 （须 Codex 审核），普通 Repository 只提供 add/update/disable/get/list/resolve。
 
+版本 15（``enable-discard-of-unstarted-reallocation-plans``）**无损替换** migration
+12 建在三张 reallocation plan 表上的无条件 no-delete trigger 为 guarded delete
+（修复迁移 12 无条件 append-only 与 ``SQLiteReallocationStore.discard_plan`` 冻结
+语义的冲突：未启动且从未入队的计划按应用层冻结规则本就允许物理删除，计划删除
+代码路径已在 S5-02C 就绪，只等该受控删除守卫放开）：
+
+- ``DROP TRIGGER`` 迁移 12 的 ``reallocation_plans_no_delete`` /
+  ``reallocation_plan_steps_no_delete`` /
+  ``reallocation_plan_history_no_delete``，并在三张同名表上各建一个
+  ``*_guarded_delete`` BEFORE DELETE trigger（同 migration 13
+  ``listing_plans_guarded_delete`` 的 WHEN-EXISTS 守卫风格）。
+- 计划缓存行（``reallocation_plans``）只允许在其仍为**未启动**（status 为
+draft/approved）**且从未入队任何 occupancy change** 时删除：occupancy change
+  command 与计划以同一 ``operation_id`` 关联（入队校验强制 command 携带所属计划
+  operation_id），因此 ``occupancy_change_history`` 是否残留该 operation 的命令
+  历史即「该计划是否曾入队」的数据库层判据；执行态/终态、以及任何状态被篡改回
+  draft/approved 但已留命令历史的计划仍 fail-closed 拒绝。
+- 子行（``reallocation_plan_steps`` / ``reallocation_plan_history``）的守卫以
+  「父计划当前存在且满足上述可删条件」为准（通过 reallocation_plans 反查），故
+  受控删除必然是**单事务内按子表到父表顺序**（steps → history → plans）；history
+  无外键、只允许随未启动父计划一起移除，杜绝单独清除审计推进历史的通用入口。
+
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
 """
@@ -2113,6 +2135,63 @@ BEGIN
 END
 """
 
+# ---------------------------------------------------------------- 版本 15 受控删除守卫
+
+# migration 15 用下列 guarded delete trigger 替换上面三个无条件 no-delete
+# trigger（修复迁移 12 无条件 append-only 与 ReallocationStore.discard_plan 冻结
+# 语义的冲突）。删除只允许一种受控形状：计划缓存行仍为 DRAFT/APPROVED（未启动）
+# 且从未入队任何 occupancy change —— 命令历史以 operation_id 关联计划（入队时命令
+# 的 operation_id 必须等于所属计划 operation_id），故 occupancy_change_history
+# 残留该 operation 的行即「曾入队」的数据库层判据；执行态/终态/任何已留命令历史
+# 的计划（含状态被篡改回 draft/approved 的形态）仍由数据库 fail-closed 拒绝。
+# 子行守卫反查父计划当前状态，受控删除因此必须是「单事务内按子表到父表顺序」
+# （steps → history → plans），history 行只允许随未启动父计划一起移除。
+
+_REALLOCATION_PLANS_GUARDED_DELETE_DDL = """
+CREATE TRIGGER reallocation_plans_guarded_delete
+BEFORE DELETE ON reallocation_plans
+FOR EACH ROW
+WHEN OLD.status NOT IN ('draft', 'approved')
+  OR EXISTS (
+      SELECT 1 FROM occupancy_change_history AS c
+      WHERE c.operation_id = OLD.operation_id)
+BEGIN
+    SELECT RAISE(ABORT, 'reallocation plans are removable only while unstarted');
+END
+"""
+
+_REALLOCATION_PLAN_STEPS_GUARDED_DELETE_DDL = """
+CREATE TRIGGER reallocation_plan_steps_guarded_delete
+BEFORE DELETE ON reallocation_plan_steps
+FOR EACH ROW
+WHEN NOT EXISTS (
+    SELECT 1 FROM reallocation_plans AS p
+    WHERE p.plan_id = OLD.plan_id
+      AND p.status IN ('draft', 'approved')
+      AND NOT EXISTS (
+          SELECT 1 FROM occupancy_change_history AS c
+          WHERE c.operation_id = p.operation_id))
+BEGIN
+    SELECT RAISE(ABORT, 'reallocation plan steps are removable only with their unstarted plan');
+END
+"""
+
+_REALLOCATION_PLAN_HISTORY_GUARDED_DELETE_DDL = """
+CREATE TRIGGER reallocation_plan_history_guarded_delete
+BEFORE DELETE ON reallocation_plan_history
+FOR EACH ROW
+WHEN NOT EXISTS (
+    SELECT 1 FROM reallocation_plans AS p
+    WHERE p.plan_id = OLD.plan_id
+      AND p.status IN ('draft', 'approved')
+      AND NOT EXISTS (
+          SELECT 1 FROM occupancy_change_history AS c
+          WHERE c.operation_id = p.operation_id))
+BEGIN
+    SELECT RAISE(ABORT, 'reallocation plan history is removable only with its unstarted plan');
+END
+"""
+
 # 追加式对账证据：reconcile_id 主键；outcome 精确三 token；参考来源二元组成对出现；
 # occurred_at 定宽 UTC（时间由证据 DTO 携带，Repository 不读时钟）。
 _RECONCILE_EVIDENCE_DDL = """
@@ -3554,6 +3633,21 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _USERS_DDL,
             _USERS_USERNAME_IMMUTABLE_DDL,
             _USERS_NO_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=15,
+        name="enable-discard-of-unstarted-reallocation-plans",
+        statements=(
+            # 替换 migration 12 三张 plan 表的无条件 no-delete trigger 为 guarded
+            # delete：删除迁移 12 无条件 append-only 与 ReallocationStore.discard_plan
+            # 冻结语义的冲突；执行态/终态/已入队命令历史计划仍由数据库 fail-closed。
+            "DROP TRIGGER reallocation_plan_steps_no_delete",
+            "DROP TRIGGER reallocation_plan_history_no_delete",
+            "DROP TRIGGER reallocation_plans_no_delete",
+            _REALLOCATION_PLAN_STEPS_GUARDED_DELETE_DDL,
+            _REALLOCATION_PLAN_HISTORY_GUARDED_DELETE_DDL,
+            _REALLOCATION_PLANS_GUARDED_DELETE_DDL,
         ),
     ),
 )
