@@ -277,14 +277,21 @@ def apply_one_target(
     mapping: MappingDocument,
     context: ExecutionContext,
     reference_facts: SourceFactsSnapshot | None = None,
+    source_inventory: SourceInventoryPort | None = None,
 ) -> TargetApplyOutcome:
-    """对单一独立目标执行一次 apply（三时刻复核；见 apply.py）。"""
+    """对单一独立目标执行一次 apply（三时刻复核；见 apply.py）。
+
+    ``source_inventory`` 透传给 ``apply_to_target``（未注入时内部回退到
+    product_v1 默认只读适配器）；门面方法统一把构造时注入的 Port 传到这里，
+    保证「门面只用一个显式注入 Port」的契约一致。
+    """
     return apply_to_target(
         executor=executor,
         source_products_root=source_products_root,
         mapping=mapping,
         context=context,
         reference_facts=reference_facts,
+        source_inventory=source_inventory,
     )
 
 
@@ -431,6 +438,7 @@ class UnifiedMigrationService:
             mapping=mapping,
             context=context,
             reference_facts=reference_facts,
+            source_inventory=self._source_inventory,
         )
 
     def verify(

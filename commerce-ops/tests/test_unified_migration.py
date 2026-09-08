@@ -46,6 +46,7 @@ from commerce_ops.application.migration.product_v1.apply_service import (
 )
 from commerce_ops.application.migration.unified import (
     MappingDocument,
+    ProductV1SourceInventory,
     UnifiedMigrationService,
     apply_one_target,
     compare_targets,
@@ -205,6 +206,28 @@ def _clean_pair(source: Path, t1: Stack, t2: Stack) -> object:
         executor_a=_executor(t1),
         executor_b=_executor(t2),
     )
+
+
+class RecordingSourceInventory:
+    """记录调用并把只读行为委托给真实 product_v1 适配器的自定义 Port。
+
+    用于证明门面（``service.apply`` / ``service.dry_run`` / ``service.migrate_pair``）
+    使用构造时注入的 Port 实例而非内部回退到默认适配器：若传递链丢失，本实例
+    的计数器保持 0（内部会新建 ``ProductV1SourceInventory``）。
+    """
+
+    def __init__(self) -> None:
+        self._delegate = ProductV1SourceInventory()
+        self.run_calls = 0
+        self.rescan_calls = 0
+
+    def run(self, **kwargs: object) -> object:
+        self.run_calls += 1
+        return self._delegate.run(**kwargs)
+
+    def rescan(self, source_products_root: object) -> object:
+        self.rescan_calls += 1
+        return self._delegate.rescan(source_products_root)
 
 
 class TestDryRunReadOnlyDeterministic:
@@ -590,6 +613,80 @@ class TestVerifyStrictness:
         with pytest.raises(InvalidStateError) as excinfo:
             verify_target(os.fspath(stack.target_path), extra_attributed=_counterpart_blobs(stack))
         assert excinfo.value.details["reason"] == "unexplained_difference"
+
+
+class TestInjectedSourceInventoryPort:
+    """门面注入的 SourceInventoryPort 必须沿调用链真正被使用（Codex 审查回归）。"""
+
+    def test_service_apply_uses_injected_source_inventory(
+        self, tmp_path: Path, source_with_two_products: Path
+    ) -> None:
+        source = source_with_two_products
+        recorder = RecordingSourceInventory()
+        service = UnifiedMigrationService(source_inventory=recorder)  # type: ignore[arg-type]
+        stack = _make_stack(tmp_path / "t1")
+        outcome = service.apply(
+            executor=_executor(stack),
+            source_products_root=os.fspath(source),
+            mapping=_mapping(),
+            context=_admin_context(),
+        )
+        assert outcome.status == MigrationApplyStatus.COMPLETED
+        # 注入实例被使用：run（盘清单）与 rescan（时刻 2 复核）各至少一次。
+        assert recorder.run_calls >= 1
+        assert recorder.rescan_calls >= 1
+
+    def test_service_dry_run_uses_injected_source_inventory(
+        self, tmp_path: Path, source_with_two_products: Path
+    ) -> None:
+        source = source_with_two_products
+        recorder = RecordingSourceInventory()
+        service = UnifiedMigrationService(source_inventory=recorder)  # type: ignore[arg-type]
+        report = service.dry_run(
+            source_products_root=os.fspath(source),
+            target_data_root=os.fspath(tmp_path / "hint"),
+            mapping=_mapping(),
+        )
+        assert report.is_ready
+        assert recorder.run_calls >= 1
+        assert recorder.rescan_calls >= 1
+
+    def test_service_migrate_pair_uses_injected_source_inventory(
+        self, tmp_path: Path, source_with_two_products: Path
+    ) -> None:
+        source = source_with_two_products
+        recorder = RecordingSourceInventory()
+        service = UnifiedMigrationService(source_inventory=recorder)  # type: ignore[arg-type]
+        t1 = _make_stack(tmp_path / "t1")
+        t2 = _make_stack(tmp_path / "t2")
+        pair = service.migrate_pair(
+            source_products_root=os.fspath(source),
+            mapping=_mapping(),
+            context=_admin_context(),
+            executor_a=_executor(t1),
+            executor_b=_executor(t2),
+        )
+        assert pair.report.is_clean
+        # 两个 apply（run 各 1 次）+ 两次时刻 2 rescan；注入实例全程被使用。
+        assert recorder.run_calls >= 2
+        assert recorder.rescan_calls >= 2
+
+    def test_module_apply_one_target_accepts_injected_source_inventory(
+        self, tmp_path: Path, source_with_two_products: Path
+    ) -> None:
+        source = source_with_two_products
+        recorder = RecordingSourceInventory()
+        stack = _make_stack(tmp_path / "t1")
+        outcome = apply_one_target(
+            executor=_executor(stack),
+            source_products_root=os.fspath(source),
+            mapping=_mapping(),
+            context=_admin_context(),
+            source_inventory=recorder,  # type: ignore[arg-type]
+        )
+        assert outcome.status == MigrationApplyStatus.COMPLETED
+        assert recorder.run_calls >= 1
+        assert recorder.rescan_calls >= 1
 
 
 class TestSingleFieldDriftAndWallClock:
