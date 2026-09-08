@@ -10,7 +10,7 @@
     "commerce-ops/src/commerce_ops/infrastructure/sqlite/channel_media_repository.py",
     "commerce-ops/tests/test_channel_media_preparation_contracts.py",
     "commerce-ops/tests/test_channel_media_preparation_service.py",
-    "commerce-ops/tests/test_channel_media_repository_sqlite.py"
+    "commerce-ops/tests/test_sqlite_channel_media_repository.py"
   ],
   "forbidden_paths": [
     "workspace/**",
@@ -23,7 +23,7 @@
     "**/.env"
   ],
   "verification_commands": [
-    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_media_preparation_contracts.py commerce-ops/tests/test_channel_media_preparation_service.py commerce-ops/tests/test_channel_media_repository_sqlite.py",
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_media_preparation_contracts.py commerce-ops/tests/test_channel_media_preparation_service.py commerce-ops/tests/test_sqlite_channel_media_repository.py",
     "git diff --check"
   ],
   "acceptance_criteria": [
