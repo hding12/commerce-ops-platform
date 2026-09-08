@@ -897,6 +897,25 @@ export function mediaPrepareLabel(media, { busy = false } = {}) {
   }
 }
 
+/** 渠道图片准备动作失败的固定中文说明（白名单；绝不携带任何服务端动态正文/异常原文）。
+ * 只按安全公开状态派生：UNKNOWN → 人工与渠道核对后决定、禁止自动/盲目重试；FAILED →
+ * 人工处理后再尝试；PENDING → 仍在处理；READY → 已就绪；MISSING/无可用状态 → 准备
+ * 未完成、不会自动重试。 */
+export function mediaPrepareFailureText(media) {
+  switch (mediaPrepState(media)) {
+    case "unknown":
+      return "渠道图片准备未完成且结果未知：需人工与渠道核对后决定下一步；系统禁止自动/盲目重试。";
+    case "failed":
+      return "渠道图片准备未完成（确定失败）：请先人工处理问题后再重新尝试；系统不会自动重试。";
+    case "pending":
+      return "渠道图片准备仍在处理中：请稍后刷新查看结果；不会自动重复准备。";
+    case "ready":
+      return "渠道图片准备已完成（READY）。";
+    default:
+      return "渠道图片准备未完成：不会自动重试，请按上方状态处理或稍后重试。";
+  }
+}
+
 /** 计划复查所需的展示摘要（纯派生；供第 4 步与只读复查共用）。
  *
  * S7-01x：one_listing_with_variations 计划若已冻结/草稿含每 SKU 变体组合
@@ -3015,17 +3034,18 @@ async function initPlanPage() {
       if (state.mediaPrep && state.mediaPrep.overall_ready) {
         setNotice("渠道图片已全部就绪（READY），可以确认发布。", "editor");
       }
-    } catch (err) {
-      //: 准备失败：只给白名单中文提示，绝不展示服务端动态正文；不自动重试。准备可能
-      //: 已把部分内容推进终态（READY/FAILED/UNKNOWN），只读 GET 一次校准展示状态。
-      setNotice((err && err.message) || "渠道图片准备未完成，请稍后重试。", "editor");
+    } catch {
+      //: 准备失败：**绝不展示服务端动态正文**（异常原文/动态消息均不上屏）。准备可能
+      //: 已把部分内容推进终态（READY/FAILED/UNKNOWN/PENDING），只读 GET 恰一次校准权威
+      //: 状态，然后按安全媒体准备状态给出固定中文提示；不自动重试、不构成重试循环。
       try {
         await fetchPlanViewOnce();
       } catch {
-        // 校准失败：保留现有状态与白名单提示。
+        // 校准失败：保留现有状态，仍按当前安全状态提示（固定白名单文案）。
       }
       paintMediaPrep();
       paintWriteControls();
+      setNotice(mediaPrepareFailureText(state.mediaPrep), "editor");
     } finally {
       state.inFlight = false;
       state.mediaBusy = false;

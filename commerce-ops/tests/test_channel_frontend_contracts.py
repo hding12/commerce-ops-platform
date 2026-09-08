@@ -721,6 +721,15 @@ out.media = {
       none: m.mediaPrepareLabel(null, {}),
       busy: m.mediaPrepareLabel(missingMedia, { busy: true }),
     },
+    // 准备动作失败后的固定中文说明（只按安全状态派生；不携带服务端动态正文）
+    failureText: {
+      unknown: m.mediaPrepareFailureText(unknownMedia),
+      failed: m.mediaPrepareFailureText(failedMedia),
+      pending: m.mediaPrepareFailureText(pendingMedia),
+      ready: m.mediaPrepareFailureText(readyMedia),
+      missing: m.mediaPrepareFailureText(missingMedia),
+      none: m.mediaPrepareFailureText(null),
+    },
   },
 };
 
@@ -1355,6 +1364,47 @@ def test_channel_js_media_prepare_button_derived_state_gate() -> None:
     assert "function setPrepareBusyUI(on) {" in src
     assert "state.mediaBusy = !!on;" in src
     assert "mediaPrepareEnabled(caps, media" in src
+
+
+def test_js_media_prepare_failure_text_whitelist(facts: dict[str, Any]) -> None:
+    """S7-01x 二次验收返修：准备动作失败的固定中文只按安全媒体状态派生，明确人工
+    处理/禁止重试语义，不携带任何服务端动态正文、异常原文或 URL。"""
+    t = facts["media"]["prepare"]["failureText"]
+    assert "人工与渠道核对" in t["unknown"]
+    assert "禁止自动/盲目重试" in t["unknown"]
+    assert "人工处理" in t["failed"]
+    assert "不会自动重试" in t["failed"]
+    assert "处理中" in t["pending"]
+    assert "READY" in t["ready"]
+    assert "未完成" in t["missing"] and "不会自动重试" in t["missing"]
+    assert "未完成" in t["none"] and "不会自动重试" in t["none"]
+    for value in t.values():
+        assert "{" not in value
+        assert "exception" not in value.lower()
+        assert "http" not in value
+
+
+def test_channel_js_run_prepare_never_renders_err_message() -> None:
+    """S7-01x 二次验收返修源码级防回归：runPrepare 失败路径绝不上屏服务端动态正文/
+    异常原文（不读取 err.message 渲染）；先做一次只读状态刷新（fetchPlanViewOnce 恰一
+    次），再按安全媒体准备状态给出固定中文提示；不构成自动重试循环。"""
+    src = _src()
+    start = src.index("async function runPrepare")
+    end = src.index("const saveDraftBtn", start)
+    block = src[start:end]
+    assert "err.message" not in block
+    assert "err && err.message" not in block
+    assert "渠道图片准备未完成，请稍后重试。" not in block
+    # 固定中文提示只由安全状态派生
+    assert 'setNotice(mediaPrepareFailureText(state.mediaPrep), "editor");' in block
+    assert "await fetchPlanViewOnce();" in block
+    assert block.count("fetchPlanViewOnce") == 1
+    # 白名单固定文案存在（状态机语义：人工核对/人工处理/不自动重试）
+    full = _src()
+    assert "mediaPrepareFailureText(media)" in full
+    assert "需人工与渠道核对后决定下一步" in full
+    assert "请先人工处理问题后再重新尝试" in full
+    assert "渠道图片准备未完成：不会自动重试" in full
 
 
 def test_js_job_status_lines_explain_failure_and_unknown(facts: dict[str, Any]) -> None:
