@@ -13,13 +13,21 @@
 - ``registry.py``：不可变 ProductTypeRegistry，按
   ``(product_type_key, adapter_version)`` 精确 get/require；fail-closed，
   不选择 current/latest、不读取目录或环境、不做 semver 解释。
+- ``catalog.py``（S7-01n）：正式内置目录——固定 ``definitions/`` 包数据
+  目录的严格加载器（importlib.resources、文件名升序、逐份
+  definition_from_json、最终构造 ProductTypeRegistry；空/损坏/重复
+  fail-closed、不回显文件路径或正文）与确定性 catalog 指纹。
 
 示例：
 
-    from core.product_types import definition_from_json, ProductTypeRegistry
+    from core.product_types import definition_from_json, load_builtin_catalog
+
+    registry = load_builtin_catalog()
+    calzas = registry.require("leggings", "1.0.0")
 """
 
-from . import definition, registry, serialization, validator
+from . import catalog, definition, registry, serialization, validator
+from .catalog import catalog_fingerprint, load_builtin_catalog
 from .definition import (
     BASE_HERO_IMAGES_PER_VARIANT,
     BASE_IMAGE_FORMATS,
@@ -68,7 +76,7 @@ from .validator import (
 
 __all__ = [
     # 子模块（便于显式访问与导入边界检查）
-    "definition", "registry", "serialization", "validator",
+    "catalog", "definition", "registry", "serialization", "validator",
     # 常量
     "BASE_HERO_IMAGES_PER_VARIANT", "BASE_IMAGE_FORMATS",
     "BASE_IMAGE_ORIENTATION", "BASE_MIN_DETAIL_IMAGES",
@@ -85,6 +93,8 @@ __all__ = [
     "UniquenessPolicy",
     # Registry
     "ProductTypeRegistry",
+    # S7-01n 正式内置目录：严格加载器与确定性指纹
+    "load_builtin_catalog", "catalog_fingerprint",
     # S2-01B3 纯确定性 Validator 与只读证据合同
     "HeroImageEvidence", "ImageEvidence", "ProductMediaEvidence",
     "ProductValidationResult", "ProductValidator",

@@ -24,3 +24,8 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# 正式内置 Product Type 定义随包发布（S7-01n）：wheel/sdist 必须携带
+# core/product_types/definitions/*.json，安装后经 importlib.resources 读取。
+[tool.setuptools.package-data]
+"core.product_types" = ["definitions/*.json"]

@@ -1,0 +1,393 @@
+{
+  "adapter_version": "1.0.0",
+  "copy_rules": {
+    "description_fields": [],
+    "name_template_fields": [
+      "marca",
+      "genero"
+    ]
+  },
+  "definition_schema_version": "1.0",
+  "dimension_policy": {
+    "color": "required",
+    "size": "required"
+  },
+  "fields": [
+    {
+      "constraints": {
+        "allowed_units": [
+          "cm"
+        ],
+        "unit_code": "cm"
+      },
+      "explanation_zh": "披肩宽度（厘米），按变体填写；未提供时留空（UNSET）。",
+      "field_key": "ancho",
+      "field_type": "measurement",
+      "label_es": {
+        "locale": "es-CL",
+        "value": "Ancho"
+      },
+      "label_zh": "宽度",
+      "scope_policies": [
+        {
+          "allowed_states": [
+            "unset"
+          ],
+          "required": false,
+          "scope": "variant"
+        }
+      ]
+    },
+    {
+      "constraints": {
+        "options": [
+          {
+            "code": "hombre",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Hombre"
+            }
+          },
+          {
+            "code": "mujer",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Mujer"
+            }
+          },
+          {
+            "code": "nina",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Niña"
+            }
+          },
+          {
+            "code": "nino",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Niño"
+            }
+          },
+          {
+            "code": "unisex",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Unisex"
+            }
+          }
+        ]
+      },
+      "explanation_zh": "目标穿着人群，西语选项为正式值（Mujer/Hombre/Niña/Niño/Unisex）。",
+      "field_key": "genero",
+      "field_type": "enum",
+      "label_es": {
+        "locale": "es-CL",
+        "value": "Género"
+      },
+      "label_zh": "性别",
+      "scope_policies": [
+        {
+          "allowed_states": [
+            "unset"
+          ],
+          "required": false,
+          "scope": "product"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "style"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "variant"
+        }
+      ]
+    },
+    {
+      "constraints": {
+        "allowed_units": [
+          "g"
+        ],
+        "unit_code": "g"
+      },
+      "explanation_zh": "面料克重（克），正式值为西语数字加单位；未提供时留空（UNSET），款式与变体默认继承产品值。",
+      "field_key": "gramaje",
+      "field_type": "measurement",
+      "label_es": {
+        "locale": "es-CL",
+        "value": "Gramaje"
+      },
+      "label_zh": "克重",
+      "scope_policies": [
+        {
+          "allowed_states": [
+            "unset"
+          ],
+          "required": false,
+          "scope": "product"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "style"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "variant"
+        }
+      ]
+    },
+    {
+      "constraints": {
+        "allowed_units": [
+          "cm"
+        ],
+        "unit_code": "cm"
+      },
+      "explanation_zh": "披肩长度（厘米），按变体填写；未提供时留空（UNSET）。",
+      "field_key": "largo",
+      "field_type": "measurement",
+      "label_es": {
+        "locale": "es-CL",
+        "value": "Largo"
+      },
+      "label_zh": "长度",
+      "scope_policies": [
+        {
+          "allowed_states": [
+            "unset"
+          ],
+          "required": false,
+          "scope": "variant"
+        }
+      ]
+    },
+    {
+      "constraints": {
+        "max_length": 120
+      },
+      "explanation_zh": "品牌正式西语名称；无品牌或未提供时留空（UNSET），款式与变体默认继承产品值。",
+      "field_key": "marca",
+      "field_type": "text",
+      "label_es": {
+        "locale": "es-CL",
+        "value": "Marca"
+      },
+      "label_zh": "品牌",
+      "scope_policies": [
+        {
+          "allowed_states": [
+            "unset"
+          ],
+          "required": false,
+          "scope": "product"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "style"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "variant"
+        }
+      ]
+    },
+    {
+      "constraints": {
+        "options": [
+          {
+            "code": "acrilico",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Acrílico"
+            }
+          },
+          {
+            "code": "algodon",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Algodón"
+            }
+          },
+          {
+            "code": "cachemir",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Cachemir"
+            }
+          },
+          {
+            "code": "lana",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Lana"
+            }
+          },
+          {
+            "code": "poliester",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Poliéster"
+            }
+          },
+          {
+            "code": "seda",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Seda"
+            }
+          },
+          {
+            "code": "viscosa",
+            "label_es": {
+              "locale": "es-CL",
+              "value": "Viscosa"
+            }
+          }
+        ]
+      },
+      "explanation_zh": "主体纤维（按占比最高的一种），西语选项为正式值；款式与变体默认继承产品值。",
+      "field_key": "material_principal",
+      "field_type": "enum",
+      "label_es": {
+        "locale": "es-CL",
+        "value": "Material principal"
+      },
+      "label_zh": "主材质",
+      "scope_policies": [
+        {
+          "allowed_states": [],
+          "required": true,
+          "scope": "product"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "style"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "variant"
+        }
+      ]
+    },
+    {
+      "constraints": {
+        "max_length": 120
+      },
+      "explanation_zh": "厂商型号或系列正式西语名称；未提供时留空（UNSET），款式与变体默认继承产品值。",
+      "field_key": "modelo",
+      "field_type": "text",
+      "label_es": {
+        "locale": "es-CL",
+        "value": "Modelo"
+      },
+      "label_zh": "型号",
+      "scope_policies": [
+        {
+          "allowed_states": [
+            "unset"
+          ],
+          "required": false,
+          "scope": "product"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "style"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "variant"
+        }
+      ]
+    },
+    {
+      "constraints": {
+        "allowed_units": [
+          "mes"
+        ],
+        "unit_code": "mes"
+      },
+      "explanation_zh": "保修期限，单位为月；无保修承诺或未提供时留空（UNSET），款式与变体默认继承产品值。",
+      "field_key": "plazo_garantia",
+      "field_type": "duration",
+      "label_es": {
+        "locale": "es-CL",
+        "value": "Plazo de garantía"
+      },
+      "label_zh": "保修期限",
+      "scope_policies": [
+        {
+          "allowed_states": [
+            "unset"
+          ],
+          "required": false,
+          "scope": "product"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "style"
+        },
+        {
+          "allowed_states": [
+            "inherit"
+          ],
+          "required": false,
+          "scope": "variant"
+        }
+      ]
+    }
+  ],
+  "media_requirements": {
+    "hero_images_per_variant": 1,
+    "min_detail_images": 1,
+    "min_image_side_px": 800,
+    "orientation": "square_or_portrait"
+  },
+  "name_es": {
+    "locale": "es-CL",
+    "value": "Chal"
+  },
+  "name_zh": "披肩",
+  "product_type_key": "shawl",
+  "sku_category_code": "CHL",
+  "uniqueness": {
+    "identity_dimensions": [
+      "color",
+      "size"
+    ],
+    "multiple_styles_allowed": false
+  }
+}
