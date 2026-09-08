@@ -25,13 +25,14 @@ interpretation.
 Audit
 -----
 Each HTTP request is recorded exactly once in ``AdsApiClient.api_calls`` with a
-stable ``request_id``, UTC request/response timestamps, ``api_version``, path,
-sanitized query, date, aggregation, metrics, filters, pagination, HTTP status,
-result count / empty flag, retry count, compatibility fallback and a canonical
-``raw_response_hash``.  Audits never contain authorization material or request
-headers.  The decoded response body is retained by ``request_id`` in
-``AdsApiClient.raw_responses`` so a later fact parser can replay the exact API
-payload.
+stable ``request_id``, UTC request/received timestamps, ``api_version``, path,
+sanitized ``query_params``, date, ``aggregation_type``, ``metrics_requested``,
+filters, pagination (``page``/``page_count``/offset/limit/total/complete),
+HTTP status, ``result_count`` / ``results_empty`` flag, ``retry_count``,
+compatibility fallback and a canonical ``raw_response_hash``.  Audits never
+contain authorization material or request headers.  The decoded response body
+is retained by ``request_id`` in ``AdsApiClient.raw_responses`` so a later fact
+parser can replay the exact API payload.
 """
 from __future__ import annotations
 
@@ -387,25 +388,24 @@ class AdsApiClient:
                 "method": "GET",
                 "api_version": version,
                 "path": urlsplit(path).path,
-                "query": s_query,
+                "query_params": s_query,
                 "date_from": s_query.get("date_from"),
                 "date_to": s_query.get("date_to"),
-                "aggregation": s_query.get("aggregation_type"),
-                "metrics": s_query.get("metrics"),
+                "aggregation_type": s_query.get("aggregation_type"),
+                "metrics_requested": s_query.get("metrics"),
                 "filters": _query_filters(s_query),
                 "pagination": None,
                 "http_status": http_status,
                 "result_count": result_count,
-                "empty": empty,
+                "results_empty": empty,
                 "requested_at_utc": requested_at_utc,
-                "response_at_utc": response_at_utc,
+                "response_received_at": response_at_utc,
                 "elapsed_ms": elapsed_ms,
                 "retry_count": retry_count,
                 "compatibility_fallback": compatibility_fallback,
                 "raw_response_hash": raw_hash,
                 "offset": int(offset_raw) if offset_raw.isdigit() else None,
                 "limit": int(limit_raw) if limit_raw.isdigit() else None,
-                "retry": bool(getattr(response, "retried", False)) if response is not None else False,
                 "error": type(error).__name__ if error is not None else None,
             }
             self.api_calls.append(audit)
@@ -457,11 +457,23 @@ class AdsApiClient:
         product: str = "PADS",
         version: str = API_VERSION_PRODUCT_ADS,
     ) -> Iterator[AdsPage]:
-        """Yield every page of a search endpoint, fail-closed on bad paging."""
+        """Yield every page of a search endpoint, fail-closed on bad paging.
+
+        Every page attempt is audited with its 1-based ``page`` number inside
+        ``pagination``.  When the listing completes, the terminal page is marked
+        ``complete`` and every page of the listing receives the final
+        ``page_count``, so total pages and the per-page sequence are provable
+        from the audits alone.  Incomplete, duplicated or illegal paging raises
+        ``AdsApiError`` and leaves ``page_count`` unset (nothing is silently
+        truncated or delivered out of order).
+        """
         offset = 0
         seen_offsets: set[int] = set()
         seen_ids: set[tuple[str, ...]] = set()
+        listing_audits: list[dict[str, Any]] = []
+        page_number = 0
         while True:
+            page_number += 1
             query = dict(params or {})
             query.update(limit=limit, offset=offset)
             response = self._execute(
@@ -471,6 +483,15 @@ class AdsApiClient:
                 product=product,
             )
             audit = self.api_calls[-1]
+            audit["pagination"] = {
+                "page": page_number,
+                "offset": offset,
+                "limit": limit,
+                "total": None,
+                "complete": False,
+                "page_count": None,
+            }
+            listing_audits.append(audit)
 
             def _paging_error(message: str) -> AdsApiError:
                 return AdsApiError(
@@ -513,6 +534,7 @@ class AdsApiClient:
                 raise _paging_error("Ads API pagination fields are invalid")
             if "offset" in paging and page_offset != offset:
                 raise _paging_error("Ads API pagination offset is inconsistent")
+            audit["pagination"]["total"] = total
 
             ids = _page_identity(results)
             if ids and ids in seen_ids:
@@ -538,12 +560,11 @@ class AdsApiClient:
             if not done and (next_offset in seen_offsets or next_offset <= offset):
                 raise _paging_error("Ads API pagination made no progress")
 
-            audit["pagination"] = {
-                "offset": offset,
-                "limit": limit,
-                "total": total,
-                "complete": done,
-            }
+            if done:
+                audit["pagination"]["complete"] = True
+                audit["pagination"]["page_count"] = page_number
+                for page_audit in listing_audits:
+                    page_audit["pagination"]["page_count"] = page_number
             seen_offsets.add(offset)
             if ids:
                 seen_ids.add(ids)

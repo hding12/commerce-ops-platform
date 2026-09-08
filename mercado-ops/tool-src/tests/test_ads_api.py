@@ -47,23 +47,32 @@ AUDIT_REQUIRED_FIELDS = (
     "method",
     "api_version",
     "path",
-    "query",
+    "query_params",
     "date_from",
     "date_to",
-    "aggregation",
-    "metrics",
+    "aggregation_type",
+    "metrics_requested",
     "filters",
     "pagination",
     "http_status",
     "result_count",
-    "empty",
+    "results_empty",
     "requested_at_utc",
-    "response_at_utc",
+    "response_received_at",
     "elapsed_ms",
     "retry_count",
     "compatibility_fallback",
     "raw_response_hash",
+    "offset",
+    "limit",
+    "error",
 )
+
+# Frozen audit names from the Ads v2 design contract; legacy v1 names must not
+# reappear in the audit payloads.
+LEGACY_AUDIT_NAMES = ("query", "aggregation", "metrics", "empty", "retry")
+
+PAGINATION_FIELDS = ("page", "offset", "limit", "total", "complete", "page_count")
 
 
 def fixture(name):
@@ -84,8 +93,10 @@ class AuditAssertions(unittest.TestCase):
     def assert_audit(self, audit, **expected):
         for field in AUDIT_REQUIRED_FIELDS:
             self.assertIn(field, audit, f"audit is missing {field!r}")
+        for legacy in LEGACY_AUDIT_NAMES:
+            self.assertNotIn(legacy, audit, f"legacy audit name {legacy!r} must not appear")
         self.assertTrue(UTC_ISO.fullmatch(audit["requested_at_utc"]))
-        self.assertTrue(UTC_ISO.fullmatch(audit["response_at_utc"]))
+        self.assertTrue(UTC_ISO.fullmatch(audit["response_received_at"]))
         self.assertIsInstance(audit["elapsed_ms"], (int, float))
         self.assertTrue(audit["request_id"].startswith("req_"))
         self.assertNotIn("Authorization", audit)
@@ -99,6 +110,13 @@ class AuditAssertions(unittest.TestCase):
         self.assertNotIn("Authorization", rendered)
         for marker in ("access_token", "refresh_token", "client_secret"):
             self.assertNotIn(marker, rendered)
+
+    def assert_pagination(self, audit, **expected):
+        pagination = audit["pagination"]
+        self.assertIsInstance(pagination, dict)
+        self.assertEqual(set(pagination), set(PAGINATION_FIELDS), "pagination must carry exactly the frozen fields")
+        for key, value in expected.items():
+            self.assertEqual(pagination[key], value, f"pagination[{key!r}] mismatch")
 
 
 class AdsApiTests(AuditAssertions):
@@ -135,10 +153,10 @@ class AdsApiTests(AuditAssertions):
             api_version="1",
             http_status=404,
             result_count=None,
-            empty=None,
+            results_empty=None,
         )
         self.assertEqual(audit["path"], "/advertising/advertisers")
-        self.assertEqual(audit["query"], {"product_id": "BADS"})
+        self.assertEqual(audit["query_params"], {"product_id": "BADS"})
 
     def test_flow_uses_v1_only_for_discovery_and_v2_without_deprecated_paths(self):
         calls = []
@@ -220,14 +238,14 @@ class AdsApiTests(AuditAssertions):
             path="/advertising/MLC/product_ads/campaigns/100",
             date_from="2026-08-26",
             date_to="2026-08-26",
-            aggregation="DAILY",
-            metrics=CAMPAIGN_DETAIL_METRICS,
+            aggregation_type="DAILY",
+            metrics_requested=CAMPAIGN_DETAIL_METRICS,
             http_status=200,
             result_count=1,
-            empty=False,
+            results_empty=False,
             pagination=None,
         )
-        self.assertEqual(audit["query"]["aggregation_type"], "DAILY")
+        self.assertEqual(audit["query_params"]["aggregation_type"], "DAILY")
 
     def test_campaign_detail_without_aggregation_does_not_send_the_param(self):
         def request(path, workspace, store, *, headers):
@@ -236,8 +254,8 @@ class AdsApiTests(AuditAssertions):
         client = AdsApiClient(Path("/tmp"), "shop", request)
         client.campaign_detail("MLC", "100", date_from="2026-08-26", date_to="2026-08-26")
         audit = client.api_calls[-1]
-        self.assertIsNone(audit["aggregation"])
-        self.assertNotIn("aggregation_type", audit["query"])
+        self.assertIsNone(audit["aggregation_type"])
+        self.assertNotIn("aggregation_type", audit["query_params"])
 
     def test_single_day_campaign_ad_group_metrics_stays_empty(self):
         def request(path, workspace, store, *, headers):
@@ -259,7 +277,7 @@ class AdsApiTests(AuditAssertions):
             date_to="2026-08-26",
             http_status=200,
             result_count=0,
-            empty=True,
+            results_empty=True,
             filters=None,
         )
 
@@ -274,7 +292,7 @@ class AdsApiTests(AuditAssertions):
             "MLC", "100", date_from="2026-08-26", date_to="2026-08-26"
         )
         self.assertEqual(rows, [])
-        self.assertTrue(client.api_calls[-1]["empty"])
+        self.assertTrue(client.api_calls[-1]["results_empty"])
 
     def test_campaign_ad_group_metrics_rejects_unexpected_root(self):
         for body in ({"metrics": {}}, "raw-text", {"results": "not-a-list"}):
@@ -317,8 +335,8 @@ class AdsApiTests(AuditAssertions):
             path="/advertising/MLC/product_ads/ad_groups/g-item/ads",
             http_status=200,
             result_count=0,
-            empty=True,
-            pagination={"offset": 0, "limit": 100, "total": 0, "complete": True},
+            results_empty=True,
+            pagination={"page": 1, "offset": 0, "limit": 100, "total": 0, "complete": True, "page_count": 1},
         )
 
     def test_audit_fields_are_recorded_for_paged_request(self):
@@ -343,23 +361,26 @@ class AdsApiTests(AuditAssertions):
             path="/advertising/MLC/advertisers/a/product_ads/campaigns/search",
             date_from="2026-08-01",
             date_to="2026-08-05",
-            aggregation=None,
-            metrics=CAMPAIGN_METRICS,
+            aggregation_type=None,
+            metrics_requested=CAMPAIGN_METRICS,
             filters=None,
             http_status=200,
             result_count=1,
-            empty=False,
+            results_empty=False,
             retry_count=0,
             compatibility_fallback=False,
-            pagination={"offset": 0, "limit": 100, "total": 2, "complete": False},
+            pagination={"page": 1, "offset": 0, "limit": 100, "total": 2, "complete": False, "page_count": 2},
             offset=0,
             limit=100,
             error=None,
         )
-        self.assertEqual(client.api_calls[1]["pagination"], {"offset": 1, "limit": 100, "total": 2, "complete": True})
+        self.assertEqual(
+            client.api_calls[1]["pagination"],
+            {"page": 2, "offset": 1, "limit": 100, "total": 2, "complete": True, "page_count": 2},
+        )
         self.assertNotIn("X-Test", audit)
         self.assert_no_credentials(audit)
-        self.assertEqual(audit["query"]["date_from"], "2026-08-01")
+        self.assertEqual(audit["query_params"]["date_from"], "2026-08-01")
 
     def test_raw_response_hash_is_canonical_and_replayable(self):
         body = {"results": [{"id": "100", "metrics": {"clicks": 2}}], "paging": {"total": 1, "offset": 0, "limit": 100}}
@@ -407,12 +428,10 @@ class AdsApiTests(AuditAssertions):
         client.discover("PADS")
         audit = client.api_calls[-1]
         self.assertEqual(audit["retry_count"], 1)
-        self.assertTrue(audit["retry"])
 
         plain = AdsApiClient(Path("/tmp"), "shop", make_request(MeliApiResponse(200, fixture("advertiser-pads.json"), {})))
         plain.discover("PADS")
         self.assertEqual(plain.api_calls[-1]["retry_count"], 0)
-        self.assertFalse(plain.api_calls[-1]["retry"])
 
     def test_request_layer_failure_is_audited_without_credentials(self):
         def request(path, workspace, store, *, headers):
@@ -427,7 +446,7 @@ class AdsApiTests(AuditAssertions):
             operation="discover",
             http_status=None,
             result_count=None,
-            empty=None,
+            results_empty=None,
             raw_response_hash=None,
             error="RuntimeError",
         )
@@ -446,13 +465,13 @@ class AdsApiTests(AuditAssertions):
         client.ad_group_detail("MLC", "g-item", date_from="2026-08-26", date_to="2026-08-26", metrics=AD_GROUP_METRICS)
         audit = client.api_calls[-1]
         self.assertTrue(audit["compatibility_fallback"])
-        self.assertNotIn("tacos", audit["metrics"])
+        self.assertNotIn("tacos", audit["metrics_requested"])
         self.assertNotIn("tacos", parse_qs(urlsplit(sent[-1]).query).get("metrics", [""])[0])
 
         client2 = AdsApiClient(Path("/tmp"), "shop", request)
         client2.ad_group_detail("MLC", "g-item", date_from="2026-08-26", date_to="2026-08-26", metrics=CAMPAIGN_METRICS)
         self.assertFalse(client2.api_calls[-1]["compatibility_fallback"])
-        self.assertEqual(client2.api_calls[-1]["metrics"], CAMPAIGN_METRICS)
+        self.assertEqual(client2.api_calls[-1]["metrics_requested"], CAMPAIGN_METRICS)
 
     def test_filters_are_extracted_into_audit(self):
         def request(path, workspace, store, *, headers):
@@ -463,8 +482,8 @@ class AdsApiTests(AuditAssertions):
         audit = client.api_calls[-1]
         self.assertEqual(audit["operation"], "ad_group_search")
         self.assertEqual(audit["filters"], {"item_ids": "MLC1,MLC2"})
-        self.assertEqual(audit["query"]["filters[item_ids]"], "MLC1,MLC2")
-        self.assertTrue(audit["empty"])
+        self.assertEqual(audit["query_params"]["filters[item_ids]"], "MLC1,MLC2")
+        self.assertTrue(audit["results_empty"])
 
     def test_sanitized_query_redacts_sensitive_keys(self):
         clean = sanitized_query(
@@ -500,8 +519,8 @@ class AdsApiTests(AuditAssertions):
         self.assertEqual([item["id"] for page in pages for item in page.results], ["one", "two"])
         self.assertEqual(offsets, [0, 1])
         self.assertEqual([a["pagination"] for a in client.api_calls],
-                         [{"offset": 0, "limit": 100, "total": 2, "complete": False},
-                          {"offset": 1, "limit": 100, "total": 2, "complete": True}])
+                         [{"page": 1, "offset": 0, "limit": 100, "total": 2, "complete": False, "page_count": 2},
+                          {"page": 2, "offset": 1, "limit": 100, "total": 2, "complete": True, "page_count": 2}])
 
     def test_invalid_total_raises_ads_api_error(self):
         def request(path, workspace, store, *, headers):
@@ -528,6 +547,14 @@ class AdsApiTests(AuditAssertions):
         self.assertIn("incomplete", str(raised.exception))
         self.assertEqual(len(calls), 2)
         self.assertEqual(len(client.api_calls), 2)
+        # Fail-closed: pages are sequenced but page_count stays unset because the
+        # listing never completed, so total pages are not provable.
+        self.assert_pagination(
+            client.api_calls[0], page=1, offset=0, limit=100, total=2, complete=False, page_count=None
+        )
+        self.assert_pagination(
+            client.api_calls[1], page=2, offset=1, limit=100, total=2, complete=False, page_count=None
+        )
 
     def test_pagination_overrun_fails_closed(self):
         def request(path, workspace, store, *, headers):
@@ -553,6 +580,8 @@ class AdsApiTests(AuditAssertions):
         self.assertNotIn("Authorization", client.api_calls[0])
         self.assertIn("elapsed_ms", client.api_calls[0])
         self.assertEqual(len({a["request_id"] for a in client.api_calls}), 2)
+        self.assert_pagination(client.api_calls[0], page=1, complete=False, page_count=None)
+        self.assert_pagination(client.api_calls[1], page=2, complete=False, page_count=None)
 
     def test_paging_offset_mismatch_fails_closed(self):
         def request(path, workspace, store, *, headers):
@@ -574,9 +603,12 @@ class AdsApiTests(AuditAssertions):
         self.assertEqual([item for page in pages for item in page.results], [])
         self.assertIs(pages[0].raw, body)
         audit = client.api_calls[-1]
-        self.assertEqual(audit["pagination"], {"offset": 0, "limit": 100, "total": None, "complete": True})
+        self.assertEqual(
+            audit["pagination"],
+            {"page": 1, "offset": 0, "limit": 100, "total": None, "complete": True, "page_count": 1},
+        )
         self.assertEqual(audit["result_count"], 0)
-        self.assertTrue(audit["empty"])
+        self.assertTrue(audit["results_empty"])
         self.assertEqual(len(client.api_calls), 1)
 
     def test_detail_metric_set_contains_share_and_benchmark_fields(self):
