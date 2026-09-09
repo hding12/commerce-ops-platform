@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-09-v2-s7-04a-media-metadata-scope",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-04a-media-metadata-scope",
+  "objective": "修复 S7-04 正式多商品统一迁移暴露的媒体元数据作用域缺陷：MappingDocument 持有整树 media_metadata，但每个 ConversionRequest 只能接收当前商品 snapshot 内的 SHA；统一 dry-run、conversion plan 与 apply 必须确定性筛选当前商品子集，不能把其他商品媒体误判为 media_evidence_unknown_file，同时保留单商品转换对真正未知媒体元数据的 fail-closed 语义。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/unified/contracts.py",
+    "commerce-ops/src/commerce_ops/application/migration/unified/service.py",
+    "commerce-ops/src/commerce_ops/application/migration/unified/apply.py",
+    "commerce-ops/tests/test_unified_migration.py",
+    "commerce-ops/tests/test_cli_backup_restore_migration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "product-core/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_unified_migration.py commerce-ops/tests/test_cli_backup_restore_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增两个商品、互不相同媒体 SHA、同一整树 MappingDocument 的回归测试；dry-run 与 apply/report 路径均不会因另一商品的 metadata 产生 media_evidence_unknown_file。",
+    "每个 ConversionRequest 只收到其 SourceProductSnapshot.media_entries SHA 集合对应的元数据，顺序确定；映射中不存在于整棵源树的 metadata 必须在统一编排入口整体 fail-closed，不得静默吞掉真正未知项。",
+    "直接调用 product_v1.convert_product 的既有未知媒体元数据拒绝语义不变；不读取正式运行态、不联网、不修改生产写门禁。提交一笔 allowlist commit。"
+  ]
+}
