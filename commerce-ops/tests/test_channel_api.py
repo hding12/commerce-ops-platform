@@ -1642,6 +1642,25 @@ def assert_error_json(resp: Any, *, code: str, reason: str) -> dict[str, Any]:
     return err["details"]
 
 
+def assert_confirm_envelope(data: dict[str, Any], *, expected: int) -> None:
+    """确认成功响应顶层字典的维护性断言（S7-01z）：恰含单个 ``plan``/``submission``/
+    ``job`` 与完整 ``submissions``/``jobs``，无重复键、无多余键。
+
+    - ``set(data)`` 精确等于期望键集（若将来重复/多写 plan 或任何多余键即失败）；
+    - ``plan`` 为单个非空对象；数组数量 == ``expected`` 且 submission/job 数组等长；
+    - 既有首项兼容字段（``submission``/``job``）与数组第一项一致。
+    """
+    assert set(data) == {"plan", "submission", "job", "submissions", "jobs"}
+    assert isinstance(data["plan"], dict) and data["plan"].get("plan_id") is not None
+    submissions = data["submissions"]
+    jobs = data["jobs"]
+    assert len(submissions) == expected
+    assert len(jobs) == expected
+    assert len(submissions) == len(jobs)
+    assert data["submission"] == submissions[0]
+    assert data["job"] == jobs[0]
+
+
 # ---------------------------------------------------------------------------
 # 模块表面 / 导入边界
 # ---------------------------------------------------------------------------
@@ -2557,6 +2576,7 @@ def test_plan_confirm_creates_frozen_submission_and_job_and_is_idempotent() -> N
                            headers=harness.write_headers("peter", idem="confirm-1"))
     assert resp.status_code == 200
     data = resp.json()["data"]
+    assert_confirm_envelope(data, expected=1)  # 单 Listing：单 plan/submission/job + 完整数组
     assert data["plan"]["plan_id"] == PLAN_DRAFT
     assert data["plan"]["status"] == "confirmed"
     assert data["plan"]["frozen_payload"]["payload_schema_version"] == "mercado.publish.v1"
@@ -2714,13 +2734,11 @@ def test_confirm_per_sku_passes_whole_group_returns_all_submissions_paired_in_me
     data = resp.json()["data"]
     assert data["plan"]["status"] == "confirmed"
     assert harness.composer.calls == 1
+    assert_confirm_envelope(data, expected=2)  # 多 Listing：单 plan + 完整 submissions/jobs
     submissions = data["submissions"]
     jobs = data["jobs"]
     assert len(submissions) == 2 and len(jobs) == 2
     assert len(submissions) == len({row["submission_id"] for row in submissions})
-    # 首项兼容展示字段与数组第一项一致。
-    assert data["submission"] == submissions[0]
-    assert data["job"] == jobs[0]
     # 结果顺序按 plan.members：SKU_1 的 Listing 在前、SKU_2 在后。
     expected_keys = (
         f"lst-{plan.plan_id}-{SKU_1}",
