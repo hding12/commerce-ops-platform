@@ -12,6 +12,9 @@
 - 发送前门禁阻断（零渠道调用）：账号停用（含同账号其它 QUEUED 项 BLOCKED）、
   售价变化（计划 → blocked_price_changed、同计划 QUEUED 项 BLOCKED）、库存不足、
   库存来源不可用、payload 哈希不一致。
+- 整组冻结（S7 whole-group，多成员 per-sku）：有效冻结 payload 通过门禁后失败链
+  到渠道层（首项 FAILED / 兄弟 BLOCKED 可恢复）；行级 payload 漂移与跨 SKU 交换
+  → BLOCKED（零渠道调用；按 SKU 条目绑定判等，不只集合成员）。
 - 崩溃恢复：SENDING 未确认写不重放 → UNKNOWN + 安全占用；恢复后无自动发送。
 - ``classify_execution_failure`` 纯分类矩阵（Worker ↔ Adapter 接缝）。
 """
@@ -394,6 +397,154 @@ def test_gate_payload_hash_mismatch_blocks_without_send() -> None:
     assert final_sub.status is ch.SubmissionStatus.BLOCKED
     assert "payload" in final_sub.blocked_reason
     assert len(env.adapter.calls) == 0
+
+
+def _whole_group_scenario(plan_id: str) -> tuple[FakeChannelStore, dict[str, ch.Submission]]:
+    """播种一个双 SKU（多成员 per-sku）整组冻结计划并返回 (store, {listing_key: 行})。"""
+    from test_channel_services import confirm_scenario
+
+    ledger = LedgerInventory({"sku-1": 20, "sku-2": 20})
+    store = make_store_with_account(ledger=ledger)
+    pub = ctx_with_capabilities(
+        Capability.READ, Capability.CHANNEL_SYNC, Capability.PRODUCT_WRITE,
+        Capability.PRICING_WRITE, Capability.CHANNEL_PUBLISH, actor=_PUBLISHER,
+    )
+    confirmed = confirm_scenario(
+        store, pub, plan_id=plan_id, mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=(make_member("sku-1"), make_member("sku-2")),
+    )[0]
+    return store, {s.listing_key: store.get_submission(s.submission_id) for s in confirmed.submissions}
+
+
+def _whole_group_worker(store: FakeChannelStore) -> tuple[ChannelWorker, AdapterHarness]:
+    adapter = AdapterHarness()  # 默认成功；本组反例要求零渠道调用
+    worker = ChannelWorker(
+        store=store,
+        adapters={ch.Channel.MERCADO_LIBRE: adapter},
+        availability=FakeAvailabilityPort(store.ledger),
+        write_gate=AllowWriteGate(),
+        clock=lambda: t(6),
+    )
+    return worker, adapter
+
+
+def test_gate_whole_group_payload_drift_blocks_without_send() -> None:
+    """整组冻结（多成员 per-sku）行级漂移反例：篡改某一 SKU 的 Submission payload
+    必须发送前 BLOCKED（零渠道调用），同计划未发送兄弟一并 BLOCKED（完整性范围 =
+    PLAN，绝不半批）。"""
+    store, subs = _whole_group_scenario("plan-gd")
+    submission = subs["lst-plan-gd-sku-1"]
+    drifted = ch.Submission(
+        submission_id=submission.submission_id,
+        channel=submission.channel,
+        channel_account_key=submission.channel_account_key,
+        operation=submission.operation,
+        listing_key=submission.listing_key,
+        payload=make_payload({"title": "Drifted", "publish": True}),
+        created_by=submission.created_by,
+        created_at=submission.created_at,
+        plan_id=submission.plan_id,
+        source_revision_id=submission.source_revision_id,
+        status=ch.SubmissionStatus.QUEUED,
+        queued_at=t(3),
+    )
+    store.save_submission(drifted)  # 行级覆盖（模拟完整性漂移）
+    worker, adapter = _whole_group_worker(store)
+    assert worker.run_once() is True  # 领取第一个 Job：门禁 BLOCKED（执行了一个 Job）
+    first = store.get_submission(subs["lst-plan-gd-sku-1"].submission_id)
+    second = store.get_submission(subs["lst-plan-gd-sku-2"].submission_id)
+    assert first.status is ch.SubmissionStatus.BLOCKED
+    assert "payload" in first.blocked_reason
+    assert second.status is ch.SubmissionStatus.BLOCKED  # 计划级完整性阻断（不半批）
+    assert len(adapter.calls) == 0
+    assert worker.run_once() is False
+
+
+def test_gate_whole_group_sku_binding_rejects_cross_sku_swap() -> None:
+    """整组冻结 SKU 绑定反例：把 sku-1 的 Submission payload 换成 sku-2 的**合法冻结
+    子文档**也必须 BLOCKED（内容虽属清单集合，但不归属本 Listing）——门禁按 SKU
+    条目绑定，不只做集合成员检查。"""
+    store, subs = _whole_group_scenario("plan-gs")
+    submission = subs["lst-plan-gs-sku-1"]
+    swapped = ch.Submission(
+        submission_id=submission.submission_id,
+        channel=submission.channel,
+        channel_account_key=submission.channel_account_key,
+        operation=submission.operation,
+        listing_key=submission.listing_key,
+        payload=subs["lst-plan-gs-sku-2"].payload,  # 另一 SKU 的合法冻结文档
+        created_by=submission.created_by,
+        created_at=submission.created_at,
+        plan_id=submission.plan_id,
+        source_revision_id=submission.source_revision_id,
+        status=ch.SubmissionStatus.QUEUED,
+        queued_at=t(3),
+    )
+    store.save_submission(swapped)  # 行级覆盖（跨 SKU 交换）
+    worker, adapter = _whole_group_worker(store)
+    assert worker.run_once() is True
+    first = store.get_submission(subs["lst-plan-gs-sku-1"].submission_id)
+    assert first.status is ch.SubmissionStatus.BLOCKED
+    assert "payload" in first.blocked_reason
+    assert len(adapter.calls) == 0
+
+
+def test_plan_freeze_consistency_pure_matrix() -> None:
+    """``submission_matches_plan_freeze`` 纯判等矩阵：单文档全等；整组按 Listing SKU
+    绑定；无 Listing 时退化为清单集合成员（交换在无绑定下通过、有绑定下拒绝）。"""
+    from commerce_ops.worker.channel import submission_matches_plan_freeze
+
+    # 单文档计划（variations 单 Listing）：Submission == plan.frozen_payload 全等。
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="plan-pm")
+    plan = env.store.get_plan("plan-pm")
+    own = env.store.get_submission(result.submissions[0].submission_id)
+    assert submission_matches_plan_freeze(plan, own) is True
+    drifted = ch.Submission(
+        submission_id=own.submission_id, channel=own.channel,
+        channel_account_key=own.channel_account_key, operation=own.operation,
+        listing_key=own.listing_key, payload=make_payload({"title": "Drifted", "publish": True}),
+        created_by=own.created_by, created_at=own.created_at, plan_id=own.plan_id,
+        source_revision_id=own.source_revision_id, status=ch.SubmissionStatus.QUEUED,
+        queued_at=t(3),
+    )
+    assert submission_matches_plan_freeze(plan, drifted) is False
+
+    # 整组计划（多成员 per-sku）：按 Listing 成员 SKU 绑定。
+    store, subs = _whole_group_scenario("plan-pg")
+    plan_g = store.get_plan("plan-pg")
+    listing_one = store.get_listing("ml-main-01", "lst-plan-pg-sku-1")
+    sub_one = subs["lst-plan-pg-sku-1"]
+    sub_two = subs["lst-plan-pg-sku-2"]
+    assert sub_one.payload.payload_bytes != sub_two.payload.payload_bytes
+    assert submission_matches_plan_freeze(plan_g, sub_one) is True
+    assert submission_matches_plan_freeze(plan_g, sub_one, listing_one) is True
+    # 有效冻结子文档仍必须归属本 Listing：与 sku-2 交换 → 有绑定拒绝、无绑定（集合
+    # 成员）通过——绑定才是发送前完整性锚点。
+    swapped = ch.Submission(
+        submission_id=sub_one.submission_id, channel=sub_one.channel,
+        channel_account_key=sub_one.channel_account_key, operation=sub_one.operation,
+        listing_key=sub_one.listing_key, payload=sub_two.payload,
+        created_by=sub_one.created_by, created_at=sub_one.created_at,
+        plan_id=sub_one.plan_id, source_revision_id=sub_one.source_revision_id,
+        status=ch.SubmissionStatus.QUEUED, queued_at=t(3),
+    )
+    assert submission_matches_plan_freeze(plan_g, swapped, listing_one) is False
+    assert submission_matches_plan_freeze(plan_g, swapped) is True
+    # 行级漂移（清单外内容）：两条路径都拒绝。
+    group_drifted = ch.Submission(
+        submission_id=sub_one.submission_id, channel=sub_one.channel,
+        channel_account_key=sub_one.channel_account_key, operation=sub_one.operation,
+        listing_key=sub_one.listing_key,
+        payload=make_payload({"title": "Drifted", "publish": True}),
+        created_by=sub_one.created_by, created_at=sub_one.created_at,
+        plan_id=sub_one.plan_id, source_revision_id=sub_one.source_revision_id,
+        status=ch.SubmissionStatus.QUEUED, queued_at=t(3),
+    )
+    assert submission_matches_plan_freeze(
+        plan_g, group_drifted, listing_one
+    ) is False
+    assert submission_matches_plan_freeze(plan_g, group_drifted) is False
 
 
 def test_gate_reasons_map_to_stable_scope_and_labels() -> None:

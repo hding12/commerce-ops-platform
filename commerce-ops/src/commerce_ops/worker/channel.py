@@ -18,9 +18,11 @@
   Submission（V2 13.2）。Worker 崩溃/重启对**未确认发送** fail-safe 为 UNKNOWN，
   **不把不确定写重放**。
 - **发送前只检查**（不重编译、不修改冻结 payload）：账号启用、credential 引用
-  可用、Submission 未执行、payload hash 与计划冻结内容一致、每 SKU 可分配基础
-  件数 ≥ 计划确认值、售价未变化。门禁使用**计划内用户确认值**（V2 13.3），失败
-  进入 BLOCKED（不发送、不占用）。
+  可用、Submission 未执行、payload 与计划冻结内容一致（单文档计划字节/hash 全
+  等；整组清单计划按 Submission 归属的 SKU 条目判等，见
+  ``submission_matches_plan_freeze``）、每 SKU 可分配基础件数 ≥ 计划确认值、售
+  价未变化。门禁使用**计划内用户确认值**（V2 13.3），失败进入 BLOCKED（不发送、
+  不占用）。
 - **每 SKU 串行**：单 Worker 逐 Job 串行执行；发送成功/不确定后才写回占用，后序
   同 SKU 的发送前检查看到更新后的可用量，天然串行。
 - **取消边界**：取消只影响未发送（confirmed/queued/blocked）；SENDING/UNKNOWN/
@@ -79,8 +81,8 @@ from commerce_ops.application.channel.inventory_port import (
 )
 from commerce_ops.application.channel.jobs import Job, JobStatus
 from commerce_ops.application.channel.listings import ChannelListing
-from commerce_ops.application.channel.payload import FrozenPayload
-from commerce_ops.application.channel.plans import ListingPlan, ListingPlanStatus
+from commerce_ops.application.channel.payload import FrozenPayload, canonical_json_bytes
+from commerce_ops.application.channel.plans import ListingMode, ListingPlan, ListingPlanStatus
 from commerce_ops.application.channel.prices import ChannelPriceRecord
 from commerce_ops.application.channel.services import (
     CHANNEL_WRITE_OPERATION,
@@ -183,11 +185,135 @@ def _block(reason: SendBlockReason) -> SendGateBlock:
     )
 
 
+#: 整组冻结清单的 envelope 键（与 ``channel.payload.compose_plan_freeze_document``
+#: 的 ``listing_payloads`` 键一致；见 S7-01w 整组冻结语义）。
+_PLAN_FREEZE_LISTINGS_KEY: str = "listing_payloads"
+
+
+def _payload_frozen_equals(
+    frozen: FrozenPayload, submission: Submission
+) -> bool:
+    """Submission 冻结 payload 与一个期望冻结快照是否逐字节/哈希/schema 一致。"""
+    return (
+        submission.payload.payload_schema_version == frozen.payload_schema_version
+        and submission.payload.payload_sha256 == frozen.payload_sha256
+        and submission.payload.payload_bytes == frozen.payload_bytes
+    )
+
+
+def _plan_freeze_entries(frozen: FrozenPayload) -> list[dict] | None:
+    """解析整组冻结清单为条目列表；结构不符/解析失败 → None（fail-closed）。"""
+    try:
+        document = json.loads(frozen.payload_bytes)
+    except Exception:  # noqa: BLE001 —— 数据完整性异常按不一致处理
+        return None
+    if not isinstance(document, dict):
+        return None
+    entries = document.get(_PLAN_FREEZE_LISTINGS_KEY)
+    if not isinstance(entries, list):
+        return None
+    result: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        result.append(entry)
+    return result
+
+
+def _single_listing_sku(listing: ChannelListing) -> str | None:
+    """per-sku Listing 的唯一成员 SKU；行结构异常（非单成员）→ None。"""
+    if not isinstance(listing, ChannelListing):
+        return None
+    if len(listing.members) != 1:
+        return None
+    return listing.members[0].internal_sku
+
+
+def _entry_payload_document(entries: Sequence[Mapping], sku: str) -> object | None:
+    """整组清单中归属 ``sku`` 的唯一条目子文档；缺失/重复/结构异常 → None。"""
+    matched = [entry for entry in entries if entry.get("internal_sku") == sku]
+    if len(matched) != 1:
+        return None
+    document = matched[0].get("payload")
+    if isinstance(document, (dict, list, str, int, bool)) or document is None:
+        return document
+    return None
+
+
+def _payload_doc_equals(
+    document: object, plan: ListingPlan, submission: Submission
+) -> bool:
+    """Submission 冻结 payload 与给定文档的 canonical 冻结结果是否一致。
+
+    canonical 判等（键序无关、与冻结时逐字节一致）；schema 版本必须与计划一致；
+    文档非 canonical 可序列化（篡改/结构异常）→ False（fail-closed）。
+    """
+    if submission.payload.payload_schema_version != plan.schema_version:
+        return False
+    try:
+        expected_bytes = canonical_json_bytes(document)
+    except Exception:  # noqa: BLE001 —— 非 JSON 安全文档按不一致处理
+        return False
+    return submission.payload.payload_bytes == expected_bytes
+
+
+def submission_matches_plan_freeze(
+    plan: ListingPlan,
+    submission: Submission,
+    listing: ChannelListing | None = None,
+) -> bool:
+    """Submission 待发送的冻结 payload 与计划冻结内容的一致性（只读纯判定）。
+
+    S7-01w 起 ``confirm_plan`` 的整组冻结语义（``payload.compose_plan_freeze_document``）：
+
+    - 单文档冻结（``one_listing_with_variations`` 任意成员数、单成员
+      ``one_listing_per_sku``）：计划冻结清单即该 Listing 文档本身 → 与
+      ``plan.frozen_payload`` 字节/哈希/schema 全等（S6 门禁语义不变）。
+    - 整组冻结（多成员 ``one_listing_per_sku``：清单为含 SKU 归属的 envelope）：
+      每个 Submission 只携带自己 Listing 的子文档，因此**不能**与整组 envelope
+      字节比较——按 ``listing`` 成员唯一 SKU 在清单中定位本 Submission 的条目，
+      与其子文档 canonical 判等。``listing`` 缺失（纯门禁调用）时退化为集合成员
+      检查：payload 必须恰为清单中某一冻结子文档（内容完整性不降级，只是不绑定
+      SKU）；Worker 执行路径总是传入 Listing 以做精确 SKU 绑定。
+
+    任何解析失败、结构不符、条目缺失或重复 → False（fail-closed，绝不误放行）；
+    本函数不发送、不重编译、不修改任何 payload。
+    """
+    frozen = plan.frozen_payload
+    if frozen is None or not isinstance(frozen, FrozenPayload):
+        return False
+    if (
+        plan.listing_mode is not ListingMode.ONE_LISTING_PER_SKU
+        or len(plan.members) <= 1
+    ):
+        return _payload_frozen_equals(frozen, submission)
+    entries = _plan_freeze_entries(frozen)
+    if entries is None:
+        return False
+    if listing is not None:
+        sku = _single_listing_sku(listing)
+        if sku is None:
+            return False
+        document = _entry_payload_document(entries, sku)
+        if document is None:
+            return False
+        return _payload_doc_equals(document, plan, submission)
+    for entry in entries:
+        document = entry.get("payload")
+        if (
+            isinstance(document, (dict, list, str, int, bool))
+            or document is None
+        ) and _payload_doc_equals(document, plan, submission):
+            return True
+    return False
+
+
 def evaluate_send_gate(
     *,
     account: ChannelAccount,
     submission: Submission,
     plan: ListingPlan | None = None,
+    listing: ChannelListing | None = None,
     enforce_plan_checks: bool = False,
     price_latest: Mapping[str, ChannelPriceRecord] | None = None,
     availability: Mapping[str, InventoryAvailability] | None = None,
@@ -198,7 +324,9 @@ def evaluate_send_gate(
 
     1. 账号启用（本地静态状态）；
     2. credential 引用可用（不透明引用存在；真实凭证有效性由渠道在写时裁决）；
-    3. payload 内容哈希与计划冻结内容一致（``enforce_plan_checks`` 时）；
+    3. payload 与计划冻结内容一致（``enforce_plan_checks`` 时；单文档计划字节/
+       hash 全等，整组清单计划按本 Submission 归属的 SKU 条目判等，见
+       ``submission_matches_plan_freeze``，``listing`` 提供 SKU 绑定）；
     4. 每 SKU 当前售价 == 计划确认售价（缺失记录 = 阻止）；
     5. 每 SKU 可分配基础件数 ≥ 计划确认的基础件数（``availability`` 结果必须
        已由调用方经 ``InventoryAvailabilityPort`` 取得；本函数不做 IO）。
@@ -217,12 +345,7 @@ def evaluate_send_gate(
     if enforce_plan_checks and plan is not None:
         if not isinstance(plan, ListingPlan):
             raise TypeError("plan must be a ListingPlan")
-        frozen = plan.frozen_payload
-        if (
-            frozen is None
-            or frozen.payload_sha256 != submission.payload.payload_sha256
-            or frozen.payload_bytes != submission.payload.payload_bytes
-        ):
+        if not submission_matches_plan_freeze(plan, submission, listing):
             return _block(SendBlockReason.PAYLOAD_HASH_MISMATCH)
         prices = price_latest or {}
         for member in plan.members:
@@ -754,6 +877,7 @@ class ChannelWorker:
             account=account,
             submission=submission,
             plan=plan,
+            listing=listing,
             enforce_plan_checks=enforce_plan_checks,
             price_latest=prices,
             availability=availability,
