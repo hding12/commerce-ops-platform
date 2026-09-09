@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+
+{% block title %}商品{% endblock %}
+
+{% block content %}
+  <section class="page-heading">
+    <div>
+      <p class="eyebrow">商品资料</p>
+      <h1>商品</h1>
+      <p class="muted">共 {{ products|length }} 个商品。选择商品后管理图片或库存。</p>
+    </div>
+    <a class="button button-primary" href="/intake">录入新商品</a>
+  </section>
+
+  <section class="card-grid" aria-label="商品列表">
+    {% for product in products %}
+      <article class="card">
+        <p class="eyebrow">{{ product.product_type or "未分类" }}</p>
+        <h2>{{ product.name }}</h2>
+        <p class="muted"><code>{{ product.product_key }}</code></p>
+        <div class="button-row">
+          <a class="button button-primary" href="/products/{{ product.product_key }}/media/gallery">管理图片</a>
+          <a class="button button-ghost" href="/products/{{ product.product_key }}/inventory">库存与成本</a>
+        </div>
+      </article>
+    {% else %}
+      <article class="card">
+        <h2>暂无商品</h2>
+        <p class="muted">请先从“商品入库”录入并应用商品。</p>
+      </article>
+    {% endfor %}
+  </section>
+{% endblock %}

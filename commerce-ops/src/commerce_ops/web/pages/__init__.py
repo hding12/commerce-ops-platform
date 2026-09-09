@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 
 from fastapi import APIRouter, Request
@@ -89,4 +91,40 @@ def home(request: Request):
             "request_id": state.request_id,
             "csrf_token": token if token is not None else "",
         },
+    )
+
+
+@router.get("/products", include_in_schema=False)
+def products(request: Request):
+    """列出正式数据根中的商品，并进入现有图片/库存工作区。"""
+    revisions_root = Path(os.environ["COMMERCE_OPS_DATA_ROOT"]).resolve() / "revisions"
+    items: list[dict[str, str]] = []
+    if revisions_root.is_dir():
+        for product_dir in sorted(revisions_root.iterdir(), key=lambda path: path.name):
+            if not product_dir.is_dir() or product_dir.is_symlink():
+                continue
+            revision_dirs = sorted(
+                (path for path in product_dir.iterdir() if path.is_dir() and not path.is_symlink()),
+                key=lambda path: path.name,
+            )
+            if not revision_dirs:
+                continue
+            document = revision_dirs[-1] / "product.json"
+            try:
+                payload = json.loads(document.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            name = payload.get("name")
+            product_type = payload.get("product_type_key")
+            items.append(
+                {
+                    "product_key": product_dir.name,
+                    "name": name if isinstance(name, str) and name.strip() else product_dir.name,
+                    "product_type": product_type if isinstance(product_type, str) else "",
+                }
+            )
+    return templates.TemplateResponse(
+        request,
+        "products.html",
+        page_context(request, products=items),
     )
