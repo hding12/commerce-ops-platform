@@ -14,10 +14,13 @@
   构造零 IO/env/secrets/网络副作用、不创建锁文件、不绕过
   ``MAINTENANCE_READ_ONLY``。
 - ``Runtime.web_dependencies`` 未显式注入 ``media_services`` 时**默认装配真实
-  bundle**；显式合法注入仍可覆盖；``require_all_groups=True`` 缺组错误不再含
-  media；``web_group_blockers()`` 不再含 media、其余三组 blocker 保持不变。
+  bundle**；显式合法注入仍可覆盖；media 已从 ``require_all_groups`` 缺组错误中
+  移除。inventory 组同样为真实默认装配。S7-01ae 起 intake/channel 也已有生产
+  组合实现，陈旧阻塞符号表 ``web_group_blockers`` 已整体删除（不允许空成功），
+  缺组错误不再携带/声称“生产实现缺失”的 ``blockers`` 诊断——四组完整性要求不
+  放宽（``require_all_groups=True`` 缺组仅 intake/channel，仍稳定 fail-closed）。
 - ``create_app`` 用默认依赖时媒体页面与五个媒体 API Router 完整注册（openapi 路径
-  + 真实端点行为），intake/inventory/channel 整组关闭不受影响。
+  + 真实端点行为），inventory 随默认装配给出、intake/channel 整组关闭不受影响。
 
 测试只用 ``tmp_path`` 显式临时数据根与合成身份；不读取/写入任何正式运行态或
 secrets。
@@ -274,12 +277,12 @@ def test_composition_construction_has_zero_side_effects(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. web_dependencies 默认装配 / blockers / 显式覆盖
+# 2. web_dependencies 默认装配 / 缺组 fail-closed / 显式覆盖
 # ---------------------------------------------------------------------------
 
 
 def test_web_dependencies_defaults_to_real_media_bundle(tmp_path) -> None:
-    """未显式注入 media_services → 自动装配真实 bundle（其余组可显式关闭）。"""
+    """未显式注入 media_services → 自动装配真实 bundle；inventory 同样默认装配。"""
     runtime = _seeded_runtime(tmp_path)
     deps = runtime.web_dependencies(
         require_all_groups=False,
@@ -288,47 +291,37 @@ def test_web_dependencies_defaults_to_real_media_bundle(tmp_path) -> None:
         trusted_proxy_hosts={"testclient", "127.0.0.1"},
     )
     kwargs = deps.to_create_app_kwargs()
-    from commerce_ops.web.api import MediaApiServices
+    from commerce_ops.web.api import InventoryApiServices, MediaApiServices
 
     assert isinstance(kwargs["media_services"], MediaApiServices)
     assert isinstance(kwargs["media_services"].detail_action, DetailMediaService)
     assert isinstance(kwargs["media_services"].workspace_query, MediaWorkspaceQueryService)
-    # 未注入的 intake/inventory/channel 保持 None（显式 require_all_groups=False）
+    # inventory 组同样默认装配真实 bundle（非 None/fake；见 test_cli_bootstrap_inventory）
+    assert isinstance(kwargs["inventory_services"], InventoryApiServices)
+    # 未注入的 intake/channel 保持 None（显式 require_all_groups=False）
     assert kwargs["intake_services"] is None
-    assert kwargs["inventory_services"] is None
     assert kwargs["channel_services"] is None
     # 每次调用都得到字段完整的真实 bundle（构造零副作用，可安全重复）
     again = runtime.web_dependencies(require_all_groups=False).to_create_app_kwargs()
     assert isinstance(again["media_services"], MediaApiServices)
 
 
-def test_web_group_blockers_drop_media_and_keep_other_three(tmp_path) -> None:
-    """media 不再出现在 blockers；intake/inventory/channel 符号保持不变。"""
-    blockers = bootstrap.web_group_blockers()
-    assert set(blockers) == {"intake", "inventory", "channel"}
-    assert "media" not in blockers
-    assert blockers["intake"] == (
-        "IntakeProposalValidationPort",
-        "IntakeGenerationConfigResolver",
-        "ProductTypeResolver",
-        "ProductKeyAllocator",
-        "SnapshotFactory",
-        "IntakeTemporaryStorage",
-        "IntakeRecoveryService",
-        "IntakeProductApplyExecutor",
-    )
-    assert blockers["inventory"] == ("ReallocationStore",)
-    assert blockers["channel"] == (
-        "PlanPayloadComposer",
-        "ChannelAdapter(per-marketplace production SDK adapter)",
-        "CredentialResolver(channel/AI secrets)",
-    )
-    blob = f"{blockers}"
+def test_web_group_blockers_stale_symbols_removed(tmp_path) -> None:
+    """陈旧 ``web_group_blockers`` 阻塞符号表已整体删除（不允许空成功）。
+
+    media/inventory 与 intake/channel 生产组合均已落地（见
+    ``test_cli_bootstrap_inventory``），不再有“生产实现缺失”的阻塞符号表；缺组
+    诊断也不再携带 blockers（见下方 require_all_groups 测试）。
+    """
+    assert not hasattr(bootstrap, "web_group_blockers")
+    assert "web_group_blockers" not in bootstrap.__all__
+    assert not hasattr(bootstrap, "_BLOCKED_GROUP_SYMBOLS")
+    blob = f"{bootstrap.__all__}"
     assert _config(tmp_path).data_root not in blob
 
 
 def test_web_dependencies_require_all_missing_groups_exclude_media(tmp_path) -> None:
-    """require_all_groups=True 缺组错误只含 intake/inventory/channel。"""
+    """require_all_groups=True 缺组错误只含 intake/channel（media/inventory 已默认装配）。"""
     runtime = _seeded_runtime(tmp_path)
     with pytest.raises(ConfigurationError) as exc_info:
         runtime.web_dependencies(csrf_secret=_CSRF)
@@ -337,11 +330,11 @@ def test_web_dependencies_require_all_missing_groups_exclude_media(tmp_path) -> 
     assert sorted(error.details["groups"]) == [
         "channel_services",
         "intake_services",
-        "inventory_services",
     ]
     assert "media_services" not in error.details["groups"]
-    blockers = error.details["blockers"]
-    assert set(blockers) == {"intake", "inventory", "channel"}
+    assert "inventory_services" not in error.details["groups"]
+    # S7-01ae：诊断不再携带已删除的 blockers（不再声称生产实现缺失）
+    assert "blockers" not in error.details
     blob = f"{error} | {error.details}"
     assert _config(tmp_path).data_root not in blob
     # 显式注入 media_services 时其它缺组仍 fail-closed（不因 media 解阻而放宽）
@@ -349,7 +342,12 @@ def test_web_dependencies_require_all_missing_groups_exclude_media(tmp_path) -> 
     with pytest.raises(ConfigurationError) as exc_partial:
         runtime.web_dependencies(media_services=bundle, csrf_secret=_CSRF)
     assert exc_partial.value.details["reason"] == "unavailable_dependencies"
+    assert sorted(exc_partial.value.details["groups"]) == [
+        "channel_services",
+        "intake_services",
+    ]
     assert "media_services" not in exc_partial.value.details["groups"]
+    assert "blockers" not in exc_partial.value.details
 
 
 def test_web_dependencies_explicit_media_injection_overrides_default(tmp_path) -> None:
@@ -377,7 +375,7 @@ def test_web_dependencies_explicit_media_injection_overrides_default(tmp_path) -
 
 
 def _build_default_media_app(tmp_path):
-    """默认依赖（真实 media bundle；intake/inventory/channel 整组关闭）的 app。"""
+    """默认依赖（真实 media/inventory bundle；intake/channel 整组关闭）的 app。"""
     from commerce_ops.web import create_app
 
     runtime = _seeded_runtime(tmp_path)

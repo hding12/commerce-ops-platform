@@ -434,36 +434,27 @@ def test_user_resolver_is_real_and_fail_closed(tmp_path) -> None:
     assert repr(resolver) == "DatabaseUserResolver()"
 
 
-def test_web_group_blockers_lists_verified_missing_production_symbols() -> None:
-    """公开阻塞符号表：只含已核实缺失生产实现的组与符号（绝不 fake/None 冒充）。
+def test_web_group_blockers_stale_symbols_removed() -> None:
+    """陈旧 ``web_group_blockers`` 阻塞符号表已整体删除（不允许空成功）。
 
-    media 与 inventory 均已合入真实生产组合（``cli.media_composition`` /
-    ``cli.inventory_composition``，经 ``cli.bootstrap`` 默认装配，见
-    ``test_cli_bootstrap_media`` 与 ``test_cli_bootstrap_inventory``），不再出现
-    在 blockers；其余两组均做过方法面核实：intake/channel 缺对应生产 Port 实现。
+    media/inventory 与 intake/channel 生产组合均已落地（经 ``cli.bootstrap``
+    默认装配，见 ``test_cli_bootstrap_media`` 与
+    ``test_cli_bootstrap_inventory``），不再有“生产实现缺失”的阻塞符号表；缺组
+    诊断也不再携带 blockers（见
+    ``test_web_dependencies_default_requires_all_groups_fail_closed``）。
     """
-    blockers = bootstrap.web_group_blockers()
-    assert set(blockers) == {"intake", "channel"}
-    assert "media" not in blockers and "inventory" not in blockers
-    for symbol in (
-        "IntakeProposalValidationPort",
-        "IntakeGenerationConfigResolver",
-        "ProductTypeResolver",
-        "ProductKeyAllocator",
-        "SnapshotFactory",
-        "IntakeTemporaryStorage",
-        "IntakeRecoveryService",
-        "IntakeProductApplyExecutor",
-    ):
-        assert symbol in blockers["intake"]
-    assert "PlanPayloadComposer" in blockers["channel"]
-    assert any("ChannelAdapter" in symbol for symbol in blockers["channel"])
+    assert not hasattr(bootstrap, "web_group_blockers")
+    assert "web_group_blockers" not in bootstrap.__all__
+    assert not hasattr(bootstrap, "_BLOCKED_GROUP_SYMBOLS")
+    blob = f"{bootstrap.__all__}"
+    assert _MARKER not in blob
 
 
 def test_web_dependencies_default_requires_all_groups_fail_closed(tmp_path) -> None:
-    """默认不再静默返回全 None bundle：缺组即 fail-closed 并给出精确阻塞符号。
+    """默认不再静默返回全 None bundle：缺组即 fail-closed（media/inventory 默认装配）。
 
-    media/inventory 组为真实默认装配，不在缺组集合；intake/channel 仍为 blocker。
+    media/inventory 组为真实默认装配，不在缺组集合；缺组仅 intake/channel，且诊断
+    不再携带已删除的 blockers（不再声称生产实现缺失）。
     """
     runtime = _seeded_runtime(tmp_path)
     with pytest.raises(ConfigurationError) as exc_info:
@@ -474,10 +465,7 @@ def test_web_dependencies_default_requires_all_groups_fail_closed(tmp_path) -> N
         "channel_services",
         "intake_services",
     ]
-    blockers = error.details["blockers"]
-    assert set(blockers) == {"intake", "channel"}
-    assert "IntakeProposalValidationPort" in blockers["intake"]
-    assert "PlanPayloadComposer" in blockers["channel"]
+    assert "blockers" not in error.details
     blob = f"{error} | {json.dumps(error.details)}"
     assert _config(tmp_path).data_root not in blob
     # 部分注入也 fail-closed（不允许半启用静默缺口）；media/inventory 已默认装配
