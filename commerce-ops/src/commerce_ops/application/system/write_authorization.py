@@ -48,7 +48,9 @@ S7-05B（启动复验）语义：
 - 任何失败都生成**稳定 blocker token**，经 ``SystemStateAuditRepository``
   ``replace_with_audit`` 把 ``system_state`` + 一条 FAILURE 审计**同一事务原子
   降级** ``MAINTENANCE_READ_ONLY``；降级持久化失败则异常向上传播（阻止服务
-  启动），绝不伪称已降级。
+  启动），绝不伪称已降级。实时健康采集本身不可用（探针抛稳定错误或返回非
+  健康对象）同样生成 ``health_unavailable[:detail]`` / ``health_unavailable:invalid_result``
+  并走原子降级；非 ``CommerceOpsError`` 的程序错误不吞，向上传播阻止启动。
 - 有效同绑定授权（无漂移且健康/报告全部通过）→ 保持 ``WRITE_ENABLED``，返回
   当前状态；**零写、零新审计**——普通同绑定重启不要求重新人工授权（V2 17.3
   “服务重启不能绕过”；S7-03 合同 §4.5）。
@@ -113,6 +115,7 @@ TOKEN_ACTIVE_AUTHORIZATION_UNREADABLE = "active_authorization_unreadable"
 TOKEN_EVIDENCE_UNAVAILABLE = "evidence_unavailable"
 TOKEN_BUNDLE_MANIFEST_DRIFT = "bundle_manifest_drift"
 TOKEN_REPORT_HASH_DRIFT = "report_hash_drift"
+TOKEN_HEALTH_UNAVAILABLE = "health_unavailable"
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _WHITESPACE_RE = re.compile(r"\s")
@@ -891,26 +894,22 @@ def _detail_reason_token(exc: CommerceOpsError) -> str | None:
 class StartupEvidence:
     """S7-05B 一次启动复验的基础设施证据（只读采集；不含任何降级/判定策略）。
 
-    - ``authorization``：被复验的活动授权记录（来自 ``ActiveAuthorizationRepository``）。
-    - ``bundle``：按授权记录 ``bundle_dir`` 重新安全读取/逐项哈希复核后的证据
-      bundle（``EvidenceBundleData``；由 ``StartupEvidenceSource`` 产生）。
+    - ``bundle``：按被复验授权记录的 ``bundle_dir`` 重新安全读取/逐项哈希复核
+      后的证据 bundle（``EvidenceBundleData``；由 ``StartupEvidenceSource`` 产生）。
     - ``current_binding``：从当前 release/runtime/config/数据根独立生成的当前
       绑定（绝不信任报告内 binding）。
 
-    本 DTO 只携带已核验证据；语义判定（漂移归类/降级）由服务完成。``repr``
-    不输出任何动态值（含 bundle 定位与报告内容）。
+    证据一律以传入 ``collect`` 的活动授权为**输入**派生，输出不回显授权身份：
+    判定锚点始终是服务从 ``ActiveAuthorizationRepository`` 读到的当前活动授权
+    记录（``StartupWriteAuthorizationService`` 拿它与本证据逐项比较），因此
+    不存在「证据携带另一条授权」造成误判的边界。``repr`` 不输出任何动态值
+    （含 bundle 定位与报告内容）。
     """
 
-    authorization: ActiveAuthorization
     bundle: EvidenceBundleData
     current_binding: Binding
 
     def __post_init__(self) -> None:
-        if not isinstance(self.authorization, ActiveAuthorization):
-            raise InvalidArgumentError(
-                "authorization must be an ActiveAuthorization",
-                details={"field": "authorization", "reason": "invalid_type"},
-            )
         if not isinstance(self.bundle, EvidenceBundleData):
             raise InvalidArgumentError(
                 "bundle must be an EvidenceBundleData",
@@ -930,20 +929,22 @@ class StartupEvidence:
 class StartupEvidenceSource(Protocol):
     """启动复验证据源 Port（S7-05B）。
 
-    ``collect(authorization)`` 依据活动授权记录**只读**完成两件事：按其记录的
-    ``bundle_dir`` 重新安全读取证据 bundle（artifact 逐项重哈希），并从当前
-    release/runtime/config/数据根**独立生成当前绑定**。任何来源缺失/不可读/
-    被改写一律抛稳定 ``CommerceOpsError``（fail-closed），绝不返回部分证据或
-    信任报告内 binding。生产实现见
+    ``collect(authorization)`` 依据作为**输入**的活动授权记录**只读**完成两件事：
+    按其记录的 ``bundle_dir`` 重新安全读取证据 bundle（artifact 逐项重哈希），
+    并从当前 release/runtime/config/数据根**独立生成当前绑定**。任何来源缺失/
+    不可读/被改写一律抛稳定 ``CommerceOpsError``（fail-closed），绝不返回部分
+    证据或信任报告内 binding。生产实现见
     ``infrastructure.system.startup_evidence.RuntimeStartupEvidenceSource``；
     测试可注入冻结证据源。
 
     本 Port **不携带任何降级/授权判定策略**——判定与原子降级只属于
-    ``StartupWriteAuthorizationService``。
+    ``StartupWriteAuthorizationService``；返回的 ``StartupEvidence`` 只含重新
+    派生的证据（不回显授权身份），服务以自己从仓库读到的活动授权记录为唯一
+    比较锚点。
     """
 
     def collect(self, authorization: ActiveAuthorization) -> StartupEvidence:
-        """返回给定授权的重读证据 + 当前绑定；来源缺失 → 稳定错误。"""
+        """按给定授权派生重读证据 + 当前绑定；来源缺失 → 稳定错误。"""
 
 
 class StartupWriteAuthorizationService:
@@ -1078,14 +1079,21 @@ class StartupWriteAuthorizationService:
         # —— 当前绑定 vs 授权绑定：release/config/数据根/migration 全字段漂移 ——
         drifted = evidence.current_binding.diff(active.binding)
         blockers.extend(f"binding_drift:{field}" for field in drifted)
-        # —— S7-05A 同一套 blocker 判定：健康 + final 报告/证据/绑定（不复制规则）——
-        blockers.extend(
-            _assess_blockers(
-                self._health_source.snapshot(),
-                evidence.bundle,
-                evidence.current_binding,
+        # —— 实时健康采集（fail-closed：探针抛稳定错误/返回错误类型也走降级，
+        #    绝不绕过 _downgrade；非 CommerceOpsError 程序错误不吞，向上传播）——
+        try:
+            health = self._health_source.snapshot()
+        except CommerceOpsError as exc:
+            detail = _detail_reason_token(exc)
+            token = TOKEN_HEALTH_UNAVAILABLE
+            blockers.append(token if detail is None else f"{token}:{detail}")
+            return tuple(sorted(set(blockers)))
+        if not isinstance(health, RuntimeHealth):
+            return tuple(
+                sorted(set(blockers + [f"{TOKEN_HEALTH_UNAVAILABLE}:invalid_result"]))
             )
-        )
+        # —— S7-05A 同一套 blocker 判定：健康 + final 报告/证据/绑定（不复制规则）——
+        blockers.extend(_assess_blockers(health, evidence.bundle, evidence.current_binding))
         return tuple(sorted(set(blockers)))
 
     def _downgrade(

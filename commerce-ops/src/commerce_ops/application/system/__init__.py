@@ -31,7 +31,8 @@ S7-05A（写入授权核心；``write_authorization`` 模块）追加：
 S7-05B（启动复验；``write_authorization`` 模块追加）：
 
 - ``StartupEvidence`` / ``StartupEvidenceSource``：启动复验基础设施证据（bundle
-  重读 + 当前绑定）的 DTO 与只读采集 Port——证据源**不承载降级策略**。
+  重读 + 当前绑定，由作为输入的活动授权派生、不回显授权身份）的 DTO 与只读
+  采集 Port——证据源**不承载降级策略**。
 - ``StartupWriteAuthorizationService``：**唯一启动复验策略入口**——只读状态零
   证据 IO/零写/零审计；WRITE_ENABLED 才复验活动授权/bundle/当前绑定/final 报告/
   实时健康（复用 S7-05A 同一套 ``_assess_blockers`` 规则，不复制第二套报告/健康
@@ -80,6 +81,7 @@ from .write_authorization import (
     TOKEN_ACTIVE_AUTHORIZATION_UNREADABLE,
     TOKEN_BUNDLE_MANIFEST_DRIFT,
     TOKEN_EVIDENCE_UNAVAILABLE,
+    TOKEN_HEALTH_UNAVAILABLE,
     TOKEN_REPORT_HASH_DRIFT,
     ActiveAuthorization,
     ActiveAuthorizationRepository,
@@ -138,6 +140,7 @@ __all__ = [
     "TOKEN_ACTIVE_AUTHORIZATION_MISSING",
     "TOKEN_ACTIVE_AUTHORIZATION_UNREADABLE",
     "TOKEN_EVIDENCE_UNAVAILABLE",
+    "TOKEN_HEALTH_UNAVAILABLE",
     "TOKEN_BUNDLE_MANIFEST_DRIFT",
     "TOKEN_REPORT_HASH_DRIFT",
     "OBJECT_TYPE",

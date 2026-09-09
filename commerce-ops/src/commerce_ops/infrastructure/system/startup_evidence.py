@@ -88,8 +88,6 @@ class RuntimeStartupEvidenceSource:
             manifest_sha256=authorization.bundle_manifest_sha256,
         )
         current_binding = probe.current_binding()
-        return StartupEvidence(
-            authorization=authorization,
-            bundle=bundle,
-            current_binding=current_binding,
-        )
+        # 证据只含重新派生的 bundle/当前绑定，不回显授权身份（服务以仓库读到的
+        # 活动授权记录为唯一比较锚点）。
+        return StartupEvidence(bundle=bundle, current_binding=current_binding)

@@ -13,6 +13,9 @@
   MAINTENANCE_READ_ONLY；降级持久化失败抛错阻止启动、不伪称已降级。
 - 报告/健康 blocker 复用 S7-05A 同一套判定（模块 ``_assess_blockers``），
   StartupWriteAuthorizationService 与 WriteAuthorizationService 走同一条规则。
+- 健康采集本身抛稳定错误/返回非健康对象 → ``health_unavailable[:detail]`` /
+  ``health_unavailable:invalid_result``，仍走原子降级（不绕过）；非
+  CommerceOpsError 程序错误不吞、向上传播；降级事务失败仍向上传播。
 - 真实 SQLite + 真实证据源/健康源：有效重启保持可写（零新审计）、绑定漂移/
   bundle 损坏启动即降级并持久（审计可追溯）、降级事务失败（重复 event_id）
   整体回滚且错误阻止启动。
@@ -287,12 +290,20 @@ class _FakeEvidenceSource:
 
 
 class _FakeHealthSource:
-    def __init__(self, health: RuntimeHealth) -> None:
-        self._health = health
+    def __init__(
+        self,
+        health: object | None = None,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self._health = _health() if health is None else health
+        self._error = error
         self.calls = 0
 
-    def snapshot(self) -> RuntimeHealth:
+    def snapshot(self):
         self.calls += 1
+        if self._error is not None:
+            raise self._error
         return self._health
 
 
@@ -312,7 +323,8 @@ def _service(
     states: _FakeSystemState | None = None,
     auth: _FakeAuthRepository | None = None,
     evidence: _FakeEvidenceSource | None = None,
-    health: RuntimeHealth | None = None,
+    health: object | None = None,
+    health_source: _FakeHealthSource | None = None,
     state_audit: _FakeStateAudit | None = None,
 ) -> tuple[
     StartupWriteAuthorizationService,
@@ -325,7 +337,8 @@ def _service(
     state_repo = states if states is not None else _FakeSystemState()
     auth_repo = auth if auth is not None else _FakeAuthRepository()
     evidence_source = evidence if evidence is not None else _FakeEvidenceSource()
-    health_source = _FakeHealthSource(health if health is not None else _health())
+    if health_source is None:
+        health_source = _FakeHealthSource(_health() if health is None else health)
     audit_repo = state_audit if state_audit is not None else _FakeStateAudit()
     service = StartupWriteAuthorizationService(
         system_state_repository=state_repo,  # type: ignore[arg-type]
@@ -346,16 +359,16 @@ def _service(
 def test_startup_evidence_redacts_and_validates_shapes() -> None:
     binding = Binding.from_mapping(_binding())
     bundle = _bundle_data(report=_final_report(binding=binding))
-    authorization = _authorization(report=_final_report(binding=binding), bundle=bundle, binding=binding)
-    evidence = StartupEvidence(authorization=authorization, bundle=bundle, current_binding=binding)
-    assert evidence.authorization is authorization
+    evidence = StartupEvidence(bundle=bundle, current_binding=binding)
+    assert evidence.bundle is bundle
+    assert evidence.current_binding is binding
     assert repr(evidence) == "StartupEvidence(<redacted>)"
     with pytest.raises(InvalidArgumentError):
         StartupEvidence(
-            authorization=authorization, bundle=bundle, current_binding=object()  # type: ignore[arg-type]
+            bundle=bundle, current_binding=object()  # type: ignore[arg-type]
         )
     with pytest.raises(InvalidArgumentError):
-        StartupEvidence(authorization=object(), bundle=bundle, current_binding=binding)  # type: ignore[arg-type]
+        StartupEvidence(bundle=object(), current_binding=binding)  # type: ignore[arg-type]
 
 
 def test_startup_revalidation_constants_frozen() -> None:
@@ -367,6 +380,7 @@ def test_startup_revalidation_constants_frozen() -> None:
     assert module.TOKEN_EVIDENCE_UNAVAILABLE == "evidence_unavailable"
     assert module.TOKEN_BUNDLE_MANIFEST_DRIFT == "bundle_manifest_drift"
     assert module.TOKEN_REPORT_HASH_DRIFT == "report_hash_drift"
+    assert module.TOKEN_HEALTH_UNAVAILABLE == "health_unavailable"
 
 
 def test_service_rejects_invalid_arguments_without_io() -> None:
@@ -441,7 +455,7 @@ def test_valid_same_binding_authorization_keeps_write_enabled_no_writes(tmp_path
     authorization = _authorization(report=report, bundle=bundle, binding=binding)
     states = _FakeSystemState(state=_write_enabled())
     auth_repo = _FakeAuthRepository(active=authorization)
-    evidence = StartupEvidence(authorization=authorization, bundle=bundle, current_binding=binding)
+    evidence = StartupEvidence(bundle=bundle, current_binding=binding)
     service, states, auth_repo, evidence_source, health_source, audit_repo = _service(
         states=states,
         auth=auth_repo,
@@ -598,7 +612,7 @@ def test_bundle_manifest_drift_downgrades() -> None:
         states=states,
         auth=_FakeAuthRepository(active=authorization),
         evidence=_FakeEvidenceSource(
-            evidence=StartupEvidence(authorization=authorization, bundle=drifted_bundle, current_binding=binding)
+            evidence=StartupEvidence(bundle=drifted_bundle, current_binding=binding)
         ),
     )
     result = service.revalidate(_operator(), event_id="evt-bm", occurred_at=_at(2))
@@ -618,7 +632,7 @@ def test_report_hash_drift_downgrades() -> None:
         states=states,
         auth=_FakeAuthRepository(active=authorization),
         evidence=_FakeEvidenceSource(
-            evidence=StartupEvidence(authorization=authorization, bundle=drifted_bundle, current_binding=binding)
+            evidence=StartupEvidence(bundle=drifted_bundle, current_binding=binding)
         ),
     )
     result = service.revalidate(_operator(), event_id="evt-rh", occurred_at=_at(2))
@@ -647,7 +661,7 @@ def test_current_binding_drift_downgrades(tmp_path, drift: dict[str, object], ch
         states=states,
         auth=_FakeAuthRepository(active=authorization),
         evidence=_FakeEvidenceSource(
-            evidence=StartupEvidence(authorization=authorization, bundle=bundle, current_binding=drifted_binding)
+            evidence=StartupEvidence(bundle=bundle, current_binding=drifted_binding)
         ),
     )
     result = service.revalidate(_operator(), event_id="evt-drift", occurred_at=_at(2))
@@ -682,7 +696,7 @@ def test_health_blockers_downgrade_reusing_s7_05a_rules(
         states=states,
         auth=_FakeAuthRepository(active=authorization),
         evidence=_FakeEvidenceSource(
-            evidence=StartupEvidence(authorization=authorization, bundle=bundle, current_binding=binding)
+            evidence=StartupEvidence(bundle=bundle, current_binding=binding)
         ),
         health=health,
     )
@@ -690,6 +704,91 @@ def test_health_blockers_downgrade_reusing_s7_05a_rules(
     _assert_downgraded(result, audit_repo=audit_repo)
     checks = audit_repo.writes[0][1].change_summary["checks"]
     assert check in checks
+
+
+def test_health_source_error_downgrades_not_swallowed() -> None:
+    """健康采集抛稳定错误 → health_unavailable[:detail]，走原子降级（不绕过）。"""
+    binding, report, bundle, authorization = _valid_evidence_setup()
+    states = _FakeSystemState(state=_write_enabled())
+    health_error = ConfigurationError(
+        "health source is not available", details={"reason": "health_source_unavailable"}
+    )
+    service, states, _, _, _, audit_repo = _service(
+        states=states,
+        auth=_FakeAuthRepository(active=authorization),
+        evidence=_FakeEvidenceSource(
+            evidence=StartupEvidence(bundle=bundle, current_binding=binding)
+        ),
+        health_source=_FakeHealthSource(error=health_error),
+    )
+    result = service.revalidate(_operator(), event_id="evt-health-error", occurred_at=_at(2))
+    # 持久状态降级、FAILURE 审计生成，health 错误未绕过 _downgrade。
+    _assert_downgraded(result, audit_repo=audit_repo)
+    _, event = audit_repo.writes[0]
+    checks = event.change_summary["checks"]
+    assert f"health_unavailable:health_source_unavailable" in checks
+    assert event.reason.startswith("startup write revalidation failed:")
+    # 错误不回显路径/正文。
+    assert "/" not in f"{health_error} | {json.dumps(health_error.to_public())}"
+
+
+def test_health_source_invalid_result_downgrades() -> None:
+    """健康采集返回非 RuntimeHealth → health_unavailable:invalid_result 走降级。"""
+    binding, report, bundle, authorization = _valid_evidence_setup()
+    states = _FakeSystemState(state=_write_enabled())
+    service, states, _, _, _, audit_repo = _service(
+        states=states,
+        auth=_FakeAuthRepository(active=authorization),
+        evidence=_FakeEvidenceSource(
+            evidence=StartupEvidence(bundle=bundle, current_binding=binding)
+        ),
+        health_source=_FakeHealthSource(health={"schema_current": True}),  # type: ignore[arg-type]
+    )
+    result = service.revalidate(_operator(), event_id="evt-health-junk", occurred_at=_at(2))
+    _assert_downgraded(result, audit_repo=audit_repo)
+    checks = audit_repo.writes[0][1].change_summary["checks"]
+    assert "health_unavailable:invalid_result" in checks
+
+
+def test_health_source_programmer_error_propagates() -> None:
+    """非 CommerceOpsError 的程序错误不吞：直接向上传播（启动失败，fail-closed）。"""
+    binding, report, bundle, authorization = _valid_evidence_setup()
+    states = _FakeSystemState(state=_write_enabled())
+    service, states, _, _, _, audit_repo = _service(
+        states=states,
+        auth=_FakeAuthRepository(active=authorization),
+        evidence=_FakeEvidenceSource(
+            evidence=StartupEvidence(bundle=bundle, current_binding=binding)
+        ),
+        health_source=_FakeHealthSource(error=RuntimeError("programmer bug")),
+    )
+    with pytest.raises(RuntimeError):
+        service.revalidate(_operator(), event_id="evt-health-bug", occurred_at=_at(2))
+    # 未降级、无半写（异常即阻断启动，调用方不会继续以 WRITE_ENABLED 运行）。
+    assert states.state.mode is SystemRuntimeMode.WRITE_ENABLED
+    assert audit_repo.writes == []
+
+
+def test_health_unavailable_downgrade_persistence_failure_still_propagates() -> None:
+    """健康不可用触发的降级：持久化失败仍向上传播（不伪称已降级）。"""
+    binding, report, bundle, authorization = _valid_evidence_setup()
+    states = _FakeSystemState(state=_write_enabled())
+    storage_error = ConfigurationError("storage", details={"reason": "storage_unavailable"})
+    service, states, _, _, _, _ = _service(
+        states=states,
+        auth=_FakeAuthRepository(active=authorization),
+        evidence=_FakeEvidenceSource(
+            evidence=StartupEvidence(bundle=bundle, current_binding=binding)
+        ),
+        health_source=_FakeHealthSource(
+            error=ConfigurationError("health down", details={"reason": "health_source_unavailable"})
+        ),
+        state_audit=_FakeStateAudit(error=storage_error),
+    )
+    with pytest.raises(CommerceOpsError) as exc_info:
+        service.revalidate(_operator(), event_id="evt-health-persist", occurred_at=_at(2))
+    assert exc_info.value is storage_error
+    assert states.state.mode is SystemRuntimeMode.WRITE_ENABLED
 
 
 def test_invalid_final_report_downgrades_via_shared_rules() -> None:
@@ -705,7 +804,7 @@ def test_invalid_final_report_downgrades_via_shared_rules() -> None:
         states=states,
         auth=_FakeAuthRepository(active=authorization),
         evidence=_FakeEvidenceSource(
-            evidence=StartupEvidence(authorization=authorization, bundle=invalid_bundle, current_binding=binding)
+            evidence=StartupEvidence(bundle=invalid_bundle, current_binding=binding)
         ),
     )
     result = service.revalidate(_operator(), event_id="evt-tamper", occurred_at=_at(2))
@@ -724,7 +823,7 @@ def test_downgrade_persistence_failure_raises_and_never_pretends() -> None:
         states=states,
         auth=_FakeAuthRepository(active=authorization),
         evidence=_FakeEvidenceSource(
-            evidence=StartupEvidence(authorization=authorization, bundle=bundle, current_binding=drifted_binding)
+            evidence=StartupEvidence(bundle=bundle, current_binding=drifted_binding)
         ),
         state_audit=_FakeStateAudit(error=storage_error),
     )
@@ -948,6 +1047,54 @@ def test_real_environment_downgrade_transaction_conflict_blocks_startup(tmp_path
     persisted = components["states"].get()  # type: ignore[union-attr]
     assert persisted.mode is SystemRuntimeMode.WRITE_ENABLED
     assert len(components["audits"].list(limit=10)) == 2  # type: ignore[union-attr]
+
+
+def test_real_environment_health_unavailable_downgrades_and_persists(tmp_path) -> None:
+    """真实 SQLite：健康采集抛稳定错误 → 持久只读 + FAILURE 审计（health_unavailable）。"""
+    built, components = _real_environment(tmp_path)
+    _persist_authorization(built, components)
+    health_error = ConfigurationError("health down", details={"reason": "health_probe_failed"})
+    service = StartupWriteAuthorizationService(
+        system_state_repository=components["states"],  # type: ignore[arg-type]
+        active_authorization_repository=components["store"],  # type: ignore[arg-type]
+        evidence_source=components["evidence_source"],  # type: ignore[arg-type]
+        health_source=_FakeHealthSource(error=health_error),  # type: ignore[arg-type]
+        state_audit_repository=components["state_audit"],  # type: ignore[arg-type]
+    )
+    result = service.revalidate(_operator(), event_id="evt-health-real", occurred_at=_at(10))
+    assert result.mode is SystemRuntimeMode.MAINTENANCE_READ_ONLY
+    db_path = built["database"].path  # type: ignore[union-attr]
+    reopened = SQLiteSystemStateRepository(SQLiteDatabase(db_path)).get()
+    assert reopened == result
+    failure = components["audits"].get("evt-health-real")  # type: ignore[union-attr]
+    assert failure is not None
+    assert failure.result is AuditResult.FAILURE
+    assert failure.action == "system.startup_revalidation"
+    assert "health_unavailable:health_probe_failed" in failure.change_summary["checks"]
+    # 已只读后再次启动：只读快照路径零证据 IO/零新审计。
+    again = service.revalidate(_operator(), event_id="evt-health-real-2", occurred_at=_at(11))
+    assert again == reopened
+    assert components["audits"].get("evt-health-real-2") is None  # type: ignore[union-attr]
+
+
+def test_real_environment_health_invalid_result_downgrades_and_persists(tmp_path) -> None:
+    """真实 SQLite：健康采集返回非健康对象 → 持久只读 + FAILURE 审计。"""
+    built, components = _real_environment(tmp_path)
+    _persist_authorization(built, components)
+    service = StartupWriteAuthorizationService(
+        system_state_repository=components["states"],  # type: ignore[arg-type]
+        active_authorization_repository=components["store"],  # type: ignore[arg-type]
+        evidence_source=components["evidence_source"],  # type: ignore[arg-type]
+        health_source=_FakeHealthSource(health={"schema_current": True}),  # type: ignore[arg-type]
+        state_audit_repository=components["state_audit"],  # type: ignore[arg-type]
+    )
+    result = service.revalidate(_operator(), event_id="evt-health-junk-real", occurred_at=_at(10))
+    assert result.mode is SystemRuntimeMode.MAINTENANCE_READ_ONLY
+    reopened = SQLiteSystemStateRepository(SQLiteDatabase(built["database"].path)).get()  # type: ignore[union-attr]
+    assert reopened == result
+    failure = components["audits"].get("evt-health-junk-real")  # type: ignore[union-attr]
+    assert failure is not None and failure.result is AuditResult.FAILURE
+    assert "health_unavailable:invalid_result" in failure.change_summary["checks"]
 
 
 def test_real_health_source_counts_and_lock(tmp_path) -> None:
