@@ -1,0 +1,40 @@
+{
+  "task_id": "2026-09-09-v2-s7-04k-migration-hero-seed",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-04k-migration-hero-seed",
+  "objective": "修复 V1 到 V2 正式离线迁移遗漏初始主图版本的问题：从既有 MediaConversionPlan 的唯一 hero_asset_keys 确定性构造 InitialHeroVersionIntent，并随 Product Apply 原子提交为 READY；目标守卫必须按显式 hero_seed_required 合同只允许本 run 派生的精确 Hero intent/version/bindings，支持 pending 续跑和 completed 幂等重放，拒绝缺失、额外或漂移行。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/apply_service.py",
+    "commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "commerce-ops/src/commerce_ops/cli/maintenance_composition.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_service.py",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_integration.py",
+    "commerce-ops/tests/test_cli_backup_restore_migration.py",
+    "commerce-ops/tests/test_cli_maintenance_composition.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "../mercado-ops-data/**",
+    "**/.env",
+    "**/secrets/**",
+    "commerce-ops/src/commerce_ops/application/system/**",
+    "commerce-ops/src/commerce_ops/infrastructure/system/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 uv run --project commerce-ops pytest -q commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_product_v1_migration_target_guard.py commerce-ops/tests/test_product_v1_migration_apply_integration.py commerce-ops/tests/test_cli_backup_restore_migration.py commerce-ops/tests/test_cli_maintenance_composition.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "每个 READY 迁移商品产生且只产生一个名称为 Inicial 的 READY Hero Version；hero_version_id 由固定 domain、product_key、source_sha256、conversion_sha256 确定性派生，不使用时钟或随机数。",
+    "每个活动 Variant 恰有一条主图绑定，SHA 来自该 Variant 在 MediaConversionPlan 中唯一的 hero_asset_key；缺主图或多主图在任何目标写前 fail-closed，不能猜测或回退到详情图。",
+    "InitialHeroVersionIntent 经 ProductApplyRequest 传入，并由既有 Product Apply UoW 与 intent/journal/SKU/Revision/Audit 同一事务持久化；不得直接 SQL 补写或引入第二套 Hero 状态机。",
+    "迁移自己的 _commit_product_apply 必须把 hero intent 传给 create_product_pending；completed/pending 对账必须严格核对持久 hero intent、READY version、全部 bindings 与确定性计划。",
+    "TargetExpectation 增加严格 bool hero_seed_required，默认 false 保持测试/旧可选服务兼容；默认 maintenance composition 显式启用。MATCHING_RUN 在 true 时允许且精确验证本 run Hero 三表，在 false 时仍要求 Hero 三表全空；NEW_EMPTY 始终全空。",
+    "pending 商品允许零 Hero 行或与其计划完全匹配的成套行；completed 商品必须完整匹配；任何额外、跨商品、错误来源、非 ready、名称/SHA/variant/时间漂移都 fail-closed。",
+    "新增代表性成功、幂等重放、pending 恢复及缺失/额外/漂移反例测试，定向测试和 git diff --check 通过；不读取或修改真实运行态、凭证或生产数据。"
+  ]
+}
