@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-09-v2-s7-01ae-web-production-wiring",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01ae-web-production-wiring",
+  "objective": "完成 Stage 7 生产 Web 最后一段薄接线：web serve 在同一 Runtime 上默认装配 Intake 与 Channel 的完整真实服务组，复用已校验的远端模型连接配置并为渠道类目辅助派生独立冻结 ProfileSnapshot；清除已过时的 bootstrap 阻塞符号与诊断，同时保持显式注入优先、构造期零 secret/网络/业务写和维护只读门禁。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/web.py",
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/tests/test_cli_web_serve.py",
+    "commerce-ops/tests/test_cli_bootstrap_inventory.py",
+    "commerce-ops/tests/test_channel_production_composition.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/intake_settings.py",
+    "commerce-ops/src/commerce_ops/cli/channel_composition.py",
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_cli_web_serve.py commerce-ops/tests/test_cli_bootstrap_inventory.py commerce-ops/tests/test_channel_production_composition.py commerce-ops/tests/test_intake_production_composition.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "web serve 未显式注入 channel_services 时，在 initialize/open/recover 后调用 cli.channel_composition.build_channel_api_services(runtime, ai_profile=...) 构造真实 ChannelApiServices，再以 require_all_groups=True 传给同一 runtime.web_dependencies；显式 channel_services 注入优先且不调用默认 builder。",
+    "渠道 AI Profile 从已解析 IntakeProductionSettings.generation_settings.profile 的 provider/base_url/model/credential_ref/capabilities/parameters 确定性派生，但使用独立受控 profile_key 与 task_type（channel_category_assistance），不把渠道调用记为 intake_proposal；不新增环境变量、不携带 key、不读取 secret，实际 AI 调用才解析 credential_ref。",
+    "dispatch 只在 Intake 与 Channel 默认装配至少一者需要时解析一次同一 INTAKE_AI_* 设置；显式同时注入两组时不解析这些环境变量。serve 的 build_channel_services 测试 seam 必须为窄可调用接口，坏 builder/profile/bundle 稳定 fail-closed。",
+    "bootstrap.web_group_blockers 删除已解决的 intake/channel 过时符号；Runtime.web_dependencies 仍在 require_all_groups=True 且调用方缺组时稳定 fail-closed，但诊断不能再声称生产实现缺失。同步相关 docstring 与既有测试，不放宽四组完整性要求。",
+    "测试在临时数据根与合成配置中证明默认 Web 四组服务对象图完整、同一 Runtime/门禁被复用、显式注入优先、构造不读取 secret/媒体或访问网络、维护只读不被绕过；不得读取正式运行态、真实凭证或调用生产渠道 API。"
+  ]
+}
