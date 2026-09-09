@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-09-v2-s7-04b-attribute-rule-scope",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-04b-attribute-rule-scope",
+  "objective": "修复 S7-04 正式多商品统一迁移暴露的属性规则作用域缺陷：MappingDocument 持有整树 field_rules 与 supplementary_rules，但每个 ConversionRequest 只能接收当前商品 product.json attributes 中实际存在 legacy_key 的规则；统一 dry-run、conversion plan 与 apply 必须确定性筛选当前商品规则子集，同时映射中不存在于整棵源树任一商品 attributes 的规则必须在编排入口整体 fail-closed，不能静默丢弃。保持 product_v1 单商品转换器和既有错误语义不变。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/unified/contracts.py",
+    "commerce-ops/src/commerce_ops/application/migration/unified/service.py",
+    "commerce-ops/src/commerce_ops/application/migration/unified/apply.py",
+    "commerce-ops/tests/test_unified_migration.py",
+    "commerce-ops/tests/test_cli_backup_restore_migration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "product-core/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_unified_migration.py commerce-ops/tests/test_cli_backup_restore_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增至少两个商品、属性键集合互不相同、同一整树 MappingDocument 的回归测试；dry-run 与 apply/report 均 ready，不再因另一商品规则产生 attribute_value_missing。",
+    "每个 ConversionRequest 只收到当前 SourceProductSnapshot.product_json attributes 已存在 legacy_key 的 field_rules/supplementary_rules，排序和输出确定；解析必须复用严格 JSON 合同，不自行宽松解析。",
+    "映射中不存在于整棵 READY 源树任一 attributes 的 field/supplementary 规则必须在统一编排入口整体 fail-closed，并使用稳定、无路径和无正文的受控 reason；直接调用 product_v1.convert_product 的既有缺失属性规则拒绝语义不变。",
+    "不读取正式运行态、不联网、不修改生产写门禁；提交一笔 allowlist commit。"
+  ]
+}
