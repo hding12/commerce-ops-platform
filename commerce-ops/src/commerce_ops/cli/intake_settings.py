@@ -294,15 +294,17 @@ def _read_required_env(
             "commerce-ops credential CLI 写入 secrets 根）",
             env_key=env_key,
         )
-    cleaned = raw.strip()
-    if not cleaned:
+    # strip 只用于“纯空白 = 缺失”判定；绝不剥离后接受首尾空白。
+    if not raw.strip():
         raise _required(
             "缺少商品入库 AI 配置：环境变量值不能为空白"
             "（必须显式设置 INTAKE_AI_BASE_URL / INTAKE_AI_MODEL / "
             "INTAKE_AI_CREDENTIAL_REF）",
             env_key=env_key,
         )
-    return cleaned
+    # 原样返回：首尾空白（raw != raw.strip()）与内部空白/控制字符都由字段清洗器
+    # 按该字段对应 invalid reason（base_url/model/credential_ref）拒绝，不回显值。
+    return raw
 
 
 # ---------------------------------------------------------------------------

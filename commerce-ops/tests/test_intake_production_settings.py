@@ -96,22 +96,47 @@ def test_controlled_prompt_language_and_prohibitions() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_env_settings_valid_values_stripped() -> None:
+def test_resolve_env_settings_valid_values_clean() -> None:
     parsed = s.resolve_intake_env_settings(GOOD_ENV)
     assert parsed.base_url == "https://intake-models.example.invalid/v1"
     assert parsed.model == "proposal-model-01"
     assert parsed.credential_ref == "ai-intake-prod"
-    # 首尾空白被剥离后仍合法
-    padded = {
-        ENV_BASE_URL: "  https://intake-models.example.invalid/v1  ",
-        ENV_MODEL: "  proposal-model-01  ",
-        ENV_REF: "  ai-intake-prod  ",
-    }
-    parsed2 = s.resolve_intake_env_settings(padded)
-    assert parsed2 == parsed
     # repr 不携带任何值
     blob = f"{parsed!r}"
     assert "example.invalid" not in blob and "proposal-model-01" not in blob
+
+
+@pytest.mark.parametrize(
+    "field,pad,reason",
+    [
+        # base_url：首/尾空白（含制表符）一律拒绝，绝不剥离后接受
+        (
+            ENV_BASE_URL,
+            "  https://intake-models.example.invalid/v1  ",
+            s.REASON_BASE_URL_INVALID,
+        ),
+        (ENV_BASE_URL, "\thttps://intake-models.example.invalid/v1", s.REASON_BASE_URL_INVALID),
+        (ENV_BASE_URL, "https://intake-models.example.invalid/v1\t", s.REASON_BASE_URL_INVALID),
+        # model：首/尾空白拒绝
+        (ENV_MODEL, "  proposal-model-01  ", s.REASON_MODEL_INVALID),
+        (ENV_MODEL, "proposal-model-01  ", s.REASON_MODEL_INVALID),
+        # credential_ref：首/尾空白拒绝
+        (ENV_REF, "  ai-intake-prod  ", s.REASON_CREDENTIAL_REF_INVALID),
+        (ENV_REF, "\tai-intake-prod", s.REASON_CREDENTIAL_REF_INVALID),
+    ],
+)
+def test_env_surrounding_whitespace_rejected_with_field_reason(
+    field: str, pad: str, reason: str
+) -> None:
+    """合同：三项 INTAKE_AI_* 拒绝首尾空白（仅以 strip 判纯空白缺失）；任何
+    raw != raw.strip() 均按该字段对应 invalid reason 拒绝且不回显值。"""
+    env = dict(GOOD_ENV)
+    env[field] = pad
+    with pytest.raises(ConfigurationError) as err:
+        s.resolve_intake_env_settings(env)
+    _assert_safe_config_error(err.value, reason, field=field)
+    assert pad not in str(err.value)  # 不回显原值
+    assert pad.strip() not in str(err.value)  # 也不回显剥离后的内容
 
 
 def test_missing_env_each_key_required() -> None:
