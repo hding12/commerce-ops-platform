@@ -595,7 +595,12 @@ def test_fixture_four_step_plan_confirm_hash_idempotency_and_worker_success() ->
             public = data["plan"]["frozen_payload"]
             plan = comp.store.get_plan(plan_id)
             assert plan is not None
-            doc = comp.composer.compose(plan)
+            payloads = comp.composer.compose(plan)
+            # one_listing_with_variations → 无 SKU 归属的单 Listing：整组恰一项，
+            # 其文档即计划冻结清单本身（hash 与既有单 payload 语义逐字节兼容）。
+            assert isinstance(payloads, fixture.ComposedPlanPayloads)
+            assert len(payloads.items) == 1 and payloads.items[0].internal_sku is None
+            doc = payloads.items[0].document
             expected = hashlib.sha256(canonical_json_bytes(doc)).hexdigest()
             assert public["payload_sha256"] == expected
             assert submission["payload"]["payload_sha256"] == expected

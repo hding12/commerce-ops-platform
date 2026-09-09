@@ -94,7 +94,12 @@ from commerce_ops.application.channel.media_preparation import (
     ChannelMediaPreparationStatus,
     ExternalPictureMapping,
 )
-from commerce_ops.application.channel.payload import FrozenPayload
+from commerce_ops.application.channel.payload import (
+    ComposedPlanPayloads,
+    FrozenPayload,
+    ListingPayload,
+    compose_plan_freeze_document,
+)
 from commerce_ops.application.channel.services import (
     CHANNEL_WRITE_OPERATION,
     JOB_TYPE_PUBLISH,
@@ -851,7 +856,7 @@ class FakeCommands:
     # ---- 确认（只冻结 + 创建 Submission/Job；不同步等待渠道） ----
 
     def confirm_plan(
-        self, context: object, *, plan_id: object, payload_document: object,
+        self, context: object, *, plan_id: object, payloads: object,
         at: object | None = None,
     ) -> PlanConfirmResult:
         self._require(context, Capability.CHANNEL_PUBLISH, "channel_publish_required")
@@ -862,30 +867,77 @@ class FakeCommands:
                 "the listing plan does not exist",
                 details={"field": "plan_id", "reason": "not_found"},
             )
+        if not isinstance(payloads, ComposedPlanPayloads):
+            raise InvalidStateError(
+                "payloads must be a ComposedPlanPayloads",
+                details={"field": "payloads", "reason": "invalid_type"},
+            )
         resolved_at = at if isinstance(at, dt.datetime) else self._now()
-        frozen = freeze_payload(
-            payload_document,
+        derived = self._derive_listing_keys(plan)
+        # 整组对齐（任何状态迁移/写入前 fail-closed）：单 Listing 恰好一项且无归属；
+        # one_listing_per_sku 每 member 恰一项、SKU 按 plan.members 顺序精确覆盖。
+        self._align_payloads(plan, payloads.items, derived)
+        # 整组 → 确定性冻结清单（单 Listing 时即文档本身，保持既有 hash 语义）。
+        frozen_manifest = freeze_payload(
+            compose_plan_freeze_document(payloads.items),
             payload_schema_version=plan.schema_version,
             frozen_at=resolved_at,
         )
         if plan.status is ListingPlanStatus.DRAFT:
-            confirmed = plan.confirm(frozen, by=context.actor, at=resolved_at)
+            confirmed = plan.confirm(frozen_manifest, by=context.actor, at=resolved_at)
             self._store.plans[confirmed.plan_id] = confirmed
             plan = confirmed
         elif plan.status is ListingPlanStatus.CONFIRMED:
             if plan.frozen_payload is None \
-                    or plan.frozen_payload.payload_sha256 != frozen.payload_sha256:
+                    or plan.frozen_payload.payload_sha256 != frozen_manifest.payload_sha256:
                 raise ConflictError(
-                    "the plan payload has already been frozen with different content",
-                    details={"field": "payload_document", "reason": "content_drift"},
+                    "the plan payload set has already been frozen with different content",
+                    details={"field": "payloads", "reason": "content_drift"},
                 )
         else:
             raise InvalidStateError(
                 "only draft or confirmed plans may be confirmed",
                 details={"field": "plan", "reason": "plan_not_confirmed"},
             )
-        submissions, jobs = self._persist_confirm(context, plan, at=resolved_at)
+        # 逐 Listing own payload（每个 Submission 独立携带自己的子文档，绝不共享）。
+        own_payloads = tuple(
+            freeze_payload(
+                entry.document,
+                payload_schema_version=plan.schema_version,
+                frozen_at=resolved_at,
+            )
+            for entry in payloads.items
+        )
+        submissions, jobs = self._persist_confirm(
+            context, plan, at=resolved_at, own_payloads=own_payloads,
+        )
         return PlanConfirmResult(plan=plan, submissions=submissions, jobs=jobs)
+
+    def _align_payloads(
+        self,
+        plan: ListingPlan,
+        items: Sequence[ListingPayload],
+        derived: Sequence[tuple[str, PlanMember | None]],
+    ) -> None:
+        """确认层整组对齐校验（镜像真实 Command：与派生 Listing/成员严格对应）。"""
+        if len(items) != len(derived):
+            raise InvalidStateError(
+                "per-listing payloads must align with the derived listings",
+                details={"field": "payloads", "reason": "payload_listing_mismatch"},
+            )
+        if plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
+            if items[0].internal_sku is not None:
+                raise InvalidStateError(
+                    "one_listing_with_variations payload must not carry an internal_sku",
+                    details={"field": "payloads", "reason": "payload_sku_mismatch"},
+                )
+            return
+        for item, member in zip(items, plan.members):
+            if item.internal_sku != member.internal_sku:
+                raise InvalidStateError(
+                    "each payload must be attributed to its member in plan.members order",
+                    details={"field": "payloads", "reason": "payload_sku_mismatch"},
+                )
 
     def _derive_listing_keys(self, plan: ListingPlan) -> tuple[tuple[str, PlanMember | None], ...]:
         token = plan.plan_id
@@ -895,6 +947,7 @@ class FakeCommands:
 
     def _persist_confirm(
         self, context: ExecutionContext, plan: ListingPlan, *, at: dt.datetime,
+        own_payloads: Sequence[FrozenPayload],
     ) -> tuple[tuple[Submission, ...], tuple[Job, ...]]:
         existing_by_listing = {
             row.listing_key: row
@@ -904,7 +957,7 @@ class FakeCommands:
         derived = self._derive_listing_keys(plan)
         submissions: list[Submission] = []
         jobs: list[Job] = []
-        for listing_key, member in derived:
+        for index, (listing_key, member) in enumerate(derived):
             key = (plan.channel_account_key, listing_key)
             listing = self._store.listings.get(key)
             if listing is None:
@@ -939,7 +992,7 @@ class FakeCommands:
                     submission_id=f"sub-{listing_key}",
                     operation=SubmissionOperation.PUBLISH,
                     listing=listing,
-                    payload=plan.frozen_payload,  # type: ignore[arg-type]
+                    payload=own_payloads[index],
                     plan=plan,
                     source_revision_id=plan.source_revision_id,
                     created_at=at,
@@ -1298,13 +1351,54 @@ class FakeChecks:
 
 
 class FakeComposer:
-    """确认时由计划确定性派生正式发布 payload 文档（不含任何内部身份/密钥）。"""
+    """确认时由计划确定性派生**整组 ``ComposedPlanPayloads``**（不含任何内部身份/
+    密钥）。
+
+    ``mode`` 用于注入确认层边界用例：
+    - ``"group"``（默认）：严格返回 ``ComposedPlanPayloads``——单 Listing
+      （``one_listing_with_variations``）无 SKU 归属恰好一项；``one_listing_per_sku``
+      每个 member 一项且 SKU 按 ``plan.members`` 顺序归属；
+    - ``"dict"``：返回旧单文档 dict（模拟不兼容 composer，Web 应 fail-closed）；
+    - ``"bad_count"``：``one_listing_per_sku`` 下返回**错误数量**的整组（漏掉
+      member，模拟整组漂移）；
+    - ``"sku_mismatch"``：``one_listing_per_sku`` 下按**错误 SKU 顺序**归属
+      （模拟跨 SKU 串线，Command 应拒绝）。
+    """
 
     def __init__(self) -> None:
         self.calls: int = 0
+        self.mode: str = "group"
 
-    def compose(self, plan: ListingPlan) -> dict[str, Any]:
+    def compose(self, plan: ListingPlan) -> Any:
         self.calls += 1
+        if self.mode == "dict":
+            return self._single_document(plan)
+        if plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
+            return ComposedPlanPayloads.single(self._single_document(plan))
+        if self.mode == "bad_count":
+            # 漏掉最后一个 member：整组数量 < plan.members（Command 整组对齐失败）。
+            return ComposedPlanPayloads.per_sku(
+                tuple(
+                    (m.internal_sku, self._sku_document(plan, m))
+                    for m in plan.members[:-1]
+                )
+            )
+        if self.mode == "sku_mismatch":
+            # 反序归属：数量一致但 SKU 顺序不按 plan.members（跨 SKU 串线）。
+            return ComposedPlanPayloads.per_sku(
+                tuple(
+                    (m.internal_sku, self._sku_document(plan, m))
+                    for m in reversed(plan.members)
+                )
+            )
+        return ComposedPlanPayloads.per_sku(
+            tuple(
+                (m.internal_sku, self._sku_document(plan, m))
+                for m in plan.members
+            )
+        )
+
+    def _single_document(self, plan: ListingPlan) -> dict[str, Any]:
         return {
             "schema_version": plan.schema_version,
             "plan_id": plan.plan_id,
@@ -1319,6 +1413,18 @@ class FakeComposer:
                 }
                 for member in plan.members
             ],
+        }
+
+    def _sku_document(self, plan: ListingPlan, member: PlanMember) -> dict[str, Any]:
+        return {
+            "schema_version": plan.schema_version,
+            "plan_id": plan.plan_id,
+            "internal_sku": member.internal_sku,
+            "title": plan.content.title,
+            "category_id": plan.content.category_id,
+            "price_clp": member.price_clp,
+            "publish_quantity": member.publish_quantity,
+            "units_per_sale": member.units_per_sale,
         }
 
 
@@ -2548,6 +2654,135 @@ def test_plan_confirm_unknown_action_and_cancel_requires_reason() -> None:
         resp = client.post(plan_action_url(PLAN_DRAFT), json={"action": "confirm", "reason": "x"},
                            headers=harness.write_headers("peter", idem="act-3"))
         assert_error_json(resp, code="invalid_argument", reason="extra_field")
+
+
+def _per_sku_plan(plan_id: str = "pln-per-sku") -> ListingPlan:
+    """合成 ``one_listing_per_sku`` 草稿：双 member（SKU_1 / SKU_2，独立售价）。"""
+    kwargs: dict[str, Any] = {
+        "plan_id": plan_id,
+        "channel": Channel.MERCADO_LIBRE,
+        "channel_account_key": ACCOUNT,
+        "product_key": PRODUCT,
+        "source_revision_id": "rev-0001",
+        "listing_mode": ListingMode.ONE_LISTING_PER_SKU,
+        "members": (_member(SKU_1, price=15990), _member(SKU_2, price=16990)),
+        "content": _content(),
+        "hero_version_refs": ("hero-0001",),
+        "account_config_snapshot": {"listing_type_id": "gold_pro"},
+        "adapter_version": "mercado.adapter.v1",
+        "rules_version": "rules.v3",
+        "schema_version": "mercado.publish.v1",
+        "created_by": "bob",
+        "created_at": _at(10),
+    }
+    base = ListingPlan(**kwargs)  # type: ignore[arg-type]
+    return base.update_draft(at=_at(20))
+
+
+# ---------------------------------------------------------------------------
+# S7-01z 整组 ComposedPlanPayloads 确认（V2 多 Listing per-listing）
+# ---------------------------------------------------------------------------
+
+
+def _publish_confirm(harness: _Harness, actor: str, plan_id: str, idem: str) -> Any:
+    with harness.client(actor) as client:
+        return client.post(
+            plan_action_url(plan_id), json={"action": "confirm"},
+            headers=harness.write_headers(actor, idem=idem),
+        )
+
+
+def test_confirm_per_sku_passes_whole_group_returns_all_submissions_paired_in_member_order() -> None:
+    """``one_listing_per_sku`` 双 member 确认：整组传给 Application，返回全部
+    Submission/Job 的公开投影且按 ``plan.members`` 顺序配对（绝不只保留第一项、
+    绝不把同一 payload 复制给多个 Submission）。"""
+    harness = make_harness()
+    plan = _per_sku_plan()
+    harness.store.plans[plan.plan_id] = plan
+    subs0 = len(harness.store.submissions)
+    jobs0 = len(harness.store.jobs)
+    # 非发布角色（Viewer/Editor）在 composer/Submission/Job 前被稳定拒绝。
+    for actor in ("alice", "bob"):
+        resp = _publish_confirm(harness, actor, plan.plan_id, f"perm-{actor}")
+        assert_error_json(resp, code="forbidden", reason="channel_publish_required")
+        assert harness.composer.calls == 0
+    assert len(harness.store.submissions) == subs0
+    assert len(harness.store.jobs) == jobs0
+
+    resp = _publish_confirm(harness, "peter", plan.plan_id, "psku-1")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["plan"]["status"] == "confirmed"
+    assert harness.composer.calls == 1
+    submissions = data["submissions"]
+    jobs = data["jobs"]
+    assert len(submissions) == 2 and len(jobs) == 2
+    assert len(submissions) == len({row["submission_id"] for row in submissions})
+    # 首项兼容展示字段与数组第一项一致。
+    assert data["submission"] == submissions[0]
+    assert data["job"] == jobs[0]
+    # 结果顺序按 plan.members：SKU_1 的 Listing 在前、SKU_2 在后。
+    expected_keys = (
+        f"lst-{plan.plan_id}-{SKU_1}",
+        f"lst-{plan.plan_id}-{SKU_2}",
+    )
+    assert tuple(row["listing_key"] for row in submissions) == expected_keys
+    # 每个 Job 引用其 Submission，顺序与整组一致（submission_id 序列对齐）。
+    assert tuple(row["submission_id"] for row in jobs) == tuple(
+        row["submission_id"] for row in submissions
+    )
+    # 每个 Submission 独立携带自己的子文档：公开 payload 哈希互不相同（绝不共享）。
+    hashes = [row["payload"]["payload_sha256"] for row in submissions]
+    assert len(set(hashes)) == 2
+    assert len(harness.store.submissions) == subs0 + 2
+    assert len(harness.store.jobs) == jobs0 + 2
+    # 幂等重放（同整组）：同一批身份，不产生第二个 Submission/Job。
+    replay = _publish_confirm(harness, "peter", plan.plan_id, "psku-1")
+    assert replay.status_code == 200, replay.text
+    data2 = replay.json()["data"]
+    assert [row["submission_id"] for row in data2["submissions"]] == [
+        row["submission_id"] for row in submissions
+    ]
+    assert [row["job_id"] for row in data2["jobs"]] == [row["job_id"] for row in jobs]
+    assert len(harness.store.submissions) == subs0 + 2
+    assert len(harness.store.jobs) == jobs0 + 2
+
+
+def test_confirm_composer_returning_legacy_dict_fails_closed_no_job() -> None:
+    """composer 返回旧单文档 dict（不兼容）→ Web 在调用时 fail-closed：稳定拒绝、
+    不隐式转换；计划保持草稿、不创建 Submission/Job。"""
+    harness = make_harness()
+    harness.composer.mode = "dict"
+    subs0 = len(harness.store.submissions)
+    jobs0 = len(harness.store.jobs)
+    resp = _publish_confirm(harness, "peter", PLAN_DRAFT, "dict-1")
+    assert_error_json(resp, code="invalid_state", reason="service_result_invalid")
+    assert harness.composer.calls == 1
+    assert harness.store.plans[PLAN_DRAFT].status is ListingPlanStatus.DRAFT
+    assert len(harness.store.submissions) == subs0
+    assert len(harness.store.jobs) == jobs0
+    with harness.client("peter") as client:
+        plan = client.get(plan_url(PLAN_DRAFT)).json()["data"]["plan"]
+    assert plan["status"] == "draft"
+
+
+def test_confirm_per_sku_whole_group_drift_fails_closed_no_job() -> None:
+    """整组漂移/不匹配（数量缺失或 SKU 顺序串线）→ Command fail-closed：计划不
+    确认、不产生任何 Submission/Job。"""
+    for mode, reason in (("bad_count", "payload_listing_mismatch"),
+                         ("sku_mismatch", "payload_sku_mismatch")):
+        harness = make_harness()
+        plan = _per_sku_plan()
+        harness.store.plans[plan.plan_id] = plan
+        harness.composer.mode = mode
+        subs0 = len(harness.store.submissions)
+        jobs0 = len(harness.store.jobs)
+        resp = _publish_confirm(harness, "peter", plan.plan_id, f"drift-{mode}")
+        assert_error_json(resp, code="invalid_state", reason=reason)
+        assert harness.composer.calls == 1
+        assert harness.store.plans[plan.plan_id].status is ListingPlanStatus.DRAFT
+        assert len(harness.store.submissions) == subs0
+        assert len(harness.store.jobs) == jobs0
 
 
 # ---------------------------------------------------------------------------

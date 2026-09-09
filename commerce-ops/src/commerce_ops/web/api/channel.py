@@ -95,8 +95,10 @@ docstring）：
   语义；失败携带旧 snapshot 时 ``snapshot_is_stale``，从不伪装实时）。
 - ``catalog``（``ChannelCatalogService``）：官方类目候选/属性 Schema 实时查询。
 - ``ai``（``ChannelAiSuggestionService``）：类目搜索词 AI 建议（文本 only）。
-- ``payload_composer``（``PlanPayloadComposer``）：确认时由计划确定性派生正式发布
-  payload 文档（schema 版本 = 计划 schema 版本；失败 → 稳定错误，不回显内容）。
+- ``payload_composer``（``PlanPayloadComposer``）：确认时由计划确定性派生**整组
+  ``ComposedPlanPayloads``**（逐 Listing payload；schema 版本 = 计划 schema
+  版本；失败 → 稳定错误，不回显内容）。Web 只传整组、不做单文档隐式兼容：多成员
+  ``one_listing_per_sku`` 的计划能确认并完整返回各自 Submission/Job。
 - ``media_preparation``（``ChannelMediaPreparationService``，S7-01o）：渠道图片
   准备编排服务最小消费面（``inspect(plan)`` / ``prepare(plan)``）。GET 计划 / 确认
   硬门禁只调用只读 ``inspect``；``POST .../media/actions`` 才是显式上传入口
@@ -139,6 +141,7 @@ from commerce_ops.application.channel import (
     ChannelFailureKind,
     ChannelListing,
     ChannelPriceRecord,
+    ComposedPlanPayloads,
     Job,
     ListingContent,
     ListingPlan,
@@ -749,10 +752,12 @@ class ChannelCommandProtocol(Protocol):
         """克隆已确认/价格阻断计划为新草稿（``channel.publish``）。"""
 
     def confirm_plan(
-        self, context: object, *, plan_id: object, payload_document: object,
+        self, context: object, *, plan_id: object, payloads: object,
         at: object | None = None,
     ) -> object:
-        """确认并冻结 payload、创建持久化 Submission + Job（``channel.publish``）。"""
+        """确认并冻结**整组逐 Listing payload**（``ComposedPlanPayloads``）、创建
+        持久化 Submission + Job（``channel.publish``；本 Web 面只传整组，绝不把
+        单文档复制给多 Listing——模式/成员对齐由 Command 权威判定）。"""
 
     def cancel_plan(
         self, context: object, *, plan_id: object, reason: object,
@@ -876,16 +881,18 @@ class ChannelAiSuggestionService(Protocol):
 
 @runtime_checkable
 class PlanPayloadComposer(Protocol):
-    """确认时的正式发布 payload 编译器（真实对象：组合提供的计划 → 渠道 payload
-    映射，按 ``plan.schema_version`` 输出严格 JSON 安全文档）。
+    """确认时的正式发布 payload 编译器（真实对象：组合提供的计划 → **整组逐
+    Listing** 渠道 payload 映射，按 ``plan.schema_version`` / ``plan.listing_mode``
+    输出严格 JSON 安全文档）。
 
-    ``compose`` 输入已校验的计划（冻结字段）；输出文档只含
-    dict（键 str）/list/str/int/bool/None，随后由 Command 服务严格 canonical
-    冻结。任何无法编译的失败必须抛稳定 ``CommerceOpsError``（不回显计划内容）。
+    ``compose`` 输入已校验的计划（冻结字段）；**必须**返回 ``ComposedPlanPayloads``
+    —— ``one_listing_with_variations`` 恰好一项且无 SKU 归属；``one_listing_per_sku``
+    每个 ``plan.members`` 恰一项、SKU 精确覆盖且按 ``plan.members`` 顺序。任何
+    无法编译的失败必须抛稳定 ``CommerceOpsError``（不回显计划内容）。
     """
 
-    def compose(self, plan: ListingPlan) -> dict[str, Any]:
-        """从计划确定性派生正式发布 payload 文档。"""
+    def compose(self, plan: ListingPlan) -> ComposedPlanPayloads:
+        """从计划确定性派生整组逐 Listing 正式发布 payload。"""
 
 
 @runtime_checkable
@@ -1808,11 +1815,12 @@ def _execute_plan_action(
         raise _invalid("reason", _REASON_EXTRA_FIELD, _MSG_ACTION_EXTRA)
     # action == confirm：**S7-01o 媒体硬门禁**（任何 compose/Submission/Job 之前
     # inspect 恰一次；非 READY → ``media_not_ready`` 阻断、绝不隐式上传）→ 只读
-    # 校验（把最新校验行持久化到草稿）→ 由计划确定性派生 payload → 冻结并创建
-    # 持久化 Submission + Job。**不做任何渠道写、不同步等待渠道**（Worker 异步
-    # 领取执行；重复确认幂等由 Command 保证）。校验未通过时计划保持草稿，错误
-    # ``checks_failed`` 与草稿上的校验行（含「库存不足」等安全消息）供页面复查
-    # 展示。
+    # 校验（把最新校验行持久化到草稿）→ composer ``compose(plan)`` 恰一次派生
+    # **整组** ``ComposedPlanPayloads``（composer 输出类型 fail-closed）→ 把整组
+    # 交给 Command 冻结并创建持久化 Submission + Job。**不做任何渠道写、不同步
+    # 等待渠道**（Worker 异步领取执行；重复确认幂等由 Command 保证）。校验未通过
+    # 时计划保持草稿，错误 ``checks_failed`` 与草稿上的校验行（含「库存不足」等
+    # 安全消息）供页面复查展示。
     plan = query_service.get_plan(ctx, plan_id)
     _require_media_ready(media_service, plan)
     if plan.status is ListingPlanStatus.DRAFT:
@@ -1823,9 +1831,13 @@ def _execute_plan_action(
             ctx, plan_id=plan_id, validation=validation,
         )
         plan = query_service.get_plan(ctx, plan_id)  # 以持久化后的计划继续
-    payload_document = payload_composer.compose(plan)
+    payloads = payload_composer.compose(plan)
+    # 整组 fail-closed：composer 若返回 dict/错误类型（旧单文档 / 自定义坏类型），
+    # **不提供隐式兼容转换**——直接稳定拒绝，计划不确认、不创建任何 Submission/Job。
+    if not isinstance(payloads, ComposedPlanPayloads):
+        raise _invalid_state()
     result = command_service.confirm_plan(
-        ctx, plan_id=plan_id, payload_document=payload_document,
+        ctx, plan_id=plan_id, payloads=payloads,
     )
     plan_result = getattr(result, "plan", None)
     submissions = getattr(result, "submissions", None)

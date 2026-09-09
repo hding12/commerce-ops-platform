@@ -85,6 +85,7 @@ from commerce_ops.application.channel import (  # noqa: E402
     ChannelAccountStatus,
     ChannelListing,
     ChannelPriceRecord,
+    ComposedPlanPayloads,
     ListingContent,
     ListingLifecycleStatus,
     ListingMode,
@@ -607,14 +608,32 @@ class FixturePayloadComposer:
     只从计划**显式字段**派生正式发布文档（content title/category/description +
     member price/publish_quantity/units_per_sale/internal_sku）；**不**从
     ``variant_key`` 猜测颜色 / 尺码 / 图片映射，也不携带任何内部身份或凭证内容。
+
+    严格返回 ``ComposedPlanPayloads``（V2 整组逐 Listing payload）：
+    ``one_listing_with_variations`` → 无 SKU 归属的恰好一项（单 Listing，保持既有
+    冻结 hash 语义不变）；``one_listing_per_sku`` → 每个 member 恰一项、SKU 按
+    ``plan.members`` 顺序归属。
     """
 
-    def compose(self, plan: ListingPlan) -> dict[str, Any]:
+    def compose(self, plan: ListingPlan) -> ComposedPlanPayloads:
         if not isinstance(plan, ListingPlan):
             raise InvalidArgumentError(
                 "plan must be a ListingPlan",
                 details={"field": "plan", "reason": "invalid_plan"},
             )
+        if plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
+            return ComposedPlanPayloads.single(self._single_document(plan))
+        return ComposedPlanPayloads.per_sku(
+            tuple(
+                (member.internal_sku, self._sku_document(plan, member))
+                for member in plan.members
+            )
+        )
+
+    def _single_document(self, plan: ListingPlan) -> dict[str, Any]:
+        """单 Listing（one_listing_with_variations）：整计划一个 Listing 携带全部
+        member 变体。保持既有 fixture 派生文档逐字节不变（单 Listing 冻结 hash
+        语义不变）。"""
         return {
             "schema_version": plan.schema_version,
             "title": plan.content.title,
@@ -629,6 +648,20 @@ class FixturePayloadComposer:
                 }
                 for member in plan.members
             ],
+        }
+
+    def _sku_document(self, plan: ListingPlan, member: PlanMember) -> dict[str, Any]:
+        """one_listing_per_sku：每 member 独立的单 SKU 发布文档（SKU 归属使各组
+        payload 内容互不相同、冻结 hash 各异）。"""
+        return {
+            "schema_version": plan.schema_version,
+            "title": plan.content.title,
+            "category_id": plan.content.category_id,
+            "description": plan.content.description,
+            "internal_sku": member.internal_sku,
+            "price_clp": member.price_clp,
+            "publish_quantity": member.publish_quantity,
+            "units_per_sale": member.units_per_sale,
         }
 
 
