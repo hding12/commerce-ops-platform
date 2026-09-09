@@ -1,0 +1,25 @@
+{
+  "task_id": "2026-09-09-v2-s7-05a3-cli-enable-registration-baseline",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-05a3-cli-enable-registration-baseline",
+  "objective": "更新统一 CLI 根帮助测试，使已正式接线的 system enable-writes 被视为允许且必须存在的 Admin 人工命令，同时继续拒绝任何旧布尔真值或危险调试入口。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_cli_default_registration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "workspace/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_cli_default_registration.py commerce-ops/tests/test_cli_system.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "根帮助明确包含 system 命令的 enable-writes 能力，不再断言其被禁止；测试仍禁止 maintenance_complete、schema_current 等调用者提供的布尔门禁参数或未授权命令。",
+    "只修改单个测试文件，定向测试通过。"
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "task_id": "2026-09-09-v2-s7-05a2-schema17-target-guard",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-05a2-schema17-target-guard",
+  "objective": "修复 product_v1 迁移目标守卫对 schema 17 新增 write_authorization 表的精确识别，使空的新 schema 17 目标可迁移、存在活动授权行的目标仍按非空业务状态拒绝，并恢复统一迁移链路。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/tests/test_unified_migration.py",
+    "workspace/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_product_v1_migration_target_guard.py commerce-ops/tests/test_unified_migration.py commerce-ops/tests/test_product_v1_migration_apply_integration.py commerce-ops/tests/test_cli_maintenance_composition.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "目标守卫的精确当前表集合包含 write_authorization；schema 17 仅含空授权表时仍为可接受新空目标或匹配 continuation。",
+    "write_authorization 存在活动行时视为不可迁移的业务/授权状态并 fail-closed，不能因加入表集合而放宽非空目标保护。",
+    "统一迁移、apply 集成和默认维护 CLI 的现有测试恢复通过，不修改这些上层测试来掩盖生产适配缺口。"
+  ]
+}

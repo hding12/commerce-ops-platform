@@ -1,0 +1,28 @@
+{
+  "task_id": "2026-09-09-v2-s7-05a1-schema17-test-baselines",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-05a1-schema17-test-baselines",
+  "objective": "更新 schema 17 追加后过时的 SQLite 迁移测试基线，不改生产代码；保留各历史迁移增量测试的原始意图，并增加/保留 write_authorization 表的精确断言。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_sqlite_database.py",
+    "commerce-ops/tests/test_user_accounts.py",
+    "commerce-ops/tests/test_channel_media_schema.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "workspace/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_sqlite_database.py commerce-ops/tests/test_user_accounts.py commerce-ops/tests/test_channel_media_schema.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只更新 schema 17 追加造成的迁移尾版本、迁移序列、表集合和升级路径预期，不弱化 checksum drift、事务回滚、并发幂等或未知高版本 fail-closed 断言。",
+    "测试明确识别 migration 17 write_authorization，历史迁移测试仍验证其命名阶段的增量语义，同时完整升级预期到当前尾版本。",
+    "三文件定向测试全通过，且无生产源码、运行态或敏感路径修改。"
+  ]
+}
