@@ -1,0 +1,29 @@
+{
+  "task_id": "2026-09-09-v2-s7-01ae2-bootstrap-test-baseline",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01ae2-bootstrap-test-baseline",
+  "objective": "对齐 S7-01ae 合并后的两份旧 bootstrap 测试基线：删除对已废弃 web_group_blockers/blockers details 的断言，并按当前事实断言 media/inventory 均默认装配、require_all_groups 缺组仅为 intake/channel；不得修改生产代码。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_cli_bootstrap.py",
+    "commerce-ops/tests/test_cli_bootstrap_media.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/**",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src/src commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_cli_bootstrap.py commerce-ops/tests/test_cli_bootstrap_media.py commerce-ops/tests/test_cli_bootstrap_inventory.py commerce-ops/tests/test_cli_web_serve.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "仅修改两份允许测试文件，不恢复 web_group_blockers，不修改生产代码。",
+    "默认 web_dependencies 的缺组只包含 intake_services/channel_services；错误 details 不再要求 blockers。",
+    "require_all_groups=False 时 media 与 inventory 都断言为真实默认 bundle，未注入 intake/channel 保持 None。",
+    "定向组合测试全绿，测试使用临时数据根且不启动真实 uvicorn、不读取正式运行态或 secrets。"
+  ]
+}
