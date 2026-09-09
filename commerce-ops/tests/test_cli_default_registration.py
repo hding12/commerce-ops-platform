@@ -2,8 +2,11 @@
 
 覆盖：默认 ``main()`` 的 Registrar 只注册已实现的
 ``credential / system / user / deploy / backup / restore / migration / web / worker``
-九个叶命令（S7-01v 起含 ``web``、S7-01af 起含 ``worker``；绝不注册
-``system enable-writes``）；帮助 / 版本零 env / 文件 / 网络副作用；命令上下文
+九个顶层叶命令（S7-01v 起含 ``web``、S7-01af 起含 ``worker``）；``system`` 子树
+自 S7-05A 起接线唯一 Admin 人工写叶 ``system enable-writes``（证据驱动授权，
+只接受受控 final-gate bundle / source-root / reason，**不接受调用方提供的
+migration_complete / schema_current 等布尔门禁真值**）；帮助 / 版本零
+env / 文件 / 网络副作用；命令上下文
 惰性构造（导入、帮助、根帮助不解析 env，只有实际执行叶命令才构造）；
 未接线服务 fail-closed（``dependency_unavailable`` → 3，零写运行态）；注入 fake
 上下文 / 服务时默认组合可分派且不执行任何生产写、服务管理与正式迁移；显式传入
@@ -41,6 +44,22 @@ from commerce_ops.cli.user import UserCommandContext
 
 FROZEN_COMMANDS = ("backup", "credential", "deploy", "migration", "restore", "system", "user", "web", "worker")
 
+#: 旧/危险接口的调用方布尔门禁真值参数名（``system enable-writes`` 的证据驱动
+#: 授权拒绝这类参数，见 ``application.system.write_authorization``；``schema_current``
+#: / ``migration_complete`` 等为 WriteGate 前置事实）。这些 token（及 CLI 连字符
+#: 拼写）绝不作为命令或能力暴露于根帮助——出现即代表回归到可被伪造授权的布尔
+#: 门禁形态或未授权调试入口。
+_FORBIDDEN_BOOL_GATE_TOKENS = (
+    "maintenance_complete",
+    "migration_complete",
+    "schema_current",
+    "data_root_verified",
+    "write_lock_verified",
+    "maintenance-complete",
+    "migration-complete",
+    "schema-current",
+)
+
 _ENV_DATA_ROOT = "COMMERCE_OPS_DATA_ROOT"
 _ENV_SECRETS_ROOT = "COMMERCE_OPS_SECRETS_ROOT"
 _ENV_DEPLOY_PREFIX = "COMMERCE_OPS_DEPLOY_PREFIX"
@@ -62,7 +81,8 @@ def _sentinel_env(root: Path) -> dict[str, str]:
 
 
 # --------------------------------------------------------------------------- #
-# 默认注册集合（含 web/worker；不含 enable-writes）
+# 默认注册集合（含 web/worker；system 子树含 S7-05A enable-writes Admin 写叶；
+# 顶层无独立 enable-writes 命令）
 # --------------------------------------------------------------------------- #
 
 
@@ -71,12 +91,21 @@ def test_default_command_names_frozen() -> None:
     assert len(DEFAULT_COMMAND_NAMES) == len(set(DEFAULT_COMMAND_NAMES))
 
 
-def test_register_default_commands_wires_exactly_frozen_set() -> None:
+def test_register_default_commands_wires_exactly_frozen_set(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     registrar = register_default_commands(Registrar())
     assert [command.name for command in registrar.commands] == list(FROZEN_COMMANDS)
-    # S7-01af：worker 进程叶已注册；enable-writes 叶绝不注册
+    # S7-01af：worker 进程叶已注册。enable-writes 不是独立顶层命令（顶层只含
+    # FROZEN 九叶），而是 S7-05A 已接线的 ``system`` Admin 写叶——作为**允许且
+    # 必须存在**的人工授权命令须经 system 子树可达。未授权/危险调试命令则由
+    # 顶层命令集与 FROZEN 严格相等排除。
     assert "worker" in [command.name for command in registrar.commands]
+    assert "system" in [command.name for command in registrar.commands]
     assert "enable-writes" not in [command.name for command in registrar.commands]
+    # 命令面可达：system enable-writes --help 退出 0（叶已注册），零副作用。
+    assert main(["system", "enable-writes", "--help"]) == 0
+    capsys.readouterr()
 
 
 def test_default_worker_binds_frozen_worker_command() -> None:
@@ -120,11 +149,17 @@ def test_default_root_help_lists_commands_and_no_forbidden(
     out = capsys.readouterr().out
     for name in FROZEN_COMMANDS:
         assert name in out
-    # S7-01af：worker 进程叶已注册；enable-writes 叶绝不出现。
     assert "web" in out
     assert "worker" in out
-    assert "enable-writes" not in out
+    # S7-05A：system enable-writes 是允许且必须存在的 Admin 人工授权命令。根帮助
+    # 在 system 行的能力描述里明确体现（status / doctor / enable-writes），不再
+    # 把 enable-writes 视为被禁止的条目。
+    assert "system" in out
+    assert "enable-writes" in out
     assert "usage: commerce-ops" in out
+    # 仍拒绝旧布尔门禁真值 / 危险调试入口：下列 token 绝不作为命令或能力出现。
+    for token in _FORBIDDEN_BOOL_GATE_TOKENS:
+        assert token not in out
 
 
 def test_default_help_and_version_do_not_touch_env_or_fs(
