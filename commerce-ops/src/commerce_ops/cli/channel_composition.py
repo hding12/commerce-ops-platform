@@ -58,7 +58,8 @@
   ``credential_resolver``（缺省统一 ``FileCredentialResolver``）、
   ``mercado_transport``（缺省 Mercado 冻结默认真实 transport）、``ai_transport``
   （缺省 AI 侧真实 urllib transport）、``clock``（缺省 ``bootstrap.SystemClock``）
-  与 ``upload_id_factory``（缺省模块内确定性默认）为可选注入 seam（keyword-only）。
+  与 ``upload_id_factory``（缺省模块内默认：可读前缀/时间 + uuid4 唯一后缀，见
+  ``default_upload_id_factory``）为可选注入 seam（keyword-only）。
 - **零副作用纪律**：构造只做对象装配与窄校验；不读取 secrets_root / 环境变量 /
   媒体、不创建目录或文件、不启动线程、不调用任何 Repository 写方法、不 bypass
   ``MAINTENANCE_READ_ONLY``（写面门禁由注入服务在请求时经真实
@@ -78,13 +79,15 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable
+from uuid import uuid4
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型标注（future annotations 下不求值）
     from commerce_ops.cli.bootstrap import Runtime
     from commerce_ops.web.api import ChannelApiServices
 
-#: upload_id / run_id 默认工厂的确定性前缀 + 时间格式（token 字符集限定；
-#: 微秒级时钟下逐次 claim 唯一；与既有渠道 token 规则同形）。
+#: upload_id / run_id 默认工厂的可读前缀 + 时间格式（token 字符集限定）。
+#: 唯一性由每次追加的 ``uuid4().hex`` 后缀**独立保证**（不依赖时钟精度：同一
+#: ``now`` / 同一微秒并发调用也不会碰撞）；时间部分只作可读/运维线索。
 _UPLOAD_ID_PREFIX = "ch-up-"
 _RUN_ID_PREFIX = "ch-ai-"
 _TIMESTAMP_FORMAT = "%Y%m%d%H%M%S%f"
@@ -185,11 +188,13 @@ def _require_profile(value: object) -> None:
 
 
 def default_upload_id_factory(now: object) -> str:
-    """默认媒体上传 ``upload_id`` 工厂：``ch-up-<UTC 微秒时间戳>``。
+    """默认媒体上传 ``upload_id`` 工厂：``ch-up-<UTC 微秒时间戳>-<uuid4 hex>``。
 
-    接收注入时钟的读取值（tz-aware datetime）；输出满足不透明 token 形状（
-    ``^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$``）且在同一微秒粒度下唯一（Repository
-    claim 幂等与 ``upload_id`` 主键冲突语义见该实现）。``now`` 形状违约（无
+    接收注入时钟的读取值（tz-aware datetime）作为可读前缀/时间；**每次调用追加
+    独立 ``uuid4().hex`` 后缀**，因此即使同一 ``now`` 连续/并发调用也互不碰撞
+    （Repository ``claim`` 以 ``upload_id`` 为主键，重复即冲突；唯一性不依赖时钟
+    精度或随机碰撞重试）。输出满足不透明 token 形状
+    （``^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$``）。``now`` 形状违约（无
     ``strftime``）→ 稳定 ``InvalidArgumentError``（不回显输入值）。
     """
     from commerce_ops.application.contracts.errors import InvalidArgumentError
@@ -201,14 +206,17 @@ def default_upload_id_factory(now: object) -> str:
             details={"field": "upload_id_factory", "reason": "invalid_type"},
         )
     stamp = formatter(_TIMESTAMP_FORMAT)
-    return f"{_UPLOAD_ID_PREFIX}{stamp}"
+    return f"{_UPLOAD_ID_PREFIX}{stamp}-{uuid4().hex}"
 
 
-def _default_run_id_factory(now: object) -> str:
-    """AI 建议默认 ``run_id`` 工厂：``ch-ai-<UTC 微秒时间戳>``（每次调用恰一次）。
+def default_run_id_factory(now: object) -> str:
+    """AI 建议默认 ``run_id`` 工厂：``ch-ai-<UTC 微秒时间戳>-<uuid4 hex>``。
 
-    输出为合法 run_id token（字母/数字/``-``/``_``，无空白），与
-    ``ChannelAiSuggestionService`` 的注入面约定一致。
+    每次调用恰一次；可读前缀/时间 + **独立 ``uuid4().hex`` 后缀**保证同一 ``now``
+    重复/并发调用也互不碰撞（run_id 是 ``AiRunRequest`` 身份，不应跨调用复用）。
+    输出为合法 run_id token（字母/数字/``-``/``_``，无空白；同不透明 token 规则），
+    与 ``ChannelAiSuggestionService`` 的注入面约定一致。``now`` 形状违约（无
+    ``strftime``）→ 稳定 ``InvalidArgumentError``（不回显输入值）。
     """
     from commerce_ops.application.contracts.errors import InvalidArgumentError
 
@@ -219,7 +227,7 @@ def _default_run_id_factory(now: object) -> str:
             details={"field": "run_id_factory", "reason": "invalid_type"},
         )
     stamp = formatter(_TIMESTAMP_FORMAT)
-    return f"{_RUN_ID_PREFIX}{stamp}"
+    return f"{_RUN_ID_PREFIX}{stamp}-{uuid4().hex}"
 
 
 # ---------------------------------------------------------------------------
@@ -476,7 +484,7 @@ def build_channel_api_services(
     - ``mercado_transport`` / ``ai_transport``：可选 transport 注入（缺省 = 各自
       真实 urllib 传输，构造零网络）；``clock``：可选 tz-aware 时钟（缺省
       ``bootstrap.SystemClock``）；``upload_id_factory``：可选 upload_id 工厂
-      （缺省模块内确定性默认）。
+      （缺省 ``default_upload_id_factory``：可读前缀/时间 + uuid4 唯一后缀）。
     - 双渠道 Adapter 注册表经 ``cli.worker_composition.build_channel_adapters``
       取得（单一来源；Mercado 真实 Adapter/Bridge、Paris 同一 resolver 注入的
       ``ParisAccountRouter``）。
@@ -575,7 +583,7 @@ def build_channel_api_services(
             resolver=resolver,
             profile=ai_profile,
             ai_transport=ai_transport,
-            run_id_factory=_default_run_id_factory,
+            run_id_factory=default_run_id_factory,
             clock_now=clock_now,
         )
 
@@ -668,5 +676,6 @@ def _validate_bundle(bundle: "ChannelApiServices") -> None:
 
 __all__ = [
     "build_channel_api_services",
+    "default_run_id_factory",
     "default_upload_id_factory",
 ]

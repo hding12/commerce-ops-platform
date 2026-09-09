@@ -72,6 +72,7 @@ from commerce_ops.application.channel.accounts import ChannelAccount
 from commerce_ops.application.contracts.context import ExecutionContext, Source
 from commerce_ops.cli.channel_composition import (
     build_channel_api_services,
+    default_run_id_factory,
     default_upload_id_factory,
 )
 from commerce_ops.config import RuntimeConfig
@@ -282,6 +283,7 @@ def test_channel_composition_import_is_side_effect_free(tmp_path) -> None:
         " assert threading.active_count() == 1, 'thread started on import';"
         " assert callable(module.build_channel_api_services);"
         " assert callable(module.default_upload_id_factory);"
+        " assert callable(module.default_run_id_factory);"
         " assert 'commerce_ops.cli.bootstrap' not in sys.modules;"
         " assert 'commerce_ops.cli.worker_composition' not in sys.modules;"
         " assert 'commerce_ops.web' not in sys.modules;"
@@ -911,13 +913,45 @@ def test_media_prepare_fails_closed_before_any_upload_side_effect(tmp_path) -> N
 
 
 def test_default_upload_id_factory_is_unique_and_token_shaped() -> None:
-    """默认 upload_id 工厂：输出满足既有不透明 token 规则且在微秒粒度下唯一。"""
-    base = _dt.datetime(2026, 1, 1, tzinfo=timezone.utc)
-    ids = {
-        default_upload_id_factory(base + _dt.timedelta(microseconds=step))
-        for step in range(2000)
-    }
-    assert len(ids) == 2000  # 唯一
-    for value in ids:
+    """默认 upload_id 工厂：**同一 ``now``** 连续/重复调用也唯一（uuid4 后缀独立
+    保证，不依赖时钟精度、不 sleep、不随机碰撞重试）；每个值满足既有不透明 token
+    规则且带可读前缀/时间 + 32 位 hex 唯一后缀。"""
+    fixed = _dt.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    first = default_upload_id_factory(fixed)
+    second = default_upload_id_factory(fixed)
+    assert first != second  # 同一 now 两次调用 → 不同合法 ID（确定性反例）
+    many = {default_upload_id_factory(fixed) for _ in range(2000)}
+    assert len(many) == 2000  # 同一 now 批量调用全唯一（无碰撞重试）
+    for value in (first, second, *many):
         assert _OPAQUE_TOKEN_RE.fullmatch(value) is not None
         assert value.startswith("ch-up-")
+        _assert_factory_token_shape(value, prefix="ch-up-")
+
+
+def test_default_run_id_factory_is_unique_and_token_shaped() -> None:
+    """默认 run_id 工厂：同一 ``now`` 连续调用也唯一且每次合法（可读前缀/时间 +
+    uuid4 后缀）；输出为 AI run_id 合法 token（无空白）。"""
+    fixed = _dt.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    first = default_run_id_factory(fixed)
+    second = default_run_id_factory(fixed)
+    assert first != second
+    many = {default_run_id_factory(fixed) for _ in range(2000)}
+    assert len(many) == 2000
+    for value in (first, second, *many):
+        assert _OPAQUE_TOKEN_RE.fullmatch(value) is not None
+        assert " " not in value
+        assert value.startswith("ch-ai-")
+        _assert_factory_token_shape(value, prefix="ch-ai-")
+
+
+def _assert_factory_token_shape(value: str, *, prefix: str) -> None:
+    """校验工厂输出形状：前缀 + 20 位 UTC 时间戳 + ``-`` + 32 位小写 hex。
+
+    只做结构断言（不回显/固定任何随机值），锁定可读时间与 uuid4 后缀同时存在。
+    """
+    tail = value[len(prefix):]
+    timestamp, separator, suffix = tail.rpartition("-")
+    assert separator == "-"
+    assert len(timestamp) == 20 and timestamp.isdigit()
+    assert len(suffix) == 32
+    int(suffix, 16)  # 32 位 hex（值不回显）
