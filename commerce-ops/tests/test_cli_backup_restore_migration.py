@@ -664,6 +664,86 @@ class TestMigrationDryRunReal:
         # 输出仍是单行 canonical（错误结果也走 JSON，路径不泄漏）。
         assert str(base) not in json.dumps(payload)
 
+    def test_dry_run_heterogeneous_media_ready_and_out_of_tree_fails_closed(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """S7-04 媒体作用域：两个商品互不相同媒体 SHA、同一整树 MappingDocument
+        时 dry-run ready（另一商品 metadata 不误判）；映射声明源树不存在的媒体时
+        整体 fail-closed（不静默吞掉）。"""
+        from commerce_ops.application.migration.product_v1.conversion import (
+            MediaMetadataFact,
+        )
+        from commerce_ops.application.migration.unified import MappingDocument
+        from test_product_v1_migration_apply_service import (
+            _sha256,
+            conversion_config,
+            write_two_products,
+        )
+
+        base = _real(tmp_path)
+        source = base / "source-products"
+        source.mkdir(parents=True, exist_ok=True)
+        write_two_products(source)
+        # chal-azul-002 媒体字节不同 → 与 chal-azul-001 的 SHA 互不相交。
+        pdir = source / "chal-azul-002"
+        for rel in ("media/raw/a1.png", "media/raw/a2.png", "media/raw/a3.png"):
+            (pdir / rel).write_bytes(b"z" + (pdir / rel).read_bytes())
+
+        def facts() -> tuple[MediaMetadataFact, ...]:
+            out: list[MediaMetadataFact] = []
+            for key in ("chal-azul-001", "chal-azul-002"):
+                qdir = source / key
+                for rel in ("media/raw/a1.png", "media/raw/a2.png", "media/raw/a3.png"):
+                    out.append(
+                        MediaMetadataFact(
+                            sha256=_sha256((qdir / rel).read_bytes()),
+                            image_format="png",
+                            width=1200,
+                            height=1600,
+                        )
+                    )
+            return tuple(out)
+
+        tree_mapping = MappingDocument(**conversion_config(media_metadata=facts()))
+        mapping_path = _write_mapping(
+            base,
+            json.dumps(
+                tree_mapping.to_jsonable(), ensure_ascii=False, sort_keys=True
+            ).encode("utf-8"),
+        )
+        code = main(_dry_run_argv(source, base / "hint", mapping_path),
+                    registrar=_migration_registrar())
+        assert code == EXIT_OK
+        payload = _stdout_json(capsys)
+        assert payload["status"] == "ready"
+        assert payload["ready_count"] == 2
+        assert "media_evidence_unknown_file" not in json.dumps(payload)
+
+        # 同一整树映射 + 一个源树中不存在的媒体声明 → 编排入口整体 fail-closed。
+        stray = MediaMetadataFact(
+            sha256=_sha256(b"stray-cli-media-not-in-tree"),
+            image_format="png",
+            width=1,
+            height=1,
+        )
+        stray_mapping = MappingDocument(
+            **conversion_config(media_metadata=facts() + (stray,))
+        )
+        stray_path = _write_mapping(
+            base,
+            json.dumps(
+                stray_mapping.to_jsonable(), ensure_ascii=False, sort_keys=True
+            ).encode("utf-8"),
+        )
+        code = main(_dry_run_argv(source, base / "hint", stray_path),
+                    registrar=_migration_registrar())
+        assert code == EXIT_ERROR
+        payload = _stdout_json(capsys)
+        assert payload["code"] == "invalid_argument"
+        assert payload["reason"] == "media_metadata_out_of_tree"
+        assert str(base) not in json.dumps(payload)
+        assert "source-products" not in json.dumps(payload)
+
 
 # ---------------------------------------------------------------------------
 # migration：apply / verify / report

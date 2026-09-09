@@ -31,6 +31,7 @@ from .contracts import (
     MappingDocument,
     REASON_PLAN_HASH_MISMATCH,
     REASON_SOURCE_HASH_CHANGED,
+    require_media_metadata_in_tree,
 )
 from .report import (
     DryRunReport,
@@ -139,9 +140,11 @@ def _product_status_rows(
     ready_count = 0
     for record in report.products:
         if record.status is ProductMigrationStatus.READY:
+            assert record.snapshot is not None
             conversion = convert_product(
                 ConversionRequest(
-                    snapshot=record.snapshot, **mapping.conversion_config()
+                    snapshot=record.snapshot,
+                    **mapping.conversion_config_for_snapshot(record.snapshot),
                 )
             )
             if conversion.status is ConversionStatus.READY:
@@ -187,7 +190,10 @@ def _conversion_plan_sha256_ready(
         if record.status is not ProductMigrationStatus.READY:
             continue
         conversion = convert_product(
-            ConversionRequest(snapshot=record.snapshot, **mapping.conversion_config())
+            ConversionRequest(
+                snapshot=record.snapshot,
+                **mapping.conversion_config_for_snapshot(record.snapshot),
+            )
         )
         if conversion.status is not ConversionStatus.READY:
             return None
@@ -237,6 +243,13 @@ def run_dry_run(
         mode=MigrationRunMode.DRY_RUN,
     )
     facts = snapshot_from_report(report)
+    # 映射媒体元数据作用域（S7-04 修复）：整树 MappingDocument 的每个 media
+    # metadata 声明都必须存在于整棵源树（READY 快照的 media_entries 并集）内；
+    # 真正未知项在编排入口整体 fail-closed，绝不静默吞掉（逐商品子集只负责
+    # 把每个 ConversionRequest 收敛到它自己 snapshot 的 SHA）。
+    require_media_metadata_in_tree(
+        mapping, (record.snapshot for record in report.products if record.snapshot is not None)
+    )
     # 转换阶段（内存、零写）→ 状态行。
     rows, ready_count = _product_status_rows(report, mapping)
     product_count = len(rows)

@@ -35,7 +35,7 @@ from commerce_ops.application.migration.product_v1.apply_service import (
     OfflineMigrationRequest,
 )
 
-from .contracts import MappingDocument
+from .contracts import MappingDocument, require_media_metadata_in_tree
 from .source import (
     ProductV1SourceInventory,
     SourceFactsSnapshot,
@@ -149,6 +149,13 @@ def apply_to_target(
             "unified apply requires at least one ready source product",
             details={"reason": "empty_inventory"},
         )
+
+    # 映射媒体元数据作用域（S7-04 修复）：media_metadata 每个声明都必须存在于
+    # 整棵源树（本次 apply 的 READY snapshot media_entries 并集）内；真正未知项
+    # 在编排入口整体 fail-closed，任何逐商品收敛都不会静默吞掉它。
+    require_media_metadata_in_tree(
+        mapping, (record.snapshot for record in report.products if record.snapshot is not None)
+    )
 
     facts_before = snapshot_from_report(report)
     if reference_facts is not None:

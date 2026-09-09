@@ -43,7 +43,14 @@ from pathlib import Path
 
 import pytest
 
-from commerce_ops.application.contracts import InvalidStateError
+from commerce_ops.application.contracts import (
+    InvalidArgumentError,
+    InvalidStateError,
+)
+from commerce_ops.application.migration.product_v1 import (
+    MigrationRunMode,
+    ProductMigrationStatus,
+)
 from commerce_ops.application.migration.product_v1.apply_service import (
     MigrationApplyResult,
     MigrationApplyStatus,
@@ -57,6 +64,10 @@ from commerce_ops.application.migration.unified import (
     compare_targets,
     run_dry_run,
     verify_target,
+)
+from commerce_ops.application.migration.unified.contracts import (
+    REASON_MEDIA_METADATA_OUT_OF_TREE,
+    mapping_sha256,
 )
 
 # 复用既有服务测试的真实栈构建器与合成 fixture（同一 tests 目录）。
@@ -149,6 +160,62 @@ def _assert_maintenance_read_only(root: Path) -> None:
 
 def _mapping() -> MappingDocument:
     return MappingDocument(**conversion_config())
+
+
+def _heterogeneous_media_source(tmp_path: Path) -> Path:
+    """两个商品互不相同媒体 SHA 的源树（整树 media_metadata 覆盖两个商品）。
+
+    与既有 ``write_two_products`` 相同布局，但 ``chal-azul-002`` 的三张原始媒体
+    字节全部不同（SHA 与 ``chal-azul-001`` 互不相交）。
+    """
+    source = tmp_path / "source-products"
+    source.mkdir(parents=True, exist_ok=True)
+    write_two_products(source)
+    pdir = source / "chal-azul-002"
+    for rel in ("media/raw/a1.png", "media/raw/a2.png", "media/raw/a3.png"):
+        (pdir / rel).write_bytes(b"z" + (pdir / rel).read_bytes())
+    return source
+
+
+def _media_facts_for_product(source: Path, product_key: str) -> tuple[object, ...]:
+    from commerce_ops.application.migration.product_v1.conversion import MediaMetadataFact
+
+    facts: list[object] = []
+    pdir = source / product_key
+    for rel in ("media/raw/a1.png", "media/raw/a2.png", "media/raw/a3.png"):
+        data = (pdir / rel).read_bytes()
+        facts.append(
+            MediaMetadataFact(
+                sha256=_sha256(data), image_format="png", width=1200, height=1600
+            )
+        )
+    return tuple(facts)
+
+
+def _whole_tree_mapping(source: Path) -> MappingDocument:
+    """同一整树 MappingDocument：media_metadata 覆盖两个商品全部媒体。"""
+    facts = _media_facts_for_product(source, "chal-azul-001") + _media_facts_for_product(
+        source, "chal-azul-002"
+    )
+    return MappingDocument(**conversion_config(media_metadata=facts))
+
+
+def _ready_snapshots(source: Path) -> dict[str, object]:
+    """对源树做一次只读盘清单，返回 READY 商品的 snapshot（按 product_key）。"""
+    report = ProductV1SourceInventory().run(
+        source_products_root=os.fspath(source),
+        target_data_root=os.fspath(source.parent / "hint"),
+        mode=MigrationRunMode.APPLY,
+    )
+    return {
+        record.product_key: record.snapshot
+        for record in report.products
+        if record.status is ProductMigrationStatus.READY and record.snapshot is not None
+    }
+
+
+def _snapshot_media_sha_set(snapshot: object) -> frozenset[str]:
+    return frozenset(entry.sha256 for entry in snapshot.media_entries)
 
 
 class Executor:
@@ -267,6 +334,286 @@ class TestDryRunReadOnlyDeterministic:
             mapping=mapping,
         )
         assert again.canonical_bytes == report.canonical_bytes
+
+
+class TestMediaMetadataScopeDeterministic:
+    """S7-04 媒体元数据作用域修复回归：MappingDocument 持有整树 media_metadata，
+    但每个 ConversionRequest 只接收当前商品 snapshot 内的 SHA；真正未知项在统一
+    编排入口整体 fail-closed（不静默吞掉）；product_v1 单商品转换语义不变。
+
+    只使用 tmp_path 合成源；不读取正式运行态/secrets/媒体/日志。
+    """
+
+    def test_dry_run_heterogeneous_media_ready_no_cross_product_unknown_file(
+        self, tmp_path: Path
+    ) -> None:
+        """两个商品互不相同媒体 SHA、同一整树 MappingDocument：dry-run 必须全
+        部 ready，另一商品的 metadata 绝不能造成 media_evidence_unknown_file。"""
+        source = _heterogeneous_media_source(tmp_path)
+        mapping = _whole_tree_mapping(source)
+        # 断言 fixture 前提：两个商品的媒体 SHA 集合互不相同。
+        snapshots = _ready_snapshots(source)
+        shas = {key: _snapshot_media_sha_set(snap) for key, snap in snapshots.items()}
+        assert shas["chal-azul-001"] != shas["chal-azul-002"]
+        assert not (shas["chal-azul-001"] & shas["chal-azul-002"])
+        assert len(mapping.media_metadata) == 6
+
+        dry = run_dry_run(
+            source_products_root=os.fspath(source),
+            target_data_root=os.fspath(tmp_path / "hint"),
+            mapping=mapping,
+        )
+        assert dry.is_ready
+        assert dry.payload["status"] == "ready"
+        assert dry.payload["ready_count"] == 2
+        assert dry.payload["product_count"] == 2
+        assert dry.payload["conversion_plan_sha256"]
+        for row in dry.payload["products"]:
+            assert row["status"] == "ready"
+            assert row["issues"] == []
+        assert "media_evidence_unknown_file" not in json.dumps(dry.payload)
+        # 重复执行字节一致（确定性；与映射输入顺序无关见下方用例）。
+        again = run_dry_run(
+            source_products_root=os.fspath(source),
+            target_data_root=os.fspath(tmp_path / "hint"),
+            mapping=mapping,
+        )
+        assert again.canonical_bytes == dry.canonical_bytes
+
+    def test_dry_run_heterogeneous_media_repeat_bytes_deterministic(
+        self, tmp_path: Path
+    ) -> None:
+        source = _heterogeneous_media_source(tmp_path)
+        # 同一事实表，但构造顺序与 canonical 输出必须无关（顺序确定性）。
+        facts = _media_facts_for_product(source, "chal-azul-001") + _media_facts_for_product(
+            source, "chal-azul-002"
+        )
+        scrambled = facts[3:] + facts[:3]
+        assert [f.sha256 for f in scrambled] != [f.sha256 for f in facts]
+        mapping_a = MappingDocument(**conversion_config(media_metadata=facts))
+        mapping_b = MappingDocument(**conversion_config(media_metadata=scrambled))
+        assert mapping_a == mapping_b
+        assert mapping_sha256(mapping_a) == mapping_sha256(mapping_b)
+        first = run_dry_run(
+            source_products_root=os.fspath(source),
+            target_data_root=os.fspath(tmp_path / "hint"),
+            mapping=mapping_a,
+        )
+        second = run_dry_run(
+            source_products_root=os.fspath(source),
+            target_data_root=os.fspath(tmp_path / "hint"),
+            mapping=mapping_b,
+        )
+        assert first.is_ready
+        assert first.canonical_bytes == second.canonical_bytes
+
+    def test_each_conversion_request_receives_only_own_snapshot_media(
+        self, tmp_path: Path
+    ) -> None:
+        """每个 ConversionRequest 只收到其 SourceProductSnapshot.media_entries
+        SHA 集合对应的元数据，顺序确定（按 sha256 升序）；映射输入顺序无关。"""
+        from commerce_ops.application.migration.product_v1.conversion import (
+            ConversionRequest,
+            ConversionStatus,
+            convert_product,
+        )
+
+        source = _heterogeneous_media_source(tmp_path)
+        facts = _media_facts_for_product(source, "chal-azul-001") + _media_facts_for_product(
+            source, "chal-azul-002"
+        )
+        mapping = MappingDocument(
+            **conversion_config(media_metadata=facts[3:] + facts[:3])
+        )
+        snapshots = _ready_snapshots(source)
+        assert set(snapshots) == {"chal-azul-001", "chal-azul-002"}
+        for key, snapshot in sorted(snapshots.items()):
+            own = _snapshot_media_sha_set(snapshot)
+            subset = mapping.media_metadata_for_snapshot(snapshot)
+            assert {fact.sha256 for fact in subset} == own
+            # 顺序确定：按 sha256 升序（与构造输入顺序无关）。
+            assert [fact.sha256 for fact in subset] == sorted(own)
+            # 直接构造 ConversionRequest：只含本 snapshot SHA 集合的元数据。
+            conversion = convert_product(
+                ConversionRequest(
+                    snapshot=snapshot,
+                    **mapping.conversion_config_for_snapshot(snapshot),
+                )
+            )
+            assert conversion.status is ConversionStatus.READY, (
+                key,
+                [(i.code, i.field) for i in conversion.issues],
+            )
+            assert conversion.media_plan is not None
+            assert conversion.sku_request is not None
+
+    def test_out_of_tree_media_metadata_fails_closed_at_orchestration_entry(
+        self, tmp_path: Path
+    ) -> None:
+        """映射中不存在于整棵源树的 metadata 必须在统一编排入口整体 fail-closed
+        （dry-run 与 apply 同语义），不得静默吞掉真正未知项。"""
+        from commerce_ops.application.migration.product_v1.conversion import MediaMetadataFact
+
+        source = _heterogeneous_media_source(tmp_path)
+        stray = MediaMetadataFact(
+            sha256=_sha256(b"stray-media-file-not-in-tree"),
+            image_format="png",
+            width=1,
+            height=1,
+        )
+        mapping = MappingDocument(
+            **conversion_config(
+                media_metadata=(
+                    _media_facts_for_product(source, "chal-azul-001")
+                    + _media_facts_for_product(source, "chal-azul-002")
+                    + (stray,)
+                )
+            )
+        )
+        for _round in range(2):  # 确定性：重复执行同错误、同 details。
+            with pytest.raises(InvalidArgumentError) as excinfo:
+                run_dry_run(
+                    source_products_root=os.fspath(source),
+                    target_data_root=os.fspath(tmp_path / "hint"),
+                    mapping=mapping,
+                )
+            assert excinfo.value.details["field"] == "media_metadata"
+            assert excinfo.value.details["reason"] == REASON_MEDIA_METADATA_OUT_OF_TREE
+            assert excinfo.value.details["count"] == 1
+            # 公开错误不回显 stray sha/源正文。
+            assert stray.sha256 not in str(excinfo.value)
+
+    def test_apply_entry_fails_closed_before_executor_for_out_of_tree_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        """apply 入口对真正未知 metadata 整体 fail-closed：在执行器被调用前拒绝
+        （零目标写、零 executor 副作用）。"""
+        from commerce_ops.application.migration.product_v1.conversion import MediaMetadataFact
+
+        source = _heterogeneous_media_source(tmp_path)
+        stray = MediaMetadataFact(
+            sha256=_sha256(b"stray-media-file-not-in-tree"),
+            image_format="png",
+            width=1,
+            height=1,
+        )
+        mapping = MappingDocument(
+            **conversion_config(
+                media_metadata=(
+                    _media_facts_for_product(source, "chal-azul-001")
+                    + _media_facts_for_product(source, "chal-azul-002")
+                    + (stray,)
+                )
+            )
+        )
+        stack = _make_stack(tmp_path / "t1")
+        calls: list[object] = []
+
+        class RecordingExecutor:
+            @property
+            def data_root(self) -> str:
+                return stack.paths.real_data_root
+
+            def execute(self, request: object) -> object:
+                calls.append(request)
+                raise AssertionError("executor must not be reached")
+
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            apply_one_target(
+                executor=RecordingExecutor(),  # type: ignore[arg-type]
+                source_products_root=os.fspath(source),
+                mapping=mapping,
+                context=_admin_context(),
+            )
+        assert excinfo.value.details["reason"] == REASON_MEDIA_METADATA_OUT_OF_TREE
+        assert excinfo.value.details["count"] == 1
+        assert calls == []
+
+    def test_apply_request_scope_deterministic_no_swallowed_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        """apply/report 路径：同一整树 MappingDocument（全部 metadata 均在源树内）
+        时，apply 请求携带确定性的整树媒体作用域（每个声明 sha 都被验证在树内，
+        绝不静默吞掉）；product_keys 覆盖全部 READY 商品。"""
+        source = _heterogeneous_media_source(tmp_path)
+        mapping = _whole_tree_mapping(source)
+        stack = _make_stack(tmp_path / "t1")
+        captured: list[OfflineMigrationRequest] = []
+
+        class RecordingExecutor:
+            @property
+            def data_root(self) -> str:
+                return stack.paths.real_data_root
+
+            def execute(self, request: OfflineMigrationRequest) -> MigrationApplyResult:
+                captured.append(request)
+                return MigrationApplyResult(
+                    status=MigrationApplyStatus.COMPLETED,
+                    run_id="run-recorded-1",
+                    product_count=2,
+                    completed_products=2,
+                )
+
+        outcome = apply_one_target(
+            executor=RecordingExecutor(),  # type: ignore[arg-type]
+            source_products_root=os.fspath(source),
+            mapping=mapping,
+            context=_admin_context(),
+        )
+        assert outcome.status == MigrationApplyStatus.COMPLETED
+        assert len(captured) == 1
+        request = captured[0]
+        assert request.product_keys == ("chal-azul-001", "chal-azul-002")
+        # 整树媒体作用域逐字节确定性：与映射事实表一致（进入执行器前全部
+        # 已验证在源树内；没有真正未知项被静默吞掉）。
+        assert set(request.media_metadata) == set(mapping.media_metadata)
+        assert {fact.sha256 for fact in request.media_metadata} == {
+            fact.sha256 for fact in mapping.media_metadata
+        }
+
+    def test_direct_product_v1_conversion_unknown_media_semantics_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        """直接调用 product_v1.convert_product 的既有未知媒体元数据拒绝语义不变
+        （真正未知 metadata 仍按单商品 fail-closed 拒绝）。"""
+        from commerce_ops.application.migration.product_v1.conversion import (
+            ConversionRequest,
+            ConversionStatus,
+            convert_product,
+        )
+
+        source = _heterogeneous_media_source(tmp_path)
+        snap = _ready_snapshots(source)["chal-azul-001"]
+        from commerce_ops.application.migration.product_v1.conversion import MediaMetadataFact
+
+        stray_fact = MediaMetadataFact(
+            sha256=_sha256(b"media-not-in-this-snapshot"),
+            image_format="png",
+            width=1,
+            height=1,
+        )
+        mapping_with_stray = MappingDocument(
+            **conversion_config(
+                media_metadata=(
+                    _media_facts_for_product(source, "chal-azul-001") + (stray_fact,)
+                )
+            )
+        )
+        # 直接单商品转换 + 请求内带一个不属于该 snapshot 的 metadata → 既有语义：
+        # 稳定 blocked（media_evidence_unknown_file），不会静默忽略。
+        blocked = convert_product(
+            ConversionRequest(snapshot=snap, **mapping_with_stray.conversion_config())
+        )
+        assert blocked.status is ConversionStatus.BLOCKED
+        assert "media_evidence_unknown_file" in [issue.code for issue in blocked.issues]
+        # 同一 snapshot 只带自己子集 → READY（修复只发生在统一编排的请求构造面）。
+        ready = convert_product(
+            ConversionRequest(
+                snapshot=snap,
+                **mapping_with_stray.conversion_config_for_snapshot(snap),
+            )
+        )
+        assert ready.status is ConversionStatus.READY
 
 
 class TestPairMigrationDeterministic:

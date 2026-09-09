@@ -30,6 +30,7 @@ from commerce_ops.application.migration.product_v1.apply_service import (
     OfflineMigrationRequest,
 )
 from commerce_ops.application.migration.product_v1.contracts import (
+    SourceProductSnapshot,
     canonical_json_bytes,
 )
 
@@ -62,6 +63,11 @@ REASON_UNREFERENCED_BLOB: Final[str] = "unreferenced_blob"
 REASON_REFERENCE_MISSING: Final[str] = "reference_missing"
 REASON_UNKNOWN_TARGET_CONTENT: Final[str] = "unknown_target_content"
 REASON_INVALID_STATE: Final[str] = "unexplained_difference"
+
+#: 映射 media_metadata 声明了整棵源树中不存在的媒体（编排入口整体 fail-closed；
+#: 与 product_v1 单商品转换的 ``media_evidence_unknown_file`` 分层：本 token 是
+#: 统一编排对「真正未知项」的整体拒绝，而不是逐商品 blocked issue）。
+REASON_MEDIA_METADATA_OUT_OF_TREE: Final[str] = "media_metadata_out_of_tree"
 
 # 目标数据根受管布局（与 ``infrastructure/paths.py`` 冻结布局一致；本层只读
 # 复用这些字符串常量，不自行创建/写入任何目录）。
@@ -197,6 +203,26 @@ class MappingDocument:
             "name_localized_key": self.name_localized_key,
         }
 
+    def media_metadata_for_snapshot(self, snapshot: SourceProductSnapshot) -> tuple[Any, ...]:
+        """当前商品 snapshot 的媒体元数据子集（确定性、零 IO）。
+
+        只保留 ``media_entries`` 中确实存在（按 sha256 判定）的媒体元数据，
+        按 sha256 升序返回——``ConversionRequest`` 只接收它自己 snapshot 内
+        的 SHA，不会把其他商品媒体误判为 ``media_evidence_unknown_file``。
+        映射中不在**任何**源 snapshot 内的真正未知项不在此处吞掉：由编排入口
+        的 ``require_media_metadata_in_tree`` 整体 fail-closed。
+        """
+        wanted = _snapshot_media_sha256s(snapshot)
+        selected = [fact for fact in self.media_metadata if fact.sha256 in wanted]
+        return tuple(sorted(selected, key=lambda fact: fact.sha256))
+
+    def conversion_config_for_snapshot(self, snapshot: SourceProductSnapshot) -> dict[str, object]:
+        """同 ``conversion_config()``，但 ``media_metadata`` 确定性收敛到当前
+        商品 snapshot（供每个商品的 ``ConversionRequest``；其余解释表整树共享）。"""
+        config = self.conversion_config()
+        config["media_metadata"] = self.media_metadata_for_snapshot(snapshot)
+        return config
+
     def to_jsonable(self) -> dict[str, object]:
         return mapping_document_jsonable(self)
 
@@ -223,6 +249,53 @@ class MappingDocument:
 
     def __hash__(self) -> int:
         return hash(self.to_canonical_bytes())
+
+
+def _snapshot_media_sha256s(snapshot: SourceProductSnapshot) -> frozenset[str]:
+    """SourceProductSnapshot → 其 media_entries 的 sha256 集合（词法；零 IO）。
+
+    快照类型与条目/哈希规范性由 product_v1 冻结合同保证（media_entries 严格
+    按 relative_path 升序、无重复、sha256 小写 64 位 hex）；本函数不做 IO，
+    也不复制领域校验。
+    """
+    if not isinstance(snapshot, SourceProductSnapshot):
+        raise InvalidArgumentError(
+            "media scope selection requires a SourceProductSnapshot",
+            details={"field": "snapshot", "reason": "invalid_type"},
+        )
+    return frozenset(entry.sha256 for entry in snapshot.media_entries)
+
+
+def require_media_metadata_in_tree(
+    mapping: MappingDocument, snapshots: object
+) -> None:
+    """统一编排入口整体 fail-closed（零 IO）。
+
+    ``mapping.media_metadata`` 的每个声明 sha 都必须存在于给定源快照集合
+    （整棵源树的媒体，按每个商品的 ``media_entries`` 求并）内；任何真正未知项
+    （映射声明了源树不存在的媒体）都让整个编排入口稳定拒绝，绝不静默吞掉——
+    否则逐商品筛选会把这些项从每个 ``ConversionRequest`` 里无声丢弃。
+    """
+    union: set[str] = set()
+    for snapshot in snapshots:
+        if not isinstance(snapshot, SourceProductSnapshot):
+            raise InvalidArgumentError(
+                "media scope validation requires source product snapshots",
+                details={"field": "snapshots", "reason": "invalid_type"},
+            )
+        union |= _snapshot_media_sha256s(snapshot)
+    unknown = sorted(
+        fact for fact in mapping.media_metadata if fact.sha256 not in union
+    )
+    if unknown:
+        raise InvalidArgumentError(
+            "media metadata declares a media file absent from the ready source products",
+            details={
+                "field": "media_metadata",
+                "reason": REASON_MEDIA_METADATA_OUT_OF_TREE,
+                "count": len(unknown),
+            },
+        )
 
 
 def _plain_field(value: Any) -> object:
@@ -382,6 +455,7 @@ __all__ = [
     "REASON_UNREFERENCED_BLOB",
     "REASON_REFERENCE_MISSING",
     "REASON_UNKNOWN_TARGET_CONTENT",
+    "REASON_MEDIA_METADATA_OUT_OF_TREE",
     "ROOT_DIR_DB",
     "ROOT_DIR_REVISIONS",
     "ROOT_DIR_MEDIA_BLOBS",
@@ -400,4 +474,5 @@ __all__ = [
     "MappingDocument",
     "mapping_document_jsonable",
     "mapping_sha256",
+    "require_media_metadata_in_tree",
 ]
