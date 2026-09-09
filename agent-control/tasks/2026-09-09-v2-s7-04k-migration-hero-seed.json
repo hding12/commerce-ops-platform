@@ -29,7 +29,7 @@
   ],
   "acceptance_criteria": [
     "每个 READY 迁移商品产生且只产生一个名称为 Inicial 的 READY Hero Version；hero_version_id 由固定 domain、product_key、source_sha256、conversion_sha256 确定性派生，不使用时钟或随机数。",
-    "每个活动 Variant 恰有一条主图绑定，SHA 来自该 Variant 在 MediaConversionPlan 中唯一的 hero_asset_key；缺主图或多主图在任何目标写前 fail-closed，不能猜测或回退到详情图。",
+    "每个活动 Variant 恰有一条主图绑定：唯一 hero_asset_key 原样映射；hero 为空时确定性复用 detail_asset_keys[0]，详情列表保持不变；多主图或 hero/detail 均空在任何目标写前 fail-closed。",
     "InitialHeroVersionIntent 经 ProductApplyRequest 传入，并由既有 Product Apply UoW 与 intent/journal/SKU/Revision/Audit 同一事务持久化；不得直接 SQL 补写或引入第二套 Hero 状态机。",
     "迁移自己的 _commit_product_apply 必须把 hero intent 传给 create_product_pending；completed/pending 对账必须严格核对持久 hero intent、READY version、全部 bindings 与确定性计划。",
     "TargetExpectation 增加严格 bool hero_seed_required，默认 false 保持测试/旧可选服务兼容；默认 maintenance composition 显式启用。MATCHING_RUN 在 true 时允许且精确验证本 run Hero 三表，在 false 时仍要求 Hero 三表全空；NEW_EMPTY 始终全空。",
