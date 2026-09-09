@@ -313,12 +313,10 @@ def test_default_restore_missing_backup_fails_closed_real_kernel(
     assert not (base / ".restore-lock-target").exists()
 
 
-def test_default_migration_apply_keeps_precise_executor_blocker(
+def test_default_migration_apply_uses_real_executor_after_input_validation(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """默认 migration apply 不再 dependency_unavailable：显式路径与映射解析通过后，
-    因既有执行器组合缺生产 Port 实现而**精确阻断**（reason ``executor_unavailable``，
-    退出 3）；源/目标零写，错误面不回显路径。"""
+    """默认 migration apply 已接真实执行器；请求仍先做源路径确定性校验。"""
     base = Path(os.path.realpath(tmp_path))
     source = base / "source"
     target = base / "target"
@@ -331,10 +329,10 @@ def test_default_migration_apply_keeps_precise_executor_blocker(
             "--target-data-root", str(target),
             "--mapping-file", str(mapping),
         ]
-    ) == 3
+    ) == 1
     payload = _json_error(capsys)
-    assert payload["code"] == "configuration_error"
-    assert payload["reason"] == "executor_unavailable"
+    assert payload["code"] == "invalid_argument"
+    assert payload["reason"] == "source_missing"
     assert payload["reason"] != "dependency_unavailable"
     blob = json.dumps(payload)
     assert str(base) not in blob
@@ -517,10 +515,9 @@ def test_default_restore_dispatch_with_injected_service(
     assert not target.exists()  # 恢复全程零写（fake 服务）
 
 
-def test_default_migration_executor_factory_binding() -> None:
+def test_default_migration_executor_factory_binding(tmp_path: Path) -> None:
     """注入的 executor factory 绑定到默认 migration Command 的 dispatch 关键字
-    （注册组合注入缝，注入优先）；缺省绑定默认 blocker 工厂（不再保持叶子原样
-    未接线）。"""
+    （注册组合注入缝，注入优先）；缺省绑定真实迁移执行器工厂。"""
     marker = object()
     registrar = register_default_commands(
         Registrar(), migration_executor_factory=marker
@@ -537,10 +534,11 @@ def test_default_migration_executor_factory_binding() -> None:
     assert plain_migration.configure is migration_cli.configure
     factory = plain_migration.handler.keywords.get("executor_factory")
     assert callable(factory)
-    # 缺省工厂精确阻断：稳定 reason，不返回 fake/None 执行器。
-    with pytest.raises(ConfigurationError) as excinfo:
-        factory("/irrelevant/absolute/target")  # type: ignore[operator]
-    assert excinfo.value.details.get("reason") == "executor_unavailable"
+    # 构造只绑定目标，不执行迁移或创建目标目录。
+    target = tmp_path / "target"
+    executor = factory(str(target))  # type: ignore[operator]
+    assert callable(getattr(executor, "execute", None))
+    assert not target.exists()
 
 
 class _FakeAuthorization:
