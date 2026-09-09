@@ -1,0 +1,17 @@
+{
+  "task_id": "2026-09-09-v2-s7-05a5-migration15-baseline",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-05a5-migration15-baseline",
+  "objective": "修复 inventory allocation schema 测试中 migration 15 被错误断言为当前尾版本的过时基线，保持 migration 15 index 14 与 trigger 替换语义的精确验证，并识别当前尾版本 17。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": ["commerce-ops/tests/test_inventory_allocation_schema.py"],
+  "forbidden_paths": ["commerce-ops/src/**", "workspace/**", "AGENTS.md", "**/.env", "**/secrets/**"],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_inventory_allocation_schema.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只更新 migration 15 在追加式注册表中的位置/尾版本表述，不改变 trigger 或库存分配行为断言。",
+    "完整测试文件通过且只修改单个测试文件。"
+  ]
+}

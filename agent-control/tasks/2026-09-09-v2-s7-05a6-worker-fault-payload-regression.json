@@ -1,0 +1,23 @@
+{
+  "task_id": "2026-09-09-v2-s7-05a6-worker-fault-payload-regression",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-05a6-worker-fault-payload-regression",
+  "objective": "诊断并修复 channel worker 全局失败测试在 S7 whole-group payload 冻结后被 payload mismatch 提前 BLOCKED 的回归：保证 fixture/生产逻辑使用有效冻结 payload 后，首个真实全局渠道失败为 FAILED、同计划未发送兄弟为可恢复 BLOCKED；不得绕过 payload 完整性门禁。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_channel_worker_faults.py",
+    "commerce-ops/tests/test_channel_services.py",
+    "commerce-ops/src/commerce_ops/application/channel/worker.py",
+    "commerce-ops/src/commerce_ops/application/channel/services.py"
+  ],
+  "forbidden_paths": ["workspace/**", "AGENTS.md", "commerce-ops/src/commerce_ops/infrastructure/**", "commerce-ops/src/commerce_ops/web/**", "**/.env", "**/secrets/**"],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_channel_worker_faults.py commerce-ops/tests/test_channel_services.py commerce-ops/tests/test_channel_worker.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先证明 payload mismatch 是测试 fixture 过时还是生产行为缺陷；优先修正 fixture，只有生产合同真实错误时才改生产代码，并在交付中给出依据。",
+    "不得删弱 payload hash/计划一致性校验；显式保留篡改 payload 必须 BLOCKED 的反例。",
+    "全局渠道失败链路为首项 FAILED、未发送兄弟 BLOCKED 且可恢复；定向 worker/service 测试全通过。"
+  ]
+}
