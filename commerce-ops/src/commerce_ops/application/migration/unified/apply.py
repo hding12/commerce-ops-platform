@@ -35,7 +35,7 @@ from commerce_ops.application.migration.product_v1.apply_service import (
     OfflineMigrationRequest,
 )
 
-from .contracts import MappingDocument, require_media_metadata_in_tree
+from .contracts import MappingDocument, require_attribute_rules_in_tree, require_media_metadata_in_tree
 from .source import (
     ProductV1SourceInventory,
     SourceFactsSnapshot,
@@ -154,6 +154,13 @@ def apply_to_target(
     # 整棵源树（本次 apply 的 READY snapshot media_entries 并集）内；真正未知项
     # 在编排入口整体 fail-closed，任何逐商品收敛都不会静默吞掉它。
     require_media_metadata_in_tree(
+        mapping, (record.snapshot for record in report.products if record.snapshot is not None)
+    )
+    # 属性规则作用域（S7-04 修复）：field_rules / supplementary_rules 每个声明
+    # legacy_key 都必须存在于整棵源树（本次 apply 的 READY snapshot product.json
+    # attributes 键并集）内；映射声明源树不存在的规则在编排入口整体 fail-closed，
+    # 绝不静默吞掉（真正未知规则不能从每个逐商品请求里无声消失）。
+    require_attribute_rules_in_tree(
         mapping, (record.snapshot for record in report.products if record.snapshot is not None)
     )
 

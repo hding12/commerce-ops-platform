@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Mapping
 
 from commerce_ops.application.contracts import (
     ExecutionContext,
@@ -32,6 +32,7 @@ from commerce_ops.application.migration.product_v1.apply_service import (
 from commerce_ops.application.migration.product_v1.contracts import (
     SourceProductSnapshot,
     canonical_json_bytes,
+    parse_product_json_document,
 )
 
 # ---------------------------------------------------------------------------
@@ -68,6 +69,12 @@ REASON_INVALID_STATE: Final[str] = "unexplained_difference"
 #: 与 product_v1 单商品转换的 ``media_evidence_unknown_file`` 分层：本 token 是
 #: 统一编排对「真正未知项」的整体拒绝，而不是逐商品 blocked issue）。
 REASON_MEDIA_METADATA_OUT_OF_TREE: Final[str] = "media_metadata_out_of_tree"
+
+#: 映射 field_rules / supplementary_rules 声明了整棵源树任一商品 attributes 都
+#: 不存在的旧属性 legacy_key（编排入口整体 fail-closed；与 product_v1 单商品
+#: 转换的 ``attribute_value_missing`` 分层：本 token 是统一编排对「真正未知规
+#: 则」的整体拒绝，而不是逐商品 blocked issue）。
+REASON_ATTRIBUTE_RULE_OUT_OF_TREE: Final[str] = "attribute_rule_out_of_tree"
 
 # 目标数据根受管布局（与 ``infrastructure/paths.py`` 冻结布局一致；本层只读
 # 复用这些字符串常量，不自行创建/写入任何目录）。
@@ -191,7 +198,8 @@ class MappingDocument:
         object.__setattr__(self, "name_localized_key", name_localized_key)
 
     def conversion_config(self) -> dict[str, object]:
-        """→ ``OfflineMigrationRequest`` / ``ConversionRequest`` 共用的解释表。"""
+        """→ ``OfflineMigrationRequest`` 共用的整树解释表（逐商品 ``ConversionRequest``
+        使用 ``conversion_config_for_snapshot`` 把作用域收敛到当前商品）。"""
         return {
             "product_type_mappings": self.product_type_mappings,
             "status_mappings": self.status_mappings,
@@ -202,6 +210,35 @@ class MappingDocument:
             "media_metadata": self.media_metadata,
             "name_localized_key": self.name_localized_key,
         }
+
+    def field_rules_for_snapshot(self, snapshot: SourceProductSnapshot) -> tuple[Any, ...]:
+        """当前商品 snapshot 的 field 规则子集（确定性、零 IO）。
+
+        只保留 ``product.json attributes`` 中确实存在（按 legacy_key 判定）的
+        field 规则，按 canonical 投影字节升序返回——``ConversionRequest`` 只接收
+        它自己 attributes 内存在的规则，不会把其他商品的规则误判为
+        ``attribute_value_missing``。映射中不在**任何**源商品 attributes 内的真正
+        未知规则不在此处吞掉：由编排入口的 ``require_attribute_rules_in_tree``
+        整体 fail-closed。
+        """
+        wanted = _snapshot_legacy_attribute_keys(snapshot)
+        selected = [rule for rule in self.field_rules if rule.legacy_key in wanted]
+        return _sorted_attribute_rules(selected, _field_rule_jsonable)
+
+    def supplementary_rules_for_snapshot(
+        self, snapshot: SourceProductSnapshot
+    ) -> tuple[Any, ...]:
+        """当前商品 snapshot 的 supplementary 规则子集（确定性、零 IO）。
+
+        语义与 ``field_rules_for_snapshot`` 相同：只保留当前商品 attributes 内确实
+        存在 legacy_key 的规则，按 canonical 投影字节升序返回；真正未知规则由编排
+        入口 ``require_attribute_rules_in_tree`` 整体 fail-closed。
+        """
+        wanted = _snapshot_legacy_attribute_keys(snapshot)
+        selected = [
+            rule for rule in self.supplementary_rules if rule.legacy_key in wanted
+        ]
+        return _sorted_attribute_rules(selected, _supplementary_rule_jsonable)
 
     def media_metadata_for_snapshot(self, snapshot: SourceProductSnapshot) -> tuple[Any, ...]:
         """当前商品 snapshot 的媒体元数据子集（确定性、零 IO）。
@@ -217,9 +254,13 @@ class MappingDocument:
         return tuple(sorted(selected, key=lambda fact: fact.sha256))
 
     def conversion_config_for_snapshot(self, snapshot: SourceProductSnapshot) -> dict[str, object]:
-        """同 ``conversion_config()``，但 ``media_metadata`` 确定性收敛到当前
-        商品 snapshot（供每个商品的 ``ConversionRequest``；其余解释表整树共享）。"""
+        """同 ``conversion_config()``，但 ``field_rules`` / ``supplementary_rules``
+        确定性收敛到当前商品 product.json attributes 已存在 legacy_key 的子集，
+        ``media_metadata`` 收敛到当前商品 snapshot 媒体（供每个商品的
+        ``ConversionRequest``；其余解释表整树共享）。"""
         config = self.conversion_config()
+        config["field_rules"] = self.field_rules_for_snapshot(snapshot)
+        config["supplementary_rules"] = self.supplementary_rules_for_snapshot(snapshot)
         config["media_metadata"] = self.media_metadata_for_snapshot(snapshot)
         return config
 
@@ -266,6 +307,28 @@ def _snapshot_media_sha256s(snapshot: SourceProductSnapshot) -> frozenset[str]:
     return frozenset(entry.sha256 for entry in snapshot.media_entries)
 
 
+def _snapshot_legacy_attribute_keys(snapshot: SourceProductSnapshot) -> frozenset[str]:
+    """SourceProductSnapshot → 其 product.json attributes 的旧属性键集合（零 IO）。
+
+    复用 product_v1 冻结的严格 JSON 合同 ``parse_product_json_document`` 解析
+    快照原始字节（快照构造期已保证严格通过，本层不自行宽松解析、不回显正文）；
+    ``attributes`` 缺失或非 mapping 时返回空集（形态问题由 product_v1 转换以
+    既有 issue 呈现，作用域选择不吞掉、也不越权替转换下结论）。
+    """
+    if not isinstance(snapshot, SourceProductSnapshot):
+        raise InvalidArgumentError(
+            "attribute rule scope selection requires a SourceProductSnapshot",
+            details={"field": "snapshot", "reason": "invalid_type"},
+        )
+    parsed, _code = parse_product_json_document(snapshot.product_json)
+    if parsed is None:
+        return frozenset()
+    raw_attributes = parsed.get("attributes")
+    if isinstance(raw_attributes, Mapping):
+        return frozenset(raw_attributes)
+    return frozenset()
+
+
 def require_media_metadata_in_tree(
     mapping: MappingDocument, snapshots: object
 ) -> None:
@@ -294,6 +357,54 @@ def require_media_metadata_in_tree(
                 "field": "media_metadata",
                 "reason": REASON_MEDIA_METADATA_OUT_OF_TREE,
                 "count": len(unknown),
+            },
+        )
+
+
+def require_attribute_rules_in_tree(
+    mapping: MappingDocument, snapshots: object
+) -> None:
+    """统一编排入口整体 fail-closed（零 IO）。
+
+    ``mapping.field_rules`` / ``mapping.supplementary_rules`` 的每个声明 legacy_key
+    都必须存在于给定源快照集合（整棵源树的 product.json attributes 键，按每个
+    商品的 attributes 求并）内；声明源树不存在的旧属性规则（映射规则对整棵树都
+    无意义）让整个编排入口稳定拒绝，绝不静默吞掉——否则逐商品筛选会把这些规则
+    从每个 ``ConversionRequest`` 里无声丢弃。field 规则先校验、supplementary 规则
+    后校验（顺序确定；details 只带稳定字段名/count，不回显键、路径或正文）。
+    """
+    union: set[str] = set()
+    for snapshot in snapshots:
+        if not isinstance(snapshot, SourceProductSnapshot):
+            raise InvalidArgumentError(
+                "attribute rule scope validation requires source product snapshots",
+                details={"field": "snapshots", "reason": "invalid_type"},
+            )
+        union |= _snapshot_legacy_attribute_keys(snapshot)
+    unknown_field = [
+        rule for rule in mapping.field_rules if rule.legacy_key not in union
+    ]
+    if unknown_field:
+        raise InvalidArgumentError(
+            "field rules declare a legacy attribute absent from the ready source products",
+            details={
+                "field": "field_rules",
+                "reason": REASON_ATTRIBUTE_RULE_OUT_OF_TREE,
+                "count": len(unknown_field),
+            },
+        )
+    unknown_supplementary = [
+        rule
+        for rule in mapping.supplementary_rules
+        if rule.legacy_key not in union
+    ]
+    if unknown_supplementary:
+        raise InvalidArgumentError(
+            "supplementary rules declare a legacy attribute absent from the ready source products",
+            details={
+                "field": "supplementary_rules",
+                "reason": REASON_ATTRIBUTE_RULE_OUT_OF_TREE,
+                "count": len(unknown_supplementary),
             },
         )
 
@@ -400,6 +511,19 @@ def _sorted_jsonable_list(items: tuple[Any, ...], jsonable_of: Any) -> list[obje
     return sorted(projected, key=lambda node: canonical_json_bytes(node))
 
 
+def _sorted_attribute_rules(items: list[Any], jsonable_of: Any) -> tuple[Any, ...]:
+    """field/supplementary 规则子集按 canonical 投影字节稳定排序。
+
+    与 ``_sorted_jsonable_list``（整树映射身份的 canonical 排序）同序——逐商品
+    子集排序 = 整树 canonical 顺序在该子集上的投影，输入构造顺序无关、总序确定
+    （legacy_key 相同但定义不同的病态规则也落到其余字段的字节总序，不依赖输入
+    顺序）。
+    """
+    return tuple(
+        sorted(items, key=lambda rule: canonical_json_bytes(jsonable_of(rule)))
+    )
+
+
 def mapping_document_jsonable(document: MappingDocument) -> dict[str, object]:
     """映射文档 → canonical dict（§8.3 mapping_file_sha256 的输入结构）。
 
@@ -456,6 +580,7 @@ __all__ = [
     "REASON_REFERENCE_MISSING",
     "REASON_UNKNOWN_TARGET_CONTENT",
     "REASON_MEDIA_METADATA_OUT_OF_TREE",
+    "REASON_ATTRIBUTE_RULE_OUT_OF_TREE",
     "ROOT_DIR_DB",
     "ROOT_DIR_REVISIONS",
     "ROOT_DIR_MEDIA_BLOBS",
@@ -475,4 +600,5 @@ __all__ = [
     "mapping_document_jsonable",
     "mapping_sha256",
     "require_media_metadata_in_tree",
+    "require_attribute_rules_in_tree",
 ]

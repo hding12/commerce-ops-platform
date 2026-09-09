@@ -66,6 +66,7 @@ from commerce_ops.application.migration.unified import (
     verify_target,
 )
 from commerce_ops.application.migration.unified.contracts import (
+    REASON_ATTRIBUTE_RULE_OUT_OF_TREE,
     REASON_MEDIA_METADATA_OUT_OF_TREE,
     mapping_sha256,
 )
@@ -75,6 +76,7 @@ from test_product_v1_migration_apply_service import (
     Stack,
     _admin_context,
     _make_stack,
+    _rule,
     conversion_config,
     write_two_products,
 )
@@ -190,6 +192,73 @@ def _media_facts_for_product(source: Path, product_key: str) -> tuple[object, ..
             )
         )
     return tuple(facts)
+
+
+def _heterogeneous_attribute_source(tmp_path: Path) -> Path:
+    """两个商品、属性键集合互不相交的源树（两商品媒体字节相同；全 READY）。
+
+    ``chal-azul-001`` attributes：``main_material`` / ``color_name``（默认文档）；
+    ``chal-azul-002`` attributes：``tejido``（field）与 ``cuello``（supplementary），
+    与 001 无交集——同一整树 MappingDocument 下另一商品的规则绝不能把当前商品
+    打成 ``attribute_value_missing``。
+    """
+    source = tmp_path / "source-products"
+    source.mkdir(parents=True, exist_ok=True)
+    write_two_products(source)
+    pdir = source / "chal-azul-002"
+    doc = json.loads((pdir / "product.json").read_bytes())
+    doc["attributes"] = {
+        "tejido": {"value": "lana de alpaca", "raw_value": "alpaca"},
+        "cuello": {"value": "redondo", "raw_value": "redondo"},
+    }
+    (pdir / "product.json").write_bytes(
+        json.dumps(doc, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    )
+    return source
+
+
+def _snapshot_attribute_key_set(snapshot: object) -> frozenset[str]:
+    """SourceProductSnapshot.product.json attributes 的旧键集合（严格合同复用）。"""
+    from commerce_ops.application.migration.product_v1.contracts import (
+        parse_product_json_document,
+    )
+
+    parsed, _code = parse_product_json_document(snapshot.product_json)
+    raw = parsed.get("attributes") if parsed is not None else None
+    if isinstance(raw, dict):
+        return frozenset(raw)
+    return frozenset()
+
+
+def _whole_tree_attribute_mapping() -> MappingDocument:
+    """同一整树 MappingDocument：field/supplementary 规则覆盖两商品不相交键并集。
+
+    - field：``main_material`` / ``color_name``（chal-azul-001）+ ``tejido`` →
+      ``main_material``（chal-azul-002）；
+    - supplementary：``cuello``（chal-azul-002）；
+    - media_metadata 为两商品共享媒体（既存 ``conversion_config`` 缺省事实）。
+    """
+    from commerce_ops.application.migration.product_v1.conversion import (
+        LegacySupplementaryRule,
+    )
+
+    base = conversion_config()
+    return MappingDocument(
+        product_type_mappings=base["product_type_mappings"],
+        status_mappings=base["status_mappings"],
+        dimension_mappings=base["dimension_mappings"],
+        style_code_mappings=base["style_code_mappings"],
+        field_rules=base["field_rules"] + (_rule("tejido", "main_material"),),
+        supplementary_rules=(
+            LegacySupplementaryRule(
+                legacy_key="cuello",
+                key="cuello",
+                name_es="Cuello",
+                value_unwrap=True,
+            ),
+        ),
+        media_metadata=base["media_metadata"],
+    )
 
 
 def _whole_tree_mapping(source: Path) -> MappingDocument:
@@ -611,6 +680,357 @@ class TestMediaMetadataScopeDeterministic:
             ConversionRequest(
                 snapshot=snap,
                 **mapping_with_stray.conversion_config_for_snapshot(snap),
+            )
+        )
+        assert ready.status is ConversionStatus.READY
+
+
+class TestAttributeRuleScopeDeterministic:
+    """S7-04 属性规则作用域修复回归：MappingDocument 持有整树 field_rules 与
+    supplementary_rules，但每个 ConversionRequest 只接收当前商品 product.json
+    attributes 中实际存在 legacy_key 的规则；真正未知规则（整棵源树任一商品都
+    没有该属性）在统一编排入口整体 fail-closed，不静默吞掉；直接调用
+    product_v1.convert_product 的既有缺失属性规则拒绝语义不变。
+
+    只使用 tmp_path 合成源；不读取正式运行态/secrets/媒体/日志。
+    """
+
+    def test_dry_run_heterogeneous_attributes_ready_no_cross_product_rule(
+        self, tmp_path: Path
+    ) -> None:
+        """两个商品属性键集合互不相同、同一整树 MappingDocument：dry-run 必须
+        全部 ready，另一商品的规则绝不能造成 attribute_value_missing。"""
+        source = _heterogeneous_attribute_source(tmp_path)
+        mapping = _whole_tree_attribute_mapping()
+        # 断言 fixture 前提：两商品属性键集合互不相交，规则并集覆盖两者。
+        snapshots = _ready_snapshots(source)
+        assert set(snapshots) == {"chal-azul-001", "chal-azul-002"}
+        keys = {key: _snapshot_attribute_key_set(snap) for key, snap in snapshots.items()}
+        assert keys["chal-azul-001"] == {"main_material", "color_name"}
+        assert keys["chal-azul-002"] == {"tejido", "cuello"}
+        assert not (keys["chal-azul-001"] & keys["chal-azul-002"])
+        assert {r.legacy_key for r in mapping.field_rules} == {
+            "main_material", "color_name", "tejido"}
+        assert {r.legacy_key for r in mapping.supplementary_rules} == {"cuello"}
+
+        dry = run_dry_run(
+            source_products_root=os.fspath(source),
+            target_data_root=os.fspath(tmp_path / "hint"),
+            mapping=mapping,
+        )
+        assert dry.is_ready
+        assert dry.payload["status"] == "ready"
+        assert dry.payload["ready_count"] == 2
+        assert dry.payload["product_count"] == 2
+        assert dry.payload["conversion_plan_sha256"]
+        for row in dry.payload["products"]:
+            assert row["status"] == "ready"
+            assert row["issues"] == []
+        assert "attribute_value_missing" not in json.dumps(dry.payload)
+        # 重复执行字节一致（确定性）。
+        again = run_dry_run(
+            source_products_root=os.fspath(source),
+            target_data_root=os.fspath(tmp_path / "hint"),
+            mapping=mapping,
+        )
+        assert again.canonical_bytes == dry.canonical_bytes
+
+    def test_dry_run_heterogeneous_attributes_repeat_bytes_deterministic(
+        self, tmp_path: Path
+    ) -> None:
+        """同一整树映射事实，但规则输入顺序打乱 → 映射身份与 dry-run 输出字节
+        都不变（作用域筛选与排序确定，与构造输入顺序无关）。"""
+        source = _heterogeneous_attribute_source(tmp_path)
+        base = _whole_tree_attribute_mapping()
+        scrambled_rules = base.field_rules[1:] + base.field_rules[:1]
+        assert [r.legacy_key for r in scrambled_rules] != [
+            r.legacy_key for r in base.field_rules
+        ]
+        mapping_b = MappingDocument(
+            product_type_mappings=base.product_type_mappings,
+            status_mappings=base.status_mappings,
+            dimension_mappings=base.dimension_mappings,
+            style_code_mappings=base.style_code_mappings,
+            field_rules=scrambled_rules,
+            supplementary_rules=base.supplementary_rules,
+            media_metadata=base.media_metadata,
+            name_localized_key=base.name_localized_key,
+        )
+        assert base == mapping_b
+        assert mapping_sha256(base) == mapping_sha256(mapping_b)
+        first = run_dry_run(
+            source_products_root=os.fspath(source),
+            target_data_root=os.fspath(tmp_path / "hint"),
+            mapping=base,
+        )
+        second = run_dry_run(
+            source_products_root=os.fspath(source),
+            target_data_root=os.fspath(tmp_path / "hint"),
+            mapping=mapping_b,
+        )
+        assert first.is_ready
+        assert first.canonical_bytes == second.canonical_bytes
+
+    def test_each_conversion_request_receives_only_own_attribute_rules(
+        self, tmp_path: Path
+    ) -> None:
+        """每个 ConversionRequest 只收到当前商品 product.json attributes 已存在
+        legacy_key 的 field_rules/supplementary_rules，顺序确定（== 整树 canonical
+        顺序在该子集上的投影，与构造输入顺序无关）。"""
+        from commerce_ops.application.migration.product_v1.conversion import (
+            ConversionRequest,
+            ConversionStatus,
+            convert_product,
+        )
+
+        source = _heterogeneous_attribute_source(tmp_path)
+        base = _whole_tree_attribute_mapping()
+        mapping = MappingDocument(
+            product_type_mappings=base.product_type_mappings,
+            status_mappings=base.status_mappings,
+            dimension_mappings=base.dimension_mappings,
+            style_code_mappings=base.style_code_mappings,
+            field_rules=base.field_rules[1:] + base.field_rules[:1],
+            supplementary_rules=base.supplementary_rules,
+            media_metadata=base.media_metadata,
+            name_localized_key=base.name_localized_key,
+        )
+        snapshots = _ready_snapshots(source)
+        assert set(snapshots) == {"chal-azul-001", "chal-azul-002"}
+        for key, snapshot in sorted(snapshots.items()):
+            own_keys = _snapshot_attribute_key_set(snapshot)
+            field = mapping.field_rules_for_snapshot(snapshot)
+            supp = mapping.supplementary_rules_for_snapshot(snapshot)
+            # 只含本商品 attributes 内存在的 legacy_key；其余商品规则绝不进入。
+            assert {r.legacy_key for r in field} == (
+                {"main_material", "color_name"} if key == "chal-azul-001" else {"tejido"}
+            )
+            assert {r.legacy_key for r in supp} == (
+                set() if key == "chal-azul-001" else {"cuello"}
+            )
+            assert all(r.legacy_key in own_keys for r in (*field, *supp))
+            # 顺序确定：canonical 字节升序（legacy_key 不相同时即按 legacy_key）。
+            assert [r.legacy_key for r in field] == sorted(
+                r.legacy_key for r in field
+            )
+            assert [r.legacy_key for r in supp] == sorted(
+                r.legacy_key for r in supp
+            )
+            # 直接构造 ConversionRequest：只含本商品规则子集 → READY。
+            conversion = convert_product(
+                ConversionRequest(
+                    snapshot=snapshot,
+                    **mapping.conversion_config_for_snapshot(snapshot),
+                )
+            )
+            assert conversion.status is ConversionStatus.READY, (
+                key,
+                [(i.code, i.field) for i in conversion.issues],
+            )
+            assert conversion.product is not None
+            assert conversion.media_plan is not None
+            assert conversion.sku_request is not None
+
+    def test_out_of_tree_field_rule_fails_closed_at_orchestration_entry(
+        self, tmp_path: Path
+    ) -> None:
+        """映射中不存在于整棵源树的 field 规则必须在统一编排入口整体 fail-closed
+        （dry-run），不得静默吞掉真正未知规则。"""
+        source = _heterogeneous_attribute_source(tmp_path)
+        base = _whole_tree_attribute_mapping()
+        stray = _rule("estampado", "main_material")  # 任一商品都没有该属性
+        mapping = MappingDocument(
+            product_type_mappings=base.product_type_mappings,
+            status_mappings=base.status_mappings,
+            dimension_mappings=base.dimension_mappings,
+            style_code_mappings=base.style_code_mappings,
+            field_rules=base.field_rules + (stray,),
+            supplementary_rules=base.supplementary_rules,
+            media_metadata=base.media_metadata,
+            name_localized_key=base.name_localized_key,
+        )
+        for _round in range(2):  # 确定性：重复执行同错误、同 details。
+            with pytest.raises(InvalidArgumentError) as excinfo:
+                run_dry_run(
+                    source_products_root=os.fspath(source),
+                    target_data_root=os.fspath(tmp_path / "hint"),
+                    mapping=mapping,
+                )
+            assert excinfo.value.details["field"] == "field_rules"
+            assert (
+                excinfo.value.details["reason"] == REASON_ATTRIBUTE_RULE_OUT_OF_TREE
+            )
+            assert excinfo.value.details["count"] == 1
+            # 公开错误不回显 stray legacy_key/源正文。
+            assert "estampado" not in str(excinfo.value)
+
+    def test_out_of_tree_supplementary_rule_fails_closed_at_orchestration_entry(
+        self, tmp_path: Path
+    ) -> None:
+        """supplementary 规则的同一整体 fail-closed 语义（field 先校验；只有
+        field 规则都在树内时才轮到 supplementary）。"""
+        from commerce_ops.application.migration.product_v1.conversion import (
+            LegacySupplementaryRule,
+        )
+
+        source = _heterogeneous_attribute_source(tmp_path)
+        base = _whole_tree_attribute_mapping()
+        stray = LegacySupplementaryRule(
+            legacy_key="marca", key="marca", name_es="Marca", value_unwrap=True
+        )
+        mapping = MappingDocument(
+            product_type_mappings=base.product_type_mappings,
+            status_mappings=base.status_mappings,
+            dimension_mappings=base.dimension_mappings,
+            style_code_mappings=base.style_code_mappings,
+            field_rules=base.field_rules,
+            supplementary_rules=base.supplementary_rules + (stray,),
+            media_metadata=base.media_metadata,
+            name_localized_key=base.name_localized_key,
+        )
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_dry_run(
+                source_products_root=os.fspath(source),
+                target_data_root=os.fspath(tmp_path / "hint"),
+                mapping=mapping,
+            )
+        assert excinfo.value.details["field"] == "supplementary_rules"
+        assert excinfo.value.details["reason"] == REASON_ATTRIBUTE_RULE_OUT_OF_TREE
+        assert excinfo.value.details["count"] == 1
+        assert "marca" not in str(excinfo.value)
+        # 两表同时含 stray → field 先校验（顺序确定）。
+        both = MappingDocument(
+            product_type_mappings=base.product_type_mappings,
+            status_mappings=base.status_mappings,
+            dimension_mappings=base.dimension_mappings,
+            style_code_mappings=base.style_code_mappings,
+            field_rules=base.field_rules + (_rule("estampado", "main_material"),),
+            supplementary_rules=base.supplementary_rules + (stray,),
+            media_metadata=base.media_metadata,
+            name_localized_key=base.name_localized_key,
+        )
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            run_dry_run(
+                source_products_root=os.fspath(source),
+                target_data_root=os.fspath(tmp_path / "hint"),
+                mapping=both,
+            )
+        assert excinfo.value.details["field"] == "field_rules"
+
+    def test_apply_entry_fails_closed_before_executor_for_out_of_tree_rule(
+        self, tmp_path: Path
+    ) -> None:
+        """apply 入口对真正未知属性规则整体 fail-closed：在执行器被调用前拒绝
+        （零目标写、零 executor 副作用）。"""
+        source = _heterogeneous_attribute_source(tmp_path)
+        base = _whole_tree_attribute_mapping()
+        mapping = MappingDocument(
+            product_type_mappings=base.product_type_mappings,
+            status_mappings=base.status_mappings,
+            dimension_mappings=base.dimension_mappings,
+            style_code_mappings=base.style_code_mappings,
+            field_rules=base.field_rules + (_rule("estampado", "main_material"),),
+            supplementary_rules=base.supplementary_rules,
+            media_metadata=base.media_metadata,
+            name_localized_key=base.name_localized_key,
+        )
+        stack = _make_stack(tmp_path / "t1")
+        calls: list[object] = []
+
+        class RecordingExecutor:
+            @property
+            def data_root(self) -> str:
+                return stack.paths.real_data_root
+
+            def execute(self, request: object) -> object:
+                calls.append(request)
+                raise AssertionError("executor must not be reached")
+
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            apply_one_target(
+                executor=RecordingExecutor(),  # type: ignore[arg-type]
+                source_products_root=os.fspath(source),
+                mapping=mapping,
+                context=_admin_context(),
+            )
+        assert excinfo.value.details["field"] == "field_rules"
+        assert excinfo.value.details["reason"] == REASON_ATTRIBUTE_RULE_OUT_OF_TREE
+        assert excinfo.value.details["count"] == 1
+        assert calls == []
+
+    def test_apply_request_scope_deterministic_no_swallowed_rules(
+        self, tmp_path: Path
+    ) -> None:
+        """apply/report 路径：同一整树 MappingDocument（全部规则 legacy_key 都在源
+        树内）时，apply 请求携带确定性的整树规则作用域（每个声明规则都在进入执行器
+        前被验证在树内，绝不静默吞掉）；product_keys 覆盖全部 READY 商品。"""
+        source = _heterogeneous_attribute_source(tmp_path)
+        mapping = _whole_tree_attribute_mapping()
+        stack = _make_stack(tmp_path / "t1")
+        captured: list[OfflineMigrationRequest] = []
+
+        class RecordingExecutor:
+            @property
+            def data_root(self) -> str:
+                return stack.paths.real_data_root
+
+            def execute(self, request: OfflineMigrationRequest) -> MigrationApplyResult:
+                captured.append(request)
+                return MigrationApplyResult(
+                    status=MigrationApplyStatus.COMPLETED,
+                    run_id="run-recorded-1",
+                    product_count=2,
+                    completed_products=2,
+                )
+
+        outcome = apply_one_target(
+            executor=RecordingExecutor(),  # type: ignore[arg-type]
+            source_products_root=os.fspath(source),
+            mapping=mapping,
+            context=_admin_context(),
+        )
+        assert outcome.status == MigrationApplyStatus.COMPLETED
+        assert len(captured) == 1
+        request = captured[0]
+        assert request.product_keys == ("chal-azul-001", "chal-azul-002")
+        # 整树规则作用域进入执行器前全部已验证在源树内；没有真正未知规则被静默
+        # 吞掉（与映射声明集逐字节一致）。
+        assert {r.legacy_key for r in request.field_rules} == {
+            r.legacy_key for r in mapping.field_rules
+        }
+        assert {r.legacy_key for r in request.supplementary_rules} == {
+            r.legacy_key for r in mapping.supplementary_rules
+        }
+        assert {r.legacy_key for r in request.field_rules} == {
+            "main_material", "color_name", "tejido"}
+        assert {r.legacy_key for r in request.supplementary_rules} == {"cuello"}
+
+    def test_direct_product_v1_conversion_missing_rule_semantics_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        """直接调用 product_v1.convert_product 的既有缺失属性规则拒绝语义不变
+        （请求内带一个不属于该商品 attributes 的规则仍按单商品 fail-closed 拒绝）。"""
+        from commerce_ops.application.migration.product_v1.conversion import (
+            ConversionRequest,
+            ConversionStatus,
+            convert_product,
+        )
+
+        source = _heterogeneous_attribute_source(tmp_path)
+        snap = _ready_snapshots(source)["chal-azul-001"]
+        mapping = _whole_tree_attribute_mapping()
+        # 直接单商品转换 + 请求内带整树规则（含仅属于 chal-azul-002 的规则）→
+        # 既有语义：稳定 blocked（attribute_value_missing），不会静默忽略。
+        blocked = convert_product(
+            ConversionRequest(snapshot=snap, **mapping.conversion_config())
+        )
+        assert blocked.status is ConversionStatus.BLOCKED
+        assert "attribute_value_missing" in [issue.code for issue in blocked.issues]
+        # 同一 snapshot 只带自己子集 → READY（修复只发生在统一编排的请求构造面）。
+        ready = convert_product(
+            ConversionRequest(
+                snapshot=snap,
+                **mapping.conversion_config_for_snapshot(snap),
             )
         )
         assert ready.status is ConversionStatus.READY

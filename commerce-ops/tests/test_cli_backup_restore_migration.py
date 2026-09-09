@@ -744,6 +744,129 @@ class TestMigrationDryRunReal:
         assert str(base) not in json.dumps(payload)
         assert "source-products" not in json.dumps(payload)
 
+    def test_dry_run_heterogeneous_attribute_rules_ready_and_out_of_tree_fails_closed(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """S7-04 属性规则作用域：两个商品属性键集合互不相同、同一整树 MappingDocument
+        时 dry-run ready（另一商品规则不造成 attribute_value_missing）；映射声明源树
+        任一商品都没有的属性规则时整体 fail-closed（field 与 supplementary 同语义）。"""
+        from commerce_ops.application.migration.product_v1.conversion import (
+            LegacySupplementaryRule,
+        )
+        from commerce_ops.application.migration.unified import MappingDocument
+        from test_product_v1_migration_apply_service import (
+            _rule,
+            conversion_config,
+            write_two_products,
+        )
+
+        base = _real(tmp_path)
+        source = base / "source-products"
+        source.mkdir(parents=True, exist_ok=True)
+        write_two_products(source)
+        # chal-azul-002 的属性键集合与 chal-azul-001 互不相交（tejido→main_material
+        # field + cuello supplementary）；两商品媒体字节相同（并集即每个商品自身）。
+        pdir = source / "chal-azul-002"
+        doc = json.loads((pdir / "product.json").read_bytes())
+        doc["attributes"] = {
+            "tejido": {"value": "lana de alpaca", "raw_value": "alpaca"},
+            "cuello": {"value": "redondo", "raw_value": "redondo"},
+        }
+        (pdir / "product.json").write_bytes(
+            json.dumps(doc, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        )
+        base_config = conversion_config()
+
+        def tree_mapping() -> MappingDocument:
+            return MappingDocument(
+                product_type_mappings=base_config["product_type_mappings"],
+                status_mappings=base_config["status_mappings"],
+                dimension_mappings=base_config["dimension_mappings"],
+                style_code_mappings=base_config["style_code_mappings"],
+                field_rules=base_config["field_rules"]
+                + (_rule("tejido", "main_material"),),
+                supplementary_rules=(
+                    LegacySupplementaryRule(
+                        legacy_key="cuello",
+                        key="cuello",
+                        name_es="Cuello",
+                        value_unwrap=True,
+                    ),
+                ),
+                media_metadata=base_config["media_metadata"],
+            )
+
+        mapping_path = _write_mapping(
+            base,
+            json.dumps(
+                tree_mapping().to_jsonable(), ensure_ascii=False, sort_keys=True
+            ).encode("utf-8"),
+        )
+        code = main(_dry_run_argv(source, base / "hint", mapping_path),
+                    registrar=_migration_registrar())
+        assert code == EXIT_OK
+        payload = _stdout_json(capsys)
+        assert payload["status"] == "ready"
+        assert payload["ready_count"] == 2
+        assert "attribute_value_missing" not in json.dumps(payload)
+
+        # 同一整树映射 + 一个源树中不存在的 field 规则 → 编排入口整体 fail-closed。
+        stray_field = MappingDocument(
+            product_type_mappings=base_config["product_type_mappings"],
+            status_mappings=base_config["status_mappings"],
+            dimension_mappings=base_config["dimension_mappings"],
+            style_code_mappings=base_config["style_code_mappings"],
+            field_rules=base_config["field_rules"]
+            + (_rule("tejido", "main_material"),)
+            + (_rule("estampado", "main_material"),),
+            supplementary_rules=tree_mapping().supplementary_rules,
+            media_metadata=base_config["media_metadata"],
+        )
+        stray_path = _write_mapping(
+            base,
+            json.dumps(
+                stray_field.to_jsonable(), ensure_ascii=False, sort_keys=True
+            ).encode("utf-8"),
+        )
+        code = main(_dry_run_argv(source, base / "hint", stray_path),
+                    registrar=_migration_registrar())
+        assert code == EXIT_ERROR
+        payload = _stdout_json(capsys)
+        assert payload["code"] == "invalid_argument"
+        assert payload["reason"] == "attribute_rule_out_of_tree"
+        assert str(base) not in json.dumps(payload)
+        assert "source-products" not in json.dumps(payload)
+
+        # 同一语义对 supplementary 规则（映射文件 round-trip 后仍整体 fail-closed）。
+        stray_supp = MappingDocument(
+            product_type_mappings=base_config["product_type_mappings"],
+            status_mappings=base_config["status_mappings"],
+            dimension_mappings=base_config["dimension_mappings"],
+            style_code_mappings=base_config["style_code_mappings"],
+            field_rules=tree_mapping().field_rules,
+            supplementary_rules=tree_mapping().supplementary_rules
+            + (
+                LegacySupplementaryRule(
+                    legacy_key="marca", key="marca", name_es="Marca", value_unwrap=True
+                ),
+            ),
+            media_metadata=base_config["media_metadata"],
+        )
+        stray_supp_path = _write_mapping(
+            base,
+            json.dumps(
+                stray_supp.to_jsonable(), ensure_ascii=False, sort_keys=True
+            ).encode("utf-8"),
+        )
+        code = main(_dry_run_argv(source, base / "hint", stray_supp_path),
+                    registrar=_migration_registrar())
+        assert code == EXIT_ERROR
+        payload = _stdout_json(capsys)
+        assert payload["code"] == "invalid_argument"
+        assert payload["reason"] == "attribute_rule_out_of_tree"
+        assert str(base) not in json.dumps(payload)
+        assert "source-products" not in json.dumps(payload)
+
 
 # ---------------------------------------------------------------------------
 # migration：apply / verify / report

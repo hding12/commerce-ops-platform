@@ -31,6 +31,7 @@ from .contracts import (
     MappingDocument,
     REASON_PLAN_HASH_MISMATCH,
     REASON_SOURCE_HASH_CHANGED,
+    require_attribute_rules_in_tree,
     require_media_metadata_in_tree,
 )
 from .report import (
@@ -248,6 +249,14 @@ def run_dry_run(
     # 真正未知项在编排入口整体 fail-closed，绝不静默吞掉（逐商品子集只负责
     # 把每个 ConversionRequest 收敛到它自己 snapshot 的 SHA）。
     require_media_metadata_in_tree(
+        mapping, (record.snapshot for record in report.products if record.snapshot is not None)
+    )
+    # 属性规则作用域（S7-04 修复）：整树 field_rules / supplementary_rules 的每个
+    # legacy_key 都必须存在于整棵源树（READY 快照的 product.json attributes 键
+    # 并集）内；映射声明源树不存在的规则在编排入口整体 fail-closed，绝不静默吞
+    # 掉（逐商品子集只负责把每个 ConversionRequest 收敛到它自己 attributes 内
+    # 实际存在的规则，避免另一商品规则造成 attribute_value_missing）。
+    require_attribute_rules_in_tree(
         mapping, (record.snapshot for record in report.products if record.snapshot is not None)
     )
     # 转换阶段（内存、零写）→ 状态行。
