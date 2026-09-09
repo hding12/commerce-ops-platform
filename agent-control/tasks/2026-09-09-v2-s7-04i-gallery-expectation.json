@@ -1,0 +1,36 @@
+{
+  "task_id": "2026-09-09-v2-s7-04i-gallery-expectation",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-04i-gallery-expectation",
+  "objective": "修复全量回归中的迁移 Gallery 可选组合歧义。给 TargetExpectation 增加严格 bool gallery_seed_required，由 ProductV1MigrationApplyService 是否注入 gallery_repository 明确设置：true 时 MATCHING_RUN 对 completed 商品无条件要求 Gallery 精确覆盖；false 时 media_asset_facts/product_gallery_assets/media_mutations 必须全空。禁止根据表是否为空猜测。字段不进入 run identity/业务指纹，仅作为当前执行器的目标归属合同。确保正式 maintenance composition 注入 Gallery 时为 true，测试/旧可选 service 为 false，复跑均幂等且互相不能误放行。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/apply_service.py",
+    "commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_service.py",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_integration.py",
+    "commerce-ops/tests/test_cli_backup_restore_migration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/**",
+    "product-core/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_product_v1_migration_target_guard.py commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_product_v1_migration_apply_integration.py commerce-ops/tests/test_cli_backup_restore_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "gallery_seed_required=true 的 completed 目标 Gallery 全空或缺任一商品关联必须 fail-closed；完整 seed 可幂等复跑。",
+    "gallery_seed_required=false 的目标三张媒体表必须全空且 completed 目标可幂等复跑；任何媒体行必须 fail-closed。",
+    "字段不改变 run_id、migration evidence 或业务快照；正式 composition 继续自动启用严格 Gallery seed。",
+    "最小实现和代表性测试，不读取正式运行态、不联网、提交一笔 allowlist commit。"
+  ]
+}
