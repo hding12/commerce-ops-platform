@@ -1,0 +1,28 @@
+{
+  "task_id": "2026-09-09-v2-s7-04j-deterministic-report-test",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-04j-deterministic-report-test",
+  "objective": "更新一个已被 S7-04d 稳定 SKU 业务指纹修复淘汰的旧测试断言：test_default_migration_apply_idempotent_and_verify_then_report 仍预期双目标因时间字段 not_clean/exit 1，但规范化业务快照已正确排除时间且 SKU 指纹不含 assigned_at，真实结果应 clean/exit 0。只调整该测试的期望和注释，必须断言 report status clean、identical true、difference_count 0；不得修改生产代码。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_cli_maintenance_composition.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "product-core/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_cli_maintenance_composition.py::TestDefaultMigrationActions::test_default_migration_apply_idempotent_and_verify_then_report",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "测试明确断言双目标报告 clean、identical=true、difference_count=0、CLI exit 0。",
+    "仅修改指定测试文件，不降低生产断言或吞掉差异。",
+    "不读取正式运行态、不联网、提交一笔 allowlist commit。"
+  ]
+}
