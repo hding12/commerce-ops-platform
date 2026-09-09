@@ -559,6 +559,7 @@ def test_dispatch_injected_allowed_hosts_seam_wins_over_env(tmp_path) -> None:
         allowed_hosts={"seam.example.com"},
         csrf_secret=_CSRF,
         intake_services=_intake_services(),
+        channel_services=_channel_services(),
         initialize=_noop,
         open_runtime=lambda _cfg: SimpleNamespace(web_dependencies=fake_web_dependencies),
         recover=_noop,
@@ -742,16 +743,20 @@ def test_csrf_read_swap_to_different_regular_file_still_verified(tmp_path, monke
     assert swapped
 
 
-def test_production_default_csrf_file_reaches_groups_gate(tmp_path) -> None:
-    """生产缺省 CSRF 文件合法且 intake 已装配：读文件成功后进入组门禁
-    （channel 未注入 → unavailable_dependencies，证明文件已被接受）。"""
+def test_production_default_csrf_file_reaches_channel_settings_gate(tmp_path) -> None:
+    """生产缺省 CSRF 文件合法且 intake 已注入：读文件成功后进入 channel 默认装配
+    可行性门禁（未注入 channel_services 也未提供已解析设置 → 稳定
+    ``channel_settings_required``，证明 CSRF 文件已被接受且不静默关闭渠道组）。"""
     config = _config(tmp_path)
     _write_csrf_secret(config)
     with pytest.raises(ConfigurationError) as exc:
         cli_web.serve(config, intake_services=_intake_services())
     error = exc.value
-    assert error.details["reason"] == "unavailable_dependencies"
-    assert sorted(error.details["groups"]) == ["channel_services"]
+    assert error.details["reason"] == "channel_settings_required"
+    assert error.details["field"] == "channel_services"
+    blob = f"{error}"
+    assert config.secrets_root not in blob
+    assert config.data_root not in blob
 
 
 def test_injected_csrf_secret_priority_dispatch(
@@ -858,21 +863,42 @@ def test_serve_requires_csrf_before_any_boot(tmp_path) -> None:
     assert _config(tmp_path).data_root not in f"{error}"
 
 
-def test_serve_missing_channel_group_fail_closed(tmp_path) -> None:
-    """intake 组已装配/注入（S7-01ac），channel 未注入完整 bundle → 稳定 blocker
-    （只缺 channel；不静默关闭任何组）。"""
+def test_bad_build_channel_services_seam_fail_closed(tmp_path) -> None:
+    """serve 的 ``build_channel_services`` seam 非窄可调用 → 启动恢复后稳定
+    ``dependency_invalid`` fail-closed（坏 builder 不静默切回/fake、不打到
+    web_dependencies/app）。"""
+    from commerce_ops.cli import intake_settings as intake_settings_mod
+
     config = _config(tmp_path)
+    settings = intake_settings_mod.resolve_intake_production_settings(
+        {
+            ENV_INTAKE_BASE_URL: _GOOD_BASE_URL,
+            ENV_INTAKE_MODEL: _GOOD_MODEL,
+            ENV_INTAKE_CREDENTIAL_REF: _GOOD_REF,
+        }
+    )
+    events: list[str] = []
+
+    def record_recover(runtime: Any) -> Any:
+        events.append("recover")
+        return runtime.recovery_service.recover_pending()
+
     with pytest.raises(ConfigurationError) as exc:
-        cli_web.serve(config, csrf_secret=_CSRF, intake_services=_intake_services())
+        cli_web.serve(
+            config,
+            csrf_secret=_CSRF,
+            intake_services=_intake_services(),
+            intake_settings=settings,
+            build_channel_services=object(),  # 非可调用窄 seam → fail-closed
+            recover=record_recover,
+        )
     error = exc.value
-    assert error.details["reason"] == "unavailable_dependencies"
-    assert sorted(error.details["groups"]) == ["channel_services"]
-    blockers = error.details["blockers"]
-    assert set(blockers) == {"channel"}
-    assert "PlanPayloadComposer" in blockers["channel"]
-    # 公开 message 不含路径/细节（details 已单独断言）
-    blob = f"{error} | {config.data_root}"
-    assert "web dependency groups are not provided" in blob
+    assert error.details["reason"] == "dependency_invalid"
+    assert error.message == "build_channel_services 必须可调用"
+    assert events == ["recover"]  # 恢复先于装配门禁；坏 seam 在装配处 fail-closed
+    blob = f"{error}"
+    assert config.data_root not in blob
+    assert _GOOD_BASE_URL not in blob
 
 
 def test_serve_without_intake_bundle_or_settings_fails_before_boot(tmp_path) -> None:
@@ -1074,7 +1100,8 @@ def test_boot_order_recovery_before_app_and_once(
 
 
 def test_recovery_runs_before_app_even_when_channel_group_missing(tmp_path) -> None:
-    """恢复先于依赖校验：即使 channel 缺组 fail-closed，恢复也已在 app 之前执行一次。"""
+    """恢复先于 app 构造：即使 channel 默认装配在依赖阶段 fail-closed，恢复也已在
+    app 之前执行一次（不因任何依赖失败跳过启动恢复）。"""
     config = _config(tmp_path)
     events: list[str] = []
 
@@ -1082,16 +1109,20 @@ def test_recovery_runs_before_app_even_when_channel_group_missing(tmp_path) -> N
         events.append("recover")
         return runtime.recovery_service.recover_pending()
 
+    def boom_builder(runtime: Any, ai_profile: Any) -> Any:
+        raise AssertionError("should not reach a healthy default channel builder")
+
     with pytest.raises(ConfigurationError) as exc:
         cli_web.serve(
             config,
             csrf_secret=_CSRF,
-            intake_services=_intake_services(),  # intake 已装配；channel 缺失
+            intake_settings=object(),  # 坏 settings/profile → 派生 fail-closed
+            intake_services=_intake_services(),
+            build_channel_services=boom_builder,
             recover=record_recover,
         )
-    assert exc.value.details["reason"] == "unavailable_dependencies"
-    assert sorted(exc.value.details["groups"]) == ["channel_services"]
-    assert events == ["recover"]  # 已先执行一次恢复
+    assert exc.value.details["reason"] == "dependency_invalid"
+    assert events == ["recover"]  # 恢复已先执行一次；派生失败才 fail-closed
 
 
 def test_default_intake_env_parsed_and_assembled_after_recovery(tmp_path) -> None:
@@ -1167,10 +1198,74 @@ def test_default_intake_env_parsed_and_assembled_after_recovery(tmp_path) -> Non
     )
 
 
-def test_serve_default_settings_real_bundle_reaches_channel_gate(tmp_path) -> None:
-    """serve 直接调用 + 已解析设置（无 build seam）：真实 open_runtime/恢复后用
-    默认生产 builder 装配**真实** Intake bundle，随后才在 channel 组门禁
-    fail-closed（不静默关闭、不 fake）。"""
+def test_serve_default_settings_real_four_group_bundles(tmp_path) -> None:
+    """serve 直接调用 + 已解析设置 + 无 builder seam：真实 open_runtime/恢复后，
+    默认生产 builder 装配**真实** Intake 与 Channel bundle，四组到达
+    web_dependencies（media/inventory 由生产代码默认装配真实 bundle）；注入
+    app_factory/runner 拦截，不启动真实 uvicorn。"""
+    from commerce_ops.application.system import SystemRuntimeMode
+    from commerce_ops.cli import bootstrap as bootstrap_mod
+    from commerce_ops.cli import intake_settings as intake_settings_mod
+    from commerce_ops.web.api import (
+        ChannelApiServices,
+        IntakeApiServices,
+        InventoryApiServices,
+        MediaApiServices,
+    )
+
+    config = _config(tmp_path)
+    settings = intake_settings_mod.resolve_intake_production_settings(
+        {
+            ENV_INTAKE_BASE_URL: _GOOD_BASE_URL,
+            ENV_INTAKE_MODEL: _GOOD_MODEL,
+            ENV_INTAKE_CREDENTIAL_REF: _GOOD_REF,
+        }
+    )
+    deps: dict[str, Any] = {}
+    events: list[str] = []
+
+    def capture_app(**kwargs: Any) -> Any:
+        deps.update(kwargs)
+        events.append("app")
+        return object()
+
+    def capture_runner(app: Any, *, host: str, port: int) -> None:
+        events.append("runner")
+
+    cli_web.serve(
+        config,
+        csrf_secret=_CSRF,
+        intake_settings=settings,
+        app_factory=capture_app,
+        runner=capture_runner,
+    )
+    assert events == ["app", "runner"]
+    # 默认 Web 四组服务对象图完整且为真实 bundle（无 fake/None）
+    assert isinstance(deps["intake_services"], IntakeApiServices)
+    assert isinstance(deps["channel_services"], ChannelApiServices)
+    assert isinstance(deps["media_services"], MediaApiServices)
+    assert isinstance(deps["inventory_services"], InventoryApiServices)
+    # 渠道 AI Profile 由同一已解析设置确定性派生（独立 task_type，连接复用）
+    from commerce_ops.application.ai import ProfileSnapshot
+
+    channel_profile = deps["channel_services"].ai._profile
+    assert isinstance(channel_profile, ProfileSnapshot)
+    assert channel_profile.task_type == cli_web.CHANNEL_AI_TASK_TYPE
+    assert channel_profile.base_url == _GOOD_BASE_URL
+    assert channel_profile.model == _GOOD_MODEL
+    assert channel_profile.credential_ref == _GOOD_REF
+    # 服务启动未绕过维护只读门禁（重新打开后运行模式仍 MAINTENANCE_READ_ONLY）
+    reopened = bootstrap_mod.open_runtime(config)
+    assert reopened.runtime_mode is SystemRuntimeMode.MAINTENANCE_READ_ONLY
+    blob = f"{settings!r} | {config.data_root} | {config.secrets_root}"
+    assert _GOOD_BASE_URL not in blob
+
+
+def test_default_channel_assembled_after_recovery_on_same_runtime(tmp_path) -> None:
+    """serve 未显式注入 channel_services 时，在 open/recover 之后用同一 Runtime +
+    由已解析设置确定性派生的渠道 AI Profile 装配（窄 seam 记录）；显式注入
+    channel_services 时不调用默认 builder（注入优先）。"""
+    from commerce_ops.application.ai import ProfileSnapshot
     from commerce_ops.cli import intake_settings as intake_settings_mod
 
     config = _config(tmp_path)
@@ -1181,14 +1276,162 @@ def test_serve_default_settings_real_bundle_reaches_channel_gate(tmp_path) -> No
             ENV_INTAKE_CREDENTIAL_REF: _GOOD_REF,
         }
     )
-    with pytest.raises(ConfigurationError) as exc:
-        cli_web.serve(config, csrf_secret=_CSRF, intake_settings=settings)
-    error = exc.value
-    assert error.details["reason"] == "unavailable_dependencies"
-    assert sorted(error.details["groups"]) == ["channel_services"]
-    blob = f"{error}"
-    assert config.data_root not in blob
-    assert _GOOD_BASE_URL not in blob
+    events: list[str] = []
+    received: dict[str, Any] = {}
+
+    def fake_web_dependencies(**kwargs: Any) -> Any:
+        events.append("deps")
+        received["web_kwargs"] = kwargs
+        return SimpleNamespace(to_create_app_kwargs=lambda: dict(kwargs))
+
+    fake_runtime = SimpleNamespace(web_dependencies=fake_web_dependencies)
+
+    def record_open(_cfg: RuntimeConfig) -> Any:
+        events.append("open")
+        return fake_runtime
+
+    def record_recover(_runtime: Any) -> Any:
+        events.append("recover")
+        return SimpleNamespace(scanned=0)
+
+    def record_channel(runtime: Any, ai_profile: Any) -> Any:
+        events.append("build_channel")
+        received["runtime"] = runtime
+        received["ai_profile"] = ai_profile
+        return _channel_services()
+
+    def record_app(**kwargs: Any) -> Any:
+        events.append("app")
+        return object()
+
+    cli_web.serve(
+        config,
+        csrf_secret=_CSRF,
+        intake_services=_intake_services(),
+        intake_settings=settings,
+        build_channel_services=record_channel,
+        initialize=_noop,
+        open_runtime=record_open,
+        recover=record_recover,
+        app_factory=record_app,
+        runner=lambda _app, *, host, port: events.append("runner"),
+    )
+    assert events == ["open", "recover", "build_channel", "deps", "app", "runner"]
+    assert received["runtime"] is fake_runtime  # 同一 Runtime 传入默认装配
+    profile = received["ai_profile"]
+    assert isinstance(profile, ProfileSnapshot)
+    assert profile.profile_key == cli_web.CHANNEL_AI_PROFILE_KEY
+    assert profile.task_type == cli_web.CHANNEL_AI_TASK_TYPE
+    assert profile.credential_ref == _GOOD_REF
+    assert profile.base_url == _GOOD_BASE_URL
+    assert profile.model == _GOOD_MODEL
+    assert received["web_kwargs"]["channel_services"] is not None
+    assert received["web_kwargs"]["intake_services"] is not None
+
+    # —— 显式注入 channel_services 优先：默认 builder（记录 seam）不被调用 ——
+    events2: list[str] = []
+    injected = _channel_services()
+    captured: dict[str, Any] = {}
+
+    def unused_channel(runtime: Any, ai_profile: Any) -> Any:
+        events2.append("build_channel")
+        return _channel_services()
+
+    cli_web.serve(
+        config,
+        csrf_secret=_CSRF,
+        intake_services=_intake_services(),
+        channel_services=injected,
+        build_channel_services=unused_channel,
+        initialize=_noop,
+        open_runtime=lambda _cfg: SimpleNamespace(
+            web_dependencies=lambda **kw: SimpleNamespace(
+                to_create_app_kwargs=lambda: (captured.update(kw) or dict(kw))
+            )
+        ),
+        recover=_noop,
+        app_factory=lambda **_kwargs: object(),
+        runner=lambda _app, *, host, port: None,
+    )
+    assert events2 == []  # 显式注入时默认 channel builder 不被调用
+    assert captured["channel_services"] is injected
+
+
+def test_dispatch_resolves_intake_env_once_for_default_assembly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """dispatch 只在 Intake/Channel 默认装配需要时解析一次同一 INTAKE_AI_* 设置；
+    该设置同时驱动 intake 默认装配与渠道 AI Profile 派生（同一对象）。"""
+    from commerce_ops.application.ai import ProfileSnapshot
+    from commerce_ops.cli import intake_settings as intake_settings_mod
+
+    config = _config(tmp_path)
+    env = _serve_env(config, intake=True)
+    calls: list[Any] = []
+    real_resolve = intake_settings_mod.resolve_intake_production_settings
+
+    def counting_resolve(e: object = None) -> Any:
+        calls.append(e)
+        return real_resolve(e)
+
+    monkeypatch.setattr(
+        intake_settings_mod, "resolve_intake_production_settings", counting_resolve
+    )
+    events: list[str] = []
+    received: dict[str, Any] = {}
+
+    def fake_web_dependencies(**kwargs: Any) -> Any:
+        events.append("deps")
+        received["web_kwargs"] = kwargs
+        return SimpleNamespace(to_create_app_kwargs=lambda: dict(kwargs))
+
+    fake_runtime = SimpleNamespace(web_dependencies=fake_web_dependencies)
+
+    def record_open(_cfg: RuntimeConfig) -> Any:
+        events.append("open")
+        return fake_runtime
+
+    def record_recover(_runtime: Any) -> Any:
+        events.append("recover")
+        return SimpleNamespace(scanned=0)
+
+    def build_intake(runtime: Any, settings: Any) -> Any:
+        events.append("build_intake")
+        received["settings"] = settings
+        return _intake_services()
+
+    def build_channel(runtime: Any, ai_profile: Any) -> Any:
+        events.append("build_channel")
+        received["ai_profile"] = ai_profile
+        return _channel_services()
+
+    registrar = _web_registrar()
+    parser = registrar.build_parser()
+    ns = parser.parse_args(["web", "serve"])
+    rc = cli_web.dispatch(
+        ns,
+        environ=env,
+        csrf_secret=_CSRF,
+        build_intake_services=build_intake,
+        build_channel_services=build_channel,
+        initialize=_noop,
+        open_runtime=record_open,
+        recover=record_recover,
+        app_factory=lambda **_kwargs: object(),
+        runner=lambda _app, *, host, port: events.append("runner"),
+    )
+    assert rc == int(ExitCode.OK)
+    assert len(calls) == 1  # 只解析一次同一 env
+    assert events == [
+        "open", "recover", "build_intake", "build_channel", "deps", "runner",
+    ]
+    from commerce_ops.cli.intake_settings import IntakeProductionSettings
+
+    assert type(received["settings"]) is IntakeProductionSettings
+    assert isinstance(received["ai_profile"], ProfileSnapshot)
+    assert received["ai_profile"].task_type == cli_web.CHANNEL_AI_TASK_TYPE
+    assert received["web_kwargs"]["intake_services"] is not None
+    assert received["web_kwargs"]["channel_services"] is not None
 
 
 def test_complete_dependencies_forwarded_to_app_factory(tmp_path) -> None:
@@ -1235,6 +1478,8 @@ def test_uvicorn_runner_single_process_lazy_params(
     """默认 runner：惰性导入 uvicorn，以 app 实例单进程运行（无 workers/reload）。"""
     config = _config(tmp_path)
     calls: list[tuple[Any, dict[str, Any]]] = []
+    # 消除同文件其它真实引导测试可能留下的 uvicorn 模块（默认 runner 才惰性导入）
+    sys.modules.pop("uvicorn", None)
     assert "uvicorn" not in sys.modules  # 模块导入面惰性：运行前不拉入 uvicorn
 
     class _FakeUvicorn:

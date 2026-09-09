@@ -33,8 +33,9 @@
   自动迁移既有落后 DB、绝不静默 enable-writes**（运行模式只读自持久 system state，
   本模块无任何模式写入）。
 - **生产组合纪律（不静默关闭）**：Web 依赖只经 ``Runtime.web_dependencies``（
-  ``require_all_groups=True`` 固定）构造。**intake 组（S7-01ac）**在未显式注入
-  完整 bundle 时，由本模块生产缺省装配：``dispatch`` 从**同一 environ** 解析
+  ``require_all_groups=True`` 固定）构造。**intake 组（S7-01ac）与 channel 组
+  （S7-01ae）**在未显式注入完整 bundle 时，由本模块生产缺省装配：``dispatch``
+  只在 Intake 与 Channel 默认装配**至少一者需要**时从**同一 environ** 解析一次
   ``INTAKE_AI_BASE_URL`` / ``INTAKE_AI_MODEL`` / ``INTAKE_AI_CREDENTIAL_REF``
   （``cli.intake_settings`` 纯解析面；三项必填、base URL 必须远端 HTTPS、缺配置
   /HTTP remote/坏 model/ref/空内置目录稳定 ``configuration_error`` 并在任何
@@ -42,10 +43,16 @@
   **同一 Runtime + 已解析设置**经真实 ``cli.intake_composition``
   ``build_default_intake_api_services`` 构造真实 ``IntakeApiServices``（构造零
   secret/网络 IO；API key 只在实际推理时按 ``credential_ref`` 经统一
-  ``FileCredentialResolver`` 解析）；显式注入的 ``intake_services`` 优先且**不要求
-  /不解析**三项 Intake env。channel 组未显式注入完整 bundle 时仍按既有阻塞符号抛
-  稳定 ``configuration_error``（details 带 ``groups``/``blockers``）；media/
-  inventory 组由生产代码自动装配真实 bundle。
+  ``FileCredentialResolver`` 解析）；channel 缺省装配在启动恢复后用同一 Runtime +
+  ``derive_channel_ai_profile`` 从同一设置确定性派生的**独立冻结渠道 AI
+  Profile**（复用已校验远端连接的 provider/base_url/model/credential_ref/
+  capabilities/parameters，替换为独立受控 profile_key 与 task_type
+  ``channel_category_assistance``，不把渠道调用记为 ``intake_proposal``；构造零
+  secret/网络 IO）经真实 ``cli.channel_composition``
+  ``build_channel_api_services`` 构造真实 ``ChannelApiServices``。显式注入的
+  ``intake_services`` / ``channel_services`` 优先且**不要求/不解析**三项 Intake
+  env（两组同时显式注入时不解析环境变量）；media/inventory 组由生产代码自动
+  装配真实 bundle。
 - **CSRF 默认来源（S7-01v）**：``csrf_secret`` 与 ``csrf_secret_provider`` 都未
   显式注入时，生产默认 provider 只读取 ``<COMMERCE_OPS_SECRETS_ROOT>/web/
   csrf.secret``（``os.open(..., O_NOFOLLOW)`` 打开后在同一 fd 上复核：非符号
@@ -59,7 +66,10 @@
   ``trusted_proxy_hosts`` / ``clock`` / 四组服务 bundle（intake/media/inventory/
   channel），以及 S7-01ac 新增的 ``intake_settings``（已解析的 Intake 生产设置，
   缺省由 ``dispatch`` 从同一 environ 解析）与 ``build_intake_services``（缺省为
-  真实 ``cli.intake_composition`` 生产装配）seam；另有测试专用的 ``initialize`` /
+  真实 ``cli.intake_composition`` 生产装配）、S7-01ae 新增的
+  ``build_channel_services``（窄 seam：``Callable[[runtime, ai_profile], bundle]``，
+  缺省为真实 ``cli.channel_composition`` 生产装配；坏 builder/派生失败/坏
+  bundle 一律稳定 fail-closed）seam；另有测试专用的 ``initialize`` /
   ``open_runtime`` / ``recover`` / ``app_factory`` / ``runner`` 工厂。缺省值全部
   指向生产实现；测试注入合成依赖/替身 runner，**不启动真实外网、不触碰真实数据
   或凭证**。
@@ -72,8 +82,9 @@
 
 本模块只使用 Python 标准库 + 既有冻结合同/CLI 骨架/bootstrap/`_errors`/
 ``deploy_assets``（Host allowlist 语法与 CSRF 文件策略的唯一静态实现）与
-``intake_settings``（Intake 三项非敏感环境配置解析面，S7-01ac）；
-``commerce_ops.web``、FastAPI、uvicorn、intake 生产组合均在需要时才惰性导入。
+``intake_settings``（Intake 三项非敏感环境配置解析面，S7-01ac；渠道 AI Profile
+的确定性派生面，S7-01ae）；
+``commerce_ops.web``、FastAPI、uvicorn、intake/channel 生产组合均在需要时才惰性导入。
 """
 
 from __future__ import annotations
@@ -108,6 +119,9 @@ __all__ = [
     "MIN_PORT",
     "MAX_PORT",
     "LOOPBACK_HOSTS",
+    "CHANNEL_AI_PROFILE_KEY",
+    "CHANNEL_AI_TASK_TYPE",
+    "derive_channel_ai_profile",
     "configure",
     "dispatch",
     "serve",
@@ -152,6 +166,19 @@ _REASON_ALLOWED_HOSTS_REQUIRED = "allowed_hosts_required"
 _REASON_ALLOWED_HOSTS_INVALID = "invalid_allowed_hosts"
 #: Intake 默认装配不可行：既未注入完整 bundle 也未提供已解析生产设置（S7-01ac）。
 _REASON_INTAKE_SETTINGS_REQUIRED = "intake_settings_required"
+#: Channel 默认装配不可行：未注入完整 bundle、也未提供已解析生产设置用于派生
+#: 渠道 AI Profile（S7-01ae）。
+_REASON_CHANNEL_SETTINGS_REQUIRED = "channel_settings_required"
+
+# ---------------------------------------------------------------------------
+# 渠道类目辅助 AI Profile 的独立受控身份（S7-01ae；变更须 Codex 审核）
+# ---------------------------------------------------------------------------
+
+#: 渠道类目辅助 Profile 的独立受控 profile_key（machine token；与 intake 的
+#: ``intake_production_v1`` 隔离，不把渠道调用记为 ``intake_proposal``）。
+CHANNEL_AI_PROFILE_KEY: str = "channel_category_assistance_v1"
+#: 渠道类目辅助任务的固定 task_type（machine token；Profile 摘要白名单身份）。
+CHANNEL_AI_TASK_TYPE: str = "channel_category_assistance"
 
 # 安全固定文案（不携带任何内部细节）。
 _UNEXPECTED_ERROR_TEXT = "发生未预期的内部错误。"
@@ -323,6 +350,65 @@ def read_production_csrf_secret(config: RuntimeConfig) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# 渠道 AI Profile 确定性派生（S7-01ae；零 secret/环境/网络 IO）
+# ---------------------------------------------------------------------------
+
+
+def derive_channel_ai_profile(settings: Any) -> Any:
+    """从已解析 ``IntakeProductionSettings`` 确定性派生渠道类目辅助冻结 Profile。
+
+    渠道默认装配复用**同一份已校验远端模型连接配置**：把
+    ``settings.generation_settings.profile`` 的 provider/base_url/model/
+    credential_ref/capabilities/parameters（及 prompt/schema 版本标签）原样
+    派生为新的冻结 ``ProfileSnapshot``，只替换为独立受控 ``profile_key``（
+    ``channel_category_assistance_v1``）与 ``task_type``（
+    ``channel_category_assistance``）——渠道 AI 调用**绝不**记为
+    ``intake_proposal``。
+
+    - 不新增环境变量、不读取任何 secret/环境/文件（credential_ref 只是引用，
+      API key 只在真正渠道 AI 调用时由统一 resolver 解析）；
+    - 构造经 ``ProfileSnapshot`` 重新校验（同一远端 HTTPS 规则；确定性、零 IO）。
+    - ``settings`` 必须是 ``cli.intake_settings.IntakeProductionSettings`` 且其
+      ``generation_settings.profile`` 是冻结 ``ProfileSnapshot``；违约 → 稳定
+      ``configuration_error``（field ``intake_settings``/``channel_ai_profile``，
+      reason ``dependency_invalid``），fail-closed。
+    """
+    from commerce_ops.application.ai import ProfileSnapshot
+
+    if type(settings) is not _intake_settings.IntakeProductionSettings:
+        raise ConfigurationError(
+            "channel default assembly requires parsed IntakeProductionSettings"
+            " to derive the ai profile",
+            details={
+                "field": "intake_settings",
+                "reason": "dependency_invalid",
+            },
+        )
+    profile = getattr(settings.generation_settings, "profile", None)
+    if not isinstance(profile, ProfileSnapshot):
+        raise ConfigurationError(
+            "channel default assembly requires a frozen ProfileSnapshot in the"
+            " resolved intake generation settings",
+            details={
+                "field": "channel_ai_profile",
+                "reason": "dependency_invalid",
+            },
+        )
+    return ProfileSnapshot(
+        profile_key=CHANNEL_AI_PROFILE_KEY,
+        task_type=CHANNEL_AI_TASK_TYPE,
+        provider_kind=profile.provider_kind,
+        base_url=profile.base_url,
+        model=profile.model,
+        prompt_version=profile.prompt_version,
+        schema_version=profile.schema_version,
+        capabilities=profile.capabilities,
+        parameters=profile.parameters,
+        credential_ref=profile.credential_ref,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 生产默认实现（惰性导入 web/uvicorn；导入本模块零副作用）
 # ---------------------------------------------------------------------------
 
@@ -415,6 +501,7 @@ def serve(
     media_services: Any | None = None,
     inventory_services: Any | None = None,
     channel_services: Any | None = None,
+    build_channel_services: Callable[[Any, Any], Any] | None = None,
     initialize: Callable[[RuntimeConfig], Any] = _default_initialize,
     open_runtime: Callable[[RuntimeConfig], Any] = _default_open_runtime,
     recover: Callable[[Any], Any] = _default_recover,
@@ -426,8 +513,8 @@ def serve(
     ``host``/``port``/``allowed_hosts``/``intake_settings`` 由调用方（``dispatch``）
     解析好再传入：生产路径在分派时从同一 environ 解析 ``WEB_BIND``、
     ``WEB_ALLOWED_HOSTS`` 与三项 Intake env（``cli.intake_settings``；显式 CLI
-    ``--host``/``--port`` 逐字段覆盖环境值；显式注入 ``intake_services``/解析好
-    的 ``intake_settings`` 时不再解析 Intake env）；本函数不读取环境。顺序（冻结；
+    ``--host``/``--port`` 逐字段覆盖环境值；Intake/Channel 默认装配都不需要时
+    不解析 Intake env——两组同时显式注入即不解析）；本函数不读取环境。顺序（冻结；
     恢复必须发生在任何 app 构造之前）：
 
     1. ``_validate_bind(host, port)``：只允许回环；非回环/非法端口 → 稳定受控错误。
@@ -441,24 +528,40 @@ def serve(
        稳定 ``configuration_error``（reason ``intake_settings_required``），先于
        任何引导 IO/业务写（生产 CLI 路径由 ``dispatch`` 提前从 environ 解析设置，
        不会到达本步）。
-    4. ``initialize(config)``：显式引导（幂等；既有落后 DB fail-closed，不自动迁移、
+    4. **Channel 默认装配可行性（S7-01ae）**：``channel_services`` 缺省且未提供
+       已解析 ``intake_settings``（渠道 AI Profile 只能由它确定性派生）→ 稳定
+       ``configuration_error``（reason ``channel_settings_required``），同样先于
+       任何引导 IO/业务写。
+    5. ``initialize(config)``：显式引导（幂等；既有落后 DB fail-closed，不自动迁移、
        不 enable-writes）。
-    5. ``open_runtime(config)``：打开真实运行时（schema 必须 CURRENT）。
-    6. ``recover(runtime)``：执行**恰好一次**既有启动恢复（``recover_pending``），
+    6. ``open_runtime(config)``：打开真实运行时（schema 必须 CURRENT）。
+    7. ``recover(runtime)``：执行**恰好一次**既有启动恢复（``recover_pending``），
        输出安全计数；恢复结果不阻止服务启动（待复核项交由人工复核）。
-    7. **Intake 默认装配（S7-01ac）**：未显式注入 ``intake_services`` 时，用**同一
+    8. **Intake 默认装配（S7-01ac）**：未显式注入 ``intake_services`` 时，用**同一
        Runtime + 已解析设置**（``intake_settings``）经真实
        ``cli.intake_composition.build_default_intake_api_services`` 构造字段完整的
        真实 ``IntakeApiServices``（构造零 secret/网络 IO；API key 只在真正模型
        调用时按 ``credential_ref`` 经统一 ``FileCredentialResolver`` 解析）；
        ``build_intake_services`` seam（``Callable[[runtime, settings], bundle]``）
        缺省指向该生产实现，显式注入 seam 优先。
-    8. ``runtime.web_dependencies(...)``（``require_all_groups=True`` 固定）：intake
-       组此刻恒为真实 bundle（本步装配或显式注入）；channel 未注入完整 bundle 时
-       按阻塞符号 fail-closed；CSRF/可信代理/允许 Host/时钟全部来自显式窄参数。
-    9. ``app_factory(**deps.to_create_app_kwargs())``：构建完整 ASGI app（缺省
+    9. **Channel 默认装配（S7-01ae）**：未显式注入 ``channel_services`` 时，先用
+       ``derive_channel_ai_profile`` 从同一 ``intake_settings`` 的
+       ``generation_settings.profile`` 确定性派生**独立冻结渠道 AI Profile**（复用
+       provider/base_url/model/credential_ref/capabilities/parameters，替换为独立
+       受控 profile_key 与 task_type ``channel_category_assistance``；不读取
+       secret、不新增环境变量），再用**同一 Runtime + 派生 Profile** 经真实
+       ``cli.channel_composition.build_channel_api_services`` 构造字段完整的真实
+       ``ChannelApiServices``（构造零 secret/网络 IO）；``build_channel_services``
+       seam（窄接口 ``Callable[[runtime, ai_profile], bundle]``）缺省指向该生产
+       实现，显式注入 seam 优先。坏 builder / 派生失败（坏 settings/profile）/ 坏
+       bundle 全部稳定 fail-closed。
+    10. ``runtime.web_dependencies(...)``（``require_all_groups=True`` 固定）：
+       intake 与 channel 组此刻恒为真实 bundle（本步装配或显式注入）；
+       media/inventory 由生产代码默认装配真实 bundle；CSRF/可信代理/允许
+       Host/时钟全部来自显式窄参数。
+    11. ``app_factory(**deps.to_create_app_kwargs())``：构建完整 ASGI app（缺省
        ``commerce_ops.web.create_app``）。
-    10. ``runner(app, host=host, port=port)``：缺省为单进程 uvicorn（惰性导入）；
+    12. ``runner(app, host=host, port=port)``：缺省为单进程 uvicorn（惰性导入）；
        正常停机后返回。
 
     本函数不捕获异常：受控 ``CommerceOpsError`` / ``KeyboardInterrupt`` / 未知
@@ -478,6 +581,18 @@ def serve(
             details={
                 "field": "intake_services",
                 "reason": _REASON_INTAKE_SETTINGS_REQUIRED,
+            },
+        )
+    if channel_services is None and intake_settings is None:
+        # 渠道默认装配需要已解析设置以派生独立渠道 AI Profile（S7-01ae）；缺省
+        # 时在任何引导 IO/业务写之前 fail-closed（不静默关闭渠道组）。
+        raise ConfigurationError(
+            "web serve 需要渠道（channel）服务：未显式注入 channel_services，"
+            "也未提供已解析的 INTAKE_AI_* 生产设置用于派生渠道 AI Profile"
+            "（缺失/非法配置在启动前 fail-closed）",
+            details={
+                "field": "channel_services",
+                "reason": _REASON_CHANNEL_SETTINGS_REQUIRED,
             },
         )
     if not callable(app_factory) or not callable(runner):
@@ -503,6 +618,22 @@ def serve(
                 details={"reason": "dependency_invalid"},
             )
         intake_services = builder(runtime, intake_settings)
+    if channel_services is None:
+        # 启动恢复后、任何 app/依赖装配前：先由同一设置确定性派生独立渠道 AI
+        # Profile（零 secret/环境/网络 IO），再用同一 Runtime + 派生 Profile 装配
+        # 真实 Channel bundle（窄 seam；坏 builder/派生失败稳定 fail-closed）。
+        builder = (
+            build_channel_services
+            if build_channel_services is not None
+            else _default_build_channel_services
+        )
+        if not callable(builder):
+            raise ConfigurationError(
+                "build_channel_services 必须可调用",
+                details={"reason": "dependency_invalid"},
+            )
+        ai_profile = derive_channel_ai_profile(intake_settings)
+        channel_services = builder(runtime, ai_profile)
     deps = runtime.web_dependencies(
         require_all_groups=True,
         csrf_secret=csrf_secret,
@@ -538,6 +669,20 @@ def _default_build_intake_services(runtime: Any, settings: Any) -> Any:
     return build_default_intake_api_services(runtime, settings=settings)
 
 
+def _default_build_channel_services(runtime: Any, ai_profile: Any) -> Any:
+    """生产 Channel 默认装配：同一 Runtime + 派生渠道 AI Profile → 真实
+    ``ChannelApiServices``。
+
+    惰性导入 ``cli.channel_composition``；构造零 IO/secret/网络（见该模块
+    docstring）；AI key 只在真正渠道建议调用时按 ``credential_ref`` 解析。
+    """
+    from commerce_ops.cli.channel_composition import (
+        build_channel_api_services,
+    )
+
+    return build_channel_api_services(runtime, ai_profile=ai_profile)
+
+
 # ---------------------------------------------------------------------------
 # CLI 面（configure / dispatch）
 # ---------------------------------------------------------------------------
@@ -571,8 +716,8 @@ def configure(subparser: argparse.ArgumentParser) -> None:
             " INTAKE_AI_CREDENTIAL_REF；缺一不可、base URL 必须远端 HTTPS，API"
             " key 只经 credential CLI 写入 secrets 根）后，引导数据根并执行启动"
             "恢复，以单进程 uvicorn 在回环地址上运行完整 Web 应用；CSRF 默认读"
-            " secrets 根受管文件；Intake 缺配置/不安全或 channel 组未齐备时"
-            " fail-closed。"
+            " secrets 根受管文件；Intake 与 Channel 均缺省装配真实服务组（渠道"
+            " AI Profile 由同一设置确定性派生），配置缺失/不安全时 fail-closed。"
         ),
     )
     serve_parser.add_argument(
@@ -619,6 +764,7 @@ def dispatch(
     media_services: Any | None = None,
     inventory_services: Any | None = None,
     channel_services: Any | None = None,
+    build_channel_services: Callable[[Any, Any], Any] | None = None,
     initialize: Callable[[RuntimeConfig], Any] = _default_initialize,
     open_runtime: Callable[[RuntimeConfig], Any] = _default_open_runtime,
     recover: Callable[[Any], Any] = _default_recover,
@@ -631,13 +777,15 @@ def dispatch(
     ``None`` 时取进程环境）解析 ``WEB_BIND``（缺省/空白取冻结默认；非回环/非法
     → ``invalid_web_bind``）、``WEB_ALLOWED_HOSTS``（缺失/空白 →
     ``allowed_hosts_required``；非法/重复歧义 → ``invalid_allowed_hosts``）与
-    **Intake 生产设置（S7-01ac）**：``intake_services`` 与 ``intake_settings`` 都
-    未显式注入时，经 ``cli.intake_settings.resolve_intake_production_settings``
-    从同一 environ 解析 ``INTAKE_AI_BASE_URL`` / ``INTAKE_AI_MODEL`` /
+    **Intake 生产设置（S7-01ac / S7-01ae）**：只在 Intake 与 Channel 默认装配
+    **至少一者需要**（``intake_services`` / ``channel_services`` 任一未注入）且
+    未提供已解析 ``intake_settings`` 时，经
+    ``cli.intake_settings.resolve_intake_production_settings``
+    从同一 environ 解析**一次** ``INTAKE_AI_BASE_URL`` / ``INTAKE_AI_MODEL`` /
     ``INTAKE_AI_CREDENTIAL_REF`` 并装配（真实内置 Product Type 目录 + 受控
     prompt/profile；缺配置/HTTP remote/坏 model/ref/空内置目录 → 稳定
-    ``configuration_error``，在任何 app/runtime 业务写之前 fail-closed）；显式
-    注入 ``intake_services``（或已解析的 ``intake_settings``）时**不要求/不解析**
+    ``configuration_error``，在任何 app/runtime 业务写之前 fail-closed）；两组
+    均显式注入（或已提供已解析 ``intake_settings``）时**不要求/不解析**
     三项 Intake env（注入优先）。显式 CLI ``--host``/``--port`` 逐字段覆盖
     ``WEB_BIND`` 对应部分；显式注入的 ``allowed_hosts`` seams 覆盖环境解析
     （注入优先）。随后才引导/恢复/构建/运行；任何解析与运行失败都输出**安全公开**
@@ -651,10 +799,10 @@ def dispatch(
     - ``KeyboardInterrupt`` → 130；未知异常 → 固定安全文案 + 1（无 traceback）。
     - 正常（含 uvicorn 优雅停机）→ 0；argparse 用法错误在解析层 → 2。
 
-    全部注入关键字（CSRF/服务组/Intake 设置与装配/工厂/runner）与 ``serve`` 一一
-    对应；默认生产注册组合不加任何 seams（CSRF 由 ``serve`` 缺省读 secrets 根受控
-    文件，Host allowlist 与 Intake 三项设置由分派读同一 environ）；后续接线可用
-    ``functools.partial(dispatch, ...)`` 或 ``make_command`` 绑定窄注入。
+    全部注入关键字（CSRF/服务组/Intake 设置与装配/Channel 装配/工厂/runner）与
+    ``serve`` 一一对应；默认生产注册组合不加任何 seams（CSRF 由 ``serve`` 缺省读
+    secrets 根受控文件，Host allowlist 与 Intake 三项设置由分派读同一 environ）；
+    后续接线可用 ``functools.partial(dispatch, ...)`` 或 ``make_command`` 绑定窄注入。
     """
     if getattr(ns, "web_leaf", None) != SERVE_LEAF:
         sys.stderr.write(_LEAF_USAGE_TEXT)
@@ -677,9 +825,12 @@ def dispatch(
             hosts: Iterable[str] = resolve_env_allowed_hosts(environ)
         else:
             hosts = allowed_hosts
-        if intake_services is None and intake_settings is None:
-            # 未注入完整 bundle 也未提供已解析设置 → 从同一 environ 解析三项
-            # Intake env 并装配（纯解析/受控配置；早于任何引导与业务写）。
+        if intake_settings is None and (
+            intake_services is None or channel_services is None
+        ):
+            # Intake 与 Channel 默认装配至少一者需要且未提供已解析设置 → 从同一
+            # environ 解析一次三项 Intake env（纯解析/受控配置；早于任何引导与
+            # 业务写）。两组同时显式注入时不解析这些环境变量（注入优先）。
             intake_settings = _intake_settings.resolve_intake_production_settings(
                 environ
             )
@@ -698,6 +849,7 @@ def dispatch(
             media_services=media_services,
             inventory_services=inventory_services,
             channel_services=channel_services,
+            build_channel_services=build_channel_services,
             initialize=initialize,
             open_runtime=open_runtime,
             recover=recover,
@@ -750,8 +902,9 @@ def make_command(**seams: Any) -> Command:
         help=HELP,
         description=(
             "Web 服务进程。serve：显式引导数据根 + 一次启动恢复 + 完整 Web 依赖"
-            " + 单进程 uvicorn（仅本地回环监听）；Intake 缺省装配经同一 environ 的"
-            " INTAKE_AI_* 非敏感设置，channel 生产组合未齐备时 fail-closed。"
+            " + 单进程 uvicorn（仅本地回环监听）；Intake/Channel 缺省装配都经同一"
+            " environ 的 INTAKE_AI_* 非敏感设置（渠道 AI Profile 确定性派生），"
+            "配置缺失/不安全时 fail-closed。"
         ),
         handler=handler,
         configure=configure,

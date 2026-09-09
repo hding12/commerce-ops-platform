@@ -18,8 +18,10 @@ inventory 组）。
   ``MAINTENANCE_READ_ONLY``。
 - ``Runtime.web_dependencies`` 未显式注入 ``inventory_services`` 时**默认装配真
   实 bundle**；显式合法注入仍可覆盖（形状不符 fail-closed）；inventory 已从
-  ``web_group_blockers()`` 与 ``require_all_groups`` 缺组错误中移除
-  （intake/channel 保持 fail-closed），旧 ``ReallocationStore`` blocker 语义更新。
+  ``require_all_groups`` 缺组错误中移除。S7-01ae 起 intake/channel 也已有生产
+  组合实现，陈旧阻塞符号表 ``web_group_blockers`` 已整体删除（不允许空成功），
+  缺组错误不再携带/声称“生产实现缺失”的 ``blockers`` 诊断——四组完整性要求
+  不放宽（``require_all_groups=True`` 缺组仍稳定 fail-closed）。
 - 维护模式下经真实 Web 安全链的库存写（stocktake）被拒绝（reason
   ``maintenance_read_only``），只读查询端点可达；``inventory.*`` /
   ``inventory.write`` operation token 均不在维护只读 allowlist。
@@ -331,7 +333,7 @@ def test_real_command_services_deny_writes_in_maintenance_mode(tmp_path) -> None
 
 
 # ---------------------------------------------------------------------------
-# 3. web_dependencies 默认装配 / blockers / 显式覆盖
+# 3. web_dependencies 默认装配 / 缺组 fail-closed / 显式覆盖
 # ---------------------------------------------------------------------------
 
 
@@ -361,27 +363,13 @@ def test_web_dependencies_defaults_to_real_inventory_bundle(tmp_path) -> None:
     assert isinstance(again["inventory_services"], InventoryApiServices)
 
 
-def test_web_group_blockers_drop_inventory_and_keep_intake_channel(tmp_path) -> None:
-    """inventory（含旧 ReallocationStore blocker）从 blockers 移除；其余不变。"""
-    blockers = bootstrap.web_group_blockers()
-    assert set(blockers) == {"intake", "channel"}
-    assert "inventory" not in blockers and "media" not in blockers
-    assert blockers["intake"] == (
-        "IntakeProposalValidationPort",
-        "IntakeGenerationConfigResolver",
-        "ProductTypeResolver",
-        "ProductKeyAllocator",
-        "SnapshotFactory",
-        "IntakeTemporaryStorage",
-        "IntakeRecoveryService",
-        "IntakeProductApplyExecutor",
-    )
-    assert blockers["channel"] == (
-        "PlanPayloadComposer",
-        "ChannelAdapter(per-marketplace production SDK adapter)",
-        "CredentialResolver(channel/AI secrets)",
-    )
-    blob = f"{blockers}"
+def test_web_group_blockers_stale_symbols_removed(tmp_path) -> None:
+    """intake/channel 生产组合已落地：陈旧 ``web_group_blockers`` 阻塞符号表
+    整体删除（不允许空成功；诊断不再声称任何组生产实现缺失）。"""
+    assert not hasattr(bootstrap, "web_group_blockers")
+    assert "web_group_blockers" not in bootstrap.__all__
+    assert not hasattr(bootstrap, "_BLOCKED_GROUP_SYMBOLS")
+    blob = f"{bootstrap.__all__}"
     assert _config(tmp_path).data_root not in blob
 
 
@@ -398,10 +386,11 @@ def test_web_dependencies_require_all_missing_groups_exclude_inventory(tmp_path)
     ]
     assert "inventory_services" not in error.details["groups"]
     assert "media_services" not in error.details["groups"]
-    blockers = error.details["blockers"]
-    assert set(blockers) == {"intake", "channel"}
+    # S7-01ae：诊断不再携带已删除的 blockers（不再声称生产实现缺失）
+    assert "blockers" not in error.details
     blob = f"{error} | {error.details}"
     assert _config(tmp_path).data_root not in blob
+    assert "cannot be assembled from production code" not in blob
     # 显式注入 inventory_services 时其它缺组仍 fail-closed（不因 inventory 解阻而放宽）
     explicit = build_inventory_api_services(runtime)
     with pytest.raises(ConfigurationError) as exc_partial:
@@ -411,6 +400,7 @@ def test_web_dependencies_require_all_missing_groups_exclude_inventory(tmp_path)
         "channel_services",
         "intake_services",
     ]
+    assert "blockers" not in exc_partial.value.details
 
 
 def test_web_dependencies_explicit_inventory_injection_overrides_default(tmp_path) -> None:

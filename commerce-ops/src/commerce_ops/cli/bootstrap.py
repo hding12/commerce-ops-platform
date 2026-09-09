@@ -25,14 +25,19 @@
 - ``Runtime.web_dependencies(...)`` → ``WebDependencies``：字段名与
   ``commerce_ops.web.create_app`` 的注入参数一一对应（身份解析 / CSRF / 可信
   代理 / 允许 Host / 四组服务 bundle），可直接
-  ``create_app(**deps.to_create_app_kwargs())``。media 与 inventory 两组已由
-  生产代码解决：调用方未显式注入 ``media_services`` / ``inventory_services``
-  时**默认自动装配真实 bundle**（``cli.media_composition`` /
+  ``create_app(**deps.to_create_app_kwargs())``。**四组均有生产实现**：media 与
+  inventory 两组由生产代码默认装配（调用方未显式注入 ``media_services`` /
+  ``inventory_services`` 时自动装配真实 bundle——``cli.media_composition`` /
   ``cli.inventory_composition`` 的 ``build_*_api_services``，零 IO/环境/网络
-  副作用）；intake/channel 两组仍默认 **fail-closed**——未显式注入的
-  组抛 ``configuration_error``（details 带 ``web_group_blockers()`` 的精确阻塞
-  符号，绝不静默 None/fake）；只有显式 ``require_all_groups=False`` 才允许
-  其余组部分/空 Web。已注入组按既有 bundle 类型（``IntakeApiServices`` /
+  副作用）；intake 组（``cli.intake_composition`` + ``cli.intake_settings``）与
+  channel 组（``cli.channel_composition``）的默认真实装配需要**已解析的非敏感
+  生产设置**（远端模型连接与派生 AI Profile），由生产 CLI 组合面（``cli.web``
+  ``serve`` 在 ``open_runtime``/启动恢复后装配）提供——本模块**不读取任何环境
+  变量**，因此不替调用方解析设置/装配这两组。``require_all_groups=True``
+  （默认）下未注入这两组的 bundle → 稳定 ``configuration_error``（reason
+  ``unavailable_dependencies``，details 带缺失 ``groups``），**绝不静默
+  None/fake**、不放松四组完整性要求；只有显式 ``require_all_groups=False`` 才
+  允许其余组部分/空 Web。已注入组按既有 bundle 类型（``IntakeApiServices`` /
   ``MediaApiServices`` / ``InventoryApiServices`` / ``ChannelApiServices``）窄
   校验，形状不符 fail-closed。
 - ``Runtime.worker_bundle()`` → ``WorkerBundle``：复用同一 ``SQLiteDatabase`` /
@@ -114,83 +119,23 @@ _REASON_UNAVAILABLE_GROUPS = "unavailable_dependencies"
 _LOCK_SUFFIX = ".lock"
 
 # ---------------------------------------------------------------------------
-# Web 生产服务图（intake/channel）的阻塞符号表（本模块公开契约；
-# 变更须 Codex 审核）
+# Web 四组服务 bundle 的生产组合现状（本模块只做注入窄校验与缺组 fail-closed）
 # ---------------------------------------------------------------------------
 #
-# 背景：既有生产代码（``commerce-ops/src``）在 S7-01 A2 之前不含任何完整的
-# “Web 服务组合工厂”。本模块不会用 fake/静默 None 冒充缺失依赖：对仍阻塞的每
-# 一组（intake/channel），要么调用方显式注入完整 bundle（本模块做既有 bundle
-# 类型窄校验），要么默认装配 fail-closed 并给出该组**已核实不存在生产实现**的
-# 阻塞符号。media 组已于 S7-01 A2 解决、inventory 组已由本组合任务解决（真实
-# 组合工厂分别为 ``commerce_ops.cli.media_composition.build_media_api_services``
-# 与 ``commerce_ops.cli.inventory_composition.build_inventory_api_services``），
-# 本模块把它们作为对应组默认装配（两组的名字不再出现在本表）。
+# Web 依赖的四个组（intake/media/inventory/channel）**均有生产组合实现**：
+# media/inventory 由 ``cli.media_composition`` / ``cli.inventory_composition``
+# 的 ``build_*_api_services`` 默认装配（本模块在 ``web_dependencies`` 内完成，
+# 零 IO/环境/网络副作用）；intake 由 ``cli.intake_composition`` +
+# ``cli.intake_settings``（已解析的非敏感远端模型设置）装配、channel 由
+# ``cli.channel_composition``（同一设置确定性派生的渠道 AI Profile）装配——
+# 后两者由生产 CLI 组合面（``cli.web`` 的 ``serve``）在 ``open_runtime``/启动
+# 恢复后完成，因为本模块**不读取任何环境变量/设置**，不会替调用方解析。
 #
-# 核实方式：对符号做全仓库（``src/``，不含 tests）引用搜索——只搜到 Protocol
-# 定义/类型标注、或实现仅存在于 tests/fixtures 的，判为阻塞；CSRF/渠道/AI 等
-# secret 由任务合同规定只接受显式注入的窄 provider/value，本模块不读取任何
-# secrets 文件布局。
-#
-# 当前已核实阻塞（可读符号名；均为“方法面无法由 src 生产类满足”的核实结论）：
-# - intake：AI 生成/校验/Apply 侧生产实现缺失——
-#   ``IntakeProposalValidationPort``、``IntakeGenerationConfigResolver``、
-#   ``ProductTypeResolver``、``ProductKeyAllocator``、``SnapshotFactory``、
-#   ``IntakeTemporaryStorage``、``IntakeRecoveryService``、
-#   ``IntakeProductApplyExecutor``（在 application/intake 仅存 Protocol 定义
-#   或私有辅助，无导出生产实现）。
-# - media：**已解决（S7-01 A2）**——detail 的通用 ``MutationExecutor`` 业务前置
-#   检查已由生产实现 ``DetailMediaPreconditionChecker`` 满足；detail/gallery/hero/
-#   workspace 的仓库、文件 Blob、媒体上下文适配器、SQLite 提交器与维护写门禁均
-#   有真实生产类，``cli.media_composition.build_media_api_services`` 把它们装配为
-#   完整真实 ``MediaApiServices``（media 不再出现在阻塞符号表）。
-# - inventory：**已解决**——SQLite ``SQLiteSkuRegistryRepository`` /
-#   ``SQLiteReallocationStore``（窄 ``ReallocationStore`` Port 全部方法面；schema
-#   15 guarded-delete 后 ``discard_plan`` 真实可用）/
-#   ``SQLiteReconciliationRepository`` 均有真实生产类，``cli.inventory_composition``
-#   .build_inventory_api_services 把 ledger/cost/sku registry/reallocation store/
-#   reconciliation 与 ProductCoreRevisionAdapter + MediaWorkspaceQueryService 及
-#   既有 Application 服务装配为完整真实 ``InventoryApiServices``（inventory 不再
-#   出现在阻塞符号表）。
-# - channel：发布 payload 编译器与具体 marketplace 适配器缺失——
-#   ``PlanPayloadComposer``（全仓库无 ``compose(plan)`` 生产实现）、
-#   per-marketplace ``ChannelAdapter``（adapters/channel 只有 Bridge，SDK
-#   适配器/凭据属渠道包与 secrets 布局，不在 commerce-ops src）。
-
-#: 组名 → 阻塞符号（确定性、可读、稳定；用于默认装配失败与诊断）。
-_BLOCKED_GROUP_SYMBOLS: dict[str, tuple[str, ...]] = {
-    "intake": (
-        "IntakeProposalValidationPort",
-        "IntakeGenerationConfigResolver",
-        "ProductTypeResolver",
-        "ProductKeyAllocator",
-        "SnapshotFactory",
-        "IntakeTemporaryStorage",
-        "IntakeRecoveryService",
-        "IntakeProductApplyExecutor",
-    ),
-    "channel": (
-        "PlanPayloadComposer",
-        "ChannelAdapter(per-marketplace production SDK adapter)",
-        "CredentialResolver(channel/AI secrets)",
-    ),
-}
-
-
-def web_group_blockers() -> dict[str, tuple[str, ...]]:
-    """返回 Web 生产服务图的**阻塞符号表**（只读、确定性）。
-
-    键为 ``intake`` / ``channel``（media 与 inventory 已由生产组合解决：
-    ``cli.media_composition`` / ``cli.inventory_composition`` 默认装配真实
-    bundle，不再阻塞）；值为该组在当前仓库生产代码中**已核实缺失**的生产 Port
-    实现符号（可读名）。不含缺失项的组不会出现在结果里。
-    """
-    return {
-        group: symbols
-        for group, symbols in _BLOCKED_GROUP_SYMBOLS.items()
-        if symbols
-    }
-
+# 历史说明：早前版本曾维护“已核实缺失的生产 Port 实现”阻塞符号表
+# （``web_group_blockers``）；随 S7-01 A2（media）、S7-01（inventory）、
+# S7-01ac（intake）与 S7-01ad/S7-01ae（channel）真实组合落地，该表已全部
+# 过时并整体删除——本模块不再声称任何组“生产实现缺失”，缺组诊断只报告缺失
+# 组名并要求调用方显式注入或完成默认装配（四组完整性要求不放宽）。
 
 
 class SchemaStatus(StrEnum):
@@ -756,11 +701,12 @@ class Runtime:
     ) -> "WebDependencies":
         """构建可直接传给 ``create_app`` 的 Web 依赖（字段名一一对应）。
 
-        **组依赖纪律（不静默关闭）**：intake/channel 两组的生产服务图要么由调用
-        方显式注入完整 bundle，要么——当本仓库生产代码缺少所需 Port 实现时——默
-        认装配 **fail-closed**（绝不返回静默 ``None`` / fake）。media 与 inventory
-        两组已由生产代码解决：本方法默认把它们装配为真实 bundle，不再作为缺组
-        阻塞。
+        **组依赖纪律（不静默关闭）**：四个组（intake/media/inventory/channel）
+        均有生产组合实现（见模块顶部组合现状注释），**不放松四组完整性要求**。
+        media/inventory 两组在本方法内默认真实装配；intake/channel 的默认真实
+        装配需要调用方先解析非敏感生产设置（远端模型连接与派生 AI Profile，
+        本模块不读取环境变量）——因此 ``require_all_groups=True`` 下未注入这两
+        组时稳定 fail-closed（绝不返回静默 ``None`` / fake）。
 
         - ``media_services`` / ``inventory_services`` 缺省（``None``）→ 自动构造
           真实完整 ``MediaApiServices`` 与真实完整 ``InventoryApiServices``
@@ -768,16 +714,16 @@ class Runtime:
           ``cli.inventory_composition`` 的 ``build_media_api_services`` /
           ``build_inventory_api_services``；均零 IO/环境/secrets/网络副作用，不
           bypass 维护只读门禁）；显式注入仍优先并做 bundle 类型窄校验。
-        - ``require_all_groups=True``（默认）：任何其它未显式注入的组
-          （intake/channel）都会抛稳定 ``configuration_error``／
-          ``unavailable_dependencies``；``details`` 携带 ``groups``（缺失组名）与
-          ``blockers``（该组已核实缺失的生产 Port 实现符号，见
-          ``web_group_blockers()``）。调用方（后续 web 命令叶）必须显式注入完整
-          真实 bundle 或显式决定部分启用。
+        - ``require_all_groups=True``（默认）：未显式注入的 intake/channel 组
+          抛稳定 ``configuration_error``／``unavailable_dependencies``；
+          ``details`` 携带 ``groups``（缺失组名）。诊断**不再声称任何组生产实现
+          缺失**：intake/channel 组合（``cli.intake_composition`` +
+          ``cli.intake_settings``；``cli.channel_composition``）已落地，调用方
+          （生产 ``cli.web`` ``serve``）应完成默认装配或显式注入完整真实 bundle。
         - ``require_all_groups=False``：显式选择部分 Web（例如仅身份/CSRF/
           维护页面的部署形态，或测试只验证安全依赖）；未注入的 intake/channel
           组保持 ``None``（create_app 整组关闭语义），属**显式**而非静默缺省；
-          media/inventory 组仍按上文缺省装配（生产可用，非阻塞）。
+          media/inventory 组仍按上文缺省装配（生产可用）。
         - 无论哪种模式，media/inventory 组（注入或默认装配的）与其余已注入组
           bundle 都先经既有 bundle 类型窄校验，形状不符在构建期抛
           ``configuration_error``／``dependency_invalid``（字段级校验由
@@ -846,13 +792,13 @@ class Runtime:
                 details={"reason": _REASON_DEPENDENCY_INVALID},
             )
 
-        # —— Media / Inventory 组默认生产装配（不再是 blocker）——
+        # —— Media / Inventory 组默认生产装配 ——
         # 未显式注入 media_services / inventory_services 时，用同一 Runtime 的
         # 真实单例仓库/锁/门禁构造字段完整的真实 bundle（构造零 IO/环境/secrets/
         # 网络副作用；写模式仍由注入服务在请求时经 MaintenanceWriteGate 实时判定，
         # 不 bypass MAINTENANCE_READ_ONLY）。显式注入仍优先并走下方窄校验。缺组
-        # 判定先于装配：require_all_groups=True 且其余（intake/channel）组缺失时
-        # 直接 fail-closed，不先做无谓装配。
+        # 判定先于装配：require_all_groups=True 且 intake/channel 组缺失时直接
+        # fail-closed，不先做无谓装配。
 
         # 四组 bundle 类型只在确有注入时惰性导入并做窄形状校验（不复制 web.app
         # 的字段级规则）；media/inventory 默认装配经各自 build_*_api_services 内
@@ -874,26 +820,19 @@ class Runtime:
                     "intake_services",
                     "channel_services",
                 )
-                # media/inventory 组由生产代码默认装配（下方），不属缺组阻塞。
+                # media/inventory 组由生产代码默认装配（下方），不在缺组集合；
+                # intake/channel 的默认真实装配需要已解析设置（本模块不读环境）。
                 if group not in provided_labels
             )
             if missing:
-                group_key = {
-                    "intake_services": "intake",
-                    "channel_services": "channel",
-                }
-                blockers = {
-                    group_key[name]: list(web_group_blockers().get(group_key[name], ()))
-                    for name in missing
-                }
                 raise ConfigurationError(
-                    "web dependency groups are not provided and cannot be assembled"
-                    " from production code; inject complete real bundles (blocked"
-                    " symbols are listed in details)",
+                    "web dependency groups are not provided; inject complete real"
+                    " bundles or assemble the defaults from resolved production"
+                    " settings (intake: cli.intake_composition/intake_settings;"
+                    " channel: cli.channel_composition with a derived ai profile)",
                     details={
                         "reason": _REASON_UNAVAILABLE_GROUPS,
                         "groups": missing,
-                        "blockers": blockers,
                     },
                 )
         if provided_groups:
@@ -1110,5 +1049,4 @@ __all__ = [
     "inspect_runtime",
     "initialize_runtime",
     "open_runtime",
-    "web_group_blockers",
 ]
