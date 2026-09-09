@@ -491,7 +491,8 @@ def test_gate_whole_group_sku_binding_rejects_cross_sku_swap() -> None:
 
 def test_plan_freeze_consistency_pure_matrix() -> None:
     """``submission_matches_plan_freeze`` 纯判等矩阵：单文档全等；整组按 Listing SKU
-    绑定；无 Listing 时退化为清单集合成员（交换在无绑定下通过、有绑定下拒绝）。"""
+    绑定；整组无 Listing 绑定上下文 → fail-closed False（不猜测归属、不做清单集合
+    成员放行）。"""
     from commerce_ops.worker.channel import submission_matches_plan_freeze
 
     # 单文档计划（variations 单 Listing）：Submission == plan.frozen_payload 全等。
@@ -517,10 +518,11 @@ def test_plan_freeze_consistency_pure_matrix() -> None:
     sub_one = subs["lst-plan-pg-sku-1"]
     sub_two = subs["lst-plan-pg-sku-2"]
     assert sub_one.payload.payload_bytes != sub_two.payload.payload_bytes
-    assert submission_matches_plan_freeze(plan_g, sub_one) is True
+    # 有效冻结：有 Listing 绑定 → 一致；无绑定 → fail-closed 不一致（不猜测归属）。
     assert submission_matches_plan_freeze(plan_g, sub_one, listing_one) is True
-    # 有效冻结子文档仍必须归属本 Listing：与 sku-2 交换 → 有绑定拒绝、无绑定（集合
-    # 成员）通过——绑定才是发送前完整性锚点。
+    assert submission_matches_plan_freeze(plan_g, sub_one) is False
+    # 有效冻结子文档仍必须归属本 Listing：与 sku-2 交换 → 有绑定拒绝；无绑定同样
+    # 拒绝（绝不因“内容属清单任一成员”放行）。
     swapped = ch.Submission(
         submission_id=sub_one.submission_id, channel=sub_one.channel,
         channel_account_key=sub_one.channel_account_key, operation=sub_one.operation,
@@ -530,7 +532,7 @@ def test_plan_freeze_consistency_pure_matrix() -> None:
         status=ch.SubmissionStatus.QUEUED, queued_at=t(3),
     )
     assert submission_matches_plan_freeze(plan_g, swapped, listing_one) is False
-    assert submission_matches_plan_freeze(plan_g, swapped) is True
+    assert submission_matches_plan_freeze(plan_g, swapped) is False
     # 行级漂移（清单外内容）：两条路径都拒绝。
     group_drifted = ch.Submission(
         submission_id=sub_one.submission_id, channel=sub_one.channel,
@@ -545,6 +547,71 @@ def test_plan_freeze_consistency_pure_matrix() -> None:
         plan_g, group_drifted, listing_one
     ) is False
     assert submission_matches_plan_freeze(plan_g, group_drifted) is False
+
+
+def test_whole_group_nested_null_payload_survives_gate_and_succeeds() -> None:
+    """JSON ``null`` 在文档**内部**是合法值（canonical 序列化支持）：整组冻结文档含
+    嵌套 null 时，Worker 门禁按 canonical 逐字节判等放行并成功发送（不被误判为结构
+    异常）。"""
+    from test_channel_services import confirm_scenario
+
+    ledger = LedgerInventory({"sku-1": 20, "sku-2": 20})
+    store = make_store_with_account(ledger=ledger)
+    pub = ctx_with_capabilities(
+        Capability.READ, Capability.CHANNEL_SYNC, Capability.PRODUCT_WRITE,
+        Capability.PRICING_WRITE, Capability.CHANNEL_PUBLISH, actor=_PUBLISHER,
+    )
+    payloads = ch.ComposedPlanPayloads.per_sku([
+        ("sku-1", {"internal_sku": "sku-1", "price_clp": 10990,
+                    "publish_quantity": 5, "title": "A", "note": None}),
+        ("sku-2", {"internal_sku": "sku-2", "price_clp": 10990,
+                    "publish_quantity": 5, "title": "B", "extra": {"x": None}}),
+    ])
+    confirmed = confirm_scenario(
+        store, pub, plan_id="plan-nl", mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=(make_member("sku-1"), make_member("sku-2")), payloads=payloads,
+    )[0]
+    subs = {s.listing_key: s for s in confirmed.submissions}
+    worker, adapter = _whole_group_worker(store)
+    assert worker.run_once() is True
+    assert worker.run_once() is True
+    first = store.get_submission(subs["lst-plan-nl-sku-1"].submission_id)
+    second = store.get_submission(subs["lst-plan-nl-sku-2"].submission_id)
+    assert first.status is ch.SubmissionStatus.SUCCEEDED
+    assert second.status is ch.SubmissionStatus.SUCCEEDED
+    assert len(adapter.calls) == 2
+    sent = {listing_key: payload for _n, _a, listing_key, payload in adapter.calls}
+    assert sent[first.listing_key].payload_bytes == first.payload.payload_bytes
+    assert sent[second.listing_key].payload_bytes == second.payload.payload_bytes
+
+
+def test_gate_whole_group_null_payload_entry_is_structure_anomaly() -> None:
+    """条目 payload **顶层** ``null`` 是结构异常：逐 Listing 渠道文档顶层必须为
+    JSON object（``ListingPayload``/``FrozenPayload`` 冻结校验），合法 confirm 不可
+    能产生 null 顶层条目；envelope 被篡改为 null → 发送前 BLOCKED（零渠道调用），
+    同计划未发送兄弟一并 BLOCKED（绝不半批）。"""
+    from dataclasses import replace
+
+    store, subs = _whole_group_scenario("plan-null")
+    plan = store.get_plan("plan-null")
+    envelope = json.loads(plan.frozen_payload.payload_bytes)
+    for entry in envelope["listing_payloads"]:
+        if entry["internal_sku"] == "sku-1":
+            entry["payload"] = None  # 顶层 null：非 object → 结构异常（篡改）
+    tampered = ch.freeze_payload(
+        envelope, payload_schema_version=plan.schema_version,
+        frozen_at=plan.frozen_payload.frozen_at,
+    )
+    store.save_plan(replace(plan, frozen_payload=tampered))
+    worker, adapter = _whole_group_worker(store)
+    assert worker.run_once() is True
+    first = store.get_submission(subs["lst-plan-null-sku-1"].submission_id)
+    second = store.get_submission(subs["lst-plan-null-sku-2"].submission_id)
+    assert first.status is ch.SubmissionStatus.BLOCKED
+    assert "payload" in first.blocked_reason
+    assert second.status is ch.SubmissionStatus.BLOCKED  # 计划级完整性阻断
+    assert len(adapter.calls) == 0
+    assert worker.run_once() is False
 
 
 def test_gate_reasons_map_to_stable_scope_and_labels() -> None:

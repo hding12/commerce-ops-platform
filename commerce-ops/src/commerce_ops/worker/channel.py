@@ -189,6 +189,12 @@ def _block(reason: SendBlockReason) -> SendGateBlock:
 #: 的 ``listing_payloads`` 键一致；见 S7-01w 整组冻结语义）。
 _PLAN_FREEZE_LISTINGS_KEY: str = "listing_payloads"
 
+#: 哨兵：清单中不存在 / 不唯一 / 结构异常的 SKU 条目。整组清单的合法条目
+#: payload 必为 JSON **object**（见 ``_entry_payload_document`` 的合同引用），
+#: 因此用哨兵而非 ``None`` 表达“无有效条目”——``None`` 在该判定里不再参与，
+#: 不存在“缺失 vs 合法 null”的歧义。
+_MISSING_ENTRY = object()
+
 
 def _payload_frozen_equals(
     frozen: FrozenPayload, submission: Submission
@@ -229,15 +235,27 @@ def _single_listing_sku(listing: ChannelListing) -> str | None:
     return listing.members[0].internal_sku
 
 
-def _entry_payload_document(entries: Sequence[Mapping], sku: str) -> object | None:
-    """整组清单中归属 ``sku`` 的唯一条目子文档；缺失/重复/结构异常 → None。"""
+def _entry_payload_document(entries: Sequence[Mapping], sku: str) -> object:
+    """整组清单中归属 ``sku`` 的唯一条目 payload 文档；无有效条目 → ``_MISSING_ENTRY``。
+
+    payload 合同（``application/channel/payload.py``）：逐 Listing 的渠道文档顶层
+    必须是 JSON **object** —— ``ListingPayload.__post_init__`` 经
+    ``_canonical_payload_document_copy`` 拒绝非 object 文档（reason
+    ``not_json_object``），``FrozenPayload``/``freeze_payload`` 同样要求顶层
+    object（``_parse_strict_json_document``）。因此合法 envelope 条目的 payload 必
+    为 JSON object；``null``/标量/数组/缺失/重复 SKU 条目都不可能由 ``confirm_plan``
+    合法产生（服务层在 ``confirm_plan`` 冻结前逐条 ``freeze_payload`` 校验），只能
+    是篡改/损坏 → 一律返回哨兵（上游 fail-closed 判不一致）。JSON ``null`` 只允许
+    出现在 object **内部**（canonical 序列化支持），由 ``_payload_doc_equals`` 的
+    逐字节 canonical 判等处理，不受本函数影响。
+    """
     matched = [entry for entry in entries if entry.get("internal_sku") == sku]
     if len(matched) != 1:
-        return None
+        return _MISSING_ENTRY
     document = matched[0].get("payload")
-    if isinstance(document, (dict, list, str, int, bool)) or document is None:
-        return document
-    return None
+    if not isinstance(document, dict):
+        return _MISSING_ENTRY
+    return document
 
 
 def _payload_doc_equals(
@@ -271,13 +289,13 @@ def submission_matches_plan_freeze(
       ``plan.frozen_payload`` 字节/哈希/schema 全等（S6 门禁语义不变）。
     - 整组冻结（多成员 ``one_listing_per_sku``：清单为含 SKU 归属的 envelope）：
       每个 Submission 只携带自己 Listing 的子文档，因此**不能**与整组 envelope
-      字节比较——按 ``listing`` 成员唯一 SKU 在清单中定位本 Submission 的条目，
-      与其子文档 canonical 判等。``listing`` 缺失（纯门禁调用）时退化为集合成员
-      检查：payload 必须恰为清单中某一冻结子文档（内容完整性不降级，只是不绑定
-      SKU）；Worker 执行路径总是传入 Listing 以做精确 SKU 绑定。
+      字节比较——必须按 ``listing`` 成员唯一 SKU 在清单中定位本 Submission 的
+      条目并与其子文档 canonical 判等。**无 ``listing`` 绑定上下文时 fail-closed
+      判不一致**（不猜测归属，绝不因“内容属于清单任一成员”放行）；Worker 执行
+      路径总是传入已加载的 Listing 以做精确 SKU 绑定。
 
-    任何解析失败、结构不符、条目缺失或重复 → False（fail-closed，绝不误放行）；
-    本函数不发送、不重编译、不修改任何 payload。
+    任何解析失败、结构不符、条目缺失/重复或非 object 条目 → False（fail-closed，
+    绝不误放行）；本函数不发送、不重编译、不修改任何 payload。
     """
     frozen = plan.frozen_payload
     if frozen is None or not isinstance(frozen, FrozenPayload):
@@ -290,22 +308,15 @@ def submission_matches_plan_freeze(
     entries = _plan_freeze_entries(frozen)
     if entries is None:
         return False
-    if listing is not None:
-        sku = _single_listing_sku(listing)
-        if sku is None:
-            return False
-        document = _entry_payload_document(entries, sku)
-        if document is None:
-            return False
-        return _payload_doc_equals(document, plan, submission)
-    for entry in entries:
-        document = entry.get("payload")
-        if (
-            isinstance(document, (dict, list, str, int, bool))
-            or document is None
-        ) and _payload_doc_equals(document, plan, submission):
-            return True
-    return False
+    if listing is None:
+        return False  # 整组冻结必须绑定 Listing/SKU；无绑定不猜测、不放行。
+    sku = _single_listing_sku(listing)
+    if sku is None:
+        return False
+    document = _entry_payload_document(entries, sku)
+    if document is _MISSING_ENTRY:
+        return False
+    return _payload_doc_equals(document, plan, submission)
 
 
 def evaluate_send_gate(
@@ -326,7 +337,8 @@ def evaluate_send_gate(
     2. credential 引用可用（不透明引用存在；真实凭证有效性由渠道在写时裁决）；
     3. payload 与计划冻结内容一致（``enforce_plan_checks`` 时；单文档计划字节/
        hash 全等，整组清单计划按本 Submission 归属的 SKU 条目判等，见
-       ``submission_matches_plan_freeze``，``listing`` 提供 SKU 绑定）；
+       ``submission_matches_plan_freeze``；整组判定必须经 ``listing`` 提供 SKU
+       绑定，无绑定上下文 fail-closed 判不一致）；
     4. 每 SKU 当前售价 == 计划确认售价（缺失记录 = 阻止）；
     5. 每 SKU 可分配基础件数 ≥ 计划确认的基础件数（``availability`` 结果必须
        已由调用方经 ``InventoryAvailabilityPort`` 取得；本函数不做 IO）。
