@@ -1,0 +1,31 @@
+{
+  "task_id": "2026-09-09-v2-s7-04g-gallery-dedup",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-04g-gallery-dedup",
+  "objective": "修复 S7-04f 在真实旧商品中同一 product_key 下多个相对路径具有相同媒体 SHA 时误报 gallery_conflict。Gallery 身份是 (product_key, sha256)，因此 build_gallery_seed_assets 必须按 SHA 确定性去重，每个 SHA 只登记一个 ProductGalleryAsset，并以 media_plan 稳定顺序中的首个相对路径 basename 作为规范文件名；Revision 中多个引用继续共享同一 Blob/Gallery 素材。不得吞掉同 SHA 的 metadata 事实冲突、不得改变图片引用顺序、迁移恢复或完成门禁。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/apply_service.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_service.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "product-core/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_product_v1_migration_apply_service.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "同一商品两个不同 relative_path 内容 SHA 相同时只生成一个 Gallery asset，选择 media_plan 稳定顺序首项 basename，且结果跨目标确定。",
+    "不同 SHA 仍分别登记；现有 metadata 缺失、事实漂移、恢复与完成门禁语义不放宽。",
+    "实现与代表性回归测试保持最小，不读取正式运行态、不联网、提交一笔 allowlist commit。"
+  ]
+}
