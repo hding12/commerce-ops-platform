@@ -1123,6 +1123,19 @@ function requireObject(payload, label) {
   return data;
 }
 
+/**
+ * hero-versions 的 data 是数组（主图版本列表），不能按对象解析（requireObject 会把合法
+ * 数组误判为非法而抛错，连带清空已成功载入的 media-workspace/SKU）。这里用 requireData
+ * 取 data 并显式要求它是数组；非法/缺 data 一律 fail-closed（固定中文加载失败文案）。
+ */
+export function requireHeroVersions(payload, label = "主图版本") {
+  const data = requireData(payload, label);
+  if (!Array.isArray(data)) {
+    throw new Error(`${label}：${LOAD_FALLBACK_TEXT}`);
+  }
+  return data;
+}
+
 /* ---------------------------------------------------------------------------
  * DOM 助手（动态文本一律经 textContent / DOM API 写入）
  * ------------------------------------------------------------------------- */
@@ -2284,10 +2297,7 @@ async function initPlanPage() {
     try {
       const [ws, heroes] = await Promise.all([
         apiFetch(MEDIA_API.workspace(productKey)).then((p) => requireObject(p, "商品工作区")),
-        apiFetch(MEDIA_API.heroVersions(productKey)).then((p) => {
-          const data = requireObject(p, "主图版本");
-          return Array.isArray(data) ? data : [];
-        }),
+        apiFetch(MEDIA_API.heroVersions(productKey)).then((p) => requireHeroVersions(p)),
       ]);
       state.workspace = ws;
       state.heroes = heroes;
@@ -3572,10 +3582,7 @@ async function initPlanPage() {
     try {
       const [ws, heroes] = await Promise.all([
         apiFetch(MEDIA_API.workspace(plan.product_key)).then((p) => requireObject(p, "商品工作区")),
-        apiFetch(MEDIA_API.heroVersions(plan.product_key)).then((p) => {
-          const d = requireObject(p, "主图版本");
-          return Array.isArray(d) ? d : [];
-        }),
+        apiFetch(MEDIA_API.heroVersions(plan.product_key)).then((p) => requireHeroVersions(p)),
       ]);
       state.workspace = ws;
       state.heroes = heroes;

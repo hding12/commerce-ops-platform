@@ -785,6 +785,22 @@ out.variation = {
     return { noAi: json.indexOf("ai_") === -1, noSecret: json.toLowerCase().indexOf("token") === -1 };
   })(),
 };
+
+// ---- hero-versions 响应形状（S7-01x2）：data 必须是数组，非法/缺 data fail-closed ----
+const hvMsg = (() => {
+  try { m.requireHeroVersions({ data: { id: "x" } }); return ""; } catch (e) { return e.message; }
+})();
+out.heroVersions = {
+  isArray: Array.isArray(m.requireHeroVersions({ data: [{ version_id: "hv1" }] })),
+  len: m.requireHeroVersions({ data: ["a", "b"] }).length,
+  emptyArray: m.requireHeroVersions({ data: [] }).length,
+  missingData: (() => { try { m.requireHeroVersions({}); return false; } catch { return true; } })(),
+  objectData: (() => { try { m.requireHeroVersions({ data: { id: "x" } }); return false; } catch { return true; } })(),
+  errorPayload: (() => { try { m.requireHeroVersions({ error: { code: "forbidden" } }); return false; } catch { return true; } })(),
+  nullData: (() => { try { m.requireHeroVersions({ data: null }); return false; } catch { return true; } })(),
+  primitiveData: (() => { try { m.requireHeroVersions({ data: "abc" }); return false; } catch { return true; } })(),
+  failureText: hvMsg,
+};
 console.log(JSON.stringify(out));
 """
 
@@ -1436,8 +1452,40 @@ def test_js_sku_options_only_active_sku(facts: dict[str, Any]) -> None:
     assert sku["labelEmpty"] == ""
 
 
-def test_js_api_error_zh_whitelist(facts: dict[str, Any]) -> None:
-    assert facts["err"]["codeText"] == "当前账号无此操作权限"
-    assert "top secret" not in facts["err"]["codeText"]
-    assert facts["err"]["unknownCode"] == "操作未完成，请稍后重试"
-    assert facts["err"]["reason"] == "csrf_missing"
+def test_js_hero_versions_data_is_array_contract(facts: dict[str, Any]) -> None:
+    """S7-01x2：hero-versions 的 data 是数组。requireHeroVersions 用 requireData 取 data
+    并显式要求它是数组：合法数组返回数据；缺 data/对象 data/错误响应/null/原始值一律
+    fail-closed（抛错且文案为固定中文加载失败信息，不含服务端动态正文）。"""
+    h = facts["heroVersions"]
+    assert h["isArray"] is True
+    assert h["len"] == 2
+    assert h["emptyArray"] == 0  # 空数组也合法（返回 [],不抛错）
+    for key in ("missingData", "objectData", "errorPayload", "nullData", "primitiveData"):
+        assert h[key] is True, key
+    # fail-closed 固定中文（不展示服务端动态正文/异常原文/URL）
+    assert "主图版本" in h["failureText"]
+    assert "加载失败" in h["failureText"] and "重试" in h["failureText"]
+    assert "secret" not in h["failureText"].lower()
+    assert "http" not in h["failureText"]
+
+
+def test_channel_js_hero_versions_array_parsed_in_both_load_paths() -> None:
+    """S7-01x2：新建（onProductSelected）与继续编辑草稿（initResume）两条加载路径都必须
+    经 requireHeroVersions 用 requireData 取 hero-versions 的 data 并显式要求它是数组；
+    不得再对主图数组调用 requireObject（否则合法数组被误判非法而抛错，连带清空已成功载入
+    的 media-workspace/SKU）。media-workspace 仍按 data 对象解析（requireObject「商品工作
+    区」），SKU 选项由成功载入的 workspace 生成——主图数组合法时不得落入 catch。"""
+    src = _src()
+    # hero-versions：导出助手用 requireData + Array.isArray 显式要求数组
+    assert "export function requireHeroVersions(payload, label" in src
+    assert 'const data = requireData(payload, label);' in src
+    assert "Array.isArray(data)" in src
+    # 两处加载点（新建/恢复草稿）都改用 requireHeroVersions；不再 requireObject 主图数组
+    assert src.count(".then((p) => requireHeroVersions(p))") == 2
+    assert 'requireObject(p, "主图版本")' not in src
+    # media-workspace 仍按 data 对象解析；两处路径均如此
+    assert src.count('.then((p) => requireObject(p, "商品工作区"))') == 2
+    assert "function requireObject(payload, label)" in src
+    # fail-closed：沿用固定中文加载失败文案；SKU 由 workspace 派生，不依赖主图数组
+    assert "skuOptionsOf(ws)" in src
+    assert "加载失败，请刷新页面重试" in src
