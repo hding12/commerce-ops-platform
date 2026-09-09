@@ -631,11 +631,11 @@ class TestDefaultMigrationActions:
         assert _json(out3)["run_id"] == run_id
 
         # report：同一源在 T1（重放）与 T2（重放）上跑双目标独立 apply + verify +
-        # compare。证据指纹把 assigned_at（显式时钟字段）编入
-        # migration_product_evidence.sku_allocation_sha256，而两目标各自独立真实
-        # 时钟必然不同 → 逐商品 evidence 行 field_drift（冻结 §6.2 语义；纯时间
-        # 列已被投影排除，该哈希列不是 wall-clock 列）。断言：报告链完整跑通、
-        # 两目标都经默认执行器（run_ids 相同且计数完整）、确定性 not_clean。
+        # compare。S7-04d 已把 sku_allocation_sha256 收敛为稳定业务分配指纹（不再
+        # 编入运行时 assigned_at 时间字段），两目标各自独立真实时钟不再产生跨目标
+        # 证据行 field_drift；规范化的业务快照已正确排除纯时间列 → 双目标报告
+        # 确定性 clean/identical/difference_count=0/exit 0。断言：报告链完整跑通、
+        # 两目标都经默认执行器（run_ids 相同且计数完整）、无逐商品差异且 exit 0。
         code4, out4 = _run(
             ["migration", "report",
              "--source-products-root", str(source),
@@ -645,16 +645,14 @@ class TestDefaultMigrationActions:
         )
         payload4 = _json(out4)
         assert payload4["kind"] == "commerce-ops-migration-report"
-        assert code4 == 1  # 确定性 not_clean（证据时钟字段；退出码冻结面）
-        assert payload4["status"] == "not_clean"
-        assert payload4["identical"] is False
+        assert code4 == 0  # 确定性 clean（业务指纹已排除时间字段；退出码冻结面）
+        assert payload4["status"] == "clean"
+        assert payload4["identical"] is True
+        assert payload4["difference_count"] == 0
+        assert payload4["differences"] == []
         assert payload4["run_ids"] == [run_id, run_id]
         assert payload4["counts"]["products"] == 2
         assert payload4["report_sha256"]
-        assert all(
-            diff["table"] == "migration_product_evidence" and diff["code"] == "field_drift"
-            for diff in payload4["differences"]
-        )
         assert str(base) not in json.dumps(payload4)
 
     def test_default_migration_apply_write_enabled_target_blocked_zero_business_write(
