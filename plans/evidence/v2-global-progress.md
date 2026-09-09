@@ -1,15 +1,15 @@
 # Commerce Ops Platform V2 全局进度
 
-> 更新时间：2026-09-08
+> 更新时间：2026-09-10
 >
 > 统计口径：只有子项经过 Codex 严格验收并合入 `main` 后才记为完成。Pi Session 的 `completed`、任务运行器的 `ready_for_codex_review`、测试代理报告均不直接计入完成。
 
 ## 1. 全局摘要
 
-- Stage Gate 能力进度：`87.5%`（7/8 阶段通过 Barrier）。Stage 0 至 Stage 6 已完整通过阶段 Barrier（Git 与安全基线、统一平台内核、商品模型/迁移器、Web 入库与远端 AI、图片管理、库存与成本/渠道分配、渠道运营与 Mercado/Paris 适配）；当前进入 Stage 7 上线、迁移与整版验收。百分比按已过阶段累计，不因单个子项完成而虚增。
-- 子项进度：`34/39`。
-- 当前阶段：Stage 7 上线、迁移与整版验收，`0/5`，未开始（S7-01 起）。
-- 当前执行波次：Stage 6 渠道运营 Barrier 已通过（S6-01 至 S6-05 全完成）；下一步为启动 Stage 7 S7-01 部署包。生产数据迁移、Admin `enable-writes` 与生产渠道写仍属 Stage 7、受生产写门禁约束，尚未执行。
+- Stage Gate 能力进度：`87.5%`（7/8 阶段通过 Barrier）。Stage 0 至 Stage 6 已完整通过阶段 Barrier；Stage 7 的部署、备份迁移、安全故障验收和正式只读切换已经完成，最终 Barrier 仍等待 Admin 人工开放写入。
+- 子项进度：`38/39`。
+- 当前阶段：Stage 7 上线、迁移与整版验收，`4/5`。
+- 当前执行波次：S7-01 至 S7-04 已完成；系统保持 `MAINTENANCE_READ_ONLY`。唯一未完成项是 S7-05，由 Admin 显式执行 `commerce-ops system enable-writes`，在此之前不允许生产写入。
 - 并发策略：上限 10 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
@@ -23,7 +23,7 @@
 | 4 | 图片管理 | 3 | 3 | 已通过 Barrier | 无 |
 | 5 | 库存与成本 | 3 | 3 | 已通过 Barrier | 无 |
 | 6 | 渠道运营 | 5 | 5 | 已通过 Barrier | 无 |
-| 7 | 上线、迁移与整版验收 | 5 | 0 | 未开始 | S7-01（Stage 6 Barrier 已通过，可启动） |
+| 7 | 上线、迁移与整版验收 | 5 | 4 | 进行中 | S7-05（Admin 人工开放写入） |
 
 Stage 0 和 Stage 1 的子项数量已经冻结。Stage 2 至 Stage 7 的数量是当前实施计划规划值；进入对应 Stage 前可按互斥写集继续细分，细分后同步修订总数与分母，不追溯伪造历史进度。
 
@@ -121,7 +121,19 @@ Stage 6 Barrier（2026-09-08）已通过，证据：
 - 真实浏览器（临时数据根 + 真实 SQLite/Application/Worker + fake 外部 Adapter，无生产渠道写入）验收完成：成功确认 Job，刷新后 Job 状态同步持久化；库存不足即时阻断且不产生 Job；失败/未知/阻断记录；无 external_listing_id 的失败发布 Listing 完整展示本地 Listing/来源计划/Submission/Job，同时 query 明确 failed/unavailable、snapshot null、实时服务零调用；历史 snapshot 语义（明确标注为历史时间而非伪装实时）；Viewer/Editor/Publisher 权限（Viewer 可看不可发布、Editor 可编辑，Publisher 才能执行确认/重提等受权动作——测试 fixture 不称“生产动作”）；Editor 保存 CLP 售价后刷新仍持久化。
 - 浏览器验收发现并修复（共 **4 项 / 4 个 Session**，因共享写集按顺序收口，非并行）：05G 无外部 ID（失败发布 Listing 完整展示本地信息并 query failed、snapshot null）；05H 整数请求体（浏览器保存/确认把表单正整数作为字符串发送导致后端 400，修复为发送前归一化为 JSON number）；05I 加载提示与 checks_failed 即时反馈；05J 确认成功状态同步（无确认弹窗，修复为确认成功后页首/校验区即时同步，已确认状态与 Job 同时可见）。全部完成验收。本章节 5782 passed / 1 skipped 为最终平台全量，无失败记录。
 
-## 9. 更新规则
+## 9. Stage 7 明细
+
+| 子项 | 内容 | 状态 | 验收证据 |
+| --- | --- | --- | --- |
+| S7-01 | 部署包与统一运行入口 | 已完成 | 已合入 `main`；专用用户、回环 FastAPI、可配置公网 HTTP 与 s-ui 端口隔离合同通过 |
+| S7-02 | 备份、恢复与统一迁移 | 已完成 | 备份/恢复、双目标确定性迁移、完整性与幂等测试已合入并通过 |
+| S7-03 | 安全与故障验收 | 已完成 | 认证、权限、CSRF、路径、凭证隔离、恢复与并发等确定性门禁通过 |
+| S7-04 | 正式只读切换 | 已完成 | 2026-09-10 经用户授权切换；23 Product、23 Revision、167 SKU、934 媒体记录；双目标业务快照一致且零差异，SQLite schema 17 / integrity ok，772 个引用 blob 通过；正式浏览器验证 Gallery、每 Variant 详情图、`Inicial` 主图版本 10/10、库存与缩略图及刷新持久化；旧根保留为 `mercado-ops-data.pre-hero-20260909` |
+| S7-05 | Admin 开放写入 | 未完成 | 必须由 Admin 显式执行 `commerce-ops system enable-writes`；当前继续 `MAINTENANCE_READ_ONLY` |
+
+Stage 7 当前回归：commerce-ops 全量 `8173 passed / 1 skipped / 2 warnings`，无测试失败。迁移 run id `ff1a785bed6375c39e1eacdfb65f45554eaf25f23aed9e3cabb1556616ccbfdf`，正式双跑 report SHA-256 `b7dbd106eaa79e8fb952ab00c320ead34b5a298d40c5b4d91c357a0a2103d865`，业务快照 SHA-256 `52dc24db59a9e5df8ac8e11c208e8a0582faaf7cf35af771665a5ebf950e828f`。
+
+## 10. 更新规则
 
 1. 启动 Session 只更新“当前执行波次”，不增加完成数。
 2. 代理输出后先检查 allowlist、补丁、测试、敏感边界和不变量，再决定是否合入。
