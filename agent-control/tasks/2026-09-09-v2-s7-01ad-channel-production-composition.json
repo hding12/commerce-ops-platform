@@ -1,0 +1,39 @@
+{
+  "task_id": "2026-09-09-v2-s7-01ad-channel-production-composition",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01ad-channel-production-composition",
+  "objective": "构造完整真实的 ChannelApiServices 生产对象图，供 Web 启动薄接线：复用 Worker 的 Mercado/Paris Adapter 与统一凭证解析，装配本地查询/命令、实时只读与快照、官方类目、计划检查、渠道媒体准备、整组 payload composer 和远端模型类目搜索词建议；构造期零凭证读取、零网络、零业务写。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/channel_composition.py",
+    "commerce-ops/src/commerce_ops/cli/worker_composition.py",
+    "commerce-ops/tests/test_channel_production_composition.py",
+    "commerce-ops/tests/test_worker_production_composition.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/web.py",
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_production_composition.py commerce-ops/tests/test_worker_production_composition.py commerce-ops/tests/test_channel_production_payload.py commerce-ops/tests/test_channel_production_support.py commerce-ops/tests/test_channel_media_preparation_service.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增 build_channel_api_services(runtime, *, ai_profile, ...测试缝) 或等价窄工厂，只接受已打开 Runtime 与冻结 ProfileSnapshot，返回字段完整且逐字段满足 Web Protocol 的 ChannelApiServices；query/commands 复用 runtime.channel_store 与同一 maintenance_gate。",
+    "把 Worker 中双渠道 Adapter 构造提取为可复用的惰性 build_channel_adapters 窄面；Worker 行为不变。Mercado 仍由 FileCredentialResolver + MercadoStringTokenProvider + 真实 Mercado Adapter/Bridge 构造，Paris 仍使用 ParisAccountRouter；Web/Worker 不复制两套凭证与端点规则。",
+    "account_checks/catalog/live_queries 复用同一个 ChannelReadServices，使用真实 SQLiteObservedSnapshotRepository 保存最近成功快照；plan_checks 使用 ChannelAccountReader、CurrentPriceReader、ProductCoreHeroSelectionChecker、真实库存可用量和同一 Adapter 注册表，不使用 stub/fake/固定库存。",
+    "media_preparation 使用 ProductCoreRevisionAdapter + ProductCorePlanMediaSelectionResolver、runtime.hero_versions、SQLiteChannelMediaUploadRepository、ContentAddressedMediaBlobSource 与真实图片 probe；上传路由同时注册 MercadoMediaUploader 和 ParisAccountMediaUploader，并只在显式 prepare 时读取媒体/凭证及访问渠道。upload id 必须唯一且符合既有 token 规则。",
+    "payload_composer 使用同一个 media_preparation 的 ProductionPlanPayloadComposer；AI 建议使用注入的冻结 ai_profile、统一 FileCredentialResolver/OpenAI-compatible provider/AiService 和 ChannelAiSuggestionService，构造时不解析 credential_ref，实际建议调用才读取 key 和访问远端；不重试、不切模型、不决定类目 ID、价格、库存或发布。",
+    "构造过程不得打开凭证、读取媒体、调用网络、创建业务记录或绕过维护只读；坏 Runtime/profile/transport/依赖结构稳定 fail-closed。测试用临时 Runtime、合成 ProfileSnapshot、fake transport/client 缝验证完整对象图、双渠道分派、构造零 IO、只读查询不发送、显式媒体准备才上传及 Worker 复用不回归，不读取正式运行态或真实凭证。"
+  ]
+}
