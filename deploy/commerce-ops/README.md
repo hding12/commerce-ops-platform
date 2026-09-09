@@ -11,13 +11,27 @@
 ```text
 deploy/commerce-ops/
   README.md                      # 本文件（安装/升级/回滚/风险最小运维说明）
-  install.sh                     # 唯一 shell bootstrap（骨架；前置校验后交棒 deploy install）
+  build-release.sh               # S7-01ag：唯一可迁移 release 构建器（见 §9）
+  install.sh                     # 唯一 shell bootstrap（前置校验后交棒 deploy install；
+                                 #   S7-01ag：--release-dir 伪 release/旧式绝对 shebang 受控拒绝）
   env/commerce-ops.env.template  # 环境文件模板：冻结键集 + 占位符，不含真实值
   units/commerce-ops-web.service     # systemd 模板（web，回环）
   units/commerce-ops-worker.service  # systemd 模板（worker，单实例）
   units/commerce-ops-caddy.service   # systemd 模板（caddy，HTTP 反代 + basic auth）
   caddy/Caddyfile.template       # Caddy 主配置模板（渲染 3 个标记；不含 secret/用户行）
   tests/README.md                # 部署合同定向测试位置说明
+```
+
+release 目录（build-release.sh 产物，安装目标 /opt/commerce-ops）布局：
+
+```text
+<release>/
+  venv/                          # uv frozen/no-dev/no-editable 安装（本地路径依赖实体装入）
+  venv/bin/commerce-ops          # 位置无关 POSIX shell wrapper（自解析 venv/bin/python）
+  venv/bin/python                # venv 解释器（uv venv 形态；可指向系统 python 的符号链接）
+  share/deploy/                  # 随包部署资产副本（install.sh/README/env/units/caddy）
+  .git/HEAD                      # 最小只读基线：detached 当前 commit（RuntimeBindingProbe 复算 source_commit）
+  commerce-ops/uv.lock           # 源码锁副本（只读；复算 deps_lock_sha）
 ```
 
 统一数据根：`COMMERCE_OPS_DATA_ROOT=/var/lib/commerce-ops-platform`、
@@ -60,11 +74,19 @@ chmod 0640 /etc/commerce-ops-platform/secrets/credentials/*.json` 校正（此�
 
 ## 3. 首次部署 runbook（防鸡生蛋）
 
+0. 构建 release（见 §9）：在干净 Git 基线执行
+   `deploy/commerce-ops/build-release.sh <绝对输出目录>`，产出可整体复制到
+   `/opt/commerce-ops` 后仍可运行的 release（位置无关 wrapper + venv python +
+   share/deploy + 最小 .git/HEAD + commerce-ops/uv.lock）。
+
 1. `install.sh --release-dir <DIR>`（root；创建专用用户/目录与权限、原子安装 release、
    落盘 env（仅当不存在）、初始化数据根与 schema（只读模式）、渲染候选配置、
    幂等生成 CSRF secret（`<secrets_root>/web/csrf.secret`，root:commerce-ops 0640；
    已存在且安全绝不轮换）；不 enable/start）；
    已安装 CLI 时 install.sh 交棒 `commerce-ops deploy install`，语义唯一在 Python 侧。
+   S7-01ag：`<DIR>` 必须是 build-release.sh 产物（或同构基线）；旧式绝对 shebang /
+   缺基线的伪 release 在 install.sh 与 `deploy install/update` 的任何复制/系统动作前
+   受控拒绝（exit 3 / configuration_error）。
 2. 在 env 中填写 `WEB_ALLOWED_HOSTS`：公网经 Caddy 访问的实际 Host——HTTP 8080
    形态须同时包含裸域名与带端口两种（示例 `WEB_ALLOWED_HOSTS=example.com,
    example.com:8080`）；`WEB_BIND` 定制值即 systemd web serve 实际监听的回环地址。
@@ -111,17 +133,66 @@ HTTPS 前不得声称"安全部署"。本记录供 S7-03 安全决策归档引�
 
 模板渲染、确定性路径/env 校验、内容哈希、静态 preflight 与安全文件写辅助的唯一实现位于
 `commerce-ops/src/commerce_ops/cli/deploy_assets.py`（stdlib + 平台错误模型，不读取环境隐式
-默认、不调用 systemctl/caddy、不创建系统用户）。部署合同定向测试：
-`commerce-ops/tests/test_deploy_assets.py`（仓库根执行
-`uv run --project commerce-ops pytest -q commerce-ops/tests/test_deploy_assets.py`）。
+默认、不调用 systemctl/caddy、不创建系统用户）。生命周期与 release 可迁移性预检（S7-01ag）
+位于 `commerce-ops/src/commerce_ops/cli/deploy.py`。部署合同定向测试（仓库根执行
+`uv run --project commerce-ops pytest -q commerce-ops/tests/test_deploy_assets.py commerce-ops/tests/test_cli_deploy.py`）；
+release 构建器定向测试：`commerce-ops/tests/test_release_builder.py`（fake uv + 临时 Git 仓库，
+不联网）。shell 语法门禁：`bash -n deploy/commerce-ops/build-release.sh deploy/commerce-ops/install.sh`。
 
 ## 7. 当前边界与已知状态（诚实声明）
 
-本阶段交付的是**可安装资产与纯静态渲染/preflight 内核**：不执行 systemctl、不实现生命周期
-CLI（`commerce-ops deploy <verb>` 命令族由后续会话落地后，install.sh 交棒路径生效）。
-模板/单元渲染后的最终语法（如 `header_up` 覆盖写法与可选加固行）须在真实部署机对应 Caddy
-版本上经 `caddy validate` + 伪造头实测收口（S7-01 合同 §7 核对项 8）；本仓库提交不包含真实
-部署机的二进制实测证据。真实安装、生产端口与正式运行态不在本阶段触碰。
+本仓库交付的是可安装资产、纯静态渲染/preflight 内核、`commerce-ops deploy` 生命周期命令族
+（install/apply/status/restart/logs/update/doctor/uninstall；系统动作经注入 runner，生产
+CommandRunner 不在此执行）与 S7-01ag 可迁移 release 构建/部署前置校验。模板/单元渲染后的
+最终语法（如 `header_up` 覆盖写法与可选加固行）须在真实部署机对应 Caddy 版本上经
+`caddy validate` + 伪造头实测收口（S7-01 合同 §7 核对项 8）；本仓库提交不包含真实部署机的
+二进制实测证据。真实安装、生产端口、生产 API 写与正式运行态不在本仓库交付范围触碰。
+
+## 9. 可迁移 release 构建与部署前置（S7-01ag）
+
+### 9.1 build-release.sh（唯一 release 构建器）
+
+```
+build-release.sh <绝对输出目录>
+```
+
+- 前置：仓库根含 `.git` 与 `commerce-ops/uv.lock`；**Git 工作树干净**（拒绝 tracked
+  修改/未跟踪文件，release 只从干净基线构建）；构建机可用 `git` / `uv` / python 3.12。
+- 只接受**绝对输出目录**；拒绝符号链接目标、已存在非空目标（空目录目标允许并原子替换）。
+- 构建：`uv venv`（python 3.12）+ `VIRTUAL_ENV=… uv sync --project commerce-ops
+  --active --frozen --no-dev --no-editable`——以 `commerce-ops/uv.lock` frozen 安装，
+  dev 组排除，项目与全部本地路径依赖（product-core / product-ingest / mercado-ops /
+  paris-ops）以 non-editable 实体装入 `release/venv`（运行期不依赖源码树）。
+  frozen 安装/构建 wheel 需要构建机访问包索引（与生产数据/写门禁无关）。
+- **位置无关 wrapper**：uv 生成的 venv 控制台脚本带构建机绝对 shebang（staging 路径），
+  构建器将其改写为 POSIX shell wrapper——运行时从自身位置解析 `venv/bin/python` 并执行
+  `python -m commerce_ops.cli.main`；构建在**同父目录隐藏 staging** 完成后**原子 rename**，
+  随后实际执行 `--version` 冒烟证明移动后可运行（禁止依赖构建机绝对 shebang）。
+- **最小只读基线**：release 根写入 `.git/HEAD`（detached 当前 commit，0444）与
+  `commerce-ops/uv.lock`（源码锁副本，0444），保证 RuntimeBindingProbe 以 release 根为
+  repo_root 时可复算 `source_commit` / `deps_lock_sha`（S7-05A 启动授权复验）。
+- 部署资产（install.sh/README/env/units/caddy）复制到 `release/share/deploy`。
+- 失败自动清理 staging 与半成品；绝不读取 workspace/secrets/state/.env。
+- 退出码：0 成功 / 1 前置、构建或冒烟失败 / 2 用法错误 / 3 目标目录配置错误。
+
+### 9.2 部署入口前置校验（install.sh 与 deploy install/update/doctor）
+
+在任何复制/系统动作之前，部署入口要求 release 满足（受控拒绝，配置错误）：
+
+1. `venv/bin/commerce-ops`：普通文件、可执行、非符号链接；首行 shebang 必须为位置无关
+   启动器（`/usr/bin/env` / `sh` / `bash` / `dash` 等白名单）；其他**绝对解释器 shebang**
+   （pip/uv 旧式 console script 形态）判为旧式绝对 shebang（reason `release_legacy_shebang`）；
+2. `venv/bin/python` 存在且可执行（uv venv 形态：允许指向真实解释器的符号链接；
+   reason `release_venv_invalid`）；
+3. `share/deploy` 必需部署资产齐全；
+4. 最小基线 `.git/HEAD`（真实目录内普通文件；内容为 40/64 位 hex detached commit 或
+   `ref:` 引用）与 `commerce-ops/uv.lock`（普通文件、非符号链接、非空）——缺任一即伪
+   release（reason `release_baseline_missing`）。
+
+`install.sh --release-dir` 在 shell 侧做同样只读预检（exit 3）；`commerce-ops
+install/update --release-dir` 在任何复制/服务账号/CSRF/目录动作前预检（dry-run 同样拒绝），
+复制仍以同目录 staging + 原子 rename + 失败回滚执行；`deploy doctor` 报告已安装 release
+的 `release_layout` 检查项。
 
 ## 8. 商品入库（Intake）远端模型配置（非敏感；S7-01ac）
 

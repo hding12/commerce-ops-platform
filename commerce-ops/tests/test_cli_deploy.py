@@ -12,6 +12,10 @@
   no-op（同 release 同 token）；
 - uninstall：只移除程序与受管配置；**保留** data/secrets/backups；dry-run 零副作用；
 - restart/logs/status/doctor：只读/系统动作语义、降级退出码；
+- S7-01ag：可迁移 release 预检——位置无关 wrapper / venv python / share/deploy /
+  最小 .git/HEAD / commerce-ops/uv.lock 在任何复制/系统动作前受控要求；旧式绝对
+  shebang 与缺基线伪 release 在 install/update（含 dry-run）受控拒绝；install 把
+  基线随 release 复制；doctor 报告 release_layout；既有回滚/no-op 不回归；
 - 80/443 与非 loopback upstream 持续 fail-closed（install/apply 拒绝）；
 - CLI 接线：经 Registrar/main 的嵌套动词解析、未知动词退出 2、无 root 生产写拒绝。
 
@@ -23,6 +27,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Iterable
@@ -248,13 +253,24 @@ def build_release(
     marker: str = "v1",
     caddy_template: str = CADDY_TEMPLATE,
 ) -> Path:
-    """合成一个 release 目录（venv CLI + share/deploy 必需资产）。"""
+    """合成一个可迁移 release 目录（S7-01ag：venv CLI + venv python +
+    share/deploy 必需资产 + 最小 .git/HEAD + commerce-ops/uv.lock）。"""
     release = base / "release"
     venv_bin = release / "venv" / "bin"
     venv_bin.mkdir(parents=True)
     cli = venv_bin / "commerce-ops"
     cli.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     cli.chmod(0o755)
+    # S7-01ag：venv python 与最小可迁移基线（wrapper 位置无关 + 基线可复算）
+    py = venv_bin / "python"
+    py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    py.chmod(0o755)
+    (release / ".git").mkdir(parents=True)
+    (release / ".git" / "HEAD").write_text("a" * 40 + "\n", encoding="utf-8")
+    (release / "commerce-ops").mkdir(parents=True)
+    (release / "commerce-ops" / "uv.lock").write_text(
+        f"# fixture uv.lock ({marker})\n", encoding="utf-8"
+    )
     share = release / "share" / "deploy"
     (share / "env").mkdir(parents=True)
     (share / "units").mkdir(parents=True)
@@ -1345,6 +1361,165 @@ def test_uninstall_dry_run_removes_nothing(tmp_path: Path, fake_caddy: Path) -> 
     assert ctx2.runner.calls[calls_before:] == []  # type: ignore[attr-defined]
     assert release_root.exists()
     assert (config_root / "deployed-version.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# H2. S7-01ag：release 可迁移性预检（install/update/doctor；伪 release 受控拒绝）
+# ---------------------------------------------------------------------------
+
+
+def _legacy_abs_shebang_release(base: Path, marker: str = "legacy") -> Path:
+    """把合成 release 的 wrapper 改写成旧式绝对解释器 shebang（pip/uv console
+    script 形态：``#!<构建机绝对 venv python>``）。"""
+    release = build_release(_real(base) / "legacy-src", marker=marker)
+    cli = release / "venv" / "bin" / "commerce-ops"
+    cli.write_text(
+        "#!/opt/commerce-ops/.venv/bin/python\nimport sys; sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
+    return release
+
+
+def _assert_no_staging(roots: da.DeployRoots) -> None:
+    assert not list(Path(roots.release_root).parent.glob("commerce-ops.staging-*"))
+
+
+def test_install_rejects_legacy_abs_shebang_before_any_write(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    """旧式绝对 shebang release：install 在任何复制/系统动作前受控拒绝（S7-01ag）。"""
+    legacy = _legacy_abs_shebang_release(tmp_path)
+    env_file, roots, runner = make_env(tmp_path, fake_caddy)
+    ctx = m.DeployContext(roots=roots, runner=runner, out=io.StringIO())
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx, "install", release_dir=str(legacy), env_file=str(env_file))
+    assert err.value.details["reason"] == m.REASON_RELEASE_LEGACY_SHEBANG
+    # 未发生任何复制/目录/账号/CSRF 动作
+    assert not Path(roots.config_root).exists()
+    assert not Path(roots.release_root).exists()
+    assert not Path(roots.data_root).exists()
+    assert not Path(roots.secrets_root).exists()
+    assert runner.calls == []
+    _assert_no_staging(roots)
+
+
+def test_install_dry_run_rejects_pseudo_release(tmp_path: Path, fake_caddy: Path) -> None:
+    """dry-run 同样在只读预检阶段拒绝旧式绝对 shebang（零写语义保持）。"""
+    legacy = _legacy_abs_shebang_release(tmp_path)
+    env_file, roots, runner = make_env(tmp_path, fake_caddy)
+    ctx = m.DeployContext(roots=roots, runner=runner, out=io.StringIO())
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx, "install", release_dir=str(legacy), env_file=str(env_file), dry_run=True)
+    assert err.value.details["reason"] == m.REASON_RELEASE_LEGACY_SHEBANG
+    assert runner.calls == []
+    assert not Path(roots.config_root).exists()
+    assert not Path(roots.release_root).exists()
+
+
+def test_install_rejects_missing_release_baseline(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    """缺最小 .git/HEAD 或 commerce-ops/uv.lock 的伪 release 受控拒绝（S7-01ag）。"""
+    env_file, roots, runner = make_env(tmp_path, fake_caddy)
+    # 缺 .git/HEAD
+    no_head = build_release(_real(tmp_path) / "no-head-src")
+    shutil.rmtree(no_head / ".git")
+    ctx = m.DeployContext(roots=roots, runner=runner, out=io.StringIO())
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx, "install", release_dir=str(no_head), env_file=str(env_file))
+    assert err.value.details["reason"] == m.REASON_RELEASE_BASELINE_MISSING
+    assert runner.calls == []
+    assert not Path(roots.release_root).exists()
+    # 缺 commerce-ops/uv.lock
+    no_lock = build_release(_real(tmp_path) / "no-lock-src")
+    (no_lock / "commerce-ops" / "uv.lock").unlink()
+    ctx2 = m.DeployContext(roots=roots, runner=runner, out=io.StringIO())
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx2, "install", release_dir=str(no_lock), env_file=str(env_file))
+    assert err.value.details["reason"] == m.REASON_RELEASE_BASELINE_MISSING
+    assert runner.calls == []
+
+
+def test_install_rejects_missing_venv_python(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    """release 缺少 venv/bin/python：受控拒绝且无任何写动作（S7-01ag）。"""
+    broken = build_release(_real(tmp_path) / "no-python-src")
+    (broken / "venv" / "bin" / "python").unlink()
+    env_file, roots, runner = make_env(tmp_path, fake_caddy)
+    ctx = m.DeployContext(roots=roots, runner=runner, out=io.StringIO())
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx, "install", release_dir=str(broken), env_file=str(env_file))
+    assert err.value.details["reason"] == m.REASON_RELEASE_VENV_INVALID
+    assert runner.calls == []
+    assert not Path(roots.release_root).exists()
+
+
+def test_update_rejects_legacy_and_baseline_release(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    """update 对旧式绝对 shebang / 缺基线 source release 受控拒绝（既有安装不动）。"""
+    ctx, roots, config_root, release_root = applied_ctx(tmp_path, fake_caddy)
+    state_before = state_of(config_root)
+    calls_before = len(ctx.runner.calls)  # type: ignore[attr-defined]
+    # 旧式绝对 shebang
+    legacy = _legacy_abs_shebang_release(tmp_path, marker="legacy-v9")
+    ctx2 = m.DeployContext(roots=roots, runner=ctx.runner, out=io.StringIO())  # type: ignore[attr-defined]
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx2, "update", release_dir=str(legacy), release_id="rel-v9")
+    assert err.value.details["reason"] == m.REASON_RELEASE_LEGACY_SHEBANG
+    assert ctx2.runner.calls[calls_before:] == []  # type: ignore[attr-defined]
+    _assert_no_staging(roots)
+    # 缺基线（删除 .git/HEAD）
+    no_head = build_release(_real(tmp_path) / "no-head-src")
+    (no_head / ".git" / "HEAD").unlink()
+    ctx3 = m.DeployContext(roots=roots, runner=ctx.runner, out=io.StringIO())  # type: ignore[attr-defined]
+    with pytest.raises(ConfigurationError) as err:
+        run(ctx3, "update", release_dir=str(no_head))
+    assert err.value.details["reason"] == m.REASON_RELEASE_BASELINE_MISSING
+    # 既有安装原样保留（store 仍是 v1、状态未推进）
+    assert (release_root / "share" / "deploy" / "caddy" / "Caddyfile.template").read_text(
+        encoding="utf-8"
+    ).startswith("# v1 marker line")
+    assert state_of(config_root) == state_before
+    _assert_no_staging(roots)
+
+
+def test_install_copies_release_baseline_into_release_root(
+    tmp_path: Path, fake_caddy: Path, release1: Path
+) -> None:
+    """install 成功后 release 基线（.git/HEAD、commerce-ops/uv.lock、venv python）
+    随 release 复制到 release_root（RuntimeBindingProbe 可复算）。"""
+    ctx, roots, _config_root, release_root = installed_ctx(
+        tmp_path, fake_caddy, release=release1
+    )
+    head = release_root / ".git" / "HEAD"
+    assert head.is_file() and not head.is_symlink()
+    assert head.read_text(encoding="utf-8").strip() == "a" * 40
+    lock = release_root / "commerce-ops" / "uv.lock"
+    assert lock.is_file() and not lock.is_symlink()
+    assert lock.read_bytes() == (release1 / "commerce-ops" / "uv.lock").read_bytes()
+    py = release_root / "venv" / "bin" / "python"
+    assert py.exists() and os.access(py, os.X_OK)
+    cli = release_root / "venv" / "bin" / "commerce-ops"
+    assert cli.is_file() and not cli.is_symlink() and os.access(cli, os.X_OK)
+
+
+def test_doctor_reports_broken_installed_release_layout(
+    tmp_path: Path, fake_caddy: Path
+) -> None:
+    """doctor 对已安装 release 的可迁移布局/基线缺失报告 [fail] release_layout。"""
+    ctx, roots, _config_root, release_root = applied_ctx(tmp_path, fake_caddy)
+    out = io.StringIO()
+    rc = run(m.DeployContext(roots=roots, runner=ctx.runner, out=out), "doctor")  # type: ignore[attr-defined]
+    assert rc == 0
+    assert "[ok] release_layout" in out.getvalue()
+    (release_root / ".git" / "HEAD").unlink()
+    out2 = io.StringIO()
+    rc2 = run(m.DeployContext(roots=roots, runner=ctx.runner, out=out2), "doctor")  # type: ignore[attr-defined]
+    assert rc2 == 1
+    assert "[fail] release_layout" in out2.getvalue()
 
 
 # ---------------------------------------------------------------------------

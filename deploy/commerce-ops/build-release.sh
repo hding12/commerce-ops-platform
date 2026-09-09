@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# Commerce Ops Platform 可迁移 release 构建（S7-01ag；唯一 release builder）。
+#
+# 角色与边界（对齐 S7-01 deployment runbook / S7-05A RuntimeBindingProbe 复算基线）：
+#   * 从**干净 Git 基线**构建可整体复制/移动到任意绝对路径（如 /opt/commerce-ops）
+#     后仍可运行的 non-editable release：以 ``commerce-ops/uv.lock`` frozen 安装，
+#     ``--no-dev`` 排除 dev 组、``--no-editable`` 把项目与所有本地路径依赖实体
+#     （product-core / product-ingest / mercado-ops / paris-ops）构建为 wheel 装入
+#     release/venv，运行期不依赖源码树。
+#   * uv 生成的 venv 控制台脚本带**构建机绝对 shebang**（staging 路径）；本脚本把它
+#     改写为**位置无关的 POSIX shell wrapper**：运行时从自身位置解析
+#     ``venv/bin/python`` 并执行 ``python -m commerce_ops.cli.main``，不依赖构建机
+#     绝对路径，换名/移动后仍可运行（构建完成原子换名后实际执行 ``--version`` 冒烟）。
+#   * release 根携带启动授权（S7-05A）复验所需的最小只读基线：``.git/HEAD``
+#     （detached 当前 commit）与 ``commerce-ops/uv.lock``（源码锁副本），保证
+#     RuntimeBindingProbe 以 release 根为 repo_root 时可在复制后复算
+#     source_commit / deps_lock_sha。
+#   * 部署资产（install.sh / README.md / env / units / caddy）复制到
+#     release/share/deploy；构建在同一父目录隐藏 staging 完成，成功后原子 rename，
+#     任何失败清理 staging 与半成品输出。
+#   * 本脚本**绝不读取** workspace / secrets / state / .env 等敏感或运行态内容：
+#     release 内容只来自干净基线下的源码树（经 uv 构建）、部署资产目录与 uv.lock。
+#   * 网络：frozen 安装与本地路径依赖 wheel 构建需要构建机可访问包索引
+#     （生产数据/写门禁不受影响）。
+#
+# 用法：
+#   build-release.sh <绝对输出目录>
+#
+# 退出码（与部署 CLI 约定一致）：0 成功；1 前置/构建/冒烟失败；2 用法错误；
+# 3 目标目录配置错误。
+set -Eeuo pipefail
+
+PROG="$(basename "$0")"
+# 本脚本所在 = deploy/commerce-ops；仓库根 = 其上两级
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -P "${SCRIPT_DIR}/../.." && pwd)"
+
+readonly COMMERCE_OPS_DIR="commerce-ops"
+readonly LOCK_REL="commerce-ops/uv.lock"
+readonly WRAPPER_REL="venv/bin/commerce-ops"
+readonly VENV_PYTHON_VERSION="3.12"  # pyproject requires-python >=3.12,<3.13
+
+OUT_DIR=""
+STAGING=""
+
+usage() {
+  cat <<EOF
+用法：$PROG <绝对输出目录>
+
+从当前仓库的干净 Git 基线构建可迁移 release（S7-01ag）：
+
+  1) uv frozen / no-dev / no-editable 安装 commerce-ops/uv.lock，
+     本地路径依赖实体装入 release/venv；
+  2) venv/bin/commerce-ops 改写为位置无关 POSIX shell wrapper（移动后可运行）；
+  3) 复制部署资产到 release/share/deploy；
+  4) release 根写入最小只读基线：.git/HEAD（detached commit）与
+     commerce-ops/uv.lock（RuntimeBindingProbe 复算 source_commit/deps_lock_sha）；
+  5) 同父目录 staging 构建 → 原子 rename → 实际执行 --version 冒烟。
+
+前置：仓库根含 .git 与 commerce-ops/uv.lock；Git 工作树干净（无 tracked 修改 /
+未跟踪文件）；构建机可用 git / uv / python 3.12（uv 经 frozen 安装可从索引取 wheel）。
+
+拒绝：相对输出目录、符号链接目标、已存在非空目标、dirty 基线、缺 uv/锁文件。
+绝不读取 workspace / secrets / state / .env。
+
+退出码：0 成功 / 1 前置、构建或冒烟失败 / 2 用法错误 / 3 目标目录配置错误。
+EOF
+}
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+cleanup() {
+  if [[ -n "$STAGING" && -e "$STAGING" ]]; then
+    rm -rf "$STAGING" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------
+# 参数解析（用法错误退出 2）
+# ---------------------------------------------------------------------------
+case "${1:-}" in
+  "")
+    printf '用法错误：缺少输出目录参数（必须是绝对路径）\n' >&2
+    exit 2
+    ;;
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  -*)
+    printf '用法错误：未知选项 %s\n' "$1" >&2
+    exit 2
+    ;;
+  /*)
+    OUT_DIR="$1"
+    ;;
+  *)
+    printf '用法错误：输出目录必须是绝对路径（拒绝相对路径 %s）\n' "$1" >&2
+    exit 2
+    ;;
+esac
+if [[ $# -gt 1 ]]; then
+  printf '用法错误：只接受一个绝对输出目录参数\n' >&2
+  exit 2
+fi
+
+# ---------------------------------------------------------------------------
+# 前置校验（失败退出 1）
+# ---------------------------------------------------------------------------
+if ! command -v git >/dev/null 2>&1; then
+  die "前置失败：git 不可用（需要解析干净基线提交）"
+fi
+if ! command -v uv >/dev/null 2>&1; then
+  die "前置失败：uv 不可用（需要 frozen 安装 release venv；请先安装 uv）"
+fi
+if [[ ! -e "$REPO_ROOT/.git" ]]; then
+  die "前置失败：仓库缺少 .git（无法解析基线提交）"
+fi
+if [[ -L "$REPO_ROOT/$LOCK_REL" || ! -f "$REPO_ROOT/$LOCK_REL" || ! -s "$REPO_ROOT/$LOCK_REL" ]]; then
+  die "前置失败：$LOCK_REL 缺失、为空或为符号链接"
+fi
+if [[ ! -f "$REPO_ROOT/$COMMERCE_OPS_DIR/pyproject.toml" ]]; then
+  die "前置失败：$COMMERCE_OPS_DIR/pyproject.toml 缺失"
+fi
+if ! git -C "$REPO_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
+  die "前置失败：无法解析仓库 HEAD"
+fi
+PORCELAIN="$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)"
+if [[ -n "$PORCELAIN" ]]; then
+  die "前置失败：Git 基线不干净（存在未提交/未跟踪变更；release 只从干净基线构建）"
+fi
+
+# ---------------------------------------------------------------------------
+# 目标目录校验（配置错误退出 3）
+# ---------------------------------------------------------------------------
+if [[ -L "$OUT_DIR" ]]; then
+  printf '配置错误：输出目录不得是符号链接（拒绝别名目标）\n' >&2
+  exit 3
+fi
+if [[ -e "$OUT_DIR" ]]; then
+  if [[ ! -d "$OUT_DIR" ]]; then
+    printf '配置错误：输出路径已存在但不是目录\n' >&2
+    exit 3
+  fi
+  if [[ -n "$(find "$OUT_DIR" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+    printf '配置错误：输出目录已存在且非空（拒绝覆盖既有内容）\n' >&2
+    exit 3
+  fi
+  rmdir "$OUT_DIR" || {
+    printf '配置错误：无法清理已存在的空输出目录\n' >&2
+    exit 3
+  }
+fi
+OUT_PARENT="$(dirname "$OUT_DIR")"
+mkdir -p "$OUT_PARENT" || die "构建失败：无法创建输出目录父级 $OUT_PARENT"
+STAGING="${OUT_PARENT}/.$(basename "$OUT_DIR").staging.$$"
+if [[ -e "$STAGING" ]]; then
+  rm -rf "$STAGING"
+fi
+
+# ---------------------------------------------------------------------------
+# 构建（全部写入 staging；任何失败由 EXIT trap 清理）
+# ---------------------------------------------------------------------------
+HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+if [[ ${#HEAD_SHA} -ne 40 && ${#HEAD_SHA} -ne 64 ]]; then
+  die "构建失败：HEAD 不是合法提交哈希"
+fi
+case "$HEAD_SHA" in
+  *[!0-9a-fA-F]*)
+    die "构建失败：HEAD 不是合法提交哈希"
+    ;;
+esac
+
+mkdir -p "$STAGING"
+
+# 1) venv（--python 3.12 == pyproject requires-python >=3.12,<3.13）
+if ! uv venv --python "$VENV_PYTHON_VERSION" "$STAGING/venv"; then
+  die "构建失败：uv venv 未成功（staging 已清理）"
+fi
+
+# 2) frozen / no-dev / no-editable 安装（本地路径依赖实体装入 release/venv）
+if ! VIRTUAL_ENV="$STAGING/venv" uv sync \
+  --project "$REPO_ROOT/$COMMERCE_OPS_DIR" \
+  --active \
+  --frozen \
+  --no-dev \
+  --no-editable; then
+  die "构建失败：uv sync frozen 安装未成功（staging 已清理）"
+fi
+
+# 3) 改写 venv 控制台脚本为位置无关 wrapper（uv 生成的脚本带 staging 绝对
+#    shebang，换名后会失效；wrapper 运行时从自身位置解析 venv python）。
+cat > "$STAGING/$WRAPPER_REL" <<'WRAPPER_EOF'
+#!/usr/bin/env bash
+# Commerce Ops 可迁移 venv 入口（S7-01ag）。
+# 运行时从自身位置解析 venv/bin/python 并执行 python -m commerce_ops.cli.main，
+# 因此 release 目录可整体移动/复制到任意绝对路径（如 /opt/commerce-ops）。
+set -u
+_SELF="$0"
+case "$_SELF" in
+  */*) ;;
+  *) _SELF="$(command -v -- "$_SELF" 2>/dev/null || printf '%s' "$_SELF")" ;;
+esac
+_SELF_DIR="$(cd -P -- "$(dirname -- "$_SELF")" 2>/dev/null && pwd)" || {
+  printf '%s\n' "commerce-ops: 无法解析 wrapper 自身位置" >&2
+  exit 1
+}
+_VENV_PY="$_SELF_DIR/python"
+if [ ! -x "$_VENV_PY" ]; then
+  printf '%s\n' "commerce-ops: venv python 不存在或不可执行" >&2
+  exit 1
+fi
+exec "$_VENV_PY" -m commerce_ops.cli.main "$@"
+WRAPPER_EOF
+chmod 0755 "$STAGING/$WRAPPER_REL"
+
+# 4) 部署资产副本（release/share/deploy；与 REQUIRED_ASSETS 布局一致）
+mkdir -p "$STAGING/share/deploy"
+cp -a "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/README.md" "$STAGING/share/deploy/"
+cp -a "$SCRIPT_DIR/env" "$SCRIPT_DIR/units" "$SCRIPT_DIR/caddy" "$STAGING/share/deploy/"
+
+# 5) 最小只读基线：.git/HEAD（detached 当前 commit）与 commerce-ops/uv.lock
+mkdir -p "$STAGING/.git" "$STAGING/commerce-ops"
+printf '%s\n' "$HEAD_SHA" > "$STAGING/.git/HEAD"
+chmod 0444 "$STAGING/.git/HEAD"
+chmod 0755 "$STAGING/.git"
+cp -a "$REPO_ROOT/$LOCK_REL" "$STAGING/commerce-ops/uv.lock"
+chmod 0444 "$STAGING/commerce-ops/uv.lock"
+
+# ---------------------------------------------------------------------------
+# 原子换名（同父目录 rename；成功后 EXIT trap 不再清理 staging）
+# ---------------------------------------------------------------------------
+if ! mv "$STAGING" "$OUT_DIR"; then
+  die "构建失败：staging 原子换名失败"
+fi
+STAGING=""
+
+# ---------------------------------------------------------------------------
+# 冒烟：换名后实际执行 --version，证明 release 移动后仍可运行
+# ---------------------------------------------------------------------------
+SMOKE_OUTPUT="$( "$OUT_DIR/$WRAPPER_REL" --version 2>&1 )" || {
+  rm -rf "$OUT_DIR" 2>/dev/null || true
+  die "构建失败：--version 冒烟未通过（release 不可运行；输出目录已清理）"
+}
+if [[ -z "$SMOKE_OUTPUT" ]]; then
+  rm -rf "$OUT_DIR" 2>/dev/null || true
+  die "构建失败：--version 冒烟无输出（输出目录已清理）"
+fi
+
+printf 'release 构建完成：%s\n' "$OUT_DIR"
+printf '冒烟（--version）：%s\n' "$SMOKE_OUTPUT"
+exit 0

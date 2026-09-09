@@ -1099,6 +1099,27 @@ def test_load_asset_rejects_symlink_ancestor_and_allows_real_root(tmp_path: Path
 INSTALL_SH = ASSET_ROOT / "install.sh"
 
 
+def _write_valid_release(release: Path) -> Path:
+    """合成 install.sh 可接受的**可迁移 release** 骨架（S7-01ag：位置无关 wrapper +
+    venv python + share/deploy + 最小 .git/HEAD + commerce-ops/uv.lock）。"""
+    venv_bin = release / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    cli = venv_bin / "commerce-ops"
+    cli.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    cli.chmod(0o755)
+    py = venv_bin / "python"
+    py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    py.chmod(0o755)
+    (release / "share" / "deploy").mkdir(parents=True)
+    (release / ".git").mkdir(parents=True)
+    (release / ".git" / "HEAD").write_text("a" * 40 + "\n", encoding="utf-8")
+    (release / "commerce-ops").mkdir(parents=True)
+    (release / "commerce-ops" / "uv.lock").write_text(
+        "# fixture lock\n", encoding="utf-8"
+    )
+    return release
+
+
 def _run_install(rt: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """以受控 PATH/HOME 运行 install.sh（不继承系统 commerce-ops 等环境）。"""
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(rt)}
@@ -1112,15 +1133,11 @@ def _run_install(rt: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_install_sh_bootstraps_cli_from_release_dir_venv(tmp_path: Path) -> None:
-    """全新机器：从显式 --release-dir/venv/bin/commerce-ops 发现可执行 CLI 并交棒。"""
+    """全新机器：从显式 --release-dir/venv/bin/commerce-ops 发现可执行 CLI 并交棒
+    （release 必须满足 S7-01ag 可迁移布局/基线预检）。"""
     rt = _rt(tmp_path)
-    release = rt / "release"
-    venv_bin = release / "venv" / "bin"
-    venv_bin.mkdir(parents=True)
-    cli = venv_bin / "commerce-ops"
-    cli.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-    cli.chmod(0o755)
-    (release / "share" / "deploy").mkdir(parents=True)
+    release = _write_valid_release(rt / "release")
+    cli = release / "venv" / "bin" / "commerce-ops"
 
     result = _run_install(rt, "--dry-run", "--release-dir", str(release))
     assert result.returncode == 0, result.stderr
@@ -1150,16 +1167,47 @@ def test_install_sh_root_gate_and_missing_release_dir_guidance(tmp_path: Path) -
 
 
 def test_install_sh_release_dir_without_venv_fails_clearly(tmp_path: Path) -> None:
-    """release-dir 提供但其内无 venv/bin/commerce-ops：明确失败并给出指引。"""
+    """release-dir 提供但不含可迁移布局（缺 venv wrapper）：伪 release 受控拒绝。
+
+    S7-01ag 起布局预检在任何复制/系统动作（含 root 门禁）之前执行，dry-run 同样
+    只读拒绝（exit 3；零写语义保持）。
+    """
     rt = _rt(tmp_path)
     release = rt / "release-no-venv"
     release.mkdir()
     result = _run_install(rt, "--dry-run", "--release-dir", str(release))
-    assert result.returncode == 0, result.stderr  # dry-run：只展示计划与指引
-    assert "venv/bin/commerce-ops" in result.stdout
-    # 非 dry-run 在非 root 下先被权限门禁拦截（root 场景此处为 exit 1 + stderr 指引）
+    assert result.returncode == 3
+    assert "配置错误" in result.stderr
+    assert "venv/bin" in result.stderr
+    # 非 dry-run 在非 root 下同样先被布局预检拒绝（配置错误 3，早于权限门禁）
     result = _run_install(rt, "--release-dir", str(release))
-    assert result.returncode == 1
+    assert result.returncode == 3
+
+
+def test_install_sh_rejects_legacy_or_baseline_pseudo_release(tmp_path: Path) -> None:
+    """缺最小 .git/HEAD / commerce-ops/uv.lock 或旧式绝对 shebang 的伪 release
+    在 install.sh 布局预检受控拒绝（exit 3，dry-run 同样拒绝、零写）。"""
+    rt = _rt(tmp_path)
+    # 缺基线（.git/HEAD 删除）
+    no_baseline = _write_valid_release(rt / "no-baseline")
+    (no_baseline / ".git" / "HEAD").unlink()
+    result = _run_install(rt, "--dry-run", "--release-dir", str(no_baseline))
+    assert result.returncode == 3
+    assert ".git/HEAD" in result.stderr
+    # 缺 uv.lock
+    no_lock = _write_valid_release(rt / "no-lock")
+    (no_lock / "commerce-ops" / "uv.lock").unlink()
+    result = _run_install(rt, "--dry-run", "--release-dir", str(no_lock))
+    assert result.returncode == 3
+    assert "uv.lock" in result.stderr
+    # 旧式绝对 shebang
+    legacy = _write_valid_release(rt / "legacy")
+    cli = legacy / "venv" / "bin" / "commerce-ops"
+    cli.write_text("#!/opt/commerce-ops/.venv/bin/python\nimport sys\n", encoding="utf-8")
+    cli.chmod(0o755)
+    result = _run_install(rt, "--dry-run", "--release-dir", str(legacy))
+    assert result.returncode == 3
+    assert "绝对解释器 shebang" in result.stderr
 
 
 def test_install_sh_rejects_symlink_args(tmp_path: Path) -> None:
@@ -1182,13 +1230,8 @@ def test_install_sh_rejects_symlink_args(tmp_path: Path) -> None:
     assert result.returncode == 3
     assert "符号链接" in result.stderr
 
-    # 正例：真实 env 文件 + 真实 release-dir（含 venv CLI）+ --dry-run → 0
-    release = rt / "release2"
-    venv_bin = release / "venv" / "bin"
-    venv_bin.mkdir(parents=True)
-    cli = venv_bin / "commerce-ops"
-    cli.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-    cli.chmod(0o755)
+    # 正例：真实 env 文件 + 真实可迁移 release-dir（S7-01ag 布局）+ --dry-run → 0
+    release = _write_valid_release(rt / "release2")
     result = _run_install(
         rt, "--dry-run", "--release-dir", str(release), "--env-file", str(real_env)
     )

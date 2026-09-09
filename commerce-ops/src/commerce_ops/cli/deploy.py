@@ -33,7 +33,9 @@
 
 冻结公共 API（新增须 Codex 审核）：
 - 常量：``LIFECYCLE_VERBS``、``ROLE_ORDER``、``STATE_SCHEMA_VERSION``、
-  ``ENV_PREFIX``/``ENV_SYSTEMCTL``。
+  ``ENV_PREFIX``/``ENV_SYSTEMCTL``；S7-01ag 新增稳定 reason token
+  ``REASON_RELEASE_LEGACY_SHEBANG`` / ``REASON_RELEASE_VENV_INVALID`` /
+  ``REASON_RELEASE_BASELINE_MISSING``。
 - runner：``DeployRunner``（Protocol）、``CommandRunner``（生产实现）。
 - 编排：``DeployContext``、``cmd_*``（八个动词引擎函数，测试直接注入 runner/roots）。
 - CLI 接线：``make_deploy_command()``、``register_deploy()``、``deploy_command()``。
@@ -124,6 +126,36 @@ _SYSTEMD_UNIT_DIR_DEFAULT = "/etc/systemd/system"
 _RELEASE_STAGING_SUFFIX = ".staging"
 _RELEASE_PREVIOUS_SUFFIX = ".previous"
 
+# 可迁移 release 基线相对路径（S7-01ag；布局由 deploy/commerce-ops/build-release.sh
+# 生成，部署入口据此受控拒绝旧式绝对 shebang / 缺基线的伪 release）。
+_RELEASE_VENV_DIR = ("venv",)
+_RELEASE_VENV_BIN = ("venv", "bin")
+_RELEASE_REL_WRAPPER = ("venv", "bin", "commerce-ops")
+_RELEASE_REL_VENV_PY = ("venv", "bin", "python")
+_RELEASE_REL_HEAD = (".git", "HEAD")
+_RELEASE_REL_LOCK = ("commerce-ops", "uv.lock")
+# 基线文件读取上限（与 RuntimeBindingProbe 读取上限对齐）
+_RELEASE_HEAD_MAX_BYTES = 8 * 1024 * 1024
+_RELEASE_LOCK_MAX_BYTES = 64 * 1024 * 1024
+
+# wrapper 首行 shebang 允许的**位置无关**启动器白名单；其它绝对解释器 shebang
+# （pip/uv 生成的旧式 console script 形态，如 ``#!/<构建机绝对路径>/python``）
+# 一律视为旧式绝对 shebang 受控拒绝。
+_SAFE_SHEBANG_LAUNCHERS: frozenset[str] = frozenset(
+    (
+        "/usr/bin/env",
+        "/usr/bin/sh",
+        "/bin/sh",
+        "/usr/bin/bash",
+        "/bin/bash",
+        "/usr/bin/dash",
+        "/bin/dash",
+    )
+)
+# .git/HEAD 内容形态：detached commit sha（40/64 位 hex）或 ``ref:`` 间接引用
+_RELEASE_HEAD_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
+_RELEASE_HEAD_REF_RE = re.compile(r"^ref: refs/[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
 # 环境变量（只读，仅 CLI 入口解析；与部署 README 测试注入面一致）
 ENV_PREFIX = "COMMERCE_OPS_DEPLOY_PREFIX"
 ENV_SYSTEMCTL = "COMMERCE_OPS_SYSTEMCTL"
@@ -137,6 +169,9 @@ REASON_USERS_MISSING = "users_missing"
 REASON_ASSET_ROOT_MISSING = "asset_root_missing"
 REASON_RELEASE_MISSING = "release_missing"
 REASON_RELEASE_INVALID = "release_invalid"
+REASON_RELEASE_LEGACY_SHEBANG = "release_legacy_shebang"
+REASON_RELEASE_VENV_INVALID = "release_venv_invalid"
+REASON_RELEASE_BASELINE_MISSING = "release_baseline_missing"
 REASON_ENV_MISSING = "env_missing"
 REASON_ENV_INVALID = "env_invalid"
 REASON_ENV_CONFLICT = "env_conflict"
@@ -1126,25 +1161,193 @@ def _cli_hash(ctx: DeployContext, release_root: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def _copy_release_to_staging(
-    release_dir: str, roots: da.DeployRoots, staging: str
-) -> None:
-    """把源 release 复制到同父目录 staging（保留符号链接，不跟随）。
+# ---------------------------------------------------------------------------
+# release 可迁移性预检（S7-01ag：位置无关 wrapper / venv python / share/deploy /
+# 最小 .git/HEAD / commerce-ops/uv.lock）
+# ---------------------------------------------------------------------------
 
-    复制前要求：源 release 含 venv CLI 与必需部署资产（普通文件、无符号链接
-    祖先）；asset 读取经 ``deploy_assets`` 读面拒绝符号链接目标。
+
+def _release_abs(release_dir: str, *parts: str) -> str:
+    return os.path.join(release_dir, *parts)
+
+
+def _check_release_wrapper(release_dir: str) -> None:
+    """校验 release venv wrapper（普通文件、可执行、位置无关 shebang）。
+
+    - venv / venv/bin 必须是真实目录（拒绝符号链接祖先）；
+    - wrapper 必须是普通文件（非符号链接）且可执行；
+    - 首行必须为 ``#!`` shebang；若解释器为绝对路径则必须是位置无关启动器
+      （``_SAFE_SHEBANG_LAUNCHERS``），否则视为旧式绝对 shebang 受控拒绝。
+    """
+    for label, rel in (("venv", _RELEASE_VENV_DIR), ("venv/bin", _RELEASE_VENV_BIN)):
+        path = _release_abs(release_dir, *rel)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            raise _cfg(
+                f"release {label} 目录缺失", reason=REASON_RELEASE_INVALID
+            ) from None
+        if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISDIR(info.st_mode):
+            raise _cfg(
+                f"release {label} 必须是真实目录（拒绝符号链接）",
+                reason=REASON_RELEASE_INVALID,
+            )
+    cli = _release_abs(release_dir, *_RELEASE_REL_WRAPPER)
+    try:
+        info = os.lstat(cli)
+    except OSError:
+        raise _cfg(
+            "release 缺少可执行的 venv/bin/commerce-ops wrapper",
+            reason=REASON_RELEASE_INVALID,
+        ) from None
+    if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISREG(info.st_mode):
+        raise _cfg(
+            "release CLI wrapper 必须是普通文件（拒绝符号链接）",
+            reason=REASON_RELEASE_INVALID,
+        )
+    if info.st_size == 0 or info.st_size > (1 << 20):
+        raise _cfg(
+            "release CLI wrapper 内容形态非法", reason=REASON_RELEASE_INVALID
+        )
+    if not os.access(cli, os.X_OK):
+        raise _cfg(
+            "release CLI wrapper 不可执行", reason=REASON_RELEASE_INVALID
+        )
+    try:
+        data = da.read_regular_bytes(cli)
+        first_line = data.decode("utf-8", errors="strict").splitlines()[0]
+    except (CommerceOpsError, IndexError, UnicodeDecodeError):
+        raise _cfg(
+            "release CLI wrapper 首行不可读", reason=REASON_RELEASE_INVALID
+        ) from None
+    if not first_line.startswith("#!"):
+        raise _cfg(
+            "release CLI wrapper 缺少 shebang 首行",
+            reason=REASON_RELEASE_INVALID,
+        )
+    launcher = first_line[2:].strip()
+    if launcher.startswith("/"):
+        program = launcher.split(None, 1)[0]
+        if program not in _SAFE_SHEBANG_LAUNCHERS:
+            raise _cfg(
+                "release CLI wrapper 为旧式绝对解释器 shebang（拒绝不可迁移 release）",
+                reason=REASON_RELEASE_LEGACY_SHEBANG,
+            )
+
+
+def _check_release_venv_python(release_dir: str) -> None:
+    """校验 ``venv/bin/python`` 存在且可执行（uv venv 形态：可指向真实解释器的
+    符号链接；拒绝缺失/目录/断链）。"""
+    py = _release_abs(release_dir, *_RELEASE_REL_VENV_PY)
+    try:
+        info = os.lstat(py)
+    except OSError:
+        raise _cfg(
+            "release 缺少 venv/bin/python", reason=REASON_RELEASE_VENV_INVALID
+        ) from None
+    target = py
+    if stat_module.S_ISLNK(info.st_mode):
+        target = os.path.realpath(py)
+        try:
+            info = os.lstat(target)
+        except OSError:
+            raise _cfg(
+                "release venv python 符号链接目标缺失",
+                reason=REASON_RELEASE_VENV_INVALID,
+            ) from None
+    if stat_module.S_ISDIR(info.st_mode) or not stat_module.S_ISREG(info.st_mode):
+        raise _cfg(
+            "release venv python 必须为普通文件（拒绝目录/非常规文件）",
+            reason=REASON_RELEASE_VENV_INVALID,
+        )
+    if not os.access(target, os.X_OK):
+        raise _cfg(
+            "release venv python 不可执行", reason=REASON_RELEASE_VENV_INVALID
+        )
+
+
+def _check_release_baseline(release_dir: str) -> None:
+    """校验最小可迁移基线：``.git/HEAD``（detached commit sha 或 ``ref:``）与
+    ``commerce-ops/uv.lock`` 均存在且安全（普通文件、非符号链接、大小受限）。
+
+    RuntimeBindingProbe 以 release 根为 repo_root 时据此复算
+    source_commit / deps_lock_sha；缺任一来源即伪 release（fail-closed）。
+    """
+    git_dir = _release_abs(release_dir, ".git")
+    try:
+        info = os.lstat(git_dir)
+    except OSError:
+        raise _cfg(
+            "release 缺少 .git 基线目录", reason=REASON_RELEASE_BASELINE_MISSING
+        ) from None
+    if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISDIR(info.st_mode):
+        raise _cfg(
+            "release .git 必须是真实目录（拒绝符号链接）",
+            reason=REASON_RELEASE_BASELINE_MISSING,
+        )
+    head_path = _release_abs(git_dir, "HEAD")
+    try:
+        info = os.lstat(head_path)
+    except OSError:
+        raise _cfg(
+            "release 缺少 .git/HEAD", reason=REASON_RELEASE_BASELINE_MISSING
+        ) from None
+    if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISREG(info.st_mode):
+        raise _cfg(
+            "release .git/HEAD 必须是普通文件（拒绝符号链接）",
+            reason=REASON_RELEASE_BASELINE_MISSING,
+        )
+    if info.st_size == 0 or info.st_size > _RELEASE_HEAD_MAX_BYTES:
+        raise _cfg(
+            "release .git/HEAD 内容形态非法",
+            reason=REASON_RELEASE_BASELINE_MISSING,
+        )
+    try:
+        raw = da.read_regular_bytes(head_path)
+        text = raw.decode("utf-8").strip()
+    except (CommerceOpsError, UnicodeDecodeError):
+        raise _cfg(
+            "release .git/HEAD 不可读", reason=REASON_RELEASE_BASELINE_MISSING
+        ) from None
+    if not (_RELEASE_HEAD_SHA_RE.fullmatch(text) or _RELEASE_HEAD_REF_RE.fullmatch(text)):
+        raise _cfg(
+            "release .git/HEAD 内容形态非法",
+            reason=REASON_RELEASE_BASELINE_MISSING,
+        )
+    lock_path = _release_abs(release_dir, *_RELEASE_REL_LOCK)
+    try:
+        info = os.lstat(lock_path)
+    except OSError:
+        raise _cfg(
+            "release 缺少 commerce-ops/uv.lock",
+            reason=REASON_RELEASE_BASELINE_MISSING,
+        ) from None
+    if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISREG(info.st_mode):
+        raise _cfg(
+            "release commerce-ops/uv.lock 必须是普通文件（拒绝符号链接）",
+            reason=REASON_RELEASE_BASELINE_MISSING,
+        )
+    if info.st_size == 0 or info.st_size > _RELEASE_LOCK_MAX_BYTES:
+        raise _cfg(
+            "release commerce-ops/uv.lock 内容形态非法",
+            reason=REASON_RELEASE_BASELINE_MISSING,
+        )
+
+
+def _check_release_layout(release_dir: str) -> None:
+    """部署入口对 source release 的完整可迁移性预检（S7-01ag；只读、零写）。
+
+    在任何复制/系统动作之前要求：wrapper（普通文件/可执行/位置无关 shebang）、
+    venv python、share/deploy 必需资产、最小 .git/HEAD、commerce-ops/uv.lock
+    均存在且安全；旧式绝对 shebang 与缺基线伪 release 受控拒绝。公开信息不含路径。
     """
     if os.path.islink(release_dir):
         raise _cfg("release 目录不得是符号链接", reason=REASON_RELEASE_INVALID)
     if not os.path.isdir(release_dir):
         raise _cfg("release 目录不存在", reason=REASON_RELEASE_INVALID)
-    cli = os.path.join(release_dir, "venv", "bin", "commerce-ops")
-    if not os.path.isfile(cli) or not os.access(cli, os.X_OK):
-        raise _cfg(
-            "release 缺少可执行的 venv/bin/commerce-ops",
-            reason=REASON_RELEASE_INVALID,
-        )
-    asset_root = os.path.join(release_dir, *_RELEASE_SHARE_DEPLOY)
+    _check_release_wrapper(release_dir)
+    _check_release_venv_python(release_dir)
+    asset_root = _release_abs(release_dir, *_RELEASE_SHARE_DEPLOY)
     try:
         for name in REQUIRED_ASSETS:
             da.load_asset_bytes(asset_root, name)
@@ -1153,6 +1356,19 @@ def _copy_release_to_staging(
             "release 缺少随包部署资产（share/deploy）",
             reason=REASON_RELEASE_INVALID,
         ) from None
+    _check_release_baseline(release_dir)
+
+
+def _copy_release_to_staging(
+    release_dir: str, roots: da.DeployRoots, staging: str
+) -> None:
+    """把源 release 复制到同父目录 staging（保留符号链接，不跟随）。
+
+    复制前执行 ``_check_release_layout``（S7-01ag）：wrapper / venv python /
+    share/deploy / .git/HEAD / commerce-ops/uv.lock 必须存在且安全；asset 读取经
+    ``deploy_assets`` 读面拒绝符号链接目标。校验失败不产生任何 staging 写入。
+    """
+    _check_release_layout(release_dir)
     if os.path.exists(staging):
         shutil.rmtree(staging)
     parent = os.path.dirname(staging)
@@ -1455,6 +1671,10 @@ def cmd_install(
         if source is not None
         else ctx.release_store
     )
+    # S7-01ag：release 可迁移性预检（只读）必须在任何复制 / 服务账号 / CSRF /
+    # 目录等系统动作之前；旧式绝对 shebang / 缺基线伪 release 受控拒绝。
+    if source is not None:
+        _check_release_layout(source)
 
     # —— env 决定：既有文件 > --env-file > 模板（--env-file 只允许在文件不存在时）——
     if env_exists:
@@ -1848,6 +2068,9 @@ def cmd_update(
         raise _cfg("update 需要 --release-dir（新 release 目录）", reason=REASON_RELEASE_MISSING)
     source = _release_dir_from_source(release_dir)
     source_asset_root = os.path.join(source, *_RELEASE_SHARE_DEPLOY)
+    # S7-01ag：release 可迁移性预检（只读）先行——任何复制/改写/系统动作之前，
+    # 旧式绝对 shebang / 缺基线伪 release 受控拒绝（dry-run 同样拒绝）。
+    _check_release_layout(source)
 
     # —— 新 env token（缺省沿用当前 env；显式值与 env 冲突 fail-closed）——
     new_release_id = release_id or cfg.release_id
@@ -2108,6 +2331,25 @@ def cmd_doctor(ctx: DeployContext) -> int:
         add("release_cli", True, "release venv CLI 存在且可执行")
     else:
         add("release_cli", False, "release venv CLI 缺失")
+
+    # S7-01ag：已安装 release 的可迁移布局/基线（wrapper/venv python/资产/
+    # .git/HEAD/uv.lock；旧式绝对 shebang 或缺基线伪 release 判 fail）
+    if os.path.isdir(ctx.roots.release_root):
+        try:
+            _check_release_layout(ctx.roots.release_root)
+            add(
+                "release_layout",
+                True,
+                "release 可迁移布局与基线完整（wrapper/venv python/资产/.git/HEAD/uv.lock）",
+            )
+        except CommerceOpsError:
+            add(
+                "release_layout",
+                False,
+                "release 可迁移布局/基线不完整（旧式绝对 shebang 或缺基线伪 release）",
+            )
+    else:
+        add("release_layout", False, "release 缺失")
 
     drift = False
     if state is not None and cfg is not None and os.path.isdir(ctx.release_store):
@@ -2380,6 +2622,9 @@ __all__ = [
     "ENV_PREFIX",
     "ENV_SYSTEMCTL",
     "REASON_ROOT_REQUIRED",
+    "REASON_RELEASE_LEGACY_SHEBANG",
+    "REASON_RELEASE_VENV_INVALID",
+    "REASON_RELEASE_BASELINE_MISSING",
     "DeployedState",
     "DeployContext",
     "DeployPaths",
