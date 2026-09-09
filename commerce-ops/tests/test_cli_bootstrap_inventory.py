@@ -30,6 +30,10 @@ inventory 组）。
 
 测试只用 ``tmp_path`` 显式临时数据根与合成身份；不引用 tests fixture / fake；不
 读取/写入任何正式运行态或 secrets。
+
+S7-04e（本任务追加）最小代表性测试：成功主链路（迁移形态 workspace 200 + 逐
+variant 对齐）、身份漂移 fail-closed（409 ``service_result_invalid``）与幂等/恢复
+（重复读取一致、Revision 不回写、不生成 SKU 合同保留）。
 """
 
 from __future__ import annotations
@@ -39,16 +43,33 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
+
+from core.v2 import (
+    ItemStatus,
+    Product,
+    SkuBasis,
+    SkuRef,
+    Style,
+    Variant,
+    VariantDims,
+)
 
 from commerce_ops.application.contracts import (
     Capability,
     ExecutionContext,
+    MutationJournalRecord,
+    MutationStatus,
+    RevisionMetadata,
     Role,
     Source,
 )
-from commerce_ops.application.contracts.errors import ConfigurationError, PermissionDeniedError
+from commerce_ops.application.contracts.errors import (
+    ConfigurationError,
+    PermissionDeniedError,
+)
 from commerce_ops.application.inventory.allocation_service import (
     ALLOCATION_WRITE_OPERATION,
     AllocationCommandService,
@@ -67,6 +88,11 @@ from commerce_ops.application.inventory.service import (
 from commerce_ops.application.media.workspace_query_service import (
     MediaWorkspaceQueryService,
 )
+from commerce_ops.application.product import (
+    SkuAllocationRequest,
+    SkuGenerationBasis,
+    SkuVariantRequest,
+)
 from commerce_ops.application.system import (
     MAINTENANCE_READ_ONLY_ALLOWLIST,
     SystemRuntimeMode,
@@ -74,7 +100,10 @@ from commerce_ops.application.system import (
 from commerce_ops.application.system.users import UserAccount
 from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
 from commerce_ops.cli import bootstrap as bootstrap
-from commerce_ops.cli.inventory_composition import build_inventory_api_services
+from commerce_ops.cli.inventory_composition import (
+    _InventoryWorkspaceSkuOverlay,
+    build_inventory_api_services,
+)
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.infrastructure.sqlite.allocation_repository import (
     SQLiteReconciliationRepository,
@@ -86,6 +115,7 @@ from commerce_ops.infrastructure.sqlite.inventory_repository import (
     SQLiteInventoryLedgerRepository,
 )
 from commerce_ops.infrastructure.sqlite.reallocation_store import SQLiteReallocationStore
+from commerce_ops.infrastructure.sqlite.repositories import SQLiteMutationJournalRepository
 from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
 
 _DATA_ROOT = "COMMERCE_OPS_DATA_ROOT"
@@ -229,10 +259,13 @@ def test_runtime_builds_field_complete_real_inventory_api_services(tmp_path) -> 
     assert isinstance(bundle.allocation_commands, AllocationCommandService)
     assert isinstance(bundle.product_workspace_query, MediaWorkspaceQueryService)
     assert bundle.clock is not None
-    # product_workspace_query 的真实 products 读面 = ProductCoreRevisionAdapter
+    # product_workspace_query 的真实 products 读面 = Registry 覆盖装配（S7-04e）
+    # （包着 ProductCoreRevisionAdapter；媒体组/普通读面仍是原始适配器）。
     workspace = bundle.product_workspace_query
-    assert isinstance(workspace._products, ProductCoreRevisionAdapter)
-    assert workspace._products._repository is runtime.revision_files
+    assert isinstance(workspace._products, _InventoryWorkspaceSkuOverlay)
+    assert isinstance(workspace._products._revision_reader, ProductCoreRevisionAdapter)
+    assert workspace._products._revision_reader._repository is runtime.revision_files
+    assert workspace._products._sku_registry is bundle.inventory_query._skus
 
 
 def test_inventory_bundle_fields_satisfy_router_runtime_protocols(tmp_path) -> None:
@@ -510,3 +543,216 @@ def test_create_app_registers_inventory_routes_with_default_real_bundle(
         assert realloc.json()["error"]["code"] == "invalid_argument"
     # 运行时仍为 maintenance_read_only（构造/装配未绕过写门禁）
     assert runtime.runtime_mode is SystemRuntimeMode.MAINTENANCE_READ_ONLY
+
+# ========================================== S7-04e：迁移形态 inventory workspace
+
+
+def _migrated_variant(variant_id: str, variant_key: str, *, color: str, size: str,
+                      status: ItemStatus = ItemStatus.ACTIVE,
+                      sku: SkuRef | None = None) -> Variant:
+    """合成 core.v2 variant（迁移形态默认不带 sku；可显式携带自带 sku）。"""
+    return Variant(variant_id, variant_key, legacy_key=False, status=status,
+                   dimensions=VariantDims(color=color, size=size), sku=sku)
+
+
+def _filler_style() -> Style:
+    """归档填充 Style：满足「非 DEFAULT 单 Style 商品须用 DEFAULT key」约束。
+
+    （填充 Style 归档、不参与 SKU 分配，只保证两 Style 结构合法。）
+    """
+    return Style("style-filler", "filler", name="Estilo complementario",
+                 status=ItemStatus.ARCHIVED,
+                 variants=[_migrated_variant("v-0", "FILLER-01", color="azul",
+                                             size="talla 40",
+                                             status=ItemStatus.ARCHIVED)])
+
+
+def _s7_product(product_key: str, style: Style) -> Product:
+    return Product(product_id=f"p-{product_key}", product_key=product_key,
+                   name=f"Producto sintetico {product_key}",
+                   product_type_key="calzado-deportivo", adapter_version="1.0",
+                   styles=[style, _filler_style()])
+
+
+def _s7_request(variant_id: str, variant_key: str, *, color: str, color_code: str,
+                size: str, size_code: str, style_key: str = "deportivo",
+                style_code: str = "DEP") -> SkuVariantRequest:
+    """Registry 整批分配请求中的一个 variant（basis 与 core variant 身份一致）。"""
+    return SkuVariantRequest(
+        variant_id=variant_id, variant_key=variant_key,
+        basis=SkuGenerationBasis(style_key=style_key, style_code=style_code,
+                                 color=color, color_code=color_code,
+                                 size=size, size_code=size_code))
+
+
+def _s7_overlay(seed: "_WorkspaceSeed") -> _InventoryWorkspaceSkuOverlay:
+    """库存 bundle 同款覆盖读面（Revision 适配器 + Registry）。"""
+    return _InventoryWorkspaceSkuOverlay(
+        revision_reader=seed.reader, sku_registry=seed.registry)
+
+
+class _WorkspaceSeed:
+    """真实 Runtime 上合成「迁移形态商品」（显式临时数据根；无 fixture/fake）。
+
+    - ``seed_revision``：core.v2 Product → canonical Revision 文件（真实
+      stage/promote）+ completed journal（满足外键）+ Revision 元数据。
+    - ``allocate``：真实 ``SQLiteSkuRegistryRepository.allocate_batch`` 整批分配
+      （v11 trigger 自动为每个分配 SKU 建立 0 余额开户）。
+    - ``workspace_get`` / ``view``：真实 create_app + TestClient；或经注入
+      products 读面的 ``MediaWorkspaceQueryService``。
+    """
+
+    def __init__(self, base: Path, name: str) -> None:
+        self.runtime = _seeded_runtime(base / name)
+        self.reader = ProductCoreRevisionAdapter(self.runtime.revision_files)
+        self.registry = SQLiteSkuRegistryRepository(
+            self.runtime.database, clock=lambda: _T0, write_guard=lambda: None)
+        self._journal = SQLiteMutationJournalRepository(self.runtime.database)
+
+    def seed_revision(self, product: Product, *, product_key: str,
+                      revision_id: str, mutation_id: str) -> None:
+        snapshot = self.reader.make_snapshot(product, revision_id)
+        self.reader.promote(self.reader.stage(snapshot))
+        self._journal.create(MutationJournalRecord(
+            mutation_id=mutation_id, operation="product.apply",
+            status=MutationStatus.PENDING, created_at=_T0, updated_at=_T0))
+        self._journal.mark_completed(mutation_id, completed_at=_T0)
+        self.runtime.revision_metadata_repository.create(RevisionMetadata(
+            revision_id=revision_id, product_key=product_key, revision_number=1,
+            parent_revision_id=None,
+            product_sha256=snapshot.product_sha256,
+            media_manifest_sha256=snapshot.media_manifest_sha256,
+            mutation_id=mutation_id, changed_by="s7-04e-test",
+            change_reason="synthetic migrated product",
+            restored_from_revision_id=None, created_at=_T0))
+
+    def allocate(self, product_key: str,
+                 requests: list[SkuVariantRequest]) -> dict[str, str]:
+        result = self.registry.allocate_batch(SkuAllocationRequest(
+            product_id=f"p-{product_key}", product_key=product_key,
+            product_type_key="calzado-deportivo", category_code="CAL",
+            variants=tuple(requests)))
+        return {a.variant_id: a.internal_sku for a in result.assignments}
+
+    def view(self, products: object, product_key: str) -> Any:
+        """经 MediaWorkspaceQueryService 查询（products 读面由调用方给定）。"""
+        ctx = ExecutionContext(actor="alice", source=Source.WEB,
+                               capabilities=frozenset({Capability.READ}))
+        return MediaWorkspaceQueryService(
+            metadata=self.runtime.revision_metadata_repository,
+            products=products).query(product_key, ctx)
+
+    def workspace_get(self, product_key: str) -> Any:
+        """真实 Web 安全链 GET workspace（alice viewer；默认装配真实 bundle）。"""
+        from commerce_ops.web import X_AUTHENTICATED_USER, create_app
+        from fastapi.testclient import TestClient
+
+        deps = self.runtime.web_dependencies(
+            require_all_groups=False, csrf_secret=_CSRF,
+            allowed_hosts={"testserver"},
+            trusted_proxy_hosts={"testclient", "127.0.0.1"})
+        app = create_app(**deps.to_create_app_kwargs())
+        with TestClient(app, headers={X_AUTHENTICATED_USER: "alice"}) as client:
+            return client.get(f"/api/v1/products/{product_key}/inventory-workspace")
+
+
+def _migrated_seed(tmp_path: Path, name: str, key: str,
+                   requests: list[SkuVariantRequest], style: Style):
+    """种子一个迁移形态商品：Revision 无 sku + Registry 按请求分配；返回 seed 与
+    variant_id → internal_sku 映射。"""
+    seed = _WorkspaceSeed(tmp_path, name)
+    seed.seed_revision(_s7_product(key, style), product_key=key,
+                       revision_id=f"rev-{key}", mutation_id=f"mut-{key}")
+    skus = seed.allocate(key, requests)
+    return seed, skus
+
+
+def test_s704e_migrated_workspace_overlays_registry_skus(tmp_path: Path) -> None:
+    """成功主链路：迁移形态 workspace API 200，逐 variant（稳定 variant_id、
+    Registry 顺序）对齐 SKU；未开户 = 0 语义；归档 variant 不进 SKU 集；普通读面
+    仍无 internal_sku（Revision 不生成 SKU 合同保留）。"""
+    seed, skus = _migrated_seed(
+        tmp_path, "migrated", "cal-8001",
+        [_s7_request("v-1", "NEGRO-42", color="negro", color_code="NEG",
+                     size="talla 42", size_code="42"),
+         _s7_request("v-2", "ROJO-42", color="rojo", color_code="ROJ",
+                     size="talla 42", size_code="42")],
+        Style("style-1", "deportivo", name="Zapatilla Deportiva", variants=[
+            _migrated_variant("v-1", "NEGRO-42", color="negro", size="talla 42"),
+            _migrated_variant("v-2", "ROJO-42", color="rojo", size="talla 42"),
+            _migrated_variant("v-9", "ARCH-01", color="azul", size="talla 40",
+                              status=ItemStatus.ARCHIVED)]))
+    assert list(skus) == ["v-1", "v-2"]
+
+    resp = seed.workspace_get("cal-8001")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["active_variant_count"] == 2
+    rows = {row["internal_sku"]: row for row in data["skus"]}
+    assert set(rows) == {skus["v-1"], skus["v-2"]}
+    assert rows[skus["v-1"]]["variant_label"] == "Zapatilla Deportiva · negro · talla 42"
+    assert rows[skus["v-2"]]["variant_label"] == "Zapatilla Deportiva · rojo · talla 42"
+    for row in rows.values():
+        assert row["balance"]["on_hand"] == 0  # 未开户 = 0 语义
+        assert row["cost_current"] is None
+    # 归档 v-9 不带 sku、不进 SKU 集；普通（媒体组同款）读面仍无 sku。
+    plain = seed.view(seed.reader, "cal-8001")
+    assert [v.internal_sku for st in plain.styles for v in st.variants] == [
+        None, None, None, None]
+
+
+def test_s704e_overlay_fail_closed_on_identity_drift(tmp_path: Path) -> None:
+    """身份漂移 fail-closed：Revision 自带 sku 与 Registry 同 variant_id 分配
+    不一致（两个 variant 的 sku 交叉；Router 同集校验无法发现）→ 409
+    ``invalid_state`` + ``service_result_invalid``，不投影错位数据。"""
+    seed = _WorkspaceSeed(tmp_path, "swap")
+    key = "cal-8002"
+    skus = seed.allocate(key, [
+        _s7_request("v-1", "NEGRO-42", color="negro", color_code="NEG",
+                    size="talla 42", size_code="42"),
+        _s7_request("v-2", "ROJO-42", color="rojo", color_code="ROJ",
+                    size="talla 42", size_code="42")])
+    style = Style("style-1", "deportivo", name="Dep", variants=[
+        _migrated_variant("v-1", "NEGRO-42", color="negro", size="talla 42",
+                          sku=SkuRef(internal_sku=skus["v-2"], basis=SkuBasis(
+                              style_key="deportivo", color="negro",
+                              size="talla 42"))),
+        _migrated_variant("v-2", "ROJO-42", color="rojo", size="talla 42",
+                          sku=SkuRef(internal_sku=skus["v-1"], basis=SkuBasis(
+                              style_key="deportivo", color="rojo",
+                              size="talla 42")))])
+    seed.seed_revision(_s7_product(key, style), product_key=key,
+                       revision_id=f"rev-{key}", mutation_id=f"mut-{key}")
+    resp = seed.workspace_get(key)
+    assert resp.status_code == 409, resp.text
+    err = resp.json()["error"]
+    assert err["code"] == "invalid_state"
+    assert err["details"] == {"reason": "service_result_invalid"}
+
+
+def test_s704e_workspace_read_is_idempotent_and_never_rewrites_revision(
+        tmp_path: Path) -> None:
+    """幂等/恢复：workspace 读取是纯读（覆盖只作用于内存视图）——同一商品重复
+    GET 返回逐字节一致结果；读取前后 Revision 文件与普通读面保持无 sku（重启/重
+    试可安全重读，不产生半状态、不回写任何存储）。"""
+    seed, _skus = _migrated_seed(
+        tmp_path, "idem", "cal-8003",
+        [_s7_request("v-1", "NEGRO-42", color="negro", color_code="NEG",
+                     size="talla 42", size_code="42")],
+        Style("style-1", "deportivo", name="Dep", variants=[
+            _migrated_variant("v-1", "NEGRO-42", color="negro",
+                              size="talla 42")]))
+    first = seed.workspace_get("cal-8003")
+    second = seed.workspace_get("cal-8003")
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    # 覆盖读面给出 Registry sku；但 Revision 文件/普通读面仍无 sku（无回写）。
+    overlay = _s7_overlay(seed)
+    view = seed.view(overlay, "cal-8003")
+    skus_view = [v.internal_sku for st in view.styles for v in st.variants]
+    assert skus_view == [_skus["v-1"], None]
+    reread = seed.reader.get("cal-8003", "rev-cal-8003")
+    assert reread is not None
+    assert [v.sku for st in reread.styles for v in st.variants] == [None, None]
+    plain = seed.view(seed.reader, "cal-8003")
+    assert [v.internal_sku for st in plain.styles for v in st.variants] == [None, None]
