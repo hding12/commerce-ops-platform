@@ -994,11 +994,15 @@ def _insert_plan_family(
 
 
 def test_migration_15_registry_entry_replaces_plan_no_delete_triggers() -> None:
-    """v15 在注册表 index 14 连续追加（不改写 v1-v14）；语句按子表到父表顺序 DROP
+    """v15 在注册表 index 14 连续追加（不改写 v1-v14），不再是全局尾版本：其后的
+    v16/v17 由权威 get_migrations 追加而 v15 名称/checksum/位置不变（当前全局尾是
+    version 17，尾版本归属由 test_sqlite_database 负责）；语句按子表到父表顺序 DROP
     三张 plan 表的无条件 no-delete trigger 并重建 guarded delete。"""
     registered = get_migrations()
-    assert registered[-1].version == 15
-    migration = registered[-1]
+    assert len(registered) >= 15
+    # v15 固定在历史下标 14（之后追加 v16/v17 不改动 v15 位置）。
+    assert registered[14].version == 15
+    migration = registered[14]
     assert migration.name == _V15_NAME
     text = "\n".join(migration.statements)
     for fragment in (
@@ -1010,8 +1014,9 @@ def test_migration_15_registry_entry_replaces_plan_no_delete_triggers() -> None:
         "CREATE TRIGGER reallocation_plan_history_guarded_delete",
     ):
         assert fragment in text, fragment
-    # 历史 migration 1-14 名称/checksum 冻结（同语句重建即稳定）。
-    for index, historical in enumerate(registered[:-1]):
+    # 历史 migration 1-14（registered[:14]，含 v1 起至 v15 前）名称/checksum 冻结（同
+    # 语句重建即稳定）；冻结前缀由下标派生，不随 v15 之后的追加尾迁移变化。
+    for index, historical in enumerate(registered[:14]):
         rebuilt = SchemaMigration(
             version=historical.version,
             name=historical.name,
