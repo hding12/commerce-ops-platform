@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-09-v2-s7-04d-sku-fingerprint",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-04d-sku-fingerprint",
+  "objective": "修复 S7-04 双目标真实迁移的确定性差异：sku_allocation_sha256 当前纳入运行时 assigned_at，导致同一冻结源与映射在两个独立目标上产生不同 evidence hash 和 business snapshot。将该指纹收敛为只覆盖稳定业务分配事实，不包含时间或目标环境字段；保留 SkuAllocationResult 自身 assigned_at 一致性约束，不改变 SKU 分配、run identity、数据库 schema、迁移事务、生产写门禁或 CLI 错误面。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/apply_service.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_service.py",
+    "commerce-ops/tests/test_cli_backup_restore_migration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/unified/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "product-core/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_cli_backup_restore_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "sku_allocation_sha256 对业务分配内容相同但 assigned_at 不同的两个 SkuAllocationResult 必须相同；稳定业务字段任一改变仍产生不同指纹。",
+    "真实两个独立目标迁移测试必须证明 run_id 相同且规范化 business snapshot 相同，不得通过从 snapshot 比较中忽略 sku_allocation_sha256 来掩盖问题。",
+    "不得改变 SkuAllocationResult 的 assigned_at 校验、真实数据库时间记录、迁移幂等和失败恢复语义。",
+    "不读取正式运行态、不联网、不修改生产写门禁；提交一笔 allowlist commit。"
+  ]
+}
