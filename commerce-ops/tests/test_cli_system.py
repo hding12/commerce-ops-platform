@@ -29,7 +29,8 @@ from pathlib import Path
 
 import pytest
 
-from commerce_ops.application.contracts import Role
+from commerce_ops.application.audit import AuditEvent, AuditResult
+from commerce_ops.application.contracts import Role, Source
 from commerce_ops.application.contracts.mutations import MutationJournalRecord
 from commerce_ops.application.system.users import UserAccount
 from commerce_ops.cli import Registrar
@@ -287,7 +288,19 @@ def test_missing_env_configuration_error_exit_3(
 def test_doctor_healthy_json_frozen_schema(
     tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    config, _runtime = _seed_runtime(tmp_path)
+    config, runtime = _seed_runtime(tmp_path)
+    runtime.audit_repository.append(
+        AuditEvent(
+            event_id="doctor-audit-event",
+            actor="admin:test",
+            source=Source.CLI,
+            action="system.test",
+            object_type="system",
+            object_id="doctor",
+            result=AuditResult.SUCCESS,
+            occurred_at=_T0,
+        )
+    )
     _apply_env(monkeypatch, config)
     registrar = Registrar()
     system.register(registrar)
@@ -306,9 +319,10 @@ def test_doctor_healthy_json_frozen_schema(
     for row in payload["checks"]:
         assert set(row) == _ROW_KEYS
         assert row["status"] in ("ok", "info", "warning", "error")
-    # 只读模式不是故障：exit 0；审计空系统也 ok
+    # 只读模式不是故障；存在审计事件时也必须可读并输出时间。
     assert _row_by_id(payload, "users_consistency")["status"] == "ok"
     assert "审计存储可读" in _row_by_id(payload, "audit_recent")["current"]
+    assert "2026-01-01T00:00:00+00:00" in _row_by_id(payload, "audit_recent")["current"]
     # 输出不含路径
     assert config.data_root not in out and config.secrets_root not in out
     assert _MARKER not in out

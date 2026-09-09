@@ -1041,7 +1041,7 @@ def _check_audit_recent(assembly: _Assembly) -> CheckRow | None:
         )
     occurred_at = events[0].occurred_at
     current = "审计存储可读；最近事件时间"
-    if isinstance(occurred_at, datetime):
+    if isinstance(occurred_at, _dt.datetime):
         current += f" {to_iso8601(occurred_at)}"
     return _row(
         "audit_recent",
