@@ -25,6 +25,11 @@
 S7-01g3）：guard 把它登记进精确 schema 集并按渠道运行态零行 fail-closed，统一
 快照把它纳入全业务表投影。本测试**不再做任何测试内修补**，直接依赖真实 guard
 与快照实现通过。
+
+schema 17（S7-05A）追加的 ``write_authorization`` 属**系统授权元数据**：只在迁移
+完成后 Admin 显式 ``enable-writes`` 时才产生活动授权行，不属于旧业务数据迁移/
+快照复制面，故不纳入业务快照投影（迁移目标的该授权表仍由目标守卫保证为空，且
+升级/重建后本表无行）。
 """
 
 from __future__ import annotations
@@ -938,7 +943,11 @@ def _insert_case_values() -> list[tuple[str, str, list[tuple[str, tuple[str, ...
 
 
 class TestSnapshotSchemaCompleteness:
-    """快照投影词表与当前软件 schema（v16）的完整业务表集一致（§6.3）。"""
+    """快照投影词表与当前软件 schema 的完整**业务**表集一致（§6.3）。
+
+    排除非业务行面：schema_migrations/audit_events（台账/审计）与
+    write_authorization（schema 17 追加的系统授权元数据，属 enable-writes
+    产物而非旧业务数据）。"""
 
     def test_snapshot_tables_cover_all_v16_business_tables(self, tmp_path: Path) -> None:
         from commerce_ops.application.migration.unified.snapshot import _SNAPSHOT_TABLES
@@ -957,8 +966,15 @@ class TestSnapshotSchemaCompleteness:
             }
         finally:
             conn.close()
-        # 排除非业务行面：台账表（schema 校验承担）与审计事件（计数面）。
-        expected = all_tables - {"schema_migrations", "audit_events"}
+        # 排除非业务行面：台账表（schema 校验承担）、审计事件（计数面）与
+        # write_authorization（schema 17 追加，仅在迁移完成后 Admin enable-writes
+        # 时才写入活动授权；属系统授权元数据而非旧业务数据，不在迁移/快照复制面，
+        # 迁移目标授权表仍由目标守卫保证为空）。
+        expected = all_tables - {
+            "schema_migrations",
+            "audit_events",
+            "write_authorization",
+        }
         projected = {spec["table"] for spec in _SNAPSHOT_TABLES}
         assert projected == expected
         # 词法护栏：投影列不得含 wall-clock/时间锚列；JSON 文本列已在词表中登记。
