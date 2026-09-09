@@ -2034,3 +2034,97 @@ class TestMigrationGallerySeed:
             "reason": "gallery_metadata_missing",
             "count": 1,
         }
+
+    def test_duplicate_relative_paths_share_sha_emit_single_asset_first_basename(
+        self, stack: Stack
+    ) -> None:
+        """回归（S7-04f gallery_conflict 误报）：同一 product_key 下两个不同
+        relative_path 内容 SHA 相同（同字节媒体被复制/多处引用）时，Gallery 身份
+        (product_key, sha256) 决定只登记一条 ``ProductGalleryAsset``——取
+        ``MediaConversionPlan.assets`` 稳定顺序（按 asset_key 升序）中该 sha256
+        首个相对路径的 basename 作规范文件名；不同 SHA 仍各自登记。结果确定性、
+        跨目标一致，不再向 register 提交同 (product_key, sha256) 而 basename
+        漂移的重复行（即原误报 gallery_conflict 的来源）。"""
+        from commerce_ops.application.migration.product_v1 import (
+            LegacyAssetMedia,
+            MediaConversionPlan,
+            VariantMediaBinding,
+        )
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            build_gallery_seed_assets,
+        )
+        from test_product_v1_conversion import _snapshot
+
+        shared = b"png-shared"
+        other = b"png-other"
+        shared_sha = _sha256(shared)
+        other_sha = _sha256(other)
+        # asset_key 升序 = media_plan 稳定顺序：a1 是该 sha256 首个相对路径。
+        plan = MediaConversionPlan(
+            assets=(
+                LegacyAssetMedia(
+                    asset_key="a1",
+                    relative_path="media/raw/a1.png",
+                    sha256=shared_sha,
+                ),
+                LegacyAssetMedia(
+                    asset_key="a2",
+                    relative_path="media/raw/a1dup.png",
+                    sha256=shared_sha,
+                ),
+                LegacyAssetMedia(
+                    asset_key="a3",
+                    relative_path="media/raw/a3.png",
+                    sha256=other_sha,
+                ),
+            ),
+            variant_bindings=(
+                VariantMediaBinding(
+                    variant_key="azul-m",
+                    hero_asset_keys=(),
+                    detail_asset_keys=("a1", "a2", "a3"),
+                ),
+            ),
+        )
+        snapshot = _snapshot(
+            _legacy_doc("chal-azul-001"),
+            {
+                "media/raw/a1.png": shared,
+                "media/raw/a1dup.png": shared,
+                "media/raw/a3.png": other,
+            },
+        )
+        metadata = (
+            MediaMetadataFact(
+                sha256=shared_sha, image_format="png", width=1200, height=1600
+            ),
+            MediaMetadataFact(
+                sha256=other_sha, image_format="png", width=1200, height=1600
+            ),
+        )
+        assets = build_gallery_seed_assets(
+            product_key="chal-azul-001",
+            media_plan=plan,
+            source_snapshot=snapshot,
+            media_metadata=metadata,
+            created_by="operator",
+            created_at=_at(1),
+        )
+        assert [asset.sha256 for asset in assets] == [shared_sha, other_sha]
+        # 同 sha 两个相对路径 → 只登记一条，basename = 稳定顺序首个相对路径末段。
+        assert len(assets) == 2
+        by_sha = {asset.sha256: asset for asset in assets}
+        assert by_sha[shared_sha].basename == "a1.png"
+        assert by_sha[shared_sha].byte_size == len(shared)
+        assert by_sha[other_sha].basename == "a3.png"
+        assert by_sha[other_sha].byte_size == len(other)
+        # 确定性：同一输入重复调用 → 同一产物（跨目标/续跑一致）。
+        again = build_gallery_seed_assets(
+            product_key="chal-azul-001",
+            media_plan=plan,
+            source_snapshot=snapshot,
+            media_metadata=metadata,
+            created_by="operator",
+            created_at=_at(1),
+        )
+        assert again == assets

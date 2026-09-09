@@ -72,10 +72,14 @@ Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标�
   ``MediaConversionPlan`` 的全部媒体以 mapping ``media_metadata`` + 源 basename
   （relative_path 末段）确定性构造 ``ProductGalleryAsset`` 并经其 ``register``
   冲突校验登记（media_asset_facts + product_gallery_assets 两表，无
-  media_mutations/审计新增，绝不绕过既有 canonical 幂等/冲突语义）。任一计划媒体
-  缺完整 mapping 事实（未知 metadata / decode_failed / 缺格式或尺寸）在**任何目标
-  写前**整体 fail-closed；seed 冲突（同 (product_key, sha256) 事实漂移）受控标
-  item needs_review；存储级异常按崩溃语义续跑经对账收敛。素材 ``created_at`` 取
+  media_mutations/审计新增，绝不绕过既有 canonical 幂等/冲突语义）。Gallery 身份
+  是 ``(product_key, sha256)``：同一 sha256 被多个相对路径引用（同字节媒体复制）
+  时按 sha256 确定性去重——每 sha256 只登记一条，规范 basename 取稳定顺序中
+  首个相对路径末段，避免同 (product_key, sha256) 而 basename 漂移重复行被误报
+  ``gallery_conflict``。任一计划媒体（含同 sha256 每个相对路径）缺完整 mapping
+  事实（未知 metadata / decode_failed / 缺格式或尺寸）在**任何目标写前**整体
+  fail-closed；seed 冲突（同 (product_key, sha256) 既有行事实漂移）受控标 item
+  needs_review；存储级异常按崩溃语义续跑经对账收敛。素材 ``created_at`` 取
   item evidence 的持久时间锚（同 run 重试/续跑 canonical 一致、幂等收敛），时间
   不进入 run 身份或业务快照（双目标规范化业务快照仍一致）。随后再以
   ``product_number`` + Product/manifest hash + canonical
@@ -1069,15 +1073,23 @@ def build_gallery_seed_assets(
     """确定性构造本商品全部计划媒体（``MediaConversionPlan.assets``）的
     Product Gallery 素材事实（S7-04f gallery seed；纯内存、零 IO、零时钟）。
 
-    - 每个媒体以 mapping ``media_metadata``（按 sha256：image_format/width/
-      height，且非 ``decode_failed``）+ 源快照条目（同相对路径的 size/内容 sha）
-      + 源 basename（relative_path 末段）形成 ``ProductGalleryAsset``；顺序 =
-      ``MediaConversionPlan.assets`` 稳定升序（确定性、跨目标一致）。
-    - 任一计划媒体缺完整 metadata（无 fact / ``decode_failed`` / 缺格式或任一
-      尺寸），或源条目缺失/哈希不一致/大小为 0 → 稳定 ``InvalidArgumentError``
-      （details 只带 field/reason/count，不回显 sha/正文）；调用方必须在任何
-      目标写之前 fail-closed。basename/格式/尺寸/时间等剩余规则由
-      ``ProductGalleryAsset`` 构造期校验（同一规则源，无第二套实现）。
+    - Gallery 身份是 ``(product_key, sha256)``：同一内容 SHA 可对应真实旧商品
+      ``media/`` 下多个不同相对路径（同字节媒体被复制/多处引用）。本函数按
+      sha256 **确定性去重**——每个 sha256 只登记一条 ``ProductGalleryAsset``，
+      规范 ``basename`` 取 ``MediaConversionPlan.assets`` 稳定顺序中该 sha256
+      **首个**相对路径的末段（确定性、跨目标一致），后续同 sha256 相对路径不再
+      重复登记（避免同 ``(product_key, sha256)`` 而 basename 漂移的多行被既有
+      register canonical 冲突误报 ``gallery_conflict``）；不同 sha256 仍各自
+      登记，素材顺序 = ``MediaConversionPlan.assets`` 中每个 sha256 首次出现顺序。
+    - 每个计划媒体（含同 sha256 的**每个**相对路径）仍须以 mapping
+      ``media_metadata``（按 sha256：image_format/width/height，且非
+      ``decode_failed``）+ 源快照条目（同相对路径的 size/内容 sha）提供完整
+      事实；任一相对路径缺完整 metadata / 源条目缺失/哈希不一致/大小为 0 →
+      稳定 ``InvalidArgumentError``（details 只带 field/reason/count，不回显
+      sha/正文）；调用方必须在任何目标写之前 fail-closed。去重只改变 Gallery
+      行的多重性，**不吞掉**同 sha256 其它路径缺失/漂移的事实、不改变 metadata
+      校验语义。basename/格式/尺寸/时间等剩余规则由 ``ProductGalleryAsset``
+      构造期校验（同一规则源，无第二套实现）。
     - ``created_by``/``created_at`` 由调用方显式提供；调用方取既有 item
       evidence 的持久 ``created_at`` 作时间锚（同 run 重试/续跑 canonical
       一致 → register 幂等收敛）。
@@ -1127,7 +1139,13 @@ def build_gallery_seed_assets(
         )
     owner = _clean_identity(created_by, field="created_by")
     assets: list[ProductGalleryAsset] = []
+    emitted_shas: set[str] = set()
     for asset in media_plan.assets:
+        if asset.sha256 in emitted_shas:
+            # 同 sha256 重复相对路径：已按稳定顺序首个登记；跳过避免重复行
+            # （同一内容被多个相对路径引用时的确定性去重）。
+            continue
+        emitted_shas.add(asset.sha256)
         entry = entries_by_path[asset.relative_path]
         fact = facts_by_sha[asset.sha256]
         assert entry.sha256 == asset.sha256 and entry.size >= 1 and fact is not None
@@ -1889,10 +1907,12 @@ class ProductV1MigrationApplyService:
         媒体的 Product Gallery 素材（S7-04f gallery seed）。
 
         - 素材事实 = mapping ``media_metadata`` + 源 basename（``MediaConversionPlan``
-          assets 稳定顺序；缺失 metadata 已在计划期零写 fail-closed）；经注入
-          ``ProductGalleryRepository.register`` 的 canonical 幂等/冲突校验登记
-          （media_asset_facts + product_gallery_assets 两表；不写 media_mutations/
-          审计，不绕过冲突校验）。
+          assets 稳定顺序首个相对路径末段；缺失 metadata 已在计划期零写
+          fail-closed）。同一 sha256 多相对路径按 sha256 确定性去重（每个 sha256
+          只登记一条，避免同 (product_key, sha256) basename 漂移被误报
+          gallery_conflict）；经注入 ``ProductGalleryRepository.register`` 的
+          canonical 幂等/冲突校验登记（media_asset_facts + product_gallery_assets
+          两表；不写 media_mutations/审计，不绕过冲突校验）。
         - ``created_by`` = 请求 actor；``created_at`` = 既有 item evidence 的持久
           ``created_at``（同 run 重试/续跑构造一致 → register canonical 幂等收敛）。
         - register 冲突（同 (product_key, sha256) 既有行事实漂移）→ 受控
