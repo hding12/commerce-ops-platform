@@ -602,17 +602,23 @@ def test_catalog_create_rejects_no_provenance(payload_no_provenance_file):
     assert ret != 0
 
 
-def test_catalog_create_allow_raw_payload_bypasses_provenance(payload_no_provenance_file):
+@patch("paris_ops.commands.catalog.PublicApiClient")
+def test_catalog_create_allow_raw_payload_bypasses_provenance(MockApi, payload_no_provenance_file):
+    """Raw payload + dry-run: provenance check is bypassed, so the create
+    succeeds offline without constructing the Public API client, reading
+    credentials, or issuing any network request."""
     from paris_ops.commands.catalog import run_catalog_create
     args = MagicMock()
     args.store = "mingzhao"
     args.format = "json"
     args.payload = payload_no_provenance_file
     args.allow_raw_payload = True
+    args.apply = False  # dry-run: no auth, no credentials read, no network
     args.save = False
     args.save_raw_dir = None
     ret = run_catalog_create(args)
-    assert ret != 0  # Will fail for other reasons (auth etc.), but not provenance
+    assert ret == 0  # Provenance bypassed and dry-run succeeds offline
+    MockApi.assert_not_called()  # PublicApiClient must never be constructed
 
 
 # ── Resolve-uuids tests ─────────────────────────────────────────────────
