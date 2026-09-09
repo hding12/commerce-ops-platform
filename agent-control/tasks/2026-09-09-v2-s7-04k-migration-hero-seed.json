@@ -16,7 +16,6 @@
   ],
   "forbidden_paths": [
     "workspace/**",
-    "../mercado-ops-data/**",
     "**/.env",
     "**/secrets/**",
     "commerce-ops/src/commerce_ops/application/system/**",
