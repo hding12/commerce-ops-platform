@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-09-v2-s7-04h-gallery-target-guard",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-04h-gallery-target-guard",
+  "objective": "修复 S7-04f 后已完成迁移目标无法幂等复跑：MigrationTargetSqliteFilesGuard 仍要求 media_asset_facts/product_gallery_assets 全空，因而把迁移自身 Gallery seed 误判 unknown_rows。MATCHING_RUN 必须只读证明 Gallery 行属于当前 expectation：media_mutations 始终零行；每个 product_gallery_assets (product_key,sha256) 必须属于 expectation 对应商品的 media_blob_sha256；每个 media_asset_facts sha256 必须被合法 Gallery 关联且属于 expectation 的媒体并拒绝 dangling/额外/错产品关联。允许迁移崩溃恢复所需的合法子集；completed item 的 Gallery 关联必须覆盖该商品期望媒体 SHA 集。NEW_EMPTY 仍要求三表零行。不得仅放宽为非空即接受，不得修改生产门禁。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/migration/product_v1/target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_target_guard.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_integration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/**",
+    "product-core/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_product_v1_migration_target_guard.py commerce-ops/tests/test_product_v1_migration_apply_integration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "同一 completed 迁移目标第二次 inspect/apply 被判 MATCHING_RUN 并幂等成功。",
+    "合法 pending/needs_review 崩溃恢复可接受 Gallery 子集；completed 商品缺关联必须 fail-closed。",
+    "额外 SHA、错商品关联、dangling fact、media_mutations 或非 run Gallery 行仍稳定 fail-closed。",
+    "实现和测试最小，不读取正式运行态、不联网、提交一笔 allowlist commit。"
+  ]
+}
