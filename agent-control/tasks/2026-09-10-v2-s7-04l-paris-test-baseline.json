@@ -1,0 +1,28 @@
+{
+  "task_id": "2026-09-10-v2-s7-04l-paris-test-baseline",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-10-v2-s7-04l-paris-test-baseline",
+  "objective": "修正 Paris 离线全量测试中 4 个过时测试基线：media batch upload 测试必须使用显式 fake base_url/api_key 构造而非读取 store credentials；BffClient 协议测试鸭子必须实现现行 set_token/set_seller_id 认证注入方法。不得修改生产代码或降低断言。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "paris-ops/tool-src/tests/test_media_batch_upload.py",
+    "paris-ops/tool-src/tests/test_v2_media_upload_protocol.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "AGENTS.md",
+    "paris-ops/tool-src/src/**",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "cd paris-ops/tool-src && ../../commerce-ops/.venv/bin/python -m pytest -q",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只修改两个允许的测试文件，生产代码零改动。",
+    "三个 PimBffClient 测试使用显式无效 fake 凭据，不读取任何 workspace/secrets。",
+    "BffClient 正反例覆盖现行五个方法，缺任一认证注入方法仍不满足协议。",
+    "Paris 全量测试在 Python 3.12 下通过，且不发起真实网络请求。"
+  ]
+}
