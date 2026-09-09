@@ -776,3 +776,76 @@ class TestDefaultMigrationActions:
         assert str(base) not in json.dumps(excinfo.value.to_public())
         # checker 从不改变运行模式。
         assert system.get().mode is SystemRuntimeMode.WRITE_ENABLED
+
+
+class TestDefaultMigrationHeroSeed:
+    """S7-04k：默认 maintenance composition **显式启用**初始主图 seed —— 默认
+    executor 工厂（``default_migration_executor_factory``）装配的迁移服务把每个
+    迁移商品的 ``InitialHeroVersionIntent`` 随 Product Apply 原子提交为 READY
+    Hero Version；guard 按 ``hero_seed_required=True`` 允许并精确验证本 run 的
+    Hero 三表派生行，completed 目标可幂等重放（already_migrated 零新增）。"""
+
+    def test_default_composition_seeds_initial_hero_version_per_product(
+        self, tmp_path: Path
+    ) -> None:
+        base = _real(tmp_path)
+        source = _write_synthetic_source(base)
+        mapping_path = _write_mapping(base)
+        target = base / "hero-target"
+        argv = [
+            "migration", "apply",
+            "--source-products-root", str(source),
+            "--target-data-root", str(target),
+            "--mapping-file", str(mapping_path),
+        ]
+        code, out = _run(argv)
+        assert code == 0, out
+        payload = _json(out)
+        assert payload["status"] == "completed"
+        assert payload["completed_products"] == 2
+        conn = sqlite3.connect(str(target / "db" / "commerce-ops.sqlite3"))
+        try:
+            intents = conn.execute(
+                "SELECT count(*) FROM product_initial_hero_intents"
+            ).fetchone()[0]
+            versions = conn.execute(
+                "SELECT count(*), sum(status = 'ready'),"
+                " sum(version_name = 'Inicial') FROM hero_versions"
+            ).fetchone()
+            bindings = conn.execute(
+                "SELECT count(*) FROM hero_version_bindings"
+            ).fetchone()[0]
+            journal_count = conn.execute(
+                "SELECT count(*) FROM mutation_journal"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        # 每个 READY 迁移商品产生且只产生一个名称为 Inicial 的 READY Hero Version；
+        # 每活动 Variant 恰一条绑定（合成 fixture 每商品 2 Variant）。
+        assert intents == 2
+        assert tuple(versions) == (2, 2, 2)
+        assert bindings == 4
+        assert journal_count == 2
+        # 幂等重放：guard MATCHING_RUN 精确验证 Hero 三表后 already_migrated；
+        # journal/版本/绑定行零新增。
+        code2, out2 = _run(argv)
+        assert code2 == 0, out2
+        replay = _json(out2)
+        assert replay["status"] == "already_migrated"
+        assert replay["run_id"] == payload["run_id"]
+        conn = sqlite3.connect(str(target / "db" / "commerce-ops.sqlite3"))
+        try:
+            assert conn.execute(
+                "SELECT count(*) FROM product_initial_hero_intents"
+            ).fetchone()[0] == intents
+            assert conn.execute(
+                "SELECT count(*) FROM hero_versions"
+            ).fetchone()[0] == versions[0]
+            assert conn.execute(
+                "SELECT count(*) FROM hero_version_bindings"
+            ).fetchone()[0] == bindings
+            assert conn.execute(
+                "SELECT count(*) FROM mutation_journal"
+            ).fetchone()[0] == journal_count
+        finally:
+            conn.close()

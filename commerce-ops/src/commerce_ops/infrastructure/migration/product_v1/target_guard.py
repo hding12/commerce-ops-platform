@@ -36,10 +36,26 @@
     seed 即 media_asset_facts / product_gallery_assets 也无派生行），completed
     目标可幂等复跑，任何媒体行 fail-closed（见 ``_require_empty_media_rows``）。
 
+  migration 8 初始主图三表语义由 ``expectation.hero_seed_required`` **显式决定**
+  （S7-04k；guard 绝不根据表是否为空猜测）：
+
+  - ``hero_seed_required=True``（开启初始主图 seed 的执行器，默认 maintenance
+    composition）：允许并**精确验证**本 run 的 Hero 三表派生行——每张表只接受
+    ``ExpectedProductApply.initial_hero_version`` 描述的 intent/READY
+    Version/binding 行；状态与逐商品 journal 生命周期一致（pending journal =
+    恰一条匹配 intent、无 Version；completed journal = intent + 恰一条 READY
+    Version + 全部绑定，created_at/updated_at == journal completed_at；无
+    journal = 零行）；任何额外、跨商品、错误来源、非 ready、名称/SHA/variant/
+    时间漂移 → fail-closed（见 ``_require_matching_hero_rows``）；
+  - ``hero_seed_required=False``（默认；测试/旧可选 service）：三表必须**全空**
+    （completed 目标可幂等复跑；任何 Hero 行 fail-closed，见
+    ``_require_no_hero_rows``）。
+
   ``staging/intake`` 同样只允许为空（不得与交互入库运行态混用）。
-  ``gallery_seed_required`` 只表达**当前执行器**的目标归属合同，不进入 run
-  identity/evidence/业务指纹：同一 run_id 由注入/未注入两种执行器产生时，
-  guard 按各自期望严格放行本方派生形态，互相不能误放行。
+  ``gallery_seed_required`` / ``hero_seed_required`` 只表达**当前执行器**的目标
+  归属合同，不进入 run identity/evidence/业务指纹：同一 run_id 由注入/未注入
+  两种执行器产生时，guard 按各自期望严格放行本方派生形态，互相不能误放行。
+  NEW_EMPTY 对 Hero/Gallery 三表一律要求全空（无 run 即无派生行）。
 
 拒绝（稳定 ``CommerceOpsError``，details.reason 区分；公开错误不含路径/正文）：
 
@@ -107,6 +123,12 @@ from commerce_ops.application.migration.product_v1.apply_service import (
 from commerce_ops.application.migration.product_v1.run_evidence import (
     MigrationProductEvidence,
     MigrationRunIntent,
+)
+from commerce_ops.application.product.hero import (
+    HeroVersionBinding,
+    InitialHeroVersionIntent,
+    derive_hero_version_name_key,
+    encode_initial_hero_version_intent,
 )
 from commerce_ops.infrastructure.sqlite import SQLiteDatabase
 from commerce_ops.infrastructure.sqlite.migration_repository import (
@@ -930,8 +952,17 @@ class MigrationTargetSqliteFilesGuard:
         self._require_audit_rows(conn, mutation_ids)
         # MATCHING_RUN 续跑目标同样零 Intake 行：离线迁移目标不得与交互入库运行态混用。
         self._require_no_intake_rows(conn)
-        # MATCHING_RUN 续跑目标同样零初始主图行（migration 8 三表）。
-        self._require_no_hero_rows(conn)
+        # MATCHING_RUN 初始主图三表（migration 8）语义由
+        # TargetExpectation.hero_seed_required 显式决定（S7-04k；guard 绝不按表
+        # 内容猜测）：true（执行器把逐商品 InitialHeroVersionIntent 随 Product
+        # Apply 提交为 READY）→ 允许并精确验证本 run 派生行（intent/READY
+        # Version/binding 与逐商品 journal 生命周期一致，见
+        # ``_require_matching_hero_rows``）；false（默认；测试/旧可选 service）→
+        # 三表必须全空，completed 目标可幂等复跑（见 ``_require_no_hero_rows``）。
+        if expectation.hero_seed_required:
+            self._require_matching_hero_rows(conn, expected_by_key)
+        else:
+            self._require_no_hero_rows(conn)
         # MATCHING_RUN 媒体三表（migration 9/10）语义由
         # TargetExpectation.gallery_seed_required 显式决定（S7-04i；guard 绝不
         # 按表内容猜测）：true（执行器注入 Gallery）→ 只接受本 run Gallery seed
@@ -970,12 +1001,225 @@ class MigrationTargetSqliteFilesGuard:
 
     def _require_no_hero_rows(self, conn: sqlite3.Connection) -> None:
         """初始主图三表（migration 8）必须零行：初始 Hero intent/版本/绑定属交互
-        入库 Apply 运行态，不得与离线迁移目标混用。"""
+        入库 Apply 运行态，不得与离线迁移目标混用（S7-04k
+        ``hero_seed_required=False`` 分支；未开启初始主图 seed 的执行器从不写
+        Hero 行，completed 目标即可幂等复跑）。"""
         self._require_zero_rows(
             conn,
             ("product_initial_hero_intents", "hero_versions", "hero_version_bindings"),
             "initial hero rows must not mix with an offline migration target",
         )
+
+    @staticmethod
+    def _expected_hero_intent_canonical(product: ExpectedProductApply) -> str:
+        """由逐商品期望（``ExpectedInitialHeroVersion``）重建 deterministic 期望
+        intent 的 canonical JSON 文本（与迁移 UoW 持久化同一编码纪律；guard 只做
+        文本精确比较，不读取/回显正文）。
+        """
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            ExpectedInitialHeroVersion,
+        )
+
+        expected = product.initial_hero_version
+        if not isinstance(expected, ExpectedInitialHeroVersion):
+            raise ConfigurationError(
+                "a hero-seeded expectation must carry an initial hero version",
+                details={"reason": R_CORRUPT_TARGET},
+            )
+        intent = InitialHeroVersionIntent(
+            hero_version_id=expected.hero_version_id,
+            product_key=product.product_key,
+            version_name=expected.version_name,
+            bindings=[
+                HeroVersionBinding(variant_id=pair[0], sha256=pair[1])
+                for pair in expected.bindings
+            ],
+        )
+        return encode_initial_hero_version_intent(intent)
+
+    def _require_matching_hero_rows(
+        self,
+        conn: sqlite3.Connection,
+        expected_by_key: dict[str, ExpectedProductApply],
+    ) -> None:
+        """MATCHING_RUN（仅当 ``hero_seed_required=True``，S7-04k）：migration 8
+        初始主图三表按本 run 派生集合**精确归属校验**。
+
+        S7-04k 起开启 seed 的执行器把逐商品 ``InitialHeroVersionIntent`` 随既有
+        Product Apply UoW 持久化：pending journal 事务写 immutable
+        ``product_initial_hero_intents`` 行，finalize 同一事务写 READY
+        ``hero_versions`` + 全部 ``hero_version_bindings``（每活动 Variant 恰一条、
+        sort_order=0），created_at/updated_at == 该 mutation 的 journal
+        ``completed_at``。续跑目标上这些行是 run 自己的派生行，不再按零行拒绝；
+        只读校验：
+
+        - 每张表所有行必须**可归属**到期望商品的 ``initial_hero_version``（intent
+          行按 mutation_id、version/binding 按期望 hero_version_id 与 source
+          mutation 配对）；任何额外、跨商品、错误来源、未知 id 行 →
+          ``unknown_rows`` fail-closed；
+        - 逐商品状态与 **journal 生命周期**精确一致：无 journal → 三表零行；
+          pending/needs_review journal → 恰一条 canonical 精确匹配的 intent 行、
+          **无** version/binding 行（崩溃窗口）；completed journal → intent 行 +
+          恰一条 ``ready`` Version 行（身份/名称/name_key/source mutation/
+          created_by/created_at == journal completed_at 逐字段）+ 绑定行集
+          **精确等于**期望绑定集（variant/sha/sort_order/created_at）——任何
+          缺失、多余、非 ready、名称/SHA/variant/时间漂移、损坏形状 →
+          ``unknown_rows`` / ``corrupt_target`` fail-closed（绝不把不完整/漂移
+          Hero 当作本 run 放行，seed-less 旧目标应重新迁移）；
+        - completed 商品（journal completed）即使 evidence 仍 pending 也要求
+          完整匹配——Hero 三行族与 journal 完成同事务，不存在合法半态。
+        """
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            ExpectedInitialHeroVersion,
+        )
+
+        def _conflict_row(message: str) -> None:
+            _conflict(reason=R_UNKNOWN_ROWS, message=message)
+
+        # 期望集合：mutation_id → 期望商品；hero_version_id → 期望商品。
+        by_mutation: dict[str, ExpectedProductApply] = {}
+        by_version_id: dict[str, ExpectedProductApply] = {}
+        expected_intent_text: dict[str, str] = {}
+        for product in expected_by_key.values():
+            by_mutation[product.mutation_id] = product
+            expected = product.initial_hero_version
+            if not isinstance(expected, ExpectedInitialHeroVersion):
+                _conflict_row(
+                    "a hero-seeded expectation must carry an initial hero version"
+                )
+            by_version_id[expected.hero_version_id] = product
+            expected_intent_text[product.mutation_id] = (
+                self._expected_hero_intent_canonical(product)
+            )
+
+        intent_rows = conn.execute(
+            "SELECT mutation_id, hero_intent_json FROM product_initial_hero_intents"
+        ).fetchall()
+        version_rows = conn.execute(
+            "SELECT hero_version_id, product_key, version_name, name_key,"
+            " source_mutation_id, status, created_by, created_at, updated_at"
+            " FROM hero_versions"
+        ).fetchall()
+        binding_rows = conn.execute(
+            "SELECT hero_version_id, variant_id, sort_order, media_sha256, created_at"
+            " FROM hero_version_bindings"
+        ).fetchall()
+        journal_rows = conn.execute(
+            "SELECT mutation_id, status, completed_at FROM mutation_journal"
+        ).fetchall()
+        journal_state = {
+            str(row["mutation_id"]): (str(row["status"]), row["completed_at"])
+            for row in journal_rows
+        }
+
+        # ① 全局归属：三表所有行都必须落在本 run 期望集合内（额外/跨商品/错误
+        # 来源 → unknown_rows）。
+        for row in intent_rows:
+            mutation_id = str(row["mutation_id"])
+            if mutation_id not in by_mutation:
+                _conflict_row("an initial hero intent row is not part of this run")
+        version_by_id: dict[str, sqlite3.Row] = {}
+        for row in version_rows:
+            mutation_id = str(row["source_mutation_id"])
+            product = by_mutation.get(mutation_id)
+            if product is None:
+                _conflict_row("a hero version row is not part of this run")
+            if (
+                str(row["hero_version_id"]) != product.initial_hero_version.hero_version_id
+                or str(row["product_key"]) != product.product_key
+            ):
+                _conflict_row("a hero version row is not this run's expected version")
+            version_by_id[str(row["hero_version_id"])] = row
+        bindings_by_version: dict[str, list[sqlite3.Row]] = {}
+        for row in binding_rows:
+            hero_version_id = str(row["hero_version_id"])
+            if hero_version_id not in by_version_id:
+                _conflict_row("a hero binding row is not part of this run")
+            if hero_version_id not in version_by_id:
+                _configuration(
+                    reason=R_CORRUPT_TARGET,
+                    message="a hero binding row lacks its hero version row",
+                )
+            bindings_by_version.setdefault(hero_version_id, []).append(row)
+
+        # ② 逐商品状态核对（与 journal 生命周期一致；见方法 docstring）。
+        for product in expected_by_key.values():
+            mutation_id = product.mutation_id
+            expected = product.initial_hero_version
+            expected_name_key = derive_hero_version_name_key(expected.version_name)
+            expected_bindings = {
+                (variant_id, sha256) for variant_id, sha256 in expected.bindings
+            }
+            state = journal_state.get(mutation_id)
+            intent_row = next(
+                (
+                    row
+                    for row in intent_rows
+                    if str(row["mutation_id"]) == mutation_id
+                ),
+                None,
+            )
+            version_row = version_by_id.get(expected.hero_version_id)
+            if state is None:
+                # 无 journal：商品 apply 尚未开始（或从未写入）→ 三表必须零行。
+                if intent_row is not None or version_row is not None:
+                    _conflict_row(
+                        "initial hero rows exist before the product apply journal"
+                    )
+                continue
+            status, completed_at = state
+            if status in ("pending", "needs_review"):
+                # pending/needs_review journal：同一 pending 事务已写 intent 行；
+                # version/binding 只在 finalize 事务出现 → 不允许存在。
+                if intent_row is None:
+                    _conflict_row("a pending journal lacks its initial hero intent")
+                if str(intent_row["hero_intent_json"]) != expected_intent_text[mutation_id]:
+                    _conflict_row("an initial hero intent drifts from this run's plan")
+                if version_row is not None:
+                    _conflict_row(
+                        "a pending journal must not carry a hero version row"
+                    )
+                continue
+            if status != "completed":
+                _configuration(
+                    reason=R_CORRUPT_TARGET,
+                    message="an unexpected journal status cannot own hero rows",
+                )
+            # completed journal：必须完整匹配（intent + 恰一条 READY Version +
+            # 全部绑定；created_at/updated_at == journal completed_at）。
+            if completed_at is None:
+                _configuration(
+                    reason=R_CORRUPT_TARGET,
+                    message="a completed journal is missing its completion time",
+                )
+            completed_text = str(completed_at)
+            if intent_row is None or str(intent_row["hero_intent_json"]) != expected_intent_text[mutation_id]:
+                _conflict_row("a completed journal lacks its exact initial hero intent")
+            if version_row is None:
+                _conflict_row("a completed journal lacks its ready hero version")
+            if not (
+                str(version_row["hero_version_id"]) == expected.hero_version_id
+                and str(version_row["product_key"]) == product.product_key
+                and str(version_row["version_name"]) == expected.version_name
+                and str(version_row["name_key"]) == expected_name_key
+                and str(version_row["source_mutation_id"]) == mutation_id
+                and str(version_row["status"]) == "ready"
+                and str(version_row["created_by"]) == expected.created_by
+                and str(version_row["created_at"]) == completed_text
+                and str(version_row["updated_at"]) == completed_text
+            ):
+                _conflict_row("a hero version row drifts from this run's plan")
+            stored_bindings = bindings_by_version.get(expected.hero_version_id, [])
+            if len(stored_bindings) != len(expected.bindings):
+                _conflict_row("hero binding rows do not cover this run's plan")
+            for row in stored_bindings:
+                if (
+                    str(row["variant_id"]),
+                    str(row["media_sha256"]),
+                ) not in expected_bindings:
+                    _conflict_row("a hero binding row drifts from this run's plan")
+                if int(row["sort_order"]) != 0 or str(row["created_at"]) != completed_text:
+                    _conflict_row("a hero binding row drifts from this run's plan")
 
     def _require_empty_media_rows(self, conn: sqlite3.Connection) -> None:
         """MATCHING_RUN（``gallery_seed_required=False``，S7-04i）：migration

@@ -2205,3 +2205,582 @@ class TestMigrationGalleryExpectationContract:
         assert _db_counts(stack) == db_before
         assert _count(stack.database, "media_asset_facts") == 3
         assert _count(stack.database, "product_gallery_assets") == 3
+
+# ---------------------------------------------------------------------------
+# S7-04k：迁移初始主图 seed（hero_seed_required=True 的真实服务）
+# ---------------------------------------------------------------------------
+
+
+def _hero_seed_service(stack: Stack):
+    """S7-04k 开启初始主图 seed 的迁移服务（既有 ``Stack.service()`` 保持默认
+    关闭 → 既有真实栈/重放语义零回归；本助手只供初始主图 seed 定向测试）。
+
+    ``SQLiteProductApplyIntentRepository`` 提供 Hero intent 读取面（对账/重放读回
+    持久 intent），满足服务构造要求（``hero_seed_required=True``）。"""
+    service = ProductV1MigrationApplyService(
+        evidence_repository=stack.evidence,
+        journal_repository=stack.journal,
+        intent_repository=stack.uow,
+        product_apply_intent_repository=stack.sku_intents,
+        revision_metadata_repository=stack.metadata,
+        audit_event_repository=stack.audit,
+        snapshot_repository=stack.files,
+        media_blob_repository=stack.media,
+        sku_registry=stack.sku_registry,
+        unit_of_work=stack.uow,
+        target_guard=stack.guard(),
+        bootstrapper=stack.bootstrapper(),
+        write_lock=stack.lock,
+        system_state_repository=stack.system,
+        precondition_checker=_RecordingPrecondition(),
+        clock=stack.clock,
+        hero_seed_required=True,
+    )
+    return service
+
+
+def _hero_rows(db: SQLiteDatabase) -> tuple[list[dict[str, object]], ...]:
+    """Hero 三表行（字典；去掉时间列外的字段原样保留）。"""
+    from commerce_ops.infrastructure.sqlite import SQLiteDatabase as _DB
+
+    conn = sqlite3.connect(db.path, autocommit=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        intents = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT mutation_id, hero_intent_json FROM product_initial_hero_intents"
+            )
+        ]
+        versions = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT hero_version_id, product_key, version_name, name_key,"
+                " source_mutation_id, status, created_by FROM hero_versions"
+            )
+        ]
+        bindings = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT hero_version_id, variant_id, sort_order, media_sha256"
+                " FROM hero_version_bindings"
+            )
+        ]
+    finally:
+        conn.close()
+    return intents, versions, bindings
+
+
+class TestMigrationHeroSeed:
+    """S7-04k 初始主图 seed 代表性子集：真实栈成功主链路 + 确定性派生 +
+    幂等重放 + 崩溃恢复（pending/evidence 两窗口）+ 显式主图/首 detail 回退/
+    无任何图片与多主图 fail-closed + 构造契约。"""
+
+    def test_hero_seeded_apply_writes_one_ready_inicial_version_per_product(
+        self, stack: Stack
+    ) -> None:
+        """成功主链路：真实双商品 hero-seeded apply completed 后每个商品产生且只
+        产生一个名称为 ``Inicial`` 的 READY Hero Version；每活动 Variant 恰一条
+        hero 绑定（sha == 计划唯一 hero 资产 a1），intent 行/版本行/绑定行与
+        SKU/intent/journal 同事务落库。"""
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            derive_hero_version_id,
+        )
+
+        write_two_products(stack.source)
+        request = migration_request(
+            stack.source, stack.target_path, ("chal-azul-001", "chal-azul-002")
+        )
+        result = _hero_seed_service(stack).execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        intents, versions, bindings = _hero_rows(stack.database)
+        assert len(intents) == 2 and len(versions) == 2
+        hero_sha = _sha256(b"png-a1")  # fixture 唯一 hero 资产 a1
+        run = stack.evidence.get_run(result.run_id)
+        items = stack.evidence.list_items(result.run_id)
+        assert run is not None
+        by_key = {item.product_key: item for item in items}
+        for product_key in ("chal-azul-001", "chal-azul-002"):
+            item = by_key[product_key]
+            expected_id = derive_hero_version_id(
+                product_key=product_key,
+                source_sha256=item.source_sha256,
+                conversion_sha256=item.conversion_sha256,
+            )
+            version = next(v for v in versions if v["product_key"] == product_key)
+            assert version["hero_version_id"] == expected_id
+            assert version["version_name"] == "Inicial"
+            assert version["name_key"] == "inicial"
+            assert version["status"] == "ready"
+            assert version["created_by"] == "operator"
+            assert version["source_mutation_id"] == item.mutation_id
+            intent = next(
+                i for i in intents if i["mutation_id"] == item.mutation_id
+            )
+            assert f'"hero_version_id":"{expected_id}"' in str(intent["hero_intent_json"])
+            assert f'"product_key":"{product_key}"' in str(intent["hero_intent_json"])
+        # 每活动 Variant 恰一条绑定：绑定 variant 集合 == SKU 分配 variant 集合，
+        # 绑定 sha 全部来自计划唯一 hero 资产。
+        product_bindings: dict[str, list[dict[str, object]]] = {}
+        for version in versions:
+            key = str(version["product_key"])
+            product_bindings.setdefault(key, []).extend(
+                b for b in bindings if b["hero_version_id"] == version["hero_version_id"]
+            )
+        for product_key in ("chal-azul-001", "chal-azul-002"):
+            product_shas = {b["media_sha256"] for b in product_bindings[product_key]}
+            assert product_shas == {hero_sha}
+            sku_variant_ids = {
+                str(row["variant_id"])
+                for row in _rows(
+                    stack.database,
+                    "SELECT a.variant_id FROM sku_assignments AS a"
+                    " JOIN sku_product_allocations AS p USING (product_id)"
+                    " WHERE p.product_key = ?",
+                    (product_key,),
+                )
+            }
+            binding_variant_ids = {b["variant_id"] for b in product_bindings[product_key]}
+            assert binding_variant_ids == sku_variant_ids
+            assert len(product_bindings[product_key]) == len(sku_variant_ids)
+
+    def test_hero_identity_deterministic_across_independent_targets(
+        self, stack: Stack
+    ) -> None:
+        """确定性：同一源在两个独立 hero-seeded 目标上的 run_id 与逐商品
+        hero_version_id/bindings 完全一致（不依赖时钟/目标根）。"""
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            derive_hero_version_id,
+        )
+
+        write_two_products(stack.source)
+        request = migration_request(
+            stack.source, stack.target_path, ("chal-azul-001", "chal-azul-002")
+        )
+        first = _hero_seed_service(stack).execute(request)
+        assert first.status == MigrationApplyStatus.COMPLETED
+        second_stack = _make_stack(stack.tmp_path / "hero-second")
+        second = _hero_seed_service(second_stack).execute(
+            migration_request(stack.source, second_stack.target_path, ("chal-azul-001", "chal-azul-002"))
+        )
+        assert second.status == MigrationApplyStatus.COMPLETED
+        assert second.run_id == first.run_id
+        _, first_versions, first_bindings = _hero_rows(stack.database)
+        _, second_versions, second_bindings = _hero_rows(second_stack.database)
+        assert sorted(
+            (v["product_key"], v["hero_version_id"], v["version_name"])
+            for v in first_versions
+        ) == sorted(
+            (v["product_key"], v["hero_version_id"], v["version_name"])
+            for v in second_versions
+        )
+        assert sorted(tuple(sorted(b.items())) for b in first_bindings) == sorted(
+            tuple(sorted(b.items())) for b in second_bindings
+        )
+        items = stack.evidence.list_items(first.run_id)
+        for item in items:
+            expected_id = derive_hero_version_id(
+                product_key=item.product_key,
+                source_sha256=item.source_sha256,
+                conversion_sha256=item.conversion_sha256,
+            )
+            assert any(v["hero_version_id"] == expected_id for v in first_versions)
+
+    def test_hero_seeded_completed_replay_zero_write(self, stack: Stack) -> None:
+        """幂等重放：hero-seeded completed 目标二次 execute → already_migrated；
+        Hero 三表行/DB 计数/journal 时间戳零变化（guard MATCHING_RUN 精确验证本
+        run Hero 三表后零写重放）。"""
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        service = _hero_seed_service(stack)
+        first = service.execute(request)
+        assert first.status == MigrationApplyStatus.COMPLETED
+        intents_before, versions_before, bindings_before = _hero_rows(stack.database)
+        journal_before = _rows(
+            stack.database,
+            "SELECT status, created_at, updated_at, completed_at FROM mutation_journal",
+        )
+        db_before = _db_counts(stack)
+        replay = service.execute(request)
+        assert replay.status == MigrationApplyStatus.ALREADY_MIGRATED
+        assert _hero_rows(stack.database) == (intents_before, versions_before, bindings_before)
+        assert _rows(
+            stack.database,
+            "SELECT status, created_at, updated_at, completed_at FROM mutation_journal",
+        ) == journal_before
+        assert _db_counts(stack) == db_before
+
+    def test_crash_after_finalize_before_evidence_reconciles_hero_rows(
+        self, stack: Stack, monkeypatch
+    ) -> None:
+        """恢复窗口 C：journal completed + 全套 Hero 行 + evidence pending 时续跑
+        经对账补齐 evidence 收敛（Hero 行不重复、不漂移）。"""
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        service = _hero_seed_service(stack)
+        _one_shot(monkeypatch, stack.evidence, "mark_item_completed")
+        with pytest.raises(CommerceOpsError):
+            service.execute(request)
+        assert _journal_statuses(stack.database) == ["completed"]
+        _, versions_before, bindings_before = _hero_rows(stack.database)
+        assert len(versions_before) == 1 and len(bindings_before) == 2
+        result = service.execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        _, versions_after, bindings_after = _hero_rows(stack.database)
+        assert versions_after == versions_before and bindings_after == bindings_before
+        assert _evidence_items(stack.database) == [("chal-azul-001", "completed")]
+        assert _count(stack.database, "sku_assignments") == 2  # 不重复分配
+
+    def test_crash_after_pending_hero_intent_recovers_then_completes(
+        self, stack: Stack, monkeypatch
+    ) -> None:
+        """恢复窗口 B：finalize 前崩溃留 journal pending + immutable intent 行
+        （无版本行）；迁移续跑返回 pending_recovery_required；既有启动恢复在同一
+        事务补齐 READY Hero Version/绑定后，迁移重放经对账 completed。"""
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        service = _hero_seed_service(stack)
+        _one_shot(monkeypatch, stack.uow, "finalize_product_success")
+        with pytest.raises(CommerceOpsError):
+            service.execute(request)
+        intents, versions, _bindings = _hero_rows(stack.database)
+        assert len(intents) == 1 and len(versions) == 0  # 崩溃窗口 B：intent 先行
+        result = service.execute(request)
+        assert result.status == MigrationApplyStatus.PENDING_RECOVERY_REQUIRED
+        summary = stack.recovery().recover_pending()
+        assert summary.completed == 1
+        _intents, versions, bindings = _hero_rows(stack.database)
+        assert len(versions) == 1 and len(bindings) == 2  # 恢复补齐 READY 版本
+        assert versions[0]["status"] == "ready"
+        result = service.execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert _count(stack.database, "sku_assignments") == 2
+        assert _evidence_items(stack.database) == [("chal-azul-001", "completed")]
+
+    def test_hero_seed_constructor_requires_hero_capable_repository(
+        self, stack: Stack
+    ) -> None:
+        """构造契约：hero_seed_required=True 必须落在提供 Hero intent 读取面的
+        product-apply intent 仓储上（fail-closed，防止 Hero 意图被静默丢弃）。"""
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            ProductV1MigrationApplyService as _Service,
+        )
+
+        class _SkuOnlyIntentRepository:
+            """只提供 SKU intent 读取面的仓储（无 get_hero_intent）。"""
+
+            def get(self, mutation_id: str):
+                return None
+
+        with pytest.raises(InvalidArgumentError) as exc:
+            _Service(
+                evidence_repository=stack.evidence,
+                journal_repository=stack.journal,
+                intent_repository=stack.uow,
+                product_apply_intent_repository=_SkuOnlyIntentRepository(),
+                revision_metadata_repository=stack.metadata,
+                audit_event_repository=stack.audit,
+                snapshot_repository=stack.files,
+                media_blob_repository=stack.media,
+                sku_registry=stack.sku_registry,
+                unit_of_work=stack.uow,
+                target_guard=stack.guard(),
+                bootstrapper=stack.bootstrapper(),
+                write_lock=stack.lock,
+                system_state_repository=stack.system,
+                precondition_checker=_RecordingPrecondition(),
+                clock=stack.clock,
+                hero_seed_required=True,
+            )
+        assert exc.value.details["reason"] == "hero_intent_repository_required"
+
+    def test_hero_seed_builder_explicit_hero_and_first_detail_fallback(
+        self, stack: Stack
+    ) -> None:
+        """确定性规则（Codex 复核真实源数据后的冻结合同）：hero_asset_keys 恰 1
+        个 → 用显式主图；为空 → 确定性回退到有序 detail_asset_keys[0] 的 SHA
+        （detail 列表保持不变，同 SHA 可跨 hero/detail 角色复用）。"""
+        from commerce_ops.application.migration.product_v1 import (
+            ConversionRequest,
+            ConversionStatus,
+            convert_product,
+        )
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            build_initial_hero_version_intent,
+        )
+        from test_product_v1_conversion import _snapshot
+
+        write_legacy_product(stack.source, "chal-azul-001")
+        # 显式主图 fixture：两个 Variant 的 hero_asset_keys 都是 ('a1',)。
+        snapshot = _snapshot(_legacy_doc("chal-azul-001"), _legacy_media())
+        report = convert_product(
+            ConversionRequest(snapshot=snapshot, **conversion_config())
+        )
+        assert report.status is ConversionStatus.READY and report.media_plan is not None
+        assert report.product is not None
+        source_sha = _sha256(report.product.product_key.encode("utf-8"))
+        conversion_sha = _sha256(report.product.product_key.encode("utf-8") + b"c")
+        explicit = build_initial_hero_version_intent(
+            product_key="chal-azul-001",
+            product=report.product,
+            media_plan=report.media_plan,
+            source_sha256=source_sha,
+            conversion_sha256=conversion_sha,
+        )
+        a1_sha = _sha256(b"png-a1")
+        # 每个活动 Variant 恰一条显式主图绑定（都引用唯一 hero 资产 a1）。
+        assert len(explicit.bindings) == 2
+        assert {binding.sha256 for binding in explicit.bindings} == {a1_sha}
+        # 变体 azul-l 去掉显式主图（hero_asset_keys 为空）但有序 detail 保持
+        # （a2, a3）→ 初始 hero 确定性回退到 detail_asset_keys[0]（a2）的 SHA。
+        # （商品生命周期置 stopped：ProductValidator 对该形态放行——真实源数据
+        # 中 girls-briefs-pattern 的零 hero Variant 即此类非 live 商品。）
+        fallback_doc = _legacy_doc("chal-azul-001")
+        fallback_doc["status"] = "stopped"
+        for size in fallback_doc["catalog_model"]["styles"][0]["colors"][0]["sizes"]:
+            if size["variant_key"] == "azul-l":
+                size["hero_asset_keys"] = []
+        for variant in fallback_doc["catalog_structure"]["styles"][0]["variants"]:
+            if variant["variant_key"] == "azul-l":
+                variant["hero_asset_keys"] = []
+        fallback_report = convert_product(
+            ConversionRequest(
+                snapshot=_snapshot(fallback_doc, _legacy_media()),
+                **conversion_config(),
+            )
+        )
+        assert (
+            fallback_report.status is ConversionStatus.READY
+            and fallback_report.media_plan is not None
+            and fallback_report.product is not None
+        )
+        by_key = {
+            binding.variant_key: binding
+            for binding in fallback_report.media_plan.variant_bindings
+        }
+        assert by_key["azul-l"].hero_asset_keys == ()
+        assert by_key["azul-l"].detail_asset_keys == ("a2", "a3")
+        intent = build_initial_hero_version_intent(
+            product_key="chal-azul-001",
+            product=fallback_report.product,
+            media_plan=fallback_report.media_plan,
+            source_sha256=source_sha,
+            conversion_sha256=conversion_sha,
+        )
+        assert len(intent.bindings) == 2
+        by_variant_id = {}
+        # 按 product 遍历顺序给每个活动 Variant 的 (variant_key → binding)。
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            _active_variant_pairs,
+        )
+
+        traversal = _active_variant_pairs(fallback_report.product)
+        assert [key for _vid, key in traversal] == ["azul-m", "azul-l"]
+        for binding in intent.bindings:
+            by_variant_id[binding.variant_id] = binding.sha256
+        shas = dict(zip([key for _vid, key in traversal],
+                        [by_variant_id[vid] for vid, _key in traversal]))
+        # azul-m：显式主图 a1；azul-l：无主图 → 回退到有序首张 detail a2。
+        assert shas == {"azul-m": _sha256(b"png-a1"), "azul-l": _sha256(b"png-a2")}
+
+    def test_hero_seed_builder_fails_closed_without_images_or_multiple_heroes(
+        self, stack: Stack
+    ) -> None:
+        """fail-closed：hero 多于 1 个（多主图，不做选择）或 hero 与 detail 均为空
+        （无任何图片可作初始主图）→ 构造 intent 时稳定拒绝（R_HERO_IMAGE_MULTIPLE /
+        R_HERO_IMAGE_MISSING）；计划缺活动 Variant 绑定 → R_HERO_VARIANT_UNBOUND。"""
+        from commerce_ops.application.migration.product_v1 import (
+            ConversionRequest,
+            ConversionStatus,
+            MediaConversionPlan,
+            VariantMediaBinding,
+            convert_product,
+        )
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            build_initial_hero_version_intent,
+        )
+        from test_product_v1_conversion import _snapshot
+
+        write_legacy_product(stack.source, "chal-azul-001")
+        snapshot = _snapshot(_legacy_doc("chal-azul-001"), _legacy_media())
+        report = convert_product(
+            ConversionRequest(snapshot=snapshot, **conversion_config())
+        )
+        assert report.status is ConversionStatus.READY and report.media_plan is not None
+        assert report.product is not None
+        source_sha = _sha256(report.product.product_key.encode("utf-8"))
+        conversion_sha = _sha256(report.product.product_key.encode("utf-8") + b"c")
+
+        def _build(plan: MediaConversionPlan):
+            return build_initial_hero_version_intent(
+                product_key="chal-azul-001",
+                product=report.product,
+                media_plan=plan,
+                source_sha256=source_sha,
+                conversion_sha256=conversion_sha,
+            )
+
+        # 多主图：任一绑定 hero 角色给两个不同资产 → 稳定拒绝（不做选择）。
+        multiple_plan = MediaConversionPlan(
+            assets=report.media_plan.assets,
+            variant_bindings=tuple(
+                VariantMediaBinding(
+                    variant_key=binding.variant_key,
+                    hero_asset_keys=("a1", "a2"),
+                    detail_asset_keys=binding.detail_asset_keys,
+                )
+                for binding in report.media_plan.variant_bindings
+            ),
+        )
+        with pytest.raises(InvalidStateError) as exc:
+            _build(multiple_plan)
+        assert exc.value.details["reason"] == "hero_image_multiple"
+        # 无任何图片：第一个绑定保持显式主图 + 全部 detail（计划不变量：每个资产
+        # 至少被一个绑定引用），第二个绑定 hero/detail 均为空 → 稳定拒绝。
+        ordered = list(report.media_plan.variant_bindings)
+        no_image_plan = MediaConversionPlan(
+            assets=report.media_plan.assets,
+            variant_bindings=(
+                VariantMediaBinding(
+                    variant_key=ordered[0].variant_key,
+                    hero_asset_keys=("a1",),
+                    detail_asset_keys=(
+                        "a2",
+                        "a3",
+                    ),
+                ),
+                VariantMediaBinding(
+                    variant_key=ordered[1].variant_key,
+                    hero_asset_keys=(),
+                    detail_asset_keys=(),
+                ),
+            ),
+        )
+        with pytest.raises(InvalidStateError) as exc:
+            _build(no_image_plan)
+        assert exc.value.details["reason"] == "hero_image_missing"
+        # 计划缺活动 Variant 绑定（bindings 只覆盖一个 Variant）→ 稳定拒绝。
+        missing_binding_plan = MediaConversionPlan(
+            assets=report.media_plan.assets,
+            variant_bindings=(
+                VariantMediaBinding(
+                    variant_key=ordered[0].variant_key,
+                    hero_asset_keys=("a1",),
+                    detail_asset_keys=("a2", "a3"),
+                ),
+            ),
+        )
+        with pytest.raises(InvalidStateError) as exc:
+            _build(missing_binding_plan)
+        assert exc.value.details["reason"] == "hero_variant_unbound"
+
+    def test_hero_seed_apply_falls_back_to_first_detail_without_explicit_hero(
+        self, stack: Stack
+    ) -> None:
+        """端到端：真实源数据形态（girls-briefs-pattern 类：活动 Variant 无显式主图
+        但有多张有序 detail）——hero-seeded 迁移 completed，该 Variant 的 READY 绑定
+        SHA == 有序首张 detail（azul-l → a2），另一 Variant 用显式主图（azul-m →
+        a1）；每活动 Variant 恰一条绑定。"""
+        import json as _json
+
+        write_legacy_product(stack.source, "chal-azul-001")
+        pdir = stack.source / "chal-azul-001"
+        doc = _legacy_doc("chal-azul-001")
+        doc["status"] = "stopped"
+        for size in doc["catalog_model"]["styles"][0]["colors"][0]["sizes"]:
+            if size["variant_key"] == "azul-l":
+                size["hero_asset_keys"] = []
+        for variant in doc["catalog_structure"]["styles"][0]["variants"]:
+            if variant["variant_key"] == "azul-l":
+                variant["hero_asset_keys"] = []
+        (pdir / "product.json").write_bytes(
+            _json.dumps(doc, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        )
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        result = _hero_seed_service(stack).execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        _intents, versions, bindings = _hero_rows(stack.database)
+        assert len(versions) == 1
+        assert versions[0]["status"] == "ready"
+        assert versions[0]["version_name"] == "Inicial"
+        # azul-m 显式主图 a1；azul-l 无显式主图 → 回退到有序 detail 首张 a2。
+        assert {b["media_sha256"] for b in bindings} == {
+            _sha256(b"png-a1"),
+            _sha256(b"png-a2"),
+        }
+        assert len(bindings) == 2
+        sku_variant_ids = {
+            str(row["variant_id"])
+            for row in _rows(
+                stack.database,
+                "SELECT a.variant_id FROM sku_assignments AS a"
+                " JOIN sku_product_allocations AS p USING (product_id)"
+                " WHERE p.product_key = ?",
+                ("chal-azul-001",),
+            )
+        }
+        assert {b["variant_id"] for b in bindings} == sku_variant_ids
+
+
+class TestMigrationHeroExpectationContract:
+    """``TargetExpectation.hero_seed_required``（S7-04k）由服务按执行器合同显式
+    设置：
+
+    - 字段与逐商品 Hero 期望不进入 run_id/evidence/业务指纹：hero-seeded 与未
+      seed 执行器对同一请求的 run_id 完全一致；
+    - 同一目标由另一执行器复跑必须 fail-closed（hero 执行器不能放行 seed-less
+      目标，未 seed 执行器不能放行带 Hero 行目标）——guard 按显式字段而非表
+      内容判定；
+    - 各自 completed 目标可幂等复跑（未 seed：Hero 三表全空；seed：全套匹配）。
+    """
+
+    def test_run_id_identical_across_hero_and_plain_executors(self, stack: Stack) -> None:
+        """字段不进入 run identity：同一请求在 hero-seeded/plain 两个独立目标上
+        run_id 完全一致（双目标业务快照一致；仅 Hero 派生行不同）。"""
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        plain = stack.service().execute(request)
+        assert plain.status == MigrationApplyStatus.COMPLETED
+        assert _count(stack.database, "hero_versions") == 0
+        assert _count(stack.database, "product_initial_hero_intents") == 0
+        second = _make_stack(stack.tmp_path / "hero-expect-second")
+        hero_result = _hero_seed_service(second).execute(
+            migration_request(stack.source, second.target_path, ("chal-azul-001",))
+        )
+        assert hero_result.status == MigrationApplyStatus.COMPLETED
+        assert _count(second.database, "hero_versions") == 1
+        assert _count(second.database, "hero_version_bindings") == 2
+        assert hero_result.run_id == plain.run_id
+
+    def test_plain_completed_target_replayed_by_hero_executor_fail_closed(
+        self, stack: Stack
+    ) -> None:
+        """开启 seed 的执行器不能放行无 Hero 行的 completed 目标（seed-less 旧
+        目标应重新迁移）：复跑必须 unknown_rows fail-closed 且零新增。"""
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        first = stack.service().execute(request)
+        assert first.status == MigrationApplyStatus.COMPLETED
+        db_before = _db_counts(stack)
+        with pytest.raises(ConflictError) as exc:
+            _hero_seed_service(stack).execute(request)
+        assert exc.value.details["reason"] == "unknown_rows"
+        assert _db_counts(stack) == db_before
+        assert _count(stack.database, "hero_versions") == 0
+
+    def test_hero_completed_target_replayed_by_plain_executor_fail_closed(
+        self, stack: Stack
+    ) -> None:
+        """未开启 seed 的执行器不能放行带 Hero 行的目标：复跑必须 unknown_rows
+        fail-closed 且零新增（run/Hero 行均不被触碰）。"""
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        first = _hero_seed_service(stack).execute(request)
+        assert first.status == MigrationApplyStatus.COMPLETED
+        db_before = _db_counts(stack)
+        with pytest.raises(ConflictError) as exc:
+            stack.service().execute(request)
+        assert exc.value.details["reason"] == "unknown_rows"
+        assert _db_counts(stack) == db_before
+        assert _count(stack.database, "hero_versions") == 1
+        assert _count(stack.database, "hero_version_bindings") == 2

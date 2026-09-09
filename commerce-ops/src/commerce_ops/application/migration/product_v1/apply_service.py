@@ -90,6 +90,30 @@ Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标�
   fail-closed，completed 目标可幂等复跑）。该字段**不进入** run_id、逐商品身份/
   evidence 或业务指纹，只表达**当前执行器**对目标归属的合同；guard 不得根据目标
   表是否为空猜测（同一 run_id 可由注入/未注入两种执行器产生，互相不能误放行）。
+- **初始主图 seed（S7-04k）**：``hero_seed_required`` 执行器（默认 maintenance
+  composition 显式开启；测试/旧可选服务默认关闭保持零行为变化）逐商品从
+  ``MediaConversionPlan`` 构造 ``InitialHeroVersionIntent``（版本名固定
+  ``Inicial``；``hero_version_id`` 由固定 domain + product_key + source_sha256 +
+  conversion_sha256 派生，无时钟/随机数；每个活动 Variant 恰一条绑定）。Codex 复核
+  真实源数据后确认 167 个 Variant 中 159 个有唯一 hero，girls-briefs-pattern 的 8 个
+  活动 Variant hero_asset_keys 为空但各有 12–24 张有序 detail：因此初始 hero 规则为
+  ——``hero_asset_keys`` 恰 1 个则用该资产 SHA；为空则**确定性回退到有序
+  ``detail_asset_keys[0]`` 的 SHA**（detail 列表保持不变，允许同 SHA 跨 hero/detail
+  角色复用，满足 V2 每 Variant 1 hero + ≥1 detail）；hero 多于 1 个、或 hero 与 detail
+  都为空（无任何图片）仍在**任何目标写前** fail-closed。该 intent 经
+  ``ProductApplyRequest`` 传入，由既有 Product
+  Apply UoW 与 intent/journal/SKU intent/Revision/Audit **同一事务**持久化——
+  pending 时写 immutable ``product_initial_hero_intents`` 行，finalize 时同一事务
+  提交 READY Hero Version + 全部绑定（不引入第二套 Hero 状态机、无直接 SQL 补写）。
+  ``TargetExpectation.hero_seed_required`` 由本服务按执行器合同显式设置并随期望传
+  给 guard：true 时 MATCHING_RUN **允许并精确验证**本 run 的 Hero 三表派生行
+  （pending 商品允许零 Hero 行或与其计划完全匹配的成套行；completed 商品必须完整
+  匹配；任何额外/跨商品/错误来源/非 ready/名称/SHA/variant/时间漂移 fail-closed）；
+  false 时三表必须**全空**（completed 目标可幂等复跑）。该字段与逐商品期望
+  ``initial_hero_version`` 不进入 run_id/逐商品身份/evidence 或业务指纹（guard 不
+  按表内容猜测；同一 run_id 可由开启/未开启两种执行器产生，互相不能误放行）。
+  completed/pending 对账在 guard 行级检查之上再严格核对持久 hero intent 与确定性
+  计划（canonical 精确）；损坏/缺失绝不返回 ``already_migrated``。
   随后再以
   ``product_number`` + Product/manifest hash + canonical
   稳定业务 ``SkuAllocationResult`` 分配指纹（不含 assigned_at 运行时时间）完成
@@ -101,7 +125,9 @@ Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标�
   stored immutable intent 与 journal（mutation_id/operation/idempotency_key/
   payload_ref）与 plan，再重建核对 Revision metadata/权威 snapshot/SKU
   intent/Registry（含 basis/legacy/product 级字段与由实际 product_number 派生
-  internal_sku）/完成 Audit/媒体 Blob 后**补齐 item evidence**；不一致 →
+  internal_sku）/完成 Audit/媒体 Blob/**初始 Hero intent（S7-04k：与确定性计划
+  canonical 精确；READY Version/全部绑定行级核对由 target guard 承担）**后
+  **补齐 item evidence**；不一致 →
   pending item 受控 needs_review，completed item/已完成 run 公开 fail-closed
   为稳定 CommerceOpsError。pending mutation 返回稳定 ``pending_recovery_required``
   交给既有启动恢复（不重复 promote/分配）；needs_review 传播到 item/run；
@@ -126,7 +152,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
-from core.v2 import Product
+from core.v2 import ItemStatus, Product
 
 from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
 from commerce_ops.application.audit import AuditEventRepository
@@ -162,11 +188,18 @@ from commerce_ops.application.mutation import (
 )
 from commerce_ops.application.product.apply import (
     PRODUCT_APPLY_OPERATION,
+    ProductApplyHeroIntentRepository,
     ProductApplyIntentRepository,
     ProductApplyPreconditionChecker,
     ProductApplyRequest,
     ProductApplyUnitOfWork,
     encode_sku_allocation_request,
+)
+from commerce_ops.application.product.hero import (
+    HeroVersionBinding,
+    InitialHeroVersionIntent,
+    encode_initial_hero_version_intent,
+    require_hero_version_name,
 )
 from commerce_ops.application.product.sku import (
     SkuAllocationRequest,
@@ -241,6 +274,22 @@ R_MEDIA_METADATA_OUT_OF_TREE = "media_metadata_out_of_tree"
 #: decode_failed / 缺格式或尺寸）→ 任何目标写前整体 fail-closed。
 R_GALLERY_METADATA_MISSING = "gallery_metadata_missing"
 
+#: S7-04k Hero seed：逐商品 InitialHeroVersionIntent 构造的稳定 fail-closed reason
+#: （初始主图版本；无任何图片/多主图/计划缺该活动 Variant/引用资产缺失一律在任何
+#: 目标写前拒绝）。
+#: MediaConversionPlan 缺少某活动 Variant 的绑定行。
+R_HERO_VARIANT_UNBOUND = "hero_variant_unbound"
+#: 该 Variant 无任何图片（hero_asset_keys 与 detail_asset_keys 均为空）——无法确定
+#: 初始主图（不猜测、不跳过的唯一确定形态；Codex 复核真实源数据后保留的 fail-closed
+#: 边界，见 build_initial_hero_version_intent）。
+R_HERO_IMAGE_MISSING = "hero_image_missing"
+#: 该 Variant 的计划 hero_asset_keys 多于一个（多主图仍 fail-closed，不做选择）。
+R_HERO_IMAGE_MULTIPLE = "hero_image_multiple"
+#: hero_asset_key 不存在于计划 assets（计划自身不变量被破坏）。
+R_HERO_ASSET_KEY_UNKNOWN = "hero_asset_key_unknown"
+#: hero_seed_required=True 但注入的 product-apply intent 仓储不提供 Hero 读取面。
+R_HERO_INTENT_REPOSITORY_REQUIRED = "hero_intent_repository_required"
+
 #: 受控 needs_review reason token（evidence 的受控自由文本；非完成结果侧）。
 ITEM_REASON_SOURCE_DRIFT = "source_drift"
 ITEM_REASON_APPLY_CONFLICT = "apply_conflict"
@@ -253,6 +302,11 @@ RUN_REASON_SOURCE_DRIFT = "source_tree_drift"
 
 #: 每次 Product Apply 的固定 change_reason（受控常量；与内容无关）。
 _CHANGE_REASON: str = "product v1 offline migration apply"
+
+#: S7-04k：迁移商品初始主图版本的固定版本名（es-CL 商品数据语言；V2 10.3
+#: 名称规则：纯 Unicode 字母）。每个 READY 迁移商品产生且只产生一个 READY
+#: Hero Version，名称统一为 ``Inicial``。
+INITIAL_HERO_VERSION_NAME: str = "Inicial"
 
 
 def _redacted_repr(value: object) -> str:
@@ -354,6 +408,22 @@ def derive_apply_idempotency_key(
     """逐商品 Product Apply 的 idempotency_key（同一确定性输入派生）。"""
     return _derive(
         "idempotency",
+        _clean_identity(product_key, field="product_key"),
+        _clean_sha256(source_sha256, field="source_sha256"),
+        _clean_sha256(conversion_sha256, field="conversion_sha256"),
+    )
+
+
+def derive_hero_version_id(
+    *, product_key: str, source_sha256: str, conversion_sha256: str
+) -> str:
+    """逐商品初始主图版本 ID（S7-04k）：固定 domain + 指纹 + product_key 确定性派生。
+
+    与逐商品 mutation/revision/idempotency 身份同一纪律：同输入恒同输出，不使用
+    时钟或随机数；guard/对账/重放以同一派生核对 READY Hero Version 行。
+    """
+    return _derive(
+        "hero_version",
         _clean_identity(product_key, field="product_key"),
         _clean_sha256(source_sha256, field="source_sha256"),
         _clean_sha256(conversion_sha256, field="conversion_sha256"),
@@ -773,12 +843,80 @@ class MigrationApplyResult:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class ExpectedInitialHeroVersion:
+    """逐商品“期望初始主图版本”最小证明（S7-04k；服务对本次 run 的计算产物）。
+
+    只在 ``hero_seed_required=True``（执行器会把逐商品 InitialHeroVersionIntent
+    随 Product Apply 提交为 READY）时随 ``ExpectedProductApply`` 提供：承载 guard
+    精确验证 ``product_initial_hero_intents`` / ``hero_versions`` /
+    ``hero_version_bindings`` 三表本 run 派生行所需的全部确定性事实。
+
+    - ``hero_version_id``：由固定 domain + product_key + source_sha256 +
+      conversion_sha256 确定性派生（``derive_hero_version_id``；不使用时钟/随机）；
+    - ``version_name``：固定 ``Inicial``（构造即执行 V2 10.3 名称规则）；
+    - ``created_by``：READY Hero Version 的创建者（= 本次 run 请求 actor；UoW 从
+      持久 ``MutationIntent.actor`` 派生）；
+    - ``bindings``：按 Product 遍历顺序的每活动 Variant 恰一条内容寻址主图绑定
+      ``(variant_id, sha256)``（不缺失、不重复；sha 由确定性计划决定——显式唯一
+      hero_asset_key，或 hero 为空时回退到有序 detail_asset_keys[0]，见
+      ``build_initial_hero_version_intent``）。
+
+    该字段**不进入** run_id / 逐商品身份 / evidence / 业务指纹（只改变 guard 对
+    既有目标的归属判定）；``repr`` 恒为 ``<redacted>``，错误不回显正文。
+    """
+
+    hero_version_id: str
+    version_name: str
+    created_by: str
+    bindings: tuple[tuple[str, str], ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "hero_version_id",
+            _clean_identity(self.hero_version_id, field="hero_version_id"),
+        )
+        object.__setattr__(
+            self, "created_by", _clean_identity(self.created_by, field="created_by")
+        )
+        require_hero_version_name(self.version_name)
+        if not isinstance(self.bindings, tuple):
+            object.__setattr__(self, "bindings", tuple(self.bindings))
+        cleaned: list[tuple[str, str]] = []
+        seen_variant_ids: set[str] = set()
+        for pair in self.bindings:
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                _raise_invalid(field="bindings", reason=REASON_INVALID_TYPE)
+            variant_id = _clean_identity(pair[0], field="variant_id")
+            sha256 = _clean_sha256(pair[1], field="sha256")
+            if variant_id in seen_variant_ids:
+                raise InvalidArgumentError(
+                    "initial hero bindings must not repeat a variant id",
+                    details={"field": "bindings", "reason": "duplicate_variant_id"},
+                )
+            seen_variant_ids.add(variant_id)
+            cleaned.append((variant_id, sha256))
+        if not cleaned:
+            raise InvalidArgumentError(
+                "initial hero bindings must not be empty",
+                details={"field": "bindings", "reason": "empty"},
+            )
+        object.__setattr__(self, "bindings", tuple(cleaned))
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class ExpectedProductApply:
     """逐商品“期望目标”最小证明（服务对本次 run 的计算产物；无正文/basis）。
 
     承载 guard 判定续跑集合所需的全部确定性身份/指纹与目标路径知识
     （media blob sha 集合来自 canonical media-manifest；payload_ref 来自
     ``plan()`` 的确定性 artifact）。
+
+    ``initial_hero_version``（S7-04k）：可选逐商品初始主图版本期望；只在
+    ``TargetExpectation.hero_seed_required=True`` 时提供（见
+    ``ExpectedInitialHeroVersion``），不进入 run/商品身份与业务指纹。
     """
 
     product_key: str
@@ -793,6 +931,7 @@ class ExpectedProductApply:
     media_manifest_sha256: str
     sku_category_code: str
     media_blob_sha256: tuple[str, ...]
+    initial_hero_version: ExpectedInitialHeroVersion | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "product_key", _clean_identity(self.product_key, field="product_key"))
@@ -820,6 +959,13 @@ class ExpectedProductApply:
             previous = cleaned
             shas.append(cleaned)
         object.__setattr__(self, "media_blob_sha256", tuple(shas))
+        hero = self.initial_hero_version
+        if hero is not None and not isinstance(hero, ExpectedInitialHeroVersion):
+            raise InvalidArgumentError(
+                "initial_hero_version must be an ExpectedInitialHeroVersion or None",
+                details={"field": "initial_hero_version", "reason": REASON_INVALID_TYPE},
+            )
+        object.__setattr__(self, "initial_hero_version", hero)
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -851,6 +997,26 @@ class TargetExpectation:
     产生；猜测会造成互相误放行）。该字段**不进入** run_id、逐商品身份/
     migration evidence 或业务指纹（只改变 guard 对既有目标的归属判定，不改
     immutable intent 与任何持久化行）。
+
+    ``hero_seed_required``（S7-04k）：由 ``ProductV1MigrationApplyService`` **按
+    执行器是否开启初始主图 seed 显式设置**的严格 bool（默认 False 保持测试/
+    旧可选服务兼容；默认 maintenance composition 显式启用）——它只表达**当前
+    执行器**是否会把逐商品 ``InitialHeroVersionIntent`` 随 Product Apply 提交为
+    READY Hero Version，是当前执行器对目标归属的合同：
+
+    - ``True``：每个 ``ExpectedProductApply`` 必须携带 ``initial_hero_version``
+      （见 ``ExpectedInitialHeroVersion``）；guard 在 MATCHING_RUN **允许并精确
+      验证**本 run 的 Hero 三表派生行（pending 允许零 Hero 行或与其计划完全匹配
+      的成套行；completed 必须完整匹配；任何额外/跨商品/漂移行 fail-closed）；
+    - ``False``（默认；未开启 seed 的测试/旧可选 service）：products 不携带 Hero
+      期望，guard 在 MATCHING_RUN 仍要求 Hero 三表**全空**（completed 目标可幂等
+      复跑，任何 Hero 行 fail-closed）。NEW_EMPTY 始终要求三表全空。
+
+    guard **不得**根据目标表是否为空猜测该字段（同一 run_id 可由开启/未开启
+    两种执行器产生；猜测会造成互相误放行）。该字段与逐商品
+    ``initial_hero_version`` **不进入** run_id / 逐商品身份 / evidence / 业务
+    指纹（只改变 guard 对既有目标的归属判定，不改 immutable intent 与任何
+    持久化行）。
     """
 
     run: MigrationRunIntent
@@ -858,6 +1024,7 @@ class TargetExpectation:
     items: tuple[MigrationProductEvidence, ...]
     products: tuple[ExpectedProductApply, ...]
     gallery_seed_required: bool = False
+    hero_seed_required: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.run, MigrationRunIntent):
@@ -907,6 +1074,23 @@ class TargetExpectation:
                 "gallery_seed_required must be a strict bool",
                 details={"field": "gallery_seed_required", "reason": REASON_INVALID_TYPE},
             )
+        # 严格 bool（S7-04k）：只接受 True/False，拒绝 0/1/None/其它 truthy 值。
+        if type(self.hero_seed_required) is not bool:
+            raise InvalidArgumentError(
+                "hero_seed_required must be a strict bool",
+                details={"field": "hero_seed_required", "reason": REASON_INVALID_TYPE},
+            )
+        # Hero 期望与执行器合同一致（S7-04k）：开启 seed 时每个期望商品必须携带
+        # 逐商品初始主图版本期望；未开启时一律不得携带（guard 只按显式字段判定，
+        # 不做猜测/隐式降级）。
+        for product in self.products:
+            has_hero = product.initial_hero_version is not None
+            if has_hero != self.hero_seed_required:
+                raise InvalidArgumentError(
+                    "every expected product must carry an initial hero version"
+                    " exactly when hero_seed_required is set",
+                    details={"field": "hero_seed_required", "reason": "hero_expectation_mismatch"},
+                )
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -966,7 +1150,11 @@ class MigrationTargetGuard(Protocol):
       mutation/revision 身份——**时间无关**），数据库行/文件/目录/symlink/blob/
       staging 全部属于该 run 的期望集合。MATCHING_RUN 媒体三表语义由
       ``TargetExpectation.gallery_seed_required`` 显式决定（S7-04i）：true 时
-      completed 商品要求 Gallery 精确覆盖；false 时三表必须全空。
+      completed 商品要求 Gallery 精确覆盖；false 时三表必须全空。MATCHING_RUN
+      Hero 三表语义由 ``TargetExpectation.hero_seed_required`` 显式决定
+      （S7-04k）：true 时允许并精确验证本 run 派生行（pending 允许零行或成套
+      匹配；completed 必须完整匹配）；false 时三表必须全空。NEW_EMPTY 对
+      Hero/Gallery 行一律要求全空。
 
     任何其它形态（非空未知目标、未知 DB 行/表、未知 blob/staging、symlink、
     损坏状态、身份冲突、多 run）都抛稳定错误（fail-closed），不猜测、不修复、
@@ -1008,7 +1196,12 @@ class _ConversionOutcome:
 
 @dataclass(frozen=True, slots=True)
 class _PlannedApply:
-    """单商品 READY 计划（服务内部；含身份/指纹/计划快照；不序列化正文）。"""
+    """单商品 READY 计划（服务内部；含身份/指纹/计划快照；不序列化正文）。
+
+    ``initial_hero_version_intent``（S7-04k）：hero_seed_required 执行器的逐商品
+    初始主图版本 intent（由确定性计划构造；None = 未开启 seed 的执行器，行为与
+    既有完全兼容）。
+    """
 
     product_key: str
     source_sha256: str
@@ -1022,6 +1215,7 @@ class _PlannedApply:
     mutation_id: str
     revision_id: str
     idempotency_key: str
+    initial_hero_version_intent: InitialHeroVersionIntent | None = None
 
 
 class _ProductReview(Exception):
@@ -1206,6 +1400,116 @@ def build_gallery_seed_assets(
 
 
 # ---------------------------------------------------------------------------
+# 初始主图版本 seed（S7-04k）：计划 → 每活动 Variant 恰一条 hero 绑定的 intent
+# ---------------------------------------------------------------------------
+
+
+def _active_variant_pairs(product: Product) -> tuple[tuple[str, str], ...]:
+    """按 Product 遍历顺序返回**全量活动 Variant** 的 (variant_id, variant_key)。
+
+    活动定义与 ``application.product.apply`` 的 SKU/hero 覆盖校验同语义：Style 与
+    Variant 均为 ``ItemStatus.ACTIVE``；归档项不参与主图绑定。
+    """
+    pairs: list[tuple[str, str]] = []
+    for style in product.styles:
+        if style.status is not ItemStatus.ACTIVE:
+            continue
+        for variant in style.variants:
+            if variant.status is not ItemStatus.ACTIVE:
+                continue
+            pairs.append((variant.variant_id, variant.variant_key))
+    return tuple(pairs)
+
+
+def build_initial_hero_version_intent(
+    *,
+    product_key: str,
+    product: Product,
+    media_plan: MediaConversionPlan,
+    source_sha256: str,
+    conversion_sha256: str,
+) -> InitialHeroVersionIntent:
+    """由确定性计划构造逐商品 ``InitialHeroVersionIntent``（S7-04k）。
+
+    - ``hero_version_id``：由固定 domain + product_key + source_sha256 +
+      conversion_sha256 确定性派生（``derive_hero_version_id``；无时钟/随机数）；
+    - ``version_name``：固定 ``Inicial``（构造即执行 V2 10.3 名称规则）；
+    - ``bindings``：按 Product 遍历顺序的每个活动 Variant 恰一条内容寻址 hero
+      绑定。初始 hero 资产的确定规则（Codex 复核真实源数据后的冻结合同）：
+
+      1. ``hero_asset_keys`` 恰 1 个 → 使用该资产的 SHA（显式主图）；
+      2. ``hero_asset_keys`` 为空 → **确定性回退**到有序 ``detail_asset_keys[0]``
+         的 SHA（该 Variant 无显式主图但有详情图；girls-briefs-pattern 的 8 个
+         活动 Variant 即此形态）。detail 列表保持不变，允许同 SHA 跨 hero/detail
+         角色复用——满足 V2 每 Variant 1 hero + ≥1 detail；
+      3. ``hero_asset_keys`` 多于 1 个（多主图）、或 hero 与 detail 均为空（无任何
+         图片）→ 在任何目标写前稳定 fail-closed（reason token 见模块常量
+         ``R_HERO_*``），不猜测、不选择、不跳过。
+
+    纯函数零 IO；本模块服务只在开启 ``hero_seed_required`` 的执行器上调用。
+    """
+    key = _clean_identity(product_key, field="product_key")
+    if not isinstance(product, Product):
+        _raise_invalid(field="product", reason=REASON_INVALID_TYPE)
+    if not isinstance(media_plan, MediaConversionPlan):
+        _raise_invalid(field="media_plan", reason=REASON_INVALID_TYPE)
+    source_sha = _clean_sha256(source_sha256, field="source_sha256")
+    conversion_sha = _clean_sha256(conversion_sha256, field="conversion_sha256")
+    assets_by_key = {asset.asset_key: asset for asset in media_plan.assets}
+    binding_by_key = {binding.variant_key: binding for binding in media_plan.variant_bindings}
+    active = _active_variant_pairs(product)
+    if not active:
+        raise InvalidStateError(
+            "a hero-seeded migration product requires at least one active variant",
+            details={"reason": "no_active_variants"},
+        )
+    bindings: list[HeroVersionBinding] = []
+    for variant_id, variant_key in active:
+        binding = binding_by_key.get(variant_key)
+        if binding is None:
+            raise InvalidStateError(
+                "the media plan lacks the binding of an active variant",
+                details={"reason": R_HERO_VARIANT_UNBOUND},
+            )
+        if len(binding.hero_asset_keys) == 1:
+            # 显式唯一主图：hero_asset_keys[0]。
+            asset_key = binding.hero_asset_keys[0]
+        elif not binding.hero_asset_keys:
+            if not binding.detail_asset_keys:
+                # hero 与 detail 均为空：无任何图片可作初始主图 → fail-closed。
+                raise InvalidStateError(
+                    "an active variant has no image at all for an initial hero",
+                    details={"reason": R_HERO_IMAGE_MISSING},
+                )
+            # 无显式主图但有序 detail 非空：确定性回退到首张 detail（同 SHA 跨
+            # hero/detail 角色复用；detail 列表保持不变，不在此改写计划）。
+            asset_key = binding.detail_asset_keys[0]
+        else:
+            # 多个不同 hero 资产 → 不做选择，fail-closed。
+            raise InvalidStateError(
+                "an active variant has multiple hero images in the media plan",
+                details={"reason": R_HERO_IMAGE_MULTIPLE},
+            )
+        asset = assets_by_key.get(asset_key)
+        if asset is None:
+            raise InvalidStateError(
+                "a hero asset key is missing from the media plan assets",
+                details={"reason": R_HERO_ASSET_KEY_UNKNOWN},
+            )
+        bindings.append(
+            HeroVersionBinding(variant_id=variant_id, sha256=asset.sha256)
+        )
+    return InitialHeroVersionIntent(
+        hero_version_id=derive_hero_version_id(
+            product_key=key, source_sha256=source_sha, conversion_sha256=conversion_sha
+        ),
+        product_key=key,
+        version_name=INITIAL_HERO_VERSION_NAME,
+        bindings=bindings,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 整树声明作用域（S7-04）：并集校验 + 逐商品确定性收敛
 # ---------------------------------------------------------------------------
 
@@ -1356,6 +1660,7 @@ class ProductV1MigrationApplyService:
         "_precondition_checker",
         "_clock",
         "_gallery_repository",
+        "_hero_seed_required",
         "_revision_adapter",
     )
 
@@ -1379,6 +1684,7 @@ class ProductV1MigrationApplyService:
         precondition_checker: ProductApplyPreconditionChecker,
         clock: MutationClock | None = None,
         gallery_repository: Any | None = None,
+        hero_seed_required: bool = False,
     ) -> None:
         self._require(evidence_repository, MigrationEvidenceRepository, "evidence_repository")
         self._require(journal_repository, MutationJournalRepository, "journal_repository")
@@ -1406,6 +1712,26 @@ class ProductV1MigrationApplyService:
                 "service requires a gallery repository dependency",
                 details={"field": "gallery_repository", "reason": REASON_INVALID_TYPE},
             )
+        # S7-04k 初始主图 seed 为**执行器显式合同**（严格 bool，默认 False 保持测试/
+        # 旧可选服务零行为变化；默认 maintenance composition 显式开启）：开启时逐
+        # 商品从确定性计划构造 ``InitialHeroVersionIntent`` 并经既有 Product Apply
+        # UoW 原子提交为 READY Hero Version（与 intent/journal/SKU/Revision/Audit
+        # 同一事务），且必须落在提供 Hero intent 读取面的仓储上（对账/重放要读回
+        # 持久 intent；fail-closed，防止 intent 被静默丢弃）。
+        if type(hero_seed_required) is not bool:
+            raise InvalidArgumentError(
+                "hero_seed_required must be a strict bool",
+                details={"field": "hero_seed_required", "reason": REASON_INVALID_TYPE},
+            )
+        if hero_seed_required and not isinstance(
+            product_apply_intent_repository, ProductApplyHeroIntentRepository
+        ):
+            raise InvalidArgumentError(
+                "a hero-seeded migration requires a hero-capable product apply"
+                " intent repository",
+                details={"field": "hero_seed_required",
+                         "reason": R_HERO_INTENT_REPOSITORY_REQUIRED},
+            )
         self._evidence_repository = evidence_repository
         self._journal_repository = journal_repository
         self._intent_repository = intent_repository
@@ -1423,6 +1749,7 @@ class ProductV1MigrationApplyService:
         self._precondition_checker = precondition_checker
         self._clock = clock
         self._gallery_repository = gallery_repository
+        self._hero_seed_required = hero_seed_required
         self._revision_adapter = ProductCoreRevisionAdapter(snapshot_repository)
 
     @staticmethod
@@ -1491,7 +1818,7 @@ class ProductV1MigrationApplyService:
             for outcome in outcomes
             if outcome.report.status is ConversionStatus.READY
         )
-        run, fresh_items, expectation = self._build_expectation(report, planned)
+        run, fresh_items, expectation = self._build_expectation(request, report, planned)
         # 写前只读 guard：区分新空目标 / 同一 run 续跑（写许可证明；冲突即拒）。
         preflight = self._target_guard.inspect(expectation)
         if preflight.verdict is TargetVerdict.NEW_EMPTY:
@@ -1723,6 +2050,21 @@ class ProductV1MigrationApplyService:
                 created_by=request.context.actor,
                 created_at=self._clock_now(),
             )
+        hero_intent: InitialHeroVersionIntent | None = None
+        if self._hero_seed_required:
+            # S7-04k 初始主图 seed 执行器：逐商品从确定性计划构造 intent
+            # （每个活动 Variant 恰一条 hero 绑定：显式唯一主图，或 hero 为空时
+            # 确定性回退到有序首张 detail；无任何图片/多主图/计划缺绑定在这里、
+            # **任何目标写前**稳定 fail-closed，不猜测、不选择、不跳过）。
+            # 计划期纯内存构造零持久化；正式 intent 行与 READY 版本由既有
+            # Product Apply UoW 同一事务提交。
+            hero_intent = build_initial_hero_version_intent(
+                product_key=key,
+                product=result.product,
+                media_plan=result.media_plan,
+                source_sha256=source_snapshot.source_sha256,
+                conversion_sha256=conversion_sha,
+            )
         return _PlannedApply(
             product_key=key,
             source_sha256=source_snapshot.source_sha256,
@@ -1736,14 +2078,22 @@ class ProductV1MigrationApplyService:
             mutation_id=mutation_id,
             revision_id=revision_id,
             idempotency_key=idempotency_key,
+            initial_hero_version_intent=hero_intent,
         )
 
     def _build_expectation(
         self,
+        request: OfflineMigrationRequest,
         report: MigrationReport,
         planned: tuple[_PlannedApply, ...],
     ) -> tuple[MigrationRunIntent, tuple[MigrationProductEvidence, ...], TargetExpectation]:
-        """run/items/期望：身份全由指纹派生（时间仅作显式证据时钟字段）。"""
+        """run/items/期望：身份全由指纹派生（时间仅作显式证据时钟字段）。
+
+        S7-04k：逐商品期望初始主图版本（``ExpectedInitialHeroVersion``）与
+        ``hero_seed_required`` 只表达**当前执行器**的 seed 合同，不进入
+        run_id/items/业务指纹（guard 按显式字段决定 MATCHING_RUN 的 Hero 三表
+        语义，绝不按表内容猜测）。
+        """
         created_at = self._clock_now()
         inv_sha = source_inventory_sha256(report)
         facts_sha = source_facts_sha256(report)
@@ -1781,6 +2131,21 @@ class ProductV1MigrationApplyService:
             manifest_shas = tuple(
                 sorted({asset.sha256 for asset in plan.outcome.media_plan.assets})
             )
+            hero_intent = plan.initial_hero_version_intent
+            expected_hero: ExpectedInitialHeroVersion | None = None
+            if hero_intent is not None:
+                # S7-04k：逐商品期望初始主图版本（READY 记录 + 创建者；bindings 按
+                # Product 遍历顺序 = intent 顺序）。created_by = 本次 run 请求 actor
+                # （UoW 从持久 MutationIntent.actor 派生，guard 用它核对版本行）。
+                expected_hero = ExpectedInitialHeroVersion(
+                    hero_version_id=hero_intent.hero_version_id,
+                    version_name=hero_intent.version_name,
+                    created_by=request.context.actor,
+                    bindings=tuple(
+                        (binding.variant_id, binding.sha256)
+                        for binding in hero_intent.bindings
+                    ),
+                )
             products.append(
                 ExpectedProductApply(
                     product_key=plan.product_key,
@@ -1795,6 +2160,7 @@ class ProductV1MigrationApplyService:
                     media_manifest_sha256=plan.revision_snapshot.media_manifest_sha256,
                     sku_category_code=plan.sku_request.category_code,
                     media_blob_sha256=manifest_shas,
+                    initial_hero_version=expected_hero,
                 )
             )
         expectation = TargetExpectation(
@@ -1806,6 +2172,10 @@ class ProductV1MigrationApplyService:
             # 不进入 run_id/evidence/业务指纹，guard 按它决定 MATCHING_RUN 的
             # 媒体三表语义（不得按目标表是否为空猜测）。
             gallery_seed_required=self._gallery_repository is not None,
+            # S7-04k：显式目标归属合同——本执行器是否开启初始主图 seed。不进入
+            # run_id/evidence/业务指纹，guard 按它决定 MATCHING_RUN 的 Hero 三表
+            # 语义（true：允许并精确验证本 run 派生行；false：三表全空）。
+            hero_seed_required=self._hero_seed_required,
         )
         return run, tuple(items), expectation
 
@@ -2006,7 +2376,23 @@ class ProductV1MigrationApplyService:
         self, request: OfflineMigrationRequest, plan: _PlannedApply
     ) -> ProductApplyRequest:
         """由当前计划构造已交叉校验的 ProductApplyRequest（live apply 与只读对账
-        共用同一构造，保证 expected intent 完全一致）。"""
+        共用同一构造，保证 expected intent 完全一致）。
+
+        S7-04k：hero_seed_required 执行器的计划携带 ``initial_hero_version_intent``，
+        经既有 ``ProductApplyRequest`` 交叉校验（product_key 一致、bindings 恰好覆盖
+        全量活动 Variant）后透传——Hero intent 由既有 Product Apply UoW 与
+        intent/journal/SKU/Revision/Audit 同一事务持久化，不引入第二套状态机。
+        """
+        hero_intent = plan.initial_hero_version_intent
+        if hero_intent is None:
+            return ProductApplyRequest(
+                mutation_id=plan.mutation_id,
+                context=self._product_context(request, plan),
+                product=plan.product,
+                snapshot=plan.revision_snapshot,
+                sku_request=plan.sku_request,
+                change_reason=_CHANGE_REASON,
+            )
         return ProductApplyRequest(
             mutation_id=plan.mutation_id,
             context=self._product_context(request, plan),
@@ -2014,6 +2400,7 @@ class ProductV1MigrationApplyService:
             snapshot=plan.revision_snapshot,
             sku_request=plan.sku_request,
             change_reason=_CHANGE_REASON,
+            initial_hero_version_intent=hero_intent,
         )
 
     def _apply_product_chain(self, request: OfflineMigrationRequest, plan: _PlannedApply) -> None:
@@ -2055,7 +2442,13 @@ class ProductV1MigrationApplyService:
             raise _ReviewableApplyFailure(ITEM_REASON_APPLY_CONFLICT) from None
 
     def _commit_product_apply(self, plan: _PlannedApply, intent: Any) -> None:
-        """create_pending → stage exact → promote → 同事务 finalize（专用原子链）。"""
+        """create_pending → stage exact → promote → 同事务 finalize（专用原子链）。
+
+        S7-04k：计划携带 ``initial_hero_version_intent``（hero_seed_required 执行器）
+        时把它传给 ``create_product_pending``——与 Mutation intent / SKU intent 同
+        一 pending 事务持久化（finalize 在同一事务内提交 READY Hero Version +
+        全部绑定）；None 时保持既有调用形状（未扩展 Hero 面的实现兼容）。
+        """
         created_at = self._clock_now()
         journal = MutationJournalRecord(
             mutation_id=plan.mutation_id,
@@ -2065,7 +2458,16 @@ class ProductV1MigrationApplyService:
             payload_ref=plan.artifact.payload_ref,
             created_at=created_at,
         )
-        pending = self._unit_of_work.create_product_pending(intent, journal, plan.artifact, plan.sku_request)
+        hero_intent = plan.initial_hero_version_intent
+        if hero_intent is None:
+            pending = self._unit_of_work.create_product_pending(
+                intent, journal, plan.artifact, plan.sku_request
+            )
+        else:
+            pending = self._unit_of_work.create_product_pending(
+                intent, journal, plan.artifact, plan.sku_request,
+                hero_intent=hero_intent,
+            )
         if pending != journal:
             raise InvalidStateError(
                 "create_product_pending must return the persisted pending journal unchanged",
@@ -2251,12 +2653,17 @@ class ProductV1MigrationApplyService:
     ) -> None:
         """一次已 completed Product Apply 的**完整只读对账**（journal / immutable
         intent / Revision metadata / 权威 snapshot / SKU intent / Registry /
-        完成 Audit / evidence 哈希来源 / 媒体 Blob 全部核对）。
+        完成 Audit / evidence 哈希来源 / 媒体 Blob / 初始 Hero intent 全部核对）。
 
         第一步先构造当前 ``ProductApplyRequest`` 与 expected intent，并把 stored
         immutable intent 与 expected intent **逐字段**核对；随后等价执行普通
         ProductApplyExecutor 对 journal 的 mutation_id / operation /
         idempotency_key / payload_ref 与 plan（planned artifact）精确核对。
+        S7-04k：计划携带 ``initial_hero_version_intent``（hero_seed_required 执行器）
+        时对持久 Hero intent 与确定性计划做 canonical 精确核对（缺失/多余/不同一律
+        mismatch；READY Version 与全部绑定的**行级**精确核对由 target guard 在
+        MATCHING_RUN 对同一目标行完成——本服务经 guard 先于对账运行的只读检查后
+        再补齐 evidence，两层共同构成 completed/pending 对账）。
         任何不一致抛内部 ``_VerifyMismatch``（由调用方按 item/run 状态转受控
         needs_review 或公开稳定 CommerceOpsError；本方法绝不外泄内部异常类型）。
         """
@@ -2304,6 +2711,27 @@ class ProductV1MigrationApplyService:
             plan.sku_request
         ):
             mismatch("sku_intent_mismatch")
+        # ⑤b 持久初始 Hero intent == 计划（S7-04k；hero_seed_required 执行器逐商品
+        # 必带；canonical 精确）。缺失/多余/不同/损坏一律 mismatch（fail-closed，
+        # 不猜测；目标行级 READY Version/绑定漂移由 target guard 在同一 run 的
+        # MATCHING_RUN 只读检查拒绝，服务侧与 guard 构成 completed/pending 对账）。
+        expected_hero = plan.initial_hero_version_intent
+        if expected_hero is not None:
+            repository = self._product_apply_intent_repository
+            if not isinstance(repository, ProductApplyHeroIntentRepository):
+                mismatch("hero_intent_repository_missing")
+            try:
+                stored_hero = repository.get_hero_intent(item.mutation_id)
+            except ConfigurationError:
+                raise  # 损坏/非 canonical 行：存储级错误保持崩溃语义（fail-closed）。
+            if stored_hero is None:
+                mismatch("hero_intent_missing")
+            if encode_initial_hero_version_intent(stored_hero) != encode_initial_hero_version_intent(
+                expected_hero
+            ):
+                mismatch("hero_intent_mismatch")
+        # （未开启 seed 的执行器不核对：guard 在 hero_seed_required=False 时要求
+        #  Hero 三表全空，MATCHING_RUN 已拒绝任何 Hero 行；此处行为与既有完全一致。）
         # ⑥ SKU Registry 分配结果与 plan.sku_request 逐字段精确核对（#4）。
         allocation: SkuAllocationResult | None = None
         try:
@@ -2453,6 +2881,7 @@ __all__ = [
     "MigrationApplyStatus",
     "MigrationApplyResult",
     "ExpectedProductApply",
+    "ExpectedInitialHeroVersion",
     "TargetExpectation",
     "TargetVerdict",
     "TargetInspection",
@@ -2463,6 +2892,7 @@ __all__ = [
     "derive_apply_mutation_id",
     "derive_apply_revision_id",
     "derive_apply_idempotency_key",
+    "derive_hero_version_id",
     "derive_migration_run_id",
     "product_conversion_sha256",
     "conversion_plan_sha256",
@@ -2470,6 +2900,9 @@ __all__ = [
     "sku_allocation_sha256",
     "source_inventory_sha256",
     "source_facts_sha256",
+    # S7-04k 初始主图 seed（构建 + 常量）
+    "INITIAL_HERO_VERSION_NAME",
+    "build_initial_hero_version_intent",
     # 服务
     "ProductV1MigrationApplyService",
 ]

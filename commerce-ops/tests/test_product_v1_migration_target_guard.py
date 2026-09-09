@@ -43,6 +43,7 @@ from commerce_ops.application.contracts.errors import (
     InvalidArgumentError,
 )
 from commerce_ops.application.migration.product_v1.apply_service import (
+    ExpectedInitialHeroVersion,
     ExpectedProductApply,
     TargetExpectation,
     TargetVerdict,
@@ -89,6 +90,9 @@ def _expectation(
     blob_shas: tuple[str, ...] = (),
     target_data_root: str | None = None,
     gallery_seed_required: bool = False,
+    hero_seed_required: bool = False,
+    hero_bindings: tuple[tuple[str, str], ...] = (),
+    hero_created_by: str = "migration-bot",
 ) -> TargetExpectation:
     resolved_target = target_data_root if target_data_root is not None else _CURRENT_TARGET_ROOT
     inventory_sha = inventory_sha or _sha("inventory")
@@ -111,6 +115,15 @@ def _expectation(
         revision_id=_sha("revision" + product_key),
         created_at=_T0,
     )
+    hero: ExpectedInitialHeroVersion | None = None
+    if hero_seed_required:
+        hero = ExpectedInitialHeroVersion(
+            hero_version_id=_sha("hero-version" + product_key),
+            version_name="Inicial",
+            created_by=hero_created_by,
+            bindings=hero_bindings
+            or (("v-" + product_key, _sha("hero-" + product_key)),),
+        )
     product = ExpectedProductApply(
         product_key=product_key,
         product_id=product_id,
@@ -124,6 +137,7 @@ def _expectation(
         media_manifest_sha256=_sha("manifest"),
         sku_category_code="CHA",
         media_blob_sha256=blob_shas,
+        initial_hero_version=hero,
     )
     return TargetExpectation(
         run=run,
@@ -131,6 +145,7 @@ def _expectation(
         items=(item,),
         products=(product,),
         gallery_seed_required=gallery_seed_required,
+        hero_seed_required=hero_seed_required,
     )
 
 
@@ -2084,3 +2099,500 @@ class TestGalleryExpectationDtoValidation:
             target_data_root="/tmp/migration-dto-target", gallery_seed_required=False
         )
         assert false_expectation.gallery_seed_required is False
+
+
+# ---------------------------------------------------------------------------
+# S7-04k：MATCHING_RUN + ``hero_seed_required=True`` 的 Hero 三表精确归属
+# ---------------------------------------------------------------------------
+
+
+def _hero_intent_canonical(product: ExpectedProductApply) -> str:
+    """由期望商品（``initial_hero_version``）重建 deterministic canonical intent
+    文本（与迁移 UoW 持久化同一编码纪律；guard 测试种子/期望共用同一函数）。"""
+    from commerce_ops.application.product.hero import (
+        HeroVersionBinding,
+        InitialHeroVersionIntent,
+        encode_initial_hero_version_intent,
+    )
+
+    expected = product.initial_hero_version
+    assert expected is not None
+    intent = InitialHeroVersionIntent(
+        hero_version_id=expected.hero_version_id,
+        product_key=product.product_key,
+        version_name=expected.version_name,
+        bindings=[
+            HeroVersionBinding(variant_id=pair[0], sha256=pair[1])
+            for pair in expected.bindings
+        ],
+    )
+    return encode_initial_hero_version_intent(intent)
+
+
+def _insert_journal(
+    database: SQLiteDatabase,
+    product: ExpectedProductApply,
+    *,
+    status: str,
+    completed_at: str | None,
+) -> None:
+    conn = sqlite3.connect(database.path, autocommit=True)
+    try:
+        conn.execute(
+            "INSERT INTO mutation_journal (mutation_id, operation, status,"
+            " idempotency_key, payload_ref, created_at, updated_at, completed_at)"
+            " VALUES (?, 'product.apply', ?, NULL, NULL, ?, ?, ?)",
+            (product.mutation_id, status, _TS, _TS, completed_at),
+        )
+    finally:
+        conn.close()
+
+
+def _seed_completed_hero_family(
+    database: SQLiteDatabase,
+    product: ExpectedProductApply,
+    *,
+    completed_at: str = _TS,
+    journal_status: str = "completed",
+    version_status: str = "ready",
+    version_name: str | None = None,
+    name_key: str | None = None,
+    created_by: str | None = None,
+    version_created_at: str | None = None,
+    bindings: tuple[tuple[str, str], ...] | None = None,
+    binding_created_at: str | None = None,
+    binding_sort_order: int = 0,
+    intent_text: str | None = None,
+    omit: tuple[str, ...] = (),
+) -> None:
+    """把一个期望商品写成 journal（默认 completed）+ 全套 Hero 三表行。
+
+    参数可注入受控漂移（名称/name_key/创建者/时间/绑定/缺失行/损坏 intent）；
+    版本行按 migration 8 trigger 顺序先 DRAFT + 绑定再转 READY（FK 关闭的裸
+    sqlite 连接允许不写祖先 mutation_intents 行——guard 只按本 run 集合判定）。
+    """
+    expected = product.initial_hero_version
+    assert expected is not None
+    conn = sqlite3.connect(database.path, autocommit=True)
+    try:
+        journal_completed_at = completed_at if journal_status == "completed" else None
+        _insert_journal(database, product, status=journal_status, completed_at=journal_completed_at)
+        if "intent" not in omit:
+            text = intent_text if intent_text is not None else _hero_intent_canonical(product)
+            conn.execute(
+                "INSERT INTO product_initial_hero_intents (mutation_id,"
+                " hero_intent_json) VALUES (?, ?)",
+                (product.mutation_id, text),
+            )
+        if "version" not in omit:
+            created = version_created_at if version_created_at is not None else completed_at
+            conn.execute(
+                "INSERT INTO hero_versions (hero_version_id, product_key,"
+                " version_name, name_key, source_mutation_id, status, created_by,"
+                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?)",
+                (
+                    expected.hero_version_id,
+                    product.product_key,
+                    version_name if version_name is not None else expected.version_name,
+                    name_key if name_key is not None else expected.version_name.casefold(),
+                    product.mutation_id,
+                    created_by if created_by is not None else expected.created_by,
+                    created,
+                    created,
+                ),
+            )
+            for variant_id, sha256 in (
+                bindings if bindings is not None else expected.bindings
+            ):
+                conn.execute(
+                    "INSERT INTO hero_version_bindings (hero_version_id, variant_id,"
+                    " sort_order, media_sha256, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        expected.hero_version_id,
+                        variant_id,
+                        binding_sort_order,
+                        sha256,
+                        binding_created_at
+                        if binding_created_at is not None
+                        else completed_at,
+                    ),
+                )
+            if version_status != "draft":
+                conn.execute(
+                    "UPDATE hero_versions SET status = 'ready', updated_at = ?"
+                    " WHERE hero_version_id = ? AND status = 'draft'",
+                    (created, expected.hero_version_id),
+                )
+    finally:
+        conn.close()
+
+
+def _seed_pending_hero_family(
+    database: SQLiteDatabase,
+    product: ExpectedProductApply,
+    *,
+    intent_text: str | None = None,
+) -> None:
+    """崩溃窗口 B：journal pending + 恰一条匹配 intent 行（无 version/binding）。"""
+    conn = sqlite3.connect(database.path, autocommit=True)
+    try:
+        _insert_journal(database, product, status="pending", completed_at=None)
+        text = intent_text if intent_text is not None else _hero_intent_canonical(product)
+        conn.execute(
+            "INSERT INTO product_initial_hero_intents (mutation_id, hero_intent_json)"
+            " VALUES (?, ?)",
+            (product.mutation_id, text),
+        )
+    finally:
+        conn.close()
+
+
+class TestMatchingRunHeroSeed:
+    """MATCHING_RUN + ``hero_seed_required=True``（S7-04k）：run 自身初始主图
+    seed（S7-04k）派生行的只读归属/生命周期校验。
+
+    ``product_initial_hero_intents`` / ``hero_versions`` /
+    ``hero_version_bindings`` 允许属于本 run 期望商品的行（intent 按 mutation_id、
+    version/binding 按期望 hero_version_id 与 source mutation 配对；每行逐字段与
+    确定性计划一致，时间锚 == journal completed_at）。逐商品状态与 journal 生命
+    周期一致：无 journal → 零行；pending/needs_review journal → 恰一条匹配
+    intent、无 version/binding；completed journal → intent + 恰一条 READY
+    Version + 全部绑定。completed 商品缺行/全空、任何额外/跨商品/漂移行一律
+    fail-closed（hero_seed_required=False 的三表全空语义见既有
+    ``test_matching_run_with_hero_rows_rejected``）。
+    """
+
+    def _store_run(self, database: SQLiteDatabase, expectation: TargetExpectation) -> None:
+        from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+        SQLiteMigrationEvidenceRepository(database).create_run(expectation.run, expectation.items)
+
+    def test_completed_product_full_hero_family_matches(self, tmp_path, monkeypatch) -> None:
+        """正例：completed journal + 全套 Hero 行（READY 'Inicial' + 全部绑定、
+        created_at == journal completed_at）→ matching_run。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _seed_completed_hero_family(database, expectation.products[0])
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    def test_pending_journal_with_intent_only_matches(self, tmp_path, monkeypatch) -> None:
+        """正例：崩溃窗口 B（journal pending + 恰一条匹配 intent、无版本/绑定）→
+        可续跑（启动恢复在重放后补齐 READY 版本）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _seed_pending_hero_family(database, expectation.products[0])
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    def test_product_without_journal_and_without_hero_rows_matches(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """正例：商品 apply 尚未开始（无 journal、无任何 Hero 行）→ 可续跑。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    def test_completed_product_without_hero_rows_fail_closed(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """反例：completed journal 但零 Hero 行（seed-less 旧目标 / 整表删除后
+        绕过）→ unknown_rows fail-closed。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _insert_journal(database, expectation.products[0], status="completed", completed_at=_TS)
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_completed_product_missing_intent_row_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：completed 有 version/绑定但 intent 行缺失 → unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _seed_completed_hero_family(database, expectation.products[0], omit=("intent",))
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_completed_product_missing_version_row_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：completed 有 intent 但缺 READY Version 行 → unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _seed_completed_hero_family(database, expectation.products[0], omit=("version",))
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_completed_product_missing_binding_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：completed 版本缺一条绑定（绑定集不完整）→ unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        product_key = "chal-azul-001"
+        first, second = ("v-" + product_key, _sha("hero-" + product_key)), (
+            "v-extra-" + product_key,
+            _sha("hero-extra-" + product_key),
+        )
+        expectation = _expectation(
+            hero_seed_required=True, hero_bindings=(first, second)
+        )
+        self._store_run(database, expectation)
+        # 只 seed 第一条绑定 → 绑定集不完整。
+        _seed_completed_hero_family(database, expectation.products[0], bindings=(first,))
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_extra_binding_row_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：期望只含一条绑定但目标多插一条（额外 variant/sha）→ unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        product_key = "chal-azul-001"
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        extra = (("v-extra-" + product_key, _sha("hero-extra-" + product_key)),)
+        _seed_completed_hero_family(
+            database,
+            expectation.products[0],
+            bindings=expectation.products[0].initial_hero_version.bindings + extra,
+        )
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_version_name_drift_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：READY 版本名/name_key 漂移（非 'Inicial'/'inicial'）→ unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _seed_completed_hero_family(
+            database, expectation.products[0], version_name="Otro", name_key="otro"
+        )
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_version_status_not_ready_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：版本行仍为 draft（未提交 READY）→ unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _seed_completed_hero_family(database, expectation.products[0], version_status="draft")
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_version_time_drift_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：版本 created_at 与 journal completed_at 漂移（时间漂移）→
+        unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _seed_completed_hero_family(
+            database,
+            expectation.products[0],
+            version_created_at="2026-02-01T00:00:00.000000+00:00",
+        )
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_hero_created_by_drift_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：READY 版本创建者与期望 actor 漂移 → unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _seed_completed_hero_family(
+            database, expectation.products[0], created_by="someone-else"
+        )
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_binding_time_drift_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：绑定行 created_at 与 journal completed_at 漂移（时间漂移）→
+        unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _seed_completed_hero_family(
+            database,
+            expectation.products[0],
+            binding_created_at="2026-02-01T00:00:00.000000+00:00",
+        )
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_binding_sort_order_drift_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：绑定行 sort_order 非 0（初始 Apply 固定 0）→ unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _seed_completed_hero_family(
+            database, expectation.products[0], binding_sort_order=1
+        )
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_intent_text_drift_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：intent 行 canonical 文本与期望计划漂移 → unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        drifted = _hero_intent_canonical(expectation.products[0]).replace(
+            '"version_name":"Inicial"', '"version_name":"Otro"'
+        )
+        assert drifted != _hero_intent_canonical(expectation.products[0])
+        _seed_completed_hero_family(
+            database, expectation.products[0], intent_text=drifted
+        )
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_pending_journal_with_ready_version_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：journal pending 但存在 READY Version/绑定（finalize 未跑不该有
+        版本行）→ unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        _seed_completed_hero_family(
+            database,
+            expectation.products[0],
+            journal_status="pending",
+            completed_at=_TS,
+        )
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_hero_rows_without_any_journal_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：无 journal（apply 未开始）却已有 intent/版本行 → unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute(
+                "INSERT INTO product_initial_hero_intents (mutation_id,"
+                " hero_intent_json) VALUES (?, ?)",
+                (
+                    expectation.products[0].mutation_id,
+                    _hero_intent_canonical(expectation.products[0]),
+                ),
+            )
+        finally:
+            conn.close()
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_extra_intent_row_outside_run_fail_closed(self, tmp_path, monkeypatch) -> None:
+        """反例：期望之外的 intent 行（额外 mutation）→ unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(hero_seed_required=True)
+        self._store_run(database, expectation)
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute(
+                "INSERT INTO product_initial_hero_intents (mutation_id,"
+                " hero_intent_json) VALUES ('stray-hero-mutation', '{}')"
+            )
+        finally:
+            conn.close()
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_hero_rows_missing_from_expected_product_dto_fail_closed(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """反例：hero_seed_required=True 但商品缺逐商品 Hero 期望 → 构造即拒绝
+        （guard 不做猜测/隐式降级）。"""
+        base = _expectation(hero_seed_required=True)
+        with pytest.raises(InvalidArgumentError) as exc:
+            TargetExpectation(
+                run=base.run,
+                target_data_root="/tmp/migration-dto-target",
+                items=base.items,
+                products=tuple(
+                    ExpectedProductApply(
+                        product_key=product.product_key,
+                        product_id=product.product_id,
+                        product_type_key=product.product_type_key,
+                        mutation_id=product.mutation_id,
+                        revision_id=product.revision_id,
+                        source_sha256=product.source_sha256,
+                        conversion_sha256=product.conversion_sha256,
+                        payload_ref=product.payload_ref,
+                        product_sha256=product.product_sha256,
+                        media_manifest_sha256=product.media_manifest_sha256,
+                        sku_category_code=product.sku_category_code,
+                        media_blob_sha256=product.media_blob_sha256,
+                        initial_hero_version=None,
+                    )
+                    for product in base.products
+                ),
+                gallery_seed_required=False,
+                hero_seed_required=True,
+            )
+        assert exc.value.details["reason"] == "hero_expectation_mismatch"
+
+
+class TestHeroExpectationDtoValidation:
+    """``hero_seed_required``（S7-04k）是严格 bool 的目标归属合同字段。"""
+
+    def test_hero_seed_required_rejects_non_bool(self) -> None:
+        """DTO 构造即校验：只接受严格 True/False（拒绝 1/None/字符串等替身）。"""
+        for bad in (1, None, "true", 0.0):  # type: ignore[assignment]
+            with pytest.raises(InvalidArgumentError):
+                _expectation(
+                    target_data_root="/tmp/migration-dto-target",
+                    hero_seed_required=bad,  # type: ignore[arg-type]
+                )
+
+    def test_hero_seed_required_accepts_strict_bools(self) -> None:
+        true_expectation = _expectation(
+            target_data_root="/tmp/migration-dto-target", hero_seed_required=True
+        )
+        assert true_expectation.hero_seed_required is True
+        assert true_expectation.products[0].initial_hero_version is not None
+        false_expectation = _expectation(
+            target_data_root="/tmp/migration-dto-target", hero_seed_required=False
+        )
+        assert false_expectation.hero_seed_required is False
+        assert false_expectation.products[0].initial_hero_version is None
+
+    def test_hero_created_by_and_version_name_validated(self) -> None:
+        """期望 Hero DTO 构造即校验：created_by 非空身份 token；version_name 走
+        V2 10.3 名称规则（稳定拒绝，不回显名称正文）。"""
+        with pytest.raises(InvalidArgumentError):
+            _expectation(
+                target_data_root="/tmp/migration-dto-target",
+                hero_seed_required=True,
+                hero_created_by="",
+            )

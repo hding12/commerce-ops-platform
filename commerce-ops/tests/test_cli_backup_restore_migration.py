@@ -1258,3 +1258,97 @@ class TestMigrationGallerySeedCli:
         assert replay["status"] == "already_migrated"
         assert replay["run_id"] == first["run_id"]
         assert _gallery_projections(db_path) == (facts_before, associations_before)
+
+
+# ---------------------------------------------------------------------------
+# S7-04k：默认生产组合（maintenance_composition）初始主图 seed
+# ---------------------------------------------------------------------------
+
+
+def _hero_projections(db_path: str) -> tuple[list[tuple], list[tuple], list[tuple]]:
+    """Hero 三表投影（时间列外；跨目标确定性比较）。"""
+    import sqlite3 as _sqlite3
+
+    conn = _sqlite3.connect(db_path, autocommit=True)
+    try:
+        intents = [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT mutation_id, hero_intent_json"
+                " FROM product_initial_hero_intents ORDER BY mutation_id"
+            )
+        ]
+        versions = [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT hero_version_id, product_key, version_name, name_key,"
+                " source_mutation_id, status, created_by"
+                " FROM hero_versions ORDER BY hero_version_id"
+            )
+        ]
+        bindings = [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT hero_version_id, variant_id, sort_order, media_sha256"
+                " FROM hero_version_bindings ORDER BY hero_version_id, variant_id"
+            )
+        ]
+    finally:
+        conn.close()
+    return intents, versions, bindings
+
+
+class TestMigrationHeroSeedCli:
+    def test_default_composition_seeds_one_inicial_ready_version_per_product(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """默认生产组合（maintenance_composition 显式 ``hero_seed_required=True``）：
+        每个迁移商品产生且只产生一个名称为 ``Inicial`` 的 READY Hero Version +
+        每活动 Variant 一条绑定；两个独立目标投影（时间列外）完全一致；重放
+        already_migrated（同 run_id），Hero 三表行零新增。"""
+        from commerce_ops.cli.maintenance_composition import (
+            default_migration_executor_factory,
+        )
+
+        base = _real(tmp_path)
+        source = _write_synthetic_source(base)
+        mapping_path = _write_mapping(base)
+        projections: list[tuple[list[tuple], list[tuple], list[tuple]]] = []
+        for target in (base / "hero-t1", base / "hero-t2"):
+            argv = [
+                "migration", "apply",
+                "--source-products-root", str(source),
+                "--target-data-root", str(target),
+                "--mapping-file", str(mapping_path),
+            ]
+            assert main(
+                argv,
+                registrar=_migration_registrar(
+                    executor_factory=default_migration_executor_factory()
+                ),
+            ) == EXIT_OK
+            payload = _stdout_json(capsys)
+            assert payload["status"] == "completed"
+            assert payload["completed_products"] == 2
+            db_path = os.path.join(str(target), "db", "commerce-ops.sqlite3")
+            intents, versions, bindings = _hero_projections(db_path)
+            # 2 商品 → 2 intent + 2 READY 'Inicial' 版本；每版本至少一条绑定。
+            assert len(intents) == 2 and len(versions) == 2
+            assert all(version[5] == "ready" for version in versions)
+            assert all(version[2] == "Inicial" for version in versions)
+            assert all(version[3] == "inicial" for version in versions)
+            assert len({version[0] for version in versions}) == 2
+            assert len(bindings) == 4  # 每商品 2 活动 Variant 恰一条
+            projections.append((intents, versions, bindings))
+            # 重放：already_migrated 同 run_id（guard MATCHING_RUN 验证 Hero 三表）。
+            assert main(
+                argv,
+                registrar=_migration_registrar(
+                    executor_factory=default_migration_executor_factory()
+                ),
+            ) == EXIT_OK
+            replay = _stdout_json(capsys)
+            assert replay["status"] == "already_migrated"
+            assert replay["run_id"] == payload["run_id"]
+            assert _hero_projections(db_path) == projections[-1]
+        assert projections[0] == projections[1]

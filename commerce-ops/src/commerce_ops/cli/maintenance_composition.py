@@ -632,6 +632,13 @@ def _build_target_executor(paths: Any) -> MigrationTargetExecutor:
         # S7-04f Gallery seed：逐商品把迁移媒体登记为正式素材（media_asset_facts +
         # product_gallery_assets；register 冲突校验/幂等由仓库保证，不写媒体台账/审计）。
         gallery_repository=SQLiteProductGalleryRepository(database),
+        # S7-04k 初始主图 seed：默认生产组合**显式启用**——逐商品从确定性计划构造
+        # ``InitialHeroVersionIntent`` 并经既有 Product Apply UoW 原子提交为 READY
+        # Hero Version（每个活动 Variant 恰一条主图绑定；guard 按
+        # ``hero_seed_required=True`` 精确验证本 run Hero 三表派生行）。
+        # SQLiteProductApplyIntentRepository 提供 Hero intent 读取面（对账/重放
+        # 读回持久 intent），满足服务构造要求。
+        hero_seed_required=True,
     )
     return MigrationTargetExecutor(
         data_root=paths.real_data_root,
