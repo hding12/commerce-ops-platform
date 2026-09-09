@@ -8,8 +8,8 @@
 - 提供窄面、确定性的命令注册机制（``Registrar`` / ``Command``）与**默认生产注册
   组合**（``register_default_commands``）：把当前已实现的 ``backup`` /
   ``credential`` / ``deploy`` / ``migration`` / ``restore`` / ``system`` /
-  ``user`` 与 **``web``（S7-01v 起）** 八个叶命令接入默认 Registrar。不注册尚未
-  可生产运行的 ``worker`` 进程命令，也绝不创建 ``system enable-writes`` 叶。
+  ``user``、**``web``（S7-01v 起）** 与 **``worker``（S7-01af 起）** 九个叶命令接入
+  默认 Registrar；绝不创建 ``system enable-writes`` 叶。
   ``web`` 命令默认**不带任何 seams**：CSRF 由 ``cli.web.serve`` 在生产缺省下从
   secrets 根受控 CSRF 文件读取，Host allowlist / ``WEB_BIND`` 由分派从同一
   environ 解析（见 ``cli.web`` 契约面）；import/``--help``/``--version`` 零
@@ -200,7 +200,8 @@ class Registrar:
 
 #: 默认注册的冻结叶命令集（字典序；与 ``Registrar.commands`` 输出排序一致）。
 #: S7-01v 起含 ``web``（serve 进程叶；生产默认 CSRF/Host/Bind 设置见 ``cli.web``）；
-#: 不含尚未可生产运行的 ``worker`` 进程命令，也绝不注册 ``system enable-writes``。
+#: S7-01af 起含 ``worker``（``worker run`` 进程叶；注册零副作用，见 ``cli.worker``）。
+#: 绝不注册 ``system enable-writes``。
 DEFAULT_COMMAND_NAMES: tuple[str, ...] = (
     "backup",
     "credential",
@@ -210,6 +211,7 @@ DEFAULT_COMMAND_NAMES: tuple[str, ...] = (
     "system",
     "user",
     "web",
+    "worker",
 )
 
 
@@ -277,6 +279,10 @@ def register_default_commands(
       不加任何 seams——CSRF 由 ``serve`` 在生产缺省下读取 secrets 根受控文件，
       ``WEB_BIND`` / ``WEB_ALLOWED_HOSTS`` 由分派从同一 environ 解析；注册本身零
       副作用（env/文件/网络/数据根一律只在 serve 实际分派时解析）。
+    - ``worker``（S7-01af 默认生产组合）：注册 ``cli.worker`` 的 ``worker run`` 进程
+      叶，经冻结 ``worker_command()`` 接入（不复制任何 worker 逻辑）；注册零副作用——
+      env / 数据根 / 单实例锁 / 启动恢复 / 渠道组合只在 ``run`` 实际分派时解析，缺省
+      worker_factory 惰性路由到真实生产组合工厂（``cli.worker_composition``）。
 
     ``registrar`` 上已存在的同名命令会触发 ``DuplicateCommandError``（与各叶模块
     既有语义一致）。返回同一 ``registrar`` 便于链式调用。
@@ -303,6 +309,7 @@ def register_default_commands(
     from . import system as _system
     from . import user as _user
     from . import web as _web
+    from . import worker as _worker
 
     _system.register(registrar)
     _deploy.register_deploy(
@@ -331,6 +338,7 @@ def register_default_commands(
         service_kwarg="executor_factory",
     )
     _web.register(registrar)
+    registrar.register(_worker.worker_command())
     return registrar
 
 
@@ -425,8 +433,8 @@ def main(
 
     - ``argv``：显式参数（含程序名时请传入其后的部分）；``None`` 时取 ``sys.argv[1:]``。
     - ``registrar``：命令注册表；``None`` 时使用**默认生产注册组合**
-      （经 ``register_default_commands`` 接入 ``DEFAULT_COMMAND_NAMES`` 的八个
-      已实现叶命令——backup/credential/deploy/migration/restore/system/user/web；
+      （经 ``register_default_commands`` 接入 ``DEFAULT_COMMAND_NAMES`` 的九个
+      已实现叶命令——backup/credential/deploy/migration/restore/system/user/web/worker；
       见该函数）。
     - ``dispatch``：可选注入的分派函数，测试可借此绕过 ``Command`` 直接驱动错误面；
       ``None`` 时按解析出的命令分派到其 ``handler``。

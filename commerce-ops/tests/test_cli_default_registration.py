@@ -1,8 +1,8 @@
 """默认生产注册组合测试（S7-01f CLI registration）。
 
 覆盖：默认 ``main()`` 的 Registrar 只注册已实现的
-``credential / system / user / deploy / backup / restore / migration / web``
-八个叶命令（S7-01v 起含 ``web``；不注册 ``worker`` 进程命令，绝不注册
+``credential / system / user / deploy / backup / restore / migration / web / worker``
+九个叶命令（S7-01v 起含 ``web``、S7-01af 起含 ``worker``；绝不注册
 ``system enable-writes``）；帮助 / 版本零 env / 文件 / 网络副作用；命令上下文
 惰性构造（导入、帮助、根帮助不解析 env，只有实际执行叶命令才构造）；
 未接线服务 fail-closed（``dependency_unavailable`` → 3，零写运行态）；注入 fake
@@ -31,6 +31,7 @@ from commerce_ops.cli import Command, DuplicateCommandError, Registrar
 from commerce_ops.cli import bootstrap
 from commerce_ops.cli import credential as credential_cli
 from commerce_ops.cli import migration as migration_cli
+from commerce_ops.cli import worker as worker_cli
 from commerce_ops.cli.main import (
     DEFAULT_COMMAND_NAMES,
     main,
@@ -38,7 +39,7 @@ from commerce_ops.cli.main import (
 )
 from commerce_ops.cli.user import UserCommandContext
 
-FROZEN_COMMANDS = ("backup", "credential", "deploy", "migration", "restore", "system", "user", "web")
+FROZEN_COMMANDS = ("backup", "credential", "deploy", "migration", "restore", "system", "user", "web", "worker")
 
 _ENV_DATA_ROOT = "COMMERCE_OPS_DATA_ROOT"
 _ENV_SECRETS_ROOT = "COMMERCE_OPS_SECRETS_ROOT"
@@ -61,7 +62,7 @@ def _sentinel_env(root: Path) -> dict[str, str]:
 
 
 # --------------------------------------------------------------------------- #
-# 默认注册集合（不含 web/worker/enable-writes）
+# 默认注册集合（含 web/worker；不含 enable-writes）
 # --------------------------------------------------------------------------- #
 
 
@@ -73,9 +74,25 @@ def test_default_command_names_frozen() -> None:
 def test_register_default_commands_wires_exactly_frozen_set() -> None:
     registrar = register_default_commands(Registrar())
     assert [command.name for command in registrar.commands] == list(FROZEN_COMMANDS)
-    # S7-01v：web 已注册；worker 与 enable-writes 仍未接线
-    assert "worker" not in [command.name for command in registrar.commands]
+    # S7-01af：worker 进程叶已注册；enable-writes 叶绝不注册
+    assert "worker" in [command.name for command in registrar.commands]
     assert "enable-writes" not in [command.name for command in registrar.commands]
+
+
+def test_default_worker_binds_frozen_worker_command() -> None:
+    """默认组合注册 worker 经冻结 ``worker_command()`` 接入：handler 是
+    ``worker.dispatch`` 的 partial（worker_factory=None → 真实生产组合工厂），
+    configure 为 ``worker.configure``；``worker run --help`` 可达且零副作用。"""
+    registrar = register_default_commands(Registrar())
+    worker = {command.name: command for command in registrar.commands}["worker"]
+    assert worker.name == "worker"
+    assert worker.help == worker_cli.HELP
+    assert isinstance(worker.handler, functools.partial)
+    assert worker.handler.func is worker_cli.dispatch
+    assert worker.handler.keywords.get("worker_factory") is None
+    assert worker.configure is worker_cli.configure
+    # 命令面可达：worker run --help 退出 0，不解析 env/不触碰文件系统。
+    assert main(["worker", "run", "--help"]) == 0
 
 
 def test_register_default_commands_duplicate_conflict() -> None:
@@ -103,9 +120,9 @@ def test_default_root_help_lists_commands_and_no_forbidden(
     out = capsys.readouterr().out
     for name in FROZEN_COMMANDS:
         assert name in out
-    # web serve 已注册；尚未可生产运行的 worker 进程命令与 enable-writes 叶不出现。
+    # S7-01af：worker 进程叶已注册；enable-writes 叶绝不出现。
     assert "web" in out
-    assert "worker" not in out
+    assert "worker" in out
     assert "enable-writes" not in out
     assert "usage: commerce-ops" in out
 
