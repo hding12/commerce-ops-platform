@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-09-v2-s7-05b1-startup-revalidation-service",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-05b1-startup-revalidation-service",
+  "objective": "实现 S7-05B 单一 Application 启动授权复验服务及基础设施证据源：WRITE_ENABLED 启动时复验活动授权、bundle、当前 binding、final report 与实时健康，失败经既有状态+审计事务原子降级只读；入口层不得复制规则。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/system/write_authorization.py",
+    "commerce-ops/src/commerce_ops/application/system/__init__.py",
+    "commerce-ops/src/commerce_ops/infrastructure/system/**",
+    "commerce-ops/tests/test_write_authorization_startup_service.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_write_authorization_startup_service.py commerce-ops/tests/test_write_authorization_core.py commerce-ops/tests/test_sqlite_write_gate_repository.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增 Application 服务为唯一启动复验策略入口；只读状态零证据 IO/零写，WRITE_ENABLED 才复验。复用或抽取 S7-05A blocker 判定，不能复制两套报告/健康规则。",
+    "活动授权缺失/损坏、bundle 或 artifact 漂移、当前 binding 漂移、final report 失效、schema/integrity/foreign key/pending/needs_review/lock 任一失败都生成稳定 token，并经 SystemStateAuditRepository.replace_with_audit 原子降级 MAINTENANCE_READ_ONLY；降级持久化失败则抛错阻止服务启动，不伪称已降级。",
+    "有效同绑定授权保持 WRITE_ENABLED 且零写/零新审计；基础设施证据源只负责安全读取 bundle 和独立生成当前 binding，不承载降级策略。",
+    "测试覆盖成功、缺授权、关键漂移、降级事务失败；不读取正式数据或生产凭证。"
+  ]
+}

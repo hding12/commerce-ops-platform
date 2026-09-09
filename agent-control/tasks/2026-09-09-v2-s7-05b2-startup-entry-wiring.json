@@ -1,0 +1,36 @@
+{
+  "task_id": "2026-09-09-v2-s7-05b2-startup-entry-wiring",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-05b2-startup-entry-wiring",
+  "objective": "在 B1 合入后，把 Web/Worker 启动接到单一启动授权复验服务：open_runtime 后、任何业务服务构造/运行前调用；不在 CLI 复制报告、健康或降级规则。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/src/commerce_ops/cli/web.py",
+    "commerce-ops/src/commerce_ops/cli/worker.py",
+    "commerce-ops/tests/test_write_authorization_startup.py",
+    "commerce-ops/tests/test_cli_bootstrap.py",
+    "commerce-ops/tests/test_cli_worker_run.py",
+    "commerce-ops/tests/test_cli_web_serve.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_write_authorization_startup.py commerce-ops/tests/test_cli_bootstrap.py commerce-ops/tests/test_cli_worker_run.py commerce-ops/tests/test_cli_web_serve.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "每次 Web/Worker 启动在 open_runtime 后、业务服务构造/uvicorn/worker loop 前调用 B1 Application 服务；复验异常时启动失败，不能继续使用历史 WRITE_ENABLED。",
+    "CLI/bootstrap 仅负责依赖组合、当前 release repo_root 推导和调用 Application 服务，不出现 check_writable_authorization、健康 blocker 列表、降级状态构造等规则复制。",
+    "当前 release root 从复制后的 release 内模块路径确定，测试可注入；普通同绑定重启保持可写，首启/无授权保持只读，漂移启动后持久只读并有审计。",
+    "不改变现有 Web Intake/Channel 与 Worker 生产组合，定向测试全通过。"
+  ]
+}
