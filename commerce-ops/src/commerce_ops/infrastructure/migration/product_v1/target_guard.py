@@ -33,8 +33,9 @@
 - migration 11-13 运营域行（库存/成本/再分配/占用/渠道运营表；含 SKU 开户台账
   的缺失、额外、重复或字段漂移）与 migration 16 账号级渠道媒体上传运行态
   （``channel_media_uploads``）→ ``unknown_target_content``；migration 14
-  平台用户账号域（``users``）任意行同样 → ``unknown_target_content``（空表作为
-  受管结构接受）。
+  平台用户账号域（``users``）任意行、migration 17 写入授权运行态
+  （``write_authorization``，enable-writes 活动授权记录）任何行同样 →
+  ``unknown_target_content``（空表均作为受管结构接受）。
 - run 存在但 identity/items 与期望不一致、存在多个 run → ``run_identity_conflict``
   / ``run_items_conflict`` / ``multiple_runs``。
 - 损坏状态（行解码/证据 decode 失败、blob 内容与名字不符、残缺 staging/权威
@@ -127,7 +128,7 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
     {frozenset(), frozenset({"revisions"}), frozenset({"revisions", "intake"})}
 )
 
-#: schema_migrations 之外的期望业务表（迁移 1..16 完整固定词表，与当前权威
+#: schema_migrations 之外的期望业务表（迁移 1..17 完整固定词表，与当前权威
 #: migration 结果精确一致）：migration 7 的 ``intake_sessions``、migration 8
 #: 的三张初始主图表（``product_initial_hero_intents`` / ``hero_versions`` /
 #: ``hero_version_bindings``）、migration 9/10 的三张交互媒体表
@@ -136,7 +137,9 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
 #: S5 库存/成本/分配与 S6 渠道运营业务域表、migration 16 新增的账号级渠道
 #: 媒体上传记录（``channel_media_uploads``，S7-01g）见
 #: ``_OPERATIONAL_DOMAIN_TABLES``；migration 14 新增的平台用户账号域
-#: ``users`` 见 ``_ACCOUNT_DOMAIN_TABLES``。
+#: ``users`` 见 ``_ACCOUNT_DOMAIN_TABLES``；migration 17 新增的写入授权运行态
+#: （``write_authorization``，S7-05A enable-writes）见
+#: ``_AUTHORIZATION_DOMAIN_TABLES``。
 #: 它们都可被当前软件识别为合法 schema 表，但不得与离线迁移目标混用（行级
 #: 拒绝 reason 见各检查：交互运行态表零行 → unknown_rows；运营域表零行/归属
 #: 性 → unknown_target_content——SKU 开户台账行在 MATCHING_RUN 允许 run 自行
@@ -188,6 +191,8 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "users",
         # ---- migration 16 新增账号级渠道媒体上传运行态（S7-01g3）----
         "channel_media_uploads",
+        # ---- migration 17 新增写入授权运行态（S7-05A enable-writes）----
+        "write_authorization",
     }
 )
 
@@ -266,6 +271,16 @@ _OPERATIONAL_DOMAIN_TABLES: Final[tuple[str, ...]] = (
 #: fail-closed（与 ``_FOREIGN_OPERATIONAL_TABLES`` 相同的零行门禁语义；空表则
 #: 作为受管结构被识别，不误报 schema_mismatch）。
 _ACCOUNT_DOMAIN_TABLES: Final[tuple[str, ...]] = ("users",)
+
+#: migration 17 平台写入授权域（``write_authorization`` 单表，S7-05A）。V1 离线
+#: 迁移 run **永不写**；NEW_EMPTY 与 MATCHING_RUN 目标都必须**零行**——该表承载
+#: 的是 enable-writes 写入授权事实（单行 ``id=1`` CHECK 的活动授权记录，只有
+#: Admin 在 Stage 7 门禁全过后显式授权才会写入），任何授权行都意味着目标已执行
+#: 迁移期之后的写入授权/业务内容（等价文件侧未知内容），以稳定
+#: ``unknown_target_content``（ConfigurationError）fail-closed（与
+#: ``_FOREIGN_OPERATIONAL_TABLES`` / ``_ACCOUNT_DOMAIN_TABLES`` 相同的零行门禁
+#: 语义；空表则作为受管结构被识别，不误报 schema_mismatch）。
+_AUTHORIZATION_DOMAIN_TABLES: Final[tuple[str, ...]] = ("write_authorization",)
 
 #: SKU 开户自动行（migration 11）的冻结派生值：migration 11 在
 #: ``sku_assignments`` 的 INSERT 触发器与 v10→v11 backfill 中，为每个
@@ -825,11 +840,12 @@ class MigrationTargetSqliteFilesGuard:
             if int(row[0]) != 0:
                 _conflict(reason=R_UNKNOWN_ROWS, message="database rows exist without run evidence")
         # migration 11-13 运营业务域表（含 SKU 开户台账三表）与 migration 16
-        # 账号级渠道媒体上传运行态（``channel_media_uploads``）：NEW_EMPTY 目标
-        # 同样零行（无 run 即无 assignment，台账必空；媒体上传记录是迁移期之后
-        # 的渠道运行态内容）；任一新增行都以稳定 unknown_target_content
-        # fail-closed（这些域行存在即目标承载了迁移期之后的运营内容，等价文件
-        # 侧未知内容，与可归属表的 unknown_rows 区分）。
+        # 账号级渠道媒体上传运行态（``channel_media_uploads``）以及 migration 17
+        # 写入授权运行态（``write_authorization``）：NEW_EMPTY 目标同样零行
+        # （无 run 即无 assignment，台账必空；媒体上传/写入授权记录都是迁移期
+        # 之后的运行态内容）；任一新增行都以稳定 unknown_target_content
+        # fail-closed（这些域行存在即目标承载了迁移期之后的运营/授权内容，等价
+        # 文件侧未知内容，与可归属表的 unknown_rows 区分）。
         self._require_zero_operational_domain_rows(conn)
         # staging 顶层形状（受管组合 + intake 空桶）在任何 verdict 前一致 fail-closed。
         _require_managed_staging_shape(
@@ -880,10 +896,11 @@ class MigrationTargetSqliteFilesGuard:
         # sku_assignments 已确认全部属于 run），不能归属的台账行 →
         # unknown_target_content fail-closed。
         self._require_inventory_ledger_rows(conn)
-        # MATCHING_RUN 续跑目标同样零其余运营/渠道运行态域行（migration 11-13
+        # MATCHING_RUN 续跑目标同样零其余运营/渠道/授权运行态域行（migration 11-13
         # 成本/对账/再分配/占用 + 渠道账号/分配/价格/Listing/snapshot/计划/
-        # Submission/Job + migration 16 账号级渠道媒体上传记录）：即使 run
-        # evidence 完全匹配也必须拒绝（unknown_target_content）。
+        # Submission/Job + migration 16 账号级渠道媒体上传记录 + migration 17
+        # 写入授权记录）：即使 run evidence 完全匹配也必须拒绝
+        # （unknown_target_content）。
         self._require_no_foreign_operational_rows(conn)
 
     def _require_no_intake_rows(self, conn: sqlite3.Connection) -> None:
@@ -929,6 +946,10 @@ class MigrationTargetSqliteFilesGuard:
         # migration 14 平台用户账号域同样必须零行（NEW_EMPTY 目标不得携带任何
         # 身份/账号事实；无 run 即无账号创建路径，空表是受管结构的合法默认）。
         self._require_zero_account_domain_rows(conn)
+        # migration 17 写入授权域同样必须零行（NEW_EMPTY 目标不得携带任何
+        # enable-writes 活动授权事实；授权只能由迁移期后的 Admin 显式执行，
+        # 空表是受管结构的合法默认）。
+        self._require_zero_authorization_domain_rows(conn)
 
     def _require_zero_account_domain_rows(self, conn: sqlite3.Connection) -> None:
         """NEW_EMPTY/MATCHING_RUN 共用：migration 14 ``users`` 表必须零行。
@@ -944,6 +965,25 @@ class MigrationTargetSqliteFilesGuard:
                 _configuration(
                     reason=R_UNKNOWN_TARGET_CONTENT,
                     message="account rows must not mix with an offline migration target",
+                )
+
+    def _require_zero_authorization_domain_rows(self, conn: sqlite3.Connection) -> None:
+        """NEW_EMPTY/MATCHING_RUN 共用：migration 17 ``write_authorization`` 表
+        必须零行。
+
+        V1 迁移 run 永不写写入授权域；``write_authorization`` 是单行
+        （``id=1`` CHECK）的 enable-writes 活动授权记录——出现任意授权行即目标
+        承载了迁移期之后的写入授权事实（等价文件侧未知内容），以稳定
+        ConfigurationError reason ``unknown_target_content`` fail-closed（空表
+        作为受管结构被识别，不误报 schema_mismatch）。把该表纳入 guard 精确表集
+        只放宽结构识别，**不**放宽非空目标保护。
+        """
+        for table in _AUTHORIZATION_DOMAIN_TABLES:
+            row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+            if int(row[0]) != 0:
+                _configuration(
+                    reason=R_UNKNOWN_TARGET_CONTENT,
+                    message="authorization rows must not mix with an offline migration target",
                 )
 
     def _require_inventory_ledger_rows(self, conn: sqlite3.Connection) -> None:
@@ -1062,12 +1102,13 @@ class MigrationTargetSqliteFilesGuard:
                 _reject("an inventory operation is not this run's auto-open row")
 
     def _require_no_foreign_operational_rows(self, conn: sqlite3.Connection) -> None:
-        """MATCHING_RUN：V1 迁移 run 永不写的其余运营/渠道运行态域表必须零行。
+        """MATCHING_RUN：V1 迁移 run 永不写的其余运营/渠道/授权运行态域表必须零行。
 
         覆盖 migration 11-13 成本/对账/再分配/占用与渠道账号/分配/价格/Listing/
-        snapshot/计划/Submission/Job 域，以及 migration 16 新增的账号级渠道
-        媒体上传记录（``channel_media_uploads``）；任一新增行都以稳定
-        ConfigurationError reason ``unknown_target_content`` fail-closed。
+        snapshot/计划/Submission/Job 域，migration 16 新增的账号级渠道媒体上传
+        记录（``channel_media_uploads``）以及 migration 17 新增的写入授权记录
+        （``write_authorization``）；任一新增行都以稳定 ConfigurationError reason
+        ``unknown_target_content`` fail-closed。
         """
         for table in _FOREIGN_OPERATIONAL_TABLES:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
@@ -1079,6 +1120,10 @@ class MigrationTargetSqliteFilesGuard:
         # MATCHING_RUN 续跑目标同样零用户账号行（migration 14）：即使 run evidence
         # 完全匹配，出现任意用户行也必须拒绝（unknown_target_content）。
         self._require_zero_account_domain_rows(conn)
+        # MATCHING_RUN 续跑目标同样零写入授权行（migration 17）：即使 run evidence
+        # 完全匹配，出现任意 enable-writes 活动授权记录也必须拒绝
+        # （unknown_target_content）。
+        self._require_zero_authorization_domain_rows(conn)
 
     @staticmethod
     def _require_zero_rows(
