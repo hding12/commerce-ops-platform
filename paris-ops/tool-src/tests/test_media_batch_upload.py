@@ -18,6 +18,14 @@ from paris_ops.clients.pim_bff import PimBffClient, _mime_from_ext
 # ── Fixtures ─────────────────────────────────────────────────────────
 
 
+def _fake_bff_client() -> PimBffClient:
+    """显式构造带无效 fake base_url/api_key 的 PimBffClient。
+
+    不用真实 store 名、不触发旧 store/env 凭据解析（不读任何 workspace/secrets）。
+    """
+    return PimBffClient(base_url="https://bff.example.test", api_key="fake-bff-apikey")
+
+
 def _make_images(count: int, prefix: str = "img") -> list[Path]:
     """Create temporary image files with varied sizes."""
     tmpdir = Path(tempfile.mkdtemp())
@@ -677,7 +685,7 @@ class TestPimBffClientBatch(unittest.TestCase):
 
     def test_upload_temp_medias_called_with_mime(self) -> None:
         """upload_temp_medias passes correct MIME types."""
-        client = PimBffClient("mingzhao", seller_id="123")
+        client = _fake_bff_client()
         client._token = "fake-token"
 
         # Mock the http client
@@ -706,7 +714,7 @@ class TestPimBffClientBatch(unittest.TestCase):
 
     def test_upload_temp_media_delegates(self) -> None:
         """Single-file upload_temp_media delegates to upload_temp_medias."""
-        client = PimBffClient("mingzhao", seller_id="123")
+        client = _fake_bff_client()
         client._token = "fake-token"
 
         mock_http = MagicMock()
@@ -727,7 +735,7 @@ class TestPimBffClientBatch(unittest.TestCase):
 
     def test_upload_temp_medias_multiple_files(self) -> None:
         """Batch upload builds multipart with multiple file parts."""
-        client = PimBffClient("mingzhao", seller_id="123")
+        client = _fake_bff_client()
         client._token = "fake-token"
 
         mock_http = MagicMock()

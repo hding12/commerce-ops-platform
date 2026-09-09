@@ -6,8 +6,8 @@
   （参数名/顺序/默认值/返回 ``ApiResult`` 一致），协议仍是 runtime_checkable
   Protocol，不携带任何实例属性/构造逻辑；
 - 真实 ``PimBffClient``（显式注入构造，不触发旧 store 凭据解析）结构上满足
-  ``BffClient``；实现三个方法面的鸭子对象满足，缺 ``upload_temp_media`` 的
-  鸭子对象不满足；
+  ``BffClient``；实现现行全部五个方法面的鸭子对象满足，缺 ``upload_temp_media``
+  或任一认证注入方法（``set_token`` / ``set_seller_id``）的鸭子对象不满足；
 - ``ParisSession`` 保持不可变结构（``public`` 必选、``bff`` 可选、无凭据字段），
   模块导入零 env/文件副作用、不构造 client。
 
@@ -29,8 +29,8 @@ def _explicit_pim_client() -> PimBffClient:
     return PimBffClient(base_url="https://bff.example.test", api_key="fake-bff-apikey")
 
 
-class _DuckBffWithUpload:
-    """实现 BffClient 全部三个方法面的鸭子对象（结构符合）。"""
+class _DuckBffCompliant:
+    """实现现行 BffClient 全部五个方法面的鸭子对象（结构符合）。"""
 
     def patch_product(self, product_id: str, payload: dict) -> ApiResult:
         raise AssertionError("no network expected")  # pragma: no cover
@@ -41,14 +41,58 @@ class _DuckBffWithUpload:
     def upload_temp_media(self, image_data: bytes, filename: str = "image.jpg") -> ApiResult:
         raise AssertionError("no network expected")  # pragma: no cover
 
+    def set_token(self, token: str) -> None:
+        raise AssertionError("no network expected")  # pragma: no cover
 
-class _DuckBffWithoutUpload:
-    """只实现旧方法面（缺 upload_temp_media）：不再满足扩展后的 BffClient。"""
+    def set_seller_id(self, seller_id: str) -> None:
+        raise AssertionError("no network expected")  # pragma: no cover
+
+
+class _DuckBffMissingSetToken:
+    """缺认证注入方法 ``set_token``（其余四方法面齐全）：不满足 BffClient。"""
 
     def patch_product(self, product_id: str, payload: dict) -> ApiResult:
         raise AssertionError("no network expected")  # pragma: no cover
 
     def search_products(self, params: dict[str, str] | None = None) -> ApiResult:
+        raise AssertionError("no network expected")  # pragma: no cover
+
+    def upload_temp_media(self, image_data: bytes, filename: str = "image.jpg") -> ApiResult:
+        raise AssertionError("no network expected")  # pragma: no cover
+
+    def set_seller_id(self, seller_id: str) -> None:
+        raise AssertionError("no network expected")  # pragma: no cover
+
+
+class _DuckBffMissingSetSellerId:
+    """缺认证注入方法 ``set_seller_id``（其余四方法面齐全）：不满足 BffClient。"""
+
+    def patch_product(self, product_id: str, payload: dict) -> ApiResult:
+        raise AssertionError("no network expected")  # pragma: no cover
+
+    def search_products(self, params: dict[str, str] | None = None) -> ApiResult:
+        raise AssertionError("no network expected")  # pragma: no cover
+
+    def upload_temp_media(self, image_data: bytes, filename: str = "image.jpg") -> ApiResult:
+        raise AssertionError("no network expected")  # pragma: no cover
+
+    def set_token(self, token: str) -> None:
+        raise AssertionError("no network expected")  # pragma: no cover
+
+
+class _DuckBffWithoutUpload:
+    """只实现部分方法面（缺 upload_temp_media）：不再满足扩展后的 BffClient。"""
+
+    def patch_product(self, product_id: str, payload: dict) -> ApiResult:
+        raise AssertionError("no network expected")  # pragma: no cover
+
+    def search_products(self, params: dict[str, str] | None = None) -> ApiResult:
+        raise AssertionError("no network expected")  # pragma: no cover
+
+    def set_token(self, token: str) -> None:
+        raise AssertionError("no network expected")  # pragma: no cover
+
+    def set_seller_id(self, seller_id: str) -> None:
         raise AssertionError("no network expected")  # pragma: no cover
 
 
@@ -114,7 +158,13 @@ def test_bff_client_is_runtime_checkable_method_only_protocol() -> None:
     assert BffClient._is_runtime_protocol is True
     assert BffClient._is_protocol is True
     assert BffClient.__annotations__ == {}  # 没有协议数据属性
-    for name in ("patch_product", "search_products", "upload_temp_media"):
+    for name in (
+        "patch_product",
+        "search_products",
+        "upload_temp_media",
+        "set_token",
+        "set_seller_id",
+    ):
         assert callable(getattr(BffClient, name))
 
 
@@ -136,13 +186,23 @@ def test_real_pim_bff_client_satisfies_bff_client_protocol() -> None:
     assert isinstance(client, BffClient)
 
 
-def test_duck_bff_with_upload_satisfies_protocol() -> None:
-    """实现全部方法面的鸭子对象满足协议（同接口 fake 可注入 ParisSession）。"""
-    assert isinstance(_DuckBffWithUpload(), BffClient)
+def test_duck_bff_compliant_satisfies_protocol() -> None:
+    """实现现行全部五方法面的鸭子对象满足协议（同接口 fake 可注入 ParisSession）。"""
+    assert isinstance(_DuckBffCompliant(), BffClient)
+
+
+def test_duck_bff_missing_set_token_does_not_satisfy_protocol() -> None:
+    """缺认证注入方法 ``set_token`` 的鸭子对象不满足 BffClient。"""
+    assert not isinstance(_DuckBffMissingSetToken(), BffClient)
+
+
+def test_duck_bff_missing_set_seller_id_does_not_satisfy_protocol() -> None:
+    """缺认证注入方法 ``set_seller_id`` 的鸭子对象不满足 BffClient。"""
+    assert not isinstance(_DuckBffMissingSetSellerId(), BffClient)
 
 
 def test_duck_bff_without_upload_does_not_satisfy_protocol() -> None:
-    """缺 ``upload_temp_media`` 的旧鸭子对象不再满足 BffClient（媒体能力必需）。"""
+    """缺 ``upload_temp_media`` 的鸭子对象不满足 BffClient（媒体能力必需）。"""
     assert not isinstance(_DuckBffWithoutUpload(), BffClient)
 
 
