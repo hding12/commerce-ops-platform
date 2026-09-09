@@ -66,7 +66,19 @@ Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标�
   finalize_product_success``（Revision metadata + 全量 SKU + 完成 Audit +
   completed journal 原子，绝无半 Product）。其中逐商品首次 Apply **无条件调用**
   ``ProductApplyPreconditionChecker.check``（必选依赖，构造即校验）；完成后再次
-  复核源商品快照，再以 ``product_number`` + Product/manifest hash + canonical
+  复核源商品快照。
+- **Gallery seed（S7-04f）**：注入 ``ProductGalleryRepository`` 时（默认生产
+  组合始终注入），在逐商品 Product Apply 完成后、item evidence 完成前，把该商品
+  ``MediaConversionPlan`` 的全部媒体以 mapping ``media_metadata`` + 源 basename
+  （relative_path 末段）确定性构造 ``ProductGalleryAsset`` 并经其 ``register``
+  冲突校验登记（media_asset_facts + product_gallery_assets 两表，无
+  media_mutations/审计新增，绝不绕过既有 canonical 幂等/冲突语义）。任一计划媒体
+  缺完整 mapping 事实（未知 metadata / decode_failed / 缺格式或尺寸）在**任何目标
+  写前**整体 fail-closed；seed 冲突（同 (product_key, sha256) 事实漂移）受控标
+  item needs_review；存储级异常按崩溃语义续跑经对账收敛。素材 ``created_at`` 取
+  item evidence 的持久时间锚（同 run 重试/续跑 canonical 一致、幂等收敛），时间
+  不进入 run 身份或业务快照（双目标规范化业务快照仍一致）。随后再以
+  ``product_number`` + Product/manifest hash + canonical
   稳定业务 ``SkuAllocationResult`` 分配指纹（不含 assigned_at 运行时时间）完成
   item evidence。
 - **续跑/对账**：run evidence 崩溃后非空目标只有在证据 intent、来源三哈希、
@@ -88,14 +100,15 @@ Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标�
   媒体正文、SKU basis、异常 repr 或秘密值。
 
 本模块只用 Python 标准库 + 既有 Application 合同（contracts/conversion/
-run_evidence/source_inventory/source_payload/product/mutation/audit/system 的
-Port 与纯 DTO）与 ``ProductCoreRevisionAdapter`` 纯内存快照 codec；不读取环境
-变量、不读路径、不做 IO（除经注入 Port）。新增导出须 Codex 审核。
+run_evidence/source_inventory/source_payload/product/mutation/audit/system/
+media.assets 的 Port 与纯 DTO）与 ``ProductCoreRevisionAdapter`` 纯内存快照 codec；
+不读取环境变量、不读路径、不做 IO（除经注入 Port）。新增导出须 Codex 审核。
 """
 
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
@@ -185,6 +198,10 @@ from .run_evidence import (
     MigrationRunStatus,
 )
 from .source_payload import SourceProductPayload, read_product_payload
+from commerce_ops.application.media.assets import (
+    ProductGalleryAsset,
+    ProductGalleryRepository,
+)
 
 # ---------------------------------------------------------------------------
 # 固定 identity domain（与 S2-04B ``conversion._ID_DOMAIN`` 同一 v2 域前缀）
@@ -207,12 +224,17 @@ R_INTERNAL_INVARIANT = "internal_invariant"
 #: S7-04 整树声明作用域稳定 reason（与统一编排入口同一受控 token）。
 R_ATTRIBUTE_RULE_OUT_OF_TREE = "attribute_rule_out_of_tree"
 R_MEDIA_METADATA_OUT_OF_TREE = "media_metadata_out_of_tree"
+#: S7-04f Gallery seed：任一计划媒体缺完整 mapping 事实（未知 metadata /
+#: decode_failed / 缺格式或尺寸）→ 任何目标写前整体 fail-closed。
+R_GALLERY_METADATA_MISSING = "gallery_metadata_missing"
 
 #: 受控 needs_review reason token（evidence 的受控自由文本；非完成结果侧）。
 ITEM_REASON_SOURCE_DRIFT = "source_drift"
 ITEM_REASON_APPLY_CONFLICT = "apply_conflict"
 ITEM_REASON_EVIDENCE_MISMATCH = "evidence_mismatch"
 ITEM_REASON_JOURNAL_NEEDS_REVIEW = "journal_needs_review"
+#: S7-04f Gallery seed 冲突（同 (product_key, sha256) 既有行事实漂移）。
+ITEM_REASON_GALLERY_CONFLICT = "gallery_conflict"
 RUN_REASON_ITEM_NEEDS_REVIEW = "item_needs_review"
 RUN_REASON_SOURCE_DRIFT = "source_tree_drift"
 
@@ -1026,6 +1048,111 @@ def resolve_payload_media_content(
 
 
 # ---------------------------------------------------------------------------
+# Gallery seed（S7-04f）：媒体事实 + 源 basename → ProductGalleryAsset
+# ---------------------------------------------------------------------------
+
+
+def _gallery_basename(relative_path: str) -> str:
+    """源媒体相对路径（POSIX ``media/`` 内）→ 单段 basename（末段）。"""
+    return relative_path.rsplit("/", 1)[-1]
+
+
+def build_gallery_seed_assets(
+    *,
+    product_key: object,
+    media_plan: object,
+    source_snapshot: object,
+    media_metadata: object,
+    created_by: object,
+    created_at: object,
+) -> tuple[ProductGalleryAsset, ...]:
+    """确定性构造本商品全部计划媒体（``MediaConversionPlan.assets``）的
+    Product Gallery 素材事实（S7-04f gallery seed；纯内存、零 IO、零时钟）。
+
+    - 每个媒体以 mapping ``media_metadata``（按 sha256：image_format/width/
+      height，且非 ``decode_failed``）+ 源快照条目（同相对路径的 size/内容 sha）
+      + 源 basename（relative_path 末段）形成 ``ProductGalleryAsset``；顺序 =
+      ``MediaConversionPlan.assets`` 稳定升序（确定性、跨目标一致）。
+    - 任一计划媒体缺完整 metadata（无 fact / ``decode_failed`` / 缺格式或任一
+      尺寸），或源条目缺失/哈希不一致/大小为 0 → 稳定 ``InvalidArgumentError``
+      （details 只带 field/reason/count，不回显 sha/正文）；调用方必须在任何
+      目标写之前 fail-closed。basename/格式/尺寸/时间等剩余规则由
+      ``ProductGalleryAsset`` 构造期校验（同一规则源，无第二套实现）。
+    - ``created_by``/``created_at`` 由调用方显式提供；调用方取既有 item
+      evidence 的持久 ``created_at`` 作时间锚（同 run 重试/续跑 canonical
+      一致 → register 幂等收敛）。
+    """
+    key = _clean_identity(product_key, field="product_key")
+    if not isinstance(media_plan, MediaConversionPlan):
+        _raise_invalid(field="media_plan", reason=REASON_INVALID_TYPE)
+    if not isinstance(source_snapshot, SourceProductSnapshot):
+        _raise_invalid(field="source_snapshot", reason=REASON_INVALID_TYPE)
+    if isinstance(media_metadata, (str, bytes)) or not isinstance(
+        media_metadata, Sequence
+    ):
+        _raise_invalid(field="media_metadata", reason=REASON_INVALID_TYPE)
+    entries_by_path = {
+        entry.relative_path: entry for entry in source_snapshot.media_entries
+    }
+    facts_by_sha: dict[str, MediaMetadataFact] = {}
+    for fact in media_metadata:
+        if type(fact) is not MediaMetadataFact:
+            _raise_invalid(field="media_metadata", reason=REASON_INVALID_TYPE)
+        facts_by_sha[fact.sha256] = fact
+    missing = 0
+    for asset in media_plan.assets:
+        entry = entries_by_path.get(asset.relative_path)
+        fact = facts_by_sha.get(asset.sha256)
+        complete = (
+            entry is not None
+            and entry.sha256 == asset.sha256
+            and entry.size >= 1
+            and fact is not None
+            and not fact.decode_failed
+            and fact.image_format is not None
+            and fact.width is not None
+            and fact.height is not None
+        )
+        if not complete:
+            missing += 1
+    if missing:
+        raise InvalidArgumentError(
+            "every migrated media must carry complete gallery metadata in the"
+            " request mapping",
+            details={
+                "field": "media_metadata",
+                "reason": R_GALLERY_METADATA_MISSING,
+                "count": missing,
+            },
+        )
+    owner = _clean_identity(created_by, field="created_by")
+    assets: list[ProductGalleryAsset] = []
+    for asset in media_plan.assets:
+        entry = entries_by_path[asset.relative_path]
+        fact = facts_by_sha[asset.sha256]
+        assert entry.sha256 == asset.sha256 and entry.size >= 1 and fact is not None
+        assert (
+            fact.image_format is not None
+            and fact.width is not None
+            and fact.height is not None
+        )
+        assets.append(
+            ProductGalleryAsset(
+                product_key=key,
+                sha256=asset.sha256,
+                basename=_gallery_basename(asset.relative_path),
+                image_format=fact.image_format,
+                width=fact.width,
+                height=fact.height,
+                byte_size=entry.size,
+                created_by=owner,
+                created_at=created_at,
+            )
+        )
+    return tuple(assets)
+
+
+# ---------------------------------------------------------------------------
 # 整树声明作用域（S7-04）：并集校验 + 逐商品确定性收敛
 # ---------------------------------------------------------------------------
 
@@ -1175,6 +1302,7 @@ class ProductV1MigrationApplyService:
         "_system_state_repository",
         "_precondition_checker",
         "_clock",
+        "_gallery_repository",
         "_revision_adapter",
     )
 
@@ -1197,6 +1325,7 @@ class ProductV1MigrationApplyService:
         system_state_repository: SystemStateRepository,
         precondition_checker: ProductApplyPreconditionChecker,
         clock: MutationClock | None = None,
+        gallery_repository: Any | None = None,
     ) -> None:
         self._require(evidence_repository, MigrationEvidenceRepository, "evidence_repository")
         self._require(journal_repository, MutationJournalRepository, "journal_repository")
@@ -1214,6 +1343,16 @@ class ProductV1MigrationApplyService:
         self._require(system_state_repository, SystemStateRepository, "system_state_repository")
         # ProductApplyPreconditionChecker 是必选依赖：逐商品首次 Apply 无条件调用。
         self._require(precondition_checker, ProductApplyPreconditionChecker, "precondition_checker")
+        # S7-04f Gallery seed 为可选注入：提供 ProductGalleryRepository 时逐商品
+        # 在 Product Apply 完成后登记全部计划媒体素材（mapping media_metadata +
+        # 源 basename）；缺省（None）保持既有无 Gallery 语义（迁移仍写 Blob/Revision）。
+        if gallery_repository is not None and not isinstance(
+            gallery_repository, ProductGalleryRepository
+        ):
+            raise InvalidArgumentError(
+                "service requires a gallery repository dependency",
+                details={"field": "gallery_repository", "reason": REASON_INVALID_TYPE},
+            )
         self._evidence_repository = evidence_repository
         self._journal_repository = journal_repository
         self._intent_repository = intent_repository
@@ -1230,6 +1369,7 @@ class ProductV1MigrationApplyService:
         self._system_state_repository = system_state_repository
         self._precondition_checker = precondition_checker
         self._clock = clock
+        self._gallery_repository = gallery_repository
         self._revision_adapter = ProductCoreRevisionAdapter(snapshot_repository)
 
     @staticmethod
@@ -1487,8 +1627,9 @@ class ProductV1MigrationApplyService:
         outcome: _ConversionOutcome,
         report: MigrationReport,
     ) -> _PlannedApply:
-        """把 READY outcome 展开为计划（身份/指纹/Revision snapshot/artifact）。"""
-        del request, report
+        """把 READY outcome 展开为计划（身份/指纹/Revision snapshot/artifact；
+        Gallery seed 接线时做计划期媒体 metadata 完整性校验，见 docstring）。"""
+        del report
         key = outcome.product_key
         result = outcome.report
         if result.status is not ConversionStatus.READY:
@@ -1516,6 +1657,19 @@ class ProductV1MigrationApplyService:
         )
         revision = self._revision_adapter.make_snapshot(result.product, revision_id)
         artifact = self._snapshot_repository.plan(revision)
+        if self._gallery_repository is not None:
+            # S7-04f Gallery seed 接线时：任一计划媒体缺完整 mapping 事实（未知
+            # metadata / decode_failed / 缺格式或尺寸 / 源条目大小为 0）必须在任何
+            # 目标写之前整体 fail-closed（确定性；构造产物不持久，created_at 仅作
+            # 校验锚，正式登记以 item evidence 持久时间为锚）。
+            build_gallery_seed_assets(
+                product_key=key,
+                media_plan=result.media_plan,
+                source_snapshot=source_snapshot,
+                media_metadata=request.media_metadata,
+                created_by=request.context.actor,
+                created_at=self._clock_now(),
+            )
         return _PlannedApply(
             product_key=key,
             source_sha256=source_snapshot.source_sha256,
@@ -1663,6 +1817,7 @@ class ProductV1MigrationApplyService:
         try:
             self._apply_product_chain(request, plan)
             self._recheck_source_product(report, plan)
+            self._seed_product_gallery(request, plan, item)
         except _ProductReview as review:
             self._mark_item_review(item, plan, review.reason)
             return
@@ -1723,6 +1878,57 @@ class ProductV1MigrationApplyService:
         expected = plan.source_snapshot
         if expected is not None:
             self._read_payload_verified(report.source_products_root, expected)
+
+    def _seed_product_gallery(
+        self,
+        request: OfflineMigrationRequest,
+        plan: _PlannedApply,
+        item: MigrationProductEvidence,
+    ) -> None:
+        """Product Apply 完成后、item evidence 完成前，确定性登记本商品全部计划
+        媒体的 Product Gallery 素材（S7-04f gallery seed）。
+
+        - 素材事实 = mapping ``media_metadata`` + 源 basename（``MediaConversionPlan``
+          assets 稳定顺序；缺失 metadata 已在计划期零写 fail-closed）；经注入
+          ``ProductGalleryRepository.register`` 的 canonical 幂等/冲突校验登记
+          （media_asset_facts + product_gallery_assets 两表；不写 media_mutations/
+          审计，不绕过冲突校验）。
+        - ``created_by`` = 请求 actor；``created_at`` = 既有 item evidence 的持久
+          ``created_at``（同 run 重试/续跑构造一致 → register canonical 幂等收敛）。
+        - register 冲突（同 (product_key, sha256) 既有行事实漂移）→ 受控
+          ``_ReviewableApplyFailure``（ITEM_REASON_GALLERY_CONFLICT）；存储级/
+          契约级异常原样上抛（崩溃语义，续跑经对账路径收敛）。
+        """
+        if self._gallery_repository is None:
+            return
+        assert plan.outcome.media_plan is not None
+        if not plan.outcome.media_plan.assets:
+            return
+        created_at = item.created_at
+        if not isinstance(created_at, datetime):
+            raise InvalidStateError(
+                "product evidence must carry a created_at for the gallery seed",
+                details={"reason": R_INTERNAL_INVARIANT},
+            )
+        assets = build_gallery_seed_assets(
+            product_key=plan.product_key,
+            media_plan=plan.outcome.media_plan,
+            source_snapshot=plan.source_snapshot,
+            media_metadata=request.media_metadata,
+            created_by=request.context.actor,
+            created_at=created_at,
+        )
+        for asset in assets:
+            try:
+                stored = self._gallery_repository.register(asset)
+            except ConflictError:
+                # 既有 (product_key, sha256) 行事实漂移：确定性冲突 → 受控 needs_review。
+                raise _ReviewableApplyFailure(ITEM_REASON_GALLERY_CONFLICT) from None
+            if not isinstance(stored, ProductGalleryAsset) or stored != asset:
+                raise InvalidStateError(
+                    "the gallery repository did not confirm the seeded asset",
+                    details={"reason": "gallery_register_mismatch"},
+                )
 
     def _product_context(self, request: OfflineMigrationRequest, plan: _PlannedApply) -> ExecutionContext:
         """逐商品 ExecutionContext（继承 actor/source/capabilities/request_id；
@@ -1940,6 +2146,7 @@ class ProductV1MigrationApplyService:
         needs_review，绝不伪造 completed。"""
         try:
             self._run_completed_apply_checks(request, plan, item)
+            self._seed_product_gallery(request, plan, item)
             allocation = self._require_allocation(plan)
             completed = self._evidence_repository.mark_item_completed(
                 item.run_id,
@@ -1959,6 +2166,9 @@ class ProductV1MigrationApplyService:
         except _VerifyMismatch:
             # 受控 needs_review：pending item 不允许伪造 completed。
             self._mark_item_review(item, plan, ITEM_REASON_EVIDENCE_MISMATCH)
+        except _ReviewableApplyFailure as failure:
+            # Gallery seed 冲突等确定性受控失败：pending item 不允许伪造 completed。
+            self._mark_item_review(item, plan, failure.reason)
 
     def _mark_item_review(
         self, item: MigrationProductEvidence, plan: _PlannedApply, reason: str

@@ -25,7 +25,10 @@
     ``ProductV1MigrationApplyService``——真实 target guard、目标专用全局写锁、
     journal/UoW、Revision 文件、media Blob、SKU registry（真实 fail-closed 写门
     禁适配）、审计、持久系统状态与新空引导 bootstrapper，schema 初始化只遵循既有
-    迁移服务允许的新空引导，**不复制迁移领域逻辑**；
+    迁移服务允许的新空引导，**不复制迁移领域逻辑**；media Blob 之外另注入
+    ``SQLiteProductGalleryRepository``（S7-04f Gallery seed：逐商品把迁移媒体经
+    register 冲突校验登记为正式素材——mapping media_metadata + 源 basename，不写
+    媒体台账/审计、不绕过 Gallery 冲突语义）；
     ``ProductApplyPreconditionChecker`` 由真实 ``MigrationTargetReadOnlyPreconditionChecker``
     满足（逐商品首次 Apply 复核同一目标持久 ``SystemRuntimeMode`` 仍为
     ``MAINTENANCE_READ_ONLY``，source/latest/计划约束由既有迁移内核核验），绝不
@@ -592,6 +595,9 @@ def _build_target_executor(paths: Any) -> MigrationTargetExecutor:
         SQLiteProductApplyIntentRepository,
         SQLiteSkuRegistryRepository,
     )
+    from commerce_ops.infrastructure.sqlite.gallery_repository import (
+        SQLiteProductGalleryRepository,
+    )
     from commerce_ops.infrastructure.sqlite.repositories import (
         SQLiteMutationJournalRepository,
         SQLiteRevisionMetadataRepository,
@@ -623,6 +629,9 @@ def _build_target_executor(paths: Any) -> MigrationTargetExecutor:
         precondition_checker=MigrationTargetReadOnlyPreconditionChecker(
             system_state_repository
         ),
+        # S7-04f Gallery seed：逐商品把迁移媒体登记为正式素材（media_asset_facts +
+        # product_gallery_assets；register 冲突校验/幂等由仓库保证，不写媒体台账/审计）。
+        gallery_repository=SQLiteProductGalleryRepository(database),
     )
     return MigrationTargetExecutor(
         data_root=paths.real_data_root,

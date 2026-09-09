@@ -1144,3 +1144,72 @@ class TestMigrationRealStackCli:
         replay = _stdout_json(capsys)
         assert replay["status"] == "already_migrated"
         assert replay["run_id"] == first["run_id"]
+
+# ---------------------------------------------------------------------------
+# S7-04f：默认生产组合（maintenance_composition）真实 apply 写入 Gallery seed
+# ---------------------------------------------------------------------------
+
+
+def _gallery_projections(db_path: str) -> tuple[list[tuple], list[tuple]]:
+    import sqlite3
+
+    conn = sqlite3.connect(db_path, autocommit=True)
+    try:
+        facts = [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT sha256, image_format, width, height, byte_size"
+                " FROM media_asset_facts ORDER BY sha256"
+            )
+        ]
+        associations = [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT product_key, sha256, basename, image_format, width, height,"
+                " byte_size, created_by FROM product_gallery_assets AS g"
+                " JOIN media_asset_facts AS f USING (sha256)"
+                " ORDER BY product_key, sha256"
+            )
+        ]
+    finally:
+        conn.close()
+    return facts, associations
+
+
+class TestMigrationGallerySeedCli:
+    def test_default_composition_seeds_gallery_identically_across_targets(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """默认生产组合：两个独立目标真实 apply 后每个源媒体 SHA 均有全局
+        media_asset_facts + 对应 product_gallery_assets，两目标 Gallery 行投影
+        （时间列外）一致（确定性）。"""
+        from commerce_ops.cli.maintenance_composition import (
+            default_migration_executor_factory,
+        )
+
+        base = _real(tmp_path)
+        source = _write_synthetic_source(base)
+        mapping_path = _write_mapping(base)
+        projections: list[tuple[list[tuple], list[tuple]]] = []
+        for target in (base / "gallery-t1", base / "gallery-t2"):
+            argv = [
+                "migration", "apply",
+                "--source-products-root", str(source),
+                "--target-data-root", str(target),
+                "--mapping-file", str(mapping_path),
+            ]
+            assert main(
+                argv,
+                registrar=_migration_registrar(
+                    executor_factory=default_migration_executor_factory()
+                ),
+            ) == EXIT_OK
+            payload = _stdout_json(capsys)
+            assert payload["status"] == "completed"
+            assert payload["completed_products"] == 2
+            assert str(base) not in json.dumps(payload)
+            db_path = os.path.join(str(target), "db", "commerce-ops.sqlite3")
+            facts, associations = _gallery_projections(db_path)
+            assert len(facts) == 3 and len(associations) == 6
+            projections.append((facts, associations))
+        assert projections[0] == projections[1]

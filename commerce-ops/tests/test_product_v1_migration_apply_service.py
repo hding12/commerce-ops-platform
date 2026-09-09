@@ -1881,3 +1881,156 @@ class TestSkuAllocationFingerprintStability:
         assert (
             sku_allocation_sha256(make(_at(60) + dt.timedelta(microseconds=1))) == digest
         )
+
+# ---------------------------------------------------------------------------
+# S7-04f：迁移 Gallery seed（注入真实 SQLiteProductGalleryRepository）
+# ---------------------------------------------------------------------------
+
+
+def _seeded_service(stack: Stack):
+    """注入真实 SQLiteProductGalleryRepository 的迁移服务（既有 Stack.service()
+    保持不注入 → 既有真实栈/重放语义零回归；本助手只供 Gallery seed 定向测试）。"""
+    from commerce_ops.infrastructure.sqlite.gallery_repository import (
+        SQLiteProductGalleryRepository,
+    )
+
+    gallery = SQLiteProductGalleryRepository(stack.database)
+    service = ProductV1MigrationApplyService(
+        evidence_repository=stack.evidence,
+        journal_repository=stack.journal,
+        intent_repository=stack.uow,
+        product_apply_intent_repository=stack.sku_intents,
+        revision_metadata_repository=stack.metadata,
+        audit_event_repository=stack.audit,
+        snapshot_repository=stack.files,
+        media_blob_repository=stack.media,
+        sku_registry=stack.sku_registry,
+        unit_of_work=stack.uow,
+        target_guard=stack.guard(),
+        bootstrapper=stack.bootstrapper(),
+        write_lock=stack.lock,
+        system_state_repository=stack.system,
+        precondition_checker=_RecordingPrecondition(),
+        clock=stack.clock,
+        gallery_repository=gallery,
+    )
+    return service, gallery
+
+
+class TestMigrationGallerySeed:
+    """S7-04f Gallery seed 代表性子集：真实栈成功主链路 + 幂等恢复 + 缺 metadata
+    fail-closed（不注入 Gallery 的既有 88 项语义由既有回归覆盖，此处不重复）。"""
+
+    def test_seeded_apply_writes_gallery_rows_and_query_reads_revision_media(
+        self, stack: Stack
+    ) -> None:
+        """成功主链路：真实双商品 apply completed 后每个源媒体 SHA 均有全局
+        media_asset_facts + 对应 product_gallery_assets，Gallery list/read 可读到
+        Revision 引用的媒体（内容与源字节一致）。"""
+        from commerce_ops.application.contracts import Capability as _Capability
+        from commerce_ops.application.media.gallery_service import GalleryQueryService
+
+        write_two_products(stack.source)
+        request = migration_request(
+            stack.source, stack.target_path, ("chal-azul-001", "chal-azul-002")
+        )
+        service, gallery = _seeded_service(stack)
+        result = service.execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert result.product_count == 2 and result.completed_products == 2
+        assert _journal_statuses(stack.database) == ["completed", "completed"]
+        assert _count(stack.database, "media_asset_facts") == 3  # 共享内容 SHA
+        assert _count(stack.database, "product_gallery_assets") == 6
+
+        class _Exists:
+            def exists(self, product_key: object) -> bool:
+                return bool(
+                    _rows(
+                        stack.database,
+                        "SELECT 1 FROM product_revisions WHERE product_key = ?",
+                        (str(product_key),),
+                    )
+                )
+
+        query = GalleryQueryService(
+            gallery=gallery, media_blobs=stack.media, existence=_Exists()
+        )
+        read_ctx = ExecutionContext(
+            actor="viewer-1", source=Source.CLI,
+            capabilities=[_Capability.READ], request_id="req-1",
+        )
+        source_001 = stack.source / "chal-azul-001"
+        listed = query.list("chal-azul-001", read_ctx)
+        assert sorted(view.basename for view in listed) == [
+            "a1.png", "a2.png", "a3.png",
+        ]
+        for view in listed:
+            content = query.read("chal-azul-001", view.sha256, read_ctx)
+            expected = (source_001 / ("media/raw/" + view.basename)).read_bytes()
+            assert content.content == expected
+            assert (content.image_format, view.width, view.height) == ("png", 1200, 1600)
+
+    def test_crash_before_seed_reconciles_and_converges(
+        self, stack: Stack, monkeypatch
+    ) -> None:
+        """幂等/恢复：seed 前崩溃留 journal completed + evidence pending + 零
+        seed 行（不误报 completed）；续跑经对账路径补齐 seed 与 evidence 收敛。"""
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        service, gallery = _seeded_service(stack)
+        _one_shot(monkeypatch, gallery, "register")
+        with pytest.raises(CommerceOpsError):
+            service.execute(request)
+        assert _journal_statuses(stack.database) == ["completed"]
+        assert _count(stack.database, "product_gallery_assets") == 0
+        result = service.execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert _evidence_items(stack.database) == [("chal-azul-001", "completed")]
+        assert _count(stack.database, "product_gallery_assets") == 3
+        assert _count(stack.database, "sku_assignments") == 2  # 不重复分配
+
+    def test_incomplete_media_metadata_fails_closed_zero_write(self, stack: Stack) -> None:
+        """fail-closed：任一计划媒体缺 mapping 事实 → 转换层 blocked 目标零写；
+        build_gallery_seed_assets 对同一输入直接稳定拒绝（gallery_metadata_missing，
+        只带 count，不回显 sha）。"""
+        from commerce_ops.application.migration.product_v1 import (
+            ConversionRequest,
+            ConversionStatus,
+            convert_product,
+        )
+        from commerce_ops.application.migration.product_v1.apply_service import (
+            build_gallery_seed_assets,
+        )
+        from test_product_v1_conversion import _snapshot
+
+        write_legacy_product(stack.source, "chal-azul-001")
+        target = stack.target_path
+        config = dict(conversion_config())
+        config["media_metadata"] = tuple(config["media_metadata"])[1:]  # 缺 a1 事实
+        outcome = _seeded_service(stack)[0].execute(
+            migration_request(stack.source, target, ("chal-azul-001",), **config)
+        )
+        assert outcome.status == MigrationApplyStatus.BLOCKED
+        assert "media_missing_metadata" in [
+            issue.code for blocked in outcome.blocked_products for issue in blocked.issues
+        ]
+        assert not target.exists()
+        snapshot = _snapshot(_legacy_doc("chal-azul-001"), _legacy_media())
+        report = convert_product(
+            ConversionRequest(snapshot=snapshot, **conversion_config())
+        )
+        assert report.status is ConversionStatus.READY and report.media_plan is not None
+        with pytest.raises(InvalidArgumentError) as exc:
+            build_gallery_seed_assets(
+                product_key="chal-azul-001",
+                media_plan=report.media_plan,
+                source_snapshot=snapshot,
+                media_metadata=config["media_metadata"],
+                created_by="operator",
+                created_at=_at(1),
+            )
+        assert exc.value.details == {
+            "field": "media_metadata",
+            "reason": "gallery_metadata_missing",
+            "count": 1,
+        }
