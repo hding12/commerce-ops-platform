@@ -15,14 +15,17 @@
   ``--host``/``--port`` 只在**显式给出**时出现在 Namespace（默认不发值）；实际
   绑定由分派时从同一 environ 解析（见下）。核心校验（``_validate_bind``）在任
   何引导之前再执行一次（程序化路径稳定受控错误、reason 冻结 token）。
-- **分派才解析环境（S7-01v）**：只有 ``serve`` 叶的 ``dispatch`` 才
+- **分派才解析环境（S7-01v / S7-01ac）**：只有 ``serve`` 叶的 ``dispatch`` 才
   ``resolve_config`` 并从**同一 environ** 解析 ``WEB_BIND``（只允许回环地址与
-  合法端口；缺省/空白取默认 127.0.0.1:8000）与新增 ``WEB_ALLOWED_HOSTS``
-  （Host allowlist；缺失/空白/非法 → 稳定 ``configuration_error``）。显式 CLI
-  ``--host``/``--port`` 逐字段覆盖对应环境值；显式注入的 ``allowed_hosts``
-  seams 覆盖环境解析（注入优先）。其余副作用（显式引导
-  ``bootstrap.initialize_runtime`` → ``bootstrap.open_runtime``、执行**一次**
-  启动恢复 ``runtime.recovery_service.recover_pending()``、经
+  合法端口；缺省/空白取默认 127.0.0.1:8000）、``WEB_ALLOWED_HOSTS``（Host
+  allowlist；缺失/空白/非法 → 稳定 ``configuration_error``）与三项 Intake env
+  （``INTAKE_AI_BASE_URL`` / ``INTAKE_AI_MODEL`` / ``INTAKE_AI_CREDENTIAL_REF``；
+  仅当未显式注入 ``intake_services`` 也未提供已解析 ``intake_settings`` 时才解析，
+  见下“生产组合纪律”）。显式 CLI
+  ``--host``/``--port`` 逐字段覆盖对应环境值；显式注入的 ``allowed_hosts`` /
+  ``intake_services`` / ``intake_settings`` seams 覆盖环境解析（注入优先）。其余
+  副作用（显式引导 ``bootstrap.initialize_runtime`` → ``bootstrap.open_runtime``、
+  执行**一次**启动恢复 ``runtime.recovery_service.recover_pending()``、经
   ``Runtime.web_dependencies`` 构建完整真实 Web 依赖并 ``create_app``）只发
   生在 ``serve`` 实际运行时；uvicorn 惰性导入、单进程。
 - **引导纪律**：初始化只允许新空数据根（幂等）；既有数据库 schema 落后（BEHIND）
@@ -30,10 +33,19 @@
   自动迁移既有落后 DB、绝不静默 enable-writes**（运行模式只读自持久 system state，
   本模块无任何模式写入）。
 - **生产组合纪律（不静默关闭）**：Web 依赖只经 ``Runtime.web_dependencies``（
-  ``require_all_groups=True`` 固定）构造：intake/channel 两组缺省（未显式注入完整
-  bundle）时按该组已核实缺失的生产 Port 实现抛稳定 ``configuration_error``
-  （details 带 ``groups``/``blockers`` 精确符号）；media/inventory 组由生产代码
-  自动装配真实 bundle。
+  ``require_all_groups=True`` 固定）构造。**intake 组（S7-01ac）**在未显式注入
+  完整 bundle 时，由本模块生产缺省装配：``dispatch`` 从**同一 environ** 解析
+  ``INTAKE_AI_BASE_URL`` / ``INTAKE_AI_MODEL`` / ``INTAKE_AI_CREDENTIAL_REF``
+  （``cli.intake_settings`` 纯解析面；三项必填、base URL 必须远端 HTTPS、缺配置
+  /HTTP remote/坏 model/ref/空内置目录稳定 ``configuration_error`` 并在任何
+  app/runtime 业务写之前失败），``serve`` 在 ``open_runtime``/启动恢复后用
+  **同一 Runtime + 已解析设置**经真实 ``cli.intake_composition``
+  ``build_default_intake_api_services`` 构造真实 ``IntakeApiServices``（构造零
+  secret/网络 IO；API key 只在实际推理时按 ``credential_ref`` 经统一
+  ``FileCredentialResolver`` 解析）；显式注入的 ``intake_services`` 优先且**不要求
+  /不解析**三项 Intake env。channel 组未显式注入完整 bundle 时仍按既有阻塞符号抛
+  稳定 ``configuration_error``（details 带 ``groups``/``blockers``）；media/
+  inventory 组由生产代码自动装配真实 bundle。
 - **CSRF 默认来源（S7-01v）**：``csrf_secret`` 与 ``csrf_secret_provider`` 都未
   显式注入时，生产默认 provider 只读取 ``<COMMERCE_OPS_SECRETS_ROOT>/web/
   csrf.secret``（``os.open(..., O_NOFOLLOW)`` 打开后在同一 fd 上复核：非符号
@@ -45,9 +57,12 @@
 - **注入缝（app/runtime/server）**：``serve``/``dispatch`` 提供窄注入关键字——
   ``csrf_secret`` / ``csrf_secret_provider`` / ``allowed_hosts`` /
   ``trusted_proxy_hosts`` / ``clock`` / 四组服务 bundle（intake/media/inventory/
-  channel），以及测试专用的 ``initialize`` / ``open_runtime`` / ``recover`` /
-  ``app_factory`` / ``runner`` 工厂。缺省值全部指向生产实现；测试注入合成依赖/
-  替身 runner，**不启动真实外网、不触碰真实数据或凭证**。
+  channel），以及 S7-01ac 新增的 ``intake_settings``（已解析的 Intake 生产设置，
+  缺省由 ``dispatch`` 从同一 environ 解析）与 ``build_intake_services``（缺省为
+  真实 ``cli.intake_composition`` 生产装配）seam；另有测试专用的 ``initialize`` /
+  ``open_runtime`` / ``recover`` / ``app_factory`` / ``runner`` 工厂。缺省值全部
+  指向生产实现；测试注入合成依赖/替身 runner，**不启动真实外网、不触碰真实数据
+  或凭证**。
 - **服务运行与信号**：uvicorn **仅惰性导入**并以 **ASGI app 实例**运行（app 实例
   形态天然单进程：uvicorn 拒绝 ``workers>1`` 的实例用法；本模块不传 workers/
   reload）。退出码对齐冻结 CLI 面：正常退出（含 uvicorn 优雅停机）→ 0；引导阶段
@@ -56,8 +71,9 @@
   traceback**（只输出安全公开 message 或固定文案）。
 
 本模块只使用 Python 标准库 + 既有冻结合同/CLI 骨架/bootstrap/`_errors`/
-``deploy_assets``（Host allowlist 语法与 CSRF 文件策略的唯一静态实现）；
-``commerce_ops.web``、FastAPI 与 uvicorn 均在需要时才惰性导入。
+``deploy_assets``（Host allowlist 语法与 CSRF 文件策略的唯一静态实现）与
+``intake_settings``（Intake 三项非敏感环境配置解析面，S7-01ac）；
+``commerce_ops.web``、FastAPI、uvicorn、intake 生产组合均在需要时才惰性导入。
 """
 
 from __future__ import annotations
@@ -78,6 +94,7 @@ from commerce_ops.application.contracts import (
 )
 from commerce_ops.cli import bootstrap
 from commerce_ops.cli import deploy_assets
+from commerce_ops.cli import intake_settings as _intake_settings
 from commerce_ops.cli._errors import ExitCode
 from commerce_ops.cli.main import Command, Registrar
 from commerce_ops.config import RuntimeConfig
@@ -133,6 +150,8 @@ _REASON_INVALID_PORT = "invalid_port"
 _REASON_INVALID_WEB_BIND = "invalid_web_bind"
 _REASON_ALLOWED_HOSTS_REQUIRED = "allowed_hosts_required"
 _REASON_ALLOWED_HOSTS_INVALID = "invalid_allowed_hosts"
+#: Intake 默认装配不可行：既未注入完整 bundle 也未提供已解析生产设置（S7-01ac）。
+_REASON_INTAKE_SETTINGS_REQUIRED = "intake_settings_required"
 
 # 安全固定文案（不携带任何内部细节）。
 _UNEXPECTED_ERROR_TEXT = "发生未预期的内部错误。"
@@ -391,6 +410,8 @@ def serve(
     trusted_proxy_hosts: Iterable[str] | None = None,
     clock: Callable[[], float] | None = None,
     intake_services: Any | None = None,
+    intake_settings: Any | None = None,
+    build_intake_services: Callable[[Any, Any], Any] | None = None,
     media_services: Any | None = None,
     inventory_services: Any | None = None,
     channel_services: Any | None = None,
@@ -400,12 +421,14 @@ def serve(
     app_factory: Callable[..., Any] = _default_app_factory,
     runner: Callable[..., None] = _default_runner,
 ) -> None:
-    """执行 ``web serve``：绑定校验 → CSRF 可用性 → 显式引导 → 一次恢复 → 完整依赖。
+    """执行 ``web serve``：绑定校验 → CSRF → Intake 可行性 → 引导/恢复 → 依赖。
 
-    ``host``/``port``/``allowed_hosts`` 由调用方（``dispatch``）解析好再传入：
-    生产路径在分派时从同一 environ 解析 ``WEB_BIND`` 与 ``WEB_ALLOWED_HOSTS``
-    （显式 CLI ``--host``/``--port`` 逐字段覆盖环境值）；本函数不读取环境。
-    顺序（冻结；恢复必须发生在任何 app 构造之前）：
+    ``host``/``port``/``allowed_hosts``/``intake_settings`` 由调用方（``dispatch``）
+    解析好再传入：生产路径在分派时从同一 environ 解析 ``WEB_BIND``、
+    ``WEB_ALLOWED_HOSTS`` 与三项 Intake env（``cli.intake_settings``；显式 CLI
+    ``--host``/``--port`` 逐字段覆盖环境值；显式注入 ``intake_services``/解析好
+    的 ``intake_settings`` 时不再解析 Intake env）；本函数不读取环境。顺序（冻结；
+    恢复必须发生在任何 app 构造之前）：
 
     1. ``_validate_bind(host, port)``：只允许回环；非回环/非法端口 → 稳定受控错误。
     2. CSRF 可用性：``csrf_secret`` 与 ``csrf_secret_provider`` 都缺省 → 生产默认
@@ -413,17 +436,29 @@ def serve(
        ``configuration_error``/``csrf_secret_required``；符号链接/目录/弱权限/过短
        /不可读 → ``csrf_secret_invalid``；公开信息不回显路径/内容）——先于任何
        引导 fail-closed；**显式注入时注入优先且绝不读文件**（无固定/弱默认 secret）。
-    3. ``initialize(config)``：显式引导（幂等；既有落后 DB fail-closed，不自动迁移、
+    3. **Intake 默认装配可行性（S7-01ac）**：``intake_services`` 与
+       ``intake_settings`` 都缺省（未注入完整 bundle、也未提供已解析生产设置）→
+       稳定 ``configuration_error``（reason ``intake_settings_required``），先于
+       任何引导 IO/业务写（生产 CLI 路径由 ``dispatch`` 提前从 environ 解析设置，
+       不会到达本步）。
+    4. ``initialize(config)``：显式引导（幂等；既有落后 DB fail-closed，不自动迁移、
        不 enable-writes）。
-    4. ``open_runtime(config)``：打开真实运行时（schema 必须 CURRENT）。
-    5. ``recover(runtime)``：执行**恰好一次**既有启动恢复（``recover_pending``），
+    5. ``open_runtime(config)``：打开真实运行时（schema 必须 CURRENT）。
+    6. ``recover(runtime)``：执行**恰好一次**既有启动恢复（``recover_pending``），
        输出安全计数；恢复结果不阻止服务启动（待复核项交由人工复核）。
-    6. ``runtime.web_dependencies(...)``（``require_all_groups=True`` 固定）：未注入
-       intake/channel 完整 bundle 时按阻塞符号 fail-closed；media/inventory 缺省
-       自动装配真实 bundle；CSRF/可信代理/允许 Host/时钟全部来自显式窄参数。
-    7. ``app_factory(**deps.to_create_app_kwargs())``：构建完整 ASGI app（缺省
+    7. **Intake 默认装配（S7-01ac）**：未显式注入 ``intake_services`` 时，用**同一
+       Runtime + 已解析设置**（``intake_settings``）经真实
+       ``cli.intake_composition.build_default_intake_api_services`` 构造字段完整的
+       真实 ``IntakeApiServices``（构造零 secret/网络 IO；API key 只在真正模型
+       调用时按 ``credential_ref`` 经统一 ``FileCredentialResolver`` 解析）；
+       ``build_intake_services`` seam（``Callable[[runtime, settings], bundle]``）
+       缺省指向该生产实现，显式注入 seam 优先。
+    8. ``runtime.web_dependencies(...)``（``require_all_groups=True`` 固定）：intake
+       组此刻恒为真实 bundle（本步装配或显式注入）；channel 未注入完整 bundle 时
+       按阻塞符号 fail-closed；CSRF/可信代理/允许 Host/时钟全部来自显式窄参数。
+    9. ``app_factory(**deps.to_create_app_kwargs())``：构建完整 ASGI app（缺省
        ``commerce_ops.web.create_app``）。
-    8. ``runner(app, host=host, port=port)``：缺省为单进程 uvicorn（惰性导入）；
+    10. ``runner(app, host=host, port=port)``：缺省为单进程 uvicorn（惰性导入）；
        正常停机后返回。
 
     本函数不捕获异常：受控 ``CommerceOpsError`` / ``KeyboardInterrupt`` / 未知
@@ -432,6 +467,19 @@ def serve(
     _validate_bind(host, port)
     if csrf_secret is None and csrf_secret_provider is None:
         csrf_secret = read_production_csrf_secret(config)
+    if intake_services is None and intake_settings is None:
+        # 缺省装配不可行：未注入完整 bundle、也未提供已解析生产设置（S7-01ac）。
+        # 生产 CLI 路径由 dispatch 提前从同一 environ 解析设置，不会到达本步；
+        # 程序化调用缺省时在任何引导 IO/业务写之前 fail-closed。
+        raise ConfigurationError(
+            "web serve 需要商品入库（intake）服务：未显式注入 intake_services，"
+            "也未提供已解析的 INTAKE_AI_* 生产设置（缺失/非法配置在启动前"
+            " fail-closed）",
+            details={
+                "field": "intake_services",
+                "reason": _REASON_INTAKE_SETTINGS_REQUIRED,
+            },
+        )
     if not callable(app_factory) or not callable(runner):
         raise ConfigurationError(
             "app_factory 与 runner 必须可调用",
@@ -441,6 +489,20 @@ def serve(
     runtime = open_runtime(config)
     summary = recover(runtime)
     _report_recovery(summary)
+    if intake_services is None:
+        # 启动恢复后、任何 app/依赖装配前，用同一 Runtime + 已解析设置装配真实
+        # Intake bundle（构造零 secret/网络 IO；API key 只在真正模型调用时解析）。
+        builder = (
+            build_intake_services
+            if build_intake_services is not None
+            else _default_build_intake_services
+        )
+        if not callable(builder):
+            raise ConfigurationError(
+                "build_intake_services 必须可调用",
+                details={"reason": "dependency_invalid"},
+            )
+        intake_services = builder(runtime, intake_settings)
     deps = runtime.web_dependencies(
         require_all_groups=True,
         csrf_secret=csrf_secret,
@@ -460,6 +522,20 @@ def serve(
     )
     sys.stdout.flush()
     runner(app, host=host, port=port)
+
+
+def _default_build_intake_services(runtime: Any, settings: Any) -> Any:
+    """生产 Intake 默认装配：同一 Runtime + 已解析设置 → 真实 ``IntakeApiServices``。
+
+    惰性导入 ``cli.intake_composition``；构造零 IO/secret/网络（见该模块
+    docstring）；真正模型调用才按 ``credential_ref`` 经统一
+    ``FileCredentialResolver`` 解析 API key。
+    """
+    from commerce_ops.cli.intake_composition import (
+        build_default_intake_api_services,
+    )
+
+    return build_default_intake_api_services(runtime, settings=settings)
 
 
 # ---------------------------------------------------------------------------
@@ -490,9 +566,12 @@ def configure(subparser: argparse.ArgumentParser) -> None:
         SERVE_LEAF,
         help="启动 Web 服务进程（仅本地回环监听；单进程 uvicorn）",
         description=(
-            "分派时从同一 environ 解析 WEB_BIND 与 WEB_ALLOWED_HOSTS 后，引导数据根"
-            "并执行启动恢复，以单进程 uvicorn 在回环地址上运行完整 Web 应用；"
-            "CSRF 默认读 secrets 根受管文件；生产组合未齐备（intake/channel）时"
+            "分派时从同一 environ 解析 WEB_BIND / WEB_ALLOWED_HOSTS 与商品入库"
+            "远端模型三项非敏感配置（INTAKE_AI_BASE_URL / INTAKE_AI_MODEL /"
+            " INTAKE_AI_CREDENTIAL_REF；缺一不可、base URL 必须远端 HTTPS，API"
+            " key 只经 credential CLI 写入 secrets 根）后，引导数据根并执行启动"
+            "恢复，以单进程 uvicorn 在回环地址上运行完整 Web 应用；CSRF 默认读"
+            " secrets 根受管文件；Intake 缺配置/不安全或 channel 组未齐备时"
             " fail-closed。"
         ),
     )
@@ -535,6 +614,8 @@ def dispatch(
     trusted_proxy_hosts: Iterable[str] | None = None,
     clock: Callable[[], float] | None = None,
     intake_services: Any | None = None,
+    intake_settings: Any | None = None,
+    build_intake_services: Callable[[Any, Any], Any] | None = None,
     media_services: Any | None = None,
     inventory_services: Any | None = None,
     channel_services: Any | None = None,
@@ -548,24 +629,32 @@ def dispatch(
 
     **只在 serve 叶**才 ``resolve_config``，并从**同一 environ**（``environ`` 为
     ``None`` 时取进程环境）解析 ``WEB_BIND``（缺省/空白取冻结默认；非回环/非法
-    → ``invalid_web_bind``）与新增 ``WEB_ALLOWED_HOSTS``（缺失/空白 →
-    ``allowed_hosts_required``；非法/重复歧义 → ``invalid_allowed_hosts``）；显式
-    CLI ``--host``/``--port`` 逐字段覆盖 ``WEB_BIND`` 对应部分；显式注入的
-    ``allowed_hosts`` seams 覆盖环境解析（注入优先）。随后才引导/恢复/构建/运行；
-    任何解析与运行失败都输出**安全公开**文本到 stderr 并返回冻结退出码，不外抛、
-    不泄漏路径/secret/token/payload/traceback：
+    → ``invalid_web_bind``）、``WEB_ALLOWED_HOSTS``（缺失/空白 →
+    ``allowed_hosts_required``；非法/重复歧义 → ``invalid_allowed_hosts``）与
+    **Intake 生产设置（S7-01ac）**：``intake_services`` 与 ``intake_settings`` 都
+    未显式注入时，经 ``cli.intake_settings.resolve_intake_production_settings``
+    从同一 environ 解析 ``INTAKE_AI_BASE_URL`` / ``INTAKE_AI_MODEL`` /
+    ``INTAKE_AI_CREDENTIAL_REF`` 并装配（真实内置 Product Type 目录 + 受控
+    prompt/profile；缺配置/HTTP remote/坏 model/ref/空内置目录 → 稳定
+    ``configuration_error``，在任何 app/runtime 业务写之前 fail-closed）；显式
+    注入 ``intake_services``（或已解析的 ``intake_settings``）时**不要求/不解析**
+    三项 Intake env（注入优先）。显式 CLI ``--host``/``--port`` 逐字段覆盖
+    ``WEB_BIND`` 对应部分；显式注入的 ``allowed_hosts`` seams 覆盖环境解析
+    （注入优先）。随后才引导/恢复/构建/运行；任何解析与运行失败都输出**安全公开**
+    文本到 stderr 并返回冻结退出码，不外抛、不泄漏路径/secret/token/payload/
+    traceback：
 
     - ``configuration_error``（坏 env / ``WEB_BIND`` 非法 / Host allowlist 缺失或
-      非法 / 未初始化 / schema 落后 / 依赖缺失 / CSRF 缺失或不安全 / 非回环绑定）
-      → 3；其余受控 ``CommerceOpsError`` → 1。
+      非法 / Intake env 缺失或非法 / 未初始化 / schema 落后 / 依赖缺失 / CSRF
+      缺失或不安全 / 非回环绑定）→ 3；其余受控 ``CommerceOpsError`` → 1。
     - 绑定失败（EADDRINUSE/EACCES）→ 固定安全文案 + 1。
     - ``KeyboardInterrupt`` → 130；未知异常 → 固定安全文案 + 1（无 traceback）。
     - 正常（含 uvicorn 优雅停机）→ 0；argparse 用法错误在解析层 → 2。
 
-    全部注入关键字（CSRF/服务组/工厂/runner）与 ``serve`` 一一对应；默认生产
-    注册组合不加任何 seams（CSRF 由 ``serve`` 缺省读 secrets 根受控文件，Host
-    allowlist 由分派读环境）；后续接线可用 ``functools.partial(dispatch, ...)``
-    或 ``make_command`` 绑定窄注入。
+    全部注入关键字（CSRF/服务组/Intake 设置与装配/工厂/runner）与 ``serve`` 一一
+    对应；默认生产注册组合不加任何 seams（CSRF 由 ``serve`` 缺省读 secrets 根受控
+    文件，Host allowlist 与 Intake 三项设置由分派读同一 environ）；后续接线可用
+    ``functools.partial(dispatch, ...)`` 或 ``make_command`` 绑定窄注入。
     """
     if getattr(ns, "web_leaf", None) != SERVE_LEAF:
         sys.stderr.write(_LEAF_USAGE_TEXT)
@@ -588,6 +677,12 @@ def dispatch(
             hosts: Iterable[str] = resolve_env_allowed_hosts(environ)
         else:
             hosts = allowed_hosts
+        if intake_services is None and intake_settings is None:
+            # 未注入完整 bundle 也未提供已解析设置 → 从同一 environ 解析三项
+            # Intake env 并装配（纯解析/受控配置；早于任何引导与业务写）。
+            intake_settings = _intake_settings.resolve_intake_production_settings(
+                environ
+            )
         serve(
             config,
             host=host,
@@ -598,6 +693,8 @@ def dispatch(
             trusted_proxy_hosts=trusted_proxy_hosts,
             clock=clock,
             intake_services=intake_services,
+            intake_settings=intake_settings,
+            build_intake_services=build_intake_services,
             media_services=media_services,
             inventory_services=inventory_services,
             channel_services=channel_services,
@@ -653,7 +750,8 @@ def make_command(**seams: Any) -> Command:
         help=HELP,
         description=(
             "Web 服务进程。serve：显式引导数据根 + 一次启动恢复 + 完整 Web 依赖"
-            " + 单进程 uvicorn（仅本地回环监听）；生产组合未齐备时 fail-closed。"
+            " + 单进程 uvicorn（仅本地回环监听）；Intake 缺省装配经同一 environ 的"
+            " INTAKE_AI_* 非敏感设置，channel 生产组合未齐备时 fail-closed。"
         ),
         handler=handler,
         configure=configure,

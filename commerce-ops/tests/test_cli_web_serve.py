@@ -49,6 +49,14 @@ ENV_DATA_ROOT = "COMMERCE_OPS_DATA_ROOT"
 ENV_SECRETS_ROOT = "COMMERCE_OPS_SECRETS_ROOT"
 ENV_WEB_BIND = "WEB_BIND"
 ENV_ALLOWED_HOSTS = "WEB_ALLOWED_HOSTS"
+ENV_INTAKE_BASE_URL = "INTAKE_AI_BASE_URL"
+ENV_INTAKE_MODEL = "INTAKE_AI_MODEL"
+ENV_INTAKE_CREDENTIAL_REF = "INTAKE_AI_CREDENTIAL_REF"
+
+#: 合成 Intake 远端模型配置（example.invalid；非敏感引用值，不触真实模型/凭证）。
+_GOOD_BASE_URL = "https://intake-models.example.invalid/v1"
+_GOOD_MODEL = "intake-proposal-model-e2e"
+_GOOD_REF = "ai-intake-e2e-key"
 
 #: 合成 CSRF 测试键（tests 专用 fixture；与既有 web 组合测试同一引用模式）。
 _CSRF = b"test-csrf-secret-0123456789abcdef"
@@ -78,12 +86,37 @@ def _serve_env(
     *,
     hosts: str = _TEST_HOSTS,
     bind: str | None = None,
+    intake: bool = False,
 ) -> dict[str, str]:
-    """完整 serve 环境映射：数据根 + Host allowlist（+ 可选 WEB_BIND）。"""
+    """完整 serve 环境映射：数据根 + Host allowlist（+ 可选 WEB_BIND / Intake env）。
+
+    ``intake=True`` 时补入三项合法 Intake env（S7-01ac 生产缺省装配需要）；缺省
+    不加，供“显式注入优先/缺 Intake env”等用例控制。
+    """
     env = _env(config.data_root, config.secrets_root)
     env[ENV_ALLOWED_HOSTS] = hosts
     if bind is not None:
         env[ENV_WEB_BIND] = bind
+    if intake:
+        env[ENV_INTAKE_BASE_URL] = _GOOD_BASE_URL
+        env[ENV_INTAKE_MODEL] = _GOOD_MODEL
+        env[ENV_INTAKE_CREDENTIAL_REF] = _GOOD_REF
+    return env
+
+
+def _serve_env_with_intake(
+    config: RuntimeConfig,
+    *,
+    hosts: str = _TEST_HOSTS,
+    base_url: str = _GOOD_BASE_URL,
+    model: str = _GOOD_MODEL,
+    ref: str = _GOOD_REF,
+) -> dict[str, str]:
+    """serve 环境 + 可定制的三项 Intake env（负例用坏值驱动）。"""
+    env = _serve_env(config, hosts=hosts, intake=True)
+    env[ENV_INTAKE_BASE_URL] = base_url
+    env[ENV_INTAKE_MODEL] = model
+    env[ENV_INTAKE_CREDENTIAL_REF] = ref
     return env
 
 
@@ -98,14 +131,24 @@ def _set_serve_env(
     *,
     hosts: str = _TEST_HOSTS,
     bind: str | None = None,
+    intake: bool = False,
 ) -> None:
-    """设置完整 serve 进程 env（数据根 + WEB_ALLOWED_HOSTS + 可选 WEB_BIND）。"""
+    """设置完整 serve 进程 env（数据根 + WEB_ALLOWED_HOSTS + 可选 WEB_BIND /
+    Intake env）。"""
     _set_env(monkeypatch, config)
     monkeypatch.setenv(ENV_ALLOWED_HOSTS, hosts)
     if bind is not None:
         monkeypatch.setenv(ENV_WEB_BIND, bind)
     else:
         monkeypatch.delenv(ENV_WEB_BIND, raising=False)
+    if intake:
+        monkeypatch.setenv(ENV_INTAKE_BASE_URL, _GOOD_BASE_URL)
+        monkeypatch.setenv(ENV_INTAKE_MODEL, _GOOD_MODEL)
+        monkeypatch.setenv(ENV_INTAKE_CREDENTIAL_REF, _GOOD_REF)
+    else:
+        monkeypatch.delenv(ENV_INTAKE_BASE_URL, raising=False)
+        monkeypatch.delenv(ENV_INTAKE_MODEL, raising=False)
+        monkeypatch.delenv(ENV_INTAKE_CREDENTIAL_REF, raising=False)
 
 
 def _csrf_file_path(config: RuntimeConfig) -> str:
@@ -515,6 +558,7 @@ def test_dispatch_injected_allowed_hosts_seam_wins_over_env(tmp_path) -> None:
         environ=env,
         allowed_hosts={"seam.example.com"},
         csrf_secret=_CSRF,
+        intake_services=_intake_services(),
         initialize=_noop,
         open_runtime=lambda _cfg: SimpleNamespace(web_dependencies=fake_web_dependencies),
         recover=_noop,
@@ -699,15 +743,15 @@ def test_csrf_read_swap_to_different_regular_file_still_verified(tmp_path, monke
 
 
 def test_production_default_csrf_file_reaches_groups_gate(tmp_path) -> None:
-    """生产缺省（无 seams）且 CSRF 文件合法：读文件成功后进入组门禁
-    （intake/channel 未注入 → unavailable_dependencies，证明文件已被接受）。"""
+    """生产缺省 CSRF 文件合法且 intake 已装配：读文件成功后进入组门禁
+    （channel 未注入 → unavailable_dependencies，证明文件已被接受）。"""
     config = _config(tmp_path)
     _write_csrf_secret(config)
     with pytest.raises(ConfigurationError) as exc:
-        cli_web.serve(config)
+        cli_web.serve(config, intake_services=_intake_services())
     error = exc.value
     assert error.details["reason"] == "unavailable_dependencies"
-    assert sorted(error.details["groups"]) == ["channel_services", "intake_services"]
+    assert sorted(error.details["groups"]) == ["channel_services"]
 
 
 def test_injected_csrf_secret_priority_dispatch(
@@ -756,6 +800,25 @@ def test_injected_csrf_provider_priority(
     assert called == [True]
 
 
+def test_explicit_intake_services_ignore_bad_intake_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """显式注入 intake_services 时**不要求/不解析**三项 Intake env（S7-01ac）：
+    环境里即使放 HTTP remote / 带空白 model 等坏值也不读取、照常启动。"""
+    config = _config(tmp_path)
+    _set_serve_env(monkeypatch, config)  # 不含 Intake env
+    monkeypatch.setenv(ENV_INTAKE_BASE_URL, "http://insecure.example.invalid/v1")
+    monkeypatch.setenv(ENV_INTAKE_MODEL, "bad model name")
+    monkeypatch.setenv(ENV_INTAKE_CREDENTIAL_REF, "bad ref")
+    registrar = _web_registrar(**_full_injections(), runner=_noop)
+    assert main(["web", "serve"], registrar=registrar) == int(ExitCode.OK)
+    captured = capsys.readouterr()
+    assert "已就绪" in captured.out
+    assert "Traceback" not in captured.err
+
+
 # --------------------------------------------------------------------------- #
 # 坏 env / 未初始化 / schema 落后 → 稳定退出码 3，无路径泄漏
 # --------------------------------------------------------------------------- #
@@ -795,25 +858,41 @@ def test_serve_requires_csrf_before_any_boot(tmp_path) -> None:
     assert _config(tmp_path).data_root not in f"{error}"
 
 
-def test_serve_missing_complete_groups_fail_closed(tmp_path) -> None:
-    """intake/channel 未注入完整 bundle（生产组合未齐备）→ 稳定 blocker。"""
+def test_serve_missing_channel_group_fail_closed(tmp_path) -> None:
+    """intake 组已装配/注入（S7-01ac），channel 未注入完整 bundle → 稳定 blocker
+    （只缺 channel；不静默关闭任何组）。"""
     config = _config(tmp_path)
     with pytest.raises(ConfigurationError) as exc:
-        cli_web.serve(config, csrf_secret=_CSRF)
+        cli_web.serve(config, csrf_secret=_CSRF, intake_services=_intake_services())
     error = exc.value
     assert error.details["reason"] == "unavailable_dependencies"
-    assert sorted(error.details["groups"]) == ["channel_services", "intake_services"]
+    assert sorted(error.details["groups"]) == ["channel_services"]
     blockers = error.details["blockers"]
-    assert set(blockers) == {"intake", "channel"}
-    assert "IntakeProposalValidationPort" in blockers["intake"]
+    assert set(blockers) == {"channel"}
     assert "PlanPayloadComposer" in blockers["channel"]
     # 公开 message 不含路径/细节（details 已单独断言）
     blob = f"{error} | {config.data_root}"
     assert "web dependency groups are not provided" in blob
-    # 部分注入（只给 intake）仍 fail-closed（不静默关闭 channel）
-    with pytest.raises(ConfigurationError) as exc_partial:
-        cli_web.serve(config, csrf_secret=_CSRF, intake_services=_intake_services())
-    assert exc_partial.value.details["reason"] == "unavailable_dependencies"
+
+
+def test_serve_without_intake_bundle_or_settings_fails_before_boot(tmp_path) -> None:
+    """serve 直接调用且既未注入 intake bundle 也未提供已解析生产设置 → 稳定
+    ``intake_settings_required``，在任何引导 IO/业务写之前 fail-closed。"""
+    config = _config(tmp_path)
+    events: list[str] = []
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.serve(
+            config,
+            csrf_secret=_CSRF,
+            initialize=lambda _cfg: events.append("initialize"),
+        )
+    error = exc.value
+    assert error.details["reason"] == "intake_settings_required"
+    assert error.details["field"] == "intake_services"
+    assert events == []  # 未执行任何引导
+    blob = f"{error}"
+    assert config.data_root not in blob
+    assert "\n" not in error.message
 
 
 def test_default_production_serve_fails_closed_exit_3(
@@ -821,10 +900,10 @@ def test_default_production_serve_fails_closed_exit_3(
     tmp_path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """默认生产组合（无 seams）经完整 CLI 路径：Host allowlist 合法但 secrets 根
-    CSRF 文件缺失 → 生产默认 provider fail-closed（configuration_error 退出 3）。"""
+    """默认生产组合（无 seams）经完整 CLI 路径：Host allowlist 与 Intake env 合法
+    但 secrets 根 CSRF 文件缺失 → 生产默认 provider fail-closed（退出 3）。"""
     config = _config(tmp_path)
-    _set_serve_env(monkeypatch, config)
+    _set_serve_env(monkeypatch, config, intake=True)
     registrar = _web_registrar()
     assert main(["web", "serve"], registrar=registrar) == int(ExitCode.CONFIGURATION)
     captured = capsys.readouterr()
@@ -850,6 +929,78 @@ def test_default_production_serve_missing_hosts_first_exit_3(
     assert config.data_root not in captured.err
 
 
+def test_default_production_missing_intake_env_exit_3(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """生产缺省（无 seams）缺三项 Intake env → dispatch 阶段 configuration_error
+    （退出 3；先于 CSRF/引导任何 IO；安全变量名可出现在错误面，值绝不回显）。"""
+    config = _config(tmp_path)
+    _write_csrf_secret(config)  # 若解析漏过必先被 CSRF 拦截；缺 Intake env 应先报
+    _set_serve_env(monkeypatch, config)  # 不含 Intake env
+    registrar = _web_registrar()
+    assert main(["web", "serve"], registrar=registrar) == int(ExitCode.CONFIGURATION)
+    captured = capsys.readouterr()
+    assert ENV_INTAKE_BASE_URL in captured.err  # 只允许安全变量名
+    assert ENV_INTAKE_MODEL in captured.err
+    assert ENV_INTAKE_CREDENTIAL_REF in captured.err
+    assert "Traceback" not in captured.err
+    assert config.data_root not in captured.err
+    assert not os.path.exists(config.data_root)  # 未发生任何引导写入
+
+
+def test_default_production_http_intake_base_url_exit_3(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """生产缺省 Intake base URL 为 HTTP remote → configuration_error（退出 3），
+    公开错误不回显 URL 值。"""
+    config = _config(tmp_path)
+    _write_csrf_secret(config)
+    bad_url = "http://models.example.invalid/v1"
+    _set_serve_env(monkeypatch, config)
+    monkeypatch.setenv(ENV_INTAKE_BASE_URL, bad_url)
+    monkeypatch.setenv(ENV_INTAKE_MODEL, _GOOD_MODEL)
+    monkeypatch.setenv(ENV_INTAKE_CREDENTIAL_REF, _GOOD_REF)
+    registrar = _web_registrar()
+    assert main(["web", "serve"], registrar=registrar) == int(ExitCode.CONFIGURATION)
+    captured = capsys.readouterr()
+    assert ENV_INTAKE_BASE_URL in captured.err
+    assert bad_url not in captured.err  # 不回显值
+    assert "Traceback" not in captured.err
+    assert config.data_root not in captured.err
+    assert not os.path.exists(config.data_root)
+
+
+def test_default_production_bad_model_or_ref_exit_3(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """生产缺省坏 model / 坏 credential_ref → configuration_error（退出 3），
+    公开错误不回显值、不自动切模型/降级。"""
+    config = _config(tmp_path)
+    _write_csrf_secret(config)
+    _set_serve_env(monkeypatch, config)
+    monkeypatch.setenv(ENV_INTAKE_MODEL, "bad model name")
+    monkeypatch.setenv(ENV_INTAKE_CREDENTIAL_REF, _GOOD_REF)
+    registrar = _web_registrar()
+    assert main(["web", "serve"], registrar=registrar) == int(ExitCode.CONFIGURATION)
+    captured = capsys.readouterr()
+    assert ENV_INTAKE_MODEL in captured.err
+    assert "bad model name" not in captured.err
+    assert "Traceback" not in captured.err
+    monkeypatch.setenv(ENV_INTAKE_MODEL, _GOOD_MODEL)
+    monkeypatch.setenv(ENV_INTAKE_CREDENTIAL_REF, "bad ref")
+    assert main(["web", "serve"], registrar=registrar) == int(ExitCode.CONFIGURATION)
+    captured = capsys.readouterr()
+    assert ENV_INTAKE_CREDENTIAL_REF in captured.err
+    assert "bad ref" not in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_serve_behind_database_fails_closed_without_migrating(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -865,7 +1016,7 @@ def test_serve_behind_database_fails_closed_without_migrating(
     db_path = str(paths.db_path)
     _craft_behind_db(db_path)
     raw_before = open(db_path, "rb").read()
-    _set_serve_env(monkeypatch, config)
+    _set_serve_env(monkeypatch, config, intake=True)
     registrar = _web_registrar()
     assert main(["web", "serve"], registrar=registrar) == int(ExitCode.CONFIGURATION)
     captured = capsys.readouterr()
@@ -922,8 +1073,8 @@ def test_boot_order_recovery_before_app_and_once(
     assert "启动恢复" not in out
 
 
-def test_recovery_runs_before_app_even_when_groups_missing(tmp_path) -> None:
-    """恢复先于依赖校验：即使缺组 fail-closed，恢复也已在 app 之前执行一次。"""
+def test_recovery_runs_before_app_even_when_channel_group_missing(tmp_path) -> None:
+    """恢复先于依赖校验：即使 channel 缺组 fail-closed，恢复也已在 app 之前执行一次。"""
     config = _config(tmp_path)
     events: list[str] = []
 
@@ -934,11 +1085,110 @@ def test_recovery_runs_before_app_even_when_groups_missing(tmp_path) -> None:
     with pytest.raises(ConfigurationError) as exc:
         cli_web.serve(
             config,
-            csrf_secret=_CSRF,  # 缺 intake/channel → 组 blocker
+            csrf_secret=_CSRF,
+            intake_services=_intake_services(),  # intake 已装配；channel 缺失
             recover=record_recover,
         )
     assert exc.value.details["reason"] == "unavailable_dependencies"
+    assert sorted(exc.value.details["groups"]) == ["channel_services"]
     assert events == ["recover"]  # 已先执行一次恢复
+
+
+def test_default_intake_env_parsed_and_assembled_after_recovery(tmp_path) -> None:
+    """生产缺省（无 intake seams）：dispatch 从同一 environ 解析三项 Intake env，
+    serve 在 open/recover **之后**用同一 Runtime + 已解析设置装配真实 bundle
+    （装配先于 web_dependencies / app / runner；显式 seam 只作记录替身）。"""
+    config = _config(tmp_path)
+    env = _serve_env(config, intake=True)
+    events: list[str] = []
+    received: dict[str, Any] = {}
+
+    def fake_web_dependencies(**kwargs: Any) -> Any:
+        events.append("deps")
+        received["web_kwargs"] = kwargs
+        return SimpleNamespace(to_create_app_kwargs=lambda: dict(kwargs))
+
+    fake_runtime = SimpleNamespace(web_dependencies=fake_web_dependencies)
+
+    def record_open(_cfg: RuntimeConfig) -> Any:
+        events.append("open")
+        return fake_runtime
+
+    def record_recover(_runtime: Any) -> Any:
+        events.append("recover")
+        return SimpleNamespace(scanned=0)
+
+    def record_build(runtime: Any, settings: Any) -> Any:
+        events.append("build")
+        received["runtime"] = runtime
+        received["settings"] = settings
+        return _intake_services()
+
+    def record_app(**kwargs: Any) -> Any:
+        events.append("app")
+        return object()
+
+    registrar = _web_registrar()
+    parser = registrar.build_parser()
+    ns = parser.parse_args(["web", "serve"])
+    rc = cli_web.dispatch(
+        ns,
+        environ=env,
+        csrf_secret=_CSRF,
+        channel_services=_channel_services(),
+        build_intake_services=record_build,
+        initialize=_noop,
+        open_runtime=record_open,
+        recover=record_recover,
+        app_factory=record_app,
+        runner=lambda _app, *, host, port: events.append("runner"),
+    )
+    assert rc == int(ExitCode.OK)
+    assert events == ["open", "recover", "build", "deps", "app", "runner"]
+    assert received["runtime"] is fake_runtime  # 同一 Runtime 传入装配
+    from commerce_ops.cli.intake_settings import IntakeProductionSettings
+
+    settings = received["settings"]
+    assert type(settings) is IntakeProductionSettings
+    # 解析自同一 environ：三项引用值 + 内置目录确定性派生行
+    assert settings.env.base_url == _GOOD_BASE_URL
+    assert settings.env.model == _GOOD_MODEL
+    assert settings.env.credential_ref == _GOOD_REF
+    assert settings.adapter_rows == (
+        ("leggings", "1.0.0"),
+        ("shawl", "1.0.0"),
+    )
+    assert settings.generation_settings.profile.base_url == _GOOD_BASE_URL
+    assert received["web_kwargs"]["intake_services"] is not None
+    assert received["web_kwargs"]["channel_services"] is not None
+    assert received["web_kwargs"]["allowed_hosts"] == (
+        "example.com",
+        "example.com:8080",
+    )
+
+
+def test_serve_default_settings_real_bundle_reaches_channel_gate(tmp_path) -> None:
+    """serve 直接调用 + 已解析设置（无 build seam）：真实 open_runtime/恢复后用
+    默认生产 builder 装配**真实** Intake bundle，随后才在 channel 组门禁
+    fail-closed（不静默关闭、不 fake）。"""
+    from commerce_ops.cli import intake_settings as intake_settings_mod
+
+    config = _config(tmp_path)
+    settings = intake_settings_mod.resolve_intake_production_settings(
+        {
+            ENV_INTAKE_BASE_URL: _GOOD_BASE_URL,
+            ENV_INTAKE_MODEL: _GOOD_MODEL,
+            ENV_INTAKE_CREDENTIAL_REF: _GOOD_REF,
+        }
+    )
+    with pytest.raises(ConfigurationError) as exc:
+        cli_web.serve(config, csrf_secret=_CSRF, intake_settings=settings)
+    error = exc.value
+    assert error.details["reason"] == "unavailable_dependencies"
+    assert sorted(error.details["groups"]) == ["channel_services"]
+    blob = f"{error}"
+    assert config.data_root not in blob
+    assert _GOOD_BASE_URL not in blob
 
 
 def test_complete_dependencies_forwarded_to_app_factory(tmp_path) -> None:

@@ -421,6 +421,41 @@ def build_intake_api_services(
     return bundle
 
 
+def build_default_intake_api_services(
+    runtime: "Runtime",
+    *,
+    settings: Any,
+    transport: Any = None,
+    clock: Any = None,
+) -> "IntakeApiServices":
+    """从**已解析的 Intake 生产设置**构造默认真实 ``IntakeApiServices``（S7-01ac）。
+
+    ``settings`` 必须为 ``cli.intake_settings.IntakeProductionSettings`` 实例
+    （真实内置 ``ProductTypeRegistry`` + 真实 ``IntakeGenerationSettings``；违约
+    → 稳定 ``ConfigurationError``，reason ``dependency_invalid``）。等价于用其
+    ``product_types`` / ``generation_settings`` 调用 ``build_intake_api_services``
+    （构造零 IO/secret/网络；真正模型调用才按 ``credential_ref`` 解析 API key）。
+    ``transport`` / ``clock`` 为可选注入（生产缺省：真实 urllib transport /
+    ``bootstrap.SystemClock``；测试注入 fake transport / 确定性时钟）。
+    本模块顶层零第三方/平台依赖不变；``cli.intake_settings`` 在此惰性导入。
+    """
+    from commerce_ops.application.contracts.errors import ConfigurationError
+    from commerce_ops.cli.intake_settings import IntakeProductionSettings
+
+    if type(settings) is not IntakeProductionSettings:
+        raise ConfigurationError(
+            "default intake assembly requires parsed IntakeProductionSettings",
+            details={"field": "settings", "reason": "dependency_invalid"},
+        )
+    return build_intake_api_services(
+        runtime,
+        product_types=settings.product_types,
+        generation_settings=settings.generation_settings,
+        transport=transport,
+        clock=clock,
+    )
+
+
 def _validate_bundle(bundle: "IntakeApiServices") -> None:
     """对 ``IntakeApiServices`` 九字段逐一做 Router runtime Protocol 窄校验。
 
@@ -463,4 +498,4 @@ def _validate_bundle(bundle: "IntakeApiServices") -> None:
             )
 
 
-__all__ = ["build_intake_api_services"]
+__all__ = ["build_intake_api_services", "build_default_intake_api_services"]

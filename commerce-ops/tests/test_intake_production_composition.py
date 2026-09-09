@@ -1277,3 +1277,110 @@ def test_bundle_groups_inject_into_runtime_web_dependencies(tmp_path) -> None:
     assert deps.intake_services is bundle
     assert deps.media_services is not None  # 生产默认装配真实 MediaApiServices
     assert deps.inventory_services is not None
+
+
+# ---------------------------------------------------------------------------
+# S7-01ac：默认生产设置解析 → 默认真实 bundle（内置目录 + 受控 prompt/profile）
+# ---------------------------------------------------------------------------
+
+#: 合成 Intake env（example.invalid / 占位形态；非敏感引用值）。
+_INTAKE_ENV = {
+    "INTAKE_AI_BASE_URL": "https://intake-models.example.invalid/v1",
+    "INTAKE_AI_MODEL": "intake-production-model-01",
+    "INTAKE_AI_CREDENTIAL_REF": "ai-intake-production-ref",
+}
+
+
+def test_default_production_settings_resolve_full_configuration() -> None:
+    """``resolve_intake_production_settings``：真实内置目录 + 权威派生行 + 受控
+    prompt/profile（env 只提供三个引用值；repr 不含值）。"""
+    from commerce_ops.cli import intake_settings as intake_settings_mod
+
+    production = intake_settings_mod.resolve_intake_production_settings(_INTAKE_ENV)
+    assert type(production) is intake_settings_mod.IntakeProductionSettings
+    registry = production.product_types
+    assert type(registry) is ProductTypeRegistry
+    keys = registry.type_keys()
+    assert keys  # 非空（内置 leggings/shawl 等）
+    assert production.adapter_rows == tuple(
+        (key, registry.versions(key)[-1]) for key in keys
+    )
+    # 真实受控生成设置（与代码内常量一致；profile 无 secret 面）
+    settings = production.generation_settings
+    assert settings.prompt == intake_settings_mod.INTAKE_PRODUCTION_PROMPT.strip()
+    assert settings.profile.profile_key == intake_settings_mod.INTAKE_PROFILE_KEY
+    assert settings.profile.base_url == _INTAKE_ENV["INTAKE_AI_BASE_URL"]
+    assert settings.profile.model == _INTAKE_ENV["INTAKE_AI_MODEL"]
+    assert settings.profile.credential_ref == _INTAKE_ENV["INTAKE_AI_CREDENTIAL_REF"]
+    assert settings.profile.supports_vision is True
+    assert settings.adapter_rows == production.adapter_rows
+    assert "credential_ref" not in settings.profile.to_public()
+    blob = f"{production!r}"
+    assert _INTAKE_ENV["INTAKE_AI_BASE_URL"] not in blob
+    assert _INTAKE_ENV["INTAKE_AI_MODEL"] not in blob
+
+
+def test_default_bundle_real_object_graph_from_production_settings(tmp_path) -> None:
+    """默认真实 bundle：同一真实 Runtime + 已解析设置 → 九字段真实对象图、内置
+    目录选项（每个内置类型一行）；构造零 secret IO（secrets 根不存在也不读写）、
+    不发网络、不写运行态。"""
+    from commerce_ops.cli import intake_composition
+    from commerce_ops.cli import intake_settings as intake_settings_mod
+    from commerce_ops.web.api.intake import IntakeApiServices
+
+    production = intake_settings_mod.resolve_intake_production_settings(_INTAKE_ENV)
+    config = RuntimeConfig(
+        data_root=str(tmp_path / "data-root"),
+        secrets_root=str(tmp_path / "secrets-root"),
+    )
+    # secrets 根故意不创建：默认装配（含 FileCredentialResolver）必须零 IO
+    initialize_runtime(config)
+    runtime = open_runtime(config)
+    before = sorted(
+        p.relative_to(runtime.data_paths.real_data_root)
+        for p in Path(runtime.data_paths.real_data_root).rglob("*")
+    )
+    bundle = intake_composition.build_default_intake_api_services(
+        runtime, settings=production
+    )
+    assert isinstance(bundle, IntakeApiServices)
+    after = sorted(
+        p.relative_to(runtime.data_paths.real_data_root)
+        for p in Path(runtime.data_paths.real_data_root).rglob("*")
+    )
+    assert after == before  # 构造零写运行态
+    assert not Path(config.secrets_root).exists()  # 构造零 secret IO
+    # 真实仓储身份（与显式注入路径同一内核）
+    from commerce_ops.infrastructure.sqlite import SQLiteIntakeSessionRepository
+
+    assert isinstance(bundle.create._sessions, SQLiteIntakeSessionRepository)
+    # 受控选项 = 内置目录确定性派生行；label 来自内置目录定义（每类型恰好一行）
+    options = bundle.product_types.list_product_types()
+    assert [o.product_type_key for o in options] == [
+        key for key, _ in production.adapter_rows
+    ]
+    assert [o.adapter_version for o in options] == [
+        version for _, version in production.adapter_rows
+    ]
+    for option, (key, version) in zip(options, production.adapter_rows):
+        definition = production.product_types.get(key, version)
+        assert option.label_es == getattr(getattr(definition, "name_es", None),
+                                          "value", None)
+    # 类型不匹配的设置对象 → 稳定 dependency_invalid（不静默接受任意配置）
+    with pytest.raises(ConfigurationError):
+        intake_composition.build_default_intake_api_services(  # type: ignore[arg-type]
+            runtime, settings=object()
+        )
+
+
+def test_default_settings_with_http_remote_fails_closed() -> None:
+    """解析期 HTTP remote → 稳定 configuration_error（不回显 URL），不降级。"""
+    from commerce_ops.cli import intake_settings as intake_settings_mod
+
+    env = dict(_INTAKE_ENV)
+    env["INTAKE_AI_BASE_URL"] = "http://models.example.invalid/v1"
+    with pytest.raises(ConfigurationError) as err:
+        intake_settings_mod.resolve_intake_production_settings(env)
+    assert err.value.details["reason"] == "intake_ai_base_url_invalid"
+    assert env["INTAKE_AI_BASE_URL"] not in str(err.value)
+    assert "\n" not in err.value.message

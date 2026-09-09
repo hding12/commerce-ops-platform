@@ -70,6 +70,9 @@ chmod 0640 /etc/commerce-ops-platform/secrets/credentials/*.json` 校正（此�
    example.com:8080`）；`WEB_BIND` 定制值即 systemd web serve 实际监听的回环地址。
    留空/缺失时 web serve 启动即 fail-closed（`deploy apply` 后 web 单元会以
    configuration_error 退出，属预期安全行为——补齐 env 后 `deploy apply` 生效）。
+   同时填写商品入库三项非敏感配置 `INTAKE_AI_BASE_URL` / `INTAKE_AI_MODEL` /
+   `INTAKE_AI_CREDENTIAL_REF`（见 §8；模板默认值为 example.invalid 占位，正式部署
+   必须替换；API key 另经 `credential put` 写入 secrets 根，不落 env）。
 3. `commerce-ops user add <username> --role <role>`：创建首个启用用户，生成 users.caddy，
    对候选组合 `caddy validate`；Caddy 未 active ⇒ 不 reload，记录 pending_apply。
 4. `commerce-ops deploy apply`：preflight 要求 ≥1 启用用户且 users.caddy 有对应条目，
@@ -119,3 +122,28 @@ CLI（`commerce-ops deploy <verb>` 命令族由后续会话落地后，install.s
 模板/单元渲染后的最终语法（如 `header_up` 覆盖写法与可选加固行）须在真实部署机对应 Caddy
 版本上经 `caddy validate` + 伪造头实测收口（S7-01 合同 §7 核对项 8）；本仓库提交不包含真实
 部署机的二进制实测证据。真实安装、生产端口与正式运行态不在本阶段触碰。
+
+## 8. 商品入库（Intake）远端模型配置（非敏感；S7-01ac）
+
+`commerce-ops.env` 新增三项**非敏感**运行配置，`web serve` 在**实际分派时**从同一 environ
+解析并装配真实 Intake 服务（缺少任何一项或配置非法 → 启动即 `configuration_error`，不降级）：
+
+| 环境键 | 含义 | 说明 |
+| --- | --- | --- |
+| `INTAKE_AI_BASE_URL` | 远端 OpenAI-compatible 端点根地址 | 只允许 **HTTPS 且非本地回环**（拒绝 HTTP remote / 127.0.0.1 / localhost） |
+| `INTAKE_AI_MODEL` | 远端模型标识 | 只允许字母数字与 `. _ : / + -`；非敏感，不含账号口令 |
+| `INTAKE_AI_CREDENTIAL_REF` | secrets 根中凭证的**引用名** | 只保存引用、永不写 key 本身 |
+
+约束与运维要点：
+
+- env 模板默认值只用 `example.invalid` 保留域名与占位形态（
+  `INTAKE_AI_BASE_URL=https://intake-models.example.invalid/v1` 等），**不含真实域名、
+  模型账号或任何 secret**；正式部署前必须替换为真实模型网关与模型标识。
+- **API key 不落 env**：由 root 执行
+  `commerce-ops credential put <INTAKE_AI_CREDENTIAL_REF 值> --kind ai_api_key` 写入
+  secrets 根（`/etc/commerce-ops-platform/secrets/credentials/`）；web/worker 只在实际
+  推理时经只读凭证解析面按该引用读取，任何阶段都不把 key 放进 env、文档或交付物。
+- 受控 prompt、模型 Profile/provider/capabilities、prompt·schema 版本与超时均来自代码内
+  受控常量（`commerce_ops.cli.intake_settings`），**env 不能注入任意 prompt 或 secret**。
+- 变更 env 后执行 `commerce-ops deploy apply` 生效；`web serve` 缺三项、base URL 非
+  HTTPS/回环、坏 model/ref 或内置商品类型目录为空时，都会在引导/业务写之前稳定失败。

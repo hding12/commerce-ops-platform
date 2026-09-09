@@ -1,0 +1,488 @@
+"""S7-01ac 商品入库（Intake）远端模型**生产非敏感配置**解析面。
+
+定位与边界（本文件 = 纯解析/装配面，供 ``cli.web``（``web serve`` 生产默认
+装配）与部署 env 使用；**不注册任何 CLI 命令**、不实现进程生命周期）：
+
+- **环境键精确冻结**：``INTAKE_AI_BASE_URL`` / ``INTAKE_AI_MODEL`` /
+  ``INTAKE_AI_CREDENTIAL_REF`` 三项均必填、非敏感（URL/model/凭证**引用**名）。
+  拒绝首尾/内部空白、控制字符与非法形态；base URL 必须是**远端 HTTPS**
+  （拒绝 HTTP remote 与本地回环/LM Studio 形态——本地模型走 ``lm_studio``
+  provider，不在本生产配置面）；公开错误只含固定中文 message + 稳定 reason，
+  **不回显任何环境值**。
+- **代码内受控版本常量，env 一律不能注入**：模型 Profile key / provider kind
+  （固定 ``openai_compatible``）/ capabilities（``text`` + ``vision``）/
+  受控 prompt 正文（``INTAKE_PRODUCTION_PROMPT``，明确 es-CL 正式字段 + 中文
+  审核解释，禁止 AI 决定价格/库存/成本/渠道 ID/发布）/ prompt·schema 版本
+  （``v1``）/ 单次生成超时（60s）都在本模块常量冻结；env 只提供 base_url /
+  model / credential_ref 三个**引用**值。API key **永不进入配置**——只经
+  ``credential_ref`` 在真正模型调用时由统一 ``FileCredentialResolver`` 解析。
+- **默认 Product Type 目录与 adapter 版本**：``load_intake_product_types()``
+  只加载 ``core.product_types.load_builtin_catalog()``（内置正式目录，空/损坏/
+  重复冲突一律 fail-closed → 稳定 ``configuration_error``）；adapter 版本由
+  ``derive_intake_adapter_rows()`` 从内置定义的**权威 (key, version)** 确定性
+  派生（每个已加载 key 恰好一行、取该 key 确定性版本序的受控当前版本、绝不静默
+  丢弃任何内置类型、绝不受用户映射影响）。
+- ``resolve_intake_production_settings(environ)`` 把上述合并为不可变
+  ``IntakeProductionSettings``（真实 ``ProductTypeRegistry`` + 真实
+  ``IntakeGenerationSettings``，见 ``infrastructure.intake.production_ports``）：
+  一切配置违约（缺值/HTTP remote/坏 model/ref/空内置目录）在此**构造期**抛稳定
+  ``ConfigurationError``——早于任何 app/runtime 业务写；构造零网络/零 secret IO
+  （内置目录是随包的只读资源）。运行时再经 ``intake_composition`` 用同一
+  Runtime 装配真实 ``IntakeApiServices``。
+- **导入纪律**：本模块顶层只 import Python 标准库 + 已冻结错误模型；product-core
+  与 ``commerce_ops.infrastructure.intake`` 均在函数内惰性导入——导入本模块零
+  业务副作用。``repr`` 恒为最小安全形态，不携带 URL/model/ref 值。
+
+稳定 reason token（本模块冻结；追加须 Codex 审核）：``intake_ai_env_required`` /
+``intake_ai_base_url_invalid`` / ``intake_ai_model_invalid`` /
+``intake_ai_credential_ref_invalid`` / ``intake_catalog_unavailable`` /
+``intake_catalog_invalid``；受控生成设置违约沿用 production_ports 的
+``generation_settings_invalid``。
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import urllib.parse
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from commerce_ops.application.contracts.errors import ConfigurationError
+
+__all__ = [
+    "INTAKE_ENV_KEYS",
+    "ENV_INTAKE_AI_BASE_URL",
+    "ENV_INTAKE_AI_MODEL",
+    "ENV_INTAKE_AI_CREDENTIAL_REF",
+    "INTAKE_PROFILE_KEY",
+    "INTAKE_PROVIDER_KIND",
+    "INTAKE_CAPABILITIES",
+    "INTAKE_PROMPT_VERSION",
+    "INTAKE_SCHEMA_VERSION",
+    "INTAKE_TIMEOUT_SECONDS",
+    "INTAKE_PRODUCTION_PROMPT",
+    "REASON_ENV_REQUIRED",
+    "REASON_BASE_URL_INVALID",
+    "REASON_MODEL_INVALID",
+    "REASON_CREDENTIAL_REF_INVALID",
+    "REASON_CATALOG_UNAVAILABLE",
+    "REASON_CATALOG_INVALID",
+    "IntakeEnvSettings",
+    "IntakeProductionSettings",
+    "resolve_intake_env_settings",
+    "load_intake_product_types",
+    "derive_intake_adapter_rows",
+    "resolve_intake_production_settings",
+]
+
+# ---------------------------------------------------------------------------
+# 冻结环境键（单一事实来源；web serve / 部署 env 共用）
+# ---------------------------------------------------------------------------
+
+ENV_INTAKE_AI_BASE_URL = "INTAKE_AI_BASE_URL"
+ENV_INTAKE_AI_MODEL = "INTAKE_AI_MODEL"
+ENV_INTAKE_AI_CREDENTIAL_REF = "INTAKE_AI_CREDENTIAL_REF"
+
+#: 三项 Intake 环境键（全部必填；非敏感引用值，不携带任何 key）。
+INTAKE_ENV_KEYS: tuple[str, ...] = (
+    ENV_INTAKE_AI_BASE_URL,
+    ENV_INTAKE_AI_MODEL,
+    ENV_INTAKE_AI_CREDENTIAL_REF,
+)
+
+# ---------------------------------------------------------------------------
+# 代码内受控版本常量（env 一律不能注入；变更须 Codex 审核）
+# ---------------------------------------------------------------------------
+
+#: 生产模型 Profile key（machine token；与 task_type=``intake_proposal`` 绑定）。
+INTAKE_PROFILE_KEY = "intake_production_v1"
+#: 生产 provider 固定为远端 OpenAI-compatible（本地 LM Studio 走其它配置面）。
+INTAKE_PROVIDER_KIND = "openai_compatible"
+#: 生产能力固定含 text + vision（Web 入库支持图片与网页正文双模态）。
+INTAKE_CAPABILITIES: tuple[str, ...] = ("text", "vision")
+#: 受控 prompt / schema 版本标签（非敏感；与 ``INTAKE_PROPOSAL_SCHEMA`` 关联）。
+INTAKE_PROMPT_VERSION = "v1"
+INTAKE_SCHEMA_VERSION = "v1"
+#: 单次远端生成超时（秒；与 workflow_generation.DEFAULT_TIMEOUT_SECONDS 同值）。
+INTAKE_TIMEOUT_SECONDS = 60.0
+
+#: 生产受控 Prompt 正文（代码内常量；绝不从 env/文件读取）。
+#:
+#: 语言纪律：正式商品字段用智利西班牙语（es-CL）；每个字段必须给**中文**简短
+#: 审核解释（explanation_zh）。**AI 永不决定**价格/库存/成本/渠道 ID/发布——
+#: 这些正式值不在 Proposal Schema 内，任何携带尝试都会被下游 Schema 拒绝；
+#: 只补可验证字段，缺失/歧义不猜测（低置信度或省略）。
+INTAKE_PRODUCTION_PROMPT = (
+    "Eres el asistente de alta de productos de Commerce Ops para Chile.\n"
+    "A partir del texto de la página y de las fotos del contexto, genera el "
+    "Proposal JSON conforme al esquema entregado, sin omitir campos obligatorios.\n"
+    "Reglas ineludibles:\n"
+    "- Los campos formales del catálogo se escriben en español de Chile "
+    "(es-CL): name_es, labels y valores locales deben usar locale=es-CL.\n"
+    "- Nunca decidas ni sugieras precios, stock, costos, IDs de canal o "
+    "publicación: esos valores no pertenecen al esquema y cualquier intento de "
+    "incluirlos será rechazado.\n"
+    "- Para cada campo aportado, escribe en explanation_zh una explicación "
+    "breve en 中文 (chino) indicando la evidencia del contexto cuando exista.\n"
+    "- Solo completa campos verificables en el contexto; si un dato falta o es "
+    "ambiguo, no lo inventes: omítelo o márcalo con confianza baja.\n"
+)
+
+# ---------------------------------------------------------------------------
+# 稳定 reason token（本模块冻结；追加须 Codex 审核）
+# ---------------------------------------------------------------------------
+
+#: 三项 Intake 环境键缺失或空白。
+REASON_ENV_REQUIRED: str = "intake_ai_env_required"
+#: base URL 非法（含空白/控制字符/非 HTTPS/本地回环/URL 形态非法/超长）。
+REASON_BASE_URL_INVALID: str = "intake_ai_base_url_invalid"
+#: model 标识非法（含空白/控制字符/超长/非法字符）。
+REASON_MODEL_INVALID: str = "intake_ai_model_invalid"
+#: credential_ref 非法（含空白/控制字符/非法 token 形态）。
+REASON_CREDENTIAL_REF_INVALID: str = "intake_ai_credential_ref_invalid"
+#: 内置 Product Type 目录不可用（空/损坏/加载失败）。
+REASON_CATALOG_UNAVAILABLE: str = "intake_catalog_unavailable"
+#: 内置目录内容与派生违约（空注册表/无版本/派生未注册行——正常内置不可达）。
+REASON_CATALOG_INVALID: str = "intake_catalog_invalid"
+
+# 词法上限（与 application.ai.contracts 冻结上限一致；超限一律拒绝）。
+_MAX_BASE_URL_CHARS = 2048
+_MAX_MODEL_CHARS = 200
+_MAX_REF_CHARS = 256
+# 拒绝任何空白（含首尾已剥离后残留的内部空白）与控制字符。
+_WS_OR_CONTROL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+# model / credential_ref 的受控形态（与 application.ai.contracts 同一词法）。
+_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]*")
+_OPAQUE_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}")
+
+
+def _required(message: str, *, env_key: str) -> ConfigurationError:
+    return ConfigurationError(
+        message,
+        details={"field": env_key, "reason": REASON_ENV_REQUIRED},
+    )
+
+
+def _invalid(message: str, *, env_key: str, reason: str) -> ConfigurationError:
+    return ConfigurationError(
+        message,
+        details={"field": env_key, "reason": reason},
+    )
+
+
+def _effective_environ(environ: Mapping[str, str] | None) -> Mapping[str, str]:
+    """environ 归一：``None`` 时取进程环境（与 ``cli.web`` 同一来源语义）。"""
+    return os.environ if environ is None else environ
+
+
+def _clean_base_url(raw: str) -> str:
+    """远端 HTTPS base URL 清洗（拒绝 HTTP remote 与本地回环；值不回显）。"""
+    if len(raw) > _MAX_BASE_URL_CHARS or _WS_OR_CONTROL_RE.search(raw) is not None:
+        raise _invalid(
+            "INTAKE_AI_BASE_URL 含非法空白/控制字符或超长",
+            env_key=ENV_INTAKE_AI_BASE_URL,
+            reason=REASON_BASE_URL_INVALID,
+        )
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        raise _invalid(
+            "INTAKE_AI_BASE_URL 不是合法的远端 HTTPS 地址",
+            env_key=ENV_INTAKE_AI_BASE_URL,
+            reason=REASON_BASE_URL_INVALID,
+        ) from None
+    scheme = parts.scheme.lower()
+    hostname = parts.hostname
+    if (
+        parts.username is not None or parts.password is not None
+        or parts.query or parts.fragment
+    ):
+        raise _invalid(
+            "INTAKE_AI_BASE_URL 不是合法的远端 HTTPS 地址",
+            env_key=ENV_INTAKE_AI_BASE_URL,
+            reason=REASON_BASE_URL_INVALID,
+        )
+    if scheme != "https" or not hostname:
+        raise _invalid(
+            "INTAKE_AI_BASE_URL 必须是远端 HTTPS 地址（拒绝 HTTP remote）",
+            env_key=ENV_INTAKE_AI_BASE_URL,
+            reason=REASON_BASE_URL_INVALID,
+        )
+    try:
+        explicit_port = parts.port
+    except ValueError:
+        raise _invalid(
+            "INTAKE_AI_BASE_URL 端口必须在 1–65535 之间",
+            env_key=ENV_INTAKE_AI_BASE_URL,
+            reason=REASON_BASE_URL_INVALID,
+        ) from None
+    if explicit_port is not None and not (1 <= explicit_port <= 65535):
+        raise _invalid(
+            "INTAKE_AI_BASE_URL 端口必须在 1–65535 之间",
+            env_key=ENV_INTAKE_AI_BASE_URL,
+            reason=REASON_BASE_URL_INVALID,
+        )
+    try:
+        hostname.encode("ascii")
+    except UnicodeEncodeError:
+        raise _invalid(
+            "INTAKE_AI_BASE_URL 不是合法的远端 HTTPS 地址",
+            env_key=ENV_INTAKE_AI_BASE_URL,
+            reason=REASON_BASE_URL_INVALID,
+        ) from None
+    host = hostname.lower()
+    if host == "localhost":
+        raise _invalid(
+            "INTAKE_AI_BASE_URL 必须是远端地址（拒绝本地回环）",
+            env_key=ENV_INTAKE_AI_BASE_URL,
+            reason=REASON_BASE_URL_INVALID,
+        )
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            raise _invalid(
+                "INTAKE_AI_BASE_URL 必须是远端地址（拒绝本地回环）",
+                env_key=ENV_INTAKE_AI_BASE_URL,
+                reason=REASON_BASE_URL_INVALID,
+            )
+    except ValueError:
+        pass  # 域名等非 IP 形态继续
+    return raw
+
+
+def _clean_model(raw: str) -> str:
+    """远端模型标识清洗（与 application.ai.contracts 同一 token 词法）。"""
+    if (
+        len(raw) > _MAX_MODEL_CHARS or _WS_OR_CONTROL_RE.search(raw) is not None
+        or ".." in raw or _MODEL_RE.fullmatch(raw) is None
+    ):
+        raise _invalid(
+            "INTAKE_AI_MODEL 不是合法的远端模型标识（只允许字母数字与 . _ : / + -）",
+            env_key=ENV_INTAKE_AI_MODEL,
+            reason=REASON_MODEL_INVALID,
+        )
+    return raw
+
+
+def _clean_credential_ref(raw: str) -> str:
+    """凭证引用清洗（只引用 secrets 根的 credential ref；不携带 key 值）。"""
+    if (
+        len(raw) > _MAX_REF_CHARS or _WS_OR_CONTROL_RE.search(raw) is not None
+        or _OPAQUE_TOKEN_RE.fullmatch(raw) is None
+    ):
+        raise _invalid(
+            "INTAKE_AI_CREDENTIAL_REF 不是合法的凭证引用标识"
+            "（只允许字母数字与 . _ -）",
+            env_key=ENV_INTAKE_AI_CREDENTIAL_REF,
+            reason=REASON_CREDENTIAL_REF_INVALID,
+        )
+    return raw
+
+
+def _read_required_env(
+    environ: Mapping[str, str], env_key: str,
+) -> str:
+    """读取并剥离首尾空白；缺失/空白 → ``intake_ai_env_required``。"""
+    raw = environ.get(env_key)
+    if raw is None:
+        raise _required(
+            "缺少商品入库 AI 配置：必须显式设置 INTAKE_AI_BASE_URL / "
+            "INTAKE_AI_MODEL / INTAKE_AI_CREDENTIAL_REF 三个环境变量"
+            "（配置为 URL/模型/凭证引用等非敏感值；API key 请用 "
+            "commerce-ops credential CLI 写入 secrets 根）",
+            env_key=env_key,
+        )
+    cleaned = raw.strip()
+    if not cleaned:
+        raise _required(
+            "缺少商品入库 AI 配置：环境变量值不能为空白"
+            "（必须显式设置 INTAKE_AI_BASE_URL / INTAKE_AI_MODEL / "
+            "INTAKE_AI_CREDENTIAL_REF）",
+            env_key=env_key,
+        )
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
+# 值对象（不可变；repr 不携带任何值）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class IntakeEnvSettings:
+    """从 environ 解析出的三项 Intake 非敏感引用值（不可变；构造即校验）。
+
+    ``base_url`` 已是清洗后的远端 HTTPS 值；``model`` / ``credential_ref`` 已是
+    受控 token 形态。只承载**引用**，永不携带 API key；``repr`` 不含值。
+    """
+
+    base_url: str
+    model: str
+    credential_ref: str
+
+    def __repr__(self) -> str:
+        return "IntakeEnvSettings(<redacted>)"
+
+
+def resolve_intake_env_settings(
+    environ: Mapping[str, str] | None = None,
+) -> IntakeEnvSettings:
+    """从 environ 解析三项 Intake 环境键（纯词法/语义校验；零 IO）。
+
+    缺失/空白 → ``configuration_error``/``intake_ai_env_required``；非法形态
+    （HTTP remote、本地回环、空白/控制字符、坏 model/ref）→ 对应稳定 reason；
+    公开 message 固定、不回显任何环境值。
+    """
+    env = _effective_environ(environ)
+    base_url = _read_required_env(env, ENV_INTAKE_AI_BASE_URL)
+    model = _read_required_env(env, ENV_INTAKE_AI_MODEL)
+    credential_ref = _read_required_env(env, ENV_INTAKE_AI_CREDENTIAL_REF)
+    return IntakeEnvSettings(
+        base_url=_clean_base_url(base_url),
+        model=_clean_model(model),
+        credential_ref=_clean_credential_ref(credential_ref),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 默认 Product Type 目录与 adapter 版本派生（内置权威；无用户映射）
+# ---------------------------------------------------------------------------
+
+
+def load_intake_product_types() -> Any:
+    """加载随包发布的正式内置 Product Type 目录（唯一默认入口）。
+
+    委托 ``core.product_types.load_builtin_catalog()``（只读 package data）；
+    空目录/损坏/重复冲突/加载失败统一映射为稳定 ``configuration_error``
+    （reason ``intake_catalog_unavailable``；message 固定、不含路径/正文）。
+    """
+    try:
+        from core.product_types import ProductTypeRegistry
+        from core.product_types import load_builtin_catalog
+
+        registry = load_builtin_catalog()
+    except ConfigurationError:
+        raise
+    except Exception:  # noqa: BLE001 —— 内置目录任何失败统一 fail-closed
+        raise ConfigurationError(
+            "内置 Product Type 目录不可用或为空，拒绝启动商品入库生成配置",
+            details={"reason": REASON_CATALOG_UNAVAILABLE},
+        ) from None
+    if type(registry) is not ProductTypeRegistry:
+        raise ConfigurationError(
+            "内置 Product Type 目录不可用（类型非法）",
+            details={"reason": REASON_CATALOG_UNAVAILABLE},
+        )
+    return registry
+
+
+def derive_intake_adapter_rows(registry: Any) -> tuple[tuple[str, str], ...]:
+    """从内置目录的**权威 (key, version)** 确定性派生 adapter 行。
+
+    - 每个已加载 product_type_key 恰好一行（不静默丢弃任何内置类型）；
+    - 每行取该 key 的确定性版本序（``registry.versions`` 已排序）的**受控当前
+      版本**（版本元组末项），不接受任何用户自由映射；
+    - 派生行必须能在同一 Registry 精确 ``get``（防御：正常内置不可达），空注册
+      表/无版本 key → 稳定 ``configuration_error``（reason
+      ``intake_catalog_invalid``）。返回按 key 确定性排序。
+    """
+    try:
+        from core.product_types import ProductTypeRegistry
+    except ConfigurationError:
+        raise
+    if type(registry) is not ProductTypeRegistry:
+        raise ConfigurationError(
+            "内置 Product Type 目录内容非法",
+            details={"reason": REASON_CATALOG_INVALID},
+        )
+    keys = tuple(registry.type_keys())
+    if not keys:
+        raise ConfigurationError(
+            "内置 Product Type 目录为空，无法派生受控生成配置",
+            details={"reason": REASON_CATALOG_INVALID},
+        )
+    rows: list[tuple[str, str]] = []
+    for key in keys:
+        versions = tuple(registry.versions(key))
+        if not versions:
+            raise ConfigurationError(
+                "内置 Product Type 目录内容非法（类型缺少版本）",
+                details={"reason": REASON_CATALOG_INVALID},
+            )
+        version = versions[-1]
+        if registry.get(key, version) is None:
+            raise ConfigurationError(
+                "派生的 adapter 版本未在内置目录注册",
+                details={"reason": REASON_CATALOG_INVALID},
+            )
+        rows.append((key, version))
+    return tuple(rows)
+
+
+# ---------------------------------------------------------------------------
+# 完整生产配置（环境值 + 内置目录 + 受控 prompt/profile → 真实 Settings）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class IntakeProductionSettings:
+    """一次完整解析的 Intake 生产配置（不可变；零 secret）。
+
+    - ``env``：三项 environ 引用值（``IntakeEnvSettings``）。
+    - ``product_types``：真实内置 ``ProductTypeRegistry``（默认目录）。
+    - ``adapter_rows``：由内置目录确定性派生的 ``(key, version)`` 行。
+    - ``generation_settings``：真实 ``IntakeGenerationSettings``（受控
+      profile/prompt/版本/超时 + 上述行；见 ``infrastructure.intake``）。
+    ``repr`` 不含 URL/model/ref/正文。
+    """
+
+    env: IntakeEnvSettings
+    product_types: Any
+    adapter_rows: tuple[tuple[str, str], ...] = field(default=())
+    generation_settings: Any = field(default=None)
+
+    def __repr__(self) -> str:
+        return f"IntakeProductionSettings(types={len(self.adapter_rows)})"
+
+
+def resolve_intake_production_settings(
+    environ: Mapping[str, str] | None = None,
+) -> IntakeProductionSettings:
+    """从 environ + 内置目录构造完整 Intake 生产配置（零网络/零 secret IO）。
+
+    顺序（全部在 app/runtime 业务写之前 fail-closed）：
+
+    1. ``resolve_intake_env_settings``：三项 env 引用值词法/语义校验；
+    2. ``load_intake_product_types``：内置目录（空/损坏 → 稳定配置错误）；
+    3. ``derive_intake_adapter_rows``：权威 (key, version) 确定性派生；
+    4. 用代码内受控常量（profile/provider/capabilities/受控 prompt/版本/超时）
+       构造真实 ``IntakeGenerationSettings``——任何违约（如生产_ports 复核失败）
+       保持其稳定 ``configuration_error``（reason ``generation_settings_invalid``），
+       不自动切模型、不重试、不降级。
+    """
+    from commerce_ops.infrastructure.intake import IntakeGenerationSettings
+
+    env = resolve_intake_env_settings(environ)
+    registry = load_intake_product_types()
+    rows = derive_intake_adapter_rows(registry)
+    generation_settings = IntakeGenerationSettings(
+        profile_key=INTAKE_PROFILE_KEY,
+        provider_kind=INTAKE_PROVIDER_KIND,
+        base_url=env.base_url,
+        model=env.model,
+        capabilities=INTAKE_CAPABILITIES,
+        credential_ref=env.credential_ref,
+        prompt=INTAKE_PRODUCTION_PROMPT,
+        prompt_version=INTAKE_PROMPT_VERSION,
+        schema_version=INTAKE_SCHEMA_VERSION,
+        timeout_seconds=INTAKE_TIMEOUT_SECONDS,
+        adapter_versions=dict(rows),
+    )
+    return IntakeProductionSettings(
+        env=env,
+        product_types=registry,
+        adapter_rows=rows,
+        generation_settings=generation_settings,
+    )

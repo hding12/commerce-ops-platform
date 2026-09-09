@@ -166,6 +166,77 @@ def test_env_template_keys_match_frozen_order() -> None:
     assert placeholder_keys == ["APP_VERSION", "RELEASE_ID"]
 
 
+def test_env_template_intake_keys_non_sensitive_defaults() -> None:
+    """S7-01ac：env 模板含商品入库三项非敏感键（默认值只用 example.invalid/
+    占位形态，不落真实域名/模型账号/secret）。"""
+    template = m.load_asset_text(str(ASSET_ROOT), m.ASSET_ENV_TEMPLATE)
+    mapping = m.parse_env_text(template)
+    for key in (
+        "INTAKE_AI_BASE_URL",
+        "INTAKE_AI_MODEL",
+        "INTAKE_AI_CREDENTIAL_REF",
+    ):
+        assert key in mapping
+        assert mapping[key]  # 非空
+        assert "__" not in mapping[key]  # 无残留占位符
+    assert mapping["INTAKE_AI_BASE_URL"] == m.DEFAULT_INTAKE_AI_BASE_URL
+    assert mapping["INTAKE_AI_BASE_URL"].startswith("https://")
+    assert "example.invalid" in mapping["INTAKE_AI_BASE_URL"]
+    assert "example" in mapping["INTAKE_AI_MODEL"]
+    assert "example" in mapping["INTAKE_AI_CREDENTIAL_REF"]
+
+
+def test_env_config_intake_keys_parse_and_roundtrip() -> None:
+    """S7-01ac：EnvConfig 精确键集含三项 Intake 键；合法值解析/回环一致；三项为
+    可选键（旧 env 文件缺失时按冻结 example.invalid 占位默认补齐，升级兼容）。"""
+    mapping = _env_mapping(
+        INTAKE_AI_BASE_URL="https://custom-models.example.invalid/v2",
+        INTAKE_AI_MODEL="custom-intake-model-x",
+        INTAKE_AI_CREDENTIAL_REF="custom-ai-ref-01",
+    )
+    cfg = m.EnvConfig.parse(mapping)
+    assert cfg.intake_ai_base_url == "https://custom-models.example.invalid/v2"
+    assert cfg.intake_ai_model == "custom-intake-model-x"
+    assert cfg.intake_ai_credential_ref == "custom-ai-ref-01"
+    emitted = cfg.as_env_mapping()
+    assert emitted["INTAKE_AI_BASE_URL"] == "https://custom-models.example.invalid/v2"
+    assert emitted["INTAKE_AI_MODEL"] == "custom-intake-model-x"
+    assert emitted["INTAKE_AI_CREDENTIAL_REF"] == "custom-ai-ref-01"
+    assert list(emitted) == list(m.ENV_TEMPLATE_KEYS)
+    again = m.EnvConfig.parse(emitted)
+    assert again.as_env_mapping() == emitted
+    # 旧 env 文件缺失三项键 → 按冻结占位默认补齐（不阻塞升级/解析）
+    legacy = _env_mapping()
+    for key in (
+        "INTAKE_AI_BASE_URL",
+        "INTAKE_AI_MODEL",
+        "INTAKE_AI_CREDENTIAL_REF",
+    ):
+        del legacy[key]
+    legacy_cfg = m.EnvConfig.parse(legacy)
+    assert legacy_cfg.intake_ai_base_url == m.DEFAULT_INTAKE_AI_BASE_URL
+    assert legacy_cfg.intake_ai_model == m.DEFAULT_INTAKE_AI_MODEL
+    assert legacy_cfg.intake_ai_credential_ref == m.DEFAULT_INTAKE_AI_CREDENTIAL_REF
+    assert list(legacy_cfg.as_env_mapping()) == list(m.ENV_TEMPLATE_KEYS)
+
+
+def test_env_config_intake_blank_or_placeholder_rejected() -> None:
+    """S7-01ac：EnvConfig 拒绝三项 Intake 键空白/残留占位符（消息不回显值）。"""
+    for key in (
+        "INTAKE_AI_BASE_URL",
+        "INTAKE_AI_MODEL",
+        "INTAKE_AI_CREDENTIAL_REF",
+    ):
+        blank = _env_mapping(**{key: "   "})
+        with pytest.raises(ConfigurationError) as err:
+            m.EnvConfig.parse(blank)
+        _assert_config_error(err.value, m.REASON_INVALID_VALUE)
+        placeholder = _env_mapping(**{key: "__RELEASE_ID__"})
+        with pytest.raises(ConfigurationError) as err:
+            m.EnvConfig.parse(placeholder)
+        _assert_config_error(err.value, m.REASON_LEFT_PLACEHOLDER)
+
+
 # ---------------------------------------------------------------------------
 # B. env 缺键 / 未知键 / 占位符 / 端口与回环 / 路径重叠
 # ---------------------------------------------------------------------------
@@ -756,18 +827,32 @@ def test_ownership_rules_declare_frozen_matrix() -> None:
 
 
 def test_templates_are_free_of_banned_literals() -> None:
-    banned = ("https://", "http://", "tls", "s-ui", "oauth", "vpn")
-    template_assets = (
-        m.ASSET_ENV_TEMPLATE,
+    """Caddy/单元模板禁止任何传输安全字面量；env 模板禁止明文/传输安全配置面。
+
+    S7-01ac 例外：env 模板的 ``INTAKE_AI_BASE_URL`` 默认值按需求使用 example.invalid
+    的 **HTTPS** 示例 URL（web serve 权威校验要求远端 HTTPS），因此 env 面只继续
+    禁止 ``http://``（明文）与 tls/oauth/vpn/s-ui 等配置面字面量，并显式断言该
+    HTTPS 示例形态存在（不落真实域名）。
+    """
+    caddy_assets = (
         m.ASSET_CADDY_TEMPLATE,
         m.ASSET_WEB_UNIT,
         m.ASSET_WORKER_UNIT,
         m.ASSET_CADDY_UNIT,
     )
-    for name in template_assets:
+    for name in caddy_assets:
         text = m.load_asset_text(str(ASSET_ROOT), name).lower()
+        banned = ("https://", "http://", "tls", "s-ui", "oauth", "vpn")
         hits = [token for token in banned if token in text]
         assert not hits, f"{name} 包含被禁止字面量：{hits}"
+    env_text = m.load_asset_text(str(ASSET_ROOT), m.ASSET_ENV_TEMPLATE).lower()
+    env_banned = ("http://", "tls", "s-ui", "oauth", "vpn")
+    hits = [token for token in env_banned if token in env_text]
+    assert not hits, f"{m.ASSET_ENV_TEMPLATE} 包含被禁止字面量：{hits}"
+    # S7-01ac：env 模板含 HTTPS example.invalid 示例（非真实域名）
+    assert "https://intake-models.example.invalid/v1" in m.load_asset_text(
+        str(ASSET_ROOT), m.ASSET_ENV_TEMPLATE
+    )
 
 
 # ---------------------------------------------------------------------------

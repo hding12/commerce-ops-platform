@@ -105,12 +105,24 @@ ENV_TEMPLATE_KEYS: tuple[str, ...] = (
     "COMMERCE_OPS_CADDY_USERS_FILE",
     "WEB_BIND",
     "WEB_ALLOWED_HOSTS",
+    # S7-01ac：商品入库远端模型三项**非敏感**配置（web serve 分派时从同一
+    # environ 解析；三项均必填、base URL 必须远端 HTTPS；API key 不落 env，
+    # 只经 credential CLI 写入 secrets 根并按 INTAKE_AI_CREDENTIAL_REF 引用）。
+    "INTAKE_AI_BASE_URL",
+    "INTAKE_AI_MODEL",
+    "INTAKE_AI_CREDENTIAL_REF",
     "CADDY_PUBLIC_ADDR",
     "CADDY_UPSTREAM",
     "CADDY_BIN",
     "RELEASE_ID",
     "APP_VERSION",
 )
+
+#: 商品入库 AI 三项 env 键的**非敏感**占位默认（S7-01ac；模板默认值；example.invalid
+#: 为保留反例域名——正式部署必须替换；模型/引用为明显占位形态，不落真实模型账号）。
+DEFAULT_INTAKE_AI_BASE_URL = "https://intake-models.example.invalid/v1"
+DEFAULT_INTAKE_AI_MODEL = "example-intake-model"
+DEFAULT_INTAKE_AI_CREDENTIAL_REF = "ai-intake-example-ref"
 
 # 每发布占位符形态（env 模板中仅 RELEASE_ID/APP_VERSION 允许带占位符，见
 # env/commerce-ops.env.template 与 ``render_env_template``）。
@@ -211,6 +223,21 @@ def _check_no_placeholder(value: str, *, key: str) -> None:
         raise _config("配置值包含未替换的占位符", reason=REASON_LEFT_PLACEHOLDER)
 
 
+def _clean_env_text_value(value: object, *, key: str) -> str:
+    """env 普通文本值清洗（S7-01ac 非敏感三项通用）：必填、去首尾空白、无控制
+    字符、无残留占位符；完整语义（HTTPS 远端/模型与引用形态）由 web serve 在
+    分派时以 ``cli.intake_settings`` 权威校验，本处只保证文件面基本形状。"""
+    if not isinstance(value, str):
+        raise _config("配置值必须为字符串", reason=REASON_INVALID_VALUE)
+    cleaned = value.strip()
+    if not cleaned:
+        raise _config("配置值缺失或为空", reason=REASON_INVALID_VALUE)
+    _check_no_placeholder(cleaned, key=key)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise _config("配置值含非法控制字符", reason=REASON_INVALID_VALUE)
+    return cleaned
+
+
 # ---------------------------------------------------------------------------
 # 值对象
 # ---------------------------------------------------------------------------
@@ -235,7 +262,12 @@ class EnvConfig:
     ``web_bind`` / ``caddy_public_addr`` / ``caddy_upstream`` 为 ``ListenSpec``；
     ``web_allowed_hosts`` 为 ``WEB_ALLOWED_HOSTS`` 的规范化逗号分隔文本
     （S7-01v；允许留空表示未配置，运行时 web serve 对空 allowlist 另行
-    fail-closed）；``as_env_mapping()`` 返回冻结键序的规范字符串映射。
+    fail-closed）；``intake_ai_base_url`` / ``intake_ai_model`` /
+    ``intake_ai_credential_ref`` 为商品入库远端模型三项**非敏感**引用文本
+    （S7-01ac；**可选**——旧 env 文件缺失时按冻结 example.invalid 占位默认值补齐，
+    避免升级被阻塞；键一旦给出必须非空/无占位符/无控制字符。web serve 运行期仍
+    权威要求三项必填与 HTTPS 远端语义）；
+    ``as_env_mapping()`` 返回冻结键序的规范字符串映射。
     """
 
     data_root: str
@@ -243,6 +275,9 @@ class EnvConfig:
     caddy_users_file: str
     web_bind: ListenSpec
     web_allowed_hosts: str
+    intake_ai_base_url: str
+    intake_ai_model: str
+    intake_ai_credential_ref: str
     caddy_public_addr: ListenSpec
     caddy_upstream: ListenSpec
     caddy_bin: str
@@ -253,6 +288,17 @@ class EnvConfig:
     def parse(cls, mapping: Mapping[str, str]) -> "EnvConfig":
         if not isinstance(mapping, Mapping):
             raise TypeError("env mapping must be a Mapping")
+        # S7-01ac：商品入库三项为非敏感可选键（升级兼容：旧 env 文件缺失时按冻结
+        # 占位默认值补齐，避免升级被阻塞）；键一旦给出就必须非空/无占位符/无控制
+        # 字符。web serve 运行期仍以 ``cli.intake_settings`` 权威要求三项**必填**
+        # 与 HTTPS 远端语义（本文件只负责面/形状）。
+        normalized = dict(mapping)
+        normalized.setdefault("INTAKE_AI_BASE_URL", DEFAULT_INTAKE_AI_BASE_URL)
+        normalized.setdefault("INTAKE_AI_MODEL", DEFAULT_INTAKE_AI_MODEL)
+        normalized.setdefault(
+            "INTAKE_AI_CREDENTIAL_REF", DEFAULT_INTAKE_AI_CREDENTIAL_REF
+        )
+        mapping = normalized
         missing = [key for key in ENV_TEMPLATE_KEYS if key not in mapping]
         if missing:
             raise _config("部署 env 键不完整", reason=REASON_MISSING_KEY)
@@ -280,6 +326,15 @@ class EnvConfig:
 
         web_bind = _parse_loopback(mapping["WEB_BIND"], key="WEB_BIND")
         web_allowed_hosts = ",".join(parse_allowed_hosts_text(mapping["WEB_ALLOWED_HOSTS"]))
+        intake_ai_base_url = _clean_env_text_value(
+            mapping["INTAKE_AI_BASE_URL"], key="INTAKE_AI_BASE_URL"
+        )
+        intake_ai_model = _clean_env_text_value(
+            mapping["INTAKE_AI_MODEL"], key="INTAKE_AI_MODEL"
+        )
+        intake_ai_credential_ref = _clean_env_text_value(
+            mapping["INTAKE_AI_CREDENTIAL_REF"], key="INTAKE_AI_CREDENTIAL_REF"
+        )
         public_addr = _parse_listen(
             mapping["CADDY_PUBLIC_ADDR"], key="CADDY_PUBLIC_ADDR", forbid=True
         )
@@ -295,6 +350,9 @@ class EnvConfig:
             caddy_users_file=users_file,
             web_bind=web_bind,
             web_allowed_hosts=web_allowed_hosts,
+            intake_ai_base_url=intake_ai_base_url,
+            intake_ai_model=intake_ai_model,
+            intake_ai_credential_ref=intake_ai_credential_ref,
             caddy_public_addr=public_addr,
             caddy_upstream=upstream,
             caddy_bin=caddy_bin,
@@ -310,6 +368,9 @@ class EnvConfig:
             "COMMERCE_OPS_CADDY_USERS_FILE": self.caddy_users_file,
             "WEB_BIND": self.web_bind.text,
             "WEB_ALLOWED_HOSTS": self.web_allowed_hosts,
+            "INTAKE_AI_BASE_URL": self.intake_ai_base_url,
+            "INTAKE_AI_MODEL": self.intake_ai_model,
+            "INTAKE_AI_CREDENTIAL_REF": self.intake_ai_credential_ref,
             "CADDY_PUBLIC_ADDR": self.caddy_public_addr.text,
             "CADDY_UPSTREAM": self.caddy_upstream.text,
             "CADDY_BIN": self.caddy_bin,
