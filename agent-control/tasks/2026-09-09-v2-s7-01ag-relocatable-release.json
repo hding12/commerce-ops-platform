@@ -1,0 +1,38 @@
+{
+  "task_id": "2026-09-09-v2-s7-01ag-relocatable-release",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01ag-relocatable-release",
+  "objective": "补齐 Stage 7 可迁移 release 构建与部署前置校验：从干净 Git 基线生成可复制到 /opt/commerce-ops 后仍可运行的 non-editable venv release，并携带启动授权复验所需的最小 commit/uv.lock 基线；部署入口拒绝旧式绝对 shebang 或缺失基线的伪 release。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "deploy/commerce-ops/build-release.sh",
+    "deploy/commerce-ops/install.sh",
+    "deploy/commerce-ops/README.md",
+    "commerce-ops/src/commerce_ops/cli/deploy.py",
+    "commerce-ops/tests/test_cli_deploy.py",
+    "commerce-ops/tests/test_deploy_assets.py",
+    "commerce-ops/tests/test_release_builder.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_release_builder.py commerce-ops/tests/test_cli_deploy.py commerce-ops/tests/test_deploy_assets.py",
+    "bash -n deploy/commerce-ops/build-release.sh deploy/commerce-ops/install.sh",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增单一 build-release.sh：只接受绝对输出目录，拒绝符号链接、已存在非空目标、Git tracked dirty 基线和缺失 uv/lock；在同父目录 staging 构建后原子 rename，失败清理 staging，不读取 workspace/secrets/state/.env。",
+    "构建使用 commerce-ops/uv.lock 的 frozen、no-editable、非 dev 安装，把所有本地路径依赖实体装入 release/venv；复制部署资产到 release/share/deploy；release 根写最小只读 .git/HEAD（detached 当前 commit）并复制 commerce-ops/uv.lock，保证 RuntimeBindingProbe 可在复制后复算 source_commit/deps_lock_sha。",
+    "生成 release/venv/bin/commerce-ops 为位置无关的 POSIX shell wrapper，运行时从自身位置解析 release/venv/bin/python 并执行 python -m commerce_ops.cli.main；构建完成原子换名后实际执行 --version 冒烟，证明移动后可运行，禁止依赖构建机绝对 shebang。",
+    "install.sh 与 Python deploy lifecycle 在任何复制/系统动作前要求 wrapper、venv python、share/deploy、最小 .git/HEAD、commerce-ops/uv.lock 均存在且安全；明显绝对 shebang/缺基线 release 受控拒绝。既有 install/update 原子回滚和 dry-run 零写语义不回归。",
+    "测试使用临时目录和 fake uv/命令执行器覆盖成功、移动后运行、tracked dirty、缺 lock、符号链接、uv 失败清理、旧绝对 shebang 拒绝及 install/update 回归；不得联网、不得执行生产部署或 systemctl。提交一笔 allowlist commit。"
+  ]
+}
