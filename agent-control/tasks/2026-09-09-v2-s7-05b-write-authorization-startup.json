@@ -1,0 +1,44 @@
+{
+  "task_id": "2026-09-09-v2-s7-05b-write-authorization-startup",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-05b-write-authorization-startup",
+  "objective": "实现 S7-05B 启动时写入授权复核：基于 S7-05A 的活动授权服务，在每次 open_runtime 后且 Web/Worker 业务服务启动前自动复验报告、当前绑定、artifact、SQLite/schema/migration/pending/lock；任何缺失、失效或漂移都原子降级到 MAINTENANCE_READ_ONLY 并审计，普通同绑定重启保持可写。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/src/commerce_ops/cli/worker.py",
+    "commerce-ops/src/commerce_ops/cli/web.py",
+    "commerce-ops/tests/test_write_authorization_startup.py",
+    "commerce-ops/tests/test_cli_bootstrap.py",
+    "commerce-ops/tests/test_cli_worker_run.py",
+    "commerce-ops/tests/test_cli_web_serve.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/acceptance/**",
+    "commerce-ops/src/commerce_ops/application/system/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/application/channel/**",
+    "commerce-ops/src/commerce_ops/application/inventory/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/system.py",
+    "commerce-ops/src/commerce_ops/cli/channel_composition.py",
+    "commerce-ops/src/commerce_ops/cli/intake_settings.py",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src/src commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_write_authorization_startup.py commerce-ops/tests/test_cli_bootstrap.py commerce-ops/tests/test_cli_worker_run.py commerce-ops/tests/test_cli_web_serve.py commerce-ops/tests/test_maintenance_write_gate.py commerce-ops/tests/test_sqlite_write_gate_repository.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "每次 open_runtime 后且 Web/Worker 任何业务服务启动前自动复验活动授权；有效且当前绑定一致则保持 WRITE_ENABLED，不能因普通同绑定重启反复要求 Admin。",
+    "报告自哈希、当前 binding、artifact manifest/原报告、SQLite integrity/foreign keys、schema/migration、pending/needs_review、锁或授权记录任一 missing/stale/failed/unknown/漂移，必须原子降为 MAINTENANCE_READ_ONLY 并审计；服务重启不能绕过。",
+    "首启、迁移/恢复目标和旧数据库升级无授权记录时保持 MAINTENANCE_READ_ONLY；恢复的历史 WRITE_ENABLED 但授权或绑定不匹配时启动即降级。",
+    "不改变 S7-01ae 已完成的 Web 默认 Intake/Channel 生产组合语义；Web/Worker 不直接实现授权规则，只调用 S7-05A 的应用服务。",
+    "测试只使用临时数据根与合成证据，覆盖有效重启、源码/锁/配置/数据根/Schema/artifact 漂移及降级审计；绝不读取正式运行态、真实凭证或执行生产渠道写入。"
+  ]
+}

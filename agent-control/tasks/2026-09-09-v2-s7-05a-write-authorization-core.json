@@ -1,0 +1,45 @@
+{
+  "task_id": "2026-09-09-v2-s7-05a-write-authorization-core",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-05a-write-authorization-core",
+  "objective": "实现 S7-05A 写入授权核心但绝不执行真实授权：新增 commerce-ops system enable-writes Admin 命令，使用确定性 CurrentBindingProbe 严格校验 migration_replica final-gate 报告、当前绑定、证据 artifact 与系统完整性，并把活动授权记录、system_state(write_enabled) 和审计在同一 SQLite 事务原子持久化。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/system/**",
+    "commerce-ops/src/commerce_ops/infrastructure/system/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/paths.py",
+    "commerce-ops/src/commerce_ops/cli/system.py",
+    "commerce-ops/tests/test_write_authorization_core.py",
+    "commerce-ops/tests/test_write_authorization_schema_migration.py",
+    "commerce-ops/tests/test_cli_system.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/acceptance/**",
+    "commerce-ops/src/commerce_ops/application/channel/**",
+    "commerce-ops/src/commerce_ops/application/inventory/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/src/commerce_ops/cli/worker.py",
+    "commerce-ops/src/commerce_ops/cli/web.py",
+    "commerce-ops/src/commerce_ops/cli/channel_composition.py",
+    "commerce-ops/src/commerce_ops/cli/intake_settings.py",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src/src commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_write_authorization_core.py commerce-ops/tests/test_write_authorization_schema_migration.py commerce-ops/tests/test_cli_system.py commerce-ops/tests/test_final_gate_report.py commerce-ops/tests/test_sqlite_system_state_repository.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "system enable-writes 是既有 system 子树叶，只接受 CLI Admin 显式 actor/reason 与受控 final-gate evidence bundle；不接受调用者传入 migration_complete/schema_current 等布尔真值，不执行任何生产渠道动作。synthetic、缺维度、blocked、未知字段、自哈希/证据篡改、绑定漂移、符号链接/路径逃逸全部稳定拒绝且零模式变化。",
+    "生产绑定必须由确定性 CurrentBindingProbe 从当前 release/runtime/config/数据根与已归档 S7-04 输入事实独立生成，逐字段满足 acceptance.check_writable_authorization；缺任一来源均 fail-closed，绝不直接信任报告内 binding。测试可注入冻结探针，生产缺省不得 fake。",
+    "新增追加式 schema 保存单一活动授权：report_sha256、完整 binding、证据 bundle 定位与哈希、授权 actor/time/reason；成功时授权记录 + system_state(write_enabled) + audit 必须在同一 SQLite 事务原子提交，失败或重复 event 冲突不得留下半状态；同一有效授权幂等，漂移后必须重新人工授权。",
+    "首启与旧数据库升级仍为 MAINTENANCE_READ_ONLY；不存在活动授权时绝不自动变可写。CLI/错误输出为中文且不回显绝对路径、报告正文、artifact 内容、凭证或异常 repr；文件读取限长、拒绝符号链接/非普通文件/重复 JSON key/NaN。",
+    "测试仅使用临时数据根与合成 final report/artifacts，覆盖成功、关键拒绝、事务回滚与幂等；绝不读取正式运行态、真实凭证或执行真实 enable-writes。"
+  ]
+}
