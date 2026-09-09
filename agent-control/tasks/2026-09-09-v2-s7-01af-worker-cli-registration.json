@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-09-v2-s7-01af-worker-cli-registration",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01af-worker-cli-registration",
+  "objective": "把已完成的生产 worker run 进程叶接入 commerce-ops 默认统一 CLI，保持注册与帮助零副作用，并在临时数据根验证默认 Worker 使用真实 production composition、维护只读时不领取任务。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/tests/test_cli_default_registration.py",
+    "commerce-ops/tests/test_cli_worker_run.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/worker.py",
+    "commerce-ops/src/commerce_ops/cli/worker_composition.py",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_cli_default_registration.py commerce-ops/tests/test_cli_worker_run.py commerce-ops/tests/test_worker_production_composition.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "DEFAULT_COMMAND_NAMES 与默认 Registrar 增加 worker，调用既有 cli.worker.register 或等价冻结入口，不复制 worker 逻辑；commerce-ops worker run --help 可达。",
+    "导入、根帮助、worker --help 与 --version 不解析环境、不创建数据根、不读凭证、不联网；仅实际 worker run 才解析并打开 Runtime。",
+    "默认实际分派复用 worker.py 的 production builder；首启维护只读不领取写 Job，不执行渠道发送、不静默 enable-writes。",
+    "保持其余命令、错误码与显式测试注入行为不变；测试只用临时根/fake，不读取正式运行态或真实凭证。"
+  ]
+}
