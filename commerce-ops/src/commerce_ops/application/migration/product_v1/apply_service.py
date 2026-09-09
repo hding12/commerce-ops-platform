@@ -81,7 +81,16 @@ Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标�
   fail-closed；seed 冲突（同 (product_key, sha256) 既有行事实漂移）受控标 item
   needs_review；存储级异常按崩溃语义续跑经对账收敛。素材 ``created_at`` 取
   item evidence 的持久时间锚（同 run 重试/续跑 canonical 一致、幂等收敛），时间
-  不进入 run 身份或业务快照（双目标规范化业务快照仍一致）。随后再以
+  不进入 run 身份或业务快照（双目标规范化业务快照仍一致）。
+  ``TargetExpectation.gallery_seed_required`` 由本服务**按是否注入
+  ``gallery_repository`` 显式设置**（注入 → true；未注入 → false），并随期望传给
+  guard：true 时 MATCHING_RUN 对 completed 商品**无条件要求** Gallery 精确覆盖
+  （seed 全空/缺任一商品关联 fail-closed）；false 时 media_asset_facts /
+  product_gallery_assets / media_mutations 三表必须**全空**（任何媒体行
+  fail-closed，completed 目标可幂等复跑）。该字段**不进入** run_id、逐商品身份/
+  evidence 或业务指纹，只表达**当前执行器**对目标归属的合同；guard 不得根据目标
+  表是否为空猜测（同一 run_id 可由注入/未注入两种执行器产生，互相不能误放行）。
+  随后再以
   ``product_number`` + Product/manifest hash + canonical
   稳定业务 ``SkuAllocationResult`` 分配指纹（不含 assigned_at 运行时时间）完成
   item evidence。
@@ -825,12 +834,30 @@ class TargetExpectation:
     ``DataPaths.real_data_root`` 做安全的 canonical/realpath 精确对应检查——
     报告指向 A 而 guard/服务依赖指向 B 时，在**任何** SQLite/Files/Blob/
     evidence 写入前以稳定安全错误拒绝（错误不回显路径）。
+
+    ``gallery_seed_required``（S7-04i）：由 ``ProductV1MigrationApplyService``
+    **按是否注入 ``gallery_repository`` 显式设置**的严格 bool——它只表达
+    **当前执行器**是否会对本次 run 做 Gallery seed（S7-04f），是当前执行器对
+    目标归属的合同：
+
+    - ``True``（正式 maintenance composition 注入 Gallery）：guard 在
+      MATCHING_RUN 对 completed 商品**无条件要求** Gallery 精确覆盖其期望媒体
+      SHA 集（全空/缺任一商品关联 fail-closed；完整 seed 可幂等复跑）；
+    - ``False``（未注入 Gallery 的测试/旧可选 service）：media_asset_facts /
+      product_gallery_assets / media_mutations 三表必须**全空**，completed 目标
+      可幂等复跑；任何媒体行 fail-closed。
+
+    guard **不得**根据目标表是否为空猜测该字段（同一 run_id 可由两种执行器
+    产生；猜测会造成互相误放行）。该字段**不进入** run_id、逐商品身份/
+    migration evidence 或业务指纹（只改变 guard 对既有目标的归属判定，不改
+    immutable intent 与任何持久化行）。
     """
 
     run: MigrationRunIntent
     target_data_root: str
     items: tuple[MigrationProductEvidence, ...]
     products: tuple[ExpectedProductApply, ...]
+    gallery_seed_required: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.run, MigrationRunIntent):
@@ -873,6 +900,12 @@ class TargetExpectation:
             raise InvalidArgumentError(
                 "products and items must reference the same product keys",
                 details={"field": "products", "reason": "key_mismatch"},
+            )
+        # 严格 bool（S7-04i）：只接受 True/False，拒绝 0/1/None/其它 truthy 值。
+        if type(self.gallery_seed_required) is not bool:
+            raise InvalidArgumentError(
+                "gallery_seed_required must be a strict bool",
+                details={"field": "gallery_seed_required", "reason": REASON_INVALID_TYPE},
             )
 
     def __repr__(self) -> str:
@@ -931,7 +964,9 @@ class MigrationTargetGuard(Protocol):
     - ``MATCHING_RUN``：目标只含一个与期望完全一致的 run（run_id、三个整树
       指纹、product_count、逐商品 product_key/source/conversion 哈希与
       mutation/revision 身份——**时间无关**），数据库行/文件/目录/symlink/blob/
-      staging 全部属于该 run 的期望集合。
+      staging 全部属于该 run 的期望集合。MATCHING_RUN 媒体三表语义由
+      ``TargetExpectation.gallery_seed_required`` 显式决定（S7-04i）：true 时
+      completed 商品要求 Gallery 精确覆盖；false 时三表必须全空。
 
     任何其它形态（非空未知目标、未知 DB 行/表、未知 blob/staging、symlink、
     损坏状态、身份冲突、多 run）都抛稳定错误（fail-closed），不猜测、不修复、
@@ -1767,6 +1802,10 @@ class ProductV1MigrationApplyService:
             target_data_root=report.target_data_root,
             items=tuple(items),
             products=tuple(products),
+            # S7-04i：显式目标归属合同——本执行器是否注入 Gallery seed 依赖。
+            # 不进入 run_id/evidence/业务指纹，guard 按它决定 MATCHING_RUN 的
+            # 媒体三表语义（不得按目标表是否为空猜测）。
+            gallery_seed_required=self._gallery_repository is not None,
         )
         return run, tuple(items), expectation
 

@@ -2128,3 +2128,80 @@ class TestMigrationGallerySeed:
             created_at=_at(1),
         )
         assert again == assets
+
+
+
+# ---------------------------------------------------------------------------
+# S7-04i：gallery_seed_required 显式目标归属合同（注入 vs 未注入互相不误放行）
+# ---------------------------------------------------------------------------
+
+
+class TestMigrationGalleryExpectationContract:
+    """``TargetExpectation.gallery_seed_required`` 由服务按是否注入
+    ``gallery_repository`` 显式设置（S7-04i）：
+
+    - 字段不进入 run_id/evidence/业务指纹：注入与未注入执行器对同一请求在两个
+      独立目标上的 run_id 完全一致；
+    - 同一目标由另一执行器复跑必须 fail-closed（注入执行器不能放行无 seed 目标，
+      未注入执行器不能放行 seed 目标）——guard 按显式字段而非表内容判定；
+    - 各自 completed 目标可幂等复跑（未注入：三媒体表全空；注入：full seed）。
+    """
+
+    def test_run_id_identical_across_injected_and_plain_executors(
+        self, stack: Stack
+    ) -> None:
+        """字段不进入 run identity：同一请求在注入/未注入两个独立目标上的
+        run_id 完全一致（双目标业务快照一致；仅 Gallery 派生行不同）。"""
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        plain = stack.service().execute(request)
+        assert plain.status == MigrationApplyStatus.COMPLETED
+        assert _count(stack.database, "media_asset_facts") == 0
+        assert _count(stack.database, "product_gallery_assets") == 0
+        # 第二个独立目标根复用**同一源树**（run_id 派生自源路径/事实/计划指纹，
+        # 与目标根、是否注入 Gallery、时钟无关）。
+        second = _make_stack(stack.tmp_path / "gallery-expect-second")
+        seeded, _gallery = _seeded_service(second)
+        gallery_result = seeded.execute(
+            migration_request(stack.source, second.target_path, ("chal-azul-001",))
+        )
+        assert gallery_result.status == MigrationApplyStatus.COMPLETED
+        assert _count(second.database, "media_asset_facts") == 3
+        assert _count(second.database, "product_gallery_assets") == 3
+        assert gallery_result.run_id == plain.run_id
+
+    def test_plain_completed_target_replayed_by_seeded_executor_fail_closed(
+        self, stack: Stack
+    ) -> None:
+        """注入 Gallery 的执行器不能放行无 seed 的 completed 目标（seed-less 旧
+        目标应重新迁移）：复跑必须 unknown_rows fail-closed 且零新增。"""
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        first = stack.service().execute(request)
+        assert first.status == MigrationApplyStatus.COMPLETED
+        db_before = _db_counts(stack)
+        seeded, _gallery = _seeded_service(stack)
+        with pytest.raises(ConflictError) as exc:
+            seeded.execute(request)
+        assert exc.value.details["reason"] == "unknown_rows"
+        assert _db_counts(stack) == db_before
+        assert _count(stack.database, "media_asset_facts") == 0
+        assert _count(stack.database, "product_gallery_assets") == 0
+
+    def test_seeded_completed_target_replayed_by_plain_executor_fail_closed(
+        self, stack: Stack
+    ) -> None:
+        """未注入 Gallery 的执行器不能放行 seed 目标：复跑必须 unknown_rows
+        fail-closed 且零新增（run/媒体行均不被触碰）。"""
+        write_legacy_product(stack.source, "chal-azul-001")
+        request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+        seeded, _gallery = _seeded_service(stack)
+        first = seeded.execute(request)
+        assert first.status == MigrationApplyStatus.COMPLETED
+        db_before = _db_counts(stack)
+        with pytest.raises(ConflictError) as exc:
+            stack.service().execute(request)
+        assert exc.value.details["reason"] == "unknown_rows"
+        assert _db_counts(stack) == db_before
+        assert _count(stack.database, "media_asset_facts") == 3
+        assert _count(stack.database, "product_gallery_assets") == 3

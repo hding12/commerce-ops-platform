@@ -9,10 +9,12 @@ COMMERCE_OPS_SECRETS_ROOT）；不读取正式运行态。覆盖：
 - DB 未知表 / schema 版本漂移 / business 行无 run evidence → 拒绝；
 - 单 run 且与期望 identity（run_id/三指纹/product_count/逐商品 key+source+
   conversion+mutation+revision——时间无关）完全一致 → ``matching_run``；
-  MATCHING_RUN 只放行 run 自身 Gallery seed（S7-04f）派生媒体行——关联必须属于
-  对应商品期望媒体且引用存在的事实、事实必须被合法关联引用、completed 商品必须
-  精确覆盖期望 SHA 集（pending/needs_review 允许合法子集，media_mutations 始终
-  零行）；
+  MATCHING_RUN 媒体三表语义按 ``TargetExpectation.gallery_seed_required`` 显式
+  决定（S7-04i，不按表内容猜测）：true 只放行 run 自身 Gallery seed（S7-04f）
+  派生媒体行——关联必须属于对应商品期望媒体且引用存在的事实、事实必须被合法
+  关联引用、completed 商品必须精确覆盖期望 SHA 集（pending/needs_review 允许
+  合法子集，media_mutations 始终零行）；false 三表必须全空（completed 目标幂等
+  复跑，任何媒体行 fail-closed）；
 - identity/items 冲突、多 run、损坏证据（SQLiteMigrationEvidenceRepository
   解码失败）→ 稳定冲突/损坏拒绝，零写；
 - media blob 内容与文件名不一致 → ``corrupt_target``；
@@ -38,6 +40,7 @@ from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
     ConfigurationError,
     ConflictError,
+    InvalidArgumentError,
 )
 from commerce_ops.application.migration.product_v1.apply_service import (
     ExpectedProductApply,
@@ -85,6 +88,7 @@ def _expectation(
     payload_ref: str = "stage-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     blob_shas: tuple[str, ...] = (),
     target_data_root: str | None = None,
+    gallery_seed_required: bool = False,
 ) -> TargetExpectation:
     resolved_target = target_data_root if target_data_root is not None else _CURRENT_TARGET_ROOT
     inventory_sha = inventory_sha or _sha("inventory")
@@ -126,6 +130,7 @@ def _expectation(
         target_data_root=resolved_target,
         items=(item,),
         products=(product,),
+        gallery_seed_required=gallery_seed_required,
     )
 
 
@@ -328,6 +333,7 @@ def _mark_items_completed(
 def _two_product_media_expectation(
     first_shas: tuple[str, ...] = (),
     second_shas: tuple[str, ...] = (),
+    gallery_seed_required: bool = False,
 ) -> TargetExpectation:
     """两个期望商品（001/002），可逐商品指定期望媒体 SHA。"""
     run = MigrationRunIntent(
@@ -378,6 +384,7 @@ def _two_product_media_expectation(
         target_data_root=_CURRENT_TARGET_ROOT,
         items=tuple(items),
         products=tuple(products),
+        gallery_seed_required=gallery_seed_required,
     )
 
 
@@ -729,7 +736,8 @@ class TestMatchingRun:
 
 
 class TestMatchingRunGallerySeed:
-    """MATCHING_RUN：run 自身 Gallery seed（S7-04f）派生行的只读归属/覆盖。
+    """MATCHING_RUN + ``gallery_seed_required=True``（S7-04i）：run 自身 Gallery
+    seed（S7-04f）派生行的只读归属/覆盖。
 
     ``media_asset_facts`` / ``product_gallery_assets`` 允许属于本 run 期望媒体的
     行（关联 ``(product_key, sha256)`` 必须属于对应商品 ``media_blob_sha256``
@@ -737,6 +745,8 @@ class TestMatchingRunGallerySeed:
     始终零行。pending/needs_review 商品允许崩溃恢复的合法子集；**completed** 商品
     无条件要求精确覆盖其期望 SHA 集（缺覆盖/零行都 fail-closed，不允许整表删除
     后绕过；seed-less 旧目标应重新迁移）。其它任何形态 fail-closed。
+    gallery_seed_required=False 的对应语义（三表全空 + completed 幂等复跑）见
+    ``TestMatchingRunWithoutGallerySeed``。
     """
 
     def _store_run(self, database: SQLiteDatabase, expectation: TargetExpectation) -> None:
@@ -749,7 +759,7 @@ class TestMatchingRunGallerySeed:
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
         shas = _sorted_shas("g1", "g2", "g3")
-        expectation = _expectation(blob_shas=shas)
+        expectation = _expectation(blob_shas=shas, gallery_seed_required=True)
         self._store_run(database, expectation)
         _seed_gallery_rows(database, product_key="chal-azul-001", shas=shas)
         _mark_items_completed(database, expectation, ("chal-azul-001",))
@@ -763,7 +773,7 @@ class TestMatchingRunGallerySeed:
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
         shas = _sorted_shas("g1", "g2", "g3")
-        expectation = _expectation(blob_shas=shas)
+        expectation = _expectation(blob_shas=shas, gallery_seed_required=True)
         self._store_run(database, expectation)
         _seed_gallery_rows(database, product_key="chal-azul-001", shas=shas[:2])
         inspection = _guard(paths, database).inspect(expectation)
@@ -778,7 +788,7 @@ class TestMatchingRunGallerySeed:
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
         shas = _sorted_shas("g1", "g2", "g3")
-        expectation = _expectation(blob_shas=shas)
+        expectation = _expectation(blob_shas=shas, gallery_seed_required=True)
         self._store_run(database, expectation)
         repo = SQLiteMigrationEvidenceRepository(database)
         repo.mark_item_needs_review(
@@ -797,7 +807,9 @@ class TestMatchingRunGallerySeed:
         """正例：pending 商品（seed 前崩溃）零 Gallery 行仍可续跑。"""
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
-        expectation = _expectation(blob_shas=_sorted_shas("g1", "g2"))
+        expectation = _expectation(
+            blob_shas=_sorted_shas("g1", "g2"), gallery_seed_required=True
+        )
         self._store_run(database, expectation)
         inspection = _guard(paths, database).inspect(expectation)
         assert inspection.verdict == TargetVerdict.MATCHING_RUN
@@ -809,7 +821,7 @@ class TestMatchingRunGallerySeed:
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
         shas = _sorted_shas("g1", "g2", "g3")
-        expectation = _expectation(blob_shas=shas)
+        expectation = _expectation(blob_shas=shas, gallery_seed_required=True)
         self._store_run(database, expectation)
         _seed_gallery_rows(database, product_key="chal-azul-001", shas=shas[:2])
         _mark_items_completed(database, expectation, ("chal-azul-001",))
@@ -826,7 +838,9 @@ class TestMatchingRunGallerySeed:
         fail-closed（seed-less 旧目标应重新迁移；不允许整表删除后绕过）。"""
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
-        expectation = _expectation(blob_shas=_sorted_shas("g1", "g2"))
+        expectation = _expectation(
+            blob_shas=_sorted_shas("g1", "g2"), gallery_seed_required=True
+        )
         self._store_run(database, expectation)
         _mark_items_completed(database, expectation, ("chal-azul-001",))
         with pytest.raises(ConflictError) as exc:
@@ -841,7 +855,9 @@ class TestMatchingRunGallerySeed:
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
         g1, g2 = _sorted_shas("g1", "g2")
-        expectation = _two_product_media_expectation(first_shas=(g1,), second_shas=(g2,))
+        expectation = _two_product_media_expectation(
+            first_shas=(g1,), second_shas=(g2,), gallery_seed_required=True
+        )
         self._store_run(database, expectation)
         # 001 仍 pending 且已合法 seed；002 completed 但零 Gallery 行。
         _seed_gallery_rows(database, product_key="chal-azul-001", shas=(g1,))
@@ -854,7 +870,7 @@ class TestMatchingRunGallerySeed:
         """反例：期望无媒体但目标有关联行（额外 SHA）→ unknown_rows。"""
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
-        expectation = _expectation()  # media_blob_sha256 = ()
+        expectation = _expectation(gallery_seed_required=True)  # media_blob_sha256 = ()
         self._store_run(database, expectation)
         _seed_gallery_rows(database, product_key="chal-azul-001", shas=(_sha("g1"),))
         with pytest.raises(ConflictError) as exc:
@@ -866,7 +882,9 @@ class TestMatchingRunGallerySeed:
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
         g1 = _sha("g1")
-        expectation = _two_product_media_expectation(first_shas=(g1,))
+        expectation = _two_product_media_expectation(
+            first_shas=(g1,), gallery_seed_required=True
+        )
         self._store_run(database, expectation)
         _seed_gallery_rows(database, product_key="chal-azul-002", shas=(g1,))
         with pytest.raises(ConflictError) as exc:
@@ -882,7 +900,9 @@ class TestMatchingRunGallerySeed:
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
         g1 = _sha("g1")
-        expectation = _expectation(blob_shas=(g1,) if in_expectation else ())
+        expectation = _expectation(
+            blob_shas=(g1,) if in_expectation else (), gallery_seed_required=True
+        )
         self._store_run(database, expectation)
         _seed_gallery_facts_only(database, (g1,))
         with pytest.raises(ConflictError) as exc:
@@ -894,7 +914,7 @@ class TestMatchingRunGallerySeed:
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
         g1 = _sha("g1")
-        expectation = _expectation(blob_shas=(g1,))
+        expectation = _expectation(blob_shas=(g1,), gallery_seed_required=True)
         self._store_run(database, expectation)
         _seed_gallery_rows(database, product_key="chal-azul-001", shas=(g1,), with_facts=False)
         with pytest.raises(ConfigurationError) as exc:
@@ -907,7 +927,9 @@ class TestMatchingRunGallerySeed:
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
         g1 = _sha("g1")
-        expectation = _two_product_media_expectation(first_shas=(g1,), second_shas=(g1,))
+        expectation = _two_product_media_expectation(
+            first_shas=(g1,), second_shas=(g1,), gallery_seed_required=True
+        )
         self._store_run(database, expectation)
         _seed_gallery_rows(database, product_key="chal-azul-001", shas=(g1,))
         _seed_gallery_rows(
@@ -918,6 +940,102 @@ class TestMatchingRunGallerySeed:
         assert inspection.verdict == TargetVerdict.MATCHING_RUN
         assert _count(database, "media_asset_facts") == 1
         assert _count(database, "product_gallery_assets") == 2
+
+
+class TestMatchingRunWithoutGallerySeed:
+    """MATCHING_RUN + ``gallery_seed_required=False``（S7-04i）：未注入 Gallery
+    的执行器（测试/旧可选 service）对目标的归属合同。
+
+    guard 只按 expectation 的显式字段判定（绝不根据表内容猜测）：false 时三张
+    媒体表（media_asset_facts / product_gallery_assets / media_mutations）必须
+    全空——completed 目标（其自身从不写 seed 行）可幂等复跑；任一媒体行都意味着
+    目标被其它执行器（注入 Gallery 的 seed / 交互媒体运行态）写过，同一 run_id
+    也互相不能误放行 → 稳定 unknown_rows fail-closed。
+    """
+
+    def _store_run(self, database: SQLiteDatabase, expectation: TargetExpectation) -> None:
+        from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+        SQLiteMigrationEvidenceRepository(database).create_run(expectation.run, expectation.items)
+
+    def test_completed_product_without_gallery_rows_matches(self, tmp_path, monkeypatch) -> None:
+        """正例：未注入 Gallery 的执行器 completed 目标（期望媒体非空但三表全空）
+        → matching_run（幂等复跑/verify 放行）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(blob_shas=_sorted_shas("g1", "g2"), gallery_seed_required=False)
+        self._store_run(database, expectation)
+        _mark_items_completed(database, expectation, ("chal-azul-001",))
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+        assert _count(database, "media_asset_facts") == 0
+        assert _count(database, "product_gallery_assets") == 0
+        assert _count(database, "media_mutations") == 0
+
+    def test_pending_product_without_gallery_rows_matches(self, tmp_path, monkeypatch) -> None:
+        """正例：pending 商品零媒体行 → matching_run（续跑继续 apply，无 seed）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(blob_shas=_sorted_shas("g1"), gallery_seed_required=False)
+        self._store_run(database, expectation)
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    @pytest.mark.parametrize("kind", ["facts", "gallery", "mutations"])
+    def test_any_media_row_fail_closed(self, tmp_path, monkeypatch, kind: str) -> None:
+        """反例：completed 目标三表存在任一媒体行（含 run 派生形 seed）→
+        unknown_rows fail-closed——该目标只能由注入 Gallery 的执行器归属。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(gallery_seed_required=False)
+        self._store_run(database, expectation)
+        _mark_items_completed(database, expectation, ("chal-azul-001",))
+        if kind == "facts":
+            _seed_gallery_facts_only(database, (_sha("g1"),))
+        elif kind == "gallery":
+            _seed_gallery_rows(database, product_key="chal-azul-001", shas=(_sha("g1"),))
+        else:
+            _seed_media_family(database, "mutations")
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_completed_seeded_target_rejected_for_non_gallery_executor(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """正反例边界（互相不能误放行）：同一 run_id 的 Gallery seed 目标（其它
+        注入 Gallery 执行器所写）对 gallery_seed_required=False 期望 → 任何媒体
+        行 unknown_rows fail-closed；而同一目标对 True 期望可放行（对照，证明
+        guard 按显式字段而非表内容猜测）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        shas = _sorted_shas("g1")
+        false_expectation = _expectation(blob_shas=shas, gallery_seed_required=False)
+        true_expectation = _expectation(blob_shas=shas, gallery_seed_required=True)
+        self._store_run(database, false_expectation)
+        _seed_gallery_rows(database, product_key="chal-azul-001", shas=shas)
+        _mark_items_completed(database, false_expectation, ("chal-azul-001",))
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(false_expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+        # 同一目标、同一 run 身份，只是执行器声明了 Gallery seed → 放行。
+        inspection = _guard(paths, database).inspect(true_expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    def test_seedless_completed_target_rejected_for_gallery_executor(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """反向误放行边界：无 seed 内容的 completed 目标（seed-less 旧目标/其它
+        未注入执行器所写）对 gallery_seed_required=True 期望 → completed 缺覆盖
+        unknown_rows fail-closed（应重新迁移）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(blob_shas=_sorted_shas("g1"), gallery_seed_required=True)
+        self._store_run(database, expectation)
+        _mark_items_completed(database, expectation, ("chal-azul-001",))
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
 
 
 class TestTargetRootCorrespondence:
@@ -1938,3 +2056,31 @@ class TestSkuOpenLedgerExactAttribution:
         assert exc.value.details["reason"] == "unknown_target_content"
         assert _count(database, "inventory_movements") == 0
         assert _count(database, "migration_run_intents") == 1
+
+
+class TestGalleryExpectationDtoValidation:
+    """``gallery_seed_required``（S7-04i）是严格 bool 的目标归属合同字段。"""
+
+    def test_gallery_seed_required_rejects_non_bool(self) -> None:
+        """DTO 构造即校验：只接受严格 True/False（拒绝 1/None/字符串等替身）。"""
+        with pytest.raises(InvalidArgumentError) as exc:
+            _expectation(
+                target_data_root="/tmp/migration-dto-target", gallery_seed_required=1  # type: ignore[arg-type]
+            )
+        assert exc.value.details["reason"] == "invalid_type"
+        for bad in (None, "true", 0.0):  # type: ignore[assignment]
+            with pytest.raises(InvalidArgumentError):
+                _expectation(
+                    target_data_root="/tmp/migration-dto-target",
+                    gallery_seed_required=bad,  # type: ignore[arg-type]
+                )
+
+    def test_gallery_seed_required_accepts_strict_bools(self) -> None:
+        true_expectation = _expectation(
+            target_data_root="/tmp/migration-dto-target", gallery_seed_required=True
+        )
+        assert true_expectation.gallery_seed_required is True
+        false_expectation = _expectation(
+            target_data_root="/tmp/migration-dto-target", gallery_seed_required=False
+        )
+        assert false_expectation.gallery_seed_required is False

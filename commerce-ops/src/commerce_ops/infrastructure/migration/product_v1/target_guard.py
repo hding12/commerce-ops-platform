@@ -20,15 +20,26 @@
   完全一致；数据库其它行、权威/暂存 Revision、media Blob、staging 全部属于该
   run 的期望集合（SKU 归属按 ``product_key → product_id`` 精确配对校验；
   migration 11 SKU 开户台账三表只允许每个 run assignment 恰一组自动开户行，
-  逐字段冻结）。migration 9/10 媒体表按 run 派生语义校验：
-  ``media_mutations`` 始终零行；``media_asset_facts`` /
-  ``product_gallery_assets`` 只接受本 run Gallery seed（S7-04f）派生行——
-  每条关联 ``(product_key, sha256)`` 必须属于 expectation 对应商品的
-  ``media_blob_sha256`` 且引用存在的事实，每个事实必须被合法关联引用，
-  pending/needs_review 商品允许崩溃恢复的合法子集；**completed** 商品的关联
-  必须精确覆盖其期望媒体 SHA 集，缺覆盖一律 fail-closed（正式组合始终注入
-  Gallery；无 seed 内容的旧目标应重新迁移，见 ``_require_matching_media_rows``）；
+  逐字段冻结）。migration 9/10 媒体表语义由 ``expectation.gallery_seed_required``
+  **显式决定**（S7-04i；guard 绝不根据表是否为空猜测）：
+
+  - ``gallery_seed_required=True``（正式 maintenance composition 注入
+    Gallery）：``media_mutations`` 始终零行；``media_asset_facts`` /
+    ``product_gallery_assets`` 只接受本 run Gallery seed（S7-04f）派生行——
+    每条关联 ``(product_key, sha256)`` 必须属于 expectation 对应商品的
+    ``media_blob_sha256`` 且引用存在的事实，每个事实必须被合法关联引用，
+    pending/needs_review 商品允许崩溃恢复的合法子集；**completed** 商品的关联
+    必须精确覆盖其期望媒体 SHA 集，缺覆盖/全空一律 fail-closed（seed-less 旧
+    目标应重新迁移，见 ``_require_matching_media_rows``）；
+  - ``gallery_seed_required=False``（未注入 Gallery 的测试/旧可选 service）：
+    三张媒体表必须**全空**（media_mutations 由离线迁移 run 永不写；无 Gallery
+    seed 即 media_asset_facts / product_gallery_assets 也无派生行），completed
+    目标可幂等复跑，任何媒体行 fail-closed（见 ``_require_empty_media_rows``）。
+
   ``staging/intake`` 同样只允许为空（不得与交互入库运行态混用）。
+  ``gallery_seed_required`` 只表达**当前执行器**的目标归属合同，不进入 run
+  identity/evidence/业务指纹：同一 run_id 由注入/未注入两种执行器产生时，
+  guard 按各自期望严格放行本方派生形态，互相不能误放行。
 
 拒绝（稳定 ``CommerceOpsError``，details.reason 区分；公开错误不含路径/正文）：
 
@@ -38,10 +49,12 @@
   mutation/revision/product/media/audit 集合 → ``unknown_target_content`` /
   ``schema_mismatch`` / ``unknown_rows``。
 - migration 9/10 媒体表（``media_asset_facts`` / ``product_gallery_assets`` /
-  ``media_mutations``）：NEW_EMPTY 必须三表零行（无 run 即无 Gallery seed）；
-  MATCHING_RUN 只接受 run Gallery seed 派生行——不属于 run 的 Gallery 关联/
-  额外或 dangling 事实、``media_mutations`` 行、completed 商品缺覆盖 →
-  ``unknown_rows``（关联缺全局事实的孤儿行 → ``corrupt_target``）。
+  ``media_mutations``）：NEW_EMPTY 必须三表零行（无 run 即无 Gallery seed）。
+  MATCHING_RUN 按 ``expectation.gallery_seed_required`` 显式分流（不猜测）：
+  true → 只接受 run Gallery seed 派生行——不属于 run 的 Gallery 关联/额外或
+  dangling 事实、``media_mutations`` 行、completed 商品缺覆盖 → ``unknown_rows``
+  （关联缺全局事实的孤儿行 → ``corrupt_target``）；false → 三表必须全空，任何
+  媒体行 → ``unknown_rows``。
 - migration 11-13 运营域行（库存/成本/再分配/占用/渠道运营表；含 SKU 开户台账
   的缺失、额外、重复或字段漂移）与 migration 16 账号级渠道媒体上传运行态
   （``channel_media_uploads``）→ ``unknown_target_content``；migration 14
@@ -145,8 +158,10 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
 #: 的三张初始主图表（``product_initial_hero_intents`` / ``hero_versions`` /
 #: ``hero_version_bindings``）、migration 9/10 的三张媒体表
 #: （``media_asset_facts`` / ``product_gallery_assets`` /
-#: ``media_mutations``；NEW_EMPTY 三表零行，MATCHING_RUN 只接受 run Gallery
-#: seed 派生行，见 ``_MEDIA_INTERACTIVE_TABLES``）、migration 11-13 新增的
+#: ``media_mutations``；NEW_EMPTY 三表零行；MATCHING_RUN 按
+#: ``expectation.gallery_seed_required`` 显式分流——true 只接受 run Gallery seed
+#: 派生行（见 ``_MEDIA_INTERACTIVE_TABLES`` / ``_require_matching_media_rows``），
+#: false 三表必须全空（见 ``_require_empty_media_rows``））、migration 11-13 新增的
 #: S5 库存/成本/分配与 S6 渠道运营业务域表、migration 16 新增的账号级渠道
 #: 媒体上传记录（``channel_media_uploads``，S7-01g）见
 #: ``_OPERATIONAL_DOMAIN_TABLES``；migration 14 新增的平台用户账号域
@@ -155,8 +170,9 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
 #: ``_AUTHORIZATION_DOMAIN_TABLES``。
 #: 它们都可被当前软件识别为合法 schema 表，但不得与离线迁移目标混用（行级
 #: 拒绝 reason 见各检查：Intake/Hero/交互运行态表零行 → unknown_rows；媒体三表
-#: 只放行 run Gallery seed 派生行（unknown_rows/corrupt_target 语义见
-#: ``_require_matching_media_rows``）；运营域表零行/归属性 →
+#: 按 ``expectation.gallery_seed_required`` 分流（true：run Gallery seed 派生行，
+#: unknown_rows/corrupt_target 语义见 ``_require_matching_media_rows``；false：
+#: 三表全空，任何行 unknown_rows，见 ``_require_empty_media_rows``）；运营域表零行/归属性 →
 #: unknown_target_content——SKU 开户台账行在 MATCHING_RUN 允许 run 自行派生的
 #: 部分，其余运营域表两形态均必须零行）。
 _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
@@ -213,11 +229,16 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
 
 #: 媒体三张表（migration 9/10）：media asset 全局事实 / product gallery 显式
 #: 关联 / media mutation 台账。NEW_EMPTY 仍要求**三表零行**（无 run 即无
-#: Gallery seed）；MATCHING_RUN 中 ``media_mutations`` 仍必须零行（离线迁移
-#: run 永不写终态媒体写台账），而 ``media_asset_facts`` /
-#: ``product_gallery_assets`` 允许本 run 的 Gallery seed（S7-04f）派生行——
-#: 逐行归属 + 事实引用完整性 + completed 商品精确覆盖校验（见
-#: ``_require_matching_media_rows``），其余任何行 fail-closed。
+#: Gallery seed）；MATCHING_RUN 语义由 ``TargetExpectation.gallery_seed_required``
+#: **显式决定**（S7-04i；guard 绝不按表内容猜测）：
+#:
+#: - ``True``：``media_mutations`` 仍必须零行（离线迁移 run 永不写终态媒体写
+#:   台账），``media_asset_facts`` / ``product_gallery_assets`` 允许本 run 的
+#:   Gallery seed（S7-04f）派生行——逐行归属 + 事实引用完整性 + completed 商品
+#:   精确覆盖校验（见 ``_require_matching_media_rows``），其余任何行 fail-closed；
+#: - ``False``（未注入 Gallery 的测试/旧可选 service）：三表必须全空（无 seed
+#:   即无派生行），completed 目标可幂等复跑；任何媒体行 fail-closed（见
+#:   ``_require_empty_media_rows``）。
 _MEDIA_INTERACTIVE_TABLES: Final[tuple[str, ...]] = (
     "media_asset_facts",
     "product_gallery_assets",
@@ -853,7 +874,9 @@ class MigrationTargetSqliteFilesGuard:
         )
         # migration 9/10 媒体三表（media asset 事实 / gallery 关联 / media
         # mutation 台账）：NEW_EMPTY 无 run 即无 Gallery seed，同样三表零行
-        # （MATCHING_RUN 的 run 派生行放行规则见 _require_matching_media_rows）。
+        # （MATCHING_RUN 语义由 expectation.gallery_seed_required 显式分流：
+        # true 的 run 派生行放行规则见 _require_matching_media_rows；false 三表
+        # 必须全空，见 _require_empty_media_rows）。
         empty_tables = empty_tables + _MEDIA_INTERACTIVE_TABLES
         for table in empty_tables:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
@@ -909,20 +932,25 @@ class MigrationTargetSqliteFilesGuard:
         self._require_no_intake_rows(conn)
         # MATCHING_RUN 续跑目标同样零初始主图行（migration 8 三表）。
         self._require_no_hero_rows(conn)
-        # MATCHING_RUN 媒体三表（migration 9/10）：media_mutations 仍必须零行；
-        # media_asset_facts / product_gallery_assets 只接受本 run Gallery seed
-        # （S7-04f）派生行——逐行归属 + 事实引用完整性 + completed 商品精确覆盖
-        # （completed_keys 取自有证据状态：只对 DB 中已 completed 的商品要求覆盖）。
-        completed_keys = {
-            str(row["product_key"])
-            for row in conn.execute(
-                "SELECT product_key, status FROM migration_product_evidence"
-                " WHERE run_id = ?",
-                (expectation.run.run_id,),
-            )
-            if str(row["status"]) == "completed"
-        }
-        self._require_matching_media_rows(conn, expected_by_key, completed_keys)
+        # MATCHING_RUN 媒体三表（migration 9/10）语义由
+        # TargetExpectation.gallery_seed_required 显式决定（S7-04i；guard 绝不
+        # 按表内容猜测）：true（执行器注入 Gallery）→ 只接受本 run Gallery seed
+        # 派生行且 completed 商品精确覆盖（completed_keys 取自有证据状态：只对
+        # DB 中已 completed 的商品要求覆盖）；false（未注入 Gallery 的执行器）→
+        # 三表必须全空，completed 目标可幂等复跑。
+        if expectation.gallery_seed_required:
+            completed_keys = {
+                str(row["product_key"])
+                for row in conn.execute(
+                    "SELECT product_key, status FROM migration_product_evidence"
+                    " WHERE run_id = ?",
+                    (expectation.run.run_id,),
+                )
+                if str(row["status"]) == "completed"
+            }
+            self._require_matching_media_rows(conn, expected_by_key, completed_keys)
+        else:
+            self._require_empty_media_rows(conn)
         # migration 11 SKU 开户台账行（balances/movements/operations）由 run 的
         # assignment SKU 派生：逐行归属校验（本方法在 _require_sku_rows 之后调用，
         # sku_assignments 已确认全部属于 run），不能归属的台账行 →
@@ -949,13 +977,35 @@ class MigrationTargetSqliteFilesGuard:
             "initial hero rows must not mix with an offline migration target",
         )
 
+    def _require_empty_media_rows(self, conn: sqlite3.Connection) -> None:
+        """MATCHING_RUN（``gallery_seed_required=False``，S7-04i）：migration
+        9/10 媒体三表必须全空。
+
+        未注入 ``ProductGalleryRepository`` 的执行器（测试/旧可选 service）从不
+        写 Gallery seed 派生行：media_asset_facts / product_gallery_assets /
+        media_mutations 三表都应保持零行，completed 目标即可幂等复跑。任一媒体
+        行都意味着该目标被**其它**执行器（注入 Gallery 的 seed 或交互媒体运行
+        态）写过 → 稳定 ``unknown_rows`` fail-closed（同一 run_id 由注入/未注入
+        两种执行器产生时互相不能误放行）。guard 只按 expectation 的显式字段判定，
+        不根据表内容猜测。
+        """
+        for table in _MEDIA_INTERACTIVE_TABLES:
+            row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+            if int(row[0]) != 0:
+                _conflict(
+                    reason=R_UNKNOWN_ROWS,
+                    message="media rows must be absent when this executor does not"
+                    " seed the gallery",
+                )
+
     def _require_matching_media_rows(
         self,
         conn: sqlite3.Connection,
         expected_by_key: dict[str, ExpectedProductApply],
         completed_keys: set[str],
     ) -> None:
-        """MATCHING_RUN：migration 9/10 媒体三表按本 run 派生集合归属校验。
+        """MATCHING_RUN（仅当 ``gallery_seed_required=True``）：migration 9/10
+        媒体三表按本 run 派生集合归属校验。
 
         S7-04f 起 V1 离线迁移 Apply 在 Product Apply 完成后、item evidence
         完成前，把该商品全部计划媒体确定性登记为 Product Gallery 素材：每个
@@ -976,11 +1026,12 @@ class MigrationTargetSqliteFilesGuard:
           子集**（seed 逐素材独立事务登记，中途崩溃可留下部分行，续跑对账补齐
           seed 后收敛）；**completed** 商品的关联必须**精确覆盖**该商品期望媒体
           SHA 集（任何缺失 → ``unknown_rows`` fail-closed，绝不把不完整 seed
-          当作 completed 放行）。覆盖要求对每个 completed 商品**无条件**生效：
-          正式组合始终注入 ``ProductGalleryRepository``（seed 与 evidence 完成同
-          属一次 Apply，completed 即已 full seed）；无 seed 内容的 completed 目标
-          一律 fail-closed，不兼容旧临时目标（应重新迁移），也不允许整表删除后
-          绕过（任何局部/零行 content 都不得漏检）。
+          当作 completed 放行）。本方法只在 ``gallery_seed_required=True``
+          （执行器注入 Gallery）时被调用：seed 与 evidence 完成同属一次 Apply，
+          completed 即应已 full seed，故覆盖要求对每个 completed 商品**无条件**
+          生效——无 seed 内容的 completed 目标一律 fail-closed（不兼容 seed-less
+          旧目标，应重新迁移），也不允许整表删除后绕过（任何局部/零行 content
+          都不得漏检）。未注入 Gallery 的执行器走 ``_require_empty_media_rows``。
         """
         expected_shas_by_key = {
             key: frozenset(product.media_blob_sha256)

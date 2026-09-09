@@ -1213,3 +1213,48 @@ class TestMigrationGallerySeedCli:
             assert len(facts) == 3 and len(associations) == 6
             projections.append((facts, associations))
         assert projections[0] == projections[1]
+
+
+    def test_default_composition_replays_seeded_completed_target_zero_write(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """S7-04i：默认生产组合（maintenance_composition 注入 Gallery →
+        gallery_seed_required=True）对已 full-seed 的 completed 目标二次 apply
+        必须幂等 already_migrated（同 run_id），Gallery 行/DB 均零新增。"""
+        from commerce_ops.cli.maintenance_composition import (
+            default_migration_executor_factory,
+        )
+
+        base = _real(tmp_path)
+        source = _write_synthetic_source(base)
+        mapping_path = _write_mapping(base)
+        target = base / "gallery-replay-t1"
+        argv = [
+            "migration", "apply",
+            "--source-products-root", str(source),
+            "--target-data-root", str(target),
+            "--mapping-file", str(mapping_path),
+        ]
+        assert main(
+            argv,
+            registrar=_migration_registrar(
+                executor_factory=default_migration_executor_factory()
+            ),
+        ) == EXIT_OK
+        first = _stdout_json(capsys)
+        assert first["status"] == "completed"
+        assert first["completed_products"] == 2
+        db_path = os.path.join(str(target), "db", "commerce-ops.sqlite3")
+        facts_before, associations_before = _gallery_projections(db_path)
+        assert len(facts_before) == 3 and len(associations_before) == 6
+        # 同目标重放：already_migrated、同 run_id，Gallery 行投影不变（零写）。
+        assert main(
+            argv,
+            registrar=_migration_registrar(
+                executor_factory=default_migration_executor_factory()
+            ),
+        ) == EXIT_OK
+        replay = _stdout_json(capsys)
+        assert replay["status"] == "already_migrated"
+        assert replay["run_id"] == first["run_id"]
+        assert _gallery_projections(db_path) == (facts_before, associations_before)
