@@ -179,6 +179,8 @@ def _drive(
     clock: _Clock | None = None,
     installer: _Installer | None = None,
     recovery_runner=None,
+    revalidate=None,
+    release_root: str | None = None,
 ) -> int:
     """注册 worker 命令并经 ``main`` 驱动（冻结退出码路径）。"""
     registrar = Registrar()
@@ -190,9 +192,17 @@ def _drive(
             clock=clock,
             signal_installer=installer,
             recovery_runner=recovery_runner,
+            revalidate=revalidate,
+            release_root=release_root,
         )
     )
     return main(argv, registrar=registrar)
+
+
+def _noop_revalidate(runtime, release_root: str | None = None):
+    """启动授权复验替身：保持既有持久模式不动（预置 write_enabled 的领取语义
+    测试用；新接线语义（默认真实复验）由 test_write_authorization_startup 覆盖）。"""
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -398,10 +408,14 @@ def test_default_production_composition_runs_with_zero_credential_io(
     # write_enabled + --once：真实执行环 run_once 在空库上至多一次（空闲 False）
     config2, runtime2 = _init_root(tmp_path / "w", write_enabled=True)
     assert not os.path.exists(config2.secrets_root)
-    code = _drive(["worker", "run", "--once"], environ=_env(config2))
+    code = _drive(
+        ["worker", "run", "--once"],
+        environ=_env(config2),
+        revalidate=_noop_revalidate,
+    )
     assert code == int(ExitCode.OK)
     assert not os.path.exists(config2.secrets_root)
-    # 持久模式未被默认 run 改动（仍 write_enabled；语义由既有 gate 决定）
+    # 持久模式未被 run 改动（仍 write_enabled；语义由既有 gate 决定）
     from commerce_ops.infrastructure.system import SQLiteSystemStateRepository
 
     state = SQLiteSystemStateRepository(runtime2.database).get()
@@ -550,7 +564,12 @@ def test_second_instance_exits_one_while_lock_held(tmp_path, capsys) -> None:
     finally:
         first_lock.release()
     # 释放后同一根可正常运行（write_enabled --once：至多一次领取）
-    code = _drive(["worker", "run", "--once"], environ=_env(config), worker_factory=factory)
+    code = _drive(
+        ["worker", "run", "--once"],
+        environ=_env(config),
+        worker_factory=factory,
+        revalidate=_noop_revalidate,
+    )
     assert code == int(ExitCode.OK)
     assert events == ["factory", "ring-recover", "run_once"]
 
@@ -610,11 +629,12 @@ def test_worker_process_lock_rejects_symlink_and_reentrancy(tmp_path) -> None:
 
 
 def test_startup_recovery_order_before_factory_before_any_claim(tmp_path) -> None:
-    """真实 Runtime 固定启动顺序：单实例锁先于启动恢复；恢复先于工厂构造；环
-    recover 先于 run_once；maintenance_read_only 下 run_once 零调用。
+    """真实 Runtime 固定启动顺序：单实例锁先于启动恢复；恢复先于启动授权复验；
+    复验先于工厂构造；环 recover 先于 run_once；maintenance_read_only 下
+    run_once 零调用。
 
     顺序（冻结）：resolve → initialize（幂等）→ open → 单实例锁 → recover →
-    工厂 → 环 recover → 轮询。"""
+    启动授权复验 → 工厂 → 环 recover → 轮询。"""
     config, runtime = _init_root(tmp_path)  # 默认 maintenance_read_only
     events: list[str] = []
 
@@ -630,6 +650,10 @@ def test_startup_recovery_order_before_factory_before_any_claim(tmp_path) -> Non
 
     ring = _Ring()
 
+    def record_revalidate(runtime, release_root: str | None = None):
+        events.append("revalidate")
+        assert release_root is None
+
     def factory(bundle):
         events.append("factory")
         assert bundle.data_paths.db_path == runtime.data_paths.db_path
@@ -640,9 +664,10 @@ def test_startup_recovery_order_before_factory_before_any_claim(tmp_path) -> Non
         environ=_env(config),
         worker_factory=factory,
         recovery_runner=recovery_runner,
+        revalidate=record_revalidate,
     )
     assert code == int(ExitCode.OK)
-    assert events == ["recover", "factory"]
+    assert events == ["recover", "revalidate", "factory"]
     assert ring.events == ["ring-recover"]  # run_once 从未调用（只读零领取）
     # 环 recover 只执行一次
     assert ring.events.count("ring-recover") == 1
@@ -696,7 +721,10 @@ def test_read_only_once_claims_nothing_and_exits_zero(tmp_path) -> None:
 
 
 def test_write_enabled_once_calls_run_once_at_most_once(tmp_path) -> None:
-    """write_enabled + --once：至多一次 run_once 后成功退出。"""
+    """write_enabled + --once：至多一次 run_once 后成功退出。
+
+    （本用例预置持久 write_enabled 只测领取门禁，故注入启动复验替身；默认真实
+    启动复验接线见 test_write_authorization_startup。）"""
     config, runtime = _init_root(tmp_path, write_enabled=True)
     installer = _Installer()
     sleeper = _Sleeper(_Clock())
@@ -708,6 +736,7 @@ def test_write_enabled_once_calls_run_once_at_most_once(tmp_path) -> None:
         sleeper=sleeper,
         clock=_Clock(),
         installer=installer,
+        revalidate=_noop_revalidate,
     )
     assert code == int(ExitCode.OK)
     assert ring.events == ["ring-recover", "run_once"]
@@ -716,7 +745,9 @@ def test_write_enabled_once_calls_run_once_at_most_once(tmp_path) -> None:
 
 
 def test_write_enabled_loop_stops_after_current_run_once_returns(tmp_path) -> None:
-    """write_enabled 轮询：持续领取直到停止信号；当前 run_once 返回后退出。"""
+    """write_enabled 轮询：持续领取直到停止信号；当前 run_once 返回后退出。
+
+    （预置 write_enabled 只测领取门禁；注入启动复验替身。）"""
     config, runtime = _init_root(tmp_path, write_enabled=True)
     events: list[str] = []
     installer = _Installer()
@@ -737,6 +768,7 @@ def test_write_enabled_loop_stops_after_current_run_once_returns(tmp_path) -> No
         sleeper=sleeper,
         clock=clock,
         installer=installer,
+        revalidate=_noop_revalidate,
     )
     assert code == int(ExitCode.SIGTERM)  # 143
     assert events.count("run_once") == 2  # 停止信号后不再领取新 Job
@@ -745,7 +777,7 @@ def test_write_enabled_loop_stops_after_current_run_once_returns(tmp_path) -> No
 
 
 def test_sigint_stop_exits_130(tmp_path) -> None:
-    """SIGINT 停止：退出码 130（128+2）。"""
+    """SIGINT 停止：退出码 130（128+2）。（预置 write_enabled；注入复验替身。）"""
     config, runtime = _init_root(tmp_path, write_enabled=True)
     installer = _Installer()
     ring = _Ring(installer)
@@ -758,6 +790,7 @@ def test_sigint_stop_exits_130(tmp_path) -> None:
         sleeper=_Sleeper(_Clock()),
         clock=_Clock(),
         installer=installer,
+        revalidate=_noop_revalidate,
     )
     assert code == int(ExitCode.SIGINT)  # 130
     assert ring.events.count("run_once") == 1
@@ -784,6 +817,7 @@ def test_run_once_exception_releases_lock_restores_signals_and_is_safe(
         sleeper=_Sleeper(_Clock()),
         clock=_Clock(),
         installer=installer,
+        revalidate=_noop_revalidate,
     )
     assert code == int(ExitCode.ERROR)
     captured = capsys.readouterr()
@@ -815,6 +849,7 @@ def test_controlled_worker_error_exits_one_with_safe_message(tmp_path, capsys) -
         ["worker", "run", "--once"],
         environ=_env(config),
         worker_factory=lambda bundle: _RaisingRing(),
+        revalidate=_noop_revalidate,
     )
     assert code == int(ExitCode.ERROR)
     captured = capsys.readouterr()
@@ -909,6 +944,7 @@ def test_leaf_drives_real_channelworker_ring_on_empty_root(tmp_path) -> None:
         worker_factory=_real_ring_factory,
         sleeper=_Sleeper(_Clock()),
         clock=_Clock(),
+        revalidate=_noop_revalidate,
     )
     assert code == int(ExitCode.OK)
     # run_once 走真实环（SQLite next_pending_job → 空 → False）；recover 零项

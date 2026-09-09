@@ -25,7 +25,12 @@
   ``--host``/``--port`` 逐字段覆盖对应环境值；显式注入的 ``allowed_hosts`` /
   ``intake_services`` / ``intake_settings`` seams 覆盖环境解析（注入优先）。其余
   副作用（显式引导 ``bootstrap.initialize_runtime`` → ``bootstrap.open_runtime``、
-  执行**一次**启动恢复 ``runtime.recovery_service.recover_pending()``、经
+  执行**一次**启动恢复 ``runtime.recovery_service.recover_pending()``、随后执行
+  **一次启动授权复验**（S7-05B2：open/recover 之后、任何业务服务装配/uvicorn
+  之前经 ``bootstrap.revalidate_writable_startup`` 调用 B1
+  ``StartupWriteAuthorizationService``，只做依赖组合与 release 根推导/注入，
+  复验/降级规则只在该 Application 服务内；复验异常阻止启动，不沿用历史
+  WRITE_ENABLED）、经
   ``Runtime.web_dependencies`` 构建完整真实 Web 依赖并 ``create_app``）只发
   生在 ``serve`` 实际运行时；uvicorn 惰性导入、单进程。
 - **引导纪律**：初始化只允许新空数据根（幂等）；既有数据库 schema 落后（BEHIND）
@@ -121,6 +126,7 @@ __all__ = [
     "LOOPBACK_HOSTS",
     "CHANNEL_AI_PROFILE_KEY",
     "CHANNEL_AI_TASK_TYPE",
+    "STARTUP_REVALIDATION_ACTOR",
     "derive_channel_ai_profile",
     "configure",
     "dispatch",
@@ -179,6 +185,11 @@ _REASON_CHANNEL_SETTINGS_REQUIRED = "channel_settings_required"
 CHANNEL_AI_PROFILE_KEY: str = "channel_category_assistance_v1"
 #: 渠道类目辅助任务的固定 task_type（machine token；Profile 摘要白名单身份）。
 CHANNEL_AI_TASK_TYPE: str = "channel_category_assistance"
+
+#: Web 进程启动授权复验的稳定系统身份（machine token；降级审计 actor /
+#: state.updated_by；不接受调用方自由文本——``bootstrap.revalidate_writable_``
+#: ``startup`` 内经 ExecutionContext 逐项校验）。
+STARTUP_REVALIDATION_ACTOR: str = "system:web-serve"
 
 # 安全固定文案（不携带任何内部细节）。
 _UNEXPECTED_ERROR_TEXT = "发生未预期的内部错误。"
@@ -448,6 +459,17 @@ def _default_runner(app: Any, *, host: str, port: int) -> None:
     uvicorn.run(app, host=host, port=port)
 
 
+def _default_revalidate(runtime: Any, release_root: str | None = None) -> Any:
+    """生产启动授权复验：open/recover 之后经 ``bootstrap.revalidate_writable_``
+    ``startup`` 调用 B1 ``StartupWriteAuthorizationService``（只做依赖组合与
+    release 根推导/注入；报告/健康/降级规则只在该 Application 服务内）。"""
+    return bootstrap.revalidate_writable_startup(
+        runtime,
+        actor=STARTUP_REVALIDATION_ACTOR,
+        release_root=release_root,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 启动恢复结果的安全输出（只含计数；绝不携带路径/正文/详情）
 # ---------------------------------------------------------------------------
@@ -505,10 +527,12 @@ def serve(
     initialize: Callable[[RuntimeConfig], Any] = _default_initialize,
     open_runtime: Callable[[RuntimeConfig], Any] = _default_open_runtime,
     recover: Callable[[Any], Any] = _default_recover,
+    revalidate: Callable[[Any, str | None], Any] | None = None,
+    release_root: str | None = None,
     app_factory: Callable[..., Any] = _default_app_factory,
     runner: Callable[..., None] = _default_runner,
 ) -> None:
-    """执行 ``web serve``：绑定校验 → CSRF → Intake 可行性 → 引导/恢复 → 依赖。
+    """执行 ``web serve``：绑定校验 → CSRF → Intake 可行性 → 引导/恢复/复验 → 依赖。
 
     ``host``/``port``/``allowed_hosts``/``intake_settings`` 由调用方（``dispatch``）
     解析好再传入：生产路径在分派时从同一 environ 解析 ``WEB_BIND``、
@@ -537,6 +561,15 @@ def serve(
     6. ``open_runtime(config)``：打开真实运行时（schema 必须 CURRENT）。
     7. ``recover(runtime)``：执行**恰好一次**既有启动恢复（``recover_pending``），
        输出安全计数；恢复结果不阻止服务启动（待复核项交由人工复核）。
+    7b. **启动授权复验（S7-05B2 接线）**：``revalidate(runtime, release_root)``
+        ——open/recover 之后、任何业务服务装配/uvicorn 之前执行一次。生产缺省
+        （``revalidate=None``）经 ``bootstrap.revalidate_writable_startup`` 调用
+        B1 ``StartupWriteAuthorizationService``（只做依赖组合与 release 根推导；
+        复验规则只在该 Application 服务内）。只读状态零证据 IO/零写/零审计；
+        WRITE_ENABLED 复验失败（漂移/证据/健康）原子降级只读并写审计，进程照常
+        以只读启动；降级持久化失败/其它异常直接向上传播**阻止启动**，绝不沿用
+        历史 WRITE_ENABLED。``release_root`` 可注入当前 release 根（绝对路径；
+        测试/受控形态用），缺省在需要证据时从复制后的 release 内模块路径推导。
     8. **Intake 默认装配（S7-01ac）**：未显式注入 ``intake_services`` 时，用**同一
        Runtime + 已解析设置**（``intake_settings``）经真实
        ``cli.intake_composition.build_default_intake_api_services`` 构造字段完整的
@@ -604,6 +637,11 @@ def serve(
     runtime = open_runtime(config)
     summary = recover(runtime)
     _report_recovery(summary)
+    # —— 启动授权复验（S7-05B2）：open/recover 之后、任何业务服务装配（intake /
+    #    channel bundle / web_dependencies / app）/uvicorn 之前执行一次。规则只在
+    #    B1 Application 服务内；异常阻止启动，不沿用历史 WRITE_ENABLED。 ——
+    revalidate_fn = revalidate if revalidate is not None else _default_revalidate
+    revalidate_fn(runtime, release_root)
     if intake_services is None:
         # 启动恢复后、任何 app/依赖装配前，用同一 Runtime + 已解析设置装配真实
         # Intake bundle（构造零 secret/网络 IO；API key 只在真正模型调用时解析）。
@@ -715,7 +753,8 @@ def configure(subparser: argparse.ArgumentParser) -> None:
             "远端模型三项非敏感配置（INTAKE_AI_BASE_URL / INTAKE_AI_MODEL /"
             " INTAKE_AI_CREDENTIAL_REF；缺一不可、base URL 必须远端 HTTPS，API"
             " key 只经 credential CLI 写入 secrets 根）后，引导数据根并执行启动"
-            "恢复，以单进程 uvicorn 在回环地址上运行完整 Web 应用；CSRF 默认读"
+            "恢复与启动授权复验，以单进程 uvicorn 在回环地址上运行完整 Web 应用；"
+            " CSRF 默认读"
             " secrets 根受管文件；Intake 与 Channel 均缺省装配真实服务组（渠道"
             " AI Profile 由同一设置确定性派生），配置缺失/不安全时 fail-closed。"
         ),
@@ -768,6 +807,8 @@ def dispatch(
     initialize: Callable[[RuntimeConfig], Any] = _default_initialize,
     open_runtime: Callable[[RuntimeConfig], Any] = _default_open_runtime,
     recover: Callable[[Any], Any] = _default_recover,
+    revalidate: Callable[[Any, str | None], Any] | None = None,
+    release_root: str | None = None,
     app_factory: Callable[..., Any] = _default_app_factory,
     runner: Callable[..., None] = _default_runner,
 ) -> int:
@@ -853,6 +894,8 @@ def dispatch(
             initialize=initialize,
             open_runtime=open_runtime,
             recover=recover,
+            revalidate=revalidate,
+            release_root=release_root,
             app_factory=app_factory,
             runner=runner,
         )
@@ -901,7 +944,8 @@ def make_command(**seams: Any) -> Command:
         name=NAME,
         help=HELP,
         description=(
-            "Web 服务进程。serve：显式引导数据根 + 一次启动恢复 + 完整 Web 依赖"
+            "Web 服务进程。serve：显式引导数据根 + 一次启动恢复 + 启动授权"
+            "复验 + 完整 Web 依赖"
             " + 单进程 uvicorn（仅本地回环监听）；Intake/Channel 缺省装配都经同一"
             " environ 的 INTAKE_AI_* 非敏感设置（渠道 AI Profile 确定性派生），"
             "配置缺失/不安全时 fail-closed。"

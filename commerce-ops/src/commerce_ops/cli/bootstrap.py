@@ -51,6 +51,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -58,16 +59,23 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from commerce_ops.application.contracts.errors import CommerceOpsError, ConfigurationError
+from commerce_ops.application.contracts.capabilities import Role, capabilities_for_role
+from commerce_ops.application.contracts.context import ExecutionContext, Source
 from commerce_ops.application.contracts.dto import utc_now
+from commerce_ops.application.contracts.errors import CommerceOpsError, ConfigurationError
 from commerce_ops.application.mutation.recovery_service import (
     MutationRecoveryService,
     MutationRecoverySummary,
 )
 from commerce_ops.cli.inventory_composition import build_inventory_api_services
 from commerce_ops.cli.media_composition import build_media_api_services
-from commerce_ops.application.system import MaintenanceWriteGate, SystemRuntimeMode
+from commerce_ops.application.system import (
+    MaintenanceWriteGate,
+    StartupWriteAuthorizationService,
+    SystemRuntimeMode,
+)
 from commerce_ops.application.system.contracts import SystemRuntimeState
+from commerce_ops.application.system.write_authorization import ActiveAuthorization
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
 from commerce_ops.infrastructure.files import MediaBlobFileRepository, RevisionFileRepository
@@ -97,9 +105,167 @@ from commerce_ops.infrastructure.sqlite.inventory_cost_repository import (
     SQLitePurchaseCostRepository,
 )
 from commerce_ops.infrastructure.system import (
+    RuntimeHealthSource,
+    RuntimeStartupEvidenceSource,
     SQLiteSystemStateAuditRepository,
     SQLiteSystemStateRepository,
+    SQLiteWriteAuthorizationStore,
 )
+
+# ---------------------------------------------------------------------------
+# S7-05B2 启动授权复验接线（依赖组合 + release 根推导；规则只在 Application 服务）
+# ---------------------------------------------------------------------------
+#
+# Web/Worker 每次启动在 ``open_runtime``（与启动恢复）之后、任何业务服务构造/
+# uvicorn/worker loop 之前调用 ``revalidate_writable_startup`` 一次：它只负责
+# 依赖组合、当前 release repo 根推导/注入与调用 B1 ``StartupWriteAuthorization``
+# ``Service.revalidate``。本模块**不出现** ``check_writable_authorization``、健康
+# blocker 列表或降级状态构造——报告/健康/降级规则只有一处（Application 服务）。
+
+
+def derive_release_root(*, module_path: str | None = None) -> str:
+    """从复制后的 release 内模块路径向上确定当前 release 根（git root）。
+
+    - ``module_path`` 缺省为本模块自身文件（生产 release 是含 ``commerce_ops``
+      源码的复制树，模块文件即位于复制树内）；测试可注入任意绝对模块/目录路径。
+    - 从该路径所在目录逐级向上，返回**最近的含 ``.git`` 的祖先目录**——普通
+      ``.git`` 目录或 worktree ``gitdir:`` 指针文件都接受（与绑定探针
+      ``_git_dir`` 支持的形态一致）；release 根与 ``enable-writes --source-root``
+      的 repo 根同形态（含 ``.git`` + ``uv.lock``/``commerce-ops/uv.lock``，
+      后者由证据源/绑定探针在采集时校验）。
+    - 找不到 → 稳定 ``configuration_error``（details reason
+      ``release_source_missing``；公开信息不含路径值）。只读探测、零写副作用。
+    """
+    anchor = os.path.abspath(module_path if module_path is not None else __file__)
+    directory = anchor if os.path.isdir(anchor) else os.path.dirname(anchor)
+    current = os.path.normpath(directory)
+    while True:
+        dot_git = os.path.join(current, ".git")
+        try:
+            info = os.lstat(dot_git)
+        except OSError:
+            info = None
+        if info is not None and (
+            stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
+        ):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            raise ConfigurationError(
+                "无法确定当前 release 根：从运行模块路径向上未找到含 .git 的源码"
+                "发布根（启动复验需要 release 内的 git HEAD 与 uv.lock 来源）",
+                details={
+                    "field": "release_root",
+                    "reason": _REASON_RELEASE_SOURCE_MISSING,
+                },
+            )
+        current = parent
+
+
+def _startup_revalidation_event_id(occurred_at: datetime) -> str:
+    """默认启动复验审计事件 id（无空白/控制字符；时间戳唯一）。"""
+    stamp = occurred_at.strftime("%Y%m%dT%H%M%S%f") + "Z"
+    return f"cli-startup-revalidation:{stamp}"
+
+
+class _LazyStartupEvidenceSource:
+    """把 release 根推导与真实证据源构造**推迟到 ``collect`` 时刻**的惰性委托。
+
+    只读启动（MAINTENANCE_READ_ONLY）按 B1 服务语义**从不采集证据**；若在复验
+    前急切推导/构造证据源，release 根缺失（例如非复制树安装形态）会在只读首启
+    上也报错。因此本接线只在服务判定需要证据（WRITE_ENABLED 启动）时才调用
+    ``derive_release_root``（或使用注入的 ``release_root``）并构造真实
+    ``RuntimeStartupEvidenceSource``。本类只做惰性依赖组合，**不携带任何判定/
+    降级/健康规则**。
+    """
+
+    __slots__ = ("_config", "_release_root")
+
+    def __init__(self, *, config: RuntimeConfig, release_root: str | None) -> None:
+        if not isinstance(config, RuntimeConfig):
+            raise TypeError("config must be a RuntimeConfig instance")
+        if release_root is not None and (
+            not isinstance(release_root, str)
+            or not os.path.isabs(os.path.normpath(release_root))
+        ):
+            raise ConfigurationError(
+                "release_root must be an absolute path",
+                details={"field": "release_root", "reason": "not_absolute"},
+            )
+        self._config = config
+        self._release_root = release_root
+
+    def collect(self, authorization: ActiveAuthorization) -> Any:
+        """委托真实证据源：release 根推导/校验只在此刻发生（只读启动零 IO）。"""
+        repo_root = (
+            self._release_root
+            if self._release_root is not None
+            else derive_release_root()
+        )
+        source = RuntimeStartupEvidenceSource(repo_root=repo_root, config=self._config)
+        return source.collect(authorization)
+
+    def __repr__(self) -> str:
+        return "_LazyStartupEvidenceSource()"
+
+
+def revalidate_writable_startup(
+    runtime: "Runtime",
+    *,
+    actor: str,
+    release_root: str | None = None,
+    event_id: str | None = None,
+    occurred_at: datetime | None = None,
+) -> SystemRuntimeState:
+    """Web/Worker 每次启动调用的启动授权复验接线（open_runtime 后、业务服务前）。
+
+    本函数是 CLI 对 ``StartupWriteAuthorizationService`` 的唯一组合/调用面：
+
+    - **依赖组合**：在同一 Runtime 的 SQLite/DataPaths 上构造写入授权存储、实时
+      健康源与惰性证据源（复用 Runtime 的状态/状态审计仓库）；无 fake。
+    - ``actor``：调用方（``cli.web``/``cli.worker`` 叶）传入的稳定系统身份，写
+      入降级审计 actor / state.updated_by；经 ``ExecutionContext`` 逐项校验。
+    - ``release_root``：可注入的当前 release 根（绝对路径）；缺省时只在需要证据
+      的启动（WRITE_ENABLED）经 ``derive_release_root`` 从复制后的 release 内
+      模块路径确定。
+    - ``event_id``/``occurred_at`` 缺省自动生成（当前 UTC；时间戳唯一事件 id）。
+    - **规则全部在 B1 Application 服务内**：只读状态零证据 IO/零写/零审计；
+      WRITE_ENABLED 才复验并可原子降级；本函数不出现 ``check_writable_``
+      ``authorization``、健康 blocker 列表或降级状态构造（不复制报告/健康/
+      降级规则）。
+    - 异常直接向上传播（如降级持久化失败）→ 阻止服务启动；不捕获、不伪称降级。
+    """
+    if not isinstance(runtime, Runtime):
+        raise TypeError("runtime must be a Runtime instance")
+    if occurred_at is None:
+        occurred_at = utc_now()
+    if event_id is None or not str(event_id).strip():
+        event_id = _startup_revalidation_event_id(occurred_at)
+    context = ExecutionContext(
+        actor=actor,
+        source=Source.CLI,
+        capabilities=capabilities_for_role(Role.ADMIN),
+    )
+    paths = runtime.data_paths
+    service = StartupWriteAuthorizationService(
+        system_state_repository=runtime.system_state_repository,
+        active_authorization_repository=SQLiteWriteAuthorizationStore(
+            runtime.database
+        ),
+        evidence_source=_LazyStartupEvidenceSource(
+            config=runtime.config, release_root=release_root
+        ),
+        health_source=RuntimeHealthSource(
+            database=runtime.database,
+            lock_path=paths.db_path + _LOCK_SUFFIX,
+            managed_dirs=paths.managed_dirs,
+        ),
+        state_audit_repository=runtime.system_state_audit_repository,
+    )
+    return service.revalidate(
+        context, event_id=event_id, occurred_at=occurred_at
+    )
+
 
 # ---------------------------------------------------------------------------
 # 稳定细节 reason token（本模块公开契约；新增须 Codex 审核）
@@ -114,6 +280,8 @@ _REASON_DEPENDENCY_INVALID = "dependency_invalid"
 _REASON_INVALID_SECRET = "invalid_secret"
 _REASON_CONFLICTING_SECRETS = "conflicting_secrets"
 _REASON_UNAVAILABLE_GROUPS = "unavailable_dependencies"
+#: 启动复验：当前 release 根无法从运行模块路径推导（与绑定探针缺源同一稳定 token）。
+_REASON_RELEASE_SOURCE_MISSING = "release_source_missing"
 
 #: 全局写锁文件约定：与数据库文件同目录、``<db file>.lock``（S1-04B 同规则）。
 _LOCK_SUFFIX = ".lock"
@@ -1049,4 +1217,6 @@ __all__ = [
     "inspect_runtime",
     "initialize_runtime",
     "open_runtime",
+    "derive_release_root",
+    "revalidate_writable_startup",
 ]

@@ -181,6 +181,12 @@ def _noop(*_args: Any, **_kwargs: Any) -> None:
     return None
 
 
+def _noop_revalidate(runtime: Any, release_root: str | None = None) -> None:
+    """启动授权复验替身：保持既有持久模式（替身 runtime 的注入优先级/启动顺序
+    用例用）；默认真实复验接线语义由 test_write_authorization_startup 覆盖。"""
+    return None
+
+
 def _ns(*members: str) -> SimpleNamespace:
     """结构 conform runtime Protocol 的最小合成对象（方法面只要求存在）。"""
     return SimpleNamespace(**{name: _noop for name in members})
@@ -446,6 +452,7 @@ def _dispatch_bootless(
         initialize=_noop,
         open_runtime=lambda _cfg: SimpleNamespace(web_dependencies=fake_web_dependencies),
         recover=_noop,
+        revalidate=_noop,
         app_factory=lambda **_kwargs: object(),
         runner=lambda _app, *, host, port: runs.append((host, port)),
     )
@@ -563,6 +570,7 @@ def test_dispatch_injected_allowed_hosts_seam_wins_over_env(tmp_path) -> None:
         initialize=_noop,
         open_runtime=lambda _cfg: SimpleNamespace(web_dependencies=fake_web_dependencies),
         recover=_noop,
+        revalidate=_noop,
         app_factory=lambda **_kwargs: object(),
         runner=lambda _app, *, host, port: runs.append((host, port)),
     )
@@ -1149,6 +1157,11 @@ def test_default_intake_env_parsed_and_assembled_after_recovery(tmp_path) -> Non
         events.append("recover")
         return SimpleNamespace(scanned=0)
 
+    def record_revalidate(runtime: Any, release_root: str | None = None) -> Any:
+        events.append("revalidate")
+        assert runtime is fake_runtime
+        assert release_root is None
+
     def record_build(runtime: Any, settings: Any) -> Any:
         events.append("build")
         received["runtime"] = runtime
@@ -1171,11 +1184,14 @@ def test_default_intake_env_parsed_and_assembled_after_recovery(tmp_path) -> Non
         initialize=_noop,
         open_runtime=record_open,
         recover=record_recover,
+        revalidate=record_revalidate,
         app_factory=record_app,
         runner=lambda _app, *, host, port: events.append("runner"),
     )
     assert rc == int(ExitCode.OK)
-    assert events == ["open", "recover", "build", "deps", "app", "runner"]
+    assert events == [
+        "open", "recover", "revalidate", "build", "deps", "app", "runner",
+    ]
     assert received["runtime"] is fake_runtime  # 同一 Runtime 传入装配
     from commerce_ops.cli.intake_settings import IntakeProductionSettings
 
@@ -1294,6 +1310,10 @@ def test_default_channel_assembled_after_recovery_on_same_runtime(tmp_path) -> N
         events.append("recover")
         return SimpleNamespace(scanned=0)
 
+    def record_revalidate(runtime: Any, release_root: str | None = None) -> Any:
+        events.append("revalidate")
+        assert runtime is fake_runtime
+
     def record_channel(runtime: Any, ai_profile: Any) -> Any:
         events.append("build_channel")
         received["runtime"] = runtime
@@ -1313,10 +1333,13 @@ def test_default_channel_assembled_after_recovery_on_same_runtime(tmp_path) -> N
         initialize=_noop,
         open_runtime=record_open,
         recover=record_recover,
+        revalidate=record_revalidate,
         app_factory=record_app,
         runner=lambda _app, *, host, port: events.append("runner"),
     )
-    assert events == ["open", "recover", "build_channel", "deps", "app", "runner"]
+    assert events == [
+        "open", "recover", "revalidate", "build_channel", "deps", "app", "runner",
+    ]
     assert received["runtime"] is fake_runtime  # 同一 Runtime 传入默认装配
     profile = received["ai_profile"]
     assert isinstance(profile, ProfileSnapshot)
@@ -1350,6 +1373,7 @@ def test_default_channel_assembled_after_recovery_on_same_runtime(tmp_path) -> N
             )
         ),
         recover=_noop,
+        revalidate=_noop_revalidate,
         app_factory=lambda **_kwargs: object(),
         runner=lambda _app, *, host, port: None,
     )
@@ -1395,6 +1419,10 @@ def test_dispatch_resolves_intake_env_once_for_default_assembly(
         events.append("recover")
         return SimpleNamespace(scanned=0)
 
+    def record_revalidate(runtime: Any, release_root: str | None = None) -> Any:
+        events.append("revalidate")
+        assert runtime is fake_runtime
+
     def build_intake(runtime: Any, settings: Any) -> Any:
         events.append("build_intake")
         received["settings"] = settings
@@ -1417,13 +1445,15 @@ def test_dispatch_resolves_intake_env_once_for_default_assembly(
         initialize=_noop,
         open_runtime=record_open,
         recover=record_recover,
+        revalidate=record_revalidate,
         app_factory=lambda **_kwargs: object(),
         runner=lambda _app, *, host, port: events.append("runner"),
     )
     assert rc == int(ExitCode.OK)
     assert len(calls) == 1  # 只解析一次同一 env
     assert events == [
-        "open", "recover", "build_intake", "build_channel", "deps", "runner",
+        "open", "recover", "revalidate", "build_intake", "build_channel",
+        "deps", "runner",
     ]
     from commerce_ops.cli.intake_settings import IntakeProductionSettings
 

@@ -13,7 +13,8 @@
 - 进程语义（单实例 / 恢复 / 领取 / 停止），固定顺序：
 
   ``resolve_config`` → ``initialize_runtime``（幂等）→ ``open_runtime`` →
-  单实例进程锁 → 启动恢复 → 工厂构造执行环 → 环启动恢复 → 轮询/领取。
+  单实例进程锁 → 启动恢复 → 启动授权复验 → 工厂构造执行环 → 环启动恢复 →
+  轮询/领取。
 
   1. 解析并**显式初始化**同一真实数据根（``resolve_config`` →
      ``bootstrap.initialize_runtime(config)``（幂等；只允许新空数据根迁移，
@@ -26,7 +27,15 @@
      ``GlobalWriteLock`` 在每次提交/恢复时短时取得）。
   3. 启动恢复（每个进程运行恰好一次）：先执行既有
      ``MutationRecoveryService.recover_pending``（pending journal 一致性恢复，
-     Worker bundle 既有启动恢复入口）；再从显式窄 ``worker_factory``
+     Worker bundle 既有启动恢复入口）；随后**启动授权复验（S7-05B2 接线）**：
+     经 ``bootstrap.revalidate_writable_startup`` 调用 B1
+     ``StartupWriteAuthorizationService``（只做依赖组合与 release 根推导/注入；
+     复验规则只在该 Application 服务内，本模块不复制报告/健康/降级规则）——
+     只读状态零证据 IO/零写/零审计；WRITE_ENABLED 复验失败（漂移/证据/健康）
+     原子降级只读并写审计，进程照常以只读轮询；降级持久化失败/其它异常直接
+     向上传播**阻止启动**，绝不沿用历史 WRITE_ENABLED；``release_root`` 可注入
+     当前 release 根（绝对路径；测试/受控形态用），缺省在需要证据时从复制后的
+     release 内模块路径推导。随后从显式窄 ``worker_factory``
      （``worker_factory(Runtime.worker_bundle())``）构造真实既有执行环
      （``ChannelWorker`` 形态：``recover()`` + ``run_once()``），随后对环执行
      一次 ``recover()``（遗留 RUNNING Job fail-safe 为 UNKNOWN，**不重放不确定
@@ -53,7 +62,8 @@
   惰性导入的 ``cli.worker_composition`` 在实际 run 时才加载（模块导入零副作用）。
 
 公开符号（本模块契约面）：``NAME`` / ``HELP`` / ``RUN_COMMAND`` /
-``DEFAULT_POLL_SECONDS`` / ``WORKER_PROCESS_LOCK_FILE`` / ``poll_seconds_type`` /
+``DEFAULT_POLL_SECONDS`` / ``STARTUP_REVALIDATION_ACTOR`` /
+``WORKER_PROCESS_LOCK_FILE`` / ``poll_seconds_type`` /
 ``configure`` / ``dispatch`` / ``worker_command`` / ``WorkerProcessLock``。
 
 S7-01ab 起生产 worker 组合已接线（见 ``cli.worker_composition``），A6b 的临时
@@ -102,6 +112,11 @@ RUN_COMMAND = "run"
 DEFAULT_POLL_SECONDS = 2
 """默认轮询间隔（秒；正数）。"""
 
+#: Worker 进程启动授权复验的稳定系统身份（machine token；降级审计 actor /
+#: state.updated_by；``bootstrap.revalidate_writable_startup`` 内经
+#: ExecutionContext 逐项校验，不接受调用方自由文本）。
+STARTUP_REVALIDATION_ACTOR: str = "system:worker-run"
+
 POLL_SLICE_SECONDS = 0.2
 """轮询睡眠的最大分片（秒）：分片睡眠使停止信号及时被响应。"""
 
@@ -130,6 +145,7 @@ __all__ = [
     "HELP",
     "RUN_COMMAND",
     "DEFAULT_POLL_SECONDS",
+    "STARTUP_REVALIDATION_ACTOR",
     "WORKER_PROCESS_LOCK_FILE",
     "poll_seconds_type",
     "configure",
@@ -201,6 +217,17 @@ def configure(parser: Any) -> None:
         "--once",
         action="store_true",
         help="只做一次领取判定后退出（只读下零领取成功退出；可写下至多领取一次）。",
+    )
+
+
+def _default_revalidate(runtime: Any, release_root: str | None = None) -> Any:
+    """生产启动授权复验：启动恢复之后、业务执行环构造之前调用 B1 服务一次。"""
+    from commerce_ops.cli import bootstrap
+
+    return bootstrap.revalidate_writable_startup(
+        runtime,
+        actor=STARTUP_REVALIDATION_ACTOR,
+        release_root=release_root,
     )
 
 
@@ -488,13 +515,16 @@ def _run_worker_run(
     clock: Callable[[], float] | None,
     signal_installer: Callable[[Callable[[int, Any], None]], Any] | None,
     recovery_runner: Callable[[Any], Any] | None,
+    revalidate: Callable[[Any, str | None], Any] | None,
+    release_root: str | None,
 ) -> int:
     """``worker run`` 实际执行（才解析环境 / 初始化数据根 / 触碰运行态）。
 
     固定启动顺序（冻结）：poll 参数校验 → ``resolve_config`` →
     ``initialize_runtime``（幂等：只允许新空数据根引导迁移，既有落后 DB 一律
     fail-closed，绝不自动迁移既有库/绝不 enable-writes）→ ``open_runtime`` →
-    单实例进程锁 → 启动恢复 → 工厂构造环 → 环启动恢复 → 轮询/领取。
+    单实例进程锁 → 启动恢复 → **启动授权复验（S7-05B2）** → 工厂构造环 →
+    环启动恢复 → 轮询/领取。
     """
     # 工厂未显式注入 → 惰性取真实生产组合工厂（导入零副作用；本函数首次运行
     # 才导入 cli.worker_composition，实际 run 才解析 Runtime 与渠道依赖）。
@@ -534,6 +564,11 @@ def _run_worker_run(
             bundle.recovery_service.recover_pending()
         else:
             recovery_runner(bundle)
+        # —— 启动授权复验（S7-05B2 接线）：启动恢复之后、业务执行环（工厂）构造
+        #    之前执行一次。规则只在 B1 Application 服务内；异常阻止启动，不沿用
+        #    历史 WRITE_ENABLED。 ——
+        revalidate_fn = revalidate if revalidate is not None else _default_revalidate
+        revalidate_fn(runtime, release_root)
         # 从显式窄工厂构造真实既有执行环，再执行一次环启动恢复。
         ring = worker_factory(bundle)
         _require_worker_ring(ring)
@@ -576,6 +611,8 @@ def dispatch(
     clock: Callable[[], float] | None = None,
     signal_installer: Callable[[Callable[[int, Any], None]], Any] | None = None,
     recovery_runner: Callable[[Any], Any] | None = None,
+    revalidate: Callable[[Any, str | None], Any] | None = None,
+    release_root: str | None = None,
 ) -> int:
     """``worker`` 命令分派（当前只有 ``run`` 叶；未知叶 → 用法错误 2）。
 
@@ -588,6 +625,9 @@ def dispatch(
     - ``sleeper`` / ``clock`` / ``signal_installer``：轮询与信号安装注入。
     - ``recovery_runner``：启动恢复注入（``None`` = 默认
       ``bundle.recovery_service.recover_pending()``）。
+    - ``revalidate`` / ``release_root``：启动授权复验注入（``None`` = 默认经
+      ``bootstrap.revalidate_writable_startup`` 调 B1 服务，release 根在需要证据
+      时从复制后的 release 内模块路径推导；测试可注入替身/绝对 release 根）。
     """
     leaf = getattr(ns, "worker_leaf", None)
     if leaf != RUN_COMMAND:
@@ -601,6 +641,8 @@ def dispatch(
         clock=clock,
         signal_installer=signal_installer,
         recovery_runner=recovery_runner,
+        revalidate=revalidate,
+        release_root=release_root,
     )
 
 
@@ -612,6 +654,8 @@ def worker_command(
     clock: Callable[[], float] | None = None,
     signal_installer: Callable[[Callable[[int, Any], None]], Any] | None = None,
     recovery_runner: Callable[[Any], Any] | None = None,
+    revalidate: Callable[[Any, str | None], Any] | None = None,
+    release_root: str | None = None,
 ) -> Any:
     """构造可注册的 ``worker`` ``Command``（``cli.main.Command``；惰性导入）。
 
@@ -628,6 +672,8 @@ def worker_command(
         clock=clock,
         signal_installer=signal_installer,
         recovery_runner=recovery_runner,
+        revalidate=revalidate,
+        release_root=release_root,
     )
     return Command(
         name=NAME,
