@@ -1,0 +1,43 @@
+{
+  "task_id": "2026-09-09-v2-s7-01ac-intake-production-settings",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01ac-intake-production-settings",
+  "objective": "补齐商品入库远端模型的生产非敏感配置和默认 Web 装配：从 web serve 的同一显式 environ 解析远端 OpenAI-compatible endpoint/model/credential_ref，加载内置 Product Type Catalog 与受控 prompt，构造真实 IntakeApiServices；API key 仍只在实际推理时经 secrets resolver 读取。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/intake_settings.py",
+    "commerce-ops/src/commerce_ops/cli/intake_composition.py",
+    "commerce-ops/src/commerce_ops/cli/web.py",
+    "commerce-ops/src/commerce_ops/cli/deploy_assets.py",
+    "commerce-ops/tests/test_intake_production_settings.py",
+    "commerce-ops/tests/test_intake_production_composition.py",
+    "commerce-ops/tests/test_cli_web_serve.py",
+    "commerce-ops/tests/test_deploy_assets.py",
+    "deploy/commerce-ops/env/commerce-ops.env.template",
+    "deploy/commerce-ops/README.md"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_intake_production_settings.py commerce-ops/tests/test_intake_production_composition.py commerce-ops/tests/test_cli_web_serve.py commerce-ops/tests/test_deploy_assets.py commerce-ops/tests/test_intake_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增纯解析配置面，环境键精确为 INTAKE_AI_BASE_URL、INTAKE_AI_MODEL、INTAKE_AI_CREDENTIAL_REF；三项均必填、拒绝首尾/内部非法空白和控制字符，base URL 必须远端 HTTPS，公开错误不回显值。profile/provider/capabilities/prompt/schema/timeout 使用代码内受控版本常量，不让 env 注入任意 prompt 或 secret。",
+    "默认 product types 使用 core.product_types.load_builtin_catalog()；adapter_versions 只从内置定义的权威 key/version 确定性派生，不接受用户自由映射、不静默丢弃任何已加载内置类型。受控 prompt 明确输出 es-CL 正式字段和中文审核解释，禁止 AI 决定价格、库存、成本、渠道 ID 或发布。",
+    "web serve 未显式注入 intake_services 时，在 open_runtime/recover 后用同一 Runtime + 已解析设置构造真实 build_intake_api_services；显式注入优先且不要求/不解析三项 Intake env。构造不读取 API key、不发网络、不写运行态；真正模型调用才按 credential_ref 经 FileCredentialResolver 解析。",
+    "部署 EnvConfig 精确键集、env 模板与中文 README 加入三项非敏感配置说明；不得写真实域名、模型账号或 secret，只用 example.invalid/占位值，并明确 API key 通过 commerce-ops credential CLI 写入 secrets 根。",
+    "缺配置、HTTP remote、坏 model/ref、空内置 catalog 或未注册 adapter 版本稳定 configuration_error 并在 app/runtime 业务写之前失败；不自动切模型、不重试、不降级。",
+    "测试覆盖纯解析、显式注入优先、默认真实 bundle 对象图、构造零 secret/network IO、配置错误安全输出、模板与 EnvConfig 一致；全部使用临时根、合成 resolver/fake transport，不读取正式凭证、运行态或网络。"
+  ]
+}

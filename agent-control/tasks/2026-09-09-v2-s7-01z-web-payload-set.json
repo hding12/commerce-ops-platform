@@ -1,0 +1,40 @@
+{
+  "task_id": "2026-09-09-v2-s7-01z-web-payload-set",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01z-web-payload-set",
+  "objective": "把 Channel Web 确认链从单 dict payload 升级为 V2 整组 ComposedPlanPayloads：composer 输出严格类型，确认命令使用 payloads 参数，多 SKU per-listing 计划生成各自 Submission/Job 并完整投影；不兼容内部旧单文档 composer。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/api/channel.py",
+    "commerce-ops/src/commerce_ops/web/api/__init__.py",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/tests/test_channel_api.py",
+    "commerce-ops/tests/test_channel_web_composition.py",
+    "commerce-ops/tests/test_web_app_composition.py",
+    "commerce-ops/tests/test_cli_web_serve.py",
+    "commerce-ops/tests/fixtures/channel/browser_fixture.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_api.py commerce-ops/tests/test_channel_web_composition.py commerce-ops/tests/test_web_app_composition.py commerce-ops/tests/test_cli_web_serve.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "PlanPayloadComposer.compose(plan) 的冻结 Protocol 返回 ComposedPlanPayloads；create_app/ChannelApiServices 在构造期仍严格结构校验，dict 或错误类型 composer 在调用时 fail-closed，不提供隐式兼容转换。",
+    "confirm 动作保持顺序：媒体 inspect 恰一次且 READY → plan checks → 持久化 validation → composer.compose(plan) 恰一次 → command_service.confirm_plan(..., payloads=payloads)；Web 不上传媒体、不等待渠道 IO。",
+    "one_listing_per_sku 多成员确认必须把整组传给 Application，返回全部 submissions/jobs 的安全投影且按 plan.members 顺序配对；不能只保留第一项作为唯一结果，也不能把同一 payload 复制给多个 Submission。既有首项兼容展示字段如仍保留，必须与数组第一项一致。",
+    "fixture/fake composer 全部显式返回 ComposedPlanPayloads；浏览器合成 fixture 的单 Listing 行为保持不变。确认失败、类型错误或 payload 组不匹配时计划不确认且不产生 Job。",
+    "测试覆盖单 Listing、双 SKU per-listing、composer 错误类型、整组漂移/不匹配、Viewer/Editor 权限、媒体非 READY 不调用 composer；不访问渠道网络、真实凭证或正式运行态。"
+  ]
+}
