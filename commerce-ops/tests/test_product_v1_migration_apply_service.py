@@ -94,6 +94,7 @@ from test_product_v1_conversion import (
     _status_mapping,
     _style_codes,
     _type_mapping,
+    LegacySupplementaryRule,
     MediaMetadataFact,
 )
 
@@ -218,6 +219,92 @@ def migration_request(
 def write_two_products(source: Path) -> None:
     write_legacy_product(source, "chal-azul-001")
     write_legacy_product(source, "chal-azul-002")
+
+
+# ---------------------------------------------------------------------------
+# S7-04 异构树 fixture：属性键集合互不相交 + 媒体字节互不相同
+# ---------------------------------------------------------------------------
+
+
+def _write_heterogeneous_products(source: Path) -> None:
+    """两个 READY 商品的异构整树（脱敏合成数据）：
+
+    - ``chal-azul-001``：默认 attributes {main_material, color_name} + 默认媒体。
+    - ``chal-azul-002``：attributes {tejido（字段）、cuello（补充事实）}（与 001
+      互不相交）；媒体字节加 ``z2-`` 前缀（与 001 的 SHA 完全不相交）。
+    """
+    write_legacy_product(source, "chal-azul-001")
+    pdir = source / "chal-azul-002"
+    pdir.mkdir(exist_ok=True)
+    doc = json.loads(_product_json_bytes("chal-azul-002"))
+    doc["attributes"] = {
+        "tejido": {"value": "lana de alpaca", "raw_value": "lana de alpaca"},
+        "cuello": {"value": "redondo", "raw_value": "redondo"},
+    }
+    (pdir / "product.json").write_bytes(
+        json.dumps(doc, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    )
+    for rel, data in _legacy_media().items():
+        path = pdir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"z2-" + data)
+
+
+def _media_facts_for_product(
+    source: Path, product_key: str
+) -> tuple[MediaMetadataFact, ...]:
+    """某商品目录三个媒体文件的元数据事实（固定文件顺序 → 确定性）。"""
+    facts: list[MediaMetadataFact] = []
+    for rel in ("media/raw/a1.png", "media/raw/a2.png", "media/raw/a3.png"):
+        facts.append(
+            MediaMetadataFact(
+                sha256=_sha256((source / product_key / rel).read_bytes()),
+                image_format="png",
+                width=1200,
+                height=1600,
+            )
+        )
+    return tuple(facts)
+
+
+def _heterogeneous_supplementary_rule() -> LegacySupplementaryRule:
+    return LegacySupplementaryRule(
+        legacy_key="cuello", key="cuello", name_es="Cuello", value_unwrap=True
+    )
+
+
+def heterogeneous_mapping_config(source: Path) -> dict[str, object]:
+    """异构整树的显式解释表：全部声明都真实存在于源树（两商品并集）。
+
+    field_rules = {main_material, color_name}(001) + {tejido→main_material}(002)；
+    supplementary_rules = {cuello}(002)；media_metadata = 两商品各 3 个文件 SHA
+    的并集（6 个，互不相交）。
+    """
+    base = conversion_config()
+    shared: dict[str, object] = {
+        "product_type_mappings": base["product_type_mappings"],
+        "status_mappings": base["status_mappings"],
+        "dimension_mappings": base["dimension_mappings"],
+        "style_code_mappings": base["style_code_mappings"],
+        "name_localized_key": base["name_localized_key"],
+    }
+    return {
+        **shared,
+        "field_rules": base["field_rules"] + (_rule("tejido", "main_material"),),
+        "supplementary_rules": (_heterogeneous_supplementary_rule(),),
+        "media_metadata": _media_facts_for_product(source, "chal-azul-001")
+        + _media_facts_for_product(source, "chal-azul-002"),
+    }
+
+
+def _heterogeneous_request(stack: Stack) -> OfflineMigrationRequest:
+    _write_heterogeneous_products(stack.source)
+    return migration_request(
+        stack.source,
+        stack.target_path,
+        ("chal-azul-001", "chal-azul-002"),
+        **heterogeneous_mapping_config(stack.source),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -664,6 +751,325 @@ class TestSuccessAndReplay:
         assert replay.completed_products == 1
         assert _db_counts(stack) == db_before
         assert _tree_snapshot(Path(stack.paths.real_data_root)) == files_before
+
+
+# ---------------------------------------------------------------------------
+# S7-04c 异构整树真实 apply（真实 ProductV1MigrationApplyService + 临时目标栈）
+# ---------------------------------------------------------------------------
+
+
+class TestHeterogeneousTreeRealApply:
+    """异构（属性键互不相交 + 媒体 SHA 互不相交）整树必须经真实服务/真实栈真实
+    completed：逐商品作用域收敛后，其他商品的规则/媒体不再误判本商品 blocked。"""
+
+    def test_heterogeneous_attributes_and_media_real_apply_completes(
+        self, stack: Stack
+    ) -> None:
+        request = _heterogeneous_request(stack)
+        before_source = _tree_snapshot(stack.source)
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        assert result.run_id is not None
+        assert result.product_count == 2
+        assert result.completed_products == 2
+        # DB 原子不变量与同构两商品一致：2 completed journal / 2 Revision / 2 审计
+        # / 2 SKU 分配 / 4 assignment / 计数器 1..2 / run+evidence completed。
+        assert _journal_statuses(stack.database) == ["completed", "completed"]
+        assert _count(stack.database, "product_revisions") == 2
+        assert _count(stack.database, "audit_events") == 2
+        assert _count(stack.database, "sku_product_allocations") == 2
+        assert _count(stack.database, "sku_assignments") == 4
+        assert _count(stack.database, "product_apply_intents") == 2
+        counters = _rows(stack.database, "SELECT last_product_number FROM sku_counters")
+        assert len(counters) == 1 and int(counters[0]["last_product_number"]) == 2
+        numbers = sorted(
+            int(r[0])
+            for r in _rows(
+                stack.database, "SELECT product_number FROM sku_product_allocations"
+            )
+        )
+        assert numbers == [1, 2]
+        assert _evidence_items(stack.database) == [
+            ("chal-azul-001", "completed"),
+            ("chal-azul-002", "completed"),
+        ]
+        run = stack.evidence.get_run(result.run_id)
+        assert run is not None and run.status is MigrationRunStatus.COMPLETED
+        # 6 个互不相同的媒体 blob（每商品 3 个）；staging 已清理；源树零写。
+        expected_blobs = sorted(
+            _sha256(data)
+            for product_key in ("chal-azul-001", "chal-azul-002")
+            for rel in ("media/raw/a1.png", "media/raw/a2.png", "media/raw/a3.png")
+            for data in [(stack.source / product_key / rel).read_bytes()]
+        )
+        assert sorted(os.listdir(stack.paths.media_blobs_root)) == expected_blobs
+        assert len(os.listdir(stack.paths.media_blobs_root)) == 6
+        assert os.listdir(os.path.join(stack.paths.staging_revisions_root)) == []
+        assert sorted(os.listdir(stack.paths.revisions_root)) == [
+            "chal-azul-001",
+            "chal-azul-002",
+        ]
+        assert _tree_snapshot(stack.source) == before_source
+        # 幂等重放：同一 run、completed_products=2（零新增语义已由应用层保证）。
+        replay = stack.service().execute(request)
+        assert replay.status == MigrationApplyStatus.ALREADY_MIGRATED
+        assert replay.run_id == result.run_id
+        assert replay.completed_products == 2
+
+    def test_heterogeneous_run_id_deterministic_across_independent_targets(
+        self, stack: Stack
+    ) -> None:
+        request = _heterogeneous_request(stack)
+        first = stack.service().execute(request)
+        second = _make_stack(stack.tmp_path / "second-hetero-root")
+        second_result = second.service().execute(
+            migration_request(
+                stack.source,
+                second.target_path,
+                ("chal-azul-001", "chal-azul-002"),
+                **heterogeneous_mapping_config(stack.source),
+            )
+        )
+        assert first.status == MigrationApplyStatus.COMPLETED
+        assert second_result.status == MigrationApplyStatus.COMPLETED
+        assert first.run_id == second_result.run_id
+
+    def test_each_conversion_request_receives_only_own_rules_and_media(
+        self, stack: Stack, monkeypatch
+    ) -> None:
+        """每个 ConversionRequest 只接收当前 snapshot 实际存在的 field_rules /
+        supplementary_rules / media_metadata，顺序确定（== 整树请求表顺序的子集
+        投影）；另一商品的规则/媒体绝不进入本商品请求。"""
+        import commerce_ops.application.migration.product_v1.apply_service as apply_module
+        from commerce_ops.application.migration.product_v1 import ConversionRequest
+
+        request = _heterogeneous_request(stack)
+        captured: list[ConversionRequest] = []
+        real_convert = apply_module.convert_product
+
+        def spy(conversion_request: ConversionRequest) -> object:
+            captured.append(conversion_request)
+            return real_convert(conversion_request)
+
+        monkeypatch.setattr(apply_module, "convert_product", spy)
+        result = stack.service().execute(request)
+        assert result.status == MigrationApplyStatus.COMPLETED
+        by_key = {item.snapshot.product_key: item for item in captured}
+        assert set(by_key) == {"chal-azul-001", "chal-azul-002"}
+        # chal-azul-001：只含自身 attributes 的字段规则；002 的 tejido/cuello 不进。
+        assert tuple(r.legacy_key for r in by_key["chal-azul-001"].field_rules) == (
+            "main_material",
+            "color_name",
+        )
+        assert by_key["chal-azul-001"].supplementary_rules == ()
+        # chal-azul-002：只含 tejido（字段）+ cuello（补充事实）；001 的规则不进。
+        assert tuple(
+            r.legacy_key for r in by_key["chal-azul-002"].field_rules
+        ) == ("tejido",)
+        assert tuple(
+            r.legacy_key for r in by_key["chal-azul-002"].supplementary_rules
+        ) == ("cuello",)
+        # 媒体：各商品只接收本 snapshot 的 3 个 SHA（顺序=请求表顺序投影）。
+        request_order = [fact.sha256 for fact in request.media_metadata]
+        for key in ("chal-azul-001", "chal-azul-002"):
+            own = [fact.sha256 for fact in _media_facts_for_product(stack.source, key)]
+            received = [fact.sha256 for fact in by_key[key].media_metadata]
+            assert received == [sha for sha in request_order if sha in own]
+            assert received == own
+        shas_001 = {fact.sha256 for fact in by_key["chal-azul-001"].media_metadata}
+        shas_002 = {fact.sha256 for fact in by_key["chal-azul-002"].media_metadata}
+        assert not (shas_001 & shas_002)
+
+    def test_direct_conversion_unknown_rule_and_media_semantics_unchanged(
+        self,
+    ) -> None:
+        """直接 product_v1.convert_product 的既有单商品语义不变：请求带不属于该
+        attributes 的规则 → attribute_value_missing；带不属于该 snapshot 的媒体
+        SHA → media_evidence_unknown_file（本修复只收敛编排请求构造面）。"""
+        from test_product_v1_conversion import _snapshot
+        from commerce_ops.application.migration.product_v1 import (
+            ConversionRequest,
+            ConversionStatus,
+            convert_product,
+        )
+
+        snapshot = _snapshot(_legacy_doc("chal-azul-001"), _legacy_media())
+        config = conversion_config()
+        unknown_rule = ConversionRequest(
+            snapshot=snapshot,
+            **{
+                **config,
+                "field_rules": config["field_rules"]
+                + (_rule("estampado", "main_material"),),
+            },
+        )
+        report = convert_product(unknown_rule)
+        assert report.status is ConversionStatus.BLOCKED
+        assert "attribute_value_missing" in [issue.code for issue in report.issues]
+        stray = MediaMetadataFact(
+            sha256=_sha256(b"stray-single-product-media"),
+            image_format="png",
+            width=1,
+            height=1,
+        )
+        unknown_media = ConversionRequest(
+            snapshot=snapshot,
+            **{
+                **config,
+                "media_metadata": config["media_metadata"] + (stray,),
+            },
+        )
+        report = convert_product(unknown_media)
+        assert report.status is ConversionStatus.BLOCKED
+        assert "media_evidence_unknown_file" in [issue.code for issue in report.issues]
+
+
+class TestOutOfTreeDeclarationsFailClosed:
+    """S7-04c：整树声明落在全部 READY snapshot 属性键/媒体 SHA 并集之外 → 写前
+    稳定 fail-closed（不因逐商品筛选静默消失；单商品真正未知规则/媒体同样保持
+    fail-closed），目标（含新目标）零写。"""
+
+    def test_stray_media_metadata_fails_closed_zero_write(self, stack: Stack) -> None:
+        _heterogeneous_request(stack)  # 写入异构源商品
+        stray = MediaMetadataFact(
+            sha256=_sha256(b"stray-media-not-in-tree"),
+            image_format="png",
+            width=1,
+            height=1,
+        )
+        config = heterogeneous_mapping_config(stack.source)
+        config["media_metadata"] = config["media_metadata"] + (stray,)
+        target = stack.target_path
+        with pytest.raises(InvalidArgumentError) as exc:
+            stack.service().execute(
+                migration_request(
+                    stack.source,
+                    target,
+                    ("chal-azul-001", "chal-azul-002"),
+                    **config,
+                )
+            )
+        assert exc.value.details["field"] == "media_metadata"
+        assert exc.value.details["reason"] == "media_metadata_out_of_tree"
+        assert exc.value.details["count"] == 1
+        assert not target.exists()
+        assert not os.path.exists(stack.paths.real_data_root)
+
+    def test_stray_field_rule_fails_closed_zero_write(self, stack: Stack) -> None:
+        _heterogeneous_request(stack)  # 写入异构源商品
+        config = heterogeneous_mapping_config(stack.source)
+        config["field_rules"] = config["field_rules"] + (
+            _rule("estampado", "main_material"),
+        )
+        target = stack.target_path
+        with pytest.raises(InvalidArgumentError) as exc:
+            stack.service().execute(
+                migration_request(
+                    stack.source,
+                    target,
+                    ("chal-azul-001", "chal-azul-002"),
+                    **config,
+                )
+            )
+        assert exc.value.details["field"] == "field_rules"
+        assert exc.value.details["reason"] == "attribute_rule_out_of_tree"
+        assert exc.value.details["count"] == 1
+        assert not target.exists()
+        assert not os.path.exists(stack.paths.real_data_root)
+
+    def test_stray_supplementary_rule_fails_closed_zero_write(self, stack: Stack) -> None:
+        _heterogeneous_request(stack)  # 写入异构源商品
+        config = heterogeneous_mapping_config(stack.source)
+        config["supplementary_rules"] = config["supplementary_rules"] + (
+            LegacySupplementaryRule(
+                legacy_key="marca", key="marca", name_es="Marca", value_unwrap=True
+            ),
+        )
+        target = stack.target_path
+        with pytest.raises(InvalidArgumentError) as exc:
+            stack.service().execute(
+                migration_request(
+                    stack.source,
+                    target,
+                    ("chal-azul-001", "chal-azul-002"),
+                    **config,
+                )
+            )
+        assert exc.value.details["field"] == "supplementary_rules"
+        assert exc.value.details["reason"] == "attribute_rule_out_of_tree"
+        assert exc.value.details["count"] == 1
+        assert not target.exists()
+        assert not os.path.exists(stack.paths.real_data_root)
+
+    def test_field_checked_before_supplementary_and_media(self, stack: Stack) -> None:
+        """校验顺序确定：field → supplementary → media（两表同时含 stray 时先报
+        field，不依赖构造顺序）。"""
+        _heterogeneous_request(stack)  # 写入异构源商品
+        config = heterogeneous_mapping_config(stack.source)
+        config["field_rules"] = config["field_rules"] + (
+            _rule("estampado", "main_material"),
+        )
+        config["supplementary_rules"] = config["supplementary_rules"] + (
+            LegacySupplementaryRule(
+                legacy_key="marca", key="marca", name_es="Marca", value_unwrap=True
+            ),
+        )
+        config["media_metadata"] = config["media_metadata"] + (
+            MediaMetadataFact(
+                sha256=_sha256(b"stray-media-anywhere"),
+                image_format="png",
+                width=1,
+                height=1,
+            ),
+        )
+        with pytest.raises(InvalidArgumentError) as exc:
+            stack.service().execute(
+                migration_request(
+                    stack.source,
+                    stack.target_path,
+                    ("chal-azul-001", "chal-azul-002"),
+                    **config,
+                )
+            )
+        assert exc.value.details["field"] == "field_rules"
+        assert exc.value.details["reason"] == "attribute_rule_out_of_tree"
+        assert not stack.target_path.exists()
+
+    def test_single_product_unknown_rule_and_media_stay_fail_closed(
+        self, stack: Stack
+    ) -> None:
+        """单商品真正未知规则/媒体仍保持 blocked/fail-closed（不静默消失）。"""
+        write_legacy_product(stack.source, "chal-azul-001")
+        target = stack.target_path
+        base = conversion_config()
+        config = dict(base)
+        config["field_rules"] = base["field_rules"] + (
+            _rule("estampado", "main_material"),
+        )
+        with pytest.raises(InvalidArgumentError) as exc:
+            stack.service().execute(
+                migration_request(stack.source, target, ("chal-azul-001",), **config)
+            )
+        assert exc.value.details["field"] == "field_rules"
+        assert exc.value.details["reason"] == "attribute_rule_out_of_tree"
+        assert not target.exists()
+        config = dict(base)
+        config["media_metadata"] = base["media_metadata"] + (
+            MediaMetadataFact(
+                sha256=_sha256(b"stray-single-product-media"),
+                image_format="png",
+                width=1,
+                height=1,
+            ),
+        )
+        with pytest.raises(InvalidArgumentError) as exc:
+            stack.service().execute(
+                migration_request(stack.source, target, ("chal-azul-001",), **config)
+            )
+        assert exc.value.details["field"] == "media_metadata"
+        assert exc.value.details["reason"] == "media_metadata_out_of_tree"
+        assert not target.exists()
+        assert not os.path.exists(stack.paths.real_data_root)
 
 
 # ---------------------------------------------------------------------------

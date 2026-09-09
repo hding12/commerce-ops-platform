@@ -20,6 +20,12 @@ Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标�
 - **先全量转换再写**：先在内存对全部商品执行确定性 ``convert_product``；任一
   ``ProductConversionReport`` BLOCKED 时返回稳定 ``blocked`` 结果并保证目标
   Files/SQLite/Blob/evidence **零写**，不允许部分迁移。
+- **逐商品作用域收敛**：整树 field/supplementary 规则 ``legacy_key`` 与媒体
+  metadata SHA 先对所有 READY snapshots 求并校验（任何全树外声明在写前整体
+  fail-closed，绝不因逐商品筛选静默消失）；随后每个 ``ConversionRequest`` 只
+  接收当前 snapshot 实际存在的 ``field_rules`` / ``supplementary_rules`` /
+  ``media_metadata``（顺序确定），其他商品的规则/媒体绝不把本商品误判为
+  ``attribute_value_missing`` / ``media_evidence_unknown_file``。
 - **确定性身份**：``run_id``、逐商品 ``mutation_id`` / ``revision_id`` /
   ``idempotency_key`` 由固定 domain + source inventory/facts/conversion 指纹 +
   ``product_key`` 确定性派生（``derive_*``），符合现有 token/path 合同；同输入
@@ -154,6 +160,7 @@ from .contracts import (
     SourceProductSnapshot,
     canonical_json_bytes,
     is_safe_legacy_key,
+    parse_product_json_document,
 )
 from .conversion import (
     ConversionIssue,
@@ -197,6 +204,9 @@ R_BLOCKED_INVENTORY = "blocked_inventory"
 R_PRODUCT_SET_MISMATCH = "product_set_mismatch"
 R_TARGET_NOT_MAINTENANCE_DETAIL = "target_runtime_mode_not_read_only"
 R_INTERNAL_INVARIANT = "internal_invariant"
+#: S7-04 整树声明作用域稳定 reason（与统一编排入口同一受控 token）。
+R_ATTRIBUTE_RULE_OUT_OF_TREE = "attribute_rule_out_of_tree"
+R_MEDIA_METADATA_OUT_OF_TREE = "media_metadata_out_of_tree"
 
 #: 受控 needs_review reason token（evidence 的受控自由文本；非完成结果侧）。
 ITEM_REASON_SOURCE_DRIFT = "source_drift"
@@ -497,7 +507,10 @@ class OfflineMigrationRequest:
     - ``product_keys``：显式、唯一、升序的 legacy key 清单；必须与 source 盘点
       READY 商品集合逐项精确一致（防止静默迁移部分树）。
     - 其余为显式旧数据解释表（与 ``ConversionRequest`` 同类型同重复键拒绝规则），
-      整树共享。
+      整树共享。转换前先对全部 READY snapshots 求并校验作用域：任何声明在
+      全树外（无 READY snapshot 的属性键/媒体 SHA 引用它）→ 整体 fail-closed；
+      转换时按每个 snapshot 的 attributes legacy_key 与媒体 SHA 确定性收敛
+      ``ConversionRequest``（见模块 docstring「逐商品作用域收敛」）。
     """
 
     context: ExecutionContext
@@ -1004,6 +1017,123 @@ def resolve_payload_media_content(
 
 
 # ---------------------------------------------------------------------------
+# 整树声明作用域（S7-04）：并集校验 + 逐商品确定性收敛
+# ---------------------------------------------------------------------------
+
+
+def _document_attribute_keys(snapshot: SourceProductSnapshot) -> frozenset[str]:
+    """严格读取 snapshot 顶层 ``attributes`` 映射的键集合（零 IO；无宽松解析）。
+
+    ``SourceProductSnapshot`` 构造已保证 ``product_json`` 是严格 JSON object，
+    此处复用同一冻结的 ``parse_product_json_document`` 读取顶层 ``attributes``
+    的键。attributes 缺失或非映射 → 空集：该商品由逐商品转换以既有 issue 确定性
+    blocked（不猜测键），不参与整树声明并集。
+    """
+    parsed, code = parse_product_json_document(snapshot.product_json)
+    if code is not None or parsed is None:
+        return frozenset()
+    attributes = parsed.get("attributes")
+    if not isinstance(attributes, dict):
+        return frozenset()
+    return frozenset(attributes)
+
+
+def _require_tree_scoped_declarations(
+    request: OfflineMigrationRequest,
+    ready_by_key: dict[str, SourceProductSnapshot],
+) -> None:
+    """整树声明作用域校验（纯只读；任何目标写入前整体 fail-closed）。
+
+    全部 READY snapshot 的属性键并集必须先覆盖整树声明的 field_rules 与
+    supplementary_rules 的 ``legacy_key``，媒体 SHA 并集必须先覆盖
+    ``media_metadata`` 的 ``sha256``。任何声明落在并集之外 → 稳定
+    ``InvalidArgumentError``（与统一编排入口同一受控 reason；details 只带稳定
+    field 名与 count，绝不回显 stray 键/值），绝不因后续逐商品筛选而静默消失。
+    校验顺序确定：field 规则 → supplementary 规则 → media metadata。
+    """
+    attribute_union: set[str] = set()
+    media_sha_union: set[str] = set()
+    for snapshot in ready_by_key.values():
+        attribute_union |= _document_attribute_keys(snapshot)
+        for entry in snapshot.media_entries:
+            media_sha_union.add(entry.sha256)
+    field_stray = [
+        rule for rule in request.field_rules if rule.legacy_key not in attribute_union
+    ]
+    if field_stray:
+        raise InvalidArgumentError(
+            "every declared field rule must reference an attribute present in the"
+            " source tree",
+            details={
+                "field": "field_rules",
+                "reason": R_ATTRIBUTE_RULE_OUT_OF_TREE,
+                "count": len(field_stray),
+            },
+        )
+    supplementary_stray = [
+        rule
+        for rule in request.supplementary_rules
+        if rule.legacy_key not in attribute_union
+    ]
+    if supplementary_stray:
+        raise InvalidArgumentError(
+            "every declared supplementary rule must reference an attribute present"
+            " in the source tree",
+            details={
+                "field": "supplementary_rules",
+                "reason": R_ATTRIBUTE_RULE_OUT_OF_TREE,
+                "count": len(supplementary_stray),
+            },
+        )
+    media_stray = [
+        fact for fact in request.media_metadata if fact.sha256 not in media_sha_union
+    ]
+    if media_stray:
+        raise InvalidArgumentError(
+            "every declared media metadata fact must reference media present in the"
+            " source tree",
+            details={
+                "field": "media_metadata",
+                "reason": R_MEDIA_METADATA_OUT_OF_TREE,
+                "count": len(media_stray),
+            },
+        )
+
+
+def _conversion_config_for_snapshot(
+    request: OfflineMigrationRequest, snapshot: SourceProductSnapshot
+) -> dict[str, object]:
+    """逐商品收敛的显式解释表（顺序确定；防御复制由 ``ConversionRequest`` 完成）。
+
+    只保留当前 snapshot 实际存在的解释：field_rules / supplementary_rules 按
+    ``attributes`` legacy_key、media_metadata 按 snapshot 媒体 SHA 收敛（保持整
+    树请求表顺序的子集投影；同一请求恒同投影）。其余整树共享表
+    （product_type/status/dimension/style_code 映射与 name_localized_key）原样传
+    入。另一商品的规则/媒体绝不进入本商品的 ``ConversionRequest``，因而不会把本
+    商品误判为 ``attribute_value_missing`` / ``media_evidence_unknown_file``；
+    真正缺失的覆盖仍由逐商品转换以既有 blocked issue 拒绝。
+    """
+    attribute_keys = _document_attribute_keys(snapshot)
+    media_shas = frozenset(entry.sha256 for entry in snapshot.media_entries)
+    return {
+        "product_type_mappings": request.product_type_mappings,
+        "status_mappings": request.status_mappings,
+        "dimension_mappings": request.dimension_mappings,
+        "style_code_mappings": request.style_code_mappings,
+        "field_rules": tuple(
+            rule for rule in request.field_rules if rule.legacy_key in attribute_keys
+        ),
+        "supplementary_rules": tuple(
+            rule for rule in request.supplementary_rules if rule.legacy_key in attribute_keys
+        ),
+        "media_metadata": tuple(
+            fact for fact in request.media_metadata if fact.sha256 in media_shas
+        ),
+        "name_localized_key": request.name_localized_key,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 离线迁移编排服务
 # ---------------------------------------------------------------------------
 
@@ -1306,7 +1436,15 @@ class ProductV1MigrationApplyService:
     def _convert_all(
         self, request: OfflineMigrationRequest, report: MigrationReport
     ) -> tuple[_ConversionOutcome, ...]:
-        """在内存全量转换全部 READY 商品（零目标写）；产物按 product_key 升序。"""
+        """在内存全量转换全部 READY 商品（零目标写）；产物按 product_key 升序。
+
+        先在整树层面对声明作用域做并集校验（field/supplementary 规则的
+        ``legacy_key`` 与 ``media_metadata`` 的 SHA 必须先落在全部 READY snapshot
+        的属性键/媒体 SHA 并集内；任何全树外声明 → 稳定 fail-closed，不因逐商品
+        筛选静默消失），再按每个 snapshot 实际存在的 attributes legacy_key 与
+        媒体 SHA 确定性收敛 ``ConversionRequest``（顺序确定；逐商品转换既有的
+        未知规则/媒体 blocked 语义不变）。
+        """
         ready_by_key: dict[str, SourceProductSnapshot] = {}
         for record in report.products:
             if record.status is ProductMigrationStatus.READY and record.snapshot is not None:
@@ -1317,12 +1455,13 @@ class ProductV1MigrationApplyService:
                 "the requested product_keys must exactly match the ready source products",
                 details={"field": "product_keys", "reason": R_PRODUCT_SET_MISMATCH},
             )
+        _require_tree_scoped_declarations(request, ready_by_key)
         outcomes: list[_ConversionOutcome] = []
         for key in actual_keys:
             snapshot = ready_by_key[key]
             conversion_request = ConversionRequest(
                 snapshot=snapshot,
-                **request.conversion_config(),
+                **_conversion_config_for_snapshot(request, snapshot),
             )
             outcomes.append(
                 _ConversionOutcome(

@@ -1102,3 +1102,45 @@ class TestMigrationRealStackCli:
         assert payload["counts"]["products"] == 2
         assert payload["business_snapshot_sha256"]["T1"] == payload["business_snapshot_sha256"]["T2"]
         assert str(base) not in json.dumps(payload)
+
+    def test_apply_heterogeneous_attributes_and_media_completes(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """S7-04c 真实 apply 作用域（CLI 面 + 真实栈执行器）：两商品属性键集合互
+        不相交 + 媒体字节互不相同、同一整树 MappingDocument（字段规则/补充事实/媒体
+        元数据均只声明源树内存在项）→ 真实 completed（非 fake executor、非 dry-run），
+        重放 already_migrated 同 run_id。"""
+        from commerce_ops.application.migration.unified import MappingDocument
+        from test_product_v1_migration_apply_service import (
+            heterogeneous_mapping_config,
+            _write_heterogeneous_products,
+        )
+
+        base = _real(tmp_path)
+        source = base / "source-products"
+        source.mkdir(parents=True, exist_ok=True)
+        _write_heterogeneous_products(source)
+        mapping = MappingDocument(**heterogeneous_mapping_config(source))
+        mapping_path = _write_mapping(
+            base,
+            json.dumps(
+                mapping.to_jsonable(), ensure_ascii=False, sort_keys=True
+            ).encode("utf-8"),
+        )
+        stack = _make_stack(base / "t1")
+        target = stack.paths.real_data_root
+        factory = _real_factory(stack)
+        argv = ["migration", "apply", "--source-products-root", str(source),
+                "--target-data-root", target, "--mapping-file", str(mapping_path)]
+        assert main(argv, registrar=_migration_registrar(executor_factory=factory)) == EXIT_OK
+        first = _stdout_json(capsys)
+        assert first["status"] == "completed"
+        assert first["run_id"]
+        assert first["product_count"] == 2
+        assert first["completed_products"] == 2
+        assert str(base) not in json.dumps(first)
+        # 同目标重放：already_migrated、同 run_id（幂等；零新增语义在应用层）。
+        assert main(argv, registrar=_migration_registrar(executor_factory=factory)) == EXIT_OK
+        replay = _stdout_json(capsys)
+        assert replay["status"] == "already_migrated"
+        assert replay["run_id"] == first["run_id"]
