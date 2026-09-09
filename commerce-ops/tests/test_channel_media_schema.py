@@ -2,10 +2,13 @@
 
 覆盖（真实 tmp_path SQLite + 显式迁移；确定性小规模正反例，无 fuzz）：
 
-- 注册表：migration 16 名称 ``create-channel-media-uploads`` 在末尾连续追加
-  （版本连续、无重复、名称唯一）；历史 migration 1–15 的语句/checksum 不改写
-  （重建校验与注册一致）；当前尾版为 v16。
-- fresh 0→当前尾版 v16：整批应用、幂等重跑、schema_version、单张 STRICT
+- 注册表：migration 16 名称 ``create-channel-media-uploads`` 连续追加在
+  index 15（版本连续、无重复、名称唯一）；历史 migration 1–15 的语句/checksum
+  不改写（重建校验与注册一致）；当前尾版已推进到 migration 17
+  （``create-write-authorization`` 的 ``write_authorization`` 表，见
+  ``test_sqlite_database.py``/write-authorization 测试）。本文件仍验证 v16 自身
+  命名阶段增量语义。
+- fresh 0→当前尾版 v17：整批应用、幂等重跑、schema_version、单张 STRICT
   ``channel_media_uploads`` 表列形状、UNIQUE (channel_account_key, sha256)、
   integrity 与 foreign_key_check。
 - v15 旧台账升级：只追加应用 version 16，旧台账行 name/checksum 不动。
@@ -41,7 +44,9 @@ _HEX64_OTHER = "5c4f51d0d8e02af09a1d3d6ffde4f4d9a2d02f88d8697d52d9965946c0b243f4
 _HEX64_THIRD = "9" * 64
 
 _V16_NAME = "create-channel-media-uploads"
+_V17_NAME = "create-write-authorization"
 _UPLOAD_TABLE = "channel_media_uploads"
+_WRITE_AUTH_TABLE = "write_authorization"
 
 _UPLOAD_COLUMNS = (
     "upload_id",
@@ -165,19 +170,24 @@ def _insert_pending(
         conn.close()
 
 
-# ------------------------------------------------------------ 注册表（v16 追加尾版）
+# ------------------------------------------------------------ 注册表（v16 index15 / v17 尾版）
 
 
-def test_registry_is_contiguous_and_v16_appended_at_tail() -> None:
-    """完整注册表连续且 migration 16 在末尾追加；历史版本语句/checksum 不被改写。"""
+def test_registry_is_contiguous_and_v17_write_authorization_at_tail() -> None:
+    """完整注册表连续；migration 16 在 index 15 追加，当前尾版为 migration 17
+    write_authorization；历史版本语句/checksum 不被改写。"""
     registered = get_migrations()
-    assert [migration.version for migration in registered] == list(range(1, 17))
-    assert len({migration.name for migration in registered}) == 16
+    assert [migration.version for migration in registered] == list(range(1, 18))
+    assert len({migration.name for migration in registered}) == 17
+    # migration 16（本文件命名阶段）在 index 15，identity 冻结未被改写。
     assert registered[15].version == 16
     assert registered[15].name == _V16_NAME
     # v15（guarded delete）在 index 14 保持冻结，名称不被改写。
     assert registered[14].version == 15
     assert registered[14].name == "enable-discard-of-unstarted-reallocation-plans"
+    # migration 17（S7-05A）在 index 16 追加为当前尾版。
+    assert registered[16].version == 17
+    assert registered[16].name == _V17_NAME
     # 重建校验：checksum 由语句文本稳定派生，注册与重建一致（历史不改写）。
     rebuilt = tuple(
         SchemaMigration(version=m.version, name=m.name, statements=m.statements)
@@ -206,22 +216,24 @@ def test_migration_16_statements_cover_table_triggers_and_constraints() -> None:
         assert fragment in text, fragment
 
 
-# ------------------------------------------------------------ fresh 0→当前尾版（v16）
+# ------------------------------------------------------------ fresh 0→当前尾版（v17）
 
 
-def test_fresh_migrate_applies_through_v16_and_is_idempotent(db_path) -> None:
-    """fresh migrate 完整应用至当前尾版 v16；表/trigger 齐备且幂等、只读检查 ok。"""
+def test_fresh_migrate_applies_through_current_tail_and_is_idempotent(db_path) -> None:
+    """fresh migrate 完整应用至当前尾版 v17（v16 channel media + v17
+    write_authorization）；表/trigger 齐备且幂等、只读检查 ok。"""
     database = SQLiteDatabase(db_path)
     assert database.schema_version() == 0
-    assert database.migrate() == tuple(range(1, 17))
-    assert database.schema_version() == 16
+    assert database.migrate() == tuple(range(1, 18))
+    assert database.schema_version() == 17
     assert _UPLOAD_TABLE in _tables(db_path)
     assert _UPLOAD_TRIGGERS <= _triggers(db_path)
+    assert _WRITE_AUTH_TABLE in _tables(db_path)
     assert {name for name in _tables(db_path) if name.endswith("_old") or name.endswith("_new")} == set()
     assert database.integrity_check()[0].detail == "ok"
     assert database.foreign_key_check() == ()
     assert database.migrate() == ()
-    assert len(_ledger(db_path)) == 16
+    assert len(_ledger(db_path)) == 17
     assert _count(db_path) == 0
 
 
@@ -233,8 +245,10 @@ def test_v15_era_ledger_upgrades_cleanly_to_v16_only(db_path, monkeypatch) -> No
     assert db.migrate() == tuple(range(1, 16))
     assert db.schema_version() == 15
     assert _UPLOAD_TABLE not in _tables(db_path)
-    # 新软件（v16 时代）只认到 v16：v15 → v16 保持单步追加，v1–15 台账不改写。
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
+    # 本测试隔离 v16 单步增量：以「只认到 v16 的软件」复验升级（v16 之后追加的
+    # v17 write_authorization 完整升级由 fresh/registry 断言另行覆盖），v15 → v16
+    # 保持单步追加，v1–15 台账不改写。
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:16])
     assert db.migrate() == (16,)
     assert db.schema_version() == 16
     assert _UPLOAD_TABLE in _tables(db_path)

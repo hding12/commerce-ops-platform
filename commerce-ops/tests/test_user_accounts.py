@@ -2,10 +2,10 @@
 
 覆盖（真实 tmp_path SQLite + 显式迁移；确定性小规模正反例，无 fuzz）：
 
-- migration 14：首建幂等/重复执行空元组、注册表尾部版本 14、台账
-  name/checksum 与注册表一致、checksum 漂移 fail-closed、users 表与
-  no-delete/username-immutable trigger 存在、DB CHECK 防御（角色白名单、
-  enabled 0/1、username 冻结规则、时间线）。
+- migration 14：首建幂等/重复执行空元组；v14 不再为尾版（当前尾版为
+  migration 17 ``create-write-authorization``），仍验证 v14 台账 name/checksum
+  不被改写、users 表与 no-delete/username-immutable trigger 存在、checksum 漂移
+  fail-closed、DB CHECK 防御（角色白名单、enabled 0/1、username 冻结规则、时间线）。
 - Application DTO/清洗规则：username 冻结规则边界（首字符允许点/下划线/连字符、
   字符集 [A-Za-z0-9._-] 不含 @/+、1–64 长度、空白/控制/非 ASCII）、
   created_by/updated_by 身份清洗、时间必填 aware。
@@ -115,16 +115,24 @@ def repo(db) -> SQLiteUserRepository:
 # ---------------------------------------------------------------- migration 14
 
 
-def test_migration_14_is_tail_and_applies_idempotently(db_path) -> None:
+def test_migration_14_applies_idempotently_and_no_longer_tail(db_path) -> None:
+    """migration 14（users）不再是尾版：完整升级应用到当前尾版 migration 17
+    write_authorization 幂等；v14 台账 name/checksum 与注册表一致且不被改写，
+    users 表及 trigger 齐备。"""
     db = SQLiteDatabase(db_path)
+    real = get_migrations()
     assert db.schema_version() == 0
-    assert db.migrate() == tuple(range(1, 15))
-    assert db.schema_version() == 14
+    assert db.migrate() == tuple(range(1, 18))
+    assert db.schema_version() == 17
     assert db.migrate() == ()  # 幂等：重复执行不重复写
-    assert current_schema_version() == 14
+    assert current_schema_version() == 17
+    # migration 14（users）仍冻结在 index 13，名称不被改写。
+    assert real[13].version == 14
+    assert real[13].name == "create-user-accounts"
+    # 当前尾版已推进到 migration 17（S7-05A write_authorization）。
     tail = get_migrations()[-1]
-    assert tail.version == 14
-    assert tail.name == "create-user-accounts"
+    assert tail.version == 17
+    assert tail.name == "create-write-authorization"
     conn = _raw(db_path)
     try:
         row = conn.execute(
@@ -132,8 +140,14 @@ def test_migration_14_is_tail_and_applies_idempotently(db_path) -> None:
             " WHERE version = 14"
         ).fetchone()
         assert int(row[0]) == 14
-        assert str(row[1]) == tail.name
-        assert str(row[2]) == tail.checksum  # 台账 checksum 与注册表一致
+        assert str(row[1]) == real[13].name
+        assert str(row[2]) == real[13].checksum  # 台账 checksum 与注册表一致
+        # migration 17 追加的 write_authorization 单行表随完整升级建立。
+        row17 = conn.execute(
+            "SELECT name FROM sqlite_master"
+            " WHERE type = 'table' AND name = 'write_authorization'"
+        ).fetchone()
+        assert row17 is not None
         names = {
             str(r[0])
             for r in conn.execute(
