@@ -1,4 +1,15 @@
-"""S7-05A 写入授权核心（V2 17.3 / S7-03 合同 §5；纯 Application 能力）。
+"""写入授权核心：S7-05A Admin enable-writes + S7-05B 启动复验（V2 17.3 / S7-03 合同 §4.5/§5）。
+
+本模块提供**唯一**的两条写入授权策略入口：
+
+- ``WriteAuthorizationService.enable_writes``（S7-05A）：CLI Admin 显式开启写入。
+- ``StartupWriteAuthorizationService.revalidate``（S7-05B）：WRITE_ENABLED 启动时
+  的自动复验——活动授权、证据 bundle、当前绑定、final 报告与实时健康，失败经
+  状态+审计事务原子降级只读。两条入口共用同一份 blocker 判定
+  （模块函数 ``_assess_blockers`` 派生自 S7-05A 报告/健康规则），**不复制两套
+  报告/健康规则**；Web/Worker/CLI 入口只调用本服务，不携带降级规则。
+
+以下段落展开 S7-05A 语义：
 
 本模块把「Admin 显式 enable-writes」冻结为**证据驱动的确定性授权**：
 
@@ -21,6 +32,29 @@
 - 本服务不读取 env/文件/时钟，不做任何文件 IO：bundle 由调用方经读取侧解析后
   传入；探测/健康/存储全部经注入 Port。绝不执行任何生产渠道动作、绝不自动
   开放写入（不存在活动授权时系统保持 MAINTENANCE_READ_ONLY）。
+
+S7-05B（启动复验）语义：
+
+- ``StartupWriteAuthorizationService.revalidate`` 每次进程启动被调用一次：持久
+  状态为 ``MAINTENANCE_READ_ONLY`` 时**零证据 IO、零写、零审计**直接返回当前
+  状态（首启/迁移期/已降级环境不触碰 bundle/探针/健康）；仅 ``WRITE_ENABLED``
+  才复验。
+- 复验内容（全部 fail-closed，任一失败即降级）：活动授权记录存在且可读；按其
+  ``bundle_dir`` 经读取侧安全重读证据 bundle（artifact 逐项重哈希）；
+  ``StartupEvidenceSource`` 独立生成当前绑定；bundle manifest/报告哈希与授权
+  记录逐项一致；当前绑定与授权绑定全字段一致；最终报告/健康判定复用 S7-05A
+  ``_assess_blockers``（schema/台账/integrity/fk/pending/needs_review/lock 与
+  final report 证据有效性）。
+- 任何失败都生成**稳定 blocker token**，经 ``SystemStateAuditRepository``
+  ``replace_with_audit`` 把 ``system_state`` + 一条 FAILURE 审计**同一事务原子
+  降级** ``MAINTENANCE_READ_ONLY``；降级持久化失败则异常向上传播（阻止服务
+  启动），绝不伪称已降级。
+- 有效同绑定授权（无漂移且健康/报告全部通过）→ 保持 ``WRITE_ENABLED``，返回
+  当前状态；**零写、零新审计**——普通同绑定重启不要求重新人工授权（V2 17.3
+  “服务重启不能绕过”；S7-03 合同 §4.5）。
+- 本服务不读取 env/文件/时钟，不做任何文件 IO：活动授权经注入的读取 Port，
+  证据重读与当前绑定生成全部经注入的 ``StartupEvidenceSource``，健康经注入的
+  ``RuntimeHealthSource``，降级经注入的 ``SystemStateAuditRepository``。
 
 错误边界：所有公开错误只携带稳定 message 与结构化 details（稳定 token），
 不包含路径、报告正文、artifact 内容、secret 值或调用方自由文本的回显。
@@ -55,6 +89,7 @@ from commerce_ops.application.system.contracts import (
     SystemRuntimeState,
     SystemStateRepository,
 )
+from commerce_ops.application.system.write_gate import SystemStateAuditRepository
 
 # ---------------------------------------------------------------- 固定常量
 
@@ -68,9 +103,22 @@ _REASON_SOURCE_REQUIRED = "write authorization requires the cli source"
 _REASON_ADMIN_REQUIRED = "actor lacks the admin capability"
 _FAILURE_PREFIX = "write enablement refused: "
 
+# S7-05B 启动复验：审计动作 token 与失败原因前缀（不含路径/正文/输入值）。
+ACTION_REVALIDATE = "system.startup_revalidation"
+_REVALIDATE_FAILURE_PREFIX = "startup write revalidation failed: "
+
+# 启动复验稳定 blocker token（进审计 reason/checks；不带路径/报告正文/输入值）。
+TOKEN_ACTIVE_AUTHORIZATION_MISSING = "active_authorization_missing"
+TOKEN_ACTIVE_AUTHORIZATION_UNREADABLE = "active_authorization_unreadable"
+TOKEN_EVIDENCE_UNAVAILABLE = "evidence_unavailable"
+TOKEN_BUNDLE_MANIFEST_DRIFT = "bundle_manifest_drift"
+TOKEN_REPORT_HASH_DRIFT = "report_hash_drift"
+
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _WHITESPACE_RE = re.compile(r"\s")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# 稳定细节 token 形状（异常 details.reason 只允许小写字母/数字/下划线开头段）。
+_DETAIL_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 # 证据 bundle 相对文件名的冻结约定（读取侧与文档一致）。
 REPORT_FILE = "final-gate-report.json"
@@ -449,6 +497,79 @@ class AuthorizationCommitRepository(Protocol):
         """在同一事务内原子写授权记录 + 系统状态 + 审计事件。"""
 
 
+# ---------------------------------------------------------------- 共享 blocker 判定
+
+# S7-05A/05B 共用的一份「健康 + 报告/证据/绑定」blocker 规则（稳定 token；空 =
+# 通过）。S7-05B 启动复验与 S7-05A enable-writes 都从这里派生，不复制第二套
+# 报告/健康规则。
+
+
+def _assess_blockers(
+    health: RuntimeHealth,
+    bundle: EvidenceBundleData,
+    probe_binding: Binding,
+) -> tuple[str, ...]:
+    """核验实时健康 + 报告/证据/当前绑定；返回稳定 blocker token（空=通过）。
+
+    规则内容与 S7-05A ``WriteAuthorizationService`` 冻结语义完全一致：
+
+    - 实时健康（schema 当前、数据库版本==注册表、布局安全、integrity/fk、
+      pending/needs_review 零遗留、写锁空闲）任一不成立 → 对应稳定 token。
+    - bundle manifest 指纹与探针 fixture_hash 不一致 → ``binding_fixture_mismatch``
+      （防 bundle 被改写后探针/读取不一致）。
+    - 探针数据根 db_schema_version 与注册表版本不一致 → ``binding_db_schema_mismatch``。
+    - final-gate 报告纯判定（acceptance，fail-closed）：报告结构/自哈希/类别/维度/
+      绑定漂移/evidence 状态任一不通过 → 对应稳定 reason；畸形报告折叠为
+      ``report_unparseable``，绝不外泄解析异常。
+    """
+    blockers: list[str] = []
+    # —— 实时系统健康（原始事实，全部 fail-closed）——
+    if health.schema_current is not True:
+        blockers.append("system_schema_not_current")
+    if (
+        health.database_version is None
+        or health.registry_version is None
+        or health.database_version != health.registry_version
+    ):
+        blockers.append("database_version_mismatch")
+    if health.layout_safe is not True:
+        blockers.append("data_root_layout_unsafe")
+    if health.integrity_ok is not True:
+        blockers.append("sqlite_integrity_failed")
+    if health.foreign_keys_ok is not True:
+        blockers.append("foreign_keys_failed")
+    if health.pending_journal_count is None or health.pending_journal_count > 0:
+        blockers.append("pending_journal_present")
+    if health.needs_review_journal_count is None or health.needs_review_journal_count > 0:
+        blockers.append("needs_review_journal_present")
+    if health.write_lock_free is not True:
+        blockers.append("write_lock_not_free")
+    # —— bundle 指纹与探针/注册表一致性（防御接线与注入错误）——
+    if probe_binding.fixture_hash != bundle.manifest_sha256:
+        blockers.append("binding_fixture_mismatch")
+    registry_version = health.registry_version
+    if registry_version is not None and probe_binding.data_root.db_schema_version != str(
+        registry_version
+    ):
+        blockers.append("binding_db_schema_mismatch")
+    # —— final-gate 报告/证据/绑定纯判定（acceptance，fail-closed）——
+    # acceptance.verify_report 对缺顶层必需键的畸形报告会抛 KeyError（其
+    # 内容性保障承诺不覆盖空对象）；此处把它折叠为稳定 blocker，绝不外泄。
+    try:
+        verdict = check_writable_authorization(
+            bundle.report_bytes,
+            current_binding=probe_binding,
+            artifact_manifest=dict(bundle.manifest),
+            reuse_origins={key: dict(value) for key, value in bundle.origins.items()},
+        )
+    except (KeyError, TypeError, ValueError):
+        verdict = None
+        blockers.append("report_unparseable")
+    if verdict is not None and not verdict.holds:
+        blockers.extend(sorted(set(verdict.reasons)))
+    return tuple(sorted(set(blockers)))
+
+
 # ---------------------------------------------------------------- 服务
 
 
@@ -704,54 +825,14 @@ class WriteAuthorizationService:
     def _collect_blockers(
         self, bundle: EvidenceBundleData, probe_binding: Binding
     ) -> tuple[str, ...]:
-        """固定顺序核验报告/证据/绑定/系统健康；返回稳定 blocker token（空=通过）。"""
-        blockers: list[str] = []
-        # —— 实时系统健康（原始事实，全部 fail-closed）——
-        health = self._health_source.snapshot()
-        if health.schema_current is not True:
-            blockers.append("system_schema_not_current")
-        if (
-            health.database_version is None
-            or health.registry_version is None
-            or health.database_version != health.registry_version
-        ):
-            blockers.append("database_version_mismatch")
-        if health.layout_safe is not True:
-            blockers.append("data_root_layout_unsafe")
-        if health.integrity_ok is not True:
-            blockers.append("sqlite_integrity_failed")
-        if health.foreign_keys_ok is not True:
-            blockers.append("foreign_keys_failed")
-        if health.pending_journal_count is None or health.pending_journal_count > 0:
-            blockers.append("pending_journal_present")
-        if health.needs_review_journal_count is None or health.needs_review_journal_count > 0:
-            blockers.append("needs_review_journal_present")
-        if health.write_lock_free is not True:
-            blockers.append("write_lock_not_free")
-        # —— bundle 指纹与探针/注册表一致性（防御接线与注入错误）——
-        if probe_binding.fixture_hash != bundle.manifest_sha256:
-            blockers.append("binding_fixture_mismatch")
-        registry_version = health.registry_version
-        if registry_version is not None and probe_binding.data_root.db_schema_version != str(
-            registry_version
-        ):
-            blockers.append("binding_db_schema_mismatch")
-        # —— final-gate 报告/证据/绑定纯判定（acceptance，fail-closed）——
-        # acceptance.verify_report 对缺顶层必需键的畸形报告会抛 KeyError（其
-        # 内容性保障承诺不覆盖空对象）；此处把它折叠为稳定 blocker，绝不外泄。
-        try:
-            verdict = check_writable_authorization(
-                bundle.report_bytes,
-                current_binding=probe_binding,
-                artifact_manifest=dict(bundle.manifest),
-                reuse_origins={key: dict(value) for key, value in bundle.origins.items()},
-            )
-        except (KeyError, TypeError, ValueError):
-            verdict = None
-            blockers.append("report_unparseable")
-        if verdict is not None and not verdict.holds:
-            blockers.extend(sorted(set(verdict.reasons)))
-        return tuple(sorted(set(blockers)))
+        """S7-05A 判定：实时健康 + 报告/证据/绑定 → 稳定 blocker token（空=通过）。
+
+        委托模块级 ``_assess_blockers``（S7-05B 启动复验共用同一份规则，不复制
+        第二套报告/健康判定）。
+        """
+        return _assess_blockers(
+            self._health_source.snapshot(), bundle, probe_binding
+        )
 
     def _append_denied(
         self,
@@ -792,6 +873,257 @@ class WriteAuthorizationService:
             occurred_at=occurred_at,
         )
         self._audit_repository.append(event)
+
+
+# ---------------------------------------------------------------- S7-05B 启动复验
+
+
+def _detail_reason_token(exc: CommerceOpsError) -> str | None:
+    """从稳定错误 details 提取 shape 受限细节 token（无匹配 → None）。"""
+    details = exc.details
+    reason = details.get("reason") if isinstance(details, Mapping) else None
+    if isinstance(reason, str) and _DETAIL_TOKEN_RE.fullmatch(reason) is not None:
+        return reason
+    return None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class StartupEvidence:
+    """S7-05B 一次启动复验的基础设施证据（只读采集；不含任何降级/判定策略）。
+
+    - ``authorization``：被复验的活动授权记录（来自 ``ActiveAuthorizationRepository``）。
+    - ``bundle``：按授权记录 ``bundle_dir`` 重新安全读取/逐项哈希复核后的证据
+      bundle（``EvidenceBundleData``；由 ``StartupEvidenceSource`` 产生）。
+    - ``current_binding``：从当前 release/runtime/config/数据根独立生成的当前
+      绑定（绝不信任报告内 binding）。
+
+    本 DTO 只携带已核验证据；语义判定（漂移归类/降级）由服务完成。``repr``
+    不输出任何动态值（含 bundle 定位与报告内容）。
+    """
+
+    authorization: ActiveAuthorization
+    bundle: EvidenceBundleData
+    current_binding: Binding
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.authorization, ActiveAuthorization):
+            raise InvalidArgumentError(
+                "authorization must be an ActiveAuthorization",
+                details={"field": "authorization", "reason": "invalid_type"},
+            )
+        if not isinstance(self.bundle, EvidenceBundleData):
+            raise InvalidArgumentError(
+                "bundle must be an EvidenceBundleData",
+                details={"field": "bundle", "reason": "invalid_type"},
+            )
+        if not isinstance(self.current_binding, Binding):
+            raise InvalidArgumentError(
+                "current_binding must be a Binding",
+                details={"field": "current_binding", "reason": "invalid_type"},
+            )
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(<redacted>)"
+
+
+@runtime_checkable
+class StartupEvidenceSource(Protocol):
+    """启动复验证据源 Port（S7-05B）。
+
+    ``collect(authorization)`` 依据活动授权记录**只读**完成两件事：按其记录的
+    ``bundle_dir`` 重新安全读取证据 bundle（artifact 逐项重哈希），并从当前
+    release/runtime/config/数据根**独立生成当前绑定**。任何来源缺失/不可读/
+    被改写一律抛稳定 ``CommerceOpsError``（fail-closed），绝不返回部分证据或
+    信任报告内 binding。生产实现见
+    ``infrastructure.system.startup_evidence.RuntimeStartupEvidenceSource``；
+    测试可注入冻结证据源。
+
+    本 Port **不携带任何降级/授权判定策略**——判定与原子降级只属于
+    ``StartupWriteAuthorizationService``。
+    """
+
+    def collect(self, authorization: ActiveAuthorization) -> StartupEvidence:
+        """返回给定授权的重读证据 + 当前绑定；来源缺失 → 稳定错误。"""
+
+
+class StartupWriteAuthorizationService:
+    """S7-05B 启动授权复验服务（唯一启动复验策略入口；无 IO，全部依赖注入）。
+
+    依赖（均为 Port/实现，构造即窄校验）：
+
+    - ``system_state_repository``：持久运行模式实时读取（``SystemStateRepository``）。
+    - ``active_authorization_repository``：活动授权记录读取
+      （``ActiveAuthorizationRepository``）。
+    - ``evidence_source``：证据重读 + 当前绑定生成（``StartupEvidenceSource``）。
+    - ``health_source``：实时系统健康事实（``RuntimeHealthSource``）。
+    - ``state_audit_repository``：状态+审计同一事务原子写（``SystemStateAuditRepository``）。
+
+    ``revalidate`` 语义详见模块 docstring：只读状态零证据 IO/零写/零审计；
+    WRITE_ENABLED 才复验，任何失败经 ``replace_with_audit`` 原子降级只读；
+    降级持久化失败异常向上传播（阻止服务启动，不伪称已降级）。
+    """
+
+    def __init__(
+        self,
+        *,
+        system_state_repository: SystemStateRepository,
+        active_authorization_repository: ActiveAuthorizationRepository,
+        evidence_source: StartupEvidenceSource,
+        health_source: RuntimeHealthSource,
+        state_audit_repository: SystemStateAuditRepository,
+    ) -> None:
+        if not isinstance(system_state_repository, SystemStateRepository):
+            raise InvalidArgumentError(
+                "startup revalidation service requires a SystemStateRepository",
+                details={"field": "system_state_repository", "reason": "invalid_type"},
+            )
+        if not isinstance(active_authorization_repository, ActiveAuthorizationRepository):
+            raise InvalidArgumentError(
+                "startup revalidation service requires an ActiveAuthorizationRepository",
+                details={"field": "active_authorization_repository", "reason": "invalid_type"},
+            )
+        if not isinstance(evidence_source, StartupEvidenceSource):
+            raise InvalidArgumentError(
+                "startup revalidation service requires a StartupEvidenceSource",
+                details={"field": "evidence_source", "reason": "invalid_type"},
+            )
+        if not isinstance(health_source, RuntimeHealthSource):
+            raise InvalidArgumentError(
+                "startup revalidation service requires a RuntimeHealthSource",
+                details={"field": "health_source", "reason": "invalid_type"},
+            )
+        if not isinstance(state_audit_repository, SystemStateAuditRepository):
+            raise InvalidArgumentError(
+                "startup revalidation service requires a SystemStateAuditRepository",
+                details={"field": "state_audit_repository", "reason": "invalid_type"},
+            )
+        self._system_state_repository = system_state_repository
+        self._active_authorization_repository = active_authorization_repository
+        self._evidence_source = evidence_source
+        self._health_source = health_source
+        self._state_audit_repository = state_audit_repository
+
+    # -------------------------------------------------------- revalidate
+
+    def revalidate(
+        self,
+        context: object,
+        *,
+        event_id: object,
+        occurred_at: object,
+    ) -> SystemRuntimeState:
+        """WRITE_ENABLED 才复验的启动授权检查；返回复验后的持久状态。
+
+        - 参数结构校验（ExecutionContext / event_id / aware occurred_at）失败 →
+          ``InvalidArgumentError``，无副作用。
+        - 持久状态非 WRITE_ENABLED（首启/迁移期/已降级）→ **零证据 IO、零写、
+          零审计**，直接返回当前状态。
+        - WRITE_ENABLED → 活动授权/证据/绑定/报告/健康逐项复验；无任何 blocker
+          时保持 WRITE_ENABLED 并**零写/零新审计**返回当前状态。
+        - 任一失败 → 状态+FAILURE 审计经 ``replace_with_audit`` **同一事务原子
+          降级** MAINTENANCE_READ_ONLY 并返回降级状态；降级持久化失败则异常
+          向上传播（阻止服务启动），绝不伪称已降级。
+        """
+        if not isinstance(context, ExecutionContext):
+            raise InvalidArgumentError(
+                "context must be an ExecutionContext",
+                details={"field": "context", "reason": "invalid_type"},
+            )
+        cleaned_event_id = _clean_event_id(event_id)
+        aware_at = _require_explicit_aware(occurred_at, field="occurred_at")
+
+        current = self._system_state_repository.get()
+        if current.mode is not SystemRuntimeMode.WRITE_ENABLED:
+            return current
+
+        blockers = self._collect_revalidation_blockers()
+        if not blockers:
+            return current
+        return self._downgrade(
+            context,
+            current,
+            blockers,
+            event_id=cleaned_event_id,
+            occurred_at=aware_at,
+        )
+
+    # -------------------------------------------------------- 内部
+
+    def _collect_revalidation_blockers(self) -> tuple[str, ...]:
+        """启动复验全部稳定 blocker token（空 = 授权/证据/绑定/报告/健康通过）。"""
+        try:
+            active = self._active_authorization_repository.get_active()
+        except CommerceOpsError as exc:
+            detail = _detail_reason_token(exc)
+            token = TOKEN_ACTIVE_AUTHORIZATION_UNREADABLE
+            return (token,) if detail is None else (f"{token}:{detail}",)
+        if active is None:
+            # WRITE_ENABLED 却无授权记录：不一致状态，绝不保持可写。
+            return (TOKEN_ACTIVE_AUTHORIZATION_MISSING,)
+        try:
+            evidence = self._evidence_source.collect(active)
+        except CommerceOpsError as exc:
+            detail = _detail_reason_token(exc)
+            token = TOKEN_EVIDENCE_UNAVAILABLE
+            return (token,) if detail is None else (f"{token}:{detail}",)
+        if not isinstance(evidence, StartupEvidence):
+            return (f"{TOKEN_EVIDENCE_UNAVAILABLE}:invalid_result",)
+
+        blockers: list[str] = []
+        # —— bundle/artifact 与授权时记录的指纹逐项一致（证据被改写 → 漂移）——
+        if evidence.bundle.manifest_sha256 != active.bundle_manifest_sha256:
+            blockers.append(TOKEN_BUNDLE_MANIFEST_DRIFT)
+        if evidence.bundle.report_sha256 != active.report_sha256:
+            blockers.append(TOKEN_REPORT_HASH_DRIFT)
+        # —— 当前绑定 vs 授权绑定：release/config/数据根/migration 全字段漂移 ——
+        drifted = evidence.current_binding.diff(active.binding)
+        blockers.extend(f"binding_drift:{field}" for field in drifted)
+        # —— S7-05A 同一套 blocker 判定：健康 + final 报告/证据/绑定（不复制规则）——
+        blockers.extend(
+            _assess_blockers(
+                self._health_source.snapshot(),
+                evidence.bundle,
+                evidence.current_binding,
+            )
+        )
+        return tuple(sorted(set(blockers)))
+
+    def _downgrade(
+        self,
+        context: ExecutionContext,
+        current: SystemRuntimeState,
+        blockers: tuple[str, ...],
+        *,
+        event_id: str,
+        occurred_at: datetime,
+    ) -> SystemRuntimeState:
+        """原子降级只读：system_state + FAILURE 审计同一事务；失败整体抛错。"""
+        reason = f"{_REVALIDATE_FAILURE_PREFIX}{';'.join(blockers)}"
+        target = SystemRuntimeState(
+            mode=SystemRuntimeMode.MAINTENANCE_READ_ONLY,
+            updated_at=occurred_at,
+            updated_by=context.actor,
+            reason=reason,
+        )
+        event = AuditEvent.from_context(
+            context,
+            event_id=event_id,
+            action=ACTION_REVALIDATE,
+            object_type=OBJECT_TYPE,
+            object_id=OBJECT_ID,
+            result=AuditResult.FAILURE,
+            change_summary={
+                "previous_mode": current.mode.value,
+                "new_mode": target.mode.value,
+                "checks": list(blockers),
+            },
+            reason=reason,
+            occurred_at=occurred_at,
+        )
+        # 降级必须原子持久：任一失败整体回滚并向上传播（阻止服务启动），
+        # 绝不伪称已降级。
+        self._state_audit_repository.replace_with_audit(target, event)
+        return target
 
 
 def _require_explicit_aware(value: object, *, field: str) -> datetime:

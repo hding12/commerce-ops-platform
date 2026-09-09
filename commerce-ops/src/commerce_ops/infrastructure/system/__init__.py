@@ -16,6 +16,9 @@
   python/配置/数据根/证据 manifest 独立派生；缺源 fail-closed）。
 - ``RuntimeHealthSource``（S7-05A）：enable-writes 前置核验的系统健康事实采集
   （只读；任何不可判定都返回 None，fail-closed）。
+- ``RuntimeStartupEvidenceSource``（S7-05B）：``StartupEvidenceSource`` 的生产
+  实现——按活动授权记录只读重读证据 bundle + 独立生成当前绑定；证据源不承载
+  降级策略（判定与原子降级由 Application 服务完成）。
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from .binding_probe import (
 from .evidence_bundle import EvidenceBundleReader
 from .runtime_health import RuntimeHealthSource
 from .sqlite_repository import SQLiteSystemStateRepository
+from .startup_evidence import RuntimeStartupEvidenceSource
 from .write_gate_repository import SQLiteSystemStateAuditRepository
 
 __all__ = [
@@ -41,6 +45,7 @@ __all__ = [
     "EvidenceBundleReader",
     "RuntimeBindingProbe",
     "RuntimeHealthSource",
+    "RuntimeStartupEvidenceSource",
     "sha256_hex",
     "data_root_realpath_hash",
     "data_root_id_of",

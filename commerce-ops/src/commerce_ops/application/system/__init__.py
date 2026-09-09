@@ -28,6 +28,17 @@ S7-05A（写入授权核心；``write_authorization`` 模块）追加：
 - 两个通用派生：``manifest_sha256``（证据 bundle 指纹）与模块内 bundle
   冻结文件名常量（读取侧共用）。
 
+S7-05B（启动复验；``write_authorization`` 模块追加）：
+
+- ``StartupEvidence`` / ``StartupEvidenceSource``：启动复验基础设施证据（bundle
+  重读 + 当前绑定）的 DTO 与只读采集 Port——证据源**不承载降级策略**。
+- ``StartupWriteAuthorizationService``：**唯一启动复验策略入口**——只读状态零
+  证据 IO/零写/零审计；WRITE_ENABLED 才复验活动授权/bundle/当前绑定/final 报告/
+  实时健康（复用 S7-05A 同一套 ``_assess_blockers`` 规则，不复制第二套报告/健康
+  判定）；任何失败经 ``SystemStateAuditRepository.replace_with_audit`` 原子降级
+  MAINTENANCE_READ_ONLY，降级持久化失败抛错阻止服务启动；有效同绑定授权保持
+  WRITE_ENABLED 且零写/零新审计。
+
 S7-01a6a 追加（用户管理可恢复事务内核，Application 纯编排）：
 
 - ``UserManagementService``：跨 SQLite（权威身份）与 users.caddy（Basic Auth
@@ -59,11 +70,17 @@ from .user_management import (
 )
 from .write_authorization import (
     ACTION_ENABLE,
+    ACTION_REVALIDATE,
     MANIFEST_FILE,
     OBJECT_ID,
     OBJECT_TYPE,
     ORIGINS_DIR,
     REPORT_FILE,
+    TOKEN_ACTIVE_AUTHORIZATION_MISSING,
+    TOKEN_ACTIVE_AUTHORIZATION_UNREADABLE,
+    TOKEN_BUNDLE_MANIFEST_DRIFT,
+    TOKEN_EVIDENCE_UNAVAILABLE,
+    TOKEN_REPORT_HASH_DRIFT,
     ActiveAuthorization,
     ActiveAuthorizationRepository,
     AuthorizationCommitRepository,
@@ -71,6 +88,9 @@ from .write_authorization import (
     EvidenceBundleData,
     RuntimeHealth,
     RuntimeHealthSource,
+    StartupEvidence,
+    StartupEvidenceSource,
+    StartupWriteAuthorizationService,
     WriteAuthorizationService,
     manifest_sha256,
 )
@@ -106,11 +126,20 @@ __all__ = [
     "ActiveAuthorizationRepository",
     "AuthorizationCommitRepository",
     "WriteAuthorizationService",
+    "StartupEvidence",
+    "StartupEvidenceSource",
+    "StartupWriteAuthorizationService",
     "manifest_sha256",
     "REPORT_FILE",
     "MANIFEST_FILE",
     "ORIGINS_DIR",
     "ACTION_ENABLE",
+    "ACTION_REVALIDATE",
+    "TOKEN_ACTIVE_AUTHORIZATION_MISSING",
+    "TOKEN_ACTIVE_AUTHORIZATION_UNREADABLE",
+    "TOKEN_EVIDENCE_UNAVAILABLE",
+    "TOKEN_BUNDLE_MANIFEST_DRIFT",
+    "TOKEN_REPORT_HASH_DRIFT",
     "OBJECT_TYPE",
     "OBJECT_ID",
 ]
