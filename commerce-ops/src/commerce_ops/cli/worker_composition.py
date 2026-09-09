@@ -36,6 +36,14 @@
   ``ChannelAccount.config_profile`` 解析（``ParisAccountRouter`` 规则，构造零读）。
   生产 HTTP transport 由 Mercado Adapter 缺省（``UrllibJsonTransport``，渠道包
   冻结默认；构造不连接）；测试经 ``mercado_transport`` 注入 fake transport。
+- **可复用双渠道 Adapter 窄面**：Mercado/Paris 双渠道 Adapter 的构造提取为
+  惰性 ``build_channel_adapters(resolver, *, mercado_transport=None)`` 窄面
+  （返回 ``{Channel.MERCADO_LIBRE, Channel.PARIS}`` 注册表），供 Worker 与 Web
+  Channel 组合（``cli.channel_composition``）**复用同一份凭证/端点规则**——
+  Web/Worker 不复制两套凭证与端点规则。Mercado 仍由
+  ``FileCredentialResolver`` → ``MercadoStringTokenProvider`` → 真实
+  ``mercado_ops.adapters.v2.MercadoChannelAdapter`` →
+  ``MercadoChannelAdapterBridge`` 构造；Paris 仍使用 ``ParisAccountRouter``。
 - **可选注入（keyword-only；生产缺省 = 上面的真实装配）**：``credential_resolver``
   （缺省 ``FileCredentialResolver(CredentialStore(secrets_root))``；测试可注入
   可记录 resolver）与 ``mercado_transport``（缺省 None = Mercado Adapter 冻结
@@ -48,7 +56,8 @@
   本模块不吞错、不打印。公开 ``repr`` 不含路径/凭证。
 - **导入纪律**：模块顶层零第三方/平台依赖（只 import 标准库与 typing）；全部
   装配类（含渠道包、Web/Worker/Infrastructure 实现）在 ``build_channel_worker``
-  内惰性导入 —— 导入本模块不拉入 mercado_ops / paris_ops / fastapi 等。
+  / ``build_channel_adapters`` 内惰性导入 —— 导入本模块不拉入 mercado_ops /
+  paris_ops / fastapi 等。
 """
 
 from __future__ import annotations
@@ -59,7 +68,7 @@ if TYPE_CHECKING:  # pragma: no cover - 仅供类型标注（future annotations 
     from commerce_ops.cli.bootstrap import WorkerBundle
     from commerce_ops.worker.channel import ChannelWorker
 
-__all__ = ["build_channel_worker"]
+__all__ = ["build_channel_adapters", "build_channel_worker"]
 
 
 def _require_credential_resolver_shape(resolver: object) -> None:
@@ -97,6 +106,43 @@ def _default_credential_resolver(bundle: "WorkerBundle") -> object:
     )
 
     return FileCredentialResolver(CredentialStore(bundle.config.secrets_root))
+
+
+def build_channel_adapters(
+    resolver: object,
+    *,
+    mercado_transport: object | None = None,
+) -> "dict[object, object]":
+    """Mercado/Paris 双渠道真实 Adapter 注册表（惰性构造；可复用窄面）。
+
+    只接受已通过窄形状校验的统一 resolver（``token_for`` + Paris
+    ``paris_credentials_for`` 两个只读窄接口；违约 → 稳定
+    ``ConfigurationError``，fail-closed），返回
+    ``{Channel.MERCADO_LIBRE: MercadoChannelAdapterBridge,
+    Channel.PARIS: ParisAccountRouter}``：
+
+    - Mercado：统一 resolver → ``MercadoStringTokenProvider`` → 真实
+      ``mercado_ops.adapters.v2.MercadoChannelAdapter`` →
+      ``MercadoChannelAdapterBridge``；``mercado_transport`` 为可选注入（None =
+      渠道包冻结默认真实 transport；测试注入 fake transport）；
+    - Paris：**同一 resolver** 注入 ``ParisAccountRouter``（每次方法调用按该次
+      ``ChannelAccount`` 解析 ``config_profile`` 端点与 ``credential_ref`` 凭证，
+      见该模块）；构造零凭证 IO / 零网络 / 零端点解析。
+
+    Worker（``build_channel_worker``）与 Web Channel 组合（
+    ``cli.channel_composition.build_channel_api_services``）都只经本窄面取得双
+    渠道 Adapter —— 两入口不复制任何凭证解析或端点规则。构造零副作用（不读取
+    secret / 不发送网络 / 不创建文件或目录）。
+    """
+    _require_credential_resolver_shape(resolver)
+    from commerce_ops.application.channel.accounts import Channel
+
+    return {
+        Channel.MERCADO_LIBRE: _build_mercado_bridge(
+            resolver, mercado_transport
+        ),
+        Channel.PARIS: _build_paris_router(resolver),
+    }
 
 
 def _build_mercado_bridge(
@@ -203,14 +249,11 @@ def build_channel_worker(
     )
     _require_credential_resolver_shape(resolver)
 
-    from commerce_ops.application.channel.accounts import Channel
-
     return ChannelWorker(
         store=bundle.channel_store,
-        adapters={
-            Channel.MERCADO_LIBRE: _build_mercado_bridge(resolver, mercado_transport),
-            Channel.PARIS: _build_paris_router(resolver),
-        },
+        adapters=build_channel_adapters(
+            resolver, mercado_transport=mercado_transport
+        ),
         availability=_build_availability(bundle),
         write_gate=bundle.maintenance_gate,
     )

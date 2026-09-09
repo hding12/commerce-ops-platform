@@ -55,7 +55,10 @@ from commerce_ops.application.inventory.allocation import ChannelAllocationRepos
 from commerce_ops.application.inventory.contracts import InventoryLedgerRepository
 from commerce_ops.application.system import SystemRuntimeMode, SystemRuntimeState
 from commerce_ops.cli import worker as worker_mod
-from commerce_ops.cli.worker_composition import build_channel_worker
+from commerce_ops.cli.worker_composition import (
+    build_channel_adapters,
+    build_channel_worker,
+)
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.infrastructure.credentials import (
     CredentialStore,
@@ -577,3 +580,72 @@ def test_paris_router_serves_multiple_accounts_from_one_instance(tmp_path) -> No
     # 组合只注册一个 PARIS 路由实例（对象图级断言；不访问网络/凭证）
     assert router is worker._adapters[Channel.PARIS]
     assert spy.calls == []
+
+
+# ---------------------------------------------------------------------------
+# 6. 可复用窄面 build_channel_adapters（Web/Worker 单一来源；Worker 行为不变）
+# ---------------------------------------------------------------------------
+
+
+def test_build_channel_adapters_is_the_shared_reusable_single_source(tmp_path) -> None:
+    """``build_channel_adapters`` 窄面返回 Mercado/Paris 双渠道真实 Adapter 注册表
+    （Mercado → 真实 Adapter/Bridge + MercadoStringTokenProvider 注入同一 resolver；
+    Paris → 同一 resolver 注入的 ParisAccountRouter），供 Web/Worker 复用同一份
+    凭证/端点规则；构造零 IO（spy 零调用）。"""
+    pytest.importorskip("mercado_ops.adapters.v2", reason="mercado-ops not installed")
+    from commerce_ops.adapters.channel.credential_injection import (
+        MercadoStringTokenProvider,
+    )
+    from commerce_ops.adapters.channel.mercado import MercadoChannelAdapterBridge
+    from commerce_ops.adapters.channel.paris_account_router import ParisAccountRouter
+
+    config, runtime = _init_root(tmp_path)
+    spy = _RecordingResolver()
+    registry = build_channel_adapters(spy)
+    assert set(registry) == {Channel.MERCADO_LIBRE, Channel.PARIS}
+    mercado_bridge = registry[Channel.MERCADO_LIBRE]
+    paris_router = registry[Channel.PARIS]
+    assert isinstance(mercado_bridge, MercadoChannelAdapterBridge)
+    assert isinstance(paris_router, ParisAccountRouter)
+    # 同一 resolver 供 Mercado token provider 与 Paris router（单一来源，非两份）。
+    token_provider = mercado_bridge._adapter._token_provider
+    assert isinstance(token_provider, MercadoStringTokenProvider)
+    assert token_provider._resolver is spy
+    assert paris_router._resolver is spy
+    assert spy.calls == []  # 构造零凭证解析
+
+
+def test_build_channel_worker_registers_through_the_shared_face(tmp_path) -> None:
+    """``build_channel_worker`` 经同一 ``build_channel_adapters`` 取得双渠道 Adapter
+    注册表（Worker 行为不变：store/write_gate/availability 仍来自同一 WorkerBundle，
+    注册表键与类型与窄面输出一致）。"""
+    pytest.importorskip("mercado_ops.adapters.v2", reason="mercado-ops not installed")
+
+    config, runtime = _init_root(tmp_path)
+    spy = _RecordingResolver()
+    worker = build_channel_worker(runtime.worker_bundle(), credential_resolver=spy)
+    registry = build_channel_adapters(spy)
+    assert set(worker._adapters) == set(registry)
+    for channel in (Channel.MERCADO_LIBRE, Channel.PARIS):
+        assert type(worker._adapters[channel]) is type(registry[channel])
+        assert worker._adapters[channel] is not registry[channel]  # 每进程独立实例
+    # Worker 经窄面构造后行为不变（可写空库零发送：不读凭证、不调用渠道）。
+    assert worker.recover() == 0
+    assert worker.run_once() is False
+    assert spy.calls == []
+
+
+def test_build_channel_adapters_rejects_unusable_resolver_stably(tmp_path) -> None:
+    """窄面自身对坏 resolver 形状 fail-closed（稳定 ConfigurationError；零 IO）。"""
+    from commerce_ops.application.contracts.errors import ConfigurationError
+
+    class _BrokenResolver:
+        def resolve(self, credential_ref: str) -> str:  # pragma: no cover
+            return "sk-test"
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        build_channel_adapters(_BrokenResolver())
+    assert exc_info.value.public_code == "configuration_error"
+    assert exc_info.value.details["field"] == "credential_resolver"
+    assert exc_info.value.details["reason"] == "dependency_invalid"
+    assert set(exc_info.value.details["missing"]) == {"token_for", "paris_credentials_for"}
