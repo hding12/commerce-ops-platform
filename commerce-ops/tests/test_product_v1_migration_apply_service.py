@@ -58,8 +58,15 @@ from commerce_ops.application.migration.product_v1.apply_service import (
     derive_apply_idempotency_key,
     derive_apply_mutation_id,
     derive_apply_revision_id,
+    sku_allocation_sha256,
 )
-from commerce_ops.application.product import ProductApplyPreconditionChecker
+from commerce_ops.application.product import (
+    ProductApplyPreconditionChecker,
+    SkuAllocationResult,
+    SkuAssignment,
+    SkuGenerationBasis,
+    build_internal_sku,
+)
 from commerce_ops.application.mutation import MutationClock, MutationRecoveryService
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
@@ -1820,3 +1827,57 @@ class TestBootstrapExceptionConvergence:
         run_id = _run_id_of(stack)
         run_row = stack.evidence.get_run(run_id)
         assert run_row is not None and run_row.status is MigrationRunStatus.COMPLETED
+
+
+
+# ---------------------------------------------------------------------------
+# S7-04d：sku_allocation_sha256 只覆盖稳定业务分配事实（不含 assigned_at）
+# ---------------------------------------------------------------------------
+
+
+class TestSkuAllocationFingerprintStability:
+    """最小直接指纹稳定性测试：业务分配内容完全相同、仅 assigned_at（运行时
+    时间）不同 → sku_allocation_sha256 必须相同（时间不进入证据指纹）。"""
+
+    def test_fingerprint_identical_when_only_assigned_at_differs(self) -> None:
+        basis = SkuGenerationBasis(
+            style_key="style-1",
+            style_code="EST",
+            color="azul",
+            color_code="AZU",
+            size="m",
+            size_code="M",
+        )
+
+        def make(assigned_at: dt.datetime) -> SkuAllocationResult:
+            return SkuAllocationResult(
+                product_id="pid-chal-azul-001",
+                product_key="chal-azul-001",
+                product_type_key="chal",
+                category_code="CHA",
+                product_number=1,
+                product_legacy_key=True,
+                assignments=(
+                    SkuAssignment(
+                        internal_sku=build_internal_sku("CHA", 1, basis),
+                        product_id="pid-chal-azul-001",
+                        product_key="chal-azul-001",
+                        product_type_key="chal",
+                        variant_id="v-azul-m",
+                        variant_key="azul-m",
+                        category_code="CHA",
+                        product_number=1,
+                        basis=basis,
+                        product_legacy_key=True,
+                        variant_legacy_key=True,
+                        assigned_at=assigned_at,
+                    ),
+                ),
+            )
+
+        digest = sku_allocation_sha256(make(_at(60)))
+        assert make(_at(61)).assignments[0].assigned_at != make(_at(60)).assignments[0].assigned_at
+        assert sku_allocation_sha256(make(_at(61))) == digest
+        assert (
+            sku_allocation_sha256(make(_at(60) + dt.timedelta(microseconds=1))) == digest
+        )

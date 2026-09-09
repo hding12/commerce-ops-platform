@@ -67,7 +67,8 @@ Port），**不导出**到 Web/Worker/CLI/普通 Product Apply 入口，目标�
   completed journal 原子，绝无半 Product）。其中逐商品首次 Apply **无条件调用**
   ``ProductApplyPreconditionChecker.check``（必选依赖，构造即校验）；完成后再次
   复核源商品快照，再以 ``product_number`` + Product/manifest hash + canonical
-  完整 ``SkuAllocationResult`` hash 完成 item evidence。
+  稳定业务 ``SkuAllocationResult`` 分配指纹（不含 assigned_at 运行时时间）完成
+  item evidence。
 - **续跑/对账**：run evidence 崩溃后非空目标只有在证据 intent、来源三哈希、
   逐商品 source/conversion hash、mutation/revision 身份与本次计划完全一致时才
   续跑。已 completed Product Apply（journal completed 但 item evidence
@@ -127,7 +128,6 @@ from commerce_ops.application.contracts import (
     ValidationFailedError,
     utc_now,
 )
-from commerce_ops.application.contracts.dto import to_iso8601
 from commerce_ops.application.mutation import (
     MutationClock,
     MutationIntentRepository,
@@ -441,7 +441,17 @@ def _sku_basis_jsonable(basis: Any) -> dict[str, object]:
 
 
 def sku_allocation_sha256(result: SkuAllocationResult) -> str:
-    """canonical 完整 SkuAllocationResult 指纹（顺序/值全部确定，不含正文）。"""
+    """canonical **稳定业务分配**指纹（顺序/值全部确定，不含正文）。
+
+    只覆盖稳定业务分配事实：Product 级分配身份
+    （product_id/product_key/product_type_key/category_code/product_number/
+    product_legacy_key）与逐 assignment 的 internal_sku / variant_id /
+    variant_key / variant_legacy_key / 完整 basis。**不含** ``assigned_at`` 等
+    运行时时间字段：同一冻结源与映射在任何目标、任何时钟时刻的分配必须产生
+    同一 evidence 指纹（双目标独立迁移 business snapshot 一致的前提）。
+    ``assigned_at`` 的存在/aware/批内一致约束仍由 ``SkuAllocationResult`` 自身
+    校验与持久化承担，本指纹不覆盖它；任一稳定业务字段改变仍改变指纹。
+    """
     if not isinstance(result, SkuAllocationResult):
         _raise_invalid(field="result", reason=REASON_INVALID_TYPE)
     assignments = sorted(result.assignments, key=lambda item: item.variant_id)
@@ -453,7 +463,6 @@ def sku_allocation_sha256(result: SkuAllocationResult) -> str:
         "category_code": result.category_code,
         "product_number": result.product_number,
         "product_legacy_key": result.product_legacy_key,
-        "assigned_at": to_iso8601(assignments[0].assigned_at),
         "assignments": [
             {
                 "internal_sku": item.internal_sku,
