@@ -13,9 +13,11 @@
   渠道 API，不读取任何 secret 值。
 - ``enable-writes``（S7-05A）是 subtree 内唯一的写叶，经
   ``application.system.WriteAuthorizationService`` 执行**证据驱动授权**：只接受
-  CLI Admin 显式 actor/reason 与受控 final-gate evidence bundle（拒绝符号链接/
-  路径逃逸/重复 JSON 键/NaN/超限，见 infra 读取侧）；绑定由确定性生产探针独立
-  生成；成功 = 授权记录 + system_state(write_enabled) + 审计同一事务原子提交。
+  CLI Admin（先经 ``SystemOperatorAuthorization`` OS 用户/root 门禁，审计 actor
+  由 ``principal_username()`` 取当前 OS 主身份，**不接受任何调用方伪造的
+  actor**）与受控 final-gate evidence bundle（拒绝符号链接/路径逃逸/重复 JSON
+  键/NaN/超限，见 infra 读取侧）；绑定由确定性生产探针独立生成；成功 = 授权
+  记录 + system_state(write_enabled) + 审计同一事务原子提交。
   **绝不执行任何生产渠道动作、不读取/写入 secrets、不静默开放写入**；本叶自身
   也不做最终验收（那是 Codex 的职责）。
 - 复用 bootstrap 只读 facts（``inspect_runtime``：零写副作用）与既有 SQLite
@@ -69,13 +71,20 @@
 
 S7-05A ``enable-writes`` 语义收口（Admin 人工动作；本叶不执行真实授权测试）：
 
-- 只接受显式 ``--actor`` / ``--reason`` 与受控证据 bundle（``--bundle``）和被测
-  源码根（``--source-root``）；不接受 migration_complete/schema_current 等布尔
-  真值（全部前置事实由服务从报告/探针/证据/系统健康**派生**）。
+- **OS 门禁最先**（S7-01 §2.1）：分派首先经 seam 工厂取得
+  ``SystemOperatorAuthorization`` 并 ``require_system_operator()``——未授权 OS
+  用户在读取 env/证据 bundle/打开 DB/任何写入之前即被中文拒绝（退出 3）；审计
+  actor 一律取 ``principal_username()``（当前 OS 主身份），已移除可伪造的
+  ``--actor`` 参数，杜绝任意 actor 直接赋 ADMIN。测试经窄 seam 注入冻结探针，
+  生产缺省为真实 euid/用户名探针（绝不 fake）。
+- 只接受显式 ``--reason`` 与受控证据 bundle（``--bundle``）和被测源码根
+  （``--source-root``）；不接受 migration_complete/schema_current 等布尔真值
+  （全部前置事实由服务从报告/探针/证据/系统健康**派生**）。
 - 数据根 schema 非 CURRENT（未初始化/缺库/落后/不可读）时直接以中文拒绝且
   零写副作用（绝不创建数据库文件或审计行）。
 - 失败输出为中文，只含稳定 reason token，不回显 bundle/报告/artifact/路径/
-  异常 repr；成功输出中文摘要（含报告哈希，不含任何路径/正文）。
+  异常 repr；成功输出中文摘要（含报告哈希与真实 principal，不含任何路径/正文）。
+- 幂等 no-op 只在**完整复验通过后**生效（健康/报告/证据任一漂移 → 拒绝并审计）。
 - 本叶执行只经 WriteAuthorizationService（三方原子提交）；不做最终验收。
 
 本模块只用 Python 标准库 + 既有冻结合同 / CLI 骨架 / 基础设施只读面；导入
@@ -1206,6 +1215,7 @@ _REFUSAL_ZH: dict[str, str] = {
     "binding_probe_failed": "当前绑定无法独立生成",
     "binding_drift": "当前绑定与报告绑定不一致（漂移）",
     "report_invalid": "报告结构/自哈希校验失败",
+    "report_unparseable": "报告结构无法解析（缺必需字段或顶层不是对象）",
 }
 
 # 配置/存储/证据类失败（ConfigurationError / ConflictError）的中文翻译。
@@ -1295,12 +1305,26 @@ def _event_id_default(occurred_at: _dt.datetime) -> str:
     return f"cli-{_ENABLE_EVENT_PREFIX}:{stamp}"
 
 
-def _enable_admin_context(actor: str) -> ExecutionContext:
+def _enable_admin_context(principal: str) -> ExecutionContext:
+    """由已授权 OS 主身份构造 CLI Admin 执行上下文（actor 不可由调用方伪造）。"""
     return ExecutionContext(
-        actor=actor,
+        actor=principal,
         source=Source.CLI,
         capabilities=capabilities_for_role(Role.ADMIN),
     )
+
+
+def _default_system_operator_authorization() -> Any:
+    """生产缺省：真实 OS 用户/root 门禁（有效 euid/用户名实探；构造零副作用）。"""
+    from commerce_ops.infrastructure.caddy.lifecycle import SystemOperatorAuthorization
+
+    return SystemOperatorAuthorization()
+
+
+#: 窄注入 seam（S7-05A）：enable-writes 分派经本工厂取得 OS 门禁；生产缺省为
+#: 真实 ``SystemOperatorAuthorization``（真实 euid/用户名探针），测试可替换为
+#: 冻结探针工厂（``euid_probe``/``username_probe`` 注入）。缺省**绝不 fake**。
+_system_operator_authorization_factory = _default_system_operator_authorization
 
 
 def _error_reason(exc: CommerceOpsError) -> str:
@@ -1373,13 +1397,31 @@ def _enable_schema_refusal_text(status: str) -> str:
     )
 
 
+def _enable_os_user_denied_text() -> str:
+    return (
+        "写入授权被拒绝：本命令必须以授权系统用户执行"
+        "（root 或 commerce-ops 服务用户）。"
+    )
+
+
 def _run_enable_writes(namespace: Any) -> int:
     """``system enable-writes`` 分派：Admin 显式授权（绝不执行生产渠道动作）。
 
-    流程：解析配置 → schema 必须 CURRENT（零写前置）→ 读取受控证据 bundle →
-    构造生产绑定探针 → 经 ``WriteAuthorizationService`` 授权（三方原子提交）→
-    中文结果/错误输出。任何失败都保持原状态（不开放写入）。
+    顺序（S7-01 §2.1 / S7-05A）：**OS 用户/root 门禁最先**——未授权 OS 用户在
+    读取 env/证据 bundle/打开 DB/任何写入之前即被拒绝，审计 actor 由
+    ``principal_username()``（当前 OS 主身份）决定，调用方无法伪造 ``--actor``
+    提权（参数已移除）；随后 schema 必须 CURRENT（零写前置）→ 读取受控证据
+    bundle → 构造生产绑定探针 → 经 ``WriteAuthorizationService`` 授权（三方
+    原子提交）→ 中文结果/错误输出。任何失败都保持原状态（不开放写入）。
     """
+    # 1) OS 用户/root 门禁（最先；真实门禁来自 seam 工厂，缺省真实探针）。
+    try:
+        authorization = _system_operator_authorization_factory()
+        authorization.require_system_operator()
+        principal = authorization.principal_username()
+    except CommerceOpsError:
+        sys.stderr.write(_enable_os_user_denied_text() + "\n")
+        return int(ExitCode.CONFIGURATION)
     try:
         config = bootstrap.resolve_config(None)
     except ConfigurationError as exc:
@@ -1397,7 +1439,6 @@ def _run_enable_writes(namespace: Any) -> int:
         return int(ExitCode.ERROR)
     bundle_dir = str(getattr(namespace, "bundle", "")).strip()
     source_root = str(getattr(namespace, "source_root", "")).strip()
-    actor = str(getattr(namespace, "actor", "")).strip()
     reason = str(getattr(namespace, "reason", "")).strip()
     try:
         bundle = EvidenceBundleReader().read(bundle_dir)
@@ -1420,7 +1461,7 @@ def _run_enable_writes(namespace: Any) -> int:
             manifest_sha256=bundle.manifest_sha256,
         )
         state = service.enable_writes(
-            _enable_admin_context(actor),
+            _enable_admin_context(principal),
             reason=reason,
             event_id=str(event_id),
             occurred_at=occurred_at,
@@ -1440,7 +1481,7 @@ def _run_enable_writes(namespace: Any) -> int:
     sys.stdout.write(
         "写入授权完成（commerce-ops system enable-writes）\n"
         f"- 运行模式：{mode}\n"
-        f"- 授权人：{actor}\n"
+        f"- 授权人：{principal}\n"
         f"- 授权原因：{reason}\n"
         f"- 授权报告哈希：{bundle.report_sha256}\n"
         "- 证据 bundle 与当前绑定已逐项核验一致；任何漂移会在服务重启时自动降级只读\n"
@@ -1529,12 +1570,6 @@ def _configure_system(parser: Any) -> None:
         metavar="DIR",
         required=True,
         help="当前被测源码根（含 .git 与 uv.lock；绝对路径；探针独立派生绑定用）。",
-    )
-    enable_parser.add_argument(
-        "--actor",
-        metavar="ACTOR",
-        required=True,
-        help="授权执行人（审计 actor；显式必填）。",
     )
     enable_parser.add_argument(
         "--reason",

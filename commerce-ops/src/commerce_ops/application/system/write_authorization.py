@@ -13,7 +13,8 @@
 - 成功授权 = ``ActiveAuthorization``（report_sha256 + 完整 binding + 证据 bundle
   定位与 manifest 哈希 + actor/time/reason）+ ``system_state``（write_enabled）+
   ``audit_events`` 由注入的 ``AuthorizationCommitRepository`` 在**同一 SQLite
-  事务**原子提交；失败/重复 event 冲突不留任何半状态。同一有效授权幂等 no-op；
+  事务**原子提交；失败/重复 event 冲突不留任何半状态。每次调用都先完成完整复验，
+  幂等 no-op 只在复验通过且活动授权逐项一致时生效；漂移后必须重新人工授权。
   绑定/证据漂移后必须重新人工授权。
 - denied/failure 路径保持原状态并追加审计（审计失败也不开放写入）；审计事件
   event_id 每次尝试唯一，复用旧 id 得 ``ConflictError``。
@@ -527,8 +528,11 @@ class WriteAuthorizationService:
           任一失败保持原状态并追加 failure 审计（审计失败也不开放写入）。
         - 成功：``ActiveAuthorization`` + ``system_state(write_enabled)`` +
           success 审计经 ``commit_repository`` **同一事务**原子提交。
-        - 已为 ``write_enabled`` 且活动授权与本次请求逐项一致 → 幂等 no-op
-          返回当前状态（不写状态/授权、不追加审计）。漂移后必须重新人工授权。
+        - **每次调用都先完成完整复验**（绑定探针 + 报告/证据/健康）；仅当完整
+          复验通过、系统已为 ``write_enabled`` 且活动授权与本次请求逐项一致时
+          才幂等 no-op 返回当前状态（不写状态/授权、不追加审计）——已启用后
+          出现健康漂移/报告失效/证据篡改仍稳定拒绝，绝不跳过复验直接放行。
+          漂移后必须重新人工授权。
         """
         cleaned_reason, cleaned_event_id, aware_at = self._prepare_arguments(
             context, reason=reason, event_id=event_id, occurred_at=occurred_at, bundle=bundle
@@ -540,22 +544,7 @@ class WriteAuthorizationService:
             )
         self._require_authorization(context, event_id=cleaned_event_id, occurred_at=aware_at)
 
-        current = self._system_state_repository.get()
-        if current.mode is SystemRuntimeMode.WRITE_ENABLED:
-            active = self._active_authorization_repository.get_active()
-            if active is not None:
-                # 幂等 no-op 判定需要当前绑定：探针失败不静默放行，走完整复验。
-                probe_binding = self._probe_binding(
-                    probe, context=context, event_id=cleaned_event_id, occurred_at=aware_at
-                )
-                if active.matches(
-                    report_sha256=bundle.report_sha256,
-                    binding=probe_binding,
-                    bundle_dir=bundle.bundle_dir,
-                    bundle_manifest_sha256=bundle.manifest_sha256,
-                ):
-                    return current  # 同一有效授权：不写状态/授权、不追加审计
-
+        # —— 完整复验（每次调用都执行；幂等 no-op 不跳过）——
         probe_binding = self._probe_binding(
             probe, context=context, event_id=cleaned_event_id, occurred_at=aware_at
         )
@@ -571,6 +560,17 @@ class WriteAuthorizationService:
                 "write authorization preconditions are not satisfied",
                 details={"reason": "authorization_refused", "checks": blockers},
             )
+
+        current = self._system_state_repository.get()
+        if current.mode is SystemRuntimeMode.WRITE_ENABLED:
+            active = self._active_authorization_repository.get_active()
+            if active is not None and active.matches(
+                report_sha256=bundle.report_sha256,
+                binding=probe_binding,
+                bundle_dir=bundle.bundle_dir,
+                bundle_manifest_sha256=bundle.manifest_sha256,
+            ):
+                return current  # 完整复验已通过 + 同一有效授权 → 幂等 no-op
 
         target = SystemRuntimeState(
             mode=SystemRuntimeMode.WRITE_ENABLED,
@@ -737,13 +737,19 @@ class WriteAuthorizationService:
         ):
             blockers.append("binding_db_schema_mismatch")
         # —— final-gate 报告/证据/绑定纯判定（acceptance，fail-closed）——
-        verdict = check_writable_authorization(
-            bundle.report_bytes,
-            current_binding=probe_binding,
-            artifact_manifest=dict(bundle.manifest),
-            reuse_origins={key: dict(value) for key, value in bundle.origins.items()},
-        )
-        if not verdict.holds:
+        # acceptance.verify_report 对缺顶层必需键的畸形报告会抛 KeyError（其
+        # 内容性保障承诺不覆盖空对象）；此处把它折叠为稳定 blocker，绝不外泄。
+        try:
+            verdict = check_writable_authorization(
+                bundle.report_bytes,
+                current_binding=probe_binding,
+                artifact_manifest=dict(bundle.manifest),
+                reuse_origins={key: dict(value) for key, value in bundle.origins.items()},
+            )
+        except (KeyError, TypeError, ValueError):
+            verdict = None
+            blockers.append("report_unparseable")
+        if verdict is not None and not verdict.holds:
             blockers.extend(sorted(set(verdict.reasons)))
         return tuple(sorted(set(blockers)))
 

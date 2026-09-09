@@ -974,6 +974,51 @@ def test_enable_writes_idempotent_noop_for_same_valid_authorization(tmp_path) ->
     assert audits.events == []
 
 
+def test_enable_writes_noop_requires_full_verification_health_drift_refused(tmp_path) -> None:
+    """已启用且活动授权一致时，健康漂移也必须被拒绝（幂等 no-op 绝不跳过复验）。"""
+    report = _final_report()
+    bundle = _bundle_from_report(tmp_path, report)
+    states = _FakeSystemState()
+    store = _FakeStore(state_repo=states)
+    audits = _FakeAudit()
+    healthy = _FakeHealthSource(_health())
+    service1 = WriteAuthorizationService(
+        system_state_repository=states,  # type: ignore[arg-type]
+        audit_repository=audits,  # type: ignore[arg-type]
+        active_authorization_repository=store,  # type: ignore[arg-type]
+        commit_repository=store,  # type: ignore[arg-type]
+        health_source=healthy,  # type: ignore[arg-type]
+    )
+    context = _cli_admin()
+    result = service1.enable_writes(
+        context, reason="go", event_id="evt-a1", occurred_at=_at(1), bundle=bundle, probe=_FakeProbe(binding=report.target.binding)  # type: ignore[arg-type]
+    )
+    assert result.mode is SystemRuntimeMode.WRITE_ENABLED
+    assert len(store.commits) == 1
+    # 同一 bundle + 探针 + 活动授权一致，但健康出现漂移（pending journal 出现）
+    drifted_health = _FakeHealthSource(_health(pending_journal_count=1))
+    service2 = WriteAuthorizationService(
+        system_state_repository=states,  # type: ignore[arg-type]
+        audit_repository=audits,  # type: ignore[arg-type]
+        active_authorization_repository=store,  # type: ignore[arg-type]
+        commit_repository=store,  # type: ignore[arg-type]
+        health_source=drifted_health,  # type: ignore[arg-type]
+    )
+    with pytest.raises(InvalidStateError) as exc_info:
+        service2.enable_writes(
+            context, reason="repeat", event_id="evt-a2", occurred_at=_at(2), bundle=bundle, probe=_FakeProbe(binding=report.target.binding)  # type: ignore[arg-type]
+        )
+    checks = exc_info.value.details["checks"]
+    assert "pending_journal_present" in checks
+    # 拒绝：不写新成功状态/授权（无第二次 commit）；仅追加一条 failure 审计。
+    assert len(store.commits) == 1
+    assert store.commits[0][1].authorized_at == _at(1)
+    assert states.state.mode is SystemRuntimeMode.WRITE_ENABLED  # 原状态保持（不被抹除）
+    assert store.get_active() is not None
+    assert [event.result for event in audits.events] == [AuditResult.FAILURE]
+    assert audits.events[0].reason.startswith("write enablement refused:")
+
+
 def test_enable_writes_after_drift_requires_new_authorization(tmp_path) -> None:
     report = _final_report()
     bundle = _bundle_from_report(tmp_path, report)

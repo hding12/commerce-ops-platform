@@ -722,7 +722,9 @@ def test_report_exit_matches_status_rows() -> None:
 
 
 # ---------------------------------------------------------------------------
-# S7-05A ``system enable-writes``（Admin 显式授权叶；仅临时根 + 合成证据）
+
+# ---------------------------------------------------------------------------
+# S7-05A ``system enable-writes``（Admin 显式授权叶；OS 门禁 + 仅临时根 + 合成证据）
 # ---------------------------------------------------------------------------
 
 import hashlib as _hashlib
@@ -736,6 +738,7 @@ from commerce_ops.application.acceptance import (
 )
 from commerce_ops.application.system import SystemRuntimeMode as _SystemRuntimeMode
 from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository as _SQLiteAuditEventRepository
+from commerce_ops.infrastructure.caddy.lifecycle import SystemOperatorAuthorization as _SystemOperatorAuthorization
 from commerce_ops.infrastructure.sqlite import SQLiteDatabase as _SQLiteDatabase
 from commerce_ops.infrastructure.system import (
     SQLiteSystemStateRepository as _SQLiteSystemStateRepository,
@@ -762,6 +765,23 @@ def _fake_git(tmp_path, name: str = "repo") -> tuple[str, str]:
     (repo_root / ".git" / "refs" / "heads" / "main").write_text(commit + "\n", encoding="utf-8")
     (repo_root / "uv.lock").write_bytes(b"lock-content\n")
     return str(repo_root), commit
+
+
+def _patch_operator(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    euid: int = 0,
+    username: str = "root",
+) -> None:
+    """窄注入 seam：enable-writes 分派经模块工厂取 OS 门禁；测试注入冻结探针。"""
+    monkeypatch.setattr(
+        system,
+        "_system_operator_authorization_factory",
+        lambda: _SystemOperatorAuthorization(
+            euid_probe=lambda: euid,
+            username_probe=lambda: username,
+        ),
+    )
 
 
 def _current_binding_map(config: RuntimeConfig, repo_root: str, lock_bytes: bytes) -> dict[str, object]:
@@ -829,53 +849,151 @@ def _enable_env(config: RuntimeConfig) -> None:
     _os.environ[_SECRETS_ROOT] = config.secrets_root
 
 
-# ---- 帮助 / 用法 ----
+def _enable_argv(bundle: str, repo_root: str, reason: str = "stage 7 gates passed") -> list[str]:
+    return [
+        "system", "enable-writes", "--bundle", bundle, "--source-root", repo_root,
+        "--reason", reason,
+        "--occurred-at", "2026-09-09T00:00:00+00:00",
+    ]
 
 
-def test_enable_writes_help_lists_leaf_and_usage(tmp_path, monkeypatch, capsys) -> None:
+# ---- 帮助 / 用法（无 --actor 参数） ----
+
+
+def test_enable_writes_help_lists_leaf_and_usage_without_actor(tmp_path, monkeypatch, capsys) -> None:
     registrar = Registrar()
     system.register(registrar)
     assert main(["system", "enable-writes", "--help"], registrar=registrar) == 0
     out = capsys.readouterr().out
     assert "写入授权" in out
-    assert "--bundle" in out and "--actor" in out and "--reason" in out
+    assert "--bundle" in out and "--reason" in out
     assert "--source-root" in out
+    # 伪造 actor 不可提权：--actor 参数已移除（帮助与用法都不接受）。
+    assert "--actor" not in out
     # 缺必填参数 → 用法错误 2
     assert main(["system", "enable-writes"], registrar=registrar) == 2
     captured = capsys.readouterr()
     assert "用法" in captured.err or "usage" in captured.err.lower()
 
 
+def test_enable_writes_rejects_forged_actor_argument(tmp_path, monkeypatch, capsys) -> None:
+    """argparse 层拒绝未知的 --actor（不可伪造提权）。"""
+    _patch_operator(monkeypatch)
+    config = _config(tmp_path, name="root")
+    bootstrap.initialize_runtime(config)
+    _enable_env(config)
+    repo_root, _commit = _fake_git(tmp_path, name="repo")
+    bundle = _write_bundle(tmp_path, _cli_report_bytes(_current_binding_map(config, repo_root, b"lock-content\n")))
+    registrar = Registrar()
+    system.register(registrar)
+    code = main(
+        [
+            "system", "enable-writes", "--bundle", bundle, "--source-root", repo_root,
+            "--actor", "mallory", "--reason", "stage 7",
+        ],
+        registrar=registrar,
+    )
+    captured = capsys.readouterr()
+    assert code == 2  # 未知参数 → 用法错误（argparse 标准用法回显属预期）
+    # 无任何写入发生：模式仍只读、无授权行、无审计。
+    database = _SQLiteDatabase(DataPaths(config).db_path)
+    assert _SQLiteSystemStateRepository(database).get().mode is _SystemRuntimeMode.MAINTENANCE_READ_ONLY
+    assert _SQLiteWriteAuthorizationStore(database).get_active() is None
+    events = _SQLiteAuditEventRepository(database).list(limit=10)
+    assert not [e for e in events if e.action == "system.enable_writes"]
+
+
+# ---- OS 用户/root 门禁最先（未授权 OS 用户：任何 IO/写入前拒绝） ----
+
+
+def test_enable_writes_rejects_untrusted_os_user_before_any_io(tmp_path, monkeypatch, capsys) -> None:
+    """未授权 OS 用户在读取 env/证据 bundle/打开 DB/任何写入前被中文拒绝。"""
+    _patch_operator(monkeypatch, euid=1000, username="mallory")
+    config = _config(tmp_path, name="root")
+    bootstrap.initialize_runtime(config)
+    _enable_env(config)
+    db_path = DataPaths(config).db_path
+    before = _raw_read(db_path)
+    repo_root, _commit = _fake_git(tmp_path, name="repo")
+    missing_bundle = str(tmp_path / "does-not-exist-bundle")
+    registrar = Registrar()
+    system.register(registrar)
+    code = main(
+        [
+            "system", "enable-writes", "--bundle", missing_bundle,
+            "--source-root", repo_root, "--reason", "stage 7",
+        ],
+        registrar=registrar,
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "必须以授权系统用户执行" in captured.err
+    # bundle 从未被读取（未报 bundle 目录不存在/读取失败），DB 字节不变、零审计。
+    assert "证据" not in captured.err
+    assert _raw_read(db_path) == before
+    database = _SQLiteDatabase(db_path)
+    assert _SQLiteSystemStateRepository(database).get().mode is _SystemRuntimeMode.MAINTENANCE_READ_ONLY
+    assert _SQLiteWriteAuthorizationStore(database).get_active() is None
+    events = _SQLiteAuditEventRepository(database).list(limit=10)
+    assert not [e for e in events if e.action == "system.enable_writes"]
+
+
+def test_enable_writes_os_gate_precedes_env_configuration(tmp_path, monkeypatch, capsys) -> None:
+    """OS 门禁先于配置解析：无 env 时仍是 OS 拒绝而非缺配置错误；数据根零创建。"""
+    _patch_operator(monkeypatch, euid=1000, username="mallory")
+    monkeypatch.delenv(_DATA_ROOT, raising=False)
+    monkeypatch.delenv(_SECRETS_ROOT, raising=False)
+    repo_root, _commit = _fake_git(tmp_path, name="repo")
+    registrar = Registrar()
+    system.register(registrar)
+    code = main(
+        [
+            "system", "enable-writes", "--bundle", str(tmp_path / "bundle"),
+            "--source-root", repo_root, "--reason", "stage 7",
+        ],
+        registrar=registrar,
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "授权系统用户" in captured.err
+    assert "数据根环境变量" not in captured.err
+    # 零副作用：没有创建任何数据根目录/数据库/审计文件。
+    assert not os.path.exists(str(tmp_path / "root-data"))
+    assert not os.path.exists(str(tmp_path / "root-secrets"))
+
+
+def test_enable_writes_authorized_operator_passes_gate(tmp_path, monkeypatch, capsys) -> None:
+    """授权 OS 用户（root / commerce-ops）可进入完整授权流程（合成证据仍须通过复验）。"""
+    _patch_operator(monkeypatch, euid=0, username="root")
+    config = _config(tmp_path, name="root")
+    bootstrap.initialize_runtime(config)
+    _enable_env(config)
+    repo_root, _commit = _fake_git(tmp_path, name="repo")
+    bundle = _write_bundle(tmp_path, b"{}")  # 报告非法 → 复验阶段拒绝（门禁已通过）
+    registrar = Registrar()
+    system.register(registrar)
+    code = main(_enable_argv(bundle, repo_root), registrar=registrar)
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "写入授权前置核验未通过" in captured.err or "报告" in captured.err
+
+
 # ---- schema 非 CURRENT：中文拒绝且零写 ----
 
 
 def test_enable_writes_refuses_behind_schema_without_writes(tmp_path, monkeypatch, capsys) -> None:
+    _patch_operator(monkeypatch)
     config, environ = _behind_env(tmp_path)
     _apply_env(monkeypatch, config)
     repo_root, _commit = _fake_git(tmp_path, name="repo-behind")
     bundle = _write_bundle(tmp_path, b"{}")  # 读取前即被 schema 前置拒绝
     registrar = Registrar()
     system.register(registrar)
-    code = main(
-        [
-            "system",
-            "enable-writes",
-            "--bundle",
-            bundle,
-            "--source-root",
-            repo_root,
-            "--actor",
-            "admin-cli",
-            "--reason",
-            "stage 7",
-        ],
-        registrar=registrar,
-    )
+    code = main(_enable_argv(bundle, repo_root), registrar=registrar)
     captured = capsys.readouterr()
     assert code == 1
     assert "写入授权被拒绝" in captured.err
     assert "schema 与迁移注册表一致" in captured.err
-    # 零写副作用：bundle 读取/审计都不应发生（数据库文件未变化，无审计行）
     db_path = DataPaths(config).db_path
     before = _raw_read(db_path)
     assert _raw_read(db_path) == before
@@ -884,6 +1002,7 @@ def test_enable_writes_refuses_behind_schema_without_writes(tmp_path, monkeypatc
 
 
 def test_enable_writes_refuses_uninitialized_root_zero_side_effects(tmp_path, monkeypatch, capsys) -> None:
+    _patch_operator(monkeypatch)
     config = _config(tmp_path, name="fresh-enable")
     monkeypatch.setenv(_DATA_ROOT, config.data_root)
     monkeypatch.setenv(_SECRETS_ROOT, config.secrets_root)
@@ -892,23 +1011,14 @@ def test_enable_writes_refuses_uninitialized_root_zero_side_effects(tmp_path, mo
     system.register(registrar)
     code = main(
         [
-            "system",
-            "enable-writes",
-            "--bundle",
-            str(tmp_path / "whatever"),
-            "--source-root",
-            repo_root,
-            "--actor",
-            "admin-cli",
-            "--reason",
-            "stage 7",
+            "system", "enable-writes", "--bundle", str(tmp_path / "whatever"),
+            "--source-root", repo_root, "--reason", "stage 7",
         ],
         registrar=registrar,
     )
     captured = capsys.readouterr()
     assert code == 1
     assert "写入授权被拒绝" in captured.err
-    # 零写：没有创建任何数据根文件（含数据库）
     assert not os.path.exists(config.data_root)
     assert not os.path.exists(config.secrets_root)
 
@@ -917,6 +1027,7 @@ def test_enable_writes_refuses_uninitialized_root_zero_side_effects(tmp_path, mo
 
 
 def test_enable_writes_refuses_synthetic_report_and_keeps_read_only(tmp_path, monkeypatch, capsys) -> None:
+    _patch_operator(monkeypatch)
     config = _config(tmp_path, name="root")
     bootstrap.initialize_runtime(config)
     _enable_env(config)
@@ -924,7 +1035,6 @@ def test_enable_writes_refuses_synthetic_report_and_keeps_read_only(tmp_path, mo
     lock_bytes = b"lock-content\n"
     binding_map = _current_binding_map(config, repo_root, lock_bytes)
     binding_map["source_commit"] = commit
-    # synthetic 报告（类别非法）→ 前置拒绝
     evidence = []
     for dimension in _DIMENSION_ORDER:
         evidence.append(
@@ -952,20 +1062,12 @@ def test_enable_writes_refuses_synthetic_report_and_keeps_read_only(tmp_path, mo
     bundle = _write_bundle(tmp_path, synthetic.canonical_json)
     registrar = Registrar()
     system.register(registrar)
-    code = main(
-        [
-            "system", "enable-writes", "--bundle", bundle, "--source-root", repo_root,
-            "--actor", "admin-cli", "--reason", "stage 7 gates passed",
-            "--occurred-at", "2026-09-09T00:00:00+00:00",
-        ],
-        registrar=registrar,
-    )
+    code = main(_enable_argv(bundle, repo_root), registrar=registrar)
     captured = capsys.readouterr()
     assert code == 1
     assert "写入授权前置核验未通过" in captured.err
     assert "最终报告" in captured.err or "migration_replica" in captured.err
     assert config.data_root not in captured.err and str(tmp_path) not in captured.err
-    # 拒绝后模式保持只读、无活动授权、只有 failure 审计
     database = _SQLiteDatabase(DataPaths(config).db_path)
     assert _SQLiteSystemStateRepository(database).get().mode is _SystemRuntimeMode.MAINTENANCE_READ_ONLY
     assert _SQLiteWriteAuthorizationStore(database).get_active() is None
@@ -975,6 +1077,7 @@ def test_enable_writes_refuses_synthetic_report_and_keeps_read_only(tmp_path, mo
 
 def test_enable_writes_refuses_binding_drift_with_chinese(tmp_path, monkeypatch, capsys) -> None:
     """报告绑定与当前探针（git/数据根等）不一致 → 中文拒绝且零模式变化。"""
+    _patch_operator(monkeypatch)
     config = _config(tmp_path, name="root")
     bootstrap.initialize_runtime(config)
     _enable_env(config)
@@ -986,21 +1089,13 @@ def test_enable_writes_refuses_binding_drift_with_chinese(tmp_path, monkeypatch,
     bundle = _write_bundle(tmp_path, report_bytes)
     registrar = Registrar()
     system.register(registrar)
-    code = main(
-        [
-            "system", "enable-writes", "--bundle", bundle, "--source-root", repo_root,
-            "--actor", "admin-cli", "--reason", "stage 7",
-            "--occurred-at", "2026-09-09T00:00:00+00:00",
-        ],
-        registrar=registrar,
-    )
+    code = main(_enable_argv(bundle, repo_root), registrar=registrar)
     captured = capsys.readouterr()
     assert code == 1
-    assert "绑定" in captured.err  # 漂移中文映射
+    assert "绑定" in captured.err
     database = _SQLiteDatabase(DataPaths(config).db_path)
     assert _SQLiteSystemStateRepository(database).get().mode is _SystemRuntimeMode.MAINTENANCE_READ_ONLY
     assert _SQLiteWriteAuthorizationStore(database).get_active() is None
-    # 不回显路径/报告正文/异常 repr
     blob = captured.err + captured.out
     assert config.data_root not in blob and config.secrets_root not in blob
     assert str(tmp_path) not in blob
@@ -1009,50 +1104,38 @@ def test_enable_writes_refuses_binding_drift_with_chinese(tmp_path, monkeypatch,
 
 def test_enable_writes_rejects_bad_bundle_files_chinese(tmp_path, monkeypatch, capsys) -> None:
     """bundle 文件缺失/符号链接 → 中文配置错误（exit 3）且不回显路径。"""
+    _patch_operator(monkeypatch)
     config = _config(tmp_path, name="root")
     bootstrap.initialize_runtime(config)
     _enable_env(config)
     repo_root, _commit = _fake_git(tmp_path, name="repo")
     registrar = Registrar()
     system.register(registrar)
-    # manifest 缺失
     bundle_dir = tmp_path / "bad-bundle"
     bundle_dir.mkdir(exist_ok=True)
     (bundle_dir / "final-gate-report.json").write_bytes(b"{}")
-    code = main(
-        [
-            "system", "enable-writes", "--bundle", str(bundle_dir), "--source-root", repo_root,
-            "--actor", "admin-cli", "--reason", "stage 7",
-        ],
-        registrar=registrar,
-    )
+    code = main(_enable_argv(str(bundle_dir), repo_root), registrar=registrar)
     captured = capsys.readouterr()
     assert code == 3
     assert "证据 manifest 缺失" in captured.err
     assert str(tmp_path) not in captured.err
-    # 报告符号链接
     os.remove(str(bundle_dir / "final-gate-report.json"))
     target = tmp_path / "payload.json"
     target.write_bytes(b"{}")
     os.symlink(target, str(bundle_dir / "final-gate-report.json"))
     (bundle_dir / "evidence-manifest.json").write_text("{}", encoding="utf-8")
-    code = main(
-        [
-            "system", "enable-writes", "--bundle", str(bundle_dir), "--source-root", repo_root,
-            "--actor", "admin-cli", "--reason", "stage 7",
-        ],
-        registrar=registrar,
-    )
+    code = main(_enable_argv(str(bundle_dir), repo_root), registrar=registrar)
     captured = capsys.readouterr()
     assert code == 3
     assert "报告是符号链接" in captured.err
     assert str(tmp_path) not in captured.err
 
 
-# ---- 成功路径（合成证据 + 真实探针/健康/存储） ----
+# ---- 成功路径（合成证据 + 真实探针/健康/存储；actor = 真实 principal） ----
 
 
-def test_enable_writes_success_end_to_end(tmp_path, monkeypatch, capsys) -> None:
+def test_enable_writes_success_end_to_end_uses_real_principal(tmp_path, monkeypatch, capsys) -> None:
+    _patch_operator(monkeypatch, euid=0, username="root")  # 授权 OS 主身份 root
     config = _config(tmp_path, name="root")
     bootstrap.initialize_runtime(config)
     _enable_env(config)
@@ -1067,7 +1150,7 @@ def test_enable_writes_success_end_to_end(tmp_path, monkeypatch, capsys) -> None
     code = main(
         [
             "system", "enable-writes", "--bundle", bundle, "--source-root", repo_root,
-            "--actor", "admin-cli", "--reason", "Stage 7 全部门禁通过",
+            "--reason", "Stage 7 全部门禁通过",
             "--occurred-at", "2026-09-09T00:00:00+00:00",
         ],
         registrar=registrar,
@@ -1076,25 +1159,25 @@ def test_enable_writes_success_end_to_end(tmp_path, monkeypatch, capsys) -> None
     assert code == 0, captured.err
     assert "写入授权完成" in captured.out
     assert "写入已启用（write_enabled）" in captured.out
-    assert "admin-cli" in captured.out
-    # 成功输出不回显路径/正文/异常
+    # 成功输出 actor 为真实 principal（root），不是调用方可伪造的字符串。
+    assert "- 授权人：root" in captured.out
     assert config.data_root not in captured.out and config.secrets_root not in captured.out
     assert str(tmp_path) not in captured.out
-    # 持久化状态：write_enabled + 活动授权 + success 审计（三方）
     database = _SQLiteDatabase(DataPaths(config).db_path)
     state = _SQLiteSystemStateRepository(database).get()
     assert state.mode is _SystemRuntimeMode.WRITE_ENABLED
-    assert state.updated_by == "admin-cli"
+    assert state.updated_by == "root"
     active = _SQLiteWriteAuthorizationStore(database).get_active()
     assert active is not None
-    assert active.authorized_by == "admin-cli"
+    assert active.authorized_by == "root"
     assert active.authorized_at.isoformat() == "2026-09-09T00:00:00+00:00"
     events = _SQLiteAuditEventRepository(database).list(limit=10)
     assert any(event.action == "system.enable_writes" and event.result.value == "success" for event in events)
 
 
 def test_enable_writes_second_same_authorization_idempotent(tmp_path, monkeypatch, capsys) -> None:
-    """同一有效授权重复执行 → 幂等 no-op（无新审计；状态不变）。"""
+    """同一有效授权重复执行：完整复验通过后幂等 no-op（无新审计；状态不变）。"""
+    _patch_operator(monkeypatch, euid=0, username="root")
     config = _config(tmp_path, name="root")
     bootstrap.initialize_runtime(config)
     _enable_env(config)
@@ -1108,7 +1191,7 @@ def test_enable_writes_second_same_authorization_idempotent(tmp_path, monkeypatc
     system.register(registrar)
     argv = [
         "system", "enable-writes", "--bundle", bundle, "--source-root", repo_root,
-        "--actor", "admin-cli", "--reason", "gates passed",
+        "--reason", "gates passed",
         "--occurred-at", "2026-09-09T00:00:00+00:00",
     ]
     assert main(argv, registrar=registrar) == 0
@@ -1121,3 +1204,66 @@ def test_enable_writes_second_same_authorization_idempotent(tmp_path, monkeypatc
     after = _SQLiteAuditEventRepository(database).list(limit=100)
     assert len(after) == before  # no-op：不追加审计
     assert _SQLiteSystemStateRepository(database).get().mode is _SystemRuntimeMode.WRITE_ENABLED
+
+
+def test_enable_writes_health_drift_after_enabled_is_refused(tmp_path, monkeypatch, capsys) -> None:
+    """已启用后健康漂移（此处：写锁被占用）→ 重复 enable 被拒绝且不写新成功状态。"""
+    _patch_operator(monkeypatch, euid=0, username="root")
+    config = _config(tmp_path, name="root")
+    bootstrap.initialize_runtime(config)
+    _enable_env(config)
+    repo_root, commit = _fake_git(tmp_path, name="repo")
+    lock_bytes = b"lock-content\n"
+    binding_map = _current_binding_map(config, repo_root, lock_bytes)
+    binding_map["source_commit"] = commit
+    bundle = _write_bundle(tmp_path, _cli_report_bytes(binding_map))
+    registrar = Registrar()
+    system.register(registrar)
+    argv = [
+        "system", "enable-writes", "--bundle", bundle, "--source-root", repo_root,
+        "--reason", "gates passed",
+        "--occurred-at", "2026-09-09T00:00:00+00:00",
+    ]
+    assert main(argv, registrar=registrar) == 0
+    capsys.readouterr()
+    database = _SQLiteDatabase(DataPaths(config).db_path)
+    # 制造健康漂移：占用全局写锁（真实 flock）。
+    import fcntl as _fcntl
+
+    lock_path = DataPaths(config).db_path + ".lock"
+    handle = open(lock_path, "wb")
+    _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+    try:
+        events_before = _SQLiteAuditEventRepository(database).list(limit=100)
+        successes_before = len(
+            [e for e in events_before if e.action == "system.enable_writes" and e.result.value == "success"]
+        )
+        # 每次尝试必须使用新的 event_id（审计为追加式）；换 occurred-at 触发新 id。
+        retry = [
+            "system", "enable-writes", "--bundle", bundle, "--source-root", repo_root,
+            "--reason", "gates passed",
+            "--occurred-at", "2026-09-09T00:00:01+00:00",
+        ]
+        code = main(retry, registrar=registrar)
+        captured = capsys.readouterr()
+        assert code == 1
+        assert "写锁" in captured.err
+        events_after = _SQLiteAuditEventRepository(database).list(limit=100)
+        successes_after = len(
+            [e for e in events_after if e.action == "system.enable_writes" and e.result.value == "success"]
+        )
+        # 不写新成功状态：无新 success 审计；状态保持 write_enabled（原授权不被抹除）。
+        assert successes_after == successes_before
+        state = _SQLiteSystemStateRepository(database).get()
+        assert state.mode is _SystemRuntimeMode.WRITE_ENABLED
+        active = _SQLiteWriteAuthorizationStore(database).get_active()
+        assert active is not None
+        # 漂移被审计（failure 事件带写锁原因）。
+        failures_after = [
+            e for e in events_after if e.action == "system.enable_writes" and e.result.value == "failure"
+        ]
+        assert len(failures_after) == 1
+        assert "write_lock_not_free" in (failures_after[0].reason or "")
+    finally:
+        _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
+        handle.close()

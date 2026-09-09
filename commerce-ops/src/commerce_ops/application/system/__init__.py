@@ -21,10 +21,10 @@ S7-05A（写入授权核心；``write_authorization`` 模块）追加：
   / ``AuthorizationCommitRepository``：注入式 Port（实现位于
   ``infrastructure.system``：确定性绑定探针 / 健康采集 / 授权存储）。
 - ``WriteAuthorizationService``：Admin enable-writes 服务——只接受 CLI Admin
-  显式 actor/reason/event_id/occurred_at 与受控 final-gate evidence bundle；
-  从报告/绑定探针/证据/系统健康**派生**全部前置事实（不接受调用方布尔真值）；
-  成功 = 授权记录 + system_state(write_enabled) + 审计同一事务原子提交；
-  同一有效授权幂等 no-op。
+  （OS 门禁在 CLI 侧；actor 取真实 principal）显式 reason/event_id/occurred_at
+  与受控 final-gate evidence bundle；从报告/绑定探针/证据/系统健康**派生**全部
+  前置事实（不接受调用方布尔真值）；成功 = 授权记录 + system_state(write_enabled)
+  + 审计同一事务原子提交；每次调用先完成完整复验，复验通过后才允许幂等 no-op。
 - 两个通用派生：``manifest_sha256``（证据 bundle 指纹）与模块内 bundle
   冻结文件名常量（读取侧共用）。
 
