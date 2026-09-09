@@ -9,8 +9,11 @@
 #     release/venv，运行期不依赖源码树。
 #   * uv 生成的 venv 控制台脚本带**构建机绝对 shebang**（staging 路径）；本脚本把它
 #     改写为**位置无关的 POSIX shell wrapper**：运行时从自身位置解析
-#     ``venv/bin/python`` 并执行 ``python -m commerce_ops.cli.main``，不依赖构建机
-#     绝对路径，换名/移动后仍可运行（构建完成原子换名后实际执行 ``--version`` 冒烟）。
+#     ``venv/bin/python`` 并只导入一次 canonical ``commerce_ops.cli.main`` 模块后
+#     调用 ``main``（不用 ``python -m commerce_ops.cli.main``——``-m`` 会先触发包级
+#     预导入又把它当作 ``__main__`` 复载，导致 Registrar isinstance 失败），因而不
+#     依赖构建机绝对路径、不产生模块复载，换名/移动后仍可运行（构建完成原子换名后
+#     实际执行 ``--version`` 与 ``--help`` 冒烟）。
 #   * release 根携带启动授权（S7-05A）复验所需的最小只读基线：``.git/HEAD``
 #     （detached 当前 commit）与 ``commerce-ops/uv.lock``（源码锁副本），保证
 #     RuntimeBindingProbe 以 release 根为 repo_root 时可在复制后复算
@@ -42,6 +45,7 @@ readonly VENV_PYTHON_VERSION="3.12"  # pyproject requires-python >=3.12,<3.13
 
 OUT_DIR=""
 STAGING=""
+SMOKE_TMP=""
 
 usage() {
   cat <<EOF
@@ -55,7 +59,7 @@ usage() {
   3) 复制部署资产到 release/share/deploy；
   4) release 根写入最小只读基线：.git/HEAD（detached commit）与
      commerce-ops/uv.lock（RuntimeBindingProbe 复算 source_commit/deps_lock_sha）；
-  5) 同父目录 staging 构建 → 原子 rename → 实际执行 --version 冒烟。
+  5) 同父目录 staging 构建 → 原子 rename → 实际执行 --version 与 --help 冒烟。
 
 前置：仓库根含 .git 与 commerce-ops/uv.lock；Git 工作树干净（无 tracked 修改 /
 未跟踪文件）；构建机可用 git / uv / python 3.12（uv 经 frozen 安装可从索引取 wheel）。
@@ -75,6 +79,9 @@ die() {
 cleanup() {
   if [[ -n "$STAGING" && -e "$STAGING" ]]; then
     rm -rf "$STAGING" 2>/dev/null || true
+  fi
+  if [[ -n "$SMOKE_TMP" && -e "$SMOKE_TMP" ]]; then
+    rm -rf "$SMOKE_TMP" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -194,11 +201,16 @@ fi
 
 # 3) 改写 venv 控制台脚本为位置无关 wrapper（uv 生成的脚本带 staging 绝对
 #    shebang，换名后会失效；wrapper 运行时从自身位置解析 venv python）。
+#    与 uv/setuptools 生成的 console script 语义一致：**只导入一次** canonical
+#    ``commerce_ops.cli.main`` 并调用 ``main``，绝不用 ``python -m``（``-m`` 会先
+#    包级预导入又把模块当作 ``__main__`` 复载，触发 Registrar isinstance 失败）。
 cat > "$STAGING/$WRAPPER_REL" <<'WRAPPER_EOF'
 #!/usr/bin/env bash
 # Commerce Ops 可迁移 venv 入口（S7-01ag）。
-# 运行时从自身位置解析 venv/bin/python 并执行 python -m commerce_ops.cli.main，
-# 因此 release 目录可整体移动/复制到任意绝对路径（如 /opt/commerce-ops）。
+# 运行时从自身位置解析 venv/bin/python，用 python -c 只导入一次 canonical
+# commerce_ops.cli.main 模块并调用 main()（与 uv/setuptools 生成的 console script
+# 语义一致；模块级复载会破坏 Registrar isinstance）。argv/退出码原样透传，release
+# 目录可整体移动/复制到任意绝对路径（如 /opt/commerce-ops）。
 set -u
 _SELF="$0"
 case "$_SELF" in
@@ -214,7 +226,10 @@ if [ ! -x "$_VENV_PY" ]; then
   printf '%s\n' "commerce-ops: venv python 不存在或不可执行" >&2
   exit 1
 fi
-exec "$_VENV_PY" -m commerce_ops.cli.main "$@"
+exec "$_VENV_PY" -c 'import sys
+from commerce_ops.cli.main import main
+sys.argv[0] = "commerce-ops"
+raise SystemExit(main())' "$@"
 WRAPPER_EOF
 chmod 0755 "$STAGING/$WRAPPER_REL"
 
@@ -240,17 +255,33 @@ fi
 STAGING=""
 
 # ---------------------------------------------------------------------------
-# 冒烟：换名后实际执行 --version，证明 release 移动后仍可运行
+# 冒烟：原子换名后实际执行 --version 与 --help，证明 release 移动后仍可运行。
+# 两者必须 exit 0、stdout 非空、stderr 无 RuntimeWarning/Traceback；任一失败
+# 删除输出并非零退出。
 # ---------------------------------------------------------------------------
-SMOKE_OUTPUT="$( "$OUT_DIR/$WRAPPER_REL" --version 2>&1 )" || {
+SMOKE_TMP="$(mktemp -d "${OUT_PARENT}/.commerce-ops-smoke.$$.XXXXXX")" || {
   rm -rf "$OUT_DIR" 2>/dev/null || true
-  die "构建失败：--version 冒烟未通过（release 不可运行；输出目录已清理）"
+  die "构建失败：无法创建冒烟临时目录（输出目录已清理）"
 }
-if [[ -z "$SMOKE_OUTPUT" ]]; then
-  rm -rf "$OUT_DIR" 2>/dev/null || true
-  die "构建失败：--version 冒烟无输出（输出目录已清理）"
-fi
+SMOKE_TEXT=""
+for _cmd in --version --help; do
+  _out_file="$SMOKE_TMP/stdout"
+  _err_file="$SMOKE_TMP/stderr"
+  if ! "$OUT_DIR/$WRAPPER_REL" "$_cmd" > "$_out_file" 2> "$_err_file"; then
+    rm -rf "$OUT_DIR" 2>/dev/null || true
+    die "构建失败：$_cmd 冒烟退出非零（release 不可运行；输出目录已清理）"
+  fi
+  if [[ ! -s "$_out_file" ]]; then
+    rm -rf "$OUT_DIR" 2>/dev/null || true
+    die "构建失败：$_cmd 冒烟 stdout 为空（输出目录已清理）"
+  fi
+  if grep -Eq 'Traceback|RuntimeWarning' "$_err_file"; then
+    rm -rf "$OUT_DIR" 2>/dev/null || true
+    die "构建失败：$_cmd 冒烟 stderr 出现 RuntimeWarning/Traceback（输出目录已清理）"
+  fi
+  SMOKE_TEXT="${SMOKE_TEXT}$(tr '\n' ' ' < "$_out_file") $_cmd"$'\n'
+done
 
 printf 'release 构建完成：%s\n' "$OUT_DIR"
-printf '冒烟（--version）：%s\n' "$SMOKE_OUTPUT"
+printf '冒烟（--version / --help）：\n%s' "$SMOKE_TEXT"
 exit 0

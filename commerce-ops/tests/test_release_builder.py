@@ -3,10 +3,13 @@
 覆盖（对应任务验收标准）：
 
 - 成功路径：同父目录 staging 构建 → 原子 rename → 换名后实际执行 ``--version``
-  冒烟；release 布局（venv/bin/commerce-ops 位置无关 wrapper、venv python、
+  与 ``--help`` 冒烟；release 布局（venv/bin/commerce-ops 位置无关 wrapper、venv python、
   share/deploy 资产、最小 .git/HEAD（detached commit）、commerce-ops/uv.lock）；
   wrapper 覆盖 uv 生成的构建路径绝对 shebang 控制台脚本；
 - 移动后仍可运行（位置无关性）：整目录移动后再次执行 wrapper；
+- wrapper 单导入 canonical ``commerce_ops.cli.main`` 并调用 ``main``（弃用模块级
+  ``python -m`` 复载入口）；fake venv python 真实区分 --version/--help、拒绝旧
+  模块级 ``-m`` 入口；build-release.sh 在 Git 中可执行（可直接运行 --help）。
 - RuntimeBindingProbe 以 release 根为 repo_root 复算 source_commit/deps_lock_sha
   与 scratch 仓库提交/锁一致（启动授权复验基线闭环）；
 - 拒绝：相对/缺失输出参数（exit 2）、符号链接目标/已存在非空目标（exit 3）、
@@ -104,8 +107,15 @@ def _write_fake_uv(bin_dir: Path) -> Path:
         "    cat > \"$bin_dir/python\" <<'PYEOF'\n"
         "#!/bin/sh\n"
         'here=$(cd -P "$(dirname "$0")" && pwd)\n'
-        "printf 'fake-python-bin=%s\\n' \"$here\"\n"
-        "exit 0\n"
+        'for a in "$@"; do\n'
+        '  case "$a" in\n'
+        '    --version) printf "fake-python-bin=%s\\n" "$here"; exit 0 ;;\n'
+        '    --help) printf "fake-python-help=<commerce-ops CLI help>\\n"; exit 0 ;;\n'
+        '    -m) printf "fake-python: legacy module mode unsupported\\n" >&2; exit 2 ;;\n'
+        '  esac\n'
+        'done\n'
+        'printf "fake-python: unrecognized invocation\\n" >&2\n'
+        'exit 1\n'
         "PYEOF\n"
         '    chmod +x "$bin_dir/python"\n'
         "  fi\n"
@@ -219,15 +229,26 @@ def test_build_success_layout_smoke_and_atomic_rename(
     )
     assert result.returncode == 0, result.stderr
     assert out_dir.is_dir()
-    # —— 原子换名后实际执行 --version 冒烟（结果回显到 stdout）——
+    # —— 原子换名后实际执行 --version 与 --help 冒烟（结果回显到 stdout）——
     assert f"fake-python-bin={out_dir}/venv/bin" in result.stdout
-    # 无 staging 残留
+    assert "fake-python-help" in result.stdout  # fake python 区分了两命令
+    assert "--version" in result.stdout
+    assert "--help" in result.stdout
+    # 冒烟 stderr 无 RuntimeWarning/Traceback（builder 按此判失败）
+    assert "RuntimeWarning" not in result.stderr
+    assert "Traceback" not in result.stderr
+    # 无 staging / 冒烟临时残留
     assert _staging_globs(out_dir) == []
-    # —— wrapper：位置无关 POSIX shell wrapper，覆盖 uv 生成的绝对 shebang ——
+    assert not list(out_dir.parent.glob(".commerce-ops-smoke.*"))
+    # —— wrapper：位置无关 POSIX shell wrapper，覆盖 uv 生成的绝对 shebang；
+    #    单导入 canonical commerce_ops.cli.main 并调用 main（弃用模块级 -m）——
     wrapper = out_dir / "venv" / "bin" / "commerce-ops"
     text = wrapper.read_text(encoding="utf-8")
     assert text.startswith("#!/usr/bin/env bash\n")
-    assert "commerce_ops.cli.main" in text
+    assert "from commerce_ops.cli.main import main" in text
+    assert "raise SystemExit(main())" in text
+    assert 'exec "$_VENV_PY" -c ' in text  # python -c 单导入，非模块级 -m
+    assert "-m commerce_ops.cli.main" not in text
     assert "fake-python-bin" not in text  # 纯 wrapper 无假内容
     assert f"{out_dir.parent}/.commerce-ops.staging" not in text
     assert str(out_dir) not in text  # 不内嵌任何构建机绝对路径
@@ -277,13 +298,41 @@ def test_build_release_runs_after_directory_move(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     moved = rt / "second" / "commerce-ops"
     shutil.move(str(out_dir), str(moved))
-    run = _run_bash(
-        [str(moved / "venv" / "bin" / "commerce-ops"), "--version"],
+    wrapper = str(moved / "venv" / "bin" / "commerce-ops")
+    v = _run_bash(
+        [wrapper, "--version"],
         cwd=rt,
         env=_builder_env(fake_bin, rt / "home", log=rt / "uv2.log"),
     )
+    assert v.returncode == 0, v.stderr
+    assert v.stdout.strip() == f"fake-python-bin={moved}/venv/bin"
+    h = _run_bash(
+        [wrapper, "--help"],
+        cwd=rt,
+        env=_builder_env(fake_bin, rt / "home", log=rt / "uv2.log"),
+    )
+    assert h.returncode == 0, h.stderr
+    assert "fake-python-help" in h.stdout
+    assert v.stderr == "" and h.stderr == ""
+
+
+def test_build_script_executable_runs_help_directly(tmp_path: Path) -> None:
+    """build-release.sh 在 Git 中可执行：可直接运行（不经显式 bash）跑 --help。"""
+    repo, _head_sha, log = make_repo(tmp_path)
+    rt = _rt(tmp_path)
+    fake_bin = rt / "fakebin"
+    _write_fake_uv(fake_bin)
+    script = repo / "deploy" / "commerce-ops" / "build-release.sh"
+    assert os.access(script, os.X_OK), "build-release.sh 必须可执行"
+    # 直接执行（shebang /usr/bin/env bash；PATH 注入 bash），不显式前缀 bash
+    run = _run_bash(
+        [str(script), "--help"],
+        cwd=repo,
+        env=_builder_env(fake_bin, rt / "home", log=log),
+    )
     assert run.returncode == 0, run.stderr
-    assert run.stdout.strip() == f"fake-python-bin={moved}/venv/bin"
+    assert "用法：" in run.stdout
+    assert run.stderr == ""
 
 
 def test_built_release_probe_recomputes_commit_and_lock(
