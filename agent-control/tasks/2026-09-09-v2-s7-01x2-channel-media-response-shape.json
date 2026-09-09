@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-09-v2-s7-01x2-channel-media-response-shape",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01x2-channel-media-response-shape",
+  "objective": "修复 Channel Listing Plan 向导对主图版本 API 响应形状的错误解析：hero-versions 的 data 是数组，不能按对象解析；确保主图数组与已成功载入的 media workspace/SKU 同时保留，并用定向前端合同测试防回归。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/tests/test_channel_frontend_contracts.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/adapters/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/src/commerce_ops/worker/**",
+    "commerce-ops/src/commerce_ops/web/api/**",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_frontend_contracts.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新建计划和继续编辑草稿的两个加载路径都用 requireData 取得 hero-versions 的 data，并显式要求它是数组；不得继续对数组调用 requireObject。",
+    "media-workspace 仍按 data 对象解析，SKU 选项由成功加载的 workspace 生成；主图数组合法时不得触发 catch 并清空 SKU。",
+    "非法或缺少 data 的主图响应仍 fail-closed，沿用固定中文加载失败信息，不展示服务端动态正文。",
+    "定向测试覆盖 hero-versions 数组合同以及新建/草稿两条路径，修改范围严格限于 allowlist；不访问网络、真实凭证或正式运行态。"
+  ]
+}
