@@ -1,4 +1,4 @@
-"""系统状态 Application 合同包（S1-05A/05B，V2 16.2 / 17.3）。
+"""系统状态 Application 合同包（S1-05A/05B + S7-05A，V2 16.2 / 17.3）。
 
 只提供纯合同与门禁能力（无存储实现）：
 
@@ -12,6 +12,21 @@
   （``replace_with_audit``）。
 - ``MaintenanceWriteGate``（S1-05B）：持久 MAINTENANCE_READ_ONLY 门禁
   （fail-closed 写入口 + CLI Admin 显式模式切换）。
+
+S7-05A（写入授权核心；``write_authorization`` 模块）追加：
+
+- ``EvidenceBundleData`` / ``ActiveAuthorization`` / ``RuntimeHealth``：
+  证据 bundle、活动授权记录与系统健康事实的 frozen DTO。
+- ``BindingProbe`` / ``RuntimeHealthSource`` / ``ActiveAuthorizationRepository``
+  / ``AuthorizationCommitRepository``：注入式 Port（实现位于
+  ``infrastructure.system``：确定性绑定探针 / 健康采集 / 授权存储）。
+- ``WriteAuthorizationService``：Admin enable-writes 服务——只接受 CLI Admin
+  显式 actor/reason/event_id/occurred_at 与受控 final-gate evidence bundle；
+  从报告/绑定探针/证据/系统健康**派生**全部前置事实（不接受调用方布尔真值）；
+  成功 = 授权记录 + system_state(write_enabled) + 审计同一事务原子提交；
+  同一有效授权幂等 no-op。
+- 两个通用派生：``manifest_sha256``（证据 bundle 指纹）与模块内 bundle
+  冻结文件名常量（读取侧共用）。
 
 S7-01a6a 追加（用户管理可恢复事务内核，Application 纯编排）：
 
@@ -42,6 +57,23 @@ from .user_management import (
     UserTransaction,
     UsersConsistency,
 )
+from .write_authorization import (
+    ACTION_ENABLE,
+    MANIFEST_FILE,
+    OBJECT_ID,
+    OBJECT_TYPE,
+    ORIGINS_DIR,
+    REPORT_FILE,
+    ActiveAuthorization,
+    ActiveAuthorizationRepository,
+    AuthorizationCommitRepository,
+    BindingProbe,
+    EvidenceBundleData,
+    RuntimeHealth,
+    RuntimeHealthSource,
+    WriteAuthorizationService,
+    manifest_sha256,
+)
 from .write_gate import (
     MAINTENANCE_READ_ONLY_ALLOWLIST,
     MaintenanceWriteGate,
@@ -66,4 +98,19 @@ __all__ = [
     "SnippetSnapshot",
     "UsersConsistency",
     "UserChangeResult",
+    "ActiveAuthorization",
+    "EvidenceBundleData",
+    "RuntimeHealth",
+    "BindingProbe",
+    "RuntimeHealthSource",
+    "ActiveAuthorizationRepository",
+    "AuthorizationCommitRepository",
+    "WriteAuthorizationService",
+    "manifest_sha256",
+    "REPORT_FILE",
+    "MANIFEST_FILE",
+    "ORIGINS_DIR",
+    "ACTION_ENABLE",
+    "OBJECT_TYPE",
+    "OBJECT_ID",
 ]

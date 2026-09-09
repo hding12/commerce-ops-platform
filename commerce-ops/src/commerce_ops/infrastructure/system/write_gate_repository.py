@@ -44,6 +44,19 @@ def _storage_error() -> ConfigurationError:
     )
 
 
+def _encode_change_summary(event: AuditEvent) -> str | None:
+    """把事件的 ``change_summary`` 编码为严格 JSON 文本（公共内部助手）。"""
+    if event.change_summary is None:
+        return None
+    try:
+        return json.dumps(event.change_summary, allow_nan=False)
+    except ValueError as exc:
+        raise ConfigurationError(
+            "audit event encoding failed",
+            details={"reason": "encoding_failed"},
+        ) from exc
+
+
 class SQLiteSystemStateAuditRepository:
     """``SystemStateAuditRepository`` 的 SQLite 实现（状态+审计单事务原子写）。"""
 
@@ -73,16 +86,7 @@ class SQLiteSystemStateAuditRepository:
                 "replace_with_audit requires an AuditEvent",
                 details={"field": "event", "reason": "invalid_type"},
             )
-        if event.change_summary is not None:
-            try:
-                summary_text = json.dumps(event.change_summary, allow_nan=False)
-            except ValueError as exc:
-                raise ConfigurationError(
-                    "audit event encoding failed",
-                    details={"reason": "encoding_failed"},
-                ) from exc
-        else:
-            summary_text = None
+        summary_text = _encode_change_summary(event)
         conn = self._database.connect()
         try:
             # 写操作必须经 database.transaction（S1-02 冻结不变量）；异常时事务整体

@@ -1,20 +1,29 @@
-"""S7-01 A5 ``system status`` / ``system doctor`` 独立命令模块（``cli.system``）。
+"""S7-01 A5 ``system status`` / ``system doctor`` + S7-05A ``system enable-writes``
+命令模块（``cli.system``）。
 
-定位与边界（本文件即 A5 契约面）：
+定位与边界（本文件即 A5 契约面；S7-05A 追加唯一写叶）：
 
 - 提供可由最终 registrar 接线的 ``system`` 子树：``register(registrar)`` 把
   ``Command(name="system")`` 注册进 ``cli.main.Registrar``，configure 追加
-  ``status`` / ``doctor`` 两个叶（均支持 ``--json``）。**本文件不注册到
-  main.py、不创建 ``enable-writes`` 叶**；接线由 Codex 在正式树合并（≤数行）。
-- 两叶**绝对只读**：不创建/迁移/写入任何数据、不修改模式/审计/数据库/文件，
-  不读取锁（flock 探测不创建文件、取得即释放），不调用渠道 API，不读取任何
-  secret 值（对 ``credential_refs`` 一类凭证检查只 stat 存在性由部署层完成）。
+  ``status`` / ``doctor`` 两个只读叶（均支持 ``--json``）与 **S7-05A
+  ``enable-writes`` 写叶**（Admin 显式授权；本文件不直接修改 main.py，最终
+  接线由 Codex 在正式树合并）。
+- ``status`` / ``doctor`` 两叶**绝对只读**：不创建/迁移/写入任何数据、不修改
+  模式/审计/数据库/文件，不读取锁（flock 探测不创建文件、取得即释放），不调用
+  渠道 API，不读取任何 secret 值。
+- ``enable-writes``（S7-05A）是 subtree 内唯一的写叶，经
+  ``application.system.WriteAuthorizationService`` 执行**证据驱动授权**：只接受
+  CLI Admin 显式 actor/reason 与受控 final-gate evidence bundle（拒绝符号链接/
+  路径逃逸/重复 JSON 键/NaN/超限，见 infra 读取侧）；绑定由确定性生产探针独立
+  生成；成功 = 授权记录 + system_state(write_enabled) + 审计同一事务原子提交。
+  **绝不执行任何生产渠道动作、不读取/写入 secrets、不静默开放写入**；本叶自身
+  也不做最终验收（那是 Codex 的职责）。
 - 复用 bootstrap 只读 facts（``inspect_runtime``：零写副作用）与既有 SQLite
   只读检查（``integrity_check`` / ``foreign_key_check`` / journal / users /
   audit 的确定性读取面）。
-- 交互输出语言中文；``--json`` 输出冻结稳定 schema（见 ``DoctorReport.to_public``
-  与模块 docstring 底部）；公开输出**永不包含**：路径值、异常 repr、secret 值、
-  密码哈希或其它敏感内容。
+- 交互输出语言中文；``status/doctor --json`` 输出冻结稳定 schema（见
+  ``DoctorReport.to_public`` 与模块 docstring 底部）；公开输出**永不包含**：路径
+  值、异常 repr、secret 值、密码哈希、报告正文/artifact 内容或其它敏感内容。
 
 机器 JSON schema（冻结；版本 ``schema_version=1``）::
 
@@ -58,6 +67,17 @@
   可读性报告 ok 并注明未比对。
 - 受控失败信息只含稳定 reason token / 计数 / 用户名，不含路径、repr 或输入值。
 
+S7-05A ``enable-writes`` 语义收口（Admin 人工动作；本叶不执行真实授权测试）：
+
+- 只接受显式 ``--actor`` / ``--reason`` 与受控证据 bundle（``--bundle``）和被测
+  源码根（``--source-root``）；不接受 migration_complete/schema_current 等布尔
+  真值（全部前置事实由服务从报告/探针/证据/系统健康**派生**）。
+- 数据根 schema 非 CURRENT（未初始化/缺库/落后/不可读）时直接以中文拒绝且
+  零写副作用（绝不创建数据库文件或审计行）。
+- 失败输出为中文，只含稳定 reason token，不回显 bundle/报告/artifact/路径/
+  异常 repr；成功输出中文摘要（含报告哈希，不含任何路径/正文）。
+- 本叶执行只经 WriteAuthorizationService（三方原子提交）；不做最终验收。
+
 本模块只用 Python 标准库 + 既有冻结合同 / CLI 骨架 / 基础设施只读面；导入
 （含 ``register`` / 评估函数构造）零 env / 文件 / 网络副作用。测试只使用
 ``tmp_path`` 显式临时数据根与合成 fixture。
@@ -65,6 +85,7 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import errno
 import fcntl
 import json
@@ -76,13 +97,22 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from commerce_ops.application.contracts import (
+    ExecutionContext,
+    Role,
+    Source,
+    capabilities_for_role,
+)
 from commerce_ops.application.contracts.dto import to_iso8601, utc_now
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
     ConfigurationError,
+    ErrorCode,
+    InvalidStateError,
 )
 from commerce_ops.application.system import SystemRuntimeMode
 from commerce_ops.application.system.users import is_valid_username
+from commerce_ops.application.system.write_authorization import WriteAuthorizationService
 from commerce_ops.cli import bootstrap
 from commerce_ops.cli._errors import ExitCode
 from commerce_ops.cli.main import Command, Registrar
@@ -92,6 +122,13 @@ from commerce_ops.infrastructure.paths import DataPaths
 from commerce_ops.infrastructure.sqlite import SQLiteDatabase, SQLiteUserRepository
 from commerce_ops.infrastructure.sqlite.repositories import (
     SQLiteMutationJournalRepository,
+)
+from commerce_ops.infrastructure.system import (
+    EvidenceBundleReader,
+    RuntimeBindingProbe,
+    RuntimeHealthSource,
+    SQLiteSystemStateRepository,
+    SQLiteWriteAuthorizationStore,
 )
 
 __all__ = [
@@ -1143,6 +1180,274 @@ def _doctor_text(report: DoctorReport) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# S7-05A ``system enable-writes``（Admin 显式写入授权；只经 Application 服务）
+# ---------------------------------------------------------------------------
+
+_ENABLE_EVENT_PREFIX = "system-enable-writes"
+
+# 前置拒绝（InvalidStateError details.checks）的中文翻译（稳定；未知 token 原样）。
+_REFUSAL_ZH: dict[str, str] = {
+    "binding_fixture_mismatch": "证据指纹与当前绑定不一致",
+    "binding_db_schema_mismatch": "绑定数据库 schema 与当前迁移注册表不一致",
+    "system_schema_not_current": "数据库 schema 未处于当前版本",
+    "database_version_mismatch": "数据库台账版本与迁移注册表不一致",
+    "data_root_layout_unsafe": "数据根受管目录形态异常（缺失/符号链接/占位）",
+    "sqlite_integrity_failed": "SQLite 完整性检查未通过",
+    "foreign_keys_failed": "SQLite 外键检查发现失效引用",
+    "pending_journal_present": "存在遗留 pending 迁移日志",
+    "needs_review_journal_present": "存在 needs_review 迁移日志",
+    "write_lock_not_free": "全局写锁被占用或状态不可判定",
+    "requires_migration_replica_final_report": "报告不是 migration_replica 最终报告",
+    "current_binding_required": "当前绑定缺失",
+    "artifact_manifest_required": "证据 manifest 缺失",
+    "report_blocked": "报告存在阻断项（failed/unknown/missing/stale 非零）",
+    "not_final_pass_candidate": "报告未达到 13 维全通过的最终通过候选",
+    "binding_probe_failed": "当前绑定无法独立生成",
+    "binding_drift": "当前绑定与报告绑定不一致（漂移）",
+    "report_invalid": "报告结构/自哈希校验失败",
+}
+
+# 配置/存储/证据类失败（ConfigurationError / ConflictError）的中文翻译。
+_CONFIG_FAILURE_ZH: dict[str, str] = {
+    "storage_unavailable": "写入授权存储不可用",
+    "corrupt_authorization": "存储的活动授权记录损坏",
+    "duplicate_event_id": "审计事件重复（请更换 event_id 后重试）",
+    "encoding_failed": "审计事件编码失败",
+    "bundle_path_invalid": "证据 bundle 路径无效",
+    "bundle_path_not_absolute": "证据 bundle 必须是绝对路径",
+    "bundle_path_symlink": "证据 bundle 路径含符号链接",
+    "bundle_missing": "证据 bundle 目录不存在",
+    "bundle_unreadable": "证据 bundle 目录不可读",
+    "bundle_not_directory": "证据 bundle 路径不是目录",
+    "report_missing": "final-gate 报告缺失",
+    "report_symlink": "final-gate 报告是符号链接",
+    "report_not_regular": "final-gate 报告不是普通文件",
+    "report_unreadable": "final-gate 报告不可读",
+    "report_too_large": "final-gate 报告超过读取上限",
+    "report_invalid_json": "final-gate 报告 JSON 非法（重复键/非有限数值等）",
+    "report_not_object": "final-gate 报告顶层不是对象",
+    "manifest_missing": "证据 manifest 缺失",
+    "manifest_symlink": "证据 manifest 是符号链接",
+    "manifest_not_regular": "证据 manifest 不是普通文件",
+    "manifest_unreadable": "证据 manifest 不可读",
+    "manifest_too_large": "证据 manifest 超过读取上限",
+    "manifest_invalid_json": "证据 manifest JSON 非法（重复键/非有限数值等）",
+    "manifest_not_object": "证据 manifest 顶层不是对象",
+    "invalid_manifest_path": "证据 manifest 含非法路径条目",
+    "invalid_manifest_sha256": "证据 manifest 含非法哈希条目",
+    "artifact_missing": "证据工件缺失",
+    "artifact_symlink": "证据工件是符号链接",
+    "artifact_not_regular": "证据工件不是普通文件",
+    "artifact_unreadable": "证据工件不可读",
+    "artifact_too_large": "证据工件超过读取上限",
+    "manifest_hash_mismatch": "证据工件内容与 manifest 声明哈希不一致",
+    "origins_unreadable": "origins 目录不可读",
+    "origins_symlink": "origins 目录是符号链接",
+    "origins_not_directory": "origins 路径不是目录",
+    "origins_too_many": "origins 文件过多",
+    "invalid_origin_name": "origins 文件名非法",
+    "invalid_origin_report": "origins 报告结构非法",
+    "origin_id_mismatch": "origins 报告 report_id 与文件名不一致",
+    "origin_missing": "复用出处报告缺失",
+    "origin_symlink": "复用出处报告是符号链接",
+    "origin_not_regular": "复用出处报告不是普通文件",
+    "origin_too_large": "复用出处报告超过读取上限",
+    "release_source_missing": "当前源码发布来源缺失（无法解析 git HEAD/uv.lock）",
+    "lock_file_missing": "依赖锁文件（uv.lock）缺失",
+    "lock_file_invalid": "依赖锁文件（uv.lock）形态非法",
+    "lock_file_unavailable": "依赖锁文件（uv.lock）不可读",
+    "data_root_unavailable": "数据根真实路径不可用",
+    "registry_version_mismatch": "迁移注册表与软件版本不一致",
+    "not_absolute": "路径参数必须是绝对路径",
+}
+
+_SCHEMA_STATUS_ZH: dict[str, str] = {
+    "not_initialized": "数据根尚未初始化",
+    "missing_database": "数据库文件缺失",
+    "behind": "数据库 schema 落后于注册表（需显式迁移）",
+    "unreadable": "数据库文件不可读或无法识别",
+}
+
+
+def _parse_occurred_at(value: str | None) -> _dt.datetime:
+    """可选 occurred_at：ISO-8601 → UTC aware；缺省当前 UTC；naive/非法拒绝。"""
+    if value is None or not value.strip():
+        return _dt.datetime.now(_dt.timezone.utc)
+    try:
+        parsed = _dt.datetime.fromisoformat(value.strip())
+    except (TypeError, ValueError):
+        raise ConfigurationError(
+            "occurred_at 必须是合法 ISO-8601 时间",
+            details={"field": "occurred_at", "reason": "invalid_occurred_at"},
+        ) from None
+    if parsed.tzinfo is None:
+        raise ConfigurationError(
+            "occurred_at 必须带时区（不允许 naive 时间）",
+            details={"field": "occurred_at", "reason": "naive_occurred_at"},
+        ) from None
+    return parsed.astimezone(_dt.timezone.utc)
+
+
+def _event_id_default(occurred_at: _dt.datetime) -> str:
+    """默认唯一审计事件 id（无空白/控制字符）。"""
+    stamp = occurred_at.strftime("%Y%m%dT%H%M%S%f") + "Z"
+    return f"cli-{_ENABLE_EVENT_PREFIX}:{stamp}"
+
+
+def _enable_admin_context(actor: str) -> ExecutionContext:
+    return ExecutionContext(
+        actor=actor,
+        source=Source.CLI,
+        capabilities=capabilities_for_role(Role.ADMIN),
+    )
+
+
+def _error_reason(exc: CommerceOpsError) -> str:
+    details = exc.details
+    if not isinstance(details, dict):
+        return "unavailable"
+    reason = details.get("reason")
+    return reason if isinstance(reason, str) and reason else "unavailable"
+
+
+def _error_details_list(exc: CommerceOpsError) -> tuple[str, ...]:
+    details = exc.details
+    if not isinstance(details, dict):
+        return ()
+    checks = details.get("checks")
+    if isinstance(checks, (tuple, list)):
+        return tuple(str(item) for item in checks if isinstance(item, str))
+    return ()
+
+
+def _zh_reason(reason: str) -> str:
+    """reason token → 中文（未知 token 按前缀映射；绝不回显路径/报告正文/输入值）。"""
+    if reason in _REFUSAL_ZH:
+        return _REFUSAL_ZH[reason]
+    if reason in _CONFIG_FAILURE_ZH:
+        return _CONFIG_FAILURE_ZH[reason]
+    # 复合 token（如 ``binding_drift:source_commit`` / ``report_invalid:self_hash_``
+    # ``mismatch``）按稳定前缀映射；前缀未知时保留原 token（仍是稳定机器码，非输入值）。
+    if ":" in reason:
+        prefix = reason.split(":", 1)[0]
+        if prefix in _REFUSAL_ZH:
+            return _REFUSAL_ZH[prefix]
+    return reason
+
+
+def _enable_error_text(exc: CommerceOpsError) -> str:
+    """enable-writes 受控失败 → 中文 stderr 文本（稳定 token；无路径/正文/repr）。"""
+    reason = _error_reason(exc)
+    if isinstance(exc, InvalidStateError):
+        if reason == "authorization_refused":
+            checks = _error_details_list(exc)
+            if checks:
+                zh = "；".join(_zh_reason(check) for check in checks)
+                return f"写入授权前置核验未通过：{zh}"
+            return "写入授权前置核验未通过。"
+        if reason == "binding_probe_failed":
+            details = exc.details if isinstance(exc.details, dict) else {}
+            probe_reason = details.get("probe_reason")
+            probe_zh = (
+                _zh_reason(str(probe_reason))
+                if isinstance(probe_reason, str) and probe_reason
+                else "当前绑定无法独立生成"
+            )
+            return f"写入授权被拒绝：{probe_zh}。"
+        return f"写入授权被拒绝（{_zh_reason(reason)}）。"
+    if exc.code is ErrorCode.CONFLICT:
+        return f"写入授权失败：{_CONFIG_FAILURE_ZH.get(reason, '操作冲突')}。"
+    # ConfigurationError / 其它受控错误
+    zh = _CONFIG_FAILURE_ZH.get(reason)
+    if zh is None:
+        return "写入授权失败：参数或运行环境不符合授权要求。"
+    return f"写入授权失败：{zh}。"
+
+
+def _enable_schema_refusal_text(status: str) -> str:
+    zh = _SCHEMA_STATUS_ZH.get(status, status)
+    return (
+        "写入授权被拒绝：平台仅在 schema 与迁移注册表一致时接受授权"
+        f"（当前状态：{zh}）。"
+    )
+
+
+def _run_enable_writes(namespace: Any) -> int:
+    """``system enable-writes`` 分派：Admin 显式授权（绝不执行生产渠道动作）。
+
+    流程：解析配置 → schema 必须 CURRENT（零写前置）→ 读取受控证据 bundle →
+    构造生产绑定探针 → 经 ``WriteAuthorizationService`` 授权（三方原子提交）→
+    中文结果/错误输出。任何失败都保持原状态（不开放写入）。
+    """
+    try:
+        config = bootstrap.resolve_config(None)
+    except ConfigurationError as exc:
+        sys.stderr.write(_config_error_text(exc) + "\n")
+        return int(ExitCode.CONFIGURATION)
+    occurred_at = _parse_occurred_at(getattr(namespace, "occurred_at", None))
+    event_id = getattr(namespace, "event_id", None)
+    if event_id is None or not str(event_id).strip():
+        event_id = _event_id_default(occurred_at)
+    paths = DataPaths(config)
+    facts = bootstrap.inspect_runtime(config)
+    # schema 非 CURRENT：直接拒绝且零写副作用（不创建数据库文件/审计行）。
+    if facts.schema_status is not bootstrap.SchemaStatus.CURRENT:
+        sys.stderr.write(_enable_schema_refusal_text(facts.schema_status.value) + "\n")
+        return int(ExitCode.ERROR)
+    bundle_dir = str(getattr(namespace, "bundle", "")).strip()
+    source_root = str(getattr(namespace, "source_root", "")).strip()
+    actor = str(getattr(namespace, "actor", "")).strip()
+    reason = str(getattr(namespace, "reason", "")).strip()
+    try:
+        bundle = EvidenceBundleReader().read(bundle_dir)
+        database = SQLiteDatabase(paths.db_path)
+        store = SQLiteWriteAuthorizationStore(database)
+        service = WriteAuthorizationService(
+            system_state_repository=SQLiteSystemStateRepository(database),
+            audit_repository=SQLiteAuditEventRepository(database),
+            active_authorization_repository=store,
+            commit_repository=store,
+            health_source=RuntimeHealthSource(
+                database=database,
+                lock_path=paths.db_path + ".lock",
+                managed_dirs=paths.managed_dirs,
+            ),
+        )
+        probe = RuntimeBindingProbe(
+            repo_root=source_root,
+            config=config,
+            manifest_sha256=bundle.manifest_sha256,
+        )
+        state = service.enable_writes(
+            _enable_admin_context(actor),
+            reason=reason,
+            event_id=str(event_id),
+            occurred_at=occurred_at,
+            bundle=bundle,
+            probe=probe,
+        )
+    except CommerceOpsError as exc:
+        sys.stderr.write(_enable_error_text(exc) + "\n")
+        if exc.code is ErrorCode.CONFIGURATION:
+            return int(ExitCode.CONFIGURATION)
+        return int(ExitCode.ERROR)
+    mode = (
+        "写入已启用（write_enabled）"
+        if state.mode is SystemRuntimeMode.WRITE_ENABLED
+        else "维护只读（maintenance_read_only）"
+    )
+    sys.stdout.write(
+        "写入授权完成（commerce-ops system enable-writes）\n"
+        f"- 运行模式：{mode}\n"
+        f"- 授权人：{actor}\n"
+        f"- 授权原因：{reason}\n"
+        f"- 授权报告哈希：{bundle.report_sha256}\n"
+        "- 证据 bundle 与当前绑定已逐项核验一致；任何漂移会在服务重启时自动降级只读\n"
+    )
+    return int(ExitCode.OK)
+
+
 def _run_cli(command: str, as_json: bool) -> int:
     try:
         config = bootstrap.resolve_config(None)
@@ -1164,25 +1469,27 @@ def _run_cli(command: str, as_json: bool) -> int:
 
 
 def _system_handler(namespace: Any) -> int:
-    """``system`` 叶分派（``status`` / ``doctor``；叶由 argparse required 保证）。"""
+    """``system`` 叶分派（``status`` / ``doctor`` / ``enable-writes``；required 保证）。"""
     leaf = getattr(namespace, "system_leaf", None)
+    if leaf == "enable-writes":
+        return _run_enable_writes(namespace)
     as_json = bool(getattr(namespace, "json", False))
     if leaf == "status":
         return _run_cli(STATUS_COMMAND, as_json)
     if leaf == "doctor":
         return _run_cli(DOCTOR_COMMAND, as_json)
     # 理论不可达（叶 required=True）；防御性 fallback 为用法错误。
-    sys.stderr.write("用法错误：system 需要 status 或 doctor 子命令。\n")
+    sys.stderr.write("用法错误：system 需要 status、doctor 或 enable-writes 子命令。\n")
     return int(ExitCode.USAGE)
 
 
 def _configure_system(parser: Any) -> None:
-    """为 ``system`` 追加 status/doctor 叶（argparse 子 parser；均支持 --json）。"""
+    """为 ``system`` 追加 status/doctor（只读）与 enable-writes（S7-05A 写叶）。"""
     leaves = parser.add_subparsers(
         dest="system_leaf",
         metavar="LEAF",
         title="system 子命令",
-        description="只读平台状态与诊断。",
+        description="平台状态、诊断与写入授权（status / doctor 只读；enable-writes 仅 Admin 显式执行）。",
         required=True,
     )
     status_parser = leaves.add_parser(
@@ -1201,23 +1508,70 @@ def _configure_system(parser: Any) -> None:
     doctor_parser.add_argument(
         "--json", action="store_true", help="以稳定机器 JSON 输出（schema_version=1）。"
     )
+    enable_parser = leaves.add_parser(
+        "enable-writes",
+        help="Admin 显式开放写入（S7-05A：final-gate 证据驱动授权）",
+        description=(
+            "写入授权（S7-05A）CLI Admin 人工动作：复验 migration_replica final-gate"
+            " 报告、当前绑定、证据 bundle 与系统完整性后，把授权记录、"
+            " write_enabled 状态与审计在同一事务原子持久化。不接受任何布尔前置"
+            " 真值；不执行生产渠道动作。"
+        ),
+    )
+    enable_parser.add_argument(
+        "--bundle",
+        metavar="DIR",
+        required=True,
+        help="受控 final-gate 证据 bundle 目录（含报告/manifest/origins；绝对路径）。",
+    )
+    enable_parser.add_argument(
+        "--source-root",
+        metavar="DIR",
+        required=True,
+        help="当前被测源码根（含 .git 与 uv.lock；绝对路径；探针独立派生绑定用）。",
+    )
+    enable_parser.add_argument(
+        "--actor",
+        metavar="ACTOR",
+        required=True,
+        help="授权执行人（审计 actor；显式必填）。",
+    )
+    enable_parser.add_argument(
+        "--reason",
+        metavar="TEXT",
+        required=True,
+        help="授权原因（审计 reason；显式必填）。",
+    )
+    enable_parser.add_argument(
+        "--event-id",
+        metavar="TOKEN",
+        default=None,
+        help="审计事件 id（缺省自动生成唯一 id）。",
+    )
+    enable_parser.add_argument(
+        "--occurred-at",
+        metavar="ISO8601",
+        default=None,
+        help="授权时间（缺省当前 UTC；显式传入便于确定性复现）。",
+    )
 
 
 def register(registrar: Registrar) -> None:
     """把 ``system`` 子树注册进给定 Registrar（供最终 main.py 接线调用）。
 
     幂等性由 Registrar 保证（重复注册同名命令抛 ``DuplicateCommandError``）。
-    本函数不修改任何文件/环境/运行态。
+    本函数不修改任何文件/环境/运行态；``enable-writes`` 只在分派时才解析数据根。
     """
     if not isinstance(registrar, Registrar):
         raise TypeError("registrar must be a Registrar instance")
     registrar.register(
         Command(
             name="system",
-            help="平台只读状态与诊断（status / doctor）",
+            help="平台状态、诊断与写入授权（status / doctor / enable-writes）",
             description=(
-                "只读系统命令组：status 输出平台状态摘要，doctor 按 check id"
-                " 输出只读诊断；均支持 --json 稳定机器 schema。"
+                "system 命令组：status 输出平台状态摘要，doctor 按 check id 输出"
+                " 只读诊断（均支持 --json 稳定机器 schema）；enable-writes 为"
+                " S7-05A Admin 显式写入授权（final-gate 证据驱动，三方原子提交）。"
             ),
             handler=_system_handler,
             configure=_configure_system,

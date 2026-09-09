@@ -239,6 +239,28 @@ draft/approved）**且从未入队任何 occupancy change** 时删除：occupanc
   唯一冲突/并发竞争/损坏行 fail-closed，稳定错误不解析 SQLite 正文、不回显
   值/SQL/路径；不提供 update/delete/重试/重置 UNKNOWN 接口（自动重试禁止）。
 
+版本 17（``create-write-authorization``，S7-05A）在末尾连续追加单行 STRICT
+``write_authorization`` 表（**平台唯一活动写入授权记录**；Application 合同见
+``application.system.write_authorization`` 的 ``ActiveAuthorization`` /
+``WriteAuthorizationService``，S7-05A 冻结）：
+
+- 单行结构（``id`` 固定为 1 且 CHECK 强制）：``report_sha256``（被授权
+  migration_replica final-gate 报告的自哈希，64 位小写十六进制，DB CHECK 强制）、
+  ``binding_json``（报告 ``target.binding`` 的**完整** canonical JSON 文本；
+  Application 层保证对象形状与逐字段哈希，数据库层只保证非空）、
+  ``bundle_dir``（受控证据 bundle 的真实绝对目录定位；读取方在授权时已做
+  符号链接/路径逃逸防护，存储值不在任何公开输出出现）、
+  ``bundle_manifest_sha256``（证据 manifest 的 canonical 哈希，64 位小写十六
+  进制；启动复验以它重新核对 bundle 是否被改写）、``authorized_by`` /
+  ``authorized_at`` / ``reason``（授权 actor / 定宽 UTC 时间 / 非空原因）。
+  授权历史由 ``audit_events`` 保留，本表只保存当前**唯一**活动授权。
+- 行写入**只经** S7-05A 授权 Repository 在同一事务内与 ``system_state`` +
+  ``audit_events`` 原子提交（授权成功 = 三者同事务；失败整体回滚，绝不留下
+  有状态无授权或已授权无状态的半态）；普通 Repository 无 update/delete 入口。
+- 旧数据库升级到版本 17 后本表**无行**：不存在活动授权时系统保持
+  ``MAINTENANCE_READ_ONLY``，绝不因升级自动变可写（与 S1-05A ``system_state``
+  缺行默认只读一致）。
+
 版本一经发布**永不改写**（名称/SQL/checksum 稳定）；后续 V2 领域表只允许在
 注册表末尾连续追加新版本（Files 侧 schema 不在此处）。
 """
@@ -3496,6 +3518,31 @@ BEGIN
 END
 """
 
+# ---------------------------------------------------------------- 版本 17 DDL（S7-05A）
+
+_WRITE_AUTHORIZATION_DDL = """
+CREATE TABLE write_authorization (
+    -- 单行表：id 固定为 1（平台唯一活动写入授权；历史由 audit_events 保留）。
+    id                     INTEGER PRIMARY KEY NOT NULL
+                           CHECK (id = 1),
+    report_sha256          TEXT NOT NULL
+                           CHECK (length(report_sha256) = 64
+                                  AND report_sha256 NOT GLOB '*[^0-9a-f]*'),
+    binding_json           TEXT NOT NULL
+                           CHECK (binding_json <> ''),
+    bundle_dir             TEXT NOT NULL
+                           CHECK (bundle_dir <> ''),
+    bundle_manifest_sha256 TEXT NOT NULL
+                           CHECK (length(bundle_manifest_sha256) = 64
+                                  AND bundle_manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
+    authorized_by          TEXT NOT NULL
+                           CHECK (authorized_by <> ''),
+    authorized_at          TEXT NOT NULL,
+    reason                 TEXT NOT NULL
+                           CHECK (reason <> '')
+)
+"""
+
 
 # ---------------------------------------------------------------- 注册表
 
@@ -3786,6 +3833,13 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _CHANNEL_MEDIA_UPLOADS_PENDING_ONLY_INSERT_DDL,
             _CHANNEL_MEDIA_UPLOADS_NO_DELETE_DDL,
             _CHANNEL_MEDIA_UPLOADS_SETTLE_ONLY_UPDATE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=17,
+        name="create-write-authorization",
+        statements=(
+            _WRITE_AUTHORIZATION_DDL,
         ),
     ),
 )
