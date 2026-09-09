@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-09-v2-s7-04c-real-apply-scope",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-04c-real-apply-scope",
+  "objective": "修复 S7-04 真实批量 apply 的最后作用域缺陷：ProductV1MigrationApplyService._convert_all 当前把 OfflineMigrationRequest 的整树 field_rules、supplementary_rules、media_metadata 传给每个商品，导致统一 dry-run 23/23 ready 但真实 apply 在目标零写时返回 blocked。应在底层批量服务完成全树声明覆盖校验后，按每个 SourceProductSnapshot 的 attributes legacy_key 与 media SHA 确定性收敛 ConversionRequest；多商品异构数据必须真实 completed，单商品真正未知规则/媒体仍保持 blocked/fail-closed。不得改变运行模式、guard、事务、run identity、生产写门禁或统一 CLI 错误面。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/apply_service.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_service.py",
+    "commerce-ops/tests/test_cli_backup_restore_migration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/conversion.py",
+    "commerce-ops/src/commerce_ops/application/migration/unified/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "product-core/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_cli_backup_restore_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "新增使用真实 ProductV1MigrationApplyService/真实临时目标栈的两个商品异构属性和异构媒体回归，证明 execute completed、completed_products=2，不能只测 fake executor 或 dry-run。",
+    "整树 field/supplementary 规则 legacy_key 与 media metadata SHA 必须先对所有 READY snapshots 求并验证；任何全树外声明保持稳定 blocked/fail-closed，不得因逐商品筛选静默消失。",
+    "每个 ConversionRequest 只接收当前 snapshot 实际存在的 field_rules、supplementary_rules、media_metadata，顺序确定；直接单商品未知规则产生 attribute_value_missing、未知媒体产生 media_evidence_unknown_file 的既有语义不变。",
+    "不读取正式运行态、不联网、不修改生产写门禁；提交一笔 allowlist commit。"
+  ]
+}
