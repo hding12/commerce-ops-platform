@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-09-v2-s7-01ag2-release-wrapper-repair",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-01ag2-release-wrapper-repair",
+  "objective": "修复真实可迁移 release 验收发现的两个阻断：build-release.sh 文件模式不可执行；wrapper 使用 python -m commerce_ops.cli.main 导致包级预导入后模块重复加载、Registrar isinstance 失败。扩大真实 CLI 冒烟，确保移动前后完整命令树可用。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "deploy/commerce-ops/build-release.sh",
+    "commerce-ops/tests/test_release_builder.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "commerce-ops/tests/test_cli_deploy.py",
+    "commerce-ops/tests/test_deploy_assets.py",
+    "deploy/commerce-ops/install.sh",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_release_builder.py",
+    "bash -n deploy/commerce-ops/build-release.sh",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "build-release.sh 在 Git 中为 executable；直接 deploy/commerce-ops/build-release.sh --help 可运行，不依赖 bash 显式调用。",
+    "位置无关 wrapper 不再使用 python -m commerce_ops.cli.main；只导入一次 canonical commerce_ops.cli.main 模块并调用 main，保持 argv/exit code，且不内嵌构建机路径。",
+    "构建脚本原子 rename 后的真实冒烟至少执行 --version 与 --help，两者必须 exit 0、stdout 非空、stderr 无 RuntimeWarning/Traceback；任一失败删除输出并非零退出。",
+    "测试 fake python 能真实区分 --version/--help，并覆盖旧 python -m 入口不存在、移动后两命令都可用；不联网、不读取运行态。提交一笔 allowlist commit。"
+  ]
+}
