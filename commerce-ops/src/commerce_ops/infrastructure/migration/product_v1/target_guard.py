@@ -20,7 +20,14 @@
   完全一致；数据库其它行、权威/暂存 Revision、media Blob、staging 全部属于该
   run 的期望集合（SKU 归属按 ``product_key → product_id`` 精确配对校验；
   migration 11 SKU 开户台账三表只允许每个 run assignment 恰一组自动开户行，
-  逐字段冻结）；
+  逐字段冻结）。migration 9/10 媒体表按 run 派生语义校验：
+  ``media_mutations`` 始终零行；``media_asset_facts`` /
+  ``product_gallery_assets`` 只接受本 run Gallery seed（S7-04f）派生行——
+  每条关联 ``(product_key, sha256)`` 必须属于 expectation 对应商品的
+  ``media_blob_sha256`` 且引用存在的事实，每个事实必须被合法关联引用，
+  pending/needs_review 商品允许崩溃恢复的合法子集；**completed** 商品的关联
+  必须精确覆盖其期望媒体 SHA 集，缺覆盖一律 fail-closed（正式组合始终注入
+  Gallery；无 seed 内容的旧目标应重新迁移，见 ``_require_matching_media_rows``）；
   ``staging/intake`` 同样只允许为空（不得与交互入库运行态混用）。
 
 拒绝（稳定 ``CommerceOpsError``，details.reason 区分；公开错误不含路径/正文）：
@@ -30,6 +37,11 @@
 - 数据库含未知表、schema 版本与当前注册表不一致、business 行不属于该 run 的
   mutation/revision/product/media/audit 集合 → ``unknown_target_content`` /
   ``schema_mismatch`` / ``unknown_rows``。
+- migration 9/10 媒体表（``media_asset_facts`` / ``product_gallery_assets`` /
+  ``media_mutations``）：NEW_EMPTY 必须三表零行（无 run 即无 Gallery seed）；
+  MATCHING_RUN 只接受 run Gallery seed 派生行——不属于 run 的 Gallery 关联/
+  额外或 dangling 事实、``media_mutations`` 行、completed 商品缺覆盖 →
+  ``unknown_rows``（关联缺全局事实的孤儿行 → ``corrupt_target``）。
 - migration 11-13 运营域行（库存/成本/再分配/占用/渠道运营表；含 SKU 开户台账
   的缺失、额外、重复或字段漂移）与 migration 16 账号级渠道媒体上传运行态
   （``channel_media_uploads``）→ ``unknown_target_content``；migration 14
@@ -131,9 +143,10 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
 #: schema_migrations 之外的期望业务表（迁移 1..17 完整固定词表，与当前权威
 #: migration 结果精确一致）：migration 7 的 ``intake_sessions``、migration 8
 #: 的三张初始主图表（``product_initial_hero_intents`` / ``hero_versions`` /
-#: ``hero_version_bindings``）、migration 9/10 的三张交互媒体表
+#: ``hero_version_bindings``）、migration 9/10 的三张媒体表
 #: （``media_asset_facts`` / ``product_gallery_assets`` /
-#: ``media_mutations``）属交互入库/媒体编辑运行态；migration 11-13 新增的
+#: ``media_mutations``；NEW_EMPTY 三表零行，MATCHING_RUN 只接受 run Gallery
+#: seed 派生行，见 ``_MEDIA_INTERACTIVE_TABLES``）、migration 11-13 新增的
 #: S5 库存/成本/分配与 S6 渠道运营业务域表、migration 16 新增的账号级渠道
 #: 媒体上传记录（``channel_media_uploads``，S7-01g）见
 #: ``_OPERATIONAL_DOMAIN_TABLES``；migration 14 新增的平台用户账号域
@@ -141,9 +154,11 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
 #: （``write_authorization``，S7-05A enable-writes）见
 #: ``_AUTHORIZATION_DOMAIN_TABLES``。
 #: 它们都可被当前软件识别为合法 schema 表，但不得与离线迁移目标混用（行级
-#: 拒绝 reason 见各检查：交互运行态表零行 → unknown_rows；运营域表零行/归属
-#: 性 → unknown_target_content——SKU 开户台账行在 MATCHING_RUN 允许 run 自行
-#: 派生的部分，其余运营域表两形态均必须零行）。
+#: 拒绝 reason 见各检查：Intake/Hero/交互运行态表零行 → unknown_rows；媒体三表
+#: 只放行 run Gallery seed 派生行（unknown_rows/corrupt_target 语义见
+#: ``_require_matching_media_rows``）；运营域表零行/归属性 →
+#: unknown_target_content——SKU 开户台账行在 MATCHING_RUN 允许 run 自行派生的
+#: 部分，其余运营域表两形态均必须零行）。
 _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
     {
         "schema_migrations",
@@ -196,9 +211,13 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
     }
 )
 
-#: 交互媒体运行态三张表（migration 9/10）：media asset 事实 / product gallery
-#: 显式关联 / media mutation 台账。NEW_EMPTY 与 MATCHING_RUN 均要求零行——媒体
-#: 编辑/入库运行态不得与离线 V1 迁移目标混用。
+#: 媒体三张表（migration 9/10）：media asset 全局事实 / product gallery 显式
+#: 关联 / media mutation 台账。NEW_EMPTY 仍要求**三表零行**（无 run 即无
+#: Gallery seed）；MATCHING_RUN 中 ``media_mutations`` 仍必须零行（离线迁移
+#: run 永不写终态媒体写台账），而 ``media_asset_facts`` /
+#: ``product_gallery_assets`` 允许本 run 的 Gallery seed（S7-04f）派生行——
+#: 逐行归属 + 事实引用完整性 + completed 商品精确覆盖校验（见
+#: ``_require_matching_media_rows``），其余任何行 fail-closed。
 _MEDIA_INTERACTIVE_TABLES: Final[tuple[str, ...]] = (
     "media_asset_facts",
     "product_gallery_assets",
@@ -832,8 +851,9 @@ class MigrationTargetSqliteFilesGuard:
             "hero_versions",
             "hero_version_bindings",
         )
-        # migration 9/10 交互媒体运行态（media asset 事实 / gallery 关联 /
-        # media mutation 台账）：NEW_EMPTY 目标同样三表零行。
+        # migration 9/10 媒体三表（media asset 事实 / gallery 关联 / media
+        # mutation 台账）：NEW_EMPTY 无 run 即无 Gallery seed，同样三表零行
+        # （MATCHING_RUN 的 run 派生行放行规则见 _require_matching_media_rows）。
         empty_tables = empty_tables + _MEDIA_INTERACTIVE_TABLES
         for table in empty_tables:
             row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
@@ -889,8 +909,20 @@ class MigrationTargetSqliteFilesGuard:
         self._require_no_intake_rows(conn)
         # MATCHING_RUN 续跑目标同样零初始主图行（migration 8 三表）。
         self._require_no_hero_rows(conn)
-        # MATCHING_RUN 续跑目标同样零交互媒体行（migration 9/10 三表）。
-        self._require_no_media_rows(conn)
+        # MATCHING_RUN 媒体三表（migration 9/10）：media_mutations 仍必须零行；
+        # media_asset_facts / product_gallery_assets 只接受本 run Gallery seed
+        # （S7-04f）派生行——逐行归属 + 事实引用完整性 + completed 商品精确覆盖
+        # （completed_keys 取自有证据状态：只对 DB 中已 completed 的商品要求覆盖）。
+        completed_keys = {
+            str(row["product_key"])
+            for row in conn.execute(
+                "SELECT product_key, status FROM migration_product_evidence"
+                " WHERE run_id = ?",
+                (expectation.run.run_id,),
+            )
+            if str(row["status"]) == "completed"
+        }
+        self._require_matching_media_rows(conn, expected_by_key, completed_keys)
         # migration 11 SKU 开户台账行（balances/movements/operations）由 run 的
         # assignment SKU 派生：逐行归属校验（本方法在 _require_sku_rows 之后调用，
         # sku_assignments 已确认全部属于 run），不能归属的台账行 →
@@ -917,14 +949,89 @@ class MigrationTargetSqliteFilesGuard:
             "initial hero rows must not mix with an offline migration target",
         )
 
-    def _require_no_media_rows(self, conn: sqlite3.Connection) -> None:
-        """交互媒体三表（migration 9/10）必须零行：media asset 事实 / gallery 关联 /
-        media mutation 台账属交互媒体编辑/入库运行态，不得与离线迁移目标混用。"""
-        self._require_zero_rows(
-            conn,
-            _MEDIA_INTERACTIVE_TABLES,
-            "media rows must not mix with an offline migration target",
-        )
+    def _require_matching_media_rows(
+        self,
+        conn: sqlite3.Connection,
+        expected_by_key: dict[str, ExpectedProductApply],
+        completed_keys: set[str],
+    ) -> None:
+        """MATCHING_RUN：migration 9/10 媒体三表按本 run 派生集合归属校验。
+
+        S7-04f 起 V1 离线迁移 Apply 在 Product Apply 完成后、item evidence
+        完成前，把该商品全部计划媒体确定性登记为 Product Gallery 素材：每个
+        期望内容 SHA 一条 ``product_gallery_assets`` 关联（对应
+        ``media_asset_facts`` 全局事实在同一事务内先写；跨商品同 SHA 复用一份
+        事实），**永不写 ``media_mutations``**。续跑目标上这些行是 run 自己的
+        派生行，不再按零行拒绝；只读校验：
+
+        - ``media_mutations`` 必须始终零行（交互媒体写终态台账；离线迁移 run
+          永不写）→ ``unknown_rows``；
+        - 每条 ``product_gallery_assets`` 关联必须可归属：``product_key`` 属于
+          期望商品且 ``sha256`` 属于该商品 ``media_blob_sha256``（额外 SHA /
+          错商品关联 → ``unknown_rows``）；该 sha 的 ``media_asset_facts`` 全局
+          事实必须存在（缺失 = 孤儿关联/损坏 → ``corrupt_target``）；
+        - 每个 ``media_asset_facts.sha256`` 必须被至少一条合法 Gallery 关联引用
+          （seed 先写事实再写关联；dangling/额外事实 → ``unknown_rows``）；
+        - 崩溃恢复：pending / needs_review 商品的关联允许期望 SHA 集的**合法
+          子集**（seed 逐素材独立事务登记，中途崩溃可留下部分行，续跑对账补齐
+          seed 后收敛）；**completed** 商品的关联必须**精确覆盖**该商品期望媒体
+          SHA 集（任何缺失 → ``unknown_rows`` fail-closed，绝不把不完整 seed
+          当作 completed 放行）。覆盖要求对每个 completed 商品**无条件**生效：
+          正式组合始终注入 ``ProductGalleryRepository``（seed 与 evidence 完成同
+          属一次 Apply，completed 即已 full seed）；无 seed 内容的 completed 目标
+          一律 fail-closed，不兼容旧临时目标（应重新迁移），也不允许整表删除后
+          绕过（任何局部/零行 content 都不得漏检）。
+        """
+        expected_shas_by_key = {
+            key: frozenset(product.media_blob_sha256)
+            for key, product in expected_by_key.items()
+        }
+        count = conn.execute("SELECT count(*) FROM media_mutations").fetchone()
+        if int(count[0]) != 0:
+            _conflict(
+                reason=R_UNKNOWN_ROWS,
+                message="media mutation rows must not mix with an offline migration target",
+            )
+        fact_rows = conn.execute("SELECT sha256 FROM media_asset_facts").fetchall()
+        fact_shas = {str(row["sha256"]) for row in fact_rows}
+        association_rows = conn.execute(
+            "SELECT product_key, sha256 FROM product_gallery_assets"
+        ).fetchall()
+        associated_by_key: dict[str, set[str]] = {}
+        for row in association_rows:
+            product_key = str(row["product_key"])
+            sha256 = str(row["sha256"])
+            expected_shas = expected_shas_by_key.get(product_key)
+            if expected_shas is None or sha256 not in expected_shas:
+                _conflict(
+                    reason=R_UNKNOWN_ROWS,
+                    message="a gallery association row is not part of this run",
+                )
+            if sha256 not in fact_shas:
+                _configuration(
+                    reason=R_CORRUPT_TARGET,
+                    message="a gallery association lacks its media asset fact",
+                )
+            associated_by_key.setdefault(product_key, set()).add(sha256)
+        referenced_shas: set[str] = set()
+        for shas in associated_by_key.values():
+            referenced_shas.update(shas)
+        for sha256 in fact_shas:
+            if sha256 not in referenced_shas:
+                _conflict(
+                    reason=R_UNKNOWN_ROWS,
+                    message="a media asset fact is not part of this run",
+                )
+        # completed 商品必须精确覆盖期望媒体 SHA 集（额外关联已在上面拒绝，故
+        # “覆盖”等价于集合相等）；pending/needs_review 商品不在此列（合法子集）。
+        for key, expected_shas in expected_shas_by_key.items():
+            if key not in completed_keys:
+                continue
+            if not expected_shas <= associated_by_key.get(key, set()):
+                _conflict(
+                    reason=R_UNKNOWN_ROWS,
+                    message="a completed product's gallery rows do not cover its expected media",
+                )
 
     def _require_zero_operational_domain_rows(self, conn: sqlite3.Connection) -> None:
         """NEW_EMPTY：migration 11-13 全部运营域表（含 SKU 开户台账三表）与

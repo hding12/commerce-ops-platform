@@ -29,6 +29,7 @@ from commerce_ops.application.system import SystemRuntimeMode
 # 复用服务测试的合成 fixture 与真实栈构建器（同一 tests 目录）。
 from test_product_v1_migration_apply_service import (
     Stack,
+    _count,
     _db_counts,
     _make_stack,
     _rows,
@@ -97,10 +98,23 @@ class TestEndToEnd:
         )
 
     def test_completed_run_zero_write_replay_keeps_timestamps(self, stack: Stack) -> None:
+        """S7-04f Gallery seed 目标幂等复跑：已完成迁移目标（media_asset_facts /
+        product_gallery_assets 由 run 自身 seed 写入——正式组合始终注入 Gallery）
+        第二次 execute 必须被 guard 判 MATCHING_RUN 并走零写 already_migrated。
+        回归：guard 此前对任何 gallery 行误判 unknown_rows，导致 seed 后的
+        completed 目标无法复跑。"""
+        from test_product_v1_migration_apply_service import _seeded_service
+
         write_legacy_product(stack.source, "chal-azul-001")
         request = migration_request(stack.source, stack.target_path, ("chal-azul-001",))
-        first = stack.service().execute(request)
+        service, _gallery = _seeded_service(stack)
+        first = service.execute(request)
         assert first.status == MigrationApplyStatus.COMPLETED
+        # Gallery seed 已写：每个迁移媒体一个全局事实 + 一条 Product 关联；
+        # media_mutations 永不写。
+        assert _count(stack.database, "media_asset_facts") == 3
+        assert _count(stack.database, "product_gallery_assets") == 3
+        assert _count(stack.database, "media_mutations") == 0
         run_before = stack.evidence.get_run(first.run_id)
         items_before = stack.evidence.list_items(first.run_id)
         journal_before = _rows(
@@ -109,9 +123,9 @@ class TestEndToEnd:
         )
         db_before = _db_counts(stack)
         files_before = _tree_digest(Path(stack.paths.real_data_root))
-        replay = stack.service().execute(request)
+        replay = service.execute(request)
         assert replay.status == MigrationApplyStatus.ALREADY_MIGRATED
-        # evidence/journal 时间戳与 DB 计数零变化（同内容重放不重写）。
+        # evidence/journal 时间戳、DB 计数、文件树与 Gallery 行全部零变化。
         run_after = stack.evidence.get_run(first.run_id)
         items_after = stack.evidence.list_items(first.run_id)
         assert run_after == run_before
@@ -121,6 +135,8 @@ class TestEndToEnd:
             "SELECT status, created_at, updated_at, completed_at FROM mutation_journal",
         ) == journal_before
         assert _db_counts(stack) == db_before
+        assert _count(stack.database, "media_asset_facts") == 3
+        assert _count(stack.database, "product_gallery_assets") == 3
         assert _tree_digest(Path(stack.paths.real_data_root)) == files_before
 
     def test_non_empty_unknown_target_rejected_zero_write_end_to_end(self, stack: Stack) -> None:
@@ -151,6 +167,12 @@ class TestEndToEnd:
         assert _db_counts(stack)[0] == 3  # 2 正常 + 1 stray，未被触碰
 
     def test_blocked_conversion_end_to_end_zero_target_write(self, stack: Stack) -> None:
+        """blocked 转换端到端零目标写（S7-04c 整树 metadata 门禁后的 fixture 语义）：
+        四个媒体路径都写同一字节内容 → 单一内容 SHA；mapping 显式声明与该实际 SHA
+        一致的一条事实（png,1200×1600），使声明的 metadata 落在源树内、到达转换层
+        blocked 分支（不触发 media_metadata_out_of_tree），目标 Files/SQLite 零写。"""
+        from commerce_ops.application.migration.product_v1 import MediaMetadataFact
+
         pdir = stack.source / "chal-azul-001"
         from test_product_v1_migration_apply_service import _legacy_doc
         import json as _json
@@ -165,8 +187,19 @@ class TestEndToEnd:
             path = pdir / "media" / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"media-bytes")
+        media_bytes = b"media-bytes"
+        content_sha = _sha256(media_bytes)
+        mapping = {
+            "media_metadata": (
+                MediaMetadataFact(
+                    sha256=content_sha, image_format="png", width=1200, height=1600
+                ),
+            )
+        }
         result = stack.service().execute(
-            migration_request(stack.source, stack.target_path, ("chal-azul-001",))
+            migration_request(
+                stack.source, stack.target_path, ("chal-azul-001",), **mapping
+            )
         )
         assert result.status == MigrationApplyStatus.BLOCKED
         assert not os.path.exists(stack.paths.real_data_root)

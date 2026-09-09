@@ -9,6 +9,10 @@ COMMERCE_OPS_SECRETS_ROOT）；不读取正式运行态。覆盖：
 - DB 未知表 / schema 版本漂移 / business 行无 run evidence → 拒绝；
 - 单 run 且与期望 identity（run_id/三指纹/product_count/逐商品 key+source+
   conversion+mutation+revision——时间无关）完全一致 → ``matching_run``；
+  MATCHING_RUN 只放行 run 自身 Gallery seed（S7-04f）派生媒体行——关联必须属于
+  对应商品期望媒体且引用存在的事实、事实必须被合法关联引用、completed 商品必须
+  精确覆盖期望 SHA 集（pending/needs_review 允许合法子集，media_mutations 始终
+  零行）；
 - identity/items 冲突、多 run、损坏证据（SQLiteMigrationEvidenceRepository
   解码失败）→ 稳定冲突/损坏拒绝，零写；
 - media blob 内容与文件名不一致 → ``corrupt_target``；
@@ -62,6 +66,12 @@ def _sha(token: str, length: int = 64) -> str:
     """从 token 派生确定性 hex（只用于合成测试值）。"""
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     return (digest * 3)[:length]
+
+
+def _sorted_shas(*tokens: str) -> tuple[str, ...]:
+    """从 tokens 派生确定性且严格升序的 64 位 hex 集合（期望 media_blob_sha256
+    要求唯一且严格排序）。"""
+    return tuple(sorted({_sha(token) for token in tokens}))
 
 
 def _expectation(
@@ -249,6 +259,128 @@ def _seed_media_family(db: SQLiteDatabase, kind: str) -> None:
         conn.close()
 
 
+def _seed_gallery_rows(
+    database: SQLiteDatabase,
+    *,
+    product_key: str,
+    shas: tuple[str, ...],
+    with_facts: bool = True,
+) -> None:
+    """登记某商品的 Gallery seed 行（facts + associations；与 S7-04f 迁移 seed
+    同形写路径，guard 只按归属/引用/覆盖判定、不校验事实字段）。
+
+    FK 关闭的裸连接允许 ``with_facts=False`` 受控构造孤儿关联（无全局事实）。
+    """
+    conn = sqlite3.connect(database.path, autocommit=True)
+    try:
+        for index, sha in enumerate(shas):
+            if with_facts:
+                conn.execute(
+                    "INSERT INTO media_asset_facts (sha256, image_format, width,"
+                    " height, byte_size, created_at) VALUES (?, 'png', 800, 800, 1, ?)",
+                    (sha, _TS),
+                )
+            conn.execute(
+                "INSERT INTO product_gallery_assets (product_key, sha256, basename,"
+                " created_by, created_at) VALUES (?, ?, ?, 'migration-bot', ?)",
+                (product_key, sha, f"gallery-{index}.png", _TS),
+            )
+    finally:
+        conn.close()
+
+
+def _seed_gallery_facts_only(database: SQLiteDatabase, shas: tuple[str, ...]) -> None:
+    """只登记全局事实（无任何 Gallery 关联引用 → dangling fact 受控构造）。"""
+    conn = sqlite3.connect(database.path, autocommit=True)
+    try:
+        for sha in shas:
+            conn.execute(
+                "INSERT INTO media_asset_facts (sha256, image_format, width,"
+                " height, byte_size, created_at) VALUES (?, 'png', 800, 800, 1, ?)",
+                (sha, _TS),
+            )
+    finally:
+        conn.close()
+
+
+def _mark_items_completed(
+    database: SQLiteDatabase, expectation: TargetExpectation, keys: tuple[str, ...]
+) -> None:
+    """把若干期望商品 evidence 转 completed（run 保持 pending；同真实流 seed 在
+    evidence 完成前写入，guard 测试先 seed 后 mark 顺序无关）。"""
+    from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+    repo = SQLiteMigrationEvidenceRepository(database)
+    by_key = {product.product_key: product for product in expectation.products}
+    for index, key in enumerate(keys, start=1):
+        product = by_key[key]
+        repo.mark_item_completed(
+            expectation.run.run_id,
+            key,
+            product_number=index,
+            product_sha256=product.product_sha256,
+            media_manifest_sha256=product.media_manifest_sha256,
+            sku_allocation_sha256=_sha("skualloc-" + key),
+            completed_at=_T0 + dt.timedelta(seconds=index),
+        )
+
+
+def _two_product_media_expectation(
+    first_shas: tuple[str, ...] = (),
+    second_shas: tuple[str, ...] = (),
+) -> TargetExpectation:
+    """两个期望商品（001/002），可逐商品指定期望媒体 SHA。"""
+    run = MigrationRunIntent(
+        run_id="run-media-0001",
+        source_inventory_sha256=_sha("inv-media"),
+        source_facts_sha256=_sha("facts-media"),
+        conversion_plan_sha256=_sha("plan-media"),
+        product_count=2,
+        created_at=_T0,
+    )
+    items: list[MigrationProductEvidence] = []
+    products: list[ExpectedProductApply] = []
+    for index, (key, pid, shas) in enumerate(
+        (
+            ("chal-azul-001", "pid-001", first_shas),
+            ("chal-azul-002", "pid-002", second_shas),
+        ),
+        start=1,
+    ):
+        item = MigrationProductEvidence(
+            run_id=run.run_id,
+            product_key=key,
+            source_sha256=_sha("source-" + key),
+            conversion_sha256=_sha("conversion-" + key),
+            mutation_id=_sha("mutation-" + key),
+            revision_id=_sha("revision-" + key),
+            created_at=_T0,
+        )
+        items.append(item)
+        products.append(
+            ExpectedProductApply(
+                product_key=key,
+                product_id=pid,
+                product_type_key="chal",
+                mutation_id=item.mutation_id,
+                revision_id=item.revision_id,
+                source_sha256=item.source_sha256,
+                conversion_sha256=item.conversion_sha256,
+                payload_ref=f"stage-payload-media-{index}",
+                product_sha256=_sha("product-" + key),
+                media_manifest_sha256=_sha("manifest-" + key),
+                sku_category_code="CHA",
+                media_blob_sha256=shas,
+            )
+        )
+    return TargetExpectation(
+        run=run,
+        target_data_root=_CURRENT_TARGET_ROOT,
+        items=tuple(items),
+        products=tuple(products),
+    )
+
+
 class TestNewEmptyTargets:
     def test_missing_target_is_new_empty(self, tmp_path: Path, monkeypatch) -> None:
         paths, database = _create_target(tmp_path, monkeypatch)
@@ -395,12 +527,12 @@ class TestUnknownDatabaseContent:
     def test_media_row_without_run_rejected(
         self, tmp_path: Path, monkeypatch, kind: str
     ) -> None:
-        """NEW_EMPTY：migration 9/10 三张交互媒体表存在任何行 → unknown_rows。
+        """NEW_EMPTY：migration 9/10 媒体三表存在任何行 → unknown_rows。
 
-        离线迁移目标对三张新表同样要求零行（media asset 事实 / gallery 关联 /
-        media mutation 台账属交互媒体编辑/入库运行态，不与离线迁移目标混用）。
-        当前完整 schema（迁移 1..17）被 guard 认识，不再误报 schema_mismatch，
-        而由行级 zero-row 门禁稳定拒绝。
+        NEW_EMPTY 无 run 即无 Gallery seed：media asset 事实 / gallery 关联 /
+        media mutation 台账三表都必须零行（run 派生行只可能在 MATCHING_RUN 出现，
+        见 TestMatchingRunGallerySeed）。当前完整 schema（迁移 1..17）被 guard
+        认识，不再误报 schema_mismatch，而由行级 zero-row 门禁稳定拒绝。
         """
         paths, database = self._prepared(tmp_path, monkeypatch)
         _seed_media_family(database, kind)
@@ -506,11 +638,14 @@ class TestMatchingRun:
     def test_matching_run_with_media_rows_rejected(
         self, tmp_path: Path, monkeypatch, kind: str
     ) -> None:
-        """MATCHING_RUN：单 run 目标混入 migration 9/10 交互媒体行 → unknown_rows。
+        """MATCHING_RUN：run 期望之外的媒体行 → unknown_rows。
 
-        续跑目标对三张新表同样要求零行：离线迁移目标不得携带任何 media asset
-        事实/gallery 关联/media mutation 台账，即使该 run 的 evidence 完全匹配
-        也必须拒绝。
+        S7-04f 起 run 自身 Gallery seed 写 media_asset_facts /
+        product_gallery_assets（MATCHING_RUN 只放行属于 expectation 对应商品
+        media_blob_sha256 的关联与引用合法的事实；正例见
+        TestMatchingRunGallerySeed）。这里种子落在 run 之外：facts（无任何关联
+        引用的 dangling）、gallery（未知商品 cal-0001）、mutations（media_mutations
+        始终零行）——即使该 run 的 evidence 完全匹配也必须拒绝。
         """
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
@@ -591,6 +726,198 @@ class TestMatchingRun:
         with pytest.raises(CommerceOpsError) as exc:
             _guard(paths, database).inspect(expectation)
         assert exc.value.details["reason"] in ("unknown_target_content", "corrupt_target")
+
+
+class TestMatchingRunGallerySeed:
+    """MATCHING_RUN：run 自身 Gallery seed（S7-04f）派生行的只读归属/覆盖。
+
+    ``media_asset_facts`` / ``product_gallery_assets`` 允许属于本 run 期望媒体的
+    行（关联 ``(product_key, sha256)`` 必须属于对应商品 ``media_blob_sha256``
+    且引用存在的事实；每个事实必须被至少一条合法关联引用）；``media_mutations``
+    始终零行。pending/needs_review 商品允许崩溃恢复的合法子集；**completed** 商品
+    无条件要求精确覆盖其期望 SHA 集（缺覆盖/零行都 fail-closed，不允许整表删除
+    后绕过；seed-less 旧目标应重新迁移）。其它任何形态 fail-closed。
+    """
+
+    def _store_run(self, database: SQLiteDatabase, expectation: TargetExpectation) -> None:
+        from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+        SQLiteMigrationEvidenceRepository(database).create_run(expectation.run, expectation.items)
+
+    def test_completed_product_full_gallery_rows_match(self, tmp_path, monkeypatch) -> None:
+        """正例：completed 商品 Gallery 关联精确覆盖期望媒体 SHA 集 → matching_run。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        shas = _sorted_shas("g1", "g2", "g3")
+        expectation = _expectation(blob_shas=shas)
+        self._store_run(database, expectation)
+        _seed_gallery_rows(database, product_key="chal-azul-001", shas=shas)
+        _mark_items_completed(database, expectation, ("chal-azul-001",))
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    def test_pending_partial_gallery_rows_are_recoverable_subset(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """正例：pending 商品（seed 中途崩溃）允许期望 SHA 集的合法子集。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        shas = _sorted_shas("g1", "g2", "g3")
+        expectation = _expectation(blob_shas=shas)
+        self._store_run(database, expectation)
+        _seed_gallery_rows(database, product_key="chal-azul-001", shas=shas[:2])
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    def test_needs_review_partial_gallery_rows_are_recoverable_subset(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """正例：needs_review 商品（受控冲突/崩溃）允许合法子集。"""
+        from commerce_ops.infrastructure.sqlite import SQLiteMigrationEvidenceRepository
+
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        shas = _sorted_shas("g1", "g2", "g3")
+        expectation = _expectation(blob_shas=shas)
+        self._store_run(database, expectation)
+        repo = SQLiteMigrationEvidenceRepository(database)
+        repo.mark_item_needs_review(
+            expectation.run.run_id,
+            "chal-azul-001",
+            reason="gallery_conflict",
+            at=_T0 + dt.timedelta(seconds=1),
+        )
+        _seed_gallery_rows(database, product_key="chal-azul-001", shas=shas[:1])
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    def test_pending_product_without_gallery_rows_yet_matches(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """正例：pending 商品（seed 前崩溃）零 Gallery 行仍可续跑。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(blob_shas=_sorted_shas("g1", "g2"))
+        self._store_run(database, expectation)
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+
+    def test_completed_product_missing_gallery_association_fail_closed(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """反例：completed 商品缺一条关联（seed 不完整）→ unknown_rows fail-closed。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        shas = _sorted_shas("g1", "g2", "g3")
+        expectation = _expectation(blob_shas=shas)
+        self._store_run(database, expectation)
+        _seed_gallery_rows(database, product_key="chal-azul-001", shas=shas[:2])
+        _mark_items_completed(database, expectation, ("chal-azul-001",))
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_completed_product_without_gallery_rows_fail_closed(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """反例：completed 商品（期望媒体非空）零 Gallery 行 → unknown_rows。
+
+        即使 media_asset_facts / product_gallery_assets 两表整体为空也必须
+        fail-closed（seed-less 旧目标应重新迁移；不允许整表删除后绕过）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation(blob_shas=_sorted_shas("g1", "g2"))
+        self._store_run(database, expectation)
+        _mark_items_completed(database, expectation, ("chal-azul-001",))
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_completed_missing_rows_fail_closed_even_with_other_products_seeded(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """反例：另一 pending 商品的合法 Gallery 行不 rescue 本 completed 商品——
+        completed 商品（期望媒体非空）缺覆盖 → unknown_rows（逐商品独立判定）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        g1, g2 = _sorted_shas("g1", "g2")
+        expectation = _two_product_media_expectation(first_shas=(g1,), second_shas=(g2,))
+        self._store_run(database, expectation)
+        # 001 仍 pending 且已合法 seed；002 completed 但零 Gallery 行。
+        _seed_gallery_rows(database, product_key="chal-azul-001", shas=(g1,))
+        _mark_items_completed(database, expectation, ("chal-azul-002",))
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_extra_association_sha_rejected(self, tmp_path, monkeypatch) -> None:
+        """反例：期望无媒体但目标有关联行（额外 SHA）→ unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        expectation = _expectation()  # media_blob_sha256 = ()
+        self._store_run(database, expectation)
+        _seed_gallery_rows(database, product_key="chal-azul-001", shas=(_sha("g1"),))
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_wrong_product_association_rejected(self, tmp_path, monkeypatch) -> None:
+        """反例：SHA 属于商品 001 的期望媒体却关联到商品 002（错商品关联）。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        g1 = _sha("g1")
+        expectation = _two_product_media_expectation(first_shas=(g1,))
+        self._store_run(database, expectation)
+        _seed_gallery_rows(database, product_key="chal-azul-002", shas=(g1,))
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    @pytest.mark.parametrize("in_expectation", [True, False])
+    def test_dangling_asset_fact_rejected(
+        self, tmp_path, monkeypatch, in_expectation: bool
+    ) -> None:
+        """反例：全局事实无任何合法 Gallery 关联引用（期望媒体内的 dangling /
+        期望媒体之外的额外事实）→ unknown_rows。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        g1 = _sha("g1")
+        expectation = _expectation(blob_shas=(g1,) if in_expectation else ())
+        self._store_run(database, expectation)
+        _seed_gallery_facts_only(database, (g1,))
+        with pytest.raises(ConflictError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "unknown_rows"
+
+    def test_orphan_association_without_fact_rejected(self, tmp_path, monkeypatch) -> None:
+        """反例：关联行属于期望商品/SHA 但缺全局事实（孤儿关联）→ corrupt_target。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        g1 = _sha("g1")
+        expectation = _expectation(blob_shas=(g1,))
+        self._store_run(database, expectation)
+        _seed_gallery_rows(database, product_key="chal-azul-001", shas=(g1,), with_facts=False)
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(expectation)
+        assert exc.value.details["reason"] == "corrupt_target"
+
+    def test_completed_shared_fact_covered_across_products(self, tmp_path, monkeypatch) -> None:
+        """正例：两商品期望同一内容 SHA：一个全局事实 + 每商品一条关联（复用），
+        都 completed 且精确覆盖 → matching_run。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        g1 = _sha("g1")
+        expectation = _two_product_media_expectation(first_shas=(g1,), second_shas=(g1,))
+        self._store_run(database, expectation)
+        _seed_gallery_rows(database, product_key="chal-azul-001", shas=(g1,))
+        _seed_gallery_rows(
+            database, product_key="chal-azul-002", shas=(g1,), with_facts=False
+        )
+        _mark_items_completed(database, expectation, ("chal-azul-001", "chal-azul-002"))
+        inspection = _guard(paths, database).inspect(expectation)
+        assert inspection.verdict == TargetVerdict.MATCHING_RUN
+        assert _count(database, "media_asset_facts") == 1
+        assert _count(database, "product_gallery_assets") == 2
 
 
 class TestTargetRootCorrespondence:
