@@ -1,0 +1,25 @@
+{
+  "task_id": "2026-09-09-v2-s7-05a4-authorization-snapshot-boundary",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-05a4-authorization-snapshot-boundary",
+  "objective": "收紧统一迁移快照测试边界：明确 write_authorization 是迁移完成后 Admin enable-writes 才产生的系统授权元数据，不属于旧业务数据迁移/快照复制面；仍由目标守卫保证迁移目标授权表为空。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/tests/test_unified_migration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/**",
+    "workspace/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src:product-ingest/src:mercado-ops/tool-src/src:paris-ops/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_unified_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只调整统一迁移快照完整性测试的非业务表排除集合与说明，将 write_authorization 与 schema_migrations/audit_events 一样排除于业务数据快照投影。",
+    "不得把 write_authorization 加入迁移复制面，也不得弱化其它业务表全覆盖断言；统一迁移测试全通过。"
+  ]
+}
