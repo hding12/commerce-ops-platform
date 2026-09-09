@@ -1,0 +1,28 @@
+{
+  "task_id": "2026-09-10-v2-s7-04m-paris-dry-run-test",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-10-v2-s7-04m-paris-dry-run-test",
+  "objective": "修正 Paris catalog create allow-raw-payload 测试的过时 MagicMock 基线：显式设置 args.apply=False，并证明 dry-run 绕过 provenance 后返回成功且不构造 PublicApiClient、不读取凭证、不发网络请求。只改测试，不改生产代码。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "paris-ops/tool-src/tests/test_catalog.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "AGENTS.md",
+    "paris-ops/tool-src/src/**",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "cd paris-ops/tool-src && /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q tests/test_catalog.py",
+    "cd paris-ops/tool-src && /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "只修改 test_catalog.py，生产代码和运行态零修改。",
+    "测试显式表达 dry-run，并断言 PublicApiClient 未构造。",
+    "allow-raw-payload 确实绕过 provenance，dry-run 返回 0 且无凭证/网络依赖。",
+    "Paris 全量测试在 Python 3.12 下通过。"
+  ]
+}
