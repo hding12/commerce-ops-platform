@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-09-v2-s7-04f-migration-gallery-seed",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-04f-migration-gallery-seed",
+  "objective": "修复 S7-04 迁移后详情图片内容 404 与素材库为空：product_v1 迁移已写入媒体 Blob 和 Revision 引用，但未把源商品全部媒体事实/商品关联迁入 media_asset_facts 与 product_gallery_assets。为离线迁移 Apply 增加确定性、幂等、可恢复的 Gallery seed；每个迁移媒体均以 mapping media_metadata + 源 basename 形成 ProductGalleryAsset，产品关联完整，双目标业务快照仍一致。不得绕过 Gallery 冲突校验或产生生产 API 写入。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/apply_service.py",
+    "commerce-ops/src/commerce_ops/cli/maintenance_composition.py",
+    "commerce-ops/tests/test_product_v1_migration_apply_service.py",
+    "commerce-ops/tests/test_cli_backup_restore_migration.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/product_v1/conversion.py",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "product-core/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_product_v1_migration_apply_service.py commerce-ops/tests/test_cli_backup_restore_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "真实双商品迁移完成后，每个源媒体 SHA 均存在全局 media_asset_facts 与对应 product_gallery_assets 关联；Gallery query/content 可读取被 Revision 引用的媒体。",
+    "seed 必须确定性、幂等且纳入迁移恢复/完成校验；中途失败不能留下被误报 completed 的半状态，重放可收敛。",
+    "双目标迁移的规范化业务快照保持完全一致；未知 metadata、冲突事实或错产品关联 fail-closed。",
+    "不读取正式运行态、不联网、不修改生产写门禁；提交一笔 allowlist commit。"
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "task_id": "2026-09-09-v2-s7-04e-inventory-sku-overlay",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-04e-inventory-sku-overlay",
+  "objective": "修复 S7-04 迁移后库存页 409：product_v1 转换合同明确不把 internal_sku 写入 Product Revision，SKU 由迁移 Apply 后独立 Registry 分配；当前 Inventory Web 组合却要求 MediaWorkspace variant.internal_sku 与 Registry 严格同集。应在 Application/组合边界按稳定 variant_id 将 Registry 分配安全覆盖到库存页专用 workspace 视图，保留 Product Revision 不生成 SKU 的合同；缺失、重复或跨 Product 映射必须 fail-closed。不得降低 Router 的严格同集校验。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/cli/inventory_composition.py",
+    "commerce-ops/tests/test_cli_bootstrap_inventory.py",
+    "commerce-ops/tests/test_inventory_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "commerce-ops/src/commerce_ops/application/migration/**",
+    "commerce-ops/src/commerce_ops/web/api/inventory.py",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "product-core/**",
+    "workspace/**",
+    "plans/**",
+    "AGENTS.md",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:product-core/tool-src/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_cli_bootstrap_inventory.py commerce-ops/tests/test_inventory_web_composition.py commerce-ops/tests/test_inventory_api.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "真实 SQLite 临时运行时中 Product Revision variant.internal_sku 为空但 Registry 已分配时，库存 workspace API 返回 200，逐 variant 正确对齐 SKU，未开户库存显示 0 语义。",
+    "映射只按稳定 variant_id 与同 product allocation；缺失、重复、额外 assignment 或身份漂移继续 service_result_invalid/fail-closed。",
+    "不得修改 Product Revision、迁移转换合同、Router 严格同集规则、库存余额或生产写门禁。",
+    "不读取正式运行态、不联网；提交一笔 allowlist commit。"
+  ]
+}
