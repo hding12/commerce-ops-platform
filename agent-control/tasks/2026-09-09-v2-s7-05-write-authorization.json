@@ -1,0 +1,49 @@
+{
+  "task_id": "2026-09-09-v2-s7-05-write-authorization",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-09-v2-s7-05-write-authorization",
+  "objective": "实现 S7-05 完整写入授权链路但不执行授权：新增 commerce-ops system enable-writes Admin 命令，严格校验 migration_replica final-gate 报告、当前运行绑定、证据 artifact 与系统完整性；把授权记录、system_state 和审计原子持久化；Web/Worker 每次启动自动复验，任何漂移或证据失效都 fail-closed 降为 MAINTENANCE_READ_ONLY。",
+  "mode": "implementation",
+  "thinking": "max",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/system/**",
+    "commerce-ops/src/commerce_ops/infrastructure/system/**",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py",
+    "commerce-ops/src/commerce_ops/infrastructure/paths.py",
+    "commerce-ops/src/commerce_ops/cli/system.py",
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/src/commerce_ops/cli/worker.py",
+    "commerce-ops/src/commerce_ops/cli/web.py",
+    "commerce-ops/tests/test_write_authorization*.py",
+    "commerce-ops/tests/test_cli_system.py",
+    "commerce-ops/tests/test_cli_bootstrap.py",
+    "commerce-ops/tests/test_cli_worker_run.py",
+    "commerce-ops/tests/test_cli_web_serve.py",
+    "commerce-ops/tests/test_*schema_migration.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "deploy/**",
+    "AGENTS.md",
+    "commerce-ops/src/commerce_ops/application/acceptance/**",
+    "commerce-ops/src/commerce_ops/application/channel/**",
+    "commerce-ops/src/commerce_ops/application/inventory/**",
+    "commerce-ops/src/commerce_ops/web/**",
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/src/commerce_ops/cli/channel_composition.py",
+    "commerce-ops/src/commerce_ops/cli/intake_settings.py",
+    "**/.env",
+    "**/secrets/**"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_write_authorization*.py commerce-ops/tests/test_cli_system.py commerce-ops/tests/test_cli_bootstrap.py commerce-ops/tests/test_cli_worker_run.py commerce-ops/tests/test_cli_web_serve.py commerce-ops/tests/test_final_gate_report.py commerce-ops/tests/test_maintenance_write_gate.py commerce-ops/tests/test_sqlite_write_gate_repository.py commerce-ops/tests/test_*schema_migration.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "system enable-writes 是既有 system 子树叶，只接受 CLI Admin 的显式 actor/reason 与受控 final-gate evidence bundle；不接受调用者传入 migration_complete/schema_current 等布尔真值，不执行任何生产渠道动作。synthetic、缺维度、blocked、未知字段、自哈希/证据篡改、绑定漂移、符号链接/路径逃逸全部稳定拒绝且零模式变化。",
+    "生产绑定必须由确定性 CurrentBindingProbe 或等价真实探针从当前 release/runtime/config/数据根与已归档 S7-04 输入事实独立生成，逐字段满足 acceptance.check_writable_authorization；缺任一来源均 fail-closed，绝不直接信任报告内 binding 冒充当前事实。测试可注入冻结探针，但生产缺省不得 fake。",
+    "新增追加式 schema（若需要）保存单一活动授权：report_sha256、完整 binding、证据 bundle 定位与哈希、授权 actor/time/reason；成功时授权记录 + system_state(write_enabled) + audit 必须在同一 SQLite 事务原子提交，失败或重复 event 冲突不得留下半状态；同一有效授权幂等，漂移后必须重新人工授权。",
+    "每次 open_runtime 后且 Web/Worker 任何业务服务启动前，对 write_enabled 状态自动复验授权报告自哈希、当前 binding、artifact manifest/原报告、SQLite integrity/foreign keys、schema/migration、pending/needs_review、锁与授权记录；有效则保持可写，任一 missing/stale/failed/unknown/漂移则原子降为 MAINTENANCE_READ_ONLY 并审计。服务重启不能绕过，也不能因普通同绑定重启反复要求 Admin。",
+    "首启与迁移/恢复目标仍为 MAINTENANCE_READ_ONLY；旧数据库升级新增 schema 后无授权记录，绝不自动变可写。恢复的历史 write_enabled 但授权/绑定不匹配必须在启动时降级只读。",
+    "CLI/错误输出为中文且不回显绝对路径、报告正文、artifact 内容、凭证或异常 repr；文件读取限长、拒绝符号链接/非普通文件/重复 JSON key/NaN。测试仅使用临时数据根与合成 final report/artifacts，覆盖成功、所有关键拒绝、事务回滚、重启保持、源码/锁/配置/数据根/Schema/artifact 漂移降级；绝不读取正式运行态或执行真实 enable-writes。"
+  ]
+}
