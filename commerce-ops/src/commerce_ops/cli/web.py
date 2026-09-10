@@ -456,7 +456,12 @@ def _default_runner(app: Any, *, host: str, port: int) -> None:
     """
     import uvicorn
 
-    uvicorn.run(app, host=host, port=port)
+    # Uvicorn must not rewrite ``scope["client"]`` from X-Forwarded-For.
+    # The application security gate intentionally trusts only the actual
+    # loopback Caddy peer; trusting forwarded headers here would turn the
+    # public client address into the peer and reject every authenticated
+    # request as ``untrusted_source``.
+    uvicorn.run(app, host=host, port=port, proxy_headers=False)
 
 
 def _default_revalidate(runtime: Any, release_root: str | None = None) -> Any:

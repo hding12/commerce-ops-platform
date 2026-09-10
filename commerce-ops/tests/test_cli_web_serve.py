@@ -1526,6 +1526,7 @@ def test_uvicorn_runner_single_process_lazy_params(
     assert app is not None
     assert kwargs["host"] == cli_web.DEFAULT_HOST
     assert kwargs["port"] == cli_web.DEFAULT_PORT
+    assert kwargs["proxy_headers"] is False
     # 固定单进程：不出现 workers/reload 覆写键（app 实例形态本身禁止多进程）
     assert "workers" not in kwargs
     assert "reload" not in kwargs
