@@ -1595,6 +1595,29 @@ def test_default_bundle_real_object_graph_from_production_settings(tmp_path) -> 
         )
 
 
+def test_intake_default_resolver_uses_service_group_reader(monkeypatch, tmp_path) -> None:
+    """生产 root:service-group 凭证必须由 Web 服务只读面解析。"""
+    from types import SimpleNamespace
+
+    import grp
+
+    from commerce_ops.cli import intake_composition
+    from commerce_ops.infrastructure.credentials import ServiceCredentialReader
+
+    monkeypatch.setattr(grp, "getgrnam", lambda _name: SimpleNamespace(gr_gid=4242))
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(secrets_root=str(tmp_path / "secrets"))
+    )
+    resolver = intake_composition._default_credential_resolver(runtime)  # noqa: SLF001
+
+    assert isinstance(resolver._store, ServiceCredentialReader)  # type: ignore[attr-defined]
+    profile = resolver._store._profile  # type: ignore[attr-defined]
+    assert profile.owner_uid == 0
+    assert profile.group_gid == 4242
+    assert profile.dir_mode == 0o750
+    assert profile.file_mode == 0o640
+
+
 def test_default_settings_with_http_remote_fails_closed() -> None:
     """解析期 HTTP remote → 稳定 configuration_error（不回显 URL），不降级。"""
     from commerce_ops.cli import intake_settings as intake_settings_mod

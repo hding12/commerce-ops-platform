@@ -205,6 +205,33 @@ class _SessionMediaQuery:
         return f"{type(self).__name__}(session-manifest-scoped)"
 
 
+def _default_credential_resolver(runtime: "Runtime") -> object:
+    """构造生产 Web 的服务只读凭证解析器。
+
+    管理员写入的凭证固定为 ``root:commerce-ops``、0750/0640；Web 进程以
+    ``commerce-ops`` 身份运行，只能通过 ``ServiceCredentialReader`` 读取。
+    本地/测试环境没有该系统组时保留私有凭证根语义。
+    """
+    import grp
+
+    from commerce_ops.infrastructure.credentials import (
+        CredentialStore,
+        FileCredentialResolver,
+        ServiceCredentialReader,
+        service_group_profile,
+    )
+
+    try:
+        gid = grp.getgrnam("commerce-ops").gr_gid
+    except KeyError:
+        return FileCredentialResolver(CredentialStore(runtime.config.secrets_root))
+    reader = ServiceCredentialReader(
+        runtime.config.secrets_root,
+        profile=service_group_profile(owner_uid=0, group_gid=gid),
+    )
+    return FileCredentialResolver(reader)
+
+
 def _require_registered_rows(
     registry: Any, rows: tuple[tuple[str, str], ...],
 ) -> None:
@@ -295,14 +322,7 @@ def build_intake_api_services(
     sku_intents = SQLiteProductApplyIntentRepository(runtime.database)
 
     # ---- 统一凭证解析（构造零 IO；key 只在实际模型调用时读取） --------------
-    from commerce_ops.infrastructure.credentials import (
-        CredentialStore,
-        FileCredentialResolver,
-    )
-
-    credential_resolver = FileCredentialResolver(
-        CredentialStore(runtime.config.secrets_root)
-    )
+    credential_resolver = _default_credential_resolver(runtime)
 
     # ---- AI Provider / 编排（transport 缺省真实 urllib；测试注入 fake） ------
     from commerce_ops.application.ai import AiService
