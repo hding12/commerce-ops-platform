@@ -1,33 +1,84 @@
 {% extends "base.html" %}
 
 {% block title %}商品{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/catalog.css" />{% endblock %}
 
 {% block content %}
-  <section class="page-heading">
-    <div>
-      <p class="eyebrow">商品资料</p>
+  <section class="catalog-head">
+    <div class="catalog-head-main">
+      <p class="catalog-kicker">商品资料</p>
       <h1>商品</h1>
-      <p class="muted">共 {{ products|length }} 个商品。选择商品后管理图片或库存。</p>
+      <p class="catalog-lead">共 <strong>{{ total }}</strong> 个商品。</p>
     </div>
-    <a class="button button-primary" href="/intake">录入新商品</a>
+    <div class="catalog-head-actions">
+      {% if intake_url %}
+        <a class="button button-primary" href="{{ intake_url }}">录入新商品</a>
+      {% endif %}
+    </div>
   </section>
 
-  <section class="card-grid" aria-label="商品列表">
-    {% for product in products %}
-      <article class="card">
-        <p class="eyebrow">{{ product.product_type or "未分类" }}</p>
-        <h2>{{ product.name }}</h2>
-        <p class="muted"><code>{{ product.product_key }}</code></p>
+  {% if catalog_error %}
+    <div class="alert alert-error" role="alert">
+      <p>{{ catalog_error }}</p>
+      <p class="alert-hint">可稍后刷新重试；若持续出现，请联系管理员检查商品数据与存储状态。</p>
+    </div>
+  {% elif items %}
+    <section class="catalog-grid" aria-label="商品列表">
+      {% for item in items %}
+        <article class="product-card">
+          <a class="product-cover" href="{{ item.detail_url }}" aria-label="打开商品：{{ item.name }}">
+            {% if item.thumbnail_url %}
+              <img src="{{ item.thumbnail_url }}" alt="{{ item.name }}" loading="lazy"
+                   onerror="this.hidden=true;this.parentElement.classList.add('is-empty')" />
+            {% else %}
+              <span class="cover-placeholder" role="img" aria-label="无可用缩略图">无图</span>
+            {% endif %}
+          </a>
+          <div class="product-card-body">
+            <p class="product-type">{{ item.product_type_key or "未分类" }}</p>
+            <h2 class="product-name">
+              <a href="{{ item.detail_url }}">{{ item.name }}</a>
+            </h2>
+            <p class="product-key mono">{{ item.product_key }}</p>
+            <ul class="product-stats" aria-label="款式与变体数量">
+              <li><span class="stat-label">款式</span><strong>{{ item.style_count }}</strong></li>
+              <li><span class="stat-label">变体</span><strong>{{ item.variant_count }}</strong></li>
+              <li><span class="stat-label">活动变体</span><strong>{{ item.active_variant_count }}</strong></li>
+            </ul>
+            <p class="product-meta">
+              <span class="badge badge-neutral">{{ item.status_label }}</span>
+              <span class="muted">Revision #{{ item.revision_number }}</span>
+            </p>
+            <div class="product-actions">
+              <a class="button button-primary" href="{{ item.detail_url }}">查看商品</a>
+              {% if item.media_url %}
+                <a class="button button-ghost" href="{{ item.media_url }}">管理图片</a>
+              {% endif %}
+              {% if item.inventory_url %}
+                <a class="button button-ghost" href="{{ item.inventory_url }}">库存与成本</a>
+              {% endif %}
+            </div>
+            {% if not item.media_url or not item.inventory_url %}
+              <p class="product-actions-note muted">部分管理入口在当前部署未启用。</p>
+            {% endif %}
+          </div>
+        </article>
+      {% endfor %}
+    </section>
+  {% else %}
+    <section class="catalog-empty card" aria-label="空状态">
+      <h2 class="h-card">暂无商品</h2>
+      <p class="muted">
+        商品库中还没有任何已应用的活动 Revision。请先通过「商品入库」完成录入与 Apply；
+        入库成功后返回的落地页地址即为本列表中的商品详情。
+      </p>
+      {% if intake_url %}
         <div class="button-row">
-          <a class="button button-primary" href="/products/{{ product.product_key }}/media/gallery">管理图片</a>
-          <a class="button button-ghost" href="/products/{{ product.product_key }}/inventory">库存与成本</a>
+          <a class="button button-primary" href="{{ intake_url }}">前往商品入库</a>
         </div>
-      </article>
-    {% else %}
-      <article class="card">
-        <h2>暂无商品</h2>
-        <p class="muted">请先从“商品入库”录入并应用商品。</p>
-      </article>
-    {% endfor %}
-  </section>
+      {% else %}
+        <p class="muted">当前部署未启用商品入库模块，请联系管理员。</p>
+      {% endif %}
+    </section>
+  {% endif %}
 {% endblock %}

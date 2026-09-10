@@ -904,7 +904,7 @@ def test_build_bundle_full_protocol_and_zero_side_effects(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _app_for(bundle: IntakeApiServices):
+def _app_for(bundle: IntakeApiServices, *, product_catalog: Any | None = None):
     return create_app(
         resolve_user_role=FixedUserAccessResolver(
             {"bob": Role.EDITOR, "carol": Role.VIEWER}),
@@ -912,6 +912,7 @@ def _app_for(bundle: IntakeApiServices):
         trusted_proxy_hosts=set(TRUSTED),
         allowed_hosts=set(ALLOWED),
         intake_services=bundle,
+        product_catalog=product_catalog,
     )
 
 
@@ -979,7 +980,7 @@ def test_web_e2e_create_generate_review_apply_and_reopen_persistence(
 
     stack.transport.post_json = posting  # type: ignore[method-assign]
 
-    app = _app_for(bundle)
+    app = _app_for(bundle, product_catalog=stack.runtime.product_catalog_query)
     client = _client(app)
 
     # ---- 创建（multipart：描述 + 2 张合成 PNG） ----------------------------
@@ -1059,6 +1060,15 @@ def test_web_e2e_create_generate_review_apply_and_reopen_persistence(
     product_key = applied["product_key"]
     assert product_key == "calzas-rojas"
     assert applied["product_url"] == f"/products/{product_key}"
+
+    # 真实落地页：入库 Apply 返回的 product_url 可真实打开（同一生产
+    # ``create_app`` 商品目录页面组 + 真实 Runtime 活动 Revision），而不是 404 /
+    # fixture 专属页。
+    product_page = client.get(applied["product_url"])
+    assert product_page.status_code == 200, product_page.text
+    assert "text/html" in product_page.headers["content-type"]
+    assert product_key in product_page.text
+    assert "商品资料" in product_page.text
 
     # 唯一持久化结果 + 真实文件落盘 + Blob 内容寻址（正式身份读回自持久 Session）
     db = stack.runtime.database

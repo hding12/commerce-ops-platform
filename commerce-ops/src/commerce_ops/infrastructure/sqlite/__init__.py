@@ -220,6 +220,8 @@ from .repositories import (
     SQLiteMutationJournalRepository,
     SQLiteRevisionMetadataRepository,
 )
+# S7 商品库修复：product_revisions 之上的活动 Revision 只读查询（商品目录页面）。
+from .product_catalog_repository import SQLiteProductCatalogRepository
 from .sku_repository import SQLiteSkuRegistryRepository
 from .user_repository import SQLiteUserRepository
 from .user_transaction import SQLiteUserTransaction
@@ -229,6 +231,7 @@ __all__ = [
     "SQLiteDatabase",
     "SQLiteMutationJournalRepository",
     "SQLiteRevisionMetadataRepository",
+    "SQLiteProductCatalogRepository",
     "SQLiteMutationUnitOfWork",
     "SQLiteProductApplyIntentRepository",
     "SQLiteMigrationEvidenceRepository",

@@ -1,0 +1,193 @@
+{% extends "base.html" %}
+
+{% block title %}{% if detail %}{{ detail.name }}{% else %}商品{% endif %}{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/catalog.css" />{% endblock %}
+
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <a href="/products">商品</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">{% if detail %}{{ detail.name }}{% else %}{{ product_key }}{% endif %}</span>
+  </nav>
+
+  {% if error %}
+    <section class="card catalog-error" aria-label="错误状态">
+      <h1 class="h-card">无法打开商品</h1>
+      <div class="alert alert-error" role="alert"><p>{{ error }}</p></div>
+      <p class="muted">商品标识：<code>{{ product_key }}</code></p>
+      <div class="button-row">
+        <a class="button button-primary" href="{{ nav_product_list_url or '/products' }}">返回商品列表</a>
+      </div>
+    </section>
+  {% else %}
+    {# ---- 固定商品身份栏：只消费活动 Revision 的安全投影，不显示路径或数据根。 ---- #}
+    <header class="detail-identity" aria-label="商品身份">
+      <div class="identity-cover{% if not detail.thumbnail_url %} is-empty{% endif %}" role="img"
+           aria-label="商品缩略图">
+        {% if detail.thumbnail_url %}
+          <img src="{{ detail.thumbnail_url }}" alt="{{ detail.name }}" loading="lazy"
+               onerror="this.hidden=true;this.parentElement.classList.add('is-empty')" />
+        {% else %}
+          <span class="cover-placeholder">无图</span>
+        {% endif %}
+        <span class="cover-note">仅后台识别</span>
+      </div>
+      <div class="identity-main">
+        <p class="catalog-kicker">商品资料 · 活动版本</p>
+        <h1 class="identity-name">{{ detail.name }}</h1>
+        <p class="identity-key mono">{{ detail.product_key }}</p>
+        <dl class="identity-meta">
+          <div class="meta-cell"><dt>状态</dt><dd>{{ detail.status_label }}</dd></div>
+          <div class="meta-cell"><dt>类型</dt><dd>{{ detail.product_type_key or "未分类" }}</dd></div>
+          <div class="meta-cell"><dt>Revision</dt><dd>#{{ detail.revision_number }} · <span class="mono">{{ detail.revision_id }}</span></dd></div>
+        </dl>
+        <ul class="identity-stats" aria-label="款式与变体统计">
+          <li class="stat-cell"><span class="stat-label">款式</span><strong class="stat-value">{{ detail.style_count }}</strong></li>
+          <li class="stat-cell"><span class="stat-label">变体</span><strong class="stat-value">{{ detail.variant_count }}</strong></li>
+          <li class="stat-cell"><span class="stat-label">活动变体</span><strong class="stat-value">{{ detail.active_variant_count }}</strong></li>
+        </ul>
+      </div>
+    </header>
+
+    <div class="detail-layout">
+      {# ---- 分区导航：与图片 / 库存页面同一信息架构；只渲染真实可用入口 ---- #}
+      <nav class="catalog-side-nav" aria-label="商品详情分区导航">
+        <div class="side-group">
+          <h2 class="side-group-title">商品</h2>
+          <ul class="side-list">
+            <li><a class="side-link is-active" href="#detail-overview" aria-current="page">商品资料</a></li>
+            <li><a class="side-link" href="#detail-styles">款式与变体</a></li>
+          </ul>
+        </div>
+        {% if detail.media_url %}
+        <div class="side-group">
+          <h2 class="side-group-title">图片</h2>
+          <ul class="side-list">
+            <li><a class="side-link" href="{{ detail.media_url }}">素材库</a></li>
+            <li><a class="side-link" href="{{ detail.media_detail_url }}">详情图</a></li>
+            <li><a class="side-link" href="{{ detail.media_hero_url }}">主图版本</a></li>
+          </ul>
+        </div>
+        {% endif %}
+        {% if detail.inventory_url %}
+        <div class="side-group">
+          <h2 class="side-group-title">运营</h2>
+          <ul class="side-list">
+            <li><a class="side-link" href="{{ detail.inventory_url }}">库存与成本</a></li>
+          </ul>
+        </div>
+        {% endif %}
+        {% if detail.media_diagnostics_url %}
+        <div class="side-group">
+          <h2 class="side-group-title">记录</h2>
+          <ul class="side-list">
+            <li><a class="side-link" href="{{ detail.media_diagnostics_url }}">诊断</a></li>
+          </ul>
+        </div>
+        {% endif %}
+      </nav>
+
+      <div class="detail-sections">
+        {# ---- 商品资料：概览事实 + 管理入口 ---- #}
+        <section id="detail-overview" class="section-panel" aria-labelledby="overview-title">
+          <header class="panel-head">
+            <h2 id="overview-title">商品资料</h2>
+            <p class="panel-desc muted">内容来自该商品当前活动 Revision（名称与类型为 es-CL 原文）。</p>
+          </header>
+
+          <div class="overview-grid">
+            <div class="overview-block">
+              <h3 class="block-title">身份</h3>
+              <table class="fact-table">
+                <tbody>
+                  <tr><th scope="row">商品名称</th><td>{{ detail.name }}</td></tr>
+                  <tr><th scope="row">商品标识</th><td class="mono">{{ detail.product_key }}</td></tr>
+                  <tr><th scope="row">状态</th><td>{{ detail.status_label }}</td></tr>
+                  <tr><th scope="row">类型</th><td>{{ detail.product_type_key or "未分类" }}</td></tr>
+                  <tr><th scope="row">活动 Revision</th><td>#{{ detail.revision_number }} · <span class="mono">{{ detail.revision_id }}</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="overview-block">
+              <h3 class="block-title">结构统计</h3>
+              <ul class="stat-list">
+                <li><span class="stat-label">款式</span><strong>{{ detail.style_count }}</strong></li>
+                <li><span class="stat-label">变体</span><strong>{{ detail.variant_count }}</strong></li>
+                <li><span class="stat-label">活动变体</span><strong>{{ detail.active_variant_count }}</strong></li>
+              </ul>
+              <p class="hint muted">活动变体 = 活动款式下的活动变体；归档款式/变体不参与渠道发布。</p>
+            </div>
+          </div>
+
+          <div class="overview-block management-block">
+            <h3 class="block-title">图片与库存管理</h3>
+            <div class="management-actions">
+              {% if detail.media_url %}
+                <a class="button button-primary" href="{{ detail.media_url }}">管理图片（素材库）</a>
+              {% endif %}
+              {% if detail.inventory_url %}
+                <a class="button button-primary" href="{{ detail.inventory_url }}">库存与成本</a>
+              {% endif %}
+            </div>
+            {% if not detail.media_url and not detail.inventory_url %}
+              <p class="hint muted">当前部署未启用图片与库存管理模块，请联系管理员。</p>
+            {% endif %}
+          </div>
+        </section>
+
+        {# ---- 款式与变体：按活动 Revision 权威结构展开 ---- #}
+        <section id="detail-styles" class="section-panel" aria-labelledby="styles-title">
+          <header class="panel-head">
+            <h2 id="styles-title">款式与变体</h2>
+            <p class="panel-desc muted">按商品原顺序展示全部款式与变体（含归档项）。</p>
+          </header>
+
+          {% if detail.styles %}
+            <div class="style-list">
+              {% for style in detail.styles %}
+                <article class="style-card">
+                  <header class="style-head">
+                    <div>
+                      <p class="style-kicker mono">{{ style.style_key }}</p>
+                      <h3 class="style-name">{{ style.name }}</h3>
+                    </div>
+                    <div class="style-facts">
+                      <span class="badge badge-neutral">{{ style.status_label }}</span>
+                      <span class="muted">变体 {{ style.variant_count }}（活动 {{ style.active_variant_count }}）</span>
+                    </div>
+                  </header>
+                  {% if style.variants %}
+                    <table class="variant-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">变体</th>
+                          <th scope="col">维度</th>
+                          <th scope="col">状态</th>
+                          <th scope="col" class="num">详情图</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {% for variant in style.variants %}
+                          <tr>
+                            <td class="mono">{{ variant.variant_key }}</td>
+                            <td>{{ variant.dimensions_label }}</td>
+                            <td>{{ variant.status_label }}</td>
+                            <td class="num">{{ variant.media_count }}</td>
+                          </tr>
+                        {% endfor %}
+                      </tbody>
+                    </table>
+                  {% else %}
+                    <p class="state-line muted">该款式暂无变体。</p>
+                  {% endif %}
+                </article>
+              {% endfor %}
+            </div>
+          {% else %}
+            <p class="state-line muted">该商品当前活动 Revision 中没有任何款式。请到商品入库流程补充结构后重新 Apply。</p>
+          {% endif %}
+        </section>
+      </div>
+    </div>
+  {% endif %}
+{% endblock %}

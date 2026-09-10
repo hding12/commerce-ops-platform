@@ -1,0 +1,293 @@
+"""S7 商品库修复：商品目录列表页与 ``/products/{product_key}`` 落地页。
+
+本 router 只负责把**既有 Application 只读查询服务**（``ProductCatalogQueryService``）
+的权威投影渲染为中文服务端页面；不复制业务规则、不直接操作 Repository / 文件 /
+环境变量、不读数据根、不按 revision 目录名或哈希推断“最新”：
+
+- ``GET /products``：全部商品列表（名称 / 缩略图 / 类型 / 款式与变体计数 +
+  图片与库存管理入口）。
+- ``GET /products/{product_key}``：商品落地页（固定身份栏 + 分区导航 + 款式/变体
+  结构），供商品入库 Apply 返回的 ``product_url`` 真实打开。
+
+数据来源与生命周期：页面路由调用注入的 ``CatalogQueryProtocol``（production =
+``ProductCatalogQueryService``，其 Repository / 解码 Port 由组合根注入）。授权
+（``Capability.READ``）与活动 Revision 判定都在 Application 层完成；本层只做
+URL 组装、中文标签与模板渲染。
+
+路由注册与既有页面纪律一致：只有组合根**显式注入**目录查询服务时才注册本组
+（``create_app(..., product_catalog=...)``）；未注入时本组整体不注册，既有 Web
+行为不变。
+
+导航只渲染**真实可用路由**：图片 / 库存 / 商品入库入口按 ``create_app`` 实际
+装配的页面组（``app.state.*_pages_enabled``）判定，未装配时不出现在页面，
+**不产生死链接**。
+
+安全边界：本 router 只读渲染，只接受已通过安全中间件（可信回环代理身份 + 角色
+解析）的请求；不提供任何写按钮、表单或文件输入。模板输出自动转义，错误状态使用
+稳定中文说明，不回显底层异常文本、路径或输入原文。
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote
+
+from fastapi import APIRouter, Request
+
+from commerce_ops.application.contracts import (
+    CommerceOpsError,
+    ErrorCode,
+    NotFoundError,
+    PermissionDeniedError,
+)
+
+from ..deps import web_execution_context
+from ..errors import http_status_for
+from . import page_context, page_groups, product_nav_targets, templates
+
+logger = logging.getLogger("commerce_ops.web")
+
+__all__ = ["CatalogQueryProtocol", "create_products_router"]
+
+#: Gallery 受控媒体读取路径（与 ``web.api.media_gallery.API_PREFIX`` 一致；
+#: 本模块沿用同一冻结端点，不新增媒体路由）。
+GALLERY_MEDIA_PATH = "/api/v1/products/{product_key}/gallery/{sha256}"
+
+#: 商品状态 token → 中文标签（未知 token 保留原文，不伪造翻译）。
+PRODUCT_STATUS_ZH: dict[str, str] = {
+    "active": "活动",
+    "stopping": "停售中",
+    "stopped": "已停售",
+    "archived": "已归档",
+}
+
+#: 款式 / 变体状态 token → 中文标签（与 media.js ``ITEM_STATUS_ZH`` 同一词表）。
+ITEM_STATUS_ZH: dict[str, str] = {
+    "active": "活动",
+    "archived": "已归档",
+}
+
+# 稳定中文错误说明（不含任何输入原文 / 路径 / 异常文本）。
+_LIST_ERROR_TEXT = "商品列表暂时无法读取：服务端商品数据不一致或存储不可用。"
+_DETAIL_ERROR_TEXT = "商品资料暂时无法读取：服务端商品数据不一致或存储不可用。"
+_NOT_FOUND_TEXT = "未找到该商品：可能尚未入库，或商品标识已变更。"
+_FORBIDDEN_TEXT = "当前身份没有查看商品资料的权限。"
+_UNEXPECTED_TEXT = "页面渲染发生未预期的内部错误。"
+
+
+@runtime_checkable
+class CatalogQueryProtocol(Protocol):
+    """商品目录只读查询运行时协议（production = ``ProductCatalogQueryService``）。
+
+    只暴露两个只读方法；组合根在 ``create_app`` 构造前校验注入对象满足本协议，
+    非法 / 缺失形态 fail-closed（不半启用商品库页面）。
+    """
+
+    def list_products(self, context: object) -> object:
+        """返回全部商品的活动 Revision 列表投影。"""
+        ...
+
+    def get_product(self, product_key: object, context: object) -> object:
+        """返回单个商品的活动 Revision 落地页投影。"""
+        ...
+
+
+# ---------------------------------------------------------------------------
+# 视图组装（Application DTO → 模板安全的 URL / 标签字典）
+# ---------------------------------------------------------------------------
+
+
+def _thumbnail_url(product_key: str, sha256: str | None, *, media_available: bool) -> str | None:
+    """缩略图 URL：只在媒体组已装配且 sha256 存在时给出（否则中性占位）。"""
+    if not media_available or not sha256:
+        return None
+    return GALLERY_MEDIA_PATH.format(
+        product_key=quote(product_key, safe=""), sha256=sha256
+    )
+
+
+def _status_label(value: str) -> str:
+    return PRODUCT_STATUS_ZH.get(value, value)
+
+
+def _summary_view(item: Mapping[str, Any], *, targets: Mapping[str, str | None]) -> dict[str, Any]:
+    """把 ``CatalogProductSummary.to_public()`` 投影转为模板视图字典。
+
+    ``targets`` 来自 ``product_nav_targets``：只含当前 app 已注册且 key 可导航的
+    图片 / 库存 / 详情入口；缺失即为 None（模板据此省略或标注未启用）。
+    """
+    product_key = item["product_key"]
+    media_url = targets["nav_media_gallery_url"]
+    return {
+        "product_key": product_key,
+        "name": item["name"],
+        "product_type_key": item["product_type_key"],
+        "status": item["status"],
+        "status_label": _status_label(item["status"]),
+        "revision_id": item["revision_id"],
+        "revision_number": item["revision_number"],
+        "style_count": item["style_count"],
+        "variant_count": item["variant_count"],
+        "active_variant_count": item["active_variant_count"],
+        "detail_url": targets["nav_product_detail_url"],
+        "styles_url": targets["nav_styles_url"],
+        "thumbnail_url": _thumbnail_url(
+            product_key,
+            item["thumbnail_sha256"],
+            media_available=media_url is not None,
+        ),
+        "media_url": media_url,
+        "media_detail_url": targets["nav_media_detail_url"],
+        "media_hero_url": targets["nav_media_hero_url"],
+        "media_diagnostics_url": targets["nav_media_diagnostics_url"],
+        "inventory_url": targets["nav_inventory_url"],
+    }
+
+
+def _variant_view(variant: Mapping[str, Any]) -> dict[str, Any]:
+    dimensions = [value for value in (variant.get("color"), variant.get("size")) if value]
+    return {
+        "variant_key": variant["variant_key"],
+        "status": variant["status"],
+        "status_label": ITEM_STATUS_ZH.get(variant["status"], variant["status"]),
+        "dimensions_label": " · ".join(dimensions) if dimensions else "默认",
+        "media_count": variant["media_count"],
+    }
+
+
+def _style_view(style: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "style_key": style["style_key"],
+        "name": style["name"],
+        "status": style["status"],
+        "status_label": ITEM_STATUS_ZH.get(style["status"], style["status"]),
+        "variant_count": style["variant_count"],
+        "active_variant_count": style["active_variant_count"],
+        "variants": [_variant_view(variant) for variant in style["variants"]],
+    }
+
+
+def _detail_view(detail: Mapping[str, Any], *, targets: Mapping[str, str | None]) -> dict[str, Any]:
+    item = _summary_view(detail, targets=targets)
+    item["styles"] = [_style_view(style) for style in detail["styles"]]
+    return item
+
+
+# ---------------------------------------------------------------------------
+# 路由
+# ---------------------------------------------------------------------------
+
+
+def _render_products_list(request: Request, *, query: CatalogQueryProtocol):
+    """渲染商品列表；数据 / 权限失败渲染清晰错误态（不把异常抛给 JSON 处理器）。"""
+    context = web_execution_context(request)
+    try:
+        listing = query.list_products(context)
+        public = listing.to_public()  # type: ignore[attr-defined]
+        items = [
+            _summary_view(item, targets=product_nav_targets(request, item["product_key"]))
+            for item in public["items"]
+        ]
+    except CommerceOpsError as exc:
+        logger.warning("product catalog listing failed: %s", exc.code.value)
+        return _list_response(request, items=[], error=_LIST_ERROR_TEXT, status=http_status_for(exc.code))
+    except Exception:  # noqa: BLE001 —— 页面壳不向浏览器抛 JSON/traceback
+        logger.exception("unexpected product catalog listing error")
+        return _list_response(request, items=[], error=_UNEXPECTED_TEXT, status=500)
+    return _list_response(request, items=items, error=None)
+
+
+def _list_response(
+    request: Request, *, items: list[dict[str, Any]], error: str | None, status: int = 200
+):
+    intake_url = "/intake" if page_groups(request)["intake"] else None
+    return templates.TemplateResponse(
+        request,
+        "products.html",
+        page_context(
+            request,
+            items=items,
+            total=len(items),
+            catalog_error=error,
+            intake_url=intake_url,
+        ),
+        status_code=status,
+    )
+
+
+def _render_product_detail(request: Request, product_key: str, *, query: CatalogQueryProtocol):
+    """渲染商品落地页；未知 / 无权限 / 数据不一致给出稳定中文错误页与状态码。"""
+    context = web_execution_context(request)
+    try:
+        detail = query.get_product(product_key, context)
+        public = detail.to_public()  # type: ignore[attr-defined]
+        view = _detail_view(public, targets=product_nav_targets(request, product_key))
+    except CommerceOpsError as exc:
+        if isinstance(exc, NotFoundError):
+            message, status = _NOT_FOUND_TEXT, 404
+        elif isinstance(exc, PermissionDeniedError):
+            message, status = _FORBIDDEN_TEXT, http_status_for(exc.code)
+        elif exc.code is ErrorCode.INVALID_ARGUMENT:
+            # 非法 product_key 等同于“查不到”，不区分、不回显输入原文。
+            message, status = _NOT_FOUND_TEXT, 404
+        else:
+            message, status = _DETAIL_ERROR_TEXT, http_status_for(exc.code)
+        if status >= 500:
+            logger.warning("product detail failed: %s", exc.code.value)
+        return _detail_response(request, product_key, detail=None, error=message, status=status)
+    except Exception:  # noqa: BLE001 —— 页面壳不向浏览器抛 JSON/traceback
+        logger.exception("unexpected product detail error")
+        return _detail_response(request, product_key, detail=None, error=_UNEXPECTED_TEXT, status=500)
+    return _detail_response(request, product_key, detail=view, error=None)
+
+
+def _detail_response(
+    request: Request,
+    product_key: str,
+    *,
+    detail: dict[str, Any] | None,
+    error: str | None,
+    status: int = 200,
+):
+    targets = product_nav_targets(request, product_key)
+    return templates.TemplateResponse(
+        request,
+        "product_detail.html",
+        page_context(
+            request,
+            product_key=product_key,
+            detail=detail,
+            error=error,
+            nav_product_list_url=targets["nav_product_list_url"],
+            nav_product_detail_url=targets["nav_product_detail_url"],
+            nav_media_gallery_url=targets["nav_media_gallery_url"],
+            nav_media_detail_url=targets["nav_media_detail_url"],
+            nav_media_hero_url=targets["nav_media_hero_url"],
+            nav_media_diagnostics_url=targets["nav_media_diagnostics_url"],
+            nav_inventory_url=targets["nav_inventory_url"],
+        ),
+        status_code=status,
+    )
+
+
+def create_products_router(query: CatalogQueryProtocol) -> APIRouter:
+    """构造商品库页面 router（列表 + 落地页）。
+
+    只有 ``create_app`` 显式注入合法目录查询服务时才会调用本工厂；图片 / 库存 /
+    新建入库入口由实际注册的路由模板决定，只渲染真实可用链接。
+    """
+    router = APIRouter()
+
+    @router.get("/products", include_in_schema=False)
+    def products_list(request: Request):
+        """全部商品的活动 Revision 列表（名称 / 缩略图 / 类型 / 款式与变体计数）。"""
+        return _render_products_list(request, query=query)
+
+    @router.get("/products/{product_key}", include_in_schema=False)
+    def product_detail(request: Request, product_key: str):
+        """单个商品落地页（固定身份栏 + 分区导航 + 款式/变体结构）。"""
+        return _render_product_detail(request, product_key, query=query)
+
+    return router

@@ -639,19 +639,27 @@ def test_validation_error_does_not_echo_input() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_index_page_zh_layout_nav_and_status_symbols() -> None:
+def test_index_page_zh_layout_nav_is_task_oriented() -> None:
+    """回退首页（未装配商品目录的构建）：中文布局、主导航无占位死链接。
+
+    正式部署下 ``GET /`` 由商品目录页面组重定向到 ``/products``（见
+    ``test_product_catalog_web.test_home_redirects_to_product_list_and_detail_is_reachable``）；
+    本用例只覆盖无目录服务时的最小回退页与共享导航。
+    """
     app = build_app()
     with client_for(app, "alice") as client:
         page = client.get("/")
         assert page.status_code == 200
         text = page.text
         assert 'lang="zh-CN"' in text
-        for item in ("待处理", "商品", "商品入库", "渠道", "操作记录"):
+        # 主导航只保留已实现入口；不渲染占位死链接。
+        assert 'href="#"' not in text
+        for item in ("商品", "商品入库", "渠道"):
             assert item in text
+        for removed in ("待处理", "操作记录"):
+            assert removed not in text
         assert "/static/css/app.css" in text
         assert "查看者" in text  # viewer 中文角色标签
-        # 状态不只靠颜色：成功/警告/错误均含字形与文本
-        assert "✓" in text and "!" in text and "✕" in text
         # 无外部 CDN / Node / SPA：页面内不出现外部脚本资源
         assert "cdn" not in text.lower()
         assert "http://" not in text and "https://" not in text

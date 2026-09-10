@@ -44,6 +44,7 @@ from commerce_ops.web import (
     create_app,
 )
 from commerce_ops.web.pages import inventory as inventory_pages
+from commerce_ops.web.pages import media as media_pages
 
 _JS_PATH = (
     Path(__file__).resolve().parents[1]
@@ -90,17 +91,32 @@ def _resolver() -> FixedUserAccessResolver:
     return FixedUserAccessResolver(dict(USERS))
 
 
+class _StubCatalog:
+    """仅用于注册真实商品目录页面路由的占位服务（本文件不调用其查询）。"""
+
+    def list_products(self, context: object) -> object:
+        raise AssertionError("inventory 页面测试不应调用商品目录查询")
+
+    def get_product(self, product_key: object, context: object) -> object:
+        raise AssertionError("inventory 页面测试不应调用商品目录查询")
+
+
 def build_app(**overrides: Any) -> Any:
     kwargs: dict[str, Any] = {
         "resolve_user_role": _resolver(),
         "csrf_secret": SECRET,
         "trusted_proxy_hosts": {"testclient", "127.0.0.1"},
         "allowed_hosts": {"testserver"},
+        "product_catalog": _StubCatalog(),
     }
     kwargs.update(overrides)
     app = create_app(**kwargs)
-    # 等价于后续组合任务：显式注册库存与成本页面路由
+    # 等价于组合任务：挂载库存页与图片页路由（两者互为真实跨区入口），
+    # 并按 ``create_app`` 同一语义声明已装配页面组。
     app.include_router(inventory_pages.router)
+    app.include_router(media_pages.router)
+    app.state.inventory_pages_enabled = True
+    app.state.media_pages_enabled = True
     return app
 
 
@@ -184,7 +200,7 @@ def test_inventory_invalid_product_key_safe_404_no_echo() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_inventory_zh_ia_groups_real_links_and_future_items() -> None:
+def test_inventory_zh_ia_groups_real_links_and_no_placeholders() -> None:
     app = build_app()
     with client_for(app, "bob") as client:
         text = client.get(page_url()).text
@@ -197,11 +213,20 @@ def test_inventory_zh_ia_groups_real_links_and_future_items() -> None:
         # 既有媒体任务区为真实跨链接（同商品 key）
         for section in ("gallery", "detail", "hero", "diagnostics"):
             assert nav.count(f'href="/products/{KEY}/media/{section}"') == 1
-        # 未开放项明确标注且不可点击
-        for future in ("商品资料", "款式与变体", "商品属性", "渠道上架", "版本记录"):
-            assert future in nav
-        assert nav.count("后续开放") == 5
-        assert nav.count('aria-disabled="true"') == 5
+        # 已存在的商品详情路由以真实链接呈现（含款式与变体锚点）
+        assert nav.count(f'href="/products/{KEY}"') == 1
+        assert nav.count(f'href="/products/{KEY}#detail-styles"') == 1
+        assert "商品资料" in nav and "款式与变体" in nav
+        # 无功能的占位项已移除
+        assert "后续开放" not in nav
+        assert "aria-disabled" not in nav
+        for dropped in ("商品属性", "渠道上架", "版本记录"):
+            assert dropped not in nav
+        # 面包屑可返回商品列表与商品资料
+        crumb_start = text.index('<nav class="crumb"')
+        crumb = text[crumb_start: text.index("</nav>", crumb_start)]
+        assert 'href="/products"' in crumb
+        assert f'href="/products/{KEY}"' in crumb
         _no_external_resources(text)
 
 

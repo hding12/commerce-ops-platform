@@ -7,8 +7,9 @@
 - 由于 ``app.py`` 不允许修改，本测试在 ``create_app`` 之后**自行挂载** media 页面
   router（等价于后续组合任务的注册），并复用正式安全中间件与中文模板。
 - 覆盖：四个任务区路由与 gallery 重定向、非法 product_key/section 安全 404、
-  中文分组 IA（真实链接 + 后续开放）、固定 DOM 合同、Gallery 无写控件、详情区无
-  上下箭头、大图查看器只读、Viewer 角色只读说明、本地 CSS 引用与无外部 URL。
+  中文分组 IA（商品详情 / 库存 / 图片真实链接，无占位项）、固定 DOM 合同、
+  Gallery 无写控件、详情区无上下箭头、大图查看器只读、Viewer 角色只读说明、
+  本地 CSS 引用与无外部 URL。
 - 只做 HTML 层断言，**不测试 JS 行为**（行为由后续 S4-03 图片功能任务承载）。
 - 测试在 TestClient（ASGI 进程内）上运行，不访问网络、不读取/写入正式运行态。
 """
@@ -26,6 +27,7 @@ from commerce_ops.web import (
     FixedUserAccessResolver,
     create_app,
 )
+from commerce_ops.web.pages import inventory as inventory_pages
 from commerce_ops.web.pages import media as media_pages
 
 SECRET = "s4-03a-media-pages-test-secret-0123456789abcdef"
@@ -78,17 +80,37 @@ def _resolver() -> FixedUserAccessResolver:
     return FixedUserAccessResolver(dict(USERS))
 
 
+class _StubCatalog:
+    """仅用于注册真实商品目录页面路由的占位服务（本文件不调用其查询）。
+
+    图片页测试只验证页面壳；商品资料 / 款式与变体入口的“真实可用路由”判定来自
+    ``create_app`` 实际注册的 ``/products/{product_key}``，因此需要注入一个满足
+    ``CatalogQueryProtocol`` 形状的对象（方法被调用即失败，防止意外访问存储）。
+    """
+
+    def list_products(self, context: object) -> object:
+        raise AssertionError("media 页面测试不应调用商品目录查询")
+
+    def get_product(self, product_key: object, context: object) -> object:
+        raise AssertionError("media 页面测试不应调用商品目录查询")
+
+
 def build_app(**overrides: Any) -> Any:
     kwargs: dict[str, Any] = {
         "resolve_user_role": _resolver(),
         "csrf_secret": SECRET,
         "trusted_proxy_hosts": {"testclient", "127.0.0.1"},
         "allowed_hosts": {"testserver"},
+        "product_catalog": _StubCatalog(),
     }
     kwargs.update(overrides)
     app = create_app(**kwargs)
-    # 等价于后续组合任务：显式注册图片管理页面路由
+    # 等价于组合任务：挂载图片页与库存页路由（两者互为真实跨区入口），
+    # 并按 ``create_app`` 同一语义声明已装配页面组。
     app.include_router(media_pages.router)
+    app.include_router(inventory_pages.router)
+    app.state.media_pages_enabled = True
+    app.state.inventory_pages_enabled = True
     return app
 
 
@@ -228,7 +250,7 @@ def test_media_invalid_product_key_safe_404_no_echo() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_media_zh_ia_groups_real_links_and_future_items() -> None:
+def test_media_zh_ia_groups_real_links_and_no_placeholders() -> None:
     app = build_app()
     with client_for(app, "bob") as client:
         text = client.get(media_url("gallery")).text
@@ -239,11 +261,21 @@ def test_media_zh_ia_groups_real_links_and_future_items() -> None:
         for section in SECTIONS:
             assert nav.count(f'href="/products/{KEY}/media/{section}"') == 1
             assert SECTION_TITLE[section] in nav
-        # 未开放项明确标注且不可点击
-        for future in ("商品资料", "款式与变体", "商品属性", "库存与成本", "渠道上架", "版本记录"):
-            assert future in nav
-        assert nav.count("后续开放") == 6
-        assert nav.count('aria-disabled="true"') == 6
+        # 已存在的商品详情路由与库存路由以真实链接呈现（现有锚点接通）
+        assert nav.count(f'href="/products/{KEY}"') == 1
+        assert nav.count(f'href="/products/{KEY}#detail-styles"') == 1
+        assert nav.count(f'href="/products/{KEY}/inventory"') == 1
+        assert "商品资料" in nav and "款式与变体" in nav and "库存与成本" in nav
+        # 无功能的占位项已移除：不渲染后续开放 / 禁用占位
+        assert "后续开放" not in nav
+        assert "aria-disabled" not in nav
+        for dropped in ("商品属性", "渠道上架", "版本记录"):
+            assert dropped not in nav
+        # 面包屑可返回商品列表与商品资料
+        crumb_start = text.index('<nav class="crumb"')
+        crumb = text[crumb_start: text.index("</nav>", crumb_start)]
+        assert f'href="/products"' in crumb
+        assert f'href="/products/{KEY}"' in crumb
         # 不使用旧术语「当前商品图片」
         assert "当前商品图片" not in text
         _no_external_resources(text)

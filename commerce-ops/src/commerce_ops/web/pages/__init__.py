@@ -17,17 +17,26 @@
 
 from __future__ import annotations
 
-import json
-import os
+import re
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Request
+from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from commerce_ops.application.contracts import Role
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+#: 页面层 product_key 可导航白名单（与媒体 / 库存页面路由的 404 守卫同一规则）。
+#: 不匹配的 legacy key 仍可在商品落地页展示，但其图片 / 库存链接不渲染。
+NAVIGABLE_PRODUCT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+#: 页面组 ``app.state`` 标记键（由 ``create_app`` 在注册前写入；手工挂载的测试同步声明）。
+_PRODUCT_LIST_PATH = "/products"
+_INTAKE_PATH = "/intake"
 
 # 角色 → 中文界面标签（界面语言为中文；机器值仍为 Role 稳定 token）。
 ROLE_LABELS: dict[Role, str] = {
@@ -40,6 +49,56 @@ ROLE_LABELS: dict[Role, str] = {
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 router = APIRouter()
+
+
+def page_groups(request: Request) -> dict[str, bool]:
+    """当前 app **实际装配的页面组**（由 ``create_app`` 在注册前写入 ``app.state``）。
+
+    页面导航只渲染真实可用入口，从结构上避免指向未装配页面组的死链；不读取运行态、
+    不做业务判断。手工挂载页面 router 的测试需同步声明对应组为 True（与生产
+    ``create_app`` 同一语义）。
+    """
+    state = request.app.state
+    return {
+        "catalog": bool(getattr(state, "catalog_pages_enabled", False)),
+        "media": bool(getattr(state, "media_pages_enabled", False)),
+        "inventory": bool(getattr(state, "inventory_pages_enabled", False)),
+        "intake": bool(getattr(state, "intake_pages_enabled", False)),
+    }
+
+
+def product_nav_targets(request: Request, product_key: str) -> dict[str, str | None]:
+    """商品详情各页面共享的真实导航目标（**只含已装配页面组**；无则为 None）。
+
+    返回 ``nav_*`` 键供模板直接渲染：商品列表 / 商品资料 / 款式与变体锚点 /
+    图片四区 / 库存与成本 / 商品入库。图片与库存链接额外要求 product_key 属可导航
+    白名单（与页面路由守卫一致），避免 legacy key 生成 404 链接。
+    """
+    groups = page_groups(request)
+    quoted = quote(product_key, safe="")
+    detail = f"/products/{quoted}"
+    navigable = NAVIGABLE_PRODUCT_KEY_RE.fullmatch(product_key) is not None
+    has_catalog = groups["catalog"]
+    has_media = groups["media"] and navigable
+
+    def media_url(section: str) -> str | None:
+        return f"{detail}/media/{section}" if has_media else None
+
+    return {
+        "nav_product_list_url": _PRODUCT_LIST_PATH if has_catalog else None,
+        "nav_product_detail_url": detail if has_catalog else None,
+        "nav_styles_url": f"{detail}#detail-styles" if has_catalog else None,
+        "nav_media_gallery_url": media_url("gallery"),
+        "nav_media_detail_url": media_url("detail"),
+        "nav_media_hero_url": media_url("hero"),
+        "nav_media_diagnostics_url": media_url("diagnostics"),
+        "nav_inventory_url": (
+            f"{detail}/inventory"
+            if (groups["inventory"] and navigable)
+            else None
+        ),
+        "nav_intake_url": _INTAKE_PATH if groups["intake"] else None,
+    }
 
 
 def page_context(
@@ -77,6 +136,14 @@ def healthz():
 
 @router.get("/", include_in_schema=False)
 def home(request: Request):
+    """运营入口：已装配商品目录时**直接进入商品列表**（重定向 ``/products``）。
+
+    正式部署（``Runtime.web_dependencies`` 恒注入商品目录查询服务）下，运营人员打开
+    首页第一屏即是商品列表；未装配目录服务的部分构建 / 测试回退到最小中文说明页
+    （无概念解释、无占位死链接）。
+    """
+    if getattr(request.app.state, "product_catalog", None) is not None:
+        return RedirectResponse(url="/products", status_code=307)
     state = request.state
     role = state.role
     csrf = request.app.state.csrf
@@ -94,37 +161,7 @@ def home(request: Request):
     )
 
 
-@router.get("/products", include_in_schema=False)
-def products(request: Request):
-    """列出正式数据根中的商品，并进入现有图片/库存工作区。"""
-    revisions_root = Path(os.environ["COMMERCE_OPS_DATA_ROOT"]).resolve() / "revisions"
-    items: list[dict[str, str]] = []
-    if revisions_root.is_dir():
-        for product_dir in sorted(revisions_root.iterdir(), key=lambda path: path.name):
-            if not product_dir.is_dir() or product_dir.is_symlink():
-                continue
-            revision_dirs = sorted(
-                (path for path in product_dir.iterdir() if path.is_dir() and not path.is_symlink()),
-                key=lambda path: path.name,
-            )
-            if not revision_dirs:
-                continue
-            document = revision_dirs[-1] / "product.json"
-            try:
-                payload = json.loads(document.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                continue
-            name = payload.get("name")
-            product_type = payload.get("product_type_key")
-            items.append(
-                {
-                    "product_key": product_dir.name,
-                    "name": name if isinstance(name, str) and name.strip() else product_dir.name,
-                    "product_type": product_type if isinstance(product_type, str) else "",
-                }
-            )
-    return templates.TemplateResponse(
-        request,
-        "products.html",
-        page_context(request, products=items),
-    )
+# 商品目录（``/products`` 列表与 ``/products/{product_key}`` 落地页）自 S7 商品库
+# 修复起由独立 ``pages/products.py`` 提供：只有组合根显式注入商品目录只读查询
+# 服务（``create_app(..., product_catalog=...)``）时才注册，动态内容全部来自
+# Application 层活动 Revision 查询（不再扫描数据根目录、不读环境变量）。

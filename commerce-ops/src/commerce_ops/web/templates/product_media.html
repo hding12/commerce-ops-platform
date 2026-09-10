@@ -3,7 +3,8 @@
 {% block styles %}<link rel="stylesheet" href="/static/css/media.css" />{% endblock %}
 {% block content %}
   <nav class="crumb" aria-label="面包屑">
-    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    {% if nav_product_list_url %}<a href="{{ nav_product_list_url }}">返回商品列表</a>{% else %}<a href="/">工作台</a>{% endif %}<span class="crumb-sep" aria-hidden="true">/</span>
+    {% if nav_product_detail_url %}<a href="{{ nav_product_detail_url }}">{{ product_key }}</a>{% else %}<span>{{ product_key }}</span>{% endif %}<span class="crumb-sep" aria-hidden="true">/</span>
     <span aria-current="page">商品图片</span>
   </nav>
 
@@ -47,14 +48,15 @@
     <div class="media-layout">
       {# ---- 分组侧栏（V2 信息架构）：商品 / 图片 / 运营 / 记录 ---- #}
       <nav class="side-nav" aria-label="商品详情分区导航">
+        {% if nav_product_detail_url %}
         <div class="side-group">
           <h2 class="side-group-title">商品</h2>
           <ul class="side-list">
-            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">商品资料<span class="soon-tag">后续开放</span></span></li>
-            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">款式与变体<span class="soon-tag">后续开放</span></span></li>
-            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">商品属性<span class="soon-tag">后续开放</span></span></li>
+            <li><a class="side-link" href="{{ nav_product_detail_url }}">商品资料</a></li>
+            <li><a class="side-link" href="{{ nav_styles_url }}">款式与变体</a></li>
           </ul>
         </div>
+        {% endif %}
         <div class="side-group">
           <h2 class="side-group-title">图片</h2>
           <ul class="side-list">
@@ -69,17 +71,17 @@
                    {% if section == 'hero' %}aria-current="page"{% endif %}>主图版本</a></li>
           </ul>
         </div>
+        {% if nav_inventory_url %}
         <div class="side-group">
           <h2 class="side-group-title">运营</h2>
           <ul class="side-list">
-            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">库存与成本<span class="soon-tag">后续开放</span></span></li>
-            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">渠道上架<span class="soon-tag">后续开放</span></span></li>
+            <li><a class="side-link" href="{{ nav_inventory_url }}">库存与成本</a></li>
           </ul>
         </div>
+        {% endif %}
         <div class="side-group">
           <h2 class="side-group-title">记录</h2>
           <ul class="side-list">
-            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">版本记录<span class="soon-tag">后续开放</span></span></li>
             <li><a class="side-link{% if section == 'diagnostics' %} is-active{% endif %}"
                    href="/products/{{ product_key }}/media/diagnostics"
                    {% if section == 'diagnostics' %}aria-current="page"{% endif %}>诊断</a></li>

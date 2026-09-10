@@ -3,7 +3,8 @@
 {% block styles %}<link rel="stylesheet" href="/static/css/inventory.css" />{% endblock %}
 {% block content %}
   <nav class="crumb" aria-label="面包屑">
-    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    {% if nav_product_list_url %}<a href="{{ nav_product_list_url }}">返回商品列表</a>{% else %}<a href="/">工作台</a>{% endif %}<span class="crumb-sep" aria-hidden="true">/</span>
+    {% if nav_product_detail_url %}<a href="{{ nav_product_detail_url }}">{{ product_key }}</a>{% else %}<span>{{ product_key }}</span>{% endif %}<span class="crumb-sep" aria-hidden="true">/</span>
     <span aria-current="page">库存与成本</span>
   </nav>
 
@@ -48,37 +49,40 @@
     <div class="inventory-layout">
       {# ---- 分组侧栏（V2 信息架构）：商品 / 图片 / 运营 / 记录 ---- #}
       <nav class="side-nav" aria-label="商品详情分区导航">
+        {% if nav_product_detail_url %}
         <div class="side-group">
           <h2 class="side-group-title">商品</h2>
           <ul class="side-list">
-            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">商品资料<span class="soon-tag">后续开放</span></span></li>
-            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">款式与变体<span class="soon-tag">后续开放</span></span></li>
-            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">商品属性<span class="soon-tag">后续开放</span></span></li>
+            <li><a class="side-link" href="{{ nav_product_detail_url }}">商品资料</a></li>
+            <li><a class="side-link" href="{{ nav_styles_url }}">款式与变体</a></li>
           </ul>
         </div>
+        {% endif %}
+        {% if nav_media_gallery_url %}
         <div class="side-group">
           <h2 class="side-group-title">图片</h2>
           <ul class="side-list">
-            <li><a class="side-link" href="/products/{{ product_key }}/media/gallery">素材库</a></li>
-            <li><a class="side-link" href="/products/{{ product_key }}/media/detail">详情图</a></li>
-            <li><a class="side-link" href="/products/{{ product_key }}/media/hero">主图版本</a></li>
+            <li><a class="side-link" href="{{ nav_media_gallery_url }}">素材库</a></li>
+            <li><a class="side-link" href="{{ nav_media_detail_url }}">详情图</a></li>
+            <li><a class="side-link" href="{{ nav_media_hero_url }}">主图版本</a></li>
           </ul>
         </div>
+        {% endif %}
         <div class="side-group">
           <h2 class="side-group-title">运营</h2>
           <ul class="side-list">
             <li><a class="side-link is-active" href="/products/{{ product_key }}/inventory"
                    aria-current="page">库存与成本</a></li>
-            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">渠道上架<span class="soon-tag">后续开放</span></span></li>
           </ul>
         </div>
+        {% if nav_media_diagnostics_url %}
         <div class="side-group">
           <h2 class="side-group-title">记录</h2>
           <ul class="side-list">
-            <li><span class="side-future" aria-disabled="true" title="将在后续版本开放">版本记录<span class="soon-tag">后续开放</span></span></li>
-            <li><a class="side-link" href="/products/{{ product_key }}/media/diagnostics">诊断</a></li>
+            <li><a class="side-link" href="{{ nav_media_diagnostics_url }}">诊断</a></li>
           </ul>
         </div>
+        {% endif %}
       </nav>
 
       {# ---- 库存与成本任务区（单区；内部为若干子区块） ---- #}

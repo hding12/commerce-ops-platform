@@ -37,6 +37,16 @@ from .apply import (
     decode_sku_allocation_request,
     encode_sku_allocation_request,
 )
+from .catalog import (
+    CatalogListing,
+    CatalogProductDetail,
+    CatalogProductSummary,
+    CatalogStyleView,
+    CatalogVariantView,
+    ProductCatalogQueryService,
+    ProductCatalogRepository,
+    ProductRevisionReader,
+)
 from .hero import (
     HeroVersionBinding,
     InitialHeroVersionIntent,
@@ -87,4 +97,13 @@ __all__ = [
     "decode_initial_hero_version_intent",
     "encode_ready_hero_version",
     "decode_ready_hero_version",
+    # S7 商品库修复：商品目录只读查询（列表 / 落地页）
+    "ProductCatalogQueryService",
+    "ProductCatalogRepository",
+    "ProductRevisionReader",
+    "CatalogListing",
+    "CatalogProductSummary",
+    "CatalogProductDetail",
+    "CatalogStyleView",
+    "CatalogVariantView",
 ]

@@ -21,27 +21,20 @@ Repository / 文件 / API：模板只透出 ``data-product-key`` / ``data-sectio
 
 from __future__ import annotations
 
-import re
-
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
-from . import page_context, templates
+from . import NAVIGABLE_PRODUCT_KEY_RE, page_context, product_nav_targets, templates
 
 router = APIRouter()
 
 # 图片管理页的四个任务区；其它任何 section 值一律安全 404。
 MEDIA_SECTIONS: tuple[str, ...] = ("gallery", "detail", "hero", "diagnostics")
 
-# 页面层 product_key 白名单：只接受 ASCII 字母/数字与 . _ -，且不得以 . 开头
-# （排除空段 / ../ 等路径歧义与回显风险）。真实 key 归属校验在后续查询 API，
-# 页面壳不读取业务数据；不匹配一律安全 404。
-_PRODUCT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-
 
 def _require_safe_product_key(product_key: str) -> None:
     """非法 product_key 安全 404（不携带 detail，异常处理器不回显输入）。"""
-    if not _PRODUCT_KEY_RE.fullmatch(product_key):
+    if NAVIGABLE_PRODUCT_KEY_RE.fullmatch(product_key) is None:
         raise HTTPException(status_code=404)
 
 
@@ -66,5 +59,11 @@ def media_section(request: Request, product_key: str, section: str):
     return templates.TemplateResponse(
         request,
         "product_media.html",
-        page_context(request, product_key=product_key, section=section),
+        page_context(
+            request,
+            product_key=product_key,
+            section=section,
+            # 商品列表 / 商品资料 / 款式与变体锚点 / 库存与成本：只含本 app 已注册路由。
+            **product_nav_targets(request, product_key),
+        ),
     )

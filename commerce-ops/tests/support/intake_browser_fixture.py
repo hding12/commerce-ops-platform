@@ -795,7 +795,15 @@ def render_fixture_product_success(product_key: str, session: IntakeSession) -> 
 
 
 def create_fixture_product_page_router(repo: MemRepo) -> APIRouter:
-    """fixture 专用只读 ``GET /products/{product_key}`` 落地页（非正式 create_app）。"""
+    """fixture 专用只读 ``GET /products/{product_key}`` 落地页（非正式 create_app）。
+
+    本路由**只**服务于全部状态在内存中的 Intake 合成 fixture（无真实数据根 /
+    Revision）：S7 商品库修复起，生产 ``create_app`` 在注入商品目录查询服务
+    （``product_catalog``）时注册**真实** ``GET /products/{product_key}`` 落地页
+    （活动 Revision + 正式投影），且该生产路由先于本 fixture 路由注册，因此正式
+    部署下绝不会命中本页；本页不替代生产路由，仅避免无数据根的合成环境点击
+    ``product_url`` 落到 404。
+    """
     router = APIRouter()
 
     @router.get("/products/{product_key}", include_in_schema=False, name="fixture:product_success_page")

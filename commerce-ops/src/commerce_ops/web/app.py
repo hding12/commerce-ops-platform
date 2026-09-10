@@ -68,6 +68,16 @@ Channel（S6-05C 页面整组）：
 
 Intake / Media / Inventory / Channel 四组相互独立：可分别关闭、只启用任一组或
 同时启用，彼此不耦合。
+
+商品目录（S7 商品库修复）：
+- ``product_catalog``（``CatalogQueryProtocol``，production =
+  ``application.product.catalog.ProductCatalogQueryService``）缺省为 None →
+  商品列表页与 ``/products/{product_key}`` 落地页**整组不注册**，既有 Web 行为
+  与既有合成 fixture 的落地页路由不受影响；合法注入时同时注册列表页与落地页，
+  页面数据全部来自注入服务的活动 Revision 查询（Web 层不扫数据根、不读环境变量、
+  不按哈希推断最新）。组合校验（纯函数
+  ``_validate_product_catalog_composition``）同样在 **FastAPI 构造与任何
+  include_router / mount 之前**完成。
 """
 
 from __future__ import annotations
@@ -146,6 +156,10 @@ from .api.media_workspace import (
 from .errors import register_error_handlers
 from .pages import STATIC_DIR
 from .pages.intake import router as intake_pages_router
+# S7 商品库修复：商品目录页面组（列表 + 落地页）。与其它页面组同一纪律：只有
+# 组合根显式注入目录只读查询服务时才注册（未注入则整组不注册，既有 Web 行为
+# 不变）；工厂与运行时 Protocol 从具体页面模块导入。
+from .pages.products import CatalogQueryProtocol, create_products_router
 from .security import CsrfProtection, UserAccessResolver
 from .security.csrf import DEFAULT_CSRF_MAX_AGE_SECONDS
 from .security.gate import (
@@ -311,6 +325,26 @@ def _validate_media_composition(
             )
 
 
+def _validate_product_catalog_composition(
+    product_catalog: CatalogQueryProtocol | None,
+) -> None:
+    """S7 商品库修复：商品目录页面组组合校验（纯函数，零副作用）。
+
+    必须在 FastAPI 构造与任何 ``include_router`` / ``mount`` **之前**调用：注入
+    对象不满足 ``CatalogQueryProtocol``（缺少 ``list_products`` /
+    ``get_product`` 只读面）时抛稳定 ``ConfigurationError`` fail-closed，保证非法
+    build 不会进入路由注册路径（不产生半启用 / 部分注册 app）。缺省 None（整组
+    关闭）合法。
+    """
+    if product_catalog is None:
+        return
+    if not isinstance(product_catalog, CatalogQueryProtocol):
+        raise ConfigurationError(
+            "product_catalog must satisfy CatalogQueryProtocol",
+            details={"field": "product_catalog", "reason": "dependency_invalid"},
+        )
+
+
 def _validate_intake_composition(
     intake_services: IntakeApiServices | None,
     intake_ai_scheduler: IntakeAiScheduler | None,
@@ -388,6 +422,7 @@ def create_app(
     media_services: MediaApiServices | None = None,
     inventory_services: InventoryApiServices | None = None,
     channel_services: ChannelApiServices | None = None,
+    product_catalog: CatalogQueryProtocol | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
 
@@ -442,6 +477,17 @@ def create_app(
     ``_validate_channel_composition`` 在 **FastAPI 构造与任何 include_router/mount
     之前**完成（非法 build 不进入路由注册路径）。
 
+    ``product_catalog``（S7 商品库修复可选注入，运行时协议 ``CatalogQueryProtocol``，
+    production = ``application.product.catalog.ProductCatalogQueryService``）：
+
+    - 缺省 → 商品列表页与 ``/products/{product_key}`` 落地页整组不注册（既有 Web
+      行为不变，既有合成 fixture 的落地页路由不受影响）。
+    - 合法注入 → 同时注册 ``GET /products``（列表）与 ``GET /products/{product_key}``
+      （落地页），二者共享同一 Application 只读查询服务；注入对象不满足协议 →
+      ``ConfigurationError`` fail-closed。页面数据完全来自注入服务的活动 Revision
+      查询，Web 层不扫数据根、不读环境变量、不按哈希推断最新。图片 / 库存入口只在
+      ``media_services`` / ``inventory_services`` 已装配时渲染真实链接。
+
     ``channel_services`` 注入的 ``payload_composer`` 是**唯一**的正式发布 payload
     编译器来源（Web 层不推断生产渠道 payload，也不从 variant_key 猜测颜色 / 尺码
     / 图片映射）；``account_checks`` / ``live_queries`` / ``catalog`` /
@@ -458,6 +504,7 @@ def create_app(
     _validate_media_composition(media_services)
     _validate_inventory_composition(inventory_services)
     _validate_channel_composition(channel_services)
+    _validate_product_catalog_composition(product_catalog)
     _validate_collection(trusted_proxy_hosts, "trusted_proxy_hosts")
     _validate_collection(allowed_hosts, "allowed_hosts")
 
@@ -488,6 +535,18 @@ def create_app(
     register_error_handlers(app)
     app.add_middleware(SecurityMiddleware, gate=gate)
     app.include_router(pages.router)
+    # 页面组可用性标记：导航与跨页链接只渲染真实可用入口（未装配组不出链接）。
+    app.state.catalog_pages_enabled = product_catalog is not None
+    app.state.media_pages_enabled = media_services is not None
+    app.state.inventory_pages_enabled = inventory_services is not None
+    app.state.intake_pages_enabled = intake_services is not None
+    app.state.channel_pages_enabled = channel_services is not None
+    app.state.product_catalog = product_catalog
+    # -- S7 商品库修复：商品目录页面组显式组合装配（校验已在 FastAPI 构造前完成）
+    # 进入本段即代表组合合法：列表页与落地页同时注册（不半启用）。页面导航与
+    # 跨页（图片 / 库存 / 新建入库）链接按**实际注册路由**渲染，只出真实可用入口。
+    if product_catalog is not None:
+        app.include_router(create_products_router(product_catalog))
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 
     # -- S3-04D3：Intake 显式组合装配（校验已在 FastAPI 构造前完成） --------

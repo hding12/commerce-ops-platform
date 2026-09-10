@@ -104,6 +104,13 @@ from commerce_ops.infrastructure.sqlite.inventory_repository import (
 from commerce_ops.infrastructure.sqlite.inventory_cost_repository import (
     SQLitePurchaseCostRepository,
 )
+# S7 商品库修复：商品目录页面组的真实只读依赖（活动 Revision 列表 + 严格 Product
+# 解码）。组合根是唯一装配点，Web 层只消费 Application 只读查询服务。
+from commerce_ops.infrastructure.sqlite.product_catalog_repository import (
+    SQLiteProductCatalogRepository,
+)
+from commerce_ops.adapters.product_core import ProductCoreRevisionAdapter
+from commerce_ops.application.product.catalog import ProductCatalogQueryService
 from commerce_ops.infrastructure.system import (
     RuntimeHealthSource,
     RuntimeStartupEvidenceSource,
@@ -652,6 +659,8 @@ class Runtime:
         "_media_blob_files",
         "_journal_repository",
         "_revision_metadata_repository",
+        "_product_catalog_repository",
+        "_product_catalog_query",
         "_mutation_unit_of_work",
         "_audit_repository",
         "_system_state_repository",
@@ -680,6 +689,15 @@ class Runtime:
         media_blob_files = MediaBlobFileRepository(paths)
         journal_repository = SQLiteMutationJournalRepository(database)
         revision_metadata_repository = SQLiteRevisionMetadataRepository(database)
+        # S7 商品库修复：商品目录只读查询（活动 Revision 列表 + 严格 Product 解码）。
+        # 构造零 IO 副作用；面向 Web 的 ``ProductCatalogQueryService`` 复用同一
+        # Revision 元数据仓库与同一个文件侧 Revision 适配器。
+        product_catalog_repository = SQLiteProductCatalogRepository(database)
+        product_catalog_query = ProductCatalogQueryService(
+            metadata=revision_metadata_repository,
+            catalog=product_catalog_repository,
+            products=ProductCoreRevisionAdapter(revision_files),
+        )
         mutation_unit_of_work = SQLiteMutationUnitOfWork(database)
         audit_repository = SQLiteAuditEventRepository(database)
         system_state_repository = SQLiteSystemStateRepository(database)
@@ -715,6 +733,8 @@ class Runtime:
         self._media_blob_files = media_blob_files
         self._journal_repository = journal_repository
         self._revision_metadata_repository = revision_metadata_repository
+        self._product_catalog_repository = product_catalog_repository
+        self._product_catalog_query = product_catalog_query
         self._mutation_unit_of_work = mutation_unit_of_work
         self._audit_repository = audit_repository
         self._system_state_repository = system_state_repository
@@ -772,6 +792,16 @@ class Runtime:
     @property
     def revision_metadata_repository(self) -> SQLiteRevisionMetadataRepository:
         return self._revision_metadata_repository
+
+    @property
+    def product_catalog_repository(self) -> SQLiteProductCatalogRepository:
+        """商品目录活动 Revision 只读查询仓库（``product_revisions``）。"""
+        return self._product_catalog_repository
+
+    @property
+    def product_catalog_query(self) -> ProductCatalogQueryService:
+        """商品列表 / 落地页的 Application 只读查询服务（Web 页面组注入）。"""
+        return self._product_catalog_query
 
     @property
     def mutation_unit_of_work(self) -> SQLiteMutationUnitOfWork:
@@ -866,6 +896,7 @@ class Runtime:
         media_services: Any | None = None,
         inventory_services: Any | None = None,
         channel_services: Any | None = None,
+        product_catalog: Any | None = None,
     ) -> "WebDependencies":
         """构建可直接传给 ``create_app`` 的 Web 依赖（字段名一一对应）。
 
@@ -1032,6 +1063,10 @@ class Runtime:
             media_services = build_media_api_services(self)
         if inventory_services is None:
             inventory_services = build_inventory_api_services(self)
+        if product_catalog is None:
+            # S7 商品库修复：商品列表 / 落地页总是由组合根提供真实 Application
+            # 只读查询服务（活动 Revision 由 Repository 判定；Web 层不扫数据根）。
+            product_catalog = self._product_catalog_query
         return WebDependencies(
             resolve_user_role=self._user_resolver,
             csrf_secret=csrf_secret,
@@ -1043,6 +1078,7 @@ class Runtime:
             media_services=media_services,
             inventory_services=inventory_services,
             channel_services=channel_services,
+            product_catalog=product_catalog,
         )
 
     def worker_bundle(self) -> "WorkerBundle":
@@ -1080,6 +1116,9 @@ class WebDependencies:
     media_services: Any | None = None
     inventory_services: Any | None = None
     channel_services: Any | None = None
+    # S7 商品库修复：商品目录页面组注入（production = ``Runtime.product_catalog_query``；
+    # 确实注入时 ``create_app`` 同时注册列表页与 ``/products/{product_key}`` 落地页）。
+    product_catalog: Any | None = None
 
     def to_create_app_kwargs(self) -> dict[str, Any]:
         """返回可直接 ``create_app(**kwargs)`` 的参数字典（浅拷贝，安全标量）。"""
@@ -1094,6 +1133,7 @@ class WebDependencies:
             "media_services": self.media_services,
             "inventory_services": self.inventory_services,
             "channel_services": self.channel_services,
+            "product_catalog": self.product_catalog,
         }
 
     def __repr__(self) -> str:
@@ -1104,6 +1144,7 @@ class WebDependencies:
                 ("media", self.media_services),
                 ("inventory", self.inventory_services),
                 ("channel", self.channel_services),
+                ("product_catalog", self.product_catalog),
             )
             if value is not None
         ]

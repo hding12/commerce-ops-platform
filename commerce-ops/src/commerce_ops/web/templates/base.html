@@ -20,14 +20,10 @@
       <div class="shell">
         <a class="brand" href="/">商品运营平台</a>
         <nav class="main-nav" aria-label="主导航">
-          {# S3-04A 基础布局：除商品入库外均为占位锚点，路由在后续阶段开放。 #}
-          <a class="nav-link" href="#" title="待处理事项将在后续阶段开放">待处理</a>
+          {# 只保留已实现入口；不渲染无去处占位链接。 #}
           <a class="nav-link" href="/products">商品</a>
           <a class="nav-link" href="/intake">商品入库</a>
-          {# S6-05C：渠道运营三级页面（总览/账号/Listing/Plan 向导）已随渠道整组
-             组合装配开放；入口常驻主导航（页面路由是否可用取决于 create_app 注入）。 #}
           <a class="nav-link" href="/channel">渠道</a>
-          <a class="nav-link" href="#" title="操作记录将在后续阶段开放">操作记录</a>
         </nav>
         <div class="account" aria-label="当前用户">
           <span class="account-name">{{ actor }}</span>
@@ -41,7 +37,6 @@
     <footer class="site-footer">
       <div class="shell">
         <span>Commerce Ops Platform</span>
-        <span class="muted">Web 基础 · 服务运行于可信内网回环</span>
       </div>
     </footer>
     {% block scripts %}{% endblock %}
