@@ -86,7 +86,16 @@ __all__ = [
     "StartGenerationService",
     "CompleteGenerationService",
     "DEFAULT_TIMEOUT_SECONDS",
+    "MEDIA_TIMEOUT_PER_IMAGE_SECONDS",
 ]
+
+# 视觉模型按输入图片数线性增加预算：每张图片预留约一分钟。
+MEDIA_TIMEOUT_PER_IMAGE_SECONDS: float = 60.0
+
+
+def _timeout_for_media(base_timeout: float, media_count: int) -> float:
+    """按媒体数量计算本次 Job 的总超时（文本请求仍使用基础值）。"""
+    return max(base_timeout, float(media_count) * MEDIA_TIMEOUT_PER_IMAGE_SECONDS)
 
 # ---------------------------------------------------------------------------
 # 稳定 reason（追加须 Codex 审核；错误不回显正文 / 媒体 / Prompt）
@@ -587,7 +596,10 @@ class StartGenerationService:
             request=request,
             product_type_key=command.product_type_key,
             adapter_version=config.adapter_version,
-            timeout_seconds=config.timeout_seconds,
+            timeout_seconds=_timeout_for_media(
+                config.timeout_seconds,
+                len(ai_input.media),
+            ),
         )
 
     # ------------------------------------------------------------ 门禁

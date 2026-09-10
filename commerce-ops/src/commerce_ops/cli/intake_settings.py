@@ -13,7 +13,8 @@
   （固定 ``openai_compatible``）/ capabilities（``text`` + ``vision``）/
   受控 prompt 正文（``INTAKE_PRODUCTION_PROMPT``，明确 es-CL 正式字段 + 中文
   审核解释，禁止 AI 决定价格/库存/成本/渠道 ID/发布）/ prompt·schema 版本
-  （``v1``）/ 单次生成超时（180s）都在本模块常量冻结；env 只提供 base_url /
+  （``v1``）/ 单次生成基础超时（60s）都在本模块常量冻结；含图片时由
+  Application 按图片数量追加每张 60s；env 只提供 base_url /
   model / credential_ref 三个**引用**值。API key **永不进入配置**——只经
   ``credential_ref`` 在真正模型调用时由统一 ``FileCredentialResolver`` 解析。
 - **默认 Product Type 目录与 adapter 版本**：``load_intake_product_types()``
@@ -107,9 +108,9 @@ INTAKE_CAPABILITIES: tuple[str, ...] = ("text", "vision")
 INTAKE_PROMPT_VERSION = "v1"
 INTAKE_SCHEMA_VERSION = "v1"
 #: 单次远端生成超时（秒；与 workflow_generation.DEFAULT_TIMEOUT_SECONDS 同值）。
-# 视觉推理模型的首 token/结构化输出可能超过 60s；该上限仍是受控代码常量，
+# 文本/无图请求的基础上限。视觉请求的总上限由 Application 按媒体数量计算，
 # 不允许由 Web 请求或环境变量动态放大。
-INTAKE_TIMEOUT_SECONDS = 180.0
+INTAKE_TIMEOUT_SECONDS = 60.0
 
 #: 生产受控 Prompt 正文（代码内常量；绝不从 env/文件读取）。
 #:

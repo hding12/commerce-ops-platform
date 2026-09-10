@@ -688,7 +688,7 @@ DEFAULT_PROMPT_VERSION: Final[str] = "v1"
 #: ``INTAKE_PROPOSAL_SCHEMA`` 属 application.intake 合同，本层只引用其版本标签）。
 DEFAULT_SCHEMA_VERSION: Final[str] = "v1"
 #: 默认单次生成超时（秒；与 workflow_generation.DEFAULT_TIMEOUT_SECONDS 同值）。
-DEFAULT_GENERATION_TIMEOUT_SECONDS: Final[float] = 180.0
+DEFAULT_GENERATION_TIMEOUT_SECONDS: Final[float] = 60.0
 
 #: session manifest 违反 strict JSON / product-ingest intake v1 合同。
 REASON_MANIFEST_CORRUPT: Final[str] = "intake_manifest_corrupt"
