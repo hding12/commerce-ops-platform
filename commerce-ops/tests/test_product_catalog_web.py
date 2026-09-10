@@ -534,6 +534,64 @@ def test_products_routes_absent_without_catalog_service(tmp_path) -> None:
         assert client.get("/products").status_code == 404
 
 
+def test_catalog_json_endpoint_returns_safe_summary_projection(tmp_path) -> None:
+    """全局目录 JSON 端点：现有 CatalogProductSummary 安全投影（无 styles/路径）。"""
+    runtime = _seeded_runtime(tmp_path)
+    seeder = _RevisionSeeder(runtime)
+    seeder.seed(
+        _product("cal-0001", "Calza deportiva negra"),
+        revision_id="rev-1",
+        revision_number=1,
+        mutation_id="mut-cal",
+    )
+    seeder.seed(
+        _product("pol-0002", "Polera azul", product_type_key="polera"),
+        revision_id="rev-2",
+        revision_number=1,
+        mutation_id="mut-pol",
+    )
+    with _client(runtime) as client:
+        response = client.get("/api/v1/products/catalog")
+    assert response.status_code == 200
+    assert "application/json" in response.headers["content-type"]
+    items = response.json()["data"]["items"]
+    assert [item["product_key"] for item in items] == ["cal-0001", "pol-0002"]
+    first = items[0]
+    assert first["name"] == "Calza deportiva negra"
+    assert first["revision_id"] == "rev-1"
+    assert first["product_type_key"] == "calzado-deportivo"
+    assert first["status"] == "active"
+    assert first["style_count"] == 1 and first["variant_count"] == 2
+    # 安全投影：不返回落地页专属结构 / 路径 / 异常正文。
+    assert "styles" not in first
+    assert "path" not in first
+    assert "error" not in response.text
+
+
+def test_catalog_json_endpoint_empty_database_returns_empty_list(tmp_path) -> None:
+    runtime = _seeded_runtime(tmp_path)
+    with _client(runtime) as client:
+        response = client.get("/api/v1/products/catalog")
+    assert response.status_code == 200
+    assert response.json() == {"data": {"items": []}}
+
+
+def test_catalog_json_route_absent_without_catalog_service(tmp_path) -> None:
+    """未装配目录服务 → JSON 端点整组不注册（与页面同组），返回 404。"""
+    runtime = _seeded_runtime(tmp_path)
+    deps = runtime.web_dependencies(
+        require_all_groups=False,
+        csrf_secret=_CSRF,
+        allowed_hosts={"testserver"},
+        trusted_proxy_hosts={"testclient", "127.0.0.1"},
+    )
+    kwargs = deps.to_create_app_kwargs()
+    kwargs["product_catalog"] = None
+    app = create_app(**kwargs)
+    with TestClient(app, headers={X_AUTHENTICATED_USER: "alice"}) as client:
+        assert client.get("/api/v1/products/catalog").status_code == 404
+
+
 def test_create_app_rejects_invalid_catalog_service(tmp_path) -> None:
     runtime = _seeded_runtime(tmp_path)
     deps = runtime.web_dependencies(

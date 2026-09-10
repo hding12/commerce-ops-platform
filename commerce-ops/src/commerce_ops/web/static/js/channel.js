@@ -17,6 +17,9 @@
  *         reconcile
  *       · GET  /api/v1/channel/jobs/{job_id}              Job 状态（只读轮询）
  *       · GET  /api/v1/products/{key}/media-workspace /hero-versions（S4 只读）
+ *       · GET  /api/v1/products/catalog                   全局活动商品只读 JSON 列表
+ *         （S7 商品库修复；与商品库页面同组注册）——新建计划商品下拉的唯一来源，
+ *         与账号详情本地 ``products``（仅该账号已有记录）无关。
  *
  * 响应形状（S6-05B 冻结数据合同；S6-05A 据此实现。成功统一 {data:…}；错误由全局
  * 异常处理器返回 {error:{code,message,details}}，动态正文绝不上屏）：
@@ -35,9 +38,14 @@
  *                      "submissions_total": int}
  *       }]}
  *
+ *   GET /api/v1/products/catalog → {data:{"items":[
+ *       CatalogProductSummary 公开投影…   // product_key/name(es-CL)/revision_id/
+ *       // status/计数/thumbnail_sha256；空库为空数组
+ *   ]}}   // 全渠道无关商品库；新建计划商品来源
+ *
  *   GET /api/v1/channel/accounts/{account_key} → {data:{
  *       "account": {ChannelAccount 公开字段 + "check": 同上},   // 本地静态
- *       "products": [{              // 可选：本账号有本地记录的商品（供新建计划选品）
+ *       "products": [{              // 本账号有本地记录的商品（仅账号详情聚合）
  *           "product_key": token, "listing_count": int,
  *           "draft_plan_count": int, "source_revision_id": str|null}],
  *       "plans": [ListingPlan 公开字段…],      // to_public
@@ -169,6 +177,13 @@ export const MEDIA_API = {
     `/api/v1/products/${encodeURIComponent(productKey)}/media-workspace`,
   heroVersions: (productKey) =>
     `/api/v1/products/${encodeURIComponent(productKey)}/hero-versions`,
+};
+
+//: 全局商品目录只读 JSON 端点（S7 商品库修复；与商品库页面同组注册）：
+//: 新建计划商品下拉的**唯一来源**。只读、无参数；空库 data.items=[]；
+//: 未接入商品库时端点不存在（404），前端按加载失败给清晰中文提示。
+export const CATALOG_API = {
+  list: () => `/api/v1/products/catalog`,
 };
 
 //: 渠道 → 中文。
@@ -402,6 +417,31 @@ export function jobIsRunning(status) {
   return status === "pending" || status === "running";
 }
 export function isOpaque(value) { return isOpaqueToken(value); }
+
+/** 全局商品目录项 → 商品下拉选项（纯函数；确定性、可 Node 测试）。
+ *
+ * 输入为目录 JSON ``data.items``（每项为现有 ``CatalogProductSummary`` 公开投影）。
+ * 只保留合法 token 的身份，不猜测 / 不补默认值；选项文本 = 西语 ``name`` +
+ * ``product_key``（无名称时退化为 product_key）；``revision_id`` 一并带出，供选中时
+ * 锁定来源 Revision。顺序 = 目录顺序（服务端已按 product_key 升序）。
+ */
+export function catalogProductOptions(items) {
+  const list = Array.isArray(items) ? items : [];
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    if (!isOpaqueToken(item.product_key)) continue;
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    const revisionId = isOpaqueToken(item.revision_id) ? item.revision_id : "";
+    out.push({
+      product_key: item.product_key,
+      name,
+      revision_id: revisionId,
+      label: name ? `${name}（${item.product_key}）` : item.product_key,
+    });
+  }
+  return out;
+}
 
 /** 账号角色 → 写/发布能力（机器 token；前端只用于隐藏控件）。 */
 export function roleCanWrite(roleValue) {
@@ -1734,15 +1774,27 @@ async function initAccountPage() {
 
   function renderProducts(rows) {
     const section = document.getElementById("account-products");
-    const list = Array.isArray(rows) ? rows : [];
-    if (list.length === 0) {
-      section.hidden = true;
-      return;
-    }
+    const list = (Array.isArray(rows) ? rows : [])
+      .filter((p) => p && isOpaqueToken(p.product_key));
     section.hidden = false;
     clearNode(section);
     const title = el("h3", { class: "block-title", text: "本账号商品" });
     section.append(title);
+    if (list.length === 0) {
+      // 空账号：本地无记录仍提供通用新建入口（商品下拉来自全局商品目录）。
+      section.append(el("p", { class: "state-line muted",
+        text: "本账号暂无本地商品记录；可基于全局商品目录新建上架计划。" }));
+      if (caps.canWrite) {
+        section.append(el("div", { class: "account-stats" }, [
+          el("a", {
+            class: "button button-ghost",
+            href: `/channel/plans/new?channel_account_key=${encodeURIComponent(accountKey)}`,
+            text: "新建上架计划",
+          }),
+        ]));
+      }
+      return;
+    }
     const wrap = el("div", { class: "account-stats" });
     for (const product of list) {
       if (!isOpaqueToken(product.product_key)) continue;
@@ -1750,6 +1802,7 @@ async function initAccountPage() {
         el("span", { class: "mono", text: product.product_key }),
         el("span", { class: "muted", text: `Listing ${product.listing_count ?? 0} · 草稿 ${product.draft_plan_count ?? 0}` }),
       ]);
+      // 本地 chip 仍只展示账号已有记录；新建计划商品下拉改为全局商品目录。
       if (caps.canWrite) {
         const link = el("a", {
           class: "linklike",
@@ -2115,7 +2168,8 @@ async function initPlanPage() {
     planView: null,            // ListingPlan.to_public（服务端权威）
     account: null,             // 账号行（总览）
     accounts: [],
-    accountData: null,         // GET account 视图（含 products）
+    accountData: null,         // GET account 视图（含 products；仅账号已有记录聚合）
+    catalogItems: [],          // 全局商品目录选项（新建计划商品下拉来源）
     workspace: null,           // S4 media-workspace
     heroes: [],                // S4 hero-versions
     options: [],               // skuOptionsOf(workspace)
@@ -2245,8 +2299,19 @@ async function initPlanPage() {
     }
   }
 
-  function onAccountSelected(accountKey) {
+  async function loadCatalog() {
+    //: 全局商品目录（渠道无关）：新建计划商品下拉的唯一来源。
+    const payload = await apiFetch(CATALOG_API.list());
+    const data = requireData(payload, "商品目录");
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error(`商品目录：${LOAD_FALLBACK_TEXT}`);
+    }
+    return catalogProductOptions(data.items);
+  }
+
+  async function onAccountSelected(accountKey) {
     state.accountData = null;
+    state.catalogItems = [];
     state.workspace = null;
     state.options = [];
     state.targetAccount = null;
@@ -2260,28 +2325,35 @@ async function initPlanPage() {
       return;
     }
     state.targetAccount = state.accounts.find((a) => a.channel_account_key === accountKey) || null;
-    return apiFetch(CHANNEL_API.account(accountKey))
-      .then((payload) => {
-        state.accountData = requireObject(payload, "账号数据");
-        const products = (state.accountData && Array.isArray(state.accountData.products))
-          ? state.accountData.products : [];
-        populateProductSelect(products);
-      });
+    state.accountData = requireObject(
+      await apiFetch(CHANNEL_API.account(accountKey)), "账号数据",
+    );
+    try {
+      state.catalogItems = await loadCatalog();
+    } catch (err) {
+      //: 未装配商品目录（部分 fixture / 部署）时给清晰中文提示，不静默禁用。
+      setNotice("商品目录加载失败：无法读取全局商品列表，请联系管理员确认商品库已接入。", "editor");
+      populateProductSelect([]);
+      return;
+    }
+    populateProductSelect(state.catalogItems);
   }
 
   function populateProductSelect(products) {
     const select = $("plan-product-select");
+    const list = (Array.isArray(products) ? products : [])
+      .filter((p) => p && isOpaqueToken(p.product_key));
     select.replaceChildren();
-    if (products.length === 0) {
-      select.append(el("option", { value: "", text: "该账号暂无本地商品" }));
+    if (list.length === 0) {
+      select.append(el("option", { value: "", text: "商品目录暂无可选商品" }));
       select.disabled = true;
       return;
     }
     select.disabled = false;
     select.append(el("option", { value: "", text: "请选择商品…" }));
-    for (const product of products) {
-      if (!isOpaqueToken(product.product_key)) continue;
-      const opt = el("option", { value: product.product_key, text: product.product_key });
+    for (const product of list) {
+      const opt = el("option", { value: product.product_key,
+        text: product.label || product.product_key });
       select.append(opt);
     }
   }
@@ -2289,7 +2361,7 @@ async function initPlanPage() {
   async function onProductSelected(productKey) {
     if (!productKey || !state.targetAccount) return;
     const account = state.targetAccount;
-    const productSummary = (state.accountData && state.accountData.products || [])
+    const catalogItem = (state.catalogItems || [])
       .find((p) => p.product_key === productKey) || {};
     state.targetProductKey = productKey;
     state.productLoaded = false;
@@ -2302,7 +2374,9 @@ async function initPlanPage() {
       state.workspace = ws;
       state.heroes = heroes;
       state.options = skuOptionsOf(ws);
-      state.targetRevision = ws.revision_id || productSummary.source_revision_id || "";
+      //: 来源 Revision 锁定为全局目录的 revision_id（与计划写入合同一致）；
+      //: 目录未带时回退媒体工作区活动 Revision。
+      state.targetRevision = catalogItem.revision_id || ws.revision_id || "";
       state.productLoaded = true;
       paintContent();
       setNotice("");
@@ -3752,8 +3826,7 @@ async function initPlanPage() {
         await onAccountSelected(accountKey);
         const productSelect = $("plan-product-select");
         if (preselectProduct && isOpaqueToken(preselectProduct)
-            && state.accountData && Array.isArray(state.accountData.products)
-            && state.accountData.products.some((p) => p.product_key === preselectProduct)) {
+            && state.catalogItems.some((p) => p.product_key === preselectProduct)) {
           productSelect.value = preselectProduct;
           await onProductSelected(preselectProduct);
         }

@@ -8,6 +8,9 @@
   图片与库存管理入口）。
 - ``GET /products/{product_key}``：商品落地页（固定身份栏 + 分区导航 + 款式/变体
   结构），供商品入库 Apply 返回的 ``product_url`` 真实打开。
+- ``GET /api/v1/products/catalog``：全局活动商品只读 JSON 列表（与页面同组注册），
+  供渠道运营新建上架计划从全局商品目录选品；与页面共用同一 Application 查询服务
+  与 READ 身份，不新增任何写面。
 
 数据来源与生命周期：页面路由调用注入的 ``CatalogQueryProtocol``（production =
 ``ProductCatalogQueryService``，其 Repository / 解码 Port 由组合根注入）。授权
@@ -31,7 +34,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, runtime_checkable
 from urllib.parse import quote
 
 from fastapi import APIRouter, Request
@@ -54,6 +57,14 @@ __all__ = ["CatalogQueryProtocol", "create_products_router"]
 #: Gallery 受控媒体读取路径（与 ``web.api.media_gallery.API_PREFIX`` 一致；
 #: 本模块沿用同一冻结端点，不新增媒体路由）。
 GALLERY_MEDIA_PATH = "/api/v1/products/{product_key}/gallery/{sha256}"
+
+#: 全局商品目录只读 JSON 列表端点（S7 商品库修复）：与商品库页面同组注册
+#: （仅当 ``create_app`` 注入 ``product_catalog`` 时存在），供渠道新建计划从全局
+#: 商品目录选品；只经注入的 Application 只读服务与既有 READ 身份，不读文件 /
+#: 环境变量 / Repository，不提供任何写面。响应 ``{data:{items:[CatalogProductSummary
+#: 公开投影…]}}``：``product_key`` / ``name``（es-CL 正式名）/ ``revision_id`` /
+#: ``status`` / 计数 / ``thumbnail_sha256``；空库返回 ``items: []``。
+CATALOG_PATH: Final[str] = "/api/v1/products/catalog"
 
 #: 商品状态 token → 中文标签（未知 token 保留原文，不伪造翻译）。
 PRODUCT_STATUS_ZH: dict[str, str] = {
@@ -272,13 +283,32 @@ def _detail_response(
     )
 
 
+def _catalog_json(request: Request, *, query: CatalogQueryProtocol) -> dict[str, Any]:
+    """全局商品目录安全公开投影（``{data:{items:[…]}}``）。
+
+    只调用注入的 Application 只读服务（授权先于 IO），沿用请求既有 READ 身份；
+    不读文件 / 环境变量 / Repository、不做排序或缓存。失败异常交由全局异常处理器
+    输出稳定 JSON 错误（与既有渠道 / 媒体 JSON API 一致）。
+    """
+    context = web_execution_context(request)
+    listing = query.list_products(context)
+    public = listing.to_public()  # type: ignore[attr-defined]
+    return {"data": public}
+
+
 def create_products_router(query: CatalogQueryProtocol) -> APIRouter:
-    """构造商品库页面 router（列表 + 落地页）。
+    """构造商品库页面 router（列表 + 落地页 + 全局目录 JSON）。
 
     只有 ``create_app`` 显式注入合法目录查询服务时才会调用本工厂；图片 / 库存 /
-    新建入库入口由实际注册的路由模板决定，只渲染真实可用链接。
+    新建入库入口由实际注册的路由模板决定，只渲染真实可用链接。JSON 列表端点与
+    页面同组注册：未装配目录服务时整体不存在（渠道前端据此给清晰错误 / 回退）。
     """
     router = APIRouter()
+
+    @router.get(CATALOG_PATH, include_in_schema=False)
+    def catalog_list(request: Request):
+        """全部活动商品的只读 JSON 列表（渠道新建计划选品来源）。"""
+        return _catalog_json(request, query=query)
 
     @router.get("/products", include_in_schema=False)
     def products_list(request: Request):

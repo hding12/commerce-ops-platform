@@ -45,7 +45,11 @@ from commerce_ops.application.channel.media_preparation import (
 )
 from commerce_ops.application.channel.payload import canonical_json_bytes
 from commerce_ops.application.contracts import Role
-from commerce_ops.application.contracts.errors import ConfigurationError
+from commerce_ops.application.contracts.errors import ConfigurationError, NotFoundError
+from commerce_ops.application.product.catalog import (
+    CatalogListing,
+    CatalogProductSummary,
+)
 from commerce_ops.application.channel.services import (
     ChannelCommandService,
     ChannelQueryService,
@@ -98,7 +102,9 @@ ACCOUNT_ML = fixture.ACCOUNT_ML
 ACCOUNT_ML_OFF = fixture.ACCOUNT_ML_OFF
 ACCOUNT_PARIS = fixture.ACCOUNT_PARIS
 PRODUCT_ROJAS = fixture.PRODUCT_ROJAS
+PRODUCT_NEGRA = fixture.PRODUCT_NEGRA
 REVISION_ROJAS = fixture.REVISION_ROJAS
+REVISION_NEGRA = fixture.REVISION_NEGRA
 SKU_STD = fixture.SKU_STD
 SKU_ROJ = fixture.SKU_ROJ
 SKU_NEG = fixture.SKU_NEG
@@ -177,6 +183,47 @@ def channel_bundle_with_media(comp: Any, media: CompositionMediaPreparation) -> 
     return replace(comp.channel_bundle(), media_preparation=media)
 
 
+class StubCatalogQuery:
+    """测试用商品目录只读服务（结构 conform ``CatalogQueryProtocol``）。
+
+    组合测试的渠道 fixture 只 seed 目录管道行、无权威 Revision 内容文件，无法用
+    真实 ``ProductCatalogQueryService`` 解码；本 stub 以真实 ``CatalogListing``
+    公开投影提供全局商品，验证端点安全投影与前端数据来源。
+    """
+
+    def __init__(self, listing: CatalogListing) -> None:
+        self._listing = listing
+
+    def list_products(self, context: object) -> CatalogListing:
+        return self._listing
+
+    def get_product(self, product_key: object, context: object) -> object:
+        raise NotFoundError(
+            "the requested product does not exist",
+            details={"field": "product_key", "reason": "product_missing"},
+        )
+
+
+def _global_catalog_listing() -> CatalogListing:
+    """与渠道 fixture 目录管道行一致的两件活动商品（全局目录，与账号无关）。"""
+    return CatalogListing(items=(
+        CatalogProductSummary(
+            product_key=PRODUCT_ROJAS, name="Calzas rojas de compresión",
+            product_type_key="calzas-deportivas", status="active",
+            revision_id=REVISION_ROJAS, revision_number=1,
+            style_count=1, variant_count=2, active_variant_count=2,
+            thumbnail_sha256=None,
+        ),
+        CatalogProductSummary(
+            product_key=PRODUCT_NEGRA, name="Polera negra deportiva",
+            product_type_key="poleras-deportivas", status="active",
+            revision_id=REVISION_NEGRA, revision_number=1,
+            style_count=1, variant_count=1, active_variant_count=1,
+            thumbnail_sha256=None,
+        ),
+    ))
+
+
 @contextlib.contextmanager
 def composition_ctx(
     base_dir: str | None = None,
@@ -192,12 +239,14 @@ def build_composition_app(
     *, channel: Any = "fixture", media: Any = "fixture",
     media_prep: CompositionMediaPreparation | None = None,
     users: dict[str, Role] | None = None,
+    product_catalog: Any = None,
 ) -> tuple[Any, Any]:
     """返回 (composition, app)；create_app 显式注入组合。
 
     ``channel='fixture'`` 时自动把渠道整组与一个新的媒体准备服务组合（默认
     READY，既有确认主链路不受影响）；``media_prep`` 可注入自定义/有状态实例。
     显式传入非 ``'fixture'`` 的 bundle/对象时按原样使用（不自动补字段）。
+    ``product_catalog`` 非 None 时注入商品库组合面（全局目录 JSON 端点）。
     """
     comp = fixture.build_fixture_composition()
     kwargs: dict[str, Any] = {
@@ -215,6 +264,8 @@ def build_composition_app(
         kwargs["media_services"] = comp.media_bundle()
     elif media is not None:
         kwargs["media_services"] = media
+    if product_catalog is not None:
+        kwargs["product_catalog"] = product_catalog
     return comp, create_app(**kwargs)
 
 
@@ -308,6 +359,35 @@ def test_channel_services_registers_page_and_api_together() -> None:
             resp = client.post("/api/v1/channel/prices", json={},
                                headers=write_headers(app, "bob"))
             assert resp.status_code == 400  # 写端点已注册（非 404）
+    finally:
+        comp.close()
+
+
+def test_zero_plan_account_reads_global_catalog_and_media_workspace() -> None:
+    """S7 商品库修复：零 Plan/Listing 的新账号仍可读全局活动商品目录并载入媒体工作区。
+
+    账号详情本地 ``products`` 合同不变（该账号无记录 → 空）；全局目录与账号无关，
+    支持新账号选择全部活动商品后继续第一步 → 第二步链路。
+    """
+    comp, app = build_composition_app(
+        product_catalog=StubCatalogQuery(_global_catalog_listing()),
+    )
+    try:
+        with client_for(app, "bob") as client:
+            account = client.get(f"/api/v1/channel/accounts/{ACCOUNT_ML_OFF}")
+            assert account.status_code == 200
+            data = account.json()["data"]
+            assert data["products"] == []
+            assert data["plans"] == []
+            assert data["listings"] == []
+            catalog = client.get("/api/v1/products/catalog")
+            assert catalog.status_code == 200
+            items = catalog.json()["data"]["items"]
+            assert [i["product_key"] for i in items] == [PRODUCT_ROJAS, PRODUCT_NEGRA]
+            assert items[0]["name"] == "Calzas rojas de compresión"
+            assert items[0]["revision_id"] == REVISION_ROJAS
+            ws = client.get(f"/api/v1/products/{PRODUCT_ROJAS}/media-workspace")
+            assert ws.status_code == 200
     finally:
         comp.close()
 

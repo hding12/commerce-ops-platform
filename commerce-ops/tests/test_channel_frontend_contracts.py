@@ -418,6 +418,26 @@ out.tokens = {
   badSlash: !m.isOpaqueToken("a/b"),
   badType: !m.isOpaqueToken(42),
 };
+
+// ---- 全局商品目录 → 商品下拉选项（S7 商品库修复；只保留合法 token 身份） ----
+out.catalog = (() => {
+  const options = m.catalogProductOptions([
+    { product_key: "cal-1", name: "Calza roja", revision_id: "rev-9" },
+    { product_key: "sin-nombre", name: "  ", revision_id: "rev-2" },
+    null,
+    { product_key: "bad key", name: "X", revision_id: "rev-1" },
+    { product_key: "sin-rev", name: "Polera", revision_id: "bad rev" },
+  ]);
+  return {
+    count: options.length,
+    keys: options.map((o) => o.product_key).join(","),
+    labels: options.map((o) => o.label).join(" | "),
+    revisions: options.map((o) => o.revision_id).join(","),
+    empty: m.catalogProductOptions([]).length,
+    nullInput: m.catalogProductOptions(null).length,
+    notArray: m.catalogProductOptions("cal-1").length,
+  };
+})();
 out.fmtTime = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(m.formatDateTime("2026-09-07T12:30:05Z"));
 out.fmtTimeBad = m.formatDateTime("nope") === "—";
 
@@ -868,7 +888,8 @@ def test_channel_js_api_and_media_paths_controlled() -> None:
                    '/api/v1/channel/listings/', '/api/v1/channel/prices',
                    '/api/v1/channel/ai/suggestions', '/api/v1/channel/jobs/',
                    '/api/v1/channel/plans/',
-                   '/api/v1/products/', '/media-workspace', '/hero-versions'):
+                   '/api/v1/products/', '/api/v1/products/catalog',
+                   '/media-workspace', '/hero-versions'):
         assert needle in src, needle
     assert "encodeURIComponent(accountKey)" in src
     assert "encodeURIComponent(listingKey)" in src
@@ -1112,6 +1133,31 @@ def test_js_time_and_tokens(facts: dict[str, Any]) -> None:
     t = facts["tokens"]
     assert t["ok"] is True and t["badSpace"] is True and t["badSlash"] is True
     assert t["badType"] is True
+
+
+def test_js_catalog_product_options(facts: dict[str, Any]) -> None:
+    """全局商品目录 → 下拉选项：显示西语 name + product_key、带 revision_id、
+    非法 token 丢弃、空/非数组安全退化为空列表（S7 商品库修复）。"""
+    c = facts["catalog"]
+    assert c["count"] == 3
+    assert c["keys"] == "cal-1,sin-nombre,sin-rev"
+    assert c["labels"] == "Calza roja（cal-1） | sin-nombre | Polera（sin-rev）"
+    # 空名称退化为 product_key；非法 revision_id 归空串（不伪造）；顺序保持目录顺序。
+    assert c["revisions"] == "rev-9,rev-2,"
+    assert c["empty"] == 0 and c["nullInput"] == 0 and c["notArray"] == 0
+
+
+def test_channel_js_new_plan_products_come_from_global_catalog() -> None:
+    """S7 商品库修复：新建计划的商品下拉来自全局目录 JSON 端点，不再要求账号详情
+    已有本地 products；未接入商品库时给出清晰中文提示而非静默禁用。"""
+    src = _src()
+    assert "export const CATALOG_API" in src
+    assert "list: () => `/api/v1/products/catalog`" in src
+    assert "catalogProductOptions(data.items)" in src
+    # onAccountSelected 先读账号本地聚合（账号详情合同不变），再从全局目录填充下拉。
+    assert "state.catalogItems = await loadCatalog();" in src
+    assert "商品目录暂无可选商品" in src
+    assert "商品目录加载失败" in src
 
 
 def test_js_zh_maps_with_fallback(facts: dict[str, Any]) -> None:
