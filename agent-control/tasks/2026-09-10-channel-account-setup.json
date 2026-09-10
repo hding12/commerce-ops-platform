@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-10-channel-account-setup",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-10-channel-account-setup",
+  "mode": "implementation",
+  "thinking": "high",
+  "objective": "交付可用的渠道账户配置能力以接入现有Longsee智利店铺。现有ChannelQueryService有list/get_accounts但CommandService无账号配置方法，CLI没有channel注册。实现Application账户upsert经现有写门禁/能力/审计与事务，提供commerce-ops channel account list/upsert命令（参数或JSON配置，credential_ref只引用CredentialStore，不接收或显示密码/token）。读取accounts.py和真实ML/Paris adapter所需配置，提供最小明确CLI字段和示例。不得直接改生产数据；Codex使用新CLI实际配置。只新增账户配置，不分配库存、不发布、不调用生产渠道写API。",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/accounts.py",
+    "commerce-ops/src/commerce_ops/application/channel/services.py",
+    "commerce-ops/src/commerce_ops/application/channel/account_management.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/channel_repository.py",
+    "commerce-ops/src/commerce_ops/cli/channel_accounts.py",
+    "commerce-ops/src/commerce_ops/cli/main.py",
+    "commerce-ops/tests/test_channel_account_management.py",
+    "commerce-ops/tests/test_cli_channel_accounts.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "deploy/**",
+    "commerce-ops/src/commerce_ops/web/**"
+  ],
+  "verification_commands": [
+    "显式临时数据根执行新增账户创建、重跑、更新、读取、只读门禁的定向测试",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "账号必须持久化并可由现有channel overview读取",
+    "重复同配置无重复账号，更新身份关键字段有明确校验",
+    "ML/Paris账户字段契合实际adapter，无真实凭据硬编码",
+    "提交最小补丁和具体CLI调用及测试结果，禁止自行最终验收"
+  ]
+}
