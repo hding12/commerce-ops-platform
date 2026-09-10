@@ -18,6 +18,7 @@
     "commerce-ops/src/commerce_ops/application/intake/workflow_ai.py",
     "commerce-ops/src/commerce_ops/application/intake/codec.py",
     "commerce-ops/src/commerce_ops/application/intake/review.py",
+    "commerce-ops/src/commerce_ops/cli/intake_settings.py",
     "commerce-ops/tests/test_intake_composition.py",
     "commerce-ops/tests/test_intake_production_ports.py",
     "commerce-ops/tests/test_intake_contracts.py",
