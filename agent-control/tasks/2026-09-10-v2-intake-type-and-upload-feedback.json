@@ -14,8 +14,14 @@
     "commerce-ops/tests/test_cli_web_serve.py",
     "commerce-ops/src/commerce_ops/cli/intake_composition.py",
     "commerce-ops/src/commerce_ops/infrastructure/intake/production_ports.py",
+    "commerce-ops/src/commerce_ops/application/intake/contracts.py",
+    "commerce-ops/src/commerce_ops/application/intake/workflow_ai.py",
+    "commerce-ops/src/commerce_ops/application/intake/codec.py",
+    "commerce-ops/src/commerce_ops/application/intake/review.py",
     "commerce-ops/tests/test_intake_composition.py",
-    "commerce-ops/tests/test_intake_production_ports.py"
+    "commerce-ops/tests/test_intake_production_ports.py",
+    "commerce-ops/tests/test_intake_contracts.py",
+    "commerce-ops/tests/test_intake_workflow_ai.py"
   ],
   "forbidden_paths": [
     "**/workspace/**",
@@ -34,7 +40,8 @@
   ],
   "acceptance_criteria": [
     "内置目录仍严格只加载既有正式适配器，不新增 alfombras 或其它固定新品类；下拉框追加稳定的通用 AI 新类目入口，不冒充 Registry Definition",
-    "选择通用新类目入口可以启动同一 Intake LLM 生成流程，Proposal 使用稳定待补适配器标记，校验产生 product_type_not_registered 并阻止 Apply；已知品类流程不回归",
+    "选择通用新类目入口可以启动同一 Intake LLM 生成流程；LLM 额外输出可持久化的通用初始品类候选（稳定 machine token，不是渠道 ID），并提取基础字段/补充事实到 Proposal；校验产生 product_type_not_registered 并阻止 Apply；已知品类流程不回归",
+    "通用初始品类候选和基础字段在 Intake Session/Proposal 中可回看、编辑、序列化恢复，后续渠道内容生成可消费这些通用事实",
     "渠道 category path/ID 不进入 Product/Proposal，由各渠道适配器后续搜索官方结果并由用户确认",
     "创建响应只有 rejected 且无 accepted/duplicates 时不跳转到空会话，当前页显示稳定中文拒绝原因并可再次提交；纯文本创建仍正常跳转，部分通过仍正常进入会话",
     "服务端新增日志只记录 accepted/duplicates/rejected/warnings 数量等结构化计数，不记录文件名、正文、路径、bytes、token 或凭证",
