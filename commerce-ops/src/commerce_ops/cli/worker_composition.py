@@ -94,18 +94,33 @@ def _require_credential_resolver_shape(resolver: object) -> None:
 
 
 def _default_credential_resolver(bundle: "WorkerBundle") -> object:
-    """统一文件凭证解析器（``FileCredentialResolver`` 包装 ``CredentialStore``）。
+    """统一文件凭证解析器（服务组只读面 + ``FileCredentialResolver``）。
 
     只按 ``bundle.config.secrets_root`` 词法构造；**零 IO**（不 initialize / 不
-    读取 / 不创建目录）；credential_ref 只在渠道实际出站调用时经
-    ``CredentialStore.read`` 解析（目录/矩阵/损坏/过期一律 fail-closed）。
+    读取 / 不创建目录）。正式凭证由 root 以 ``root:commerce-ops``、0640 矩阵
+    管理，Worker 只能通过服务组只读面解析；credential_ref 只在渠道实际出站
+    调用时读取，过期/损坏仍 fail-closed。
     """
+    import grp
+
     from commerce_ops.infrastructure.credentials import (
         CredentialStore,
         FileCredentialResolver,
+        ServiceCredentialReader,
+        service_group_profile,
     )
 
-    return FileCredentialResolver(CredentialStore(bundle.config.secrets_root))
+    try:
+        gid = grp.getgrnam("commerce-ops").gr_gid
+    except KeyError:
+        # 本地/测试环境没有部署服务组时保留私有凭证根语义；正式安装始终
+        # 创建 commerce-ops 组并走 root:commerce-ops 只读矩阵。
+        return FileCredentialResolver(CredentialStore(bundle.config.secrets_root))
+    reader = ServiceCredentialReader(
+        bundle.config.secrets_root,
+        profile=service_group_profile(owner_uid=0, group_gid=gid),
+    )
+    return FileCredentialResolver(reader)
 
 
 def build_channel_adapters(
