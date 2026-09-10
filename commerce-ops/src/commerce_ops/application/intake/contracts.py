@@ -91,6 +91,18 @@ MAX_ISSUE_CODE = 200  # 审计 errors/warnings code 长度上限
 
 DEFAULT_HERO_VERSION_NAME = "首版主图"
 
+#: 通用「AI 新类目（待补适配器）」保留 token（追加须 Codex 审核）。它不是真实
+#: 品类名，也**不注册**进 ``ProductTypeRegistry``；用于未登记品类先生成可持久化
+#: 的临时审核草稿，基础事实仍写在 ``product_fields``。
+PENDING_PRODUCT_TYPE_KEY = "ai-unclassified"
+PENDING_ADAPTER_VERSION = "pending"
+PENDING_PRODUCT_TYPE_LABEL_ES = "AI 识别新类目（待补适配器）"
+#: 通用保留类型缺少 LLM 候选时的稳定 unknown 候选（不是渠道 ID，也不注册进
+#: Registry）：保证 generic 草稿总有可持久化的初始品类候选。
+UNKNOWN_PRODUCT_TYPE_CANDIDATE = "categoria_desconocida"
+#: AI 新类目候选西语标签的长度上限。
+MAX_PRODUCT_TYPE_CANDIDATE_LABEL = 200
+
 # AI Run 最小审计的 Profile 摘要白名单键（冻结配置摘要；不含 credential_ref /
 # parameters / 任何敏感键 —— 白名单之外的键构造即拒绝，fail-closed）。
 PROFILE_SUMMARY_KEYS = frozenset(
@@ -910,6 +922,9 @@ class ProposalDraft:
     product_key_candidate: str
     name_es: str
     initial_hero_version_name: str
+    # 可选 AI 新类目候选（与 __init__ 参数顺序一致）。
+    product_type_candidate: str | None
+    product_type_candidate_label_es: str | None
     product_fields: tuple[ProposalField, ...]
     styles: tuple[DraftStyle, ...]
     unused_media_ids: tuple[str, ...]
@@ -926,6 +941,9 @@ class ProposalDraft:
         product_key_candidate: object,
         name_es: object,
         initial_hero_version_name: object = DEFAULT_HERO_VERSION_NAME,
+        # 可选 AI 新类目候选：放在必填参数之后（keyword-only；仅风格顺序约定）。
+        product_type_candidate: object = None,
+        product_type_candidate_label_es: object = None,
         product_fields: object = (),
         styles: object = (),
         unused_media_ids: object = (),
@@ -941,6 +959,23 @@ class ProposalDraft:
         cleaned_unused = _clean_media_ids(unused_media_ids, field="unused_media_ids")
         cleaned_warnings = _clean_unique_machine_tokens(warnings, field="warnings")
         cleaned_errors = _clean_unique_machine_tokens(errors, field="errors")
+
+        # AI 新类目候选（可选）：machine token + 可选西语 label；两者均安全校验，
+        # 绝不允许渠道 category ID（只接受小写 token 形状）。有 label 必须有候选。
+        cleaned_candidate: str | None = None
+        if product_type_candidate is not None:
+            cleaned_candidate = _clean_machine(
+                product_type_candidate, field="product_type_candidate")
+        cleaned_candidate_label: str | None = None
+        if product_type_candidate_label_es is not None:
+            cleaned_candidate_label = _clean_text(
+                product_type_candidate_label_es,
+                field="product_type_candidate_label_es",
+                max_length=MAX_PRODUCT_TYPE_CANDIDATE_LABEL)
+            if cleaned_candidate is None:
+                _fail("product_type_candidate_label_es",
+                      "label_without_candidate",
+                      "a candidate label requires a product type candidate")
 
         style_ids: list[str] = []
         variant_ids: list[str] = []
@@ -961,6 +996,9 @@ class ProposalDraft:
         object.__setattr__(self, "ai_run_id", _clean_opaque(ai_run_id, field="ai_run_id"))
         object.__setattr__(self, "product_type_key", _clean_machine(product_type_key, field="product_type_key"))
         object.__setattr__(self, "adapter_version", _clean_version_token(adapter_version, field="adapter_version"))
+        object.__setattr__(self, "product_type_candidate", cleaned_candidate)
+        object.__setattr__(self, "product_type_candidate_label_es",
+                           cleaned_candidate_label)
         object.__setattr__(self, "product_key_candidate", _clean_kebab(product_key_candidate, field="product_key_candidate"))
         object.__setattr__(self, "name_es", _clean_text(name_es, field="name_es", max_length=MAX_NAME_ES))
         object.__setattr__(
@@ -1350,5 +1388,10 @@ __all__ = [
     "IntakeSession",
     "IntakeSessionRepository",
     "DEFAULT_HERO_VERSION_NAME",
+    "PENDING_PRODUCT_TYPE_KEY",
+    "PENDING_ADAPTER_VERSION",
+    "PENDING_PRODUCT_TYPE_LABEL_ES",
+    "UNKNOWN_PRODUCT_TYPE_CANDIDATE",
+    "MAX_PRODUCT_TYPE_CANDIDATE_LABEL",
     "PROFILE_SUMMARY_KEYS",
 ]

@@ -902,6 +902,9 @@ def test_review_projection_is_complete_and_sanitized() -> None:
         proposal = data["proposal"]
         assert proposal is not None
         assert proposal["product_type_key"] == PT_KEY
+        # AI 新类目候选公开面（可选；无候选为 null，绝不是渠道 category ID）
+        assert proposal["product_type_candidate"] is None
+        assert proposal["product_type_candidate_label_es"] is None
         assert proposal["name_es"] == "Calza deportiva"
         field = proposal["product_fields"][0]
         assert field["field_key"] == "brand"

@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -28,9 +30,12 @@ from fastapi.testclient import TestClient
 from commerce_ops.application.contracts import Role
 from commerce_ops.web import (
     X_AUTHENTICATED_USER,
+    X_CSRF_TOKEN,
+    X_IDEMPOTENCY_KEY,
     FixedUserAccessResolver,
     create_app,
 )
+from commerce_ops.web.api import IntakeApiServices, create_intake_router
 from commerce_ops.web.pages import intake as intake_pages
 
 _INT_AKE_JS = (
@@ -385,8 +390,27 @@ const out = {
     { product_type_key: "shoes" },
     { product_type_key: "blank", label_es: "", adapter_version: "v9" },
   ]),
+  // AI 初始品类候选只读文案（label + machine token；无候选 → 空串）
+  ptypeCandidateLabelKey: m.productTypeCandidateText("categoria_generica", "Categoría genérica"),
+  ptypeCandidateKeyOnly: m.productTypeCandidateText("categoria_generica", null),
+  ptypeCandidateBlankLabel: m.productTypeCandidateText("categoria_generica", "   "),
+  ptypeCandidateTrim: m.productTypeCandidateText(" cat ", " Label "),
+  ptypeCandidateEmpty: [
+    m.productTypeCandidateText(null, "X"),
+    m.productTypeCandidateText(undefined, "X"),
+    m.productTypeCandidateText("", "X"),
+    m.productTypeCandidateText("   ", "X"),
+  ],
   diagKnown: m.diagnosticsZh("variant_missing_hero_media"),
   diagFallback: m.diagnosticsZh("some_unknown_code"),
+  // 通用「待补适配器」：既有确定性校验码 product_type_not_registered → 中文提示
+  diagAdapterMissing: m.diagnosticsZh("product_type_not_registered"),
+  // 创建响应「全部被拒」：只有 rejected（无 accepted/duplicates）才留在上传页
+  allRejectedOnly: m.allUploadsRejected({ accepted: [], duplicates: [], rejected: [{ file_ref: "file-1", issues: ["dimensions_too_small"] }], warnings: [] }),
+  allRejectedPartial: m.allUploadsRejected({ accepted: [{ file_ref: "file-1", media_id: "m1" }], duplicates: [], rejected: [{ file_ref: "file-2", issues: ["decode_failed"] }], warnings: [] }),
+  allRejectedDuplicateOnly: m.allUploadsRejected({ accepted: [], duplicates: [{ file_ref: "file-1", media_id: "m1" }], rejected: [], warnings: [] }),
+  allRejectedTextOnly: m.allUploadsRejected({ accepted: [], duplicates: [], rejected: [], warnings: [] }),
+  allRejectedMissing: m.allUploadsRejected({}),
   // accepted/rejected/duplicate 交错：按响应 file_ref 数字序号恢复原提交顺序
   interleaved: m.createOutcomeMap(["k0", "k1", "k2", "k3"], {
     accepted: [
@@ -622,6 +646,33 @@ def test_intake_js_ai_startable_and_product_types_shape(tmp_path: Path) -> None:
     ]
 
 
+def test_intake_js_product_type_candidate_readonly_display(tmp_path: Path) -> None:
+    """AI 初始品类候选只读文案：label + machine token；无候选不渲染。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["ptypeCandidateLabelKey"] == "Categoría genérica (categoria_generica)"
+    assert facts["ptypeCandidateKeyOnly"] == "categoria_generica"
+    assert facts["ptypeCandidateBlankLabel"] == "categoria_generica"
+    assert facts["ptypeCandidateTrim"] == "Label (cat)"
+    assert facts["ptypeCandidateEmpty"] == ["", "", "", ""]
+
+
+def test_intake_js_product_type_candidate_not_applyable_source() -> None:
+    """源码断言：候选仅作只读展示，不进入 select 选项/可提交类型，也不当渠道 ID。"""
+    js = _INT_AKE_JS.read_text(encoding="utf-8")
+    assert "export function productTypeCandidateText(" in js
+    start = js.index("function renderContentPanel(")
+    seg = js[start: js.index("function dimensionTags(", start)]
+    # 只读行文案与渲染（对所有角色可见，位于 canWrite 分支之前）
+    assert "AI 初始品类候选（待补适配器，只读）：" in seg
+    assert "productTypeCandidateText(\n      prop.product_type_candidate, prop.product_type_candidate_label_es)" in seg
+    assert seg.index("AI 初始品类候选") < seg.index("if (canWrite) {")
+    # 候选不得进入 select 选项，也不得作为 switch_product_type 的可提交值
+    assert 'ptypeSelect.append(el("option", { value: o.value, text: o.label }))' in seg
+    apply_seg = seg[seg.index('const apply = el("button"'):]
+    assert "product_type_candidate" not in apply_seg
+    assert "ptypeSelect.value = currentType" in seg  # 仅正式 product_type_key 决定选中值
+
+
 def test_intake_js_file_ref_index_and_diagnostics_zh(tmp_path: Path) -> None:
     facts = _run_intake_js_facts(tmp_path)
     assert facts["fileRefIndex"] == [
@@ -664,6 +715,137 @@ def test_intake_js_viewer_safe_init_and_readonly_fields_sources() -> None:
     assert "初始主图版本名（initial_hero_version_name）" in js
     assert "仅 canWrite 渲染「应用类型」" in js
     assert "edit_product_key_candidate" in js and "edit_initial_hero_version_name" in js
+
+
+def test_intake_js_all_uploads_rejected_decision(tmp_path: Path) -> None:
+    """只有 rejected（无 accepted/duplicates）→ 留在上传页；部分通过/纯文本照常跳转。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["allRejectedOnly"] is True
+    assert facts["allRejectedPartial"] is False
+    assert facts["allRejectedDuplicateOnly"] is False
+    assert facts["allRejectedTextOnly"] is False
+    assert facts["allRejectedMissing"] is False
+
+
+def test_intake_js_all_uploads_rejected_source_no_navigation() -> None:
+    """源码断言：全拒时先显示原因并刷新提交按钮，不直接跳转会话。"""
+    js = _INT_AKE_JS.read_text(encoding="utf-8")
+    assert "export function allUploadsRejected(" in js
+    assert "if (allUploadsRejected(filesOut)) {" in js
+    assert "所有图片都未通过入库门禁" in js
+    # 全拒分支必须先于会话跳转，且分支内 return（不落到 window.location.assign）
+    start = js.index("if (allUploadsRejected(filesOut)) {")
+    branch = js[start: js.index("      if (isOpaqueToken(sessionId)) {", start)]
+    assert "window.location.assign" not in branch
+    assert "refreshSubmit();" in branch
+
+
+def test_intake_js_diagnostics_product_type_not_registered(tmp_path: Path) -> None:
+    """通用「待补适配器」展示：既有稳定码 product_type_not_registered 有中文文案且说明 Apply 被阻止（不新增品类）。"""
+    facts = _run_intake_js_facts(tmp_path)
+    text = facts["diagAdapterMissing"]
+    assert "待补适配器" in text
+    assert "Apply" in text
+    assert text != facts["diagFallback"]
+
+
+# ---------------------------------------------------------------------------
+# 创建端点结构化计数日志（只记数量；不含文件名 / 正文 / 路径 / bytes / token）
+# ---------------------------------------------------------------------------
+
+
+class _FakeCreate:
+    """最小 create 服务：记录命令并返回预置结果（不触 Repository / 文件）。"""
+
+    def __init__(self, result: Any) -> None:
+        self.result = result
+        self.calls: list[Any] = []
+
+    def create(self, command: Any) -> Any:
+        self.calls.append(command)
+        return self.result
+
+
+def _create_result(*, accepted: int, rejected: int) -> Any:
+    # 鸭子类型结果对象：只提供投影所需字段（不构造 Application DTO）。
+    accepted_items = tuple(
+        SimpleNamespace(
+            file_ref=f"file-{index + 1}",
+            fact=SimpleNamespace(
+                media_id="m-0001", filename=f"ok-{index}.jpg",
+                image_format="jpeg", width=800, height=800,
+            ),
+        )
+        for index in range(accepted)
+    )
+    rejected_items = tuple(
+        SimpleNamespace(file_ref=f"file-{accepted + index + 1}",
+                        issues=(SimpleNamespace(value="decode_failed"),))
+        for index in range(rejected)
+    )
+    return SimpleNamespace(
+        session_id="session-fake",
+        status=SimpleNamespace(value="created"),
+        accepted=accepted_items,
+        duplicates=(),
+        rejected=rejected_items,
+        warnings=(),
+    )
+
+
+def _build_create_app(create_service: Any) -> Any:
+    bundle = IntakeApiServices(
+        query=None,
+        create=create_service,
+        generation_start=None,
+        # 构造默认进程内调度器只消费 generation_complete。
+        generation_complete=SimpleNamespace(complete=lambda **kwargs: None),
+        review=None,
+        validation=None,
+        submission=None,
+        media=None,
+        product_types=None,
+    )
+    app = build_app()
+    app.include_router(create_intake_router(bundle))
+    return app
+
+
+def test_intake_api_create_logs_only_structural_counts(caplog: Any) -> None:
+    """创建处理只记 accepted/duplicates/rejected/warnings 计数；不泄露文件名 / 正文 / 幂等键。"""
+    secret_name = "llave-secreta-9f3a.jpg"
+    secret_text = "texto-secreto-7b21"
+    secret_idem = "idem-secreto-4c07"
+    create = _FakeCreate(_create_result(accepted=1, rejected=1))
+    app = _build_create_app(create)
+    with caplog.at_level(logging.INFO, logger="commerce_ops.web.api.intake"):
+        with TestClient(app, headers={X_AUTHENTICATED_USER: "bob"}) as client:
+            csrf = app.state.csrf.issue(actor="bob", host="testserver")
+            resp = client.post(
+                "/api/v1/intake/sessions",
+                data={"description": secret_text},
+                files=[("files", (secret_name, b"fake-image", "image/jpeg"))],
+                headers={
+                    X_CSRF_TOKEN: csrf,
+                    X_IDEMPOTENCY_KEY: secret_idem,
+                    "Origin": "http://testserver",
+                },
+            )
+    assert resp.status_code == 200
+    assert len(create.calls) == 1
+    records = [record for record in caplog.records
+               if record.name == "commerce_ops.web.api.intake"]
+    messages = [record.getMessage() for record in records]
+    assert any(
+        "accepted=1" in message and "duplicates=0" in message
+        and "rejected=1" in message and "warnings=0" in message
+        for message in messages
+    ), messages
+    joined = "\n".join(messages)
+    assert secret_name not in joined
+    assert secret_text not in joined
+    assert secret_idem not in joined
+    assert "http" not in joined
 
 
 def test_intake_js_field_value_editing_and_action_gate(tmp_path: Path) -> None:

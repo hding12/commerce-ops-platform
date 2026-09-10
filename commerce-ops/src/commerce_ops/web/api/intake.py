@@ -5,7 +5,8 @@ GET 媒体端点（全部位于 ``/api/v1/intake`` 前缀下）：
 
 - ``POST /sessions``：multipart 创建（``description`` 文本 + ``files``），
   ``file_ref`` 按请求顺序生成；``session_id`` 由 (actor, Idempotency-Key)
-  单向确定性派生。
+  单向确定性派生。创建返回后记一条**结构化计数**日志（accepted/duplicates/
+  rejected/warnings 数量），不记文件名 / 正文 / 路径 / bytes / token / 凭证。
 - ``GET /sessions/{session_id}``：受保护 Session 公开投影。
 - ``POST /sessions/{session_id}/ai-runs``：启动一次 AI 生成。**顺序纪律**：
   READ/Session 门禁与全部投影依赖（media assets、product types 选项）在
@@ -847,6 +848,11 @@ def _proposal_to_public(proposal: ProposalDraft | None) -> dict[str, Any] | None
         "ai_run_id": proposal.ai_run_id,
         "product_type_key": proposal.product_type_key,
         "adapter_version": proposal.adapter_version,
+        # AI 新类目候选（可选）：machine token + 可选西语 label；绝不是渠道
+        # category ID（只由 AI 提议，正式 ID 由 channel adapter 后续搜索并经用户确认）。
+        "product_type_candidate": proposal.product_type_candidate,
+        "product_type_candidate_label_es":
+            proposal.product_type_candidate_label_es,
         "product_key_candidate": proposal.product_key_candidate,
         "name_es": proposal.name_es,
         "initial_hero_version_name": proposal.initial_hero_version_name,
@@ -1136,6 +1142,15 @@ def create_intake_router(
             context=ctx,
         )
         result = await run_in_threadpool(services.create.create, command)
+        # 结构化计数日志（未来排障用）：只记数量，不记文件名 / 正文 / 路径 /
+        # bytes / token / 凭证。
+        logger.info(
+            "intake create processed: accepted=%d duplicates=%d rejected=%d warnings=%d",
+            len(result.accepted),
+            len(result.duplicates),
+            len(result.rejected),
+            len(result.warnings),
+        )
         return Response(
             content=json.dumps({"data": _create_result_to_public(result)}, ensure_ascii=False),
             media_type="application/json",

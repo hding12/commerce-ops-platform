@@ -186,6 +186,32 @@ def test_roundtrip_is_lossless_and_canonical() -> None:
     assert intake_codec.encode_session(session) == payload
 
 
+def test_roundtrip_preserves_product_type_candidate_optional() -> None:
+    """AI 新类目候选 codec round-trip：有值持久化/恢复，无值不写键（旧文档兼容）。"""
+    from_legacy = intake_codec.decode_session(
+        canon(session_obj()).encode("utf-8"))
+    assert from_legacy.proposal.product_type_candidate is None
+    # 无候选：编码不出现新键（旧格式逐字节兼容）
+    assert b"product_type_candidate" not in intake_codec.encode_session(
+        from_legacy)
+
+    # 有候选 + 西语 label：decode→encode 逐字节稳定，字段可恢复
+    raw = proposal_obj()
+    raw["product_type_candidate"] = "categoria_generica"
+    raw["product_type_candidate_label_es"] = "Categoría genérica"
+    payload = canon(session_obj(proposal=raw)).encode("utf-8")
+    session = intake_codec.decode_session(payload)
+    assert session.proposal.product_type_candidate == "categoria_generica"
+    assert session.proposal.product_type_candidate_label_es == \
+        "Categoría genérica"
+    assert intake_codec.encode_session(session) == payload
+
+    # 非法候选（渠道 ID 形态）→ codec 拒绝（不静默修复）
+    bad = proposal_obj()
+    bad["product_type_candidate"] = "MLC1234"
+    _assert_reason(canon(session_obj(proposal=bad)), "invalid_token")
+
+
 def test_roundtrip_preserves_review_ordering_of_lists() -> None:
     # style / variant / 媒体 / 字段 / 证据顺序不能被排序破坏（仅 object 键排序）
     styles = [

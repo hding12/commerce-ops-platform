@@ -117,6 +117,10 @@ _PROPOSAL_KEYS = frozenset(
         "styles",
     }
 )
+#: 可选 Proposal 键（AI 新类目候选）：仅当有值时编码写入；缺失时解码为 None，
+#: 旧文档（无此键）保持逐字节兼容（不重编码出空键）。
+_PROPOSAL_OPTIONAL_KEYS = frozenset(
+    {"product_type_candidate", "product_type_candidate_label_es"})
 _STYLE_KEYS = frozenset({"style_id", "name_es", "fields", "variants"})
 _VARIANT_KEYS = frozenset(
     {
@@ -183,6 +187,18 @@ def _expect_object(value: object, allowed: frozenset[str], where: str) -> dict[s
     if not isinstance(value, Mapping):
         _fail(where, "invalid_type", f"{where} must be a JSON object")
     if set(value.keys()) != set(allowed):
+        _fail(where, "unknown_field", f"{where} contains unknown or missing fields")
+    return dict(value)
+
+
+def _expect_object_with_optional(
+    value: object, required: frozenset[str], optional: frozenset[str], where: str
+) -> dict[str, Any]:
+    """必填键集 + 可选键集：允许多选键缺失/存在，但未知键仍 fail-closed。"""
+    if not isinstance(value, Mapping):
+        _fail(where, "invalid_type", f"{where} must be a JSON object")
+    keys = set(value.keys())
+    if not required <= keys or not keys <= required | optional:
         _fail(where, "unknown_field", f"{where} contains unknown or missing fields")
     return dict(value)
 
@@ -347,7 +363,8 @@ def _style_from_raw(raw: Mapping[str, Any], where: str) -> DraftStyle:
 
 
 def _proposal_from_raw(raw: Mapping[str, Any], where: str) -> ProposalDraft:
-    obj = _expect_object(raw, _PROPOSAL_KEYS, where)
+    obj = _expect_object_with_optional(raw, _PROPOSAL_KEYS,
+                                      _PROPOSAL_OPTIONAL_KEYS, where)
     product_fields = obj["product_fields"]
     styles = obj["styles"]
     if not isinstance(product_fields, list) or not isinstance(styles, list):
@@ -356,6 +373,12 @@ def _proposal_from_raw(raw: Mapping[str, Any], where: str) -> ProposalDraft:
         ai_run_id=_expect_str(obj["ai_run_id"], f"{where}.ai_run_id"),
         product_type_key=_expect_str(obj["product_type_key"], f"{where}.product_type_key"),
         adapter_version=_expect_str(obj["adapter_version"], f"{where}.adapter_version"),
+        product_type_candidate=_expect_nullable_str(
+            obj.get("product_type_candidate"),
+            f"{where}.product_type_candidate"),
+        product_type_candidate_label_es=_expect_nullable_str(
+            obj.get("product_type_candidate_label_es"),
+            f"{where}.product_type_candidate_label_es"),
         product_key_candidate=_expect_str(obj["product_key_candidate"], f"{where}.product_key_candidate"),
         name_es=_expect_str(obj["name_es"], f"{where}.name_es"),
         initial_hero_version_name=_expect_str(obj["initial_hero_version_name"], f"{where}.initial_hero_version_name"),
@@ -552,7 +575,7 @@ def _style_doc(style: DraftStyle) -> dict[str, Any]:
 
 
 def _proposal_doc(proposal: ProposalDraft) -> dict[str, Any]:
-    return {
+    doc: dict[str, Any] = {
         "ai_run_id": proposal.ai_run_id,
         "product_type_key": proposal.product_type_key,
         "adapter_version": proposal.adapter_version,
@@ -566,6 +589,13 @@ def _proposal_doc(proposal: ProposalDraft) -> dict[str, Any]:
         "product_fields": [_field_doc(field) for field in proposal.product_fields],
         "styles": [_style_doc(style) for style in proposal.styles],
     }
+    # AI 新类目候选（可选）：无值时不写键（旧文档逐字节兼容）。
+    if proposal.product_type_candidate is not None:
+        doc["product_type_candidate"] = proposal.product_type_candidate
+    if proposal.product_type_candidate_label_es is not None:
+        doc["product_type_candidate_label_es"] = \
+            proposal.product_type_candidate_label_es
+    return doc
 
 
 def _audit_doc(audit: AiRunAudit) -> dict[str, Any]:

@@ -115,6 +115,10 @@ INTAKE_TIMEOUT_SECONDS = 60.0
 #: 审核解释（explanation_zh）。**AI 永不决定**价格/库存/成本/渠道 ID/发布——
 #: 这些正式值不在 Proposal Schema 内，任何携带尝试都会被下游 Schema 拒绝；
 #: 只补可验证字段，缺失/歧义不猜测（低置信度或省略）。
+#: 品类纪律：先从输入判定**通用初始品类**；命中已登记类型时仍以用户选择的
+#: 正式类型为准；未命中时输出可持久化的 machine token 候选（绝不用渠道
+#: category ID/数字码），并把可验证基础事实写进 product_fields 供后续渠道
+#: 内容生成消费。
 INTAKE_PRODUCTION_PROMPT = (
     "Eres el asistente de alta de productos de Commerce Ops para Chile.\n"
     "A partir del texto de la página y de las fotos del contexto, genera el "
@@ -129,6 +133,21 @@ INTAKE_PRODUCTION_PROMPT = (
     "breve en 中文 (chino) indicando la evidencia del contexto cuando exista.\n"
     "- Solo completa campos verificables en el contexto; si un dato falta o es "
     "ambiguo, no lo inventes: omítelo o márcalo con confianza baja.\n"
+    "- Primero determina la categoría inicial general a partir del contexto.\n"
+    "- Si esa categoría coincide con un tipo de producto registrado, el tipo "
+    "formal elegido por el usuario prevalece: no lo cambies.\n"
+    "- Si no coincide con ningún tipo registrado, entrega en "
+    "product_type_candidate un token de máquina en minúsculas, sin espacios "
+    "(snake_case o kebab-case; solo [a-z0-9._-], empezando por letra) que "
+    "describa la categoría inicial; opcionalmente añade "
+    "product_type_candidate_label_es en es-CL. Está prohibido usar o inventar "
+    "IDs o códigos de categoría de canal (por ejemplo IDs numéricos o códigos "
+    "de Mercado Libre): el ID oficial de categoría lo busca después el "
+    "adaptador del canal y lo confirma el usuario.\n"
+    "- Cuando la categoría no esté registrada, extrae en product_fields la "
+    "mayor cantidad posible de hechos básicos verificables (por ejemplo "
+    "material, color, medidas, uso), para reutilizarlos al generar el "
+    "contenido de canal; no incluyas precios, stock, costos ni IDs de canal.\n"
 )
 
 # ---------------------------------------------------------------------------

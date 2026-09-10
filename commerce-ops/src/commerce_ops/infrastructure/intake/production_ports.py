@@ -140,6 +140,9 @@ from product_ingest.contracts import (
 )
 
 from commerce_ops.application.intake.contracts import (
+    PENDING_ADAPTER_VERSION,
+    PENDING_PRODUCT_TYPE_KEY,
+    PENDING_PRODUCT_TYPE_LABEL_ES,
     DraftVariant,
     IntakeSession,
     ProposalDraft,
@@ -176,6 +179,10 @@ __all__ = [
     "REASON_PREPARATION_INPUT_INVALID",
     "REASON_PREPARATION_NO_PROPOSAL",
     "REASON_PREPARATION_SESSION_NOT_APPLICABLE",
+    # 通用「AI 新类目（待补适配器）」保留 token（追加须 Codex 审核）
+    "PENDING_PRODUCT_TYPE_KEY",
+    "PENDING_ADAPTER_VERSION",
+    "PENDING_PRODUCT_TYPE_LABEL_ES",
     "ISSUE_PRODUCT_TYPE_NOT_REGISTERED",
     "ISSUE_UNKNOWN_FIELD",
     "ISSUE_MISSING_SCOPE_POLICY",
@@ -227,6 +234,15 @@ ISSUE_TEXT_TOO_LONG: Final[str] = "text_too_long"
 ISSUE_DIMENSION_REQUIRED: Final[str] = "dimension_required"
 #: Definition 不使用该维度但 Variant 带了维度。
 ISSUE_DIMENSION_NOT_ALLOWED: Final[str] = "dimension_not_allowed"
+
+# ---------------------------------------------------------------------------
+# 通用「AI 新类目（待补适配器）」保留 token（追加须 Codex 审核）
+# ---------------------------------------------------------------------------
+
+# 通用「AI 新类目（待补适配器）」保留 token 的权威定义在 application 合同层
+# （``application.intake.contracts``）；本层只引用/再导出，不另立第二套。
+# ``PENDING_PRODUCT_TYPE_KEY`` / ``PENDING_ADAPTER_VERSION`` /
+# ``PENDING_PRODUCT_TYPE_LABEL_ES`` 均由上方 contracts 导入。
 
 #: 小写 ASCII kebab-case（product_key 权威形态；与 compile 同形）。
 _KEBAB_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
@@ -1207,7 +1223,10 @@ class ConfiguredIntakeGenerationResolver:
     ``resolve`` 返回冻结 ``IntakeGenerationConfig``：
 
     - ``product_type_key`` 未在配置声明 → 稳定 ``ConfigurationError``
-      （reason ``product_type_unconfigured``；不回显 key）。
+      （reason ``product_type_unconfigured``；不回显 key）——唯一例外是通用保留
+      token ``PENDING_PRODUCT_TYPE_KEY``：它不是真实品类（不进入配置行/registry），
+      但返回同一 profile/prompt 与临时 ``PENDING_ADAPTER_VERSION``，以便先生成
+      可持久化的临时审核草稿；Registry 无此组合，校验/Apply 仍阻断。
     - ``has_media=True`` 但 Profile 无 vision 能力 → 稳定
       ``ConfigurationError``（reason ``vision_required``）——在 AI_RUNNING
       持久化之前 fail-closed（Application 层以同一语义兜底）。
@@ -1238,6 +1257,12 @@ class ConfiguredIntakeGenerationResolver:
             raise _invalid("has_media", REASON_DEPENDENCY_INVALID,
                            "has_media must be a boolean")
         adapter_version = self._settings.adapter_version_for(product_type_key)
+        if adapter_version is None \
+                and product_type_key == PENDING_PRODUCT_TYPE_KEY:
+            # 通用未知品类入口：同一 profile/prompt，临时 adapter_version。该组合
+            # 未注册于 ProductTypeRegistry，校验/Apply 继续以
+            # product_type_not_registered 阻断（不伪装成已登记 Product Type）。
+            adapter_version = PENDING_ADAPTER_VERSION
         if adapter_version is None:
             raise ConfigurationError(
                 "no generation configuration is declared for this product type",

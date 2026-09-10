@@ -164,11 +164,15 @@ def proposal(
     warnings: tuple[str, ...] = ("w1",),
     errors: tuple[str, ...] = (),
     product_fields: tuple[ProposalField, ...] = (pfield(field_key="brand", value=val_obj(code="nike", label_es="Nike")),),
+    product_type_candidate: str | None = None,
+    product_type_candidate_label_es: str | None = None,
 ) -> ProposalDraft:
     return ProposalDraft(
         ai_run_id=ai_run_id,
         product_type_key=product_type_key,
         adapter_version=adapter_version,
+        product_type_candidate=product_type_candidate,
+        product_type_candidate_label_es=product_type_candidate_label_es,
         product_key_candidate=key_candidate,
         name_es=name_es,
         initial_hero_version_name="首版主图",
@@ -370,6 +374,52 @@ def test_every_transition_bumps_version_and_updated_at() -> None:
 # ---------------------------------------------------------------------------
 # 人工编辑
 # ---------------------------------------------------------------------------
+
+
+def test_generic_candidate_survives_edit_product_name_and_edit_field() -> None:
+    """通用 AI 新类目草稿：经 edit_product_name / edit_field 重建后候选仍存在。
+
+    `review._copy_proposal` 回归守卫：审核编辑不得静默丢弃
+    `product_type_candidate` / `product_type_candidate_label_es`。
+    """
+    from commerce_ops.application.intake.contracts import (
+        PENDING_ADAPTER_VERSION,
+        PENDING_PRODUCT_TYPE_KEY,
+    )
+
+    base = review_session(
+        version=1,
+        proposal=proposal(
+            product_type_key=PENDING_PRODUCT_TYPE_KEY,
+            adapter_version=PENDING_ADAPTER_VERSION,
+            product_type_candidate="categoria_generica_cocina",
+            product_type_candidate_label_es="Categoría genérica",
+        ),
+    )
+    renamed = review_mod.edit_product_name(base, name_es="Producto nuevo", at=T1)
+    assert renamed.proposal.name_es == "Producto nuevo"
+    assert renamed.proposal.product_type_candidate == \
+        "categoria_generica_cocina"
+    assert renamed.proposal.product_type_candidate_label_es == \
+        "Categoría genérica"
+
+    edited = review_mod.edit_field(
+        renamed, field_key="brand",
+        value_json=val_obj(code="adidas", label_es="Adidas"),
+        scope=FieldScope.PRODUCT, at=T1,
+    )
+    assert edited.proposal.product_type_candidate == \
+        "categoria_generica_cocina"
+    assert edited.proposal.product_type_candidate_label_es == \
+        "Categoría genérica"
+    # 基础事实（product_fields）仍在，且编辑生效
+    assert [field.field_key for field in edited.proposal.product_fields] == [
+        "brand"]
+    assert edited.proposal.product_fields[0].value_json == val_obj(
+        code="adidas", label_es="Adidas")
+    # 通用保留组合未变（草稿仍标记待补适配器）
+    assert edited.proposal.product_type_key == PENDING_PRODUCT_TYPE_KEY
+    assert edited.proposal.adapter_version == PENDING_ADAPTER_VERSION
 
 
 def test_edit_field_marks_manual_and_keeps_original() -> None:

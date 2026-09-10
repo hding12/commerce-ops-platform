@@ -339,6 +339,52 @@ def test_map_valid_proposal_generates_existing_draft() -> None:
     assert draft.unused_media_ids == ("m_0003",)
 
 
+def test_map_product_type_candidate_optional_and_stable_unknown_for_generic() -> None:
+    """AI 新类目候选：已登记类型可选；通用保留类型缺候选时回退稳定 unknown。"""
+    from commerce_ops.application.intake.contracts import (
+        PENDING_ADAPTER_VERSION,
+        PENDING_PRODUCT_TYPE_KEY,
+        UNKNOWN_PRODUCT_TYPE_CANDIDATE,
+    )
+
+    # 已登记类型：缺候选不阻断
+    assert _map(ai_proposal()).product_type_candidate is None
+    # 提供候选：严格校验并持久化（machine token + 可选西语 label）
+    data = ai_proposal()
+    data["product_type_candidate"] = "calzado_deportivo"
+    data["product_type_candidate_label_es"] = "Calzado deportivo"
+    draft = _map(data)
+    assert draft.product_type_candidate == "calzado_deportivo"
+    assert draft.product_type_candidate_label_es == "Calzado deportivo"
+
+    # 通用保留类型：模型省略候选 → 回退稳定 unknown 候选（草稿仍可持久化）
+    generic_default = _map(ai_proposal(),
+                           product_type_key=PENDING_PRODUCT_TYPE_KEY,
+                           adapter_version=PENDING_ADAPTER_VERSION)
+    assert generic_default.product_type_candidate == \
+        UNKNOWN_PRODUCT_TYPE_CANDIDATE
+
+    # 通用保留类型 + 候选 → 通过，候选随草稿持久化
+    data = ai_proposal()
+    data["product_type_candidate"] = "categoria_generica"
+    generic = _map(data, product_type_key=PENDING_PRODUCT_TYPE_KEY,
+                   adapter_version=PENDING_ADAPTER_VERSION)
+    assert generic.product_type_key == PENDING_PRODUCT_TYPE_KEY
+    assert generic.product_type_candidate == "categoria_generica"
+
+    # 非法候选形状（渠道 ID / 大写 / 空格 / 符号）→ 拒绝，不把渠道 ID 当候选
+    for bad in ("MLC1234", "Categoria Generica", "categoria:1", ""):
+        data = ai_proposal()
+        data["product_type_candidate"] = bad
+        with pytest.raises(InvalidArgumentError):
+            _map(data)
+    # 有 label 无候选 → 拒绝
+    data = ai_proposal()
+    data["product_type_candidate_label_es"] = "Categoría"
+    with pytest.raises(InvalidArgumentError):
+        _map(data)
+
+
 def test_map_optional_initial_hero_and_empty_product_fields() -> None:
     data = ai_proposal()
     data["initial_hero_version_name"] = "主图 v1"

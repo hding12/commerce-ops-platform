@@ -44,7 +44,7 @@ SQLite / Web / Worker。本模块提供：
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -66,6 +66,8 @@ from .contracts import (
     IntakeSession,
     IntakeSessionStatus,
     MediaRole,
+    PENDING_PRODUCT_TYPE_KEY,
+    UNKNOWN_PRODUCT_TYPE_CANDIDATE,
     ProposalDraft,
     ProposalDimension,
     ProposalField,
@@ -219,22 +221,14 @@ def _replace_item(items: tuple, index: int, replacement: Any) -> tuple:
 
 
 def _copy_proposal(proposal: ProposalDraft, **overrides: object) -> ProposalDraft:
-    kwargs: dict[str, object] = {
-        "ai_run_id": proposal.ai_run_id,
-        "product_type_key": proposal.product_type_key,
-        "adapter_version": proposal.adapter_version,
-        "product_key_candidate": proposal.product_key_candidate,
-        "name_es": proposal.name_es,
-        "initial_hero_version_name": proposal.initial_hero_version_name,
-        "product_fields": proposal.product_fields,
-        "styles": proposal.styles,
-        "unused_media_ids": proposal.unused_media_ids,
-        "warnings": proposal.warnings,
-        "errors": proposal.errors,
-        "generated_at": proposal.generated_at,
-    }
-    kwargs.update(overrides)
-    return ProposalDraft(**kwargs)
+    """Proposal 重建：默认**穷举复制全部字段**（含可选 AI 新类目候选）。
+
+    用 ``dataclasses.replace`` 而非手写字段清单：手写清单每遇新字段就必须同步，
+    否则审核编辑 / 校验刷新会静默丢弃新字段（曾经丢掉
+    ``product_type_candidate`` / ``product_type_candidate_label_es``）。
+    ``overrides`` 仍按显式参数覆盖。
+    """
+    return replace(proposal, **overrides)
 
 
 def _copy_style(style: DraftStyle, **overrides: object) -> DraftStyle:
@@ -1169,6 +1163,20 @@ def switch_product_type(
         proposal,
         product_type_key=product_type_key,
         adapter_version=adapter_version,
+        # 切到通用保留类型时必须携带候选（沿用现有或稳定 unknown）；切到已登记
+        # 类型时清空候选（用户已显式选定正式类型，旧 AI 候选不再适用）。
+        product_type_candidate=(
+            (proposal.product_type_candidate or UNKNOWN_PRODUCT_TYPE_CANDIDATE)
+            if isinstance(product_type_key, str)
+            and product_type_key.strip() == PENDING_PRODUCT_TYPE_KEY
+            else None
+        ),
+        product_type_candidate_label_es=(
+            proposal.product_type_candidate_label_es
+            if isinstance(product_type_key, str)
+            and product_type_key.strip() == PENDING_PRODUCT_TYPE_KEY
+            else None
+        ),
         product_fields=(),
         styles=cleared_styles,
         warnings=(),

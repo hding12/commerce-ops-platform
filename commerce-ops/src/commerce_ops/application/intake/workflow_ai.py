@@ -62,7 +62,9 @@ from . import review as _review
 from .codec import canonical_object_text
 from .contracts import (
     DEFAULT_HERO_VERSION_NAME,
+    PENDING_PRODUCT_TYPE_KEY,
     PROFILE_SUMMARY_KEYS,
+    UNKNOWN_PRODUCT_TYPE_CANDIDATE,
     ControlledValue,
     DraftStyle,
     DraftVariant,
@@ -158,6 +160,8 @@ INTAKE_PROPOSAL_SCHEMA: dict[str, Any] = {
     "properties": {
         "name_es": {"type": "string"},
         "product_key_candidate": {"type": "string"},
+        "product_type_candidate": {"type": "string"},
+        "product_type_candidate_label_es": {"type": "string"},
         "initial_hero_version_name": {"type": "string"},
         "product_fields": {"type": "array", "items": _FIELD_AI_SCHEMA},
         "styles": {"type": "array", "items": _STYLE_AI_SCHEMA},
@@ -210,6 +214,8 @@ _PROPOSAL_AI_KEYS = frozenset(
     {
         "name_es",
         "product_key_candidate",
+        "product_type_candidate",
+        "product_type_candidate_label_es",
         "initial_hero_version_name",
         "product_fields",
         "styles",
@@ -413,6 +419,16 @@ def map_ai_proposal(
     styles = _require_obj_list(_require_present(obj, "styles", where="proposal"), where="proposal.styles")
     product_fields = _fields_from_ai(obj.get("product_fields"), where="proposal.product_fields")
     unused = _require_str_list(obj.get("unused_media_ids"), where="proposal.unused_media_ids")
+    # AI 新类目候选（可选）：machine token + 可选西语 label（由 ProposalDraft
+    # 安全校验，绝不允许渠道 category ID）。通用保留类型优先使用模型给出的
+    # 候选；模型省略时回退到稳定 unknown 候选（保证草稿总有可持久化候选）；
+    # 已登记类型由用户选择的正式类型控制，候选可选参考。
+    candidate = obj.get("product_type_candidate")
+    candidate_label = obj.get("product_type_candidate_label_es")
+    if isinstance(product_type_key, str) \
+            and product_type_key.strip() == PENDING_PRODUCT_TYPE_KEY \
+            and candidate is None:
+        candidate = UNKNOWN_PRODUCT_TYPE_CANDIDATE
 
     # 正式身份（ai_run_id / product_type_key / adapter_version）由编排方控制；
     # ProposalDraft 构造器校验其 token 格式并归一。构造器同时强制执行：至少一个
@@ -422,6 +438,8 @@ def map_ai_proposal(
         ai_run_id=ai_run_id,
         product_type_key=product_type_key,
         adapter_version=adapter_version,
+        product_type_candidate=candidate,
+        product_type_candidate_label_es=candidate_label,
         product_key_candidate=product_key_candidate,
         name_es=name_es,
         initial_hero_version_name=initial_hero,

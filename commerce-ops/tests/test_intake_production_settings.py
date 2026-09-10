@@ -89,6 +89,15 @@ def test_controlled_prompt_language_and_prohibitions() -> None:
     for token in ("precios", "stock", "costos", "IDs de canal", "publicación"):
         assert token in prompt
     assert "no inventes" in prompt or "Nunca decidas" in prompt
+    # 品类纪律：先判定通用初始品类；未命中给 machine token 候选（不是渠道 ID）；
+    # 基础事实进 product_fields；命中已登记类型时用户选择的正式类型优先。
+    assert "product_type_candidate" in prompt
+    assert "product_type_candidate_label_es" in prompt
+    assert "en minúsculas" in prompt
+    assert "el tipo formal elegido por el usuario prevalece" in prompt
+    assert "códigos de categoría de canal" in prompt
+    assert "product_fields" in prompt
+    assert "la mayor cantidad posible" in prompt
 
 
 # ---------------------------------------------------------------------------
