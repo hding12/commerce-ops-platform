@@ -1,0 +1,39 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-10-v2-intake-type-and-upload-feedback",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-10-v2-intake-type-and-upload-feedback",
+  "objective": "修复 V2 商品入库的两个已确认线上问题：生产内置 Product Type 目录只有 leggings/shawl，导致厨房地垫无法选择；上传全被服务端门禁拒绝时，前端仍跳转到空 media 会话，用户看不到拒绝原因。新增正式 alfombras 1.0.0 定义（保持 V2 媒体门槛和写入门禁不变）；入库文本包含 alfombra/地垫等关键词且目录有匹配项时仅在首次填充下拉框时确定性预选 alfombras，保留用户手动选择；当创建响应只有 rejected 且没有 accepted/duplicates 时留在上传页展示逐文件拒绝原因，不创建空白体验；为未来排障增加不含文件名、正文或凭证的上传计数日志；更新受影响定向测试。不得读取或修改正式数据、secrets、生产日志，不改变 API/认证/写门禁合同，不放宽图片格式、方向或尺寸门槛。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "product-core/tool-src/src/core/product_types/definitions/alfombras.v1.json",
+    "product-core/tool-src/tests/test_v2_builtin_product_type_catalog.py",
+    "commerce-ops/src/commerce_ops/web/static/js/intake.js",
+    "commerce-ops/src/commerce_ops/web/api/intake.py",
+    "commerce-ops/tests/test_intake_pages.py",
+    "commerce-ops/tests/test_cli_web_serve.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "AGENTS.md",
+    "deploy/**",
+    "**/state/**",
+    "**/logs/**",
+    "**/media/**"
+  ],
+  "verification_commands": [
+    ["product-core/.venv/bin/python", "-m", "pytest", "-q", "product-core/tool-src/tests/test_v2_builtin_product_type_catalog.py"],
+    ["commerce-ops/.venv/bin/python", "-m", "pytest", "-q", "commerce-ops/tests/test_intake_pages.py", "commerce-ops/tests/test_cli_web_serve.py"],
+    ["git", "diff", "--check"]
+  ],
+  "acceptance_criteria": [
+    "内置目录严格加载 alfombras.v1.json，type_keys 按确定性顺序包含 alfombras/leggings/shawl，定义 schema、SKU 品类码、维度策略、唯一性和媒体门槛通过既有解析器",
+    "alfombras 的 color 为 optional、size 为 required，SKU category code 与现有定义不冲突；不降低 JPEG/PNG/WebP、最短边 800、方图或竖图和每变体媒体门槛",
+    "前端首次填充商品类型下拉框时可根据自然语言中的地垫/alfombra 等稳定关键词预选 alfombras；已有 proposal 或用户已经选择后刷新不被覆盖",
+    "创建响应只有 rejected 且无 accepted/duplicates 时不跳转到空会话，当前页显示稳定中文拒绝原因并可再次提交；纯文本创建仍正常跳转，部分通过仍正常进入会话",
+    "服务端新增日志只记录 accepted/duplicates/rejected/warnings 数量等结构化计数，不记录文件名、正文、路径、bytes、token 或凭证",
+    "只修改 allowlist；定向测试和 diff check 通过；不声称 Codex 最终验收"
+  ]
+}
