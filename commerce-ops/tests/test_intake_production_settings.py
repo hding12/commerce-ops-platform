@@ -71,7 +71,7 @@ def test_code_controlled_constants_frozen() -> None:
     assert s.INTAKE_CAPABILITIES == ("text", "vision")
     assert s.INTAKE_PROMPT_VERSION == "v1"
     assert s.INTAKE_SCHEMA_VERSION == "v1"
-    assert s.INTAKE_TIMEOUT_SECONDS == 60.0
+    assert s.INTAKE_TIMEOUT_SECONDS == 180.0
     # env 键集只含三项引用值：不允许 env 注入 prompt 或 secret
     for key in ("INTAKE_AI_PROMPT", "INTAKE_AI_API_KEY", "INTAKE_AI_SECRET"):
         assert key not in s.INTAKE_ENV_KEYS

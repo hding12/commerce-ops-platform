@@ -77,8 +77,8 @@ from .contracts import (
     ProposalField,
 )
 
-#: ``AiService.run`` 的默认超时（秒）。
-DEFAULT_TIMEOUT_SECONDS = 60.0
+#: ``AiService.run`` 的默认超时（秒）。视觉推理入库允许完整返回结构化稿。
+DEFAULT_TIMEOUT_SECONDS = 180.0
 
 #: 映射被严格拒绝（AiService 成功但内容非法/缺失/重复等）时写入审计的稳定 issue code。
 REASON_MAPPING_FAILED = "proposal_mapping_failed"
