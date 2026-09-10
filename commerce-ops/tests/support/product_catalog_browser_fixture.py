@@ -69,9 +69,15 @@ from commerce_ops.application.contracts import (
     Role,
 )
 from commerce_ops.application.media.assets import ProductGalleryAsset
+from commerce_ops.application.product import (
+    SkuAllocationRequest,
+    SkuGenerationBasis,
+    SkuVariantRequest,
+)
 from commerce_ops.application.system.users import UserAccount
 from commerce_ops.cli import bootstrap as bootstrap
 from commerce_ops.config import RuntimeConfig
+from commerce_ops.infrastructure.sqlite import SQLiteSkuRegistryRepository
 
 __all__ = [
     "FIXTURE_CSRF_SECRET",
@@ -247,6 +253,79 @@ def _seed_revision(
     )
     runtime.revision_metadata_repository.create(metadata)
     return metadata
+
+
+_DIMENSION_CODES: Final[dict[str, str]] = {
+    "azul": "AZU",
+    "gris": "GRI",
+    "negro": "NEG",
+    "rojo": "ROJ",
+    "s": "S",
+    "m": "M",
+    "l": "L",
+    "42": "42",
+}
+
+
+def _seed_sku_allocation(
+    runtime: "bootstrap.Runtime",
+    *,
+    product_key: str,
+    revision_id: str,
+    category_code: str,
+) -> None:
+    """为活动 Revision 的全部活动 Variant 分配合成 SKU。
+
+    真实库存工作区以 SKU Registry 为商品可用性的入口；只播种 Revision 会让库存
+    页面稳定返回 404。这里复用正式 SQLite Registry 与开户 trigger，在临时数据根
+    中补齐最小合成分配，不伪造库存 API 或页面行为。
+    """
+    from commerce_ops.adapters.product_core import ProductCoreRevisionAdapter
+
+    product = ProductCoreRevisionAdapter(runtime.revision_files).get(
+        product_key, revision_id
+    )
+    assert product is not None
+    variants: list[SkuVariantRequest] = []
+    for style in product.styles:
+        if style.status != ItemStatus.ACTIVE:
+            continue
+        # 当前 fixture 的全部活动商品都使用单一 DEFAULT 款式；命名款式需提供经
+        # Product Type 确认的 style_code，不在本合成目录验收范围内。
+        assert style.style_key == "DEFAULT"
+        for variant in style.variants:
+            if variant.status != ItemStatus.ACTIVE:
+                continue
+            color = variant.dimensions.color
+            size = variant.dimensions.size
+            variants.append(
+                SkuVariantRequest(
+                    variant_id=variant.variant_id,
+                    variant_key=variant.variant_key,
+                    basis=SkuGenerationBasis(
+                        style_key="default",
+                        color=color,
+                        color_code=_DIMENSION_CODES[color] if color is not None else None,
+                        size=size,
+                        size_code=_DIMENSION_CODES[size] if size is not None else None,
+                    ),
+                    variant_legacy_key=variant.legacy_key,
+                )
+            )
+    SQLiteSkuRegistryRepository(
+        runtime.database,
+        clock=lambda: _T0,
+        write_guard=lambda: None,
+    ).allocate_batch(
+        SkuAllocationRequest(
+            product_id=product.product_id,
+            product_key=product.product_key,
+            product_type_key=product.product_type_key,
+            category_code=category_code,
+            variants=tuple(variants),
+            product_legacy_key=product.legacy_key,
+        )
+    )
 
 
 def seed_fixture_products(runtime: "bootstrap.Runtime") -> None:
@@ -444,6 +523,21 @@ def seed_fixture_products(runtime: "bootstrap.Runtime") -> None:
         revision_id="rev-polera-1",
         revision_number=1,
     )
+
+    # 真实库存组合要求 Product 已有权威 SKU 分配；分配后 migration 11 trigger
+    # 同时为每个 SKU 建立 0 余额开户，使浏览器能完整打开库存工作区。
+    for product_key, revision_id, category_code in (
+        ("calzas-rojas", "rev-calzas-2", "CAL"),
+        ("zapatilla-sin-imagen", "rev-zapatilla-1", "CAL"),
+        ("buzo-gris", "rev-buzo-a", "POL"),
+        ("polera-azul", "rev-polera-1", "POL"),
+    ):
+        _seed_sku_allocation(
+            runtime,
+            product_key=product_key,
+            revision_id=revision_id,
+            category_code=category_code,
+        )
 
 
 # ---------------------------------------------------------------------------

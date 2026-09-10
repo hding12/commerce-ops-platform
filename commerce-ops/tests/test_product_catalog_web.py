@@ -709,4 +709,9 @@ def test_browser_fixture_click_paths_open_with_real_media(tmp_path, monkeypatch)
         image = client.get(match.group(0))
         assert image.status_code == 200
         assert image.content.startswith(b"\x89PNG")
+        inventory = client.get(
+            "/api/v1/products/calzas-rojas/inventory-workspace"
+        )
+        assert inventory.status_code == 200, inventory.text
+        assert len(inventory.json()["data"]["skus"]) == 3
     assert runtime.product_catalog_query is not None
