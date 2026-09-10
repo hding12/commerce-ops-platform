@@ -62,6 +62,8 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 
+from commerce_ops.application.audit import AuditEvent
+
 from commerce_ops.application.channel import (
     HTTP_HEADER_ALLOWLIST,
     AttemptKind,
@@ -633,6 +635,20 @@ def _assert_account_change_allowed(
     illegal = changed - set(_ACCOUNT_MUTABLE)
     if illegal:
         raise _conflict("account_identity_changed")
+
+
+def _append_audit_event_locked(
+    database: SQLiteDatabase, conn: sqlite3.Connection, event: AuditEvent
+) -> None:
+    """在同一显式事务内追加审计事件（账号 upsert 的复合写方复用）。
+
+    惰性导入 audit Repository，避开 ``infrastructure.sqlite`` ↔
+    ``infrastructure.audit`` 的模块级循环；追加原语自身不 begin/commit/rollback，
+    由调用方事务整体提交或回滚（重复 event_id → ConflictError 导致整体回滚）。
+    """
+    from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+
+    SQLiteAuditEventRepository(database).append_locked(conn, event)
 
 
 class SQLiteChannelAccountRepository:
@@ -3673,7 +3689,7 @@ class SQLiteChannelStore:
     # ------------------------------------------------------------------ 简单实体写
 
     def save_account(self, account: ChannelAccount) -> None:
-        """创建/更新账号（同 key 同内容幂等；身份漂移稳定冲突；可更新字段受控）。"""
+        """创建/更新账号（同 key 同内容幂等；身份漂移稳定冲突；受控字段可更新）。"""
         if not isinstance(account, ChannelAccount):
             raise TypeError("account must be a ChannelAccount")
         stored = self._accounts.get(account.channel_account_key)
@@ -3683,6 +3699,64 @@ class SQLiteChannelStore:
         if stored == account:
             return
         self._accounts.save(stored, account)
+
+    def upsert_account_with_audit(
+        self,
+        previous: ChannelAccount | None,
+        current: ChannelAccount,
+        event: AuditEvent,
+    ) -> tuple[ChannelAccount, bool]:
+        """账号 upsert 与审计事件在**同一 SQLite 事务**内全有或全无提交。
+
+        与 ``save_account`` 的受控 upsert 语义一致（同 key 同内容幂等、身份/渠道/
+        创建时间不可改写），但把账号行写入与审计追加放进**同一个**
+        ``SQLiteDatabase.transaction``（BEGIN IMMEDIATE）：审计追加失败（如重复
+        ``event_id``）整体回滚，账号行零变化，杜绝「配置已改但审计/调用失败」的
+        半状态。``previous`` 为调用方读取到的当前行（None = 期望不存在）并作乐观
+        CAS 锚点（跨进程创建/更新竞争稳定 ``ConflictError``）；返回
+        ``(持久化账号, created)``。无内容变化（stored == current）时不写库、
+        不追加审计。
+
+        只由账号写服务调用；不在已冻结 ``ChannelStore`` Port 内（增量兼容面）。
+        """
+        if not isinstance(current, ChannelAccount):
+            raise TypeError("current must be a ChannelAccount")
+        if previous is not None and not isinstance(previous, ChannelAccount):
+            raise TypeError("previous must be a ChannelAccount or None")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                row = conn.execute(
+                    _ACCOUNT_SELECT + " WHERE channel_account_key = ?",
+                    (current.channel_account_key,),
+                ).fetchone()
+                stored = _decode_account_row(row) if row is not None else None
+                if stored != previous:
+                    raise _conflict("account_state_conflict")
+                if stored is None:
+                    _insert_account_row(conn, current)
+                    created = True
+                elif stored == current:
+                    # 幂等 no-op：不写库、不追加审计（重复无变化不落事件）。
+                    return stored, False
+                else:
+                    _assert_account_change_allowed(previous, current)
+                    _update_account_row(conn, current)
+                    created = False
+                persisted_row = conn.execute(
+                    _ACCOUNT_SELECT + " WHERE channel_account_key = ?",
+                    (current.channel_account_key,),
+                ).fetchone()
+                if persisted_row is None:
+                    raise _corrupt_record()
+                persisted = _decode_account_row(persisted_row)
+                _append_audit_event_locked(self._database, conn, event)
+                return persisted, created
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
 
     def save_plan(
         self, plan: ListingPlan, *, expected_status: ListingPlanStatus | None = None

@@ -21,11 +21,14 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any
+from urllib.parse import urlsplit
 
 from commerce_ops.application.contracts.dto import as_public, ensure_aware_datetime, utc_now
 from commerce_ops.application.contracts.errors import InvalidArgumentError
@@ -155,3 +158,145 @@ class ChannelAccount:
 def require_supported_channel(channel: object) -> Channel:
     """契约断言：只允许两个首版渠道（供服务/Worker 使用）。"""
     return parse_channel(channel)
+
+
+# ---------------------------------------------------------------------------
+# 账号配置的明确字段合同（S7 渠道账户配置；非敏感 allowlist）
+# ---------------------------------------------------------------------------
+
+#: 账号 ``config_profile`` 的**按渠道允许键**（严格 allowlist；新增须 Codex 审核）。
+#: 这些键是账号默认发布配置（非敏感），并由 ``Admin`` 经 CLI/Browser 显式维护：
+#:
+#: - ``mercado_libre``：``listing_type_id``（必填；Mercado create payload 只从
+#:   账号配置快照读取该值，见 ``adapters.channel.mercado_payload``）、可选
+#:   ``site_id``（渠道站点，如智利 ``MLC``）。
+#: - ``paris``：``public_base_url``（必填；``ParisAccountRouter`` 每次方法调用
+#:   从账号配置解析的 HTTPS 端点）、可选 ``bff_base_url``。
+ACCOUNT_CONFIG_ALLOWED_KEYS: Mapping[Channel, frozenset[str]] = MappingProxyType(
+    {
+        Channel.MERCADO_LIBRE: frozenset({"listing_type_id", "site_id"}),
+        Channel.PARIS: frozenset({"public_base_url", "bff_base_url"}),
+    }
+)
+
+#: Mercado 官方 listing type id 集合（与 ``mercado_ops`` rules / 组合根 payload 镜像
+#: 保持一致；两处必须同步）。
+MERCADO_OFFICIAL_LISTING_TYPE_IDS: frozenset[str] = frozenset(
+    {"gold_pro", "gold_special", "gold", "silver", "bronze", "free"}
+)
+
+#: ``credential_ref`` 不透明单路径组件 token（与 CredentialStore 同规则：
+#: 首字符字母/数字、总长 ≤ 128、不含分隔符/冒号/空白/控制字符）。
+_CREDENTIAL_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_credential_ref(value: object) -> str:
+    """校验 ``credential_ref`` 为**不透明引用** token（与 ``CredentialStore`` 同规则）。
+
+    只接受单路径组件；拒绝空值、首尾空白（不静默 strip）、``/``/``\\``/``:``、
+    任意空白或控制字符与 ``.``/``..``。通过本校验的引用可被 ``CredentialStore``
+    解析；本函数**不接受也不回显任何 secret 值**（错误 details 只含 field+reason）。
+    """
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise _invalid("credential_ref", "not_a_string", "credential_ref must be a string")
+    if not value or value != value.strip() or value in (".", ".."):
+        raise _invalid(
+            "credential_ref",
+            "invalid_token",
+            "credential_ref must be an opaque single path component",
+        )
+    if _CREDENTIAL_REF_RE.fullmatch(value) is None:
+        raise _invalid(
+            "credential_ref",
+            "invalid_token",
+            "credential_ref must be an opaque single path component",
+        )
+    return value
+
+
+def validate_https_base_url(value: object, *, field: str) -> str:
+    """HTTPS base URL 词法/结构校验（Application 侧不导入渠道 Adapter）。
+
+    规则与 ``ParisAccountRouter`` 的账号端点规则一致：去空白后非空、不含控制
+    字符、``scheme`` 必须为 ``https``、必须有 host、不得携带 userinfo、query 或
+    fragment。错误只含稳定 field+reason，不回显输入值。
+    """
+    if isinstance(value, bool) or not isinstance(value, str) or not value:
+        raise _invalid(field, "invalid_value", f"{field} must be an https base url")
+    if value != value.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        raise _invalid(field, "invalid_value", f"{field} must be an https base url")
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        raise _invalid(field, "invalid_value", f"{field} must be an https base url") from None
+    if parts.scheme.lower() != "https":
+        raise _invalid(field, "not_https", f"{field} must use the https scheme")
+    if not parts.hostname or parts.username is not None or parts.password is not None:
+        raise _invalid(field, "invalid_value", f"{field} must be an https base url")
+    if parts.fragment or parts.query:
+        raise _invalid(field, "invalid_value", f"{field} must be an https base url")
+    return value
+
+
+def validate_account_config_profile(
+    channel: object, config: object
+) -> Mapping[str, Any]:
+    """按渠道校验并归一账号 ``config_profile``（非敏感明确字段合同）。
+
+    规则（fail-closed；错误 details 只含 field+reason，不回显输入值）：
+
+    - 先经既有 ``normalize_scalar_mapping`` 归一（键为 token、值只允许 str/int/bool）
+      并拒绝敏感命名键；
+    - 键必须在 ``ACCOUNT_CONFIG_ALLOWED_KEYS[channel]`` 内（未知键拒绝）；
+    - ``mercado_libre``：``listing_type_id`` 必填且必须为官方值；``site_id`` 可选
+      非空 token；
+    - ``paris``：``public_base_url`` 必填 HTTPS base URL；``bff_base_url`` 可选
+      且同样为 HTTPS base URL。
+
+    ``config`` 为 ``None`` 时按空映射处理（由必填键规则决定是否拒绝）。
+    """
+    parsed = parse_channel(channel)
+    normalized = normalize_scalar_mapping(
+        {} if config is None else config, field="config_profile"
+    )
+    ensure_no_sensitive_keys(normalized, field="config_profile")
+    allowed = ACCOUNT_CONFIG_ALLOWED_KEYS[parsed]
+    for key in normalized:
+        if key not in allowed:
+            raise _invalid(
+                "config_profile",
+                "unsupported_key",
+                "config_profile carries an unsupported key for this channel",
+            )
+    if parsed is Channel.PARIS:
+        public_value = normalized.get("public_base_url")
+        if public_value is None:
+            raise _invalid(
+                "public_base_url",
+                "missing",
+                "a paris channel account requires the public_base_url config",
+            )
+        validate_https_base_url(public_value, field="public_base_url")
+        if "bff_base_url" in normalized:
+            validate_https_base_url(normalized["bff_base_url"], field="bff_base_url")
+    else:
+        listing_type = normalized.get("listing_type_id")
+        if listing_type is None:
+            raise _invalid(
+                "listing_type_id",
+                "missing",
+                "a mercado libre channel account requires the listing_type_id config",
+            )
+        if (
+            not isinstance(listing_type, str)
+            or listing_type not in MERCADO_OFFICIAL_LISTING_TYPE_IDS
+        ):
+            raise _invalid(
+                "listing_type_id",
+                "listing_type_invalid",
+                "listing_type_id must be an official Mercado Libre value",
+            )
+        site_id = normalized.get("site_id")
+        if site_id is not None and (not isinstance(site_id, str) or not site_id):
+            raise _invalid("site_id", "invalid_value", "site_id must be a non-empty token")
+    return normalized

@@ -40,7 +40,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from commerce_ops.application.contracts import (
     Capability,
@@ -90,6 +90,11 @@ from commerce_ops.application.channel.submissions import (
     SubmissionOperation,
     SubmissionStatus,
 )
+
+if TYPE_CHECKING:  # pragma: no cover - 仅供类型标注（future annotations 下不求值）
+    from commerce_ops.application.channel.account_management import (
+        ChannelAccountUpsertResult,
+    )
 
 __all__ = [
     "CHANNEL_WRITE_OPERATION",
@@ -1688,3 +1693,40 @@ class ChannelCommandService:
             raise _state("store", _REASON_STORE_INVALID,
                          "the store returned an invalid account row")
         return account
+
+    # ------------------------------------------------------------ 账号配置
+
+    def upsert_account(
+        self,
+        context: object,
+        *,
+        channel: object,
+        channel_account_key: object,
+        display_name: object,
+        credential_ref: object,
+        status: object | None = None,
+        config_profile: object | None = None,
+    ) -> "ChannelAccountUpsertResult":
+        """创建/更新渠道账号配置（需要 ``admin``；维护只读期间拒绝）。
+
+        复用同一 ``store`` 与 ``write_gate``，把账号 upsert 的字段校验/幂等/可选
+        审计全部委托 ``ChannelAccountManagementService``（单一实现，不复制规则）。
+        ``credential_ref`` 只接受不透明引用（与 ``CredentialStore`` 同规则）；本
+        方法不接受也不回显任何密码/token 值。
+        """
+        from commerce_ops.application.channel.account_management import (
+            ChannelAccountManagementService,
+        )
+
+        service = ChannelAccountManagementService(
+            store=self._store, write_gate=self._write_gate
+        )
+        return service.upsert_account(
+            context,
+            channel=channel,
+            channel_account_key=channel_account_key,
+            display_name=display_name,
+            credential_ref=credential_ref,
+            status=status,
+            config_profile=config_profile,
+        )

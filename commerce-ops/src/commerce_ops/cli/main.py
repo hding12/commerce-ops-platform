@@ -14,6 +14,12 @@
   secrets 根受控 CSRF 文件读取，Host allowlist / ``WEB_BIND`` 由分派从同一
   environ 解析（见 ``cli.web`` 契约面）；import/``--help``/``--version`` 零
   env/文件/网络副作用不变。
+- **渠道账户配置（S7 channel account）**：``channel account list`` /
+  ``channel account upsert`` 由 ``cli.channel_accounts`` 冻结面提供；生产
+  ``main()`` 注册组合默认包含 ``channel``（``register_default_commands(...,
+  include_channel=True)``）——注册零副作用，数据根只在首次实际执行叶时才解析。
+  ``register_default_commands`` 的**默认**注册集保持冻结九叶不变（避免与既有
+  ``DEFAULT_COMMAND_NAMES`` 冻结合同冲突），渠道接线由 ``main()`` 显式开启。
 - **离线维护默认组合（S7-01f2）**：``backup`` / ``restore`` / ``migration``
   缺省时经 ``cli.maintenance_composition`` 接真实既有内核（不再
   ``dependency_unavailable``）：backup create 实际执行时才
@@ -253,6 +259,8 @@ def register_default_commands(
     backup_create_service: Any = None,
     restore_service: Any = None,
     migration_executor_factory: Any = None,
+    include_channel: bool = False,
+    channel_context: Any = None,
 ) -> Registrar:
     """把当前已实现的叶命令接入给定 Registrar（默认生产注册组合）。
 
@@ -286,6 +294,12 @@ def register_default_commands(
 
     ``registrar`` 上已存在的同名命令会触发 ``DuplicateCommandError``（与各叶模块
     既有语义一致）。返回同一 ``registrar`` 便于链式调用。
+
+    ``include_channel``（缺省 ``False``，保持既有 ``DEFAULT_COMMAND_NAMES`` 冻结
+    九叶默认注册集不变）：为 ``True`` 时额外注册 ``cli.channel_accounts`` 的
+    ``channel`` 叶（``account list`` / ``account upsert``）；``channel_context``
+    为该叶的可选注入上下文（``None`` = 首次实际执行时惰性构造真实数据根上下文）。
+    生产 ``main()`` 以 ``include_channel=True`` 接入统一 CLI。
     """
     if not isinstance(registrar, Registrar):
         raise TypeError("registrar must be a Registrar instance")
@@ -339,6 +353,10 @@ def register_default_commands(
     )
     _web.register(registrar)
     registrar.register(_worker.worker_command())
+    if include_channel:
+        from . import channel_accounts as _channel_accounts
+
+        _channel_accounts.register(registrar, context=channel_context)
     return registrar
 
 
@@ -434,8 +452,8 @@ def main(
     - ``argv``：显式参数（含程序名时请传入其后的部分）；``None`` 时取 ``sys.argv[1:]``。
     - ``registrar``：命令注册表；``None`` 时使用**默认生产注册组合**
       （经 ``register_default_commands`` 接入 ``DEFAULT_COMMAND_NAMES`` 的九个
-      已实现叶命令——backup/credential/deploy/migration/restore/system/user/web/worker；
-      见该函数）。
+      已实现叶命令——backup/credential/deploy/migration/restore/system/user/web/worker，
+      另加渠道账户配置 ``channel``；见该函数）。
     - ``dispatch``：可选注入的分派函数，测试可借此绕过 ``Command`` 直接驱动错误面；
       ``None`` 时按解析出的命令分派到其 ``handler``。
 
@@ -448,7 +466,7 @@ def main(
     registrar_impl: Registrar
     if registrar is None:
         registrar_impl = Registrar()
-        register_default_commands(registrar_impl)
+        register_default_commands(registrar_impl, include_channel=True)
     else:
         registrar_impl = registrar
     return _run(registrar_impl, effective_argv, dispatch)
