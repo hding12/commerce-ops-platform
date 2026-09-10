@@ -1,0 +1,34 @@
+{
+  "task_id": "2026-09-10-channel-global-product-picker",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-10-channel-global-product-picker",
+  "mode": "implementation",
+  "thinking": "low",
+  "objective": "修复新渠道账号无法创建第一条上架计划。当前计划向导从账号详情 products（仅已有 Plan/Listing 的并集）填充商品下拉，空账号因此禁用。为已合入的 ProductCatalogQueryService 增加同组只读 JSON 列表端点（只经注入 Application 服务和现有 READ 身份，不读文件/env/Repository），并让 channel.js 新建计划从全局商品目录取商品。选项显示西语 name + product_key，来源 Revision 使用目录 revision_id；账号详情本地 products 继续只表达该账号已有记录，不改变其合同。部分 fixture 未装配商品目录时可给清晰错误或显式测试回退，但生产完整组合必须支持零 Plan/Listing 的新账号选择全部活动商品。不要修改渠道提交/发布/库存/认证/写门禁。",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/pages/products.py",
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/tests/test_product_catalog_web.py",
+    "commerce-ops/tests/test_channel_frontend_contracts.py",
+    "commerce-ops/tests/test_channel_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "deploy/**",
+    "commerce-ops/src/commerce_ops/application/**",
+    "commerce-ops/src/commerce_ops/infrastructure/**",
+    "commerce-ops/src/commerce_ops/application/channel/**"
+  ],
+  "verification_commands": [
+    "git diff --check",
+    "使用现有环境运行商品目录 JSON 与渠道前端定向测试，不跑全量"
+  ],
+  "acceptance_criteria": [
+    "全局目录端点返回 product_key/name/revision_id 等现有 CatalogProductSummary 安全投影，空库返回空列表",
+    "新账号即使账号详情 products 为空也能选择全局商品并继续载入媒体工作区",
+    "商品选项显示可读西语名称并保留 product_key；选择时锁定目录 revision_id",
+    "不改变账号详情聚合合同、渠道写入、认证、schema 或正式数据",
+    "单个提交；报告定向测试、越界检查和未做浏览器验收"
+  ]
+}
