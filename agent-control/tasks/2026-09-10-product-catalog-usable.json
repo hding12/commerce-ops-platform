@@ -1,0 +1,37 @@
+{
+  "mode": "implementation",
+  "thinking": "high",
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "AGENTS.md",
+    "deploy/**"
+  ],
+  "verification_commands": [
+    "git diff --check",
+    "使用显式临时数据根运行相关定向测试，报告实际模块导入路径"
+  ],
+  "task_id": "2026-09-10-product-catalog-usable",
+  "objective": "修复V2商品库体验退化。参考V1 product-core/app-src/src/product_core_app/web/templates/catalog.html 与详情模板，使用ui-ux-pro-max和frontend-design。交付完整V2商品列表与/products/{product_key}落地页、可识别缩略图、西班牙语名称、类型、款式/变体数量和清楚的图片/库存管理入口。替换临时扫描revisions并按hash排序的错误路由：通过Application查询服务和注入的Repository读取权威活动Revision，不在Web直接读文件/env，不按hash推断最新。保留中文UI、桌面优先、现有V2服务及权限。不得接回V1写服务。新入库Apply返回product_url必须真实可打开。没有已实现功能不放死链接。",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/product/",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/",
+    "commerce-ops/src/commerce_ops/cli/bootstrap.py",
+    "commerce-ops/src/commerce_ops/cli/web.py",
+    "commerce-ops/src/commerce_ops/web/app.py",
+    "commerce-ops/src/commerce_ops/web/pages/",
+    "commerce-ops/src/commerce_ops/web/templates/",
+    "commerce-ops/src/commerce_ops/web/static/",
+    "commerce-ops/tests/"
+  ],
+  "acceptance_criteria": [
+    "商品目录展示名称/缩略图/类型/款式变体数；空态错误态清晰",
+    "目录到详情到图片或库存可连续操作；详情有固定商品身份和分区导航",
+    "活动Revision正确，多Revision测试不得按hash排序选择；名称支持真实V2形状",
+    "不修改schema/认证/写门禁/正式数据，不以测试fixture专有路由替代生产路由",
+    "交付可启动的合成浏览器fixture和具体点击路径；测试定向即可，最终浏览器验收由Codex执行",
+    "单个提交，输出文件清单、测试及已知缺口，不自称最终通过"
+  ],
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-10-product-catalog-usable"
+}

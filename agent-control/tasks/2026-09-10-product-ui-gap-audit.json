@@ -1,0 +1,23 @@
+{
+  "mode": "readonly",
+  "thinking": "low",
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "AGENTS.md",
+    "deploy/**"
+  ],
+  "verification_commands": [
+    "只读rg/sed核对生产路由与前端调用"
+  ],
+  "task_id": "2026-09-10-product-ui-gap-audit",
+  "objective": "只读审查V2用户主链路实际生产页面与V1商品体验差距。重点列表/详情/入库Apply落地/媒体/库存/渠道导航：找死链接、未实现路由、API形状不匹配、测试fixture遮蔽正式缺失。不要泛化安全审计或全量测试。输出最重要最多8项可复现缺陷，标明文件行、触发动作、用户影响；仅依据源码不访问生产或凭证。不要修改任何代码。",
+  "allowed_write_paths": [],
+  "acceptance_criteria": [
+    "按阻碍用户完成任务的程度排序",
+    "区分已确认缺陷和待浏览器核验，避免把200当功能完成",
+    "给出当前catalog任务之外的独立修复范围"
+  ],
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-10-product-ui-gap-audit"
+}
