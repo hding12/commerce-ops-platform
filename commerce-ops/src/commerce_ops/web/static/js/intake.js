@@ -1292,6 +1292,7 @@ function initSessionPage() {
   }
 
   function detailUploadControl() {
+    const idleText = "从本地上传详情图";
     const input = el("input", {
       class: "media-upload-input",
       type: "file",
@@ -1302,13 +1303,21 @@ function initSessionPage() {
     const button = el("button", {
       class: "button button-primary write-action",
       type: "button",
-      text: "从本地上传详情图",
+      text: idleText,
     });
+    const setBusy = (busy) => {
+      button.disabled = busy;
+      button.textContent = busy ? "上传中…" : idleText;
+      button.setAttribute("aria-busy", busy ? "true" : "false");
+    };
     button.addEventListener("click", () => input.click());
     input.addEventListener("change", () => {
       const selected = Array.from(input.files || []);
       input.value = "";
-      if (selected.length) withRefresh(() => uploadDetailMediaFlow(selected));
+      if (selected.length) {
+        setBusy(true);
+        withRefresh(() => uploadDetailMediaFlow(selected)).finally(() => setBusy(false));
+      }
     });
     return el("div", { class: "media-upload-control" }, [button, input]);
   }

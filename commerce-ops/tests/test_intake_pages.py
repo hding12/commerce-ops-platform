@@ -313,6 +313,8 @@ def test_intake_js_review_actions_only_whitelist() -> None:
     assert "添加详情图" in js
     # 现有会话中可以直接从本地选择并追加详情图（multipart API）。
     assert "从本地上传详情图" in js
+    assert "上传中…" in js
+    assert 'aria-busy' in js
     assert "mediaUpload" in js
     assert 'fd.append("files"' in js
     assert "it.message" not in js
