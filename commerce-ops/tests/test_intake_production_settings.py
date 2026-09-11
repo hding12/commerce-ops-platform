@@ -136,6 +136,19 @@ def test_controlled_prompt_language_and_prohibitions() -> None:
     assert "未知" in prompt
     # description 可由自然语言事实性改写
     assert "reescribir de forma factual la descripción" in prompt
+    # 多图事实聚类合同：同一设计不同视角 / 颜色·尺寸 Variant / 不同花纹·图案 Style
+    assert "Style" in prompt and "Variant" in prompt
+    assert "vistas" in prompt
+    assert "MISMO diseño" in prompt
+    assert "estampado" in prompt and "patrón" in prompt
+    assert "talla" in prompt
+    assert "un Style por diseño" in prompt
+    # media_id 绑定合同：每个输入 media_id 必须绑定 hero/detail 或显式 unused
+    assert "media_id" in prompt
+    assert "hero_media_ids" in prompt
+    assert "detail_media_ids" in prompt
+    assert "unused_media_ids" in prompt
+    assert "Está prohibido omitir un media_id" in prompt
     # 品类纪律：先判定通用初始品类；未命中给 machine token 候选（不是渠道 ID）；
     # 命中已登记类型时用户选择的正式类型优先。
     assert "product_type_candidate" in prompt

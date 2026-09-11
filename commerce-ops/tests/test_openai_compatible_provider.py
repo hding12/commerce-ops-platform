@@ -16,10 +16,12 @@ import base64
 import hashlib
 import io
 import json
+import random
 import urllib.error
 import urllib.request
 
 import pytest
+from PIL import Image
 
 from commerce_ops.application.ai import (
     AiCapability,
@@ -36,6 +38,7 @@ from commerce_ops.application.ai import (
 )
 from commerce_ops.application.contracts import CommerceOpsError, ConfigurationError
 from commerce_ops.infrastructure.ai import OpenAICompatibleProvider, UrllibHttpTransport
+from commerce_ops.infrastructure.ai.openai_compatible import MAX_VISION_IMAGE_BYTES
 
 _PNG_BYTES = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4
 
@@ -73,6 +76,74 @@ def _media(*, mime: str = "image/png") -> AiRunMedia:
         sha256=hashlib.sha256(_PNG_BYTES).hexdigest(),
         content=_PNG_BYTES,
     )
+
+
+def _noise_image_bytes(
+    image_format: str,
+    size: tuple[int, int] = (800, 800),
+    *,
+    seed: int = 1,
+) -> bytes:
+    """确定性噪声图：压缩率低，用于构造需要传输层压缩的超限媒体。"""
+    rng = random.Random(seed)
+    image = Image.frombytes("RGB", size, rng.randbytes(size[0] * size[1] * 3))
+    buffer = io.BytesIO()
+    image.save(buffer, image_format)
+    return buffer.getvalue()
+
+
+def _oversized_media(
+    mime_type: str,
+    image_format: str,
+    media_id: str,
+    *,
+    size: tuple[int, int] = (800, 800),
+    seed: int = 1,
+) -> AiRunMedia:
+    """构造**二进制**字节数 >= ``MAX_VISION_IMAGE_BYTES`` 的噪声媒体（需压缩）。"""
+    content = _noise_image_bytes(image_format, size, seed=seed)
+    return AiRunMedia(
+        media_id=media_id,
+        mime_type=mime_type,
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+
+
+def _small_png_media(media_id: str = "m-0001") -> AiRunMedia:
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), (10, 20, 30)).save(buffer, "PNG")
+    content = buffer.getvalue()
+    return AiRunMedia(
+        media_id=media_id,
+        mime_type="image/png",
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+
+
+def _image_data_urls(transport: FakeTransport) -> list[str]:
+    user = transport.last_payload["messages"][-1]
+    return [
+        part["image_url"]["url"]
+        for part in user["content"]
+        if part["type"] == "image_url"
+    ]
+
+
+def _decoded_image_format(data_url: str) -> str:
+    payload = base64.b64decode(data_url.split(",", 1)[1])
+    with Image.open(io.BytesIO(payload)) as image:
+        return image.format or ""
+
+
+def _decoded_image_size(data_url: str) -> int:
+    """data URL 实际传输的**二进制图片字节数**（不含 Base64 前缀开销）。"""
+    return len(base64.b64decode(data_url.split(",", 1)[1]))
+
+
+def _declared_mime(data_url: str) -> str:
+    return data_url.split(";", 1)[0][len("data:"):]
 
 
 def _request(*, profile: ProfileSnapshot | None = None, media: tuple[AiRunMedia, ...] = ()) -> AiRunRequest:
@@ -268,6 +339,109 @@ def test_multiple_media_preserve_input_order() -> None:
     urls = [part["image_url"]["url"] for part in user["content"] if part["type"] == "image_url"]
     assert urls[0].startswith("data:image/jpeg;base64,")
     assert urls[1].startswith("data:image/webp;base64,")
+
+
+# ------------------------------------------------------------ 传输层内存压缩
+
+
+_MIME_BY_IMAGE_FORMAT = {
+    "image/jpeg": "JPEG",
+    "image/png": "PNG",
+    "image/webp": "WEBP",
+}
+
+
+def test_oversized_vision_media_is_compressed_in_memory_under_byte_limit() -> None:
+    """超限 PNG 只在内存重编码：**二进制副本** < 500000 bytes，声明 mime 与实际编码一致。
+
+    单位口径：500000 是压缩后**二进制图片字节**上限（不含 Base64/data URL 前缀）；
+    data URL 因约 4/3 编码开销必然不小于其二进制副本，但不强制大于 500000
+    （压缩结果远低于上限时 URL 本身也可能小于上限）。
+    """
+    media = _oversized_media("image/png", "PNG", "m-big", size=(700, 700))
+    original_content = media.content
+    original_meta = (media.media_id, media.mime_type, media.sha256)
+    assert len(original_content) >= MAX_VISION_IMAGE_BYTES  # 确实需要压缩
+    transport = FakeTransport()
+
+    _complete(transport=transport, request=_request(media=(media,)))
+
+    urls = _image_data_urls(transport)
+    assert len(urls) == 1
+    # 硬上限落在二进制副本上，而不是 Base64 字符串上。
+    assert _decoded_image_size(urls[0]) < MAX_VISION_IMAGE_BYTES
+    # data URL 必然不小于其二进制副本（Base64 前缀开销）；不要求 URL > 500000。
+    assert len(urls[0]) >= _decoded_image_size(urls[0])
+    # data URL 声明的 mime 必须与真实编码格式一致（可被 Pillow 真实解码）。
+    assert _MIME_BY_IMAGE_FORMAT[_declared_mime(urls[0])] == _decoded_image_format(urls[0])
+    # 原始 AiRunMedia 一律不被修改（content / mime / sha / media_id）。
+    assert media.content == original_content
+    assert (media.media_id, media.mime_type, media.sha256) == original_meta
+
+
+def test_oversized_media_compression_is_deterministic() -> None:
+    media = _oversized_media("image/png", "PNG", "m-big", size=(700, 700))
+    first = FakeTransport()
+    _complete(transport=first, request=_request(media=(media,)))
+    second = FakeTransport()
+    _complete(transport=second, request=_request(media=(media,)))
+    assert first.calls[0][2] == second.calls[0][2]
+
+
+def test_mixed_media_keep_input_order_and_media_ids() -> None:
+    """JPEG/WebP/PNG 混排：压缩不重排序、不去重、不改写 media_id。"""
+    jpeg = _oversized_media("image/jpeg", "JPEG", "m-jpeg", size=(1000, 1000), seed=11)
+    webp = _oversized_media("image/webp", "WEBP", "m-webp", size=(900, 900), seed=12)
+    png_small = _small_png_media()
+    request = _request(media=(jpeg, webp, png_small))
+    transport = FakeTransport()
+
+    _complete(transport=transport, request=request)
+
+    urls = _image_data_urls(transport)
+    assert [_decoded_image_format(url) for url in urls] == ["JPEG", "WEBP", "PNG"]
+    # 超限的两张：二进制副本均严格小于上限；未超限的小图原字节直发。
+    assert _decoded_image_size(urls[0]) < MAX_VISION_IMAGE_BYTES
+    assert _decoded_image_size(urls[1]) < MAX_VISION_IMAGE_BYTES
+    assert base64.b64decode(urls[2].split(",", 1)[1]) == png_small.content
+    assert [item.media_id for item in request.media] == ["m-jpeg", "m-webp", "m-0001"]
+
+
+def test_whole_batch_body_limit_is_enforced_separately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """整批 body（含 Base64）另由 ``_MAX_BODY_BYTES`` 单独校验；超限不发请求。"""
+    import commerce_ops.infrastructure.ai.openai_compatible as provider_module
+
+    monkeypatch.setattr(provider_module, "_MAX_BODY_BYTES", 1000)
+    transport = FakeTransport()
+    provider = _provider(transport)
+
+    with pytest.raises(ProviderTransportError):
+        provider.complete(_request(media=(_media(),)), timeout_seconds=30.0)  # type: ignore[attr-defined]
+
+    assert transport.calls == []
+
+
+def test_unencodable_oversized_media_fails_closed_without_request() -> None:
+    """无法在**二进制字节**预算内编码 → 稳定 ProviderTransportError，且不发送请求。"""
+    content = b"\x89PNG\r\n\x1a\n" + b"broken-invalid-image" * 30_000
+    assert len(content) >= MAX_VISION_IMAGE_BYTES
+    media = AiRunMedia(
+        media_id="m-broken",
+        mime_type="image/png",
+        sha256=hashlib.sha256(content).hexdigest(),
+        content=content,
+    )
+    transport = FakeTransport()
+    provider = _provider(transport)
+
+    with pytest.raises(ProviderTransportError) as exc_info:
+        provider.complete(_request(media=(media,)), timeout_seconds=30.0)  # type: ignore[attr-defined]
+
+    assert transport.calls == []  # 超限请求绝不发出
+    assert "broken-invalid-image" not in repr(exc_info.value)
+    assert exc_info.value.code.value == "invalid_state"
 
 
 # ------------------------------------------------------------ Authorization / 凭证

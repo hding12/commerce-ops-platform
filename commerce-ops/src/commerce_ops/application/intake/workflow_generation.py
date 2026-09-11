@@ -89,17 +89,15 @@ __all__ = [
     "MEDIA_TIMEOUT_PER_IMAGE_SECONDS",
 ]
 
-# 视觉模型按输入图片数线性增加预算：每张图片预留 300 秒；多图批处理还需要
-# 最后一次无媒体汇总调用，再追加 300 秒。文本请求仍使用配置的基础超时。
+# 视觉模型按单次请求内的媒体数量线性增加预算：每张图片预留 300 秒。文本请求仍
+# 使用配置的基础超时；全部媒体在同一次 Vision 请求中发送（不再逐图 + 汇总），
+# 因此预算不额外追加调用次数。
 MEDIA_TIMEOUT_PER_IMAGE_SECONDS: float = 300.0
 
 
 def _timeout_for_media(base_timeout: float, media_count: int) -> float:
-    """按媒体数量计算本次 Job 的 Provider 预算（文本请求仍使用基础值）。"""
-    if media_count <= 1:
-        return max(base_timeout, float(media_count) * MEDIA_TIMEOUT_PER_IMAGE_SECONDS)
-    # 多图：每张逐图调用 + 一次最终汇总调用。
-    return max(base_timeout, float(media_count + 1) * MEDIA_TIMEOUT_PER_IMAGE_SECONDS)
+    """按单次请求的媒体数量计算本次 Job 的 Provider 预算（文本请求用基础值）。"""
+    return max(base_timeout, float(media_count) * MEDIA_TIMEOUT_PER_IMAGE_SECONDS)
 
 # ---------------------------------------------------------------------------
 # 稳定 reason（追加须 Codex 审核；错误不回显正文 / 媒体 / Prompt）
@@ -736,7 +734,7 @@ class CompleteGenerationService:
         context: ExecutionContext,
         at: object = None,
     ) -> IntakeSession:
-        """后台完成一次已启动 Job：转调 B2 ``complete``（多图由 B2 逐图并汇总）。
+        """后台完成一次已启动 Job：转调 B2 ``complete``（多图在同一次请求内处理）。
 
         ``job.running_session`` 是启动时**已持久**的 AI_RUNNING Session；以其
         ``version`` 作为 expected_version 交给 B2。若此后 Session 已被取消 / 推进

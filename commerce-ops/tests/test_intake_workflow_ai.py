@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 
@@ -23,6 +24,7 @@ import pytest
 
 from commerce_ops.application.ai.contracts import (
     AiCapability,
+    AiRunMedia,
     AiRunRequest,
     ProfileSnapshot,
     ProviderKind,
@@ -49,8 +51,10 @@ from commerce_ops.application.intake.contracts import (
 )
 from commerce_ops.application.intake.workflow_ai import (
     INTAKE_PROPOSAL_SCHEMA,
+    REASON_MAPPING_FAILED,
     IntakeAiWorkflowService,
     map_ai_proposal,
+    missing_media_bindings,
     profile_summary_text,
 )
 
@@ -300,6 +304,16 @@ def _request(run_id: str = RUN, **kw: object) -> AiRunRequest:
     }
     defaults.update(kw)
     return AiRunRequest(**defaults)  # type: ignore[arg-type]
+
+
+def _media(media_id: str) -> AiRunMedia:
+    blob = b"\x89PNG\r\n\x1a\n" + media_id.encode("utf-8")
+    return AiRunMedia(
+        media_id=media_id,
+        mime_type="image/png",
+        sha256=hashlib.sha256(blob).hexdigest(),
+        content=blob,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -611,6 +625,137 @@ def test_complete_success_maps_and_finishes_review_single_provider_call() -> Non
     # 持久化
     persisted = repo.get("isn_1")
     assert persisted is not None and persisted.status is IntakeSessionStatus.REVIEW
+
+
+def test_complete_multiple_media_calls_provider_once_in_input_order() -> None:
+    """多图 complete：全部 media 保持输入顺序，同一次 Provider 调用。"""
+    repo = _Repo()
+    _draft_session(repo)
+    media = (_media("m_0001"), _media("m_0002"), _media("m_0003"))
+    provider = _FakeProvider(raw_text=json.dumps(ai_proposal()))
+    service = _service(repo, provider)
+    service.start(session_id="isn_1", expected_version=0, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+
+    finished = service.complete(
+        session_id="isn_1", expected_version=1, context=editor(),
+        request=_request(media=media), product_type_key=PT_KEY,
+        adapter_version=ADAPTER, timeout_seconds=900.0,
+    )
+
+    assert finished.status is IntakeSessionStatus.REVIEW
+    # 恰一次 Provider 调用，且同一次请求携带全部媒体（原顺序、原 media_id）。
+    assert len(provider.calls) == 1
+    called, timeout = provider.calls[0]
+    assert [item.media_id for item in called.media] == ["m_0001", "m_0002", "m_0003"]
+    assert timeout == 900.0
+    # 输入媒体对象与媒体清单未被压缩/替换/重排。
+    assert [item.media_id for item in media] == ["m_0001", "m_0002", "m_0003"]
+    # 审核稿把输入媒体全部绑定或显式声明 unused（完整性门禁通过）。
+    assert finished.proposal is not None
+    variant = finished.proposal.styles[0].variants[0]
+    assert variant.hero_media_ids == ("m_0001",)
+    assert variant.detail_media_ids == ("m_0002",)
+    assert finished.proposal.unused_media_ids == ("m_0003",)
+
+
+def test_complete_unbound_input_media_is_mapping_failure_and_keeps_draft() -> None:
+    """输入 media_id 既未绑定也未列入 unused → mapping failure，保留旧稿。"""
+    repo = _Repo()
+    _review_session(repo)
+    old_proposal = repo.get("isn_1").proposal
+    # Proposal 只绑定 m_0001/m_0002 并把 m_0003 列入 unused；输入多出 m_0004。
+    provider = _FakeProvider(raw_text=json.dumps(ai_proposal()))
+    service = _service(repo, provider)
+    service.start(session_id="isn_1", expected_version=1, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+    media = (_media("m_0001"), _media("m_0002"), _media("m_0003"), _media("m_0004"))
+
+    finished = service.complete(
+        session_id="isn_1", expected_version=2, context=editor(),
+        request=_request(media=media), product_type_key=PT_KEY,
+        adapter_version=ADAPTER,
+    )
+
+    assert finished.status is IntakeSessionStatus.REVIEW  # 回到运行前状态
+    assert finished.proposal is old_proposal  # 旧稿保留
+    assert finished.ai_run_audit is not None
+    assert finished.ai_run_audit.status is AiRunAuditStatus.FAILED
+    assert REASON_MAPPING_FAILED in finished.ai_run_audit.errors
+    assert len(provider.calls) == 1
+
+
+def test_complete_media_explicitly_unused_is_accepted() -> None:
+    """输入 media_id 列入 unused 视为已声明，不算静默丢失。"""
+    repo = _Repo()
+    _draft_session(repo)
+    data = ai_proposal(
+        styles=[ai_style(variants=[ai_variant(hero_media_ids=[], detail_media_ids=[])])],
+        unused_media_ids=["m_0001", "m_0002"],
+    )
+    provider = _FakeProvider(raw_text=json.dumps(data))
+    service = _service(repo, provider)
+    service.start(session_id="isn_1", expected_version=0, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+
+    finished = service.complete(
+        session_id="isn_1", expected_version=1, context=editor(),
+        request=_request(media=(_media("m_0001"), _media("m_0002"))),
+        product_type_key=PT_KEY, adapter_version=ADAPTER,
+    )
+
+    assert finished.status is IntakeSessionStatus.REVIEW
+    assert finished.proposal is not None
+    assert finished.proposal.unused_media_ids == ("m_0001", "m_0002")
+    assert len(provider.calls) == 1
+
+
+def test_missing_media_bindings_reports_unbound_media_in_order() -> None:
+    """门禁助手：保序、去重、只报告既未绑定也未列入 unused 的输入媒体。"""
+    draft = _map(ai_proposal())  # 绑定 m_0001/m_0002，unused m_0003
+    assert missing_media_bindings(draft, []) == ()
+    assert missing_media_bindings(draft, ["m_0001", "m_0002", "m_0003"]) == ()
+    assert missing_media_bindings(
+        draft, ["m_0004", "m_0001", "m_0004", "m_0005"]
+    ) == ("m_0004", "m_0005")
+
+
+def test_media_gate_only_constrains_input_media_ids() -> None:
+    """门禁只约束本次 ``request.media``：文本-only 与额外 AI 引用都不受影响。"""
+    # (a) 文本-only：无输入 media，Proposal 引用任意 media_id 仍成功。
+    repo = _Repo()
+    _draft_session(repo)
+    service = _service(repo, _FakeProvider(raw_text=json.dumps(ai_proposal())))
+    service.start(session_id="isn_1", expected_version=0, context=editor(),
+                  profile=_profile(), run_id=RUN, at=T1)
+    finished = service.complete(
+        session_id="isn_1", expected_version=1, context=editor(),
+        request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
+    )
+    assert finished.status is IntakeSessionStatus.REVIEW
+
+    # (b) 有输入 media：Proposal 额外引用非输入 id 不触发失败，只要输入全部被绑定。
+    repo2 = _Repo()
+    _draft_session(repo2)
+    data = ai_proposal(
+        styles=[
+            ai_style(
+                variants=[
+                    ai_variant(hero_media_ids=["m_0001"], detail_media_ids=["m_9999"])
+                ]
+            )
+        ],
+        unused_media_ids=[],
+    )
+    service2 = _service(repo2, _FakeProvider(raw_text=json.dumps(data)))
+    service2.start(session_id="isn_1", expected_version=0, context=editor(),
+                   profile=_profile(), run_id=RUN, at=T1)
+    finished2 = service2.complete(
+        session_id="isn_1", expected_version=1, context=editor(),
+        request=_request(media=(_media("m_0001"),)),
+        product_type_key=PT_KEY, adapter_version=ADAPTER,
+    )
+    assert finished2.status is IntakeSessionStatus.REVIEW
 
 
 def test_complete_provider_failure_keeps_old_draft_and_finishes_failed() -> None:

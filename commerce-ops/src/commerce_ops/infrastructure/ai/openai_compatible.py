@@ -4,7 +4,8 @@ LM Studio 与 OpenAI-compatible Remote **共用**本 Provider 实现（同一 Pr
 Port）：差异只由 ``ProfileSnapshot.provider_kind`` 在构造期冻结（Remote 仅 HTTPS；
 LM Studio 仅 loopback HTTP/HTTPS）。
 
-本模块只用 Python 标准库 + ``application.ai`` 合同；**不打开文件、不遍历目录、
+本模块只用 Python 标准库 + Pillow（仅对内存 bytes 解码/重编码，不碰文件系统；
+截断图片显式 fail-closed）+ ``application.ai`` 合同；**不打开文件、不遍历目录、
 不导入渠道 adapter / Repository / shell / 数据库 / Web / Worker / CLI**。
 HTTP 传输经注入 ``HttpTransport`` 提供，测试使用 fake transport（不访问网络）。
 
@@ -19,6 +20,14 @@ HTTP 传输经注入 ``HttpTransport`` 提供，测试使用 fake transport（�
 - 显式 ``timeout_seconds`` 原样传给 Transport（fake 记录断言）。
 - text 输入为 user 文本（prompt + 可选 Structured context JSON）；vision 媒体按
   输入顺序转 ``image_url`` data URL（``data:<mime>;base64,...``）。
+- **传输层内存压缩**：每张 vision 媒体发出的**压缩后二进制副本**严格小于
+  ``MAX_VISION_IMAGE_BYTES``（500000 bytes，不含 Base64/data URL 前缀开销）。
+  原始 ``AiRunMedia.content`` / ``mime_type`` / ``sha256`` / ``media_id``
+  一律不被读取后修改，也不写入任何落盘位置（manifest、临时存储、Apply 输入都不
+  受影响）；原二进制已在字节上限内时按原字节发出，超限时才在**内存中**生成压缩
+  副本（必要时缩放 + 有损重编码）。整批请求体（含 Base64）另由 ``_MAX_BODY_BYTES``
+  （64MB）单独校验。无法在预算内编码（损坏/不可解码/解压炸弹等）→ 稳定
+  ``ProviderTransportError``，且不发送任何请求。
 - 响应只取 HTTP 200 + ``choices[0].message.content`` 原始文本；非 200、坏 JSON、
   缺 choices/message/content → ``ProviderTransportError``（message 静态，不回显
   远端 body）。timeout/网络错误分别映射 ``ProviderTimeoutError`` /
@@ -33,10 +42,20 @@ import json
 import re
 import urllib.error
 import urllib.request
+import warnings
+from collections.abc import Iterator
 from dataclasses import dataclass
+from io import BytesIO
 from typing import Any, Protocol, runtime_checkable
 
+from PIL import Image, ImageFile
+
+# 截断图片必须按失败处理（与 ``infrastructure.media.image_probe`` 同一保守方向）：
+# 显式固定为不宽容截断，不因其它模块先导入 Pillow 而扩大接受面。
+ImageFile.LOAD_TRUNCATED_IMAGES = False
+
 from commerce_ops.application.ai import (
+    AiRunMedia,
     AiRunRequest,
     ProviderConfigurationError,
     ProviderCredentialError,
@@ -59,6 +78,28 @@ _MAX_BEARER_KEY_CHARS = 4096
 _CHAT_COMPLETIONS_PATH = "/chat/completions"
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+#: 单张 vision **传输压缩副本的二进制图片字节**上限（严格小于；**不含** data URL
+#: 前缀与 Base64 的约 4/3 编码开销）。超限时 Provider 只在内存中生成压缩副本；
+#: 原始媒体始终原样保留。整批请求体（含全部 Base64 data URL）另行由
+#: ``_MAX_BODY_BYTES`` 单独校验。
+MAX_VISION_IMAGE_BYTES = 500_000
+
+#: 受支持 MIME → Pillow 目标格式（AiRunMedia 已在合同层限定白名单）。
+_MIME_TO_IMAGE_FORMAT = {
+    "image/jpeg": "JPEG",
+    "image/png": "PNG",
+    "image/webp": "WEBP",
+}
+
+#: 压缩候选：先原尺寸、再逐级等比缩小（确定性顺序，同输入必同结果）。
+_COMPRESSION_SCALES: tuple[float, ...] = (1.0, 0.7, 0.5, 0.35, 0.25, 0.15, 0.1)
+#: 有损编码质量阶梯（JPEG / WebP）。
+_LOSSY_QUALITIES: tuple[int, ...] = (82, 70, 58, 46)
+#: PNG 调色板量化颜色数阶梯（照片/噪声图也能稳定压到预算内）。
+_PNG_PALETTE_COLORS: tuple[int, ...] = (256, 128, 64)
+
+_COMPRESSION_ERROR_MESSAGE = "model provider could not compress vision media"
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,15 +300,137 @@ class OpenAICompatibleProvider:
             return messages
         content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
         for media in request.media:
-            encoded = base64.b64encode(media.content).decode("ascii")
             content.append(
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:{media.mime_type};base64,{encoded}"},
+                    "image_url": {"url": _vision_data_url(media)},
                 }
             )
         messages.append({"role": "user", "content": content})
         return messages
+
+
+def _raw_data_url(mime_type: str, content: bytes) -> str:
+    """把原始 bytes 编码为 data URL（不改写输入）。"""
+    encoded = base64.b64encode(content).decode("ascii")
+    return f"data:{mime_type};base64,{encoded}"
+
+
+def _vision_data_url(media: AiRunMedia) -> str:
+    """返回一条 data URL，其**二进制图片副本**严格小于 ``MAX_VISION_IMAGE_BYTES``。
+
+    - 原始二进制已在上限内：按原字节发出（不重新压缩，保持画质与原始 mime）；
+      data URL 因 Base64 约 4/3 而更大，但整批请求体由 ``_MAX_BODY_BYTES`` 兜底。
+    - 超限：只在内存中生成压缩副本（缩放 + 有损/调色板重编码），副本的**二进制
+      字节数**必须严格小于上限才返回。
+    - 无法在预算内编码：稳定 ``ProviderTransportError``（不发送请求）。
+
+    本函数只做内存计算，绝不修改 ``media``（``content`` / ``mime_type`` /
+    ``sha256`` / ``media_id`` 全部原样）；不读取或写入任何路径/文件。
+    """
+    if len(media.content) < MAX_VISION_IMAGE_BYTES:
+        return _raw_data_url(media.mime_type, media.content)
+    return _compressed_data_url(media)
+
+
+def _compressed_data_url(media: AiRunMedia) -> str:
+    """生成超限媒体的内存压缩副本 data URL；失败 → ``ProviderTransportError``。"""
+    primary_format = _MIME_TO_IMAGE_FORMAT.get(media.mime_type, "JPEG")
+    try:
+        with warnings.catch_warnings():
+            # 解压炸弹警告升级为异常：极端像素内容按“无法在预算内编码”fail-closed，
+            # 不进行可能耗尽内存的整图解码（与 media.image_probe 同一保守方向）。
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(media.content)) as image:
+                image.load()
+                for scale in _COMPRESSION_SCALES:
+                    frame = _scaled_frame(image, scale)
+                    encoding = _first_fitting_encoding(frame, primary_format=primary_format)
+                    if encoding is not None:
+                        encoded, mime_type = encoding
+                        return _raw_data_url(mime_type, encoded)
+    except Exception:
+        raise ProviderTransportError(_COMPRESSION_ERROR_MESSAGE) from None
+    raise ProviderTransportError(_COMPRESSION_ERROR_MESSAGE) from None
+
+
+def _first_fitting_encoding(
+    frame: Image.Image, *, primary_format: str
+) -> tuple[bytes, str] | None:
+    """按候选编码顺序返回第一个**二进制字节**严格小于上限的编码；全部超限 → None。"""
+    for encoded, mime_type in _encoding_candidates(frame, primary_format):
+        if len(encoded) < MAX_VISION_IMAGE_BYTES:
+            return encoded, mime_type
+    return None
+
+
+def _encoding_candidates(frame: Image.Image, primary_format: str) -> Iterator[tuple[bytes, str]]:
+    """产出确定性候选 ``(bytes, mime_type)``；优先保持原始格式，最后兜底 JPEG。"""
+    if primary_format == "WEBP":
+        bands = frame.getbands()
+        webp_frame = frame if "A" in bands else _flatten_to_rgb(frame)
+        for quality in _LOSSY_QUALITIES:
+            encoded = _try_encode(webp_frame, "WEBP", quality=quality, method=4)
+            if encoded is not None:
+                yield encoded, "image/webp"
+        yield from _jpeg_candidates(frame)
+        return
+    if primary_format == "PNG":
+        for colors in _PNG_PALETTE_COLORS:
+            encoded = _try_encode_png_palette(frame, colors)
+            if encoded is not None:
+                yield encoded, "image/png"
+        yield from _jpeg_candidates(frame)
+        return
+    yield from _jpeg_candidates(frame)
+
+
+def _jpeg_candidates(frame: Image.Image) -> Iterator[tuple[bytes, str]]:
+    rgb = _flatten_to_rgb(frame)
+    for quality in _LOSSY_QUALITIES:
+        encoded = _try_encode(rgb, "JPEG", quality=quality, optimize=True, progressive=True)
+        if encoded is not None:
+            yield encoded, "image/jpeg"
+
+
+def _try_encode_png_palette(frame: Image.Image, colors: int) -> bytes | None:
+    try:
+        source = frame.convert("RGBA") if "A" in frame.getbands() else frame.convert("RGB")
+        paletted = source.convert("P", palette=Image.ADAPTIVE, colors=colors)
+    except Exception:
+        return None
+    return _try_encode(paletted, "PNG", optimize=True)
+
+
+def _try_encode(frame: Image.Image, image_format: str, **params: Any) -> bytes | None:
+    buffer = BytesIO()
+    try:
+        frame.save(buffer, format=image_format, **params)
+    except Exception:
+        return None
+    return buffer.getvalue()
+
+
+def _scaled_frame(image: Image.Image, scale: float) -> Image.Image:
+    if scale >= 1.0:
+        return image
+    width = max(1, int(round(image.width * scale)))
+    height = max(1, int(round(image.height * scale)))
+    if width == image.width and height == image.height:
+        return image
+    return image.resize((width, height), Image.LANCZOS)
+
+
+def _flatten_to_rgb(frame: Image.Image) -> Image.Image:
+    """把任意模式转成不含 alpha 的 RGB（透明像素压到白底，避免 JPEG 报错）。"""
+    if frame.mode == "RGB":
+        return frame
+    if "A" in frame.getbands() or frame.mode in ("P", "PA"):
+        rgba = frame.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        return background
+    return frame.convert("RGB")
 
 
 def _extract_raw_text(body_text: str) -> str:
@@ -300,6 +463,7 @@ def _extract_raw_text(body_text: str) -> str:
 
 __all__ = [
     "HttpTransport",
+    "MAX_VISION_IMAGE_BYTES",
     "OpenAICompatibleProvider",
     "TransportResponse",
     "UrllibHttpTransport",

@@ -535,8 +535,8 @@ def test_start_scales_timeout_with_media_count() -> None:
 
     job = harness.start.start(_command(expected_version=0), at=T1)
 
-    # 多图按 3 次逐图视觉调用 + 1 次无媒体汇总调用预算。
-    assert job.timeout_seconds == 1200.0
+    # 单次 Vision 请求：3 张图 × 300 秒（不再为 n+1 次调用额外追加）。
+    assert job.timeout_seconds == 900.0
 
 
 def test_start_checks_ai_invoke_before_input_port() -> None:
@@ -720,31 +720,55 @@ def test_complete_success_single_provider_call_to_review() -> None:
     assert persisted is not None and persisted.status is IntakeSessionStatus.REVIEW
 
 
-def test_complete_multiple_media_runs_each_image_then_one_summary() -> None:
+def test_complete_multiple_media_single_provider_call_preserves_order() -> None:
     repo = _Repo()
     _draft_session(repo)
-    provider = _FakeProvider(raw_text=json.dumps(ai_proposal()))
-    harness = _Harness(
-        repo,
-        provider,
-        _ai_input(media=[_media("m_0001"), _media("m_0002")]),
+    # 绑定两张输入媒体（hero/detail），确保媒体完整性门禁通过。
+    proposal = ai_proposal(
+        styles=[ai_style(variants=[ai_variant(detail_media_ids=["m_0002"])])]
     )
+    provider = _FakeProvider(raw_text=json.dumps(proposal))
+    media = [_media("m_0001"), _media("m_0002")]
+    harness = _Harness(repo, provider, _ai_input(media=media))
     job = harness.start.start(_command(expected_version=0), at=T1)
+    # 单次请求预算：2 张图 × 300 秒。
+    assert job.timeout_seconds == 600.0
 
     finished = harness.complete.complete(job, context=editor(), at=T2)
 
     assert finished.status is IntakeSessionStatus.REVIEW
     assert finished.proposal is not None
-    # 2 次逐图视觉请求 + 1 次最终无媒体汇总请求。
-    assert len(provider.calls) == 3
-    assert [len(call[0].media) for call in provider.calls] == [1, 1, 0]
-    assert provider.calls[0][0].media[0].media_id == "m_0001"
-    assert provider.calls[1][0].media[0].media_id == "m_0002"
-    assert "逐图事实提取阶段" in provider.calls[0][0].prompt
-    assert "最终汇总阶段" in provider.calls[2][0].prompt
-    summary_context = provider.calls[2][0].context
-    assert len(summary_context["image_observations"]) == 2
-    assert summary_context["image_analysis_failures"] == 0
+    # 恰一次 Provider 调用，同一次请求携带全部媒体（原顺序、原 media_id）。
+    assert len(provider.calls) == 1
+    called, timeout = provider.calls[0]
+    assert [item.media_id for item in called.media] == ["m_0001", "m_0002"]
+    assert timeout == 600.0
+    # 不再有逐图提取 / 无媒体汇总阶段。
+    assert "逐图事实提取阶段" not in called.prompt
+    assert "最终汇总阶段" not in called.prompt
+    assert "image_observations" not in called.context
+    assert [item.media_id for item in media] == ["m_0001", "m_0002"]
+
+
+def test_complete_unbound_input_media_is_mapping_failure_and_keeps_draft() -> None:
+    repo = _Repo()
+    _review_session(repo)
+    old_proposal = repo.get(SID).proposal
+    # Proposal 只绑定 m_0001；输入 m_0002 既未绑定也未列入 unused。
+    provider = _FakeProvider(raw_text=json.dumps(ai_proposal()))
+    harness = _Harness(
+        repo, provider, _ai_input(media=[_media("m_0001"), _media("m_0002")])
+    )
+    job = harness.start.start(_command(expected_version=1), at=T1)
+
+    finished = harness.complete.complete(job, context=editor(), at=T2)
+
+    assert finished.status is IntakeSessionStatus.REVIEW
+    assert finished.proposal is old_proposal
+    assert finished.ai_run_audit is not None
+    assert finished.ai_run_audit.status is AiRunAuditStatus.FAILED
+    assert "proposal_mapping_failed" in finished.ai_run_audit.errors
+    assert len(provider.calls) == 1
 
 
 def test_complete_uses_running_session_version_and_request() -> None:
