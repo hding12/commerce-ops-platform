@@ -1661,6 +1661,28 @@ def test_command_runner_daemon_reload_success_and_failure(
     assert calls == [[str(fake_systemctl), "daemon-reload"]]
 
 
+def test_command_runner_caddy_validate_uses_caddyfile_adapter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runner, _fake_systemctl, calls = _make_command_runner(monkeypatch, tmp_path)
+    monkeypatch.setattr(m.CommandRunner, "_require_root", lambda self, action: None)
+
+    def fake_validate(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        return _completed(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_validate)
+    runner.caddy_validate("/usr/bin/caddy", "/tmp/Caddyfile.candidate")
+    assert calls == [[
+        "/usr/bin/caddy",
+        "validate",
+        "--config",
+        "/tmp/Caddyfile.candidate",
+        "--adapter",
+        "caddyfile",
+    ]]
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root 环境下无法验证非 root 门禁")
 def test_command_runner_mutating_action_root_gate_before_subprocess(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

@@ -794,7 +794,9 @@ class CommandRunner:
     def caddy_validate(self, caddy_bin: str, config_path: str) -> None:
         self._require_root_mutation("caddy validate")
         result = self._run(
-            [caddy_bin, "validate", "--config", config_path],
+            # Caddy defaults to JSON; our managed asset is a Caddyfile.  Keep
+            # the adapter explicit so validate matches the later systemd run.
+            [caddy_bin, "validate", "--config", config_path, "--adapter", "caddyfile"],
             action_reason=REASON_SYSTEM_ACTION_FAILED,
             check=False,
         )
