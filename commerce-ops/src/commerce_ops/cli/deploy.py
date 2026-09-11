@@ -2148,6 +2148,10 @@ def cmd_update(
             ctx,
             artifacts,
         )
+        # _land_artifacts 原子写入的文件由 root 创建；更新路径必须像 install
+        # 一样重新落位受管所有权，否则 Caddy（commerce-ops 用户）会因
+        # Caddyfile 仍为 root:root 0440 而无法读取，导致重启/postflight 失败。
+        _apply_ownership_rules(ctx, ctx.paths)
         applied = _integrate_and_record(
             ctx,
             env_file_bytes=new_env_bytes,

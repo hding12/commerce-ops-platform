@@ -1094,6 +1094,8 @@ def test_update_success_swaps_release_and_tokens(
     # 已运行单元重启（enable+restart）
     sys_calls = [c[0] for c in ctx2.runner.calls[calls_before:]]  # type: ignore[attr-defined]
     assert "restart_unit" in sys_calls and "daemon_reload" in sys_calls
+    # update 落盘后必须重新应用受管文件所有权，确保 commerce-ops Caddy 可读配置。
+    assert ("apply_ownership", "root", "commerce-ops", 0o440) in ctx2.runner.calls[calls_before:]  # type: ignore[attr-defined]
     # 无 staging / previous 残留
     parent = Path(roots.release_root).parent
     assert not list(parent.glob("commerce-ops.staging-*"))
