@@ -801,8 +801,9 @@ def render_unit_template(template_text: str, values: Mapping[str, str]) -> str:
 def check_caddyfile_structure(text: str) -> tuple[str, ...]:
     """静态断言 §5.2 冻结骨架（位置与顺序；不执行 caddy）：
 
-    - ``basic_auth`` 必须先于 ``reverse_proxy`` 出现，二者都位于 ``handle`` 之内；
-    - ``import <users>`` 行必须位于 ``basic_auth`` 块内；
+    - ``basic_auth``（新版本）或 ``basicauth``（Caddy 2.6.x）必须先于
+      ``reverse_proxy`` 出现，二者都位于 ``handle`` 之内；
+    - ``import <users>`` 行必须位于认证块内；
     - 所有 ``header_up`` 行必须位于 ``reverse_proxy`` 块内，且其中一条必须把
       ``X-Authenticated-User`` 重设为 ``{http.auth.user.id}``（覆盖入站伪造值）；
     - 除该 header_up 行外，任何非注释行不得再引用 ``X-Authenticated-User``；
@@ -841,11 +842,11 @@ def check_caddyfile_structure(text: str) -> tuple[str, ...]:
                 saw_reverse_proxy_index = index
                 if not stack or stack[-1] != "handle":
                     problems.append("reverse_proxy 必须位于 handle 块内")
-            elif kind == "basic_auth":
+            elif kind in {"basic_auth", "basicauth"}:
                 if saw_basic_auth_index is None:
                     saw_basic_auth_index = index
                 if not stack or stack[-1] != "handle":
-                    problems.append("basic_auth 必须位于 handle 块内")
+                    problems.append("basic_auth/basicauth 必须位于 handle 块内")
             elif kind == "handle":
                 saw_handle_index = index
                 if not stack:
@@ -857,8 +858,8 @@ def check_caddyfile_structure(text: str) -> tuple[str, ...]:
             continue
         # 叶子指令行
         if line.startswith("import "):
-            if not stack or stack[-1] != "basic_auth":
-                problems.append("import 用户行必须位于 basic_auth 块内")
+            if not stack or stack[-1] not in {"basic_auth", "basicauth"}:
+                problems.append("import 用户行必须位于认证块内")
             continue
         if line.startswith("header_up "):
             if not stack or stack[-1] != "reverse_proxy":
@@ -877,7 +878,7 @@ def check_caddyfile_structure(text: str) -> tuple[str, ...]:
     if stack:
         problems.append("配置块括号不平衡（存在未闭合的块）")
     if saw_basic_auth_index is None:
-        problems.append("配置缺少 basic_auth 认证块")
+        problems.append("配置缺少 basic_auth/basicauth 认证块")
     if saw_reverse_proxy_index is None:
         problems.append("配置缺少 reverse_proxy 反代块")
     if saw_basic_auth_index is not None and saw_reverse_proxy_index is not None:
@@ -905,7 +906,7 @@ def check_caddy_literals(text: str) -> tuple[str, ...]:
     for banned in _BANNED_LITERALS:
         if banned in lower:
             problems.append(f"配置含被禁止的配置面字面量：{banned}")
-    block_keywords = {"handle", "basic_auth", "reverse_proxy"}
+    block_keywords = {"handle", "basic_auth", "basicauth", "reverse_proxy"}
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
