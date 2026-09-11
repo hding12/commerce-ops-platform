@@ -858,6 +858,7 @@ def test_viewer_get_draft_session_projection_without_leaks() -> None:
             "media",
             "diagnostics",
             "product_types",
+            "category_catalog",
             "capabilities",
         }
         assert data["session_id"] == SID
@@ -872,6 +873,13 @@ def test_viewer_get_draft_session_projection_without_leaks() -> None:
             {"product_type_key": PT_KEY, "label_es": "Calzas deportivas"},
             {"product_type_key": PT_KEY_2, "label_es": "Lámina decorativa"},
         ]
+        assert len(data["category_catalog"]) == 17
+        assert data["category_catalog"][0] == {
+            "key": "alfombras",
+            "label_es": "ALFOMBRA LIMPIA PIE",
+            "label_zh": "地垫",
+            "adapter_available": False,
+        }
         assert "adapter_version" not in str(data["product_types"])
         assert data["capabilities"] == ["channel.sync", "read"]
         asset = data["media"]["assets"][0]

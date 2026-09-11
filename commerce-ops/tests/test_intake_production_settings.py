@@ -98,6 +98,9 @@ def test_controlled_prompt_language_and_prohibitions() -> None:
     assert "códigos de categoría de canal" in prompt
     assert "product_fields" in prompt
     assert "la mayor cantidad posible" in prompt
+    assert "alfombras" in prompt
+    assert "ALFOMBRA LIMPIA PIE" in prompt
+    assert "coincidencia razonable" in prompt
 
 
 # ---------------------------------------------------------------------------

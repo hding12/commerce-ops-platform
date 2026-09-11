@@ -122,6 +122,23 @@ INTAKE_TIMEOUT_SECONDS = 60.0
 #: 正式类型为准；未命中时输出可持久化的 machine token 候选（绝不用渠道
 #: category ID/数字码），并把可验证基础事实写进 product_fields 供后续渠道
 #: 内容生成消费。
+def _initial_category_catalog_prompt() -> str:
+    """把只读初始品类目录压成稳定、无路径的 Prompt 片段。"""
+    from commerce_ops.application.intake.category_catalog import INTAKE_CATEGORY_CATALOG
+
+    rows = "; ".join(
+        f"{item.key}={item.label_es}（{item.label_zh}）"
+        for item in INTAKE_CATEGORY_CATALOG
+    )
+    return (
+        "- Clasifica primero usando este catálogo inicial controlado（key=es-CL/中文）："
+        f" {rows}。\n"
+        "- product_type_candidate debe ser uno de esos key cuando exista una coincidencia; "
+        "si no hay coincidencia razonable, crea un token nuevo descriptivo y marca la "
+        "categoría como pendiente de Adapter。\n"
+    )
+
+
 INTAKE_PRODUCTION_PROMPT = (
     "Eres el asistente de alta de productos de Commerce Ops para Chile.\n"
     "A partir del texto de la página y de las fotos del contexto, genera el "
@@ -151,6 +168,7 @@ INTAKE_PRODUCTION_PROMPT = (
     "mayor cantidad posible de hechos básicos verificables (por ejemplo "
     "material, color, medidas, uso), para reutilizarlos al generar el "
     "contenido de canal; no incluyas precios, stock, costos ni IDs de canal.\n"
+    + _initial_category_catalog_prompt()
 )
 
 # ---------------------------------------------------------------------------

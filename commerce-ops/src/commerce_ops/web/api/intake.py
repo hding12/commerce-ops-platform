@@ -102,6 +102,7 @@ from commerce_ops.application.intake.contracts import (
     ProposalDraft,
     ProposalField,
 )
+from commerce_ops.application.intake.category_catalog import category_catalog_public
 from commerce_ops.application.intake.workflow_generation import (
     StartGenerationCommand,
     StartedGenerationJob,
@@ -773,7 +774,7 @@ def project_session(
     固定键：``session_id`` / ``status`` / ``version``（补充合同命名；写请求用
     户回传的乐观版本）／ ``created_at`` / ``updated_at`` /
     ``natural_language`` / ``ai`` / ``proposal`` / ``media`` /
-    ``diagnostics`` / ``product_types`` / ``capabilities``。
+    ``diagnostics`` / ``product_types`` / ``category_catalog`` / ``capabilities``。
 
     明确**不包含**：``input_manifest_json`` 原文、模型 ``raw_text``、Profile
     ``credential_ref`` / 摘要原文、``source_revision_id`` / Apply 恢复身份
@@ -792,6 +793,9 @@ def project_session(
         "media": {"assets": [_media_asset_to_public(asset, session.session_id) for asset in media_assets]},
         "diagnostics": _diagnostics(session),
         "product_types": [_option_to_public(option) for option in product_types],
+        "category_catalog": category_catalog_public(
+            option.product_type_key for option in product_types
+        ),
         "capabilities": sorted(capabilities),
     }
 
