@@ -1,0 +1,40 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-12-intake-single-request-compress",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-12-intake-single-request-compress",
+  "objective": "修复 Intake 多图 AI 语义回归并降低 OpenRouter 请求体：AI 只在传输层生成不落盘的压缩副本（每张严格小于 500KB），保留原始媒体、入库文件、manifest、哈希和 media_id；恢复所有媒体一次 Vision 请求，不再逐图生成完整 Proposal 后做无图汇总；补充多图 Style/Variant 事实聚类提示、输入媒体完整性校验和回归测试。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/infrastructure/ai/openai_compatible.py",
+    "commerce-ops/src/commerce_ops/application/intake/workflow_ai.py",
+    "commerce-ops/src/commerce_ops/application/intake/workflow_generation.py",
+    "commerce-ops/src/commerce_ops/cli/intake_settings.py",
+    "commerce-ops/tests/test_openai_compatible_provider.py",
+    "commerce-ops/tests/test_intake_workflow_generation.py",
+    "commerce-ops/tests/test_intake_production_settings.py",
+    "commerce-ops/tests/test_intake_workflow_ai.py"
+  ],
+  "forbidden_paths": [
+    "workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "AGENTS.md",
+    "deploy/**",
+    "**/state/**",
+    "**/logs/**",
+    "**/media/**",
+    "product-ingest/**"
+  ],
+  "verification_commands": [
+    ["UV_CACHE_DIR=/tmp/commerce-ops-uv-cache", "uv", "run", "--project", "commerce-ops", "pytest", "-q", "commerce-ops/tests/test_openai_compatible_provider.py", "commerce-ops/tests/test_intake_workflow_generation.py", "commerce-ops/tests/test_intake_workflow_ai.py", "commerce-ops/tests/test_intake_production_settings.py"],
+    ["git", "diff", "--check"]
+  ],
+  "acceptance_criteria": [
+    "OpenAI-compatible Provider 对每个 vision media 只在构造 HTTP body 时生成内存压缩副本；原始 AiRunMedia.content、mime/sha、manifest、临时存储和 Apply 输入不被修改；成功编码的每张 data URL 严格小于 500000 bytes，无法满足时返回稳定 ProviderTransportError 而不发送超限请求。",
+    "多图 Intake complete 对所有 media 保持原顺序只调用一次 Provider，不再执行逐图 Proposal + 无图 summary；超时预算按单次请求计算且不再为 N 张图串行放大到 N+1 次调用。",
+    "生产提示词明确区分同一设计的不同视角、颜色/尺寸 Variant 与不同花纹/图案 Style；不因同一套装尺寸相同而合并可售身份，并要求每个输入 media_id 绑定到 hero/detail 或显式 unused。",
+    "成功映射时如果输入 media_id 未被 Proposal 绑定或列入 unused，必须按 mapping failure 保留旧稿；不允许媒体静默丢失。",
+    "定向测试覆盖大图片压缩上限、原始 bytes 不变、JPEG/PNG/WebP 顺序与 media_id 保留、单次多图 Provider 调用、媒体完整性门禁和提示词合同；不读取正式数据、不调用真实网络。"
+  ]
+}
