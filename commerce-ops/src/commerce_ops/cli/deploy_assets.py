@@ -833,6 +833,11 @@ def check_caddyfile_structure(text: str) -> tuple[str, ...]:
         if line.endswith("{"):
             tokens = line[:-1].strip().split()
             if not tokens:
+                # Caddy 全局 options block（当前固定 admin 端口）没有块名，
+                # 但必须位于首个站点块之前。
+                if line == "{" and not stack and saw_site_index is None:
+                    stack.append("global_options")
+                    continue
                 problems.append("配置块缺少块名")
                 continue
             kind = tokens[0]

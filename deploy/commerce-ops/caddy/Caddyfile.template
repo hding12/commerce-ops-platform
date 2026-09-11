@@ -2,6 +2,9 @@
 # 本模板只渲染三个标记：监听地址 / FastAPI 回环上游 / users.caddy import 绝对路径；
 # 不含任何 secret、用户行或其它站点片段；不 import 系统 Caddyfile；不承载回调与渠道凭证。
 # basicauth 为 Caddy 2.6.x 兼容写法（与新版本 basic_auth 语义相同）。
+{
+	admin 127.0.0.1:2020
+}
 __CADDY_PUBLIC_ADDR__ {
 	handle {
 		basicauth {
