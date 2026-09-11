@@ -107,9 +107,9 @@ INTAKE_CAPABILITIES: tuple[str, ...] = ("text", "vision")
 #: 受控 prompt / schema 版本标签（非敏感；与 ``INTAKE_PROPOSAL_SCHEMA`` 关联）。
 INTAKE_PROMPT_VERSION = "v1"
 INTAKE_SCHEMA_VERSION = "v1"
-#: 单次远端生成超时（秒；与 workflow_generation.DEFAULT_TIMEOUT_SECONDS 同值）。
-# 文本/无图请求的基础上限。视觉请求的总上限由 Application 按媒体数量计算，
-# 不允许由 Web 请求或环境变量动态放大。
+#: 单次远端生成基础超时（秒；与 workflow_generation.DEFAULT_TIMEOUT_SECONDS 同值）。
+# 文本/无图请求使用该值；视觉请求的总上限由 Application 按图片数量按每张
+# 300 秒追加计算，不允许由 Web 请求或环境变量动态放大。
 INTAKE_TIMEOUT_SECONDS = 60.0
 
 #: 生产受控 Prompt 正文（代码内常量；绝不从 env/文件读取）。

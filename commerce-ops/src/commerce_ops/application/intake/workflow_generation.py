@@ -89,8 +89,9 @@ __all__ = [
     "MEDIA_TIMEOUT_PER_IMAGE_SECONDS",
 ]
 
-# 视觉模型按输入图片数线性增加预算：每张图片预留约一分钟。
-MEDIA_TIMEOUT_PER_IMAGE_SECONDS: float = 60.0
+# 视觉模型按输入图片数线性增加预算：每张图片预留 300 秒。
+# 文本请求仍使用配置的基础超时；图片请求的 Provider timeout 为图片数 × 此值。
+MEDIA_TIMEOUT_PER_IMAGE_SECONDS: float = 300.0
 
 
 def _timeout_for_media(base_timeout: float, media_count: int) -> float:

@@ -506,8 +506,8 @@ def test_start_persists_ai_running_and_builds_job_single_input_and_config_calls(
     assert job.request.schema == INTAKE_PROPOSAL_SCHEMA
     assert job.product_type_key == PT_KEY
     assert job.adapter_version == ADAPTER
-    # 视觉输入按图片数量追加预算（单图至少 60s）。
-    assert job.timeout_seconds == 60.0
+    # 视觉输入按图片数量追加预算（单图 300s）。
+    assert job.timeout_seconds == 300.0
     # start 不调用 Provider
     assert harness.provider.calls == []
 
@@ -535,7 +535,7 @@ def test_start_scales_timeout_with_media_count() -> None:
 
     job = harness.start.start(_command(expected_version=0), at=T1)
 
-    assert job.timeout_seconds == 180.0
+    assert job.timeout_seconds == 900.0
 
 
 def test_start_checks_ai_invoke_before_input_port() -> None:
