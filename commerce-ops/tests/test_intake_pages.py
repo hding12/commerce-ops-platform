@@ -303,6 +303,9 @@ def test_intake_js_review_actions_only_whitelist() -> None:
     assert "session.files" not in js and "session.review" not in js and "{ review: data }" not in js
     # product_types 用 product_type_key/label_es；诊断读的是问题码而非正文
     assert "product_type_key" in js and "label_es" in js
+    assert "category_catalog" in js
+    assert "AI 会先自动分类" in js
+    assert "AUTO_CATEGORY_KEY" in js
     assert "it.message" not in js
     # 进入第 4 步不得自动 POST validate（只由「重新校验」按钮执行）
     assert "currentStep === 4 && proposalReady()" not in js
@@ -365,6 +368,7 @@ const out = {
   validateReq: m.validateBody(4),
   applyReq: m.applyBody(5, true),
   applyReqKeys: (() => { const b = m.applyBody(5, false); return has(b, "expected_version") && b.warnings_confirmed === false && !has(b, "version"); })(),
+  autoCategoryKey: m.AUTO_CATEGORY_KEY,
   channelPlan: m.channelPlanUrl("calza-deportiva"),
   channelPlanBad: m.channelPlanUrl("bad key"),
   safeTextCode: m.safeErrorText({ error: { code: "forbidden", message: "SECRET body /etc/passwd" } }),
@@ -403,6 +407,10 @@ const out = {
     m.productTypeCandidateText("", "X"),
     m.productTypeCandidateText("   ", "X"),
   ],
+  categoryCandidateKnown: m.categoryCandidateText("alfombras", [
+    { key: "alfombras", label_es: "ALFOMBRA LIMPIA PIE", label_zh: "地垫" },
+  ]),
+  categoryCandidateUnknown: m.categoryCandidateText("categoria_nueva", []),
   diagKnown: m.diagnosticsZh("variant_missing_hero_media"),
   diagFallback: m.diagnosticsZh("some_unknown_code"),
   // 通用「待补适配器」：既有确定性校验码 product_type_not_registered → 中文提示
@@ -544,6 +552,7 @@ def test_intake_js_non_review_writes_use_expected_version(tmp_path: Path) -> Non
     assert facts["aiStart"] == {"expected_version": 3, "product_type_key": "apparel"}
     assert facts["aiStartHasExpected"] is True
     assert facts["aiStartNoVersionKey"] is True
+    assert facts["autoCategoryKey"] == "ai-unclassified"
     assert facts["aiCancel"] == {"expected_version": 9}
     assert facts["aiCancelNoVersionKey"] is True
     assert facts["validateReq"] == {"expected_version": 4}
@@ -663,6 +672,8 @@ def test_intake_js_product_type_candidate_readonly_display(tmp_path: Path) -> No
     assert facts["ptypeCandidateBlankLabel"] == "categoria_generica"
     assert facts["ptypeCandidateTrim"] == "Label (cat)"
     assert facts["ptypeCandidateEmpty"] == ["", "", "", ""]
+    assert facts["categoryCandidateKnown"] == "地垫 / ALFOMBRA LIMPIA PIE (alfombras)"
+    assert facts["categoryCandidateUnknown"] == "categoria_nueva"
 
 
 def test_intake_js_product_type_candidate_not_applyable_source() -> None:

@@ -18,7 +18,7 @@
 
 **Step 1: Write the failing test**
 
-覆盖 16 个历史 `runtime/product_types` 文件对应的 16 个类别（含 `leggings`、`shawl`），断言 key 唯一、标签非空、顺序稳定，并确认目录只包含安全展示字段。
+覆盖 17 个历史 `runtime/product_types` 文件对应的 17 个类别（含 `leggings`、`shawl`），断言 key 唯一、标签非空、顺序稳定，并确认目录只包含安全展示字段。
 
 **Step 2: Run test to verify it fails**
 

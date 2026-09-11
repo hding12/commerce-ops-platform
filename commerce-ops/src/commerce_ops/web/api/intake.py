@@ -101,6 +101,7 @@ from commerce_ops.application.intake.contracts import (
     ProposalDimension,
     ProposalDraft,
     ProposalField,
+    PENDING_PRODUCT_TYPE_KEY,
 )
 from commerce_ops.application.intake.category_catalog import category_catalog_public
 from commerce_ops.application.intake.workflow_generation import (
@@ -237,12 +238,12 @@ class _ExpectedVersionBody(BaseModel):
 
 
 class _AiStartBody(BaseModel):
-    """AI 生成启动请求：只接受 expected_version + product_type_key。"""
+    """AI 生成启动请求：类型可省略，省略时先走通用自动分类入口。"""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     expected_version: int
-    product_type_key: str
+    product_type_key: str | None = None
 
     @field_validator("expected_version")
     @classmethod
@@ -253,7 +254,9 @@ class _AiStartBody(BaseModel):
 
     @field_validator("product_type_key")
     @classmethod
-    def _not_blank(cls, value: str) -> str:
+    def _not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         if not value.strip():
             raise ValueError("product_type_key must not be empty")
         return value
@@ -1195,7 +1198,7 @@ def create_intake_router(
             expected_version=body.expected_version,
             context=ctx,
             run_id=run_id,
-            product_type_key=body.product_type_key,
+            product_type_key=body.product_type_key or PENDING_PRODUCT_TYPE_KEY,
         )
         # 2) start：持久 AI_RUNNING（B4）。
         job = services.generation_start.start(command)

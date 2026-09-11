@@ -6,7 +6,7 @@
  *     不模拟成功。
  *   - 所有写请求统一 expected_version：
  *       · 审核请求 { expected_version, action, params }（ReviewAction 白名单）；
- *       · AI start { expected_version, product_type_key }；
+ *       · AI start { expected_version, product_type_key }（类型可省略，默认自动分类）；
  *       · cancel / validate { expected_version }；
  *       · apply { expected_version, warnings_confirmed }（同一生成版本复用同一
  *         幂等键，版本变化后更新）。
@@ -41,6 +41,7 @@
 //: 不透明 token：`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`（session/style/variant/media/run）
 export const OPAQUE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const MIN_EDGE_PX = 800;
+export const AUTO_CATEGORY_KEY = "ai-unclassified";
 
 export const API = {
   sessions: "/api/v1/intake/sessions",
@@ -198,6 +199,19 @@ export function productTypeOptions(items) {
       return { value: key, label: typeof o.label_es === "string" && o.label_es ? o.label_es : key };
     })
     .filter((o) => o !== null);
+}
+
+//: Step1 AI 候选：[catalog key] → 中文 / 西语标签 + machine token。
+export function categoryCandidateText(candidate, catalog) {
+  if (typeof candidate !== "string" || !candidate.trim()) return "";
+  const key = candidate.trim();
+  const rows = Array.isArray(catalog) ? catalog : [];
+  const row = rows.find((item) => item && item.key === key);
+  if (!row) return key;
+  const zh = typeof row.label_zh === "string" && row.label_zh ? row.label_zh : "";
+  const es = typeof row.label_es === "string" && row.label_es ? row.label_es : "";
+  const labels = [zh, es].filter(Boolean).join(" / ");
+  return labels ? `${labels} (${key})` : key;
 }
 
 //: AI 初始品类候选只读文案：[candidate, label] → "西语标签 (machine_token)"。
@@ -1091,6 +1105,42 @@ function initSessionPage() {
     box.append(pre);
     body.append(box);
 
+    body.append(el("h3", { class: "h-card", text: "AI 初始分类" }));
+    const catalog = pick(session, "category_catalog", []);
+    const candidate = pick(session, "proposal.product_type_candidate", "");
+    const candidateText = categoryCandidateText(candidate, catalog);
+    const categoryBox = el("div", { class: "field-row" });
+    if (candidateText) {
+      const item = Array.isArray(catalog)
+        ? catalog.find((row) => row && row.key === candidate) || null
+        : null;
+      const status = item && item.adapter_available
+        ? "已有正式 Adapter，可确认后使用"
+        : "可识别，待补正式 Adapter";
+      categoryBox.append(el("p", { class: "field-explain" }, [
+        el("strong", { text: candidateText }),
+        el("span", { class: "muted", text: ` · ${status}` }),
+      ]));
+    } else {
+      categoryBox.append(el("p", {
+        class: "muted",
+        text: "尚未分类。点击右侧「生成审核稿」后，AI 会先给出初始品类候选。",
+      }));
+    }
+    if (Array.isArray(catalog) && catalog.length) {
+      const catalogBox = el("div", { class: "category-catalog" });
+      catalogBox.append(el("span", { class: "muted", text: "可识别目录：" }));
+      for (const row of catalog) {
+        if (!row || typeof row.key !== "string") continue;
+        catalogBox.append(el("span", {
+          class: "summary-chip",
+          text: row.label_zh || row.label_es || row.key,
+        }));
+      }
+      categoryBox.append(catalogBox);
+    }
+    body.append(categoryBox);
+
     body.append(el("h3", { class: "h-card", text: "已选用图片（assets）" }));
     const list = assets();
     if (list.length) {
@@ -1118,7 +1168,7 @@ function initSessionPage() {
   /* ---------- 商品结构步（Step2） ---------- */
   function renderStructurePanel(body) {
     if (!proposalReady()) {
-      body.append(el("div", { class: "empty-state", text: "尚未生成商品结构。请先在右侧选择商品类型并点击「生成审核稿」。" }));
+      body.append(el("div", { class: "empty-state", text: "尚未生成商品结构。请点击右侧「生成审核稿」，AI 会先自动分类。" }));
       return;
     }
     const wrap = el("div", { class: "struct-layout" });
@@ -1372,7 +1422,15 @@ function initSessionPage() {
   function fillProductTypeSelect() {
     const ptype = document.getElementById("ai-product-type");
     if (!ptype) return;
-    const options = productTypeOptions(pick(session, "product_types", []));
+    const allOptions = productTypeOptions(pick(session, "product_types", []));
+    // 组合层通常会注入通用入口；前端仍保留兜底，避免旧 release/异常投影让
+    // 「生成审核稿」因下拉为空而不可用。
+    if (!allOptions.some((o) => o.value === AUTO_CATEGORY_KEY)) {
+      allOptions.push({ value: AUTO_CATEGORY_KEY, label: "AI 自动分类（推荐）" });
+    }
+    const options = proposalReady()
+      ? allOptions
+      : allOptions.filter((o) => o.value === AUTO_CATEGORY_KEY);
     const sig = options.map((o) => o.value).join(",");
     if (ptype.dataset.ptypeSig === sig) return; // 目录未变：保留用户当前选择
     ptype.innerHTML = "";
@@ -1382,6 +1440,8 @@ function initSessionPage() {
     const current = pick(session, "proposal.product_type_key", "");
     if (current && options.some((o) => o.value === current)) {
       ptype.value = current;
+    } else if (!proposalReady() && options.some((o) => o.value === AUTO_CATEGORY_KEY)) {
+      ptype.value = AUTO_CATEGORY_KEY;
     }
   }
 
@@ -1432,6 +1492,7 @@ function initSessionPage() {
       rawStatus === "failed" ? "上一次生成失败，未生成可用审核稿。可重新生成（不会自动重试或换模型）。" :
       rawStatus === "cancelled" ? "生成已取消，可重新生成。" :
       running ? "正在分析中：期间结构 / 内容编辑已锁定，可点击「取消生成」。" :
+      rawStatus === "idle" && !proposalReady() ? "无需先选正式类型；AI 会先自动分类。" :
       "";
     announce(document.getElementById("ai-message"), msg);
 
@@ -1462,8 +1523,7 @@ function initSessionPage() {
   }
   function startGeneration() {
     const ptype = document.getElementById("ai-product-type");
-    const key = ptype ? ptype.value : "";
-    if (!key) return;
+    const key = ptype && ptype.value ? ptype.value : AUTO_CATEGORY_KEY;
     if (aiWriteBusy) return; // 单飞：一次点击只发一次请求
     aiWriteBusy = true;
     const btn = document.getElementById("ai-start");

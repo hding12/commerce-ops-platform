@@ -1271,6 +1271,24 @@ def test_ai_start_returns_running_projection_and_schedules_once() -> None:
     assert services.config_resolver.calls == [(PT_KEY, False)]
 
 
+def test_ai_start_without_product_type_uses_generic_auto_category_entrypoint() -> None:
+    services = Services()
+    services.repo.create(_draft_session())
+    services.media.register(SID, _session_assets())
+    scheduler = RecordingScheduler()
+    app = _build(services, scheduler=scheduler)
+    with _client(app, "bob") as client:
+        resp = _post_json(
+            client,
+            f"/api/v1/intake/sessions/{SID}/ai-runs",
+            {"expected_version": 0},
+            _write_headers(app, "bob", idem="ai-auto-category"),
+        )
+
+    assert resp.status_code == 200
+    assert scheduler.calls[0][0].product_type_key == "ai-unclassified"
+
+
 def test_ai_start_projection_dependency_failure_never_calls_start() -> None:
     """media 投影依赖失败 → start 零调用、schedule 零调用、AI_RUNNING 未持久化。"""
     services = Services()
