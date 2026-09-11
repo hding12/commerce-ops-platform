@@ -1158,6 +1158,25 @@ def _cli_hash(ctx: DeployContext, release_root: str) -> str | None:
         return None
 
 
+def _release_baseline_fingerprint(release_root: str) -> tuple[str, str] | None:
+    """返回 release 的源码基线指纹（HEAD + uv.lock）。
+
+    ``venv/bin/commerce-ops`` 是可迁移 wrapper，所有 release 的 wrapper 字节
+    本来就相同；仅比较它会把 site-packages 已变更的新包误判为 no-op。构建器
+    随 release 携带的 ``.git/HEAD`` 与 ``commerce-ops/uv.lock`` 是受
+    ``_check_release_baseline`` 保护的最小源码/依赖基线，二者一起作为 no-op
+    指纹即可识别源码提交或锁文件变化，而不读取业务数据、凭证或媒体。
+    """
+    paths = (
+        os.path.join(release_root, ".git", "HEAD"),
+        os.path.join(release_root, *_RELEASE_REL_LOCK),
+    )
+    try:
+        return (da.file_sha256(paths[0]), da.file_sha256(paths[1]))
+    except CommerceOpsError:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # release 原子替换（install/update）
 # ---------------------------------------------------------------------------
@@ -2040,7 +2059,7 @@ def _update_plan_lines(ctx: DeployContext, *, release_source: str, env_action: s
     lines: list[str] = []
     if no_op:
         lines.append("deploy update：")
-        lines.append("  新 release 与当前 release 完全一致（资产 + venv CLI + env token）→ no-op")
+        lines.append("  新 release 与当前 release 完全一致（部署资产 + release 基线 + env token）→ no-op")
     else:
         lines.append("deploy update：")
         lines.append(f"  原子替换 release（来源 {_describe_source(release_source)}；同目录 rename + 回滚指针）")
@@ -2061,7 +2080,7 @@ def cmd_update(
     """deploy update：原子替换 release + （可选）改写 env token + 重新集成。
 
     与 apply 不同：update 强制做系统集成（新 release 二进制生效），相同 release 时
-    no-op（资产哈希 + venv CLI + env token 全部一致才跳过）。
+    no-op（部署资产 + release 基线 + env token 全部一致才跳过）。
     """
     ctx.roots.validate()
     _require_privileged(ctx, dry_run=dry_run)
@@ -2101,11 +2120,11 @@ def cmd_update(
         app_version=probe_cfg.app_version,
     )
 
-    # —— update no-op：release 资产一致 + env token 不变 + venv CLI 一致 ——
+    # —— update no-op：部署资产 + release 基线一致 + env token 不变 ——
     no_op = False
     if env_unchanged and os.path.isdir(ctx.release_store):
-        current_cli_hash = _cli_hash(ctx, ctx.roots.release_root)
-        incoming_cli_hash = _cli_hash(ctx, os.path.realpath(source))
+        current_baseline = _release_baseline_fingerprint(ctx.roots.release_root)
+        incoming_baseline = _release_baseline_fingerprint(os.path.realpath(source))
         same_assets = _release_store_matches(ctx, state, artifacts)
         same_env = state.config_hashes.get("env") == da.sha256_hex(env_bytes)
         if (
@@ -2113,9 +2132,9 @@ def cmd_update(
             and same_env
             and state.release_id == probe_cfg.release_id
             and state.app_version == probe_cfg.app_version
-            and current_cli_hash is not None
-            and incoming_cli_hash is not None
-            and current_cli_hash == incoming_cli_hash
+            and current_baseline is not None
+            and incoming_baseline is not None
+            and current_baseline == incoming_baseline
         ):
             no_op = True
 

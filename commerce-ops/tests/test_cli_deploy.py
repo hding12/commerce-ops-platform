@@ -1113,6 +1113,26 @@ def test_update_noop_same_release(tmp_path: Path, fake_caddy: Path, release1: Pa
     assert ctx2.runner.calls[calls_before:] == []  # type: ignore[attr-defined]
 
 
+def test_update_does_not_noop_when_release_baseline_changes(
+    tmp_path: Path, fake_caddy: Path, release1: Path
+) -> None:
+    """wrapper/资产字节不变但源码基线变化时，必须切换并重启新 release。"""
+    ctx, roots, _config_root, release_root = applied_ctx(tmp_path, fake_caddy,)
+    incoming = _real(tmp_path) / "release-same-assets-new-baseline"
+    shutil.copytree(release1, incoming)
+    (incoming / ".git" / "HEAD").write_text("b" * 40 + "\n", encoding="utf-8")
+    calls_before = len(ctx.runner.calls)  # type: ignore[attr-defined]
+    ctx2 = m.DeployContext(roots=roots, runner=ctx.runner, out=io.StringIO())  # type: ignore[attr-defined]
+
+    rc = run(ctx2, "update", release_dir=str(incoming), release_id=RELEASE_ID, app_version=APP_VERSION)
+
+    assert rc == 0
+    assert "no-op" not in ctx2.out.getvalue()
+    assert (release_root / ".git" / "HEAD").read_text(encoding="utf-8").strip() == "b" * 40
+    sys_calls = [c[0] for c in ctx2.runner.calls[calls_before:]]  # type: ignore[attr-defined]
+    assert "restart_unit" in sys_calls
+
+
 def test_update_rolls_back_release_env_config_on_failure(
     tmp_path: Path, fake_caddy: Path, release2: Path
 ) -> None:
