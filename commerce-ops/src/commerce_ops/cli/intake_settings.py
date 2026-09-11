@@ -114,11 +114,14 @@ INTAKE_SCHEMA_VERSION = "v1"
 # 文本/无图请求使用该值；视觉请求的总上限由 Application 按图片数量按每张
 # 300 秒追加计算，不允许由 Web 请求或环境变量动态放大。
 INTAKE_TIMEOUT_SECONDS = 60.0
-#: 受控模型输出参数。Gemma 4 的结构化商品稿需要足够的输出预算；服务层
-#: 仍会按图片数量限制总耗时，且参数不允许由 Web 请求覆盖。
+#: 受控模型输出参数。OpenRouter 将 ``max_tokens`` 视为已弃用的兼容字段，
+#: Gemma 4 的视觉请求可能把默认/兼容预算耗尽在生成中间，留下未闭合 JSON。
+#: 使用正式的 ``max_completion_tokens`` 给事实稿留足输出空间，并关闭不需要的
+#: 隐藏推理（商品事实抽取不需要额外思考链）；参数不允许由 Web 请求覆盖。
 INTAKE_MODEL_PARAMETERS: dict[str, object] = {
     "temperature": 0.2,
-    "max_tokens": 4096,
+    "max_completion_tokens": 8192,
+    "reasoning": {"effort": "none", "exclude": True},
 }
 
 #: 生产受控 Prompt 正文（代码内常量；绝不从 env/文件读取）。

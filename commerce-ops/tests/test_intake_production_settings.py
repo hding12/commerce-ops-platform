@@ -472,6 +472,12 @@ def test_resolve_production_settings_happy_path() -> None:
     assert settings.profile.base_url == GOOD_ENV[ENV_BASE_URL]
     assert settings.profile.model == GOOD_ENV[ENV_MODEL]
     assert settings.profile.credential_ref == GOOD_ENV[ENV_REF]
+    assert settings.profile.parameters["max_completion_tokens"] == 8192
+    assert "max_tokens" not in settings.profile.parameters
+    assert settings.profile.parameters["reasoning"] == {
+        "effort": "none",
+        "exclude": True,
+    }
     assert settings.profile.prompt_version == s.INTAKE_PROMPT_VERSION
     assert settings.profile.schema_version == s.INTAKE_SCHEMA_VERSION
     assert settings.profile.parameters == s.INTAKE_MODEL_PARAMETERS
