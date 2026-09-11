@@ -388,6 +388,20 @@ const out = {
   reasonMissing: m.reasonFromError({ error: { code: "forbidden" } }),
   issueZh: m.uploadIssueZh("dimensions_too_small"),
   issueZhUnknown: m.uploadIssueZh("zzz"),
+  rejectedSummary: m.uploadRejectionSummary(
+    [
+      { file_ref: "file-1", issues: ["dimensions_too_small"] },
+      { file_ref: "file-2", issues: ["format_unsupported", "orientation_invalid"] },
+    ],
+    [{ name: "small.jpg" }, { name: "wide.png" }],
+  ),
+  contentTypeOptions: m.productTypeOptions(
+    [{ product_type_key: "leggings", label_es: "Calza" }],
+    [
+      { key: "alfombras", label_es: "ALFOMBRA LIMPIA PIE", adapter_available: false },
+      { key: "leggings", label_es: "calza", adapter_available: true },
+    ],
+  ),
   aiZh: m.aiStatusZh("running"),
   startableDraft: m.aiStartable("draft"),
   startableReview: m.aiStartable("review"),
@@ -685,6 +699,11 @@ def test_intake_js_product_type_candidate_readonly_display(tmp_path: Path) -> No
     assert facts["ptypeCandidateEmpty"] == ["", "", "", ""]
     assert facts["categoryCandidateKnown"] == "地垫 / ALFOMBRA LIMPIA PIE (alfombras)"
     assert facts["categoryCandidateUnknown"] == "categoria_nueva"
+    assert facts["rejectedSummary"] == "small.jpg：最短边不足 800px；wide.png：格式不受支持（仅 JPEG / PNG / WebP）；仅采用方图或竖图"
+    assert facts["contentTypeOptions"] == [
+        {"value": "leggings", "label": "Calza"},
+        {"value": "alfombras", "label": "ALFOMBRA LIMPIA PIE（待补适配器）"},
+    ]
 
 
 def test_intake_js_product_type_candidate_not_applyable_source() -> None:

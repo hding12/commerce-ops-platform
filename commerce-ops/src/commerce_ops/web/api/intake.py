@@ -105,9 +105,13 @@ from commerce_ops.application.intake.contracts import (
     ProposalDimension,
     ProposalDraft,
     ProposalField,
+    PENDING_ADAPTER_VERSION,
     PENDING_PRODUCT_TYPE_KEY,
 )
-from commerce_ops.application.intake.category_catalog import category_catalog_public
+from commerce_ops.application.intake.category_catalog import (
+    INTAKE_CATEGORY_CATALOG,
+    category_catalog_public,
+)
 from commerce_ops.application.intake.workflow_generation import (
     StartGenerationCommand,
     StartedGenerationJob,
@@ -543,6 +547,28 @@ class ProductTypeOption:
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
+
+
+def _switch_product_type_options(
+    options: tuple[ProductTypeOption, ...],
+) -> tuple[ProductTypeOption, ...]:
+    """为审核页补齐历史类目候选。
+
+    Product Type 下拉需要能显示并提交历史目录中的全部类目；尚未迁移成
+    V2 Definition 的条目使用受控 pending 版本，生成/校验层会继续给出
+    明确的适配器状态，不把它伪装成渠道 category id。
+    """
+    seen = {item.product_type_key for item in options}
+    extra: list[ProductTypeOption] = []
+    for hint in INTAKE_CATEGORY_CATALOG:
+        if hint.key in seen:
+            continue
+        extra.append(ProductTypeOption(
+            product_type_key=hint.key,
+            label_es=hint.label_es,
+            adapter_version=PENDING_ADAPTER_VERSION,
+        ))
+    return options + tuple(extra)
 
 
 _MACHINE_TOKEN_RE = re.compile(r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$")
@@ -1276,6 +1302,8 @@ def create_intake_router(
             if action is ReviewAction.SWITCH_PRODUCT_TYPE
             else ()
         )
+        if action is ReviewAction.SWITCH_PRODUCT_TYPE:
+            options = _switch_product_type_options(options)
         params = _build_review_params(
             action,
             body.params,

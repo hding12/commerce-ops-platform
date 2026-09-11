@@ -1264,6 +1264,15 @@ class ConfiguredIntakeGenerationResolver:
             # product_type_not_registered 阻断（不伪装成已登记 Product Type）。
             adapter_version = PENDING_ADAPTER_VERSION
         if adapter_version is None:
+            # 历史类目在 Intake 页面可先被人工确认并重新生成；它们使用
+            # 同一受控 pending 版本，直到对应的正式 V2 Definition 发布。
+            # 仅接受内置目录 token，任意拼写错误仍 fail-closed。
+            from commerce_ops.application.intake.category_catalog import (
+                INTAKE_CATEGORY_CATALOG,
+            )
+            if any(item.key == product_type_key for item in INTAKE_CATEGORY_CATALOG):
+                adapter_version = PENDING_ADAPTER_VERSION
+        if adapter_version is None:
             raise ConfigurationError(
                 "no generation configuration is declared for this product type",
                 details={"reason": REASON_PRODUCT_TYPE_UNCONFIGURED,

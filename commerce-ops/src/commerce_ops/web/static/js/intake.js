@@ -162,6 +162,27 @@ export function uploadIssueZh(code) {
     : "该项未通过入库门禁";
 }
 
+//: 追加详情图拒绝项 → 可直接给用户看的逐文件原因（不回显路径/正文）。
+//: file-N 是服务端按本次请求顺序分配的引用，因此优先使用本地文件名，
+//: 即使浏览器没有保留文件对象也能回退到“第 N 张图片”。
+export function uploadRejectionSummary(rejected, files) {
+  const picked = Array.isArray(files) ? files : [];
+  const rows = [];
+  for (const item of Array.isArray(rejected) ? rejected : []) {
+    if (!item || typeof item !== "object") continue;
+    const index = fileRefIndex(item.file_ref);
+    const file = index != null && picked[index - 1] ? picked[index - 1] : null;
+    const name = file && typeof file.name === "string" && file.name
+      ? file.name
+      : (index != null ? `第 ${index} 张图片` : "图片");
+    const issues = Array.isArray(item.issues)
+      ? item.issues.map(uploadIssueZh).filter(Boolean)
+      : [];
+    rows.push(`${name}：${issues.length ? issues.join("；") : "该项未通过入库门禁"}`);
+  }
+  return rows.join("；");
+}
+
 export function diagnosticsZh(code) {
   if (typeof code === "string" && Object.prototype.hasOwnProperty.call(DIAGNOSTICS_ZH, code)) {
     return DIAGNOSTICS_ZH[code];
@@ -191,15 +212,32 @@ export function lockNoteVisible(canWrite, enabled) {
 }
 
 //: product_types 公开面 [{product_type_key,label_es}] → 下拉项 {value,label}。
-export function productTypeOptions(items) {
-  return (items || [])
-    .map((o) => {
-      if (!o || typeof o !== "object") return null;
-      const key = o.product_type_key;
-      if (typeof key !== "string" || !key) return null;
-      return { value: key, label: typeof o.label_es === "string" && o.label_es ? o.label_es : key };
-    })
-    .filter((o) => o !== null);
+//: 第二个参数可传 category_catalog，将历史已登记类目补进内容页；这些类目
+//: 在服务端以兼容 Adapter 版本接收，未正式映射时在文案中明确标注待补。
+export function productTypeOptions(items, catalog) {
+  const result = [];
+  const seen = new Set();
+  for (const o of items || []) {
+    if (!o || typeof o !== "object") continue;
+    const key = o.product_type_key;
+    if (typeof key !== "string" || !key || seen.has(key)) continue;
+    seen.add(key);
+    result.push({ value: key, label: typeof o.label_es === "string" && o.label_es ? o.label_es : key });
+  }
+  for (const row of Array.isArray(catalog) ? catalog : []) {
+    if (!row || typeof row !== "object") continue;
+    const key = row.key;
+    if (typeof key !== "string" || !key || seen.has(key)) continue;
+    seen.add(key);
+    const label = typeof row.label_es === "string" && row.label_es
+      ? row.label_es
+      : (typeof row.label_zh === "string" && row.label_zh ? row.label_zh : key);
+    result.push({
+      value: key,
+      label: row.adapter_available === false ? `${label}（待补适配器）` : label,
+    });
+  }
+  return result;
 }
 
 //: Step1 AI 候选：[catalog key] → 中文 / 西语标签 + machine token。
@@ -1418,7 +1456,13 @@ function initSessionPage() {
     }).then((data) => {
       const rejected = pick(data, "upload.rejected", []);
       if (Array.isArray(rejected) && rejected.length) {
-        showError(alert, `已上传可用图片；${rejected.length} 张图片未通过格式或尺寸校验。`);
+        const reason = uploadRejectionSummary(rejected, files);
+        showError(
+          alert,
+          reason
+            ? `已上传可用图片；以下图片未通过：${reason}`
+            : `已上传可用图片；${rejected.length} 张图片未通过入库门禁。`,
+        );
       }
       return data;
     });
@@ -1701,7 +1745,10 @@ function initSessionPage() {
       }),
     ]);
     const ptypeSelect = el("select", { "data-ptype": "1", disabled: !canWrite });
-    const typeOptions = productTypeOptions(pick(session, "product_types", []));
+    const typeOptions = productTypeOptions(
+      pick(session, "product_types", []),
+      pick(session, "category_catalog", []),
+    );
     for (const o of typeOptions) ptypeSelect.append(el("option", { value: o.value, text: o.label }));
     const currentType = prop.product_type_key || "";
     if (currentType && !typeOptions.some((o) => o.value === currentType)) {
