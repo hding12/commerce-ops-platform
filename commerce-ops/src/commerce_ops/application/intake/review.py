@@ -817,6 +817,63 @@ def assign_media(
     return _rebuild(session, at=at, proposal=new_proposal)
 
 
+def append_media_to_variant(
+    session: IntakeSession,
+    *,
+    input_manifest_json: object,
+    media_ids: object,
+    variant_id: object,
+    role: object = MediaRole.DETAIL,
+    at: object = None,
+) -> IntakeSession:
+    """把新上传（或重复上传命中的）媒体加入指定 Variant 的媒体角色。
+
+    上传暂存与 Session CAS 由上层组合服务负责；本函数只更新不可变 Session。
+    新上传详情图默认允许跨 Variant / 跨角色复用，且从 ``unused_media_ids`` 移除。
+    """
+    _require_editable(session)
+    binding_role = _binding_role(role)
+    if isinstance(media_ids, (str, bytes)) or not isinstance(media_ids, (list, tuple)):
+        raise InvalidArgumentError(
+            "media_ids must be a sequence",
+            details={"field": "media_ids", "reason": "invalid_type"},
+        )
+    cleaned_ids: list[str] = []
+    seen: set[str] = set()
+    for item in media_ids:
+        media = _clean_id(item, "media_id")
+        if media in seen:
+            continue
+        seen.add(media)
+        cleaned_ids.append(media)
+    if not cleaned_ids:
+        raise InvalidArgumentError(
+            "media_ids must not be empty",
+            details={"field": "media_ids", "reason": "empty"},
+        )
+    style_index, variant_index, style, variant = _find_variant(
+        _proposal_of(session), _clean_id(variant_id, "variant_id")
+    )
+    role_ids = _role_media_ids(variant, binding_role)
+    additions = tuple(media for media in cleaned_ids if media not in role_ids)
+    if not additions:
+        raise _conflict("media is already bound to this role of the variant", reason="duplicate_role_media")
+    new_variant = _variant_with_media_ids(variant, binding_role, role_ids + additions)
+    new_style = _copy_style(style, variants=_replace_item(style.variants, variant_index, new_variant))
+    proposal = _proposal_of(session)
+    new_proposal = _copy_proposal(
+        proposal,
+        styles=_replace_item(proposal.styles, style_index, new_style),
+        unused_media_ids=tuple(item for item in proposal.unused_media_ids if item not in additions),
+    )
+    return _rebuild(
+        session,
+        at=at,
+        input_manifest_json=input_manifest_json,
+        proposal=new_proposal,
+    )
+
+
 def unassign_media(
     session: IntakeSession,
     *,
@@ -1388,6 +1445,7 @@ __all__ = [
     "merge_variants",
     "split_variant",
     "assign_media",
+    "append_media_to_variant",
     "unassign_media",
     "reorder_media",
     "reorder_unused_media",

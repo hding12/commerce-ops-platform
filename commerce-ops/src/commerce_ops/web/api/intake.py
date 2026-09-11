@@ -1,6 +1,6 @@
 """Intake 薄 FastAPI API（S3-04D1，plans/2026-09-06-v2-s3-04-web-intake.md §3 + §6 补充合同）。
 
-本模块把「网页商品入库」四步流程的浏览器操作映射为 7 个 JSON API + 1 个受控
+本模块把「网页商品入库」四步流程的浏览器操作映射为 8 个 JSON API + 1 个受控
 GET 媒体端点（全部位于 ``/api/v1/intake`` 前缀下）：
 
 - ``POST /sessions``：multipart 创建（``description`` 文本 + ``files``），
@@ -31,6 +31,9 @@ GET 媒体端点（全部位于 ``/api/v1/intake`` 前缀下）：
 - ``POST /sessions/{session_id}/apply``：提交入库。本层构造真实
   ``IntakeSubmissionCommand``（B5 合同）并**恰调用一次**
   ``IntakeSubmissionService.execute(command)``；成功返回 ``product_url``。
+- ``POST /sessions/{session_id}/media``：在现有变体上追加本地详情图（multipart
+  ``expected_version`` / ``variant_id`` / ``files``）；返回更新后的完整 Session 投影
+  与本批次逐文件上传结果。
 - ``GET /sessions/{session_id}/media/{media_id}``：受控媒体读取（MIME/ETag）。
   读取前**必须**先通过 ``query.get``（等价 Application READ 门禁 + Session
   存在性），缺失 Session 不探测媒体。
@@ -84,6 +87,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from commerce_ops.application.contracts import (
     Capability,
+    ConfigurationError,
     ExecutionContext,
     InvalidArgumentError,
     NotFoundError,
@@ -117,6 +121,8 @@ from commerce_ops.application.intake.workflow_submission import (
 )
 from commerce_ops.application.intake.workflow_upload import (
     AcceptedUpload,
+    AppendMediaCommand,
+    AppendMediaResult,
     CreateIntakeCommand,
     CreateIntakeResult,
     DuplicateUpload,
@@ -688,6 +694,15 @@ class IntakeMediaService(Protocol):
 
 
 @runtime_checkable
+class IntakeMediaUploadService(Protocol):
+    """既有 Intake Session 的追加媒体上传服务面。"""
+
+    def upload(self, command: AppendMediaCommand) -> Any:
+        """把上传媒体追加并绑定到指定 Variant，返回带投影所需 Session 的结果。"""
+        ...
+
+
+@runtime_checkable
 class IntakeProductTypesQuery(Protocol):
     """Product Type 选项查询 Port（组合根注入）。"""
 
@@ -723,6 +738,8 @@ class IntakeApiServices:
     submission: IntakeSubmissionService
     media: IntakeMediaService
     product_types: IntakeProductTypesQuery
+    # 追加详情图是可选依赖，保留 None 以兼容只读/测试路由组合。
+    media_upload: IntakeMediaUploadService | None = None
 
 
 class InProcessAiBackgroundScheduler:
@@ -1311,6 +1328,53 @@ def create_intake_router(
         data = _apply_result_to_public(result)
         return _json_data(data)
 
+    # -- 追加详情图（multipart：expected_version + variant_id + files）-------
+
+    @router.post("/sessions/{session_id}/media", name="intake:append_media")
+    async def append_media(
+        session_id: str,
+        expected_version: int = FormParam(...),
+        variant_id: str = FormParam(...),
+        role: str = FormParam(default="detail"),
+        files: list[UploadFile] = FileParam(default=[]),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        """把本地图片追加到现有变体的详情图列表。"""
+        session_id = _require_session_token(session_id, field="session_id")
+        if services.media_upload is None:
+            raise ConfigurationError(
+                "intake media upload is not configured",
+                details={"field": "media_upload", "reason": "dependency_invalid"},
+            )
+        inputs = await _read_upload_files(list(files))
+        command = AppendMediaCommand(
+            session_id=session_id,
+            expected_version=expected_version,
+            variant_id=variant_id,
+            role=role,
+            uploads=tuple(inputs),
+            context=ctx,
+        )
+        result = await run_in_threadpool(services.media_upload.upload, command)
+        if not isinstance(result, AppendMediaResult):
+            raise ConfigurationError(
+                "the intake media upload service returned an invalid result",
+                details={"field": "media_upload", "reason": "result_invalid"},
+            )
+        data = project_session(
+            result.session,
+            capabilities=frozenset(item.value for item in ctx.capabilities),
+            media_assets=services.media.list_assets(session_id=session_id),
+            product_types=services.product_types.list_product_types(),
+        )
+        data["upload"] = {
+            "accepted": [_accepted_to_public(item) for item in result.accepted],
+            "duplicates": [_duplicate_to_public(item) for item in result.duplicates],
+            "rejected": [_rejected_to_public(item) for item in result.rejected],
+            "warnings": [_warning_to_public(item) for item in result.warnings],
+        }
+        return _json_data(data)
+
     # -- 受控媒体（先过 READ/Session 门禁，缺失 Session 不探测媒体）-------------
 
     @router.get("/sessions/{session_id}/media/{media_id}", name="intake:media")
@@ -1425,6 +1489,7 @@ __all__ = [
     "IntakeValidationService",
     "IntakeSubmissionService",
     "IntakeMediaService",
+    "IntakeMediaUploadService",
     "IntakeProductTypesQuery",
     "IntakeAiScheduler",
     "InProcessAiBackgroundScheduler",

@@ -52,6 +52,7 @@ export const API = {
   review: (id) => `/api/v1/intake/sessions/${encodeURIComponent(id)}/review/actions`,
   validate: (id) => `/api/v1/intake/sessions/${encodeURIComponent(id)}/validate`,
   apply: (id) => `/api/v1/intake/sessions/${encodeURIComponent(id)}/apply`,
+  mediaUpload: (id) => `/api/v1/intake/sessions/${encodeURIComponent(id)}/media`,
 };
 
 export const REVIEW_ACTIONS = Object.freeze([
@@ -1266,6 +1267,7 @@ function initSessionPage() {
         hint.querySelector("button").addEventListener("click", () => focusUnusedMedia());
         box.append(hint);
       }
+      if (role === "detail" && canWrite) box.append(detailUploadControl());
       return box;
     }
     const listEl = el("div", { class: "media-role-list" });
@@ -1285,7 +1287,30 @@ function initSessionPage() {
       listEl.append(row);
     });
     box.append(listEl);
+    if (role === "detail" && canWrite) box.append(detailUploadControl());
     return box;
+  }
+
+  function detailUploadControl() {
+    const input = el("input", {
+      class: "media-upload-input",
+      type: "file",
+      accept: "image/jpeg,image/png,image/webp",
+      multiple: true,
+      hidden: true,
+    });
+    const button = el("button", {
+      class: "button button-primary write-action",
+      type: "button",
+      text: "从本地上传详情图",
+    });
+    button.addEventListener("click", () => input.click());
+    input.addEventListener("change", () => {
+      const selected = Array.from(input.files || []);
+      input.value = "";
+      if (selected.length) withRefresh(() => uploadDetailMediaFlow(selected));
+    });
+    return el("div", { class: "media-upload-control" }, [button, input]);
   }
 
   function focusUnusedMedia() {
@@ -1363,6 +1388,31 @@ function initSessionPage() {
       return Promise.resolve();
     }
     return reviewAction("assign_media", { variant_id: selectedVariantId, media_id: mediaId, role });
+  }
+
+  function uploadDetailMediaFlow(files) {
+    if (!selectedVariantId || !findVariantById(selectedVariantId)) {
+      showError(alert, "请先在左侧选中一个变体，再上传详情图。");
+      return Promise.resolve();
+    }
+    const fd = new FormData();
+    fd.set("expected_version", String(version()));
+    fd.set("variant_id", selectedVariantId);
+    fd.set("role", "detail");
+    for (const file of files || []) {
+      if (file) fd.append("files", file, file.name || "image");
+    }
+    return apiFetch(API.mediaUpload(sessionId), {
+      method: "POST",
+      body: fd,
+      isForm: true,
+    }).then((data) => {
+      const rejected = pick(data, "upload.rejected", []);
+      if (Array.isArray(rejected) && rejected.length) {
+        showError(alert, `已上传可用图片；${rejected.length} 张图片未通过格式或尺寸校验。`);
+      }
+      return data;
+    });
   }
   function unassignMediaFlow(role, mediaId) {
     if (!selectedVariantId) return Promise.resolve();

@@ -53,6 +53,7 @@ import hashlib
 import json
 import os
 import re
+from pathlib import Path
 import stat
 from collections.abc import Sequence
 
@@ -64,6 +65,7 @@ from product_ingest import (
     IntakeService,
     ProblemCode,
     UploadItem,
+    atomic_write_staged,
 )
 
 from commerce_ops.application.contracts.errors import (
@@ -545,6 +547,115 @@ class IntakeUploadAdapter:
                 raise
             raise _internal(REASON_INTAKE_PROCESS_FAILED,
                             "intake media processing failed") from exc
+
+    def append(
+        self,
+        session_id: str,
+        uploads: tuple[UploadFileInput, ...],
+    ) -> PreparedUpload:
+        """追加处理既有 Session 的媒体，并原子合并 canonical manifest。
+
+        product-ingest 要求每次处理从空目录开始，因此追加批次在同一受管父目录
+        的隐藏临时目录中处理，成功后把内容寻址媒体移动到既有 Session，再原子替换
+        manifest。已存在的 media_id 复用既有文件，不重复写入媒体文件。
+        """
+        cleaned = _clean_uploads(uploads)
+        root = self._session_root(session_id)
+        try:
+            root_info = os.lstat(root)
+            if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+                raise InvalidStateError(
+                    "the intake session path is not a safe real directory",
+                    details={"reason": REASON_MEDIA_UNSAFE},
+                )
+            # 追加前完整复用既有 manifest 的严格边界校验，避免把损坏/越界
+            # 的旧条目与新批次拼接后落盘。
+            _parse_manifest_entries(root)
+            manifest_path = os.path.join(root, MANIFEST_FILE_NAME)
+            old_manifest = read_regular_file(manifest_path)
+            old_doc = json.loads(old_manifest.decode("utf-8"))
+            old_media = list(old_doc.get("media", []))
+        except (FileNotFoundError, KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise InvalidStateError(
+                "the intake session manifest is corrupt",
+                details={"reason": REASON_MANIFEST_CORRUPT},
+            ) from exc
+        except CommerceOpsError:
+            raise
+        except OSError as exc:
+            raise _storage_failure() from exc
+
+        token = validate_opaque_ref(session_id, field="session_id")
+        base = self._paths.require_ready(STAGING_INTAKE_RELATIVE)
+        temp_root = os.path.join(base, f".{token}.append")
+        self._exclusive_create(temp_root)
+        moved: list[str] = []
+        try:
+            items = tuple(
+                UploadItem(
+                    relative_path=_safe_relative_name(index, item.client_filename),
+                    declared_mime=item.declared_mime,
+                    content=item.content,
+                )
+                for index, item in enumerate(cleaned)
+            )
+            batch = self._intake.process(items, Path(temp_root))
+            prepared = self._build_prepared(batch, cleaned)
+            new_doc = json.loads(prepared.manifest_json.decode("utf-8"))
+            old_ids = {entry["media_id"] for entry in old_media}
+            merged_media = list(old_media)
+            accepted: list[AcceptedUpload] = []
+            duplicates = list(prepared.duplicates)
+            for item in prepared.accepted:
+                media_id = item.fact.media_id
+                if media_id in old_ids:
+                    # ``PreparedUpload`` 的 duplicates 必须引用本批 accepted。
+                    # 既有 Session 中的内容寻址媒体已在物理根内，直接把本次输入
+                    # 作为可绑定的 accepted 结果返回（不重复搬运文件）；同批后续
+                    # 完全重复仍由 product-ingest 的 duplicates 显式返回。
+                    accepted.append(item)
+                    continue
+                entry = next((row for row in new_doc.get("media", []) if row.get("media_id") == media_id), None)
+                if not isinstance(entry, dict):
+                    raise _internal(REASON_INTAKE_PROCESS_FAILED, "the append manifest is malformed")
+                relative = entry.get("staging_relative_path")
+                if not isinstance(relative, str) or not relative.startswith("media/"):
+                    raise _internal(REASON_INTAKE_PROCESS_FAILED, "the append manifest path is malformed")
+                source = os.path.join(temp_root, relative)
+                target = os.path.join(root, relative)
+                require_within(self._session_real_root(root), target)
+                os.makedirs(os.path.dirname(target), mode=_SESSION_DIR_MODE, exist_ok=True)
+                os.replace(source, target)
+                moved.append(target)
+                entry = dict(entry)
+                entry["index"] = len(merged_media)
+                merged_media.append(entry)
+                old_ids.add(media_id)
+                accepted.append(item)
+            merged_doc = dict(old_doc)
+            merged_doc["media"] = merged_media
+            merged_doc["exact_duplicates"] = list(old_doc.get("exact_duplicates", [])) + list(new_doc.get("exact_duplicates", []))
+            merged_doc["near_duplicates"] = list(old_doc.get("near_duplicates", [])) + list(new_doc.get("near_duplicates", []))
+            merged_manifest = (json.dumps(merged_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            atomic_write_staged(Path(root), (MANIFEST_FILE_NAME,), merged_manifest)
+            _best_effort_remove(temp_root)
+            return PreparedUpload(
+                manifest_json=merged_manifest,
+                accepted=accepted,
+                duplicates=duplicates,
+                rejected=prepared.rejected,
+                warnings=prepared.warnings,
+            )
+        except Exception as exc:
+            _best_effort_remove(temp_root)
+            for target in moved:
+                try:
+                    os.unlink(target)
+                except OSError:
+                    pass
+            if isinstance(exc, (InvalidArgumentError, InvalidStateError, ConflictError, CommerceOpsError)):
+                raise
+            raise _internal(REASON_INTAKE_PROCESS_FAILED, "intake media append failed") from exc
 
     def _exclusive_create(self, root: str) -> None:
         """以 O_EXCL 语义创建 0700 session 目录；已存在/竞态/非空占位 fail-closed。

@@ -117,6 +117,7 @@ from commerce_ops.application.intake.workflow_submission import (
 )
 from commerce_ops.application.intake.workflow_upload import (
     AcceptedUpload,
+    AppendMediaResult,
     CreateIntakeCommand,
     CreateIntakeResult,
     DuplicateUpload,
@@ -528,6 +529,24 @@ class FakeMedia:
         return None
 
 
+class FakeMediaUpload:
+    """追加详情图端点的最小注入替身（只验证 multipart 映射与投影）。"""
+
+    def __init__(self, session: IntakeSession) -> None:
+        self.session = session
+        self.calls: list[Any] = []
+
+    def upload(self, command: Any) -> AppendMediaResult:
+        self.calls.append(command)
+        return AppendMediaResult(
+            session=self.session,
+            accepted=(),
+            duplicates=(),
+            rejected=(),
+            warnings=(),
+        )
+
+
 class FakeProductTypes:
     def __init__(self) -> None:
         self.calls = 0
@@ -739,6 +758,7 @@ class Services:
             apply=self.apply,
         )
         self.media = FakeMedia()
+        self.media_upload: FakeMediaUpload | None = None
         self.product_types = FakeProductTypes()
 
 
@@ -784,6 +804,7 @@ def _build(services: Services | None = None, *, scheduler: RecordingScheduler | 
         validation=services.validation,
         submission=services.submission,
         media=services.media,
+        media_upload=services.media_upload,
         product_types=services.product_types,
     )
     app = create_app(
@@ -1887,6 +1908,32 @@ def test_apply_strict_shape_and_viewer_rejection() -> None:
 # ---------------------------------------------------------------------------
 # 受控媒体（READ/Session 门禁先于读取；空 bytes 拒绝）
 # ---------------------------------------------------------------------------
+
+
+def test_media_append_multipart_returns_projection_and_outcomes() -> None:
+    services = Services()
+    session = _review_session()
+    services.repo.create(session)
+    services.media.register(SID, _session_assets())
+    services.media_upload = FakeMediaUpload(session)
+    app = _build(services)
+    with _client(app, "bob") as client:
+        resp = client.post(
+            f"/api/v1/intake/sessions/{SID}/media",
+            data={"expected_version": "2", "variant_id": "va-1", "role": "detail"},
+            files=[("files", ("detail.jpg", b"fake-image", "image/jpeg"))],
+            headers=_write_headers(app, "bob", idem="append-media-1"),
+        )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["session_id"] == SID
+    assert data["upload"] == {"accepted": [], "duplicates": [], "rejected": [], "warnings": []}
+    command = services.media_upload.calls[0]
+    assert command.session_id == SID
+    assert command.expected_version == 2
+    assert command.variant_id == "va-1"
+    assert command.role == "detail"
+    assert len(command.uploads) == 1
 
 
 def test_media_get_requires_existing_session_before_probe() -> None:

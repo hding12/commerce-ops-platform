@@ -156,6 +156,29 @@ def test_upload_accepted_png_generates_mediafact_and_staged_media(tmp_path) -> N
     assert reopened.size == (1000, 1200)
 
 
+def test_append_adds_media_to_existing_session_and_merges_manifest(tmp_path) -> None:
+    """追加详情图从独立暂存批次搬入原会话，并保留旧媒体与顺序。"""
+    adapter, paths = _adapter(tmp_path)
+    first = adapter.upload(
+        "isn-append",
+        (_upload_input("f-1", _png(color=(200, 30, 30)), client_filename="hero.png"),),
+    )
+    old_id = first.accepted[0].fact.media_id
+    appended = adapter.append(
+        "isn-append",
+        (_upload_input("f-2", _jpeg(color=(30, 60, 200)), client_filename="detail.jpg",
+                       declared_mime="image/jpeg"),),
+    )
+    assert len(appended.accepted) == 1
+    new_id = appended.accepted[0].fact.media_id
+    assert new_id != old_id
+    assert _media_files(_session_dir(paths, "isn-append")) == sorted([old_id + ".png", new_id + ".jpg"])
+    manifest = _manifest_object(_session_dir(paths, "isn-append"))
+    assert [entry["media_id"] for entry in manifest["media"]] == [old_id, new_id]
+    assert [entry["index"] for entry in manifest["media"]] == [0, 1]
+    assert adapter.read_media("isn-append", new_id) is not None
+
+
 @pytest.mark.parametrize(
     ("builder", "mime", "ext", "fmt"),
     [

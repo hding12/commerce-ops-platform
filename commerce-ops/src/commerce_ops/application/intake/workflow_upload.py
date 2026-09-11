@@ -101,6 +101,7 @@ from commerce_ops.application.contracts import (
 from .compile import MediaFact
 from .contracts import (
     MAX_INPUT_TEXT,
+    IntakeSession,
     IntakeSessionRepository,
     _clean_opaque,
     _clean_optional_long_text,
@@ -117,9 +118,13 @@ __all__ = [
     "UploadWarning",
     "PreparedUpload",
     "IntakeUploadPort",
+    "IntakeUploadAppendPort",
     "CreateIntakeStatus",
     "CreateIntakeCommand",
     "CreateIntakeResult",
+    "AppendMediaCommand",
+    "AppendMediaResult",
+    "IntakeMediaUploadService",
     "IntakeSessionCreationService",
 ]
 
@@ -592,6 +597,19 @@ class IntakeUploadPort(Protocol):
         ...
 
 
+@runtime_checkable
+class IntakeUploadAppendPort(Protocol):
+    """既有 Session 的追加上传 Port（详情图编辑）。"""
+
+    def append(
+        self,
+        session_id: str,
+        uploads: tuple[UploadFileInput, ...],
+    ) -> PreparedUpload:
+        """把新媒体追加到既有 Session 暂存根，并返回合并后的 manifest。"""
+        ...
+
+
 # ---------------------------------------------------------------------------
 # CreateIntakeCommand / Result
 # ---------------------------------------------------------------------------
@@ -697,6 +715,128 @@ class CreateIntakeResult:
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class AppendMediaCommand:
+    """向既有 Intake Session 上传并绑定到一个 Variant 的命令。"""
+
+    session_id: str
+    expected_version: int
+    variant_id: str
+    role: str
+    uploads: tuple[UploadFileInput, ...]
+    context: ExecutionContext
+
+    def __init__(
+        self,
+        *,
+        session_id: object,
+        expected_version: object,
+        variant_id: object,
+        role: object = "detail",
+        uploads: object,
+        context: object,
+    ) -> None:
+        if not isinstance(context, ExecutionContext):
+            raise _invalid("context", _REASON_REQUEST_INVALID, "context must be an ExecutionContext")
+        if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0:
+            raise _invalid("expected_version", _REASON_REQUEST_INVALID, "expected_version must be a non-negative integer")
+        if not isinstance(uploads, (list, tuple)) or isinstance(uploads, (str, bytes)) or not uploads:
+            raise _invalid("uploads", _REASON_REQUEST_INVALID, "uploads must not be empty")
+        cleaned_uploads = tuple(uploads)
+        if any(not isinstance(item, UploadFileInput) for item in cleaned_uploads):
+            raise _invalid("uploads", _REASON_REQUEST_INVALID, "uploads must contain only UploadFileInput values")
+        object.__setattr__(self, "session_id", _clean_opaque(session_id, field="session_id"))
+        object.__setattr__(self, "expected_version", expected_version)
+        object.__setattr__(self, "variant_id", _clean_opaque(variant_id, field="variant_id"))
+        if role != "detail":
+            raise _invalid("role", "invalid_role", "only detail media can be appended here")
+        object.__setattr__(self, "role", "detail")
+        object.__setattr__(self, "uploads", cleaned_uploads)
+        object.__setattr__(self, "context", context)
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class AppendMediaResult:
+    """追加上传结果（不含媒体 bytes）。"""
+
+    session: IntakeSession
+    accepted: tuple[AcceptedUpload, ...]
+    duplicates: tuple[DuplicateUpload, ...]
+    rejected: tuple[RejectedUpload, ...]
+    warnings: tuple[UploadWarning, ...]
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
+class IntakeMediaUploadService:
+    """追加上传并以一次 CAS 将媒体绑定到变体详情图。"""
+
+    __slots__ = ("_sessions", "_upload")
+
+    def __init__(self, *, sessions: IntakeSessionRepository, upload: IntakeUploadAppendPort) -> None:
+        _require_dependency(sessions, IntakeSessionRepository, "sessions")
+        _require_dependency(upload, IntakeUploadAppendPort, "upload")
+        self._sessions = sessions
+        self._upload = upload
+
+    def upload(self, command: AppendMediaCommand) -> AppendMediaResult:
+        if not isinstance(command, AppendMediaCommand):
+            raise _invalid("command", _REASON_REQUEST_INVALID, "command must be an AppendMediaCommand")
+        if not command.context.has_capability(Capability.PRODUCT_WRITE):
+            raise PermissionDeniedError(
+                "actor lacks the product.write capability",
+                details={"reason": _REASON_PRODUCT_WRITE_REQUIRED},
+            )
+        session = self._sessions.get(command.session_id)
+        if session is None:
+            raise NotFoundError(
+                "no intake session found for the requested session_id",
+                details={"field": "session_id", "reason": "session_not_found"},
+            )
+        if session.version != command.expected_version:
+            raise ConflictError(
+                "the intake session version drifted from the expected version",
+                details={"reason": "version_mismatch"},
+            )
+        prepared = self._upload.append(command.session_id, command.uploads)
+        if not isinstance(prepared, PreparedUpload):
+            raise _config("upload", _REASON_UPLOAD_RESULT_INVALID, "the upload port must return a PreparedUpload")
+        media_ids = [item.fact.media_id for item in prepared.accepted]
+        media_ids.extend(item.media_id for item in prepared.duplicates)
+        if media_ids:
+            from .review import append_media_to_variant
+
+            try:
+                updated = append_media_to_variant(
+                    session,
+                    input_manifest_json=prepared.manifest_json,
+                    media_ids=media_ids,
+                    variant_id=command.variant_id,
+                    role=command.role,
+                )
+            except ConflictError as exc:
+                # 重新上传已绑定到同一详情图角色的素材是幂等重试：Adapter
+                # 已按内容寻址复用文件，Session 不需要再次递增版本。
+                if getattr(exc, "details", {}).get("reason") != "duplicate_role_media":
+                    raise
+                updated = session
+            else:
+                self._sessions.save(updated, expected_version=session.version)
+        else:
+            updated = session
+        return AppendMediaResult(
+            session=updated,
+            accepted=prepared.accepted,
+            duplicates=prepared.duplicates,
+            rejected=prepared.rejected,
+            warnings=prepared.warnings,
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -356,6 +356,7 @@ def build_intake_api_services(
         IntakeSubmissionService,
     )
     from commerce_ops.application.intake.workflow_upload import (
+        IntakeMediaUploadService,
         IntakeSessionCreationService,
     )
     from commerce_ops.application.intake.workflow_validation import (
@@ -365,6 +366,7 @@ def build_intake_api_services(
 
     query = IntakeQueryService(sessions=sessions)
     create = IntakeSessionCreationService(sessions=sessions, upload=upload)
+    media_upload = IntakeMediaUploadService(sessions=sessions, upload=upload)
     review_service = IntakeReviewService(sessions=sessions)
     validation = IntakeValidationService(
         sessions=sessions,
@@ -452,6 +454,7 @@ def build_intake_api_services(
         validation=validation,
         submission=submission,
         media=media_query,
+        media_upload=media_upload,
         product_types=product_types_query,
     )
     _validate_bundle(bundle)
@@ -494,7 +497,7 @@ def build_default_intake_api_services(
 
 
 def _validate_bundle(bundle: "IntakeApiServices") -> None:
-    """对 ``IntakeApiServices`` 九字段逐一做 Router runtime Protocol 窄校验。
+    """对 ``IntakeApiServices`` 注入字段逐一做 Router runtime Protocol 窄校验。
 
     词表直接取 ``web.api.intake`` 具体模块的注入 Protocol；违约抛稳定
     ``ConfigurationError``（field 为 ``intake_services.<字段>``，reason
@@ -506,6 +509,7 @@ def _validate_bundle(bundle: "IntakeApiServices") -> None:
         IntakeGenerationCompleteService,
         IntakeGenerationStartService,
         IntakeMediaService,
+        IntakeMediaUploadService,
         IntakeProductTypesQuery,
         IntakeQueryService,
         IntakeReviewService,
@@ -533,6 +537,14 @@ def _validate_bundle(bundle: "IntakeApiServices") -> None:
                     "reason": "dependency_invalid",
                 },
             )
+    if bundle.media_upload is not None and not isinstance(bundle.media_upload, IntakeMediaUploadService):
+        raise ConfigurationError(
+            "intake_services.media_upload must satisfy IntakeMediaUploadService",
+            details={
+                "field": "intake_services.media_upload",
+                "reason": "dependency_invalid",
+            },
+        )
 
 
 __all__ = ["build_intake_api_services", "build_default_intake_api_services"]

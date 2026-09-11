@@ -311,6 +311,10 @@ def test_intake_js_review_actions_only_whitelist() -> None:
     assert 'id: "intake-unused-media"' in js
     assert "从素材库添加详情图" in js
     assert "添加详情图" in js
+    # 现有会话中可以直接从本地选择并追加详情图（multipart API）。
+    assert "从本地上传详情图" in js
+    assert "mediaUpload" in js
+    assert 'fd.append("files"' in js
     assert "it.message" not in js
     # 进入第 4 步不得自动 POST validate（只由「重新校验」按钮执行）
     assert "currentStep === 4 && proposalReady()" not in js

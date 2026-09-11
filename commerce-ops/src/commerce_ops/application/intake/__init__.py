@@ -44,6 +44,12 @@ from .apply import (
     IntakeTemporaryStorage,
     compute_intake_apply_plan_sha256,
 )
+from .workflow_upload import (
+    AppendMediaCommand,
+    AppendMediaResult,
+    IntakeMediaUploadService,
+    IntakeUploadAppendPort,
+)
 from .codec import canonical_object_text, decode_session, encode_session
 from .compile import (
     CleanupRef,
@@ -82,6 +88,7 @@ from .contracts import (
 from .review import (
     StructureIssue,
     abandon_session,
+    append_media_to_variant,
     assign_media,
     begin_apply,
     cancel_ai_run,
@@ -169,6 +176,11 @@ __all__ = [
     "begin_apply",
     "mark_applied",
     "abandon_session",
+    "append_media_to_variant",
+    "AppendMediaCommand",
+    "AppendMediaResult",
+    "IntakeMediaUploadService",
+    "IntakeUploadAppendPort",
     "diagnose_structure",
     "StructureIssue",
     # compile（S3-03C 纯确定性编译器）
