@@ -234,6 +234,7 @@
 .role-tag.main { background: var(--ok-bg); color: var(--ok); }
 .role-tag.detail { background: var(--primary-soft); color: var(--primary); }
 .role-tag.unused { background: var(--surface); color: var(--muted); border: 1px solid var(--border); }
+.role-tag.bound { background: var(--ok-bg); color: var(--ok); }
 
 /* ---------- 商品内容：字段行 ---------- */
 .content-section { margin-bottom: var(--space-3); }
@@ -313,7 +314,17 @@
 }
 .thumb-sm { width: 44px; height: 44px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); flex: 0 0 auto; }
 .media-mini .file-name { flex: 1 1 auto; }
-.media-card-actions { display: flex; justify-content: flex-end; }
+.media-card-actions {
+  display: flex; justify-content: flex-end; align-items: center; gap: 6px;
+  flex-wrap: wrap; padding: 6px 8px;
+}
+.media-card-actions .button { padding: 5px 9px; font-size: 0.82em; }
+.media-add-hint {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-2);
+  flex-wrap: wrap; padding: 8px 10px; border: 1px dashed var(--border);
+  border-radius: var(--radius); background: var(--surface); color: var(--muted); font-size: 0.9em;
+}
+.media-add-hint .button { padding: 5px 9px; font-size: 0.88em; }
 
 /* 只读描述 */
 .readonly-text {

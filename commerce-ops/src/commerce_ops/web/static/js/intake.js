@@ -1250,6 +1250,22 @@ function initSessionPage() {
     const ids = variantRoleMedia(variant, role);
     if (!ids.length) {
       box.append(el("div", { class: "empty-state", text: "暂无" }));
+      if (canWrite && mediaLibraryIds(variant).length) {
+        const hint = el("div", { class: "media-add-hint" }, [
+          el("span", {
+            text: role === "detail"
+              ? "请从下方素材库选择已上传图片作为详情图。"
+              : "请从下方素材库选择已上传图片作为主图。",
+          }),
+          el("button", {
+            class: "button button-ghost",
+            type: "button",
+            text: role === "detail" ? "从素材库添加详情图" : "从素材库选择主图",
+          }),
+        ]);
+        hint.querySelector("button").addEventListener("click", () => focusUnusedMedia());
+        box.append(hint);
+      }
       return box;
     }
     const listEl = el("div", { class: "media-role-list" });
@@ -1272,6 +1288,21 @@ function initSessionPage() {
     return box;
   }
 
+  function focusUnusedMedia() {
+    const target = document.getElementById("intake-unused-media");
+    if (!target) return;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    const firstAction = target.querySelector("button[data-media-role='detail']");
+    if (firstAction) firstAction.focus({ preventScroll: true });
+  }
+
+  function mediaLibraryIds(variant) {
+    const alreadyInDetail = new Set(variantRoleMedia(variant, "detail"));
+    return assets()
+      .map((asset) => asset && asset.media_id)
+      .filter((mediaId) => typeof mediaId === "string" && mediaId && !alreadyInDetail.has(mediaId));
+  }
+
   function reorderRoleMedia(role, mediaId, rawPos) {
     const v = findVariantById(selectedVariantId);
     const ids = v ? variantRoleMedia(v, role) : [];
@@ -1282,28 +1313,43 @@ function initSessionPage() {
   }
 
   function unusedSection() {
-    const box = el("div", { class: "media-role-sec" });
-    box.append(el("h4", { class: "sec-sub", text: "未采用素材（Gallery · 浏览；分配需先选中左侧变体）" }));
-    const bound = boundMediaIds();
-    const pool = unusedIds().filter((id) => !bound.has(id));
+    const box = el("div", { class: "media-role-sec", id: "intake-unused-media" });
+    box.append(el("h4", { class: "sec-sub", text: "素材库（已上传图片；分配需先选中左侧变体）" }));
+    const selected = findVariantById(selectedVariantId);
+    const pool = selected ? mediaLibraryIds(selected) : [];
     if (!pool.length) {
-      box.append(el("div", { class: "empty-state", text: "没有未采用素材。" }));
+      box.append(el("div", { class: "empty-state", text: "没有可添加的图片（当前详情图已包含全部素材）。" }));
       return box;
     }
+    const unused = new Set(unusedIds());
     const grid = el("div", { class: "media-grid" });
     for (const mediaId of pool) {
-      const fig = el("figure", { class: "media-card m-unused" }, [
+      const isUnused = unused.has(mediaId);
+      const fig = el("figure", { class: "media-card" + (isUnused ? " m-unused" : "") }, [
         el("img", { class: "thumb", alt: "", src: mediaUrl(mediaId) || undefined }),
         el("figcaption", { class: "media-meta" }, [
           el("div", { class: "file-name", text: mediaName(mediaId) }),
-          el("span", { class: "role-tag unused", text: "未采用" }),
+          el("span", {
+            class: "role-tag " + (isUnused ? "unused" : "bound"),
+            text: isUnused ? "未采用" : "已绑定，可复用",
+          }),
         ]),
       ]);
       if (canWrite) {
+        const actions = el("div", { class: "media-card-actions" });
+        const detailButton = el("button", {
+          class: "button button-ghost",
+          type: "button",
+          text: "添加详情图",
+        });
+        detailButton.dataset.mediaRole = "detail";
+        detailButton.addEventListener("click", () => withRefresh(() => assignMediaFlow("detail", mediaId)));
+        actions.append(detailButton);
         const m = menuHost("素材操作", { text: "操作" });
         m.item("设为主图（当前变体）", () => withRefresh(() => assignMediaFlow("hero", mediaId)));
         m.item("设为详情图（当前变体）", () => withRefresh(() => assignMediaFlow("detail", mediaId)));
-        fig.append(el("div", { class: "media-card-actions" }, [m.host]));
+        actions.append(m.host);
+        fig.append(actions);
       }
       grid.append(fig);
     }

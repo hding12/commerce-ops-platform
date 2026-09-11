@@ -306,6 +306,11 @@ def test_intake_js_review_actions_only_whitelist() -> None:
     assert "category_catalog" in js
     assert "AI 会先自动分类" in js
     assert "AUTO_CATEGORY_KEY" in js
+    # 变体媒体编辑：详情图为空时必须给出素材库添加入口，
+    # 素材库卡片也提供直接的详情图按钮，避免用户只能依赖隐藏菜单。
+    assert 'id: "intake-unused-media"' in js
+    assert "从素材库添加详情图" in js
+    assert "添加详情图" in js
     assert "it.message" not in js
     # 进入第 4 步不得自动 POST validate（只由「重新校验」按钮执行）
     assert "currentStep === 4 && proposalReady()" not in js
