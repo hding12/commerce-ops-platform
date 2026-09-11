@@ -1,0 +1,44 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-11-generic-facts-adapter",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-11-generic-facts-adapter",
+  "objective": "实现 V2 Intake 通用兼容 Product Type Adapter：历史运行时类目（除已有正式 leggings/shawl 定义外）和保留的 ai-unclassified 通用入口都必须在运行时 ProductTypeRegistry 中有可精确解析的 generic adapter，允许生成、校验和 Apply，不再以 product_type_not_registered 阻断。通用定义记录可复用商品事实字段（类别、结构、颜色、视觉材质/纹理、尺寸、功能、Logo/文字、包装附件、用户明确参数、未知信息、不可改变事实、事实描述），字段均为可选 PRODUCT TEXT 并允许 UNSET；保持 product-core 正式内置目录合同不变。将 INTAKE_PRODUCTION_PROMPT 改为仅商品事实提取，不做营销/详情页设计，要求正式值 es-CL、缺失标记未知/补充、description 可由自然语言事实性改写，并明确 product_fields 字段 key/value 形状。通用类目缺失字段通过 warning 反馈但不阻断 Apply。更新组合/生成解析和定向测试，保持上传不自动触发 AI。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/intake/generic_adapter.py",
+    "commerce-ops/src/commerce_ops/cli/intake_settings.py",
+    "commerce-ops/src/commerce_ops/cli/intake_composition.py",
+    "commerce-ops/src/commerce_ops/infrastructure/intake/production_ports.py",
+    "commerce-ops/src/commerce_ops/application/intake/workflow_validation.py",
+    "commerce-ops/src/commerce_ops/web/static/js/intake.js",
+    "commerce-ops/tests/test_intake_production_settings.py",
+    "commerce-ops/tests/test_intake_production_composition.py",
+    "commerce-ops/tests/test_intake_pages.py",
+    "commerce-ops/tests/test_intake_generic_adapter.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "deploy/**",
+    "**/state/**",
+    "**/logs/**",
+    "**/media/**",
+    "product-core/tool-src/src/core/product_types/definitions/**",
+    "product-core/tool-src/tests/test_v2_builtin_product_type_catalog.py",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    ["UV_CACHE_DIR=/tmp/commerce-ops-uv-cache", "uv", "run", "--project", "commerce-ops", "pytest", "-q", "commerce-ops/tests/test_intake_generic_adapter.py", "commerce-ops/tests/test_intake_production_settings.py", "commerce-ops/tests/test_intake_production_composition.py"],
+    ["UV_CACHE_DIR=/tmp/commerce-ops-uv-cache", "uv", "run", "--project", "commerce-ops", "pytest", "-q", "commerce-ops/tests/test_intake_pages.py"],
+    ["git", "diff", "--check"]
+  ],
+  "acceptance_criteria": [
+    "load_intake_product_types 返回 exact ProductTypeRegistry，包含既有正式定义及历史目录 generic definitions 和 ai-unclassified generic definition；每个 generic key/version/SKU code 唯一，derive_intake_adapter_rows 可精确解析",
+    "生产组合的 product type options 不再追加 pending 阻断项；历史类目和 ai-unclassified 的 resolver、review validation、compile/apply 均能 exact resolve",
+    "generic fields 使用 canonical TEXT FieldValue，缺失允许 UNSET；通用校验只产生 generic_missing_facts warning，不产生 product_type_not_registered error",
+    "Prompt 明确只做商品事实提取，覆盖用户给出的章节和字段映射，禁止营销/详情页设计/价格库存渠道 ID，并要求缺失信息进入 faltantes/未知",
+    "不改变 formal product-core catalog、认证、生产写门禁、上传接口行为；只修改 allowlist，定向测试和 diff check 通过"
+  ]
+}
