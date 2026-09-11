@@ -1197,14 +1197,16 @@ def test_default_intake_env_parsed_and_assembled_after_recovery(tmp_path) -> Non
 
     settings = received["settings"]
     assert type(settings) is IntakeProductionSettings
-    # 解析自同一 environ：三项引用值 + 内置目录确定性派生行
+    # 解析自同一 environ：三项引用值 + 运行时目录确定性派生行（正式 + 通用兼容）
     assert settings.env.base_url == _GOOD_BASE_URL
     assert settings.env.model == _GOOD_MODEL
     assert settings.env.credential_ref == _GOOD_REF
-    assert settings.adapter_rows == (
-        ("leggings", "1.0.0"),
-        ("shawl", "1.0.0"),
-    )
+    from commerce_ops.cli.intake_settings import derive_intake_adapter_rows
+
+    assert settings.adapter_rows == derive_intake_adapter_rows(settings.product_types)
+    assert ("leggings", "1.0.0") in settings.adapter_rows
+    assert ("shawl", "1.0.0") in settings.adapter_rows
+    assert ("alfombras", "0.1.0") in settings.adapter_rows
     assert settings.generation_settings.profile.base_url == _GOOD_BASE_URL
     assert received["web_kwargs"]["intake_services"] is not None
     assert received["web_kwargs"]["channel_services"] is not None

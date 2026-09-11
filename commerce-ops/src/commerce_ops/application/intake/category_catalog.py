@@ -1,8 +1,9 @@
 """入库 AI 初始品类目录（只读、渠道无关）。
 
 目录来自现有 ``product-core/src/runtime/product_types`` 的历史品类配置，
-但这里只保留用于 AI 分类和人工确认的公开标签；它不是 V2 Product Type
-Registry，也不赋予未安装 Adapter 的品类 Apply 能力。
+这里只保留用于 AI 分类和人工确认的公开标签。运行时由
+``generic_adapter`` 将尚未有正式 V2 Definition 的条目合并为通用兼容
+Product Type；本目录本身仍不是 V2 Product Type Registry，不携带渠道类目 ID。
 """
 
 from __future__ import annotations
