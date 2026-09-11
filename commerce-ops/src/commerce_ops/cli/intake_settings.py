@@ -120,7 +120,7 @@ INTAKE_TIMEOUT_SECONDS = 60.0
 #: 隐藏推理（商品事实抽取不需要额外思考链）；参数不允许由 Web 请求覆盖。
 INTAKE_MODEL_PARAMETERS: dict[str, object] = {
     "temperature": 0.2,
-    "max_completion_tokens": 8192,
+    "max_completion_tokens": 65536,
     "reasoning": {"effort": "none", "exclude": True},
 }
 
