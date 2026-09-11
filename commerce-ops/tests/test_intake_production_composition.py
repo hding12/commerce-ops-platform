@@ -288,8 +288,9 @@ def build_proposal_doc(media: list[dict[str, object]]) -> dict[str, object]:
     """按受控上下文媒体派生脚本化 Proposal（hero/detail 绑定真实 media_id）。"""
     assert media, "the e2e ai flow requires uploaded media"
     hero = media[0]["media_id"]
-    detail = media[1]["media_id"]
-    assert isinstance(hero, str) and isinstance(detail, str)
+    detail = media[1]["media_id"] if len(media) > 1 else None
+    assert isinstance(hero, str)
+    assert detail is None or isinstance(detail, str)
     return {
         "name_es": "Calzas rojas",
         "product_key_candidate": "calzas-rojas",
@@ -326,7 +327,7 @@ def build_proposal_doc(media: list[dict[str, object]]) -> dict[str, object]:
                     "warning_codes": [],
                 }],
                 "hero_media_ids": [hero],
-                "detail_media_ids": [detail],
+                "detail_media_ids": [] if detail is None else [detail],
             }],
         }],
         "unused_media_ids": [],
@@ -1328,8 +1329,9 @@ def _generic_text_field(key: str, value: str, label_zh: str) -> dict[str, object
 
 def _generic_proposal_doc(media: list[dict[str, object]]) -> dict[str, object]:
     """通用类目脚本化 Proposal：只给部分事实（触发 generic_missing_facts）。"""
+    assert media, "the generic e2e ai flow requires uploaded media"
     hero = media[0]["media_id"]
-    detail = media[1]["media_id"]
+    detail = media[1]["media_id"] if len(media) > 1 else None
     return {
         "name_es": "Alfombra de entrada",
         "product_key_candidate": "alfombra-entrada",
@@ -1351,7 +1353,7 @@ def _generic_proposal_doc(media: list[dict[str, object]]) -> dict[str, object]:
                 "review_name": "Único",
                 "fields": [],
                 "hero_media_ids": [hero],
-                "detail_media_ids": [detail],
+                "detail_media_ids": [] if detail is None else [detail],
             }],
         }],
         "unused_media_ids": [],

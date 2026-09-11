@@ -11,8 +11,8 @@ Intake Session + 受控输入 Port + 受控配置 Resolver 编排成一次 AI Ru
   持久 **AI_RUNNING**。任何前置失败都在持久化之前（零 CAS / 零 Provider 调用）。
 - 返回携带已持久 ``running_session`` + ``AiRunRequest`` + ``product_type_key`` +
   ``adapter_version`` + ``timeout`` 的不可变 ``StartedGenerationJob``，供 Web
-  后台随后调度；后台 ``CompleteGenerationService.complete`` **只转调**
-  ``IntakeAiWorkflowService.complete`` **一次**（用 ``running_session.version``）；
+  后台随后调度；后台 ``CompleteGenerationService.complete`` 转调
+  ``IntakeAiWorkflowService.complete``（用 ``running_session.version``）；
   Provider 慢 / 失败 / 非法输出语义完全复用 B2（``IntakeAiWorkflowService``）。
 - ``CompleteGenerationService.cancel`` 提供对 ``IntakeAiWorkflowService.cancel`` 的
   薄转调；取消后的迟到完成由 B2 的 run/version CAS 拒绝。本服务**不自动重试、不切
@@ -89,14 +89,17 @@ __all__ = [
     "MEDIA_TIMEOUT_PER_IMAGE_SECONDS",
 ]
 
-# 视觉模型按输入图片数线性增加预算：每张图片预留 300 秒。
-# 文本请求仍使用配置的基础超时；图片请求的 Provider timeout 为图片数 × 此值。
+# 视觉模型按输入图片数线性增加预算：每张图片预留 300 秒；多图批处理还需要
+# 最后一次无媒体汇总调用，再追加 300 秒。文本请求仍使用配置的基础超时。
 MEDIA_TIMEOUT_PER_IMAGE_SECONDS: float = 300.0
 
 
 def _timeout_for_media(base_timeout: float, media_count: int) -> float:
-    """按媒体数量计算本次 Job 的总超时（文本请求仍使用基础值）。"""
-    return max(base_timeout, float(media_count) * MEDIA_TIMEOUT_PER_IMAGE_SECONDS)
+    """按媒体数量计算本次 Job 的 Provider 预算（文本请求仍使用基础值）。"""
+    if media_count <= 1:
+        return max(base_timeout, float(media_count) * MEDIA_TIMEOUT_PER_IMAGE_SECONDS)
+    # 多图：每张逐图调用 + 一次最终汇总调用。
+    return max(base_timeout, float(media_count + 1) * MEDIA_TIMEOUT_PER_IMAGE_SECONDS)
 
 # ---------------------------------------------------------------------------
 # 稳定 reason（追加须 Codex 审核；错误不回显正文 / 媒体 / Prompt）
@@ -710,10 +713,10 @@ class StartGenerationService:
 class CompleteGenerationService:
     """后台完成 / 取消一次 Intake AI 生成 Job（B2 的薄编排）。
 
-    依赖注入 ``IntakeAiWorkflowService``（B2）。``complete`` 只**转调**
-    ``IntakeAiWorkflowService.complete`` **一次**（用 ``StartedGenerationJob``
-    已持久 ``running_session.version`` 作为 expected_version；Provider 慢 / 失败 /
-    非法输出语义完全复用 B2）；``cancel`` 只转调 ``IntakeAiWorkflowService.cancel``。
+    依赖注入 ``IntakeAiWorkflowService``（B2）。``complete`` 转调
+    ``IntakeAiWorkflowService.complete``（用 ``StartedGenerationJob`` 已持久
+    ``running_session.version`` 作为 expected_version；Provider 慢 / 失败 / 非法
+    输出语义完全复用 B2）；``cancel`` 只转调 ``IntakeAiWorkflowService.cancel``。
     不自动重试、不切模型、不降级、不 sleep；取消后的迟到完成由 B2 的 run/version
     CAS 拒绝。
     """
@@ -733,7 +736,7 @@ class CompleteGenerationService:
         context: ExecutionContext,
         at: object = None,
     ) -> IntakeSession:
-        """后台完成一次已启动 Job：只转调 B2 ``complete`` 一次。
+        """后台完成一次已启动 Job：转调 B2 ``complete``（多图由 B2 逐图并汇总）。
 
         ``job.running_session`` 是启动时**已持久**的 AI_RUNNING Session；以其
         ``version`` 作为 expected_version 交给 B2。若此后 Session 已被取消 / 推进
