@@ -105,14 +105,17 @@ export const ISSUE_ZH = Object.freeze({
 });
 
 //: Proposal 级诊断问题码 → 中文（稳定码映射；未知码安全兜底）。
-//: ``product_type_not_registered`` 是既有确定性校验（Proposal 的
+//: ``product_type_not_registered`` 是确定性校验（Proposal 的
 //: product_type_key/adapter_version 无精确 Definition）产生的 error，进入
 //: ``session.diagnostics.errors`` 并阻止 Apply（compile 的 errors 门禁）；
+//: ``generic_missing_facts`` 是通用兼容类目（历史类目 / ``ai-unclassified``）
+//: 商品事实字段缺失产生的 **warning**：只提醒补充未知信息，**不**阻断 Apply。
 //: 这里只做通用展示，不新增/假定任何具体品类，也不把候选伪装成已登记类型。
 export const DIAGNOSTICS_ZH = Object.freeze({
   variant_missing_hero_media: "存在变体未分配主图",
   variant_missing_detail_media: "存在变体未分配详情图",
   product_type_not_registered: "该品类缺少已登记的 Product Type Adapter（待补适配器），Apply 将被阻止；请补齐适配器后再重新生成。",
+  generic_missing_facts: "通用兼容类目仍有商品事实字段缺失；缺失项已按未知处理，可补充后重新生成，不阻断入库。",
 });
 export const DIAGNOSTICS_FALLBACK = "存在校验未通过项";
 
@@ -254,7 +257,7 @@ export function categoryCandidateText(candidate, catalog) {
 }
 
 //: AI 初始品类候选只读文案：[candidate, label] → "西语标签 (machine_token)"。
-// 候选只是 LLM 识别结果（通用/待补适配器场景），**不是**正式 Product Type，
+// 候选只是 LLM 识别结果（通用兼容适配器场景），**不是**正式 Product Type，
 // **不是**渠道 category ID；无候选 → 空串（不渲染只读行）。
 export function productTypeCandidateText(candidate, label) {
   if (typeof candidate !== "string" || !candidate.trim()) return "";
@@ -1756,14 +1759,14 @@ function initSessionPage() {
     }
     ptypeSelect.value = currentType || (ptypeSelect.options.length ? ptypeSelect.options[0].value : "");
     ptypeRow.append(ptypeSelect);
-    // AI 初始品类候选（只读）：generic / 待补适配器时让用户看到 LLM 识别结果。
+    // AI 初始品类候选（只读）：通用兼容类目时让用户看到 LLM 识别结果。
     // 仅展示文本：不进入 select 选项，也不作为 switch_product_type 的可提交值，
     // 更不作为渠道 category ID（正式类型仍由用户显式选择）。
     const candidateText = productTypeCandidateText(
       prop.product_type_candidate, prop.product_type_candidate_label_es);
     if (candidateText) {
       ptypeRow.append(el("p", { class: "field-explain" }, [
-        el("span", { class: "muted", text: "AI 初始品类候选（待补适配器，只读）：" }),
+        el("span", { class: "muted", text: "AI 初始品类候选（通用兼容适配器，只读）：" }),
         el("strong", { text: candidateText }),
       ]));
     }

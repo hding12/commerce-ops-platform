@@ -440,6 +440,8 @@ const out = {
   diagFallback: m.diagnosticsZh("some_unknown_code"),
   // 通用「待补适配器」：既有确定性校验码 product_type_not_registered → 中文提示
   diagAdapterMissing: m.diagnosticsZh("product_type_not_registered"),
+  // 通用兼容类目缺失事实 warning（仅提醒补充，不阻断 Apply）
+  diagGenericMissing: m.diagnosticsZh("generic_missing_facts"),
   // 创建响应「全部被拒」：只有 rejected（无 accepted/duplicates）才留在上传页
   allRejectedOnly: m.allUploadsRejected({ accepted: [], duplicates: [], rejected: [{ file_ref: "file-1", issues: ["dimensions_too_small"] }], warnings: [] }),
   allRejectedPartial: m.allUploadsRejected({ accepted: [{ file_ref: "file-1", media_id: "m1" }], duplicates: [], rejected: [{ file_ref: "file-2", issues: ["decode_failed"] }], warnings: [] }),
@@ -713,7 +715,7 @@ def test_intake_js_product_type_candidate_not_applyable_source() -> None:
     start = js.index("function renderContentPanel(")
     seg = js[start: js.index("function dimensionTags(", start)]
     # 只读行文案与渲染（对所有角色可见，位于 canWrite 分支之前）
-    assert "AI 初始品类候选（待补适配器，只读）：" in seg
+    assert "AI 初始品类候选（通用兼容适配器，只读）：" in seg
     assert "productTypeCandidateText(\n      prop.product_type_candidate, prop.product_type_candidate_label_es)" in seg
     assert seg.index("AI 初始品类候选") < seg.index("if (canWrite) {")
     # 候选不得进入 select 选项，也不得作为 switch_product_type 的可提交值
@@ -797,6 +799,15 @@ def test_intake_js_diagnostics_product_type_not_registered(tmp_path: Path) -> No
     assert "待补适配器" in text
     assert "Apply" in text
     assert text != facts["diagFallback"]
+
+
+def test_intake_js_diagnostics_generic_missing_facts(tmp_path: Path) -> None:
+    """通用兼容类目缺失事实 warning：有中文文案且说明**不**阻断入库。"""
+    facts = _run_intake_js_facts(tmp_path)
+    text = facts["diagGenericMissing"]
+    assert text != facts["diagFallback"]
+    assert "不阻断" in text
+    assert "事实" in text
 
 
 # ---------------------------------------------------------------------------

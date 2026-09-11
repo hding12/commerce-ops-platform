@@ -78,26 +78,71 @@ def test_code_controlled_constants_frozen() -> None:
 
 
 def test_controlled_prompt_language_and_prohibitions() -> None:
-    """受控 prompt：es-CL 正式字段 + 中文审核解释；禁止价格/库存/成本/渠道/发布。"""
+    """受控 prompt：**只做商品事实提取**、es-CL 正式字段 + 中文审核解释；
+    禁止价格/库存/成本/渠道/发布与任何营销/详情页设计；明确 product_fields
+    字段 key/value 形状与缺失→未知。
+    """
     prompt = s.INTAKE_PRODUCTION_PROMPT
+    # 唯一目标 = 商品事实提取；显式禁止营销 / 详情页设计。
+    assert "HECHOS DEL PRODUCTO" in prompt
+    assert "OBJETIVO ÚNICO" in prompt
+    assert "No redactes marketing ni diseñes la ficha de producto" in prompt
+    for banned in ("eslóganes", "textos promocionales", "SEO"):
+        assert banned in prompt
+    # es-CL 正式字段 + 中文审核解释
     assert "es-CL" in prompt
     assert "locale=es-CL" in prompt
     assert "explanation_zh" in prompt
-    # 中文审核解释（含明确“中文”字样）
     assert "中文" in prompt or "chino" in prompt
     # 禁止项：价格 / 库存 / 成本 / 渠道 ID / 发布（不允许 AI 决定）
     for token in ("precios", "stock", "costos", "IDs de canal", "publicación"):
         assert token in prompt
-    assert "no inventes" in prompt or "Nunca decidas" in prompt
+    assert "no lo inventes" in prompt
+    # product_fields 字段 key/value 形状（TEXT + ENUM + 无额外键）
+    assert "product_fields" in prompt
+    assert "field_key" in prompt
+    assert '\"state\":\"value\"' in prompt
+    assert '\"locale\":\"es-CL\"' in prompt
+    assert '\"kind\":\"enum\"' in prompt
+    assert "No agregues otras claves dentro de value" in prompt
+    # 通用类目事实字段映射（覆盖用户给出的章节）
+    for key in (
+        "categoria",
+        "estructura",
+        "color",
+        "material_visual",
+        "medidas",
+        "funcion",
+        "logo_texto",
+        "embalaje_accesorios",
+        "parametros_usuario",
+        "informacion_desconocida",
+        "hechos_inmutables",
+        "descripcion_factual",
+    ):
+        assert key in prompt, key
+    # 兼容别名（避免模型/历史草稿用 material/descripcion 触发 unknown_field）
+    assert "Alias aceptados" in prompt
+    for alias, canonical in (
+        ("material", "material_visual"),
+        ("descripcion", "descripcion_factual"),
+        ("dimensiones", "medidas"),
+        ("logo", "logo_texto"),
+        ("faltantes", "informacion_desconocida"),
+    ):
+        assert f"{alias}={canonical}" in prompt, alias
+    # 缺失信息 → 未知/faltante，不得猜测
+    assert "faltante" in prompt
+    assert "未知" in prompt
+    # description 可由自然语言事实性改写
+    assert "reescribir de forma factual la descripción" in prompt
     # 品类纪律：先判定通用初始品类；未命中给 machine token 候选（不是渠道 ID）；
-    # 基础事实进 product_fields；命中已登记类型时用户选择的正式类型优先。
+    # 命中已登记类型时用户选择的正式类型优先。
     assert "product_type_candidate" in prompt
     assert "product_type_candidate_label_es" in prompt
     assert "en minúsculas" in prompt
     assert "el tipo formal elegido por el usuario prevalece" in prompt
     assert "códigos de categoría de canal" in prompt
-    assert "product_fields" in prompt
-    assert "la mayor cantidad posible" in prompt
     assert "alfombras" in prompt
     assert "ALFOMBRA LIMPIA PIE" in prompt
     assert "coincidencia razonable" in prompt
@@ -252,13 +297,111 @@ def test_non_mapping_environ_defaults_to_process_env_not_tested() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_load_builtin_catalog_returns_real_registry() -> None:
+def test_load_intake_product_types_returns_real_registry() -> None:
     registry = s.load_intake_product_types()
     assert type(registry) is ProductTypeRegistry
     keys = registry.type_keys()
     assert keys  # 非空
     for key in keys:
         assert registry.versions(key)
+
+
+def test_load_intake_product_types_includes_generic_definitions() -> None:
+    """运行时目录 = 正式内置定义 + 历史类目/ai-unclassified 通用兼容定义。"""
+    from commerce_ops.application.intake.category_catalog import (
+        INTAKE_CATEGORY_CATALOG,
+    )
+    from commerce_ops.application.intake.contracts import PENDING_PRODUCT_TYPE_KEY
+    from commerce_ops.application.intake.generic_adapter import (
+        GENERIC_ADAPTER_VERSION,
+        GENERIC_FACT_FIELD_KEYS,
+        GENERIC_FACT_FIELDS,
+        is_generic_product_type,
+    )
+    from core.v2.enums import FieldScope, FieldState
+    from core.product_types import FieldType, load_builtin_catalog
+
+    builtin = load_builtin_catalog()
+    registry = s.load_intake_product_types()
+    # 正式内置定义原样保留（key + 精确版本都可在运行时目录解析到且内容一致）。
+    for key in builtin.type_keys():
+        for version in builtin.versions(key):
+            assert registry.get(key, version) == builtin.get(key, version)
+    # 历史类目（无正式定义者）与通用入口都有精确可解析的通用定义；
+    # 已有正式定义的 key（leggings/shawl）**不**追加通用版本。
+    generic_keys = [
+        hint.key for hint in INTAKE_CATEGORY_CATALOG
+        if hint.key not in builtin.type_keys()
+    ]
+    for key in generic_keys:
+        assert registry.get(key, GENERIC_ADAPTER_VERSION) is not None, key
+    for key in builtin.type_keys():
+        assert registry.get(key, GENERIC_ADAPTER_VERSION) is None, key
+    assert registry.get(
+        PENDING_PRODUCT_TYPE_KEY, GENERIC_ADAPTER_VERSION) is not None
+    # 每个 key 恰好一行 adapter（含通用行），全部可精确 get。
+    rows = s.derive_intake_adapter_rows(registry)
+    keys = tuple(registry.type_keys())
+    assert tuple(key for key, _ in rows) == keys
+    assert len(rows) == len(set(rows))
+    for key, version in rows:
+        assert registry.get(key, version) is not None
+        assert version == registry.versions(key)[-1]
+    # 通用定义：全部可选 PRODUCT TEXT，显式允许 UNSET，无必填字段。
+    for key in (*generic_keys, PENDING_PRODUCT_TYPE_KEY):
+        definition = registry.get(key, GENERIC_ADAPTER_VERSION)
+        assert is_generic_product_type(definition)
+        assert tuple(sorted(f.field_key for f in definition.fields)) \
+            == tuple(sorted(GENERIC_FACT_FIELD_KEYS))
+        for field in definition.fields:
+            assert field.field_type is FieldType.TEXT
+            assert field.constraints.max_length > 0
+            assert len(field.scope_policies) == 1
+            policy = field.scope_policies[0]
+            assert policy.scope is FieldScope.PRODUCT
+            assert policy.required is False
+            assert FieldState.UNSET in policy.allowed_states
+        assert definition.dimension_policy.color.value == "optional"
+        assert definition.dimension_policy.size.value == "optional"
+    # 通用 SKU 品类代码全局唯一（含与正式目录不冲突）。
+    codes = [
+        registry.get(key, GENERIC_ADAPTER_VERSION).sku_category_code
+        for key in generic_keys
+    ]
+    codes.append(registry.get(
+        PENDING_PRODUCT_TYPE_KEY, GENERIC_ADAPTER_VERSION).sku_category_code)
+    formal_codes = [
+        builtin.get(key, version).sku_category_code
+        for key in builtin.type_keys()
+        for version in builtin.versions(key)
+    ]
+    assert len(codes) == len(set(codes))
+    assert not (set(codes) & set(formal_codes))
+    assert len(GENERIC_FACT_FIELDS) == len(GENERIC_FACT_FIELD_KEYS)
+
+
+def test_generic_adapter_definition_is_reusable_and_stable() -> None:
+    """同一 key/version/SKU 代码固定；通用字段 key 可被 canonical TEXT 解码。"""
+    from commerce_ops.application.intake.generic_adapter import (
+        GENERIC_ADAPTER_VERSION,
+        GENERIC_FACT_FIELD_KEYS,
+        build_intake_product_types,
+        is_generic_product_type,
+    )
+
+    registry = s.load_intake_product_types()
+    # 重复构造确定性相等（无随机/无时钟）。
+    assert build_intake_product_types(s.load_intake_product_types()).type_keys() \
+        == registry.type_keys()
+    definition = registry.get("alfombras", GENERIC_ADAPTER_VERSION)
+    assert is_generic_product_type(definition)
+    assert definition.product_type_key == "alfombras"
+    assert definition.name_es.value == "ALFOMBRA LIMPIA PIE"
+    assert tuple(sorted(f.field_key for f in definition.fields)) \
+        == tuple(sorted(GENERIC_FACT_FIELD_KEYS))
+    # 非通用正式定义不得被误判为通用。
+    leggings = registry.get("leggings", "1.0.0")
+    assert not is_generic_product_type(leggings)
 
 
 def test_load_catalog_failure_wrapped_without_echo(
@@ -286,6 +429,15 @@ def test_derive_adapter_rows_from_builtin_authoritative() -> None:
     for key, version in rows:
         assert registry.get(key, version) is not None
         assert version == registry.versions(key)[-1]
+
+
+def test_derive_adapter_rows_from_runtime_catalog_covers_generic() -> None:
+    registry = s.load_intake_product_types()
+    rows = s.derive_intake_adapter_rows(registry)
+    assert tuple(key for key, _ in rows) == tuple(registry.type_keys())
+    assert len(rows) >= len(load_builtin_catalog().type_keys())
+    for key, version in rows:
+        assert registry.get(key, version) is not None
 
 
 def test_derive_adapter_rows_rejects_invalid_registry() -> None:

@@ -18,11 +18,13 @@
   model / credential_ref 三个**引用**值。API key **永不进入配置**——只经
   ``credential_ref`` 在真正模型调用时由统一 ``FileCredentialResolver`` 解析。
 - **默认 Product Type 目录与 adapter 版本**：``load_intake_product_types()``
-  只加载 ``core.product_types.load_builtin_catalog()``（内置正式目录，空/损坏/
-  重复冲突一律 fail-closed → 稳定 ``configuration_error``）；adapter 版本由
-  ``derive_intake_adapter_rows()`` 从内置定义的**权威 (key, version)** 确定性
-  派生（每个已加载 key 恰好一行、取该 key 确定性版本序的受控当前版本、绝不静默
-  丢弃任何内置类型、绝不受用户映射影响）。
+  加载 ``core.product_types.load_builtin_catalog()``（正式内置目录）并**只读**
+  合并 ``application.intake.generic_adapter`` 的通用兼容定义（历史运行时类目 +
+  保留通用入口 ``ai-unclassified``）为同一 exact ``ProductTypeRegistry``——正式
+  内置定义原样保留、绝不改写；空/损坏/重复冲突一律 fail-closed → 稳定
+  ``configuration_error``。adapter 版本由 ``derive_intake_adapter_rows()`` 从
+  合并后定义的**权威 (key, version)** 确定性派生（每个 key 恰好一行、取该 key
+  确定性版本序的受控当前版本、绝不静默丢弃任何类型、绝不受用户映射影响）。
 - ``resolve_intake_production_settings(environ)`` 把上述合并为不可变
   ``IntakeProductionSettings``（真实 ``ProductTypeRegistry`` + 真实
   ``IntakeGenerationSettings``，见 ``infrastructure.intake.production_ports``）：
@@ -121,14 +123,17 @@ INTAKE_MODEL_PARAMETERS: dict[str, object] = {
 
 #: 生产受控 Prompt 正文（代码内常量；绝不从 env/文件读取）。
 #:
+#: **唯一目标 = 商品事实提取**：只从网页正文与图片上下文抽取可验证商品事实，
+#: **不做**营销/详情页设计（无 slogan、促销文案、SEO、视频脚本、版式设计）。
 #: 语言纪律：正式商品字段用智利西班牙语（es-CL）；每个字段必须给**中文**简短
 #: 审核解释（explanation_zh）。**AI 永不决定**价格/库存/成本/渠道 ID/发布——
 #: 这些正式值不在 Proposal Schema 内，任何携带尝试都会被下游 Schema 拒绝；
-#: 只补可验证字段，缺失/歧义不猜测（低置信度或省略）。
+#: 缺失/歧义不猜测（省略并写入未知信息字段）。
+#: 形状纪律：``product_fields`` 每项恰有 ``field_key`` 与 canonical
+#: ``value`` 文档（TEXT / ENUM 两种受控形状）；通用类目使用通用事实字段 key。
 #: 品类纪律：先从输入判定**通用初始品类**；命中已登记类型时仍以用户选择的
 #: 正式类型为准；未命中时输出可持久化的 machine token 候选（绝不用渠道
-#: category ID/数字码），并把可验证基础事实写进 product_fields 供后续渠道
-#: 内容生成消费。
+#: category ID/数字码），并把可验证基础事实写进 product_fields。
 def _initial_category_catalog_prompt() -> str:
     """把只读初始品类目录压成稳定、无路径的 Prompt 片段。"""
     from commerce_ops.application.intake.category_catalog import INTAKE_CATEGORY_CATALOG
@@ -141,25 +146,68 @@ def _initial_category_catalog_prompt() -> str:
         "- Clasifica primero usando este catálogo inicial controlado（key=es-CL/中文）："
         f" {rows}。\n"
         "- product_type_candidate debe ser uno de esos key cuando exista una coincidencia; "
-        "si no hay coincidencia razonable, crea un token nuevo descriptivo y marca la "
-        "categoría como pendiente de Adapter。\n"
+        "si no hay coincidencia razonable, crea un token nuevo descriptivo de la "
+        "categoría inicial。\n"
+    )
+
+
+def _generic_fact_field_prompt() -> str:
+    """通用类目 canonical 事实字段的 key/中文标签映射（稳定、无路径）。"""
+    from commerce_ops.application.intake.generic_adapter import (
+        GENERIC_FACT_PRIMARY_FIELDS,
+    )
+
+    return ", ".join(
+        f"{key}（{label_zh}）"
+        for key, _label_es, label_zh, _explanation_zh
+        in GENERIC_FACT_PRIMARY_FIELDS
+    )
+
+
+def _generic_fact_alias_prompt() -> str:
+    """通用类目兼容别名 → canonical key 映射（稳定、无路径）。"""
+    from commerce_ops.application.intake.generic_adapter import (
+        GENERIC_FACT_ALIASES,
+    )
+
+    return ", ".join(
+        f"{alias}={canonical}" for alias, canonical in GENERIC_FACT_ALIASES
     )
 
 
 INTAKE_PRODUCTION_PROMPT = (
     "Eres el asistente de alta de productos de Commerce Ops para Chile.\n"
-    "A partir del texto de la página y de las fotos del contexto, genera el "
-    "Proposal JSON conforme al esquema entregado, sin omitir campos obligatorios.\n"
+    "OBJETIVO ÚNICO: extraer HECHOS DEL PRODUCTO desde el texto de la página y "
+    "las fotos del contexto y devolver el Proposal JSON conforme al esquema "
+    "entregado. No redactes marketing ni diseñes la ficha de producto: nada de "
+    "eslóganes, textos promocionales, SEO, guiones de video, maquetación o "
+    "propuestas de diseño.\n"
     "Reglas ineludibles:\n"
     "- Los campos formales del catálogo se escriben en español de Chile "
     "(es-CL): name_es, labels y valores locales deben usar locale=es-CL.\n"
-    "- Nunca decidas ni sugieras precios, stock, costos, IDs de canal o "
-    "publicación: esos valores no pertenecen al esquema y cualquier intento de "
-    "incluirlos será rechazado.\n"
     "- Para cada campo aportado, escribe en explanation_zh una explicación "
     "breve en 中文 (chino) indicando la evidencia del contexto cuando exista.\n"
-    "- Solo completa campos verificables en el contexto; si un dato falta o es "
-    "ambiguo, no lo inventes: omítelo o márcalo con confianza baja.\n"
+    "- Nunca decidas ni sugieras precios, stock, costos, IDs de canal, SKU ni "
+    "publicación: esos valores no pertenecen al esquema y cualquier intento de "
+    "incluirlos será rechazado.\n"
+    "- Solo completa hechos verificables en el contexto; si un dato falta o es "
+    "ambiguo, no lo inventes: omítelo de product_fields y regístralo en "
+    "informacion_desconocida como faltante (valor formal en es-CL, por ejemplo "
+    "\"medidas: faltante\"; la explicación en 中文 va en explanation_zh).\n"
+    "- Extrae los hechos en product_fields. Cada entrada tiene field_key, value, "
+    "label_zh, explanation_zh y confidence. El value canónico de un hecho TEXT "
+    "es {\"state\":\"value\",\"value\":{\"locale\":\"es-CL\","
+    "\"value\":\"texto\"}}; para un ENUM del tipo formal registrado es "
+    "{\"state\":\"value\",\"value\":{\"kind\":\"enum\",\"code\":"
+    "\"...\",\"label_es\":{\"locale\":\"es-CL\",\"value\":\"...\"}}}. "
+    "No agregues otras claves dentro de value.\n"
+    "- Para categorías genéricas o no registradas usa EXACTAMENTE estas claves "
+    f"de product_fields: {_generic_fact_field_prompt()}. "
+    "Para un tipo formal registrado usa las claves de ese tipo.\n"
+    "- Alias aceptados (equivalen a la clave canónica, no generan error): "
+    f"{_generic_fact_alias_prompt()}.\n"
+    "- descripcion_factual puede reescribir de forma factual la descripción en "
+    "lenguaje natural del contexto (solo hechos, sin marketing).\n"
     "- Primero determina la categoría inicial general a partir del contexto.\n"
     "- Si esa categoría coincide con un tipo de producto registrado, el tipo "
     "formal elegido por el usuario prevalece: no lo cambies.\n"
@@ -171,10 +219,6 @@ INTAKE_PRODUCTION_PROMPT = (
     "IDs o códigos de categoría de canal (por ejemplo IDs numéricos o códigos "
     "de Mercado Libre): el ID oficial de categoría lo busca después el "
     "adaptador del canal y lo confirma el usuario.\n"
-    "- Cuando la categoría no esté registrada, extrae en product_fields la "
-    "mayor cantidad posible de hechos básicos verificables (por ejemplo "
-    "material, color, medidas, uso), para reutilizarlos al generar el "
-    "contenido de canal; no incluyas precios, stock, costos ni IDs de canal.\n"
     + _initial_category_catalog_prompt()
 )
 
@@ -401,17 +445,26 @@ def resolve_intake_env_settings(
 
 
 def load_intake_product_types() -> Any:
-    """加载随包发布的正式内置 Product Type 目录（唯一默认入口）。
+    """加载运行时 Product Type 目录（正式内置定义 + 通用兼容定义，唯一默认入口）。
 
-    委托 ``core.product_types.load_builtin_catalog()``（只读 package data）；
+    先委托 ``core.product_types.load_builtin_catalog()``（只读 package data）加载
+    随包发布的正式内置目录；再由 ``application.intake.generic_adapter``
+    **只读**合并历史运行时类目与保留通用入口 ``ai-unclassified`` 的通用兼容
+    Definition，返回同一 exact ``ProductTypeRegistry``。正式内置定义原样保留，
+    通用定义只补历史类目（已有正式定义的 key 不重复）。
+
     空目录/损坏/重复冲突/加载失败统一映射为稳定 ``configuration_error``
-    （reason ``intake_catalog_unavailable``；message 固定、不含路径/正文）。
+    （reason ``intake_catalog_unavailable``；message 固定、不含路径/正文）；
+    通用目录合并违约映射为 ``intake_generic_catalog_invalid``。
     """
     try:
+        from commerce_ops.application.intake.generic_adapter import (
+            build_intake_product_types,
+        )
         from core.product_types import ProductTypeRegistry
         from core.product_types import load_builtin_catalog
 
-        registry = load_builtin_catalog()
+        builtin = load_builtin_catalog()
     except ConfigurationError:
         raise
     except Exception:  # noqa: BLE001 —— 内置目录任何失败统一 fail-closed
@@ -419,16 +472,16 @@ def load_intake_product_types() -> Any:
             "内置 Product Type 目录不可用或为空，拒绝启动商品入库生成配置",
             details={"reason": REASON_CATALOG_UNAVAILABLE},
         ) from None
-    if type(registry) is not ProductTypeRegistry:
+    if type(builtin) is not ProductTypeRegistry:
         raise ConfigurationError(
             "内置 Product Type 目录不可用（类型非法）",
             details={"reason": REASON_CATALOG_UNAVAILABLE},
         )
-    return registry
+    return build_intake_product_types(builtin)
 
 
 def derive_intake_adapter_rows(registry: Any) -> tuple[tuple[str, str], ...]:
-    """从内置目录的**权威 (key, version)** 确定性派生 adapter 行。
+    """从运行时目录的**权威 (key, version)** 确定性派生 adapter 行。
 
     - 每个已加载 product_type_key 恰好一行（不静默丢弃任何内置类型）；
     - 每行取该 key 的确定性版本序（``registry.versions`` 已排序）的**受控当前
@@ -463,7 +516,7 @@ def derive_intake_adapter_rows(registry: Any) -> tuple[tuple[str, str], ...]:
         version = versions[-1]
         if registry.get(key, version) is None:
             raise ConfigurationError(
-                "派生的 adapter 版本未在内置目录注册",
+                "派生的 adapter 版本未在目录注册",
                 details={"reason": REASON_CATALOG_INVALID},
             )
         rows.append((key, version))
@@ -471,7 +524,7 @@ def derive_intake_adapter_rows(registry: Any) -> tuple[tuple[str, str], ...]:
 
 
 # ---------------------------------------------------------------------------
-# 完整生产配置（环境值 + 内置目录 + 受控 prompt/profile → 真实 Settings）
+# 完整生产配置（环境值 + 运行时目录 + 受控 prompt/profile → 真实 Settings）
 # ---------------------------------------------------------------------------
 
 
@@ -480,8 +533,10 @@ class IntakeProductionSettings:
     """一次完整解析的 Intake 生产配置（不可变；零 secret）。
 
     - ``env``：三项 environ 引用值（``IntakeEnvSettings``）。
-    - ``product_types``：真实内置 ``ProductTypeRegistry``（默认目录）。
-    - ``adapter_rows``：由内置目录确定性派生的 ``(key, version)`` 行。
+    - ``product_types``：真实运行时 ``ProductTypeRegistry``（默认目录：正式
+      内置定义 + 通用兼容定义）。
+    - ``adapter_rows``：由运行时目录确定性派生的 ``(key, version)`` 行（含
+      通用兼容行；与 ``generation_settings.adapter_rows`` 同一组）。
     - ``generation_settings``：真实 ``IntakeGenerationSettings``（受控
       profile/prompt/版本/超时 + 上述行；见 ``infrastructure.intake``）。
     ``repr`` 不含 URL/model/ref/正文。
@@ -499,12 +554,13 @@ class IntakeProductionSettings:
 def resolve_intake_production_settings(
     environ: Mapping[str, str] | None = None,
 ) -> IntakeProductionSettings:
-    """从 environ + 内置目录构造完整 Intake 生产配置（零网络/零 secret IO）。
+    """从 environ + 运行时目录构造完整 Intake 生产配置（零网络/零 secret IO）。
 
     顺序（全部在 app/runtime 业务写之前 fail-closed）：
 
     1. ``resolve_intake_env_settings``：三项 env 引用值词法/语义校验；
-    2. ``load_intake_product_types``：内置目录（空/损坏 → 稳定配置错误）；
+    2. ``load_intake_product_types``：运行时目录（正式内置 + 通用兼容定义；
+       空/损坏 → 稳定配置错误）；
     3. ``derive_intake_adapter_rows``：权威 (key, version) 确定性派生；
     4. 用代码内受控常量（profile/provider/capabilities/受控 prompt/版本/超时）
        构造真实 ``IntakeGenerationSettings``——任何违约（如生产_ports 复核失败）

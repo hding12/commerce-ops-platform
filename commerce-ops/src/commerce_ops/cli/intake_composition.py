@@ -101,17 +101,16 @@ class _FinalApplyModeGuard:
 
 
 class _ConfiguredProductTypesQuery:
-    """``IntakeProductTypesQuery`` 生产实现：受控配置类型 + 通用待补适配器入口。
+    """``IntakeProductTypesQuery`` 生产实现：受控配置类型的精确解析选项。
 
     选项集合在构造期从 ``IntakeGenerationSettings.adapter_rows`` + 真实
     ``ProductTypeRegistry`` 精确解析（每行都已在组合期验证注册）；顺序确定性
-    排序；label_es 取 Definition ``name_es``（缺失 → None）。未配置的类型不可
-    生成，故不进入选项（fail-closed，杜绝选择后必然失败的选项）。
-
-    工具会在末尾**追加一个通用保留选项** ``PENDING_PRODUCT_TYPE_KEY``（label
-    明确为待补适配器）：它**不**进入 adapter_rows / **不**注册进
-    ``ProductTypeRegistry``，只为未登记品类提供可持久化的临时草稿入口；其
-    Proposal 会在确定性校验/Apply 处以 ``product_type_not_registered`` 阻断。
+    排序；label_es 取 Definition ``name_es``（缺失 → None）。历史运行时类目与
+    保留通用入口 ``ai-unclassified`` 的通用兼容 Definition 由
+    ``cli.intake_settings.load_intake_product_types`` 注册进同一 Registry，因此
+    也作为普通受控选项出现并**可**精确解析/Apply；组合层不再额外追加任何
+    pending 阻断项。未配置的类型不可生成，故不进入选项（fail-closed，杜绝
+    选择后必然失败的选项）。
     """
 
     __slots__ = ("_options",)
@@ -416,14 +415,9 @@ def build_intake_api_services(
     )
     media_query = _SessionMediaQuery(sessions=sessions, storage=upload)
 
-    # ---- Product Type 选项（受控配置且精确注册的类型 + 通用待补适配器入口）
+    # ---- Product Type 选项（受控配置且精确注册的类型；含通用兼容类型）
     options: list[Any] = []
     from commerce_ops.web.api.intake import ProductTypeOption
-    from commerce_ops.infrastructure.intake.production_ports import (
-        PENDING_ADAPTER_VERSION,
-        PENDING_PRODUCT_TYPE_KEY,
-        PENDING_PRODUCT_TYPE_LABEL_ES,
-    )
 
     for product_type_key, adapter_version in generation_settings.adapter_rows:
         definition = product_types.get(product_type_key, adapter_version)
@@ -435,13 +429,6 @@ def build_intake_api_services(
             label_es=label,
             adapter_version=adapter_version,
         ))
-    # 通用未知品类入口：仅在组合层追加，**不**加入 adapter_rows，也**不**注册进
-    # ProductTypeRegistry；校验/Apply 继续以 product_type_not_registered 阻断。
-    options.append(ProductTypeOption(
-        product_type_key=PENDING_PRODUCT_TYPE_KEY,
-        label_es=PENDING_PRODUCT_TYPE_LABEL_ES,
-        adapter_version=PENDING_ADAPTER_VERSION,
-    ))
     product_types_query = _ConfiguredProductTypesQuery(tuple(options))
 
     # ---- 组装 bundle 并逐字段窄校验（web.api.intake Router Protocol 词表） ----

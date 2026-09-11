@@ -90,9 +90,7 @@ from commerce_ops.infrastructure.intake import (
     intake_manifest_media,
 )
 from commerce_ops.infrastructure.intake.production_ports import (
-    PENDING_ADAPTER_VERSION,
     PENDING_PRODUCT_TYPE_KEY,
-    PENDING_PRODUCT_TYPE_LABEL_ES,
     REASON_FEATURE_CODE_UNSAFE,
     REASON_NAMED_STYLES_UNCONFIRMED,
 )
@@ -503,19 +501,16 @@ def test_generation_settings_and_resolver_fail_closed() -> None:
     resolver = ConfiguredIntakeGenerationResolver(settings)
     with pytest.raises(ConfigurationError):
         resolver.resolve(product_type_key="otro_tipo", has_media=False)
-    # 唯一例外：通用待补适配器保留 token → 同一 profile/prompt + 临时版本
-    pending = resolver.resolve(
-        product_type_key=PENDING_PRODUCT_TYPE_KEY, has_media=False)
-    assert pending.adapter_version == PENDING_ADAPTER_VERSION
-    assert pending.profile == settings.profile
-    assert pending.prompt == settings.prompt
-    # 保留 token 不进受控配置行（不伪装为已配置/已登记类型）
-    assert PENDING_PRODUCT_TYPE_KEY not in dict(settings.adapter_rows)
+    # 未在受控配置行中的通用入口也 fail-closed（无 pending 回退；生产目录会把
+    # 通用兼容定义注册进 adapter_versions 并精确解析，见下方专用测试）
+    with pytest.raises(ConfigurationError):
+        resolver.resolve(product_type_key=PENDING_PRODUCT_TYPE_KEY,
+                         has_media=False)
     text_only = build_settings(capabilities=("text",))
     resolver_text = ConfiguredIntakeGenerationResolver(text_only)
     with pytest.raises(ConfigurationError):
         resolver_text.resolve(product_type_key=PT_KEY, has_media=True)
-    # 保留 token 也受同一 vision 能力门禁（不会绕过 Profile 约束）
+    # 同一 vision 能力门禁对通用 token 也生效（在 resolve 前先判未配置）
     with pytest.raises(ConfigurationError):
         resolver_text.resolve(product_type_key=PENDING_PRODUCT_TYPE_KEY,
                               has_media=True)
@@ -895,16 +890,10 @@ def test_build_bundle_full_protocol_and_zero_side_effects(tmp_path) -> None:
                       IntakeUploadAdapter)
     provider = bundle.generation_start._workflow._ai_service._provider
     assert isinstance(provider, OpenAICompatibleProvider)
-    # 受控选项 = 配置行 + 通用待补适配器保留入口；不泄漏受控类型 adapter_version 之外的内部值
+    # 受控选项 = 配置行精确解析（不再追加任何 pending 阻断项）
     options = bundle.product_types.list_product_types()
-    assert [o.product_type_key for o in options] == [
-        PT_KEY, PENDING_PRODUCT_TYPE_KEY]
+    assert [o.product_type_key for o in options] == [PT_KEY]
     assert options[0].adapter_version == ADAPTER_VERSION
-    assert options[-1].adapter_version == PENDING_ADAPTER_VERSION
-    assert options[-1].label_es == PENDING_PRODUCT_TYPE_LABEL_ES
-    # 保留 token 不是已登记 Product Type（不伪装）
-    assert stack.registry.get(
-        PENDING_PRODUCT_TYPE_KEY, PENDING_ADAPTER_VERSION) is None
 
     # 配置违约 fail-closed：类型不在 Registry / 空配置 / 非 Registry 目录
     with pytest.raises(ConfigurationError):
@@ -1292,184 +1281,302 @@ def test_maintenance_read_only_blocks_apply_and_ai_failure_keeps_proposal(
     assert len(stack.transport.calls) == calls_before + 1  # 恰一次调用；无重试
 
 
-def test_reserved_pending_token_option_resolver_and_registry_gate(tmp_path) -> None:
-    """最小覆盖保留入口四点中的三点（写入门禁另见上面端到端反例）：
-
-    1) 组合 ``product_types`` 列表包含保留选项，且真实 rows 不变；
-    2) ``ConfiguredIntakeGenerationResolver`` 对该 token 可 resolve（同一
-       profile/prompt + 临时 adapter_version）；
-    3) Registry 精确校验仍返回 ``product_type_not_registered``（待补适配器）。
-    4) submission/apply 在该错误下不写 Product：见
-       ``test_pending_reserved_type_draft_persists_and_apply_is_blocked``。
-    """
-    # 组合选项：受控配置类型 + 保留入口；真实 rows 与 registry 不变
-    stack = Stack(tmp_path)
-    bundle = stack.build()
-    options = bundle.product_types.list_product_types()
-    keys = [o.product_type_key for o in options]
-    assert PENDING_PRODUCT_TYPE_KEY in keys
-    assert [key for key in keys if key != PENDING_PRODUCT_TYPE_KEY] == [PT_KEY]
-    assert build_settings().adapter_rows == ((PT_KEY, ADAPTER_VERSION),)
-    assert stack.registry.get(PENDING_PRODUCT_TYPE_KEY,
-                              PENDING_ADAPTER_VERSION) is None
-
-    # resolver：保留 token 可 resolve；未配置的真实类型仍 fail-closed
-    settings = build_settings()
-    resolver = ConfiguredIntakeGenerationResolver(settings)
-    config = resolver.resolve(product_type_key=PENDING_PRODUCT_TYPE_KEY,
-                              has_media=False)
-    assert config.adapter_version == PENDING_ADAPTER_VERSION
-    assert config.profile == settings.profile
-    assert config.prompt == settings.prompt
-    with pytest.raises(ConfigurationError):
-        resolver.resolve(product_type_key="no_such_type", has_media=False)
-
-    # Registry 精确校验：保留 token 未登记 → product_type_not_registered
-    adapter = IntakeProposalValidationAdapter(product_types=stack.registry)
-    session = _review_session_state(
-        "isn-pending-min-0001", _manifest_bytes(media=[]),
-        proposal=_review_proposal(
-            product_type_key=PENDING_PRODUCT_TYPE_KEY,
-            adapter_version=PENDING_ADAPTER_VERSION))
-    assert adapter.validate(session).errors == (
-        "product_type_not_registered",)
+# ---------------------------------------------------------------------------
+# 5B. 通用兼容 Product Type Adapter（历史类目 + ai-unclassified）
+# ---------------------------------------------------------------------------
 
 
-def test_pending_reserved_type_draft_persists_and_apply_is_blocked(tmp_path) -> None:
-    """通用「AI 新类目（待补适配器）」保留 token：写启用下仍不能入库。
+def _generic_catalog() -> ProductTypeRegistry:
+    """运行时目录 = 正式内置定义 + 历史类目/通用入口的通用兼容定义。"""
+    from commerce_ops.cli.intake_settings import load_intake_product_types
 
-    证明四件事：(1) 保留 token 可走既有生成链路并**持久化 REVIEW 草稿**（前端可
-    回看/编辑），不写正式 Product；(2) 确定性校验把 ``product_type_not_registered``
-    写进 diagnostics（前端映射为「待补适配器」）；(3) 即使未先显式校验
-    （``proposal.errors`` 为空），Apply 也在 compile 的 Registry 精确命中处阻断；
-    (4) 校验后 Apply 以 ``proposal_has_errors`` 阻断；两条路径都零正式写入。
-    """
-    stack = Stack(tmp_path, enable_writes=True)
-    bundle = stack.build()
-    actor = "bob"
-    capabilities = ["read", "product.write", "pricing.write", "ai.invoke",
-                    "channel.sync"]
+    return load_intake_product_types()
 
-    def ctx(request_id: str) -> ExecutionContext:
-        return ExecutionContext(
-            actor=actor, source=Source.WEB, capabilities=capabilities,
-            request_id=request_id, idempotency_key=request_id)
 
-    from commerce_ops.application.intake.workflow_upload import (
-        CreateIntakeCommand,
+def _generic_settings() -> IntakeGenerationSettings:
+    """以运行时目录的权威派生行构造受控生成配置（含通用类目行）。"""
+    from commerce_ops.cli.intake_settings import (
+        INTAKE_PRODUCTION_PROMPT,
+        derive_intake_adapter_rows,
     )
 
-    session_id = derive_intake_token("session", actor=actor,
-                                     idempotency_key="req-pending-0001")
-    bundle.create.create(CreateIntakeCommand(
-        session_id=session_id,
-        natural_language="Producto nuevo sin categoria registrada.",
-        uploads=(),
-        context=ctx("req-pending-0001"),
-    ))
-    # 通用入口出现在受控选项，但**不**是已登记 Product Type
-    options = bundle.product_types.list_product_types()
-    assert PENDING_PRODUCT_TYPE_KEY in [o.product_type_key for o in options]
-    assert stack.registry.get(PENDING_PRODUCT_TYPE_KEY,
-                              PENDING_ADAPTER_VERSION) is None
+    registry = _generic_catalog()
+    return IntakeGenerationSettings(
+        profile_key="intake_proposal_generic",
+        provider_kind="openai_compatible",
+        base_url=REMOTE_BASE_URL,
+        model=MODEL,
+        capabilities=("text", "vision"),
+        credential_ref=CREDENTIAL_REF,
+        prompt=INTAKE_PRODUCTION_PROMPT,
+        adapter_versions=dict(derive_intake_adapter_rows(registry)),
+    )
 
-    start = bundle.generation_start.start(StartGenerationCommand(
-        session_id=session_id,
-        expected_version=0,
-        context=ctx("req-pending-0002"),
-        run_id=derive_intake_token("ai-run", actor=actor,
-                                   idempotency_key="req-pending-0002"),
-        product_type_key=PENDING_PRODUCT_TYPE_KEY,
-    ))
-    assert start.adapter_version == PENDING_ADAPTER_VERSION
-    assert start.running_session.status is IntakeSessionStatus.AI_RUNNING
 
-    stack.transport.proposal_doc = {
-        "name_es": "Producto nuevo",
-        "product_key_candidate": "producto-nuevo",
-        "product_type_candidate": "categoria_generica_cocina",
-        "product_type_candidate_label_es": "Categoría genérica",
-        "product_fields": [{
-            "field_key": "marca",
-            "value": {"state": "value",
-                      "value": {"locale": "es-CL", "value": "Nike"}},
-            "label_zh": "品牌", "explanation_zh": "来源描述。",
-            "confidence": "high", "evidence": [], "warning_codes": []},
-            {
-            "field_key": "material",
-            "value": {"state": "value",
-                      "value": {"locale": "es-CL",
-                                "value": "Microfibra"}},
-            "label_zh": "材质", "explanation_zh": "来源描述。",
-            "confidence": "high", "evidence": [], "warning_codes": []}],
+def _generic_text_field(key: str, value: str, label_zh: str) -> dict[str, object]:
+    return {
+        "field_key": key,
+        "value": {"state": "value",
+                  "value": {"locale": "es-CL", "value": value}},
+        "label_zh": label_zh,
+        "explanation_zh": "来源描述。",
+        "confidence": "high",
+        "evidence": [],
+        "warning_codes": [],
+    }
+
+
+def _generic_proposal_doc(media: list[dict[str, object]]) -> dict[str, object]:
+    """通用类目脚本化 Proposal：只给部分事实（触发 generic_missing_facts）。"""
+    hero = media[0]["media_id"]
+    detail = media[1]["media_id"]
+    return {
+        "name_es": "Alfombra de entrada",
+        "product_key_candidate": "alfombra-entrada",
+        "product_type_candidate": "alfombras",
+        "product_type_candidate_label_es": "Alfombra de entrada",
+        "product_fields": [
+            _generic_text_field("categoria", "Alfombra de entrada", "类别"),
+            _generic_text_field("material_visual", "Microfibra",
+                                "视觉材质/纹理"),
+            _generic_text_field("informacion_desconocida",
+                                "medidas: faltante", "未知信息"),
+        ],
         "styles": [{
-            "style_id": "st_1", "name_es": "Único", "fields": [],
+            "style_id": "st_1",
+            "name_es": "Único",
+            "fields": [],
             "variants": [{
-                "variant_id": "va_1", "review_name": "Rojo / M",
-                "color": {"code": "rojo", "label_es": "Rojo"},
-                "size": {"code": "m", "label_es": "M"},
-                "fields": [{
-                    "field_key": "nivel_compresion",
-                    "value": {"state": "value",
-                              "value": {"kind": "enum", "code": "media",
-                                        "label_es": {"locale": "es-CL",
-                                                     "value": "Media"}}},
-                    "label_zh": "压缩等级", "explanation_zh": "来源描述。",
-                    "confidence": "high", "evidence": [],
-                    "warning_codes": []}],
-                "hero_media_ids": [], "detail_media_ids": []}],
+                "variant_id": "va_1",
+                "review_name": "Único",
+                "fields": [],
+                "hero_media_ids": [hero],
+                "detail_media_ids": [detail],
+            }],
         }],
         "unused_media_ids": [],
     }
-    reviewed = bundle.generation_complete.complete(
-        job=start, context=ctx("req-pending-0002"))
 
-    # (1) 可继续处理的临时草稿：REVIEW 且已持久化，标记为待补适配器；
-    # 通用候选 + 基础事实（product_fields）一并持久化，可回看/编辑
-    assert reviewed.status is IntakeSessionStatus.REVIEW
-    assert reviewed.proposal is not None
-    assert reviewed.proposal.product_type_key == PENDING_PRODUCT_TYPE_KEY
-    assert reviewed.proposal.adapter_version == PENDING_ADAPTER_VERSION
-    assert reviewed.proposal.product_type_candidate == \
-        "categoria_generica_cocina"
-    assert reviewed.proposal.product_type_candidate_label_es == \
-        "Categoría genérica"
-    assert {field.field_key
-            for field in reviewed.proposal.product_fields} == {
-        "marca", "material"}
-    persisted = _session(stack.runtime.database, session_id)
-    assert persisted.status is IntakeSessionStatus.REVIEW
-    assert persisted.proposal.product_type_candidate == \
-        "categoria_generica_cocina"
-    assert [field.field_key for field in persisted.proposal.product_fields] == [
-        "marca", "material"]
 
-    # (3) 未先走显式校验（proposal.errors 为空）：Apply 仍在 compile 阻断
-    with pytest.raises(InvalidArgumentError) as unvalidated:
-        bundle.submission.execute(
-            _submission_command(reviewed, "req-pending-apply-0"))
-    assert unvalidated.value.details["reason"] == "product_type_not_registered"
+def _review_generic_proposal(
+    *,
+    product_type_key: str = "alfombras",
+    fact_keys: tuple[str, ...] = ("categoria",),
+) -> object:
+    """内存通用审核稿（无维度变体；仅声明给定事实 key）。"""
+    from commerce_ops.application.intake import (
+        Confidence,
+        DraftStyle,
+        DraftVariant,
+        ProposalDraft,
+        ProposalField,
+    )
+    from commerce_ops.application.intake.generic_adapter import (
+        GENERIC_ADAPTER_VERSION,
+    )
 
-    # (2) 确定性校验：diagnostics 含待补适配器码（前端展示提示），
-    # 且 review copy/rebuild（refresh_validation）不得丢掉候选与基础字段
-    validated = bundle.validation.execute(session_id, reviewed.version,
-                                          ctx("req-pending-0003"))
-    assert "product_type_not_registered" in validated.proposal.errors
-    assert validated.proposal.product_type_candidate == \
-        "categoria_generica_cocina"
-    assert validated.proposal.product_type_candidate_label_es == \
-        "Categoría genérica"
-    assert [field.field_key for field in validated.proposal.product_fields] == [
-        "marca", "material"]
+    def pfield(key: str) -> ProposalField:
+        text = _canon({"state": "value",
+                       "value": {"locale": "es-CL", "value": "Hecho " + key}})
+        return ProposalField(
+            field_key=key, value_json=text, original_ai_value_json=text,
+            label_zh="字段", explanation_zh="说明", confidence=Confidence.HIGH,
+            evidence=(), manually_edited=False)
 
-    # (4) 校验后 Apply 以 errors 门禁阻断；两条路径都零正式写入
-    with pytest.raises(InvalidStateError) as blocked:
-        bundle.submission.execute(
-            _submission_command(validated, "req-pending-apply-1"))
-    assert blocked.value.details["reason"] == "proposal_has_errors"
-    for table in ("mutation_journal", "product_revisions",
-                  "sku_product_allocations"):
-        assert _count(stack.runtime.database, table) == 0
+    variant = DraftVariant(
+        variant_id="va_1", review_name="Único", fields=(),
+        hero_media_ids=("m_aaa",), detail_media_ids=("m_bbb",))
+    return ProposalDraft(
+        ai_run_id="run_1", product_type_key=product_type_key,
+        adapter_version=GENERIC_ADAPTER_VERSION,
+        product_key_candidate="alfombra-entrada", name_es="Alfombra de entrada",
+        product_fields=tuple(pfield(key) for key in fact_keys),
+        styles=(DraftStyle(style_id="st_1", name_es="Único",
+                           variants=(variant,)),),
+        unused_media_ids=(), warnings=(), errors=(), generated_at=NOW)
+
+
+def test_generic_catalog_resolver_options_and_validation_warning(tmp_path) -> None:
+    """通用兼容类目：options/resolver/validation 全部精确解析且只给 warning。
+
+    - 组合选项 = 受控配置行（正式 + 通用），**不**再追加 pending 阻断项；
+    - ``ConfiguredIntakeGenerationResolver`` 对 ``ai-unclassified`` 与历史类目
+      都精确解析到通用 adapter 版本；未知类型仍 fail-closed；
+    - 通用类目缺失事实只产出 ``generic_missing_facts`` warning，绝不产生
+      ``product_type_not_registered`` 或其它阻断 error。
+    """
+    from commerce_ops.application.intake.category_catalog import (
+        INTAKE_CATEGORY_CATALOG,
+    )
+    from commerce_ops.application.intake.generic_adapter import (
+        GENERIC_ADAPTER_VERSION,
+        GENERIC_FACT_FIELD_KEYS,
+        GENERIC_MISSING_FACTS_WARNING,
+    )
+
+    stack = Stack(tmp_path)
+    registry = _generic_catalog()
+    settings = _generic_settings()
+    bundle = build_intake_api_services(
+        stack.runtime, product_types=registry,
+        generation_settings=settings, transport=stack.transport)
+
+    options = bundle.product_types.list_product_types()
+    by_key = {o.product_type_key: o for o in options}
+    assert list(by_key) == [key for key, _ in settings.adapter_rows]
+    for hint in INTAKE_CATEGORY_CATALOG:
+        assert hint.key in by_key, hint.key
+    assert PENDING_PRODUCT_TYPE_KEY in by_key
+    assert by_key[PENDING_PRODUCT_TYPE_KEY].adapter_version == \
+        GENERIC_ADAPTER_VERSION
+    for key, version in settings.adapter_rows:
+        assert registry.get(key, version) is not None
+        assert by_key[key].adapter_version == version
+
+    resolver = ConfiguredIntakeGenerationResolver(settings)
+    for key in (PENDING_PRODUCT_TYPE_KEY, "alfombras", "poncho",
+                "boys_briefs"):
+        resolved = resolver.resolve(product_type_key=key, has_media=False)
+        assert resolved.adapter_version == GENERIC_ADAPTER_VERSION
+        assert resolved.profile == settings.profile
+        assert resolved.prompt == settings.prompt
+    with pytest.raises(ConfigurationError):
+        resolver.resolve(product_type_key="no_such_type", has_media=False)
+
+    adapter = IntakeProposalValidationAdapter(product_types=registry)
+    session = _review_session_state(
+        "isn-generic-min-0001", _manifest_bytes(media=[]),
+        proposal=_review_generic_proposal(fact_keys=("categoria",)))
+    findings = adapter.validate(session)
+    assert findings.errors == ()
+    assert findings.warnings == (GENERIC_MISSING_FACTS_WARNING,)
+
+    # 全部事实补齐 → 不再有缺失 warning，仍无 error。
+    full = adapter.validate(_review_session_state(
+        "isn-generic-min-0002", _manifest_bytes(media=[]),
+        proposal=_review_generic_proposal(
+            fact_keys=GENERIC_FACT_FIELD_KEYS)))
+    assert full.errors == ()
+    assert full.warnings == ()
+
+    # 真正未登记的类型仍以 product_type_not_registered 阻断（防御不变）。
+    unregistered = adapter.validate(_review_session_state(
+        "isn-generic-min-0003", _manifest_bytes(media=[]),
+        proposal=_review_generic_proposal(
+            product_type_key="no_such_type")))
+    assert unregistered.errors == ("product_type_not_registered",)
+
+
+@pytest.mark.parametrize(
+    "product_type_key", ["alfombras", PENDING_PRODUCT_TYPE_KEY])
+def test_generic_category_draft_persists_validates_and_applies(
+    tmp_path, product_type_key: str,
+) -> None:
+    """历史类目 / ai-unclassified 经通用兼容 Adapter 生成→校验→Apply 全链路成功。
+
+    - AI start 使用通用类目 key，Resolver 精确解析到通用 adapter 版本；
+    - REVIEW 草稿持久化通用事实字段；
+    - 校验只给 ``generic_missing_facts`` warning（errors 为空）；
+    - Apply 在 ``warnings_confirmed`` 后真实落地（不再被
+      ``product_type_not_registered`` 阻断）。
+    """
+    from commerce_ops.cli.intake_settings import derive_intake_adapter_rows
+    from commerce_ops.application.intake.generic_adapter import (
+        GENERIC_ADAPTER_VERSION,
+        GENERIC_MISSING_FACTS_WARNING,
+    )
+
+    stack = Stack(tmp_path, enable_writes=True)
+    registry = _generic_catalog()
+    bundle = build_intake_api_services(
+        stack.runtime, product_types=registry,
+        generation_settings=_generic_settings(), transport=stack.transport)
+
+    def dynamic_proposal(payload: dict[str, object]) -> dict[str, object]:
+        return _generic_proposal_doc(_context_media(payload))
+
+    original_post = stack.transport.post_json
+
+    def posting(url, headers, payload_bytes, timeout_seconds):
+        payload = json.loads(payload_bytes)
+        stack.transport.proposal_doc = dynamic_proposal(payload)
+        return original_post(url, headers, payload_bytes, timeout_seconds)
+
+    stack.transport.post_json = posting  # type: ignore[method-assign]
+
+    app = _app_for(bundle, product_catalog=stack.runtime.product_catalog_query)
+    client = _client(app)
+
+    png = _png(color=(120, 80, 40))
+    png_detail = _png(color=(40, 80, 120))
+    create_headers = _write_headers(app, idem="req-gen-create-0001")
+    response = client.post(
+        "/api/v1/intake/sessions",
+        headers=create_headers,
+        data={"description":
+              "Alfombra de entrada de microfibra, medidas no informadas."},
+        files=[
+            ("files", ("alfombra.png", png, "image/png")),
+            ("files", ("detalle.png", png_detail, "image/png")),
+        ],
+    )
+    assert response.status_code == 200, response.text
+    created = response.json()["data"]
+    session_id = created["session_id"]
+    assert created["status"] == "created"
+
+    draft = _get_json(client, f"/api/v1/intake/sessions/{session_id}")
+    # 受控选项与目录均为通用适配器：历史类目标记为已有 Adapter；
+    # ai-unclassified 选项文案明确为通用适配器（不得再出现待补暗示）。
+    by_key = {o["product_type_key"]: o for o in draft["product_types"]}
+    assert by_key[product_type_key]["label_es"]
+    assert "待补" not in by_key[product_type_key]["label_es"]
+    if product_type_key == PENDING_PRODUCT_TYPE_KEY:
+        assert "genérico" in by_key[product_type_key]["label_es"]
+    else:
+        catalog_row = next(
+            row for row in draft["category_catalog"]
+            if row["key"] == product_type_key)
+        assert catalog_row["adapter_available"] is True
+
+    start = _post_json(
+        client,
+        f"/api/v1/intake/sessions/{session_id}/ai-runs",
+        {"expected_version": draft["version"],
+         "product_type_key": product_type_key},
+        _write_headers(app, idem="req-gen-ai-0001"),
+    )
+    assert start["status"] == "ai_running"
+    reviewed = _poll_until(client, session_id, "review")
+    assert reviewed["proposal"] is not None
+    assert reviewed["proposal"]["product_type_key"] == product_type_key
+    assert reviewed["proposal"]["adapter_version"] == GENERIC_ADAPTER_VERSION
+    assert reviewed["ai"]["status"] == "success"
+
+    validated = _post_json(
+        client,
+        f"/api/v1/intake/sessions/{session_id}/validate",
+        {"expected_version": reviewed["version"]},
+        _write_headers(app, idem="req-gen-validate-0001"),
+    )
+    assert validated["diagnostics"]["errors"] == []
+    assert GENERIC_MISSING_FACTS_WARNING in validated["diagnostics"]["warnings"]
+
+    applied = _post_json(
+        client,
+        f"/api/v1/intake/sessions/{session_id}/apply",
+        {"expected_version": validated["version"],
+         "warnings_confirmed": True},
+        _write_headers(app, idem="req-gen-apply-0001"),
+    )
+    assert applied["status"] == "applied"
+    assert applied["product_key"] == "alfombra-entrada"
+    assert_single_durable_apply(stack.runtime.database)
+    stored = _session(stack.runtime.database, session_id)
+    assert stored is not None
+    assert stored.status is IntakeSessionStatus.APPLIED
+    assert stored.product_key == "alfombra-entrada"
+    assert derive_intake_adapter_rows(registry)  # 受控行可重复派生（确定性）
 
 
 def test_bundle_groups_inject_into_runtime_web_dependencies(tmp_path) -> None:
@@ -1569,25 +1676,30 @@ def test_default_bundle_real_object_graph_from_production_settings(tmp_path) -> 
     from commerce_ops.infrastructure.sqlite import SQLiteIntakeSessionRepository
 
     assert isinstance(bundle.create._sessions, SQLiteIntakeSessionRepository)
-    # 受控选项 = 内置目录确定性派生行 + 通用待补适配器保留入口
+    # 受控选项 = 运行时目录确定性派生行（正式内置 + 通用兼容；无额外 pending 项）
+    from commerce_ops.application.intake.generic_adapter import (
+        GENERIC_ADAPTER_VERSION,
+    )
+
     options = bundle.product_types.list_product_types()
     assert [o.product_type_key for o in options] == [
         *(key for key, _ in production.adapter_rows),
-        PENDING_PRODUCT_TYPE_KEY,
     ]
     assert [o.adapter_version for o in options] == [
         *(version for _, version in production.adapter_rows),
-        PENDING_ADAPTER_VERSION,
     ]
     for option, (key, version) in zip(options, production.adapter_rows):
         definition = production.product_types.get(key, version)
         assert option.label_es == getattr(getattr(definition, "name_es", None),
                                           "value", None)
-    assert options[-1].label_es == PENDING_PRODUCT_TYPE_LABEL_ES
-    # 保留 token 不进内置 registry / adapter_rows
-    assert PENDING_PRODUCT_TYPE_KEY not in dict(production.adapter_rows)
+    # 通用入口已作为普通受控行注册进 registry（不再是 pending 阻断项）
+    by_key = {o.product_type_key: o for o in options}
+    assert by_key[PENDING_PRODUCT_TYPE_KEY].adapter_version == \
+        GENERIC_ADAPTER_VERSION
     assert production.product_types.get(
-        PENDING_PRODUCT_TYPE_KEY, PENDING_ADAPTER_VERSION) is None
+        PENDING_PRODUCT_TYPE_KEY, GENERIC_ADAPTER_VERSION) is not None
+    assert dict(production.adapter_rows)[PENDING_PRODUCT_TYPE_KEY] == \
+        GENERIC_ADAPTER_VERSION
     # 类型不匹配的设置对象 → 稳定 dependency_invalid（不静默接受任意配置）
     with pytest.raises(ConfigurationError):
         intake_composition.build_default_intake_api_services(  # type: ignore[arg-type]

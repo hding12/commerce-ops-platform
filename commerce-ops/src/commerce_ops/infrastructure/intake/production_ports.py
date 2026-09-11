@@ -127,6 +127,11 @@ from commerce_ops.application.intake.compile import (
     StyleIdentity,
     VariantIdentity,
 )
+from commerce_ops.application.intake.generic_adapter import (
+    GENERIC_FACT_GROUPS,
+    GENERIC_MISSING_FACTS_WARNING,
+    is_generic_product_type,
+)
 from commerce_ops.application.intake.workflow_generation import (
     IntakeGenerationConfig,
 )
@@ -184,6 +189,7 @@ __all__ = [
     "PENDING_ADAPTER_VERSION",
     "PENDING_PRODUCT_TYPE_LABEL_ES",
     "ISSUE_PRODUCT_TYPE_NOT_REGISTERED",
+    "ISSUE_GENERIC_MISSING_FACTS",
     "ISSUE_UNKNOWN_FIELD",
     "ISSUE_MISSING_SCOPE_POLICY",
     "ISSUE_STATE_NOT_ALLOWED",
@@ -218,6 +224,8 @@ REASON_KEY_EXHAUSTED: Final[str] = "product_key_exhausted"
 ISSUE_PRODUCT_TYPE_NOT_REGISTERED: Final[str] = "product_type_not_registered"
 #: 声明了 Definition 未定义的字段（含试图携带 Definition 外的任何决定性字段）。
 ISSUE_UNKNOWN_FIELD: Final[str] = "unknown_field"
+#: 通用兼容类目仍有商品事实字段缺失（只是 warning，不阻断 Apply）。
+ISSUE_GENERIC_MISSING_FACTS: Final[str] = GENERIC_MISSING_FACTS_WARNING
 #: 字段在 Definition 定义但未声明于所在实体作用域。
 ISSUE_MISSING_SCOPE_POLICY: Final[str] = "missing_scope_policy"
 #: 字段文档 state 不被该作用域策略允许。
@@ -408,7 +416,8 @@ class IntakeProposalValidationAdapter:
     - Proposal 缺失 → 空 findings（校验服务自身已做状态门禁，本适配器不复制
       状态机）；
     - ``(product_type_key, adapter_version)`` 无**精确** Definition → 单一
-      ``product_type_not_registered`` error（不自动回退其它版本）；
+      ``product_type_not_registered`` error（不自动回退其它版本）——正式内置
+      定义与通用兼容定义都在运行时 Registry 中，只有真正未登记的组合才命中；
     - 字段声明面（与 ``ProductValidator._check_declarations`` 同一判定语义与
       问题码，只读 Definition）：容器内字段 key 未在 Definition 定义 →
       ``unknown_field``；字段有 Definition 但无该作用域策略 →
@@ -426,6 +435,10 @@ class IntakeProposalValidationAdapter:
       问题码）：Definition 要求该维度（REQUIRED）但 Variant 未带维度 →
       ``dimension_required``；Definition 不使用该维度（NOT_USED）但 Variant 带
       了维度 → ``dimension_not_allowed``；
+    - **通用兼容类目缺失事实**：Definition 为本模块识别的通用兼容类型时，按
+      ``GENERIC_FACT_GROUPS``（canonical key + 兼容别名）统计未以 VALUE 声明的
+      商品事实分组；存在缺失则产出单一 ``generic_missing_facts`` **warning**
+      （缺失允许 UNSET、绝不阻断 Apply）；
     - 必填字段继承解析 / 正式身份 / 媒体字节事实 / SKU / 跨实体唯一性等需要
       Apply 期正式事实的内容**不猜测**、不产生 findings，全部留给既有
       ``compile`` + ``ProductValidator`` 权威校验（review 期无假通过/假阻断）。
@@ -461,9 +474,28 @@ class IntakeProposalValidationAdapter:
             return ValidationFindings(
                 errors=(ISSUE_PRODUCT_TYPE_NOT_REGISTERED,))
         codes: list[str] = []
+        supplied_facts: set[str] = set()
         for container in _iter_containers(proposal):
             self._check_container(container, definition, codes)
-        return ValidationFindings(errors=tuple(codes))
+            supplied_facts.update(
+                field.field_key
+                for field in container.fields
+                if self._is_value_document(field)
+            )
+        warnings: tuple[str, ...] = ()
+        if is_generic_product_type(definition):
+            missing = tuple(
+                group[0] for group in GENERIC_FACT_GROUPS
+                if not any(key in supplied_facts for key in group)
+            )
+            if missing:
+                warnings = (ISSUE_GENERIC_MISSING_FACTS,)
+        return ValidationFindings(errors=tuple(codes), warnings=warnings)
+
+    def _is_value_document(self, field: ProposalField) -> bool:
+        """字段文档是否为可确定解码的 ``state == value`` 声明。"""
+        doc = self._decode_document(field.value_json)
+        return doc is not None and doc.get("state") == FieldState.VALUE.value
 
     # ------------------------------------------------------------ 内部
 
@@ -1222,11 +1254,12 @@ class ConfiguredIntakeGenerationResolver:
     稳定 ``InvalidArgumentError``，reason ``dependency_invalid``）。每次
     ``resolve`` 返回冻结 ``IntakeGenerationConfig``：
 
-    - ``product_type_key`` 未在配置声明 → 稳定 ``ConfigurationError``
-      （reason ``product_type_unconfigured``；不回显 key）——唯一例外是通用保留
-      token ``PENDING_PRODUCT_TYPE_KEY``：它不是真实品类（不进入配置行/registry），
-      但返回同一 profile/prompt 与临时 ``PENDING_ADAPTER_VERSION``，以便先生成
-      可持久化的临时审核草稿；Registry 无此组合，校验/Apply 仍阻断。
+    - ``product_type_key`` 未在配置声明的受控 adapter 行中 → 稳定
+      ``ConfigurationError``（reason ``product_type_unconfigured``；不回显 key）。
+      历史类目与通用入口 ``ai-unclassified`` 的通用兼容定义已由
+      ``cli.intake_settings.load_intake_product_types`` 注册并进入受控
+      ``adapter_versions``，因此它们与正式类型一样**精确**解析到自己的
+      ``adapter_version``；本层不做任何 pending 回退（未配置就是未配置）。
     - ``has_media=True`` 但 Profile 无 vision 能力 → 稳定
       ``ConfigurationError``（reason ``vision_required``）——在 AI_RUNNING
       持久化之前 fail-closed（Application 层以同一语义兜底）。
@@ -1257,22 +1290,9 @@ class ConfiguredIntakeGenerationResolver:
             raise _invalid("has_media", REASON_DEPENDENCY_INVALID,
                            "has_media must be a boolean")
         adapter_version = self._settings.adapter_version_for(product_type_key)
-        if adapter_version is None \
-                and product_type_key == PENDING_PRODUCT_TYPE_KEY:
-            # 通用未知品类入口：同一 profile/prompt，临时 adapter_version。该组合
-            # 未注册于 ProductTypeRegistry，校验/Apply 继续以
-            # product_type_not_registered 阻断（不伪装成已登记 Product Type）。
-            adapter_version = PENDING_ADAPTER_VERSION
         if adapter_version is None:
-            # 历史类目在 Intake 页面可先被人工确认并重新生成；它们使用
-            # 同一受控 pending 版本，直到对应的正式 V2 Definition 发布。
-            # 仅接受内置目录 token，任意拼写错误仍 fail-closed。
-            from commerce_ops.application.intake.category_catalog import (
-                INTAKE_CATEGORY_CATALOG,
-            )
-            if any(item.key == product_type_key for item in INTAKE_CATEGORY_CATALOG):
-                adapter_version = PENDING_ADAPTER_VERSION
-        if adapter_version is None:
+            # 只接受受控配置行；未配置类型（含拼写错误/未注册的历史类目）
+            # fail-closed，不伪装成已登记 Product Type。
             raise ConfigurationError(
                 "no generation configuration is declared for this product type",
                 details={"reason": REASON_PRODUCT_TYPE_UNCONFIGURED,
