@@ -232,8 +232,9 @@ def _reject_non_finite_constant(_constant: str) -> Any:
 def parse_single_json_object(text: object) -> dict[str, Any]:
     """把模型原始文本解析为单个严格 JSON object。
 
-    失败抛 ``AiResponseFormatError``（reason ∈ 稳定集合）。不尝试剥离 fence、
-    不猜测、不做任何宽容处理；响应保留决策由调用方（AiService）负责。
+    允许模型常见的外围空白和单层 Markdown JSON fence 包裹；除此之外不
+    猜测、不修复、不接受额外自然语言。失败抛 ``AiResponseFormatError``（reason ∈
+    稳定集合）；响应保留决策由调用方（AiService）负责。
     """
     if not isinstance(text, str):
         raise AiResponseFormatError("invalid_json")
@@ -241,18 +242,26 @@ def parse_single_json_object(text: object) -> dict[str, Any]:
     if not stripped:
         raise AiResponseFormatError("empty")
     if stripped.startswith("```"):
-        raise AiResponseFormatError("markdown_fence")
+        lines = stripped.splitlines()
+        opening = lines[0].strip().lower() if lines else ""
+        if opening not in {"```", "```json"} or len(lines) < 3:
+            raise AiResponseFormatError("markdown_fence")
+        if lines[-1].strip() != "```":
+            raise AiResponseFormatError("markdown_fence")
+        stripped = "\n".join(lines[1:-1]).strip()
+        if not stripped or "```" in stripped:
+            raise AiResponseFormatError("markdown_fence")
     decoder = json.JSONDecoder(
         object_pairs_hook=_reject_duplicate_keys,
         parse_constant=_reject_non_finite_constant,
     )
     try:
-        parsed, end = decoder.raw_decode(text)
+        parsed, end = decoder.raw_decode(stripped)
     except _RejectedValue as exc:
         raise AiResponseFormatError(exc.reason) from None
     except ValueError:
         raise AiResponseFormatError("invalid_json") from None
-    remainder = text[end:].strip()
+    remainder = stripped[end:].strip()
     if remainder:
         raise AiResponseFormatError("trailing_content")
     if not isinstance(parsed, dict):

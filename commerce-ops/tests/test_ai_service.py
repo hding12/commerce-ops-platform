@@ -2,7 +2,7 @@
 
 覆盖：AiService 每个 run 恰调用 Provider 一次（成功与失败均不重试）；
 timeout/transport/credential/provider 失败返回明确终态（不产生 Proposal）；
-坏 JSON（markdown fence / 尾随内容 / 重复键 / NaN / 非 object）与 Schema 校验失败
+坏 JSON（额外 fence / 尾随内容 / 重复键 / NaN / 非 object）与 Schema 校验失败
 保留原始响应文本并明确失败；Schema 验证前递归移除 price/cost/stock/inventory/
 publish/publish_decision 等禁止决策字段（大小写/嵌套不可绕过）并记录稳定 warning；
 secret 非泄漏；参数确定性由 provider 层测试覆盖。
@@ -210,11 +210,28 @@ def test_failure_result_to_public_has_no_secret_and_keeps_config() -> None:
 
 
 @pytest.mark.parametrize(
+    "raw",
+    [
+        '\n\n{"title": "x"}\n',
+        '```json\n{"title": "x"}\n```',
+        '```JSON\n{"title": "x"}\n```',
+    ],
+)
+def test_model_json_allows_outer_whitespace_and_single_json_fence(raw: str) -> None:
+    provider = FakeProvider(raw_text=raw)
+    result = _run(_request(), provider=provider)
+    assert result.status is AiRunStatus.SUCCESS
+    assert result.proposal == {"title": "x"}
+
+
+@pytest.mark.parametrize(
     "raw,expected_code",
     [
         ("", "empty_response"),
         ("   ", "empty_response"),
-        ('```json\n{"title": "x"}\n```', "markdown_fence"),
+        ('```python\n{"title": "x"}\n```', "markdown_fence"),
+        ('```json\n{"title": "x"}', "markdown_fence"),
+        ('```json\n{"title": "x"}\n```\n```json\n{}\n```', "markdown_fence"),
         ('{"title": "a"} extra', "trailing_content"),
         ('{"title": "a"} {"title": "b"}', "trailing_content"),
         ('{"a": 1, "a": 2}', "duplicate_key"),

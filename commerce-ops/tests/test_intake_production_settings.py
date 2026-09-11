@@ -322,7 +322,7 @@ def test_resolve_production_settings_happy_path() -> None:
     assert settings.profile.credential_ref == GOOD_ENV[ENV_REF]
     assert settings.profile.prompt_version == s.INTAKE_PROMPT_VERSION
     assert settings.profile.schema_version == s.INTAKE_SCHEMA_VERSION
-    assert settings.profile.parameters == {}
+    assert settings.profile.parameters == s.INTAKE_MODEL_PARAMETERS
     assert settings.prompt == s.INTAKE_PRODUCTION_PROMPT.strip()
     assert settings.adapter_rows == production.adapter_rows
     assert settings.timeout_seconds == s.INTAKE_TIMEOUT_SECONDS

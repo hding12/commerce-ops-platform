@@ -64,6 +64,7 @@ __all__ = [
     "INTAKE_PROMPT_VERSION",
     "INTAKE_SCHEMA_VERSION",
     "INTAKE_TIMEOUT_SECONDS",
+    "INTAKE_MODEL_PARAMETERS",
     "INTAKE_PRODUCTION_PROMPT",
     "REASON_ENV_REQUIRED",
     "REASON_BASE_URL_INVALID",
@@ -111,6 +112,12 @@ INTAKE_SCHEMA_VERSION = "v1"
 # 文本/无图请求使用该值；视觉请求的总上限由 Application 按图片数量按每张
 # 300 秒追加计算，不允许由 Web 请求或环境变量动态放大。
 INTAKE_TIMEOUT_SECONDS = 60.0
+#: 受控模型输出参数。Gemma 4 的结构化商品稿需要足够的输出预算；服务层
+#: 仍会按图片数量限制总耗时，且参数不允许由 Web 请求覆盖。
+INTAKE_MODEL_PARAMETERS: dict[str, object] = {
+    "temperature": 0.2,
+    "max_tokens": 4096,
+}
 
 #: 生产受控 Prompt 正文（代码内常量；绝不从 env/文件读取）。
 #:
@@ -520,6 +527,7 @@ def resolve_intake_production_settings(
         prompt_version=INTAKE_PROMPT_VERSION,
         schema_version=INTAKE_SCHEMA_VERSION,
         timeout_seconds=INTAKE_TIMEOUT_SECONDS,
+        parameters=INTAKE_MODEL_PARAMETERS,
         adapter_versions=dict(rows),
     )
     return IntakeProductionSettings(
