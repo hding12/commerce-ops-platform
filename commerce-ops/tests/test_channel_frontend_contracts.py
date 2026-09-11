@@ -73,6 +73,7 @@ LISTING_IDS = ("channel-listing", "listing-identity", "listing-title", "listing-
 PLAN_IDS = ("listing-plan", "plan-identity", "plan-status", "plan-alert", "plan-notice",
             "plan-wizard", "plan-step-1", "plan-step-2", "plan-step-3", "plan-step-4",
             "plan-account-select", "plan-product-select", "plan-mode-variations",
+            "plan-product-preview",
             "plan-mode-per-sku", "plan-mode-note", "plan-members-body", "plan-hero-select",
             "category-search-input", "category-search-btn", "category-ai-suggest",
             "category-candidates", "category-attributes", "plan-variation-block",
@@ -422,7 +423,7 @@ out.tokens = {
 // ---- 全局商品目录 → 商品下拉选项（S7 商品库修复；只保留合法 token 身份） ----
 out.catalog = (() => {
   const options = m.catalogProductOptions([
-    { product_key: "cal-1", name: "Calza roja", revision_id: "rev-9" },
+    { product_key: "cal-1", name: "Calza roja", revision_id: "rev-9", thumbnail_sha256: "a".repeat(64) },
     { product_key: "sin-nombre", name: "  ", revision_id: "rev-2" },
     null,
     { product_key: "bad key", name: "X", revision_id: "rev-1" },
@@ -433,6 +434,7 @@ out.catalog = (() => {
     keys: options.map((o) => o.product_key).join(","),
     labels: options.map((o) => o.label).join(" | "),
     revisions: options.map((o) => o.revision_id).join(","),
+    thumbnails: options.map((o) => o.thumbnail_url || "").join(" | "),
     empty: m.catalogProductOptions([]).length,
     nullInput: m.catalogProductOptions(null).length,
     notArray: m.catalogProductOptions("cal-1").length,
@@ -1144,6 +1146,8 @@ def test_js_catalog_product_options(facts: dict[str, Any]) -> None:
     assert c["labels"] == "Calza roja（cal-1） | sin-nombre | Polera（sin-rev）"
     # 空名称退化为 product_key；非法 revision_id 归空串（不伪造）；顺序保持目录顺序。
     assert c["revisions"] == "rev-9,rev-2,"
+    assert c["thumbnails"].startswith("/api/v1/products/cal-1/gallery/" + "a" * 64)
+    assert c["thumbnails"].endswith(" |  | ")
     assert c["empty"] == 0 and c["nullInput"] == 0 and c["notArray"] == 0
 
 

@@ -19,7 +19,8 @@
  *       · GET  /api/v1/products/{key}/media-workspace /hero-versions（S4 只读）
  *       · GET  /api/v1/products/catalog                   全局活动商品只读 JSON 列表
  *         （S7 商品库修复；与商品库页面同组注册）——新建计划商品下拉的唯一来源，
- *         与账号详情本地 ``products``（仅该账号已有记录）无关。
+ *         与账号详情本地 ``products``（仅该账号已有记录）无关；目录项会派生受控
+ *         Gallery 缩略图 URL，供入库直达渠道时识别商品。
  *
  * 响应形状（S6-05B 冻结数据合同；S6-05A 据此实现。成功统一 {data:…}；错误由全局
  * 异常处理器返回 {error:{code,message,details}}，动态正文绝不上屏）：
@@ -148,6 +149,7 @@
 export const OPAQUE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
 //: CLP 售价输入：正整数（拒绝 0/小数/负号/空白/非数字）。
 export const POSITIVE_INT_RE = /^[1-9]\d*$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
 
 //: 冻结渠道 API 相对路径构造器（身份均经 encodeURIComponent 的受控相对路径）。
 export const CHANNEL_API = {
@@ -433,10 +435,16 @@ export function catalogProductOptions(items) {
     if (!isOpaqueToken(item.product_key)) continue;
     const name = typeof item.name === "string" ? item.name.trim() : "";
     const revisionId = isOpaqueToken(item.revision_id) ? item.revision_id : "";
+    const thumbnailSha = typeof item.thumbnail_sha256 === "string"
+      && SHA256_RE.test(item.thumbnail_sha256) ? item.thumbnail_sha256 : "";
     out.push({
       product_key: item.product_key,
       name,
       revision_id: revisionId,
+      thumbnail_sha256: thumbnailSha,
+      thumbnail_url: thumbnailSha
+        ? `/api/v1/products/${encodeURIComponent(item.product_key)}/gallery/${thumbnailSha}`
+        : "",
       label: name ? `${name}（${item.product_key}）` : item.product_key,
     });
   }
@@ -2168,6 +2176,7 @@ async function initPlanPage() {
     planView: null,            // ListingPlan.to_public（服务端权威）
     account: null,             // 账号行（总览）
     accounts: [],
+    targetAccountKey: "",      // 新建计划目标账号（与恢复计划保持同一字段）
     accountData: null,         // GET account 视图（含 products；仅账号已有记录聚合）
     catalogItems: [],          // 全局商品目录选项（新建计划商品下拉来源）
     workspace: null,           // S4 media-workspace
@@ -2274,6 +2283,91 @@ async function initPlanPage() {
     }
   }
 
+  function firstWorkspaceThumbnailSha(workspace) {
+    const styles = workspace && Array.isArray(workspace.styles) ? workspace.styles : [];
+    for (const style of styles) {
+      if (style && style.status && style.status !== "active") continue;
+      const variants = style && Array.isArray(style.variants) ? style.variants : [];
+      for (const variant of variants) {
+        if (variant && variant.status && variant.status !== "active") continue;
+        const media = variant && Array.isArray(variant.detail_media)
+          ? variant.detail_media : [];
+        for (const asset of media) {
+          const sha = asset && typeof asset.sha256 === "string" ? asset.sha256 : "";
+          if (SHA256_RE.test(sha)) return sha;
+        }
+      }
+    }
+    return "";
+  }
+
+  function previewItemWithWorkspace(item, workspace) {
+    const productKey = item && isOpaqueToken(item.product_key)
+      ? item.product_key
+      : (workspace && isOpaqueToken(workspace.product_key) ? workspace.product_key : "");
+    if (!productKey) return null;
+    const sha = item && SHA256_RE.test(item.thumbnail_sha256 || "")
+      ? item.thumbnail_sha256 : firstWorkspaceThumbnailSha(workspace);
+    return {
+      ...(item || {}),
+      product_key: productKey,
+      name: (item && item.name) || (workspace && workspace.product_name) || productKey,
+      revision_id: (item && item.revision_id) || (workspace && workspace.revision_id) || "",
+      thumbnail_sha256: sha,
+      thumbnail_url: sha
+        ? `/api/v1/products/${encodeURIComponent(productKey)}/gallery/${sha}` : "",
+    };
+  }
+
+  function paintProductPreview(item, workspace = null) {
+    const host = $("plan-product-preview");
+    if (!host) return;
+    clearNode(host);
+    const preview = previewItemWithWorkspace(item, workspace);
+    if (!preview) {
+      host.hidden = true;
+      return;
+    }
+    host.hidden = false;
+    const image = preview.thumbnail_url
+      ? el("img", { class: "product-preview-image", src: preview.thumbnail_url,
+        alt: preview.name || preview.product_key })
+      : el("span", { class: "product-preview-placeholder", text: "暂无图" });
+    if (image.tagName === "IMG") {
+      image.addEventListener("error", () => {
+        const fallback = el("span", { class: "product-preview-placeholder", text: "暂无图" });
+        image.replaceWith(fallback);
+      }, { once: true });
+    }
+    host.append(image, el("div", { class: "product-preview-copy" }, [
+      el("p", { class: "product-preview-name", text: preview.name || preview.product_key }),
+      el("p", { class: "product-preview-meta", text: `商品 ${preview.product_key} · Revision ${preview.revision_id || "待读取"}` }),
+    ]));
+  }
+
+  function autoFillProductDraft(catalogItem, workspace) {
+    const name = typeof workspace.product_name === "string" && workspace.product_name.trim()
+      ? workspace.product_name.trim()
+      : (catalogItem && catalogItem.name) || "";
+    if (!name) return;
+    const options = skuOptionsOf(workspace);
+    const specs = options.slice(0, 6).map(skuLabelText).filter(Boolean);
+    const titleInput = $("plan-title-input");
+    const descriptionInput = $("plan-description-input");
+    if (titleInput && !titleInput.value.trim()) {
+      titleInput.value = name;
+      state.title = name;
+    }
+    if (descriptionInput && !descriptionInput.value.trim()) {
+      const suffix = specs.length > 0 ? ` Opciones: ${specs.join(", ")}.` : "";
+      const description = `${name}.${suffix}`.slice(0, 20000);
+      descriptionInput.value = description;
+      state.description = description;
+    }
+    const categoryInput = $("category-search-input");
+    if (categoryInput && !categoryInput.value.trim()) categoryInput.value = name;
+  }
+
   // ----- 第 1 步：目标 -----
   async function loadAccounts() {
     const payload = await apiFetch(CHANNEL_API.overview());
@@ -2315,6 +2409,7 @@ async function initPlanPage() {
     state.workspace = null;
     state.options = [];
     state.targetAccount = null;
+    state.targetAccountKey = "";
     state.targetProductKey = "";
     state.targetRevision = "";
     state.productLoaded = false;
@@ -2325,6 +2420,7 @@ async function initPlanPage() {
       return;
     }
     state.targetAccount = state.accounts.find((a) => a.channel_account_key === accountKey) || null;
+    state.targetAccountKey = accountKey;
     state.accountData = requireObject(
       await apiFetch(CHANNEL_API.account(accountKey)), "账号数据",
     );
@@ -2356,6 +2452,8 @@ async function initPlanPage() {
         text: product.label || product.product_key });
       select.append(opt);
     }
+    const current = list.find((p) => p.product_key === select.value);
+    paintProductPreview(current);
   }
 
   async function onProductSelected(productKey) {
@@ -2364,6 +2462,7 @@ async function initPlanPage() {
     const catalogItem = (state.catalogItems || [])
       .find((p) => p.product_key === productKey) || {};
     state.targetProductKey = productKey;
+    paintProductPreview(catalogItem);
     state.productLoaded = false;
     liveStatus(live, "正在载入商品结构与主图版本…");
     try {
@@ -2378,10 +2477,17 @@ async function initPlanPage() {
       //: 目录未带时回退媒体工作区活动 Revision。
       state.targetRevision = catalogItem.revision_id || ws.revision_id || "";
       state.productLoaded = true;
+      // 目录摘要缺少缩略图时，从同一 Product 的工作区首张 detail media
+      // 回补受控 Gallery URL；仍没有媒体则明确显示“暂无图”，不猜测外部地址。
+      paintProductPreview(catalogItem, ws);
+      autoFillProductDraft(catalogItem, ws);
       paintContent();
       setNotice("");
       const hint = $("step-1-target");
       hint.textContent = `目标：${channelZh(account.channel)} 账号 ${account.channel_account_key} · 商品 ${productKey} · 来源 Revision ${state.targetRevision || "（未知）"}`;
+      // 进入渠道页时让现有 AI 类目建议自动跑一次；失败只降级为可手工搜索，
+      // 不阻断草稿编辑或后续确认。
+      if (!state.planView) await requestAiSuggestion({ auto: true });
     } catch (err) {
       state.productLoaded = false;
       setNotice((err && err.message) || "商品数据加载失败", "editor");
@@ -2429,6 +2535,16 @@ async function initPlanPage() {
       return;
     }
     select.disabled = false;
+    // 入库直达新草稿自动挑选首个 READY 主图；优先匹配当前渠道命名，
+    // 仍保留下拉让用户在确认前切换，不把渠道写入提前发生。
+    if (!state.heroRef) {
+      const channel = state.targetAccount && state.targetAccount.channel;
+      const hint = channel === "paris" ? "paris" : channel === "mercado_libre" ? "ml" : "";
+      const preferred = hint
+        ? ready.find((hero) => `${hero.hero_version_id} ${hero.version_name || ""}`.toLowerCase().includes(hint))
+        : null;
+      state.heroRef = (preferred || ready[0]).hero_version_id;
+    }
     select.append(el("option", { value: "", text: "请选择主图版本…" }));
     for (const hero of ready) {
       const label = hero.version_name
@@ -2436,6 +2552,7 @@ async function initPlanPage() {
         : hero.hero_version_id;
       select.append(el("option", { value: hero.hero_version_id, text: label }));
     }
+    select.value = state.heroRef;
   }
 
   function contentIssues() {
@@ -2654,7 +2771,9 @@ async function initPlanPage() {
     syncSelectionsFromContent();
     syncStep3Rows();
     return {
-      channel_account_key: state.targetAccountKey || (state.planView && state.planView.channel_account_key) || "",
+      channel_account_key: state.targetAccountKey
+        || (state.targetAccount && state.targetAccount.channel_account_key)
+        || (state.planView && state.planView.channel_account_key) || "",
       product_key: state.targetProductKey || (state.planView && state.planView.product_key) || "",
       source_revision_id: state.targetRevision || (state.planView && state.planView.source_revision_id) || "",
       listing_mode: state.modeValue || (state.planView && state.planView.listing_mode) || "",
@@ -3212,6 +3331,29 @@ async function initPlanPage() {
       .filter((a) => dims.indexOf(a.attribute_id) === -1);
   }
 
+  function autoFillAttributesFromProduct() {
+    const dimensions = {};
+    for (const option of state.options) {
+      const values = option && option.dimensions && typeof option.dimensions === "object"
+        ? option.dimensions : {};
+      for (const key of ["color", "size"]) {
+        const value = typeof values[key] === "string" ? values[key].trim() : "";
+        if (value && !dimensions[key]) dimensions[key] = value;
+      }
+    }
+    for (const attr of Array.isArray(state.categorySchema) ? state.categorySchema : []) {
+      const id = String(attr.attribute_id || "");
+      const key = id.toLowerCase();
+      const source = key.includes("color") || key.includes("colour")
+        ? dimensions.color
+        : key.includes("size") || key.includes("talla") ? dimensions.size : "";
+      if (!source || state.attributes[id]) continue;
+      const domain = Array.isArray(attr.domain) ? attr.domain : [];
+      const exact = domain.find((value) => String(value).toLowerCase() === source.toLowerCase());
+      state.attributes[id] = exact || (domain.length === 0 ? source : "");
+    }
+  }
+
   //: 一个商品级属性的输入控件（官方值域存在 → 只能选官方值；无值域 → 自由文本）。
   function productInputFor(attr) {
     const id = attr.attribute_id;
@@ -3463,6 +3605,7 @@ async function initPlanPage() {
         `/api/v1/channel/categories/${encodeURIComponent(candidate.category_id)}/attributes?channel_account_key=${encodeURIComponent(accountKey)}`);
       const data = requireObject(payload, "类目属性");
       state.categorySchema = Array.isArray(data.attributes) ? data.attributes : [];
+      autoFillAttributesFromProduct();
       // Schema 已更新：清理不再有效的变体值（同一类目重选时保留仍有效值；不代填）。
       const cleared = reconcileVariationToSchema();
       paintCategoryAttributes(host);
@@ -3495,9 +3638,9 @@ async function initPlanPage() {
     target.focus();
   }
 
-  async function requestAiSuggestion() {
+  async function requestAiSuggestion({ auto = false } = {}) {
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
-    if (!accountKey) { setNotice("请先在第 1 步选择发布账号。", "editor"); return; }
+    if (!accountKey) { setNotice("请先在第 1 步选择发布账号。", "editor"); return false; }
     const current = ($("category-search-input").value || "").trim();
     const body = aiSuggestionBody("category_search_term", { channel_account_key: accountKey, current });
     const host = $("ai-suggestion-host");
@@ -3512,7 +3655,7 @@ async function initPlanPage() {
       clearNode(host);
       if (suggestions.length === 0) {
         host.append(el("p", { class: "state-line muted", text: "暂无可用建议，请稍后重试或手动输入搜索词。" }));
-        return;
+        return false;
       }
       for (const text of suggestions) {
         if (typeof text !== "string" || text.length === 0 || text.length > 200) continue;
@@ -3522,10 +3665,20 @@ async function initPlanPage() {
         ]);
         host.append(row);
       }
-      host.append(el("p", { class: "ai-note", text: "AI 只辅助类目搜索词；正式类目 ID、标题/描述等发布内容、价格、数量与发布决定仍由你完成，不通过 AI。" }));
+      host.append(el("p", { class: "ai-note", text: "AI 已生成类目搜索词；正式类目 ID 仍从官方候选确认，价格/数量与发布决定由你确认。" }));
+      if (auto) {
+        applySuggestion(suggestions[0]);
+        await searchCategories();
+      }
+      return true;
     } catch (err) {
       alertError(alertNode, (err && err.message) || "AI 建议请求失败");
       clearNode(host);
+      // 自动填充路径允许回退到商品名称直搜，避免 AI 暂时不可用时卡死向导。
+      if (auto) {
+        try { await searchCategories(); } catch { /* 固定错误已由 searchCategories 处理 */ }
+      }
+      return false;
     }
   }
 
@@ -3818,9 +3971,8 @@ async function initPlanPage() {
       return;
     }
     const accountSelect = $("plan-account-select");
-    accountSelect.addEventListener("change", async () => {
+    const loadSelectedAccount = async (accountKey) => {
       setNotice("");
-      const accountKey = accountSelect.value;
       if (!accountKey) { populateProductSelect([]); return; }
       try {
         await onAccountSelected(accountKey);
@@ -3833,7 +3985,8 @@ async function initPlanPage() {
       } catch (err) {
         alertError(alertNode, (err && err.message) || "账号数据加载失败");
       }
-    });
+    };
+    accountSelect.addEventListener("change", async () => loadSelectedAccount(accountSelect.value));
     const productSelect = $("plan-product-select");
     productSelect.addEventListener("change", async () => {
       setNotice("");
@@ -3845,7 +3998,15 @@ async function initPlanPage() {
     if (preselectAccount && isOpaqueToken(preselectAccount)
         && state.accounts.some((a) => a.channel_account_key === preselectAccount)) {
       accountSelect.value = preselectAccount;
-      await accountSelect.dispatchEvent(new Event("change"));
+      await loadSelectedAccount(preselectAccount);
+    } else if (preselectProduct && isOpaqueToken(preselectProduct)) {
+      // 入库直达场景：只有一个启用账号时连账号也自动带入；多个账号只保留
+      // 一次账号选择，选中后同样自动锁定商品上下文。
+      const enabled = state.accounts.filter((a) => a.status === "enabled");
+      if (enabled.length === 1) {
+        accountSelect.value = enabled[0].channel_account_key;
+        await loadSelectedAccount(enabled[0].channel_account_key);
+      }
     }
   }
 

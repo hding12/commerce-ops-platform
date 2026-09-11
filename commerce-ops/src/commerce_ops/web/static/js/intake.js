@@ -135,6 +135,12 @@ export function isOpaqueToken(value) {
   return typeof value === "string" && OPAQUE_TOKEN_RE.test(value);
 }
 
+/** 入库成功后的默认下一站：带着已写入的商品进入渠道草稿向导。 */
+export function channelPlanUrl(productKey) {
+  if (!isOpaqueToken(productKey)) return "";
+  return `/channel/plans/new?product_key=${encodeURIComponent(productKey)}`;
+}
+
 //: 最短边不足：width<800 OR height<800（文案「最短边至少 800px」）。
 export function shortEdgeTooSmall(width, height, threshold = MIN_EDGE_PX) {
   const w = Number(width);
@@ -1854,9 +1860,10 @@ function initSessionPage() {
             applyBody(version(), warningCodes.length === 0 || warnInput.checked),
           ),
         });
-        // D1 apply 返回 {session_id,status,product_key,product_url,...}：成功只按
-        // 返回地址跳转。
-        const target = pick(data, "product_url") || pick(data, "location") || pick(data, "url");
+        // D1 apply 返回正式 product_key 后，直接进入渠道草稿向导；保留
+        // product_url 作为没有渠道页面时的兼容回退。
+        const target = channelPlanUrl(pick(data, "product_key"))
+          || pick(data, "product_url") || pick(data, "location") || pick(data, "url");
         if (target) {
           window.location.assign(target);
           return;

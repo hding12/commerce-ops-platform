@@ -107,13 +107,13 @@
             </select>
             <p id="plan-account-hint" class="hint muted">只展示本地启用/停用的渠道账号。</p>
           </div>
-          <div class="field-group">
+          <div class="field-group plan-product-field">
             <label class="field-label" for="plan-product-select">商品</label>
             <select id="plan-product-select" aria-describedby="plan-product-hint">
               <option value="">先选择账号…</option>
             </select>
-            <p id="plan-product-hint" class="hint muted">该账号下有本地记录（Listing / 售价）的商品
-              可新建上架计划。</p>
+            <p id="plan-product-hint" class="hint muted">从入库进入时会自动带入商品；仍可切换为其他正式商品。</p>
+            <div id="plan-product-preview" class="product-preview" aria-live="polite" hidden></div>
           </div>
         </div>
         <p id="step-1-target" class="hint muted"></p>
@@ -123,10 +123,8 @@
       <section id="plan-step-2" class="wizard-pane" data-wizard-pane="2" aria-labelledby="step-2-title" hidden>
         <header class="panel-head">
           <h2 id="step-2-title">第 2 步 · 发布内容</h2>
-          <p class="panel-desc muted">组合方式、SKU 组合、主图版本与商品内容。商品内容为原语言
-            （es-CL）文案；界面为中文。正式类目 ID 只来自官方候选并由你确认；AI 只辅助类目
-            搜索词。标题/描述等发布内容来自正式商品数据或你的编辑，不通过 AI；价格、数量与
-            发布决定同样由你完成。</p>
+          <p class="panel-desc muted">入库商品会自动带入 SKU、主图、标题/描述初稿，并用 AI 生成
+            类目搜索词；正式类目和数值仍由你最后确认或修改，确认后才会发送渠道。</p>
         </header>
 
         <div class="block">
@@ -212,18 +210,18 @@
         </div>
 
         <div class="block">
-          <h3 class="block-title">标题与描述（原语言 es-CL；来自正式商品数据与你的编辑，不通过 AI）</h3>
+          <h3 class="block-title">标题与描述（原语言 es-CL；入库 AI 草稿自动带入）</h3>
           <div class="field-group">
             <label class="field-label" for="plan-title-input">标题</label>
             <input id="plan-title-input" type="text" autocomplete="off" maxlength="500"
                    aria-describedby="plan-title-hint" />
-            <p id="plan-title-hint" class="hint muted">正式商品数据已有标题时作为默认值；内容由你编辑确认。</p>
+            <p id="plan-title-hint" class="hint muted">优先使用入库 AI 草稿/正式商品字段；本页不通过 AI 再次生成，你可直接修改后确认。</p>
           </div>
           <div class="field-group">
             <label class="field-label" for="plan-description-input">描述</label>
             <textarea id="plan-description-input" rows="6" maxlength="20000"
                       aria-describedby="plan-desc-hint"></textarea>
-            <p id="plan-desc-hint" class="hint muted">描述来自正式商品数据或你的编辑；本向导不提供 AI 生成文案。</p>
+            <p id="plan-desc-hint" class="hint muted">优先使用入库 AI 草稿并补齐 SKU 规格；你可直接修改后确认。</p>
           </div>
         </div>
       </section>

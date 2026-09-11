@@ -365,6 +365,8 @@ const out = {
   validateReq: m.validateBody(4),
   applyReq: m.applyBody(5, true),
   applyReqKeys: (() => { const b = m.applyBody(5, false); return has(b, "expected_version") && b.warnings_confirmed === false && !has(b, "version"); })(),
+  channelPlan: m.channelPlanUrl("calza-deportiva"),
+  channelPlanBad: m.channelPlanUrl("bad key"),
   safeTextCode: m.safeErrorText({ error: { code: "forbidden", message: "SECRET body /etc/passwd" } }),
   safeTextUnknown: m.safeErrorText({ error: { code: "weird", message: "leak-text" } }),
   reasonCsrf: m.reasonFromError({ error: { details: { reason: "csrf_missing" } } }),
@@ -547,6 +549,13 @@ def test_intake_js_non_review_writes_use_expected_version(tmp_path: Path) -> Non
     assert facts["validateReq"] == {"expected_version": 4}
     assert facts["applyReq"] == {"expected_version": 5, "warnings_confirmed": True}
     assert facts["applyReqKeys"] is True
+
+
+def test_intake_js_apply_next_step_is_channel_plan(tmp_path: Path) -> None:
+    """Apply 成功后的默认下一站带商品进入渠道草稿，非法身份仍安全回退。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["channelPlan"] == "/channel/plans/new?product_key=calza-deportiva"
+    assert facts["channelPlanBad"] == ""
 
 
 def test_intake_js_review_params_no_invented_ids(tmp_path: Path) -> None:
