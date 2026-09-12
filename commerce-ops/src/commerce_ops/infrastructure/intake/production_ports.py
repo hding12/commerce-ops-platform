@@ -128,8 +128,10 @@ from commerce_ops.application.intake.compile import (
     VariantIdentity,
 )
 from commerce_ops.application.intake.generic_adapter import (
+    GENERIC_ADAPTER_VERSION,
     GENERIC_FACT_GROUPS,
     GENERIC_MISSING_FACTS_WARNING,
+    generic_product_type_keys,
     is_generic_product_type,
 )
 from commerce_ops.application.intake.workflow_generation import (
@@ -732,8 +734,9 @@ REASON_MEDIA_FACT_INVALID: Final[str] = "media_fact_invalid"
 REASON_FEATURE_CODE_UNSAFE: Final[str] = "feature_code_mapping_unsafe"
 #: 无维度变体缺失稳定 draft id 时的稳定错误 reason。
 REASON_VARIANT_ID_UNSAFE: Final[str] = "variant_id_unsafe"
-#: 多命名 Style 提案：正式 style_key/style_code 需人工确认接缝（Web 尚无），
-#: 生产准备一律 fail-closed，绝不自行发明款式代码。
+#: 非通用多命名 Style 提案：正式 style_key/style_code 需人工确认接缝（Web
+#: 尚无），生产准备一律 fail-closed，绝不自行发明款式代码。通用兼容类型
+#: 使用提交准备阶段的确定性 hash 派生（不把模型自由文本直接当作身份）。
 REASON_NAMED_STYLES_UNCONFIRMED: Final[str] = "named_styles_unconfirmed"
 #: product type 没有受控生成配置（adapter_versions 未声明）。
 REASON_PRODUCT_TYPE_UNCONFIGURED: Final[str] = "product_type_unconfigured"
@@ -1385,6 +1388,49 @@ def _feature_code(value: object, *, field: str) -> str | None:
     return mapped
 
 
+def _generic_style_identity(style_id: str) -> tuple[str, str]:
+    """为通用多 Style Proposal 派生稳定的 core style key/code。
+
+    Style 名称是可编辑的展示文本，不能直接作为正式身份；使用 opaque
+    ``style_id`` 的 SHA-256 前缀可保证同一审核稿重放稳定，且不把自然语言
+    或路径字符带入 core/SKU。style_code 维持 5 位上限，碰撞由调用方显式
+    拒绝而不是静默覆盖。
+    """
+    digest = hashlib.sha256(style_id.encode("utf-8")).hexdigest().upper()
+    return f"style-{digest[:16].lower()}", f"S{digest[:4]}"
+
+
+def _qualify_generic_variant_key(
+    base: str,
+    *,
+    style_code: str,
+    variant_id: str,
+    occupied: set[str],
+) -> str:
+    """把通用多 Style 下的 Variant key 做确定性全局去重。
+
+    同一 color/size 在不同 Style 中是合法的可售身份，但 core 要求
+    ``variant_key`` 在整个 Product 内唯一；Style code 作为受控后缀，不改变
+    任何颜色/尺寸事实。极端长度或碰撞均使用 draft id 的哈希后缀，仍无法
+    唯一时 fail-closed。
+    """
+    suffix = style_code
+    candidate = f"{base}-{suffix}"
+    if len(candidate) > 200:
+        candidate = f"{base[:200 - len(suffix) - 1]}-{suffix}"
+    if candidate in occupied:
+        variant_suffix = hashlib.sha256(variant_id.encode("utf-8")).hexdigest()[:12]
+        if len(candidate) > 200 - len(variant_suffix) - 1:
+            candidate = candidate[:200 - len(variant_suffix) - 1]
+        candidate = f"{candidate}-{variant_suffix}"
+    if candidate in occupied or not candidate:
+        raise InvalidStateError(
+            "generic variant identities cannot be made unique",
+            details={"reason": REASON_FEATURE_CODE_UNSAFE},
+        )
+    return candidate
+
+
 class IntakeSubmissionPreparationAdapter:
     """``IntakeSubmissionPreparationPort`` 生产实现（确定性正式身份/媒体事实）。
 
@@ -1396,12 +1442,13 @@ class IntakeSubmissionPreparationAdapter:
       逐字节相等；proposal 结构漂移由既有 Apply 计划哈希/身份核对 fail-closed，
       本层不重复校验内容）。
     - Style/Variant 映射行逐条覆盖 Proposal（缺/多 → 稳定错误）。单 Style 提案
-      → 正式 ``DEFAULT`` style（无 style_code）；**多个命名 Style** 需要受控
-      style_key/style_code 人工确认（Web 尚无此接缝）→ 稳定
-      ``InvalidStateError``（reason ``named_styles_unconfirmed``），绝不自行
-      发明款式代码。variant_key 由确认的维度事实确定性派生（``<color>-<size>``
-      组合，无维度时 ``DEFAULT``）；color/size 特征代码 = 维度当前 code 的
-      大写 ASCII 映射（不安全映射 fail-closed）。
+      → 正式 ``DEFAULT`` style（无 style_code）；通用兼容类型的多个 singleton
+      Style → 使用 opaque draft id 派生稳定 style_key/style_code，保留不同
+      图案的 Style 身份；其它多个命名 Style 仍需受控人工确认，绝不自行发明
+      业务身份。variant_key 由确认的维度事实确定性派生（``<color>-<size>``
+      组合，无维度时 ``DEFAULT``），通用多 Style 再追加受控 style_code 后缀；
+      color/size 特征代码 = 维度当前 code 的大写 ASCII 映射（不安全映射
+      fail-closed）。
     - 媒体事实 = Session manifest 的全部受控媒体（strict 解析；损坏 fail-
       closed），sha256 引用暂存归一化内容；Apply 期以实际 bytes 复核。
     - AI/Web/时钟/随机/存储一律不参与身份派生。
@@ -1470,22 +1517,45 @@ class IntakeSubmissionPreparationAdapter:
     ) -> tuple[tuple[StyleIdentity, ...], tuple[VariantIdentity, ...]]:
         """Proposal → 正式 Style/Variant 映射行（确定性；覆盖不全 fail-closed）。"""
         # AI 常把通用待适配商品的不同图案误拆为 singleton Style。与编译器
-        # 使用相同纯规则折叠后生成单一 DEFAULT Style 的身份计划；真正含多个
-        # Variant、Style 级字段、人工编辑或已登记类型的命名 Style 仍保持门禁。
+        # 使用相同纯规则折叠后生成单一 DEFAULT Style 的身份计划；如果不同
+        # 图案共享 color/size，折叠函数会保留多 Style，此处为通用兼容类型
+        # 派生稳定身份；真正含多个命名 Style 的已登记类型仍保持门禁。
         proposal = collapse_ai_singleton_styles(proposal)
-        if len(proposal.styles) != 1:
+        generic_multi_style = (
+            len(proposal.styles) > 1
+            and proposal.product_type_key in generic_product_type_keys()
+            and proposal.adapter_version in {
+                GENERIC_ADAPTER_VERSION,
+                PENDING_ADAPTER_VERSION,
+            }
+        )
+        if len(proposal.styles) != 1 and not generic_multi_style:
             raise InvalidStateError(
                 "named multi-style proposals need a style-code confirmation "
                 "seam that is not part of the intake review flow",
                 details={"reason": REASON_NAMED_STYLES_UNCONFIRMED},
             )
-        draft_style = proposal.styles[0]
-        style_row = StyleIdentity(
-            draft_style_id=draft_style.style_id,
-            style_id=_derive_identity(
-                "style", mutation_id, draft_style.style_id),
-            style_key=DEFAULT_KEY,
-        )
+        style_rows: list[StyleIdentity] = []
+        style_codes: set[str] = set()
+        for draft_style in proposal.styles:
+            if generic_multi_style:
+                style_key, style_code = _generic_style_identity(
+                    draft_style.style_id)
+                if style_code in style_codes:
+                    raise InvalidStateError(
+                        "generic style identities cannot be made unique",
+                        details={"reason": REASON_FEATURE_CODE_UNSAFE},
+                    )
+                style_codes.add(style_code)
+            else:
+                style_key, style_code = DEFAULT_KEY, None
+            style_rows.append(StyleIdentity(
+                draft_style_id=draft_style.style_id,
+                style_id=_derive_identity(
+                    "style", mutation_id, draft_style.style_id),
+                style_key=style_key,
+                style_code=style_code,
+            ))
         variant_rows: list[VariantIdentity] = []
         # A proposal may contain several variants whose color/size facts are
         # still unknown (for example, visual patterns).  Keep the first
@@ -1494,31 +1564,46 @@ class IntakeSubmissionPreparationAdapter:
         # invent a color/size value merely to make the identity unique.
         default_empty_variant_seen = False
         occupied_variant_keys: set[str] = set()
-        for variant in draft_style.variants:
-            has_dimensions = (
-                _dimension_code(variant, "color") is not None
-                or _dimension_code(variant, "size") is not None
-            )
-            variant_key = _variant_key(
-                variant,
-                default_for_empty=not default_empty_variant_seen,
-                occupied_keys=occupied_variant_keys,
-            )
-            if not has_dimensions:
-                default_empty_variant_seen = True
-            occupied_variant_keys.add(variant_key)
-            variant_rows.append(VariantIdentity(
-                draft_variant_id=variant.variant_id,
-                variant_id=_derive_identity(
-                    "variant", mutation_id, draft_style.style_id,
-                    variant.variant_id),
-                variant_key=variant_key,
-                color_code=_feature_code(
-                    _dimension_code(variant, "color"), field="color_code"),
-                size_code=_feature_code(
-                    _dimension_code(variant, "size"), field="size_code"),
-            ))
-        return (style_row,), tuple(variant_rows)
+        for style_index, draft_style in enumerate(proposal.styles):
+            style_row = style_rows[style_index]
+            for variant in draft_style.variants:
+                has_dimensions = (
+                    _dimension_code(variant, "color") is not None
+                    or _dimension_code(variant, "size") is not None
+                )
+                variant_key = _variant_key(
+                    variant,
+                    default_for_empty=(
+                        not generic_multi_style
+                        and not default_empty_variant_seen
+                    ),
+                    # Generic multi-style keys are qualified below; the base
+                    # key need not consume the global occupied set first.
+                    occupied_keys=None if generic_multi_style
+                    else occupied_variant_keys,
+                )
+                if generic_multi_style:
+                    variant_key = _qualify_generic_variant_key(
+                        variant_key,
+                        style_code=style_row.style_code or "STYLE",
+                        variant_id=variant.variant_id,
+                        occupied=occupied_variant_keys,
+                    )
+                if not has_dimensions:
+                    default_empty_variant_seen = True
+                occupied_variant_keys.add(variant_key)
+                variant_rows.append(VariantIdentity(
+                    draft_variant_id=variant.variant_id,
+                    variant_id=_derive_identity(
+                        "variant", mutation_id, draft_style.style_id,
+                        variant.variant_id),
+                    variant_key=variant_key,
+                    color_code=_feature_code(
+                        _dimension_code(variant, "color"), field="color_code"),
+                    size_code=_feature_code(
+                        _dimension_code(variant, "size"), field="size_code"),
+                ))
+        return tuple(style_rows), tuple(variant_rows)
 
 
 def _dimension_code(variant: object, kind: str) -> str | None:

@@ -1022,10 +1022,12 @@ def collapse_ai_singleton_styles(proposal: ProposalDraft) -> ProposalDraft:
 
     Intake 的正式身份编译目前只需要一个默认 Style；视觉模型经常把同一
     商品的不同图案误表达成多个 Style。该兼容只对通用待适配类型启用，并且
-    仅在所有 Style 都没有 Style 级字段、且 Variant 没有人工编辑痕迹时执行：
-    Variant 身份、维度、字段与全部媒体绑定按原顺序保留。包含真正 Style 级
-    事实、人工编辑或已登记类型的结构原样返回，继续交由显式 Style code 接缝
-    处理。
+    仅在所有 Style 都没有 Style 级字段、且 Variant 没有人工编辑痕迹、各
+    Variant 的 color/size 身份组合互不重复时执行：Variant 身份、维度、字段与
+    全部媒体绑定按原顺序保留。不同图案若共享同一 color/size 组合，必须保留
+    为多个 Style（由通用适配器派生稳定 Style 身份），否则 Product core 会把
+    它们判定为重复可售身份。包含真正 Style 级事实、人工编辑或已登记类型的
+    结构原样返回，继续交由显式 Style code 接缝处理。
 
     该函数是纯函数，供 AI 映射和 Apply 编译共同使用；因此旧会话也能在不重新
     运行模型的情况下获得与新会话一致的归一结果。
@@ -1037,6 +1039,7 @@ def collapse_ai_singleton_styles(proposal: ProposalDraft) -> ProposalDraft:
            for style in proposal.styles):
         return proposal
     variants: list[DraftVariant] = []
+    dimension_combos: set[tuple[str | None, str | None]] = set()
     for style in proposal.styles:
         variant = style.variants[0]
         if any(field.manually_edited for field in variant.fields):
@@ -1044,6 +1047,17 @@ def collapse_ai_singleton_styles(proposal: ProposalDraft) -> ProposalDraft:
         for dimension in (variant.color_dimension, variant.size_dimension):
             if dimension is not None and dimension.manually_edited:
                 return proposal
+        combo = tuple(
+            None if dimension is None or dimension.current is None
+            else dimension.current.code
+            for dimension in (variant.color_dimension, variant.size_dimension)
+        )
+        if combo in dimension_combos:
+            # 同一 color/size 身份不能在折叠后的单 Style 内重复；这类
+            # 多图案结构应保留为多个 Style，由提交准备阶段生成稳定 style
+            # code/key，而不是伪造第三个维度或覆盖事实。
+            return proposal
+        dimension_combos.add(combo)
         variants.append(variant)
     first = proposal.styles[0]
     merged_style = DraftStyle(

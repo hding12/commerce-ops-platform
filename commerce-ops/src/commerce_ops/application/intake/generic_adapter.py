@@ -327,8 +327,9 @@ def build_generic_definition(
     """构造一个通用兼容 ``ProductTypeDefinition``（纯内存、确定性）。
 
     全部事实字段可选 PRODUCT TEXT；维度使用 ``OPTIONAL``（有维度事实就记录，
-    没有也不阻断），身份维度与维度策略一致，单 Style（``multiple_styles_allowed``
-    ``False``）；媒体门槛沿用 V2 基础门槛。
+    没有也不阻断），身份维度与维度策略一致；允许多个 Style，以保留模型识别
+    的不同图案/设计（``multiple_styles_allowed=True``）。媒体门槛沿用 V2
+    基础门槛。
     """
     fields = tuple(
         _generic_field(key, label_es, label_zh, explanation_zh)
@@ -345,7 +346,7 @@ def build_generic_definition(
             color=DimensionUsage.OPTIONAL, size=DimensionUsage.OPTIONAL),
         uniqueness=UniquenessPolicy(
             identity_dimensions=(DimensionKey.COLOR, DimensionKey.SIZE),
-            multiple_styles_allowed=False,
+            multiple_styles_allowed=True,
         ),
         copy_rules=CopyRules(description_fields=("descripcion_factual",)),
         media_requirements=MediaRequirements(),

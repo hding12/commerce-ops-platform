@@ -226,6 +226,7 @@ def test_generic_definitions_are_optional_product_text_allowing_unset() -> None:
         assert FieldState.UNSET in policy.allowed_states
     assert sample.dimension_policy.color is DimensionUsage.OPTIONAL
     assert sample.dimension_policy.size is DimensionUsage.OPTIONAL
+    assert sample.uniqueness.multiple_styles_allowed is True
     # 通用保留入口展示名明确为通用适配器，不得再出现“待补适配器”暗示。
     entry = registry.require(PENDING_PRODUCT_TYPE_KEY, GENERIC_ADAPTER_VERSION)
     assert is_generic_product_type(entry)

@@ -788,8 +788,9 @@ def test_submission_preparation_is_deterministic_idempotent_and_fail_closed() ->
         adapter.prepare(session=multi, idempotency_key="ik-e2e-0001")
     assert exc.value.details.get("reason") == REASON_NAMED_STYLES_UNCONFIRMED
 
-    # 通用待适配类型的 AI singleton Style 误拆会在提交准备阶段自动折叠；
-    # 两个 Variant 与其媒体绑定均保留，避免用户为同一商品手工搬运结构。
+    # 通用待适配类型的 AI singleton Style 若维度身份重复，不能折叠进
+    # 同一 Style（Product core 会判定重复可售身份）；准备阶段为两个图案
+    # 派生稳定 Style/SKU 身份，同时保留 Variant 与媒体绑定。
     generic_multi = _review_session_state(
         "isn-prep-generic-multi", manifest,
         proposal=_review_proposal(
@@ -800,10 +801,14 @@ def test_submission_preparation_is_deterministic_idempotent_and_fail_closed() ->
     )
     generic_prepared = adapter.prepare(
         session=generic_multi, idempotency_key="ik-e2e-0001")
-    assert len(generic_prepared.identity_plan.styles) == 1
+    assert len(generic_prepared.identity_plan.styles) == 2
+    assert all(row.style_key.startswith("style-")
+               and row.style_code is not None
+               for row in generic_prepared.identity_plan.styles)
     assert [row.draft_variant_id for row in generic_prepared.identity_plan.variants] == [
         "va_1", "va_2"
     ]
+    assert len({row.variant_key for row in generic_prepared.identity_plan.variants}) == 2
 
 
 def test_submission_preparation_keeps_multiple_unknown_variants_distinct() -> None:
