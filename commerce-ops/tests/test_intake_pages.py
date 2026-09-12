@@ -383,6 +383,7 @@ const out = {
   channelPlan: m.channelPlanUrl("calza-deportiva"),
   channelPlanBad: m.channelPlanUrl("bad key"),
   safeTextCode: m.safeErrorText({ error: { code: "forbidden", message: "SECRET body /etc/passwd" } }),
+  safeTextMaintenance: m.safeErrorText({ error: { code: "forbidden", details: { reason: "maintenance_read_only" } } }),
   safeTextUnknown: m.safeErrorText({ error: { code: "weird", message: "leak-text" } }),
   reasonCsrf: m.reasonFromError({ error: { details: { reason: "csrf_missing" } } }),
   reasonMissing: m.reasonFromError({ error: { code: "forbidden" } }),
@@ -642,6 +643,7 @@ def test_intake_js_error_reason_and_safe_text(tmp_path: Path) -> None:
     # 用户可见文案只走中文白名单，不显示服务端动态正文
     assert facts["safeTextCode"] == "当前账号无此操作权限"
     assert "SECRET" not in facts["safeTextCode"]
+    assert facts["safeTextMaintenance"] == "系统当前处于只读维护状态，请管理员启用写入后重试"
     assert facts["safeTextUnknown"] == "操作未完成，请稍后重试"
 
 

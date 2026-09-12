@@ -131,6 +131,9 @@ const ERROR_TEXT = Object.freeze({
   idempotency_conflict: "该操作正在处理，请勿重复提交",
   configuration_error: "服务配置异常，请稍后重试",
 });
+const ERROR_REASON_TEXT = Object.freeze({
+  maintenance_read_only: "系统当前处于只读维护状态，请管理员启用写入后重试",
+});
 
 /* ---------------------------------------------------------------------------
  * 纯函数（导出，Node 可确定性测试）
@@ -356,6 +359,10 @@ export function reasonFromError(payload) {
 //: 用户可见文案只经中文白名单；绝不显示服务端动态正文。
 export function safeErrorText(payload) {
   if (payload && payload.error) {
+    const reason = reasonFromError(payload);
+    if (reason && Object.prototype.hasOwnProperty.call(ERROR_REASON_TEXT, reason)) {
+      return ERROR_REASON_TEXT[reason];
+    }
     const code = payload.error.code;
     if (code && Object.prototype.hasOwnProperty.call(ERROR_TEXT, code)) {
       return ERROR_TEXT[code];
