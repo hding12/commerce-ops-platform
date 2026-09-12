@@ -77,6 +77,7 @@ from .contracts import (
     ProposalDimension,
     ProposalDraft,
     ProposalField,
+    collapse_ai_singleton_styles,
 )
 
 #: ``AiService.run`` 的默认基础超时（秒）；视觉媒体的追加预算由编排层按数量计算。
@@ -441,7 +442,7 @@ def map_ai_proposal(
     # ProposalDraft 构造器校验其 token 格式并归一。构造器同时强制执行：至少一个
     # Style/Variant、style/variant/media 全局唯一、容器内 field_key 唯一、已绑定媒体
     # 不得进 unused。
-    return ProposalDraft(
+    proposal = ProposalDraft(
         ai_run_id=ai_run_id,
         product_type_key=product_type_key,
         adapter_version=adapter_version,
@@ -457,6 +458,10 @@ def map_ai_proposal(
         errors=(),
         generated_at=generated_at,
     )
+    # 视觉模型把同一通用商品的多个图案误拆成多个 singleton Style 时，
+    # 在审核稿落盘前就归一为一个 Style + 多个 Variant；旧会话在 Apply
+    # 编译阶段走同一纯规则，因此不会要求用户重复运行 AI。
+    return collapse_ai_singleton_styles(proposal)
 
 
 def missing_media_bindings(

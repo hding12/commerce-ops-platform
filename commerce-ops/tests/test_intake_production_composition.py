@@ -774,6 +774,23 @@ def test_submission_preparation_is_deterministic_idempotent_and_fail_closed() ->
         adapter.prepare(session=multi, idempotency_key="ik-e2e-0001")
     assert exc.value.details.get("reason") == REASON_NAMED_STYLES_UNCONFIRMED
 
+    # 通用待适配类型的 AI singleton Style 误拆会在提交准备阶段自动折叠；
+    # 两个 Variant 与其媒体绑定均保留，避免用户为同一商品手工搬运结构。
+    generic_multi = _review_session_state(
+        "isn-prep-generic-multi", manifest,
+        proposal=_review_proposal(
+            style_count=2,
+            product_type_key=PENDING_PRODUCT_TYPE_KEY,
+            adapter_version="pending",
+        ),
+    )
+    generic_prepared = adapter.prepare(
+        session=generic_multi, idempotency_key="ik-e2e-0001")
+    assert len(generic_prepared.identity_plan.styles) == 1
+    assert [row.draft_variant_id for row in generic_prepared.identity_plan.variants] == [
+        "va_1", "va_2"
+    ]
+
 
 def test_submission_preparation_keeps_multiple_unknown_variants_distinct() -> None:
     manifest = _manifest_bytes(

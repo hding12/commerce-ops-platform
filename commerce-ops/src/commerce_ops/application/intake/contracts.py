@@ -58,7 +58,7 @@ import json
 import math
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -1017,6 +1017,44 @@ class ProposalDraft:
         return _redacted_repr(type(self).__name__)
 
 
+def collapse_ai_singleton_styles(proposal: ProposalDraft) -> ProposalDraft:
+    """把 AI 误拆出的“每个 Style 只有一个 Variant”折叠为单 Style。
+
+    Intake 的正式身份编译目前只需要一个默认 Style；视觉模型经常把同一
+    商品的不同图案误表达成多个 Style。该兼容只对通用待适配类型启用，并且
+    仅在所有 Style 都没有 Style 级字段、且 Variant 没有人工编辑痕迹时执行：
+    Variant 身份、维度、字段与全部媒体绑定按原顺序保留。包含真正 Style 级
+    事实、人工编辑或已登记类型的结构原样返回，继续交由显式 Style code 接缝
+    处理。
+
+    该函数是纯函数，供 AI 映射和 Apply 编译共同使用；因此旧会话也能在不重新
+    运行模型的情况下获得与新会话一致的归一结果。
+    """
+    if proposal.product_type_key != PENDING_PRODUCT_TYPE_KEY \
+            or len(proposal.styles) <= 1:
+        return proposal
+    if any(style.fields or len(style.variants) != 1
+           for style in proposal.styles):
+        return proposal
+    variants: list[DraftVariant] = []
+    for style in proposal.styles:
+        variant = style.variants[0]
+        if any(field.manually_edited for field in variant.fields):
+            return proposal
+        for dimension in (variant.color_dimension, variant.size_dimension):
+            if dimension is not None and dimension.manually_edited:
+                return proposal
+        variants.append(variant)
+    first = proposal.styles[0]
+    merged_style = DraftStyle(
+        style_id=first.style_id,
+        name_es=first.name_es,
+        fields=(),
+        variants=tuple(variants),
+    )
+    return replace(proposal, styles=(merged_style,))
+
+
 def _bound_media_ids(styles: Iterable[DraftStyle]) -> set[str]:
     bound: set[str] = set()
     for style in styles:
@@ -1385,6 +1423,7 @@ __all__ = [
     "DraftVariant",
     "DraftStyle",
     "ProposalDraft",
+    "collapse_ai_singleton_styles",
     "IntakeSession",
     "IntakeSessionRepository",
     "DEFAULT_HERO_VERSION_NAME",

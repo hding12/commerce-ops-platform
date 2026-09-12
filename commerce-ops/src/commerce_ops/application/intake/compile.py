@@ -117,6 +117,7 @@ from .contracts import (
     IntakeSessionStatus,
     ProposalDraft,
     ProposalField,
+    collapse_ai_singleton_styles,
 )
 
 # ---------------------------------------------------------------------------
@@ -812,7 +813,16 @@ def compile_intake_apply(
     _require_resolver(snapshot_factory, SnapshotFactory, "snapshot_factory")
 
     session = request.session
-    proposal = _require_review_session(session, request.warnings_confirmed)
+    raw_proposal = _require_review_session(session, request.warnings_confirmed)
+    # Preparation 端对 AI 的 singleton-style 误拆会返回单 Style identity；
+    # 编译端用同一纯归一规则处理旧会话，保证首次提交与 APPLYING 重试的
+    # proposal / plan hash 完全一致。显式多 Style identity（已确认 style code）
+    # 不走该兼容路径，继续保留原有命名 Style 语义。
+    proposal = (
+        collapse_ai_singleton_styles(raw_proposal)
+        if len(request.identity_plan.styles) == 1
+        else raw_proposal
+    )
     definition = _resolve_definition(
         product_types, proposal.product_type_key, proposal.adapter_version)
     product_key = _resolve_product_key(

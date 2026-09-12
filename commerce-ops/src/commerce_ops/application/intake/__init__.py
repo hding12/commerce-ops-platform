@@ -84,6 +84,7 @@ from .contracts import (
     ProposalDimension,
     ProposalField,
     PROFILE_SUMMARY_KEYS,
+    collapse_ai_singleton_styles,
 )
 from .review import (
     StructureIssue,
@@ -139,6 +140,7 @@ __all__ = [
     "DraftVariant",
     "DraftStyle",
     "ProposalDraft",
+    "collapse_ai_singleton_styles",
     "IntakeSession",
     "IntakeSessionRepository",
     "DEFAULT_HERO_VERSION_NAME",

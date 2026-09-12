@@ -152,6 +152,7 @@ from commerce_ops.application.intake.contracts import (
     IntakeSession,
     ProposalDraft,
     ProposalField,
+    collapse_ai_singleton_styles,
 )
 from commerce_ops.application.intake.workflow_validation import (
     IntakeProposalValidationPort,
@@ -1453,6 +1454,10 @@ class IntakeSubmissionPreparationAdapter:
         proposal: ProposalDraft, mutation_id: str,
     ) -> tuple[tuple[StyleIdentity, ...], tuple[VariantIdentity, ...]]:
         """Proposal → 正式 Style/Variant 映射行（确定性；覆盖不全 fail-closed）。"""
+        # AI 常把通用待适配商品的不同图案误拆为 singleton Style。与编译器
+        # 使用相同纯规则折叠后生成单一 DEFAULT Style 的身份计划；真正含多个
+        # Variant、Style 级字段、人工编辑或已登记类型的命名 Style 仍保持门禁。
+        proposal = collapse_ai_singleton_styles(proposal)
         if len(proposal.styles) != 1:
             raise InvalidStateError(
                 "named multi-style proposals need a style-code confirmation "

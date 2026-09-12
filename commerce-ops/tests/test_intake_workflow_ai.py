@@ -47,6 +47,8 @@ from commerce_ops.application.intake.contracts import (
     Confidence,
     IntakeSession,
     IntakeSessionStatus,
+    PENDING_ADAPTER_VERSION,
+    PENDING_PRODUCT_TYPE_KEY,
     ProposalDraft,
 )
 from commerce_ops.application.intake.workflow_ai import (
@@ -351,6 +353,25 @@ def test_map_valid_proposal_generates_existing_draft() -> None:
     # 校验刷新前 warnings/errors 为空
     assert draft.warnings == () and draft.errors == ()
     assert draft.unused_media_ids == ("m_0003",)
+
+
+def test_map_generic_singleton_styles_are_collapsed_to_variants() -> None:
+    second_variant = ai_variant(
+        variant_id="va_2", review_name="Azul / 42",
+        color={"code": "azul", "label_es": "Azul"},
+    )
+    draft = _map(
+        ai_proposal(styles=[ai_style(), ai_style(
+            style_id="st_2", name_es="Otro diseño",
+            variants=[second_variant],
+        )]),
+        product_type_key=PENDING_PRODUCT_TYPE_KEY,
+        adapter_version=PENDING_ADAPTER_VERSION,
+    )
+    assert len(draft.styles) == 1
+    assert [variant.variant_id for variant in draft.styles[0].variants] == [
+        "va_1", "va_2"
+    ]
 
 
 def test_map_product_type_candidate_optional_and_stable_unknown_for_generic() -> None:
