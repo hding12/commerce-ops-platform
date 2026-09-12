@@ -177,6 +177,7 @@ __all__ = [
     "REASON_MANIFEST_CORRUPT",
     "REASON_MEDIA_FACT_INVALID",
     "REASON_FEATURE_CODE_UNSAFE",
+    "REASON_VARIANT_ID_UNSAFE",
     "REASON_NAMED_STYLES_UNCONFIRMED",
     "REASON_PRODUCT_TYPE_UNCONFIGURED",
     "REASON_GENERATION_VISION_REQUIRED",
@@ -728,6 +729,8 @@ REASON_MANIFEST_CORRUPT: Final[str] = "intake_manifest_corrupt"
 REASON_MEDIA_FACT_INVALID: Final[str] = "media_fact_invalid"
 #: 维度事实无法安全映射为 1–5 位大写 ASCII 字母数字 SKU 特征代码。
 REASON_FEATURE_CODE_UNSAFE: Final[str] = "feature_code_mapping_unsafe"
+#: 无维度变体缺失稳定 draft id 时的稳定错误 reason。
+REASON_VARIANT_ID_UNSAFE: Final[str] = "variant_id_unsafe"
 #: 多命名 Style 提案：正式 style_key/style_code 需人工确认接缝（Web 尚无），
 #: 生产准备一律 fail-closed，绝不自行发明款式代码。
 REASON_NAMED_STYLES_UNCONFIRMED: Final[str] = "named_styles_unconfirmed"
@@ -1464,13 +1467,32 @@ class IntakeSubmissionPreparationAdapter:
             style_key=DEFAULT_KEY,
         )
         variant_rows: list[VariantIdentity] = []
+        # A proposal may contain several variants whose color/size facts are
+        # still unknown (for example, visual patterns).  Keep the first
+        # unknown variant as the implicit DEFAULT and give every following
+        # one a stable explicit key derived from its opaque draft id.  Do not
+        # invent a color/size value merely to make the identity unique.
+        default_empty_variant_seen = False
+        occupied_variant_keys: set[str] = set()
         for variant in draft_style.variants:
+            has_dimensions = (
+                _dimension_code(variant, "color") is not None
+                or _dimension_code(variant, "size") is not None
+            )
+            variant_key = _variant_key(
+                variant,
+                default_for_empty=not default_empty_variant_seen,
+                occupied_keys=occupied_variant_keys,
+            )
+            if not has_dimensions:
+                default_empty_variant_seen = True
+            occupied_variant_keys.add(variant_key)
             variant_rows.append(VariantIdentity(
                 draft_variant_id=variant.variant_id,
                 variant_id=_derive_identity(
                     "variant", mutation_id, draft_style.style_id,
                     variant.variant_id),
-                variant_key=_variant_key(variant),
+                variant_key=variant_key,
                 color_code=_feature_code(
                     _dimension_code(variant, "color"), field="color_code"),
                 size_code=_feature_code(
@@ -1493,12 +1515,35 @@ def _dimension_code(variant: object, kind: str) -> str | None:
     return getattr(current, "code", None)
 
 
-def _variant_key(variant: object) -> str:
-    """Variant 正式 key：由确认维度事实确定性派生（无维度 → DEFAULT）。"""
+def _variant_key(
+    variant: object,
+    *,
+    default_for_empty: bool = True,
+    occupied_keys: set[str] | None = None,
+) -> str:
+    """Variant 正式 key：由确认维度事实确定性派生。
+
+    无 color/size 事实时，只有一个变体可以使用隐式 ``DEFAULT``。其它
+    变体使用其稳定的审核稿 ``variant_id`` 作为显式 key；这保留“未知就是
+    未知”的事实边界，同时避免把图案/款式误报成颜色或尺寸。
+    """
     color = _dimension_code(variant, "color")
     size = _dimension_code(variant, "size")
     if color is None and size is None:
-        return DEFAULT_KEY
+        if default_for_empty:
+            return DEFAULT_KEY
+        draft_variant_id = getattr(variant, "variant_id", None)
+        if not isinstance(draft_variant_id, str) or not draft_variant_id:
+            raise InvalidStateError(
+                "an empty-dimension variant requires a stable draft id",
+                details={"reason": REASON_VARIANT_ID_UNSAFE},
+            )
+        key = f"variant-{draft_variant_id}"
+        if len(key) > 200:
+            key = f"variant-{hashlib.sha256(draft_variant_id.encode()).hexdigest()[:32]}"
+        if occupied_keys is not None and key in occupied_keys:
+            key = f"{key[:167]}-{hashlib.sha256(draft_variant_id.encode()).hexdigest()[:32]}"
+        return key
     parts = []
     if color is not None:
         parts.append(color)

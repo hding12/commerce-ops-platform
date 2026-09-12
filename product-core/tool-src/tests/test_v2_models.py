@@ -480,6 +480,22 @@ def test_default_style_empty_variant_requires_default_key() -> None:
     assert "default_style_empty_variant_key" in issue_codes(err)
 
 
+def test_default_style_allows_explicit_empty_variants_after_default() -> None:
+    # 视觉图案等事实尚未能映射到 color/size 时，DEFAULT 作为默认选项，
+    # 其余变体用显式唯一 key 保留，不强行伪造维度。
+    p = product(styles=(style(
+        variants=(
+            variant("v-1", DEFAULT_KEY),
+            variant("v-2", "variant-pattern-2"),
+            variant("v-3", "variant-pattern-3"),
+        ),
+    ),))
+    assert [item.variant_key for item in p.styles[0].variants] == [
+        DEFAULT_KEY, "variant-pattern-2", "variant-pattern-3"
+    ]
+    assert all(item.dimensions.is_empty for item in p.styles[0].variants)
+
+
 def test_non_default_style_allows_empty_dimension_base_variant() -> None:
     # 图案/型号/材质差异由 Style 表达：非 DEFAULT style 允许无维度基础 Variant。
     p = product(styles=(

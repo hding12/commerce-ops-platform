@@ -9,9 +9,10 @@
   修改；改名不改写 style_key/SKU basis。
 - 层级：每个 Product 至少一个活动 Style；每个活动 Style 至少一个活动 Variant；
   图案/型号/材质差异由 Style 表达：任意 Style 都可有（至多一个活动）无维度
-  基础 Variant——DEFAULT style 的无维度基础 Variant 使用 ``variant_key=DEFAULT``，
-  非 DEFAULT style 用非 DEFAULT 且全 Product 唯一的 key；DEFAULT 不自动生成
-  color/size 事实。
+  基础 Variant——DEFAULT style 的第一个无维度基础 Variant 使用
+  ``variant_key=DEFAULT``，同一 DEFAULT style 中的其它无维度变体必须使用
+  全 Product 唯一的显式 key；非 DEFAULT style 用非 DEFAULT 且全 Product 唯一的
+  key；DEFAULT 不自动生成 color/size 事实。
 - 生命周期：Product 严格为 ACTIVE/STOPPING/STOPPED/ARCHIVED（显式转换集
   ``PRODUCT_STATUS_TRANSITIONS``）；Style 归档只改 Style.status、保留子 Variant
   独立归档状态（父级遮蔽“有效活动”）；正式对象不提供物理删除 API；恢复沿用
@@ -541,6 +542,21 @@ class Style:
         object.__setattr__(self, "variants", tuple(variant_items))
 
 
+def _active_identity_combo(
+        style_key: str,
+        variant: Variant,
+) -> tuple[str, str | None, str | None, str | None]:
+    """返回有效活动身份；DEFAULT style 的显式无维度变体含 variant_key。"""
+    color = variant.dimensions.color
+    size = variant.dimensions.size
+    explicit_empty_key = (
+        variant.variant_key
+        if style_key == DEFAULT_KEY and variant.dimensions.is_empty
+        else None
+    )
+    return (style_key, color, size, explicit_empty_key)
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class Product:
     """商品聚合体（渠道无关，S2-01A 纯领域模型）。
@@ -810,10 +826,9 @@ class Product:
                 "a style without any active variant cannot be restored",
                 field="styles", details={"reason": "no_active_child"})
         # 只对“将恢复有效活动”的子 Variant（原本 ACTIVE）做重复身份检查。
-        seen: dict[tuple[str | None, str | None], str] = {}
+        seen: dict[tuple[str, str | None, str | None, str | None], str] = {}
         for variant_item in active_children:
-            combo = (variant_item.dimensions.color,
-                     variant_item.dimensions.size)
+            combo = _active_identity_combo(style_item.style_key, variant_item)
             previous = seen.get(combo)
             if previous is not None:
                 raise ConflictError(
@@ -859,13 +874,13 @@ class Product:
     def _identity_conflict_in_style(
             self, style_item: Style, target: Variant) -> bool:
         """同 style 内是否存在与 target 身份组合相同的活动 Variant。"""
-        combo = (target.dimensions.color, target.dimensions.size)
+        combo = _active_identity_combo(style_item.style_key, target)
         for other in style_item.variants:
             if other.variant_key == target.variant_key:
                 continue
             if other.status is not ItemStatus.ACTIVE:
                 continue
-            if (other.dimensions.color, other.dimensions.size) == combo:
+            if _active_identity_combo(style_item.style_key, other) == combo:
                 return True
         return False
 
@@ -957,9 +972,10 @@ def _validate_structure(
             v_path = f"styles[{style_index}].variants[{variant_index}]"
             # DEFAULT variant 规则（V2 7.1/第二轮验收修正）：
             # - variant_key=DEFAULT 必须 dimensions 为空，且只能位于 DEFAULT style；
-            # - DEFAULT style 的无维度基础 Variant 应使用 variant_key=DEFAULT；
-            # - 非 DEFAULT style 允许空维度基础 Variant（任意非 DEFAULT、全 Product
-            #   唯一 variant_key）；同 style 两个活动空维度由活动身份唯一规则阻止。
+            # - DEFAULT style 的第一个无维度基础 Variant 应使用
+            #   variant_key=DEFAULT；其余无维度变体可以使用显式唯一 key；
+            # - 非 DEFAULT style 允许空维度基础 Variant（任意非 DEFAULT、全
+            #   Product 唯一 variant_key）。
             if v.variant_key == DEFAULT_KEY:
                 if not v.dimensions.is_empty:
                     add(f"{v_path}.dimensions", "default_variant_with_dimensions",
@@ -967,10 +983,14 @@ def _validate_structure(
                 if s.style_key != DEFAULT_KEY:
                     add(f"{v_path}.variant_key", "default_variant_wrong_style",
                         "DEFAULT variant may only live under the DEFAULT style")
-            elif v.dimensions.is_empty and s.style_key == DEFAULT_KEY:
+            elif (v.dimensions.is_empty and s.style_key == DEFAULT_KEY
+                  and not any(
+                      candidate.variant_key == DEFAULT_KEY
+                      and candidate.dimensions.is_empty
+                      for candidate in s.variants)):
                 add(f"{v_path}.variant_key", "default_style_empty_variant_key",
-                    "an empty-dimension base variant of the DEFAULT style must "
-                    "use the DEFAULT variant key")
+                    "a DEFAULT style must keep one empty-dimension DEFAULT "
+                    "variant before adding explicit empty-dimension variants")
             # SKU 引用一致性（basis 必须等于身份快照）。
             if v.sku is not None:
                 basis = v.sku.basis
@@ -992,14 +1012,16 @@ def _validate_structure(
 
     # 有效活动身份组合唯一（仅统计 ACTIVE style 内的 ACTIVE variant；
     # 归档 style 的子项被父级遮蔽，不参与可售身份）。
-    active_combos: dict[tuple[str, str | None, str | None], tuple[int, int]] = {}
+    active_combos: dict[
+        tuple[str, str | None, str | None, str | None], tuple[int, int]
+    ] = {}
     for style_index, s in enumerate(styles):
         if s.status is not ItemStatus.ACTIVE:
             continue
         for variant_index, v in enumerate(s.variants):
             if v.status is not ItemStatus.ACTIVE:
                 continue
-            combo = (s.style_key, v.dimensions.color, v.dimensions.size)
+            combo = _active_identity_combo(s.style_key, v)
             previous = active_combos.get(combo)
             if previous is not None:
                 add(f"styles[{style_index}].variants[{variant_index}]",

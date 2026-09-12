@@ -664,6 +664,8 @@ def _review_proposal(*, color_code: str = "rojo", size_code: str = "m",
                      hero: tuple[str, ...] = ("m_aaa",),
                      detail: tuple[str, ...] = ("m_bbb",),
                      style_count: int = 1,
+                     variants_per_style: int = 1,
+                     empty_dimensions: bool = False,
                      product_type_key: str = PT_KEY,
                      adapter_version: str = ADAPTER_VERSION):
     from commerce_ops.application.intake import (
@@ -683,16 +685,22 @@ def _review_proposal(*, color_code: str = "rojo", size_code: str = "m",
             label_zh="字段", explanation_zh="说明", confidence=Confidence.HIGH,
             evidence=(), manually_edited=False)
 
-    def variant_for(style_index: int) -> DraftVariant:
-        variant_id = "va_1" if style_index == 0 else "va_2"
+    def variant_for(style_index: int, variant_index: int) -> DraftVariant:
+        variant_id = (
+            ("va_1" if style_index == 0 else "va_2")
+            if variants_per_style == 1
+            else f"va_{variant_index + 1}"
+        )
         return DraftVariant(
-            variant_id=variant_id, review_name="Rojo / M",
-            color_dimension=ProposalDimension(
+            variant_id=variant_id,
+            review_name=(f"Patrón {variant_index + 1}"
+                         if empty_dimensions else "Rojo / M"),
+            color_dimension=None if empty_dimensions else ProposalDimension(
                 current=ControlledValue(code=color_code, label_es="Rojo"),
                 original_ai_value=ControlledValue(code=color_code,
                                                   label_es="Rojo"),
                 confidence=Confidence.HIGH),
-            size_dimension=ProposalDimension(
+            size_dimension=None if empty_dimensions else ProposalDimension(
                 current=ControlledValue(code=size_code, label_es="M"),
                 original_ai_value=ControlledValue(code=size_code,
                                                   label_es="M"),
@@ -706,7 +714,10 @@ def _review_proposal(*, color_code: str = "rojo", size_code: str = "m",
 
     styles = tuple(
         DraftStyle(style_id=f"st_{index}", name_es="Único",
-                   variants=(variant_for(index),))
+                   variants=tuple(
+                       variant_for(index, variant_index)
+                       for variant_index in range(variants_per_style)
+                   ))
         for index in range(style_count)
     )
     return ProposalDraft(
@@ -762,6 +773,26 @@ def test_submission_preparation_is_deterministic_idempotent_and_fail_closed() ->
     with pytest.raises(InvalidStateError) as exc:
         adapter.prepare(session=multi, idempotency_key="ik-e2e-0001")
     assert exc.value.details.get("reason") == REASON_NAMED_STYLES_UNCONFIRMED
+
+
+def test_submission_preparation_keeps_multiple_unknown_variants_distinct() -> None:
+    manifest = _manifest_bytes(
+        media=[_media_entry(0, "m_aaa"), _media_entry(1, "m_bbb")])
+    session = _review_session_state(
+        "isn-prep-empty-variants", manifest,
+        proposal=_review_proposal(variants_per_style=5, empty_dimensions=True),
+    )
+    prepared = IntakeSubmissionPreparationAdapter().prepare(
+        session=session, idempotency_key="ik-empty-variants")
+    assert [row.variant_key for row in prepared.identity_plan.variants] == [
+        DEFAULT_KEY,
+        "variant-va_2",
+        "variant-va_3",
+        "variant-va_4",
+        "variant-va_5",
+    ]
+    assert all(row.color_code is None and row.size_code is None
+               for row in prepared.identity_plan.variants)
 
 
 def test_preparation_compile_chain_and_final_apply_guard(tmp_path) -> None:
