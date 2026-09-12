@@ -1352,7 +1352,8 @@ def _feature_code(value: object, *, field: str) -> str | None:
 
     确定性映射：保留大写 ASCII 字母/数字；空/非 ASCII 后为空或超 5 位一律
     fail-closed（reason ``feature_code_mapping_unsafe``）——**不截断、不猜码**，
-    避免静默代码冲突。None（维度无当前值）→ None。
+    避免静默代码冲突。模型使用的标准“无尺码”值 ``one_size`` 是唯一受控
+    别名，映射为平台 SKU 约定的短码 ``OS``。None（维度无当前值）→ None。
     """
     if value is None:
         return None
@@ -1361,6 +1362,11 @@ def _feature_code(value: object, *, field: str) -> str | None:
             "a dimension code cannot be mapped to a safe SKU feature code",
             details={"field": field, "reason": REASON_FEATURE_CODE_UNSAFE},
         )
+    # AI schema 的默认尺寸 code 为 ``one_size``，其直译 ``ONESIZE`` 超过
+    # SKU 特征码 5 位上限。仅允许这个明确、无歧义的系统别名，避免把任意
+    # 超长值静默截断或猜测成可能冲突的编码。
+    if value == "one_size":
+        return "OS"
     mapped = "".join(ch for ch in value.upper() if ch in _UPPER_ALNUM)
     if not mapped or _FEATURE_CODE_RE.fullmatch(mapped) is None:
         raise InvalidStateError(
