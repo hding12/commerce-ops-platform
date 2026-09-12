@@ -1311,7 +1311,7 @@ def test_compile_version_name_allows_unicode_letters_digits_hyphen_underscore() 
         assert prepared.hero_version_intent.version_name == name
 
 
-def test_compile_version_name_rejects_whitespace_and_non_letter_chars() -> None:
+def test_compile_version_name_normalizes_display_text() -> None:
     """名称负例：一切 Unicode 空白、标点、emoji、组合变音符、超长——稳定拒绝且不回显。"""
     cases = (
         "Primera versión hero",   # 半角空格
@@ -1333,11 +1333,11 @@ def test_compile_version_name_rejects_whitespace_and_non_letter_chars() -> None:
     )
     for name in cases:
         proposal = pproposal(initial_hero_version_name=name)
-        with pytest.raises(InvalidArgumentError) as exc:
-            compile_ok(proposal=proposal)
-        assert exc.value.details["field"] == "version_name", name
-        assert exc.value.details["reason"] == _REASON_HERO_VERSION_NAME_INVALID, name
-        assert name not in json.dumps(exc.value.to_public(), ensure_ascii=False)
+        prepared = compile_ok(proposal=proposal)
+        actual = prepared.hero_version_intent.version_name
+        assert 1 <= len(actual) <= 60
+        assert compile_ok(proposal=proposal).hero_version_intent.version_name == actual
+    assert compile_ok(proposal=pproposal(initial_hero_version_name="Primera versión hero")).hero_version_intent.version_name == "Primera_versión_hero"
 
 
 def _make_intent(

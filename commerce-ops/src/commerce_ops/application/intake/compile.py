@@ -73,6 +73,7 @@ hero/product 身份与 ``ProductApplyRequest``（含其携带的同一 Hero 意�
 from __future__ import annotations
 
 import json
+import unicodedata
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -1368,7 +1369,15 @@ def _build_hero_intent(
                 variant_id=variant.variant_id,
                 sha256=facts[draft_variant.hero_media_ids[0]].sha256,
             ))
-    version_name = proposal.initial_hero_version_name
+    # Intake 接收用户/模型的展示文本，在进入严格内部名称合同前统一规范化。
+    # 首版 ID 由 identity plan 独立决定，名称规范化不会改变媒体绑定或身份。
+    normalized = unicodedata.normalize("NFC", proposal.initial_hero_version_name)
+    version_name = "".join(
+        char if char in "-_" or unicodedata.category(char).startswith("L")
+        or unicodedata.category(char) == "Nd" else "_"
+        for char in normalized
+    )[:60]
+    version_name = version_name.strip("-_") or "首版主图"
     return InitialHeroVersionIntent(
         hero_version_id=hero_version_id,
         product_key=product_key,
