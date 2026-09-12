@@ -752,15 +752,18 @@ def test_submission_preparation_is_deterministic_idempotent_and_fail_closed() ->
     assert plan.variants[0].variant_key == "rojo-m"
     assert len(first.media_facts) == 2
 
-    # AI 的默认尺寸值 one_size 必须映射为 SKU 允许的稳定短码 OS，
+    # AI 的默认尺寸值及尺寸字典机器别名必须映射为 SKU 允许的稳定短码 OS，
     # 否则提交准备会把 ONESIZE（7 位）误判为不安全并返回泛化 409。
-    one_size_session = _review_session_state(
-        "isn-prep-one-size", manifest,
-        proposal=_review_proposal(size_code="one_size"),
-    )
-    one_size_prepared = adapter.prepare(
-        session=one_size_session, idempotency_key="ik-e2e-0001")
-    assert one_size_prepared.identity_plan.variants[0].size_code == "OS"
+    for index, size_code in enumerate((
+        "one_size", "one_size_fits_all", "talla_unica", "talla-unica",
+    )):
+        one_size_session = _review_session_state(
+            f"isn-prep-one-size-{index}", manifest,
+            proposal=_review_proposal(size_code=size_code),
+        )
+        one_size_prepared = adapter.prepare(
+            session=one_size_session, idempotency_key="ik-e2e-0001")
+        assert one_size_prepared.identity_plan.variants[0].size_code == "OS"
 
     # mutation 幂等语义：同幂等键 → 同 mutation_id（Apply 幂等重放的身份锚点）
     assert first.mutation_id == again.mutation_id

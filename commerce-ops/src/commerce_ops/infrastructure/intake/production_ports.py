@@ -787,6 +787,14 @@ _INDEX_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9]{1,8}-")
 #: SKU 特征代码合同（与 application.product.sku 同形：1–5 位大写 ASCII 字母/数字）。
 _FEATURE_CODE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z0-9]{1,5}$")
 _UPPER_ALNUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+# 受控尺寸字典中的“无尺码”机器别名 → SKU 短码。这里只收录不含空格、
+# 能进入 ControlledValue 的规范 token；任意未登记的长值仍然 fail-closed。
+_ONE_SIZE_FEATURE_CODE_ALIASES: Final[dict[str, str]] = {
+    "one_size": "OS",
+    "one_size_fits_all": "OS",
+    "talla_unica": "OS",
+    "talla-unica": "OS",
+}
 #: detected_mime → MediaFact.image_format 稳定小写码（与 upload adapter 同值）。
 _MIME_TO_FORMAT: Final[dict[str, str]] = {
     "image/jpeg": "jpeg",
@@ -1352,8 +1360,8 @@ def _feature_code(value: object, *, field: str) -> str | None:
 
     确定性映射：保留大写 ASCII 字母/数字；空/非 ASCII 后为空或超 5 位一律
     fail-closed（reason ``feature_code_mapping_unsafe``）——**不截断、不猜码**，
-    避免静默代码冲突。模型使用的标准“无尺码”值 ``one_size`` 是唯一受控
-    别名，映射为平台 SKU 约定的短码 ``OS``。None（维度无当前值）→ None。
+    避免静默代码冲突。模型使用的标准“无尺码”值及尺寸字典中登记的机器别名
+    映射为平台 SKU 约定的短码 ``OS``。None（维度无当前值）→ None。
     """
     if value is None:
         return None
@@ -1363,10 +1371,11 @@ def _feature_code(value: object, *, field: str) -> str | None:
             details={"field": field, "reason": REASON_FEATURE_CODE_UNSAFE},
         )
     # AI schema 的默认尺寸 code 为 ``one_size``，其直译 ``ONESIZE`` 超过
-    # SKU 特征码 5 位上限。仅允许这个明确、无歧义的系统别名，避免把任意
-    # 超长值静默截断或猜测成可能冲突的编码。
-    if value == "one_size":
-        return "OS"
+    # SKU 特征码 5 位上限。对尺寸字典已登记的机器别名使用同一短码；其它
+    # 超长值绝不静默截断或猜测，避免产生可能冲突的 SKU 编码。
+    alias = _ONE_SIZE_FEATURE_CODE_ALIASES.get(value.strip().lower())
+    if alias is not None:
+        return alias
     mapped = "".join(ch for ch in value.upper() if ch in _UPPER_ALNUM)
     if not mapped or _FEATURE_CODE_RE.fullmatch(mapped) is None:
         raise InvalidStateError(
