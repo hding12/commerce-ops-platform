@@ -1589,6 +1589,10 @@ def _rollback(
     failures: list[str] = []
     try:
         restore_config_snapshot(ctx, snapshot)
+        # 原子写入会以 root 创建快照文件；恢复后必须重新落位权限矩阵，
+        # 否则 Caddyfile 会回到 root:root 0440，commerce-ops 服务用户无法
+        # 读取，导致回滚后 caddy 持续重启并使 8080 入口中断。
+        _apply_ownership_rules(ctx, ctx.paths)
     except CommerceOpsError:
         failures.append("config")
     try:
