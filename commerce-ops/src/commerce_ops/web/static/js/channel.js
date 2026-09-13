@@ -2622,6 +2622,7 @@ async function initPlanPage() {
       if (state.step === 3) {
         syncStep3Rows();
       }
+      setNotice("");
       gotoStep(state.step + 1);
     });
   }
