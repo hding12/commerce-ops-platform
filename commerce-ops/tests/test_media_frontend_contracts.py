@@ -284,7 +284,94 @@ out.dimsEmpty = m.dimensionText({});
 out.dimsArr = m.dimensionText([{ color: "negro" }, { size: "uni" }]);
 out.dimsNull = m.dimensionText(null);
 out.statusZh = { active: m.itemStatusZh("active"), archived: m.itemStatusZh("archived"),
-                 unknown: m.itemStatusZh("mystery"), heroDraft: m.heroStatusZh("draft") };
+                 unknown: m.itemStatusZh("mystery"),
+                 nullStatus: m.itemStatusZh(null),
+                 heroDraft: m.heroStatusZh("draft"),
+                 heroReady: m.heroStatusZh("ready"),
+                 heroArchived: m.heroStatusZh("archived"),
+                 heroUnknown: m.heroStatusZh("bogus"),
+                 heroNull: m.heroStatusZh(null) };
+
+// ---- 商品状态（product-core ProductStatus：active / stopping / stopped / archived） ----
+out.productStatus = {
+  active: m.productStatusZh("active"),
+  stopping: m.productStatusZh("stopping"),
+  stopped: m.productStatusZh("stopped"),
+  archived: m.productStatusZh("archived"),
+  unknown: m.productStatusZh("mystery"),
+  nullStatus: m.productStatusZh(null),
+  // 款式 / 变体仍用 itemStatusZh（不受商品状态词表影响）
+  itemActive: m.itemStatusZh("active"),
+  itemStopping: m.itemStatusZh("stopping"),
+  itemStopped: m.itemStatusZh("stopped"),
+  itemUnknown: m.itemStatusZh("mystery"),
+};
+
+// ---- 主图版本：默认选中（最近可用 READY，其次最近更新时间）/ 日期 / 绑定进度 ----
+const draftNewer = { ...draftGap, hero_version_id: "h-draft-new",
+  updated_at: "2026-09-09T08:00:00Z" };
+out.heroPick = {
+  prefersRecentReady: m.pickDefaultHeroVersion([draftGap, readyOld, readyNew]),
+  readyBeatsNewerDraft: m.pickDefaultHeroVersion([draftNewer, readyOld]),
+  fallbackRecent: m.pickDefaultHeroVersion([draftGap, draftNewer]),
+  single: m.pickDefaultHeroVersion([readyOld]),
+  empty: m.pickDefaultHeroVersion([]),
+  invalid: m.pickDefaultHeroVersion(null),
+  skipInvalidEntry: m.pickDefaultHeroVersion([{ status: "ready" }, readyOld]),
+};
+out.heroDates = {
+  created: m.versionTimeText(readyNew, "created_at"),
+  updated: m.versionTimeText(readyNew, "updated_at"),
+  missing: m.versionTimeText({ hero_version_id: "h" }, "updated_at"),
+  bad: m.versionTimeText({ updated_at: "not-a-date" }, "updated_at"),
+  nullVersion: m.versionTimeText(null, "created_at"),
+};
+out.binding = (() => {
+  const full = m.heroBindingProgress(readyNew, actives);
+  const partial = m.heroBindingProgress(draftGap, actives);
+  const groups = m.heroBindingGroups(readyNew, actives);
+  return {
+    bound: full.bound, total: full.total, missing: full.missing.length,
+    text: m.heroProgressText(full),
+    partialBound: partial.bound,
+    partialText: m.heroProgressText(partial),
+    emptyText: m.heroProgressText(m.heroBindingProgress(readyNew, [])),
+    groups: groups.map((g) => ({ style: g.style_name,
+      rows: g.variants.map((r) => ({ id: r.variant_id, sha: r.sha256 })) })),
+  };
+})();
+
+// ---- 详情图：按索引移除（重复 SHA）/ 上移下移边界 / 预览请求 ----
+const dupList = [SHA1, SHA2, SHA1, SHA3];
+out.removeByIndex = {
+  first: m.shasWithoutIndex(dupList, 0),
+  secondDup: m.shasWithoutIndex(dupList, 2),
+  last: m.shasWithoutIndex(dupList, 3),
+  outOfRange: m.shasWithoutIndex(dupList, 9),
+  negative: m.shasWithoutIndex(dupList, -1),
+  notArray: m.shasWithoutIndex(null, 0),
+  noMutate: dupList.length === 4,
+};
+out.shift = {
+  upFirst: m.shiftIndex(0, "up", 4),
+  up: m.shiftIndex(2, "up", 4),
+  down: m.shiftIndex(1, "down", 4),
+  downLast: m.shiftIndex(3, "down", 4),
+  badDirection: m.shiftIndex(1, "side", 4),
+  badIndex: m.shiftIndex(9, "up", 4),
+  emptyList: m.shiftIndex(0, "up", 0),
+};
+out.preview = {
+  req: m.previewRequest("calzas-rojas", SHA1, { filename: "a.png", title: "图 A" }),
+  defaultTitle: m.previewRequest("k", SHA2, {}),
+  encoded: m.previewRequest("a/b c", SHA1, {}),
+  badSha: m.previewRequest("k", "nope", {}),
+  noWindow: m.openSharedPreview("k", SHA1, {}),
+};
+// 移除动作兼容：set_ordered 按索引重建有序数组（重复 SHA 只删该位置）
+out.removeAction = m.detailActionBody("set_ordered",
+  { revision_id: "rev-0001", revision_number: 3 },
+  { variant_id: "v-1", sha256s: m.shasWithoutIndex([SHA1, SHA1, SHA2], 1) });
 
 // ---- 商品头缩略图（V2 10.4：只来自最近未归档 READY 版本的有效 Variant 绑定） ----
 // 1) 最近 updated_at 的 READY 版本中第一个活动 Variant 绑定（h-new 更新更晚）
@@ -803,9 +890,96 @@ def test_js_active_variants_dimension_and_status(facts: dict[str, Any]) -> None:
     assert facts["dimsArr"] == "negro · uni"
     assert facts["dimsNull"] == ""
     zh = facts["statusZh"]
-    assert zh["active"] == "活动" and zh["archived"] == "已归档"
-    assert zh["unknown"] == "mystery"             # 未知 token 不伪造翻译
+    assert zh["active"] == "启用中" and zh["archived"] == "已归档"
+    assert zh["unknown"] == "未知状态"
+    assert zh["nullStatus"] == "未知状态"
     assert zh["heroDraft"] == "草稿"
+    assert zh["heroReady"] == "可用"
+    assert zh["heroArchived"] == "已归档"
+    assert zh["heroUnknown"] == "未知状态" and zh["heroNull"] == "未知状态"
+    ps = facts["productStatus"]
+    # 商品状态词表：active / stopping / stopped / archived（未知不静默吞掉）
+    assert ps["active"] == "启用中"
+    assert ps["stopping"] == "停售中"
+    assert ps["stopped"] == "已停售"
+    assert ps["archived"] == "已归档"
+    assert ps["unknown"] == "未知状态" and ps["nullStatus"] == "未知状态"
+    # 款式 / 变体仍走 itemStatusZh：商品独有的 stopping/stopped 不进入条目词表
+    assert ps["itemActive"] == "启用中"
+    assert ps["itemStopping"] == "未知状态"
+    assert ps["itemStopped"] == "未知状态"
+    assert ps["itemUnknown"] == "未知状态"
+
+
+def test_js_hero_version_default_selection_and_dates(facts: dict[str, Any]) -> None:
+    """默认选中规则：优先最近可用（READY）且未归档的版本，否则最近更新时间版本；
+    列表日期取自 created_at / updated_at，无效值显示为 —。"""
+    p = facts["heroPick"]
+    assert p["prefersRecentReady"] == "h-new"      # READY 中最新的 updated_at
+    assert p["readyBeatsNewerDraft"] == "h-old"     # 可用优先于更新的草稿
+    assert p["fallbackRecent"] == "h-draft-new"     # 无可用 → 最近更新时间
+    assert p["single"] == "h-old"
+    assert p["empty"] is None and p["invalid"] is None
+    assert p["skipInvalidEntry"] == "h-old"         # 缺 id 的条目不参与选择
+    d = facts["heroDates"]
+    for key in ("created", "updated"):
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", d[key])
+    assert d["missing"] == "—" and d["bad"] == "—" and d["nullVersion"] == "—"
+
+
+def test_js_hero_binding_progress_and_groups(facts: dict[str, Any]) -> None:
+    """绑定进度只统计启用中变体；详情按款式分组逐变体给出绑定 sha 或未绑定。"""
+    b = facts["binding"]
+    assert b["bound"] == 2 and b["total"] == 2 and b["missing"] == 0
+    assert b["text"] == "全部绑定（2/2）"
+    assert b["partialBound"] == 1
+    assert b["partialText"] == "已绑定 1/2 个启用中变体"
+    assert b["emptyText"] == "无启用中变体"
+    assert len(b["groups"]) == 1
+    group = b["groups"][0]
+    assert group["style"] == "Dinosaurio"
+    assert group["rows"] == [
+        {"id": "v-1", "sha": "01" + "0" * 62},
+        {"id": "v-2", "sha": "02" + "0" * 62},
+    ]
+
+
+def test_js_detail_remove_by_index_and_move_bounds(facts: dict[str, Any]) -> None:
+    """重复 SHA 只能按索引删除与排序：删除不得折叠其它相同 SHA；上移 / 下移首尾与
+    非法输入不产生写入。"""
+    r = facts["removeByIndex"]
+    sha1, sha2, sha3 = ("01" + "0" * 62, "02" + "0" * 62, "03" + "0" * 62)
+    assert r["first"] == [sha2, sha1, sha3]
+    assert r["secondDup"] == [sha1, sha2, sha3]   # 删的是第 3 位的重复 SHA1
+    assert r["last"] == [sha1, sha2, sha1]
+    assert r["outOfRange"] == [sha1, sha2, sha1, sha3]
+    assert r["negative"] == [sha1, sha2, sha1, sha3]
+    assert r["notArray"] == []
+    assert r["noMutate"] is True
+    s = facts["shift"]
+    assert s["upFirst"] is None and s["downLast"] is None
+    assert s["up"] == 1 and s["down"] == 2
+    assert s["badDirection"] is None and s["badIndex"] is None
+    assert s["emptyList"] is None
+    # 删除动作仍走既有 set_ordered 合同（不新增删除 API）
+    action = facts["removeAction"]
+    assert action["action"] == "set_ordered"
+    assert action["variant_id"] == "v-1"
+    assert action["sha256s"] == [sha1, sha2]
+
+
+def test_js_shared_preview_request_and_absent_layer(facts: dict[str, Any]) -> None:
+    """共享预览请求只由受控 gallery 相对路径组成；共享层缺失（Node / 无全局）时
+    openSharedPreview 安全返回 false，不自行构造预览 DOM。"""
+    p = facts["preview"]
+    sha1, sha2 = "01" + "0" * 62, "02" + "0" * 62
+    assert p["req"]["src"] == f"/api/v1/products/calzas-rojas/gallery/{sha1}"
+    assert p["req"]["title"] == "图 A" and p["req"]["alt"] == "a.png"
+    assert p["defaultTitle"]["src"] == f"/api/v1/products/k/gallery/{sha2}"
+    assert p["defaultTitle"]["title"] == "图片预览"
+    assert "%2F" in p["encoded"]["src"] and "%20" in p["encoded"]["src"]
+    assert p["badSha"] is None
+    assert p["noWindow"] is False
 
 
 def test_js_cover_only_ready_binding(facts: dict[str, Any]) -> None:
@@ -1057,20 +1231,20 @@ def test_js_time_bytes_and_gallery_usage_filter(facts: dict[str, Any]) -> None:
 # ================================================================ 源码级回归（媒体控件生命周期 S4-03B）
 
 def test_media_js_detail_style_select_enables_on_active_styles() -> None:
-    """款式选择器：载入成功且有活动款式 → 移除 disabled 与 aria-busy；无活动款式 →
+    """款式选择器：载入成功且有启用中款式 → 移除 disabled 与 aria-busy；无启用中款式 →
     保持 disabled 并显示明确空态；选项与 change 监听只构建一次（mdPopulated 守卫）。"""
     src = _code_only()
     # 模板初始为 disabled + aria-busy：载入结束必须二者都处理
     assert 'select.removeAttribute("aria-busy")' in src
-    assert "select.disabled = false;" in src          # 有活动款式 → 启用
-    assert "select.disabled = true;" in src           # 无活动款式 → 保持不可写
-    # 无活动款式时不残留“载入中”占位，给出明确空态文案
-    assert "无活动款式或变体" in src
+    assert "select.disabled = false;" in src          # 有启用中款式 → 启用
+    assert "select.disabled = true;" in src           # 无启用中款式 → 保持不可写
+    # 无启用中款式时不残留“载入中”占位，给出明确空态文案
+    assert "无启用中款式或变体" in src
     # 重复 refreshAll / renderDetailPanel 不得重复建项 / 重复绑 change
     assert 'select.dataset.mdPopulated = "1";' in src
-    assert "if (select.dataset.mdPopulated) return;" in src
-    # 选择器 value 随当前变体的款式同步
-    assert "styleSelect.value = variant.style_value" in src
+    assert "if (!select.dataset.mdPopulated) {" in src
+    # 选择器 value 与模型中的款式筛选同步
+    assert "select.value = state.selectedStyleId || " in src
 
 
 def test_media_js_detail_actions_preserve_controls_lifecycle() -> None:
@@ -1127,3 +1301,76 @@ def test_media_js_load_identity_and_controls_busy_reset() -> None:
     assert 'productName.textContent = "商品资料加载失败"' in src
     # 款式选择器也结束 aria-busy（见 select 同步）
     assert 'select.removeAttribute("aria-busy")' in src
+
+
+# ================================================================ 源码级回归（V2 图片工作区重构）
+
+def test_media_js_shared_preview_layer_usage() -> None:
+    """大图预览统一使用已存在的 window.CommerceOpsMediaPreview；media.js 不自行构造预览层
+    DOM（预览层 id / class 只由 media_preview.js 持有）。"""
+    src = _code_only()
+    # 只在运行时读取共享全局入口，并调用其 open
+    assert "window.CommerceOpsMediaPreview" in src
+    assert "typeof api.open === \"function\"" in src
+    assert "api.open(request) === true" in src
+    # 共享层缺失时不构造替代 DOM：不出现预览层 id / class 合同
+    for token in ("media-preview-dialog", "media-preview-overlay",
+                  "media-preview-stage", "media-preview-close"):
+        assert token not in src, f"media.js 不得自行构造共享预览层 DOM：{token}"
+    # 受控 gallery 相对路径 + 中文标题/替代文本之外不传递其它字段
+    assert "previewRequest(" in src
+    assert "mediaUrls(productKey, sha256).read" in src
+
+
+def test_media_js_hero_list_dates_progress_and_low_weight_tags() -> None:
+    """主图版本列表：显示版本名 + created_at / updated_at + 绑定进度；草稿 / 可用 /
+    已归档为低权重标签；READY 只表达为可用，不产生当前 / 默认主图字段。"""
+    src = _code_only()
+    assert 'versionTimeText(version, "created_at")' in src
+    assert 'versionTimeText(version, "updated_at")' in src
+    assert "heroProgressText(progress)" in src
+    assert "heroBindingProgress(version, actives)" in src
+    # 低权重标签由 hero-tag + 状态中文映射生成
+    assert 'statusTag(heroStatusZh(version.status), status, "hero-tag")' in src
+    # 默认选中规则走纯函数；列表点击即选中（不写业务字段）
+    assert "pickDefaultHeroVersion(list)" in src
+    # READY 不充当当前 / 默认主图：不出现对应业务字段名
+    for token in ("is_default", "default_hero", "current_hero", "hero_is_default"):
+        assert token not in src, f"不得引入默认 / 当前主图字段：{token}"
+
+
+def test_media_js_detail_grouped_by_style_and_index_actions() -> None:
+    """详情图：按款式分组、变体同屏；上移 / 下移 / 拖拽走既有 move，移除按索引走既有
+    set_ordered（重复 SHA 不折叠），不新增删除动作。"""
+    src = _code_only()
+    assert "groupVariantsByStyle(visible)" in src
+    assert "md-style-group" in src and "md-strip" in src
+    # 上移 / 下移：纯函数算目标下标 + 既有 move 动作
+    assert "shiftIndex(index, direction, variant.shas.length)" in src
+    assert 'postDetailAction("move", {' in src
+    # 移除：按索引重建有序数组后走既有 set_ordered
+    assert "shasWithoutIndex(current, index)" in src
+    assert 'postDetailAction("set_ordered", {' in src
+    # 不新增删除动作 / 不引入其它详情图写动作
+    assert "remove_at" not in src and "delete_media" not in src
+    for action in ("set_ordered", "replace_at", "move", "apply_source_to_all"):
+        assert f'"{action}"' in src
+    # 应用操作文案统一为“全部启用中变体”
+    assert "应用到全部启用中变体" in src
+    assert "应用到全部变体" not in src
+
+
+def test_media_js_status_wording_unified() -> None:
+    """状态文案按对象语义统一：商品/款式/变体启用中，主图 READY 可用，未知为未知状态；
+    商品状态单走 productStatusZh（含 stopping / stopped），款式 / 变体保持 itemStatusZh。"""
+    src = _code_only()
+    assert 'active: "启用中"' in src
+    assert 'ready: "可用"' in src
+    assert 'stopping: "停售中"' in src and 'stopped: "已停售"' in src
+    assert 'STATUS_UNKNOWN_ZH = "未知状态"' in src
+    assert 'export function productStatusZh(status)' in src
+    # 身份头用商品状态词表，不使用条目词表
+    assert 'productStatusZh(view.product_status)' in src
+    assert 'itemStatusZh(view.product_status)' not in src
+    assert '"活动变体"' not in src
+    assert "启用中变体" in src

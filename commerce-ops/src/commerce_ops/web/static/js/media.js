@@ -1,6 +1,6 @@
 /* Commerce Ops Platform · 商品图片管理前端模块（S4-03B；对接 S4-02 冻结媒体 API）。
  *
- * 职责边界（严格保持 allowlist；页面壳 / 模板 / CSS 属 S4-03A 冻结 DOM 合同）：
+ * 职责边界（严格保持 allowlist；页面壳 / 模板 / CSS 属页面壳 DOM 合同）：
  *   - 只调用冻结媒体 API：
  *       · GET  /api/v1/products/{key}/media-workspace   （工作区摘要 / 款式 / 变体 /
  *         详情图有序列表，source Revision 身份）
@@ -14,12 +14,21 @@
  *         rename_draft/set_binding/remove_binding/promote/archive/delete_draft）
  *   - 服务端投影是权威状态：写成功后重新 GET 工作区 / 素材库 / 版本列表并整体重渲染，
  *     不把 DOM 当权威状态、不模拟成功；加载失败只显示中文错误。
- *   - 详情图只操作所选 Variant 的独立有序列表；拖拽用 Pointer Events（图片本体与顶部
- *     ⋮⋮ 手柄均可 pointerdown，4px 位移阈值后 setPointerCapture，按指针相对卡片中心
- *     实时计算插入位置），不依赖原生透明拖影 / drop 命中 / HTML5 drag/drop。
+ *   - 主图版本：版本列表 + 选中版本详情。列表显示版本名、created_at / updated_at 与
+ *     绑定进度；默认优先选最近可用且未归档的 READY 版本，否则选最近更新时间版本。
+ *     详情按款式分组逐个启用中变体展示绑定主图缩略图、未绑定状态与可预览大图。READY
+ *     只是“可用”的版本状态，不产生当前主图 / 默认主图业务字段。
+ *   - 详情图：按款式分组、启用中变体同屏展示，每个变体一行有序缩略图条；添加 / 替换 /
+ *     移除 / 上移 / 下移 / 拖拽排序全部走既有动作合同（set_ordered / replace_at /
+ *     move）。移除按索引从有序数组删除（重复 SHA 也能精确删除指定位置），不新增删除
+ *     API；拖拽用 Pointer Events（图片本体与顶部 ⋮⋮ 手柄均可 pointerdown，4px 位移
+ *     阈值后 setPointerCapture，按指针相对卡片中心实时计算插入位置），不依赖原生透明
+ *     拖影 / drop 命中 / HTML5 drag/drop。
  *   - 替换图片是单次交互：文件选择 change 后先上传 Gallery，再用返回 sha256 发
  *     replace_at；链路任一阶段失败都保留原列表并显示具体中文阶段。文件 input 每次
  *     完成后清空以允许重选同文件。
+ *   - 大图预览统一调用已存在的共享预览层 window.CommerceOpsMediaPreview（素材库缩略图、
+ *     详情图卡片、主图绑定缩略图共用）；本模块不构造预览层 DOM，共享层缺失时安全降级。
  *   - 写请求串行（单飞队列），全部带每次用户意图唯一的 Idempotency-Key 与
  *     X-CSRF-Token；保存中明确提示并阻止第二次重排。
  *   - 所有动态文本用 textContent / DOM API，绝不用 HTML 字符串拼接用户数据；媒体
@@ -68,13 +77,19 @@ export const HERO_ACTIONS = Object.freeze([
 export const HERO_VERSION_NAME_MAX = 60;
 export const HERO_VERSION_NAME_RE = /^[\p{L}\p{Nd}_-]{1,60}$/u;
 
-//: 通用条目 / 商品状态 token → 中文（未知 token 保留原文，不伪造翻译）。
-export const ITEM_STATUS_ZH = Object.freeze({
-  active: "活动", archived: "已归档", inactive: "停用", draft: "草稿",
+//: 商品状态 token → 中文（product-core ProductStatus：active / stopping / stopped /
+//: archived；未知 / 非字符串如实标注为未知状态）。
+export const PRODUCT_STATUS_ZH = Object.freeze({
+  active: "启用中", stopping: "停售中", stopped: "已停售", archived: "已归档",
 });
-//: Hero 版本状态 token → 中文。
+//: 条目（款式 / 变体）状态 token → 中文（active 统一表达为“启用中”；未知状态如实标注）。
+export const STATUS_UNKNOWN_ZH = "未知状态";
+export const ITEM_STATUS_ZH = Object.freeze({
+  active: "启用中", archived: "已归档", inactive: "停用", draft: "草稿",
+});
+//: 主图版本状态 token → 中文（READY 只表达为“可用”，不表达“当前 / 默认”语义）。
 export const HERO_STATUS_ZH = Object.freeze({
-  draft: "草稿", ready: "就绪", archived: "已归档",
+  draft: "草稿", ready: "可用", archived: "已归档",
 });
 //: 动作结果状态 → 中文（写响应 data.status）。
 export const APPLY_STATUS_ZH = Object.freeze({
@@ -109,6 +124,10 @@ export const LOAD_FALLBACK_TEXT = "加载失败，请刷新页面重试";
 /* ---------------------------------------------------------------------------
  * 纯函数（导出；Node 可确定性测试）
  * ------------------------------------------------------------------------- */
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
 
 export function isOpaqueToken(value) {
   return typeof value === "string" && OPAQUE_TOKEN_RE.test(value);
@@ -152,6 +171,18 @@ export function mediaUrls(productKey, sha256) {
   const key = typeof productKey === "string" ? productKey : "";
   const sha = isSha256(sha256) ? sha256 : "";
   return { read: API.galleryMedia(key, sha) };
+}
+
+//: 共享预览层请求参数（唯一的大图数据形状）：非法 sha → null（fail-closed）。
+//: src 复用受控 gallery 相对路径；title / alt / filename 全部走 textContent。
+export function previewRequest(productKey, sha256, meta) {
+  if (!isSha256(sha256)) return null;
+  const m = meta && typeof meta === "object" ? meta : {};
+  const filename = typeof m.filename === "string" ? m.filename : "";
+  const title = typeof m.title === "string" && m.title
+    ? m.title : (filename || "图片预览");
+  const alt = typeof m.alt === "string" && m.alt ? m.alt : (filename || title);
+  return { src: mediaUrls(productKey, sha256).read, alt, title, filename };
 }
 
 //: 拖拽激活判定：位移（欧氏距离）≥ 阈值（4px）才算真正拖拽（短拖不写）。
@@ -205,6 +236,31 @@ export function arrayMove(list, fromIndex, toIndex) {
   return out;
 }
 
+//: 按索引移除（重复 SHA 也能精确删除指定位置；非法下标返回拷贝而非报错）。
+//: 删除必须经 set_ordered 提交，不新增删除 API。
+export function shasWithoutIndex(list, index) {
+  if (!Array.isArray(list)) return [];
+  const target = Number(index);
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    if (i !== target) out.push(list[i]);
+  }
+  return out;
+}
+
+//: 上移 / 下移目标下标：direction ∈ up|down；越界或非法 → null（不写）。
+export function shiftIndex(index, direction, length) {
+  const i = Number(index);
+  const n = Number(length);
+  if (!Number.isInteger(i) || !Number.isInteger(n)) return null;
+  if (i < 0 || i >= n) return null;
+  const delta = direction === "up" ? -1 : (direction === "down" ? 1 : 0);
+  if (delta === 0) return null;
+  const target = i + delta;
+  if (target < 0 || target >= n) return null;
+  return target;
+}
+
 //: 两个有序 sha 数组是否逐项相同（回滚 / 快照核验）。
 export function sameShaOrder(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b)) return false;
@@ -238,21 +294,33 @@ export function dimensionText(dimensions) {
   return parts.join(" · ");
 }
 
-//: 条目状态 token → 中文（未知保留原文）。
-export function itemStatusZh(status) {
-  return typeof status === "string" && Object.prototype.hasOwnProperty.call(
-    ITEM_STATUS_ZH, status) ? ITEM_STATUS_ZH[status] : (status || "未知");
+//: 商品状态 token → 中文：active = 启用中；未知 token / 非字符串 = 未知状态。
+export function productStatusZh(status) {
+  if (typeof status !== "string" || !hasOwn(PRODUCT_STATUS_ZH, status)) {
+    return STATUS_UNKNOWN_ZH;
+  }
+  return PRODUCT_STATUS_ZH[status];
 }
 
-//: Hero 版本状态 token → 中文（未知保留原文）。
+//: 条目（款式 / 变体）状态 token → 中文：active = 启用中；未知 = 未知状态。
+export function itemStatusZh(status) {
+  if (typeof status !== "string" || !hasOwn(ITEM_STATUS_ZH, status)) {
+    return STATUS_UNKNOWN_ZH;
+  }
+  return ITEM_STATUS_ZH[status];
+}
+
+//: Hero 版本状态 token → 中文：ready = 可用；未知 = 未知状态。
 export function heroStatusZh(status) {
-  return typeof status === "string" && Object.prototype.hasOwnProperty.call(
-    HERO_STATUS_ZH, status) ? HERO_STATUS_ZH[status] : (status || "未知");
+  if (typeof status !== "string" || !hasOwn(HERO_STATUS_ZH, status)) {
+    return STATUS_UNKNOWN_ZH;
+  }
+  return HERO_STATUS_ZH[status];
 }
 
 export function applyStatusZh(status) {
-  return typeof status === "string" && Object.prototype.hasOwnProperty.call(
-    APPLY_STATUS_ZH, status) ? APPLY_STATUS_ZH[status] : (status || "");
+  if (typeof status !== "string" || !hasOwn(APPLY_STATUS_ZH, status)) return "";
+  return APPLY_STATUS_ZH[status];
 }
 
 //: 版本时间戳（优先 updated_at，其次 created_at；无效返回 0）。
@@ -263,14 +331,38 @@ export function versionTimeMs(version) {
   return Number.isFinite(t) ? t : 0;
 }
 
-//: 变体展开（含样式上下文）：只取「活动样式中的活动变体」（归档样式遮蔽活动变体，
-//: 与服务端活动变体口径一致），保持原始顺序。detail_media 每项只读 sha256/filename。
+//: 版本时间展示（列表同时给出 created_at 与 updated_at；无效 → "—"）。
+export function versionTimeText(version, field) {
+  if (!version || typeof version !== "object") return "—";
+  const raw = field === "created_at" ? version.created_at : version.updated_at;
+  if (typeof raw !== "string" || raw === "") return "—";
+  const t = Date.parse(raw);
+  if (!Number.isFinite(t)) return "—";
+  return formatCheckTime(new Date(t));
+}
+
+//: 选中版本默认规则：优先最近可用（READY）且未归档的版本，否则最近更新时间版本；
+//: 无版本 → null。这里只决定界面默认选中项，不产生任何业务默认 / 当前主图字段。
+export function pickDefaultHeroVersion(versions) {
+  const list = (Array.isArray(versions) ? versions : []).filter(
+    (v) => v && typeof v === "object" && typeof v.hero_version_id === "string"
+      && v.hero_version_id !== "");
+  if (list.length === 0) return null;
+  const byRecent = (a, b) => versionTimeMs(b) - versionTimeMs(a);
+  const ready = list.filter((v) => v.status === "ready").sort(byRecent);
+  if (ready.length > 0) return ready[0].hero_version_id;
+  const rest = list.slice().sort(byRecent);
+  return rest.length > 0 ? rest[0].hero_version_id : null;
+}
+
+//: 变体展开（含样式上下文）：只取「启用中样式中的启用中变体」（归档样式遮蔽启用中
+//: 变体，与服务端口径一致），保持原始顺序。detail_media 每项只读 sha256/filename。
 export function activeVariantsOf(view) {
   const styles = view && Array.isArray(view.styles) ? view.styles : [];
   const out = [];
   for (const style of styles) {
     if (!style || typeof style !== "object") continue;
-    // 活动样式遮蔽规则与服务端一致：只把 status === "active" 的样式计入。
+    // 归档样式遮蔽规则与服务端一致：只把 status === "active" 的样式计入。
     if (style.status !== "active") continue;
     const variants = Array.isArray(style.variants) ? style.variants : [];
     for (const v of variants) {
@@ -315,9 +407,76 @@ export function variantLabel(v, style) {
   return styleName ? `${styleName} / ${base}` : base;
 }
 
+//: 按款式分组（保持工作区顺序）；用于详情图分组展示与主图绑定行分组。
+export function groupVariantsByStyle(variants) {
+  const groups = [];
+  const byKey = new Map();
+  for (const v of (Array.isArray(variants) ? variants : [])) {
+    if (!v || typeof v !== "object") continue;
+    const key = v.style_value || v.style_key || v.style_name || "";
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        style_key: key,
+        style_name: v.style_name || key || "（未命名款式）",
+        variants: [],
+      };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    group.variants.push(v);
+  }
+  return groups;
+}
+
+//: 选中版本的绑定行（按款式分组）：只覆盖启用中变体，每行给出绑定 sha 或未绑定。
+export function heroBindingGroups(version, activeVariants) {
+  const bound = new Map();
+  const bindings = version && Array.isArray(version.bindings)
+    ? version.bindings : [];
+  for (const b of bindings) {
+    if (b && typeof b === "object" && typeof b.variant_id === "string"
+        && isSha256(b.sha256) && !bound.has(b.variant_id)) {
+      bound.set(b.variant_id, b.sha256);
+    }
+  }
+  const rows = (Array.isArray(activeVariants) ? activeVariants : []).map((v) => ({
+    variant_id: v.variant_id,
+    label: v.label,
+    internal_sku: v.internal_sku || null,
+    style_value: v.style_value,
+    style_name: v.style_name,
+    sha256: bound.has(v.variant_id) ? bound.get(v.variant_id) : null,
+  }));
+  return groupVariantsByStyle(rows);
+}
+
+//: 绑定进度：只统计启用中变体（与工作区口径一致）。
+export function heroBindingProgress(version, activeVariants) {
+  const rows = [];
+  for (const group of heroBindingGroups(version, activeVariants)) {
+    for (const row of group.variants) rows.push(row);
+  }
+  const bound = rows.filter((r) => isSha256(r.sha256)).length;
+  return {
+    bound,
+    total: rows.length,
+    missing: rows.filter((r) => !isSha256(r.sha256)),
+  };
+}
+
+//: 绑定进度文案（列表与详情共用；低权重文本，不表达“当前主图”）。
+export function heroProgressText(progress) {
+  const bound = Number(progress && progress.bound) || 0;
+  const total = Number(progress && progress.total) || 0;
+  if (total === 0) return "无启用中变体";
+  if (bound >= total) return `全部绑定（${bound}/${total}）`;
+  return `已绑定 ${bound}/${total} 个启用中变体`;
+}
+
 //: 商品头缩略图（V2 10.4；只用于后台识别，不写回）：只取最近 updated_at 的
-//: 未归档 READY 版本中第一个有效活动 Variant 绑定；无可用 READY 绑定 →
-//: 中文占位图。不回退详情图 / Gallery。
+//: 未归档 READY 版本中第一个有效启用中 Variant 绑定；无可用 READY 绑定 →
+//: 中文占位图。不回退详情图 / Gallery，也不产生默认主图语义。
 export function coverPick({ view, versions }) {
   const actives = activeVariantsOf(view);
   const activeIds = new Set(actives.map((v) => v.variant_id));
@@ -344,7 +503,7 @@ export function coverPick({ view, versions }) {
            placeholder: "暂无可用主图" };
 }
 
-//: Hero 版本按状态允许的动作（READY / ARCHIVED 只读；READY 只可克隆 / 归档）。
+//: Hero 版本按状态允许的动作（可用 / 已归档只读；可用只可克隆 / 归档）。
 export function heroActionsFor(status) {
   if (status === "draft") {
     return ["set_binding", "remove_binding", "rename_draft", "promote",
@@ -383,8 +542,7 @@ export function errorReason(payload) {
 export function apiErrorZh(payload, fallback = ERROR_FALLBACK_TEXT) {
   if (payload && payload.error && payload.error.code) {
     const code = payload.error.code;
-    if (typeof code === "string"
-        && Object.prototype.hasOwnProperty.call(ERROR_TEXT, code)) {
+    if (typeof code === "string" && hasOwn(ERROR_TEXT, code)) {
       return ERROR_TEXT[code];
     }
   }
@@ -423,9 +581,9 @@ export function deriveMediaDiagnostics({ activeVariants, heroVersions, gallerySh
       push({
         severity: "high",
         code: "variant_missing_hero_binding",
-        impact: `活动变体 ${v.label}`,
+        impact: `启用中变体 ${v.label}`,
         fact: "没有任何 DRAFT / READY 主图绑定，商品无法选用可用主图。",
-        suggestion: "新建草稿并为该变体绑定主图后发布（READY）。",
+        suggestion: "新建草稿并为该变体绑定主图后发布（可用）。",
         entry: ENTRY_ZH.hero,
       });
     } else if (!hasReady && hasDraft) {
@@ -436,9 +594,9 @@ export function deriveMediaDiagnostics({ activeVariants, heroVersions, gallerySh
       push({
         severity: "medium",
         code: "variant_missing_ready_binding",
-        impact: `活动变体 ${v.label}`,
-        fact: `暂无 READY 主图；草稿「${names}」已覆盖该缺口。`,
-        suggestion: "发布（READY）覆盖该变体的草稿后即可消除。",
+        impact: `启用中变体 ${v.label}`,
+        fact: `暂无可用主图；草稿「${names}」已覆盖该缺口。`,
+        suggestion: "把覆盖该变体的草稿发布为可用版本后即可消除。",
         entry: ENTRY_ZH.hero,
       });
     }
@@ -446,7 +604,7 @@ export function deriveMediaDiagnostics({ activeVariants, heroVersions, gallerySh
       push({
         severity: "high",
         code: "variant_missing_detail_media",
-        impact: `活动变体 ${v.label}`,
+        impact: `启用中变体 ${v.label}`,
         fact: "详情图为空，至少需要 1 张详情图。",
         suggestion: "在详情图区为该变体添加详情图。",
         entry: ENTRY_ZH.detail,
@@ -460,7 +618,7 @@ export function deriveMediaDiagnostics({ activeVariants, heroVersions, gallerySh
         push({
           severity: "high",
           code: "sha_not_in_gallery",
-          impact: `活动变体 ${v.label} 的详情图`,
+          impact: `启用中变体 ${v.label} 的详情图`,
           fact: `引用的图片（${sha.slice(0, 12)}…）不在素材库中。`,
           suggestion: "在素材库重新上传对应图片并替换该详情图。",
           entry: ENTRY_ZH.gallery,
@@ -615,6 +773,57 @@ export function fmtBytes(bytes) {
   return kb < 1024 ? `${Math.round(kb)} KB` : `${(kb / 1024).toFixed(1)} MB`;
 }
 
+//: 用新有序 sha 数组生成指定变体的详情图视图（乐观显示 / 回滚共用；入参为纯
+//: media-workspace view，不含模块运行态）。元数据（filename 等）按 sha 建立映射后
+//: 重组，保证乐观态 sha ↔ filename 对应，移动后不出现“新顺序配旧文件名”错位。
+//: 导出供 Node 定向测试。
+export function optimisticViewFor(view, variantId, shas) {
+  const styles = (view && Array.isArray(view.styles) ? view.styles : [])
+    .map((style) => {
+      const variants = (Array.isArray(style.variants) ? style.variants : [])
+        .map((v) => {
+          if (v.variant_id !== variantId) return v;
+          const metaBySha = new Map();
+          for (const item of (Array.isArray(v.detail_media)
+            ? v.detail_media : [])) {
+            if (!item || typeof item !== "object") continue;
+            if (typeof item.sha256 === "string" && !metaBySha.has(item.sha256)) {
+              metaBySha.set(item.sha256, item);
+            }
+          }
+          const detailMedia = shas.map((sha) => {
+            const meta = metaBySha.get(sha);
+            return { sha256: sha, filename: meta
+              && typeof meta.filename === "string" ? meta.filename : null };
+          });
+          return { ...v, detail_media: detailMedia };
+        });
+      return { ...style, variants };
+    });
+  return { ...(view || {}), styles };
+}
+
+/* ---------------------------------------------------------------------------
+ * 共享预览层接线（window.CommerceOpsMediaPreview；本模块不构造预览 DOM）
+ * ------------------------------------------------------------------------- */
+
+//: 读取共享预览层全局入口（缺失 / 非浏览器环境 → null，调用方安全降级）。
+export function sharedPreviewApi() {
+  if (typeof window === "undefined" || !window) return null;
+  const api = window.CommerceOpsMediaPreview;
+  if (api && typeof api.open === "function") return api;
+  return null;
+}
+
+//: 打开共享预览层（唯一大图入口）。返回是否成功交给共享层；缺层 / 非法 sha → false。
+export function openSharedPreview(productKey, sha256, meta) {
+  const request = previewRequest(productKey, sha256, meta);
+  if (!request) return false;
+  const api = sharedPreviewApi();
+  if (!api) return false;
+  return api.open(request) === true;
+}
+
 /* ---------------------------------------------------------------------------
  * 浏览器元信息 / 请求封装（只在 document 环境被调用）
  * ------------------------------------------------------------------------- */
@@ -701,13 +910,13 @@ function el(tag, attrs = {}, children = []) {
     else if (k === "disabled") node.disabled = v;
     else if (k === "hidden") node.hidden = v;
     else if (k === "checked") node.checked = v;
-    else if (k === "src" || k === "alt" || k === "value" || k === "type"
-      || k === "name" || k === "for" || k === "accept" || k === "role"
-      || k === "aria-label" || k === "aria-hidden" || k === "tabindex"
-      || k === "title") {
+    else if (k.startsWith("aria-") || k.startsWith("data-")) {
       node.setAttribute(k, v);
-    } else if (k.startsWith("data-")) node.setAttribute(k, v);
-    else if (k === "draggable") node.draggable = v;
+    } else if (k === "src" || k === "alt" || k === "value" || k === "type"
+      || k === "name" || k === "for" || k === "accept" || k === "role"
+      || k === "tabindex" || k === "title") {
+      node.setAttribute(k, v);
+    } else if (k === "draggable") node.draggable = v;
     else node[k] = v;
   }
   for (const c of Array.isArray(children) ? children : [children]) {
@@ -733,6 +942,14 @@ function button(text, extraClass, onClick) {
   });
   if (onClick) b.addEventListener("click", onClick);
   return b;
+}
+
+//: 低权重状态标签（草稿 / 可用 / 已归档等；状态不只靠颜色，含文本）。
+function statusTag(label, statusToken, prefixClass) {
+  return el("span", {
+    class: `${prefixClass} is-${statusToken || "unknown"}`,
+    text: label,
+  });
 }
 
 /* ---------------------------------------------------------------------------
@@ -786,7 +1003,7 @@ function paintBusy(on, label) {
   for (const node of busies) {
     node.textContent = on ? "正在保存…" : "";
   }
-  // “应用到全部变体”按钮在保存期间禁用，写结束立即恢复（与写队列生命周期同步）。
+  // “应用到全部启用中变体”按钮在保存期间禁用，写结束立即恢复（与写队列生命周期同步）。
   syncApplyAllDisabled();
 }
 
@@ -810,16 +1027,24 @@ function clearNode(node) {
   if (node) node.replaceChildren();
 }
 
+//: 选中变体：保留仍存在的选择，否则回退到第一个启用中变体（详情图源变体）。
 function defaultSelection(stateNow) {
   const actives = activeVariantsOf(stateNow.view);
-  if (actives.length === 0) return;
+  if (actives.length === 0) {
+    stateNow.selectedVariantId = null;
+    return;
+  }
   const want = stateNow.selectedVariantId;
   if (want && actives.some((v) => v.variant_id === want)) return;
-  const styleId = stateNow.selectedStyleId;
-  const inStyle = styleId
-    ? actives.find((v) => v.style_value === styleId) : null;
-  stateNow.selectedVariantId = (inStyle || actives[0]).variant_id;
-  stateNow.selectedStyleId = (inStyle || actives[0]).style_value || null;
+  stateNow.selectedVariantId = actives[0].variant_id;
+}
+
+//: 选中版本：保留仍存在的选择，否则按默认规则（最近可用 READY，其次最近更新时间）。
+function defaultHeroSelection(stateNow) {
+  const list = Array.isArray(stateNow.hero) ? stateNow.hero : [];
+  const want = stateNow.selectedHeroId;
+  if (want && list.some((h) => h && h.hero_version_id === want)) return;
+  stateNow.selectedHeroId = pickDefaultHeroVersion(list);
 }
 
 async function refreshAll({ label = "" } = {}) {
@@ -828,6 +1053,7 @@ async function refreshAll({ label = "" } = {}) {
   state.gallery = loaded.gallery;
   state.hero = loaded.hero;
   defaultSelection(state);
+  defaultHeroSelection(state);
   renderAll();
 }
 
@@ -840,98 +1066,91 @@ function renderAll() {
 }
 
 /* ---------------------------------------------------------------------------
- * 身份栏（商品摘要 / 缩略图 / 统计）
+ * 身份头（商品摘要 / 封面 / 统计；与商品详情 / 库存页同一层级）
  * ------------------------------------------------------------------------- */
 
-//: 身份栏加载结束：清除 #product-identity 的 aria-busy。成功路径内容已由 renderIdentity
+//: 身份头加载结束：清除 #product-identity 的 aria-busy。成功路径内容已由 renderIdentity
 //: 填充真实数据；失败路径只留错误事实（不伪装就绪）。两种情况下都不再处于“忙”态。
 function endIdentityBusy() {
   const identity = document.getElementById("product-identity");
   if (identity) identity.removeAttribute("aria-busy");
 }
 
+function setCellTexts(host, selector, values) {
+  if (!host) return;
+  const cells = host.querySelectorAll(selector);
+  values.forEach((value, i) => {
+    const cell = cells[i];
+    if (cell) cell.textContent = value == null ? "—" : String(value);
+  });
+}
+
 function renderIdentity() {
-  const view = state.view;
+  const view = state.view || {};
   const nameNode = document.getElementById("product-name");
-  const metaNode = document.getElementById("product-meta");
-  const statsNode = document.getElementById("product-stats");
   if (nameNode) nameNode.textContent = view.product_name || "（未命名商品）";
-  if (metaNode) {
-    const chunks = [];
-    const pStatus = itemStatusZh(view.product_status);
-    chunks.push(`状态：${pStatus}`);
-    if (view.product_type_key) chunks.push(`类型：${view.product_type_key}`);
-    if (view.revision_id) chunks.push(`Revision：${view.revision_id}`);
-    if (view.revision_number != null) chunks.push(`（#${view.revision_number}）`);
-    metaNode.textContent = chunks.join(" · ");
-  }
-  if (statsNode) {
-    const assets = state.gallery.length;
-    statsNode.textContent =
-      `款式 ${view.style_count != null ? view.style_count : "—"} · `
-      + `变体 ${view.variant_count != null ? view.variant_count : "—"}`
-      + `（活动 ${view.active_variant_count != null
-        ? view.active_variant_count : "—"}）`
-      + ` · 素材 ${assets}`;
-  }
+  const keyNode = document.getElementById("product-key");
+  if (keyNode) keyNode.textContent = state.key || view.product_key || "";
+  // 身份层级与商品详情 / 库存页一致：状态 / 类型 / 当前 Revision 各占一格。
+  const revision = view.revision_id
+    ? `#${view.revision_number != null ? view.revision_number : "—"}`
+      + ` · ${view.revision_id}`
+    : "—";
+  setCellTexts(document.getElementById("product-meta"), "dd", [
+    productStatusZh(view.product_status),
+    view.product_type_key || "未分类",
+    revision,
+  ]);
+  setCellTexts(document.getElementById("product-stats"), ".stat-value", [
+    view.style_count != null ? view.style_count : "—",
+    view.variant_count != null ? view.variant_count : "—",
+    view.active_variant_count != null ? view.active_variant_count : "—",
+    state.gallery.length,
+  ]);
   renderCover();
   endIdentityBusy();
-  liveStatus("已就绪");
+  liveStatus("已载入");
 }
 
 function renderCover() {
   const coverEl = document.getElementById("product-cover");
   if (!coverEl) return;
-  const cover = coverPick({
-    view: state.view, versions: state.hero,
-  });
-  if (coverEl.tagName === "IMG") {
-    if (cover.sha256) {
-      coverEl.src = mediaUrls(state.key, cover.sha256).read;
-      coverEl.alt = cover.label || "商品图片";
-    } else {
-      coverEl.removeAttribute("src");
-      coverEl.alt = cover.placeholder || "暂无图片";
-    }
+  const cover = coverPick({ view: state.view, versions: state.hero });
+  clearNode(coverEl);
+  coverEl.append(el("span", { class: "cover-title", text: "识别封面" }));
+  if (!cover.sha256) {
+    coverEl.append(el("span", { class: "cover-state",
+      text: cover.placeholder || "暂无可用主图" }));
     return;
   }
-  clearNode(coverEl);
-  if (cover.sha256) {
-    const img = el("img", {
-      class: "md-cover-img", alt: cover.label || "商品图片",
-      draggable: false, style: "max-width:88px;max-height:88px;"
-        + "object-fit:cover;border-radius:6px;display:block;",
-    });
-    img.src = mediaUrls(state.key, cover.sha256).read;
-    img.addEventListener("error", () => {
-      clearNode(coverEl);
-      coverEl.append(el("span", { class: "md-cover-none",
-        text: cover.placeholder || "暂无图片" }));
-    });
-    coverEl.append(img);
-  } else {
-    coverEl.append(el("span", { class: "md-cover-none",
-      text: cover.placeholder || "暂无图片" }));
-  }
+  const img = el("img", {
+    class: "cover-img", alt: cover.label || "后台识别封面缩略图",
+    draggable: false,
+  });
+  img.src = mediaUrls(state.key, cover.sha256).read;
+  img.addEventListener("error", () => {
+    clearNode(coverEl);
+    coverEl.append(el("span", { class: "cover-title", text: "识别封面" }));
+    coverEl.append(el("span", { class: "cover-state", text: "封面暂不可用" }));
+  });
+  coverEl.append(img);
 }
 
 /* ---------------------------------------------------------------------------
- * 素材库（只读浏览 + 用途筛选 + 大图查看器）
+ * 素材库（只读浏览 + 用途筛选 + 共享预览）
  * ------------------------------------------------------------------------- */
 
 function thumbnailImg(key, sha256, altText, sizePx) {
   const img = el("img", {
     alt: altText || "图片", draggable: false,
-    style: `width:${sizePx}px;height:${sizePx}px;object-fit:cover;`
-      + "border-radius:4px;background:#eef1f4;display:block;",
+    class: "md-thumb",
+    style: `--md-thumb:${sizePx}px;`,
   });
   img.src = mediaUrls(key, sha256).read;
   img.addEventListener("error", () => {
     img.replaceWith(el("span", {
       class: "md-img-missing", text: "图片缺失",
-      style: `display:inline-flex;align-items:center;justify-content:center;`
-        + `width:${sizePx}px;height:${sizePx}px;border-radius:4px;`
-        + "background:#fdf0ec;color:#b45309;font-size:12px;",
+      style: `--md-thumb:${sizePx}px;`,
     }));
   });
   return img;
@@ -945,6 +1164,27 @@ function galleryItemMeta(asset) {
   }
   if (asset.byte_size != null) meta.push(fmtBytes(asset.byte_size));
   return meta.join(" · ");
+}
+
+//: 共享预览入口（素材库 / 详情图 / 主图绑定共用）。共享层缺失时回退到内联查看器，
+//: 保证只读浏览能力不因脚本缺失而中断。
+function openPreviewFor(sha256, meta, fallback) {
+  if (openSharedPreview(state.key, sha256, meta)) return;
+  if (typeof fallback === "function") fallback();
+}
+
+function renderGalleryViewer(asset) {
+  const viewer = document.getElementById("gallery-viewer");
+  if (!viewer) return;
+  clearNode(viewer);
+  viewer.append(el("h3", { class: "block-title", text: "大图查看器" }));
+  const img = el("img", {
+    class: "md-viewer-img", alt: asset.basename || "图片", draggable: false,
+  });
+  img.src = mediaUrls(state.key, asset.sha256).read;
+  viewer.append(img);
+  viewer.append(el("p", { class: "md-viewer-meta",
+    text: galleryItemMeta(asset) }));
 }
 
 function renderGalleryPanel() {
@@ -984,40 +1224,33 @@ function renderGalleryPanel() {
       text: assets.length === 0 ? "素材库为空" : "没有符合筛选的图片" }));
     return;
   }
-  const viewer = document.getElementById("gallery-viewer");
   for (const asset of visible) {
     if (!asset || typeof asset !== "object" || !isSha256(asset.sha256)) continue;
-    const item = el("figure", { class: "md-gallery-item", "data-sha":
-      asset.sha256 });
+    const item = el("figure", { class: "md-gallery-item",
+      "data-sha": asset.sha256 });
+    const usedMark = used.indexOf(asset.sha256) !== -1 ? "已使用" : "未使用";
     const openBtn = el("button", {
       type: "button", class: "md-gallery-thumb",
-      "aria-label": `查看大图：${asset.basename || ""}`,
+      "aria-label": `预览大图：${asset.basename || ""}`,
     }, [thumbnailImg(state.key, asset.sha256, asset.basename, 96)]);
-    const usedMark = used.indexOf(asset.sha256) !== -1 ? "已使用" : "未使用";
     openBtn.addEventListener("click", () => {
-      if (!viewer) return;
-      clearNode(viewer);
-      const large = el("img", {
-        alt: asset.basename || "图片", draggable: false,
-        style: "max-width:min(560px,92%);max-height:60vh;"
-          + "object-fit:contain;border-radius:8px;background:#eef1f4;",
-      });
-      large.src = mediaUrls(state.key, asset.sha256).read;
-      viewer.append(large);
-      viewer.append(el("p", { class: "md-viewer-meta",
-        text: `${galleryItemMeta(asset)} · ${usedMark}` }));
-      viewer.hidden = false;
+      openPreviewFor(asset.sha256, {
+        alt: asset.basename || "素材库图片",
+        title: asset.basename || "素材库图片",
+        filename: asset.basename || "",
+      }, () => renderGalleryViewer(asset));
     });
     item.append(openBtn);
     item.append(el("figcaption", {
-      class: "md-gallery-meta", text: `${usedMark} · ${asset.sha256.slice(0, 10)}…`,
+      class: "md-gallery-meta",
+      text: `${usedMark} · ${asset.sha256.slice(0, 10)}…`,
     }));
     grid.append(item);
   }
 }
 
 /* ---------------------------------------------------------------------------
- * 详情图区
+ * 详情图区（按款式分组，启用中变体同屏展示）
  * ------------------------------------------------------------------------- */
 
 function currentVariants(stateNow) {
@@ -1035,13 +1268,32 @@ function currentDetailShas(stateNow) {
   return v ? v.shas.slice() : [];
 }
 
-//: 款式选择器状态同步：载入成功且存在带活动变体的款式 → 移除 disabled 与 aria-busy
+function styleFilterValue(styleSelect) {
+  return styleSelect && !styleSelect.disabled ? (styleSelect.value || "") : "";
+}
+
+function filterByStyle(actives, styleValue) {
+  if (!styleValue) return actives.slice();
+  return actives.filter((v) => v.style_value === styleValue);
+}
+
+//: 款式选择器状态同步：载入成功且存在带启用中变体的款式 → 移除 disabled 与 aria-busy
 //: 并填入款式选项（选项与 change 监听只做一次，重复渲染不重复建项 / 不重复监听）；
-//: 无活动款式 → 保持 disabled（不可写）并给出明确空态文案，同时结束加载标记。
+//: 无启用中款式 → 保持 disabled（不可写）并给出明确空态文案，同时结束加载标记。
 function syncStyleSelect(select, actives) {
   // 载入标记结束：选择器不再处于“忙”态（成功或空态都移除，避免永久 loading）。
   select.removeAttribute("aria-busy");
-  if (actives.length === 0) {
+  const styles = (Array.isArray(actives) ? actives : []).reduce((acc, v) => {
+    const key = v.style_value || "";
+    if (!key || acc.has(key)) return acc;
+    acc.set(key, { key, name: v.style_name || key, count: 0 });
+    return acc;
+  }, new Map());
+  for (const v of (Array.isArray(actives) ? actives : [])) {
+    const entry = styles.get(v.style_value || "");
+    if (entry) entry.count += 1;
+  }
+  if (styles.size === 0) {
     select.disabled = true;
     if (select.dataset.mdPopulated) {
       select.dataset.mdPopulated = "";
@@ -1054,42 +1306,25 @@ function syncStyleSelect(select, actives) {
       ph = el("option", { value: "", text: "" });
       select.append(ph);
     }
-    ph.textContent = "无活动款式或变体";
+    ph.textContent = "无启用中款式或变体";
     return;
   }
   select.disabled = false;
-  if (select.dataset.mdPopulated) return; // 已填：仅外层同步 value，不重复建项 / 绑事件
-  select.dataset.mdPopulated = "1";
-  // 移除模板占位空 option，再填真实款式选项。
-  for (let i = select.options.length - 1; i >= 0; i -= 1) {
-    if (!select.options[i].value) select.remove(i);
-  }
-  for (const style of (state.view.styles || [])) {
-    if (style && style.status === "active"
-        && Array.isArray(style.variants)
-        && style.variants.some((v) => v && v.status === "active")) {
-      const value = (typeof style.style_key === "string" && style.style_key)
-        ? style.style_key
-        : (typeof style.style_id === "string" ? style.style_id : "");
-      const activeCount = style.variants.filter(
-        (v) => v.status === "active").length;
+  if (!select.dataset.mdPopulated) {
+    select.dataset.mdPopulated = "1";
+    select.replaceChildren(el("option", { value: "", text: "全部款式" }));
+    for (const entry of styles.values()) {
       select.append(el("option", {
-        value,
-        text: `${style.name || value}（${activeCount} 个活动变体）`,
+        value: entry.key,
+        text: `${entry.name}（${entry.count} 个启用中变体）`,
       }));
     }
+    select.addEventListener("change", () => {
+      state.selectedStyleId = select.value || null;
+      renderDetailPanel();
+    });
   }
-  if (!state.selectedStyleId) {
-    state.selectedStyleId = (actives[0] && actives[0].style_value) || null;
-  }
-  select.addEventListener("change", () => {
-    state.selectedStyleId = select.value;
-    const act = currentVariants(state);
-    const first = act.find((v) => v.style_value === select.value);
-    state.selectedVariantId = first ? first.variant_id : (act[0]
-      ? act[0].variant_id : null);
-    renderDetailPanel();
-  });
+  select.value = state.selectedStyleId || "";
 }
 
 //: 详情“编辑操作”区的动态状态宿主。宿主与页面壳固定的 #detail-add-input /
@@ -1118,13 +1353,13 @@ function renderDetailActions(actions, variant, actives) {
   clearNode(host);
   const editor = !!state.canWrite && actives.length > 0 && !!variant;
   if (!editor) {
-    // 非编辑角色 / 无活动变体：隐藏写控件，不把它们当作授权；只给只读文案。
+    // 非编辑角色 / 无启用中变体：隐藏写控件，不把它们当作授权；只给只读文案。
     if (addHost) addHost.hidden = true;
     if (applyHost) applyHost.hidden = true;
     host.append(el("p", { class: "md-actions-line",
       text: !state.canWrite
-        ? "当前为只读视图：仅可查看详情图与诊断，不能修改。"
-        : "没有可选的活动变体，暂不能编辑详情图。" }));
+        ? "当前为只读视图：可预览与查看详情图，不能修改。"
+        : "没有可选的启用中变体，暂不能编辑详情图。" }));
     return;
   }
   if (addHost) {
@@ -1136,10 +1371,10 @@ function renderDetailActions(actions, variant, actives) {
     ensureApplyAllButton();
   }
   host.append(el("p", { class: "md-actions-line",
-    text: `已选：${variant.label} · ${variant.shas.length} 张详情图` }));
+    text: `选中变体：${variant.label} · ${variant.shas.length} 张详情图` }));
   host.append(el("p", { class: "md-actions-hint",
-    text: "拖动图片本体或顶部 ⋮⋮ 手柄可调整顺序；为某张图选择新文件即替换该图。"
-      + "保存期间请勿再次拖拽。" }));
+    text: "拖动缩略图或顶部 ⋮⋮ 手柄可调整顺序；每张图提供上移、下移、替换与移除。"
+      + "保存期间请勿再次操作。" }));
   host.append(el("span", { "data-md-busy": "1", class: "md-busy" }));
   syncApplyAllDisabled();
 }
@@ -1155,232 +1390,220 @@ function renderDetailPanel() {
   const variant = currentVariant(state);
 
   if (styleSelect) syncStyleSelect(styleSelect, actives);
-
-  // 让选择器 value 与当前变体的款式一致（存在该选项时）。
-  if (styleSelect && variant) {
-    const hasOpt = Array.from(styleSelect.options)
-      .some((o) => o.value === variant.style_value);
-    if (hasOpt) styleSelect.value = variant.style_value;
-  }
+  const visible = filterByStyle(actives, styleFilterValue(styleSelect));
 
   if (variantList) {
     clearNode(variantList);
     if (actives.length === 0) {
       variantList.append(el("p", { class: "md-empty",
-        text: "没有活动款式与变体：详情图为只读空态。" }));
+        text: "没有启用中款式与变体：详情图为只读空态。" }));
     } else {
-      const selStyle = (styleSelect && !styleSelect.disabled)
-        ? (styleSelect.value || null) : null;
-      const rowsOf = selStyle
-        ? actives.filter((v) => v.style_value === selStyle) : actives;
-      for (const v of rowsOf) {
-        const row = el("div", { class: "md-variant-row"
-          + (v.variant_id === variant.variant_id ? " selected" : "") });
-        const sel = el("button", {
-          type: "button", class: "md-variant-select", text: v.label,
-        });
-        sel.addEventListener("click", () => {
-          state.selectedVariantId = v.variant_id;
-          state.selectedStyleId = v.style_value || null;
-          if (styleSelect && v.style_value) {
-            const found = Array.from(styleSelect.options)
-              .some((o) => o.value === v.style_value);
-            if (found) styleSelect.value = v.style_value;
-          }
-          renderDetailPanel();
-        });
-        const badgeBits = [itemStatusZh("active")];
-        if (v.internal_sku) badgeBits.push(`SKU ${v.internal_sku}`);
-        if (v.shas.length > 0) badgeBits.push(`${v.shas.length} 张详情图`);
-        row.append(sel);
-        row.append(el("span", { class: "md-variant-badges",
-          text: badgeBits.join(" · ") }));
-        variantList.append(row);
+      variantList.append(el("p", { class: "field-label", text: "变体" }));
+      const chipRow = el("div", { class: "md-variant-chips" });
+      for (const v of visible) {
+        const chip = button(`${v.label}（${v.shas.length}）`,
+          "md-variant-chip"
+          + (v.variant_id === variant.variant_id ? " is-selected" : ""), () => {
+            // 只切换“当前选中变体”（添加 / 应用到全部的操作对象），
+            // 不改动款式筛选 → 保持启用中变体同屏展示。
+            state.selectedVariantId = v.variant_id;
+            renderDetailPanel();
+          });
+        chip.setAttribute("aria-pressed",
+          v.variant_id === variant.variant_id ? "true" : "false");
+        chipRow.append(chip);
       }
+      variantList.append(chipRow);
     }
   }
 
   renderDetailActions(actions, variant, actives);
 
   if (listEl) {
-    if (!variant) {
+    if (actives.length === 0) {
       clearNode(listEl);
+      listEl.append(el("h3", { class: "block-title", text: "详情图列表" }));
       listEl.append(el("p", { class: "md-empty",
-        text: "没有活动变体，暂无详情图可显示。" }));
+        text: "没有启用中变体，暂无详情图可显示。" }));
     } else {
-      renderDetailList(listEl, variant);
+      renderDetailGroups(listEl, visible, variant);
     }
   }
 }
 
-function renderDetailList(listEl, variant) {
+function renderDetailGroups(listEl, visible, selectedVariant) {
   clearNode(listEl);
-  listEl.classList.add("md-order-list");
-  listEl.style.display = "flex";
-  listEl.style.flexWrap = "wrap";
-  listEl.style.gap = "10px";
-  listEl.style.alignItems = "flex-start";
-  if (!variant || variant.shas.length === 0) {
+  listEl.append(el("h3", { class: "block-title", text: "详情图列表" }));
+  if (visible.length === 0) {
     listEl.append(el("p", { class: "md-empty",
-      text: "该变体暂无详情图。" + (state.canWrite
-        ? " 可在下方选择文件添加详情图。" : "") }));
+      text: "当前款式筛选下没有启用中变体。" }));
     return;
   }
-  const media = variant.detail_media;
-  const shas = variant.shas;
-  // 真实换位：先保存原快照，乐观显示并 POST action=move；失败完整回滚并中文报错；
-  // 成功重新加载最新 workspace Revision。下标以任务真正执行时的当前有序列表为准。
-  const commitMove = (sha, fromIndexGuess, targetGuess) => {
-    return enqueueWrite("调整详情图顺序", async () => {
-      if (state.selectedVariantId !== variant.variant_id) {
-        throw new Error("所选变体已变化，请重试");
-      }
-      const current = currentDetailShas(state);
-      const fromIndex = current.indexOf(sha);
-      if (fromIndex === -1) {
-        throw new Error("图片顺序已变化，请刷新后重试");
-      }
-      const toIndex = Math.min(Math.max(0, Number(targetGuess) || 0),
-        current.length - 1);
-      if (moveNoop(fromIndex, toIndex)) return; // 快速松手 / 实际无换位：不写
-      const snapshot = current.slice();
-      const optimistic = arrayMove(current, fromIndex, toIndex);
-      state.view = optimisticViewFor(state.view, variant.variant_id, optimistic);
-      renderDetailPanel();
-      try {
-        await postDetailAction("move", {
-          variant_id: variant.variant_id,
-          from_index: fromIndex,
-          to_index: toIndex,
-        });
-      } catch (err) {
-        // 仅动作失败才完整回滚到原快照；回滚后与最新服务端状态一致。
-        state.view = optimisticViewFor(state.view, variant.variant_id, snapshot);
-        renderDetailPanel();
-        alertError(`调整详情图顺序失败：${err.message}`);
-        throw err;
-      }
-      try {
-        await refreshAll(); // 成功 → 重新加载最新 workspace Revision
-      } catch (err) {
-        alertError(`排序已保存，但刷新失败：${err.message}（请刷新页面核对）`);
-      }
-    });
-  };
-  for (let i = 0; i < shas.length; i += 1) {
-    const sha = shas[i];
-    const filename = media[i] && typeof media[i].filename === "string"
-      ? media[i].filename : null;
-    const card = el("article", {
-      class: "md-media-card", "data-index": String(i), "data-sha": sha,
-      style: "position:relative;width:132px;border:1px solid #dbe2ea;"
-        + "border-radius:8px;background:#fff;overflow:hidden;",
-    });
-    // 顶部：⋮⋮ 手柄 + 索引 + 替换入口
-    const head = el("div", {
-      class: "md-card-head",
-      style: "display:flex;align-items:center;gap:6px;padding:2px 6px;"
-        + "background:#f4f6f8;cursor:grab;touch-action:none;user-select:none;",
-    });
-    head.append(el("span", {
-      class: "md-grip", text: "⋮⋮", "aria-label": "拖动调整顺序",
-      style: "letter-spacing:-2px;color:#5b6b7b;font-weight:700;font-size:12px;"
-        + "line-height:20px;",
-    }));
-    head.append(el("span", { class: "md-idx", text: `#${i + 1}` }));
-    head.append(el("span", { class: "md-head-fill",
-      style: "flex:1;" }));
-    if (state.canWrite) {
-      const input = el("input", {
-        type: "file", accept: "image/jpeg,image/png,image/webp",
-        class: "md-file-input", "aria-label": `替换第 ${i + 1} 张详情图`,
-        tabindex: "-1",
-        style: "position:absolute;width:1px;height:1px;overflow:hidden;"
-          + "clip:rect(0 0 0 0);",
-      });
-      const replaceBtn = el("button", {
-        type: "button", class: "md-file-trigger md-replace-btn",
-        text: "替换",
-        "aria-label": `选择新文件替换第 ${i + 1} 张详情图（选后立即生效）`,
-        style: "font-size:12px;color:#0e7490;padding:1px 6px;"
-          + "border:1px solid #bcd7e0;border-radius:4px;background:#fff;"
-          + "cursor:pointer;line-height:normal;",
-      });
-      replaceBtn.addEventListener("click", () => {
-        if (isBusy()) {
-          alertError("上一操作仍在保存，请稍候再试");
-          return;
-        }
-        input.click();
-      });
-      head.append(replaceBtn);
-      card.append(input);
-      input.addEventListener("change", () => {
-        if (!input.files || input.files.length === 0) return;
-        const file = input.files[0];
-        input.value = "";
-        replaceDetailImage(variant, sha, file)
-          .catch(() => { /* 错误已提示 */ });
-      });
+  for (const group of groupVariantsByStyle(visible)) {
+    const section = el("section", { class: "md-style-group" });
+    const head = el("header", { class: "md-style-head" });
+    head.append(el("h4", { class: "md-style-name",
+      text: group.style_name || "（未命名款式）" }));
+    head.append(statusTag(itemStatusZh("active"), "active", "md-status-chip"));
+    head.append(el("span", { class: "md-style-count muted",
+      text: `${group.variants.length} 个启用中变体` }));
+    section.append(head);
+    for (const variant of group.variants) {
+      section.append(renderVariantBlock(variant, selectedVariant));
     }
-    card.append(head);
-    const body = el("div", {
-      class: "md-card-body", "aria-label": "拖动排序",
-      style: "cursor:grab;touch-action:none;user-select:none;line-height:0;",
-    });
-    body.append(thumbnailImg(state.key, sha, filename, 130));
-    card.append(body);
-    const foot = el("div", {
-      class: "md-card-foot",
-      style: "padding:3px 6px;font-size:11px;color:#475569;"
-        + "background:#fafbfc;",
-    });
-    foot.append(el("div", {
-      class: "md-filename", text: filename || sha.slice(0, 12) + "…",
-      style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
-    }));
-    foot.append(el("div", { class: "md-short-sha",
-      text: sha.slice(0, 8) + "…" }));
-    card.append(foot);
-    bindCardDrag(card, head, body, i, sha, commitMove);
-    listEl.append(card);
+    listEl.append(section);
   }
-  const marker = el("span", {
-    class: "md-drop-marker", hidden: true,
-    style: "width:3px;align-self:stretch;min-height:120px;border-radius:2px;"
-      + "background:#0e7490;",
-  });
-  listEl.append(marker);
 }
 
-//: 用新有序 sha 数组生成指定变体的详情图视图（乐观显示 / 回滚共用；入参为纯
-//: media-workspace view，不含模块运行态）。元数据（filename 等）按 sha 建立映射后
-//: 重组，保证乐观态 sha ↔ filename 对应，移动后不出现“新顺序配旧文件名”错位。
-//: 导出供 Node 定向测试。
-export function optimisticViewFor(view, variantId, shas) {
-  const styles = (view && Array.isArray(view.styles) ? view.styles : [])
-    .map((style) => {
-      const variants = (Array.isArray(style.variants) ? style.variants : [])
-        .map((v) => {
-          if (v.variant_id !== variantId) return v;
-          const metaBySha = new Map();
-          for (const item of (Array.isArray(v.detail_media)
-            ? v.detail_media : [])) {
-            if (!item || typeof item !== "object") continue;
-            if (typeof item.sha256 === "string" && !metaBySha.has(item.sha256)) {
-              metaBySha.set(item.sha256, item);
-            }
-          }
-          const detailMedia = shas.map((sha) => {
-            const meta = metaBySha.get(sha);
-            return { sha256: sha, filename: meta
-              && typeof meta.filename === "string" ? meta.filename : null };
-          });
-          return { ...v, detail_media: detailMedia };
-        });
-      return { ...style, variants };
-    });
-  return { ...(view || {}), styles };
+function renderVariantBlock(variant, selectedVariant) {
+  const block = el("article", {
+    class: "md-variant-block"
+      + (selectedVariant && variant.variant_id === selectedVariant.variant_id
+        ? " is-selected" : ""),
+    "data-variant": variant.variant_id,
+  });
+  const head = el("header", { class: "md-variant-head" });
+  head.append(el("h5", { class: "md-variant-name", text: variant.label }));
+  head.append(statusTag(itemStatusZh("active"), "active", "md-status-chip"));
+  const bits = [];
+  if (variant.internal_sku) bits.push(`SKU ${variant.internal_sku}`);
+  bits.push(`${variant.shas.length} 张详情图`);
+  head.append(el("span", { class: "md-variant-meta muted",
+    text: bits.join(" · ") }));
+  block.append(head);
+
+  const strip = el("div", { class: "md-strip", "data-variant": variant.variant_id,
+    "aria-label": `${variant.label} 详情图缩略图条` });
+  if (variant.shas.length === 0) {
+    strip.append(el("p", { class: "md-empty",
+      text: "该变体暂无详情图。" + (state.canWrite
+        ? " 可先选中该变体再添加图片。" : "") }));
+  } else {
+    for (let i = 0; i < variant.shas.length; i += 1) {
+      strip.append(renderMediaCard(variant, i, strip));
+    }
+    strip.append(el("span", { class: "md-drop-marker", hidden: true }));
+  }
+  block.append(strip);
+  return block;
+}
+
+function renderMediaCard(variant, index, strip) {
+  const sha = variant.shas[index];
+  const media = variant.detail_media[index];
+  const filename = media && typeof media.filename === "string"
+    ? media.filename : null;
+  const card = el("article", {
+    class: "md-media-card", "data-index": String(index), "data-sha": sha,
+  });
+  // 顶部：⋮⋮ 拖拽手柄 + 序号
+  const head = el("div", { class: "md-card-head" });
+  head.append(el("span", {
+    class: "md-grip", text: "⋮⋮", "aria-hidden": "true",
+  }));
+  head.append(el("span", { class: "md-idx", text: `#${index + 1}` }));
+  card.append(head);
+  const body = el("div", { class: "md-card-body", "aria-label": "拖动排序" });
+  body.append(thumbnailImg(state.key, sha, filename, 104));
+  card.append(body);
+  const foot = el("div", { class: "md-card-foot" });
+  foot.append(el("div", { class: "md-filename",
+    text: filename || sha.slice(0, 12) + "…" }));
+  foot.append(el("div", { class: "md-short-sha", text: sha.slice(0, 8) + "…" }));
+  card.append(foot);
+
+  const tools = el("div", { class: "md-card-tools" });
+  const previewBtn = el("button", {
+    type: "button", class: "md-card-tool md-preview-btn", text: "预览",
+    "aria-label": `预览第 ${index + 1} 张详情图`,
+  });
+  previewBtn.addEventListener("click", () => {
+    openPreviewFor(sha, {
+      alt: filename || "详情图",
+      title: filename || `详情图 #${index + 1}`,
+      filename: filename || "",
+    }, () => renderGalleryViewer({ sha256: sha, basename: filename }));
+  });
+  tools.append(previewBtn);
+  if (state.canWrite) {
+    tools.append(moveToolButton(variant, index, sha, "上移", "up"));
+    tools.append(moveToolButton(variant, index, sha, "下移", "down"));
+    tools.append(replaceToolButton(variant, index, sha));
+    tools.append(removeToolButton(variant, index, sha));
+  }
+  card.append(tools);
+  bindCardDrag(card, head, body, variant, index, sha, strip);
+  return card;
+}
+
+//: 上移 / 下移（既有 move 动作，按索引；首尾边界不可点）。
+function moveToolButton(variant, index, sha, label, direction) {
+  const target = shiftIndex(index, direction, variant.shas.length);
+  const btn = el("button", {
+    type: "button", class: "md-card-tool md-move-btn",
+    text: label, disabled: target == null,
+    "aria-label": `${label}第 ${index + 1} 张详情图`,
+  });
+  btn.addEventListener("click", () => {
+    if (isBusy()) {
+      alertError("上一操作仍在保存，请稍候再试");
+      return;
+    }
+    if (target == null) return;
+    moveDetailImage(variant, index, sha, target)
+      .catch(() => { /* 错误已提示 */ });
+  });
+  return btn;
+}
+
+//: 移除（按索引 set_ordered 重写有序数组；重复 SHA 也能精确删除指定位置）。
+function removeToolButton(variant, index, sha) {
+  const btn = el("button", {
+    type: "button", class: "md-card-tool md-remove-btn", text: "移除",
+    "aria-label": `从该变体移除第 ${index + 1} 张详情图`,
+  });
+  btn.addEventListener("click", () => {
+    if (isBusy()) {
+      alertError("上一操作仍在保存，请稍候再试");
+      return;
+    }
+    if (!window.confirm("确定从该变体移除这张详情图？素材仍保留在素材库。")) {
+      return;
+    }
+    removeDetailImage(variant, index, sha).catch(() => { /* 错误已提示 */ });
+  });
+  return btn;
+}
+
+//: 替换（文件触发按钮 + 隐藏 input；input 不嵌套在按钮 / label 内）。
+function replaceToolButton(variant, index, sha) {
+  const input = el("input", {
+    type: "file", accept: "image/jpeg,image/png,image/webp",
+    class: "md-file-input", "aria-label": `替换第 ${index + 1} 张详情图`,
+    tabindex: "-1",
+  });
+  const btn = el("button", {
+    type: "button", class: "md-file-trigger md-card-tool md-replace-btn",
+    text: "替换",
+    "aria-label": `选择新文件替换第 ${index + 1} 张详情图（选后立即生效）`,
+  });
+  btn.addEventListener("click", () => {
+    if (isBusy()) {
+      alertError("上一操作仍在保存，请稍候再试");
+      return;
+    }
+    input.click();
+  });
+  input.addEventListener("change", () => {
+    if (!input.files || input.files.length === 0) return;
+    const file = input.files[0];
+    input.value = "";
+    replaceDetailImage(variant, index, sha, file)
+      .catch(() => { /* 错误已提示 */ });
+  });
+  const wrap = el("span", { class: "md-file-trigger-wrap" });
+  wrap.append(btn, input);
+  return wrap;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1389,11 +1612,11 @@ export function optimisticViewFor(view, variantId, shas) {
 
 let drag = null;
 
-//: 当前详情卡片几何（真实 DOM 调用；Node 测试注入等价 rects）。
-function detailCardRects() {
-  const listEl = document.getElementById("detail-list");
-  if (!listEl) return null;
-  const cards = Array.from(listEl.querySelectorAll(".md-media-card"));
+//: 指定缩略图条内的卡片几何（真实 DOM 调用；Node 测试注入等价 rects）。
+function detailCardRects(strip) {
+  const host = strip || document.querySelector(".md-strip");
+  if (!host) return null;
+  const cards = Array.from(host.querySelectorAll(".md-media-card"));
   if (cards.length === 0) return null;
   return cards.map((c) => c.getBoundingClientRect());
 }
@@ -1421,7 +1644,7 @@ export function settleDrag(session) {
   return { fromIndex: session.fromIndex, toIndex: session.lastK };
 }
 
-function bindCardDrag(card, head, body, index, sha, commitMove) {
+function bindCardDrag(card, head, body, variant, index, sha, strip) {
   const onPointerDown = (e) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
     if (isBusy()) {
@@ -1429,11 +1652,12 @@ function bindCardDrag(card, head, body, index, sha, commitMove) {
       return;
     }
     if (e.target.closest(".md-file-input, .md-file-trigger")) return;
+    if (e.target.closest(".md-card-tool")) return;
     const startX = e.clientX;
     const startY = e.clientY;
     const session = {
       pointerId: e.pointerId,
-      card, index,
+      card, index, strip,
       sha,
       startX, startY,
       active: false,
@@ -1444,7 +1668,7 @@ function bindCardDrag(card, head, body, index, sha, commitMove) {
     const onWindowMove = (ev) => {
       if (!drag || drag !== session || drag.active) return;
       const next = activateDragOnMove(drag, ev.clientX, ev.clientY,
-        detailCardRects());
+        detailCardRects(drag.strip));
       if (next === drag) return; // 未达阈值 / 无法定落点
       drag = next; // 触发事件已算出 lastK：激活即展示落点，快速松手可提交
       activateDragCapture(drag, commitMove);
@@ -1477,11 +1701,14 @@ function bindCardDrag(card, head, body, index, sha, commitMove) {
   card.addEventListener("lostpointercapture", () => {
     if (drag && drag.active) finishDrag(false);
   });
+  const commitMove = (fromIndex, shaHint, targetIndex) => {
+    return moveDetailImage(variant, fromIndex, shaHint, targetIndex);
+  };
 }
 
 function activateDragCapture(session, commitMove) {
-  const listEl = document.getElementById("detail-list");
-  if (!listEl) {
+  const strip = session.strip || document.querySelector(".md-strip");
+  if (!strip) {
     finishDrag(false);
     return;
   }
@@ -1494,20 +1721,20 @@ function activateDragCapture(session, commitMove) {
     return;
   }
   if (session._cleanup) session._cleanup(); // 激活后不再依赖 window 冒泡监听
-  const marker = listEl.querySelector(".md-drop-marker");
+  const marker = strip.querySelector(".md-drop-marker");
   session.marker = marker;
   card.classList.add("md-dragging");
   const place = (k) => {
     if (!marker) return;
-    const cs = Array.from(listEl.querySelectorAll(".md-media-card"));
+    const cs = Array.from(strip.querySelectorAll(".md-media-card"));
     if (k === session.fromIndex || cs.length === 0) {
       marker.hidden = true;
       return;
     }
     const pos = k < session.fromIndex ? k : k + 1;
-    if (pos <= 0) listEl.insertBefore(marker, cs[0]);
-    else if (pos >= cs.length) listEl.append(marker);
-    else listEl.insertBefore(marker, cs[pos]);
+    if (pos <= 0) strip.insertBefore(marker, cs[0]);
+    else if (pos >= cs.length) strip.append(marker);
+    else strip.insertBefore(marker, cs[pos]);
     marker.hidden = false;
   };
   session.place = place;
@@ -1515,7 +1742,7 @@ function activateDragCapture(session, commitMove) {
   const onCardMove = (ev) => {
     if (!drag || drag !== session || !drag.active) return;
     if (ev.pointerId !== session.pointerId) return;
-    const rects = detailCardRects();
+    const rects = detailCardRects(session.strip);
     if (!rects) return;
     const k = dropIndexAtPointer(ev.clientX, rects, session.fromIndex);
     if (k == null) return;
@@ -1550,13 +1777,13 @@ function finishDrag(write) {
   if (!write) return;
   const move = settleDrag(session);
   if (!move) return; // 短拖 / 无落点 / 落回原位：不写
-  session.commit(session.sha, move.fromIndex, move.toIndex).catch(() => {
+  session.commit(move.fromIndex, session.sha, move.toIndex).catch(() => {
     /* 错误已提示并回滚 */
   });
 }
 
 /* ---------------------------------------------------------------------------
- * 详情图写动作
+ * 详情图写动作（全部走既有动作合同）
  * ------------------------------------------------------------------------- */
 
 function sourceRevision(stateNow) {
@@ -1572,8 +1799,7 @@ async function postDetailAction(action, fields) {
   const payload = await apiFetch(API.detailActions(state.key), {
     method: "POST", body: JSON.stringify(body),
   });
-  const data = requireData(payload, "保存结果");
-  return data;
+  return requireData(payload, "保存结果");
 }
 
 function phaseError(phaseText, err) {
@@ -1594,9 +1820,89 @@ async function uploadGalleryFile(file) {
   return data.sha256;
 }
 
-//: 替换：单次交互（选文件即替换）；上传成功但 replace 失败 → 保留原列表并分阶段提示。
-//: 被替换项以 sha 标识，任务执行时按当前有序列表重算下标，避免排队期间顺序漂移。
-async function replaceDetailImage(variant, targetSha, file) {
+//: 按索引校验当前有序列表（重复 SHA 下索引才是唯一位置标识）。
+//: 模型状态可能已被乐观更新：一律以执行时的最新有序列表为准。
+function verifyIndex(variant, index, shaHint) {
+  const current = currentDetailShas(state);
+  if (!Number.isInteger(index) || index < 0 || index >= current.length) {
+    throw new Error("图片顺序已变化，请刷新后重试");
+  }
+  if (typeof shaHint === "string" && shaHint && current[index] !== shaHint) {
+    throw new Error("图片顺序已变化，请刷新后重试");
+  }
+  return current;
+}
+
+//: 选中指定变体（详情图写操作的作用对象；不改变任何业务默认语义）。
+function selectVariant(variant) {
+  if (variant && state.selectedVariantId !== variant.variant_id) {
+    state.selectedVariantId = variant.variant_id;
+  }
+}
+
+//: 移动（上移 / 下移 / 拖拽共用）：按索引发既有 move 动作 + 乐观显示 + 失败回滚。
+async function moveDetailImage(variant, fromIndexHint, shaHint, toIndexHint) {
+  selectVariant(variant);
+  return enqueueWrite("调整详情图顺序", async () => {
+    const current = verifyIndex(variant, fromIndexHint, shaHint);
+    const toIndex = Math.min(Math.max(0, Number(toIndexHint) || 0),
+      current.length - 1);
+    if (moveNoop(fromIndexHint, toIndex)) return; // 快速松手 / 实际无换位：不写
+    const snapshot = current.slice();
+    const optimistic = arrayMove(current, fromIndexHint, toIndex);
+    state.view = optimisticViewFor(state.view, variant.variant_id, optimistic);
+    renderDetailPanel();
+    try {
+      await postDetailAction("move", {
+        variant_id: variant.variant_id,
+        from_index: fromIndexHint,
+        to_index: toIndex,
+      });
+    } catch (err) {
+      // 仅动作失败才完整回滚到原快照；回滚后与最新服务端状态一致。
+      state.view = optimisticViewFor(state.view, variant.variant_id, snapshot);
+      renderDetailPanel();
+      alertError(`调整详情图顺序失败：${err.message}`);
+      throw err;
+    }
+    try {
+      await refreshAll(); // 成功 → 重新加载最新 workspace Revision
+    } catch (err) {
+      alertError(`排序已保存，但刷新失败：${err.message}（请刷新页面核对）`);
+    }
+  });
+}
+
+//: 移除：按索引重写有序数组（重复 SHA 只删除该位置），不新增删除 API。
+async function removeDetailImage(variant, index, sha) {
+  selectVariant(variant);
+  await enqueueWrite("移除详情图", async () => {
+    const current = verifyIndex(variant, index, sha);
+    const ordered = shasWithoutIndex(current, index);
+    if (ordered.length === current.length) {
+      throw new Error("要移除的图片已不在当前列表中，请刷新后重试");
+    }
+    try {
+      await postDetailAction("set_ordered", {
+        variant_id: variant.variant_id,
+        sha256s: ordered,
+      });
+    } catch (err) {
+      alertError(`移除详情图失败：${err.message}`);
+      throw err;
+    }
+    try {
+      await refreshAll();
+    } catch (err) {
+      alertError(`移除已保存，但刷新失败：${err.message}`);
+      throw err;
+    }
+  });
+}
+
+//: 替换：单次交互（选文件即替换）；按索引定位（重复 SHA 也能替换指定位置）。
+//: 上传成功但 replace 失败 → 保留原列表并分阶段提示。
+async function replaceDetailImage(variant, index, shaHint, file) {
   await enqueueWrite("替换详情图", async () => {
     let sha;
     try {
@@ -1605,19 +1911,19 @@ async function replaceDetailImage(variant, targetSha, file) {
       alertError(phaseError("图片上传失败：", err).message);
       throw err;
     }
-    if (state.selectedVariantId !== variant.variant_id) {
-      throw new Error("所选变体已变化，请重试");
-    }
-    const current = currentDetailShas(state);
-    const index = current.indexOf(targetSha);
-    if (index === -1) {
+    selectVariant(variant);
+    let targetIndex;
+    try {
+      verifyIndex(variant, index, shaHint);
+      targetIndex = index;
+    } catch (err) {
       alertError("要替换的图片已不在当前列表中，请刷新后重试");
-      throw new Error("target image is no longer in the ordered list");
+      throw err;
     }
     try {
       await postDetailAction("replace_at", {
         variant_id: variant.variant_id,
-        index,
+        index: targetIndex,
         sha256: sha,
       });
     } catch (err) {
@@ -1633,7 +1939,7 @@ async function replaceDetailImage(variant, targetSha, file) {
   });
 }
 
-//: 添加：上传后以 set_ordered 追加到当前变体有序列表末尾。
+//: 添加：上传后以 set_ordered 追加到当前选中变体有序列表末尾。
 async function addDetailImage(variant, file) {
   await enqueueWrite("添加详情图", async () => {
     let sha;
@@ -1693,17 +1999,12 @@ function bindAddInput() {
     class: "md-file-input",
     "aria-label": "添加详情图",
     tabindex: "-1",
-    style: "position:absolute;width:1px;height:1px;overflow:hidden;"
-      + "clip:rect(0 0 0 0);",
   });
   input.dataset.mdBound = "1";
   const addBtn = el("button", {
-    type: "button", class: "md-file-trigger md-add-label",
-    text: "添加详情图",
-    "aria-label": "选择文件为当前变体添加详情图（选后立即上传追加）",
-    style: "cursor:pointer;display:inline-block;padding:6px 12px;"
-      + "border:1px dashed #0e7490;border-radius:6px;color:#0e7490;"
-      + "background:#f0f9fb;",
+    type: "button", class: "md-file-trigger md-add-btn",
+    text: "添加图片",
+    "aria-label": "选择文件为当前选中变体添加详情图（选后立即上传追加）",
   });
   addBtn.addEventListener("click", () => {
     if (isBusy()) {
@@ -1722,9 +2023,10 @@ function bindAddInput() {
   addInput.append(addBtn, input);
 }
 
-//: “应用到全部变体”真实按钮（编辑角色专属）。按钮由页面壳容器 #detail-apply-all 承接，
-//: 容器长期保留、只填充一次（mdBound 守卫），重复渲染不重复创建；真实 type=button
-//: 触发 applyToAllClicked；写队列繁忙时由 syncApplyAllDisabled 禁用。
+//: “应用到全部启用中变体”真实按钮（编辑角色专属）。按钮由页面壳容器
+//: #detail-apply-all 承接，容器长期保留、只填充一次（mdBound 守卫），重复渲染不重复
+//: 创建；真实 type=button 触发 applyToAllClicked；写队列繁忙时由 syncApplyAllDisabled
+//: 禁用。
 function ensureApplyAllButton() {
   const host = document.getElementById("detail-apply-all");
   if (!host) return;
@@ -1733,8 +2035,9 @@ function ensureApplyAllButton() {
   clearNode(host);
   const btn = el("button", {
     type: "button", class: "md-primary md-apply-all",
-    text: "应用到全部变体",
-    "aria-label": "把当前变体的详情图顺序应用到该款式下的全部活动变体（会覆盖其它变体现有顺序）",
+    text: "应用到全部启用中变体",
+    "aria-label": "把当前选中变体的详情图顺序应用到该款式下的全部启用中变体"
+      + "（会覆盖其它变体现有顺序）",
   });
   btn.addEventListener("click", () => applyToAllClicked());
   host.append(btn);
@@ -1754,16 +2057,16 @@ function applyToAllClicked() {
   const variant = currentVariant(state);
   if (!variant) return;
   const confirmed = window.confirm(
-    `将变体「${variant.label}」的详情图列表应用到全部活动变体？`
-    + "该操作将覆盖其它活动变体现有的详情图顺序。");
+    `将变体「${variant.label}」的详情图列表应用到全部启用中变体？`
+    + "该操作将覆盖其它启用中变体现有的详情图顺序。");
   if (!confirmed) return;
-  enqueueWrite("应用到全部变体", async () => {
+  enqueueWrite("应用到全部启用中变体", async () => {
     try {
       await postDetailAction("apply_source_to_all", {
         source_variant_id: variant.variant_id,
       });
     } catch (err) {
-      alertError(`应用到全部变体失败：${err.message}`);
+      alertError(`应用到全部启用中变体失败：${err.message}`);
       throw err;
     }
     try {
@@ -1776,7 +2079,7 @@ function applyToAllClicked() {
 }
 
 /* ---------------------------------------------------------------------------
- * 主图版本区
+ * 主图版本区（版本列表 + 选中版本详情）
  * ------------------------------------------------------------------------- */
 
 async function postHeroAction(action, fields) {
@@ -1793,6 +2096,16 @@ function selectedHero(stateNow) {
     || null;
 }
 
+function heroStatusSummary(versions) {
+  const counts = { draft: 0, ready: 0, archived: 0, other: 0 };
+  for (const v of (Array.isArray(versions) ? versions : [])) {
+    const status = v && typeof v === "object" ? v.status : null;
+    if (hasOwn(counts, status)) counts[status] += 1;
+    else counts.other += 1;
+  }
+  return counts;
+}
+
 function renderHeroPanel() {
   const panel = document.getElementById("panel-hero");
   const summary = document.getElementById("hero-summary");
@@ -1802,9 +2115,10 @@ function renderHeroPanel() {
   if (!panel) return;
   const actives = activeVariantsOf(state.view);
   if (summary) {
-    summary.textContent = `主图版本 ${state.hero.length} 个 · 命名版本覆盖全量`
-      + `活动变体（${actives.length}），每变体一张主图；`
-      + "草稿可编辑、就绪不可变（需克隆）、归档仅供渠道计划选用并警示。";
+    const counts = heroStatusSummary(state.hero);
+    summary.textContent = `主图版本 ${state.hero.length} 个 · 草稿 ${counts.draft}`
+      + ` · 可用 ${counts.ready} · 已归档 ${counts.archived}`
+      + ` · 启用中变体 ${actives.length} 个（每个变体一张主图）`;
   }
   renderHeroCreate(create, actives);
   renderHeroList(listEl);
@@ -1814,16 +2128,16 @@ function renderHeroPanel() {
 function renderHeroCreate(create, actives) {
   if (!create) return;
   clearNode(create);
+  create.append(el("h3", { class: "block-title", text: "创建版本" }));
   if (!state.canWrite) {
     create.append(el("p", { class: "md-readonly-note",
-      text: "当前为只读视图：仅可查看主图版本，不能创建或修改。" }));
+      text: "当前为只读视图：可查看与预览主图版本，不能创建或修改。" }));
     return;
   }
   const input = el("input", {
-    type: "text", class: "md-name-input", maxlength: String(HERO_VERSION_NAME_MAX),
+    type: "text", class: "md-name-input",
+    maxlength: String(HERO_VERSION_NAME_MAX),
     placeholder: "秋冬首版主图",
-    style: "padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;"
-      + "min-width:220px;",
   });
   const createBtn = button("创建草稿", "md-primary", async () => {
     const check = validateHeroVersionName(input.value);
@@ -1834,10 +2148,14 @@ function renderHeroCreate(create, actives) {
     const name = input.value;
     try {
       await enqueueWrite("创建草稿", async () => {
-        await postHeroAction("create_draft", { version_name: name });
+        const data = await postHeroAction("create_draft", { version_name: name });
+        const created = data && typeof data.hero_version_id === "string"
+          ? data.hero_version_id : null;
         await refreshAll();
-        state.selectedHeroId = null;
-        renderHeroPanel();
+        if (created) {
+          state.selectedHeroId = created;
+          renderHeroPanel();
+        }
       });
     } catch (err) {
       alertError(`创建草稿失败：${err.message}`);
@@ -1852,44 +2170,61 @@ function renderHeroCreate(create, actives) {
     text: `名称规则：1-${HERO_VERSION_NAME_MAX} 字符，仅中英文等字母、数字、`
       + "-、_，不能包含任何空格。" }));
   create.append(el("p", { class: "md-create-hint",
-    text: `新建空草稿后将逐一为 ${actives.length} 个活动变体绑定主图并发布（READY）。` }));
+    text: `新建空草稿后逐一为 ${actives.length} 个启用中变体绑定主图，`
+      + "绑定完整再发布为可用版本。" }));
 }
 
 function renderHeroList(listEl) {
   if (!listEl) return;
   clearNode(listEl);
+  listEl.append(el("h3", { class: "block-title", text: "版本列表" }));
   const versions = state.hero || [];
   if (versions.length === 0) {
     listEl.append(el("p", { class: "md-empty",
-      text: state.canWrite ? "尚无主图版本：在上方输入名称并点击「创建草稿」。"
+      text: state.canWrite
+        ? "尚无主图版本：在上方输入名称并点击「创建草稿」。"
         : "尚无主图版本。" }));
     return;
   }
   const actives = activeVariantsOf(state.view);
   for (const version of versions) {
     if (!version || typeof version !== "object") continue;
-    const row = el("article", { class: "md-hero-row",
-      "data-version": version.hero_version_id || "" });
+    const status = typeof version.status === "string" ? version.status : "unknown";
+    const progress = heroBindingProgress(version, actives);
+    const row = el("article", {
+      class: `md-hero-row is-${status}`
+        + (version.hero_version_id === state.selectedHeroId ? " selected" : ""),
+      "data-version": version.hero_version_id || "",
+    });
     const head = el("div", { class: "md-hero-head" });
     const nameBtn = button(version.version_name || "（未命名版本）",
       "md-hero-name", () => {
-        if (version.status === "draft" && state.canWrite) {
-          state.selectedHeroId = version.hero_version_id;
-          renderHeroPanel();
-        }
+        state.selectedHeroId = version.hero_version_id;
+        renderHeroPanel();
       });
-    nameBtn.disabled = !(version.status === "draft" && state.canWrite);
+    nameBtn.setAttribute("aria-pressed",
+      version.hero_version_id === state.selectedHeroId ? "true" : "false");
     head.append(nameBtn);
-    head.append(el("span", { class: "md-status", text: heroStatusZh(version.status) }));
-    const boundCount = (version.bindings || []).length;
-    head.append(el("span", { class: "md-hero-meta",
-      text: `已绑定 ${boundCount}/${actives.length} · `
-        + `更新 ${formatVersionTime(version)}` }));
+    head.append(statusTag(heroStatusZh(version.status), status, "hero-tag"));
+    const progressBar = el("span", { class: "md-progress",
+      "aria-hidden": "true" }, [
+      el("span", { class: "md-progress-fill",
+        style: `width:${progress.total === 0 ? 0
+          : Math.round((progress.bound / progress.total) * 100)}%;` }),
+    ]);
+    head.append(progressBar);
     head.append(el("span", { class: "md-hero-fill", style: "flex:1;" }));
     row.append(head);
+    const metaBits = [
+      `创建 ${versionTimeText(version, "created_at")}`,
+      `更新 ${versionTimeText(version, "updated_at")}`,
+      heroProgressText(progress),
+    ];
+    row.append(el("p", { class: "md-hero-meta muted",
+      text: metaBits.join(" · ") }));
     // 写入口渲染以“当前会话可写”为前提：只读视图（Viewer / canWrite=false）对 DRAFT、
     // READY、ARCHIVED 任一版本都不渲染编辑绑定 / 重命名 / 发布 / 删除草稿 / 归档 /
-    // 克隆为新草稿等写操作控件，仅展示名称 / 状态 / 绑定计数 / 更新时间等只读事实。
+    // 克隆为新草稿等写操作控件，仅展示名称 / 状态 / 创建更新时间 / 绑定进度等只读事实。
     // renderableHeroActions 先判 canWrite 再按状态取 heroActionsFor 子集；不得把
     // heroActionsFor(status) 单独当作渲染授权依据，否则会绕过 state.canWrite。
     const allowed = renderableHeroActions(version.status, state.canWrite);
@@ -1909,11 +2244,10 @@ function renderHeroList(listEl) {
         }));
       }
       if (allowed.indexOf("promote") !== -1) {
-        actionsLine.append(button("发布（READY）", "md-primary", () => {
-          const missing = actives.filter((v) => !(version.bindings || [])
-            .some((b) => b && b.variant_id === v.variant_id));
+        actionsLine.append(button("发布为可用", "md-primary", () => {
+          const missing = progress.missing;
           if (missing.length > 0) {
-            alertError(`还有 ${missing.length} 个活动变体未绑定主图`
+            alertError(`还有 ${missing.length} 个启用中变体未绑定主图`
               + "（如：" + missing[0].label + "），建议先绑定完整再发布。");
             return;
           }
@@ -1947,17 +2281,8 @@ function renderHeroList(listEl) {
       }
       row.append(actionsLine);
     }
-    if (version.hero_version_id === state.selectedHeroId) {
-      row.classList.add("selected");
-    }
     listEl.append(row);
   }
-}
-
-function formatVersionTime(version) {
-  const t = versionTimeMs(version);
-  if (!t) return "—";
-  return formatCheckTime(new Date(t));
 }
 
 //: 行内名称输入（重命名 / 克隆共用；与 create 同规则校验）。
@@ -1966,8 +2291,6 @@ function inlineEditor(host, initial, confirmText, onSubmit) {
   const input = el("input", {
     type: "text", class: "md-name-input", value: initial,
     maxlength: String(HERO_VERSION_NAME_MAX),
-    style: "padding:4px 6px;border:1px solid #cbd5e1;border-radius:6px;"
-      + "min-width:200px;",
   });
   const ok = button(confirmText, "md-primary", () => {
     const check = validateHeroVersionName(input.value);
@@ -1991,14 +2314,16 @@ function inlineEditor(host, initial, confirmText, onSubmit) {
 async function runHeroAction(action, fields, label) {
   try {
     await enqueueWrite(label, async () => {
-      await postHeroAction(action, fields);
-      const previous = fields.hero_version_id || state.selectedHeroId;
+      const data = await postHeroAction(action, fields);
+      const created = data && typeof data.hero_version_id === "string"
+        ? data.hero_version_id : null;
       await refreshAll();
-      state.selectedHeroId = previous;
-      const still = selectedHero(state);
-      // 发布 / 删除后不再停留在编辑器（READY 为只读，编辑入口已关闭）。
-      if (!still || still.status !== "draft") state.selectedHeroId = null;
-      renderAll();
+      // 创建 / 克隆后选中新草稿；删除后按默认规则回退；其余保持当前选择。
+      if (created) state.selectedHeroId = created;
+      if (action === "delete_draft") {
+        state.selectedHeroId = pickDefaultHeroVersion(state.hero);
+      }
+      renderHeroPanel();
     });
   } catch (err) {
     alertError(`${label}失败：${err.message}`);
@@ -2008,117 +2333,148 @@ async function runHeroAction(action, fields, label) {
 function renderHeroEditor(editor, actives) {
   if (!editor) return;
   clearNode(editor);
+  editor.append(el("h3", { class: "block-title", text: "选中版本详情" }));
   const version = selectedHero(state);
   if (!version) {
     editor.append(el("p", { class: "md-empty",
-      text: state.canWrite ? "选择列表中的草稿版本进行编辑；READY / 归档版本只读。"
-        : "主图版本为只读。" }));
+      text: state.canWrite
+        ? "从左侧版本列表选择一个版本查看绑定；草稿可继续编辑，可用 / 已归档版本只读。"
+        : "主图版本为只读视图。" }));
     return;
   }
-  if (version.status !== "draft") {
+  const status = typeof version.status === "string" ? version.status : "unknown";
+  const isDraft = version.status === "draft";
+  const head = el("header", { class: "md-editor-head" });
+  head.append(el("h4", { class: "md-editor-title",
+    text: version.version_name || "（未命名版本）" }));
+  head.append(statusTag(heroStatusZh(version.status), status, "hero-tag"));
+  editor.append(head);
+  const progress = heroBindingProgress(version, actives);
+  editor.append(el("p", { class: "md-hero-meta muted",
+    text: `创建 ${versionTimeText(version, "created_at")}`
+      + ` · 更新 ${versionTimeText(version, "updated_at")}`
+      + ` · ${heroProgressText(progress)}` }));
+  if (!isDraft) {
     editor.append(el("p", { class: "md-readonly-note",
-      text: `「${version.version_name || ""}」为 ${heroStatusZh(version.status)}`
-        + " 状态，内容不可修改；如需调整可克隆为新草稿。" }));
-    return;
+      text: `${heroStatusZh(version.status)}版本不可修改；如需调整可克隆为新草稿。` }));
   }
-  editor.append(el("h4", { class: "md-editor-title",
-    text: `编辑草稿「${version.version_name || ""}」` }));
   if (!state.canWrite) {
     editor.append(el("p", { class: "md-readonly-note",
       text: "当前为只读视图，不能修改主图绑定。" }));
+  } else if (isDraft && progress.total > 0) {
+    editor.append(el("p", {
+      class: progress.missing.length > 0 ? "md-warn" : "md-ok",
+      text: progress.missing.length > 0
+        ? `还有 ${progress.missing.length} 个启用中变体未绑定；绑定全部后可发布为可用版本。`
+        : "全部启用中变体已绑定，可发布为可用版本。",
+    }));
+  }
+
+  const groups = heroBindingGroups(version, actives);
+  if (groups.length === 0) {
+    editor.append(el("p", { class: "md-empty", text: "该商品没有启用中变体。" }));
     return;
   }
-  const missing = actives.filter((v) => !(version.bindings || [])
-    .some((b) => b && b.variant_id === v.variant_id));
-  const promoteHint = el("p", {
-    class: missing.length > 0 ? "md-warn" : "md-ok",
-    text: missing.length > 0
-      ? `尚有 ${missing.length} 个活动变体未绑定：绑定全部活动变体后才可发布。`
-      : "全部活动变体已绑定，可发布（READY）。",
-  });
-  editor.append(promoteHint);
-  for (const v of actives) {
-    const bind = (version.bindings || []).find((b) => b && b.variant_id
-      === v.variant_id);
-    const section = el("section", { class: "md-bind-row" });
-    section.append(el("div", { class: "md-bind-label", text: v.label }));
-    const boundArea = el("div", { class: "md-bind-current" });
-    if (bind && isSha256(bind.sha256)) {
-      const imgWrap = el("span", { style: "display:inline-flex;gap:6px;"
-        + "align-items:center;" });
-      imgWrap.append(thumbnailImg(state.key, bind.sha256, "当前主图", 48));
-      imgWrap.append(el("span", { text: bind.sha256.slice(0, 10) + "…" }));
-      const remove = button("移除绑定", "", () => {
-        runHeroAction("remove_binding", { hero_version_id:
-          version.hero_version_id, variant_id: v.variant_id }, "移除绑定");
-      });
-      boundArea.append(imgWrap, remove);
-    } else {
-      boundArea.append(el("span", { class: "md-bind-none", text: "未绑定" }));
+  for (const group of groups) {
+    const section = el("section", { class: "md-bind-group" });
+    section.append(el("h5", { class: "md-style-name",
+      text: group.style_name || "（未命名款式）" }));
+    for (const row of group.variants) {
+      section.append(renderBindRow(version, row, isDraft));
     }
-    section.append(boundArea);
-    // Gallery 选择：点击缩略图即 set_binding
-    const choices = el("div", {
-      class: "md-bind-choices",
-      style: "display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;",
-    });
-    for (const asset of state.gallery) {
-      if (!asset || !isSha256(asset.sha256)) continue;
-      const choice = el("button", {
-        type: "button", class: "md-bind-choice"
-          + (bind && bind.sha256 === asset.sha256 ? " selected" : ""),
-        "aria-label": `绑定：${asset.basename || asset.sha256.slice(0, 10)}`,
-        style: "border:1px solid #dbe2ea;border-radius:6px;padding:2px;"
-          + "background:#fff;cursor:pointer;line-height:0;",
-      });
-      const img = thumbnailImg(state.key, asset.sha256,
-        asset.basename || "图片", 44);
-      choice.append(img);
-      choice.addEventListener("click", () => {
-        if (bind && bind.sha256 === asset.sha256) return;
-        runHeroAction("set_binding", { hero_version_id:
-          version.hero_version_id, variant_id: v.variant_id,
-          sha256: asset.sha256 }, "设置主图绑定");
-      });
-      choices.append(choice);
-    }
-    section.append(choices);
-    // 上传后 set_binding（隐藏 input + 独立按钮，input 不嵌套于按钮/label）。
-    const upWrap = el("div", { class: "md-bind-upload",
-      style: "margin-top:6px;" });
-    const input = el("input", {
-      type: "file", accept: "image/jpeg,image/png,image/webp",
-      class: "md-file-input",
-      "aria-label": `上传并绑定 ${v.label} 的主图`,
-      tabindex: "-1",
-      style: "position:absolute;width:1px;height:1px;overflow:hidden;"
-        + "clip:rect(0 0 0 0);",
-    });
-    const upBtn = el("button", {
-      type: "button", class: "md-file-trigger md-upload-bind-label",
-      text: "上传图片并绑定",
-      "aria-label": `选择图片上传并绑定为 ${v.label} 的主图`,
-      style: "cursor:pointer;display:inline-block;padding:4px 10px;"
-        + "border:1px solid #cbd5e1;border-radius:6px;color:#334155;"
-        + "background:#fff;font-size:13px;",
-    });
-    upBtn.addEventListener("click", () => {
-      if (isBusy()) {
-        alertError("上一操作仍在保存，请稍候再试");
-        return;
-      }
-      input.click();
-    });
-    input.addEventListener("change", () => {
-      if (!input.files || input.files.length === 0) return;
-      const file = input.files[0];
-      input.value = "";
-      uploadThenBind(version, v, file).catch(() => { /* 错误已提示 */ });
-    });
-    upWrap.append(upBtn, input);
-    section.append(upWrap);
     editor.append(section);
   }
+}
+
+//: 单个启用中变体的绑定行：绑定缩略图（可预览）/ 未绑定状态；草稿可改绑定。
+function renderBindRow(version, row, editable) {
+  const section = el("article", {
+    class: "md-bind-row" + (row.sha256 ? "" : " is-unbound"),
+    "data-variant": row.variant_id,
+  });
+  const label = el("div", { class: "md-bind-label" });
+  label.append(el("span", { class: "md-bind-label-text", text: row.label }));
+  label.append(statusTag(itemStatusZh("active"), "active", "md-status-chip"));
+  const detail = el("div", { class: "md-bind-detail" });
+  const boundArea = el("div", { class: "md-bind-current" });
+  if (row.sha256) {
+    const previewBtn = el("button", {
+      type: "button", class: "md-bind-preview",
+      "aria-label": `预览 ${row.label} 的绑定主图`,
+    }, [thumbnailImg(state.key, row.sha256, `${row.label} 绑定主图`, 56)]);
+    previewBtn.addEventListener("click", () => {
+      openPreviewFor(row.sha256, {
+        alt: `${row.label} 绑定主图`,
+        title: `${version.version_name || ""} · ${row.label}`,
+      }, null);
+    });
+    boundArea.append(previewBtn);
+    boundArea.append(el("span", { class: "md-bind-sha",
+      text: row.sha256.slice(0, 10) + "…" }));
+    if (editable && state.canWrite) {
+      boundArea.append(button("移除绑定", "", () => {
+        runHeroAction("remove_binding", { hero_version_id:
+          version.hero_version_id, variant_id: row.variant_id }, "移除绑定");
+      }));
+    }
+  } else {
+    boundArea.append(el("span", { class: "md-bind-none", text: "未绑定" }));
+  }
+  detail.append(boundArea);
+  section.append(label, detail);
+  if (!editable || !state.canWrite) return section;
+
+  // 从素材库选择（折叠，保持详情可扫描）。
+  const picker = el("details", { class: "md-bind-picker" });
+  picker.append(el("summary", { text: "从素材库选择主图" }));
+  const choices = el("div", { class: "md-bind-choices" });
+  for (const asset of state.gallery) {
+    if (!asset || !isSha256(asset.sha256)) continue;
+    const choice = el("button", {
+      type: "button", class: "md-bind-choice"
+        + (row.sha256 === asset.sha256 ? " selected" : ""),
+      "aria-label": `绑定：${asset.basename || asset.sha256.slice(0, 10)}`,
+    }, [thumbnailImg(state.key, asset.sha256,
+      asset.basename || "图片", 44)]);
+    choice.addEventListener("click", () => {
+      if (row.sha256 === asset.sha256) return;
+      runHeroAction("set_binding", { hero_version_id: version.hero_version_id,
+        variant_id: row.variant_id, sha256: asset.sha256 }, "设置主图绑定");
+    });
+    choices.append(choice);
+  }
+  picker.append(choices);
+  detail.append(picker);
+
+  // 上传后 set_binding（隐藏 input + 独立按钮，input 不嵌套于按钮/label）。
+  const upWrap = el("div", { class: "md-bind-upload" });
+  const input = el("input", {
+    type: "file", accept: "image/jpeg,image/png,image/webp",
+    class: "md-file-input",
+    "aria-label": `上传并绑定 ${row.label} 的主图`,
+    tabindex: "-1",
+  });
+  const upBtn = el("button", {
+    type: "button", class: "md-file-trigger md-upload-bind-btn",
+    text: "上传图片并绑定",
+    "aria-label": `选择图片上传并绑定为 ${row.label} 的主图`,
+  });
+  upBtn.addEventListener("click", () => {
+    if (isBusy()) {
+      alertError("上一操作仍在保存，请稍候再试");
+      return;
+    }
+    input.click();
+  });
+  input.addEventListener("change", () => {
+    if (!input.files || input.files.length === 0) return;
+    const file = input.files[0];
+    input.value = "";
+    uploadThenBind(version, row, file).catch(() => { /* 错误已提示 */ });
+  });
+  upWrap.append(upBtn, input);
+  detail.append(upWrap);
+  return section;
 }
 
 async function uploadThenBind(version, variant, file) {
@@ -2172,9 +2528,9 @@ function renderDiagnostics() {
   const now = formatCheckTime(new Date());
   if (summary) {
     summary.textContent = issues.length === 0
-      ? `全部就绪：${actives.length} 个活动变体均有可用主图与详情图，`
+      ? `全部就绪：${actives.length} 个启用中变体均有可用主图与详情图，`
         + "引用均在素材库中。"
-      : `发现 ${issues.length} 项媒体就绪问题（活动变体 ${actives.length} 个）。`;
+      : `发现 ${issues.length} 项媒体就绪问题（启用中变体 ${actives.length} 个）。`;
     const time = document.createElement("p");
     time.className = "md-check-time";
     time.textContent = `本次检查时间：${now}`;
@@ -2230,17 +2586,6 @@ function initMediaPage() {
   // 写控件由 renderDetailActions 在编辑角色且有可选变体时才按需构建（mdBound 守卫），
   // 不在启动阶段提前绑定，避免 Viewer 角色拿到未显示的写控件。
   refreshAll()
-    .then(() => {
-      const galleryViewer = document.getElementById("gallery-viewer");
-      if (!galleryViewer) {
-        const viewer = el("div", {
-          id: "gallery-viewer", class: "md-gallery-viewer", hidden: true,
-          "aria-live": "polite",
-        });
-        const gridHost = document.getElementById("panel-gallery");
-        if (gridHost) gridHost.prepend(viewer);
-      }
-    })
     .catch((err) => {
       alertError(`图片资料加载失败：${err.message}`);
       liveStatus("出错了");

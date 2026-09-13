@@ -257,6 +257,11 @@ def test_media_zh_ia_groups_real_links_and_no_placeholders() -> None:
         nav = nav_of(text)
         for group in ("商品", "图片", "运营", "记录"):
             assert group in nav
+        # 图片分区导航顺序固定：主图版本 → 详情图 → 素材库
+        image_group = nav[nav.index("图片"):]
+        positions = [image_group.index(SECTION_TITLE[sec])
+                     for sec in ("hero", "detail", "gallery")]
+        assert positions == sorted(positions), image_group
         # 四个已实现分区是真实链接（保留 product_key）
         for section in SECTIONS:
             assert nav.count(f'href="/products/{KEY}/media/{section}"') == 1
@@ -312,13 +317,18 @@ def test_media_active_nav_and_panel_aria_current() -> None:
 
 
 def test_media_identity_bar_skeleton_no_fabricated_facts() -> None:
-    """身份栏四区共用：骨架明确处于载入中，不伪造商品名称/状态/统计事实。"""
+    """身份头四区共用：与商品详情 / 库存页同一层级，骨架明确处于载入中，
+    不伪造商品名称/状态/统计事实。"""
     app = build_app()
     with client_for(app, "bob") as client:
         for section in SECTIONS:
             text = client.get(media_url(section)).text
             assert 'id="product-identity"' in text
             assert "正在载入商品名称" in text
+            # 层级：商品 key + 状态 / 类型 / 当前 Revision + 结构统计
+            assert 'id="product-key"' in text and KEY in text
+            assert "当前 Revision" in text
+            assert "启用中变体" in text
             for label in ("状态", "类型", "Revision", "款式", "变体", "素材"):
                 assert label in text
             # 封面槽为载入骨架，无真实图片 src / 无伪造数值
@@ -341,8 +351,23 @@ def test_media_gallery_panel_browse_only() -> None:
         assert "只读查看" in frag and "不提供写按钮与文件选择" in frag
 
 
-def test_media_detail_panel_no_arrow_buttons_has_handle() -> None:
-    """详情图区：款式/变体选择、添加、应用到全部变体；⋮⋮ 手柄；无 ▲/▼。"""
+def test_media_gallery_uses_shared_preview_layer() -> None:
+    """素材库接入共享预览层：页面不内联预览层 DOM（由 media_preview.js 惰性创建），
+    只声明共享预览入口文案，并加载共享预览层资源。"""
+    app = build_app()
+    with client_for(app, "bob") as client:
+        text = client.get(media_url("gallery")).text
+        assert "共享预览层" in text
+        # 预览层 DOM 不在服务端 HTML 中（由共享模块创建）
+        for ident in ("media-preview", "media-preview-dialog", "media-preview-image"):
+            assert f'id="{ident}"' not in text
+        assert "/static/js/media_preview.js" in text
+        assert "/static/css/media_preview.css" in text
+
+
+def test_media_detail_panel_grouped_no_arrow_glyphs_has_handle() -> None:
+    """详情图区：按款式分组、启用中变体同屏；款式筛选 + 变体选择、添加、应用到全部
+    启用中变体；不使用 ▲/▼ 箭头字形按钮（上移 / 下移为文字按钮，由 JS 按权限构建）。"""
     app = build_app()
     with client_for(app, "bob") as client:
         page = client.get(media_url("detail"))
@@ -351,26 +376,28 @@ def test_media_detail_panel_no_arrow_buttons_has_handle() -> None:
         for ident in ("detail-style-select", "detail-variant-list", "detail-actions",
                       "detail-add-input", "detail-apply-all", "detail-list"):
             assert f'id="{ident}"' in frag
-        for text in ("添加图片", "应用到全部变体", "有序图片列表"):
+        for text in ("添加图片", "应用到全部启用中变体", "详情图列表",
+                     "启用中变体同屏展示"):
             assert text in frag
-        assert "⋮⋮" in frag
-        assert "不使用上下箭头按钮" in frag
-        # 全页无可见 ▲/▼ 箭头控件
+        assert "⋮⋮" not in frag  # 拖拽手柄由 JS 渲染；模板只声明容器
         assert "▲" not in page.text and "▼" not in page.text
         assert "<button" not in frag
 
 
 def test_media_hero_panel_state_legend() -> None:
-    """主图区清楚表达：命名版本覆盖全量活动变体、DRAFT/READY/ARCHIVED 语义。"""
+    """主图区清楚表达：命名版本覆盖全量启用中变体、草稿/可用/已归档语义；
+    READY 只写作“可用”，不出现当前 / 默认主图语义。"""
     app = build_app()
     with client_for(app, "bob") as client:
         frag = panels_of(client.get(media_url("hero")).text)["hero"]
         for ident in ("hero-summary", "hero-create", "hero-list", "hero-editor"):
             assert f'id="{ident}"' in frag
-        for text in ("草稿 DRAFT", "就绪 READY", "已归档 ARCHIVED", "不可变", "克隆", "警示", "覆盖商品全部活动款式与变体"):
+        for text in ("草稿", "可用", "已归档", "不可变", "克隆",
+                     "覆盖商品全部启用中款式与变体", "版本列表", "选中版本详情"):
             assert text in frag
-        # 归档警示为风险语义（非纯颜色）
-        assert "警示" in frag
+        assert "READY" not in frag
+        # READY 不作为“当前 / 默认主图”字段：模板只声明“不产生”。
+        assert "不产生" in frag
 
 
 def test_media_diagnostics_panel_readonly_no_fix_button() -> None:
@@ -399,9 +426,12 @@ def test_media_page_no_global_write_controls_and_no_old_term() -> None:
         assert "<button" not in text
         assert "<input" not in text
         assert 'type="file"' not in text
-        # 唯一脚本引用是随包本地 ES Module（无内联脚本内容/属性）
+        # 唯一脚本引用是随包本地 ES Module（无内联脚本内容/属性），
+        # 且共享预览层先于页面模块加载。
+        assert '<script type="module" src="/static/js/media_preview.js"></script>' in text
         assert '<script type="module" src="/static/js/media.js"></script>' in text
-        assert text.count('<script type="module"') == 1
+        assert text.count('<script type="module"') == 2
+        assert text.index("/static/js/media_preview.js") < text.index("/static/js/media.js")
         assert "<script>" not in text  # 不存在无 src 的内联脚本块
         assert "onclick=" not in text
         assert "javascript:" not in text
@@ -410,13 +440,16 @@ def test_media_page_no_global_write_controls_and_no_old_term() -> None:
 
 
 def test_media_local_es_module_reference_on_every_section() -> None:
-    """每个任务区页面都经 base.html scripts block 引用本地 media.js，无外部 URL。"""
+    """每个任务区页面都经 base.html scripts block 引用本地共享预览层与 media.js，
+    且共享预览层先加载（media.js 只调用 window.CommerceOpsMediaPreview）。无外部 URL。"""
     app = build_app()
     with client_for(app, "bob") as client:
         for section in SECTIONS:
             text = client.get(media_url(section)).text
-            # 本地模块引用恰好一处；无任何外部/协议相对资源
+            # 本地模块各引用恰好一处；无任何外部/协议相对资源
+            assert text.count("/static/js/media_preview.js") == 1
             assert text.count("/static/js/media.js") == 1
+            assert '<script type="module" src="/static/js/media_preview.js"></script>' in text
             assert '<script type="module" src="/static/js/media.js"></script>' in text
             _no_external_resources(text)
 
@@ -457,9 +490,10 @@ def test_media_css_and_assets_served_locally_no_external() -> None:
     app = build_app()
     with client_for(app, "bob") as client:
         page = client.get(media_url("gallery"))
-        # 页面引用随包本地 CSS（app.css 由基础模板提供）
+        # 页面引用随包本地 CSS（app.css 由基础模板提供）+ 共享预览层 CSS
         assert "/static/css/app.css" in page.text
         assert "/static/css/media.css" in page.text
+        assert "/static/css/media_preview.css" in page.text
         _no_external_resources(page.text)
 
         css = client.get("/static/css/media.css")
