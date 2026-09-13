@@ -178,6 +178,7 @@ def _rebuild_category_attribute(doc: Mapping[str, Any]) -> CategoryAttribute:
         attribute_id=doc["attribute_id"],
         required=doc.get("required", False),
         allow_variations=doc.get("allow_variations", False),
+        read_only=doc.get("read_only", False),
         domain=doc.get("domain"),
     )
 

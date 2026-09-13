@@ -39,6 +39,7 @@ def test_category_attribute_allow_variations_backward_compatible_bool() -> None:
         "attribute_id": "TITLE",
         "required": False,
         "allow_variations": False,
+        "read_only": False,
         "domain": None,
     }
     assert CategoryAttribute(
@@ -47,6 +48,7 @@ def test_category_attribute_allow_variations_backward_compatible_bool() -> None:
         "attribute_id": "SIZE",
         "required": True,
         "allow_variations": True,
+        "read_only": False,
         "domain": ["M", "L"],
     }
 
@@ -57,6 +59,16 @@ def test_category_attribute_rejects_non_bool_allow_variations() -> None:
         with pytest.raises(InvalidArgumentError) as excinfo:
             CategoryAttribute(attribute_id="A", allow_variations=bad)  # type: ignore[arg-type]
         assert excinfo.value.details["field"] == "allow_variations"
+        assert excinfo.value.details["reason"] == "not_a_bool"
+
+
+def test_category_attribute_read_only_is_strict_and_public() -> None:
+    assert CategoryAttribute(attribute_id="TITLE").read_only is False
+    assert CategoryAttribute(attribute_id="TITLE", read_only=True).to_public()["read_only"] is True
+    for bad in (None, 0, 1, "yes", [], ()):
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            CategoryAttribute(attribute_id="A", read_only=bad)  # type: ignore[arg-type]
+        assert excinfo.value.details["field"] == "read_only"
         assert excinfo.value.details["reason"] == "not_a_bool"
 
 

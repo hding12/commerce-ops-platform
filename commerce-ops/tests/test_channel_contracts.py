@@ -1624,6 +1624,7 @@ def test_category_attribute_allow_variations_backward_compatible_bool() -> None:
         "attribute_id": "SIZE",
         "required": False,
         "allow_variations": False,
+        "read_only": False,
         "domain": None,
     }
     public_true = ch.CategoryAttribute(
@@ -1636,6 +1637,11 @@ def test_category_attribute_allow_variations_backward_compatible_bool() -> None:
     for bad in (None, 0, 1, "yes", "true", [], ()):
         with pytest.raises(InvalidArgumentError):
             ch.CategoryAttribute(attribute_id="A", allow_variations=bad)  # type: ignore[arg-type]
+    assert ch.CategoryAttribute(attribute_id="TITLE").read_only is False
+    assert ch.CategoryAttribute(attribute_id="TITLE", read_only=True).to_public()["read_only"] is True
+    for bad in (None, 0, 1, "yes", "true", [], ()):
+        with pytest.raises(InvalidArgumentError):
+            ch.CategoryAttribute(attribute_id="A", read_only=bad)  # type: ignore[arg-type]
 
 
 def test_submission_terminal_methods_do_not_take_unused_time_argument() -> None:

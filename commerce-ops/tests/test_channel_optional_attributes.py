@@ -75,6 +75,8 @@ _VARIATION = "MLC-VARIATION"
 _MATERIAL = "MLC-MATERIAL"
 _FIT = "MLC-FIT"
 _PRICE = "PRICE"
+_FIXED = "CATALOG_TITLE"
+_FIXED_VARIATION = "FIXED_VARIANT"
 
 
 def _media(data: bytes = _IMG) -> AiRunMedia:
@@ -151,6 +153,8 @@ def _catalog_attributes() -> tuple[CategoryAttribute, ...]:
         CategoryAttribute(attribute_id=_MATERIAL),
         CategoryAttribute(attribute_id=_FIT, domain=("Regular", "Slim")),
         CategoryAttribute(attribute_id=_PRICE),
+        CategoryAttribute(attribute_id=_FIXED, read_only=True),
+        CategoryAttribute(attribute_id=_FIXED_VARIATION, required=True, allow_variations=True, read_only=True),
         CategoryAttribute(attribute_id="SALE_PRICE"),
         CategoryAttribute(attribute_id="UNIT_COST"),
     )
@@ -317,6 +321,8 @@ def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
     assert context["description"] == "Tela liviana para verano"
     assert context["product"]["facts"] == [{"field": "material", "value": "Algodón"}]
     assert [item["attribute_id"] for item in context["attributes"]] == [_MATERIAL, _FIT]
+    assert _FIXED not in json.dumps(context)
+    assert _FIXED_VARIATION not in json.dumps(context)
     assert context["output_template"] == {_MATERIAL: "", _FIT: ""}
     assert request.schema == {
         "type": "object",

@@ -171,6 +171,7 @@ class CategoryAttribute:
     required: bool = False
     domain: tuple[str, ...] | None = None
     allow_variations: bool = False
+    read_only: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -184,6 +185,8 @@ class CategoryAttribute:
             raise _invalid(
                 "allow_variations", "not_a_bool", "allow_variations must be a bool"
             )
+        if not isinstance(self.read_only, bool):
+            raise _invalid("read_only", "not_a_bool", "read_only must be a bool")
         object.__setattr__(
             self, "domain", _normalize_domain_items(self.domain)
         )
@@ -193,6 +196,7 @@ class CategoryAttribute:
             "attribute_id": self.attribute_id,
             "required": self.required,
             "allow_variations": self.allow_variations,
+            "read_only": self.read_only,
             "domain": list(self.domain) if self.domain is not None else None,
         }
 

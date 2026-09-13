@@ -267,7 +267,7 @@ def _optional_candidates(
             raise _state("catalog", "duplicate_attribute",
                          "the official attribute schema contains duplicate attribute ids")
         seen.add(attribute.attribute_id)
-        if attribute.required or attribute.allow_variations:
+        if attribute.required or attribute.allow_variations or attribute.read_only:
             continue
         if is_decision_or_sensitive_key(attribute.attribute_id):
             continue
@@ -288,7 +288,7 @@ def _variant_candidates(
         if attribute.attribute_id in seen:
             continue
         seen.add(attribute.attribute_id)
-        if not attribute.allow_variations:
+        if not attribute.allow_variations or attribute.read_only:
             continue
         if is_decision_or_sensitive_key(attribute.attribute_id):
             continue

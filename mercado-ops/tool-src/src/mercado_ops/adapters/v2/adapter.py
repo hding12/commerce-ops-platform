@@ -246,6 +246,7 @@ class MercadoChannelAdapter:
         # 官方变体维度事实（tags.allow_variations / tags.variation_attribute 为
         # JSON true 的属性 id；复用 preflight 同源唯一规则，不从属性名/值域猜测）。
         variation_capable_ids = frozenset(rules.variation_attribute_ids(raw_attributes))
+        read_only_ids = frozenset(rules.fixed_attribute_ids(raw_attributes))
         for attribute in raw_attributes:
             if not isinstance(attribute, Mapping):
                 continue
@@ -263,6 +264,7 @@ class MercadoChannelAdapter:
                         required=required,
                         domain=domain,
                         allow_variations=attr_id in variation_capable_ids,
+                        read_only=attr_id in read_only_ids,
                     )
                 )
             except Exception:

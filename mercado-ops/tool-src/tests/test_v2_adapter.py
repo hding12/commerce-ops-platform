@@ -508,6 +508,7 @@ class TestCategoryQueries:
             "Ninas",
         )
         assert isinstance(by_id["COLOR"], CategoryAttribute)
+        assert by_id["ITEM_CONDITION"].read_only is True
 
     def test_attribute_schema_allow_variations_comes_from_official_tags(self) -> None:
         # 变体维度事实只来自官方 tags：allow_variations/variation_attribute 为
@@ -520,6 +521,7 @@ class TestCategoryQueries:
         assert by_id["SIZE"].allow_variations is True  # tags.variation_attribute=true
         assert by_id["BRAND"].allow_variations is False  # tags.allow_variations=false
         assert by_id["GENDER"].allow_variations is False
+        assert by_id["ITEM_CONDITION"].read_only is True
         # 无变体 tags 的属性不得被猜测为可作变体维度（即使其值域是官方枚举）。
         assert by_id["ITEM_CONDITION"].allow_variations is False
         assert by_id["COMPOSITION"].allow_variations is False
