@@ -3102,6 +3102,14 @@ async function initPlanPage() {
     $("plan-step3-note").textContent = state.selected.length > 0
       ? `本次发布共 ${state.selected.length} 个成员 SKU，占用基础件数合计 ${total}。`
       : "";
+    const productKey = state.targetProductKey || (state.planView && state.planView.product_key);
+    if (productKey) {
+      $("plan-step3-note").append(el("p", { class: "hint" }, [
+        el("span", { text: "商品入库仅创建商品与 SKU；发布数量不会增加实际库存。发布前请录入实际库存：" }),
+        el("a", { href: `/products/${encodeURIComponent(productKey)}/inventory`,
+          target: "_blank", rel: "noopener", text: "打开库存与成本（新窗口）" }),
+      ]));
+    }
   }
 
   function updateUnitsCell(member) {

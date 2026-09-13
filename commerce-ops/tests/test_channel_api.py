@@ -2636,6 +2636,8 @@ def test_plan_confirm_checks_failed_keeps_draft_and_shows_shortage_reason() -> N
         by_check = {row["check"]: row for row in plan["validation"]}
         assert by_check["final_preflight"]["ok"] is False
         assert by_check["final_preflight"]["message"] == "库存不足"
+    # 校验失败必须在 composer 前短路；真实 composer 会抛出另一个错误码。
+    assert harness.composer.calls == 0
     # 未创建任何 Submission/Job（确认被阻断，不产生第二个 Job/自动重发）
     assert len(harness.store.submissions) == 6
     assert len(harness.store.jobs) == 6

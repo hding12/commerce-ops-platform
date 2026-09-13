@@ -1927,6 +1927,12 @@ def _execute_plan_action(
             ctx, plan_id=plan_id, validation=validation,
         )
         plan = query_service.get_plan(ctx, plan_id)  # 以持久化后的计划继续
+        if not plan.validation.all_ok:
+            # 校验结果已经持久化；必须在生产 composer 前按 Web 合同阻断。
+            raise InvalidStateError(
+                "confirm requires all plan checks to pass",
+                details={"field": "validation", "reason": "checks_failed"},
+            )
     payloads = payload_composer.compose(plan)
     # 整组 fail-closed：composer 若返回 dict/错误类型（旧单文档 / 自定义坏类型），
     # **不提供隐式兼容转换**——直接稳定拒绝，计划不确认、不创建任何 Submission/Job。
