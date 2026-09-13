@@ -49,6 +49,13 @@
       </div>
     </header>
 
+    {% if can_write %}
+    <div class="button-row">
+      <a class="button" href="/channel/plans/new?product_key={{ detail.product_key | urlencode }}">去渠道发布</a>
+      <span class="hint muted">商品已入库；渠道发布为可选后续操作。</span>
+    </div>
+    {% endif %}
+
     <div class="detail-layout">
       {# ---- 分区导航：与图片 / 库存页面同一信息架构；只渲染真实可用入口 ---- #}
       <nav class="catalog-side-nav" aria-label="商品详情分区导航">

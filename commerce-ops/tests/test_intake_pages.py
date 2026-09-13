@@ -380,6 +380,8 @@ const out = {
   applyReq: m.applyBody(5, true),
   applyReqKeys: (() => { const b = m.applyBody(5, false); return has(b, "expected_version") && b.warnings_confirmed === false && !has(b, "version"); })(),
   autoCategoryKey: m.AUTO_CATEGORY_KEY,
+  appliedProduct: m.appliedProductUrl("calza-deportiva"),
+  appliedProductBad: m.appliedProductUrl("../bad"),
   channelPlan: m.channelPlanUrl("calza-deportiva"),
   channelPlanBad: m.channelPlanUrl("bad key"),
   safeTextCode: m.safeErrorText({ error: { code: "forbidden", message: "SECRET body /etc/passwd" } }),
@@ -588,11 +590,13 @@ def test_intake_js_non_review_writes_use_expected_version(tmp_path: Path) -> Non
     assert facts["applyReqKeys"] is True
 
 
-def test_intake_js_apply_next_step_is_channel_plan(tmp_path: Path) -> None:
-    """Apply 成功后的默认下一站带商品进入渠道草稿，非法身份仍安全回退。"""
+def test_intake_js_channel_plan_is_optional(tmp_path: Path) -> None:
+    """可选渠道入口带商品身份，非法身份不生成链接。"""
     facts = _run_intake_js_facts(tmp_path)
     assert facts["channelPlan"] == "/channel/plans/new?product_key=calza-deportiva"
     assert facts["channelPlanBad"] == ""
+    assert facts["appliedProduct"] == "/products/calza-deportiva"
+    assert facts["appliedProductBad"] == ""
 
 
 def test_intake_js_review_params_no_invented_ids(tmp_path: Path) -> None:

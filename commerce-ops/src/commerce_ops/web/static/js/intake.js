@@ -143,7 +143,11 @@ export function isOpaqueToken(value) {
   return typeof value === "string" && OPAQUE_TOKEN_RE.test(value);
 }
 
-/** 入库成功后的默认下一站：带着已写入的商品进入渠道草稿向导。 */
+export function appliedProductUrl(productKey) {
+  return isOpaqueToken(productKey) ? `/products/${encodeURIComponent(productKey)}` : "";
+}
+
+/** 可选的渠道发布入口；入库完成默认进入商品详情。 */
 export function channelPlanUrl(productKey) {
   if (!isOpaqueToken(productKey)) return "";
   return `/channel/plans/new?product_key=${encodeURIComponent(productKey)}`;
@@ -2082,10 +2086,9 @@ function initSessionPage() {
             applyBody(version(), warningCodes.length === 0 || warnInput.checked),
           ),
         });
-        // D1 apply 返回正式 product_key 后，直接进入渠道草稿向导；保留
-        // product_url 作为没有渠道页面时的兼容回退。
-        const target = channelPlanUrl(pick(data, "product_key"))
-          || pick(data, "product_url") || pick(data, "location") || pick(data, "url");
+        // 入库与渠道发布分离：成功后先查看正式商品。
+        const productKey = pick(data, "product_key");
+        const target = appliedProductUrl(productKey);
         if (target) {
           window.location.assign(target);
           return;
