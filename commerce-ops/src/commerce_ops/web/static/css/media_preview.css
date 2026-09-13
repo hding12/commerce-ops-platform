@@ -1,0 +1,149 @@
+/* Commerce Ops Platform · 共享图片预览层（media_preview.css）。
+ *
+ * 与 static/js/media_preview.js 的 DOM class 合同一一对应；商品详情页与图片管理页
+ * 共用。依赖 app.css 提供的色彩 / 间距 / 字体 token，不覆盖既有 token；无外部 CDN /
+ * 字体 / 内联样式 / 图片资源（不使用 url(...)）。
+ *
+ * 无障碍约定：遮罩关闭按钮有清晰 :focus-visible 焦点环；加载中 / 失败态不只靠颜色
+ * （均附文本或字形）；预览层关闭时由 [hidden] 完全移出布局与无障碍树。
+ */
+
+/* hidden 属性必须胜出（遮罩本体与错误 / 状态文本用 hidden 切换） */
+.media-preview[hidden],
+.media-preview [hidden] { display: none !important; }
+
+/* 打开预览时锁住背景滚动（类名由 JS 在 body 上切换） */
+body.media-preview-open { overflow: hidden; }
+
+/* ---------- 遮罩层 ---------- */
+.media-preview {
+  position: fixed;
+  inset: 0;
+  z-index: 60;                       /* 高于页面内的选择弹层（z-index 30） */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-3);
+  background: rgba(31, 36, 48, 0.62);
+  overflow: auto;
+}
+
+/* ---------- 预览对话框 ---------- */
+.media-preview-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: min(1080px, 92vw);
+  max-height: 92vh;
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 18px 48px rgba(31, 36, 48, 0.32);
+}
+
+.media-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  border-bottom: 1px solid var(--border);
+  padding-bottom: var(--space-1);
+}
+
+.media-preview-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.media-preview-close {
+  flex: none;
+  min-height: 36px;
+  padding: 6px var(--space-2);
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font: inherit;
+  cursor: pointer;
+}
+
+.media-preview-close:hover { background: var(--bg); }
+.media-preview-close:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* ---------- 图片舞台 ---------- */
+.media-preview-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  padding: var(--space-2);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: auto;
+}
+
+.media-preview-image {
+  display: block;
+  max-width: 100%;
+  max-height: 68vh;
+  object-fit: contain;
+}
+
+/* 状态与失败空态 */
+.media-preview-status,
+.media-preview-error {
+  margin: 0;
+  padding: var(--space-3) var(--space-2);
+  text-align: center;
+  font-size: 0.95em;
+}
+
+.media-preview-status { color: var(--muted); }
+.media-preview-status::before {
+  content: "⏳ ";
+  font-weight: 700;
+}
+
+.media-preview-error {
+  max-width: 46ch;
+  color: var(--err);
+  background: var(--err-bg);
+  border: 1px solid var(--err);
+  border-radius: var(--radius);
+  font-weight: 600;
+}
+
+/* 失败态下关闭按钮仍然是主操作：加粗边框提示可用 */
+.media-preview[data-state="error"] .media-preview-close {
+  border-color: var(--err);
+  color: var(--err);
+}
+
+/* ---------- 替代文本说明 ---------- */
+.media-preview-alt {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 窄屏降级 ---------- */
+@media (max-width: 720px) {
+  .media-preview { padding: var(--space-1); }
+  .media-preview-dialog { width: 96vw; max-height: 96vh; padding: var(--space-2); }
+  .media-preview-image { max-height: 56vh; }
+}
+
+/* ---------- 减少动态偏好（本层无动画；保留占位以便后续扩展不破坏该偏好） ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .media-preview * { animation: none !important; transition: none !important; }
+}
