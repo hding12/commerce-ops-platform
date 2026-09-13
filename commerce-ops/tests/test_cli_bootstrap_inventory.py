@@ -771,3 +771,24 @@ def test_media_workspace_exposes_allocated_sku_without_rewriting_revision(tmp_pa
     view = build_media_api_services(seed.runtime).workspace_query.query("cal-8010", ctx)
     assert view.styles[0].variants[0].internal_sku == skus["v-1"]
     assert seed.view(seed.reader, "cal-8010").styles[0].variants[0].internal_sku is None
+
+
+def test_channel_media_composition_reads_registry_sku(tmp_path):
+    from commerce_ops.cli.channel_composition import _build_media_preparation
+    from types import SimpleNamespace
+    seed, skus = _migrated_seed(
+        tmp_path, "prepare-sku", "cal-8011",
+        [_s7_request("v-1", "NEGRO-42", color="negro", color_code="NEG",
+                     size="talla 42", size_code="42")],
+        Style("style-1", "deportivo", name="Zapatilla", variants=[
+            _migrated_variant("v-1", "NEGRO-42", color="negro", size="talla 42")]))
+    service = _build_media_preparation(
+        seed.runtime, resolver=SimpleNamespace(token_for=lambda *a: None, paris_credentials_for=lambda *a: None, account_for=lambda *a: None),
+        reader=SimpleNamespace(account_for=lambda *a: None), clock_now=lambda: _T0,
+        upload_id_factory=lambda _: "test-upload", mercado_transport=None)
+    resolver = service._resolver
+    product = resolver._products.get("cal-8011", "rev-cal-8011")
+    variant = product.styles[0].variants[0]
+    assert variant.sku is not None
+    assert variant.sku.internal_sku == skus["v-1"]
+    assert seed.view(seed.reader, "cal-8011").styles[0].variants[0].internal_sku is None

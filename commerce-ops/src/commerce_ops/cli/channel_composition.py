@@ -465,9 +465,21 @@ def _build_media_preparation(
     from commerce_ops.infrastructure.sqlite import SQLiteChannelMediaUploadRepository
     from mercado_ops.adapters.v2.client import MeliClient
 
+    from commerce_ops.cli.inventory_composition import (
+        _InventoryWorkspaceSkuOverlay, _SkuRegistryAllocationGate,
+    )
+    from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
+
     revision_adapter = ProductCoreRevisionAdapter(runtime.revision_files)
+    # 与媒体工作区一致：SKU 归属从 Registry 只读合并，绝不回写源 Revision。
     selection_resolver = ProductCorePlanMediaSelectionResolver(
-        products=revision_adapter,
+        products=_InventoryWorkspaceSkuOverlay(
+            revision_reader=revision_adapter,
+            sku_registry=SQLiteSkuRegistryRepository(
+                runtime.database, clock=clock_now,
+                write_guard=_SkuRegistryAllocationGate(runtime),
+            ),
+        ),
         heroes=runtime.hero_versions,
     )
     media_repository = SQLiteChannelMediaUploadRepository(
