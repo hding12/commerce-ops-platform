@@ -105,3 +105,35 @@ def test_user_product_composer_preserves_shared_and_per_variant_fields(category)
     assert [a['COLOR'] for a in attrs] == ['Rojo', 'Azul']
     assert [a['MODEL'] for a in attrs] == ['Shared', 'Shared']
     assert docs[0]['pictures'] != docs[1]['pictures']
+
+
+def test_production_validation_serializes_frozen_listing_without_mutation():
+    import json
+    from types import SimpleNamespace
+    from commerce_ops.adapters.channel.production_validation import MercadoProductionPayloadValidator
+    from commerce_ops.application.channel.accounts import Channel
+    from commerce_ops.application.channel.payload import ListingPayload, canonical_json_bytes
+    from mercado_ops.adapters.v2.client import MeliClient
+    from mercado_ops.adapters.v2.transport import HttpExchange
+
+    sent = []
+    class Transport:
+        def request(self, method, url, *, headers, body_bytes, timeout_seconds=None):
+            assert method == "POST" and url.endswith("/items/validate")
+            sent.append(json.loads(body_bytes))
+            return HttpExchange(200, {}, b'{}')
+    client = MeliClient(transport=Transport(),
+        token_provider=SimpleNamespace(token_for=lambda ref: "test-token"),
+        api_base_url="https://example.invalid")
+    adapter = SimpleNamespace(validate_item=lambda account, document:
+        client.validate_item(credential_ref="test", payload=document))
+    validator = MercadoProductionPayloadValidator({Channel.MERCADO_LIBRE: adapter})
+    document = {"family_name": "Familia", "attributes": [
+        {"id": "COLOR", "value_name": "Rojo"}], "pictures": [{"id": "picture-1"}]}
+    entry = ListingPayload(internal_sku="sku-a", document=document)
+    before = canonical_json_bytes(entry.document)
+    assert validator.validate(SimpleNamespace(channel=Channel.MERCADO_LIBRE), entry.document)["ok"]
+    assert sent == [document]
+    assert canonical_json_bytes(entry.document) == before
+    with pytest.raises(TypeError):
+        entry.document["attributes"][0]["value_name"] = "Azul"

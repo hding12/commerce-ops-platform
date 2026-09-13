@@ -1,6 +1,7 @@
 """确认前 Mercado item validate 只读桥接。"""
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -8,6 +9,7 @@ from commerce_ops.application.contracts.errors import InvalidArgumentError
 
 from commerce_ops.application.channel.accounts import ChannelAccount
 from commerce_ops.application.channel.accounts import Channel
+from commerce_ops.application.channel.payload import canonical_json_bytes
 
 
 class MercadoProductionPayloadValidator:
@@ -19,7 +21,9 @@ class MercadoProductionPayloadValidator:
         method = getattr(adapter, "validate_item", None)
         if not callable(method):
             raise RuntimeError("channel validation adapter is unavailable")
-        return method(account, document)
+        # ListingPayload recursively freezes mappings; the HTTP adapter needs plain JSON.
+        # Reuse canonical validation and leave the original frozen snapshot intact.
+        return method(account, json.loads(canonical_json_bytes(document)))
 
     def validate_family(self, account: ChannelAccount, documents: list[Mapping[str, Any]]) -> None:
         """Use official attribute hierarchy, never treat PARENT_PK as an attribute id."""
