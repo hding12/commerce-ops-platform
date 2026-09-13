@@ -4,7 +4,7 @@
   "project_dir": "/private/tmp/mercado-ops-worktrees/v2-ui-media-preview-20260914",
   "objective": "为 commerce-ops V2 商品详情与图片管理页面实现一个无依赖、可复用的图片预览层。只新增共享 media_preview.js 与 media_preview.css 及对应前端合同测试，不修改既有页面、后端 API 或生产数据。预览层需要由商品详情和媒体页后续复用：缩略图点击后在页面内打开大图，显示可访问的替代文本/标题，支持明确关闭按钮、点击遮罩关闭、Escape 关闭、键盘焦点移入并在关闭后恢复到触发缩略图；图片加载失败时显示可理解的错误空态且仍可关闭。遵循现有静态资源加载方式，保持原生浏览器兼容，不引入依赖，提供稳定的 window.CommerceOpsMediaPreview API 供页面调用。测试覆盖打开、关闭、Escape、遮罩、焦点恢复和失败态相关的结构/行为合同。",
   "mode": "implementation",
-  "thinking": "low",
+  "thinking": "high",
   "allowed_write_paths": [
     "commerce-ops/src/commerce_ops/web/static/js/media_preview.js",
     "commerce-ops/src/commerce_ops/web/static/css/media_preview.css",
