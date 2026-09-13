@@ -336,34 +336,6 @@ def _resolve_confirm_entries(
     return items
 
 
-def _validate_user_product_family(entries: Sequence[ListingPayload]) -> None:
-    """Validate the local invariants required to keep per-item payloads in one family."""
-    parent_values: set[str] = set()
-    child_ids: set[frozenset[str]] = set()
-    for entry in entries:
-        document = entry.document
-        attributes = document.get("attributes") if isinstance(document, Mapping) else None
-        if not isinstance(attributes, list):
-            raise InvalidArgumentError("user product payload attributes are invalid", details={"field": "payloads", "reason": "family_attributes_invalid"})
-        values: dict[str, str] = {}
-        for attribute in attributes:
-            if not isinstance(attribute, Mapping):
-                continue
-            attr_id, value = attribute.get("id"), attribute.get("value_name")
-            if isinstance(attr_id, str) and isinstance(value, str) and value.strip():
-                values[attr_id] = value
-        parent = values.get("PARENT_PK")
-        if not parent:
-            raise InvalidArgumentError("user product payload is missing PARENT_PK", details={"field": "payloads", "reason": "family_parent_missing"})
-        parent_values.add(parent)
-        ids = frozenset(key for key in values if key not in {"PARENT_PK", "SELLER_SKU", "MODEL"})
-        if "CHILD_PK" not in ids:
-            raise InvalidArgumentError("user product payload is missing CHILD_PK", details={"field": "payloads", "reason": "family_child_missing"})
-        child_ids.add(ids)
-    if len(parent_values) != 1 or len(child_ids) != 1:
-        raise InvalidArgumentError("user product payloads do not share one family", details={"field": "payloads", "reason": "family_inconsistent"})
-
-
 # ---------------------------------------------------------------------------
 # 查询/结果 DTO
 # ---------------------------------------------------------------------------
@@ -1272,7 +1244,6 @@ class ChannelCommandService:
             payloads=payloads,
         )
         if plan.account_config_snapshot.get("publishing_model") == "user_product":
-            _validate_user_product_family(entries)
             for entry in entries:
                 document = entry.document
                 if (
@@ -1287,19 +1258,24 @@ class ChannelCommandService:
                     )
         if self._payload_validator is not None and plan.status is ListingPlanStatus.DRAFT and plan.channel.value == "mercado_libre":
             account = self._require_account(plan.channel_account_key)
+            if plan.account_config_snapshot.get("publishing_model") == "user_product":
+                family_validator = getattr(self._payload_validator, "validate_family", None)
+                if not callable(family_validator):
+                    raise InvalidArgumentError("family validation is unavailable", details={"reason": "official_validation_failed", "cause_codes": ["family.validation_unavailable"]})
+                family_validator(account, [entry.document for entry in entries])
             for entry in entries:
                 try:
                     validation = self._payload_validator.validate(account, entry.document)
                 except Exception as exc:  # noqa: BLE001 - validation is fail-closed
                     raise InvalidArgumentError(
                         "the channel rejected the payload validation request",
-                        details={"field": "payloads", "reason": "payload_validation_failed"},
+                        details={"field": "payloads", "reason": "official_validation_failed"},
                     ) from exc
                 if not isinstance(validation, Mapping) or validation.get("ok") is not True:
                     raw_codes = validation.get("cause_codes", ()) if isinstance(validation, Mapping) else ()
                     cause_codes = [
                         code for code in raw_codes
-                        if isinstance(code, str) and len(code) <= 160 and code and all(ch.isalnum() or ch in "._-[]:" for ch in code)
+                        if isinstance(code, str) and len(code) <= 160 and code and code.isascii() and code[0].isalpha() and all(ch.isalnum() or ch in "._-" for ch in code)
                     ][:8] if isinstance(raw_codes, (list, tuple)) else []
                     raise InvalidArgumentError(
                         "the channel payload validation failed",

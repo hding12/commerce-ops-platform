@@ -276,12 +276,7 @@ class MercadoChannelAdapter:
                         domain=domain,
                         allow_variations=attr_id in variation_capable_ids,
                         read_only=attr_id in read_only_ids,
-                        hierarchy=(
-                            tuple(attribute.get("hierarchy"))
-                            if isinstance(attribute.get("hierarchy"), list)
-                            and all(isinstance(item, str) for item in attribute.get("hierarchy"))
-                            else None
-                        ),
+                        hierarchy=(attribute.get("hierarchy") if isinstance(attribute.get("hierarchy"), str) and attribute.get("hierarchy") else None),
                     )
                 )
             except Exception:

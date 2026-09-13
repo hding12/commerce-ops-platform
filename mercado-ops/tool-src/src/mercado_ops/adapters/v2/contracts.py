@@ -171,7 +171,7 @@ class CategoryAttribute:
     domain: tuple[str, ...] | None = None
     allow_variations: bool = False
     read_only: bool = False
-    hierarchy: tuple[str, ...] | None = None
+    hierarchy: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -188,9 +188,8 @@ class CategoryAttribute:
         if not isinstance(self.read_only, bool):
             raise _invalid("read_only", "not_a_bool", "read_only must be a bool")
         if self.hierarchy is not None:
-            if isinstance(self.hierarchy, (str, bytes)) or not all(isinstance(item, str) and item for item in self.hierarchy):
-                raise _invalid("hierarchy", "invalid_value", "hierarchy must contain strings")
-            object.__setattr__(self, "hierarchy", tuple(self.hierarchy))
+            if not isinstance(self.hierarchy, str) or not self.hierarchy or not self.hierarchy.isascii() or not all(c.isupper() or c == "_" for c in self.hierarchy):
+                raise _invalid("hierarchy", "invalid_value", "hierarchy must be an official hierarchy token")
         object.__setattr__(self, "domain", _normalize_domain_items(self.domain))
 
     def to_public(self) -> dict[str, Any]:
@@ -202,7 +201,7 @@ class CategoryAttribute:
             "domain": list(self.domain) if self.domain is not None else None,
         }
         if self.hierarchy is not None:
-            result["hierarchy"] = list(self.hierarchy)
+            result["hierarchy"] = self.hierarchy
         return result
 
 

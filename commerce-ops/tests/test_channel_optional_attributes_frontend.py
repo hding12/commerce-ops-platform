@@ -13,6 +13,8 @@ def test_optional_attribute_actual_page_lifecycle(tmp_path):
     (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
     driver = tmp_path / 'driver.mjs'
     driver.write_text(r'''
+// Dependencies outside the extracted page-function snippets.
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
 import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -38,7 +40,7 @@ const apiFetch = async (url) => {
   return new Promise((yes,no)=>{resolve=yes;reject=no;});
 };
 const noop=()=>{};
-const args = {state,caps:{canWrite:true},$:()=>nodeStub,apiFetch,requireObject:p=>p.data,
+const args = {state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_variations',caps:{canWrite:true},$:()=>nodeStub,apiFetch,requireObject:p=>p.data,
       paintCategoryAttributes:noop,paintVariationPanel:noop,paintSteps:()=>{nextDisabled=state.step===2&&state.optionalAi.status==='loading';},
   optionalAttributesContext:m.optionalAttributesContext,optionalAttributesRequest:m.optionalAttributesRequest,
   mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,CHANNEL_API:m.CHANNEL_API,
@@ -61,7 +63,7 @@ assert.equal(state.attributes.MATERIAL,'algodón'); assert.equal(nextDisabled,fa
     assert.equal(state.optionalAi.variantAttributes.red.COLOR,'rojo');
 const [,input,,missing]=productInputFor(schema[1]);
 assert.equal(input.attrs['aria-describedby'],'attr-unfilled-COLOR');
-assert.match(missing.textContent,/AI 暂无法判断/);
+assert.match(missing.textContent,/VLM 暂无法判断/);
 input.value='rojo';input.events.input();
 assert.equal(state.optionalAi.unfilled.COLOR,undefined);assert.equal(missing.hidden,true);
 assert.equal(input.attrs['aria-describedby'],undefined);assert.equal(summary.textContent.includes('待补'),false);
@@ -69,7 +71,7 @@ state.attributes={};state.attributeSources={};invalidate();
 const late=request(); state.step=3; invalidate();resolve({data:{attributes:{MATERIAL:'lana'}}});
 assert.equal(await late,false); assert.deepEqual(state.attributes,{});
 state.step=2;invalidate();const fail=request();reject({reason:'provider_unavailable'});
-assert.equal(await fail,false);assert.equal(nextDisabled,false);assert.match(state.optionalAi.error,/AI 服务暂不可用/);
+assert.equal(await fail,false);assert.equal(nextDisabled,false);assert.match(state.optionalAi.error,/VLM 服务暂不可用/);
 const count=calls;assert.equal(await request(),false);assert.equal(calls,count);
 const retry=request({manual:true});resolve({data:{attributes:{MATERIAL:'lana'}}});
 assert.equal(await retry,true);assert.equal(state.attributes.MATERIAL,'lana');assert.equal(state.attributeSources.MATERIAL,'ai');
@@ -136,6 +138,8 @@ def test_member_selection_navigation_and_price_rows(tmp_path):
     functions += source[source.index('  function syncSelectionsFromContent()'):source.index('  function defaultPriceFor(')]
     driver = tmp_path / 'members.cjs'
     driver.write_text(r'''
+// Dependencies outside the extracted page-function snippets.
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
 const assert=require('node:assert/strict');
 const state={step:2,confirmed:false,selected:[],options:[{internal_sku:'SKU-A',variant_key:'a'},{internal_sku:'SKU-B',variant_key:'b'}],categorySchema:[]};
 const nodes={};
@@ -178,6 +182,8 @@ def test_save_draft_refreshes_media_without_upload(tmp_path):
     function = source[source.index('  async function runSaveDraft()'):source.index('  //: 显式渠道图片准备')]
     driver = tmp_path / 'save.cjs'
     driver.write_text(r'''
+// Dependencies outside the extracted page-function snippets.
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
 const assert=require('node:assert/strict');
 const state={inFlight:false,planId:'p'};let reads=0,paint=0,saved=0,fail=false;
 const noop=()=>{};
@@ -206,6 +212,8 @@ def test_variation_cell_color_custom_datalist_and_manual_clear(tmp_path):
     function = source[source.index('  function variationCellFor('):source.index('  //: 变体维度勾选切换')]
     driver = tmp_path / 'variation-cell.cjs'
     driver.write_text(r'''
+// Dependencies outside the extracted page-function snippets.
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
 const assert=require('node:assert/strict');
 const state={variationAttributes:{SKU:{COLOR:''}},variationAttributeSources:{SKU:{}},optionalAi:{unfilledVariant:{}}};
 const el=(tag,attrs,children=[])=>({tag,attrs:attrs||{},value:attrs&&attrs.value||'',children:[...(Array.isArray(children)?children:[])],events:{},append(...xs){this.children.push(...xs)},addEventListener(k,f){this.events[k]=f;},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];}});
@@ -231,6 +239,8 @@ def test_reconcile_schema_keeps_custom_color_and_clears_invalid_size(tmp_path):
     function = source[source.index('  function reconcileVariationToSchema('):source.index('  // ----- 第 3 步')]
     driver = tmp_path / 'variation-schema.cjs'
     driver.write_text(r'''
+// Dependencies outside the extracted page-function snippets.
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
 const assert=require('node:assert/strict');
 const state={variationDims:['COLOR','SIZE'],categorySchema:[{attribute_id:'COLOR',allow_variations:true,domain:['rojo']},{attribute_id:'SIZE',allow_variations:true,domain:['M']}],variationAttributes:{SKU:{COLOR:'rojo - regalos',SIZE:'XL'}}};
 ''' + function + r'''
@@ -253,6 +263,8 @@ def test_explicit_channel_price_save_uses_inputs_and_stops_on_failure(tmp_path):
     (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
     driver = tmp_path / 'prices.mjs'
     driver.write_text(r'''
+// Dependencies outside the extracted page-function snippets.
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
 import assert from 'node:assert/strict';
 import {priceSetBody,CHANNEL_API} from './channel.mjs';
 const state={inFlight:false,targetAccountKey:'account',selected:[
@@ -283,6 +295,8 @@ def test_color_uniqueness_real_controls_and_default_dimensions(tmp_path):
     (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
     driver = tmp_path / 'unique.mjs'
     driver.write_text(r'''
+// Dependencies outside the extracted page-function snippets.
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
 import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -307,7 +321,7 @@ for(const member of selected)cells.push(cellFor(member,'COLOR',schema[0]));
 assert.equal(cells[0].children[0].attrs.list,'variant-color-domain-A');
 for(const cell of cells){assert.equal(cell.className,'variation-cell-error');assert.equal(cell.children[0].attrs['aria-invalid'],'true');assert.match(cell.children.at(-1).textContent,/必须修改/);}
 const issuesFn=source.slice(source.indexOf('  function variationAttributeIssues('),source.indexOf('  //: 结构归一'));
-const issues=new Function('state','duplicateColorSkus',issuesFn+';return variationAttributeIssues')(state,m.duplicateColorSkus);
+const issues=new Function('state','duplicateColorSkus','const usesSkuAttributes=()=>state.modeValue==="one_listing_with_variations";'+issuesFn+';return variationAttributeIssues')(state,m.duplicateColorSkus);
 assert.match(issues().join(' '),/COLOR 重复/);
 cells[1].children[0].value='Rojo - regalos';cells[1].children[0].events.input();
 assert.deepEqual(issues(),[]);for(const cell of cells){assert.equal(cell.className,'');assert.equal(cell.children[0].attrs['aria-invalid'],undefined);assert.equal(cell.children.at(-1).hidden,true);}
@@ -315,7 +329,7 @@ assert.deepEqual(issues(),[]);for(const cell of cells){assert.equal(cell.classNa
 Object.assign(state,{targetAccountKey:'account',category:null,categorySchema:[],loadedCategoryId:'',attributes:{},step:1,planView:null});
 const noop=()=>{};const host={append:noop};
 const body=source.slice(source.indexOf('  async function selectCategory('),source.indexOf('  function applySuggestion('));
-const args={state,$:()=>host,invalidateOptionalAi:noop,paintCategoryAttributes:noop,updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,apiFetch:async()=>({data:{attributes:schema}}),requireObject:p=>p.data,autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],requestOptionalAttributes:noop,setNotice:noop,alertError:e=>{throw Error(String(e))},alertNode:{},defaultPriceFor:()=> '100',document};
+const args={state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_variations',$:()=>host,invalidateOptionalAi:noop,paintCategoryAttributes:noop,updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,apiFetch:async()=>({data:{attributes:schema}}),requireObject:p=>p.data,autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],requestOptionalAttributes:noop,setNotice:noop,alertError:e=>{throw Error(String(e))},alertNode:{},defaultPriceFor:()=> '100',document};
 const choose=new Function(...Object.keys(args),body+';return selectCategory')(...Object.values(args));
 await choose({category_id:'c'});assert.deepEqual(state.variationDims,['COLOR','SIZE']);assert.equal(state.selected.length,2);
 state.planView={};state.variationDims=['COLOR'];state.loadedCategoryId='';await choose({category_id:'c'});assert.deepEqual(state.variationDims,['COLOR']);
@@ -331,6 +345,8 @@ def test_read_only_attributes_excluded_from_prefill_and_saved_draft(tmp_path):
     (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
     driver = tmp_path / 'read-only.mjs'
     driver.write_text(r'''
+// Dependencies outside the extracted page-function snippets.
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
 import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -363,6 +379,8 @@ def test_step_three_waits_for_price_save_and_stops_on_failure(tmp_path):
     nav = source[source.index('  function bindStepNav('):source.index('  function currentStepIssue(')]
     save = source[source.index('  async function saveSelectedChannelPrices('):source.index('  function updateUnitsCell(')]
     driver.write_text(r'''
+// Dependencies outside the extracted page-function snippets.
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
 import assert from 'node:assert/strict';
 import {priceSetBody,CHANNEL_API} from './channel.mjs';
 const state={step:3,inFlight:false,targetAccountKey:'account',selected:[{internal_sku:'A',price:'9990'},{internal_sku:'B',price:'9990'}]};

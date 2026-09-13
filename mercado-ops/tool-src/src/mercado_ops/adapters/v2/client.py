@@ -273,8 +273,8 @@ class MeliClient:
                 raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "validation response was not an object")
             if doc.get("error") or doc.get("cause"):
                 causes = doc.get("cause")
-                if not isinstance(causes, list) or any(
-                    not isinstance(item, dict) or item.get("type") != "warning" for item in causes
+                if not isinstance(causes, list) or not causes or any(
+                    not isinstance(item, dict) or item.get("type") != "warning" or not isinstance(item.get("code"), str) or not is_identifier_shaped(item["code"]) for item in causes
                 ):
                     return {"ok": False, "cause_codes": list(extract_error_cause_codes(json.dumps(doc).encode()))}
             return {"ok": True, "warnings": []}
@@ -293,7 +293,7 @@ class MeliClient:
                 if not isinstance(code, str) or not is_identifier_shaped(code.strip()):
                     return {"ok": False, "cause_codes": list(extract_error_cause_codes(exc.body_bytes))}
                 codes.append(code.strip())
-            return {"ok": True, "warnings": codes}
+            return {"ok": True, "warnings": codes[:8]}
 
     def search_categories(self, search_term: str) -> list[dict[str, Any]]:
         from urllib.parse import quote
