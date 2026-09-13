@@ -1,0 +1,19 @@
+{
+  "task_id": "2026-09-13-channel-vlm-backend",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-13-channel-vlm-backend",
+  "objective": "按plans/2026-09-13-channel-vlm-optional-attributes.md以最小代码实现发布可选属性VLM后端，复用现有AI/图像/凭证链。用户已要求直接实现部署，不再设计问询。你不独占代码库，不回退他人修改。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/application/channel/optional_attributes.py", "commerce-ops/src/commerce_ops/adapters/channel/optional_attribute_input.py", "commerce-ops/src/commerce_ops/cli/channel_composition.py", "commerce-ops/src/commerce_ops/web/api/channel.py", "commerce-ops/src/commerce_ops/web/api/__init__.py", "commerce-ops/src/commerce_ops/web/app.py", "commerce-ops/tests/test_channel_optional_attributes.py", "commerce-ops/tests/test_channel_optional_attribute_input.py", "commerce-ops/tests/test_channel_optional_attributes_api.py", "commerce-ops/tests/test_channel_composition.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "deploy/**", "product-core/**", "mercado-ops/**", "paris-ops/**", "AGENTS.md", "commerce-ops/src/commerce_ops/web/static/**", "commerce-ops/tests/fixtures/**"],
+  "verification_commands": ["env COMMERCE_OPS_DATA_ROOT=/private/tmp/vlm-backend-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/vlm-backend-secrets uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_optional_attributes.py commerce-ops/tests/test_channel_optional_attribute_input.py commerce-ops/tests/test_channel_optional_attributes_api.py", "git diff --check"],
+  "acceptance_criteria": [
+    "读根及commerce-ops AGENTS与上述精简计划，API字段/响应和默认版本策略严格一致；一个提交交付。不得自行扩大写集；仅合成fixture和假Provider，无真实媒体、凭证或网络API调用。",
+    "新增Application只读建议服务(依赖注入AiService/profile/input源)，Adapter投影权威商品和媒体，Web只做参数授权和转发；组合复用_build_ai_service现有resolver/provider配置可共用构建辅助，不能复制配置解析或引入全新框架。ChannelApiServices新增可选服务field默认None，create_app传入router；老fixture兼容，未配置仅新端点安全拒绝。",
+    "API POST /api/v1/channel/ai/optional-attributes body channel_account_key,product_key,source_revision_id,category_id,hero_version_id可空,description可空max12000；data返回attributes字典、实际hero_version_id、source_revision_id。READ+AI_INVOKE先于任何读取/出站，沿用全局CSRF；Application本身也校验权限。查询官方schema走现有catalog.attribute_schema(account,category)。",
+    "输入实现可复用MediaWorkspaceQueryService(runtime.revision_metadata_repository,ProductCoreRevisionAdapter(runtime.revision_files))的query/安全product_facts与styles；runtime.hero_versions按product查READY版本，显式版本优先；不靠前端提供图URL，不猜路径。用ContentAddressedMediaBlobSource+现有PillowGalleryImageProbe校验hash/MIME，构造AiRunMedia；全部活动变体至少一主图且无遗漏，重复sha只发一次并在context保持variant关联。Revision漂移/错误版本/缺图明确拒绝。",
+    "已有derive_channel_ai_profile保留vision能力，不改配置schema；VLM任务可从该profile派生独立task_type可选属性。复用AiService.run恰一次和OpenAICompatibleProvider已有压缩；不重试不切模型不缓存原文。context只含商品facts、用户描述、variant信息、官方属性候选和图片映射，无账号配置/凭证/价格库存成本。不要把整个Product对象或存储路径序列化。",
+    "只填official required=False且allow_variations=False属性，不接受价格/成本/库存/发布类决策字段；返回严格JSON对象，ID白名单/字符串/控制字符/长度/官方domain二次校验，额外字段或非法枚举安全拒绝。提示模型只推断跨变体共同事实，无依据不填；空结果允许。不得写Product/Revision、发布渠道或更改任何安全gate。",
+    "代表性测试覆盖多变体全图去重+关联、facts描述入context、权限先拒绝、过期Revision、坏hero/缺图、provider失败不泄漏、未知ID/非法枚举/必填或变体属性拒绝、空结果、真实组合装配无IO及API响应。保持代码紧凑，不机械堆千行测试。交付实际命令退出码、写集/敏感声明。"
+  ]
+}

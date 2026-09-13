@@ -1,0 +1,18 @@
+{
+  "task_id": "2026-09-13-channel-vlm-frontend",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-13-channel-vlm-frontend",
+  "objective": "按plans/2026-09-13-channel-vlm-optional-attributes.md最小实现步骤2自动VLM可选属性补全与双列表单布局。API由并行后端实现，前端按冻结合同假响应测试。用户要直接实现部署，勿再设计问询。你不独占代码库，不回退他人修改。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": ["commerce-ops/src/commerce_ops/web/static/js/channel.js", "commerce-ops/src/commerce_ops/web/static/css/channel.css", "commerce-ops/src/commerce_ops/web/templates/listing_plan.html", "commerce-ops/tests/test_channel_optional_attributes_frontend.py", "commerce-ops/tests/fixtures/channel/browser_fixture.py"],
+  "forbidden_paths": ["**/workspace/**", "**/secrets/**", "**/.env", "deploy/**", "product-core/**", "mercado-ops/**", "paris-ops/**", "AGENTS.md", "commerce-ops/src/commerce_ops/web/api/**", "commerce-ops/src/commerce_ops/cli/**", "commerce-ops/src/commerce_ops/application/**"],
+  "verification_commands": ["env COMMERCE_OPS_DATA_ROOT=/private/tmp/vlm-frontend-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/vlm-frontend-secrets uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_optional_attributes_frontend.py commerce-ops/tests/test_channel_content_prefill.py commerce-ops/tests/test_channel_frontend_contracts.py", "git diff --check"],
+  "acceptance_criteria": [
+    "读根与项目AGENTS和精简计划。一个提交。只改写集，不新增依赖；设计审查已由Codex用ui-ux-pro-max/frontend-design完成，沿用后台极简风格与全部DOM hooks，不重构大文件。",
+    "冻结POST /api/v1/channel/ai/optional-attributes 请求channel_account_key,product_key,source_revision_id,category_id,hero_version_id可空,description可空max12000；响应data {attributes:{officialID:西语字符串},hero_version_id,source_revision_id}。参数从当前state与workspace facts/描述取，没有原始描述可不传，后端读权威商品字段。",
+    "步骤2条件就绪一次自动调用（READ+AI_INVOKE有权限UI），显示正在识别/已填N项/失败/无可补全；提供手动重试。不得在render反复调用。商品/Revision/账号/类目/主图版本变更使请求上下文失效，晚到响应不能覆盖新上下文；同上下文忙时不重复请求；渲染/来回导航不自动重试失败。",
+    "仅补原来为空且未人工改动的optional非变体属性；结合现有manualContentValues/dirty来源机制，正在请求期间用户改动和手动清空也不覆盖。已有值(包括确定性prefill)保留；AI结果走现有草稿attributes保存，来源显示AI建议；页面手动填写、下一步不必等待AI成功。不能把AI字段加到持久化严格schema之外。",
+    "可选区默认展开，已填/总数摘要；桌面两列窄屏一列，长label可换行，已有select官方值域保留，空/加载/错误 aria-live。12px控件间距16px分组间距，沿用字体颜色focus，无新动画库。",
+    "用Node现有测试风格验证一次调用、权限、手动值/清空保护、请求途中编辑、上下文切换晚到响应、失败可手动重试、合法枚举和序列化。浏览器fixture可新增独立POST fake handler返回合成可选属性，或按后端新bundle可选field注入假service（不要动生产API文件，协调接口）。仅合成数据，无生产网络。交付命令退出码、改动/风险说明。"
+  ]
+}
