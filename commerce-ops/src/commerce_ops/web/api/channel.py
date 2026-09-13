@@ -31,6 +31,12 @@
 - ``POST /ai/suggestions`` → AI 类目搜索词建议（仅 ``kind=category_search_term``；
   需要 ``ai.invoke``；**只产生建议文本**，绝不产生正式 category_id/标题/描述/价格/
   数量，也不参与任何发布决定）。
+- ``POST /ai/optional-attributes`` → 官方**可选**属性 VLM 补全建议（需要 ``read`` +
+  ``ai.invoke``）：后端按权威商品 Revision + 主图版本 + 官方类目 Schema 投影输入，
+  经统一 ``AiService`` 恰一次远端 VLM 调用返回严格校验后的属性值；只填官方
+  ``required=False`` 且 ``allow_variations=False`` 的属性，绝不产生价格/库存/成本/
+  类目或发布决定，也不写任何商品/草稿/渠道状态（建议只经既有草稿保存路径进入）。
+  组合未注入该服务时，仅本端点以稳定 ``configuration_error`` 安全拒绝。
 - ``GET /plans/{plan_id}`` / ``POST /plans`` / ``PATCH /plans/{plan_id}`` /
   ``POST /plans/{plan_id}/actions``：草稿读/建/改与动作（confirm/cancel）。
   ``GET`` 在计划公开投影外附带 ``media_preparation`` 安全状态（S7-01o；草稿非
@@ -125,6 +131,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapte
 
 from commerce_ops.application.contracts import (
     Capability,
+    ConfigurationError,
     ExecutionContext,
     InvalidArgumentError,
     InvalidStateError,
@@ -154,6 +161,9 @@ from commerce_ops.application.channel.media_preparation import (
     ChannelMediaPreparationStatus,
     ExternalPictureMapping,
 )
+from commerce_ops.application.channel.optional_attributes import (
+    OptionalAttributeSuggestion,
+)
 from commerce_ops.application.channel.snapshots import (
     ChannelQueryResult,
     ObservedSnapshot,
@@ -182,6 +192,8 @@ CATEGORY_SEARCH_PATH: Final[str] = "/categories/search"
 CATEGORY_ATTRIBUTES_PATH: Final[str] = "/categories/{category_id}/attributes"
 #: AI 类目搜索词建议端点相对路径。
 AI_SUGGESTIONS_PATH: Final[str] = "/ai/suggestions"
+#: AI 官方可选属性建议端点相对路径（S7-01af；只读建议，不写任何状态）。
+AI_OPTIONAL_ATTRIBUTES_PATH: Final[str] = "/ai/optional-attributes"
 #: 计划详情（GET/PATCH）端点相对路径。
 PLAN_PATH: Final[str] = "/plans/{plan_id}"
 #: 计划创建端点相对路径。
@@ -213,6 +225,8 @@ _MAX_NOTE: Final[int] = 500
 _MAX_REASON: Final[int] = 500
 _MAX_SEARCH_TERM: Final[int] = 200
 _MAX_AI_CURRENT: Final[int] = 200
+#: 可选属性建议的用户补充描述上限（与 Application 合同一致）。
+_MAX_OPTIONAL_DESCRIPTION: Final[int] = 12000
 _MAX_HERO_REFS: Final[int] = 200
 
 #: 计划 schema/adapter/rules 版本 token（按渠道；S6-01 冻结 token 形状）。
@@ -540,6 +554,22 @@ class _AiSuggestionBody(_StrictBody):
     current: str | None = Field(default=None, max_length=_MAX_AI_CURRENT)
 
 
+class _OptionalAttributesBody(_StrictBody):
+    """AI 官方可选属性建议请求（S7-01af；身份 token + 可选主图版本/补充描述）。
+
+    ``hero_version_id`` 可空（空 = 后端确定性取最新 READY 主图版本）；
+    ``description`` 可空且 ≤ 12000 字符。正文不接受任何价格/库存/发布字段
+    （``extra="forbid"`` 一并拒绝）。
+    """
+
+    channel_account_key: _Opaque
+    product_key: _Opaque
+    source_revision_id: _Opaque
+    category_id: _Opaque
+    hero_version_id: _Opaque | None = None
+    description: str | None = Field(default=None, max_length=_MAX_OPTIONAL_DESCRIPTION)
+
+
 class _PlanActionBody(_StrictBody):
     """计划动作（confirm 无正文；cancel 必须 reason；未知动作拒绝）。"""
 
@@ -568,6 +598,7 @@ _DRAFT_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanDraftBody)
 _CLONE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_ClonePlanBody)
 _PRICE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PriceSetBody)
 _AI_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AiSuggestionBody)
+_OPTIONAL_ATTRIBUTES_ADAPTER: TypeAdapter[Any] = TypeAdapter(_OptionalAttributesBody)
 _PLAN_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanActionBody)
 _MEDIA_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_MediaActionBody)
 _SUBMISSION_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_SubmissionActionBody)
@@ -877,6 +908,31 @@ class ChannelAiSuggestionService(Protocol):
         self, account: ChannelAccount, current: str,
     ) -> tuple[str, ...]:
         """返回该账号上下文下的类目搜索词建议文本（每项非空、长度 ≤ 200）。"""
+
+
+@runtime_checkable
+class ChannelOptionalAttributeService(Protocol):
+    """渠道发布可选属性 VLM 建议服务（真实对象 = Application
+    ``application.channel.optional_attributes.ChannelOptionalAttributeService``）。
+
+    只用于官方**可选**属性建议：输入为权威商品/Revision/主图版本/官方类目 Schema，
+    输出为严格校验后的官方属性 ID → 西语字符串值（空闲结果 = 无依据不填）。**绝不**
+    产生价格、库存、成本、类目或发布决定，也不写任何商品/草稿/渠道状态。失败以
+    稳定 ``CommerceOpsError`` 表达（不回显模型原文 / 商品内容 / 凭证）。
+    """
+
+    def suggest(
+        self,
+        account: ChannelAccount,
+        context: ExecutionContext,
+        *,
+        product_key: str,
+        source_revision_id: str,
+        category_id: str,
+        hero_version_id: str | None = None,
+        description: str | None = None,
+    ) -> OptionalAttributeSuggestion:
+        """返回该商品官方可选属性建议（只读；授权由 Application 自行复核）。"""
 
 
 @runtime_checkable
@@ -1604,6 +1660,46 @@ def _execute_ai_suggestions(
     return _json_data({"suggestions": cleaned})
 
 
+def _execute_optional_attributes(
+    query_service: ChannelQueryProtocol,
+    optional_service: ChannelOptionalAttributeService | None,
+    *,
+    payload: dict[str, Any],
+    ctx: ExecutionContext,
+) -> Response:
+    """AI 官方可选属性建议（S7-01af；READ + AI_INVOKE 先于任何读取/出站）。
+
+    顺序：READ → AI_INVOKE → 严格正文 → （组合未注入服务时在**任何本地读取前**稳定
+    ``configuration_error`` 安全拒绝）→ 账号行只读解析 → Application 建议服务恰一次
+    → 结果类型复核 → ``{data: {attributes, hero_version_id, source_revision_id}}``。
+    本层不做业务校验、不写任何状态、不触发渠道写。
+    """
+    _require_read(ctx)
+    _require_ai_invoke(ctx)
+    body = _parse_body(_OPTIONAL_ATTRIBUTES_ADAPTER, payload)
+    if not isinstance(body, _OptionalAttributesBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    if optional_service is None:
+        # 组合未配置：仅本端点安全拒绝（既有渠道端点行为不变），不读取任何存储。
+        raise ConfigurationError(
+            "the channel optional attribute assistance service is not configured",
+            details={"field": "optional_attributes", "reason": _REASON_DEPENDENCY_INVALID},
+        )
+    account = _require_account_row(query_service, ctx, body.channel_account_key)
+    result = optional_service.suggest(
+        account,
+        ctx,
+        product_key=body.product_key,
+        source_revision_id=body.source_revision_id,
+        category_id=body.category_id,
+        hero_version_id=body.hero_version_id,
+        description=body.description,
+    )
+    if not isinstance(result, OptionalAttributeSuggestion):
+        raise _invalid_state()
+    return _json_data(result.to_public())
+
+
 def _draft_dto(content: _ContentBody) -> ListingContent:
     """把严格内容模型构造为 ``ListingContent``（DTO 构造即清洗/校验；值不回显）。
 
@@ -1981,6 +2077,7 @@ def create_channel_router(
     payload_composer: object,
     ai: object,
     media_preparation: object,
+    optional_attributes: object | None = None,
     clock: object | None = None,
 ) -> APIRouter:
     """构造 S6 渠道运营 JSON API router（显式注入；构造期 fail-closed 校验）。
@@ -2001,6 +2098,9 @@ def create_channel_router(
     - ``media_preparation``（S7-01o）：渠道图片准备编排服务（``inspect`` /
       ``prepare``）。GET 计划与确认硬门禁只调用只读 ``inspect``；显式上传只经
       ``POST .../media/actions`` 的 ``prepare``。
+    - ``optional_attributes``（S7-01af，可空）：渠道官方可选属性 VLM 建议服务
+      （``suggest``）。缺省 None = 组合未配置：仅 ``POST /ai/optional-attributes``
+      以稳定 ``configuration_error`` 安全拒绝，既有端点行为不变。
     - ``clock``：可选 tz-aware 时钟提供者（缺省回退系统 UTC 时钟；测试注入固定
       时钟保证确定性）。
 
@@ -2044,6 +2144,13 @@ def create_channel_router(
     composer: PlanPayloadComposer = payload_composer
     ai_service: ChannelAiSuggestionService = ai
     media_service: ChannelMediaPreparationService = media_preparation
+    if optional_attributes is not None and not isinstance(
+        optional_attributes, ChannelOptionalAttributeService
+    ):
+        raise _invalid(
+            "optional_attributes", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID
+        )
+    optional_service: ChannelOptionalAttributeService | None = optional_attributes
 
     router = APIRouter(prefix=API_PREFIX)
 
@@ -2133,6 +2240,15 @@ def create_channel_router(
     ) -> Response:
         return _execute_ai_suggestions(
             query_service, ai_service, payload=payload, ctx=ctx,
+        )
+
+    @router.post(AI_OPTIONAL_ATTRIBUTES_PATH, name="channel:ai_optional_attributes")
+    def channel_ai_optional_attributes(
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_optional_attributes(
+            query_service, optional_service, payload=payload, ctx=ctx,
         )
 
     # ------------------------------------------------------- 计划读/建/改/动作
@@ -2229,6 +2345,7 @@ __all__ = [
     "CATEGORY_SEARCH_PATH",
     "CATEGORY_ATTRIBUTES_PATH",
     "AI_SUGGESTIONS_PATH",
+    "AI_OPTIONAL_ATTRIBUTES_PATH",
     "PLAN_PATH",
     "PLANS_PATH",
     "PLAN_ACTIONS_PATH",
@@ -2242,6 +2359,8 @@ __all__ = [
     "ChannelCatalogService",
     "ChannelPlanChecksService",
     "ChannelAiSuggestionService",
+    "ChannelOptionalAttributeService",
+    "OptionalAttributeSuggestion",
     "PlanPayloadComposer",
     "ChannelMediaPreparationService",
     "ChannelClock",

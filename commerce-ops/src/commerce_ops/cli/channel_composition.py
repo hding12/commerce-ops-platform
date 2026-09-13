@@ -7,7 +7,8 @@
   全局锁 / 维护门禁 / 审计 / 领域仓库单例，schema 必须 ``CURRENT``）构造字段完整
   的真实 ``web.api.ChannelApiServices``（query / commands / account_checks /
   live_queries / catalog / plan_checks / payload_composer / ai /
-  media_preparation 十字段 + ``clock``），供 Web 启动薄接线显式注入（
+  media_preparation / optional_attributes 十个字段 + ``clock``），供 Web 启动薄
+  接线显式注入（
   ``Runtime.web_dependencies(channel_services=...)``）；本模块**不注册任何 CLI
   命令**、不实现进程生命周期、不启动线程/网络。
 - **双渠道 Adapter 单一来源**：双渠道真实 Adapter 注册表经
@@ -52,6 +53,14 @@
     profile 为**调用方显式注入的冻结 ``ProfileSnapshot``**；构造**不解析任何
     ``credential_ref``**，key 只在实际建议调用时读取、远端只在调用时访问；不
     重试、不切模型、不决定类目 ID / 价格 / 库存 / 发布。
+  - ``optional_attributes`` = 真实 ``ChannelOptionalAttributeService``（S7-01af）：
+    复用**同一** AI 内核（同 resolver/transport/AiService）与**同一**只读
+    ``ChannelReadServices`` 官方目录（``attribute_schema``），输入投影为
+    ``MediaWorkspaceQueryService``（``runtime.revision_metadata_repository`` +
+    ``ProductCoreRevisionAdapter(runtime.revision_files)``）+ ``runtime.hero_versions``
+    + ``ContentAddressedMediaBlobSource``（``runtime.media_blob_files`` +
+    ``PillowGalleryImageProbe``）；构造零 IO、零凭证解析、零媒体读取、零网络，只
+    在实际 ``suggest`` 时读取权威商品/主图并恰一次远端调用，不写任何状态。
 - **受控配置只经显式参数注入**：``ai_profile``（冻结 ``ProfileSnapshot``：
   provider/base_url/model/credential_ref 等全部由调用方解析完毕，本模块不读取
   任何 env/配置文件/secrets 布局）**无缺省值** —— 不默认真实 key / 模型 / 端点。
@@ -250,6 +259,26 @@ def default_run_id_factory(now: object) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _build_ai_core(*, resolver: object, ai_transport: object | None) -> object:
+    """统一 canonical AI 编排内核：resolver → OpenAI-compatible provider →
+    ``AiService``（构造零 IO、零凭证解析、零网络）。
+
+    渠道全部 AI 服务（类目搜索词建议 / S7-01af 可选属性建议）**共用**同一构建
+    路径，不复制 provider/transport/credential 配置解析。
+    """
+    from commerce_ops.application.ai import AiService
+    from commerce_ops.infrastructure.ai import (
+        OpenAICompatibleProvider,
+        UrllibHttpTransport,
+    )
+
+    provider = OpenAICompatibleProvider(
+        transport=ai_transport if ai_transport is not None else UrllibHttpTransport(),
+        credential_resolver=resolver,
+    )
+    return AiService(provider=provider)
+
+
 def _build_ai_service(
     *,
     resolver: object,
@@ -260,23 +289,82 @@ def _build_ai_service(
 ) -> object:
     """真实 AI 建议服务：统一 resolver → OpenAI-compatible provider → AiService →
     ``ChannelAiSuggestionService``（profile/clock 注入、构造零 IO）。"""
-    from commerce_ops.application.ai import AiService
     from commerce_ops.application.channel.ai_suggestions import (
         ChannelAiSuggestionService,
     )
-    from commerce_ops.infrastructure.ai import (
-        OpenAICompatibleProvider,
-        UrllibHttpTransport,
+
+    return ChannelAiSuggestionService(
+        ai=_build_ai_core(resolver=resolver, ai_transport=ai_transport),
+        profile=profile,
+        run_id_factory=run_id_factory,
+        clock=clock_now,
     )
 
-    provider = OpenAICompatibleProvider(
-        transport=ai_transport if ai_transport is not None else UrllibHttpTransport(),
-        credential_resolver=resolver,
+
+def _build_optional_attribute_input(runtime: "Runtime") -> object:
+    """真实可选属性输入投影 Adapter（只读：workspace + hero 版本 + 内容寻址媒体）。
+
+    复用既有只读链路（不重复解析 product.json / media-manifest.json）：
+    ``MediaWorkspaceQueryService``（``runtime.revision_metadata_repository`` +
+    ``ProductCoreRevisionAdapter(runtime.revision_files)``）+ 真实
+    ``runtime.hero_versions`` + ``ContentAddressedMediaBlobSource``（真实 blob 仓库
+    ``runtime.media_blob_files`` + 真实 ``PillowGalleryImageProbe``）。构造零 IO、
+    零凭证、零网络；媒体只在 ``load`` 被调用时读取。
+    """
+    from commerce_ops.adapters.channel.media_blob_source import (
+        ContentAddressedMediaBlobSource,
     )
-    ai_service = AiService(provider=provider)
-    return ChannelAiSuggestionService(
-        ai=ai_service,
+    from commerce_ops.adapters.channel.optional_attribute_input import (
+        ProductCoreOptionalAttributeInput,
+    )
+    from commerce_ops.adapters.product_core.revision_adapter import (
+        ProductCoreRevisionAdapter,
+    )
+    from commerce_ops.application.media.workspace_query_service import (
+        MediaWorkspaceQueryService,
+    )
+    from commerce_ops.infrastructure.media import PillowGalleryImageProbe
+
+    workspace = MediaWorkspaceQueryService(
+        metadata=runtime.revision_metadata_repository,
+        products=ProductCoreRevisionAdapter(runtime.revision_files),
+    )
+    media_source = ContentAddressedMediaBlobSource(
+        repository=runtime.media_blob_files,
+        probe=PillowGalleryImageProbe(),
+    )
+    return ProductCoreOptionalAttributeInput(
+        workspace=workspace,
+        heroes=runtime.hero_versions,
+        media=media_source,
+    )
+
+
+def _build_optional_attribute_service(
+    runtime: "Runtime",
+    *,
+    catalog: object,
+    profile: object,
+    resolver: object,
+    ai_transport: object | None,
+    run_id_factory: Callable[[object], str],
+    clock_now: Callable[[], object],
+) -> object:
+    """真实官方可选属性 VLM 建议服务（S7-01af；复用同一 AI 内核与官方目录）。
+
+    ``catalog`` = 既有渠道只读服务（``attribute_schema`` 实时官方查询），
+    ``inputs`` = 同上 product-core/主图/媒体只读 Adapter；构造零 IO、零凭证解析、
+    零媒体读取、零网络（远端调用只在实际 ``suggest`` 时发生，恰一次）。
+    """
+    from commerce_ops.application.channel.optional_attributes import (
+        ChannelOptionalAttributeService,
+    )
+
+    return ChannelOptionalAttributeService(
+        ai=_build_ai_core(resolver=resolver, ai_transport=ai_transport),
         profile=profile,
+        catalog=catalog,
+        inputs=_build_optional_attribute_input(runtime),
         run_id_factory=run_id_factory,
         clock=clock_now,
     )
@@ -602,6 +690,17 @@ def build_channel_api_services(
             clock_now=clock_now,
         )
 
+        # ---- AI 官方可选属性建议（S7-01af；同一 AI 内核 + 官方目录 + 只读输入） ----
+        optional_attributes = _build_optional_attribute_service(
+            runtime,
+            catalog=read_services,
+            profile=ai_profile,
+            resolver=resolver,
+            ai_transport=ai_transport,
+            run_id_factory=default_run_id_factory,
+            clock_now=clock_now,
+        )
+
         # ---- 组装 bundle 并逐字段窄校验（web.api.channel Router 词表） ------
         bundle = ChannelApiServices(
             query=query,
@@ -613,6 +712,7 @@ def build_channel_api_services(
             payload_composer=payload_composer,
             ai=ai,
             media_preparation=media_preparation,
+            optional_attributes=optional_attributes,
             clock=resolved_clock,
         )
     except Exception as exc:  # noqa: BLE001 - 依赖结构违约统一 fail-closed
@@ -653,6 +753,7 @@ def _validate_bundle(bundle: "ChannelApiServices") -> None:
         ChannelCommandProtocol,
         ChannelListingLiveQueryService,
         ChannelMediaPreparationService,
+        ChannelOptionalAttributeService,
         ChannelPlanChecksService,
         ChannelQueryProtocol,
         PlanPayloadComposer,
@@ -684,6 +785,19 @@ def _validate_bundle(bundle: "ChannelApiServices") -> None:
             "channel_services.clock must satisfy ChannelClock",
             details={
                 "field": "channel_services.clock",
+                "reason": "dependency_invalid",
+            },
+        )
+    # S7-01af：可选属性建议服务为可选字段（缺省 None 合法）；非 None 必须结构 conform。
+    optional_attributes = getattr(bundle, "optional_attributes", None)
+    if optional_attributes is not None and not isinstance(
+        optional_attributes, ChannelOptionalAttributeService
+    ):
+        raise ConfigurationError(
+            "channel_services.optional_attributes must satisfy"
+            " ChannelOptionalAttributeService",
+            details={
+                "field": "channel_services.optional_attributes",
                 "reason": "dependency_invalid",
             },
         )

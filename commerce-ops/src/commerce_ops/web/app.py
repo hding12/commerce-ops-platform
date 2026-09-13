@@ -52,13 +52,14 @@ Inventory（S5-03C 页面整组）：
 Channel（S6-05C 页面整组）：
 - ``channel_services``（``ChannelApiServices``，定义于 ``web.api`` 根）缺省为
   None → 渠道运营**页面 router（``pages.channel``）与全部渠道 API Router**
-  （``create_channel_router`` 的 14 个冻结端点，含 S7-01o 计划媒体准备动作）
+  （``create_channel_router`` 的 15 个冻结端点，含 S7-01o 计划媒体准备动作）
   **整组不注册**，既有 Web 行为不变。
 - ``channel_services`` 合法注入 → **同时**注册渠道页面 router 与
   ``create_channel_router(...)`` 全部端点（杜绝页面/API 半启用），所有端点统一
   经过既有全局安全中间件；九个服务字段（本地查询 / 写命令 / 账号轻量检查 /
   单 Listing 实时查询 / 官方类目 / 计划校验 / payload 编译器 / AI 建议 /
   S7-01o 渠道图片准备服务）必须满足 ``web.api.channel`` 各注入 Protocol，
+  S7-01af 可选字段 ``optional_attributes`` 缺省 None 合法（仅新端点安全拒绝），
   ``clock`` 可选（None → 回退系统时钟）。
   组合校验（纯函数 ``_validate_channel_composition``）同样在 **FastAPI 构造与
   任何 include_router / mount 之前**完成，非法 / 缺失 / 半组启用抛
@@ -128,6 +129,7 @@ from .api.channel import (
     ChannelCommandProtocol,
     ChannelListingLiveQueryService,
     ChannelMediaPreparationService,
+    ChannelOptionalAttributeService,
     ChannelPlanChecksService,
     ChannelQueryProtocol,
     PlanPayloadComposer,
@@ -241,6 +243,20 @@ def _validate_channel_composition(
         raise ConfigurationError(
             "channel_services.clock must satisfy ChannelClock",
             details={"field": "channel_services.clock", "reason": "dependency_invalid"},
+        )
+    # S7-01af：可选属性建议服务为**可选**字段——缺省 None 合法（仅新端点安全拒绝）；
+    # 非 None 时必须结构 conform（不留「已注入坏服务」的半配置状态）。
+    optional_attributes = channel_services.optional_attributes
+    if optional_attributes is not None and not isinstance(
+        optional_attributes, ChannelOptionalAttributeService
+    ):
+        raise ConfigurationError(
+            "channel_services.optional_attributes must satisfy"
+            " ChannelOptionalAttributeService",
+            details={
+                "field": "channel_services.optional_attributes",
+                "reason": "dependency_invalid",
+            },
         )
 
 
@@ -462,12 +478,14 @@ def create_app(
     ``web.api`` 根）：
 
     - 缺省 → 渠道运营页面与全部渠道 API Router（``create_channel_router`` 的
-      14 个冻结端点，含 S7-01o ``.../media/actions``）整组不注册（既有 Web 行为
+      15 个冻结端点（S7-01af 追加 ``/ai/optional-attributes``），含 S7-01o
+      ``.../media/actions``）整组不注册（既有 Web 行为
       不变）。
     - 合法注入 → **同时**注册渠道页面 router（``pages.channel``）与
       ``create_channel_router`` 全部端点；九个服务字段非 ``ChannelApiServices``
       / 任一缺失或不满足 ``web.api.channel`` 相应注入 Protocol（S7-01o 起含
-      ``media_preparation`` 必需字段）→ ``ConfigurationError`` fail-closed；
+      ``media_preparation`` 必需字段；S7-01af 的 ``optional_attributes`` 为可选
+      字段，缺省 None 时仅新端点安全拒绝）→ ``ConfigurationError`` fail-closed；
       ``clock`` 可选（None → 回退系统 UTC 时钟）。页面与 API 共用同一整组开关，
       不半启用。
 
@@ -610,6 +628,7 @@ def create_app(
                 payload_composer=channel_services.payload_composer,
                 ai=channel_services.ai,
                 media_preparation=channel_services.media_preparation,
+                optional_attributes=channel_services.optional_attributes,
                 clock=channel_services.clock,
             )
         )

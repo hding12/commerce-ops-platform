@@ -1,0 +1,412 @@
+"""S7-01af 渠道 AI 可选属性建议 JSON API 测试（TestClient + 结构 conform fake 服务）。
+
+覆盖（代表性正反例；只使用合成数据与假服务，无网络 / 无真实媒体 / 无正式运行态）：
+
+- 成功：``POST /api/v1/channel/ai/optional-attributes`` 返回既有 ``{data: …}``
+  包裹的 ``attributes`` / 实际 ``hero_version_id`` / ``source_revision_id``；
+  Application 服务恰一次；本地只读账号解析恰一次；零写命令；正文不回显账号键 /
+  凭证 / 价格库存字段。
+- 授权先于任何读取：缺 READ / 缺 AI_INVOKE → 稳定 403 且服务与账号查询零调用；
+  匿名 → 401；缺 CSRF → 稳定 ``csrf_missing``。
+- 严格正文：缺字段 / 额外字段 / 非法 token / 超长 description → 400；可空 hero 与
+  description 正确转发。
+- 未配置组合：``optional_attributes=None`` 时仅本端点以稳定 ``configuration_error``
+  安全拒绝（既有端点行为不变）。
+- 服务稳定错误：Application 的 ``InvalidStateError``（缺图）/ 权限错误原样映射。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from typing import Any, Sequence
+
+import pytest
+from fastapi.testclient import TestClient
+
+from commerce_ops.application.channel import (
+    Channel,
+    ChannelAccount,
+    ChannelAccountStatus,
+)
+from commerce_ops.application.channel.optional_attributes import (
+    OptionalAttributeSuggestion,
+)
+from commerce_ops.application.contracts import (
+    Capability,
+    ExecutionContext,
+    InvalidStateError,
+    PermissionDeniedError,
+    Role,
+    Source,
+)
+from commerce_ops.web import (
+    FixedUserAccessResolver,
+    X_AUTHENTICATED_USER,
+    X_CSRF_TOKEN,
+    X_IDEMPOTENCY_KEY,
+    create_app,
+)
+from commerce_ops.web.api import channel as channel_api
+from commerce_ops.web.api.channel import (
+    AI_OPTIONAL_ATTRIBUTES_PATH,
+    API_PREFIX,
+    create_channel_router,
+)
+
+SECRET = "s7-01af-optional-attributes-test-secret-0123456789"
+USERS: dict[str, Role] = {
+    "alice": Role.VIEWER,
+    "bob": Role.EDITOR,
+    "peter": Role.PUBLISHER,
+    "dana": Role.ADMIN,
+}
+
+ACCOUNT = "ml-cuenta-01"
+_T0 = dt.datetime(2026, 9, 13, 12, 0, 0, tzinfo=dt.timezone.utc)
+_URL = f"{API_PREFIX}{AI_OPTIONAL_ATTRIBUTES_PATH}"
+
+
+def _unused(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("unexpected channel api service call")
+
+
+def _empty(*args: Any, **kwargs: Any) -> Sequence[Any]:
+    return ()
+
+
+def _account() -> ChannelAccount:
+    return ChannelAccount(
+        channel=Channel.MERCADO_LIBRE,
+        channel_account_key=ACCOUNT,
+        display_name="Cuenta Demo",
+        credential_ref="cred-ml-primary",
+        status=ChannelAccountStatus.ENABLED,
+        config_profile={"listing_type_id": "gold_special"},
+        created_at=_T0,
+    )
+
+
+class FakeQuery:
+    """结构 conform ``ChannelQueryProtocol``（只实现 ``get_account``）。"""
+
+    def __init__(self) -> None:
+        self.account_calls: list[str] = []
+
+    def get_account(self, context: object, channel_account_key: object) -> ChannelAccount:
+        self.account_calls.append(str(channel_account_key))
+        return _account()
+
+    list_accounts = _unused
+    get_plan = _unused
+    list_plans_for_account = _empty
+    get_listing = _unused
+    list_listings_for_account = _empty
+    list_submissions_for_listing = _unused
+    list_submissions_for_account = _empty
+    get_submission = _unused
+    list_jobs_for_submission = _unused
+    list_jobs_for_account = _empty
+    get_job = _unused
+    list_prices_for_account = _empty
+
+
+class FakeCommands:
+    """结构 conform ``ChannelCommandProtocol``（本端点不应调用任何写命令）。"""
+
+    write_calls: list[str] = []
+
+    set_channel_price = _unused
+    create_plan_draft = _unused
+    update_plan_draft = _unused
+    clone_plan = _unused
+    confirm_plan = _unused
+    cancel_plan = _unused
+    cancel_submission = _unused
+    requeue_submission = _unused
+    resubmit_submission = _unused
+    reconcile_submission = _unused
+
+
+class FakeChecks:
+    def check(self, account: object) -> Any:
+        return _unused()
+
+
+class FakeLive:
+    def query(self, account: object, listing: object) -> Any:
+        return _unused()
+
+
+class FakeCatalog:
+    def search_categories(self, account: object, search_term: str) -> Any:
+        return _unused()
+
+    def attribute_schema(self, account: object, category_id: str) -> Any:
+        return _unused()
+
+
+class FakePlanChecks:
+    def run(self, plan: object) -> Any:
+        return _unused()
+
+
+class FakeComposer:
+    def compose(self, plan: object) -> Any:
+        return _unused()
+
+
+class FakeAi:
+    def suggest_category_search_terms(self, account: object, current: str) -> tuple[str, ...]:
+        return _unused()
+
+
+class FakeMedia:
+    def inspect(self, plan: object) -> Any:
+        return _unused()
+
+    def prepare(self, plan: object) -> Any:
+        return _unused()
+
+
+class FakeOptionalAttributes:
+    """结构 conform ``ChannelOptionalAttributeService``；记录调用或注入稳定错误。"""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[dict[str, Any]] = []
+
+    def suggest(
+        self,
+        account: object,
+        context: ExecutionContext,
+        *,
+        product_key: str,
+        source_revision_id: str,
+        category_id: str,
+        hero_version_id: str | None = None,
+        description: str | None = None,
+    ) -> OptionalAttributeSuggestion:
+        self.calls.append({
+            "account": account,
+            "context": context,
+            "product_key": product_key,
+            "source_revision_id": source_revision_id,
+            "category_id": category_id,
+            "hero_version_id": hero_version_id,
+            "description": description,
+        })
+        if self.error is not None:
+            raise self.error
+        return OptionalAttributeSuggestion(
+            attributes=(("MLC-MATERIAL", "Algodón"),),
+            hero_version_id=hero_version_id or "hv-ready-2",
+            source_revision_id=source_revision_id,
+        )
+
+
+_NOT_CONFIGURED: Any = object()
+
+
+class Harness:
+    def __init__(self, *, optional: Any = _NOT_CONFIGURED) -> None:
+        self.query = FakeQuery()
+        self.commands = FakeCommands()
+        self.optional = FakeOptionalAttributes() if optional is _NOT_CONFIGURED else optional
+        self.app = create_app(
+            resolve_user_role=FixedUserAccessResolver(dict(USERS)),
+            csrf_secret=SECRET,
+            trusted_proxy_hosts={"testclient", "127.0.0.1"},
+            allowed_hosts={"testserver"},
+        )
+        self.app.include_router(
+            create_channel_router(
+                query=self.query,
+                commands=self.commands,
+                account_checks=FakeChecks(),
+                live_queries=FakeLive(),
+                catalog=FakeCatalog(),
+                plan_checks=FakePlanChecks(),
+                payload_composer=FakeComposer(),
+                ai=FakeAi(),
+                media_preparation=FakeMedia(),
+                optional_attributes=self.optional,
+            )
+        )
+
+    def client(self, user: str | None = None) -> TestClient:
+        kwargs: dict[str, Any] = {"raise_server_exceptions": False}
+        if user is not None:
+            kwargs["headers"] = {X_AUTHENTICATED_USER: user}
+        return TestClient(self.app, **kwargs)
+
+    def headers(self, actor: str) -> dict[str, str]:
+        return {
+            X_CSRF_TOKEN: self.app.state.csrf.issue(actor=actor, host="testserver"),
+            X_IDEMPOTENCY_KEY: f"opt-{actor}",
+            "Origin": "http://testserver",
+        }
+
+
+def _body(**overrides: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "channel_account_key": ACCOUNT,
+        "product_key": "calzas-rojas",
+        "source_revision_id": "rev-2",
+        "category_id": "MLC1051",
+    }
+    body.update(overrides)
+    return body
+
+
+def _error(resp: Any, *, code: str, reason: str) -> None:
+    payload = resp.json()["error"]
+    assert payload["code"] == code
+    assert payload["details"].get("reason") == reason
+
+
+# ---------------------------------------------------------------------------
+# 成功路径
+# ---------------------------------------------------------------------------
+
+
+def test_success_shape_and_single_read_only_call() -> None:
+    harness = Harness()
+    with harness.client("bob") as client:
+        resp = client.post(
+            _URL,
+            json=_body(hero_version_id="hv-ready-2", description="  Tela liviana  "),
+            headers=harness.headers("bob"),
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data == {
+        "attributes": {"MLC-MATERIAL": "Algodón"},
+        "hero_version_id": "hv-ready-2",
+        "source_revision_id": "rev-2",
+    }
+    assert harness.query.account_calls == [ACCOUNT]
+    assert len(harness.optional.calls) == 1
+    call = harness.optional.calls[0]
+    assert call["product_key"] == "calzas-rojas"
+    assert call["category_id"] == "MLC1051"
+    assert call["hero_version_id"] == "hv-ready-2"
+    assert call["description"] == "  Tela liviana  "  # Application 负责清洗/校验
+    # 成功正文不回显账号键 / 凭证 / 价格库存类字段。
+    for leaked in (ACCOUNT, "cred-ml-primary", "credential_ref", "price", "stock"):
+        assert leaked not in resp.text
+
+
+def test_optional_body_fields_default_to_none() -> None:
+    harness = Harness()
+    with harness.client("bob") as client:
+        resp = client.post(_URL, json=_body(), headers=harness.headers("bob"))
+    assert resp.status_code == 200
+    assert harness.optional.calls[0]["hero_version_id"] is None
+    assert harness.optional.calls[0]["description"] is None
+    assert resp.json()["data"]["hero_version_id"] == "hv-ready-2"
+
+
+# ---------------------------------------------------------------------------
+# 授权 / CSRF
+# ---------------------------------------------------------------------------
+
+
+def test_capabilities_are_checked_before_any_read() -> None:
+    harness = Harness()
+    with harness.client("alice") as client:  # Viewer：有 READ、无 AI_INVOKE
+        resp = client.post(_URL, json=_body(), headers=harness.headers("alice"))
+    assert resp.status_code == 403
+    _error(resp, code="forbidden", reason="ai_invoke_required")
+    assert harness.optional.calls == []
+    assert harness.query.account_calls == []
+
+    with harness.client() as client:  # 匿名
+        resp = client.post(_URL, json=_body(), headers={"Origin": "http://testserver"})
+    assert resp.status_code == 401
+    assert harness.optional.calls == []
+
+
+def test_white_box_read_capability_precedes_body_and_account_read() -> None:
+    harness = Harness()
+    ctx = ExecutionContext(actor="x", source=Source.WEB, capabilities=frozenset())
+    with pytest.raises(PermissionDeniedError):
+        channel_api._execute_optional_attributes(
+            harness.query, harness.optional,
+            payload={"not-a-valid-body": True}, ctx=ctx,
+        )
+    assert harness.query.account_calls == []
+
+
+def test_csrf_is_required_before_any_service_call() -> None:
+    harness = Harness()
+    with harness.client("bob") as client:
+        resp = client.post(
+            _URL, json=_body(), headers={X_IDEMPOTENCY_KEY: "opt-1", "Origin": "http://testserver"},
+        )
+    assert resp.status_code == 403
+    _error(resp, code="forbidden", reason="csrf_missing")
+    assert harness.optional.calls == []
+    assert harness.query.account_calls == []
+
+
+# ---------------------------------------------------------------------------
+# 严格正文
+# ---------------------------------------------------------------------------
+
+
+def test_body_is_strictly_validated() -> None:
+    harness = Harness()
+    bad_bodies = (
+        {**_body(), "junk": 1},
+        {"channel_account_key": ACCOUNT, "product_key": "p", "source_revision_id": "rev-2"},
+        _body(source_revision_id="bad revision"),
+        _body(description="x" * 12001),
+        _body(hero_version_id=5),
+    )
+    with harness.client("bob") as client:
+        for index, body in enumerate(bad_bodies):
+            resp = client.post(
+                _URL,
+                json=body,
+                headers={**harness.headers("bob"), X_IDEMPOTENCY_KEY: f"bad-{index}"},
+            )
+            assert resp.status_code == 400, body
+    assert harness.optional.calls == []
+    assert harness.query.account_calls == []
+
+
+# ---------------------------------------------------------------------------
+# 未配置组合 / 服务稳定错误
+# ---------------------------------------------------------------------------
+
+
+def test_unconfigured_combination_refuses_only_this_endpoint() -> None:
+    harness = Harness(optional=None)
+    with harness.client("bob") as client:
+        resp = client.post(_URL, json=_body(), headers=harness.headers("bob"))
+        assert resp.status_code == 500
+        _error(resp, code="configuration_error", reason="dependency_invalid")
+        assert harness.query.account_calls == []
+        # 既有渠道端点不受影响（账号详情只读本地数据）。
+        other = client.get(f"{API_PREFIX}/accounts/{ACCOUNT}", headers=harness.headers("bob"))
+        assert other.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        InvalidStateError(
+            "a hero image for an active variant is unavailable",
+            details={"field": "media", "reason": "media_missing"},
+        ),
+        PermissionDeniedError("actor lacks the read capability", details={"reason": "read_required"}),
+    ],
+)
+def test_service_errors_map_to_stable_json(error: Exception) -> None:
+    harness = Harness(optional=FakeOptionalAttributes(error=error))
+    with harness.client("bob") as client:
+        resp = client.post(_URL, json=_body(), headers=harness.headers("bob"))
+    assert resp.status_code in (403, 409)
+    assert resp.json()["error"]["details"]["reason"] in {"media_missing", "read_required"}
+    assert "cred-ml-primary" not in resp.text

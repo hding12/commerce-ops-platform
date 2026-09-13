@@ -1,0 +1,515 @@
+"""S7-01af 渠道发布可选属性 VLM 建议 Application 服务测试（无 IO / 无网络）。
+
+覆盖（代表性正反例，不做 fuzz；``AiService`` 为**真实统一服务** + fake provider）：
+
+- 成功：白名单属性按官方 Schema 顺序返回，`to_public()` 回显实际 hero/source
+  Revision；``ai.run`` 恰一次；clock / run_id_factory 各恰一次。
+- 上下文最小化：只含商品事实/变体/图片映射 + 官方候选 + 用户描述；**不含**
+  channel_account_key / credential_ref；价格类属性不进候选。
+- 输出二次校验：未知属性 ID、额外字段、必填/变体维度属性、非字符串值、空白值、
+  控制字符、超长值、域外枚举一律稳定拒绝；空结果 ``{}`` 合法。
+- 授权先于任何 IO：缺 READ 或缺 AI_INVOKE → 稳定 403，inputs/catalog/provider
+  零调用；Application 自身校验（不依赖 Web 层）。
+- 依赖边界：inputs 未知异常 / catalog 未知异常 → 稳定 ConfigurationError；
+  catalog 结果类型违约 / 类目漂移 / 重复属性 → 稳定 InvalidStateError。
+- Revision/hero 漂移：投影 Revision 或 hero 版本与请求不一致 → 稳定拒绝。
+- provider 失败（超时/传输/凭证/未知异常）：稳定 ``provider_unavailable``，且
+  不泄漏模型原文 / provider 异常文本 / 账号信息。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+from typing import Any
+
+import pytest
+
+from commerce_ops.application.ai import (
+    AiCapability,
+    AiRunMedia,
+    ProfileSnapshot,
+    ProviderCredentialError,
+    ProviderKind,
+    ProviderTextResponse,
+    ProviderTimeoutError,
+    ProviderTransportError,
+)
+from commerce_ops.application.ai.service import AiService
+from commerce_ops.application.channel.accounts import (
+    Channel,
+    ChannelAccount,
+    ChannelAccountStatus,
+)
+from commerce_ops.application.channel.adapter import (
+    AttributeSchemaResult,
+    CategoryAttribute,
+)
+from commerce_ops.application.channel.optional_attributes import (
+    MAX_ATTRIBUTE_VALUE,
+    MAX_DESCRIPTION,
+    ChannelOptionalAttributeService,
+    OptionalAttributeInputSnapshot,
+    OptionalAttributeSuggestion,
+    is_decision_or_sensitive_key,
+)
+from commerce_ops.application.contracts import (
+    Capability,
+    ConfigurationError,
+    ExecutionContext,
+    InvalidArgumentError,
+    InvalidStateError,
+    PermissionDeniedError,
+    Source,
+)
+
+UTC = dt.timezone.utc
+T0 = dt.datetime(2020, 1, 1, 0, 0, 0, tzinfo=UTC)
+
+_IMG = b"synthetic-hero-image-bytes"
+_IMG_SHA = hashlib.sha256(_IMG).hexdigest()
+
+_REQUIRED = "MLC-REQUIRED"
+_VARIATION = "MLC-VARIATION"
+_MATERIAL = "MLC-MATERIAL"
+_FIT = "MLC-FIT"
+_PRICE = "PRICE"
+
+
+def _media(data: bytes = _IMG) -> AiRunMedia:
+    return AiRunMedia(
+        hashlib.sha256(data).hexdigest(), "image/png", hashlib.sha256(data).hexdigest(), data,
+    )
+
+
+class RecordingProvider:
+    """fake ModelProvider：记录 (AiRunRequest, timeout)；可注入 raw/异常。"""
+
+    def __init__(self, raw_text: str | None = None, error: Exception | None = None) -> None:
+        self.raw_text = raw_text
+        self.error = error
+        self.calls: list[tuple[Any, float]] = []
+
+    def complete(self, request: object, *, timeout_seconds: float) -> ProviderTextResponse:
+        self.calls.append((request, timeout_seconds))
+        if self.error is not None:
+            raise self.error
+        return ProviderTextResponse(raw_text=self.raw_text if self.raw_text is not None else "{}")
+
+
+def _profile(**overrides: object) -> ProfileSnapshot:
+    defaults: dict[str, object] = {
+        "profile_key": "channel_category_assistance_v1",
+        "task_type": "channel_category_assistance",
+        "provider_kind": ProviderKind.OPENAI_COMPATIBLE,
+        "base_url": "https://api.example.com/v1",
+        "model": "gpt-4o-mini",
+        "prompt_version": "2026-09-13",
+        "schema_version": "2026-09-13",
+        "capabilities": (AiCapability.TEXT, AiCapability.VISION),
+        "parameters": {"temperature": 0.1},
+        "credential_ref": "openai.primary",
+    }
+    defaults.update(overrides)
+    return ProfileSnapshot(**defaults)  # type: ignore[arg-type]
+
+
+def _account(**overrides: object) -> ChannelAccount:
+    defaults: dict[str, object] = {
+        "channel": Channel.MERCADO_LIBRE,
+        "channel_account_key": "acct-ml-001",
+        "display_name": "Cuenta Demo",
+        "credential_ref": "cred-ml-primary",
+        "status": ChannelAccountStatus.ENABLED,
+        "config_profile": {"listing_type_id": "gold_special"},
+        "created_at": T0,
+    }
+    defaults.update(overrides)
+    return ChannelAccount(**defaults)  # type: ignore[arg-type]
+
+
+def _ctx(*capabilities: Capability) -> ExecutionContext:
+    return ExecutionContext(
+        actor="editor-1", source=Source.WEB, capabilities=frozenset(capabilities),
+    )
+
+
+def _catalog_attributes() -> tuple[CategoryAttribute, ...]:
+    return (
+        CategoryAttribute(attribute_id=_REQUIRED, required=True),
+        CategoryAttribute(attribute_id=_VARIATION, allow_variations=True),
+        CategoryAttribute(attribute_id=_MATERIAL),
+        CategoryAttribute(attribute_id=_FIT, domain=("Regular", "Slim")),
+        CategoryAttribute(attribute_id=_PRICE),
+        CategoryAttribute(attribute_id="SALE_PRICE"),
+        CategoryAttribute(attribute_id="UNIT_COST"),
+    )
+
+
+class FakeCatalog:
+    """记录调用并返回官方 Schema 的 fake 官方目录（结构 conform Protocol）。"""
+
+    def __init__(
+        self,
+        *,
+        attributes: tuple[CategoryAttribute, ...] | None = None,
+        category_id: str = "MLC1051",
+        result: object | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.attributes = attributes if attributes is not None else _catalog_attributes()
+        self.category_id = category_id
+        self.result = result
+        self.error = error
+        self.calls: list[tuple[Any, str]] = []
+
+    def attribute_schema(self, account: object, category_id: str) -> Any:
+        self.calls.append((account, category_id))
+        if self.error is not None:
+            raise self.error
+        if self.result is not None:
+            return self.result
+        return AttributeSchemaResult(
+            category_id=self.category_id, attributes=self.attributes,
+        )
+
+
+def _snapshot(
+    *,
+    source_revision_id: str = "rev-2",
+    hero_version_id: str = "hv-ready-2",
+    context: dict[str, Any] | None = None,
+    media: tuple[AiRunMedia, ...] | None = None,
+) -> OptionalAttributeInputSnapshot:
+    return OptionalAttributeInputSnapshot(
+        source_revision_id=source_revision_id,
+        hero_version_id=hero_version_id,
+        context=context if context is not None else {
+            "product": {
+                "product_key": "calzas-rojas",
+                "facts": [{"field": "material", "value": "Algodón"}],
+            },
+            "variants": [{"variant_key": "v-1", "image_id": _IMG_SHA}],
+            "images": [{"position": 1, "image_id": _IMG_SHA, "variant_keys": ["v-1"]}],
+        },
+        media=media if media is not None else (_media(),),
+    )
+
+
+class FakeInputs:
+    """记录调用并返回固定快照（或注入异常）的 fake 输入投影。"""
+
+    def __init__(
+        self, snapshot: OptionalAttributeInputSnapshot | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.snapshot = snapshot if snapshot is not None else _snapshot()
+        self.error = error
+        self.calls: list[dict[str, object]] = []
+
+    def load(self, context: object, **kwargs: object) -> OptionalAttributeInputSnapshot:
+        self.calls.append(dict(kwargs))
+        if self.error is not None:
+            raise self.error
+        return self.snapshot
+
+
+class Harness:
+    """真实 AiService + 记录 provider / fake catalog / fake inputs。"""
+
+    def __init__(
+        self,
+        *,
+        raw_text: str | None = None,
+        provider_error: Exception | None = None,
+        catalog: object | None = None,
+        inputs: object | None = None,
+    ) -> None:
+        self.provider = RecordingProvider(raw_text=raw_text, error=provider_error)
+        self.catalog = catalog if catalog is not None else FakeCatalog()
+        self.inputs = inputs if inputs is not None else FakeInputs()
+        self.clock_reads: list[dt.datetime] = []
+        self.factory_calls: list[dt.datetime] = []
+
+        def clock() -> dt.datetime:
+            self.clock_reads.append(T0)
+            return T0
+
+        def run_id_factory(at: dt.datetime) -> str:
+            self.factory_calls.append(at)
+            return f"ch-ai-{len(self.factory_calls):04d}"
+
+        self.service = ChannelOptionalAttributeService(
+            ai=AiService(provider=self.provider),
+            profile=_profile(),
+            catalog=self.catalog,
+            inputs=self.inputs,
+            run_id_factory=run_id_factory,
+            clock=clock,
+        )
+
+    def suggest(self, **overrides: object) -> OptionalAttributeSuggestion:
+        params: dict[str, object] = {
+            "product_key": "calzas-rojas",
+            "source_revision_id": "rev-2",
+            "category_id": "MLC1051",
+        }
+        params.update(overrides)
+        return self.service.suggest(
+            _account(),
+            _ctx(Capability.READ, Capability.AI_INVOKE),
+            **params,  # type: ignore[arg-type]
+        )
+
+    def request(self) -> Any:
+        assert len(self.provider.calls) == 1
+        return self.provider.calls[0][0]
+
+
+def _reason(exc: pytest.ExceptionInfo[Exception], reason: str) -> None:
+    assert isinstance(exc.value, InvalidArgumentError)
+    assert exc.value.details.get("reason") == reason
+
+
+# ---------------------------------------------------------------------------
+# 成功路径 / 上下文最小化
+# ---------------------------------------------------------------------------
+
+
+def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
+    harness = Harness(raw_text=json.dumps({_FIT: "Regular", _MATERIAL: "Algodón"}))
+    result = harness.suggest(
+        description="  Tela liviana para verano  ", hero_version_id="hv-ready-2")
+
+    assert isinstance(result, OptionalAttributeSuggestion)
+    assert result.attributes == ((_MATERIAL, "Algodón"), (_FIT, "Regular"))
+    assert result.to_public() == {
+        "attributes": {_MATERIAL: "Algodón", _FIT: "Regular"},
+        "hero_version_id": "hv-ready-2",
+        "source_revision_id": "rev-2",
+    }
+    request = harness.request()
+    assert len(request.media) == 1
+    assert request.media[0].media_id == _IMG_SHA
+    assert len(harness.clock_reads) == 1
+    assert len(harness.factory_calls) == 1
+    assert harness.inputs.calls == [{
+        "product_key": "calzas-rojas",
+        "source_revision_id": "rev-2",
+        "hero_version_id": "hv-ready-2",
+    }]
+    assert harness.catalog.calls[0][1] == "MLC1051"
+
+    context = request.context
+    assert context["description"] == "Tela liviana para verano"
+    assert context["product"]["facts"] == [{"field": "material", "value": "Algodón"}]
+    assert [item["attribute_id"] for item in context["attributes"]] == [_MATERIAL, _FIT]
+    # 必填 / 变体维度 / 价格类属性不进候选；账号与凭证不进入任何模型输入。
+    serialized = json.dumps(context, ensure_ascii=False)
+    assert _REQUIRED not in serialized and _VARIATION not in serialized
+    assert "acct-ml-001" not in serialized and "cred-ml-primary" not in serialized
+    assert "credential_ref" not in serialized and "config_profile" not in serialized
+
+
+def test_empty_proposal_is_allowed_and_forbidden_fields_are_dropped() -> None:
+    harness = Harness(raw_text=json.dumps({_PRICE: "999999"}))
+    result = harness.suggest()
+    # 统一 AI 层剥离价格字段 → 空建议（绝不产生价格决定）。
+    assert result.attributes == ()
+    assert harness.request().context["attributes"][0]["attribute_id"] == _MATERIAL
+
+
+# ---------------------------------------------------------------------------
+# 输出二次严格校验
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("proposal", "reason"),
+    [
+        ({"NOT-ALLOWED": "x"}, "unknown_attribute"),
+        ({_REQUIRED: "x"}, "unknown_attribute"),
+        ({_VARIATION: "x"}, "unknown_attribute"),
+        ({_FIT: "Oversize"}, "value_not_in_domain"),
+        ({_MATERIAL: 5}, "invalid_value"),
+        ({_MATERIAL: "   "}, "empty_value"),
+        ({_MATERIAL: "Algo\u0000dón"}, "control_characters"),
+        ({_MATERIAL: "Algo\u000bdón"}, "control_characters"),
+        ({_MATERIAL: "Algo\u000cdón"}, "control_characters"),
+        ({_MATERIAL: "Algo\ndón"}, "control_characters"),
+        ({_MATERIAL: "Algo\tdón"}, "control_characters"),
+        ({_MATERIAL: "x" * (MAX_ATTRIBUTE_VALUE + 1)}, "value_too_long"),
+        ({"SALE_PRICE": "9990"}, "unknown_attribute"),
+        ({"unit_cost": "5000"}, "unknown_attribute"),
+    ],
+)
+def test_invalid_proposals_are_rejected(proposal: dict[str, Any], reason: str) -> None:
+    harness = Harness(raw_text=json.dumps(proposal))
+    with pytest.raises(InvalidArgumentError) as exc:
+        harness.suggest()
+    _reason(exc, reason)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["price", "PRICE", "SALE_PRICE", "sale_price", "salePrice",
+     "unit_cost", "unitCost", "inventory_status", "api_key", "supplier_token"],
+)
+def test_decision_or_sensitive_keys_are_rejected(key: str) -> None:
+    assert is_decision_or_sensitive_key(key)
+
+
+@pytest.mark.parametrize("key", ["material", "color_name", "MLC-MATERIAL", "subtotal", "model"])
+def test_plain_keys_are_allowed(key: str) -> None:
+    assert not is_decision_or_sensitive_key(key)
+
+
+# ---------------------------------------------------------------------------
+# 授权（Application 自身判定，先于任何 IO）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("capabilities", [(Capability.AI_INVOKE,), (Capability.READ,)])
+def test_missing_capability_is_denied_before_any_io(
+    capabilities: tuple[Capability, ...],
+) -> None:
+    harness = Harness(raw_text="{}")
+    with pytest.raises(PermissionDeniedError):
+        harness.service.suggest(
+            _account(), _ctx(*capabilities),
+            product_key="calzas-rojas", source_revision_id="rev-2",
+            category_id="MLC1051",
+        )
+    assert harness.inputs.calls == []
+    assert harness.catalog.calls == []
+    assert harness.provider.calls == []
+
+
+# ---------------------------------------------------------------------------
+# 依赖边界 / 漂移
+# ---------------------------------------------------------------------------
+
+
+def test_projected_revision_drift_is_rejected() -> None:
+    harness = Harness(
+        raw_text="{}", inputs=FakeInputs(_snapshot(source_revision_id="rev-1")),
+    )
+    with pytest.raises(InvalidStateError) as exc:
+        harness.suggest()
+    assert exc.value.details.get("reason") == "revision_drift"
+    assert harness.provider.calls == []
+
+
+def test_projected_hero_drift_is_rejected() -> None:
+    harness = Harness(
+        raw_text="{}", inputs=FakeInputs(_snapshot(hero_version_id="hv-ready-1")),
+    )
+    with pytest.raises(InvalidStateError) as exc:
+        harness.suggest(hero_version_id="hv-ready-2")
+    assert exc.value.details.get("reason") == "hero_version_drift"
+    assert harness.provider.calls == []
+
+
+def test_input_dependency_failure_is_fail_closed() -> None:
+    harness = Harness(inputs=FakeInputs(error=RuntimeError("boom")))
+    with pytest.raises(ConfigurationError) as exc:
+        harness.suggest()
+    assert exc.value.details.get("reason") == "dependency_failure"
+    assert harness.provider.calls == []
+
+
+def test_adapter_state_error_is_propagated() -> None:
+    harness = Harness(inputs=FakeInputs(error=InvalidStateError(
+        "the hero image for an active variant is unavailable",
+        details={"field": "media", "reason": "media_missing"},
+    )))
+    with pytest.raises(InvalidStateError) as exc:
+        harness.suggest()
+    assert exc.value.details.get("reason") == "media_missing"
+    assert harness.provider.calls == []
+
+
+def test_catalog_failures_are_stable() -> None:
+    bad_type = Harness(catalog=FakeCatalog(result=object()))
+    with pytest.raises(InvalidStateError) as exc:
+        bad_type.suggest()
+    assert exc.value.details.get("reason") == "invalid_result"
+
+    mismatch = Harness(catalog=FakeCatalog(category_id="MLC9999"))
+    with pytest.raises(InvalidStateError) as exc:
+        mismatch.suggest()
+    assert exc.value.details.get("reason") == "category_mismatch"
+
+    duplicate = Harness(catalog=FakeCatalog(attributes=(
+        CategoryAttribute(attribute_id=_MATERIAL), CategoryAttribute(attribute_id=_MATERIAL),
+    )))
+    with pytest.raises(InvalidStateError) as exc:
+        duplicate.suggest()
+    assert exc.value.details.get("reason") == "duplicate_attribute"
+
+    failure = Harness(catalog=FakeCatalog(error=RuntimeError("boom")))
+    with pytest.raises(ConfigurationError) as exc:
+        failure.suggest()
+    assert exc.value.details.get("reason") == "dependency_failure"
+
+
+# ---------------------------------------------------------------------------
+# provider 失败：稳定且不泄漏
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProviderTimeoutError("timeout with secret detail"),
+        ProviderTransportError("transport with secret detail"),
+        ProviderCredentialError("credential with secret detail"),
+        RuntimeError("unexpected secret detail"),
+    ],
+)
+def test_provider_failure_is_stable_and_does_not_leak(error: Exception) -> None:
+    harness = Harness(provider_error=error)
+    with pytest.raises(InvalidArgumentError) as exc:
+        harness.suggest()
+    _reason(exc, "provider_unavailable")
+    assert len(harness.provider.calls) == 1
+    rendered = f"{exc.value!r} {exc.value} {exc.value.details}"
+    assert "secret detail" not in rendered
+
+
+# ---------------------------------------------------------------------------
+# 构造期 / 输入校验
+# ---------------------------------------------------------------------------
+
+
+def test_description_length_is_bounded() -> None:
+    harness = Harness(raw_text="{}")
+    with pytest.raises(InvalidArgumentError):
+        harness.suggest(description="x" * (MAX_DESCRIPTION + 1))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"ai": object()},
+        {"profile": object()},
+        {"catalog": object()},
+        {"inputs": object()},
+        {"run_id_factory": None},
+        {"clock": None},
+        {"timeout_seconds": 0},
+    ],
+)
+def test_construction_rejects_non_conforming_dependencies(overrides: dict[str, Any]) -> None:
+    kwargs: dict[str, Any] = {
+        "ai": AiService(provider=RecordingProvider("{}")),
+        "profile": _profile(),
+        "catalog": FakeCatalog(),
+        "inputs": FakeInputs(),
+        "run_id_factory": lambda now: "ch-ai-0001",
+        "clock": lambda: T0,
+    }
+    kwargs.update(overrides)
+    with pytest.raises(InvalidArgumentError):
+        ChannelOptionalAttributeService(**kwargs)

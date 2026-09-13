@@ -42,7 +42,8 @@ Channel（``web.api.channel``；S6-05C 显式整组组合面）：
   ``web.api.channel`` 各注入 Protocol 的 runtime 类型标注）。
   ``create_app`` 在 FastAPI 构造前对整组做纯校验，缺省 ``None`` → 渠道运营
   页面 router（``web.pages.channel``）与全部渠道 API（``create_channel_router``
-  的 14 个冻结端点，含 S7-01o ``.../media/actions`` 显式准备动作）**整组不注
+  的 15 个冻结端点（S7-01af 追加 ``/ai/optional-attributes``），含 S7-01o
+  ``.../media/actions`` 显式准备动作）**整组不注
   册**；合法注入 → 页面与 API **同时**注册（同一整组开关，杜绝半启用）。
 - S7-01o：``ChannelApiServices.media_preparation`` 是渠道整组的**必需**服务
   字段（组合启用时缺失/半组一律 ``ConfigurationError`` fail-closed）；GET 计划
@@ -78,6 +79,7 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
         ChannelCommandProtocol,
         ChannelListingLiveQueryService,
         ChannelMediaPreparationService,
+        ChannelOptionalAttributeService,
         ChannelPlanChecksService,
         ChannelQueryProtocol,
         PlanPayloadComposer,
@@ -127,7 +129,10 @@ class ChannelApiServices:
     官方类目查询 / 计划校验 / 确认 payload 编译器 / AI 建议 / S7-01o 渠道图片
     准备服务）必须同时提供且分别 structure conform ``web.api.channel`` 相应注入
     Protocol；``clock`` 可选（缺省 ``None`` → ``create_channel_router`` 回退系统
-    UTC 时钟，测试可注入固定时钟保证确定性）。
+    UTC 时钟，测试可注入固定时钟保证确定性）。S7-01af 追加**可选**字段
+    ``optional_attributes``（默认 ``None``）：缺省时既有渠道行为完全不变，仅
+    ``POST /ai/optional-attributes`` 以稳定 ``configuration_error`` 安全拒绝；
+    非 None 时必须是 ``ChannelOptionalAttributeService`` 结构 conform 对象。
 
     生产默认装配原则：只注入**显式依赖**，不在 Web 层推断生产渠道 payload——
     ``payload_composer`` 由组合方按计划 schema 确定性派生正式发布文档，页面 /
@@ -148,6 +153,8 @@ class ChannelApiServices:
     ai: ChannelAiSuggestionService
     #: S7-01o：渠道图片准备服务（组合启用时必需；None → ``create_app`` fail-closed）。
     media_preparation: ChannelMediaPreparationService | None = None
+    #: S7-01af：官方可选属性 VLM 建议服务（**可选**；None → 仅新端点安全拒绝）。
+    optional_attributes: ChannelOptionalAttributeService | None = None
     clock: ChannelClock | None = None
 
 
