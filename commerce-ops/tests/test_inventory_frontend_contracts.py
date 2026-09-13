@@ -18,6 +18,12 @@ JS 纯函数事实 / 源码级安全与词汇合同）。
   （X-CSRF-Token / Idempotency-Key / app-can-write）、动作白名单请求体、盘点差额与
   调整后推导、错误码中文白名单、计划状态（unknown/needs_review 不伪装成功）、
   先减后增排序、缺成本不阻断语义。
+- 库存变动工作区与身份头合同：入库 / 出库 / 盘点在同一工作区内的入口顺序、逐类型
+  字段标签与说明、实时预览（系统数 / 本次变动 / 调整后预计）与库存边界（超总库存、
+  超出可处理范围、低于占用合计的 BLOCKED 风险）；入库 / 出库 / 盘点不得合并为通用
+  “更改库存”动作，采购成本保留独立入口；身份头事实（商品 key / 状态 / 类型 /
+  当前 Revision）与 active → 「启用中」；历史流水按方向区分商品入库 / 商品出库 /
+  库存盘点。
 - 源码级安全：不使用 ``innerHTML`` 等 HTML 拼接；无外部 URL；UI 字符串（含中文的
   字面量）不含 ``quantity_delta`` / ``movement`` 等内部词；模块顶层无 DOM 副作用。
 
@@ -65,16 +71,17 @@ CONTRACT_IDS = (
     # 根
     "inventory-workspace",
     # 身份栏 / 状态
-    "product-identity", "product-cover", "product-name", "product-meta",
-    "product-stats", "inventory-alert", "inventory-live-status",
+    "product-identity", "product-cover", "product-name", "product-key",
+    "product-meta", "product-stats", "inventory-alert", "inventory-live-status",
     # 任务区与概览
     "panel-inventory", "inventory-title", "summary-chips",
     # BLOCKED
     "blocked-title", "blocked-list",
     # SKU 明细表
     "sku-title", "sku-table", "sku-rows",
-    # 库存操作区
+    # 库存变动工作区（入库 / 出库 / 盘点）与独立采购成本入口
     "entry-region", "entry-title", "entry-body", "entry-status",
+    "cost-region", "cost-title", "cost-body", "cost-status",
     # 历史分区
     "history-title", "stock-history-title", "stock-history",
     "cost-history-title", "cost-history",
@@ -254,19 +261,26 @@ def test_inventory_identity_skeleton_and_panel_copy() -> None:
     app = build_app()
     with client_for(app, "bob") as client:
         text = client.get(page_url()).text
-        # 身份栏骨架不伪造商品名称/数值
+        # 身份栏骨架不伪造商品名称/商品 key/数值
         assert "正在载入商品名称" in text
-        for label in ("状态", "类型", "Revision", "款式", "变体", "在库 SKU"):
+        assert "正在载入商品标识" in text
+        for label in ("状态", "类型", "当前 Revision", "款式", "变体", "在库 SKU"):
             assert label in text
         assert "识别封面" in text and "正在载入…" in text
         assert "<img" not in text
         # 面板描述使用业务语义中文词汇
         for term in ("商品入库", "商品出库", "库存盘点"):
             assert text.count(f"<span class=\"term\">{term}</span>") >= 1
+        # 库存变动工作区与采购成本为两个独立区域，均初始隐藏（JS 打开后才渲染写控件）
+        assert "库存变动工作区" in text
+        assert "采购成本" in text
+        # 三个语义不得合并成一个通用按钮
+        assert "更改库存" not in text
         # 渠道售价不进入本页（说明与字段都不应出现金额/售价输入）
         assert "本页不显示" in text and "渠道售价" in text
-        # 历史分区明确分开
+        # 历史分区明确分开，且流水词汇区分入库 / 出库 / 盘点
         assert "库存历史" in text and "成本历史" in text
+        assert "商品入库 / 商品出库 / 库存盘点" in text
 
 
 def test_inventory_sku_table_column_contract() -> None:
@@ -290,8 +304,11 @@ def test_inventory_blocked_region_headers_and_entry_hidden() -> None:
         for metric in ("总库存", "确认占用", "不确定占用", "剩余", "本计划需要", "缺口"):
             assert metric in text
         assert "增加库存" in text
-        # 操作区初始隐藏（JS 打开后才可见），不预渲染写表单
+        # 库存变动工作区初始隐藏（JS 打开后才可见），不预渲染写表单
         assert 'id="entry-region" class="block action-block" aria-labelledby="entry-title" hidden' in text
+        # 采购成本为独立入口，同样初始隐藏
+        assert 'id="cost-region" class="block action-block" aria-labelledby="cost-title" hidden' in text
+        assert "库存变动工作区" in text
 
 
 def test_inventory_reallocation_static_copy() -> None:
@@ -661,6 +678,54 @@ function throws(fn) {
   try { fn(); return false; } catch { return true; }
 }
 
+// ---- 库存变动工作区：入口顺序 / 字段差异 / 实时预览（冻结纯函数事实） ----
+out.stockOps = m.stockOps();
+out.opMeta = {
+  receive: m.entryOpMeta("receive"),
+  issue: m.entryOpMeta("issue"),
+  stocktake: m.entryOpMeta("stocktake"),
+  cost: m.entryOpMeta("record_cost"),
+  unknown: m.entryOpMeta("release"),
+};
+out.opFields = {
+  receive: m.entryFieldName("receive"),
+  issue: m.entryFieldName("issue"),
+  stocktake: m.entryFieldName("stocktake"),
+  cost: m.entryFieldName("record_cost"),
+};
+const bal10 = { on_hand: 10 };
+const occ = { confirmed_allocated: 3, unknown_exposure: 2 };
+out.preview = {
+  recv: m.movementPreview("receive", "5", bal10, null),
+  recvEmpty: m.movementPreview("receive", "", bal10, null),
+  recvZero: m.movementPreview("receive", "0", bal10, null),
+  recvMax: m.movementPreview("receive", "2147483647", bal10, null),
+  issueOk: m.movementPreview("issue", "3", bal10, occ),
+  issueLast: m.movementPreview("issue", "5", bal10, occ),
+  issueBreach: m.movementPreview("issue", "6", bal10, occ),
+  issueOver: m.movementPreview("issue", "11", bal10, occ),
+  stkUp: m.movementPreview("stocktake", "13", bal10, occ),
+  stkDown: m.movementPreview("stocktake", "7", bal10, occ),
+  stkSame: m.movementPreview("stocktake", "10", bal10, occ),
+  stkZero: m.movementPreview("stocktake", "0", bal10, occ),
+  badOp: m.movementPreview("release", "1", bal10, null),
+};
+out.identity = {
+  full: m.identityMetaValues({ product_key: "calzas-rojas",
+    product_status: "active", product_type_key: "calzas-deportivas",
+    revision_number: 3, revision_id: "rev-0057" }),
+  missing: m.identityMetaValues({}),
+  unknownStatus: m.identityMetaValues({ product_status: "mystery" }),
+};
+out.historyLabels = {
+  receipt: m.movementLabel("receipt", 5),
+  issue: m.movementLabel("manual_adjustment", -3),
+  positiveManual: m.movementLabel("manual_adjustment", 2),
+  stocktake: m.movementLabel("stocktake_adjustment", 2),
+  initial: m.movementLabel("initial", 0),
+  unknown: m.movementLabel("SOME_NEW_TYPE", -1),
+};
+
 console.log(JSON.stringify(out));
 '''
 
@@ -788,6 +853,22 @@ def test_inventory_js_action_whitelist_includes_all_ops() -> None:
     assert 'const SKU_ACTIONS = ["receive", "issue", "stocktake", "record_cost"];' in src
 
 
+def test_inventory_js_stock_workspace_split_source() -> None:
+    """库存变动工作区与采购成本在源码层面分开，且不合并成通用“更改库存”动作。"""
+    src = _code_only()
+    assert 'const MOVEMENT_OPS = ["receive", "issue", "stocktake"];' in src
+    for name in ("movementPreview", "movementLabel", "entryOpMeta",
+                 "entryFieldName", "stockOps", "identityMetaValues"):
+        assert f"export function {name}" in src, name
+    # 两个入口各自渲染 / 关闭，成本不进入库存变动动作集合
+    for name in ("openStockEntry", "closeStockEntry", "openCostEntry", "closeCostEntry"):
+        assert f"function {name}" in src, name
+    assert "opFields" in src or "entryFields(" in src
+    # 三个语义不合成一个通用按钮
+    assert "更改库存" not in src
+    assert 'aria-pressed' in src
+
+
 def test_inventory_js_no_fabricated_success_for_unknown() -> None:
     """unknown / needs_review 等状态只作警示展示，绝不当作成功（源码级证据）。"""
     src = _code_only()
@@ -860,7 +941,7 @@ def test_js_movement_and_status_zh_maps(facts: dict[str, Any]) -> None:
     # 未知 token 不伪造翻译
     assert mv["unknown"] is None and mv["nonText"] is None
     ps = facts["productStatus"]
-    assert ps["active"] == "活动" and ps["archived"] == "已归档"
+    assert ps["active"] == "启用中" and ps["archived"] == "已归档"
     assert ps["draft"] == "草稿" and ps["unknown"] == "mystery"
     assert ps["none"] == "—"
     tok = facts["skuToken"]
@@ -973,6 +1054,79 @@ def test_js_entry_action_bodies(facts: dict[str, Any]) -> None:
     assert keys["typesAreNumbers"] is True      # 数量/金额为 number（bool/字符串被拒）
     th = facts["bodyThrows"]
     assert th["unknownAction"] and th["missingQty"] and th["extraField"]
+
+
+def test_js_stock_movement_workspace_entries_and_preview(facts: dict[str, Any]) -> None:
+    """入库 / 出库 / 盘点在同一工作区内的入口顺序、字段差异与实时预览边界。"""
+    # 入口顺序冻结：入库 → 出库 → 盘点；采购成本不在其中
+    assert facts["stockOps"] == ["receive", "issue", "stocktake"]
+    fields = facts["opFields"]
+    assert fields == {"receive": "quantity", "issue": "quantity",
+                      "stocktake": "actual_quantity", "cost": "amount"}
+    meta = facts["opMeta"]
+    assert meta["receive"]["tab"] == "商品入库"
+    assert meta["issue"]["tab"] == "商品出库"
+    assert meta["stocktake"]["tab"] == "库存盘点"
+    # 字段标签逐类型不同（不是同一个“更改库存”数量框）
+    labels = {op: meta[op]["fieldLabel"] for op in ("receive", "issue", "stocktake")}
+    assert labels["receive"] == "入库数量（正整数）"
+    assert labels["issue"] == "出库数量（正整数）"
+    assert labels["stocktake"] == "实盘数（物理清点结果）"
+    assert len(set(labels.values())) == 3
+    # 三段业务说明各不相同且各自说明语义
+    intros = {op: meta[op]["intro"] for op in ("receive", "issue", "stocktake")}
+    assert len(set(intros.values())) == 3
+    assert "增加总库存" in intros["receive"]
+    assert "减少总库存" in intros["issue"]
+    assert "实盘数" in intros["stocktake"]
+    # 采购成本保留独立入口，不进入库存变动工作区；未知类型不伪造
+    assert meta["cost"]["title"] == "录入采购成本"
+    assert "record_cost" not in facts["stockOps"]
+    assert meta["unknown"] is None
+    # 盘点差额预览：差额 = 实盘 − 系统，调整后 = 实盘数
+    p = facts["preview"]
+    assert p["stkUp"]["delta"] == 3 and p["stkUp"]["projected"] == 13
+    assert p["stkDown"]["delta"] == -3 and p["stkDown"]["projected"] == 7
+    assert p["stkSame"]["delta"] == 0 and p["stkSame"]["projected"] == 10
+    assert p["stkZero"]["ok"] is True and p["stkZero"]["projected"] == 0
+    assert "差额 +3" in p["stkUp"]["message"]
+    # 入库边界：合法正整数；0 / 空输入 / 超出可处理范围均不可提交
+    assert p["recv"]["ok"] is True and p["recv"]["delta"] == 5
+    assert p["recv"]["projected"] == 15
+    assert p["recvZero"]["ok"] is False and "不能小于 1" in p["recvZero"]["message"]
+    assert p["recvEmpty"]["ok"] is False
+    assert p["recvMax"]["ok"] is False
+    assert "超出可处理范围" in p["recvMax"]["message"]
+    # 出库边界：超过总库存不可提交；低于占用合计可提交但提示 BLOCKED 风险
+    assert p["issueOk"]["ok"] is True and p["issueOk"]["delta"] == -3
+    assert p["issueLast"]["ok"] is True and p["issueLast"]["projected"] == 5
+    assert p["issueBreach"]["ok"] is True and p["issueBreach"]["tone"] == "warn"
+    assert "BLOCKED" in p["issueBreach"]["message"]
+    assert p["issueOver"]["ok"] is False
+    assert "超过当前总库存" in p["issueOver"]["message"]
+    assert p["badOp"]["ok"] is False
+    assert "不支持的库存变动类型" in p["badOp"]["message"]
+
+
+def test_js_identity_and_history_labels(facts: dict[str, Any]) -> None:
+    """身份头事实（含 active → 启用中）与历史流水的入库 / 出库 / 盘点区分。"""
+    ident = facts["identity"]
+    assert ident["full"] == {
+        "key": "calzas-rojas", "status": "启用中",
+        "type": "calzas-deportivas", "revision": "#3 · rev-0057",
+    }
+    assert ident["missing"] == {
+        "key": "—", "status": "—", "type": "未分类", "revision": "—",
+    }
+    # 未知状态保留原 token，不伪造翻译
+    assert ident["unknownStatus"]["status"] == "mystery"
+    h = facts["historyLabels"]
+    assert h["receipt"] == "商品入库"
+    assert h["issue"] == "商品出库"          # 负 manual_adjustment = 本页商品出库
+    assert h["stocktake"] == "库存盘点"
+    assert h["initial"] == "期初"
+    assert h["positiveManual"] == "手动调整"
+    assert h["unknown"] is None
 
 
 def test_js_reallocation_body(facts: dict[str, Any]) -> None:

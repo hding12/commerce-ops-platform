@@ -6,6 +6,10 @@
  * - 页面状态以服务端为准：成功写之后重新拉取工作区渲染持久化结果；失败不改变本地
  *   数字（无乐观写，回滚即“保持不变”并展示中文错误）；写队列串行 + 按钮禁用防重复
  *   提交；unknown / needs_review 等状态如实展示，绝不伪装成成功。
+ * - 库存变动工作区：商品入库 / 商品出库 / 库存盘点在**同一工作区**内以切换式操作入口
+ *   呈现（`stockOps()` 冻结顺序 receive → issue → stocktake）。数量字段、说明、余额 /
+ *   可用量校验与实时预览随类型变化；入库 / 出库 / 盘点保持各自独立语义，不合成
+ *   通用“更改库存”动作。采购成本为独立入口（`record_cost`），不改动库存数量。
  * - 界面语言为中文（商品内容字段为 es-CL 原语言）。SKU 行、操作与历史均使用
  *   「商品入库 / 商品出库 / 库存盘点」等业务语义中文，不向用户暴露底层流水字段词。
  * - Viewer（只读）不渲染任何写控件；编辑者仅按服务端能力提示显示可用的写入口
@@ -56,7 +60,10 @@
  *     targets:[{ channel_account_key, quantity:int>=0 }] }
  * 冻结 token（与 Application 序列化 enum.value 精确一致，均为 lowercase）：
  *   - 流水类型：initial / receipt / manual_adjustment / stocktake_adjustment /
- *     sku_reclassify_out / sku_reclassify_in
+ *     sku_reclassify_out / sku_reclassify_in；本页商品出库产生的就是**负**
+ *     manual_adjustment，因此历史按方向把负 manual_adjustment 展示为「商品出库」
+ *     （`movementLabel`），token 本身的翻译表保持冻结不改。
+ *   - 商品状态：active / draft / archived；active 统一文案为「启用中」。
  *   - 重分配计划状态：draft / approved / decreasing / increasing / succeeded /
  *     unknown / failed / needs_review（另有 blocked 作为渠道计划外部事实兼容项）
  * 重分配预检的安全占用边界：目标确认分配合计 + 现存不确定占用合计 ≤ 总库存；
@@ -67,6 +74,8 @@
  */
 
 const SKU_ACTIONS = ["receive", "issue", "stocktake", "record_cost"];
+//: 库存变动工作区的操作入口顺序（冻结：入库 → 出库 → 盘点）；采购成本独立于此工作区。
+const MOVEMENT_OPS = ["receive", "issue", "stocktake"];
 const REALLOC_ACTION = "create";
 // 冻结 token：与 S5-01A inventory/contracts.py MovementType.value 精确一致（lowercase）。
 const MOVEMENT_TYPE_ZH = Object.freeze({
@@ -91,7 +100,7 @@ const PLAN_STATUS_ZH = Object.freeze({
   blocked: "BLOCKED · 库存不足",
 });
 const PRODUCT_STATUS_ZH = Object.freeze({
-  active: "活动",
+  active: "启用中",
   draft: "草稿",
   archived: "已归档",
 });
@@ -469,6 +478,111 @@ export function issueGuard(quantity, balance, availability) {
   return null;
 }
 
+//: 库存变动工作区的操作类型（稳定顺序；采购成本不在其中，保持独立入口）。
+export function stockOps() {
+  return MOVEMENT_OPS.slice();
+}
+
+//: 库存变动操作元数据（返回副本；未知类型 → null）。
+//: `fieldLabel` / `fieldHint` / `intro` / `summary` 逐类型不同，保证入库 / 出库 /
+//: 盘点在界面上有明确的业务区别，而不是一个通用“更改库存”动作。
+export function entryOpMeta(op) {
+  const meta = ENTRY_OP_META[op];
+  if (!meta) return null;
+  return { ...meta };
+}
+
+//: 该操作提交的请求体数量字段（与 `entryActionBody` 白名单一致）。
+export function entryFieldName(op) {
+  if (op === "stocktake") return "actual_quantity";
+  if (op === "record_cost") return "amount";
+  return "quantity";
+}
+
+//: 库存变动实时预览与边界校验（纯函数；服务端仍是权威边界）。
+//: `op` ∈ receive / issue / stocktake；`raw` 为输入原文（内部按类型解析）。
+//: 返回 `{ op, ok, tone, system, delta, projected, message }`：
+//:   - `ok=false` + `tone="error"`：当前输入不可提交（非法或越过库存边界）；
+//:   - `ok=true` + `tone="warn"`：可提交，但出库后会低于渠道占用合计（BLOCKED 风险）；
+//:   - `ok=true` + `tone="ok"`：可提交。
+//: `delta` 为本次变动量（入库为正、出库为负、盘点为实盘 − 系统），`projected` 为
+//: 调整后预计总库存。
+export function movementPreview(op, raw, balance, availability) {
+  const system = balance && Number.isInteger(balance.on_hand)
+    ? balance.on_hand : 0;
+  const base = {
+    op, ok: false, tone: "error", system,
+    delta: null, projected: null, message: "",
+  };
+  if (MOVEMENT_OPS.indexOf(op) === -1) {
+    return { ...base, message: "不支持的库存变动类型" };
+  }
+  const parsed = op === "stocktake" ? parseActualText(raw) : parseQuantityText(raw);
+  if (!parsed.ok) return { ...base, message: parsed.message };
+  const value = parsed.value;
+  if (op === "receive") {
+    const projected = system + value;
+    if (projected > INT_MAX) {
+      return { ...base, message: "入库后预计总库存超出可处理范围" };
+    }
+    return {
+      ...base, ok: true, tone: "ok", delta: value, projected,
+      message: `入库后预计总库存 ${fmtInt(projected)}`
+        + `（当前 ${fmtInt(system)}，本次入库 ${fmtInt(value)}）`,
+    };
+  }
+  if (op === "issue") {
+    const projected = system - value;
+    if (value > system) {
+      return { ...base, message: issueGuard(value, balance, availability) };
+    }
+    const guard = issueGuard(value, balance, availability);
+    return {
+      ...base, ok: true, tone: guard ? "warn" : "ok",
+      delta: -value, projected,
+      message: guard || `出库后预计总库存 ${fmtInt(projected)}`
+        + `（当前 ${fmtInt(system)}，本次出库 ${fmtInt(value)}）`,
+    };
+  }
+  // stocktake：以实盘数为准，调整后账面 = 实盘数。
+  const diff = stocktakeDiff(system, value);
+  return {
+    ...base, ok: true, tone: "ok", delta: diff, projected: value,
+    message: `盘点后账面 ${fmtInt(value)}（系统数 ${fmtInt(system)}，`
+      + `差额 ${fmtSigned(diff)}）`,
+  };
+}
+
+//: 历史流水的业务标签：商品入库 / 商品出库 / 库存盘点在界面上明确区分。
+//: 本页商品出库产生的就是负 `manual_adjustment` 流水，因此按方向显示为「商品出库」；
+//: 正向 `manual_adjustment` 与其它 token 保留冻结翻译（未知 token → null，不伪造）。
+export function movementLabel(token, delta) {
+  const n = Number(delta);
+  if (token === "manual_adjustment" && Number.isFinite(n) && n < 0) {
+    return "商品出库";
+  }
+  return movementTypeZh(token);
+}
+
+//: 顶部身份头的事实值（商品 key / 状态 / 类型 / 当前 Revision）；缺失以 “—” 表达，不伪造事实。
+export function identityMetaValues(data) {
+  const key = pick(data, "product_key");
+  const type = pick(data, "product_type_key");
+  const number = pick(data, "revision_number", null);
+  const revisionId = pick(data, "revision_id");
+  const parts = [];
+  if (number !== null && number !== undefined) parts.push(`#${number}`);
+  if (typeof revisionId === "string" && revisionId.trim() !== "") {
+    parts.push(revisionId.trim());
+  }
+  return {
+    key: typeof key === "string" && key.trim() !== "" ? key.trim() : "—",
+    status: productStatusZh(pick(data, "product_status")),
+    type: typeof type === "string" && type.trim() !== "" ? type.trim() : "未分类",
+    revision: parts.length > 0 ? parts.join(" · ") : "—",
+  };
+}
+
 /* ---------------------------------------------------------------------------
  * 浏览器元信息 / 请求封装（只在 document 环境被调用）
  * ------------------------------------------------------------------------- */
@@ -556,6 +670,7 @@ function el(tag, attrs = {}, children = []) {
     else if (k === "src" || k === "alt" || k === "value" || k === "type"
       || k === "name" || k === "for" || k === "accept" || k === "role"
       || k === "aria-label" || k === "aria-hidden" || k === "aria-live"
+      || k === "aria-pressed" || k === "aria-checked"
       || k === "tabindex" || k === "title" || k === "min" || k === "max"
       || k === "maxlength" || k === "aria-describedby" || k === "scope"
       || k === "colspan" || k === "rowspan") {
@@ -598,13 +713,19 @@ function byId(id) {
   return document.getElementById(id);
 }
 
-function setStatus(text, tone) {
-  const node = byId("entry-status");
+function setStatusOn(id, text, tone) {
+  const node = byId(id);
   if (!node) return;
   node.textContent = text || "";
   node.className = "entry-status"
     + (tone ? ` is-${tone}` : "");
 }
+
+//: 库存变动工作区状态行。
+function setStatus(text, tone) { setStatusOn("entry-status", text, tone); }
+
+//: 采购成本（独立入口）状态行。
+function setCostStatus(text, tone) { setStatusOn("cost-status", text, tone); }
 
 function setResult(text, tone) {
   const node = byId("realloc-result");
@@ -717,7 +838,10 @@ function renderAll(keepEntry) {
   renderSkuTable();
   renderHistory();
   renderReallocation();
-  if (!keepEntry) closeEntry();
+  if (!keepEntry) {
+    closeStockEntry();
+    closeCostEntry();
+  }
 }
 
 function endIdentityBusy() {
@@ -727,24 +851,22 @@ function endIdentityBusy() {
 
 function renderIdentity() {
   const data = state.data || {};
+  const facts = identityMetaValues(data);
   const nameNode = byId("product-name");
   const name = pick(data, "product_name");
   if (nameNode && typeof name === "string" && name.trim() !== "") {
     nameNode.textContent = name;
   }
+  const keyNode = byId("product-key");
+  if (keyNode) keyNode.textContent = facts.key;
   const meta = byId("product-meta");
   if (meta) {
-    const values = [
-      productStatusZh(pick(data, "product_status")),
-      pick(data, "product_type_key", "—"),
-      pick(data, "revision_number", null) == null
-        ? "—"
-        : `rev-${pick(data, "revision_number")}`,
-    ];
     const cells = meta.querySelectorAll("dd");
+    const values = [facts.status, facts.type, facts.revision];
     values.forEach((v, i) => {
       if (cells[i]) cells[i].textContent = String(v);
     });
+    if (cells[2]) cells[2].className = "mono";
   }
   const stats = byId("product-stats");
   if (stats) {
@@ -759,6 +881,23 @@ function renderIdentity() {
     });
   }
   renderCover();
+  endIdentityBusy();
+}
+
+//: 工作区加载失败：身份头只留“加载失败 / —”，不把骨架文案伪装成就绪事实。
+function renderIdentityFailure() {
+  const nameNode = byId("product-name");
+  if (nameNode) nameNode.textContent = "商品资料加载失败";
+  const keyNode = byId("product-key");
+  if (keyNode) keyNode.textContent = "—";
+  const meta = byId("product-meta");
+  if (meta) {
+    for (const cell of meta.querySelectorAll("dd")) cell.textContent = "—";
+  }
+  const stats = byId("product-stats");
+  if (stats) {
+    for (const cell of stats.querySelectorAll(".stat-value")) cell.textContent = "—";
+  }
   endIdentityBusy();
 }
 
@@ -895,7 +1034,7 @@ function blockedCard(b, sku) {
     if (isBusy()) { alertError("上一操作仍在保存，请稍候再试"); return; }
     const target = skuOf(sku);
     if (!target) { alertError("未找到对应 SKU，请刷新后重试"); return; }
-    openEntry("receive", sku);
+    openStockEntry("receive", sku);
   });
   actions.append(addBtn);
   const lowerBtn = el("button", {
@@ -1027,7 +1166,8 @@ function rowActionButton(label, act, code) {
   });
   b.addEventListener("click", () => {
     if (isBusy()) { alertError("上一操作仍在保存，请稍候再试"); return; }
-    openEntry(act, code);
+    if (act === "record_cost") openCostEntry(code);
+    else openStockEntry(act, code);
   });
   return b;
 }
@@ -1163,7 +1303,7 @@ function movementRow(m) {
   const qty = Number(pick(m, "quantity_delta", 0));
   const typeToken = pick(m, "movement_type");
   const li = el("li", { class: "h-row" });
-  const typeZh = movementTypeZh(typeToken);
+  const typeZh = movementLabel(typeToken, qty);
   const top = el("div", { class: "h-top" });
   top.append(chip(typeZh || "未知类型", typeZh ? "neutral" : "risk",
     typeZh ? "" : "?"));
@@ -1187,157 +1327,229 @@ function movementRow(m) {
 }
 
 /* ---------------------------------------------------------------------------
- * 库存操作（入库 / 出库 / 盘点 / 成本录入）
+ * 库存变动工作区与采购成本（同一页面、两个独立入口）
+ * 商品入库 / 商品出库 / 库存盘点在同一工作区内以切换式入口呈现，字段、说明、
+ * 余额与可用量校验及实时预览随类型变化；采购成本独立渲染，不改动库存数量，
+ * 也不合并进库存变动动作。
  * ------------------------------------------------------------------------- */
 
-const OP_META = Object.freeze({
-  receive: { title: "商品入库", intro: "按实际收货增加总库存（形成正向入库流水）。" },
-  issue: { title: "商品出库", intro: "按实际发出减少总库存（形成负向调整流水）。" },
-  stocktake: { title: "库存盘点", intro: "以实盘数为准校正账面：提交后账面与实盘一致。" },
-  record_cost: { title: "录入采购成本", intro: "追加一条采购成本记录；CLP 正整数。库存操作不依赖成本。" },
+const ENTRY_OP_META = Object.freeze({
+  receive: Object.freeze({
+    title: "商品入库",
+    tab: "商品入库",
+    summary: "收货增加库存",
+    intro: "按实际收货增加总库存：数量必须为正整数，提交后形成一笔商品入库流水。",
+    fieldLabel: "入库数量（正整数）",
+    fieldHint: "数量必须是大于等于 1 的整数；入库只增加总库存，不改变渠道占用。",
+  }),
+  issue: Object.freeze({
+    title: "商品出库",
+    tab: "商品出库",
+    summary: "发出减少库存",
+    intro: "按实际发出减少总库存：数量必须为正整数，且不得超过当前总库存。",
+    fieldLabel: "出库数量（正整数）",
+    fieldHint: "数量必须是大于等于 1 的整数；出库后低于渠道占用合计时可能造成 BLOCKED。",
+  }),
+  stocktake: Object.freeze({
+    title: "库存盘点",
+    tab: "库存盘点",
+    summary: "实盘校正账面",
+    intro: "以实盘数为准校正账面：提交后账面等于实盘数，允许实盘数为 0。",
+    fieldLabel: "实盘数（物理清点结果）",
+    fieldHint: "实盘数必须是大于等于 0 的整数；差额 = 实盘数 − 系统数。",
+  }),
+  record_cost: Object.freeze({
+    title: "录入采购成本",
+    tab: "采购成本",
+    summary: "追加成本记录",
+    intro: "追加一条采购成本记录：CLP 正整数，不改变库存数量。",
+    fieldLabel: "金额（CLP，正整数）",
+    fieldHint: "金额必须是大于等于 1 的整数（CLP）；采购成本与库存变动相互独立。",
+  }),
 });
 
-function fieldError(host, msg) {
-  const node = host.querySelector(".field-hint-error");
-  if (node) node.textContent = msg;
-  return !msg;
+//: 服务端能力允许的库存变动类型（稳定顺序；Viewer 恒为空）。
+function allowedStockOps() {
+  const allowed = allowedSkuActions(state.canWrite, pick(state.data, "capabilities"));
+  return MOVEMENT_OPS.filter((op) => allowed.indexOf(op) !== -1);
 }
 
-function openEntry(op, code) {
+function focusRegion(region) {
+  const first = region.querySelector("input, textarea, button");
+  if (!first) return;
+  if (region.scrollIntoView) {
+    region.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+  first.focus({ preventScroll: true });
+}
+
+//: 打开库存变动工作区（可指定初始操作类型；仅允许服务端能力内的类型）。
+function openStockEntry(op, code, { focus = true, resetStatus = true } = {}) {
   const region = byId("entry-region");
   const body = byId("entry-body");
   if (!region || !body) return;
+  if (MOVEMENT_OPS.indexOf(op) === -1) { alertError("不支持的库存变动类型"); return; }
   const sku = skuOf(code);
   if (!sku) { alertError("未找到对应 SKU，请刷新后重试"); return; }
-  if (!OP_META[op]) { alertError("不支持的操作类型"); return; }
-  const title = byId("entry-title");
-  if (title) title.textContent = `${OP_META[op].title} — ${skuLabel(sku)}`;
-  clearNode(body);
-  setStatus("", "");
-  const form = entryForm(op, sku);
-  body.append(form);
-  region.hidden = false;
-  const first = form.querySelector("input, select, textarea");
-  if (first) {
-    region.scrollIntoView({ behavior: "smooth", block: "center" });
-    first.focus();
+  if (allowedStockOps().indexOf(op) === -1) {
+    alertError("当前角色没有该库存变动的权限（以服务端能力为准）");
+    return;
   }
+  closeCostEntry();
+  const title = byId("entry-title");
+  if (title) title.textContent = `库存变动工作区 — ${skuLabel(sku)}`;
+  clearNode(body);
+  if (resetStatus) setStatus("", "");
+  body.append(stockEntryPanel(sku, op));
+  region.hidden = false;
+  if (focus) focusRegion(region);
 }
 
-function closeEntry() {
+function closeStockEntry() {
   const region = byId("entry-region");
-  if (region) {
-    region.hidden = true;
-    clearNode(byId("entry-body"));
-    setStatus("", "");
+  if (!region) return;
+  region.hidden = true;
+  clearNode(byId("entry-body"));
+  setStatus("", "");
+}
+
+//: 打开采购成本入口（独立于库存变动工作区）。
+function openCostEntry(code, { focus = true, resetStatus = true } = {}) {
+  const region = byId("cost-region");
+  const body = byId("cost-body");
+  if (!region || !body) return;
+  const sku = skuOf(code);
+  if (!sku) { alertError("未找到对应 SKU，请刷新后重试"); return; }
+  const allowed = allowedSkuActions(state.canWrite, pick(state.data, "capabilities"));
+  if (allowed.indexOf("record_cost") === -1) {
+    alertError("当前角色没有采购成本录入权限（以服务端能力为准）");
+    return;
   }
+  closeStockEntry();
+  clearNode(body);
+  if (resetStatus) setCostStatus("", "");
+  body.append(costEntryForm(sku));
+  region.hidden = false;
+  if (focus) focusRegion(region);
+}
+
+function closeCostEntry() {
+  const region = byId("cost-region");
+  if (!region) return;
+  region.hidden = true;
+  clearNode(byId("cost-body"));
+  setCostStatus("", "");
 }
 
 function numberInput(attrs) {
   return el("input", Object.assign({ type: "number", min: "0" }, attrs));
 }
 
-function entryForm(op, sku) {
-  const code = sku.internal_sku;
-  const meta = OP_META[op];
-  const form = el("div", { class: "entry-form" });
-  const facts = [meta.intro];
-  facts.push(`当前总库存：${fmtInt(balanceOnHand(sku))}`);
-  form.append(el("p", { class: "hint muted", text: facts.join("　") }));
+function stockEntryPanel(sku, op) {
+  const panel = el("div", { class: "entry-panel" });
+  panel.append(entryContext(sku), entrySwitch(sku, op));
+  panel.append(el("p", {
+    class: "hint muted entry-intro", text: ENTRY_OP_META[op].intro,
+  }));
+  panel.append(stockEntryForm(sku, op));
+  return panel;
+}
 
-  const qtyField = el("div", { class: "field" });
-  const qtyInput = numberInput({
-    id: "inv-qty", "aria-label": `${meta.title}数量`, min: op === "stocktake" ? "0" : "1",
+//: 工作区上下文：SKU + 当前总库存 + 渠道占用与剩余可用量（服务端事实，缺失以 “—” 表达）。
+function entryContext(sku) {
+  const avail = availabilityOf(sku);
+  const dl = el("dl", { class: "entry-balance" });
+  const cell = (label, text) => {
+    const wrap = el("div");
+    wrap.append(el("dt", { text: label }), el("dd", { class: "mono", text }));
+    return wrap;
+  };
+  dl.append(
+    cell("当前总库存", fmtInt(balanceOnHand(sku))),
+    cell("确认占用", cellNumber(avail, "confirmed_allocated")),
+    cell("不确定占用", cellNumber(avail, "unknown_exposure")),
+    cell("剩余可发布", cellNumber(avail, "remaining_publishable")),
+  );
+  return el("div", { class: "entry-context" }, [
+    el("p", { class: "entry-sku" }, [
+      el("span", { class: "sku-variant", text: skuLabel(sku) }),
+      el("span", { class: "sku-code", text: String(sku.internal_sku) }),
+    ]),
+    dl,
+  ]);
+}
+
+//: 切换式操作入口：入库 / 出库 / 盘点各自独立（不合并为通用“更改库存”动作）。
+function entrySwitch(sku, op) {
+  const wrap = el("div", {
+    class: "entry-switch", role: "group", "aria-label": "库存变动类型",
   });
-  const qtyHint = el("p", { class: "field-hint muted" });
+  for (const candidate of allowedStockOps()) {
+    const meta = ENTRY_OP_META[candidate];
+    const active = candidate === op;
+    const btn = el("button", {
+      class: "entry-op" + (active ? " is-active" : ""),
+      type: "button", "aria-pressed": active ? "true" : "false",
+      "aria-label": `切换到${meta.tab}：${meta.summary}`,
+    });
+    btn.append(
+      el("span", { class: "entry-op-title", text: meta.tab }),
+      el("small", { text: meta.summary }),
+    );
+    btn.addEventListener("click", () => {
+      if (isBusy()) { setStatus("上一操作仍在保存，请稍候再试", "warn"); return; }
+      if (!active) openStockEntry(candidate, String(sku.internal_sku));
+    });
+    wrap.append(btn);
+  }
+  return wrap;
+}
+
+function stockEntryForm(sku, op) {
+  const code = String(sku.internal_sku);
+  const meta = ENTRY_OP_META[op];
+  const form = el("div", { class: "entry-form" });
+  const field = el("div", { class: "field" });
+  const input = numberInput({
+    id: "inv-qty", "aria-label": meta.fieldLabel,
+    min: op === "stocktake" ? "0" : "1",
+  });
+  const err = el("p", {
+    class: "field-hint field-hint-error", "aria-live": "polite",
+  });
+  field.append(
+    el("label", { class: "field-label", for: "inv-qty", text: meta.fieldLabel }),
+    input,
+    el("p", { class: "field-hint muted", text: meta.fieldHint }),
+    err,
+  );
+  form.append(field);
+
+  const preview = el("div", { class: "entry-preview", "aria-live": "polite" });
+  form.append(preview);
 
   const reasonField = el("div", { class: "field" });
   const reasonInput = el("textarea", {
     id: "inv-reason", rows: "2", "aria-label": "原因（必填）",
     placeholder: "说明本次操作的业务原因（必填）…",
   });
-  reasonField.append(el("label", { class: "field-label", text: "原因（必填）" }),
-    reasonInput);
+  reasonField.append(el("label", {
+    class: "field-label", for: "inv-reason", text: "原因（必填）",
+  }), reasonInput);
   form.append(reasonField);
 
-  let extra = null;
-  if (op === "receive" || op === "issue") {
-    qtyInput.min = "1";
-    qtyHint.textContent = op === "issue"
-      ? `商品出库不可超过当前总库存 ${fmtInt(balanceOnHand(sku))}。`
-      : "数量为严格正整数。";
-    const qLabel = el("label", {
-      class: "field-label", for: "inv-qty", text: "数量",
-    });
-    const err = el("p", { class: "field-hint field-hint-error muted", "aria-live": "polite" });
-    qtyField.append(qLabel, qtyInput, qtyHint, err);
-    qtyInput.addEventListener("input", () => {
-      const parsed = parseQuantityText(qtyInput.value);
-      if (parsed.ok && op === "issue") {
-        const guard = issueGuard(parsed.value, pick(sku, "balance"), availabilityOf(sku));
-        err.textContent = guard || "";
-      } else if (!parsed.ok) {
-        err.textContent = parsed.message;
-      } else {
-        err.textContent = "";
-      }
-    });
-  } else if (op === "stocktake") {
-    qtyInput.min = "0";
-    const qLabel = el("label", {
-      class: "field-label", for: "inv-qty", text: "实盘数（物理清点结果）",
-    });
-    const err = el("p", { class: "field-hint field-hint-error muted", "aria-live": "polite" });
-    const live = stocktakeLive(sku);
-    qtyField.append(qLabel, qtyInput, live, err);
-    const refreshLive = () => {
-      const parsed = parseActualText(qtyInput.value);
-      if (parsed.ok) {
-        err.textContent = "";
-        updateStocktakeLive(live, balanceOnHand(sku), parsed.value);
-      } else {
-        updateStocktakeLive(live, balanceOnHand(sku), null);
-        err.textContent = qtyInput.value === "" ? "" : parsed.message;
-      }
-    };
-    qtyInput.addEventListener("input", refreshLive);
-    qtyInput.addEventListener("change", refreshLive);
-  } else { // record_cost
-    qtyInput.min = "1";
-    qtyInput.setAttribute("aria-label", "金额（CLP 正整数）");
-    const qLabel = el("label", {
-      class: "field-label", for: "inv-qty", text: "金额（CLP，正整数）",
-    });
-    const err = el("p", { class: "field-hint field-hint-error muted", "aria-live": "polite" });
-    qtyField.append(qLabel, qtyInput, err);
-    qtyInput.addEventListener("input", () => {
-      const parsed = parseCostText(qtyInput.value);
-      err.textContent = parsed.ok || qtyInput.value === "" ? "" : parsed.message;
-    });
-    const currentWrap = el("div", { class: "field-inline" });
-    const currentInput = el("input", {
-      type: "checkbox", id: "inv-current", checked: true,
-      "aria-label": "设为当前成本",
-    });
-    currentWrap.append(currentInput,
-      el("label", { for: "inv-current", text: "设为当前成本（最新记录作为当前参考）" }));
-    form.append(currentWrap);
-    extra = { currentInput };
-    const refField = el("div", { class: "field" });
-    const refInput = el("input", {
-      id: "inv-ref", type: "text",
-      "aria-label": "单据参考（可选）",
-      placeholder: "单据参考（可选，如 GRN-1）",
-    });
-    refField.append(el("label", {
-      class: "field-label", for: "inv-ref", text: "单据参考（可选）",
-    }), refInput);
-    form.append(refField);
-    extra.refInput = refInput;
-  }
-
-  // 数量字段统一插在原因字段之前，保持表单顺序：数量 → 原因 → …
-  form.insertBefore(qtyField, reasonField);
+  const sync = () => {
+    const raw = input.value;
+    const parsed = op === "stocktake" ? parseActualText(raw) : parseQuantityText(raw);
+    const previewData = raw.trim() === "" || !parsed.ok
+      ? movementPreview(op, "", pick(sku, "balance"), availabilityOf(sku))
+      : movementPreview(op, raw, pick(sku, "balance"), availabilityOf(sku));
+    const hasValue = raw.trim() !== "" && parsed.ok;
+    err.textContent = hasValue || raw.trim() === "" ? "" : parsed.message;
+    renderPreview(preview, previewData, hasValue, raw.trim() !== "");
+  };
+  input.addEventListener("input", sync);
+  sync();
 
   const buttons = el("div", { class: "form-buttons" });
   const submit = el("button", {
@@ -1345,132 +1557,210 @@ function entryForm(op, sku) {
     "aria-label": `提交${meta.title}（SKU ${code}）`,
   });
   const cancel = el("button", {
-    class: "inv-btn", type: "button", text: "取消",
+    class: "inv-btn", type: "button", text: "关闭工作区",
   });
-  cancel.addEventListener("click", () => closeEntry());
+  cancel.addEventListener("click", () => closeStockEntry());
   submit.addEventListener("click", () => {
     if (isBusy()) { setStatus("上一操作仍在保存，请稍候再试", "warn"); return; }
-    commitEntry(op, code, {
-      qtyInput, reasonInput, extra,
-    }, submit);
+    commitStockEntry(op, code, { input, reasonInput }, submit);
   });
   buttons.append(submit, cancel);
   form.append(buttons);
   return form;
 }
 
-function stocktakeLive(sku) {
-  const wrap = el("div", { class: "stocktake-live" });
+//: 实时预览（系统数 / 本次变动 / 调整后预计 + 中文说明）；变化量带字形与文字。
+//: `hasInput=false`（输入框为空）时只展示事实与占位，不报错、不提前警告。
+function renderPreview(host, preview, hasValue, hasInput = hasValue) {
+  clearNode(host);
+  const tone = preview.ok ? (preview.tone === "warn" ? " is-warn" : "")
+    : (hasValue ? " is-error" : "");
+  host.className = `entry-preview${tone}`;
   const dl = el("dl");
-  const mk = (id, label) => {
-    const cell = el("div");
-    cell.append(el("dt", { text: label }), el("dd", { id, class: "mono", text: "—" }));
-    dl.append(cell);
+  const cell = (label, text, cls) => {
+    const wrap = el("div");
+    wrap.append(el("dt", { text: label }),
+      el("dd", { class: "mono" + (cls ? ` ${cls}` : ""), text }));
+    return wrap;
   };
-  mk("sl-system", "系统数");
-  mk("sl-actual", "实盘数");
-  mk("sl-diff", "增减差额");
-  mk("sl-after", "调整后");
-  wrap.append(dl);
-  updateStocktakeLive(wrap, balanceOnHand(sku), null);
-  return wrap;
-}
-
-function updateStocktakeLive(wrap, system, actual) {
-  const val = (id, text, cls) => {
-    const node = wrap.querySelector(`#${id}`);
-    if (node) {
-      node.textContent = text;
-      node.className = "mono" + (cls ? ` ${cls}` : "");
-    }
-  };
-  val("sl-system", fmtInt(system));
-  if (actual == null) {
-    val("sl-actual", "—");
-    val("sl-diff", "—");
-    val("sl-after", "—");
-    return;
+  const delta = preview.delta;
+  const deltaCls = delta == null || delta === 0 ? "ep-zero"
+    : (delta > 0 ? "ep-up" : "ep-down");
+  dl.append(
+    cell("系统数（当前总库存）", fmtInt(preview.system)),
+    cell("本次变动", delta == null ? "—" : fmtSigned(delta), deltaCls),
+    cell("调整后预计", preview.projected == null ? "—" : fmtInt(preview.projected)),
+  );
+  host.append(dl);
+  if (hasInput && (hasValue || !preview.ok)) {
+    const noteTone = preview.ok ? (preview.tone === "warn" ? " is-warn" : "")
+      : " is-error";
+    host.append(el("p", {
+      class: `entry-preview-note${noteTone}`, text: preview.message,
+    }));
   }
-  const diff = stocktakeDiff(system, actual);
-  val("sl-actual", fmtInt(actual));
-  val("sl-diff", fmtSigned(diff),
-    diff > 0 ? "sl-diff-up" : (diff < 0 ? "sl-diff-down" : "sl-diff-zero"));
-  // 盘点以实盘数为准：调整后 = 实盘数。
-  val("sl-after", fmtInt(actual));
 }
 
-function commitEntry(op, code, controls, submitBtn) {
-  const { qtyInput, reasonInput, extra } = controls;
+function costEntryForm(sku) {
+  const meta = ENTRY_OP_META.record_cost;
+  const code = String(sku.internal_sku);
+  const form = el("div", { class: "entry-form" });
+  const current = pick(sku, "cost_current");
+  form.append(el("p", {
+    class: "hint muted",
+    text: `当前采购成本：${current == null
+      ? "缺成本（仅提示，不阻断库存操作）" : clpText(pick(current, "amount"))}`,
+  }));
+  const amountField = el("div", { class: "field" });
+  const amountInput = numberInput({
+    id: "cost-amount", min: "1", "aria-label": meta.fieldLabel,
+  });
+  const amountErr = el("p", {
+    class: "field-hint field-hint-error", "aria-live": "polite",
+  });
+  amountField.append(
+    el("label", { class: "field-label", for: "cost-amount", text: meta.fieldLabel }),
+    amountInput,
+    el("p", { class: "field-hint muted", text: meta.fieldHint }),
+    amountErr,
+  );
+  amountInput.addEventListener("input", () => {
+    const parsed = parseCostText(amountInput.value);
+    amountErr.textContent = parsed.ok || amountInput.value.trim() === ""
+      ? "" : parsed.message;
+  });
+  form.append(amountField);
+
+  const currentWrap = el("div", { class: "field-inline" });
+  const currentInput = el("input", {
+    type: "checkbox", id: "cost-current", checked: true,
+    "aria-label": "设为当前成本",
+  });
+  currentWrap.append(currentInput,
+    el("label", { for: "cost-current", text: "设为当前成本（最新记录作为当前参考）" }));
+  form.append(currentWrap);
+
+  const refField = el("div", { class: "field" });
+  const refInput = el("input", {
+    id: "cost-ref", type: "text", "aria-label": "单据参考（可选）",
+    placeholder: "单据参考（可选，如 GRN-1）",
+  });
+  refField.append(el("label", {
+    class: "field-label", for: "cost-ref", text: "单据参考（可选）",
+  }), refInput);
+  form.append(refField);
+
+  const reasonField = el("div", { class: "field" });
+  const reasonInput = el("textarea", {
+    id: "cost-reason", rows: "2", "aria-label": "原因（必填）",
+    placeholder: "说明本次采购成本的业务原因（必填）…",
+  });
+  reasonField.append(el("label", {
+    class: "field-label", for: "cost-reason", text: "原因（必填）",
+  }), reasonInput);
+  form.append(reasonField);
+
+  const buttons = el("div", { class: "form-buttons" });
+  const submit = el("button", {
+    class: "inv-btn inv-btn-primary", type: "button", text: `提交${meta.title}`,
+    "aria-label": `提交${meta.title}（SKU ${code}）`,
+  });
+  const cancel = el("button", { class: "inv-btn", type: "button", text: "关闭" });
+  cancel.addEventListener("click", () => closeCostEntry());
+  submit.addEventListener("click", () => {
+    if (isBusy()) { setCostStatus("上一操作仍在保存，请稍候再试", "warn"); return; }
+    commitCostEntry(code, { amountInput, currentInput, refInput, reasonInput }, submit);
+  });
+  buttons.append(submit, cancel);
+  form.append(buttons);
+  return form;
+}
+
+function entryFields(op, code, value, reason) {
+  if (op === "stocktake") {
+    return { internal_sku: code, actual_quantity: value, reason };
+  }
+  return { internal_sku: code, quantity: value, reason };
+}
+
+async function postEntryAction(op, fields) {
+  const body = entryActionBody(op, fields);
+  const payload = await apiFetch(API.actions(state.key), {
+    method: "POST", body: JSON.stringify(body),
+  });
+  return requireData(payload, "保存结果");
+}
+
+function commitStockEntry(op, code, controls, submitBtn) {
+  const { input, reasonInput } = controls;
+  const meta = ENTRY_OP_META[op];
+  const parsed = op === "stocktake" ? parseActualText(input.value)
+    : parseQuantityText(input.value);
+  if (!parsed.ok) { setStatus(parsed.message, "error"); input.focus(); return; }
   const reasonErr = reasonError(reasonInput.value);
-  const qtyRaw = qtyInput.value;
-  let parsed;
-  if (op === "receive" || op === "issue") parsed = parseQuantityText(qtyRaw);
-  else if (op === "stocktake") parsed = parseActualText(qtyRaw);
-  else parsed = parseCostText(qtyRaw);
-  if (reasonErr || !parsed.ok) {
-    setStatus(reasonErr || parsed.message, "error");
-    if (reasonErr) reasonInput.focus();
-    return;
-  }
+  if (reasonErr) { setStatus(reasonErr, "error"); reasonInput.focus(); return; }
   const sku = skuOf(code);
   if (!sku) { setStatus("未找到对应 SKU，请刷新后重试", "error"); return; }
-  if (op === "issue") {
-    const guard = issueGuard(parsed.value, pick(sku, "balance"), availabilityOf(sku));
-    if (guard) { setStatus(guard, "warn"); return; }
-  }
-  enqueueWrite(OP_META[op].title, async () => {
+  const preview = movementPreview(op, input.value, pick(sku, "balance"),
+    availabilityOf(sku));
+  if (!preview.ok) { setStatus(preview.message, "error"); return; }
+  const reason = reasonInput.value.trim();
+  enqueueWrite(meta.title, async () => {
     submitBtn.disabled = true;
     submitBtn.textContent = "提交中…";
-    setStatus("提交中…", "");
+    setStatus(`正在提交${meta.title}…`, "");
     try {
-      let fields;
-      if (op === "record_cost") {
-        fields = {
-          internal_sku: code,
-          amount: parsed.value,
-          currency: "CLP",
-          reason: reasonInput.value.trim(),
-          set_as_current: extra.currentInput.checked === true,
-          receipt_reference: extra.refInput && extra.refInput.value.trim() !== ""
-            ? extra.refInput.value.trim() : null,
-        };
-      } else if (op === "stocktake") {
-        fields = {
-          internal_sku: code,
-          actual_quantity: parsed.value,
-          reason: reasonInput.value.trim(),
-        };
-      } else {
-        fields = {
-          internal_sku: code,
-          quantity: parsed.value,
-          reason: reasonInput.value.trim(),
-        };
-      }
-      const body = entryActionBody(op, fields);
-      const payload = await apiFetch(API.actions(state.key), {
-        method: "POST", body: JSON.stringify(body),
-      });
-      requireData(payload, "保存结果");
+      await postEntryAction(op, entryFields(op, code, parsed.value, reason));
       await refreshAll({ keepEntry: true });
       const after = skuOf(code);
       const onHand = after ? balanceOnHand(after) : null;
-      let done;
-      if (op === "record_cost") {
-        done = "录入采购成本已保存；成本历史已刷新，可查看最新记录。";
-      } else {
-        done = onHand != null
-          ? `${OP_META[op].title}已保存：SKU ${code} 当前总库存 ${fmtInt(onHand)}`
-          : `${OP_META[op].title}已保存。`;
-      }
-      setStatus(done, "ok");
+      setStatus(onHand != null
+        ? `${meta.title}已保存：SKU ${code} 当前总库存 ${fmtInt(onHand)}`
+        : `${meta.title}已保存。`, "ok");
+      // 重新渲染工作区：刷新余额 / 可用量上下文并清空已提交的数量，避免重复提交。
+      openStockEntry(op, code, { focus: false, resetStatus: false });
     } catch (err) {
       // 无乐观写：失败时本地数字保持服务端原值（“回滚”即零变更），仅提示中文错误。
       setStatus(err && err.message ? err.message : ERROR_FALLBACK_TEXT, "error");
       throw err;
     } finally {
       submitBtn.disabled = false;
-      submitBtn.textContent = `提交${OP_META[op].title}`;
+      submitBtn.textContent = `提交${meta.title}`;
+    }
+  }).catch(() => { /* 错误已提示 */ });
+}
+
+function commitCostEntry(code, controls, submitBtn) {
+  const { amountInput, currentInput, refInput, reasonInput } = controls;
+  const meta = ENTRY_OP_META.record_cost;
+  const parsed = parseCostText(amountInput.value);
+  if (!parsed.ok) { setCostStatus(parsed.message, "error"); amountInput.focus(); return; }
+  const reasonErr = reasonError(reasonInput.value);
+  if (reasonErr) { setCostStatus(reasonErr, "error"); reasonInput.focus(); return; }
+  const reference = refInput.value.trim();
+  enqueueWrite(meta.title, async () => {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "提交中…";
+    setCostStatus(`正在提交${meta.title}…`, "");
+    try {
+      await postEntryAction("record_cost", {
+        internal_sku: code,
+        amount: parsed.value,
+        currency: "CLP",
+        reason: reasonInput.value.trim(),
+        set_as_current: currentInput.checked === true,
+        receipt_reference: reference === "" ? null : reference,
+      });
+      await refreshAll({ keepEntry: true });
+      setCostStatus("采购成本已保存；成本历史已刷新，可查看最新记录。", "ok");
+      // 重新渲染成本入口：刷新当前成本并清空已提交的金额。
+      openCostEntry(code, { focus: false, resetStatus: false });
+    } catch (err) {
+      setCostStatus(err && err.message ? err.message : ERROR_FALLBACK_TEXT, "error");
+      throw err;
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = `提交${meta.title}`;
     }
   }).catch(() => { /* 错误已提示 */ });
 }
@@ -1793,11 +2083,7 @@ function initInventoryPage() {
       }
       const msg = err && err.message ? err.message : "加载失败，请稍后重试";
       alertError(`库存与成本加载失败：${msg}`);
-      const productName = byId("product-name");
-      if (productName && !productName.textContent.trim()) {
-        productName.textContent = "商品资料加载失败";
-      }
-      endIdentityBusy();
+      renderIdentityFailure();
     });
 }
 

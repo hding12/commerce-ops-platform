@@ -19,12 +19,13 @@
         <span class="cover-state">正在载入…</span>
       </div>
       <div class="identity-main">
-        <p class="identity-kicker">库存与成本管理</p>
+        <p class="identity-kicker">库存与成本</p>
         <h1 id="product-name" class="identity-name">正在载入商品名称…</h1>
+        <p id="product-key" class="identity-key mono">正在载入商品标识…</p>
         <dl id="product-meta" class="identity-meta">
           <div class="meta-cell"><dt>状态</dt><dd>正在载入…</dd></div>
           <div class="meta-cell"><dt>类型</dt><dd>正在载入…</dd></div>
-          <div class="meta-cell"><dt>Revision</dt><dd>正在载入…</dd></div>
+          <div class="meta-cell"><dt>当前 Revision</dt><dd>正在载入…</dd></div>
         </dl>
         <ul id="product-stats" class="identity-stats" aria-label="款式、变体与在库 SKU 统计">
           <li class="stat-cell"><span class="stat-label">款式</span><strong class="stat-value">载入中</strong></li>
@@ -62,9 +63,9 @@
         <div class="side-group">
           <h2 class="side-group-title">图片</h2>
           <ul class="side-list">
-            <li><a class="side-link" href="{{ nav_media_gallery_url }}">素材库</a></li>
-            <li><a class="side-link" href="{{ nav_media_detail_url }}">详情图</a></li>
             <li><a class="side-link" href="{{ nav_media_hero_url }}">主图版本</a></li>
+            <li><a class="side-link" href="{{ nav_media_detail_url }}">详情图</a></li>
+            <li><a class="side-link" href="{{ nav_media_gallery_url }}">素材库</a></li>
           </ul>
         </div>
         {% endif %}
@@ -91,11 +92,11 @@
                  aria-labelledby="inventory-title" aria-current="page">
           <header class="panel-head">
             <h2 id="inventory-title">库存与成本</h2>
-            <p class="panel-desc muted">按 SKU 维护本商品的总库存、渠道占用与采购成本：
-              可执行<span class="term">商品入库</span>、<span class="term">商品出库</span>与
-              <span class="term">库存盘点</span>，分别查看库存与成本历史，并在发布占用被阻断
-              （BLOCKED）时获得修复提示。缺采购成本只作提示，不阻断库存操作；本页不显示
-              渠道售价。</p>
+            <p class="panel-desc muted">按 SKU 维护本商品的总库存、渠道占用与采购成本。库存变动统一在
+              库存变动工作区完成：<span class="term">商品入库</span>、<span class="term">商品出库</span>
+              与 <span class="term">库存盘点</span> 语义不同，字段、说明与实时预览随类型变化；
+              采购成本独立录入。发布占用被阻断（BLOCKED）时给出修复提示；缺采购成本只作提示，
+              不阻断库存操作；本页不显示渠道售价。</p>
           </header>
 
           {# ---- 概览 ---- #}
@@ -148,21 +149,31 @@
             </div>
           </section>
 
-          {# ---- 库存操作（入库 / 出库 / 盘点 / 成本；表单由 JS 按角色与能力渲染） ---- #}
+          {# ---- 库存变动工作区（入库 / 出库 / 盘点：切换式操作入口；表单由 JS 按角色与能力渲染） ---- #}
           <section id="entry-region" class="block action-block" aria-labelledby="entry-title" hidden>
-            <h3 id="entry-title" class="block-title">库存操作</h3>
-            <p class="hint muted">操作类型：<span class="term">商品入库</span>（收货增加库存）、
-              <span class="term">商品出库</span>（发出减少库存）、<span class="term">库存盘点</span>
-              （以实盘数为准校正账面）与成本录入。盘点提交前实时显示系统数、实盘数、增减差额与
-              调整后数量；原因必填。提交期间按钮禁用，成功/失败状态以服务端返回为准。</p>
+            <h3 id="entry-title" class="block-title">库存变动工作区</h3>
+            <p class="hint muted">在同一工作区切换操作类型：
+              <span class="term">商品入库</span> 收货增加库存、
+              <span class="term">商品出库</span> 发出减少库存、
+              <span class="term">库存盘点</span> 以实盘数为准校正账面。数量字段与实时预览随类型
+              变化，原因必填；提交期间按钮禁用，成功 / 失败以服务端返回为准。</p>
             <div id="entry-body"></div>
             <p id="entry-status" class="entry-status" role="status" aria-live="polite"></p>
+          </section>
+
+          {# ---- 采购成本（独立于库存变动工作区；表单由 JS 按角色与能力渲染） ---- #}
+          <section id="cost-region" class="block action-block" aria-labelledby="cost-title" hidden>
+            <h3 id="cost-title" class="block-title">采购成本</h3>
+            <p class="hint muted">采购成本独立于库存变动：追加一条采购成本记录（CLP 正整数），
+              可选择设为当前成本。缺成本只作提示，不阻断库存操作；本区不改变库存数量。</p>
+            <div id="cost-body"></div>
+            <p id="cost-status" class="entry-status" role="status" aria-live="polite"></p>
           </section>
 
           {# ---- 历史：库存历史与成本历史清晰分区 ---- #}
           <section class="block" aria-labelledby="history-title">
             <h3 id="history-title" class="block-title" tabindex="-1">历史</h3>
-            <p class="hint muted">选择一个 SKU 后查看：库存历史为逐笔商品入库 / 商品出库 / 盘点 /
+            <p class="hint muted">选择一个 SKU 后查看：库存历史为逐笔商品入库 / 商品出库 / 库存盘点 /
               重分类等流水（只读）；成本历史为逐笔采购成本记录，最新设为“当前”的行作为当前参考。
               历史只读展示，不在此编辑。</p>
             <div class="history-grid">

@@ -22,6 +22,9 @@
 - **统一数据根 + migration**：本测试在显式临时数据根上用真实
   ``RuntimeConfig``/``DataPaths``/``SQLiteDatabase`` 执行完整 migration，验证
   组合启动路径的数据根纪律；fixture 自身零数据根读写并做 fail-closed 环境守卫。
+- **页面壳拆分合同**：库存变动工作区（入库 / 出库 / 盘点）与采购成本为两个独立
+  初始隐藏区域；三个库存语义不合并为通用动作，写入仍只经既有 ``receive`` /
+  ``issue`` / ``stocktake`` / ``record_cost`` 请求体（合并动作被稳定拒绝）。
 - 只使用 TestClient + 内存状态 / 合成 DTO；不访问网络、不读取/写入正式数据根、
   workspace / state / secrets / 日志 / 真实媒体、不读取环境变量内容。
 """
@@ -316,6 +319,55 @@ def test_inventory_viewer_page_readonly_notice() -> None:
         text = client.get(PAGE).text
         assert 'name="app-can-write" content="1"' in text
         assert "notice notice-readonly" not in text
+
+
+def test_inventory_page_splits_stock_workspace_and_cost_entry() -> None:
+    """页面壳：库存变动工作区（入库 / 出库 / 盘点）与采购成本为两个独立入口。"""
+    app = build_composition_app()
+    with client_for(app, "bob") as client:
+        text = client.get(PAGE).text
+        # 身份头信息层级：商品名称 + 商品 key + 状态 / 类型 / 当前 Revision + 结构统计
+        assert "正在载入商品名称" in text
+        assert "正在载入商品标识" in text
+        for label in ("状态", "类型", "当前 Revision", "款式", "变体", "在库 SKU"):
+            assert label in text
+        # 两个区域均初始隐藏；不预渲染写控件
+        assert ('id="entry-region" class="block action-block" '
+                'aria-labelledby="entry-title" hidden') in text
+        assert ('id="cost-region" class="block action-block" '
+                'aria-labelledby="cost-title" hidden') in text
+        assert "库存变动工作区" in text and "采购成本" in text
+        assert "更改库存" not in text
+        for term in ("商品入库", "商品出库", "库存盘点"):
+            assert f'<span class="term">{term}</span>' in text
+        # 历史明确区分三种业务流水
+        assert "商品入库 / 商品出库 / 库存盘点" in text
+        for token in ("<button", "<input", "<select", "<textarea"):
+            assert token not in text
+
+
+def test_inventory_actions_still_reject_merged_domain_action() -> None:
+    """后端动作白名单不变：receive / issue / stocktake / record_cost，无合并 action。"""
+    app = build_composition_app()
+    with client_for(app, "bob") as client:
+        for action in ("adjust", "movement", "change_stock", "inventory"):
+            err = _error(
+                client, "post", ACTIONS,
+                json={"action": action, "internal_sku": SKU_ROJ,
+                      "quantity": 1, "reason": "合并动作不应存在"},
+                headers=write_headers(app, "bob", idempotency=f"merged-{action}"),
+            )
+            assert err["code"] == "invalid_argument"
+            assert err["details"]["reason"] == "unknown_action"
+        # 四个既有动作仍各自独立接受（严格请求体）
+        for index, payload in enumerate((receive_payload(SKU_ROJ, 2),
+                                         issue_payload(SKU_ROJ, 1),
+                                         stocktake_payload(SKU_ROJ, 9),
+                                         cost_payload(SKU_ROJ, 8100)), start=1):
+            resp = client.post(ACTIONS, json=payload,
+                               headers=write_headers(app, "bob",
+                                                     idempotency=f"kept-{index}"))
+            assert resp.status_code == 200, resp.text
 
 
 # ==================================================== 非法组合构造期 fail-closed
