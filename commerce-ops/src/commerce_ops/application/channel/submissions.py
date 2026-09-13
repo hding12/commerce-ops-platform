@@ -39,6 +39,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
+import re
 from typing import Any, Mapping
 
 from commerce_ops.application.contracts.dto import ensure_aware_datetime, to_iso8601, utc_now
@@ -650,7 +651,8 @@ class Submission:
                 if isinstance(raw_causes, (list, tuple)):
                     latest_attempt["cause_codes"] = [
                         value for value in raw_causes if isinstance(value, str)
-                    ]
+                        and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,159}", value)
+                    ][:8]
                 else:
                     latest_attempt["cause_codes"] = []
             elif attempt.uncertain_reason is not None:

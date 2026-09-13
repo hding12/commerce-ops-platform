@@ -902,7 +902,7 @@ def test_submission_public_latest_attempt_contains_only_safe_cause_summary() -> 
         kind=ch.ChannelFailureKind.LISTING,
         message="safe fixed message",
         code="validation_error",
-        details={"cause_codes": ["invalid_title"], "http_status": 422},
+        details={"cause_codes": ["invalid_title", "raw response text", "<script>", "X" * 161], "http_status": 422},
     )
     failed = submission.fail(make_attempt(submission, outcome=ch.AttemptOutcome.FAILED, error=error))
     latest = failed.to_public()["latest_attempt"]
