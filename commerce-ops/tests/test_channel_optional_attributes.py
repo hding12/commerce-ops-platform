@@ -95,7 +95,16 @@ class RecordingProvider:
         self.calls.append((request, timeout_seconds))
         if self.error is not None:
             raise self.error
-        return ProviderTextResponse(raw_text=self.raw_text if self.raw_text is not None else "{}")
+        raw_text = self.raw_text if self.raw_text is not None else "{}"
+        # 旧 fake fixture 未提供变体块时补一个空字段，模拟兼容的完整模型响应。
+        try:
+            payload = json.loads(raw_text)
+            if isinstance(payload, dict) and "variant_attributes" not in payload:
+                payload["variant_attributes"] = {"v-1": {_VARIATION: ""}}
+                raw_text = json.dumps(payload)
+        except Exception:
+            pass
+        return ProviderTextResponse(raw_text=raw_text)
 
 
 def _profile(**overrides: object) -> ProfileSnapshot:
@@ -287,6 +296,8 @@ def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
     assert result.to_public() == {
         "attributes": {_MATERIAL: "Algodón", _FIT: "Regular"},
         "unfilled_attributes": {},
+        "variant_attributes": {},
+        "unfilled_variant_attributes": {"v-1": {_VARIATION: "insufficient_evidence"}},
         "hero_version_id": "hv-ready-2",
         "source_revision_id": "rev-2",
     }
@@ -309,15 +320,25 @@ def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
     assert context["output_template"] == {_MATERIAL: "", _FIT: ""}
     assert request.schema == {
         "type": "object",
-        "properties": {_MATERIAL: {"type": "string"}, _FIT: {"type": "string"}},
-        "required": [_MATERIAL, _FIT],
+        "properties": {
+            _MATERIAL: {"type": "string"}, _FIT: {"type": "string"},
+            "variant_attributes": {
+                "type": "object", "properties": {
+                    "v-1": {
+                        "type": "object", "properties": {_VARIATION: {"type": "string"}},
+                        "required": [_VARIATION], "additionalProperties": False,
+                    },
+                }, "required": ["v-1"], "additionalProperties": False,
+            },
+        },
+        "required": [_MATERIAL, _FIT, "variant_attributes"],
         "additionalProperties": False,
     }
     assert "逐项" in request.prompt and "图片可见特征" in request.prompt
     assert "逐字原样返回" in request.prompt and "语义近义映射" in request.prompt
-    # 必填 / 变体维度 / 价格类属性不进候选；账号与凭证不进入任何模型输入。
+    # 产品必填属性与账号凭证不进入产品候选；变体维度只进入逐变体上下文。
     serialized = json.dumps(context, ensure_ascii=False)
-    assert _REQUIRED not in serialized and _VARIATION not in serialized
+    assert _REQUIRED not in serialized and context["variant_attributes"][0]["attributes"][0]["attribute_id"] == _VARIATION
     assert "acct-ml-001" not in serialized and "cred-ml-primary" not in serialized
     assert "credential_ref" not in serialized and "config_profile" not in serialized
 
@@ -379,6 +400,100 @@ def test_missing_and_invalid_values_are_marked_without_swallowing_valid_items() 
     )
     assert direct.attributes == ((_MATERIAL, "Algodón"),)
     assert direct.unfilled_attributes == ((_FIT, "not_returned"),)
+
+
+def test_variant_attributes_use_one_real_ai_run_and_keep_values_per_variant() -> None:
+    attrs = (
+        CategoryAttribute(attribute_id=_MATERIAL),
+        CategoryAttribute(attribute_id=_FIT, domain=("Regular", "Slim")),
+        CategoryAttribute(attribute_id=_VARIATION, allow_variations=True, domain=("Rojo", "Azul")),
+    )
+    context = _snapshot(context={
+        "product": {"product_key": "calzas-rojas", "facts": []},
+        "variants": [
+            {"variant_key": "v-red", "image_id": _IMG_SHA, "dimensions": {"COLOR": "rojo"}},
+            {"variant_key": "v-blue", "image_id": _IMG_SHA, "dimensions": {"COLOR": "azul"}},
+        ],
+        "images": [{"position": 1, "image_id": _IMG_SHA, "variant_keys": ["v-red", "v-blue"]}],
+    })
+    harness = Harness(
+        raw_text=json.dumps({
+            _MATERIAL: "Algodón", _FIT: "Regular",
+            "variant_attributes": {
+                "v-red": {_VARIATION: "Rojo"},
+                "v-blue": {_VARIATION: "Azul"},
+            },
+        }),
+        catalog=FakeCatalog(attributes=attrs), inputs=FakeInputs(context),
+    )
+    result = harness.suggest()
+    assert result.variant_attributes == (
+        ("v-red", ((_VARIATION, "Rojo"),)),
+        ("v-blue", ((_VARIATION, "Azul"),)),
+    )
+    assert result.unfilled_variant_attributes == ()
+    request = harness.request()
+    assert request.schema["properties"]["variant_attributes"]["properties"]["v-red"]["required"] == [_VARIATION]
+    assert request.context["variant_output_template"] == {
+        "v-red": {_VARIATION: ""}, "v-blue": {_VARIATION: ""}}
+    assert len(harness.provider.calls) == 1
+
+
+def test_variant_invalid_domain_isolated_and_unknown_variant_or_field_rejected() -> None:
+    attrs = (
+        CategoryAttribute(attribute_id=_MATERIAL),
+        CategoryAttribute(attribute_id=_VARIATION, allow_variations=True, domain=("Rojo", "Azul")),
+    )
+    context = _snapshot(context={
+        "variants": [{"variant_key": "v-red", "image_id": _IMG_SHA}],
+    })
+    harness = Harness(
+        raw_text=json.dumps({
+            _MATERIAL: "Algodón",
+            "variant_attributes": {"v-red": {_VARIATION: "Verde"}},
+        }), catalog=FakeCatalog(attributes=attrs), inputs=FakeInputs(context),
+    )
+    result = harness.suggest()
+    assert result.variant_attributes == ()
+    assert result.unfilled_variant_attributes == (("v-red", ((_VARIATION, "invalid_suggestion"),)),)
+
+    unknown_variant = Harness(
+        raw_text=json.dumps({
+            _MATERIAL: "Algodón", "variant_attributes": {
+                "v-other": {_VARIATION: "Rojo"}, "v-red": {_VARIATION: "Rojo"},
+            },
+        }), catalog=FakeCatalog(attributes=attrs), inputs=FakeInputs(context),
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        unknown_variant.suggest()
+    assert exc.value.details.get("reason") == "unknown_variant"
+
+    unknown_field = Harness(
+        raw_text=json.dumps({
+            _MATERIAL: "Algodón", "variant_attributes": {
+                "v-red": {_VARIATION: "Rojo", "UNKNOWN": "x"},
+            },
+        }), catalog=FakeCatalog(attributes=attrs), inputs=FakeInputs(context),
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        unknown_field.suggest()
+    assert exc.value.details.get("reason") == "unknown_attribute"
+
+
+def test_variant_color_allows_evidence_based_custom_text() -> None:
+    attrs = (
+        CategoryAttribute(attribute_id=_MATERIAL),
+        CategoryAttribute(attribute_id="COLOR", allow_variations=True, domain=("Rojo", "Azul")),
+    )
+    context = _snapshot(context={"variants": [{"variant_key": "v-red", "image_id": _IMG_SHA}]})
+    harness = Harness(
+        raw_text=json.dumps({
+            _MATERIAL: "Algodón",
+            "variant_attributes": {"v-red": {"COLOR": "Rojo - guirnaldas"}},
+        }), catalog=FakeCatalog(attributes=attrs), inputs=FakeInputs(context),
+    )
+    result = harness.suggest()
+    assert result.variant_attributes == (("v-red", (("COLOR", "Rojo - guirnaldas"),)),)
 
 
 @pytest.mark.parametrize(
