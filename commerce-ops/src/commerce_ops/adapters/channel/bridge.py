@@ -146,6 +146,7 @@ def _rebuild_account_check_result(doc: Mapping[str, Any]) -> AccountCheckResult:
         authorized=doc.get("authorized", True),
         credential_expires_at=_iso_to_aware(doc.get("credential_expires_at")),
         message=doc.get("message"),
+        publishing_model=doc.get("publishing_model"),
     )
 
 

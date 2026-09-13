@@ -409,6 +409,12 @@ def _verify_sendable_create(document: Mapping[str, Any]) -> None:
     currency = document.get("currency_id")
     if currency is not None and currency != _CURRENCY_ID:
         raise _invalid_state("currency_id", "unsupported_currency", "currency must be CLP")
+    family_name = document.get("family_name")
+    if family_name is not None:
+        if not isinstance(family_name, str) or not family_name.strip():
+            raise _invalid_state("family_name", "attribute_invalid", "family_name must be non-empty")
+        if "title" in document or document.get("variations"):
+            raise _invalid_state("family_name", "attribute_invalid", "family_name cannot coexist with title or variations")
     title = document.get("title")
     if isinstance(title, str) and len(title) > _MAX_ITEM_TITLE_LENGTH:
         raise _invalid_state(
@@ -898,12 +904,18 @@ def _compose_single_item(
         )
     pictures = _pictures_for_sku(picture_mapping, internal_sku)
     attributes = _attribute_entries(plan.content.attributes)
+    user_product = plan.account_config_snapshot.get("publishing_model") == "user_product"
+    if user_product:
+        variant_values = plan.content.variation_attributes.get(internal_sku, {})
+        merged: dict[str, str] = {entry["id"]: entry["value_name"] for entry in attributes}
+        for attr_id, value in variant_values.items():
+            merged[attr_id] = value
+        attributes = [{"id": key, "value_name": value} for key, value in sorted(merged.items())]
     attributes = _build_seller_sku_attributes(
         attributes, seller_sku_value=member.seller_sku or member.internal_sku
     )
-    return {
+    document = {
         "category_id": plan.content.category_id,
-        "title": plan.content.title,
         "listing_type_id": _require_listing_type(plan),
         "currency_id": _CURRENCY_ID,
         "condition": _CONDITION,
@@ -912,6 +924,8 @@ def _compose_single_item(
         "pictures": [{"id": picture} for picture in pictures],
         "attributes": attributes,
     }
+    document["family_name" if user_product else "title"] = plan.content.title
+    return document
 
 
 __all__ = [

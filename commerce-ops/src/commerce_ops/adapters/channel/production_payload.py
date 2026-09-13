@@ -381,7 +381,12 @@ class ProductionPlanPayloadComposer:
                 )
                 if inject_model:
                     document = _with_mercado_model(
-                        document, model_value=member.internal_sku
+                        document,
+                        model_value=(
+                            plan.product_key
+                            if plan.account_config_snapshot.get("publishing_model") == "user_product"
+                            else member.internal_sku
+                        ),
                     )
                 documents.append((member.internal_sku, document))
             return ComposedPlanPayloads.per_sku(documents)

@@ -211,6 +211,7 @@ def _success_docs() -> dict[str, dict[str, Any]]:
             "authorized": True,
             "credential_expires_at": _TS,
             "message": "credential is valid",
+            "publishing_model": None,
         },
         "search_categories": {
             "search_term": "zapatos",

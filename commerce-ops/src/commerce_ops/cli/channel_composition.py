@@ -651,11 +651,6 @@ def build_channel_api_services(
         )
 
         query = ChannelQueryService(store=runtime.channel_store)
-        commands = ChannelCommandService(
-            store=runtime.channel_store,
-            write_gate=runtime.maintenance_gate,
-        )
-
         # ---- 账号只读 reader（plan_checks / 媒体链共用） -------------------
         reader = _build_channel_account_reader(runtime)
 
@@ -665,6 +660,11 @@ def build_channel_api_services(
             reader=reader,
             real_adapters=real_adapters,
             clock_now=clock_now,
+        )
+        commands = ChannelCommandService(
+            store=runtime.channel_store,
+            write_gate=runtime.maintenance_gate,
+            account_check=read_services,
         )
 
         # ---- 确认前只读校验（同一 Adapter 注册表 + 真实售价/主图/库存） ----

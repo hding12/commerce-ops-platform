@@ -66,6 +66,7 @@ class AccountCheckResult:
     authorized: bool = True
     credential_expires_at: datetime | None = None
     message: str | None = None
+    publishing_model: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.ok, bool) or not isinstance(self.authorized, bool):
@@ -76,10 +77,13 @@ class AccountCheckResult:
             else None
         )
         message = clean_optional_free_text(self.message, field="message", max_length=500)
+        if self.publishing_model not in (None, "legacy", "user_product"):
+            raise _invalid("publishing_model", "invalid_value", "publishing_model is invalid")
         object.__setattr__(self, "ok", self.ok)
         object.__setattr__(self, "authorized", self.authorized)
         object.__setattr__(self, "credential_expires_at", expires_at)
         object.__setattr__(self, "message", message)
+        object.__setattr__(self, "publishing_model", self.publishing_model)
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -89,6 +93,7 @@ class AccountCheckResult:
                 to_iso8601(self.credential_expires_at) if self.credential_expires_at else None
             ),
             "message": self.message,
+            "publishing_model": self.publishing_model,
         }
 
 

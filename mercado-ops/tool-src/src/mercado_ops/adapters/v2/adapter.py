@@ -185,10 +185,16 @@ class MercadoChannelAdapter:
                 method="GET",
                 endpoint="users/me",
             )
+        tags = user.get("tags")
+        publishing_model = None
+        if isinstance(tags, list):
+            if all(isinstance(tag, str) for tag in tags):
+                publishing_model = "user_product" if "user_product_seller" in tags else "legacy"
         return AccountCheckResult(
             ok=True,
             authorized=True,
             message="credential is valid",
+            publishing_model=publishing_model,
         )
 
     # ------------------------------------------------------------------

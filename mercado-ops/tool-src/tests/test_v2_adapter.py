@@ -421,6 +421,18 @@ class TestSanitizeAndErrors:
 
 
 class TestCheckAccount:
+    @pytest.mark.parametrize(
+        ("tags", "expected"),
+        [(["user_product_seller"], "user_product"), ([], "legacy"), (None, None), ([1], None)],
+    )
+    def test_publishing_model_is_derived_only_from_explicit_tags(self, tags: Any, expected: str | None) -> None:
+        user = dict(USERS_ME)
+        if tags is not None:
+            user["tags"] = tags
+        transport = make_transport(responses=[(200, {"content-type": "application/json"}, user)])
+        result = make_adapter(transport).check_account(FakeAccount())
+        assert result.publishing_model == expected
+
     def test_success(self) -> None:
         transport = make_transport(responses=[(200, {"content-type": "application/json"}, USERS_ME)])
         adapter = make_adapter(transport)

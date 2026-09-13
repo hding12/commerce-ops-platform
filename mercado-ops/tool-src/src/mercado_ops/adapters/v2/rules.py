@@ -645,6 +645,12 @@ def check_item_payload(
                 )
             )
 
+    family_name = payload_doc.get("family_name")
+    if family_name is not None:
+        if not isinstance(family_name, str) or not family_name.strip():
+            findings.append(finding_fail("family_name_invalid", "family_name must be non-empty"))
+        if "title" in payload_doc or payload_doc.get("variations"):
+            findings.append(finding_fail("family_name_conflict", "family_name cannot coexist with title or variations"))
     variations = payload_doc.get("variations")
     if variations is None:
         variations = []

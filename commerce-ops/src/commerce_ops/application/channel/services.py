@@ -57,6 +57,7 @@ from commerce_ops.application.channel._common import (
     clean_required_free_text,
 )
 from commerce_ops.application.channel.accounts import ChannelAccount
+from commerce_ops.application.channel.adapter import AccountCheckResult
 from commerce_ops.application.channel.jobs import Job, JobStatus
 from commerce_ops.application.channel.listings import ChannelListing, ListingMember
 from commerce_ops.application.channel.operations import (
@@ -111,6 +112,12 @@ __all__ = [
     "ChannelQueryService",
     "ChannelCommandService",
 ]
+
+
+class AccountCheckPort(Protocol):
+    """可选的账号能力探测窄依赖；旧调用方不注入时保持兼容。"""
+
+    def check(self, account: ChannelAccount) -> AccountCheckResult: ...
 
 
 # ---------------------------------------------------------------------------
@@ -924,13 +931,19 @@ class ChannelCommandService:
     UNKNOWN 只能显式只读对账。
     """
 
-    __slots__ = ("_store", "_write_gate")
+    __slots__ = ("_store", "_write_gate", "_account_check")
 
-    def __init__(self, *, store: ChannelStore, write_gate: ChannelWriteGate) -> None:
+    def __init__(
+        self, *, store: ChannelStore, write_gate: ChannelWriteGate,
+        account_check: "AccountCheckPort | None" = None,
+    ) -> None:
         _require_dependency(store, ChannelStore, "store")
         _require_dependency(write_gate, ChannelWriteGate, "write_gate")
         self._store = store
         self._write_gate = write_gate
+        if account_check is not None and not callable(getattr(account_check, "check", None)):
+            raise _invalid("account_check", "dependency_invalid", "account check is invalid")
+        self._account_check = account_check
 
     # ------------------------------------------------------------ 公共前置
 
@@ -1030,6 +1043,28 @@ class ChannelCommandService:
             if account_config_snapshot is None
             else dict(account_config_snapshot)
         )
+        if self._account_check is not None and account.channel.value == "mercado_libre":
+            try:
+                check = self._account_check.check(account)
+            except Exception as exc:  # noqa: BLE001 - capability probe is fail-closed
+                raise InvalidArgumentError(
+                    "the channel account capability could not be checked",
+                    details={"field": "account", "reason": "account_check_failed"},
+                ) from exc
+            if not isinstance(check, AccountCheckResult) or not check.ok or not check.authorized:
+                raise InvalidArgumentError(
+                    "the channel account is not ready for a new plan",
+                    details={"field": "account", "reason": "account_check_failed"},
+                )
+            model = check.publishing_model
+            if model not in ("legacy", "user_product"):
+                raise InvalidArgumentError(
+                    "the channel publishing model could not be determined",
+                    details={"field": "publishing_model", "reason": "account_check_failed"},
+                )
+            snapshot["publishing_model"] = model
+            if model == "user_product":
+                listing_mode = ListingMode.ONE_LISTING_PER_SKU.value
         draft = create_plan_draft(
             context,
             plan_id=plan_id,
@@ -1183,6 +1218,19 @@ class ChannelCommandService:
             payload_document=payload_document,
             payloads=payloads,
         )
+        if plan.account_config_snapshot.get("publishing_model") == "user_product":
+            for entry in entries:
+                document = entry.document
+                if (
+                    not isinstance(document, Mapping)
+                    or not isinstance(document.get("family_name"), str)
+                    or "title" in document
+                    or document.get("variations")
+                ):
+                    raise InvalidArgumentError(
+                        "user product plans require family_name single-item payloads",
+                        details={"field": "payloads", "reason": "publishing_model_conflict"},
+                    )
         # 整组 → 确定性 canonical 计划冻结清单（幂等/hash 锚点；单 Listing 时即
         # 该 Listing 文档本身，保持既有冻结 hash 语义）。
         manifest_document = compose_plan_freeze_document(entries)
