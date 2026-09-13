@@ -362,6 +362,24 @@ def _enable_writes(runtime: object, *, event_id: str = "evt-e2e-0001") -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def isolated_service_group(monkeypatch):
+    """假凭证使用当前用户私有矩阵，与宿主机是否部署平台无关。
+
+    服务组解析器专项测试在测试内覆盖此 fixture，仍验证生产矩阵。
+    """
+    import grp
+
+    original = grp.getgrnam
+
+    def lookup(name):
+        if name == "commerce-ops":
+            raise KeyError(name)
+        return original(name)
+
+    monkeypatch.setattr(grp, "getgrnam", lookup)
+
+
 def seed_fake_credential(secrets_root: str, *, ref: str = CREDENTIAL_REF) -> None:
     """在临时 secrets 根写入合成 AI 凭证（测试例外；不触真实 secrets）。"""
     import os

@@ -1125,10 +1125,17 @@ def _write_valid_release(release: Path) -> Path:
 
 
 def _run_install(rt: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """以受控 PATH/HOME 运行 install.sh（不继承系统 commerce-ops 等环境）。"""
+    """在临时脚本副本中隔离固定安装路径，避免发现宿主机正式 CLI。"""
+    script = rt / "install.sh"
+    source = INSTALL_SH.read_text(encoding="utf-8")
+    default = 'readonly RELEASE_BIN_DEFAULT="/opt/commerce-ops/venv/bin/commerce-ops"'
+    assert source.count(default) == 1
+    script.write_text(source.replace(
+        default, f'readonly RELEASE_BIN_DEFAULT="{rt}/absent/venv/bin/commerce-ops"'
+    ), encoding="utf-8")
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(rt)}
     return subprocess.run(
-        ["/bin/bash", str(INSTALL_SH), *args],
+        ["/bin/bash", str(script), *args],
         capture_output=True,
         text=True,
         env=env,
