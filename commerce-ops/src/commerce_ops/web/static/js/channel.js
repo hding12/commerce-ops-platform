@@ -9,7 +9,7 @@
  *         一次实时渠道查询；query 与 snapshot 独立返回）
  *       · POST /api/v1/channel/prices                     设置渠道售价（pricing.write）
  *       · GET  /api/v1/channel/categories/search          官方类目候选（只读，渠道实时）
- *       · POST /api/v1/channel/ai/suggestions             AI 类目搜索词建议（仅
+ *       · POST /api/v1/channel/ai/suggestions             VLM 类目搜索词建议（仅
  *         kind=category_search_term；Editor+ / ai.invoke；只产生建议文本，绝不产生
  *         正式 category_id / 标题 / 描述 / 价格 / 数量）
  *       · GET/POST/PATCH /api/v1/channel/plans[…]/actions 草稿与确认动作
@@ -84,8 +84,8 @@
  *        // 非真值属性始终按商品级属性填写（S7-01x 向导据此区分商品级/变体属性）
  *   POST /api/v1/channel/ai/suggestions {kind:"category_search_term",
  *        channel_account_key, current?} → {data:{"suggestions":[str]}}
- *        // AI 只辅助类目搜索词；标题/描述等发布内容来自正式商品数据与用户编辑，
- *        // 不经 AI（V2/Codex 冻结决策），AI 也不产生价格/数量/发布决定。
+ *        // VLM 只辅助类目搜索词；标题/描述等发布内容来自正式商品数据与用户编辑，
+ *        // 不经 VLM（V2/Codex 冻结决策），VLM 也不产生价格/数量/发布决定。
  *
  *   GET    /api/v1/channel/plans/{plan_id} → {data:{"plan": ListingPlan 公开字段…,
  *        "media_preparation": 安全状态|null}}  // S7-01o：草稿非 stale/已确认窗口内
@@ -107,7 +107,7 @@
  *   PATCH  /api/v1/channel/plans/{plan_id}（草稿字段子集）→ {data:{"plan":…}}
  *        // S7-01x：内容模型接受 variation_attributes（每 SKU 变体属性值；只引用已选
  *        // 成员 SKU）。变体维度事实来自官方 Schema 的 allow_variations=true，向导
- *        // 不自动选择维度、不从 variant_key/规格名猜测值、不调用 AI、不改价格/库存。
+ *        // 不自动选择维度、不从 variant_key/规格名猜测值、不调用 VLM、不改价格/库存。
  *   POST   /api/v1/channel/plans/{plan_id}/actions
  *        {"action":"confirm"} → {data:{"plan":…,"submission":…,"job":…}}
  *        {"action":"cancel","reason":str} → {data:{"plan":…}}
@@ -130,8 +130,8 @@
  *       · Viewer 不渲染发布控件；Editor 可编辑草稿与售价但不可发布/重提；仅
  *         Publisher/Admin 显示确认发布/重提/取消（后端 Capability 仍为权威）。
  *   - 角色/能力取自 base.html meta（app-can-write / app-can-publish / app-role）；
- *     AI 只辅助类目搜索词（kind=category_search_term）且建议只可被用户采纳；标题/描述
- *     等发布内容来自正式商品数据与用户编辑，不经 AI；正式 category_id / 价格 / 数量 /
+ *     VLM 只辅助类目搜索词（kind=category_search_term）且建议只可被用户采纳；标题/描述
+ *     等发布内容来自正式商品数据与用户编辑，不经 VLM；正式 category_id / 价格 / 数量 /
  *     发布决定一律由用户决定。
  *   - 写请求串行单飞、带每次用户意图唯一 Idempotency-Key 与 X-CSRF-Token；提交中明确
  *     提示并禁用按钮，防重复提交；不展示 secret 或原始响应（错误只走白名单中文映射 +
@@ -600,7 +600,7 @@ export function accountCheckInfo(check) {
   };
 }
 
-//: AI 建议种类白名单（Codex 冻结决策：渠道层 AI 只辅助类目搜索词，不得辅助
+//: VLM 建议种类白名单（Codex 冻结决策：渠道层 VLM 只辅助类目搜索词，不得辅助
 //: 标题/描述等发布内容，也不产生 category_id / 数值）。
 export const AI_SUGGESTION_KINDS = Object.freeze([
   "category_search_term",
@@ -642,7 +642,7 @@ export function priceSetBody({ channel_account_key, internal_sku, amount, note }
   return body;
 }
 
-/** 计划草稿写请求体：只携带用户决定字段（AI 不参与数值/决定）。
+/** 计划草稿写请求体：只携带用户决定字段（VLM 不参与数值/决定）。
  *
  * S7-01x：content.variation_attributes（每 SKU 变体属性值）与 members 一起归一化：
  * 只保留已选成员 SKU；值 trim 后必须非空、无控制字符、≤2000 字符；同一计划全部成员
@@ -798,7 +798,7 @@ export function variationValueKind(attr) {
 /* ---------------------------------------------------------------------------
  * 渠道内容确定性预填（S7 内容预填）：商品事实 → 渠道属性
  *
- * 纪律：只用确定性的商品事实与官方 Schema/值域映射；不调用 AI、不猜测、不派生
+ * 纪律：只用确定性的商品事实与官方 Schema/值域映射；不调用 VLM、不猜测、不派生
  * 渠道专属值。未知/无依据一律留空（“待补充”），绝不伪造。
  * ------------------------------------------------------------------------- */
 
@@ -985,7 +985,7 @@ export function attributeShortLabel(attributeId) {
  * 返回 ``{source, single, values:[{internal_sku, model}]}``：``single`` 为合并 Listing
  * 语义下的唯一 MODEL；``values`` 为逐 Listing 期望值。独立 Listing 的每 SKU 值必须
  * 落到各自 Listing，商品级 attributes 不能承载（写入侧由后端 payload compositor 负责；
- * 见交付说明中的缺口）。本函数不调用 AI、不猜值。
+ * 见交付说明中的缺口）。本函数不调用 VLM、不猜值。
  */
 export function channelModelPlan({ mode, productKey, members, facts } = {}) {
   const modelFact = productFactValue(facts, "model");
@@ -2639,7 +2639,7 @@ async function initPlanPage() {
     if (step === 4) paintStep4();
     if (step === 2) {
       ensureContentPainted();
-      // AI 建议在后台运行，不阻塞导航或人工填写。
+      // VLM 建议在后台运行，不阻塞导航或人工填写。
       if (state.categorySchema.length > 0) void requestOptionalAttributes();
     }
     paintSteps();
@@ -2768,7 +2768,7 @@ async function initPlanPage() {
     }
     // 描述：商品事实 descripcion/descripcion_factual/description 优先（若后端提供；
     // Python 投影已把换行/制表归一为普通空格）；否则用商品名 + 规格的确定性拼装
-    // （与既有行为一致，不调用 AI）。
+    // （与既有行为一致，不调用 VLM）。
     const factDescription = typeof facts.descripcion === "string" ? facts.descripcion
       : (typeof facts.descripcion_factual === "string" ? facts.descripcion_factual
         : (typeof facts.description === "string" ? facts.description : ""));
@@ -2919,7 +2919,7 @@ async function initPlanPage() {
       setNotice("");
       const hint = $("step-1-target");
       hint.textContent = `目标：${channelZh(account.channel)} 账号 ${account.channel_account_key} · 商品 ${productKey} · 来源 Revision ${state.targetRevision || "（未知）"}`;
-      // 进入渠道页时让现有 AI 类目建议自动跑一次；失败只降级为可手工搜索，
+      // 进入渠道页时让现有 VLM 类目建议自动跑一次；失败只降级为可手工搜索，
       // 不阻断草稿编辑或后续确认。
       if (!state.planView) await requestAiSuggestion({ auto: true });
     } catch (err) {
@@ -3791,7 +3791,7 @@ async function initPlanPage() {
     setTimeout(() => { $("plan-job-refresh").disabled = false; }, 800);
   });
 
-  // ----- 类目候选 / 属性 / AI 建议 -----
+  // ----- 类目候选 / 属性 / VLM 建议 -----
   async function searchCategories() {
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
     if (!accountKey) { setNotice("请先在第 1 步选择发布账号。", "editor"); return; }
@@ -3853,7 +3853,7 @@ async function initPlanPage() {
 
   //: 商品事实 + 官方 Schema → 属性预填（确定性；人工值不被覆盖）。
   //: 事实来源：workspace 的商品事实投影（product_facts/facts/fields，若后端提供）
-  //: 与变体规格（color/size）；未知事实一律留空（“待补充”），不调用 AI、不猜值。
+  //: 与变体规格（color/size）；未知事实一律留空（“待补充”），不调用 VLM、不猜值。
   function autoFillAttributesFromProduct() {
     if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) return;
     const facts = Object.assign({}, productFactsOf(state.workspace));
@@ -3900,13 +3900,13 @@ async function initPlanPage() {
   //: 来源提示文本（未知来源 → 待补充；不伪造）。
   function attributeSourceText(id) {
     const token = state.attributeSources[id];
-    return `来源：${token === "ai" ? "AI 建议" : (ATTRIBUTE_SOURCE_ZH[token] || ATTRIBUTE_SOURCE_ZH.missing)}`;
+    return `来源：${token === "ai" ? "VLM 建议" : (ATTRIBUTE_SOURCE_ZH[token] || ATTRIBUTE_SOURCE_ZH.missing)}`;
   }
 
   const OPTIONAL_UNFILLED_ZH = Object.freeze({
-    insufficient_evidence: "AI 暂无法判断，请补充信息或手动填写",
-    not_returned: "AI 未返回建议，可重试或手动填写",
-    invalid_suggestion: "AI 建议不符合官方要求，请手动填写",
+    insufficient_evidence: "VLM 暂无法判断，请补充信息或手动填写",
+    not_returned: "VLM 未返回建议，可重试或手动填写",
+    invalid_suggestion: "VLM 建议不符合官方要求，请手动填写",
   });
 
   function optionalUnfilledReason(id) {
@@ -3915,8 +3915,8 @@ async function initPlanPage() {
 
   function optionalAiSummaryText() {
     const pending = Object.keys(state.optionalAi.unfilled || {}).length;
-    if (pending > 0) return `AI 已填 ${state.optionalAi.filled || 0} 项，待补 ${pending} 项（请复核）`;
-    return state.optionalAi.filled > 0 ? `AI 已填 ${state.optionalAi.filled} 项可选属性（请复核）` : "AI 未找到可补全的可选属性。";
+    if (pending > 0) return `VLM 已填 ${state.optionalAi.filled || 0} 项，待补 ${pending} 项（请复核）`;
+    return state.optionalAi.filled > 0 ? `VLM 已填 ${state.optionalAi.filled} 项可选属性（请复核）` : "VLM 未找到可补全的可选属性。";
   }
 
   //: 一个商品级属性的输入控件（官方值域存在 → 只能选官方值；无值域 → 自由文本）。
@@ -3979,7 +3979,7 @@ async function initPlanPage() {
     const aiText = state.optionalAi.status === "loading" ? "正在分析商品图片并填充可选属性，请等待"
       : state.optionalAi.status === "success" ? optionalAiSummaryText()
       : state.optionalAi.status === "error" ? (state.optionalAi.error || "识别失败，可手动重试。")
-      : "可选属性可由 AI 建议补全，也可手动填写。";
+      : "可选属性可由 VLM 建议补全，也可手动填写。";
     aiStatus.append(el("span", { class: "optional-ai-status-text", text: aiText }));
     if (state.optionalAi.status === "error" || state.optionalAi.status === "success") {
       aiStatus.append(button("重试", "button-ghost optional-ai-retry", () => requestOptionalAttributes({ manual: true })));
@@ -4125,10 +4125,10 @@ async function initPlanPage() {
         hero_version_unavailable: "主图版本不可用，请重新选择 READY 主图后重试。",
         hero_binding_missing: "主图绑定不完整，请重新选择主图后重试。",
         revision_drift: "商品 Revision 已变化，请刷新商品上下文后重试。",
-        provider_unavailable: "AI 服务暂不可用，请稍后手动重试。",
+        provider_unavailable: "VLM 服务暂不可用，请稍后手动重试。",
       }[code];
       state.optionalAi = { status: "error", context, request: requestId, attempted: true,
-        error: reason || "AI 可选属性识别失败，可手动填写。" };
+        error: reason || "VLM 可选属性识别失败，可手动填写。" };
       paintCategoryAttributes($("category-attributes"));
       paintSteps();
       return false;
@@ -4146,7 +4146,7 @@ async function initPlanPage() {
 
   //: 绘制“变体属性（每 SKU 值）”区：官方 allow_variations 属性的「作为变体维度」选择 +
   //: 选中维度后按成员 SKU 逐行填写的表格（domain → 只能选官方西语值；否则自由西语文本）。
-  //: 不自动选择维度、不从 variant_key/颜色名/尺码名猜测值、不调用 AI、不改价格/库存。
+  //: 不自动选择维度、不从 variant_key/颜色名/尺码名猜测值、不调用 VLM、不改价格/库存。
   function paintVariationPanel() {
     const host = $("plan-variation-block");
     if (!host) return;
@@ -4162,7 +4162,7 @@ async function initPlanPage() {
       host.append(el("p", { class: "hint muted", text: "该类目没有可作变体维度的官方属性（allow_variations=false）：全部属性按商品级填写。" }));
       return;
     }
-    host.append(el("p", { class: "hint muted", text: "官方允许作为变体维度的属性（allow_variations=true）可勾选「作为变体维度」：勾选后该属性不再作为商品级属性填写，而按每个成员 SKU 分别填写西语值。变体维度集合对所有 SKU 必须一致，每个维度每个 SKU 均必填；除 COLOR 外，有值域时选择官方西语值；COLOR 支持自定义西语名称。新建计划默认全选，AI 按图片与款式填写；COLOR 可自定义且每个 SKU 必须不同。" }));
+    host.append(el("p", { class: "hint muted", text: "官方允许作为变体维度的属性（allow_variations=true）可勾选「作为变体维度」：勾选后该属性不再作为商品级属性填写，而按每个成员 SKU 分别填写西语值。变体维度集合对所有 SKU 必须一致，每个维度每个 SKU 均必填；除 COLOR 外，有值域时选择官方西语值；COLOR 支持自定义西语名称。新建计划默认全选，VLM 按图片与款式填写；COLOR 可自定义且每个 SKU 必须不同。" }));
     if (state.selected.length === 0) {
       host.append(el("p", { class: "state-line muted", text: "请先在「SKU 组合（成员）」勾选至少一个 SKU，再选择变体维度并逐 SKU 填写。" }));
       return;
@@ -4517,11 +4517,11 @@ async function initPlanPage() {
     const host = $("ai-suggestion-host");
     host.hidden = false;
     clearNode(host);
-    host.append(el("p", { class: "ai-suggestion-title", text: "AI 类目搜索词建议（仅供采纳；不代填正式类目）" }));
+    host.append(el("p", { class: "ai-suggestion-title", text: "VLM 类目搜索词建议（仅供采纳；不代填正式类目）" }));
     host.append(el("p", { class: "state-line muted", text: "正在请求类目搜索词建议…" }));
     try {
       const payload = await apiFetch(CHANNEL_API.aiSuggestions(), { method: "POST", body });
-      const data = requireObject(payload, "AI 建议");
+      const data = requireObject(payload, "VLM 建议");
       const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
       clearNode(host);
       if (suggestions.length === 0) {
@@ -4536,16 +4536,16 @@ async function initPlanPage() {
         ]);
         host.append(row);
       }
-      host.append(el("p", { class: "ai-note", text: "AI 已生成类目搜索词；正式类目 ID 仍从官方候选确认，价格/数量与发布决定由你确认。" }));
+      host.append(el("p", { class: "ai-note", text: "VLM 已生成类目搜索词；正式类目 ID 仍从官方候选确认，价格/数量与发布决定由你确认。" }));
       if (auto) {
         applySuggestion(suggestions[0]);
         await searchCategories();
       }
       return true;
     } catch (err) {
-      alertError(alertNode, (err && err.message) || "AI 建议请求失败");
+      alertError(alertNode, (err && err.message) || "VLM 建议请求失败");
       clearNode(host);
-      // 自动填充路径允许回退到商品名称直搜，避免 AI 暂时不可用时卡死向导。
+      // 自动填充路径允许回退到商品名称直搜，避免 VLM 暂时不可用时卡死向导。
       if (auto) {
         try { await searchCategories(); } catch { /* 固定错误已由 searchCategories 处理 */ }
       }

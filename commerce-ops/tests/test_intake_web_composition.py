@@ -5,9 +5,9 @@
 - 覆盖 S3-04D3 组合合同：services 缺省 → Intake 页面/API 整组关闭（既有 Web
   行为不变）；services 存在 → 页面与 API **同时**注册可达；scheduler 只能随
   services 使用，非法组合在 create_app 构造期 fail-closed；默认进程内线程调度器
-  只在真实 AI start 后创建线程。
+  只在真实 VLM start 后创建线程。
 - 端到端主链路使用合成 fixture（``tests/support/intake_browser_fixture.py``）：
-  内存 Session / 合成媒体 / 脚本化 fake AI / 固定合成准备与 Apply 执行器 ——
+  内存 Session / 合成媒体 / 脚本化 fake VLM / 固定合成准备与 Apply 执行器 ——
   **不读取正式数据根、真实凭证、真实媒体，不连接生产模型**。
 - 校验 Web 侧同时注册的页面 GET 与 API 同时可达、静态 JS 可达、Viewer 只读与
   写拒绝、既有 create_app 无注入兼容与零副作用。
@@ -192,7 +192,7 @@ def test_intake_services_registers_pages_and_api_together() -> None:
         session_id = body["data"]["session_id"]
 
         # API 其余端点在同一 app 上可达：
-        # AI start / validate / apply 对合法会话返回业务响应而非 404。
+        # VLM start / validate / apply 对合法会话返回业务响应而非 404。
         started = _post_json(
             client,
             f"/api/v1/intake/sessions/{session_id}/ai-runs",
@@ -589,7 +589,7 @@ def test_viewer_read_only_and_write_rejected_through_composed_app() -> None:
             "viewer-apply",
         )["reason"] == "product_write_required"
 
-    # Viewer 写拒绝零写副作用（无 create / save / 校验 / AI / Apply 调用）。
+    # Viewer 写拒绝零写副作用（无 create / save / 校验 / VLM / Apply 调用）。
     assert (
         composition.repo.creates,
         composition.repo.saves,
@@ -669,7 +669,7 @@ def test_create_app_side_effect_free_even_with_intake(monkeypatch: Any, tmp_path
 
 
 def test_default_thread_scheduler_starts_thread_only_after_ai_start() -> None:
-    """默认调度器（``InProcessAiBackgroundScheduler``）在实际 AI start 前零线程。"""
+    """默认调度器（``InProcessAiBackgroundScheduler``）在实际 VLM start 前零线程。"""
     app, composition = _fixture_app(inline=False)
     bob = "bob"
     with client_for(app, bob) as client:

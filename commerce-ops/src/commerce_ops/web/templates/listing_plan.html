@@ -124,7 +124,7 @@
         <header class="panel-head">
           <h2 id="step-2-title">第 2 步 · 发布内容</h2>
           <p class="panel-desc muted">入库商品会自动带入商品事实：标题/描述初稿与可映射的渠道属性
-            （品牌/型号/材质/尺寸，按语义别名匹配）。可选属性会结合商品字段、全部变体主图与描述由 AI 补全；运行期间请等待，完成后复核。
+            （品牌/型号/材质/尺寸，按语义别名匹配）。可选属性会结合商品字段、全部变体主图与描述由 VLM 补全；运行期间请等待，完成后复核。
             缺省品牌为 Genérica（按官方值域重音不敏感匹配）；型号优先用商品已有型号，否则合并
             Listing 用商品编码、独立 Listing 用各自 SKU 编码。属性会标注来源（商品库/默认品牌/
             商品编码/SKU 编码/人工修改/待补充），你显式修改后系统不再覆盖。正式类目和数值仍由你
@@ -195,12 +195,12 @@
               <input id="category-search-input" type="text" autocomplete="off" maxlength="200"
                      aria-describedby="category-search-hint" />
               <p id="category-search-hint" class="hint muted">输入关键词后从渠道官方候选中选择；
-                AI 只辅助类目搜索词，不直接填写正式类目 ID，也不参与标题/描述等发布内容。</p>
+                VLM 只辅助类目搜索词，不直接填写正式类目 ID，也不参与标题/描述等发布内容。</p>
             </div>
             <div class="button-row button-row-nowrap">
               <button id="category-search-btn" class="button button-ghost" type="button">搜索类目</button>
               <button id="category-ai-suggest" class="button button-ghost" type="button"
-                      data-ai-role="1">AI 建议搜索词</button>
+                      data-ai-role="1">VLM 建议搜索词</button>
             </div>
           </div>
           <div id="ai-suggestion-host" class="ai-suggestion" aria-live="polite" hidden></div>
@@ -217,18 +217,18 @@
         </div>
 
         <div class="block">
-          <h3 class="block-title">标题与描述（原语言 es-CL；入库 AI 草稿自动带入）</h3>
+          <h3 class="block-title">标题与描述（原语言 es-CL；入库 VLM 草稿自动带入）</h3>
           <div class="field-group">
             <label class="field-label" for="plan-title-input">标题</label>
             <input id="plan-title-input" type="text" autocomplete="off" maxlength="500"
                    aria-describedby="plan-title-hint" />
-            <p id="plan-title-hint" class="hint muted">优先使用入库 AI 草稿/正式商品字段；本页不通过 AI 再次生成，你可直接修改后确认。</p>
+            <p id="plan-title-hint" class="hint muted">优先使用入库 VLM 草稿/正式商品字段；本页不通过 VLM 再次生成，你可直接修改后确认。</p>
           </div>
           <div class="field-group">
             <label class="field-label" for="plan-description-input">描述</label>
             <textarea id="plan-description-input" rows="6" maxlength="20000"
                       aria-describedby="plan-desc-hint"></textarea>
-            <p id="plan-desc-hint" class="hint muted">优先使用入库 AI 草稿并补齐 SKU 规格；你可直接修改后确认。</p>
+            <p id="plan-desc-hint" class="hint muted">优先使用入库 VLM 草稿并补齐 SKU 规格；你可直接修改后确认。</p>
           </div>
         </div>
       </section>
@@ -238,7 +238,7 @@
         <header class="panel-head">
           <h2 id="step-3-title">第 3 步 · 售价与库存</h2>
           <p class="panel-desc muted">每个成员 SKU 填写售价（CLP 正整数）、发布数量与每件组数
-            （units_per_sale）。数值只来自你的显式输入与本地正式数据；AI 不填任何价格、数量或库存。
+            （units_per_sale）。数值只来自你的显式输入与本地正式数据；VLM 不填任何价格、数量或库存。
             售价默认取自本地渠道售价（可修改，本次只作为计划内的发布售价）。</p>
         </header>
         <table class="data-table">

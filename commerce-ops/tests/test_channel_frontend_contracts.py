@@ -14,7 +14,7 @@
 - Node 驱动 channel.js 纯函数（无 Node 时跳过）：状态中文映射与回退、tone、角色
   动作集合（Viewer 只读 / UNKNOWN 只对账不重发 / BLOCKED 重新检查）、待处理派生、
   本地统计、CLP 正整数校验与格式化、写请求体只含用户决定字段（无内部 ID/价格推导/
-  类目决定）、AI 建议种类白名单、观测值中文标签、Job 状态行（含 FAILED/UNKNOWN
+  类目决定）、VLM 建议种类白名单、观测值中文标签、Job 状态行（含 FAILED/UNKNOWN
   解释）、SKU 选项派生。
 - 源码级检查：不使用 innerHTML / 外链 / 顶层 DOM 副作用；错误只走白名单中文映射。
 - 只使用合成数据；不读取正式数据根 / workspace / state / secrets / 日志 / 媒体 /
@@ -931,7 +931,7 @@ def test_channel_js_plan_save_normalizes_through_plan_draft_body() -> None:
 
 
 def test_plan_wizard_no_ai_for_title_or_description() -> None:
-    """Codex 冻结决策：AI 只辅助类目搜索词；标题/描述不提供任何 AI 触发。"""
+    """Codex 冻结决策：VLM 只辅助类目搜索词；标题/描述不提供任何 VLM 触发。"""
     app = build_app()
     for user in ("bob", "peter"):
         with client_for(app, user) as client:
@@ -939,25 +939,25 @@ def test_plan_wizard_no_ai_for_title_or_description() -> None:
                 text = client.get(url).text
                 assert 'id="content-ai-title"' not in text
                 assert 'id="content-ai-description"' not in text
-                assert "AI 建议标题" not in text
-                assert "AI 建议描述" not in text
-                # 仅剩类目搜索词的 AI 入口与明确的「不通过 AI」说明
+                assert "VLM 建议标题" not in text
+                assert "VLM 建议描述" not in text
+                # 仅剩类目搜索词的 VLM 入口与明确的「不通过 VLM」说明
                 assert 'id="category-ai-suggest"' in text
-                assert "AI 建议搜索词" in text
-                assert "不通过 AI" in text
+                assert "VLM 建议搜索词" in text
+                assert "不通过 VLM" in text
 
 
 def test_channel_js_ai_only_category_search_term() -> None:
-    """channel.js 源码级防回归：AI 请求只允许 category_search_term，无 title/description
-    的 AI 触发与处理分支。"""
+    """channel.js 源码级防回归：VLM 请求只允许 category_search_term，无 title/description
+    的 VLM 触发与处理分支。"""
     src = _src()
     for token in ('"content-ai-title"', '"content-ai-description"',
                   'kind === "title"', 'kind === "description"',
                   'requestAiSuggestion("title"', 'requestAiSuggestion("description"',
                   '"title", "plan-title-input"', '"description", "plan-description-input"'):
-        assert token not in src, f"channel.js 不应再包含 AI 辅助 title/description：{token}"
+        assert token not in src, f"channel.js 不应再包含 VLM 辅助 title/description：{token}"
     assert 'kind !== "category_search_term"' in src
-    assert "AI 只辅助类目搜索词" in src
+    assert "VLM 只辅助类目搜索词" in src
     assert 'addEventListener("click", requestAiSuggestion)' in src
 
 
@@ -1255,7 +1255,7 @@ def test_js_price_and_ai_bodies_strict(facts: dict[str, Any]) -> None:
     }
     assert facts["priceThrows"]["badAccount"] is True
     assert facts["priceThrows"]["badAmount"] is True
-    # Codex 冻结决策：AI 只辅助类目搜索词；title/description 等发布内容不通过 AI
+    # Codex 冻结决策：VLM 只辅助类目搜索词；title/description 等发布内容不通过 VLM
     assert facts["ai"]["bodyKeys"] == "channel_account_key,current,kind"
     assert facts["ai"]["throwsTitle"] is True
     assert facts["ai"]["throwsDescription"] is True
@@ -1322,7 +1322,7 @@ def test_js_variation_draft_body_strict_and_no_guess(facts: dict[str, Any]) -> N
 
     同一计划全部 SKU 必须使用完全相同的维度集合且每 SKU 每维度必填；拒绝未选成员
     SKU、控制字符、空值、非文本值与跨 SKU 不统一维度。写请求体只含用户决定字段
-    （无 AI/无 secret），变体值只能来自用户显式选择/填写（本测试不构造任何猜测源）。"""
+    （无 VLM/无 secret），变体值只能来自用户显式选择/填写（本测试不构造任何猜测源）。"""
     var = facts["variation"]
     throws = var["throws"]
     assert throws["incomplete"] is True     # 维度存在而某 SKU 未填

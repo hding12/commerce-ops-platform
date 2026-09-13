@@ -23,7 +23,7 @@
   {% if not can_write %}
   <div class="notice notice-readonly" role="note">
     <p><strong>只读查看</strong>：当前为「{{ role_label }}」角色，仅可查看资料、结构与审核状态；
-      无法上传、运行 AI、编辑或入库。隐藏按钮不代表授权。</p>
+      无法上传、运行 VLM、编辑或入库。隐藏按钮不代表授权。</p>
   </div>
   {% endif %}
 
@@ -75,10 +75,10 @@
       </section>
     </div>
 
-    {# ---- 右侧：AI 辅助生成（常驻固定主体区域） ---- #}
-    <aside class="ai-region" id="ai-region" aria-label="AI 辅助生成">
+    {# ---- 右侧：VLM 辅助生成（常驻固定主体区域） ---- #}
+    <aside class="ai-region" id="ai-region" aria-label="VLM 辅助生成">
       <div class="ai-head">
-        <h2 id="ai-title" class="h-card">AI 辅助生成</h2>
+        <h2 id="ai-title" class="h-card">VLM 辅助生成</h2>
         <span id="ai-role-badge" class="badge badge-neutral">待生成</span>
       </div>
 
@@ -89,7 +89,7 @@
         <label class="ai-ptype">分类方式
           <select id="ai-product-type"></select>
         </label>
-        <p id="ai-category-hint" class="hint muted">AI 会先从历史品类目录自动识别；无需在生成前手动选择正式类型。</p>
+        <p id="ai-category-hint" class="hint muted">VLM 会先从历史品类目录自动识别；无需在生成前手动选择正式类型。</p>
         <button id="ai-start" class="button button-primary" type="button" disabled>生成审核稿</button>
         <button id="ai-cancel" class="button button-ghost" type="button" hidden>取消生成</button>
       </div>
@@ -106,7 +106,7 @@
       </div>
 
       {% if not can_write %}
-      <p class="hint muted">当前为只读角色：不能启动或取消 AI 生成，可查看既有运行状态。</p>
+      <p class="hint muted">当前为只读角色：不能启动或取消 VLM 生成，可查看既有运行状态。</p>
       {% endif %}
     </aside>
   </div>

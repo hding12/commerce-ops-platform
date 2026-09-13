@@ -172,8 +172,8 @@ def test_intake_session_shell_zh_four_steps_and_ai_region() -> None:
         assert 'data-session-id="abc-123-4567"' in text
         assert "会话载入失败" not in text  # 无数据时是"正在载入…"，非伪造成功
         assert "正在载入会话资料" in text
-        # AI 常驻区域：不显示虚假百分比 / 不自动重试
-        assert "AI 辅助生成" in text
+        # VLM 常驻区域：不显示虚假百分比 / 不自动重试
+        assert "VLM 辅助生成" in text
         assert "生成审核稿" in text
         assert "取消生成" in text
         assert "不显示虚假" in text
@@ -191,8 +191,8 @@ def test_intake_session_page_viewer_readonly() -> None:
         text = page.text
         # 只读说明
         assert "只读查看" in text
-        assert "无法上传、运行 AI、编辑或入库" in text
-        # AI 动作区对只读角色隐藏（服务端收敛写控件）
+        assert "无法上传、运行 VLM、编辑或入库" in text
+        # VLM 动作区对只读角色隐藏（服务端收敛写控件）
         assert '<div id="ai-actions"' in text and "hidden" in text
         assert 'name="app-can-write" content=""' in text
 
@@ -204,7 +204,7 @@ def test_intake_session_page_editor_ai_actions_enabled() -> None:
         text = page.text
         assert "只读查看" not in text
         assert 'name="app-can-write" content="1"' in text
-        # AI 区带商品类型选择（AI start 需用户选择 product_type_key）
+        # VLM 区带商品类型选择（VLM start 需用户选择 product_type_key）
         assert 'id="ai-product-type"' in text
         assert 'id="ai-start"' in text
         assert 'id="ai-cancel"' in text
@@ -282,7 +282,7 @@ def test_intake_js_review_actions_only_whitelist() -> None:
         assert removed not in js, f"不应存在已删除动作：{removed}"
     # 状态版本读 data.version（不读 expected_version）
     assert 'pick(session, "version"' in js
-    # 非 review 写请求（AI start/cancel、validate、apply）用导出纯函数构造，杜绝用
+    # 非 review 写请求（VLM start/cancel、validate、apply）用导出纯函数构造，杜绝用
     # version 键直接拼装 body（D1 strict schema 会以 422 拒绝）
     for builder in (
         "aiStartBody",
@@ -304,7 +304,7 @@ def test_intake_js_review_actions_only_whitelist() -> None:
     # product_types 用 product_type_key/label_es；诊断读的是问题码而非正文
     assert "product_type_key" in js and "label_es" in js
     assert "category_catalog" in js
-    assert "AI 会先自动分类" in js
+    assert "VLM 会先自动分类" in js
     assert "AUTO_CATEGORY_KEY" in js
     # 变体媒体编辑：详情图为空时必须给出素材库添加入口，
     # 素材库卡片也提供直接的详情图按钮，避免用户只能依赖隐藏菜单。
@@ -424,7 +424,7 @@ const out = {
     { product_type_key: "shoes" },
     { product_type_key: "blank", label_es: "", adapter_version: "v9" },
   ]),
-  // AI 初始品类候选只读文案（label + machine token；无候选 → 空串）
+  // VLM 初始品类候选只读文案（label + machine token；无候选 → 空串）
   ptypeCandidateLabelKey: m.productTypeCandidateText("categoria_generica", "Categoría genérica"),
   ptypeCandidateKeyOnly: m.productTypeCandidateText("categoria_generica", null),
   ptypeCandidateBlankLabel: m.productTypeCandidateText("categoria_generica", "   "),
@@ -512,7 +512,7 @@ const out = {
     const sEd = m.dimensionEditorDefaults(m.asDimension(v.size));
     return { cText, sText, cEd, sEd };
   })(),
-  // 对象存在但 current:null：展示仍为不适用，且保留 AI 原建议来源（审计保留）
+  // 对象存在但 current:null：展示仍为不适用，且保留 VLM 原建议来源（审计保留）
   currentNullObject: (() => {
     const v = {
       variant_id: "va-1", review_name: "R",
@@ -577,7 +577,7 @@ def test_intake_js_review_request_bodies(tmp_path: Path) -> None:
 
 
 def test_intake_js_non_review_writes_use_expected_version(tmp_path: Path) -> None:
-    """AI start/cancel、validate、apply 一律用 expected_version（D1 strict schema）。"""
+    """VLM start/cancel、validate、apply 一律用 expected_version（D1 strict schema）。"""
     facts = _run_intake_js_facts(tmp_path)
     assert facts["aiStart"] == {"expected_version": 3, "product_type_key": "apparel"}
     assert facts["aiStartHasExpected"] is True
@@ -682,7 +682,7 @@ def test_intake_js_create_outcomes_duplicate_filenames_by_file_ref(tmp_path: Pat
 
 
 def test_intake_js_ai_startable_and_product_types_shape(tmp_path: Path) -> None:
-    """AI 在 DRAFT/REVIEW/NEEDS_REGENERATION 可启动；product_types 是
+    """VLM 在 DRAFT/REVIEW/NEEDS_REGENERATION 可启动；product_types 是
     [{product_type_key,label_es}]（value=key，文案=label_es，忽略 adapter_version）。"""
     facts = _run_intake_js_facts(tmp_path)
     assert facts["startableDraft"] is True
@@ -698,7 +698,7 @@ def test_intake_js_ai_startable_and_product_types_shape(tmp_path: Path) -> None:
 
 
 def test_intake_js_product_type_candidate_readonly_display(tmp_path: Path) -> None:
-    """AI 初始品类候选只读文案：label + machine token；无候选不渲染。"""
+    """VLM 初始品类候选只读文案：label + machine token；无候选不渲染。"""
     facts = _run_intake_js_facts(tmp_path)
     assert facts["ptypeCandidateLabelKey"] == "Categoría genérica (categoria_generica)"
     assert facts["ptypeCandidateKeyOnly"] == "categoria_generica"
@@ -721,9 +721,9 @@ def test_intake_js_product_type_candidate_not_applyable_source() -> None:
     start = js.index("function renderContentPanel(")
     seg = js[start: js.index("function dimensionTags(", start)]
     # 只读行文案与渲染（对所有角色可见，位于 canWrite 分支之前）
-    assert "AI 初始品类候选（通用兼容适配器，只读）：" in seg
+    assert "VLM 初始品类候选（通用兼容适配器，只读）：" in seg
     assert "productTypeCandidateText(\n      prop.product_type_candidate, prop.product_type_candidate_label_es)" in seg
-    assert seg.index("AI 初始品类候选") < seg.index("if (canWrite) {")
+    assert seg.index("VLM 初始品类候选") < seg.index("if (canWrite) {")
     # 候选不得进入 select 选项，也不得作为 switch_product_type 的可提交值
     assert 'ptypeSelect.append(el("option", { value: o.value, text: o.label }))' in seg
     apply_seg = seg[seg.index('const apply = el("button"'):]
@@ -743,7 +743,7 @@ def test_intake_js_file_ref_index_and_diagnostics_zh(tmp_path: Path) -> None:
 
 
 def test_intake_js_viewer_never_unlocked(tmp_path: Path) -> None:
-    """只读角色永远不被前端解锁；锁定提示只在 canWrite 且 AI 运行时显示。"""
+    """只读角色永远不被前端解锁；锁定提示只在 canWrite 且 VLM 运行时显示。"""
     facts = _run_intake_js_facts(tmp_path)
     assert facts["editAllowedViewer"] is False
     assert facts["editAllowedEditorIdle"] is True
@@ -965,13 +965,13 @@ def test_intake_js_dimension_frontend_input_gate(tmp_path: Path) -> None:
 
 
 def test_intake_js_dimension_display_and_audit_source(tmp_path: Path) -> None:
-    """维度审计展示来源：AI 原建议 / 依据 / 置信度 / 警告 / 已人工修改（纯函数只读投影码）。"""
+    """维度审计展示来源：VLM 原建议 / 依据 / 置信度 / 警告 / 已人工修改（纯函数只读投影码）。"""
     facts = _run_intake_js_facts(tmp_path)
     # 西语当前值为主（label_es + code）；null（不适用）无文本
     assert facts["ctrlValueText"] == "Negro (black)"
     assert facts["ctrlValueNull"] == ""
     edited = facts["auditEdited"]
-    assert "AI 原建议：Negro (black)" in edited
+    assert "VLM 原建议：Negro (black)" in edited
     assert "依据：主图可见该颜色。" in edited
     assert "置信度低" in edited
     assert "存在警告" in edited
@@ -991,7 +991,7 @@ def test_intake_js_dimension_viewer_readonly_and_single_flight_sources() -> None
     # 编辑控件仅在 canWrite 分支之后构造：code / label_es / 不适用 / 保存
     assert 'el("div", { class: "dim-fields" }' in js
     assert 'text: "保存修正"' in js
-    assert "不适用（清空该维度为不适用，AI 原建议保留为参考）" in js
+    assert "不适用（清空该维度为不适用，VLM 原建议保留为参考）" in js
     # code 不允许空格的中文输入说明
     assert "code（内部标识）不允许空格" in js
     # 单飞：一次用户确认只发一次动作；成功采纳完整投影保持当前步
@@ -1065,10 +1065,10 @@ def test_intake_js_dimension_whole_null_variant_not_applicable(tmp_path: Path) -
 
 
 def test_intake_js_dimension_object_current_null_preserved(tmp_path: Path) -> None:
-    """对象存在但 current:null：展示不适用，且保留 AI 原建议来源（与整维 null 有区别）。"""
+    """对象存在但 current:null：展示不适用，且保留 VLM 原建议来源（与整维 null 有区别）。"""
     facts = _run_intake_js_facts(tmp_path)
     c = facts["currentNullObject"]
     assert c["text"] == "不适用"
     assert c["ed"] == {"code": "", "labelEs": "", "notApplicable": True}
-    # 审计来源仍保留 AI 原建议（对象存在语义未被清空逻辑吞掉）
-    assert "AI 原建议：Negro (black)" in c["audit"]
+    # 审计来源仍保留 VLM 原建议（对象存在语义未被清空逻辑吞掉）
+    assert "VLM 原建议：Negro (black)" in c["audit"]

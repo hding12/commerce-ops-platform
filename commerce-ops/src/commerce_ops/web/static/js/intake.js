@@ -6,7 +6,7 @@
  *     不模拟成功。
  *   - 所有写请求统一 expected_version：
  *       · 审核请求 { expected_version, action, params }（ReviewAction 白名单）；
- *       · AI start { expected_version, product_type_key }（类型可省略，默认自动分类）；
+ *       · VLM start { expected_version, product_type_key }（类型可省略，默认自动分类）；
  *       · cancel / validate { expected_version }；
  *       · apply { expected_version, warnings_confirmed }（同一生成版本复用同一
  *         幂等键，版本变化后更新）。
@@ -23,7 +23,7 @@
  *     的正文/message 字段。
  *   - 进入第 4 步不自动 POST validate；只由「重新校验」按钮执行（Viewer 导航零写
  *     请求）。首次载入选默认步，后续刷新/写后保持用户当前步骤。
- *   - AI：DRAFT/REVIEW/NEEDS_REGENERATION 且未运行时可启动（失败/取消/成功的
+ *   - VLM：DRAFT/REVIEW/NEEDS_REGENERATION 且未运行时可启动（失败/取消/成功的
  *     历史状态不隐藏重跑）；轮询遇瞬时 GET 失败只重试状态读取；不自动重试模型、
  *     不切模型。
  *   - Viewer（只读）服务端收敛写控件；错误 reason 只从 error.details.reason 读，
@@ -78,7 +78,7 @@ export const REVIEW_ACTIONS = Object.freeze([
   "edit_variant_size",
 ]);
 
-//: AI 运行状态（data.ai.status，D1 投影）→ 中文。
+//: VLM 运行状态（data.ai.status，D1 投影）→ 中文。
 export const AI_STATES = Object.freeze({
   idle: "未开始",
   running: "分析中",
@@ -88,7 +88,7 @@ export const AI_STATES = Object.freeze({
 });
 //: 会话处于运行中（可取消、需轮询、锁定编辑）。
 const SESSION_RUNNING = new Set(["ai_running"]);
-//: 可启动 AI 生成的会话状态（DRAFT/REVIEW/NEEDS_REGENERATION）。
+//: 可启动 VLM 生成的会话状态（DRAFT/REVIEW/NEEDS_REGENERATION）。
 export const AI_STARTABLE_STATUSES = Object.freeze(["draft", "review", "needs_regeneration"]);
 
 //: 确定性媒体门禁问题码 → 中文（UploadIssueCode）。
@@ -206,17 +206,17 @@ export function aiStatusZh(status) {
     : "进行中";
 }
 
-//: 会话状态是否允许启动 AI（DRAFT / REVIEW / NEEDS_REGENERATION）。
+//: 会话状态是否允许启动 VLM（DRAFT / REVIEW / NEEDS_REGENERATION）。
 export function aiStartable(status) {
   return AI_STARTABLE_STATUSES.indexOf(status) !== -1;
 }
 
-//: 编辑锁：enabled=是否处于可编辑（非 AI 运行）。只读角色永远不被前端解锁。
+//: 编辑锁：enabled=是否处于可编辑（非 VLM 运行）。只读角色永远不被前端解锁。
 export function editAllowed(canWrite, enabled) {
   return Boolean(canWrite) && Boolean(enabled);
 }
 
-//: 编辑锁提示只在 canWrite 且编辑被锁定（AI 运行中）时显示。
+//: 编辑锁提示只在 canWrite 且编辑被锁定（VLM 运行中）时显示。
 export function lockNoteVisible(canWrite, enabled) {
   return Boolean(canWrite) && !Boolean(enabled);
 }
@@ -250,7 +250,7 @@ export function productTypeOptions(items, catalog) {
   return result;
 }
 
-//: Step1 AI 候选：[catalog key] → 中文 / 西语标签 + machine token。
+//: Step1 VLM 候选：[catalog key] → 中文 / 西语标签 + machine token。
 export function categoryCandidateText(candidate, catalog) {
   if (typeof candidate !== "string" || !candidate.trim()) return "";
   const key = candidate.trim();
@@ -263,7 +263,7 @@ export function categoryCandidateText(candidate, catalog) {
   return labels ? `${labels} (${key})` : key;
 }
 
-//: AI 初始品类候选只读文案：[candidate, label] → "西语标签 (machine_token)"。
+//: VLM 初始品类候选只读文案：[candidate, label] → "西语标签 (machine_token)"。
 // 候选只是 LLM 识别结果（通用兼容适配器场景），**不是**正式 Product Type，
 // **不是**渠道 category ID；无候选 → 空串（不渲染只读行）。
 export function productTypeCandidateText(candidate, label) {
@@ -460,14 +460,14 @@ export function controlledValueText(cv) {
   return parts.join(" ");
 }
 export const DIMENSION_CONF_ZH = Object.freeze({ high: "置信度高", medium: "置信度中", low: "置信度低" });
-//: 维度审计中文说明（来源展示，Viewer/Editor 均适用）：AI 原建议 + 依据(summary_zh)
+//: 维度审计中文说明（来源展示，Viewer/Editor 均适用）：VLM 原建议 + 依据(summary_zh)
 //: + 置信度 / 警告 / 已人工修改。只读投影稳定码/中文白名单，绝不输出 raw/路径正文。
 export function dimensionAuditText(dim) {
   dim = dim || {};
   const parts = [];
   const orig = dim.original_ai_value;
   if (orig && typeof orig === "object" && (orig.label_es || orig.code)) {
-    parts.push("AI 原建议：" + controlledValueText(orig));
+    parts.push("VLM 原建议：" + controlledValueText(orig));
   }
   if (Array.isArray(dim.evidence)) {
     const ev = dim.evidence
@@ -972,7 +972,7 @@ function initSessionPage() {
   let pollTimer = null;
   let selectedVariantId = null;
   let runEpoch = 0;
-  let aiWriteBusy = false; // 单飞门闩：AI start/cancel 一次点击只发一次请求
+  let aiWriteBusy = false; // 单飞门闩：VLM start/cancel 一次点击只发一次请求
   let lastVersion = null;
   let applyIdem = null; // 绑定版本：同一生成版本内复用同一幂等键
 
@@ -1113,7 +1113,7 @@ function initSessionPage() {
   function renderAll() {
     const name = pick(session, "proposal.name_es") || "";
     const st = sessionStatus();
-    const stZh = { draft: "草稿", ai_running: "AI 生成中", review: "待审核", needs_regeneration: "需重新生成", applying: "入库中", applied: "已入库", abandoned: "已放弃" }[st] || st;
+    const stZh = { draft: "草稿", ai_running: "VLM 生成中", review: "待审核", needs_regeneration: "需重新生成", applying: "入库中", applied: "已入库", abandoned: "已放弃" }[st] || st;
     announce(summary, name ? `会话：${name}（${stZh}）` : `正在审核的资料 · 状态：${stZh}`);
     // 只在首次载入选默认步；后续刷新/写后保持用户当前步骤（不强制跳回第 4 步）。
     if (!defaultChosen && session) {
@@ -1142,7 +1142,7 @@ function initSessionPage() {
     document.querySelectorAll("#step-panels textarea, #step-panels input, #step-panels select, .write-action").forEach((n) => {
       n.disabled = !allowed;
     });
-    // 锁定提示只在 canWrite 且编辑被锁定（AI 运行中）时显示。
+    // 锁定提示只在 canWrite 且编辑被锁定（VLM 运行中）时显示。
     const lock = document.getElementById("edit-lock-note");
     if (lock) lock.hidden = !lockNoteVisible(canWrite, enabled);
   }
@@ -1158,7 +1158,7 @@ function initSessionPage() {
     box.append(pre);
     body.append(box);
 
-    body.append(el("h3", { class: "h-card", text: "AI 初始分类" }));
+    body.append(el("h3", { class: "h-card", text: "VLM 初始分类" }));
     const catalog = pick(session, "category_catalog", []);
     const candidate = pick(session, "proposal.product_type_candidate", "");
     const candidateText = categoryCandidateText(candidate, catalog);
@@ -1177,7 +1177,7 @@ function initSessionPage() {
     } else {
       categoryBox.append(el("p", {
         class: "muted",
-        text: "尚未分类。点击右侧「生成审核稿」后，AI 会先给出初始品类候选。",
+        text: "尚未分类。点击右侧「生成审核稿」后，VLM 会先给出初始品类候选。",
       }));
     }
     if (Array.isArray(catalog) && catalog.length) {
@@ -1221,7 +1221,7 @@ function initSessionPage() {
   /* ---------- 商品结构步（Step2） ---------- */
   function renderStructurePanel(body) {
     if (!proposalReady()) {
-      body.append(el("div", { class: "empty-state", text: "尚未生成商品结构。请点击右侧「生成审核稿」，AI 会先自动分类。" }));
+      body.append(el("div", { class: "empty-state", text: "尚未生成商品结构。请点击右侧「生成审核稿」，VLM 会先自动分类。" }));
       return;
     }
     const wrap = el("div", { class: "struct-layout" });
@@ -1581,7 +1581,7 @@ function initSessionPage() {
     });
   }
 
-  /* ---------- AI 区域 ---------- */
+  /* ---------- VLM 区域 ---------- */
   function fillProductTypeSelect() {
     const ptype = document.getElementById("ai-product-type");
     if (!ptype) return;
@@ -1589,7 +1589,7 @@ function initSessionPage() {
     // 组合层通常会注入通用入口；前端仍保留兜底，避免旧 release/异常投影让
     // 「生成审核稿」因下拉为空而不可用。
     if (!allOptions.some((o) => o.value === AUTO_CATEGORY_KEY)) {
-      allOptions.push({ value: AUTO_CATEGORY_KEY, label: "AI 自动分类（推荐）" });
+      allOptions.push({ value: AUTO_CATEGORY_KEY, label: "VLM 自动分类（推荐）" });
     }
     const options = proposalReady()
       ? allOptions
@@ -1655,7 +1655,7 @@ function initSessionPage() {
       rawStatus === "failed" ? "上一次生成失败，未生成可用审核稿。可重新生成（不会自动重试或换模型）。" :
       rawStatus === "cancelled" ? "生成已取消，可重新生成。" :
       running ? "正在分析中：期间结构 / 内容编辑已锁定，可点击「取消生成」。" :
-      rawStatus === "idle" && !proposalReady() ? "无需先选正式类型；AI 会先自动分类。" :
+      rawStatus === "idle" && !proposalReady() ? "无需先选正式类型；VLM 会先自动分类。" :
       "";
     announce(document.getElementById("ai-message"), msg);
 
@@ -1739,7 +1739,7 @@ function initSessionPage() {
     body.append(el("p", { class: "muted", text: "字段正式值以西班牙语为主；中文为字段名 / 解释 / 依据，含置信度（高 / 中 / 低）、警告与已人工修改标记。" }));
 
     // 三个顶层建议值对所有角色渲染（Viewer 只读可见但不可编辑；既有 ReviewAction，
-    // 不发明新合同）。行内输入以 disabled: !canWrite 创建，前端绝不因 AI 状态解锁只读。
+    // 不发明新合同）。行内输入以 disabled: !canWrite 创建，前端绝不因 VLM 状态解锁只读。
     body.append(topValueRow("商品名称（name_es）", prop.name_es, "edit_product_name", (v) => ({ name_es: v }), "建议商品名称（西语为主）"));
     body.append(topValueRow("商品 key 候选（product_key_candidate）", prop.product_key_candidate, "edit_product_key_candidate", (v) => ({ product_key_candidate: v }), "建议机器标识（kebab-case）"));
     body.append(topValueRow("初始主图版本名（initial_hero_version_name）", prop.initial_hero_version_name, "edit_initial_hero_version_name", (v) => ({ initial_hero_version_name: v }), "首个主图版本名称"));
@@ -1770,14 +1770,14 @@ function initSessionPage() {
     }
     ptypeSelect.value = currentType || (ptypeSelect.options.length ? ptypeSelect.options[0].value : "");
     ptypeRow.append(ptypeSelect);
-    // AI 初始品类候选（只读）：通用兼容类目时让用户看到 LLM 识别结果。
+    // VLM 初始品类候选（只读）：通用兼容类目时让用户看到 LLM 识别结果。
     // 仅展示文本：不进入 select 选项，也不作为 switch_product_type 的可提交值，
     // 更不作为渠道 category ID（正式类型仍由用户显式选择）。
     const candidateText = productTypeCandidateText(
       prop.product_type_candidate, prop.product_type_candidate_label_es);
     if (candidateText) {
       ptypeRow.append(el("p", { class: "field-explain" }, [
-        el("span", { class: "muted", text: "AI 初始品类候选（通用兼容适配器，只读）：" }),
+        el("span", { class: "muted", text: "VLM 初始品类候选（通用兼容适配器，只读）：" }),
         el("strong", { text: candidateText }),
       ]));
     }
@@ -1823,7 +1823,7 @@ function initSessionPage() {
     return tags;
   }
 
-  //: 颜色 / 尺码 审核卡：对所有角色渲染当前西语值、AI 原建议 / 依据 / 置信度 / 警告 /
+  //: 颜色 / 尺码 审核卡：对所有角色渲染当前西语值、VLM 原建议 / 依据 / 置信度 / 警告 /
   //: 已人工修改来源；仅 Editor 渲染人工修正控件，Viewer 只读永远无编辑控件。
   function dimensionRow(v, kind, labelZh) {
     // 整维可能是 D1 合法 null（color:null / size:null）：显式要求 v[kind] 非 null、类型
@@ -1867,7 +1867,7 @@ function initSessionPage() {
       el("div", { class: "dim-fields" }, [codeInput, labelInput]),
       el("label", { class: "checkbox-row dim-na" }, [
         na,
-        el("span", { text: "不适用（清空该维度为不适用，AI 原建议保留为参考）" }),
+        el("span", { text: "不适用（清空该维度为不适用，VLM 原建议保留为参考）" }),
       ]),
       el("div", { class: "button-row" }, [saveBtn]),
       errLine,
@@ -2126,7 +2126,7 @@ function initSessionPage() {
 
   /* ---------- 事件绑定 ---------- */
   const lock = el("div", { id: "edit-lock-note", class: "notice notice-readonly", hidden: true }, [
-    el("p", { text: "AI 正在分析中：结构 / 内容编辑已锁定。可在右侧「取消生成」。" }),
+    el("p", { text: "VLM 正在分析中：结构 / 内容编辑已锁定。可在右侧「取消生成」。" }),
   ]);
   const panels = document.getElementById("step-panels");
   if (panels) panels.prepend(lock);
@@ -2134,7 +2134,7 @@ function initSessionPage() {
   const startBtn = document.getElementById("ai-start");
   const cancelBtn = document.getElementById("ai-cancel");
   const ptype = document.getElementById("ai-product-type");
-  // AI 按钮只在此处绑定一次（不在渲染路径重复 addEventListener），配合 aiWriteBusy
+  // VLM 按钮只在此处绑定一次（不在渲染路径重复 addEventListener），配合 aiWriteBusy
   // 单飞门闩与 in-flight 禁用：一次点击只发出一次请求。
   if (startBtn) startBtn.addEventListener("click", startGeneration);
   if (cancelBtn) cancelBtn.addEventListener("click", cancelGeneration);
