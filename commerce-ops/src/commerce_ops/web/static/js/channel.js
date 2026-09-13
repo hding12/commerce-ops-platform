@@ -357,6 +357,10 @@ export const accountStatusZh = zhLookup(ACCOUNT_STATUS_ZH);
 export const lifecycleZh = zhLookup(LIFECYCLE_ZH);
 export const planStatusZh = zhLookup(PLAN_STATUS_ZH);
 export const listingModeZh = zhLookup(LISTING_MODE_ZH);
+export function planModeZh(plan) {
+  return plan?.account_config_snapshot?.publishing_model === "user_product"
+    ? "同一商品系列 · 变体平铺" : listingModeZh(plan?.listing_mode);
+}
 export const submissionStatusZh = zhLookup(SUBMISSION_STATUS_ZH);
 export const operationZh = zhLookup(OPERATION_ZH);
 export const mediaStateZh = zhLookup(MEDIA_PREP_STATE_ZH);
@@ -1366,7 +1370,7 @@ export function planReviewSummary(plan) {
   rows.push({ label: "计划", value: plan.plan_id });
   rows.push({ label: "账号", value: `${channelZh(plan.channel)} · ${plan.channel_account_key}` });
   rows.push({ label: "商品", value: plan.product_key });
-  rows.push({ label: "组合方式", value: listingModeZh(plan.listing_mode) });
+  rows.push({ label: "组合方式", value: planModeZh(plan) });
   rows.push({ label: "状态", value: planStatusZh(plan.status) });
   rows.push({ label: "SKU 数", value: String((plan.members || []).length) });
   if (plan.content) {
@@ -2114,7 +2118,7 @@ async function initAccountPage() {
           }));
         }
       }
-      const modeText = listingModeZh(plan.listing_mode);
+      const modeText = planModeZh(plan);
       host.append(el("tr", { "data-kind": "plan", "data-id": plan.plan_id }, [
         el("td", { text: plan.plan_id }),
         el("td", { class: "mono muted", text: plan.product_key || "" }),
@@ -2337,7 +2341,7 @@ function renderListingPlanInfo(plan, listing) {
   const dl = el("dl", { class: "identity-meta review-row" }, [
     el("div", { class: "meta-cell" }, [el("dt", { text: "计划 ID" }), el("dd", { class: "mono", text: plan.plan_id })]),
     el("div", { class: "meta-cell" }, [el("dt", { text: "状态" }), el("dd", {}, [chip(planStatusZh(plan.status), planTone(plan.status))])]),
-    el("div", { class: "meta-cell" }, [el("dt", { text: "组合方式" }), el("dd", { text: listingModeZh(plan.listing_mode) })]),
+    el("div", { class: "meta-cell" }, [el("dt", { text: "组合方式" }), el("dd", { text: planModeZh(plan) })]),
     el("div", { class: "meta-cell" }, [el("dt", { text: "更新时间" }), el("dd", { text: formatDateTime(plan.updated_at) })]),
   ]);
   const actions = el("p", {});
@@ -3357,7 +3361,7 @@ async function initPlanPage() {
       ["账号", body.channel_account_key],
       ["商品", body.product_key],
       ["来源 Revision", body.source_revision_id],
-      ["组合方式", listingModeZh(body.listing_mode)],
+      ["组合方式", isUserProduct() ? "同一商品系列 · 变体平铺" : listingModeZh(body.listing_mode)],
       ["成员 SKU", String(body.members.length)],
       ["类目 ID", body.content.category_id],
       ["标题", body.content.title],

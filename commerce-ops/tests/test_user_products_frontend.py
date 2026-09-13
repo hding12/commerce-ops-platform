@@ -100,3 +100,12 @@ other:m.officialValidationMessage({error:{details:{reason:'other',cause_codes:['
     assert 'secret' not in result['message']
     assert 'raw response' not in result['message']
     assert result['other'] == ''
+
+
+def test_plan_model_label_uses_frozen_capability(tmp_path):
+    (tmp_path / 'channel.mjs').write_text(JS.read_text())
+    result = run_js(tmp_path, """
+const m=await import('./channel.mjs');
+console.log(JSON.stringify(m.planModeZh({listing_mode:'one_listing_per_sku',account_config_snapshot:{publishing_model:'user_product'}})));
+""")
+    assert result == '同一商品系列 · 变体平铺'
