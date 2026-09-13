@@ -619,6 +619,8 @@ out.aiSuggestNotInDraft = (() => {
 
 // ---- Job 状态行（FAILED/UNKNOWN 中文解释） ----
 out.job = {
+  blocked: m.jobStatusLine({status: "canceled"}, {status: "blocked", blocked_reason: "库存检查未通过"}),
+  canceled: m.jobStatusLine({status: "canceled"}, {status: "canceled"}),
   running: m.jobStatusLine({ job_id: "j1", status: "running" }),
   pending: m.jobStatusLine({ job_id: "j1", status: "pending" }),
   ok: m.jobStatusLine({ job_id: "j1", status: "succeeded" }).text,
@@ -1478,6 +1480,9 @@ def test_channel_js_run_prepare_never_renders_err_message() -> None:
 
 def test_js_job_status_lines_explain_failure_and_unknown(facts: dict[str, Any]) -> None:
     job = facts["job"]
+    assert job["blocked"]["text"] == "发布已阻断，尚未发送"
+    assert job["blocked"]["help"] == "库存检查未通过"
+    assert job["canceled"]["text"] == "任务已取消"
     assert job["running"]["tone"] == "running"
     assert "正在运行" in job["running"]["text"]
     assert "等待 Worker" in job["pending"]["text"]

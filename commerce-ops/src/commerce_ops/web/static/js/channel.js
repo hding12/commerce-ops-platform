@@ -1426,7 +1426,7 @@ export function planCheckRows(validation) {
 }
 
 /** Job 状态 → 提示行 {tone,text,help}（确认后 Job 明示 + FAILED/UNKNOWN 中文解释）。 */
-export function jobStatusLine(job) {
+export function jobStatusLine(job, submission = null) {
   if (!job) return { tone: "neutral", text: "任务状态未知", help: "" };
   const status = job.status;
   if (jobIsRunning(status)) {
@@ -1447,6 +1447,9 @@ export function jobStatusLine(job) {
   }
   if (status === "unknown") {
     return { tone: "warn", text: "任务结果未知（UNKNOWN）", help: "执行过程中断/结果不确定：系统不会自动重发，请先发起只读对账确认渠道状态。" };
+  }
+  if (status === "canceled" && submission && submission.status === "blocked") {
+    return { tone: "error", text: "发布已阻断，尚未发送", help: submission.blocked_reason || "发送前检查未通过，请在该项详情中修正后重新检查并执行。" };
   }
   if (status === "canceled") {
     return { tone: "neutral", text: "任务已取消", help: "该任务在 Worker 领取前被取消。" };
@@ -3574,7 +3577,7 @@ async function initPlanPage() {
 
   function showJobPanel(job, submission) {
     $("plan-job").hidden = false;
-    const line = jobStatusLine(job);
+    const line = jobStatusLine(job, submission);
     const statusNode = $("plan-job-status");
     statusNode.textContent = line.text;
     statusNode.className = line.tone === "running"
@@ -3594,7 +3597,7 @@ async function initPlanPage() {
     if (!host) return;
     host.replaceChildren();
     for (const row of jobTracker.rows) {
-      const line = jobStatusLine(row.job);
+      const line = jobStatusLine(row.job, row.submission);
       const sub = row.submission || {};
       const accountKey = sub.channel_account_key || state.targetAccountKey;
       const children = [
@@ -3612,7 +3615,7 @@ async function initPlanPage() {
       out[row.job.status] = (out[row.job.status] || 0) + 1; return out;
     }, {});
     if (jobTracker.rows.length > 1) {
-      fillText("plan-job-status", `共 ${jobTracker.rows.length} 项：成功 ${counts.succeeded || 0}，失败 ${counts.failed || 0}，结果未知 ${counts.unknown || 0}，处理中 ${jobTracker.rows.filter((r) => !jobIsTerminal(r.job)).length}`);
+      fillText("plan-job-status", `共 ${jobTracker.rows.length} 项：成功 ${counts.succeeded || 0}，失败 ${counts.failed || 0}，阻断 ${jobTracker.rows.filter((r) => r.submission.status === "blocked").length}，结果未知 ${counts.unknown || 0}，处理中 ${jobTracker.rows.filter((r) => !jobIsTerminal(r.job)).length}`);
       fillText("plan-job-help", "同一计划的 SKU 按渠道接口逐项提交。成功项无需重发；失败项按各自详情处理；结果未知项先对账。系统不会自动重发。");
     }
   }
@@ -3631,6 +3634,7 @@ async function initPlanPage() {
           const data = requireObject(payload, "任务状态");
           if (!data.job) throw new Error("任务状态缺失");
           row.job = data.job;
+          if (data.submission) row.submission = { ...row.submission, ...data.submission };
           row.error = "";
         } catch {
           row.error = "查询任务状态失败，可点击刷新重查。";

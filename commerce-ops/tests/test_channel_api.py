@@ -2986,6 +2986,8 @@ def test_job_poll_read_only_and_states() -> None:
         job = resp.json()["data"]["job"]
         assert job["job_id"] == "job-queued" and job["status"] == "pending"
         assert job["submission_id"] == "sub-queued"
+        assert resp.json()["data"]["submission"]["submission_id"] == "sub-queued"
+        assert resp.json()["data"]["submission"]["status"] == "queued"
         resp = client.get(job_url("job-failed"))
         assert resp.json()["data"]["job"]["status"] == "failed"
         resp = client.get(job_url("no-such"))

@@ -2064,7 +2064,8 @@ def _execute_get_job(
 ) -> Response:
     _require_read(ctx)
     job = query_service.get_job(ctx, job_id)
-    return _json_data({"job": _project_job(job)})
+    submission = query_service.get_submission(ctx, job.submission_id)
+    return _json_data({"job": _project_job(job), "submission": _project_submission(submission)})
 
 
 # ---------------------------------------------------------------------------
