@@ -488,6 +488,114 @@ def test_product_detail_page_has_identity_and_section_nav(tmp_path) -> None:
     assert 'href="/products/cal-0001/inventory"' in body
 
 
+def test_product_detail_page_identity_and_variant_media_hooks(tmp_path) -> None:
+    """详情页身份卡语义统一 + 图片导航固定顺序 + 变体媒体位（服务端渲染部分）。
+
+    媒体图片本体不经服务端内联：顶部主图位与变体详情图缩略图都由
+    ``product_detail.js`` 经既有只读接口（media-workspace / hero-versions）组合，
+    本测试只验证页面壳提供的稳定钩子、文案与占位；前端渲染合同见
+    ``tests/test_product_detail_frontend.py``。
+    """
+    runtime = _seeded_runtime(tmp_path)
+    seeder = _RevisionSeeder(runtime)
+    seeder.seed(
+        _product("cal-0001", "Calza deportiva negra"),
+        revision_id="rev-1",
+        revision_number=1,
+        mutation_id="mut-cal",
+    )
+    with _client(runtime) as client:
+        response = client.get("/products/cal-0001")
+    assert response.status_code == 200
+    body = response.text
+    # 顶部身份卡：名称 / 商品 key / 类型 / 当前 Revision / 商品状态 / 结构统计。
+    assert 'data-product-detail data-product-key="cal-0001"' in body
+    assert "当前 Revision" in body
+    assert "已应用 Revision" in body
+    assert "启用中变体" in body
+    assert ">2<" in body  # 启用中变体计数（两个活动变体）
+    # ``active`` 统一为「启用中」，页面不再出现旧词表「活动」。
+    assert ">活动<" not in body
+    # 主图位：服务端只给明确占位与展示预览标注，不内联任何受控媒体 URL。
+    assert "data-detail-cover" in body
+    assert "展示预览 · 非业务默认主图" in body
+    assert "正在读取主图…" in body
+    assert "/api/v1/products/cal-0001/gallery/" not in body
+    assert "onerror=" not in body  # 无内联事件
+    # 图片导航顺序固定：主图版本 → 详情图 → 素材库。
+    nav = re.search(
+        r'<ul class="side-list" data-nav-group="images">(.*?)</ul>', body, re.S
+    )
+    assert nav is not None
+    assert re.findall(r">([^<>]+)</a>", nav.group(1)) == ["主图版本", "详情图", "素材库"]
+    # 每个变体都有主图位与详情图缩略图位（含总数说明）。
+    assert body.count('data-media-role="hero"') == 2
+    assert body.count('data-media-role="detail"') == 2
+    assert 'data-variant-id="v-1"' in body
+    assert 'data-variant-id="v-2"' in body
+    assert "data-detail-thumbs" in body
+    assert "data-detail-note" in body
+    assert "共 1 张" in body
+    # 媒体模块与共享预览层随页面加载（本地静态资源，无外部依赖）。
+    assert 'src="/static/js/product_detail.js"' in body
+    assert 'src="/static/js/media_preview.js"' in body
+    assert 'href="/static/css/media_preview.css"' in body
+
+
+def test_product_detail_page_deemphasizes_archived_style_and_variant(tmp_path) -> None:
+    """归档款式 / 变体：状态徽标明确显示「已归档」，并做弱化处理（不只靠颜色）。"""
+    runtime = _seeded_runtime(tmp_path)
+    seeder = _RevisionSeeder(runtime)
+    archived_style = Style(
+        "style-2",
+        "archivado",
+        name="Estilo archivado",
+        status=ItemStatus.ARCHIVED,
+        variants=[
+            Variant(
+                "v-9",
+                "AZUL-40",
+                status=ItemStatus.ARCHIVED,
+                dimensions=VariantDims(color="azul", size="40"),
+                detail_media_refs=(MediaRef(sha256=_SHA_C),),
+            )
+        ],
+    )
+    seeder.seed(
+        _product("cal-0003", "Con archivado", styles=[_default_style(), archived_style]),
+        revision_id="rev-1",
+        revision_number=1,
+        mutation_id="mut-3",
+    )
+    with _client(runtime) as client:
+        body = client.get("/products/cal-0003").text
+    assert 'data-style-key="archivado"' in body
+    assert 'class="style-card is-archived"' in body
+    assert 'class="variant-row is-archived"' in body
+    assert "已归档" in body
+    # 启用中变体计数只统计启用中款式内的启用中变体（两个）。
+    assert 'aria-label="款式与变体统计"' in body
+    assert 'data-variant-id="v-9"' in body
+
+
+def test_status_label_marks_unknown_tokens() -> None:
+    """状态文案统一为「启用中」，未知 token 明确标注未知状态而非静默吞掉。"""
+    from commerce_ops.web.pages.products import (
+        ITEM_STATUS_ZH,
+        PRODUCT_STATUS_ZH,
+        UNKNOWN_STATUS_TEXT,
+        _status_label,
+    )
+
+    assert _status_label("active", PRODUCT_STATUS_ZH) == "启用中"
+    assert _status_label("stopping", PRODUCT_STATUS_ZH) == "停售中"
+    assert _status_label("archived", PRODUCT_STATUS_ZH) == "已归档"
+    assert _status_label("active", ITEM_STATUS_ZH) == "启用中"
+    assert _status_label("archived", ITEM_STATUS_ZH) == "已归档"
+    assert _status_label("mystery", ITEM_STATUS_ZH) == f"{UNKNOWN_STATUS_TEXT}（mystery）"
+    assert _status_label("", ITEM_STATUS_ZH) == UNKNOWN_STATUS_TEXT
+
+
 def test_products_page_empty_state_is_explicit(tmp_path) -> None:
     runtime = _seeded_runtime(tmp_path)
     with _client(runtime) as client:
@@ -766,14 +874,22 @@ def test_browser_fixture_click_paths_open_with_real_media(tmp_path, monkeypatch)
         assert "Calza roja (borrador)" not in listing
         assert "Zapatilla sin imágenes" in listing
         # 缩略图指向受控 Gallery 读取端点，且内容为真实合成的 PNG。
-        detail = client.get(PRODUCT_PATHS["detail"]).text
+        # （商品列表页缩略图仍由服务端渲染；详情页媒体改由 product_detail.js 经既有
+        # 只读接口组合，因此媒体 URL 断言针对列表页。）
         match = re.search(
-            r"/api/v1/products/calzas-rojas/gallery/([0-9a-f]{64})", detail
+            r"/api/v1/products/calzas-rojas/gallery/([0-9a-f]{64})", listing
         )
         assert match is not None
         image = client.get(match.group(0))
         assert image.status_code == 200
         assert image.content.startswith(b"\x89PNG")
+        # 详情页不内联媒体 URL，只提供媒体渲染钩子与只读媒体模块。
+        detail = client.get(PRODUCT_PATHS["detail"]).text
+        assert 'data-product-detail data-product-key="calzas-rojas"' in detail
+        assert 'data-media-role="hero"' in detail
+        assert 'data-media-role="detail"' in detail
+        assert 'src="/static/js/product_detail.js"' in detail
+        assert "/api/v1/products/calzas-rojas/gallery/" not in detail
         inventory = client.get(
             "/api/v1/products/calzas-rojas/inventory-workspace"
         )

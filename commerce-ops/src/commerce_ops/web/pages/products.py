@@ -66,18 +66,32 @@ GALLERY_MEDIA_PATH = "/api/v1/products/{product_key}/gallery/{sha256}"
 #: ``status`` / 计数 / ``thumbnail_sha256``；空库返回 ``items: []``。
 CATALOG_PATH: Final[str] = "/api/v1/products/catalog"
 
-#: 商品状态 token → 中文标签（未知 token 保留原文，不伪造翻译）。
+#: 商品状态 token → 中文标签（``active`` 统一为「启用中」；未知 token 明确标注未知
+#: 状态并保留原文，不伪造翻译、不静默吞掉）。
 PRODUCT_STATUS_ZH: dict[str, str] = {
-    "active": "活动",
+    "active": "启用中",
     "stopping": "停售中",
     "stopped": "已停售",
     "archived": "已归档",
 }
 
-#: 款式 / 变体状态 token → 中文标签（与 media.js ``ITEM_STATUS_ZH`` 同一词表）。
+#: 款式 / 变体状态 token → 中文标签（``active`` 统一为「启用中」；未知 token 明确
+#: 标注未知状态并保留原文）。
 ITEM_STATUS_ZH: dict[str, str] = {
-    "active": "活动",
+    "active": "启用中",
     "archived": "已归档",
+}
+
+#: 无法识别的状态 token 统一前缀（不静默吞掉未知状态）。
+UNKNOWN_STATUS_TEXT: Final[str] = "未知状态"
+
+#: 商品详情页图片导航的**固定顺序**与中文标签（主图版本 → 详情图 → 素材库）。
+#: 与 static/js/product_detail.js 的 ``IMAGE_NAV_ORDER`` / ``IMAGE_NAV_LABELS`` 一致。
+IMAGE_NAV_ORDER: Final[tuple[str, ...]] = ("hero", "detail", "gallery")
+IMAGE_NAV_LABELS: Final[dict[str, str]] = {
+    "hero": "主图版本",
+    "detail": "详情图",
+    "gallery": "素材库",
 }
 
 # 稳定中文错误说明（不含任何输入原文 / 路径 / 异常文本）。
@@ -119,8 +133,14 @@ def _thumbnail_url(product_key: str, sha256: str | None, *, media_available: boo
     )
 
 
-def _status_label(value: str) -> str:
-    return PRODUCT_STATUS_ZH.get(value, value)
+def _status_label(value: str, table: Mapping[str, str]) -> str:
+    """状态 token → 中文标签；未知 / 空 token 明确标注未知状态（保留原文 token）。"""
+    if not isinstance(value, str) or not value:
+        return UNKNOWN_STATUS_TEXT
+    label = table.get(value)
+    if label is None:
+        return f"{UNKNOWN_STATUS_TEXT}（{value}）"
+    return label
 
 
 def _summary_view(item: Mapping[str, Any], *, targets: Mapping[str, str | None]) -> dict[str, Any]:
@@ -136,7 +156,7 @@ def _summary_view(item: Mapping[str, Any], *, targets: Mapping[str, str | None])
         "name": item["name"],
         "product_type_key": item["product_type_key"],
         "status": item["status"],
-        "status_label": _status_label(item["status"]),
+        "status_label": _status_label(item["status"], PRODUCT_STATUS_ZH),
         "revision_id": item["revision_id"],
         "revision_number": item["revision_number"],
         "style_count": item["style_count"],
@@ -158,11 +178,18 @@ def _summary_view(item: Mapping[str, Any], *, targets: Mapping[str, str | None])
 
 
 def _variant_view(variant: Mapping[str, Any]) -> dict[str, Any]:
+    """变体视图：身份 / 维度 / 状态 / 详情图计数。
+
+    ``variant_id`` 随页面壳透传（只作为媒体预览的匹配键，模板不展示）；媒体预览由
+    前端按既有只读接口（media-workspace / hero-versions）组合，本层不推断主图、
+    不新增 DTO 字段。
+    """
     dimensions = [value for value in (variant.get("color"), variant.get("size")) if value]
     return {
+        "variant_id": variant["variant_id"],
         "variant_key": variant["variant_key"],
         "status": variant["status"],
-        "status_label": ITEM_STATUS_ZH.get(variant["status"], variant["status"]),
+        "status_label": _status_label(variant["status"], ITEM_STATUS_ZH),
         "dimensions_label": " · ".join(dimensions) if dimensions else "默认",
         "media_count": variant["media_count"],
     }
@@ -173,7 +200,7 @@ def _style_view(style: Mapping[str, Any]) -> dict[str, Any]:
         "style_key": style["style_key"],
         "name": style["name"],
         "status": style["status"],
-        "status_label": ITEM_STATUS_ZH.get(style["status"], style["status"]),
+        "status_label": _status_label(style["status"], ITEM_STATUS_ZH),
         "variant_count": style["variant_count"],
         "active_variant_count": style["active_variant_count"],
         "variants": [_variant_view(variant) for variant in style["variants"]],
@@ -263,6 +290,15 @@ def _detail_response(
     status: int = 200,
 ):
     targets = product_nav_targets(request, product_key)
+    image_nav = {
+        "order": IMAGE_NAV_ORDER,
+        "labels": IMAGE_NAV_LABELS,
+        "hrefs": {
+            "hero": targets["nav_media_hero_url"],
+            "detail": targets["nav_media_detail_url"],
+            "gallery": targets["nav_media_gallery_url"],
+        },
+    }
     return templates.TemplateResponse(
         request,
         "product_detail.html",
@@ -271,6 +307,7 @@ def _detail_response(
             product_key=product_key,
             detail=detail,
             error=error,
+            image_nav=image_nav,
             nav_product_list_url=targets["nav_product_list_url"],
             nav_product_detail_url=targets["nav_product_detail_url"],
             nav_media_gallery_url=targets["nav_media_gallery_url"],
