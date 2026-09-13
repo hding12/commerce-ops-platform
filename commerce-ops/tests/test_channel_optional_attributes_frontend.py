@@ -106,3 +106,47 @@ issue='';await $('wizard-next').click();assert.equal(next,3);
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_member_selection_navigation_and_price_rows(tmp_path):
+    """默认勾选、全取消、返回重选均走页面实际同步与导航函数。"""
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    functions = source[source.index('  function gotoStep('):source.index('  function currentStepIssue()')]
+    functions += source[source.index('  function syncSelectionsFromContent()'):source.index('  function defaultPriceFor(')]
+    driver = tmp_path / 'members.cjs'
+    driver.write_text(r'''
+const assert=require('node:assert/strict');
+const state={step:2,confirmed:false,selected:[],options:[{internal_sku:'SKU-A',variant_key:'a'},{internal_sku:'SKU-B',variant_key:'b'}],categorySchema:[]};
+const nodes={};
+const $=id=>nodes[id] ||= {value:'',checked:false,textContent:'',addEventListener(t,f){this[t]=f;}};
+let checked=['SKU-A','SKU-B'], rows=[];
+const document={querySelectorAll:()=>checked.map(value=>({value})),querySelector:()=>({scrollIntoView(){}})};
+const currentStepIssue=()=>state.step===2 && !state.selected.length ? '请选择成员' : '';
+const syncStep3Rows=()=>{rows=state.selected.map(m=>({...m}));};
+const defaultPriceFor=()=> '100';
+const noop=()=>{};
+const setNotice=noop,reconcileVariationState=noop,updateModeLockUI=noop,invalidateOptionalAi=noop;
+const paintStep4=noop,ensureContentPainted=noop,requestOptionalAttributes=noop,paintSteps=noop;
+''' + functions + r'''
+bindStepNav();
+(async()=>{
+await $('wizard-next').click();
+assert.equal(state.step,3,'默认全选必须直接通过');
+assert.deepEqual(rows.map(m=>m.internal_sku),checked,'进入第三步必须呈现选中的成员');
+state.selected[0].price='250';
+$('wizard-prev').click();
+checked=[];await $('wizard-next').click();
+assert.equal(state.step,2,'全取消必须阻止前进');
+assert.deepEqual(state.selected,[]);
+checked=['SKU-B'];await $('wizard-next').click();
+assert.equal(state.step,3);assert.deepEqual(rows.map(m=>m.internal_sku),['SKU-B']);
+state.selected[0].price='350';state.selected[0].qty='2';
+$('wizard-prev').click();await $('wizard-next').click();
+assert.equal(rows[0].price,'350');assert.equal(rows[0].qty,'2');
+})();
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr

@@ -2592,6 +2592,7 @@ async function initPlanPage() {
     const previousStep = state.step;
     state.step = step;
     if (previousStep === 2 && step !== 2) invalidateOptionalAi();
+    if (step === 3) syncStep3Rows();
     if (step === 4) paintStep4();
     if (step === 2) {
       ensureContentPainted();
@@ -2609,18 +2610,14 @@ async function initPlanPage() {
     });
     $("wizard-next").addEventListener("click", async () => {
       if (state.confirmed) return; // 已确认：禁止继续前进
+      // 默认勾选也必须在校验前收集，不能依赖用户触发 change。
+      if (state.step === 2) syncSelectionsFromContent();
       const issue = currentStepIssue();
       if (issue) {
         const message = `暂时无法进入下一步：${issue}`;
         setNotice(message, "editor");
         $("wizard-hint").textContent = message;
         return;
-      }
-      if (state.step === 2) {
-        syncSelectionsFromContent();
-      }
-      if (state.step === 3) {
-        syncStep3Rows();
       }
       setNotice("");
       gotoStep(state.step + 1);
