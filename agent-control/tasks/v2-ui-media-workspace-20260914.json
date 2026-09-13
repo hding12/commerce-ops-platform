@@ -1,0 +1,35 @@
+{
+  "schema_version": "1",
+  "task_id": "v2-ui-media-workspace-20260914",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/v2-ui-media-workspace-20260914",
+  "objective": "重构 commerce-ops V2 图片管理页的主图版本与详情图工作区。仅修改 product_media.html、media.js、media.css 以及媒体相关前端/页面测试；共享图片预览使用已存在的 window.CommerceOpsMediaPreview，不改变任何后端 API、数据合同或 V2 主图无全局默认语义。图片导航顺序固定为主图版本、详情图、素材库，并把商品身份头做成与商品详情/库存页一致的清晰层级。主图版本采用版本列表 + 选中版本详情布局：列表显示版本名、created_at、updated_at 和绑定进度；默认优先选最近可用且未归档的 READY 版本，否则选最近更新时间版本；详情按款式/变体展示每个绑定主图缩略图、未绑定状态和可预览大图；草稿、可用、已归档作为低权重标签，保留现有创建、克隆、重命名、绑定、发布、归档 action 合同。详情图按款式分组、变体同屏展示，每个变体有序展示缩略图条，恢复/保留添加、替换、移除、上移、下移和拖拽排序；删除必须通过现有 set_ordered 按索引移除并支持重复 SHA，不新增删除 API；应用操作文案为应用到全部启用中变体。素材库继续保持浏览能力但也接入共享预览。状态文案按对象语义统一：商品/款式/变体启用中，统计启用中变体，主图 READY 可用，未知状态为未知状态。加载、空态、失败态和归档项要可理解且弱化，不用大量说明文字。补充或更新合同测试覆盖版本选择/日期/绑定、导航、缩略图 URL、重复详情图按索引删除/排序、状态文案和现有库存无关的媒体 action 兼容。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/templates/product_media.html",
+    "commerce-ops/src/commerce_ops/web/static/js/media.js",
+    "commerce-ops/src/commerce_ops/web/static/css/media.css",
+    "commerce-ops/tests/test_media_frontend_contracts.py",
+    "commerce-ops/tests/test_media_pages.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env",
+    "media"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_media_frontend_contracts.py commerce-ops/tests/test_media_pages.py -p no:cacheprovider",
+    "python3 -m compileall -q commerce-ops/src/commerce_ops/web"
+  ],
+  "acceptance_criteria": [
+    "只修改合同允许的五个文件，并提交单个 commit",
+    "主图版本和详情图两个工作区均可扫描、选择、预览并处理关键空态/失败态",
+    "详情图新增/替换/移除/上下移动/拖拽仍使用既有 action 合同，重复 SHA 删除按索引正确",
+    "READY 只显示为可用且状态弱化，不产生当前/默认主图业务字段",
+    "媒体定向测试与编译检查通过，未读取或修改真实运行态、凭证或原始商品媒体"
+  ]
+}

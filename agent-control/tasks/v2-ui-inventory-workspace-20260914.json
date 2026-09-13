@@ -1,0 +1,35 @@
+{
+  "schema_version": "1",
+  "task_id": "v2-ui-inventory-workspace-20260914",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/v2-ui-inventory-workspace-20260914",
+  "objective": "重构 commerce-ops V2 库存与成本页的身份头和库存变动工作区。仅修改 product_inventory.html、inventory.js、inventory.css 以及库存前端/页面组合测试；保留现有后端 POST /api/v1/products/{key}/inventory/actions 和 receive、issue、stocktake、record_cost 的严格请求合同，不修改后端、库存领域语义或生产写门禁。顶部身份头与商品详情/图片页保持相同的信息层级，商品名称为主视觉，同时展示商品 key、类型、当前 Revision、商品状态和结构统计，统一 active 文案为启用中。页面保留库存与成本顶层入口，但把商品入库、商品出库、库存盘点组织成同一个库存变动工作区的切换式操作入口：操作类型、数量字段、说明、余额/可用量校验及实时预览随类型变化；入库/出库/盘点在界面上必须有明确业务区别，采购成本继续独立。历史流水明确显示商品入库、商品出库、库存盘点，空态/错误/提交中状态可理解，操作说明简洁，避免把三个语义错误合成一个通用更改库存按钮。补充或更新只读前端合同测试覆盖入口顺序、字段差异、请求体、状态文案、盘点差额预览和库存边界。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/templates/product_inventory.html",
+    "commerce-ops/src/commerce_ops/web/static/js/inventory.js",
+    "commerce-ops/src/commerce_ops/web/static/css/inventory.css",
+    "commerce-ops/tests/test_inventory_frontend_contracts.py",
+    "commerce-ops/tests/test_inventory_web_composition.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env",
+    "media"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_inventory_frontend_contracts.py commerce-ops/tests/test_inventory_web_composition.py -p no:cacheprovider",
+    "python3 -m compileall -q commerce-ops/src/commerce_ops/web"
+  ],
+  "acceptance_criteria": [
+    "只修改合同允许的五个文件，并提交单个 commit",
+    "入库、出库、盘点在同一工作区内有清晰且不同的入口、字段、说明和预览",
+    "浏览器仍提交既有 receive、issue、stocktake、record_cost 请求体，不引入合并领域 action",
+    "顶部身份头与其它商品页面的信息层级统一，active 文案不再显示为活动",
+    "库存定向测试与编译检查通过，未读取或修改真实运行态、凭证或生产库存"
+  ]
+}

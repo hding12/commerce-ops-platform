@@ -1,0 +1,33 @@
+{
+  "schema_version": "1",
+  "task_id": "v2-ui-media-preview-20260914",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/v2-ui-media-preview-20260914",
+  "objective": "为 commerce-ops V2 商品详情与图片管理页面实现一个无依赖、可复用的图片预览层。只新增共享 media_preview.js 与 media_preview.css 及对应前端合同测试，不修改既有页面、后端 API 或生产数据。预览层需要由商品详情和媒体页后续复用：缩略图点击后在页面内打开大图，显示可访问的替代文本/标题，支持明确关闭按钮、点击遮罩关闭、Escape 关闭、键盘焦点移入并在关闭后恢复到触发缩略图；图片加载失败时显示可理解的错误空态且仍可关闭。遵循现有静态资源加载方式，保持原生浏览器兼容，不引入依赖，提供稳定的 window.CommerceOpsMediaPreview API 供页面调用。测试覆盖打开、关闭、Escape、遮罩、焦点恢复和失败态相关的结构/行为合同。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/static/js/media_preview.js",
+    "commerce-ops/src/commerce_ops/web/static/css/media_preview.css",
+    "commerce-ops/tests/test_media_preview_frontend.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env",
+    "media"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_media_preview_frontend.py -p no:cacheprovider",
+    "python3 -m compileall -q commerce-ops/src/commerce_ops/web"
+  ],
+  "acceptance_criteria": [
+    "只修改合同允许的三个文件，并提交单个 commit",
+    "预览层可由商品详情与媒体页通过稳定全局 API 调用，不依赖框架或第三方包",
+    "打开、显式关闭、遮罩关闭、Escape 关闭和焦点恢复均有可测试的实现",
+    "图片加载失败时显示明确的失败态，不留下无法关闭的遮罩",
+    "定向测试与编译检查通过，未读取或修改真实运行态、凭证或媒体文件"
+  ]
+}

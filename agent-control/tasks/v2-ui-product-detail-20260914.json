@@ -1,0 +1,37 @@
+{
+  "schema_version": "1",
+  "task_id": "v2-ui-product-detail-20260914",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/v2-ui-product-detail-20260914",
+  "objective": "重构 commerce-ops V2 商品详情页的顶部身份卡和款式与变体展示。仅修改 product_detail.html、product_detail.js、catalog.css、pages/products.py 以及对应商品详情前端测试；共享图片预览使用已存在的 window.CommerceOpsMediaPreview，不修改后端 API、Catalog DTO 或媒体领域合同。顶部身份区域要让商品名称、商品 key、类型、当前 Revision、商品状态和结构统计有清晰主次，并能在无可用主图时显示明确占位。图片导航顺序固定为主图版本、详情图、素材库。款式与变体按款式分组改成可扫描的变体行/卡片，每个变体都提供主图预览位和按权威顺序展示的详情图缩略图（最多展示前三张并显示总数），缩略图可调用共享预览层放大/关闭；主图只按现有只读接口组合得出最近更新的未归档 READY 绑定，并明确标注为展示预览，不引入全局默认主图概念。页面通过现有 GET /api/v1/products/{key}/media-workspace 和 GET /api/v1/products/{key}/hero-versions 获取媒体数据，媒体读取继续使用现有受控 gallery URL；接口失败、无图、缺图和归档项要有稳定空态/弱化处理，不能破坏已有服务端商品资料内容。统一商品、款式、变体 active 文案为启用中，统计使用启用中变体，Revision 使用当前 Revision/已应用 Revision，未知状态仍明确显示未知状态。补充或更新只读前端合同测试，覆盖导航顺序、状态文案、媒体组合、URL/占位和预览调用。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/templates/product_detail.html",
+    "commerce-ops/src/commerce_ops/web/static/js/product_detail.js",
+    "commerce-ops/src/commerce_ops/web/static/css/catalog.css",
+    "commerce-ops/src/commerce_ops/web/pages/products.py",
+    "commerce-ops/tests/test_product_catalog_web.py",
+    "commerce-ops/tests/test_product_detail_frontend.py"
+  ],
+  "forbidden_paths": [
+    "workspace",
+    "secrets",
+    "state",
+    "logs",
+    "tmp",
+    ".env",
+    "media"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_product_catalog_web.py commerce-ops/tests/test_product_detail_frontend.py -p no:cacheprovider",
+    "python3 -m compileall -q commerce-ops/src/commerce_ops/web"
+  ],
+  "acceptance_criteria": [
+    "只修改合同允许的六个文件，并提交单个 commit",
+    "商品详情页媒体导航顺序为主图版本、详情图、素材库",
+    "每个变体可看到主图位与详情图缩略图，且无图/接口失败不会出现破图或空白不可解释区域",
+    "主图预览规则只用于界面展示并明确不是业务默认/当前主图",
+    "顶部身份卡和状态文案完成语义统一，未知状态不被静默吞掉",
+    "定向测试与编译检查通过，未读取或修改真实运行态、凭证或原始商品媒体"
+  ]
+}
