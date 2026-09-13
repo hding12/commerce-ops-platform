@@ -1,0 +1,41 @@
+{
+  "task_id": "2026-09-13-channel-content-prefill",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-13-channel-content-prefill",
+  "objective": "落实用户已确认的发布第2步可用性：完整商品事实确定性映射渠道属性、BRAND默认Genérica、MODEL已有型号优先否则合并listing商品编码/独立listing各SKU编码、保护人工值，优化必填/可选布局。先完成可交付规则映射；不要伪造AI能力。",
+  "mode": "implementation",
+  "thinking": "high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/src/commerce_ops/web/static/css/channel.css",
+    "commerce-ops/src/commerce_ops/web/templates/listing_plan.html",
+    "commerce-ops/src/commerce_ops/web/api/channel.py",
+    "commerce-ops/src/commerce_ops/cli/channel_composition.py",
+    "commerce-ops/src/commerce_ops/application/channel/**",
+    "commerce-ops/tests/*channel*",
+    "commerce-ops/tests/*listing*"
+  ],
+  "forbidden_paths": [
+    "**/secrets/**",
+    "**/.env",
+    "**/workspace/**",
+    "deploy/**",
+    "product-core/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_web.py",
+    "git diff --check"
+  ],
+  "acceptance_criteria": [
+    "先读取相关代码/AGENTS。你不独占代码库，不回退别人修改。普通代码仅允许写集，若发现需要扩大写集先报告。单提交交付。",
+    "读取已有商品查询Application接口将商品fact/title/description提供给发布页，按语义别名brand/marca、model/modelo、material、medidas映射，保持未知为空。已有人工值（包括手动清空）在重绘/重新映射/切换组合方式时不能覆盖；换商品/类目要正确清理和重新计算。",
+    "用户确认BRAND：已有品牌优先，缺省Genérica；旧ML publish_create.py facts.get brand Generica为依据，需规范重音匹配官方值域。Paris必须通过现有官方选项解析，不填伪造ID。",
+    "MODEL：商品已有型号优先；one_listing_with_variations用product_key，one_listing_per_sku每个输出用对应internal_sku。必须检查后端payload compositor保证独立listing不共用一个MODEL；人工显式MODEL优先。不要把default占位误标商品事实。",
+    "字段填充来源中文提示：商品库/默认品牌/商品编码/SKU编码/人工修改/待补充。必填优先分组，可选折叠，中文字段标签附官方ID，保留现有视觉风格与所有既有DOM hooks。不新增依赖。",
+    "模型辅助映射若需超范围端口改动，报告精确缺口，不假装已实现；本任务先保证基础事实映射和两字段正确。",
+    "测试应覆盖真实行为：品牌保留与默认、模式每SKU MODEL、人工覆盖、值域限制、多商品切换状态。验证命令按实际现有测试路径调整，提供命令退出码。不要生产写入或读敏感数据。",
+    "交付提交、文件清单、测试、风险与未完成项，主代理做真实浏览器验收。"
+  ]
+}
