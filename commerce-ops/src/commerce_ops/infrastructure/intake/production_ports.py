@@ -1361,30 +1361,32 @@ def _derive_identity(*parts: str) -> str:
 def _feature_code(value: object, *, field: str) -> str | None:
     """维度当前 code → SKU 特征代码（大写 ASCII 字母/数字，1–5 位）。
 
-    确定性映射：保留大写 ASCII 字母/数字；空/非 ASCII 后为空或超 5 位一律
-    fail-closed（reason ``feature_code_mapping_unsafe``）——**不截断、不猜码**，
-    避免静默代码冲突。模型使用的标准“无尺码”值及尺寸字典中登记的机器别名
+    确定性映射：已有合法短码保持不变；非空长码或非 ASCII 名称派生
+    SHA-256 五位短码。商品维度原值不变，正式 SKU 分配仍执行唯一性校验。模型使用的标准“无尺码”值及尺寸字典中登记的机器别名
     映射为平台 SKU 约定的短码 ``OS``。None（维度无当前值）→ None。
     """
     if value is None:
         return None
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not value.strip() or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
+    ):
         raise InvalidStateError(
             "a dimension code cannot be mapped to a safe SKU feature code",
             details={"field": field, "reason": REASON_FEATURE_CODE_UNSAFE},
         )
     # AI schema 的默认尺寸 code 为 ``one_size``，其直译 ``ONESIZE`` 超过
     # SKU 特征码 5 位上限。对尺寸字典已登记的机器别名使用同一短码；其它
-    # 超长值绝不静默截断或猜测，避免产生可能冲突的 SKU 编码。
-    alias = _ONE_SIZE_FEATURE_CODE_ALIASES.get(value.strip().lower())
+    # 超长值通过确定性摘要映射，最终 SKU 唯一性仍由分配器判定。
+    alias = (_ONE_SIZE_FEATURE_CODE_ALIASES.get(value.strip().lower())
+             if field == "size_code" else None)
     if alias is not None:
         return alias
     mapped = "".join(ch for ch in value.upper() if ch in _UPPER_ALNUM)
     if not mapped or _FEATURE_CODE_RE.fullmatch(mapped) is None:
-        raise InvalidStateError(
-            "a dimension code cannot be mapped to a safe SKU feature code",
-            details={"field": field, "reason": REASON_FEATURE_CODE_UNSAFE},
-        )
+        # Include the dimension namespace; never truncate a natural-language code.
+        mapped = hashlib.sha256(
+            (field + ":" + value).encode("utf-8")
+        ).hexdigest()[:5].upper()
     return mapped
 
 

@@ -790,13 +790,17 @@ def test_submission_preparation_is_deterministic_idempotent_and_fail_closed() ->
     assert adapter.prepare(session=drifted, idempotency_key="ik-e2e-0001"
                            ).mutation_id != first.mutation_id
 
-    # 反例：不可安全映射的 SKU 特征代码（>5 大写字母数字）→ fail-closed
-    long_session = _review_session_state(
-        "isn-prep-0003", manifest,
-        proposal=_review_proposal(color_code="negrobrillante"))
-    with pytest.raises(InvalidStateError) as exc:
-        adapter.prepare(session=long_session, idempotency_key="ik-e2e-0001")
-    assert exc.value.details.get("reason") == REASON_FEATURE_CODE_UNSAFE
+    # Natural-language dimensions keep their facts and receive stable SKU codes.
+    for color in ("azul_celeste", "negrobrillante", "marron_oscuro"):
+        long_session = _review_session_state(
+            "isn-prep-0003", manifest,
+            proposal=_review_proposal(color_code=color))
+        prepared = adapter.prepare(session=long_session, idempotency_key="ik-e2e-0001")
+        row = prepared.identity_plan.variants[0]
+        assert 1 <= len(row.color_code) <= 5
+        assert row.color_code.isascii() and row.color_code.isalnum()
+        assert row.variant_key == color + "-m"
+        assert prepared == adapter.prepare(session=long_session, idempotency_key="ik-e2e-0001")
 
     # 反例：多命名 Style（无款式代码确认接缝）→ fail-closed
     multi = _review_session_state(
