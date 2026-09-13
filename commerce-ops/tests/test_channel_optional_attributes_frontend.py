@@ -54,9 +54,10 @@ const first=request();
 assert.equal(calls,1); assert.equal(state.optionalAi.status,'loading'); assert.equal(nextDisabled,true);
 assert.equal(await request({manual:true}),false); assert.equal(calls,1);
 state.attributes.MATERIAL='algodón'; state.attributeSources.MATERIAL='manual';
-resolve({data:{attributes:{MATERIAL:'lana'},unfilled_attributes:{COLOR:'insufficient_evidence'}}}); await first; await new Promise(setImmediate);
+    resolve({data:{attributes:{MATERIAL:'lana'},unfilled_attributes:{COLOR:'insufficient_evidence'},variant_attributes:{red:{COLOR:'rojo'}}}}); await first; await new Promise(setImmediate);
 assert.equal(state.attributes.MATERIAL,'algodón'); assert.equal(nextDisabled,false);
-assert.equal(state.optionalAi.unfilled.COLOR,'insufficient_evidence');
+    assert.equal(state.optionalAi.unfilled.COLOR,'insufficient_evidence');
+    assert.equal(state.optionalAi.variantAttributes.red.COLOR,'rojo');
 const [,input,,missing]=productInputFor(schema[1]);
 assert.equal(input.attrs['aria-describedby'],'attr-unfilled-COLOR');
 assert.match(missing.textContent,/AI 暂无法判断/);
@@ -191,6 +192,50 @@ await runSaveDraft();assert.equal(reads,1);assert.equal(paint,1);assert.equal(sa
 fail=true;await runSaveDraft();assert.equal(saved,2);assert.equal(reads,2);
 assert.equal(state.inFlight,false);assert.equal(state.mediaPrep,null);
 })();
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_variation_cell_color_custom_datalist_and_manual_clear(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    function = source[source.index('  function variationCellFor('):source.index('  //: 变体维度勾选切换')]
+    driver = tmp_path / 'variation-cell.cjs'
+    driver.write_text(r'''
+const assert=require('node:assert/strict');
+const state={variationAttributes:{SKU:{COLOR:''}},variationAttributeSources:{SKU:{}},optionalAi:{unfilledVariant:{}}};
+const el=(tag,attrs,children=[])=>({tag,attrs:attrs||{},value:attrs&&attrs.value||'',children:[...(Array.isArray(children)?children:[])],events:{},append(...xs){this.children.push(...xs)},addEventListener(k,f){this.events[k]=f;},setAttribute(){}});
+const variationValueKind=()=> 'official'; const attributeShortLabel=id=>id;
+const OPTIONAL_UNFILLED_ZH={};
+''' + function + r'''
+const holder=variationCellFor({internal_sku:'SKU',variant_key:'red'},'COLOR',{attribute_id:'COLOR',domain:['rojo']});
+const input=holder.children[0]; assert.equal(input.attrs.list,'variant-color-domain-SKU');
+assert.equal(holder.children[1].tag,'datalist');assert.equal(holder.children[1].children[0].value,'rojo');
+input.value='rojo - regalos';input.events.input();assert.equal(state.variationAttributes.SKU.COLOR,'rojo - regalos');assert.equal(state.variationAttributeSources.SKU.COLOR,'manual');
+input.value='';input.events.input();assert.equal(state.variationAttributes.SKU,undefined);assert.equal(state.variationAttributeSources.SKU.COLOR,'manual');
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_reconcile_schema_keeps_custom_color_and_clears_invalid_size(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    function = source[source.index('  function reconcileVariationToSchema('):source.index('  // ----- 第 3 步')]
+    driver = tmp_path / 'variation-schema.cjs'
+    driver.write_text(r'''
+const assert=require('node:assert/strict');
+const state={variationDims:['COLOR','SIZE'],categorySchema:[{attribute_id:'COLOR',allow_variations:true,domain:['rojo']},{attribute_id:'SIZE',allow_variations:true,domain:['M']}],variationAttributes:{SKU:{COLOR:'rojo - regalos',SIZE:'XL'}}};
+''' + function + r'''
+const cleared=reconcileVariationToSchema();
+assert.equal(state.variationAttributes.SKU.COLOR,'rojo - regalos');
+assert.equal(state.variationAttributes.SKU.SIZE,undefined);
+assert.deepEqual(cleared,['SIZE']);
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr

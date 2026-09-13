@@ -4070,7 +4070,9 @@ async function initPlanPage() {
         if (OPTIONAL_UNFILLED_ZH[reason]) unfilled[attr.attribute_id] = reason;
       }
       state.optionalAi = { status: "success", context, request: requestId, attempted: true, error: "",
-        filled: result.filled.length, unfilled };
+        filled: result.filled.length, unfilled,
+        variantAttributes: state.optionalAi.variantAttributes || {},
+        unfilledVariant: state.optionalAi.unfilledVariant || {} };
       paintCategoryAttributes($("category-attributes"));
       paintSteps();
       return true;
