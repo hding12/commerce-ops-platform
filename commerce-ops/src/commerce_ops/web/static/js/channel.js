@@ -2611,7 +2611,9 @@ async function initPlanPage() {
       if (state.confirmed) return; // 已确认：禁止继续前进
       const issue = currentStepIssue();
       if (issue) {
-        setNotice(`第 ${state.step} 步：${issue}`, "editor");
+        const message = `暂时无法进入下一步：${issue}`;
+        setNotice(message, "editor");
+        $("wizard-hint").textContent = message;
         return;
       }
       if (state.step === 2) {

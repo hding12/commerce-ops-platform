@@ -61,3 +61,33 @@ assert.equal(m.optionalAttributesRequest({description:' d '}).description,'d');
 ''', encoding='utf-8')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+def test_next_button_shows_validation_reason_at_navigation(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    function = source[source.index('  function bindStepNav()'):source.index('  function currentStepIssue()')]
+    driver = tmp_path / 'navigation.cjs'
+    driver.write_text('''
+const assert = require('node:assert/strict');
+const state={step:2,confirmed:false};
+const nodes={};
+const $=id=>nodes[id] ||= {textContent:'',addEventListener(type,fn){this.click=fn;}};
+let next=0, issue='请填写必填属性：COLOR';
+const currentStepIssue=()=>issue;
+const setNotice=()=>{};
+const syncSelectionsFromContent=()=>{};
+const syncStep3Rows=()=>{};
+const gotoStep=step=>{next=step};
+''' + function + '''
+bindStepNav();
+(async()=>{
+await $('wizard-next').click();
+assert.match($('wizard-hint').textContent,/COLOR/);
+assert.equal(next,0);
+issue='';await $('wizard-next').click();assert.equal(next,3);
+})();
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
