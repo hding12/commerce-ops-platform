@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 
 from commerce_ops.application.channel.adapter import PreflightResult
@@ -27,6 +28,31 @@ from .bridge import ChannelAdapterBridge
 
 _MERCADO_FAILURE_TYPES: tuple[type[BaseException], ...] = (_MercadoChannelError,)
 _MERCADO_TRANSPORT_TYPES: tuple[type[BaseException], ...] = (_MercadoUncertainTransportError,)
+
+_SAFE_CATEGORY_MESSAGES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("required_attribute_missing", re.compile(
+        r"^required attribute ([A-Z0-9_]{1,64}) has no value in the plan$"),
+        "required_attribute_missing"),
+    ("fixed_attribute_conflict", re.compile(
+        r"^attribute ([A-Z0-9_]{1,64}) is fixed by the category and must not be set$"),
+        "fixed_attribute_conflict"),
+    ("attribute_value_not_in_domain", re.compile(
+        r"^attribute ([A-Z0-9_]{1,64}) value is not in the official value list$"),
+        "attribute_value_not_in_domain"),
+)
+
+
+def _safe_category_message(check: object, message: object) -> str | None:
+    """把已冻结的 Mercado 规则正文压缩为不含原文的安全标记。"""
+    if not isinstance(check, str) or not isinstance(message, str):
+        return None
+    for name, pattern, token in _SAFE_CATEGORY_MESSAGES:
+        if check != name:
+            continue
+        match = pattern.fullmatch(message)
+        if match is not None:
+            return f"{token}:{match.group(1)}"
+    return None
 
 
 class MercadoChannelAdapterBridge(ChannelAdapterBridge):
@@ -47,7 +73,7 @@ class MercadoChannelAdapterBridge(ChannelAdapterBridge):
         )
 
     def preflight(self, account, plan) -> PreflightResult:
-        """把 Mercado 官方类目/属性检查名映射到平台合同，保留原始结论。"""
+        """把 Mercado 官方类目/属性检查名映射到平台合同并清洗已知字段原因。"""
         result = super().preflight(account, plan)
         category_checks = {
             "category", "category_missing", "category_off_site", "category_not_found",
@@ -56,7 +82,12 @@ class MercadoChannelAdapterBridge(ChannelAdapterBridge):
             "fixed_attribute_conflict", "attribute_value_not_in_domain",
             "attribute_free_text",
         }
-        return replace(result, items=tuple(
-            replace(item, check="category_schema") if item.check in category_checks else item
-            for item in result.items
-        ))
+        items = []
+        for item in result.items:
+            normalized = _safe_category_message(item.check, item.message)
+            if normalized is not None:
+                item = replace(item, message=normalized)
+            if item.check in category_checks:
+                item = replace(item, check="category_schema")
+            items.append(item)
+        return replace(result, items=tuple(items))

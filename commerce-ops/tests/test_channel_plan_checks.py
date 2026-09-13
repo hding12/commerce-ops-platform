@@ -547,6 +547,56 @@ def test_category_item_failure_message_may_point_at_internal_sku() -> None:
     assert "bearer-token-xyz" not in message
 
 
+def test_category_item_known_details_are_specific_and_grouped_safely() -> None:
+    h = _Harness()
+    h.adapter.preflight_result = PreflightResult(
+        items=(
+            PreflightItemResult(
+                ok=False, check=CATEGORY_ITEM_CHECK, internal_sku="sku-a",
+                message="required_attribute_missing:MATERIAL",
+            ),
+            PreflightItemResult(
+                ok=False, check=CATEGORY_ITEM_CHECK, internal_sku="sku-b",
+                message="attribute_value_not_in_domain:SIZE",
+            ),
+        ),
+        performed_at=t(2),
+    )
+    row = _row_map(h.build().run(default_plan()))[CHECK_CATEGORY_SCHEMA]
+    assert "缺少官方必填属性：MATERIAL" in (row.message or "")
+    assert "属性值不符合官方允许范围：SIZE" in (row.message or "")
+    assert "sku-a" in (row.message or "") and "sku-b" in (row.message or "")
+
+
+def test_category_item_unrecognized_detail_uses_generic_without_leaking_text() -> None:
+    h = _Harness()
+    secret = "required attribute MATERIAL has no value; bearer-token-xyz"
+    h.adapter.preflight_result = PreflightResult(
+        items=(PreflightItemResult(
+            ok=False, check=CATEGORY_ITEM_CHECK, internal_sku=None, message=secret,
+        ),),
+        performed_at=t(2),
+    )
+    row = _row_map(h.build().run(default_plan()))[CHECK_CATEGORY_SCHEMA]
+    assert row.message == "官方类目或必填属性校验未通过，请重新确认类目与属性"
+    assert secret not in (row.message or "")
+    assert "bearer-token-xyz" not in (row.message or "")
+
+
+def test_category_item_known_detail_mentions_other_failures_without_claiming_completeness() -> None:
+    h = _Harness()
+    h.adapter.preflight_result = PreflightResult(
+        items=(
+            PreflightItemResult(ok=False, check=CATEGORY_ITEM_CHECK, message="required_attribute_missing:MATERIAL"),
+            PreflightItemResult(ok=False, check=CATEGORY_ITEM_CHECK, message="opaque channel detail"),
+        ),
+        performed_at=t(2),
+    )
+    message = (_row_map(h.build().run(default_plan()))[CHECK_CATEGORY_SCHEMA].message or "")
+    assert "缺少官方必填属性：MATERIAL" in message
+    assert "另有其他官方类目校验失败" in message
+
+
 def test_preflight_missing_category_schema_item_is_contract_drift() -> None:
     """preflight 结果必须含 ``category_schema`` 项（官方类目/属性实时校验结论）。"""
     h = _Harness()
@@ -586,7 +636,7 @@ def test_prices_missing_or_changed_fail() -> None:
     row = rows[CHECK_PRICES_SET]
     assert row.ok is False
     message = row.message or ""
-    assert "尚未设置官方售价" in message and "sku-a" in message
+    assert "尚未设置本地渠道售价" in message and "sku-a" in message
     assert "售价与计划不一致" in message and "sku-b" in message
     # 售价检查每 member 恰一次；preflight 仍恰执行一次。
     assert h.price_port.calls == [(ACCOUNT_KEY, "sku-a"), (ACCOUNT_KEY, "sku-b")]

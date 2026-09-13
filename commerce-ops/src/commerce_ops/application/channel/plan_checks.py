@@ -89,6 +89,7 @@ Protocol 依赖本对象：构造期/调用期均不导入本模块以外实现�
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -228,7 +229,11 @@ def _adapter_plan(plan: ListingPlan) -> ListingPlan:
 _MSG_CATEGORY_UNAVAILABLE: Final[str] = "官方类目校验暂不可用，请稍后重试"
 _MSG_CATEGORY_INVALID_GENERIC: Final[str] = "官方类目或必填属性校验未通过，请重新确认类目与属性"
 _MSG_CATEGORY_INVALID_SKU: Final[str] = "官方类目或必填属性校验未通过：{ids}"
-_MSG_PRICE_MISSING: Final[str] = "尚未设置官方售价：{ids}"
+_MSG_CATEGORY_REQUIRED: Final[str] = "缺少官方必填属性：{ids}"
+_MSG_CATEGORY_FIXED: Final[str] = "固定属性不可修改：{ids}"
+_MSG_CATEGORY_DOMAIN: Final[str] = "属性值不符合官方允许范围：{ids}"
+_MSG_CATEGORY_OTHER: Final[str] = "另有其他官方类目校验失败"
+_MSG_PRICE_MISSING: Final[str] = "尚未设置本地渠道售价：{ids}"
 _MSG_PRICE_CHANGED: Final[str] = "售价与计划不一致，请更新计划：{ids}"
 _MSG_HERO_EMPTY: Final[str] = "尚未选择主图版本"
 _MSG_HERO_UNCOVERED: Final[str] = "部分 SKU 缺少可用主图：{ids}"
@@ -237,6 +242,10 @@ _MSG_INVENTORY_SHORT: Final[str] = "库存不足：{ids}"
 _MSG_PREFLIGHT_ITEM: Final[str] = "渠道预检未通过：{ids}"
 _MSG_PREFLIGHT_ITEM_GENERIC: Final[str] = "渠道预检未通过，请检查计划内容后重试"
 _MSG_PREFLIGHT_UNAVAILABLE: Final[str] = "渠道预检暂不可用，请稍后重试"
+
+_SAFE_CATEGORY_DETAIL_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(required_attribute_missing|fixed_attribute_conflict|attribute_value_not_in_domain):([A-Z0-9_]+)$"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +266,13 @@ def _as_token(value: object) -> str | None:
     if hasattr(value, "value") and isinstance(value.value, str):
         return value.value
     return None
+
+
+def _safe_category_detail(message: object) -> tuple[str, str] | None:
+    if not isinstance(message, str):
+        return None
+    match = _SAFE_CATEGORY_DETAIL_RE.fullmatch(message)
+    return None if match is None else (match.group(1), match.group(2))
 
 
 def _looks_classified_failure(exc: BaseException) -> bool:
@@ -604,11 +620,33 @@ class ChannelPlanChecksService:
                 item.internal_sku for item in failed if item.internal_sku is not None
             )
         )
-        message = (
-            _MSG_CATEGORY_INVALID_SKU.format(ids=_fmt_ids(failed_skus))
-            if failed_skus
-            else _MSG_CATEGORY_INVALID_GENERIC
-        )
+        details: dict[str, list[str]] = {}
+        for item in failed:
+            detail = _safe_category_detail(item.message)
+            if detail is not None:
+                details.setdefault(detail[0], []).append(detail[1])
+        unknown_failed = any(_safe_category_detail(item.message) is None for item in failed)
+        if details:
+            labels = {
+                "required_attribute_missing": _MSG_CATEGORY_REQUIRED,
+                "fixed_attribute_conflict": _MSG_CATEGORY_FIXED,
+                "attribute_value_not_in_domain": _MSG_CATEGORY_DOMAIN,
+            }
+            detail_parts = [
+                labels[kind].format(ids=_fmt_ids(tuple(dict.fromkeys(ids))))
+                for kind, ids in details.items()
+            ]
+            message = "；".join(detail_parts)
+            if failed_skus:
+                message += f"（涉及 SKU：{_fmt_ids(failed_skus)}）"
+            if unknown_failed:
+                message += f"；{_MSG_CATEGORY_OTHER}"
+        else:
+            message = (
+                _MSG_CATEGORY_INVALID_SKU.format(ids=_fmt_ids(failed_skus))
+                if failed_skus
+                else _MSG_CATEGORY_INVALID_GENERIC
+            )
         return PlanCheck(
             check=CHECK_CATEGORY_SCHEMA,
             ok=False,

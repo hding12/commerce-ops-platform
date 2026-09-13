@@ -958,6 +958,25 @@ def test_mercado_preflight_normalizes_category_contract(check, ok):
     assert len(adapter.calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("check", "raw", "safe"),
+    [
+        ("required_attribute_missing", "required attribute MATERIAL has no value in the plan", "required_attribute_missing:MATERIAL"),
+        ("fixed_attribute_conflict", "attribute FIXED_COLOR is fixed by the category and must not be set", "fixed_attribute_conflict:FIXED_COLOR"),
+        ("attribute_value_not_in_domain", "attribute SIZE value is not in the official value list", "attribute_value_not_in_domain:SIZE"),
+    ],
+)
+def test_mercado_preflight_normalizes_known_category_detail_without_raw_text(check, raw, safe):
+    from commerce_ops.adapters.channel.mercado import MercadoChannelAdapterBridge
+    docs = _success_docs()
+    docs['preflight'] = {'items': [
+        {'check': check, 'ok': False, 'message': raw, 'internal_sku': None},
+    ], 'performed_at': _TS}
+    result = MercadoChannelAdapterBridge(adapter=FakeOkAdapter(docs)).preflight(make_account(), make_plan())
+    assert result.items[0].message == safe
+    assert raw not in result.items[0].message
+
+
 def test_real_mercado_preflight_reaches_platform_category_check():
     from mercado_ops.adapters.v2 import MercadoChannelAdapter
     from mercado_ops.adapters.v2.transport import FakeHttpTransport
