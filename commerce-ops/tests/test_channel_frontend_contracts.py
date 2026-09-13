@@ -879,6 +879,8 @@ def test_channel_js_no_innerhtml_no_external_urls() -> None:
                   "document.write", "eval(", "new Function",
                   "http://", "https://", "//cdn."):
         assert token not in src, f"channel.js 代码禁止出现：{token}"
+    assert "渠道错误码：" in src
+    assert "text: attemptDetail" in src
     # 只使用本地 ES Module（路径前缀 /static/ 与相对 /api 均不含外链协议）
     assert "/static/js/channel.js" not in src  # 模块自身不引用自己
     assert "encodeURIComponent(" in src

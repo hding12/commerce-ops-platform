@@ -2374,6 +2374,15 @@ async function initListingPage() {
     for (const group of list) {
       const sub = group.submission || {};
       const jobs = Array.isArray(group.jobs) ? group.jobs : [];
+      const latestAttempt = sub.latest_attempt;
+      const causeCodes = latestAttempt && Array.isArray(latestAttempt.cause_codes)
+        ? latestAttempt.cause_codes.filter((code) => typeof code === "string" && code.length > 0)
+        : [];
+      const attemptDetail = latestAttempt && latestAttempt.error_code
+        ? `渠道错误码：${[latestAttempt.error_code, ...causeCodes].join("、")}`
+        : latestAttempt && latestAttempt.uncertain_reason
+          ? `结果待确认：${latestAttempt.uncertain_reason}`
+          : null;
       const box = el("div", { class: "submission-card", "data-id": sub.submission_id }, [
         el("div", { class: "submission-head" }, [
           el("span", { class: "mono", text: sub.submission_id }),
@@ -2385,6 +2394,9 @@ async function initListingPage() {
           : null,
         sub.needs_review_reason
           ? el("p", { class: "hint muted", text: `复核说明：${sub.needs_review_reason}` })
+          : null,
+        attemptDetail
+          ? el("p", { class: "hint muted", text: attemptDetail })
           : null,
         sub.status === "unknown"
           ? el("p", { class: "hint muted", text: "结果未知：系统不会自动重发，请先发起只读对账确认渠道是否存在该 Listing。" })

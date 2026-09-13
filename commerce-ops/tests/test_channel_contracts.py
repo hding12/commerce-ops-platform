@@ -884,8 +884,51 @@ def test_submission_failed_is_explicit_only_and_cancellable_states() -> None:
     assert failed.attempts[0].error is error
     # 明确失败不自动重试：没有 SENDING→SENDING / FAILED→QUEUED 边
     assert not ch.can_transition(ch.SubmissionStatus.FAILED, ch.SubmissionStatus.QUEUED)
+    public = failed.to_public()
+    assert public["latest_attempt"] == {
+        "sequence": 1,
+        "outcome": "failed",
+        "error_code": None,
+        "cause_codes": [],
+    }
+    assert "exchange" not in public["latest_attempt"]
     with pytest.raises(InvalidStateError):
         failed.queue(at=t(9))
+
+
+def test_submission_public_latest_attempt_contains_only_safe_cause_summary() -> None:
+    submission = make_submission().queue(at=t(5)).send_started(at=t(6))
+    error = ch.ChannelError(
+        kind=ch.ChannelFailureKind.LISTING,
+        message="safe fixed message",
+        code="validation_error",
+        details={"cause_codes": ["invalid_title"], "http_status": 422},
+    )
+    failed = submission.fail(make_attempt(submission, outcome=ch.AttemptOutcome.FAILED, error=error))
+    latest = failed.to_public()["latest_attempt"]
+    assert latest == {
+        "sequence": 1,
+        "outcome": "failed",
+        "error_code": "validation_error",
+        "cause_codes": ["invalid_title"],
+    }
+    assert "exchange" not in latest and "payload" not in latest
+
+
+def test_submission_public_latest_attempt_exposes_uncertain_reason_only() -> None:
+    submission = make_submission().queue(at=t(5)).send_started(at=t(6))
+    unknown = submission.mark_unknown(
+        make_attempt(
+            submission,
+            outcome=ch.AttemptOutcome.UNKNOWN,
+            uncertain_reason=ch.UncertainReason.TIMEOUT,
+        )
+    )
+    assert unknown.to_public()["latest_attempt"] == {
+        "sequence": 1,
+        "outcome": "unknown",
+        "uncertain_reason": "timeout",
+    }
 
 
 def test_submission_cancel_rules() -> None:

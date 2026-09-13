@@ -37,6 +37,7 @@ from .client import (
     CredentialFailureReason,
     MeliClient,
     TokenProvider,
+    extract_error_cause_codes,
     extract_error_identifier,
 )
 from .contracts import (
@@ -699,9 +700,13 @@ class MercadoChannelAdapter:
             kind = ChannelFailureKind.CHANNEL_UNAVAILABLE
             message = "channel returned an unexpected failure"
         code = extract_error_identifier(exc.body_bytes)
+        cause_codes = extract_error_cause_codes(exc.body_bytes)
+        details: dict[str, Any] = {"http_status": status}
+        if cause_codes:
+            details["cause_codes"] = list(cause_codes)
         return ChannelError(
             kind,
             message,
             code=code,
-            details={"http_status": status},
+            details=details,
         )

@@ -84,6 +84,8 @@ _PICTURE_UPLOAD_PARTS: dict[str, tuple[str, str]] = {
 # Authorization header 中访问 token 的合理上界（超长一律按非法 token 拒绝，
 # 避免畸形/滥用值进入 header）。
 MAX_TOKEN_LENGTH = 512
+MAX_ERROR_CAUSE_CODES = 8
+MAX_ERROR_CAUSE_CODE_LENGTH = 160
 
 
 def _token_character_unsafe(ch: str) -> bool:
@@ -150,16 +152,57 @@ class CredentialFailure(Exception):
         return f"CredentialFailure(reason={self.reason.value})"
 
 
+def _decoded_error_document(body_bytes: bytes) -> Any:
+    if not body_bytes:
+        return None
+    try:
+        return json.loads(body_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def extract_error_cause_codes(body_bytes: bytes) -> tuple[str, ...]:
+    """Extract a bounded allowlist of identifier-shaped cause codes only.
+
+    Error response messages and arbitrary fields are deliberately ignored.  The
+    result is suitable for ``ChannelError.details`` and never contains the raw
+    response body.
+    """
+    parsed = _decoded_error_document(body_bytes)
+    if not isinstance(parsed, dict):
+        return ()
+    causes = parsed.get("cause")
+    if isinstance(causes, dict):
+        causes = [causes]
+    if not isinstance(causes, list):
+        return ()
+    result: list[str] = []
+    for cause in causes:
+        if not isinstance(cause, dict):
+            continue
+        code = cause.get("code")
+        if not isinstance(code, str):
+            continue
+        cleaned = code.strip()
+        if (
+            cleaned
+            and len(cleaned) <= MAX_ERROR_CAUSE_CODE_LENGTH
+            and is_identifier_shaped(cleaned, max_length=MAX_ERROR_CAUSE_CODE_LENGTH)
+            and cleaned not in result
+        ):
+            result.append(cleaned)
+        if len(result) >= MAX_ERROR_CAUSE_CODES:
+            break
+    return tuple(result)
+
+
 def extract_error_identifier(body_bytes: bytes) -> str | None:
     """从 Meli 错误正文**只提取稳定标识符形状**的 ``code``/``error``/``cause`` 值。
 
     失败/非标识符/疑似自由文本一律返回 None（message 永不回显正文）。
     """
-    if not body_bytes:
-        return None
-    try:
-        parsed = json.loads(body_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    parsed = _decoded_error_document(body_bytes)
+    if parsed is None:
         return None
     candidates: list[Any] = []
     if isinstance(parsed, dict):

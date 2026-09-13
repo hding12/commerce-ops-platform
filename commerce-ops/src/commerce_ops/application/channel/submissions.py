@@ -637,6 +637,24 @@ class Submission:
 
     def to_public(self) -> dict[str, Any]:
         """确定性 JSON 安全公开结构（payload 只暴露版本/长度/哈希）。"""
+        latest_attempt: dict[str, Any] | None = None
+        if self.attempts:
+            attempt = self.attempts[-1]
+            latest_attempt = {
+                "sequence": attempt.sequence,
+                "outcome": attempt.outcome.value,
+            }
+            if attempt.error is not None:
+                latest_attempt["error_code"] = attempt.error.code
+                raw_causes = attempt.error.details.get("cause_codes", [])
+                if isinstance(raw_causes, (list, tuple)):
+                    latest_attempt["cause_codes"] = [
+                        value for value in raw_causes if isinstance(value, str)
+                    ]
+                else:
+                    latest_attempt["cause_codes"] = []
+            elif attempt.uncertain_reason is not None:
+                latest_attempt["uncertain_reason"] = attempt.uncertain_reason.value
         return {
             "submission_id": self.submission_id,
             "channel": self.channel.value,
@@ -650,6 +668,7 @@ class Submission:
             "idempotency_key": self.idempotency_key,
             "resubmits_submission_id": self.resubmits_submission_id,
             "attempt_count": len(self.attempts),
+            "latest_attempt": latest_attempt,
             "created_by": self.created_by,
             "created_at": to_iso8601(self.created_at),
             "updated_at": to_iso8601(self.updated_at),

@@ -36,14 +36,43 @@ from mercado_ops.adapters.v2 import (
 )
 from mercado_ops.adapters.v2 import rules
 from mercado_ops.adapters.v2._clean import canonical_json_bytes
-from mercado_ops.adapters.v2.client import MeliClient
+from mercado_ops.adapters.v2.client import MeliClient, extract_error_cause_codes, extract_error_identifier
 from mercado_ops.adapters.v2.contracts import CategoryAttribute
 from mercado_ops.adapters.v2.errors import ErrorScope
+from mercado_ops.adapters.v2.transport import HttpFailure
 from mercado_ops.adapters.v2.sanitize import (
     BODY_REDACTION_MARKER,
     sanitize_body_bytes,
     sanitize_headers,
 )
+
+
+def test_http_cause_codes_are_bounded_identifier_only_and_safe() -> None:
+    body = json.dumps({
+        "error": "validation_error",
+        "message": "Bearer secret must never be retained",
+        "cause": [
+            {"code": "invalid_title"},
+            {"code": "invalid_title"},
+            {"code": "bad value; do not echo"},
+            *({"code": f"cause_{i}"} for i in range(20)),
+        ],
+    }).encode()
+    assert extract_error_identifier(body) == "validation_error"
+    assert extract_error_cause_codes(body) == tuple(["invalid_title"] + [f"cause_{i}" for i in range(7)])
+    assert "Bearer" not in repr(extract_error_cause_codes(body))
+
+
+def test_http_error_details_keep_only_safe_cause_codes() -> None:
+    error = MercadoChannelAdapter._channel_error_from_http(
+        HttpFailure(
+            422,
+            json.dumps({"error": "validation_error", "message": "token=secret", "cause": [{"code": "invalid_title"}]}).encode(),
+        )
+    )
+    assert error.code == "validation_error"
+    assert dict(error.details) == {"http_status": 422, "cause_codes": ["invalid_title"]}
+    assert "token" not in repr(error.details)
 from mercado_ops.adapters.v2.transport import (
     FakeHttpTransport,
     TransportFailure,
