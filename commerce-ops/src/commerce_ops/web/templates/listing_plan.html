@@ -124,7 +124,7 @@
         <header class="panel-head">
           <h2 id="step-2-title">第 2 步 · 发布内容</h2>
           <p class="panel-desc muted">入库商品会自动带入商品事实：标题/描述初稿与可映射的渠道属性
-            （品牌/型号/材质/尺寸，按语义别名匹配；未知保持为空，不猜测、不调用 AI 生成发布内容）。
+            （品牌/型号/材质/尺寸，按语义别名匹配）。可选属性会结合商品字段、全部变体主图与描述由 AI 补全；运行期间请等待，完成后复核。
             缺省品牌为 Genérica（按官方值域重音不敏感匹配）；型号优先用商品已有型号，否则合并
             Listing 用商品编码、独立 Listing 用各自 SKU 编码。属性会标注来源（商品库/默认品牌/
             商品编码/SKU 编码/人工修改/待补充），你显式修改后系统不再覆盖。正式类目和数值仍由你
@@ -187,7 +187,7 @@
         <div id="plan-category-block" class="block">
           <h3 class="block-title">类目（正式 ID 由你确认）</h3>
           <p id="category-attributes-hint" class="hint muted">确定类目后按官方 Schema 显示属性：必填属性优先分组，
-            可选属性折叠；每个属性标注中文语义、官方 ID 与确定性填充来源。官方值域存在时只能选择官方西语值；
+            可选属性默认展开；每个属性标注中文语义、官方 ID 与填充来源。官方值域存在时只能选择官方西语值；
             值域外或缺少可映射的商品事实时保持“待补充”，不会填伪造值。</p>
           <div class="category-search-row">
             <div class="field-group">
