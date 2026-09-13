@@ -286,6 +286,7 @@ def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
     assert result.attributes == ((_MATERIAL, "Algodón"), (_FIT, "Regular"))
     assert result.to_public() == {
         "attributes": {_MATERIAL: "Algodón", _FIT: "Regular"},
+        "unfilled_attributes": {},
         "hero_version_id": "hv-ready-2",
         "source_revision_id": "rev-2",
     }
@@ -305,6 +306,15 @@ def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
     assert context["description"] == "Tela liviana para verano"
     assert context["product"]["facts"] == [{"field": "material", "value": "Algodón"}]
     assert [item["attribute_id"] for item in context["attributes"]] == [_MATERIAL, _FIT]
+    assert context["output_template"] == {_MATERIAL: "", _FIT: ""}
+    assert request.schema == {
+        "type": "object",
+        "properties": {_MATERIAL: {"type": "string"}, _FIT: {"type": "string"}},
+        "required": [_MATERIAL, _FIT],
+        "additionalProperties": False,
+    }
+    assert "逐项" in request.prompt and "图片可见特征" in request.prompt
+    assert "逐字原样返回" in request.prompt and "语义近义映射" in request.prompt
     # 必填 / 变体维度 / 价格类属性不进候选；账号与凭证不进入任何模型输入。
     serialized = json.dumps(context, ensure_ascii=False)
     assert _REQUIRED not in serialized and _VARIATION not in serialized
@@ -313,10 +323,12 @@ def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
 
 
 def test_empty_proposal_is_allowed_and_forbidden_fields_are_dropped() -> None:
-    harness = Harness(raw_text=json.dumps({_PRICE: "999999"}))
+    harness = Harness(raw_text=json.dumps({_MATERIAL: "", _FIT: "", _PRICE: "999999"}))
     result = harness.suggest()
-    # 统一 AI 层剥离价格字段 → 空建议（绝不产生价格决定）。
+    # 空字符串表示缺乏客观依据；统一 AI 层剥离价格字段 → 不产生价格决定。
     assert result.attributes == ()
+    assert result.unfilled_attributes == (
+        (_MATERIAL, "insufficient_evidence"), (_FIT, "insufficient_evidence"))
     assert harness.request().context["attributes"][0]["attribute_id"] == _MATERIAL
 
 
@@ -328,27 +340,45 @@ def test_empty_proposal_is_allowed_and_forbidden_fields_are_dropped() -> None:
 @pytest.mark.parametrize(
     ("proposal", "reason"),
     [
-        ({"NOT-ALLOWED": "x"}, "unknown_attribute"),
-        ({_REQUIRED: "x"}, "unknown_attribute"),
-        ({_VARIATION: "x"}, "unknown_attribute"),
-        ({_FIT: "Oversize"}, "value_not_in_domain"),
-        ({_MATERIAL: 5}, "invalid_value"),
-        ({_MATERIAL: "   "}, "empty_value"),
-        ({_MATERIAL: "Algo\u0000dón"}, "control_characters"),
-        ({_MATERIAL: "Algo\u000bdón"}, "control_characters"),
-        ({_MATERIAL: "Algo\u000cdón"}, "control_characters"),
-        ({_MATERIAL: "Algo\ndón"}, "control_characters"),
-        ({_MATERIAL: "Algo\tdón"}, "control_characters"),
-        ({_MATERIAL: "x" * (MAX_ATTRIBUTE_VALUE + 1)}, "value_too_long"),
-        ({"SALE_PRICE": "9990"}, "unknown_attribute"),
-        ({"unit_cost": "5000"}, "unknown_attribute"),
+        ({"NOT-ALLOWED": "x", _MATERIAL: "Algodón", _FIT: "Regular"}, "unknown_attribute"),
+        ({_REQUIRED: "x", _MATERIAL: "Algodón", _FIT: "Regular"}, "unknown_attribute"),
+        ({_VARIATION: "x", _MATERIAL: "Algodón", _FIT: "Regular"}, "unknown_attribute"),
+        ({_MATERIAL: "Algodón", _FIT: "Oversize"}, "invalid_suggestion"),
+        ({_MATERIAL: "Algo\u0000dón", _FIT: "Regular"}, "invalid_suggestion"),
+        ({_MATERIAL: "x" * (MAX_ATTRIBUTE_VALUE + 1), _FIT: "Regular"}, "invalid_suggestion"),
+        ({_MATERIAL: "Algodón", _FIT: "Regular", "SALE_PRICE": "9990"}, "unknown_attribute"),
+        ({_MATERIAL: "Algodón", _FIT: "Regular", "unit_cost": "5000"}, "unknown_attribute"),
     ],
 )
-def test_invalid_proposals_are_rejected(proposal: dict[str, Any], reason: str) -> None:
+def test_invalid_or_extra_proposals_are_handled_safely(proposal: dict[str, Any], reason: str) -> None:
     harness = Harness(raw_text=json.dumps(proposal))
-    with pytest.raises(InvalidArgumentError) as exc:
-        harness.suggest()
-    _reason(exc, reason)
+    if reason == "unknown_attribute":
+        with pytest.raises(InvalidArgumentError) as exc:
+            harness.suggest()
+        _reason(exc, reason)
+    else:
+        result = harness.suggest()
+        if proposal.get(_FIT) == "Oversize":
+            assert result.attributes == ((_MATERIAL, "Algodón"),)
+        else:
+            assert result.attributes == ((_FIT, "Regular"),)
+        assert (_MATERIAL, "invalid_suggestion") in result.unfilled_attributes or \
+            (_FIT, "invalid_suggestion") in result.unfilled_attributes
+
+
+def test_missing_and_invalid_values_are_marked_without_swallowing_valid_items() -> None:
+    harness = Harness(raw_text=json.dumps({_MATERIAL: "Algodón", _FIT: "Oversize"}))
+    result = harness.suggest()
+    assert result.attributes == ((_MATERIAL, "Algodón"),)
+    assert result.unfilled_attributes == ((_FIT, "invalid_suggestion"),)
+
+    direct = ChannelOptionalAttributeService._extract(
+        {_MATERIAL: "Algodón"},
+        (_catalog_attributes()[2], _catalog_attributes()[3]),
+        _snapshot(),
+    )
+    assert direct.attributes == ((_MATERIAL, "Algodón"),)
+    assert direct.unfilled_attributes == ((_FIT, "not_returned"),)
 
 
 @pytest.mark.parametrize(

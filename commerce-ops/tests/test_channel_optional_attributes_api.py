@@ -282,6 +282,7 @@ def test_success_shape_and_single_read_only_call() -> None:
     data = resp.json()["data"]
     assert data == {
         "attributes": {"MLC-MATERIAL": "Algodón"},
+        "unfilled_attributes": {},
         "hero_version_id": "hv-ready-2",
         "source_revision_id": "rev-2",
     }
