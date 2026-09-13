@@ -93,6 +93,7 @@ from commerce_ops.application.channel.accounts import Channel
 from commerce_ops.application.channel.media_preparation import ExternalPictureMapping
 from commerce_ops.application.channel.payload import FrozenPayload, freeze_payload
 from commerce_ops.application.channel.plans import (
+    MODEL_MODE_ATTRIBUTE_ID,
     ListingMode,
     ListingPlan,
     ListingPlanStatus,
@@ -294,9 +295,15 @@ def _member_by_sku(plan: ListingPlan, internal_sku: str) -> PlanMember | None:
 
 
 def _attribute_entries(content_attributes: Mapping[str, str]) -> list[dict[str, str]]:
-    """计划冻结 attributes → 按 attribute id 排序的 item 级条目（canonical）。"""
+    """计划冻结 attributes → 按 attribute id 排序的 item 级条目（canonical）。
+
+    内部预留键（``MODEL_MODE``：MODEL 填充语义，见 ``application.channel.plans``）
+    不属渠道属性，一律剥离不发送。
+    """
     entries: list[dict[str, str]] = []
     for attr_id, value in content_attributes.items():
+        if attr_id == MODEL_MODE_ATTRIBUTE_ID:
+            continue
         # ListingContent 构造已清洗/非空；此处仅防御性复核（fail-closed）。
         try:
             clean_id = _clean_identity_token(attr_id, field="attributes")

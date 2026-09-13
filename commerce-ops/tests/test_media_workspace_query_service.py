@@ -34,17 +34,27 @@ from __future__ import annotations
 
 import ast
 import json
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from core.v2 import (
     DEFAULT_KEY,
+    DecimalValue,
+    DurationValue,
+    EnumValue,
+    FieldState,
+    FieldValue,
     FormalText,
+    IdentifierValue,
     ItemStatus,
+    MeasurementValue,
     MediaRef,
+    MultiEnumValue,
     Product,
     ProductStatus,
+    RangeValue,
     SkuBasis,
     SkuRef,
     Style,
@@ -837,12 +847,12 @@ def test_public_projection_key_sets_are_frozen() -> None:
     assert set(public) == {
         "product_key", "product_name", "product_status", "product_type_key",
         "revision_id", "revision_number", "style_count", "variant_count",
-        "active_variant_count", "styles",
+        "active_variant_count", "styles", "product_facts",
     }
     assert list(public) == [
         "product_key", "product_name", "product_status", "product_type_key",
         "revision_id", "revision_number", "style_count", "variant_count",
-        "active_variant_count", "styles",
+        "active_variant_count", "styles", "product_facts",
     ]
     style = public["styles"][0]
     assert set(style) == {"style_id", "style_key", "name", "status", "variants"}
@@ -853,7 +863,8 @@ def test_public_projection_key_sets_are_frozen() -> None:
     }
     media = variant["detail_media"][0]
     assert set(media) == {"sha256", "filename"}
-    # 卫生：不含 fields 正文 / facts / actor / Repository / 渠道概念 / 路径。
+    # 卫生：不含 style/variant 字段正文 / facts 原始结构 / actor / Repository /
+    # 渠道概念 / 路径（product_facts 只含已解析的文本展示值）。
     blob = json.dumps(public, ensure_ascii=False)
     assert "fields" not in blob and "supplementary" not in blob
     assert "actor" not in blob and "changed_by" not in blob
@@ -865,6 +876,220 @@ def test_public_projection_key_sets_are_frozen() -> None:
         assert item not in json.dumps(media, ensure_ascii=False)
     # JSON 可序列化往返（全部 JSON 安全）。
     assert json.loads(blob) == public
+
+
+def _facts_product(product_key: str = PRODUCT_KEY) -> Product:
+    """带 product 级 facts 的合成 Product（覆盖可展示/跳过规则；全部合成值）。"""
+    D = DecimalValue
+    fields = {
+        "marca": FieldValue(FieldState.VALUE, value=FormalText("ACME")),
+        "modelo": FieldValue(FieldState.VALUE, value=FormalText("M-1")),
+        "material": FieldValue(FieldState.VALUE, value=FormalText("Poliéster")),
+        "material_visual": FieldValue(FieldState.VALUE, value=FormalText("Algodón")),
+        "medidas": FieldValue(
+            FieldState.VALUE,
+            value=MeasurementValue(amount=D(Decimal("30")), unit_code="cm"),
+        ),
+        "descripcion_factual": FieldValue(
+            FieldState.VALUE,
+            value=FormalText("Polera de algodón.\nSegunda línea de descripción."),
+        ),
+        "color": FieldValue(FieldState.VALUE, value=EnumValue(code="rojo", label_es="Rojo")),
+        "acabados": FieldValue(
+            FieldState.VALUE,
+            value=MultiEnumValue(items=(
+                EnumValue(code="a", label_es="Algodón"),
+                EnumValue(code="b", label_es="Poliéster"),
+            )),
+        ),
+        "gtin": FieldValue(
+            FieldState.VALUE,
+            value=IdentifierValue(value="7801234567890", scheme="gtin"),
+        ),
+        "peso": FieldValue(FieldState.VALUE, value=D(Decimal("12.5"))),
+        "garantia": FieldValue(
+            FieldState.VALUE,
+            value=DurationValue(amount=D(Decimal("90")), unit_code="dias"),
+        ),
+        "rango": FieldValue(
+            FieldState.VALUE,
+            value=RangeValue(
+                minimum=D(Decimal("1")), maximum=D(Decimal("5")), unit_code="kg"
+            ),
+        ),
+        # 未赋值/不适用/超长一律不进入公开事实。
+        "vacio": FieldValue(FieldState.UNSET),
+        "no_aplica": FieldValue(FieldState.NOT_APPLICABLE),
+        "demasiado_largo": FieldValue(FieldState.VALUE, value=FormalText("x" * 2001)),
+    }
+    base = media_product(product_key)
+    return Product(
+        product_id=base.product_id,
+        product_key=base.product_key,
+        product_type_key=base.product_type_key,
+        adapter_version=base.adapter_version,
+        name=base.name,
+        status=base.status,
+        styles=base.styles,
+        fields=fields,
+    )
+
+
+def test_product_facts_projection_is_safe_text() -> None:
+    """``Product.fields`` → 安全文本 ``product_facts``（确定性、可被渠道预填消费）。"""
+    repo = FakeMetadataRepository(latest_value=metadata_for())
+    reader = FakeProductReader(product=_facts_product())
+    service = build_service(metadata=repo, products=reader)
+    view = service.query(PRODUCT_KEY, viewer_context())
+    public = view.to_public()
+    facts = public["product_facts"]
+    assert facts == {
+        "acabados": "Algodón、Poliéster",
+        "color": "Rojo",
+        # 描述含换行：空白归一为空格，整段保留（不丢弃）。
+        "descripcion_factual": "Polera de algodón. Segunda línea de descripción.",
+        "garantia": "90 dias",
+        "gtin": "7801234567890",
+        "marca": "ACME",
+        "material": "Poliéster",
+        "material_visual": "Algodón",
+        "medidas": "30 cm",
+        "modelo": "M-1",
+        "peso": "12.5",
+        "rango": "1 kg - 5 kg",
+    }
+    # 确定性升序；未赋值/不适用/超长一律不出现（不伪造、不截断）。
+    assert list(facts) == sorted(facts)
+    for skipped in ("vacio", "no_aplica", "demasiado_largo"):
+        assert skipped not in facts
+    # 渠道内容预填所需的语义别名键真实存在。
+    for alias in ("marca", "modelo", "material", "material_visual", "medidas"):
+        assert alias in facts and facts[alias]
+    assert "\n" not in facts["descripcion_factual"]
+    # 其它控制字符（空字符）不进入公开事实。
+    assert "\x00" not in json.dumps(facts, ensure_ascii=False)
+    # JSON 安全往返；无路径/控制字符。
+    blob = json.dumps(public, ensure_ascii=False)
+    assert json.loads(blob) == public
+    for item in ("/", "\\", "C:\\"):
+        assert item not in json.dumps(facts, ensure_ascii=False)
+    # DTO 层不可变（key/value 均为安全 str 的元组），不暴露 FieldValue 结构。
+    assert isinstance(view.product_facts, tuple)
+    assert all(
+        isinstance(key, str) and isinstance(value, str)
+        for key, value in view.product_facts
+    )
+
+
+def test_product_facts_render_real_value_types_without_repr() -> None:
+    """真实 core.v2 值类型 → 纯文本：FormalText/DecimalValue 必须解包，不输出对象 repr。"""
+    D = DecimalValue
+    fields = {
+        # EnumValue.label_es 是 FormalText：必须取 .value。
+        "color": FieldValue(FieldState.VALUE, value=EnumValue(code="verde", label_es="Verde")),
+        "acabados": FieldValue(
+            FieldState.VALUE,
+            value=MultiEnumValue(items=(
+                EnumValue(code="a", label_es="Algodón"),
+                EnumValue(code="b", label_es="Poliéster"),
+            )),
+        ),
+        # Measurement/Duration.amount 与 Range.minimum/maximum 是 DecimalValue：必须取 .value。
+        "medidas": FieldValue(
+            FieldState.VALUE,
+            value=MeasurementValue(amount=D(Decimal("40")), unit_code="cm"),
+        ),
+        "garantia": FieldValue(
+            FieldState.VALUE,
+            value=DurationValue(amount=D(Decimal("12")), unit_code="meses"),
+        ),
+        "rango": FieldValue(
+            FieldState.VALUE,
+            value=RangeValue(
+                minimum=D(Decimal("10")), maximum=D(Decimal("20")), unit_code="cm"
+            ),
+        ),
+        "peso": FieldValue(FieldState.VALUE, value=D(Decimal("1.5"))),
+        "gtin": FieldValue(
+            FieldState.VALUE,
+            value=IdentifierValue(value="7801234567890", scheme="gtin"),
+        ),
+    }
+    base = media_product()
+    product = Product(
+        product_id=base.product_id,
+        product_key=base.product_key,
+        product_type_key=base.product_type_key,
+        adapter_version=base.adapter_version,
+        name=base.name,
+        status=base.status,
+        styles=base.styles,
+        fields=fields,
+    )
+    repo = FakeMetadataRepository(latest_value=metadata_for())
+    reader = FakeProductReader(product=product)
+    facts = build_service(metadata=repo, products=reader).query(
+        PRODUCT_KEY, viewer_context()
+    ).to_public()["product_facts"]
+    assert facts["color"] == "Verde"
+    assert facts["acabados"] == "Algodón、Poliéster"
+    assert facts["medidas"] == "40 cm"
+    assert facts["garantia"] == "12 meses"
+    assert facts["rango"] == "10 cm - 20 cm"
+    assert facts["peso"] == "1.5"
+    assert facts["gtin"] == "7801234567890"
+    # 绝不输出对象 repr（FormalText/EnumValue/DecimalValue/Decimal(...) 等）。
+    blob = json.dumps(facts, ensure_ascii=False)
+    for token in (
+        "FormalText(", "EnumValue(", "MultiEnumValue(", "DecimalValue(",
+        "MeasurementValue(", "DurationValue(", "RangeValue(", "Decimal(",
+        "Locale.",
+    ):
+        assert token not in blob, token
+
+
+def test_product_facts_defaults_empty_without_fields() -> None:
+    repo = FakeMetadataRepository(latest_value=metadata_for())
+    reader = FakeProductReader(product=media_product())
+    service = build_service(metadata=repo, products=reader)
+    public = service.query(PRODUCT_KEY, viewer_context()).to_public()
+    assert public["product_facts"] == {}
+
+
+def test_media_workspace_view_rejects_unsafe_product_facts() -> None:
+    """DTO 构造契约：非法 key/值/重复键/控制字符/超长一律 fail-closed。"""
+    repo = FakeMetadataRepository(latest_value=metadata_for())
+    reader = FakeProductReader(product=_facts_product())
+    service = build_service(metadata=repo, products=reader)
+    good = service.query(PRODUCT_KEY, viewer_context())
+    base: dict[str, object] = {
+        "product_key": good.product_key,
+        "product_name": good.product_name,
+        "product_status": good.product_status,
+        "product_type_key": good.product_type_key,
+        "revision_id": good.revision_id,
+        "revision_number": good.revision_number,
+        "style_count": good.style_count,
+        "variant_count": good.variant_count,
+        "active_variant_count": good.active_variant_count,
+        "styles": good.styles,
+    }
+    for bad in (
+        (("Marca", "x"),),
+        (("marca", ""),),
+        (("marca", "a\x00b"),),
+        (("marca", "x" * 2001),),
+        (("marca", "a"), ("marca", "b")),
+        (("marca", 7),),
+        (("marca",),),
+    ):
+        with pytest.raises(InvalidArgumentError):
+            MediaWorkspaceView(**base, product_facts=bad)  # type: ignore[arg-type]
+    # 普通换行/制表不是“不可控字符”：归一为单个空格保留（描述不被丢弃）。
+    ok = MediaWorkspaceView(
+        **base, product_facts=(("descripcion", "linea 1\n\tlinea 2"),)
+    )
+    assert ok.product_facts == (("descripcion", "linea 1 linea 2"),)
 
 
 def test_repr_is_redacted_for_all_dto_levels() -> None:

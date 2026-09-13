@@ -123,8 +123,12 @@
       <section id="plan-step-2" class="wizard-pane" data-wizard-pane="2" aria-labelledby="step-2-title" hidden>
         <header class="panel-head">
           <h2 id="step-2-title">第 2 步 · 发布内容</h2>
-          <p class="panel-desc muted">入库商品会自动带入 SKU、主图、标题/描述初稿，并用 AI 生成
-            类目搜索词；正式类目和数值仍由你最后确认或修改，确认后才会发送渠道。</p>
+          <p class="panel-desc muted">入库商品会自动带入商品事实：标题/描述初稿与可映射的渠道属性
+            （品牌/型号/材质/尺寸，按语义别名匹配；未知保持为空，不猜测、不调用 AI 生成发布内容）。
+            缺省品牌为 Genérica（按官方值域重音不敏感匹配）；型号优先用商品已有型号，否则合并
+            Listing 用商品编码、独立 Listing 用各自 SKU 编码。属性会标注来源（商品库/默认品牌/
+            商品编码/SKU 编码/人工修改/待补充），你显式修改后系统不再覆盖。正式类目和数值仍由你
+            最后确认，确认后才会发送渠道。</p>
         </header>
 
         <div class="block">
@@ -182,6 +186,9 @@
 
         <div id="plan-category-block" class="block">
           <h3 class="block-title">类目（正式 ID 由你确认）</h3>
+          <p id="category-attributes-hint" class="hint muted">确定类目后按官方 Schema 显示属性：必填属性优先分组，
+            可选属性折叠；每个属性标注中文语义、官方 ID 与确定性填充来源。官方值域存在时只能选择官方西语值；
+            值域外或缺少可映射的商品事实时保持“待补充”，不会填伪造值。</p>
           <div class="category-search-row">
             <div class="field-group">
               <label class="field-label" for="category-search-input">搜索官方类目</label>
@@ -259,7 +266,9 @@
           <h2 id="step-4-title">第 4 步 · 检查并确认</h2>
           <p class="panel-desc muted">逐项复查后确认。确认动作将冻结最终渠道 payload 并创建
             提交（Submission）与后台任务（Job）；系统不会同步等待渠道，Job 运行状态会在下方
-            明确显示。确认前会执行校验（校验失败会阻止确认，不会自动重试）。</p>
+            明确显示。确认前会执行校验（校验失败会阻止确认，不会自动重试）。下方逐 Listing
+            复查会显示确认冻结前的最终 MODEL 值及其来源（合并 Listing=商品编码；独立 Listing=
+            各自 SKU 编码；已人工填写则用人工值）。</p>
         </header>
         <div id="plan-review" class="review-box" aria-live="polite">
           <p class="state-line muted">正在汇总计划内容…</p>

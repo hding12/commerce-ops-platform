@@ -794,6 +794,312 @@ export function variationValueKind(attr) {
     ? "official" : "free";
 }
 
+/* ---------------------------------------------------------------------------
+ * 渠道内容确定性预填（S7 内容预填）：商品事实 → 渠道属性
+ *
+ * 纪律：只用确定性的商品事实与官方 Schema/值域映射；不调用 AI、不猜测、不派生
+ * 渠道专属值。未知/无依据一律留空（“待补充”），绝不伪造。
+ * ------------------------------------------------------------------------- */
+
+/** 渠道属性官方 ID → 中文语义标签（只按 ID 词义匹配；未知 ID 不伪造翻译）。 */
+export const ATTRIBUTE_SEMANTIC_ZH = Object.freeze({
+  brand: "品牌",
+  model: "型号",
+  material: "材质",
+  measurements: "尺寸",
+  color: "颜色",
+  size: "尺码",
+});
+
+/** 商品事实 canonical key + 兼容别名（小写）；只做强语义匹配。
+ *
+ * - brand/marca、model/modelo、medidas/dimensiones；
+ * - ``material`` **只**接受显式成分字段 ``material``；``material_visual``（从图片
+ *   推断的视觉材质/纹理）**不**映射为成分 MATERIAL；
+ * - color/size 优先取变体规格（在预填时注入）。
+ */
+export const PRODUCT_FACT_ALIASES = Object.freeze({
+  brand: Object.freeze(["brand", "marca"]),
+  model: Object.freeze(["model", "modelo"]),
+  material: Object.freeze(["material"]),
+  measurements: Object.freeze(["medidas", "dimensiones", "measurements"]),
+  color: Object.freeze(["color"]),
+  size: Object.freeze(["size", "talla"]),
+});
+
+/** 属性填充来源 → 固定中文提示（来源只说明“值从哪来”，不代表渠道已接受）。 */
+export const ATTRIBUTE_SOURCE_ZH = Object.freeze({
+  product: "商品库",
+  default_brand: "默认品牌",
+  product_code: "商品编码",
+  sku_code: "SKU 编码",
+  manual: "人工修改",
+  missing: "待补充",
+});
+
+/** 缺省品牌：官方值域按重音/大小写不敏感匹配；无官方值域时按此西语文本填写。 */
+export const DEFAULT_BRAND_TEXT = "Genérica";
+
+/** 占位符事实（入库单款默认 style_key=default 等）不算商品事实，不参与映射。 */
+const PLACEHOLDER_FACT_TOKENS = Object.freeze([
+  "default", "generico", "generica", "sin-nombre", "sin nombre", "n/a",
+  "na", "-", "—", "desconocido", "unknown", "faltante",
+]);
+
+/** 事实/值域比较用归一键：去重音、trim、小写、折叠空白（不改变展示值）。 */
+export function normalizeFactToken(value) {
+  return String(value == null ? "" : value)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+}
+
+/** 占位符/空事实判定（default、genérico、sin nombre 等不当作商品事实）。 */
+export function isPlaceholderFact(value) {
+  const token = normalizeFactToken(value);
+  return !token || PLACEHOLDER_FACT_TOKENS.indexOf(token) !== -1;
+}
+
+/** 渠道属性官方 ID → 语义的**显式**别名集合（大小写不敏感、精确匹配）。
+ *
+ * 不用子串匹配，避免把 ``MODEL_YEAR``/``PACKAGE_SIZE``/``MATERIAL_VISUAL`` 之类
+ * 的其它属性误归为 model/size/material。未知 ID 返回空串（不猜）。
+ */
+export const ATTRIBUTE_SEMANTIC_IDS = Object.freeze({
+  brand: Object.freeze(["BRAND", "MARCA"]),
+  model: Object.freeze(["MODEL", "MODELO"]),
+  material: Object.freeze(["MATERIAL"]),
+  measurements: Object.freeze(["MEDIDAS", "MEASUREMENTS", "DIMENSIONS"]),
+  color: Object.freeze(["COLOR", "COLOUR", "COLOR_PRINCIPAL"]),
+  size: Object.freeze(["SIZE", "TALLA"]),
+});
+
+/** 渠道属性官方 ID → 语义（显式别名集合精确匹配；未知 ID 返回空串，不猜）。 */
+export function attributeSemantic(attributeId) {
+  const key = String(attributeId == null ? "" : attributeId).trim().toUpperCase();
+  if (!key) return "";
+  for (const semantic of Object.keys(ATTRIBUTE_SEMANTIC_IDS)) {
+    if (ATTRIBUTE_SEMANTIC_IDS[semantic].indexOf(key) !== -1) return semantic;
+  }
+  return "";
+}
+
+/** 官方值域内按重音/大小写不敏感匹配；返回**官方原值**，不匹配返回空串。 */
+export function matchDomainValue(domain, value) {
+  if (!Array.isArray(domain)) return "";
+  const target = normalizeFactToken(value);
+  if (!target) return "";
+  for (const item of domain) {
+    if (normalizeFactToken(item) === target) return String(item);
+  }
+  return "";
+}
+
+/** 单个事实值 → 展示文本（支持 canonical FieldValue 文档/FormalText/标量）。
+ *
+ * 只接受确定性标量文本：``{"state":"value","value":…}``、``{"locale":…,
+ * "value":…}``、字符串/有限数字；unset/inherit/not_applicable/数组/对象一律空。
+ * 不猜测、不拼接。
+ */
+function factScalarText(raw) {
+  if (raw == null) return "";
+  if (typeof raw === "string") return raw.trim();
+  if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+  if (Array.isArray(raw) || typeof raw !== "object") return "";
+  if (raw.state !== undefined && raw.state !== "value") return "";
+  if (raw.value !== undefined) return factScalarText(raw.value);
+  return "";
+}
+
+/** 商品工作区（含未来商品事实投影）→ 小写 field_key → 文本事实。
+ *
+ * 兼容 ``workspace.product_facts`` / ``workspace.facts`` / ``workspace.fields``
+ * 三种容器：对象映射或 ``[{field_key,value}]`` 列表；只保留非占位符的非空文本；
+ * 缺失/未知一律不产出键（“保持未知为空”）。
+ */
+export function productFactsOf(workspace) {
+  const out = {};
+  if (!workspace || typeof workspace !== "object") return out;
+  const containers = [workspace.product_facts, workspace.facts, workspace.fields];
+  const add = (key, raw) => {
+    const fieldKey = typeof key === "string" ? key.trim().toLowerCase() : "";
+    if (!fieldKey) return;
+    const value = factScalarText(raw);
+    if (!value || isPlaceholderFact(value)) return;
+    if (!out[fieldKey]) out[fieldKey] = value;
+  };
+  for (const container of containers) {
+    if (!container) continue;
+    if (Array.isArray(container)) {
+      for (const entry of container) {
+        if (!entry || typeof entry !== "object") continue;
+        add(entry.field_key || entry.key || entry.id,
+          entry.value !== undefined ? entry.value : entry);
+      }
+    } else if (typeof container === "object") {
+      for (const [key, raw] of Object.entries(container)) add(key, raw);
+    }
+  }
+  return out;
+}
+
+/** 商品事实 → 指定语义的文本值（按别名顺序取首个非占位符值；无 → 空串）。 */
+export function productFactValue(facts, semantic) {
+  const aliases = PRODUCT_FACT_ALIASES[semantic] || [];
+  if (!facts || typeof facts !== "object") return "";
+  for (const key of aliases) {
+    const value = facts[key];
+    if (typeof value === "string" && value.trim() && !isPlaceholderFact(value)) {
+      return value.trim();
+    }
+  }
+  return "";
+}
+
+/** 属性标签：中文语义 + 官方 ID + 必填/可选（未知语义只显示官方 ID）。 */
+export function attributeLabelText(attr) {
+  const id = attr && attr.attribute_id ? String(attr.attribute_id) : "";
+  if (!id) return "";
+  const zh = ATTRIBUTE_SEMANTIC_ZH[attributeSemantic(id)] || "";
+  const required = attr && attr.required ? "必填" : "可选";
+  return zh ? `${zh} ${id}（${required}）` : `${id}（${required}）`;
+}
+
+/** 短标签：中文语义 + 官方 ID（用于表格表头 / aria-label；未知语义只显示 ID）。 */
+export function attributeShortLabel(attributeId) {
+  const id = String(attributeId == null ? "" : attributeId);
+  if (!id) return "";
+  const zh = ATTRIBUTE_SEMANTIC_ZH[attributeSemantic(id)] || "";
+  return zh ? `${zh} ${id}` : id;
+}
+
+/** MODEL 的确定性取值计划（纯函数；只计算计划，不写任何值）。
+ *
+ * - 商品已有型号（facts.model/modelo）→ 全部 Listing 都用该型号（商品事实优先）；
+ * - 否则 ``one_listing_with_variations`` → 合并 Listing 用 ``product_key``（商品编码）；
+ * - 否则 ``one_listing_per_sku`` → 每个独立 Listing 用对应 ``internal_sku``（SKU 编码）。
+ *
+ * 返回 ``{source, single, values:[{internal_sku, model}]}``：``single`` 为合并 Listing
+ * 语义下的唯一 MODEL；``values`` 为逐 Listing 期望值。独立 Listing 的每 SKU 值必须
+ * 落到各自 Listing，商品级 attributes 不能承载（写入侧由后端 payload compositor 负责；
+ * 见交付说明中的缺口）。本函数不调用 AI、不猜值。
+ */
+export function channelModelPlan({ mode, productKey, members, facts } = {}) {
+  const modelFact = productFactValue(facts, "model");
+  const skus = (Array.isArray(members) ? members : [])
+    .map((m) => (m && typeof m.internal_sku === "string" ? m.internal_sku : ""))
+    .filter(Boolean);
+  if (modelFact) {
+    return {
+      source: "product",
+      single: modelFact,
+      values: skus.map((sku) => ({ internal_sku: sku, model: modelFact })),
+    };
+  }
+  if (mode === "one_listing_with_variations") {
+    const model = typeof productKey === "string" ? productKey : "";
+    return {
+      source: "product_code",
+      single: model,
+      values: skus.map((sku) => ({ internal_sku: sku, model })),
+    };
+  }
+  return {
+    source: "sku_code",
+    single: "",
+    values: skus.map((sku) => ({ internal_sku: sku, model: sku })),
+  };
+}
+
+/** 单属性预填：官方值域命中才写入官方值；无值域写自由文本；否则留空“待补充”。 */
+export function attributePrefillValue(attr, { mode, facts, productKey } = {}) {
+  const semantic = attributeSemantic(attr && attr.attribute_id);
+  if (!semantic) return { value: "", source: "missing", auto: false };
+  const domain = Array.isArray(attr.domain) ? attr.domain : [];
+  const fact = productFactValue(facts, semantic);
+  const official = (value) => matchDomainValue(domain, value);
+  if (semantic === "brand") {
+    if (fact) {
+      if (domain.length === 0) return { value: fact, source: "product", auto: true };
+      const hit = official(fact);
+      return hit ? { value: hit, source: "product", auto: true }
+        : { value: "", source: "missing", auto: true };
+    }
+    if (domain.length === 0) {
+      return { value: DEFAULT_BRAND_TEXT, source: "default_brand", auto: true };
+    }
+    const hit = official(DEFAULT_BRAND_TEXT);
+    return hit ? { value: hit, source: "default_brand", auto: true }
+      : { value: "", source: "missing", auto: true };
+  }
+  if (semantic === "model") {
+    if (fact) {
+      if (domain.length === 0) return { value: fact, source: "product", auto: true };
+      const hit = official(fact);
+      return hit ? { value: hit, source: "product", auto: true }
+        : { value: "", source: "missing", auto: true };
+    }
+    if (mode === "one_listing_with_variations") {
+      // 合并 Listing 的商品编码；官方值域存在时 product_key 一般不在值域内 → 留空。
+      if (domain.length === 0 && productKey) {
+        return { value: productKey, source: "product_code", auto: true };
+      }
+      return { value: "", source: "missing", auto: true };
+    }
+    // 独立 Listing：每 SKU 编码不能写进商品级 attributes（会共用一个 MODEL）。
+    // 这里留空并标注 SKU 编码来源，由写入侧逐 Listing 落值（见交付说明缺口）。
+    return { value: "", source: "sku_code", auto: true };
+  }
+  if (!fact) return { value: "", source: "missing", auto: false };
+  if (domain.length === 0) return { value: fact, source: "product", auto: true };
+  const hit = official(fact);
+  return hit ? { value: hit, source: "product", auto: true }
+    : { value: "", source: "missing", auto: true };
+}
+
+/** 商品事实 + 已有属性 → 预填结果（确定性纯函数；保护人工值）。
+ *
+ * 规则：
+ * - ``auto`` 中记录的属性是上一次自动预填值，可随商品/类目/模式变化重算；
+ * - 不在 ``auto`` 中、但 ``existing`` 里存在的值视为人工值（含手动清空）或服务端
+ *   已存草稿值，**原样保留**，绝不被重新映射覆盖；
+ * - 新 Schema 之外的旧属性一律丢弃（换类目后非法残留不保留）；
+ * - 缺省品牌 Genérica 按官方值域重音不敏感匹配；未知事实留空（“待补充”）。
+ *
+ * 返回 ``{values, sources, auto}``：``sources`` 为来源 token，``auto`` 为本次自动
+ * 预填的属性 id 列表（下一次预填可重算，人工值不在其中）。
+ */
+export function prefillChannelAttributes({
+  schema, existing, auto, mode, facts, productKey, skip,
+} = {}) {
+  const attrs = Array.isArray(schema) ? schema : [];
+  const previous = existing && typeof existing === "object" ? existing : {};
+  const autoSet = new Set(Array.isArray(auto) ? auto : []);
+  const skipSet = new Set(Array.isArray(skip) ? skip.map(String) : []);
+  const values = {};
+  const sources = {};
+  const autoNext = [];
+  for (const attr of attrs) {
+    if (!attr || !attr.attribute_id) continue;
+    const id = String(attr.attribute_id);
+    // 已选为变体维度的属性由每 SKU 变体值承担，不得同时写入商品级 attributes。
+    if (skipSet.has(id)) continue;
+    const hasPrevious = Object.prototype.hasOwnProperty.call(previous, id);
+    if (hasPrevious && !autoSet.has(id)) {
+      values[id] = typeof previous[id] === "string" ? previous[id] : "";
+      sources[id] = "manual";
+      continue;
+    }
+    const result = attributePrefillValue(attr, { mode, facts, productKey });
+    values[id] = result.value;
+    sources[id] = result.source;
+    if (result.auto) autoNext.push(id);
+  }
+  return { values, sources, auto: autoNext };
+}
+
 /** content.variation_attributes（服务端权威投影）→ {sku → {attr → 值}}。
  *
  * 防御性归一：坏类型/空串值丢弃、空行丢弃；不猜测、不改写、不补维度。
@@ -2187,7 +2493,12 @@ async function initPlanPage() {
     heroRef: "",
     category: null,            // {category_id, name}
     categorySchema: [],        // {attribute_id, required, allow_variations, domain}
+    loadedCategoryId: "",      // 已成功载入官方 Schema 的类目 ID（恢复草稿/重选判定）
+    schemaLoadingFor: "",      // 正在请求 Schema 的类目 ID（防并发重复请求）
     attributes: {},            // {attribute_id: value}（商品级；与变体维度互斥）
+    attributeSources: {},      // {attribute_id: 来源 token（商品库/默认品牌/…）}
+    autoAttributes: new Set(), // 本次自动预填的属性 id（人工值不在此集合）
+    modelCleared: false,       // 用户是否显式清空 MODEL（区别于“从未填写”的自动默认）
     variationAttributes: {},   // S7-01x：{internal_sku → attribute_id → 西语值}（每 SKU）
     variationDims: [],         // S7-01x：已选变体维度 attribute_id（全成员一致，官方顺序）
     title: "",
@@ -2345,27 +2656,37 @@ async function initPlanPage() {
     ]));
   }
 
-  function autoFillProductDraft(catalogItem, workspace) {
-    const name = typeof workspace.product_name === "string" && workspace.product_name.trim()
-      ? workspace.product_name.trim()
-      : (catalogItem && catalogItem.name) || "";
-    if (!name) return;
+  function autoFillProductDraft(catalogItem, workspace, { force = false } = {}) {
+    const facts = productFactsOf(workspace);
+    const name = (typeof facts.name === "string" && facts.name)
+      || (typeof workspace.product_name === "string" && workspace.product_name.trim()
+        ? workspace.product_name.trim()
+        : (catalogItem && catalogItem.name) || "");
     const options = skuOptionsOf(workspace);
     const specs = options.slice(0, 6).map(skuLabelText).filter(Boolean);
     const titleInput = $("plan-title-input");
     const descriptionInput = $("plan-description-input");
-    if (titleInput && !titleInput.value.trim()) {
+    if (name && titleInput && (force || !titleInput.value.trim())) {
       titleInput.value = name;
       state.title = name;
     }
-    if (descriptionInput && !descriptionInput.value.trim()) {
+    // 描述：商品事实 descripcion/descripcion_factual/description 优先（若后端提供；
+    // Python 投影已把换行/制表归一为普通空格）；否则用商品名 + 规格的确定性拼装
+    // （与既有行为一致，不调用 AI）。
+    const factDescription = typeof facts.descripcion === "string" ? facts.descripcion
+      : (typeof facts.descripcion_factual === "string" ? facts.descripcion_factual
+        : (typeof facts.description === "string" ? facts.description : ""));
+    if (descriptionInput && (force || !descriptionInput.value.trim())) {
       const suffix = specs.length > 0 ? ` Opciones: ${specs.join(", ")}.` : "";
-      const description = `${name}.${suffix}`.slice(0, 20000);
-      descriptionInput.value = description;
-      state.description = description;
+      const description = (factDescription
+        || (name ? `${name}.${suffix}` : "")).slice(0, 20000);
+      if (description) {
+        descriptionInput.value = description;
+        state.description = description;
+      }
     }
     const categoryInput = $("category-search-input");
-    if (categoryInput && !categoryInput.value.trim()) categoryInput.value = name;
+    if (name && categoryInput && (force || !categoryInput.value.trim())) categoryInput.value = name;
   }
 
   // ----- 第 1 步：目标 -----
@@ -2462,6 +2783,15 @@ async function initPlanPage() {
     const catalogItem = (state.catalogItems || [])
       .find((p) => p.product_key === productKey) || {};
     state.targetProductKey = productKey;
+    // 换商品 = 商品事实改变：清理全部商品级属性状态（自动+人工）与标题/描述草稿，
+    // 随后按新商品重算；避免上一商品的属性残留（“换商品要正确清理和重新计算”）。
+    resetAttributeState();
+    state.title = "";
+    state.description = "";
+    const titleNode = $("plan-title-input");
+    if (titleNode) titleNode.value = "";
+    const descNode = $("plan-description-input");
+    if (descNode) descNode.value = "";
     paintProductPreview(catalogItem);
     state.productLoaded = false;
     liveStatus(live, "正在载入商品结构与主图版本…");
@@ -2480,8 +2810,14 @@ async function initPlanPage() {
       // 目录摘要缺少缩略图时，从同一 Product 的工作区首张 detail media
       // 回补受控 Gallery URL；仍没有媒体则明确显示“暂无图”，不猜测外部地址。
       paintProductPreview(catalogItem, ws);
-      autoFillProductDraft(catalogItem, ws);
+      autoFillProductDraft(catalogItem, ws, { force: true });
       paintContent();
+      // Schema 已载入时按新商品事实重新映射商品级属性（人工值已在换商品时清理）。
+      if (Array.isArray(state.categorySchema) && state.categorySchema.length > 0) {
+        autoFillAttributesFromProduct();
+        paintCategoryAttributes($("category-attributes"));
+      }
+      updateModeLockUI();
       setNotice("");
       const hint = $("step-1-target");
       hint.textContent = `目标：${channelZh(account.channel)} 账号 ${account.channel_account_key} · 商品 ${productKey} · 来源 Revision ${state.targetRevision || "（未知）"}`;
@@ -2573,6 +2909,9 @@ async function initPlanPage() {
   function requiredAttributeIssues() {
     // 商品级必填检查跳过已被选为变体维度的属性（其必填由每 SKU 值满足）；
     // 其余属性（allow_variations=false 或未选为维度的属性）保持商品级必填语义。
+    // MODEL 不再做“自动默认即视为已填”豁免：官方必填校验必须看到真实值，
+    // 不得用占位绕过；合并 Listing 的商品编码由预填写入 attributes（真实值），
+    // 独立 Listing 若官方必填则要求用户填写显式型号（或用商品库型号）。
     const dims = state.modeValue === "one_listing_with_variations"
       ? state.variationDims : [];
     return (state.categorySchema || [])
@@ -2686,6 +3025,8 @@ async function initPlanPage() {
     state.description = ($("plan-description-input").value || "").trim() || state.description;
     // 成员集合可能已变化：同步清理不再有效的每 SKU 变体值（成员变化/收集前调用）。
     reconcileVariationState();
+    // 成员集合变化会影响逐 Listing MODEL 计划提示（每 SKU 编码）；仅刷新提示文本。
+    updateModeLockUI();
   }
 
   function defaultPriceFor(internalSku) {
@@ -2788,7 +3129,7 @@ async function initPlanPage() {
         category_id: state.category ? state.category.category_id : "",
         title: ($("plan-title-input").value || "").trim(),
         description: ($("plan-description-input").value || "").trim(),
-        attributes: state.attributes,
+        attributes: modelAttributesForDraft(),
         // 每 SKU 变体属性值（内容模型第六键；只含非空值；归一/完整性由
         // planDraftBody 校验，严禁从 variant_key/规格名猜测值或自动选择维度）。
         variation_attributes: state.variationAttributes,
@@ -2822,12 +3163,20 @@ async function initPlanPage() {
       dl.append(el("div", { class: "meta-cell" },
         [el("dt", { text: label }), el("dd", { text: String(value) })]));
     }
+    const modelPlan = effectiveModelPlan();
     const members = el("ul", { class: "review-members" });
     for (const member of body.members) {
       const item = el("li", { text: "" }, [
         el("span", { class: "mono", text: member.internal_sku }),
         el("span", { class: "muted", text: ` 售价 ${formatClp(member.price_clp)} · 数量 ${member.publish_quantity} × ${member.units_per_sale}/组` }),
       ]);
+      // 确认冻结前的最终 MODEL 预览：逐 Listing 显示将写入渠道的型号值及其来源。
+      const modelValue = modelPlan.bySku[member.internal_sku] || "";
+      const modelSource = ATTRIBUTE_SOURCE_ZH[modelPlan.source] || ATTRIBUTE_SOURCE_ZH.missing;
+      const modelText = modelPlan.source === "none"
+        ? " MODEL: （已清空，不会注入默认值）"
+        : ` MODEL: ${modelValue || "（待补充）"}（${modelSource}）`;
+      item.append(el("span", { class: "effective-model", text: modelText }));
       // S7-01x：第 4 步摘要显示该 SKU 的变体属性组合（每 SKU 值；无则不加）。
       const combo = skuVariationText(
         body.content.variation_attributes, member.internal_sku,
@@ -3305,13 +3654,16 @@ async function initPlanPage() {
     }
     for (const candidate of candidates) {
       if (!candidate || !isOpaqueToken(candidate.category_id)) continue;
+      const isCurrent = state.category && state.category.category_id === candidate.category_id;
       const item = el("label", { class: "candidate-item" }, [
         el("input", { type: "radio", name: "category_candidate", value: candidate.category_id,
-          checked: state.category && state.category.category_id === candidate.category_id ? true : false }),
+          checked: isCurrent ? true : false }),
         el("span", { class: "candidate-name", text: candidate.name || candidate.category_id }),
         el("span", { class: "candidate-id mono", text: candidate.category_id }),
       ]);
       item.addEventListener("change", () => selectCategory(candidate));
+      // 已选中的同一候选不会触发 change：点击仍需（重新）载入/绘制官方 Schema。
+      item.addEventListener("click", () => selectCategory(candidate));
       host.append(item);
     }
   }
@@ -3331,34 +3683,62 @@ async function initPlanPage() {
       .filter((a) => dims.indexOf(a.attribute_id) === -1);
   }
 
+  //: 商品事实 + 官方 Schema → 属性预填（确定性；人工值不被覆盖）。
+  //: 事实来源：workspace 的商品事实投影（product_facts/facts/fields，若后端提供）
+  //: 与变体规格（color/size）；未知事实一律留空（“待补充”），不调用 AI、不猜值。
   function autoFillAttributesFromProduct() {
-    const dimensions = {};
+    if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) return;
+    const facts = Object.assign({}, productFactsOf(state.workspace));
     for (const option of state.options) {
       const values = option && option.dimensions && typeof option.dimensions === "object"
         ? option.dimensions : {};
       for (const key of ["color", "size"]) {
         const value = typeof values[key] === "string" ? values[key].trim() : "";
-        if (value && !dimensions[key]) dimensions[key] = value;
+        if (value && !facts[key] && !isPlaceholderFact(value)) facts[key] = value;
       }
     }
-    for (const attr of Array.isArray(state.categorySchema) ? state.categorySchema : []) {
-      const id = String(attr.attribute_id || "");
-      const key = id.toLowerCase();
-      const source = key.includes("color") || key.includes("colour")
-        ? dimensions.color
-        : key.includes("size") || key.includes("talla") ? dimensions.size : "";
-      if (!source || state.attributes[id]) continue;
-      const domain = Array.isArray(attr.domain) ? attr.domain : [];
-      const exact = domain.find((value) => String(value).toLowerCase() === source.toLowerCase());
-      state.attributes[id] = exact || (domain.length === 0 ? source : "");
+    const productKey = state.targetProductKey
+      || (state.planView && state.planView.product_key) || "";
+    const result = prefillChannelAttributes({
+      schema: state.categorySchema,
+      existing: state.attributes,
+      auto: Array.from(state.autoAttributes),
+      mode: state.modeValue,
+      facts,
+      productKey,
+      skip: state.modeValue === "one_listing_with_variations" ? state.variationDims : [],
+    });
+    state.attributes = result.values;
+    state.attributeSources = result.sources;
+    state.autoAttributes = new Set(result.auto);
+    // 显式清空 MODEL 优先于任何自动预填：不从自动集合回填，也不写入商品级值。
+    if (state.modelCleared) {
+      delete state.attributes.MODEL;
+      state.autoAttributes.delete("MODEL");
     }
   }
 
+  //: 清除全部商品级属性状态（换商品时调用；换商品 = 商品事实改变，自动与人工值
+  //: 都重新计算，避免旧商品的属性残留）。
+  function resetAttributeState() {
+    state.attributes = {};
+    state.attributeSources = {};
+    state.autoAttributes = new Set();
+    state.modelCleared = false;
+  }
+
+  //: 来源提示文本（未知来源 → 待补充；不伪造）。
+  function attributeSourceText(id) {
+    const token = state.attributeSources[id];
+    return `来源：${ATTRIBUTE_SOURCE_ZH[token] || ATTRIBUTE_SOURCE_ZH.missing}`;
+  }
+
   //: 一个商品级属性的输入控件（官方值域存在 → 只能选官方值；无值域 → 自由文本）。
+  //: 标签 = 中文语义 + 官方 ID + 必填/可选；输入下方显示确定性的填充来源。
   function productInputFor(attr) {
     const id = attr.attribute_id;
     const current = state.attributes[id] || "";
-    const label = el("label", { class: "field-label", for: `attr-${id}`, text: `${id}${attr.required ? "（必填）" : ""}` });
+    const label = el("label", { class: "field-label", for: `attr-${id}`, text: attributeLabelText(attr) });
     const domain = variationValueKind(attr) === "official" ? attr.domain : null;
     let input;
     if (domain && domain.length > 0) {
@@ -3371,13 +3751,28 @@ async function initPlanPage() {
       input = el("input", { type: "text", id: `attr-${id}`, value: current, "data-attr": id,
         autocomplete: "off", maxlength: 2000 });
     }
-    input.addEventListener("input", () => {
+    const source = el("p", { class: "attr-source" + (state.attributeSources[id] === "manual" ? " attr-source-manual" : ""),
+      id: `attr-source-${id}`, text: attributeSourceText(id) });
+    const onUserEdit = () => {
       state.attributes[id] = input.value;
-    });
-    return [label, input];
+      // 用户显式编辑（包括手动清空）→ 人工值，从自动集合移除；重新映射不得覆盖。
+      state.attributeSources[id] = "manual";
+      state.autoAttributes.delete(id);
+      // MODEL 显式清空 = 与“从未填写（自动默认）”不同的显式语义，需传给后端。
+      if (attributeSemantic(id) === "model") {
+        state.modelCleared = input.value.trim() === "";
+      }
+      source.textContent = attributeSourceText(id);
+      source.className = "attr-source attr-source-manual";
+    };
+    input.addEventListener("input", onUserEdit);
+    input.addEventListener("change", onUserEdit);
+    return [label, input, source];
   }
 
-  //: 商品级属性区 + 变体属性区（#category-attributes 与 #plan-variation-block 分块）。
+  //: 商品级属性区：必填优先分组，可选属性折叠（含已填值默认展开）；
+  //: 变体属性区（#plan-variation-block）单独绘制。保留既有 attributes-grid /
+  //: field-group / field-label / attr-<id> DOM hooks。
   function paintCategoryAttributes(host) {
     clearNode(host);
     const title = el("h4", { class: "block-subtitle", text: `类目属性：${state.category ? state.category.category_id : ""}` });
@@ -3389,12 +3784,24 @@ async function initPlanPage() {
       if (gridAttrs.length === 0) {
         host.append(el("p", { class: "state-line muted", text: "所选属性已全部作为变体维度（按 SKU 填写），无单独商品级属性。" }));
       } else {
-        const grid = el("div", { class: "attributes-grid" });
-        for (const attr of gridAttrs) {
-          const cell = el("div", { class: "field-group" }, productInputFor(attr));
-          grid.append(cell);
+        const cell = (attr) => el("div", { class: "field-group" }, productInputFor(attr));
+        const required = gridAttrs.filter((attr) => attr.required);
+        const optional = gridAttrs.filter((attr) => !attr.required);
+        if (required.length > 0) {
+          host.append(el("p", { class: "attributes-group-title", text: "必填属性（优先填写）" }));
+          host.append(el("div", { class: "attributes-grid" }, required.map(cell)));
         }
-        host.append(grid);
+        if (optional.length > 0) {
+          const hasValue = optional.some((attr) => (state.attributes[attr.attribute_id] || "").trim());
+          const details = el("details", { class: "attributes-optional" });
+          if (hasValue) details.setAttribute("open", "");
+          details.append(el("summary", { class: "attributes-optional-summary",
+            text: `可选属性（${optional.length}）${hasValue ? "" : " — 点击展开"}` }));
+          details.append(el("div", { class: "attributes-grid" }, optional.map(cell)));
+          host.append(details);
+        }
+        host.append(el("p", { class: "hint muted", text: "属性来源：商品库/默认品牌/商品编码/SKU 编码 为确定性预填；"
+          + "“人工修改”表示你已显式确认该值（包括手动清空）；“待补充”表示缺少可映射的商品事实或值不在官方值域，请手动填写。" }));
       }
     }
     paintVariationPanel();
@@ -3440,13 +3847,13 @@ async function initPlanPage() {
       const domain = Array.isArray(attr.domain) && attr.domain.length > 0;
       const box = el("input", {
         type: "checkbox", id: `dim-${id}`, name: "variation_dim", value: id,
-        checked, "data-dim": id, "aria-label": `把 ${id} 作为变体维度`,
+        checked, "data-dim": id, "aria-label": `把 ${attributeShortLabel(id)} 作为变体维度`,
       });
       const metaText = (attr.required ? "必填；" : "可选；")
         + (domain ? `官方值域 ${attr.domain.length} 个西语值（只能选择）` : "自由西语文本（无官方值域）");
       const option = el("label", { class: "variation-dim-option" }, [
         box,
-        el("span", { class: "variation-dim-name", text: id }),
+        el("span", { class: "variation-dim-name", text: attributeShortLabel(id) }),
         el("span", { class: "variation-dim-meta", text: metaText }),
         el("span", { class: "variation-dim-choice", text: checked ? "已作为变体维度" : "作为变体维度" }),
       ]);
@@ -3465,7 +3872,7 @@ async function initPlanPage() {
     const headRow = el("tr", {}, [
       el("th", { scope: "col", text: "内部 SKU" }),
       el("th", { scope: "col", text: "规格" }),
-      ...state.variationDims.map((d) => el("th", { scope: "col", text: d })),
+      ...state.variationDims.map((d) => el("th", { scope: "col", text: attributeShortLabel(d) })),
     ]);
     head.append(headRow);
     table.append(head);
@@ -3491,7 +3898,7 @@ async function initPlanPage() {
     const sku = member.internal_sku;
     const row = state.variationAttributes[sku] || {};
     const current = typeof row[dim] === "string" ? row[dim] : "";
-    const label = `SKU ${sku} 的变体属性 ${dim} 值`;
+    const label = `SKU ${sku} 的变体属性 ${attributeShortLabel(dim)} 值`;
     const domain = schema && variationValueKind(schema) === "official" ? schema.domain : null;
     let control;
     if (domain && domain.length > 0) {
@@ -3527,6 +3934,9 @@ async function initPlanPage() {
         delete state.attributes[id];
         setNotice(`属性 ${id} 已作为变体维度：其商品级值已清除（不自动代填），请为每个 SKU 分别填写。`, "editor");
       }
+      delete state.attributes[id];
+      delete state.attributeSources[id];
+      state.autoAttributes.delete(id);
     } else {
       // 取消维度：清理全部 SKU 该维度的值（不自动移回商品级、不猜值）。
       for (const sku of Object.keys(state.variationAttributes)) {
@@ -3565,7 +3975,69 @@ async function initPlanPage() {
         setNotice("已切换到“每个 SKU 独立 Listing”：该模式不使用每 SKU 变体组合，先前按 SKU 填写的变体值已清除（不自动代填）；需要时请按商品级属性填写。", "editor");
       }
     }
+    // 组合方式改变 MODEL 的确定性取值（合并 Listing=商品编码 / 独立 Listing=SKU 编码）：
+    // 只重算上次自动预填的值；人工值（包括手动清空）严格保留。
+    autoFillAttributesFromProduct();
     paintCategoryAttributes($("category-attributes"));
+    updateModeLockUI();
+  }
+
+  //: 计划写请求体的商品级 attributes：显式清空 MODEL 时携带内部语义键
+  //: MODEL_MODE=none（后端据此不注入默认值；不会作为渠道属性发送）。
+  function modelAttributesForDraft() {
+    const out = Object.assign({}, state.attributes);
+    delete out.MODEL_MODE;
+    if (state.modelCleared) {
+      delete out.MODEL;
+      out.MODEL_MODE = "none";
+    }
+    return out;
+  }
+
+  //: 当前草稿的最终逐 Listing MODEL 预览（与后端组合器同一确定性规则；
+  //: 商品级已冻结 MODEL（人工/商品事实）时全部 Listing 用该值，否则合并 Listing 用
+  //: 商品编码、独立 Listing 用各自 SKU 编码）。
+  function effectiveModelPlan() {
+    const attrs = state.attributes || {};
+    const frozen = typeof attrs.MODEL === "string" ? attrs.MODEL.trim() : "";
+    const members = state.selected || [];
+    const bySku = {};
+    if (state.modelCleared) {
+      // 人工显式清空：不注入默认值，也不共享任何 MODEL（待补充/缺失提示）。
+      return { source: "none", single: "", bySku };
+    }
+    if (frozen) {
+      const source = state.attributeSources.MODEL || "manual";
+      for (const member of members) bySku[member.internal_sku] = frozen;
+      return { source, single: frozen, bySku };
+    }
+    const plan = channelModelPlan({
+      mode: state.modeValue,
+      productKey: state.targetProductKey || (state.planView && state.planView.product_key) || "",
+      members,
+      facts: productFactsOf(state.workspace),
+    });
+    for (const row of plan.values) bySku[row.internal_sku] = row.model;
+    return { source: plan.source, single: plan.single, bySku };
+  }
+
+  //: MODEL 确定性取值的中文提示（只描述取值规则，不写值）。
+  function modelPlanNoteText() {
+    const plan = effectiveModelPlan();
+    if (plan.source === "none") {
+      return "MODEL：你已显式清空，系统不会注入默认值；请在保存/确认前填写（否则校验会给出缺失提示）。";
+    }
+    if (plan.source === "product" || plan.source === "manual") {
+      const from = plan.source === "manual" ? "人工修改" : "商品库";
+      return `MODEL：使用已确认型号 ${plan.single || "（待补充）"}（${from}），全部 Listing 共用该显式值。`;
+    }
+    if (plan.source === "product_code") {
+      return `MODEL：合并 Listing 使用商品编码 ${plan.single || "（商品编码缺失）"}。`;
+    }
+    if (plan.source === "sku_code") {
+      return "MODEL：每个独立 Listing 使用各自 SKU 编码（确认前可在第 4 步复查每 SKU 值）。";
+    }
+    return "MODEL：缺少可映射型号且当前组合方式无默认编码，请手动填写（待补充）。";
   }
 
   //: 组合方式单选锁定提示（既有草稿/计划创建后不可改组合方式；新建保持可切换）。
@@ -3577,9 +4049,10 @@ async function initPlanPage() {
     if (modePerSku) modePerSku.disabled = locked;
     const note = $("plan-mode-note");
     if (!note) return;
-    note.textContent = locked
+    const base = locked
       ? "该草稿/计划的组合方式已锁定（创建后不可修改，后端同样校验）。"
       : "每 SKU 变体属性值只在“一个 Listing 含全部所选变体”下使用；变体维度只来自官方 allow_variations 属性。";
+    note.textContent = `${base} ${modelPlanNoteText()}`;
   }
 
   async function selectCategory(candidate) {
@@ -3589,6 +4062,18 @@ async function initPlanPage() {
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
     const host = $("category-attributes");
     if (!accountKey) return;
+    // 同一类目已成功载入 Schema：只重绘，不重复请求（恢复草稿回第 2 步/重复点击）。
+    const alreadyLoaded = !categoryChanged
+      && state.loadedCategoryId === candidate.category_id
+      && Array.isArray(state.categorySchema) && state.categorySchema.length > 0;
+    if (alreadyLoaded) {
+      paintCategoryAttributes(host);
+      updateModeLockUI();
+      return;
+    }
+    // 防并发：同一类目正在请求时不重复发请求（change + click 双事件）。
+    if (state.schemaLoadingFor === candidate.category_id) return;
+    state.schemaLoadingFor = candidate.category_id;
     // 换类目 = 官方属性事实改变：旧类目的每 SKU 变体值不再有效，立即清理（不猜值、
     // 不留隐藏脏值），并在 Schema 载入期间隐藏变体区。
     const hadVariation = state.variationDims.length > 0
@@ -3605,10 +4090,12 @@ async function initPlanPage() {
         `/api/v1/channel/categories/${encodeURIComponent(candidate.category_id)}/attributes?channel_account_key=${encodeURIComponent(accountKey)}`);
       const data = requireObject(payload, "类目属性");
       state.categorySchema = Array.isArray(data.attributes) ? data.attributes : [];
+      state.loadedCategoryId = candidate.category_id;
       autoFillAttributesFromProduct();
       // Schema 已更新：清理不再有效的变体值（同一类目重选时保留仍有效值；不代填）。
       const cleared = reconcileVariationToSchema();
       paintCategoryAttributes(host);
+      updateModeLockUI();
       if (cleared.length > 0) {
         setNotice(`官方属性 Schema 已更新：${cleared.join("、")} 不再适用的每 SKU 变体值已清除（不自动代填），请重新填写。`, "editor");
       } else if (categoryChanged) {
@@ -3618,6 +4105,8 @@ async function initPlanPage() {
       alertError(alertNode, (err && err.message) || "属性 Schema 加载失败");
       clearNode(host);
       host.append(el("p", { class: "state-line muted", text: "属性 Schema 加载失败，可稍后重试。" }));
+    } finally {
+      if (state.schemaLoadingFor === candidate.category_id) state.schemaLoadingFor = "";
     }
   }
 
@@ -3627,7 +4116,12 @@ async function initPlanPage() {
     target.value = text;
     state.category = null;
     state.categorySchema = [];
+    state.loadedCategoryId = "";
+    state.schemaLoadingFor = "";
     state.attributes = {};
+    state.attributeSources = {};
+    state.autoAttributes = new Set();
+    state.modelCleared = false;
     // 采纳新搜索词 = 放弃当前类目：同时清理每 SKU 变体值并隐藏变体区（不猜值、不留脏值）。
     state.variationDims = [];
     state.variationAttributes = {};
@@ -3733,8 +4227,16 @@ async function initPlanPage() {
     state.heroRef = (plan.hero_version_refs || [])[0] || "";
     state.category = plan.content ? { category_id: plan.content.category_id, name: plan.content.category_id } : null;
     state.categorySchema = [];
+    state.loadedCategoryId = "";
+    state.schemaLoadingFor = "";
     state.attributes = plan.content && plan.content.attributes
       ? Object.assign({}, plan.content.attributes) : {};
+    // 服务端草稿值 = 已存权威值：全部视为“人工/已存”，预填不得覆盖（包括空）。
+    state.attributeSources = {};
+    state.autoAttributes = new Set();
+    // 内部 MODEL_MODE 语义：显式清空（none）不在表单属性里；单独恢复标志。
+    state.modelCleared = state.attributes.MODEL_MODE === "none";
+    delete state.attributes.MODEL_MODE;
     // S7-01x：以服务端为权威恢复每 SKU 变体属性组合（不自动选择维度、不做任何猜测）。
     const memberSkus = state.selected.map((m) => m.internal_sku);
     const loadedVariation = variationAttrsOf(plan.content && plan.content.variation_attributes);
@@ -3836,6 +4338,11 @@ async function initPlanPage() {
       heroSel.append(el("option", { value: state.heroRef, text: state.heroRef || "（无）" }));
       heroSel.disabled = true;
       preselectFromDraft();
+    }
+    // 恢复草稿：显式载入已有类目的官方 Schema（否则属性区停留在“选中候选类目后载入”），
+    // 已存属性在预填中作为人工/权威值受保护（不覆盖）。载入失败只给中文提示，不阻断。
+    if (state.category && isOpaqueToken(state.category.category_id)) {
+      await selectCategory(state.category);
     }
     gotoStep(4);
   }

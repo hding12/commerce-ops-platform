@@ -107,6 +107,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from commerce_ops.application.channel.payload import FrozenPayload, freeze_payload
+from commerce_ops.application.channel.plans import MODEL_MODE_ATTRIBUTE_ID
 from commerce_ops.application.contracts.errors import (
     InvalidArgumentError,
     InvalidStateError,
@@ -351,6 +352,9 @@ def _read_plan_snapshot(plan: object, *, status_gate: Any) -> dict[str, Any]:
         key = _token_value(raw_key)
         if key is None:
             raise _invalid("attributes", "invalid_attribute", "attribute ids must be tokens")
+        # 内部预留键（MODEL 填充语义）不属渠道属性，一律剥离不发送。
+        if key == MODEL_MODE_ATTRIBUTE_ID:
+            continue
         if not isinstance(item, str) or not item.strip():
             raise _invalid(
                 "attributes", "invalid_attribute", "attribute values must be non-empty text"

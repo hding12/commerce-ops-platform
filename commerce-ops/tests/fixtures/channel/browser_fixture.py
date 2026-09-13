@@ -376,6 +376,11 @@ class FakeMarketplaceAdapter:
                 {"attribute_id": "COLOR", "required": True,
                  "domain": ["rojo", "azul", "negro"]},
                 {"attribute_id": "MARCA", "required": False, "domain": None},
+                # 合成内容预填验收：BRAND 有官方值域（缺省 Genérica 需重音不敏感匹配），
+                # MODEL 无值域（商品已有型号优先，否则商品编码/SKU 编码）。
+                {"attribute_id": "BRAND", "required": True,
+                 "domain": ["Genérica", "ACME", "Sporty"]},
+                {"attribute_id": "MODEL", "required": True, "domain": None},
             ],
             "retrieved_at": t(3600).isoformat(),
         })
@@ -977,6 +982,8 @@ def media_workspace_view(
         variant_count=len(variants),
         active_variant_count=len(variants),
         styles=(style,),
+        # 合成商品事实（仅测试数据；不读真实数据）：供发布第 2 步语义别名映射验收。
+        product_facts=tuple(sorted(product.get("facts", {}).items())),
     )
 
 
@@ -1608,6 +1615,17 @@ def _products_view() -> dict[str, dict[str, Any]]:
                 SKU_STD: ("STD", {"color": "rojo", "size": "M"}),
                 SKU_ROJ: ("ROJ", {"color": "rojo", "size": "L"}),
             },
+            # 合成商品事实：无 marca → BRAND 走缺省 Genérica；modelo → MODEL 已有型号优先。
+            # ``material`` 为显式成分事实（应映射 MATERIAL）；``material_visual`` 是
+            # 从图片推断的视觉材质，**不得**映射为成分 MATERIAL（用于反向验收）。
+            # ``descripcion_factual`` 含换行，验证描述整段带入（空白归一，不丢弃）。
+            "facts": {
+                "modelo": "CR-2026",
+                "material": "Poliéster",
+                "material_visual": "Tejido suave",
+                "medidas": "M / L",
+                "descripcion_factual": "Calzas rojas de compresión.\nSegunda línea de descripción.",
+            },
         },
         PRODUCT_NEGRA: {
             "name": "Polera negra deportiva",
@@ -1616,6 +1634,11 @@ def _products_view() -> dict[str, dict[str, Any]]:
             "revision_number": 1,
             "skus": (SKU_NEG,),
             "variants": {SKU_NEG: ("NEG", {"color": "negro", "size": "M"})},
+            # 合成商品事实：有 marca → BRAND 用商品库值（覆盖缺省）。
+            "facts": {
+                "marca": "ACME",
+                "modelo": "PN-2026",
+            },
         },
     }
 

@@ -191,7 +191,7 @@ def make_view(
 def public_top_keys() -> set[str]:
     return {"product_key", "product_name", "product_status", "product_type_key",
             "revision_id", "revision_number", "style_count", "variant_count",
-            "active_variant_count", "styles"}
+            "active_variant_count", "styles", "product_facts"}
 
 
 # ---------------------------------------------------------------------------

@@ -90,7 +90,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final, Protocol, runtime_checkable
 
@@ -107,7 +107,14 @@ from .inventory_port import (
     InventoryAvailabilityPort,
     availability_has_enough,
 )
-from .plans import ListingPlan, ListingPlanStatus, PlanCheck, PlanMember, PlanValidation
+from .plans import (
+    MODEL_MODE_ATTRIBUTE_ID,
+    ListingPlan,
+    ListingPlanStatus,
+    PlanCheck,
+    PlanMember,
+    PlanValidation,
+)
 from .prices import ChannelPriceRecord
 
 __all__ = [
@@ -195,6 +202,23 @@ def _fmt_ids(ids: Sequence[str]) -> str:
     if len(items) <= _CHECK_ROW_ID_LIMIT:
         return "、".join(items)
     return "、".join(items[:_CHECK_ROW_ID_LIMIT]) + f" 等{len(items)}项"
+
+
+def _adapter_plan(plan: ListingPlan) -> ListingPlan:
+    """Adapter preflight 的**只读输入视图**：只剥离计划内部元数据键，不注入任何值。
+
+    - 剥离 ``MODEL_MODE``（内部预填语义，非渠道属性；防外泄/命名碰撞）；
+    - **不**改写渠道属性、**不**为缺失 MODEL 补占位值：官方必填校验必须看到
+      计划真实内容（默认 MODEL 只由 Mercado 生产 composer 在确认冻结前逐 Listing
+      物化；不能拿占位值绕过校验）；
+    - 其余渠道（Paris 等）官方字段完全不变；计划对象不被修改（无需变更时原对象）。
+    """
+    if MODEL_MODE_ATTRIBUTE_ID not in plan.content.attributes:
+        return plan
+    attributes = dict(plan.content.attributes)
+    attributes.pop(MODEL_MODE_ATTRIBUTE_ID, None)
+    content = replace(plan.content, attributes=attributes)
+    return replace(plan, content=content)
 
 
 # ---------------------------------------------------------------------------
@@ -526,13 +550,18 @@ class ChannelPlanChecksService:
     ) -> PreflightResult | None:
         """恰执行一次 ``adapter.preflight`` 并把失败归一为可审核结论。
 
+        Adapter 只看到**只读输入视图**（``_adapter_plan``）：剥离内部 ``MODEL_MODE``
+        元数据键，但**不改写渠道属性、不补占位值**——官方必填属性校验看到计划
+        真实内容（默认 MODEL 只由 Mercado 生产 composer 在确认冻结前逐 Listing
+        物化，不以占位绕过校验）。持久化计划不被修改。
+
         返回 ``PreflightResult``；preflight 抛出**已分类/传输**失败 → 返回 None
         （由两个渠道行分别给出 failed 安全 message），**不重试**；抛出**未知**异常
         （编程错误/未注册类型）→ fail-closed 原样传播；返回类型漂移 →
         ``InvalidStateError``。
         """
         try:
-            preflight = adapter.preflight(account, plan)
+            preflight = adapter.preflight(account, _adapter_plan(plan))
         except Exception as exc:
             if not _is_expected_adapter_failure(exc):
                 raise  # 未知编程错误：fail-closed 原样传播，不伪装成检查结论

@@ -975,3 +975,138 @@ def test_failed_messages_never_contain_credentials_channel_text_or_payload() -> 
         assert plan.content.title not in message  # 请求 payload 内容不回显
     # category 与 final 因 preflight 失败 failed；prices/hero 不受影响按各自状态判定。
     assert [row.ok for row in validation.checks] == [False, True, False, False]
+
+
+# ---------------------------------------------------------------------------
+# MODEL 内部元数据与 Adapter preflight：不注入、不绕过、不泄漏
+# ---------------------------------------------------------------------------
+
+
+class _RequiresModelAdapter(_AdapterFake):
+    """模拟官方 Adapter preflight 要求 item 级 MODEL 的形态，并记录其看到的计划。
+
+    真实 Mercado Adapter 的必填属性校验位于渠道包（只读边界外）；本 fake 以
+    ``MODEL in plan.content.attributes`` 表示“必填属性校验”，用于锁定：
+    Web/组合层**不得**为通过校验而注入占位 MODEL（计划真实内容是什么就看到什么）。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen_plans: list[ListingPlan] = []
+
+    def preflight(self, account: ChannelAccount, plan: ListingPlan) -> PreflightResult:
+        self.preflight_calls += 1
+        self.all_calls.append("preflight")
+        self.preflight_args.append((account.channel_account_key, plan.plan_id))
+        self.seen_plans.append(plan)
+        model_ok = "MODEL" in plan.content.attributes
+        return PreflightResult(
+            items=(
+                PreflightItemResult(ok=model_ok, check=CATEGORY_ITEM_CHECK),
+                PreflightItemResult(ok=True, check="account_ready"),
+            ),
+            performed_at=t(1),
+        )
+
+
+def _requiring_harness(
+    *, channel: Channel = Channel.MERCADO_LIBRE
+) -> _Harness:
+    h = _Harness()
+    adapter = _RequiresModelAdapter()
+    h.adapter = adapter  # type: ignore[assignment]
+    h.resolver.register(Channel.MERCADO_LIBRE, adapter)
+    h.resolver.register(Channel.PARIS, adapter)
+    if channel is Channel.PARIS:
+        h.account_port.set(ACCOUNT_KEY, make_account(Channel.PARIS, ACCOUNT_KEY))
+    return h
+
+
+def _seen_plan(h: _Harness) -> ListingPlan:
+    return h.adapter.seen_plans[-1]  # type: ignore[attr-defined]
+
+
+def test_counterexample_missing_model_would_fail_adapter_preflight() -> None:
+    """反例：要求 MODEL 的 Adapter 直接看到未填 MODEL 的原始计划 → 校验失败。"""
+    h = _requiring_harness()
+    plan = default_plan(content=make_content({"COLOR": "ROJO", "BRAND": "ACME"}))
+    raw = h.adapter.preflight(make_account(), plan)
+    assert raw.ok is False
+    assert raw.failed_items[0].check == CATEGORY_ITEM_CHECK
+    assert "MODEL" not in plan.content.attributes
+
+
+def test_missing_model_is_not_bypassed_for_adapter_preflight() -> None:
+    """禁止占位绕过：未填 MODEL 时校验照实失败，且 Adapter 看到的计划与持久化一致。"""
+    h = _requiring_harness()
+    plan = default_plan(content=make_content({"COLOR": "ROJO", "BRAND": "ACME"}))
+    validation = h.build().run(plan)
+    rows = _row_map(validation)
+    assert rows[CHECK_CATEGORY_SCHEMA].ok is False  # 不注入 product_key 占位
+    assert rows[CHECK_CATEGORY_SCHEMA].message
+    seen = _seen_plan(h)
+    assert "MODEL" not in seen.content.attributes
+    assert dict(seen.content.attributes) == dict(plan.content.attributes)
+    assert "MODEL" not in plan.content.attributes  # 原计划不被修改
+
+
+def test_merged_actual_model_value_reaches_adapter_preflight() -> None:
+    """合并 Listing 的真实最终值（前端写入的商品编码）原样到达校验并通过。"""
+    h = _requiring_harness()
+    plan = default_plan(content=make_content({"BRAND": "ACME", "MODEL": "prod-1"}))
+    validation = h.build().run(plan)
+    assert _row_map(validation)[CHECK_CATEGORY_SCHEMA].ok is True
+    assert _seen_plan(h).content.attributes["MODEL"] == "prod-1"
+
+
+def test_manual_model_is_forwarded_unchanged_to_adapter_preflight() -> None:
+    h = _requiring_harness()
+    plan = default_plan(
+        content=make_content({"BRAND": "ACME", "MODEL": "Poncho Andino"})
+    )
+    validation = h.build().run(plan)
+    assert _row_map(validation)[CHECK_CATEGORY_SCHEMA].ok is True
+    assert _seen_plan(h).content.attributes["MODEL"] == "Poncho Andino"
+
+
+def test_internal_model_mode_is_stripped_before_adapter_preflight() -> None:
+    """内部 MODEL_MODE 元数据绝不进入 Adapter 输入；显式清空保持缺失。"""
+    h = _requiring_harness()
+    plan = default_plan(
+        content=make_content({"BRAND": "ACME", "MODEL_MODE": "none"})
+    )
+    validation = h.build().run(plan)
+    rows = _row_map(validation)
+    assert rows[CHECK_CATEGORY_SCHEMA].ok is False
+    seen = _seen_plan(h)
+    assert "MODEL_MODE" not in seen.content.attributes
+    assert "MODEL" not in seen.content.attributes
+    # 持久化计划保留内部元数据（不在校验视图里被抹除）。
+    assert plan.content.attributes["MODEL_MODE"] == "none"
+
+
+def test_paris_attributes_are_not_injected_or_rewritten_for_preflight() -> None:
+    """Paris 官方字段保持不变：不注入 MODEL、不补占位；仅剥离内部元数据。"""
+    h = _requiring_harness(channel=Channel.PARIS)
+    # Paris 渠道的本地售价记录（同一金额），避免渠道身份不匹配。
+    for sku, price in (("sku-a", 10990), ("sku-b", 19990)):
+        h.price_port.set(
+            ACCOUNT_KEY,
+            sku,
+            ChannelPriceRecord(
+                channel=Channel.PARIS,
+                channel_account_key=ACCOUNT_KEY,
+                internal_sku=sku,
+                amount=price,
+                set_by="bob",
+                occurred_at=t(1),
+            ),
+        )
+    plan = default_plan(
+        channel=Channel.PARIS,
+        content=make_content({"attr-a": "Marca de Prueba", "MODEL_MODE": "auto"}),
+    )
+    h.build().run(plan)
+    seen = _seen_plan(h)
+    assert dict(seen.content.attributes) == {"attr-a": "Marca de Prueba"}
+    assert "MODEL" not in seen.content.attributes

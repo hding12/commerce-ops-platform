@@ -37,15 +37,18 @@ filename，顺序 = Product 原顺序）。
 
 - 顶层 ``MediaWorkspaceView``：product_key、product_name、product_status、
   product_type_key、revision_id、revision_number、style_count、
-  variant_count、active_variant_count、styles。
+  variant_count、active_variant_count、styles、``product_facts``（从已解析
+  ``Product.fields`` 提取的安全文本事实：``field_key → 展示文本``，确定性升序，
+  只含 ``FieldState.VALUE`` 且可确定性展示的值；供渠道内容预填消费）。
 - ``MediaWorkspaceStyleView``：style_id / style_key / name / status / variants。
 - ``MediaWorkspaceVariantView``：variant_id / variant_key / status / dimensions
   （只含非空 color/size，color → size 固定顺序）/ internal_sku（可空）/
   detail_media（Product 原顺序）。
 - ``MediaWorkspaceMediaView``：detail 图单项，只含 sha256（小写 64 位十六进
   制）与可空 filename。
-- **不含** 绝对路径、bytes、fields 正文、``SupplementalFact``、actor、
-  Repository、渠道概念、SKU basis、时间或任何非公开内部结构。
+- **不含** 绝对路径、bytes、style/variant 字段正文、``SupplementalFact``、actor、
+  Repository、渠道概念、SKU basis、时间或任何非公开内部结构（``product_facts``
+  只含已解析 product 级事实的文本展示，不含路径/结构值/codec 正文）。
 
 依赖纪律（与 ``application.media.detail_service`` 同层）：
 
@@ -71,11 +74,20 @@ from dataclasses import dataclass
 from typing import Any, Final, Protocol, runtime_checkable
 
 from core.v2 import (
+    DecimalValue,
+    DurationValue,
+    EnumValue,
+    FieldState,
+    FieldValue,
     FormalText,
+    IdentifierValue,
     ItemStatus,
+    MeasurementValue,
     MediaRef,
+    MultiEnumValue,
     Product,
     ProductStatus,
+    RangeValue,
     SkuRef,
     Style,
     Variant,
@@ -144,6 +156,15 @@ _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 #: 名字文本最大长度（与 core.v2 FormalText 上限一致，防伪造超长输入）。
 _TEXT_MAX: Final[int] = 20000
 
+#: 商品事实（product_facts）单值最大长度（渠道属性值上限内；超出 skip，不截断）。
+_FACT_TEXT_MAX: Final[int] = 2000
+#: 商品事实 field_key 受控形态（core.v2 合同：lowercase snake_case token）。
+_FACT_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+#: 商品事实文本中的空白字符（含换行/制表）：归一为单个普通空格（不丢描述）。
+_FACT_WHITESPACE_RE: Final[re.Pattern[str]] = re.compile(r"[\s\u00a0]+")
+#: 商品事实文本中的**其它**控制字符（空字符/退格/垂直制表等）：拒绝该事实。
+_FACT_OTHER_CONTROL_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
+
 #: ProductStatus / ItemStatus 公开值的稳定字面量（View 校验用固定集合）。
 _PRODUCT_STATUS_VALUES: Final[frozenset[str]] = frozenset(
     member.value for member in ProductStatus)
@@ -199,6 +220,97 @@ def _require_dependency(value: object, protocol: type[Any], field: str) -> None:
         raise _invalid(
             field, _REASON_DEPENDENCY_INVALID,
             f"the media workspace query service requires a {field} dependency")
+
+
+def _measure_text(amount: object, unit_code: object) -> str:
+    """数值（DecimalValue）+ 可选单位 → 展示文本（单位缺失时只输出数值；不伪造单位）。"""
+    amount_text = str(amount.value) if isinstance(amount, DecimalValue) else str(amount)
+    if isinstance(unit_code, str) and unit_code.strip():
+        return f"{amount_text} {unit_code.strip()}"
+    return amount_text
+
+
+def _normalize_fact_text(text: object) -> str:
+    """商品事实展示文本归一：空白（含换行/制表）折叠为单个空格；拒绝其它控制字符。
+
+    保留整段文本（如商品描述）而不因换行被丢弃；空值/超长/剩余控制字符一律返回
+    空串（调用方 skip 该事实，绝不截断或伪造）。
+    """
+    if not isinstance(text, str):
+        return ""
+    normalized = _FACT_WHITESPACE_RE.sub(" ", text).strip()
+    if not normalized or _FACT_OTHER_CONTROL_RE.search(normalized) is not None:
+        return ""
+    if len(normalized) > _FACT_TEXT_MAX:
+        return ""
+    return normalized
+
+
+def _enum_label(item: EnumValue) -> str:
+    """EnumValue → 展示标签（label_es 为 FormalText；无标签回退 code）。"""
+    label = item.label_es
+    if isinstance(label, FormalText):
+        return label.value
+    if isinstance(label, str):
+        return label
+    return item.code if isinstance(item.code, str) else ""
+
+
+def _fact_value_text(value: object) -> str:
+    """把已解析 ``FieldValue.value`` 渲染为**安全展示文本**（不支持类型返回空串）。
+
+    只做确定性渲染，不做翻译/推断/本地化；控制字符/空值/超长值一律返回空串
+    （调用方 skip 该事实，绝不截断或伪造）。
+    """
+    if isinstance(value, FormalText):
+        text = value.value
+    elif isinstance(value, IdentifierValue):
+        text = value.value
+    elif isinstance(value, EnumValue):
+        text = _enum_label(value)
+    elif isinstance(value, MultiEnumValue):
+        text = "、".join(_enum_label(item) for item in value.items)
+    elif isinstance(value, DecimalValue):
+        text = str(value.value)
+    elif isinstance(value, MeasurementValue):
+        text = _measure_text(value.amount, value.unit_code)
+    elif isinstance(value, DurationValue):
+        text = _measure_text(value.amount, value.unit_code)
+    elif isinstance(value, RangeValue):
+        lower = _measure_text(value.minimum, value.unit_code)
+        upper = _measure_text(value.maximum, value.unit_code)
+        text = f"{lower} - {upper}"
+    else:
+        return ""
+    return _normalize_fact_text(text)
+
+
+def _product_facts(product: Product) -> tuple[tuple[str, str], ...]:
+    """从已解析 ``Product.fields`` 提取**安全文本商品事实**（确定性、只读）。
+
+    - 只取 product 级字段（不含 style/variant 字段与 ``supplementary_facts``）；
+    - 只取 ``FieldState.VALUE``（unset/inherit/not_applicable 一律跳过）；
+    - 只渲染可确定性展示的值类型（文本/标识/枚举/数值/测量/区间）；未知类型、
+      控制字符、空值、超长值一律跳过（绝不伪造或截断）；
+    - ``field_key`` 必须是受控 lowercase snake_case token，否则跳过；
+    - 按 field_key 升序返回不可变键值对（渠道内容预填直接消费）。
+    """
+    fields = getattr(product, "fields", None)
+    if not isinstance(fields, Mapping):
+        raise _state("product", _REASON_INVALID_STRUCTURE, _MSG_STRUCTURE)
+    pairs: list[tuple[str, str]] = []
+    for key, field_value in fields.items():
+        if not isinstance(key, str) or _FACT_KEY_RE.fullmatch(key) is None:
+            continue
+        if not isinstance(field_value, FieldValue):
+            continue
+        if field_value.state is not FieldState.VALUE:
+            continue
+        text = _fact_value_text(field_value.value)
+        if text:
+            pairs.append((key, text))
+    pairs.sort(key=lambda item: item[0])
+    return tuple(pairs)
 
 
 # ---------------------------------------------------------------------------
@@ -494,8 +606,10 @@ class MediaWorkspaceView:
 
     冻结公开 DTO：product_key / product_name / product_status /
     product_type_key / revision_id / revision_number / style_count /
-    variant_count / active_variant_count / styles。计数必须与本视图携带的
+    variant_count / active_variant_count / styles / product_facts。计数必须与本视图携带的
     style/variant 内容**自洽**（构造时复核，任一不一致 fail-closed）。
+    ``product_facts`` 是从已解析 ``Product.fields`` 提取的**安全文本商品事实**
+    （``field_key → 展示文本``；确定性升序；不含路径/结构值/未赋值状态）。
     ``repr`` 恒为 ``<redacted>``；公开投影走 ``to_public()``。
     """
 
@@ -509,6 +623,7 @@ class MediaWorkspaceView:
     variant_count: int
     active_variant_count: int
     styles: tuple[MediaWorkspaceStyleView, ...]
+    product_facts: tuple[tuple[str, str], ...] = ()
 
     def __init__(
         self,
@@ -523,6 +638,7 @@ class MediaWorkspaceView:
         variant_count: object,
         active_variant_count: object,
         styles: object = (),
+        product_facts: object = (),
     ) -> None:
         object.__setattr__(
             self, "product_key",
@@ -581,6 +697,34 @@ class MediaWorkspaceView:
         object.__setattr__(self, "style_count", style_count)
         object.__setattr__(self, "variant_count", variant_count)
         object.__setattr__(self, "active_variant_count", active_variant_count)
+        if isinstance(product_facts, Mapping):
+            product_facts = tuple(product_facts.items())
+        if isinstance(product_facts, (str, bytes)) \
+                or not isinstance(product_facts, Sequence):
+            raise _invalid("product_facts", _REASON_VIEW_INVALID,
+                           "product_facts must be a sequence of key/value pairs")
+        fact_pairs: list[tuple[str, str]] = []
+        seen_keys: set[str] = set()
+        for index, item in enumerate(tuple(product_facts)):
+            if not isinstance(item, Sequence) or isinstance(item, (str, bytes)) \
+                    or len(item) != 2:
+                raise _invalid(f"product_facts[{index}]", _REASON_VIEW_INVALID,
+                               _MSG_VIEW_INVALID)
+            key, value = item[0], item[1]
+            if not isinstance(key, str) or _FACT_KEY_RE.fullmatch(key) is None:
+                raise _invalid(f"product_facts[{index}]", _REASON_VIEW_INVALID,
+                               _MSG_VIEW_INVALID)
+            if key in seen_keys:
+                raise _invalid("product_facts", _REASON_VIEW_INVALID,
+                               _MSG_VIEW_INVALID)
+            seen_keys.add(key)
+            normalized = _normalize_fact_text(value)
+            if not isinstance(value, str) or not normalized:
+                raise _invalid(f"product_facts[{index}]", _REASON_VIEW_INVALID,
+                               _MSG_VIEW_INVALID)
+            fact_pairs.append((key, normalized))
+        fact_pairs.sort(key=lambda pair: pair[0])
+        object.__setattr__(self, "product_facts", tuple(fact_pairs))
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -598,6 +742,7 @@ class MediaWorkspaceView:
             "variant_count": self.variant_count,
             "active_variant_count": self.active_variant_count,
             "styles": [style.to_public() for style in self.styles],
+            "product_facts": dict(self.product_facts),
         }
 
 
@@ -839,6 +984,7 @@ class MediaWorkspaceQueryService:
             variant_count=total_variants,
             active_variant_count=active_variants,
             styles=tuple(style_views),
+            product_facts=_product_facts(product),
         )
 
 

@@ -414,6 +414,29 @@ def test_paris_variations_single_document_with_https_medias() -> None:
     assert variants[1]["medias"][0]["src"].startswith("https://cdn.example.test/")
 
 
+def test_paris_payload_never_injects_or_leaks_model_mode() -> None:
+    """Paris 保持官方字段：不注入 MODEL，也不泄漏内部 MODEL_MODE。"""
+    content = ch.ListingContent(
+        category_id=FAMILY_ID,
+        title="Chal de Prueba Sintetico",
+        description="Producto de prueba sintetico para fixtures del composer.",
+        attributes={"attr-a": "Marca de Prueba", "attr-b": "Algodon",
+                    "MODEL_MODE": "auto"},
+    )
+    plan = make_paris_plan("sku-a", content=content)
+    composer, _ = composer_with(ready_status(plan, paris_mapping(plan)))
+    result = composer.compose(plan)
+    (item,) = result.items
+    doc = item.document
+    assert isinstance(doc, Mapping)
+    attrs = as_json(doc["product"].get("attributes", []))
+    assert attrs == [
+        {"id": "attr-a", "value": "Marca de Prueba"},
+        {"id": "attr-b", "value": "Algodon"},
+    ]
+    assert all(entry["id"] not in ("MODEL", "MODEL_MODE") for entry in attrs)
+
+
 def test_paris_per_sku_outputs_scoped_documents_in_members_order() -> None:
     plan = make_paris_plan(
         "sku-b",

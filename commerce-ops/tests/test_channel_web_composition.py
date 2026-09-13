@@ -1462,3 +1462,43 @@ def test_real_fixture_unknown_state_manual_reconcile_and_zero_auto_retry() -> No
         assert subs_after == subs_before
     finally:
         comp.close()
+
+
+def test_fixture_draft_resume_facts_and_category_schema_for_prefill() -> None:
+    """发布第 2 步预填/草稿恢复验收前置（合成 fixture 数据；不读真实数据）。
+
+    - 媒体工作区 JSON 真实携带 ``product_facts``（modelo/material_visual/medidas）；
+    - 官方类目属性 Schema 含 BRAND（值域含 Genérica，验证重音不敏感缺省）与 MODEL；
+    - 草稿计划保留已存属性（COLOR/MARCA），供“保护已存属性”验收。
+    """
+    comp, app = build_composition_app()
+    try:
+        with client_for(app, "peter") as client:
+            ws = client.get(f"/api/v1/products/{PRODUCT_ROJAS}/media-workspace")
+            assert ws.status_code == 200, ws.text
+            facts = ws.json()["data"]["product_facts"]
+            assert facts["modelo"] == "CR-2026"
+            assert facts["material"] == "Poliéster"
+            assert facts["material_visual"] == "Tejido suave"  # 视觉材质单独保留，不映射成分
+            assert facts["medidas"] == "M / L"
+            # 含换行的描述整段带入（空白归一，不丢弃）。
+            assert "Segunda línea de descripción." in facts["descripcion_factual"]
+            assert "\n" not in facts["descripcion_factual"]
+            assert "marca" not in facts  # 无 marca → BRAND 走缺省 Genérica 的验收路径
+            attrs = client.get(
+                f"/api/v1/channel/categories/{fixture.CATEGORY_ML}/attributes"
+                f"?channel_account_key={ACCOUNT_ML}",
+            )
+            assert attrs.status_code == 200, attrs.text
+            by_id = {a["attribute_id"]: a for a in attrs.json()["data"]["attributes"]}
+            assert by_id["BRAND"]["required"] is True
+            assert "Genérica" in by_id["BRAND"]["domain"]
+            assert by_id["MODEL"]["required"] is True
+            plan = client.get(f"/api/v1/channel/plans/{PLAN_ML_DRAFT}")
+            assert plan.status_code == 200, plan.text
+            content = plan.json()["data"]["plan"]["content"]
+            assert content["category_id"] == fixture.CATEGORY_ML
+            assert content["attributes"].get("COLOR") == "rojo"
+            assert content["attributes"].get("MARCA") == "Sporty"
+    finally:
+        comp.close()

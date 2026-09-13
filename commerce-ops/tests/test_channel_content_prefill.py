@@ -1,0 +1,533 @@
+"""发布第 2 步内容预填定向测试（商品事实 → 渠道属性确定性映射）。
+
+范围与边界：
+
+- 只测试 ``channel.js`` 的**纯函数**（Node 驱动；无 Node 时跳过）与静态源码/模板
+  合同；不访问渠道 API / Application Service / Repository / 真实数据根。
+- 覆盖真实行为：品牌保留与默认（Genérica，重音不敏感匹配官方值域）、MODEL 已有
+  型号优先否则合并 Listing=商品编码 / 独立 Listing=SKU 编码、人工值（含手动清空）
+  不被重绘/重映射/切换组合方式覆盖、值域限制（官方值域外留空“待补充”）、多商品
+  切换状态清理、必填优先分组与可选折叠、中文标签附官方 ID、来源中文提示。
+- 全部使用合成数据；不读取正式数据根 / workspace / state / secrets / 日志 / 媒体 /
+  环境变量，不访问网络。
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from commerce_ops.application.contracts import Role
+from commerce_ops.web import (
+    X_AUTHENTICATED_USER,
+    FixedUserAccessResolver,
+    create_app,
+)
+from commerce_ops.web.pages import channel as channel_pages
+
+SECRET = "s7-content-prefill-test-secret-0123456789abcdef"
+USERS: dict[str, Role] = {
+    "alice": Role.VIEWER,
+    "bob": Role.EDITOR,
+    "peter": Role.PUBLISHER,
+    "dana": Role.ADMIN,
+}
+PLAN_ID = "pln-prefill-0001"
+
+_JS_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src" / "commerce_ops" / "web" / "static" / "js" / "channel.js"
+)
+_CSS_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src" / "commerce_ops" / "web" / "static" / "css" / "channel.css"
+)
+
+#: 合成官方 Schema（与真实 CategoryAttribute 公开投影同形）。
+SCHEMA = [
+    {"attribute_id": "BRAND", "required": True, "domain": ["Genérica", "ACME"], "allow_variations": False},
+    {"attribute_id": "MODEL", "required": True, "domain": None, "allow_variations": False},
+    {"attribute_id": "MATERIAL", "required": False, "domain": None, "allow_variations": False},
+    {"attribute_id": "MEDIDAS", "required": False, "domain": ["30 x 40 cm"], "allow_variations": False},
+    {"attribute_id": "COLOR", "required": True, "domain": ["rojo", "azul"], "allow_variations": True},
+]
+
+
+def _resolver() -> FixedUserAccessResolver:
+    return FixedUserAccessResolver(dict(USERS))
+
+
+def build_app() -> Any:
+    app = create_app(
+        resolve_user_role=_resolver(),
+        csrf_secret=SECRET,
+        trusted_proxy_hosts={"testclient", "127.0.0.1"},
+        allowed_hosts={"testserver"},
+    )
+    app.include_router(channel_pages.router)
+    return app
+
+
+def client_for(app: Any, user: str) -> TestClient:
+    return TestClient(app, headers={X_AUTHENTICATED_USER: user}, follow_redirects=True)
+
+
+def _src() -> str:
+    return _JS_PATH.read_text(encoding="utf-8")
+
+
+def _code_only() -> str:
+    import re
+
+    src = _src()
+    src = re.sub(r"/\*[\s\S]*?\*/", "", src)
+    src = re.sub(r"//[^\n]*", "", src)
+    return src
+
+
+# ---------------------------------------------------------------------------
+# Node 驱动：channel.js 纯函数事实
+# ---------------------------------------------------------------------------
+
+_JS_FACT_SCRIPT = r"""
+import * as m from "./channel.mjs";
+
+const schema = JSON.parse(process.env.SCHEMA_JSON);
+const out = {};
+
+out.env = {
+  sources: Object.keys(m.ATTRIBUTE_SOURCE_ZH).sort().join(","),
+  sourceZh: [
+    m.ATTRIBUTE_SOURCE_ZH.product, m.ATTRIBUTE_SOURCE_ZH.default_brand,
+    m.ATTRIBUTE_SOURCE_ZH.product_code, m.ATTRIBUTE_SOURCE_ZH.sku_code,
+    m.ATTRIBUTE_SOURCE_ZH.manual, m.ATTRIBUTE_SOURCE_ZH.missing,
+  ].join(","),
+  defaultBrand: m.DEFAULT_BRAND_TEXT,
+  semanticZh: Object.keys(m.ATTRIBUTE_SEMANTIC_ZH).sort().join(","),
+};
+
+// ---- 语义 / 值域匹配（重音不敏感） ----
+out.semantic = {
+  brand: m.attributeSemantic("BRAND"),
+  marca: m.attributeSemantic("marca"),
+  model: m.attributeSemantic("MODEL"),
+  modelo: m.attributeSemantic("Modelo"),
+  material: m.attributeSemantic("MATERIAL"),
+  measures: m.attributeSemantic("MEDIDAS"),
+  dimensions: m.attributeSemantic("DIMENSIONS"),
+  color: m.attributeSemantic("COLOR"),
+  size: m.attributeSemantic("TALLA"),
+  grid: m.attributeSemantic("SIZE_GRID_ID"),
+  gridRow: m.attributeSemantic("SIZE_GRID_ROW_ID"),
+  // 显式别名：其它含相同子串的属性不得误归语义。
+  modelYear: m.attributeSemantic("MODEL_YEAR"),
+  packageSize: m.attributeSemantic("PACKAGE_SIZE"),
+  materialVisual: m.attributeSemantic("MATERIAL_VISUAL"),
+  unknown: m.attributeSemantic("FOO_BAR"),
+  empty: m.attributeSemantic(null),
+};
+out.domain = {
+  accentUpper: m.matchDomainValue(["Generica"], "GENÉRICA"),
+  official: m.matchDomainValue(["Generica", "Genérica"], "generica"),
+  missing: m.matchDomainValue(["ACME"], "Generica"),
+  noDomain: m.matchDomainValue(null, "Generica"),
+  blank: m.matchDomainValue(["A"], "   "),
+};
+
+// ---- 商品事实投影（别名 + FieldValue 文档 + 占位符过滤） ----
+out.facts = m.productFactsOf({
+  product_facts: {
+    marca: "ACME",
+    material: "  Poliéster  ",
+    material_visual: "Tejido suave",
+    medidas: "30 x 40 cm",
+    modelo: "M-1",
+    color: "default",
+    talla: "—",
+  },
+  facts: [
+    { field_key: "descripcion_factual", value: { state: "value", value: { locale: "es-CL", value: "Polera de algodón.\nSegunda línea." } } },
+    { field_key: "ignorado", value: { state: "unset" } },
+  ],
+});
+out.factsNull = m.productFactsOf(null);
+out.factValues = {
+  brand: m.productFactValue(out.facts, "brand"),
+  model: m.productFactValue(out.facts, "model"),
+  material: m.productFactValue(out.facts, "material"),
+  materialVisual: out.facts.material_visual || "",
+  measurements: m.productFactValue(out.facts, "measurements"),
+  color: m.productFactValue(out.facts, "color"),
+  description: out.facts.descripcion_factual || "",
+  unknown: m.productFactValue(out.facts, "size"),
+};
+
+// ---- 单属性预填：默认品牌 / 值域限制 / 型号回退 ----
+const brand = schema.find((a) => a.attribute_id === "BRAND");
+const model = schema.find((a) => a.attribute_id === "MODEL");
+const medidas = schema.find((a) => a.attribute_id === "MEDIDAS");
+out.value = {
+  brandDefault: m.attributePrefillValue(brand, { mode: "one_listing_with_variations", facts: {}, productKey: "prod-1" }),
+  brandFact: m.attributePrefillValue(brand, { mode: "one_listing_with_variations", facts: { marca: "Acmé" }, productKey: "prod-1" }),
+  brandOutOfDomain: m.attributePrefillValue(brand, { mode: "one_listing_with_variations", facts: { marca: "Otra" }, productKey: "prod-1" }),
+  medidasFact: m.attributePrefillValue(medidas, { mode: "one_listing_with_variations", facts: { medidas: "30 x 40 cm" }, productKey: "prod-1" }),
+  medidasOutOfDomain: m.attributePrefillValue(medidas, { mode: "one_listing_with_variations", facts: { medidas: "50 x 60 cm" }, productKey: "prod-1" }),
+  modelFact: m.attributePrefillValue(model, { mode: "one_listing_per_sku", facts: { modelo: "M-1" }, productKey: "prod-1" }),
+  modelVariations: m.attributePrefillValue(model, { mode: "one_listing_with_variations", facts: {}, productKey: "prod-1" }),
+  modelPerSku: m.attributePrefillValue(model, { mode: "one_listing_per_sku", facts: {}, productKey: "prod-1" }),
+};
+
+// ---- 预填整体：人工值保护 / 自动重算 / 变体维度跳过 / 换类目丢弃 ----
+const base = m.prefillChannelAttributes({
+  schema, existing: {}, auto: [], mode: "one_listing_with_variations", facts: {}, productKey: "prod-1",
+});
+out.base = base;
+out.manual = m.prefillChannelAttributes({
+  schema,
+  existing: { BRAND: "ACME", MODEL: "", MATERIAL: "Seda" },
+  auto: [],
+  mode: "one_listing_per_sku",
+  facts: { marca: "Otro", material: "Lana" },
+  productKey: "prod-1",
+});
+out.autoRecalc = m.prefillChannelAttributes({
+  schema,
+  existing: { BRAND: "Genérica", MODEL: "prod-1" },
+  auto: ["BRAND", "MODEL"],
+  mode: "one_listing_per_sku",
+  facts: {},
+  productKey: "prod-1",
+});
+out.skipDim = m.prefillChannelAttributes({
+  schema,
+  existing: {},
+  auto: [],
+  mode: "one_listing_with_variations",
+  facts: { color: "rojo" },
+  productKey: "prod-1",
+  skip: ["COLOR"],
+});
+out.orphan = m.prefillChannelAttributes({
+  schema: schema.filter((a) => a.attribute_id !== "MEDIDAS"),
+  existing: { BRAND: "ACME", MEDIDAS: "30 x 40 cm" },
+  auto: [],
+  mode: "one_listing_with_variations",
+  facts: {},
+  productKey: "prod-1",
+});
+
+// ---- MODEL 取值计划（合并 / 独立） ----
+out.modelPlan = {
+  variations: m.channelModelPlan({
+    mode: "one_listing_with_variations", productKey: "prod-1",
+    members: [{ internal_sku: "s1" }, { internal_sku: "s2" }], facts: {},
+  }),
+  perSku: m.channelModelPlan({
+    mode: "one_listing_per_sku", productKey: "prod-1",
+    members: [{ internal_sku: "s1" }, { internal_sku: "s2" }], facts: {},
+  }),
+  perSkuFact: m.channelModelPlan({
+    mode: "one_listing_per_sku", productKey: "prod-1",
+    members: [{ internal_sku: "s1" }, { internal_sku: "s2" }], facts: { modelo: "M-9" },
+  }),
+};
+
+// ---- MODEL 填充语义：显式清空（none）随写请求体携带，不伪造渠道属性 ----
+out.modelModeDraft = (() => {
+  const draft = {
+    channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-0001",
+    listing_mode: "one_listing_per_sku",
+    members: [{ internal_sku: "s1", variant_key: "v1", price_clp: "12990", publish_quantity: "1", units_per_sale: "1" }],
+    content: { category_id: "MLC1051", title: "T", description: "", attributes: { BRAND: "ACME", MODEL_MODE: "none" } },
+    hero_version_refs: ["hero-0001"],
+  };
+  const body = m.planDraftBody(draft);
+  return { mode: body.content.attributes.MODEL_MODE, keys: Object.keys(body.content.attributes).sort().join(",") };
+})();
+
+// ---- 标签 ----
+out.labels = {
+  brand: m.attributeLabelText({ attribute_id: "BRAND", required: true }),
+  materialOptional: m.attributeLabelText({ attribute_id: "MATERIAL", required: false }),
+  unknown: m.attributeLabelText({ attribute_id: "FOO", required: true }),
+  short: m.attributeShortLabel("MODEL"),
+  shortUnknown: m.attributeShortLabel("FOO"),
+};
+
+console.log(JSON.stringify(out));
+"""
+
+
+def _run_channel_js_facts(tmp_path: Path) -> dict[str, Any]:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node 不可用，跳过 JS 纯函数确定性测试（真实浏览器验收由 Codex 执行）")
+    copy = tmp_path / "channel.mjs"
+    copy.write_bytes(_JS_PATH.read_bytes())
+    driver = tmp_path / "driver.mjs"
+    driver.write_text(_JS_FACT_SCRIPT, encoding="utf-8")
+    import os
+
+    env = dict(os.environ)
+    env["SCHEMA_JSON"] = json.dumps(SCHEMA)
+    proc = subprocess.run(
+        [node, str(driver)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        env=env,
+    )
+    assert proc.returncode == 0, f"node 失败：{proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+@pytest.fixture(scope="module")
+def facts(tmp_path_factory: Any) -> dict[str, Any]:
+    return _run_channel_js_facts(tmp_path_factory.mktemp("channel-prefill-facts"))
+
+
+# ---------------------------------------------------------------------------
+# 纯函数断言
+# ---------------------------------------------------------------------------
+
+
+def test_js_sources_and_semantic_labels(facts: dict[str, Any]) -> None:
+    env = facts["env"]
+    assert env["sources"] == "default_brand,manual,missing,product,product_code,sku_code"
+    assert env["sourceZh"] == "商品库,默认品牌,商品编码,SKU 编码,人工修改,待补充"
+    assert env["defaultBrand"] == "Genérica"
+    assert env["semanticZh"] == "brand,color,material,measurements,model,size"
+    sem = facts["semantic"]
+    for key in ("brand", "marca"):
+        assert sem[key] == "brand", key
+    assert sem["model"] == "model" and sem["modelo"] == "model"
+    assert sem["material"] == "material"
+    assert sem["measures"] == "measurements" and sem["dimensions"] == "measurements"
+    assert sem["color"] == "color" and sem["size"] == "size"
+    assert sem["unknown"] == "" and sem["empty"] == ""
+    # 结构化 ID 不参与事实映射（否则会把尺码写进 SIZE_GRID_ID 等非法字段）。
+    assert sem["grid"] == "" and sem["gridRow"] == ""
+    # 显式别名：其它含相同子串的属性不得误归语义（防 MODEL_YEAR/PACKAGE_SIZE 误填）。
+    assert sem["modelYear"] == "" and sem["packageSize"] == ""
+    assert sem["materialVisual"] == ""
+
+
+def test_js_domain_match_is_accent_insensitive(facts: dict[str, Any]) -> None:
+    d = facts["domain"]
+    # 官方值域含无重音 “Generica” 时，缺省 “Genérica” 必须命中并返回官方原值。
+    assert d["accentUpper"] == "Generica"
+    assert d["official"] == "Generica"
+    assert d["missing"] == ""
+    assert d["noDomain"] == ""
+    assert d["blank"] == ""
+
+
+def test_js_product_facts_aliases_and_placeholders(facts: dict[str, Any]) -> None:
+    f = facts["facts"]
+    assert f["marca"] == "ACME"
+    assert f["material"] == "Poliéster"          # trim 后保留
+    assert f["material_visual"] == "Tejido suave"  # 视觉材质单独保留，不当作成分
+    assert f["medidas"] == "30 x 40 cm"
+    assert f["modelo"] == "M-1"
+    # 含换行的描述整段保留（不因换行被丢弃）。
+    assert "Polera de algodón." in f["descripcion_factual"]
+    assert "Segunda línea." in f["descripcion_factual"]
+    assert "color" not in f and "talla" not in f  # 占位符 default/— 不算事实
+    assert "ignorado" not in f                    # unset 状态不产出键
+    assert facts["factsNull"] == {}
+    values = facts["factValues"]
+    assert values["brand"] == "ACME" and values["model"] == "M-1"
+    assert values["material"] == "Poliéster"  # 成分 MATERIAL 只取显式 material
+    assert values["materialVisual"] == "Tejido suave"
+    assert values["measurements"] == "30 x 40 cm"
+    assert values["color"] == "" and values["unknown"] == ""
+    assert "Segunda línea." in values["description"]
+
+
+def test_js_prefill_value_brand_default_and_domain_limit(facts: dict[str, Any]) -> None:
+    v = facts["value"]
+    # BRAND：无商品事实 → 缺省 Genérica（来源默认品牌）。
+    assert v["brandDefault"] == {"value": "Genérica", "source": "default_brand", "auto": True}
+    # BRAND：商品事实存在且在官方值域 → 命中官方原值（重音/大小写不敏感），来源商品库。
+    assert v["brandFact"] == {"value": "ACME", "source": "product", "auto": True}
+    # BRAND：商品事实不在官方值域 → 不伪造，留空待补充。
+    assert v["brandOutOfDomain"] == {"value": "", "source": "missing", "auto": True}
+    assert v["medidasFact"] == {"value": "30 x 40 cm", "source": "product", "auto": True}
+    assert v["medidasOutOfDomain"] == {"value": "", "source": "missing", "auto": True}
+
+
+def test_js_prefill_value_model_product_first_then_mode(facts: dict[str, Any]) -> None:
+    v = facts["value"]
+    # 商品已有型号优先（两种组合方式都用商品型号）。
+    assert v["modelFact"] == {"value": "M-1", "source": "product", "auto": True}
+    # 否则合并 Listing 用商品编码（product_key）。
+    assert v["modelVariations"] == {"value": "prod-1", "source": "product_code", "auto": True}
+    # 独立 Listing 不能把共享 MODEL 写进商品级属性：留空并标注 SKU 编码来源。
+    assert v["modelPerSku"] == {"value": "", "source": "sku_code", "auto": True}
+
+
+def test_js_prefill_manual_values_protected(facts: dict[str, Any]) -> None:
+    base = facts["base"]
+    # 默认预填：BRAND=Genérica(默认品牌)、MODEL=商品编码、未知事实待补充。
+    assert base["values"]["BRAND"] == "Genérica"
+    assert base["sources"]["BRAND"] == "default_brand"
+    assert base["values"]["MODEL"] == "prod-1"
+    assert base["sources"]["MODEL"] == "product_code"
+    assert base["values"]["MATERIAL"] == "" and base["sources"]["MATERIAL"] == "missing"
+    assert base["auto"] == ["BRAND", "MODEL"]
+
+    # 人工值（含手动清空 MODEL=""）在重新映射/切换组合方式时原样保留。
+    manual = facts["manual"]
+    assert manual["values"] == {"BRAND": "ACME", "MODEL": "", "MATERIAL": "Seda", "MEDIDAS": "", "COLOR": ""}
+    assert manual["sources"]["BRAND"] == "manual"
+    assert manual["sources"]["MODEL"] == "manual"  # 手动清空也标人工，不被重新填回
+    assert manual["sources"]["MATERIAL"] == "manual"
+    assert manual["auto"] == []
+
+    # 上次自动预填的值（auto 集合内）在切换组合方式后重算：MODEL 由商品编码变为留空 SKU 编码。
+    recalc = facts["autoRecalc"]
+    assert recalc["values"]["BRAND"] == "Genérica"
+    assert recalc["values"]["MODEL"] == "" and recalc["sources"]["MODEL"] == "sku_code"
+    assert recalc["auto"] == ["BRAND", "MODEL"]
+
+
+def test_js_prefill_skips_variation_dims_and_drops_orphans(facts: dict[str, Any]) -> None:
+    skip = facts["skipDim"]
+    assert "COLOR" not in skip["values"]  # 已作变体维度的属性不写商品级值
+    orphan = facts["orphan"]
+    assert "MEDIDAS" not in orphan["values"]  # 换类目后不在新 Schema 的旧属性被丢弃
+    assert orphan["values"]["BRAND"] == "ACME"  # 仍存在的值保留
+    assert orphan["sources"]["BRAND"] == "manual"
+
+
+def test_js_model_plan_per_mode(facts: dict[str, Any]) -> None:
+    plan = facts["modelPlan"]
+    assert plan["variations"]["source"] == "product_code"
+    assert plan["variations"]["single"] == "prod-1"
+    assert [row["model"] for row in plan["variations"]["values"]] == ["prod-1", "prod-1"]
+    # 独立 Listing：每个输出用对应 internal_sku，绝不共用一个 MODEL。
+    assert plan["perSku"]["source"] == "sku_code"
+    assert plan["perSku"]["single"] == ""
+    assert [row["model"] for row in plan["perSku"]["values"]] == ["s1", "s2"]
+    # 商品已有型号优先于模式回退。
+    assert plan["perSkuFact"]["source"] == "product"
+    assert [row["model"] for row in plan["perSkuFact"]["values"]] == ["M-9", "M-9"]
+
+
+def test_js_labels_include_official_id(facts: dict[str, Any]) -> None:
+    labels = facts["labels"]
+    assert labels["brand"] == "品牌 BRAND（必填）"
+    assert labels["materialOptional"] == "材质 MATERIAL（可选）"
+    assert labels["unknown"] == "FOO（必填）"
+    assert labels["short"] == "型号 MODEL"
+    assert labels["shortUnknown"] == "FOO"
+
+
+def test_js_model_cleared_mode_is_carried_in_draft_body(facts: dict[str, Any]) -> None:
+    """人工显式清空 MODEL → 写请求体携带内部语义键 MODEL_MODE=none（不伪造 MODEL 值）。"""
+    body = facts["modelModeDraft"]
+    assert body["mode"] == "none"
+    assert body["keys"] == "BRAND,MODEL_MODE"
+
+
+# ---------------------------------------------------------------------------
+# 源码 / 模板 / 样式合同
+# ---------------------------------------------------------------------------
+
+
+def test_channel_js_prefill_source_contract() -> None:
+    src = _src()
+    for needle in (
+        "export function prefillChannelAttributes",
+        "export function attributePrefillValue",
+        "export function channelModelPlan",
+        "export function productFactsOf",
+        "export function productFactValue",
+        "export function attributeSemantic",
+        "export function matchDomainValue",
+        "export function attributeLabelText",
+        "export function attributeShortLabel",
+        "export function isPlaceholderFact",
+        "DEFAULT_BRAND_TEXT",
+        "autoAttributes",
+        "resetAttributeState",
+        "attributeSourceText",
+        "effectiveModelPlan",
+        "effective-model",
+        "modelAttributesForDraft",
+        "state.modelCleared",
+        "MODEL_MODE",
+        "不得用占位绕过",
+        "state.loadedCategoryId",
+        "state.schemaLoadingFor",
+        "必填属性（优先填写）",
+        "可选属性",
+        "来源：",
+    ):
+        assert needle in src, f"channel.js 缺少：{needle}"
+    # 不新增 AI 触发；不猜值说明保留。
+    assert "kind !== \"category_search_term\"" in src
+    for token in ("innerHTML", "outerHTML", "eval(", "http://", "https://"):
+        assert token not in _code_only(), token
+
+
+def test_channel_js_resume_loads_existing_category_schema() -> None:
+    """恢复草稿必须显式载入已有类目 Schema，且已选同一候选的点击也要触发加载。"""
+    src = _src()
+    # 恢复草稿（draft）在进入向导前显式按已存类目加载官方 Schema。
+    assert "await selectCategory(state.category);" in src
+    # 已选中的 radio 不会触发 change：候选项同时绑 click 触发同一加载。
+    assert 'item.addEventListener("click", () => selectCategory(candidate));' in src
+    # 已载入/请求中的类目不重复请求；已存属性在预填中作为人工值受保护。
+    assert "state.loadedCategoryId" in src
+    assert "state.schemaLoadingFor" in src
+    assert "const alreadyLoaded = !categoryChanged" in src
+
+
+def test_channel_js_no_dependency_added() -> None:
+    """不新增依赖：前端模块没有新增 import（唯一模块导入面保持不变）。"""
+    src = _src()
+    assert "import " not in src.split("\n", 1)[1], "channel.js 不应新增模块导入"
+    assert "require(" not in _code_only()
+
+
+def test_plan_template_prefill_copy_and_dom_hooks() -> None:
+    app = build_app()
+    with client_for(app, "peter") as client:
+        text = client.get(f"/channel/plans/{PLAN_ID}").text
+    # 第 2 步说明文案：确定性事实映射 / 缺省品牌 / 模式 MODEL / 来源提示。
+    for needle in (
+        "第 2 步 · 发布内容",
+        "品牌/型号/材质/尺寸",
+        "未知保持为空",
+        "Genérica",
+        "合并",
+        "独立 Listing",
+        "来源",
+        "人工修改",
+        "待补充",
+        "必填属性优先分组",
+        "可选属性折叠",
+        "确认冻结前的最终 MODEL",
+    ):
+        assert needle in text, needle
+    # 既有 DOM hooks 不回归。
+    for ident in ("plan-step-2", "category-attributes", "plan-variation-block",
+                  "plan-mode-note", "plan-title-input", "plan-description-input"):
+        assert f'id="{ident}"' in text, ident
+
+
+def test_channel_css_prefill_layout_classes() -> None:
+    css = _CSS_PATH.read_text(encoding="utf-8")
+    for needle in ("attributes-group-title", "attributes-optional",
+                   "attributes-optional-summary", "attr-source", "attr-source-manual",
+                   "effective-model"):
+        assert needle in css, needle
+    assert "http" not in css

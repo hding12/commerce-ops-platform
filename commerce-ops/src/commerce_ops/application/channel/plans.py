@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Final
 
 from commerce_ops.application.contracts.dto import ensure_aware_datetime, to_iso8601, utc_now
 from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError
@@ -60,6 +60,37 @@ from .accounts import Channel, parse_channel
 from .payload import FrozenPayload
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+#: 内部预留内容键：MODEL 的填充语义（**不发送渠道**，属计划内部元数据）。
+#: - ``MODEL_MODE_AUTO``（键省略时的缺省语义）：由生产组合器在确认冻结前按组合
+#:   方式逐 Listing 物化默认 MODEL（合并 Listing=商品编码；独立 Listing=SKU 编码）；
+#: - ``MODEL_MODE_MANUAL``：计划已显式冻结 MODEL（人工输入/商品事实）；
+#: - ``MODEL_MODE_NONE``：用户显式清空 MODEL（不注入默认，视为缺失并给缺失提示）。
+#: Adapter preflight 与两个渠道 composer 必须在消费前剥离该键；对外 JSON 仍可见
+#: （无新增 DB 列/migration）。
+MODEL_MODE_ATTRIBUTE_ID: Final[str] = "MODEL_MODE"
+MODEL_MODE_AUTO: Final[str] = "auto"
+MODEL_MODE_MANUAL: Final[str] = "manual"
+MODEL_MODE_NONE: Final[str] = "none"
+#: 渠道 MODEL 官方属性 id（与 Mercado item 级 attributes 同形）。
+MODEL_ATTRIBUTE_ID: Final[str] = "MODEL"
+
+
+def model_mode_of(attributes: Mapping[str, Any]) -> str:
+    """计划内容属性 → MODEL 填充语义（**未知/损坏值不得默认为 auto**）。
+
+    - 键缺失（旧草稿/未写元数据）→ ``auto``（既定缺省：由 composer 逐 Listing 物化）；
+    - ``none`` / ``manual`` / ``auto`` 显式值按原义；
+    - 其它未知/损坏值 → ``manual``（保守：保留现有 MODEL、不注入默认，不静默改写）。
+    """
+    raw = attributes.get(MODEL_MODE_ATTRIBUTE_ID)
+    if raw is None:
+        return MODEL_MODE_AUTO
+    if raw == MODEL_MODE_AUTO:
+        return MODEL_MODE_AUTO
+    if raw == MODEL_MODE_NONE:
+        return MODEL_MODE_NONE
+    return MODEL_MODE_MANUAL
 
 
 class ListingMode(StrEnum):

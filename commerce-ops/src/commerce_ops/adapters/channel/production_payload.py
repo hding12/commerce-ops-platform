@@ -46,6 +46,14 @@
 - ``one_listing_per_sku``：按 ``plan.members`` 顺序每 SKU **一份独立文档**
   （Mercado 单 item / Paris 单 member 建品文档），逐项归属 member SKU。
 
+MODEL 默认（Mercado；仅在计划 ``content.attributes`` **未**显式携带 MODEL 时）：
+
+- 合并 Listing（variations）→ ``plan.product_key``（商品编码）；
+- 独立 Listing（per-sku）→ 每个文档用对应 ``member.internal_sku``（SKU 编码）——
+  绝不让多个独立 Listing 共用同一个默认 MODEL；
+- 计划已冻结 MODEL（人工输入/商品事实，含手动值与默认值相同的情形）→ 一律
+  原样保留，**不把人工相同值误判为自动默认替换**。
+
 稳定 reason（本模块新增，details 只含固定 ``field`` + ``reason``，不回显输入值；
 追加须 Codex 审核）：
 
@@ -67,6 +75,7 @@ Repository / SQLite / Files / Web / CLI / Worker。测试用内存 fake，不访
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Final, Protocol, runtime_checkable
 
 from commerce_ops.application.channel.accounts import Channel
@@ -76,9 +85,12 @@ from commerce_ops.application.channel.media_preparation import (
 )
 from commerce_ops.application.channel.payload import ComposedPlanPayloads
 from commerce_ops.application.channel.plans import (
+    MODEL_ATTRIBUTE_ID,
+    MODEL_MODE_AUTO,
     ListingMode,
     ListingPlan,
     ListingPlanStatus,
+    model_mode_of,
 )
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
@@ -107,6 +119,9 @@ _REASON_MEDIA_NOT_READY: Final[str] = "media_not_ready"
 _REASON_MEDIA_IDENTITY_MISMATCH: Final[str] = "media_identity_mismatch"
 _REASON_MAPPING_UNKNOWN_SKU: Final[str] = "mapping_unknown_sku"
 _REASON_MAPPING_MISSING_SKU: Final[str] = "mapping_missing_sku"
+
+#: 兼容别名：Mercado MODEL 官方属性 id（唯一来源在 ``application.channel.plans``）。
+_MODEL_ATTRIBUTE_ID: Final[str] = MODEL_ATTRIBUTE_ID
 
 _MSG_DEPENDENCY_INVALID: Final[str] = (
     "the production payload composer requires a conforming media preparation service"
@@ -152,6 +167,37 @@ def _require_dependency(value: object) -> None:
     """构造期注入校验（runtime_checkable Protocol；稳定错误，不回显输入值）。"""
     if not isinstance(value, MediaPreparationInspector):
         raise _invalid("media", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+
+
+def _with_mercado_model(document: Any, *, model_value: str) -> Any:
+    """在确认冻结之前把 MODEL 确定性落到一份 Mercado item 文档（只读纯函数）。
+
+    - 仅在文档已带 item 级 ``attributes`` 列表（``{"id", "value_name"}``）时处理；
+    - 文档已携带 MODEL（计划显式冻结的人工/商品事实值）时**原样返回**，不替换；
+    - 否则追加 ``{"id": "MODEL", "value_name": model_value}`` 并保持按 id 排序的
+      canonical 顺序（与 ``mercado_payload`` 的 attributes 排序纪律一致）。
+    - ``model_value`` 为空/非法时不注入（绝不写空属性值）。
+    """
+    if not isinstance(document, dict):
+        return document
+    attributes = document.get("attributes")
+    if not isinstance(attributes, list):
+        return document
+    if any(
+        isinstance(entry, Mapping) and entry.get("id") == _MODEL_ATTRIBUTE_ID
+        for entry in attributes
+    ):
+        return document
+    value = model_value.strip() if isinstance(model_value, str) else ""
+    if not value:
+        return document
+    updated = dict(document)
+    updated["attributes"] = sorted(
+        [dict(entry) for entry in attributes if isinstance(entry, Mapping)]
+        + [{"id": _MODEL_ATTRIBUTE_ID, "value_name": value}],
+        key=lambda entry: str(entry.get("id", "")),
+    )
+    return updated
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +347,20 @@ class ProductionPlanPayloadComposer:
         plan: ListingPlan,
         mapping: ExternalPictureMapping,
     ) -> ComposedPlanPayloads:
-        """Mercado：variations → 恰一项多变体 item；per-sku → 每 member 一份单 item。"""
+        """Mercado：variations → 恰一项多变体 item；per-sku → 每 member 一份单 item。
+
+        MODEL 默认在**确认冻结之前**落到逐 Listing 文档（见 ``_with_mercado_model``）：
+        合并 Listing 用 ``product_key``；独立 Listing 每个输出用对应 ``internal_sku``。
+        显式语义由计划内容内部键 ``MODEL_MODE`` 决定（见 ``application.channel.plans``）：
+        ``auto``（缺省）= 未填 → 物化默认；``manual`` / 计划显式携带 MODEL = 人工
+        或商品事实值 → 一律原样保留（即使值与默认相同）；``none`` = 用户显式清空 →
+        不注入、不伪造（视为缺失）。
+        """
+        attributes = plan.content.attributes
+        mode = model_mode_of(attributes)
+        has_model = MODEL_ATTRIBUTE_ID in attributes
+        # 只在 auto 语义且 MODEL 缺失时注入；manual/none/未知一律不注入（不静默改写）。
+        inject_model = (not has_model) and mode == MODEL_MODE_AUTO
         if plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
             combos = self._combos_from_plan_variation_attributes(plan)
             document = compose_mercado_publish_document(
@@ -309,6 +368,8 @@ class ProductionPlanPayloadComposer:
                 picture_mapping=mapping,
                 variation_combinations=combos,
             )
+            if inject_model:
+                document = _with_mercado_model(document, model_value=plan.product_key)
             return ComposedPlanPayloads.single(document)
         if plan.listing_mode is ListingMode.ONE_LISTING_PER_SKU:
             documents: list[tuple[str, Any]] = []
@@ -318,6 +379,10 @@ class ProductionPlanPayloadComposer:
                     picture_mapping=mapping,
                     internal_sku=member.internal_sku,
                 )
+                if inject_model:
+                    document = _with_mercado_model(
+                        document, model_value=member.internal_sku
+                    )
                 documents.append((member.internal_sku, document))
             return ComposedPlanPayloads.per_sku(documents)
         raise _state(

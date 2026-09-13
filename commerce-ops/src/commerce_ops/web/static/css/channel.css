@@ -488,6 +488,36 @@
   gap: var(--space-2);
 }
 
+/* 商品级属性分组：必填优先、可选折叠；每个属性显示确定性填充来源 */
+.attributes-group-title {
+  margin: var(--space-1) 0 6px;
+  font-weight: 600;
+  font-size: 0.9em;
+}
+.attributes-optional {
+  margin-top: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  padding: 6px 10px;
+}
+.attributes-optional-summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.9em;
+}
+.attributes-optional-summary:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.attributes-optional .attributes-grid { margin-top: var(--space-1); }
+.attr-source {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 0.8em;
+}
+.attr-source-manual { color: var(--primary); }
+
 /* 变体属性（每 SKU 值；S7-01x）：与商品级属性明确分区、可横向滚动、窄屏可读 */
 .variation-block {
   margin-top: var(--space-2);
@@ -544,6 +574,13 @@
   margin-top: 2px;
 }
 .variation-combo::before { content: "变体组合："; color: var(--muted); }
+/* 确认冻结前的最终 MODEL 预览（逐 Listing 值 + 来源） */
+.effective-model {
+  display: block;
+  font-size: 0.9em;
+  color: var(--muted);
+  margin-top: 2px;
+}
 /* AI 建议只作为可采纳文本（不直接落到正式字段） */
 .ai-suggestion {
   margin-top: var(--space-2);
