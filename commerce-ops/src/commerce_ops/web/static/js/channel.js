@@ -1152,7 +1152,25 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
       row[id] = value; sourceRow[id] = "ai";
     }
   }
-  return { values, sources: nextSources };
+  const duplicate = duplicateColorSkus(values, selected);
+  const unfilled = {};
+  for (const item of selected) if (duplicate.has(item.internal_sku)) {
+    const key = item.variant_key || "";
+    (unfilled[key] || (unfilled[key] = {})).COLOR = "duplicate_color";
+    if (nextSources[item.internal_sku]?.COLOR === "ai") delete values[item.internal_sku].COLOR;
+  }
+  return { values, sources: nextSources, unfilled };
+}
+
+export function duplicateColorSkus(rows = {}, selected = []) {
+  const groups = new Map();
+  for (const item of selected) {
+    const value = rows[item.internal_sku] && rows[item.internal_sku].COLOR;
+    if (typeof value !== "string" || !value.trim()) continue;
+    const normalized = value.trim().replace(/\s+/g, " ").toLowerCase();
+    const group = groups.get(normalized) || []; group.push(item.internal_sku); groups.set(normalized, group);
+  }
+  return new Set([...groups.values()].filter((group) => group.length > 1).flat());
 }
 
 export function optionalAttributesContext({ channelAccountKey, productKey, sourceRevisionId, categoryId, heroVersionId } = {}) {
@@ -1571,7 +1589,7 @@ function el(tag, attrs = {}, children = []) {
       || k === "title" || k === "type" || k === "colspan" || k === "name"
       || k === "for" || k === "id" || k === "tabindex" || k === "min"
       || k === "step" || k === "inputmode" || k === "autocomplete"
-      || k === "maxlength" || k === "rows" || k === "data-action"
+      || k === "maxlength" || k === "list" || k === "rows" || k === "data-action"
       || k === "data-kind" || k === "data-id" || k === "data-sku"
       || k === "data-variant" || k === "data-attr") {
       node.setAttribute(k, v);
@@ -2998,6 +3016,10 @@ async function initPlanPage() {
   function variationAttributeIssues() {
     const issues = [];
     if (state.modeValue !== "one_listing_with_variations") return issues;
+    if (state.variationDims.indexOf("COLOR") !== -1) {
+      const duplicate = duplicateColorSkus(state.variationAttributes, state.selected);
+      if (duplicate.size) issues.push(`变体 COLOR 重复：${[...duplicate].join("、")} 必须填写可区分颜色`);
+    }
     for (const member of state.selected) {
       const row = state.variationAttributes[member.internal_sku] || {};
       for (const dim of state.variationDims) {
@@ -3993,6 +4015,7 @@ async function initPlanPage() {
   }
 
   function applyVariantAiSuggestions() {
+    state.optionalAi.unfilledVariant = state.optionalAi.unfilledVariant || {};
     const selected = state.selected.length ? state.selected : state.options.filter((o) => {
       const node = [...document.querySelectorAll(".member-check")].find((item) => item.value === o.internal_sku);
       return node ? node.checked : true;
@@ -4002,6 +4025,9 @@ async function initPlanPage() {
       suggestions: state.optionalAi.variantAttributes || {} });
     state.variationAttributes = result.values;
     state.variationAttributeSources = result.sources;
+    for (const [key, row] of Object.entries(result.unfilled || {})) {
+      state.optionalAi.unfilledVariant[key] = Object.assign({}, state.optionalAi.unfilledVariant[key], row);
+    }
     if (state.step === 2 && state.categorySchema.length) paintVariationPanel();
   }
 
@@ -4120,7 +4146,7 @@ async function initPlanPage() {
       host.append(el("p", { class: "hint muted", text: "该类目没有可作变体维度的官方属性（allow_variations=false）：全部属性按商品级填写。" }));
       return;
     }
-    host.append(el("p", { class: "hint muted", text: "官方允许作为变体维度的属性（allow_variations=true）可勾选「作为变体维度」：勾选后该属性不再作为商品级属性填写，而按每个成员 SKU 分别填写西语值。变体维度集合对所有 SKU 必须一致，每个维度每个 SKU 均必填；值域存在时只能选择官方西语值，无值域时填写自由西语文本。系统不自动选择维度、不从规格/颜色/尺码名猜测值。" }));
+    host.append(el("p", { class: "hint muted", text: "官方允许作为变体维度的属性（allow_variations=true）可勾选「作为变体维度」：勾选后该属性不再作为商品级属性填写，而按每个成员 SKU 分别填写西语值。变体维度集合对所有 SKU 必须一致，每个维度每个 SKU 均必填；除 COLOR 外，有值域时选择官方西语值；COLOR 支持自定义西语名称。新建计划默认全选，AI 按图片与款式填写；COLOR 可自定义且每个 SKU 必须不同。" }));
     if (state.selected.length === 0) {
       host.append(el("p", { class: "state-line muted", text: "请先在「SKU 组合（成员）」勾选至少一个 SKU，再选择变体维度并逐 SKU 填写。" }));
       return;
@@ -4184,8 +4210,6 @@ async function initPlanPage() {
     const sku = member.internal_sku;
     const row = state.variationAttributes[sku] || {};
     const current = typeof row[dim] === "string" ? row[dim] : "";
-    const reason = state.optionalAi.unfilledVariant && state.optionalAi.unfilledVariant[member.variant_key || ""]
-      && state.optionalAi.unfilledVariant[member.variant_key || ""][dim];
     const label = `SKU ${sku} 的变体属性 ${attributeShortLabel(dim)} 值`;
     const domain = schema && variationValueKind(schema) === "official" ? schema.domain : null;
     let control;
@@ -4212,12 +4236,29 @@ async function initPlanPage() {
       if (typeof value === "string" && value.trim()) innerRow[dim] = value;
       else delete innerRow[dim];
       if (Object.keys(innerRow).length === 0) delete state.variationAttributes[sku];
+      for (const cell of document.querySelectorAll("[data-variation-cell]")) cell.updateVariationError?.();
+      updateError();
     });
-    const holder = el("div", {}, [control]);
+    const holder = el("div", { "data-variation-cell": sku, "data-variation-dim": dim }, [control]);
     if (dim === "COLOR" && domain && domain.length) {
-      holder.append(el("datalist", { id: `variant-color-domain-${sku}`, }, domain.map((value) => el("option", { value }))));
+      holder.append(el("datalist", { id: `variant-color-domain-${sku}` }, domain.map((value) => el("option", { value }))));
     }
-    if (reason && !current) holder.append(el("p", { class: "attr-unfilled", text: OPTIONAL_UNFILLED_ZH[reason] || "AI 未能补全，请手动填写" }));
+    const message = el("p", { "data-variation-message": "", hidden: true });
+    holder.append(message);
+    const updateError = () => {
+      const value = state.variationAttributes[sku]?.[dim] || "";
+      const reason = state.optionalAi.unfilledVariant?.[member.variant_key || ""]?.[dim];
+      const duplicate = dim === "COLOR" && duplicateColorSkus(state.variationAttributes, state.selected).has(sku);
+      const mustFix = duplicate || (!value.trim() && reason === "duplicate_color");
+      holder.className = mustFix ? "variation-cell-error" : "";
+      if (mustFix) control.setAttribute("aria-invalid", "true");
+      else control.removeAttribute("aria-invalid");
+      message.hidden = !mustFix && (!!value.trim() || !reason);
+      message.className = mustFix ? "variation-duplicate-error" : "attr-unfilled";
+      message.textContent = mustFix ? "颜色重复，必须修改为与其他 SKU 不同的颜色名称" : (OPTIONAL_UNFILLED_ZH[reason] || "请手动补充");
+    };
+    holder.updateVariationError = updateError;
+    updateError();
     return holder;
   }
 
@@ -4395,6 +4436,20 @@ async function initPlanPage() {
       const data = requireObject(payload, "类目属性");
       state.categorySchema = Array.isArray(data.attributes) ? data.attributes : [];
       state.loadedCategoryId = candidate.category_id;
+      if (!state.planView && state.modeValue === "one_listing_with_variations") {
+        state.variationDims = state.categorySchema.filter((attr) => attr.allow_variations === true)
+          .map((attr) => attr.attribute_id);
+        if (state.options.length > 0) {
+          const checked = new Set([...document.querySelectorAll(".member-check:checked")].map((node) => node.value));
+          state.selected = state.options.filter((option) => checked.has(option.internal_sku)).map((option) => ({
+            internal_sku: option.internal_sku, variant_key: option.variant_key, variant_id: option.variant_id,
+            price: state.selected.find((m) => m.internal_sku === option.internal_sku)?.price || defaultPriceFor(option.internal_sku),
+            qty: state.selected.find((m) => m.internal_sku === option.internal_sku)?.qty || "1",
+            units: state.selected.find((m) => m.internal_sku === option.internal_sku)?.units || "1",
+          }));
+        }
+      }
+      for (const dim of state.variationDims) delete state.attributes[dim];
       autoFillAttributesFromProduct();
       // Schema 已更新：清理不再有效的变体值（同一类目重选时保留仍有效值；不代填）。
       const cleared = reconcileVariationToSchema();
@@ -4404,7 +4459,7 @@ async function initPlanPage() {
       if (cleared.length > 0) {
         setNotice(`官方属性 Schema 已更新：${cleared.join("、")} 不再适用的每 SKU 变体值已清除（不自动代填），请重新填写。`, "editor");
       } else if (categoryChanged) {
-        setNotice("类目已更新：请按新类目的官方属性确认属性值；如需变体组合请重新选择变体维度。", "editor");
+        setNotice("类目已更新：新建计划已默认选择全部变体维度，请复核每个 SKU 的属性值。", "editor");
       }
     } catch (err) {
       alertError(alertNode, (err && err.message) || "属性 Schema 加载失败");

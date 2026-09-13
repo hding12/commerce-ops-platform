@@ -439,6 +439,19 @@ def test_variant_attributes_use_one_real_ai_run_and_keep_values_per_variant() ->
     assert len(harness.provider.calls) == 1
 
 
+def test_duplicate_variant_colors_are_removed_and_marked() -> None:
+    variant = CategoryAttribute(attribute_id="COLOR", allow_variations=True, domain=("Rojo", "Azul"))
+    result = ChannelOptionalAttributeService._extract(
+        {"variant_attributes": {
+            "v-a": {"COLOR": " Rojo  "}, "v-b": {"COLOR": "rojo"},
+            "v-c": {"COLOR": "Azul"},
+        }}, (), _snapshot(), (variant,), ("v-a", "v-b", "v-c"),
+    )
+    assert result.variant_attributes == (("v-c", (("COLOR", "Azul"),)),)
+    assert result.unfilled_variant_attributes == (
+        ("v-a", (("COLOR", "duplicate_color"),)),
+        ("v-b", (("COLOR", "duplicate_color"),)),
+    )
 def test_variant_invalid_domain_isolated_and_unknown_variant_or_field_rejected() -> None:
     attrs = (
         CategoryAttribute(attribute_id=_MATERIAL),
