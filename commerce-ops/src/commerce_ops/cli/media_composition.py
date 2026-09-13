@@ -166,9 +166,21 @@ def build_media_api_services(runtime: Runtime) -> MediaApiServices:
         maintenance_gate=runtime.maintenance_gate,
         clock=clock,
     )
+    # SKU 在入库事务的 Registry 中冻结；只读视图合并，绝不回写 Revision。
+    from commerce_ops.cli.inventory_composition import (
+        _InventoryWorkspaceSkuOverlay, _SkuRegistryAllocationGate,
+    )
+    from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
+
     workspace_query = MediaWorkspaceQueryService(
         metadata=runtime.revision_metadata_repository,
-        products=revision_adapter,
+        products=_InventoryWorkspaceSkuOverlay(
+            revision_reader=revision_adapter,
+            sku_registry=SQLiteSkuRegistryRepository(
+                runtime.database, clock=clock.now,
+                write_guard=_SkuRegistryAllocationGate(runtime),
+            ),
+        ),
     )
 
     # ---- 组装 bundle 并逐字段窄校验（Router runtime Protocol 词表） ----------

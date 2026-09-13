@@ -236,7 +236,7 @@ def test_media_services_share_runtime_database_and_file_repositories(tmp_path) -
     assert bundle.gallery_upload._media_blobs is runtime.media_blob_files
     assert bundle.gallery_query._media_blobs is runtime.media_blob_files
     assert bundle.hero_mutation._media_blobs is runtime.media_blob_files
-    assert bundle.detail_action._loader is bundle.workspace_query._products
+    assert bundle.detail_action._loader is bundle.workspace_query._products._revision_reader
     assert bundle.detail_action._loader._repository is runtime.revision_files
     # Gallery 仓库 / Hero 仓库 / Revision 元数据仓库与 Runtime 同一实例
     assert isinstance(bundle.gallery_query._gallery, SQLiteProductGalleryRepository)

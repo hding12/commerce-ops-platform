@@ -756,3 +756,18 @@ def test_s704e_workspace_read_is_idempotent_and_never_rewrites_revision(
     assert [v.sku for st in reread.styles for v in st.variants] == [None, None]
     plain = seed.view(seed.reader, "cal-8003")
     assert [v.internal_sku for st in plain.styles for v in st.variants] == [None, None]
+
+
+def test_media_workspace_exposes_allocated_sku_without_rewriting_revision(tmp_path):
+    from commerce_ops.cli.media_composition import build_media_api_services
+    seed, skus = _migrated_seed(
+        tmp_path, "channel-sku", "cal-8010",
+        [_s7_request("v-1", "NEGRO-42", color="negro", color_code="NEG",
+                     size="talla 42", size_code="42")],
+        Style("style-1", "deportivo", name="Zapatilla", variants=[
+            _migrated_variant("v-1", "NEGRO-42", color="negro", size="talla 42")]))
+    ctx = ExecutionContext(actor="alice", source=Source.WEB,
+                           capabilities=frozenset({Capability.READ}))
+    view = build_media_api_services(seed.runtime).workspace_query.query("cal-8010", ctx)
+    assert view.styles[0].variants[0].internal_sku == skus["v-1"]
+    assert seed.view(seed.reader, "cal-8010").styles[0].variants[0].internal_sku is None
