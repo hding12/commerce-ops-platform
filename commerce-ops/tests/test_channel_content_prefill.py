@@ -506,7 +506,7 @@ def test_plan_template_prefill_copy_and_dom_hooks() -> None:
     for needle in (
         "第 2 步 · 发布内容",
         "品牌/型号/材质/尺寸",
-        "未知保持为空",
+        "运行期间请等待，完成后复核",
         "Genérica",
         "合并",
         "独立 Listing",
@@ -514,7 +514,7 @@ def test_plan_template_prefill_copy_and_dom_hooks() -> None:
         "人工修改",
         "待补充",
         "必填属性优先分组",
-        "可选属性折叠",
+        "可选属性默认展开",
         "确认冻结前的最终 MODEL",
     ):
         assert needle in text, needle
