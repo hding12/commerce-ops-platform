@@ -24,7 +24,7 @@ const select = source.slice(source.indexOf('  async function selectCategory('), 
 const schema = [{attribute_id:'MATERIAL',required:false,allow_variations:false,domain:['lana','algodón']},
   {attribute_id:'COLOR',required:false,allow_variations:false,domain:null}];
 const state = {step:2,targetAccountKey:'a',targetProductKey:'p',targetRevision:'r',heroRef:'h',
-  category:{category_id:'c'},categorySchema:[],attributes:{},attributeSources:{},variationDims:[],variationAttributes:{},
+  category:{category_id:'c'},categorySchema:[],attributes:{},attributeSources:{},variationDims:[],variationAttributes:[],selected:[],options:[],
   optionalAi:{status:'idle',request:0,attempted:false},autoAttributes:new Set()};
 let calls=0, resolve, reject, nextDisabled=false;
 const summary={textContent:''};
@@ -39,21 +39,22 @@ const apiFetch = async (url) => {
 };
 const noop=()=>{};
 const args = {state,caps:{canWrite:true},$:()=>nodeStub,apiFetch,requireObject:p=>p.data,
-  paintCategoryAttributes:noop,paintSteps:()=>{nextDisabled=state.step===2&&state.optionalAi.status==='loading';},
+      paintCategoryAttributes:noop,paintVariationPanel:noop,paintSteps:()=>{nextDisabled=state.step===2&&state.optionalAi.status==='loading';},
   optionalAttributesContext:m.optionalAttributesContext,optionalAttributesRequest:m.optionalAttributesRequest,
-  mergeOptionalAttributes:m.mergeOptionalAttributes,CHANNEL_API:m.CHANNEL_API,
-  updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,
+  mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,CHANNEL_API:m.CHANNEL_API,
+  updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,document:{querySelectorAll:()=>[]},
   attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeSourceText:()=>'',attributeSemantic:()=>'',
   autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],setNotice:noop,
   alertError:()=>{throw Error('unexpected schema failure');},alertNode:nodeStub};
 const {requestOptionalAttributes:request,invalidateOptionalAi:invalidate,selectCategory:choose,productInputFor} =
   new Function(...Object.keys(args), functions+renderer+select+';return {requestOptionalAttributes,invalidateOptionalAi,selectCategory,productInputFor};')(...Object.values(args));
 assert.equal(await request(),false); assert.equal(state.optionalAi.attempted,false);
-await choose({category_id:'c'});
+state.categorySchema=schema;
+const first=request();
 assert.equal(calls,1); assert.equal(state.optionalAi.status,'loading'); assert.equal(nextDisabled,true);
 assert.equal(await request({manual:true}),false); assert.equal(calls,1);
 state.attributes.MATERIAL='algodón'; state.attributeSources.MATERIAL='manual';
-resolve({data:{attributes:{MATERIAL:'lana'},unfilled_attributes:{COLOR:'insufficient_evidence'}}}); await new Promise(setImmediate);
+resolve({data:{attributes:{MATERIAL:'lana'},unfilled_attributes:{COLOR:'insufficient_evidence'}}}); await first; await new Promise(setImmediate);
 assert.equal(state.attributes.MATERIAL,'algodón'); assert.equal(nextDisabled,false);
 assert.equal(state.optionalAi.unfilled.COLOR,'insufficient_evidence');
 const [,input,,missing]=productInputFor(schema[1]);
@@ -107,6 +108,21 @@ issue='';await $('wizard-next').click();assert.equal(next,3);
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
 
+def test_variant_suggestion_mapping_domain_and_manual_protection(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'variant.mjs'
+    driver.write_text('''
+import * as m from './channel.mjs';
+const schema=[{attribute_id:'COLOR',allow_variations:true,domain:['rojo']},{attribute_id:'SIZE',allow_variations:true,domain:['M']}];
+const out=m.mergeVariantAttributes({schema,dims:['COLOR','SIZE'],selected:[{internal_sku:'A',variant_key:'v-a'},{internal_sku:'B',variant_key:'v-b'}],existing:{B:{COLOR:'manual'}},sources:{B:{COLOR:'manual'}},suggestions:{'v-a':{COLOR:'rojo - regalos',SIZE:'M'},'v-b':{COLOR:'azul',SIZE:'M'}}});
+if(out.values.A.COLOR!=='rojo - regalos'||out.values.A.SIZE!=='M'||out.values.B.COLOR!=='manual'||out.values.B.SIZE!=='M') process.exit(1);
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
 
 def test_member_selection_navigation_and_price_rows(tmp_path):
     """默认勾选、全取消、返回重选均走页面实际同步与导航函数。"""
@@ -129,7 +145,7 @@ const syncStep3Rows=()=>{rows=state.selected.map(m=>({...m}));};
 const defaultPriceFor=()=> '100';
 const noop=()=>{};
 const setNotice=noop,reconcileVariationState=noop,updateModeLockUI=noop,invalidateOptionalAi=noop;
-const paintStep4=noop,ensureContentPainted=noop,requestOptionalAttributes=noop,paintSteps=noop;
+const paintStep4=noop,ensureContentPainted=noop,requestOptionalAttributes=noop,paintSteps=noop,applyVariantAiSuggestions=noop;
 ''' + functions + r'''
 bindStepNav();
 (async()=>{
