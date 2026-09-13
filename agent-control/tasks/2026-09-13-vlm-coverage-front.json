@@ -1,0 +1,32 @@
+{
+  "mode": "implementation",
+  "thinking": "low",
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env",
+    "deploy/**",
+    "product-core/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "AGENTS.md"
+  ],
+  "acceptance_criteria": [
+    "先读根及commerce-ops AGENTS。你不是唯一代理，不撤销他人修改。仅合同写集，一个提交交付。不得读取真实敏感数据/媒体或请求真实模型/渠道。仅合成fixture。不要新增依赖、队列、配置或领域结构。",
+    "最小实现，避免冗余文档和测试。先代表性失败测试，交付命令/退出码、diff清单、敏感/越界声明。不要改生产门禁。",
+    "API data新增unfilled_attributes:{ID:reason}，reason insufficient_evidence|not_returned|invalid_suggestion。收到成功建议后仅对当前schema可选非variation且仍为空、未人工编辑的字段显示标记。状态记录放optionalAi.unfilled字典即可；原API无该字段仍兼容，不臆造原因。文字分别AI暂无法判断，请补充信息或手动填写 / AI未返回建议，可重试或手动填写 / AI建议不符合官方要求，请手动填写。",
+    "空项用柔和琥珀背景/边框+明确文字，与普通空白和已填有区分，不能仅颜色。aria-describedby关联输入和提示。人工输入/清空立即清掉该字段AI标记，不重绘整张表而丢焦点；手工清空仍manual不再被AI覆盖。切商品/类目/hero/离开步骤后清空旧标记；旧响应不能给新上下文加标记。摘要展示本次填充数及待补数量，无未填时不显示待补提示。",
+    "保留最新ef69c23下一步缺项反馈及运行等待/禁用下一步/完成恢复。不要新增只被测试调用的生产helper：直接扩展已有真实requestOptionalAttributes提取执行测试；测试成功混合已填/未填、人工编辑保护、上下文失效。语义样式可用纯helper但必须真实UI调用。"
+  ],
+  "task_id": "2026-09-13-vlm-coverage-front",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-13-vlm-coverage-front",
+  "objective": "按plans/2026-09-13-vlm-coverage.md给AI未填可选字段明确样式和原因，保留原用户编辑/竞态/等待/导航行为。",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/src/commerce_ops/web/static/css/channel.css",
+    "commerce-ops/tests/test_channel_optional_attributes_frontend.py"
+  ],
+  "verification_commands": [
+    "env COMMERCE_OPS_DATA_ROOT=/private/tmp/vlm-coverage-front-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/vlm-coverage-front-secrets uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_optional_attributes_frontend.py"
+  ]
+}
