@@ -180,6 +180,7 @@ def _rebuild_category_attribute(doc: Mapping[str, Any]) -> CategoryAttribute:
         required=doc.get("required", False),
         allow_variations=doc.get("allow_variations", False),
         read_only=doc.get("read_only", False),
+        hierarchy=doc.get("hierarchy"),
         domain=doc.get("domain"),
     )
 
@@ -419,6 +420,15 @@ class ChannelAdapterBridge:
 
     def check_account(self, account: ChannelAccount) -> AccountCheckResult:
         return self._run("check_account", account)
+
+    def validate_item(self, account: ChannelAccount, document: Mapping[str, Any]) -> Mapping[str, Any]:
+        method = getattr(self._adapter, "validate_item", None)
+        if not callable(method):
+            raise InvalidArgumentError("channel adapter lacks item validation", details={"field": "adapter", "reason": "missing_method"})
+        result = method(account, document)
+        if not isinstance(result, Mapping):
+            raise InvalidArgumentError("channel validation returned an invalid result", details={"field": "validation", "reason": "invalid_result"})
+        return dict(result)
 
     def search_categories(self, account: ChannelAccount, search_term: str) -> CategorySearchResult:
         return self._run("search_categories", account, search_term)

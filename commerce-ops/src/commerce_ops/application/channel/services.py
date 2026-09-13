@@ -37,7 +37,7 @@ Job** 的命令服务与只读查询服务，并为单 Worker（``commerce_ops.w
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
@@ -118,6 +118,10 @@ class AccountCheckPort(Protocol):
     """可选的账号能力探测窄依赖；旧调用方不注入时保持兼容。"""
 
     def check(self, account: ChannelAccount) -> AccountCheckResult: ...
+
+
+class PayloadValidatorPort(Protocol):
+    def validate(self, account: ChannelAccount, document: Mapping[str, Any]) -> Mapping[str, Any]: ...
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +334,34 @@ def _resolve_confirm_entries(
                 "each payload must be attributed to its member in plan.members order",
             )
     return items
+
+
+def _validate_user_product_family(entries: Sequence[ListingPayload]) -> None:
+    """Validate the local invariants required to keep per-item payloads in one family."""
+    parent_values: set[str] = set()
+    child_ids: set[frozenset[str]] = set()
+    for entry in entries:
+        document = entry.document
+        attributes = document.get("attributes") if isinstance(document, Mapping) else None
+        if not isinstance(attributes, list):
+            raise InvalidArgumentError("user product payload attributes are invalid", details={"field": "payloads", "reason": "family_attributes_invalid"})
+        values: dict[str, str] = {}
+        for attribute in attributes:
+            if not isinstance(attribute, Mapping):
+                continue
+            attr_id, value = attribute.get("id"), attribute.get("value_name")
+            if isinstance(attr_id, str) and isinstance(value, str) and value.strip():
+                values[attr_id] = value
+        parent = values.get("PARENT_PK")
+        if not parent:
+            raise InvalidArgumentError("user product payload is missing PARENT_PK", details={"field": "payloads", "reason": "family_parent_missing"})
+        parent_values.add(parent)
+        ids = frozenset(key for key in values if key not in {"PARENT_PK", "SELLER_SKU", "MODEL"})
+        if "CHILD_PK" not in ids:
+            raise InvalidArgumentError("user product payload is missing CHILD_PK", details={"field": "payloads", "reason": "family_child_missing"})
+        child_ids.add(ids)
+    if len(parent_values) != 1 or len(child_ids) != 1:
+        raise InvalidArgumentError("user product payloads do not share one family", details={"field": "payloads", "reason": "family_inconsistent"})
 
 
 # ---------------------------------------------------------------------------
@@ -931,11 +963,12 @@ class ChannelCommandService:
     UNKNOWN 只能显式只读对账。
     """
 
-    __slots__ = ("_store", "_write_gate", "_account_check")
+    __slots__ = ("_store", "_write_gate", "_account_check", "_payload_validator")
 
     def __init__(
         self, *, store: ChannelStore, write_gate: ChannelWriteGate,
         account_check: "AccountCheckPort | None" = None,
+        payload_validator: "PayloadValidatorPort | None" = None,
     ) -> None:
         _require_dependency(store, ChannelStore, "store")
         _require_dependency(write_gate, ChannelWriteGate, "write_gate")
@@ -944,6 +977,9 @@ class ChannelCommandService:
         if account_check is not None and not callable(getattr(account_check, "check", None)):
             raise _invalid("account_check", "dependency_invalid", "account check is invalid")
         self._account_check = account_check
+        if payload_validator is not None and not callable(getattr(payload_validator, "validate", None)):
+            raise _invalid("payload_validator", "dependency_invalid", "payload validator is invalid")
+        self._payload_validator = payload_validator
 
     # ------------------------------------------------------------ 公共前置
 
@@ -1163,6 +1199,23 @@ class ChannelCommandService:
                 details={"field": "new_plan_id", "reason": _REASON_CONTENT_DRIFT},
             )
         cloned = plan.clone_as_draft(new_plan_id=new_id, by=context.actor, at=at)
+        if self._account_check is not None and cloned.channel.value == "mercado_libre":
+            try:
+                capability = self._account_check.check(self._require_account(cloned.channel_account_key))
+            except Exception as exc:  # noqa: BLE001 - capability probe is fail-closed
+                raise InvalidArgumentError(
+                    "the channel account capability could not be checked",
+                    details={"field": "publishing_model", "reason": "account_check_failed"},
+                ) from exc
+            if not isinstance(capability, AccountCheckResult) or not capability.ok or capability.publishing_model not in ("legacy", "user_product"):
+                raise InvalidArgumentError(
+                    "the channel publishing model could not be determined",
+                    details={"field": "publishing_model", "reason": "account_check_failed"},
+                )
+            snapshot = dict(cloned.account_config_snapshot)
+            snapshot["publishing_model"] = capability.publishing_model
+            mode = ListingMode.ONE_LISTING_PER_SKU if capability.publishing_model == "user_product" else cloned.listing_mode
+            cloned = replace(cloned, account_config_snapshot=snapshot, listing_mode=mode)
         self._store.save_plan(cloned)
         return cloned
 
@@ -1219,6 +1272,7 @@ class ChannelCommandService:
             payloads=payloads,
         )
         if plan.account_config_snapshot.get("publishing_model") == "user_product":
+            _validate_user_product_family(entries)
             for entry in entries:
                 document = entry.document
                 if (
@@ -1230,6 +1284,26 @@ class ChannelCommandService:
                     raise InvalidArgumentError(
                         "user product plans require family_name single-item payloads",
                         details={"field": "payloads", "reason": "publishing_model_conflict"},
+                    )
+        if self._payload_validator is not None and plan.status is ListingPlanStatus.DRAFT and plan.channel.value == "mercado_libre":
+            account = self._require_account(plan.channel_account_key)
+            for entry in entries:
+                try:
+                    validation = self._payload_validator.validate(account, entry.document)
+                except Exception as exc:  # noqa: BLE001 - validation is fail-closed
+                    raise InvalidArgumentError(
+                        "the channel rejected the payload validation request",
+                        details={"field": "payloads", "reason": "payload_validation_failed"},
+                    ) from exc
+                if not isinstance(validation, Mapping) or validation.get("ok") is not True:
+                    raw_codes = validation.get("cause_codes", ()) if isinstance(validation, Mapping) else ()
+                    cause_codes = [
+                        code for code in raw_codes
+                        if isinstance(code, str) and len(code) <= 160 and code and all(ch.isalnum() or ch in "._-[]:" for ch in code)
+                    ][:8] if isinstance(raw_codes, (list, tuple)) else []
+                    raise InvalidArgumentError(
+                        "the channel payload validation failed",
+                        details={"field": "payloads", "reason": "official_validation_failed", "cause_codes": cause_codes},
                     )
         # 整组 → 确定性 canonical 计划冻结清单（幂等/hash 锚点；单 Listing 时即
         # 该 Listing 文档本身，保持既有冻结 hash 语义）。

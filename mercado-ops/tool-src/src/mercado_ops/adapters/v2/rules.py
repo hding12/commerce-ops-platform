@@ -261,6 +261,8 @@ def check_required_attributes(
     """
     findings: list[Finding] = []
     plan_values = plan_attribute_values(plan)
+    snapshot = getattr(plan, "account_config_snapshot", {})
+    user_product = isinstance(snapshot, Mapping) and snapshot.get("publishing_model") == "user_product"
     mode = getattr(plan, "listing_mode", None)
     mode_token = mode.value if hasattr(mode, "value") else str(mode)
     required_ids = required_attribute_ids(official_attributes)
@@ -273,49 +275,35 @@ def check_required_attributes(
         if (attr_id := _attr_id(attribute)) is not None
     }
     fixed_ids = set(fixed_attribute_ids(official_attributes))
-    # 1) 必填缺失检查（类目固定值由渠道自动补，不要求计划提供）
-    for attr_id in required_ids:
-        value = plan_values.get(attr_id)
-        if value is None or not value.strip():
-            findings.append(
-                finding_fail(
-                    "required_attribute_missing",
-                    f"required attribute {attr_id} has no value in the plan",
-                )
-            )
-    # 2) 已提供值的值域/固定检查（官方 schema 中出现即校验；未出现的扩展属性
-    #    允许（如 SELLER_SKU/EMPTY_GTIN_REASON 属 item 级渠道扩展，官方类目
-    #    attributes 不枚举），见模块 docstring）
-    for attr_id, value in sorted(plan_values.items()):
-        if attr_id in fixed_ids:
-            findings.append(
-                finding_fail(
-                    "fixed_attribute_conflict",
-                    f"attribute {attr_id} is fixed by the category and must not be set",
-                )
-            )
-            continue
-        attribute = by_id.get(attr_id)
-        if attribute is None:
-            continue  # item 级扩展属性：不做未知拒绝（官方类目列表不穷尽）
-        domain = attribute_domain_names(attribute)
-        if domain is None or not value.strip() or value in domain:
-            continue
-        if attr_id in FREE_TEXT_TOLERANT_ATTRIBUTE_IDS:
-            findings.append(
-                finding_ok(
-                    "attribute_free_text",
-                    f"attribute {attr_id} value is not in the official value list "
-                    "and is accepted as free text",
-                )
-            )
-        else:
-            findings.append(
-                finding_fail(
-                    "attribute_value_not_in_domain",
-                    f"attribute {attr_id} value is not in the official value list",
-                )
-            )
+    values_by_sku: list[tuple[str | None, Mapping[str, str]]] = [(None, plan_values)]
+    if user_product:
+        values_by_sku = []
+        for member in getattr(plan, "members", ()) or ():
+            sku = getattr(member, "internal_sku", None)
+            values = dict(plan_values)
+            variation_values = getattr(getattr(plan, "content", None), "variation_attributes", {}).get(sku, {})
+            if isinstance(variation_values, Mapping):
+                values.update(variation_values)
+            values_by_sku.append((sku, values))
+    for internal_sku, values in values_by_sku:
+        for attr_id in required_ids:
+            value = values.get(attr_id)
+            if value is None or not value.strip():
+                findings.append(finding_fail("required_attribute_missing", f"required attribute {attr_id} has no value in the plan", internal_sku=internal_sku))
+        for attr_id, value in sorted(values.items()):
+            if attr_id in fixed_ids:
+                findings.append(finding_fail("fixed_attribute_conflict", f"attribute {attr_id} is fixed by the category and must not be set", internal_sku=internal_sku))
+                continue
+            attribute = by_id.get(attr_id)
+            if attribute is None:
+                continue
+            domain = attribute_domain_names(attribute)
+            if domain is None or not value.strip() or value in domain:
+                continue
+            if attr_id in FREE_TEXT_TOLERANT_ATTRIBUTE_IDS:
+                findings.append(finding_ok("attribute_free_text", f"attribute {attr_id} value is not in the official value list and is accepted as free text", internal_sku=internal_sku))
+            else:
+                findings.append(finding_fail("attribute_value_not_in_domain", f"attribute {attr_id} value is not in the official value list", internal_sku=internal_sku))
     if not findings:
         findings.append(finding_ok("required_attributes", "required attributes are complete"))
     return findings

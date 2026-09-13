@@ -46,6 +46,7 @@ from typing import Any, Protocol
 from ._clean import invalid, is_identifier_shaped
 from .transport import (
     HttpExchange,
+    HttpFailure,
     HttpTransport,
     TransportFailure,
     TransportFailureReason,
@@ -260,6 +261,39 @@ class MeliClient:
                 endpoint="users/me",
             )
         return doc
+
+    def validate_item(self, *, credential_ref: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Run Mercado's pre-publish item validation without creating an item."""
+        try:
+            doc = self._request_json(
+                "POST", "/items/validate", auth_required=True,
+                credential_ref=credential_ref, body_doc=dict(payload),
+            )
+            if not isinstance(doc, dict):
+                raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "validation response was not an object")
+            if doc.get("error") or doc.get("cause"):
+                causes = doc.get("cause")
+                if not isinstance(causes, list) or any(
+                    not isinstance(item, dict) or item.get("type") != "warning" for item in causes
+                ):
+                    return {"ok": False, "cause_codes": list(extract_error_cause_codes(json.dumps(doc).encode()))}
+            return {"ok": True, "warnings": []}
+        except HttpFailure as exc:
+            if exc.status != 400:
+                raise
+            parsed = _decoded_error_document(exc.body_bytes)
+            causes = parsed.get("cause") if isinstance(parsed, dict) else None
+            if not isinstance(causes, list) or not causes:
+                return {"ok": False, "cause_codes": list(extract_error_cause_codes(exc.body_bytes))}
+            codes: list[str] = []
+            for cause in causes:
+                if not isinstance(cause, dict) or cause.get("type") != "warning":
+                    return {"ok": False, "cause_codes": list(extract_error_cause_codes(exc.body_bytes))}
+                code = cause.get("code")
+                if not isinstance(code, str) or not is_identifier_shaped(code.strip()):
+                    return {"ok": False, "cause_codes": list(extract_error_cause_codes(exc.body_bytes))}
+                codes.append(code.strip())
+            return {"ok": True, "warnings": codes}
 
     def search_categories(self, search_term: str) -> list[dict[str, Any]]:
         from urllib.parse import quote

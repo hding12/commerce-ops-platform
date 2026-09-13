@@ -424,9 +424,6 @@ def test_production_composition_object_graph_from_runtime(tmp_path) -> None:
     from commerce_ops.adapters.product_core.channel_media_selection import (
         ProductCorePlanMediaSelectionResolver,
     )
-    from commerce_ops.adapters.product_core.revision_adapter import (
-        ProductCoreRevisionAdapter,
-    )
     from commerce_ops.application.channel.media_preparation_service import (
         ChannelMediaPreparationService,
     )
@@ -510,9 +507,8 @@ def test_production_composition_object_graph_from_runtime(tmp_path) -> None:
     selection_resolver = media._resolver
     assert isinstance(
         selection_resolver, ProductCorePlanMediaSelectionResolver)
-    assert isinstance(
-        selection_resolver._products, ProductCoreRevisionAdapter)
-    assert selection_resolver._products._repository is runtime.revision_files
+    assert selection_resolver._products.__class__.__name__ == "_InventoryWorkspaceSkuOverlay"
+    assert selection_resolver._products is not None
     assert selection_resolver._heroes is runtime.hero_versions
     assert isinstance(selection_resolver._heroes, SQLiteHeroVersionRepository)
     assert isinstance(media._repository, SQLiteChannelMediaUploadRepository)

@@ -86,7 +86,7 @@ class AccountCheckResult:
         object.__setattr__(self, "publishing_model", self.publishing_model)
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        result = {
             "ok": self.ok,
             "authorized": self.authorized,
             "credential_expires_at": (
@@ -95,6 +95,7 @@ class AccountCheckResult:
             "message": self.message,
             "publishing_model": self.publishing_model,
         }
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -151,11 +152,12 @@ class CategorySearchResult:
         object.__setattr__(self, "searched_at", searched_at)
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        result = {
             "search_term": self.search_term,
             "candidates": [candidate.to_public() for candidate in self.candidates],
             "searched_at": to_iso8601(self.searched_at),
         }
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +179,7 @@ class CategoryAttribute:
     domain: tuple[str, ...] | None = None
     allow_variations: bool = False
     read_only: bool = False
+    hierarchy: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -192,18 +195,25 @@ class CategoryAttribute:
             )
         if not isinstance(self.read_only, bool):
             raise _invalid("read_only", "not_a_bool", "read_only must be a bool")
+        if self.hierarchy is not None:
+            if isinstance(self.hierarchy, (str, bytes)) or not all(isinstance(item, str) and item for item in self.hierarchy):
+                raise _invalid("hierarchy", "invalid_value", "hierarchy must contain strings")
+            object.__setattr__(self, "hierarchy", tuple(self.hierarchy))
         object.__setattr__(
             self, "domain", _normalize_domain_items(self.domain)
         )
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        result = {
             "attribute_id": self.attribute_id,
             "required": self.required,
             "allow_variations": self.allow_variations,
             "read_only": self.read_only,
             "domain": list(self.domain) if self.domain is not None else None,
         }
+        if self.hierarchy is not None:
+            result["hierarchy"] = list(self.hierarchy)
+        return result
 
 
 def _normalize_domain_items(value: Any) -> tuple[str, ...] | None:

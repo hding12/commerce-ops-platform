@@ -649,6 +649,7 @@ def build_channel_api_services(
             ChannelCommandService,
             ChannelQueryService,
         )
+        from commerce_ops.adapters.channel.production_validation import MercadoProductionPayloadValidator
 
         query = ChannelQueryService(store=runtime.channel_store)
         # ---- 账号只读 reader（plan_checks / 媒体链共用） -------------------
@@ -665,6 +666,7 @@ def build_channel_api_services(
             store=runtime.channel_store,
             write_gate=runtime.maintenance_gate,
             account_check=read_services,
+            payload_validator=MercadoProductionPayloadValidator(real_adapters),
         )
 
         # ---- 确认前只读校验（同一 Adapter 注册表 + 真实售价/主图/库存） ----

@@ -197,6 +197,10 @@ class MercadoChannelAdapter:
             publishing_model=publishing_model,
         )
 
+    def validate_item(self, account: ChannelAccountView, payload: Mapping[str, Any]) -> dict[str, Any]:
+        self._require_mercado_account(account)
+        return self._client.validate_item(credential_ref=account.credential_ref, payload=payload)
+
     # ------------------------------------------------------------------
     # 2/3. 类目与属性实时查询（官方响应为唯一来源）
     # ------------------------------------------------------------------
@@ -272,6 +276,12 @@ class MercadoChannelAdapter:
                         domain=domain,
                         allow_variations=attr_id in variation_capable_ids,
                         read_only=attr_id in read_only_ids,
+                        hierarchy=(
+                            tuple(attribute.get("hierarchy"))
+                            if isinstance(attribute.get("hierarchy"), list)
+                            and all(isinstance(item, str) for item in attribute.get("hierarchy"))
+                            else None
+                        ),
                     )
                 )
             except Exception:
