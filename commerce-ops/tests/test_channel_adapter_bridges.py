@@ -934,3 +934,41 @@ def test_wiring_submodules_pin_their_channel_tokens() -> None:
     bridge = MercadoChannelAdapterBridge(adapter=FakeOkAdapter())
     result = bridge.check_account(make_account())
     assert isinstance(result, AccountCheckResult)
+
+
+@pytest.mark.parametrize('check,ok', [
+    ('category_official', True), ('category_not_found', False),
+    ('required_attributes', True), ('required_attribute_missing', False),
+    ('attribute_schema', False), ('attribute_value_not_in_domain', False),
+])
+def test_mercado_preflight_normalizes_category_contract(check, ok):
+    from commerce_ops.adapters.channel.mercado import MercadoChannelAdapterBridge
+    docs = _success_docs()
+    docs['preflight'] = {'items': [
+        {'check': check, 'ok': ok, 'message': 'synthetic check', 'internal_sku': None},
+        {'check': 'listing_type', 'ok': False, 'message': 'synthetic failure', 'internal_sku': None},
+    ], 'performed_at': _TS}
+    adapter = FakeOkAdapter(docs)
+    result = MercadoChannelAdapterBridge(adapter=adapter).preflight(make_account(), make_plan())
+    assert result.items[0].check == 'category_schema'
+    assert result.items[0].ok is ok
+    assert result.items[0].message == 'synthetic check'
+    assert result.items[1].check == 'listing_type'
+    assert result.items[1].ok is False
+    assert len(adapter.calls) == 1
+
+
+def test_real_mercado_preflight_reaches_platform_category_check():
+    from mercado_ops.adapters.v2 import MercadoChannelAdapter
+    from mercado_ops.adapters.v2.transport import FakeHttpTransport
+    from commerce_ops.adapters.channel.mercado import MercadoChannelAdapterBridge
+    from commerce_ops.application.channel.plan_checks import ChannelPlanChecksService
+    adapter = MercadoChannelAdapter(transport=FakeHttpTransport(responses=[
+        (200, {}, {'id': 'MLC1144', 'name': 'Demo'}),
+        (200, {}, [{'id': 'MATERIAL', 'name': 'Material', 'tags': {'required': True}}]),
+    ]), api_base_url='https://api.mercadolibre.test')
+    result = MercadoChannelAdapterBridge(adapter=adapter).preflight(make_account(), make_plan())
+    service = object.__new__(ChannelPlanChecksService)
+    row = service._build_category_schema_row(result, _AWARE)
+    assert row.check == 'category_schema'
+    assert row.ok is False  # 缺必填属性依然阻断，不伪装为通过或依赖错误。

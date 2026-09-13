@@ -12,6 +12,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+from commerce_ops.application.channel.adapter import PreflightResult
+
 from mercado_ops.adapters.v2 import (
     ChannelError as _MercadoChannelError,
     UncertainTransportError as _MercadoUncertainTransportError,
@@ -41,3 +45,18 @@ class MercadoChannelAdapterBridge(ChannelAdapterBridge):
             failure_types=_MERCADO_FAILURE_TYPES,
             transport_types=_MERCADO_TRANSPORT_TYPES,
         )
+
+    def preflight(self, account, plan) -> PreflightResult:
+        """把 Mercado 官方类目/属性检查名映射到平台合同，保留原始结论。"""
+        result = super().preflight(account, plan)
+        category_checks = {
+            "category", "category_missing", "category_off_site", "category_not_found",
+            "category_mismatch", "category_incomplete", "category_official",
+            "attribute_schema", "required_attributes", "required_attribute_missing",
+            "fixed_attribute_conflict", "attribute_value_not_in_domain",
+            "attribute_free_text",
+        }
+        return replace(result, items=tuple(
+            replace(item, check="category_schema") if item.check in category_checks else item
+            for item in result.items
+        ))
