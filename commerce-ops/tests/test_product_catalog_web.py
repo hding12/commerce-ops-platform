@@ -470,6 +470,13 @@ def test_product_detail_page_has_identity_and_section_nav(tmp_path) -> None:
     # 分区导航（商品资料 / 款式与变体）。
     assert "商品资料" in body
     assert "款式与变体" in body
+    # 商品资料采用语义化字段/值结构，避免标签和值在同一行视觉混淆。
+    assert "product-profile-panel" in body
+    assert '<dl class="profile-facts">' in body
+    assert "profile-fact-featured" in body
+    assert 'class="profile-version"' in body
+    assert "下一步操作" in body
+    assert '<table class="fact-table">' not in body
     # 款式与变体结构。
     assert "Estilo base" in body
     assert "NEGRO-42" in body
