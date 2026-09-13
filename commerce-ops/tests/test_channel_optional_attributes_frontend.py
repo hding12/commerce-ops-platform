@@ -150,3 +150,31 @@ assert.equal(rows[0].price,'350');assert.equal(rows[0].qty,'2');
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_save_draft_refreshes_media_without_upload(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    function = source[source.index('  async function runSaveDraft()'):source.index('  //: 显式渠道图片准备')]
+    driver = tmp_path / 'save.cjs'
+    driver.write_text(r'''
+const assert=require('node:assert/strict');
+const state={inFlight:false,planId:'p'};let reads=0,paint=0,saved=0,fail=false;
+const noop=()=>{};
+const setControlsBusy=noop,setNotice=noop,clearAlert=noop,liveStatus=noop,clearLiveStatus=noop;
+const alertNode={},live={},history={replaceState:noop},isOpaqueToken=()=>true,planStatusZh=()=> '草稿';
+const alertError=()=>{throw Error('保存成功不应报告保存失败');};
+const ensureDraft=async()=>{saved++;return {plan_id:'p',status:'draft'};};
+const fetchPlanViewOnce=async()=>{reads++;if(fail)throw Error('unavailable');state.mediaPrep={overall_ready:false};};
+const paintMediaPrep=()=>{paint++;},paintWriteControls=noop,paintChecks=noop;
+''' + function + r'''
+(async()=>{
+await runSaveDraft();assert.equal(reads,1);assert.equal(paint,1);assert.equal(saved,1);
+fail=true;await runSaveDraft();assert.equal(saved,2);assert.equal(reads,2);
+assert.equal(state.inFlight,false);assert.equal(state.mediaPrep,null);
+})();
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr

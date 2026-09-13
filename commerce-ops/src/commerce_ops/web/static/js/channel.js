@@ -1250,7 +1250,7 @@ export function mediaPrepHintText(media) {
     case "missing":
       return "渠道图片尚未准备：请点击「准备渠道图片」执行一次显式上传。";
     default:
-      return "渠道图片准备状态暂不可用：草稿保存后可执行「准备渠道图片」；若源数据已变化，请基于最新源数据重新创建计划。确认仍由后端校验。";
+      return "渠道图片准备状态暂不可用：请保存草稿重新查询状态；确认仍由后端校验。";
   }
 }
 
@@ -1368,7 +1368,7 @@ export function planVariationRows(plan) {
 export function planCheckRows(validation) {
   const checks = (validation && Array.isArray(validation)) ? validation : [];
   if (checks.length === 0) {
-    return [{ ok: false, text: "尚无校验结果：保存草稿或确认时执行校验。", time: "" }];
+    return [{ ok: false, pending: true, text: "尚未执行校验：准备渠道图片后，点击确认时由后端执行校验。", time: "" }];
   }
   return checks.map((c) => ({
     ok: c.ok === true,
@@ -3256,7 +3256,7 @@ async function initPlanPage() {
     const media = mediaPrepOf(state.mediaPrep);
     const token = mediaPrepState(media);
     if (!media) {
-      host.append(el("p", { class: "state-line muted", text: "正在载入渠道图片准备状态…" }));
+      host.append(el("p", { class: "state-line muted", text: state.planId ? "暂未取得渠道图片准备状态。" : "草稿尚未保存，渠道图片尚未准备。" }));
     } else {
       const overall = el("p", { class: "media-prep-overall" });
       overall.append(chip(mediaStateZh(token), mediaPrepTone(media)));
@@ -3283,7 +3283,9 @@ async function initPlanPage() {
     if (hint) {
       hint.textContent = state.mediaBusy
         ? "正在上传渠道图片…（显式动作只执行一次，不会自动重复上传）"
-        : mediaPrepHintText(media);
+        : !state.planId
+          ? "点击「准备渠道图片」将先保存草稿，再执行一次上传；也可先保存草稿查看状态。"
+          : mediaPrepHintText(media);
       hint.className = "media-prep-hint "
         + (state.mediaBusy ? "media-hint-neutral"
           : token === "ready" ? "media-hint-ok"
@@ -3365,7 +3367,7 @@ async function initPlanPage() {
     const list = el("ul", { class: "check-list" });
     for (const row of planCheckRows(state.planView ? state.planView.validation : null)) {
       list.append(el("li", { class: "check-item" }, [
-        chip(row.ok ? "通过" : "未通过", row.ok ? "ok" : "error"),
+        chip(row.pending ? "待校验" : row.ok ? "通过" : "未通过", row.pending ? "neutral" : row.ok ? "ok" : "error"),
         el("span", { text: row.text }),
         row.time ? el("span", { class: "muted", text: row.time }) : null,
       ]));
@@ -3592,6 +3594,10 @@ async function initPlanPage() {
       liveStatus(live, "正在保存草稿…");
       const plan = await ensureDraft();
       if (plan) {
+        // 保存已成功：状态查询失败不应伪装为保存失败，也不触发图片上传。
+        try { await fetchPlanViewOnce(); } catch { state.mediaPrep = null; }
+        paintMediaPrep();
+        paintWriteControls();
         paintChecks();
         setNotice(`草稿已保存：${plan.plan_id}（${planStatusZh(plan.status)}）`, "editor");
         if (state.planId && isOpaqueToken(state.planId)) {
@@ -4632,7 +4638,7 @@ async function initPlanPage() {
     const checks = el("ul", { class: "check-list" });
     for (const row of planCheckRows(plan.validation)) {
       checks.append(el("li", { class: "check-item" }, [
-        chip(row.ok ? "通过" : "未通过", row.ok ? "ok" : "error"),
+        chip(row.pending ? "待校验" : row.ok ? "通过" : "未通过", row.pending ? "neutral" : row.ok ? "ok" : "error"),
         el("span", { text: row.text }),
         row.time ? el("span", { class: "muted", text: row.time }) : null,
       ]));

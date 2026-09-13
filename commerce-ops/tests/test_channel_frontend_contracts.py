@@ -1104,7 +1104,8 @@ def test_channel_js_media_paint_loading_error_unknown_zh() -> None:
     """S7-01o2：加载态/固定中文提示/UNKNOWN 说明/角色补充说明均以 textContent/DOM
     API 写入，不使用 HTML 字符串拼接；提示不携带服务端动态正文。"""
     src = _code_only()
-    assert "正在载入渠道图片准备状态…" in src
+    assert "草稿尚未保存，渠道图片尚未准备。" in src
+    assert "暂未取得渠道图片准备状态。" in src
     assert "mediaPrepHintText(media)" in src
     # 文本写入只走 textContent / DOM API（el 助手白名单属性）
     assert "hint.textContent =" in src
