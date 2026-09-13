@@ -3788,6 +3788,22 @@ async function initPlanPage() {
     return `来源：${token === "ai" ? "AI 建议" : (ATTRIBUTE_SOURCE_ZH[token] || ATTRIBUTE_SOURCE_ZH.missing)}`;
   }
 
+  const OPTIONAL_UNFILLED_ZH = Object.freeze({
+    insufficient_evidence: "AI 暂无法判断，请补充信息或手动填写",
+    not_returned: "AI 未返回建议，可重试或手动填写",
+    invalid_suggestion: "AI 建议不符合官方要求，请手动填写",
+  });
+
+  function optionalUnfilledReason(id) {
+    return OPTIONAL_UNFILLED_ZH[state.optionalAi.unfilled && state.optionalAi.unfilled[id]] || "";
+  }
+
+  function optionalAiSummaryText() {
+    const pending = Object.keys(state.optionalAi.unfilled || {}).length;
+    if (pending > 0) return `AI 已填 ${state.optionalAi.filled || 0} 项，待补 ${pending} 项（请复核）`;
+    return state.optionalAi.filled > 0 ? `AI 已填 ${state.optionalAi.filled} 项可选属性（请复核）` : "AI 未找到可补全的可选属性。";
+  }
+
   //: 一个商品级属性的输入控件（官方值域存在 → 只能选官方值；无值域 → 自由文本）。
   //: 标签 = 中文语义 + 官方 ID + 必填/可选；输入下方显示确定性的填充来源。
   function productInputFor(attr) {
@@ -3808,11 +3824,22 @@ async function initPlanPage() {
     }
     const source = el("p", { class: "attr-source" + (state.attributeSources[id] === "manual" ? " attr-source-manual" : ""),
       id: `attr-source-${id}`, text: attributeSourceText(id) });
+    const unfilled = optionalUnfilledReason(id);
+    if (unfilled) input.setAttribute("aria-describedby", `attr-unfilled-${id}`);
+    const unfilledNode = el("p", { class: "attr-unfilled", id: `attr-unfilled-${id}`, text: unfilled });
     const onUserEdit = () => {
       state.attributes[id] = input.value;
       // 用户显式编辑（包括手动清空）→ 人工值，从自动集合移除；重新映射不得覆盖。
       state.attributeSources[id] = "manual";
       state.autoAttributes.delete(id);
+      if (state.optionalAi.unfilled) delete state.optionalAi.unfilled[id];
+      unfilledNode.textContent = "";
+      unfilledNode.hidden = true;
+      input.removeAttribute("aria-describedby");
+      const group = input.closest(".field-group");
+      if (group) group.classList.remove("has-unfilled");
+      const summary = $("category-attributes")?.querySelector(".optional-ai-status-text");
+      if (summary && state.optionalAi.status === "success") summary.textContent = optionalAiSummaryText();
       // MODEL 显式清空 = 与“从未填写（自动默认）”不同的显式语义，需传给后端。
       if (attributeSemantic(id) === "model") {
         state.modelCleared = input.value.trim() === "";
@@ -3822,7 +3849,8 @@ async function initPlanPage() {
     };
     input.addEventListener("input", onUserEdit);
     input.addEventListener("change", onUserEdit);
-    return [label, input, source];
+    unfilledNode.hidden = !unfilled;
+    return [label, input, source, unfilledNode];
   }
 
   //: 商品级属性区：必填优先分组，可选属性折叠（含已填值默认展开）；
@@ -3834,8 +3862,7 @@ async function initPlanPage() {
     host.append(title);
     const aiStatus = el("div", { class: "optional-ai-status", role: "status", "aria-live": "polite" });
     const aiText = state.optionalAi.status === "loading" ? "正在分析商品图片并填充可选属性，请等待"
-      : state.optionalAi.status === "success" ? (state.optionalAi.filled || 0) > 0
-        ? `AI 已填 ${state.optionalAi.filled} 项可选属性（请复核）` : "AI 未找到可补全的可选属性。"
+      : state.optionalAi.status === "success" ? optionalAiSummaryText()
       : state.optionalAi.status === "error" ? (state.optionalAi.error || "识别失败，可手动重试。")
       : "可选属性可由 AI 建议补全，也可手动填写。";
     aiStatus.append(el("span", { class: "optional-ai-status-text", text: aiText }));
@@ -3850,7 +3877,7 @@ async function initPlanPage() {
       if (gridAttrs.length === 0) {
         host.append(el("p", { class: "state-line muted", text: "所选属性已全部作为变体维度（按 SKU 填写），无单独商品级属性。" }));
       } else {
-        const cell = (attr) => el("div", { class: "field-group" }, productInputFor(attr));
+        const cell = (attr) => el("div", { class: "field-group" + (optionalUnfilledReason(attr.attribute_id) ? " has-unfilled" : "") }, productInputFor(attr));
         const required = gridAttrs.filter((attr) => attr.required);
         const optional = gridAttrs.filter((attr) => !attr.required);
         if (required.length > 0) {
@@ -3934,7 +3961,17 @@ async function initPlanPage() {
       });
       state.attributes = result.values;
       state.attributeSources = result.sources;
-      state.optionalAi = { status: "success", context, request: requestId, attempted: true, error: "", filled: result.filled.length };
+      const unfilled = {};
+      const rawUnfilled = data.unfilled_attributes && typeof data.unfilled_attributes === "object"
+        ? data.unfilled_attributes : {};
+      for (const attr of (Array.isArray(state.categorySchema) ? state.categorySchema : [])) {
+        if (attr.required || attr.allow_variations || (state.attributes[attr.attribute_id] || "").trim()
+            || state.attributeSources[attr.attribute_id] === "manual") continue;
+        const reason = rawUnfilled[attr.attribute_id];
+        if (OPTIONAL_UNFILLED_ZH[reason]) unfilled[attr.attribute_id] = reason;
+      }
+      state.optionalAi = { status: "success", context, request: requestId, attempted: true, error: "",
+        filled: result.filled.length, unfilled };
       paintCategoryAttributes($("category-attributes"));
       paintSteps();
       return true;

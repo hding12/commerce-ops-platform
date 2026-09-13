@@ -17,14 +17,21 @@ import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 const source = fs.readFileSync(new URL('./channel.mjs', import.meta.url), 'utf8');
-const functions = source.slice(source.indexOf('  function optionalAiContext()'), source.indexOf('  //: 隐藏变体属性区'));
+const functions = source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'), source.indexOf('  //: 一个商品级属性'))
+  + source.slice(source.indexOf('  function optionalAiContext()'), source.indexOf('  //: 隐藏变体属性区'));
+const renderer = source.slice(source.indexOf('  function productInputFor('), source.indexOf('  //: 商品级属性区'));
 const select = source.slice(source.indexOf('  async function selectCategory('), source.indexOf('  function applySuggestion('));
-const schema = [{attribute_id:'MATERIAL',required:false,allow_variations:false,domain:['lana','algodón']}];
+const schema = [{attribute_id:'MATERIAL',required:false,allow_variations:false,domain:['lana','algodón']},
+  {attribute_id:'COLOR',required:false,allow_variations:false,domain:null}];
 const state = {step:2,targetAccountKey:'a',targetProductKey:'p',targetRevision:'r',heroRef:'h',
   category:{category_id:'c'},categorySchema:[],attributes:{},attributeSources:{},variationDims:[],variationAttributes:{},
-  optionalAi:{status:'idle',request:0,attempted:false}};
+  optionalAi:{status:'idle',request:0,attempted:false},autoAttributes:new Set()};
 let calls=0, resolve, reject, nextDisabled=false;
-const nodeStub={value:'descripción',append(){}};
+const summary={textContent:''};
+const nodeStub={value:'descripción',append(){},querySelector:()=>summary};
+const el=(tag,attrs)=>({value:attrs.value||'',textContent:attrs.text||'',attrs:{...attrs},events:{},
+  setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];},
+  closest:()=>({classList:{remove(){}}}),addEventListener(k,fn){this.events[k]=fn;}});
 const apiFetch = async (url) => {
   if (url.includes('/categories/')) return {data:{attributes:schema}};
   calls++;
@@ -35,17 +42,26 @@ const args = {state,caps:{canWrite:true},$:()=>nodeStub,apiFetch,requireObject:p
   paintCategoryAttributes:noop,paintSteps:()=>{nextDisabled=state.step===2&&state.optionalAi.status==='loading';},
   optionalAttributesContext:m.optionalAttributesContext,optionalAttributesRequest:m.optionalAttributesRequest,
   mergeOptionalAttributes:m.mergeOptionalAttributes,CHANNEL_API:m.CHANNEL_API,
-  updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el:()=>nodeStub,
-  autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],setNotice:noop,alertError:()=>{throw Error('unexpected schema failure');},alertNode:nodeStub};
-const {requestOptionalAttributes:request,invalidateOptionalAi:invalidate,selectCategory:choose} =
-  new Function(...Object.keys(args), functions+select+';return {requestOptionalAttributes,invalidateOptionalAi,selectCategory};')(...Object.values(args));
+  updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,
+  attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeSourceText:()=>'',attributeSemantic:()=>'',
+  autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],setNotice:noop,
+  alertError:()=>{throw Error('unexpected schema failure');},alertNode:nodeStub};
+const {requestOptionalAttributes:request,invalidateOptionalAi:invalidate,selectCategory:choose,productInputFor} =
+  new Function(...Object.keys(args), functions+renderer+select+';return {requestOptionalAttributes,invalidateOptionalAi,selectCategory,productInputFor};')(...Object.values(args));
 assert.equal(await request(),false); assert.equal(state.optionalAi.attempted,false);
 await choose({category_id:'c'});
 assert.equal(calls,1); assert.equal(state.optionalAi.status,'loading'); assert.equal(nextDisabled,true);
 assert.equal(await request({manual:true}),false); assert.equal(calls,1);
 state.attributes.MATERIAL='algodón'; state.attributeSources.MATERIAL='manual';
-resolve({data:{attributes:{MATERIAL:'lana'}}}); await new Promise(setImmediate);
+resolve({data:{attributes:{MATERIAL:'lana'},unfilled_attributes:{COLOR:'insufficient_evidence'}}}); await new Promise(setImmediate);
 assert.equal(state.attributes.MATERIAL,'algodón'); assert.equal(nextDisabled,false);
+assert.equal(state.optionalAi.unfilled.COLOR,'insufficient_evidence');
+const [,input,,missing]=productInputFor(schema[1]);
+assert.equal(input.attrs['aria-describedby'],'attr-unfilled-COLOR');
+assert.match(missing.textContent,/AI 暂无法判断/);
+input.value='rojo';input.events.input();
+assert.equal(state.optionalAi.unfilled.COLOR,undefined);assert.equal(missing.hidden,true);
+assert.equal(input.attrs['aria-describedby'],undefined);assert.equal(summary.textContent.includes('待补'),false);
 state.attributes={};state.attributeSources={};invalidate();
 const late=request(); state.step=3; invalidate();resolve({data:{attributes:{MATERIAL:'lana'}}});
 assert.equal(await late,false); assert.deepEqual(state.attributes,{});
@@ -61,7 +77,6 @@ assert.equal(m.optionalAttributesRequest({description:' d '}).description,'d');
 ''', encoding='utf-8')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
-
 def test_next_button_shows_validation_reason_at_navigation(tmp_path):
     node = shutil.which('node')
     if not node:
