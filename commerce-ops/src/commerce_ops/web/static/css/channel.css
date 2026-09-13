@@ -510,13 +510,31 @@
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
-.attributes-optional .attributes-grid { margin-top: var(--space-1); }
+.attributes-optional .attributes-grid {
+  margin-top: var(--space-1);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@media (max-width: 640px) {
+  .attributes-optional .attributes-grid { grid-template-columns: 1fr; }
+}
 .attr-source {
   margin: 4px 0 0;
   color: var(--muted);
   font-size: 0.8em;
 }
 .attr-source-manual { color: var(--primary); }
+.optional-ai-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 var(--space-2);
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+}
+.optional-ai-status-text { flex: 1; }
+.optional-ai-retry { white-space: nowrap; }
 
 /* 变体属性（每 SKU 值；S7-01x）：与商品级属性明确分区、可横向滚动、窄屏可读 */
 .variation-block {

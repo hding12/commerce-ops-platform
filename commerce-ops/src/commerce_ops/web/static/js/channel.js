@@ -162,6 +162,7 @@ export const CHANNEL_API = {
   categorySearch: (accountKey, q) =>
     `/api/v1/channel/categories/search?channel_account_key=${encodeURIComponent(accountKey)}&q=${encodeURIComponent(q)}`,
   aiSuggestions: () => `/api/v1/channel/ai/suggestions`,
+  optionalAttributes: () => `/api/v1/channel/ai/optional-attributes`,
   plan: (planId) => `/api/v1/channel/plans/${encodeURIComponent(planId)}`,
   plans: () => `/api/v1/channel/plans`,
   planAction: (planId) =>
@@ -1098,6 +1099,47 @@ export function prefillChannelAttributes({
     if (result.auto) autoNext.push(id);
   }
   return { values, sources, auto: autoNext };
+}
+
+/** 构造可选属性 VLM 请求；只传冻结合同字段，不把草稿/凭证信息带出。 */
+export function optionalAttributesRequest({
+  channelAccountKey, productKey, sourceRevisionId, categoryId, heroVersionId = "", description = "",
+} = {}) {
+  const clean = (value) => typeof value === "string" ? value.trim() : "";
+  return {
+    channel_account_key: clean(channelAccountKey),
+    product_key: clean(productKey),
+    source_revision_id: clean(sourceRevisionId),
+    category_id: clean(categoryId),
+    hero_version_id: clean(heroVersionId) || null,
+    description: clean(description).slice(0, 12000) || null,
+  };
+}
+
+/** 将 VLM 建议合并到现有属性：非空、manual、变体维度和值域外值一律保留/忽略。 */
+export function mergeOptionalAttributes({ schema = [], existing = {}, sources = {}, suggestions = {} } = {}) {
+  const values = Object.assign({}, existing || {});
+  const nextSources = Object.assign({}, sources || {});
+  const filled = [];
+  const byId = new Map((Array.isArray(schema) ? schema : []).map((item) => [item.attribute_id, item]));
+  for (const [id, raw] of Object.entries(suggestions || {})) {
+    const attr = byId.get(id);
+    const value = typeof raw === "string" ? raw.trim() : "";
+    if (!attr || attr.required || attr.allow_variations || !value) continue;
+    if (Array.isArray(attr.domain) && attr.domain.length > 0 && !attr.domain.includes(value)) continue;
+    if (typeof values[id] === "string" && values[id].trim()) continue;
+    if (nextSources[id] === "manual") continue;
+    values[id] = value;
+    nextSources[id] = "ai";
+    filled.push(id);
+  }
+  return { values, sources: nextSources, filled };
+}
+
+export function optionalAttributesContext({ channelAccountKey, productKey, sourceRevisionId, categoryId, heroVersionId } = {}) {
+  return [channelAccountKey, productKey, sourceRevisionId, categoryId, heroVersionId || ""]
+    .map((value) => typeof value === "string" ? value : "")
+    .join("\u001f");
 }
 
 /** content.variation_attributes（服务端权威投影）→ {sku → {attr → 值}}。
@@ -2498,6 +2540,7 @@ async function initPlanPage() {
     attributes: {},            // {attribute_id: value}（商品级；与变体维度互斥）
     attributeSources: {},      // {attribute_id: 来源 token（商品库/默认品牌/…）}
     autoAttributes: new Set(), // 本次自动预填的属性 id（人工值不在此集合）
+    optionalAi: { status: "idle", context: "", request: 0, attempted: false, error: "" },
     modelCleared: false,       // 用户是否显式清空 MODEL（区别于“从未填写”的自动默认）
     variationAttributes: {},   // S7-01x：{internal_sku → attribute_id → 西语值}（每 SKU）
     variationDims: [],         // S7-01x：已选变体维度 attribute_id（全成员一致，官方顺序）
@@ -2530,6 +2573,7 @@ async function initPlanPage() {
     const nextBtn = $("wizard-next");
     prevBtn.hidden = state.step === 1;
     nextBtn.hidden = state.step === 4;
+    nextBtn.disabled = state.step === 2 && state.optionalAi.status === "loading";
     for (const pane of document.querySelectorAll(".wizard-pane")) {
       pane.hidden = pane.dataset.wizardPane !== String(state.step);
     }
@@ -2545,9 +2589,15 @@ async function initPlanPage() {
   }
 
   function gotoStep(step) {
+    const previousStep = state.step;
     state.step = step;
+    if (previousStep === 2 && step !== 2) invalidateOptionalAi();
     if (step === 4) paintStep4();
-    if (step === 2) ensureContentPainted();
+    if (step === 2) {
+      ensureContentPainted();
+      // AI 建议在后台运行，不阻塞导航或人工填写。
+      if (state.categorySchema.length > 0) void requestOptionalAttributes();
+    }
     paintSteps();
     document.querySelector(".wizard-pane").scrollIntoView({ block: "start", behavior: "smooth" });
   }
@@ -2725,6 +2775,7 @@ async function initPlanPage() {
   }
 
   async function onAccountSelected(accountKey) {
+    invalidateOptionalAi();
     state.accountData = null;
     state.catalogItems = [];
     state.workspace = null;
@@ -2783,6 +2834,7 @@ async function initPlanPage() {
     const catalogItem = (state.catalogItems || [])
       .find((p) => p.product_key === productKey) || {};
     state.targetProductKey = productKey;
+    invalidateOptionalAi();
     // 换商品 = 商品事实改变：清理全部商品级属性状态（自动+人工）与标题/描述草稿，
     // 随后按新商品重算；避免上一商品的属性残留（“换商品要正确清理和重新计算”）。
     resetAttributeState();
@@ -3730,7 +3782,7 @@ async function initPlanPage() {
   //: 来源提示文本（未知来源 → 待补充；不伪造）。
   function attributeSourceText(id) {
     const token = state.attributeSources[id];
-    return `来源：${ATTRIBUTE_SOURCE_ZH[token] || ATTRIBUTE_SOURCE_ZH.missing}`;
+    return `来源：${token === "ai" ? "AI 建议" : (ATTRIBUTE_SOURCE_ZH[token] || ATTRIBUTE_SOURCE_ZH.missing)}`;
   }
 
   //: 一个商品级属性的输入控件（官方值域存在 → 只能选官方值；无值域 → 自由文本）。
@@ -3777,6 +3829,17 @@ async function initPlanPage() {
     clearNode(host);
     const title = el("h4", { class: "block-subtitle", text: `类目属性：${state.category ? state.category.category_id : ""}` });
     host.append(title);
+    const aiStatus = el("div", { class: "optional-ai-status", role: "status", "aria-live": "polite" });
+    const aiText = state.optionalAi.status === "loading" ? "正在分析商品图片并填充可选属性，请等待"
+      : state.optionalAi.status === "success" ? (state.optionalAi.filled || 0) > 0
+        ? `AI 已填 ${state.optionalAi.filled} 项可选属性（请复核）` : "AI 未找到可补全的可选属性。"
+      : state.optionalAi.status === "error" ? (state.optionalAi.error || "识别失败，可手动重试。")
+      : "可选属性可由 AI 建议补全，也可手动填写。";
+    aiStatus.append(el("span", { class: "optional-ai-status-text", text: aiText }));
+    if (state.optionalAi.status === "error" || state.optionalAi.status === "success") {
+      aiStatus.append(button("重试", "button-ghost optional-ai-retry", () => requestOptionalAttributes({ manual: true })));
+    }
+    host.append(aiStatus);
     if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) {
       host.append(el("p", { class: "state-line muted", text: "该类目无额外属性要求。" }));
     } else {
@@ -3792,11 +3855,11 @@ async function initPlanPage() {
           host.append(el("div", { class: "attributes-grid" }, required.map(cell)));
         }
         if (optional.length > 0) {
-          const hasValue = optional.some((attr) => (state.attributes[attr.attribute_id] || "").trim());
           const details = el("details", { class: "attributes-optional" });
-          if (hasValue) details.setAttribute("open", "");
+          details.setAttribute("open", "");
+          const filled = optional.filter((attr) => (state.attributes[attr.attribute_id] || "").trim()).length;
           details.append(el("summary", { class: "attributes-optional-summary",
-            text: `可选属性（${optional.length}）${hasValue ? "" : " — 点击展开"}` }));
+            text: `可选属性（已填 ${filled}/${optional.length}）` }));
           details.append(el("div", { class: "attributes-grid" }, optional.map(cell)));
           host.append(details);
         }
@@ -3805,6 +3868,88 @@ async function initPlanPage() {
       }
     }
     paintVariationPanel();
+  }
+
+  function optionalAiContext() {
+    return optionalAttributesContext({
+      channelAccountKey: state.targetAccountKey || (state.planView && state.planView.channel_account_key) || "",
+      productKey: state.targetProductKey || (state.planView && state.planView.product_key) || "",
+      sourceRevisionId: state.targetRevision || (state.planView && state.planView.source_revision_id) || "",
+      categoryId: state.category && state.category.category_id,
+      heroVersionId: state.heroRef,
+    });
+  }
+
+  function invalidateOptionalAi() {
+    state.optionalAi = { status: "idle", context: "", request: state.optionalAi.request + 1,
+      attempted: false, error: "" };
+  }
+
+  async function requestOptionalAttributes({ manual = false } = {}) {
+    if (state.step !== 2) return false;
+    if (!caps.canWrite || !state.category || !state.targetProductKey || !state.targetAccountKey) return false;
+    if (state.optionalAi.status === "loading") return false;
+    if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) return false;
+    if (!manual && state.optionalAi.attempted) return false;
+    const eligible = (Array.isArray(state.categorySchema) ? state.categorySchema : [])
+      .filter((attr) => !attr.required && !attr.allow_variations);
+    if (eligible.length === 0 || eligible.every((attr) => {
+      const value = state.attributes[attr.attribute_id];
+      return (typeof value === "string" && value.trim()) || state.attributeSources[attr.attribute_id] === "manual";
+    })) {
+      state.optionalAi = { status: "success", context: optionalAiContext(), request: state.optionalAi.request,
+        attempted: true, error: "", filled: 0 };
+      paintCategoryAttributes($("category-attributes"));
+      return false;
+    }
+    const context = optionalAiContext();
+    if (!state.targetRevision) return false;
+    state.optionalAi = { status: "loading", context, request: state.optionalAi.request + 1, attempted: true, error: "" };
+    const requestId = state.optionalAi.request;
+    paintCategoryAttributes($("category-attributes"));
+    paintSteps();
+    try {
+      const description = $("plan-description-input") ? $("plan-description-input").value : state.description;
+      const payload = await apiFetch(CHANNEL_API.optionalAttributes(), {
+        method: "POST",
+        body: optionalAttributesRequest({
+          channelAccountKey: state.targetAccountKey,
+          productKey: state.targetProductKey,
+          sourceRevisionId: state.targetRevision,
+          categoryId: state.category.category_id,
+          heroVersionId: state.heroRef,
+          description,
+        }),
+      });
+      if (requestId !== state.optionalAi.request || context !== optionalAiContext()) return false;
+      const data = requireObject(payload, "可选属性");
+      const result = mergeOptionalAttributes({
+        schema: state.categorySchema,
+        existing: state.attributes,
+        sources: state.attributeSources,
+        suggestions: data.attributes || data.optional_attributes || {},
+      });
+      state.attributes = result.values;
+      state.attributeSources = result.sources;
+      state.optionalAi = { status: "success", context, request: requestId, attempted: true, error: "", filled: result.filled.length };
+      paintCategoryAttributes($("category-attributes"));
+      paintSteps();
+      return true;
+    } catch (err) {
+      if (requestId !== state.optionalAi.request || context !== optionalAiContext()) return false;
+      const code = err && err.reason;
+      const reason = {
+        hero_version_unavailable: "主图版本不可用，请重新选择 READY 主图后重试。",
+        hero_binding_missing: "主图绑定不完整，请重新选择主图后重试。",
+        revision_drift: "商品 Revision 已变化，请刷新商品上下文后重试。",
+        provider_unavailable: "AI 服务暂不可用，请稍后手动重试。",
+      }[code];
+      state.optionalAi = { status: "error", context, request: requestId, attempted: true,
+        error: reason || "AI 可选属性识别失败，可手动填写。" };
+      paintCategoryAttributes($("category-attributes"));
+      paintSteps();
+      return false;
+    }
   }
 
   //: 隐藏变体属性区（换类目载入期间/不适用时，避免显示陈旧选择器）。
@@ -4058,6 +4203,7 @@ async function initPlanPage() {
   async function selectCategory(candidate) {
     const previousCategoryId = state.category ? state.category.category_id : "";
     const categoryChanged = previousCategoryId !== candidate.category_id;
+    if (categoryChanged) invalidateOptionalAi();
     state.category = { category_id: candidate.category_id, name: candidate.name || "" };
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
     const host = $("category-attributes");
@@ -4096,6 +4242,7 @@ async function initPlanPage() {
       const cleared = reconcileVariationToSchema();
       paintCategoryAttributes(host);
       updateModeLockUI();
+      if (state.step === 2) void requestOptionalAttributes();
       if (cleared.length > 0) {
         setNotice(`官方属性 Schema 已更新：${cleared.join("、")} 不再适用的每 SKU 变体值已清除（不自动代填），请重新填写。`, "editor");
       } else if (categoryChanged) {
@@ -4206,6 +4353,14 @@ async function initPlanPage() {
       const nextMode = node.id === "plan-mode-variations"
         ? "one_listing_with_variations" : "one_listing_per_sku";
       onModeSelected(nextMode);
+    }
+    if (node.id === "plan-hero-select") {
+      state.heroRef = node.value || "";
+      invalidateOptionalAi();
+      if (state.step === 2 && state.category && state.categorySchema.length > 0) {
+        paintCategoryAttributes($("category-attributes"));
+        void requestOptionalAttributes();
+      }
     }
   });
 
