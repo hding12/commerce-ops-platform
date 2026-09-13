@@ -89,7 +89,7 @@ def test_next_button_shows_validation_reason_at_navigation(tmp_path):
     driver = tmp_path / 'navigation.cjs'
     driver.write_text('''
 const assert = require('node:assert/strict');
-const state={step:2,confirmed:false};
+const state={step:2,confirmed:false}; const caps={canWrite:true}; const saveSelectedChannelPrices=async()=>true;
 const nodes={};
 const $=id=>nodes[id] ||= {textContent:'',addEventListener(type,fn){this.click=fn;}};
 let next=0, issue='请填写必填属性：COLOR';
@@ -144,7 +144,7 @@ let checked=['SKU-A','SKU-B'], rows=[];
 const document={querySelectorAll:()=>checked.map(value=>({value})),querySelector:()=>({scrollIntoView(){}})};
 const currentStepIssue=()=>state.step===2 && !state.selected.length ? '请选择成员' : '';
 const syncStep3Rows=()=>{rows=state.selected.map(m=>({...m}));};
-const defaultPriceFor=()=> '100';
+const defaultPriceFor=()=> '100'; const caps={canWrite:true}; const saveSelectedChannelPrices=async()=>true;
 const noop=()=>{};
 const setNotice=noop,reconcileVariationState=noop,updateModeLockUI=noop,invalidateOptionalAi=noop;
 const paintStep4=noop,ensureContentPainted=noop,requestOptionalAttributes=noop,paintSteps=noop,applyVariantAiSuggestions=noop;
@@ -348,6 +348,34 @@ const collect=new Function('state','syncSelectionsFromContent','syncStep3Rows','
 const draft=collect();assert.equal(draft.content.attributes.CATALOG_TITLE,undefined);
 assert.deepEqual(draft.content.variation_attributes,{SKU:{COLOR:'Rojo'}});
 assert.equal(draft.content.attributes.MATERIAL,'Lana');
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_step_three_waits_for_price_save_and_stops_on_failure(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'price-next.mjs'
+    source = JS.read_text()
+    nav = source[source.index('  function bindStepNav('):source.index('  function currentStepIssue(')]
+    save = source[source.index('  async function saveSelectedChannelPrices('):source.index('  function updateUnitsCell(')]
+    driver.write_text(r'''
+import assert from 'node:assert/strict';
+import {priceSetBody,CHANNEL_API} from './channel.mjs';
+const state={step:3,inFlight:false,targetAccountKey:'account',selected:[{internal_sku:'A',price:'9990'},{internal_sku:'B',price:'9990'}]};
+const caps={canWrite:true};const nodes={};const $=id=>nodes[id] ||= {textContent:'',addEventListener(k,f){this[k]=f}};
+const setNotice=()=>{},setControlsBusy=()=>{},syncSelectionsFromContent=()=>{},currentStepIssue=()=>'';
+const gotoStep=step=>{state.step=step};let calls=0,release,fail=false;
+const apiFetch=async()=>{calls++;if(fail)throw Error('failure');if(calls===1)await new Promise(r=>release=r);};
+''' + nav + save + r'''
+bindStepNav();const running=$('wizard-next').click();
+assert.equal(state.step,3);assert.equal(state.inFlight,true);assert.match($('wizard-hint').textContent,/正在保存/);
+await $('wizard-next').click();assert.equal(calls,1);
+release();await running;assert.equal(calls,2);assert.equal(state.step,4);
+state.step=3;fail=true;await $('wizard-next').click();assert.equal(state.step,3);assert.match($('wizard-hint').textContent,/保存中断/);assert.equal(state.inFlight,false);
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr

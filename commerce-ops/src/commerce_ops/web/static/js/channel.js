@@ -2621,7 +2621,7 @@ async function initPlanPage() {
       pane.hidden = pane.dataset.wizardPane !== String(state.step);
     }
     $("wizard-hint").textContent = wizardHint();
-    nextBtn.textContent = state.step === 3 ? "下一步：检查并确认" : "下一步";
+    nextBtn.textContent = state.step === 3 && caps.canWrite ? "保存渠道售价并下一步" : "下一步";
   }
 
   function wizardHint() {
@@ -2648,11 +2648,13 @@ async function initPlanPage() {
 
   function bindStepNav() {
     $("wizard-prev").addEventListener("click", () => {
-      if (state.confirmed) return; // 已确认：禁止回改编辑步骤
+      if (state.confirmed) return;
+      if (state.inFlight) return; // 保存期间禁止切换步骤
       if (state.step > 1) gotoStep(state.step - 1);
     });
     $("wizard-next").addEventListener("click", async () => {
-      if (state.confirmed) return; // 已确认：禁止继续前进
+      if (state.confirmed) return;
+      if (state.inFlight) return; // 保存期间禁止重复操作
       // 默认勾选也必须在校验前收集，不能依赖用户触发 change。
       if (state.step === 2) syncSelectionsFromContent();
       const issue = currentStepIssue();
@@ -2662,6 +2664,7 @@ async function initPlanPage() {
         $("wizard-hint").textContent = message;
         return;
       }
+      if (state.step === 3 && caps.canWrite && !await saveSelectedChannelPrices()) return;
       setNotice("");
       gotoStep(state.step + 1);
     });
@@ -3171,8 +3174,13 @@ async function initPlanPage() {
   }
 
   async function saveSelectedChannelPrices() {
-    if (state.inFlight || !caps.canWrite) return;
+    if (state.inFlight || !caps.canWrite) return false;
     const status = $("plan-price-save-status");
+    const report = (message) => {
+      if (status) status.textContent = message;
+      const hint = $("wizard-hint");
+      if (hint) hint.textContent = message;
+    };
     let bodies;
     try {
       if (!state.selected.length) throw new Error("请先选择成员 SKU。");
@@ -3182,21 +3190,23 @@ async function initPlanPage() {
         note: "发布页显式保存渠道售价",
       }));
     } catch {
-      status.textContent = "请先为所有已选 SKU 填写有效的 CLP 正整数售价。";
-      return;
+      report("请先为所有已选 SKU 填写有效的 CLP 正整数售价。");
+      return false;
     }
     state.inFlight = true;
     setControlsBusy(true);
     let saved = 0;
-    status.textContent = "正在保存渠道售价，请等待…";
+    report("正在保存渠道售价，请等待…");
     try {
       for (const body of bodies) {
         await apiFetch(CHANNEL_API.setPrice(), { method: "POST", body });
         saved += 1;
       }
-      status.textContent = `已保存 ${saved} 个 SKU 的渠道售价（仅本地记录），可以继续确认。`;
+      report(`已保存 ${saved} 个 SKU 的渠道售价（仅本地记录），可以继续确认。`);
+      return true;
     } catch {
-      status.textContent = `已保存 ${saved} / ${bodies.length} 个 SKU；保存中断，未自动重试。请核对渠道售价后再操作。`;
+      report(`已保存 ${saved} / ${bodies.length} 个 SKU；保存中断，未自动重试。请核对渠道售价后再操作。`);
+      return false;
     } finally {
       state.inFlight = false;
       setControlsBusy(false);
