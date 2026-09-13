@@ -785,7 +785,7 @@ export function variationBodyOf(rawVariation, listingMode, memberRows) {
 /** 官方属性 Schema → 允许作为变体维度的属性（allow_variations === true；S7-01x）。 */
 export function variationCapableAttrs(schema) {
   if (!Array.isArray(schema)) return [];
-  return schema.filter((a) => a && a.allow_variations === true);
+  return schema.filter((a) => a && a.read_only !== true && a.allow_variations === true);
 }
 
 /** 属性取值方式（S7-01x 纪律）：官方值域存在 → 只能选择官方西语值（official）；
@@ -1083,7 +1083,7 @@ export function prefillChannelAttributes({
   const sources = {};
   const autoNext = [];
   for (const attr of attrs) {
-    if (!attr || !attr.attribute_id) continue;
+    if (!attr || attr.read_only === true || !attr.attribute_id) continue;
     const id = String(attr.attribute_id);
     // 已选为变体维度的属性由每 SKU 变体值承担，不得同时写入商品级 attributes。
     if (skipSet.has(id)) continue;
@@ -1102,6 +1102,11 @@ export function prefillChannelAttributes({
 }
 
 /** 构造可选属性 VLM 请求；只传冻结合同字段，不把草稿/凭证信息带出。 */
+export function writableChannelAttributes(attributes = {}, schema = []) {
+  const readOnly = new Set(schema.filter((attr) => attr.read_only === true).map((attr) => attr.attribute_id));
+  return Object.fromEntries(Object.entries(attributes).filter(([id]) => !readOnly.has(id)));
+}
+
 export function optionalAttributesRequest({
   channelAccountKey, productKey, sourceRevisionId, categoryId, heroVersionId = "", description = "",
 } = {}) {
@@ -1125,7 +1130,7 @@ export function mergeOptionalAttributes({ schema = [], existing = {}, sources = 
   for (const [id, raw] of Object.entries(suggestions || {})) {
     const attr = byId.get(id);
     const value = typeof raw === "string" ? raw.trim() : "";
-    if (!attr || attr.required || attr.allow_variations || !value) continue;
+    if (!attr || attr.read_only === true || attr.required || attr.allow_variations || !value) continue;
     if (Array.isArray(attr.domain) && attr.domain.length > 0 && !attr.domain.includes(value)) continue;
     if (typeof values[id] === "string" && values[id].trim()) continue;
     if (nextSources[id] === "manual") continue;
@@ -1147,7 +1152,7 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
     const sourceRow = nextSources[item.internal_sku] || (nextSources[item.internal_sku] = {});
     for (const id of Array.isArray(dims) ? dims : []) {
       const attr = byId.get(id); const value = typeof suggestions[key][id] === "string" ? suggestions[key][id].trim() : "";
-      if (!attr || !attr.allow_variations || !value || sourceRow[id] === "manual" || (row[id] || "").trim()) continue;
+      if (!attr || attr.read_only === true || !attr.allow_variations || !value || sourceRow[id] === "manual" || (row[id] || "").trim()) continue;
       if (id !== "COLOR" && Array.isArray(attr.domain) && attr.domain.length && !attr.domain.includes(value)) continue;
       row[id] = value; sourceRow[id] = "ai";
     }
@@ -3005,7 +3010,7 @@ async function initPlanPage() {
     const dims = state.modeValue === "one_listing_with_variations"
       ? state.variationDims : [];
     return (state.categorySchema || [])
-      .filter((attr) => attr.required
+      .filter((attr) => attr.read_only !== true && attr.required
         && dims.indexOf(attr.attribute_id) === -1
         && !(state.attributes[attr.attribute_id] || "").trim())
       .map((attr) => attr.attribute_id);
@@ -3062,14 +3067,14 @@ async function initPlanPage() {
     const byId = new Map(schemaAttrs.map((a) => [a.attribute_id, a]));
     state.variationDims = state.variationDims.filter((attr) => {
       const schema = byId.get(attr);
-      return !!schema && schema.allow_variations === true;
+      return !!schema && schema.read_only !== true && schema.allow_variations === true;
     });
     const cleared = [];
     for (const sku of Object.keys(state.variationAttributes)) {
       const row = state.variationAttributes[sku];
       for (const attr of Object.keys(row)) {
         const schema = byId.get(attr);
-        if (!schema || schema.allow_variations !== true) {
+        if (!schema || schema.read_only === true || schema.allow_variations !== true) {
           delete row[attr];
           if (cleared.indexOf(attr) === -1) cleared.push(attr);
           continue;
@@ -3275,10 +3280,11 @@ async function initPlanPage() {
         category_id: state.category ? state.category.category_id : "",
         title: ($("plan-title-input").value || "").trim(),
         description: ($("plan-description-input").value || "").trim(),
-        attributes: modelAttributesForDraft(),
+        attributes: writableChannelAttributes(modelAttributesForDraft(), state.categorySchema),
         // 每 SKU 变体属性值（内容模型第六键；只含非空值；归一/完整性由
         // planDraftBody 校验，严禁从 variant_key/规格名猜测值或自动选择维度）。
-        variation_attributes: state.variationAttributes,
+        variation_attributes: Object.fromEntries(Object.entries(state.variationAttributes).map(([sku, values]) =>
+          [sku, writableChannelAttributes(values, state.categorySchema)])),
       },
       hero_version_refs: state.heroRef ? [state.heroRef] : [],
     };
@@ -3832,7 +3838,7 @@ async function initPlanPage() {
   function productGridAttrs() {
     const dims = variationAreaEnabled() ? state.variationDims : [];
     return (Array.isArray(state.categorySchema) ? state.categorySchema : [])
-      .filter((a) => dims.indexOf(a.attribute_id) === -1);
+      .filter((a) => a.read_only !== true && dims.indexOf(a.attribute_id) === -1);
   }
 
   //: 商品事实 + 官方 Schema → 属性预填（确定性；人工值不被覆盖）。
@@ -4038,9 +4044,9 @@ async function initPlanPage() {
     if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) return false;
     if (!manual && state.optionalAi.attempted) return false;
     const eligible = (Array.isArray(state.categorySchema) ? state.categorySchema : [])
-      .filter((attr) => !attr.required && !attr.allow_variations);
+      .filter((attr) => attr.read_only !== true && !attr.required && !attr.allow_variations);
     const variantEligible = (Array.isArray(state.categorySchema) ? state.categorySchema : [])
-      .filter((attr) => attr.allow_variations === true);
+      .filter((attr) => attr.read_only !== true && attr.allow_variations === true);
     if ((eligible.length === 0 && variantEligible.length === 0)
         || (variantEligible.length === 0 && eligible.every((attr) => {
       const value = state.attributes[attr.attribute_id];
@@ -4437,7 +4443,7 @@ async function initPlanPage() {
       state.categorySchema = Array.isArray(data.attributes) ? data.attributes : [];
       state.loadedCategoryId = candidate.category_id;
       if (!state.planView && state.modeValue === "one_listing_with_variations") {
-        state.variationDims = state.categorySchema.filter((attr) => attr.allow_variations === true)
+        state.variationDims = state.categorySchema.filter((attr) => attr.read_only !== true && attr.allow_variations === true)
           .map((attr) => attr.attribute_id);
         if (state.options.length > 0) {
           const checked = new Set([...document.querySelectorAll(".member-check:checked")].map((node) => node.value));

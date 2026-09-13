@@ -322,3 +322,32 @@ state.planView={};state.variationDims=['COLOR'];state.loadedCategoryId='';await 
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_read_only_attributes_excluded_from_prefill_and_saved_draft(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'read-only.mjs'
+    driver.write_text(r'''
+import * as m from './channel.mjs';
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const schema=[{attribute_id:'CATALOG_TITLE',read_only:true},{attribute_id:'LOCKED_COLOR',read_only:true,allow_variations:true},
+ {attribute_id:'MATERIAL',read_only:false},{attribute_id:'COLOR',allow_variations:true}];
+assert.deepEqual(m.variationCapableAttrs(schema).map(a=>a.attribute_id),['COLOR']);
+assert.deepEqual(m.mergeOptionalAttributes({schema,suggestions:{CATALOG_TITLE:'old',MATERIAL:'Lana'}}).values,{MATERIAL:'Lana'});
+const prior={CATALOG_TITLE:'old',MATERIAL:'Lana',SELLER_SKU:'retained'};
+assert.deepEqual(m.writableChannelAttributes(prior,schema),{MATERIAL:'Lana',SELLER_SKU:'retained'});
+assert.equal(prior.CATALOG_TITLE,'old');
+const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
+const fn=source.slice(source.indexOf('  function collectDraftInput('),source.indexOf('  function paintStep4('));
+const state={categorySchema:schema,selected:[],modeValue:'one_listing_with_variations',variationAttributes:{SKU:{LOCKED_COLOR:'old',COLOR:'Rojo'}},category:{category_id:'c'}};
+const collect=new Function('state','syncSelectionsFromContent','syncStep3Rows','$','modelAttributesForDraft','writableChannelAttributes',fn+';return collectDraftInput')(state,()=>{},()=>{},()=>({value:'text'}),()=>prior,m.writableChannelAttributes);
+const draft=collect();assert.equal(draft.content.attributes.CATALOG_TITLE,undefined);
+assert.deepEqual(draft.content.variation_attributes,{SKU:{COLOR:'Rojo'}});
+assert.equal(draft.content.attributes.MATERIAL,'Lana');
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
