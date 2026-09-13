@@ -574,9 +574,11 @@ def test_store_per_sku_payload_set_freeze_replay_and_drift(db_path: str) -> None
     )
     assert [s.submission_id for s in replay.submissions] == \
         [s.submission_id for s in result.submissions]
+
     assert len(replay.jobs) == 2
     assert sum(len(store.list_jobs_for_submission(s.submission_id))
                for s in store.list_submissions_for_plan("plan-psk")) == 2
+
     # 单个子文档漂移 → Conflict；既存行与开放 Job 完全不变。
     drifted = dict(docs)
     drifted[_SKU2] = {"title": "Otro Título", "price_clp": 1, "publish": True}
@@ -595,6 +597,57 @@ def test_store_per_sku_payload_set_freeze_replay_and_drift(db_path: str) -> None
                for s in store.list_submissions_for_plan("plan-psk")) == 2
 
 
+def test_sqlite_finalize_scopes_expected_effects_to_persisted_listing_member(
+    db_path: str,
+) -> None:
+    """真实 SQLite finalize 从持久 Listing 成员推导逐 SKU 期望批次。"""
+    db, store = build_env(db_path, on_hand={_SKU: 10, _SKU2: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    members = (make_member(_SKU, quantity=5), make_member(_SKU2, quantity=2))
+    result = per_sku_confirm_scenario(
+        store, svc, plan_id="plan-psk-finalize", members=members, docs=_per_sku_docs()
+    )
+    first = store.get_submission(result.submissions[0].submission_id)
+    sending, running = _to_sending(store, first)
+    listing = store.get_listing(_ACCOUNT, sending.listing_key)
+    plan = store.get_plan(result.plan.plan_id)
+    assert listing is not None and plan is not None
+    succeeded = sending.succeed(
+        make_attempt(sending, ch.AttemptKind.SEND, ch.AttemptOutcome.SUCCEEDED, sec=30)
+    )
+    final_job = running.succeed(at=t(30))
+    listing_after = listing.record_external_ids(
+        external_listing_id="EXT-PSK-1",
+        external_variant_ids={listing.members[0].member_key: "EV-PSK-1"},
+        recorded_at=t(30),
+    )
+    effects = build_occupancy_effects(
+        sending, plan, OccupancyEffectKind.CONFIRM, listing
+    )
+    assert effects == (
+        SkuOccupancyEffect(_SKU, _ACCOUNT, 5, OccupancyEffectKind.CONFIRM),
+    )
+    with pytest.raises(ConflictError) as exc:
+        store.finalize_execution(
+            submission=succeeded,
+            job=final_job,
+            listing=listing_after,
+            occupancy_effects=effects + (
+                SkuOccupancyEffect(_SKU2, _ACCOUNT, 2, OccupancyEffectKind.CONFIRM),
+            ),
+        )
+    assert exc.value.details["reason"] == "occupancy_effects_drift"
+    assert occupancy(db_path, _SKU) == (0, 0)
+    assert occupancy(db_path, _SKU2) == (0, 0)
+    assert history_count(db_path) == 0
+    store.finalize_execution(
+        submission=succeeded,
+        job=final_job,
+        listing=listing_after,
+        occupancy_effects=effects,
+    )
+    assert occupancy(db_path, _SKU) == (5, 0)
+    assert occupancy(db_path, _SKU2) == (0, 0)
 def test_store_per_sku_single_document_fail_closed(db_path: str) -> None:
     """多成员 per-sku 传单文档 → fail-closed（稳定 invalid_argument，零写入）；
     改用逐 Listing payload 集后正常确认。"""

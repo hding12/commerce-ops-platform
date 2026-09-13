@@ -111,6 +111,7 @@ from commerce_ops.application.channel.exchange import parse_body_snapshot_kind
 from commerce_ops.application.channel.services import (
     OccupancyEffectKind,
     SkuOccupancyEffect,
+    _members_for_submission_listing,
 )
 from commerce_ops.application.contracts.errors import (
     ConfigurationError,
@@ -3376,17 +3377,19 @@ def _store_expected_occupancy_effects_locked(
 
     - operation 非 PUBLISH（update/stop…）：任何终态都不带占用 → ``()``；
     - operation PUBLISH 但缺 ``plan_id`` → fail-closed（``publish_submission_requires_plan``）；
-    - SEND 成功（status SUCCEEDED 且最后 Attempt.kind == SEND）→ 恰为全部持久
-      Plan member 的 ``CONFIRM``；
-    - SEND 不确定（status UNKNOWN）→ 恰为全部 member 的 ``MARK_UNKNOWN``；
+    - SEND 成功（status SUCCEEDED 且最后 Attempt.kind == SEND）→ 恰为当前
+      Submission 所属 Listing 成员的 ``CONFIRM``；
+    - SEND 不确定（status UNKNOWN）→ 恰为当前 Listing 成员的 ``MARK_UNKNOWN``；
     - 只读对账成功（status SUCCEEDED 且最后 Attempt.kind == RECONCILE）→ 恰为
-      全部 member 的 ``CONFIRM_UNKNOWN``；
+      当前 Listing 成员的 ``CONFIRM_UNKNOWN``；
     - 明确失败 / NEEDS_REVIEW / 其它终态 → ``()``（失败不改变占用、不自动释放）。
 
     逐条精确：账号 = ``Submission.channel_account_key``；``base_units`` = 持久
-    Plan member 的 ``required_base_units``（拒绝实时/漂移数量）；顺序 = Plan member
-    顺序（去重由 Plan 快照 ``UNIQUE (plan_id, snapshot_seq, internal_sku)`` 保证，
-    重复/缺失/多 SKU/错 kind 都会与期望元组不等而漂移冲突）。
+    Listing 归属由持久 Listing 成员与确定性计划派生绑定校验；账号 =
+    ``Submission.channel_account_key``；``base_units`` = 对应持久 Plan member 的
+    ``required_base_units``（拒绝实时/漂移数量）；顺序 = Plan member 顺序（去重由
+    Plan 快照 ``UNIQUE (plan_id, snapshot_seq, internal_sku)`` 保证，重复/缺失/多
+    SKU/错 kind 都会与期望元组不等而漂移冲突）。
     """
     if submission.operation is not SubmissionOperation.PUBLISH:
         return ()
@@ -3395,6 +3398,14 @@ def _store_expected_occupancy_effects_locked(
     plan = _load_latest_plan_snapshot(conn, submission.plan_id)
     if plan is None:
         raise _not_found("plan_id", "plan_not_found")
+    listing = _load_listing(
+        conn, submission.channel_account_key, submission.listing_key
+    )
+    if listing is None:
+        raise _not_found("listing_key", "listing_not_found")
+    members = _members_for_submission_listing(plan, submission, listing)
+    if members is None:
+        raise _invalid_state("submission_listing_binding")
     status = submission.status
     attempts = submission.attempts
     if status is SubmissionStatus.SUCCEEDED:
@@ -3418,7 +3429,7 @@ def _store_expected_occupancy_effects_locked(
             base_units=member.required_base_units,
             kind=kind,
         )
-        for member in plan.members
+        for member in members
     )
 
 

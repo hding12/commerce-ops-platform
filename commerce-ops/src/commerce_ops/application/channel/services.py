@@ -237,6 +237,74 @@ def _derive_listing_keys(plan: ListingPlan) -> tuple[tuple[str, PlanMember | Non
     return tuple(derived)
 
 
+def _members_for_submission_listing(
+    plan: ListingPlan,
+    submission: Submission,
+    listing: ChannelListing,
+) -> tuple[PlanMember, ...] | None:
+    """返回一个 Submission 对应 Listing 的计划成员，绑定失败返回 ``None``。
+
+    Listing 是持久化的权威归属。逐 SKU 计划通过 Listing 的唯一成员映射到
+    唯一 ``PlanMember``；变体 Listing 则必须包含计划的全部成员。只比较不透明
+    身份及成员字段，不从 listing/submission 字符串中解析 SKU。该函数同时复核
+    跨层绑定，供 Worker 与 SQLite finalize 共用。
+    """
+    if not isinstance(plan, ListingPlan):
+        return None
+    if not isinstance(submission, Submission) or not isinstance(
+        listing, ChannelListing
+    ):
+        return None
+    if submission.plan_id != plan.plan_id:
+        return None
+    if (
+        submission.channel is not listing.channel
+        or submission.channel_account_key != listing.channel_account_key
+        or submission.listing_key != listing.listing_key
+        or plan.channel is not listing.channel
+        or plan.channel_account_key != listing.channel_account_key
+        or plan.product_key != listing.product_key
+        or plan.source_revision_id != listing.source_revision_id
+        or plan.listing_mode.value != listing.listing_mode
+        or listing.created_from_plan_id != plan.plan_id
+    ):
+        return None
+    if plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
+        expected = plan.members
+    else:
+        # The persisted Listing member is the authority for the per-SKU
+        # submission.  Its identity is checked against the plan member below;
+        # no SKU is inferred from listing_key or submission_id text.
+        if len(listing.members) != 1:
+            return None
+        selected = next(
+            (
+                member
+                for member in plan.members
+                if member.internal_sku == listing.members[0].internal_sku
+            ),
+            None,
+        )
+        if selected is None:
+            return None
+        expected = (selected,)
+    expected_by_sku = {member.internal_sku: member for member in expected}
+    if len(listing.members) != len(expected) or len(expected_by_sku) != len(expected):
+        return None
+    for listing_member in listing.members:
+        member = expected_by_sku.get(listing_member.internal_sku)
+        if member is None:
+            return None
+        if (
+            member.variant_key != listing_member.variant_key
+            or member.effective_seller_sku != listing_member.effective_seller_sku
+        ):
+            return None
+    if set(expected_by_sku) != {member.internal_sku for member in listing.members}:
+        return None
+    return tuple(expected)
+
+
 def _resolve_at(value: object | None) -> datetime:
     """调用方显式时间；缺省时取当前 UTC（与冻结合同 ``at=None`` 语义一致）。
 

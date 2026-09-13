@@ -26,6 +26,7 @@ import json
 import pytest
 
 import commerce_ops.application.channel as ch
+from commerce_ops.application.channel.adapter import ListingPublishResult, ListingStatusResult
 from commerce_ops.application.channel.attempts import UncertainReason
 from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
 from commerce_ops.application.channel.services import ChannelCommandService
@@ -426,6 +427,47 @@ def _whole_group_worker(store: FakeChannelStore) -> tuple[ChannelWorker, Adapter
         clock=lambda: t(6),
     )
     return worker, adapter
+
+
+def test_per_sku_unknown_and_reconcile_do_not_touch_sibling() -> None:
+    """UNKNOWN 与只读对账只转移当前 Listing 的占用。"""
+    store, subs = _whole_group_scenario("plan-occ-unknown")
+
+    def publish_result(_account: object, listing: ch.ChannelListing, _payload: object) -> object:
+        if listing.member_skus == ("sku-1",):
+            raise TimeoutError("synthetic timeout")
+        return ListingPublishResult(
+            external_listing_id="EXT-2",
+            external_variant_ids={member.member_key: "EV-2" for member in listing.members},
+            platform_status="active",
+        )
+
+    adapter = AdapterHarness(
+        on_publish=publish_result,
+        on_status=ListingStatusResult(
+            found=True, external_listing_id="EXT-1", observed_at=t(9)
+        ),
+    )
+    worker = ChannelWorker(
+        store=store,
+        adapters={ch.Channel.MERCADO_LIBRE: adapter},
+        availability=FakeAvailabilityPort(store.ledger),
+        write_gate=AllowWriteGate(),
+        clock=lambda: t(6),
+    )
+    assert worker.run_once() is True
+    first = store.get_submission(subs["lst-plan-occ-unknown-sku-1"].submission_id)
+    assert first.status is ch.SubmissionStatus.UNKNOWN
+    assert store.ledger.exposure("sku-1") == (0, 5)
+    assert store.ledger.exposure("sku-2") == (0, 0)
+    assert worker.run_once() is True
+    assert store.ledger.exposure("sku-2") == (5, 0)
+
+    service = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    service.reconcile_submission(_viewer_ctx(), submission_id=first.submission_id, at=t(8))
+    assert worker.run_once(at=t(10)) is True
+    assert store.ledger.exposure("sku-1") == (5, 0)
+    assert store.ledger.exposure("sku-2") == (5, 0)
 
 
 def test_gate_whole_group_payload_drift_blocks_without_send() -> None:

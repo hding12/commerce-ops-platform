@@ -93,6 +93,7 @@ from commerce_ops.application.channel.services import (
     ChannelWriteGate,
     OccupancyEffectKind,
     SkuOccupancyEffect,
+    _members_for_submission_listing,
 )
 from commerce_ops.application.channel.submissions import (
     Submission,
@@ -359,15 +360,31 @@ def evaluate_send_gate(
             raise TypeError("plan must be a ListingPlan")
         if not submission_matches_plan_freeze(plan, submission, listing):
             return _block(SendBlockReason.PAYLOAD_HASH_MISMATCH)
+        members = (
+            _members_for_submission_listing(plan, submission, listing)
+            if listing is not None
+            else None
+        )
+        if members is None:
+            # A multi-listing plan cannot be safely evaluated without its
+            # authoritative Listing binding.  Preserve the existing stable
+            # plan-integrity block rather than guessing a SKU.
+            if (
+                listing is None
+                and plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS
+            ):
+                members = plan.members
+            else:
+                return _block(SendBlockReason.PAYLOAD_HASH_MISMATCH)
         prices = price_latest or {}
-        for member in plan.members:
+        for member in members:
             record = prices.get(member.internal_sku)
             if record is None:
                 return _block(SendBlockReason.PRICE_MISSING)
             if record.amount != member.price_clp:
                 return _block(SendBlockReason.PRICE_CHANGED)
         available = availability or {}
-        for member in plan.members:
+        for member in members:
             result = available.get(member.internal_sku)
             if result is None:
                 return _block(SendBlockReason.INVENTORY_UNAVAILABLE)
@@ -385,6 +402,7 @@ def build_occupancy_effects(
     submission: Submission,
     plan: ListingPlan | None,
     effect: OccupancyEffectKind,
+    listing: ChannelListing | None = None,
 ) -> tuple[SkuOccupancyEffect, ...]:
     """为 publish 计划按 member 顺序构造同一种占用效果的**不可变批次**。
 
@@ -401,6 +419,23 @@ def build_occupancy_effects(
         return ()
     if not isinstance(effect, OccupancyEffectKind):
         raise TypeError("effect must be an OccupancyEffectKind")
+    if listing is None:
+        # Keep the pure helper backwards compatible for a variations Listing.
+        # Any per-SKU plan requires the authoritative Listing and therefore
+        # cannot silently expand to all plan members.
+        if plan.listing_mode is ListingMode.ONE_LISTING_PER_SKU:
+            raise InvalidStateError(
+                "a multi-SKU submission requires its Listing binding",
+                details={"field": "listing_key", "reason": "submission_listing_binding"},
+            )
+        members = plan.members
+    else:
+        members = _members_for_submission_listing(plan, submission, listing)
+        if members is None:
+            raise InvalidStateError(
+                "submission listing does not match its plan",
+                details={"field": "listing_key", "reason": "submission_listing_binding"},
+            )
     return tuple(
         SkuOccupancyEffect(
             internal_sku=member.internal_sku,
@@ -408,7 +443,7 @@ def build_occupancy_effects(
             base_units=member.required_base_units,
             kind=effect,
         )
-        for member in plan.members
+        for member in members
     )
 
 
@@ -746,8 +781,13 @@ class ChannelWorker:
         final_submission = submission.mark_unknown(attempt)
         final_job = job.mark_unknown(at=at)
         plan = self._store.get_plan(submission.plan_id) if submission.plan_id else None
+        listing = self._store.get_listing(
+            submission.channel_account_key, submission.listing_key
+        )
         effects = (
-            build_occupancy_effects(submission, plan, OccupancyEffectKind.MARK_UNKNOWN)
+            build_occupancy_effects(
+                submission, plan, OccupancyEffectKind.MARK_UNKNOWN, listing
+            )
             if isinstance(plan, ListingPlan)
             else ()
         )
@@ -869,7 +909,10 @@ class ChannelWorker:
         prices: dict[str, ChannelPriceRecord] = {}
         availability: dict[str, InventoryAvailability] = {}
         if enforce_plan_checks and plan is not None:
-            for member in plan.members:
+            members = _members_for_submission_listing(plan, submission, listing)
+            if members is None:
+                return _block(SendBlockReason.PAYLOAD_HASH_MISMATCH)
+            for member in members:
                 records = tuple(
                     self._store.list_price_records(
                         submission.channel_account_key, member.internal_sku
@@ -877,7 +920,7 @@ class ChannelWorker:
                 )
                 if records:
                     prices[member.internal_sku] = records[-1]
-            for member in plan.members:
+            for member in members:
                 try:
                     result = self._availability.check_available_units(member.internal_sku)
                 except Exception:  # noqa: BLE001 —— fail-closed：来源不可用按阻止处理
@@ -1063,7 +1106,7 @@ class ChannelWorker:
             final_submission = submission.succeed(attempt)
             final_job = job.succeed(at=finished_at)
             effects = build_occupancy_effects(
-                submission, plan, OccupancyEffectKind.CONFIRM
+                submission, plan, OccupancyEffectKind.CONFIRM, listing
             )
             listing_after = listing if submission.operation is SubmissionOperation.PUBLISH else None
             self._store.finalize_execution(
@@ -1083,7 +1126,7 @@ class ChannelWorker:
             final_submission = submission.mark_unknown(attempt)
             final_job = job.mark_unknown(at=finished_at)
             effects = build_occupancy_effects(
-                submission, plan, OccupancyEffectKind.MARK_UNKNOWN
+                submission, plan, OccupancyEffectKind.MARK_UNKNOWN, listing
             )
             self._store.finalize_execution(
                 submission=final_submission, job=final_job, occupancy_effects=effects
@@ -1211,7 +1254,7 @@ class ChannelWorker:
             plan = self._store.get_plan(submission.plan_id) if submission.plan_id else None
             if isinstance(plan, ListingPlan):
                 effects = build_occupancy_effects(
-                    submission, plan, OccupancyEffectKind.CONFIRM_UNKNOWN
+                    submission, plan, OccupancyEffectKind.CONFIRM_UNKNOWN, listing
                 )
         self._store.finalize_execution(
             submission=final_submission,
