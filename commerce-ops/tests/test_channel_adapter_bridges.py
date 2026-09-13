@@ -995,3 +995,12 @@ def test_real_mercado_preflight_reaches_platform_category_check():
     row = service._build_category_schema_row(result, _AWARE)
     assert row.check == 'category_schema'
     assert row.ok is False  # 缺必填属性依然阻断，不伪装为通过或依赖错误。
+
+
+def test_schema_read_only_true_survives_bridge() -> None:
+    docs = _success_docs()
+    docs['get_attribute_schema']['attributes'][0]['read_only'] = True
+    bridge = ChannelAdapterBridge(adapter=FakeOkAdapter(docs), channel=Channel.MERCADO_LIBRE)
+    result = bridge.get_attribute_schema(make_account(), 'MLC1144')
+    assert result.attributes[0].read_only is True
+    assert result.to_public()['attributes'][0]['read_only'] is True
