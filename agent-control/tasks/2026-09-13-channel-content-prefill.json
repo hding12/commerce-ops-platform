@@ -5,6 +5,12 @@
   "mode": "implementation",
   "thinking": "high",
   "allowed_write_paths": [
+    "commerce-ops/tests/fixtures/channel/browser_fixture.py",
+    "commerce-ops/src/commerce_ops/application/media/workspace_query_service.py",
+    "commerce-ops/tests/test_media_workspace_query_service.py",
+    "commerce-ops/tests/test_media_workspace_api.py",
+    "commerce-ops/src/commerce_ops/adapters/channel/**",
+    "commerce-ops/tests/test_production_plan_payload_composer.py",
     "commerce-ops/src/commerce_ops/web/static/js/channel.js",
     "commerce-ops/src/commerce_ops/web/static/css/channel.css",
     "commerce-ops/src/commerce_ops/web/templates/listing_plan.html",
