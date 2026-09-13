@@ -3102,6 +3102,16 @@ async function initPlanPage() {
     $("plan-step3-note").textContent = state.selected.length > 0
       ? `本次发布共 ${state.selected.length} 个成员 SKU，占用基础件数合计 ${total}。`
       : "";
+    if (caps.canWrite && state.selected.length) {
+      const save = button("将当前售价保存为渠道售价", "", saveSelectedChannelPrices);
+      save.setAttribute("data-ch-write", "");
+      save.disabled = state.inFlight;
+      $("plan-step3-note").append(
+        el("span", { class: "hint", text: " 发布前需保存本地渠道售价（与上表金额一致，不自动推送渠道）：" }),
+        save,
+        el("span", { id: "plan-price-save-status", role: "status", "aria-live": "polite" }),
+      );
+    }
     const productKey = state.targetProductKey || (state.planView && state.planView.product_key);
     if (productKey) {
       $("plan-step3-note").append(el("p", { class: "hint" }, [
@@ -3109,6 +3119,39 @@ async function initPlanPage() {
         el("a", { href: `/products/${encodeURIComponent(productKey)}/inventory`,
           target: "_blank", rel: "noopener", text: "打开库存与成本（新窗口）" }),
       ]));
+    }
+  }
+
+  async function saveSelectedChannelPrices() {
+    if (state.inFlight || !caps.canWrite) return;
+    const status = $("plan-price-save-status");
+    let bodies;
+    try {
+      if (!state.selected.length) throw new Error("请先选择成员 SKU。");
+      bodies = state.selected.map(member => priceSetBody({
+        channel_account_key: state.targetAccountKey || (state.planView && state.planView.channel_account_key),
+        internal_sku: member.internal_sku, amount: member.price,
+        note: "发布页显式保存渠道售价",
+      }));
+    } catch {
+      status.textContent = "请先为所有已选 SKU 填写有效的 CLP 正整数售价。";
+      return;
+    }
+    state.inFlight = true;
+    setControlsBusy(true);
+    let saved = 0;
+    status.textContent = "正在保存渠道售价，请等待…";
+    try {
+      for (const body of bodies) {
+        await apiFetch(CHANNEL_API.setPrice(), { method: "POST", body });
+        saved += 1;
+      }
+      status.textContent = `已保存 ${saved} 个 SKU 的渠道售价（仅本地记录），可以继续确认。`;
+    } catch {
+      status.textContent = `已保存 ${saved} / ${bodies.length} 个 SKU；保存中断，未自动重试。请核对渠道售价后再操作。`;
+    } finally {
+      state.inFlight = false;
+      setControlsBusy(false);
     }
   }
 

@@ -178,3 +178,36 @@ assert.equal(state.inFlight,false);assert.equal(state.mediaPrep,null);
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_explicit_channel_price_save_uses_inputs_and_stops_on_failure(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    start = source.index('  async function saveSelectedChannelPrices()')
+    function = source[start:source.index('  function updateUnitsCell(', start)]
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'prices.mjs'
+    driver.write_text(r'''
+import assert from 'node:assert/strict';
+import {priceSetBody,CHANNEL_API} from './channel.mjs';
+const state={inFlight:false,targetAccountKey:'account',selected:[
+ {internal_sku:'SKU-A',price:'9990'},{internal_sku:'SKU-B',price:'10000'}]};
+const caps={canWrite:true},status={textContent:''},$=()=>status;
+const setControlsBusy=()=>{};
+let calls=[],fail=false;
+const apiFetch=async(url,options)=>{calls.push({url,...options});if(fail&&calls.length===2)throw Error('failure');};
+''' + function + r'''
+assert.equal(calls.length,0);
+await saveSelectedChannelPrices();
+assert.equal(calls.length,2);assert.deepEqual(calls.map(c=>c.body.amount),[9990,10000]);
+assert(calls.every(c=>c.url===CHANNEL_API.setPrice() && c.method==='POST'));
+assert.match(status.textContent,/已保存 2/);
+calls=[];state.selected[1].price='invalid';await saveSelectedChannelPrices();assert.equal(calls.length,0);
+state.selected[1].price='10000';state.selected.push({internal_sku:'SKU-C',price:'12000'});
+fail=true;await saveSelectedChannelPrices();assert.equal(calls.length,2);assert.match(status.textContent,/已保存 1/);
+assert.equal(state.inFlight,false);
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
