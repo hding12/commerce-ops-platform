@@ -1000,7 +1000,7 @@ def test_channel_js_confirm_checks_failed_refetches_once_and_repaints() -> None:
     assert "已更新。" in src
     # 阻断路径不进入 Job 追踪/成功面板（不伪装成功、不自动重发）。
     assert "showJobPanel(job, submission);" in src  # 成功分支仍存在
-    assert "trackJob(job, submission);" in src
+    assert "trackJob(job, submission, data.jobs || [], (data.submissions || []).map" in src
     assert "alertError(alertNode, LOAD_FALLBACK_TEXT);" in src  # 其它错误仍白名单
 
 
@@ -1041,7 +1041,7 @@ def test_channel_js_confirm_success_redraws_confirmed_plan_immediately() -> None
     assert "if (state.confirmed) return;" in src
     # 重绘与按钮隐藏都先于或独立于 Job 展示，Job 面板/追踪逻辑保持不变。
     assert "showJobPanel(job, submission);" in src
-    assert "trackJob(job, submission);" in src
+    assert "trackJob(job, submission, data.jobs || [], (data.submissions || []).map" in src
     # 旧缺陷形态：只把 data.plan 赋值给 state.planView 而不同步重绘页首/校验区，不得回退。
     assert "state.planView = data.plan || state.planView;" not in src
 

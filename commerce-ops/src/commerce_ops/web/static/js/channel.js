@@ -651,7 +651,7 @@ export function priceSetBody({ channel_account_key, internal_sku, amount, note }
  */
 export function planDraftBody({
   channel_account_key, product_key, source_revision_id,
-  listing_mode, members, content, hero_version_refs,
+  listing_mode, members, content, hero_version_refs, publishing_model = null,
 }) {
   if (!isOpaqueToken(channel_account_key)) throw new Error("invalid account");
   if (!isOpaqueToken(product_key)) throw new Error("invalid product");
@@ -699,7 +699,7 @@ export function planDraftBody({
   // 只有 one_listing_with_variations 模式携带变体组合；one_listing_per_sku 模式不要求
   // 变体组合（保持商品级填写语义），草稿中残留的每 SKU 变体值不进入写请求体。
   const variationAttributes = variationBodyOf(
-    content.variation_attributes, listing_mode, memberRows,
+    content.variation_attributes, listing_mode, memberRows, publishing_model,
   );
   const body = {
     channel_account_key,
@@ -728,9 +728,9 @@ export function planDraftBody({
  * 为规范映射：只保留已选成员 SKU、非空 trim 值、无控制字符、值长度 ≤2000。若某成员
  * 有组合而其它成员缺维度或值，抛中文错误（不自动补、不猜值）；unknown SKU 抛错。
  */
-export function variationBodyOf(rawVariation, listingMode, memberRows) {
+export function variationBodyOf(rawVariation, listingMode, memberRows, publishingModel = null) {
   const skus = (Array.isArray(memberRows) ? memberRows : []).map((m) => m.internal_sku);
-  if (listingMode !== "one_listing_with_variations") return {};
+  if (listingMode !== "one_listing_with_variations" && publishingModel !== "user_product") return {};
   if (rawVariation == null) return {};
   if (typeof rawVariation !== "object" || Array.isArray(rawVariation)) {
     throw new Error("变体属性格式不正确");
@@ -1507,6 +1507,16 @@ export function apiErrorZh(payload, fallback = ERROR_FALLBACK_TEXT) {
   return fallback;
 }
 
+export function officialValidationMessage(payload) {
+  const error = payload && payload.error;
+  const details = error && error.details;
+  if (!details || details.reason !== "official_validation_failed") return "";
+  const codes = (Array.isArray(details.cause_codes) ? details.cause_codes : [])
+    .filter((code) => typeof code === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,159}$/.test(code))
+    .slice(0, 8);
+  return `官方发布前校验未通过${codes.length ? "：" + codes.join("、") : "，请检查账号与类目配置"}。尚未创建发布任务，请修正后再确认。`;
+}
+
 async function apiFetch(path, { method = "GET", body, idempotency } = {}) {
   const headers = {};
   if (method !== "GET") {
@@ -1536,7 +1546,7 @@ async function apiFetch(path, { method = "GET", body, idempotency } = {}) {
     }
     //: 抛出白名单中文错误；同时携带稳定 error code/reason，供调用方做确定性分支
     //: （如 invalid_state + checks_failed）。服务端动态正文绝不进入 Error.message。
-    const err = new Error(apiErrorZh(payload));
+    const err = new Error(officialValidationMessage(payload) || apiErrorZh(payload));
     const code = payload && payload.error ? payload.error.code : null;
     if (typeof code === "string" && code) err.code = code;
     if (typeof reason === "string" && reason) err.reason = reason;
@@ -2797,6 +2807,17 @@ async function initPlanPage() {
     if (name && categoryInput && (force || !categoryInput.value.trim())) categoryInput.value = name;
   }
 
+  function isUserProduct() {
+    const snapshot = state.planView && state.planView.account_config_snapshot;
+    if (snapshot && snapshot.publishing_model) return snapshot.publishing_model === "user_product";
+    return !!(state.targetAccount && state.targetAccount.check
+      && state.targetAccount.check.publishing_model === "user_product");
+  }
+
+  function usesSkuAttributes() {
+    return isUserProduct() || state.modeValue === "one_listing_with_variations";
+  }
+
   // ----- 第 1 步：目标 -----
   async function loadAccounts() {
     const payload = await apiFetch(CHANNEL_API.overview());
@@ -2851,6 +2872,12 @@ async function initPlanPage() {
     }
     state.targetAccount = state.accounts.find((a) => a.channel_account_key === accountKey) || null;
     state.targetAccountKey = accountKey;
+    if (isUserProduct()) {
+      state.modeValue = "one_listing_per_sku";
+      $("plan-mode-variations").checked = false;
+      $("plan-mode-per-sku").checked = true;
+    }
+    updateModeLockUI();
     state.accountData = requireObject(
       await apiFetch(CHANNEL_API.account(accountKey)), "账号数据",
     );
@@ -3022,7 +3049,7 @@ async function initPlanPage() {
     // MODEL 不再做“自动默认即视为已填”豁免：官方必填校验必须看到真实值，
     // 不得用占位绕过；合并 Listing 的商品编码由预填写入 attributes（真实值），
     // 独立 Listing 若官方必填则要求用户填写显式型号（或用商品库型号）。
-    const dims = state.modeValue === "one_listing_with_variations"
+    const dims = usesSkuAttributes()
       ? state.variationDims : [];
     return (state.categorySchema || [])
       .filter((attr) => attr.read_only !== true && attr.required
@@ -3035,7 +3062,7 @@ async function initPlanPage() {
   //: 未填/已清空 → 返回明确中文（不让保存/进入下一步，不留脏值）。
   function variationAttributeIssues() {
     const issues = [];
-    if (state.modeValue !== "one_listing_with_variations") return issues;
+    if (!usesSkuAttributes()) return issues;
     if (state.variationDims.indexOf("COLOR") !== -1) {
       const duplicate = duplicateColorSkus(state.variationAttributes, state.selected);
       if (duplicate.size) issues.push(`变体 COLOR 重复：${[...duplicate].join("、")} 必须填写可区分颜色`);
@@ -3062,7 +3089,7 @@ async function initPlanPage() {
         delete state.variationAttributes[sku];
         continue;
       }
-      const dims = new Set(state.modeValue === "one_listing_with_variations"
+      const dims = new Set(usesSkuAttributes()
         ? state.variationDims : []);
       for (const attr of Object.keys(row)) {
         const value = row[attr];
@@ -3222,6 +3249,7 @@ async function initPlanPage() {
     } finally {
       state.inFlight = false;
       setControlsBusy(false);
+      updateModeLockUI();
     }
   }
 
@@ -3290,6 +3318,7 @@ async function initPlanPage() {
         || (state.planView && state.planView.channel_account_key) || "",
       product_key: state.targetProductKey || (state.planView && state.planView.product_key) || "",
       source_revision_id: state.targetRevision || (state.planView && state.planView.source_revision_id) || "",
+      publishing_model: isUserProduct() ? "user_product" : null,
       listing_mode: state.modeValue || (state.planView && state.planView.listing_mode) || "",
       members: state.selected.map((m) => ({
         internal_sku: m.internal_sku,
@@ -3520,12 +3549,17 @@ async function initPlanPage() {
       plan = state.planView;
     }
     // 保存成功即成为既有草稿：组合方式锁定（服务端 PATCH 亦校验，防误改后清空变体值）。
-    if (plan && plan.plan_id) updateModeLockUI();
+    if (plan && plan.plan_id) {
+      state.modeValue = plan.listing_mode;
+      $("plan-mode-variations").checked = state.modeValue === "one_listing_with_variations";
+      $("plan-mode-per-sku").checked = state.modeValue === "one_listing_per_sku";
+      updateModeLockUI();
+    }
     return plan;
   }
 
   //: 确认/重提后追踪的 Job（页面内只轮询一次；刷新按钮供手动重查）
-  const jobTracker = { jobId: "", submissionId: "", timer: null, autoAttempts: 0 };
+  const jobTracker = { jobId: "", submissionId: "", timer: null, autoAttempts: 0, rows: [] };
 
   function stopJobPolling() {
     if (jobTracker.timer) {
@@ -3551,42 +3585,77 @@ async function initPlanPage() {
     statusNode.focus({ preventScroll: false });
   }
 
+  function renderTrackedJobs() {
+    const host = $("plan-job-list");
+    if (!host) return;
+    host.replaceChildren();
+    for (const row of jobTracker.rows) {
+      const line = jobStatusLine(row.job);
+      const sub = row.submission || {};
+      const accountKey = sub.channel_account_key || state.targetAccountKey;
+      const children = [
+        el("strong", { text: `${sub.internal_sku ? sub.internal_sku + " · " : ""}${line.text}` }),
+        el("p", { class: "mono", text: row.job.job_id }),
+        el("p", { class: "hint", text: row.error || line.help }),
+      ];
+      if (sub.listing_key) children.push(el("a", {
+        href: `/channel/listings/${encodeURIComponent(accountKey)}/${encodeURIComponent(sub.listing_key)}`,
+        text: "查看该项详情",
+      }));
+      host.append(el("div", { class: "submission-card" }, children));
+    }
+    const counts = jobTracker.rows.reduce((out, row) => {
+      out[row.job.status] = (out[row.job.status] || 0) + 1; return out;
+    }, {});
+    if (jobTracker.rows.length > 1) {
+      fillText("plan-job-status", `共 ${jobTracker.rows.length} 项：成功 ${counts.succeeded || 0}，失败 ${counts.failed || 0}，结果未知 ${counts.unknown || 0}，处理中 ${jobTracker.rows.filter((r) => !jobIsTerminal(r.job)).length}`);
+      fillText("plan-job-help", "同一计划的 SKU 按渠道接口逐项提交。成功项无需重发；失败项按各自详情处理；结果未知项先对账。系统不会自动重发。");
+    }
+  }
+
+  function jobIsTerminal(job) {
+    return ["succeeded", "failed", "unknown", "canceled"].includes(job.status);
+  }
+
   function refreshJobOnce() {
-    if (!isOpaqueToken(jobTracker.jobId)) return;
+    if (!jobTracker.rows.length) return;
     stopJobPolling();
     const tick = async () => {
-      try {
-        const payload = await apiFetch(CHANNEL_API.job(jobTracker.jobId));
-        const data = requireObject(payload, "任务状态");
-        const job = data.job || null;
-        if (!job) return;
-        const terminal = job.status === "succeeded" || job.status === "failed"
-          || job.status === "unknown" || job.status === "canceled";
-        showJobPanel(job, { submission_id: jobTracker.submissionId });
-        if (terminal) {
-          $("plan-job-refresh").hidden = false;
-          return;
+      await Promise.all(jobTracker.rows.map(async (row) => {
+        try {
+          const payload = await apiFetch(CHANNEL_API.job(row.job.job_id));
+          const data = requireObject(payload, "任务状态");
+          if (!data.job) throw new Error("任务状态缺失");
+          row.job = data.job;
+          row.error = "";
+        } catch {
+          row.error = "查询任务状态失败，可点击刷新重查。";
         }
-        // 自动轮询有上限；结束后保留手动刷新
-        if (jobTracker.autoAttempts > 0) {
-          jobTracker.autoAttempts -= 1;
-          jobTracker.timer = setTimeout(tick, 4000);
-        } else {
-          $("plan-job-refresh").hidden = false;
-        }
-      } catch {
-        fillText("plan-job-help", "查询任务状态失败：可点击「刷新任务状态」重试。");
-        $("plan-job-refresh").hidden = false;
-      }
+      }));
+      const first = jobTracker.rows[0];
+      showJobPanel(first.job, first.submission);
+      renderTrackedJobs();
+      const pending = jobTracker.rows.some((row) => row.error || !jobIsTerminal(row.job));
+      if (pending && jobTracker.autoAttempts > 0) {
+        jobTracker.autoAttempts -= 1;
+        jobTracker.timer = setTimeout(tick, 4000);
+      } else $("plan-job-refresh").hidden = false;
     };
     jobTracker.timer = setTimeout(tick, 1200);
   }
 
-  function trackJob(job, submission) {
+  function trackJob(job, submission, jobs = [], submissions = []) {
+    const list = jobs.length ? jobs : (job ? [job] : []);
+    jobTracker.rows = list.filter((item) => item && isOpaqueToken(item.job_id)).map((item) => ({
+      job: item,
+      submission: submissions.find((sub) => sub.submission_id === item.submission_id) || submission || {},
+      error: "",
+    }));
     jobTracker.submissionId = (submission && submission.submission_id) || "";
-    jobTracker.jobId = (job && job.job_id) || "";
+    jobTracker.jobId = (job && job.job_id) || (list[0] && list[0].job_id) || "";
     jobTracker.autoAttempts = 40;
     stopJobPolling();
+    renderTrackedJobs();
     if (isOpaqueToken(jobTracker.jobId)) refreshJobOnce();
   }
 
@@ -3634,7 +3703,10 @@ async function initPlanPage() {
       }
       // 确认后明确显示 Job 正在运行，避免用户误以为无响应
       showJobPanel(job, submission);
-      trackJob(job, submission);
+      trackJob(job, submission, data.jobs || [], (data.submissions || []).map((sub, index) => ({
+        ...sub, internal_sku: confirmedPlan && confirmedPlan.listing_mode === "one_listing_per_sku"
+          ? ((confirmedPlan.members[index] || {}).internal_sku || "") : "",
+      })));
       $("plan-job-refresh").hidden = false;
       // 发布控件已用完：隐藏保存/确认/准备并锁定向导导航，禁止二次确认。注意不能隐藏
       // #plan-wizard：Job 面板位于向导内部，隐藏向导会让 Job 被祖先 hidden 遮住；
@@ -3691,6 +3763,7 @@ async function initPlanPage() {
     } finally {
       state.inFlight = false;
       setControlsBusy(false);
+      updateModeLockUI();
       clearLiveStatus(live);
     }
   }
@@ -3731,6 +3804,7 @@ async function initPlanPage() {
     } finally {
       state.inFlight = false;
       setControlsBusy(false);
+      updateModeLockUI();
       clearLiveStatus(live);
     }
   }
@@ -3852,7 +3926,7 @@ async function initPlanPage() {
 
   //: 变体维度区域只属于 one_listing_with_variations，且以官方 Schema 已载入为前提。
   function variationAreaEnabled() {
-    return state.modeValue === "one_listing_with_variations"
+    return usesSkuAttributes()
       && Array.isArray(state.categorySchema) && state.categorySchema.length > 0;
   }
 
@@ -3883,10 +3957,10 @@ async function initPlanPage() {
       schema: state.categorySchema,
       existing: state.attributes,
       auto: Array.from(state.autoAttributes),
-      mode: state.modeValue,
+      mode: isUserProduct() ? "one_listing_with_variations" : state.modeValue,
       facts,
       productKey,
-      skip: state.modeValue === "one_listing_with_variations" ? state.variationDims : [],
+      skip: usesSkuAttributes() ? state.variationDims : [],
     });
     state.attributes = result.values;
     state.attributeSources = result.sources;
@@ -4330,6 +4404,7 @@ async function initPlanPage() {
   //: 组合方式切换（新建草稿阶段可切换；既有草稿/计划锁定不可切）。切换清理不再有效的
   //: 每 SKU 变体值并重绘内容区，保证不留隐藏脏值；不做任何猜测/代填。
   function onModeSelected(nextMode) {
+    if (isUserProduct()) nextMode = "one_listing_per_sku";
     if (nextMode === state.modeValue) return;
     const hadVariation = state.variationDims.length > 0
       || Object.keys(state.variationAttributes).length > 0;
@@ -4338,7 +4413,7 @@ async function initPlanPage() {
     const modePerSku = $("plan-mode-per-sku");
     if (modeVariations) modeVariations.checked = nextMode === "one_listing_with_variations";
     if (modePerSku) modePerSku.checked = nextMode === "one_listing_per_sku";
-    if (nextMode === "one_listing_per_sku") {
+    if (nextMode === "one_listing_per_sku" && !isUserProduct()) {
       // one_listing_per_sku 不使用每 SKU 变体组合（商品级属性语义保持）：清空并明示。
       state.variationDims = [];
       state.variationAttributes = {};
@@ -4384,7 +4459,7 @@ async function initPlanPage() {
       return { source, single: frozen, bySku };
     }
     const plan = channelModelPlan({
-      mode: state.modeValue,
+      mode: isUserProduct() ? "one_listing_with_variations" : state.modeValue,
       productKey: state.targetProductKey || (state.planView && state.planView.product_key) || "",
       members,
       facts: productFactsOf(state.workspace),
@@ -4414,13 +4489,21 @@ async function initPlanPage() {
 
   //: 组合方式单选锁定提示（既有草稿/计划创建后不可改组合方式；新建保持可切换）。
   function updateModeLockUI() {
-    const locked = !!state.planView;
+    const locked = !!state.planView || isUserProduct();
     const modeVariations = $("plan-mode-variations");
     const modePerSku = $("plan-mode-per-sku");
     if (modeVariations) modeVariations.disabled = locked;
     if (modePerSku) modePerSku.disabled = locked;
+    fillText("plan-per-sku-label", isUserProduct() ? "同一商品系列 · 变体平铺" : "每个 SKU 独立 Listing");
+    fillText("plan-per-sku-desc", isUserProduct()
+      ? "各 Style 的 SKU 平铺为系列变体；系统按新版接口逐项提交，并检查归组属性一致性。"
+      : "所选每个 SKU 分别生成一个 Listing；属性按商品级填写。");
     const note = $("plan-mode-note");
     if (!note) return;
+    if (isUserProduct()) {
+      note.textContent = "该账号使用美客多新版变体模型。下方标题作为共同系列名称，各 SKU 的变体属性单独填写；提交前检查父级属性一致性。最终归组以渠道返回的 family 为准。";
+      return;
+    }
     const base = locked
       ? "该草稿/计划的组合方式已锁定（创建后不可修改，后端同样校验）。"
       : "每 SKU 变体属性值只在“一个 Listing 含全部所选变体”下使用；变体维度只来自官方 allow_variations 属性。";
@@ -4464,7 +4547,7 @@ async function initPlanPage() {
       const data = requireObject(payload, "类目属性");
       state.categorySchema = Array.isArray(data.attributes) ? data.attributes : [];
       state.loadedCategoryId = candidate.category_id;
-      if (!state.planView && state.modeValue === "one_listing_with_variations") {
+      if (!state.planView && usesSkuAttributes()) {
         state.variationDims = state.categorySchema.filter((attr) => attr.read_only !== true && attr.allow_variations === true)
           .map((attr) => attr.attribute_id);
         if (state.options.length > 0) {
@@ -4637,7 +4720,7 @@ async function initPlanPage() {
     // S7-01x：以服务端为权威恢复每 SKU 变体属性组合（不自动选择维度、不做任何猜测）。
     const memberSkus = state.selected.map((m) => m.internal_sku);
     const loadedVariation = variationAttrsOf(plan.content && plan.content.variation_attributes);
-    if (state.modeValue === "one_listing_with_variations") {
+    if (usesSkuAttributes()) {
       state.variationDims = variationDimsUnion(loadedVariation, memberSkus);
       state.variationAttributes = {};
       state.variationAttributeSources = {};

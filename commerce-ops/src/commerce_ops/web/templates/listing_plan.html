@@ -145,8 +145,8 @@
             <label class="radio-card">
               <input type="radio" name="plan_mode" id="plan-mode-per-sku"
                      value="one_listing_per_sku" />
-              <span class="radio-label">每个 SKU 独立 Listing</span>
-              <span class="radio-desc muted">所选每个 SKU 分别生成一个 Listing；属性按商品级填写。</span>
+              <span class="radio-label" id="plan-per-sku-label">每个 SKU 独立 Listing</span>
+              <span class="radio-desc muted" id="plan-per-sku-desc">所选每个 SKU 分别生成一个 Listing；属性按商品级填写。</span>
             </label>
           </fieldset>
           <p id="plan-mode-note" class="hint muted"></p>
@@ -317,6 +317,7 @@
             <div class="meta-cell"><dt>提交 Submission</dt><dd id="plan-job-submission" class="mono">—</dd></div>
             <div class="meta-cell"><dt>更新时间</dt><dd id="plan-job-updated">—</dd></div>
           </dl>
+          <div id="plan-job-list"></div>
           <p id="plan-job-help" class="hint muted"></p>
           <div class="button-row">
             <button id="plan-job-refresh" class="button button-ghost" type="button">刷新任务状态</button>
