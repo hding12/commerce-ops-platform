@@ -53,6 +53,8 @@ from ..contracts import (
     RevisionMetadata,
     RevisionMetadataRepository,
 )
+from ..media.hero import HeroVersion, HeroVersionStatus
+from ..product.hero import HeroVersionBinding
 from ..contracts._tokens import clean_required_token
 
 __all__ = [
@@ -64,6 +66,7 @@ __all__ = [
     "ProductCatalogQueryService",
     "ProductCatalogRepository",
     "ProductRevisionReader",
+    "CatalogHeroVersionRepository",
 ]
 
 
@@ -195,6 +198,14 @@ class ProductCatalogRepository(Protocol):
 
     def list_active_revisions(self) -> Sequence[RevisionMetadata]:
         """返回每个商品的活动 Revision 元数据（``product_key`` 升序）。"""
+        ...
+
+
+@runtime_checkable
+class CatalogHeroVersionRepository(Protocol):
+    """目录缩略图的可选 Hero 只读 Port；只返回版本快照和绑定引用。"""
+
+    def list(self, product_key: str) -> Sequence[object]:
         ...
 
 
@@ -548,15 +559,19 @@ class ProductCatalogQueryService:
     ``CommerceOpsError``。
     """
 
-    __slots__ = ("_metadata", "_catalog", "_products")
+    __slots__ = ("_metadata", "_catalog", "_products", "_hero_versions")
 
-    def __init__(self, *, metadata: object, catalog: object, products: object) -> None:
+    def __init__(self, *, metadata: object, catalog: object, products: object,
+                 hero_versions: object | None = None) -> None:
         _require_dependency(metadata, RevisionMetadataRepository, "metadata")
         _require_dependency(catalog, ProductCatalogRepository, "catalog")
         _require_dependency(products, ProductRevisionReader, "products")
+        if hero_versions is not None:
+            _require_dependency(hero_versions, CatalogHeroVersionRepository, "hero_versions")
         self._metadata = metadata
         self._catalog = catalog
         self._products = products
+        self._hero_versions = hero_versions
 
     # ------------------------------------------------------------ 查询入口
 
@@ -684,7 +699,7 @@ class ProductCatalogQueryService:
                 style_count=len(styles),
                 variant_count=sum(style.variant_count for style in styles),
                 active_variant_count=sum(style.active_variant_count for style in styles),
-                thumbnail_sha256=_select_thumbnail(product),
+                thumbnail_sha256=self._select_thumbnail(product, metadata.product_key),
             )
         except InvalidArgumentError as exc:
             raise _state(
@@ -711,7 +726,7 @@ class ProductCatalogQueryService:
                 style_count=len(styles),
                 variant_count=sum(style.variant_count for style in styles),
                 active_variant_count=sum(style.active_variant_count for style in styles),
-                thumbnail_sha256=_select_thumbnail(product),
+                thumbnail_sha256=self._select_thumbnail(product, metadata.product_key),
                 styles=styles,
             )
         except InvalidArgumentError as exc:
@@ -721,6 +736,40 @@ class ProductCatalogQueryService:
                 _MSG_VIEW_INVALID,
                 product_key=metadata.product_key,
             ) from exc
+
+    def _select_thumbnail(self, product: Product, product_key: str) -> str | None:
+        """detail media 优先；无 detail 时从 READY Hero 当前活动绑定回退。"""
+        direct = _select_thumbnail(product)
+        if direct is not None or self._hero_versions is None:
+            return direct
+        versions = self._call(self._hero_versions.list, product_key, field="hero_versions")
+        if not isinstance(versions, Sequence) or isinstance(versions, (str, bytes)):
+            raise _state("hero_versions", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
+        active_ids = tuple(
+            variant.variant_id
+            for style in product.styles if style.status is ItemStatus.ACTIVE
+            for variant in style.variants if variant.status is ItemStatus.ACTIVE
+        )
+        order = {variant_id: index for index, variant_id in enumerate(active_ids)}
+        for version in versions:
+            if not isinstance(version, HeroVersion):
+                raise _state("hero_versions", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
+            if version.product_key != product_key:
+                raise _state("hero_versions", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
+            if any(not isinstance(binding, HeroVersionBinding) for binding in version.bindings):
+                raise _state("hero_versions", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
+        ready = [version for version in versions if version.status is HeroVersionStatus.READY]
+        ready.sort(key=lambda item: (getattr(item, "created_at", None),
+                                     getattr(item, "hero_version_id", "")))
+        for version in ready:
+            candidates = [binding for binding in getattr(version, "bindings", ())
+                          if getattr(binding, "variant_id", None) in order]
+            candidates.sort(key=lambda binding: order[binding.variant_id])
+            if candidates:
+                sha256 = getattr(candidates[0], "sha256", None)
+                if isinstance(sha256, str) and _SHA256_RE.fullmatch(sha256):
+                    return sha256
+        return None
 
     @staticmethod
     def _build_style(style: object) -> CatalogStyleView:

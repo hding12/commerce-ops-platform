@@ -316,6 +316,14 @@ export function productTypeCandidateText(candidate, label) {
   return key;
 }
 
+export function productTypeConfidenceText(value) {
+  return ({ high: "高", medium: "中", low: "低" })[value] || "未提供";
+}
+
+export function productTypeMatchStatusText(value) {
+  return ({ matched: "已匹配", manual: "人工确认", unknown: "未知", ambiguous: "存在歧义" })[value] || "未提供";
+}
+
 //: D1 file_ref 冻结为 file-N（1-based，服务端按请求顺序生成）。
 export function fileRefIndex(fileRef) {
   if (typeof fileRef !== "string") return null;
@@ -1912,10 +1920,17 @@ function initSessionPage() {
       prop.product_type_candidate, prop.product_type_candidate_label_es);
     if (candidateText) {
       ptypeRow.append(el("p", { class: "field-explain" }, [
-        el("span", { class: "muted", text: "VLM 初始品类候选（通用兼容适配器，只读）：" }),
+        el("span", { class: "muted", text: "VLM 识别品类（候选参考）：" }),
         el("strong", { text: candidateText }),
       ]));
     }
+    const confidence = productTypeConfidenceText(prop.product_type_confidence);
+    const reason = typeof prop.product_type_reason === "string" ? prop.product_type_reason.trim() : "";
+    const matchStatus = productTypeMatchStatusText(prop.product_type_match_status);
+    ptypeRow.append(el("p", { class: "field-explain product-type-assessment" }, [
+      el("span", { class: "muted", text: `VLM 置信度：${confidence} · 匹配状态：${matchStatus}` }),
+      reason ? el("span", { class: "muted", text: ` · 理由：${reason}` }) : null,
+    ]));
     if (canWrite) {
       const apply = el("button", { class: "button button-ghost write-action", type: "button", text: "应用类型" });
       apply.addEventListener("click", () => {

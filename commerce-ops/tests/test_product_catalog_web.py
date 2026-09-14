@@ -56,6 +56,8 @@ from commerce_ops.application.product.catalog import (
     ProductCatalogQueryService,
     ProductCatalogRepository,
 )
+from commerce_ops.application.media.hero import HeroVersion, HeroVersionStatus
+from commerce_ops.application.product.hero import HeroVersionBinding
 from commerce_ops.cli import bootstrap as bootstrap
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.infrastructure.sqlite import SQLiteProductCatalogRepository
@@ -316,6 +318,54 @@ def test_query_service_projects_active_revision_and_v2_formal_text_name(tmp_path
     assert [v.variant_key for v in detail.styles[0].variants] == ["NEGRO-42", "ROJO-42"]
     assert detail.styles[0].active_variant_count == 2
     assert detail.to_public()["styles"][0]["variants"][0]["thumbnail_sha256"] == _SHA_A
+
+
+class _HeroCatalogRepo:
+    def __init__(self, versions):
+        self.versions = tuple(versions)
+
+    def list(self, product_key: str):
+        return self.versions
+
+
+def _hero_version(product_key: str, *, variant_id: str, sha: str, status=HeroVersionStatus.READY):
+    return HeroVersion(
+        hero_version_id=f"hero-{product_key}", product_key=product_key,
+        version_name="主图版本", created_by="test", created_at=_T0,
+        status=status,
+        bindings=(HeroVersionBinding(variant_id=variant_id, sha256=sha),),
+    )
+
+
+def test_query_service_hero_thumbnail_fallback_requires_ready_same_product(tmp_path) -> None:
+    runtime = _seeded_runtime(tmp_path)
+    seeder = _RevisionSeeder(runtime)
+    product = _product("hero-0001", "Hero fallback", styles=[_default_style(
+        variants=[Variant("v-active", "NEGRO-M", dimensions=VariantDims(color="negro", size="m"))]
+    )])
+    seeder.seed(product, revision_id="rev-hero", revision_number=1, mutation_id="mut-hero")
+    service = ProductCatalogQueryService(
+        metadata=runtime.revision_metadata_repository, catalog=runtime.product_catalog_repository,
+        products=ProductCoreRevisionAdapter(runtime.revision_files),
+        hero_versions=_HeroCatalogRepo([_hero_version("hero-0001", variant_id="v-active", sha=_SHA_C)]),
+    )
+    assert service.get_product("hero-0001", _read_context()).thumbnail_sha256 == _SHA_C
+
+    no_ready = ProductCatalogQueryService(
+        metadata=runtime.revision_metadata_repository, catalog=runtime.product_catalog_repository,
+        products=ProductCoreRevisionAdapter(runtime.revision_files),
+        hero_versions=_HeroCatalogRepo([_hero_version("hero-0001", variant_id="v-active", sha=_SHA_C,
+                                                       status=HeroVersionStatus.ARCHIVED)]),
+    )
+    assert no_ready.get_product("hero-0001", _read_context()).thumbnail_sha256 is None
+
+    foreign = ProductCatalogQueryService(
+        metadata=runtime.revision_metadata_repository, catalog=runtime.product_catalog_repository,
+        products=ProductCoreRevisionAdapter(runtime.revision_files),
+        hero_versions=_HeroCatalogRepo([_hero_version("other-product", variant_id="v-active", sha=_SHA_C)]),
+    )
+    with pytest.raises(InvalidStateError):
+        foreign.get_product("hero-0001", _read_context())
 
 
 def test_query_service_derives_active_variant_counts_with_archived_style(tmp_path) -> None:

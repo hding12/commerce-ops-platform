@@ -28,14 +28,18 @@
         <article class="product-card">
           <a class="product-cover" href="{{ item.detail_url }}" aria-label="打开商品：{{ item.name }}">
             {% if item.thumbnail_url %}
-              <img src="{{ item.thumbnail_url }}" alt="{{ item.name }}" loading="lazy"
-                   onerror="this.hidden=true;this.parentElement.classList.add('is-empty')" />
+              <img src="{{ item.thumbnail_url }}" data-src="{{ item.thumbnail_url }}" alt="{{ item.name }}" loading="lazy"
+                   onload="this.parentElement.classList.remove('is-error')"
+                   onerror="this.hidden=true;this.parentElement.classList.add('is-error');this.nextElementSibling.hidden=false" />
+              <span class="cover-failure" hidden role="status">图片加载失败
+                <button type="button" class="cover-retry" onclick="event.preventDefault();event.stopPropagation();const i=this.closest('.product-cover').querySelector('img');i.hidden=false;this.parentElement.hidden=true;i.src=i.dataset.src+(i.dataset.src.includes('?')?'&':'?')+'retry='+Date.now()">手动重试</button>
+              </span>
             {% else %}
               <span class="cover-placeholder" role="img" aria-label="无可用缩略图">无图</span>
             {% endif %}
           </a>
           <div class="product-card-body">
-            <p class="product-type">{{ item.product_type_key or "未分类" }}</p>
+            <p class="product-type">{{ item.product_type_label }}</p>
             <h2 class="product-name">
               <a href="{{ item.detail_url }}">{{ item.name }}</a>
             </h2>

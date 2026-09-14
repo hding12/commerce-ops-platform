@@ -771,7 +771,7 @@ def test_intake_js_product_type_candidate_not_applyable_source() -> None:
     start = js.index("function renderContentPanel(")
     seg = js[start: js.index("function dimensionTags(", start)]
     # 只读行文案与渲染（对所有角色可见，位于 canWrite 分支之前）
-    assert "VLM 初始品类候选（通用兼容适配器，只读）：" in seg
+    assert "VLM 识别品类（候选参考）：" in seg
     assert "productTypeCandidateText(\n      prop.product_type_candidate, prop.product_type_candidate_label_es)" in seg
     assert seg.index("VLM 初始品类候选") < seg.index("if (canWrite) {")
     # 候选不得进入 select 选项，也不得作为 switch_product_type 的可提交值

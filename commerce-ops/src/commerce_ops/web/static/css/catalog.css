@@ -91,6 +91,24 @@
   font-size: 0.82em;
 }
 .cover-placeholder { color: var(--muted); font-size: 0.9em; }
+.cover-failure {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  color: var(--err);
+  font-size: 0.82em;
+}
+.cover-retry {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 3px 8px;
+  cursor: pointer;
+  font-size: 0.95em;
+}
+.cover-retry:hover, .cover-retry:focus-visible { border-color: var(--primary); }
 .product-card-body {
   display: flex;
   flex-direction: column;

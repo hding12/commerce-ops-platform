@@ -85,6 +85,14 @@ ITEM_STATUS_ZH: dict[str, str] = {
 #: 无法识别的状态 token 统一前缀（不静默吞掉未知状态）。
 UNKNOWN_STATUS_TEXT: Final[str] = "未知状态"
 
+# 商品目录只显示受控的人类可读类型名；未知 key 明确落到“未分类”，避免把
+# AI/兼容占位 token 当成正式商品类型暴露给运营人员。Application 投影若已带
+# label_es/label_zh/product_type_label，优先使用其正式标签。
+PRODUCT_TYPE_LABELS: Final[dict[str, str]] = {
+    "alfombras": "地垫 / ALFOMBRA LIMPIA PIE",
+    "ai-unclassified": "未分类",
+}
+
 #: 商品详情页图片导航的**固定顺序**与中文标签（主图版本 → 详情图 → 素材库）。
 #: 与 static/js/product_detail.js 的 ``IMAGE_NAV_ORDER`` / ``IMAGE_NAV_LABELS`` 一致。
 IMAGE_NAV_ORDER: Final[tuple[str, ...]] = ("hero", "detail", "gallery")
@@ -151,10 +159,19 @@ def _summary_view(item: Mapping[str, Any], *, targets: Mapping[str, str | None])
     """
     product_key = item["product_key"]
     media_url = targets["nav_media_gallery_url"]
+    type_key = item.get("product_type_key")
+    type_label = (
+        item.get("product_type_label")
+        or item.get("label_es")
+        or item.get("product_type_label_es")
+        or (PRODUCT_TYPE_LABELS.get(type_key) if isinstance(type_key, str) else None)
+        or (f"未知类型（{type_key}）" if isinstance(type_key, str) and type_key else "未分类")
+    )
     return {
         "product_key": product_key,
         "name": item["name"],
-        "product_type_key": item["product_type_key"],
+        "product_type_key": type_key,
+        "product_type_label": type_label,
         "status": item["status"],
         "status_label": _status_label(item["status"], PRODUCT_STATUS_ZH),
         "revision_id": item["revision_id"],
@@ -169,6 +186,7 @@ def _summary_view(item: Mapping[str, Any], *, targets: Mapping[str, str | None])
             item["thumbnail_sha256"],
             media_available=media_url is not None,
         ),
+        "thumbnail_state": "available" if item.get("thumbnail_sha256") else "missing",
         "media_url": media_url,
         "media_detail_url": targets["nav_media_detail_url"],
         "media_hero_url": targets["nav_media_hero_url"],
