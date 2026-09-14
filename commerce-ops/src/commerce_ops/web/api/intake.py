@@ -903,6 +903,15 @@ def _proposal_to_public(proposal: ProposalDraft | None) -> dict[str, Any] | None
         "product_type_candidate": proposal.product_type_candidate,
         "product_type_candidate_label_es":
             proposal.product_type_candidate_label_es,
+        "product_type_confidence": (
+            proposal.product_type_confidence.value
+            if proposal.product_type_confidence is not None else None
+        ),
+        "product_type_reason": proposal.product_type_reason,
+        "product_type_match_status": (
+            proposal.product_type_match_status.value
+            if proposal.product_type_match_status is not None else None
+        ),
         "product_key_candidate": proposal.product_key_candidate,
         "name_es": proposal.name_es,
         "initial_hero_version_name": proposal.initial_hero_version_name,

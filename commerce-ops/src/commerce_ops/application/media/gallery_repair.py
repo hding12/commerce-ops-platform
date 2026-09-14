@@ -22,7 +22,8 @@ from commerce_ops.application.media.gallery_service import (
     GalleryRegistrationRequest,
     GalleryRegistrationResult,
 )
-from commerce_ops.application.media.hero import HeroVersion, HeroVersionRepository
+from commerce_ops.application.media.hero import HeroVersion
+from commerce_ops.application.media.repository import HeroVersionRepository
 from commerce_ops.application.product.gallery import GalleryAssetFact
 
 GALLERY_REGISTER_OPERATION = "media.gallery.register"
@@ -219,6 +220,7 @@ class GalleryRepairService:
     ) -> GalleryRepairPreview:
         product_key = clean_required_token(product_key, field="product_key")
         mutation_id = clean_required_token(mutation_id, field="mutation_id")
+        expected_revision_id = clean_required_token(expected_revision_id, field="expected_revision_id")
         if context.idempotency_key is None:
             raise InvalidArgumentError(
                 "gallery repair requires an idempotency key",

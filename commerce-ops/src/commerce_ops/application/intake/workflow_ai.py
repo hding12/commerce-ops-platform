@@ -771,8 +771,8 @@ class IntakeAiWorkflowService:
                 details={"reason": "stale_ai_run_result"},
             )
         timeout = _normalize_timeout(timeout_seconds)
-        # 无论文本/单图/多图：恰调用一次 Provider；全部媒体保持输入顺序在同一次
-        # 请求内发送（超限媒体由 Provider 在传输层内存压缩，不落盘、不改写输入）。
+        # 全部媒体保持输入顺序；命中不同 schema 的正式类型时，最多追加一次
+        # 目标类型生成，仍受同一 active run 与最终 CAS 保护。
         result = self._ai_service.run(request, timeout_seconds=timeout)
 
         finished_at = self._resolve_at(at)
@@ -818,6 +818,7 @@ class IntakeAiWorkflowService:
                         target_result = self._ai_service.run(
                             target_request, timeout_seconds=timeout)
                         result = target_result
+                        finished_at = self._resolve_at(at)
                         if target_result.status is not AiRunStatus.SUCCESS:
                             draft = None
                         else:

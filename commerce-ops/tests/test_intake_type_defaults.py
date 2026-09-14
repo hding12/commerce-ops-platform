@@ -252,3 +252,38 @@ def test_second_generation_failure_keeps_previous_review_draft() -> None:
     assert done.status is IntakeSessionStatus.REVIEW
     assert done.proposal is not None and done.proposal.product_type_key == "alfombras"
     assert len(second_provider.calls) == 2
+
+
+def test_second_generation_refreshes_completion_time() -> None:
+    from datetime import timedelta
+    provider = _Provider([_proposal(candidate="leggings"), _proposal(target=True)])
+    resolver, settings = _resolver()
+    repo, workflow, running, profile = _started(provider, resolver)
+    times = iter((T0 + timedelta(seconds=1), T0 + timedelta(seconds=2)))
+    workflow._clock = lambda: next(times)
+    done = workflow.complete(
+        session_id=running.session_id, expected_version=running.version,
+        context=_context(), request=_request(profile),
+        product_type_key=PENDING_PRODUCT_TYPE_KEY,
+        adapter_version=settings.adapter_version_for(PENDING_PRODUCT_TYPE_KEY))
+    assert done.updated_at == T0 + timedelta(seconds=2)
+
+
+def test_cancel_during_second_call_cannot_overwrite_cancelled_session() -> None:
+    provider = _Provider([_proposal(candidate="leggings"), _proposal(target=True)])
+    resolver, settings = _resolver()
+    repo, workflow, running, profile = _started(provider, resolver)
+    original_complete = provider.complete
+    def complete(request, *, timeout_seconds):
+        result = original_complete(request, timeout_seconds=timeout_seconds)
+        if len(provider.calls) == 2:
+            workflow.cancel(session_id=running.session_id, expected_version=running.version,
+                            context=_context(), run_id=running.ai_run_id, at=T0)
+        return result
+    provider.complete = complete
+    with pytest.raises(ConflictError):
+        workflow.complete(session_id=running.session_id, expected_version=running.version,
+            context=_context(), request=_request(profile), product_type_key=PENDING_PRODUCT_TYPE_KEY,
+            adapter_version=settings.adapter_version_for(PENDING_PRODUCT_TYPE_KEY), at=T0)
+    assert repo.value.status is not IntakeSessionStatus.AI_RUNNING
+    assert repo.value.proposal is None

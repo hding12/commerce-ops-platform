@@ -964,6 +964,28 @@ def test_review_projection_is_complete_and_sanitized() -> None:
             assert marker not in resp.text
 
 
+def test_type_assessment_survives_public_review_projection() -> None:
+    from dataclasses import replace
+    proposal = replace(
+        _mapped_proposal(), product_type_key="alfombras",
+        product_type_candidate="alfombra", product_type_confidence="high",
+        product_type_reason="图片显示地垫", product_type_match_status="matched",
+    )
+    services = Services()
+    services.repo.create(_review_session(proposal=proposal))
+    services.media.register(SID, _session_assets())
+    with _client(_build(services), "alice") as client:
+        for _ in range(2):
+            response = client.get(f"/api/v1/intake/sessions/{SID}")
+            assert response.status_code == 200
+            result = response.json()["data"]["proposal"]
+            assert result["product_type_key"] == "alfombras"
+            assert result["product_type_candidate"] == "alfombra"
+            assert result["product_type_confidence"] == "high"
+            assert result["product_type_reason"] == "图片显示地垫"
+            assert result["product_type_match_status"] == "matched"
+
+
 def test_missing_session_is_404() -> None:
     app = _build(Services())
     with _client(app, "alice") as client:

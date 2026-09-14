@@ -124,7 +124,7 @@
   font-size: 0.88em;
   line-height: 1.45;
 }
-.image-validation-summary[hidden] { display: none; }
+.image-validation-summary[hidden], .alert[hidden] { display: none; }
 .image-validation-summary::before {
   display: inline-flex;
   align-items: center;
