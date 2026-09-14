@@ -40,6 +40,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Callable
 
@@ -77,8 +78,10 @@ from .contracts import (
     ProposalDimension,
     ProposalDraft,
     ProposalField,
+    ProductTypeMatchStatus,
     collapse_ai_singleton_styles,
 )
+from .category_catalog import resolve_product_type_candidate
 
 #: ``AiService.run`` 的默认基础超时（秒）；视觉媒体的追加预算由编排层按数量计算。
 DEFAULT_TIMEOUT_SECONDS = 60.0
@@ -170,6 +173,8 @@ INTAKE_PROPOSAL_SCHEMA: dict[str, Any] = {
         "product_key_candidate": {"type": "string"},
         "product_type_candidate": {"type": "string"},
         "product_type_candidate_label_es": {"type": "string"},
+        "product_type_confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        "product_type_reason": {"type": "string"},
         "initial_hero_version_name": {"type": "string"},
         "product_fields": {"type": "array", "items": _FIELD_AI_SCHEMA},
         "styles": {"type": "array", "items": _STYLE_AI_SCHEMA},
@@ -224,6 +229,8 @@ _PROPOSAL_AI_KEYS = frozenset(
         "product_key_candidate",
         "product_type_candidate",
         "product_type_candidate_label_es",
+        "product_type_confidence",
+        "product_type_reason",
         "initial_hero_version_name",
         "product_fields",
         "styles",
@@ -433,6 +440,8 @@ def map_ai_proposal(
     # 已登记类型由用户选择的正式类型控制，候选可选参考。
     candidate = obj.get("product_type_candidate")
     candidate_label = obj.get("product_type_candidate_label_es")
+    candidate_confidence = obj.get("product_type_confidence")
+    candidate_reason = obj.get("product_type_reason")
     if isinstance(product_type_key, str) \
             and product_type_key.strip() == PENDING_PRODUCT_TYPE_KEY \
             and candidate is None:
@@ -448,6 +457,8 @@ def map_ai_proposal(
         adapter_version=adapter_version,
         product_type_candidate=candidate,
         product_type_candidate_label_es=candidate_label,
+        product_type_confidence=candidate_confidence,
+        product_type_reason=candidate_reason,
         product_key_candidate=product_key_candidate,
         name_es=name_es,
         initial_hero_version_name=initial_hero,
@@ -462,6 +473,54 @@ def map_ai_proposal(
     # 在审核稿落盘前就归一为一个 Style + 多个 Variant；旧会话在 Apply
     # 编译阶段走同一纯规则，因此不会要求用户重复运行 AI。
     return collapse_ai_singleton_styles(proposal)
+
+
+def resolve_vlm_product_type(
+    proposal: ProposalDraft,
+    product_type_resolver: object = None,
+) -> ProposalDraft:
+    """将待分类 Proposal 的候选解析为受控类型身份。
+
+    该步骤只处理 ``ai-unclassified``。任何显式用户类型都保持原 key 与
+    adapter_version，避免后续 VLM 输出覆盖人工选择；候选仍作为参考保留。
+    未知/歧义候选继续使用 pending 身份，交由后续人工/类型修正流程处理。
+    """
+    if proposal.product_type_key != PENDING_PRODUCT_TYPE_KEY:
+        return replace(
+            proposal,
+            product_type_match_status=ProductTypeMatchStatus.MANUAL,
+        )
+    if product_type_resolver is None:
+        return proposal
+    match = resolve_product_type_candidate(proposal.product_type_candidate)
+    if match.key is None:
+        return replace(
+            proposal,
+            product_type_match_status=match.status,
+        )
+    resolver_method = getattr(product_type_resolver, "resolve_product_type_candidate", None)
+    if not callable(resolver_method):
+        return proposal
+    resolved = resolver_method(match.key)
+    if resolved is None:
+        return replace(
+            proposal,
+            product_type_match_status=ProductTypeMatchStatus.UNKNOWN,
+        )
+    if not isinstance(resolved, tuple) or len(resolved) != 2:
+        return proposal
+    resolved_key, resolved_version = resolved
+    if not isinstance(resolved_key, str) or not isinstance(resolved_version, str):
+        return proposal
+    return replace(
+        proposal,
+        product_type_key=resolved_key,
+        adapter_version=resolved_version,
+        product_type_candidate_label_es=(
+            proposal.product_type_candidate_label_es or match.label_es
+        ),
+        product_type_match_status=ProductTypeMatchStatus.MATCHED,
+    )
 
 
 def missing_media_bindings(
@@ -554,7 +613,7 @@ class IntakeAiWorkflowService:
     （repr 恒 ``<redacted>``，不携带公开正文/媒体 bytes；模型 raw_text 只进审计）。
     """
 
-    __slots__ = ("_sessions", "_ai_service", "_clock")
+    __slots__ = ("_sessions", "_ai_service", "_clock", "_product_type_defaults")
 
     def __init__(
         self,
@@ -562,6 +621,7 @@ class IntakeAiWorkflowService:
         sessions: IntakeSessionRepository,
         ai_service: object,
         clock: Callable[[], datetime] | None = None,
+        product_type_defaults: object = None,
     ) -> None:
         if sessions is None or not isinstance(sessions, IntakeSessionRepository):
             raise InvalidArgumentError(
@@ -581,6 +641,7 @@ class IntakeAiWorkflowService:
         self._sessions = sessions
         self._ai_service: AiService = ai_service
         self._clock = clock
+        self._product_type_defaults = product_type_defaults
 
     # -- helpers -----------------------------------------------------------
 
@@ -725,9 +786,72 @@ class IntakeAiWorkflowService:
                     adapter_version=adapter_version,
                     generated_at=result.finished_at,
                 )
+                product_type_resolver = self._product_type_defaults
+                draft = resolve_vlm_product_type(draft, product_type_resolver)
+                # 候选命中后，只有目标 Definition 与通用稿字段兼容时才直接
+                # 转移身份；不兼容时以同一 active run 生成一次目标稿，严禁
+                # 再次分类或无限重试。Resolver 负责提供目标 schema/context。
+                compatible = getattr(
+                    product_type_resolver, "proposal_is_compatible", None)
+                build_target_request = getattr(
+                    product_type_resolver, "build_target_request", None)
+                if (
+                    draft is not None
+                    and draft.product_type_match_status is ProductTypeMatchStatus.MATCHED
+                    and callable(compatible)
+                    and callable(build_target_request)
+                    and not compatible(
+                        draft, draft.product_type_key, draft.adapter_version)
+                ):
+                    original_candidate = draft.product_type_candidate
+                    original_candidate_label = draft.product_type_candidate_label_es
+                    original_confidence = draft.product_type_confidence
+                    original_reason = draft.product_type_reason
+                    current = self._sessions.get(session.session_id)
+                    if current is None:
+                        draft = None
+                    else:
+                        _require_version(current, expected)
+                        self._require_run_active(current, run_id=run_id)
+                        target_request = build_target_request(
+                            request, draft.product_type_key, draft.adapter_version)
+                        target_result = self._ai_service.run(
+                            target_request, timeout_seconds=timeout)
+                        result = target_result
+                        if target_result.status is not AiRunStatus.SUCCESS:
+                            draft = None
+                        else:
+                            draft = map_ai_proposal(
+                                target_result.proposal,
+                                ai_run_id=run_id,
+                                product_type_key=draft.product_type_key,
+                                adapter_version=draft.adapter_version,
+                                generated_at=target_result.finished_at,
+                            )
+                            draft = replace(
+                                draft,
+                                product_type_candidate=original_candidate,
+                                product_type_candidate_label_es=(
+                                    original_candidate_label
+                                    or draft.product_type_candidate_label_es
+                                ),
+                                product_type_confidence=original_confidence,
+                                product_type_reason=original_reason,
+                                product_type_match_status=ProductTypeMatchStatus.MATCHED,
+                            )
+                            validate_target = getattr(
+                                product_type_resolver,
+                                "validate_target_proposal",
+                                None,
+                            )
+                            if callable(validate_target):
+                                findings = validate_target(draft)
+                                if findings.errors:
+                                    draft = None
                 # 媒体完整性门禁：输入 media_id 必须被绑定到 hero/detail 或显式列入
                 # unused；否则按 mapping failure 拒绝，不允许媒体静默丢失。
-                if missing_media_bindings(draft, (m.media_id for m in request.media)):
+                if draft is not None and missing_media_bindings(
+                    draft, (m.media_id for m in request.media)):
                     draft = None
             except InvalidArgumentError:
                 draft = None
@@ -844,6 +968,7 @@ __all__ = [
     "REASON_MAPPING_FAILED",
     "profile_summary_text",
     "map_ai_proposal",
+    "resolve_vlm_product_type",
     "missing_media_bindings",
     "IntakeAiWorkflowService",
 ]

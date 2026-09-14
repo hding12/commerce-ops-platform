@@ -371,15 +371,18 @@ def build_intake_api_services(
         sessions=sessions,
         validator=IntakeProposalValidationAdapter(product_types=product_types),
     )
+    generation_config = ConfiguredIntakeGenerationResolver(
+        generation_settings, product_types=product_types)
     ai_workflow = IntakeAiWorkflowService(
         sessions=sessions,
         ai_service=ai_service,
         clock=resolved_clock.now,
+        product_type_defaults=generation_config,
     )
     generation_start = StartGenerationService(
         sessions=sessions,
         input=ai_input,
-        config=ConfiguredIntakeGenerationResolver(generation_settings),
+        config=generation_config,
         workflow=ai_workflow,
     )
     generation_complete = CompleteGenerationService(workflow=ai_workflow)

@@ -514,6 +514,15 @@ class Confidence(StrEnum):
     LOW = "low"
 
 
+class ProductTypeMatchStatus(StrEnum):
+    """VLM 初始品类候选的确定性解析状态。"""
+
+    MATCHED = "matched"
+    UNKNOWN = "unknown"
+    AMBIGUOUS = "ambiguous"
+    MANUAL = "manual"
+
+
 class MediaRole(StrEnum):
     """媒体角色（审核编辑操作参数）。"""
 
@@ -925,6 +934,9 @@ class ProposalDraft:
     # 可选 AI 新类目候选（与 __init__ 参数顺序一致）。
     product_type_candidate: str | None
     product_type_candidate_label_es: str | None
+    product_type_confidence: Confidence | None
+    product_type_reason: str | None
+    product_type_match_status: ProductTypeMatchStatus | None
     product_fields: tuple[ProposalField, ...]
     styles: tuple[DraftStyle, ...]
     unused_media_ids: tuple[str, ...]
@@ -944,6 +956,9 @@ class ProposalDraft:
         # 可选 AI 新类目候选：放在必填参数之后（keyword-only；仅风格顺序约定）。
         product_type_candidate: object = None,
         product_type_candidate_label_es: object = None,
+        product_type_confidence: object = None,
+        product_type_reason: object = None,
+        product_type_match_status: object = None,
         product_fields: object = (),
         styles: object = (),
         unused_media_ids: object = (),
@@ -976,6 +991,21 @@ class ProposalDraft:
                 _fail("product_type_candidate_label_es",
                       "label_without_candidate",
                       "a candidate label requires a product type candidate")
+        cleaned_confidence: Confidence | None = None
+        if product_type_confidence is not None:
+            cleaned_confidence = _coerce_enum(
+                Confidence, product_type_confidence, field="product_type_confidence")
+        cleaned_reason: str | None = None
+        if product_type_reason is not None:
+            cleaned_reason = _clean_text(
+                product_type_reason, field="product_type_reason", max_length=400)
+        cleaned_match_status: ProductTypeMatchStatus | None = None
+        if product_type_match_status is not None:
+            cleaned_match_status = _coerce_enum(
+                ProductTypeMatchStatus,
+                product_type_match_status,
+                field="product_type_match_status",
+            )
 
         style_ids: list[str] = []
         variant_ids: list[str] = []
@@ -999,6 +1029,9 @@ class ProposalDraft:
         object.__setattr__(self, "product_type_candidate", cleaned_candidate)
         object.__setattr__(self, "product_type_candidate_label_es",
                            cleaned_candidate_label)
+        object.__setattr__(self, "product_type_confidence", cleaned_confidence)
+        object.__setattr__(self, "product_type_reason", cleaned_reason)
+        object.__setattr__(self, "product_type_match_status", cleaned_match_status)
         object.__setattr__(self, "product_key_candidate", _clean_kebab(product_key_candidate, field="product_key_candidate"))
         object.__setattr__(self, "name_es", _clean_text(name_es, field="name_es", max_length=MAX_NAME_ES))
         object.__setattr__(
@@ -1426,6 +1459,7 @@ class IntakeSessionRepository(Protocol):
 __all__ = [
     "IntakeSessionStatus",
     "Confidence",
+    "ProductTypeMatchStatus",
     "MediaRole",
     "FieldScope",
     "AiRunAuditStatus",

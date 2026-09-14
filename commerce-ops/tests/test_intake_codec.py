@@ -20,6 +20,7 @@ from commerce_ops.application.intake import (
     Confidence,
     IntakeSession,
     IntakeSessionStatus,
+    ProductTypeMatchStatus,
     ProposalDraft,
 )
 from commerce_ops.application.intake import codec as intake_codec
@@ -199,11 +200,17 @@ def test_roundtrip_preserves_product_type_candidate_optional() -> None:
     raw = proposal_obj()
     raw["product_type_candidate"] = "categoria_generica"
     raw["product_type_candidate_label_es"] = "Categoría genérica"
+    raw["product_type_confidence"] = "medium"
+    raw["product_type_reason"] = "visible en la imagen"
+    raw["product_type_match_status"] = "unknown"
     payload = canon(session_obj(proposal=raw)).encode("utf-8")
     session = intake_codec.decode_session(payload)
     assert session.proposal.product_type_candidate == "categoria_generica"
     assert session.proposal.product_type_candidate_label_es == \
         "Categoría genérica"
+    assert session.proposal.product_type_confidence is Confidence.MEDIUM
+    assert session.proposal.product_type_reason == "visible en la imagen"
+    assert session.proposal.product_type_match_status is ProductTypeMatchStatus.UNKNOWN
     assert intake_codec.encode_session(session) == payload
 
     # 非法候选（渠道 ID 形态）→ codec 拒绝（不静默修复）

@@ -70,6 +70,7 @@ from .contracts import (
     AiRunAudit,
     AiRunAuditStatus,
     Confidence,
+    ProductTypeMatchStatus,
     ControlledValue,
     DraftStyle,
     DraftVariant,
@@ -129,6 +130,7 @@ __all__ = [
     "apply",    # enums / DTO / Repository Port
     "IntakeSessionStatus",
     "Confidence",
+    "ProductTypeMatchStatus",
     "MediaRole",
     "FieldScope",
     "AiRunAuditStatus",

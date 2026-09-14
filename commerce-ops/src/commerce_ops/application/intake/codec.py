@@ -120,7 +120,13 @@ _PROPOSAL_KEYS = frozenset(
 #: 可选 Proposal 键（AI 新类目候选）：仅当有值时编码写入；缺失时解码为 None，
 #: 旧文档（无此键）保持逐字节兼容（不重编码出空键）。
 _PROPOSAL_OPTIONAL_KEYS = frozenset(
-    {"product_type_candidate", "product_type_candidate_label_es"})
+    {
+        "product_type_candidate",
+        "product_type_candidate_label_es",
+        "product_type_confidence",
+        "product_type_reason",
+        "product_type_match_status",
+    })
 _STYLE_KEYS = frozenset({"style_id", "name_es", "fields", "variants"})
 _VARIANT_KEYS = frozenset(
     {
@@ -379,6 +385,18 @@ def _proposal_from_raw(raw: Mapping[str, Any], where: str) -> ProposalDraft:
         product_type_candidate_label_es=_expect_nullable_str(
             obj.get("product_type_candidate_label_es"),
             f"{where}.product_type_candidate_label_es"),
+        product_type_confidence=(
+            None if obj.get("product_type_confidence") is None
+            else _expect_str(obj["product_type_confidence"],
+                             f"{where}.product_type_confidence")
+        ),
+        product_type_reason=_expect_nullable_str(
+            obj.get("product_type_reason"), f"{where}.product_type_reason"),
+        product_type_match_status=(
+            None if obj.get("product_type_match_status") is None
+            else _expect_str(obj["product_type_match_status"],
+                             f"{where}.product_type_match_status")
+        ),
         product_key_candidate=_expect_str(obj["product_key_candidate"], f"{where}.product_key_candidate"),
         name_es=_expect_str(obj["name_es"], f"{where}.name_es"),
         initial_hero_version_name=_expect_str(obj["initial_hero_version_name"], f"{where}.initial_hero_version_name"),
@@ -595,6 +613,12 @@ def _proposal_doc(proposal: ProposalDraft) -> dict[str, Any]:
     if proposal.product_type_candidate_label_es is not None:
         doc["product_type_candidate_label_es"] = \
             proposal.product_type_candidate_label_es
+    if proposal.product_type_confidence is not None:
+        doc["product_type_confidence"] = proposal.product_type_confidence.value
+    if proposal.product_type_reason is not None:
+        doc["product_type_reason"] = proposal.product_type_reason
+    if proposal.product_type_match_status is not None:
+        doc["product_type_match_status"] = proposal.product_type_match_status.value
     return doc
 
 

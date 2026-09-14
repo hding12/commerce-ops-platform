@@ -50,6 +50,7 @@ from commerce_ops.application.intake.contracts import (
     PENDING_ADAPTER_VERSION,
     PENDING_PRODUCT_TYPE_KEY,
     ProposalDraft,
+    ProductTypeMatchStatus,
 )
 from commerce_ops.application.intake.workflow_ai import (
     INTAKE_PROPOSAL_SCHEMA,
@@ -58,6 +59,7 @@ from commerce_ops.application.intake.workflow_ai import (
     map_ai_proposal,
     missing_media_bindings,
     profile_summary_text,
+    resolve_vlm_product_type,
 )
 
 UTC = timezone.utc
@@ -1015,3 +1017,53 @@ def test_invalid_timeout_rejected() -> None:
             request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
             timeout_seconds=0,
         )
+
+
+class _CandidateDefaults:
+    def __init__(self, result: tuple[str, str] | None) -> None:
+        self.result = result
+
+    def resolve_product_type_candidate(self, candidate: object) -> tuple[str, str] | None:
+        return self.result
+
+
+def test_vlm_candidate_alias_resolves_to_controlled_registry_identity() -> None:
+    draft = _map(
+        ai_proposal(product_type_candidate="alfombra",
+                    product_type_candidate_label_es="Alfombra",
+                    product_type_confidence="high",
+                    product_type_reason="visible floor textile"),
+        product_type_key=PENDING_PRODUCT_TYPE_KEY,
+        adapter_version=PENDING_ADAPTER_VERSION,
+    )
+    resolved = resolve_vlm_product_type(
+        draft, _CandidateDefaults(("alfombras", "0.1.0")))
+    assert resolved.product_type_key == "alfombras"
+    assert resolved.adapter_version == "0.1.0"
+    assert resolved.product_type_match_status is ProductTypeMatchStatus.MATCHED
+    assert resolved.product_type_candidate == "alfombra"
+    assert resolved.product_type_reason == "visible floor textile"
+
+
+def test_vlm_unknown_and_explicit_type_never_overwrite_identity() -> None:
+    unknown = _map(
+        ai_proposal(product_type_candidate="producto_nuevo"),
+        product_type_key=PENDING_PRODUCT_TYPE_KEY,
+        adapter_version=PENDING_ADAPTER_VERSION,
+    )
+    unresolved = resolve_vlm_product_type(
+        unknown, _CandidateDefaults(("alfombras", "0.1.0")))
+    assert unresolved.product_type_key == PENDING_PRODUCT_TYPE_KEY
+    assert unresolved.product_type_match_status is ProductTypeMatchStatus.UNKNOWN
+
+    explicit = _map(
+        ai_proposal(product_type_candidate="alfombra",
+                    product_type_reason="model reason"),
+        product_type_key="leggings", adapter_version="1.0.0",
+    )
+    kept = resolve_vlm_product_type(
+        explicit, _CandidateDefaults(("alfombras", "0.1.0")))
+    assert kept.product_type_key == "leggings"
+    assert kept.adapter_version == "1.0.0"
+    assert kept.product_type_match_status is ProductTypeMatchStatus.MANUAL
+    assert kept.product_type_reason == "model reason"

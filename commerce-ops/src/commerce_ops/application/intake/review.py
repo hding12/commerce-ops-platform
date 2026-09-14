@@ -66,11 +66,10 @@ from .contracts import (
     IntakeSession,
     IntakeSessionStatus,
     MediaRole,
-    PENDING_PRODUCT_TYPE_KEY,
-    UNKNOWN_PRODUCT_TYPE_CANDIDATE,
     ProposalDraft,
     ProposalDimension,
     ProposalField,
+    ProductTypeMatchStatus,
     _clean_kebab,
     _clean_machine,
     _clean_opaque,
@@ -1220,20 +1219,12 @@ def switch_product_type(
         proposal,
         product_type_key=product_type_key,
         adapter_version=adapter_version,
-        # 切到通用保留类型时必须携带候选（沿用现有或稳定 unknown）；切到已登记
-        # 类型时清空候选（用户已显式选定正式类型，旧 AI 候选不再适用）。
-        product_type_candidate=(
-            (proposal.product_type_candidate or UNKNOWN_PRODUCT_TYPE_CANDIDATE)
-            if isinstance(product_type_key, str)
-            and product_type_key.strip() == PENDING_PRODUCT_TYPE_KEY
-            else None
-        ),
-        product_type_candidate_label_es=(
-            proposal.product_type_candidate_label_es
-            if isinstance(product_type_key, str)
-            and product_type_key.strip() == PENDING_PRODUCT_TYPE_KEY
-            else None
-        ),
+        # 用户显式切换后保留 VLM 候选作为参考，但以后续生成不得覆盖该身份。
+        product_type_candidate=proposal.product_type_candidate,
+        product_type_candidate_label_es=proposal.product_type_candidate_label_es,
+        product_type_confidence=proposal.product_type_confidence,
+        product_type_reason=proposal.product_type_reason,
+        product_type_match_status=ProductTypeMatchStatus.MANUAL,
         product_fields=(),
         styles=cleared_styles,
         warnings=(),

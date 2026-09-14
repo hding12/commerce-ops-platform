@@ -1640,7 +1640,11 @@ def test_generic_category_draft_persists_validates_and_applies(
     assert start["status"] == "ai_running"
     reviewed = _poll_until(client, session_id, "review")
     assert reviewed["proposal"] is not None
-    assert reviewed["proposal"]["product_type_key"] == product_type_key
+    expected_type_key = (
+        "alfombras" if product_type_key == PENDING_PRODUCT_TYPE_KEY
+        else product_type_key
+    )
+    assert reviewed["proposal"]["product_type_key"] == expected_type_key
     assert reviewed["proposal"]["adapter_version"] == GENERIC_ADAPTER_VERSION
     assert reviewed["ai"]["status"] == "success"
 

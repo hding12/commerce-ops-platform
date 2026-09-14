@@ -140,6 +140,7 @@ INTAKE_MODEL_PARAMETERS: dict[str, object] = {
 def _initial_category_catalog_prompt() -> str:
     """把只读初始品类目录压成稳定、无路径的 Prompt 片段。"""
     from commerce_ops.application.intake.category_catalog import INTAKE_CATEGORY_CATALOG
+    from commerce_ops.application.intake.category_catalog import category_aliases_public
 
     rows = "; ".join(
         f"{item.key}={item.label_es}（{item.label_zh}）"
@@ -151,6 +152,9 @@ def _initial_category_catalog_prompt() -> str:
         "- product_type_candidate debe ser uno de esos key cuando exista una coincidencia; "
         "si no hay coincidencia razonable, crea un token nuevo descriptivo de la "
         "categoría inicial。\n"
+        "- Alias controlados adicionales（alias→key规范）："
+        + "; ".join(f"{alias}={key}" for alias, key in category_aliases_public())
+        + "。\n"
     )
 
 
@@ -266,6 +270,9 @@ INTAKE_PRODUCTION_PROMPT = (
     "IDs o códigos de categoría de canal (por ejemplo IDs numéricos o códigos "
     "de Mercado Libre): el ID oficial de categoría lo busca después el "
     "adaptador del canal y lo confirma el usuario.\n"
+    "- Añade product_type_confidence (high/medium/low) y una breve razón en "
+    "product_type_reason cuando puedas justificar la clasificación; si no hay "
+    "evidencia suficiente, usa confidence=null y no inventes una razón.\n"
     + _initial_category_catalog_prompt()
 )
 

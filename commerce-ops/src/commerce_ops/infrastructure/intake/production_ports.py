@@ -108,6 +108,7 @@ from core.v2.errors import InvalidArgumentError as CoreInvalidArgumentError
 from commerce_ops.adapters.product_core import ProductCoreRevisionAdapter
 from commerce_ops.application.ai.contracts import (
     AiCapability,
+    AiRunRequest,
     ProfileSnapshot,
 )
 from commerce_ops.application.contracts import RevisionMetadataRepository
@@ -155,6 +156,9 @@ from commerce_ops.application.intake.contracts import (
     ProposalDraft,
     ProposalField,
     collapse_ai_singleton_styles,
+)
+from commerce_ops.application.intake.category_catalog import (
+    resolve_product_type_candidate,
 )
 from commerce_ops.application.intake.workflow_validation import (
     IntakeProposalValidationPort,
@@ -470,7 +474,10 @@ class IntakeProposalValidationAdapter:
         if not isinstance(session, IntakeSession):
             raise _invalid("session", REASON_SESSION_INVALID,
                            "session must be an IntakeSession")
-        proposal = session.proposal
+        return self.validate_proposal(session.proposal)
+
+    def validate_proposal(self, proposal: ProposalDraft | None) -> ValidationFindings:
+        """对内存 Proposal 做同一套 Definition 校验（供二次生成门禁）。"""
         if proposal is None:
             return ValidationFindings()
         definition = self._resolve_definition(proposal)
@@ -1283,13 +1290,14 @@ class ConfiguredIntakeGenerationResolver:
     ``repr`` 恒 ``<redacted>``；无任何 IO/网络副作用。
     """
 
-    __slots__ = ("_settings",)
+    __slots__ = ("_settings", "_product_types")
 
-    def __init__(self, settings: object) -> None:
+    def __init__(self, settings: object, product_types: object = None) -> None:
         if type(settings) is not IntakeGenerationSettings:
             raise _invalid("settings", REASON_DEPENDENCY_INVALID,
                            "the resolver requires IntakeGenerationSettings")
         self._settings = settings
+        self._product_types = product_types
 
     def resolve(
         self,
@@ -1333,6 +1341,109 @@ class ConfiguredIntakeGenerationResolver:
                 "the generation configuration is not usable",
                 details={"reason": REASON_GENERATION_SETTINGS_INVALID},
             ) from exc
+
+    def resolve_product_type_candidate(
+        self, candidate: object,
+    ) -> tuple[str, str] | None:
+        """按 catalog alias 解析并以同一 Registry 精确校验版本。"""
+        match = resolve_product_type_candidate(candidate)
+        if match.key is None:
+            return None
+        version = self._settings.adapter_version_for(match.key)
+        if version is None:
+            return None
+        registry = self._product_types
+        if registry is not None:
+            try:
+                definition = registry.get(match.key, version)
+            except Exception:
+                return None
+            if definition is None:
+                return None
+            if getattr(definition, "product_type_key", match.key) != match.key:
+                return None
+        return match.key, version
+
+    def proposal_is_compatible(
+        self, proposal: ProposalDraft, product_type_key: str, adapter_version: str,
+    ) -> bool:
+        """比较 source/target 完整 Definition schema，而非只比较字段名。"""
+        if self._product_types is None:
+            return False
+        try:
+            source_version = self._settings.adapter_version_for(
+                PENDING_PRODUCT_TYPE_KEY)
+            if source_version is None:
+                return False
+            source = self._product_types.get(
+                PENDING_PRODUCT_TYPE_KEY, source_version)
+            target = self._product_types.get(product_type_key, adapter_version)
+        except Exception:
+            return False
+        if source is None or target is None:
+            return False
+        try:
+            from core.product_types.serialization import definition_to_dict
+            source_doc = definition_to_dict(source)
+            target_doc = definition_to_dict(target)
+        except Exception:
+            return False
+        # identity/name/SKU 元数据变化不影响 proposal schema；fields、scope、
+        # constraints、dimension、uniqueness、copy/media 约束均必须完全相同。
+        for document in (source_doc, target_doc):
+            for key in ("product_type_key", "adapter_version", "sku_category_code",
+                        "name_es", "name_zh"):
+                document.pop(key, None)
+        return source_doc == target_doc
+
+    def validate_target_proposal(self, proposal: ProposalDraft) -> ValidationFindings:
+        """二次生成后复用同一 REVIEW Definition validator。"""
+        if self._product_types is None:
+            return ValidationFindings(errors=(ISSUE_PRODUCT_TYPE_NOT_REGISTERED,))
+        return IntakeProposalValidationAdapter(
+            product_types=self._product_types).validate_proposal(proposal)
+
+    def build_target_request(
+        self, request: AiRunRequest, product_type_key: str, adapter_version: str,
+    ) -> AiRunRequest:
+        """为不兼容的候选构造一次目标 Definition 生成请求。"""
+        if self._product_types is None:
+            return request
+        definition = self._product_types.get(product_type_key, adapter_version)
+        if definition is None:
+            raise ConfigurationError(
+                "target product type definition is unavailable",
+                details={"reason": REASON_PRODUCT_TYPE_UNCONFIGURED},
+            )
+        field_keys = sorted(field.field_key for field in definition.fields)
+        schema = request.schema
+        product_fields = schema.get("properties", {}).get("product_fields")
+        if isinstance(product_fields, dict):
+            items = product_fields.get("items")
+            if isinstance(items, dict):
+                properties = items.get("properties")
+                if isinstance(properties, dict) and "field_key" in properties:
+                    properties["field_key"] = {
+                        "type": "string", "enum": field_keys,
+                    }
+        context = request.context
+        context["target_product_type_key"] = product_type_key
+        context["target_adapter_version"] = adapter_version
+        context["target_field_keys"] = field_keys
+        prompt = (
+            self._settings.prompt
+            + "\nTipo objetivo exacto: " + product_type_key
+            + ". Usa únicamente estos field_key: " + ", ".join(field_keys)
+            + ". No devuelvas campos de otro tipo.\n"
+        )
+        return AiRunRequest(
+            run_id=request.run_id,
+            profile=request.profile,
+            prompt=prompt,
+            schema=schema,
+            context=context,
+            media=request.media,
+        )
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
