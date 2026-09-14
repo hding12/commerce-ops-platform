@@ -1,0 +1,42 @@
+{
+  "mode": "implementation",
+  "thinking": "high",
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env*",
+    "deploy/**",
+    "product-core/**",
+    "product-ingest/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "walmart-ops/**",
+    "ripley-ops/**",
+    "falabella-ops/**",
+    "AGENTS.md"
+  ],
+  "acceptance_criteria": [
+    "先读取根 AGENTS.md、commerce-ops/AGENTS.md 和 worktree 中的 docs/plans/2026-09-14-v2-detail-media-legacy-interaction.md。你不是唯一代理，不撤销或覆盖其他修改。仅修改允许写集，一个提交交付。不得读取真实敏感数据、正式运行态、凭证、真实媒体或调用真实模型/渠道。",
+    "严格保持 V2 页面身份头、侧栏导航、图片导航顺序、共享预览层、主图版本、素材库、商品详情页和库存页面不变；本任务只改 V2 商品图片页的详情图区。不得改后端 API、领域服务、数据合同或新增依赖。",
+    "把详情图管理恢复为旧版交互模型：先选款式，再选变体；页面只展示并编辑当前选中变体的有序详情图，不再把全部变体的编辑组同时铺开。选择器需要有清晰当前态，并保留刷新后仍存在的选择。",
+    "当前变体详情图工作区必须让每张图有缩略图、顺序、拖拽手柄、共享大图预览入口；编辑角色保留选文件即立即替换、添加、按位置移除、上移、下移和拖拽排序；无图时提供同位置添加入口。重复 SHA 的替换和移除必须按索引，不能按 SHA 去重删除。",
+    "继续使用已有 detail-media/actions 动作合同 set_ordered、replace_at、move、apply_source_to_all；继续使用现有写队列、乐观更新/失败回滚、阶段错误提示和只读权限门禁。应用按钮文案准确为“应用到全部启用中变体”。",
+    "以失败优先补充或调整前端合同测试，覆盖单当前变体渲染、款式/变体选择、旧版操作入口、动作合同和 V2 页面壳不变；再实现最小代码。保留所有已有媒体/API/预览测试，不删除安全覆盖。",
+    "报告实际修改文件、测试命令与退出码、git diff --check、越界/敏感路径检查和已知风险。"
+  ],
+  "task_id": "2026-09-14-v2-detail-media-legacy-interaction",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-14-v2-detail-media-legacy-interaction",
+  "objective": "将 V2 商品图片页的详情图管理交互迁移为 V2 开发前旧版的当前变体工作台：先选款式、再选变体、只管理当前变体有序详情图片；保留 V2 外壳与所有既有 API/权限/预览/持久化合同。",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/templates/product_media.html",
+    "commerce-ops/src/commerce_ops/web/static/js/media.js",
+    "commerce-ops/src/commerce_ops/web/static/css/media.css",
+    "commerce-ops/tests/test_media_frontend_contracts.py",
+    "commerce-ops/tests/test_media_pages.py"
+  ],
+  "verification_commands": [
+    "COMMERCE_OPS_DATA_ROOT=/private/tmp/v2-detail-media-test-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/v2-detail-media-test-secrets uv run --project commerce-ops pytest -q commerce-ops/tests/test_media_frontend_contracts.py commerce-ops/tests/test_media_pages.py commerce-ops/tests/test_media_preview_frontend.py commerce-ops/tests/test_media_detail_api.py",
+    "git diff --check",
+    "git diff --stat"
+  ]
+}
