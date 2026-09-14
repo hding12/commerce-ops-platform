@@ -1,0 +1,42 @@
+{
+  "schema_version": "1",
+  "task_id": "2026-09-14-intake-image-validation",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-14-intake-image-validation",
+  "objective": "修正 commerce-ops 新建商品入库页的必填语义与客户端图片规格门禁。描述商品和选择商品所有变体的主图均为必填；图片选择后立即逐张校验 MIME、解码、最短边 >= 800px、方图或竖图（高 > 宽），任何一张失败都阻断整批提交并在对应图片行及批次提示中明确列出失败项。保留服务端最终门禁和既有 multipart API 合同。",
+  "mode": "implementation",
+  "thinking": "low",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/templates/intake_new.html",
+    "commerce-ops/src/commerce_ops/web/static/js/intake.js",
+    "commerce-ops/src/commerce_ops/web/static/css/intake.css",
+    "commerce-ops/tests/test_intake_pages.py"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/state/**",
+    "**/logs/**",
+    "**/media/**",
+    "**/.env",
+    "deploy/**",
+    "product-core/**",
+    "product-ingest/**",
+    "mercado-ops/**",
+    "paris-ops/**",
+    "walmart-ops/**",
+    "AGENTS.md"
+  ],
+  "verification_commands": [
+    "env COMMERCE_OPS_DATA_ROOT=/private/tmp/intake-image-validation-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/intake-image-validation-secrets uv run --project commerce-ops pytest -q commerce-ops/tests/test_intake_pages.py -p no:cacheprovider",
+    "python3 -m compileall -q commerce-ops/src/commerce_ops/web"
+  ],
+  "acceptance_criteria": [
+    "先读根及 commerce-ops AGENTS；只修改合同允许的四个文件；一个提交交付；不得撤销他人修改，不读取/修改真实运行态、凭证、正式媒体或调用真实模型/渠道。",
+    "新建页正文准确表达：输入中文/西语产品描述并选择商品所有变体的主图；描述区和图片区均使用明确的必填标识，不再出现‘至少满足其一即可开始’、‘描述商品（可选）’或‘选择商品图片（可选）’等旧语义。",
+    "客户端图片门禁在 input change 和 drop 后立即逐文件执行：仅 JPEG/PNG/WebP；图片必须成功解码；width/height 均为有效像素；最短边 >= 800；允许 width === height 的方图，或 height > width 的竖图，拒绝 width > height 横图。校验中有明确的进行中状态，不提前开放提交。",
+    "任一选中图片存在任何校验错误时，整批提交禁用；提交条件必须同时满足非空产品描述、至少一张图片、所有图片校验完成且全部通过。不能通过‘填写描述’绕过图片错误，也不能只提交部分合格图片；移除不合格图片后重新计算批次状态。",
+    "错误反馈遵循就近原则：每张图片行显示可读的错误原因（至少包含文件名、尺寸/方向/格式/解码失败对应项）；批次区域用 role=alert 或 aria-live 总结‘仍有图片不符合要求’，并提示移除或重新选择。状态不能只靠颜色，保留文字/图形和清晰 focus 样式。",
+    "缩略图、文件名、检测状态和尺寸元数据在桌面与窄屏下可扫描；异步校验不会创建重复提交、不会泄漏 object URL；键盘触发选择和 drag/drop 保持可用；不引入 CDN、第三方依赖或 API/后端字段变化。",
+    "先补充代表性失败测试，再实现：新增/更新 intake.js 纯函数测试覆盖方图、竖图、横图、短边边界 799/800、错误组合、解码/格式失败和批次阻断规则；页面合同测试覆盖新必填文案与旧可选语义移除。定向测试和 compileall 通过。"
+  ]
+}
