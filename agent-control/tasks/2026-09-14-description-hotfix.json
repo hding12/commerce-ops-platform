@@ -1,0 +1,45 @@
+{
+  "task_id": "2026-09-14-description-hotfix",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/2026-09-14-description-hotfix",
+  "mode": "implementation",
+  "thinking": "high",
+  "objective": "紧急修复 Mercado V2 发布遗漏 Description，完成最小但可恢复的描述提交闭环。仅 Description，不做图片/代表SKU/品类规则。Codex已批准将确认的描述冻结为独立后续写步骤，每个步骤独立回执，创建成功后不得因描述失败重新创建或释放库存。",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/application/channel/**",
+    "commerce-ops/src/commerce_ops/worker/channel.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/channel_repository.py",
+    "commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations/**",
+    "commerce-ops/src/commerce_ops/adapters/channel/**",
+    "commerce-ops/src/commerce_ops/web/routes/channel*",
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/src/commerce_ops/web/templates/channel/**",
+    "commerce-ops/src/commerce_ops/cli/**",
+    "commerce-ops/tests/test_channel*",
+    "commerce-ops/tests/test_mercado_payload_composer.py",
+    "mercado-ops/tool-src/src/mercado_ops/adapters/v2/**",
+    "mercado-ops/tool-src/tests/test_v2*",
+    "plans/2026-09-14-description-hotfix.md"
+  ],
+  "forbidden_paths": [
+    "**/workspace/**",
+    "**/secrets/**",
+    "**/.env*",
+    "deploy/**",
+    "product-core/**",
+    "product-ingest/**",
+    "paris-ops/**"
+  ],
+  "verification_commands": [
+    "env COMMERCE_OPS_DATA_ROOT=/private/tmp/description-test-data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/description-test-secrets uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_worker.py commerce-ops/tests/test_mercado_payload_composer.py",
+    "使用合成fixture运行新增描述服务/持久化/API测试及mercado adapter定向测试，报告精确命令退出码。"
+  ],
+  "acceptance_criteria": [
+    "先读根/目标AGENTS，你不是唯一代理，不撤销其他修改。一个提交交付，禁止真实凭证/生产数据/API访问。快速实施最小完整方案，不重构无关模块。先告知拟定具体接入点和持久化方案，然后持续实施。",
+    "根因已确认：mercado_payload不包含description；v2 adapter.publish只POST/items，worker立即成功；旧core/publish_create.py _post_setup有单独POST/items/{id}/description。官方description接口body为plain_text，POST创建PUT更新，不能把description塞POST/items。",
+    "必须冻结用户确认的description（转换为纯文本保留段落），Worker不得读最新草稿。优先复用独立UPDATE Submission/Job表示描述步骤，采用专用schema识别，以原子事务在Item创建成功落库外部ID/库存时生成描述任务（或等价可靠小方案）；每步一次写，保留旧payload兼容。严禁adapter.publish里连续两次写后统一成功失败，因为会丢失外部ID。",
+    "Description任务不得应用价格/库存payload、改变占用或重新创建Item；遵守账号状态/权限/维护gate。超时进入UNKNOWN，先GET对账，不自动重试。GET 404才可视为无描述，其它错误不得当不存在；已存在相同文本可核验完成，不同文本不得静默覆盖。创建成功描述失败UI明确商品已创建描述待补齐，不显示全部成功，保留ItemID。",
+    "提供显式补齐入口（可优先CLI应用服务+既有API动作，避免大UI），可从历史成功Submission关联已确认计划冻结文案，必须校验目标listing/account/source与预览；只补描述，不改Item/价格/图片，不重提publish。必要时先给Codex最小可运行入口以便历史修复。",
+    "覆盖描述成功、空描述明确处理、create成功description失败/未知保留ID库存、崩溃恢复/重复创建后续任务幂等、旧payload兼容、冻结不受草稿变化、描述读回及不同文本冲突、无授权零写。报告未完成项。",
+    "本次已授权实施Description；设计文档仅写该修复最小合同，不展开完整发布重构。若写集或核心接口方案需调整，马上向Codex报告，勿擅自扩展。"
+  ]
+}
