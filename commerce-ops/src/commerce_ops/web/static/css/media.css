@@ -488,17 +488,42 @@
 .md-add-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .md-add-tile:disabled { opacity: 0.5; cursor: not-allowed; }
 
-.action-entry {
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--warn);
-  border-radius: 6px;
-  background: var(--bg);
-  padding: 8px 12px;
-  margin-top: 8px;
+#detail-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 12px;
+  align-items: center;
+  padding: 6px 0 8px;
+  border-bottom: 1px solid var(--border);
 }
-.action-name { margin: 0; font-weight: 700; font-size: 0.92rem; }
-.md-actions-line { margin: 4px 0 0; font-weight: 600; font-size: 0.9em; }
-.md-actions-hint { margin: 2px 0 0; color: var(--muted); font-size: 0.85em; }
+#detail-actions > .block-title,
+#detail-actions > .md-edit-status {
+  grid-column: 1 / -1;
+}
+#detail-actions > .block-title { margin-bottom: 3px; }
+#detail-actions > .md-edit-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 12px;
+  margin: 0 0 6px;
+}
+.action-entry {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+#detail-add-input { grid-column: 1; justify-self: start; }
+#detail-apply-all { grid-column: 2; justify-self: end; }
+.action-name { margin: 0 8px 0 0; font-weight: 700; font-size: 0.92rem; }
+.action-entry > .hint { display: none; }
+.md-actions-line { flex: 1 1 100%; margin: 0; font-weight: 600; font-size: 0.9em; }
+.md-actions-hint { flex: 1 1 100%; margin: 0; color: var(--muted); font-size: 0.85em; line-height: 1.35; }
+#detail-actions .md-busy { flex: 1 1 100%; margin: 0; }
 
 .md-strip {
   display: flex;
@@ -712,6 +737,15 @@
 
 /* 窄屏：当前变体缩略图条横向滚动，触控拖拽仍可用（不隐藏卡片工具） */
 @media (max-width: 720px) {
+  #detail-actions {
+    grid-template-columns: 1fr;
+    row-gap: 6px;
+  }
+  #detail-add-input,
+  #detail-apply-all {
+    grid-column: 1;
+    justify-self: start;
+  }
   .md-strip {
     flex-wrap: nowrap;
     overflow-x: auto;
