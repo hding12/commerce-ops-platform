@@ -42,6 +42,21 @@
 }
 .field-label { display: block; font-weight: 600; margin-bottom: 6px; }
 .hint { font-size: 0.85em; margin: 6px 0 0; }
+.required-mark {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--err);
+  border-radius: 999px;
+  background: var(--err-bg);
+  color: var(--err);
+  font-size: 0.72em;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  vertical-align: middle;
+}
 
 /* ---------- 图片拖入区与逐文件列表（新建页） ---------- */
 .dropzone {
@@ -56,14 +71,23 @@
   border-color: var(--primary);
   background: var(--primary-soft);
 }
+.dropzone.has-invalid {
+  border-color: var(--err);
+  background: var(--err-bg);
+}
+.dropzone.has-valid {
+  border-color: var(--ok);
+  background: var(--ok-bg);
+}
 .dropzone-title { margin: 0 0 4px; font-weight: 600; }
+.dropzone-action { margin: 0 0 6px; color: var(--primary); font-weight: 600; }
 
 .file-status-list { list-style: none; margin: var(--space-2) 0 0; padding: 0; }
 .file-item {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: 56px minmax(0, 1fr) minmax(180px, 34%);
   gap: 12px;
-  align-items: center;
+  align-items: start;
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -72,13 +96,78 @@
 }
 .file-item.file-empty { display: block; border: 0; background: transparent; }
 .file-thumb {
-  width: 48px; height: 48px; object-fit: cover;
+  width: 56px; height: 56px; object-fit: cover;
   border-radius: 6px; border: 1px solid var(--border);
 }
-.file-name { word-break: break-all; font-size: 0.95em; }
+.file-mid { min-width: 0; }
+.file-name { overflow-wrap: anywhere; word-break: break-word; font-size: 0.95em; }
 .file-meta { font-size: 0.8em; color: var(--muted); }
-.file-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
-.file-reason { font-size: 0.82em; }
+.file-right {
+  display: flex; min-width: 0; flex-direction: column; align-items: flex-end;
+  gap: 4px; text-align: right;
+}
+.file-reason { max-width: 340px; color: var(--muted); font-size: 0.82em; line-height: 1.4; }
+.f-validating { border-color: var(--primary); background: var(--primary-soft); }
+.f-passed { border-color: var(--ok); background: var(--ok-bg); }
+.f-rejected { border-color: var(--err); background: var(--err-bg); }
+
+.image-validation-summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: var(--space-2);
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.88em;
+  line-height: 1.45;
+}
+.image-validation-summary[hidden] { display: none; }
+.image-validation-summary::before {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--border);
+  color: var(--ink);
+  content: "i";
+  font-size: 0.82em;
+  font-weight: 800;
+}
+.image-validation-summary.is-pending {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.image-validation-summary.is-pending::before {
+  background: var(--primary);
+  color: var(--primary-ink);
+  content: "…";
+}
+.image-validation-summary.is-error {
+  border-color: var(--err);
+  background: var(--err-bg);
+  color: var(--err);
+}
+.image-validation-summary.is-error::before {
+  background: var(--err);
+  color: var(--surface);
+  content: "!";
+}
+.image-validation-summary.is-success {
+  border-color: var(--ok);
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.image-validation-summary.is-success::before {
+  background: var(--ok);
+  color: var(--surface);
+  content: "✓";
+}
 
 /* 逐文件状态徽标：字形 + 文本 + 底色，颜色非唯一信号 */
 .file-badge {
@@ -97,6 +186,20 @@
 .f-duplicate .file-badge::before { content: "↯"; }
 .f-warning .file-badge { background: var(--warn-bg); color: var(--warn); }
 .f-warning .file-badge::before { content: "!"; }
+
+@media (max-width: 720px) {
+  .file-item:not(.file-empty) { grid-template-columns: 56px minmax(0, 1fr); }
+  .file-right {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    text-align: left;
+  }
+  .file-reason { flex: 1 0 100%; max-width: none; order: 3; text-align: left; }
+  .file-remove { margin-left: auto; }
+}
 
 /* ---------- 工作台栅格：内容主体 + 常驻 AI 区 ---------- */
 .ws-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-2); }

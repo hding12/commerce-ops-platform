@@ -93,8 +93,13 @@ def test_intake_new_page_zh_blocks_and_hints() -> None:
         assert "text/html" in resp.headers["content-type"]
         text = resp.text
         assert 'lang="zh-CN"' in text
-        for item in ("新建商品入库", "描述商品（可选）", "选择商品图片（可选）"):
+        for item in ("新建商品入库", "描述商品", "选择商品所有变体的主图"):
             assert item in text
+        assert text.count("（必填）") == 2
+        assert "输入中文/西语产品描述并选择商品所有变体的主图" in text
+        assert "至少满足其一即可开始" not in text
+        assert 'aria-required="true"' in text
+        assert text.count('required aria-required="true"') == 2
         # 自然语言输入
         assert 'id="description"' in text
         # 图片多选 / 拖入 + 格式与最短边提示（“仅方图或竖图”规则文案）
@@ -347,8 +352,28 @@ const out = {
     [799, 900, true], [900, 799, true], [800, 800, false], [1200, 900, false],
   ].map(([w, h, want]) => m.shortEdgeTooSmall(w, h) === want),
   submit: [
-    [true, 0, true], [false, 0, false], [false, 1, true],
-  ].map(([t, c, want]) => m.canEnableSubmit(t, c) === want),
+    [true, 0, 0, 0, false],
+    [false, 1, 0, 0, false],
+    [true, 1, 0, 0, true],
+    [true, 1, 1, 0, false],
+    [true, 2, 0, 1, false],
+    [true, 2, 0, 0, true],
+  ].map(([t, c, pending, invalid, want]) => m.canEnableSubmit(t, c, pending, invalid) === want),
+  imageGate: {
+    square: m.imageValidationIssues({ mimeType: "image/jpeg", decoded: true, width: 800, height: 800 }),
+    portrait: m.imageValidationIssues({ mimeType: "image/png", decoded: true, width: 800, height: 1200 }),
+    landscape: m.imageValidationIssues({ mimeType: "image/webp", decoded: true, width: 1200, height: 800 }),
+    shortEdge: m.imageValidationIssues({ mimeType: "image/jpeg", decoded: true, width: 799, height: 1200 }),
+    badFormat: m.imageValidationIssues({ mimeType: "image/gif", decoded: true, width: 800, height: 800 }),
+    decodeFailed: m.imageValidationIssues({ mimeType: "image/jpeg", decoded: false, width: null, height: null }),
+    multiple: m.imageValidationIssues({ mimeType: "image/jpeg", decoded: true, width: 700, height: 600 }),
+  },
+  imageBatch: {
+    valid: m.allImagesValid([{ status: "passed", issues: [] }, { status: "passed", issues: [] }]),
+    empty: m.allImagesValid([]),
+    pending: m.allImagesValid([{ issues: [], status: "validating" }]),
+    invalid: m.allImagesValid([{ issues: ["dimensions_too_small"] }]),
+  },
   createStyle: R("create_style", { name_es: "Ropa" }),
   createStyleNoId: !has(R("create_style", { name_es: "Ropa" }), "style_id"),
   createVariant: R("create_variant", { style_id: "s1", review_name: "Talla M" }),
@@ -561,9 +586,34 @@ def test_intake_js_min_edge_or_rule(tmp_path: Path) -> None:
 
 
 def test_intake_js_submit_enable_rule(tmp_path: Path) -> None:
-    """自然语言单独即可提交；无文本且无合格图片则不可提交。"""
+    """产品描述与图片均必填，且校验中/失败的图片均阻断整批提交。"""
     facts = _run_intake_js_facts(tmp_path)
-    assert facts["submit"] == [True, True, True]
+    assert facts["submit"] == [True, True, True, True, True, True]
+
+
+def test_intake_js_image_gate_rules(tmp_path: Path) -> None:
+    """客户端允许方图/竖图且最短边达到 800px，逐项返回稳定问题码。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["imageGate"] == {
+        "square": [],
+        "portrait": [],
+        "landscape": ["orientation_invalid"],
+        "shortEdge": ["dimensions_too_small"],
+        "badFormat": ["format_unsupported"],
+        "decodeFailed": ["decode_failed"],
+        "multiple": ["dimensions_too_small", "orientation_invalid"],
+    }
+
+
+def test_intake_js_image_batch_gate_rules(tmp_path: Path) -> None:
+    """任意选中图片未通过或仍在校验时，整批都不可提交。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["imageBatch"] == {
+        "valid": True,
+        "empty": False,
+        "pending": False,
+        "invalid": False,
+    }
 
 
 def test_intake_js_review_request_bodies(tmp_path: Path) -> None:
@@ -795,7 +845,7 @@ def test_intake_js_all_uploads_rejected_source_no_navigation() -> None:
     start = js.index("if (allUploadsRejected(filesOut)) {")
     branch = js[start: js.index("      if (isOpaqueToken(sessionId)) {", start)]
     assert "window.location.assign" not in branch
-    assert "refreshSubmit();" in branch
+    assert "refreshBatchState();" in branch
 
 
 def test_intake_js_diagnostics_product_type_not_registered(tmp_path: Path) -> None:

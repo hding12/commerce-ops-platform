@@ -42,6 +42,7 @@
 export const OPAQUE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const MIN_EDGE_PX = 800;
 export const AUTO_CATEGORY_KEY = "ai-unclassified";
+export const IMAGE_MIME_TYPES = Object.freeze(["image/jpeg", "image/png", "image/webp"]);
 
 export const API = {
   sessions: "/api/v1/intake/sessions",
@@ -153,7 +154,7 @@ export function channelPlanUrl(productKey) {
   return `/channel/plans/new?product_key=${encodeURIComponent(productKey)}`;
 }
 
-//: 最短边不足：width<800 OR height<800（文案「最短边至少 800px」）。
+//: 最短边不足：width<800 OR height<800（方图/竖图均适用）。
 export function shortEdgeTooSmall(width, height, threshold = MIN_EDGE_PX) {
   const w = Number(width);
   const h = Number(height);
@@ -161,9 +162,51 @@ export function shortEdgeTooSmall(width, height, threshold = MIN_EDGE_PX) {
   return w < threshold || h < threshold;
 }
 
-//: 可提交：非空描述，或至少一张未被拒绝的图片。
-export function canEnableSubmit(hasDescription, eligibleFileCount) {
-  return Boolean(hasDescription) || eligibleFileCount > 0;
+//: 客户端图片规格门禁：允许方图或竖图，竖图必须满足 height > width，且最短边至少 800px。
+//: decoded 必须由浏览器 Image 成功读取；尺寸缺失时 fail-closed 归为解码失败。
+export function imageValidationIssues(facts = {}) {
+  const issues = [];
+  const mimeType = facts && typeof facts.mimeType === "string" ? facts.mimeType : "";
+  if (!IMAGE_MIME_TYPES.includes(mimeType)) {
+    issues.push("format_unsupported");
+    return issues;
+  }
+
+  const decoded = Boolean(facts && facts.decoded === true);
+  const width = Number(facts && facts.width);
+  const height = Number(facts && facts.height);
+  if (!decoded || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    issues.push("decode_failed");
+    return issues;
+  }
+  if (shortEdgeTooSmall(width, height)) issues.push("dimensions_too_small");
+  if (width > height) issues.push("orientation_invalid");
+  return issues;
+}
+
+//: 提交门禁：描述、至少一张图片、图片校验完成且整批无错误均为必需条件。
+export function canEnableSubmit(
+  hasDescription,
+  selectedFileCount,
+  validationPendingCount = 0,
+  invalidFileCount = 0,
+) {
+  return Boolean(hasDescription)
+    && Number(selectedFileCount) > 0
+    && Number(validationPendingCount) === 0
+    && Number(invalidFileCount) === 0;
+}
+
+//: 只有所有记录都已完成且通过校验时，图片批次才可提交。
+export function allImagesValid(records) {
+  return Array.isArray(records)
+    && records.length > 0
+    && records.every((record) => (
+      record
+      && record.status === "passed"
+      && Array.isArray(record.issues)
+      && record.issues.length === 0
+    ));
 }
 
 export function uploadIssueZh(code) {
@@ -760,8 +803,20 @@ function menuHost(ariaLabel, { text, extraClass } = {}) {
 /* =====================================================================
  * 新建页
  * ===================================================================== */
-const ALLOWED_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
-const FILE_ZH = { pending: "待上传", passed: "通过", rejected: "拒绝", duplicate: "重复", warning: "警告" };
+const FILE_ZH = {
+  validating: "校验中",
+  pending: "待检查",
+  passed: "符合要求",
+  rejected: "不符合要求",
+  duplicate: "重复",
+  warning: "警告",
+};
+const CLIENT_IMAGE_ISSUE_ZH = Object.freeze({
+  format_unsupported: "格式不符合：仅支持 JPEG / PNG / WebP",
+  decode_failed: "无法读取图片：请重新选择有效的图片文件",
+  dimensions_too_small: "尺寸不符合：最短边必须至少 800px",
+  orientation_invalid: "方向不符合：仅支持方图或竖图（竖图高必须大于宽）",
+});
 
 function initNewPage() {
   const form = document.getElementById("intake-new-form");
@@ -773,31 +828,42 @@ function initNewPage() {
   const submitBtn = document.getElementById("submit-intake");
   const resetBtn = document.getElementById("reset-intake");
   const description = document.getElementById("description");
+  const batchSummary = document.getElementById("image-validation-summary");
   // Viewer 只读：模板不渲染 dropzone/input/提交按钮（textarea 已 readonly）；
   // 写入控件不齐时安全返回，绝不对 null 元素绑定监听器，页面不得报错。
   if (!dropzone || !input || !list || !submitBtn || !resetBtn || !description) return;
-  const files = new Map(); // key -> {file, row}；Map 插入序即提交顺序
+  const files = new Map(); // key -> {file, row, status, issues, dims, thumbUrl}；插入序即提交顺序
 
   function hasDescription() {
     return description.value.trim().length > 0;
   }
-  function eligibleCount() {
-    let n = 0;
-    for (const rec of files.values()) if (!rec.row.classList.contains("f-rejected")) n += 1;
-    return n;
+  function records() {
+    return Array.from(files.values());
   }
-  function refreshSubmit() {
-    submitBtn.disabled = !canEnableSubmit(hasDescription(), eligibleCount());
+  function issueText(issues) {
+    return (Array.isArray(issues) ? issues : [])
+      .map((code) => CLIENT_IMAGE_ISSUE_ZH[code] || uploadIssueZh(code))
+      .filter(Boolean)
+      .join("；");
   }
-  function setState(row, status, reason = "") {
-    row.classList.remove("f-pending", "f-passed", "f-rejected", "f-duplicate", "f-warning");
+  function setState(row, status, reason = "", metaText = "") {
+    row.classList.remove("f-validating", "f-pending", "f-passed", "f-rejected", "f-duplicate", "f-warning");
     row.classList.add("f-" + status);
-    row.querySelector(".file-badge").textContent = FILE_ZH[status] || status;
-    row.querySelector(".file-reason").textContent = reason || "";
+    row.setAttribute("aria-busy", status === "validating" ? "true" : "false");
+    row.setAttribute("aria-invalid", status === "rejected" ? "true" : "false");
+    const badge = row.querySelector(".file-badge");
+    const reasonNode = row.querySelector(".file-reason");
+    const meta = row.querySelector(".file-meta");
+    if (badge) badge.textContent = FILE_ZH[status] || status;
+    if (reasonNode) {
+      reasonNode.textContent = reason || "";
+      reasonNode.hidden = !reason;
+    }
+    if (meta && metaText) meta.textContent = metaText;
   }
   function renderEmpty() {
     list.innerHTML = "";
-    list.append(el("li", { class: "file-item file-empty muted", text: "尚未选择图片" }));
+    list.append(el("li", { class: "file-item file-empty muted", text: "尚未选择商品所有变体的主图" }));
   }
   function readDims(file) {
     return new Promise((resolve) => {
@@ -817,60 +883,117 @@ function initNewPage() {
     });
   }
 
+  function renderRecord(record) {
+    const dims = record.dims;
+    const metaText = dims
+      ? `${fmtBytes(record.file.size)} · ${dims.w} × ${dims.h}px`
+      : `${fmtBytes(record.file.size)} · 尚未读取到图片尺寸`;
+    const reason = record.status === "validating"
+      ? "正在检查格式、尺寸和方向…"
+      : issueText(record.issues);
+    setState(record.row, record.status, reason, metaText);
+  }
+
+  function refreshBatchState() {
+    const all = records();
+    const pending = all.filter((record) => record.status === "validating").length;
+    const invalid = all.filter((record) => record.status !== "validating" && record.status !== "passed").length;
+    const allValid = allImagesValid(all);
+    submitBtn.disabled = !canEnableSubmit(hasDescription(), all.length, pending, invalid) || !allValid;
+    dropzone.classList.toggle("has-invalid", invalid > 0);
+    dropzone.classList.toggle("has-valid", all.length > 0 && pending === 0 && invalid === 0 && allValid);
+
+    if (!batchSummary) return;
+    batchSummary.classList.remove("is-pending", "is-error", "is-success");
+    if (!all.length) {
+      batchSummary.hidden = true;
+      batchSummary.textContent = "";
+      batchSummary.setAttribute("role", "status");
+      return;
+    }
+    batchSummary.hidden = false;
+    if (pending > 0) {
+      batchSummary.classList.add("is-pending");
+      batchSummary.setAttribute("role", "status");
+      batchSummary.textContent = `正在检查 ${pending} 张图片的规格，检查完成前不能提交。`;
+    } else if (invalid > 0 || !allValid) {
+      batchSummary.classList.add("is-error");
+      batchSummary.setAttribute("role", "alert");
+      batchSummary.textContent = `有 ${invalid || 1} 张图片不符合要求，当前批次不能提交。请移除不合格图片后重新选择。`;
+    } else {
+      batchSummary.classList.add("is-success");
+      batchSummary.setAttribute("role", "status");
+      batchSummary.textContent = `已检查 ${all.length} 张图片，全部符合规格，可以提交。`;
+    }
+  }
+
+  async function validateRecord(record) {
+    if (!files.has(record.key)) return;
+    let dims = null;
+    if (IMAGE_MIME_TYPES.includes(record.file.type)) dims = await readDims(record.file);
+    if (!files.has(record.key)) return;
+    record.dims = dims;
+    record.issues = imageValidationIssues({
+      mimeType: record.file.type,
+      decoded: Boolean(dims),
+      width: dims && dims.w,
+      height: dims && dims.h,
+    });
+    record.status = record.issues.length ? "rejected" : "passed";
+    renderRecord(record);
+    refreshBatchState();
+  }
+
   async function addFiles(fileList) {
-    for (const file of Array.from(fileList || [])) {
+    const incoming = Array.from(fileList || []).filter(Boolean);
+    if (!incoming.length) return;
+    const added = [];
+    for (const file of incoming) {
       const key = newOpaqueId();
       [...list.querySelectorAll(".file-empty")].forEach((n) => n.remove());
       const removeBtn = el("button", { class: "button button-ghost file-remove", type: "button", text: "移除" });
-      const row = el("li", { class: "file-item f-pending", "data-key": key }, [
-        el("img", { class: "file-thumb", alt: "" }),
+      const row = el("li", { class: "file-item f-validating", "data-key": key, "aria-busy": "true" }, [
+        el("img", { class: "file-thumb", alt: "所选图片缩略图", loading: "lazy" }),
         el("div", { class: "file-mid" }, [
           el("div", { class: "file-name", text: file.name }),
-          el("div", { class: "file-meta", text: fmtBytes(file.size) }),
+          el("div", { class: "file-meta", text: `${fmtBytes(file.size)} · 正在读取图片规格…` }),
         ]),
         el("div", { class: "file-right" }, [
-          el("span", { class: "file-badge", text: "待上传" }),
-          el("span", { class: "file-reason muted" }),
+          el("span", { class: "file-badge", text: "校验中" }),
+          el("span", { class: "file-reason", text: "正在检查格式、尺寸和方向…" }),
           removeBtn,
         ]),
       ]);
       const thumbUrl = URL.createObjectURL(file);
+      const record = { key, file, row, status: "validating", issues: [], dims: null, thumbUrl };
       row.querySelector("img").src = thumbUrl;
+      row.querySelector("img").addEventListener("error", () => row.classList.add("thumb-failed"));
       removeBtn.addEventListener("click", () => {
         files.delete(key);
-        URL.revokeObjectURL(thumbUrl);
+        URL.revokeObjectURL(record.thumbUrl);
         row.remove();
         if (!list.children.length) renderEmpty();
-        refreshSubmit();
+        refreshBatchState();
         clearError(alert);
       });
       list.append(row);
-      files.set(key, { file, row });
-
-      if (!ALLOWED_TYPES.has(file.type)) {
-        setState(row, "rejected", "仅支持 JPEG / PNG / WebP");
-      } else {
-        const dims = await readDims(file);
-        if (dims && shortEdgeTooSmall(dims.w, dims.h)) {
-          setState(row, "warning", "图片最短边不足 800px，可能影响入库门禁");
-        } else if (dims && dims.w > dims.h) {
-          setState(row, "warning", "横图：本流程仅采用方图或竖图");
-        }
-      }
-      refreshSubmit();
+      files.set(key, record);
+      added.push(record);
     }
+    clearError(alert);
+    refreshBatchState();
+    await Promise.all(added.map(validateRecord));
     if (input) input.value = "";
   }
 
   function resetAll() {
     for (const rec of files.values()) {
-      const img = rec.row.querySelector("img");
-      if (img && img.src) URL.revokeObjectURL(img.src);
+      URL.revokeObjectURL(rec.thumbUrl);
     }
     files.clear();
     renderEmpty();
     description.value = "";
-    refreshSubmit();
+    refreshBatchState();
     clearError(alert);
   }
 
@@ -881,7 +1004,7 @@ function initNewPage() {
       input.click();
     }
   });
-  input.addEventListener("change", () => addFiles(input.files));
+  input.addEventListener("change", () => { void addFiles(input.files); });
   ["dragenter", "dragover"].forEach((ev) =>
     dropzone.addEventListener(ev, (e) => {
       e.preventDefault();
@@ -894,10 +1017,10 @@ function initNewPage() {
       dropzone.classList.remove("drag-over");
     }),
   );
-  dropzone.addEventListener("drop", (e) => addFiles(e.dataTransfer && e.dataTransfer.files));
+  dropzone.addEventListener("drop", (e) => { void addFiles(e.dataTransfer && e.dataTransfer.files); });
   resetBtn.addEventListener("click", resetAll);
   description.addEventListener("input", () => {
-    refreshSubmit();
+    refreshBatchState();
     clearError(alert);
   });
 
@@ -905,12 +1028,18 @@ function initNewPage() {
     e.preventDefault();
     clearError(alert);
     const text = description.value.trim();
-    const eligible = [];
-    for (const rec of files.values()) if (!rec.row.classList.contains("f-rejected")) eligible.push(rec);
-    if (!canEnableSubmit(text.length > 0, eligible.length)) {
-      showError(alert, "请填写商品描述，或至少选择一张未被拒绝的图片后再提交。");
+    const selected = records();
+    const pending = selected.filter((record) => record.status === "validating").length;
+    const invalid = selected.filter((record) => record.status !== "validating" && record.status !== "passed").length;
+    if (!canEnableSubmit(text.length > 0, selected.length, pending, invalid) || !allImagesValid(selected)) {
+      showError(alert, pending > 0
+        ? "图片规格仍在检查，请等待检查完成后再提交。"
+        : (invalid > 0
+          ? "当前批次存在不符合要求的图片，请按图片下方的原因移除后再提交。"
+          : "请填写产品描述并选择商品所有变体的主图后再提交。"));
       return;
     }
+    const eligible = selected;
     submitBtn.disabled = true;
     const idem = newOpaqueId();
     const fd = new FormData();
@@ -930,13 +1059,19 @@ function initNewPage() {
       );
       for (const rec of eligible) {
         const out = byRow[rec.key];
-        if (out) setState(rec.row, out.status, out.reason);
+        if (out) {
+          rec.status = out.status;
+          rec.issues = out.status === "rejected" ? ["server_rejected"] : [];
+          setState(rec.row, out.status, out.reason || "", rec.dims
+            ? `${fmtBytes(rec.file.size)} · ${rec.dims.w} × ${rec.dims.h}px`
+            : fmtBytes(rec.file.size));
+        }
       }
       // 全部被服务端门禁拒绝且无可用媒体：留在本页显示逐文件中文拒绝原因（不跳转到
       // 空 media 会话，不制造空白体验）；调整后可再次提交。
       if (allUploadsRejected(filesOut)) {
         showError(alert, "所有图片都未通过入库门禁，未创建可用的媒体素材；请按下方逐文件原因调整后重新提交。");
-        refreshSubmit();
+        refreshBatchState();
         return;
       }
       if (isOpaqueToken(sessionId)) {
@@ -946,7 +1081,7 @@ function initNewPage() {
       showError(alert, "会话已创建，但返回的会话标识无效，请刷新商品入库列表查看。");
     } catch (err) {
       showError(alert, err.message);
-      refreshSubmit();
+      refreshBatchState();
     }
   });
 }

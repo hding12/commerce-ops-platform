@@ -10,7 +10,7 @@
 
   <section class="page-head">
     <h1>新建商品入库</h1>
-    <p class="muted">输入中文/西语自然语言并选择随机图片（至少满足其一即可开始），随后进入
+    <p class="muted">输入中文/西语产品描述并选择商品所有变体的主图，随后进入
       四步审核工作台生成可审核的商品审核稿。</p>
   </section>
 
@@ -19,33 +19,38 @@
   <form id="intake-new-form" class="card intake-card" novalidate>
     {# 自然语言输入 #}
     <fieldset class="fieldset">
-      <legend class="legend"><span class="step-index">1</span>描述商品（可选）</legend>
-      <label class="field-label" for="description">自然语言描述{% if not can_write %}（只读）{% endif %}</label>
+      <legend class="legend"><span class="step-index">1</span>描述商品<span class="required-mark">（必填）</span></legend>
+      <label class="field-label" for="description">中文/西语产品描述{% if not can_write %}（只读）{% endif %}</label>
       <textarea id="description" name="description" rows="6"
+        required aria-required="true" aria-describedby="description-hint"
         {% if not can_write %}readonly aria-readonly="true"{% endif %}
-        placeholder="可用中文或西班牙语描述商品：品类、版型、风格、材质、用途、目标人群等。例如：女士亚麻衬衫，V 领，宽松版型……"
+        placeholder="请用中文或西班牙语描述商品：品类、版型、风格、材质、用途、目标人群等。例如：女士亚麻衬衫，V 领，宽松版型……"
         maxlength="4000"></textarea>
-      <p class="hint muted">中文字段说明；正式商品值将保持西班牙语（es-CL）。</p>
+      <p id="description-hint" class="hint muted">请提供足以识别商品的产品描述；正式商品值将保持西班牙语（es-CL）。</p>
     </fieldset>
 
     {# 图片选择/拖入 #}
     <fieldset class="fieldset">
-      <legend class="legend"><span class="step-index">2</span>选择商品图片（可选）</legend>
+      <legend class="legend"><span class="step-index">2</span>选择商品所有变体的主图<span class="required-mark">（必填）</span></legend>
       {% if can_write %}
       <div id="dropzone" class="dropzone" tabindex="0" role="button"
-           aria-label="点击或拖拽图片到此处以选择商品图片">
+           aria-label="点击或拖拽图片到此处以选择商品所有变体的主图">
         <input id="file-input" name="files" type="file" multiple hidden
+               required aria-required="true" aria-label="商品所有变体的主图文件"
                accept="image/jpeg,image/png,image/webp" />
-        <p class="dropzone-title">点击选择，或将图片拖入此区域</p>
-        <p class="hint muted">格式：JPEG / PNG / WebP；最短边至少 800px；仅采用方图或竖图。
-          文件门禁最终以上传判定为准（服务端权威）。</p>
+        <p class="dropzone-title">选择商品所有变体的主图</p>
+        <p class="dropzone-action">点击选择，或将图片拖入此区域</p>
+        <p class="hint muted">支持 JPEG / PNG / WebP；最短边至少 800px；仅采用方图或竖图（竖图高必须大于宽）。
+          选择后会立即检查每张图片，任何一张不合格都会阻断整批提交。</p>
       </div>
 
-      <div class="file-list" aria-label="已选图片与逐文件状态">
+      <div class="file-list" aria-label="已选商品所有变体主图与逐文件校验状态">
         <ul id="file-status-list" class="file-status-list" aria-live="polite">
-          <li class="file-item file-empty muted">尚未选择图片</li>
+          <li class="file-item file-empty muted">尚未选择商品所有变体的主图</li>
         </ul>
       </div>
+      <div id="image-validation-summary" class="image-validation-summary" role="status"
+           aria-live="polite" aria-atomic="true" hidden></div>
 
       <div class="button-row">
         <button id="submit-intake" class="button button-primary" type="submit" disabled>提交入库</button>
@@ -59,9 +64,8 @@
       {% endif %}
     </fieldset>
 
-    <p class="hint muted">说明：仅格式与尺寸等本机可预检项会在此提示；合格媒体与逐文件
-      通过/拒绝/重复/警告最终以上传响应（服务端权威）为准，创建成功后跳转至对应会话工作台。
-      仅在填写了商品描述、或至少选择了一张未被拒绝的图片时可提交。</p>
+    <p id="intake-submit-hint" class="hint muted">提交前会逐张检查图片格式、尺寸和方向；产品描述与图片均为必填。
+      任何一张图片不符合要求，当前批次都不能提交。服务端仍会执行最终校验，创建成功后跳转至对应会话工作台。</p>
   </form>
 
   {% if can_write %}
