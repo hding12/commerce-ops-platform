@@ -53,7 +53,6 @@ from ..contracts import (
     RevisionMetadata,
     RevisionMetadataRepository,
 )
-from ..media.hero import HeroVersion, HeroVersionStatus
 from ..product.hero import HeroVersionBinding
 from ..contracts._tokens import clean_required_token
 
@@ -742,6 +741,9 @@ class ProductCatalogQueryService:
         direct = _select_thumbnail(product)
         if direct is not None or self._hero_versions is None:
             return direct
+        # 惰性导入避免 media.hero → product 包导出 → catalog 的初始化环。
+        from ..media.hero import HeroVersion, HeroVersionStatus
+
         versions = self._call(self._hero_versions.list, product_key, field="hero_versions")
         if not isinstance(versions, Sequence) or isinstance(versions, (str, bytes)):
             raise _state("hero_versions", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)

@@ -693,10 +693,12 @@ class Runtime:
         # 构造零 IO 副作用；面向 Web 的 ``ProductCatalogQueryService`` 复用同一
         # Revision 元数据仓库与同一个文件侧 Revision 适配器。
         product_catalog_repository = SQLiteProductCatalogRepository(database)
+        hero_versions = SQLiteHeroVersionRepository(database)
         product_catalog_query = ProductCatalogQueryService(
             metadata=revision_metadata_repository,
             catalog=product_catalog_repository,
             products=ProductCoreRevisionAdapter(revision_files),
+            hero_versions=hero_versions,
         )
         mutation_unit_of_work = SQLiteMutationUnitOfWork(database)
         audit_repository = SQLiteAuditEventRepository(database)
@@ -746,7 +748,7 @@ class Runtime:
         self._persisted_state = persisted_state
         # —— 真实业务仓库单例（Web/Worker 复用同一实例；构造零 IO 副作用）——
         self._channel_store = SQLiteChannelStore(database)
-        self._hero_versions = SQLiteHeroVersionRepository(database)
+        self._hero_versions = hero_versions
         self._product_gallery = SQLiteProductGalleryRepository(database)
         self._inventory_ledger = SQLiteInventoryLedgerRepository(database)
         self._purchase_costs = SQLitePurchaseCostRepository(database)

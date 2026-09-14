@@ -91,6 +91,7 @@
   font-size: 0.82em;
 }
 .cover-placeholder { color: var(--muted); font-size: 0.9em; }
+.product-cover [hidden] { display: none !important; }
 .cover-failure {
   display: flex;
   flex-direction: column;
