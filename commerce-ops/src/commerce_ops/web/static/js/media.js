@@ -18,12 +18,13 @@
  *     绑定进度；默认优先选最近可用且未归档的 READY 版本，否则选最近更新时间版本。
  *     详情按款式分组逐个启用中变体展示绑定主图缩略图、未绑定状态与可预览大图。READY
  *     只是“可用”的版本状态，不产生当前主图 / 默认主图业务字段。
- *   - 详情图：按款式分组、启用中变体同屏展示，每个变体一行有序缩略图条；添加 / 替换 /
- *     移除 / 上移 / 下移 / 拖拽排序全部走既有动作合同（set_ordered / replace_at /
- *     move）。移除按索引从有序数组删除（重复 SHA 也能精确删除指定位置），不新增删除
- *     API；拖拽用 Pointer Events（图片本体与顶部 ⋮⋮ 手柄均可 pointerdown，4px 位移
- *     阈值后 setPointerCapture，按指针相对卡片中心实时计算插入位置），不依赖原生透明
- *     拖影 / drop 命中 / HTML5 drag/drop。
+ *   - 详情图：先选款式、再选变体，页面只展示并编辑当前选中变体的有序缩略图条（不再按
+ *     款式同屏铺开全部变体编辑组）；添加 / 替换 / 移除 / 上移 / 下移 / 拖拽排序全部走
+ *     既有动作合同（set_ordered / replace_at / move）。移除按索引从有序数组删除（重复
+ *     SHA 也能精确删除指定位置），替换按索引定位，不新增删除 API；拖拽用 Pointer
+ *     Events（图片本体与卡片顶部 ⋮⋮ 手柄均可 pointerdown，4px 位移阈值后
+ *     setPointerCapture，按指针相对卡片中心实时计算插入位置），不依赖原生透明拖影 /
+ *     drop 命中 / HTML5 drag/drop。
  *   - 替换图片是单次交互：文件选择 change 后先上传 Gallery，再用返回 sha256 发
  *     replace_at；链路任一阶段失败都保留原列表并显示具体中文阶段。文件 input 每次
  *     完成后清空以允许重选同文件。
@@ -375,27 +376,68 @@ export function activeVariantsOf(view) {
           shas.push(item.sha256);
         }
       }
+      const styleValue = (typeof style.style_key === "string" && style.style_key)
+        ? style.style_key
+        : (typeof style.style_id === "string" ? style.style_id : "");
       out.push({
         variant_id: typeof v.variant_id === "string" ? v.variant_id : "",
         variant_key: typeof v.variant_key === "string" ? v.variant_key : "",
         style_name: typeof style.name === "string" ? style.name : "",
         style_key: typeof style.style_key === "string" ? style.style_key : "",
-        style_value: (typeof style.style_key === "string" && style.style_key)
-          ? style.style_key
-          : (typeof style.style_id === "string" ? style.style_id : ""),
+        style_value: styleValue,
         dimensions: dimensionText(v.dimensions),
         internal_sku: typeof v.internal_sku === "string" ? v.internal_sku : null,
         detail_media: media,
         shas,
         label: variantLabel(v, style),
+        short_label: variantShortLabel(v),
       });
     }
   }
   return out;
 }
 
-export function variantLabel(v, style) {
-  const styleName = style && typeof style.name === "string" ? style.name : "";
+//: 变体所属款式值（与服务端口径一致：style_key 优先，style_id 兜底，最后退回展示名）。
+export function variantStyleValue(v) {
+  if (!v || typeof v !== "object") return "";
+  if (typeof v.style_value === "string" && v.style_value) return v.style_value;
+  if (typeof v.style_key === "string" && v.style_key) return v.style_key;
+  return typeof v.style_name === "string" ? v.style_name : "";
+}
+
+//: 启用中款式列表（按工作区顺序去重；只含当前有启用中变体的款式）。详情图先选款式，
+//: 所以这里就是款式选择器的唯一数据源。
+export function activeStyleGroups(actives) {
+  const groups = [];
+  const byKey = new Map();
+  for (const v of (Array.isArray(actives) ? actives : [])) {
+    if (!v || typeof v !== "object") continue;
+    const key = variantStyleValue(v);
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        style_value: key,
+        style_name: v.style_name || key || "（未命名款式）",
+        count: 0,
+      };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    group.count += 1;
+  }
+  return groups;
+}
+
+//: 指定款式的启用中变体；款式值缺失或已不存在时返回空数组（绝不跨款式回退）。
+export function variantsForStyle(actives, styleValue) {
+  const key = typeof styleValue === "string" ? styleValue : "";
+  if (!key) return [];
+  return (Array.isArray(actives) ? actives : []).filter(
+    (v) => v && typeof v === "object" && variantStyleValue(v) === key);
+}
+
+//: 变体紧凑标签（不含款式名前缀）：用于当前款式下的 chip 选择器。
+export function variantShortLabel(v) {
   const key = v && typeof v.variant_key === "string" ? v.variant_key : "";
   const dims = v ? dimensionText(v.dimensions) : "";
   const dimParts = dims ? dims.split(" · ") : [];
@@ -403,7 +445,12 @@ export function variantLabel(v, style) {
   const cleanDims = key && dimParts.length > 0 && dimParts[0] === key
     ? dimParts.slice(1).join(" · ") : dims;
   const bits = [key, cleanDims].filter(Boolean);
-  const base = bits.length ? bits.join(" · ") : "（未命名变体）";
+  return bits.length ? bits.join(" · ") : "（未命名变体）";
+}
+
+export function variantLabel(v, style) {
+  const styleName = style && typeof style.name === "string" ? style.name : "";
+  const base = variantShortLabel(v);
   return styleName ? `${styleName} / ${base}` : base;
 }
 
@@ -1003,8 +1050,9 @@ function paintBusy(on, label) {
   for (const node of busies) {
     node.textContent = on ? "正在保存…" : "";
   }
-  // “应用到全部启用中变体”按钮在保存期间禁用，写结束立即恢复（与写队列生命周期同步）。
-  syncApplyAllDisabled();
+  // 详情图写控件（变体 chip / 卡片工具 / 无图添加入口）与“应用到全部启用中变体”
+  // 按钮在保存期间禁用，写结束立即恢复（与写队列生命周期同步）。
+  syncBusyControls();
 }
 
 /* ---------------------------------------------------------------------------
@@ -1027,16 +1075,35 @@ function clearNode(node) {
   if (node) node.replaceChildren();
 }
 
-//: 选中变体：保留仍存在的选择，否则回退到第一个启用中变体（详情图源变体）。
+//: 选中款式（详情图先选款式）：保留仍存在的选择；否则取当前选中变体所属款式，
+//: 再否则回退到第一个启用中款式（与服务端默认一致）。
+function defaultStyleSelection(stateNow) {
+  const actives = currentVariants(stateNow);
+  const groups = activeStyleGroups(actives);
+  if (groups.length === 0) {
+    stateNow.selectedStyleId = null;
+    return;
+  }
+  const want = stateNow.selectedStyleId;
+  if (want && groups.some((g) => g.style_value === want)) return;
+  const holder = actives.find((v) => v.variant_id === stateNow.selectedVariantId);
+  const holderStyle = holder ? variantStyleValue(holder) : "";
+  stateNow.selectedStyleId = holderStyle || groups[0].style_value;
+}
+
+//: 选中变体（当前编辑对象）：在当前款式内保留仍存在的选择，否则回退到该款式第一个
+//: 启用中变体；款式无变体时（数据异常）才退回全量首个。
 function defaultSelection(stateNow) {
-  const actives = activeVariantsOf(stateNow.view);
-  if (actives.length === 0) {
+  const actives = currentVariants(stateNow);
+  const pool = variantsForStyle(actives, stateNow.selectedStyleId);
+  const visible = pool.length > 0 ? pool : actives;
+  if (visible.length === 0) {
     stateNow.selectedVariantId = null;
     return;
   }
   const want = stateNow.selectedVariantId;
-  if (want && actives.some((v) => v.variant_id === want)) return;
-  stateNow.selectedVariantId = actives[0].variant_id;
+  if (want && visible.some((v) => v.variant_id === want)) return;
+  stateNow.selectedVariantId = visible[0].variant_id;
 }
 
 //: 选中版本：保留仍存在的选择，否则按默认规则（最近可用 READY，其次最近更新时间）。
@@ -1052,6 +1119,7 @@ async function refreshAll({ label = "" } = {}) {
   state.view = loaded.view;
   state.gallery = loaded.gallery;
   state.hero = loaded.hero;
+  defaultStyleSelection(state);
   defaultSelection(state);
   defaultHeroSelection(state);
   renderAll();
@@ -1250,17 +1318,20 @@ function renderGalleryPanel() {
 }
 
 /* ---------------------------------------------------------------------------
- * 详情图区（按款式分组，启用中变体同屏展示）
+ * 详情图区（先选款式 → 再选变体 → 只维护当前选中变体的有序详情图）
  * ------------------------------------------------------------------------- */
 
 function currentVariants(stateNow) {
   return activeVariantsOf(stateNow.view);
 }
 
+//: 当前选中变体（只在当前款式内查找；该款式无可选变体时才退回全量首个）。
 function currentVariant(stateNow) {
   const actives = currentVariants(stateNow);
-  return actives.find((v) => v.variant_id === stateNow.selectedVariantId)
-    || actives[0] || null;
+  const pool = variantsForStyle(actives, stateNow.selectedStyleId);
+  const visible = pool.length > 0 ? pool : actives;
+  return visible.find((v) => v.variant_id === stateNow.selectedVariantId)
+    || visible[0] || null;
 }
 
 function currentDetailShas(stateNow) {
@@ -1268,63 +1339,40 @@ function currentDetailShas(stateNow) {
   return v ? v.shas.slice() : [];
 }
 
-function styleFilterValue(styleSelect) {
-  return styleSelect && !styleSelect.disabled ? (styleSelect.value || "") : "";
-}
-
-function filterByStyle(actives, styleValue) {
-  if (!styleValue) return actives.slice();
-  return actives.filter((v) => v.style_value === styleValue);
-}
-
-//: 款式选择器状态同步：载入成功且存在带启用中变体的款式 → 移除 disabled 与 aria-busy
-//: 并填入款式选项（选项与 change 监听只做一次，重复渲染不重复建项 / 不重复监听）；
-//: 无启用中款式 → 保持 disabled（不可写）并给出明确空态文案，同时结束加载标记。
+//: 款式选择器状态同步：载入成功且存在启用中款式 → 移除 disabled 与 aria-busy，选项
+//: 只来自当前启用中款式（无“全部款式”通配，必须先落到具体款式）；无启用中款式 →
+//: 保持 disabled（不可写）并给出明确空态文案，同时结束加载标记。选项每次按最新数据
+//: 重建（刷新后不残留旧款式），change 监听只绑定一次。
 function syncStyleSelect(select, actives) {
   // 载入标记结束：选择器不再处于“忙”态（成功或空态都移除，避免永久 loading）。
   select.removeAttribute("aria-busy");
-  const styles = (Array.isArray(actives) ? actives : []).reduce((acc, v) => {
-    const key = v.style_value || "";
-    if (!key || acc.has(key)) return acc;
-    acc.set(key, { key, name: v.style_name || key, count: 0 });
-    return acc;
-  }, new Map());
-  for (const v of (Array.isArray(actives) ? actives : [])) {
-    const entry = styles.get(v.style_value || "");
-    if (entry) entry.count += 1;
-  }
-  if (styles.size === 0) {
+  const groups = activeStyleGroups(actives);
+  if (groups.length === 0) {
     select.disabled = true;
-    if (select.dataset.mdPopulated) {
-      select.dataset.mdPopulated = "";
-      for (let i = select.options.length - 1; i >= 0; i -= 1) {
-        if (select.options[i].value) select.remove(i);
-      }
-    }
-    let ph = Array.from(select.options).find((o) => !o.value);
-    if (!ph) {
-      ph = el("option", { value: "", text: "" });
-      select.append(ph);
-    }
-    ph.textContent = "无启用中款式或变体";
+    select.replaceChildren(el("option", { value: "", text: "无启用中款式或变体" }));
+    select.value = "";
     return;
   }
   select.disabled = false;
-  if (!select.dataset.mdPopulated) {
-    select.dataset.mdPopulated = "1";
-    select.replaceChildren(el("option", { value: "", text: "全部款式" }));
-    for (const entry of styles.values()) {
-      select.append(el("option", {
-        value: entry.key,
-        text: `${entry.name}（${entry.count} 个启用中变体）`,
-      }));
-    }
+  select.replaceChildren();
+  for (const group of groups) {
+    select.append(el("option", {
+      value: group.style_value,
+      text: `${group.style_name}（${group.count} 个启用中变体）`,
+    }));
+  }
+  select.value = state.selectedStyleId || "";
+  if (!select.dataset.mdBound) {
+    select.dataset.mdBound = "1";
     select.addEventListener("change", () => {
-      state.selectedStyleId = select.value || null;
+      const next = select.value || "";
+      state.selectedStyleId = next;
+      // 换款式即换编辑上下文：当前变体回退到该款式第一个启用中变体。
+      const first = variantsForStyle(currentVariants(state), next)[0];
+      state.selectedVariantId = first ? first.variant_id : null;
       renderDetailPanel();
     });
   }
-  select.value = state.selectedStyleId || "";
 }
 
 //: 详情“编辑操作”区的动态状态宿主。宿主与页面壳固定的 #detail-add-input /
@@ -1371,12 +1419,14 @@ function renderDetailActions(actions, variant, actives) {
     ensureApplyAllButton();
   }
   host.append(el("p", { class: "md-actions-line",
-    text: `选中变体：${variant.label} · ${variant.shas.length} 张详情图` }));
+    text: `当前变体：${variant.label} · ${variant.shas.length} 张详情图`
+      + `（款式：${variant.style_name || "（未命名款式）"}）` }));
   host.append(el("p", { class: "md-actions-hint",
-    text: "拖动缩略图或顶部 ⋮⋮ 手柄可调整顺序；每张图提供上移、下移、替换与移除。"
+    text: "先选款式再选变体，本页只维护当前变体的有序详情图。"
+      + "拖动缩略图或卡片顶部 ⋮⋮ 手柄可调整顺序；每张图提供上移、下移、替换与移除。"
       + "保存期间请勿再次操作。" }));
   host.append(el("span", { "data-md-busy": "1", class: "md-busy" }));
-  syncApplyAllDisabled();
+  syncBusyControls();
 }
 
 function renderDetailPanel() {
@@ -1390,102 +1440,124 @@ function renderDetailPanel() {
   const variant = currentVariant(state);
 
   if (styleSelect) syncStyleSelect(styleSelect, actives);
-  const visible = filterByStyle(actives, styleFilterValue(styleSelect));
-
-  if (variantList) {
-    clearNode(variantList);
-    if (actives.length === 0) {
-      variantList.append(el("p", { class: "md-empty",
-        text: "没有启用中款式与变体：详情图为只读空态。" }));
-    } else {
-      variantList.append(el("p", { class: "field-label", text: "变体" }));
-      const chipRow = el("div", { class: "md-variant-chips" });
-      for (const v of visible) {
-        const chip = button(`${v.label}（${v.shas.length}）`,
-          "md-variant-chip"
-          + (v.variant_id === variant.variant_id ? " is-selected" : ""), () => {
-            // 只切换“当前选中变体”（添加 / 应用到全部的操作对象），
-            // 不改动款式筛选 → 保持启用中变体同屏展示。
-            state.selectedVariantId = v.variant_id;
-            renderDetailPanel();
-          });
-        chip.setAttribute("aria-pressed",
-          v.variant_id === variant.variant_id ? "true" : "false");
-        chipRow.append(chip);
-      }
-      variantList.append(chipRow);
-    }
-  }
-
+  renderVariantChips(variantList, actives, variant);
   renderDetailActions(actions, variant, actives);
-
-  if (listEl) {
-    if (actives.length === 0) {
-      clearNode(listEl);
-      listEl.append(el("h3", { class: "block-title", text: "详情图列表" }));
-      listEl.append(el("p", { class: "md-empty",
-        text: "没有启用中变体，暂无详情图可显示。" }));
-    } else {
-      renderDetailGroups(listEl, visible, variant);
-    }
-  }
+  renderCurrentVariantWorkspace(listEl, variant, actives.length);
 }
 
-function renderDetailGroups(listEl, visible, selectedVariant) {
-  clearNode(listEl);
-  listEl.append(el("h3", { class: "block-title", text: "详情图列表" }));
-  if (visible.length === 0) {
-    listEl.append(el("p", { class: "md-empty",
-      text: "当前款式筛选下没有启用中变体。" }));
+//: 变体选择器：只展示当前选中款式下的启用中变体；chip 用 aria-pressed 表达当前态，
+//: 点击只切换当前编辑上下文（不改款式、不写数据）；写入期间禁用，避免写错对象。
+function renderVariantChips(variantList, actives, variant) {
+  if (!variantList) return;
+  clearNode(variantList);
+  variantList.append(el("p", { class: "field-label", text: "变体" }));
+  if (actives.length === 0) {
+    variantList.append(el("p", { class: "md-empty",
+      text: "没有启用中款式与变体：详情图为只读空态。" }));
     return;
   }
-  for (const group of groupVariantsByStyle(visible)) {
-    const section = el("section", { class: "md-style-group" });
-    const head = el("header", { class: "md-style-head" });
-    head.append(el("h4", { class: "md-style-name",
-      text: group.style_name || "（未命名款式）" }));
-    head.append(statusTag(itemStatusZh("active"), "active", "md-status-chip"));
-    head.append(el("span", { class: "md-style-count muted",
-      text: `${group.variants.length} 个启用中变体` }));
-    section.append(head);
-    for (const variant of group.variants) {
-      section.append(renderVariantBlock(variant, selectedVariant));
-    }
-    listEl.append(section);
+  const styleVariants = variantsForStyle(actives, state.selectedStyleId);
+  if (styleVariants.length === 0) {
+    variantList.append(el("p", { class: "md-empty",
+      text: "该款式下没有启用中变体。" }));
+    return;
   }
+  const chipRow = el("div", { class: "md-variant-chips" });
+  for (const v of styleVariants) {
+    const selected = !!variant && v.variant_id === variant.variant_id;
+    const chip = button(`${v.short_label || v.label}（${v.shas.length}）`,
+      "md-variant-chip" + (selected ? " is-selected" : ""), () => {
+        if (isBusy()) {
+          alertError("上一操作仍在保存，请稍候再试");
+          return;
+        }
+        state.selectedVariantId = v.variant_id;
+        renderDetailPanel();
+      });
+    chip.setAttribute("aria-pressed", selected ? "true" : "false");
+    chip.setAttribute("aria-label",
+      `${selected ? "当前变体：" : "切换到变体："}${v.label}`
+      + `（${v.shas.length} 张详情图）`);
+    chip.disabled = isBusy();
+    chipRow.append(chip);
+  }
+  variantList.append(chipRow);
 }
 
-function renderVariantBlock(variant, selectedVariant) {
-  const block = el("article", {
-    class: "md-variant-block"
-      + (selectedVariant && variant.variant_id === selectedVariant.variant_id
-        ? " is-selected" : ""),
-    "data-variant": variant.variant_id,
-  });
-  const head = el("header", { class: "md-variant-head" });
-  head.append(el("h5", { class: "md-variant-name", text: variant.label }));
+//: 当前变体工作区：只渲染当前选中变体的有序缩略图条；无图时在同一位置给出添加入口。
+function renderCurrentVariantWorkspace(listEl, variant, activeCount) {
+  if (!listEl) return;
+  clearNode(listEl);
+  listEl.append(el("h3", { class: "block-title", text: "当前变体详情图" }));
+  if (!variant) {
+    listEl.append(el("p", { class: "md-empty", text: activeCount === 0
+      ? "没有启用中变体，暂无详情图可显示。"
+      : "请先选择款式与变体，再维护其详情图。" }));
+    return;
+  }
+  const head = el("header", { class: "md-current-head" });
+  head.append(el("h4", { class: "md-current-name", text: variant.label }));
   head.append(statusTag(itemStatusZh("active"), "active", "md-status-chip"));
   const bits = [];
   if (variant.internal_sku) bits.push(`SKU ${variant.internal_sku}`);
   bits.push(`${variant.shas.length} 张详情图`);
-  head.append(el("span", { class: "md-variant-meta muted",
+  bits.push(`款式：${variant.style_name || "（未命名款式）"}`);
+  head.append(el("span", { class: "md-current-meta muted",
     text: bits.join(" · ") }));
-  block.append(head);
+  listEl.append(head);
 
   const strip = el("div", { class: "md-strip", "data-variant": variant.variant_id,
     "aria-label": `${variant.label} 详情图缩略图条` });
   if (variant.shas.length === 0) {
-    strip.append(el("p", { class: "md-empty",
-      text: "该变体暂无详情图。" + (state.canWrite
-        ? " 可先选中该变体再添加图片。" : "") }));
+    strip.append(el("p", { class: "md-empty", text: state.canWrite
+      ? "该变体暂无详情图，可在同一位置直接添加第一张。"
+      : "该变体暂无详情图。" }));
   } else {
     for (let i = 0; i < variant.shas.length; i += 1) {
       strip.append(renderMediaCard(variant, i, strip));
     }
+  }
+  // 空态与非空列表都在同一位置提供添加入口（旧版交互：卡片末尾的“添加图片”卡）。
+  if (state.canWrite) strip.append(stripAddControl(variant));
+  if (variant.shas.length > 0) {
     strip.append(el("span", { class: "md-drop-marker", hidden: true }));
   }
-  block.append(strip);
-  return block;
+  listEl.append(strip);
+  // workspace 重绘会新建卡片工具 / 写控件，写入中重绘后必须再次同步 busy 禁用态
+  // （在 listEl 追加完成之后调用，保证新建控件立即进入正确的禁用态）。
+  syncBusyControls();
+}
+
+//: 当前变体缩略图条的同位置添加入口（空态与非空列表共用）：选文件后立即上传并追加到
+//: 当前变体有序列表末尾。
+function stripAddControl(variant) {
+  const input = el("input", {
+    type: "file", accept: "image/jpeg,image/png,image/webp",
+    class: "md-file-input", "aria-label": "为当前变体添加详情图", tabindex: "-1",
+  });
+  const btn = el("button", {
+    type: "button", class: "md-file-trigger md-add-tile", text: "添加图片",
+    "aria-label": "选择文件为当前变体添加详情图（选后立即上传追加）",
+    disabled: isBusy(),
+  });
+  btn.addEventListener("click", () => {
+    if (isBusy()) {
+      alertError("上一操作仍在保存，请稍候再试");
+      return;
+    }
+    input.click();
+  });
+  input.addEventListener("change", () => {
+    if (!input.files || input.files.length === 0) return;
+    const file = input.files[0];
+    input.value = "";
+    const target = currentVariant(state);
+    if (!target || target.variant_id !== variant.variant_id) return;
+    addDetailImage(target, file).catch(() => { /* 错误已提示 */ });
+  });
+  const wrap = el("span", { class: "md-file-trigger-wrap md-add-tile-wrap" });
+  wrap.append(btn, input);
+  return wrap;
 }
 
 function renderMediaCard(variant, index, strip) {
@@ -1542,6 +1614,7 @@ function moveToolButton(variant, index, sha, label, direction) {
   const btn = el("button", {
     type: "button", class: "md-card-tool md-move-btn",
     text: label, disabled: target == null,
+    "data-md-boundary": target == null ? "1" : null,
     "aria-label": `${label}第 ${index + 1} 张详情图`,
   });
   btn.addEventListener("click", () => {
@@ -2050,6 +2123,20 @@ function syncApplyAllDisabled() {
   if (!host) return;
   const btn = host.querySelector("button");
   if (btn) btn.disabled = isBusy();
+}
+
+//: 详情图写控件禁用态同步：写入期间锁定变体 chip / 卡片写工具 / 无图添加入口；
+//: 首尾边界本来不可用的上移 / 下移（data-md-boundary）在写结束后仍保持不可用；
+//: 只读入口（大图预览）不因写入被禁用。
+function syncBusyControls() {
+  const busy = isBusy();
+  const nodes = document.querySelectorAll(
+    ".md-variant-chip, .md-move-btn, .md-remove-btn, .md-replace-btn,"
+    + " .md-add-tile");
+  for (const node of nodes) {
+    node.disabled = busy || node.dataset.mdBoundary === "1";
+  }
+  syncApplyAllDisabled();
 }
 
 function applyToAllClicked() {

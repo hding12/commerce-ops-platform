@@ -279,6 +279,18 @@ out.sameOrder = {
 out.activeIds = actives.map((v) => v.variant_id);
 out.activeCount = actives.length;
 out.dupDetailKept = actives[0].shas.length === 2;
+
+// ---- 详情图：先选款式再选变体的纯规则 ----
+// 启用中款式（归档款式遮蔽其启用中变体）+ 款式内启用中变体筛选 + 紧凑变体标签
+out.styleGroups = m.activeStyleGroups(actives)
+  .map((g) => ({ value: g.style_value, name: g.style_name, count: g.count }));
+out.styleVariants = {
+  defaultStyle: m.variantsForStyle(actives, "default").map((v) => v.variant_id),
+  unknownStyle: m.variantsForStyle(actives, "viejo").length,
+  emptyValue: m.variantsForStyle(actives, "").length,
+};
+out.shortLabels = actives.map((v) => v.short_label);
+out.styleGroupsEmpty = m.activeStyleGroups([]).length;
 out.dims = m.dimensionText({ color: "azul", size: "m" });
 out.dimsEmpty = m.dimensionText({});
 out.dimsArr = m.dimensionText([{ color: "negro" }, { size: "uni" }]);
@@ -851,9 +863,10 @@ def test_media_js_file_triggers_are_independent_buttons() -> None:
     """文件触发控件：独立 type=button 触发隐藏 input；input 不嵌套在 label/button 内，
     避免原生 label 转发与手动 click 的重复激活；拖拽排除按钮与输入。"""
     src = _code_only()
-    # 三个文件触发点（详情替换 / 添加详情图 / Hero 上传绑定）都是 md-file-trigger 按钮
-    assert src.count('class: "md-file-trigger') >= 3
-    assert src.count("input.click()") == 3
+    # 四个文件触发点（详情替换 / 添加详情图 / 无图变体同位置添加 / Hero 上传绑定）
+    # 都是 md-file-trigger 按钮，各自由独立隐藏 input + input.click() 触发
+    assert src.count('class: "md-file-trigger') >= 4
+    assert src.count("input.click()") == 4
     # input 与按钮/标签解耦：不存在把 file input 嵌套进 label/button 的拼接
     assert "label.append(input)" not in src
     assert "button.append(input)" not in src
@@ -909,6 +922,19 @@ def test_js_active_variants_dimension_and_status(facts: dict[str, Any]) -> None:
     assert ps["itemStopping"] == "未知状态"
     assert ps["itemStopped"] == "未知状态"
     assert ps["itemUnknown"] == "未知状态"
+
+
+def test_js_detail_style_groups_and_style_scoped_variants(facts: dict[str, Any]) -> None:
+    """先选款式再选变体：款式列表只含启用中款式（归档款式遮蔽其变体），变体列表必须
+    按款式筛选（未知 / 空款式值不回退到全量）；变体 chip 用紧凑标签（不含款式名前缀）。"""
+    assert facts["styleGroups"] == [
+        {"value": "default", "name": "Dinosaurio", "count": 2}]
+    assert facts["styleGroupsEmpty"] == 0
+    sv = facts["styleVariants"]
+    assert sv["defaultStyle"] == ["v-1", "v-2"]
+    assert sv["unknownStyle"] == 0   # 归档 / 未知款式值 → 空，不跨款式回退
+    assert sv["emptyValue"] == 0
+    assert facts["shortLabels"] == ["azul · m", "verde"]
 
 
 def test_js_hero_version_default_selection_and_dates(facts: dict[str, Any]) -> None:
@@ -1231,8 +1257,9 @@ def test_js_time_bytes_and_gallery_usage_filter(facts: dict[str, Any]) -> None:
 # ================================================================ 源码级回归（媒体控件生命周期 S4-03B）
 
 def test_media_js_detail_style_select_enables_on_active_styles() -> None:
-    """款式选择器：载入成功且有启用中款式 → 移除 disabled 与 aria-busy；无启用中款式 →
-    保持 disabled 并显示明确空态；选项与 change 监听只构建一次（mdPopulated 守卫）。"""
+    """款式选择器：载入成功且有启用中款式 → 移除 disabled 与 aria-busy，选项只来自
+    启用中款式（无“全部款式”通配项）；无启用中款式 → 保持 disabled 并显示明确空态；
+    change 监听只绑定一次，切换款式时把当前变体回退到该款式第一个启用中变体。"""
     src = _code_only()
     # 模板初始为 disabled + aria-busy：载入结束必须二者都处理
     assert 'select.removeAttribute("aria-busy")' in src
@@ -1240,11 +1267,100 @@ def test_media_js_detail_style_select_enables_on_active_styles() -> None:
     assert "select.disabled = true;" in src           # 无启用中款式 → 保持不可写
     # 无启用中款式时不残留“载入中”占位，给出明确空态文案
     assert "无启用中款式或变体" in src
-    # 重复 refreshAll / renderDetailPanel 不得重复建项 / 重复绑 change
-    assert 'select.dataset.mdPopulated = "1";' in src
-    assert "if (!select.dataset.mdPopulated) {" in src
-    # 选择器 value 与模型中的款式筛选同步
+    # 选项每次按当前启用中款式重建（数据刷新后不残留旧款式），change 监听只绑一次
+    assert "activeStyleGroups(actives)" in src
+    assert "select.replaceChildren();" in src
+    assert 'select.dataset.mdBound = "1";' in src
+    assert "if (!select.dataset.mdBound) {" in src
+    # 不再提供“全部款式”通配：必须先落到具体款式才能选变体
+    assert "全部款式" not in src
+    # 切换款式 → 当前变体回退到该款式第一个启用中变体
+    assert "variantsForStyle(currentVariants(state), next)[0]" in src
+    assert "state.selectedStyleId = next;" in src
+    # 选择器 value 与模型中的当前款式同步
     assert "select.value = state.selectedStyleId || " in src
+
+
+def test_media_js_detail_current_variant_only_and_index_actions() -> None:
+    """详情图：只渲染当前选中变体的有序缩略图条（不再按款式铺开全部变体的编辑组）；
+    上移 / 下移 / 拖拽走既有 move，移除按索引走既有 set_ordered（重复 SHA 不折叠），
+    不新增删除动作。"""
+    src = _code_only()
+    # 单当前变体工作区：旧的“按款式分组 + 多块变体编辑组”渲染已移除
+    for dropped in ("renderDetailGroups", "renderVariantBlock",
+                    "md-style-group", "md-variant-block"):
+        assert dropped not in src, f"详情图不应再铺开多变体编辑组：{dropped}"
+    # 当前变体工作区渲染唯一入口
+    assert "function renderCurrentVariantWorkspace(listEl, variant, activeCount)" in src
+    assert "renderCurrentVariantWorkspace(listEl, variant, actives.length)" in src
+    assert "variantsForStyle(" in src
+    assert "md-strip" in src
+    # 上移 / 下移：纯函数算目标下标 + 既有 move 动作
+    assert "shiftIndex(index, direction, variant.shas.length)" in src
+    assert 'postDetailAction("move", {' in src
+    # 移除：按索引重建有序数组后走既有 set_ordered
+    assert "shasWithoutIndex(current, index)" in src
+    assert 'postDetailAction("set_ordered", {' in src
+    # 不新增删除动作 / 不引入其它详情图写动作
+    assert "remove_at" not in src and "delete_media" not in src
+    for action in ("set_ordered", "replace_at", "move", "apply_source_to_all"):
+        assert f'"{action}"' in src
+    # 应用操作文案统一为“全部启用中变体”
+    assert "应用到全部启用中变体" in src
+    assert "应用到全部变体" not in src
+
+
+def test_media_js_detail_style_then_variant_selection_and_empty_add_entry() -> None:
+    """先选款式再选变体：变体 chip 只在当前款式下渲染、当前态用 aria-pressed；当前变体
+    无图时在缩略图条同一位置提供添加入口；每张卡片保留共享大图预览入口。"""
+    src = _code_only()
+    # 变体 chip 只取当前款式的启用中变体，并用 aria-pressed 表达当前态
+    assert "variantsForStyle(actives, state.selectedStyleId)" in src
+    assert '"md-variant-chips"' in src
+    assert '"md-variant-chip"' in src
+    assert 'chip.setAttribute("aria-pressed"' in src
+    # 切换变体只改当前编辑上下文，不改变款式选择
+    assert "state.selectedVariantId = v.variant_id;" in src
+    # 无图时在同一缩略图条位置提供添加入口（选文件即上传追加）；非空列表也在卡片末尾
+    # 提供同一入口（旧版交互），两处共用同一实现
+    assert "md-add-tile" in src
+    assert "该变体暂无详情图" in src
+    assert "addDetailImage(target, file)" in src
+    workspace = src.split("function renderCurrentVariantWorkspace")[1]
+    workspace = workspace.split("function ")[0]
+    assert "\n  if (state.canWrite) strip.append(stripAddControl(variant));" in workspace
+    # 添加入口不在 length === 0 分支内：空态与非空列表都会渲染
+    empty_branch = workspace.split("if (variant.shas.length === 0) {")[1]
+    empty_branch = empty_branch.split("} else {")[0]
+    assert "stripAddControl" not in empty_branch
+    assert "strip.append(renderMediaCard(variant, i, strip));" in workspace
+    # workspace 重绘完成后再次同步 busy 禁用态（卡片工具在保存中视觉 disabled）
+    assert workspace.index("listEl.append(strip);") \
+        < workspace.index("syncBusyControls();")
+    assert "renderCurrentVariantWorkspace(listEl, variant, actives.length)" in src
+    # 每张卡片保留共享预览入口（共享层缺失时才回退内联查看器）
+    assert "openPreviewFor(sha" in src
+    assert "openSharedPreview" in src
+    # 写入期间只锁定写控件：大图预览（只读能力）不被禁用
+    busy_body = src.split("function syncBusyControls")[1][:400]
+    for control in (".md-variant-chip", ".md-move-btn", ".md-remove-btn",
+                    ".md-replace-btn", ".md-add-tile"):
+        assert control in busy_body, f"写入期间应锁定 {control}"
+    assert ".md-preview-btn" not in busy_body
+
+
+def test_media_js_detail_selection_survives_refresh_when_still_present() -> None:
+    """数据刷新（载入 / 写入后重载）后保留仍存在的款式与变体选择，选择消失才回退到
+    第一个启用中款式及其第一个启用中变体。"""
+    src = _code_only()
+    assert "function defaultStyleSelection(stateNow)" in src
+    assert "defaultStyleSelection(state);" in src
+    assert "function defaultSelection(stateNow)" in src
+    assert "groups.some((g) => g.style_value === want)" in src
+    assert "variantsForStyle(actives, stateNow.selectedStyleId)" in src
+    assert "visible.some((v) => v.variant_id === want)" in src
+    assert "stateNow.selectedVariantId = visible[0].variant_id;" in src
+
 
 
 def test_media_js_detail_actions_preserve_controls_lifecycle() -> None:
@@ -1337,27 +1453,6 @@ def test_media_js_hero_list_dates_progress_and_low_weight_tags() -> None:
     # READY 不充当当前 / 默认主图：不出现对应业务字段名
     for token in ("is_default", "default_hero", "current_hero", "hero_is_default"):
         assert token not in src, f"不得引入默认 / 当前主图字段：{token}"
-
-
-def test_media_js_detail_grouped_by_style_and_index_actions() -> None:
-    """详情图：按款式分组、变体同屏；上移 / 下移 / 拖拽走既有 move，移除按索引走既有
-    set_ordered（重复 SHA 不折叠），不新增删除动作。"""
-    src = _code_only()
-    assert "groupVariantsByStyle(visible)" in src
-    assert "md-style-group" in src and "md-strip" in src
-    # 上移 / 下移：纯函数算目标下标 + 既有 move 动作
-    assert "shiftIndex(index, direction, variant.shas.length)" in src
-    assert 'postDetailAction("move", {' in src
-    # 移除：按索引重建有序数组后走既有 set_ordered
-    assert "shasWithoutIndex(current, index)" in src
-    assert 'postDetailAction("set_ordered", {' in src
-    # 不新增删除动作 / 不引入其它详情图写动作
-    assert "remove_at" not in src and "delete_media" not in src
-    for action in ("set_ordered", "replace_at", "move", "apply_source_to_all"):
-        assert f'"{action}"' in src
-    # 应用操作文案统一为“全部启用中变体”
-    assert "应用到全部启用中变体" in src
-    assert "应用到全部变体" not in src
 
 
 def test_media_js_status_wording_unified() -> None:

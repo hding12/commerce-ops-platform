@@ -127,24 +127,24 @@
           </div>
         </section>
 
-        {# ===== 详情图（按款式分组，全部启用中变体同屏） ===== #}
+        {# ===== 详情图（先选款式 → 再选变体 → 只维护当前选中变体的有序详情图） ===== #}
         <section id="panel-detail" class="section-panel" data-section="detail"
                  aria-labelledby="detail-title"{% if section != 'detail' %} hidden{% endif %}{% if section == 'detail' %} aria-current="page"{% endif %}>
           <header class="panel-head">
             <h2 id="detail-title">详情图</h2>
-            <p class="panel-desc muted">按款式分组，启用中变体同屏展示；每个变体一行有序缩略图，
+            <p class="panel-desc muted">先选择款式，再选择变体；页面只显示并编辑当前选中变体的有序详情图片，
               支持拖拽或按钮调整顺序、替换与移除。图片为商品原语言内容。</p>
           </header>
           <div class="detail-pick">
             <div class="field-group">
-              <label class="field-label" for="detail-style-select">款式筛选</label>
+              <label class="field-label" for="detail-style-select">款式</label>
               <select id="detail-style-select" disabled aria-busy="true">
                 <option value="">正在载入款式…</option>
               </select>
             </div>
             <div id="detail-variant-list" class="variant-picker" aria-label="变体选择">
               <p class="field-label">变体</p>
-              <p class="state-line muted">正在载入启用中变体…</p>
+              <p class="state-line muted">先选择款式，再选择该款式下的启用中变体。</p>
             </div>
           </div>
           <div id="detail-actions" class="block" aria-label="详情图编辑操作">
@@ -158,9 +158,9 @@
               <p class="hint muted">把当前选中变体的详情图顺序覆盖到该款式下其余启用中变体。</p>
             </div>
           </div>
-          <div id="detail-list" class="block" aria-label="按款式分组的详情图列表">
-            <h3 class="block-title">详情图列表</h3>
-            <p class="state-line muted">正在载入详情图…</p>
+          <div id="detail-list" class="block" aria-label="当前变体详情图">
+            <h3 class="block-title">当前变体详情图</h3>
+            <p class="state-line muted">正在载入当前选中变体的详情图…</p>
           </div>
         </section>
 

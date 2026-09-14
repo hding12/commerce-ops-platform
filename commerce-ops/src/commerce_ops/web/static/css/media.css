@@ -435,15 +435,17 @@
 .md-bind-choice:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .md-bind-upload { margin-top: 6px; }
 
-/* ---------- 详情图：款式/变体筛选 + 分组缩略图条 ---------- */
+/* ---------- 详情图：先选款式 / 再选变体 + 当前变体有序缩略图条 ---------- */
 .detail-pick {
   display: grid;
-  grid-template-columns: minmax(200px, 320px) minmax(0, 1fr);
+  grid-template-columns: minmax(180px, 260px) minmax(0, 1fr);
   gap: var(--space-3);
+  align-items: end;
   margin: var(--space-1) 0 var(--space-2);
 }
 .detail-pick select { width: 100%; }
 .variant-picker { min-width: 0; }
+.variant-picker .field-label { margin: 0 0 4px; }
 .md-variant-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .md-variant-chip {
   padding: 3px 10px;
@@ -460,6 +462,31 @@
   font-weight: 600;
 }
 .md-variant-chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.md-variant-chip:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* 当前变体工作区：紧凑信息头 + 同位置添加入口 */
+.md-current-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 4px;
+}
+.md-current-name { margin: 0; font-size: 0.95rem; }
+.md-current-meta { font-size: 0.82em; }
+.md-add-tile-wrap { display: inline-block; }
+.md-add-tile {
+  width: 132px;
+  min-height: 120px;
+  border: 1px dashed var(--primary);
+  border-radius: 8px;
+  background: var(--primary-soft, #f0f9fb);
+  color: var(--primary);
+  font-size: 0.9em;
+  cursor: pointer;
+}
+.md-add-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.md-add-tile:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .action-entry {
   border: 1px solid var(--border);
@@ -472,34 +499,6 @@
 .action-name { margin: 0; font-weight: 700; font-size: 0.92rem; }
 .md-actions-line { margin: 4px 0 0; font-weight: 600; font-size: 0.9em; }
 .md-actions-hint { margin: 2px 0 0; color: var(--muted); font-size: 0.85em; }
-
-.md-style-group {
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: var(--space-2);
-  margin-bottom: var(--space-2);
-}
-.md-style-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.md-style-name { margin: 0; font-size: 1rem; }
-.md-style-count { font-size: 0.85em; }
-.md-variant-block {
-  border-top: 1px solid var(--border);
-  padding: var(--space-2) 0 4px;
-}
-.md-variant-block.is-selected { background: var(--bg); }
-.md-variant-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.md-variant-name { margin: 0; font-size: 0.95rem; }
-.md-variant-meta { font-size: 0.82em; }
 
 .md-strip {
   display: flex;
@@ -709,4 +708,15 @@
   .identity-cover { width: 88px; }
   .identity-name { font-size: 1.15rem; }
   .md-bind-row { grid-template-columns: 1fr; }
+}
+
+/* 窄屏：当前变体缩略图条横向滚动，触控拖拽仍可用（不隐藏卡片工具） */
+@media (max-width: 720px) {
+  .md-strip {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+  .md-media-card,
+  .md-add-tile { flex: 0 0 auto; }
 }

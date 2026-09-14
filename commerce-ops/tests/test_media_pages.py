@@ -365,9 +365,10 @@ def test_media_gallery_uses_shared_preview_layer() -> None:
         assert "/static/css/media_preview.css" in text
 
 
-def test_media_detail_panel_grouped_no_arrow_glyphs_has_handle() -> None:
-    """详情图区：按款式分组、启用中变体同屏；款式筛选 + 变体选择、添加、应用到全部
-    启用中变体；不使用 ▲/▼ 箭头字形按钮（上移 / 下移为文字按钮，由 JS 按权限构建）。"""
+def test_media_detail_panel_style_then_variant_workspace_no_arrow_glyphs() -> None:
+    """详情图区：先选款式、再选变体，只维护当前选中变体的有序详情图；模板保留款式 /
+    变体选择宿主、编辑操作宿主与当前变体工作区宿主，但不再声明“同屏铺开全部变体编辑
+    组”；不使用 ▲/▼ 箭头字形按钮（上移 / 下移为文字按钮，由 JS 按权限构建）。"""
     app = build_app()
     with client_for(app, "bob") as client:
         page = client.get(media_url("detail"))
@@ -376,13 +377,41 @@ def test_media_detail_panel_grouped_no_arrow_glyphs_has_handle() -> None:
         for ident in ("detail-style-select", "detail-variant-list", "detail-actions",
                       "detail-add-input", "detail-apply-all", "detail-list"):
             assert f'id="{ident}"' in frag
-        for text in ("添加图片", "应用到全部启用中变体", "详情图列表",
-                     "启用中变体同屏展示"):
+        for text in ("先选择款式", "再选择变体", "当前选中变体", "当前变体详情图",
+                     "添加图片", "应用到全部启用中变体"):
             assert text in frag
+        # 旧版的“全部启用中变体同屏编辑组”描述不再出现在详情图区
+        for dropped in ("启用中变体同屏展示", "启用中变体同屏", "详情图列表"):
+            assert dropped not in frag, f"详情图区不应再声明：{dropped}"
         assert "⋮⋮" not in frag  # 拖拽手柄由 JS 渲染；模板只声明容器
         assert "▲" not in page.text and "▼" not in page.text
         assert "<button" not in frag
 
+
+def test_media_detail_page_keeps_v2_shell_and_other_panels() -> None:
+    """详情图交互调整不得改动 V2 页面壳：身份头、侧栏分区导航顺序（主图版本 → 详情图
+    → 素材库）、共享预览层引用、其它三个任务区容器与“仅当前分区展开”规则保持不变。"""
+    app = build_app()
+    with client_for(app, "bob") as client:
+        text = client.get(media_url("detail")).text
+        assert 'id="product-identity"' in text
+        nav = nav_of(text)
+        image_group = nav[nav.index("图片"):]
+        positions = [image_group.index(SECTION_TITLE[sec])
+                     for sec in ("hero", "detail", "gallery")]
+        assert positions == sorted(positions), image_group
+        assert ('<script type="module" src="/static/js/media_preview.js"></script>'
+                in text)
+        assert '/static/css/media_preview.css' in text
+        for ident in ("panel-hero", "hero-list", "hero-editor",
+                      "panel-gallery", "gallery-grid", "panel-diagnostics",
+                      "diagnostic-list"):
+            assert f'id="{ident}"' in text
+        # 只有详情图分区展开，其它分区仍以 hidden 内联存在
+        panels = panels_of(text)
+        for sec in SECTIONS:
+            is_current = sec == "detail"
+            assert ("hidden" not in panel_open_tag(panels[sec])) is is_current
 
 def test_media_hero_panel_state_legend() -> None:
     """主图区清楚表达：命名版本覆盖全量启用中变体、草稿/可用/已归档语义；
