@@ -79,6 +79,7 @@ raw text/repr。
 from __future__ import annotations
 
 import dataclasses
+from dataclasses import replace
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime
@@ -109,6 +110,7 @@ from commerce_ops.application.product.apply import (
     ProductApplyResult,
     encode_sku_allocation_request,
 )
+from commerce_ops.application.product.gallery import GalleryAssetFact
 from commerce_ops.application.product.hero import (
     InitialHeroVersionIntent,
     encode_initial_hero_version_intent,
@@ -867,7 +869,8 @@ class IntakeApplyService:
         结果或并发 CAS 竞争后的重读；APPLYING 路径为本次读到的会话）。
         """
         self._put_verified_media(media)
-        result = self._run_product_apply(prepared.apply_request)
+        request = self._with_gallery_facts(prepared.apply_request, media)
+        result = self._run_product_apply(request)
         if result.status is not MutationStatus.COMPLETED:
             # NEEDS_REVIEW（重放/恢复后）：保留 APPLYING 与全部临时资料。
             return self._needs_review_result(applying)
@@ -881,6 +884,38 @@ class IntakeApplyService:
         return self._applied_cleanup_phase(applied)
 
     # ------------------------------------------------------------ executor
+
+    @staticmethod
+    def _with_gallery_facts(
+        request: ProductApplyRequest, media: _VerifiedMedia,
+    ) -> ProductApplyRequest:
+        hero = request.initial_hero_version_intent
+        if hero is None:
+            return request
+        facts: list[GalleryAssetFact] = []
+        seen: set[str] = set()
+        for media_id in media.ids:
+            fact = media.facts[media_id]
+            if fact.sha256 in seen:
+                continue
+            if fact.image_format is None or fact.width is None or fact.height is None:
+                raise InvalidStateError(
+                    "a bound media fact is incomplete",
+                    details={"reason": "media_fact_incomplete"},
+                )
+            facts.append(GalleryAssetFact(
+                sha256=fact.sha256,
+                basename=fact.filename,
+                image_format=fact.image_format,
+                width=fact.width,
+                height=fact.height,
+                byte_size=len(media.content[media_id]),
+            ))
+            seen.add(fact.sha256)
+        return replace(
+            request,
+            initial_hero_version_intent=replace(hero, gallery_assets=tuple(facts)),
+        )
 
     def _run_product_apply(
         self, request: ProductApplyRequest,

@@ -49,6 +49,7 @@ from datetime import datetime, timezone
 from typing import Any, Final
 
 from commerce_ops.application.contracts import InvalidArgumentError
+from .gallery import GalleryAssetFact
 
 # ---------------------------------------------------------------------------
 # 稳定 details.reason / 常量（追加须 Codex 审核；错误不回显输入正文）
@@ -74,7 +75,7 @@ _CONTROL_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 
 #: InitialHeroVersionIntent canonical JSON 根键。
 _INTENT_ROOT_KEYS: Final[frozenset[str]] = frozenset(
-    {"hero_version_id", "product_key", "version_name", "bindings"}
+    {"hero_version_id", "product_key", "version_name", "bindings", "gallery_assets"}
 )
 #: ReadyHeroVersion canonical JSON 根键。
 _RECORD_ROOT_KEYS: Final[frozenset[str]] = frozenset(
@@ -198,6 +199,7 @@ class InitialHeroVersionIntent:
     product_key: str
     version_name: str
     bindings: tuple[HeroVersionBinding, ...]
+    gallery_assets: tuple[GalleryAssetFact, ...]
 
     def __init__(
         self,
@@ -205,6 +207,7 @@ class InitialHeroVersionIntent:
         product_key: object,
         version_name: object,
         bindings: object,
+        gallery_assets: object = (),
     ) -> None:
         _require_identity(hero_version_id, "hero_version_id")
         _require_identity(product_key, "product_key")
@@ -222,6 +225,17 @@ class InitialHeroVersionIntent:
         object.__setattr__(self, "product_key", product_key)
         object.__setattr__(self, "version_name", version_name)
         object.__setattr__(self, "bindings", tuple(cleaned))
+        if not isinstance(gallery_assets, (list, tuple)):
+            raise _invalid("gallery_assets", _REASON_HERO_INTENT_INVALID,
+                           "gallery assets must be a sequence")
+        assets = tuple(gallery_assets)
+        if any(not isinstance(item, GalleryAssetFact) for item in assets):
+            raise _invalid("gallery_assets", _REASON_HERO_INTENT_INVALID,
+                           "gallery assets must contain GalleryAssetFact values")
+        if len({item.sha256 for item in assets}) != len(assets):
+            raise _invalid("gallery_assets", _REASON_HERO_INTENT_INVALID,
+                           "gallery assets must not repeat a sha256")
+        object.__setattr__(self, "gallery_assets", assets)
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -426,6 +440,13 @@ def encode_initial_hero_version_intent(intent: object) -> str:
             for binding in intent.bindings
         ],
     }
+    if intent.gallery_assets:
+        payload["gallery_assets"] = [
+            {"sha256": item.sha256, "basename": item.basename,
+             "image_format": item.image_format, "width": item.width,
+             "height": item.height, "byte_size": item.byte_size}
+            for item in intent.gallery_assets
+        ]
     try:
         return json.dumps(
             payload,
@@ -460,11 +481,24 @@ def decode_initial_hero_version_intent(text: object) -> InitialHeroVersionIntent
                          message=message)
     bindings = _decode_bindings(parsed.get("bindings"), field="hero_intent_json",
                                 message=message)
+    raw_assets = parsed.get("gallery_assets", [])
+    if not isinstance(raw_assets, list):
+        raise _codec_error("hero_intent_json", "invalid_gallery_assets", message)
+    assets: list[GalleryAssetFact] = []
+    asset_keys = frozenset({"sha256", "basename", "image_format", "width", "height", "byte_size"})
+    for item in raw_assets:
+        if not isinstance(item, dict) or set(item) != asset_keys:
+            raise _codec_error("hero_intent_json", "invalid_gallery_asset", message)
+        try:
+            assets.append(GalleryAssetFact(**item))
+        except InvalidArgumentError as exc:
+            raise _codec_error("hero_intent_json", "invalid_gallery_asset", message) from exc
     intent = InitialHeroVersionIntent(
         hero_version_id=parsed.get("hero_version_id"),
         product_key=parsed.get("product_key"),
         version_name=parsed.get("version_name"),
         bindings=bindings,
+        gallery_assets=assets,
     )
     if encode_initial_hero_version_intent(intent) != text:
         raise _codec_error("hero_intent_json", "not_canonical", message)

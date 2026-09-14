@@ -58,6 +58,7 @@ from .hero import (
     encode_ready_hero_version,
     require_hero_version_name,
 )
+from .gallery import GalleryAssetFact
 from .sku import (
     SkuAllocationRequest,
     SkuAllocationResult,
@@ -78,6 +79,7 @@ __all__ = [
     "build_internal_sku",
     # S2-04C2 Product Apply（冻结）
     "PRODUCT_APPLY_OPERATION",
+    "GalleryAssetFact",
     "ProductApplyRequest",
     "ProductApplyResult",
     "ProductApplyIntentRepository",

@@ -108,6 +108,7 @@ from commerce_ops.application.contracts.capabilities import parse_capabilities
 from commerce_ops.application.mutation.audit import build_completion_audit_event
 from commerce_ops.application.mutation.contracts import MutationIntent
 from commerce_ops.application.product import (
+    GalleryAssetFact,
     InitialHeroVersionIntent,
     SkuAllocationRequest,
     SkuAllocationResult,
@@ -117,6 +118,7 @@ from commerce_ops.application.product import (
     encode_initial_hero_version_intent,
     encode_sku_allocation_request,
 )
+from commerce_ops.application.media.assets import ProductGalleryAsset
 
 from ._time import decode_datetime, encode_datetime
 from .database import SQLiteDatabase
@@ -124,6 +126,7 @@ from .sku_repository import (
     allocate_batch_in_transaction,
     fetch_allocation_on_connection,
 )
+from .gallery_repository import SQLiteProductGalleryRepository
 
 _INTENT_COLUMNS = (
     "mutation_id",
@@ -322,7 +325,53 @@ _ALL_FINALIZE_TABLES = (
     "product_initial_hero_intents",
     "hero_versions",
     "hero_version_bindings",
+    "media_asset_facts",
+    "product_gallery_assets",
 )
+
+
+def _require_gallery_facts(items: object) -> tuple[GalleryAssetFact, ...]:
+    if items is None:
+        return ()
+    try:
+        values = tuple(items)
+    except TypeError as exc:
+        raise InvalidArgumentError(
+            "gallery_assets must be an iterable of validated facts",
+            details={"field": "gallery_assets", "reason": "invalid_type"},
+        ) from exc
+    if any(not isinstance(item, GalleryAssetFact) for item in values):
+        raise InvalidArgumentError(
+            "gallery_assets must contain only validated facts",
+            details={"field": "gallery_assets", "reason": "invalid_type"},
+        )
+    return values
+
+
+def _register_gallery_assets_locked(
+    gallery: SQLiteProductGalleryRepository,
+    conn: sqlite3.Connection,
+    product_key: str,
+    actor: str,
+    created_at: datetime,
+    facts: tuple[GalleryAssetFact, ...],
+) -> None:
+    """Product finalize/recovery 同事务内登记 Gallery，任何异常由外层回滚。"""
+    for fact in _require_gallery_facts(facts):
+        asset = ProductGalleryAsset(
+            product_key=product_key,
+            sha256=fact.sha256,
+            basename=fact.basename,
+            image_format=fact.image_format,
+            width=fact.width,
+            height=fact.height,
+            byte_size=fact.byte_size,
+            created_by=actor,
+            created_at=created_at,
+        )
+        # Gallery repository's transaction primitive deliberately has no database
+        # dependency beyond the connection; keep it inside this UoW transaction.
+        gallery.register_locked(conn, asset)
 
 # pending 持久化 / 只读 intent 读取需要的表集（v3 intents + v5 SKU intent +
 # v8 初始 Hero intent）。
@@ -564,6 +613,7 @@ class SQLiteMutationUnitOfWork:
         if not isinstance(database, SQLiteDatabase):
             raise TypeError("database must be a SQLiteDatabase instance")
         self._database = database
+        self._gallery = SQLiteProductGalleryRepository(database)
 
     # ------------------------------------------------------------ create_pending
 
@@ -1035,6 +1085,10 @@ class SQLiteMutationUnitOfWork:
                         conn, hero_intent, pending.mutation_id,
                         intent.context.actor, completed_at,
                     )
+                _register_gallery_assets_locked(
+                    self._gallery, conn, metadata.product_key, intent.context.actor,
+                    completed_at, hero_intent.gallery_assets if hero_intent is not None else (),
+                )
                 cursor = conn.execute(
                     "UPDATE mutation_journal SET status = 'completed', updated_at = ?, "
                     "completed_at = ? WHERE mutation_id = ? AND status = 'pending'",
@@ -1509,6 +1563,10 @@ class SQLiteMutationUnitOfWork:
                         conn, hero_intent, pending.mutation_id,
                         intent.context.actor, completed_at,
                     )
+                _register_gallery_assets_locked(
+                    self._gallery, conn, metadata.product_key, intent.context.actor,
+                    completed_at, hero_intent.gallery_assets if hero_intent is not None else (),
+                )
                 cursor = conn.execute(
                     "UPDATE mutation_journal SET status = 'completed', updated_at = ?,"
                     " completed_at = ? WHERE mutation_id = ? AND status = 'pending'",
