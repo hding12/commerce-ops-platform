@@ -492,3 +492,161 @@ def test_register_dispatches_through_main(capsys: pytest.CaptureFixture[str]) ->
 
 def test_main_default_registers_channel_account_help() -> None:
     assert main(["channel", "account", "--help"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# description backfill 叶（2026-09-14 紧急修复）
+# ---------------------------------------------------------------------------
+
+
+class FakeDescriptions:
+    """``ChannelDescriptionPort`` 替身：记录上下文与入参并返回固定预览/结果。"""
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.preview_calls: list[dict[str, object]] = []
+        self.backfill_calls: list[dict[str, object]] = []
+        self._error = error
+
+    def preview_description_backfill(self, context: object, *, publish_submission_id: object):
+        if self._error is not None:
+            raise self._error
+        self.preview_calls.append(
+            {"context": context, "publish_submission_id": publish_submission_id}
+        )
+        return _Preview()
+
+    def backfill_description(
+        self,
+        context: object,
+        *,
+        publish_submission_id: object,
+        expected_description_sha256: object,
+        at: object | None = None,
+    ):
+        if self._error is not None:
+            raise self._error
+        self.backfill_calls.append(
+            {
+                "context": context,
+                "publish_submission_id": publish_submission_id,
+                "expected": expected_description_sha256,
+            }
+        )
+        return _BackfillResult()
+
+
+class _Publication:
+    def to_public(self) -> dict[str, object]:
+        return {"submission_id": "sub-1", "status": "queued"}
+
+
+class _Preview:
+    def to_public(self) -> dict[str, object]:
+        return {
+            "publish_submission_id": "sub-1",
+            "plain_text": "Texto",
+            "description_sha256": "a" * 64,
+            "sequence": 0,
+        }
+
+
+class _BackfillResult:
+    preview = _Preview()
+    submission = _Publication()
+    job = _Publication()
+
+
+def make_description_context(*, descriptions: FakeDescriptions | None = None):
+    return ChannelAccountCommandContext(
+        query=FakeQuery(),
+        management=FakeManagement(),
+        authorization=FakeAuthorization(),
+        actor=lambda: "root",
+        descriptions=descriptions if descriptions is not None else FakeDescriptions(),
+    )
+
+
+def test_description_backfill_preview_is_read_only(capsys: pytest.CaptureFixture[str]) -> None:
+    descriptions = FakeDescriptions()
+    context = make_description_context(descriptions=descriptions)
+    assert run(["description", "backfill", "--publish-submission-id", "sub-1"], context=context) == 0
+    payload = _json_stdout(capsys)
+    assert payload["kind"] == "commerce-ops-channel-description-preview"
+    assert payload["applied"] is False
+    assert payload["preview"]["description_sha256"] == "a" * 64
+    assert len(descriptions.preview_calls) == 1
+    assert descriptions.backfill_calls == []
+    # 预览使用 Viewer 只读上下文（不携带 channel.publish）。
+    ctx = descriptions.preview_calls[0]["context"]
+    assert Capability.CHANNEL_PUBLISH not in ctx.capabilities  # type: ignore[union-attr]
+
+
+def test_description_backfill_apply_requires_expected_sha256(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    descriptions = FakeDescriptions()
+    context = make_description_context(descriptions=descriptions)
+    assert run(
+        ["description", "backfill", "--publish-submission-id", "sub-1", "--apply"],
+        context=context,
+    ) == 3
+    assert "expected-sha256" in capsys.readouterr().err
+    assert descriptions.backfill_calls == []
+
+
+def test_description_backfill_apply_uses_admin_context(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    descriptions = FakeDescriptions()
+    context = make_description_context(descriptions=descriptions)
+    assert run(
+        [
+            "description", "backfill", "--publish-submission-id", "sub-1",
+            "--apply", "--expected-sha256", "a" * 64,
+        ],
+        context=context,
+    ) == 0
+    payload = _json_stdout(capsys)
+    assert payload["kind"] == "commerce-ops-channel-description-backfill"
+    assert payload["applied"] is True
+    call = descriptions.backfill_calls[0]
+    assert call["expected"] == "a" * 64
+    assert Capability.CHANNEL_PUBLISH in call["context"].capabilities  # type: ignore[union-attr]
+
+
+def test_description_backfill_requires_authorized_operator(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    context = ChannelAccountCommandContext(
+        query=FakeQuery(),
+        management=FakeManagement(),
+        authorization=FakeAuthorization(allowed=False),
+        actor=lambda: "root",
+        descriptions=FakeDescriptions(),
+    )
+    assert run(["description", "backfill", "--publish-submission-id", "sub-1"], context=context) == 3
+    assert "authorized OS user" in capsys.readouterr().err
+
+
+def test_description_backfill_without_service_is_controlled_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    context = ChannelAccountCommandContext(
+        query=FakeQuery(),
+        management=FakeManagement(),
+        authorization=FakeAuthorization(),
+        actor=lambda: "root",
+    )
+    assert run(["description", "backfill", "--publish-submission-id", "sub-1"], context=context) == 3
+    assert capsys.readouterr().err
+
+
+def test_description_help_is_side_effect_free(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sentinel = tmp_path / "sentinel"
+    monkeypatch.setenv(_ENV_DATA_ROOT, str(sentinel / "data"))
+    monkeypatch.setenv(_ENV_SECRETS_ROOT, str(sentinel / "secrets"))
+    assert main(["channel", "description", "--help"]) == 0
+    assert "backfill" in capsys.readouterr().out
+    assert not sentinel.exists()

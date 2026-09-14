@@ -437,6 +437,8 @@ class FakeChannelStore:
         plan: ch.ListingPlan | None = None,
         listing: ch.ChannelListing | None = None,
         occupancy_effects: Sequence[SkuOccupancyEffect] = (),
+        description_submission: ch.Submission | None = None,
+        description_job: ch.Job | None = None,
     ) -> None:
         """终态 + 占用批次**同一事务全有或全无**（事务模拟）。
 
@@ -480,8 +482,43 @@ class FakeChannelStore:
             self._plans[plan.plan_id] = plan
         if listing is not None:
             self._listings[(listing.channel_account_key, listing.listing_key)] = listing
+        if description_submission is not None and description_job is not None:
+            # 同一事务内植入独立描述步骤（幂等重放 no-op）。
+            self._insert_description_step(description_submission, description_job)
         self.ledger.commit_projection(projection)
         self.finalize_calls.append((job.job_id, effects))
+
+    def create_description_step(
+        self, submission: ch.Submission, job: ch.Job
+    ) -> None:
+        """原子创建显式补齐的独立描述步骤（内存模拟：两行同事务）。"""
+        self._insert_description_step(submission, job)
+
+    def _insert_description_step(
+        self, submission: ch.Submission, job: ch.Job
+    ) -> None:
+        current = self._submissions.get(submission.submission_id)
+        if current is not None:
+            if current != submission:
+                raise ConflictError(
+                    "description step drift",
+                    details={"field": "submission", "reason": "content_drift"},
+                )
+            existing = self._jobs.get(job.job_id)
+            if existing is not None and existing != job:
+                raise ConflictError(
+                    "description step drift",
+                    details={"field": "job", "reason": "content_drift"},
+                )
+            self._jobs.setdefault(job.job_id, job)
+            return
+        if job.job_id in self._jobs:
+            raise ConflictError(
+                "description step drift",
+                details={"field": "job", "reason": "content_drift"},
+            )
+        self._submissions[submission.submission_id] = submission
+        self._jobs[job.job_id] = job
 
     # ---------------- 测试便利 ----------------
     def seed(self, account: ch.ChannelAccount) -> "FakeChannelStore":

@@ -2332,6 +2332,73 @@ function renderListingIdentity(listing) {
   fillText("listing-created", listing.created_at ? formatDateTime(listing.created_at) : "—");
 }
 
+// 描述独立写步骤（2026-09-14 紧急修复）：描述不被塞进 create item payload，而是
+// 独立 Submission/Job 维护；此处用 payload schema 识别步骤并显式提示「已创建、
+// 描述待补齐」，绝不在描述未成功时显示全部成功；始终保留外部 Item ID。
+const DESCRIPTION_PAYLOAD_SCHEMA_VERSION = "mercado.item-description.v1";
+
+function descriptionStepsOf(groups) {
+  const rows = Array.isArray(groups) ? groups : [];
+  const steps = [];
+  for (const row of rows) {
+    const sub = row && typeof row === "object" ? row.submission : null;
+    const payload = sub && typeof sub === "object" ? sub.payload : null;
+    if (payload && payload.payload_schema_version === DESCRIPTION_PAYLOAD_SCHEMA_VERSION) {
+      steps.push(sub);
+    }
+  }
+  return steps;
+}
+
+function descriptionSourceOf(submissionId) {
+  const match = /^(.+)\.description(?:\.\d+)?$/.exec(typeof submissionId === "string" ? submissionId : "");
+  return match ? match[1] : "";
+}
+
+function latestDescriptionStep(steps) {
+  let best = null;
+  for (const step of steps) {
+    if (!best) { best = step; continue; }
+    const a = step.created_at || "";
+    const b = best.created_at || "";
+    if (a > b || (a === b && String(step.submission_id) > String(best.submission_id))) best = step;
+  }
+  return best;
+}
+
+function renderListingDescriptionState(listing, plan, groups) {
+  const host = document.getElementById("listing-description-state");
+  if (!host) return;
+  clearNode(host);
+  const itemId = listing && listing.external_listing_id ? listing.external_listing_id : "";
+  const content = plan && typeof plan === "object" ? plan.content : null;
+  const planText = content && typeof content.description === "string" ? content.description.trim() : "";
+  const steps = descriptionStepsOf(groups);
+  // 描述「应该有」：item 已创建且（已确认计划有描述 或 已存在描述步骤）。
+  // 任务缺失 / 被取消 也属于待补齐，不会被当成全部成功。
+  const expected = Boolean(itemId) && (planText !== "" || steps.length > 0);
+  // 按同来源最新步骤投影：更新的步骤取代旧 failed，不被历史失败永久影响。
+  const latest = latestDescriptionStep(steps);
+  const status = latest ? latest.status : "";
+  if (!expected || status === "succeeded") {
+    host.hidden = true;
+    return;
+  }
+  const label = status === "needs_review" ? "描述需人工复核"
+    : status === "failed" ? "描述补齐失败" : "描述待补齐";
+  host.hidden = false;
+  host.append(el("p", {}, [el("strong", { text: `商品已创建，${label}（未全部成功）` })]));
+  host.append(el("p", {}, [
+    el("span", { text: "外部 Item ID：" }),
+    el("span", { class: "mono", text: itemId || "—（尚未回填）" }),
+    el("span", { text: status
+      ? `；描述补写：${latest.submission_id}（${status}）`
+      : "；尚未创建描述补写步骤。" }),
+  ]));
+  host.append(el("p", { class: "hint muted",
+    text: "描述由独立步骤补写，未成功前本页不会显示全部成功。可由运营人员补齐描述后重试。" }));
+}
+
 function renderListingPlanInfo(plan, listing) {
   const host = document.getElementById("listing-plan-info");
   clearNode(host);
@@ -2486,6 +2553,7 @@ async function initListingPage() {
       renderMembers(data.listing ? data.listing.members : []);
       data.submissionGroups = Array.isArray(data.submissions) ? data.submissions : [];
       renderSubmissionGroups(data.submissionGroups);
+      renderListingDescriptionState(data.listing || {}, data.plan || null, data.submissionGroups);
       clearLiveStatus(live);
     } catch (err) {
       alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
@@ -3566,7 +3634,7 @@ async function initPlanPage() {
   }
 
   //: 确认/重提后追踪的 Job（页面内只轮询一次；刷新按钮供手动重查）
-  const jobTracker = { jobId: "", submissionId: "", timer: null, autoAttempts: 0, rows: [] };
+  const jobTracker = { jobId: "", submissionId: "", timer: null, autoAttempts: 0, rows: [], descriptionChecked: false };
 
   function stopJobPolling() {
     if (jobTracker.timer) {
@@ -3600,8 +3668,10 @@ async function initPlanPage() {
       const line = jobStatusLine(row.job, row.submission);
       const sub = row.submission || {};
       const accountKey = sub.channel_account_key || state.targetAccountKey;
+      const isDescription = Boolean(sub.payload
+        && sub.payload.payload_schema_version === DESCRIPTION_PAYLOAD_SCHEMA_VERSION);
       const children = [
-        el("strong", { text: `${sub.internal_sku ? sub.internal_sku + " · " : ""}${line.text}` }),
+        el("strong", { text: `${isDescription ? "描述补写 · " : ""}${sub.internal_sku ? sub.internal_sku + " · " : ""}${line.text}` }),
         el("p", { class: "mono", text: row.job.job_id }),
         el("p", { class: "hint", text: row.error || line.help }),
       ];
@@ -3616,12 +3686,50 @@ async function initPlanPage() {
     }, {});
     if (jobTracker.rows.length > 1) {
       fillText("plan-job-status", `共 ${jobTracker.rows.length} 项：成功 ${counts.succeeded || 0}，失败 ${counts.failed || 0}，阻断 ${jobTracker.rows.filter((r) => r.submission.status === "blocked").length}，结果未知 ${counts.unknown || 0}，处理中 ${jobTracker.rows.filter((r) => !jobIsTerminal(r.job)).length}`);
-      fillText("plan-job-help", "同一计划的 SKU 按渠道接口逐项提交。成功项无需重发；失败项按各自详情处理；结果未知项先对账。系统不会自动重发。");
+      fillText("plan-job-help", "同一计划的 SKU 按渠道接口逐项提交；商品创建成功后还会继续观察描述补写子任务。成功项无需重发；失败项按各自详情处理；结果未知项先对账。系统不会自动重发。");
     }
   }
 
   function jobIsTerminal(job) {
     return ["succeeded", "failed", "unknown", "canceled"].includes(job.status);
+  }
+
+  //: 描述子任务 job id 由冻结合同确定性派生（<publish_submission_id>.description.job.1）。
+  //: item 创建成功与其在同一事务内植入，因此发布任务终态后探测一次即可确认存在性。
+  function derivedDescriptionJobId(submissionId) {
+    return isOpaqueToken(submissionId) ? `${submissionId}.description.job.1` : "";
+  }
+
+  async function discoverDescriptionJobs() {
+    if (jobTracker.descriptionChecked) return;
+    const primary = jobTracker.rows.filter((row) => row.role !== "description");
+    if (!primary.length || !primary.every((row) => jobIsTerminal(row.job))) return;
+    jobTracker.descriptionChecked = true;
+    for (const row of primary) {
+      const descJobId = derivedDescriptionJobId(row.job.submission_id);
+      if (!isOpaqueToken(descJobId)) continue;
+      if (jobTracker.rows.some((r) => r.role === "description" && r.job.job_id === descJobId)) continue;
+      try {
+        const payload = await apiFetch(CHANNEL_API.job(descJobId));
+        const data = requireObject(payload, "任务状态");
+        if (data && data.job && isOpaqueToken(data.job.job_id)) {
+          jobTracker.rows.push({
+            job: data.job,
+            submission: data.submission || row.submission || {},
+            error: "",
+            role: "description",
+          });
+        }
+      } catch (error) {
+        const expectsDescription = row.job.status === "succeeded"
+          && row.submission.channel === "mercado_libre"
+          && Boolean((state.description || "").trim());
+        if (error.code !== "not_found" || expectsDescription) {
+          row.error = "商品已创建，描述状态尚未核验。请刷新重查或查看该项详情。";
+          jobTracker.descriptionChecked = false;
+        }
+      }
+    }
   }
 
   function refreshJobOnce() {
@@ -3640,9 +3748,14 @@ async function initPlanPage() {
           row.error = "查询任务状态失败，可点击刷新重查。";
         }
       }));
+      // 商品创建成功后不得停止观察：继续跟踪独立描述补写子任务。
+      await discoverDescriptionJobs();
       const first = jobTracker.rows[0];
       showJobPanel(first.job, first.submission);
       renderTrackedJobs();
+      if (jobTracker.rows.some((row) => row.error)) {
+        fillText("plan-job-status", "发布内容尚未全部核验，请查看下方提示");
+      }
       const pending = jobTracker.rows.some((row) => row.error || !jobIsTerminal(row.job));
       if (pending && jobTracker.autoAttempts > 0) {
         jobTracker.autoAttempts -= 1;
@@ -3658,10 +3771,12 @@ async function initPlanPage() {
       job: item,
       submission: submissions.find((sub) => sub.submission_id === item.submission_id) || submission || {},
       error: "",
+      role: "publish",
     }));
     jobTracker.submissionId = (submission && submission.submission_id) || "";
     jobTracker.jobId = (job && job.job_id) || (list[0] && list[0].job_id) || "";
     jobTracker.autoAttempts = 40;
+    jobTracker.descriptionChecked = false;
     stopJobPolling();
     renderTrackedJobs();
     if (isOpaqueToken(jobTracker.jobId)) refreshJobOnce();

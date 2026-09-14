@@ -2595,6 +2595,35 @@ def _job_lease_owner(job_type: str) -> str:
     return f"system:{job_type}"
 
 
+def _insert_description_step_locked(
+    conn: sqlite3.Connection, submission: Submission, job: Job
+) -> bool:
+    """幂等植入**独立描述步骤**行（Submission + Job，单事务内；2026-09-14 修复）。
+
+    - 同身份同内容重放 → 幂等 no-op（返回 False）；内容漂移 → ``ConflictError``；
+    - 新插入 → 校验目标 Listing/来源 Plan 存在后写两行（返回 True）。
+    只写描述步骤记录：**不**产生占用、不修改 Listing/价格/图片。
+    """
+    existing = _load_submission(conn, submission.submission_id)
+    if existing is not None:
+        if existing != submission:
+            raise _conflict("description_step_drift")
+        stored_job = _load_job(conn, job.job_id)
+        if stored_job is None or stored_job != job:
+            raise _conflict("description_step_drift")
+        return False
+    if conn.execute(
+        "SELECT 1 FROM channel_jobs WHERE job_id = ? LIMIT 1", (job.job_id,)
+    ).fetchone() is not None:
+        raise _conflict("description_step_drift")
+    _require_listing(conn, submission.channel_account_key, submission.listing_key)
+    if submission.plan_id is not None:
+        _require_plan_exists(conn, submission.plan_id)
+    _insert_submission_row(conn, submission)
+    _insert_job_row(conn, job)
+    return True
+
+
 def _write_job_claim_locked(
     conn: sqlite3.Connection, job: Job, *, claimed_at: datetime
 ) -> None:
@@ -4145,6 +4174,8 @@ class SQLiteChannelStore:
         plan: ListingPlan | None = None,
         listing: ChannelListing | None = None,
         occupancy_effects: Sequence[SkuOccupancyEffect] = (),
+        description_submission: Submission | None = None,
+        description_job: Job | None = None,
     ) -> None:
         """执行终态**原子落库**（finalize 唯一入口；占用写唯一入口）。
 
@@ -4181,6 +4212,14 @@ class SQLiteChannelStore:
                 raise TypeError(
                     "occupancy_effects must contain SkuOccupancyEffect"
                 )
+        if (description_submission is None) != (description_job is None):
+            raise TypeError("description_submission and description_job must be provided together")
+        if description_submission is not None and not isinstance(
+            description_submission, Submission
+        ):
+            raise TypeError("description_submission must be a Submission")
+        if description_job is not None and not isinstance(description_job, Job):
+            raise TypeError("description_job must be a Job")
         if job.submission_id != submission.submission_id:
             raise _invalid_state("finalize_submission_mismatch")
         conn = self._database.connect()
@@ -4196,6 +4235,50 @@ class SQLiteChannelStore:
                     listing=listing,
                     effects=effects,
                 )
+                if description_submission is not None and description_job is not None:
+                    self._insert_description_step_non_fatal_locked(
+                        conn, description_submission, description_job
+                    )
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def _insert_description_step_non_fatal_locked(
+        self,
+        conn: sqlite3.Connection,
+        submission: Submission,
+        job: Job,
+    ) -> None:
+        """在 finalize 事务内植入描述步骤；失败**只回滚描述步骤**（不丢 item 创建）。
+
+        保存点隔离：插入失败（约束/漂移/存储）→ 回滚到保存点并继续提交 item 创建、
+        外部 ID 与占用；描述步骤缺失由显式补齐入口（CLI/服务）恢复。
+        """
+        conn.execute("SAVEPOINT description_step")
+        try:
+            _insert_description_step_locked(conn, submission, job)
+        except Exception:  # noqa: BLE001 —— 绝不影响 item 创建落库
+            conn.execute("ROLLBACK TO SAVEPOINT description_step")
+        finally:
+            conn.execute("RELEASE SAVEPOINT description_step")
+
+    def create_description_step(self, submission: Submission, job: Job) -> None:
+        """原子创建显式补齐的独立描述步骤（Submission + Job 同事务，幂等重放）。
+
+        只写描述步骤记录：**不**产生占用、不修改 Listing/价格/图片、不调用渠道。
+        """
+        if not isinstance(submission, Submission) or not isinstance(job, Job):
+            raise TypeError("submission and job must be Submission/Job instances")
+        if job.submission_id != submission.submission_id:
+            raise _invalid_state("description_step_submission_mismatch")
+        if job.status is not JobStatus.PENDING:
+            raise _invalid_state("description_step_job_must_be_pending")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                _insert_description_step_locked(conn, submission, job)
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:

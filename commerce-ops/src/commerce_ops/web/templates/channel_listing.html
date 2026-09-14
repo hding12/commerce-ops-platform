@@ -34,6 +34,9 @@
 
     <div id="listing-alert" class="alert alert-error" role="alert" hidden></div>
 
+    {# 描述独立写步骤状态：item 已创建但描述待补齐/失败/待人工复核时必须显式可见。 #}
+    <div id="listing-description-state" class="alert alert-error" role="status" hidden></div>
+
     {% if not can_write %}
     <div class="notice notice-readonly" role="note">
       <p><strong>只读查看</strong>：当前为「{{ role_label }}」角色，可发起只读渠道观测与查看

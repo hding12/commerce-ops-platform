@@ -56,6 +56,10 @@ from commerce_ops.application.channel.adapter import (
     PreflightResult,
 )
 from commerce_ops.application.channel.attempts import UncertainReason, parse_uncertain_reason
+from commerce_ops.application.channel.descriptions import (
+    DescriptionStatusResult,
+    DescriptionWriteResult,
+)
 from commerce_ops.application.channel.errors import ChannelError
 from commerce_ops.application.channel.listings import ChannelListing
 from commerce_ops.application.channel.payload import FrozenPayload
@@ -248,6 +252,24 @@ def _rebuild_listing_status_result(doc: Mapping[str, Any]) -> ListingStatusResul
     )
 
 
+def _rebuild_description_status_result(doc: Mapping[str, Any]) -> DescriptionStatusResult:
+    return DescriptionStatusResult(
+        found=doc["found"],
+        external_listing_id=doc["external_listing_id"],
+        plain_text=doc.get("plain_text"),
+        observed_at=_iso_to_aware(doc.get("observed_at")),
+    )
+
+
+def _rebuild_description_write_result(doc: Mapping[str, Any]) -> DescriptionWriteResult:
+    return DescriptionWriteResult(
+        external_listing_id=doc["external_listing_id"],
+        plain_text=doc["plain_text"],
+        changed=doc["changed"],
+        observed_at=_iso_to_aware(doc.get("observed_at")),
+    )
+
+
 # 方法名 → 平台结果重建函数（成功路径统一入口；平台构造器再次校验）。
 _SUCCESS_REBUILDERS: Mapping[str, Callable[[Mapping[str, Any]], Any]] = {
     "check_account": _rebuild_account_check_result,
@@ -258,6 +280,9 @@ _SUCCESS_REBUILDERS: Mapping[str, Callable[[Mapping[str, Any]], Any]] = {
     "update": _rebuild_listing_update_result,
     "sync_status": _rebuild_listing_status_result,
     "read_listing": _rebuild_listing_status_result,
+    # 描述独立写步骤（2026-09-14 紧急修复；可选方法面，不进入构造期门禁）
+    "write_description": _rebuild_description_write_result,
+    "read_description": _rebuild_description_status_result,
 }
 
 
@@ -454,6 +479,38 @@ class ChannelAdapterBridge:
 
     def read_listing(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
         return self._run("read_listing", account, listing)
+
+    # -- 描述独立写步骤（可选方法面；2026-09-14 紧急修复） ------------------
+
+    @property
+    def supports_description(self) -> bool:
+        """被包装渠道 Adapter 是否提供描述读写方法面（能力探测，不触发调用）。"""
+        return all(
+            callable(getattr(self._adapter, name, None))
+            for name in ("write_description", "read_description")
+        )
+
+    def write_description(
+        self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
+    ) -> DescriptionWriteResult:
+        """描述写步骤（只发送已冻结描述 payload）；渠道不支持时 fail-closed。"""
+        self._require_description_support()
+        return self._run("write_description", account, listing, payload)
+
+    def read_description(
+        self, account: ChannelAccount, listing: ChannelListing
+    ) -> DescriptionStatusResult:
+        """描述只读查询（对账/读回）；渠道不支持时 fail-closed。"""
+        self._require_description_support()
+        return self._run("read_description", account, listing)
+
+    def _require_description_support(self) -> None:
+        if not self.supports_description:
+            raise _invalid(
+                "channel adapter does not implement description read/write",
+                field="adapter",
+                reason="description_unsupported",
+            )
 
     # -- 内部执行 -----------------------------------------------------------
 

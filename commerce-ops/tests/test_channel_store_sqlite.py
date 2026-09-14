@@ -1888,3 +1888,174 @@ def test_long_token_occupancy_identity_is_bounded_and_stable(db_path: str) -> No
     )
     assert history_count(db_path) == 1
     assert occupancy(db_path, long_sku, long_account) == (5, 0)
+
+
+# ---------------------------------------------------------------------------
+# 描述独立写步骤（2026-09-14 紧急修复）：真实 SQLite 原子生成 + 显式补齐
+# ---------------------------------------------------------------------------
+
+
+class _DescriptionAdapter(AdapterHarness):
+    """描述能力版 fake Adapter（真实 SQLite 场景用；记录描述调用）。"""
+
+    supports_description = True
+
+    def write_description(
+        self, account: ch.ChannelAccount, listing: ch.ChannelListing, payload: ch.FrozenPayload
+    ) -> ch.DescriptionWriteResult:
+        self.calls.append(
+            ("write_description", account.channel_account_key, listing.listing_key, payload)
+        )
+        return ch.DescriptionWriteResult(
+            external_listing_id=listing.external_listing_id or "EXT-1",
+            plain_text=ch.description_plain_text(payload),
+            changed=True,
+            observed_at=t(9),
+        )
+
+    def read_description(
+        self, account: ch.ChannelAccount, listing: ch.ChannelListing
+    ) -> ch.DescriptionStatusResult:
+        self.calls.append(
+            ("read_description", account.channel_account_key, listing.listing_key, None)
+        )
+        return ch.DescriptionStatusResult(
+            found=True,
+            external_listing_id=listing.external_listing_id or "EXT-1",
+            plain_text=None,
+            observed_at=t(9),
+        )
+
+
+def _description_worker(db: SQLiteDatabase, store: SQLiteChannelStore) -> WorkerBundle:
+    adapter = _DescriptionAdapter()
+    worker = ChannelWorker(
+        store=store,
+        adapters={ch.Channel.MERCADO_LIBRE: adapter},  # type: ignore[dict-item]
+        availability=SqliteAvailabilityPort(db),
+        write_gate=AllowWriteGate(),
+        clock=_MonotonicClock(2000),
+    )
+    return WorkerBundle(worker, adapter)
+
+
+def _description_rows(store: SQLiteChannelStore) -> tuple[ch.Submission, ...]:
+    return tuple(
+        row
+        for row in store.list_submissions_for_account(_ACCOUNT)
+        if ch.is_description_submission(row)
+    )
+
+
+def test_sqlite_publish_generates_description_step_in_same_transaction(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = _description_worker(db, store)
+    result = confirm_scenario(store, svc)
+    publish_id = result.submissions[0].submission_id
+    assert bundle.worker.run_once() is True
+    publish = store.get_submission(publish_id)
+    assert publish.status is ch.SubmissionStatus.SUCCEEDED
+    listing = store.get_listing(_ACCOUNT, publish.listing_key)
+    assert listing is not None and listing.external_listing_id == "EXT-1"
+    # 描述步骤与 item 创建同事务落库（SQLite 真实持久化）。
+    (description,) = _description_rows(store)
+    assert description.payload.payload_bytes == ch.canonical_json_bytes(
+        {ch.DESCRIPTION_PLAIN_TEXT_KEY: "Polerón de algodón para niños"}
+    )
+    jobs = store.list_jobs_for_submission(description.submission_id)
+    assert [job.job_type for job in jobs] == [ch.JOB_TYPE_DESCRIPTION]
+    assert jobs[0].status is ch.JobStatus.PENDING
+    assert description.status is ch.SubmissionStatus.QUEUED
+    # 占用与 item 创建已在同一事务确认（描述步骤不改变占用）。
+    assert occupancy(db_path) == (5, 0)
+    # 执行描述步骤：真实 SQLite 终态落库；占用/Listing 不变。
+    assert bundle.worker.run_once() is True
+    done = store.get_submission(description.submission_id)
+    assert done.status is ch.SubmissionStatus.SUCCEEDED
+    assert occupancy(db_path) == (5, 0)
+    after = store.get_listing(_ACCOUNT, publish.listing_key)
+    assert after is not None and after.external_listing_id == "EXT-1"
+    assert [call[0] for call in bundle.adapter.calls] == ["publish", "write_description"]
+
+
+def test_sqlite_description_step_insert_failure_never_loses_item_creation(db_path: str) -> None:
+    """描述步骤植入冲突只回滚保存点：发布成功 + 外部 ID + 占用必须保留。"""
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = _description_worker(db, store)
+    result = confirm_scenario(store, svc)
+    publish_id = result.submissions[0].submission_id
+    # 造一个冲突：预先占用同一个描述步骤 job_id（内容不同 → drift 冲突）。
+    queued = store.get_submission(publish_id)
+    assert queued is not None
+    listing_key = queued.listing_key
+    seed = ch.Submission(
+        submission_id="seed-description",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key=_ACCOUNT,
+        operation=ch.SubmissionOperation.UPDATE,
+        listing_key=listing_key,
+        payload=ch.build_description_payload("texto semilla"),
+        created_by="alice",
+        created_at=t(1),
+        status=ch.SubmissionStatus.DRAFT,
+    )
+    store.save_submission(seed)
+    seed_job = ch.Job(
+        job_id=f"{publish_id}.description.job.1",
+        job_type=ch.JOB_TYPE_DESCRIPTION,
+        submission_id="seed-description",
+        created_by="alice",
+        created_at=t(1),
+    )
+    store.create_job(seed_job)
+    # 第一个 PENDING 是 seed Job（先被取消），第二个才是发布 Job。
+    assert bundle.worker.run_once() is True
+    assert store.get_job(seed_job.job_id).status is ch.JobStatus.CANCELED
+    # 发布：Worker 生成的描述步骤 job_id 与 seed 冲突 → 保存点回滚，item 创建保留。
+    assert bundle.worker.run_once() is True
+    publish = store.get_submission(publish_id)
+    assert publish.status is ch.SubmissionStatus.SUCCEEDED
+    listing = store.get_listing(_ACCOUNT, listing_key)
+    assert listing is not None and listing.external_listing_id == "EXT-1"
+    assert occupancy(db_path) == (5, 0)
+    assert tuple(
+        s for s in store.list_submissions_for_account(_ACCOUNT)
+        if s.submission_id == f"{publish_id}.description"
+    ) == ()
+
+
+def test_sqlite_create_description_step_idempotent_and_drift_conflicts(db_path: str) -> None:
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = _description_worker(db, store)
+    result = confirm_scenario(store, svc)
+    publish_id = result.submissions[0].submission_id
+    assert bundle.worker.run_once() is True
+    (description,) = _description_rows(store)
+    stored = store.get_submission(description.submission_id)
+    stored_job = store.list_jobs_for_submission(description.submission_id)[0]
+    # 同内容重放幂等（no-op，不新增行）。
+    store.create_description_step(stored, stored_job)
+    assert len(store.list_jobs_for_submission(description.submission_id)) == 1
+    # 内容漂移 → ConflictError（不覆盖）。
+    drifted = ch.build_description_payload("otro texto distinto")
+    replacement = ch.Submission(
+        submission_id=description.submission_id,
+        channel=description.channel,
+        channel_account_key=description.channel_account_key,
+        operation=description.operation,
+        listing_key=description.listing_key,
+        payload=drifted,
+        created_by=description.created_by,
+        created_at=description.created_at,
+        plan_id=description.plan_id,
+    ).queue(at=t(3000))
+    try:
+        store.create_description_step(replacement, stored_job)
+    except ConflictError:
+        pass
+    else:  # pragma: no cover - 必须冲突
+        raise AssertionError("description step drift must conflict")
+    assert store.get_submission(description.submission_id) == stored

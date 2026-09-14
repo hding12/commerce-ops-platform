@@ -475,6 +475,98 @@ class ListingStatusResult:
 
 
 # ---------------------------------------------------------------------------
+# 描述资源（独立 /items/{id}/description；2026-09-14 紧急修复）
+# ---------------------------------------------------------------------------
+
+#: 官方描述资源 body 键（POST 创建 / PUT 更新，body 恒为纯文本）。
+DESCRIPTION_PLAIN_TEXT_KEY = "plain_text"
+
+#: 官方描述纯文本长度上限。
+MAX_DESCRIPTION_LENGTH = 20000
+
+
+@dataclass(frozen=True, slots=True)
+class DescriptionStatusResult:
+    """渠道描述**只读**查询结果（对账/读回；不修改渠道与本地）。
+
+    ``found=False`` 只允许由渠道明确 404（无描述）产生；其他错误必须归类为失败或
+    不确定传输，**不得**用 ``found=False`` 伪装不存在。
+    """
+
+    found: bool
+    external_listing_id: str
+    plain_text: str | None = None
+    observed_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.found, bool):
+            raise _invalid("found", "not_a_bool", "found must be a bool")
+        external_listing_id = clean_identity_token(
+            self.external_listing_id, field="external_listing_id"
+        )
+        if self.plain_text is not None and not isinstance(self.plain_text, str):
+            raise _invalid("plain_text", "not_a_string", "plain_text must be a string or None")
+        observed_at = (
+            ensure_aware_datetime(self.observed_at, field="observed_at")
+            if self.observed_at is not None
+            else utc_now()
+        )
+        object.__setattr__(self, "found", self.found)
+        object.__setattr__(self, "external_listing_id", external_listing_id)
+        object.__setattr__(self, "plain_text", self.plain_text)
+        object.__setattr__(self, "observed_at", observed_at)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "found": self.found,
+            "external_listing_id": self.external_listing_id,
+            "plain_text": self.plain_text,
+            "observed_at": self.observed_at.isoformat(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DescriptionWriteResult:
+    """渠道描述写步骤结果（不可变）。
+
+    ``changed=False`` = 渠道已存在逐字符相同的描述，本次零写请求（核验完成）；
+    ``changed=True`` = 本次新建成功且已读回校验一致。既有文本不同时 Adapter
+    **绝不覆盖**（抛 ``ChannelError(code="description_conflict")``）。
+    """
+
+    external_listing_id: str
+    plain_text: str
+    changed: bool
+    observed_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        external_listing_id = clean_identity_token(
+            self.external_listing_id, field="external_listing_id"
+        )
+        if not isinstance(self.plain_text, str) or not self.plain_text:
+            raise _invalid("plain_text", "empty", "plain_text must be a non-empty string")
+        if not isinstance(self.changed, bool):
+            raise _invalid("changed", "not_a_bool", "changed must be a bool")
+        observed_at = (
+            ensure_aware_datetime(self.observed_at, field="observed_at")
+            if self.observed_at is not None
+            else utc_now()
+        )
+        object.__setattr__(self, "external_listing_id", external_listing_id)
+        object.__setattr__(self, "plain_text", self.plain_text)
+        object.__setattr__(self, "changed", self.changed)
+        object.__setattr__(self, "observed_at", observed_at)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "external_listing_id": self.external_listing_id,
+            "plain_text": self.plain_text,
+            "changed": self.changed,
+            "observed_at": self.observed_at.isoformat(),
+        }
+
+
+# ---------------------------------------------------------------------------
 # 输入读面（Protocol；字段名与 S6-01 冻结合同逐一对应）
 # ---------------------------------------------------------------------------
 

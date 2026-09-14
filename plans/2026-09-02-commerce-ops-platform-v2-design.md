@@ -526,6 +526,8 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - Submission 不可覆盖；重试产生新 Attempt，保留完整链路。
 - 状态机：`DRAFT → QUEUED → SENDING → SUCCEEDED / FAILED / UNKNOWN`；`UNKNOWN → RECONCILING → SUCCEEDED / FAILED / NEEDS_REVIEW`。
 - 每次人工确认只触发一次渠道写请求；明确失败进入 FAILED，不自动重试；用户修正后可显式“重新提交”并生成新 Submission。
+- **有限独立后续写步骤（2026-09-14 Description 紧急修复补充）**：当渠道把某部分内容作为**独立资源**维护（当前仅 Mercado 描述资源 `/items/{id}/description`）时，发布确认可派生**有限**的独立后续步骤；每步骤是一条独立 Submission（以专用 payload schema 识别）与一条独立 Job，在 item 创建成功、外部 ID 与库存占用**落库的同一事务**内植入，或由显式补齐入口重建。
+- 后续步骤不得应用价格/库存 payload、不得产生或改变库存占用、不得重新创建 item；其文案只能来自确认计划已冻结内容，Worker 不得重读草稿。“每次人工确认只触发一次渠道写请求”对**每个** Submission 逐条成立：不得把 item 创建与描述写合并为同一次调用里的两次写后统一返回成败（那会丢失外部 ID）。
 
 ### 12.6 Observed Snapshot 与差异
 
@@ -544,6 +546,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - 用户确认 Listing Plan 时生成并冻结最终渠道 payload 及其哈希；Worker 只能发送该 payload，不得重新读取最新 Product 后重编译。
 - 确认后 Product/渠道文案/价格变化不静默影响已发送内容：草稿变化标 STALE；确认后售价变化旧计划转 `BLOCKED_PRICE_CHANGED`、不得执行，用户克隆为新草稿重新确认；系统不修改原计划、不将其记为发送失败。
 - 发送前安全门禁只检查、不修改 payload：账号仍启用、凭证仍有效、Submission 未执行过、库存仍足够、渠道库存占用合法、payload 哈希与确认记录一致；库存数量使用计划内用户确认值，不自动替换为最新总库存。
+- **描述独立资源（2026-09-14 补充）**：create item payload 不含描述；已确认描述冻结为独立 payload（官方 body 键 `plain_text`），在 item 创建成功后作为独立步骤写入。GET 读回文本与冻结文本逐字符相同视为核验完成（零写请求）；不同文本**不得静默覆盖**（明确失败或人工复核）；渠道明确 404 才是“无描述”，其它错误不得当作不存在。描述超时/断线 → UNKNOWN，经**只读对账**（GET 描述资源）确认，不自动重发；明确失败后可经显式补齐入口从历史成功 Submission 关联的确认计划冻结文案重建步骤，只补描述、不改 item/价格/图片、不重提发布。Item POST 前验证描述可编译（**本地**护栏：纯文本归一后上限 20000 字符，渠道侧官方上限以渠道文档为准，不假设）。
 
 ### 13.2 幂等与 UNKNOWN
 

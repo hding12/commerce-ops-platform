@@ -67,9 +67,12 @@ PROG_CHANNEL: Final[str] = "commerce-ops channel"
 _SCHEMA_VERSION: Final[int] = 1
 _KIND_LIST: Final[str] = "commerce-ops-channel-account-list"
 _KIND_UPSERT: Final[str] = "commerce-ops-channel-account-upsert"
+_KIND_DESCRIPTION_PREVIEW: Final[str] = "commerce-ops-channel-description-preview"
+_KIND_DESCRIPTION_BACKFILL: Final[str] = "commerce-ops-channel-description-backfill"
 
 _ACTION_DEST: Final[str] = "channel_action"
 _ACCOUNT_ACTION_DEST: Final[str] = "channel_account_action"
+_DESCRIPTION_ACTION_DEST: Final[str] = "channel_description_action"
 
 _UNEXPECTED_ERROR_TEXT: Final[str] = "发生未预期的内部错误。"
 
@@ -124,6 +127,29 @@ class ChannelAccountManagementPort(Protocol):
     ) -> Any: ...
 
 
+@runtime_checkable
+class ChannelDescriptionPort(Protocol):
+    """描述补齐窄面（真实对象 = ``ChannelCommandService``；2026-09-14 修复）。
+
+    只经 Application 服务：``preview_description_backfill``（只读预览）与
+    ``backfill_description``（写；需 ``channel.publish`` 能力 + 维护门禁 + 预览
+    哈希校验）。CLI 不重提交 publish、不改 Item/价格/图片。
+    """
+
+    def preview_description_backfill(
+        self, context: object, *, publish_submission_id: object
+    ) -> Any: ...
+
+    def backfill_description(
+        self,
+        context: object,
+        *,
+        publish_submission_id: object,
+        expected_description_sha256: object,
+        at: object | None = None,
+    ) -> Any: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ChannelAccountCommandContext:
     """``channel account`` 子树的依赖上下文（构造即窄校验）。
@@ -143,6 +169,7 @@ class ChannelAccountCommandContext:
     management: ChannelAccountManagementPort
     authorization: ChannelAccountAuthorization
     actor: Callable[[], str]
+    descriptions: ChannelDescriptionPort | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.query, ChannelAccountQueryPort):
@@ -166,6 +193,14 @@ class ChannelAccountCommandContext:
         if not callable(self.actor):
             raise _config_error(
                 "dependency_invalid", "the actor resolver must be callable", field="actor"
+            )
+        if self.descriptions is not None and not isinstance(
+            self.descriptions, ChannelDescriptionPort
+        ):
+            raise _config_error(
+                "dependency_invalid",
+                "the channel description port is not conforming",
+                field="descriptions",
             )
 
 
@@ -281,9 +316,77 @@ def _handle_account_upsert(
     return int(ExitCode.OK)
 
 
+def _handle_description_backfill(
+    namespace: argparse.Namespace, context: ChannelAccountCommandContext
+) -> int:
+    """``channel description backfill``：显式补齐历史发布遗漏的渠道描述。
+
+    默认**只读预览**（Viewer 上下文；不改任何状态）；只有 ``--apply`` 才经
+    ``channel.publish`` 能力 + 维护只读门禁写入，并要求回传 ``--expected-sha256``
+    与预览哈希一致（防「预览 A、写入 B」）。只补描述：不重提 publish、不改 Item/
+    价格/图片/占用。
+    """
+    context.authorization.require_system_operator()
+    if context.descriptions is None:
+        raise _config_error(
+            "dependency_invalid",
+            "the channel description service is not available",
+            field="descriptions",
+        )
+    publish_submission_id = getattr(namespace, "publish_submission_id", None)
+    apply_now = bool(getattr(namespace, "apply", False))
+    expected = getattr(namespace, "expected_sha256", None)
+    if not apply_now:
+        viewer_context = ExecutionContext(
+            actor=context.actor(),
+            source=Source.CLI,
+            capabilities=capabilities_for_role(Role.VIEWER),
+        )
+        preview = context.descriptions.preview_description_backfill(
+            viewer_context, publish_submission_id=publish_submission_id
+        )
+        _emit_json(
+            {
+                "schema_version": _SCHEMA_VERSION,
+                "kind": _KIND_DESCRIPTION_PREVIEW,
+                "preview": preview.to_public(),
+                "applied": False,
+            }
+        )
+        return int(ExitCode.OK)
+    if not isinstance(expected, str) or not expected.strip():
+        raise _config_error(
+            "missing_expected_sha256",
+            "--apply requires --expected-sha256 from a prior preview",
+            field="expected_sha256",
+        )
+    admin_context = ExecutionContext(
+        actor=context.actor(),
+        source=Source.CLI,
+        capabilities=capabilities_for_role(Role.ADMIN),
+    )
+    result = context.descriptions.backfill_description(
+        admin_context,
+        publish_submission_id=publish_submission_id,
+        expected_description_sha256=expected,
+    )
+    _emit_json(
+        {
+            "schema_version": _SCHEMA_VERSION,
+            "kind": _KIND_DESCRIPTION_BACKFILL,
+            "preview": result.preview.to_public(),
+            "submission": result.submission.to_public(),
+            "job": result.job.to_public(),
+            "applied": True,
+        }
+    )
+    return int(ExitCode.OK)
+
+
 _HANDLERS: dict[str, Callable[[argparse.Namespace, ChannelAccountCommandContext], int]] = {
     "list": _handle_account_list,
     "upsert": _handle_account_upsert,
+    "backfill": _handle_description_backfill,
 }
 
 
@@ -317,6 +420,47 @@ def configure_channel_parser(parser: argparse.ArgumentParser) -> None:
         metavar="ACCOUNT_ACTION",
         title="账户操作",
         description="list（只读）/ upsert（创建或更新）。",
+    )
+    description = actions.add_parser(
+        "description",
+        help="描述补齐（backfill）",
+        description=(
+            "渠道描述补齐：从历史成功发布 Submission 关联已确认计划冻结文案，"
+            "只补 /items/{id}/description（POST 创建），不改 Item/价格/图片、"
+            "不重提 publish。先预览拿 sha256，再 --apply 写入。"
+        ),
+    )
+    description_actions = description.add_subparsers(
+        dest=_DESCRIPTION_ACTION_DEST,
+        metavar="DESCRIPTION_ACTION",
+        title="描述操作",
+        description="backfill（预览 / 应用）。",
+    )
+    backfill = description_actions.add_parser(
+        "backfill",
+        help="补齐历史发布遗漏的描述（预览 / --apply 写入）",
+        description=(
+            "默认只读预览：返回目标 listing/account/来源与将写入的纯文本 + "
+            "description_sha256；--apply 时必须回传 --expected-sha256 且与预览一致。"
+        ),
+    )
+    backfill.add_argument(
+        "--publish-submission-id",
+        required=True,
+        metavar="SUBMISSION_ID",
+        help="来源：已成功的历史 publish Submission（必须已成功且关联已确认计划）",
+    )
+    backfill.add_argument(
+        "--apply",
+        action="store_true",
+        default=False,
+        help="真正落库新的描述步骤（需 Admin 能力 + 维护写门禁）",
+    )
+    backfill.add_argument(
+        "--expected-sha256",
+        default=None,
+        metavar="HEX64",
+        help="--apply 必填：预览返回的 description_sha256（防预览/写入不一致）",
     )
 
     list_parser = account_actions.add_parser(
@@ -409,7 +553,13 @@ def _dispatch(
     """
     action = getattr(namespace, _ACTION_DEST, None)
     account_action = getattr(namespace, _ACCOUNT_ACTION_DEST, None)
-    handler = _HANDLERS.get(account_action) if action == "account" else None
+    description_action = getattr(namespace, _DESCRIPTION_ACTION_DEST, None)
+    if action == "account":
+        handler = _HANDLERS.get(account_action)
+    elif action == "description":
+        handler = _HANDLERS.get(description_action)
+    else:
+        handler = None
     if handler is None:
         build_parser().print_help(sys.stdout)
         return int(ExitCode.OK)
@@ -514,7 +664,10 @@ def build_context(
     from commerce_ops.application.channel.account_management import (
         ChannelAccountManagementService,
     )
-    from commerce_ops.application.channel.services import ChannelQueryService
+    from commerce_ops.application.channel.services import (
+        ChannelCommandService,
+        ChannelQueryService,
+    )
 
     return ChannelAccountCommandContext(
         query=ChannelQueryService(store=store),
@@ -525,6 +678,7 @@ def build_context(
         ),
         authorization=authorization,
         actor=actor,
+        descriptions=ChannelCommandService(store=store, write_gate=write_gate),
     )
 
 
@@ -562,6 +716,7 @@ __all__ = [
     "ChannelAccountCommandContext",
     "ChannelAccountQueryPort",
     "ChannelAccountManagementPort",
+    "ChannelDescriptionPort",
     "configure_channel_parser",
     "build_parser",
     "run",

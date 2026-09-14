@@ -50,6 +50,10 @@ from commerce_ops.application.channel.adapter import (
     PreflightResult,
 )
 from commerce_ops.application.channel.attempts import UncertainReason
+from commerce_ops.application.channel.descriptions import (
+    DescriptionStatusResult,
+    DescriptionWriteResult,
+)
 from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind, ErrorScope
 from commerce_ops.application.channel.listings import ChannelListing, ListingMember
 from commerce_ops.application.channel.payload import FrozenPayload, freeze_payload
@@ -1005,3 +1009,75 @@ def test_schema_read_only_true_survives_bridge() -> None:
     result = bridge.get_attribute_schema(make_account(), 'MLC1144')
     assert result.attributes[0].read_only is True
     assert result.to_public()['attributes'][0]['read_only'] is True
+
+
+# ---------------------------------------------------------------------------
+# 描述独立写步骤透传（2026-09-14 紧急修复）
+# ---------------------------------------------------------------------------
+
+
+class DescriptionOkAdapter(FakeOkAdapter):
+    """在 8 方法面之上再提供描述读写方法面（可选 Port；能力探测用）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.description_calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    def write_description(
+        self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
+    ) -> ChannelResult:
+        self.description_calls.append(("write_description", (account, listing, payload)))
+        return ChannelResult(
+            {
+                "external_listing_id": "ML1234567890",
+                "plain_text": "Texto",
+                "changed": True,
+                "observed_at": _TS,
+            }
+        )
+
+    def read_description(
+        self, account: ChannelAccount, listing: ChannelListing
+    ) -> ChannelResult:
+        self.description_calls.append(("read_description", (account, listing)))
+        return ChannelResult(
+            {
+                "found": True,
+                "external_listing_id": "ML1234567890",
+                "plain_text": "Texto",
+                "observed_at": _TS,
+            }
+        )
+
+
+def test_description_port_is_optional_and_capability_is_forwarded() -> None:
+    plain = FakeOkAdapter()
+    optional = DescriptionOkAdapter()
+    plain_bridge = ChannelAdapterBridge(adapter=plain, channel=Channel.MERCADO_LIBRE)
+    optional_bridge = ChannelAdapterBridge(adapter=optional, channel=Channel.MERCADO_LIBRE)
+    # 能力探测：未声明的渠道不生成描述步骤；声明后转发为 True。
+    assert plain_bridge.supports_description is False
+    assert optional_bridge.supports_description is True
+    # 不支持时调用 fail-closed（清晰配置错误，不静默假装成功）。
+    with pytest.raises(InvalidArgumentError):
+        plain_bridge.write_description(make_account(), make_listing(), make_payload())
+    with pytest.raises(InvalidArgumentError):
+        plain_bridge.read_description(make_account(), make_listing())
+
+
+def test_description_results_are_rebuilt_as_platform_dtos() -> None:
+    adapter = DescriptionOkAdapter()
+    bridge = ChannelAdapterBridge(adapter=adapter, channel=Channel.MERCADO_LIBRE)
+    account = make_account()
+    listing = make_listing(external_listing_id="ML1234567890")
+    payload = make_payload()
+    written = bridge.write_description(account, listing, payload)
+    assert isinstance(written, DescriptionWriteResult)
+    assert written.changed is True and written.plain_text == "Texto"
+    read = bridge.read_description(account, listing)
+    assert isinstance(read, DescriptionStatusResult)
+    assert read.found is True and read.plain_text == "Texto"
+    # 入参只读透传（同对象引用；payload 字节不被重编译）。
+    name, args = adapter.description_calls[0]
+    assert name == "write_description"
+    assert args[2] is payload and args[1] is listing and args[0] is account

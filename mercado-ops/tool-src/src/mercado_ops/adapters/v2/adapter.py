@@ -48,11 +48,15 @@ from .contracts import (
     CategorySearchResult,
     ChannelAccountView,
     ChannelListingView,
+    DESCRIPTION_PLAIN_TEXT_KEY,
+    DescriptionStatusResult,
+    DescriptionWriteResult,
     FrozenPayloadView,
     ListingPlanView,
     ListingPublishResult,
     ListingStatusResult,
     ListingUpdateResult,
+    MAX_DESCRIPTION_LENGTH,
     PreflightItemResult,
     PreflightResult,
     is_mercado_libre,
@@ -91,6 +95,9 @@ def _stable_uncertain_message(reason: UncertainReasonKind) -> str:
 
 class MercadoChannelAdapter:
     """Mercado Libre（MLC）ChannelAdapter（无状态；每调用独立执行渠道查询）。"""
+
+    #: 平台 Bridge 能力探测：本渠道支持描述资源独立读写（`/items/{id}/description`）。
+    supports_description = True
 
     def __init__(
         self,
@@ -494,6 +501,198 @@ class MercadoChannelAdapter:
     ) -> ListingStatusResult:
         self._require_mercado_account(account)
         return self._read_listing_internal(account, listing)
+
+    # ------------------------------------------------------------------
+    # 9/10. 描述资源（独立写步骤；2026-09-14 紧急修复）
+    # ------------------------------------------------------------------
+
+    def write_description(
+        self,
+        account: ChannelAccountView,
+        listing: ChannelListingView,
+        payload: FrozenPayloadView,
+    ) -> DescriptionWriteResult:
+        """描述写步骤（**单次**渠道写；`/items/{id}/description`，body `plain_text`）。
+
+        顺序（无自动重试、GET 先行）：
+
+        1. 读冻结描述 payload（非描述 payload / 空文本 / 超长 → 分类失败，零 HTTP 写）；
+        2. **先 GET** 描述资源：
+           - 404（渠道明确无描述）→ POST 创建 → **再 GET 读回**：逐字符相同 →
+             ``changed=True``；不同 → ``description_verification_mismatch``；读回 404/
+             形状异常 → 不确定传输（写可能已到达）；
+           - 200 且文本逐字符相同 → **零写请求**返回 ``changed=False``（核验完成）；
+           - 200 且文本不同 → ``description_conflict``（**绝不静默覆盖**）；
+           - 200 但缺文本/非 str → 不确定传输（不得当作无描述）；
+           - 其它 4xx/5xx → 已分类 ``ChannelError``；超时/断线 → 不确定传输。
+
+        本方法**不**修改 item/价格/图片，也不产生任何占用语义；失败分类与
+        ``publish``/``update`` 同一套（Worker 据此落 FAILED/UNKNOWN）。
+        """
+        self._require_mercado_account(account)
+        if not self._account_enabled(account):
+            raise ChannelError(
+                ChannelFailureKind.ACCOUNT,
+                "account is disabled locally",
+                code="account_disabled",
+            )
+        external_id = self._listing_external_id(listing)
+        plain_text = self._decode_description_text(payload)
+        body = {DESCRIPTION_PLAIN_TEXT_KEY: plain_text}
+        try:
+            current = self._client.get_item_description(
+                external_id, credential_ref=account.credential_ref
+            )
+        except CredentialFailure as exc:
+            raise self._channel_error_from_credential(exc) from exc
+        except TransportFailure as exc:
+            raise self._uncertain_from_transport(exc) from exc
+        except HttpFailure as exc:
+            if exc.status != 404:
+                raise self._channel_error_from_http(exc) from exc
+            return self._create_description(account, external_id, plain_text, body)
+        existing = current.get(DESCRIPTION_PLAIN_TEXT_KEY)
+        if not isinstance(existing, str):
+            raise UncertainTransportError(
+                UncertainReasonKind.MALFORMED_RESPONSE,
+                _stable_uncertain_message(UncertainReasonKind.MALFORMED_RESPONSE),
+                method="GET",
+                endpoint="items/{id}/description",
+            )
+        if existing == plain_text:
+            # 既有相同文本：核验完成，零写请求。
+            return DescriptionWriteResult(
+                external_listing_id=external_id,
+                plain_text=plain_text,
+                changed=False,
+                observed_at=utc_now(),
+            )
+        # 既有不同文本：绝不覆盖（明确失败，由用户决定）。
+        raise ChannelError(
+            ChannelFailureKind.LISTING,
+            "the listing already has a different description",
+            code="description_conflict",
+        )
+
+    def read_description(
+        self, account: ChannelAccountView, listing: ChannelListingView
+    ) -> DescriptionStatusResult:
+        """描述**只读**查询（对账依据；不修改渠道与本地）。
+
+        只有渠道明确 404 才返回 ``found=False``；缺文本/非 str 归为不确定传输；
+        其它错误由 ``HttpFailure``/``TransportFailure`` 分类，**不得**当作「无描述」。
+        """
+        self._require_mercado_account(account)
+        if not self._account_enabled(account):
+            raise ChannelError(
+                ChannelFailureKind.ACCOUNT,
+                "account is disabled locally",
+                code="account_disabled",
+            )
+        external_id = self._listing_external_id(listing)
+        try:
+            doc = self._client.get_item_description(
+                external_id, credential_ref=account.credential_ref
+            )
+        except CredentialFailure as exc:
+            raise self._channel_error_from_credential(exc) from exc
+        except TransportFailure as exc:
+            raise self._uncertain_from_transport(exc) from exc
+        except HttpFailure as exc:
+            if exc.status == 404:
+                return DescriptionStatusResult(
+                    found=False,
+                    external_listing_id=external_id,
+                    plain_text=None,
+                    observed_at=utc_now(),
+                )
+            raise self._channel_error_from_http(exc) from exc
+        text = doc.get(DESCRIPTION_PLAIN_TEXT_KEY)
+        if not isinstance(text, str):
+            raise UncertainTransportError(
+                UncertainReasonKind.MALFORMED_RESPONSE,
+                _stable_uncertain_message(UncertainReasonKind.MALFORMED_RESPONSE),
+                method="GET",
+                endpoint="items/{id}/description",
+            )
+        return DescriptionStatusResult(
+            found=True,
+            external_listing_id=external_id,
+            plain_text=text,
+            observed_at=utc_now(),
+        )
+
+    def _create_description(
+        self,
+        account: ChannelAccountView,
+        external_id: str,
+        plain_text: str,
+        body: Mapping[str, Any],
+    ) -> DescriptionWriteResult:
+        """渠道无描述时的 POST 创建 + 读回校验（单次写，不重试）。"""
+        try:
+            self._client.post_item_description(
+                external_id, dict(body), credential_ref=account.credential_ref
+            )
+        except CredentialFailure as exc:
+            raise self._channel_error_from_credential(exc) from exc
+        except TransportFailure as exc:
+            raise self._uncertain_from_transport(exc) from exc
+        except HttpFailure as exc:
+            raise self._channel_error_from_http(exc) from exc
+        try:
+            readback = self._client.get_item_description(
+                external_id, credential_ref=account.credential_ref
+            )
+        except CredentialFailure as exc:
+            raise self._channel_error_from_credential(exc) from exc
+        except TransportFailure as exc:
+            raise self._uncertain_from_transport(exc) from exc
+        except HttpFailure as exc:
+            raise UncertainTransportError(
+                UncertainReasonKind.RESPONSE_LOST,
+                _stable_uncertain_message(UncertainReasonKind.RESPONSE_LOST),
+                method="GET",
+                endpoint="items/{id}/description",
+            ) from exc
+        readback_text = readback.get(DESCRIPTION_PLAIN_TEXT_KEY)
+        if not isinstance(readback_text, str):
+            raise UncertainTransportError(
+                UncertainReasonKind.RESPONSE_LOST,
+                _stable_uncertain_message(UncertainReasonKind.RESPONSE_LOST),
+                method="GET",
+                endpoint="items/{id}/description",
+            )
+        if readback_text != plain_text:
+            raise ChannelError(
+                ChannelFailureKind.LISTING,
+                "the channel stored a different description text",
+                code="description_verification_mismatch",
+            )
+        return DescriptionWriteResult(
+            external_listing_id=external_id,
+            plain_text=plain_text,
+            changed=True,
+            observed_at=utc_now(),
+        )
+
+    def _decode_description_text(self, payload: FrozenPayloadView) -> str:
+        """从冻结描述 payload 读纯文本；形状违约/空/超长 fail-closed（零写）。"""
+        document = self._decode_payload(payload)
+        if not isinstance(document, Mapping):
+            raise ChannelError(
+                ChannelFailureKind.LISTING,
+                "frozen description payload is not a JSON object",
+                code="description_payload_invalid",
+            )
+        text = document.get(DESCRIPTION_PLAIN_TEXT_KEY)
+        if not isinstance(text, str) or not text or len(text) > MAX_DESCRIPTION_LENGTH:
+            raise ChannelError(
+                ChannelFailureKind.LISTING,
+                "frozen description payload carries no usable plain text",
+                code="description_payload_invalid",
+            )
+        return text
 
     # ------------------------------------------------------------------
     # 内部实现

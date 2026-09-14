@@ -375,6 +375,65 @@ class MeliClient:
             )
         return doc
 
+    # -- 描述资源（独立 /items/{id}/description；无重试） ---------------------
+
+    def get_item_description(self, item_id: str, *, credential_ref: str) -> dict[str, Any]:
+        """只读读取描述资源；404 原样抛 ``HttpFailure``（由 Adapter 判定无描述）。"""
+        doc = self._request_json(
+            "GET",
+            f"/items/{item_id}/description",
+            auth_required=True,
+            credential_ref=credential_ref,
+        )
+        if not isinstance(doc, dict):
+            raise TransportFailure(
+                TransportFailureReason.MALFORMED_RESPONSE,
+                "channel returned a non-object description document",
+                method="GET",
+                endpoint="items/{id}/description",
+            )
+        return doc
+
+    def post_item_description(
+        self, item_id: str, payload_doc: Any, *, credential_ref: str
+    ) -> dict[str, Any]:
+        """创建描述资源（body 恒为 ``{"plain_text": ...}``）；恰发一次，不重试。"""
+        doc = self._request_json(
+            "POST",
+            f"/items/{item_id}/description",
+            auth_required=True,
+            credential_ref=credential_ref,
+            body_doc=payload_doc,
+        )
+        if not isinstance(doc, dict):
+            raise TransportFailure(
+                TransportFailureReason.MALFORMED_RESPONSE,
+                "channel returned a non-object description document",
+                method="POST",
+                endpoint="items/{id}/description",
+            )
+        return doc
+
+    def put_item_description(
+        self, item_id: str, payload_doc: Any, *, credential_ref: str
+    ) -> dict[str, Any]:
+        """更新描述资源（body 恒为 ``{"plain_text": ...}``）；恰发一次，不重试。"""
+        doc = self._request_json(
+            "PUT",
+            f"/items/{item_id}/description",
+            auth_required=True,
+            credential_ref=credential_ref,
+            body_doc=payload_doc,
+        )
+        if not isinstance(doc, dict):
+            raise TransportFailure(
+                TransportFailureReason.MALFORMED_RESPONSE,
+                "channel returned a non-object description document",
+                method="PUT",
+                endpoint="items/{id}/description",
+            )
+        return doc
+
     def upload_picture(
         self, *, data: bytes, mime_type: str, credential_ref: str
     ) -> str:

@@ -66,6 +66,7 @@ ACCOUNT_IDS = ("channel-account", "account-identity", "account-name", "account-m
 PRICE_EDITOR_IDS = ("price-editor-host", "price-amount-input", "price-save-btn")
 LISTING_IDS = ("channel-listing", "listing-identity", "listing-title", "listing-status",
                "listing-mode", "listing-external", "listing-alert",
+               "listing-description-state",
                "listing-query", "listing-query-loading", "listing-query-success",
                "listing-query-observed", "listing-snapshot", "listing-query-failure",
                "listing-query-failure-text", "listing-history", "listing-history-empty",
@@ -244,6 +245,48 @@ def test_channel_listing_page_real_time_semantics_labels() -> None:
         for needle in ("失败 FAILED", "未知 UNKNOWN", "阻断 BLOCKED", "需复核 NEEDS_REVIEW"):
             assert needle in text, needle
         _no_external_resources(text)
+
+
+def test_channel_listing_description_step_state_is_visible() -> None:
+    """描述独立写步骤：页面必须能显式展示「已创建、描述待补齐」（不显示全部成功）。"""
+    app = build_app()
+    with client_for(app, "bob") as client:
+        text = client.get(URLS["listing"]).text
+        assert 'id="listing-description-state"' in text
+    src = _src()
+    assert "mercado.item-description.v1" in src
+    assert "renderListingDescriptionState" in src
+    assert "商品已创建" in src
+    assert "描述待补齐" in src
+    assert "描述补齐失败" in src
+    assert "描述需人工复核" in src
+    assert "外部 Item ID" in src
+    # 按同来源最新步骤投影（旧 failed 不永久压制），且任务缺失也视为待补齐。
+    assert "descriptionSourceOf" in src
+    assert "latestDescriptionStep" in src
+    assert "尚未创建描述补写步骤" in src
+
+
+def test_channel_plan_job_tracker_keeps_observing_description_subtask() -> None:
+    """计划页 Job 跟踪不得在 item 创建成功时停止：必须继续观察描述子任务。"""
+    src = _src()
+    assert "discoverDescriptionJobs" in src
+    assert ".description.job.1" in src
+    assert "descriptionChecked" in src
+    assert "描述补写 · " in src
+    # 商品创建成功后继续观察描述子任务的固定说明文案。
+    assert "还会继续观察描述补写子任务" in src
+
+
+def test_channel_listing_description_ui_has_no_implementation_terms() -> None:
+    """描述展示文案不得暴露 endpoint / body / schema 等实现术语。"""
+    src = _src()
+    start = src.index("function renderListingDescriptionState")
+    end = src.index("function renderListingPlanInfo", start)
+    body = src[start:end]
+    for token in ("plain_text", "POST /items", "/items/", "schema", "payload"):
+        assert token not in body, token
+    assert "由独立步骤补写" in body
 
 
 def test_plan_wizard_four_steps_in_fixed_order() -> None:

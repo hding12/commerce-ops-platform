@@ -58,6 +58,19 @@ from commerce_ops.application.channel._common import (
 )
 from commerce_ops.application.channel.accounts import ChannelAccount
 from commerce_ops.application.channel.adapter import AccountCheckResult
+from commerce_ops.application.channel.descriptions import (
+    JOB_TYPE_DESCRIPTION,
+    DescriptionBackfillResult,
+    DescriptionPreview,
+    build_description_step,
+    description_plain_text,
+    description_sha256,
+    description_source_submission_id,
+    description_submission_id,
+    is_description_submission,
+    is_open_description_step,
+    normalize_description_plain_text,
+)
 from commerce_ops.application.channel.jobs import Job, JobStatus
 from commerce_ops.application.channel.listings import ChannelListing, ListingMember
 from commerce_ops.application.channel.operations import (
@@ -102,6 +115,7 @@ __all__ = [
     "JOB_TYPE_PUBLISH",
     "JOB_TYPE_UPDATE",
     "JOB_TYPE_RECONCILE",
+    "JOB_TYPE_DESCRIPTION",
     "job_type_for_operation",
     "ChannelWriteGate",
     "ChannelStore",
@@ -187,6 +201,9 @@ _REASON_PAYLOAD_SKU_MISMATCH: Final[str] = "payload_sku_mismatch"
 _REASON_SUBMISSION_PAYLOAD_DRIFT: Final[str] = "submission_payload_drift"
 _REASON_SUBMISSION_NOT_DERIVED: Final[str] = "submission_not_derived"
 _REASON_LISTING_NOT_DERIVED: Final[str] = "listing_not_derived"
+_REASON_DESCRIPTION_STEP_OPEN: Final[str] = "description_step_open"
+_REASON_DESCRIPTION_PREVIEW_STALE: Final[str] = "description_preview_stale"
+_REASON_DESCRIPTION_ALREADY_APPLIED: Final[str] = "description_already_applied"
 
 
 _MSG_CONTEXT_TYPE: Final[str] = "context must be an ExecutionContext"
@@ -741,6 +758,8 @@ class ChannelStore(Protocol):
         plan: ListingPlan | None = None,
         listing: ChannelListing | None = None,
         occupancy_effects: Sequence[SkuOccupancyEffect] = (),
+        description_submission: Submission | None = None,
+        description_job: Job | None = None,
     ) -> None:
         """执行终态**原子落库**（finalize 唯一入口；占用写唯一入口）。
 
@@ -748,7 +767,21 @@ class ChannelStore(Protocol):
         ``occupancy_effects`` 占用批次在**同一事务内全有或全无**提交；CAS：
         当前 Job 必须 RUNNING（终态/恢复唯一判定）、当前 Submission 必须处于
         执行中状态（SENDING / RECONCILING）。任一 SKU 占用校验失败 → 整体回滚、
-        零部分占用（不允许在调用前产生任何占用写副作用）。"""
+        零部分占用（不允许在调用前产生任何占用写副作用）。
+
+        ``description_submission``/``description_job``（可选，成对出现）：publish
+        成功时在**同一事务**内额外植入的独立描述写步骤。描述步骤插入失败
+        **不得**回滚 item 创建/外部 ID/占用——实现必须用保存点隔离该插入，
+        失败时仅跳过描述步骤（由显式补齐入口恢复）。
+        """
+
+    def create_description_step(self, submission: Submission, job: Job) -> None:
+        """原子创建**显式补齐**的独立描述步骤（Submission + Job 同事务）。
+
+        身份：``submission.submission_id`` 不得已存在；``job`` 必须引用该
+        submission 且 pending。同身份幂等重放返回成功；内容漂移 →
+        ``ConflictError``。本方法只写描述步骤记录，**不**产生占用、不修改
+        Listing/价格/图片。"""
 
 
 # ---------------------------------------------------------------------------
@@ -974,6 +1007,14 @@ def _checked_tuple(rows: object, row_type: type, kind: str) -> tuple[Any, ...]:
             raise _state("store", _REASON_STORE_INVALID,
                          f"the store returned an invalid {kind} row")
     return frozen
+
+
+def _description_text_of(submission: Submission) -> str:
+    """从描述步骤 Submission 读回冻结纯文本（形状违约 → 空串，不抛）。"""
+    try:
+        return description_plain_text(submission.payload)
+    except Exception:  # noqa: BLE001 —— 防御：坏 payload 不参与幂等比较
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -1843,6 +1884,233 @@ class ChannelCommandService:
         at = _resolve_at(at)
         jobs = self._ensure_open_job(context, submission, job_type=JOB_TYPE_RECONCILE, at=at)
         return SubmissionActionResult(submission=submission, jobs=jobs)
+
+    # ------------------------------------------------------------ 描述显式补齐
+
+    def preview_description_backfill(
+        self, context: object, *, publish_submission_id: object
+    ) -> DescriptionPreview:
+        """只读预览描述补齐：从历史**成功** publish Submission 关联已确认计划冻结文案。
+
+        需要 ``read``（不写、不过写门禁、不调用渠道）。返回目标 listing/account/
+        来源与将写入的纯文本 + 内容哈希；写入口要求回传该哈希重校验（防「预览 A、
+        写入 B」）。校验（任一不满足 → 稳定错误）：
+
+        - 来源 Submission 存在、``operation=publish`` 且 ``succeeded``、有 ``plan_id``；
+        - 计划存在、``confirmed``，且账号/计划与来源一致；
+        - 目标 Listing 存在且已回填外部 ID，与来源账号/listing_key 一致；
+        - 已确认描述归一后非空（空 → 无描述可补）。
+        """
+        if not isinstance(context, ExecutionContext):
+            raise _invalid("context", _REASON_REQUEST_INVALID, _MSG_CONTEXT_TYPE)
+        if not context.has_capability(Capability.READ):
+            raise PermissionDeniedError(
+                _MSG_READ_CAPABILITY, details={"reason": _REASON_READ_REQUIRED}
+            )
+        source, plan, listing, sequence = self._description_backfill_target(
+            publish_submission_id
+        )
+        text = normalize_description_plain_text(plan.content.description)
+        if not text:
+            raise InvalidArgumentError(
+                "the confirmed plan carries no description",
+                details={"field": "description", "reason": "empty"},
+            )
+        return DescriptionPreview(
+            publish_submission_id=source.submission_id,
+            plan_id=plan.plan_id,
+            channel_account_key=source.channel_account_key,
+            listing_key=source.listing_key,
+            external_listing_id=listing.external_listing_id or "",
+            plain_text=text,
+            description_sha256=description_sha256(text),
+            sequence=sequence,
+        )
+
+    def backfill_description(
+        self,
+        context: object,
+        *,
+        publish_submission_id: object,
+        expected_description_sha256: object,
+        at: object | None = None,
+    ) -> DescriptionBackfillResult:
+        """显式补齐描述（需要 ``channel.publish``；维护只读期间拒绝）。
+
+        只补描述：创建**新的独立**描述步骤 Submission + ``channel.description``
+        PENDING Job；**不**修改 Item/价格/图片，**不**重提 publish，**不**产生
+        占用。要求调用方回传预览得到的内容哈希（不一致 →
+        ``description_preview_stale``）。已有开放描述步骤 → ``description_step_open``
+        （先解决再补）；已有相同文本的成功描述步骤 → 幂等返回既有结果。
+        """
+        context = self._require_write(context, Capability.CHANNEL_PUBLISH)
+        expected = expected_description_sha256
+        if not isinstance(expected, str) or not expected.strip():
+            raise InvalidArgumentError(
+                "expected_description_sha256 is required",
+                details={"field": "expected_description_sha256", "reason": "missing"},
+            )
+        source, plan, listing, sequence = self._description_backfill_target(
+            publish_submission_id
+        )
+        text = normalize_description_plain_text(plan.content.description)
+        if not text:
+            raise InvalidArgumentError(
+                "the confirmed plan carries no description",
+                details={"field": "description", "reason": "empty"},
+            )
+        digest = description_sha256(text)
+        if digest != expected.strip().lower():
+            raise InvalidArgumentError(
+                "the description preview does not match the confirmed text",
+                details={"field": "expected_description_sha256",
+                         "reason": _REASON_DESCRIPTION_PREVIEW_STALE},
+            )
+        existing = tuple(
+            self._store.list_submissions_for_listing(
+                source.channel_account_key, source.listing_key
+            )
+        )
+        for row in existing:
+            if not is_description_submission(row):
+                continue
+            if not isinstance(row, Submission) or row.plan_id != plan.plan_id:
+                continue
+            if is_open_description_step(row):
+                raise _state(
+                    "description", _REASON_DESCRIPTION_STEP_OPEN,
+                    "an open description step already exists for this listing",
+                )
+        for row in existing:
+            if not is_description_submission(row) or not isinstance(row, Submission):
+                continue
+            if row.plan_id != plan.plan_id or row.status is not SubmissionStatus.SUCCEEDED:
+                continue
+            if description_sha256(_description_text_of(row)) != digest:
+                continue
+            jobs = tuple(self._store.list_jobs_for_submission(row.submission_id))
+            if jobs:
+                return DescriptionBackfillResult(
+                    preview=self._preview_of(source, plan, listing, text, sequence),
+                    submission=row,
+                    job=jobs[-1],
+                )
+        built = build_description_step(
+            publish_submission=source,
+            plan=plan,
+            listing=listing,
+            created_by=context.actor,
+            at=_resolve_at(at),
+            sequence=sequence,
+        )
+        if built is None:  # 理论上前面已排除空描述；防御
+            raise InvalidArgumentError(
+                "the confirmed plan carries no description",
+                details={"field": "description", "reason": "empty"},
+            )
+        submission, job = built
+        try:
+            self._store.create_description_step(submission, job)
+        except ConflictError:
+            raise _state(
+                "description", _REASON_DESCRIPTION_ALREADY_APPLIED,
+                "a description step with this identity already exists",
+            ) from None
+        return DescriptionBackfillResult(
+            preview=self._preview_of(source, plan, listing, text, sequence),
+            submission=submission,
+            job=job,
+        )
+
+    def _preview_of(
+        self,
+        source: Submission,
+        plan: ListingPlan,
+        listing: ChannelListing,
+        text: str,
+        sequence: int,
+    ) -> DescriptionPreview:
+        return DescriptionPreview(
+            publish_submission_id=source.submission_id,
+            plan_id=plan.plan_id,
+            channel_account_key=source.channel_account_key,
+            listing_key=source.listing_key,
+            external_listing_id=listing.external_listing_id or "",
+            plain_text=text,
+            description_sha256=description_sha256(text),
+            sequence=sequence,
+        )
+
+    def _description_backfill_target(
+        self, publish_submission_id: object
+    ) -> tuple[Submission, ListingPlan, ChannelListing, int]:
+        """校验并返回补齐目标（来源 Submission/确认计划/Listing/下一个序号）。"""
+        source = self._store.get_submission(
+            clean_identity_token(publish_submission_id, field="publish_submission_id")
+        )
+        if source is None or not isinstance(source, Submission):
+            raise NotFoundError(
+                "the publish submission does not exist",
+                details={"field": "publish_submission_id", "reason": _REASON_NOT_FOUND},
+            )
+        if (
+            source.operation is not SubmissionOperation.PUBLISH
+            or source.status is not SubmissionStatus.SUCCEEDED
+        ):
+            raise _state(
+                "submission", _REASON_SUBMISSION_NOT_DERIVED,
+                "description backfill requires a succeeded publish submission",
+            )
+        if source.plan_id is None:
+            raise _state(
+                "submission", _REASON_SUBMISSION_NOT_DERIVED,
+                "description backfill requires the source plan",
+            )
+        plan = self._store.get_plan(source.plan_id)
+        if plan is None or not isinstance(plan, ListingPlan):
+            raise NotFoundError(
+                "the source plan does not exist",
+                details={"field": "plan_id", "reason": _REASON_NOT_FOUND},
+            )
+        if plan.status is not ListingPlanStatus.CONFIRMED:
+            raise _state(
+                "plan", _REASON_PLAN_NOT_CONFIRMED,
+                "description backfill requires a confirmed plan",
+            )
+        if plan.channel_account_key != source.channel_account_key:
+            raise _state(
+                "plan", _REASON_SUBMISSION_NOT_DERIVED,
+                "the plan account does not match the publish submission",
+            )
+        listing = self._store.get_listing(source.channel_account_key, source.listing_key)
+        if listing is None or not isinstance(listing, ChannelListing):
+            raise NotFoundError(
+                "the channel listing does not exist",
+                details={"field": "listing_key", "reason": _REASON_NOT_FOUND},
+            )
+        if not listing.external_listing_id:
+            raise _state(
+                "listing", _REASON_LISTING_NOT_DERIVED,
+                "the listing has no external id yet",
+            )
+        sequence = 0
+        highest = 0
+        for row in self._store.list_submissions_for_listing(
+            source.channel_account_key, source.listing_key
+        ):
+            if not isinstance(row, Submission):
+                continue
+            related = description_source_submission_id(row.submission_id)
+            if related != source.submission_id:
+                continue
+            sequence = 1
+            suffix = row.submission_id[len(description_submission_id(source.submission_id)) :]
+            if suffix.startswith("."):
+                try:
+                    highest = max(highest, int(suffix[1:]))
+                except ValueError:
+                    highest = max(highest, 0)
+        return source, plan, listing, (highest + 1 if sequence else 0)
 
     # ------------------------------------------------------------ 内部读取
 

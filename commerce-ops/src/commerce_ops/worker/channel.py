@@ -72,6 +72,16 @@ from commerce_ops.application.channel.attempts import (
     SubmissionAttempt,
     UncertainReason,
 )
+from commerce_ops.application.channel.descriptions import (
+    JOB_TYPE_DESCRIPTION,
+    DescriptionStatusResult,
+    DescriptionWriteResult,
+    build_description_payload,
+    build_description_step,
+    description_plain_text,
+    is_description_payload,
+    normalize_description_plain_text,
+)
 from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
 from commerce_ops.application.channel.exchange import SanitizedExchange, sanitize_body
 from commerce_ops.application.channel.inventory_port import (
@@ -129,6 +139,7 @@ class SendBlockReason(StrEnum):
     PRICE_MISSING = "price_missing"
     STOCK_UNAVAILABLE = "stock_unavailable"
     INVENTORY_UNAVAILABLE = "inventory_unavailable"
+    DESCRIPTION_INVALID = "description_invalid"
 
 
 class SendGateScope(StrEnum):
@@ -148,6 +159,9 @@ GATE_BLOCK_LABELS: Mapping[SendBlockReason, str] = {
     SendBlockReason.PRICE_MISSING: "缺少渠道售价记录；请先设置售价",
     SendBlockReason.STOCK_UNAVAILABLE: "可分配库存不足；请补充库存后重新检查并执行",
     SendBlockReason.INVENTORY_UNAVAILABLE: "库存可用性查询失败，无法确认库存；请稍后重新检查",
+    SendBlockReason.DESCRIPTION_INVALID: (
+        "已确认描述无法编译为渠道纯文本（本地护栏）；请修正描述后重新确认计划"
+    ),
 }
 
 _SCOPE_BY_REASON: Mapping[SendBlockReason, SendGateScope] = {
@@ -158,6 +172,8 @@ _SCOPE_BY_REASON: Mapping[SendBlockReason, SendGateScope] = {
     SendBlockReason.PRICE_MISSING: SendGateScope.PLAN,
     SendBlockReason.STOCK_UNAVAILABLE: SendGateScope.SUBMISSION,
     SendBlockReason.INVENTORY_UNAVAILABLE: SendGateScope.SUBMISSION,
+    # 描述不可编译是计划内容问题：同计划全部未发送项都不可执行。
+    SendBlockReason.DESCRIPTION_INVALID: SendGateScope.PLAN,
 }
 
 
@@ -643,6 +659,14 @@ def _reconcile_target_missing_message() -> str:
     return "channel does not report the target listing; the send did not land"
 
 
+def _description_missing_message() -> str:
+    return "channel reports no description for the created listing"
+
+
+def _description_conflict_label() -> str:
+    return "channel description differs from the confirmed text; human decision required"
+
+
 # ---------------------------------------------------------------------------
 # ChannelWorker
 # ---------------------------------------------------------------------------
@@ -817,7 +841,7 @@ class ChannelWorker:
         if job.job_type == JOB_TYPE_RECONCILE:
             self._execute_reconcile_job(job, ctx, at=at_time)
             return True
-        if job.job_type in (JOB_TYPE_PUBLISH, JOB_TYPE_UPDATE):
+        if job.job_type in (JOB_TYPE_PUBLISH, JOB_TYPE_UPDATE, JOB_TYPE_DESCRIPTION):
             self._execute_send_job(job, ctx, at=at_time)
             return True
         # 未知 Job type：数据漂移/配置错误——取消 PENDING Job（不做渠道动作）。
@@ -906,6 +930,14 @@ class ChannelWorker:
         if account is None or not isinstance(account, ChannelAccount):
             return _block(SendBlockReason.ACCOUNT_DISABLED)
         enforce_plan_checks = submission.operation is SubmissionOperation.PUBLISH
+        if enforce_plan_checks and plan is not None and self._adapter_supports_description(
+            self._adapters.get(submission.channel)
+        ):
+            # Item POST 前验证确认描述可编译为渠道纯文本：描述在 item 创建后由
+            # 独立步骤补写，若此刻就不可编译则新 item 会缺描述，必须 fail-closed
+            # 阻断（不创建 item）。渠道不支持描述时不阻塞既有发布。
+            if not self._description_compilable(plan):
+                return _block(SendBlockReason.DESCRIPTION_INVALID)
         prices: dict[str, ChannelPriceRecord] = {}
         availability: dict[str, InventoryAvailability] = {}
         if enforce_plan_checks and plan is not None:
@@ -1032,7 +1064,9 @@ class ChannelWorker:
         adapter = self._adapter_for(submission.channel)
         started_at = at
         try:
-            if submission.operation is SubmissionOperation.PUBLISH:
+            if is_description_payload(submission.payload):
+                result = self._write_description(adapter, account, listing, submission)
+            elif submission.operation is SubmissionOperation.PUBLISH:
                 result = adapter.publish(account, listing, submission.payload)
             elif submission.operation is SubmissionOperation.UPDATE:
                 result = adapter.update(account, listing, submission.payload)
@@ -1049,6 +1083,25 @@ class ChannelWorker:
             )
             return
         # 成功结果：校验 Adapter 返回形态（契约违约 = 不确定）。
+        if is_description_payload(submission.payload):
+            if not isinstance(result, DescriptionWriteResult):
+                decision = ExecutionDecision(
+                    outcome=AttemptOutcome.UNKNOWN,
+                    uncertain_reason=UncertainReason.RESPONSE_PARSE_FAILED,
+                    note="adapter returned an invalid description result",
+                )
+                self._finalize_send_decision(
+                    submission, job, listing, plan, ctx,
+                    started_at=started_at, finished_at=at, decision=decision,
+                )
+                return
+            # 描述步骤：不改 Item/价格/图片，也不产生任何占用；Listing 不动。
+            decision = ExecutionDecision(outcome=AttemptOutcome.SUCCEEDED)
+            self._finalize_send_decision(
+                submission, job, listing, plan, ctx,
+                started_at=started_at, finished_at=at, decision=decision,
+            )
+            return
         if submission.operation is SubmissionOperation.PUBLISH:
             if not isinstance(result, ListingPublishResult):
                 decision = ExecutionDecision(
@@ -1109,11 +1162,27 @@ class ChannelWorker:
                 submission, plan, OccupancyEffectKind.CONFIRM, listing
             )
             listing_after = listing if submission.operation is SubmissionOperation.PUBLISH else None
+            # Item 创建成功：在同一原子事务内生成**独立**描述步骤（若已确认描述
+            # 非空且渠道 Adapter 支持描述写）。描述步骤不改变 Item/价格/库存；
+            # 生成失败绝不回滚 item 创建与外部 ID 落库（等价可靠小方案），
+            # 失败/缺失时由显式补齐入口恢复。
+            description_submission = description_job = None
+            if (
+                submission.operation is SubmissionOperation.PUBLISH
+                and listing_after is not None
+            ):
+                step = self._build_description_step(
+                    submission, plan, listing_after, ctx, at=finished_at
+                )
+                if step is not None:
+                    description_submission, description_job = step
             self._store.finalize_execution(
                 submission=final_submission,
                 job=final_job,
                 listing=listing_after,
                 occupancy_effects=effects,
+                description_submission=description_submission,
+                description_job=description_job,
             )
             return
         if decision.outcome is AttemptOutcome.UNKNOWN:
@@ -1201,6 +1270,10 @@ class ChannelWorker:
                 details={"field": "listing_key", "reason": "store_invalid"},
             )
         adapter = self._adapter_for(submission.channel)
+        if is_description_payload(submission.payload):
+            # 描述步骤对账：只读描述资源（GET），不重发写请求。
+            self._reconcile_description(submission, job, account, listing, adapter, at=at)
+            return
         try:
             result = adapter.sync_status(account, listing)
         except Exception as exc:  # noqa: BLE001
@@ -1250,18 +1323,98 @@ class ChannelWorker:
         final_submission = submission.reconcile_succeeded(attempt)
         final_job = job.succeed(at=at)
         effects = ()
+        # 对账确认发布成立时，同样要派生**同一个**独立描述任务（id 确定性相同，
+        # 重放走幂等植入）：创建 UNKNOWN 后对账成功与直接成功必须等价收敛到
+        # 「item 已创建 + 描述步隤存在」。
+        description_submission = description_job = None
         if submission.operation is SubmissionOperation.PUBLISH:
             plan = self._store.get_plan(submission.plan_id) if submission.plan_id else None
             if isinstance(plan, ListingPlan):
                 effects = build_occupancy_effects(
                     submission, plan, OccupancyEffectKind.CONFIRM_UNKNOWN, listing
                 )
+                target_listing = listing_after if listing_after is not None else listing
+                step = self._build_description_step(
+                    submission, plan, target_listing, ctx, at=at
+                )
+                if step is not None:
+                    description_submission, description_job = step
         self._store.finalize_execution(
             submission=final_submission,
             job=final_job,
             listing=listing_after,
             occupancy_effects=effects,
+            description_submission=description_submission,
+            description_job=description_job,
         )
+
+    def _reconcile_description(
+        self,
+        submission: Submission,
+        job: Job,
+        account: ChannelAccount,
+        listing: ChannelListing,
+        adapter: ChannelAdapter,
+        *,
+        at: datetime,
+    ) -> None:
+        """描述步骤只读对账（GET）：相同 → 成功；404 → 明确失败；不同 → 人工复核。
+
+        - 渠道明确 404（无描述）→ ``reconcile_failed``（描述未生效，可经显式补齐
+          入口重建；**不**自动重发）。
+        - 读回文本与冻结文本逐字符相同 → ``reconcile_succeeded``（核验完成）。
+        - 读回文本不同 → ``needs_review``（**绝不静默覆盖**，由用户决定）。
+        - 其它错误/不确定/坏结果 → 沿用既有分类（FAILED 或 NEEDS_REVIEW）。
+        描述步骤不产生任何占用效果、不修改 Listing。
+        """
+        started_at = job.started_at if job.started_at is not None else at
+        if not self._adapter_supports_description(adapter):
+            self._finalize_reconcile_unknown(
+                submission, job, at=at,
+                note="channel adapter does not support description reads",
+            )
+            return
+        reader = getattr(adapter, "read_description", None)
+        try:
+            result = reader(account, listing)
+        except Exception as exc:  # noqa: BLE001 —— Adapter 接缝统一分类
+            self._finalize_reconcile_failure(submission, job, at=at, exc=exc)
+            return
+        if not isinstance(result, DescriptionStatusResult):
+            self._finalize_reconcile_unknown(
+                submission, job, at=at,
+                note="adapter returned an invalid description status result",
+            )
+            return
+        frozen_text = description_plain_text(submission.payload)
+        if not result.found:
+            error = ChannelError(
+                kind=ChannelFailureKind.LISTING,
+                message=_description_missing_message(),
+                code="description_missing",
+                occurred_at=result.observed_at,
+            )
+            attempt = _build_attempt(
+                submission, AttemptKind.RECONCILE, AttemptOutcome.FAILED,
+                started_at=started_at, finished_at=at,
+                error=error,
+            )
+            final_submission = submission.reconcile_failed(attempt)
+            final_job = job.fail(at=at)
+            self._store.finalize_execution(submission=final_submission, job=final_job)
+            return
+        if result.plain_text != frozen_text:
+            self._finalize_reconcile_unknown(
+                submission, job, at=at, note=_description_conflict_label()
+            )
+            return
+        attempt = _build_attempt(
+            submission, AttemptKind.RECONCILE, AttemptOutcome.SUCCEEDED,
+            started_at=started_at, finished_at=at,
+        )
+        final_submission = submission.reconcile_succeeded(attempt)
+        final_job = job.succeed(at=at)
+        self._store.finalize_execution(submission=final_submission, job=final_job)
 
     def _finalize_reconcile_failure(
         self, submission: Submission, job: Job, *, at: datetime, exc: BaseException
@@ -1299,6 +1452,88 @@ class ChannelWorker:
         self._store.finalize_execution(submission=final_submission, job=final_job)
 
     # ------------------------------------------------------------ 内部
+
+    @staticmethod
+    def _description_compilable(plan: ListingPlan) -> bool:
+        """Item POST 前验证：已确认描述可否编译为渠道纯文本 / 冻结 payload。
+
+        非空描述经 :func:`normalize_description_plain_text` + :func:
+        `build_description_payload` 必须成功；空描述视为无需描述（可发布）。
+        """
+        try:
+            text = normalize_description_plain_text(plan.content.description)
+            if not text:
+                return True
+            build_description_payload(text)
+            return True
+        except Exception:  # noqa: BLE001 —— 任何不可编译都 fail-closed
+            return False
+
+    @staticmethod
+    def _adapter_supports_description(adapter: object) -> bool:
+        """渠道 Adapter 是否支持描述独立读写（能力探测，不触发调用）。
+
+        Bridge 暴露 ``supports_description`` 属性（转发被包装 Adapter 的能力）；
+        裸 Adapter 直接用方法面探测。未声明的渠道（如 Paris、测试 fake）一律视为
+        不支持：发布成功时**不**生成描述步骤，行为与修复前一致。
+        """
+        flag = getattr(adapter, "supports_description", None)
+        if isinstance(flag, bool):
+            return flag
+        return all(
+            callable(getattr(adapter, name, None))
+            for name in ("write_description", "read_description")
+        )
+
+    def _write_description(
+        self,
+        adapter: ChannelAdapter,
+        account: ChannelAccount,
+        listing: ChannelListing,
+        submission: Submission,
+    ) -> DescriptionWriteResult:
+        """执行描述写步骤（仅经 Adapter 描述方法面；不触 Item/价格/库存）。"""
+        if not self._adapter_supports_description(adapter):
+            raise InvalidStateError(
+                "the channel adapter does not support description writes",
+                details={"field": "adapter", "reason": "description_unsupported"},
+            )
+        writer = getattr(adapter, "write_description", None)
+        return writer(account, listing, submission.payload)
+
+    def _build_description_step(
+        self,
+        submission: Submission,
+        plan: ListingPlan | None,
+        listing: ChannelListing,
+        ctx: ExecutionContext,
+        *,
+        at: datetime,
+    ) -> tuple[Submission, Job] | None:
+        """在 publish 成功时构建独立描述步骤（纯派生；失败返回 None 绝不回滚）。
+
+        只采用**已确认计划**的冻结文案（计划仅在 draft 可编辑），Worker 不重读
+        草稿；已确认为空描述 → 不生成写步骤（发布成功即完成）。构造校验失败（数据
+        漂移、渠道不支持等）一律返回 ``None``：item 已创建，外部 ID/占用必须先安全
+        落库，描述缺失由显式补齐入口恢复。
+        """
+        if submission.operation is not SubmissionOperation.PUBLISH:
+            return None
+        if not isinstance(plan, ListingPlan) or plan.status is not ListingPlanStatus.CONFIRMED:
+            return None
+        if not self._adapter_supports_description(self._adapters.get(submission.channel)):
+            return None
+        try:
+            return build_description_step(
+                publish_submission=submission,
+                plan=plan,
+                listing=listing,
+                created_by=ctx.actor,
+                at=at,
+                sequence=0,
+            )
+        except Exception:  # noqa: BLE001 —— 描述步骤失败绝不影响 item 创建落库
+            return None
 
     def _adapter_for(self, channel: Channel) -> ChannelAdapter:
         adapter = self._adapters.get(channel)
