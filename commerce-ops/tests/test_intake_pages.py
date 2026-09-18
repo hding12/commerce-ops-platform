@@ -431,6 +431,11 @@ const out = {
     ],
   ),
   aiZh: m.aiStatusZh("running"),
+  aiFailureCredits: m.aiFailureMessage(["provider_http_402"]),
+  aiFailureParams: m.aiFailureMessage(["provider_http_422"]),
+  aiFailureRateLimit: m.aiFailureMessage(["provider_http_429"]),
+  aiFailureUnknownStatus: m.aiFailureMessage(["provider_http_418"]),
+  aiFailureGeneric: m.aiFailureMessage(["provider_transport_error"]),
   startableDraft: m.aiStartable("draft"),
   startableReview: m.aiStartable("review"),
   startableRegen: m.aiStartable("needs_regeneration"),
@@ -706,6 +711,11 @@ def test_intake_js_upload_issue_and_ai_zh_maps(tmp_path: Path) -> None:
     assert facts["issueZh"] == "最短边不足 800px"
     assert "未通过入库门禁" in facts["issueZhUnknown"]
     assert facts["aiZh"] == "分析中"
+    assert "HTTP 402" in facts["aiFailureCredits"] and "额度不足" in facts["aiFailureCredits"]
+    assert "HTTP 422" in facts["aiFailureParams"] and "参数" in facts["aiFailureParams"]
+    assert "HTTP 429" in facts["aiFailureRateLimit"] and "频繁" in facts["aiFailureRateLimit"]
+    assert "HTTP 418" in facts["aiFailureUnknownStatus"]
+    assert facts["aiFailureGeneric"].startswith("上一次生成失败")
 
 
 def test_intake_js_create_outcomes_by_file_ref_order(tmp_path: Path) -> None:

@@ -87,6 +87,21 @@ export const AI_STATES = Object.freeze({
   failed: "失败",
   cancelled: "已取消",
 });
+export const AI_ERROR_ZH = Object.freeze({
+  provider_http_400: "模型请求参数不被服务端接受（HTTP 400），请检查模型配置后重试。",
+  provider_http_401: "模型服务凭证被拒绝（HTTP 401），请联系管理员检查凭证。",
+  provider_http_402: "模型服务额度不足，或声明的最大输出 Token 超出当前额度可承担范围（HTTP 402）。",
+  provider_http_403: "模型服务拒绝当前请求（HTTP 403），请联系管理员检查账号权限。",
+  provider_http_404: "模型或接口不存在（HTTP 404），请联系管理员检查模型配置。",
+  provider_http_408: "模型服务处理超时（HTTP 408），请稍后重试。",
+  provider_http_413: "提交给模型的图片或请求内容过大（HTTP 413），请减少图片后重试。",
+  provider_http_422: "模型请求参数不被服务端接受（HTTP 422），请检查模型配置后重试。",
+  provider_http_429: "模型服务请求过于频繁（HTTP 429），请稍后重试。",
+  provider_http_500: "模型服务发生内部错误（HTTP 500），请稍后重试。",
+  provider_http_502: "模型上游网关异常（HTTP 502），请稍后重试。",
+  provider_http_503: "模型服务暂时不可用（HTTP 503），请稍后重试。",
+  provider_http_504: "模型上游网关超时（HTTP 504），请稍后重试。",
+});
 //: 会话处于运行中（可取消、需轮询、锁定编辑）。
 const SESSION_RUNNING = new Set(["ai_running"]);
 //: 可启动 VLM 生成的会话状态（DRAFT/REVIEW/NEEDS_REGENERATION）。
@@ -247,6 +262,18 @@ export function aiStatusZh(status) {
   return Object.prototype.hasOwnProperty.call(AI_STATES, status)
     ? AI_STATES[status]
     : "进行中";
+}
+
+export function aiFailureMessage(errors) {
+  const codes = Array.isArray(errors) ? errors : [];
+  for (const code of codes) {
+    if (typeof code === "string" && Object.prototype.hasOwnProperty.call(AI_ERROR_ZH, code)) {
+      return AI_ERROR_ZH[code];
+    }
+    const match = typeof code === "string" ? /^provider_http_(\d{3})$/.exec(code) : null;
+    if (match) return `模型服务请求失败（HTTP ${match[1]}），请稍后重试或联系管理员。`;
+  }
+  return "上一次生成失败，未生成可用审核稿。可重新生成（不会自动重试或换模型）。";
 }
 
 //: 会话状态是否允许启动 VLM（DRAFT / REVIEW / NEEDS_REGENERATION）。
@@ -1795,7 +1822,7 @@ function initSessionPage() {
 
     const msg =
       rawStatus === "success" ? "审核稿已生成，可到各步审核并修正；可再次生成覆盖。" :
-      rawStatus === "failed" ? "上一次生成失败，未生成可用审核稿。可重新生成（不会自动重试或换模型）。" :
+      rawStatus === "failed" ? aiFailureMessage(ai.errors) :
       rawStatus === "cancelled" ? "生成已取消，可重新生成。" :
       running ? "正在分析中：期间结构 / 内容编辑已锁定，可点击「取消生成」。" :
       rawStatus === "idle" && !proposalReady() ? "无需先选正式类型；VLM 会先自动分类。" :

@@ -117,10 +117,12 @@ INTAKE_TIMEOUT_SECONDS = 60.0
 #: 受控模型输出参数。OpenRouter 将 ``max_tokens`` 视为已弃用的兼容字段，
 #: Gemma 4 的视觉请求可能把默认/兼容预算耗尽在生成中间，留下未闭合 JSON。
 #: 使用正式的 ``max_completion_tokens`` 给事实稿留足输出空间，并关闭不需要的
-#: 隐藏推理（商品事实抽取不需要额外思考链）；参数不允许由 Web 请求覆盖。
+#: 隐藏推理（商品事实抽取不需要额外思考链）。输出上限固定在当前生产模型公开支持
+#: 的 16384，避免 OpenRouter 按声明上限进行额度预检时拒绝本可正常完成的请求；参数
+#: 不允许由 Web 请求覆盖。
 INTAKE_MODEL_PARAMETERS: dict[str, object] = {
     "temperature": 0.2,
-    "max_completion_tokens": 65536,
+    "max_completion_tokens": 16384,
     "reasoning": {"effort": "none", "exclude": True},
 }
 

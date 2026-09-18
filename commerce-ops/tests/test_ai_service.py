@@ -172,6 +172,36 @@ def test_transport_failure_is_terminal_and_not_retried() -> None:
     assert len(provider.calls) == 1
 
 
+@pytest.mark.parametrize(
+    "status,expected_code",
+    [
+        (400, "provider_http_400"),
+        (402, "provider_http_402"),
+        (413, "provider_http_413"),
+        (422, "provider_http_422"),
+        (429, "provider_http_429"),
+        (503, "provider_http_503"),
+        (599, "provider_http_599"),
+    ],
+)
+def test_transport_http_status_is_preserved_without_remote_body(
+    status: int, expected_code: str,
+) -> None:
+    provider = FakeProvider(
+        error=ProviderTransportError(
+            "remote body contains sk-secret-ish",
+            details={"status": status},
+        )
+    )
+    result = _run(_request(), provider=provider)
+    assert result.status is AiRunStatus.FAILED
+    assert [issue.code for issue in result.errors] == [expected_code]
+    assert str(status) in result.errors[0].code
+    assert "sk-secret-ish" not in repr(result)
+    assert "sk-secret-ish" not in repr(result.to_public())
+    assert len(provider.calls) == 1
+
+
 def test_credential_failure_is_terminal_and_never_echoes_ref() -> None:
     provider = FakeProvider(error=ProviderCredentialError("model provider credential is unavailable"))
     result = _run(_request(), provider=provider)

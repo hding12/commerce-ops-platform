@@ -73,6 +73,33 @@ _PARSE_ISSUE_CODE = {
     "non_object": "non_object",
 }
 
+_PROVIDER_HTTP_MESSAGES = {
+    400: "model provider rejected the request parameters",
+    401: "model provider rejected the credential",
+    402: "model provider requires more credits or a lower completion budget",
+    403: "model provider refused the request",
+    404: "model provider or model endpoint was not found",
+    408: "model provider request timed out",
+    413: "model provider rejected an oversized request",
+    422: "model provider rejected the request parameters",
+    429: "model provider rate limit was exceeded",
+    500: "model provider returned an internal error",
+    502: "model provider returned a bad gateway response",
+    503: "model provider is temporarily unavailable",
+    504: "model provider gateway timed out",
+}
+
+
+def _provider_transport_issue(error: ProviderTransportError) -> tuple[str, str]:
+    """保留安全 HTTP 状态分类，不携带远端响应正文或异常文本。"""
+    status = error.details.get("status")
+    if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
+        return (
+            f"provider_http_{status}",
+            _PROVIDER_HTTP_MESSAGES.get(status, "model provider returned an error response"),
+        )
+    return _PROVIDER_TRANSPORT_ISSUE
+
 
 class AiService:
     """AI run 编排服务（注入 Provider + 纯 OutputValidator；无存储依赖）。"""
@@ -129,8 +156,8 @@ class AiService:
             return None, _PROVIDER_CREDENTIAL_ISSUE
         except ProviderConfigurationError:
             return None, _PROVIDER_CONFIG_ISSUE
-        except ProviderTransportError:
-            return None, _PROVIDER_TRANSPORT_ISSUE
+        except ProviderTransportError as exc:
+            return None, _provider_transport_issue(exc)
         except AiProviderError:
             return None, _PROVIDER_GENERIC_ISSUE
         except Exception:
