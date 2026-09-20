@@ -1,463 +1,263 @@
 #!/usr/bin/env python3
-"""临时 MLC 尺码表工具；inspect 查必填列，create 默认预览，--apply 才建表。"""
-
-from __future__ import annotations
+"""按类目查尺码表必填列，并为 jingjing-mlc 的 camisola-mujer 建表取 ID。"""
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
-from urllib.error import URLError
 
-SOURCE = Path(__file__).resolve().parents[2] / "mercado-ops" / "tool-src" / "src"
-sys.path.insert(0, str(SOURCE))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "mercado-ops/tool-src/src"))
+from mercado_ops.meli.api_client import MeliApiError, _refresh_token, meli_get, meli_post  # noqa: E402
 
-from mercado_ops.meli.api_client import (  # noqa: E402
-    MeliApiError,
-    _refresh_token,
-    meli_get_response,
-    meli_post,
-)
-
-DEFAULT_WORKSPACE = Path(
-    "/Users/huangweiding/Documents/CodexProject/mercado-ops/mercado-ops/workspace"
-)
-IDENTIFIER = re.compile(r"^[A-Z][A-Z0-9_]*$")
-ERROR_CODE = re.compile(r'"code"\s*:\s*"([a-zA-Z0-9_.-]{1,100})"')
+WORKSPACE = Path("/Users/huangweiding/Documents/CodexProject/mercado-ops/mercado-ops/workspace")
+STORE = "jingjing-mlc"
+CATEGORY = "MLC158467"
+DOMAIN = "MLC-T_SHIRTS"
+SITE = "MLC"
+SIZE = "M"  # 当前 V2 计划的 5 个 SKU 均为 M
 
 
-class FlowError(Exception):
-    pass
-
-
-def api_error(exc: Exception) -> FlowError:
-    """旧 client 的异常可能含官方原文；仅保留状态码和稳定错误码。"""
-    raw = str(exc)
-    status = re.search(r"\b([45][0-9]{2})\b", raw)
-    codes = list(dict.fromkeys(ERROR_CODE.findall(raw)))[:8]
-    suffix = f" HTTP {status.group(1)}" if status else ""
-    if codes:
-        suffix += " [" + ", ".join(codes) + "]"
-    return FlowError("Mercado API 失败" + suffix + "；未显示响应原文")
-
-
-def get(path: str, workspace: Path, store: str):
+def api(func, *args):
+    """旧客户端异常含原始响应；这里只显示 HTTP 状态和官方错误码。"""
     try:
-        response = meli_get_response(path, workspace, store)
-    except (MeliApiError, URLError, OSError, ValueError) as exc:
-        raise api_error(exc) from None
-    if not 200 <= response.status < 300:
-        raise FlowError(f"Mercado GET 失败 HTTP {response.status}")
-    return response.body
+        return func(*args)
+    except (MeliApiError, OSError, ValueError, KeyError) as exc:
+        raw = str(exc)
+        status = re.search(r"\b([45]\d\d)\b", raw)
+        codes = re.findall(r'"code"\s*:\s*"([\w.-]+)"', raw)[:5]
+        detail = f" HTTP {status.group(1)}" if status else ""
+        if codes:
+            detail += " [" + ", ".join(dict.fromkeys(codes)) + "]"
+        raise RuntimeError("Mercado API 失败" + detail + "；响应原文已隐藏") from None
 
 
-def post(path: str, body: dict, workspace: Path, store: str):
-    try:
-        return meli_post(workspace, store, path, body)
-    except (MeliApiError, URLError, OSError, ValueError) as exc:
-        raise api_error(exc) from None
+def schema_attributes(node):
+    result = {}
 
+    def visit(value):
+        if isinstance(value, dict):
+            if isinstance(value.get("id"), str) and "value_type" in value:
+                result.setdefault(value["id"], value)
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
 
-def refresh(workspace: Path, store: str) -> None:
-    try:
-        _refresh_token(workspace, store)
-    except (MeliApiError, URLError, OSError, KeyError, ValueError) as exc:
-        raise api_error(exc) from None
-    print("Token 已刷新并写回本地 workspace；凭证值未输出。")
-
-
-def attributes(document: object) -> dict[str, dict]:
-    """扁平化官方 technical_specs 的 input/groups/components/attributes 树。"""
-    found: dict[str, dict] = {}
-
-    def visit(node: object) -> None:
-        if isinstance(node, dict):
-            aid = node.get("id")
-            if isinstance(aid, str) and "value_type" in node:
-                # input 里的可填写约束应优先于 output 的同名展示字段。
-                found.setdefault(aid, node)
-            for value in node.values():
-                visit(value)
-        elif isinstance(node, list):
-            for value in node:
-                visit(value)
-
-    visit(document)
-    return found
-
-
-def has_tag(attribute: dict, tag: str) -> bool:
-    tags = attribute.get("tags", ())
-    return bool(tags.get(tag)) if isinstance(tags, dict) else tag in (tags or ())
-
-
-def assignments(raw: list[str], *, rows: bool = False) -> dict[str, str]:
-    result: dict[str, str] = {}
-    for argument in raw:
-        for pair in argument.split(",") if rows else (argument,):
-            key, separator, value = pair.partition("=")
-            key, value = key.strip(), value.strip()
-            if not separator or not IDENTIFIER.fullmatch(key) or not value or key in result:
-                raise FlowError(f"参数格式无效或重复：{key}")
-            result[key] = value
+    visit(node)
     return result
 
 
-def choose(attribute: dict, label: str, raw: str) -> list[dict]:
-    options = attribute.get("values") or []
-    if not raw:
-        raise FlowError(f"缺少 {label}")
-    names = [part.strip() for part in raw.split("|")]
-    if len(names) > 1 and not has_tag(attribute, "multivalued"):
-        raise FlowError(f"{label} 不是多选字段")
-    result: list[dict] = []
-    for name in names:
-        if not name:
-            raise FlowError(f"{label} 有空值")
-        match = next(
-            (item for item in options if name.casefold() in
-             (str(item.get("name", "")).casefold(), str(item.get("id", "")).casefold())),
-            None,
-        )
-        if match:
-            result.append({"id": str(match["id"]), "name": str(match["name"])})
-        elif attribute.get("value_type") == "list":
-            raise FlowError(f"{label} 的值不在官方列表中：{name}")
-        else:
-            result.append({"name": name})
-    return result
+def tagged(attribute, tag):
+    tags = attribute.get("tags") or []
+    return bool(tags.get(tag)) if isinstance(tags, dict) else tag in tags
 
 
-def measurement(attribute: dict, label: str, raw: str) -> list[dict]:
-    try:
-        number = float(raw)
-    except ValueError:
-        raise FlowError(f"{label} 必须是数字") from None
-    if not 0 < number < 1000:
-        raise FlowError(f"{label} 必须在 0 到 1000 cm 之间")
-    if "cm" not in {unit.get("id") for unit in attribute.get("units", [])}:
-        raise FlowError(f"{label} 当前官方规格不支持 cm")
-    number = int(number) if number.is_integer() else number
-    return [{"name": f"{number} cm", "struct": {"number": number, "unit": "cm"}}]
+def category_value(attributes, aid, name):
+    attribute = next((item for item in attributes if item.get("id") == aid), None)
+    if not attribute:
+        raise RuntimeError(f"类目缺少 {aid}")
+    value = next((item for item in attribute.get("values", []) if name.casefold() in (
+        str(item.get("name", "")).casefold(), str(item.get("id", "")).casefold()
+    )), None)
+    if not value:
+        raise RuntimeError(f"类目 {aid} 不支持 {name}")
+    return attribute, {"id": str(value["id"]), "name": value["name"]}
 
 
-def required_item_attributes(category_attributes: list[dict]) -> list[str]:
-    return sorted(
-        item["id"] for item in category_attributes
-        if has_tag(item, "required") and not has_tag(item, "read_only")
-    )
-
-
-def category_context(workspace: Path, store: str, category_id: str):
-    category = get(f"/categories/{category_id}", workspace, store)
-    if not isinstance(category, dict) or category.get("id") != category_id:
-        raise FlowError("官方类目响应不匹配")
-    site = category_id[:3]
-    domain = category.get("settings", {}).get("catalog_domain") or category.get("settings", {}).get("domain_id")
-    if not isinstance(domain, str) or not domain.startswith(site + "-"):
-        raise FlowError("品类没有有效的站点 domain")
-    category_attrs = get(f"/categories/{category_id}/attributes", workspace, store)
-    if not isinstance(category_attrs, list):
-        raise FlowError("官方类目属性响应无效")
-    active = get(f"/catalog/charts/{site}/configurations/active_domains", workspace, store)
-    active_ids = {item.get("domain_id") for item in active.get("domains", [])} if isinstance(active, dict) else set()
-    if domain not in active_ids:
-        raise FlowError(f"{domain} 未出现在 {site} 已启用尺码表 domain 中")
-    return category, category_attrs, site, domain
-
-
-def chart_specs(workspace: Path, store: str, domain: str, category_attrs: list[dict], provided: dict[str, str]):
-    domain_doc = get(f"/domains/{domain}/technical_specs", workspace, store)
-    template_attrs = [item for item in attributes(domain_doc).values() if has_tag(item, "grid_template_required")]
-    category_by_id = {item["id"]: item for item in category_attrs if isinstance(item, dict) and "id" in item}
-    template_ids = {item["id"] for item in template_attrs}
-    if set(provided) != template_ids:
-        raise FlowError("模板条件需精确提供：" + ", ".join(sorted(template_ids)))
-    selected: dict[str, list[dict]] = {}
-    request_attrs = []
-    for attr in template_attrs:
-        aid = attr["id"]
-        source = category_by_id.get(aid, attr)
-        values = choose(source, f"模板条件 {aid}", provided[aid])
-        selected[aid] = values
-        first = values[0]
-        request_attrs.append({
-            "id": aid, "name": source.get("name", aid),
-            "value_id": first.get("id"), "value_name": first["name"],
-            "value_struct": None,
-            "values": [{**first, "struct": None}],
-            "attribute_group_id": source.get("attribute_group_id", "OTHERS"),
-            "attribute_group_name": source.get("attribute_group_name", "Otros"),
-        })
-    grid_doc = post(
-        f"/domains/{domain}/technical_specs?section=grids",
-        {"attributes": request_attrs}, workspace, store,
-    )
-    grid_attrs = attributes(grid_doc)
-    if not grid_attrs:
-        raise FlowError("官方没有返回可用的尺码表字段")
-    return grid_attrs, selected, category_by_id
-
-
-def general_attributes(grid_attrs: dict[str, dict], selected: dict, category_by_id: dict, provided: dict[str, str]):
-    values = dict(selected)
-    if set(provided) & set(selected):
-        raise FlowError("--filter 不应重复 --template 字段：" + ", ".join(sorted(set(provided) & set(selected))))
-    allowed = {aid for aid, attr in grid_attrs.items() if has_tag(attr, "grid_filter")}
-    if set(provided) - allowed:
-        raise FlowError("--filter 包含非尺码表筛选字段：" + ", ".join(sorted(set(provided) - allowed)))
-    for aid, attr in grid_attrs.items():
-        if aid in values:
-            continue
-        if has_tag(attr, "grid_filter") and (has_tag(attr, "required") or aid == "BRAND"):
-            if has_tag(attr, "fixed"):
-                fixed = attr.get("values") or []
-                if len(fixed) != 1:
-                    raise FlowError(f"无法确定固定值 {aid}")
-                values[aid] = [{"id": str(fixed[0]["id"]), "name": str(fixed[0]["name"])}]
-            else:
-                source = category_by_id.get(aid, attr)
-                values[aid] = choose(source, f"尺码表条件 {aid}", provided.get(aid, ""))
-    if "BRAND" in grid_attrs and "BRAND" not in values:
-        values["BRAND"] = choose(category_by_id.get("BRAND", grid_attrs["BRAND"]), "品牌 BRAND", provided.get("BRAND", ""))
-    for aid, raw in provided.items():
-        if aid not in values:
-            values[aid] = choose(category_by_id.get(aid, grid_attrs[aid]), aid, raw)
-    return [{"id": aid, "values": value} for aid, value in sorted(values.items())]
-
-
-def row_attributes(grid_attrs: dict[str, dict], measure_type: str) -> list[str]:
-    result = []
-    for aid, attr in grid_attrs.items():
-        if has_tag(attr, "grid_filter") or has_tag(attr, "fixed"):
-            continue
-        if has_tag(attr, "BODY_MEASURE") and measure_type != "BODY_MEASURE":
-            continue
-        if has_tag(attr, "CLOTHING_MEASURE") and measure_type != "CLOTHING_MEASURE":
-            continue
-        if has_tag(attr, "required") or has_tag(attr, "main_attribute_candidate"):
-            result.append(aid)
-    return result
-
-
-def build_rows(grid_attrs: dict[str, dict], measure_type: str, site: str, main: str | None, row_docs: list[dict[str, str]]):
-    candidates = [aid for aid, attr in grid_attrs.items() if has_tag(attr, "main_attribute_candidate")]
-    if not candidates:
-        raise FlowError("官方没有返回主尺码候选列")
-    if main is None and len(candidates) == 1:
-        main = candidates[0]
-    if main not in candidates:
-        raise FlowError("请用 --main-attribute 选一个官方候选列：" + ", ".join(candidates))
-    required = set(row_attributes(grid_attrs, measure_type))
-    required = {aid for aid in required if aid == main or not has_tag(grid_attrs[aid], "main_attribute_candidate")}
-    if not 1 <= len(row_docs) <= 75:
-        raise FlowError("请用 --row 提供 1 到 75 个尺码行")
-    rows = []
-    sizes = []
-    for index, row_doc in enumerate(row_docs):
-        if required - set(row_doc):
-            raise FlowError(f"第 {index + 1} 行缺必填字段：" + ", ".join(sorted(required - set(row_doc))))
-        entries = []
-        for aid, raw in row_doc.items():
-            if aid not in grid_attrs:
-                raise FlowError(f"第 {index + 1} 行含官方未定义字段：{aid}")
-            attr = grid_attrs[aid]
-            if has_tag(attr, "grid_filter") or has_tag(attr, "fixed"):
-                raise FlowError(f"{aid} 是尺码表总属性，不能放在行中")
-            for other in ("BODY_MEASURE", "CLOTHING_MEASURE"):
-                if has_tag(attr, other) and other != measure_type:
-                    raise FlowError(f"{aid} 与 {measure_type} 量法冲突")
-            if attr.get("value_type") == "number_unit":
-                values = measurement(attr, aid, raw)
-            else:
-                values = choose(attr, aid, raw)
-            entries.append({"id": aid, "values": values})
-            if aid == main:
-                sizes.append(values[0]["name"])
-        rows.append({"attributes": entries})
-    if len(set(sizes)) != len(sizes):
-        raise FlowError("主尺码行不能重复")
-    return {"attributes": [{"site_id": site, "id": main}]}, rows, sizes
-
-
-def choose_measure_type(grid_attrs: dict[str, dict], provided: str | None) -> str | None:
-    choices = [kind for kind in ("BODY_MEASURE", "CLOTHING_MEASURE")
-               if any(has_tag(attr, kind) for attr in grid_attrs.values())]
-    if not choices:
-        if provided:
-            raise FlowError("当前 domain 没有人体/衣服量法选项")
-        return None
-    selected = provided or (choices[0] if len(choices) == 1 else "")
-    if selected not in choices:
-        raise FlowError("请用 --measure-type 选择：" + ", ".join(choices))
-    return selected
-
-
-def search_charts(workspace: Path, store: str, domain: str, site: str, general: list[dict]):
-    user = get("/users/me", workspace, store)
-    if not isinstance(user, dict) or not isinstance(user.get("id"), int):
-        raise FlowError("无法读取当前卖家 ID")
-    result = post("/catalog/charts/search?offset=0&limit=100", {
-        "domain_id": domain.removeprefix(site + "-"), "site_id": site,
-        "seller_id": user["id"], "type": "SPECIFIC", "attributes": general,
-    }, workspace, store)
-    if not isinstance(result, dict) or not isinstance(result.get("charts"), list):
-        raise FlowError("现有尺码表搜索响应无效")
-    return result["charts"]
-
-
-def verified_row_ids(chart_id: str, main: str, sizes: list[str], official: object) -> dict[str, str]:
-    if not isinstance(official, dict) or not isinstance(official.get("rows"), list):
-        raise FlowError("读取校验未返回尺码行")
-    mapping = {}
-    for row in official["rows"]:
-        if not isinstance(row, dict):
-            raise FlowError("尺码行格式无效")
-        raw_id = str(row.get("id", ""))
-        if raw_id.startswith(chart_id + ":"):
-            row_id = raw_id
-        elif raw_id.isdigit():
-            row_id = chart_id + ":" + raw_id
-        else:
-            raise FlowError("官方尺码行缺少有效 ID")
-        row_attrs = row.get("attributes")
-        if not isinstance(row_attrs, list):
-            raise FlowError("官方尺码行属性格式无效")
-        main_values = [
-            attr.get("values") for attr in row_attrs
-            if isinstance(attr, dict) and attr.get("id") == main
-        ]
-        if len(main_values) != 1 or not isinstance(main_values[0], list) or not main_values[0]:
-            raise FlowError("官方尺码行缺少主尺码")
-        size = main_values[0][0].get("name") if isinstance(main_values[0][0], dict) else None
-        if not isinstance(size, str) or size in mapping:
-            raise FlowError("官方主尺码无效或重复")
-        mapping[size] = row_id
-    if set(mapping) != set(sizes) or len(mapping) != len(sizes):
-        raise FlowError("官方返回的主尺码与请求不一致")
-    return mapping
-
-
-def run(args: argparse.Namespace) -> None:
-    workspace = args.workspace.expanduser().resolve()
-    store = args.store
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", store):
-        raise FlowError("店铺键格式无效")
-    if args.command == "refresh-token":
-        refresh(workspace, store)
-        return
-    if not re.fullmatch(r"[A-Z]{3}[0-9]+", args.category):
-        raise FlowError("类目 ID 格式无效")
-    if args.refresh_token:
-        refresh(workspace, store)
-    category, category_attrs, site, domain = category_context(workspace, store, args.category)
-    print(f"类目：{category['id']} {category.get('name', '')}；domain：{domain}")
-    print("商品静态必填属性：" + ", ".join(required_item_attributes(category_attrs)))
-    templates = assignments(args.template)
-    if args.command == "inspect" and not templates:
-        domain_attrs = attributes(get(f"/domains/{domain}/technical_specs", workspace, store))
-        required_templates = [aid for aid, attr in domain_attrs.items() if has_tag(attr, "grid_template_required")]
-        if required_templates:
-            print("尺码表模板条件：" + ", ".join(required_templates))
-            print("加 --template ID=值 可继续查询按条件细分的尺码表必填列。")
-            return
-    grid_attrs, selected, category_by_id = chart_specs(workspace, store, domain, category_attrs, templates)
-    measure_type = choose_measure_type(grid_attrs, args.measure_type) if args.command == "create" else None
-    kinds = [measure_type] if measure_type else [
-        kind for kind in ("BODY_MEASURE", "CLOTHING_MEASURE")
-        if any(has_tag(attr, kind) for attr in grid_attrs.values())
-    ] or [""]
-    for kind in kinds:
-        required = row_attributes(grid_attrs, kind or "")
-        print(f"尺码表行必填（{kind or '通用'}）：" + ", ".join(required))
-        print("可选测量列：" + ", ".join(
-            aid for aid, attr in grid_attrs.items()
-            if aid not in required and (not kind or has_tag(attr, kind))
-            and attr.get("value_type") == "number_unit"
-        ))
-    if args.command == "inspect":
-        return
-    general = general_attributes(grid_attrs, selected, category_by_id, assignments(args.filter))
-    charts = search_charts(workspace, store, domain, site, general)
-    print(f"同卖家、domain 和筛选条件下现有尺码表：{len(charts)}")
-    for chart in charts[:10]:
-        if isinstance(chart, dict):
-            print(f"  {chart.get('id')}  {chart.get('names', {}).get(site, '')}")
-        else:
-            print(f"  {chart}")
-    if charts and not args.force_new:
-        raise FlowError("已有候选尺码表；先核对能否复用，确需新建可加 --force-new")
-    name = args.name
-    if not 1 <= len(name) <= 60 or not all(char.isalnum() or char == " " for char in name):
-        raise FlowError("尺码表名称不符合官方格式")
-    main_attribute, rows, sizes = build_rows(
-        grid_attrs, measure_type or "", site, args.main_attribute,
-        [assignments([raw], rows=True) for raw in args.row],
-    )
-    body = {
-        "names": {site: name}, "domain_id": domain.removeprefix(site + "-"),
-        "site_id": site, "type": "SPECIFIC", "main_attribute": main_attribute,
-        "attributes": general, "rows": rows,
+def template_input(attribute, value):
+    return {
+        "id": attribute["id"], "name": attribute.get("name", attribute["id"]),
+        "value_id": value["id"], "value_name": value["name"], "value_struct": None,
+        "values": [{**value, "struct": None}],
+        "attribute_group_id": attribute.get("attribute_group_id", "OTHERS"),
+        "attribute_group_name": attribute.get("attribute_group_name", "Otros"),
     }
-    if measure_type:
-        body["measure_type"] = measure_type
-    print("\n建表请求预览（不含凭证）：")
-    print(json.dumps(body, ensure_ascii=False, indent=2))
-    if not args.apply:
-        print("\n仅预览；加 --apply 后再次运行，才可创建尺码表。")
+
+
+def inspect_category(workspace, store, category_id, template_args):
+    if not re.fullmatch(r"[A-Z]{3}[0-9]+", category_id):
+        raise RuntimeError("类目 ID 格式无效")
+    site = category_id[:3]
+    category = api(meli_get, f"/categories/{category_id}", workspace, store)
+    domain = category.get("settings", {}).get("catalog_domain")
+    if not isinstance(domain, str) or not domain.startswith(site + "-"):
+        raise RuntimeError("该类目没有有效尺码表 domain")
+    category_attrs = api(meli_get, f"/categories/{category_id}/attributes", workspace, store)
+    active = api(meli_get, f"/catalog/charts/{site}/configurations/active_domains", workspace, store)
+    if domain not in {item.get("domain_id") for item in active.get("domains", [])}:
+        raise RuntimeError(f"{domain} 未启用尺码表")
+    static = sorted(item["id"] for item in category_attrs
+                    if tagged(item, "required") and not tagged(item, "read_only"))
+    print(f"类目 {category_id} {category.get('name', '')}；尺码表 domain {domain}（已启用）")
+    print("商品静态必填属性：" + ", ".join(static))
+
+    domain_spec = api(meli_get, f"/domains/{domain}/technical_specs", workspace, store)
+    domain_fields = schema_attributes(domain_spec.get("input", domain_spec))
+    template_ids = sorted(aid for aid, field in domain_fields.items()
+                          if tagged(field, "grid_template_required"))
+    print("尺码表模板条件：" + (", ".join(template_ids) or "无"))
+    provided = {}
+    for entry in template_args:
+        aid, sep, value = entry.partition("=")
+        if not sep or not aid or not value or aid in provided:
+            raise RuntimeError(f"--template 格式无效或重复：{entry}")
+        provided[aid] = value
+    if not provided and template_ids:
+        print("加 --template ID=值 查询该条件下的尺码表必填列。")
         return
-    try:
-        created = post("/catalog/charts", body, workspace, store)
-    except FlowError as exc:
-        raise FlowError(f"{exc}；建表结果未确认，请先搜索平台再决定是否重试") from None
-    chart_id = str(created.get("id", "")) if isinstance(created, dict) else ""
-    if not chart_id.isdigit():
-        raise FlowError("建表响应没有有效 chart id；请先搜索平台确认结果，勿盲目重试")
-    print(f"创建成功：SIZE_GRID_ID={chart_id}")
-    try:
-        official = get(f"/catalog/charts/{chart_id}", workspace, store)
-        row_mapping = verified_row_ids(chart_id, args.main_attribute or main_attribute["attributes"][0]["id"], sizes, official)
-        for size in sizes:
-            print(f"  SIZE={size} → SIZE_GRID_ROW_ID={row_mapping[size]}")
-        print("回填值：" + json.dumps({
-            "SIZE_GRID_ID": chart_id,
-            "SIZE_GRID_ROW_ID_BY_SIZE": row_mapping,
-        }, ensure_ascii=False))
-    except FlowError as exc:
-        print(f"创建已成功，后续读取校验失败：{exc}。不要重建。")
+    if set(provided) != set(template_ids):
+        raise RuntimeError("需提供全部模板条件：" + ", ".join(template_ids))
+    inputs = []
+    for aid in template_ids:
+        source = next((item for item in category_attrs
+                       if item.get("id") == aid and item.get("values")), domain_fields[aid])
+        attribute, value = category_value([source], aid, provided[aid])
+        inputs.append(template_input(attribute, value))
+    grid_spec = api(meli_post, workspace, store,
+                    f"/domains/{domain}/technical_specs?section=grids",
+                    {"attributes": inputs})
+    fields = schema_attributes(grid_spec.get("input", grid_spec))
+    filters = sorted(aid for aid, field in fields.items() if tagged(field, "grid_filter"))
+    required_filters = sorted(aid for aid in filters
+                              if tagged(fields[aid], "required") or aid in template_ids or aid == "BRAND")
+    candidates = sorted(aid for aid, field in fields.items() if tagged(field, "main_attribute_candidate"))
+    print("尺码表总属性必填：" + (", ".join(required_filters) or "无"))
+    print("尺码表总属性可选：" + (", ".join(aid for aid in filters if aid not in required_filters) or "无"))
+    print("主尺码列候选：" + ", ".join(candidates))
+    kinds = [kind for kind in ("BODY_MEASURE", "CLOTHING_MEASURE")
+             if any(tagged(field, kind) for field in fields.values())] or [""]
+    for kind in kinds:
+        eligible = {aid: field for aid, field in fields.items()
+                    if not tagged(field, "grid_filter") and not tagged(field, "fixed")
+                    and not any(tagged(field, other) for other in
+                                ("BODY_MEASURE", "CLOTHING_MEASURE") if other != kind)}
+        required = sorted(aid for aid, field in eligible.items() if tagged(field, "required"))
+        optional_measures = sorted(aid for aid, field in eligible.items()
+                                   if field.get("value_type") == "number_unit" and aid not in required)
+        print(f"尺码表行必填（{kind or '通用'}）：" + ", ".join(required))
+        print("可选测量列：" + (", ".join(optional_measures) or "无"))
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=__doc__,
-        epilog="先用 inspect --category MLC158467 查看模板条件；\n"
-               "再用 inspect --category MLC158467 --template GENDER=Mujer 查看尺码行必填列。",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)
-    parser.add_argument("--store", default="jingjing-mlc")
-    sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("refresh-token", help="显式刷新本地 workspace token")
-    for name in ("inspect", "create"):
-        command = sub.add_parser(name)
-        command.add_argument("--category", required=True)
-        command.add_argument("--template", action="append", default=[], metavar="ID=值")
-        command.add_argument("--refresh-token", action="store_true")
-        if name == "create":
-            command.add_argument("--filter", action="append", default=[], metavar="ID=值")
-            command.add_argument("--name", required=True, help="尺码表名称，字母数字和空格，最多 60 字符")
-            command.add_argument("--measure-type", choices=["BODY_MEASURE", "CLOTHING_MEASURE"])
-            command.add_argument("--main-attribute", help="多个主尺码候选列时必填")
-            command.add_argument("--row", action="append", required=True, metavar="ID=值,ID=值")
-            command.add_argument("--apply", action="store_true")
-            command.add_argument("--force-new", action="store_true")
+def chart_body(workspace, store, name, chest_width):
+    category = api(meli_get, f"/categories/{CATEGORY}", workspace, store)
+    if category.get("settings", {}).get("catalog_domain") != DOMAIN:
+        raise RuntimeError("类目 domain 已变化，请重新核对脚本")
+    category_attrs = api(meli_get, f"/categories/{CATEGORY}/attributes", workspace, store)
+    gender_attr, gender = category_value(category_attrs, "GENDER", "Mujer")
+    _, brand = category_value(category_attrs, "BRAND", "Generic")
+    gender_input = template_input(gender_attr, gender)
+    spec = api(meli_post, workspace, store,
+               f"/domains/{DOMAIN}/technical_specs?section=grids",
+               {"attributes": [gender_input]})
+    fields = schema_attributes(spec.get("input", spec))
+    required = {
+        aid for aid, field in fields.items()
+        if tagged(field, "required") and not any(
+            tagged(field, tag) for tag in ("grid_filter", "fixed", "BODY_MEASURE")
+        )
+    }
+    expected = {"SIZE", "FILTRABLE_SIZE", "GARMENT_CHEST_WIDTH_FROM"}
+    if required != expected:
+        raise RuntimeError(f"官方尺码行必填列已变化：{', '.join(sorted(required))}")
+    filter_size = next((value for value in fields["FILTRABLE_SIZE"]["values"]
+                        if value.get("name") == SIZE), None)
+    if not filter_size:
+        raise RuntimeError(f"官方 FILTRABLE_SIZE 不支持 {SIZE}")
+    amount = int(chest_width) if chest_width.is_integer() else chest_width
+    return {
+        "names": {SITE: name}, "domain_id": "T_SHIRTS", "site_id": SITE,
+        "type": "SPECIFIC", "measure_type": "CLOTHING_MEASURE",
+        "main_attribute": {"attributes": [{"site_id": SITE, "id": "SIZE"}]},
+        "attributes": [{"id": "BRAND", "values": [brand]},
+                       {"id": "GENDER", "values": [gender]}],
+        "rows": [{"attributes": [
+            {"id": "SIZE", "values": [{"name": SIZE}]},
+            {"id": "FILTRABLE_SIZE", "values": [{"id": str(filter_size["id"]), "name": SIZE}]},
+            {"id": "GARMENT_CHEST_WIDTH_FROM", "values": [
+                {"name": f"{amount} cm", "struct": {"number": amount, "unit": "cm"}}
+            ]},
+        ]}],
+    }
+
+
+def check_same_name(workspace, store, name, attrs):
+    seller = api(meli_get, "/users/me", workspace, store)
+    result = api(meli_post, workspace, store, "/catalog/charts/search?offset=0&limit=100", {
+        "domain_id": "T_SHIRTS", "site_id": SITE, "seller_id": seller["id"],
+        "type": "SPECIFIC", "attributes": attrs,
+    })
+    for chart in result.get("charts", []):
+        chart_id = chart.get("id") if isinstance(chart, dict) else chart
+        existing = api(meli_get, f"/catalog/charts/{chart_id}", workspace, store)
+        if existing.get("names", {}).get(SITE) == name:
+            raise RuntimeError(f"同名尺码表已存在：{chart_id}；请先核对，避免重复创建")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path, default=WORKSPACE)
+    parser.add_argument("--store", default=STORE)
+    parser.add_argument("--inspect-category", metavar="MLC类目ID", help="只读查询类目与尺码表必填项")
+    parser.add_argument("--template", action="append", default=[], metavar="ID=值", help="检查条件，可重复")
+    parser.add_argument("--name", default="Camisola mujer talla unica")
+    parser.add_argument("--chest-width-cm", type=float, help="实测衣服胸宽，单位 cm")
+    parser.add_argument("--refresh-token", action="store_true", help="刷新本地 token；单独使用时只刷新")
+    parser.add_argument("--apply", action="store_true", help="真正创建尺码表；不加则预览请求")
+    args = parser.parse_args()
     try:
-        run(parser.parse_args())
-    except (FlowError, KeyboardInterrupt, EOFError) as exc:
-        print(f"已停止：{exc if isinstance(exc, FlowError) else '用户取消'}", file=sys.stderr)
+        workspace = args.workspace.expanduser().resolve()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", args.store):
+            raise RuntimeError("店铺键格式无效")
+        if args.refresh_token:
+            api(_refresh_token, workspace, args.store)
+            print("本地 token 已刷新，凭证未输出。")
+        if args.inspect_category:
+            if args.chest_width_cm is not None or args.apply:
+                raise RuntimeError("品类检查不能与建表参数同时使用")
+            inspect_category(workspace, args.store, args.inspect_category, args.template)
+            return 0
+        if args.template:
+            raise RuntimeError("--template 仅用于 --inspect-category")
+        if args.chest_width_cm is None:
+            if args.refresh_token and not args.apply:
+                return 0
+            raise RuntimeError("建表需要 --chest-width-cm 实测值")
+        if not math.isfinite(args.chest_width_cm) or not 0 < args.chest_width_cm < 1000:
+            raise RuntimeError("胸宽必须是 0 到 1000 之间的 cm 数值")
+        if not 1 <= len(args.name) <= 60 or not all(c.isalnum() or c == " " for c in args.name):
+            raise RuntimeError("尺码表名称格式无效（最多 60 个字母、数字或空格）")
+        body = chart_body(workspace, args.store, args.name, args.chest_width_cm)
+        print("建表请求：" + json.dumps(body, ensure_ascii=False))
+        if not args.apply:
+            print("仅预览；加 --apply 才会建表。")
+            return 0
+        check_same_name(workspace, args.store, args.name, body["attributes"])
+        try:
+            created = api(meli_post, workspace, args.store, "/catalog/charts", body)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc}；提交结果未确认，请先搜索平台再重试") from None
+        chart_id = str(created.get("id", ""))
+        if not chart_id.isdigit():
+            raise RuntimeError("建表返回的 ID 无效；请先搜索平台，勿直接重试")
+        print(f"SIZE_GRID_ID={chart_id}")
+        chart = api(meli_get, f"/catalog/charts/{chart_id}", workspace, args.store)
+        matches = [row for row in chart.get("rows", []) if any(
+            attr.get("id") == "SIZE" and any(value.get("name") == SIZE for value in attr.get("values", []))
+            for attr in row.get("attributes", []))]
+        if len(matches) != 1:
+            raise RuntimeError("已建表，但行 ID 校验失败；请人工查询该表，不要重建")
+        raw_row_id = str(matches[0].get("id", ""))
+        row_id = f"{chart_id}:{raw_row_id}" if raw_row_id.isdigit() else raw_row_id
+        if not re.fullmatch(rf"{chart_id}:[0-9]+", row_id):
+            raise RuntimeError("已建表，但行 ID 格式无效；请人工查询该表，不要重建")
+        print(f"SIZE_GRID_ROW_ID={row_id}")
+        return 0
+    except RuntimeError as exc:
+        print(f"已停止：{exc}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":
