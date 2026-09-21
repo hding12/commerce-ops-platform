@@ -1,4 +1,4 @@
-/* Explicit size expansion preview. Product writes are owned by the caller. */
+/* Target color/size configuration. Product writes are owned by the caller. */
 export function parseSizes(text) {
   const values = String(text || "").split(/[,，;；\n]+/u).map(value => value.normalize("NFKC").trim()).filter(Boolean);
   if (!values.length) throw new Error("请填写至少一个真实尺码，例如 S, M。");
@@ -7,23 +7,73 @@ export function parseSizes(text) {
   if (new Set(keys).size !== keys.length) throw new Error("尺码不能重复，请合并重复项。");
   return values;
 }
+export function sizesFromGridRows(rows) {
+  if (!rows.length) throw new Error("请至少选择一个要销售的尺码。");
+  if (rows.some(row => typeof row.size !== "string" || !row.size.trim() || !row.row_id)) throw new Error("尺码表行缺少尺码或行 ID，请修正尺码表后重试。");
+  const sizes = rows.map(row => row.size.normalize("NFKC").trim());
+  if (sizes.some(size => size.length > 80) || new Set(sizes.map(size => size.toLocaleLowerCase("es"))).size !== sizes.length
+    || new Set(rows.map(row => row.row_id)).size !== rows.length) throw new Error("尺码表包含重复或无效的尺码行，请选择唯一的尺码。");
+  return sizes;
+}
+export function groupSizeSources(options) {
+  const groups = new Map();
+  for (const option of options) {
+    const key = JSON.stringify([option.style_key, String(option.dimensions?.color || "").normalize("NFKC").trim().toLocaleLowerCase("es")]);
+    const previous = groups.get(key);
+    if (!previous || (previous.dimensions?.size && !option.dimensions?.size)) groups.set(key, option);
+  }
+  return [...groups.values()];
+}
 function node(tag, text, cls) {
   const item = document.createElement(tag);
   if (text != null) item.textContent = text;
   if (cls) item.className = cls;
   return item;
 }
-export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, initialSizes = [], resumePending = false, submit, onComplete}) {
+export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, existingOptions = [], initialSizes = [], initialColors = {}, sizeGrid = null, resumePending = false, submit, onComplete}) {
   if (document.querySelector("dialog.size-variant-editor")) return;
   const focus = document.activeElement;
   const dialog = node("dialog", null, "size-variant-editor");
   dialog.setAttribute("aria-labelledby", "size-variant-title");
-  const title = node("h2", "批量生成尺码 SKU"); title.id = "size-variant-title";
-  const intro = node("p", `已选择 ${sources.length} 个变体。为每个变体生成下列尺码，沿用对应款式、颜色与图片。`, "muted");
+  const title = node("h2", "配置颜色与尺码组合"); title.id = "size-variant-title";
+  const intro = node("p", `已选择 ${sources.length} 组款式与颜色。已有尺码组合直接复用，只创建缺少的组合，并沿用图片。`, "muted");
   const label = node("label", "尺码（以逗号或换行分隔）");
   const input = node("textarea"); input.rows = 2; input.placeholder = "例如：S, M"; input.maxLength = 1600; input.value = initialSizes.join(", "); input.disabled = resumePending; label.append(input);
+  const gridFields = node("fieldset", null, "size-grid-choices"), gridInputs = [];
+  if (sizeGrid) {
+    gridFields.append(node("legend", `尺码表：${sizeGrid.name || sizeGrid.grid_id}`));
+    for (const row of sizeGrid.rows || []) {
+      const choice = node("label"), check = node("input");
+      check.type = "checkbox"; check.checked = !resumePending || initialSizes.includes(row.size);
+      check.disabled = resumePending; check.value = row.row_id;
+      choice.append(check, document.createTextNode(` ${row.size} · ${row.row_id}`));
+      gridFields.append(choice); gridInputs.push({check, row});
+    }
+  }
+  function selectedRows() { return gridInputs.filter(item => item.check.checked).map(item => item.row); }
+  function sizesValue() {
+    if (!sizeGrid) return parseSizes(input.value);
+    return sizesFromGridRows(selectedRows());
+  }
+  const colorFields = node("div", null, "size-variant-colors"), colorInputs = new Map();
+  const needsColor = sources.some(source => source.dimensions?.color);
+  for (const source of sources.filter(source => !source.dimensions?.color)) {
+    const colorLabel = node("label", `${source.label}：${needsColor ? "请补充颜色" : "颜色（如适用）"}`);
+    const colorInput = node("input"); colorInput.type = "text"; colorInput.maxLength = 80;
+    colorInput.placeholder = "例如：Azul rey"; colorInput.value = initialColors[source.variant_id] || ""; colorInput.disabled = resumePending;
+    colorLabel.append(colorInput); colorFields.append(colorLabel); colorInputs.set(source.variant_id, colorInput);
+  }
+  function colors() {
+    const result = {};
+    for (const [id, field] of colorInputs) {
+      const value = field.value.normalize("NFKC").trim();
+      if (!value && needsColor) throw new Error("请先补齐未填写的颜色，避免生成无法区分的组合。");
+      if (value) result[id] = value;
+    }
+    return result;
+  }
   const preview = node("div", null, "size-variant-preview");
-  const note = node("p", "原 SKU 和历史记录保留。新 SKU 初始库存为 0，请登记真实库存后填写发布数量；尺码表行仍需逐个匹配。", "muted");
+  const note = node("p", "被替代的无尺码 SKU 将归档，历史记录保留。有库存或渠道占用时会提示先处理。已有尺码 SKU 的库存不变，新 SKU 初始库存为 0；尺码来自已选尺码表时，将自动关联对应行。", "muted");
   if (resumePending) note.append(node("span", " 有一次尚未完成的生成，请继续完成原请求，避免重复创建。"));
   if (previousPlan) note.append(node("span", " 本次将建立新发布草稿，原计划保留。"));
   if (inventoryUrl) {
@@ -32,41 +82,54 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, init
   const error = node("p", "", "size-variant-error"); error.setAttribute("role", "alert");
   const actions = node("div", null, "size-variant-actions");
   const cancel = node("button", "取消", "button button-ghost"); cancel.type = "button";
-  const confirm = node("button", "生成并选择 SKU", "button button-primary"); confirm.type = "button";
-  actions.append(cancel, confirm); dialog.append(title, intro, label, preview, note, error, actions);
+  const confirm = node("button", "保存并选择组合", "button button-primary"); confirm.type = "button";
+  actions.append(cancel, confirm); dialog.append(title, intro, colorFields, sizeGrid ? gridFields : label, preview, note, error, actions);
   let busy = false, pendingBody = null, completed = null, requestLocked = resumePending;
   function render() {
     error.textContent = ""; preview.replaceChildren();
     try {
-      const sizes = parseSizes(input.value), count = sources.length * sizes.length;
-      if (!sources.length || count > 200) throw new Error("一次最多生成 200 个 SKU，请减少变体或尺码。");
-      preview.append(node("strong", `${sources.length} 个变体 × ${sizes.length} 个尺码 = ${count} 个发布 SKU`));
+      const sourceColors = colors();
+      const sizes = sizesValue(), count = sources.length * sizes.length;
+      if (!sources.length || count > 200) throw new Error("一次最多配置 200 个 SKU，请减少颜色或尺码。");
+      preview.append(node("strong", `${sources.length} 组颜色 × ${sizes.length} 个尺码 = ${count} 个目标 SKU`));
+      let reused = 0;
+      for (const source of sources) for (const size of sizes) {
+        const color = sourceColors[source.variant_id] || source.dimensions?.color || "";
+        if (existingOptions.some(option => option.style_key === source.style_key
+          && String(option.dimensions?.color || "").toLowerCase() === color.toLowerCase()
+          && String(option.dimensions?.size || "").toLowerCase() === size.toLowerCase())) reused++;
+      }
+      preview.append(node("p", `预计复用 ${reused} 个，新增 ${count - reused} 个；保存时以最新商品校验为准。`, "muted"));
       const list = node("ul");
       for (const source of sources.slice(0, 8)) list.append(node("li", `${source.label} → ${sizes.join(" / ")}`));
       if (sources.length > 8) list.append(node("li", `另有 ${sources.length - 8} 个变体`));
       preview.append(list); confirm.disabled = false;
     } catch (err) { error.textContent = err.message; confirm.disabled = true; }
   }
+  for (const field of colorInputs.values()) field.addEventListener("input", () => { pendingBody = null; render(); });
+  for (const {check} of gridInputs) check.addEventListener("change", () => { pendingBody = null; render(); });
   input.addEventListener("input", () => { pendingBody = null; render(); });
   cancel.addEventListener("click", () => dialog.close());
   dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
   dialog.addEventListener("close", () => { dialog.remove(); focus?.focus(); });
   confirm.addEventListener("click", async () => {
     if (busy) return;
-    busy = true; input.disabled = cancel.disabled = confirm.disabled = true; error.textContent = "";
-    confirm.textContent = completed ? "正在载入新 SKU…" : "正在生成 SKU…";
+    busy = true; for (const {check} of gridInputs) check.disabled = true; for (const field of colorInputs.values()) field.disabled = true; input.disabled = cancel.disabled = confirm.disabled = true; error.textContent = "";
+    confirm.textContent = completed ? "正在载入组合…" : "正在保存组合…";
     try {
-      pendingBody ||= {source_variant_ids:sources.map(source => source.variant_id), sizes:parseSizes(input.value)};
-      completed ||= await submit(pendingBody);
+      pendingBody ||= {source_variant_ids:sources.map(source => source.variant_id), sizes:sizesValue(), source_colors:colors()};
+      completed ||= await submit(pendingBody, sizeGrid ? {grid_id:sizeGrid.grid_id, name:sizeGrid.name, rows:selectedRows()} : null);
       await onComplete(completed);
       dialog.close();
     } catch (err) {
       requestLocked = !!err.keepRequest;
-      error.textContent = (err && err.message) || "生成未完成，输入已保留。请检查后重试。";
+      error.textContent = (err && err.message) || "保存未完成，输入已保留。请检查后重试。";
     } finally {
       busy = false; cancel.disabled = false; input.disabled = !!completed || requestLocked;
-      confirm.disabled = false; confirm.textContent = completed ? "重新载入已生成 SKU" : "生成并选择 SKU";
+      for (const {check} of gridInputs) check.disabled = !!completed || requestLocked;
+      for (const field of colorInputs.values()) field.disabled = !!completed || requestLocked;
+      confirm.disabled = false; confirm.textContent = completed ? "重新载入已保存组合" : "保存并选择组合";
     }
   });
-  document.body.append(dialog); dialog.showModal(); render(); input.focus();
+  document.body.append(dialog); dialog.showModal(); render(); (gridInputs[0]?.check || input).focus();
 }
