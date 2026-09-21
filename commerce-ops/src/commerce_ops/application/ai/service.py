@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from commerce_ops.application.contracts import InvalidArgumentError, utc_now
@@ -109,6 +110,7 @@ class AiService:
         *,
         provider: object,
         validator: OutputValidator | None = None,
+        output_normalizer: Callable[[dict[str, Any], object], tuple[dict[str, Any], tuple[FieldIssue, ...]]] | None = None,
     ) -> None:
         if not isinstance(provider, ModelProvider):
             raise InvalidArgumentError(
@@ -117,6 +119,12 @@ class AiService:
             )
         self._provider: ModelProvider = provider
         self._validator: OutputValidator = validator if validator is not None else PureSchemaValidator()
+        if output_normalizer is not None and not callable(output_normalizer):
+            raise InvalidArgumentError(
+                "AiService output_normalizer must be callable",
+                details={"field": "output_normalizer", "reason": "invalid_type"},
+            )
+        self._output_normalizer = output_normalizer
 
     def run(self, request: AiRunRequest, *, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> AiRunResult:
         """执行一次 AI run；返回不可变终态结果，不抛 run 级异常。"""
@@ -196,7 +204,42 @@ class AiService:
         #     确保敏感键不得进入 Proposal（含大小写/分隔符/嵌套变体）。
         filtered, sensitive_warnings = strip_sensitive_fields(filtered)
         warnings = warnings + sensitive_warnings
-        # 3. 注入纯 validator 执行 Schema 校验
+        # 3. Intake 等受控调用方可在过滤后、校验前注入纯归一化；其它调用方
+        # 不注入，保持既有严格行为和结果不变。归一化异常 fail-closed，原始
+        # 文本仍完整保留，Provider 仍只调用一次。
+        if self._output_normalizer is not None:
+            try:
+                normalized = self._output_normalizer(value=filtered, schema=request.schema)
+                if (
+                    not isinstance(normalized, tuple)
+                    or len(normalized) != 2
+                    or not isinstance(normalized[0], Mapping)
+                    or not isinstance(normalized[1], tuple)
+                    or not all(isinstance(issue, FieldIssue) for issue in normalized[1])
+                ):
+                    raise TypeError("invalid output normalizer result")
+                filtered = dict(normalized[0])
+                warnings.extend(normalized[1])
+            except Exception:
+                return self._failed(
+                    request=request,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    raw_text=raw_text,
+                    issues=(FieldIssue(
+                        field="response",
+                        code="normalization_error",
+                        message="output normalization failed",
+                    ),),
+                    warnings=tuple(warnings),
+                )
+            # 防止回调重新注入禁止决策或敏感字段。过滤器返回新容器，因此也
+            # 不会让回调的内部对象成为后续结果的可变别名。
+            filtered, post_filter_warnings = filter_forbidden_decision_fields(filtered)
+            filtered, post_sensitive_warnings = strip_sensitive_fields(filtered)
+            warnings = warnings + post_filter_warnings + post_sensitive_warnings
+
+        # 4. 注入纯 validator 执行 Schema 校验
         try:
             issues = list(self._validator.validate(value=filtered, schema=request.schema))
         except Exception:

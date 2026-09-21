@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from datetime import datetime
@@ -774,6 +775,7 @@ class IntakeAiWorkflowService:
         # 全部媒体保持输入顺序；命中不同 schema 的正式类型时，最多追加一次
         # 目标类型生成，仍受同一 active run 与最终 CAS 保护。
         result = self._ai_service.run(request, timeout_seconds=timeout)
+        result_schema: object = request.schema
 
         finished_at = self._resolve_at(at)
         if result.status is AiRunStatus.SUCCESS:
@@ -818,6 +820,7 @@ class IntakeAiWorkflowService:
                         target_result = self._ai_service.run(
                             target_request, timeout_seconds=timeout)
                         result = target_result
+                        result_schema = target_request.schema
                         finished_at = self._resolve_at(at)
                         if target_result.status is not AiRunStatus.SUCCESS:
                             draft = None
@@ -854,15 +857,21 @@ class IntakeAiWorkflowService:
                 if draft is not None and missing_media_bindings(
                     draft, (m.media_id for m in request.media)):
                     draft = None
-            except InvalidArgumentError:
+            except InvalidArgumentError as exc:
                 draft = None
+                mapping_issue = _mapping_issue_code(exc, schema=result_schema)
+            else:
+                mapping_issue = None
             if draft is None:
                 # 映射严格拒绝（内容非法/缺失/重复/媒体丢失）：保留旧稿并记为失败。
+                mapping_errors = [REASON_MAPPING_FAILED]
+                if mapping_issue is not None:
+                    mapping_errors.append(mapping_issue)
                 finished = _review.finish_ai_run_failed(
                     session,
                     run_id=run_id,
-                    errors=(REASON_MAPPING_FAILED,),
-                    warnings=_issue_codes(result.warnings),
+                    errors=tuple(mapping_errors),
+                    warnings=_clean_issue_codes(result.warnings, schema=result_schema, kind="warning"),
                     raw_text=result.raw_text,
                     finished_at=result.finished_at,
                     at=finished_at,
@@ -872,7 +881,7 @@ class IntakeAiWorkflowService:
                     session,
                     run_id=run_id,
                     proposal=draft,
-                    warnings=_issue_codes(result.warnings),
+                    warnings=_clean_issue_codes(result.warnings, schema=result_schema, kind="warning"),
                     raw_text=result.raw_text,
                     finished_at=result.finished_at,
                     at=finished_at,
@@ -881,8 +890,8 @@ class IntakeAiWorkflowService:
             finished = _review.finish_ai_run_failed(
                 session,
                 run_id=run_id,
-                errors=_issue_codes(result.errors),
-                warnings=_issue_codes(result.warnings),
+                errors=_clean_issue_codes(result.errors, schema=result_schema),
+                warnings=_clean_issue_codes(result.warnings, schema=result_schema, kind="warning"),
                 raw_text=result.raw_text,
                 finished_at=result.finished_at,
                 at=finished_at,
@@ -933,14 +942,92 @@ def _require_version(session: IntakeSession, expected_version: int) -> None:
         )
 
 
-def _issue_codes(issues: Iterable[object]) -> tuple[str, ...]:
-    """把 AiRunResult 的 FieldIssue 序列转成稳定 machine issue codes（保序允许重复）。"""
+_MACHINE_TOKEN_RE = re.compile(r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$")
+_MAX_MACHINE_TOKEN = 128
+
+
+def _clean_issue_codes(
+    issues: Iterable[object],
+    *,
+    schema: object,
+    kind: str = "error",
+) -> tuple[str, ...]:
+    """转成兼容的原始码，并为已知 Schema 路径追加安全字段码。
+
+    审计存储只接受 machine token（``contracts._clean_machine``）。字段路径先
+    沿 Schema 的 ``properties`` / ``items`` 逐段核对，只输出属性名与数字下标；
+    未知路径直接省略追加码，避免把模型或异常带来的原始值泄漏到审计。
+    ``kind`` 仅允许固定的 ``error`` / ``warning``，调用方不能把动态文本带入代码。
+    """
     codes: list[str] = []
     for issue in issues:
         code = getattr(issue, "code", None)
         if isinstance(code, str) and code:
             codes.append(code)
+            field = getattr(issue, "field", None)
+            safe_path = _safe_schema_path(field, schema)
+            if safe_path is not None and kind in {"error", "warning"}:
+                derived = f"field_{kind}.{code}.{safe_path}"
+                if (
+                    len(derived) <= _MAX_MACHINE_TOKEN
+                    and _MACHINE_TOKEN_RE.fullmatch(derived) is not None
+                ):
+                    codes.append(derived)
     return tuple(codes)
+
+
+def _safe_schema_path(field: object, schema: object) -> str | None:
+    """返回 Schema 已知字段的 canonical 点分路径（数组下标也是数字段）。"""
+    if not isinstance(field, str) or not field:
+        return None
+    # PureSchemaValidator 使用 ``items[0]``；归一化 warning 使用 ``items.0``。
+    flattened = field.replace("[", ".").replace("]", "")
+    # 严格映射的稳定 details.field 以 ``proposal.`` 作为内部根前缀；审计
+    # 路径仍以输出 Schema 的真实属性根开始。
+    if flattened == "proposal":
+        return None
+    if flattened.startswith("proposal."):
+        flattened = flattened[len("proposal."):]
+    if not flattened or re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", flattened) is None:
+        return None
+    parts = flattened.split(".")
+    node: object = schema
+    safe: list[str] = []
+    for part in parts:
+        if not isinstance(node, Mapping):
+            return None
+        if node.get("type") == "object":
+            properties = node.get("properties")
+            if not isinstance(properties, Mapping) or part not in properties:
+                return None
+            safe.append(part)
+            node = properties[part]
+        elif node.get("type") == "array":
+            if not part.isdigit() or (part.startswith("0") and len(part) > 1):
+                return None
+            items = node.get("items")
+            if not isinstance(items, Mapping):
+                return None
+            safe.append(str(int(part)))
+            node = items
+        else:
+            return None
+    return ".".join(safe)
+
+
+def _mapping_issue_code(error: InvalidArgumentError, *, schema: object) -> str | None:
+    """把严格映射异常压缩为安全 reason/path machine code。"""
+    details = error.details
+    reason = details.get("reason")
+    if not isinstance(reason, str) or _MACHINE_TOKEN_RE.fullmatch(reason) is None:
+        reason = "invalid_argument"
+    code = f"mapping_error.{reason}"
+    safe_path = _safe_schema_path(details.get("field"), schema)
+    if safe_path is not None:
+        code = f"{code}.{safe_path}"
+    if len(code) > _MAX_MACHINE_TOKEN or _MACHINE_TOKEN_RE.fullmatch(code) is None:
+        return None
+    return code
 
 
 def _normalize_timeout(value: object) -> float:

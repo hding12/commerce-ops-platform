@@ -325,6 +325,7 @@ def build_intake_api_services(
 
     # ---- AI Provider / 编排（transport 缺省真实 urllib；测试注入 fake） ------
     from commerce_ops.application.ai import AiService
+    from commerce_ops.application.intake.normalization import normalize_intake_output
     from commerce_ops.infrastructure.ai import (
         OpenAICompatibleProvider,
         UrllibHttpTransport,
@@ -340,7 +341,8 @@ def build_intake_api_services(
             "the ai provider dependencies are invalid",
             details={"field": "provider", "reason": "dependency_invalid"},
         ) from exc
-    ai_service = AiService(provider=provider)
+    # 归一化只注入 Intake 组合面；其它 AI 调用方继续使用默认严格校验链。
+    ai_service = AiService(provider=provider, output_normalizer=normalize_intake_output)
 
     # ---- 真实 Application 服务（九字段对应 web.api.intake 注入面） ------------
     from commerce_ops.application.intake.apply import IntakeApplyService as ApplySvc
