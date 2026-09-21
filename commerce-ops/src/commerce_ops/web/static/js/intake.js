@@ -290,7 +290,7 @@ export function aiNormalizationMessage(warnings) {
 }
 export function aiFailureMessage(errors) {
   const codes = Array.isArray(errors) ? errors : [];
-  const reasons={invalid_type:"类型不符合要求",missing_required_field:"必填项缺失",invalid_enum:"不在允许值范围",required:"必填项缺失",invalid_value:"值不符合要求"};
+  const reasons={invalid_type:"类型不符合要求",missing_required_field:"必填项缺失",invalid_enum:"不在允许值范围",value_not_allowed:"不在允许值范围",empty:"不能为空",invalid_token:"格式不符合要求",required:"必填项缺失",invalid_value:"值不符合要求"};
   const details=[...new Set(codes.map(c=>aiFieldIssue(c,"field_error")).filter(Boolean).map(i=>`${i.label}：${reasons[i.reason] || "不符合字段规则"}`))];
   if(details.length) return `模型返回内容未通过校验：${details.slice(0,3).join("；")}${details.length>3?`；另有 ${details.length-3} 项`:""}。输入已保留，可补充说明后重新生成。`;
   for (const code of codes) {
