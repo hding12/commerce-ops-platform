@@ -2177,7 +2177,7 @@ function initSessionPage() {
     dim = dim || {};
     const tags = [];
     const conf = dim.confidence;
-    if (conf) {
+    if (conf && pick(session, "proposal_source") !== "manual") {
       const cls = conf === "high" ? "conf-high" : conf === "low" ? "conf-low" : "conf-mid";
       const zh = DIMENSION_CONF_ZH[conf] || "置信度中";
       tags.push(el("span", { class: "tag " + cls, text: zh }));
@@ -2322,12 +2322,16 @@ function initSessionPage() {
     ]);
     const tags = [];
     const conf = pick(field, "confidence");
-    if (conf) {
+    if (conf && pick(session, "proposal_source") !== "manual") {
       const cls = conf === "high" ? "conf-high" : conf === "low" ? "conf-low" : "conf-mid";
       tags.push(el("span", { class: "tag " + cls, text: { high: "置信度高", medium: "置信度中", mid: "置信度中", low: "置信度低" }[conf] || "置信度中" }));
     }
     if (pick(field, "manually_edited")) tags.push(el("span", { class: "tag tag-edited", text: "已人工修改" }));
-    (field.warning_codes || []).forEach(() => tags.push(el("span", { class: "tag tag-warning", text: "警告" })));
+    (field.warning_codes || []).forEach((code) => {
+      if (code === "manual_field_pending") {
+        if (!pick(field, "manually_edited")) tags.push(el("span", { class: "tag", text: "待填写" }));
+      } else tags.push(el("span", { class: "tag tag-warning", text: "警告" }));
+    });
     top.append(el("span", { class: "field-tags" }, tags));
     box.append(top);
     if (pick(field, "explanation_zh")) box.append(el("p", { class: "field-explain", text: field.explanation_zh }));
