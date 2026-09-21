@@ -296,3 +296,112 @@ def test_size_expansion_rejects_duplicate_source_or_existing_identity(
         service.expand_sizes(command, _context("bad-expand"))
     assert caught.value.details["reason"] == reason
     assert runtime.revision_metadata_repository.latest("calzas-rojas").revision_id == before["revision_id"]
+
+
+def test_configure_sizes_creates_missing_and_reuses_existing_targets(tmp_path, monkeypatch):
+    _, service = _fixture(tmp_path, monkeypatch)
+    key = "calzas-rojas"
+    before = service.options(key, _context("read"))["revision_id"]
+    command = __import__("commerce_ops.application.product.structure", fromlist=["SizeConfigurationCommand"]).SizeConfigurationCommand(
+        product_key=key, expected_revision_id=before,
+        source_variant_ids=("v-calzas-0",), sizes=("s", "xl"), hero_version_id="hero-source",
+    )
+    result = service.configure_sizes(command, _context("configure-one"))
+    assert result.created_count == 1
+    assert result.reused_count == 1
+    assert result.retired_count == 0
+    assert len(result.assignments) == 2
+    assert service.configure_sizes(command, replace(_context("configure-one"), request_id="retry")).mutation.replayed is True
+
+
+def test_configure_sizes_noop_checks_cas_and_does_not_create_revision(tmp_path, monkeypatch):
+    runtime, service = _fixture(tmp_path, monkeypatch)
+    key = "calzas-rojas"
+    before = service.options(key, _context("read"))["revision_id"]
+    from commerce_ops.application.product.structure import SizeConfigurationCommand
+    command = SizeConfigurationCommand(
+        product_key=key, expected_revision_id=before,
+        source_variant_ids=("v-calzas-0",), sizes=("s",), hero_version_id="hero-source",
+    )
+    result = service.configure_sizes(command, _context("configure-noop"))
+    assert result.no_op is True and result.mutation is None
+    assert result.to_public()["revision_id"] == before
+    assert runtime.revision_metadata_repository.latest(key).revision_id == before
+    with pytest.raises(CommerceOpsError) as caught:
+        service.configure_sizes(replace(command, expected_revision_id="stale"), _context("configure-stale"))
+    assert caught.value.details["reason"] in {"product_missing", "revision_conflict"}
+
+
+def test_configure_sizes_api_rejects_unknown_payload_and_accepts_contract(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from commerce_ops.web.api.product_structure import create_product_structure_router
+
+    runtime, app, service = _fixture(tmp_path, monkeypatch, with_app=True)
+    app.include_router(create_product_structure_router(service))
+    revision_id = service.options("calzas-rojas", _context("read"))["revision_id"]
+    url = "/api/v1/products/calzas-rojas/structure/configure-sizes"
+    body = {"expected_revision_id": revision_id, "source_variant_ids": ["v-calzas-0"],
+            "sizes": ["s"], "hero_version_id": "hero-source", "unexpected": True}
+    with TestClient(app) as client:
+        response = client.post(url, json=body, headers=_api_headers(app, "bob", "configure-api"))
+    assert response.status_code == 400
+    assert runtime.revision_metadata_repository.latest("calzas-rojas").revision_id == revision_id
+
+
+def test_configure_archive_marker_finalizes_and_recovers_without_new_sku(tmp_path):
+    from datetime import datetime, timezone
+    from dataclasses import replace as dc_replace
+    from test_product_structure_persistence import (
+        _artifact, _intent, _journal, _metadata, _seed_existing,
+    )
+    from commerce_ops.application.mutation import build_completion_audit_event
+    from commerce_ops.application.contracts import MutationStatus
+    from commerce_ops.infrastructure.sqlite import SQLiteDatabase, SQLiteMutationUnitOfWork
+
+    db = SQLiteDatabase(tmp_path / "archive-marker.sqlite3")
+    db.migrate()
+    _seed_existing(db)
+    uow = SQLiteMutationUnitOfWork(db)
+    intent = dc_replace(_intent(), operation="product.structure.configure")
+    journal = dc_replace(_journal(), operation="product.structure.configure")
+    uow.create_structure_pending(intent, journal, _artifact(), None)
+    completed_at = datetime(2026, 9, 21, tzinfo=timezone.utc)
+    completed, allocation = uow.finalize_structure_success(
+        _metadata(intent, journal), build_completion_audit_event(intent, journal), completed_at,
+    )
+    assert completed.status is MutationStatus.COMPLETED
+    assert len(allocation.assignments) == 1
+    assert uow.get(intent.mutation_id) == intent
+
+    db2 = SQLiteDatabase(tmp_path / "archive-recovery.sqlite3")
+    db2.migrate()
+    _seed_existing(db2)
+    uow2 = SQLiteMutationUnitOfWork(db2)
+    intent2 = dc_replace(_intent(), operation="product.structure.configure", mutation_id="mut-archive-recovery")
+    journal2 = dc_replace(_journal(), operation="product.structure.configure", mutation_id="mut-archive-recovery")
+    uow2.create_structure_pending(intent2, journal2, _artifact(), None)
+    resumed = uow2.resume_success(
+        _metadata(intent2, journal2), build_completion_audit_event(intent2, journal2), completed_at,
+    )
+    assert resumed.status is MutationStatus.COMPLETED
+
+    db3 = SQLiteDatabase(tmp_path / "archive-generic.sqlite3")
+    db3.migrate()
+    _seed_existing(db3)
+    uow3 = SQLiteMutationUnitOfWork(db3)
+    intent3 = dc_replace(_intent(), operation="product.structure.configure", mutation_id="mut-archive-generic")
+    journal3 = dc_replace(_journal(), operation="product.structure.configure", mutation_id="mut-archive-generic")
+    uow3.create_structure_pending(intent3, journal3, _artifact(), None)
+    with pytest.raises(CommerceOpsError):
+        uow3.finalize_success(_metadata(intent3, journal3), build_completion_audit_event(intent3, journal3), completed_at)
+
+    conn = db3.connect()
+    try:
+        with db3.transaction(conn):
+            conn.execute("DROP TRIGGER product_structure_intents_no_update")
+            conn.execute("UPDATE product_structure_intents SET sku_request_json = ? WHERE mutation_id = ?",
+                         ('{"kind":"archive_only","product_key":"other-product"}', intent3.mutation_id))
+    finally:
+        conn.close()
+    with pytest.raises(CommerceOpsError):
+        uow3.resume_success(_metadata(intent3, journal3), build_completion_audit_event(intent3, journal3), completed_at)

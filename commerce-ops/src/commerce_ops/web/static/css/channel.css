@@ -810,3 +810,12 @@
 .size-variant-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
 .size-variant-error { color: var(--danger, #b42318); }
 @media (max-width: 520px) { .size-variant-editor { padding: 18px; } .size-variant-actions { flex-wrap: wrap; } }
+
+.size-variant-colors { display: grid; gap: 12px; margin: 16px 0; }
+.size-variant-colors:empty { display: none; }
+.size-variant-colors input { width: 100%; box-sizing: border-box; padding: 10px 12px; font: inherit; border: 1px solid var(--border); border-radius: 8px; }
+.size-variant-colors input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+.size-grid-choices { border: 1px solid var(--border, #ddd); border-radius: 8px; padding: 12px; display: grid; gap: 8px; }
+.size-grid-choices label { display: flex; align-items: center; gap: 8px; padding: 8px; }
+.size-grid-choices input[type="checkbox"] { width: auto; margin: 0; }

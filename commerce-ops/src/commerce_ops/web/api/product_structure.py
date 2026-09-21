@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
 from commerce_ops.application.contracts import ExecutionContext, InvalidArgumentError
 from commerce_ops.application.product.structure import (
-    ProductStructureService, SizeVariantsCommand, StructureCreateCommand,
+    ProductStructureService, SizeVariantsCommand, SizeConfigurationCommand, StructureCreateCommand,
 )
 from ..deps import web_execution_context
 
@@ -36,11 +36,22 @@ class _SizeVariantsBody(BaseModel):
     hero_version_id: StrictStr = Field(min_length=1)
 
 
+class _SizeConfigurationBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision_id: StrictStr = Field(min_length=1)
+    source_variant_ids: list[StrictStr] = Field(min_length=1, max_length=200)
+    sizes: list[StrictStr] = Field(min_length=1, max_length=200)
+    hero_version_id: StrictStr = Field(min_length=1)
+    source_colors: dict[StrictStr, StrictStr] = Field(default_factory=dict)
+    retire_variant_ids: list[StrictStr] = Field(default_factory=list, max_length=200)
+
+
 @runtime_checkable
 class ProductStructureApiService(Protocol):
     def options(self, product_key: str, context: ExecutionContext) -> dict[str, Any]: ...
     def create(self, command: StructureCreateCommand, context: ExecutionContext) -> Any: ...
     def expand_sizes(self, command: SizeVariantsCommand, context: ExecutionContext) -> Any: ...
+    def configure_sizes(self, command: SizeConfigurationCommand, context: ExecutionContext) -> Any: ...
 
 
 def _parse(body: dict[str, Any]) -> StructureCreateCommand:
@@ -73,6 +84,23 @@ def _parse_size_variants(body: dict[str, Any]) -> SizeVariantsCommand:
         product_key="", expected_revision_id=parsed.expected_revision_id,
         source_variant_ids=tuple(parsed.source_variant_ids), sizes=tuple(parsed.sizes),
         hero_version_id=parsed.hero_version_id,
+    )
+
+
+def _parse_size_configuration(body: dict[str, Any]) -> SizeConfigurationCommand:
+    try:
+        parsed = _SizeConfigurationBody.model_validate(body)
+    except ValidationError as exc:
+        first = exc.errors(include_url=False)[0] if exc.errors(include_url=False) else {}
+        loc = first.get("loc") or ("payload",)
+        field = str(loc[-1])
+        reason = "missing" if first.get("type") == "missing" else "request_invalid"
+        raise InvalidArgumentError("invalid size configuration payload", details={"field": field, "reason": reason}) from None
+    return SizeConfigurationCommand(
+        product_key="", expected_revision_id=parsed.expected_revision_id,
+        source_variant_ids=tuple(parsed.source_variant_ids), sizes=tuple(parsed.sizes),
+        hero_version_id=parsed.hero_version_id, source_colors=dict(parsed.source_colors),
+        retire_variant_ids=tuple(parsed.retire_variant_ids),
     )
 
 
@@ -128,6 +156,29 @@ def create_product_structure_router(service: ProductStructureApiService) -> APIR
             hero_version_id=command.hero_version_id,
         )
         result = await run_in_threadpool(service.expand_sizes, command, ctx)
+        public = result.to_public() if hasattr(result, "to_public") else result
+        return {"data": public}
+
+    @router.post("/configure-sizes")
+    async def configure_sizes(
+        product_key: str,
+        request: Request,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            raise InvalidArgumentError("invalid size configuration payload", details={"field": "payload", "reason": "invalid_json"}) from None
+        if not isinstance(body, dict):
+            raise InvalidArgumentError("size configuration payload must be an object", details={"field": "payload", "reason": "invalid_type"})
+        command = _parse_size_configuration(body)
+        command = SizeConfigurationCommand(
+            product_key=product_key, expected_revision_id=command.expected_revision_id,
+            source_variant_ids=command.source_variant_ids, sizes=command.sizes,
+            hero_version_id=command.hero_version_id, source_colors=command.source_colors,
+            retire_variant_ids=command.retire_variant_ids,
+        )
+        result = await run_in_threadpool(service.configure_sizes, command, ctx)
         public = result.to_public() if hasattr(result, "to_public") else result
         return {"data": public}
 

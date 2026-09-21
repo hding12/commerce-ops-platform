@@ -10,6 +10,7 @@ from commerce_ops.application.contracts import InvalidStateError
 from commerce_ops.application.product.structure import (
     ProductStructureService, StructureHeroCoverage,
     StructureMutationUnitOfWorkAdapter, ProductStructurePrecondition,
+    StructureArchiveGuard,
 )
 from commerce_ops.application.mutation.executor import MutationExecutor
 from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
@@ -73,7 +74,9 @@ class _RuntimeHeroCoverage:
 
     def apply(self, *, product_key: str, hero_version_id: str,
               source_variant_ids: tuple[str, ...], new_variant_ids: tuple[str, ...],
-              context: Any, prepared: object) -> str:
+              context: Any, prepared: object,
+              new_variant_source_ids: tuple[str, ...] | None = None,
+              active_variant_ids: tuple[str, ...] | None = None) -> str:
         from commerce_ops.application.media.hero_service import HeroMutationAction, HeroMutationCommand
         from commerce_ops.application.product.hero import HeroVersionBinding
 
@@ -96,9 +99,23 @@ class _RuntimeHeroCoverage:
             mutation_id="size-hero-clone-" + digest[:24],
             source_version_id=hero_version_id, version_name=name,
         ))
-        per_source = len(new_variant_ids) // len(source_variant_ids)
+        if active_variant_ids is not None:
+            active = set(active_variant_ids)
+            for index, variant_id in enumerate(sorted(set(bindings) - active)):
+                self._hero_service.execute(HeroMutationCommand(
+                    action=HeroMutationAction.REMOVE_BINDING, context=child(f"remove-{index}"),
+                    product_key=product_key, hero_version_id=new_id,
+                    mutation_id="size-hero-remove-" + digest[:20] + f"-{index}",
+                    variant_id=variant_id,
+                ))
+        source_for_variant = new_variant_source_ids
+        if source_for_variant is None:
+            per_source = len(new_variant_ids) // len(source_variant_ids)
+            source_for_variant = tuple(source_variant_ids[index // per_source] for index in range(len(new_variant_ids)))
+        if len(source_for_variant) != len(new_variant_ids):
+            raise InvalidStateError("hero source mapping is invalid", details={"reason": "hero_coverage_invalid"})
         for index, variant_id in enumerate(new_variant_ids):
-            source_id = source_variant_ids[index // per_source]
+            source_id = source_for_variant[index]
             self._hero_service.execute(HeroMutationCommand(
                 action=HeroMutationAction.SET_BINDING, context=child(f"bind-{index}"),
                 product_key=product_key, hero_version_id=new_id,
@@ -113,21 +130,63 @@ class _RuntimeHeroCoverage:
         return new_id
 
 
+class _RuntimeStructureArchiveGuard:
+    """归档前在 Mutation 写锁内读取库存、渠道 Listing 和 Plan 的只读事实。"""
+
+    def __init__(self, runtime: Any) -> None:
+        from commerce_ops.infrastructure.sqlite.allocation_repository import SQLiteChannelAllocationRepository
+        self._runtime = runtime
+        self._allocations = SQLiteChannelAllocationRepository(runtime.database)
+
+    def check(self, *, product_key: str, variant_ids: tuple[str, ...],
+              assignments: tuple[Any, ...], context: Any) -> None:
+        from commerce_ops.application.channel.listings import ListingLifecycleStatus
+        from commerce_ops.application.channel.plans import ListingPlanStatus
+
+        skus = {item.internal_sku for item in assignments}
+        for sku in skus:
+            balance = self._runtime.inventory_ledger.get_balance(sku)
+            if balance is None or balance.on_hand != 0:
+                raise InvalidStateError("a variant with inventory cannot be archived", details={"reason": "inventory_not_zero"})
+            for allocation in self._allocations.get_allocations(sku):
+                if allocation.confirmed_quantity > 0 or allocation.unknown_exposure_quantity > 0:
+                    raise InvalidStateError("a variant with channel allocation cannot be archived", details={"reason": "channel_allocation_active"})
+
+        for account in self._runtime.channel_store.list_accounts():
+            for listing in self._runtime.channel_store.list_listings_for_account(account.channel_account_key):
+                if listing.product_key == product_key and listing.lifecycle_status in (ListingLifecycleStatus.ACTIVE, ListingLifecycleStatus.STOPPING) and any(item.internal_sku in skus for item in listing.members):
+                    raise InvalidStateError("a variant has an active channel listing", details={"reason": "channel_listing_active"})
+            for plan in self._runtime.channel_store.list_plans_for_account(account.channel_account_key):
+                if plan.product_key == product_key and plan.status not in (ListingPlanStatus.DRAFT, ListingPlanStatus.CANCELED) and any(item.internal_sku in skus for item in plan.members):
+                    raise InvalidStateError("a variant has a non-terminal channel plan", details={"reason": "channel_plan_active"})
+                if plan.product_key == product_key and any(item.internal_sku in skus for item in plan.members):
+                    for submission in self._runtime.channel_store.list_submissions_for_plan(plan.plan_id):
+                        if submission.status.value not in {"succeeded", "failed", "canceled"}:
+                            raise InvalidStateError("a variant has an in-flight channel submission", details={"reason": "channel_submission_active"})
+                        for job in self._runtime.channel_store.list_jobs_for_submission(submission.submission_id):
+                            if job.status.value not in {"succeeded", "failed", "canceled"}:
+                                raise InvalidStateError("a variant has an in-flight channel job", details={"reason": "channel_job_active"})
+
+
 
 def build_product_structure_service(runtime, product_types):
     products = ProductCoreRevisionAdapter(runtime.revision_files)
     hero_coverage = _RuntimeHeroCoverage(runtime, products)
+    archive_guard = _RuntimeStructureArchiveGuard(runtime)
     def reject_standalone_allocation():
         raise InvalidStateError("use structure unit of work",details={"reason":"unsupported_operation"})
     registry = SQLiteSkuRegistryRepository(runtime.database, clock=SystemClock().now, write_guard=reject_standalone_allocation)
-    def executor_factory(sku_request):
+    def executor_factory(sku_request, *, operation="product.structure.add", retire_variant_ids=()):
         return MutationExecutor(write_lock=runtime.lock,maintenance_gate=runtime.maintenance_gate,
             journal_repository=runtime.journal_repository,intent_repository=runtime.mutation_unit_of_work,
             revision_metadata_repository=runtime.revision_metadata_repository,snapshot_repository=runtime.revision_files,
             unit_of_work=StructureMutationUnitOfWorkAdapter(runtime.mutation_unit_of_work,sku_request),
-            precondition_checker=ProductStructurePrecondition(products,service,sku_request),clock=SystemClock())
+            precondition_checker=ProductStructurePrecondition(products,service,sku_request,
+                operation=operation, retire_variant_ids=retire_variant_ids,
+                archive_guard=archive_guard),clock=SystemClock())
     service = ProductStructureService(product_reader=products,revision_metadata=runtime.revision_metadata_repository,
         snapshot_repository=products,sku_registry=registry,executor_factory=executor_factory,
         gallery=runtime.product_gallery,product_types=product_types,maintenance_gate=runtime.maintenance_gate,
-        intent_repository=runtime.mutation_unit_of_work, hero_coverage=hero_coverage)
+        intent_repository=runtime.mutation_unit_of_work, hero_coverage=hero_coverage,
+        archive_guard=archive_guard)
     return service

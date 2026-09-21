@@ -673,15 +673,15 @@ class SQLiteMutationUnitOfWork:
         intent: MutationIntent,
         journal: MutationJournalRecord,
         artifact: StagedRevisionArtifact,
-        sku_request: SkuAllocationRequest,
+        sku_request: SkuAllocationRequest | None,
     ) -> MutationJournalRecord:
         """原子持久化增量 structure intent；首版 Product Apply 合同保持独立。"""
-        if intent.operation != "product.structure.add":
+        if intent.operation not in {"product.structure.add", "product.structure.configure"}:
             raise InvalidArgumentError(
                 "structure pending requires the structure operation",
                 details={"field": "intent.operation", "reason": "operation_mismatch"},
             )
-        if intent.product_key != sku_request.product_key:
+        if sku_request is not None and intent.product_key != sku_request.product_key:
             raise InvalidArgumentError(
                 "structure sku intent must target the mutation product",
                 details={"field": "sku_request.product_key", "reason": "product_mismatch"},
@@ -689,6 +689,7 @@ class SQLiteMutationUnitOfWork:
         return self._persist_pending(
             intent, journal, artifact, sku_request=None,
             structure_sku_request=sku_request,
+            structure_archive_only=sku_request is None,
         )
 
     def _persist_pending(
@@ -699,6 +700,7 @@ class SQLiteMutationUnitOfWork:
         *,
         sku_request: SkuAllocationRequest | None,
         structure_sku_request: SkuAllocationRequest | None = None,
+        structure_archive_only: bool = False,
         hero_intent: InitialHeroVersionIntent | None = None,
     ) -> MutationJournalRecord:
         """create_pending / create_product_pending 共享的原子持久化核心。
@@ -778,6 +780,15 @@ class SQLiteMutationUnitOfWork:
                     self._insert_product_apply_intent(conn, journal.mutation_id, sku_request)
                 if structure_sku_request is not None:
                     self._insert_product_structure_intent(conn, journal.mutation_id, structure_sku_request)
+                elif structure_archive_only:
+                    if intent.operation != "product.structure.configure":
+                        raise InvalidArgumentError(
+                            "archive-only structure intent requires the configure operation",
+                            details={"field": "intent.operation", "reason": "operation_mismatch"},
+                        )
+                    self._insert_product_structure_archive_intent(
+                        conn, journal.mutation_id, intent.product_key,
+                    )
                 if hero_intent is not None:
                     self._insert_hero_intent(conn, journal.mutation_id, hero_intent)
             return self._read_journal(conn, journal.mutation_id)
@@ -806,6 +817,19 @@ class SQLiteMutationUnitOfWork:
         conn.execute(
             "INSERT INTO product_structure_intents (mutation_id, sku_request_json) VALUES (?, ?)",
             (mutation_id, encode_sku_allocation_request(sku_request)),
+        )
+
+    @staticmethod
+    def _insert_product_structure_archive_intent(
+        conn: sqlite3.Connection, mutation_id: str, product_key: str,
+    ) -> None:
+        payload = json.dumps(
+            {"kind": "archive_only", "product_key": product_key},
+            sort_keys=True, separators=(",", ":"),
+        )
+        conn.execute(
+            "INSERT INTO product_structure_intents (mutation_id, sku_request_json) VALUES (?, ?)",
+            (mutation_id, payload),
         )
 
     @staticmethod
@@ -992,7 +1016,7 @@ class SQLiteMutationUnitOfWork:
                 structure_intent_present = _structure_intent_row_exists(
                     conn, pending.mutation_id
                 )
-                if intent.operation == "product.structure.add":
+                if intent.operation in {"product.structure.add", "product.structure.configure"}:
                     # A structure mutation must never complete through the generic
                     # revision path, even if its immutable SKU intent row was lost.
                     # Otherwise recovery could commit the Revision/Audit while
@@ -1060,7 +1084,7 @@ class SQLiteMutationUnitOfWork:
                 structure_intent_present = _structure_intent_row_exists(
                     conn, pending.mutation_id
                 )
-                if intent.operation != "product.structure.add":
+                if intent.operation not in {"product.structure.add", "product.structure.configure"}:
                     # The structure finalize path is reserved for structure
                     # mutations.  An injected structure row on an ordinary
                     # mutation must not make that mutation eligible for the
@@ -1069,13 +1093,24 @@ class SQLiteMutationUnitOfWork:
                         raise _structure_intent_present()
                     raise _structure_intent_missing()
                 request = _read_structure_sku_request_locked(conn, pending.mutation_id)
-                if request is None:
+                archive_product_key = _read_structure_archive_marker_locked(conn, pending.mutation_id)
+                if request is None and archive_product_key is None:
                     raise _structure_intent_missing()
                 if _sku_intent_row_exists(conn, pending.mutation_id) or _hero_intent_row_exists(conn, pending.mutation_id):
                     raise _structure_intent_present()
                 self._require_metadata_matches_pending(metadata, intent, pending)
                 self._require_completion_audit(audit_event, intent, pending)
-                allocation = allocate_additions_in_transaction(conn, request, completed_at)
+                if request is not None:
+                    allocation = allocate_additions_in_transaction(conn, request, completed_at)
+                else:
+                    if intent.operation != "product.structure.configure" or archive_product_key != intent.product_key:
+                        raise _structure_intent_missing()
+                    allocation = fetch_allocation_on_connection(conn, archive_product_key)
+                    if allocation is None:
+                        raise ConflictError(
+                            "the product has no existing sku allocation",
+                            details={"reason": "product_allocation_missing"},
+                        )
                 self._insert_metadata(conn, metadata)
                 self._insert_audit(conn, audit_event)
                 completed = pending.mark_completed(completed_at=completed_at)
@@ -1174,7 +1209,7 @@ class SQLiteMutationUnitOfWork:
                         details={"field": "status", "reason": "not_pending"},
                     )
                 intent = self._read_intent_locked(conn, pending)
-                if intent.operation == "product.structure.add" and _structure_intent_row_exists(conn, pending.mutation_id):
+                if intent.operation in {"product.structure.add", "product.structure.configure"} and _structure_intent_row_exists(conn, pending.mutation_id):
                     raise _structure_intent_present()
                 sku_request = _read_sku_request_locked(conn, pending.mutation_id)
                 if sku_request is None:
@@ -1587,12 +1622,26 @@ class SQLiteMutationUnitOfWork:
                 # Product Apply 识别：持久 SKU intent 存在时，恢复必须一并补齐 SKU。
                 sku_request = _read_sku_request_locked(conn, pending.mutation_id)
                 structure_request = _read_structure_sku_request_locked(conn, pending.mutation_id)
+                archive_product_key = _read_structure_archive_marker_locked(conn, pending.mutation_id)
                 if intent.operation == "product.structure.add" and structure_request is None:
                     raise _structure_intent_missing()
-                if intent.operation != "product.structure.add" and structure_request is not None:
+                if intent.operation not in {"product.structure.add", "product.structure.configure"} and structure_request is not None:
+                    raise _structure_intent_present()
+                if intent.operation == "product.structure.configure":
+                    if archive_product_key is not None and archive_product_key != intent.product_key:
+                        raise _structure_intent_missing()
+                    if archive_product_key is None and structure_request is None:
+                        raise _structure_intent_missing()
+                if intent.operation == "product.structure.add" and archive_product_key is not None:
+                    raise _structure_intent_present()
+                if intent.operation not in {"product.structure.add", "product.structure.configure"} and archive_product_key is not None:
                     raise _structure_intent_present()
                 if sku_request is not None and structure_request is not None:
                     raise _corrupt_record()
+                if archive_product_key is not None and sku_request is not None:
+                    raise _corrupt_record()
+                if archive_product_key is not None and fetch_allocation_on_connection(conn, archive_product_key) is None:
+                    raise ConflictError("the product has no existing sku allocation", details={"reason": "product_allocation_missing"})
                 if sku_request is not None and fetch_allocation_on_connection(
                     conn, sku_request.product_key
                 ) is not None:
@@ -1606,6 +1655,8 @@ class SQLiteMutationUnitOfWork:
                 # intent 同样拒绝。
                 hero_intent = _read_hero_intent_locked(conn, pending.mutation_id)
                 hero_row = _read_hero_version_row_locked(conn, pending.mutation_id)
+                if archive_product_key is not None and (hero_intent is not None or hero_row is not None):
+                    raise _corrupt_record()
                 if hero_intent is not None:
                     if sku_request is None:
                         raise _hero_intent_present()
@@ -1899,7 +1950,39 @@ def _read_structure_sku_request_locked(
     ).fetchone()
     if row is None:
         return None
+    try:
+        raw = str(row["sku_request_json"])
+        document = json.loads(raw)
+        if isinstance(document, dict) and document.get("kind") == "archive_only":
+            return None
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise _corrupt_record() from exc
     return _decode_sku_intent_row(row)
+
+
+def _read_structure_archive_marker_locked(
+    conn: sqlite3.Connection, mutation_id: str
+) -> str | None:
+    """读取 configure 的 archive-only marker；普通 SKU intent 返回 None。"""
+    row = conn.execute(
+        "SELECT sku_request_json FROM product_structure_intents WHERE mutation_id = ?",
+        (mutation_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        raw = str(row["sku_request_json"])
+        document = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise _corrupt_record() from exc
+    if not isinstance(document, dict) or document.get("kind") != "archive_only":
+        return None
+    if set(document) != {"kind", "product_key"} or not isinstance(document.get("product_key"), str):
+        raise _corrupt_record()
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":"))
+    if canonical != raw:
+        raise _corrupt_record()
+    return document["product_key"]
 
 
 # ---------------------------------------------------------------------------
