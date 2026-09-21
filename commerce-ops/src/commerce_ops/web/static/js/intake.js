@@ -1962,7 +1962,7 @@ function initSessionPage() {
       badge.textContent = zh;
       badge.className = "badge " + badgeClass(rawStatus, running);
     }
-    setText("ai-model", ai.model != null ? ai.model : null);
+    setText("ai-model", rawStatus === "manual" ? "人工填写（未调用模型）" : ai.model != null ? ai.model : null);
     setText("ai-started", ai.started_at != null ? ai.started_at : null);
     setText("ai-elapsed", elapsedSeconds(ai) != null ? fmtElapsed(elapsedSeconds(ai)) : null);
 
@@ -1979,6 +1979,10 @@ function initSessionPage() {
     if (startBtn) {
       startBtn.hidden = !canWrite || !startable;
       startBtn.disabled = !startable || !hasType;
+      const failedWithoutDraft = ["failed", "cancelled"].includes(rawStatus) && !proposalReady();
+      startBtn.textContent = failedWithoutDraft ? "重新生成（调用模型）" : "生成审核稿";
+      startBtn.classList.toggle("button-primary", !failedWithoutDraft);
+      startBtn.classList.toggle("button-ghost", failedWithoutDraft);
     }
     if (cancelBtn) {
       cancelBtn.hidden = !canWrite || !running;
@@ -2063,7 +2067,7 @@ function initSessionPage() {
   }
   function stClass(st, running) {
     if (running || st === "running") return "st-running";
-    return { idle: "st-idle", success: "st-success", failed: "st-failed", cancelled: "st-cancelled" }[st] || "st-running";
+    return { idle: "st-idle", success: "st-success", manual: "st-success", failed: "st-failed", cancelled: "st-cancelled" }[st] || "st-running";
   }
   function badgeClass(st, running) {
     if (running || st === "running") return "badge-running";
