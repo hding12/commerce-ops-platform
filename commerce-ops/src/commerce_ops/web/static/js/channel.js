@@ -3023,6 +3023,13 @@ async function initPlanPage() {
     const catalogItem = (state.catalogItems || [])
       .find((p) => p.product_key === productKey) || {};
     state.targetProductKey = productKey;
+    // 主图版本严格归属于商品。切换商品时必须立即清掉旧引用，避免新商品请求
+    // 携带上一商品的 hero_version_id 并被后端以 product_mismatch 拒绝。
+    state.heroRef = "";
+    state.heroes = [];
+    state.workspace = null;
+    state.options = [];
+    state.targetRevision = "";
     invalidateOptionalAi();
     // 换商品 = 商品事实改变：清理全部商品级属性状态（自动+人工）与标题/描述草稿，
     // 随后按新商品重算；避免上一商品的属性残留（“换商品要正确清理和重新计算”）。
@@ -3041,6 +3048,8 @@ async function initPlanPage() {
         apiFetch(MEDIA_API.workspace(productKey)).then((p) => requireObject(p, "商品工作区")),
         apiFetch(MEDIA_API.heroVersions(productKey)).then((p) => requireHeroVersions(p)),
       ]);
+      // 用户快速连续切换商品时，较早请求可能较晚返回；旧响应不得覆盖当前商品。
+      if (state.targetProductKey !== productKey) return;
       state.workspace = ws;
       state.heroes = heroes;
       state.options = skuOptionsOf(ws);
@@ -3107,6 +3116,7 @@ async function initPlanPage() {
     clearNode(select);
     const ready = state.heroes.filter((h) => h.status === "ready");
     if (ready.length === 0) {
+      state.heroRef = "";
       select.append(el("option", { value: "", text: "没有就绪（READY）主图版本" }));
       select.disabled = true;
       return;
@@ -3114,7 +3124,8 @@ async function initPlanPage() {
     select.disabled = false;
     // 入库直达新草稿自动挑选首个 READY 主图；优先匹配当前渠道命名，
     // 仍保留下拉让用户在确认前切换，不把渠道写入提前发生。
-    if (!state.heroRef) {
+    if (!ready.some((hero) => hero.hero_version_id === state.heroRef)) {
+      state.heroRef = "";
       const channel = state.targetAccount && state.targetAccount.channel;
       const hint = channel === "paris" ? "paris" : channel === "mercado_libre" ? "ml" : "";
       const preferred = hint
@@ -4375,6 +4386,7 @@ async function initPlanPage() {
       const code = err && err.reason;
       const reason = {
         hero_version_unavailable: "主图版本不可用，请重新选择 READY 主图后重试。",
+        hero_version_product_mismatch: "主图版本与当前商品不匹配，请重新选择主图后重试。",
         hero_binding_missing: "主图绑定不完整，请重新选择主图后重试。",
         revision_drift: "商品 Revision 已变化，请刷新商品上下文后重试。",
         provider_unavailable: "VLM 服务暂不可用，请稍后手动重试。",

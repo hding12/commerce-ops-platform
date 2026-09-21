@@ -6,6 +6,61 @@ import pytest
 
 JS = Path(__file__).resolve().parents[1] / 'src/commerce_ops/web/static/js/channel.js'
 
+
+def test_product_switch_resets_and_reselects_ready_hero(tmp_path):
+    """换商品不得继续提交上一商品的 hero_version_id。"""
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    functions = source[
+        source.index('  async function onProductSelected('):
+        source.index('  // ----- 第 2 步：内容 -----')
+    ]
+    functions += source[
+        source.index('  function paintHeroSelect()'):
+        source.index('  function contentIssues()')
+    ]
+    driver = tmp_path / 'product-switch-hero.cjs'
+    driver.write_text(r'''
+const assert=require('node:assert/strict');
+const state={targetAccount:{channel:'mercado_libre'},catalogItems:[{product_key:'new-product',revision_id:'rev-new'}],
+  targetProductKey:'old-product',targetRevision:'rev-old',heroRef:'hero-old',heroes:[{hero_version_id:'hero-old',status:'ready'}],
+  workspace:null,options:[],categorySchema:[],productLoaded:true,planView:null};
+const select={options:[],disabled:false,_value:'',append(...items){this.options.push(...items);},
+  set value(value){this._value=this.options.some((item)=>item.value===value)?value:'';},get value(){return this._value;}};
+const fields={'plan-hero-select':select,'plan-title-input':{value:''},'plan-description-input':{value:''},
+  'step-1-target':{textContent:''},'category-attributes':{}};
+const $=(id)=>fields[id];
+const clearNode=(node)=>{node.options=[];node._value='';};
+const el=(_tag,attrs)=>({...attrs});
+const invalidateOptionalAi=()=>{},resetAttributeState=()=>{},paintProductPreview=()=>{};
+const liveStatus=()=>{},clearLiveStatus=()=>{},live={};
+const MEDIA_API={workspace:()=>'/workspace',heroVersions:()=>'/heroes'};
+const apiFetch=async(path)=>path==='/workspace'
+  ? {data:{revision_id:'rev-new',styles:[]}}
+  : {data:[{hero_version_id:'hero-new',version_name:'ml-ready',status:'ready'}]};
+const requireObject=(payload)=>payload.data,requireHeroVersions=(payload)=>payload.data;
+const skuOptionsOf=()=>[],autoFillProductDraft=()=>{},autoFillAttributesFromProduct=()=>{};
+const paintCategoryAttributes=()=>{},updateModeLockUI=()=>{},setNotice=()=>{};
+const channelZh=()=>'',requestAiSuggestion=async()=>{};
+const paintContent=()=>{paintHeroSelect();};
+''' + functions + r'''
+(async()=>{
+  await onProductSelected('new-product');
+  assert.equal(state.heroRef,'hero-new','新商品必须选择自己的 READY 主图');
+  assert.equal(select.value,'hero-new');
+  state.heroRef='hero-old';
+  paintHeroSelect();
+  assert.equal(state.heroRef,'hero-new','不属于当前商品的主图引用必须被替换');
+  state.heroes=[];state.heroRef='hero-new';
+  paintHeroSelect();
+  assert.equal(state.heroRef,'','无 READY 主图时不得保留旧引用');
+})();
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
 def test_optional_attribute_actual_page_lifecycle(tmp_path):
     node = shutil.which('node')
     if not node:
@@ -73,6 +128,8 @@ assert.equal(await late,false); assert.deepEqual(state.attributes,{});
 state.step=2;invalidate();const fail=request();reject({reason:'provider_unavailable'});
 assert.equal(await fail,false);assert.equal(nextDisabled,false);assert.match(state.optionalAi.error,/VLM 服务暂不可用/);
 const count=calls;assert.equal(await request(),false);assert.equal(calls,count);
+const mismatch=request({manual:true});reject({reason:'hero_version_product_mismatch'});
+assert.equal(await mismatch,false);assert.match(state.optionalAi.error,/当前商品不匹配/);
 const retry=request({manual:true});resolve({data:{attributes:{MATERIAL:'lana'}}});
 assert.equal(await retry,true);assert.equal(state.attributes.MATERIAL,'lana');assert.equal(state.attributeSources.MATERIAL,'ai');
 assert.equal(nextDisabled,false);
@@ -314,7 +371,7 @@ setAttribute(k,v){this.attrs[k]=v},removeAttribute(k){delete this.attrs[k]},appe
 addEventListener(k,f){this.events[k]=f}}; if(tag==='input')Object.defineProperty(n,'list',{get(){return null}});return n;}
 const document={createElement:nodeFor,createTextNode:v=>({nodeType:3,textContent:v}),querySelectorAll:sel=>sel==='[data-variation-cell]'?cells: selected.map(m=>({value:m.internal_sku,checked:true}))};
 const el=new Function('document',source.slice(source.indexOf('function el('),source.indexOf('function clearNode('))+';return el')(document);
-const state={selected,options:selected,variationDims:['COLOR'],variationAttributes:{A:{COLOR:'Rojo'},B:{COLOR:' rojo '}},variationAttributeSources:{},optionalAi:{unfilledVariant:{}},modeValue:'one_listing_with_variations'};
+const state={selected,options:selected,attributes:{},variationDims:['COLOR'],variationAttributes:{A:{COLOR:'Rojo'},B:{COLOR:' rojo '}},variationAttributeSources:{},optionalAi:{unfilledVariant:{}},modeValue:'one_listing_with_variations'};
 const fn=source.slice(source.indexOf('  function variationCellFor('),source.indexOf('  //: 变体维度勾选切换'));
 const cellFor=new Function('state','el','document','duplicateColorSkus','variationValueKind','attributeShortLabel','OPTIONAL_UNFILLED_ZH',fn+';return variationCellFor')(state,el,document,m.duplicateColorSkus,m.variationValueKind,x=>x,{});
 for(const member of selected)cells.push(cellFor(member,'COLOR',schema[0]));
@@ -360,7 +417,7 @@ assert.equal(prior.CATALOG_TITLE,'old');
 const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
 const fn=source.slice(source.indexOf('  function collectDraftInput('),source.indexOf('  function paintStep4('));
 const state={categorySchema:schema,selected:[],modeValue:'one_listing_with_variations',variationAttributes:{SKU:{LOCKED_COLOR:'old',COLOR:'Rojo'}},category:{category_id:'c'}};
-const collect=new Function('state','syncSelectionsFromContent','syncStep3Rows','$','modelAttributesForDraft','writableChannelAttributes',fn+';return collectDraftInput')(state,()=>{},()=>{},()=>({value:'text'}),()=>prior,m.writableChannelAttributes);
+const collect=new Function('state','syncSelectionsFromContent','syncStep3Rows','$','modelAttributesForDraft','writableChannelAttributes','writableVariationAttributes',fn+';return collectDraftInput')(state,()=>{},()=>{},()=>({value:'text'}),()=>prior,m.writableChannelAttributes,m.writableVariationAttributes);
 const draft=collect();assert.equal(draft.content.attributes.CATALOG_TITLE,undefined);
 assert.deepEqual(draft.content.variation_attributes,{SKU:{COLOR:'Rojo'}});
 assert.equal(draft.content.attributes.MATERIAL,'Lana');
