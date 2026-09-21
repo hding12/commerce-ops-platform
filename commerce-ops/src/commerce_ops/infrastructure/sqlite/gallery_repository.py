@@ -23,12 +23,10 @@
   映射，**不保留两套漂移的登记逻辑**：
   - 新 ``(product_key, sha256)`` 且全局事实不存在 → **先登记全局事实**再登记
     Product 关联（同事务，外键先建后引用）；
-  - 关联已存在且与输入 **canonical 完全一致**（DTO 全字段相等）→ 幂等返回既有行
-    （零写入、不推进时间戳）；
-  - 关联已存在但任一事实不同 → 稳定 ``ConflictError``（全局内容事实
-    image_format/width/height/byte_size 冲突 reason ``media_asset_fact_conflict``；
-    同身份其余字段漂移 reason ``gallery_asset_conflict``），数据库零变化，
-    **绝不 last-write-wins**；
+  - 关联已存在且内容事实（image_format/width/height/byte_size）一致 → 复用首次
+    关联，保留首次 basename/created_by/created_at（零写入、不推进时间戳）；
+  - 关联已存在但内容事实不同 → 稳定 ``ConflictError``（reason
+    ``media_asset_fact_conflict``），数据库零变化；
   - 关联不存在但全局事实已存在（另一 Product 先登记同一 sha）→ 内容事实逐字段
     一致才追加关联行复用同一份事实；不一致 → ``media_asset_fact_conflict`` 零写入。
   冲突分类一律经**事务内确定性探测**，**不解析 SQLite 异常正文**（IntegrityError
@@ -115,15 +113,6 @@ def _media_fact_conflict() -> ConflictError:
     return ConflictError(
         "the stored facts for this asset content conflict with the registration",
         details={"reason": "media_asset_fact_conflict"},
-    )
-
-
-def _gallery_asset_conflict() -> ConflictError:
-    """同 (product_key, sha256) 已登记且事实不同：稳定冲突，零写入。"""
-    return ConflictError(
-        "this product already registered a different gallery asset with the"
-        " same content",
-        details={"reason": "gallery_asset_conflict"},
     )
 
 
@@ -493,18 +482,18 @@ class SQLiteProductGalleryRepository:
         登记分支（与 ``register`` 完全一致，reason 稳定无歧义）：
 
         - 新 ``(product_key, sha256)`` → 同一事务先登记全局事实再登记 Product 关联。
-        - 同 ``(product_key, sha256)`` 且 **canonical 完全一致** → 幂等返回既有行
-          （零写入、不推进时间戳）。
-        - 同身份但任一事实不同 → ``ConflictError``（内容事实 ``media_asset_fact_``
-          ``conflict`` / 关联事实 ``gallery_asset_conflict``），数据库零变化。
+        - 同 ``(product_key, sha256)`` 且内容事实一致 → 复用首次关联，保留首次
+          basename/created_by/created_at（零写入、不推进时间戳）。
+        - 同身份但内容事实不同 → ``ConflictError``（``media_asset_fact_conflict``），
+          数据库零变化。
         - 关联不存在但全局事实已存在（跨 Product 同 SHA）→ 内容事实一致才追加
           关联行复用同一份事实；不一致 → ``media_asset_fact_conflict``。
 
         IntegrityError（防御路径，正常 BEGIN IMMEDIATE 路径依赖写前确定性探测
         关闭竞争窗口）在失败语句原子中止后经 ``_classify_register_conflict`` 按
         同一顺序确定性探测，**不解析 SQLite 异常正文**：归因到冲突 → 抛
-        ``ConflictError``（``__cause__`` 保留原异常）；观察到既有行 canonical
-        一致 → 幂等成功返回既有行。其余 sqlite3 故障（探测/写入/分类探测）统一
+        ``ConflictError``（``__cause__`` 保留原异常）；观察到既有行内容事实一致
+        → 复用首次关联。其余 sqlite3 故障（探测/写入/分类探测）统一
         映射为固定 ``ConfigurationError``（reason ``storage_failure``，``__cause__``
         保留原异常），不吞掉、不误分类为不存在/冲突。损坏既有行 fail-closed 为
         ``corrupt_stored_record``。公开错误一律不回显输入/SQLite 正文/路径。
@@ -521,7 +510,7 @@ class SQLiteProductGalleryRepository:
                 outcome = self._classify_register_conflict(conn, asset)
                 if isinstance(outcome, ConflictError):
                     raise outcome from exc
-                # 幂等分支：探测观察到既有行与输入 canonical 一致 → 直接成功。
+                # 复用分支：探测观察到既有行内容事实一致 → 直接成功。
                 return outcome
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -539,11 +528,10 @@ class SQLiteProductGalleryRepository:
           原语，任一步失败整体回滚；返回/错误码/幂等/严格解码语义与原语一致，
           无第二套登记逻辑。
         - 新 ``(product_key, sha256)`` → 同一事务先登记全局事实再登记 Product 关联。
-        - 同 ``(product_key, sha256)`` 且 **canonical 完全一致** → 幂等返回既有行
-          （零写入、不推进时间戳）。
-        - 同身份但任一事实不同 → ``ConflictError``（``media_asset_fact_conflict`` /
-          ``gallery_asset_conflict``），数据库零变化（fail-closed，绝不
-          last-write-wins）。
+        - 同 ``(product_key, sha256)`` 且内容事实一致 → 复用首次关联，保留首次
+          basename/created_by/created_at（零写入、不推进时间戳）。
+        - 同身份但内容事实不同 → ``ConflictError``（``media_asset_fact_conflict``），
+          数据库零变化。
         """
         if not isinstance(asset, ProductGalleryAsset):
             raise _invalid("asset", "invalid_type",
@@ -566,9 +554,9 @@ class SQLiteProductGalleryRepository:
 
         分支顺序固定（错误 reason 确定无歧义）：
 
-        1. 关联已存在 → 严格解码既有行；canonical 完全一致 → 幂等返回既有行；
-           内容事实（image_format/width/height/byte_size）不同 → 事实冲突；
-           其余字段（basename/created_by/created_at）不同 → 关联冲突。
+        1. 关联已存在 → 严格解码既有行；内容事实
+           （image_format/width/height/byte_size）一致则复用首次关联，不一致则
+           事实冲突。上传时产生的 basename/created_by/created_at 不覆盖首次元数据。
         2. 关联不存在但全局事实已存在 → 内容事实逐字段一致才追加关联行复用
            同一份事实；不一致 → 事实冲突（零写入）。
         3. 两者都不存在 → 先登记全局事实，再登记 Product 关联。
@@ -576,11 +564,9 @@ class SQLiteProductGalleryRepository:
         assoc_row = _fetch_association_row(conn, asset.product_key, asset.sha256)
         if assoc_row is not None:
             stored = _load_stored_asset(conn, assoc_row)
-            if stored == asset:
-                return stored
             if _facts_of(stored) != _facts_of(asset):
                 raise _media_fact_conflict()
-            raise _gallery_asset_conflict()
+            return stored
         facts_row = _fetch_facts_row(conn, asset.sha256)
         if facts_row is not None:
             stored_facts = _decode_facts(facts_row)
@@ -601,18 +587,15 @@ class SQLiteProductGalleryRepository:
 
         分支顺序与 ``_register_in_transaction`` 一致；探测查询的 sqlite3 故障
         **向外传播**（由 ``register_locked`` 统一映射为固定 storage_failure），不
-        吞掉、不误分类为不存在/冲突。关联已存在且与输入 canonical 一致（写竞争
-        由先到者完成后观察到）→ 幂等返回既有行；其余按内容事实 / 关联事实差异
-        归因。
+        吞掉、不误分类为不存在/冲突。关联已存在且内容事实一致（写竞争由先到者
+        完成后观察到）→ 复用首次关联；内容事实不同则归因到事实冲突。
         """
         assoc_row = _fetch_association_row(conn, asset.product_key, asset.sha256)
         if assoc_row is not None:
             stored = _load_stored_asset(conn, assoc_row)
-            if stored == asset:
-                return stored
             if _facts_of(stored) != _facts_of(asset):
                 return _media_fact_conflict()
-            return _gallery_asset_conflict()
+            return stored
         facts_row = _fetch_facts_row(conn, asset.sha256)
         if facts_row is not None:
             stored_facts = _decode_facts(facts_row)

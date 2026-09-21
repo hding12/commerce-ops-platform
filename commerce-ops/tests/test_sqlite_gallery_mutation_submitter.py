@@ -643,23 +643,45 @@ def test_mutation_id_occupied_by_other_key_conflicts(
     assert _counts(database) == _one_each()
 
 
-@pytest.mark.parametrize(
-    ("case_id", "request_overrides", "expected_reason"),
-    [
-        ("same_product_width_drift", {"width": 900},
-         "media_asset_fact_conflict"),
-        ("same_product_basename_drift", {"basename": "otro-nombre.jpg"},
-         "gallery_asset_conflict"),
-    ],
-)
-def test_same_product_field_drift_under_new_key_rolls_back_everything(
+def test_new_key_same_product_content_reuses_first_gallery_association(
     database, ledger, gallery, audit,
-    case_id: str, request_overrides: dict[str, object],
-    expected_reason: str,
+) -> None:
+    """用户再次上传同一图片时，新幂等键仍复用素材身份并保留首份元数据。"""
+    clock = _Clock(T0, T1)
+    submitter = _submitter(database, ledger, gallery, audit, clock)
+    first = submitter.submit(_request())
+    duplicate = _request(
+        context=_web_context(idempotency_key="idem-gallery-new",
+                             request_id="req-new"),
+        mutation_id="mm-gallery-0200",
+        basename="same-content-new-name.jpg",
+    )
+
+    result = submitter.submit(duplicate)
+
+    assert result.mutation_id == "mm-gallery-0200"
+    assert result.sha256 == first.sha256
+    assert result.created_at == T1
+    assert result.replayed is False
+    assert clock.calls == 2
+    assert _counts(database) == {
+        "media_mutations": 2,
+        "media_asset_facts": 1,
+        "product_gallery_assets": 1,
+        "audit_events": 2,
+    }
+    stored = gallery.get(PRODUCT_A, _sha_tag(1))
+    assert stored is not None
+    assert stored.basename == "foto-principal.jpg"
+    assert stored.created_by == ACTOR_ALICE
+    assert stored.created_at == T0
+
+
+def test_same_product_content_fact_drift_under_new_key_rolls_back_everything(
+    database, ledger, gallery, audit,
 ) -> None:
     """同 (product_key, sha256) 的新请求（新幂等键/新 mutation）在 Gallery 阶段
-    字段冲突：稳定 ConflictError，且**整个事务回滚**（新 ledger/audit 行不留）。"""
-    del case_id
+    内容事实冲突：稳定 ConflictError，且**整个事务回滚**（新 ledger/audit 行不留）。"""
     clock = _Clock(T0, T1)
     submitter = _submitter(database, ledger, gallery, audit, clock)
     submitter.submit(_request())
@@ -668,12 +690,12 @@ def test_same_product_field_drift_under_new_key_rolls_back_everything(
         context=_web_context(idempotency_key="idem-gallery-new",
                              request_id="req-new"),
         mutation_id="mm-gallery-0200",
-        **request_overrides,
+        width=900,
     )
     with pytest.raises(ConflictError) as exc:
         submitter.submit(drifted)
     assert exc.value.code is ErrorCode.CONFLICT
-    assert exc.value.details == {"reason": expected_reason}
+    assert exc.value.details == {"reason": "media_asset_fact_conflict"}
     assert clock.calls == 2  # 冲突尝试读到一次 clock（resolve miss 后、写入前）
     # 零半状态：四张表仍只有首次提交的单行。
     assert _counts(database) == _one_each()

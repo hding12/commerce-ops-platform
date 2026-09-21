@@ -10,11 +10,10 @@
   主键/外键/trigger 注册正确；数据库 CHECK 拒绝坏 sha/非正整数/空或含控制字符
   token；关联 FK 要求全局事实存在；trigger 拒绝 UPDATE/DELETE。
 - ``register``：新 SHA 先登记全局事实再登记 Product 关联（同事务）；同
-  (product_key, sha256) canonical 完全一致幂等返回既有行（含跨时区同一时刻重放，
-  零写入、不推进时间戳）；同身份任一事实不同 → 稳定 ``ConflictError``
-  （内容事实冲突 ``media_asset_fact_conflict`` / 关联事实漂移
-  ``gallery_asset_conflict``）且零变化；跨 Product 同 SHA 全局事实一致 → 复用同一
-  份事实只追加关联行，不一致 → 事实冲突零写入。
+  (product_key, sha256) 内容事实一致则复用首次关联（保留首次文件名/创建人/时间，
+  零写入、不推进时间戳）；内容事实不同 → 稳定 ``media_asset_fact_conflict`` 且
+  零变化；跨 Product 同 SHA 全局事实一致 → 复用同一份事实只追加关联行，不一致
+  → 事实冲突零写入。
 - ``register_locked``（事务内登记原语，供统一媒体提交器复用；``register`` 在
   独立事务内委托同一原语）：非事务/坏连接稳定拒绝（``not_in_transaction`` /
   field=conn）；外部事务成功且原语不提交连接；显式 ROLLBACK / 外层异常 / 冲突
@@ -777,7 +776,7 @@ def test_same_product_content_fact_conflict_is_zero_change(
     assert repo.list(PRODUCT_KEY) == (item,)
 
 
-def test_same_product_association_fact_conflicts_are_zero_change(
+def test_same_product_association_metadata_reuses_first_row(
     database, repo, db_path,
 ) -> None:
     item = asset()
@@ -787,12 +786,7 @@ def test_same_product_association_fact_conflicts_are_zero_change(
         {"created_by": "bob"},
         {"created_at": T1},
     ):
-        with pytest.raises(ConflictError) as exc:
-            repo.register(asset(**overrides))
-        assert exc.value.code is ErrorCode.CONFLICT
-        assert exc.value.details == {"reason": "gallery_asset_conflict"}
-        _assert_no_echo(exc.value, PRODUCT_KEY, sha_tag(1),
-                        "otro-nombre.jpg", "bob", "2026-02-01T08:00:01")
+        assert repo.register(asset(**overrides)) == item
         assert _count(db_path, "media_asset_facts") == 1
         assert _count(db_path, "product_gallery_assets") == 1
         assert repo.get(PRODUCT_KEY, sha_tag(1)) == item
@@ -1217,20 +1211,14 @@ def test_closed_connection_maps_to_storage_failure(
 def test_conflict_errors_never_echo_dynamic_values(database, repo) -> None:
     item = asset(created_by="内部账号-alice", basename="素材-秘密-1.jpg")
     repo.register(item)
-    for overrides in (
-        {"width": 900},
-        {"basename": "素材-秘密-2.jpg"},
-        {"created_by": "内部账号-bob"},
-    ):
-        with pytest.raises(ConflictError) as exc:
-            repo.register(asset(**overrides))
-        public = json.dumps(exc.value.to_public(), ensure_ascii=False)
-        for leaked in (PRODUCT_KEY, sha_tag(1), "foto-principal.jpg",
-                       "内部账号-alice", "内部账号-bob", "素材-秘密-1.jpg",
-                       "素材-秘密-2.jpg", "alice", _T_ENCODED):
-            assert leaked not in public, f"conflict echoed {leaked!r}"
-        assert exc.value.code is ErrorCode.CONFLICT
-        assert set(exc.value.details) == {"reason"}
+    with pytest.raises(ConflictError) as exc:
+        repo.register(asset(width=900))
+    public = json.dumps(exc.value.to_public(), ensure_ascii=False)
+    for leaked in (PRODUCT_KEY, sha_tag(1), "foto-principal.jpg",
+                   "内部账号-alice", "素材-秘密-1.jpg", "alice", _T_ENCODED):
+        assert leaked not in public, f"conflict echoed {leaked!r}"
+    assert exc.value.code is ErrorCode.CONFLICT
+    assert set(exc.value.details) == {"reason"}
 
 
 def test_storage_and_corrupt_errors_never_echo_paths_or_sqlite_text(
@@ -1460,11 +1448,10 @@ def test_register_locked_single_transaction_idempotent_and_cross_product_reuse(
     assert str(facts["created_at"]) == _T_ENCODED
 
 
-def test_register_locked_conflicts_with_committed_rows_are_zero_change(
+def test_register_locked_reuses_metadata_and_rejects_content_fact_drift(
     database, repo, db_path,
 ) -> None:
-    """与已提交行冲突（同/跨 Product）→ 稳定 ConflictError 且原因与独立 register
-    语义一致；冲突事务整体回滚，基线零变化。"""
+    """事务内入口复用首次关联元数据，内容事实冲突仍回滚且基线零变化。"""
     item = asset()
     repo.register(item)
     conn = database.connect()
@@ -1474,18 +1461,14 @@ def test_register_locked_conflicts_with_committed_rows_are_zero_change(
             with database.transaction(conn):
                 repo.register_locked(conn, asset(width=900))
         assert exc.value.details == {"reason": "media_asset_fact_conflict"}
-        # 同身份关联事实漂移（basename / created_by / created_at）。
+        # 同身份上传元数据变化仍复用首次关联，不覆盖既有行。
         for overrides in (
             {"basename": "otro-nombre.jpg"},
             {"created_by": "bob"},
             {"created_at": T1},
         ):
-            with pytest.raises(ConflictError) as exc:
-                with database.transaction(conn):
-                    repo.register_locked(conn, asset(**overrides))
-            assert exc.value.details == {"reason": "gallery_asset_conflict"}
-            _assert_no_echo(exc.value, PRODUCT_KEY, sha_tag(1),
-                            "otro-nombre.jpg", "bob")
+            with database.transaction(conn):
+                assert repo.register_locked(conn, asset(**overrides)) == item
         # 跨 Product 同 SHA 内容事实不一致 → 事实冲突（关联不存在也不追加）。
         repo.register(asset(product_key=PRODUCT_OTHER, sha256=sha_tag(5),
                             width=1200, basename="foto-5.jpg"))
