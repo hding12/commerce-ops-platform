@@ -490,6 +490,35 @@ def test_style_and_variant_crud() -> None:
     assert [st.style_id for st in s6.proposal.styles] == ["st_1"]
 
 
+def test_create_variant_can_atomically_bind_selected_unused_media() -> None:
+    base = review_session(version=1)
+    created = review_mod.create_variant(
+        base, style_id="st_1", variant_id="va_5", review_name="Rojo / L",
+        media_ids=("m_0003",), at=T1,
+    )
+    variant = created.proposal.styles[0].variants[-1]
+    assert variant.hero_media_ids == ("m_0003",)
+    assert "m_0003" not in created.proposal.unused_media_ids
+
+
+def test_editing_one_name_does_not_block_other_historical_duplicates() -> None:
+    """历史稿可读；编辑边界只拒绝本次新增的冲突。"""
+    duplicate_variant_style = cstyle(
+        style_id="st_1",
+        name_es="Rojo",
+        variants=(
+            cvariant(variant_id="va_1", review_name="M"),
+            cvariant(variant_id="va_2", review_name="M"),
+        ),
+    )
+    duplicate_style = cstyle(style_id="st_2", name_es="Rojo", variants=(cvariant(variant_id="va_3", review_name="L"),))
+    base = review_session(proposal=proposal(styles=(duplicate_variant_style, duplicate_style)), version=1)
+    renamed_variant = review_mod.rename_variant(base, variant_id="va_2", review_name="L", at=T1)
+    assert renamed_variant.proposal.styles[0].variants[1].review_name == "L"
+    renamed_style = review_mod.rename_style(renamed_variant, style_id="st_2", name_es="Azul", at=T1)
+    assert renamed_style.proposal.styles[1].name_es == "Azul"
+
+
 def test_create_rejects_duplicate_ids_and_unknown_parent() -> None:
     base = review_session(version=1)
     with pytest.raises(ConflictError) as exc:

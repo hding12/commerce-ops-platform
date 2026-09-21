@@ -210,6 +210,22 @@ def _normalize_dimension(value: object, *, field: str) -> str:
     return folded
 
 
+def normalize_display_name(value: object, *, field: str = "name") -> str:
+    """Return the deterministic comparison key for a human display name."""
+    if not isinstance(value, str):
+        raise InvalidArgumentError("display name must be a string", field=field,
+                                   details={"reason": "invalid_type"})
+    if _has_control(value):
+        raise InvalidArgumentError("display name must not contain control characters",
+                                   field=field, details={"reason": "control_chars"})
+    normalized = unicodedata.normalize("NFKC", value)
+    normalized = " ".join(normalized.split()).casefold()
+    if not normalized:
+        raise InvalidArgumentError("display name must not be empty", field=field,
+                                   details={"reason": "empty"})
+    return normalized
+
+
 def _clean_explanation_zh(value: object, *, field: str) -> str:
     """中文解释（说明元数据）：允许换行/制表符，拒绝其余控制字符与空文本。"""
     if not isinstance(value, str):
@@ -432,6 +448,7 @@ class Variant:
     variant_id: str
     variant_key: str
     legacy_key: bool
+    name: FormalText | None
     status: ItemStatus
     dimensions: VariantDims
     fields: Mapping[str, FieldValue]
@@ -440,6 +457,7 @@ class Variant:
 
     def __init__(self, variant_id: str, variant_key: str, *,
                  legacy_key: bool = False,
+                 name: str | FormalText | None = None,
                  status: ItemStatus = ItemStatus.ACTIVE,
                  dimensions: VariantDims | None = None,
                  fields: Mapping[str, FieldValue] | None = None,
@@ -461,6 +479,15 @@ class Variant:
             raise InvalidArgumentError("variant status must be an ItemStatus member",
                                        field="status",
                                        details={"reason": "invalid_type"})
+        if name is None:
+            formal_name = None
+        elif isinstance(name, str):
+            formal_name = FormalText(name)
+        elif isinstance(name, FormalText):
+            formal_name = name
+        else:
+            raise InvalidArgumentError("variant name must be es-CL text or None",
+                                       field="name", details={"reason": "invalid_type"})
         resolved_dims = dimensions if dimensions is not None else VariantDims()
         if not isinstance(resolved_dims, VariantDims):
             raise InvalidArgumentError("dimensions must be a VariantDims object",
@@ -480,6 +507,7 @@ class Variant:
         object.__setattr__(self, "variant_id", cleaned_id)
         object.__setattr__(self, "variant_key", cleaned_key)
         object.__setattr__(self, "legacy_key", legacy_key)
+        object.__setattr__(self, "name", formal_name)
         object.__setattr__(self, "status", status)
         object.__setattr__(self, "dimensions", resolved_dims)
         object.__setattr__(self, "fields",
@@ -757,6 +785,7 @@ class Product:
         replacement = Variant(
             variant_item.variant_id, variant_item.variant_key,
             legacy_key=variant_item.legacy_key,
+            name=variant_item.name,
             status=ItemStatus.ARCHIVED, dimensions=variant_item.dimensions,
             fields=variant_item.fields, sku=variant_item.sku,
             detail_media_refs=variant_item.detail_media_refs)
@@ -784,6 +813,7 @@ class Product:
         replacement = Variant(
             variant_item.variant_id, variant_item.variant_key,
             legacy_key=variant_item.legacy_key,
+            name=variant_item.name,
             status=ItemStatus.ACTIVE, dimensions=variant_item.dimensions,
             fields=variant_item.fields, sku=variant_item.sku,
             detail_media_refs=variant_item.detail_media_refs)
@@ -1047,3 +1077,38 @@ def _validate_structure(
             seen_fact_keys.add(f.key)
 
     return tuple(issues)
+
+
+def validate_display_names(product: Product) -> None:
+    """Validate sibling display names at explicit edit/submit boundaries.
+
+    Kept separate from ``Product`` construction so old revisions with historical
+    duplicate names remain readable and media/lifecycle copies stay lossless.
+    """
+    if not isinstance(product, Product):
+        raise InvalidArgumentError("product must be a Product object",
+                                   field="product", details={"reason": "invalid_type"})
+    issues: list[FieldIssue] = []
+    style_names: set[str] = set()
+    for style_index, style in enumerate(product.styles):
+        style_name = normalize_display_name(style.name.value, field="style.name")
+        if style_name in style_names:
+            issues.append(FieldIssue(field=f"styles[{style_index}].name",
+                                     code="duplicate_style_name",
+                                     message="style name must be unique within a product"))
+        else:
+            style_names.add(style_name)
+        variant_names: set[str] = set()
+        for variant_index, variant in enumerate(style.variants):
+            if variant.name is None:
+                continue
+            name_key = normalize_display_name(variant.name.value, field="variant.name")
+            if name_key in variant_names:
+                issues.append(FieldIssue(
+                    field=f"styles[{style_index}].variants[{variant_index}].name",
+                    code="duplicate_variant_name",
+                    message="variant name must be unique within a style"))
+            else:
+                variant_names.add(name_key)
+    if issues:
+        raise ValidationFailedError(issues=issues)

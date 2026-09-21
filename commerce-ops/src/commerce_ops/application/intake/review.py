@@ -49,6 +49,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from commerce_ops.application.contracts.dto import ensure_aware_datetime, utc_now
+from core.v2 import normalize_display_name
 from commerce_ops.application.contracts.errors import (
     ConflictError,
     InvalidArgumentError,
@@ -213,6 +214,27 @@ def _bound_media_ids(styles: tuple[DraftStyle, ...]) -> set[str]:
             bound.update(variant.hero_media_ids)
             bound.update(variant.detail_media_ids)
     return bound
+
+
+def _clean_media_ids(value: object, *, field: str) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise InvalidArgumentError(
+            "media_ids must be a sequence",
+            details={"field": field, "reason": "invalid_type"},
+        )
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        media_id = _clean_id(item, "media_id")
+        if media_id not in seen:
+            seen.add(media_id)
+            cleaned.append(media_id)
+    if not cleaned:
+        raise InvalidArgumentError(
+            "media_ids must not be empty",
+            details={"field": field, "reason": "empty"},
+        )
+    return tuple(cleaned)
 
 
 def _replace_item(items: tuple, index: int, replacement: Any) -> tuple:
@@ -480,6 +502,7 @@ def finish_ai_run_success(
             "proposal ai_run_id must match the completed run",
             details={"field": "proposal", "reason": "ai_run_id_mismatch"},
         )
+    _validate_display_names(proposal.styles)
     running = session.ai_run_audit
     if running is None or running.status is not AiRunAuditStatus.RUNNING:
         raise _invalid_state("running session lost its running audit", reason="invalid_status")
@@ -655,12 +678,45 @@ def _styles_with(session: IntakeSession, styles: tuple[DraftStyle, ...], *, at: 
     return _rebuild(session, at=at, proposal=_copy_proposal(proposal, styles=styles))
 
 
+def _validate_display_names(styles: tuple[DraftStyle, ...]) -> None:
+    """Validate sibling Style/Variant names at every review mutation boundary."""
+    style_names: set[str] = set()
+    for style in styles:
+        style_name = normalize_display_name(style.name_es, field="name_es")
+        if style_name in style_names:
+            raise _conflict("a style with this name already exists", reason="duplicate_style_name")
+        style_names.add(style_name)
+        variant_names: set[str] = set()
+        for variant in style.variants:
+            variant_name = normalize_display_name(variant.review_name, field="review_name")
+            if variant_name in variant_names:
+                raise _conflict("a variant with this name already exists in the style", reason="duplicate_variant_name")
+            variant_names.add(variant_name)
+
+
+def _ensure_style_name_available(
+    styles: tuple[DraftStyle, ...], name: object, *, exclude_style_id: str | None = None
+) -> None:
+    key = normalize_display_name(name, field="name_es")
+    if any(style.style_id != exclude_style_id and normalize_display_name(style.name_es) == key for style in styles):
+        raise _conflict("a style with this name already exists", reason="duplicate_style_name")
+
+
+def _ensure_variant_name_available(
+    style: DraftStyle, name: object, *, exclude_variant_id: str | None = None
+) -> None:
+    key = normalize_display_name(name, field="review_name")
+    if any(variant.variant_id != exclude_variant_id and normalize_display_name(variant.review_name) == key for variant in style.variants):
+        raise _conflict("a variant with this name already exists in the style", reason="duplicate_variant_name")
+
+
 def create_style(session: IntakeSession, *, style_id: object, name_es: object, at: object = None) -> IntakeSession:
     _require_editable(session)
     proposal = _proposal_of(session)
     cleaned_id = _clean_id(style_id, "style_id")
     if any(style.style_id == cleaned_id for style in proposal.styles):
         raise _conflict("a style with this id already exists", reason="duplicate_style_id")
+    _ensure_style_name_available(proposal.styles, name_es)
     new_style = DraftStyle(style_id=cleaned_id, name_es=name_es)
     return _styles_with(session, proposal.styles + (new_style,), at=at)
 
@@ -669,6 +725,7 @@ def rename_style(session: IntakeSession, *, style_id: object, name_es: object, a
     _require_editable(session)
     proposal = _proposal_of(session)
     index, style = _find_style(proposal, _clean_id(style_id, "style_id"))
+    _ensure_style_name_available(proposal.styles, name_es, exclude_style_id=style.style_id)
     return _styles_with(session, _replace_item(proposal.styles, index, _copy_style(style, name_es=name_es)), at=at)
 
 
@@ -696,6 +753,7 @@ def create_variant(
     style_id: object,
     variant_id: object,
     review_name: object,
+    media_ids: object = (),
     at: object = None,
 ) -> IntakeSession:
     _require_editable(session)
@@ -704,15 +762,31 @@ def create_variant(
     cleaned_id = _clean_id(variant_id, "variant_id")
     if cleaned_id in _all_variant_ids(proposal):
         raise _conflict("a variant with this id already exists", reason="duplicate_variant_id")
-    new_variant = DraftVariant(variant_id=cleaned_id, review_name=review_name)
+    _ensure_variant_name_available(style, review_name)
+    selected_media = () if media_ids == () else _clean_media_ids(media_ids, field="media_ids")
+    known_media = _bound_media_ids(proposal.styles) | set(proposal.unused_media_ids)
+    if any(media_id not in known_media for media_id in selected_media):
+        raise _not_found("media is not available in this intake session", reason="media_not_found")
+    new_variant = DraftVariant(
+        variant_id=cleaned_id,
+        review_name=review_name,
+        hero_media_ids=selected_media[:1],
+        detail_media_ids=selected_media[1:],
+    )
     new_style = _copy_style(style, variants=style.variants + (new_variant,))
-    return _styles_with(session, _replace_item(proposal.styles, style_index, new_style), at=at)
+    updated_proposal = _copy_proposal(
+        proposal,
+        styles=_replace_item(proposal.styles, style_index, new_style),
+        unused_media_ids=tuple(media_id for media_id in proposal.unused_media_ids if media_id not in selected_media),
+    )
+    return _rebuild(session, at=at, proposal=updated_proposal)
 
 
 def rename_variant(session: IntakeSession, *, variant_id: object, review_name: object, at: object = None) -> IntakeSession:
     _require_editable(session)
     proposal = _proposal_of(session)
     style_index, variant_index, style, variant = _find_variant(proposal, _clean_id(variant_id, "variant_id"))
+    _ensure_variant_name_available(style, review_name, exclude_variant_id=variant.variant_id)
     new_style = _copy_style(
         style, variants=_replace_item(style.variants, variant_index, _copy_variant(variant, review_name=review_name))
     )
@@ -751,6 +825,7 @@ def move_variant(session: IntakeSession, *, variant_id: object, to_style_id: obj
         raise InvalidArgumentError(
             "variant already belongs to the target style", details={"reason": "same_style"}
         )
+    _ensure_variant_name_available(target_style, variant.review_name)
     styles = list(proposal.styles)
     styles[source_style_index] = _copy_style(
         source_style, variants=source_style.variants[:variant_index] + source_style.variants[variant_index + 1 :]
@@ -832,24 +907,7 @@ def append_media_to_variant(
     """
     _require_editable(session)
     binding_role = _binding_role(role)
-    if isinstance(media_ids, (str, bytes)) or not isinstance(media_ids, (list, tuple)):
-        raise InvalidArgumentError(
-            "media_ids must be a sequence",
-            details={"field": "media_ids", "reason": "invalid_type"},
-        )
-    cleaned_ids: list[str] = []
-    seen: set[str] = set()
-    for item in media_ids:
-        media = _clean_id(item, "media_id")
-        if media in seen:
-            continue
-        seen.add(media)
-        cleaned_ids.append(media)
-    if not cleaned_ids:
-        raise InvalidArgumentError(
-            "media_ids must not be empty",
-            details={"field": "media_ids", "reason": "empty"},
-        )
+    cleaned_ids = _clean_media_ids(media_ids, field="media_ids")
     style_index, variant_index, style, variant = _find_variant(
         _proposal_of(session), _clean_id(variant_id, "variant_id")
     )
@@ -1145,6 +1203,7 @@ def split_variant(
     if new_id in _all_variant_ids(proposal):
         raise _conflict("a variant with this id already exists", reason="duplicate_variant_id")
     style_index, _, style, variant = _find_variant(proposal, source_id)
+    _ensure_variant_name_available(style, new_review_name)
 
     hero_moves = _moved_media(move_hero_media, variant.hero_media_ids, "move_hero_media")
     detail_moves = _moved_media(move_detail_media, variant.detail_media_ids, "move_detail_media")

@@ -207,6 +207,7 @@ _ACTION_SPECS: Mapping[ReviewAction, Mapping[str, tuple[bool, str]]] = {
         "style_id": (True, _STR),
         "variant_id": (True, _STR),
         "review_name": (True, _STR),
+        "media_ids": (False, _STR_LIST),
     },
     ReviewAction.RENAME_VARIANT: {"variant_id": (True, _STR), "review_name": (True, _STR)},
     ReviewAction.DELETE_VARIANT: {"variant_id": (True, _STR)},

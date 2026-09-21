@@ -218,6 +218,7 @@ class _InventoryWorkspaceSkuOverlay:
                     variant.variant_id,
                     variant.variant_key,
                     legacy_key=variant.legacy_key,
+                    name=variant.name,
                     status=variant.status,
                     dimensions=variant.dimensions,
                     fields=variant.fields,

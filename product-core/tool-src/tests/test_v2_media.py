@@ -82,6 +82,15 @@ def variant(variant_id: str, variant_key: str,
                    detail_media_refs=media)
 
 
+def test_media_mutation_preserves_variant_name() -> None:
+    value = product((style("s-1", DEFAULT_KEY, "Base", variants=(
+        Variant("v-1", DEFAULT_KEY, name="Rojo principal"),
+    )),))
+    updated = set_variant_detail_media(value, "v-1", (ref(1),))
+    assert updated.styles[0].variants[0].name is not None
+    assert updated.styles[0].variants[0].name.value == "Rojo principal"
+
+
 def style(style_id: str, style_key: str, name: str,
           status: ItemStatus = ItemStatus.ACTIVE,
           variants: tuple[Variant, ...] = ()) -> Style:

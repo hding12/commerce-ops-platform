@@ -473,6 +473,7 @@ class MediaWorkspaceVariantView:
     dimensions: tuple[tuple[str, str], ...]
     internal_sku: str | None
     detail_media: tuple[MediaWorkspaceMediaView, ...]
+    name: str | None
 
     def __init__(
         self,
@@ -483,6 +484,7 @@ class MediaWorkspaceVariantView:
         dimensions: object = None,
         internal_sku: object = None,
         detail_media: object = (),
+        name: object = None,
     ) -> None:
         object.__setattr__(
             self, "variant_id",
@@ -512,6 +514,9 @@ class MediaWorkspaceVariantView:
         object.__setattr__(self, "dimensions", tuple(pairs))
         object.__setattr__(
             self, "internal_sku", _require_optional_sku(internal_sku))
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise _invalid("name", _REASON_VIEW_INVALID, "name must be a non-empty string")
+        object.__setattr__(self, "name", name.strip() if isinstance(name, str) else None)
         if not isinstance(detail_media, Sequence) \
                 or isinstance(detail_media, (str, bytes)):
             raise _invalid("detail_media", _REASON_VIEW_INVALID,
@@ -529,7 +534,7 @@ class MediaWorkspaceVariantView:
 
     def to_public(self) -> dict[str, Any]:
         """入口可安全消费的公开投影（JSON 安全标量；dimensions 只含非空项）。"""
-        return {
+        result = {
             "variant_id": self.variant_id,
             "variant_key": self.variant_key,
             "status": self.status,
@@ -537,6 +542,9 @@ class MediaWorkspaceVariantView:
             "internal_sku": self.internal_sku,
             "detail_media": [item.to_public() for item in self.detail_media],
         }
+        if self.name is not None:
+            result["name"] = self.name
+        return result
 
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
@@ -950,6 +958,7 @@ class MediaWorkspaceQueryService:
                     dims,
                     sku,
                     media_views,
+                    variant_name,
                 ) = _decode_variant(variant)
                 if variant_id in seen_variant_ids:
                     raise _state("variant_ids", _REASON_DUPLICATE_VARIANT_ID,
@@ -965,6 +974,7 @@ class MediaWorkspaceQueryService:
                     dimensions=dict(_dimension_pairs(dims)),
                     internal_sku=sku,
                     detail_media=media_views,
+                    name=variant_name,
                 ))
             style_views.append(MediaWorkspaceStyleView(
                 style_id=style_id,
@@ -1006,10 +1016,10 @@ def _decode_style_identity(
 def _decode_variant(
     variant: Variant,
 ) -> tuple[str, str, ItemStatus, VariantDims, str | None,
-          tuple[MediaWorkspaceMediaView, ...]]:
+          tuple[MediaWorkspaceMediaView, ...], str | None]:
     """Variant 稳定身份与媒体解码（违约 fail-closed）。
 
-    返回 (variant_id, variant_key, status, dims, internal_sku, media views)；
+    返回 (variant_id, variant_key, status, dims, internal_sku, media views, name)；
     只读解引用，不复制详情图 mutation 逻辑。
     """
     variant_id = getattr(variant, "variant_id", None)
@@ -1018,6 +1028,7 @@ def _decode_variant(
     dims = getattr(variant, "dimensions", None)
     sku = getattr(variant, "sku", None)
     refs = getattr(variant, "detail_media_refs", None)
+    name = getattr(variant, "name", None)
     if not isinstance(variant_id, str) or not variant_id.strip() \
             or not isinstance(variant_key, str) or not variant_key.strip():
         raise _state("variants", _REASON_INVALID_STRUCTURE, _MSG_STRUCTURE)
@@ -1042,8 +1053,13 @@ def _decode_variant(
             sha256=ref.sha256,
             filename=ref.filename,
         ))
+    if name is not None:
+        name = getattr(name, "value", None)
+        if not isinstance(name, str) or not name.strip():
+            raise _state("variants", _REASON_INVALID_STRUCTURE, _MSG_STRUCTURE)
+        name = name.strip()
     return (variant_id, variant_key, variant_status, dims, internal_sku,
-            tuple(media_views))
+            tuple(media_views), name)
 
 
 def _dimension_pairs(dims: VariantDims) -> tuple[tuple[str, str], ...]:

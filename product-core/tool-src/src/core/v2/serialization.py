@@ -66,7 +66,7 @@ _FIELD_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _STYLE_KEYS: Final[tuple[str, ...]] = ("style_id", "style_key", "name",
                                        "status", "fields", "variants")
 _VARIANT_KEYS: Final[tuple[str, ...]] = (
-    "variant_id", "variant_key", "legacy_key", "status", "dimensions", "sku",
+    "variant_id", "variant_key", "legacy_key", "name", "status", "dimensions", "sku",
     "fields", "detail_media_refs")
 _DIMS_KEYS: Final[tuple[str, ...]] = ("color", "size")
 _SKU_KEYS: Final[tuple[str, ...]] = ("internal_sku", "basis")
@@ -136,7 +136,7 @@ def fact_to_dict(value: SupplementalFact) -> dict[str, object]:
 
 
 def variant_to_dict(value: Variant) -> dict[str, object]:
-    return {
+    result: dict[str, object] = {
         "variant_id": value.variant_id,
         "variant_key": value.variant_key,
         "legacy_key": value.legacy_key,
@@ -148,6 +148,11 @@ def variant_to_dict(value: Variant) -> dict[str, object]:
         "detail_media_refs": [media_ref_to_dict(ref)
                               for ref in value.detail_media_refs],
     }
+    if value.name is not None:
+        result["name"] = formal_text_to_dict(value.name)
+    else:
+        result.pop("name", None)
+    return result
 
 
 def style_to_dict(value: Style) -> dict[str, object]:
@@ -342,7 +347,15 @@ def _parse_media_refs(node: object, path: str) -> tuple[MediaRef, ...]:
 
 
 def _parse_variant(node: object, path: str) -> Variant:
-    obj = _require_exact_keys(node, _VARIANT_KEYS, path)
+    if not isinstance(node, dict):
+        _fail(path, "invalid_type", "expected a JSON object")
+    allowed = tuple(key for key in _VARIANT_KEYS if key != "name")
+    if "name" in node:
+        obj = _require_exact_keys(node, _VARIANT_KEYS, path)
+        name = _parse_formal_text(obj["name"], f"{path}.name")
+    else:
+        obj = _require_exact_keys(node, allowed, path)
+        name = None
     legacy_key = _parse_bool(obj["legacy_key"], f"{path}.legacy_key")
     status = _parse_enum(obj["status"], f"{path}.status", _ITEM_STATUSES)
     dims = _parse_dims(obj["dimensions"], f"{path}.dimensions")
@@ -355,6 +368,7 @@ def _parse_variant(node: object, path: str) -> Variant:
             variant_id=obj["variant_id"],
             variant_key=obj["variant_key"],
             legacy_key=legacy_key,
+            name=name,
             status=status,
             dimensions=dims,
             fields=fields,

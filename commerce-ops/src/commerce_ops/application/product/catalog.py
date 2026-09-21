@@ -283,10 +283,15 @@ class CatalogVariantView:
     size: str | None
     media_count: int
     thumbnail_sha256: str | None
+    name: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "variant_id", clean_required_token(self.variant_id, field="variant_id"))
         object.__setattr__(self, "variant_key", clean_required_token(self.variant_key, field="variant_key"))
+        if self.name is not None:
+            if not isinstance(self.name, str) or not self.name.strip():
+                raise _invalid("name", _REASON_VIEW_INVALID, "name must be a non-empty string or None")
+            object.__setattr__(self, "name", self.name.strip())
         object.__setattr__(
             self,
             "status",
@@ -308,6 +313,7 @@ class CatalogVariantView:
         return {
             "variant_id": self.variant_id,
             "variant_key": self.variant_key,
+            "name": self.name,
             "status": self.status,
             "color": self.color,
             "size": self.size,
@@ -799,6 +805,7 @@ def _build_variant(variant: object) -> CatalogVariantView:
     return CatalogVariantView(
         variant_id=variant.variant_id,
         variant_key=variant.variant_key,
+        name=(variant.name.value if variant.name is not None else None),
         status=variant.status.value,
         color=dims.color,
         size=dims.size,

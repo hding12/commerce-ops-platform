@@ -78,6 +78,8 @@ from .models import (
     SupplementalFact,
     Variant,
     VariantDims,
+    normalize_display_name,
+    validate_display_names,
 )
 from .serialization import (
     product_from_dict,
@@ -112,7 +114,7 @@ __all__ = [
     # 领域模型
     "DEFAULT_KEY", "PRODUCT_STATUS_TRANSITIONS", "MediaRef", "Product",
     "SkuBasis", "SkuRef", "Style", "SupplementalFact", "Variant",
-    "VariantDims",
+    "VariantDims", "normalize_display_name", "validate_display_names",
     # S2-01B1 结构化值对象与 canonical 助手
     "DecimalValue", "DurationValue", "EnumValue", "IdentifierValue",
     "MeasurementValue", "MultiEnumValue", "RangeValue",

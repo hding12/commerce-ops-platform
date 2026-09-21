@@ -206,6 +206,7 @@ def _variant_view(variant: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "variant_id": variant["variant_id"],
         "variant_key": variant["variant_key"],
+        "name": variant.get("name"),
         "status": variant["status"],
         "status_label": _status_label(variant["status"], ITEM_STATUS_ZH),
         "dimensions_label": " · ".join(dimensions) if dimensions else "默认",

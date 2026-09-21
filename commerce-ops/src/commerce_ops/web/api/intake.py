@@ -322,8 +322,8 @@ _REVIEW_SPECIAL_ACTIONS: dict[ReviewAction, frozenset[str]] = {
     ReviewAction.SWITCH_PRODUCT_TYPE: frozenset({"product_type_key"}),
     # 只收 name_es；style_id 由 (actor, Idempotency-Key) 确定性派生。
     ReviewAction.CREATE_STYLE: frozenset({"name_es"}),
-    # 只收现有 style_id + review_name；variant_id 确定性派生。
-    ReviewAction.CREATE_VARIANT: frozenset({"style_id", "review_name"}),
+    # 只收现有 style_id + review_name + 可选媒体；variant_id 确定性派生。
+    ReviewAction.CREATE_VARIANT: frozenset({"style_id", "review_name", "media_ids"}),
     # 只收现有 variant_id + new_review_name + 可选媒体列表；new_variant_id 派生。
     ReviewAction.SPLIT_VARIANT: frozenset(
         {"variant_id", "new_review_name", "move_hero_media", "move_detail_media"}
@@ -354,6 +354,14 @@ def _require_string(value: object, field: str) -> str:
     if isinstance(value, bool) or not isinstance(value, str):
         raise _invalid(field, _REASON_INVALID_TYPE, f"{field} must be a string")
     return value
+
+
+def _require_string_list(value: object, field: str) -> list[str]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, list):
+        raise _invalid(field, _REASON_INVALID_TYPE, f"{field} must be a string array")
+    if any(not isinstance(item, str) or isinstance(item, bool) for item in value):
+        raise _invalid(field, _REASON_INVALID_TYPE, f"{field} must be a string array")
+    return list(value)
 
 
 def _build_review_params(
@@ -405,11 +413,14 @@ def _build_review_params(
         }
 
     if action is ReviewAction.CREATE_VARIANT:
-        return {
+        result = {
             "style_id": _require_string(raw["style_id"], "style_id"),
             "variant_id": derive_intake_token(_DERIVE_VARIANT, actor=actor, idempotency_key=idempotency_key),
             "review_name": _require_string(raw["review_name"], "review_name"),
         }
+        if "media_ids" in raw:
+            result["media_ids"] = _require_string_list(raw["media_ids"], "media_ids")
+        return result
 
     # SPLIT_VARIANT
     params_out: dict[str, Any] = {

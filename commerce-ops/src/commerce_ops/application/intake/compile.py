@@ -86,7 +86,7 @@ from core.product_types.validator import (
     ProductMediaEvidence,
     ProductValidator,
 )
-from core.v2 import DEFAULT_KEY, Product, product_from_dict
+from core.v2 import DEFAULT_KEY, Product, product_from_dict, validate_display_names
 from core.v2.errors import (
     InvalidArgumentError as CoreInvalidArgumentError,
     ValidationFailedError as CoreValidationFailedError,
@@ -1107,6 +1107,7 @@ def _build_product_document(
                 "variant_id": variant_row.variant_id,
                 "variant_key": variant_row.variant_key,
                 "legacy_key": False,
+                "name": {"locale": "es-CL", "value": variant.review_name},
                 "status": "active",
                 "dimensions": {"color": color_doc, "size": size_doc},
                 "sku": None,
@@ -1138,7 +1139,9 @@ def _build_product_document(
 def _parse_product(document: Mapping[str, object]) -> Product:
     """product-core 公开严格 parser；任何解析失败 fail-closed（稳定 issue）。"""
     try:
-        return product_from_dict(document)
+        product = product_from_dict(document)
+        validate_display_names(product)
+        return product
     except CoreValidationFailedError as exc:
         raise InvalidArgumentError(
             "the compiled product document is invalid",

@@ -226,6 +226,23 @@ def test_product_identity_and_legacy_roundtrip() -> None:
     assert d2["styles"][0]["variants"][0]["legacy_key"] is False
 
 
+def test_variant_name_is_optional_and_old_json_roundtrips_byte_for_byte() -> None:
+    old_json = product_to_json(legacy_product())
+    restored = product_from_json(old_json)
+    assert product_to_json(restored) == old_json
+
+    named = Variant(variant_id="v-named", variant_key=DEFAULT_KEY, name="Tallaje regular")
+    named_product = Product(
+        product_id="p-named", product_key="named", product_type_key="apparel",
+        adapter_version="1", name="Producto", styles=(Style(
+            style_id="s-named", style_key=DEFAULT_KEY, name="Base", variants=(named,)
+        ),),
+    )
+    assert product_to_dict(named_product)["styles"][0]["variants"][0]["name"] == {
+        "locale": "es-CL", "value": "Tallaje regular"
+    }
+
+
 def test_canonical_preserves_hierarchy_states_and_refs() -> None:
     d = product_to_dict(rich_product())
     assert d["fields"]["marca"] == {"state": "value",
