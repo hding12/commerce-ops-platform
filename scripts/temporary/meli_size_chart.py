@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""按类目查尺码表必填列，并为 jingjing-mlc 的 camisola-mujer 建表取 ID。"""
+"""按类目查尺码表必填列，并为 jingjing-mlc 的服装商品创建单行或多行 size grid。"""
 
 import argparse
 import json
@@ -169,7 +169,176 @@ def inspect_category(workspace, store, category_id, template_args):
         print("可选测量列：" + (", ".join(optional_measures) or "无"))
 
 
-def chart_body(workspace, store, name, measure_type, chest_from, chest_to):
+def _normalized_cm(value, row_number, field_name, required=True):
+    if value is None:
+        if required:
+            raise RuntimeError(f"第 {row_number} 行缺少 {field_name}")
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RuntimeError(f"第 {row_number} 行 {field_name} 必须是数字")
+    value = float(value)
+    if not math.isfinite(value) or not 0 < value < 1000:
+        raise RuntimeError(f"第 {row_number} 行 {field_name} 必须是 0 到 1000 之间的 cm 数值")
+    return value
+
+
+def normalize_rows(raw_rows):
+    if not isinstance(raw_rows, list) or not raw_rows:
+        raise RuntimeError("rows 必须是非空数组")
+    result = []
+    seen_sizes = set()
+    for row_number, raw in enumerate(raw_rows, start=1):
+        if not isinstance(raw, dict):
+            raise RuntimeError(f"第 {row_number} 行必须是对象")
+        size = raw.get("size")
+        if not isinstance(size, str) or not size.strip():
+            raise RuntimeError(f"第 {row_number} 行缺少非空 size")
+        size = size.strip()
+        size_key = size.casefold()
+        if size_key in seen_sizes:
+            raise RuntimeError(f"rows 中存在重复尺码：{size}")
+        seen_sizes.add(size_key)
+
+        chest_from = _normalized_cm(raw.get("chest_from_cm"), row_number, "chest_from_cm")
+        chest_to = _normalized_cm(raw.get("chest_to_cm"), row_number, "chest_to_cm", required=False)
+        if chest_to is not None and chest_to < chest_from:
+            raise RuntimeError(f"第 {row_number} 行 chest_to_cm 不能小于 chest_from_cm")
+
+        filtrable_sizes = raw.get("filtrable_sizes")
+        if filtrable_sizes is not None:
+            if not isinstance(filtrable_sizes, list) or not filtrable_sizes:
+                raise RuntimeError(f"第 {row_number} 行 filtrable_sizes 必须是非空数组")
+            cleaned_filters = []
+            seen_filters = set()
+            for value in filtrable_sizes:
+                if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+                    raise RuntimeError(f"第 {row_number} 行 filtrable_sizes 含无效值")
+                value = str(value).strip()
+                if not value:
+                    raise RuntimeError(f"第 {row_number} 行 filtrable_sizes 含空值")
+                value_key = value.casefold()
+                if value_key in seen_filters:
+                    raise RuntimeError(f"第 {row_number} 行 filtrable_sizes 含重复值：{value}")
+                seen_filters.add(value_key)
+                cleaned_filters.append(value)
+            filtrable_sizes = cleaned_filters
+
+        result.append({
+            "size": size,
+            "filtrable_sizes": filtrable_sizes,
+            "chest_from_cm": chest_from,
+            "chest_to_cm": chest_to,
+        })
+    return result
+
+
+def load_rows_file(path):
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"无法读取 rows 文件：{path}") from exc
+    if not isinstance(document, dict) or "rows" not in document:
+        raise RuntimeError("rows 文件必须是包含 rows 数组的 JSON 对象")
+    return normalize_rows(document["rows"])
+
+
+def _official_filter_values(field):
+    values = field.get("values") if isinstance(field, dict) else None
+    if not isinstance(values, list) or not values:
+        raise RuntimeError("官方 FILTRABLE_SIZE 未返回可用枚举值")
+    lookup = {}
+    for value in values:
+        if not isinstance(value, dict) or value.get("id") is None:
+            continue
+        name = str(value.get("name", "")).strip()
+        if not name:
+            continue
+        official = {"id": str(value["id"]), "name": name}
+        lookup.setdefault(name.casefold(), official)
+        lookup.setdefault(str(value["id"]).casefold(), official)
+    if not lookup:
+        raise RuntimeError("官方 FILTRABLE_SIZE 枚举值缺少可用 ID/name")
+    return lookup
+
+
+def resolve_filter_values(size, requested, field):
+    lookup = _official_filter_values(field)
+    if requested is None:
+        if size.casefold() in lookup:
+            requested = [size]
+        else:
+            requested = [part.strip() for part in size.split("-")]
+            if len(requested) < 2 or any(not part for part in requested):
+                raise RuntimeError(
+                    f"官方 FILTRABLE_SIZE 不支持 {size}；请在 rows 文件中显式填写 filtrable_sizes"
+                )
+    if len(requested) > 1 and not tagged(field, "multivalued"):
+        raise RuntimeError("官方 FILTRABLE_SIZE 不支持同一行多值（缺少 multivalued）")
+
+    result = []
+    seen_ids = set()
+    for requested_value in requested:
+        official = lookup.get(str(requested_value).casefold())
+        if not official:
+            raise RuntimeError(
+                f"官方 FILTRABLE_SIZE 不支持 {requested_value}（SIZE={size}）"
+            )
+        if official["id"] in seen_ids:
+            raise RuntimeError(f"SIZE={size} 的 FILTRABLE_SIZE 含重复官方值：{requested_value}")
+        seen_ids.add(official["id"])
+        result.append(official)
+    return result
+
+
+def _measure_attribute(attribute_id, number):
+    amount = int(number) if number.is_integer() else number
+    return {"id": attribute_id, "values": [
+        {"name": f"{amount} cm", "struct": {"number": amount, "unit": "cm"}}
+    ]}
+
+
+def build_chart_rows(rows, fields, measure_type):
+    measure_from_id, measure_to_id = (
+        ("CHEST_CIRCUMFERENCE_FROM", "CHEST_CIRCUMFERENCE_TO")
+        if measure_type == "BODY_MEASURE"
+        else ("GARMENT_CHEST_WIDTH_FROM", "GARMENT_CHEST_WIDTH_TO")
+    )
+    if "SIZE" not in fields or "FILTRABLE_SIZE" not in fields:
+        raise RuntimeError("官方尺码表规格缺少 SIZE 或 FILTRABLE_SIZE")
+    if measure_from_id not in fields:
+        raise RuntimeError(f"官方规格缺少 {measure_from_id}")
+
+    result = []
+    for row in rows:
+        row_attributes = [
+            {"id": "SIZE", "values": [{"name": row["size"]}]},
+            {
+                "id": "FILTRABLE_SIZE",
+                "values": resolve_filter_values(
+                    row["size"], row.get("filtrable_sizes"), fields["FILTRABLE_SIZE"]
+                ),
+            },
+            _measure_attribute(measure_from_id, row["chest_from_cm"]),
+        ]
+        if row["chest_to_cm"] is not None:
+            if measure_to_id not in fields:
+                raise RuntimeError(f"官方规格不支持范围上限 {measure_to_id}")
+            row_attributes.append(_measure_attribute(measure_to_id, row["chest_to_cm"]))
+        result.append({"attributes": row_attributes})
+    return result
+
+
+def chart_body(workspace, store, name, measure_type, chest_from=None, chest_to=None, rows=None):
+    if rows is None:
+        if chest_from is None:
+            raise RuntimeError("建表需要至少一个尺码行")
+        rows = normalize_rows([{
+            "size": SIZE,
+            "chest_from_cm": chest_from,
+            "chest_to_cm": chest_to,
+        }])
+    else:
+        rows = normalize_rows(rows)
     category = api(meli_get, f"/categories/{CATEGORY}", workspace, store)
     if category.get("settings", {}).get("catalog_domain") != DOMAIN:
         raise RuntimeError("类目 domain 已变化，请重新核对脚本")
@@ -188,7 +357,7 @@ def chart_body(workspace, store, name, measure_type, chest_from, chest_to):
             tagged(field, tag) for tag in ("grid_filter", "fixed", other_measure_type)
         )
     }
-    measure_from_id, measure_to_id = (
+    measure_from_id, _ = (
         ("CHEST_CIRCUMFERENCE_FROM", "CHEST_CIRCUMFERENCE_TO")
         if measure_type == "BODY_MEASURE"
         else ("GARMENT_CHEST_WIDTH_FROM", "GARMENT_CHEST_WIDTH_TO")
@@ -196,32 +365,13 @@ def chart_body(workspace, store, name, measure_type, chest_from, chest_to):
     expected = {"SIZE", "FILTRABLE_SIZE", measure_from_id}
     if required != expected:
         raise RuntimeError(f"官方尺码行必填列已变化：{', '.join(sorted(required))}")
-    filter_size = next((value for value in fields["FILTRABLE_SIZE"]["values"]
-                        if value.get("name") == SIZE), None)
-    if not filter_size:
-        raise RuntimeError(f"官方 FILTRABLE_SIZE 不支持 {SIZE}")
-    def measure(aid, number):
-        amount = int(number) if number.is_integer() else number
-        return {"id": aid, "values": [
-            {"name": f"{amount} cm", "struct": {"number": amount, "unit": "cm"}}
-        ]}
-
-    row_attributes = [
-        {"id": "SIZE", "values": [{"name": SIZE}]},
-        {"id": "FILTRABLE_SIZE", "values": [{"id": str(filter_size["id"]), "name": SIZE}]},
-        measure(measure_from_id, chest_from),
-    ]
-    if chest_to is not None:
-        if measure_to_id not in fields:
-            raise RuntimeError(f"官方规格不支持范围上限 {measure_to_id}")
-        row_attributes.append(measure(measure_to_id, chest_to))
     return {
         "names": {SITE: name}, "domain_id": "T_SHIRTS", "site_id": SITE,
         "type": "SPECIFIC", "measure_type": measure_type,
         "main_attribute": {"attributes": [{"site_id": SITE, "id": "SIZE"}]},
         "attributes": [{"id": "BRAND", "values": [brand]},
                        {"id": "GENDER", "values": [gender]}],
-        "rows": [{"attributes": row_attributes}],
+        "rows": build_chart_rows(rows, fields, measure_type),
     }
 
 
@@ -336,6 +486,8 @@ def main():
     parser.add_argument("--chest-to-cm", type=float, help="胸围或衣服胸宽范围上限，单位 cm")
     parser.add_argument("--chest-width-cm", type=float,
                         help="兼容参数：单个衣服胸宽，等同 CLOTHING_MEASURE 的 --chest-from-cm")
+    parser.add_argument("--rows-file", type=Path, metavar="JSON",
+                        help="多尺码 rows JSON 文件；每行包含 size 和胸宽测量")
     parser.add_argument("--refresh-token", action="store_true", help="刷新本地 token；单独使用时只刷新")
     parser.add_argument("--apply", action="store_true", help="真正创建尺码表；不加则预览请求")
     args = parser.parse_args()
@@ -347,15 +499,16 @@ def main():
             api(_refresh_token, workspace, args.store)
             print("本地 token 已刷新，凭证未输出。")
         if args.inspect_category:
-            if any(value is not None for value in
-                   (args.chest_width_cm, args.chest_from_cm, args.chest_to_cm)) or args.apply:
+            if args.rows_file is not None or any(value is not None for value in
+                                                 (args.chest_width_cm, args.chest_from_cm,
+                                                  args.chest_to_cm)) or args.apply:
                 raise RuntimeError("品类检查不能与建表参数同时使用")
             inspect_category(workspace, args.store, args.inspect_category, args.template)
             return 0
         if args.list_grids or args.grid_id:
-            if args.template or args.apply or any(value is not None for value in
-                                                  (args.chest_width_cm, args.chest_from_cm,
-                                                   args.chest_to_cm)):
+            if args.template or args.rows_file is not None or args.apply or any(
+                    value is not None for value in
+                    (args.chest_width_cm, args.chest_from_cm, args.chest_to_cm)):
                 raise RuntimeError("尺码表查询不能与检查模板或建表参数同时使用")
             if args.list_grids:
                 list_grids(workspace, args.store)
@@ -367,26 +520,35 @@ def main():
             return 0
         if args.template:
             raise RuntimeError("--template 仅用于 --inspect-category")
-        chest_from = args.chest_from_cm
-        if args.chest_width_cm is not None:
-            if args.measure_type != "CLOTHING_MEASURE":
-                raise RuntimeError("--chest-width-cm 仅适用于 CLOTHING_MEASURE")
-            if chest_from is not None:
-                raise RuntimeError("--chest-width-cm 与 --chest-from-cm 不能同时使用")
-            chest_from = args.chest_width_cm
-        if chest_from is None:
-            if args.refresh_token and not args.apply:
-                return 0
-            raise RuntimeError("建表需要 --chest-from-cm；单值衣服胸宽也可用 --chest-width-cm")
-        for label, value in (("下限", chest_from), ("上限", args.chest_to_cm)):
-            if value is not None and (not math.isfinite(value) or not 0 < value < 1000):
-                raise RuntimeError(f"胸部测量{label}必须是 0 到 1000 之间的 cm 数值")
-        if args.chest_to_cm is not None and args.chest_to_cm < chest_from:
-            raise RuntimeError("--chest-to-cm 不能小于 --chest-from-cm")
+        legacy_measure_args = (args.chest_width_cm, args.chest_from_cm, args.chest_to_cm)
+        if args.rows_file is not None:
+            if any(value is not None for value in legacy_measure_args):
+                raise RuntimeError("--rows-file 不能与胸宽参数同时使用")
+            rows = load_rows_file(args.rows_file.expanduser())
+            chest_from = chest_to = None
+        else:
+            chest_from = args.chest_from_cm
+            if args.chest_width_cm is not None:
+                if args.measure_type != "CLOTHING_MEASURE":
+                    raise RuntimeError("--chest-width-cm 仅适用于 CLOTHING_MEASURE")
+                if chest_from is not None:
+                    raise RuntimeError("--chest-width-cm 与 --chest-from-cm 不能同时使用")
+                chest_from = args.chest_width_cm
+            if chest_from is None:
+                if args.refresh_token and not args.apply:
+                    return 0
+                raise RuntimeError("建表需要 --rows-file、--chest-from-cm 或 --chest-width-cm")
+            rows = normalize_rows([{
+                "size": SIZE,
+                "chest_from_cm": chest_from,
+                "chest_to_cm": args.chest_to_cm,
+            }])
+            chest_to = args.chest_to_cm
         if not 1 <= len(args.name) <= 60 or not all(c.isalnum() or c == " " for c in args.name):
             raise RuntimeError("尺码表名称格式无效（最多 60 个字母、数字或空格）")
         body = chart_body(
-            workspace, args.store, args.name, args.measure_type, chest_from, args.chest_to_cm,
+            workspace, args.store, args.name, args.measure_type,
+            chest_from, chest_to, rows,
         )
         print("建表请求：" + json.dumps(body, ensure_ascii=False))
         if not args.apply:
@@ -402,15 +564,33 @@ def main():
             raise RuntimeError("建表返回的 ID 无效；请先搜索平台，勿直接重试")
         print(f"SIZE_GRID_ID={chart_id}")
         chart = api(meli_get, f"/catalog/charts/{chart_id}", workspace, args.store)
-        matches = [row for row in chart.get("rows", []) if any(
-            attr.get("id") == "SIZE" and any(value.get("name") == SIZE for value in attr.get("values", []))
-            for attr in row.get("attributes", []))]
-        if len(matches) != 1:
-            raise RuntimeError("已建表，但行 ID 校验失败；请人工查询该表，不要重建")
-        row_id = normalized_row_id(chart_id, matches[0].get("id", ""))
-        if row_id is None:
-            raise RuntimeError("已建表，但行 ID 格式无效；请人工查询该表，不要重建")
-        print(f"SIZE_GRID_ROW_ID={row_id}")
+        chart_rows = chart.get("rows", []) if isinstance(chart, dict) else []
+        row_ids = []
+        for row_spec in rows:
+            matches = [row for row in chart_rows if isinstance(row, dict) and any(
+                attr.get("id") == "SIZE" and any(
+                    value.get("name") == row_spec["size"]
+                    for value in attr.get("values", [])
+                    if isinstance(value, dict)
+                )
+                for attr in row.get("attributes", [])
+                if isinstance(attr, dict)
+            )]
+            if len(matches) != 1:
+                raise RuntimeError(
+                    f"已建表，但尺码 {row_spec['size']} 的行 ID 校验失败；请人工查询该表，不要重建"
+                )
+            row_id = normalized_row_id(chart_id, matches[0].get("id", ""))
+            if row_id is None:
+                raise RuntimeError(
+                    f"已建表，但尺码 {row_spec['size']} 的行 ID 格式无效；请人工查询该表，不要重建"
+                )
+            row_ids.append((row_spec["size"], row_id))
+        if len(row_ids) == 1:
+            print(f"SIZE_GRID_ROW_ID={row_ids[0][1]}")
+        else:
+            for size, row_id in row_ids:
+                print(f"SIZE_GRID_ROW_ID size={size} row={row_id}")
         return 0
     except RuntimeError as exc:
         print(f"已停止：{exc}", file=sys.stderr)
