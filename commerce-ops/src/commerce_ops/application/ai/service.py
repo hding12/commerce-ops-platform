@@ -110,7 +110,7 @@ class AiService:
         *,
         provider: object,
         validator: OutputValidator | None = None,
-        output_normalizer: Callable[[dict[str, Any], object], tuple[dict[str, Any], tuple[FieldIssue, ...]]] | None = None,
+        output_normalizer: Callable[..., tuple[dict[str, Any], tuple[FieldIssue, ...]]] | None = None,
     ) -> None:
         if not isinstance(provider, ModelProvider):
             raise InvalidArgumentError(
@@ -220,6 +220,12 @@ class AiService:
                     raise TypeError("invalid output normalizer result")
                 filtered = dict(normalized[0])
                 warnings.extend(normalized[1])
+                # 防止回调重新注入禁止决策或敏感字段。过滤器返回新容器，因此也
+                # 不会让回调的内部对象成为后续结果的可变别名。把二次过滤放在
+                # 同一 fail-closed 区域内，异常结构不会逃逸为 run 级异常。
+                filtered, post_filter_warnings = filter_forbidden_decision_fields(filtered)
+                filtered, post_sensitive_warnings = strip_sensitive_fields(filtered)
+                warnings = warnings + post_filter_warnings + post_sensitive_warnings
             except Exception:
                 return self._failed(
                     request=request,
@@ -233,11 +239,6 @@ class AiService:
                     ),),
                     warnings=tuple(warnings),
                 )
-            # 防止回调重新注入禁止决策或敏感字段。过滤器返回新容器，因此也
-            # 不会让回调的内部对象成为后续结果的可变别名。
-            filtered, post_filter_warnings = filter_forbidden_decision_fields(filtered)
-            filtered, post_sensitive_warnings = strip_sensitive_fields(filtered)
-            warnings = warnings + post_filter_warnings + post_sensitive_warnings
 
         # 4. 注入纯 validator 执行 Schema 校验
         try:

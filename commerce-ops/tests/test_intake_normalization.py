@@ -15,10 +15,14 @@ from commerce_ops.application.ai import (
     ProviderKind,
     ProviderTextResponse,
 )
-from commerce_ops.application.contracts import FieldIssue
+from commerce_ops.application.contracts import FieldIssue, InvalidArgumentError
 from commerce_ops.application.intake.contracts import DEFAULT_HERO_VERSION_NAME
 from commerce_ops.application.intake.normalization import normalize_intake_output
-from commerce_ops.application.intake.workflow_ai import INTAKE_PROPOSAL_SCHEMA
+from commerce_ops.application.intake.workflow_ai import (
+    INTAKE_PROPOSAL_SCHEMA,
+    _clean_issue_codes,
+    _mapping_issue_code,
+)
 
 
 def test_optional_null_and_blank_values_are_removed_recursively_but_business_values_stay_opaque() -> None:
@@ -57,6 +61,22 @@ def test_optional_null_and_blank_values_are_removed_recursively_but_business_val
     ]
 
 
+def test_required_null_zero_false_and_unknown_fields_are_preserved() -> None:
+    schema = {
+        "type": "object",
+        "required": ["required"],
+        "properties": {
+            "required": {"type": "string"},
+            "zero": {"type": "integer"},
+            "false": {"type": "boolean"},
+        },
+    }
+    value = {"required": None, "zero": 0, "false": False, "future": None}
+    normalized, warnings = normalize_intake_output(value=value, schema=schema)
+    assert normalized == value
+    assert warnings == ()
+
+
 def test_intake_defaults_and_ascii_candidate_are_deterministic() -> None:
     value = {
         "name_es": "  Camiseta Ázul / Niño  ",
@@ -71,6 +91,19 @@ def test_intake_defaults_and_ascii_candidate_are_deterministic() -> None:
         ("normalized_default", "initial_hero_version_name"),
         ("normalized_candidate", "product_key_candidate"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("name", "candidate"),
+    [("a" * 200, "a" * 200), ("a" * 201, None)],
+)
+def test_candidate_length_boundary_remains_strict(name: str, candidate: str | None) -> None:
+    normalized, warnings = normalize_intake_output(
+        value={"name_es": name, "styles": []},
+        schema=INTAKE_PROPOSAL_SCHEMA,
+    )
+    assert normalized.get("product_key_candidate") == candidate
+    assert ("normalized_candidate" in {item.code for item in warnings}) is (candidate is not None)
 
 
 @pytest.mark.parametrize("name", [None, "", "   ", "商品图片"])
@@ -124,3 +157,74 @@ def test_normalizer_callback_is_after_filtering_before_schema_validation_and_kee
         "sensitive_field_removed",
     ]
     assert provider.calls == 1
+
+
+def test_normalizer_exception_is_terminal_and_default_service_behavior_is_unchanged() -> None:
+    schema = {
+        "type": "object",
+        "required": ["title"],
+        "properties": {"title": {"type": "string"}},
+    }
+    profile = ProfileSnapshot(
+        profile_key="test",
+        task_type="test",
+        provider_kind=ProviderKind.OPENAI_COMPATIBLE,
+        base_url="https://models.example.invalid/v1",
+        model="test-model",
+        prompt_version="v1",
+        schema_version="v1",
+        capabilities=(AiCapability.TEXT,),
+    )
+    request = AiRunRequest(run_id="run-2", profile=profile, prompt="test", schema=schema)
+
+    class Provider:
+        calls = 0
+
+        def complete(self, request: AiRunRequest, *, timeout_seconds: float) -> ProviderTextResponse:
+            self.calls += 1
+            return ProviderTextResponse(raw_text='{"title":"ok","publish":"forbidden"}')
+
+    provider = Provider()
+
+    def broken_normalizer(*, value: dict[str, object], schema: object) -> tuple[dict[str, object], tuple[FieldIssue, ...]]:
+        raise RuntimeError("must not escape")
+
+    failed = AiService(provider=provider, output_normalizer=broken_normalizer).run(request)
+    assert failed.status is AiRunStatus.FAILED
+    assert failed.raw_text == '{"title":"ok","publish":"forbidden"}'
+    assert [issue.code for issue in failed.errors] == ["normalization_error"]
+    assert provider.calls == 1
+
+    legacy_provider = Provider()
+    legacy = AiService(provider=legacy_provider).run(request)
+    assert legacy.status is AiRunStatus.SUCCESS
+    assert legacy.proposal == {"title": "ok"}
+    assert [issue.code for issue in legacy.warnings] == ["forbidden_field_removed"]
+    assert legacy_provider.calls == 1
+
+
+def test_audit_field_codes_only_include_known_schema_paths() -> None:
+    known = FieldIssue(field="styles[0].variants[2].review_name", code="invalid_type", message="bad")
+    unknown = FieldIssue(field="styles[0].variants[2].secret_value", code="invalid_type", message="sk-live-value")
+    assert _clean_issue_codes([known], schema=INTAKE_PROPOSAL_SCHEMA) == (
+        "invalid_type",
+        "field_error.invalid_type.styles.0.variants.2.review_name",
+    )
+    unknown_codes = _clean_issue_codes([unknown], schema=INTAKE_PROPOSAL_SCHEMA)
+    assert unknown_codes == ("invalid_type",)
+    assert all("sk-live-value" not in code for code in unknown_codes)
+
+
+def test_mapping_error_uses_field_error_contract_and_hides_unknown_field() -> None:
+    known = InvalidArgumentError(
+        "safe mapping failure",
+        details={"field": "proposal.styles[0].name_es", "reason": "invalid_type"},
+    )
+    assert _mapping_issue_code(known, schema=INTAKE_PROPOSAL_SCHEMA) == (
+        "field_error.invalid_type.styles.0.name_es"
+    )
+    unknown = InvalidArgumentError(
+        "safe mapping failure",
+        details={"field": "proposal.styles[0].secret_value", "reason": "invalid_type"},
+    )
+    assert _mapping_issue_code(unknown, schema=INTAKE_PROPOSAL_SCHEMA) is None

@@ -865,7 +865,13 @@ class IntakeAiWorkflowService:
             if draft is None:
                 # 映射严格拒绝（内容非法/缺失/重复/媒体丢失）：保留旧稿并记为失败。
                 mapping_errors = [REASON_MAPPING_FAILED]
-                if mapping_issue is not None:
+                if result.status is not AiRunStatus.SUCCESS:
+                    # 目标类型二次生成失败时，保留 Provider 的稳定终态错误码，
+                    # 否则会被外层 mapping failure 覆盖而丢失可操作原因。
+                    mapping_errors.extend(
+                        _clean_issue_codes(result.errors, schema=result_schema)
+                    )
+                elif mapping_issue is not None:
                     mapping_errors.append(mapping_issue)
                 finished = _review.finish_ai_run_failed(
                     session,
@@ -1021,10 +1027,14 @@ def _mapping_issue_code(error: InvalidArgumentError, *, schema: object) -> str |
     reason = details.get("reason")
     if not isinstance(reason, str) or _MACHINE_TOKEN_RE.fullmatch(reason) is None:
         reason = "invalid_argument"
-    code = f"mapping_error.{reason}"
     safe_path = _safe_schema_path(details.get("field"), schema)
-    if safe_path is not None:
-        code = f"{code}.{safe_path}"
+    if safe_path is None:
+        # 未知路径不把异常 details 带入审计；调用方保留稳定的
+        # ``proposal_mapping_failed`` 原码。
+        return None
+    # 与 AiService FieldIssue 审计码保持同一字段码合同；兼容的
+    # ``proposal_mapping_failed`` 由调用方另行保留。
+    code = f"field_error.{reason}.{safe_path}"
     if len(code) > _MAX_MACHINE_TOKEN or _MACHINE_TOKEN_RE.fullmatch(code) is None:
         return None
     return code

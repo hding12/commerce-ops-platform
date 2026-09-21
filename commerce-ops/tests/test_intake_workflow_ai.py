@@ -27,6 +27,7 @@ from commerce_ops.application.ai.contracts import (
     AiRunMedia,
     AiRunRequest,
     ProfileSnapshot,
+    ProviderTransportError,
     ProviderKind,
     ProviderTextResponse,
 )
@@ -825,6 +826,81 @@ def test_complete_mapping_rejection_finishes_failed_and_keeps_draft() -> None:
     assert finished.ai_run_audit.status is AiRunAuditStatus.FAILED
     assert "proposal_mapping_failed" in finished.ai_run_audit.errors
     assert len(provider.calls) == 1
+
+
+def test_complete_persists_schema_field_error_code_in_audit() -> None:
+    repo = _Repo()
+    _review_session(repo)
+    provider = _FakeProvider(
+        raw_text=json.dumps({
+            "name_es": None,
+            "product_key_candidate": "zapatilla-deportiva",
+            "styles": [],
+        })
+    )
+    service = _service(repo, provider)
+    service.start(
+        session_id="isn_1", expected_version=1, context=editor(),
+        profile=_profile(), run_id=RUN, at=T1,
+    )
+    finished = service.complete(
+        session_id="isn_1", expected_version=2, context=editor(),
+        request=_request(), product_type_key=PT_KEY, adapter_version=ADAPTER,
+    )
+    assert finished.ai_run_audit is not None
+    assert finished.ai_run_audit.status is AiRunAuditStatus.FAILED
+    assert "invalid_type" in finished.ai_run_audit.errors
+    assert "field_error.invalid_type.name_es" in finished.ai_run_audit.errors
+    assert len(provider.calls) == 1
+
+
+def test_target_generation_failure_keeps_provider_error_codes_in_audit() -> None:
+    """目标类型二次生成失败时保留 Provider 的稳定错误码。"""
+    repo = _Repo()
+    _review_session(repo)
+
+    class _SecondCallFailureProvider:
+        def __init__(self) -> None:
+            self.calls: list[tuple[AiRunRequest, float]] = []
+
+        def complete(self, request: AiRunRequest, *, timeout_seconds: float) -> ProviderTextResponse:
+            self.calls.append((request, timeout_seconds))
+            if len(self.calls) == 2:
+                raise ProviderTransportError(
+                    "remote details must not escape",
+                    details={"status": 503},
+                )
+            return ProviderTextResponse(
+                raw_text=json.dumps(ai_proposal(product_type_candidate="alfombra"))
+            )
+
+    class _TargetResolver(_CandidateDefaults):
+        def proposal_is_compatible(self, proposal: object, key: object, version: object) -> bool:
+            return False
+
+        def build_target_request(self, request: AiRunRequest, key: object, version: object) -> AiRunRequest:
+            return request
+
+    provider = _SecondCallFailureProvider()
+    service = IntakeAiWorkflowService(
+        sessions=repo,
+        ai_service=AiService(provider=provider),
+        product_type_defaults=_TargetResolver(("alfombras", "0.1.0")),
+    )
+    service.start(
+        session_id="isn_1", expected_version=1, context=editor(),
+        profile=_profile(), run_id=RUN, at=T1,
+    )
+    finished = service.complete(
+        session_id="isn_1", expected_version=2, context=editor(),
+        request=_request(), product_type_key=PENDING_PRODUCT_TYPE_KEY,
+        adapter_version=PENDING_ADAPTER_VERSION,
+    )
+    assert finished.ai_run_audit is not None
+    assert finished.ai_run_audit.status is AiRunAuditStatus.FAILED
+    assert "proposal_mapping_failed" in finished.ai_run_audit.errors
+    assert "provider_http_503" in finished.ai_run_audit.errors
+    assert len(provider.calls) == 2
 
 
 def test_complete_viewer_rejected() -> None:
