@@ -144,6 +144,16 @@ class MultiSizeChartTests(unittest.TestCase):
             {"id": "GENDER", "values": [{"id": "1", "name": "Mujer"}]},
             {"id": "BRAND", "values": [{"id": "2", "name": "Marca real"}]},
         ]
+        live_fields = {
+            key: {
+                **field,
+                "tags": {
+                    "required": key in {"SIZE", "FILTRABLE_SIZE", "HIP_CIRCUMFERENCE_FROM"},
+                    "multivalued": field.get("tags", {}).get("multivalued", False),
+                },
+            }
+            for key, field in PANTIES_FIELDS.items()
+        }
         original_api = MODULE.api
 
         def fake_api(func, *args):
@@ -154,7 +164,7 @@ class MultiSizeChartTests(unittest.TestCase):
             if func is MODULE.meli_get and get_path == "/categories/MLC6428/attributes":
                 return category_attrs
             if func is MODULE.meli_post and post_path == "/domains/MLC-PANTIES/technical_specs?section=grids":
-                return {"input": PANTIES_FIELDS}
+                return {"input": live_fields}
             raise AssertionError(f"unexpected API call: {func} {args}")
 
         MODULE.api = fake_api
