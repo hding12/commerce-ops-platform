@@ -1162,13 +1162,18 @@ def test_manual_takeover_action_params_are_narrow(tmp_path: Path):
     (tmp_path / "intake.mjs").write_bytes(_INT_AKE_JS.read_bytes())
     driver = tmp_path / "manual.mjs"
     driver.write_text("""import assert from 'node:assert/strict';
-import {reviewActionParams,isReviewAction,aiFailureMessage} from './intake.mjs';
+import {reviewActionParams,isReviewAction,aiFailureMessage,fieldDisplayText,editFieldValueJson} from './intake.mjs';
 assert(isReviewAction('recover_proposal'));
 assert(isReviewAction('create_manual_proposal'));
 assert.deepEqual(reviewActionParams('recover_proposal',{raw_text:'must not send'}),{});
 const args={name_es:'Blusa',product_key_candidate:'blusa',style_name:'Lisa',variant_name:'Azul',product_type_key:'blusas'};
 assert.deepEqual(reviewActionParams('create_manual_proposal',{...args,adapter_version:'forged',style_id:'forged'}),args);
 assert(aiFailureMessage(['invalid_type']).includes('继续人工填写'));
+const field={state:'value',value:{locale:'es-CL',value:'Algodón'}};
+assert.equal(fieldDisplayText({value_json:JSON.stringify(field)}),'Algodón');
+assert.equal(fieldDisplayText({value_json:'{"state":"unset"}'}),'');
+assert.equal(JSON.parse(editFieldValueJson(JSON.stringify(field),'Seda')).value.value,'Seda');
+assert.deepEqual(JSON.parse(reviewActionParams('edit_field',{scope:'product',field_key:'material',manual_source:true,value:'Algodón'}).value_json),{manual_text:'Algodón'});
 """)
     result = subprocess.run([node, str(driver)],capture_output=True,text=True)
     assert result.returncode == 0, result.stderr

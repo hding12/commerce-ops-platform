@@ -525,6 +525,12 @@ function singleScalarKey(obj) {
 export function fieldDisplayText(field) {
   const obj = parseValueJson(field && field.value_json);
   if (obj == null) return "";
+  if (obj.state === "unset" || obj.state === "not_applicable") return "";
+  if (obj.state === "value") {
+    if (obj.value && typeof obj.value === "object" && typeof obj.value.value === "string" && obj.value.locale) return obj.value.value;
+    if (obj.value != null && typeof obj.value !== "object") return String(obj.value);
+    if (obj.value && typeof obj.value.code === "string") return obj.value.code;
+  }
   if (typeof obj.es === "string") return obj.es;
   const key = singleScalarKey(obj);
   if (key != null) return String(obj[key]);
@@ -538,7 +544,9 @@ export function fieldDisplayText(field) {
 export function editFieldValueJson(originalValueJson, editedText) {
   const obj = parseValueJson(originalValueJson);
   if (obj == null) return originalValueJson;
-  if (typeof obj.es === "string") {
+  if (obj.state === "value" && obj.value && typeof obj.value === "object" && obj.value.locale && typeof obj.value.value === "string") {
+    obj.value.value = editedText;
+  } else if (typeof obj.es === "string") {
     obj.es = editedText;
   } else {
     const key = singleScalarKey(obj);
@@ -671,7 +679,7 @@ export function reviewActionParams(action, args) {
 function scopeFieldParams(args) {
   const params = {
     field_key: args.field_key,
-    value_json: editFieldValueJson(args.original_value_json, args.value),
+    value_json: args.manual_source ? JSON.stringify({manual_text: args.value}) : editFieldValueJson(args.original_value_json, args.value),
     scope: args.scope,
   };
   if (args.scope === "style") {
@@ -1905,7 +1913,7 @@ function initSessionPage() {
     }
     const select=el("select", {id:"manual-product_type_key", name:"product_type_key", required:true, disabled:manualBusy});
     select.append(el("option",{value:"",text:"请选择商品类型"}));
-    for (const option of productTypeOptions(pick(session,"product_types",[])).filter(o=>o.value!==AUTO_CATEGORY_KEY)) select.append(el("option",{value:option.value,text:option.label}));
+    for (const option of productTypeOptions(pick(session,"product_types",[]))) select.append(el("option",{value:option.value,text:option.value === AUTO_CATEGORY_KEY ? "通用商品（暂不分类）" : option.label}));
     select.value=manualValues.product_type_key || "";
     select.addEventListener("change",()=>{manualValues.product_type_key=select.value;});
     grid.append(el("label", {class:"manual-form-field",for:"manual-product_type_key"},[el("span",{text:"商品类型"}),select]));
@@ -1954,13 +1962,15 @@ function initSessionPage() {
       const node = document.getElementById(id);
       if (node) node.textContent = t == null ? "—" : String(t);
     };
+    setText("ai-status-label", pick(session, "proposal_source") === "manual" && rawStatus !== "manual" ? "上次 AI 状态" : "状态");
     setText("ai-status", zh);
     const statusEl = document.getElementById("ai-status");
     if (statusEl) statusEl.className = "ai-status " + stClass(rawStatus, running);
     const badge = document.getElementById("ai-role-badge");
     if (badge) {
-      badge.textContent = zh;
-      badge.className = "badge " + badgeClass(rawStatus, running);
+      const manualReview = pick(session, "proposal_source") === "manual" && !running;
+      badge.textContent = manualReview ? "人工审核" : zh;
+      badge.className = "badge " + (manualReview ? "badge-neutral" : badgeClass(rawStatus, running));
     }
     setText("ai-model", rawStatus === "manual" ? "人工填写（未调用模型）" : ai.model != null ? ai.model : null);
     setText("ai-started", ai.started_at != null ? ai.started_at : null);
@@ -1997,7 +2007,7 @@ function initSessionPage() {
     if (create) create.disabled = manualBusy;
     setText("manual-takeover-message", manualMessage);
     const msg =
-      pick(session, "proposal_source") === "manual" ? "已转入人工审核。请继续核对商品结构、图片和内容，校验通过后即可入库，无需重新生成。" :
+      pick(session, "proposal_source") === "manual" && !running ? "已转入人工审核。请继续核对商品结构、图片和内容，校验通过后即可入库，无需重新生成。" :
       rawStatus === "success" ? "审核稿已生成，可到各步审核并修正；可再次生成覆盖。" + aiNormalizationMessage(ai.warnings) :
       rawStatus === "failed" ? aiFailureMessage(ai.errors) :
       rawStatus === "cancelled" ? "生成已取消，可重新生成。" :
@@ -2332,6 +2342,7 @@ function initSessionPage() {
         reviewAction("edit_field", {
           field_key: field.field_key,
           original_value_json: field.value_json,
+          manual_source: pick(session, "proposal_source") === "manual",
           value: input.value,
           scope,
           style_id: scope === "style" ? styleId : undefined,
