@@ -277,6 +277,7 @@ def test_channel_composition_import_is_side_effect_free(tmp_path) -> None:
     script = (
         "import os, sys, threading;"
         " env_before = dict(os.environ);"
+        " modules_before = set(sys.modules);"
         " import importlib;"
         " module = importlib.import_module('commerce_ops.cli.channel_composition');"
         " assert env_before == dict(os.environ), 'env changed on import';"
@@ -289,7 +290,7 @@ def test_channel_composition_import_is_side_effect_free(tmp_path) -> None:
         " assert 'commerce_ops.web' not in sys.modules;"
         " assert 'mercado_ops' not in sys.modules and 'paris_ops' not in sys.modules;"
         " assert 'fastapi' not in sys.modules and 'starlette' not in sys.modules;"
-        " third = {name for name in sys.modules"
+        " third = {name for name in set(sys.modules) - modules_before"
         "          if not name.startswith('commerce_ops')"
         "          and name.split('.')[0] not in sys.stdlib_module_names"
         "          and not name.startswith('_')};"

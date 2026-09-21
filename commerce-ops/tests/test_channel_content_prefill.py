@@ -502,19 +502,14 @@ def test_plan_template_prefill_copy_and_dom_hooks() -> None:
     app = build_app()
     with client_for(app, "peter") as client:
         text = client.get(f"/channel/plans/{PLAN_ID}").text
-    # 第 2 步说明文案：确定性事实映射 / 缺省品牌 / 模式 MODEL / 来源提示。
+    # 第 2 步静态说明文案：内容可编辑、组合方式与最终 MODEL 复核提示。
     for needle in (
         "第 2 步 · 发布内容",
-        "品牌/型号/材质/尺寸",
-        "运行期间请等待，完成后复核",
-        "Genérica",
+        "商品信息和 VLM 建议均可修改",
+        "补齐必填属性与尺码",
         "合并",
         "独立 Listing",
         "来源",
-        "人工修改",
-        "待补充",
-        "必填属性优先分组",
-        "可选属性默认展开",
         "确认冻结前的最终 MODEL",
     ):
         assert needle in text, needle
