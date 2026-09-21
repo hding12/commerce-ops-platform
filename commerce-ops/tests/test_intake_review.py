@@ -498,6 +498,7 @@ def test_create_variant_can_atomically_bind_selected_unused_media() -> None:
     )
     variant = created.proposal.styles[0].variants[-1]
     assert variant.hero_media_ids == ("m_0003",)
+    assert variant.detail_media_ids == ("m_0003",)
     assert "m_0003" not in created.proposal.unused_media_ids
 
 

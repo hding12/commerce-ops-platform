@@ -31,8 +31,9 @@ GET 媒体端点（全部位于 ``/api/v1/intake`` 前缀下）：
 - ``POST /sessions/{session_id}/apply``：提交入库。本层构造真实
   ``IntakeSubmissionCommand``（B5 合同）并**恰调用一次**
   ``IntakeSubmissionService.execute(command)``；成功返回 ``product_url``。
-- ``POST /sessions/{session_id}/media``：在现有变体上追加本地详情图（multipart
-  ``expected_version`` / ``variant_id`` / ``files``）；返回更新后的完整 Session 投影
+- ``POST /sessions/{session_id}/media``：追加本地详情图（multipart
+  ``expected_version`` / 可选 ``variant_id`` / ``files``）；未选择变体时进入
+  ``unused_media_ids``，返回更新后的完整 Session 投影
   与本批次逐文件上传结果。
 - ``GET /sessions/{session_id}/media/{media_id}``：受控媒体读取（MIME/ETag）。
   读取前**必须**先通过 ``query.get``（等价 Application READ 门禁 + Session
@@ -1376,18 +1377,18 @@ def create_intake_router(
         data = _apply_result_to_public(result)
         return _json_data(data)
 
-    # -- 追加详情图（multipart：expected_version + variant_id + files）-------
+    # -- 追加详情图（multipart：expected_version + 可选 variant_id + files）---
 
     @router.post("/sessions/{session_id}/media", name="intake:append_media")
     async def append_media(
         session_id: str,
         expected_version: int = FormParam(...),
-        variant_id: str = FormParam(...),
+        variant_id: str | None = FormParam(default=None),
         role: str = FormParam(default="detail"),
         files: list[UploadFile] = FileParam(default=[]),
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
-        """把本地图片追加到现有变体的详情图列表。"""
+        """上传图片；指定 variant 时追加详情图，否则保留在未使用媒体。"""
         session_id = _require_session_token(session_id, field="session_id")
         if services.media_upload is None:
             raise ConfigurationError(

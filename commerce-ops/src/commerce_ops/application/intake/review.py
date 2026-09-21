@@ -771,7 +771,7 @@ def create_variant(
         variant_id=cleaned_id,
         review_name=review_name,
         hero_media_ids=selected_media[:1],
-        detail_media_ids=selected_media[1:],
+        detail_media_ids=selected_media,
     )
     new_style = _copy_style(style, variants=style.variants + (new_variant,))
     updated_proposal = _copy_proposal(

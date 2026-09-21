@@ -719,11 +719,11 @@ class CreateIntakeResult:
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
 class AppendMediaCommand:
-    """向既有 Intake Session 上传并绑定到一个 Variant 的命令。"""
+    """向既有 Intake Session 上传媒体，可选绑定到一个 Variant。"""
 
     session_id: str
     expected_version: int
-    variant_id: str
+    variant_id: str | None
     role: str
     uploads: tuple[UploadFileInput, ...]
     context: ExecutionContext
@@ -733,7 +733,7 @@ class AppendMediaCommand:
         *,
         session_id: object,
         expected_version: object,
-        variant_id: object,
+        variant_id: object = None,
         role: object = "detail",
         uploads: object,
         context: object,
@@ -749,7 +749,11 @@ class AppendMediaCommand:
             raise _invalid("uploads", _REASON_REQUEST_INVALID, "uploads must contain only UploadFileInput values")
         object.__setattr__(self, "session_id", _clean_opaque(session_id, field="session_id"))
         object.__setattr__(self, "expected_version", expected_version)
-        object.__setattr__(self, "variant_id", _clean_opaque(variant_id, field="variant_id"))
+        object.__setattr__(
+            self,
+            "variant_id",
+            None if variant_id is None else _clean_opaque(variant_id, field="variant_id"),
+        )
         if role != "detail":
             raise _invalid("role", "invalid_role", "only detail media can be appended here")
         object.__setattr__(self, "role", "detail")
@@ -775,7 +779,7 @@ class AppendMediaResult:
 
 
 class IntakeMediaUploadService:
-    """追加上传并以一次 CAS 将媒体绑定到变体详情图。"""
+    """追加上传并以一次 CAS 绑定到变体或放入未使用媒体。"""
 
     __slots__ = ("_sessions", "_upload")
 
@@ -810,24 +814,56 @@ class IntakeMediaUploadService:
         media_ids = [item.fact.media_id for item in prepared.accepted]
         media_ids.extend(item.media_id for item in prepared.duplicates)
         if media_ids:
-            from .review import append_media_to_variant
+            if command.variant_id is not None:
+                from .review import append_media_to_variant
 
-            try:
-                updated = append_media_to_variant(
-                    session,
-                    input_manifest_json=prepared.manifest_json,
-                    media_ids=media_ids,
-                    variant_id=command.variant_id,
-                    role=command.role,
-                )
-            except ConflictError as exc:
-                # 重新上传已绑定到同一详情图角色的素材是幂等重试：Adapter
-                # 已按内容寻址复用文件，Session 不需要再次递增版本。
-                if getattr(exc, "details", {}).get("reason") != "duplicate_role_media":
-                    raise
-                updated = session
+                try:
+                    updated = append_media_to_variant(
+                        session,
+                        input_manifest_json=prepared.manifest_json,
+                        media_ids=media_ids,
+                        variant_id=command.variant_id,
+                        role=command.role,
+                    )
+                except ConflictError as exc:
+                    # 重新上传已绑定到同一详情图角色的素材是幂等重试：Adapter
+                    # 已按内容寻址复用文件，Session 不需要再次递增版本。
+                    if getattr(exc, "details", {}).get("reason") != "duplicate_role_media":
+                        raise
+                    updated = session
+                else:
+                    self._sessions.save(updated, expected_version=session.version)
             else:
-                self._sessions.save(updated, expected_version=session.version)
+                # 上传抽屉尚未选择变体时只登记为 unused；不改变既有绑定。
+                from .review import _copy_proposal, _rebuild
+
+                if session.proposal is None:
+                    raise InvalidStateError(
+                        "the intake session has no editable proposal",
+                        details={"reason": "proposal_required"},
+                    )
+                bound = {
+                    media_id
+                    for style in session.proposal.styles
+                    for variant in style.variants
+                    for media_id in (*variant.hero_media_ids, *variant.detail_media_ids)
+                }
+                unused = tuple(
+                    media_id
+                    for media_id in media_ids
+                    if media_id not in bound and media_id not in session.proposal.unused_media_ids
+                )
+                if unused:
+                    updated = _rebuild(
+                        session,
+                        proposal=_copy_proposal(
+                            session.proposal,
+                            unused_media_ids=session.proposal.unused_media_ids + unused,
+                        ),
+                    )
+                    self._sessions.save(updated, expected_version=session.version)
+                else:
+                    updated = session
         else:
             updated = session
         return AppendMediaResult(

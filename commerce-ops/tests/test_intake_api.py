@@ -1958,6 +1958,25 @@ def test_media_append_multipart_returns_projection_and_outcomes() -> None:
     assert len(command.uploads) == 1
 
 
+def test_media_append_without_variant_keeps_upload_unbound() -> None:
+    services = Services()
+    session = _review_session()
+    services.repo.create(session)
+    services.media.register(SID, _session_assets())
+    services.media_upload = FakeMediaUpload(session)
+    app = _build(services)
+    with _client(app, "bob") as client:
+        resp = client.post(
+            f"/api/v1/intake/sessions/{SID}/media",
+            data={"expected_version": "2", "role": "detail"},
+            files=[("files", ("unassigned.jpg", b"fake-image", "image/jpeg"))],
+            headers=_write_headers(app, "bob", idem="append-media-unassigned"),
+        )
+    assert resp.status_code == 200
+    command = services.media_upload.calls[0]
+    assert command.variant_id is None
+
+
 def test_media_get_requires_existing_session_before_probe() -> None:
     services = Services()
     services.media.register(SID, _session_assets())
