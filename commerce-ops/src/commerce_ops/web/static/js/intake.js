@@ -1905,7 +1905,7 @@ function initSessionPage() {
     ];
     const grid = el("div", {class:"manual-form-grid"});
     for (const [key,label,placeholder] of fields) {
-      const input=el("input", {id:`manual-${key}`, name:key, type:"text", required:true, disabled:manualBusy, placeholder, maxlength:key === "product_key_candidate" ? "200" : "255"});
+      const input=el("input", {id:`manual-${key}`, name:key, type:"text", required:true, disabled:manualBusy, placeholder, maxlength:key === "product_key_candidate" ? "200" : key === "variant_name" ? "500" : "2000"});
       if (key === "product_key_candidate") input.pattern="[a-z0-9]+(-[a-z0-9]+)*";
       input.value=manualValues[key] || "";
       input.addEventListener("input",()=>{manualValues[key]=input.value;});
