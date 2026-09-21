@@ -176,7 +176,10 @@ DEMO_USERS: dict[str, Role] = {
 
 #: 演示账号（Mercado / Paris 各一启用 + 一个停用 Mercado 账号）。
 ACCOUNT_ML = "ml-account-01"
-ACCOUNT_ML_OFF = "ml-account-02"
+# ``ml-account-02`` 保留为浏览器验收可直接使用的第二个启用账号；停用账号使用
+# 明确的 disabled token，避免验收误选停用账号导致商品请求根本不发出。
+ACCOUNT_ML_MULTI = "ml-account-02"
+ACCOUNT_ML_OFF = "ml-account-disabled"
 ACCOUNT_PARIS = "paris-account-01"
 
 #: 演示商品 / SKU（目录与台账 key；合成西语内容；无真实店铺）。
@@ -375,12 +378,38 @@ class FakeMarketplaceAdapter:
             "attributes": [
                 {"attribute_id": "COLOR", "required": True,
                  "domain": ["rojo", "azul", "negro"]},
+                # 适用服饰类目的尺码表：Grid 在商品级选择，行 ID 在每个 SKU 映射。
+                {"attribute_id": "SIZE_GRID_ID", "required": True,
+                 "domain": None},
+                {"attribute_id": "SIZE_GRID_ROW_ID", "required": True,
+                 "read_only": True, "domain": None},
                 {"attribute_id": "MARCA", "required": False, "domain": None},
                 # 合成内容预填验收：BRAND 有官方值域（缺省 Genérica 需重音不敏感匹配），
                 # MODEL 无值域（商品已有型号优先，否则商品编码/SKU 编码）。
                 {"attribute_id": "BRAND", "required": True,
                  "domain": ["Genérica", "ACME", "Sporty"]},
                 {"attribute_id": "MODEL", "required": True, "domain": None},
+            ],
+            "retrieved_at": t(3600).isoformat(),
+        })
+
+    def get_size_grid(self, account: ChannelAccount, category_id: str) -> ChannelResult:
+        """合成尺码表查询面，供浏览器验收的 row 选择器使用。"""
+        self.calls.append("get_size_grid")
+        if category_id not in _OFFICIAL_CATEGORIES[self.channel]:
+            raise FakeChannelFailure(
+                kind="listing", code="category_not_found",
+                message="the requested official category does not exist",
+            )
+        return ChannelResult({
+            "category_id": category_id,
+            "domain": "WOMEN",
+            "grid_id": "8174398",
+            "name": "Camisola mujer",
+            "rows": [
+                {"row_id": "8174398:1", "size": "S", "filterable_size": "S"},
+                {"row_id": "8174398:2", "size": "M", "filterable_size": "M"},
+                {"row_id": "8174398:3", "size": "L", "filterable_size": "L"},
             ],
             "retrieved_at": t(3600).isoformat(),
         })
@@ -1344,6 +1373,10 @@ class ChannelFixtureComposition:
             config={"listing_type_id": "gold_pro"},
         ))
         driver.save_account(_account(
+            ACCOUNT_ML_MULTI, Channel.MERCADO_LIBRE,
+            config={"listing_type_id": "gold_pro", "fixture_profile": "multi_size"},
+        ))
+        driver.save_account(_account(
             ACCOUNT_ML_OFF, Channel.MERCADO_LIBRE,
             status=ChannelAccountStatus.DISABLED,
         ))
@@ -1355,6 +1388,8 @@ class ChannelFixtureComposition:
         driver.price(ACCOUNT_ML, SKU_STD, 15990)
         driver.price(ACCOUNT_ML, SKU_ROJ, 16990)
         driver.price(ACCOUNT_ML, SKU_NEG, 9900)
+        driver.price(ACCOUNT_ML_MULTI, SKU_STD, 15990)
+        driver.price(ACCOUNT_ML_MULTI, SKU_ROJ, 16990)
         driver.price(ACCOUNT_PARIS, SKU_STD, 15990)
 
         ml_calzas = _content(Channel.MERCADO_LIBRE, CATEGORY_ML, "Calzas rojas de compresión")

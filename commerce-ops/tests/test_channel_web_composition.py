@@ -99,6 +99,7 @@ ORIGIN = "http://testserver"
 USERS = dict(fixture.DEMO_USERS)
 
 ACCOUNT_ML = fixture.ACCOUNT_ML
+ACCOUNT_ML_MULTI = fixture.ACCOUNT_ML_MULTI
 ACCOUNT_ML_OFF = fixture.ACCOUNT_ML_OFF
 ACCOUNT_PARIS = fixture.ACCOUNT_PARIS
 PRODUCT_ROJAS = fixture.PRODUCT_ROJAS
@@ -491,7 +492,7 @@ def test_fixture_wires_real_sqlite_services_and_worker() -> None:
         store = comp.store
         assert comp.db_path and pathlib.Path(comp.db_path).exists()
         assert {a.channel_account_key for a in store.list_accounts()} == {
-            ACCOUNT_ML, ACCOUNT_ML_OFF, ACCOUNT_PARIS,
+                ACCOUNT_ML, ACCOUNT_ML_MULTI, ACCOUNT_ML_OFF, ACCOUNT_PARIS,
         }
         ml_subs = store.list_submissions_for_account(ACCOUNT_ML)
         assert sorted(s.status.value for s in ml_subs) == [
@@ -534,13 +535,15 @@ def test_fixture_overview_and_account_local_pages() -> None:
             rows = {row["channel_account_key"]: row for row in data["accounts"]}
             assert rows[ACCOUNT_ML_OFF]["check"] is None  # 停用账号零渠道调用
             assert rows[ACCOUNT_ML]["check"]["ok"] is True
+            assert rows[ACCOUNT_ML_MULTI]["check"]["ok"] is True
             assert rows[ACCOUNT_PARIS]["check"]["ok"] is True
             local = rows[ACCOUNT_ML]["local"]
             assert local["plan_drafts"] == 2
             assert local["submissions_total"] == 5
             assert local["pending"] >= 3  # failed + unknown + blocked
         for adapter in comp.adapters.values():
-            assert adapter.calls.count("check_account") == 1
+            expected_checks = 2 if adapter.channel is fixture.Channel.MERCADO_LIBRE else 1
+            assert adapter.calls.count("check_account") == expected_checks
             assert "read_listing" not in adapter.calls
         # 账号详情：本地数据 + check 恒 null + 零渠道调用。
         for adapter in comp.adapters.values():
