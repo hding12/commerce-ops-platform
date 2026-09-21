@@ -290,9 +290,10 @@ def _decode_allocation(rows: list[sqlite3.Row]) -> SkuAllocationResult:
             product_key=first.product_key,
             product_type_key=first.product_type_key,
             category_code=first.category_code,
-            product_number=first.product_number,
-            product_legacy_key=first.product_legacy_key,
-            assignments=assignments,
+        product_number=first.product_number,
+        product_legacy_key=first.product_legacy_key,
+        assignments=assignments,
+        _allow_mixed_assigned_at=True,
         )
     except ConfigurationError:
         raise
@@ -542,9 +543,16 @@ def allocate_additions_in_transaction(
         )
     if tuple(row[k] for k in ("product_id", "product_key", "product_type_key", "category_code")) != (
         request.product_id, request.product_key, request.product_type_key, request.category_code
-    ):
+        ):
         raise ConflictError(
             "the product sku allocation does not match the mutation",
+            details={"reason": "product_allocation_mismatch"},
+        )
+    if row["legacy_key"] not in (0, 1):
+        raise _corrupt_record()
+    if bool(row["legacy_key"]) != request.product_legacy_key:
+        raise ConflictError(
+            "the product sku allocation legacy marker does not match the mutation",
             details={"reason": "product_allocation_mismatch"},
         )
     product_number = row["product_number"]
@@ -583,7 +591,7 @@ def allocate_additions_in_transaction(
         product_id=request.product_id, product_key=request.product_key,
         product_type_key=request.product_type_key, category_code=request.category_code,
         product_number=product_number, product_legacy_key=bool(row["legacy_key"]),
-        assignments=assignments,
+        assignments=assignments, _allow_mixed_assigned_at=True,
     )
 
 

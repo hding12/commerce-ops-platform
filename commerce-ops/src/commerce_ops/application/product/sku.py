@@ -96,7 +96,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 
@@ -531,6 +531,9 @@ class SkuAllocationResult:
     product_number: int
     product_legacy_key: bool
     assignments: tuple[SkuAssignment, ...]
+    # 只读累计分配投影允许历史批次拥有不同 assigned_at；首次 allocate_batch
+    # 保持默认 False，继续强制一个 batch 的 assignment 共享时间。
+    _allow_mixed_assigned_at: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         product_id = _clean_required_token(self.product_id, field="product_id")
@@ -580,7 +583,7 @@ class SkuAllocationResult:
                     "legacy_mismatch",
                     "every assignment must share the allocation's product_legacy_key",
                 )
-            if assignment.assigned_at != batch_assigned_at:
+            if not self._allow_mixed_assigned_at and assignment.assigned_at != batch_assigned_at:
                 raise _invalid(
                     "assignments",
                     "assigned_at_mismatch",
