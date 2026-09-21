@@ -17,6 +17,7 @@ def test_product_switch_resets_and_reselects_ready_hero(tmp_path):
         source.index('  async function onProductSelected('):
         source.index('  // ----- 第 2 步：内容 -----')
     ]
+    functions += source[source.index('  function sizeSelectionKey()'):source.index('  window.addEventListener("pagehide"')]
     functions += source[
         source.index('  function paintHeroSelect()'):
         source.index('  function contentIssues()')
@@ -195,6 +196,7 @@ def test_member_selection_navigation_and_price_rows(tmp_path):
     source = JS.read_text()
     functions = source[source.index('  function gotoStep('):source.index('  function currentStepIssue()')]
     functions += source[source.index('  function syncSelectionsFromContent()'):source.index('  function defaultPriceFor(')]
+    functions += source[source.index('  function sizeSelectionKey()'):source.index('  window.addEventListener("pagehide"')]
     driver = tmp_path / 'members.cjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
