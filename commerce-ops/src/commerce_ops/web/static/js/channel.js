@@ -3219,6 +3219,7 @@ async function initPlanPage() {
               duplicate_identity:"这些款式、颜色和尺码已有 SKU，请选择已有组合或填写其它尺码。",
               duplicate_variant_name:"生成的变体名称已存在，请检查来源变体和尺码。",
               hero_coverage_missing:"所选主图版本没有覆盖来源变体，请先补齐对应主图。",
+              detail_media_missing:"来源变体缺少详情图，请先补充详情图后再添加尺码。",
               hero_coverage_incomplete:"尺码 SKU 已保存，主图尚未准备完成。请点击重试继续同一次操作。",
               revision_chain_mismatch:"商品已更新，请刷新页面后重新选择来源变体。",
               revision_conflict:"商品已更新，请刷新页面后重新选择来源变体。",
