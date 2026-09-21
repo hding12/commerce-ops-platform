@@ -293,6 +293,8 @@ export function aiFailureMessage(errors) {
   const reasons={invalid_type:"类型不符合要求",missing_required_field:"必填项缺失",invalid_enum:"不在允许值范围",value_not_allowed:"不在允许值范围",empty:"不能为空",invalid_token:"格式不符合要求",required:"必填项缺失",invalid_value:"值不符合要求"};
   const details=[...new Set(codes.map(c=>aiFieldIssue(c,"field_error")).filter(Boolean).map(i=>`${i.label}：${reasons[i.reason] || "不符合字段规则"}`))];
   if(details.length) return `模型返回内容未通过校验：${details.slice(0,3).join("；")}${details.length>3?`；另有 ${details.length-3} 项`:""}。输入已保留，可补充说明后重新生成。`;
+  const httpCode = codes.find(code => typeof code === "string" && /^provider_http_[0-9]{3}$/.test(code) && Object.prototype.hasOwnProperty.call(AI_ERROR_ZH, code));
+  if (httpCode) return AI_ERROR_ZH[httpCode];
   for (const code of codes) {
     if (typeof code === "string" && Object.prototype.hasOwnProperty.call(AI_ERROR_ZH, code)) {
       return AI_ERROR_ZH[code];

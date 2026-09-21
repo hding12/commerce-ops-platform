@@ -433,7 +433,7 @@ const out = {
   aiZh: m.aiStatusZh("running"),
   aiFailureCredits: m.aiFailureMessage(["provider_http_402"]),
   aiFailureParams: m.aiFailureMessage(["provider_http_422"]),
-  aiFailureRateLimit: m.aiFailureMessage(["provider_http_429"]),
+  aiFailureRateLimit: m.aiFailureMessage(["proposal_mapping_failed", "provider_http_429"]),
   aiFailureUnknownStatus: m.aiFailureMessage(["provider_http_418"]),
   aiFailureGeneric: m.aiFailureMessage(["provider_transport_error"]),
   startableDraft: m.aiStartable("draft"),
