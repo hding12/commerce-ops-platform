@@ -66,6 +66,7 @@ from commerce_ops.application.channel.adapter import (
     AttributeSchemaResult,
     CategorySearchResult,
     ListingStatusResult,
+    SizeGridResult,
 )
 from commerce_ops.application.channel.errors import ChannelError
 from commerce_ops.application.channel.listings import ChannelListing
@@ -338,6 +339,35 @@ class ChannelReadServices:
         """web ``ChannelCatalogService`` 结构兼容入口；语义与 ``get_attribute_schema``
         相同（每次恰调用一次 Adapter，失败转稳定 ``CommerceOpsError``）。"""
         return self.get_attribute_schema(account, category_id)
+
+    def size_grid_schema(
+        self, account: ChannelAccount, category_id: str, gender: str | None = None, grid_id: str | None = None
+    ) -> SizeGridResult:
+        """类目尺码表与真实行查询；旧渠道未提供能力时稳定配置失败。"""
+        bridge = self._bridge_for(account.channel)
+        method = getattr(bridge, "get_size_grid_schema", None)
+        if not callable(method):
+            raise ConfigurationError(
+                "the selected channel does not expose size grid queries",
+                details={"field": "size_grid", "reason": "unsupported"},
+            )
+        try:
+            result = method(account, category_id, gender, grid_id)
+        except ChannelBridgeError as exc:
+            raise _catalog_error(exc.channel_error) from exc
+        except ChannelBridgeTransportError as exc:
+            raise _catalog_transport_error() from exc
+        if not isinstance(result, SizeGridResult):
+            raise InvalidStateError(
+                "channel size grid query returned an invalid result",
+                details={"field": "size_grid", "reason": "invalid_result"},
+            )
+        return result
+
+    def get_size_grid(
+        self, account: ChannelAccount, category_id: str, gender: str | None = None, grid_id: str | None = None
+    ) -> SizeGridResult:
+        return self.size_grid_schema(account, category_id, gender, grid_id)
 
     # -- 单 Listing 实时读取（成功保存快照；失败显式返回历史/None） ---------
 

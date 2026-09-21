@@ -38,8 +38,11 @@ def test_category_attribute_allow_variations_backward_compatible_bool() -> None:
     assert CategoryAttribute(attribute_id="TITLE").to_public() == {
         "attribute_id": "TITLE",
         "required": False,
+        "conditional_required": False,
         "allow_variations": False,
         "read_only": False,
+        "value_type": None,
+        "allow_custom_value": False,
         "domain": None,
     }
     assert CategoryAttribute(
@@ -47,8 +50,11 @@ def test_category_attribute_allow_variations_backward_compatible_bool() -> None:
     ).to_public() == {
         "attribute_id": "SIZE",
         "required": True,
+        "conditional_required": False,
         "allow_variations": True,
         "read_only": False,
+        "value_type": None,
+        "allow_custom_value": False,
         "domain": ["M", "L"],
     }
 

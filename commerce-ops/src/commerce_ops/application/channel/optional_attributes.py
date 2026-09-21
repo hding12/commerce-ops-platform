@@ -315,6 +315,36 @@ def _variant_keys(context: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _variant_size_map(context: Mapping[str, Any]) -> dict[str, str | None]:
+    """Return only explicit SKU size facts for duplicate-color validation.
+
+    ``dimensions.size`` is authoritative when present. This helper does not
+    infer a size from images, names, or any other dimension.
+    """
+    variants = context.get("variants")
+    if isinstance(variants, (str, bytes)) or not isinstance(variants, Sequence):
+        return {}
+    result: dict[str, str | None] = {}
+    for variant in variants:
+        if not isinstance(variant, Mapping):
+            continue
+        try:
+            key = clean_identity_token(variant.get("variant_key"), field="variant_key")
+        except CommerceOpsError:
+            continue
+        dimensions = variant.get("dimensions")
+        if not isinstance(dimensions, Mapping):
+            result[key] = None
+            continue
+        size: object = None
+        for dimension_key, dimension_value in dimensions.items():
+            if isinstance(dimension_key, str) and dimension_key.casefold() == "size":
+                size = dimension_value
+                break
+        result[key] = size.strip() if isinstance(size, str) and size.strip() else None
+    return result
+
+
 class ChannelOptionalAttributeService:
     """渠道发布可选属性 VLM 建议服务（只读；见模块 docstring）。
 
@@ -537,13 +567,26 @@ class ChannelOptionalAttributeService:
                         variant_pairs.append((key, tuple(valid)))
                     if missing:
                         variant_unfilled.append((key, tuple(missing)))
-                # 同一 Listing 的 COLOR 必须能区分 SKU；仅大小写/空白差异也视为重复。
-                color_groups: dict[str, list[str]] = {}
+                # 同一 Listing 的 COLOR 必须能区分同色同尺码 SKU；仅大小写/空白差异也视为重复。
+                # 尺码优先取真实 dimensions.size，缺失时才使用模型返回的 SIZE。
+                size_facts = _variant_size_map(snapshot.context)
+                suggested_sizes = {
+                    key: next((value for attr_id, value in values if attr_id == "SIZE"), None)
+                    for key, values in variant_pairs
+                }
+                color_groups: dict[tuple[str, str | None], list[str]] = {}
                 for key, values in variant_pairs:
                     for attr_id, value in values:
                         if attr_id == "COLOR":
                             normalized = re.sub(r"\s+", " ", value.strip()).casefold()
-                            color_groups.setdefault(normalized, []).append(key)
+                            size = size_facts.get(key)
+                            if size is None:
+                                size = suggested_sizes.get(key)
+                            normalized_size = (
+                                re.sub(r"\s+", " ", size.strip()).casefold()
+                                if isinstance(size, str) and size.strip() else None
+                            )
+                            color_groups.setdefault((normalized, normalized_size), []).append(key)
                 duplicate_keys = {
                     key for keys in color_groups.values() if len(keys) > 1 for key in keys
                 }
@@ -594,6 +637,7 @@ class ChannelOptionalAttributeService:
             try:
                 value = _clean_value(raw_value)
                 if (item.domain is not None and value not in item.domain
+                        and not item.allow_custom_value
                         and not (allow_variant_color_free_text and item.attribute_id == "COLOR")):
                     raise _invalid(field, "value_not_in_domain", "an attribute value is not part of the official domain")
             except InvalidArgumentError:

@@ -38,6 +38,9 @@ from .contracts import (  # noqa: E402
     MAX_DESCRIPTION_LENGTH,
     PreflightItemResult,
     PreflightResult,
+    SizeGrid,
+    SizeGridResult,
+    SizeGridRow,
 )
 from .errors import (  # noqa: E402
     AdapterInputError,
@@ -66,6 +69,9 @@ __all__ = [
     "ListingUpdateResult",
     "PreflightItemResult",
     "PreflightResult",
+    "SizeGrid",
+    "SizeGridResult",
+    "SizeGridRow",
     "AdapterInputError",
     "ChannelError",
     "ChannelFailureKind",

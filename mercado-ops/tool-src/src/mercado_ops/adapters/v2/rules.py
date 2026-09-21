@@ -59,6 +59,9 @@ FREE_TEXT_TOLERANT_ATTRIBUTE_IDS: frozenset[str] = frozenset({"COLOR"})
 _FIXED_TAGS = frozenset({"fixed", "read_only", "hidden"})
 _REQUIRED_TAG = "required"
 _VARIATION_TAGS = frozenset({"allow_variations", "variation_attribute"})
+# 已确认的类目发布要求；不将启用尺码表的所有 domain 推断为强制。
+SIZE_CHART_REQUIRED_CATEGORIES = frozenset({"MLC158467"})
+
 _SIZE_GRID_ROW_ID_ATTRIBUTE_ID = "SIZE_GRID_ROW_ID"
 _ROW_ID_RE = re.compile(r"^\d+:\d+$")
 _GRID_ID_RE = re.compile(r"^\d{1,16}$")
@@ -88,12 +91,12 @@ def finding_fail(code: str, message: str, *, internal_sku: str | None = None) ->
 
 
 def category_domain_id(category_doc: Mapping[str, Any]) -> str | None:
-    """官方类目响应的 ``settings.domain_id``。"""
+    """官方类目响应的尺码表 domain（优先 ``catalog_domain``）。"""
     if not isinstance(category_doc, Mapping):
         return None
     settings = category_doc.get("settings")
     if isinstance(settings, Mapping):
-        domain = settings.get("domain_id")
+        domain = settings.get("catalog_domain") or settings.get("domain_id")
         if isinstance(domain, str) and domain.strip():
             return domain.strip()
     return None
@@ -198,6 +201,24 @@ def attribute_domain_names(attribute: Any) -> tuple[str, ...] | None:
     if not names:
         return None
     return tuple(names)
+
+
+def attribute_allows_custom_value(attribute: Any) -> bool:
+    """官方属性是否允许在建议值之外输入自定义值。
+
+    Meli 的 ``values`` 是建议/候选列表，不能仅凭列表存在就锁死输入框；官方
+    ``tags.allow_custom_value`` 是权威开关。string / number / number_unit 类型也
+    是用户值，COLOR 保留既有渠道事实兼容。
+    """
+    if not isinstance(attribute, Mapping):
+        return False
+    tags = attribute.get("tags")
+    config = attribute.get("ui_config")
+    for source in (config, tags):
+        if isinstance(source, Mapping) and isinstance(source.get("allow_custom_value"), bool):
+            return source["allow_custom_value"]
+    value_type = attribute.get("value_type")
+    return value_type in {"string", "number", "number_unit"} or attribute.get("id") == "COLOR"
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +346,7 @@ def check_required_attributes(
         domain = attribute_domain_names(attribute)
         if domain is None or not value.strip() or value in domain:
             continue
-        if attr_id in FREE_TEXT_TOLERANT_ATTRIBUTE_IDS:
+        if attribute_allows_custom_value(attribute):
             findings.append(
                 finding_ok(
                     "attribute_free_text",
@@ -379,17 +400,23 @@ def check_size_chart_requirement(
     plan: Any,
     category_doc: Mapping[str, Any],
     official_attributes: Sequence[Any],
+    *,
+    active_size_chart_domains: Sequence[str] | None = None,
 ) -> list[Finding]:
     """需要尺码表的域（官方 category 响应 domain_id）：计划必须携带非空且为官方
     数字格式的 ``SIZE_GRID_ID``；否则发布会被渠道拒绝（历史 F：漏填/格式错误）。"""
     findings: list[Finding] = []
     domain = category_domain_id(category_doc)
-    if domain is None or domain not in SIZE_CHART_DOMAINS:
+    category_id = category_doc.get("id") or getattr(getattr(plan, "content", None), "category_id", None)
+    domain_required = domain in SIZE_CHART_DOMAINS or category_id in SIZE_CHART_REQUIRED_CATEGORIES
+    static_required = "SIZE_GRID_ID" in required_attribute_ids(official_attributes)
+    plan_values = plan_attribute_values(plan)
+    if not (domain_required or static_required or plan_values.get("SIZE_GRID_ID")):
         findings.append(finding_ok("size_chart_not_required", "category does not require a size grid"))
         return findings
     plan_values = plan_attribute_values(plan)
     grid_value = plan_values.get("SIZE_GRID_ID")
-    required_measurements = SIZE_CHART_DOMAINS[domain]
+    required_measurements = SIZE_CHART_DOMAINS.get(domain, ())
     if grid_value is None or not grid_value.strip():
         findings.append(
             finding_fail(
@@ -407,21 +434,41 @@ def check_size_chart_requirement(
             )
         )
         return findings
-    # SIZE 作为变体维度时必须同时给出 grid（历史 F：SIZE 变体必须带 SIZE_GRID_ID）
+    # SIZE 作为变体维度时每个 SKU 都必须带自己的行 ID。
     if "SIZE" in variation_attribute_ids(official_attributes):
-        size_row = plan_values.get("SIZE_GRID_ROW_ID")
-        if size_row is not None and size_row.strip():
+        variation_values = getattr(getattr(plan, "content", None), "variation_attributes", {}) or {}
+        row_values: list[tuple[str, str | None]] = []
+        members = getattr(plan, "members", ()) or ()
+        for member in members:
+            sku = getattr(member, "internal_sku", None)
+            if not isinstance(sku, str):
+                continue
+            attrs = variation_values.get(sku, {}) if isinstance(variation_values, Mapping) else {}
+            value = attrs.get("SIZE_GRID_ROW_ID") if isinstance(attrs, Mapping) else None
+            if value is None and len(members) == 1:
+                value = plan_values.get("SIZE_GRID_ROW_ID")
+            row_values.append((sku, value))
+        if not row_values:
+            row_values.append(("", plan_values.get("SIZE_GRID_ROW_ID")))
+        for sku, size_row in row_values:
+            if not isinstance(size_row, str) or not size_row.strip():
+                findings.append(
+                    finding_fail(
+                        "size_grid_row_missing",
+                        "each size SKU must carry SIZE_GRID_ROW_ID",
+                        internal_sku=sku or None,
+                    )
+                )
+                continue
             cleaned = size_row.strip()
-            if _ROW_ID_RE.fullmatch(cleaned) is None or not cleaned.startswith(
-                grid_value.strip() + ":"
-            ):
+            if _ROW_ID_RE.fullmatch(cleaned) is None or not cleaned.startswith(grid_value.strip() + ":"):
                 findings.append(
                     finding_fail(
                         "size_grid_row_invalid",
                         "SIZE_GRID_ROW_ID must be '<grid_id>:<row>' with the plan grid id",
+                        internal_sku=sku or None,
                     )
                 )
-                return findings
     findings.append(
         finding_ok("size_chart_requirement", f"size grid present for required domain {domain}")
     )

@@ -24,7 +24,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
@@ -168,7 +168,10 @@ class CategoryAttribute:
 
     attribute_id: str
     required: bool = False
+    conditional_required: bool = False
     domain: tuple[str, ...] | None = None
+    value_type: str | None = None
+    allow_custom_value: bool = False
     allow_variations: bool = False
     read_only: bool = False
     hierarchy: str | None = None
@@ -181,6 +184,18 @@ class CategoryAttribute:
         )
         if not isinstance(self.required, bool):
             raise _invalid("required", "not_a_bool", "required must be a bool")
+        if not isinstance(self.conditional_required, bool):
+            raise _invalid(
+                "conditional_required", "not_a_bool", "conditional_required must be a bool"
+            )
+        if self.value_type is not None:
+            if not isinstance(self.value_type, str) or not self.value_type or self.value_type != self.value_type.strip():
+                raise _invalid("value_type", "invalid_value", "value_type must be a non-empty token")
+            object.__setattr__(self, "value_type", self.value_type)
+        if not isinstance(self.allow_custom_value, bool):
+            raise _invalid(
+                "allow_custom_value", "not_a_bool", "allow_custom_value must be a bool"
+            )
         if not isinstance(self.allow_variations, bool):
             raise _invalid(
                 "allow_variations", "not_a_bool", "allow_variations must be a bool"
@@ -196,8 +211,11 @@ class CategoryAttribute:
         result = {
             "attribute_id": self.attribute_id,
             "required": self.required,
+            "conditional_required": self.conditional_required,
             "allow_variations": self.allow_variations,
             "read_only": self.read_only,
+            "value_type": self.value_type,
+            "allow_custom_value": self.allow_custom_value,
             "domain": list(self.domain) if self.domain is not None else None,
         }
         if self.hierarchy is not None:
@@ -266,6 +284,86 @@ class AttributeSchemaResult:
             "attributes": [attribute.to_public() for attribute in self.attributes],
             "retrieved_at": self.retrieved_at.isoformat(),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class SizeGridRow:
+    row_id: str
+    size: str
+    filtrable_size: str | None = None
+    measurements: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "row_id", clean_identity_token(self.row_id, field="row_id"))
+        object.__setattr__(self, "size", clean_required_free_text(self.size, field="size", max_length=80))
+        if self.filtrable_size is not None:
+            object.__setattr__(self, "filtrable_size", clean_required_free_text(self.filtrable_size, field="filtrable_size", max_length=80))
+        if not isinstance(self.measurements, Mapping):
+            raise _invalid("measurements", "invalid_type", "measurements must be a mapping")
+        normalized = {clean_identity_token(k, field="measurements"): clean_required_free_text(v, field="measurements", max_length=160) for k, v in self.measurements.items()}
+        object.__setattr__(self, "measurements", normalized)
+
+    def to_public(self) -> dict[str, Any]:
+        return {"row_id": self.row_id, "size": self.size, "filtrable_size": self.filtrable_size, "measurements": dict(self.measurements)}
+
+
+@dataclass(frozen=True, slots=True)
+class SizeGrid:
+    grid_id: str
+    name: str
+    domain_id: str
+    site_id: str
+    measure_type: str | None
+    filters: Mapping[str, str]
+    rows: tuple[SizeGridRow, ...]
+
+    def __post_init__(self) -> None:
+        for field_name in ("grid_id", "domain_id", "site_id"):
+            object.__setattr__(self, field_name, clean_identity_token(getattr(self, field_name), field=field_name))
+        object.__setattr__(self, "name", clean_required_free_text(self.name, field="name", max_length=500))
+        if self.measure_type is not None:
+            object.__setattr__(self, "measure_type", clean_identity_token(self.measure_type, field="measure_type"))
+        if not isinstance(self.filters, Mapping):
+            raise _invalid("filters", "invalid_type", "filters must be a mapping")
+        object.__setattr__(self, "filters", {clean_identity_token(k, field="filters"): clean_required_free_text(v, field="filters", max_length=160) for k, v in self.filters.items()})
+        if isinstance(self.rows, (str, bytes)) or not isinstance(self.rows, Sequence):
+            raise _invalid("rows", "invalid_type", "rows must be a sequence")
+        rows = tuple(self.rows)
+        if any(not isinstance(row, SizeGridRow) for row in rows):
+            raise _invalid("rows", "invalid_row", "rows must contain SizeGridRow")
+        object.__setattr__(self, "rows", rows)
+
+    def to_public(self) -> dict[str, Any]:
+        return {"grid_id": self.grid_id, "name": self.name, "domain_id": self.domain_id, "site_id": self.site_id, "measure_type": self.measure_type, "filters": dict(self.filters), "rows": [row.to_public() for row in self.rows]}
+
+
+@dataclass(frozen=True, slots=True)
+class SizeGridResult:
+    category_id: str
+    domain_id: str | None
+    enabled: bool
+    required: bool
+    static_required_attribute_ids: tuple[str, ...]
+    grids: tuple[SizeGrid, ...]
+    retrieved_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "category_id", clean_identity_token(self.category_id, field="category_id"))
+        if self.domain_id is not None:
+            object.__setattr__(self, "domain_id", clean_identity_token(self.domain_id, field="domain_id"))
+        if not isinstance(self.enabled, bool) or not isinstance(self.required, bool):
+            raise _invalid("enabled", "not_a_bool", "enabled and required must be bool")
+        object.__setattr__(self, "static_required_attribute_ids", tuple(clean_identity_token(v, field="static_required_attribute_ids") for v in self.static_required_attribute_ids))
+        if isinstance(self.grids, (str, bytes)) or not isinstance(self.grids, Sequence):
+            raise _invalid("grids", "invalid_type", "grids must be a sequence")
+        grids = tuple(self.grids)
+        if any(not isinstance(grid, SizeGrid) for grid in grids):
+            raise _invalid("grids", "invalid_grid", "grids must contain SizeGrid")
+        object.__setattr__(self, "grids", grids)
+        object.__setattr__(self, "retrieved_at", ensure_aware_datetime(self.retrieved_at, field="retrieved_at") if self.retrieved_at is not None else utc_now())
+
+    def to_public(self) -> dict[str, Any]:
+        return {"category_id": self.category_id, "domain_id": self.domain_id, "enabled": self.enabled, "required": self.required, "static_required_attribute_ids": list(self.static_required_attribute_ids), "grids": [grid.to_public() for grid in self.grids], "retrieved_at": self.retrieved_at.isoformat()}
 
 
 # ---------------------------------------------------------------------------

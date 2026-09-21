@@ -332,6 +332,58 @@ class MeliClient:
             )
         return doc
 
+    def get_active_size_chart_domains(self, *, credential_ref: str) -> dict[str, Any]:
+        """读取站点当前启用的尺码表 domain（官方公开只读端点）。"""
+        doc = self._request_json("GET", f"/catalog/charts/{self._site_id}/configurations/active_domains", auth_required=True, credential_ref=credential_ref)
+        if not isinstance(doc, dict):
+            raise TransportFailure(
+                TransportFailureReason.MALFORMED_RESPONSE,
+                "channel returned a non-object active size chart document",
+                method="GET",
+                endpoint="catalog/charts/{site}/configurations/active_domains",
+            )
+        return doc
+
+    def search_size_charts(
+        self,
+        *,
+        domain_id: str,
+        seller_id: int | str,
+        attributes: list[dict[str, Any]] | None = None,
+        credential_ref: str,
+    ) -> dict[str, Any]:
+        """按类目 domain 查询账号可见尺码表及真实 rows（搜索为只读）。"""
+        body = {
+            "domain_id": domain_id,
+            "site_id": self._site_id,
+            "seller_id": seller_id,
+            "type": "SPECIFIC",
+            "attributes": list(attributes or []),
+        }
+        doc = self._request_json(
+            "POST",
+            "/catalog/charts/search?offset=0&limit=100",
+            auth_required=True,
+            credential_ref=credential_ref,
+            body_doc=body,
+        )
+        if not isinstance(doc, dict):
+            raise TransportFailure(
+                TransportFailureReason.MALFORMED_RESPONSE,
+                "channel returned a non-object size chart search document",
+                method="POST",
+                endpoint="catalog/charts/search",
+            )
+        return doc
+
+    def get_size_chart(self, grid_id: str, *, credential_ref: str) -> dict[str, Any]:
+        doc = self._request_json(
+            "GET", f"/catalog/charts/{grid_id}", auth_required=True, credential_ref=credential_ref
+        )
+        if not isinstance(doc, dict):
+            raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned a non-object size chart document", method="GET", endpoint="catalog/charts/{id}")
+        return doc
+
     def post_item(self, payload_doc: Any, *, credential_ref: str) -> dict[str, Any]:
         doc = self._request_json(
             "POST", "/items", auth_required=True, credential_ref=credential_ref, body_doc=payload_doc

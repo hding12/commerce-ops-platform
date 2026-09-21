@@ -1666,8 +1666,11 @@ def test_category_attribute_allow_variations_backward_compatible_bool() -> None:
     ).to_public() == {
         "attribute_id": "SIZE",
         "required": False,
+        "conditional_required": False,
         "allow_variations": False,
         "read_only": False,
+        "value_type": None,
+        "allow_custom_value": False,
         "domain": None,
     }
     public_true = ch.CategoryAttribute(

@@ -458,6 +458,66 @@ def test_duplicate_variant_colors_are_removed_and_marked() -> None:
         ("v-a", (("COLOR", "duplicate_color"),)),
         ("v-b", (("COLOR", "duplicate_color"),)),
     )
+
+
+def test_same_color_different_explicit_sizes_are_kept() -> None:
+    attrs = (
+        CategoryAttribute(attribute_id="COLOR", allow_variations=True, domain=("Rojo",)),
+        CategoryAttribute(attribute_id="SIZE", allow_variations=True, domain=("S", "M")),
+    )
+    context = _snapshot(context={
+        "variants": [
+            {"variant_key": "v-s", "dimensions": {"size": "S"}},
+            {"variant_key": "v-m", "dimensions": {"size": "M"}},
+        ],
+    })
+    result = ChannelOptionalAttributeService._extract(
+        {"variant_attributes": {
+            # Both suggestions say S; the real dimensions must win, so both
+            # same-color variants remain distinct.
+            "v-s": {"COLOR": "Rojo", "SIZE": "S"},
+            "v-m": {"COLOR": "Rojo", "SIZE": "S"},
+        }}, (), context, attrs, ("v-s", "v-m"),
+    )
+    assert result.variant_attributes == (
+        ("v-s", (("COLOR", "Rojo"), ("SIZE", "S"))),
+        ("v-m", (("COLOR", "Rojo"), ("SIZE", "S"))),
+    )
+    assert result.unfilled_variant_attributes == ()
+
+
+def test_same_color_different_suggested_sizes_are_kept_without_dimension_fact() -> None:
+    attrs = (
+        CategoryAttribute(attribute_id="COLOR", allow_variations=True, domain=("Rojo",)),
+        CategoryAttribute(attribute_id="SIZE", allow_variations=True, domain=("S", "M")),
+    )
+    context = _snapshot(context={"variants": [
+        {"variant_key": "v-s"}, {"variant_key": "v-m"},
+    ]})
+    result = ChannelOptionalAttributeService._extract(
+        {"variant_attributes": {
+            "v-s": {"COLOR": "Rojo", "SIZE": "S"},
+            "v-m": {"COLOR": "Rojo", "SIZE": "M"},
+        }}, (), context, attrs, ("v-s", "v-m"),
+    )
+    assert result.variant_attributes == (
+        ("v-s", (("COLOR", "Rojo"), ("SIZE", "S"))),
+        ("v-m", (("COLOR", "Rojo"), ("SIZE", "M"))),
+    )
+    assert result.unfilled_variant_attributes == ()
+
+
+def test_custom_domain_value_is_allowed_when_schema_allows_it() -> None:
+    custom = CategoryAttribute(
+        attribute_id="PATTERN", domain=("Liso",), allow_custom_value=True,
+    )
+    result = ChannelOptionalAttributeService._extract(
+        {"PATTERN": "Rayas"}, (custom,), _snapshot(),
+    )
+    assert result.attributes == (("PATTERN", "Rayas"),)
+    assert result.unfilled_attributes == ()
+
+
 def test_variant_invalid_domain_isolated_and_unknown_variant_or_field_rejected() -> None:
     attrs = (
         CategoryAttribute(attribute_id=_MATERIAL),

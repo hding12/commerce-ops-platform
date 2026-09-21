@@ -49,6 +49,9 @@ from commerce_ops.application.channel.adapter import (
     CategoryAttribute,
     CategoryCandidate,
     CategorySearchResult,
+    SizeGrid,
+    SizeGridResult,
+    SizeGridRow,
     ListingPublishResult,
     ListingStatusResult,
     ListingUpdateResult,
@@ -182,8 +185,11 @@ def _rebuild_category_attribute(doc: Mapping[str, Any]) -> CategoryAttribute:
     return CategoryAttribute(
         attribute_id=doc["attribute_id"],
         required=doc.get("required", False),
+        conditional_required=doc.get("conditional_required", False),
         allow_variations=doc.get("allow_variations", False),
         read_only=doc.get("read_only", False),
+        value_type=doc.get("value_type"),
+        allow_custom_value=doc.get("allow_custom_value", False),
         hierarchy=doc.get("hierarchy"),
         domain=doc.get("domain"),
     )
@@ -197,6 +203,35 @@ def _rebuild_attribute_schema_result(doc: Mapping[str, Any]) -> AttributeSchemaR
         category_id=doc["category_id"],
         attributes=tuple(_rebuild_category_attribute(item) for item in attributes),
         retrieved_at=_iso_to_aware(doc.get("retrieved_at")),
+    )
+
+
+def _rebuild_size_grid_result(doc: Mapping[str, Any]) -> SizeGridResult:
+    grids = doc.get("grids") or ()
+    if isinstance(grids, str) or not isinstance(grids, (list, tuple)):
+        raise TypeError("channel size grids must be a sequence")
+    rebuilt = []
+    for grid in grids:
+        if not isinstance(grid, Mapping):
+            raise TypeError("channel size grid must be an object")
+        rows = grid.get("rows") or ()
+        if isinstance(rows, str) or not isinstance(rows, (list, tuple)):
+            raise TypeError("channel size grid rows must be a sequence")
+        rebuilt.append(SizeGrid(
+            grid_id=grid["grid_id"], name=grid["name"], domain_id=grid["domain_id"],
+            site_id=grid["site_id"], measure_type=grid.get("measure_type"),
+            filters=dict(grid.get("filters") or {}),
+            rows=tuple(SizeGridRow(
+                row_id=row["row_id"], size=row["size"],
+                filtrable_size=row.get("filtrable_size"),
+                measurements=dict(row.get("measurements") or {}),
+            ) for row in rows),
+        ))
+    return SizeGridResult(
+        category_id=doc["category_id"], domain_id=doc.get("domain_id"),
+        enabled=doc["enabled"], required=doc["required"],
+        static_required_attribute_ids=tuple(doc.get("static_required_attribute_ids") or ()),
+        grids=tuple(rebuilt), retrieved_at=_iso_to_aware(doc.get("retrieved_at")),
     )
 
 
@@ -275,6 +310,7 @@ _SUCCESS_REBUILDERS: Mapping[str, Callable[[Mapping[str, Any]], Any]] = {
     "check_account": _rebuild_account_check_result,
     "search_categories": _rebuild_category_search_result,
     "get_attribute_schema": _rebuild_attribute_schema_result,
+    "get_size_grid_schema": _rebuild_size_grid_result,
     "preflight": _rebuild_preflight_result,
     "publish": _rebuild_listing_publish_result,
     "update": _rebuild_listing_update_result,
@@ -460,6 +496,16 @@ class ChannelAdapterBridge:
 
     def get_attribute_schema(self, account: ChannelAccount, category_id: str) -> AttributeSchemaResult:
         return self._run("get_attribute_schema", account, category_id)
+
+    def get_size_grid_schema(self, account: ChannelAccount, category_id: str, gender: str | None = None, grid_id: str | None = None) -> SizeGridResult:
+        method = getattr(self._adapter, "get_size_grid_schema", None)
+        if not callable(method):
+            raise _invalid("channel adapter does not implement size grid query", field="adapter", reason="missing_method")
+        return self._run("get_size_grid_schema", account, category_id, gender, grid_id)
+
+    def get_size_grid(self, account: ChannelAccount, category_id: str, gender: str | None = None, grid_id: str | None = None) -> SizeGridResult:
+        """短别名，供 Web/Application 尺码行选择器使用。"""
+        return self.get_size_grid_schema(account, category_id, gender, grid_id)
 
     def preflight(self, account: ChannelAccount, plan: ListingPlan) -> PreflightResult:
         return self._run("preflight", account, plan)

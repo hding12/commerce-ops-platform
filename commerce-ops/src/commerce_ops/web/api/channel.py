@@ -156,6 +156,7 @@ from commerce_ops.application.channel import (
     PlanMember,
     PlanValidation,
     Submission,
+    SizeGridResult,
 )
 from commerce_ops.application.channel.media_preparation import (
     ChannelMediaPreparationStatus,
@@ -190,6 +191,8 @@ PRICES_PATH: Final[str] = "/prices"
 CATEGORY_SEARCH_PATH: Final[str] = "/categories/search"
 #: 目标类目属性 Schema 实时查询端点相对路径。
 CATEGORY_ATTRIBUTES_PATH: Final[str] = "/categories/{category_id}/attributes"
+#: 类目尺码表与真实行实时查询端点相对路径。
+SIZE_GRIDS_PATH: Final[str] = "/categories/{category_id}/size-grids"
 #: AI 类目搜索词建议端点相对路径。
 AI_SUGGESTIONS_PATH: Final[str] = "/ai/suggestions"
 #: AI 官方可选属性建议端点相对路径（S7-01af；只读建议，不写任何状态）。
@@ -1635,6 +1638,34 @@ def _execute_category_attributes(
     return _json_data(result.to_public())
 
 
+def _execute_size_grids(
+    query_service: ChannelQueryProtocol,
+    catalog_service: ChannelCatalogService,
+    *,
+    channel_account_key: str,
+    category_id: str,
+    gender: str | None,
+    grid_id: str | None,
+    ctx: ExecutionContext,
+) -> Response:
+    """读取官方启用状态、图表及真实 row_id（全链路只读）。"""
+    _require_read(ctx)
+    _require_sync(ctx)
+    account = _require_account_row(query_service, ctx, channel_account_key)
+    cleaned = _require_category_id(category_id)
+    method = getattr(catalog_service, "get_size_grid", None) or getattr(catalog_service, "size_grid_schema", None)
+    if not callable(method):
+        raise ConfigurationError(
+            "the selected channel does not expose size grid queries",
+            details={"field": "size_grid", "reason": "unsupported"},
+        )
+    cleaned_gender = gender.strip() if isinstance(gender, str) and gender.strip() else None
+    result = method(account, cleaned, cleaned_gender, grid_id)
+    if not isinstance(result, SizeGridResult):
+        raise _invalid_state()
+    return _json_data(result.to_public())
+
+
 def _execute_ai_suggestions(
     query_service: ChannelQueryProtocol,
     ai_service: ChannelAiSuggestionService,
@@ -2238,6 +2269,23 @@ def create_channel_router(
             ctx=ctx,
         )
 
+    @router.get(SIZE_GRIDS_PATH, name="channel:size_grids")
+    def channel_size_grids(
+        category_id: str,
+        channel_account_key: str = Query(default=""),
+        gender: str | None = Query(default=None, max_length=80),
+        grid_id: str | None = Query(default=None, max_length=32),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_size_grids(
+            query_service, catalog_service,
+            channel_account_key=_require_account_key(channel_account_key),
+            category_id=category_id,
+            gender=gender,
+            grid_id=grid_id.strip() if isinstance(grid_id, str) and grid_id.strip() else None,
+            ctx=ctx,
+        )
+
     # ------------------------------------------------------- AI 类目搜索词建议
 
     @router.post(AI_SUGGESTIONS_PATH, name="channel:ai_suggestions")
@@ -2351,6 +2399,7 @@ __all__ = [
     "PRICES_PATH",
     "CATEGORY_SEARCH_PATH",
     "CATEGORY_ATTRIBUTES_PATH",
+    "SIZE_GRIDS_PATH",
     "AI_SUGGESTIONS_PATH",
     "AI_OPTIONAL_ATTRIBUTES_PATH",
     "PLAN_PATH",

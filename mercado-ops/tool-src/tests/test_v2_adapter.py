@@ -30,6 +30,7 @@ from mercado_ops.adapters.v2 import (
     ListingUpdateResult,
     MercadoChannelAdapter,
     PreflightResult,
+    SizeGridResult,
     UncertainReasonKind,
     UncertainTransportError,
     classify_failure_scope,
@@ -222,6 +223,10 @@ def default_plan(**overrides: Any) -> FakePlan:
                 "MODEL": "Poncho Alpaca",
                 "GENDER": "Hombre",
                 "SIZE_GRID_ID": "5682895",
+            },
+            variation_attributes={
+                "sku-rojo": {"SIZE_GRID_ROW_ID": "5682895:1"},
+                "sku-negro": {"SIZE_GRID_ROW_ID": "5682895:1"},
             },
         ),
         "members": (
@@ -641,6 +646,7 @@ class TestPreflight:
         assert checks["gtin_empty_semantics"].ok
         assert checks["listing_type"].ok
 
+
     def test_category_not_found_blocks_confirm(self) -> None:
         transport = _preflight_transport(
             category_response=(404, {}, {"code": "category.not_found", "message": "x"})
@@ -703,6 +709,7 @@ class TestPreflight:
             title="Poncho Andino Alpaca",
             description="d",
             attributes=attributes,
+            variation_attributes=plan.content.variation_attributes,
         )
         plan = FakePlan(**{**plan.__dict__, "content": content})
         adapter = make_adapter(_preflight_transport())
@@ -1542,3 +1549,93 @@ class TestCredentialFailureBoundary:
             )
         assert excinfo.value.kind is ChannelFailureKind.AUTHENTICATION
         assert not isinstance(excinfo.value, UncertainTransportError)
+
+def test_size_grid_schema_returns_real_rows_and_filters() -> None:
+    category = dict(CATEGORY_PONCHOS)
+    category["id"] = "MLC158467"
+    category["settings"] = {"catalog_domain": "MLC-T_SHIRTS"}
+    attrs = [dict(item) for item in ATTRIBUTES_PONCHOS]
+    chart = {
+        "id": 123456,
+        "names": {"MLC": "Tabla Camisola"},
+        "domain_id": "T_SHIRTS",
+        "site_id": "MLC",
+        "measure_type": "BODY_MEASURE",
+        "attributes": [{"id": "GENDER", "values": [{"name": "Mujer"}]}],
+        "rows": [{"id": "123456:1", "attributes": [
+            {"id": "SIZE", "values": [{"name": "M"}]},
+            {"id": "FILTRABLE_SIZE", "values": [{"name": "M"}]},
+            {"id": "CHEST_CIRCUMFERENCE_FROM", "values": [{"struct": {"number": 81, "unit": "cm"}}]},
+        ]}],
+    }
+    transport = make_transport(responses=[
+        (200, {}, category), (200, {}, attrs),
+        (200, {}, {"domains": [{"domain_id": "MLC-T_SHIRTS"}]}),
+        (200, {}, {"id": 77}), (200, {}, {"charts": [chart]}),
+    ])
+    result = make_adapter(transport).get_size_grid_schema(FakeAccount(), "MLC158467", "Mujer")
+    assert isinstance(result, SizeGridResult)
+    assert result.enabled is True
+    assert result.required is True
+    assert result.grids[0].rows[0].row_id == "123456:1"
+    assert result.grids[0].rows[0].measurements["CHEST_CIRCUMFERENCE_FROM"] == "81 cm"
+
+
+def test_attribute_schema_preserves_custom_value_contract() -> None:
+    transport = make_transport(responses=[(200, {}, [{
+        "id": "MATERIAL", "value_type": "string",
+        "tags": {"required": False, "allow_custom_value": True},
+        "values": [{"id": "1", "name": "Algodon"}],
+    }])])
+    result = make_adapter(transport).get_attribute_schema(FakeAccount(), "MLC158467")
+    attribute = result.attributes[0]
+    assert attribute.value_type == "string"
+    assert attribute.allow_custom_value is True
+    assert attribute.to_public()["allow_custom_value"] is True
+
+
+@pytest.mark.parametrize("wrong", [{"domain_id": "SHOES"}, {"site_id": "MLA"}])
+def test_size_grid_query_rejects_other_context(wrong) -> None:
+    chart = {"id": "123", "domain_id": "T_SHIRTS", "site_id": "MLC", "names": {"MLC": "Fixture"}, "rows": [], **wrong}
+    transport = make_transport(responses=[
+        (200, {}, {"id": "MLC158467", "settings": {"catalog_domain": "MLC-T_SHIRTS"}}),
+        (200, {}, []), (200, {}, {"domains": [{"domain_id": "MLC-T_SHIRTS"}]}),
+        (200, {}, {"id": 77}), (200, {}, chart),
+    ])
+    with pytest.raises(ChannelError) as error:
+        make_adapter(transport).get_size_grid_schema(FakeAccount(), "MLC158467", grid_id="123")
+    assert error.value.code == "size_grid_context_mismatch"
+
+
+def test_size_grid_query_does_not_invent_missing_row_id() -> None:
+    chart = {"id": "123", "domain_id": "OTHER", "site_id": "MLC", "names": {"MLC": "Fixture"},
+             "rows": [{"attributes": [{"id": "SIZE", "values": [{"name": "M"}]}]}]}
+    transport = make_transport(responses=[
+        (200, {}, {"id": "MLC99999", "settings": {"catalog_domain": "MLC-OTHER"}}),
+        (200, {}, [{"id": "SIZE", "tags": {"allow_variations": True}}]),
+        (200, {}, {"domains": [{"domain_id": "MLC-OTHER"}]}),
+        (200, {}, {"id": 77}), (200, {}, chart),
+    ])
+    result = make_adapter(transport).get_size_grid_schema(FakeAccount(), "MLC99999", grid_id="123")
+    assert result.enabled is True
+    assert result.required is False  # capability alone is not a requirement
+    assert result.grids[0].rows == ()
+
+
+def test_confirmed_category_grid_requirement_reaches_schema() -> None:
+    transport = make_transport(responses=[(200, {}, [
+        {"id": "SIZE_GRID_ID", "tags": {}},
+        {"id": "SIZE_GRID_ROW_ID", "tags": {"read_only": True}},
+    ])])
+    attrs = make_adapter(transport).get_attribute_schema(FakeAccount(), "MLC158467").attributes
+    assert all(attr.required for attr in attrs)
+    assert attrs[1].read_only is True
+
+
+def test_size_grid_rows_cover_every_member_even_when_entry_absent() -> None:
+    from mercado_ops.adapters.v2 import rules
+    plan = FakePlan(members=(FakePlanMember("SKU-1", "a"), FakePlanMember("SKU-2", "b")),
+                    content=FakeContent(category_id="MLC158467", attributes={"SIZE_GRID_ID": "123"},
+                                        variation_attributes={"SKU-1": {"SIZE_GRID_ROW_ID": "123:1"}}))
+    findings = rules.check_size_chart_requirement(plan, {"id": "MLC158467"}, [{"id": "SIZE", "tags": {"allow_variations": True}}])
+    assert any(not row.ok and row.code == "size_grid_row_missing" and row.internal_sku == "SKU-2" for row in findings)

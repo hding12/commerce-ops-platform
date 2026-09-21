@@ -63,6 +63,9 @@ from .adapter import (
     ListingUpdateResult,
     PreflightItemResult,
     PreflightResult,
+    SizeGrid,
+    SizeGridResult,
+    SizeGridRow,
 )
 from .attempts import (
     AttemptKind,
@@ -334,6 +337,9 @@ __all__ = [
     "AttributeSchemaResult",
     "PreflightItemResult",
     "PreflightResult",
+    "SizeGrid",
+    "SizeGridResult",
+    "SizeGridRow",
     "ListingPublishResult",
     "ListingUpdateResult",
     "ListingStatusResult",

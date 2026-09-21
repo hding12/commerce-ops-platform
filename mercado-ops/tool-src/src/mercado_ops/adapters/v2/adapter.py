@@ -25,6 +25,7 @@ read_listing）。包边界与纪律：
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -59,6 +60,9 @@ from .contracts import (
     MAX_DESCRIPTION_LENGTH,
     PreflightItemResult,
     PreflightResult,
+    SizeGrid,
+    SizeGridResult,
+    SizeGridRow,
     is_mercado_libre,
     token_value,
 )
@@ -247,7 +251,7 @@ class MercadoChannelAdapter:
     ) -> AttributeSchemaResult:
         self._require_mercado_account(account)
         category_id = clean_required_free_text(category_id, field="category_id", max_length=64)
-        if not category_id.startswith(self._site_id):
+        if re.fullmatch(re.escape(self._site_id) + r"[0-9]+", category_id) is None:
             raise ChannelError(
                 ChannelFailureKind.LISTING,
                 "category id must belong to the configured Mercado site",
@@ -274,13 +278,24 @@ class MercadoChannelAdapter:
             seen.add(attr_id)
             tags = attribute.get("tags")
             required = bool(isinstance(tags, Mapping) and tags.get("required") is True)
+            if category_id in rules.SIZE_CHART_REQUIRED_CATEGORIES and attr_id in {"SIZE_GRID_ID", "SIZE_GRID_ROW_ID"}:
+                required = True
+            conditional_required = bool(
+                isinstance(tags, Mapping)
+                and (tags.get("conditional_required") is True or tags.get("new_required") is True)
+            )
             domain = rules.attribute_domain_names(attribute)
+            value_type = attribute.get("value_type")
+            allow_custom_value = rules.attribute_allows_custom_value(attribute)
             try:
                 attributes.append(
                     CategoryAttribute(
                         attribute_id=attr_id,
                         required=required,
+                        conditional_required=conditional_required,
                         domain=domain,
+                        value_type=value_type if isinstance(value_type, str) else None,
+                        allow_custom_value=allow_custom_value,
                         allow_variations=attr_id in variation_capable_ids,
                         read_only=attr_id in read_only_ids,
                         hierarchy=(attribute.get("hierarchy") if isinstance(attribute.get("hierarchy"), str) and attribute.get("hierarchy") else None),
@@ -293,6 +308,131 @@ class MercadoChannelAdapter:
             attributes=tuple(attributes),
             retrieved_at=utc_now(),
         )
+
+    def get_size_grid_schema(
+        self, account: ChannelAccountView, category_id: str, gender: str | None = None, grid_id: str | None = None
+    ) -> SizeGridResult:
+        """读取类目可用尺码表及真实行；所有调用均为渠道只读查询。"""
+        self._require_mercado_account(account)
+        category_id = clean_required_free_text(category_id, field="category_id", max_length=64)
+        if re.fullmatch(re.escape(self._site_id) + r"[0-9]+", category_id) is None:
+            raise ChannelError(ChannelFailureKind.LISTING, "category id must belong to the configured Mercado site", code="category_off_site")
+        if grid_id is not None and rules._GRID_ID_RE.fullmatch(grid_id.strip()) is None:
+            raise ChannelError(ChannelFailureKind.LISTING, "size grid id is invalid", code="size_grid_invalid")
+        grid_id = grid_id.strip() if grid_id is not None else None
+        try:
+            category = self._client.get_category(category_id)
+            raw_attributes = self._client.get_category_attributes(category_id)
+            active_doc = self._client.get_active_size_chart_domains(credential_ref=account.credential_ref)
+            user = self._client.get_current_user(credential_ref=account.credential_ref)
+            domain_id = rules.category_domain_id(category)
+            active_domains = active_doc.get("domains") if isinstance(active_doc, Mapping) else ()
+            enabled_domains = {
+                item.get("domain_id") for item in active_domains
+                if isinstance(item, Mapping) and isinstance(item.get("domain_id"), str)
+            }
+            enabled = domain_id is not None and domain_id in enabled_domains
+            static_required = tuple(rules.required_attribute_ids(raw_attributes))
+            size_dimension = "SIZE" in rules.variation_attribute_ids(raw_attributes)
+            # 服饰 domain 的 SIZE_GRID_ID 必填事实以官方 domain 规则和类目 SIZE
+            # 维度共同判定；active_domains 只表示能力启用，不单独推出必填。
+            required = bool(category_id in rules.SIZE_CHART_REQUIRED_CATEGORIES or domain_id in rules.SIZE_CHART_DOMAINS or "SIZE_GRID_ID" in static_required)
+            if not domain_id or not enabled:
+                return SizeGridResult(category_id=category_id, domain_id=domain_id, enabled=enabled, required=required, static_required_attribute_ids=static_required, grids=())
+            filters: list[dict[str, Any]] = []
+            if gender:
+                filters.append({"id": "GENDER", "values": [{"name": gender}]})
+            search_doc = ({"charts": [self._client.get_size_chart(grid_id, credential_ref=account.credential_ref)]}
+                          if grid_id else self._client.search_size_charts(domain_id=domain_id.split("-", 1)[-1], seller_id=user.get("id"), attributes=filters, credential_ref=account.credential_ref))
+        except CredentialFailure as exc:
+            raise ChannelError(ChannelFailureKind.AUTHENTICATION, "credential for the account is unavailable", code="credential_unavailable") from exc
+        except (TransportFailure, HttpFailure) as exc:
+            if isinstance(exc, TransportFailure):
+                raise self._uncertain_from_transport(exc) from exc
+            raise self._channel_error_from_http(exc) from exc
+        raw_charts = search_doc.get("charts")
+        if not isinstance(raw_charts, list):
+            raise UncertainTransportError(UncertainReasonKind.MALFORMED_RESPONSE, _stable_uncertain_message(UncertainReasonKind.MALFORMED_RESPONSE), method="POST", endpoint="catalog/charts/search")
+        grids: list[SizeGrid] = []
+        for raw in raw_charts:
+            if not isinstance(raw, Mapping):
+                continue
+            if not isinstance(raw.get("rows"), list) and raw.get("id") is not None:
+                try:
+                    raw = self._client.get_size_chart(str(raw["id"]), credential_ref=account.credential_ref)
+                except (TransportFailure, HttpFailure) as exc:
+                    if isinstance(exc, TransportFailure):
+                        raise self._uncertain_from_transport(exc) from exc
+                    raise self._channel_error_from_http(exc) from exc
+            grid_id = raw.get("id")
+            if grid_id is None:
+                continue
+            grid_id = str(grid_id)
+            raw_domain = raw.get("domain_id")
+            expected_domain = domain_id.removeprefix(self._site_id + "-")
+            actual_domain = raw_domain.removeprefix(self._site_id + "-") if isinstance(raw_domain, str) else None
+            if raw.get("site_id") != self._site_id or actual_domain != expected_domain:
+                raise ChannelError(ChannelFailureKind.LISTING, "size grid does not match the category domain and site", code="size_grid_context_mismatch")
+            name_doc = raw.get("names") or raw.get("name")
+            if isinstance(name_doc, Mapping):
+                name = name_doc.get(self._site_id) or next(iter(name_doc.values()), None)
+            else:
+                name = name_doc
+            if not isinstance(name, str) or not name.strip():
+                name = f"Size grid {grid_id}"
+            grid_filters: dict[str, str] = {}
+            for attr in raw.get("attributes", ()) if isinstance(raw.get("attributes"), list) else ():
+                if not isinstance(attr, Mapping) or not isinstance(attr.get("id"), str):
+                    continue
+                values = attr.get("values")
+                if isinstance(values, list) and values and isinstance(values[0], Mapping):
+                    value_name = values[0].get("name")
+                    if isinstance(value_name, str) and value_name.strip():
+                        grid_filters[attr["id"]] = value_name.strip()
+            rows: list[SizeGridRow] = []
+            raw_rows = raw.get("rows")
+            if isinstance(raw_rows, list):
+                for index, raw_row in enumerate(raw_rows, start=1):
+                    if not isinstance(raw_row, Mapping):
+                        continue
+                    row_id = raw_row.get("id") or raw_row.get("row_id")
+                    if row_id is None:
+                        # row_id 是渠道返回的不可替代身份，不能用本地序号伪造。
+                        continue
+                    size = None
+                    filtrable = None
+                    measurements: dict[str, str] = {}
+                    for attr in raw_row.get("attributes", ()) if isinstance(raw_row.get("attributes"), list) else ():
+                        if not isinstance(attr, Mapping) or not isinstance(attr.get("id"), str):
+                            continue
+                        attr_id = attr["id"]
+                        values = attr.get("values")
+                        value = values[0] if isinstance(values, list) and values and isinstance(values[0], Mapping) else None
+                        if not isinstance(value, Mapping):
+                            continue
+                        text = value.get("name")
+                        struct = value.get("struct")
+                        if isinstance(struct, Mapping) and struct.get("number") is not None:
+                            text = f"{struct['number']} {struct.get('unit', '')}".strip()
+                        if not isinstance(text, str) or not text.strip():
+                            continue
+                        text = text.strip()
+                        if attr_id == "SIZE":
+                            size = text
+                        elif attr_id == "FILTRABLE_SIZE":
+                            filtrable = text
+                        elif attr_id not in {"SIZE", "FILTRABLE_SIZE"}:
+                            measurements[attr_id] = text
+                    if isinstance(size, str):
+                        try:
+                            rows.append(SizeGridRow(row_id=str(row_id), size=size, filtrable_size=filtrable, measurements=measurements))
+                        except Exception:
+                            continue
+            try:
+                grids.append(SizeGrid(grid_id=grid_id, name=name.strip(), domain_id=domain_id.split("-", 1)[-1], site_id=self._site_id, measure_type=raw.get("measure_type") if isinstance(raw.get("measure_type"), str) else None, filters=grid_filters, rows=tuple(rows)))
+            except Exception:
+                continue
+        return SizeGridResult(category_id=category_id, domain_id=domain_id, enabled=enabled, required=required, static_required_attribute_ids=static_required, grids=tuple(grids), retrieved_at=utc_now())
 
     # ------------------------------------------------------------------
     # 4. 最终 Preflight（实时类目/必填属性查询 + 确定性计划检查）
