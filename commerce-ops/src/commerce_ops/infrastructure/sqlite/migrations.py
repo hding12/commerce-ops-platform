@@ -695,6 +695,45 @@ BEGIN
 END
 """
 
+# Product structure append intent (immutable): a single incremental Variant
+# allocation request persisted with the mutation journal.  This is deliberately
+# separate from product_apply_intents: the latter is the first-apply, full
+# allocation contract and must keep rejecting an already allocated Product.
+_PRODUCT_STRUCTURE_INTENTS_DDL = """
+CREATE TABLE product_structure_intents (
+    mutation_id      TEXT PRIMARY KEY NOT NULL
+                     REFERENCES mutation_intents (mutation_id)
+                     CHECK (mutation_id <> ''
+                            AND mutation_id NOT GLOB
+                                '*[' || char(1) || '-' || char(31)
+                                || char(127) || ']*'),
+    sku_request_json TEXT NOT NULL
+                     CHECK (sku_request_json <> '')
+                     CHECK (sku_request_json NOT GLOB
+                                '*[' || char(1) || '-' || char(31)
+                                || char(127) || ']*')
+                     CHECK (CASE WHEN json_valid(sku_request_json)
+                                 THEN json_type(sku_request_json) = 'object'
+                                 ELSE 0 END)
+)
+"""
+
+_PRODUCT_STRUCTURE_INTENTS_NO_UPDATE_DDL = """
+CREATE TRIGGER product_structure_intents_no_update
+BEFORE UPDATE ON product_structure_intents
+BEGIN
+    SELECT RAISE(ABORT, 'product_structure_intents are immutable');
+END
+"""
+
+_PRODUCT_STRUCTURE_INTENTS_NO_DELETE_DDL = """
+CREATE TRIGGER product_structure_intents_no_delete
+BEFORE DELETE ON product_structure_intents
+BEGIN
+    SELECT RAISE(ABORT, 'product_structure_intents are immutable');
+END
+"""
+
 
 # ---------------------------------------------------------------- 版本 6 DDL（S2-04C3A）
 
@@ -3840,6 +3879,15 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         name="create-write-authorization",
         statements=(
             _WRITE_AUTHORIZATION_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=18,
+        name="create-product-structure-intents",
+        statements=(
+            _PRODUCT_STRUCTURE_INTENTS_DDL,
+            _PRODUCT_STRUCTURE_INTENTS_NO_UPDATE_DDL,
+            _PRODUCT_STRUCTURE_INTENTS_NO_DELETE_DDL,
         ),
     ),
 )

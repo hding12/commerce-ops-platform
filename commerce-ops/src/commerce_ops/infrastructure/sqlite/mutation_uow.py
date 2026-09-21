@@ -112,6 +112,7 @@ from commerce_ops.application.product import (
     InitialHeroVersionIntent,
     SkuAllocationRequest,
     SkuAllocationResult,
+    build_internal_sku,
     decode_initial_hero_version_intent,
     decode_sku_allocation_request,
     derive_hero_version_name_key,
@@ -123,6 +124,7 @@ from commerce_ops.application.media.assets import ProductGalleryAsset
 from ._time import decode_datetime, encode_datetime
 from .database import SQLiteDatabase
 from .sku_repository import (
+    allocate_additions_in_transaction,
     allocate_batch_in_transaction,
     fetch_allocation_on_connection,
 )
@@ -319,6 +321,7 @@ _ALL_FINALIZE_TABLES = (
     "product_revisions",
     "audit_events",
     "product_apply_intents",
+    "product_structure_intents",
     "sku_counters",
     "sku_product_allocations",
     "sku_assignments",
@@ -379,6 +382,7 @@ _PENDING_TABLES = (
     "mutation_journal",
     "mutation_intents",
     "product_apply_intents",
+    "product_structure_intents",
     "product_initial_hero_intents",
 )
 
@@ -391,6 +395,7 @@ _ORDINARY_FINALIZE_TABLES = (
     "product_revisions",
     "audit_events",
     "product_apply_intents",
+    "product_structure_intents",
     "product_initial_hero_intents",
 )
 
@@ -663,6 +668,19 @@ class SQLiteMutationUnitOfWork:
             intent, journal, artifact, sku_request=sku_request, hero_intent=hero_intent
         )
 
+    def create_structure_pending(
+        self,
+        intent: MutationIntent,
+        journal: MutationJournalRecord,
+        artifact: StagedRevisionArtifact,
+        sku_request: SkuAllocationRequest,
+    ) -> MutationJournalRecord:
+        """原子持久化增量 structure intent；首版 Product Apply 合同保持独立。"""
+        return self._persist_pending(
+            intent, journal, artifact, sku_request=None,
+            structure_sku_request=sku_request,
+        )
+
     def _persist_pending(
         self,
         intent: MutationIntent,
@@ -670,6 +688,7 @@ class SQLiteMutationUnitOfWork:
         artifact: StagedRevisionArtifact,
         *,
         sku_request: SkuAllocationRequest | None,
+        structure_sku_request: SkuAllocationRequest | None = None,
         hero_intent: InitialHeroVersionIntent | None = None,
     ) -> MutationJournalRecord:
         """create_pending / create_product_pending 共享的原子持久化核心。
@@ -698,6 +717,16 @@ class SQLiteMutationUnitOfWork:
             raise InvalidArgumentError(
                 "sku_request must be a validated SkuAllocationRequest",
                 details={"field": "sku_request", "reason": "invalid_type"},
+            )
+        if structure_sku_request is not None and not isinstance(structure_sku_request, SkuAllocationRequest):
+            raise InvalidArgumentError(
+                "structure_sku_request must be a validated SkuAllocationRequest",
+                details={"field": "structure_sku_request", "reason": "invalid_type"},
+            )
+        if sku_request is not None and structure_sku_request is not None:
+            raise InvalidArgumentError(
+                "a pending mutation cannot carry two sku intents",
+                details={"field": "sku_request", "reason": "conflicting_intents"},
             )
         if hero_intent is not None and not isinstance(hero_intent, InitialHeroVersionIntent):
             raise InvalidArgumentError(
@@ -737,6 +766,8 @@ class SQLiteMutationUnitOfWork:
                 self._insert_intent(conn, intent)
                 if sku_request is not None:
                     self._insert_product_apply_intent(conn, journal.mutation_id, sku_request)
+                if structure_sku_request is not None:
+                    self._insert_product_structure_intent(conn, journal.mutation_id, structure_sku_request)
                 if hero_intent is not None:
                     self._insert_hero_intent(conn, journal.mutation_id, hero_intent)
             return self._read_journal(conn, journal.mutation_id)
@@ -755,6 +786,15 @@ class SQLiteMutationUnitOfWork:
         conn.execute(
             "INSERT INTO product_apply_intents (mutation_id, sku_request_json)"
             " VALUES (?, ?)",
+            (mutation_id, encode_sku_allocation_request(sku_request)),
+        )
+
+    @staticmethod
+    def _insert_product_structure_intent(
+        conn: sqlite3.Connection, mutation_id: str, sku_request: SkuAllocationRequest
+    ) -> None:
+        conn.execute(
+            "INSERT INTO product_structure_intents (mutation_id, sku_request_json) VALUES (?, ?)",
             (mutation_id, encode_sku_allocation_request(sku_request)),
         )
 
@@ -939,6 +979,8 @@ class SQLiteMutationUnitOfWork:
                     # finalize_product_success 完成：普通 finalize 不得产生无 SKU 的
                     # completed Product（fail-closed）。
                     raise _sku_intent_present()
+                if _structure_intent_row_exists(conn, pending.mutation_id):
+                    raise _structure_intent_present()
                 if _hero_intent_row_exists(conn, pending.mutation_id):
                     # 带持久初始 Hero intent 的 pending（含 SKU intent 行被外部移除的
                     # 漂移态）同样只能经 Product Apply 专用 finalize/recovery 完成：
@@ -968,6 +1010,53 @@ class SQLiteMutationUnitOfWork:
             raise self._classify_finalize_conflict(
                 conn, metadata, audit_event
             ) from exc
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def finalize_structure_success(
+        self,
+        metadata: RevisionMetadata,
+        audit_event: AuditEvent,
+        completed_at: datetime,
+    ) -> tuple[MutationJournalRecord, SkuAllocationResult]:
+        """在一个事务内追加 SKU、Revision、Audit 并完成 structure journal。"""
+        if not isinstance(metadata, RevisionMetadata) or not isinstance(audit_event, AuditEvent):
+            raise InvalidArgumentError("metadata and audit_event must be validated", details={"reason": "invalid_type"})
+        completed_at = ensure_aware_datetime(completed_at, field="completed_at")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn, _ALL_FINALIZE_TABLES)
+            with self._database.transaction(conn):
+                row = conn.execute("SELECT * FROM mutation_journal WHERE mutation_id = ?", (metadata.mutation_id,)).fetchone()
+                if row is None:
+                    raise NotFoundError("mutation journal record not found", details={"reason": "missing_record"})
+                pending = _parse_journal_row(row)
+                if pending.status is not MutationStatus.PENDING:
+                    raise InvalidStateError("only pending journal records can be finalized", details={"reason": "not_pending"})
+                intent = self._read_intent_locked(conn, pending)
+                request = _read_structure_sku_request_locked(conn, pending.mutation_id)
+                if request is None:
+                    raise _structure_intent_missing()
+                if _sku_intent_row_exists(conn, pending.mutation_id) or _hero_intent_row_exists(conn, pending.mutation_id):
+                    raise _structure_intent_present()
+                self._require_metadata_matches_pending(metadata, intent, pending)
+                self._require_completion_audit(audit_event, intent, pending)
+                allocation = allocate_additions_in_transaction(conn, request, completed_at)
+                self._insert_metadata(conn, metadata)
+                self._insert_audit(conn, audit_event)
+                completed = pending.mark_completed(completed_at=completed_at)
+                cursor = conn.execute(
+                    "UPDATE mutation_journal SET status='completed', updated_at=?, completed_at=? "
+                    "WHERE mutation_id=? AND status='pending'",
+                    (encode_datetime(completed.updated_at), encode_datetime(completed.completed_at), pending.mutation_id),
+                )
+                if cursor.rowcount != 1:
+                    raise InvalidStateError("mutation journal record was changed concurrently", details={"reason": "concurrent_transition"})
+            return self._read_journal(conn, metadata.mutation_id), allocation
+        except sqlite3.IntegrityError as exc:
+            raise self._classify_finalize_conflict(conn, metadata, audit_event) from exc
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
@@ -1463,6 +1552,9 @@ class SQLiteMutationUnitOfWork:
                 intent = self._read_intent_locked(conn, pending)
                 # Product Apply 识别：持久 SKU intent 存在时，恢复必须一并补齐 SKU。
                 sku_request = _read_sku_request_locked(conn, pending.mutation_id)
+                structure_request = _read_structure_sku_request_locked(conn, pending.mutation_id)
+                if sku_request is not None and structure_request is not None:
+                    raise _corrupt_record()
                 if sku_request is not None and fetch_allocation_on_connection(
                     conn, sku_request.product_key
                 ) is not None:
@@ -1556,6 +1648,32 @@ class SQLiteMutationUnitOfWork:
                 if sku_request is not None:
                     # 同一恢复事务内补齐 SKU（assigned_at == 显式 completed_at）。
                     allocate_batch_in_transaction(conn, sku_request, completed_at)
+                if structure_request is not None:
+                    allocation = fetch_allocation_on_connection(conn, structure_request.product_key)
+                    if allocation is None:
+                        raise ConflictError(
+                            "the product has no existing sku allocation",
+                            details={"reason": "product_allocation_missing"},
+                        )
+                    existing = {item.variant_id: item for item in allocation.assignments}
+                    expected = {
+                        item.variant_id: item for item in structure_request.variants
+                    }
+                    matched = 0
+                    for variant in structure_request.variants:
+                        current = existing.get(variant.variant_id)
+                        if current is None:
+                            continue
+                        expected_sku = build_internal_sku(
+                            structure_request.category_code, allocation.product_number, variant.basis
+                        )
+                        if current.variant_key != variant.variant_key or current.internal_sku != expected_sku or current.basis != variant.basis:
+                            raise ConflictError("existing structure sku conflicts", details={"reason": "sku_conflict"})
+                        matched += 1
+                    if matched == 0:
+                        allocate_additions_in_transaction(conn, structure_request, completed_at)
+                    elif matched != len(structure_request.variants):
+                        raise ConflictError("structure sku allocation is partial", details={"reason": "partial_sku_allocation"})
                 if hero_intent is not None and hero_row is None:
                     # 同一恢复事务内创建 READY Hero Version（缺失时才插入；既有
                     # 完全一致行在上面核对后原样保留，不重复创建）。
@@ -1679,6 +1797,27 @@ def _sku_intent_row_exists(conn: sqlite3.Connection, mutation_id: str) -> bool:
     return row is not None
 
 
+def _structure_intent_row_exists(conn: sqlite3.Connection, mutation_id: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM product_structure_intents WHERE mutation_id = ? LIMIT 1", (mutation_id,)
+    ).fetchone()
+    return row is not None
+
+
+def _structure_intent_present() -> ConflictError:
+    return ConflictError(
+        "this mutation carries a product structure intent",
+        details={"reason": "structure_intent_present"},
+    )
+
+
+def _structure_intent_missing() -> ConflictError:
+    return ConflictError(
+        "product structure sku intent is missing",
+        details={"reason": "structure_intent_missing"},
+    )
+
+
 def _decode_sku_intent_row(row: sqlite3.Row) -> SkuAllocationRequest:
     """把 product_apply_intents 行严格解码回 SkuAllocationRequest。
 
@@ -1697,6 +1836,17 @@ def _read_sku_request_locked(
     """事务内按 mutation_id 读取 Product Apply SKU intent；不存在返回 None。"""
     row = conn.execute(
         "SELECT * FROM product_apply_intents WHERE mutation_id = ?", (mutation_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    return _decode_sku_intent_row(row)
+
+
+def _read_structure_sku_request_locked(
+    conn: sqlite3.Connection, mutation_id: str
+) -> SkuAllocationRequest | None:
+    row = conn.execute(
+        "SELECT * FROM product_structure_intents WHERE mutation_id = ?", (mutation_id,)
     ).fetchone()
     if row is None:
         return None

@@ -899,6 +899,7 @@ class Runtime:
         inventory_services: Any | None = None,
         channel_services: Any | None = None,
         product_catalog: Any | None = None,
+        product_structure: Any | None = None,
     ) -> "WebDependencies":
         """构建可直接传给 ``create_app`` 的 Web 依赖（字段名一一对应）。
 
@@ -1081,6 +1082,7 @@ class Runtime:
             inventory_services=inventory_services,
             channel_services=channel_services,
             product_catalog=product_catalog,
+            product_structure=product_structure,
         )
 
     def worker_bundle(self) -> "WorkerBundle":
@@ -1121,6 +1123,7 @@ class WebDependencies:
     # S7 商品库修复：商品目录页面组注入（production = ``Runtime.product_catalog_query``；
     # 确实注入时 ``create_app`` 同时注册列表页与 ``/products/{product_key}`` 落地页）。
     product_catalog: Any | None = None
+    product_structure: Any | None = None
 
     def to_create_app_kwargs(self) -> dict[str, Any]:
         """返回可直接 ``create_app(**kwargs)`` 的参数字典（浅拷贝，安全标量）。"""
@@ -1136,6 +1139,7 @@ class WebDependencies:
             "inventory_services": self.inventory_services,
             "channel_services": self.channel_services,
             "product_catalog": self.product_catalog,
+            "product_structure": self.product_structure,
         }
 
     def __repr__(self) -> str:
@@ -1147,6 +1151,7 @@ class WebDependencies:
                 ("inventory", self.inventory_services),
                 ("channel", self.channel_services),
                 ("product_catalog", self.product_catalog),
+                ("product_structure", self.product_structure),
             )
             if value is not None
         ]

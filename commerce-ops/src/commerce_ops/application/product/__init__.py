@@ -68,6 +68,14 @@ from .sku import (
     SkuVariantRequest,
     build_internal_sku,
 )
+from .structure import (
+    STRUCTURE_OPERATION,
+    ProductStructureService,
+    StructureMutationUnitOfWorkAdapter,
+    StructureCreateCommand,
+    StructureCreateResult,
+    normalize_display_name,
+)
 
 __all__ = [
     "SkuGenerationBasis",
@@ -77,6 +85,12 @@ __all__ = [
     "SkuAllocationResult",
     "SkuRegistryPort",
     "build_internal_sku",
+    "STRUCTURE_OPERATION",
+    "ProductStructureService",
+    "StructureCreateCommand",
+    "StructureCreateResult",
+    "StructureMutationUnitOfWorkAdapter",
+    "normalize_display_name",
     # S2-04C2 Product Apply（冻结）
     "PRODUCT_APPLY_OPERATION",
     "GalleryAssetFact",

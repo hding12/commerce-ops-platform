@@ -519,6 +519,74 @@ def fetch_allocation_on_connection(
     return _decode_allocation(list(rows))
 
 
+def allocate_additions_in_transaction(
+    conn: sqlite3.Connection,
+    request: SkuAllocationRequest,
+    assigned_at: datetime,
+) -> SkuAllocationResult:
+    """追加 Variant；保留既有 Product allocation 与 product_number。
+
+    该路径故意不调用 ``allocate_batch_in_transaction``：结构 mutation 只能向
+    已有 Product 追加 SKU，不能重建首批分配，也不能推进品类计数器。
+    """
+    encoded_ts = encode_datetime(assigned_at)
+    row = conn.execute(
+        "SELECT product_id, product_key, product_type_key, category_code, product_number,"
+        "legacy_key FROM sku_product_allocations WHERE product_key = ?",
+        (request.product_key,),
+    ).fetchone()
+    if row is None:
+        raise ConflictError(
+            "the product has no existing sku allocation",
+            details={"reason": "product_allocation_missing"},
+        )
+    if tuple(row[k] for k in ("product_id", "product_key", "product_type_key", "category_code")) != (
+        request.product_id, request.product_key, request.product_type_key, request.category_code
+    ):
+        raise ConflictError(
+            "the product sku allocation does not match the mutation",
+            details={"reason": "product_allocation_mismatch"},
+        )
+    product_number = row["product_number"]
+    if isinstance(product_number, bool) or not isinstance(product_number, int) or product_number < 1:
+        raise _corrupt_record()
+    existing = conn.execute(
+        "SELECT variant_id, variant_key, internal_sku FROM sku_assignments WHERE product_id = ?",
+        (request.product_id,),
+    ).fetchall()
+    existing_ids = {item["variant_id"] for item in existing}
+    existing_keys = {item["variant_key"] for item in existing}
+    skus = tuple(build_internal_sku(request.category_code, product_number, item.basis) for item in request.variants)
+    if len(set(skus)) != len(skus):
+        raise ConflictError("two variants resolve to the same internal sku", details={"reason": "duplicate_internal_sku"})
+    if any(item.variant_id in existing_ids or item.variant_key in existing_keys for item in request.variants):
+        raise ConflictError("a variant is already allocated", details={"reason": "variant_already_allocated"})
+    conflicting = conn.execute(
+        "SELECT 1 FROM sku_assignments WHERE internal_sku IN (%s) LIMIT 1"
+        % ",".join("?" for _ in skus), skus,
+    ).fetchone()
+    if conflicting is not None:
+        raise ConflictError("an internal sku is already allocated", details={"reason": "duplicate_internal_sku"})
+    assignments = tuple(
+        SkuAssignment(
+            internal_sku=sku, product_id=request.product_id, product_key=request.product_key,
+            product_type_key=request.product_type_key, variant_id=item.variant_id,
+            variant_key=item.variant_key, category_code=request.category_code,
+            product_number=product_number, basis=item.basis,
+            product_legacy_key=request.product_legacy_key,
+            variant_legacy_key=item.variant_legacy_key, assigned_at=assigned_at,
+        ) for sku, item in zip(skus, request.variants)
+    )
+    for assignment in assignments:
+        insert_assignment_on_connection(conn, assignment, encoded_ts)
+    return SkuAllocationResult(
+        product_id=request.product_id, product_key=request.product_key,
+        product_type_key=request.product_type_key, category_code=request.category_code,
+        product_number=product_number, product_legacy_key=bool(row["legacy_key"]),
+        assignments=assignments,
+    )
+
+
 class SQLiteSkuRegistryRepository:
     """``SkuRegistryPort`` 的 SQLite 实现（S2-02C）。
 

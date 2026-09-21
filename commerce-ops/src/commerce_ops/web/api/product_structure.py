@@ -1,0 +1,90 @@
+"""正式商品 Style/Variant 结构追加 API。"""
+from __future__ import annotations
+
+from typing import Any, Literal, Protocol, runtime_checkable
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from commerce_ops.application.contracts import ExecutionContext, InvalidArgumentError
+from commerce_ops.application.product.structure import (
+    ProductStructureService, StructureCreateCommand,
+)
+from ..deps import web_execution_context
+
+
+class _StructureBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision_id: str = Field(min_length=1)
+    kind: Literal["style", "variant"]
+    style_id: str | None = None
+    style_key: str | None = None
+    name_es: str | None = None
+    variant_name_es: str | None = None
+    dimensions: dict[str, str | None] = Field(default_factory=dict)
+    fields: dict[str, Any] = Field(default_factory=dict)
+    media_sha256: list[str] = Field(default_factory=list)
+    change_reason: str | None = None
+
+
+@runtime_checkable
+class ProductStructureApiService(Protocol):
+    def options(self, product_key: str, context: ExecutionContext) -> dict[str, Any]: ...
+    def create(self, command: StructureCreateCommand, context: ExecutionContext) -> Any: ...
+
+
+def _parse(body: dict[str, Any]) -> StructureCreateCommand:
+    try:
+        parsed = _StructureBody.model_validate(body)
+    except ValidationError as exc:
+        first = exc.errors(include_url=False)[0] if exc.errors(include_url=False) else {}
+        loc = first.get("loc") or ("payload",)
+        field = str(loc[-1])
+        reason = "missing" if first.get("type") == "missing" else "request_invalid"
+        raise InvalidArgumentError("invalid structure payload", details={"field": field, "reason": reason}) from None
+    return StructureCreateCommand(
+        product_key="", expected_revision_id=parsed.expected_revision_id, kind=parsed.kind,
+        style_id=parsed.style_id, style_key=parsed.style_key, name_es=parsed.name_es,
+        variant_name_es=parsed.variant_name_es, dimensions=parsed.dimensions,
+        fields=parsed.fields, media_sha256=tuple(parsed.media_sha256), change_reason=parsed.change_reason,
+    )
+
+
+def create_product_structure_router(service: ProductStructureApiService) -> APIRouter:
+    if not isinstance(service, ProductStructureApiService):
+        raise TypeError("service must implement ProductStructureApiService")
+    router = APIRouter(prefix="/api/v1/products/{product_key}/structure", tags=["product-structure"])
+
+    @router.get("/options")
+    async def options(product_key: str, ctx: ExecutionContext = Depends(web_execution_context)) -> dict[str, Any]:
+        return {"data": await run_in_threadpool(service.options, product_key, ctx)}
+
+    @router.post("")
+    async def create(
+        product_key: str,
+        request: Request,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise InvalidArgumentError("invalid structure payload", details={"field": "payload", "reason": "invalid_json"}) from None
+        if not isinstance(body, dict):
+            raise InvalidArgumentError("structure payload must be an object", details={"field": "payload", "reason": "invalid_type"})
+        command = _parse(body)
+        command = StructureCreateCommand(
+            product_key=product_key, expected_revision_id=command.expected_revision_id,
+            kind=command.kind, style_id=command.style_id, style_key=command.style_key,
+            name_es=command.name_es, variant_name_es=command.variant_name_es,
+            dimensions=command.dimensions, fields=command.fields,
+            media_sha256=command.media_sha256, change_reason=command.change_reason,
+        )
+        result = await run_in_threadpool(service.create, command, ctx)
+        public = result.to_public() if hasattr(result, "to_public") else result
+        return {"data": public}
+
+    return router
+
+
+__all__ = ["ProductStructureApiService", "create_product_structure_router"]
