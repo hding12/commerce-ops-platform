@@ -94,6 +94,14 @@
         <button id="ai-cancel" class="button button-ghost" type="button" hidden>取消生成</button>
       </div>
 
+      <section id="manual-takeover" class="manual-takeover" hidden aria-labelledby="manual-takeover-title">
+        <h3 id="manual-takeover-title" class="h-card">不用重新生成，也能继续</h3>
+        <p class="hint">优先恢复已有内容，再由你审核修改。原始资料与图片会保留。</p>
+        <button id="manual-recover" type="button" class="button button-primary">继续人工填写</button>
+        <button id="manual-create" type="button" class="button button-ghost">手动建立草稿</button>
+        <p id="manual-takeover-message" class="hint" role="status"></p>
+      </section>
+
       <div id="ai-state" class="ai-state" aria-live="assertive">
         <dl class="ai-facts">
           <div><dt>状态</dt><dd id="ai-status" class="ai-status">未开始</dd></div>
