@@ -59,6 +59,7 @@ FREE_TEXT_TOLERANT_ATTRIBUTE_IDS: frozenset[str] = frozenset({"COLOR"})
 _FIXED_TAGS = frozenset({"fixed", "read_only", "hidden"})
 _REQUIRED_TAG = "required"
 _VARIATION_TAGS = frozenset({"allow_variations", "variation_attribute"})
+_SIZE_GRID_ROW_ID_ATTRIBUTE_ID = "SIZE_GRID_ROW_ID"
 _ROW_ID_RE = re.compile(r"^\d+:\d+$")
 _GRID_ID_RE = re.compile(r"^\d{1,16}$")
 
@@ -264,7 +265,19 @@ def check_required_attributes(
         results: list[Finding] = []
         for member in getattr(plan, "members", ()):
             values = dict(plan_attribute_values(plan))
-            values.update(getattr(plan.content, "variation_attributes", {}).get(member.internal_sku, {}))
+            # Mercado 将 SIZE_GRID_ROW_ID 标为 read_only，因为它不是普通类目
+            # 属性；user_product 的单 SKU payload 却必须把它带到该 SKU 的
+            # item attributes。不要把这个特殊字段并入固定属性冲突检查。
+            variation_values = getattr(plan.content, "variation_attributes", {}).get(
+                member.internal_sku, {}
+            )
+            values.update(
+                {
+                    attr_id: value
+                    for attr_id, value in variation_values.items()
+                    if attr_id != _SIZE_GRID_ROW_ID_ATTRIBUTE_ID
+                }
+            )
             projected = SimpleNamespace(
                 listing_mode="one_listing_per_sku", content=SimpleNamespace(attributes=values)
             )

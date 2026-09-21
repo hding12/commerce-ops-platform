@@ -151,6 +151,7 @@ class FakeContent:
     description: str = "Poncho de alpaca para adultos"
     attributes: Mapping[str, str] | None = None
     catalog_snapshot_hash: str | None = None
+    variation_attributes: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -724,6 +725,39 @@ class TestPreflight:
         result = adapter.preflight(FakeAccount(), plan)
         assert not result.ok
         assert any(item.check == "fixed_attribute_conflict" for item in result.items)
+
+    def test_user_product_size_grid_row_id_is_not_fixed_attribute_conflict(self) -> None:
+        plan = default_plan(
+            account_config_snapshot={
+                "listing_type_id": "gold_pro",
+                "publishing_model": "user_product",
+            },
+            content=FakeContent(
+                category_id="MLC412051",
+                title="Poncho Andino Alpaca",
+                description="d",
+                attributes={
+                    "BRAND": "Generica",
+                    "MODEL": "Poncho Alpaca",
+                    "GENDER": "Hombre",
+                    "SIZE_GRID_ID": "5682895",
+                },
+                variation_attributes={
+                    "sku-rojo": {"SIZE": "M", "SIZE_GRID_ROW_ID": "5682895:1"},
+                    "sku-negro": {"SIZE": "L", "SIZE_GRID_ROW_ID": "5682895:2"},
+                },
+            ),
+        )
+        official_attributes = [
+            *ATTRIBUTES_PONCHOS,
+            {"id": "SIZE_GRID_ROW_ID", "tags": {"read_only": True}},
+        ]
+        findings = rules.check_required_attributes(plan, official_attributes)
+        assert not any(
+            finding.code == "fixed_attribute_conflict"
+            and "SIZE_GRID_ROW_ID" in finding.message
+            for finding in findings
+        )
 
     def test_size_grid_required_domain_missing_grid_fails(self) -> None:
         plan = default_plan()
