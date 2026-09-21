@@ -1693,7 +1693,7 @@ function initSessionPage() {
         return {items:added, warning:rejected.length ? `${rejected.length} 张图片未通过上传检查，已上传的图片可继续使用。` : ""};
       },
       onSubmit: async (values, idempotency) => {
-        const params = kind === "style" ? { name_es: values.name_es } : { style_id: values.style_id, review_name: values.name_es, media_ids: values.media_ids };
+        const params = kind === "style" ? { name_es: values.name_es } : { style_id: values.style_id, review_name: values.name_es, ...(values.media_ids.length ? {media_ids:values.media_ids} : {}) };
         const data = await structureFetch(API.review(sessionId), { method: "POST", idempotency,
           body: reviewRequestBody(version(), kind === "style" ? "create_style" : "create_variant", params) });
         if (!isProjection(data)) throw new Error("保存响应不完整，请刷新确认；不要重复创建。");

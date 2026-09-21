@@ -177,8 +177,8 @@ def test_registry_is_contiguous_and_v17_write_authorization_at_tail() -> None:
     """完整注册表连续；migration 16 在 index 15 追加，当前尾版为 migration 17
     write_authorization；历史版本语句/checksum 不被改写。"""
     registered = get_migrations()
-    assert [migration.version for migration in registered] == list(range(1, 18))
-    assert len({migration.name for migration in registered}) == 17
+    assert [migration.version for migration in registered] == list(range(1, 19))
+    assert len({migration.name for migration in registered}) == 18
     # migration 16（本文件命名阶段）在 index 15，identity 冻结未被改写。
     assert registered[15].version == 16
     assert registered[15].name == _V16_NAME
@@ -224,8 +224,8 @@ def test_fresh_migrate_applies_through_current_tail_and_is_idempotent(db_path) -
     write_authorization）；表/trigger 齐备且幂等、只读检查 ok。"""
     database = SQLiteDatabase(db_path)
     assert database.schema_version() == 0
-    assert database.migrate() == tuple(range(1, 18))
-    assert database.schema_version() == 17
+    assert database.migrate() == tuple(range(1, 19))
+    assert database.schema_version() == 18
     assert _UPLOAD_TABLE in _tables(db_path)
     assert _UPLOAD_TRIGGERS <= _triggers(db_path)
     assert _WRITE_AUTH_TABLE in _tables(db_path)
@@ -233,7 +233,7 @@ def test_fresh_migrate_applies_through_current_tail_and_is_idempotent(db_path) -
     assert database.integrity_check()[0].detail == "ok"
     assert database.foreign_key_check() == ()
     assert database.migrate() == ()
-    assert len(_ledger(db_path)) == 17
+    assert len(_ledger(db_path)) == 18
     assert _count(db_path) == 0
 
 

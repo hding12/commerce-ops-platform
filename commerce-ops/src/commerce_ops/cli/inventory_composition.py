@@ -199,10 +199,8 @@ class _InventoryWorkspaceSkuOverlay:
                     continue
                 if assigned is not None:
                     attach[variant.variant_id] = assigned
-        # Registry 已分配但 Revision 无对应 variant → 额外/跨 Revision assignment。
-        for variant_id in registry:
-            if variant_id not in revision_variant_ids:
-                raise self._invalid()
+        # Registry 是商品累计分配；历史 Revision 不包含后来追加的 Variant。
+        # 仅覆盖本 Revision 已有身份，已有 SKU 一致性仍在上面逐项检查。
         if not attach:
             return product
 

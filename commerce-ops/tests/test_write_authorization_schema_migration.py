@@ -105,14 +105,14 @@ def _row(path: str) -> sqlite3.Row | None:
 # ---------------------------------------------------------------------------
 
 
-def test_registry_tail_is_version_17_write_authorization() -> None:
+def test_registry_preserves_version_17_write_authorization() -> None:
     registered = get_migrations()
-    assert registered[-1].version == 17
-    assert registered[-1].name == _V17_NAME
+    assert registered[-1].version == 18
+    assert registered[-1].name == "create-product-structure-intents"
     assert registered[_V17_INDEX].version == 17
     assert registered[_V17_INDEX].name == _V17_NAME
     assert [m.version for m in registered] == list(range(1, len(registered) + 1))
-    assert len(registered[-1].statements) == _V17_STATEMENT_COUNT
+    assert len(registered[_V17_INDEX].statements) == _V17_STATEMENT_COUNT
     # 历史迁移（index 15 == version 16）名称/内容不被改写（重建校验）。
     assert registered[15].version == 16
     assert registered[15].name == "create-channel-media-uploads"
@@ -124,7 +124,7 @@ def test_registry_tail_is_version_17_write_authorization() -> None:
 
 
 def test_migration_17_statement_creates_single_row_authorization_table() -> None:
-    text = "\n".join(get_migrations()[-1].statements)
+    text = "\n".join(get_migrations()[16].statements)
     assert "CREATE TABLE write_authorization" in text
     assert "id" in text and "CHECK (id = 1)" in text
     assert "report_sha256" in text and "length(report_sha256) = 64" in text
@@ -249,7 +249,7 @@ def test_single_row_constraints_and_upsert(db_path) -> None:
 
 def test_v16_era_ledger_upgrades_to_v17_only_and_stays_read_only(db_path, monkeypatch) -> None:
     """v16 旧台账升级只追加应用 version 17；升级后无授权行、system_state 仍只读。"""
-    real = get_migrations()
+    real = get_migrations()[:17]  # 独立保留历史 v16 -> v17 的单步升级门禁。
     assert real[-1].version == 17
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:-1])
     db = SQLiteDatabase(db_path)

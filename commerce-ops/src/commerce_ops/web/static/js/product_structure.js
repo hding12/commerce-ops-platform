@@ -34,7 +34,7 @@ export async function initProductStructure() {
       }));
       report("");
       openStructureEditor({kind, styles, styleId:selectedStyle?.id,
-        withInitialVariant:kind === "style", requireMedia:true, media, dimensions, fields:options.fields || [],
+        withInitialVariant:kind === "style", requireMedia:true, primaryRoleLabel:"参考图", mediaHint:"所选图片用于新变体详情图。创建后，请在主图页面补齐新变体的主图。", media, dimensions, fields:(options.fields || []).filter(field=>kind === "style" || field.scope !== "style"),
         note:"保存将新增一个 SKU，初始库存为 0。已有 SKU、库存和渠道记录保持不变；发布前需补齐覆盖新变体的主图版本。",
         onSuggest:(values)=>structureFetch(`${base}/name-suggestions`, {method:"POST",body:{kind,style_id:kind === "variant" ? values.style_id : undefined,media_sha256:values.media_ids.slice(0,4),expected_revision_id:options.revision_id}}),
         onUpload:async(files)=>{

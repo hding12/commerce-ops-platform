@@ -29,6 +29,9 @@ export function structureError(payload) {
   const messages = {
     duplicate_style_name: "这个商品已有同名款式，请修改名称。",
     duplicate_variant_name: "这个款式已有同名变体，请修改名称。",
+    duplicate_identity: "相同款式、颜色和尺码的变体已存在，请使用已有变体。",
+    multiple_styles_not_allowed: "此商品类型只允许一个款式，请在已有款式中新增变体。",
+    archived: "请先恢复已归档的款式，再新增变体。",
     duplicate_variant_identity: "相同款式、颜色和尺码的变体已存在，请使用已有变体。",
     revision_chain_mismatch: "商品已被更新。已保留输入，请关闭面板并刷新商品后重新确认。",
     revision_conflict: "商品已被更新。已保留输入，请刷新商品后重新确认。",
@@ -82,7 +85,7 @@ export function openStructureEditor(config) {
   const grid = node("div", null, "structure-image-grid"); imageSection.append(grid);
   const upload = node("input"); upload.type = "file"; upload.accept = "image/jpeg,image/png,image/webp"; upload.multiple = true; upload.hidden = true;
   const uploadButton = button("上传新图片");
-  if (config.onUpload) imageSection.append(uploadButton, upload);
+  if (config.onUpload) {imageHead.append(uploadButton);imageSection.append(upload);}
   const editor = node("section", null, "structure-fields");
   const styleSelect = node("select");
   for (const style of config.styles || []) {
@@ -91,7 +94,7 @@ export function openStructureEditor(config) {
   styleSelect.value = config.styleId || styleSelect.options[0]?.value || "";
   styleSelect.disabled = !!config.lockStyle;
   if (!isStyle) editor.append(field("所属款式", styleSelect));
-  const name = textInput(config.name); name.required = true; name.autocomplete = "off";
+  const name = textInput(config.name); name.required = true; name.maxLength = 120; name.autocomplete = "off";
   const nameError = node("small", null, "structure-field-error"); nameError.id = "structure-name-error";
   name.setAttribute("aria-describedby", nameError.id);
   editor.append(field((isStyle ? "款式名称" : "变体名称") + "（西语） *", name), nameError);
@@ -100,7 +103,7 @@ export function openStructureEditor(config) {
   if (config.onSuggest) editor.append(suggest, aiNote);
   const variantName = textInput();
   if (isStyle && config.withInitialVariant) {
-    variantName.required = true;
+    variantName.required = true; variantName.maxLength = 120;
     editor.append(field("首个变体名称（西语） *", variantName, "新款式与首个变体一起保存。"));
   }
   const dimensionInputs = {};
@@ -115,14 +118,30 @@ export function openStructureEditor(config) {
   }
   const fieldInputs = {};
   for (const spec of config.fields || []) {
-    const input = spec.options?.length ? node("select") : textInput(spec.value || "");
-    if (spec.options?.length) {
-      const empty = node("option", "请选择"); empty.value = ""; input.append(empty);
-      for (const option of spec.options) { const item = node("option", option.label || option.value || option); item.value = option.value ?? option; input.append(item); }
+    const choices = spec.type === "boolean" ? [{value:"true",label:"是"},{value:"false",label:"否"}] : spec.options || [];
+    const input = choices.length ? node("select") : textInput(spec.value || "");
+    if (choices.length) {
+      if (spec.type === "multi_enum") input.multiple = true;
+      else { const empty = node("option", "请选择"); empty.value = ""; input.append(empty); }
+      for (const option of choices) { const item = node("option", option.label || option.value || option); item.value = option.value ?? option; input.append(item); }
       input.value = spec.value ?? "";
     }
-    input.required = !!spec.required; fieldInputs[spec.key] = input;
-    editor.append(field(spec.label + (spec.required ? " *" : ""), input, spec.hint));
+    input.required = !!spec.required;
+    let read = () => input.value;
+    if (spec.type === "multi_enum") read = () => [...input.selectedOptions].map(o=>o.value);
+    if (["integer","decimal","measurement","duration","range"].includes(spec.type)) {input.type="number";input.step=spec.type==="integer" ? "1" : "any";}
+    if (["measurement","duration","range"].includes(spec.type)) {
+      const group = node("div",null,"structure-measure");
+      group.append(input);
+      const maximum = textInput();maximum.type="number";maximum.step="any";maximum.required=!!spec.required;
+      if(spec.type === "range"){ input.placeholder="最小值";maximum.placeholder="最大值";group.append(maximum); }
+      const unit = node("select"); unit.setAttribute("aria-label",spec.label+"单位");
+      for(const value of spec.units || []){const option=node("option",value);option.value=value;unit.append(option);}
+      unit.value=spec.unit || "";group.append(unit);
+      read = () => !input.value && !maximum.value ? "" : spec.type === "range" ? {minimum:input.value,maximum:maximum.value,unit:unit.value} : {amount:input.value,unit:unit.value};
+      editor.append(field(spec.label + (spec.required ? " *" : ""),group,spec.hint));
+    } else editor.append(field(spec.label + (spec.required ? " *" : ""), input, spec.hint));
+    fieldInputs[spec.key] = read;
   }
   if (config.note) editor.append(node("p", config.note, "structure-notice"));
   const error = node("p", null, "alert alert-error"); error.hidden = true; error.setAttribute("role", "alert");
@@ -132,7 +151,7 @@ export function openStructureEditor(config) {
   footer.append(cancel, save); form.append(header, content, error, footer); dialog.append(form); document.body.append(dialog);
   let media = [...(config.media || [])], selected = [...(config.selectedMediaIds || [])], busy = false, aiBusy = false, closed = false, editEpoch = 0, aiEpoch = 0;
   let submissionKey = crypto.randomUUID(), submissionSignature = "";
-  const getValues = () => ({name_es: name.value.trim(), style_id: styleSelect.value, variant_name: variantName.value.trim(), media_ids: [...selected], dimensions: Object.fromEntries(Object.entries(dimensionInputs).map(([key, input]) => [key, input.value.trim()])), fields: Object.fromEntries(Object.entries(fieldInputs).map(([key, input]) => [key, input.value]))});
+  const getValues = () => ({name_es: name.value.trim(), style_id: styleSelect.value, variant_name: variantName.value.trim(), media_ids: [...selected], dimensions: Object.fromEntries(Object.entries(dimensionInputs).map(([key, input]) => [key, input.value.trim()])), fields: Object.fromEntries(Object.entries(fieldInputs).map(([key, read]) => [key, read()]).filter(([,value])=>value!=="" && (!Array.isArray(value) || value.length)))});
   function showError(message) { error.textContent = message; error.hidden = false; }
   function validateName() {
     const names = isStyle ? (config.styles || []).map((s) => s.name) : (config.styles || []).find((s) => s.id === styleSelect.value)?.variantNames || [];
@@ -152,7 +171,7 @@ export function openStructureEditor(config) {
       tile.setAttribute("aria-label", `${item.name || "图片"}${position >= 0 ? `，已选第 ${position + 1} 张` : ""}`);
       const img = node("img"); img.alt = item.name || "参考图片"; img.loading = "lazy";
       if (typeof item.url === "string" && item.url.startsWith("/api/") && !item.url.includes("\\")) img.src = item.url;
-      tile.append(img, node("span", position < 0 ? item.name || "选择" : position === 0 ? "1 · 主图" : `${position + 1} · 详情图`, "structure-image-caption"));
+      tile.append(img, node("span", position < 0 ? item.name || "选择" : position === 0 ? `1 · ${config.primaryRoleLabel || "主图"}` : `${position + 1} · 详情图`, "structure-image-caption"));
       tile.addEventListener("click", () => { if (busy) return; selected = position < 0 ? [...selected, item.id] : selected.filter((id) => id !== item.id); aiEpoch++; renderMedia(); });
       grid.append(tile);
     }

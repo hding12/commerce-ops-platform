@@ -502,7 +502,6 @@ def finish_ai_run_success(
             "proposal ai_run_id must match the completed run",
             details={"field": "proposal", "reason": "ai_run_id_mismatch"},
         )
-    _validate_display_names(proposal.styles)
     running = session.ai_run_audit
     if running is None or running.status is not AiRunAuditStatus.RUNNING:
         raise _invalid_state("running session lost its running audit", reason="invalid_status")
@@ -676,22 +675,6 @@ def edit_variant_size(session: IntakeSession, *, variant_id: object, current: ob
 def _styles_with(session: IntakeSession, styles: tuple[DraftStyle, ...], *, at: object | None) -> IntakeSession:
     proposal = _proposal_of(session)
     return _rebuild(session, at=at, proposal=_copy_proposal(proposal, styles=styles))
-
-
-def _validate_display_names(styles: tuple[DraftStyle, ...]) -> None:
-    """Validate sibling Style/Variant names at every review mutation boundary."""
-    style_names: set[str] = set()
-    for style in styles:
-        style_name = normalize_display_name(style.name_es, field="name_es")
-        if style_name in style_names:
-            raise _conflict("a style with this name already exists", reason="duplicate_style_name")
-        style_names.add(style_name)
-        variant_names: set[str] = set()
-        for variant in style.variants:
-            variant_name = normalize_display_name(variant.review_name, field="review_name")
-            if variant_name in variant_names:
-                raise _conflict("a variant with this name already exists in the style", reason="duplicate_variant_name")
-            variant_names.add(variant_name)
 
 
 def _ensure_style_name_available(

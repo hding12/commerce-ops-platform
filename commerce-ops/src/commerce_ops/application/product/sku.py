@@ -536,6 +536,8 @@ class SkuAllocationResult:
     _allow_mixed_assigned_at: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if type(self._allow_mixed_assigned_at) is not bool:
+            raise _invalid("assignments", "invalid_type", "cumulative allocation marker must be boolean")
         product_id = _clean_required_token(self.product_id, field="product_id")
         object.__setattr__(self, "product_id", product_id)
         product_key = _clean_required_token(self.product_key, field="product_key")

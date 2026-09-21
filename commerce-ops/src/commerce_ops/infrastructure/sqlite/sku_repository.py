@@ -290,10 +290,10 @@ def _decode_allocation(rows: list[sqlite3.Row]) -> SkuAllocationResult:
             product_key=first.product_key,
             product_type_key=first.product_type_key,
             category_code=first.category_code,
-        product_number=first.product_number,
-        product_legacy_key=first.product_legacy_key,
-        assignments=assignments,
-        _allow_mixed_assigned_at=True,
+            product_number=first.product_number,
+            product_legacy_key=first.product_legacy_key,
+            assignments=assignments,
+            _allow_mixed_assigned_at=True,
         )
     except ConfigurationError:
         raise

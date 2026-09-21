@@ -696,6 +696,9 @@ def serve(
     if isinstance(runtime, Runtime) and isinstance(app, FastAPI) and intake_settings is not None:
         from commerce_ops.cli.name_suggestion_composition import configure_name_suggestions
         configure_name_suggestions(app, runtime, intake_settings)
+        from commerce_ops.cli.structure_composition import build_product_structure_service
+        from commerce_ops.web.api.product_structure import create_product_structure_router
+        app.include_router(create_product_structure_router(build_product_structure_service(runtime, intake_settings.product_types)))
     sys.stdout.write(
         f"commerce-ops web serve：Web 应用已就绪，仅监听回环 {host}:{port}"
         "（写面可用性由运行模式与维护门禁控制）。\n"
