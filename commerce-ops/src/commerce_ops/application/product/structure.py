@@ -44,6 +44,13 @@ def _variant_name(variant):
 def _typed_field_value(raw, definition) -> FieldValue:
     from decimal import Decimal, InvalidOperation
     from core.v2.values import DecimalValue, EnumValue, MultiEnumValue, IdentifierValue, MeasurementValue, RangeValue, DurationValue
+    def decimal_text(value):
+        # Browser numeric controls send decimal text. Never silently import a
+        # binary float into authoritative product measurements.
+        if not isinstance(value, str):
+            raise ValueError()
+        return DecimalValue(Decimal(value))
+
     kind = definition.field_type.value
     try:
         if kind == "text":
@@ -57,7 +64,7 @@ def _typed_field_value(raw, definition) -> FieldValue:
                 raise ValueError()
             value = raw in ("true",True)
         elif kind == "decimal":
-            value = DecimalValue(Decimal(str(raw)))
+            value = decimal_text(raw)
         elif kind == "enum":
             choice = next(c for c in definition.constraints.options if c.code == raw)
             value = EnumValue(choice.code,choice.label_es)
@@ -73,10 +80,10 @@ def _typed_field_value(raw, definition) -> FieldValue:
                 raise ValueError()
             unit = raw.get("unit")
             if kind == "range":
-                value = RangeValue(DecimalValue(Decimal(raw["minimum"])),DecimalValue(Decimal(raw["maximum"])),unit)
+                value = RangeValue(decimal_text(raw["minimum"]),decimal_text(raw["maximum"]),unit)
             else:
                 cls = MeasurementValue if kind == "measurement" else DurationValue
-                value = cls(DecimalValue(Decimal(raw["amount"])),unit)
+                value = cls(decimal_text(raw["amount"]),unit)
         else:
             raise ValueError()
         return FieldValue(FieldState.VALUE, value=value)
@@ -470,4 +477,3 @@ class ProductStructurePrecondition:
             raise InvalidStateError("structure sku mismatch",details={"reason":"structure_content_drift"})
         definition = self.service._product_types.require(updated.product_type_key,updated.adapter_version)
         self.service._validate_addition(updated,definition,style.style_id,variant)
-

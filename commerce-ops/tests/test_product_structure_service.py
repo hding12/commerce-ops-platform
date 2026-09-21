@@ -123,3 +123,16 @@ def test_boolean_field_does_not_coerce_numbers():
     from commerce_ops.application.contracts import InvalidArgumentError
     definition=SimpleNamespace(field_type=SimpleNamespace(value="boolean"),field_key="fact")
     with pytest.raises(InvalidArgumentError): _typed_field_value(1,definition)
+
+
+@pytest.mark.parametrize("kind,raw", [
+    ("decimal",1.2),
+    ("measurement",{"amount":1.2,"unit":"cm"}),
+    ("duration",{"amount":1.2,"unit":"s"}),
+    ("range",{"minimum":"1","maximum":1.2,"unit":"cm"}),
+])
+def test_precise_fields_reject_binary_floats(kind,raw):
+    from commerce_ops.application.product.structure import _typed_field_value
+    from commerce_ops.application.contracts import InvalidArgumentError
+    definition=SimpleNamespace(field_type=SimpleNamespace(value=kind),field_key="fact")
+    with pytest.raises(InvalidArgumentError): _typed_field_value(raw,definition)
