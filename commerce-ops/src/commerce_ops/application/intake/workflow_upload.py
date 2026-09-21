@@ -808,6 +808,11 @@ class IntakeMediaUploadService:
                 "the intake session version drifted from the expected version",
                 details={"reason": "version_mismatch"},
             )
+        # 先复用审核状态机的写边界，再触碰暂存 Upload Port；AI_RUNNING、
+        # APPLYING、APPLIED 等终态必须保持零上传副作用。
+        from .review import _require_editable
+
+        _require_editable(session)
         prepared = self._upload.append(command.session_id, command.uploads)
         if not isinstance(prepared, PreparedUpload):
             raise _config("upload", _REASON_UPLOAD_RESULT_INVALID, "the upload port must return a PreparedUpload")
@@ -856,6 +861,7 @@ class IntakeMediaUploadService:
                 if unused:
                     updated = _rebuild(
                         session,
+                        input_manifest_json=prepared.manifest_json,
                         proposal=_copy_proposal(
                             session.proposal,
                             unused_media_ids=session.proposal.unused_media_ids + unused,

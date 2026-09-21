@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime, timezone
 
 import pytest
 
@@ -29,13 +30,25 @@ from commerce_ops.application.contracts.errors import (
     ConfigurationError,
     ConflictError,
     InvalidArgumentError,
+    InvalidStateError,
     PermissionDeniedError,
 )
 
 from commerce_ops.application.intake.compile import MediaFact
 from commerce_ops.application.intake import review as review_mod
+from commerce_ops.application.intake.contracts import (
+    AiRunAudit,
+    AiRunAuditStatus,
+    DraftStyle,
+    DraftVariant,
+    IntakeSession,
+    IntakeSessionStatus,
+    ProposalDraft,
+)
 from commerce_ops.application.intake.workflow_upload import (
     AcceptedUpload,
+    AppendMediaCommand,
+    IntakeMediaUploadService,
     CreateIntakeCommand,
     CreateIntakeResult,
     DuplicateUpload,
@@ -227,6 +240,85 @@ class _Upload:
         return self.result
 
 
+class _AppendSessions(_Sessions):
+    def save(self, session, expected_version):  # noqa: ANN001
+        self.save_count += 1
+        assert expected_version + 1 == session.version
+        self.data[session.session_id] = session
+
+
+class _AppendUpload:
+    def __init__(self, result: PreparedUpload) -> None:
+        self.result = result
+        self.calls: list[tuple[str, tuple[UploadFileInput, ...]]] = []
+
+    def append(self, session_id: str, uploads: tuple[UploadFileInput, ...]) -> PreparedUpload:
+        self.calls.append((session_id, uploads))
+        return self.result
+
+
+_PROFILE_SUMMARY = canon({
+    "profile_key": "intake_classify",
+    "task_type": "classify",
+    "provider_kind": "test",
+    "base_url": "http://127.0.0.1:1234/v1",
+    "model": "test-model",
+    "prompt_version": "v1",
+    "schema_version": "v1",
+    "capabilities": ["text", "vision"],
+})
+_T0 = datetime(2026, 9, 21, 9, 0, tzinfo=timezone.utc)
+_T1 = datetime(2026, 9, 21, 9, 1, tzinfo=timezone.utc)
+
+
+def _append_review_session(*, status: IntakeSessionStatus = IntakeSessionStatus.REVIEW) -> IntakeSession:
+    proposal = ProposalDraft(
+        ai_run_id="run-upload",
+        product_type_key="apparel",
+        adapter_version="v1",
+        product_key_candidate="camiseta-roja",
+        name_es="Camiseta roja",
+        styles=(DraftStyle("style-1", "Rojo", variants=(DraftVariant("variant-1", "Rojo / M"),)),),
+    )
+    audit = AiRunAudit(
+        run_id="run-upload",
+        profile_summary=_PROFILE_SUMMARY,
+        status=AiRunAuditStatus.SUCCESS,
+        started_at=_T0,
+        finished_at=_T1,
+    )
+    session = IntakeSession(
+        session_id="append-session",
+        created_by="alice",
+        input_manifest_json=b'{"schema":"intake.upload.manifest.v1"}',
+        status=IntakeSessionStatus.REVIEW,
+        version=2,
+        proposal=proposal,
+        proposal_ai_run_audit=audit,
+        created_at=_T0,
+        updated_at=_T1,
+    )
+    if status is IntakeSessionStatus.REVIEW:
+        return session
+    if status is IntakeSessionStatus.AI_RUNNING:
+        return review_mod.start_ai_run(
+            session, run_id="run-running", profile_summary=_PROFILE_SUMMARY, at=_T1
+        )
+    applying = review_mod.begin_apply(
+        session,
+        mutation_id="mutation-upload",
+        idempotency_key="idem-upload",
+        product_key="camiseta-roja",
+        revision_id="revision-upload",
+        hero_version_id="hero-upload",
+        apply_plan_sha256="a" * 64,
+        at=_T1,
+    )
+    return review_mod.mark_applied(
+        applying, product_key="camiseta-roja", revision_id="revision-upload", at=_T1
+    )
+
+
 def service(sessions: _Sessions | None = None, upload: _Upload | None = None):
     return IntakeSessionCreationService(
         sessions=sessions if sessions is not None else _Sessions(),
@@ -254,6 +346,50 @@ def test_viewer_is_rejected_before_any_io() -> None:
     assert uploader.calls == []
     assert sessions.create_count == 0
     assert sessions.get_count == 0
+
+
+def test_append_without_variant_persists_manifest_and_unused_media() -> None:
+    sessions = _AppendSessions()
+    session = _append_review_session()
+    sessions.data[session.session_id] = session
+    manifest = manifest_bytes(m_new={"sha256": _sha256_hex("c")})
+    uploader = _AppendUpload(
+        PreparedUpload(manifest_json=manifest, accepted=(accepted("f-new", "m-new"),))
+    )
+    service = IntakeMediaUploadService(sessions=sessions, upload=uploader)
+    result = service.upload(AppendMediaCommand(
+        session_id=session.session_id,
+        expected_version=session.version,
+        variant_id=None,
+        uploads=(upload_input("f-new"),),
+        context=editor_context(),
+    ))
+    assert len(uploader.calls) == 1
+    assert result.session.input_manifest_json == manifest
+    assert result.session.proposal is not None
+    assert result.session.proposal.unused_media_ids == ("m-new",)
+    assert sessions.data[session.session_id].input_manifest_json == manifest
+
+
+@pytest.mark.parametrize("status", [IntakeSessionStatus.AI_RUNNING, IntakeSessionStatus.APPLIED])
+def test_append_rejects_non_editable_status_before_upload_port(status: IntakeSessionStatus) -> None:
+    sessions = _AppendSessions()
+    session = _append_review_session(status=status)
+    sessions.data[session.session_id] = session
+    uploader = _AppendUpload(
+        PreparedUpload(manifest_json=manifest_bytes(), accepted=(accepted("f", "m"),))
+    )
+    service = IntakeMediaUploadService(sessions=sessions, upload=uploader)
+    with pytest.raises(InvalidStateError) as exc:
+        service.upload(AppendMediaCommand(
+            session_id=session.session_id,
+            expected_version=session.version,
+            variant_id=None,
+            uploads=(upload_input("f"),),
+            context=editor_context(),
+        ))
+    assert exc.value.details["reason"] == "invalid_status"
+    assert uploader.calls == []
 
 
 def test_empty_input_is_blocked_before_any_io() -> None:
