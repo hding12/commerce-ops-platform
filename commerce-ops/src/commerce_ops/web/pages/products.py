@@ -33,6 +33,7 @@ URL 组装、中文标签与模板渲染。
 from __future__ import annotations
 
 import logging
+import unicodedata
 from collections.abc import Mapping
 from typing import Any, Final, Protocol, runtime_checkable
 from urllib.parse import quote
@@ -202,7 +203,9 @@ def _variant_view(variant: Mapping[str, Any]) -> dict[str, Any]:
     前端按既有只读接口（media-workspace / hero-versions）组合，本层不推断主图、
     不新增 DTO 字段。
     """
-    dimensions = [value for value in (variant.get("color"), variant.get("size")) if value]
+    color = variant.get("color") or None
+    size = variant.get("size") or None
+    dimensions = [value for value in (color, size) if value]
     return {
         "variant_id": variant["variant_id"],
         "variant_key": variant["variant_key"],
@@ -210,11 +213,35 @@ def _variant_view(variant: Mapping[str, Any]) -> dict[str, Any]:
         "status": variant["status"],
         "status_label": _status_label(variant["status"], ITEM_STATUS_ZH),
         "dimensions_label": " · ".join(dimensions) if dimensions else "默认",
+        "color": color,
+        "color_label": color or "未填写颜色",
+        "size": size,
+        "size_label": size or "未填写尺码",
         "media_count": variant["media_count"],
     }
 
 
 def _style_view(style: Mapping[str, Any]) -> dict[str, Any]:
+    variants = [_variant_view(variant) for variant in style["variants"]]
+    color_groups: list[dict[str, Any]] = []
+    groups_by_color: dict[str, dict[str, Any]] = {}
+    archived_variants: list[dict[str, Any]] = []
+    archived_style = style["status"] == "archived"
+    for variant in variants:
+        if archived_style or variant["status"] == "archived":
+            archived_variants.append(variant)
+            continue
+        color_key = unicodedata.normalize("NFKC", variant["color"] or "").casefold()
+        group = groups_by_color.get(color_key)
+        if group is None:
+            group = {
+                "color": variant["color"],
+                "color_label": variant["color_label"],
+                "variants": [],
+            }
+            groups_by_color[color_key] = group
+            color_groups.append(group)
+        group["variants"].append(variant)
     return {
         "style_key": style["style_key"],
         "name": style["name"],
@@ -222,7 +249,11 @@ def _style_view(style: Mapping[str, Any]) -> dict[str, Any]:
         "status_label": _status_label(style["status"], ITEM_STATUS_ZH),
         "variant_count": style["variant_count"],
         "active_variant_count": style["active_variant_count"],
-        "variants": [_variant_view(variant) for variant in style["variants"]],
+        # 保留原始投影字段，供兼容消费者和既有页面行为使用；新模板使用分组字段。
+        "variants": variants,
+        "color_groups": color_groups,
+        "archived_variants": archived_variants,
+        "archived_variant_count": len(archived_variants),
     }
 
 

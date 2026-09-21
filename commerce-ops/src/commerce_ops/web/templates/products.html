@@ -44,10 +44,10 @@
               <a href="{{ item.detail_url }}">{{ item.name }}</a>
             </h2>
             <p class="product-key mono">{{ item.product_key }}</p>
-            <ul class="product-stats" aria-label="款式与变体数量">
+            <ul class="product-stats" aria-label="款式与 SKU 数量">
               <li><span class="stat-label">款式</span><strong>{{ item.style_count }}</strong></li>
-              <li><span class="stat-label">变体</span><strong>{{ item.variant_count }}</strong></li>
-              <li><span class="stat-label">活动变体</span><strong>{{ item.active_variant_count }}</strong></li>
+              <li><span class="stat-label">活动SKU</span><strong>{{ item.active_variant_count }}</strong></li>
+              <li><span class="stat-label">历史SKU</span><strong>{{ item.variant_count - item.active_variant_count }}</strong></li>
             </ul>
             <p class="product-meta">
               <span class="badge badge-neutral">{{ item.status_label }}</span>
