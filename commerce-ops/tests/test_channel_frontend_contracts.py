@@ -855,6 +855,13 @@ out.variation = {
     mismatch: m.sizeGridRowIssue("8174398", "999:1"),
     noGrid: m.sizeGridRowIssue("", ""),
   },
+  gridRowProblemSkus: {
+    mixed: m.sizeGridRowProblemSkus("8174398", {
+      "SKU-1": { SIZE_GRID_ROW_ID: "8174398:1" },
+      "SKU-2": { SIZE_GRID_ROW_ID: "999:1" },
+    }, twoMembers),
+    noGrid: m.sizeGridRowProblemSkus("", {}, twoMembers),
+  },
   userProductGrid: JSON.stringify(userProductGridBody.content.variation_attributes),
   skuText: m.skuVariationText(varBody.content.variation_attributes, "SKU-1"),
   values: JSON.stringify(varBody.content.variation_attributes),
@@ -1378,6 +1385,9 @@ def test_js_variation_attributes_pure_facts(facts: dict[str, Any]) -> None:
     assert var["gridRowIssues"] == {
         "valid": None, "missing": "missing", "format": "format",
         "mismatch": "mismatch", "noGrid": None,
+    }
+    assert var["gridRowProblemSkus"] == {
+        "mixed": ["SKU-2"], "noGrid": [],
     }
     # 防御性归一：空值/非字符串/坏 SKU 丢弃
     assert var["attrsOf"] == {"SKU-2": {"TALLA": "S"}}

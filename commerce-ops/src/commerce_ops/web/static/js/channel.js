@@ -1129,6 +1129,15 @@ export function sizeGridRowIssue(gridId, rowId) {
   return null;
 }
 
+/** 当前 Grid 下仍需修正尺码表行 ID 的成员 SKU（保持成员顺序）。 */
+export function sizeGridRowProblemSkus(gridId, rows = {}, members = []) {
+  if (typeof gridId !== "string" || !gridId.trim()) return [];
+  return (Array.isArray(members) ? members : [])
+    .map((member) => member && member.internal_sku)
+    .filter((sku) => typeof sku === "string" && sku
+      && sizeGridRowIssue(gridId, rows[sku] && rows[sku].SIZE_GRID_ROW_ID));
+}
+
 export function optionalAttributesRequest({
   channelAccountKey, productKey, sourceRevisionId, categoryId, heroVersionId = "", description = "",
 } = {}) {
@@ -5031,7 +5040,17 @@ async function initPlanPage() {
     if (state.category && isOpaqueToken(state.category.category_id)) {
       await selectCategory(state.category);
     }
-    gotoStep(4);
+    const gridId = isUserProduct() && typeof state.attributes.SIZE_GRID_ID === "string"
+      ? state.attributes.SIZE_GRID_ID.trim() : "";
+    const gridRowProblems = sizeGridRowProblemSkus(
+      gridId, state.variationAttributes, state.selected,
+    );
+    if (gridRowProblems.length > 0) {
+      gotoStep(2);
+      setNotice(`尺码表行 ID 待填写：已定位到「发布内容」底部的「变体属性（每 SKU 值）」；请补齐 ${gridRowProblems.length} 个 SKU。`, "editor");
+    } else {
+      gotoStep(4);
+    }
   }
 
   function populateAccountSelectFromPlan(plan) {
