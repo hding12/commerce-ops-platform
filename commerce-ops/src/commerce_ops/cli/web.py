@@ -690,6 +690,12 @@ def serve(
         channel_services=channel_services,
     )
     app = app_factory(**deps.to_create_app_kwargs())
+    # 真实生产 Runtime 上装配图片命名建议；注入的非 Web 测试 runner 保持窄 seam。
+    from fastapi import FastAPI
+    from commerce_ops.cli.bootstrap import Runtime
+    if isinstance(runtime, Runtime) and isinstance(app, FastAPI) and intake_settings is not None:
+        from commerce_ops.cli.name_suggestion_composition import configure_name_suggestions
+        configure_name_suggestions(app, runtime, intake_settings)
     sys.stdout.write(
         f"commerce-ops web serve：Web 应用已就绪，仅监听回环 {host}:{port}"
         "（写面可用性由运行模式与维护门禁控制）。\n"

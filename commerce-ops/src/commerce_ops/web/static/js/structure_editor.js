@@ -184,7 +184,9 @@ export function openStructureEditor(config) {
     if (!upload.files.length || busy) return;
     setBusy(true); error.hidden = true;
     try {
-      const added = await config.onUpload([...upload.files]);
+      const result = await config.onUpload([...upload.files]);
+      const added = Array.isArray(result) ? result : result.items || [];
+      if (result.warning) showError(result.warning);
       for (const item of added) { if (!media.some((entry) => entry.id === item.id)) media.push(item); if (!selected.includes(item.id)) selected.push(item.id); }
       aiEpoch++; renderMedia();
     } catch (err) { showError(err.message); }

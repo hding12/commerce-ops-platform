@@ -1,74 +1,95 @@
-"""名称建议上下文适配器：服务端读取并校验目标归属，再构造受控缩略图输入。"""
+"""将当前审核稿 / 商品图库的受控图片投影为命名建议输入。"""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from typing import Any
-
-from commerce_ops.adapters.product.name_suggestion_input import build_name_suggestion_media
+import hashlib
+import io
 from commerce_ops.application.contracts.errors import ConflictError, InvalidArgumentError, NotFoundError
 from commerce_ops.application.product.name_suggestions import NameSuggestionRequest
+from .name_suggestion_input import build_name_suggestion_media
 
 
-def _fail(field: str, reason: str, message: str):
-    raise InvalidArgumentError(message, details={"field": field, "reason": reason})
+def _invalid(field, reason):
+    return InvalidArgumentError("invalid name suggestion input", details={"field":field,"reason":reason})
+
+
+def _text(value):
+    return getattr(value, "value", value) if value is not None else ""
+
+
+def _thumbnail(content):
+    from PIL import Image, ImageOps, UnidentifiedImageError
+    if not isinstance(content, bytes) or not content or len(content) > 25 * 1024 * 1024:
+        raise _invalid("media", "invalid_image")
+    try:
+        with Image.open(io.BytesIO(content)) as original:
+            if original.format not in {"JPEG", "PNG", "WEBP"} or original.width * original.height > 40_000_000:
+                raise _invalid("media", "invalid_image")
+            image = ImageOps.exif_transpose(original)
+            image.thumbnail((1024, 1024))
+            image = image.convert("RGB")
+            output = io.BytesIO(); image.save(output, format="JPEG", quality=85)
+            data = output.getvalue()
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise _invalid("media", "invalid_image") from exc
+    return {"content":data,"mime_type":"image/jpeg","sha256":hashlib.sha256(data).hexdigest()}
 
 
 class NameSuggestionContextAdapter:
-    """将既有 session/product/media 公开 Port 组合成名称建议上下文。
+    def __init__(self, *, sessions, session_media, products, metadata, gallery, blobs):
+        self.sessions, self.session_media = sessions, session_media
+        self.products, self.metadata = products, metadata
+        self.gallery, self.blobs = gallery, blobs
 
-    ``load_*`` 回调必须由组合根注入，且只返回已通过权限与数据根校验的领域对象。
-    适配器自身仍复核目标归属、版本与媒体集合，拒绝客户端伪造已有名称。
-    """
+    def _context(self, product, kind, style_id, *, intake):
+        styles = product.styles
+        target = next((style for style in styles if style.style_id == style_id), None)
+        if kind == "variant" and target is None or style_id is not None and target is None:
+            raise _invalid("style_id", "not_owned")
+        if kind == "style":
+            names = tuple(style.name_es if intake else _text(style.name) for style in styles)
+        else:
+            names = tuple(variant.review_name if intake else _text(getattr(variant,"name",None)) or " · ".join(filter(None,(variant.dimensions.color,variant.dimensions.size))) for variant in target.variants)
+        return names, {"product_type":product.product_type_key,
+            "product_name":product.name_es if intake else _text(product.name),
+            "style_name":(target.name_es if intake else _text(target.name)) if target else "",
+            "existing_names":list(names)}
 
-    def __init__(self, *, load_session: Callable[[str], object], load_product: Callable[[str, str], object],
-                 load_media: Callable[[str], object], load_sha_media: Callable[[str, str], object]):
-        self._load_session, self._load_product = load_session, load_product
-        self._load_media, self._load_sha_media = load_media, load_sha_media
-
-    def load_intake(self, session_id: str, *, kind: str, style_id: str | None,
-                    media_ids: tuple[str, ...], media_sha256: tuple[str, ...], expected_version: int) -> NameSuggestionRequest:
-        session = self._load_session(session_id)
+    def load_intake(self, session_id, *, kind, style_id, media_ids, media_sha256, expected_version):
+        if media_sha256 or not 1 <= len(media_ids) <= 4 or len(set(media_ids)) != len(media_ids):
+            raise _invalid("media_ids", "invalid_count")
+        session = self.sessions.get(session_id)
         if session is None:
-            raise NotFoundError("intake session was not found", details={"field": "session_id", "reason": "not_found"})
-        if getattr(session, "version", None) != expected_version:
-            raise ConflictError("intake session version changed", details={"reason": "version_mismatch"})
-        proposal = getattr(session, "proposal", None)
-        if proposal is None:
-            _fail("session", "not_reviewable", "the intake session has no review proposal")
-        request = self._from_proposal(proposal, kind=kind, style_id=style_id)
-        allowed = {getattr(item, "media_id", None) for item in getattr(session, "media", ())}
-        if media_sha256:
-            _fail("media_sha256", "unsupported_for_intake", "intake suggestions require session media ids")
-        if not media_ids or not set(media_ids).issubset(allowed):
-            _fail("media_ids", "not_owned", "selected media does not belong to the intake session")
-        media = build_name_suggestion_media(self._load_media(media_id) for media_id in media_ids)
-        return NameSuggestionRequest(kind=kind, media=media, existing_names=request.existing_names, context=request.context)
+            raise NotFoundError("intake session was not found", details={"reason":"not_found"})
+        if session.version != expected_version:
+            raise ConflictError("intake session changed", details={"reason":"version_conflict"})
+        if session.proposal is None:
+            raise _invalid("session", "not_reviewable")
+        names, context = self._context(session.proposal,kind,style_id,intake=True)
+        allowed = {item.media_id for item in self.session_media.list_assets(session_id=session_id)}
+        if not set(media_ids) <= allowed:
+            raise _invalid("media_ids", "not_owned")
+        media = []
+        for identity in media_ids:
+            value = self.session_media.read(session_id=session_id, media_id=identity)
+            if value is None:
+                raise _invalid("media_ids", "not_found")
+            media.append(_thumbnail(value.content))
+        return NameSuggestionRequest(kind=kind,media=build_name_suggestion_media(media),existing_names=names,context=context)
 
-    def load_product(self, product_key: str, *, kind: str, style_id: str | None,
-                     media_sha256: tuple[str, ...], expected_revision_id: str) -> NameSuggestionRequest:
-        product = self._load_product(product_key, expected_revision_id)
+    def load_product(self, product_key, *, kind, style_id, media_sha256, expected_revision_id):
+        if not 1 <= len(media_sha256) <= 4 or len(set(media_sha256)) != len(media_sha256):
+            raise _invalid("media_sha256", "invalid_count")
+        latest = self.metadata.latest(product_key)
+        if latest is None:
+            raise NotFoundError("product was not found", details={"reason":"not_found"})
+        if latest.revision_id != expected_revision_id:
+            raise ConflictError("product changed", details={"reason":"revision_conflict"})
+        product = self.products.get(product_key, latest.revision_id)
         if product is None:
-            raise NotFoundError("product revision was not found", details={"field": "product_key", "reason": "not_found"})
-        request = self._from_product(product, kind=kind, style_id=style_id)
-        owned = {getattr(ref, "sha256", None) for style in getattr(product, "styles", ())
-                  for variant in getattr(style, "variants", ()) for ref in getattr(variant, "detail_media_refs", ())}
-        if not media_sha256 or not set(media_sha256).issubset(owned):
-            _fail("media_sha256", "not_owned", "selected media does not belong to the product")
-        media = build_name_suggestion_media(self._load_sha_media(product_key, sha) for sha in media_sha256)
-        return NameSuggestionRequest(kind=kind, media=media, existing_names=request.existing_names, context=request.context)
-
-    def _from_proposal(self, proposal: object, *, kind: str, style_id: str | None) -> NameSuggestionRequest:
-        styles = tuple(getattr(proposal, "styles", ()))
-        if style_id is not None and not any(getattr(style, "style_id", None) == style_id for style in styles):
-            _fail("style_id", "not_owned", "style does not belong to the intake proposal")
-        names = tuple(getattr(style, "name_es", "") for style in styles) if kind == "style" else tuple(
-            getattr(variant, "review_name", "") for style in styles for variant in getattr(style, "variants", ()))
-        return NameSuggestionRequest(kind=kind, media=(), existing_names=tuple(str(x) for x in names if x), context={"product_type": str(getattr(proposal, "product_type_key", ""))})
-
-    def _from_product(self, product: object, *, kind: str, style_id: str | None) -> NameSuggestionRequest:
-        styles = tuple(getattr(product, "styles", ()))
-        if style_id is not None and not any(getattr(style, "style_id", None) == style_id for style in styles):
-            _fail("style_id", "not_owned", "style does not belong to the product")
-        names = tuple(getattr(style, "name", "") for style in styles) if kind == "style" else tuple(
-            getattr(variant, "name", "") for style in styles for variant in getattr(style, "variants", ()))
-        return NameSuggestionRequest(kind=kind, media=(), existing_names=tuple(str(x) for x in names if x), context={"product_type": str(getattr(product, "product_type_key", ""))})
+            raise NotFoundError("product revision was not found", details={"reason":"not_found"})
+        names, context = self._context(product,kind,style_id,intake=False)
+        # 图库中尚未绑定到变体的新上传图片也可推荐，但不能跨商品读取 blob。
+        if any(self.gallery.get(product_key, digest) is None for digest in media_sha256):
+            raise _invalid("media_sha256", "not_owned")
+        media = build_name_suggestion_media(_thumbnail(self.blobs.get(digest)) for digest in media_sha256)
+        return NameSuggestionRequest(kind=kind,media=media,existing_names=names,context=context)

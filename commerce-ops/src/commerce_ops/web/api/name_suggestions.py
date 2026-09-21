@@ -57,13 +57,16 @@ def _response(suggestion: object) -> dict[str, Any]:
                        "explanation_zh": suggestion.explanation_zh, "conflict": suggestion.conflict}}
 
 
-def create_name_suggestions_router(*, service: NameSuggestionService, context: NameSuggestionContextService) -> APIRouter:
+def create_name_suggestions_router(*, service: NameSuggestionService, context: NameSuggestionContextService, gate=None) -> APIRouter:
     router = APIRouter()
 
     @router.post("/api/v1/intake/sessions/{session_id}/name-suggestions")
     def intake_name_suggestion(session_id: str, body: _Body, request: Request):
         execution = web_execution_context(request)
         service.authorize(execution)
+        if gate is not None: gate.require_write_allowed(execution, "product.name.suggest")
+        if body.media_sha256 or body.expected_revision_id is not None:
+            raise InvalidArgumentError("intake media references required", details={"reason":"invalid_media_context"})
         if body.expected_version is None:
             raise InvalidArgumentError("expected_version is required", details={"field": "expected_version", "reason": "missing"})
         selected = context.load_intake(session_id, kind=body.kind, style_id=body.style_id,
@@ -75,6 +78,9 @@ def create_name_suggestions_router(*, service: NameSuggestionService, context: N
     def product_name_suggestion(product_key: str, body: _Body, request: Request):
         execution = web_execution_context(request)
         service.authorize(execution)
+        if gate is not None: gate.require_write_allowed(execution, "product.name.suggest")
+        if body.media_ids or body.expected_version is not None:
+            raise InvalidArgumentError("product media references required", details={"reason":"invalid_media_context"})
         if body.expected_revision_id is None:
             raise InvalidArgumentError("expected_revision_id is required", details={"field": "expected_revision_id", "reason": "missing"})
         selected = context.load_product(product_key, kind=body.kind, style_id=body.style_id,

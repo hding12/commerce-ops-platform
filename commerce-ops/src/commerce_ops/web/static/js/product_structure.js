@@ -3,7 +3,7 @@ import {openStructureEditor, structureFetch} from "/static/js/structure_editor.j
 
 function mediaItems(items, base) {
   return (Array.isArray(items) ? items : []).map((item) => ({
-    id: item.sha256, name: item.filename || item.original_filename || "商品图片",
+    id: item.sha256, name: item.filename || item.original_filename || item.basename || "商品图片",
     url: `${base}/gallery/${encodeURIComponent(item.sha256)}`,
   }));
 }
@@ -28,7 +28,7 @@ export async function initProductStructure() {
       const selectedStyle = styles.find((style) => style.key === styleKey) || styles.find((style) => style.status !== "archived");
       if (kind === "variant" && !selectedStyle) throw new Error("请先新增一个款式。");
       const media = mediaItems(gallery, base);
-      const dimensions = (options.dimensions || []).filter((dim) => dim.usage !== "unused").map((dim) => ({
+      const dimensions = (options.dimensions || []).filter((dim) => !["unused","not_used"].includes(dim.usage)).map((dim) => ({
         key:dim.key, label:dim.label || (dim.key === "color" ? "颜色（西语）" : "尺码"), required:dim.required || dim.usage === "required", options:dim.options || [],
         hint:dim.key === "size" ? "填写真实尺码；只有确为均码时才填写 Talla única。" : "用于区分实际变体，不会因为改名而改变旧 SKU。",
       }));
@@ -46,14 +46,14 @@ export async function initProductStructure() {
           const refreshed=mediaItems(await structureFetch(`${base}/gallery`),base);
           const known=new Set(media.map((item)=>item.id)); const added=refreshed.filter((item)=>!known.has(item.id));
           media.splice(0,media.length,...refreshed);
-          if(failed) report(`${failed} 张图片未能上传，已上传的图片可继续使用。`);
+
           if(!added.length) throw new Error("没有新增图片，请检查格式与尺寸，或选择图库已有图片。");
-          return added;
+          return {items:added,warning:failed ? `${failed} 张图片未能上传，已上传的图片可继续使用。` : ""};
         },
         onSubmit:(values,idempotency)=>structureFetch(`${base}/structure`,{method:"POST",idempotency,body:{
           expected_revision_id:options.revision_id,kind,style_id:kind === "variant" ? values.style_id : undefined,
           name_es:values.name_es,variant_name_es:kind === "style" ? values.variant_name : undefined,
-          dimensions:values.dimensions,fields:values.fields,media_sha256:values.media_ids,
+          dimensions:Object.fromEntries(Object.entries(values.dimensions).map(([key,value])=>[key,value.trim() || null])),fields:values.fields,media_sha256:values.media_ids,
         }}),
         onClose:(result)=>{if(result){report("创建成功，正在更新商品资料…");window.location.reload();}},
       });

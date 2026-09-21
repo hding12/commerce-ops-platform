@@ -1410,7 +1410,7 @@ function initSessionPage() {
 
     const treeList = el("ul", { class: "tree-list" });
     for (const style of styles()) {
-      const styleRow = el("li", { class: "style-node" });
+      const styleRow = el("li", { class: "style-node", "data-style-id": style.style_id });
       const nameRow = el("div", { class: "node-row" }, [
         el("span", { class: "node-name", text: pick(style, "name_es", "（未命名 Style）") }),
       ]);
@@ -1668,6 +1668,8 @@ function initSessionPage() {
   async function openCreateEditor(kind, styleId) {
     const { openStructureEditor, structureFetch } = await import("/static/js/structure_editor.js");
     const knownVariantIds = new Set(allVariantIds());
+    const knownStyleIds = new Set(styles().map((style) => style.style_id));
+    let createdStyleId = null;
     const getMedia = () => assets().map((asset) => ({ id: asset.media_id, name: asset.filename, url: asset.thumbnail_url }));
     openStructureEditor({
       kind, styleId,
@@ -1686,7 +1688,9 @@ function initSessionPage() {
         if (isProjection(result)) adopt(result); else await refresh();
         const added = getMedia().filter((item) => !before.has(item.id));
         if (!added.length) throw new Error("没有新增图片。请检查图片格式、尺寸，或选择图库中已存在的图片。");
-        renderAll(); return added;
+        renderAll();
+        const rejected = pick(result, "upload.rejected", []);
+        return {items:added, warning:rejected.length ? `${rejected.length} 张图片未通过上传检查，已上传的图片可继续使用。` : ""};
       },
       onSubmit: async (values, idempotency) => {
         const params = kind === "style" ? { name_es: values.name_es } : { style_id: values.style_id, review_name: values.name_es, media_ids: values.media_ids };
@@ -1696,9 +1700,15 @@ function initSessionPage() {
         adopt(data);
         const added = allVariantIds().find((id) => !knownVariantIds.has(id));
         if (added) selectedVariantId = added;
+        createdStyleId = styles().find((style) => !knownStyleIds.has(style.style_id))?.style_id || null;
         return data;
       },
-      onClose: (result) => { if (result) { renderAll(); const active = document.querySelector(".variant-row.selected button"); active?.focus(); } },
+      onClose: (result) => { if (result) {
+        renderAll();
+        const newStyle = [...document.querySelectorAll("[data-style-id]")].find((item) => item.dataset.styleId === createdStyleId);
+        const active = newStyle?.querySelector("button") || document.querySelector(".variant-row.selected button");
+        active?.focus(); active?.scrollIntoView({block:"nearest"});
+      } },
     });
   }
   function createStyleFlow() { return openCreateEditor("style"); }
