@@ -217,6 +217,7 @@ def test_module_import_has_zero_env_file_network_side_effects(tmp_path) -> None:
     script = (
         "import os, sys, threading;"
         " env_before = dict(os.environ);"
+        " modules_before = set(sys.modules);"
         " import importlib;"
         " module = importlib.import_module('commerce_ops.cli.worker');"
         " assert env_before == dict(os.environ), 'env changed on import';"
@@ -224,7 +225,7 @@ def test_module_import_has_zero_env_file_network_side_effects(tmp_path) -> None:
         " assert 'commerce_ops.cli.bootstrap' not in sys.modules;"
         " assert 'commerce_ops.web' not in sys.modules;"
         " assert 'fastapi' not in sys.modules and 'starlette' not in sys.modules;"
-        " third = {name for name in sys.modules"
+        " third = {name for name in set(sys.modules) - modules_before"
         "          if not name.startswith('commerce_ops')"
         "          and name.split('.')[0] not in sys.stdlib_module_names"
         "          and not name.startswith('_')};"
