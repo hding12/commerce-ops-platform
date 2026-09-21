@@ -989,7 +989,18 @@ class SQLiteMutationUnitOfWork:
                     # finalize_product_success 完成：普通 finalize 不得产生无 SKU 的
                     # completed Product（fail-closed）。
                     raise _sku_intent_present()
-                if _structure_intent_row_exists(conn, pending.mutation_id):
+                structure_intent_present = _structure_intent_row_exists(
+                    conn, pending.mutation_id
+                )
+                if intent.operation == "product.structure.add":
+                    # A structure mutation must never complete through the generic
+                    # revision path, even if its immutable SKU intent row was lost.
+                    # Otherwise recovery could commit the Revision/Audit while
+                    # silently omitting the requested SKU append.
+                    if structure_intent_present:
+                        raise _structure_intent_present()
+                    raise _structure_intent_missing()
+                if structure_intent_present:
                     raise _structure_intent_present()
                 if _hero_intent_row_exists(conn, pending.mutation_id):
                     # 带持久初始 Hero intent 的 pending（含 SKU intent 行被外部移除的
@@ -1046,6 +1057,17 @@ class SQLiteMutationUnitOfWork:
                 if pending.status is not MutationStatus.PENDING:
                     raise InvalidStateError("only pending journal records can be finalized", details={"reason": "not_pending"})
                 intent = self._read_intent_locked(conn, pending)
+                structure_intent_present = _structure_intent_row_exists(
+                    conn, pending.mutation_id
+                )
+                if intent.operation != "product.structure.add":
+                    # The structure finalize path is reserved for structure
+                    # mutations.  An injected structure row on an ordinary
+                    # mutation must not make that mutation eligible for the
+                    # SKU append path.
+                    if structure_intent_present:
+                        raise _structure_intent_present()
+                    raise _structure_intent_missing()
                 request = _read_structure_sku_request_locked(conn, pending.mutation_id)
                 if request is None:
                     raise _structure_intent_missing()

@@ -9,6 +9,7 @@ from commerce_ops.application.contracts import (
 )
 from commerce_ops.application.contracts.errors import ConfigurationError, ConflictError, InvalidArgumentError, InvalidStateError
 from commerce_ops.application.mutation import MutationIntent, build_completion_audit_event
+from commerce_ops.application.product import encode_sku_allocation_request
 from commerce_ops.application.product.sku import (
     SkuAllocationRequest, SkuGenerationBasis, SkuVariantRequest,
 )
@@ -254,3 +255,65 @@ def test_structure_uow_rejects_wrong_operation_and_missing_intent(tmp_path):
         conn.close()
     with pytest.raises(ConflictError):
         uow2.resume_success(_metadata(intent2, journal2), build_completion_audit_event(intent2, journal2), datetime(2026, 9, 21, 0, 0, 40, tzinfo=timezone.utc))
+
+
+def test_structure_operation_cannot_use_generic_finalize_when_intent_is_missing(tmp_path):
+    db = SQLiteDatabase(tmp_path / "generic-finalize.sqlite3")
+    db.migrate()
+    uow, intent, journal, request = _structure_pending(db)
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            conn.execute("DROP TRIGGER product_structure_intents_no_delete")
+            conn.execute(
+                "DELETE FROM product_structure_intents WHERE mutation_id = ?",
+                (intent.mutation_id,),
+            )
+    finally:
+        conn.close()
+
+    with pytest.raises(ConflictError) as exc_info:
+        uow.finalize_success(
+            _metadata(intent, journal),
+            build_completion_audit_event(intent, journal),
+            datetime(2026, 9, 21, 0, 0, 50, tzinfo=timezone.utc),
+        )
+    assert exc_info.value.details["reason"] == "structure_intent_missing"
+
+
+def test_structure_finalize_rejects_ordinary_mutation_with_injected_intent(tmp_path):
+    db = SQLiteDatabase(tmp_path / "mixed-finalize.sqlite3")
+    db.migrate()
+    _seed_existing(db)
+    uow = SQLiteMutationUnitOfWork(db)
+    ordinary_intent = MutationIntent(
+        mutation_id="mut-ordinary", operation="product.apply", context=_context(),
+        product_key="product-1", revision_id="rev-2", revision_number=2,
+        parent_revision_id="rev-1", product_sha256="a" * 64,
+        media_manifest_sha256="b" * 64, change_reason="ordinary", restored_from_revision_id=None,
+    )
+    ordinary_journal = MutationJournalRecord(
+        mutation_id="mut-ordinary", operation="product.apply", status=MutationStatus.PENDING,
+        idempotency_key="idem-structure", payload_ref="stage-structure",
+        created_at=datetime(2026, 9, 21, tzinfo=timezone.utc),
+    )
+    uow.create_pending(ordinary_intent, ordinary_journal, _artifact())
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO product_structure_intents (mutation_id, sku_request_json) VALUES (?, ?)",
+                (ordinary_intent.mutation_id, encode_sku_allocation_request(
+                    _request(variant_id="v-injected", variant_key="injected", size="40")
+                )),
+            )
+    finally:
+        conn.close()
+
+    with pytest.raises(ConflictError) as exc_info:
+        uow.finalize_structure_success(
+            _metadata(ordinary_intent, ordinary_journal),
+            build_completion_audit_event(ordinary_intent, ordinary_journal),
+            datetime(2026, 9, 21, 0, 1, 0, tzinfo=timezone.utc),
+        )
+    assert exc_info.value.details["reason"] == "structure_intent_present"
