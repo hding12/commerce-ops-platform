@@ -676,6 +676,16 @@ class SQLiteMutationUnitOfWork:
         sku_request: SkuAllocationRequest,
     ) -> MutationJournalRecord:
         """原子持久化增量 structure intent；首版 Product Apply 合同保持独立。"""
+        if intent.operation != "product.structure.add":
+            raise InvalidArgumentError(
+                "structure pending requires the structure operation",
+                details={"field": "intent.operation", "reason": "operation_mismatch"},
+            )
+        if intent.product_key != sku_request.product_key:
+            raise InvalidArgumentError(
+                "structure sku intent must target the mutation product",
+                details={"field": "sku_request.product_key", "reason": "product_mismatch"},
+            )
         return self._persist_pending(
             intent, journal, artifact, sku_request=None,
             structure_sku_request=sku_request,
@@ -1142,6 +1152,8 @@ class SQLiteMutationUnitOfWork:
                         details={"field": "status", "reason": "not_pending"},
                     )
                 intent = self._read_intent_locked(conn, pending)
+                if intent.operation == "product.structure.add" and _structure_intent_row_exists(conn, pending.mutation_id):
+                    raise _structure_intent_present()
                 sku_request = _read_sku_request_locked(conn, pending.mutation_id)
                 if sku_request is None:
                     # 普通 mutation 没有 SKU intent：专用 finalize 拒绝完成它。
@@ -1553,6 +1565,10 @@ class SQLiteMutationUnitOfWork:
                 # Product Apply 识别：持久 SKU intent 存在时，恢复必须一并补齐 SKU。
                 sku_request = _read_sku_request_locked(conn, pending.mutation_id)
                 structure_request = _read_structure_sku_request_locked(conn, pending.mutation_id)
+                if intent.operation == "product.structure.add" and structure_request is None:
+                    raise _structure_intent_missing()
+                if intent.operation != "product.structure.add" and structure_request is not None:
+                    raise _structure_intent_present()
                 if sku_request is not None and structure_request is not None:
                     raise _corrupt_record()
                 if sku_request is not None and fetch_allocation_on_connection(
@@ -1654,6 +1670,17 @@ class SQLiteMutationUnitOfWork:
                         raise ConflictError(
                             "the product has no existing sku allocation",
                             details={"reason": "product_allocation_missing"},
+                        )
+                    if (
+                        allocation.product_id != structure_request.product_id
+                        or allocation.product_key != structure_request.product_key
+                        or allocation.product_type_key != structure_request.product_type_key
+                        or allocation.category_code != structure_request.category_code
+                        or allocation.product_legacy_key != structure_request.product_legacy_key
+                    ):
+                        raise ConflictError(
+                            "the structure sku request does not match the product allocation",
+                            details={"reason": "product_allocation_mismatch"},
                         )
                     existing = {item.variant_id: item for item in allocation.assignments}
                     expected = {
