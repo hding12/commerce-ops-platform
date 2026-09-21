@@ -356,6 +356,8 @@ class FakeMarketplaceAdapter:
         self.calls.append("check_account")
         return ChannelResult({
             "ok": True, "authorized": True,
+            "publishing_model": "user_product"
+            if account.channel_account_key == ACCOUNT_ML_MULTI else "legacy",
             "credential_expires_at": t(3600).isoformat(), "message": None,
         })
 
@@ -384,19 +386,71 @@ class FakeMarketplaceAdapter:
             "category_id": category_id,
             "attributes": [
                 {"attribute_id": "COLOR", "required": True,
+                 "conditional_required": False, "allow_variations": True,
+                 "value_type": "string", "allow_custom_value": True,
                  "domain": ["rojo", "azul", "negro"]},
+                {"attribute_id": "SIZE", "required": True,
+                 "conditional_required": False, "allow_variations": True,
+                 "value_type": "enum", "allow_custom_value": False,
+                 "domain": ["S", "M", "L"]},
                 # 适用服饰类目的尺码表：Grid 在商品级选择，行 ID 在每个 SKU 映射。
                 {"attribute_id": "SIZE_GRID_ID", "required": True,
+                 "conditional_required": False, "allow_variations": False,
+                 "value_type": "string", "allow_custom_value": False,
                  "domain": None},
                 {"attribute_id": "SIZE_GRID_ROW_ID", "required": True,
-                 "read_only": True, "domain": None},
+                 "conditional_required": False, "allow_variations": False,
+                 "read_only": True, "value_type": "string",
+                 "allow_custom_value": False, "domain": None},
                 {"attribute_id": "MARCA", "required": False, "domain": None},
                 # 合成内容预填验收：BRAND 有官方值域（缺省 Genérica 需重音不敏感匹配），
                 # MODEL 无值域（商品已有型号优先，否则商品编码/SKU 编码）。
                 {"attribute_id": "BRAND", "required": True,
+                 "conditional_required": False, "allow_variations": False,
+                 "value_type": "string", "allow_custom_value": True,
                  "domain": ["Genérica", "ACME", "Sporty"]},
                 {"attribute_id": "MODEL", "required": True, "domain": None},
             ],
+            "retrieved_at": t(3600).isoformat(),
+        })
+
+    def get_size_grid_schema(
+        self, account: ChannelAccount, category_id: str,
+        gender: str | None = None, grid_id: str | None = None,
+    ) -> ChannelResult:
+        """返回新版 field-rules 尺码表 Schema 与真实行。"""
+        self.calls.append("get_size_grid_schema")
+        if category_id not in _OFFICIAL_CATEGORIES[self.channel]:
+            raise FakeChannelFailure(
+                kind="listing", code="category_not_found",
+                message="the requested official category does not exist",
+            )
+        if grid_id and grid_id != "8174398":
+            return ChannelResult({
+                "category_id": category_id, "domain_id": "WOMEN",
+                "enabled": True, "required": True,
+                "static_required_attribute_ids": ["SIZE_GRID_ID", "SIZE_GRID_ROW_ID"],
+                "grids": [], "retrieved_at": t(3600).isoformat(),
+            })
+        rows = [
+            {"row_id": "8174398:1", "size": "S", "filtrable_size": "S",
+             "measurements": {"chest_from_cm": "81", "chest_to_cm": "86"}},
+            {"row_id": "8174398:2", "size": "M", "filtrable_size": "M",
+             "measurements": {"chest_from_cm": "87", "chest_to_cm": "92"}},
+            {"row_id": "8174398:3", "size": "L", "filtrable_size": "L",
+             "measurements": {"chest_from_cm": "93", "chest_to_cm": "98"}},
+        ]
+        return ChannelResult({
+            "category_id": category_id, "domain_id": "WOMEN",
+            "enabled": True, "required": True,
+            "static_required_attribute_ids": ["SIZE_GRID_ID", "SIZE_GRID_ROW_ID"],
+            "grids": [{
+                "grid_id": "8174398", "name": "Camisola mujer",
+                "domain_id": "WOMEN", "site_id": "MLC",
+                "measure_type": "BODY_MEASURE",
+                "filters": {"GENDER": gender or "FEMALE"},
+                "rows": rows,
+            }],
             "retrieved_at": t(3600).isoformat(),
         })
 

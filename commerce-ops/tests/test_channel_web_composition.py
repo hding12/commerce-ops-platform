@@ -404,6 +404,22 @@ def test_browser_fixture_build_app_exposes_global_catalog() -> None:
             assert any(item["product_key"] == PRODUCT_ROJAS for item in items)
 
 
+def test_browser_fixture_exposes_field_rules_size_grid_schema() -> None:
+    """fixture adapter 对齐新版 field-rules 尺码表查询合同。"""
+    with composition_ctx() as comp:
+        account = comp.store.get_account(ACCOUNT_ML_MULTI)
+        assert account is not None
+        adapter = comp.adapters[fixture.Channel.MERCADO_LIBRE]
+        assert adapter.check_account(account).to_public()["publishing_model"] == "user_product"
+        schema = adapter.get_size_grid_schema(account, fixture.CATEGORY_ML, "FEMALE")
+        doc = schema.to_public()
+        assert doc["enabled"] is True and doc["required"] is True
+        assert doc["static_required_attribute_ids"] == ["SIZE_GRID_ID", "SIZE_GRID_ROW_ID"]
+        grid = doc["grids"][0]
+        assert grid["grid_id"] == "8174398"
+        assert [row["filtrable_size"] for row in grid["rows"]] == ["S", "M", "L"]
+
+
 def test_channel_group_independent_from_media_and_invalid_bundle_fail_closed() -> None:
     # Media 开启而 Channel 关闭：渠道整组不注册（两组独立）。
     with composition_ctx() as comp:
