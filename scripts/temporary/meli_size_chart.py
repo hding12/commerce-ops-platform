@@ -169,7 +169,7 @@ def inspect_category(workspace, store, category_id, template_args):
         print("可选测量列：" + (", ".join(optional_measures) or "无"))
 
 
-def chart_body(workspace, store, name, chest_width):
+def chart_body(workspace, store, name, measure_type, chest_from, chest_to):
     category = api(meli_get, f"/categories/{CATEGORY}", workspace, store)
     if category.get("settings", {}).get("catalog_domain") != DOMAIN:
         raise RuntimeError("类目 domain 已变化，请重新核对脚本")
@@ -181,33 +181,47 @@ def chart_body(workspace, store, name, chest_width):
                f"/domains/{DOMAIN}/technical_specs?section=grids",
                {"attributes": [gender_input]})
     fields = schema_attributes(spec.get("input", spec))
+    other_measure_type = ({"BODY_MEASURE", "CLOTHING_MEASURE"} - {measure_type}).pop()
     required = {
         aid for aid, field in fields.items()
         if tagged(field, "required") and not any(
-            tagged(field, tag) for tag in ("grid_filter", "fixed", "BODY_MEASURE")
+            tagged(field, tag) for tag in ("grid_filter", "fixed", other_measure_type)
         )
     }
-    expected = {"SIZE", "FILTRABLE_SIZE", "GARMENT_CHEST_WIDTH_FROM"}
+    measure_from_id, measure_to_id = (
+        ("CHEST_CIRCUMFERENCE_FROM", "CHEST_CIRCUMFERENCE_TO")
+        if measure_type == "BODY_MEASURE"
+        else ("GARMENT_CHEST_WIDTH_FROM", "GARMENT_CHEST_WIDTH_TO")
+    )
+    expected = {"SIZE", "FILTRABLE_SIZE", measure_from_id}
     if required != expected:
         raise RuntimeError(f"官方尺码行必填列已变化：{', '.join(sorted(required))}")
     filter_size = next((value for value in fields["FILTRABLE_SIZE"]["values"]
                         if value.get("name") == SIZE), None)
     if not filter_size:
         raise RuntimeError(f"官方 FILTRABLE_SIZE 不支持 {SIZE}")
-    amount = int(chest_width) if chest_width.is_integer() else chest_width
+    def measure(aid, number):
+        amount = int(number) if number.is_integer() else number
+        return {"id": aid, "values": [
+            {"name": f"{amount} cm", "struct": {"number": amount, "unit": "cm"}}
+        ]}
+
+    row_attributes = [
+        {"id": "SIZE", "values": [{"name": SIZE}]},
+        {"id": "FILTRABLE_SIZE", "values": [{"id": str(filter_size["id"]), "name": SIZE}]},
+        measure(measure_from_id, chest_from),
+    ]
+    if chest_to is not None:
+        if measure_to_id not in fields:
+            raise RuntimeError(f"官方规格不支持范围上限 {measure_to_id}")
+        row_attributes.append(measure(measure_to_id, chest_to))
     return {
         "names": {SITE: name}, "domain_id": "T_SHIRTS", "site_id": SITE,
-        "type": "SPECIFIC", "measure_type": "CLOTHING_MEASURE",
+        "type": "SPECIFIC", "measure_type": measure_type,
         "main_attribute": {"attributes": [{"site_id": SITE, "id": "SIZE"}]},
         "attributes": [{"id": "BRAND", "values": [brand]},
                        {"id": "GENDER", "values": [gender]}],
-        "rows": [{"attributes": [
-            {"id": "SIZE", "values": [{"name": SIZE}]},
-            {"id": "FILTRABLE_SIZE", "values": [{"id": str(filter_size["id"]), "name": SIZE}]},
-            {"id": "GARMENT_CHEST_WIDTH_FROM", "values": [
-                {"name": f"{amount} cm", "struct": {"number": amount, "unit": "cm"}}
-            ]},
-        ]}],
+        "rows": [{"attributes": row_attributes}],
     }
 
 
@@ -231,7 +245,12 @@ def main():
     parser.add_argument("--inspect-category", metavar="MLC类目ID", help="只读查询类目与尺码表必填项")
     parser.add_argument("--template", action="append", default=[], metavar="ID=值", help="检查条件，可重复")
     parser.add_argument("--name", default="Camisola mujer talla unica")
-    parser.add_argument("--chest-width-cm", type=float, help="实测衣服胸宽，单位 cm")
+    parser.add_argument("--measure-type", choices=["BODY_MEASURE", "CLOTHING_MEASURE"],
+                        default="CLOTHING_MEASURE")
+    parser.add_argument("--chest-from-cm", type=float, help="胸围或衣服胸宽范围下限，单位 cm")
+    parser.add_argument("--chest-to-cm", type=float, help="胸围或衣服胸宽范围上限，单位 cm")
+    parser.add_argument("--chest-width-cm", type=float,
+                        help="兼容参数：单个衣服胸宽，等同 CLOTHING_MEASURE 的 --chest-from-cm")
     parser.add_argument("--refresh-token", action="store_true", help="刷新本地 token；单独使用时只刷新")
     parser.add_argument("--apply", action="store_true", help="真正创建尺码表；不加则预览请求")
     args = parser.parse_args()
@@ -243,21 +262,34 @@ def main():
             api(_refresh_token, workspace, args.store)
             print("本地 token 已刷新，凭证未输出。")
         if args.inspect_category:
-            if args.chest_width_cm is not None or args.apply:
+            if any(value is not None for value in
+                   (args.chest_width_cm, args.chest_from_cm, args.chest_to_cm)) or args.apply:
                 raise RuntimeError("品类检查不能与建表参数同时使用")
             inspect_category(workspace, args.store, args.inspect_category, args.template)
             return 0
         if args.template:
             raise RuntimeError("--template 仅用于 --inspect-category")
-        if args.chest_width_cm is None:
+        chest_from = args.chest_from_cm
+        if args.chest_width_cm is not None:
+            if args.measure_type != "CLOTHING_MEASURE":
+                raise RuntimeError("--chest-width-cm 仅适用于 CLOTHING_MEASURE")
+            if chest_from is not None:
+                raise RuntimeError("--chest-width-cm 与 --chest-from-cm 不能同时使用")
+            chest_from = args.chest_width_cm
+        if chest_from is None:
             if args.refresh_token and not args.apply:
                 return 0
-            raise RuntimeError("建表需要 --chest-width-cm 实测值")
-        if not math.isfinite(args.chest_width_cm) or not 0 < args.chest_width_cm < 1000:
-            raise RuntimeError("胸宽必须是 0 到 1000 之间的 cm 数值")
+            raise RuntimeError("建表需要 --chest-from-cm；单值衣服胸宽也可用 --chest-width-cm")
+        for label, value in (("下限", chest_from), ("上限", args.chest_to_cm)):
+            if value is not None and (not math.isfinite(value) or not 0 < value < 1000):
+                raise RuntimeError(f"胸部测量{label}必须是 0 到 1000 之间的 cm 数值")
+        if args.chest_to_cm is not None and args.chest_to_cm < chest_from:
+            raise RuntimeError("--chest-to-cm 不能小于 --chest-from-cm")
         if not 1 <= len(args.name) <= 60 or not all(c.isalnum() or c == " " for c in args.name):
             raise RuntimeError("尺码表名称格式无效（最多 60 个字母、数字或空格）")
-        body = chart_body(workspace, args.store, args.name, args.chest_width_cm)
+        body = chart_body(
+            workspace, args.store, args.name, args.measure_type, chest_from, args.chest_to_cm,
+        )
         print("建表请求：" + json.dumps(body, ensure_ascii=False))
         if not args.apply:
             print("仅预览；加 --apply 才会建表。")
