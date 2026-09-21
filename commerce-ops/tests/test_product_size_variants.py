@@ -13,7 +13,7 @@ from commerce_ops.application.intake.generic_adapter import build_generic_defini
 from core.product_types import ProductTypeRegistry
 
 
-def _fixture(tmp_path, monkeypatch):
+def _fixture(tmp_path, monkeypatch, *, with_app=False):
     monkeypatch.delenv("COMMERCE_OPS_DATA_ROOT", raising=False)
     monkeypatch.delenv("COMMERCE_OPS_SECRETS_ROOT", raising=False)
     from support.product_catalog_browser_fixture import build_fixture_runtime
@@ -36,7 +36,7 @@ def _fixture(tmp_path, monkeypatch):
             return "hero-size-test"
 
     service._hero_coverage = Hero()
-    return runtime, service
+    return (runtime, app, service) if with_app else (runtime, service)
 
 
 def _context(key: str) -> ExecutionContext:
@@ -125,6 +125,93 @@ def test_same_idempotency_key_cannot_switch_hero_version(tmp_path, monkeypatch):
     with pytest.raises(CommerceOpsError) as caught:
         service.expand_sizes(replace(command, hero_version_id="hero-b"), _context("hero-key"))
     assert caught.value.details["reason"] == "duplicate_mutation_id"
+
+
+def test_empty_detail_refs_fail_with_stable_reason(tmp_path, monkeypatch):
+    _, service = _fixture(tmp_path, monkeypatch)
+    revision_id = service.options("calzas-rojas", _context("read"))["revision_id"]
+    product = service._reader.get("calzas-rojas", revision_id)
+    style = product.styles[0]
+    variant = replace(style.variants[0], detail_media_refs=())
+    definition = service._product_types.get(product.product_type_key, product.adapter_version)
+    with pytest.raises(InvalidStateError) as caught:
+        service._validate_addition(
+            replace(product, styles=(replace(style, variants=(variant,)),)),
+            definition, style.style_id, variant,
+        )
+    assert caught.value.details == {
+        "field": "detail_media_refs", "reason": "detail_media_missing",
+    }
+
+
+def _api_headers(app, actor: str, key: str) -> dict[str, str]:
+    return {
+        "X-Authenticated-User": actor,
+        "Origin": "http://testserver",
+        "X-CSRF-Token": app.state.csrf.issue(actor=actor, host="testserver"),
+        "Idempotency-Key": key,
+    }
+
+
+def _api_body(revision_id: str, *, source: str = "v-calzas-0", size: str = "xl") -> dict[str, object]:
+    return {
+        "expected_revision_id": revision_id,
+        "source_variant_ids": [source],
+        "sizes": [size],
+        "hero_version_id": "hero-source",
+    }
+
+
+def test_size_variants_api_enforces_viewer_and_maintenance_gate(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from commerce_ops.web.api.product_structure import create_product_structure_router
+    from commerce_ops.application.contracts import PermissionDeniedError
+
+    runtime, app, service = _fixture(tmp_path, monkeypatch, with_app=True)
+    app.include_router(create_product_structure_router(service))
+    revision_id = service.options("calzas-rojas", _context("read"))["revision_id"]
+    url = "/api/v1/products/calzas-rojas/structure/size-variants"
+    with TestClient(app) as client:
+        assert client.post(
+            url, json=_api_body(revision_id),
+            headers=_api_headers(app, "alice", "size-viewer"),
+        ).status_code == 403
+
+        class Blocked:
+            def require_write_allowed(self, *args):
+                raise PermissionDeniedError("maintenance", details={"reason": "maintenance_read_only"})
+
+        service._gate = Blocked()
+        assert client.post(
+            url, json=_api_body(revision_id),
+            headers=_api_headers(app, "bob", "size-maintenance"),
+        ).status_code == 403
+    assert runtime.revision_metadata_repository.latest("calzas-rojas").revision_id == revision_id
+
+
+def test_size_variants_api_rejects_stale_revision_and_replays_idempotently(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from commerce_ops.web.api.product_structure import create_product_structure_router
+
+    runtime, app, service = _fixture(tmp_path, monkeypatch, with_app=True)
+    app.include_router(create_product_structure_router(service))
+    revision_id = service.options("calzas-rojas", _context("read"))["revision_id"]
+    url = "/api/v1/products/calzas-rojas/structure/size-variants"
+    body = _api_body(revision_id)
+    with TestClient(app) as client:
+        first = client.post(url, json=body, headers=_api_headers(app, "bob", "size-replay"))
+        assert first.status_code == 200
+        assert first.json()["data"]["replayed"] is False
+        replay = client.post(url, json=body, headers=_api_headers(app, "bob", "size-replay"))
+        assert replay.status_code == 200
+        assert replay.json()["data"]["replayed"] is True
+        stale = client.post(
+            url, json=_api_body(revision_id, source="v-calzas-2"),
+            headers=_api_headers(app, "bob", "size-stale"),
+        )
+        assert stale.status_code == 409
+    latest = runtime.revision_metadata_repository.latest("calzas-rojas")
+    assert latest is not None and latest.revision_id != revision_id
 
 
 def test_real_hero_clone_binds_all_active_variants_and_replays(tmp_path, monkeypatch):

@@ -693,6 +693,11 @@ class ProductStructureService:
         style = next(s for s in product.styles if s.style_id == style_id)
         # Existing revisions are immutable; validate the new branch against the
         # current type without forcing unrelated historical media to be replaced.
+        if not variant.detail_media_refs:
+            raise InvalidStateError(
+                "the new variant must have at least one detail media reference",
+                details={"field": "detail_media_refs", "reason": "detail_media_missing"},
+            )
         subset = replace(product, legacy_key=True, styles=(replace(style, variants=(variant,)),))
         images = []
         for ref in variant.detail_media_refs:
