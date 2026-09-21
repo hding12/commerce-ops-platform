@@ -941,10 +941,16 @@ def _compose_variation_item(
     attributes = _attribute_entries(plan.content.attributes)
     attributes = _build_seller_sku_attributes(attributes, seller_sku_value=plan.product_key)
     item_pictures: list[dict[str, str]] = []
+    item_picture_ids: set[str] = set()
     variations: list[dict[str, Any]] = []
     for member in plan.members:
         pictures = _pictures_for_sku(picture_mapping, member.internal_sku)
-        item_pictures.append({"id": pictures[0]})  # hero 代表图回退
+        # The item-level gallery is a set-like ordered collection. Multiple
+        # variations may share the same hero; retain its first position while
+        # keeping every variation's full picture_ids mapping below intact.
+        if pictures[0] not in item_picture_ids:
+            item_picture_ids.add(pictures[0])
+            item_pictures.append({"id": pictures[0]})
         variation: dict[str, Any] = {
             "attribute_combinations": [
                 {"id": combo.attribute_id, "value_name": combo.value_name}

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+
+import commerce_ops.application.channel as ch
 from commerce_ops.application.product.structure import StructureCreateCommand, SizeVariantsCommand
 
 
@@ -14,7 +17,6 @@ def test_eight_sources_x_two_sizes_keep_skus_inventory_and_payload_rows(
         composer_with,
         make_content,
         make_mercado_plan,
-        mercado_mapping,
         ready_status,
     )
     from test_product_structure_service import context, fixture
@@ -122,15 +124,72 @@ def test_eight_sources_x_two_sizes_keep_skus_inventory_and_payload_rows(
             variation_attributes=variation_attributes,
         ),
     )
-    composer, inspector = composer_with(ready_status(plan, mercado_mapping(plan)))
+    # 两个新增尺码共享每个 source 的 hero/detail，共 8 个 distinct picture
+    # IDs；variation 自己仍保留完整的两张图片映射。
+    picture_mapping = ch.ExternalPictureMapping(
+        plan_id=plan.plan_id,
+        channel_account_key=plan.channel_account_key,
+        source_revision_id=plan.source_revision_id,
+        pictures_by_sku={
+            item.internal_sku: (
+                f"PIC-hero-source-{index // 2}",
+                f"PIC-detail-source-{index // 2}",
+            )
+            for index, item in enumerate(result.assignments)
+        },
+    )
+    composer, inspector = composer_with(ready_status(plan, picture_mapping))
     composed = composer.compose(plan)
     assert inspector.calls == 1
     assert len(composed.items) == 1
     document = composed.items[0].document
+    assert [picture["id"] for picture in document["pictures"]] == [
+        f"PIC-hero-source-{index}" for index in range(8)
+    ]
     variations = list(document["variations"])
     assert len(variations) == 16
-    for index, (assignment, variation) in enumerate(zip(result.assignments, variations)):
-        assert variation["picture_ids"][0] == f"PIC-hero-{assignment.internal_sku}"
+    for index, (_assignment, variation) in enumerate(zip(result.assignments, variations)):
+        assert variation["picture_ids"] == (
+            f"PIC-hero-source-{index // 2}",
+            f"PIC-detail-source-{index // 2}",
+        )
         assert as_json(variation["attributes"]) == [
             {"id": "SIZE_GRID_ROW_ID", "value_name": f"8174398:{index + 1}"}
         ]
+
+
+def test_mercado_item_picture_limit_still_rejects_thirteen_distinct_heroes():
+    from test_channel_production_payload import (
+        composer_with,
+        make_content,
+        make_mercado_plan,
+        ready_status,
+    )
+    from commerce_ops.application.contracts.errors import InvalidStateError
+
+    skus = tuple(f"overflow-{index}" for index in range(13))
+    plan = make_mercado_plan(
+        *skus,
+        plan_id="size-expansion-picture-overflow",
+        content=make_content(
+            attributes={"BRAND": "Generica", "MODEL": "Calzas", "SIZE_GRID_ID": "8174398"},
+            variation_attributes={
+                sku: {"COLOR": "Rojo", "SIZE": str(index), "SIZE_GRID_ROW_ID": f"8174398:{index + 1}"}
+                for index, sku in enumerate(skus)
+            },
+        ),
+    )
+    mapping = ch.ExternalPictureMapping(
+        plan_id=plan.plan_id,
+        channel_account_key=plan.channel_account_key,
+        source_revision_id=plan.source_revision_id,
+        pictures_by_sku={
+            sku: (f"PIC-hero-overflow-{index}", f"PIC-detail-overflow-{index}")
+            for index, sku in enumerate(skus)
+        },
+    )
+    composer, inspector = composer_with(ready_status(plan, mapping))
+    with pytest.raises(InvalidStateError) as caught:
+        composer.compose(plan)
+    assert caught.value.details["reason"] == "pictures_too_many"
+    assert inspector.calls == 1
