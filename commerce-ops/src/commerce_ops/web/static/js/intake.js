@@ -57,6 +57,8 @@ export const API = {
 };
 
 export const REVIEW_ACTIONS = Object.freeze([
+  "recover_proposal",
+  "create_manual_proposal",
   "edit_product_name",
   "edit_product_key_candidate",
   "edit_initial_hero_version_name",
@@ -86,9 +88,10 @@ export const AI_STATES = Object.freeze({
   success: "成功",
   failed: "失败",
   cancelled: "已取消",
+  manual: "人工审核",
 });
 export const AI_ERROR_ZH = Object.freeze({
-  invalid_type: "模型返回内容存在字段类型错误，输入已保留。可补充说明后重新生成。",
+  invalid_type: "模型返回内容存在字段类型错误，输入已保留。可选择「继续人工填写」修复，或重新生成。",
   proposal_mapping_failed: "模型内容未通过商品结构或图片分配校验，输入已保留。请检查变体与图片说明后重新生成。",
   provider_transport_error: "模型服务连接失败，输入已保留，请稍后重试。",
   provider_http_400: "模型请求参数不被服务端接受（HTTP 400），请检查模型配置后重试。",
@@ -292,7 +295,7 @@ export function aiFailureMessage(errors) {
   const codes = Array.isArray(errors) ? errors : [];
   const reasons={invalid_type:"类型不符合要求",missing_required_field:"必填项缺失",invalid_enum:"不在允许值范围",value_not_allowed:"不在允许值范围",empty:"不能为空",invalid_token:"格式不符合要求",required:"必填项缺失",invalid_value:"值不符合要求"};
   const details=[...new Set(codes.map(c=>aiFieldIssue(c,"field_error")).filter(Boolean).map(i=>`${i.label}：${reasons[i.reason] || "不符合字段规则"}`))];
-  if(details.length) return `模型返回内容未通过校验：${details.slice(0,3).join("；")}${details.length>3?`；另有 ${details.length-3} 项`:""}。输入已保留，可补充说明后重新生成。`;
+  if(details.length) return `模型返回内容未通过校验：${details.slice(0,3).join("；")}${details.length>3?`；另有 ${details.length-3} 项`:""}。输入已保留，可选择「继续人工填写」修复，或重新生成。`;
   const httpCode = codes.find(code => typeof code === "string" && /^provider_http_[0-9]{3}$/.test(code) && Object.prototype.hasOwnProperty.call(AI_ERROR_ZH, code));
   if (httpCode) return AI_ERROR_ZH[httpCode];
   for (const code of codes) {
@@ -522,6 +525,12 @@ function singleScalarKey(obj) {
 export function fieldDisplayText(field) {
   const obj = parseValueJson(field && field.value_json);
   if (obj == null) return "";
+  if (obj.state === "unset" || obj.state === "not_applicable") return "";
+  if (obj.state === "value") {
+    if (obj.value && typeof obj.value === "object" && typeof obj.value.value === "string" && obj.value.locale) return obj.value.value;
+    if (obj.value != null && typeof obj.value !== "object") return String(obj.value);
+    if (obj.value && typeof obj.value.code === "string") return obj.value.code;
+  }
   if (typeof obj.es === "string") return obj.es;
   const key = singleScalarKey(obj);
   if (key != null) return String(obj[key]);
@@ -535,7 +544,9 @@ export function fieldDisplayText(field) {
 export function editFieldValueJson(originalValueJson, editedText) {
   const obj = parseValueJson(originalValueJson);
   if (obj == null) return originalValueJson;
-  if (typeof obj.es === "string") {
+  if (obj.state === "value" && obj.value && typeof obj.value === "object" && obj.value.locale && typeof obj.value.value === "string") {
+    obj.value.value = editedText;
+  } else if (typeof obj.es === "string") {
     obj.es = editedText;
   } else {
     const key = singleScalarKey(obj);
@@ -615,6 +626,10 @@ export function dimensionEditorDefaults(dim) {
 export function reviewActionParams(action, args) {
   args = args || {};
   switch (action) {
+    case "recover_proposal":
+      return {};
+    case "create_manual_proposal":
+      return { name_es: args.name_es, product_key_candidate: args.product_key_candidate, style_name: args.style_name, variant_name: args.variant_name, product_type_key: args.product_type_key };
     case "edit_product_name":
       return { name_es: args.name_es };
     case "edit_product_key_candidate":
@@ -664,7 +679,7 @@ export function reviewActionParams(action, args) {
 function scopeFieldParams(args) {
   const params = {
     field_key: args.field_key,
-    value_json: editFieldValueJson(args.original_value_json, args.value),
+    value_json: args.manual_source ? JSON.stringify({manual_text: args.value}) : editFieldValueJson(args.original_value_json, args.value),
     scope: args.scope,
   };
   if (args.scope === "style") {
@@ -1172,6 +1187,11 @@ function initSessionPage() {
   let selectedVariantId = null;
   let runEpoch = 0;
   let aiWriteBusy = false; // 单飞门闩：VLM start/cancel 一次点击只发一次请求
+  let manualFormOpen = false;
+  let manualBusy = false;
+  let manualMessage = "";
+  let manualValues = {};
+  let manualAttempt = null;
   let lastVersion = null;
   let applyIdem = null; // 绑定版本：同一生成版本内复用同一幂等键
 
@@ -1298,7 +1318,7 @@ function initSessionPage() {
     document.querySelectorAll(".step").forEach((li) => {
       const num = Number(li.getAttribute("data-step"));
       li.classList.toggle("current", num === currentStep);
-      li.classList.toggle("done", num < currentStep);
+      li.classList.toggle("done", proposalReady() && num < currentStep);
     });
     document.querySelectorAll("[data-panel]").forEach((p) => {
       p.hidden = Number(p.getAttribute("data-panel")) !== currentStep;
@@ -1348,7 +1368,7 @@ function initSessionPage() {
 
   /* ---------- 输入资料步（Step1，只读） ---------- */
   function renderInputPanel(body) {
-    body.append(el("p", { class: "muted", text: "本页只读展示输入资料（描述与已入库图片）；修改描述需另立 Application 合同。" }));
+    body.append(el("p", { class: "muted", text: "原始描述与上传图片保留在这里。接管后可在「商品结构」与「商品内容」中修正审核稿。" }));
     const box = el("div", { class: "field-row" }, [
       el("div", { class: "field-name", text: "商品描述（自然语言）" }),
     ]);
@@ -1420,7 +1440,11 @@ function initSessionPage() {
   /* ---------- 商品结构步（Step2） ---------- */
   function renderStructurePanel(body) {
     if (!proposalReady()) {
-      body.append(el("div", { class: "empty-state", text: "尚未生成商品结构。请点击右侧「生成审核稿」，VLM 会先自动分类。" }));
+      if (manualFormOpen && canWrite && sessionStatus() === "draft") {
+        renderManualForm(body);
+      } else {
+        body.append(el("div", { class: "empty-state", text: "还没有商品结构。可生成审核稿，或选择右侧「继续人工填写」。" }));
+      }
       return;
     }
     const wrap = el("div", { class: "struct-layout" });
@@ -1833,6 +1857,73 @@ function initSessionPage() {
     });
   }
 
+  function canTakeover() {
+    return canWrite && sessionStatus() === "draft" && !proposalReady() && !aiRunning();
+  }
+  function openManualForm() {
+    if (!canTakeover() || manualBusy) return;
+    manualFormOpen = true;
+    switchStep(2);
+    document.getElementById("manual-name_es")?.focus();
+  }
+  async function takeOver(action, params) {
+    if (!canTakeover() || manualBusy) return;
+    const body = JSON.stringify(reviewRequestBody(version(), action, reviewActionParams(action, params)));
+    if (!manualAttempt || manualAttempt.body !== body) manualAttempt = {body, key:newOpaqueId()};
+    manualBusy = true;
+    document.querySelectorAll("#manual-proposal-form input, #manual-proposal-form select, #manual-proposal-form button").forEach(node => { node.disabled = true; });
+    manualMessage = action === "recover_proposal" ? "正在恢复已有内容，不会调用模型…" : "正在保存人工草稿…";
+    renderAI();
+    try {
+      const data = await apiFetch(API.review(sessionId), {method:"POST", body, idempotency:manualAttempt.key});
+      if (isProjection(data)) adopt(data); else await refresh();
+      manualFormOpen = false;
+      manualMessage = "已转入人工审核，请核对款式、变体与图片，再补齐商品内容。";
+      switchStep(2, false);
+    } catch (err) {
+      manualMessage = action === "recover_proposal"
+        ? "已有结果暂不能恢复。可填写下方信息建立人工草稿，已上传图片会保留。"
+        : err.message;
+      manualFormOpen = true;
+      switchStep(2, false);
+    } finally {
+      manualBusy = false;
+      renderAll();
+      if (manualFormOpen) document.getElementById("manual-name_es")?.focus();
+    }
+  }
+  function renderManualForm(body) {
+    const form = el("form", {id:"manual-proposal-form", class:"manual-proposal-form"});
+    form.append(el("h3", {class:"h-card", text:"建立人工草稿"}),
+      el("p", {class:"muted", text:"先填写基本信息。保存后可继续新增款式、变体，分配已上传图片并补齐属性；不会调用模型。"}));
+    if (manualMessage) form.append(el("p", {class:"notice", role:"status", text:manualMessage}));
+    const fields = [
+      ["name_es", "商品名称（西语）", "例如：Camisola para mujer"],
+      ["product_key_candidate", "商品标识", "例如：camisola-mujer"],
+      ["style_name", "首个款式名称（西语）", "填写款式名称"],
+      ["variant_name", "首个变体名称（西语）", "例如：Azul"],
+    ];
+    const grid = el("div", {class:"manual-form-grid"});
+    for (const [key,label,placeholder] of fields) {
+      const input=el("input", {id:`manual-${key}`, name:key, type:"text", required:true, disabled:manualBusy, placeholder, maxlength:key === "product_key_candidate" ? "200" : key === "variant_name" ? "500" : "2000"});
+      if (key === "product_key_candidate") input.pattern="[a-z0-9]+(-[a-z0-9]+)*";
+      input.value=manualValues[key] || "";
+      input.addEventListener("input",()=>{manualValues[key]=input.value;});
+      grid.append(el("label", {class:"manual-form-field", for:`manual-${key}`},[el("span",{text:label}),input]));
+    }
+    const select=el("select", {id:"manual-product_type_key", name:"product_type_key", required:true, disabled:manualBusy});
+    select.append(el("option",{value:"",text:"请选择商品类型"}));
+    for (const option of productTypeOptions(pick(session,"product_types",[]))) select.append(el("option",{value:option.value,text:option.value === AUTO_CATEGORY_KEY ? "通用商品（暂不分类）" : option.label}));
+    select.value=manualValues.product_type_key || "";
+    select.addEventListener("change",()=>{manualValues.product_type_key=select.value;});
+    grid.append(el("label", {class:"manual-form-field",for:"manual-product_type_key"},[el("span",{text:"商品类型"}),select]));
+    form.append(grid,el("p",{class:"hint",text:"商品标识使用小写英文字母、数字和连字符。缺失属性会在后续审核时填写，校验通过后才能入库。"}));
+    const submit=el("button", {type:"submit",class:"button button-primary",disabled:manualBusy,text:manualBusy?"正在保存…":"保存草稿并继续"});
+    form.append(submit);
+    form.addEventListener("submit",event=>{event.preventDefault();if(form.reportValidity()) takeOver("create_manual_proposal",manualValues);});
+    body.append(form);
+  }
+
   /* ---------- VLM 区域 ---------- */
   function fillProductTypeSelect() {
     const ptype = document.getElementById("ai-product-type");
@@ -1871,15 +1962,17 @@ function initSessionPage() {
       const node = document.getElementById(id);
       if (node) node.textContent = t == null ? "—" : String(t);
     };
+    setText("ai-status-label", pick(session, "proposal_source") === "manual" && rawStatus !== "manual" ? "上次 AI 状态" : "状态");
     setText("ai-status", zh);
     const statusEl = document.getElementById("ai-status");
     if (statusEl) statusEl.className = "ai-status " + stClass(rawStatus, running);
     const badge = document.getElementById("ai-role-badge");
     if (badge) {
-      badge.textContent = zh;
-      badge.className = "badge " + badgeClass(rawStatus, running);
+      const manualReview = pick(session, "proposal_source") === "manual" && !running;
+      badge.textContent = manualReview ? "人工审核" : zh;
+      badge.className = "badge " + (manualReview ? "badge-neutral" : badgeClass(rawStatus, running));
     }
-    setText("ai-model", ai.model != null ? ai.model : null);
+    setText("ai-model", rawStatus === "manual" ? "人工填写（未调用模型）" : ai.model != null ? ai.model : null);
     setText("ai-started", ai.started_at != null ? ai.started_at : null);
     setText("ai-elapsed", elapsedSeconds(ai) != null ? fmtElapsed(elapsedSeconds(ai)) : null);
 
@@ -1892,17 +1985,29 @@ function initSessionPage() {
 
     // 可启动：DRAFT/REVIEW/NEEDS_REGENERATION 且非运行中（失败/取消/成功历史状态不
     // 隐藏重跑按钮）。
-    const startable = canWrite && aiStartable(sessionSt) && !running && options.length > 0;
+    const startable = canWrite && aiStartable(sessionSt) && !running && options.length > 0 && !manualBusy;
     if (startBtn) {
       startBtn.hidden = !canWrite || !startable;
       startBtn.disabled = !startable || !hasType;
+      const failedWithoutDraft = ["failed", "cancelled"].includes(rawStatus) && !proposalReady();
+      startBtn.textContent = failedWithoutDraft ? "重新生成（调用模型）" : "生成审核稿";
+      startBtn.classList.toggle("button-primary", !failedWithoutDraft);
+      startBtn.classList.toggle("button-ghost", failedWithoutDraft);
     }
     if (cancelBtn) {
       cancelBtn.hidden = !canWrite || !running;
       cancelBtn.disabled = !canWrite || !running;
     }
 
+    const takeover = document.getElementById("manual-takeover");
+    if (takeover) takeover.hidden = !canTakeover();
+    const recover = document.getElementById("manual-recover");
+    if (recover) { recover.hidden = !["failed", "cancelled"].includes(rawStatus); recover.disabled = manualBusy; }
+    const create = document.getElementById("manual-create");
+    if (create) create.disabled = manualBusy;
+    setText("manual-takeover-message", manualMessage);
     const msg =
+      pick(session, "proposal_source") === "manual" && !running ? "已转入人工审核。请继续核对商品结构、图片和内容，校验通过后即可入库，无需重新生成。" :
       rawStatus === "success" ? "审核稿已生成，可到各步审核并修正；可再次生成覆盖。" + aiNormalizationMessage(ai.warnings) :
       rawStatus === "failed" ? aiFailureMessage(ai.errors) :
       rawStatus === "cancelled" ? "生成已取消，可重新生成。" :
@@ -1972,7 +2077,7 @@ function initSessionPage() {
   }
   function stClass(st, running) {
     if (running || st === "running") return "st-running";
-    return { idle: "st-idle", success: "st-success", failed: "st-failed", cancelled: "st-cancelled" }[st] || "st-running";
+    return { idle: "st-idle", success: "st-success", manual: "st-success", failed: "st-failed", cancelled: "st-cancelled" }[st] || "st-running";
   }
   function badgeClass(st, running) {
     if (running || st === "running") return "badge-running";
@@ -1984,7 +2089,7 @@ function initSessionPage() {
   /* ---------- 商品内容步（Step3） ---------- */
   function renderContentPanel(body) {
     if (!proposalReady()) {
-      body.append(el("div", { class: "empty-state", text: "暂无内容草稿，请先生成审核稿。" }));
+      body.append(el("div", { class: "empty-state", text: "暂无内容草稿。可选择右侧「继续人工填写」，建立草稿后在这里编辑内容。" }));
       return;
     }
     const prop = proposal();
@@ -2072,7 +2177,7 @@ function initSessionPage() {
     dim = dim || {};
     const tags = [];
     const conf = dim.confidence;
-    if (conf) {
+    if (conf && pick(session, "proposal_source") !== "manual") {
       const cls = conf === "high" ? "conf-high" : conf === "low" ? "conf-low" : "conf-mid";
       const zh = DIMENSION_CONF_ZH[conf] || "置信度中";
       tags.push(el("span", { class: "tag " + cls, text: zh }));
@@ -2217,12 +2322,16 @@ function initSessionPage() {
     ]);
     const tags = [];
     const conf = pick(field, "confidence");
-    if (conf) {
+    if (conf && pick(session, "proposal_source") !== "manual") {
       const cls = conf === "high" ? "conf-high" : conf === "low" ? "conf-low" : "conf-mid";
       tags.push(el("span", { class: "tag " + cls, text: { high: "置信度高", medium: "置信度中", mid: "置信度中", low: "置信度低" }[conf] || "置信度中" }));
     }
     if (pick(field, "manually_edited")) tags.push(el("span", { class: "tag tag-edited", text: "已人工修改" }));
-    (field.warning_codes || []).forEach(() => tags.push(el("span", { class: "tag tag-warning", text: "警告" })));
+    (field.warning_codes || []).forEach((code) => {
+      if (code === "manual_field_pending") {
+        if (!pick(field, "manually_edited")) tags.push(el("span", { class: "tag", text: "待填写" }));
+      } else tags.push(el("span", { class: "tag tag-warning", text: "警告" }));
+    });
     top.append(el("span", { class: "field-tags" }, tags));
     box.append(top);
     if (pick(field, "explanation_zh")) box.append(el("p", { class: "field-explain", text: field.explanation_zh }));
@@ -2237,6 +2346,7 @@ function initSessionPage() {
         reviewAction("edit_field", {
           field_key: field.field_key,
           original_value_json: field.value_json,
+          manual_source: pick(session, "proposal_source") === "manual",
           value: input.value,
           scope,
           style_id: scope === "style" ? styleId : undefined,
@@ -2395,6 +2505,8 @@ function initSessionPage() {
   const ptype = document.getElementById("ai-product-type");
   // VLM 按钮只在此处绑定一次（不在渲染路径重复 addEventListener），配合 aiWriteBusy
   // 单飞门闩与 in-flight 禁用：一次点击只发出一次请求。
+  document.getElementById("manual-recover")?.addEventListener("click", () => takeOver("recover_proposal", {}));
+  document.getElementById("manual-create")?.addEventListener("click", openManualForm);
   if (startBtn) startBtn.addEventListener("click", startGeneration);
   if (cancelBtn) cancelBtn.addEventListener("click", cancelGeneration);
   if (ptype) {

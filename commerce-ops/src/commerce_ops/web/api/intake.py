@@ -96,6 +96,7 @@ from commerce_ops.application.contracts import (
     to_iso8601,
 )
 from commerce_ops.application.intake.contracts import (
+    AiRunAuditStatus,
     Confidence,
     ControlledValue,
     DraftStyle,
@@ -319,6 +320,7 @@ class _ApplyBody(BaseModel):
 #: 新增/删除须与 Application 的 ReviewAction 白名单（workflow_review
 #: ``_ACTION_SPECS``）保持同步，由 Codex 审核。
 _REVIEW_SPECIAL_ACTIONS: dict[ReviewAction, frozenset[str]] = {
+    ReviewAction.RECOVER_PROPOSAL: frozenset(),
     # 只收 product_type_key；adapter_version 由注入 Product Type 选项内部解析。
     ReviewAction.SWITCH_PRODUCT_TYPE: frozenset({"product_type_key"}),
     # 只收 name_es；style_id 由 (actor, Idempotency-Key) 确定性派生。
@@ -329,14 +331,22 @@ _REVIEW_SPECIAL_ACTIONS: dict[ReviewAction, frozenset[str]] = {
     ReviewAction.SPLIT_VARIANT: frozenset(
         {"variant_id", "new_review_name", "move_hero_media", "move_detail_media"}
     ),
+    # 人工建稿只收用户提供的五个真实名称；类型版本由服务端选项补齐。
+    ReviewAction.CREATE_MANUAL_PROPOSAL: frozenset(
+        {"name_es", "product_key_candidate", "style_name", "variant_name", "product_type_key"}
+    ),
 }
 
 #: 上述特殊动作的**必填**浏览器键（缺失 → 稳定 missing_param，不做 raw[key]）。
 _REVIEW_SPECIAL_REQUIRED_PARAMS: dict[ReviewAction, frozenset[str]] = {
+    ReviewAction.RECOVER_PROPOSAL: frozenset(),
     ReviewAction.SWITCH_PRODUCT_TYPE: frozenset({"product_type_key"}),
     ReviewAction.CREATE_STYLE: frozenset({"name_es"}),
     ReviewAction.CREATE_VARIANT: frozenset({"style_id", "review_name"}),
     ReviewAction.SPLIT_VARIANT: frozenset({"variant_id", "new_review_name"}),
+    ReviewAction.CREATE_MANUAL_PROPOSAL: frozenset(
+        {"name_es", "product_key_candidate", "style_name", "variant_name", "product_type_key"}
+    ),
 }
 
 #: 内部 ID 派生域（与 actor + Idempotency-Key 组成单向输入；域隔离防碰撞）。
@@ -395,6 +405,9 @@ def _build_review_params(
         if key not in raw:
             raise _invalid(key, _REASON_MISSING_PARAM, "this field is required for the action")
 
+    if action is ReviewAction.RECOVER_PROPOSAL:
+        return {}
+
     if action is ReviewAction.SWITCH_PRODUCT_TYPE:
         product_type_key = _require_string(raw["product_type_key"], "product_type_key")
         option = _find_product_type(product_types, product_type_key)
@@ -422,6 +435,27 @@ def _build_review_params(
         if "media_ids" in raw:
             result["media_ids"] = _require_string_list(raw["media_ids"], "media_ids")
         return result
+
+    if action is ReviewAction.CREATE_MANUAL_PROPOSAL:
+        product_type_key = _require_string(raw["product_type_key"], "product_type_key")
+        option = _find_product_type(product_types, product_type_key)
+        if option is None:
+            raise _invalid(
+                "product_type_key",
+                _REASON_UNKNOWN_PRODUCT_TYPE,
+                "the requested product type is not available",
+            )
+        return {
+            "name_es": _require_string(raw["name_es"], "name_es"),
+            "product_key_candidate": _require_string(
+                raw["product_key_candidate"], "product_key_candidate"
+            ),
+            "style_name": _require_string(raw["style_name"], "style_name"),
+            "variant_name": _require_string(raw["variant_name"], "variant_name"),
+            "product_type_key": product_type_key,
+            # 浏览器不能提交此内部值；它来自受控 ProductTypeOption。
+            "adapter_version": option.adapter_version,
+        }
 
     # SPLIT_VARIANT
     params_out: dict[str, Any] = {
@@ -846,6 +880,7 @@ def project_session(
         "created_at": to_iso8601(session.created_at),
         "updated_at": to_iso8601(session.updated_at),
         "natural_language": session.input_text,
+        "proposal_source": _proposal_source(session),
         "ai": _ai_state(session),
         "proposal": _proposal_to_public(session.proposal),
         "media": {"assets": [_media_asset_to_public(asset, session.session_id) for asset in media_assets]},
@@ -883,6 +918,18 @@ def _ai_state(session: IntakeSession) -> dict[str, Any]:
         "errors": list(audit.errors),
         "warnings": list(audit.warnings),
     }
+
+
+def _proposal_source(session: IntakeSession) -> str | None:
+    """Proposal 来源白名单：MANUAL 明确表示人工接管，失败审计仍由 ai 保留。"""
+    audit = session.proposal_ai_run_audit
+    if audit is None:
+        return None
+    if audit.status is AiRunAuditStatus.MANUAL:
+        return "manual"
+    if audit.status is AiRunAuditStatus.SUCCESS:
+        return "ai"
+    return None
 
 
 def _model_from_profile_summary(profile_summary: str) -> str | None:
@@ -1317,13 +1364,14 @@ def create_intake_router(
                 "actor lacks the product.write capability",
                 details={"reason": "product_write_required"},
             )
-        # 只在对 switch_product_type 需要内部 adapter_version 时才查询 Product Type 选项。
+        # 仅在需要服务端解析 adapter_version 的动作查询 Product Type 选项；浏览器
+        # 不得提交 adapter_version。
         options = (
             services.product_types.list_product_types()
-            if action is ReviewAction.SWITCH_PRODUCT_TYPE
+            if action in (ReviewAction.SWITCH_PRODUCT_TYPE, ReviewAction.CREATE_MANUAL_PROPOSAL)
             else ()
         )
-        if action is ReviewAction.SWITCH_PRODUCT_TYPE:
+        if action in (ReviewAction.SWITCH_PRODUCT_TYPE, ReviewAction.CREATE_MANUAL_PROPOSAL):
             options = _switch_product_type_options(options)
         params = _build_review_params(
             action,

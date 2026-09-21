@@ -1035,7 +1035,7 @@ def test_audit_errors_and_warnings_use_stable_machine_codes() -> None:
 
 
 def test_audit_status_and_running_invariants() -> None:
-    assert [s.value for s in AiRunAuditStatus] == ["running", "success", "failed", "cancelled"]
+    assert [s.value for s in AiRunAuditStatus] == ["running", "success", "failed", "cancelled", "manual"]
     started = datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC)
     finished = datetime(2026, 9, 5, 8, 5, 0, tzinfo=UTC)
     with pytest.raises(InvalidArgumentError) as exc:

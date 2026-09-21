@@ -874,6 +874,7 @@ def test_viewer_get_draft_session_projection_without_leaks() -> None:
             "created_at",
             "updated_at",
             "natural_language",
+            "proposal_source",
             "ai",
             "proposal",
             "media",

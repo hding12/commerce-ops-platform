@@ -371,17 +371,19 @@ def test_action_whitelist_string_tokens_are_stable():
         "move_variant", "merge_variants", "split_variant",
         "edit_variant_color", "edit_variant_size",
         "assign_media", "unassign_media", "reorder_media", "reorder_unused_media",
-        "switch_product_type", "refresh_validation",
+        "switch_product_type", "refresh_validation", "recover_proposal",
+        "create_manual_proposal",
     }
     assert {member.value for member in ReviewAction} == expected
 
 
-def test_each_action_maps_to_exactly_one_review_transition():
-    # 白名单覆盖的任务点动作都存在；参数 schema 非空。
+def test_each_action_has_a_declared_parameter_schema():
+    # 白名单覆盖的任务点动作都存在；恢复动作的空参数合同是有意的。
     from commerce_ops.application.intake.workflow_review import _ACTION_SPECS
     for action in ReviewAction:
         assert action in _ACTION_SPECS
-        assert _ACTION_SPECS[action]
+    assert _ACTION_SPECS[ReviewAction.RECOVER_PROPOSAL] == {}
+    assert _ACTION_SPECS[ReviewAction.CREATE_MANUAL_PROPOSAL]
 
 
 def test_command_repr_is_redacted():

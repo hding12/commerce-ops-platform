@@ -368,13 +368,17 @@ def build_intake_api_services(
     query = IntakeQueryService(sessions=sessions)
     create = IntakeSessionCreationService(sessions=sessions, upload=upload)
     media_upload = IntakeMediaUploadService(sessions=sessions, upload=upload)
-    review_service = IntakeReviewService(sessions=sessions)
     validation = IntakeValidationService(
         sessions=sessions,
         validator=IntakeProposalValidationAdapter(product_types=product_types),
     )
     generation_config = ConfiguredIntakeGenerationResolver(
         generation_settings, product_types=product_types)
+    review_service = IntakeReviewService(
+        sessions=sessions,
+        product_types=product_types,
+        type_resolver=generation_config,
+    )
     ai_workflow = IntakeAiWorkflowService(
         sessions=sessions,
         ai_service=ai_service,

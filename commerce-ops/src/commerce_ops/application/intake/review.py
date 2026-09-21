@@ -87,6 +87,7 @@ _RUN_START_STATUSES = frozenset(
 _ABANDONABLE_STATUSES = frozenset(
     {IntakeSessionStatus.DRAFT, IntakeSessionStatus.REVIEW, IntakeSessionStatus.NEEDS_REGENERATION}
 )
+_MANUAL_PROPOSAL_STATUSES = frozenset({IntakeSessionStatus.DRAFT})
 _BINDABLE_ROLES = frozenset({MediaRole.HERO, MediaRole.DETAIL})
 
 
@@ -525,6 +526,91 @@ def finish_ai_run_success(
         resume_status=None,
         ai_run_audit=completed_audit,
         proposal_ai_run_audit=completed_audit,
+    )
+
+
+def create_manual_proposal(
+    session: IntakeSession,
+    *,
+    manual_run_id: object,
+    product_types: object,
+    product_type_key: object,
+    adapter_version: object,
+    name_es: object,
+    product_key_candidate: object,
+    style_name: object,
+    variant_name: object,
+    at: object = None,
+) -> IntakeSession:
+    """从用户提供的真实名称创建人工 Proposal，不调用模型。"""
+    _require_status(
+        session,
+        _MANUAL_PROPOSAL_STATUSES,
+        message="manual proposal creation is unavailable in the current session state",
+        reason="invalid_status",
+    )
+    resolved = _resolve_at(at)
+    from .manual import build_manual_proposal
+
+    proposal, audit = build_manual_proposal(
+        session,
+        manual_run_id=_clean_id(manual_run_id, "manual_run_id"),
+        product_types=product_types,
+        product_type_key=product_type_key,
+        adapter_version=adapter_version,
+        name_es=name_es,
+        product_key_candidate=product_key_candidate,
+        style_name=style_name,
+        variant_name=variant_name,
+        at=resolved,
+    )
+    return _rebuild(
+        session,
+        at=resolved,
+        status=IntakeSessionStatus.REVIEW,
+        proposal=proposal,
+        ai_run_id=None,
+        resume_status=None,
+        ai_run_audit=session.ai_run_audit or audit,
+        proposal_ai_run_audit=audit,
+    )
+
+
+def recover_manual_proposal(
+    session: IntakeSession,
+    *,
+    manual_run_id: object,
+    product_types: object,
+    type_resolver: object,
+    at: object = None,
+) -> IntakeSession:
+    """恢复失败/取消 AI 审计中的 raw；原失败审计仍保留为 ``ai_run_audit``。"""
+    _require_status(
+        session,
+        _MANUAL_PROPOSAL_STATUSES,
+        message="manual recovery is unavailable in the current session state",
+        reason="invalid_status",
+    )
+    resolved = _resolve_at(at)
+    from .manual import recover_proposal
+
+    proposal, manual_audit_value = recover_proposal(
+        session,
+        manual_run_id=_clean_id(manual_run_id, "manual_run_id"),
+        product_types=product_types,
+        type_resolver=type_resolver,
+        at=resolved,
+    )
+    # ai_run_audit intentionally remains the failed/cancelled AI audit (including
+    # raw_text); proposal_ai_run_audit identifies the manual source separately.
+    return _rebuild(
+        session,
+        at=resolved,
+        status=IntakeSessionStatus.REVIEW,
+        proposal=proposal,
+        ai_run_id=None,
+        resume_status=None,
+        proposal_ai_run_audit=manual_audit_value,
     )
 
 
@@ -1354,7 +1440,7 @@ def mark_applied(
     传入值。本函数从 API 上不接收 mutation_id 或 hero/plan 字段，杜绝改写。
 
     审计（plan §9.5「AI Run 留存」+ Codex follow-up #2）：当前 Proposal 来源
-    SUCCESS 审计（``proposal_ai_run_audit``）始终保留 —— 即使最后一次重新生成
+    SUCCESS 或 MANUAL 审计（``proposal_ai_run_audit``）始终保留 —— 即使最后一次重新生成
     失败（FAILED 最近 run 审计）也不能覆盖它；``ai_run_audit`` 归一为同一来源
     审计（只永久保留最终 Apply 对应审计）。``input_text`` 不在此处清除（由编排
     方在资料落盘后调用 ``clear_input_text``）。"""
@@ -1377,11 +1463,11 @@ def mark_applied(
     source_audit = session.proposal_ai_run_audit
     if (
         source_audit is None
-        or source_audit.status is not AiRunAuditStatus.SUCCESS
+        or source_audit.status not in (AiRunAuditStatus.SUCCESS, AiRunAuditStatus.MANUAL)
         or source_audit.run_id != proposal.ai_run_id
     ):
         raise _invalid_state(
-            "applied requires the SUCCESS audit of the final applied ai run",
+            "applied requires the SUCCESS or MANUAL audit of the final applied run",
             reason="missing_source_audit",
         )
     return _rebuild(
