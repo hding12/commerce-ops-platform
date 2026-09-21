@@ -3,6 +3,7 @@
 {% block title %}{% if detail %}{{ detail.name }}{% else %}商品{% endif %}{% endblock %}
 {% block styles %}
   <link rel="stylesheet" href="/static/css/catalog.css" />
+  <link rel="stylesheet" href="/static/css/structure_editor.css" />
   {# 共享图片预览层（window.CommerceOpsMediaPreview）的样式；与 product_detail.js 配套。 #}
   <link rel="stylesheet" href="/static/css/media_preview.css" />
 {% endblock %}
@@ -218,6 +219,11 @@
           <section id="detail-styles" class="section-panel" aria-labelledby="styles-title">
             <header class="panel-head">
               <h2 id="styles-title">款式与变体</h2>
+              {% if can_write %}<div class="structure-actions" data-structure-actions hidden>
+                <button type="button" class="button button-primary" data-create-style>新增款式</button>
+                <button type="button" class="button button-secondary" data-create-variant>新增变体</button>
+              </div>{% endif %}
+              <p role="status" data-structure-status hidden></p>
               <p class="panel-desc muted">按当前已应用 Revision 的原顺序展示全部款式与变体（含归档项）；
                 主图预览来自 READY 主图绑定，仅用于展示，不代表业务默认主图。</p>
             </header>
@@ -235,6 +241,7 @@
                       <div class="style-facts">
                         <span class="badge badge-neutral">{{ style.status_label }}</span>
                         <span class="muted">变体 {{ style.variant_count }}（启用中 {{ style.active_variant_count }}）</span>
+                        {% if can_write and style.status == 'active' %}<button type="button" class="button button-ghost" data-create-variant data-style-key="{{ style.style_key }}" hidden>新增变体</button>{% endif %}
                       </div>
                     </header>
                     {% if style.variants %}
@@ -244,6 +251,7 @@
                               data-variant-id="{{ variant.variant_id }}"
                               data-variant-key="{{ variant.variant_key }}">
                             <div class="variant-identity">
+                              {% if variant.name %}<p class="variant-name">{{ variant.name }}</p>{% endif %}
                               <p class="variant-key mono">{{ variant.variant_key }}</p>
                               <p class="variant-dims muted">{{ variant.dimensions_label }}</p>
                               <p class="variant-status">
@@ -292,4 +300,5 @@
   <script type="module" src="/static/js/media_preview.js"></script>
   {# 本页只读媒体模块：经既有 media-workspace / hero-versions 组合展示预览。 #}
   <script type="module" src="/static/js/product_detail.js"></script>
+  <script type="module" src="/static/js/product_structure.js"></script>
 {% endblock %}

@@ -601,7 +601,7 @@ export function reviewActionParams(action, args) {
     case "delete_style":
       return { style_id: args.style_id };
     case "create_variant":
-      return { style_id: args.style_id, review_name: args.review_name };
+      return { style_id: args.style_id, review_name: args.review_name, ...(args.media_ids ? { media_ids: args.media_ids } : {}) };
     case "rename_variant":
       return { variant_id: args.variant_id, review_name: args.review_name };
     case "delete_variant":
@@ -1399,10 +1399,12 @@ function initSessionPage() {
     const tree = el("div", { class: "tree" });
     const head = el("div", { class: "tree-head" }, [el("strong", { text: "Style / 变体树" })]);
     if (canWrite) {
-      const add = menuHost("结构操作", { text: "新增…" });
-      add.item("新建 Style", () => withRefresh(() => createStyleFlow()));
-      add.item("新建变体（在选中 Style 下）", () => withRefresh(() => createVariantFlow(selectedStyleId())));
-      head.append(add.host);
+      const actions = el("div", { class: "structure-actions" });
+      const addStyle = el("button", { type: "button", class: "button button-primary", text: "新增款式" });
+      addStyle.addEventListener("click", () => createStyleFlow().catch((err) => showError(alert, err.message)));
+      const addVariant = el("button", { type: "button", class: "button button-ghost", text: "新增变体" });
+      addVariant.addEventListener("click", () => createVariantFlow(selectedStyleId()).catch((err) => showError(alert, err.message)));
+      actions.append(addStyle, addVariant); head.append(actions);
     }
     tree.append(head);
 
@@ -1413,6 +1415,9 @@ function initSessionPage() {
         el("span", { class: "node-name", text: pick(style, "name_es", "（未命名 Style）") }),
       ]);
       if (canWrite) {
+        const addVariant = el("button", { type: "button", class: "button button-ghost", text: "新增变体" });
+        addVariant.addEventListener("click", () => createVariantFlow(style.style_id).catch((err) => showError(alert, err.message)));
+        nameRow.append(addVariant);
         const m = menuHost("Style 操作");
         m.item("重命名 Style", () => withRefresh(() => renameStyleFlow(style.style_id)));
         m.item("在此 Style 下新建变体", () => withRefresh(() => createVariantFlow(style.style_id)));
@@ -1660,33 +1665,71 @@ function initSessionPage() {
   function promptZh(message, fallback) {
     return window.prompt(message, fallback == null ? "" : fallback);
   }
-  function createStyleFlow() {
-    const name = promptZh("输入新 Style 名称（西语为主）");
-    if (name == null) return Promise.resolve();
-    return reviewAction("create_style", { name_es: name });
+  async function openCreateEditor(kind, styleId) {
+    const { openStructureEditor, structureFetch } = await import("/static/js/structure_editor.js");
+    const knownVariantIds = new Set(allVariantIds());
+    const getMedia = () => assets().map((asset) => ({ id: asset.media_id, name: asset.filename, url: asset.thumbnail_url }));
+    openStructureEditor({
+      kind, styleId,
+      styles: styles().map((style) => ({ id: style.style_id, name: style.name_es, variantNames: (style.variants || []).map((v) => v.review_name) })),
+      media: getMedia(),
+      mediaHint: kind === "style" ? "选择图片推荐款式名称。创建款式后，可在其中新增变体并分配图片。" : undefined,
+      note: "名称保存为西语。同一款式内名称不能重复；颜色、尺码可在创建后的变体面板中继续确认。",
+      onSuggest: (values) => structureFetch(`${API.session(sessionId)}/name-suggestions`, {
+        method: "POST", body: { kind, style_id: kind === "variant" ? values.style_id : undefined, media_ids: values.media_ids.slice(0, 4), expected_version: version() },
+      }),
+      onUpload: async (files) => {
+        const before = new Set(assets().map((asset) => asset.media_id));
+        const form = new FormData(); form.set("expected_version", String(version()));
+        for (const file of files) form.append("files", file, file.name);
+        const result = await apiFetch(API.mediaUpload(sessionId), { method: "POST", body: form, isForm: true });
+        if (isProjection(result)) adopt(result); else await refresh();
+        const added = getMedia().filter((item) => !before.has(item.id));
+        if (!added.length) throw new Error("没有新增图片。请检查图片格式、尺寸，或选择图库中已存在的图片。");
+        renderAll(); return added;
+      },
+      onSubmit: async (values, idempotency) => {
+        const params = kind === "style" ? { name_es: values.name_es } : { style_id: values.style_id, review_name: values.name_es, media_ids: values.media_ids };
+        const data = await structureFetch(API.review(sessionId), { method: "POST", idempotency,
+          body: reviewRequestBody(version(), kind === "style" ? "create_style" : "create_variant", params) });
+        if (!isProjection(data)) throw new Error("保存响应不完整，请刷新确认；不要重复创建。");
+        adopt(data);
+        const added = allVariantIds().find((id) => !knownVariantIds.has(id));
+        if (added) selectedVariantId = added;
+        return data;
+      },
+      onClose: (result) => { if (result) { renderAll(); const active = document.querySelector(".variant-row.selected button"); active?.focus(); } },
+    });
   }
+  function createStyleFlow() { return openCreateEditor("style"); }
   function createVariantFlow(styleId) {
-    const sid = styleId || selectedStyleId();
-    if (!sid) {
-      showError(alert, "请先在左侧选中一个 Style 或变体，以确定新建变体所属 Style。");
-      return Promise.resolve();
-    }
-    const name = promptZh("输入新变体名称（review_name，西语为主）");
-    if (name == null) return Promise.resolve();
-    return reviewAction("create_variant", { style_id: sid, review_name: name });
+    const sid = styleId || selectedStyleId() || styles()[0]?.style_id;
+    if (!sid) { showError(alert, "请先新增一个款式，再在款式中创建变体。"); return Promise.resolve(); }
+    return openCreateEditor("variant", sid);
   }
-  function renameStyleFlow(styleId) {
-    const cur = pick(findStyle(styleId), "name_es", "");
-    const name = promptZh("输入新 Style 名称", cur);
-    if (name == null) return Promise.resolve();
-    return reviewAction("rename_style", { style_id: styleId, name_es: name });
+  async function openRenameEditor(kind, id) {
+    const { openStructureEditor, structureFetch } = await import("/static/js/structure_editor.js");
+    const targetStyle = kind === "style" ? findStyle(id) : styles().find((style) => (style.variants || []).some((v) => v.variant_id === id));
+    const target = kind === "style" ? targetStyle : findVariantById(id);
+    if (!target) return;
+    openStructureEditor({ kind, title: kind === "style" ? "重命名款式" : "重命名变体", submitLabel: "保存名称",
+      name: kind === "style" ? target.name_es : target.review_name, styleId: targetStyle.style_id,
+      styles: styles().filter((style) => kind !== "style" || style.style_id !== id).map((style) => ({id: style.style_id, name: style.name_es, variantNames: (style.variants || []).filter((v) => v.variant_id !== id).map((v) => v.review_name)})),
+      lockStyle: true,
+      media: assets().map((asset) => ({id:asset.media_id, name:asset.filename, url:asset.thumbnail_url})),
+      mediaHint: "图片仅用于推荐名称。保存名称不会更改图片归属或变体身份。",
+      onSuggest: (values) => structureFetch(`${API.session(sessionId)}/name-suggestions`, {method:"POST",body:{kind,style_id:kind === "variant" ? targetStyle.style_id : undefined,media_ids:values.media_ids.slice(0,4),expected_version:version()}}),
+      onSubmit: async (values, idempotency) => {
+        const action = kind === "style" ? "rename_style" : "rename_variant";
+        const params = kind === "style" ? {style_id:id,name_es:values.name_es} : {variant_id:id,review_name:values.name_es};
+        const result = await structureFetch(API.review(sessionId), {method:"POST",idempotency,body:reviewRequestBody(version(),action,params)});
+        if (!isProjection(result)) throw new Error("保存响应不完整，请刷新确认。");
+        adopt(result); return result;
+      }, onClose:(result) => {if(result) renderAll();},
+    });
   }
-  function renameVariantFlow(variantId) {
-    const cur = pick(findVariantById(variantId), "review_name", "");
-    const name = promptZh("输入新变体名称（review_name）", cur);
-    if (name == null) return Promise.resolve();
-    return reviewAction("rename_variant", { variant_id: variantId, review_name: name });
-  }
+  function renameStyleFlow(styleId) { return openRenameEditor("style", styleId); }
+  function renameVariantFlow(variantId) { return openRenameEditor("variant", variantId); }
   function deleteFlow(kind, id) {
     if (!window.confirm(`确认删除该${kind === "style" ? "Style" : "变体"}？此操作不可撤销。`)) {
       return Promise.resolve();
