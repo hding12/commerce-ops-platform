@@ -73,7 +73,7 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
     return result;
   }
   const preview = node("div", null, "size-variant-preview");
-  const note = node("p", "被替代的无尺码 SKU 将归档，历史记录保留。有库存或渠道占用时会提示先处理。已有尺码 SKU 的库存不变，新 SKU 初始库存为 0；尺码来自已选尺码表时，将自动关联对应行。", "muted");
+  const note = node("p", "被替代的无尺码 SKU、补色后对应的旧空颜色 SKU 将归档，历史记录保留。有库存或渠道占用时会提示先处理。已有尺码 SKU 的库存不变，新 SKU 初始库存为 0；尺码来自已选尺码表时，将自动关联对应行。", "muted");
   if (resumePending) note.append(node("span", " 有一次尚未完成的生成，请继续完成原请求，避免重复创建。"));
   if (previousPlan) note.append(node("span", " 本次将建立新发布草稿，原计划保留。"));
   if (inventoryUrl) {

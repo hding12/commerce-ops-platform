@@ -3116,8 +3116,8 @@ async function initPlanPage() {
         for (const item of state.selected) {
           const attrs = saved.variation_attributes?.[item.internal_sku];
           if (!attrs || typeof attrs.SIZE !== "string" || typeof attrs.SIZE_GRID_ROW_ID !== "string") continue;
-          state.variationAttributes[item.internal_sku] = {SIZE:attrs.SIZE, SIZE_GRID_ROW_ID:attrs.SIZE_GRID_ROW_ID};
-          state.variationAttributeSources[item.internal_sku] = {SIZE:"manual", SIZE_GRID_ROW_ID:"manual"};
+          state.variationAttributes[item.internal_sku] = Object.fromEntries(Object.entries(attrs).filter(([key, value]) => isOpaqueToken(key) && typeof value === "string"));
+          state.variationAttributeSources[item.internal_sku] = Object.fromEntries(Object.keys(state.variationAttributes[item.internal_sku]).map(key => [key,"manual"]));
         }
       }
       memberSelectionInitialized = true;
@@ -3221,6 +3221,10 @@ async function initPlanPage() {
     const previous = Array.isArray(pending?.previous) ? pending.previous : state.selected.slice();
     try {
       const {openSizeVariantEditor, groupSizeSources} = await import("/static/js/size_variant_editor.js");
+      if (!pending && state.targetAccount?.channel === "mercado_libre"
+        && (!state.category?.category_id || state.loadedCategoryId !== state.category.category_id)) {
+        throw new Error("请先选择类目并加载官方属性，再根据尺码表配置 SKU。");
+      }
       if (!pending) sources = groupSizeSources(sources);
       let chart = pending?.grid || selectedSizeGrid();
       if (!pending && state.attributes.SIZE_GRID_ID?.trim() && !chart) {
@@ -3234,6 +3238,13 @@ async function initPlanPage() {
       if (chart && !chart.rows?.length) throw new Error("这张尺码表没有可用尺码行，请选择有效尺码表。");
       openSizeVariantEditor({sources:sources.map(option => ({...option, label:skuLabelText(option)})), previousPlan:!!state.planId, existingOptions:state.options, sizeGrid:chart, initialSizes:pending?.body.sizes || [...new Set(state.options.filter(option => sources.some(source => source.style_key === option.style_key && (source.dimensions?.color || "") === (option.dimensions?.color || ""))).map(option => option.dimensions?.size).filter(Boolean))], initialColors:pending?.body.source_colors || {}, resumePending:!!pending, inventoryUrl:`/products/${encodeURIComponent(productKey)}/inventory`,
         submit:async(body, grid) => {
+          if (!pending && Object.keys(body.source_colors || {}).length) {
+            const sizes = new Set(body.sizes.map(size => size.normalize("NFKC").trim().toLowerCase()));
+            body.retire_variant_ids = state.options.filter(option => !option.dimensions?.color
+              && option.dimensions?.size && sizes.has(option.dimensions.size.normalize("NFKC").trim().toLowerCase())
+              && sources.some(source => body.source_colors[source.variant_id] && source.style_key === option.style_key))
+              .map(option => option.variant_id);
+          }
           pending ||= {key:newOpaqueId(), grid, sources, previous, kind:"configure-sizes", body:{...body, expected_revision_id:revision, hero_version_id:state.heroRef}};
           try { sessionStorage.setItem(pendingKey, JSON.stringify(pending)); }
           catch { throw new Error("浏览器无法保存重试记录，请允许本网站使用会话存储后再生成。"); }
@@ -3243,6 +3254,12 @@ async function initPlanPage() {
             }), "尺码 SKU");
           } catch (err) {
             const reasons = {
+              inventory_not_zero:"旧 SKU 仍有库存，请先在库存页面核对和处理，再配置尺码。",
+              channel_allocation_active:"旧 SKU 仍有渠道分配或未知占用，请先完成对账再配置尺码。",
+              channel_listing_active:"旧 SKU 仍关联在线商品或下架任务，请先处理渠道关联。",
+              channel_plan_active:"旧 SKU 仍有关联的已确认发布计划，请先处理该计划。",
+              channel_submission_active:"旧 SKU 仍有未完成的渠道提交，请先完成对账。",
+              archived_identity:"目标尺码组合已有历史 SKU，请先核对历史记录，不能重复创建。",
               retirement_blocked:"旧 SKU 仍有库存、分配或渠道关联，请先处理这些记录再配置尺码。",
               variant_in_use:"旧 SKU 仍有库存或渠道关联，不能直接归档。",
               duplicate_identity:"这些款式、颜色和尺码已有 SKU，请选择已有组合或填写其它尺码。",
@@ -3294,6 +3311,17 @@ async function initPlanPage() {
               if (row) {
                 state.variationAttributes[option.internal_sku] = {...state.variationAttributes[option.internal_sku], SIZE:row.size, SIZE_GRID_ROW_ID:row.row_id};
                 state.variationAttributeSources[option.internal_sku] = {...state.variationAttributeSources[option.internal_sku], SIZE:"manual", SIZE_GRID_ROW_ID:"manual"};
+              }
+            }
+          }
+          const colorSchema = state.categorySchema.find(attr => attr.attribute_id === "COLOR");
+          if (colorSchema && state.variationDims.includes("COLOR")) for (const option of options.filter(option => created.has(option.internal_sku))) {
+            const attrs = state.variationAttributes[option.internal_sku];
+            if (!attrs.COLOR) {
+              const color = attributePrefillValue(colorSchema, {facts:{color:option.dimensions?.color}}).value;
+              if (color) {
+                attrs.COLOR = color;
+                state.variationAttributeSources[option.internal_sku].COLOR = "product";
               }
             }
           }
@@ -4775,6 +4803,16 @@ async function initPlanPage() {
       const result = requireObject(await apiFetch(`/api/v1/channel/categories/${encodeURIComponent(state.category.category_id)}/size-grids?${query}`), "尺码表");
       if (request !== sizeGridRequest || context !== sizeGridContext()) return;
       state.sizeGrids = { context, status: "success", grids: Array.isArray(result.grids) ? result.grids : [], required: result.required === true, error: "" };
+      const chart = selectedSizeGrid();
+      if (chart) for (const member of state.selected) {
+        const attrs = state.variationAttributes[member.internal_sku];
+        const row = chart.rows.find(row => row.row_id === attrs?.SIZE_GRID_ROW_ID);
+        if (row?.size) {
+          attrs.SIZE = row.size;
+          const sources = state.variationAttributeSources[member.internal_sku] || (state.variationAttributeSources[member.internal_sku] = {});
+          sources.SIZE = "manual";
+        }
+      }
     } catch (err) {
       if (request !== sizeGridRequest || context !== sizeGridContext()) return;
       state.sizeGrids = { context, status: "error", grids: [], required: false, error: err?.message || "查询失败" };
@@ -4886,6 +4924,7 @@ async function initPlanPage() {
           const rows = chart.rows.filter(row => typeof row.size === "string" && row.size.trim().toLocaleLowerCase() === size);
           if (rows.length !== 1) continue;
           attrs.SIZE_GRID_ROW_ID = rows[0].row_id;
+          attrs.SIZE = rows[0].size;
           state.variationAttributes[member.internal_sku] = attrs;
           matched++;
         }
@@ -4963,8 +5002,15 @@ async function initPlanPage() {
       const value = control.value.trim();
       if (value) row.SIZE_GRID_ROW_ID = value;
       else delete row.SIZE_GRID_ROW_ID;
+      const chartRow = grid?.rows.find(item => item.row_id === value);
+      if (chartRow?.size) {
+        row.SIZE = chartRow.size;
+        const sources = state.variationAttributeSources[sku] || (state.variationAttributeSources[sku] = {});
+        sources.SIZE = sources.SIZE_GRID_ROW_ID = "manual";
+      }
       if (Object.keys(row).length === 0) delete state.variationAttributes[sku];
       updateError();
+      if (grid) paintVariationPanel();
     });
     updateError();
     return holder;
@@ -4976,6 +5022,12 @@ async function initPlanPage() {
     const row = state.variationAttributes[sku] || {};
     const current = typeof row[dim] === "string" ? row[dim] : "";
     const label = `SKU ${sku} 的变体属性 ${attributeShortLabel(dim)} 值`;
+    const chartRow = dim === "SIZE" ? selectedSizeGrid()?.rows.find(item => item.row_id === row.SIZE_GRID_ROW_ID) : null;
+    if (chartRow?.size) {
+      return el("div", {}, [el("input", {type:"text", value:chartRow.size, readOnly:true,
+        "data-var-sku":sku, "data-var-attr":dim, "aria-label":label}),
+        el("small", {class:"hint muted", text:"尺码由右侧所选尺码表行确定"})]);
+    }
     const domain = schema && variationValueKind(schema) === "official" ? schema.domain : null;
     let control;
     if (domain && domain.length > 0 && !attributeAllowsCustom(schema)) {
