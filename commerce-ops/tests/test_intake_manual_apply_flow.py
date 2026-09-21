@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from commerce_ops.application.contracts import Capability, ExecutionContext, Role, Source
+from commerce_ops.application.contracts import Role
 from commerce_ops.application.intake import IntakeSessionStatus
 from commerce_ops.infrastructure.sqlite import SQLiteIntakeSessionRepository
 from commerce_ops.cli import intake_settings
@@ -78,30 +78,17 @@ def test_manual_proposal_real_validate_then_apply_persists_product(tmp_path) -> 
     draft = _get_json(client, f"/api/v1/intake/sessions/{session_id}")
     media_id = draft["media"]["assets"][0]["media_id"]
 
-    # 直接调用已装配的真实 ReviewService，避免把本集成测试重复成 Web 参数
-    # 解析单测；其内部仍执行同一 SQLite CAS 与 registry resolver。
-    context = ExecutionContext(
-        actor="bob", source=Source.WEB,
-        capabilities=[Capability.READ, Capability.PRODUCT_WRITE],
-        request_id="manual-proposal-0001", idempotency_key="manual-proposal-0001",
+    manual = _post_json(
+        client, f"/api/v1/intake/sessions/{session_id}/review/actions",
+        {"expected_version": draft["version"], "action": "create_manual_proposal",
+         "params": {"name_es": "Lamina decorativa", "product_key_candidate": "lamina-manual",
+                    "style_name": "Unico", "variant_name": "Unica", "product_type_key": "ai-unclassified"}},
+        _write_headers(app, idem="manual-proposal-0001"),
     )
-    review_module = __import__(bundle.review.__class__.__module__, fromlist=["ReviewCommand"])
-    manual_session = bundle.review.execute(review_module.ReviewCommand(
-        session_id=session_id,
-        expected_version=draft["version"],
-        action=review_module.ReviewAction.CREATE_MANUAL_PROPOSAL,
-        params={
-            "name_es": "Lamina decorativa",
-            "product_key_candidate": "lamina-manual",
-            "style_name": "Unico",
-            "variant_name": "Unica",
-            "product_type_key": "ai-unclassified",
-        },
-        context=context,
-    ))
-    assert manual_session.proposal_ai_run_audit.status.value == "manual"
-    assert manual_session.proposal.styles[0].variants[0].variant_id == "manual-variant"
-    version = manual_session.version
+    assert manual["proposal_source"] == "manual"
+    assert manual["ai"]["status"] == "idle"
+    assert manual["proposal"]["styles"][0]["variants"][0]["variant_id"] == "manual-variant"
+    version = manual["version"]
 
     edited = _post_json(
         client,
@@ -119,7 +106,7 @@ def test_manual_proposal_real_validate_then_apply_persists_product(tmp_path) -> 
     )
     field = next(item for item in edited["proposal"]["product_fields"] if item["field_key"] == "categoria")
     assert field["manually_edited"] is True
-    assert json.loads(field["value_json"]) == {"manual_text": "decoracion"}
+    assert json.loads(field["value_json"]) == {"state": "value", "value": {"locale": "es-CL", "value": "decoracion"}}
 
     # 没有 hero 时必须先被确定性校验阻断；随后分配合成媒体再继续。
     blocked = _post_json(
