@@ -147,6 +147,13 @@ from commerce_ops.application.media.workspace_query_service import (  # noqa: E4
     MediaWorkspaceVariantView,
     MediaWorkspaceView,
 )
+from commerce_ops.application.product.catalog import (  # noqa: E402
+    CatalogListing,
+    CatalogProductDetail,
+    CatalogProductSummary,
+    CatalogStyleView,
+    CatalogVariantView,
+)
 from commerce_ops.adapters.channel import ChannelAdapterBridge, ChannelReadServices  # noqa: E402
 from commerce_ops.infrastructure.sqlite import (  # noqa: E402
     SQLiteChannelStore,
@@ -912,6 +919,66 @@ class FixtureMediaWorkspaceQuery:
         return media_workspace_view(self._products, str(product_key))
 
 
+class FixtureProductCatalogQuery:
+    """全局商品目录只读投影；供新建渠道计划的商品下拉使用。"""
+
+    def __init__(self, products: Mapping[str, dict[str, Any]]) -> None:
+        self._products = products
+
+    def _summary(self, key: str, product: Mapping[str, Any]) -> CatalogProductSummary:
+        skus = tuple(product.get("skus") or ())
+        return CatalogProductSummary(
+            product_key=key, name=str(product["name"]),
+            product_type_key=str(product["type_key"]), status="active",
+            revision_id=str(product["revision_id"]),
+            revision_number=int(product.get("revision_number", 1)),
+            style_count=1, variant_count=len(skus),
+            active_variant_count=len(skus), thumbnail_sha256=None,
+        )
+
+    def list_products(self, context: object) -> CatalogListing:
+        _require_read(context)
+        return CatalogListing(tuple(
+            self._summary(key, self._products[key])
+            for key in sorted(self._products)
+        ))
+
+    def get_product(self, product_key: object, context: object) -> CatalogProductDetail:
+        _require_read(context)
+        key = str(product_key)
+        product = self._products.get(key)
+        if product is None:
+            raise NotFoundError(
+                "the requested product does not exist",
+                details={"field": "product_key", "reason": "not_found"},
+            )
+        variants = tuple(
+            CatalogVariantView(
+                variant_id=f"v-{key}-{index}",
+                variant_key=str(product["variants"][sku][0]),
+                status="active",
+                color=product["variants"][sku][1].get("color"),
+                size=product["variants"][sku][1].get("size"),
+                media_count=0, thumbnail_sha256=None,
+            )
+            for index, sku in enumerate(product["skus"], start=1)
+        )
+        style = CatalogStyleView(
+            style_id=f"s-{key}", style_key="DEFAULT", name=str(product["name"]),
+            status="active", variant_count=len(variants),
+            active_variant_count=len(variants), variants=variants,
+        )
+        summary = self._summary(key, product)
+        return CatalogProductDetail(
+            product_key=summary.product_key, name=summary.name,
+            product_type_key=summary.product_type_key, status=summary.status,
+            revision_id=summary.revision_id, revision_number=summary.revision_number,
+            style_count=1, variant_count=summary.variant_count,
+            active_variant_count=summary.active_variant_count,
+            thumbnail_sha256=None, styles=(style,),
+        )
+
+
 class FixtureHeroQuery:
     def __init__(self, heroes: Mapping[str, tuple[str, tuple[str, ...]]]) -> None:
         self._heroes = dict(heroes)
@@ -1351,6 +1418,7 @@ class ChannelFixtureComposition:
 
         # 媒体/向导只读（商品目录内存视图；channel 实体不在媒体侧）。
         self.products = _products_view()
+        self.product_catalog = FixtureProductCatalogQuery(self.products)
         self.heroes = {
             HERO_ML_1: (PRODUCT_ROJAS, (SKU_STD, SKU_ROJ)),
             HERO_ML_2: (PRODUCT_NEGRA, (SKU_NEG,)),
@@ -1748,6 +1816,7 @@ def build_fixture_app(
             }
         ),
         channel_services=composition.channel_bundle(),
+        product_catalog=composition.product_catalog,
         media_services=composition.media_bundle() if with_media else None,
     )
     if demo_identity:

@@ -393,6 +393,17 @@ def test_zero_plan_account_reads_global_catalog_and_media_workspace() -> None:
         comp.close()
 
 
+def test_browser_fixture_build_app_exposes_global_catalog() -> None:
+    """真实浏览器 fixture 必须装配独立商品目录路由。"""
+    with composition_ctx() as comp:
+        app = fixture.build_fixture_app(comp)
+        with client_for(app, "alice") as client:
+            response = client.get("/api/v1/products/catalog")
+            assert response.status_code == 200
+            items = response.json()["data"]["items"]
+            assert any(item["product_key"] == PRODUCT_ROJAS for item in items)
+
+
 def test_channel_group_independent_from_media_and_invalid_bundle_fail_closed() -> None:
     # Media 开启而 Channel 关闭：渠道整组不注册（两组独立）。
     with composition_ctx() as comp:
