@@ -804,8 +804,23 @@ export function variationValueKind(attr) {
  * 新版渠道 Schema 可通过 allow_custom/customizable 声明允许自定义值；COLOR
  * 保持向后兼容。未声明时默认官方枚举，避免把受限字段误放开。
  */
+export function sizeGridRowLabel(row) {
+  const labels = {
+    CHEST_CIRCUMFERENCE_FROM: "胸围从", CHEST_CIRCUMFERENCE_TO: "胸围至",
+    CHEST_WIDTH_FROM: "胸宽从", CHEST_WIDTH_TO: "胸宽至", CHEST_WIDTH: "胸宽",
+    WAIST_CIRCUMFERENCE_FROM: "腰围从", WAIST_CIRCUMFERENCE_TO: "腰围至",
+    HIP_CIRCUMFERENCE_FROM: "臀围从", HIP_CIRCUMFERENCE_TO: "臀围至",
+    GARMENT_LENGTH_FROM: "衣长从", GARMENT_LENGTH_TO: "衣长至",
+    FOOT_LENGTH: "脚长", FOOT_LENGTH_TO: "脚长至",
+    chest_from_cm: "胸围从(cm)", chest_to_cm: "胸围至(cm)",
+  };
+  const measures = Object.entries(row.measurements || {}).map(([name, value]) => `${labels[name] || name} ${value}`);
+  return [row.size, ...measures].join(" · ");
+}
+
 export function attributeAllowsCustom(attr) {
   if (!attr || typeof attr !== "object") return false;
+  if (typeof attr.allow_custom_value === "boolean") return attr.allow_custom_value;
   return attr.allow_custom === true || attr.customizable === true
     || attributeSemantic(attr.attribute_id) === "color";
 }
@@ -988,7 +1003,7 @@ export function productFactValue(facts, semantic) {
 export function attributeLabelText(attr) {
   const id = attr && attr.attribute_id ? String(attr.attribute_id) : "";
   if (!id) return "";
-  const zh = ATTRIBUTE_SEMANTIC_ZH[attributeSemantic(id)] || "";
+  const zh = ({ SIZE_GRID_ID: "尺码表 ID", SIZE_GRID_ROW_ID: "尺码表行 ID" })[id] || ATTRIBUTE_SEMANTIC_ZH[attributeSemantic(id)] || "";
   const requirement = attributeRequirement(attr);
   const required = requirement === "required" ? "必填"
     : requirement === "conditional" ? "条件必填" : "可选";
@@ -999,7 +1014,7 @@ export function attributeLabelText(attr) {
 export function attributeShortLabel(attributeId) {
   const id = String(attributeId == null ? "" : attributeId);
   if (!id) return "";
-  const zh = ATTRIBUTE_SEMANTIC_ZH[attributeSemantic(id)] || "";
+  const zh = ({ SIZE_GRID_ID: "尺码表 ID", SIZE_GRID_ROW_ID: "尺码表行 ID" })[id] || ATTRIBUTE_SEMANTIC_ZH[attributeSemantic(id)] || "";
   return zh ? `${zh} ${id}` : id;
 }
 
@@ -1185,7 +1200,7 @@ export function mergeOptionalAttributes({ schema = [], existing = {}, sources = 
     const attr = byId.get(id);
     const value = typeof raw === "string" ? raw.trim() : "";
     if (!attr || attr.read_only === true || attr.required || attr.allow_variations || !value) continue;
-    if (Array.isArray(attr.domain) && attr.domain.length > 0 && !attr.domain.includes(value)) continue;
+    if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length > 0 && !attr.domain.includes(value)) continue;
     if (typeof values[id] === "string" && values[id].trim()) continue;
     if (nextSources[id] === "manual") continue;
     values[id] = value;
@@ -1207,7 +1222,7 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
     for (const id of Array.isArray(dims) ? dims : []) {
       const attr = byId.get(id); const value = typeof suggestions[key][id] === "string" ? suggestions[key][id].trim() : "";
       if (!attr || attr.read_only === true || !attr.allow_variations || !value || sourceRow[id] === "manual" || (row[id] || "").trim()) continue;
-      if (id !== "COLOR" && Array.isArray(attr.domain) && attr.domain.length && !attr.domain.includes(value)) continue;
+      if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length && !attr.domain.includes(value)) continue;
       row[id] = value; sourceRow[id] = "ai";
     }
   }
@@ -2671,8 +2686,7 @@ export function skuOptionsOf(workspace) {
         style_key: style.style_key,
         dimensions: variant.dimensions || {},
         thumbnail_sha256: variant.thumbnail_sha256
-          || (Array.isArray(variant.detail_media) && variant.detail_media[0]
-            && (variant.detail_media[0].sha256 || variant.detail_media[0].sha256_hex)) || "",
+          || "",
         internal_sku: variant.internal_sku,
       });
     }
@@ -2733,6 +2747,7 @@ async function initPlanPage() {
     heroRef: "",
     category: null,            // {category_id, name}
     categorySchema: [],        // {attribute_id, required, allow_variations, domain}
+    sizeGrids: { context: "", status: "idle", grids: [], required: false, error: "" },
     loadedCategoryId: "",      // 已成功载入官方 Schema 的类目 ID（恢复草稿/重选判定）
     schemaLoadingFor: "",      // 正在请求 Schema 的类目 ID（防并发重复请求）
     attributes: {},            // {attribute_id: value}（商品级；与变体维度互斥）
@@ -2752,6 +2767,9 @@ async function initPlanPage() {
     mediaBusy: false,     // prepare 运行中：按钮禁用并明示“正在上传渠道图片”
   };
 
+  let memberSelectionInitialized = false;
+  let sizeGridRequest = 0;
+  let categoryRequest = 0;
   const $ = (id) => document.getElementById(id);
 
   function setNotice(text, kind = "") {
@@ -2989,6 +3007,15 @@ async function initPlanPage() {
 
   async function onAccountSelected(accountKey) {
     invalidateOptionalAi();
+    state.selected = [];
+    memberSelectionInitialized = false;
+    state.category = null;
+    state.categorySchema = [];
+    state.variationDims = [];
+    state.loadedCategoryId = "";
+    resetAttributeState();
+    categoryRequest++;
+    sizeGridRequest++;
     state.accountData = null;
     state.catalogItems = [];
     state.workspace = null;
@@ -3006,6 +3033,7 @@ async function initPlanPage() {
     }
     state.targetAccount = state.accounts.find((a) => a.channel_account_key === accountKey) || null;
     state.targetAccountKey = accountKey;
+    fillText("plan-account-label", state.targetAccount?.display_name || accountKey);
     if (isUserProduct()) {
       state.modeValue = "one_listing_per_sku";
       $("plan-mode-variations").checked = false;
@@ -3053,6 +3081,8 @@ async function initPlanPage() {
     const catalogItem = (state.catalogItems || [])
       .find((p) => p.product_key === productKey) || {};
     state.targetProductKey = productKey;
+    state.selected = [];
+    memberSelectionInitialized = false;
     // 主图版本严格归属于商品。切换商品时必须立即清掉旧引用，避免新商品请求
     // 携带上一商品的 hero_version_id 并被后端以 product_mismatch 拒绝。
     state.heroRef = "";
@@ -3087,6 +3117,8 @@ async function initPlanPage() {
       //: 目录未带时回退媒体工作区活动 Revision。
       state.targetRevision = catalogItem.revision_id || ws.revision_id || "";
       state.productLoaded = true;
+      fillText("plan-product-label", catalogItem.label || productKey);
+      fillText("plan-revision", state.targetRevision || "—");
       // 目录摘要缺少缩略图时，从同一 Product 的工作区首张 detail media
       // 回补受控 Gallery URL；仍没有媒体则明确显示“暂无图”，不猜测外部地址。
       paintProductPreview(catalogItem, ws);
@@ -3114,11 +3146,17 @@ async function initPlanPage() {
 
   // ----- 第 2 步：内容 -----
   function paintContent() {
-    paintMembersTable();
     paintHeroSelect();
+    paintMembersTable();
   }
 
   function paintMembersTable() {
+    const hint = $("plan-members-hint");
+    if (hint && state.targetProductKey) {
+      hint.replaceChildren(el("span", { text: "选择要发布的颜色、尺码组合。缺少尺码时，先在商品中补充 SKU。 " }),
+        el("a", { href: `/products/${encodeURIComponent(state.targetProductKey)}#detail-styles`,
+          target: "_blank", rel: "noopener", text: "打开款式与变体" }));
+    }
     const body = $("plan-members-body");
     clearNode(body);
     if (state.options.length === 0) {
@@ -3135,22 +3173,26 @@ async function initPlanPage() {
       group.items.push(option);
       groups.set(key, group);
     }
+    const defaultSelectAll = !memberSelectionInitialized && state.selected.length === 0;
+    memberSelectionInitialized = true;
     for (const group of groups.values()) {
-      const groupId = `sku-group-${group.label.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "default"}`;
+      const groupId = `sku-group-${[...groups.values()].indexOf(group)}`;
       body.append(el("tr", { class: "sku-group-row" }, [
         el("th", { colspan: "4", scope: "colgroup" }, [
           el("span", { class: "sku-group-label", text: `颜色组：${group.label}` }),
           el("button", { type: "button", class: "button button-ghost button-small sku-group-toggle",
-            "data-sku-group": groupId, text: "全选本组" }),
+            "data-sku-group": groupId, text: defaultSelectAll || group.items.every(item => state.selected.some(selected => selected.internal_sku === item.internal_sku)) ? "取消本组" : "全选本组" }),
           el("span", { class: "hint muted", text: `${group.items.length} 个 SKU` }),
         ]),
       ]));
       for (const option of group.items) {
       const existing = state.selected.find((s) => s.internal_sku === option.internal_sku);
       // 新建计划默认全选（可手动取消）；恢复草稿时按已存成员勾选。
-      const shouldCheck = existing ? true : state.selected.length === 0;
-      const preview = option.thumbnail_sha256 && SHA256_RE.test(option.thumbnail_sha256)
-        ? el("img", { class: "sku-thumb", src: `/api/v1/products/${encodeURIComponent(state.targetProductKey || "")}/gallery/${option.thumbnail_sha256}`, alt: "" })
+      const shouldCheck = !!existing || defaultSelectAll;
+      const hero = state.heroes.find(item => item.hero_version_id === state.heroRef);
+      const sha = hero?.bindings?.find(binding => binding.variant_id === option.variant_id)?.sha256 || "";
+      const preview = SHA256_RE.test(sha)
+        ? el("img", { class: "sku-thumb", src: `/api/v1/products/${encodeURIComponent(state.targetProductKey || "")}/gallery/${sha}`, alt: `${option.variant_key} 主图`, loading: "lazy" })
         : el("span", { class: "sku-thumb sku-thumb-empty", text: "—" });
       const row = el("tr", { "data-sku": option.internal_sku, "data-sku-group": groupId }, [
         el("td", {}, [el("input", { type: "checkbox", class: "member-check", value: option.internal_sku,
@@ -3221,7 +3263,8 @@ async function initPlanPage() {
       ? state.variationDims : [];
     return (state.categorySchema || [])
       .filter((attr) => attr.read_only !== true
-        && (attributeRequirement(attr) === "required" || attr.attribute_id === "SIZE_GRID_ID")
+        && !(usesSkuAttributes() && attr.attribute_id === "SIZE_GRID_ROW_ID")
+        && (attributeRequirement(attr) === "required" || (attr.attribute_id === "SIZE_GRID_ID" && state.sizeGrids.required))
         && dims.indexOf(attr.attribute_id) === -1
         && !(state.attributes[attr.attribute_id] || "").trim())
       .map((attr) => attr.attribute_id);
@@ -3236,7 +3279,7 @@ async function initPlanPage() {
       ? state.attributes.SIZE_GRID_ID.trim() : "";
     if (state.variationDims.indexOf("COLOR") !== -1) {
       const duplicate = duplicateColorSkus(state.variationAttributes, state.selected);
-      if (duplicate.size) issues.push(`变体 COLOR 重复：${[...duplicate].join("、")} 必须填写可区分颜色`);
+      if (duplicate.size) issues.push(`颜色与尺码组合重复：${[...duplicate].join("、")}，请核对规格`);
     }
     for (const member of state.selected) {
       const row = state.variationAttributes[member.internal_sku] || {};
@@ -3246,11 +3289,17 @@ async function initPlanPage() {
           issues.push(`SKU ${member.internal_sku} 的变体属性 ${dim} 未填写`);
         }
       }
-      if (isUserProduct() && gridId) {
+      if (usesSkuAttributes() && gridId) {
         const reason = sizeGridRowIssue(gridId, row.SIZE_GRID_ROW_ID);
         if (reason === "missing") issues.push(`SKU ${member.internal_sku} 的尺码表行 ID 未填写`);
         if (reason === "format") issues.push(`SKU ${member.internal_sku} 的尺码表行 ID 格式应为 ${gridId}:<行号>`);
         if (reason === "mismatch") issues.push(`SKU ${member.internal_sku} 的尺码表行 ID 必须属于当前 Grid ${gridId}`);
+        const grid = selectedSizeGrid();
+        const chartRow = grid?.rows.find(item => item.row_id === row.SIZE_GRID_ROW_ID);
+        if (grid && row.SIZE_GRID_ROW_ID && !chartRow) issues.push(`SKU ${member.internal_sku} 的行 ID 不在当前尺码表中`);
+        if (chartRow && row.SIZE && String(row.SIZE).trim().toLocaleLowerCase() !== chartRow.size.trim().toLocaleLowerCase()) {
+          issues.push(`SKU ${member.internal_sku} 的尺码 ${row.SIZE} 与所选尺码表行 ${chartRow.size} 不一致`);
+        }
       }
     }
     return issues;
@@ -3268,7 +3317,7 @@ async function initPlanPage() {
       }
       const dims = new Set(usesSkuAttributes()
         ? state.variationDims : []);
-      if (isUserProduct() && typeof state.attributes.SIZE_GRID_ID === "string"
+      if (usesSkuAttributes() && typeof state.attributes.SIZE_GRID_ID === "string"
           && state.attributes.SIZE_GRID_ID.trim()) dims.add("SIZE_GRID_ROW_ID");
       for (const attr of Object.keys(row)) {
         const value = row[attr];
@@ -3294,7 +3343,7 @@ async function initPlanPage() {
     for (const sku of Object.keys(state.variationAttributes)) {
       const row = state.variationAttributes[sku];
       for (const attr of Object.keys(row)) {
-        if (attr === "SIZE_GRID_ROW_ID" && isUserProduct()
+        if (attr === "SIZE_GRID_ROW_ID" && usesSkuAttributes()
             && typeof state.attributes.SIZE_GRID_ID === "string"
             && state.attributes.SIZE_GRID_ID.trim()) continue;
         const schema = byId.get(attr);
@@ -3303,7 +3352,7 @@ async function initPlanPage() {
           if (cleared.indexOf(attr) === -1) cleared.push(attr);
           continue;
         }
-        if (attr !== "COLOR" && Array.isArray(schema.domain) && schema.domain.length > 0) {
+        if (!attributeAllowsCustom(schema) && Array.isArray(schema.domain) && schema.domain.length > 0) {
           const value = String(row[attr] || "");
           if (value && schema.domain.indexOf(value) === -1) {
             delete row[attr];
@@ -3417,6 +3466,7 @@ async function initPlanPage() {
     state.inFlight = true;
     setControlsBusy(true);
     let saved = 0;
+    let failedControl = null;
     report("正在保存渠道售价，请等待…");
     try {
       for (const body of bodies) {
@@ -3425,13 +3475,17 @@ async function initPlanPage() {
       }
       report(`已保存 ${saved} 个 SKU 的渠道售价（仅本地记录），可以继续确认。`);
       return true;
-    } catch {
-      report(`已保存 ${saved} / ${bodies.length} 个 SKU；保存中断，未自动重试。请核对渠道售价后再操作。`);
+    } catch (err) {
+      const failedSku = bodies[saved]?.internal_sku || "";
+      report(`已保存 ${saved} / ${bodies.length} 个 SKU；保存中断，${failedSku} 保存失败：${err?.message || "请稍后重试"}。输入已保留，未自动重试。`);
+      const failedInput = document.getElementById(`member-price-${failedSku}`);
+      if (failedInput) { failedInput.setAttribute("aria-invalid", "true"); failedControl = failedInput; }
       return false;
     } finally {
       state.inFlight = false;
       setControlsBusy(false);
       updateModeLockUI();
+      if (failedControl) failedControl.focus();
     }
   }
 
@@ -3442,8 +3496,49 @@ async function initPlanPage() {
     recalcStep3Note();
   }
 
+  function renderBulkPricing() {
+    let host = $("plan-bulk-pricing");
+    if (!host) {
+      host = el("div", { id: "plan-bulk-pricing", class: "sku-bulk-toolbar" });
+      $("plan-step3-members").closest("table").before(host);
+    }
+    clearNode(host);
+    if (!state.selected.length) return;
+    const scope = el("select", { "aria-label": "批量设置范围" }, [
+      el("option", { value: "all", text: `全部 ${state.selected.length} 个 SKU` }),
+    ]);
+    const colors = new Map();
+    for (const member of state.selected) {
+      const option = state.options.find(o => o.internal_sku === member.internal_sku);
+      const color = option?.dimensions?.color || option?.dimensions?.COLOR || "";
+      if (typeof color === "string" && color) colors.set(color, true);
+    }
+    for (const color of colors.keys()) scope.append(el("option", { value: color, text: `颜色：${color}` }));
+    const price = el("input", { type: "number", min: "1", step: "1", inputmode: "numeric",
+      placeholder: "统一售价 CLP", "aria-label": "批量售价 CLP" });
+    const feedback = el("span", { role: "status", class: "hint", "aria-live": "polite" });
+    const apply = button("应用到表格", "", () => {
+      const parsed = parsePositiveInt(price.value);
+      if (!parsed.ok) { feedback.textContent = "请输入大于 0 的整数售价。"; price.focus(); return; }
+      let changed = 0;
+      for (const member of state.selected) {
+        const option = state.options.find(o => o.internal_sku === member.internal_sku);
+        const color = option?.dimensions?.color || option?.dimensions?.COLOR || "";
+        if (scope.value !== "all" && scope.value !== color) continue;
+        member.price = String(parsed.value);
+        const input = document.getElementById(`member-price-${member.internal_sku}`);
+        if (input) input.value = member.price;
+        changed++;
+      }
+      feedback.textContent = `已填写 ${changed} 个 SKU，请核对后保存。`;
+      recalcStep3Note();
+    });
+    host.append(el("strong", { text: "批量填价" }), scope, price, apply, feedback);
+  }
+
   function syncStep3Rows() {
     const body = $("plan-step3-members");
+    renderBulkPricing();
     clearNode(body);
     if (state.selected.length === 0) {
       body.append(el("tr", {}, [el("td", { colspan: "6", class: "muted",
@@ -3455,7 +3550,7 @@ async function initPlanPage() {
       const required = unitsFor(member) > 0 ? String(unitsFor(member)) : "—";
       const row = el("tr", { "data-sku": member.internal_sku }, [
         el("td", { class: "mono", text: member.internal_sku }),
-        el("td", { class: "muted", text: option.variant_key || member.variant_key }),
+        el("td", { class: "muted", text: skuLabelText(option) || option.variant_key || member.variant_key }),
         numericCell("price", member, "售价（CLP）"),
         numericCell("qty", member, "发布数量"),
         numericCell("units", member, "每件组数"),
@@ -4164,7 +4259,8 @@ async function initPlanPage() {
   function productGridAttrs() {
     const dims = variationAreaEnabled() ? state.variationDims : [];
     return (Array.isArray(state.categorySchema) ? state.categorySchema : [])
-      .filter((a) => a.read_only !== true && dims.indexOf(a.attribute_id) === -1);
+      .filter((a) => a.read_only !== true && dims.indexOf(a.attribute_id) === -1
+        && !(usesSkuAttributes() && a.attribute_id === "SIZE_GRID_ROW_ID"));
   }
 
   //: 商品事实 + 官方 Schema → 属性预填（确定性；人工值不被覆盖）。
@@ -4205,6 +4301,7 @@ async function initPlanPage() {
   //: 清除全部商品级属性状态（换商品时调用；换商品 = 商品事实改变，自动与人工值
   //: 都重新计算，避免旧商品的属性残留）。
   function resetAttributeState() {
+    state.sizeGrids = { context: "", status: "idle", grids: [], required: false, error: "" };
     state.attributes = {};
     state.attributeSources = {};
     state.autoAttributes = new Set();
@@ -4277,7 +4374,15 @@ async function initPlanPage() {
       if (attributeSemantic(id) === "model") {
         state.modelCleared = input.value.trim() === "";
       }
-      if (id === "SIZE_GRID_ID") paintVariationPanel();
+      if (id === "SIZE_GRID_ID" || id === "GENDER") {
+        sizeGridRequest++;
+        if (state.sizeGrids.status === "loading") {
+          state.sizeGrids.status = "idle";
+          const queryButton = document.querySelector("[data-grid-query]");
+          if (queryButton) { queryButton.disabled = false; queryButton.textContent = "查询尺码表"; }
+        }
+        paintVariationPanel();
+      }
       source.textContent = attributeSourceText(id);
       source.className = "attr-source attr-source-manual";
     };
@@ -4288,6 +4393,7 @@ async function initPlanPage() {
     if (domain && domain.length && custom) {
       nodes.push(el("datalist", { id: `attr-domain-${id}` }, domain.map((value) => el("option", { value }))));
     }
+    if (custom && domain?.length) nodes.push(el("small", { class: "hint muted", text: "可选建议值，也可直接输入" }));
     nodes.push(source, unfilledNode);
     return nodes;
   }
@@ -4312,13 +4418,14 @@ async function initPlanPage() {
     if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) {
       host.append(el("p", { class: "state-line muted", text: "该类目无额外属性要求。" }));
     } else {
-      const gridAttrs = productGridAttrs();
+      const gridAttrs = productGridAttrs().filter(attr => attr.attribute_id !== "SIZE_GRID_ID");
+      if (state.categorySchema.some(attr => attr.attribute_id === "SIZE_GRID_ID")) host.append(renderSizeGridBlock());
       if (gridAttrs.length === 0) {
         host.append(el("p", { class: "state-line muted", text: "所选属性已全部作为变体维度（按 SKU 填写），无单独商品级属性。" }));
       } else {
         const cell = (attr) => el("div", { class: "field-group" + (optionalUnfilledReason(attr.attribute_id) ? " has-unfilled" : "") }, productInputFor(attr));
         const required = gridAttrs.filter((attr) => attributeRequirement(attr) === "required"
-          || attr.attribute_id === "SIZE_GRID_ID");
+          || (attr.attribute_id === "SIZE_GRID_ID" && state.sizeGrids.required));
         const conditional = gridAttrs.filter((attr) => attributeRequirement(attr) === "conditional"
           && required.indexOf(attr) === -1);
         const optional = gridAttrs.filter((attr) => required.indexOf(attr) === -1
@@ -4333,7 +4440,7 @@ async function initPlanPage() {
         }
         if (optional.length > 0) {
           const details = el("details", { class: "attributes-optional" });
-          details.setAttribute("open", "");
+          // Optional attributes stay collapsed; the summary shows completion counts.
           const filled = optional.filter((attr) => (state.attributes[attr.attribute_id] || "").trim()).length;
           details.append(el("summary", { class: "attributes-optional-summary",
             text: `可选属性（已填 ${filled}/${optional.length}）` }));
@@ -4480,6 +4587,63 @@ async function initPlanPage() {
   //: 绘制“变体属性（每 SKU 值）”区：官方 allow_variations 属性的「作为变体维度」选择 +
   //: 选中维度后按成员 SKU 逐行填写的表格（domain → 只能选官方西语值；否则自由西语文本）。
   //: 不自动选择维度、不从 variant_key/颜色名/尺码名猜测值、不调用 VLM、不改价格/库存。
+  function sizeGridContext() {
+    return [state.targetAccountKey, state.category?.category_id, state.attributes.GENDER || ""].join("|");
+  }
+
+  function selectedSizeGrid() {
+    if (state.sizeGrids.context !== sizeGridContext()) return null;
+    return state.sizeGrids.grids.find(grid => grid.grid_id === (state.attributes.SIZE_GRID_ID || "").trim()) || null;
+  }
+
+  async function loadSizeGrids() {
+    const context = sizeGridContext();
+    const request = ++sizeGridRequest;
+    const query = new URLSearchParams({ channel_account_key: state.targetAccountKey });
+    if (state.attributes.GENDER) query.set("gender", state.attributes.GENDER);
+    if (state.attributes.SIZE_GRID_ID?.trim()) query.set("grid_id", state.attributes.SIZE_GRID_ID.trim());
+    state.sizeGrids = { context, status: "loading", grids: [], required: false, error: "" };
+    paintCategoryAttributes($("category-attributes"));
+    try {
+      const result = requireObject(await apiFetch(`/api/v1/channel/categories/${encodeURIComponent(state.category.category_id)}/size-grids?${query}`), "尺码表");
+      if (request !== sizeGridRequest || context !== sizeGridContext()) return;
+      state.sizeGrids = { context, status: "success", grids: Array.isArray(result.grids) ? result.grids : [], required: result.required === true, error: "" };
+    } catch (err) {
+      if (request !== sizeGridRequest || context !== sizeGridContext()) return;
+      state.sizeGrids = { context, status: "error", grids: [], required: false, error: err?.message || "查询失败" };
+    }
+    paintCategoryAttributes($("category-attributes"));
+  }
+
+  function renderSizeGridBlock() {
+    const attr = state.categorySchema.find(item => item.attribute_id === "SIZE_GRID_ID");
+    const host = el("section", { class: "size-grid-section", "aria-label": "尺码表设置" });
+    const required = attr?.required || state.sizeGrids.required;
+    host.append(el("h4", { text: `尺码表${required ? " · 必填" : " · 按类目发布条件填写"}` }),
+      el("p", { class: "hint muted", text: "整个商品使用一张尺码表，每个 SKU 对应其中一行。填写已有 ID 后加载，或留空查询可用表；先核对性别等商品属性。" }));
+    host.append(el("div", { class: "field-group" }, productInputFor({ ...attr, required: !!required })));
+    const load = button(state.sizeGrids.status === "loading" ? "正在查询…" : "查询尺码表", "button-ghost", () => { void loadSizeGrids(); });
+    load.setAttribute("data-grid-query", "");
+    load.disabled = state.sizeGrids.status === "loading";
+    host.append(load);
+    if (state.sizeGrids.status === "error") host.append(el("p", { role: "status", class: "attr-unfilled", text: `尺码表查询失败：${state.sizeGrids.error}。可重试；已填写的 ID 保留。` }));
+    if (state.sizeGrids.context === sizeGridContext() && state.sizeGrids.status === "success") {
+      const choices = el("select", { "aria-label": "选择已查询的尺码表" }, [el("option", { value: "", text: "选择尺码表…" })]);
+      for (const grid of state.sizeGrids.grids) choices.append(el("option", { value: grid.grid_id, text: `${grid.name} · ${grid.grid_id} · ${grid.rows.length} 个尺码` }));
+      choices.value = state.attributes.SIZE_GRID_ID || "";
+      choices.addEventListener("change", () => {
+        state.attributes.SIZE_GRID_ID = choices.value;
+        state.attributeSources.SIZE_GRID_ID = "manual";
+        paintCategoryAttributes($("category-attributes"));
+      });
+      if (state.sizeGrids.grids.length) host.append(choices);
+      else host.append(el("p", { class: "hint", text: "未查到可用尺码表，请核对 ID、类目和性别。" }));
+      const grid = selectedSizeGrid();
+      if (grid) host.append(el("p", { class: "hint", text: `${grid.name} · ${grid.domain_id}。在下方为每个 SKU 选择尺码。` }));
+    }
+    return host;
+  }
+
   function paintVariationPanel() {
     const host = $("plan-variation-block");
     if (!host) return;
@@ -4489,19 +4653,19 @@ async function initPlanPage() {
       return;
     }
     host.hidden = false;
-    host.append(el("h4", { class: "block-subtitle", text: "变体属性（每 SKU 值）" }));
+    host.append(el("h4", { class: "block-subtitle", text: "规格与尺码 · 每个 SKU 一行" }));
     const capable = variationCapableAttrs(state.categorySchema);
-    const gridId = isUserProduct() && typeof state.attributes.SIZE_GRID_ID === "string"
+    const gridId = usesSkuAttributes() && typeof state.attributes.SIZE_GRID_ID === "string"
       ? state.attributes.SIZE_GRID_ID.trim() : "";
     if (capable.length === 0 && !gridId) {
       host.append(el("p", { class: "hint muted", text: "该类目没有可作变体维度的官方属性（allow_variations=false）：全部属性按商品级填写。" }));
       return;
     }
     if (capable.length > 0) {
-      host.append(el("p", { class: "hint muted", text: "官方允许作为变体维度的属性（allow_variations=true）可勾选「作为变体维度」：勾选后该属性不再作为商品级属性填写，而按每个成员 SKU 分别填写西语值。变体维度集合对所有 SKU 必须一致，每个维度每个 SKU 均必填；除 COLOR 外，有值域时选择官方西语值；COLOR 支持自定义西语名称。新建计划默认全选，VLM 按图片与款式填写；COLOR 可自定义且每个 SKU 必须不同。" }));
+      host.append(el("p", { class: "hint muted", text: "勾选需要逐 SKU 区分的属性，每个维度每个 SKU 均必填。每行填写一个真实规格；同色可有不同尺码，请保持规格组合唯一。支持自定义的字段可直接输入西语值。" }));
     }
     if (gridId) {
-      host.append(el("p", { class: "hint size-grid-row-hint", text: `当前尺码表 Grid 为 ${gridId}。请为每个 SKU 填写官方尺码表行 ID（SIZE_GRID_ROW_ID），格式为 ${gridId}:<行号>。` }));
+      host.append(el("p", { class: "hint size-grid-row-hint", text: `尺码表 ${gridId}：为每行 SKU 选择对应尺码。未加载尺码表时，可填写真实行 ID；同一尺码可用于不同颜色。` }));
     }
     if (state.selected.length === 0) {
       host.append(el("p", { class: "state-line muted", text: "请先在「SKU 组合（成员）」勾选至少一个 SKU，再选择变体维度并逐 SKU 填写。" }));
@@ -4517,8 +4681,8 @@ async function initPlanPage() {
         type: "checkbox", id: `dim-${id}`, name: "variation_dim", value: id,
         checked, "data-dim": id, "aria-label": `把 ${attributeShortLabel(id)} 作为变体维度`,
       });
-      const metaText = (attr.required ? "必填；" : "可选；")
-        + (domain ? (id === "COLOR" ? `官方值域 ${attr.domain.length} 个西语建议，也可自定义` : `官方值域 ${attr.domain.length} 个西语值（只能选择）`) : "自由西语文本（无官方值域）");
+      const metaText = (attributeRequirement(attr) === "required" ? "必填；" : attributeRequirement(attr) === "conditional" ? "条件必填；" : "可选；")
+        + (domain ? (attributeAllowsCustom(attr) ? "可选建议值或自行输入" : "请选择官方值") : "填写西语值");
       const option = el("label", { class: "variation-dim-option" }, [
         box,
         el("span", { class: "variation-dim-name", text: attributeShortLabel(id) }),
@@ -4536,6 +4700,30 @@ async function initPlanPage() {
     if (state.variationDims.length > 0) {
       host.append(el("p", { class: "hint muted", text: `已选变体维度：${state.variationDims.join("、")}。请为每个 SKU 填写各维度西语值（必填；与商品级属性互斥）。` }));
     }
+    const chart = selectedSizeGrid();
+    if (chart) {
+      const matchStatus = el("span", { role: "status", class: "hint" });
+      const match = button("按 SKU 尺码匹配空行", "button-ghost", () => {
+        let matched = 0;
+        for (const member of state.selected) {
+          const option = state.options.find(item => item.internal_sku === member.internal_sku);
+          const attrs = state.variationAttributes[member.internal_sku] || {};
+          if (attrs.SIZE_GRID_ROW_ID) continue;
+          const size = String(attrs.SIZE || option?.dimensions?.size || "").trim().toLocaleLowerCase();
+          if (!size) continue;
+          const rows = chart.rows.filter(row => typeof row.size === "string" && row.size.trim().toLocaleLowerCase() === size);
+          if (rows.length !== 1) continue;
+          attrs.SIZE_GRID_ROW_ID = rows[0].row_id;
+          state.variationAttributes[member.internal_sku] = attrs;
+          matched++;
+        }
+        paintVariationPanel();
+        const notice = $("plan-variation-block").querySelector("[data-grid-match-status]");
+        if (notice) notice.textContent = `已匹配 ${matched} 个空行。请核对尺码与测量值；未匹配的请手动选择。`;
+      });
+      matchStatus.setAttribute("data-grid-match-status", "");
+      host.append(el("div", { class: "sku-bulk-toolbar" }, [match, matchStatus]));
+    }
     const wrap = el("div", { class: "variation-table-wrap" });
     const table = el("table", { class: "data-table variation-table" });
     const head = el("thead");
@@ -4543,7 +4731,7 @@ async function initPlanPage() {
       el("th", { scope: "col", text: "内部 SKU" }),
       el("th", { scope: "col", text: "规格" }),
       ...state.variationDims.map((d) => el("th", { scope: "col", text: attributeShortLabel(d) })),
-      ...(gridId ? [el("th", { scope: "col", text: "尺码表行 ID" })] : []),
+      ...(gridId ? [el("th", { scope: "col", text: "对应尺码（必填）" })] : []),
     ]);
     head.append(headRow);
     table.append(head);
@@ -4552,7 +4740,7 @@ async function initPlanPage() {
       const option = state.options.find((o) => o.internal_sku === member.internal_sku) || {};
       const cells = [
         el("td", { class: "mono sku-cell", text: member.internal_sku }),
-        el("td", { class: "muted", text: option.variant_key || member.variant_key || "" }),
+        el("td", { class: "muted", text: skuLabelText(option) || option.variant_key || member.variant_key || "" }),
         ...state.variationDims.map((dim) => el("td", {}, [
           variationCellFor(member, dim, byId.get(dim)),
         ])),
@@ -4569,23 +4757,34 @@ async function initPlanPage() {
   function sizeGridRowCellFor(member, gridId) {
     const sku = member.internal_sku;
     const current = state.variationAttributes[sku]?.SIZE_GRID_ROW_ID || "";
-    const control = el("input", {
-      type: "text", value: current, autocomplete: "off", maxlength: 2000,
+    const grid = selectedSizeGrid();
+    const control = grid ? el("select", { "data-size-grid-row-sku": sku, "aria-label": `SKU ${sku} 的对应尺码` }, [
+      el("option", { value: "", text: "选择对应尺码…" }),
+      ...grid.rows.map(row => el("option", { value: row.row_id, text: sizeGridRowLabel(row) })),
+    ]) : el("input", {
+      type: "text", autocomplete: "off", maxlength: 2000,
       placeholder: `${gridId}:1`, "data-size-grid-row-sku": sku,
       "aria-label": `SKU ${sku} 的尺码表行 ID`,
     });
+    if (grid && current && !grid.rows.some(row => row.row_id === current)) {
+      control.append(el("option", { value: current, text: `${current}（不在当前尺码表中，请重选）` }));
+    }
+    control.value = current;
     const message = el("p", { class: "variation-duplicate-error", hidden: true });
-    const holder = el("div", { "data-size-grid-row-cell": sku }, [control, message]);
+    const rowInfo = el("small", { class: "hint muted", text: current ? `行 ID：${current}` : "" });
+    const holder = el("div", { "data-size-grid-row-cell": sku }, [control, rowInfo, message]);
     const updateError = () => {
       const value = state.variationAttributes[sku]?.SIZE_GRID_ROW_ID || "";
-      const reason = sizeGridRowIssue(gridId, value);
+      rowInfo.textContent = value ? `行 ID：${value}` : "";
+      const reason = sizeGridRowIssue(gridId, value) || (grid && value && !grid.rows.some(row => row.row_id === value) ? "unknown" : null);
       holder.className = reason ? "variation-cell-error" : "";
       if (reason) control.setAttribute("aria-invalid", "true");
       else control.removeAttribute("aria-invalid");
       message.hidden = !reason;
       message.textContent = reason === "missing" ? "请填写尺码表行 ID"
         : reason === "format" ? `格式应为 ${gridId}:<行号>`
-          : reason === "mismatch" ? `必须属于当前 Grid ${gridId}` : "";
+          : reason === "mismatch" ? `必须属于当前 Grid ${gridId}`
+            : reason === "unknown" ? "此行不在已查询的尺码表中，请重新选择" : "";
     };
     control.addEventListener("input", () => {
       const row = state.variationAttributes[sku] || (state.variationAttributes[sku] = {});
@@ -4649,7 +4848,7 @@ async function initPlanPage() {
       else control.removeAttribute("aria-invalid");
       message.hidden = !mustFix && (!!value.trim() || !reason);
       message.className = mustFix ? "variation-duplicate-error" : "attr-unfilled";
-      message.textContent = mustFix ? "颜色重复，必须修改为与其他 SKU 不同的颜色名称" : (OPTIONAL_UNFILLED_ZH[reason] || "请手动补充");
+      message.textContent = mustFix ? "颜色与尺码组合重复，请核对规格，勿为区分尺码修改颜色名称" : (OPTIONAL_UNFILLED_ZH[reason] || "请手动补充");
     };
     holder.updateVariationError = updateError;
     updateError();
@@ -4805,7 +5004,10 @@ async function initPlanPage() {
   async function selectCategory(candidate) {
     const previousCategoryId = state.category ? state.category.category_id : "";
     const categoryChanged = previousCategoryId !== candidate.category_id;
-    if (categoryChanged) invalidateOptionalAi();
+    if (categoryChanged) {
+      invalidateOptionalAi();
+      state.sizeGrids = { context: "", status: "idle", grids: [], required: false, error: "" };
+    }
     state.category = { category_id: candidate.category_id, name: candidate.name || "" };
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
     const host = $("category-attributes");
@@ -4822,6 +5024,7 @@ async function initPlanPage() {
     // 防并发：同一类目正在请求时不重复发请求（change + click 双事件）。
     if (state.schemaLoadingFor === candidate.category_id) return;
     state.schemaLoadingFor = candidate.category_id;
+    const request = ++categoryRequest;
     // 换类目 = 官方属性事实改变：旧类目的每 SKU 变体值不再有效，立即清理（不猜值、
     // 不留隐藏脏值），并在 Schema 载入期间隐藏变体区。
     const hadVariation = state.variationDims.length > 0
@@ -4836,6 +5039,7 @@ async function initPlanPage() {
     try {
       const payload = await apiFetch(
         `/api/v1/channel/categories/${encodeURIComponent(candidate.category_id)}/attributes?channel_account_key=${encodeURIComponent(accountKey)}`);
+      if (request !== categoryRequest || state.category?.category_id !== candidate.category_id || accountKey !== state.targetAccountKey) return;
       const data = requireObject(payload, "类目属性");
       state.categorySchema = Array.isArray(data.attributes) ? data.attributes : [];
       state.loadedCategoryId = candidate.category_id;
@@ -4865,6 +5069,7 @@ async function initPlanPage() {
         setNotice("类目已更新：新建计划已默认选择全部变体维度，请复核每个 SKU 的属性值。", "editor");
       }
     } catch (err) {
+      if (request !== categoryRequest || state.category?.category_id !== candidate.category_id) return;
       alertError(alertNode, (err && err.message) || "属性 Schema 加载失败");
       clearNode(host);
       host.append(el("p", { class: "state-line muted", text: "属性 Schema 加载失败，可稍后重试。" }));
@@ -4881,6 +5086,7 @@ async function initPlanPage() {
     state.categorySchema = [];
     state.loadedCategoryId = "";
     state.schemaLoadingFor = "";
+    state.sizeGrids = { context: "", status: "idle", grids: [], required: false, error: "" };
     state.attributes = {};
     state.attributeSources = {};
     state.autoAttributes = new Set();
@@ -4972,7 +5178,9 @@ async function initPlanPage() {
       onModeSelected(nextMode);
     }
     if (node.id === "plan-hero-select") {
+      syncSelectionsFromContent();
       state.heroRef = node.value || "";
+      paintMembersTable();
       invalidateOptionalAi();
       if (state.step === 2 && state.category && state.categorySchema.length > 0) {
         paintCategoryAttributes($("category-attributes"));
@@ -5135,7 +5343,7 @@ async function initPlanPage() {
     if (state.category && isOpaqueToken(state.category.category_id)) {
       await selectCategory(state.category);
     }
-    const gridId = isUserProduct() && typeof state.attributes.SIZE_GRID_ID === "string"
+    const gridId = usesSkuAttributes() && typeof state.attributes.SIZE_GRID_ID === "string"
       ? state.attributes.SIZE_GRID_ID.trim() : "";
     const gridRowProblems = sizeGridRowProblemSkus(
       gridId, state.variationAttributes, state.selected,
@@ -5256,6 +5464,8 @@ async function initPlanPage() {
     const identity = document.getElementById("plan-identity");
     identity.removeAttribute("aria-busy");
     fillText("plan-title-head", "新建 Listing Plan");
+    fillText("plan-status", "草稿 · 尚未保存");
+    fillText("plan-updated", "—");
     wizard.hidden = false;
     updateModeLockUI();
     try {

@@ -2479,6 +2479,7 @@ function inlineEditor(host, initial, confirmText, onSubmit) {
 // Reuse this browser's in-progress edit after refresh; historical ready versions remain immutable.
 async function startHeroEdit(version) {
   if (isBusy() || !state.canWrite) return;
+  clearAlert();
   const storageKey = `hero-edit:${state.key}:${version.hero_version_id}`;
   let existingId;
   try { existingId = sessionStorage.getItem(storageKey); } catch { /* storage may be disabled */ }
@@ -2491,6 +2492,17 @@ async function startHeroEdit(version) {
   }
   try {
     await enqueueWrite("开始修改主图", async () => {
+      // A successful clone followed by a failed refresh must not create another draft.
+      if (existingId) {
+        await refreshAll();
+        const recovered = state.hero.find(item => item.hero_version_id === existingId && item.status === "draft");
+        if (recovered) {
+          state.selectedHeroId = recovered.hero_version_id;
+          renderHeroPanel();
+          document.getElementById("hero-editor")?.scrollIntoView({ block: "start" });
+          return;
+        }
+      }
       const suffix = Date.now().toString(36);
       const name = `${(version.version_name || "主图").slice(0, HERO_VERSION_NAME_MAX - suffix.length - 4)}-改-${suffix}`;
       const data = await postHeroAction("clone_draft", { source_version_id: version.hero_version_id, version_name: name });

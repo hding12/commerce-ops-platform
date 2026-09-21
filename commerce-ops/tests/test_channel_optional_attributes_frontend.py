@@ -44,6 +44,7 @@ const requireObject=(payload)=>payload.data,requireHeroVersions=(payload)=>paylo
 const skuOptionsOf=()=>[],autoFillProductDraft=()=>{},autoFillAttributesFromProduct=()=>{};
 const paintCategoryAttributes=()=>{},updateModeLockUI=()=>{},setNotice=()=>{};
 const channelZh=()=>'',requestAiSuggestion=async()=>{};
+const fillText=()=>{};
 const paintContent=()=>{paintHeroSelect();};
 ''' + functions + r'''
 (async()=>{
@@ -101,8 +102,9 @@ const args = {state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_va
   mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,CHANNEL_API:m.CHANNEL_API,
   duplicateColorSkus:m.duplicateColorSkus,
   updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,document:{querySelectorAll:()=>[]},
-  attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeSourceText:()=>'',attributeSemantic:()=>'',
-  autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],setNotice:noop,
+      attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeSourceText:()=>'',attributeSemantic:()=>'',
+      attributeAllowsCustom:m.attributeAllowsCustom,attributeRequirement:m.attributeRequirement,fillText:noop,
+      autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],setNotice:noop,
   alertError:()=>{throw Error('unexpected schema failure');},alertNode:nodeStub};
 const {requestOptionalAttributes:request,invalidateOptionalAi:invalidate,selectCategory:choose,productInputFor} =
   new Function(...Object.keys(args), functions+renderer+select+';return {requestOptionalAttributes,invalidateOptionalAi,selectCategory,productInputFor};')(...Object.values(args));
@@ -275,14 +277,19 @@ const assert=require('node:assert/strict');
 const state={variationAttributes:{SKU:{COLOR:''}},variationAttributeSources:{SKU:{}},optionalAi:{unfilledVariant:{}}};
 const el=(tag,attrs,children=[])=>({tag,attrs:attrs||{},value:attrs&&attrs.value||'',children:[...(Array.isArray(children)?children:[])],events:{},append(...xs){this.children.push(...xs)},addEventListener(k,f){this.events[k]=f;},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];}});
     const variationValueKind=()=> 'official'; const attributeShortLabel=id=>id;
+    const attributeAllowsCustom=attr=>attr && (typeof attr.allow_custom_value==='boolean' ? attr.allow_custom_value : (attr.allow_custom===true || attr.customizable===true || attr.attribute_id==='COLOR'));
     const duplicateColorSkus=()=>new Set(); const document={querySelectorAll:()=>[]};
 const OPTIONAL_UNFILLED_ZH={};
 ''' + function + r'''
-const holder=variationCellFor({internal_sku:'SKU',variant_key:'red'},'COLOR',{attribute_id:'COLOR',domain:['rojo']});
-const input=holder.children[0]; assert.equal(input.attrs.list,'variant-color-domain-SKU');
+const holder=variationCellFor({internal_sku:'SKU',variant_key:'red'},'COLOR',{attribute_id:'COLOR',domain:['rojo'],allow_custom:true});
+const input=holder.children[0]; assert.equal(input.attrs.list,'variant-domain-SKU-COLOR');
 assert.equal(holder.children[1].tag,'datalist');assert.equal(holder.children[1].children[0].value,'rojo');
 input.value='rojo - regalos';input.events.input();assert.equal(state.variationAttributes.SKU.COLOR,'rojo - regalos');assert.equal(state.variationAttributeSources.SKU.COLOR,'manual');
 input.value='';input.events.input();assert.equal(state.variationAttributes.SKU,undefined);assert.equal(state.variationAttributeSources.SKU.COLOR,'manual');
+const strictHolder=variationCellFor({internal_sku:'STRICT',variant_key:'strict'},'COLOR',{attribute_id:'COLOR',domain:['rojo'],allow_custom_value:false});
+assert.equal(strictHolder.children[0].tag,'select');
+strictHolder.children[0].value='rojo';strictHolder.children[0].events.input();
+assert.equal(state.variationAttributes.STRICT.COLOR,'rojo');
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
@@ -299,7 +306,8 @@ def test_reconcile_schema_keeps_custom_color_and_clears_invalid_size(tmp_path):
 // Dependencies outside the extracted page-function snippets.
 globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
 const assert=require('node:assert/strict');
-const state={variationDims:['COLOR','SIZE'],categorySchema:[{attribute_id:'COLOR',allow_variations:true,domain:['rojo']},{attribute_id:'SIZE',allow_variations:true,domain:['M']}],variationAttributes:{SKU:{COLOR:'rojo - regalos',SIZE:'XL'}}};
+const attributeAllowsCustom=attr=>attr && (attr.allow_custom===true || attr.customizable===true || attr.attribute_id==='COLOR');
+const state={variationDims:['COLOR','SIZE'],categorySchema:[{attribute_id:'COLOR',allow_variations:true,domain:['rojo'],allow_custom:true},{attribute_id:'SIZE',allow_variations:true,domain:['M'],allow_custom_value:false}],variationAttributes:{SKU:{COLOR:'rojo - regalos',SIZE:'XL'}}};
 ''' + function + r'''
 const cleared=reconcileVariationToSchema();
 assert.equal(state.variationAttributes.SKU.COLOR,'rojo - regalos');
@@ -326,7 +334,8 @@ import assert from 'node:assert/strict';
 import {priceSetBody,CHANNEL_API} from './channel.mjs';
 const state={inFlight:false,targetAccountKey:'account',selected:[
  {internal_sku:'SKU-A',price:'9990'},{internal_sku:'SKU-B',price:'10000'}]};
-const caps={canWrite:true},status={textContent:''},$=()=>status;
+    const caps={canWrite:true},status={textContent:''},$=()=>status;
+    const document={getElementById:()=>null};
 const setControlsBusy=()=>{};
 let calls=[],fail=false;
 const apiFetch=async(url,options)=>{calls.push({url,...options});if(fail&&calls.length===2)throw Error('failure');};
@@ -338,7 +347,7 @@ assert(calls.every(c=>c.url===CHANNEL_API.setPrice() && c.method==='POST'));
 assert.match(status.textContent,/已保存 2/);
 calls=[];state.selected[1].price='invalid';await saveSelectedChannelPrices();assert.equal(calls.length,0);
 state.selected[1].price='10000';state.selected.push({internal_sku:'SKU-C',price:'12000'});
-fail=true;await saveSelectedChannelPrices();assert.equal(calls.length,2);assert.match(status.textContent,/已保存 1/);
+    fail=true;await saveSelectedChannelPrices();assert.equal(calls.length,2);assert.match(status.textContent,/已保存 1/);assert.match(status.textContent,/SKU-B/);assert.match(status.textContent,/未自动重试/);
 assert.equal(state.inFlight,false);
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
@@ -358,12 +367,17 @@ import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
-const selected=[{internal_sku:'A',variant_key:'a'},{internal_sku:'B',variant_key:'b'}];
-const schema=[{attribute_id:'COLOR',allow_variations:true,domain:['Rojo']},{attribute_id:'SIZE',allow_variations:true,domain:['M']}];
-let merged=m.mergeVariantAttributes({schema,dims:['COLOR'],selected,suggestions:{a:{COLOR:' Rojo '},b:{COLOR:'rojo'}}});
+const selected=[{internal_sku:'A',variant_key:'a'},{internal_sku:'B',variant_key:'b'},{internal_sku:'C',variant_key:'c'}];
+const schema=[{attribute_id:'COLOR',allow_variations:true,domain:['Rojo'],allow_custom:true},{attribute_id:'SIZE',allow_variations:true,domain:['M','L'],allow_custom_value:false}];
+const multiSize=m.duplicateColorSkus({A:{COLOR:'Rojo',SIZE:'M'},B:{COLOR:'rojo',SIZE:'L'},C:{COLOR:'ROJO',SIZE:'M'}},selected);
+assert.deepEqual([...multiSize].sort(),['A','C']);
+let merged=m.mergeVariantAttributes({schema,dims:['COLOR'],selected:selected.slice(0,2),suggestions:{a:{COLOR:' Rojo '},b:{COLOR:'rojo'}}});
 assert.equal(merged.values.A.COLOR,undefined);assert.equal(merged.values.B.COLOR,undefined);
 assert.equal(merged.unfilled.a.COLOR,'duplicate_color');
-merged=m.mergeVariantAttributes({schema,dims:['COLOR'],selected,existing:{A:{COLOR:'Rojo'}},sources:{A:{COLOR:'manual'}},suggestions:{b:{COLOR:'rojo'}}});
+const strictSchema=[{attribute_id:'COLOR',allow_variations:true,domain:['Rojo'],allow_custom_value:false}];
+const strict=m.mergeVariantAttributes({schema:strictSchema,dims:['COLOR'],selected:selected.slice(0,2),suggestions:{a:{COLOR:'Rojo'},b:{COLOR:'azul'}}});
+assert.equal(strict.values.A.COLOR,'Rojo');assert.equal(strict.values.B.COLOR,undefined);
+merged=m.mergeVariantAttributes({schema,dims:['COLOR'],selected:selected.slice(0,2),existing:{A:{COLOR:'Rojo'}},sources:{A:{COLOR:'manual'}},suggestions:{b:{COLOR:'rojo'}}});
 assert.equal(merged.values.A.COLOR,'Rojo');assert.equal(merged.values.B.COLOR,undefined);
 const cells=[];
 function nodeFor(tag){const n={nodeType:1,tag,attrs:{},children:[],events:{},className:'',value:'',
@@ -371,22 +385,24 @@ setAttribute(k,v){this.attrs[k]=v},removeAttribute(k){delete this.attrs[k]},appe
 addEventListener(k,f){this.events[k]=f}}; if(tag==='input')Object.defineProperty(n,'list',{get(){return null}});return n;}
 const document={createElement:nodeFor,createTextNode:v=>({nodeType:3,textContent:v}),querySelectorAll:sel=>sel==='[data-variation-cell]'?cells: selected.map(m=>({value:m.internal_sku,checked:true}))};
 const el=new Function('document',source.slice(source.indexOf('function el('),source.indexOf('function clearNode('))+';return el')(document);
-const state={selected,options:selected,attributes:{},variationDims:['COLOR'],variationAttributes:{A:{COLOR:'Rojo'},B:{COLOR:' rojo '}},variationAttributeSources:{},optionalAi:{unfilledVariant:{}},modeValue:'one_listing_with_variations'};
+const state={selected:selected.slice(0,2),options:selected.slice(0,2),attributes:{},variationDims:['COLOR'],variationAttributes:{A:{COLOR:'Rojo'},B:{COLOR:' rojo '}},variationAttributeSources:{},optionalAi:{unfilledVariant:{}},modeValue:'one_listing_with_variations'};
 const fn=source.slice(source.indexOf('  function variationCellFor('),source.indexOf('  //: 变体维度勾选切换'));
-const cellFor=new Function('state','el','document','duplicateColorSkus','variationValueKind','attributeShortLabel','OPTIONAL_UNFILLED_ZH',fn+';return variationCellFor')(state,el,document,m.duplicateColorSkus,m.variationValueKind,x=>x,{});
-for(const member of selected)cells.push(cellFor(member,'COLOR',schema[0]));
-assert.equal(cells[0].children[0].attrs.list,'variant-color-domain-A');
-for(const cell of cells){assert.equal(cell.className,'variation-cell-error');assert.equal(cell.children[0].attrs['aria-invalid'],'true');assert.match(cell.children.at(-1).textContent,/必须修改/);}
+const attributeAllowsCustom=attr=>attr && (attr.allow_custom===true || attr.customizable===true || attr.attribute_id==='COLOR');
+const cellFor=new Function('state','el','document','duplicateColorSkus','variationValueKind','attributeShortLabel','OPTIONAL_UNFILLED_ZH','attributeAllowsCustom',fn+';return variationCellFor')(state,el,document,m.duplicateColorSkus,m.variationValueKind,x=>x,{},attributeAllowsCustom);
+for(const member of state.selected)cells.push(cellFor(member,'COLOR',{...schema[0],allow_custom:true}));
+assert.equal(cells[0].children[0].attrs.list,'variant-domain-A-COLOR');
+for(const cell of cells){assert.equal(cell.className,'variation-cell-error');assert.equal(cell.children[0].attrs['aria-invalid'],'true');assert.match(cell.children.at(-1).textContent,/颜色与尺码组合重复/);}
 const issuesFn=source.slice(source.indexOf('  function variationAttributeIssues('),source.indexOf('  //: 结构归一'));
 const issues=new Function('state','duplicateColorSkus','const usesSkuAttributes=()=>state.modeValue==="one_listing_with_variations";'+issuesFn+';return variationAttributeIssues')(state,m.duplicateColorSkus);
-assert.match(issues().join(' '),/COLOR 重复/);
+assert.match(issues().join(' '),/颜色与尺码组合重复/);
 cells[1].children[0].value='Rojo - regalos';cells[1].children[0].events.input();
 assert.deepEqual(issues(),[]);for(const cell of cells){assert.equal(cell.className,'');assert.equal(cell.children[0].attrs['aria-invalid'],undefined);assert.equal(cell.children.at(-1).hidden,true);}
 // Execute actual schema loading: new plans default all dimensions; saved plans retain choice.
 Object.assign(state,{targetAccountKey:'account',category:null,categorySchema:[],loadedCategoryId:'',attributes:{},step:1,planView:null});
 const noop=()=>{};const host={append:noop};
 const body=source.slice(source.indexOf('  async function selectCategory('),source.indexOf('  function applySuggestion('));
-const args={state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_variations',$:()=>host,invalidateOptionalAi:noop,paintCategoryAttributes:noop,updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,apiFetch:async()=>({data:{attributes:schema}}),requireObject:p=>p.data,autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],requestOptionalAttributes:noop,setNotice:noop,alertError:e=>{throw Error(String(e))},alertNode:{},defaultPriceFor:()=> '100',document};
+let categoryRequest=0;
+const args={state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_variations',$:()=>host,invalidateOptionalAi:noop,paintCategoryAttributes:noop,updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,apiFetch:async()=>({data:{attributes:schema}}),requireObject:p=>p.data,requireCategorySchema:p=>p.data,categoryRequest,autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],requestOptionalAttributes:noop,setNotice:noop,alertError:e=>{throw Error(String(e))},alertNode:{},defaultPriceFor:()=> '100',document,attributeAllowsCustom};
 const choose=new Function(...Object.keys(args),body+';return selectCategory')(...Object.values(args));
 await choose({category_id:'c'});assert.deepEqual(state.variationDims,['COLOR','SIZE']);assert.equal(state.selected.length,2);
 state.planView={};state.variationDims=['COLOR'];state.loadedCategoryId='';await choose({category_id:'c'});assert.deepEqual(state.variationDims,['COLOR']);
@@ -441,7 +457,8 @@ globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
 import assert from 'node:assert/strict';
 import {priceSetBody,CHANNEL_API} from './channel.mjs';
 const state={step:3,inFlight:false,targetAccountKey:'account',selected:[{internal_sku:'A',price:'9990'},{internal_sku:'B',price:'9990'}]};
-const caps={canWrite:true};const nodes={};const $=id=>nodes[id] ||= {textContent:'',addEventListener(k,f){this[k]=f}};
+    const caps={canWrite:true};const nodes={};const $=id=>nodes[id] ||= {textContent:'',addEventListener(k,f){this[k]=f}};
+    const document={getElementById:()=>null};
 const setNotice=()=>{},setControlsBusy=()=>{},syncSelectionsFromContent=()=>{},currentStepIssue=()=>'';
 const gotoStep=step=>{state.step=step};let calls=0,release,fail=false;
 const apiFetch=async()=>{calls++;if(fail)throw Error('failure');if(calls===1)await new Promise(r=>release=r);};

@@ -49,6 +49,7 @@
     {% endif %}
 
     {# 计划状态说明（阻断 / 确认即冻结 / 只读复查） #}
+    <details class="plan-help"><summary>计划状态与保存规则</summary>
     <ul class="state-legend" aria-label="计划状态说明">
       <li><span class="ch-tag ch-neutral"><span class="ch-glyph" aria-hidden="true">✎</span>草稿 DRAFT</span>
         <span class="hs-desc muted">可编辑；源数据/价格变化会标记 stale，重新校验后才能确认。</span></li>
@@ -56,7 +57,7 @@
         <span class="hs-desc muted">确认即冻结最终渠道 payload；此后组合方式、类目与数值不可修改。</span></li>
       <li><span class="ch-tag ch-warn"><span class="ch-glyph" aria-hidden="true">!</span>价格阻断 BLOCKED_PRICE_CHANGED</span>
         <span class="hs-desc muted">确认后售价变化；原计划不执行也不记为失败，需克隆新草稿重新确认。</span></li>
-    </ul>
+    </ul></details>
 
     <div id="plan-readonly-review" hidden>
       <section class="section-panel" aria-label="计划复查">
@@ -123,12 +124,7 @@
       <section id="plan-step-2" class="wizard-pane" data-wizard-pane="2" aria-labelledby="step-2-title" hidden>
         <header class="panel-head">
           <h2 id="step-2-title">第 2 步 · 发布内容</h2>
-          <p class="panel-desc muted">入库商品会自动带入商品事实：标题/描述初稿与可映射的渠道属性
-            （品牌/型号/材质/尺寸，按语义别名匹配）。可选属性会结合商品字段、全部变体主图与描述由 VLM 补全；运行期间请等待，完成后复核。
-            缺省品牌为 Genérica（按官方值域重音不敏感匹配）；型号优先用商品已有型号，否则合并
-            Listing 用商品编码、独立 Listing 用各自 SKU 编码。属性会标注来源（商品库/默认品牌/
-            商品编码/SKU 编码/人工修改/待补充），你显式修改后系统不再覆盖。正式类目和数值仍由你
-            最后确认，确认后才会发送渠道。</p>
+          <p class="panel-desc muted">核对所选 SKU、主图和渠道类目，再补齐必填属性与尺码。已带入的商品信息和 VLM 建议均可修改。</p>
         </header>
 
         <div class="block">
@@ -153,9 +149,9 @@
         </div>
 
         <div id="plan-members-block" class="block">
-          <h3 class="block-title">SKU 组合（成员）</h3>
+          <h3 class="block-title">选择要发布的规格</h3>
           <p id="plan-members-hint" class="hint muted">勾选要发布的变体/SKU；至少选择一个。
-            载入商品变体数据后在此列出。</p>
+            每行对应一个已有的颜色、尺码组合。</p>
           <table class="data-table">
             <thead>
               <tr>
@@ -186,9 +182,7 @@
 
         <div id="plan-category-block" class="block">
           <h3 class="block-title">类目（正式 ID 由你确认）</h3>
-          <p id="category-attributes-hint" class="hint muted">确定类目后按官方 Schema 分组显示必填、条件必填和可选属性。
-            尺码表 Grid ID 在适用类目中为商品级必填；每个 SKU 的尺码表行 ID 在下方逐行填写。
-            允许自定义的字段使用可输入搜索框，受限枚举仍只能选择官方值。</p>
+          <p id="category-attributes-hint" class="hint muted">先填必填项，再核对条件必填项。支持自定义的字段可直接输入西语值，也可选择官方建议。</p>
           <div class="category-search-row">
             <div class="field-group">
               <label class="field-label" for="category-search-input">搜索官方类目</label>

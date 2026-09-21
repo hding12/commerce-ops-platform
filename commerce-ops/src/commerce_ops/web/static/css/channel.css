@@ -775,3 +775,25 @@
   .entity-identity { padding: var(--space-2); }
   .account-tab { flex: 1 1 auto; text-align: center; }
 }
+
+/* SKU editing: keep repeated operations next to the working table. */
+.sku-bulk-toolbar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:14px; margin:12px 0; background:var(--surface-alt, #f0f7f5); border:1px solid var(--border, #d5e1dd); border-radius:8px; }
+.sku-bulk-toolbar select { max-width:240px; }
+.sku-bulk-toolbar input { max-width:180px; }
+.variation-table th { white-space:nowrap; }
+.variation-table td { vertical-align:top; }
+.variation-table input, .variation-table select { min-width:150px; }
+.sku-group-toggle { min-height:36px; }
+.channel-page [aria-invalid="true"] { border-color:var(--danger, #b42318); outline-color:var(--danger, #b42318); }
+.channel-page :is(button, input, select, summary):focus-visible { outline:2px solid var(--accent, #087f72); outline-offset:3px; }
+.size-grid-section { padding:18px; margin:16px 0; border:1px solid #b4d7cf; border-left:4px solid #087f72; border-radius:8px; background:#f6faf8; }
+.size-grid-section h4 { margin:0 0 8px; }
+.size-grid-section > select { display:block; max-width:100%; margin-top:12px; }
+.size-grid-section .field-group { max-width:440px; }
+.plan-help { margin:12px 0 20px; }
+.plan-help summary { cursor:pointer; color:var(--muted, #52635f); }
+
+#plan-mode-set .radio-card:has(input:disabled:not(:checked)) { display:none; }
+.numeric-cell > .field-label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+[data-size-grid-row-cell] > small { display:block; margin-top:6px; font-variant-numeric:tabular-nums; }
+.size-grid-section .attr-source { margin-bottom:6px; }

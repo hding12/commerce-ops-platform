@@ -844,6 +844,8 @@ out.variation = {
     sizeGridIdLabel: m.attributeLabelText({ attribute_id: "SIZE_GRID_ID", required: true }),
   },
   custom: {
+    officialCustom: m.attributeAllowsCustom({ attribute_id: "BRAND", domain: ["x"], allow_custom_value: true }),
+    officialRestrictedColor: m.attributeAllowsCustom({ attribute_id: "COLOR", domain: ["rojo"], allow_custom_value: false }),
     declared: m.attributeAllowsCustom({ attribute_id: "BRAND", domain: ["x"], allow_custom: true }),
     colorCompat: m.attributeAllowsCustom({ attribute_id: "COLOR", domain: ["rojo"] }),
     restricted: m.attributeAllowsCustom({ attribute_id: "BRAND", domain: ["x"] }),
@@ -1394,9 +1396,9 @@ def test_js_variation_attributes_pure_facts(facts: dict[str, Any]) -> None:
     var = facts["variation"]
     assert var["requirements"] == {
         "required": "required", "conditional": "conditional", "optional": "optional",
-        "sizeGridIdLabel": "SIZE_GRID_ID（必填）",
+        "sizeGridIdLabel": "尺码表 ID SIZE_GRID_ID（必填）",
     }
-    assert var["custom"] == {"declared": True, "colorCompat": True, "restricted": False}
+    assert var["custom"] == {"declared": True, "colorCompat": True, "restricted": False, "officialCustom": True, "officialRestrictedColor": False}
     assert var["colorDuplicates"] == {"sameColorDifferentSize": [], "sameColorSameSize": ["SKU-1", "SKU-2"]}
     # 只有 allow_variations === true 才作为变体维度候选（false 属性保持商品级）
     assert var["capable"] == "COLOR,TALLA"

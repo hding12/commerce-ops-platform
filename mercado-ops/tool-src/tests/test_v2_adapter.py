@@ -1639,3 +1639,10 @@ def test_size_grid_rows_cover_every_member_even_when_entry_absent() -> None:
                                         variation_attributes={"SKU-1": {"SIZE_GRID_ROW_ID": "123:1"}}))
     findings = rules.check_size_chart_requirement(plan, {"id": "MLC158467"}, [{"id": "SIZE", "tags": {"allow_variations": True}}])
     assert any(not row.ok and row.code == "size_grid_row_missing" and row.internal_sku == "SKU-2" for row in findings)
+
+@pytest.mark.parametrize("category,grid", [("MLC158467/../users", "123"), ("MLC158467", "123?x=1"), ("MLC158467", "../123")])
+def test_size_grid_query_rejects_path_components_before_http(category, grid) -> None:
+    transport = make_transport()
+    with pytest.raises(ChannelError):
+        make_adapter(transport).get_size_grid_schema(FakeAccount(), category, grid_id=grid)
+    assert transport.calls == []

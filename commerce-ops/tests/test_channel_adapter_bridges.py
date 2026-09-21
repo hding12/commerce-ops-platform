@@ -225,7 +225,10 @@ def _success_docs() -> dict[str, dict[str, Any]]:
         "get_attribute_schema": {
             "category_id": "MLC1144",
             "attributes": [
-                {"attribute_id": "BRAND", "required": True, "allow_variations": False, "read_only": False, "domain": ["A", "B"]}
+                {"attribute_id": "BRAND", "required": True,
+                 "conditional_required": False, "allow_variations": False,
+                 "read_only": False, "value_type": None,
+                 "allow_custom_value": False, "domain": ["A", "B"]}
             ],
             "retrieved_at": _TS,
         },
@@ -394,15 +397,21 @@ def test_schema_attribute_allow_variations_preserved_per_item() -> None:
         {
             "attribute_id": "SIZE",
             "required": True,
+            "conditional_required": False,
             "allow_variations": True,
             "read_only": False,
+            "value_type": None,
+            "allow_custom_value": False,
             "domain": ["M", "L"],
         },
         {
             "attribute_id": "BRAND",
             "required": True,
+            "conditional_required": False,
             "allow_variations": False,
             "read_only": False,
+            "value_type": None,
+            "allow_custom_value": False,
             "domain": ["A", "B"],
         },
     ]
@@ -415,15 +424,21 @@ def test_schema_attribute_allow_variations_preserved_per_item() -> None:
             {
                 "attribute_id": "SIZE",
                 "required": True,
+                "conditional_required": False,
                 "allow_variations": True,
                 "read_only": False,
+                "value_type": None,
+                "allow_custom_value": False,
                 "domain": ["M", "L"],
             },
             {
                 "attribute_id": "BRAND",
                 "required": True,
+                "conditional_required": False,
                 "allow_variations": False,
                 "read_only": False,
+                "value_type": None,
+                "allow_custom_value": False,
                 "domain": ["A", "B"],
             },
         ],

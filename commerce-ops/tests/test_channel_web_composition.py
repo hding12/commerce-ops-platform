@@ -420,6 +420,42 @@ def test_browser_fixture_exposes_field_rules_size_grid_schema() -> None:
         assert [row["filtrable_size"] for row in grid["rows"]] == ["S", "M", "L"]
 
 
+def test_size_grids_api_allows_viewer_and_returns_real_rows() -> None:
+    """尺码表查询属于 Viewer 可用的 channel.sync 只读能力。"""
+    with composition_ctx() as comp:
+        app = fixture.build_fixture_app(comp)
+        adapter = comp.adapters[fixture.Channel.MERCADO_LIBRE]
+        adapter.calls.clear()
+        path = (
+            f"/api/v1/channel/categories/{fixture.CATEGORY_ML}/size-grids"
+            f"?channel_account_key={ACCOUNT_ML_MULTI}&gender=FEMALE"
+        )
+        with client_for(app, "alice") as client:
+            response = client.get(path)
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["category_id"] == fixture.CATEGORY_ML
+        assert data["enabled"] is True and data["required"] is True
+        assert len(data["grids"]) == 1
+        grid = data["grids"][0]
+        assert grid["grid_id"] == "8174398"
+        assert grid["domain_id"] == "WOMEN"
+        assert grid["site_id"] == "MLC"
+        assert [row["row_id"] for row in grid["rows"]] == [
+            "8174398:1", "8174398:2", "8174398:3",
+        ]
+        assert [row["filtrable_size"] for row in grid["rows"]] == ["S", "M", "L"]
+        assert adapter.calls == ["get_size_grid_schema"]
+
+        # Direct grid lookup is part of the same read contract and preserves
+        # the official rows for a known grid id.
+        with client_for(app, "bob") as client:
+            direct = client.get(path + "&grid_id=8174398")
+        assert direct.status_code == 200, direct.text
+        assert direct.json()["data"]["grids"][0]["grid_id"] == "8174398"
+        assert adapter.calls == ["get_size_grid_schema", "get_size_grid_schema"]
+
+
 def test_channel_group_independent_from_media_and_invalid_bundle_fail_closed() -> None:
     # Media 开启而 Channel 关闭：渠道整组不注册（两组独立）。
     with composition_ctx() as comp:
