@@ -102,19 +102,21 @@
                  aria-labelledby="hero-title"{% if section != 'hero' %} hidden{% endif %}{% if section == 'hero' %} aria-current="page"{% endif %}>
           <header class="panel-head">
             <h2 id="hero-title">主图版本</h2>
-            <p class="panel-desc muted">命名版本覆盖商品全部启用中款式与变体，每个变体一张主图；
-              可用版本不可变，需要修改时克隆为新草稿。本页只呈现版本，不产生“当前主图”或默认主图。</p>
+            <p class="panel-desc muted">每个版本为商品各变体保存一张主图。选择版本即可查看绑定；可用版本点击“修改主图”进入可编辑草稿。</p>
           </header>
           <p id="hero-summary" class="state-line muted">正在载入主图版本摘要…</p>
+          <details class="md-version-help"><summary>版本与历史说明</summary>
           <ul class="hero-legend" aria-label="主图版本状态说明">
             <li><span class="hero-tag is-draft">草稿</span><span class="hero-tag-note muted">可继续编辑与绑定</span></li>
             <li><span class="hero-tag is-ready">可用</span><span class="hero-tag-note muted">不可变，克隆后才能修改</span></li>
             <li><span class="hero-tag is-archived">已归档</span><span class="hero-tag-note muted">弱化显示，仅供追溯</span></li>
-          </ul>
-          <div id="hero-create" class="block action-block">
-            <h3 class="block-title">创建版本</h3>
-            <p class="hint muted">输入版本名称创建草稿；创建后逐变体绑定主图，绑定完整再发布为可用版本。</p>
+          </ul></details>
+          <details class="md-new-hero"><summary>从零创建另一套主图</summary>
+          <div id="hero-create" class="block action-block md-secondary-fold">
+            <h3 class="block-title">创建空白主图草稿</h3>
+            <p class="hint muted">仅在需要从零配置一套主图时使用；已有版本请直接点击“修改主图”。</p>
           </div>
+          </details>
           <div class="hero-layout">
             <div id="hero-list" class="block hero-list-block" aria-label="主图版本列表">
               <h3 class="block-title">版本列表</h3>

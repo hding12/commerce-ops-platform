@@ -1021,6 +1021,21 @@ class MediaFixtureState:
         )
         ready = draft.promote(active_variant_ids=active_ids, at=_at(1001))
         self.hero_rows[(product.product_key, ready.hero_version_id)] = ready
+        # 合成一个更新的 READY 版本，故意只覆盖两个变体，验证界面在“最新版本
+        # 部分缺绑定”时明确显示空态，不混用旧版本或其它变体图片。
+        partial = HeroVersion(
+            hero_version_id="hero-ready-partial",
+            product_key=product.product_key,
+            version_name="Revision-Parcial",
+            created_by="dana",
+            created_at=_at(1100),
+            status=HeroVersionStatus.READY,
+            bindings=tuple(
+                binding for binding in ready.bindings
+                if binding.variant_id in {"v-1001", "v-1002"}
+            ),
+        )
+        self.hero_rows[(product.product_key, partial.hero_version_id)] = partial
 
     # ---------------------------------------------------------- 只读查询
 

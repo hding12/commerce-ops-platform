@@ -454,6 +454,17 @@ export function variantLabel(v, style) {
   return styleName ? `${styleName} / ${base}` : base;
 }
 
+//: 详情图编辑时使用最近 READY 版本的主图帮助识别变体；无绑定时返回 null，
+//: 绝不回退到详情图，避免把其它图片误显示成当前变体主图。
+export function latestReadyHeroSha(versions, variantId) {
+  if (!Array.isArray(versions) || typeof variantId !== "string" || !variantId) return null;
+  const latest = versions.filter(version => version && version.status === "ready")
+    .sort((a, b) => versionTimeMs(b) - versionTimeMs(a))[0];
+  const binding = latest?.bindings?.find(item => item
+    && item.variant_id === variantId && isSha256(item.sha256));
+  return binding ? binding.sha256 : null;
+}
+
 //: 按款式分组（保持工作区顺序）；用于详情图分组展示与主图绑定行分组。
 export function groupVariantsByStyle(variants) {
   const groups = [];
@@ -1421,12 +1432,43 @@ function renderDetailActions(actions, variant, actives) {
   host.append(el("p", { class: "md-actions-line",
     text: `当前变体：${variant.label} · ${variant.shas.length} 张详情图`
       + `（款式：${variant.style_name || "（未命名款式）"}）` }));
+  if (state.gallery.length > 0) {
+    host.append(renderDetailGalleryPicker(variant));
+  }
   host.append(el("p", { class: "md-actions-hint",
     text: "先选款式再选变体，本页只维护当前变体的有序详情图。"
       + "拖动缩略图或卡片顶部 ⋮⋮ 手柄可调整顺序；每张图提供上移、下移、替换与移除。"
       + "保存期间请勿再次操作。" }));
   host.append(el("span", { "data-md-busy": "1", class: "md-busy" }));
   syncBusyControls();
+}
+
+//: 从本商品素材库复用已有 SHA，避免 VLM 误配后再次上传同一图片。
+function renderDetailGalleryPicker(variant) {
+  const picker = el("details", { class: "md-detail-gallery-picker" });
+  picker.append(el("summary", { text: "从素材库选择已有图片" }));
+  const choices = el("div", { class: "md-detail-gallery-choices" });
+  let count = 0;
+  for (const asset of state.gallery) {
+    if (!asset || !isSha256(asset.sha256) || variant.shas.indexOf(asset.sha256) !== -1) continue;
+    count += 1;
+    const choice = el("button", {
+      type: "button", class: "md-detail-gallery-choice",
+      "aria-label": `将素材库图片添加到${variant.label}`,
+      disabled: isBusy(),
+    }, [thumbnailImg(state.key, asset.sha256, asset.basename || "素材库图片", 56),
+      el("span", { class: "md-detail-gallery-choice-name",
+        text: asset.basename || asset.sha256.slice(0, 10) + "…" })]);
+    choice.addEventListener("click", () => {
+      addExistingDetailImage(variant, asset.sha256).catch(() => { /* 错误已提示 */ });
+    });
+    choices.append(choice);
+  }
+  picker.append(choices);
+  if (count === 0) {
+    picker.append(el("p", { class: "md-empty", text: "素材库中没有可添加到当前变体的图片。" }));
+  }
+  return picker;
 }
 
 function renderDetailPanel() {
@@ -1465,8 +1507,7 @@ function renderVariantChips(variantList, actives, variant) {
   const chipRow = el("div", { class: "md-variant-chips" });
   for (const v of styleVariants) {
     const selected = !!variant && v.variant_id === variant.variant_id;
-    const chip = button(`${v.short_label || v.label}（${v.shas.length}）`,
-      "md-variant-chip" + (selected ? " is-selected" : ""), () => {
+    const chip = button("", "md-variant-chip" + (selected ? " is-selected" : ""), () => {
         if (isBusy()) {
           alertError("上一操作仍在保存，请稍候再试");
           return;
@@ -1479,6 +1520,14 @@ function renderVariantChips(variantList, actives, variant) {
       `${selected ? "当前变体：" : "切换到变体："}${v.label}`
       + `（${v.shas.length} 张详情图）`);
     chip.disabled = isBusy();
+    const heroSha = latestReadyHeroSha(state.hero, v.variant_id);
+    chip.append(heroSha
+      ? thumbnailImg(state.key, heroSha, `${v.label} 最新可用版本主图`, 40)
+      : el("span", { class: "md-variant-chip-empty", text: "无主图" }));
+    chip.append(el("span", { class: "md-variant-chip-copy" }, [
+      el("strong", { text: v.short_label || v.label }),
+      el("small", { text: `${v.shas.length} 张详情图` }),
+    ]));
     chipRow.append(chip);
   }
   variantList.append(chipRow);
@@ -1496,12 +1545,17 @@ function renderCurrentVariantWorkspace(listEl, variant, activeCount) {
     return;
   }
   const head = el("header", { class: "md-current-head" });
+  const heroSha = latestReadyHeroSha(state.hero, variant.variant_id);
+  head.append(heroSha
+    ? thumbnailImg(state.key, heroSha, `${variant.label} 最新可用版本主图`, 64)
+    : el("span", { class: "md-current-hero-empty", text: "暂无主图" }));
   head.append(el("h4", { class: "md-current-name", text: variant.label }));
   head.append(statusTag(itemStatusZh("active"), "active", "md-status-chip"));
   const bits = [];
   if (variant.internal_sku) bits.push(`SKU ${variant.internal_sku}`);
   bits.push(`${variant.shas.length} 张详情图`);
   bits.push(`款式：${variant.style_name || "（未命名款式）"}`);
+  bits.push(heroSha ? "主图：最新可用版本" : "主图：未绑定");
   head.append(el("span", { class: "md-current-meta muted",
     text: bits.join(" · ") }));
   listEl.append(head);
@@ -2047,6 +2101,33 @@ async function addDetailImage(variant, file) {
   });
 }
 
+async function addExistingDetailImage(variant, sha) {
+  if (!isSha256(sha)) return;
+  await enqueueWrite("从素材库添加详情图", async () => {
+    selectVariant(variant);
+    const current = currentDetailShas(state);
+    if (current.indexOf(sha) !== -1) {
+      alertError("该图片已在当前详情图列表中。");
+      return;
+    }
+    try {
+      await postDetailAction("set_ordered", {
+        variant_id: variant.variant_id,
+        sha256s: current.concat([sha]),
+      });
+    } catch (err) {
+      alertError(`从素材库添加详情图失败：${err.message}`);
+      throw err;
+    }
+    try {
+      await refreshAll();
+    } catch (err) {
+      alertError(`详情图已保存，但刷新失败：${err.message}`);
+      throw err;
+    }
+  });
+}
+
 function bindAddInput() {
   const addInput = document.getElementById("detail-add-input");
   if (!addInput) return;
@@ -2359,11 +2440,8 @@ function renderHeroList(listEl) {
         }));
       }
       if (allowed.indexOf("clone_draft") !== -1) {
-        actionsLine.append(button("克隆为新草稿", "", () => {
-          inlineEditor(row, cloneNameSuggestion(version.version_name),
-            "克隆为新草稿", (name) => runHeroAction("clone_draft",
-            { source_version_id: version.hero_version_id, version_name: name },
-            "克隆草稿"));
+        actionsLine.append(button("修改主图", "md-primary", () => {
+          void startHeroEdit(version);
         }));
       }
       row.append(actionsLine);
@@ -2398,6 +2476,36 @@ function inlineEditor(host, initial, confirmText, onSubmit) {
   host.append(editor);
 }
 
+// Reuse this browser's in-progress edit after refresh; historical ready versions remain immutable.
+async function startHeroEdit(version) {
+  if (isBusy() || !state.canWrite) return;
+  const storageKey = `hero-edit:${state.key}:${version.hero_version_id}`;
+  let existingId;
+  try { existingId = sessionStorage.getItem(storageKey); } catch { /* storage may be disabled */ }
+  const existing = state.hero.find(item => item.hero_version_id === existingId && item.status === "draft");
+  if (existing) {
+    state.selectedHeroId = existing.hero_version_id;
+    renderHeroPanel();
+    document.getElementById("hero-editor")?.scrollIntoView({ block: "start" });
+    return;
+  }
+  try {
+    await enqueueWrite("开始修改主图", async () => {
+      const suffix = Date.now().toString(36);
+      const name = `${(version.version_name || "主图").slice(0, HERO_VERSION_NAME_MAX - suffix.length - 4)}-改-${suffix}`;
+      const data = await postHeroAction("clone_draft", { source_version_id: version.hero_version_id, version_name: name });
+      const id = data?.hero_version_id;
+      if (id) {
+        state.selectedHeroId = id;
+        try { sessionStorage.setItem(storageKey, id); } catch { /* editing still works */ }
+      }
+      await refreshAll();
+      renderHeroPanel();
+      document.getElementById("hero-editor")?.scrollIntoView({ block: "start" });
+    });
+  } catch (err) { alertError(`开始修改主图失败：${err.message}`); }
+}
+
 async function runHeroAction(action, fields, label) {
   try {
     await enqueueWrite(label, async () => {
@@ -2420,7 +2528,7 @@ async function runHeroAction(action, fields, label) {
 function renderHeroEditor(editor, actives) {
   if (!editor) return;
   clearNode(editor);
-  editor.append(el("h3", { class: "block-title", text: "选中版本详情" }));
+  editor.append(el("h3", { class: "block-title", text: "当前主图" }));
   const version = selectedHero(state);
   if (!version) {
     editor.append(el("p", { class: "md-empty",
@@ -2437,13 +2545,25 @@ function renderHeroEditor(editor, actives) {
   head.append(statusTag(heroStatusZh(version.status), status, "hero-tag"));
   editor.append(head);
   const progress = heroBindingProgress(version, actives);
+  if (state.canWrite && version.status === "ready") {
+    editor.append(button("修改主图", "md-primary md-edit-hero", () => { void startHeroEdit(version); }));
+  } else if (state.canWrite && isDraft) {
+    const save = button("保存为可用主图", "md-primary md-save-hero", () => {
+      if (progress.missing.length) {
+        alertError(`还有 ${progress.missing.length} 个变体未设置主图，请先补齐。`);
+        return;
+      }
+      void runHeroAction("promote", { hero_version_id: version.hero_version_id }, "保存主图");
+    });
+    editor.append(save, el("p", { class: "md-actions-hint", text: "更换图片会保存到当前草稿；完成后点击“保存为可用主图”。" }));
+  }
   editor.append(el("p", { class: "md-hero-meta muted",
     text: `创建 ${versionTimeText(version, "created_at")}`
       + ` · 更新 ${versionTimeText(version, "updated_at")}`
       + ` · ${heroProgressText(progress)}` }));
   if (!isDraft) {
     editor.append(el("p", { class: "md-readonly-note",
-      text: `${heroStatusZh(version.status)}版本不可修改；如需调整可克隆为新草稿。` }));
+      text: "点击“修改主图”即可更换图片；系统保留原版本供已有渠道计划使用。" }));
   }
   if (!state.canWrite) {
     editor.append(el("p", { class: "md-readonly-note",

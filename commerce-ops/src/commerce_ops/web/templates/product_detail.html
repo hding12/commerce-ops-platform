@@ -66,8 +66,9 @@
 
       {% if can_write %}
       <div class="button-row">
+        {% if image_nav.hrefs.hero %}<a class="button" href="{{ image_nav.hrefs.hero }}">修改主图</a>{% endif %}
         <a class="button" href="/channel/plans/new?product_key={{ detail.product_key | urlencode }}">去渠道发布</a>
-        <span class="hint muted">商品已入库；渠道发布为可选后续操作。</span>
+        <span class="hint muted">修改主图时保留原版本，并自动创建修改草稿。</span>
       </div>
       {% endif %}
 

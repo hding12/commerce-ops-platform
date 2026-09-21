@@ -225,6 +225,20 @@ def test_fixture_seed_public_shape_and_bundle_protocols() -> None:
     assert bound == set(ACTIVE_VARIANTS)
     for binding in ready[0].bindings:
         assert binding.sha256 in gallery_shas
+    # 真实浏览器验收覆盖两种颜色共享 M 尺码、同色 S/M 多尺码，以及最新 READY
+    # 版本只绑定部分变体的识别场景。
+    dimensions = {
+        variant_id: dict(variant_of(view, variant_id).dimensions)
+        for variant_id in ACTIVE_VARIANTS
+    }
+    assert dimensions["v-1001"] == {"color": "negro", "size": "s"}
+    assert dimensions["v-1002"] == {"color": "negro", "size": "m"}
+    assert dimensions["v-1003"] == {"color": "azul", "size": "m"}
+    partial = [h for h in ready if h.hero_version_id == "hero-ready-partial"][0]
+    assert {binding.variant_id for binding in partial.bindings} == {"v-1001", "v-1002"}
+    assert "v-1003" not in {binding.variant_id for binding in partial.bindings}
+    # 缺绑定必须保持缺失事实，浏览器层不应把旧 READY 的 v-1003 图片冒充为最新版本绑定。
+    assert any(binding.variant_id == "v-1003" for binding in ready[0].bindings)
     # 可创建 DRAFT：Hero 写服务 create_draft 动作可用（其余动作测试见后文）。
     result = comp.hero_mutation.execute(hero_command(
         HeroMutationAction.CREATE_DRAFT,

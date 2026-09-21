@@ -162,6 +162,10 @@ const draftGap = { hero_version_id: "h-draft", product_key: "calzas-rojas",
   version_name: "补缺草稿", status: "draft", created_by: "bob",
   created_at: "2026-09-06T08:00:00Z", updated_at: "2026-09-06T09:00:00Z",
   bindings: [{ variant_id: "v-1", sha256: SHA1 }] };
+const readyPartialLatest = { hero_version_id: "h-partial", product_key: "calzas-rojas",
+  version_name: "最新部分绑定", status: "ready", created_by: "alice",
+  created_at: "2026-09-07T08:00:00Z", updated_at: "2026-09-07T08:00:00Z",
+  bindings: [{ variant_id: "v-1", sha256: SHA3 }] };
 
 const gallery = [
   { sha256: SHA1, basename: "a.png", image_format: "png", width: 800,
@@ -279,6 +283,13 @@ out.sameOrder = {
 out.activeIds = actives.map((v) => v.variant_id);
 out.activeCount = actives.length;
 out.dupDetailKept = actives[0].shas.length === 2;
+out.latestReadyHero = {
+  newest: m.latestReadyHeroSha([readyOld, readyNew], "v-1"),
+  other: m.latestReadyHeroSha([readyOld, readyNew], "v-2"),
+  missing: m.latestReadyHeroSha([readyOld, readyNew], "v-9"),
+  missingFromLatest: m.latestReadyHeroSha(
+    [readyOld, readyNew, readyPartialLatest], "v-2"),
+};
 
 // ---- 详情图：先选款式再选变体的纯规则 ----
 // 启用中款式（归档款式遮蔽其启用中变体）+ 款式内启用中变体筛选 + 紧凑变体标签
@@ -800,6 +811,15 @@ def test_js_validators_and_controlled_urls(facts: dict[str, Any]) -> None:
     assert facts["urlHasEncoded"] is True
     # 非法 sha → 拒绝进入受控读取段（不拼接任意用户串）。
     assert facts["urls"]["badSha"]["read"].endswith("/gallery/")
+
+
+def test_js_detail_variant_uses_latest_ready_hero_without_fallback(facts: dict[str, Any]) -> None:
+    assert facts["latestReadyHero"] == {
+        "newest": SHA1,
+        "other": SHA2,
+        "missing": None,
+        "missingFromLatest": None,
+    }
 
 
 def test_js_drag_threshold_short_drag(facts: dict[str, Any]) -> None:
