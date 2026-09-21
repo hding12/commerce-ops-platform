@@ -201,11 +201,28 @@ def _field_slot(field: object) -> ProposalField:
 
 
 def _fields_for_scope(definition: ProductTypeDefinition, scope: FieldScope) -> tuple[ProposalField, ...]:
-    return tuple(
-        _field_slot(field)
-        for field in definition.fields
-        if any(policy.scope is scope for policy in field.scope_policies)
-    )
+    from .generic_adapter import GENERIC_FACT_FIELD_KEYS, GENERIC_FACT_PRIMARY_FIELDS
+    fields = tuple(field for field in definition.fields if any(policy.scope is scope for policy in field.scope_policies))
+    by_key = {field.field_key: field for field in fields}
+    if scope is FieldScope.PRODUCT and set(GENERIC_FACT_FIELD_KEYS) <= by_key.keys():
+        # 兼容别名用于读取旧稿，不应在人工表单重复生成同一事实。
+        fields = tuple(by_key[key] for key, *_ in GENERIC_FACT_PRIMARY_FIELDS)
+    return tuple(_field_slot(field) for field in fields)
+
+
+def _complete_field_slots(proposal: ProposalDraft, definition: ProductTypeDefinition) -> ProposalDraft:
+    """使恢复草稿的缺失事实也可人工填写；已有建议原样保留。"""
+    def complete(fields, scope):
+        keys = {field.field_key for field in fields}
+        if scope is FieldScope.PRODUCT:
+            from .generic_adapter import GENERIC_FACT_ALIASES
+            keys.update(canonical for alias, canonical in GENERIC_FACT_ALIASES if alias in keys)
+        return tuple(fields) + tuple(field for field in _fields_for_scope(definition, scope) if field.field_key not in keys)
+    return replace(proposal,
+        product_fields=complete(proposal.product_fields, FieldScope.PRODUCT),
+        styles=tuple(replace(style, fields=complete(style.fields, FieldScope.STYLE),
+            variants=tuple(replace(variant, fields=complete(variant.fields, FieldScope.VARIANT))
+                           for variant in style.variants)) for style in proposal.styles))
 
 
 def build_manual_proposal(
@@ -334,6 +351,7 @@ def recover_proposal(
             generated_at=at,
         )
         proposal = resolve_vlm_product_type(proposal, type_resolver)
+        proposal = _complete_field_slots(proposal, _definition(product_types, proposal.product_type_key, proposal.adapter_version))
         manifest_media_ids = _manifest_media_ids(session)
         manifest_media_set = set(manifest_media_ids)
         bound = {
@@ -342,7 +360,7 @@ def recover_proposal(
             for variant in style.variants
             for media_id in (*variant.hero_media_ids, *variant.detail_media_ids)
         }
-        if not bound <= manifest_media_set:
+        if not (bound | set(proposal.unused_media_ids)) <= manifest_media_set:
             raise InvalidStateError(
                 "the recovered proposal references media outside the intake manifest",
                 details={"reason": "manual_recovery_unavailable"},

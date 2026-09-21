@@ -364,8 +364,8 @@ def _coerce_manual_text_field(
 ) -> dict[str, object]:
     """把人工文本编辑器的窄 wrapper 转成 canonical TEXT FieldValue。
 
-    仅允许 Definition 声明为 TEXT 的字段；其它类型保持原值交给既有严格
-    校验，不猜测枚举/数值/测量单位。已是 canonical JSON 的 AI 编辑原样通过。
+    按 Definition 的真实类型校验，不猜测枚举或测量单位。
+    已是 canonical JSON 的 AI 编辑原样通过。
     """
     raw_value = params.get("value_json")
     if not isinstance(raw_value, str) or product_types is None or session.proposal is None:
@@ -398,12 +398,21 @@ def _coerce_manual_text_field(
     field_definition = next(
         field for field in definition.fields if field.field_key == field_key
     )
-    if getattr(field_definition.field_type, "value", None) != "text":
-        return params
+    from commerce_ops.application.product.structure import _typed_field_value
+    from core.v2.serialization import field_value_to_dict
+    kind = field_definition.field_type.value
     updated = dict(params)
-    updated["value_json"] = canonical_object_text(
-        {"state": "value", "value": {"locale": "es-CL", "value": text}}
-    )
+    if not text.strip():
+        canonical = {"state": "unset", "value": None}
+    else:
+        raw = text
+        if kind in {"multi_enum", "measurement", "duration", "range"}:
+            try:
+                raw = json.loads(text)
+            except (TypeError, ValueError):
+                raise _invalid("value_json", _REASON_INVALID_TYPE, "this field requires a structured value") from None
+        canonical = field_value_to_dict(_typed_field_value(raw, field_definition))
+    updated["value_json"] = canonical_object_text(canonical)
     return updated
 
 

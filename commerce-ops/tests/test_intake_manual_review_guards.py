@@ -162,3 +162,15 @@ def test_recover_without_usable_raw_keeps_session_and_media_unchanged() -> None:
     assert repo.session.ai_run_audit.status is AiRunAuditStatus.FAILED
     assert b"m_hero" in repo.session.input_manifest_json
     assert b"m_detail" in repo.session.input_manifest_json
+
+
+def test_manual_create_does_not_replace_existing_review_draft() -> None:
+    repo = Repo(_failed_session())
+    service = IntakeReviewService(sessions=repo, product_types=_registry())
+    created = service.execute(_manual_command(repo.session, context=_ctx()))
+    with pytest.raises(InvalidStateError):
+        service.execute(_manual_command(created, context=_ctx(key="second-manual")))
+    assert repo.saves == 1
+    keys = {field.field_key for field in created.proposal.product_fields}
+    assert "material_visual" in keys
+    assert "material" not in keys

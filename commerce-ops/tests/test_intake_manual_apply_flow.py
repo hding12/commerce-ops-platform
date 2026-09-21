@@ -86,7 +86,7 @@ def test_manual_proposal_real_validate_then_apply_persists_product(tmp_path) -> 
         _write_headers(app, idem="manual-proposal-0001"),
     )
     assert manual["proposal_source"] == "manual"
-    assert manual["ai"]["status"] == "idle"
+    assert manual["ai"]["status"] == "manual"
     assert manual["proposal"]["styles"][0]["variants"][0]["variant_id"] == "manual-variant"
     version = manual["version"]
 
@@ -129,6 +129,13 @@ def test_manual_proposal_real_validate_then_apply_persists_product(tmp_path) -> 
         _write_headers(app, idem="manual-hero-0001"),
     )
     assert assigned["proposal"]["styles"][0]["variants"][0]["hero_media_ids"] == [media_id]
+
+    assigned = _post_json(
+        client, f"/api/v1/intake/sessions/{session_id}/review/actions",
+        {"expected_version": assigned["version"], "action": "assign_media",
+         "params": {"media_id": media_id, "variant_id": "manual-variant", "role": "detail"}},
+        _write_headers(app, idem="manual-detail-0001"),
+    )
 
     validated = _post_json(
         client,

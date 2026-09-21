@@ -87,9 +87,7 @@ _RUN_START_STATUSES = frozenset(
 _ABANDONABLE_STATUSES = frozenset(
     {IntakeSessionStatus.DRAFT, IntakeSessionStatus.REVIEW, IntakeSessionStatus.NEEDS_REGENERATION}
 )
-_MANUAL_PROPOSAL_STATUSES = frozenset(
-    {IntakeSessionStatus.DRAFT, IntakeSessionStatus.REVIEW, IntakeSessionStatus.NEEDS_REGENERATION}
-)
+_MANUAL_PROPOSAL_STATUSES = frozenset({IntakeSessionStatus.DRAFT})
 _BINDABLE_ROLES = frozenset({MediaRole.HERO, MediaRole.DETAIL})
 
 
@@ -573,7 +571,7 @@ def create_manual_proposal(
         proposal=proposal,
         ai_run_id=None,
         resume_status=None,
-        ai_run_audit=audit,
+        ai_run_audit=session.ai_run_audit or audit,
         proposal_ai_run_audit=audit,
     )
 

@@ -326,7 +326,9 @@
   border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden;
   background: var(--surface); display: flex; flex-direction: column;
 }
-.media-card .thumb { width: 100%; aspect-ratio: 1 / 1; object-fit: cover; display: block; }
+.media-card:has(.menu-wrap) { overflow: visible; position: relative; }
+.media-card:has(.menu-pop:not([hidden])) { z-index: 10; }
+.media-card .thumb { border-radius: var(--radius) var(--radius) 0 0; width: 100%; aspect-ratio: 1 / 1; object-fit: cover; display: block; }
 .media-card .media-meta { padding: 6px 8px; font-size: 0.78em; color: var(--muted); }
 .media-card .media-role { font-weight: 600; }
 .media-card.m-main { border-color: var(--primary); }
