@@ -77,6 +77,24 @@ def template_input(attribute, value):
     }
 
 
+def attribute_with_values(attributes, aid, fallback=None):
+    return next((item for item in attributes
+                 if item.get("id") == aid and item.get("values")), fallback)
+
+
+def print_value_list(label, attribute):
+    values = attribute.get("values", []) if isinstance(attribute, dict) else []
+    value_type = attribute.get("value_type", "unknown") if isinstance(attribute, dict) else "unknown"
+    value_kind = "枚举值" if value_type == "list" else "官方建议值"
+    print(f"{label} {value_kind}（value_type={value_type}，共 {len(values)} 个）：")
+    if not values:
+        print("  官方未返回枚举值")
+        return
+    for value in values:
+        value_id = value.get("id")
+        print(f"  {value_id if value_id is not None else '(无 ID)'} = {value.get('name', '')}")
+
+
 def inspect_category(workspace, store, category_id, template_args):
     if not re.fullmatch(r"[A-Z]{3}[0-9]+", category_id):
         raise RuntimeError("类目 ID 格式无效")
@@ -99,6 +117,11 @@ def inspect_category(workspace, store, category_id, template_args):
     template_ids = sorted(aid for aid, field in domain_fields.items()
                           if tagged(field, "grid_template_required"))
     print("尺码表模板条件：" + (", ".join(template_ids) or "无"))
+    for aid in template_ids:
+        print_value_list(
+            f"--template {aid}",
+            attribute_with_values(category_attrs, aid, domain_fields[aid]),
+        )
     provided = {}
     for entry in template_args:
         aid, sep, value = entry.partition("=")
@@ -112,8 +135,7 @@ def inspect_category(workspace, store, category_id, template_args):
         raise RuntimeError("需提供全部模板条件：" + ", ".join(template_ids))
     inputs = []
     for aid in template_ids:
-        source = next((item for item in category_attrs
-                       if item.get("id") == aid and item.get("values")), domain_fields[aid])
+        source = attribute_with_values(category_attrs, aid, domain_fields[aid])
         attribute, value = category_value([source], aid, provided[aid])
         inputs.append(template_input(attribute, value))
     grid_spec = api(meli_post, workspace, store,
@@ -127,6 +149,12 @@ def inspect_category(workspace, store, category_id, template_args):
     print("尺码表总属性必填：" + (", ".join(required_filters) or "无"))
     print("尺码表总属性可选：" + (", ".join(aid for aid in filters if aid not in required_filters) or "无"))
     print("主尺码列候选：" + ", ".join(candidates))
+    for aid in ("SIZE", "FILTRABLE_SIZE"):
+        if aid in fields:
+            source = fields[aid]
+            if not source.get("values"):
+                source = attribute_with_values(category_attrs, aid, source)
+            print_value_list(aid, source)
     kinds = [kind for kind in ("BODY_MEASURE", "CLOTHING_MEASURE")
              if any(tagged(field, kind) for field in fields.values())] or [""]
     for kind in kinds:
