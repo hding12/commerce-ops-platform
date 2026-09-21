@@ -27,3 +27,29 @@ assert(structureError({error:{details:{reason:'provider_http_429'}}}).includes('
 ''')
     result = subprocess.run([node, str(script)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_structure_keys_work_without_secure_context_uuid(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node unavailable")
+    source = Path(__file__).parents[1] / "src/commerce_ops/web/static/js/structure_editor.js"
+    (tmp_path / "editor.mjs").write_text(source.read_text())
+    script = tmp_path / "http-check.mjs"
+    script.write_text('''import assert from 'node:assert/strict';
+import {webcrypto} from 'node:crypto';
+import {createSubmissionKey,structureFetch} from './editor.mjs';
+Object.defineProperty(globalThis,'crypto',{value:{getRandomValues:a=>webcrypto.getRandomValues(a)},configurable:true});
+const first=createSubmissionKey(), second=createSubmissionKey();
+assert.match(first,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+assert.notEqual(first,second);
+globalThis.document={querySelector:()=>({content:'fake-csrf'})};
+let headers=[];
+globalThis.fetch=async(p,opts)=>{headers.push(opts.headers);return {ok:true,json:async()=>({data:{ok:true}})}};
+await structureFetch('/fixture',{method:'POST',body:{}});
+await structureFetch('/fixture',{method:'POST',body:{},idempotency:first});
+assert.match(headers[0]['Idempotency-Key'],/^[0-9a-f-]{36}$/);
+assert.equal(headers[1]['Idempotency-Key'],first);
+''')
+    result = subprocess.run([node, str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

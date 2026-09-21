@@ -1,4 +1,15 @@
 /* Shared, accessible Style/Variant editor. All writes are explicit callbacks. */
+// randomUUID requires a secure context; getRandomValues also works on HTTP.
+export function createSubmissionKey() {
+  const random = globalThis.crypto;
+  if (typeof random?.randomUUID === "function") return random.randomUUID();
+  if (typeof random?.getRandomValues !== "function") throw new Error("浏览器不支持安全随机数，请更新浏览器后重试。");
+  const bytes = random.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+}
 export function normalizedName(value) {
   return String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("es").replace(/ß/g, "ss").replace(/ς/g, "σ");
 }
@@ -51,7 +62,7 @@ export async function structureFetch(path, {method = "GET", body, idempotency} =
   const headers = {};
   if (method !== "GET") {
     headers["X-CSRF-Token"] = document.querySelector('meta[name="csrf-token"]')?.content || "";
-    headers["Idempotency-Key"] = idempotency || crypto.randomUUID();
+    headers["Idempotency-Key"] = idempotency || createSubmissionKey();
     if (!(body instanceof FormData)) headers["Content-Type"] = "application/json";
   }
   let response;
@@ -150,7 +161,7 @@ export function openStructureEditor(config) {
   const cancel = button("取消"); const save = button(config.submitLabel || "确认创建", "button button-primary"); save.type = "submit";
   footer.append(cancel, save); form.append(header, content, error, footer); dialog.append(form); document.body.append(dialog);
   let media = [...(config.media || [])], selected = [...(config.selectedMediaIds || [])], busy = false, aiBusy = false, closed = false, editEpoch = 0, aiEpoch = 0;
-  let submissionKey = crypto.randomUUID(), submissionSignature = "";
+  let submissionKey = createSubmissionKey(), submissionSignature = "";
   const getValues = () => ({name_es: name.value.trim(), style_id: styleSelect.value, variant_name: variantName.value.trim(), media_ids: [...selected], dimensions: Object.fromEntries(Object.entries(dimensionInputs).map(([key, input]) => [key, input.value.trim()])), fields: Object.fromEntries(Object.entries(fieldInputs).map(([key, read]) => [key, read()]).filter(([,value])=>value!=="" && (!Array.isArray(value) || value.length)))});
   function showError(message) { error.textContent = message; error.hidden = false; }
   function validateName() {
@@ -218,7 +229,7 @@ export function openStructureEditor(config) {
     if (!form.reportValidity()) return;
     if (config.requireMedia && !selected.length) { showError("请至少选择一张图片，用作主图和详情图。"); return; }
     const values = getValues(), signature = JSON.stringify(values);
-    if (signature !== submissionSignature) { submissionSignature = signature; submissionKey = crypto.randomUUID(); }
+    if (signature !== submissionSignature) { submissionSignature = signature; submissionKey = createSubmissionKey(); }
     setBusy(true); aiEpoch++;
     try { const result = await config.onSubmit(values, submissionKey); finish(result); }
     catch (err) { showError(err.message || "保存失败，输入已保留。"); }
