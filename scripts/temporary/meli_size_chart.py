@@ -469,9 +469,13 @@ def chart_body(
     expected = {"SIZE", "FILTRABLE_SIZE"}
     for measurement in measurement_keys:
         measure_from_id, measure_to_id = measurement_field_ids(measure_type, measurement)
-        expected.add(measure_from_id)
-        if measure_to_id in fields and tagged(fields[measure_to_id], "required"):
-            expected.add(measure_to_id)
+        # The platform may expose a supported measurement as optional.  For
+        # example, current MLC-PANTIES requires hip-from but exposes waist and
+        # both upper bounds as optional.  Validate the actual required schema,
+        # then let build_chart_rows include any supplied optional fields.
+        for field_id in (measure_from_id, measure_to_id):
+            if field_id in fields and tagged(fields[field_id], "required"):
+                expected.add(field_id)
     if required != expected:
         raise RuntimeError(f"官方尺码行必填列已变化：{', '.join(sorted(required))}")
     chart_domain = domain.removeprefix(site + "-")
