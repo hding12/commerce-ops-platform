@@ -88,6 +88,9 @@ export const AI_STATES = Object.freeze({
   cancelled: "已取消",
 });
 export const AI_ERROR_ZH = Object.freeze({
+  invalid_type: "模型返回内容存在字段类型错误，输入已保留。可补充说明后重新生成。",
+  proposal_mapping_failed: "模型内容未通过商品结构或图片分配校验，输入已保留。请检查变体与图片说明后重新生成。",
+  provider_transport_error: "模型服务连接失败，输入已保留，请稍后重试。",
   provider_http_400: "模型请求参数不被服务端接受（HTTP 400），请检查模型配置后重试。",
   provider_http_401: "模型服务凭证被拒绝（HTTP 401），请联系管理员检查凭证。",
   provider_http_402: "模型服务额度不足，或声明的最大输出 Token 超出当前额度可承担范围（HTTP 402）。",
@@ -264,8 +267,32 @@ export function aiStatusZh(status) {
     : "进行中";
 }
 
+const AI_FIELD_LABELS = Object.freeze({
+  name_es:"名称", product_key_candidate:"商品标识候选", initial_hero_version_name:"首版主图名称",
+  product_type_candidate:"品类候选", product_type_candidate_label_es:"品类名称", product_type_confidence:"品类可信度", product_type_reason:"品类依据",
+  styles:"款式", variants:"变体", product_fields:"商品属性", fields:"属性", field_key:"属性标识", value:"属性值",
+  style_id:"款式标识", variant_id:"变体标识", review_name:"变体名称", color:"颜色", size:"尺码",
+  label_zh:"中文标签", explanation_zh:"说明", confidence:"可信度", evidence:"依据", evidence_type:"依据类型", source_id:"依据来源", summary_zh:"依据说明",
+  hero_media_ids:"主图分配", detail_media_ids:"详情图分配", unused_media_ids:"未采用图片", warning_codes:"警告标识",
+});
+function aiFieldIssue(code, prefix) {
+  if(typeof code!=="string" || code.length>200 || !code.startsWith(prefix+".")) return null;
+  const [reason,...parts]=code.slice(prefix.length+1).split(".");
+  if(!parts.length || parts.some(p=>!Object.hasOwn(AI_FIELD_LABELS,p) && !/^[0-9]+$/.test(p))) return null;
+  const label=parts.map(p=>Object.hasOwn(AI_FIELD_LABELS,p)?AI_FIELD_LABELS[p]:`第${Number(p)+1}项`).join(" · ");
+  return {reason,label};
+}
+export function aiNormalizationMessage(warnings) {
+  const issues=(Array.isArray(warnings)?warnings:[]).map(c=>aiFieldIssue(c,"field_warning")).filter(Boolean);
+  const changed=[...new Set(issues.filter(i=>["normalized_default","normalized_candidate"].includes(i.reason)).map(i=>i.label))];
+  const optional=issues.some(i=>i.reason==="normalized_optional_empty");
+  return [changed.length?`系统已补齐${changed.join("、")}，请在审核稿中核对。`:"",optional?"可选空字段已按未填写处理。":""].filter(Boolean).join(" ");
+}
 export function aiFailureMessage(errors) {
   const codes = Array.isArray(errors) ? errors : [];
+  const reasons={invalid_type:"类型不符合要求",missing_required_field:"必填项缺失",invalid_enum:"不在允许值范围",required:"必填项缺失",invalid_value:"值不符合要求"};
+  const details=[...new Set(codes.map(c=>aiFieldIssue(c,"field_error")).filter(Boolean).map(i=>`${i.label}：${reasons[i.reason] || "不符合字段规则"}`))];
+  if(details.length) return `模型返回内容未通过校验：${details.slice(0,3).join("；")}${details.length>3?`；另有 ${details.length-3} 项`:""}。输入已保留，可补充说明后重新生成。`;
   for (const code of codes) {
     if (typeof code === "string" && Object.prototype.hasOwnProperty.call(AI_ERROR_ZH, code)) {
       return AI_ERROR_ZH[code];
@@ -1874,7 +1901,7 @@ function initSessionPage() {
     }
 
     const msg =
-      rawStatus === "success" ? "审核稿已生成，可到各步审核并修正；可再次生成覆盖。" :
+      rawStatus === "success" ? "审核稿已生成，可到各步审核并修正；可再次生成覆盖。" + aiNormalizationMessage(ai.warnings) :
       rawStatus === "failed" ? aiFailureMessage(ai.errors) :
       rawStatus === "cancelled" ? "生成已取消，可重新生成。" :
       running ? "正在分析中：期间结构 / 内容编辑已锁定，可点击「取消生成」。" :

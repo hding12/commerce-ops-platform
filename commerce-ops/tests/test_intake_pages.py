@@ -715,7 +715,7 @@ def test_intake_js_upload_issue_and_ai_zh_maps(tmp_path: Path) -> None:
     assert "HTTP 422" in facts["aiFailureParams"] and "参数" in facts["aiFailureParams"]
     assert "HTTP 429" in facts["aiFailureRateLimit"] and "频繁" in facts["aiFailureRateLimit"]
     assert "HTTP 418" in facts["aiFailureUnknownStatus"]
-    assert facts["aiFailureGeneric"].startswith("上一次生成失败")
+    assert "模型服务连接失败" in facts["aiFailureGeneric"]
 
 
 def test_intake_js_create_outcomes_by_file_ref_order(tmp_path: Path) -> None:
@@ -1132,3 +1132,24 @@ def test_intake_js_dimension_object_current_null_preserved(tmp_path: Path) -> No
     assert c["ed"] == {"code": "", "labelEs": "", "notApplicable": True}
     # 审计来源仍保留 VLM 原建议（对象存在语义未被清空逻辑吞掉）
     assert "VLM 原建议：Negro (black)" in c["audit"]
+
+
+def test_normalization_notices_and_safe_field_errors(tmp_path: Path):
+    node=shutil.which('node')
+    if not node: pytest.skip('Node unavailable')
+    (tmp_path/'intake.mjs').write_bytes(_INT_AKE_JS.read_bytes())
+    driver=tmp_path/'normalization.mjs'
+    driver.write_text('''import assert from 'node:assert/strict';
+import {aiFailureMessage,aiNormalizationMessage} from './intake.mjs';
+const msg=aiFailureMessage(['invalid_type','field_error.invalid_type.styles.0.variants.2.review_name']);
+assert(msg.includes('款式 · 第1项 · 变体 · 第3项 · 变体名称：类型不符合要求'));
+assert(!aiFailureMessage(['field_error.invalid_type.secret_token']).includes('secret_token'));
+assert(aiFailureMessage(['provider_http_429']).includes('HTTP 429'));
+assert(aiFailureMessage(['invalid_type']).includes('字段类型错误'));
+const notice=aiNormalizationMessage(['normalized_default','field_warning.normalized_default.initial_hero_version_name','field_warning.normalized_candidate.product_key_candidate','field_warning.normalized_optional_empty.product_type_confidence']);
+assert(notice.includes('首版主图名称') && notice.includes('商品标识候选') && notice.includes('可选空字段'));
+assert.equal(aiNormalizationMessage(['field_warning.normalized_default.secret_token']), '');
+assert.equal(aiNormalizationMessage([]),'');
+''')
+    result=subprocess.run([node,str(driver)],capture_output=True,text=True)
+    assert result.returncode==0,result.stderr
