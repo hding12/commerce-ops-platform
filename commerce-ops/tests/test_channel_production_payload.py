@@ -700,6 +700,63 @@ def test_variation_attributes_empty_dimensions_fail_closed() -> None:
     assert fake.calls == 1
 
 
+def test_size_grid_rows_are_structural_variation_attributes() -> None:
+    """Rows remain per-SKU structural attributes and never become dimensions."""
+    plan = make_mercado_plan(
+        "sku-s",
+        "sku-m",
+        content=make_content(
+            attributes={
+                "BRAND": "Generica",
+                "MODEL": "Camisola",
+                "SIZE_GRID_ID": "8174398",
+            },
+            variation_attributes={
+                "sku-s": {"COLOR": "Negro", "SIZE": "S", "SIZE_GRID_ROW_ID": "8174398:1"},
+                "sku-m": {"COLOR": "Negro", "SIZE": "M", "SIZE_GRID_ROW_ID": "8174398:2"},
+            },
+        ),
+    )
+    composer, fake = composer_with(ready_status(plan, mercado_mapping(plan)))
+    result = composer.compose(plan)
+    (item,) = result.items
+    variations = list(item.document["variations"])
+    assert [as_json(v["attribute_combinations"]) for v in variations] == [
+        [
+            {"id": "COLOR", "value_name": "Negro"},
+            {"id": "SIZE", "value_name": "S"},
+        ],
+        [
+            {"id": "COLOR", "value_name": "Negro"},
+            {"id": "SIZE", "value_name": "M"},
+        ],
+    ]
+    assert [as_json(v["attributes"]) for v in variations] == [
+        [{"id": "SIZE_GRID_ROW_ID", "value_name": "8174398:1"}],
+        [{"id": "SIZE_GRID_ROW_ID", "value_name": "8174398:2"}],
+    ]
+    assert fake.calls == 1
+
+
+def test_size_grid_row_from_another_grid_fails_closed() -> None:
+    plan = make_mercado_plan(
+        "sku-s",
+        "sku-m",
+        content=make_content(
+            attributes={"SIZE_GRID_ID": "8174398"},
+            variation_attributes={
+                "sku-s": {"COLOR": "Negro", "SIZE": "S", "SIZE_GRID_ROW_ID": "8174398:1"},
+                "sku-m": {"COLOR": "Negro", "SIZE": "M", "SIZE_GRID_ROW_ID": "9999999:2"},
+            },
+        ),
+    )
+    composer, fake = composer_with(ready_status(plan, mercado_mapping(plan)))
+    with pytest.raises(InvalidStateError) as exc:
+        composer.compose(plan)
+    assert reason_of(exc.value) == "size_grid_row_invalid"
+    assert fake.calls == 1
+
+
 # ---------------------------------------------------------------------------
 # 7. compose 无副作用 / 错误稳定
 # ---------------------------------------------------------------------------

@@ -363,10 +363,12 @@ class ProductionPlanPayloadComposer:
         inject_model = (not has_model) and mode == MODEL_MODE_AUTO
         if plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
             combos = self._combos_from_plan_variation_attributes(plan)
+            size_grid_rows = self._size_grid_rows_from_plan_variation_attributes(plan)
             document = compose_mercado_publish_document(
                 plan=plan,
                 picture_mapping=mapping,
                 variation_combinations=combos,
+                variation_size_grid_rows=size_grid_rows,
             )
             if inject_model:
                 document = _with_mercado_model(document, model_value=plan.product_key)
@@ -420,6 +422,10 @@ class ProductionPlanPayloadComposer:
                 continue
             values: list[MercadoCombinationValue] = []
             for attribute_id, value in per_sku.items():
+                # SIZE_GRID_ROW_ID is a structural value on the variation, not
+                # a Mercado combination dimension (COLOR/SIZE/etc.).
+                if attribute_id == "SIZE_GRID_ROW_ID":
+                    continue
                 values.append(
                     MercadoCombinationValue(attribute_id=attribute_id, value_name=value)
                 )
@@ -427,6 +433,19 @@ class ProductionPlanPayloadComposer:
                 sorted(values, key=lambda item: item.attribute_id)
             )
         return combos
+
+    def _size_grid_rows_from_plan_variation_attributes(
+        self,
+        plan: ListingPlan,
+    ) -> dict[str, str]:
+        """Extract explicit official size-grid row IDs for variation attributes."""
+        rows: dict[str, str] = {}
+        for member in plan.members:
+            per_sku = plan.content.variation_attributes.get(member.internal_sku, {})
+            row_id = per_sku.get("SIZE_GRID_ROW_ID")
+            if row_id is not None:
+                rows[member.internal_sku] = row_id
+        return rows
 
     # ------------------------------------------------------------ Paris
 

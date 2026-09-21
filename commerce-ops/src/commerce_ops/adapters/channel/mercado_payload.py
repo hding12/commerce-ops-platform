@@ -287,6 +287,79 @@ def _normalize_variation_combinations(
     return result
 
 
+def _normalize_variation_size_grid_rows(
+    plan: ListingPlan,
+    rows: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Validate explicit per-variation size-grid rows without deriving values."""
+    if rows is None:
+        return {}
+    if not isinstance(rows, Mapping):
+        raise _invalid(
+            "variation_size_grid_rows",
+            "size_grid_rows_invalid_value",
+            "variation_size_grid_rows must be a mapping by internal_sku",
+        )
+    plan_skus = {member.internal_sku for member in plan.members}
+    result: dict[str, str] = {}
+    for raw_sku, raw_row in rows.items():
+        sku = _clean_identity_token(raw_sku, field="variation_size_grid_rows")
+        if sku not in plan_skus:
+            raise _invalid_state(
+                "variation_size_grid_rows",
+                "size_grid_rows_unknown_sku",
+                "variation size-grid rows reference a sku outside the plan members",
+            )
+        if not isinstance(raw_row, str) or not raw_row.strip():
+            raise _invalid(
+                "variation_size_grid_rows",
+                "size_grid_row_invalid",
+                "variation size-grid rows must carry non-empty row IDs",
+            )
+        row_id = raw_row.strip()
+        if _ROW_ID_RE.fullmatch(row_id) is None:
+            raise _invalid_state(
+                "variation_size_grid_rows",
+                "size_grid_row_invalid",
+                "SIZE_GRID_ROW_ID must be '<grid_id>:<row>'",
+            )
+        result[sku] = row_id
+    unknown = set(result) - plan_skus
+    if unknown:
+        raise _invalid_state(
+            "variation_size_grid_rows",
+            "size_grid_rows_unknown_sku",
+            "variation size-grid rows reference a sku outside the plan members",
+        )
+    if result and set(result) != plan_skus:
+        raise _invalid_state(
+            "variation_size_grid_rows",
+            "size_grid_rows_missing_sku",
+            "every plan member requires an explicit size-grid row",
+        )
+    grid_id = next(
+        (
+            entry.get("value_name")
+            for entry in _attribute_entries(plan.content.attributes)
+            if entry.get("id") == _SIZE_GRID_ID_ATTRIBUTE_ID
+        ),
+        None,
+    )
+    if result and (grid_id is None or _GRID_ID_RE.fullmatch(grid_id) is None):
+        raise _invalid_state(
+            "variation_size_grid_rows",
+            "size_grid_row_invalid",
+            "variation SIZE_GRID_ROW_ID requires an official item SIZE_GRID_ID",
+        )
+    if grid_id is not None and any(not row.startswith(grid_id + ":") for row in result.values()):
+        raise _invalid_state(
+            "variation_size_grid_rows",
+            "size_grid_row_invalid",
+            "variation SIZE_GRID_ROW_ID must reference the item size grid",
+        )
+    return result
+
+
 def _member_by_sku(plan: ListingPlan, internal_sku: str) -> PlanMember | None:
     for member in plan.members:
         if member.internal_sku == internal_sku:
@@ -632,6 +705,7 @@ def _compose_mercado_document_core(
     plan: ListingPlan,
     picture_mapping: ExternalPictureMapping,
     variation_combinations: Mapping[str, Sequence[MercadoCombinationValue]] | None,
+    variation_size_grid_rows: Mapping[str, str] | None,
     internal_sku: str | None,
     status_gate: Any,
 ) -> dict[str, Any]:
@@ -712,7 +786,8 @@ def _compose_mercado_document_core(
                 "variation listings require explicit combination values for every member",
             )
         combinations = _normalize_variation_combinations(plan, variation_combinations)
-        document = _compose_variation_item(plan, picture_mapping, combinations)
+        size_grid_rows = _normalize_variation_size_grid_rows(plan, variation_size_grid_rows)
+        document = _compose_variation_item(plan, picture_mapping, combinations, size_grid_rows)
     elif plan.listing_mode is ListingMode.ONE_LISTING_PER_SKU:
         if variation_combinations is not None:
             raise _invalid_state(
@@ -760,6 +835,7 @@ def compose_mercado_publish_document(
     plan: ListingPlan,
     picture_mapping: ExternalPictureMapping,
     variation_combinations: Mapping[str, Sequence[MercadoCombinationValue]] | None = None,
+    variation_size_grid_rows: Mapping[str, str] | None = None,
     internal_sku: str | None = None,
 ) -> dict[str, Any]:
     """document 级纯入口：从**已确认或确认前已校验 DRAFT** 计划确定性编译文档。
@@ -774,6 +850,7 @@ def compose_mercado_publish_document(
         plan=plan,
         picture_mapping=picture_mapping,
         variation_combinations=variation_combinations,
+        variation_size_grid_rows=variation_size_grid_rows,
         internal_sku=internal_sku,
         status_gate=_require_document_status,
     )
@@ -784,6 +861,7 @@ def compose_mercado_publish_payload(
     plan: ListingPlan,
     picture_mapping: ExternalPictureMapping,
     variation_combinations: Mapping[str, Sequence[MercadoCombinationValue]] | None = None,
+    variation_size_grid_rows: Mapping[str, str] | None = None,
     internal_sku: str | None = None,
     frozen_at: datetime | None = None,
 ) -> FrozenPayload:
@@ -817,6 +895,7 @@ def compose_mercado_publish_payload(
         plan=plan,
         picture_mapping=picture_mapping,
         variation_combinations=variation_combinations,
+        variation_size_grid_rows=variation_size_grid_rows,
         internal_sku=internal_sku,
         status_gate=_require_confirmed_status,
     )
@@ -856,6 +935,7 @@ def _compose_variation_item(
     plan: ListingPlan,
     picture_mapping: ExternalPictureMapping,
     combinations: Mapping[str, tuple[MercadoCombinationValue, ...]],
+    size_grid_rows: Mapping[str, str],
 ) -> dict[str, Any]:
     """multi-variation：一个 item 承载计划全部 member（顺序 = plan.members）。"""
     attributes = _attribute_entries(plan.content.attributes)
@@ -865,17 +945,21 @@ def _compose_variation_item(
     for member in plan.members:
         pictures = _pictures_for_sku(picture_mapping, member.internal_sku)
         item_pictures.append({"id": pictures[0]})  # hero 代表图回退
-        variations.append(
-            {
-                "attribute_combinations": [
-                    {"id": combo.attribute_id, "value_name": combo.value_name}
-                    for combo in combinations[member.internal_sku]
-                ],
-                "price": member.price_clp,
-                "available_quantity": member.publish_quantity,
-                "picture_ids": list(pictures),
-            }
-        )
+        variation: dict[str, Any] = {
+            "attribute_combinations": [
+                {"id": combo.attribute_id, "value_name": combo.value_name}
+                for combo in combinations[member.internal_sku]
+            ],
+            "price": member.price_clp,
+            "available_quantity": member.publish_quantity,
+            "picture_ids": list(pictures),
+        }
+        row_id = size_grid_rows.get(member.internal_sku)
+        if row_id is not None:
+            variation["attributes"] = [
+                {"id": _SIZE_GRID_ROW_ID_ATTRIBUTE_ID, "value_name": row_id}
+            ]
+        variations.append(variation)
     return {
         "category_id": plan.content.category_id,
         "title": plan.content.title,
