@@ -400,6 +400,7 @@ def test_plan_wizard_variation_block_dom_contract() -> None:
     for needle in ("作为变体维度", "变体属性（每 SKU 值）", "allow_variations",
                    "variation_attributes", "不自动选择维度", "不自动代填",
                    "每个维度每个 SKU 均必填", "只能选择官方西语值",
+                   "尺码表行 ID", "SIZE_GRID_ROW_ID", "data-size-grid-row-sku",
                    "该草稿/计划的组合方式已锁定"):
         assert needle in js, f"channel.js 缺少中文文案/标识：{needle}"
     css = _CSS_PATH.read_text(encoding="utf-8")
@@ -805,6 +806,8 @@ const varSchema = [
   { attribute_id: "COLOR", required: true, allow_variations: true, domain: ["rojo", "azul"] },
   { attribute_id: "TALLA", required: true, allow_variations: true, domain: ["S", "M"] },
   { attribute_id: "MARCA", required: false, allow_variations: false, domain: null },
+  { attribute_id: "SIZE_GRID_ROW_ID", read_only: true, allow_variations: false, domain: null },
+  { attribute_id: "LOCKED", read_only: true, allow_variations: false, domain: null },
 ];
 const twoMembers = [
   { internal_sku: "SKU-1", variant_key: "azul", price_clp: "12990", publish_quantity: "2", units_per_sale: "3" },
@@ -820,6 +823,16 @@ const varGoodDraft = Object.assign({}, goodDraft, {
   }),
 });
 const varBody = m.planDraftBody(varGoodDraft);
+const userProductGridBody = m.planDraftBody(Object.assign({}, varGoodDraft, {
+  publishing_model: "user_product",
+  listing_mode: "one_listing_per_sku",
+  content: Object.assign({}, varGoodDraft.content, {
+    variation_attributes: {
+      "SKU-1": { SIZE_GRID_ROW_ID: "8174398:1" },
+      "SKU-2": { SIZE_GRID_ROW_ID: "8174398:1" },
+    },
+  }),
+}));
 const varContentPatch = (variation_attributes) => m.planDraftBody(Object.assign({}, varGoodDraft, {
   content: Object.assign({}, varGoodDraft.content, { variation_attributes }),
 }));
@@ -832,7 +845,17 @@ out.variation = {
     freeEmptyDomain: m.variationValueKind({ attribute_id: "X", domain: [] }),
   },
   dimsUnion: m.variationDimsUnion({ "SKU-2": { TALLA: "S", COLOR: "azul" } }, ["SKU-1", "SKU-2"]).join(","),
+  dimsWithoutGridRow: m.variationDimsUnion({ "SKU-1": { SIZE_GRID_ROW_ID: "8174398:1", TALLA: "M" } }, ["SKU-1"]).join(","),
   attrsOf: m.variationAttrsOf({ "SKU-1": { COLOR: "" }, "SKU-2": { TALLA: "S", COLOR: 5 }, "bad key": { X: "1" } }),
+  writableGridRow: m.writableVariationAttributes({ SIZE_GRID_ROW_ID: "8174398:1", LOCKED: "x", COLOR: "rojo" }, varSchema),
+  gridRowIssues: {
+    valid: m.sizeGridRowIssue("8174398", "8174398:1"),
+    missing: m.sizeGridRowIssue("8174398", ""),
+    format: m.sizeGridRowIssue("8174398", "8174398"),
+    mismatch: m.sizeGridRowIssue("8174398", "999:1"),
+    noGrid: m.sizeGridRowIssue("", ""),
+  },
+  userProductGrid: JSON.stringify(userProductGridBody.content.variation_attributes),
   skuText: m.skuVariationText(varBody.content.variation_attributes, "SKU-1"),
   values: JSON.stringify(varBody.content.variation_attributes),
   empty: JSON.stringify(m.planDraftBody(goodDraft).content.variation_attributes),
@@ -1348,6 +1371,14 @@ def test_js_variation_attributes_pure_facts(facts: dict[str, Any]) -> None:
                             "none": "free", "freeEmptyDomain": "free"}
     # 恢复草稿：按成员顺序并集确定维度（不产生新值）
     assert var["dimsUnion"] == "TALLA,COLOR"
+    assert var["dimsWithoutGridRow"] == "TALLA"
+    assert var["writableGridRow"] == {
+        "SIZE_GRID_ROW_ID": "8174398:1", "COLOR": "rojo",
+    }
+    assert var["gridRowIssues"] == {
+        "valid": None, "missing": "missing", "format": "format",
+        "mismatch": "mismatch", "noGrid": None,
+    }
     # 防御性归一：空值/非字符串/坏 SKU 丢弃
     assert var["attrsOf"] == {"SKU-2": {"TALLA": "S"}}
     assert var["skuText"] == "COLOR=rojo、TALLA=M"
@@ -1359,6 +1390,10 @@ def test_js_variation_attributes_pure_facts(facts: dict[str, Any]) -> None:
     # 无变体值/每 SKU 独立模式 → 空映射（内容模型向后兼容第六键）
     assert var["empty"] == "{}"
     assert var["perSku"] == "{}"
+    assert json.loads(var["userProductGrid"]) == {
+        "SKU-1": {"SIZE_GRID_ROW_ID": "8174398:1"},
+        "SKU-2": {"SIZE_GRID_ROW_ID": "8174398:1"},
+    }
     # 复查摘要：只在 one_listing_with_variations 且存在值时输出每 SKU 变体行
     assert var["review"] == [{"label": "变体属性（SKU-1）", "value": "COLOR=rojo"}]
     assert var["reviewPerSku"] == []
