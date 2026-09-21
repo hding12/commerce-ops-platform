@@ -59,6 +59,8 @@ infrastructure / web / worker / SQLite / 渠道实现，不读取环境变量与
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -75,6 +77,7 @@ from commerce_ops.application.contracts import (
 )
 
 from . import review
+from .codec import canonical_object_text
 from .contracts import (
     ControlledValue,
     IntakeSession,
@@ -159,6 +162,8 @@ class ReviewAction(StrEnum):
     # Product Type 切换 / 校验刷新
     SWITCH_PRODUCT_TYPE = "switch_product_type"
     REFRESH_VALIDATION = "refresh_validation"
+    RECOVER_PROPOSAL = "recover_proposal"
+    CREATE_MANUAL_PROPOSAL = "create_manual_proposal"
 
 
 def _coerce_action(value: object) -> ReviewAction:
@@ -259,6 +264,16 @@ _ACTION_SPECS: Mapping[ReviewAction, Mapping[str, tuple[bool, str]]] = {
         "errors": (False, _STR_LIST),
         "warnings": (False, _STR_LIST),
     },
+    ReviewAction.RECOVER_PROPOSAL: {},
+    # adapter_version 由 Web/组合层从服务端 Registry 补齐；浏览器不得提交。
+    ReviewAction.CREATE_MANUAL_PROPOSAL: {
+        "name_es": (True, _STR),
+        "product_key_candidate": (True, _STR),
+        "style_name": (True, _STR),
+        "variant_name": (True, _STR),
+        "product_type_key": (True, _STR),
+        "adapter_version": (True, _STR),
+    },
 }
 
 
@@ -340,6 +355,56 @@ def _parse_params(action: ReviewAction, params: Mapping[str, object]) -> dict[st
         else:  # _STR_LIST
             cleaned[name] = _require_str_list(value, name)
     return cleaned
+
+
+def _coerce_manual_text_field(
+    session: IntakeSession,
+    params: dict[str, object],
+    product_types: object,
+) -> dict[str, object]:
+    """把人工文本编辑器的窄 wrapper 转成 canonical TEXT FieldValue。
+
+    仅允许 Definition 声明为 TEXT 的字段；其它类型保持原值交给既有严格
+    校验，不猜测枚举/数值/测量单位。已是 canonical JSON 的 AI 编辑原样通过。
+    """
+    raw_value = params.get("value_json")
+    if not isinstance(raw_value, str) or product_types is None or session.proposal is None:
+        return params
+    try:
+        value = json.loads(raw_value)
+    except (TypeError, ValueError):
+        return params
+    if not isinstance(value, dict) or set(value) not in ({"manual_text"}, {"es"}):
+        return params
+    text = value.get("manual_text", value.get("es"))
+    if not isinstance(text, str):
+        raise _invalid("value_json", _REASON_INVALID_TYPE, "manual text must be a string")
+    try:
+        definition = product_types.require(
+            session.proposal.product_type_key, session.proposal.adapter_version
+        )
+    except Exception:
+        return params
+    field_key = params.get("field_key")
+    scope = params.get("scope")
+    if not isinstance(field_key, str) or not isinstance(scope, str):
+        return params
+    if not any(
+        field.field_key == field_key
+        and any(policy.scope.value == scope for policy in field.scope_policies)
+        for field in getattr(definition, "fields", ())
+    ):
+        return params
+    field_definition = next(
+        field for field in definition.fields if field.field_key == field_key
+    )
+    if getattr(field_definition.field_type, "value", None) != "text":
+        return params
+    updated = dict(params)
+    updated["value_json"] = canonical_object_text(
+        {"state": "value", "value": {"locale": "es-CL", "value": text}}
+    )
+    return updated
 
 
 # ---------------------------------------------------------------------------
@@ -460,11 +525,19 @@ class IntakeReviewService:
     供调用方编码 / 渲染更新后的审核稿。
     """
 
-    __slots__ = ("_sessions",)
+    __slots__ = ("_sessions", "_product_types", "_type_resolver")
 
-    def __init__(self, *, sessions: IntakeSessionRepository) -> None:
+    def __init__(
+        self,
+        *,
+        sessions: IntakeSessionRepository,
+        product_types: object = None,
+        type_resolver: object = None,
+    ) -> None:
         _require_dependency(sessions, IntakeSessionRepository, "sessions")
         self._sessions = sessions
+        self._product_types = product_types
+        self._type_resolver = type_resolver if type_resolver is not None else product_types
 
     def execute(self, command: ReviewCommand) -> IntakeSession:
         if not isinstance(command, ReviewCommand):
@@ -480,13 +553,42 @@ class IntakeReviewService:
                 details={"field": "session_id", "reason": _REASON_SESSION_NOT_FOUND},
             )
         self._require_version(session, command.expected_version)
+        if command.action is ReviewAction.EDIT_FIELD:
+            cleaned = _coerce_manual_text_field(session, cleaned, self._product_types)
 
         transition = _TRANSITIONS.get(command.action)
-        if transition is None:  # pragma: no cover - ReviewAction 与白名单表须同步
+        if transition is None and command.action not in (
+            ReviewAction.RECOVER_PROPOSAL,
+            ReviewAction.CREATE_MANUAL_PROPOSAL,
+        ):  # pragma: no cover - ReviewAction 与白名单表须同步
             raise _invalid("action", _REASON_UNKNOWN_ACTION, "unknown review action")
 
-        # 调用唯一白名单过渡函数（纯状态机；任何失败在此抛出 → 零保存）。
-        updated = transition(session, **cleaned)
+        # 人工接管动作需要组合层注入的 Registry，但仍经过同一白名单、单次
+        # CAS 与状态机；浏览器提交的 params 不含 adapter_version/run id。
+        if command.action in (ReviewAction.RECOVER_PROPOSAL, ReviewAction.CREATE_MANUAL_PROPOSAL):
+            if self._product_types is None:
+                raise InvalidArgumentError(
+                    "manual proposal actions require a product type registry",
+                    details={"field": "product_types", "reason": _REASON_REQUEST_INVALID},
+                )
+            manual_id = _manual_run_id(session.session_id, command.context)
+            if command.action is ReviewAction.RECOVER_PROPOSAL:
+                updated = review.recover_manual_proposal(
+                    session,
+                    manual_run_id=manual_id,
+                    product_types=self._product_types,
+                    type_resolver=self._type_resolver,
+                )
+            else:
+                updated = review.create_manual_proposal(
+                    session,
+                    manual_run_id=manual_id,
+                    product_types=self._product_types,
+                    **cleaned,
+                )
+        else:
+            # 调用唯一白名单过渡函数（纯状态机；任何失败在此抛出 → 零保存）。
+            updated = transition(session, **cleaned)
 
         # 恰好一次线性化 CAS；冲突（并发版本漂移）原样抛回，不覆盖并发状态。
         self._sessions.save(updated, expected_version=session.version)
@@ -509,3 +611,12 @@ class IntakeReviewService:
                 "the intake session version drifted from the expected version",
                 details={"reason": _REASON_VERSION_MISMATCH},
             )
+
+
+def _manual_run_id(session_id: str, context: ExecutionContext) -> str:
+    """从现有幂等身份确定性派生人工 Proposal 审计 ID。"""
+    idem = context.idempotency_key or ""
+    digest = hashlib.sha256(
+        f"commerce-ops/v2/intake/manual/{session_id}\x1f{idem}".encode("utf-8")
+    ).hexdigest()
+    return f"manual-{digest}"

@@ -546,6 +546,9 @@ class AiRunAuditStatus(StrEnum):
     SUCCESS = "success"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    # 人工接管生成的 Proposal 来源。此状态不代表模型成功，且 profile 摘要
+    # 必须明确标记为 manual；失败/取消的原始 AI 审计仍由 Session 保留。
+    MANUAL = "manual"
 
 
 _RUNNABLE_RESUME_STATUSES = frozenset(
@@ -1341,11 +1344,15 @@ class IntakeSession:
                 _fail("status", "invalid_status_invariants", "proposal audit requires a proposal")
         else:
             pa = proposal_ai_run_audit
-            if pa is None or pa.status is not AiRunAuditStatus.SUCCESS or pa.run_id != proposal.ai_run_id:
+            if (
+                pa is None
+                or pa.status not in (AiRunAuditStatus.SUCCESS, AiRunAuditStatus.MANUAL)
+                or pa.run_id != proposal.ai_run_id
+            ):
                 _fail(
                     "status",
                     "invalid_status_invariants",
-                    "the proposal must carry the matching SUCCESS audit of its source ai run",
+                    "the proposal must carry the matching SUCCESS or MANUAL audit of its source run",
                 )
         if status is IntakeSessionStatus.DRAFT:
             if proposal is not None:
@@ -1408,7 +1415,7 @@ class IntakeSession:
                 _fail(
                     "status",
                     "invalid_status_invariants",
-                    "applied must keep only the SUCCESS audit of the final applied ai run",
+                    "applied must keep only the SUCCESS or MANUAL audit of the final applied run",
                 )
 
     def __repr__(self) -> str:
