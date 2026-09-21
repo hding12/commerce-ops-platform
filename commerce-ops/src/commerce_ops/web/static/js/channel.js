@@ -3153,21 +3153,46 @@ async function initPlanPage() {
   async function openSizeExpansion() {
     if (!caps.canWrite || state.inFlight || state.confirmed || !state.targetProductKey) return;
     syncSelectionsFromContent();
+    const productKey = state.targetProductKey;
+    const pendingKey = `commerce:size-variants:${state.targetAccountKey}:${productKey}`;
+    let pending = null;
+    try { pending = JSON.parse(sessionStorage.getItem(pendingKey) || "null"); } catch { /* invalid local state */ }
+    if (pending && (!isOpaqueToken(pending.key) || !pending.body || !Array.isArray(pending.body.source_variant_ids) || !Array.isArray(pending.body.sizes))) pending = null;
     const selected = new Set(state.selected.map(item => item.internal_sku));
-    const sources = state.options.filter(option => selected.has(option.internal_sku));
+    const sources = state.options.filter(option => pending
+      ? pending.body.source_variant_ids.includes(option.variant_id) : selected.has(option.internal_sku));
     if (!sources.length) { setNotice("请先勾选要添加尺码的变体。", "editor"); return; }
-    const productKey = state.targetProductKey, revision = state.targetRevision;
+    const sourceGroups = sources.map(option => JSON.stringify([option.style_key, option.dimensions?.color || ""]));
+    if (new Set(sourceGroups).size !== sources.length) {
+      setNotice("同一款式、颜色已有多个尺码。请每组只勾选一个来源变体，再批量添加新尺码。", "editor"); return;
+    }
+    const revision = state.targetRevision;
     const previous = state.selected.slice();
-    let submissionKey = "", submissionBody = "";
     try {
       const {openSizeVariantEditor} = await import("/static/js/size_variant_editor.js");
-      openSizeVariantEditor({sources:sources.map(option => ({...option, label:skuLabelText(option)})), previousPlan:!!state.planId,
+      openSizeVariantEditor({sources:sources.map(option => ({...option, label:skuLabelText(option)})), previousPlan:!!state.planId, initialSizes:pending?.body.sizes || [], resumePending:!!pending, inventoryUrl:`/products/${encodeURIComponent(productKey)}/inventory`,
         submit:async(body) => {
-          const encoded = JSON.stringify(body);
-          if (encoded !== submissionBody) { submissionBody = encoded; submissionKey = newOpaqueId(); }
-          return requireObject(await apiFetch(`/api/v1/products/${encodeURIComponent(productKey)}/structure/size-variants`, {
-            method:"POST", idempotency:submissionKey, body:{...body, expected_revision_id:revision, hero_version_id:state.heroRef},
-          }), "尺码 SKU");
+          pending ||= {key:newOpaqueId(), body:{...body, expected_revision_id:revision, hero_version_id:state.heroRef}};
+          try { sessionStorage.setItem(pendingKey, JSON.stringify(pending)); }
+          catch { throw new Error("浏览器无法保存重试记录，请允许本网站使用会话存储后再生成。"); }
+          try {
+            return requireObject(await apiFetch(`/api/v1/products/${encodeURIComponent(productKey)}/structure/size-variants`, {
+              method:"POST", idempotency:pending.key, body:pending.body,
+            }), "尺码 SKU");
+          } catch (err) {
+            const reasons = {
+              duplicate_identity:"这些款式、颜色和尺码已有 SKU，请选择已有组合或填写其它尺码。",
+              duplicate_variant_name:"生成的变体名称已存在，请检查来源变体和尺码。",
+              hero_coverage_missing:"所选主图版本没有覆盖来源变体，请先补齐对应主图。",
+              hero_coverage_incomplete:"尺码 SKU 已保存，主图尚未准备完成。请点击重试继续同一次操作。",
+              revision_chain_mismatch:"商品已更新，请刷新页面后重新选择来源变体。",
+              revision_conflict:"商品已更新，请刷新页面后重新选择来源变体。",
+            };
+            err.message = reasons[err.reason] || err.message;
+            err.keepRequest = !err.code || err.reason === "hero_coverage_incomplete" || err.code === "internal_error";
+            if (!err.keepRequest) { sessionStorage.removeItem(pendingKey); pending = null; }
+            throw err;
+          }
         },
         onComplete:async(result) => {
           const [ws, heroes] = await Promise.all([
@@ -3180,6 +3205,7 @@ async function initPlanPage() {
           if (!assignments.length || options.filter(option => created.has(option.internal_sku)).length !== assignments.length) {
             throw new Error("新 SKU 已保存，但列表尚未完整载入，请重试载入。");
           }
+          sessionStorage.removeItem(pendingKey);
           state.workspace = ws; state.heroes = heroes; state.options = options;
           state.targetRevision = result.revision_id; state.heroRef = result.hero_version_id || "";
           state.planId = ""; state.planView = null; state.mode = "new"; state.mediaPrep = null;
@@ -3194,7 +3220,7 @@ async function initPlanPage() {
           state.variationAttributes = {}; state.variationAttributeSources = {}; invalidateOptionalAi();
           fillText("plan-revision", state.targetRevision); paintContent();
           autoFillAttributesFromProduct(); paintCategoryAttributes($("category-attributes"));
-          history.replaceState(null, "", `/channel/plans/new?account=${encodeURIComponent(state.targetAccountKey)}&product=${encodeURIComponent(productKey)}`);
+          history.replaceState(null, "", `/channel/plans/new?channel_account_key=${encodeURIComponent(state.targetAccountKey)}&product_key=${encodeURIComponent(productKey)}`);
           setNotice(`已生成并选择 ${assignments.length} 个尺码 SKU。请核对尺码表行、价格与真实库存后发布。原计划及原 SKU 已保留。`);
         },
       });
