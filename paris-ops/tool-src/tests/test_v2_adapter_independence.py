@@ -299,7 +299,7 @@ def test_mirror_uncertain_reason_tokens_are_frozen():
 
 def test_mirror_result_dtos_frozen_public_structure():
     assert set(AccountCheckResult(ok=True, authorized=True).to_public()) == {
-        "ok", "authorized", "credential_expires_at", "message",
+        "ok", "authorized", "credential_expires_at", "message", "publishing_model",
     }
     assert set(
         ListingPublishResult(
