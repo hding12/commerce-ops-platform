@@ -3075,6 +3075,40 @@ async function initPlanPage() {
     paintProductPreview(current);
   }
 
+  function sizeSelectionKey() {
+    return `commerce:size-selection:${state.targetAccountKey}:${state.targetProductKey}`;
+  }
+
+  function rememberSizeSelection(force = false) {
+    if (state.planId || !state.targetProductKey) return;
+    try {
+      if (force || sessionStorage.getItem(sizeSelectionKey())) {
+        sessionStorage.setItem(sizeSelectionKey(), JSON.stringify({
+          revision_id: state.targetRevision, hero_version_id: state.heroRef, selected: state.selected,
+        }));
+      }
+    } catch { /* 成功结果仍保留在当前表单，用户可保存草稿。 */ }
+  }
+
+  function restoreSizeSelection(ws) {
+    if (state.planId) return;
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(sizeSelectionKey()) || "null");
+      if (!saved) return;
+      const valid = saved.revision_id === ws.revision_id && Array.isArray(saved.selected)
+        && new Set(saved.selected.map(item => item.internal_sku)).size === saved.selected.length
+        && saved.selected.every(item => state.options.some(option => option.internal_sku === item.internal_sku
+          && option.variant_id === item.variant_id));
+      if (!valid) { sessionStorage.removeItem(sizeSelectionKey()); return; }
+      state.selected = saved.selected;
+      state.targetRevision = saved.revision_id;
+      state.heroRef = saved.hero_version_id || "";
+      memberSelectionInitialized = true;
+    } catch { /* 损坏的本地草稿不覆盖服务端商品。 */ }
+  }
+
+  window.addEventListener("pagehide", () => rememberSizeSelection());
+
   async function onProductSelected(productKey) {
     if (!productKey || !state.targetAccount) return;
     const account = state.targetAccount;
@@ -3116,6 +3150,7 @@ async function initPlanPage() {
       //: 来源 Revision 锁定为全局目录的 revision_id（与计划写入合同一致）；
       //: 目录未带时回退媒体工作区活动 Revision。
       state.targetRevision = catalogItem.revision_id || ws.revision_id || "";
+      restoreSizeSelection(ws);
       state.productLoaded = true;
       fillText("plan-product-label", catalogItem.label || productKey);
       fillText("plan-revision", state.targetRevision || "—");
@@ -3217,6 +3252,7 @@ async function initPlanPage() {
                     price:old?.price || "", qty:"0", units:old?.units || "1"};
           });
           memberSelectionInitialized = true;
+          rememberSizeSelection(true);
           state.variationAttributes = {}; state.variationAttributeSources = {}; invalidateOptionalAi();
           fillText("plan-revision", state.targetRevision); paintContent();
           autoFillAttributesFromProduct(); paintCategoryAttributes($("category-attributes"));
@@ -3478,6 +3514,7 @@ async function initPlanPage() {
     state.description = ($("plan-description-input").value || "").trim() || state.description;
     // 成员集合可能已变化：同步清理不再有效的每 SKU 变体值（成员变化/收集前调用）。
     reconcileVariationState();
+    rememberSizeSelection();
     applyVariantAiSuggestions();
     // 成员集合变化会影响逐 Listing MODEL 计划提示（每 SKU 编码）；仅刷新提示文本。
     updateModeLockUI();
@@ -3908,6 +3945,7 @@ async function initPlanPage() {
     }
     // 保存成功即成为既有草稿：组合方式锁定（服务端 PATCH 亦校验，防误改后清空变体值）。
     if (plan && plan.plan_id) {
+      try { sessionStorage.removeItem(sizeSelectionKey()); } catch { /* 草稿已由服务端保存。 */ }
       state.modeValue = plan.listing_mode;
       $("plan-mode-variations").checked = state.modeValue === "one_listing_with_variations";
       $("plan-mode-per-sku").checked = state.modeValue === "one_listing_per_sku";
