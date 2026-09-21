@@ -494,6 +494,7 @@
   font-weight: 600;
   font-size: 0.9em;
 }
+.conditional-title { color: #8a5a00; }
 .attributes-optional {
   margin-top: var(--space-1);
   border: 1px solid var(--border);
@@ -597,6 +598,26 @@
   box-sizing: border-box;
   padding: 6px 8px;
 }
+.sku-group-row th {
+  padding: 8px 10px;
+  background: var(--primary-soft);
+  border-top: 1px solid var(--border);
+  text-align: left;
+}
+.sku-group-label { font-weight: 700; margin-right: 10px; }
+.sku-group-row .hint { margin-left: 8px; }
+.button-small { padding: 3px 8px; font-size: 0.8em; }
+.sku-identity { display: flex; align-items: center; gap: 8px; }
+.sku-thumb {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  object-fit: cover;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.sku-thumb-empty { display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }
 
 /* 复查/摘要中的每 SKU 变体组合文本 */
 .variation-combo {

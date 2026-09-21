@@ -79,7 +79,8 @@
  *        → {data:{"category_id":token,"retrieved_at":ISO,
  *                 "attributes":[{"attribute_id":token,"required":bool,
  *                                 "allow_variations":bool,
- *                                 "domain":[str]|null}]}}
+ *                                 "domain":[str]|null,
+ *                                 "allow_custom":bool?}]}}
  *        // allow_variations（S7-01s 官方事实）：该属性是否可作变体维度（每 SKU 值）；
  *        // 非真值属性始终按商品级属性填写（S7-01x 向导据此区分商品级/变体属性）
  *   POST /api/v1/channel/ai/suggestions {kind:"category_search_term",
@@ -799,6 +800,26 @@ export function variationValueKind(attr) {
     ? "official" : "free";
 }
 
+/** Schema 中的取值规则：官方值域不等于强制下拉。
+ * 新版渠道 Schema 可通过 allow_custom/customizable 声明允许自定义值；COLOR
+ * 保持向后兼容。未声明时默认官方枚举，避免把受限字段误放开。
+ */
+export function attributeAllowsCustom(attr) {
+  if (!attr || typeof attr !== "object") return false;
+  return attr.allow_custom === true || attr.customizable === true
+    || attributeSemantic(attr.attribute_id) === "color";
+}
+
+/** 将官方 Schema 的必填语义统一为必填、条件必填、可选。 */
+export function attributeRequirement(attr) {
+  if (!attr || typeof attr !== "object") return "optional";
+  if (attr.required === true || attr.required === "required") return "required";
+  if (attr.conditional_required === true || attr.business_conditional === true
+      || attr.required === "conditional" || attr.requirement === "conditional"
+      || attr.required_when) return "conditional";
+  return "optional";
+}
+
 /* ---------------------------------------------------------------------------
  * 渠道内容确定性预填（S7 内容预填）：商品事实 → 渠道属性
  *
@@ -968,7 +989,9 @@ export function attributeLabelText(attr) {
   const id = attr && attr.attribute_id ? String(attr.attribute_id) : "";
   if (!id) return "";
   const zh = ATTRIBUTE_SEMANTIC_ZH[attributeSemantic(id)] || "";
-  const required = attr && attr.required ? "必填" : "可选";
+  const requirement = attributeRequirement(attr);
+  const required = requirement === "required" ? "必填"
+    : requirement === "conditional" ? "条件必填" : "可选";
   return zh ? `${zh} ${id}（${required}）` : `${id}（${required}）`;
 }
 
@@ -1204,7 +1227,11 @@ export function duplicateColorSkus(rows = {}, selected = []) {
     const value = rows[item.internal_sku] && rows[item.internal_sku].COLOR;
     if (typeof value !== "string" || !value.trim()) continue;
     const normalized = value.trim().replace(/\s+/g, " ").toLowerCase();
-    const group = groups.get(normalized) || []; group.push(item.internal_sku); groups.set(normalized, group);
+    const row = rows[item.internal_sku] || {};
+    // 同色多尺码是合法的 SKU 组合；只有颜色与尺码都相同才构成重复。
+    const size = String(row.SIZE || row.TALLA || row.SIZE_GRID_ROW_ID || "").trim().toLowerCase();
+    const key = `${normalized}\u001f${size}`;
+    const group = groups.get(key) || []; group.push(item.internal_sku); groups.set(key, group);
   }
   return new Set([...groups.values()].filter((group) => group.length > 1).flat());
 }
@@ -2643,6 +2670,9 @@ export function skuOptionsOf(workspace) {
         style_name: style.name || style.style_key || "",
         style_key: style.style_key,
         dimensions: variant.dimensions || {},
+        thumbnail_sha256: variant.thumbnail_sha256
+          || (Array.isArray(variant.detail_media) && variant.detail_media[0]
+            && (variant.detail_media[0].sha256 || variant.detail_media[0].sha256_hex)) || "",
         internal_sku: variant.internal_sku,
       });
     }
@@ -3096,18 +3126,41 @@ async function initPlanPage() {
         text: "该商品没有可发布的变体/SKU（无 internal_sku 的变体不可选）。" })]));
       return;
     }
+    const groups = new Map();
     for (const option of state.options) {
+      const rawColor = option.dimensions && (option.dimensions.color || option.dimensions.COLOR);
+      const color = typeof rawColor === "string" && rawColor.trim() ? rawColor.trim() : "未分组颜色";
+      const key = color.toLocaleLowerCase();
+      const group = groups.get(key) || { label: color, items: [] };
+      group.items.push(option);
+      groups.set(key, group);
+    }
+    for (const group of groups.values()) {
+      const groupId = `sku-group-${group.label.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "default"}`;
+      body.append(el("tr", { class: "sku-group-row" }, [
+        el("th", { colspan: "4", scope: "colgroup" }, [
+          el("span", { class: "sku-group-label", text: `颜色组：${group.label}` }),
+          el("button", { type: "button", class: "button button-ghost button-small sku-group-toggle",
+            "data-sku-group": groupId, text: "全选本组" }),
+          el("span", { class: "hint muted", text: `${group.items.length} 个 SKU` }),
+        ]),
+      ]));
+      for (const option of group.items) {
       const existing = state.selected.find((s) => s.internal_sku === option.internal_sku);
       // 新建计划默认全选（可手动取消）；恢复草稿时按已存成员勾选。
       const shouldCheck = existing ? true : state.selected.length === 0;
-      const row = el("tr", { "data-sku": option.internal_sku }, [
+      const preview = option.thumbnail_sha256 && SHA256_RE.test(option.thumbnail_sha256)
+        ? el("img", { class: "sku-thumb", src: `/api/v1/products/${encodeURIComponent(state.targetProductKey || "")}/gallery/${option.thumbnail_sha256}`, alt: "" })
+        : el("span", { class: "sku-thumb sku-thumb-empty", text: "—" });
+      const row = el("tr", { "data-sku": option.internal_sku, "data-sku-group": groupId }, [
         el("td", {}, [el("input", { type: "checkbox", class: "member-check", value: option.internal_sku,
           checked: shouldCheck, "data-variant": option.variant_key, "aria-label": `选择 ${option.internal_sku}` })]),
-        el("td", { text: option.variant_key }),
+        el("td", { class: "sku-identity" }, [preview, el("span", { text: option.variant_key })]),
         el("td", { class: "muted", text: skuLabelText(option) }),
         el("td", { class: "mono", text: option.internal_sku }),
       ]);
       body.append(row);
+      }
     }
   }
 
@@ -3167,7 +3220,8 @@ async function initPlanPage() {
     const dims = usesSkuAttributes()
       ? state.variationDims : [];
     return (state.categorySchema || [])
-      .filter((attr) => attr.read_only !== true && attr.required
+      .filter((attr) => attr.read_only !== true
+        && (attributeRequirement(attr) === "required" || attr.attribute_id === "SIZE_GRID_ID")
         && dims.indexOf(attr.attribute_id) === -1
         && !(state.attributes[attr.attribute_id] || "").trim())
       .map((attr) => attr.attribute_id);
@@ -4189,7 +4243,8 @@ async function initPlanPage() {
     const label = el("label", { class: "field-label", for: `attr-${id}`, text: attributeLabelText(attr) });
     const domain = variationValueKind(attr) === "official" ? attr.domain : null;
     let input;
-    if (domain && domain.length > 0 && id !== "COLOR") {
+    const custom = attributeAllowsCustom(attr);
+    if (domain && domain.length > 0 && !custom) {
       input = el("select", { id: `attr-${id}`, "data-attr": id }, [
         el("option", { value: "", text: "— 请选择 —" }),
         ...domain.map((d) => el("option", { value: d, text: d })),
@@ -4197,7 +4252,8 @@ async function initPlanPage() {
       input.value = current;
     } else {
       input = el("input", { type: "text", id: `attr-${id}`, value: current, "data-attr": id,
-        autocomplete: "off", maxlength: 2000 });
+        autocomplete: "off", maxlength: 2000,
+        ...(domain && domain.length ? { list: `attr-domain-${id}` } : {}) });
     }
     const source = el("p", { class: "attr-source" + (state.attributeSources[id] === "manual" ? " attr-source-manual" : ""),
       id: `attr-source-${id}`, text: attributeSourceText(id) });
@@ -4228,7 +4284,12 @@ async function initPlanPage() {
     input.addEventListener("input", onUserEdit);
     input.addEventListener("change", onUserEdit);
     unfilledNode.hidden = !unfilled;
-    return [label, input, source, unfilledNode];
+    const nodes = [label, input];
+    if (domain && domain.length && custom) {
+      nodes.push(el("datalist", { id: `attr-domain-${id}` }, domain.map((value) => el("option", { value }))));
+    }
+    nodes.push(source, unfilledNode);
+    return nodes;
   }
 
   //: 商品级属性区：必填优先分组，可选属性折叠（含已填值默认展开）；
@@ -4256,11 +4317,19 @@ async function initPlanPage() {
         host.append(el("p", { class: "state-line muted", text: "所选属性已全部作为变体维度（按 SKU 填写），无单独商品级属性。" }));
       } else {
         const cell = (attr) => el("div", { class: "field-group" + (optionalUnfilledReason(attr.attribute_id) ? " has-unfilled" : "") }, productInputFor(attr));
-        const required = gridAttrs.filter((attr) => attr.required);
-        const optional = gridAttrs.filter((attr) => !attr.required);
+        const required = gridAttrs.filter((attr) => attributeRequirement(attr) === "required"
+          || attr.attribute_id === "SIZE_GRID_ID");
+        const conditional = gridAttrs.filter((attr) => attributeRequirement(attr) === "conditional"
+          && required.indexOf(attr) === -1);
+        const optional = gridAttrs.filter((attr) => required.indexOf(attr) === -1
+          && conditional.indexOf(attr) === -1);
         if (required.length > 0) {
           host.append(el("p", { class: "attributes-group-title", text: "必填属性（优先填写）" }));
           host.append(el("div", { class: "attributes-grid" }, required.map(cell)));
+        }
+        if (conditional.length > 0) {
+          host.append(el("p", { class: "attributes-group-title conditional-title", text: "条件必填（满足发布条件后必须填写）" }));
+          host.append(el("div", { class: "attributes-grid" }, conditional.map(cell)));
         }
         if (optional.length > 0) {
           const details = el("details", { class: "attributes-optional" });
@@ -4538,7 +4607,7 @@ async function initPlanPage() {
     const label = `SKU ${sku} 的变体属性 ${attributeShortLabel(dim)} 值`;
     const domain = schema && variationValueKind(schema) === "official" ? schema.domain : null;
     let control;
-    if (domain && domain.length > 0 && dim !== "COLOR") {
+    if (domain && domain.length > 0 && !attributeAllowsCustom(schema)) {
       control = el("select", { "data-var-sku": sku, "data-var-attr": dim, "aria-label": label }, [
         el("option", { value: "", text: "— 请选择官方值 —" }),
         ...domain.map((d) => el("option", { value: d, text: d })),
@@ -4547,7 +4616,7 @@ async function initPlanPage() {
     } else {
       control = el("input", { type: "text", "data-var-sku": sku, "data-var-attr": dim,
         value: current, "aria-label": label, autocomplete: "off", maxlength: 2000,
-        ...(dim === "COLOR" ? { list: `variant-color-domain-${sku}` } : {}) });
+        ...(domain && domain.length ? { list: `variant-domain-${sku}-${dim}` } : {}) });
     }
     control.addEventListener("input", () => {
       const innerRow = state.variationAttributes[sku]
@@ -4565,8 +4634,8 @@ async function initPlanPage() {
       updateError();
     });
     const holder = el("div", { "data-variation-cell": sku, "data-variation-dim": dim }, [control]);
-    if (dim === "COLOR" && domain && domain.length) {
-      holder.append(el("datalist", { id: `variant-color-domain-${sku}` }, domain.map((value) => el("option", { value }))));
+    if (domain && domain.length && attributeAllowsCustom(schema)) {
+      holder.append(el("datalist", { id: `variant-domain-${sku}-${dim}` }, domain.map((value) => el("option", { value }))));
     }
     const message = el("p", { "data-variation-message": "", hidden: true });
     holder.append(message);
@@ -4910,6 +4979,20 @@ async function initPlanPage() {
         void requestOptionalAttributes();
       }
     }
+  });
+  document.addEventListener("click", (event) => {
+    const buttonNode = event.target && event.target.closest
+      ? event.target.closest(".sku-group-toggle") : null;
+    if (!buttonNode) return;
+    event.preventDefault();
+    const groupId = buttonNode.dataset.skuGroup;
+    const rows = [...document.querySelectorAll(`tr[data-sku-group="${CSS.escape(groupId || "")}"] .member-check`)]
+      .filter((node) => !node.disabled);
+    const shouldCheck = rows.some((node) => !node.checked);
+    rows.forEach((node) => { node.checked = shouldCheck; });
+    syncSelectionsFromContent();
+    if (Array.isArray(state.categorySchema) && state.categorySchema.length > 0) paintVariationPanel();
+    buttonNode.textContent = shouldCheck ? "取消本组" : "全选本组";
   });
 
   // ----- 恢复既有计划 / 新计划初始化 -----

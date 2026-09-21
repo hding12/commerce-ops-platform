@@ -837,6 +837,27 @@ const varContentPatch = (variation_attributes) => m.planDraftBody(Object.assign(
   content: Object.assign({}, varGoodDraft.content, { variation_attributes }),
 }));
 out.variation = {
+  requirements: {
+    required: m.attributeRequirement({ attribute_id: "SIZE_GRID_ID", required: true }),
+    conditional: m.attributeRequirement({ attribute_id: "BRAND", business_conditional: true }),
+    optional: m.attributeRequirement({ attribute_id: "MATERIAL" }),
+    sizeGridIdLabel: m.attributeLabelText({ attribute_id: "SIZE_GRID_ID", required: true }),
+  },
+  custom: {
+    declared: m.attributeAllowsCustom({ attribute_id: "BRAND", domain: ["x"], allow_custom: true }),
+    colorCompat: m.attributeAllowsCustom({ attribute_id: "COLOR", domain: ["rojo"] }),
+    restricted: m.attributeAllowsCustom({ attribute_id: "BRAND", domain: ["x"] }),
+  },
+  colorDuplicates: {
+    sameColorDifferentSize: [...m.duplicateColorSkus({
+      "SKU-1": { COLOR: "negro", TALLA: "S" },
+      "SKU-2": { COLOR: "negro", TALLA: "M" },
+    }, [{ internal_sku: "SKU-1" }, { internal_sku: "SKU-2" }])],
+    sameColorSameSize: [...m.duplicateColorSkus({
+      "SKU-1": { COLOR: "negro", TALLA: "S" },
+      "SKU-2": { COLOR: "negro", TALLA: "S" },
+    }, [{ internal_sku: "SKU-1" }, { internal_sku: "SKU-2" }])],
+  },
   capable: m.variationCapableAttrs(varSchema).map((a) => a.attribute_id).join(","),
   kind: {
     official: m.variationValueKind(varSchema[0]),
@@ -1371,6 +1392,12 @@ def test_js_variation_attributes_pure_facts(facts: dict[str, Any]) -> None:
     """S7-01x：官方 allow_variations 事实 → 变体维度候选；每 SKU 映射归一；
     planDraftBody 内容模型带出 variation_attributes（写请求体含第六键）。"""
     var = facts["variation"]
+    assert var["requirements"] == {
+        "required": "required", "conditional": "conditional", "optional": "optional",
+        "sizeGridIdLabel": "SIZE_GRID_ID（必填）",
+    }
+    assert var["custom"] == {"declared": True, "colorCompat": True, "restricted": False}
+    assert var["colorDuplicates"] == {"sameColorDifferentSize": [], "sameColorSameSize": ["SKU-1", "SKU-2"]}
     # 只有 allow_variations === true 才作为变体维度候选（false 属性保持商品级）
     assert var["capable"] == "COLOR,TALLA"
     # 取值纪律：官方值域存在 → official（只能选官方西语值）；无值域/空值域 → free 文本
