@@ -225,24 +225,109 @@ def chart_body(workspace, store, name, measure_type, chest_from, chest_to):
     }
 
 
-def check_same_name(workspace, store, name, attrs):
+def search_grids(workspace, store, attrs):
     seller = api(meli_get, "/users/me", workspace, store)
     result = api(meli_post, workspace, store, "/catalog/charts/search?offset=0&limit=100", {
         "domain_id": "T_SHIRTS", "site_id": SITE, "seller_id": seller["id"],
         "type": "SPECIFIC", "attributes": attrs,
     })
-    for chart in result.get("charts", []):
-        chart_id = chart.get("id") if isinstance(chart, dict) else chart
+    charts = result.get("charts") if isinstance(result, dict) else None
+    if not isinstance(charts, list):
+        raise RuntimeError("尺码表搜索响应格式无效")
+    return charts
+
+
+def camisola_grid_filters(workspace, store):
+    category_attrs = api(meli_get, f"/categories/{CATEGORY}/attributes", workspace, store)
+    _, gender = category_value(category_attrs, "GENDER", "Mujer")
+    _, brand = category_value(category_attrs, "BRAND", "Generic")
+    return [{"id": "BRAND", "values": [brand]}, {"id": "GENDER", "values": [gender]}]
+
+
+def chart_id_from_result(chart):
+    chart_id = chart.get("id") if isinstance(chart, dict) else chart
+    chart_id = str(chart_id)
+    if not chart_id.isdigit():
+        raise RuntimeError("尺码表搜索结果含无效 ID")
+    return chart_id
+
+
+def check_same_name(workspace, store, name, attrs):
+    for chart in search_grids(workspace, store, attrs):
+        chart_id = chart_id_from_result(chart)
         existing = api(meli_get, f"/catalog/charts/{chart_id}", workspace, store)
         if existing.get("names", {}).get(SITE) == name:
             raise RuntimeError(f"同名尺码表已存在：{chart_id}；请先核对，避免重复创建")
+
+
+def normalized_row_id(chart_id, raw_row_id):
+    raw_row_id = str(raw_row_id)
+    if re.fullmatch(rf"{chart_id}:[0-9]+", raw_row_id):
+        return raw_row_id
+    if raw_row_id.isdigit():
+        return f"{chart_id}:{raw_row_id}"
+    return None
+
+
+def compact_attributes(attributes):
+    result = []
+    for attribute in attributes if isinstance(attributes, list) else []:
+        if not isinstance(attribute, dict) or not isinstance(attribute.get("id"), str):
+            continue
+        values = []
+        for value in attribute.get("values", []):
+            if not isinstance(value, dict):
+                continue
+            compact = {
+                key: value[key] for key in ("id", "name", "struct")
+                if value.get(key) is not None
+            }
+            values.append(compact)
+        result.append({"id": attribute["id"], "values": values})
+    return result
+
+
+def get_grid(workspace, store, chart_id):
+    chart = api(meli_get, f"/catalog/charts/{chart_id}", workspace, store)
+    if not isinstance(chart, dict) or str(chart.get("id")) != chart_id:
+        raise RuntimeError("尺码表查询响应与请求 ID 不匹配")
+    rows = []
+    for row in chart.get("rows", []):
+        if not isinstance(row, dict):
+            continue
+        rows.append({
+            "SIZE_GRID_ROW_ID": normalized_row_id(chart_id, row.get("id")),
+            "attributes": compact_attributes(row.get("attributes")),
+        })
+    return {
+        "SIZE_GRID_ID": chart_id,
+        "name": chart.get("names", {}).get(chart.get("site_id", SITE), ""),
+        "site_id": chart.get("site_id"),
+        "domain_id": chart.get("domain_id"),
+        "type": chart.get("type"),
+        "measure_type": chart.get("measure_type"),
+        "attributes": compact_attributes(chart.get("attributes")),
+        "rows": rows,
+    }
+
+
+def list_grids(workspace, store):
+    charts = search_grids(workspace, store, camisola_grid_filters(workspace, store))
+    print(f"匹配 T_SHIRTS / Mujer / Generic 的尺码表：{len(charts)}")
+    for result in charts:
+        chart_id = chart_id_from_result(result)
+        chart = get_grid(workspace, store, chart_id)
+        print(f"  SIZE_GRID_ID={chart_id}  name={chart['name']}  measure_type={chart['measure_type']}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, default=WORKSPACE)
     parser.add_argument("--store", default=STORE)
-    parser.add_argument("--inspect-category", metavar="MLC类目ID", help="只读查询类目与尺码表必填项")
+    query = parser.add_mutually_exclusive_group()
+    query.add_argument("--inspect-category", metavar="MLC类目ID", help="只读查询类目与尺码表必填项")
+    query.add_argument("--list-grids", action="store_true", help="搜索当前账号的相关尺码表")
+    query.add_argument("--grid-id", metavar="SIZE_GRID_ID", help="按 ID 查询尺码表及行 ID")
     parser.add_argument("--template", action="append", default=[], metavar="ID=值", help="检查条件，可重复")
     parser.add_argument("--name", default="Camisola mujer talla unica")
     parser.add_argument("--measure-type", choices=["BODY_MEASURE", "CLOTHING_MEASURE"],
@@ -266,6 +351,19 @@ def main():
                    (args.chest_width_cm, args.chest_from_cm, args.chest_to_cm)) or args.apply:
                 raise RuntimeError("品类检查不能与建表参数同时使用")
             inspect_category(workspace, args.store, args.inspect_category, args.template)
+            return 0
+        if args.list_grids or args.grid_id:
+            if args.template or args.apply or any(value is not None for value in
+                                                  (args.chest_width_cm, args.chest_from_cm,
+                                                   args.chest_to_cm)):
+                raise RuntimeError("尺码表查询不能与检查模板或建表参数同时使用")
+            if args.list_grids:
+                list_grids(workspace, args.store)
+            else:
+                if not str(args.grid_id).isdigit():
+                    raise RuntimeError("SIZE_GRID_ID 必须是纯数字")
+                print(json.dumps(get_grid(workspace, args.store, str(args.grid_id)),
+                                 ensure_ascii=False, indent=2))
             return 0
         if args.template:
             raise RuntimeError("--template 仅用于 --inspect-category")
@@ -309,9 +407,8 @@ def main():
             for attr in row.get("attributes", []))]
         if len(matches) != 1:
             raise RuntimeError("已建表，但行 ID 校验失败；请人工查询该表，不要重建")
-        raw_row_id = str(matches[0].get("id", ""))
-        row_id = f"{chart_id}:{raw_row_id}" if raw_row_id.isdigit() else raw_row_id
-        if not re.fullmatch(rf"{chart_id}:[0-9]+", row_id):
+        row_id = normalized_row_id(chart_id, matches[0].get("id", ""))
+        if row_id is None:
             raise RuntimeError("已建表，但行 ID 格式无效；请人工查询该表，不要重建")
         print(f"SIZE_GRID_ROW_ID={row_id}")
         return 0
