@@ -3150,12 +3150,67 @@ async function initPlanPage() {
     paintMembersTable();
   }
 
+  async function openSizeExpansion() {
+    if (!caps.canWrite || state.inFlight || state.confirmed || !state.targetProductKey) return;
+    syncSelectionsFromContent();
+    const selected = new Set(state.selected.map(item => item.internal_sku));
+    const sources = state.options.filter(option => selected.has(option.internal_sku));
+    if (!sources.length) { setNotice("请先勾选要添加尺码的变体。", "editor"); return; }
+    const productKey = state.targetProductKey, revision = state.targetRevision;
+    const previous = state.selected.slice();
+    let submissionKey = "", submissionBody = "";
+    try {
+      const {openSizeVariantEditor} = await import("/static/js/size_variant_editor.js");
+      openSizeVariantEditor({sources:sources.map(option => ({...option, label:skuLabelText(option)})), previousPlan:!!state.planId,
+        submit:async(body) => {
+          const encoded = JSON.stringify(body);
+          if (encoded !== submissionBody) { submissionBody = encoded; submissionKey = newOpaqueId(); }
+          return requireObject(await apiFetch(`/api/v1/products/${encodeURIComponent(productKey)}/structure/size-variants`, {
+            method:"POST", idempotency:submissionKey, body:{...body, expected_revision_id:revision, hero_version_id:state.heroRef},
+          }), "尺码 SKU");
+        },
+        onComplete:async(result) => {
+          const [ws, heroes] = await Promise.all([
+            apiFetch(MEDIA_API.workspace(productKey)).then(value => requireObject(value, "商品工作区")),
+            apiFetch(MEDIA_API.heroVersions(productKey)).then(requireHeroVersions),
+          ]);
+          if (state.targetProductKey !== productKey) throw new Error("当前商品已切换。新 SKU 已保存，请重新打开该商品。");
+          const assignments = Array.isArray(result.assignments) ? result.assignments : [];
+          const options = skuOptionsOf(ws), created = new Set(assignments.map(item => item.internal_sku));
+          if (!assignments.length || options.filter(option => created.has(option.internal_sku)).length !== assignments.length) {
+            throw new Error("新 SKU 已保存，但列表尚未完整载入，请重试载入。");
+          }
+          state.workspace = ws; state.heroes = heroes; state.options = options;
+          state.targetRevision = result.revision_id; state.heroRef = result.hero_version_id || "";
+          state.planId = ""; state.planView = null; state.mode = "new"; state.mediaPrep = null;
+          state.selected = options.filter(option => created.has(option.internal_sku)).map(option => {
+            const assignment = assignments.find(item => item.internal_sku === option.internal_sku);
+            const source = sources.find(item => item.variant_id === assignment.source_variant_id);
+            const old = previous.find(item => item.internal_sku === source?.internal_sku);
+            return {internal_sku:option.internal_sku, variant_id:option.variant_id, variant_key:option.variant_key,
+                    price:old?.price || "", qty:"0", units:old?.units || "1"};
+          });
+          memberSelectionInitialized = true;
+          state.variationAttributes = {}; state.variationAttributeSources = {}; invalidateOptionalAi();
+          fillText("plan-revision", state.targetRevision); paintContent();
+          autoFillAttributesFromProduct(); paintCategoryAttributes($("category-attributes"));
+          history.replaceState(null, "", `/channel/plans/new?account=${encodeURIComponent(state.targetAccountKey)}&product=${encodeURIComponent(productKey)}`);
+          setNotice(`已生成并选择 ${assignments.length} 个尺码 SKU。请核对尺码表行、价格与真实库存后发布。原计划及原 SKU 已保留。`);
+        },
+      });
+    } catch (err) { setNotice(err.message || "无法打开尺码表单。", "editor"); }
+  }
+
   function paintMembersTable() {
     const hint = $("plan-members-hint");
     if (hint && state.targetProductKey) {
-      hint.replaceChildren(el("span", { text: "选择要发布的颜色、尺码组合。缺少尺码时，先在商品中补充 SKU。 " }),
+      hint.replaceChildren(el("span", { text: "选择要发布的颜色、尺码组合。一个尺码对应一个独立 SKU。 " }),
         el("a", { href: `/products/${encodeURIComponent(state.targetProductKey)}#detail-styles`,
           target: "_blank", rel: "noopener", text: "打开款式与变体" }));
+      if (caps.canWrite && !state.confirmed) {
+        const expand = el("button", {type:"button", class:"button button-ghost button-small", text:"批量添加尺码"});
+        expand.addEventListener("click", openSizeExpansion); hint.append(expand);
+      }
     }
     const body = $("plan-members-body");
     clearNode(body);
