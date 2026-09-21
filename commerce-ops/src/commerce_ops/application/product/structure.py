@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from typing import Any, Protocol, runtime_checkable
 
 from core.v2 import ItemStatus, MediaRef, Product, SkuBasis, SkuRef, Style, Variant, VariantDims, FieldValue, FieldState, FormalText, FieldScope, normalize_display_name, product_from_json
@@ -128,6 +129,49 @@ class StructureCreateResult:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class SizeVariantsCommand:
+    """按已有 Variant 批量追加新的 size 组合。"""
+
+    product_key: str
+    expected_revision_id: str
+    source_variant_ids: tuple[str, ...]
+    sizes: tuple[str, ...]
+    hero_version_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SizeVariantAssignment:
+    source_variant_id: str
+    variant_id: str
+    variant_key: str
+    internal_sku: str
+    size: str
+
+
+@dataclass(frozen=True, slots=True)
+class SizeVariantsResult:
+    mutation: MutationResult
+    assignments: tuple[SizeVariantAssignment, ...]
+    hero_version_id: str | None = None
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "revision_id": self.mutation.revision_id,
+            "assignments": [
+                {
+                    "source_variant_id": item.source_variant_id,
+                    "variant_id": item.variant_id,
+                    "internal_sku": item.internal_sku,
+                    "size": item.size,
+                }
+                for item in self.assignments
+            ],
+            "hero_version_id": self.hero_version_id,
+            "replayed": self.mutation.replayed,
+        }
+
+
 @runtime_checkable
 class StructureExecutorFactory(Protocol):
     def __call__(self, request: SkuAllocationRequest) -> MutationExecutor: ...
@@ -136,6 +180,23 @@ class StructureExecutorFactory(Protocol):
 @runtime_checkable
 class GalleryReferenceChecker(Protocol):
     def exists(self, product_key: str, sha256: str) -> bool: ...
+
+
+@runtime_checkable
+class StructureHeroCoverage(Protocol):
+    """主图覆盖适配器；媒体事务保持在 media application 边界。"""
+
+    def prepare(
+        self, *, product_key: str, hero_version_id: str,
+        source_variant_ids: tuple[str, ...], product: Product,
+        context: ExecutionContext,
+    ) -> object: ...
+
+    def apply(
+        self, *, product_key: str, hero_version_id: str,
+        source_variant_ids: tuple[str, ...], new_variant_ids: tuple[str, ...],
+        context: ExecutionContext, prepared: object,
+    ) -> str: ...
 
 
 class StructureMutationUnitOfWorkAdapter:
@@ -200,6 +261,7 @@ class ProductStructureService:
         product_types: Any,
         maintenance_gate: Any,
         intent_repository: Any,
+        hero_coverage: StructureHeroCoverage | None = None,
     ) -> None:
         self._reader = product_reader
         self._metadata = revision_metadata
@@ -210,6 +272,7 @@ class ProductStructureService:
         self._product_types = product_types
         self._gate = maintenance_gate
         self._intents = intent_repository
+        self._hero_coverage = hero_coverage
 
     def options(self, product_key: str, context: ExecutionContext) -> dict[str, Any]:
         self._require_read(context)
@@ -421,6 +484,208 @@ class ProductStructureService:
         allocation_result = replace(allocation, assignments=(assignment,))
         return StructureCreateResult(result, allocation_result, style_id, style_key, variant_id, variant_key)
 
+    def expand_sizes(self, command: SizeVariantsCommand, context: ExecutionContext) -> SizeVariantsResult:
+        """以单次结构 Mutation 为多个 source×size 追加正式 Variant/SKU。"""
+        return self._expand_sizes(command, context)
+
+    def _expand_sizes(self, command: SizeVariantsCommand, context: ExecutionContext) -> SizeVariantsResult:
+        self._require_write(context)
+        if not isinstance(command, SizeVariantsCommand):
+            raise _invalid("command", "invalid_type", "command must be a SizeVariantsCommand")
+        self._gate.require_write_allowed(context, STRUCTURE_OPERATION)
+        if not context.idempotency_key:
+            raise _invalid("idempotency_key", "required", "an idempotency key is required")
+        product_key = clean_required_token(command.product_key, field="product_key")
+        expected = clean_required_token(command.expected_revision_id, field="expected_revision_id")
+        source_ids = tuple(command.source_variant_ids)
+        if not source_ids:
+            raise _invalid("source_variant_ids", "required", "at least one source variant is required")
+        if len(set(source_ids)) != len(source_ids):
+            raise _invalid("source_variant_ids", "duplicate", "source variants must be unique")
+        cleaned_sources = tuple(clean_required_token(item, field="source_variant_ids") for item in source_ids)
+        if len(set(cleaned_sources)) != len(cleaned_sources):
+            raise _invalid("source_variant_ids", "duplicate", "source variants must be unique")
+        raw_sizes = tuple(command.sizes)
+        if not raw_sizes:
+            raise _invalid("sizes", "required", "at least one size is required")
+        normalized_sizes: list[str] = []
+        for raw in raw_sizes:
+            if not isinstance(raw, str) or not raw.strip():
+                raise _invalid("sizes", "invalid_value", "sizes must be non-empty strings")
+            try:
+                normalized = VariantDims(size=raw).size
+            except Exception:
+                raise _invalid("sizes", "invalid_value", "sizes contain an invalid dimension") from None
+            assert normalized is not None
+            if normalized not in normalized_sizes:
+                normalized_sizes.append(normalized)
+        if not normalized_sizes:
+            raise _invalid("sizes", "required", "at least one size is required")
+        if len(cleaned_sources) * len(normalized_sizes) > 200:
+            raise _invalid("sizes", "too_many", "the size expansion is limited to 200 variants")
+        hero_id = command.hero_version_id
+        if not isinstance(hero_id, str) or not hero_id.strip():
+            raise _invalid("hero_version_id", "required", "a hero version is required")
+        hero_id = clean_required_token(hero_id, field="hero_version_id")
+
+        metadata = self._metadata.get(expected)
+        if metadata is None:
+            raise NotFoundError("the requested product does not exist", details={"reason": "product_missing"})
+        if metadata.product_key != product_key:
+            raise _invalid("expected_revision_id", "revision_conflict", "revision does not belong to product")
+        product = self._reader.get(product_key, expected)
+        if not isinstance(product, Product):
+            raise NotFoundError("the requested product does not exist", details={"reason": "product_missing"})
+        if product.status.value == "archived":
+            raise InvalidStateError("restore the archived product before adding variants", details={"field": "product_key", "reason": "archived"})
+        allocation = self._sku.get_product_allocation(product_key)
+        if allocation is None:
+            raise InvalidStateError("the product has no sku allocation", details={"reason": "sku_allocation_missing"})
+        if self._hero_coverage is None or not isinstance(self._hero_coverage, StructureHeroCoverage):
+            raise InvalidStateError("hero coverage is not configured", details={"reason": "required_dependencies_missing"})
+        prepared = self._hero_coverage.prepare(
+            product_key=product_key, hero_version_id=hero_id,
+            source_variant_ids=cleaned_sources, product=product, context=context,
+        )
+
+        styles_by_id = {style.style_id: style for style in product.styles}
+        variants_by_id = {
+            variant.variant_id: (style, variant)
+            for style in product.styles for variant in style.variants
+        }
+        existing_ids = set(variants_by_id)
+        existing_keys = {variant.variant_key for _, variant in variants_by_id.values()}
+        assignment_by_id = {item.variant_id: item for item in allocation.assignments}
+        sources: list[tuple[str, Any, Any, Any]] = []
+        for source_id in cleaned_sources:
+            found = variants_by_id.get(source_id)
+            if found is None:
+                raise NotFoundError("the source variant does not exist", details={"field": "source_variant_ids", "reason": "variant_missing"})
+            style, source = found
+            if style.status is not ItemStatus.ACTIVE or source.status is not ItemStatus.ACTIVE:
+                raise InvalidStateError("the source variant is not active", details={"field": "source_variant_ids", "reason": "variant_inactive"})
+            source_assignment = assignment_by_id.get(source_id)
+            if source_assignment is None:
+                raise InvalidStateError("the source variant has no sku allocation", details={"field": "source_variant_ids", "reason": "sku_allocation_missing"})
+            sources.append((source_id, style, source, source_assignment))
+
+        existing_dimensions = {
+            (style.style_id, variant.dimensions.color, variant.dimensions.size)
+            for style, variant in variants_by_id.values()
+        }
+        existing_names = {
+            (style.style_id, normalize_display_name(_variant_name(variant)))
+            for style, variant in variants_by_id.values()
+        }
+        generated_identity: set[tuple[str, str | None, str]] = set()
+        generated_names: set[tuple[str, str]] = set()
+        generated: list[tuple[str, Any, Any, SkuGenerationBasis]] = []
+        basis_holders: list[Any] = list(allocation.assignments)
+        for source_id, style, source, source_assignment in sources:
+            for size in normalized_sizes:
+                identity = (style.style_id, source.dimensions.color, size)
+                if identity in existing_dimensions or identity in generated_identity:
+                    raise ConflictError("a variant with the requested style, color and size already exists", details={"field": "sizes", "reason": "duplicate_identity"})
+                # Legacy products may have no explicit Variant.name.  In that
+                # case use the already authoritative dimension/key projection;
+                # never invent a product fact or copy a sibling's name.
+                source_name = _display_text(source.name) or _variant_name(source)
+                name = f"{source_name} · {size}"
+                name_key = normalize_display_name(name)
+                if (style.style_id, name_key) in existing_names or (style.style_id, name_key) in generated_names:
+                    raise ConflictError("the generated variant name already exists", details={"field": "sizes", "reason": "duplicate_variant_name"})
+                variant_key = _new_key("variant", product_key, f"{style.style_key}:{source.dimensions.color}:{size}", existing_keys)
+                existing_keys.add(variant_key)
+                variant_id = "variant-" + hashlib.sha256((product_key + ":" + variant_key).encode()).hexdigest()[:16]
+                source_basis = source_assignment.basis
+                basis = SkuGenerationBasis(
+                    style_key=source_basis.style_key,
+                    color=source_basis.color,
+                    size=size,
+                    style_code=source_basis.style_code,
+                    color_code=source_basis.color_code,
+                    size_code=_code(size, "size", tuple(basis_holders)),
+                )
+                basis_holders.append(SimpleNamespace(basis=basis))
+                variant = Variant(
+                    variant_id, variant_key, legacy_key=False, name=name,
+                    status=ItemStatus.ACTIVE,
+                    dimensions=VariantDims(color=source.dimensions.color, size=size),
+                    fields=dict(source.fields), sku=SkuRef(
+                        build_internal_sku(allocation.category_code, allocation.product_number, basis),
+                        SkuBasis(style_key=style.style_key, color=source.dimensions.color, size=size),
+                    ), detail_media_refs=tuple(source.detail_media_refs),
+                )
+                generated.append((source_id, style, variant, basis))
+                generated_identity.add(identity)
+                generated_names.add((style.style_id, name_key))
+
+        definition = self._product_types.get(product.product_type_key, product.adapter_version)
+        if definition is None:
+            raise InvalidStateError("the product type is not registered", details={"reason": "product_type_missing"})
+        grouped: dict[str, list[Any]] = {style_id: [] for style_id in styles_by_id}
+        for _, style, variant, _ in generated:
+            grouped[style.style_id].append(variant)
+        new_styles = tuple(
+            replace(style, variants=tuple(style.variants) + tuple(grouped[style.style_id]))
+            for style in product.styles
+        )
+        updated = Product(product.product_id, product.product_key, product.name,
+                          product_type_key=product.product_type_key, adapter_version=product.adapter_version,
+                          legacy_key=product.legacy_key, status=product.status, fields=product.fields,
+                          styles=new_styles, supplementary_facts=product.supplementary_facts)
+        for _, style, variant, _ in generated:
+            self._validate_addition(updated, definition, style.style_id, variant)
+
+        revision_id = hashlib.sha256((expected + ":size-variants:" + (context.idempotency_key or "")).encode()).hexdigest()
+        snapshot = self._snapshots.make_snapshot(updated, revision_id) if hasattr(self._snapshots, "make_snapshot") else None
+        if snapshot is None:
+            raise InvalidStateError("the snapshot adapter is not configured", details={"reason": "snapshot_writer_missing"})
+        mutation_id = "structure-size-" + hashlib.sha256((product_key + ":" + (context.idempotency_key or "")).encode()).hexdigest()[:24]
+        stored_intent = self._intents.get(mutation_id)
+        if stored_intent is not None:
+            context = replace(context, request_id=stored_intent.context.request_id)
+        request = MutationRequest(
+            mutation_id=mutation_id, operation=STRUCTURE_OPERATION, context=context,
+            snapshot=snapshot, revision_number=metadata.revision_number + 1,
+            parent_revision_id=expected,
+            change_reason=f"size variant expansion for hero {hero_id}",
+            restored_from_revision_id=None,
+        )
+        sku_request = SkuAllocationRequest(
+            product_id=product.product_id, product_key=product_key,
+            product_type_key=allocation.product_type_key, category_code=allocation.category_code,
+            product_legacy_key=allocation.product_legacy_key,
+            variants=tuple(SkuVariantRequest(variant_id=variant.variant_id,
+                                              variant_key=variant.variant_key,
+                                              basis=basis)
+                           for _, _, variant, basis in generated),
+        )
+        result = self._executor_factory(sku_request).execute(request)
+        current = self._sku.get_product_allocation(product_key)
+        if current is None:
+            raise InvalidStateError("size variant sku allocation is missing", details={"reason": "allocation_result_missing"})
+        by_id = {item.variant_id: item for item in current.assignments}
+        assignments = tuple(
+            SizeVariantAssignment(source_id, variant.variant_id, variant.variant_key,
+                                  by_id[variant.variant_id].internal_sku,
+                                  variant.dimensions.size or "")
+            for source_id, _, variant, _ in generated
+        )
+        try:
+            final_hero_id = self._hero_coverage.apply(
+                product_key=product_key, hero_version_id=hero_id,
+                source_variant_ids=cleaned_sources,
+                new_variant_ids=tuple(item.variant_id for _, _, item, _ in generated),
+                context=context, prepared=prepared,
+            )
+        except Exception as exc:
+            raise InvalidStateError(
+                "size variants were saved but hero coverage is incomplete; retry the same request",
+                details={"reason": "hero_coverage_incomplete"},
+            ) from exc
+        return SizeVariantsResult(result, assignments, final_hero_id)
+
     def _validate_addition(self, product, definition, style_id, variant):
         from core.product_types.validator import ProductValidator, ProductMediaEvidence, HeroImageEvidence, ImageEvidence
         if len(product.styles) > 1 and not definition.uniqueness.multiple_styles_allowed:
@@ -449,7 +714,9 @@ class ProductStructureService:
             raise PermissionDeniedError("product.write capability is required", details={"reason": "product_write_required"})
 
 
-__all__ = ["STRUCTURE_OPERATION", "StructureCreateCommand", "StructureCreateResult", "ProductStructureService", "normalize_display_name"]
+__all__ = ["STRUCTURE_OPERATION", "StructureCreateCommand", "StructureCreateResult",
+           "SizeVariantsCommand", "SizeVariantAssignment", "SizeVariantsResult",
+           "StructureHeroCoverage", "ProductStructureService", "normalize_display_name"]
 
 
 class ProductStructurePrecondition:
@@ -464,16 +731,19 @@ class ProductStructurePrecondition:
         new_ids = {v.variant_id for v in self.sku_request.variants}
         old_ids = {v.variant_id for s in original.styles for v in s.variants}
         additions = [(s,v) for s in updated.styles for v in s.variants if v.variant_id not in old_ids]
-        if len(additions) != 1 or {v.variant_id for _,v in additions} != new_ids:
+        if len(additions) != len(new_ids) or {v.variant_id for _,v in additions} != new_ids:
             raise InvalidStateError("structure addition mismatch",details={"reason":"structure_content_drift"})
         old_style_ids = {s.style_id for s in original.styles}
         restored = replace(updated,styles=tuple(replace(s,variants=tuple(v for v in s.variants if v.variant_id not in new_ids)) for s in updated.styles if s.style_id in old_style_ids))
         if restored != original:
             raise InvalidStateError("structure edit must preserve existing facts",details={"reason":"structure_content_drift"})
-        style, variant = additions[0]
-        planned = self.sku_request.variants[0]
+        planned_by_id = {item.variant_id: item for item in self.sku_request.variants}
         allocation = self.service._sku.get_product_allocation(original.product_key)
-        if variant.variant_key != planned.variant_key or variant.sku is None or variant.sku.internal_sku != build_internal_sku(allocation.category_code,allocation.product_number,planned.basis):
-            raise InvalidStateError("structure sku mismatch",details={"reason":"structure_content_drift"})
-        definition = self.service._product_types.require(updated.product_type_key,updated.adapter_version)
-        self.service._validate_addition(updated,definition,style.style_id,variant)
+        if allocation is None:
+            raise InvalidStateError("structure sku allocation missing", details={"reason": "structure_content_drift"})
+        for style, variant in additions:
+            planned = planned_by_id.get(variant.variant_id)
+            if planned is None or variant.variant_key != planned.variant_key or variant.sku is None or variant.sku.internal_sku != build_internal_sku(allocation.category_code, allocation.product_number, planned.basis):
+                raise InvalidStateError("structure sku mismatch",details={"reason":"structure_content_drift"})
+            definition = self.service._product_types.require(updated.product_type_key,updated.adapter_version)
+            self.service._validate_addition(updated,definition,style.style_id,variant)

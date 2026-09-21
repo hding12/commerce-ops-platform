@@ -5,11 +5,11 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
 from commerce_ops.application.contracts import ExecutionContext, InvalidArgumentError
 from commerce_ops.application.product.structure import (
-    ProductStructureService, StructureCreateCommand,
+    ProductStructureService, SizeVariantsCommand, StructureCreateCommand,
 )
 from ..deps import web_execution_context
 
@@ -28,10 +28,19 @@ class _StructureBody(BaseModel):
     change_reason: str | None = None
 
 
+class _SizeVariantsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision_id: StrictStr = Field(min_length=1)
+    source_variant_ids: list[StrictStr] = Field(min_length=1, max_length=200)
+    sizes: list[StrictStr] = Field(min_length=1, max_length=200)
+    hero_version_id: StrictStr = Field(min_length=1)
+
+
 @runtime_checkable
 class ProductStructureApiService(Protocol):
     def options(self, product_key: str, context: ExecutionContext) -> dict[str, Any]: ...
     def create(self, command: StructureCreateCommand, context: ExecutionContext) -> Any: ...
+    def expand_sizes(self, command: SizeVariantsCommand, context: ExecutionContext) -> Any: ...
 
 
 def _parse(body: dict[str, Any]) -> StructureCreateCommand:
@@ -48,6 +57,22 @@ def _parse(body: dict[str, Any]) -> StructureCreateCommand:
         style_id=parsed.style_id, style_key=parsed.style_key, name_es=parsed.name_es,
         variant_name_es=parsed.variant_name_es, dimensions=parsed.dimensions,
         fields=parsed.fields, media_sha256=tuple(parsed.media_sha256), change_reason=parsed.change_reason,
+    )
+
+
+def _parse_size_variants(body: dict[str, Any]) -> SizeVariantsCommand:
+    try:
+        parsed = _SizeVariantsBody.model_validate(body)
+    except ValidationError as exc:
+        first = exc.errors(include_url=False)[0] if exc.errors(include_url=False) else {}
+        loc = first.get("loc") or ("payload",)
+        field = str(loc[-1])
+        reason = "missing" if first.get("type") == "missing" else "request_invalid"
+        raise InvalidArgumentError("invalid size variants payload", details={"field": field, "reason": reason}) from None
+    return SizeVariantsCommand(
+        product_key="", expected_revision_id=parsed.expected_revision_id,
+        source_variant_ids=tuple(parsed.source_variant_ids), sizes=tuple(parsed.sizes),
+        hero_version_id=parsed.hero_version_id,
     )
 
 
@@ -81,6 +106,28 @@ def create_product_structure_router(service: ProductStructureApiService) -> APIR
             media_sha256=command.media_sha256, change_reason=command.change_reason,
         )
         result = await run_in_threadpool(service.create, command, ctx)
+        public = result.to_public() if hasattr(result, "to_public") else result
+        return {"data": public}
+
+    @router.post("/size-variants")
+    async def expand_sizes(
+        product_key: str,
+        request: Request,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            raise InvalidArgumentError("invalid size variants payload", details={"field": "payload", "reason": "invalid_json"}) from None
+        if not isinstance(body, dict):
+            raise InvalidArgumentError("size variants payload must be an object", details={"field": "payload", "reason": "invalid_type"})
+        command = _parse_size_variants(body)
+        command = SizeVariantsCommand(
+            product_key=product_key, expected_revision_id=command.expected_revision_id,
+            source_variant_ids=command.source_variant_ids, sizes=command.sizes,
+            hero_version_id=command.hero_version_id,
+        )
+        result = await run_in_threadpool(service.expand_sizes, command, ctx)
         public = result.to_public() if hasattr(result, "to_public") else result
         return {"data": public}
 
