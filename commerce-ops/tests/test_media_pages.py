@@ -422,11 +422,11 @@ def test_media_hero_panel_state_legend() -> None:
         for ident in ("hero-summary", "hero-create", "hero-list", "hero-editor"):
             assert f'id="{ident}"' in frag
         for text in ("草稿", "可用", "已归档", "不可变", "克隆",
-                     "覆盖商品全部启用中款式与变体", "版本列表", "选中版本详情"):
+                     "每个版本为商品各变体保存一张主图", "版本列表", "选中版本详情"):
             assert text in frag
         assert "READY" not in frag
-        # READY 不作为“当前 / 默认主图”字段：模板只声明“不产生”。
-        assert "不产生" in frag
+        # 可用版本保持不可变，通过编辑草稿修正图片。
+        assert "可用版本点击“修改主图”进入可编辑草稿" in frag
 
 
 def test_media_diagnostics_panel_readonly_no_fix_button() -> None:
