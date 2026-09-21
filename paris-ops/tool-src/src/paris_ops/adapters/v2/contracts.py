@@ -558,6 +558,7 @@ class AccountCheckResult:
     authorized: bool = True
     credential_expires_at: datetime | None = None
     message: str | None = None
+    publishing_model: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.ok, bool) or not isinstance(self.authorized, bool):
@@ -568,10 +569,13 @@ class AccountCheckResult:
             else None
         )
         message = clean_optional_free_text(self.message, field="message", max_length=500)
+        if self.publishing_model not in (None, "legacy", "user_product"):
+            raise _invalid("publishing_model", "invalid_value", "publishing_model is invalid")
         object.__setattr__(self, "ok", self.ok)
         object.__setattr__(self, "authorized", self.authorized)
         object.__setattr__(self, "credential_expires_at", expires_at)
         object.__setattr__(self, "message", message)
+        object.__setattr__(self, "publishing_model", self.publishing_model)
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -581,6 +585,7 @@ class AccountCheckResult:
                 to_iso8601(self.credential_expires_at) if self.credential_expires_at else None
             ),
             "message": self.message,
+            "publishing_model": self.publishing_model,
         }
 
 
@@ -682,6 +687,11 @@ class CategoryAttribute:
     required: bool = False
     domain: tuple[str, ...] | None = None
     allow_variations: bool = False
+    conditional_required: bool = False
+    value_type: str | None = None
+    allow_custom_value: bool = False
+    read_only: bool = False
+    hierarchy: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -695,15 +705,50 @@ class CategoryAttribute:
             raise _invalid(
                 "allow_variations", "not_a_bool", "allow_variations must be a bool"
             )
+        if not isinstance(self.conditional_required, bool):
+            raise _invalid(
+                "conditional_required", "not_a_bool", "conditional_required must be a bool"
+            )
+        if self.value_type is not None:
+            if (
+                not isinstance(self.value_type, str)
+                or not self.value_type
+                or self.value_type != self.value_type.strip()
+            ):
+                raise _invalid("value_type", "invalid_value", "value_type must be a non-empty token")
+            object.__setattr__(self, "value_type", self.value_type)
+        if not isinstance(self.allow_custom_value, bool):
+            raise _invalid(
+                "allow_custom_value", "not_a_bool", "allow_custom_value must be a bool"
+            )
+        if not isinstance(self.read_only, bool):
+            raise _invalid("read_only", "not_a_bool", "read_only must be a bool")
+        if self.hierarchy is not None:
+            if (
+                not isinstance(self.hierarchy, str)
+                or not self.hierarchy
+                or not self.hierarchy.isascii()
+                or not all(char.isupper() or char == "_" for char in self.hierarchy)
+            ):
+                raise _invalid(
+                    "hierarchy", "invalid_value", "hierarchy must be an official hierarchy token"
+                )
         object.__setattr__(self, "domain", _normalize_domain_items(self.domain))
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        result = {
             "attribute_id": self.attribute_id,
             "required": self.required,
+            "conditional_required": self.conditional_required,
             "allow_variations": self.allow_variations,
+            "read_only": self.read_only,
+            "value_type": self.value_type,
+            "allow_custom_value": self.allow_custom_value,
             "domain": list(self.domain) if self.domain is not None else None,
         }
+        if self.hierarchy is not None:
+            result["hierarchy"] = self.hierarchy
+        return result
 
 
 @dataclass(frozen=True, slots=True)

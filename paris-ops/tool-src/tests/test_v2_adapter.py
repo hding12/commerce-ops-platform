@@ -1347,9 +1347,11 @@ def test_mirror_result_dtos_to_public_match_platform_s601_contract():
 
     # AccountCheckResult
     assert AccountCheckResult(
-        ok=True, authorized=True, credential_expires_at=_T, message="ok"
+        ok=True, authorized=True, credential_expires_at=_T, message="ok",
+        publishing_model="user_product",
     ).to_public() == PlatformAccountCheckResult(
-        ok=True, authorized=True, credential_expires_at=_T, message="ok"
+        ok=True, authorized=True, credential_expires_at=_T, message="ok",
+        publishing_model="user_product",
     ).to_public()
 
     # CategorySearchResult / Candidate
@@ -1367,14 +1369,32 @@ def test_mirror_result_dtos_to_public_match_platform_s601_contract():
     assert AttributeSchemaResult(
         category_id=FAMILY_ID,
         attributes=(
-            CategoryAttribute(attribute_id=ATTR_MARCA, required=True, domain=None),
+            CategoryAttribute(
+                attribute_id=ATTR_MARCA,
+                required=True,
+                conditional_required=True,
+                domain=None,
+                value_type="string",
+                allow_custom_value=True,
+                read_only=True,
+                hierarchy="BRAND",
+            ),
             CategoryAttribute(attribute_id=ATTR_MATERIAL, required=False, domain=None),
         ),
         retrieved_at=_T,
     ).to_public() == PlatformAttributeSchemaResult(
         category_id=FAMILY_ID,
         attributes=(
-            PlatformCategoryAttribute(attribute_id=ATTR_MARCA, required=True, domain=None),
+            PlatformCategoryAttribute(
+                attribute_id=ATTR_MARCA,
+                required=True,
+                conditional_required=True,
+                domain=None,
+                value_type="string",
+                allow_custom_value=True,
+                read_only=True,
+                hierarchy="BRAND",
+            ),
             PlatformCategoryAttribute(attribute_id=ATTR_MATERIAL, required=False, domain=None),
         ),
         retrieved_at=_T,

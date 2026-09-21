@@ -40,7 +40,11 @@ def test_category_attribute_allow_variations_backward_compatible_bool() -> None:
     assert CategoryAttribute(attribute_id="attr-1").to_public() == {
         "attribute_id": "attr-1",
         "required": False,
+        "conditional_required": False,
         "allow_variations": False,
+        "read_only": False,
+        "value_type": None,
+        "allow_custom_value": False,
         "domain": None,
     }
     assert CategoryAttribute(
@@ -48,7 +52,11 @@ def test_category_attribute_allow_variations_backward_compatible_bool() -> None:
     ).to_public() == {
         "attribute_id": "attr-1",
         "required": True,
+        "conditional_required": False,
         "allow_variations": True,
+        "read_only": False,
+        "value_type": None,
+        "allow_custom_value": False,
         "domain": ["A", "B"],
     }
 
@@ -60,6 +68,42 @@ def test_category_attribute_rejects_non_bool_allow_variations() -> None:
             CategoryAttribute(attribute_id="attr-1", allow_variations=bad)  # type: ignore[arg-type]
         assert excinfo.value.details["field"] == "allow_variations"
         assert excinfo.value.details["reason"] == "not_a_bool"
+
+
+def test_category_attribute_mirrors_optional_platform_fields_and_rejects_bad_types() -> None:
+    attribute = CategoryAttribute(
+        attribute_id="attr-1",
+        required=True,
+        conditional_required=True,
+        domain=("A", "B"),
+        value_type="string",
+        allow_custom_value=True,
+        allow_variations=True,
+        read_only=True,
+        hierarchy="COLOR",
+    )
+    assert attribute.to_public() == {
+        "attribute_id": "attr-1",
+        "required": True,
+        "conditional_required": True,
+        "allow_variations": True,
+        "read_only": True,
+        "value_type": "string",
+        "allow_custom_value": True,
+        "domain": ["A", "B"],
+        "hierarchy": "COLOR",
+    }
+    for field in ("conditional_required", "allow_custom_value", "read_only"):
+        with pytest.raises(InvalidArgumentError) as excinfo:
+            CategoryAttribute(attribute_id="attr-1", **{field: 1})  # type: ignore[arg-type]
+        assert excinfo.value.details["field"] == field
+        assert excinfo.value.details["reason"] == "not_a_bool"
+    with pytest.raises(InvalidArgumentError) as excinfo:
+        CategoryAttribute(attribute_id="attr-1", hierarchy="color")
+    assert excinfo.value.details["field"] == "hierarchy"
+    with pytest.raises(InvalidArgumentError) as excinfo:
+        CategoryAttribute(attribute_id="attr-1", value_type=" string ")
+    assert excinfo.value.details["field"] == "value_type"
 
 
 def test_attribute_schema_result_public_preserves_allow_variations() -> None:
