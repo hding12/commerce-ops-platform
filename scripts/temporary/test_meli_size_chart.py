@@ -58,8 +58,25 @@ PANTIES_FIELDS = {
     },
 }
 
+UNDERPANTS_FIELDS = {
+    key: {
+        **field,
+        "tags": {
+            **(field.get("tags") or {}),
+            "required": key in {"SIZE", "FILTRABLE_SIZE", "HIP_CIRCUMFERENCE_FROM"},
+        },
+    }
+    for key, field in PANTIES_FIELDS.items()
+}
+
 
 class MultiSizeChartTests(unittest.TestCase):
+    def test_underpants_profile_uses_waist_and_hip(self):
+        self.assertEqual(
+            MODULE.resolve_measure_profile("MLC-UNDERPANTS", "AUTO"),
+            ("BODY_MEASURE", ("waist", "hip")),
+        )
+
     def test_panties_profile_uses_waist_and_hip(self):
         self.assertEqual(
             MODULE.resolve_measure_profile("MLC-PANTIES", "AUTO"),
@@ -191,6 +208,67 @@ class MultiSizeChartTests(unittest.TestCase):
         self.assertEqual(body["domain_id"], "PANTIES")
         self.assertEqual(body["measure_type"], "BODY_MEASURE")
         self.assertEqual(body["attributes"][0], {"id": "BRAND", "values": [{"name": "Genérica"}]})
+        row_ids = [item["id"] for item in body["rows"][0]["attributes"]]
+        self.assertEqual(
+            row_ids,
+            [
+                "SIZE",
+                "FILTRABLE_SIZE",
+                "WAIST_CIRCUMFERENCE_FROM",
+                "WAIST_CIRCUMFERENCE_TO",
+                "HIP_CIRCUMFERENCE_FROM",
+                "HIP_CIRCUMFERENCE_TO",
+            ],
+        )
+
+    def test_chart_body_resolves_underpants_domain_and_hombre_gender(self):
+        category_attrs = [
+            {"id": "GENDER", "values": [{"id": "1", "name": "Hombre"}]},
+            {"id": "BRAND", "values": [{"id": "2", "name": "Generic"}]},
+        ]
+        original_api = MODULE.api
+
+        def fake_api(func, *args):
+            get_path = args[0] if func is MODULE.meli_get else None
+            post_path = args[2] if func is MODULE.meli_post else None
+            if func is MODULE.meli_get and get_path == "/categories/MLC440330":
+                return {"settings": {"catalog_domain": "MLC-UNDERPANTS"}}
+            if func is MODULE.meli_get and get_path == "/categories/MLC440330/attributes":
+                return category_attrs
+            if func is MODULE.meli_post and post_path == "/domains/MLC-UNDERPANTS/technical_specs?section=grids":
+                return {"input": UNDERPANTS_FIELDS}
+            raise AssertionError(f"unexpected API call: {func} {args}")
+
+        MODULE.api = fake_api
+        try:
+            body = MODULE.chart_body(
+                None,
+                "jingjing-mlc",
+                "Boxers hombre talla unica",
+                "BODY_MEASURE",
+                rows=MODULE.normalize_rows([
+                    {
+                        "size": "Única",
+                        "filtrable_sizes": ["M", "L", "XL", "2XL"],
+                        "waist_from_cm": 70,
+                        "waist_to_cm": 107,
+                        "hip_from_cm": 85,
+                        "hip_to_cm": 110,
+                    },
+                ]),
+                category_id="MLC440330",
+                size_label="Única",
+                gender_label="Hombre",
+            )
+        finally:
+            MODULE.api = original_api
+
+        self.assertEqual(body["domain_id"], "UNDERPANTS")
+        self.assertEqual(body["measure_type"], "BODY_MEASURE")
+        self.assertEqual(
+            body["attributes"][1],
+            {"id": "GENDER", "values": [{"id": "1", "name": "Hombre"}]},
+        )
         row_ids = [item["id"] for item in body["rows"][0]["attributes"]]
         self.assertEqual(
             row_ids,

@@ -5,6 +5,7 @@
 
 * ``MLC158467 / MLC-T_SHIRTS``：胸围或衣服胸宽；
 * ``MLC6428 / MLC-PANTIES``：腰围 + 臀围；
+* ``MLC440330 / MLC-UNDERPANTS``：腰围 + 臀围；
 * ``MLC-LEGGINGS`` 域：腰围 + 臀围。
 
 ``--rows-file`` 的 rows 仍支持原来的 ``chest_*_cm`` 字段，并新增
@@ -33,6 +34,10 @@ MEASURE_PROFILES = {
         "measurements": ("chest",),
     },
     "MLC-PANTIES": {
+        "default_type": "BODY_MEASURE",
+        "measurements": ("waist", "hip"),
+    },
+    "MLC-UNDERPANTS": {
         "default_type": "BODY_MEASURE",
         "measurements": ("waist", "hip"),
     },
@@ -432,6 +437,7 @@ def chart_body(
     *,
     category_id=CATEGORY,
     size_label=SIZE,
+    gender_label="Mujer",
 ):
     category = api(meli_get, f"/categories/{category_id}", workspace, store)
     site = category_id[:3]
@@ -452,7 +458,7 @@ def chart_body(
         rows = normalize_rows(rows)
 
     category_attrs = api(meli_get, f"/categories/{category_id}/attributes", workspace, store)
-    gender_attr, gender = category_value(category_attrs, "GENDER", "Mujer")
+    gender_attr, gender = category_value(category_attrs, "GENDER", gender_label)
     _, brand = category_value_or_generic(category_attrs, "BRAND", "Generic")
     gender_input = template_input(gender_attr, gender)
     spec = api(meli_post, workspace, store,
@@ -508,9 +514,9 @@ def search_grids(workspace, store, attrs, category_id=CATEGORY, domain=None):
     return charts
 
 
-def grid_filters(workspace, store, category_id=CATEGORY):
+def grid_filters(workspace, store, category_id=CATEGORY, gender_label="Mujer"):
     category_attrs = api(meli_get, f"/categories/{category_id}/attributes", workspace, store)
-    _, gender = category_value(category_attrs, "GENDER", "Mujer")
+    _, gender = category_value(category_attrs, "GENDER", gender_label)
     _, brand = category_value_or_generic(category_attrs, "BRAND", "Generic")
     return [{"id": "BRAND", "values": [brand]}, {"id": "GENDER", "values": [gender]}]
 
@@ -588,9 +594,14 @@ def get_grid(workspace, store, chart_id):
     }
 
 
-def list_grids(workspace, store, category_id=CATEGORY):
-    charts = search_grids(workspace, store, grid_filters(workspace, store, category_id), category_id)
-    print(f"匹配 {category_id} / Mujer / Genérica 的尺码表：{len(charts)}")
+def list_grids(workspace, store, category_id=CATEGORY, gender_label="Mujer"):
+    charts = search_grids(
+        workspace,
+        store,
+        grid_filters(workspace, store, category_id, gender_label),
+        category_id,
+    )
+    print(f"匹配 {category_id} / {gender_label} / Genérica 的尺码表：{len(charts)}")
     for result in charts:
         chart_id = chart_id_from_result(result)
         chart = get_grid(workspace, store, chart_id)
@@ -608,6 +619,7 @@ def main():
     query.add_argument("--grid-id", metavar="SIZE_GRID_ID", help="按 ID 查询尺码表及行 ID")
     parser.add_argument("--template", action="append", default=[], metavar="ID=值", help="检查条件，可重复")
     parser.add_argument("--name", default="Camisola mujer talla unica")
+    parser.add_argument("--gender", default="Mujer", help="类目性别模板值，例如 Mujer 或 Hombre")
     parser.add_argument("--size-label", default=SIZE, help="卖家尺码名称，例如 M 或 Única")
     parser.add_argument("--filtrable-sizes", help="系统筛选尺码，逗号分隔，例如 M,L,XL,2XL")
     parser.add_argument("--measure-type", choices=["AUTO", "BODY_MEASURE", "CLOTHING_MEASURE"],
@@ -649,7 +661,7 @@ def main():
                      args.hip_to_cm)):
                 raise RuntimeError("尺码表查询不能与检查模板或建表参数同时使用")
             if args.list_grids:
-                list_grids(workspace, args.store, args.category_id)
+                list_grids(workspace, args.store, args.category_id, args.gender)
             else:
                 if not str(args.grid_id).isdigit():
                     raise RuntimeError("SIZE_GRID_ID 必须是纯数字")
@@ -707,6 +719,7 @@ def main():
             chest_from, chest_to, rows,
             category_id=args.category_id,
             size_label=args.size_label,
+            gender_label=args.gender,
         )
         print("建表请求：" + json.dumps(body, ensure_ascii=False))
         if not args.apply:
