@@ -119,6 +119,7 @@ def test_user_product_item_fields_survive_schema_reconciliation(tmp_path):
 const state={categorySchema:[
  {attribute_id:'PANTIES_NUMBER_BY_PACK', hierarchy:'ITEM',allow_variations:false},
  {attribute_id:'COLOR',hierarchy:'CHILD_PK',allow_variations:true},
+ {attribute_id:'MAIN_COLOR',hierarchy:'CHILD_DEPENDENT',allow_variations:true},
  {attribute_id:'BRAND',hierarchy:'PARENT_PK',allow_variations:false},
  {attribute_id:'SIZE_GRID_ID',hierarchy:'FAMILY',allow_variations:false},
  {attribute_id:'LOCKED',hierarchy:'ITEM',read_only:true}],
@@ -136,4 +137,4 @@ console.log(JSON.stringify({cleared,dims:current.variationDims,rows:current.vari
     assert result['rows']['six']['PANTIES_NUMBER_BY_PACK'] == '6'
     assert result['rows']['eight']['PANTIES_NUMBER_BY_PACK'] == '8'
     assert result['legacy'] == ['COLOR']
-    assert result['candidates'] == ['PANTIES_NUMBER_BY_PACK', 'COLOR']
+    assert result['candidates'] == ['PANTIES_NUMBER_BY_PACK', 'COLOR', 'MAIN_COLOR']

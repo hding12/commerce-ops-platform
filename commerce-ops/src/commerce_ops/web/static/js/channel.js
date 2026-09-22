@@ -787,11 +787,11 @@ export function variationBodyOf(rawVariation, listingMode, memberRows, publishin
   return cleaned;
 }
 
-/** 传统模式按 allow_variations；User Products 按 CHILD_PK / ITEM 层级。 */
+/** 传统模式按 allow_variations；User Products 按 CHILD_PK / CHILD_DEPENDENT / ITEM 层级。 */
 export function variationCapableAttrs(schema, userProduct = false) {
   if (!Array.isArray(schema)) return [];
   return schema.filter((a) => a && a.read_only !== true && (userProduct
-    ? ["CHILD_PK", "ITEM"].includes(a.hierarchy) || (!a.hierarchy && a.allow_variations === true)
+    ? ["CHILD_PK", "CHILD_DEPENDENT", "ITEM"].includes(a.hierarchy) || (!a.hierarchy && a.allow_variations === true)
     : a.allow_variations === true));
 }
 
