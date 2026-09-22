@@ -52,6 +52,28 @@ def matrix_fixture(tmp_path, monkeypatch, *, real_hero=False):
     return runtime, service, variants, expanded
 
 
+def one_size_fixture(tmp_path, monkeypatch):
+    runtime, service = _fixture(tmp_path, monkeypatch)
+    key = "one-size-shirt"
+    image = _MediaRegistrar(runtime).register(key, "one-size-shirt-colors")
+    colors = ("azul", "rosa", "beige", "blanco", "amarillo", "negro", "fucsia")
+    for index, color in enumerate(colors):
+        monkeypatch.setitem(_DIMENSION_CODES, color, "C" + str(index))
+    monkeypatch.setitem(_DIMENSION_CODES, "one_size", "ONE")
+    variants = tuple(Variant(
+        "one-v" + str(index), "one-color-" + str(index), name=color,
+        dimensions=VariantDims(color=color, size="one_size"),
+        detail_media_refs=(MediaRef(sha256=image, filename="one-size.png"),),
+    ) for index, color in enumerate(colors))
+    _seed_revision(runtime, Product(
+        product_id="p-one-size-shirt", product_key=key, name="Camiseta one size",
+        product_type_key="calzado-deportivo", adapter_version="1.0",
+        styles=[Style("style-one-size", "DEFAULT", name="Base", variants=variants)],
+    ), revision_id="one-size-source-revision", revision_number=1)
+    _seed_sku_allocation(runtime, product_key=key, revision_id="one-size-source-revision", category_code="CAL")
+    return runtime, service, variants
+
+
 @pytest.mark.parametrize("fill_color", [False, True])
 def test_matrix_reuses_targets_retires_sources_and_replays(tmp_path, monkeypatch, fill_color):
     runtime, service, sources, expanded = matrix_fixture(tmp_path, monkeypatch, real_hero=fill_color)
@@ -84,6 +106,89 @@ def test_matrix_reuses_targets_retires_sources_and_replays(tmp_path, monkeypatch
     assert replay.assignments == result.assignments
     assert runtime.revision_metadata_repository.latest("grid-shirt").revision_id == result.mutation.revision_id
     assert service._sku.get_product_allocation("grid-shirt") == after
+
+
+def test_one_size_to_selected_size_retires_old_size_only_when_explicit(tmp_path, monkeypatch):
+    """7 个活动 one_size 选择 M 并显式归档旧尺码，旧 SKU 身份仍保留。"""
+    runtime, service, variants = one_size_fixture(tmp_path, monkeypatch)
+    key = "one-size-shirt"
+    before = service._sku.get_product_allocation(key)
+    old_ids = tuple(item.variant_id for item in before.assignments)
+
+    command = SizeConfigurationCommand(
+        product_key=key, expected_revision_id="one-size-source-revision",
+        source_variant_ids=tuple(item.variant_id for item in variants), sizes=("M",),
+        hero_version_id="hero-source", retire_variant_ids=old_ids,
+    )
+    result = service.configure_sizes(command, _context("one-size-to-m"))
+
+    assert result.created_count == 7
+    assert result.reused_count == 0
+    assert result.retired_count == 7
+    product = service._reader.get(key, result.mutation.revision_id)
+    active = [variant for style in product.styles for variant in style.variants
+              if variant.status.value == "active"]
+    assert len(active) == 7
+    assert {variant.dimensions.size for variant in active} == {"m"}
+    assert {variant.variant_id for style in product.styles for variant in style.variants
+            if variant.status.value == "archived"} == set(old_ids)
+    after = service._sku.get_product_allocation(key)
+    assert {item.variant_id for item in after.assignments} == set(old_ids) | {
+        assignment.variant_id for assignment in result.assignments
+    }
+    replay = service.configure_sizes(command, replace(_context("one-size-to-m"), request_id="retry-http"))
+    assert replay.mutation.replayed and replay.assignments == result.assignments
+    with pytest.raises(CommerceOpsError) as caught:
+        service.configure_sizes(replace(command, retire_variant_ids=()), _context("one-size-to-m"))
+    assert caught.value.details["reason"] == "duplicate_mutation_id"
+
+
+def test_one_size_append_keeps_old_skus_without_explicit_retirement(tmp_path, monkeypatch):
+    runtime, service, variants = one_size_fixture(tmp_path, monkeypatch)
+    key = "one-size-shirt"
+    source_ids = tuple(item.variant_id for item in variants)
+    append = service.configure_sizes(SizeConfigurationCommand(
+        product_key=key, expected_revision_id="one-size-source-revision",
+        source_variant_ids=source_ids, sizes=("M",), hero_version_id="hero-source",
+    ), _context("one-size-append"))
+    assert (append.created_count, append.reused_count, append.retired_count) == (7, 0, 0)
+    product = service._reader.get(key, append.mutation.revision_id)
+    assert sum(variant.status.value == "active" for style in product.styles for variant in style.variants) == 14
+
+    old_ids = tuple(item.variant_id for item in service._sku.get_product_allocation(key).assignments
+                    if item.variant_id in source_ids)
+    repaired = service.configure_sizes(SizeConfigurationCommand(
+        product_key=key, expected_revision_id=append.mutation.revision_id,
+        source_variant_ids=source_ids, sizes=("M",), hero_version_id="hero-source",
+        retire_variant_ids=old_ids,
+    ), _context("one-size-repair"))
+    assert (repaired.created_count, repaired.reused_count, repaired.retired_count) == (0, 7, 7)
+    product = service._reader.get(key, repaired.mutation.revision_id)
+    assert sum(variant.status.value == "active" for style in product.styles for variant in style.variants) == 7
+    assert runtime.revision_metadata_repository.latest(key).revision_id == repaired.mutation.revision_id
+
+
+def test_explicit_old_size_retirement_runs_inventory_guard_before_mutation(tmp_path, monkeypatch):
+    runtime, service, variants = one_size_fixture(tmp_path, monkeypatch)
+    key = "one-size-shirt"
+    source_ids = tuple(item.variant_id for item in variants)
+    old_ids = tuple(item.variant_id for item in service._sku.get_product_allocation(key).assignments)
+    before_revision = runtime.revision_metadata_repository.latest(key).revision_id
+    before_allocation = service._sku.get_product_allocation(key)
+
+    def reject(**kwargs):
+        raise InvalidStateError("synthetic inventory is occupied", details={"reason": "inventory_not_zero"})
+
+    monkeypatch.setattr(service._archive_guard, "check", reject)
+    with pytest.raises(CommerceOpsError) as caught:
+        service.configure_sizes(SizeConfigurationCommand(
+            product_key=key, expected_revision_id=before_revision,
+            source_variant_ids=source_ids, sizes=("M",), hero_version_id="hero-source",
+            retire_variant_ids=old_ids,
+        ), _context("one-size-blocked"))
+    assert caught.value.details["reason"] == "inventory_not_zero"
+    assert runtime.revision_metadata_repository.latest(key).revision_id == before_revision
+    assert service._sku.get_product_allocation(key) == before_allocation
 
 
 def test_archive_guard_rejection_preserves_product_and_registry(tmp_path, monkeypatch):

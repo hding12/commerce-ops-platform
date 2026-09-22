@@ -3214,7 +3214,8 @@ async function initPlanPage() {
     const pendingKey = `commerce:size-variants:${state.targetAccountKey}:${productKey}`;
     let pending = null;
     try { pending = JSON.parse(sessionStorage.getItem(pendingKey) || "null"); } catch { /* invalid local state */ }
-    if (pending && (!isOpaqueToken(pending.key) || !pending.body || !Array.isArray(pending.body.source_variant_ids) || !Array.isArray(pending.body.sizes))) pending = null;
+    if (pending && (!isOpaqueToken(pending.key) || !pending.body || !Array.isArray(pending.body.source_variant_ids) || !Array.isArray(pending.body.sizes)
+      || (pending.body.retire_variant_ids != null && !Array.isArray(pending.body.retire_variant_ids)))) pending = null;
     const selected = new Set(state.selected.map(item => item.internal_sku));
     // 重试时源 SKU 可能已经归档；使用本次请求保存的来源显示信息继续原幂等请求。
     let sources = pending && Array.isArray(pending.sources) ? pending.sources : state.options.filter(option => pending
@@ -3223,7 +3224,7 @@ async function initPlanPage() {
     const revision = state.targetRevision;
     const previous = Array.isArray(pending?.previous) ? pending.previous : state.selected.slice();
     try {
-      const {openSizeVariantEditor, groupSizeSources} = await import("/static/js/size_variant_editor.js");
+      const {openSizeVariantEditor, groupSizeSources} = await import("/static/js/size_variant_editor.js?v=size-reconcile-20260922");
       if (!pending && state.targetAccount?.channel === "mercado_libre"
         && (!state.category?.category_id || state.loadedCategoryId !== state.category.category_id)) {
         throw new Error("请先选择类目并加载官方属性，再根据尺码表配置 SKU。");
@@ -3239,15 +3240,8 @@ async function initPlanPage() {
         throw new Error("请先填写并查询尺码表，再按表内尺码配置 SKU。");
       }
       if (chart && !chart.rows?.length) throw new Error("这张尺码表没有可用尺码行，请选择有效尺码表。");
-      openSizeVariantEditor({sources:sources.map(option => ({...option, label:skuLabelText(option)})), previousPlan:!!state.planId, existingOptions:state.options, sizeGrid:chart, initialSizes:pending?.body.sizes || [...new Set(state.options.filter(option => sources.some(source => source.style_key === option.style_key && (source.dimensions?.color || "") === (option.dimensions?.color || ""))).map(option => option.dimensions?.size).filter(Boolean))], initialColors:pending?.body.source_colors || {}, resumePending:!!pending, inventoryUrl:`/products/${encodeURIComponent(productKey)}/inventory`,
+      openSizeVariantEditor({sources:sources.map(option => ({...option, label:skuLabelText(option)})), previousPlan:!!state.planId, existingOptions:state.options, sizeGrid:chart, initialSizes:pending?.body.sizes || [...new Set(state.options.filter(option => sources.some(source => source.style_key === option.style_key && (source.dimensions?.color || "") === (option.dimensions?.color || ""))).map(option => option.dimensions?.size).filter(Boolean))], initialColors:pending?.body.source_colors || {}, initialRetireVariantIds:pending?.body.retire_variant_ids || [], resumePending:!!pending, inventoryUrl:`/products/${encodeURIComponent(productKey)}/inventory`,
         submit:async(body, grid) => {
-          if (!pending && Object.keys(body.source_colors || {}).length) {
-            const sizes = new Set(body.sizes.map(size => size.normalize("NFKC").trim().toLowerCase()));
-            body.retire_variant_ids = state.options.filter(option => !option.dimensions?.color
-              && option.dimensions?.size && sizes.has(option.dimensions.size.normalize("NFKC").trim().toLowerCase())
-              && sources.some(source => body.source_colors[source.variant_id] && source.style_key === option.style_key))
-              .map(option => option.variant_id);
-          }
           pending ||= {key:newOpaqueId(), grid, sources, previous, kind:"configure-sizes", body:{...body, expected_revision_id:revision, hero_version_id:state.heroRef}};
           try { sessionStorage.setItem(pendingKey, JSON.stringify(pending)); }
           catch { throw new Error("浏览器无法保存重试记录，请允许本网站使用会话存储后再生成。"); }

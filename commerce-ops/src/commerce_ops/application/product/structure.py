@@ -802,7 +802,13 @@ class ProductStructureService:
                 raise InvalidStateError("the variant to retire is not active", details={"field": "retire_variant_ids", "reason": "variant_inactive"})
             matching_source = next((item for item in sources if item[1].style_id == retire_style.style_id and item[2].dimensions.color == retire_variant.dimensions.color), None)
             if retire_id in explicit_retire_set:
-                if matching_source is None or retire_variant.dimensions.size is None or retire_variant.dimensions.size not in normalized_sizes or (retire_style.style_id, retire_variant.dimensions.color, retire_variant.dimensions.size) in target_identities:
+                target_identity = (retire_style.style_id, retire_variant.dimensions.color, retire_variant.dimensions.size)
+                if matching_source is None or retire_variant.dimensions.size is None or target_identity in target_identities:
+                    raise _invalid("retire_variant_ids", "invalid_target", "the variant is not an eligible replaced target")
+                source_id, source_style, source_variant, _ = matching_source
+                target_color = source_variant.dimensions.color if source_variant.dimensions.color is not None else colors.get(source_id)
+                fill_color_legacy = source_variant.dimensions.color is None and retire_variant.dimensions.color is None and target_color is not None
+                if retire_variant.dimensions.size in normalized_sizes and not fill_color_legacy:
                     raise _invalid("retire_variant_ids", "invalid_target", "the variant is not an eligible replaced target")
             elif matching_source is None or retire_variant.dimensions.size is not None:
                 raise InvalidStateError("the source variant is not an unsized source", details={"field": "source_variant_ids", "reason": "invalid_source"})
