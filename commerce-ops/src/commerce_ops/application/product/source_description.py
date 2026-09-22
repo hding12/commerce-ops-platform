@@ -133,12 +133,21 @@ class SourceDescriptionPrecondition:
         self._expected_value = expected_value
 
     def check(self, request: MutationRequest, latest: RevisionMetadata | None) -> None:
+        if request.operation != SOURCE_DESCRIPTION_OPERATION:
+            raise ConflictError("the source description mutation operation is invalid",
+                                details={"field": "operation", "reason": "source_description_scope_violation"})
         if latest is None or latest.revision_id != self._expected_revision_id:
             raise ConflictError("the product revision changed before saving the source description",
                                 details={"field": "expected_revision_id", "reason": "revision_conflict"})
         product = self._reader.get(request.snapshot.product_key, self._expected_revision_id)
         if not isinstance(product, Product):
             raise NotFoundError("the requested product does not exist", details={"reason": "product_missing"})
+        if request.snapshot.product_key != product.product_key:
+            raise ConflictError("the source description snapshot targets another product",
+                                details={"field": "product_key", "reason": "source_description_scope_violation"})
+        if request.snapshot.media_manifest_sha256 != latest.media_manifest_sha256:
+            raise ConflictError("the source description snapshot changed media",
+                                details={"field": "media_manifest", "reason": "source_description_scope_violation"})
         if product.source_description != self._expected_value:
             raise ConflictError("the source description changed before saving",
                                 details={"field": "source_description", "reason": "source_description_conflict"})

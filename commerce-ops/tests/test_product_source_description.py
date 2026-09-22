@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from dataclasses import replace
 
 import pytest
@@ -120,7 +121,7 @@ def test_source_description_precondition_rejects_tampered_product_snapshot() -> 
     metadata = RevisionMetadata(
         revision_id="revision-1", product_key=current.product_key, revision_number=1,
         parent_revision_id=None, product_sha256="a" * 64,
-        media_manifest_sha256="b" * 64, mutation_id="initial",
+        media_manifest_sha256=hashlib.sha256(b"{}").hexdigest(), mutation_id="initial",
         changed_by="admin", change_reason="create", restored_from_revision_id=None,
     )
 
@@ -134,3 +135,66 @@ def test_source_description_precondition_rejects_tampered_product_snapshot() -> 
     with pytest.raises(ConflictError) as exc_info:
         checker.check(request, metadata)
     assert exc_info.value.details["reason"] == "source_description_scope_violation"
+
+
+def test_source_description_precondition_rejects_manifest_and_operation_tampering() -> None:
+    current = _product("original")
+    snapshot = RevisionSnapshot(
+        product_key=current.product_key,
+        revision_id="revision-2",
+        product_json=product_to_json(current).encode("utf-8"),
+        media_manifest_json=b"{}",
+    )
+    context = ExecutionContext(
+        actor="admin", source=Source.WEB,
+        capabilities=frozenset({Capability.PRODUCT_WRITE}),
+        idempotency_key="source-edit-2",
+    )
+    request = MutationRequest(
+        mutation_id="source-description-edit-2",
+        operation="product.source-description.update", context=context,
+        snapshot=snapshot, revision_number=2, parent_revision_id="revision-1",
+        change_reason="edit", restored_from_revision_id=None,
+    )
+    metadata = RevisionMetadata(
+        revision_id="revision-1", product_key=current.product_key, revision_number=1,
+        parent_revision_id=None, product_sha256="a" * 64,
+        media_manifest_sha256=hashlib.sha256(b"{}").hexdigest(), mutation_id="initial",
+        changed_by="admin", change_reason="create", restored_from_revision_id=None,
+    )
+
+    class Reader:
+        def get(self, product_key: str, revision_id: str) -> Product:
+            return current
+
+    checker = SourceDescriptionPrecondition(
+        reader=Reader(), expected_revision_id="revision-1", expected_value="original"
+    )
+    manifest_tampered = replace(
+        request,
+        snapshot=RevisionSnapshot(
+            product_key=current.product_key, revision_id="revision-2",
+            product_json=product_to_json(current).encode("utf-8"),
+            media_manifest_json=b'{"changed":true}',
+        ),
+    )
+    with pytest.raises(ConflictError) as manifest_error:
+        checker.check(manifest_tampered, metadata)
+    assert manifest_error.value.details["reason"] == "source_description_scope_violation"
+
+    product_key_tampered = replace(
+        request,
+        snapshot=RevisionSnapshot(
+            product_key="other-product", revision_id="revision-2",
+            product_json=product_to_json(current).encode("utf-8"),
+            media_manifest_json=b"{}",
+        ),
+    )
+    with pytest.raises(ConflictError) as product_key_error:
+        checker.check(product_key_tampered, metadata)
+    assert product_key_error.value.details["reason"] == "source_description_scope_violation"
+
+    operation_tampered = replace(request, operation="product.catalog.update")
+    with pytest.raises(ConflictError) as operation_error:
+        checker.check(operation_tampered, metadata)
+    assert operation_error.value.details["reason"] == "source_description_scope_violation"
