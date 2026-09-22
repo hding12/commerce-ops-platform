@@ -1,9 +1,11 @@
 """颜色×尺码配置的真实持久化验收；全部使用自建临时商品。"""
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 
 from commerce_ops.application.contracts.errors import CommerceOpsError, InvalidStateError
+from commerce_ops.application.inventory import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
 from commerce_ops.application.product.structure import SizeConfigurationCommand, SizeVariantsCommand
 from core.v2 import Product, Style, Variant, VariantDims, MediaRef
 from test_product_size_variants import _fixture, _context
@@ -189,6 +191,99 @@ def test_explicit_old_size_retirement_runs_inventory_guard_before_mutation(tmp_p
     assert caught.value.details["reason"] == "inventory_not_zero"
     assert runtime.revision_metadata_repository.latest(key).revision_id == before_revision
     assert service._sku.get_product_allocation(key) == before_allocation
+
+
+def test_explicit_old_size_retirement_uses_real_sqlite_inventory_guard(tmp_path, monkeypatch):
+    from test_inventory_allocation_sqlite import _set_on_hand
+
+    runtime, service, variants = one_size_fixture(tmp_path, monkeypatch)
+    key = "one-size-shirt"
+    source_ids = tuple(item.variant_id for item in variants)
+    old_ids = tuple(item.variant_id for item in service._sku.get_product_allocation(key).assignments)
+    old_sku = next(item.internal_sku for item in service._sku.get_product_allocation(key).assignments
+                    if item.variant_id == old_ids[0])
+    _set_on_hand(runtime.inventory_ledger, old_sku, 1, "size-reconcile-real-inventory")
+    before_revision = runtime.revision_metadata_repository.latest(key).revision_id
+    before_allocation = service._sku.get_product_allocation(key)
+
+    with pytest.raises(InvalidStateError) as caught:
+        service.configure_sizes(SizeConfigurationCommand(
+            product_key=key, expected_revision_id=before_revision,
+            source_variant_ids=source_ids, sizes=("M",), hero_version_id="hero-source",
+            retire_variant_ids=old_ids,
+        ), _context("size-reconcile-real-inventory"))
+    assert caught.value.details["reason"] == "inventory_not_zero"
+    assert runtime.revision_metadata_repository.latest(key).revision_id == before_revision
+    assert service._sku.get_product_allocation(key) == before_allocation
+
+
+def test_explicit_old_size_retirement_uses_real_sqlite_channel_guard(tmp_path, monkeypatch):
+    from commerce_ops.application.inventory.allocation import ChannelMutationOutcome
+    from commerce_ops.infrastructure.sqlite.allocation_repository import SQLiteChannelAllocationRepository
+    from test_inventory_allocation_sqlite import _apply_and_commit, _change, _set_on_hand, _to_queued
+
+    runtime, service, variants = one_size_fixture(tmp_path, monkeypatch)
+    key = "one-size-shirt"
+    source_ids = tuple(item.variant_id for item in variants)
+    old_ids = tuple(item.variant_id for item in service._sku.get_product_allocation(key).assignments)
+    old_sku = next(item.internal_sku for item in service._sku.get_product_allocation(key).assignments
+                    if item.variant_id == old_ids[0])
+    _set_on_hand(runtime.inventory_ledger, old_sku, 1, "size-reconcile-real-channel")
+    repository = SQLiteChannelAllocationRepository(runtime.database)
+    change = _to_queued(repository, _change("size-reconcile-channel-change", "size-reconcile-channel-operation",
+                                             "synthetic-channel", 1, sku=old_sku))
+    _apply_and_commit(repository, change, ChannelMutationOutcome.CONFIRMED)
+    runtime.inventory_ledger.commit_adjustment(InventoryAdjustmentRequest(
+        operation_id="size-reconcile-channel-clear", actor_id="test", reason="synthetic channel guard",
+        idempotency_key="size-reconcile-channel-clear", occurred_at=datetime.now(timezone.utc),
+        lines=(InventoryAdjustmentLine(internal_sku=old_sku, movement_type=MovementType.MANUAL_ADJUSTMENT, quantity_delta=-1),),
+    ))
+    before_revision = runtime.revision_metadata_repository.latest(key).revision_id
+    before_allocation = service._sku.get_product_allocation(key)
+
+    with pytest.raises(InvalidStateError) as caught:
+        service.configure_sizes(SizeConfigurationCommand(
+            product_key=key, expected_revision_id=before_revision,
+            source_variant_ids=source_ids, sizes=("M",), hero_version_id="hero-source",
+            retire_variant_ids=old_ids,
+        ), _context("size-reconcile-real-channel"))
+    assert caught.value.details["reason"] == "channel_allocation_active"
+    assert runtime.revision_metadata_repository.latest(key).revision_id == before_revision
+    assert service._sku.get_product_allocation(key) == before_allocation
+
+
+def test_retire_ids_reject_unknown_other_group_and_target_combination(tmp_path, monkeypatch):
+    runtime, service, variants = one_size_fixture(tmp_path, monkeypatch)
+    key = "one-size-shirt"
+    source_ids = tuple(item.variant_id for item in variants)
+    before_revision = runtime.revision_metadata_repository.latest(key).revision_id
+    with pytest.raises(CommerceOpsError) as caught:
+        service.configure_sizes(SizeConfigurationCommand(
+            product_key=key, expected_revision_id=before_revision,
+            source_variant_ids=(source_ids[0],), sizes=("M",), hero_version_id="hero-source",
+            retire_variant_ids=("unknown-retire-id",),
+        ), _context("size-reconcile-unknown-retire"))
+    assert caught.value.details["reason"] == "variant_missing"
+    with pytest.raises(CommerceOpsError) as caught:
+        service.configure_sizes(SizeConfigurationCommand(
+            product_key=key, expected_revision_id=before_revision,
+            source_variant_ids=(source_ids[0],), sizes=("M",), hero_version_id="hero-source",
+            retire_variant_ids=(source_ids[1],),
+        ), _context("size-reconcile-other-group-retire"))
+    assert caught.value.details["reason"] == "invalid_target"
+    appended = service.configure_sizes(SizeConfigurationCommand(
+        product_key=key, expected_revision_id=before_revision,
+        source_variant_ids=source_ids, sizes=("M",), hero_version_id="hero-source",
+    ), _context("size-reconcile-target-seed"))
+    target_id = appended.assignments[0].variant_id
+    with pytest.raises(CommerceOpsError) as caught:
+        service.configure_sizes(SizeConfigurationCommand(
+            product_key=key, expected_revision_id=appended.mutation.revision_id,
+            source_variant_ids=source_ids, sizes=("M",), hero_version_id="hero-source",
+            retire_variant_ids=(target_id,),
+        ), _context("size-reconcile-target-retire"))
+    assert caught.value.details["reason"] == "invalid_target"
+    assert runtime.revision_metadata_repository.latest(key).revision_id == appended.mutation.revision_id
 
 
 def test_archive_guard_rejection_preserves_product_and_registry(tmp_path, monkeypatch):

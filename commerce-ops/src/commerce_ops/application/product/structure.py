@@ -523,10 +523,7 @@ class ProductStructureService:
                                 status=target.status, fields=target.fields,
                                 variants=tuple(target.variants) + (variant,))
             styles = tuple(replacement if item.style_key == target.style_key else item for item in product.styles)
-        updated = Product(product.product_id, product.product_key, product.name,
-                          product_type_key=product.product_type_key, adapter_version=product.adapter_version,
-                          legacy_key=product.legacy_key, status=product.status, fields=product.fields,
-                          styles=styles, supplementary_facts=product.supplementary_facts)
+        updated = replace(product, styles=styles)
         self._validate_addition(updated, definition, style_id, variant)
         revision_id = hashlib.sha256((expected + ':' + (context.idempotency_key or context.request_id or variant_id)).encode()).hexdigest()
         snapshot = self._snapshots.make_snapshot(updated, revision_id) if hasattr(self._snapshots, "make_snapshot") else None
@@ -1037,10 +1034,7 @@ class ProductStructureService:
             replace(style, variants=tuple(style.variants) + tuple(grouped[style.style_id]))
             for style in product.styles
         )
-        updated = Product(product.product_id, product.product_key, product.name,
-                          product_type_key=product.product_type_key, adapter_version=product.adapter_version,
-                          legacy_key=product.legacy_key, status=product.status, fields=product.fields,
-                          styles=new_styles, supplementary_facts=product.supplementary_facts)
+        updated = replace(product, styles=new_styles)
         for _, style, variant, _ in generated:
             self._validate_addition(updated, definition, style.style_id, variant)
 
