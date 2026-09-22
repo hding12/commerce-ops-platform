@@ -32,3 +32,10 @@ def test_no_invented_variant_status_or_stock_for_user_product():
     values = observed_item_values({"id": "MLC000001", "status": "active", "user_product_id": "MLCU000001"})
     assert "available_quantity" not in values
     assert not any(k.startswith("variation.") for k in values)
+
+
+def test_invalid_variant_quantities_are_not_rounded_into_inventory():
+    values = observed_item_values({"variations": [{"id": 123, "available_quantity": 1.5,
+                                                  "sold_quantity": -1}]})
+    assert "variation.123.available_quantity" not in values
+    assert "variation.123.sold_quantity" not in values

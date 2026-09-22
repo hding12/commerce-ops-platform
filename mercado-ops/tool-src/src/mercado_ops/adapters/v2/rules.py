@@ -941,7 +941,13 @@ def observed_item_values(item_doc: Mapping[str, Any]) -> dict[str, int | str]:
                 continue
             prefix = f"variation.{variant_id}."
             for field in ("price", "available_quantity", "sold_quantity"):
-                value = scalar_int(variation.get(field))
+                raw_value = variation.get(field)
+                # 数量只能采用平台实际返回的非负整数，不能把小数四舍五入成库存。
+                if field != "price" and (
+                    isinstance(raw_value, bool) or not isinstance(raw_value, int) or raw_value < 0
+                ):
+                    continue
+                value = scalar_int(raw_value)
                 if value is not None:
                     result[prefix + field] = value
             attributes = variation.get("attributes")
