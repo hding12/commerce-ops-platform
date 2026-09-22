@@ -254,6 +254,8 @@
           <section id="detail-styles" class="section-panel" aria-labelledby="styles-title">
             <header class="panel-head">
               <h2 id="styles-title">款式与变体</h2>
+              {% if can_write %}<button type="button" class="button button-primary" data-configure-product-sizes disabled>批量配置尺码</button>{% endif %}
+              <p role="status" data-product-size-status hidden></p>
               {% if can_write %}<div class="structure-actions" data-structure-actions hidden>
                 <button type="button" class="button button-primary" data-create-style>新增款式</button>
                 <button type="button" class="button button-secondary" data-create-variant>新增变体</button>
@@ -373,6 +375,7 @@
 {% endblock %}
 
 {% block scripts %}
+  <script type="module" src="/static/js/product_size_editor.js?v=bulk-sizes-20260922"></script>
   {# 共享图片预览层（稳定全局入口 window.CommerceOpsMediaPreview）。 #}
   <script type="module" src="/static/js/media_preview.js"></script>
   {# 本页只读媒体模块：经既有 media-workspace / hero-versions 组合展示预览。 #}
