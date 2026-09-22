@@ -1,0 +1,34 @@
+"""只读商品状态投影：合成文档，不访问渠道。"""
+from mercado_ops.adapters.v2.rules import observed_item_values
+from mercado_ops.adapters.v2.contracts import ListingStatusResult
+
+
+def test_member_observations_use_exact_external_id_and_preserve_zero():
+    values = observed_item_values({
+        "id": "MLC000001", "status": "paused", "user_product_id": "MLCU000001",
+        "family_id": "family1", "tags": ["moderation_penalty"], "sold_quantity": 0,
+        "variations": [{"id": 123, "price": 12000, "available_quantity": 0,
+                        "sold_quantity": 2, "attributes": [{"id": "SELLER_SKU", "value_name": "SKU-A"}]},
+                       {"id": 456, "available_quantity": 8}],
+    })
+    assert values["variation.123.available_quantity"] == 0
+    assert values["variation.123.seller_sku"] == "SKU-A"
+    assert values["variation.456.available_quantity"] == 8
+    assert "variation.456.price" not in values
+    assert values["user_product_id"] == "MLCU000001"
+    assert values["family_id"] == "family1"
+    assert values["sold_quantity"] == 0
+    assert values["tags"] == "moderation_penalty"
+    ListingStatusResult(found=True, external_listing_id="MLC000001", values=values)
+
+
+def test_malformed_variant_identifiers_and_booleans_are_not_observations():
+    values = observed_item_values({"variations": [None, {"id": True, "available_quantity": 7},
+        {"id": "../bad", "available_quantity": 4}, {"id": 10, "available_quantity": True}]})
+    assert not any(k.startswith("variation.") for k in values)
+
+
+def test_no_invented_variant_status_or_stock_for_user_product():
+    values = observed_item_values({"id": "MLC000001", "status": "active", "user_product_id": "MLCU000001"})
+    assert "available_quantity" not in values
+    assert not any(k.startswith("variation.") for k in values)

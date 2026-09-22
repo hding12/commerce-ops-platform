@@ -896,11 +896,20 @@ def observed_item_values(item_doc: Mapping[str, Any]) -> dict[str, int | str]:
         ("currency_id", "currency_id"),
         ("condition", "condition"),
         ("listing_type_id", "listing_type_id"),
+        ("user_product_id", "user_product_id"),
+        ("family_id", "family_id"),
+        ("catalog_product_id", "catalog_product_id"),
+        ("last_updated", "last_updated"),
     )
     for source_key, target_key in scalar_pairs:
         value = scalar_text(item_doc.get(source_key))
         if value is not None:
             result[target_key] = value
+    tags = item_doc.get("tags")
+    if isinstance(tags, list):
+        labels = [text for tag in tags if (text := scalar_text(tag))]
+        if labels:
+            result["tags"] = ",".join(labels)
     sub_status = item_doc.get("sub_status")
     if isinstance(sub_status, list):
         parts = [scalar_text(item) for item in sub_status if scalar_text(item) is not None]
@@ -909,6 +918,7 @@ def observed_item_values(item_doc: Mapping[str, Any]) -> dict[str, int | str]:
     for source_key, target_key in (
         ("price", "price"),
         ("available_quantity", "available_quantity"),
+        ("sold_quantity", "sold_quantity"),
     ):
         value = scalar_int(item_doc.get(source_key))
         if value is not None:
@@ -919,6 +929,29 @@ def observed_item_values(item_doc: Mapping[str, Any]) -> dict[str, int | str]:
     variations = item_doc.get("variations")
     if isinstance(variations, list):
         result["variations_count"] = len(variations)
+        # 保持冻结的标量 Snapshot 合同，以外部变体 ID 精确关联，不能按数组顺序配 SKU。
+        for variation in variations:
+            if not isinstance(variation, Mapping):
+                continue
+            raw_id = variation.get("id")
+            if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)):
+                continue
+            variant_id = str(raw_id)
+            if not variant_id.isascii() or not variant_id.isdecimal():
+                continue
+            prefix = f"variation.{variant_id}."
+            for field in ("price", "available_quantity", "sold_quantity"):
+                value = scalar_int(variation.get(field))
+                if value is not None:
+                    result[prefix + field] = value
+            attributes = variation.get("attributes")
+            if isinstance(attributes, list):
+                for attribute in attributes:
+                    if isinstance(attribute, Mapping) and attribute.get("id") == "SELLER_SKU":
+                        value = scalar_text(attribute.get("value_name"))
+                        if value:
+                            result[prefix + "seller_sku"] = value
+                        break
     return result
 
 
