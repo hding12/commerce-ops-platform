@@ -6,11 +6,10 @@ if (root) {
   const tabs = root.querySelector("[data-channel-tabs]");
   const status = root.querySelector("[data-channel-status]");
   const results = root.querySelector("[data-channel-results]");
-  const sentinel = root.querySelector("[data-channel-entry-sentinel]");
   const channelNames = { mercado_libre: "美客多", paris: "Paris" };
   const statusNames = {
     active: "在线", paused: "暂停", closed: "已关闭", under_review: "审核中",
-    inactive: "未激活", not_yet_active: "尚未激活", stopped: "已停止", deleted: "已删除",
+    inactive: "未激活", stopped: "已停止", deleted: "已删除",
   };
   const lifecycleNames = {
     active: "本地已发布", stopping: "本地下架中", stopped: "本地已停用",
@@ -46,9 +45,13 @@ if (root) {
     return null;
   };
   const statusText = (value) => value === null || value === undefined || value === "" ? "未知" : (statusNames[value] ? `${statusNames[value]}（${value}）` : `未知（${value}）`);
-  const subStatusNames = { not_yet_active: "尚未激活", under_review: "审核中", paused: "暂停", closed: "已关闭" };
-  const tokenText = (value) => value === null || value === undefined || value === "" ? "未知" : `${subStatusNames[value] || "未知"}（${value}）`;
-  const saleText = (value) => value === "active" ? "在售（active）" : value === null || value === undefined || value === "" ? "未知" : `非在售（${value}）`;
+  const subStatusNames = {
+    not_yet_active: "尚未激活",
+    out_of_stock: "缺货", paused_by_seller: "卖家暂停", waiting_for_patch: "等待修复",
+    forbidden: "受限", held: "暂存", picture_download_pending: "等待下载图片",
+    picture_downloading_pending: "等待图片下载", pending_documentation: "等待资料",
+  };
+  const tokenText = (value) => value === null || value === undefined || value === "" ? "未知" : String(value).split(",").map((token) => token.trim()).filter(Boolean).map((token) => `${subStatusNames[token] || "未知"}（${token}）`).join("，") || "未知";
   const formatTime = (value) => value ? String(value).replace("T", " ").replace("+00:00", " UTC") : "—";
   const dlItem = (label, value, cls = "") => {
     const wrap = document.createElement("div");
@@ -75,14 +78,13 @@ if (root) {
   };
   const renderMember = (member, query, listing) => {
     const values = snapshotValues(query);
-    const remoteStatus = valueOf(values, ["status", "channel_status", "item_status"]);
     const row = document.createElement("li"); row.className = "product-channel-member";
     const identity = document.createElement("div"); identity.className = "product-channel-member-identity";
     addText(identity, "SKU ", member.internal_sku); identity.append(document.createTextNode(" · "));
     addText(identity, "变体 ", member.variant_key); identity.append(document.createElement("br"));
     addText(identity, "external_variant_id ", member.external_variant_id);
     const facts = document.createElement("dl"); facts.className = "product-channel-member-facts";
-    facts.append(dlItem("seller_sku", member.seller_sku || member.internal_sku), dlItem("价格", memberValue(values, member, listing, "price", ["price", "price_clp"])), dlItem("可售数量", memberValue(values, member, listing, "available_quantity", ["available_quantity", "available_units", "quantity"])), dlItem("已售", memberValue(values, member, listing, "sold_quantity", ["sold_quantity"])));
+    facts.append(dlItem("seller_sku", memberValue(values, member, listing, "seller_sku", null) || member.seller_sku || member.internal_sku), dlItem("价格", memberValue(values, member, listing, "price", ["price", "price_clp"])), dlItem("可售数量", memberValue(values, member, listing, "available_quantity", ["available_quantity", "available_units", "quantity"])), dlItem("已售", memberValue(values, member, listing, "sold_quantity", ["sold_quantity"])));
     const note = document.createElement("p"); note.className = "muted product-channel-member-note";
     if (listing.listing_mode === "one_listing_with_variations") note.textContent = "传统变体继承 Listing 渠道状态；成员数据按 external_variant_id 对应。";
     row.append(identity, facts, note); return row;
@@ -95,15 +97,18 @@ if (root) {
     const local = document.createElement("span"); local.className = "badge badge-neutral"; local.textContent = listing.external_listing_id ? (lifecycleNames[listing.lifecycle_status] || `本地状态（${listing.lifecycle_status || "unknown"}）`) : "尚未发布/未关联外部 ID";
     head.append(title, local); card.append(head);
     const values = snapshotValues(query);
+    const remoteStatus = valueOf(values, ["status", "channel_status", "item_status"]);
     const queryState = document.createElement("p"); queryState.className = `product-channel-query ${query?.query_status === "succeeded" && query.snapshot ? "is-success" : "is-failure"}`;
-    if (payload?.error && query?.snapshot) queryState.textContent = `实时查询失败；以下为历史快照（${formatTime(query.snapshot.observed_at)}），不代表当前渠道状态`;
+    if (!listing.external_listing_id) queryState.textContent = "尚未发布/未关联外部 ID，未发起渠道查询。";
+    else if (payload?.error && query?.snapshot) queryState.textContent = `实时查询失败；以下为历史快照（${formatTime(query.snapshot.observed_at)}），不代表当前渠道状态`;
     else if (payload?.error) queryState.textContent = "实时查询失败；没有可用历史快照。";
     else if (!query) queryState.textContent = "账号已停用或暂未查询；未发起渠道请求。";
     else if (query.query_status === "succeeded" && query.snapshot) queryState.textContent = `实时查询成功 · ${formatTime(query.queried_at)}`;
+    else if (query.query_status === "succeeded") queryState.textContent = "实时查询响应异常；没有可用历史快照。";
     else queryState.textContent = query.snapshot_is_stale ? `实时查询失败 · 以下为历史快照（${formatTime(query.snapshot?.observed_at)}），不代表当前渠道状态` : "实时查询失败 · 没有可用历史快照";
     card.append(queryState);
     const meta = document.createElement("dl"); meta.className = "product-channel-facts";
-    meta.append(dlItem("Listing 外部 ID", listing.external_listing_id), dlItem("本地生命周期", listing.external_listing_id ? (lifecycleNames[listing.lifecycle_status] || listing.lifecycle_status) : "尚未发布/未关联外部 ID"), dlItem("渠道状态", statusText(remoteStatus)), dlItem("在线销售", saleText(remoteStatus)), dlItem("sub_status", tokenText(valueOf(values, ["sub_status"]))), dlItem("价格", valueOf(values, ["price", "price_clp"])), dlItem("币种", valueOf(values, ["currency_id", "currency"])), dlItem("可售数量", valueOf(values, ["available_quantity", "available_units", "quantity"])), dlItem("已售", valueOf(values, ["sold_quantity"])), dlItem("UP ID", valueOf(values, ["user_product_id"])), dlItem("Family ID", valueOf(values, ["family_id"])), dlItem("Catalog Product ID", valueOf(values, ["catalog_product_id"])), dlItem("标签", valueOf(values, ["tags"])));
+    meta.append(dlItem("Listing 外部 ID", listing.external_listing_id), dlItem("本地生命周期", listing.external_listing_id ? (lifecycleNames[listing.lifecycle_status] || listing.lifecycle_status) : "尚未发布/未关联外部 ID"), dlItem("渠道状态", statusText(remoteStatus)), dlItem("sub_status", tokenText(valueOf(values, ["sub_status"]))), dlItem("价格", valueOf(values, ["price", "price_clp"])), dlItem("币种", valueOf(values, ["currency_id", "currency"])), dlItem("可售数量", valueOf(values, ["available_quantity", "available_units", "quantity"])), dlItem("已售", valueOf(values, ["sold_quantity"])), dlItem("UP ID", valueOf(values, ["user_product_id"])), dlItem("Family ID", valueOf(values, ["family_id"])), dlItem("Catalog Product ID", valueOf(values, ["catalog_product_id"])), dlItem("标签", valueOf(values, ["tags"])));
     card.append(meta);
     const link = makeLink(valueOf(values, ["permalink", "url", "permalink_url"]), listing.channel); if (link) card.append(link);
     const members = document.createElement("ul"); members.className = "product-channel-members";
@@ -126,7 +131,8 @@ if (root) {
           const response = await fetch(`/api/v1/channel/listings/${encodeURIComponent(listing.channel_account_key)}/${encodeURIComponent(listing.listing_key)}`, { signal, headers: { Accept: "application/json" } });
           if (!response.ok) throw new Error("request failed");
           const data = (await response.json()).data || {};
-          if (!data.listing || data.listing.listing_key !== listing.listing_key || data.listing.channel_account_key !== listing.channel_account_key || data.listing.product_key !== productKey) throw new Error("invalid response");
+          if (signal.aborted) return;
+          if (!data.listing || data.listing.listing_key !== listing.listing_key || data.listing.channel !== listing.channel || data.listing.channel_account_key !== listing.channel_account_key || data.listing.product_key !== productKey || data.listing.external_listing_id !== listing.external_listing_id) throw new Error("invalid response");
           const query = data.query;
           if (query?.snapshot) historyByListing.set(`${listing.channel_account_key}/${listing.listing_key}/${listing.external_listing_id || ""}`, query.snapshot);
           payloads.set(index, data);
@@ -195,7 +201,7 @@ if (root) {
     const entry = entries[0];
     if (entry.isIntersecting) { if (!entered) { entered = true; load(); } } else { entered = false; if (controller) controller.abort(); }
   }, { threshold: 0 });
-  observer.observe(sentinel || root);
+  observer.observe(root);
   const channelLink = document.querySelector('a[href="#detail-channels"]');
   channelLink?.addEventListener("click", () => { if (!entered) { entered = true; load(); } });
   window.addEventListener("hashchange", () => { if (window.location.hash === "#detail-channels" && !entered) { entered = true; load(); } });

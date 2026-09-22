@@ -1,6 +1,5 @@
 /* 商品工作台渠道状态：沿用 catalog.css token，窄屏单列且允许长 token 换行。 */
 .product-channels-panel { min-width: 0; }
-.channel-entry-sentinel { display: block; height: 1px; margin-top: -1px; }
 .channel-tabs { display: flex; flex-wrap: wrap; gap: var(--space-1); margin: 0 0 var(--space-2); }
 .channel-tab { border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); padding: 7px 14px; cursor: pointer; }
 .channel-tab[aria-selected="true"] { border-color: var(--primary); background: var(--primary); color: #fff; }

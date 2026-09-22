@@ -380,11 +380,10 @@
 
           {% if request.app.state.channel_pages_enabled %}
           <section id="detail-channels" class="section-panel product-channels-panel" aria-labelledby="channels-title" data-product-channels>
-            <span class="channel-entry-sentinel" data-channel-entry-sentinel aria-hidden="true"></span>
             <header class="panel-head">
               <p class="catalog-kicker">只读实时查询</p>
               <h2 id="channels-title">渠道链接与状态</h2>
-              <p class="panel-desc muted">进入本分区后读取已关联 Listing；选择渠道后才查询该渠道的实时状态。</p>
+              <p class="panel-desc muted">进入后自动查询当前渠道；切换标签查看其他渠道的实时状态。</p>
             </header>
             <div class="channel-tabs" role="tablist" aria-label="渠道" data-channel-tabs></div>
             <div class="channel-panel-status" role="status" aria-live="polite" data-channel-status>正在读取渠道关联…</div>
