@@ -429,6 +429,22 @@
 .sku-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .sku-actions .hint { margin: 2px 0 0; width: 100%; }
 
+.sku-view-controls { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+.bulk-panel {
+  border: 1px solid var(--border); border-left: 3px solid var(--primary);
+  border-radius: 6px; background: var(--bg); padding: 12px; margin: 10px 0;
+}
+.bulk-panel h4 { margin: 0 0 4px; }
+.bulk-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }
+.bulk-controls label { display: grid; gap: 4px; font-size: 0.86em; font-weight: 600; }
+.bulk-controls input, .bulk-controls select { min-width: 145px; }
+.bulk-preview { margin-top: 10px; max-height: 260px; overflow: auto; }
+.bulk-preview-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; }
+.bulk-preview-item { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.bulk-preview-item.is-risk { color: var(--risk); }
+.bulk-checkbox { width: 1.1em; height: 1.1em; accent-color: var(--primary); }
+.bulk-lock-note { color: var(--risk); font-weight: 600; }
+
 /* ---------- 按钮（共享于操作/重分配；写操作真实 type=button） ---------- */
 .inv-btn {
   font: inherit;

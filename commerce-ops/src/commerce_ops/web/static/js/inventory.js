@@ -186,6 +186,88 @@ export function parseCostText(raw) {
   return parseBound(raw, { min: 1, what: "金额" });
 }
 
+//: 缺失 status 只兼容旧 fixture；显式未知值保持不可编辑。
+export function bulkSkuStatus(sku) {
+  const value = sku && sku.status;
+  if (value === undefined || value === null || value === "active") return "active";
+  if (value === "archived") return "archived";
+  return "unknown";
+}
+
+export function bulkEditableSkus(skus, canWrite, flags, action) {
+  if (!canWrite || !Array.isArray(skus) || SKU_ACTIONS.indexOf(action) < 0) return [];
+  if (flags && typeof flags === "object" && flags[action] === false) return [];
+  return skus.filter((sku) => bulkSkuStatus(sku) === "active"
+    && isSkuToken(sku && sku.internal_sku));
+}
+
+//: 先整批校验，再生成逐行固定请求体 / 幂等键；失败时不返回任何请求。
+export function buildBulkOperations(skus, action, rawValue, rawReason, keyFactory) {
+  const selected = Array.isArray(skus) ? skus : [];
+  if (selected.length === 0) return { ok: false, message: "请至少选择一个活动 SKU", items: [] };
+  if (!["receive", "stocktake", "record_cost"].includes(action)) {
+    return { ok: false, message: "不支持的批量操作", items: [] };
+  }
+  const parsed = action === "stocktake" ? parseActualText(rawValue)
+    : action === "record_cost" ? parseCostText(rawValue) : parseQuantityText(rawValue);
+  if (!parsed.ok) return { ok: false, message: parsed.message, items: [] };
+  const reason = typeof rawReason === "string" ? rawReason.trim() : "";
+  const reasonProblem = reasonError(reason);
+  if (reasonProblem) return { ok: false, message: reasonProblem, items: [] };
+  if (selected.some((sku) => bulkSkuStatus(sku) !== "active"
+      || !isSkuToken(sku && sku.internal_sku))) {
+    return { ok: false, message: "所选项目包含非活动或无效 SKU，请重新选择", items: [] };
+  }
+  if (typeof keyFactory !== "function") {
+    return { ok: false, message: "无法创建安全请求标识，请刷新后重试", items: [] };
+  }
+  const items = selected.map((sku) => {
+    let body;
+    if (action === "receive") {
+      body = { action, internal_sku: sku.internal_sku, quantity: parsed.value, reason };
+    } else if (action === "stocktake") {
+      body = { action, internal_sku: sku.internal_sku, actual_quantity: parsed.value, reason };
+    } else {
+      body = { action, internal_sku: sku.internal_sku, amount: parsed.value,
+        currency: "CLP", reason, set_as_current: true };
+    }
+    return { body, bodyText: JSON.stringify(body), key: keyFactory(), status: "pending", message: "" };
+  });
+  return { ok: true, items };
+}
+
+//: 顺序执行并在第一项失败 / 未知时停止；成功项和原 key/body 原地保留供显式恢复。
+export async function runBulkOperations(items, send, onProgress = () => {}) {
+  let stoppedAt = null;
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    if (item.status === "succeeded") continue;
+    if (item.status === "failed") { stoppedAt = index; break; }
+    item.status = "in_flight";
+    try {
+      await onProgress(items, index);
+    } catch (error) {
+      item.status = "pending";
+      item.message = "无法保存恢复记录，本批次未发送";
+      stoppedAt = index;
+      break;
+    }
+    try {
+      await send(item.bodyText, item.key);
+      item.status = "succeeded";
+      item.message = "已保存";
+    } catch (error) {
+      item.status = error && error.unknown === true ? "unknown" : "failed";
+      item.message = error && error.message ? error.message : ERROR_FALLBACK_TEXT;
+      stoppedAt = index;
+      await onProgress(items, index);
+      break;
+    }
+    await onProgress(items, index);
+  }
+  return { items, stoppedAt, complete: items.every((item) => item.status === "succeeded") };
+}
+
 //: 原因必填（去除首尾空白后非空）。
 export function reasonError(raw) {
   const text = typeof raw === "string" ? raw.trim() : "";
@@ -599,24 +681,31 @@ function newOpaqueId() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function apiFetch(path, { method = "GET", body } = {}) {
+async function apiFetch(path, { method = "GET", body, idempotencyKey } = {}) {
   const headers = {};
   if (method !== "GET") {
     headers["X-CSRF-Token"] = readMeta("csrf-token");
     headers["Content-Type"] = "application/json";
-    headers["Idempotency-Key"] = newOpaqueId();
+    headers["Idempotency-Key"] = idempotencyKey || newOpaqueId();
   }
   let resp;
   try {
     resp = await fetch(path, { method, headers, body });
   } catch {
-    throw new Error("无法连接服务，请检查网络后重试");
+    const error = new Error("无法确认服务是否收到本次请求；可按原请求标识重试");
+    error.unknown = true;
+    throw error;
   }
   let payload = null;
   try {
     payload = await resp.json();
   } catch {
     /* 非 JSON 正文不解析 */
+  }
+  if (method !== "GET" && resp.status >= 500) {
+    const error = new Error("服务未能确认本次请求结果；可按原请求标识重试");
+    error.unknown = true;
+    throw error;
   }
   if (!resp.ok || (payload && payload.error)) {
     const reason = errorReason(payload);
@@ -627,6 +716,11 @@ async function apiFetch(path, { method = "GET", body } = {}) {
       throw new Error("页面令牌已更新，正在刷新…");
     }
     throw new Error(apiErrorZh(payload));
+  }
+  if (method !== "GET" && payload === null) {
+    const error = new Error("服务响应无法解析，本次请求结果未知；可按原请求标识重试");
+    error.unknown = true;
+    throw error;
   }
   return payload;
 }
@@ -762,7 +856,7 @@ function clearAlert() {
  * 页面状态与串行写队列
  * ------------------------------------------------------------------------- */
 
-let state = null; // { key, section, canWrite, data, movements, selectedSku }
+let state = null; // 页面状态；bulkDraft 只包含本批非凭证请求快照。
 
 let writeTail = Promise.resolve();
 let busy = false;
@@ -836,6 +930,7 @@ function renderAll(keepEntry) {
   renderSummary();
   renderBlocked();
   renderSkuTable();
+  renderBulkPanel();
   renderHistory();
   renderReallocation();
   if (!keepEntry) {
@@ -872,8 +967,9 @@ function renderIdentity() {
   if (stats) {
     const values = [
       pick(data, "style_count", 0),
-      pick(data, "variant_count", 0),
-      Array.isArray(data.skus) ? data.skus.length : 0,
+      Number.isInteger(pick(data, "active_variant_count"))
+        ? data.active_variant_count : "—",
+      Array.isArray(data.skus) ? data.skus.filter((sku) => bulkSkuStatus(sku) === "active").length : 0,
     ];
     const cells = stats.querySelectorAll(".stat-value");
     values.forEach((v, i) => {
@@ -926,44 +1022,60 @@ function renderSummary() {
   const node = byId("summary-chips");
   if (!node) return;
   const skus = Array.isArray(state.data.skus) ? state.data.skus : [];
-  let total = 0;
-  let confirmed = 0;
-  let unknown = 0;
-  let remaining = 0;
-  let missingCost = 0;
+  let activeStock = 0;
+  let archivedStock = 0;
+  let activeConfirmed = 0;
+  let activeUnknown = 0;
+  let activeRemaining = 0;
+  let activeMissingCost = 0;
+  let activeCount = 0;
+  let archivedCount = 0;
+  let statusReviewCount = 0;
   for (const s of skus) {
-    total += balanceOnHand(s);
+    const status = bulkSkuStatus(s);
+    if (status === "active") {
+      activeCount += 1;
+      activeStock += balanceOnHand(s);
+      if (pick(s, "cost_current") == null) activeMissingCost += 1;
+    } else if (status === "archived") {
+      archivedCount += 1;
+      archivedStock += balanceOnHand(s);
+    } else {
+      statusReviewCount += 1;
+    }
     const avail = availabilityOf(s);
-    if (avail) {
-      confirmed += Number.isInteger(avail.confirmed_allocated)
+    if (status === "active" && avail) {
+      activeConfirmed += Number.isInteger(avail.confirmed_allocated)
         ? avail.confirmed_allocated : 0;
-      unknown += Number.isInteger(avail.unknown_exposure)
+      activeUnknown += Number.isInteger(avail.unknown_exposure)
         ? avail.unknown_exposure : 0;
-      remaining += Number.isInteger(avail.remaining_publishable)
+      activeRemaining += Number.isInteger(avail.remaining_publishable)
         ? avail.remaining_publishable : 0;
     }
-    if (pick(s, "cost_current") == null) missingCost += 1;
   }
   const chips = node.querySelectorAll(".chip-value");
   const values = [
-    skus.length,
-    fmtInt(total),
-    fmtInt(confirmed + unknown),
-    fmtInt(remaining),
-    fmtInt(missingCost),
+    activeCount,
+    fmtInt(activeStock),
+    fmtInt(activeConfirmed + activeUnknown),
+    fmtInt(activeRemaining),
+    fmtInt(activeMissingCost),
+    archivedCount,
+    fmtInt(archivedStock),
+    statusReviewCount,
   ];
   values.forEach((v, i) => {
     if (chips[i]) chips[i].textContent = String(v);
   });
   if (chips[4]) {
-    chips[4].className = "chip-value" + (missingCost > 0 ? " is-warn" : "");
-    chips[4].title = missingCost > 0
-      ? "存在无采购成本记录的 SKU；缺成本仅提示，不阻断库存操作"
+    chips[4].className = "chip-value" + (activeMissingCost > 0 ? " is-warn" : "");
+    chips[4].title = activeMissingCost > 0
+      ? "活动 SKU 中存在无采购成本记录的 SKU；缺成本仅提示，不阻断库存操作"
       : "全部 SKU 已有采购成本";
   }
-  if (chips[2]) {
-    chips[2].title = "确认占用 + 不确定占用（渠道发布）";
-  }
+  if (chips[2]) chips[2].title = "仅活动 SKU：确认占用 + 不确定占用（渠道发布）";
+  if (chips[6]) chips[6].title = "归档 SKU 保留历史库存；不计入活动库存";
+  if (chips[7]) chips[7].className = "chip-value" + (statusReviewCount > 0 ? " is-warn" : "");
 }
 
 function renderBlocked() {
@@ -1031,7 +1143,7 @@ function blockedCard(b, sku) {
     disabled: !canReceive,
   });
   addBtn.addEventListener("click", () => {
-    if (isBusy()) { alertError("上一操作仍在保存，请稍候再试"); return; }
+    if (isBusy() || state.bulkDraft) { alertError("批量操作尚未完成，请先处理当前批次"); return; }
     const target = skuOf(sku);
     if (!target) { alertError("未找到对应 SKU，请刷新后重试"); return; }
     openStockEntry("receive", sku);
@@ -1069,21 +1181,484 @@ function thumbnailCell(sku) {
   return wrap;
 }
 
+const bulkStoreKey = () => `commerce-ops:inventory-bulk:${state.key}`;
+
+function skuSelectable(sku) {
+  return bulkSkuStatus(sku) === "active" && isSkuToken(sku && sku.internal_sku);
+}
+
+function updateSelectAll() {
+  const all = document.querySelectorAll("input[data-bulk-sku]");
+  const selectAll = byId("bulk-select-all");
+  if (!selectAll) return;
+  const checked = Array.from(all).filter((input) => input.checked).length;
+  selectAll.checked = all.length > 0 && checked === all.length;
+  selectAll.indeterminate = checked > 0 && checked < all.length;
+}
+
+function updateBulkSelection() {
+  const count = byId("bulk-selection-count");
+  if (count) count.textContent = `已选择 ${state.selectedBulkSkus.length} 个活动 SKU`;
+  for (const input of document.querySelectorAll("input[data-bulk-sku]")) {
+    input.checked = state.selectedBulkSkus.includes(input.dataset.bulkSku);
+  }
+  updateSelectAll();
+  renderBulkPreview();
+}
+
+function selectedBulkRows() {
+  return state.selectedBulkSkus.map((code) => skuOf(code)).filter(Boolean);
+}
+
+function currentBulkAction() {
+  const select = byId("bulk-operation");
+  return select ? select.value : "receive";
+}
+
+function renderBulkPreview() {
+  const host = byId("bulk-preview");
+  if (!host || state.bulkDraft) return;
+  clearNode(host);
+  const rows = selectedBulkRows();
+  const action = currentBulkAction();
+  const raw = byId("bulk-value") ? byId("bulk-value").value : "";
+  const reason = byId("bulk-reason") ? byId("bulk-reason").value : "";
+  const parsed = action === "stocktake" ? parseActualText(raw)
+    : action === "record_cost" ? parseCostText(raw) : parseQuantityText(raw);
+  const reasonProblem = reasonError(reason);
+  if (rows.length === 0) {
+    host.append(el("p", { class: "muted", text: "请选择活动 SKU 后预览。" }));
+    return;
+  }
+  if (reasonProblem) host.append(el("p", { class: "entry-status is-warn", text: reasonProblem }));
+  const preview = el("ul", { class: "bulk-preview-list" });
+  for (const sku of rows) {
+    const current = balanceOnHand(sku);
+    const valueInput = el("input", { type: "text", inputmode: "numeric",
+      "aria-label": `本行${action === "receive" ? "入库数量" : action === "stocktake" ? "盘点实数" : "当前采购成本"}：${sku.internal_sku}`,
+      "data-bulk-value-sku": String(sku.internal_sku), value: state.bulkOverrides[sku.internal_sku]
+        ?? raw, disabled: Boolean(state.bulkDraft) });
+    valueInput.addEventListener("click", (event) => event.stopPropagation());
+    valueInput.addEventListener("input", () => {
+      state.bulkOverrides[sku.internal_sku] = valueInput.value;
+      const start = valueInput.selectionStart;
+      const end = valueInput.selectionEnd;
+      renderBulkPreview();
+      const replacement = Array.from(document.querySelectorAll("input[data-bulk-value-sku]")).find(
+        (input) => input.dataset.bulkValueSku === String(sku.internal_sku));
+      if (replacement) {
+        replacement.focus();
+        if (start !== null && end !== null) replacement.setSelectionRange(start, end);
+      }
+    });
+    const rowParsed = action === "stocktake" ? parseActualText(valueInput.value)
+      : action === "record_cost" ? parseCostText(valueInput.value) : parseQuantityText(valueInput.value);
+    let values;
+    if (!rowParsed.ok) {
+      values = ["预览", rowParsed.message];
+    } else if (action === "receive") {
+      values = ["库存", `${fmtInt(current)} → ${fmtInt(current + rowParsed.value)}`];
+    } else if (action === "stocktake") {
+      values = ["盘点后库存", `${fmtInt(current)} → ${fmtInt(rowParsed.value)}`];
+    } else {
+      const cost = pick(sku, "cost_current");
+      values = ["当前成本", `${cost ? clpText(cost.amount) : "—"} → ${clpText(rowParsed.value)}`];
+    }
+    preview.append(el("li", { class: "bulk-preview-item" + (!rowParsed.ok ? " is-risk" : "") }, [
+      el("strong", { text: skuLabel(sku) }),
+      el("span", { class: "mono", text: String(sku.internal_sku) }),
+      valueInput,
+      el("span", { text: `${values[0]}：${values[1]}` }),
+    ]));
+  }
+  host.append(preview);
+}
+
+function persistBulkDraft() {
+  try {
+    window.sessionStorage.setItem(bulkStoreKey(), JSON.stringify({
+      version: 1, productKey: state.key, items: state.bulkDraft.items.map((item) => ({
+        bodyText: item.bodyText, key: item.key, status: item.status, message: item.message,
+      })),
+    }));
+  } catch {
+    throw new Error("无法安全保存本批恢复记录，未继续发送请求");
+  }
+}
+
+function clearBulkDraftStorage() {
+  try { window.sessionStorage.removeItem(bulkStoreKey()); }
+  catch { throw new Error("批次已完成，但无法清除本地恢复标记；请勿重复提交并刷新核对"); }
+}
+
+function loadBulkDraft() {
+  try {
+    const text = window.sessionStorage.getItem(bulkStoreKey());
+    if (!text) return null;
+    const value = JSON.parse(text);
+    if (!value || value.version !== 1 || value.productKey !== state.key
+        || !Array.isArray(value.items) || value.items.length === 0) return { invalid: true };
+    const items = value.items.map((item) => {
+      if (!item || typeof item.key !== "string" || !item.key
+          || typeof item.bodyText !== "string") throw new Error("bad draft");
+      const body = JSON.parse(item.bodyText);
+      if (!body || !["receive", "stocktake", "record_cost"].includes(body.action)
+          || !isSkuToken(body.internal_sku)) throw new Error("bad body");
+      const status = item.status === "succeeded" ? "succeeded"
+        : item.status === "failed" ? "failed"
+          : item.status === "in_flight" ? "unknown"
+            : item.status === "unknown" ? "unknown" : "pending";
+      return { body, bodyText: item.bodyText, key: item.key, status,
+        message: typeof item.message === "string" ? item.message : "" };
+    });
+    return { productKey: state.key, items, validated: false };
+  } catch {
+    return { invalid: true };
+  }
+}
+
+function actionAllowed(action) {
+  return allowedSkuActions(state.canWrite, pick(state.data, "capabilities")).includes(action);
+}
+
+function validateBulkDraftAgainstWorkspace() {
+  if (!state.bulkDraft || state.bulkDraft.invalid) return false;
+  for (const item of state.bulkDraft.items) {
+    if (item.status === "succeeded") continue;
+    const sku = skuOf(item.body.internal_sku);
+    if (!sku || !skuSelectable(sku) || !actionAllowed(item.body.action)) return false;
+  }
+  return true;
+}
+
+function renderBulkRecovery(host) {
+  if (!state.bulkDraft) return;
+  const note = el("p", { class: "bulk-lock-note" });
+  note.textContent = state.bulkDraft.invalid
+    ? "发现无法验证的本地批次记录。批量写入已锁定，请先人工核对工作区状态。"
+    : "发现未完成批次；不会自动重提。请刷新工作区核对 SKU 状态；继续时仅重试未决项，并保持原请求体与幂等键。";
+  host.append(note);
+  const controls = el("div", { class: "form-buttons" });
+  const refresh = el("button", { id: "bulk-refresh", class: "inv-btn", type: "button", text: "刷新工作区并核对" });
+  refresh.addEventListener("click", () => {
+    if (isBusy()) return;
+    refreshAll({ keepEntry: true }).then(() => {
+      state.bulkDraft.validated = validateBulkDraftAgainstWorkspace();
+      renderBulkPanel();
+    }).catch((error) => setBulkStatus(`刷新失败：${error.message}`, "error"));
+  });
+  controls.append(refresh);
+  const canResume = !state.bulkDraft.invalid
+    && !state.bulkDraft.items.some((item) => item.status === "failed")
+    && state.bulkDraft.validated && validateBulkDraftAgainstWorkspace();
+  const resume = el("button", { id: "bulk-resume", class: "inv-btn inv-btn-primary",
+    type: "button", text: "按原请求继续未决行", disabled: !canResume });
+  resume.addEventListener("click", () => resumeBulkBatch());
+  controls.append(resume);
+  if (!state.bulkDraft.invalid && !state.bulkDraft.items.some((item) => item.status === "unknown")
+      && state.bulkDraft.items.some((item) => item.status === "failed")) {
+    const release = el("button", { id: "bulk-release-failed", class: "inv-btn",
+      type: "button", text: "确认不重试失败行并刷新后开启新批次",
+      disabled: !state.bulkDraft.validated });
+    release.addEventListener("click", async () => {
+      try {
+        await refreshAll({ keepEntry: true });
+        clearBulkDraftStorage();
+        state.bulkDraft = null;
+        state.selectedBulkSkus = [];
+        renderAll();
+        setBulkStatus("已保留本批结果且未重试失败行；请重新选择 SKU 开始新批次。", "warn");
+      } catch (error) { setBulkStatus(error.message, "error"); }
+    });
+    controls.append(release);
+  }
+  host.append(controls);
+  const list = el("ul", { class: "bulk-preview-list" });
+  for (const item of Array.isArray(state.bulkDraft.items) ? state.bulkDraft.items : []) {
+    const body = item.body;
+    list.append(el("li", { class: "bulk-preview-item" }, [
+      el("strong", { text: String(body.internal_sku) }),
+      el("span", { text: `${({ receive: "增加库存", stocktake: "库存盘点", record_cost: "采购成本" })[body.action] || "操作"} · ${({ pending: "未执行", in_flight: "结果未知", unknown: "结果未知", failed: "失败", succeeded: "已成功" })[item.status] || "需复核"}` }),
+      el("span", { text: item.message || "" }),
+    ]));
+  }
+  host.append(list);
+}
+
+function setBulkStatus(message, tone = "") {
+  const node = byId("bulk-status");
+  if (!node) return;
+  node.textContent = message;
+  node.className = "entry-status" + (tone ? ` is-${tone}` : "");
+}
+
+function setInventoryWritesDisabled(disabled) {
+  const selectors = ["#bulk-inventory-region input", "#bulk-inventory-region select",
+    "#bulk-inventory-region #bulk-apply", "#sku-rows .sku-actions button",
+    "#sku-rows input[data-bulk-sku]", "#bulk-select-all", "#show-archived-skus",
+    "#blocked-list .blocked-actions button",
+    "#entry-region input", "#entry-region textarea", "#entry-region button",
+    "#cost-region input", "#cost-region textarea", "#cost-region button",
+    "#realloc-host input", "#realloc-host button", "#realloc-review input",
+    "#realloc-review button"];
+  for (const selector of selectors) {
+    for (const control of document.querySelectorAll(selector)) control.disabled = disabled;
+  }
+}
+
+function prepareBulkBatch() {
+  if (isBusy() || state.bulkDraft) return;
+  const built = buildCurrentBulkOperations(() => "preview");
+  if (!built.ok) { setBulkStatus(built.message, "error"); return; }
+  renderBulkPreview();
+  let confirm = byId("bulk-confirm");
+  if (!confirm) {
+    confirm = el("button", { id: "bulk-confirm", class: "inv-btn inv-btn-primary",
+      type: "button", text: `确认提交 ${built.items.length} 行` });
+    byId("bulk-preview").append(confirm);
+  }
+  confirm.textContent = `确认提交 ${built.items.length} 行`;
+  confirm.disabled = false;
+  confirm.onclick = () => startBulkBatch();
+  setBulkStatus("请核对每行的当前值与变更后值，再确认提交。", "warn");
+}
+
+function startBulkBatch() {
+  if (isBusy() || state.bulkDraft) return;
+  const built = buildCurrentBulkOperations(newOpaqueId);
+  if (!built.ok) { setBulkStatus(built.message, "error"); return; }
+  state.bulkDraft = { productKey: state.key, items: built.items, validated: true };
+  try { persistBulkDraft(); }
+  catch (error) {
+    state.bulkDraft = null;
+    setBulkStatus(error.message, "error");
+    return;
+  }
+  renderBulkPanel();
+  executeBulkBatch();
+}
+
+function buildCurrentBulkOperations(keyFactory) {
+  const rows = selectedBulkRows();
+  const action = currentBulkAction();
+  if (!actionAllowed(action)) return { ok: false, message: "当前账号没有该操作能力", items: [] };
+  const reason = byId("bulk-reason") ? byId("bulk-reason").value : "";
+  const reasonProblem = reasonError(reason);
+  if (reasonProblem) return { ok: false, message: reasonProblem, items: [] };
+  if (rows.length === 0) return { ok: false, message: "请至少选择一个活动 SKU", items: [] };
+  const prepared = [];
+  for (const sku of rows) {
+    if (!skuSelectable(sku)) return { ok: false, message: `SKU ${sku.internal_sku} 已非活动状态，请刷新后重选`, items: [] };
+    const raw = state.bulkOverrides[sku.internal_sku]
+      ?? (byId("bulk-value") ? byId("bulk-value").value : "");
+    const built = buildBulkOperations([sku], action, raw, reason, keyFactory);
+    if (!built.ok) return { ok: false, message: `SKU ${sku.internal_sku}：${built.message}`, items: [] };
+    if (action !== "record_cost") {
+      const preview = movementPreview(action, raw, pick(sku, "balance"), availabilityOf(sku));
+      if (!preview.ok) return { ok: false, message: `SKU ${sku.internal_sku}：${preview.message}`, items: [] };
+      built.items[0].previewWarning = action === "stocktake"
+        ? stocktakeAllocationWarning(sku, preview.projected) : "";
+    }
+    prepared.push(...built.items);
+  }
+  return { ok: true, items: prepared };
+}
+
+function stocktakeAllocationWarning(sku, projected) {
+  const availability = availabilityOf(sku);
+  if (!availability) return "";
+  const confirmed = Number.isInteger(availability.confirmed_allocated)
+    ? availability.confirmed_allocated : 0;
+  const unknown = Number.isInteger(availability.unknown_exposure)
+    ? availability.unknown_exposure : 0;
+  const occupied = confirmed + unknown;
+  return projected < occupied
+    ? `警告：盘点后库存低于渠道占用 ${fmtInt(occupied)}，可能造成 BLOCKED` : "";
+}
+
+function executeBulkBatch() {
+  if (!state.bulkDraft || isBusy()) return;
+  enqueueWrite("批量库存与成本", async () => {
+    setInventoryWritesDisabled(true);
+    setBulkStatus("正在按顺序提交；任何错误或未知结果都会停止后续行。", "warn");
+    try {
+      const result = await runBulkOperations(state.bulkDraft.items,
+        async (bodyText, key) => {
+          const payload = await apiFetch(API.actions(state.key), {
+            method: "POST", body: bodyText, idempotencyKey: key,
+          });
+          try { requireData(payload, "批量保存结果"); }
+          catch {
+            const error = new Error("服务响应不完整，本行结果未知；请刷新核对后按原请求恢复");
+            error.unknown = true;
+            throw error;
+          }
+        }, () => {
+          persistBulkDraft();
+          renderBulkPanel();
+        });
+      if (result.complete) {
+        clearBulkDraftStorage();
+        state.bulkDraft = null;
+        state.selectedBulkSkus = [];
+        await refreshAll();
+        setBulkStatus("批量操作全部完成；工作区已重新读取服务器值。", "ok");
+      } else {
+        state.bulkDraft.validated = false;
+        persistBulkDraft();
+        const item = result.items[result.stoppedAt];
+        const unknown = item && item.status === "unknown";
+        setBulkStatus(unknown
+          ? `SKU ${item.body.internal_sku} 结果未知，批次已停止。刷新核对后只能用原请求体与幂等键重试。`
+          : `SKU ${item ? item.body.internal_sku : "—"} 操作失败，批次已停止；成功行不会重发，后续行未执行。`,
+        unknown ? "warn" : "error");
+      }
+    } catch (error) {
+      if (state.bulkDraft) state.bulkDraft.validated = false;
+      setBulkStatus(error.message || ERROR_FALLBACK_TEXT, "error");
+    } finally {
+      setInventoryWritesDisabled(false);
+      renderBulkPanel();
+      renderSkuTable();
+    }
+  }).then(() => {
+    renderSkuTable();
+    renderBulkPanel();
+  }).catch((error) => setBulkStatus(error.message || ERROR_FALLBACK_TEXT, "error"));
+}
+
+function resumeBulkBatch() {
+  if (!state.bulkDraft || isBusy()) return;
+  if (!state.bulkDraft.validated || !validateBulkDraftAgainstWorkspace()) {
+    setBulkStatus("SKU 状态或操作能力已变化，不能继续该批次。请人工核对服务端状态。", "error");
+    return;
+  }
+  state.bulkDraft.validated = false;
+  executeBulkBatch();
+}
+
+function renderBulkPanel() {
+  const region = byId("bulk-inventory-region");
+  if (!region || !state || !state.data) return;
+  const hasPermission = ["receive", "stocktake", "record_cost"].some(actionAllowed);
+  region.hidden = !state.canWrite || (!hasPermission && !state.bulkDraft)
+    || state.skuView !== "active";
+  if (region.hidden) return;
+  if (!state.bulkDraft) ensureBulkControls();
+  const select = byId("bulk-operation");
+  if (select && !state.bulkDraft) {
+    for (const option of select.options) option.hidden = !actionAllowed(option.value);
+    if (!actionAllowed(select.value)) {
+      select.value = ["receive", "stocktake", "record_cost"].find(actionAllowed) || "receive";
+    }
+  }
+  if (state.bulkDraft) {
+    const host = byId("bulk-preview");
+    clearNode(host);
+    renderBulkRecovery(host);
+    for (const input of region.querySelectorAll("input,select,button")) {
+      if (["bulk-refresh", "bulk-resume"].includes(input.id)) continue;
+      input.disabled = true;
+    }
+    setInventoryWritesDisabled(true);
+    return;
+  }
+  const count = byId("bulk-selection-count");
+  if (count) count.textContent = `已选择 ${state.selectedBulkSkus.length} 个活动 SKU`;
+  renderBulkPreview();
+}
+
+function ensureBulkControls() {
+  const host = byId("bulk-controls");
+  if (!host || byId("bulk-operation")) return;
+  const operation = el("select", { id: "bulk-operation", "aria-label": "批量操作" }, [
+    el("option", { value: "receive", text: "增加库存" }),
+    el("option", { value: "stocktake", text: "盘点为指定数量" }),
+    el("option", { value: "record_cost", text: "设为当前采购成本" }),
+  ]);
+  const value = el("input", { id: "bulk-value", type: "text", inputmode: "numeric",
+    "aria-label": "批量数量或成本" });
+  const reason = el("input", { id: "bulk-reason", type: "text", maxlength: "500",
+    "aria-label": "批量操作理由" });
+  const apply = el("button", { id: "bulk-apply", class: "inv-btn inv-btn-primary",
+    type: "button", text: "预览所选行" });
+  const labels = [
+    el("label", { text: "批量操作" }, [operation]),
+    el("label", { text: "统一默认值" }, [value]),
+    el("label", { text: "操作理由（必填）" }, [reason]),
+  ];
+  host.append(...labels, apply);
+  for (const control of [value, reason]) control.addEventListener("input", () => renderBulkPreview());
+  operation.addEventListener("change", () => {
+    state.bulkOverrides = {};
+    renderBulkPreview();
+  });
+  apply.addEventListener("click", () => prepareBulkBatch());
+}
+
+function initBulkControls() {
+  const switchHost = byId("sku-view-switch");
+  let view = byId("show-archived-skus");
+  if (!view && switchHost) {
+    view = el("button", { id: "show-archived-skus", class: "inv-btn",
+      type: "button", text: "查看归档 SKU", "aria-pressed": "false" });
+    switchHost.append(view);
+  }
+  if (view) view.addEventListener("click", () => {
+    if (isBusy() || state.bulkDraft) return;
+    state.skuView = state.skuView === "active" ? "archived" : "active";
+    state.selectedBulkSkus = [];
+    renderSkuTable();
+    renderBulkPanel();
+  });
+}
+
 function renderSkuTable() {
   const tbody = byId("sku-rows");
   if (!tbody) return;
   clearNode(tbody);
-  const skus = Array.isArray(state.data.skus) ? state.data.skus : [];
+  const allSkus = Array.isArray(state.data.skus) ? state.data.skus : [];
+  const skus = allSkus.filter((sku) => state.skuView === "active"
+    ? bulkSkuStatus(sku) === "active" : bulkSkuStatus(sku) !== "active");
+  const head = byId("bulk-select-header");
+  if (head) {
+    clearNode(head);
+    head.append("选择 ");
+    if (state.canWrite && state.skuView === "active" && !state.bulkDraft) {
+      const selectAll = el("input", { id: "bulk-select-all", class: "bulk-checkbox",
+        type: "checkbox", "aria-label": "全选当前活动 SKU" });
+      selectAll.addEventListener("change", () => {
+        state.selectedBulkSkus = selectAll.checked
+          ? allSkus.filter((sku) => bulkSkuStatus(sku) === "active" && skuSelectable(sku))
+            .map((sku) => sku.internal_sku) : [];
+        updateBulkSelection();
+        renderSkuTable();
+      });
+      head.append(selectAll);
+    }
+  }
+  const viewButton = byId("show-archived-skus");
+  if (viewButton) {
+    const hasUnknown = allSkus.some((sku) => bulkSkuStatus(sku) === "unknown");
+    viewButton.textContent = hasUnknown ? "查看归档与状态异常 SKU" : "查看归档 SKU";
+    viewButton.setAttribute("aria-pressed", state.skuView === "archived" ? "true" : "false");
+    viewButton.disabled = isBusy() || Boolean(state.bulkDraft);
+  }
+  const viewLabel = byId("sku-view-label");
+  if (viewLabel) viewLabel.textContent = state.skuView === "active"
+    ? "当前显示活动 SKU" : "当前显示归档与需复核 SKU";
   if (skus.length === 0) {
     tbody.append(el("tr", {}, [el("td", {
-      colspan: "8", class: "state-line muted",
-      text: "该商品暂无 SKU。",
+      colspan: "9", class: "state-line muted",
+      text: state.skuView === "active" ? "当前没有活动 SKU。" : "当前没有归档或状态异常 SKU。",
     })]));
+    renderBulkPanel();
     return;
   }
   for (const sku of skus) {
     tbody.append(skuRow(sku));
   }
+  updateSelectAll();
 }
 
 function skuRow(sku) {
@@ -1092,12 +1667,32 @@ function skuRow(sku) {
   const balance = pick(sku, "balance");
   const avail = availabilityOf(sku);
   const cost = pick(sku, "cost_current");
-  const actions = allowedSkuActions(state.canWrite, pick(state.data, "capabilities"));
+  const status = bulkSkuStatus(sku);
+  const actions = status === "unknown" ? []
+    : allowedSkuActions(state.canWrite, pick(state.data, "capabilities"));
 
   const tr = el("tr", {
     class: "sku-row" + (state.selectedSku === code ? " is-selected" : ""),
     "data-sku": code,
   });
+  const selectTd = el("td", { class: "sku-select" });
+  if (state.canWrite && status === "active" && state.skuView === "active"
+      && !state.bulkDraft && skuSelectable(sku)) {
+    const checkbox = el("input", { type: "checkbox", class: "bulk-checkbox",
+      "data-bulk-sku": code, "aria-label": `选择活动 SKU ${code} 批量编辑` });
+    checkbox.checked = state.selectedBulkSkus.includes(code);
+    checkbox.addEventListener("click", (event) => event.stopPropagation());
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked && !state.selectedBulkSkus.includes(code)) state.selectedBulkSkus.push(code);
+      if (!checkbox.checked) state.selectedBulkSkus = state.selectedBulkSkus.filter((item) => item !== code);
+      updateBulkSelection();
+      updateSelectAll();
+    });
+    selectTd.append(checkbox);
+  } else if (status !== "active") {
+    selectTd.append(el("span", { class: "sku-status-label",
+      text: status === "archived" ? "归档" : "状态需复核" }));
+  }
   const thumbTd = thumbnailCell(sku);
   const titleTd = el("td", {}, [
     el("p", { class: "sku-title" }, [
@@ -1148,7 +1743,7 @@ function skuRow(sku) {
     actTd.append(histBtn);
     actTd.append(el("span", { class: "hint", text: "当前无可执行操作" }));
   }
-  tr.append(thumbTd, titleTd, stockTd, confirmedTd, unknownTd, remainingTd, costTd, actTd);
+  tr.append(selectTd, thumbTd, titleTd, stockTd, confirmedTd, unknownTd, remainingTd, costTd, actTd);
   tr.addEventListener("click", () => selectSku(code, false));
   return tr;
 }
@@ -1165,7 +1760,7 @@ function rowActionButton(label, act, code) {
     "aria-label": `${label}：SKU ${code}`,
   });
   b.addEventListener("click", () => {
-    if (isBusy()) { alertError("上一操作仍在保存，请稍候再试"); return; }
+    if (isBusy() || state.bulkDraft) { alertError("批量操作尚未完成，请先处理当前批次"); return; }
     if (act === "record_cost") openCostEntry(code);
     else openStockEntry(act, code);
   });
@@ -1497,7 +2092,7 @@ function entrySwitch(sku, op) {
       el("small", { text: meta.summary }),
     );
     btn.addEventListener("click", () => {
-      if (isBusy()) { setStatus("上一操作仍在保存，请稍候再试", "warn"); return; }
+      if (isBusy() || state.bulkDraft) { setStatus("批量操作尚未完成，请先处理当前批次", "warn"); return; }
       if (!active) openStockEntry(candidate, String(sku.internal_sku));
     });
     wrap.append(btn);
@@ -1561,7 +2156,7 @@ function stockEntryForm(sku, op) {
   });
   cancel.addEventListener("click", () => closeStockEntry());
   submit.addEventListener("click", () => {
-    if (isBusy()) { setStatus("上一操作仍在保存，请稍候再试", "warn"); return; }
+    if (isBusy() || state.bulkDraft) { setStatus("批量操作尚未完成，请先处理当前批次", "warn"); return; }
     commitStockEntry(op, code, { input, reasonInput }, submit);
   });
   buttons.append(submit, cancel);
@@ -1668,7 +2263,7 @@ function costEntryForm(sku) {
   const cancel = el("button", { class: "inv-btn", type: "button", text: "关闭" });
   cancel.addEventListener("click", () => closeCostEntry());
   submit.addEventListener("click", () => {
-    if (isBusy()) { setCostStatus("上一操作仍在保存，请稍候再试", "warn"); return; }
+    if (isBusy() || state.bulkDraft) { setCostStatus("批量操作尚未完成，请先处理当前批次", "warn"); return; }
     commitCostEntry(code, { amountInput, currentInput, refInput, reasonInput }, submit);
   });
   buttons.append(submit, cancel);
@@ -1888,7 +2483,7 @@ function renderReallocation() {
   select.addEventListener("change", renderTargetRows);
 
   reviewBtn.addEventListener("click", () => {
-    if (isBusy()) { setResult("上一操作仍在保存，请稍候再试", "warn"); return; }
+    if (isBusy() || state.bulkDraft) { setResult("批量操作尚未完成，请先处理当前批次", "warn"); return; }
     const sku = skuOf(select.value);
     if (!sku) { setResult("请选择 SKU", "error"); return; }
     const reasonErr = reasonError(reasonInput.value);
@@ -1962,7 +2557,7 @@ function renderReview(review, sku, reason) {
   wrap.append(buttons);
   box.append(wrap);
   confirm.addEventListener("click", () => {
-    if (isBusy()) { setResult("上一操作仍在保存，请稍候再试", "warn"); return; }
+    if (isBusy() || state.bulkDraft) { setResult("批量操作尚未完成，请先处理当前批次", "warn"); return; }
     if (review.over) { setResult(review.message, "error"); return; }
     commitReallocation(sku, review, reason, confirm);
   });
@@ -2062,7 +2657,13 @@ function initInventoryPage() {
     data: null,
     movements: {},
     selectedSku: null,
+    skuView: "active",
+    selectedBulkSkus: [],
+    bulkOverrides: {},
+    bulkDraft: null,
   };
+  state.bulkDraft = loadBulkDraft();
+  initBulkControls();
   liveStatus("加载中…");
   const rootEls = [byId("sku-rows"), byId("blocked-list"), byId("summary-chips"),
     byId("stock-history"), byId("cost-history"), byId("realloc-host")];

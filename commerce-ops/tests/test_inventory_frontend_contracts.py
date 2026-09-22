@@ -90,7 +90,7 @@ CONTRACT_IDS = (
     "realloc-review", "realloc-result",
 )
 
-SKU_COLUMNS = ("缩略图", "Variant · SKU", "总库存", "确认占用",
+SKU_COLUMNS = ("选择", "缩略图", "Variant · SKU", "总库存", "确认占用",
                "不确定占用", "剩余可发布", "当前采购成本", "操作")
 
 
@@ -264,7 +264,7 @@ def test_inventory_identity_skeleton_and_panel_copy() -> None:
         # 身份栏骨架不伪造商品名称/商品 key/数值
         assert "正在载入商品名称" in text
         assert "正在载入商品标识" in text
-        for label in ("状态", "类型", "当前 Revision", "款式", "变体", "在库 SKU"):
+        for label in ("状态", "类型", "当前 Revision", "款式", "活动变体", "活动 SKU"):
             assert label in text
         assert "识别封面" in text and "正在载入…" in text
         assert "<img" not in text
@@ -290,9 +290,9 @@ def test_inventory_sku_table_column_contract() -> None:
         head = text[text.index('<thead>'):text.index('</thead>')]
         for col in SKU_COLUMNS:
             assert f"<th scope=\"col\"" in head
-        # 八个列头按固定顺序出现
+        # 九个列头按固定顺序出现
         flat = re.sub(r"<[^>]+>", "", head)
-        assert "".join(flat.split()) == "缩略图Variant·SKU总库存确认占用不确定占用剩余可发布当前采购成本操作"
+        assert "".join(flat.split()) == "选择缩略图Variant·SKU总库存确认占用不确定占用剩余可发布当前采购成本操作"
 
 
 def test_inventory_blocked_region_headers_and_entry_hidden() -> None:
@@ -338,7 +338,7 @@ def test_inventory_server_html_has_no_write_controls() -> None:
             assert token not in text, f"服务端页面不应出现 {token}"
         assert 'style="' not in text
         # 唯一脚本引用是随包本地 ES Module（无内联脚本内容/属性）
-        assert text.count('<script type="module" src="/static/js/inventory.js"></script>') == 1
+        assert text.count('<script type="module" src="/static/js/inventory.js?v=20260922-inventory-bulk"></script>') == 1
         assert "<script>" not in text
         _no_external_resources(text)
 
@@ -389,7 +389,7 @@ def test_inventory_css_and_assets_served_locally_no_external() -> None:
         assert "text/css" in css.headers["content-type"]
         for needle in (":focus-visible", "@media (max-width: 1080px)",
                        "--ink-nav", "--risk", "aria-current", "[hidden]",
-                       ".sku-table", ".blocked-card", ".inv-chip"):
+                       ".sku-table", ".blocked-card", ".inv-chip", ".bulk-panel"):
             assert needle in css.text
         assert "http" not in css.text
 
@@ -830,7 +830,10 @@ def test_inventory_js_uses_frozen_dom_contract_ids() -> None:
                   "inventory-live-status", "summary-chips", "blocked-list",
                   "sku-rows", "entry-region", "entry-body", "entry-status",
                   "stock-history", "cost-history", "realloc-host",
-                  "realloc-review", "realloc-result", "panel-inventory"):
+                  "realloc-review", "realloc-result", "panel-inventory",
+                  "bulk-inventory-region", "bulk-select-all", "bulk-operation",
+                  "bulk-value", "bulk-reason", "bulk-apply", "bulk-confirm",
+                  "bulk-resume", "show-archived-skus"):
         assert f'"{ident}"' in src or f"'{ident}'" in src or f"#{ident}" in src, \
             f"应引用冻结 DOM id：{ident}"
 

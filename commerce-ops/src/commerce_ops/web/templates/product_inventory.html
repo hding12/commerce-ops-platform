@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}库存与成本{% endblock %}
-{% block styles %}<link rel="stylesheet" href="/static/css/inventory.css" />{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/inventory.css?v=20260922-inventory-bulk" />{% endblock %}
 {% block content %}
   <nav class="crumb" aria-label="面包屑">
     {% if nav_product_list_url %}<a href="{{ nav_product_list_url }}">返回商品列表</a>{% else %}<a href="/">工作台</a>{% endif %}<span class="crumb-sep" aria-hidden="true">/</span>
@@ -29,8 +29,8 @@
         </dl>
         <ul id="product-stats" class="identity-stats" aria-label="款式、变体与在库 SKU 统计">
           <li class="stat-cell"><span class="stat-label">款式</span><strong class="stat-value">载入中</strong></li>
-          <li class="stat-cell"><span class="stat-label">变体</span><strong class="stat-value">载入中</strong></li>
-          <li class="stat-cell"><span class="stat-label">在库 SKU</span><strong class="stat-value">载入中</strong></li>
+          <li class="stat-cell"><span class="stat-label">活动变体</span><strong class="stat-value">载入中</strong></li>
+          <li class="stat-cell"><span class="stat-label">活动 SKU</span><strong class="stat-value">载入中</strong></li>
         </ul>
         <p class="identity-note muted">载入完成后，本栏动态内容将按商品原语言（es-CL）显示。</p>
         <p id="inventory-live-status" class="live-status" role="status" aria-live="polite">正在载入商品库存与成本状态…</p>
@@ -103,12 +103,16 @@
           <section class="block" aria-labelledby="inventory-summary-title">
             <h3 id="inventory-summary-title" class="block-title">概览</h3>
             <ul id="summary-chips" class="chip-list" aria-label="库存概览统计">
-              <li class="chip"><span class="chip-label">SKU 数</span><strong class="chip-value">载入中</strong></li>
-              <li class="chip"><span class="chip-label">商品总库存</span><strong class="chip-value">载入中</strong></li>
-              <li class="chip"><span class="chip-label">占用</span><strong class="chip-value">载入中</strong></li>
-              <li class="chip"><span class="chip-label">剩余可发布</span><strong class="chip-value">载入中</strong></li>
-              <li class="chip"><span class="chip-label">缺成本 SKU</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">活动 SKU</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">活动库存</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">活动占用</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">活动剩余可发布</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">活动缺成本 SKU</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">归档 SKU</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">归档库存</span><strong class="chip-value">载入中</strong></li>
+              <li class="chip"><span class="chip-label">状态需复核</span><strong class="chip-value">载入中</strong></li>
             </ul>
+            <p class="hint muted">活动与归档分开统计；归档 SKU 的历史库存仍计入归档库存汇总，不并入活动库存。</p>
           </section>
 
           {# ---- BLOCKED 修复提示（动态；无计划缺口时明确空态） ---- #}
@@ -128,10 +132,23 @@
             <p class="hint muted">总库存 = 当前在库；确认占用与不确定占用来自渠道发布；剩余可发布 =
               总库存 − 确认占用 − 不确定占用（不足时为 0 并进入 BLOCKED）。库存与成本内容为
               商品原语言（es-CL），操作说明为中文。选择一行可展开对应 SKU 的库存 / 成本历史。</p>
+            <div class="sku-view-controls" role="group" aria-label="SKU 状态筛选">
+              <span id="sku-view-label" class="muted">当前显示活动 SKU</span>
+              <span id="sku-view-switch"></span>
+            </div>
+            <section id="bulk-inventory-region" class="bulk-panel" aria-labelledby="bulk-title" hidden>
+              <h4 id="bulk-title">批量编辑活动 SKU</h4>
+              <p class="hint muted">先选择活动 SKU，再统一设置入库数量、盘点实数或当前采购成本。预览逐行显示；成本单位为 CLP 正整数且不会改变库存。理由必填。</p>
+              <p id="bulk-selection-count" class="bulk-selection-count" aria-live="polite">已选择 0 个活动 SKU</p>
+              <div id="bulk-controls" class="bulk-controls"></div>
+              <div id="bulk-preview" class="bulk-preview" aria-live="polite"></div>
+              <p id="bulk-status" class="entry-status" role="status" aria-live="polite"></p>
+            </section>
             <div class="table-scroll">
               <table id="sku-table" class="sku-table">
                 <thead>
                   <tr>
+                    <th id="bulk-select-header" scope="col">选择</th>
                     <th scope="col">缩略图</th>
                     <th scope="col">Variant · SKU</th>
                     <th scope="col" class="num">总库存</th>
@@ -143,7 +160,7 @@
                   </tr>
                 </thead>
                 <tbody id="sku-rows" aria-live="polite">
-                  <tr><td colspan="8" class="state-line muted">正在载入 SKU 明细…</td></tr>
+                  <tr><td colspan="9" class="state-line muted">正在载入 SKU 明细…</td></tr>
                 </tbody>
               </table>
             </div>
@@ -212,5 +229,5 @@
 {% block scripts %}
   {# S5-03B：库存与成本页经 base.html scripts block 引用随包本地 ES Module；无内联
      脚本、无外部资源。页面壳不含任何原生按钮/输入框，写控件由模块按角色与能力渲染。 #}
-  <script type="module" src="/static/js/inventory.js"></script>
+  <script type="module" src="/static/js/inventory.js?v=20260922-inventory-bulk"></script>
 {% endblock %}
