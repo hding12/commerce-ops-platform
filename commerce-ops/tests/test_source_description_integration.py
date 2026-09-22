@@ -123,12 +123,22 @@ def test_service_and_api_get_update_create_immutable_revision(tmp_path, monkeypa
     before = service.get(PRODUCT_KEY, _editor(key="read-before"))
     assert before.revision_id == INITIAL_REVISION
     assert before.source_description is None
+    initial_snapshot = runtime.revision_files.get(PRODUCT_KEY, before.revision_id)
+    assert initial_snapshot is not None
+    initial_product = product_from_json(initial_snapshot.product_json.decode("utf-8"))
+    assert initial_product.source_description is None
 
     command = _source_command(expected_revision_id=before.revision_id, value=MIXED_TEXT)
     result = service.update(command, _editor(key="service-update"))
     assert result.mutation.replayed is False
     assert result.source_description == MIXED_TEXT
     assert result.mutation.revision_id != before.revision_id
+    first_snapshot = runtime.revision_files.get(PRODUCT_KEY, result.mutation.revision_id)
+    assert first_snapshot is not None
+    first_product = product_from_json(first_snapshot.product_json.decode("utf-8"))
+    assert first_product.source_description == MIXED_TEXT
+    # 旧 Revision 仍保存原值，首次编辑 Revision 才保存新值。
+    assert product_from_json(initial_snapshot.product_json.decode("utf-8")).source_description is None
     assert runtime.revision_metadata_repository.latest(PRODUCT_KEY).revision_number == 3
     assert service.get(PRODUCT_KEY, _editor(key="read-after")).source_description == MIXED_TEXT
 
@@ -140,6 +150,19 @@ def test_service_and_api_get_update_create_immutable_revision(tmp_path, monkeypa
     assert response.status_code == 200
     assert response.json()["data"]["source_description"] == MIXED_TEXT
     current_revision = response.json()["data"]["revision_id"]
+    viewer_get = api.get(path, headers={"X-Authenticated-User": "alice"})
+    assert viewer_get.status_code == 200
+    assert viewer_get.json()["data"]["source_description"] == MIXED_TEXT
+    viewer_post = api.post(
+        path,
+        headers=_api_headers(app, actor="alice", idem="api-viewer-write"),
+        json={
+            "expected_revision_id": current_revision,
+            "source_description": "viewer must fail",
+            "change_reason": "viewer edit",
+        },
+    )
+    assert viewer_post.status_code == 403
     next_value = "segunda revisión 中文"
     response = api.post(
         path,
@@ -164,6 +187,19 @@ def test_same_idempotency_key_replays_and_other_actor_is_rejected(tmp_path, monk
     assert replay.mutation.replayed is True
     assert replay.mutation.revision_id == first.mutation.revision_id
     assert _scalar(runtime, "SELECT COUNT(*) FROM product_revisions WHERE product_key = ?", (PRODUCT_KEY,)) == 3
+
+    for changed in (
+        _source_command(expected_revision_id=INITIAL_REVISION, value="different body"),
+        SourceDescriptionCommand(
+            product_key=PRODUCT_KEY,
+            expected_revision_id=INITIAL_REVISION,
+            source_description=MIXED_TEXT,
+            change_reason="different reason",
+        ),
+    ):
+        with pytest.raises(CommerceOpsError) as body:
+            service.update(changed, _editor(key="same-key", request_id="body-change"))
+        assert body.value.details["reason"] == "duplicate_mutation_id"
 
     with pytest.raises(CommerceOpsError) as caught:
         service.update(command, _editor(key="same-key", request_id="request-3", actor="alice"))
