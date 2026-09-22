@@ -264,6 +264,7 @@
                                     <p class="variant-status">
                                       <span class="badge badge-neutral" data-variant-status>{{ variant.status_label }}</span>
                                     </p>
+                                    {% if can_write and variant.status == 'active' %}<button type="button" class="button button-ghost" data-archive-variant data-variant-id="{{ variant.variant_id }}" hidden>移除变体</button>{% endif %}
                                   </div>
                                   <div class="variant-media">
                               {# 主图位：只由 READY 主图绑定组合；无绑定显示明确占位。 #}
@@ -341,5 +342,5 @@
   <script type="module" src="/static/js/media_preview.js"></script>
   {# 本页只读媒体模块：经既有 media-workspace / hero-versions 组合展示预览。 #}
   <script type="module" src="/static/js/product_detail.js"></script>
-  <script type="module" src="/static/js/product_structure.js"></script>
+  <script type="module" src="/static/js/product_structure.js?v=variant-archive-20260922"></script>
 {% endblock %}

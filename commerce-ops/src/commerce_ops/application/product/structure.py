@@ -17,7 +17,7 @@ from ..contracts import (
     Capability, ExecutionContext, InvalidArgumentError, InvalidStateError, PermissionDeniedError, ConflictError,
     NotFoundError, RevisionMetadata, RevisionMetadataRepository, RevisionSnapshotRepository,
 )
-from ..contracts._tokens import clean_required_token
+from ..contracts._tokens import clean_free_text, clean_required_token
 from ..mutation.contracts import MutationRequest, MutationResult
 from ..mutation.executor import MutationExecutor
 from .catalog import ProductRevisionReader
@@ -127,6 +127,30 @@ class StructureCreateResult:
             "variant_id": self.variant_id,
             "variant_key": self.variant_key,
             "internal_sku": self.allocation.assignments[0].internal_sku,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveVariantCommand:
+    """归档单个正式 Variant；历史 SKU、库存与媒体事实保持不变。"""
+
+    product_key: str
+    expected_revision_id: str
+    variant_id: str
+    change_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveVariantResult:
+    mutation: MutationResult
+    variant_id: str
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "revision_id": self.mutation.revision_id,
+            "variant_id": self.variant_id,
+            "status": "archived",
+            "replayed": self.mutation.replayed,
         }
 
 
@@ -538,6 +562,89 @@ class ProductStructureService:
     def expand_sizes(self, command: SizeVariantsCommand, context: ExecutionContext) -> SizeVariantsResult:
         """以单次结构 Mutation 为多个 source×size 追加正式 Variant/SKU。"""
         return self._expand_sizes(command, context)
+
+    def archive_variant(self, command: ArchiveVariantCommand, context: ExecutionContext) -> ArchiveVariantResult:
+        """归档一个活动变体，沿用结构配置 Mutation 的 CAS、幂等与归档守卫。"""
+        self._require_write(context)
+        if not isinstance(command, ArchiveVariantCommand):
+            raise _invalid("command", "invalid_type", "command must be an ArchiveVariantCommand")
+        self._gate.require_write_allowed(context, STRUCTURE_CONFIGURATION_OPERATION)
+        if not context.idempotency_key:
+            raise _invalid("idempotency_key", "required", "an idempotency key is required")
+        product_key = clean_required_token(command.product_key, field="product_key")
+        expected = clean_required_token(command.expected_revision_id, field="expected_revision_id")
+        variant_id = clean_required_token(command.variant_id, field="variant_id")
+        reason = clean_free_text(command.change_reason, field="change_reason")
+        if reason is None:
+            raise _invalid("change_reason", "required", "archive reason is required")
+
+        metadata = self._metadata.get(expected)
+        if metadata is None:
+            raise NotFoundError("the requested product does not exist", details={"reason": "product_missing"})
+        if metadata.product_key != product_key:
+            raise _invalid("expected_revision_id", "revision_conflict", "revision does not belong to product")
+        product = self._reader.get(product_key, expected)
+        if not isinstance(product, Product):
+            raise NotFoundError("the requested product does not exist", details={"reason": "product_missing"})
+        if product.status.value == "archived":
+            raise InvalidStateError("restore the archived product before archiving a variant", details={"reason": "archived"})
+        allocation = self._sku.get_product_allocation(product_key)
+        if allocation is None:
+            raise InvalidStateError("the product has no sku allocation", details={"reason": "sku_allocation_missing"})
+
+        found: tuple[Any, Variant] | None = next(
+            ((style, variant) for style in product.styles for variant in style.variants if variant.variant_id == variant_id),
+            None,
+        )
+        if found is None:
+            raise NotFoundError("the variant does not exist", details={"field": "variant_id", "reason": "variant_missing"})
+        style, variant = found
+        if style.status is not ItemStatus.ACTIVE:
+            raise InvalidStateError("the variant's style is archived", details={"field": "variant_id", "reason": "archived"})
+        if variant.status is not ItemStatus.ACTIVE:
+            raise InvalidStateError("the variant is already archived", details={"field": "variant_id", "reason": "variant_inactive"})
+        active_count = sum(
+            1 for item in product.styles if item.status is ItemStatus.ACTIVE
+            for item_variant in item.variants if item_variant.status is ItemStatus.ACTIVE
+        )
+        if active_count <= 1:
+            raise InvalidStateError("at least one active variant must remain", details={"field": "variant_id", "reason": "last_active_variant"})
+        if not any(item.variant_id == variant_id for item in allocation.assignments):
+            raise InvalidStateError("the variant has no sku allocation", details={"field": "variant_id", "reason": "sku_allocation_missing"})
+
+        from core.v2.errors import InvalidStateError as CoreInvalidStateError
+        try:
+            updated = product.archive_variant(variant.variant_key)
+        except CoreInvalidStateError as exc:
+            # The domain method owns the per-style active-variant invariant.
+            # Translate its safe public error into the Application error contract.
+            if hasattr(exc, "details"):
+                raise InvalidStateError(str(exc), details=dict(exc.details)) from None
+            raise
+        revision_id = hashlib.sha256((expected + ":archive-variant:" + context.idempotency_key).encode()).hexdigest()
+        snapshot = self._snapshots.make_snapshot(updated, revision_id) if hasattr(self._snapshots, "make_snapshot") else None
+        if snapshot is None:
+            raise InvalidStateError("the snapshot adapter is not configured", details={"reason": "snapshot_writer_missing"})
+        mutation_id = "structure-archive-" + hashlib.sha256((product_key + ":" + context.idempotency_key).encode()).hexdigest()[:24]
+        stored_intent = self._intents.get(mutation_id)
+        if stored_intent is not None:
+            context = replace(context, request_id=stored_intent.context.request_id)
+        request = MutationRequest(
+            mutation_id=mutation_id,
+            operation=STRUCTURE_CONFIGURATION_OPERATION,
+            context=context,
+            snapshot=snapshot,
+            revision_number=metadata.revision_number + 1,
+            parent_revision_id=expected,
+            change_reason=reason,
+            restored_from_revision_id=None,
+        )
+        result = self._executor_factory(
+            None,
+            operation=STRUCTURE_CONFIGURATION_OPERATION,
+            retire_variant_ids=(variant_id,),
+        ).execute(request)
+        return ArchiveVariantResult(result, variant_id)
 
     def configure_sizes(self, command: SizeConfigurationCommand, context: ExecutionContext) -> SizeConfigurationResult:
         self._require_write(context)
@@ -1014,6 +1121,7 @@ class ProductStructureService:
 
 
 __all__ = ["STRUCTURE_OPERATION", "STRUCTURE_CONFIGURATION_OPERATION", "StructureCreateCommand", "StructureCreateResult",
+           "ArchiveVariantCommand", "ArchiveVariantResult",
            "SizeVariantsCommand", "SizeVariantAssignment", "SizeVariantsResult", "SizeConfigurationCommand", "SizeConfigurationResult",
            "StructureHeroCoverage", "StructureArchiveGuard", "ProductStructureService", "normalize_display_name"]
 

@@ -53,3 +53,16 @@ assert.equal(headers[1]['Idempotency-Key'],first);
 ''')
     result = subprocess.run([node, str(script)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_variant_archive_ui_freezes_retry_payload_and_validates_result():
+    source = (Path(__file__).parents[1] / "src/commerce_ops/web/static/js/product_structure.js").read_text()
+    assert "/structure/archive-variant" in source
+    assert '"Idempotency-Key": idempotency' in source
+    assert "body ||= {expected_revision_id: expectedRevisionId" in source
+    assert "reason.readOnly = true" in source
+    assert 'result.status !== "archived"' in source
+    assert "归档结果未知，操作理由已保留，请重试。" in source
+    assert "duplicate_idempotency_key" in source
+    template = (Path(__file__).parents[1] / "src/commerce_ops/web/templates/product_detail.html").read_text()
+    assert "product_structure.js?v=variant-archive-20260922" in template

@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
 from commerce_ops.application.contracts import ExecutionContext, InvalidArgumentError
 from commerce_ops.application.product.structure import (
-    ProductStructureService, SizeVariantsCommand, SizeConfigurationCommand, StructureCreateCommand,
+    ProductStructureService, ArchiveVariantCommand, SizeVariantsCommand, SizeConfigurationCommand, StructureCreateCommand,
 )
 from ..deps import web_execution_context
 
@@ -46,12 +46,20 @@ class _SizeConfigurationBody(BaseModel):
     retire_variant_ids: list[StrictStr] = Field(default_factory=list, max_length=200)
 
 
+class _ArchiveVariantBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision_id: StrictStr = Field(min_length=1)
+    variant_id: StrictStr = Field(min_length=1)
+    change_reason: StrictStr = Field(min_length=1)
+
+
 @runtime_checkable
 class ProductStructureApiService(Protocol):
     def options(self, product_key: str, context: ExecutionContext) -> dict[str, Any]: ...
     def create(self, command: StructureCreateCommand, context: ExecutionContext) -> Any: ...
     def expand_sizes(self, command: SizeVariantsCommand, context: ExecutionContext) -> Any: ...
     def configure_sizes(self, command: SizeConfigurationCommand, context: ExecutionContext) -> Any: ...
+    def archive_variant(self, command: ArchiveVariantCommand, context: ExecutionContext) -> Any: ...
 
 
 def _parse(body: dict[str, Any]) -> StructureCreateCommand:
@@ -101,6 +109,21 @@ def _parse_size_configuration(body: dict[str, Any]) -> SizeConfigurationCommand:
         source_variant_ids=tuple(parsed.source_variant_ids), sizes=tuple(parsed.sizes),
         hero_version_id=parsed.hero_version_id, source_colors=dict(parsed.source_colors),
         retire_variant_ids=tuple(parsed.retire_variant_ids),
+    )
+
+
+def _parse_archive_variant(body: dict[str, Any]) -> ArchiveVariantCommand:
+    try:
+        parsed = _ArchiveVariantBody.model_validate(body)
+    except ValidationError as exc:
+        first = exc.errors(include_url=False)[0] if exc.errors(include_url=False) else {}
+        loc = first.get("loc") or ("payload",)
+        field = str(loc[-1])
+        reason = "missing" if first.get("type") == "missing" else "request_invalid"
+        raise InvalidArgumentError("invalid archive variant payload", details={"field": field, "reason": reason}) from None
+    return ArchiveVariantCommand(
+        product_key="", expected_revision_id=parsed.expected_revision_id,
+        variant_id=parsed.variant_id, change_reason=parsed.change_reason,
     )
 
 
@@ -179,6 +202,27 @@ def create_product_structure_router(service: ProductStructureApiService) -> APIR
             retire_variant_ids=command.retire_variant_ids,
         )
         result = await run_in_threadpool(service.configure_sizes, command, ctx)
+        public = result.to_public() if hasattr(result, "to_public") else result
+        return {"data": public}
+
+    @router.post("/archive-variant")
+    async def archive_variant(
+        product_key: str,
+        request: Request,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            raise InvalidArgumentError("invalid archive variant payload", details={"field": "payload", "reason": "invalid_json"}) from None
+        if not isinstance(body, dict):
+            raise InvalidArgumentError("archive variant payload must be an object", details={"field": "payload", "reason": "invalid_type"})
+        command = _parse_archive_variant(body)
+        command = ArchiveVariantCommand(
+            product_key=product_key, expected_revision_id=command.expected_revision_id,
+            variant_id=command.variant_id, change_reason=command.change_reason,
+        )
+        result = await run_in_threadpool(service.archive_variant, command, ctx)
         public = result.to_public() if hasattr(result, "to_public") else result
         return {"data": public}
 
