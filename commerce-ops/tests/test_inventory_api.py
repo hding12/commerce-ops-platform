@@ -1308,7 +1308,7 @@ _WORKSPACE_TOP_KEYS = {
     "active_variant_count", "cover_sha256", "capabilities", "skus", "blocked",
 }
 _SKU_ROW_KEYS = {
-    "internal_sku", "variant_label", "thumbnail_sha256",
+    "internal_sku", "status", "variant_label", "thumbnail_sha256",
     "balance", "cost_current", "cost_history", "availability", "allocations",
 }
 
@@ -2533,3 +2533,24 @@ def test_success_responses_contain_no_sensitive_fields() -> None:
     with harness.client("alice") as c:
         resp = c.get(movements_url())
     assert resp.status_code == 200
+
+
+def test_workspace_preserves_archived_inventory_and_projects_status():
+    store = FakeStore()
+    store.open_balance(_SKU_A, on_hand=30, revision=1)
+    store.open_balance(_SKU_B, on_hand=4, revision=1)
+    store.media_views[KEY] = make_media_view(variants=(
+        MediaWorkspaceVariantView(variant_id="v-a", variant_key="A",
+            status="archived", internal_sku=_SKU_A, dimensions={"size": "M"}),
+        MediaWorkspaceVariantView(variant_id="v-b", variant_key="B",
+            status="active", internal_sku=_SKU_B, dimensions={"size": "L"}),
+    ))
+    harness = _Harness(store)
+    with harness.client("alice") as client:
+        response = client.get(workspace_url())
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["variant_count"] == 2
+    assert data["active_variant_count"] == 1
+    assert [(row["status"], row["balance"]["on_hand"]) for row in data["skus"]] == [
+        ("archived", 30), ("active", 4)]

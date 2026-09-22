@@ -1106,6 +1106,7 @@ def _execute_workspace(
         skus.append(
             {
                 "internal_sku": sku,
+                "status": style_variant[1].status,
                 "variant_label": variant_label,
                 "thumbnail_sha256": thumbnail_sha256,
                 "balance": _project_balance_row(inventory_view.balance),
