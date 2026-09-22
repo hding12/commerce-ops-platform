@@ -1,9 +1,10 @@
 {% extends "base.html" %}
 
-{% block title %}{% if detail %}{{ detail.name }}{% else %}商品{% endif %}{% endblock %}
+{% block title %}商品工作台 · {% if detail %}{{ detail.name }}{% else %}商品{% endif %}{% endblock %}
 {% block styles %}
   <link rel="stylesheet" href="/static/css/catalog.css" />
   <link rel="stylesheet" href="/static/css/structure_editor.css" />
+  {% if request.app.state.channel_pages_enabled %}<link rel="stylesheet" href="/static/css/product_channels.css" />{% endif %}
   {# 共享图片预览层（window.CommerceOpsMediaPreview）的样式；与 product_detail.js 配套。 #}
   <link rel="stylesheet" href="/static/css/media_preview.css" />
 {% endblock %}
@@ -39,7 +40,7 @@
           <span class="cover-note">展示预览 · 非业务默认主图</span>
         </div>
         <div class="identity-main">
-          <p class="catalog-kicker">商品资料 · 当前 Revision</p>
+          <p class="catalog-kicker">商品工作台 · 当前 Revision</p>
           <h1 class="identity-name">{{ detail.name }}</h1>
           <p class="identity-key mono" title="商品 key">{{ detail.product_key }}</p>
           <dl class="identity-meta">
@@ -83,6 +84,14 @@
               <li><a class="side-link" href="#detail-styles">款式与变体</a></li>
             </ul>
           </div>
+          {% if request.app.state.channel_pages_enabled %}
+          <div class="side-group">
+            <h2 class="side-group-title">渠道</h2>
+            <ul class="side-list">
+              <li><a class="side-link" href="#detail-channels">渠道链接与状态</a></li>
+            </ul>
+          </div>
+          {% endif %}
           {% if detail.media_url %}
           <div class="side-group">
             <h2 class="side-group-title">图片</h2>
@@ -368,6 +377,20 @@
               <p class="state-line muted">该商品当前已应用的 Revision 中没有任何款式。请到商品入库流程补充结构后重新 Apply。</p>
             {% endif %}
           </section>
+
+          {% if request.app.state.channel_pages_enabled %}
+          <section id="detail-channels" class="section-panel product-channels-panel" aria-labelledby="channels-title" data-product-channels>
+            <span class="channel-entry-sentinel" data-channel-entry-sentinel aria-hidden="true"></span>
+            <header class="panel-head">
+              <p class="catalog-kicker">只读实时查询</p>
+              <h2 id="channels-title">渠道链接与状态</h2>
+              <p class="panel-desc muted">进入本分区后读取已关联 Listing；选择渠道后才查询该渠道的实时状态。</p>
+            </header>
+            <div class="channel-tabs" role="tablist" aria-label="渠道" data-channel-tabs></div>
+            <div class="channel-panel-status" role="status" aria-live="polite" data-channel-status>正在读取渠道关联…</div>
+            <div class="channel-results" data-channel-results></div>
+          </section>
+          {% endif %}
         </div>
       </div>
     </div>
@@ -382,4 +405,5 @@
   <script type="module" src="/static/js/product_detail.js"></script>
   <script type="module" src="/static/js/source_description.js"></script>
   <script type="module" src="/static/js/product_structure.js?v=variant-archive-20260922"></script>
+  {% if request.app.state.channel_pages_enabled %}<script type="module" src="/static/js/product_channels.js"></script>{% endif %}
 {% endblock %}

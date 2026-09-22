@@ -819,6 +819,34 @@ class ChannelQueryService:
         self._require_read(context)
         return _checked_tuple(self._store.list_accounts(), ChannelAccount, "account")
 
+    def list_listings_for_product(
+        self, context: object, product_key: object
+    ) -> tuple[ChannelListing, ...]:
+        """按商品聚合全部本地 Listing（只读，不触发渠道查询）。
+
+        该窄面故意复用 ``list_accounts`` 与现有账号级 Listing Port，避免新增
+        Repository/schema；账号遍历顺序与存储顺序保持一致，结果再按 Listing
+        的既有 ``created_at``/``listing_key`` 顺序稳定排序。
+        """
+        self._require_read(context)
+        product = clean_identity_token(product_key, field="product_key")
+        accounts = _checked_tuple(self._store.list_accounts(), ChannelAccount, "account")
+        rows: list[ChannelListing] = []
+        for account in accounts:
+            account_rows = _checked_tuple(
+                self._store.list_listings_for_account(account.channel_account_key),
+                ChannelListing,
+                "listing",
+            )
+            for row in account_rows:
+                if row.channel_account_key != account.channel_account_key:
+                    raise _state("store", _REASON_STORE_INVALID,
+                                 "the store returned a listing for another account")
+                if row.product_key == product:
+                    rows.append(row)
+        rows.sort(key=lambda row: (row.created_at, row.listing_key))
+        return tuple(rows)
+
     def get_account(self, context: object, channel_account_key: object) -> ChannelAccount:
         """按账号键精确返回账号；不存在 → ``NotFoundError``（不回显键值）。"""
         self._require_read(context)

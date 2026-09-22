@@ -185,6 +185,8 @@ OVERVIEW_PATH: Final[str] = "/overview"
 ACCOUNT_PATH: Final[str] = "/accounts/{channel_account_key}"
 #: 单 Listing 详情 + 实时查询端点相对路径。
 LISTING_PATH: Final[str] = "/listings/{channel_account_key}/{listing_key}"
+# 商品工作台渠道关联（仅本地聚合，不触发任何渠道 API）。
+PRODUCT_LISTINGS_PATH: Final[str] = "/products/{product_key}/listings"
 #: 设置渠道售价端点相对路径。
 PRICES_PATH: Final[str] = "/prices"
 #: 官方类目候选实时查询端点相对路径。
@@ -403,6 +405,10 @@ def _require_account_key(value: object) -> str:
 
 def _require_listing_key(value: object) -> str:
     return _require_token(value, field="listing_key", message=_MSG_LISTING_NOT_FOUND)
+
+
+def _require_product_key(value: object) -> str:
+    return _require_token(value, field="product_key", message="the product does not exist")
 
 
 def _require_plan_id(value: object) -> str:
@@ -1531,6 +1537,47 @@ def _execute_account_detail(
     )
 
 
+def _execute_product_listings(
+    query_service: ChannelQueryProtocol,
+    *,
+    product_key: str,
+    ctx: ExecutionContext,
+) -> Response:
+    """商品级本地渠道聚合：只返回关联 Listing 与账号安全摘要。
+
+    此端点只读取 Application Query Service，不要求 ``channel.sync``，也不调用
+    ``overview`` 或实时 Listing 查询；用户选择具体渠道后由前端逐 Listing 复用
+    既有实时端点。
+    """
+    _require_read(ctx)
+    method = getattr(query_service, "list_listings_for_product", None)
+    if not callable(method):
+        raise _invalid_state()
+    listings = _checked_rows(method(ctx, product_key), ChannelListing, "listing")
+    accounts = _checked_rows(query_service.list_accounts(ctx), ChannelAccount, "account")
+    account_by_key = {account.channel_account_key: account for account in accounts}
+    associated: dict[str, ChannelAccount] = {}
+    for listing in listings:
+        if listing.product_key != product_key:
+            raise _invalid_state()
+        account = account_by_key.get(listing.channel_account_key)
+        if account is None:
+            raise _invalid_state()
+        if listing.channel is not account.channel:
+            raise _invalid_state()
+        associated[account.channel_account_key] = account
+    ordered_accounts = [
+        account for account in accounts if account.channel_account_key in associated
+    ]
+    return _json_data(
+        {
+            "product_key": product_key,
+            "listings": [_project_listing(listing) for listing in listings],
+            "accounts": [_account_public(account) for account in ordered_accounts],
+        }
+    )
+
+
 def _execute_listing_detail(
     query_service: ChannelQueryProtocol,
     live_service: ChannelListingLiveQueryService,
@@ -2230,6 +2277,19 @@ def create_channel_router(
             clock=clock_provider,
         )
 
+    # ------------------------------------------------------- 商品级本地渠道关联
+
+    @router.get(PRODUCT_LISTINGS_PATH, name="channel:product_listings")
+    def channel_product_listings(
+        product_key: str,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_product_listings(
+            query_service,
+            product_key=_require_product_key(product_key),
+            ctx=ctx,
+        )
+
     # ------------------------------------------------------- 设置渠道售价
 
     @router.post(PRICES_PATH, name="channel:prices")
@@ -2396,6 +2456,7 @@ __all__ = [
     "OVERVIEW_PATH",
     "ACCOUNT_PATH",
     "LISTING_PATH",
+    "PRODUCT_LISTINGS_PATH",
     "PRICES_PATH",
     "CATEGORY_SEARCH_PATH",
     "CATEGORY_ATTRIBUTES_PATH",

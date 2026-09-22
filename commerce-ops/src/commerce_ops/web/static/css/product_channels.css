@@ -1,0 +1,29 @@
+/* 商品工作台渠道状态：沿用 catalog.css token，窄屏单列且允许长 token 换行。 */
+.product-channels-panel { min-width: 0; }
+.channel-entry-sentinel { display: block; height: 1px; margin-top: -1px; }
+.channel-tabs { display: flex; flex-wrap: wrap; gap: var(--space-1); margin: 0 0 var(--space-2); }
+.channel-tab { border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); padding: 7px 14px; cursor: pointer; }
+.channel-tab[aria-selected="true"] { border-color: var(--primary); background: var(--primary); color: #fff; }
+.channel-tab:focus-visible { outline: 3px solid rgba(15, 118, 110, .28); outline-offset: 2px; }
+.channel-panel-status, .product-channel-query { margin: var(--space-1) 0; color: var(--muted); font-size: .9em; }
+.product-channel-query.is-failure { color: var(--err); }
+.product-channel-query.is-success { color: var(--primary); }
+.product-channel-account { margin-top: var(--space-2); border-top: 1px solid var(--border); padding-top: var(--space-2); min-width: 0; }
+.product-channel-account h3 { margin: 0 0 var(--space-1); font-size: 1rem; overflow-wrap: anywhere; }
+.product-channel-listing { border: 1px solid var(--border); border-radius: var(--radius); padding: var(--space-2); margin-top: var(--space-1); min-width: 0; overflow: hidden; }
+.product-channel-listing-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-1); flex-wrap: wrap; }
+.product-channel-listing-head h4 { margin: 0; overflow-wrap: anywhere; }
+.product-channel-facts, .product-channel-member-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: var(--space-1); margin: var(--space-2) 0; }
+.product-channel-fact { min-width: 0; }
+.product-channel-fact dt { color: var(--muted); font-size: .76em; }
+.product-channel-fact dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.product-channel-listing > a { display: inline-block; margin-bottom: var(--space-1); }
+.product-channel-members { list-style: none; margin: var(--space-2) 0 0; padding: 0; }
+.product-channel-member { border-top: 1px dashed var(--border); padding: var(--space-1) 0 0; min-width: 0; }
+.product-channel-member-identity { font-size: .88em; overflow-wrap: anywhere; }
+.product-channel-member-facts { margin: var(--space-1) 0 0; }
+.product-channel-member-note { margin: 0 0 var(--space-1); font-size: .8em; }
+@media (max-width: 720px) {
+  .product-channel-facts, .product-channel-member-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .product-channel-listing { padding: var(--space-1); }
+}
