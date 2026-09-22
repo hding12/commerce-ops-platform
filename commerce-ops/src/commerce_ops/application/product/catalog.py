@@ -452,6 +452,7 @@ class CatalogProductDetail:
     active_variant_count: int
     thumbnail_sha256: str | None
     styles: tuple[CatalogStyleView, ...]
+    source_description: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "product_key", clean_required_token(self.product_key, field="product_key"))
@@ -494,6 +495,9 @@ class CatalogProductDetail:
         object.__setattr__(
             self, "thumbnail_sha256", _require_optional_sha256(self.thumbnail_sha256, field="thumbnail_sha256")
         )
+        if self.source_description is not None and not isinstance(self.source_description, str):
+            raise _invalid("source_description", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
+        object.__setattr__(self, "source_description", self.source_description)
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -510,6 +514,7 @@ class CatalogProductDetail:
             "variant_count": self.variant_count,
             "active_variant_count": self.active_variant_count,
             "thumbnail_sha256": self.thumbnail_sha256,
+            "source_description": self.source_description,
             "styles": [style.to_public() for style in self.styles],
         }
 
@@ -732,6 +737,7 @@ class ProductCatalogQueryService:
                 variant_count=sum(style.variant_count for style in styles),
                 active_variant_count=sum(style.active_variant_count for style in styles),
                 thumbnail_sha256=self._select_thumbnail(product, metadata.product_key),
+                source_description=product.source_description,
                 styles=styles,
             )
         except InvalidArgumentError as exc:

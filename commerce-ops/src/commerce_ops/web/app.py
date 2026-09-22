@@ -159,6 +159,10 @@ from .api.product_structure import (
     ProductStructureApiService,
     create_product_structure_router,
 )
+from .api.source_description import (
+    SourceDescriptionApiService,
+    create_source_description_router,
+)
 from .errors import register_error_handlers
 from .pages import STATIC_DIR
 from .pages.intake import router as intake_pages_router
@@ -375,6 +379,16 @@ def _validate_product_structure_composition(service: ProductStructureApiService 
         )
 
 
+def _validate_source_description_composition(service: SourceDescriptionApiService | None) -> None:
+    if service is None:
+        return
+    if not isinstance(service, SourceDescriptionApiService):
+        raise ConfigurationError(
+            "source_description must satisfy SourceDescriptionApiService",
+            details={"field": "source_description", "reason": "dependency_invalid"},
+        )
+
+
 def _validate_intake_composition(
     intake_services: IntakeApiServices | None,
     intake_ai_scheduler: IntakeAiScheduler | None,
@@ -454,6 +468,7 @@ def create_app(
     channel_services: ChannelApiServices | None = None,
     product_catalog: CatalogQueryProtocol | None = None,
     product_structure: ProductStructureApiService | None = None,
+    source_description: SourceDescriptionApiService | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
 
@@ -539,6 +554,7 @@ def create_app(
     _validate_channel_composition(channel_services)
     _validate_product_catalog_composition(product_catalog)
     _validate_product_structure_composition(product_structure)
+    _validate_source_description_composition(source_description)
     _validate_collection(trusted_proxy_hosts, "trusted_proxy_hosts")
     _validate_collection(allowed_hosts, "allowed_hosts")
 
@@ -577,6 +593,7 @@ def create_app(
     app.state.channel_pages_enabled = channel_services is not None
     app.state.product_catalog = product_catalog
     app.state.product_structure = product_structure
+    app.state.source_description = source_description
     # -- S7 商品库修复：商品目录页面组显式组合装配（校验已在 FastAPI 构造前完成）
     # 进入本段即代表组合合法：列表页与落地页同时注册（不半启用）。页面导航与
     # 跨页（图片 / 库存 / 新建入库）链接按**实际注册路由**渲染，只出真实可用入口。
@@ -584,6 +601,8 @@ def create_app(
         app.include_router(create_products_router(product_catalog))
     if product_structure is not None:
         app.include_router(create_product_structure_router(product_structure))
+    if source_description is not None:
+        app.include_router(create_source_description_router(source_description))
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 
     # -- S3-04D3：Intake 显式组合装配（校验已在 FastAPI 构造前完成） --------

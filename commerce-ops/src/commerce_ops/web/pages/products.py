@@ -259,6 +259,7 @@ def _style_view(style: Mapping[str, Any]) -> dict[str, Any]:
 
 def _detail_view(detail: Mapping[str, Any], *, targets: Mapping[str, str | None]) -> dict[str, Any]:
     item = _summary_view(detail, targets=targets)
+    item["source_description"] = detail.get("source_description")
     item["styles"] = [_style_view(style) for style in detail["styles"]]
     return item
 

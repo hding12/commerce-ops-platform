@@ -94,6 +94,10 @@ class ProductCoreRevisionAdapter:
         """原子提升为权威 Revision（只委托仓库的 promote 语义）。"""
         self._repository.promote(artifact)
 
+    def get_staged(self, payload_ref: str) -> StagedRevisionArtifact | None:
+        """读取暂存引用（恢复链路所需的窄转发）。"""
+        return self._repository.get_staged(payload_ref)
+
     def discard_staged(self, payload_ref: str) -> None:
         """幂等丢弃暂存内容（只委托仓库的 discard_staged 语义）。"""
         self._repository.discard_staged(payload_ref)

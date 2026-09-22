@@ -63,6 +63,9 @@ _KEY_MAX: Final[int] = 200
 _DIMENSION_MAX: Final[int] = 64
 _FIELD_KEY_MAX: Final[int] = 64
 _EXPLANATION_MAX: Final[int] = 2000
+# 原始入库描述是内部来源备注，不是正式商品文案；它保留入库时的原文，
+# 但仍受 Intake 的既有 200000 字符上限约束。
+_SOURCE_DESCRIPTION_MAX: Final[int] = 200_000
 _FILENAME_MAX: Final[int] = 255
 _FACT_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _PRODUCT_TYPE_KEY_RE: Final[re.Pattern[str]] = re.compile(
@@ -242,6 +245,31 @@ def _clean_explanation_zh(value: object, *, field: str) -> str:
     if len(stripped) > _EXPLANATION_MAX:
         raise InvalidArgumentError("explanation is too long",
                                    field=field, details={"reason": "too_long"})
+    return stripped
+
+
+def _clean_source_description(value: object, *, field: str = "source_description") -> str | None:
+    """清洗可选的原始来源描述，保留内部换行与原文正文。
+
+    与 Intake 长文本合同一致：None/空文本规范为 None；仅拒绝其它控制字符，
+    不做大小写、语言或正文改写。错误只带固定 field/reason，不回显输入。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidArgumentError("source_description must be a string or None",
+                                   field=field, details={"reason": "invalid_type"})
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) > _SOURCE_DESCRIPTION_MAX:
+        raise InvalidArgumentError("source_description is too long", field=field,
+                                   details={"reason": "too_long"})
+    if any((ord(ch) < 0x20 or ord(ch) == 0x7F) and ch not in "\t\n\r"
+           for ch in stripped):
+        raise InvalidArgumentError(
+            "source_description must not contain control characters",
+            field=field, details={"reason": "control_characters"})
     return stripped
 
 
@@ -585,7 +613,7 @@ def _active_identity_combo(
     return (style_key, color, size, explicit_empty_key)
 
 
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True, init=False, repr=False)
 class Product:
     """商品聚合体（渠道无关，S2-01A 纯领域模型）。
 
@@ -606,6 +634,7 @@ class Product:
     fields: Mapping[str, FieldValue]
     styles: tuple[Style, ...]
     supplementary_facts: tuple[SupplementalFact, ...]
+    source_description: str | None
 
     def __init__(self, product_id: str, product_key: str, name: str | FormalText,
                  *, product_type_key: str, adapter_version: str,
@@ -613,7 +642,8 @@ class Product:
                  status: ProductStatus = ProductStatus.ACTIVE,
                  fields: Mapping[str, FieldValue] | None = None,
                  styles: Sequence[Style] | None = None,
-                 supplementary_facts: Sequence[SupplementalFact] = ()) -> None:
+                 supplementary_facts: Sequence[SupplementalFact] = (),
+                 source_description: str | None = None) -> None:
         cleaned_id = _clean_identity_token(product_id, field="product_id",
                                            max_length=_ID_MAX)
         if not isinstance(legacy_key, bool):
@@ -655,6 +685,7 @@ class Product:
                     field="supplementary_facts",
                     details={"reason": "invalid_type"})
             fact_items.append(item)
+        cleaned_source_description = _clean_source_description(source_description)
         # 声明映射：PRODUCT 作用域 INHERIT 由 _validate_structure 收集 issue。
         field_map = _build_field_map(fields, base_field="fields")
         issues = _validate_structure(field_map, tuple(style_items), fact_items,
@@ -672,6 +703,10 @@ class Product:
         object.__setattr__(self, "styles", tuple(style_items))
         object.__setattr__(self, "supplementary_facts",
                            _sorted_unique_facts(fact_items))
+        object.__setattr__(self, "source_description", cleaned_source_description)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(<redacted>)"
 
     # -- 纯函数生命周期操作 -------------------------------------------------
 
@@ -688,6 +723,7 @@ class Product:
             fields=self.fields,
             styles=self.styles if styles is None else styles,
             supplementary_facts=self.supplementary_facts,
+            source_description=self.source_description,
         )
 
     def transition_status(self, target: ProductStatus) -> Product:

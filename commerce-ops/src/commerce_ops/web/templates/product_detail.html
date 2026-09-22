@@ -192,9 +192,44 @@
               </section>
             </div>
 
+            <section class="profile-block source-description-card"
+                     data-source-description-card
+                     data-source-description-revision="{{ detail.revision_id }}"
+                     aria-labelledby="source-description-title">
+              <header class="profile-block-head">
+                <span class="profile-index" aria-hidden="true">03</span>
+                <div>
+                  <p class="profile-eyebrow">内部参考</p>
+                  <h3 id="source-description-title">原始描述</h3>
+                </div>
+              </header>
+              <p class="profile-fact-note">仅供内部参考，不会自动发布到 AI 或渠道。</p>
+              <p class="source-description-status" data-source-description-status role="status" aria-live="polite">
+                {% if detail.source_description %}已保存{% else %}尚未保存{% endif %}
+              </p>
+              <pre class="source-description-text{% if not detail.source_description %} is-empty{% endif %}"
+                   data-source-description-text>{% if detail.source_description %}{{ detail.source_description }}{% else %}尚未保存原始描述{% endif %}</pre>
+              {% if can_write %}
+              <div class="source-description-editor" data-source-description-editor hidden>
+                <label for="source-description-input">原始描述</label>
+                <textarea id="source-description-input" data-source-description-input rows="8"
+                          maxlength="200000" autocomplete="off"></textarea>
+                <label for="source-description-reason">修改理由（必填）</label>
+                <input id="source-description-reason" data-source-description-reason type="text" maxlength="2000" required>
+                <p class="hint muted">保留换行；内容仅存为内部来源备注，不会自动生成正式文案。</p>
+                <div class="button-row">
+                  <button type="button" class="button button-primary" data-source-description-save>保存</button>
+                  <button type="button" class="button button-secondary" data-source-description-cancel>取消</button>
+                  <button type="button" class="button button-ghost" data-source-description-refresh hidden>获取最新版本</button>
+                </div>
+              </div>
+              <button type="button" class="button button-secondary" data-source-description-edit>编辑原始描述</button>
+              {% endif %}
+            </section>
+
             <section class="profile-actions-block" aria-labelledby="profile-actions-title">
               <div class="profile-actions-copy">
-                <span class="profile-index" aria-hidden="true">03</span>
+                <span class="profile-index" aria-hidden="true">04</span>
                 <div>
                   <p class="profile-eyebrow">运营入口</p>
                   <h3 id="profile-actions-title">下一步操作</h3>
@@ -342,5 +377,6 @@
   <script type="module" src="/static/js/media_preview.js"></script>
   {# 本页只读媒体模块：经既有 media-workspace / hero-versions 组合展示预览。 #}
   <script type="module" src="/static/js/product_detail.js"></script>
+  <script type="module" src="/static/js/source_description.js"></script>
   <script type="module" src="/static/js/product_structure.js?v=variant-archive-20260922"></script>
 {% endblock %}

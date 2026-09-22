@@ -57,7 +57,9 @@ from .values import (
 _PRODUCT_KEYS: Final[tuple[str, ...]] = (
     "product_id", "product_key", "legacy_key", "product_type_key",
     "adapter_version", "name", "status", "fields", "styles",
-    "supplementary_facts")
+    "supplementary_facts", "source_description")
+_PRODUCT_REQUIRED_KEYS: Final[tuple[str, ...]] = tuple(
+    key for key in _PRODUCT_KEYS if key != "source_description")
 
 #: 字段声明 key 合同（与 models 层一致）：lowercase snake_case、长度 ≤ 64。
 #: canonical 反序列化不做 trim/归一，raw_key 必须本身完整匹配；用于在拼
@@ -169,7 +171,7 @@ def style_to_dict(value: Style) -> dict[str, object]:
 
 def product_to_dict(value: Product) -> dict[str, object]:
     """Product → canonical dict（确定性；facts 已按 key 排序存储）。"""
-    return {
+    result: dict[str, object] = {
         "product_id": value.product_id,
         "product_key": value.product_key,
         "legacy_key": value.legacy_key,
@@ -183,6 +185,11 @@ def product_to_dict(value: Product) -> dict[str, object]:
         "supplementary_facts": [fact_to_dict(f)
                                 for f in value.supplementary_facts],
     }
+    # None is intentionally omitted so products created before this optional
+    # field retain byte-for-byte canonical compatibility.
+    if value.source_description is not None:
+        result["source_description"] = value.source_description
+    return result
 
 
 def product_to_json(value: Product) -> str:
@@ -419,7 +426,16 @@ def product_from_dict(mapping: Mapping[str, object]) -> Product:
     if not isinstance(mapping, Mapping):
         raise InvalidArgumentError("product document must be a JSON object",
                                    field="", details={"reason": "invalid_type"})
-    obj = _require_exact_keys(mapping, _PRODUCT_KEYS, "")
+    # The field was added after the first canonical contract.  Accept old
+    # snapshots that omit it, while continuing to reject every other unknown
+    # field and every missing required field.
+    extra = [key for key in mapping if key not in _PRODUCT_KEYS]
+    if extra:
+        _fail(_unknown_field_path(""), "unknown_field", "unknown field")
+    missing = [key for key in _PRODUCT_REQUIRED_KEYS if key not in mapping]
+    if missing:
+        _fail(f".{missing[0]}", "missing_field", "missing required field")
+    obj = mapping
     name = _parse_formal_text(obj["name"], "name")
     status = _parse_enum(obj["status"], "status", _PRODUCT_STATUSES)
     legacy_key = _parse_bool(obj["legacy_key"], "legacy_key")
@@ -446,6 +462,7 @@ def product_from_dict(mapping: Mapping[str, object]) -> Product:
             fields=fields,
             styles=styles,
             supplementary_facts=facts,
+            source_description=obj.get("source_description"),
         )
     except ValidationFailedError:
         raise  # 语义不变量（重复身份等）保持其聚合 issue 原样上抛

@@ -835,6 +835,7 @@ def compile_intake_apply(
 
     product_doc = _build_product_document(
         proposal=proposal,
+        source_description=session.input_text,
         product_key=product_key,
         identity_plan=request.identity_plan,
         style_rows=style_rows,
@@ -1073,6 +1074,7 @@ def _field_value_docs(fields: Iterable[ProposalField]) -> dict[str, object]:
 def _build_product_document(
     *,
     proposal: ProposalDraft,
+    source_description: str | None,
     product_key: str,
     identity_plan: IntakeIdentityPlan,
     style_rows: Mapping[str, StyleIdentity],
@@ -1133,6 +1135,10 @@ def _build_product_document(
         "fields": _field_value_docs(proposal.product_fields),
         "styles": styles_doc,
         "supplementary_facts": [],
+        # Preserve the user's original intake text in the first Product
+        # snapshot as an internal source note.  It is deliberately not sent
+        # through any AI/channel payload builder.
+        "source_description": source_description,
     }
 
 

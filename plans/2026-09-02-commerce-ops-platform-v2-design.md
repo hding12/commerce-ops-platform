@@ -142,6 +142,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 ### 3.3 不变量
 
 - Product 只保存通用西班牙语事实与基础文案；渠道标题、描述、类目、属性映射、价格、素材选择属于 Listing Plan。
+- Product 可选保存 `source_description` 作为用户入库原文的多语内部来源备注；它不属于正式西语描述或可导出事实，不自动进入 AI 提示、渠道 payload 或生成文案，并随 Product Revision 保留。
 - 同一事实不在 Product 与 Listing Plan 两处保存冲突值：通用商品事实写回商品并建新 Revision；渠道专属设置只写 Listing Plan。
 - 商品列表/详情页面不得被渠道可用性拖慢；渠道实时查询只发生在用户明确进入的渠道状态场景。
 
@@ -393,7 +394,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - 支持用户取消；取消立即解除锁定并丢弃迟到结果；页面切换或刷新不丢 Job。
 - AI 辅助生成区状态必须作为页面主体持续显示（排队/准备上下文/分析中及用时/校验输出/成功/失败）；显示模型名、开始时间、累计用时；无真实进度不显示百分比；失败不自动重试、不自动换模型。
 - 审核稿记录 `source_revision_id`；Apply 时若正式商品已有更新 Revision 则拒绝并提示重新加载。
-- 原始资料留存：Apply 前必须先完成素材复制、哈希校验、Product Revision 提交；Apply 失败不得清理任何输入资料；Apply 成功后清理原始自然语言、文档、未采用文件与推理临时副本；正式素材进入媒体存储与 Revision manifest 后才删除暂存副本。
+- 原始资料留存：Apply 前必须先完成素材复制、哈希校验、Product Revision 提交；其中用户原始自然语言先写入 Product 的 `source_description` Revision，确保原文已持久化后才清理其临时输入；Apply 失败不得清理任何输入资料；Apply 成功后清理原始自然语言、文档、未采用文件与推理临时副本；正式素材进入媒体存储与 Revision manifest 后才删除暂存副本。`source_description` 后续编辑也必须走独立 Mutation/Revision 并保持字段范围隔离。
 - AI Run 留存：只永久保留最终成功 Apply 对应的那一次 AI Run；Intake 进行中只保留当前审核稿对应临时 Run；放弃后可清理临时 Run。
 
 ### 9.6 首次 Apply 与幂等

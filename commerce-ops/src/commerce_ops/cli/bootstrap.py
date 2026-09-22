@@ -900,6 +900,7 @@ class Runtime:
         channel_services: Any | None = None,
         product_catalog: Any | None = None,
         product_structure: Any | None = None,
+        source_description: Any | None = None,
     ) -> "WebDependencies":
         """构建可直接传给 ``create_app`` 的 Web 依赖（字段名一一对应）。
 
@@ -1070,6 +1071,9 @@ class Runtime:
             # S7 商品库修复：商品列表 / 落地页总是由组合根提供真实 Application
             # 只读查询服务（活动 Revision 由 Repository 判定；Web 层不扫数据根）。
             product_catalog = self._product_catalog_query
+        if source_description is None:
+            from commerce_ops.cli.source_description_composition import build_source_description_service
+            source_description = build_source_description_service(self)
         return WebDependencies(
             resolve_user_role=self._user_resolver,
             csrf_secret=csrf_secret,
@@ -1083,6 +1087,7 @@ class Runtime:
             channel_services=channel_services,
             product_catalog=product_catalog,
             product_structure=product_structure,
+            source_description=source_description,
         )
 
     def worker_bundle(self) -> "WorkerBundle":
@@ -1124,6 +1129,7 @@ class WebDependencies:
     # 确实注入时 ``create_app`` 同时注册列表页与 ``/products/{product_key}`` 落地页）。
     product_catalog: Any | None = None
     product_structure: Any | None = None
+    source_description: Any | None = None
 
     def to_create_app_kwargs(self) -> dict[str, Any]:
         """返回可直接 ``create_app(**kwargs)`` 的参数字典（浅拷贝，安全标量）。"""
@@ -1140,6 +1146,7 @@ class WebDependencies:
             "channel_services": self.channel_services,
             "product_catalog": self.product_catalog,
             "product_structure": self.product_structure,
+            "source_description": self.source_description,
         }
 
     def __repr__(self) -> str:
@@ -1152,6 +1159,7 @@ class WebDependencies:
                 ("channel", self.channel_services),
                 ("product_catalog", self.product_catalog),
                 ("product_structure", self.product_structure),
+                ("source_description", self.source_description),
             )
             if value is not None
         ]

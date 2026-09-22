@@ -8,6 +8,7 @@
 - Web / CLI / Worker 经同一 Application 校验、Mutation、Revision、审计和幂等链路，不得直接操作 Repository、product.json 或平台 API。Repository/DTO 不直接向入口暴露 Domain Model。
 - 合同层仅用 Python 标准库，Repository Port 仅描述接口；Application 只依赖 Port，不依赖具体 SQLite、文件布局或 shell。
 - 确定性代码优先；AI 只产出 Proposal / Derived Data，不直接修改成本、售价、库存、删除商品或执行渠道 Publish / Resubmit / Update。
+- `Product.source_description` 仅作为用户授权的多语内部来源备注：由 Intake 写入首个 Product Revision，后续编辑经独立 Application Mutation/Revision；不得把它当正式西语 description、AI 提示输入或渠道 payload。
 - Viewer 不得发布；公开异常不得泄漏凭证、路径或内部异常。数据根、迁移、恢复与写入门禁不得通过环境变量或入口绕过。
 - 任何冻结合同变更须 Codex 审核，不得改变用户已确认的 V2 决策。任务合同不能静默扩展架构、安全边界或写集。
 

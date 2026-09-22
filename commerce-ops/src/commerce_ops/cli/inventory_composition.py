@@ -255,6 +255,7 @@ class _InventoryWorkspaceSkuOverlay:
             fields=product.fields,
             styles=tuple(rebuilt_styles),
             supplementary_facts=product.supplementary_facts,
+            source_description=product.source_description,
         )
 
     @staticmethod

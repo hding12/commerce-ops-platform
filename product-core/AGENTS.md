@@ -43,6 +43,8 @@
 
 约束：渠道发布结果不反写 Product；渠道标题/描述/类目/属性映射/价格/素材选择属于 Listing Plan，不落 Product 权威（V2 3.3、12.4）。
 
+例外：`Product.source_description` 是用户授权的多语内部来源备注，可随 Product Revision 保存但不属于正式西语 description、渠道导出或 AI 输入；缺省时必须保持旧 snapshot 的兼容语义。
+
 ### 2.3 Application / Domain / Adapter / Storage 边界（V2 目标分层）
 
 - **Domain（领域内核）**：本目录是渠道无关确定性领域与商品事实的权威所在；领域不依赖具体 HTTP/CLI/渠道。
