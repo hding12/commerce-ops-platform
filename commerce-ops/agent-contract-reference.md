@@ -157,4 +157,3 @@ MediaBlob put/get/contains，不依赖具体文件实现或路径。
 - `MediaBlobRepository` 仅 runtime_checkable Protocol：`put`/`get`/`contains`（实现见 `infrastructure.files.MediaBlobFileRepository`）。Blob 以内容 SHA-256 寻址，`put` 接受 bytes 并返回计算出的哈希，同内容幂等；**本阶段不提供 delete**。
 - 崩溃恢复桥接：S1-04 把 `artifact.payload_ref` 原样写入 `MutationJournalRecord.payload_ref`；恢复时经 `get_staged(payload_ref)` 取回 artifact，再按内容哈希与权威侧 `get` 结果决定 promote 或判定已完成（幂等，不重复写正式数据）。
 - 四个符号已从 `commerce_ops.application.contracts` 公共面显式导出；语义细节以 `files.py` docstring 为准。快照/引用是 Application↔Infrastructure 内部合同值，不经 Web/CLI 公开序列化（不提供 `to_public`）。
-
