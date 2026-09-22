@@ -13,7 +13,7 @@ def test_size_input_keeps_sizes_and_rejects_duplicates():
         pytest.skip("node unavailable")
     source = Path(__file__).parents[1] / "src/commerce_ops/web/static/js/size_variant_editor.js"
     url = "data:text/javascript;base64," + base64.b64encode(source.read_bytes()).decode()
-    script = f'''import {{automaticSizeRetireVariantIds, parseSizes, groupSizeSources, retirableSizeVariants, sizesFromGridRows}} from "{url}";
+    script = f'''import {{automaticSizeRetireVariantIds, explicitAutomaticSizeRetireVariantIds, parseSizes, groupSizeSources, retirableSizeVariants, sizesFromGridRows}} from "{url}";
 import assert from "node:assert/strict";
 assert.deepEqual(parseSizes("S，M\\nL"), ["S", "M", "L"]);
 assert.equal(8 * parseSizes("S, M").length, 16);
@@ -41,6 +41,15 @@ assert.deepEqual(automaticSizeRetireVariantIds({{
   existingOptions:[{{variant_id:"blank-s",style_key:"a",dimensions:{{color:null,size:"S"}}}},{{variant_id:"blank-m",style_key:"a",dimensions:{{color:null,size:"M"}}}}],
   sizes:["M"], sourceColors:{{blank:"azul"}}
 }}), ["blank","blank-m"]);
+const filledSizeSource = {{variant_id:"blank-m",style_key:"a",dimensions:{{color:null,size:"M"}}}};
+const filledSizeAutomatic = automaticSizeRetireVariantIds({{
+  sources:[filledSizeSource], existingOptions:[filledSizeSource], sizes:["M"], sourceColors:{{"blank-m":"azul"}}
+}});
+assert.deepEqual(filledSizeAutomatic, ["blank-m"]);
+assert.deepEqual(explicitAutomaticSizeRetireVariantIds({{sources:[filledSizeSource], automaticVariantIds:filledSizeAutomatic}}), ["blank-m"]);
+assert.deepEqual(explicitAutomaticSizeRetireVariantIds({{
+  sources:[{{variant_id:"blank",style_key:"a",dimensions:{{color:null,size:null}}}}], automaticVariantIds:["blank","blank-m"]
+}}), ["blank-m"]);
 assert.equal(groupSizeSources(Array.from({{length:24}}, (_,i)=>({{variant_id:String(i),style_key:"a",dimensions:{{color:String(i%8),size:i<8?null:i<16?"S":"M"}}}}))).length,8);
 for (const value of ["", "S, s", "Ｍ,M", "x".repeat(81)]) assert.throws(() => parseSizes(value));
 '''

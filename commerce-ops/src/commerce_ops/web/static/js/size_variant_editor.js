@@ -56,6 +56,11 @@ export function automaticSizeRetireVariantIds({sources = [], existingOptions = [
   }
   return [...ids].sort();
 }
+/** 显式请求只省略后端会自动归档的无尺码 source；补色有尺码 source 必须保留。 */
+export function explicitAutomaticSizeRetireVariantIds({sources = [], automaticVariantIds = []} = {}) {
+  const unsizedSourceIds = new Set(sources.filter(source => !source.dimensions?.size).map(source => source.variant_id));
+  return [...new Set(automaticVariantIds)].filter(variantId => !unsizedSourceIds.has(variantId)).sort();
+}
 function node(tag, text, cls) {
   const item = document.createElement(tag);
   if (text != null) item.textContent = text;
@@ -193,9 +198,8 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
       const submitCandidates = retirableSizeVariants({sources, existingOptions, sizes:submitSizes, sourceColors:submitColors});
       const automaticRetireIds = automaticSizeRetireVariantIds({sources, existingOptions, sizes:submitSizes, sourceColors:submitColors});
       const optionalRetireIds = selectedOptionalRetireIds(submitCandidates);
-      const sourceIds = new Set(sources.map(source => source.variant_id));
       pendingBody ||= {source_variant_ids:sources.map(source => source.variant_id), sizes:submitSizes, source_colors:submitColors,
-        retire_variant_ids:[...new Set([...automaticRetireIds.filter(variantId => !sourceIds.has(variantId)), ...optionalRetireIds])].sort()};
+        retire_variant_ids:[...new Set([...explicitAutomaticSizeRetireVariantIds({sources, automaticVariantIds:automaticRetireIds}), ...optionalRetireIds])].sort()};
       completed ||= await submit(pendingBody, sizeGrid ? {grid_id:sizeGrid.grid_id, name:sizeGrid.name, rows:selectedRows()} : null);
       await onComplete(completed);
       dialog.close();
