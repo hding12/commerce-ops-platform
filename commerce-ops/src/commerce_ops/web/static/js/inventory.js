@@ -930,9 +930,9 @@ function renderAll(keepEntry) {
   renderSummary();
   renderBlocked();
   renderSkuTable();
-  renderBulkPanel();
   renderHistory();
   renderReallocation();
+  renderBulkPanel();
   if (!keepEntry) {
     closeStockEntry();
     closeCostEntry();
@@ -1331,6 +1331,22 @@ function validateBulkDraftAgainstWorkspace() {
   return true;
 }
 
+export function bulkResultMatches(data, body) {
+  if (!data || typeof data !== "object" || !body) return false;
+  if (body.action === "record_cost") return data.internal_sku === body.internal_sku
+    && data.amount === body.amount && data.currency === "CLP" && data.set_as_current === true;
+  const row = Array.isArray(data.skus) && data.skus.length === 1 ? data.skus[0] : null;
+  return Boolean(row && row.internal_sku === body.internal_sku
+    && Number.isInteger(row.resulting_balance) && row.resulting_balance >= 0
+    && (body.action !== "stocktake" || row.resulting_balance === body.actual_quantity));
+}
+
+export function bulkReleaseAllowed(draft, busy = false) {
+  return !busy && Boolean(draft && !draft.invalid && draft.reviewed
+    && Array.isArray(draft.items) && draft.items.some((item) => item.status === "failed")
+    && !draft.items.some((item) => ["unknown", "in_flight"].includes(item.status)));
+}
+
 function renderBulkRecovery(host) {
   if (!state.bulkDraft) return;
   const note = el("p", { class: "bulk-lock-note" });
@@ -1343,6 +1359,7 @@ function renderBulkRecovery(host) {
   refresh.addEventListener("click", () => {
     if (isBusy()) return;
     refreshAll({ keepEntry: true }).then(() => {
+      state.bulkDraft.reviewed = true;
       state.bulkDraft.validated = validateBulkDraftAgainstWorkspace();
       renderBulkPanel();
     }).catch((error) => setBulkStatus(`刷新失败：${error.message}`, "error"));
@@ -1359,13 +1376,20 @@ function renderBulkRecovery(host) {
       && state.bulkDraft.items.some((item) => item.status === "failed")) {
     const release = el("button", { id: "bulk-release-failed", class: "inv-btn",
       type: "button", text: "确认不重试失败行并刷新后开启新批次",
-      disabled: !state.bulkDraft.validated });
+      disabled: !bulkReleaseAllowed(state.bulkDraft, isBusy()) });
     release.addEventListener("click", async () => {
+      if (!bulkReleaseAllowed(state.bulkDraft, isBusy())) return;
+      const draft = state.bulkDraft;
+      draft.reviewed = false;
+      release.disabled = true;
       try {
         await refreshAll({ keepEntry: true });
+        if (state.bulkDraft !== draft) return;
         clearBulkDraftStorage();
         state.bulkDraft = null;
         state.selectedBulkSkus = [];
+        state.bulkOverrides = {};
+        setInventoryWritesDisabled(false);
         renderAll();
         setBulkStatus("已保留本批结果且未重试失败行；请重新选择 SKU 开始新批次。", "warn");
       } catch (error) { setBulkStatus(error.message, "error"); }
@@ -1487,8 +1511,11 @@ function executeBulkBatch() {
           const payload = await apiFetch(API.actions(state.key), {
             method: "POST", body: bodyText, idempotencyKey: key,
           });
-          try { requireData(payload, "批量保存结果"); }
-          catch {
+          try {
+            if (!bulkResultMatches(requireData(payload, "批量保存结果"), JSON.parse(bodyText))) {
+              throw new Error("invalid result");
+            }
+          } catch {
             const error = new Error("服务响应不完整，本行结果未知；请刷新核对后按原请求恢复");
             error.unknown = true;
             throw error;
@@ -1522,8 +1549,7 @@ function executeBulkBatch() {
       renderSkuTable();
     }
   }).then(() => {
-    renderSkuTable();
-    renderBulkPanel();
+    renderAll();
   }).catch((error) => setBulkStatus(error.message || ERROR_FALLBACK_TEXT, "error"));
 }
 
@@ -1557,7 +1583,7 @@ function renderBulkPanel() {
     clearNode(host);
     renderBulkRecovery(host);
     for (const input of region.querySelectorAll("input,select,button")) {
-      if (["bulk-refresh", "bulk-resume"].includes(input.id)) continue;
+      if (["bulk-refresh", "bulk-resume", "bulk-release-failed"].includes(input.id)) continue;
       input.disabled = true;
     }
     setInventoryWritesDisabled(true);

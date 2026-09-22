@@ -25,11 +25,20 @@ def _facts(tmp_path: Path) -> dict[str, Any]:
     module.write_text(_JS_PATH.read_text(encoding="utf-8"), encoding="utf-8")
     driver.write_text(
         f'''import {{ bulkSkuStatus, bulkEditableSkus, buildBulkOperations,
-  runBulkOperations }} from {json.dumps(module.as_uri())};
+  runBulkOperations, bulkReleaseAllowed, bulkResultMatches }} from {json.dumps(module.as_uri())};
 const active = {{internal_sku:"A", balance:{{on_hand:4}}, cost_current:null}};
 const archived = {{internal_sku:"B", status:"archived", balance:{{on_hand:9}}}};
 const unknown = {{internal_sku:"C", status:"retired", balance:{{on_hand:2}}}};
+const failedDraft = {{reviewed:true, items:[{{status:"succeeded"}},{{status:"failed"}}]}};
 const facts = {{
+  resultMatches: [bulkResultMatches(null, {{action:"receive",internal_sku:"A"}}),
+    bulkResultMatches({{skus:[{{internal_sku:"A",resulting_balance:3}}]}}, {{action:"receive",internal_sku:"A"}}),
+    bulkResultMatches({{skus:[{{internal_sku:"B",resulting_balance:3}}]}}, {{action:"receive",internal_sku:"A"}}),
+    bulkResultMatches({{skus:[{{internal_sku:"A",resulting_balance:3}}]}}, {{action:"stocktake",internal_sku:"A",actual_quantity:0}})],
+  release:[bulkReleaseAllowed(failedDraft), bulkReleaseAllowed(failedDraft, true),
+    bulkReleaseAllowed({{...failedDraft,reviewed:false}}),
+    bulkReleaseAllowed({{...failedDraft,items:[{{status:"unknown"}},{{status:"failed"}}]}}),
+    bulkReleaseAllowed({{...failedDraft,items:[{{status:"in_flight"}},{{status:"failed"}}]}})],
   statuses:[bulkSkuStatus(active), bulkSkuStatus(archived), bulkSkuStatus(unknown)],
   active:bulkEditableSkus([active,archived,unknown], true, {{receive:true,stocktake:true,record_cost:true}}, "receive").map(x=>x.internal_sku),
   viewer:bulkEditableSkus([active], false, {{receive:true}}, "receive").length,
@@ -95,3 +104,11 @@ def test_bulk_stops_on_unknown_and_retry_skips_success_with_same_key_body(tmp_pa
     assert facts["edited"]["key"] != facts["afterSecond"][1]["key"]
     assert [row["status"] for row in facts["failed"]["items"]] == ["failed", "pending"]
     assert facts["failed"]["stoppedAt"] == 0
+
+
+def test_failed_batch_can_end_only_after_review_without_unknown_requests(tmp_path: Path) -> None:
+    assert _facts(tmp_path)["release"] == [True, False, False, False, False]
+
+
+def test_bulk_rejects_missing_or_mismatched_success_payload(tmp_path: Path) -> None:
+    assert _facts(tmp_path)["resultMatches"] == [False, True, False, False]
