@@ -302,7 +302,7 @@ def test_reconcile_schema_keeps_custom_color_and_clears_invalid_size(tmp_path):
     if not node:
         pytest.skip('node unavailable')
     source = JS.read_text()
-    function = source[source.index('  function reconcileVariationToSchema('):source.index('  // ----- 第 3 步')]
+    function = source[source.index('export function variationCapableAttrs'):source.index('/** 属性取值方式')].replace('export ', '') + source[source.index('  function reconcileVariationToSchema('):source.index('  // ----- 第 3 步')]
     driver = tmp_path / 'variation-schema.cjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.

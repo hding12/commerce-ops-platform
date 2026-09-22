@@ -787,10 +787,12 @@ export function variationBodyOf(rawVariation, listingMode, memberRows, publishin
   return cleaned;
 }
 
-/** 官方属性 Schema → 允许作为变体维度的属性（allow_variations === true；S7-01x）。 */
-export function variationCapableAttrs(schema) {
+/** 传统模式按 allow_variations；User Products 按 CHILD_PK / ITEM 层级。 */
+export function variationCapableAttrs(schema, userProduct = false) {
   if (!Array.isArray(schema)) return [];
-  return schema.filter((a) => a && a.read_only !== true && a.allow_variations === true);
+  return schema.filter((a) => a && a.read_only !== true && (userProduct
+    ? ["CHILD_PK", "ITEM"].includes(a.hierarchy) || (!a.hierarchy && a.allow_variations === true)
+    : a.allow_variations === true));
 }
 
 /** 属性取值方式（S7-01x 纪律）：官方值域存在 → 只能选择官方西语值（official）；
@@ -1012,6 +1014,7 @@ export function attributeLabelText(attr) {
 
 /** 短标签：中文语义 + 官方 ID（用于表格表头 / aria-label；未知语义只显示 ID）。 */
 export function attributeShortLabel(attributeId) {
+  if (attributeId === "PANTIES_NUMBER_BY_PACK") return "每包件数";
   const id = String(attributeId == null ? "" : attributeId);
   if (!id) return "";
   const zh = ({ SIZE_GRID_ID: "尺码表 ID", SIZE_GRID_ROW_ID: "尺码表行 ID" })[id] || ATTRIBUTE_SEMANTIC_ZH[attributeSemantic(id)] || "";
@@ -3528,9 +3531,9 @@ async function initPlanPage() {
   function reconcileVariationToSchema() {
     const schemaAttrs = Array.isArray(state.categorySchema) ? state.categorySchema : [];
     const byId = new Map(schemaAttrs.map((a) => [a.attribute_id, a]));
+    const capableIds = new Set(variationCapableAttrs(schemaAttrs, isUserProduct()).map(a => a.attribute_id));
     state.variationDims = state.variationDims.filter((attr) => {
-      const schema = byId.get(attr);
-      return !!schema && schema.read_only !== true && schema.allow_variations === true;
+      return capableIds.has(attr);
     });
     const cleared = [];
     for (const sku of Object.keys(state.variationAttributes)) {
@@ -3540,7 +3543,7 @@ async function initPlanPage() {
             && typeof state.attributes.SIZE_GRID_ID === "string"
             && state.attributes.SIZE_GRID_ID.trim()) continue;
         const schema = byId.get(attr);
-        if (!schema || schema.read_only === true || schema.allow_variations !== true) {
+        if (!capableIds.has(attr)) {
           delete row[attr];
           if (cleared.indexOf(attr) === -1) cleared.push(attr);
           continue;
@@ -4863,8 +4866,8 @@ async function initPlanPage() {
       return;
     }
     host.hidden = false;
-    host.append(el("h4", { class: "block-subtitle", text: "规格与尺码 · 每个 SKU 一行" }));
-    const capable = variationCapableAttrs(state.categorySchema);
+    host.append(el("h4", { class: "block-subtitle", text: isUserProduct() ? "SKU 属性 · 规格与商品信息" : "规格与尺码 · 每个 SKU 一行" }));
+    const capable = variationCapableAttrs(state.categorySchema, isUserProduct());
     const gridId = usesSkuAttributes() && typeof state.attributes.SIZE_GRID_ID === "string"
       ? state.attributes.SIZE_GRID_ID.trim() : "";
     if (capable.length === 0 && !gridId) {
@@ -4872,7 +4875,7 @@ async function initPlanPage() {
       return;
     }
     if (capable.length > 0) {
-      host.append(el("p", { class: "hint muted", text: "勾选需要逐 SKU 区分的属性，每个维度每个 SKU 均必填。每行填写一个真实规格；同色可有不同尺码，请保持规格组合唯一。支持自定义的字段可直接输入西语值。" }));
+      host.append(el("p", { class: "hint muted", text: isUserProduct() ? "商品共用属性在上方填写；这里可按 SKU 区分规格和商品信息。勾选属性后，每行都需填写。每包件数等数字字段请填写单个数值，不要填写范围。" : "勾选需要逐 SKU 区分的属性，每个维度每个 SKU 均必填。每行填写一个真实规格；同色可有不同尺码，请保持规格组合唯一。支持自定义的字段可直接输入西语值。" }));
     }
     if (gridId) {
       host.append(el("p", { class: "hint size-grid-row-hint", text: `尺码表 ${gridId}：为每行 SKU 选择对应尺码。未加载尺码表时，可填写真实行 ID；同一尺码可用于不同颜色。` }));
@@ -5216,7 +5219,7 @@ async function initPlanPage() {
     const note = $("plan-mode-note");
     if (!note) return;
     if (isUserProduct()) {
-      note.textContent = "该账号使用美客多新版变体模型。下方标题作为共同系列名称，各 SKU 的变体属性单独填写；提交前检查父级属性一致性。最终归组以渠道返回的 family 为准。";
+      note.textContent = "该账号使用 User Products 模式。系列名称及品牌等共用属性统一填写；颜色、尺码、每包件数等可逐 SKU 填写。属性分区按官方 hierarchy 判断，最终归组以渠道返回结果为准。";
       return;
     }
     const base = locked

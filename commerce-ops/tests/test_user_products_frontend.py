@@ -109,3 +109,31 @@ const m=await import('./channel.mjs');
 console.log(JSON.stringify(m.planModeZh({listing_mode:'one_listing_per_sku',account_config_snapshot:{publishing_model:'user_product'}})));
 """)
     assert result == '同一商品系列 · 变体平铺'
+
+
+def test_user_product_item_fields_survive_schema_reconciliation(tmp_path):
+    src = JS.read_text()
+    helpers = src[src.index('export function variationCapableAttrs'):src.index('/** 属性取值方式')].replace('export ', '')
+    reconcile = src[src.index('  function reconcileVariationToSchema()'):src.index('  // ----- 第 3 步：数值 -----')]
+    result = run_js(tmp_path, helpers + '''
+const state={categorySchema:[
+ {attribute_id:'PANTIES_NUMBER_BY_PACK', hierarchy:'ITEM',allow_variations:false},
+ {attribute_id:'COLOR',hierarchy:'CHILD_PK',allow_variations:true},
+ {attribute_id:'BRAND',hierarchy:'PARENT_PK',allow_variations:false},
+ {attribute_id:'SIZE_GRID_ID',hierarchy:'FAMILY',allow_variations:false},
+ {attribute_id:'LOCKED',hierarchy:'ITEM',read_only:true}],
+ attributes:{},variationDims:['PANTIES_NUMBER_BY_PACK','COLOR','LOCKED'],
+ variationAttributes:{six:{PANTIES_NUMBER_BY_PACK:'6',COLOR:'Pack de 6',LOCKED:'x'},eight:{PANTIES_NUMBER_BY_PACK:'8',COLOR:'Pack de 8'}}};
+let up=true; const isUserProduct=()=>up; const usesSkuAttributes=()=>true;const attributeAllowsCustom=()=>true;
+''' + reconcile + '''
+const cleared=reconcileVariationToSchema();
+const current=JSON.parse(JSON.stringify(state));up=false;reconcileVariationToSchema();
+console.log(JSON.stringify({cleared,dims:current.variationDims,rows:current.variationAttributes,legacy:state.variationDims,
+ candidates:variationCapableAttrs(state.categorySchema,true).map(a=>a.attribute_id)}));
+''')
+    assert result['cleared'] == ['LOCKED']
+    assert result['dims'] == ['PANTIES_NUMBER_BY_PACK', 'COLOR']
+    assert result['rows']['six']['PANTIES_NUMBER_BY_PACK'] == '6'
+    assert result['rows']['eight']['PANTIES_NUMBER_BY_PACK'] == '8'
+    assert result['legacy'] == ['COLOR']
+    assert result['candidates'] == ['PANTIES_NUMBER_BY_PACK', 'COLOR']
