@@ -1432,9 +1432,8 @@ function renderDetailActions(actions, variant, actives) {
   host.append(el("p", { class: "md-actions-line",
     text: `当前变体：${variant.label} · ${variant.shas.length} 张详情图`
       + `（款式：${variant.style_name || "（未命名款式）"}）` }));
-  if (state.gallery.length > 0) {
-    host.append(renderDetailGalleryPicker(variant));
-  }
+  // 即使当前变体没有详情图也显示并展开素材库选择器，空态可直接复用已有素材。
+  host.append(renderDetailGalleryPicker(variant));
   host.append(el("p", { class: "md-actions-hint",
     text: "先选款式再选变体，本页只维护当前变体的有序详情图。"
       + "拖动缩略图或卡片顶部 ⋮⋮ 手柄可调整顺序；每张图提供上移、下移、替换与移除。"
@@ -1444,13 +1443,25 @@ function renderDetailActions(actions, variant, actives) {
 }
 
 //: 从本商品素材库复用已有 SHA，避免 VLM 误配后再次上传同一图片。
+export function detailGalleryChoices(gallery, variant) {
+  const current = variant && Array.isArray(variant.shas) ? variant.shas : [];
+  return (Array.isArray(gallery) ? gallery : []).filter((asset) =>
+    asset && isSha256(asset.sha256) && current.indexOf(asset.sha256) === -1);
+}
+
+export function detailGalleryPickerOpen(variant) {
+  return !!variant && Array.isArray(variant.shas) && variant.shas.length === 0;
+}
+
 function renderDetailGalleryPicker(variant) {
-  const picker = el("details", { class: "md-detail-gallery-picker" });
+  const picker = el("details", {
+    class: "md-detail-gallery-picker",
+    open: detailGalleryPickerOpen(variant),
+  });
   picker.append(el("summary", { text: "从素材库选择已有图片" }));
   const choices = el("div", { class: "md-detail-gallery-choices" });
   let count = 0;
-  for (const asset of state.gallery) {
-    if (!asset || !isSha256(asset.sha256) || variant.shas.indexOf(asset.sha256) !== -1) continue;
+  for (const asset of detailGalleryChoices(state.gallery, variant)) {
     count += 1;
     const choice = el("button", {
       type: "button", class: "md-detail-gallery-choice",

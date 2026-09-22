@@ -218,6 +218,6 @@
 {% block scripts %}
   {# 共享预览层先加载并暴露 window.CommerceOpsMediaPreview；media.js 只调用该全局入口，
      页面不直接构造预览层 DOM。两者均为随包本地 ES Module，无外部资源。 #}
-  <script type="module" src="/static/js/media_preview.js"></script>
-  <script type="module" src="/static/js/media.js"></script>
+  <script type="module" src="/static/js/media_preview.js?v=20260922-detail-empty-gallery"></script>
+  <script type="module" src="/static/js/media.js?v=20260922-detail-empty-gallery"></script>
 {% endblock %}
