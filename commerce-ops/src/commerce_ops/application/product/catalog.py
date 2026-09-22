@@ -12,9 +12,10 @@
   Revision 解码适配器）解码为 core.v2 ``Product``；名称取正式 es-CL
   ``FormalText``（真实 V2 形状，而不是旧内核的裸字符串），类型取
   ``product_type_key``，款式/变体计数按 Product 权威结构确定性派生。
-- 缩略图只是**引用**：取活动 Revision 中首个可用 ``detail_media_refs`` 的 sha256
-  （先活动 Variant，后归档 Variant，保持 Product 原顺序）。本服务**不发明**
-  “主图 / 默认图 / 当前版本”语义；引用不到时为 None，由入口渲染中性占位。
+- 缩略图只是**引用**：取最近完成、未归档且覆盖活动 Variant 的 READY Hero
+  版本；按 Product 原顺序取首个活动 Variant 的首张绑定。``updated_at`` 表示
+  完成顺序，绑定元组顺序表示同一 Variant 的媒体顺序。详情图与 Gallery 不作
+  回退，引用不到时为 None，由入口渲染中性占位。
 - 每次查询先要求 ``Capability.READ``（授权先于任何 IO），随后独立完成
   「活动元数据 → 严格 Product 解码 → 身份核验 → 结构投影」，不缓存、不共享状态；
   本服务**不提供任何写方法**、不读时钟、不生成 ID。
@@ -395,6 +396,7 @@ class CatalogProductSummary:
     variant_count: int
     active_variant_count: int
     thumbnail_sha256: str | None
+    thumbnail_hero_version_name: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "product_key", clean_required_token(self.product_key, field="product_key"))
@@ -418,6 +420,12 @@ class CatalogProductSummary:
         object.__setattr__(
             self, "thumbnail_sha256", _require_optional_sha256(self.thumbnail_sha256, field="thumbnail_sha256")
         )
+        if self.thumbnail_hero_version_name is not None:
+            object.__setattr__(
+                self,
+                "thumbnail_hero_version_name",
+                _require_text(self.thumbnail_hero_version_name, field="thumbnail_hero_version_name"),
+            )
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -434,6 +442,7 @@ class CatalogProductSummary:
             "variant_count": self.variant_count,
             "active_variant_count": self.active_variant_count,
             "thumbnail_sha256": self.thumbnail_sha256,
+            "thumbnail_hero_version_name": self.thumbnail_hero_version_name,
         }
 
 
@@ -453,6 +462,7 @@ class CatalogProductDetail:
     thumbnail_sha256: str | None
     styles: tuple[CatalogStyleView, ...]
     source_description: str | None = None
+    thumbnail_hero_version_name: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "product_key", clean_required_token(self.product_key, field="product_key"))
@@ -495,6 +505,12 @@ class CatalogProductDetail:
         object.__setattr__(
             self, "thumbnail_sha256", _require_optional_sha256(self.thumbnail_sha256, field="thumbnail_sha256")
         )
+        if self.thumbnail_hero_version_name is not None:
+            object.__setattr__(
+                self,
+                "thumbnail_hero_version_name",
+                _require_text(self.thumbnail_hero_version_name, field="thumbnail_hero_version_name"),
+            )
         if self.source_description is not None and not isinstance(self.source_description, str):
             raise _invalid("source_description", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
         object.__setattr__(self, "source_description", self.source_description)
@@ -514,6 +530,7 @@ class CatalogProductDetail:
             "variant_count": self.variant_count,
             "active_variant_count": self.active_variant_count,
             "thumbnail_sha256": self.thumbnail_sha256,
+            "thumbnail_hero_version_name": self.thumbnail_hero_version_name,
             "source_description": self.source_description,
             "styles": [style.to_public() for style in self.styles],
         }
@@ -699,6 +716,9 @@ class ProductCatalogQueryService:
         try:
             styles = tuple(self._build_style(style) for style in product.styles)
             _require_unique(styles, product_key=metadata.product_key)
+            thumbnail_sha256, thumbnail_name = self._select_thumbnail_info(
+                product, metadata.product_key
+            )
             return CatalogProductSummary(
                 product_key=metadata.product_key,
                 name=product.name.value,
@@ -709,7 +729,8 @@ class ProductCatalogQueryService:
                 style_count=len(styles),
                 variant_count=sum(style.variant_count for style in styles),
                 active_variant_count=sum(style.active_variant_count for style in styles),
-                thumbnail_sha256=self._select_thumbnail(product, metadata.product_key),
+                thumbnail_sha256=thumbnail_sha256,
+                thumbnail_hero_version_name=thumbnail_name,
             )
         except InvalidArgumentError as exc:
             raise _state(
@@ -726,6 +747,9 @@ class ProductCatalogQueryService:
         try:
             styles = tuple(self._build_style(style) for style in product.styles)
             _require_unique(styles, product_key=metadata.product_key)
+            thumbnail_sha256, thumbnail_name = self._select_thumbnail_info(
+                product, metadata.product_key
+            )
             return CatalogProductDetail(
                 product_key=metadata.product_key,
                 name=product.name.value,
@@ -736,7 +760,8 @@ class ProductCatalogQueryService:
                 style_count=len(styles),
                 variant_count=sum(style.variant_count for style in styles),
                 active_variant_count=sum(style.active_variant_count for style in styles),
-                thumbnail_sha256=self._select_thumbnail(product, metadata.product_key),
+                thumbnail_sha256=thumbnail_sha256,
+                thumbnail_hero_version_name=thumbnail_name,
                 source_description=product.source_description,
                 styles=styles,
             )
@@ -749,10 +774,21 @@ class ProductCatalogQueryService:
             ) from exc
 
     def _select_thumbnail(self, product: Product, product_key: str) -> str | None:
-        """detail media 优先；无 detail 时从 READY Hero 当前活动绑定回退。"""
-        direct = _select_thumbnail(product)
-        if direct is not None or self._hero_versions is None:
-            return direct
+        """返回商品库缩略图 SHA；无有效 READY Hero 时返回 ``None``。"""
+        return self._select_thumbnail_info(product, product_key)[0]
+
+    def _select_thumbnail_info(
+        self, product: Product, product_key: str
+    ) -> tuple[str | None, str | None]:
+        """按 V2 10.4 选择最近完成 READY 主图版本的首张有效绑定。
+
+        ``updated_at`` 表示版本完成/最后一次状态更新时间；排序稳定，时间相同
+        保留 Repository 输入顺序。Product 的活动 Variant 顺序决定绑定选择，绑定
+        元组顺序决定同一 Variant 的首张媒体。详情图与 Gallery 不参与回退，避免
+        把不同语义的媒体混作商品库封面。
+        """
+        if self._hero_versions is None:
+            return None, None
         # 惰性导入避免 media.hero → product 包导出 → catalog 的初始化环。
         from ..media.hero import HeroVersion, HeroVersionStatus
 
@@ -764,7 +800,6 @@ class ProductCatalogQueryService:
             for style in product.styles if style.status is ItemStatus.ACTIVE
             for variant in style.variants if variant.status is ItemStatus.ACTIVE
         )
-        order = {variant_id: index for index, variant_id in enumerate(active_ids)}
         for version in versions:
             if not isinstance(version, HeroVersion):
                 raise _state("hero_versions", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
@@ -773,17 +808,19 @@ class ProductCatalogQueryService:
             if any(not isinstance(binding, HeroVersionBinding) for binding in version.bindings):
                 raise _state("hero_versions", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
         ready = [version for version in versions if version.status is HeroVersionStatus.READY]
-        ready.sort(key=lambda item: (getattr(item, "created_at", None),
-                                     getattr(item, "hero_version_id", "")))
+        # Python sort is stable: equal updated_at values retain repository order,
+        # matching product_detail.js ``readyVersionsNewestFirst``.
+        ready.sort(key=lambda item: getattr(item, "updated_at", getattr(item, "created_at", None)), reverse=True)
         for version in ready:
-            candidates = [binding for binding in getattr(version, "bindings", ())
-                          if getattr(binding, "variant_id", None) in order]
-            candidates.sort(key=lambda binding: order[binding.variant_id])
-            if candidates:
-                sha256 = getattr(candidates[0], "sha256", None)
-                if isinstance(sha256, str) and _SHA256_RE.fullmatch(sha256):
-                    return sha256
-        return None
+            bindings = tuple(getattr(version, "bindings", ()))
+            for variant_id in active_ids:
+                for binding in bindings:
+                    if getattr(binding, "variant_id", None) != variant_id:
+                        continue
+                    sha256 = getattr(binding, "sha256", None)
+                    if isinstance(sha256, str) and _SHA256_RE.fullmatch(sha256):
+                        return sha256, version.version_name
+        return None, None
 
     @staticmethod
     def _build_style(style: object) -> CatalogStyleView:

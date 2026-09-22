@@ -90,7 +90,153 @@ def test_intake_defaults_and_ascii_candidate_are_deterministic() -> None:
     assert [(item.code, item.field) for item in warnings] == [
         ("normalized_default", "initial_hero_version_name"),
         ("normalized_candidate", "product_key_candidate"),
+        ("normalized_default", "product_fields.brand"),
     ]
+
+
+@pytest.mark.parametrize("product_fields", [None, ""])
+def test_missing_brand_container_is_normalized_to_typed_system_default(product_fields: object) -> None:
+    normalized, warnings = normalize_intake_output(
+        value={"name_es": "Camiseta", "styles": [], "product_fields": product_fields},
+        schema=INTAKE_PROPOSAL_SCHEMA,
+    )
+    brand = next(item for item in normalized["product_fields"] if item["field_key"] == "brand")
+    assert brand["value"] == {
+        "state": "value",
+        "value": {"locale": "es-CL", "value": "Genérica"},
+    }
+    assert brand["confidence"] == "low"
+    assert brand["evidence"] == []
+    assert brand["warning_codes"] == ["default_brand"]
+    assert any(
+        item.code == "normalized_default"
+        and item.field == "product_fields.brand"
+        and "default_brand" in item.message
+        for item in warnings
+    )
+
+
+def test_missing_brand_is_normalized_to_typed_system_default() -> None:
+    normalized, warnings = normalize_intake_output(
+        value={"name_es": "Camiseta", "styles": [], "product_fields": []},
+        schema=INTAKE_PROPOSAL_SCHEMA,
+    )
+    brand = next(item for item in normalized["product_fields"] if item["field_key"] == "brand")
+    assert brand["value"]["value"]["value"] == "Genérica"
+    assert any(item.field == "product_fields.brand" for item in warnings)
+
+
+def test_unknown_unset_brand_shape_is_not_silently_replaced() -> None:
+    value = {
+        "name_es": "Camiseta", "styles": [],
+        "product_fields": [{
+            "field_key": "brand", "value": {"state": "unset", "unexpected": True},
+            "label_zh": "品牌", "explanation_zh": "", "confidence": "low",
+            "evidence": [], "warning_codes": [],
+        }],
+    }
+    normalized, _warnings = normalize_intake_output(value=value, schema=INTAKE_PROPOSAL_SCHEMA)
+    assert normalized["product_fields"][0]["value"] == {"state": "unset", "unexpected": True}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"state": "value", "value": {"locale": "es-CL", "value": "", "unexpected": 1}},
+        {"state": "value", "unexpected": True},
+    ],
+)
+def test_malformed_empty_brand_value_is_not_silently_replaced(value: object) -> None:
+    field = {
+        "field_key": "brand", "value": value,
+        "label_zh": "品牌", "explanation_zh": "来源描述。",
+        "confidence": "low", "evidence": [], "warning_codes": [],
+    }
+    normalized, warnings = normalize_intake_output(
+        value={"name_es": "Camiseta", "styles": [], "product_fields": [field]},
+        schema=INTAKE_PROPOSAL_SCHEMA,
+    )
+    assert normalized["product_fields"][0]["value"] == value
+    assert not any(item.field == "product_fields.brand" for item in warnings)
+
+
+def test_empty_brand_default_preserves_invalid_metadata_for_strict_rejection() -> None:
+    field = {
+        "field_key": "brand", "value": {"state": "unset"},
+        "label_zh": "品牌", "explanation_zh": "来源描述。",
+        "confidence": {"invalid": True},
+        "evidence": [{"evidence_type": "image", "unexpected": True}],
+        "warning_codes": ["model_fact"],
+        "unexpected_metadata": True,
+    }
+    normalized, warnings = normalize_intake_output(
+        value={"name_es": "Camiseta", "styles": [], "product_fields": [field]},
+        schema=INTAKE_PROPOSAL_SCHEMA,
+    )
+    result = normalized["product_fields"][0]
+    assert result["value"]["value"]["value"] == "Genérica"
+    assert result["confidence"] == {"invalid": True}
+    assert result["evidence"] == [{"evidence_type": "image", "unexpected": True}]
+    assert result["unexpected_metadata"] is True
+    assert any(item.field == "product_fields.brand" for item in warnings)
+
+
+def test_illegal_product_fields_object_is_not_treated_as_missing() -> None:
+    normalized, warnings = normalize_intake_output(
+        value={"name_es": "Camiseta", "styles": [], "product_fields": {}},
+        schema=INTAKE_PROPOSAL_SCHEMA,
+    )
+    assert normalized["product_fields"] == {}
+    assert not any(item.field.startswith("product_fields.brand") for item in warnings)
+
+
+def test_formal_schema_uses_marca_and_does_not_inject_unknown_brand() -> None:
+    schema = copy.deepcopy(INTAKE_PROPOSAL_SCHEMA)
+    schema["properties"]["product_fields"]["items"]["properties"]["field_key"] = {
+        "type": "string", "enum": ["marca", "modelo"]
+    }
+    normalized, warnings = normalize_intake_output(
+        value={"name_es": "Camiseta", "styles": [], "product_fields": []},
+        schema=schema,
+    )
+    assert [item["field_key"] for item in normalized["product_fields"]] == ["marca"]
+    assert any(item.field == "product_fields.marca" for item in warnings)
+
+
+def test_formal_schema_preserves_existing_marca_without_adding_brand() -> None:
+    schema = copy.deepcopy(INTAKE_PROPOSAL_SCHEMA)
+    schema["properties"]["product_fields"]["items"]["properties"]["field_key"] = {
+        "type": "string", "enum": ["marca", "modelo"]
+    }
+    existing = {
+        "field_key": "marca", "value": {"state": "value", "value": {"locale": "es-CL", "value": "Nike"}},
+        "label_zh": "品牌", "explanation_zh": "模型证据", "confidence": "high",
+        "evidence": [], "warning_codes": [],
+    }
+    normalized, warnings = normalize_intake_output(
+        value={"name_es": "Camiseta", "styles": [], "product_fields": [existing]},
+        schema=schema,
+    )
+    assert normalized["product_fields"] == [existing]
+    assert all(item.field != "product_fields.marca" for item in warnings)
+
+
+def test_formal_marca_schema_preserves_existing_brand_without_adding_marca() -> None:
+    schema = copy.deepcopy(INTAKE_PROPOSAL_SCHEMA)
+    schema["properties"]["product_fields"]["items"]["properties"]["field_key"] = {
+        "type": "string", "enum": ["marca", "modelo"]
+    }
+    existing = {
+        "field_key": "brand", "value": {"state": "value", "value": {"locale": "es-CL", "value": "Nike"}},
+        "label_zh": "品牌", "explanation_zh": "模型证据", "confidence": "high",
+        "evidence": [], "warning_codes": [],
+    }
+    normalized, warnings = normalize_intake_output(
+        value={"name_es": "Camiseta", "styles": [], "product_fields": [existing]},
+        schema=schema,
+    )
+    assert normalized["product_fields"] == [existing]
+    assert all(item.field != "product_fields.marca" for item in warnings)
 
 
 @pytest.mark.parametrize(

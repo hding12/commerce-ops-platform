@@ -62,6 +62,7 @@ from commerce_ops.application.intake.workflow_ai import (
     profile_summary_text,
     resolve_vlm_product_type,
 )
+from commerce_ops.application.intake.normalization import normalize_intake_output
 
 UTC = timezone.utc
 
@@ -432,6 +433,48 @@ def test_map_optional_initial_hero_and_empty_product_fields() -> None:
     assert draft.initial_hero_version_name == "主图 v1"
     assert draft.product_fields == ()
     assert draft.unused_media_ids == ()
+
+
+def test_map_missing_brand_is_a_low_confidence_typed_default() -> None:
+    data = ai_proposal(product_fields=[])
+    normalized, _warnings = normalize_intake_output(value=data, schema=INTAKE_PROPOSAL_SCHEMA)
+    draft = _map(normalized)
+    brand = next(item for item in draft.product_fields if item.field_key == "brand")
+    assert json.loads(brand.value_json) == {
+        "state": "value",
+        "value": {"locale": "es-CL", "value": "Genérica"},
+    }
+    assert brand.confidence is Confidence.LOW
+    assert brand.evidence == ()
+    assert brand.warning_codes == ("default_brand",)
+
+
+@pytest.mark.parametrize("empty_value", [None, "", "   ", {"state": "unset"}])
+def test_map_empty_or_unset_brand_uses_the_same_default(empty_value: object) -> None:
+    data = ai_proposal(product_fields=[ai_field(field_key="brand", value=empty_value)])
+    normalized, _warnings = normalize_intake_output(value=data, schema=INTAKE_PROPOSAL_SCHEMA)
+    draft = _map(normalized)
+    brand = next(item for item in draft.product_fields if item.field_key == "brand")
+    assert json.loads(brand.value_json)["value"]["value"] == "Genérica"
+
+
+def test_map_existing_brand_is_preserved_without_default_warning() -> None:
+    existing = ai_field(
+        field_key="brand",
+        value={"state": "value", "value": {"locale": "es-CL", "value": "Nike"}},
+        confidence="high",
+        evidence=[evid()],
+    )
+    draft = _map(ai_proposal(product_fields=[existing]))
+    brand = next(item for item in draft.product_fields if item.field_key == "brand")
+    assert json.loads(brand.value_json)["value"]["value"] == "Nike"
+    assert brand.warning_codes == ()
+
+
+def test_map_duplicate_brand_is_rejected() -> None:
+    with pytest.raises(InvalidArgumentError) as excinfo:
+        _map(ai_proposal(product_fields=[ai_field(field_key="brand"), ai_field(field_key="brand")]))
+    assert excinfo.value.details["reason"] == "duplicate_field_key"
 
 
 def test_map_dimension_not_applicable_when_null_or_absent() -> None:

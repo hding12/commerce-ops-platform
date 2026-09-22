@@ -188,6 +188,7 @@ def _summary_view(item: Mapping[str, Any], *, targets: Mapping[str, str | None])
             media_available=media_url is not None,
         ),
         "thumbnail_state": "available" if item.get("thumbnail_sha256") else "missing",
+        "thumbnail_hero_version_name": item.get("thumbnail_hero_version_name"),
         "media_url": media_url,
         "media_detail_url": targets["nav_media_detail_url"],
         "media_hero_url": targets["nav_media_hero_url"],

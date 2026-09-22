@@ -1064,8 +1064,9 @@ def _poll_until(client: TestClient, session_id: str, status: str,
     raise AssertionError(f"session did not reach {status!r}: {last}")
 
 
+@pytest.mark.parametrize("omit_brand", [False, True])
 def test_web_e2e_create_generate_review_apply_and_reopen_persistence(
-    tmp_path,
+    tmp_path, omit_brand,
 ) -> None:
     stack = Stack(tmp_path, enable_writes=True)
     bundle = stack.build()
@@ -1073,7 +1074,10 @@ def test_web_e2e_create_generate_review_apply_and_reopen_persistence(
     stack.transport.proposal_doc = None  # 由 builder 动态生成
 
     def dynamic_proposal(payload: dict[str, object]) -> dict[str, object]:
-        return build_proposal_doc(_context_media(payload))
+        doc = build_proposal_doc(_context_media(payload))
+        if omit_brand:
+            doc["product_fields"] = []
+        return doc
 
     original_post = stack.transport.post_json
 
@@ -1186,6 +1190,9 @@ def test_web_e2e_create_generate_review_apply_and_reopen_persistence(
     revision_dir = (Path(stack.runtime.data_paths.revisions_root)
                     / product_key / revision_id)
     assert (revision_dir / "product.json").is_file()
+    if omit_brand:
+        assert "Genérica" in (revision_dir / "product.json").read_text()
+        assert len(stack.transport.calls) == 1  # 缺省不增加模型调用
     assert (revision_dir / "media-manifest.json").is_file()
     # 暂存命名空间已清理；Blob 落盘（2 张归一化图片）
     staging = Path(stack.runtime.data_paths.intake_staging_root) / session_id

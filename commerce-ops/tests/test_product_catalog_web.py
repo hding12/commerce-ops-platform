@@ -309,7 +309,8 @@ def test_query_service_projects_active_revision_and_v2_formal_text_name(tmp_path
     assert item.style_count == 1
     assert item.variant_count == 2
     assert item.active_variant_count == 2
-    assert item.thumbnail_sha256 == _SHA_A
+    # 商品库缩略图只来自 READY Hero；Revision 详情图不再作为封面回退。
+    assert item.thumbnail_sha256 is None
 
     detail = service.get_product("cal-0001", _read_context())
     assert detail.name == "Zapatilla nueva"
@@ -399,7 +400,7 @@ def test_query_service_derives_active_variant_counts_with_archived_style(tmp_pat
     assert item.variant_count == 3
     assert item.active_variant_count == 2
     # 缩略图优先活动变体（_SHA_A），不取归档款式里的 _SHA_C。
-    assert item.thumbnail_sha256 == _SHA_A
+    assert item.thumbnail_sha256 is None
 
 
 def test_query_service_requires_read_capability(tmp_path) -> None:
@@ -485,12 +486,16 @@ def test_products_page_lists_name_thumbnail_type_and_counts(tmp_path) -> None:
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     body = response.text
+    assert "<title>商品库 · 商品运营平台</title>" in body
+    assert "全部商品" in body
+    assert "<h1>商品库</h1>" in body
+    assert 'href="/products">商品库</a>' in body
     assert "Calza deportiva negra" in body
     assert "Polera azul" in body
     assert "calzado-deportivo" in body
     assert "polera" in body
     # 缩略图来自活动 Revision 的媒体引用（受控 Gallery 读取端点）。
-    assert f"/api/v1/products/cal-0001/gallery/{_SHA_A}" in body
+    assert f"/api/v1/products/cal-0001/gallery/{_SHA_A}" not in body
     # 目录 → 详情 → 图片 / 库存真实入口。
     assert 'href="/products/cal-0001"' in body
     assert 'href="/products/cal-0001/media/gallery"' in body
@@ -929,10 +934,7 @@ def test_browser_fixture_click_paths_open_with_real_media(tmp_path, monkeypatch)
         match = re.search(
             r"/api/v1/products/calzas-rojas/gallery/([0-9a-f]{64})", listing
         )
-        assert match is not None
-        image = client.get(match.group(0))
-        assert image.status_code == 200
-        assert image.content.startswith(b"\x89PNG")
+        assert match is None
         # 详情页不内联媒体 URL，只提供媒体渲染钩子与只读媒体模块。
         detail = client.get(PRODUCT_PATHS["detail"]).text
         assert 'data-product-detail data-product-key="calzas-rojas"' in detail

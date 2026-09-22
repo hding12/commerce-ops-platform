@@ -83,6 +83,7 @@ from .contracts import (
     collapse_ai_singleton_styles,
 )
 from .category_catalog import resolve_product_type_candidate
+from .normalization import normalize_intake_output
 
 #: ``AiService.run`` 的默认基础超时（秒）；视觉媒体的追加预算由编排层按数量计算。
 DEFAULT_TIMEOUT_SECONDS = 60.0
@@ -476,6 +477,24 @@ def map_ai_proposal(
     return collapse_ai_singleton_styles(proposal)
 
 
+def _normalize_resolved_brand(
+    draft: ProposalDraft, proposal: object, request: AiRunRequest, resolver: object,
+) -> ProposalDraft:
+    """类型解析后本地补品牌；复用目标 schema，不增加模型请求。"""
+    build_request = getattr(resolver, "build_target_request", None)
+    if not callable(build_request) or not isinstance(proposal, Mapping):
+        return draft
+    target_request = build_request(request, draft.product_type_key, draft.adapter_version)
+    if not isinstance(target_request, AiRunRequest):
+        raise InvalidArgumentError("invalid target request", details={"reason": "invalid_type"})
+    normalized, _warnings = normalize_intake_output(
+        value=dict(proposal), schema=target_request.schema,
+    )
+    return replace(draft, product_fields=_fields_from_ai(
+        normalized.get("product_fields"), where="proposal.product_fields",
+    ))
+
+
 def resolve_vlm_product_type(
     proposal: ProposalDraft,
     product_type_resolver: object = None,
@@ -790,6 +809,7 @@ class IntakeAiWorkflowService:
                 )
                 product_type_resolver = self._product_type_defaults
                 draft = resolve_vlm_product_type(draft, product_type_resolver)
+                draft = _normalize_resolved_brand(draft, result.proposal, request, product_type_resolver)
                 # 候选命中后，只有目标 Definition 与通用稿字段兼容时才直接
                 # 转移身份；不兼容时以同一 active run 生成一次目标稿，严禁
                 # 再次分类或无限重试。Resolver 负责提供目标 schema/context。
