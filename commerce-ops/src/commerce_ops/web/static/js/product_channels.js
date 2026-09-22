@@ -9,7 +9,7 @@ if (root) {
   const channelNames = { mercado_libre: "美客多", paris: "Paris" };
   const statusNames = {
     active: "在线", paused: "暂停", closed: "已关闭", under_review: "审核中",
-    inactive: "未激活", stopped: "已停止", deleted: "已删除",
+    inactive: "未激活", not_yet_active: "尚未激活", stopped: "已停止", deleted: "已删除",
   };
   const lifecycleNames = {
     active: "本地已发布", stopping: "本地下架中", stopped: "本地已停用",
@@ -46,7 +46,6 @@ if (root) {
   };
   const statusText = (value) => value === null || value === undefined || value === "" ? "未知" : (statusNames[value] ? `${statusNames[value]}（${value}）` : `未知（${value}）`);
   const subStatusNames = {
-    not_yet_active: "尚未激活",
     out_of_stock: "缺货", paused_by_seller: "卖家暂停", waiting_for_patch: "等待修复",
     forbidden: "受限", held: "暂存", picture_download_pending: "等待下载图片",
     picture_downloading_pending: "等待图片下载", pending_documentation: "等待资料",
@@ -134,6 +133,7 @@ if (root) {
           if (signal.aborted) return;
           if (!data.listing || data.listing.listing_key !== listing.listing_key || data.listing.channel !== listing.channel || data.listing.channel_account_key !== listing.channel_account_key || data.listing.product_key !== productKey || data.listing.external_listing_id !== listing.external_listing_id) throw new Error("invalid response");
           const query = data.query;
+          if (query?.query_status === "succeeded" && !query.snapshot) throw new Error("missing snapshot");
           if (query?.snapshot) historyByListing.set(`${listing.channel_account_key}/${listing.listing_key}/${listing.external_listing_id || ""}`, query.snapshot);
           payloads.set(index, data);
         } catch (error) {

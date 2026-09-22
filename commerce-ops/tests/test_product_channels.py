@@ -124,7 +124,7 @@ globalThis.CSS={escape:(value)=>value}; globalThis.IntersectionObserver=class { 
 globalThis.window={location:{hash:""},addEventListener(){}};
 const ml={listing_key:"ml-1",channel:"mercado_libre",channel_account_key:"ml",product_key:"prod-1",external_listing_id:"EXT-ML",lifecycle_status:"active",listing_mode:"one_listing_per_sku",members:[]};
 const paris={...ml,listing_key:"paris-1",channel:"paris",channel_account_key:"paris",external_listing_id:"EXT-PARIS"};
-let listingCalls=[]; let failNext=false; let firstMlResolve;
+let listingCalls=[]; let failNext=false; let malformedNext=false; let firstMlResolve;
 const firstMlResponse=new Promise((resolve)=>{ firstMlResolve=resolve; });
 let firstMlPending=true;
 globalThis.fetch=async (url, options={})=>{
@@ -133,6 +133,7 @@ globalThis.fetch=async (url, options={})=>{
   if (failNext) { failNext=false; throw new Error("network"); }
   if (url.includes("ml-1") && firstMlPending) { firstMlPending=false; return firstMlResponse; }
   const row=url.includes("paris-1")?paris:ml;
+  if (malformedNext) { malformedNext=false; return {ok:true,json:async()=>({data:{listing:row,query:{query_status:"succeeded",snapshot:null}}})}; }
   return {ok:true,json:async()=>({data:{listing:row,query:{query_status:"succeeded",queried_at:"2026-01-01T00:00:00Z",snapshot_is_stale:false,snapshot:{observed_at:"2026-01-01T00:00:00Z",values:{channel_status:"active",available_quantity:2}}}}})};
 };
 await import("./product_channels.mjs"); observer.fn([{isIntersecting:true}]); await new Promise((r)=>setTimeout(r,10));
@@ -145,6 +146,8 @@ await new Promise((r)=>setTimeout(r,10));
 assert.match(results.textContent,/EXT-PARIS/); assert.doesNotMatch(results.textContent,/EXT-ML/);
 tabs.querySelector('[data-channel="mercado_libre"]').dispatch("click"); await new Promise((r)=>setTimeout(r,10));
 failNext=true; observer.fn([{isIntersecting:false}]); observer.fn([{isIntersecting:true}]); await new Promise((r)=>setTimeout(r,10));
+assert.match(results.textContent,/历史快照/);
+malformedNext=true; tabs.querySelector('[data-channel="mercado_libre"]').dispatch("click"); await new Promise((r)=>setTimeout(r,10));
 assert.match(results.textContent,/历史快照/);
 console.log("product channels behavior ok");
 '''
