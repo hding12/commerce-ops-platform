@@ -1,15 +1,15 @@
 # Commerce Ops Platform V2 全局进度
 
-> 更新时间：2026-09-10
+> 更新时间：2026-09-23
 >
 > 统计口径：只有子项经过 Codex 严格验收并合入 `main` 后才记为完成。Pi Session 的 `completed`、任务运行器的 `ready_for_codex_review`、测试代理报告均不直接计入完成。
 
 ## 1. 全局摘要
 
-- Stage Gate 能力进度：`87.5%`（7/8 阶段通过 Barrier）。Stage 0 至 Stage 6 已完整通过阶段 Barrier；Stage 7 的部署、备份迁移、安全故障验收和正式只读切换已经完成，最终 Barrier 仍等待 Admin 人工开放写入。
-- 子项进度：`38/39`。
-- 当前阶段：Stage 7 上线、迁移与整版验收，`4/5`。
-- 当前执行波次：S7-01 至 S7-04 已完成；系统保持 `MAINTENANCE_READ_ONLY`。唯一未完成项是 S7-05，由 Admin 显式执行 `commerce-ops system enable-writes`，在此之前不允许生产写入。
+- Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
+- 子项进度：`39/39`。
+- 当前阶段：Stage 7 已完成，进入上线后迭代。
+- 最新部署：2026-09-23，Linux 构建源码 `9904bf03e4bc56905a4e1b022964b305a929891e`；`write_enabled`，三服务 active，system doctor 7 项零错误。详见 [商品工作台交付](2026-09-23-product-workspace-delivery.md)。
 - 并发策略：上限 10 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
@@ -23,7 +23,7 @@
 | 4 | 图片管理 | 3 | 3 | 已通过 Barrier | 无 |
 | 5 | 库存与成本 | 3 | 3 | 已通过 Barrier | 无 |
 | 6 | 渠道运营 | 5 | 5 | 已通过 Barrier | 无 |
-| 7 | 上线、迁移与整版验收 | 5 | 4 | 进行中 | S7-05（Admin 人工开放写入） |
+| 7 | 上线、迁移与整版验收 | 5 | 5 | 已通过 Barrier | 上线后迭代 |
 
 Stage 0 和 Stage 1 的子项数量已经冻结。Stage 2 至 Stage 7 的数量是当前实施计划规划值；进入对应 Stage 前可按互斥写集继续细分，细分后同步修订总数与分母，不追溯伪造历史进度。
 
@@ -129,9 +129,9 @@ Stage 6 Barrier（2026-09-08）已通过，证据：
 | S7-02 | 备份、恢复与统一迁移 | 已完成 | 备份/恢复、双目标确定性迁移、完整性与幂等测试已合入并通过 |
 | S7-03 | 安全与故障验收 | 已完成 | 认证、权限、CSRF、路径、凭证隔离、恢复与并发等确定性门禁通过 |
 | S7-04 | 正式只读切换 | 已完成 | 2026-09-10 经用户授权切换；23 Product、23 Revision、167 SKU、934 媒体记录；双目标业务快照一致且零差异，SQLite schema 17 / integrity ok，772 个引用 blob 通过；正式浏览器验证 Gallery、每 Variant 详情图、`Inicial` 主图版本 10/10、库存与缩略图及刷新持久化；旧根保留为 `mercado-ops-data.pre-hero-20260909` |
-| S7-05 | Admin 开放写入 | 未完成 | 必须由 Admin 显式执行 `commerce-ops system enable-writes`；当前继续 `MAINTENANCE_READ_ONLY` |
+| S7-05 | Admin 开放写入 | 已完成 | 2026-09-23 核验当前源码绑定、13 项通过的验收报告后，Admin 正式执行 `system enable-writes`；状态与 doctor 均确认 `write_enabled`，见本次交付证据 |
 
-Stage 7 当前回归：commerce-ops 全量 `8173 passed / 1 skipped / 2 warnings`，无测试失败。迁移 run id `ff1a785bed6375c39e1eacdfb65f45554eaf25f23aed9e3cabb1556616ccbfdf`，正式双跑 report SHA-256 `b7dbd106eaa79e8fb952ab00c320ead34b5a298d40c5b4d91c357a0a2103d865`，业务快照 SHA-256 `52dc24db59a9e5df8ac8e11c208e8a0582faaf7cf35af771665a5ebf950e828f`。
+Stage 7 2026-09-10 历史回归（非本次重新执行）：commerce-ops 全量 `8173 passed / 1 skipped / 2 warnings`，无测试失败。迁移 run id `ff1a785bed6375c39e1eacdfb65f45554eaf25f23aed9e3cabb1556616ccbfdf`，正式双跑 report SHA-256 `b7dbd106eaa79e8fb952ab00c320ead34b5a298d40c5b4d91c357a0a2103d865`，业务快照 SHA-256 `52dc24db59a9e5df8ac8e11c208e8a0582faaf7cf35af771665a5ebf950e828f`。
 
 ## 10. 更新规则
 
