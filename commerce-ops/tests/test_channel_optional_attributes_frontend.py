@@ -518,3 +518,112 @@ state.step=3;fail=true;await $('wizard-next').click();assert.equal(state.step,3)
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_selected_equivalent_skus_require_explicit_choice(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'equivalent-choice.mjs'
+    driver.write_text(r'''
+import assert from 'node:assert/strict';
+import {selectedEquivalentSizeGroups, chooseEquivalentSku, linkUnassignedToSingleSizeGridRow, matchSizeGridRows} from './channel.mjs';
+const options = [
+  {internal_sku:'SKU-A', style_key:'style-1', dimensions:{color:'Negro',size:'Única'}},
+  {internal_sku:'SKU-B', style_key:'style-1', dimensions:{color:' negro ',size:'talla unica'}},
+  {internal_sku:'SKU-C', style_key:'style-1', dimensions:{color:'Negro',size:'M'}},
+  {internal_sku:'SKU-D', style_key:'style-2', dimensions:{color:'Negro',size:'Única'}},
+];
+const selected = options.map(({internal_sku}) => ({internal_sku}));
+const groups = selectedEquivalentSizeGroups(options, selected);
+assert.equal(groups.length, 1);
+assert.deepEqual(groups[0].map(item => item.internal_sku), ['SKU-A','SKU-B']);
+assert.equal(groups[0][0].size, 'Única');
+const narrowed = chooseEquivalentSku(selected, groups[0], 'SKU-B');
+assert.deepEqual(narrowed.map(item => item.internal_sku), ['SKU-B','SKU-C','SKU-D']);
+assert.deepEqual(chooseEquivalentSku(selected, groups[0], 'SKU-X').map(item => item.internal_sku), selected.map(item => item.internal_sku));
+const attrs={}; const sources={};
+const unknownAttrs={};
+const unknown=matchSizeGridRows({grid:{rows:[{row_id:'grid:1',size:'Única'}]},selected:[{internal_sku:'SKU-A'}],
+  options:[{internal_sku:'SKU-A',dimensions:{size:'talla especial'}}],variationAttributes:unknownAttrs,variationAttributeSources:{}});
+assert.deepEqual(unknown,{matched:0,ambiguous:0});assert.deepEqual(unknownAttrs,{});
+const linked=linkUnassignedToSingleSizeGridRow({grid:{rows:[{row_id:'grid:1',size:'Única'}]},selected,variationAttributes:attrs,variationAttributeSources:sources});
+assert.equal(linked.linked,4);
+assert.equal(attrs['SKU-A'].SIZE_GRID_ROW_ID,'grid:1');
+assert.equal(attrs['SKU-A'].SIZE,'Única');
+attrs['SKU-B']={SIZE_GRID_ROW_ID:'grid:old',SIZE:'legacy'};
+const preserved=linkUnassignedToSingleSizeGridRow({grid:{rows:[{row_id:'grid:1',size:'Única'}]},selected:[{internal_sku:'SKU-B'}],variationAttributes:attrs,variationAttributeSources:sources});
+assert.equal(preserved.linked,0);assert.equal(attrs['SKU-B'].SIZE_GRID_ROW_ID,'grid:old');assert.equal(attrs['SKU-B'].SIZE,'legacy');
+const mapped={A:{SIZE:'Única'},B:{SIZE:'one_size'}};
+const mappedGroups=selectedEquivalentSizeGroups([
+  {internal_sku:'A',style_key:'style-1',dimensions:{color:'Negro',size:'talla especial'}},
+  {internal_sku:'B',style_key:'style-1',dimensions:{color:'Negro',size:'otra especial'}},
+],[{internal_sku:'A'},{internal_sku:'B'}],mapped);
+assert.equal(mappedGroups.length,1);assert.deepEqual(mappedGroups[0].map(item=>item.size),['talla especial','otra especial']);
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_restore_explicit_grid_loads_and_refreshes_saved_row(tmp_path):
+    """恢复只保存 row ID 时也必须异步读表并从确切行回填 SIZE。"""
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'restore-grid.mjs'
+    driver.write_text(r'''
+import assert from 'node:assert/strict';
+import {matchSizeGridRows} from './channel.mjs';
+import fs from 'node:fs';
+const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
+const restore=source.slice(source.indexOf('  function restoreSizeSelection('),source.indexOf('  window.addEventListener("pagehide"'));
+const gridFns=source.slice(source.indexOf('  function sizeGridContext('),source.indexOf('  function renderSizeGridBlock('));
+const state={planId:'',targetAccountKey:'account',targetProductKey:'product',category:{category_id:'cat'},attributes:{SIZE_GRID_ID:'grid-1'},attributeSources:{},targetRevision:'',heroRef:'',selected:[],options:[{internal_sku:'SKU-1',variant_id:'v1'}],variationAttributes:{},variationAttributeSources:{},sizeGrids:{context:'',status:'idle',grids:[],required:false,error:''}};
+let memberSelectionInitialized=false, sizeGridRequest=0, requests=0, painted=0;
+const saved={revision_id:'rev',hero_version_id:'hero',selected:[{internal_sku:'SKU-1',variant_id:'v1'}],size_grid_id:'grid-1',category:{category_id:'cat',name:'服装'},gender:'female',variation_attributes:{'SKU-1':{SIZE_GRID_ROW_ID:'grid-1:1'}}};
+const sessionStorage={getItem:()=>JSON.stringify(saved),setItem(){},removeItem(){}};
+const sizeSelectionKey=()=> 'size-selection';
+const $=()=>({}); const paintCategoryAttributes=()=>{painted++};
+const apiFetch=async url=>{requests++;assert.match(url,/grid_id=grid-1/);return {data:{required:true,grids:[{grid_id:'grid-1',name:'official',rows:[{row_id:'grid-1:1',size:'Única'}]}]}}};
+const requireObject=x=>x.data; const isOpaqueToken=x=>typeof x==='string'&&x.length>0;
+const sizeGridRowIssue=()=>''; const rememberSizeSelection=()=>{};
+const run=new Function('state','sessionStorage','sizeSelectionKey','isOpaqueToken','sizeGridRowIssue','rememberSizeSelection','matchSizeGridRows','sizeGridRequest','$','paintCategoryAttributes','apiFetch','requireObject',restore+gridFns+';return {restoreSizeSelection,restoreExplicitSizeGrid};');
+const {restoreSizeSelection,restoreExplicitSizeGrid}=run(state,sessionStorage,sizeSelectionKey,isOpaqueToken,sizeGridRowIssue,rememberSizeSelection,matchSizeGridRows,sizeGridRequest,$,paintCategoryAttributes,apiFetch,requireObject);
+assert.equal(restoreSizeSelection({revision_id:'rev'}),true);
+assert.deepEqual(state.variationAttributes['SKU-1'],{SIZE_GRID_ROW_ID:'grid-1:1'});
+await restoreExplicitSizeGrid();
+assert.equal(requests,1); assert.equal(painted>0,true);
+assert.deepEqual(state.variationAttributes['SKU-1'],{SIZE_GRID_ROW_ID:'grid-1:1',SIZE:'Única'});
+assert.equal(state.sizeGrids.status,'success');
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_member_change_repaints_equivalent_choice_without_losing_focus(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    handler = source[source.index('  document.addEventListener("change"'):source.index('  document.addEventListener("click"')]
+    driver = tmp_path / 'member-choice-lifecycle.cjs'
+    driver.write_text(r'''
+const assert=require('node:assert/strict');
+const state={categorySchema:[{attribute_id:'COLOR'}]};
+let listener, syncs=0, paints=0, variationPaints=0, focuses=0;
+const document={addEventListener:(kind,fn)=>{if(kind==='change')listener=fn;},
+  querySelectorAll:()=>[{value:'SKU-B',focus(){focuses++;}}]};
+const paintMembersTable=()=>{paints++;};
+const syncSelectionsFromContent=()=>{syncs++;};
+const paintVariationPanel=()=>{variationPaints++;};
+const onModeSelected=()=>{},invalidateOptionalAi=()=>{},requestOptionalAttributes=()=>{};
+const $=()=>({checked:false,value:''});
+''' + handler + r'''
+const target={value:'SKU-B',classList:{contains(name){return name==='member-check';}}};
+listener({target});
+assert.equal(syncs,1);assert.equal(paints,1);assert.equal(focuses,1);assert.equal(variationPaints,1);
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr

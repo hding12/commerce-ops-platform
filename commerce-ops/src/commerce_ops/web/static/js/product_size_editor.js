@@ -70,8 +70,8 @@ function apiError(payload, fallback) {
     channel_plan_active:"旧 SKU 仍有关联的已确认发布计划，请先处理该计划。",
     channel_submission_active:"旧 SKU 仍有未完成的渠道提交，请先完成对账。",
     archived_identity:"目标尺码组合已有历史 SKU，请先核对历史记录，不能重复创建。",
-    duplicate_identity:"这些款式、颜色和尺码已有 SKU，请刷新商品资料后重新选择。",
-    ambiguous_identity:"目标尺码组合已有多个同义 SKU，请回到 SKU 列表明确选择要复用的已有 SKU。",
+    duplicate_identity:"这些款式、颜色和尺码已有 SKU，请关闭此对话框，直接选择已有行后再配置；不要新建重复 SKU。",
+    ambiguous_identity:"目标尺码组合已有多个同义 SKU，请关闭此对话框，在 SKU 列表中点击“本次使用此 SKU”明确选择已有行。",
     hero_coverage_missing:"所选主图版本没有覆盖来源变体，请选择其它 READY 主图或先补齐主图。",
     detail_media_missing:"来源变体缺少详情图，请先补充详情图后再添加尺码。",
     hero_coverage_incomplete:"尺码 SKU 已保存，主图尚未准备完成。请重试继续同一次操作。",
@@ -200,7 +200,7 @@ export async function initProductSizeEditor() {
       const notice=node("p","已有组合复用，库存、成本和渠道分配不变；新 SKU 库存为 0，沿用对应颜色图片。无尺码的来源记录会被替代并归档；有库存或渠道占用时会阻止归档。", "structure-notice");
       summary.append(preview,retireBox,notice);content.append(fields,summary);
       const error=node("p","","alert alert-error");error.setAttribute("role","alert");error.hidden=true;
-      const foot=node("footer",null,"structure-editor-foot"), cancel=node("button","取消","button button-ghost"), save=node("button","确认生成","button button-primary");cancel.type=save.type="button";
+      const foot=node("footer",null,"structure-editor-foot"), cancel=node("button","取消","button button-ghost"), save=node("button","确认配置","button button-primary");cancel.type=save.type="button";
       foot.append(cancel,save);form.append(head,content,error,foot);dialog.append(form);
       let busy=false, chosen=new Set(pending?.body.retire_variant_ids || []);
       const sources=()=>checks.filter(x=>x.check.checked).map(x=>x.source);
@@ -226,7 +226,7 @@ export async function initProductSizeEditor() {
       cancel.addEventListener("click",()=>dialog.close());form.addEventListener("submit",e=>e.preventDefault());
       dialog.addEventListener("cancel",e=>{if(busy)e.preventDefault();});dialog.addEventListener("close",()=>{dialog.remove();trigger.focus();});
       save.addEventListener("click",async()=>{
-        if(busy)return;busy=true;lock();error.hidden=true;save.textContent="正在生成…";
+        if(busy)return;busy=true;lock();error.hidden=true;save.textContent="正在保存…";
         try {
           if (!pending) {
             const sizes=parseProductSizes(input.value), selected=sources(), p=sizePreview(options,selected,sizes,[...chosen]);
@@ -243,7 +243,7 @@ export async function initProductSizeEditor() {
         }catch(e){
           if(e.keepRequest===false){sessionStorage.removeItem(storageKey);pending=null;}
           error.textContent=e.message||"保存未完成，请重试。";error.hidden=false;
-        }finally{busy=false;lock();save.textContent=pending?"重试原请求":"确认生成";trigger.textContent=pending?"继续未完成的尺码配置":"批量配置尺码";}
+        }finally{busy=false;lock();save.textContent=pending?"重试原请求":"确认配置";trigger.textContent=pending?"继续未完成的尺码配置":"批量配置尺码";}
       });
       document.body.append(dialog);dialog.showModal();lock();render();input.focus();report("");
     }catch(e){report(e.message||"无法打开尺码配置，请刷新后重试。");}finally{trigger.disabled=false;}
