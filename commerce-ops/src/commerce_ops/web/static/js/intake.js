@@ -136,6 +136,18 @@ export const ISSUE_ZH = Object.freeze({
 export const DIAGNOSTICS_ZH = Object.freeze({
   variant_missing_hero_media: "存在变体未分配主图",
   variant_missing_detail_media: "存在变体未分配详情图",
+  media_hero_missing: "存在变体未分配主图",
+  media_hero_duplicate: "一个变体不能分配多张主图",
+  media_insufficient_details: "详情图数量不足，请到商品结构补齐图片后再入库",
+  media_missing_evidence: "媒体证据不完整，请重新检查媒体分配",
+  media_unknown_variant: "媒体绑定到不存在的变体",
+  media_duplicate_evidence: "同一变体的媒体证据重复",
+  media_decode_failed: "有图片无法解码",
+  media_missing_metadata: "有图片缺少必要尺寸信息",
+  media_invalid_format: "有图片格式不受支持",
+  media_too_small: "图片尺寸不足，未达到该品类最低要求",
+  media_not_square: "有图片不是方图",
+  media_landscape: "有图片为横图",
   product_type_not_registered: "该品类缺少已登记的 Product Type Adapter（待补适配器），Apply 将被阻止；请补齐适配器后再重新生成。",
   generic_missing_facts: "通用兼容类目仍有商品事实字段缺失；缺失项已按未知处理，可补充后重新生成，不阻断入库。",
 });
@@ -262,6 +274,23 @@ export function diagnosticsZh(code) {
     return DIAGNOSTICS_ZH[code];
   }
   return DIAGNOSTICS_FALLBACK;
+}
+
+//: Apply 期 ValidationFailedError.details.fields 的安全中文摘要。
+//: 只读取固定 code 白名单，不回显 field/path/message 等服务端动态内容。
+export function validationFieldsText(payload) {
+  const fields = payload && payload.error && payload.error.details
+    ? payload.error.details.fields
+    : null;
+  if (!Array.isArray(fields)) return "";
+  const texts = [];
+  for (const item of fields) {
+    if (!item || typeof item !== "object") continue;
+    const text = diagnosticsZh(item.code);
+    if (text === DIAGNOSTICS_FALLBACK) continue;
+    if (!texts.includes(text)) texts.push(text);
+  }
+  return texts.join("；");
 }
 
 export function aiStatusZh(status) {
@@ -473,6 +502,8 @@ export function reasonFromError(payload) {
 //: 用户可见文案只经中文白名单；绝不显示服务端动态正文。
 export function safeErrorText(payload) {
   if (payload && payload.error) {
+    const fieldText = validationFieldsText(payload);
+    if (fieldText) return fieldText;
     const reason = reasonFromError(payload);
     if (reason && Object.prototype.hasOwnProperty.call(ERROR_REASON_TEXT, reason)) {
       return ERROR_REASON_TEXT[reason];
@@ -483,6 +514,23 @@ export function safeErrorText(payload) {
     }
   }
   return "操作未完成，请稍后重试";
+}
+
+//: Apply 前校验后的纯决策：不允许非投影响应继续沿用旧 version。
+export function applyValidationDecision({
+  status,
+  projection,
+  priorWarnings = [],
+  nextErrors = [],
+  nextWarnings = [],
+} = {}) {
+  if (status !== "review") return "continue";
+  if (!projection) return "refresh";
+  if (Array.isArray(nextErrors) && nextErrors.length) return "blocked";
+  const previous = Array.isArray(priorWarnings) ? priorWarnings : [];
+  const current = Array.isArray(nextWarnings) ? nextWarnings : [];
+  if (current.some((code) => !previous.includes(code))) return "blocked";
+  return "continue";
 }
 
 export function isReviewAction(action) {
@@ -1194,6 +1242,7 @@ function initSessionPage() {
   let manualAttempt = null;
   let lastVersion = null;
   let applyIdem = null; // 绑定版本：同一生成版本内复用同一幂等键
+  let checkError = "";
 
   const version = () => pick(session, "version", null);
   function proposal() {
@@ -1233,6 +1282,7 @@ function initSessionPage() {
   // 采纳一份完整投影（写响应/GET 均返回投影）：替换权威 session 并同步版本/幂等键。
   function adopt(data) {
     session = data;
+    checkError = "";
     const v = version();
     if (v !== lastVersion) {
       lastVersion = v;
@@ -2374,7 +2424,9 @@ function initSessionPage() {
         await refresh();
       }
     } catch (err) {
-      showError(alert, err.message);
+      checkError = err.message;
+      clearError(alert);
+      renderAll();
     }
   }
 
@@ -2383,9 +2435,10 @@ function initSessionPage() {
       body.append(el("div", { class: "empty-state", text: "请先生成审核稿。" }));
       return;
     }
-    const diag = diagnostics(); // {errors:[code], warnings:[code]}
+    const diag = diagnostics(); // {errors:[code], warnings:[code], structure_issues:[...]}
     const errorCodes = Array.isArray(diag.errors) ? diag.errors : [];
     const warningCodes = Array.isArray(diag.warnings) ? diag.warnings : [];
+    const structureIssues = Array.isArray(diag.structure_issues) ? diag.structure_issues : [];
     const styleCount = styles().length;
     const variantCount = allVariantIds().length;
     const mediaCount = assets().length;
@@ -2404,7 +2457,7 @@ function initSessionPage() {
     lists.append(
       el("div", { class: "check-col" }, [
         el("h3", { text: "错误（Error）" }),
-        codeIssueList(errorCodes, "error"),
+        codeIssueList(errorCodes, "error", structureIssues),
       ]),
       el("div", { class: "check-col" }, [
         el("h3", { text: "警告（Warning）" }),
@@ -2422,6 +2475,7 @@ function initSessionPage() {
     }
 
     const gate = el("div", { class: "apply-gate" });
+    if (checkError) gate.append(el("p", { class: "alert alert-error", role: "alert", text: checkError }));
     if (errorCodes.length) gate.append(el("p", { class: "alert alert-error", text: "存在错误，暂不能入库，请先修正。" }));
     if (!canWrite) {
       gate.append(el("p", { class: "muted", text: "只读角色：无法执行入库操作。" }));
@@ -2448,6 +2502,38 @@ function initSessionPage() {
       announce(alert, "正在入库，请勿重复提交…");
       applyBtn.disabled = true;
       try {
+        // Apply 前重新刷新一次确定性诊断，清除用户补图后仍留在 Proposal 上的旧结构码。
+        // 新增 warning 不自动确认；成功校验且 warning 未变化时沿用用户当前确认。
+        const priorWarnings = warningCodes.slice();
+        let validationDecision = "continue";
+        // APPLYING/APPLIED 是恢复/清理路径，不能调用只允许 REVIEW 的 validate。
+        if (sessionStatus() === "review") {
+          const validated = await apiFetch(API.validate(sessionId), {
+            method: "POST",
+            body: JSON.stringify(validateBody(version())),
+          });
+          if (!isProjection(validated)) {
+            await refresh();
+            return;
+          }
+          adopt(validated);
+        }
+        const refreshedDiagnostics = diagnostics();
+        const refreshedErrors = Array.isArray(refreshedDiagnostics.errors)
+          ? refreshedDiagnostics.errors : [];
+        const refreshedWarnings = Array.isArray(refreshedDiagnostics.warnings)
+          ? refreshedDiagnostics.warnings : [];
+        validationDecision = applyValidationDecision({
+          status: sessionStatus(),
+          projection: true,
+          priorWarnings,
+          nextErrors: refreshedErrors,
+          nextWarnings: refreshedWarnings,
+        });
+        if (validationDecision === "blocked") {
+          renderAll();
+          return;
+        }
         const data = await apiFetch(API.apply(sessionId), {
           method: "POST",
           idempotency: applyIdem || newOpaqueId(),
@@ -2465,7 +2551,9 @@ function initSessionPage() {
         announce(alert, "入库成功：已写入正式商品。");
         await refresh();
       } catch (err) {
-        showError(alert, err.message);
+        checkError = err.message;
+        clearError(alert);
+        renderAll();
         applyBtn.disabled = false;
       }
     });
@@ -2473,21 +2561,37 @@ function initSessionPage() {
     body.append(gate);
   }
 
-  function codeIssueList(codes, kind) {
+  function codeIssueList(codes, kind, structureIssues = []) {
     const ul = el("ul", { class: "issue-list" });
     if (!codes || !codes.length) {
       ul.append(el("li", { class: "issue-" + kind, text: kind === "error" ? "无错误" : "无警告" }));
       return ul;
     }
     for (const code of codes) {
+      const related = structureIssues.filter((item) => item && item.code === code);
+      const text = related.length
+        ? related.map(structureIssueText).join("；")
+        : diagnosticsZh(code);
       ul.append(
         el("li", { class: "issue-" + kind }, [
           el("span", { class: "issue-glyph", "aria-hidden": "true", text: kind === "error" ? "✕" : "!" }),
-          el("span", { text: diagnosticsZh(code) }),
+          el("span", { text }),
         ]),
       );
     }
     return ul;
+  }
+  function structureIssueText(issue) {
+    const names = [];
+    const style = findStyle(issue.style_id);
+    const variant = findVariantById(issue.variant_id);
+    if (style && typeof style.name_es === "string" && style.name_es) names.push(style.name_es);
+    if (variant && typeof variant.review_name === "string" && variant.review_name) names.push(variant.review_name);
+    const base = issue.code === "variant_missing_hero_media"
+      || issue.code === "variant_missing_detail_media"
+      ? `${diagnosticsZh(issue.code)}，请到商品结构补齐图片后再入库`
+      : diagnosticsZh(issue.code);
+    return names.length ? `${base}（${names.join(" / ")}）` : base;
   }
   function chip(text) {
     return el("span", { class: "summary-chip", text });

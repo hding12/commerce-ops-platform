@@ -412,6 +412,19 @@ const out = {
   safeTextCode: m.safeErrorText({ error: { code: "forbidden", message: "SECRET body /etc/passwd" } }),
   safeTextMaintenance: m.safeErrorText({ error: { code: "forbidden", details: { reason: "maintenance_read_only" } } }),
   safeTextUnknown: m.safeErrorText({ error: { code: "weird", message: "leak-text" } }),
+  safeTextMediaField: m.safeErrorText({ error: { code: "validation_failed", details: { fields: [
+    { field: "styles[0].variants[0].media", code: "media_insufficient_details", message: "SECRET path" },
+  ] } } }),
+  safeTextUnknownField: m.safeErrorText({ error: { code: "validation_failed", details: { fields: [
+    { field: "/var/secret", code: "future_media_issue", message: "SECRET message" },
+  ] } } }),
+  applyValidation: [
+    m.applyValidationDecision({ status: "review", projection: true, nextErrors: ["variant_missing_detail_media"] }),
+    m.applyValidationDecision({ status: "review", projection: true, priorWarnings: [], nextWarnings: ["new_warning"] }),
+    m.applyValidationDecision({ status: "review", projection: false }),
+    m.applyValidationDecision({ status: "applying", projection: false }),
+    m.applyValidationDecision({ status: "review", projection: true, priorWarnings: ["same_warning"], nextWarnings: ["same_warning"] }),
+  ],
   reasonCsrf: m.reasonFromError({ error: { details: { reason: "csrf_missing" } } }),
   reasonMissing: m.reasonFromError({ error: { code: "forbidden" } }),
   issueZh: m.uploadIssueZh("dimensions_too_small"),
@@ -582,6 +595,10 @@ def test_intake_js_session_token_rule(tmp_path: Path) -> None:
     facts = _run_intake_js_facts(tmp_path)
     assert facts["opaqueOk"] is True
     assert facts["opaqueBad"] is True
+    assert facts["safeTextMediaField"] == "详情图数量不足，请到商品结构补齐图片后再入库"
+    assert facts["safeTextUnknownField"] == "存在校验未通过项，请先修正"
+    assert "SECRET" not in facts["safeTextUnknownField"]
+    assert facts["applyValidation"] == ["blocked", "blocked", "refresh", "continue", "continue"]
 
 
 def test_intake_js_min_edge_or_rule(tmp_path: Path) -> None:

@@ -114,6 +114,7 @@ from commerce_ops.application.intake.category_catalog import (
     INTAKE_CATEGORY_CATALOG,
     category_catalog_public,
 )
+from commerce_ops.application.intake import review as intake_review
 from commerce_ops.application.intake.workflow_generation import (
     StartGenerationCommand,
     StartedGenerationJob,
@@ -180,6 +181,12 @@ _REASON_UNKNOWN_ACTION = "unknown_action"
 _REASON_UNKNOWN_PARAM = "unknown_param"
 _REASON_MISSING_PARAM = "missing_param"
 _REASON_UNKNOWN_PRODUCT_TYPE = "unknown_product_type"
+
+# 这些结构码由当前 Proposal 结构实时派生；公开投影不得继续显示已修复的旧码。
+_STRUCTURE_DIAGNOSTIC_CODES = frozenset({
+    "variant_missing_hero_media",
+    "variant_missing_detail_media",
+})
 
 
 def _redacted_repr(value: object) -> str:
@@ -1055,12 +1062,36 @@ def _evidence_to_public(item: EvidenceItem) -> dict[str, Any]:
 
 
 def _diagnostics(session: IntakeSession) -> dict[str, Any]:
-    """确定性诊断：proposal 级问题码（无 proposal → 空）。"""
+    """公开当前结构诊断，并保留其它已持久化问题码（无 proposal → 空）。
+
+    结构诊断是只读派生值：不触发校验写入、模型调用或其它 IO。持久化的旧结构码
+    会被过滤，避免用户补图后页面仍显示已修复问题；Product Type/字段等其它问题码
+    仍按 Proposal 持久化结果保留，真正的 Apply 门禁仍由 Application compile 权威判定。
+    """
     if session.proposal is None:
-        return {"errors": [], "warnings": []}
+        return {"errors": [], "warnings": [], "structure_issues": []}
+    structure_issues = intake_review.diagnose_structure(session.proposal)
+    structure_codes = []
+    seen: set[str] = set()
+    for issue in structure_issues:
+        if issue.code not in seen:
+            seen.add(issue.code)
+            structure_codes.append(issue.code)
+    persisted_errors = [
+        code for code in session.proposal.errors
+        if code not in _STRUCTURE_DIAGNOSTIC_CODES
+    ]
     return {
-        "errors": list(session.proposal.errors),
+        "errors": structure_codes + persisted_errors,
         "warnings": list(session.proposal.warnings),
+        "structure_issues": [
+            {
+                "code": issue.code,
+                "style_id": issue.style_id,
+                "variant_id": issue.variant_id,
+            }
+            for issue in structure_issues
+        ],
     }
 
 

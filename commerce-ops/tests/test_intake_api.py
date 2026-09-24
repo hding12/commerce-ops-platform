@@ -890,7 +890,9 @@ def test_viewer_get_draft_session_projection_without_leaks() -> None:
         assert data["natural_language"] == "Zapatilla deportiva roja."
         assert data["ai"]["status"] == "idle"
         assert data["proposal"] is None
-        assert data["diagnostics"] == {"errors": [], "warnings": []}
+        assert data["diagnostics"] == {
+            "errors": [], "warnings": [], "structure_issues": []
+        }
         assert data["product_types"] == [
             {"product_type_key": PT_KEY, "label_es": "Calzas deportivas"},
             {"product_type_key": PT_KEY_2, "label_es": "Lámina decorativa"},
@@ -960,9 +962,63 @@ def test_review_projection_is_complete_and_sanitized() -> None:
             "warning_codes": [],
             "manually_edited": False,
         }
-        assert data["diagnostics"] == {"errors": ["missing_hero_media"], "warnings": ["low_confidence"]}
+        assert data["diagnostics"] == {
+            "errors": ["variant_missing_detail_media", "missing_hero_media"],
+            "warnings": ["low_confidence"],
+            "structure_issues": [{
+                "code": "variant_missing_detail_media",
+                "style_id": "st-1",
+                "variant_id": "va-1",
+            }],
+        }
         for marker in (MARKER_MANIFEST, MARKER_RAW, MARKER_CREDENTIAL, MARKER_INTERNAL_URL, "staging_relative_path"):
             assert marker not in resp.text
+
+
+def test_review_projection_reports_current_structure_and_drops_stale_structure_codes() -> None:
+    """GET projection derives current media structure without persisting validation."""
+    services = Services()
+    services.repo.create(
+        _review_session(
+            errors=(
+                "variant_missing_hero_media",
+                "variant_missing_detail_media",
+                "missing_sku_reference",
+            )
+        )
+    )
+    services.media.register(SID, _session_assets())
+    app = _build(services)
+
+    with _client(app, "bob") as client:
+        resp = client.get(f"/api/v1/intake/sessions/{SID}")
+
+    assert resp.status_code == 200
+    diagnostics = resp.json()["data"]["diagnostics"]
+    assert diagnostics["errors"] == ["variant_missing_detail_media", "missing_sku_reference"]
+    assert diagnostics["warnings"] == []
+    assert diagnostics["structure_issues"] == [
+        {
+            "code": "variant_missing_detail_media",
+            "style_id": "st-1",
+            "variant_id": "va-1",
+        }
+    ]
+
+    # 模拟用户在结构页补图：旧 Proposal errors 仍携带结构码，但公开投影必须
+    # 以当前结构为准并只保留其它未解决问题。
+    stored = services.repo.get(SID)
+    assert stored is not None
+    fixed = review_mod.assign_media(
+        stored, media_id="m-0001", variant_id="va-1", role="detail"
+    )
+    services.repo.save(fixed, expected_version=stored.version)
+    with _client(app, "bob") as client:
+        refreshed = client.get(f"/api/v1/intake/sessions/{SID}")
+    assert refreshed.status_code == 200
+    refreshed_diagnostics = refreshed.json()["data"]["diagnostics"]
+    assert refreshed_diagnostics["errors"] == ["missing_sku_reference"]
+    assert refreshed_diagnostics["structure_issues"] == []
 
 
 def test_type_assessment_survives_public_review_projection() -> None:
