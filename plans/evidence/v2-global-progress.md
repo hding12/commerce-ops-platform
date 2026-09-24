@@ -1,6 +1,6 @@
 # Commerce Ops Platform V2 全局进度
 
-> 更新时间：2026-09-24
+> 更新时间：2026-09-25
 >
 > 统计口径：只有子项经过 Codex 严格验收并合入 `main` 后才记为完成。Pi Session 的 `completed`、任务运行器的 `ready_for_codex_review`、测试代理报告均不直接计入完成。
 
@@ -9,7 +9,7 @@
 - Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
 - 子项进度：`39/39`。
 - 当前阶段：Stage 7 已完成，进入上线后迭代。
-- 最新部署：2026-09-24，Linux 构建源码 `a851041f4595ce58c5eecc7f06ceb39118dd3ac4`；`write_enabled`，三服务 active，system doctor 7 项零错误。详见 [入库错误提示与研究集成](2026-09-24-intake-research-delivery.md)。
+- 最新部署：2026-09-25，Linux 构建源码 `3fe1a47497a6b9b86a4c094595925f6457c6a88d`；`write_enabled`，三服务 active，system doctor 7 项零错误，mingyue/dzk 可写。详见 [均码身份与原 SKU 渠道关联](2026-09-25-size-identity-delivery.md)。
 - 并发策略：上限 10 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 
 ## 2. 各 Stage 进度
