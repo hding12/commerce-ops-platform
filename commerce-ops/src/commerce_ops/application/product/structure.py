@@ -25,6 +25,7 @@ from .sku import (
     SkuAllocationRequest, SkuAllocationResult, SkuGenerationBasis, SkuRegistryPort,
     SkuVariantRequest, build_internal_sku,
 )
+from .size_identity import canonical_size_identity
 
 STRUCTURE_OPERATION = "product.structure.add"
 STRUCTURE_CONFIGURATION_OPERATION = "product.structure.configure"
@@ -176,13 +177,15 @@ class SizeVariantAssignment:
 
 @dataclass(frozen=True, slots=True)
 class SizeVariantsResult:
-    mutation: MutationResult
+    mutation: MutationResult | None
     assignments: tuple[SizeVariantAssignment, ...]
     hero_version_id: str | None = None
+    no_op: bool = False
+    revision_id: str | None = None
 
     def to_public(self) -> dict[str, Any]:
         return {
-            "revision_id": self.mutation.revision_id,
+            "revision_id": self.mutation.revision_id if self.mutation else self.revision_id,
             "assignments": [
                 {
                     "source_variant_id": item.source_variant_id,
@@ -193,7 +196,8 @@ class SizeVariantsResult:
                 for item in self.assignments
             ],
             "hero_version_id": self.hero_version_id,
-            "replayed": self.mutation.replayed,
+            "replayed": bool(self.mutation and self.mutation.replayed),
+            "no_op": self.no_op,
         }
 
 
@@ -296,10 +300,15 @@ def _code(value: str | None, dimension: str, assignments) -> str | None:
         return None
     fact = "style_key" if dimension == "style" else dimension
     code = dimension + "_code"
-    normalized = normalize_display_name(value)
+    normalized = (canonical_size_identity(value)
+                  if dimension == "size" else normalize_display_name(value))
     for assignment in assignments:
         old = getattr(assignment.basis, fact)
-        if old is not None and normalize_display_name(old) == normalized:
+        if old is None:
+            continue
+        old_identity = (canonical_size_identity(old)
+                        if dimension == "size" else normalize_display_name(old))
+        if old_identity == normalized:
             return getattr(assignment.basis, code)
     used = {getattr(item.basis, code) for item in assignments}
     for salt in range(1000):
@@ -431,7 +440,7 @@ class ProductStructureService:
         for field, value in (("color", color), ("size", size)):
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise _invalid(field, "invalid_value", f"{field} must be a non-empty string or null")
-        normalized_dims = VariantDims(color=color,size=size)
+        normalized_dims = VariantDims(color=color,size=canonical_size_identity(size))
         color,size = normalized_dims.color,normalized_dims.size
         target = next((item for item in product.styles if item.style_id == command.style_id or item.style_key == command.style_key), None)
         if command.kind == "variant" and target is None:
@@ -491,7 +500,11 @@ class ProductStructureService:
         if style_key == "DEFAULT" and color is None and size is None and "DEFAULT" not in existing_variant_keys:
             variant_key = "DEFAULT"
         variant_id = "variant-" + hashlib.sha256((product_key + ':' + variant_key).encode()).hexdigest()[:16]
-        if target is not None and any(v.dimensions.color == color and v.dimensions.size == size for v in target.variants):
+        if target is not None and any(
+            v.dimensions.color == color
+            and canonical_size_identity(v.dimensions.size) == canonical_size_identity(size)
+            for v in target.variants
+        ):
             raise _invalid("dimensions", "duplicate_identity", "the style already has this color and size")
         old_ids = {v.variant_id for st in product.styles for v in st.variants}
         previous_assignments = tuple(a for a in allocation.assignments if a.variant_id in old_ids)
@@ -662,7 +675,7 @@ class ProductStructureService:
             if not isinstance(raw, str) or not raw.strip():
                 raise _invalid("sizes", "invalid_value", "sizes must be non-empty strings")
             try:
-                normalized = VariantDims(size=raw).size
+                normalized = canonical_size_identity(raw)
             except Exception:
                 raise _invalid("sizes", "invalid_value", "sizes contain an invalid dimension") from None
             if normalized is not None and normalized not in normalized_sizes:
@@ -722,12 +735,17 @@ class ProductStructureService:
             if source_id in colors and source.dimensions.color is not None:
                 raise _invalid("source_colors", "immutable_color", "source color can only fill an empty source color")
             sources.append((source_id, style, source, source_assignment))
+
         unknown_color_ids = set(colors) - set(source_ids)
         if unknown_color_ids:
             raise _invalid("source_colors", "unknown_source", "source_colors contains an unknown source")
 
-        existing_dimensions = {(style.style_id, v.dimensions.color, v.dimensions.size): v
-                               for style, v in variants_by_id.values()}
+        existing_dimensions: dict[tuple[str, str | None, str | None], list[Any]] = {}
+        for style, variant in variants_by_id.values():
+            existing_dimensions.setdefault(
+                (style.style_id, variant.dimensions.color,
+                 canonical_size_identity(variant.dimensions.size)), []
+            ).append(variant)
         existing_keys = {v.variant_key for _, v in variants_by_id.values()}
         existing_names = {(style.style_id, normalize_display_name(_variant_name(v)))
                           for style, v in variants_by_id.values()}
@@ -740,8 +758,14 @@ class ProductStructureService:
         for source_id, style, source, source_assignment in sources:
             target_color = source.dimensions.color if source.dimensions.color is not None else colors.get(source_id)
             for size in normalized_sizes:
-                identity = (style.style_id, target_color, size)
-                current = existing_dimensions.get(identity)
+                identity = (style.style_id, target_color, canonical_size_identity(size))
+                candidates = existing_dimensions.get(identity, ())
+                current = source if (
+                    source.dimensions.color == identity[1]
+                    and canonical_size_identity(source.dimensions.size) == identity[2]
+                ) else None
+                if current is None and len(candidates) == 1:
+                    current = candidates[0]
                 if current is not None:
                     if current.status is not ItemStatus.ACTIVE:
                         raise ConflictError("a target variant is archived", details={"field": "sizes", "reason": "archived_identity"})
@@ -750,6 +774,11 @@ class ProductStructureService:
                         raise InvalidStateError("the target variant has no sku allocation", details={"reason": "sku_allocation_missing"})
                     assignments_spec.append((source_id, current, current_assignment, False))
                     continue
+                if len(candidates) > 1:
+                    raise ConflictError(
+                        "multiple equivalent existing SKUs match the target; select an existing SKU explicitly",
+                        details={"field": "sizes", "reason": "ambiguous_identity"},
+                    )
                 if identity in generated_identity:
                     raise ConflictError("a target identity is duplicated", details={"field": "sizes", "reason": "duplicate_identity"})
                 source_name = _display_text(source.name) or _variant_name(source)
@@ -779,7 +808,7 @@ class ProductStructureService:
                 generated_names.add((style.style_id, name_key))
                 generated_ids.add(variant_id)
 
-        target_identities = {(style.style_id, (source.dimensions.color if source.dimensions.color is not None else colors.get(source_id)), size)
+        target_identities = {(style.style_id, (source.dimensions.color if source.dimensions.color is not None else colors.get(source_id)), canonical_size_identity(size))
                              for source_id, style, source, _ in sources for size in normalized_sizes}
         source_target_keys = [(style.style_id, source.dimensions.color if source.dimensions.color is not None else colors.get(source_id))
                               for source_id, style, source, _ in sources]
@@ -799,13 +828,13 @@ class ProductStructureService:
                 raise InvalidStateError("the variant to retire is not active", details={"field": "retire_variant_ids", "reason": "variant_inactive"})
             matching_source = next((item for item in sources if item[1].style_id == retire_style.style_id and item[2].dimensions.color == retire_variant.dimensions.color), None)
             if retire_id in explicit_retire_set:
-                target_identity = (retire_style.style_id, retire_variant.dimensions.color, retire_variant.dimensions.size)
+                target_identity = (retire_style.style_id, retire_variant.dimensions.color, canonical_size_identity(retire_variant.dimensions.size))
                 if matching_source is None or retire_variant.dimensions.size is None or target_identity in target_identities:
                     raise _invalid("retire_variant_ids", "invalid_target", "the variant is not an eligible replaced target")
                 source_id, source_style, source_variant, _ = matching_source
                 target_color = source_variant.dimensions.color if source_variant.dimensions.color is not None else colors.get(source_id)
                 fill_color_legacy = source_variant.dimensions.color is None and retire_variant.dimensions.color is None and target_color is not None
-                if retire_variant.dimensions.size in normalized_sizes and not fill_color_legacy:
+                if canonical_size_identity(retire_variant.dimensions.size) in normalized_sizes and not fill_color_legacy:
                     raise _invalid("retire_variant_ids", "invalid_target", "the variant is not an eligible replaced target")
             elif matching_source is None or retire_variant.dimensions.size is not None:
                 raise InvalidStateError("the source variant is not an unsized source", details={"field": "source_variant_ids", "reason": "invalid_source"})
@@ -827,10 +856,6 @@ class ProductStructureService:
         for _, style, variant, _ in generated:
             self._validate_addition(updated, definition, style.style_id, variant)
         prepared = None
-        if self._hero_coverage is None or not isinstance(self._hero_coverage, StructureHeroCoverage):
-            raise InvalidStateError("hero coverage is not configured", details={"reason": "required_dependencies_missing"})
-        prepared = self._hero_coverage.prepare(product_key=product_key, hero_version_id=hero_id,
-            source_variant_ids=source_ids, product=product, context=context)
         if not generated and not retire_set:
             if self._intents.get(mutation_id_hint) is not None:
                 raise ConflictError("idempotency key already belongs to a different mutation", details={"reason": "duplicate_mutation_id"})
@@ -844,6 +869,11 @@ class ProductStructureService:
             )
             return SizeConfigurationResult(None, current_assignments, hero_id, 0, len(current_assignments), 0,
                                           True, expected)
+
+        if self._hero_coverage is None or not isinstance(self._hero_coverage, StructureHeroCoverage):
+            raise InvalidStateError("hero coverage is not configured", details={"reason": "required_dependencies_missing"})
+        prepared = self._hero_coverage.prepare(product_key=product_key, hero_version_id=hero_id,
+            source_variant_ids=source_ids, product=product, context=context)
 
         revision_id = hashlib.sha256((expected + ":configure-sizes:" + (context.idempotency_key or "")).encode()).hexdigest()
         snapshot = self._snapshots.make_snapshot(updated, revision_id) if hasattr(self._snapshots, "make_snapshot") else None
@@ -917,7 +947,7 @@ class ProductStructureService:
             if not isinstance(raw, str) or not raw.strip():
                 raise _invalid("sizes", "invalid_value", "sizes must be non-empty strings")
             try:
-                normalized = VariantDims(size=raw).size
+                normalized = canonical_size_identity(raw)
             except Exception:
                 raise _invalid("sizes", "invalid_value", "sizes contain an invalid dimension") from None
             assert normalized is not None
@@ -945,13 +975,6 @@ class ProductStructureService:
         allocation = self._sku.get_product_allocation(product_key)
         if allocation is None:
             raise InvalidStateError("the product has no sku allocation", details={"reason": "sku_allocation_missing"})
-        if self._hero_coverage is None or not isinstance(self._hero_coverage, StructureHeroCoverage):
-            raise InvalidStateError("hero coverage is not configured", details={"reason": "required_dependencies_missing"})
-        prepared = self._hero_coverage.prepare(
-            product_key=product_key, hero_version_id=hero_id,
-            source_variant_ids=cleaned_sources, product=product, context=context,
-        )
-
         styles_by_id = {style.style_id: style for style in product.styles}
         variants_by_id = {
             variant.variant_id: (style, variant)
@@ -973,10 +996,20 @@ class ProductStructureService:
                 raise InvalidStateError("the source variant has no sku allocation", details={"field": "source_variant_ids", "reason": "sku_allocation_missing"})
             sources.append((source_id, style, source, source_assignment))
 
-        existing_dimensions = {
-            (style.style_id, variant.dimensions.color, variant.dimensions.size)
-            for style, variant in variants_by_id.values()
-        }
+        target_source_keys = [(style.style_id, source.dimensions.color)
+                              for _, style, source, _ in sources]
+        if len(target_source_keys) != len(set(target_source_keys)):
+            raise _invalid(
+                "source_variant_ids", "duplicate_target_source",
+                "sources must have distinct style and color targets",
+            )
+
+        existing_dimensions: dict[tuple[str, str | None, str | None], list[Any]] = {}
+        for style, variant in variants_by_id.values():
+            existing_dimensions.setdefault(
+                (style.style_id, variant.dimensions.color,
+                 canonical_size_identity(variant.dimensions.size)), []
+            ).append(variant)
         existing_names = {
             (style.style_id, normalize_display_name(_variant_name(variant)))
             for style, variant in variants_by_id.values()
@@ -985,10 +1018,34 @@ class ProductStructureService:
         generated_names: set[tuple[str, str]] = set()
         generated: list[tuple[str, Any, Any, SkuGenerationBasis]] = []
         basis_holders: list[Any] = list(allocation.assignments)
+        assignments_spec: list[tuple[str, Any, Any, bool]] = []
+        assignment_plan: list[tuple[str, Any, Any | None]] = []
         for source_id, style, source, source_assignment in sources:
             for size in normalized_sizes:
-                identity = (style.style_id, source.dimensions.color, size)
-                if identity in existing_dimensions or identity in generated_identity:
+                identity = (style.style_id, source.dimensions.color,
+                            canonical_size_identity(size))
+                candidates = existing_dimensions.get(identity, ())
+                current = source if (
+                    source.dimensions.color == identity[1]
+                    and canonical_size_identity(source.dimensions.size) == identity[2]
+                ) else None
+                if current is None and len(candidates) == 1:
+                    current = candidates[0]
+                if current is not None:
+                    if current.status is not ItemStatus.ACTIVE:
+                        raise ConflictError("a target variant is archived", details={"field": "sizes", "reason": "archived_identity"})
+                    current_assignment = assignment_by_id.get(current.variant_id)
+                    if current_assignment is None:
+                        raise InvalidStateError("the target variant has no sku allocation", details={"reason": "sku_allocation_missing"})
+                    assignments_spec.append((source_id, current, current_assignment, False))
+                    assignment_plan.append((source_id, current, current_assignment))
+                    continue
+                if len(candidates) > 1:
+                    raise ConflictError(
+                        "multiple equivalent existing SKUs match the target; select an existing SKU explicitly",
+                        details={"field": "sizes", "reason": "ambiguous_identity"},
+                    )
+                if identity in generated_identity:
                     raise ConflictError("a variant with the requested style, color and size already exists", details={"field": "sizes", "reason": "duplicate_identity"})
                 # Legacy products may have no explicit Variant.name.  In that
                 # case use the already authoritative dimension/key projection;
@@ -1023,6 +1080,7 @@ class ProductStructureService:
                 generated.append((source_id, style, variant, basis))
                 generated_identity.add(identity)
                 generated_names.add((style.style_id, name_key))
+                assignment_plan.append((source_id, variant, None))
 
         definition = self._product_types.get(product.product_type_key, product.adapter_version)
         if definition is None:
@@ -1037,6 +1095,32 @@ class ProductStructureService:
         updated = replace(product, styles=new_styles)
         for _, style, variant, _ in generated:
             self._validate_addition(updated, definition, style.style_id, variant)
+
+        if not generated:
+            mutation_id = "structure-size-" + hashlib.sha256(
+                (product_key + ":" + (context.idempotency_key or "")).encode()
+            ).hexdigest()[:24]
+            if self._intents.get(mutation_id) is not None:
+                raise ConflictError(
+                    "idempotency key already belongs to a different mutation",
+                    details={"reason": "duplicate_mutation_id"},
+                )
+            latest = self._metadata.latest(product_key)
+            if latest is None or latest.revision_id != expected:
+                raise ConflictError("product changed before size expansion", details={"reason": "revision_conflict"})
+            current_assignments = tuple(
+                SizeVariantAssignment(source_id, current.variant_id, current.variant_key,
+                                      assignment.internal_sku, current.dimensions.size or "")
+                for source_id, current, assignment in assignment_plan
+            )
+            return SizeVariantsResult(None, current_assignments, hero_id, True, expected)
+
+        if self._hero_coverage is None or not isinstance(self._hero_coverage, StructureHeroCoverage):
+            raise InvalidStateError("hero coverage is not configured", details={"reason": "required_dependencies_missing"})
+        prepared = self._hero_coverage.prepare(
+            product_key=product_key, hero_version_id=hero_id,
+            source_variant_ids=cleaned_sources, product=product, context=context,
+        )
 
         revision_id = hashlib.sha256((expected + ":size-variants:" + (context.idempotency_key or "")).encode()).hexdigest()
         snapshot = self._snapshots.make_snapshot(updated, revision_id) if hasattr(self._snapshots, "make_snapshot") else None
@@ -1069,9 +1153,10 @@ class ProductStructureService:
         by_id = {item.variant_id: item for item in current.assignments}
         assignments = tuple(
             SizeVariantAssignment(source_id, variant.variant_id, variant.variant_key,
-                                  by_id[variant.variant_id].internal_sku,
+                                  (assignment.internal_sku if assignment is not None
+                                   else by_id[variant.variant_id].internal_sku),
                                   variant.dimensions.size or "")
-            for source_id, _, variant, _ in generated
+            for source_id, variant, assignment in assignment_plan
         )
         try:
             final_hero_id = self._hero_coverage.apply(

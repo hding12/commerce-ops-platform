@@ -112,6 +112,7 @@ from commerce_ops.application.product.sku import (
     SkuGenerationBasis,
     SkuVariantRequest,
 )
+from commerce_ops.application.product.size_identity import canonical_size_identity
 
 from .contracts import (
     IntakeSession,
@@ -1104,7 +1105,9 @@ def _build_product_document(
             size_doc: str | None = None
             if variant.size_dimension is not None \
                     and variant.size_dimension.current is not None:
-                size_doc = variant.size_dimension.current.code
+                size_doc = canonical_size_identity(
+                    variant.size_dimension.current.code
+                )
             variants_doc.append({
                 "variant_id": variant_row.variant_id,
                 "variant_key": variant_row.variant_key,

@@ -1258,6 +1258,28 @@ def test_compile_happy_path_full_plan() -> None:
     assert decoded.product_key == prepared.product_key
 
 
+@pytest.mark.parametrize("raw", [
+    "one_size", "onesize", "unica",
+])
+def test_compile_normalizes_one_size_dimension_and_keeps_review_audit(raw: str) -> None:
+    proposal = pproposal(styles=(pstyle(variants=(pvariant(
+        review_name="Única", color="rojo", size=raw,
+        size_dimension=pdim(raw, "Talla única"),
+        fields=(pfield("nivel_compresion", {
+            "state": "value",
+            "value": {"kind": "enum", "code": "media",
+                      "label_es": {"locale": "es-CL",
+                                   "value": "Compresión media"}},
+        }),),
+    ),)),))
+    plan = single_identity(variant_key="rojo-one-size", size_code="OS")
+    prepared = compile_ok(proposal=proposal, plan=plan)
+    variant = prepared.apply_request.product.styles[0].variants[0]
+    assert variant.dimensions.size == "one_size"
+    assert prepared.apply_request.sku_request.variants[0].basis.size == "one_size"
+    assert proposal.styles[0].variants[0].size_dimension.original_ai_value.code == raw
+
+
 def test_compile_hero_version_intent() -> None:
     prepared = compile_ok()
     intent = prepared.hero_version_intent

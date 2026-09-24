@@ -7,6 +7,7 @@ import pytest
 
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
 from commerce_ops.application.contracts.errors import CommerceOpsError, InvalidStateError
+from commerce_ops.application.product.size_identity import canonical_size_identity
 from commerce_ops.application.product.structure import SizeVariantsCommand
 from commerce_ops.cli.structure_composition import build_product_structure_service
 from commerce_ops.application.intake.generic_adapter import build_generic_definition
@@ -76,6 +77,25 @@ def test_size_expansion_creates_source_x_size_skus_and_replays(tmp_path, monkeyp
     current_after = service._sku.get_product_allocation(product_key)
     assert current_after is not None
     assert len(current_after.assignments) == len(old.assignments) + 4
+
+
+def test_size_expansion_noop_rejects_a_key_already_used_by_successful_mutation(
+    tmp_path, monkeypatch,
+):
+    _, service = _fixture(tmp_path, monkeypatch)
+    before = service.options("calzas-rojas", _context("read"))["revision_id"]
+    first = service.expand_sizes(SizeVariantsCommand(
+        product_key="calzas-rojas", expected_revision_id=before,
+        source_variant_ids=("v-calzas-0",), sizes=("xl",),
+        hero_version_id="hero-source",
+    ), _context("size-key-reused-after-success"))
+    with pytest.raises(CommerceOpsError) as caught:
+        service.expand_sizes(SizeVariantsCommand(
+            product_key="calzas-rojas", expected_revision_id=first.mutation.revision_id,
+            source_variant_ids=(first.assignments[0].variant_id,), sizes=("XL",),
+            hero_version_id="hero-source",
+        ), _context("size-key-reused-after-success"))
+    assert caught.value.details["reason"] == "duplicate_mutation_id"
 
 
 def test_hero_failure_keeps_single_structure_revision_and_retry_completes(tmp_path, monkeypatch):
@@ -292,10 +312,46 @@ def test_size_expansion_rejects_duplicate_source_or_existing_identity(
         product_key="calzas-rojas", expected_revision_id=before["revision_id"],
         source_variant_ids=sources, sizes=sizes, hero_version_id="hero-source",
     )
-    with pytest.raises(CommerceOpsError) as caught:
-        service.expand_sizes(command, _context("bad-expand"))
-    assert caught.value.details["reason"] == reason
+    if reason == "duplicate_identity":
+        result = service.expand_sizes(command, _context("bad-expand"))
+        assert result.no_op is True
+        assert result.assignments[0].variant_id == "v-calzas-0"
+    else:
+        with pytest.raises(CommerceOpsError) as caught:
+            service.expand_sizes(command, _context("bad-expand"))
+        assert caught.value.details["reason"] == reason
     assert runtime.revision_metadata_repository.latest("calzas-rojas").revision_id == before["revision_id"]
+
+
+def test_size_expansion_rejects_distinct_sources_with_same_target_color(tmp_path, monkeypatch):
+    _, service = _fixture(tmp_path, monkeypatch)
+    before = service.options("calzas-rojas", _context("read"))
+    with pytest.raises(CommerceOpsError) as caught:
+        service.expand_sizes(SizeVariantsCommand(
+            product_key="calzas-rojas", expected_revision_id=before["revision_id"],
+            source_variant_ids=("v-calzas-0", "v-calzas-1"), sizes=("xl",),
+            hero_version_id="hero-source",
+        ), _context("duplicate-target-color"))
+    assert caught.value.details["reason"] == "duplicate_target_source"
+
+
+@pytest.mark.parametrize("raw", [
+    "one_size", "onesize", "one size", "unica", "única",
+    "talla unica", "talla única",
+])
+def test_canonical_size_identity_maps_explicit_one_size_aliases(raw):
+    assert canonical_size_identity(raw) == "one_size"
+
+
+@pytest.mark.parametrize("raw", [None, "onesizes", "unique"])
+def test_canonical_size_identity_keeps_null_and_unknown_values_distinct(raw):
+    assert canonical_size_identity(raw) != "one_size"
+
+
+def test_canonical_size_identity_rejects_control_characters_before_folding():
+    from core.v2.errors import InvalidArgumentError as CoreInvalid
+    with pytest.raises(CoreInvalid):
+        canonical_size_identity("one\nsize")
 
 
 def test_configure_sizes_creates_missing_and_reuses_existing_targets(tmp_path, monkeypatch):

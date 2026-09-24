@@ -3,7 +3,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 import pytest
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
-from commerce_ops.application.product.structure import StructureCreateCommand
+from commerce_ops.application.product.structure import ArchiveVariantCommand, StructureCreateCommand
 from commerce_ops.cli.structure_composition import build_product_structure_service
 from commerce_ops.application.intake.generic_adapter import build_generic_definition
 from core.product_types import ProductTypeRegistry
@@ -55,6 +55,54 @@ def test_real_add_variant_style_and_idempotent_replay(tmp_path,monkeypatch):
     assert len(final.styles)==2
     assert final.styles[-1].name.value=="Diseño floral"
     assert service.create(next_command,context("add-style")).mutation.replayed
+
+
+def test_create_rejects_equivalent_one_size_alias_after_existing_creation(tmp_path, monkeypatch):
+    from commerce_ops.application.contracts.errors import CommerceOpsError
+    runtime, _, service = fixture(tmp_path, monkeypatch)
+    key = "calzas-rojas"
+    before = runtime.revision_metadata_repository.latest(key)
+    image = runtime.product_gallery.list(key)[0].sha256
+    first = service.create(StructureCreateCommand(
+        product_key=key, expected_revision_id=before.revision_id,
+        kind="variant", style_id="style-calzas", name_es="Azul única",
+        dimensions={"color": "azul", "size": "one_size"},
+        media_sha256=(image,),
+    ), context("create-one-size"))
+    with pytest.raises(CommerceOpsError) as caught:
+        service.create(StructureCreateCommand(
+            product_key=key, expected_revision_id=first.mutation.revision_id,
+            kind="variant", style_id="style-calzas", name_es="Azul talla única",
+            dimensions={"color": "azul", "size": "única"},
+            media_sha256=(image,),
+        ), context("create-one-size-alias"))
+    assert caught.value.details["reason"] == "duplicate_identity"
+
+
+def test_create_rejects_equivalent_alias_when_existing_variant_is_archived(tmp_path, monkeypatch):
+    from commerce_ops.application.contracts.errors import CommerceOpsError
+    runtime, _, service = fixture(tmp_path, monkeypatch)
+    key = "calzas-rojas"
+    before = runtime.revision_metadata_repository.latest(key)
+    image = runtime.product_gallery.list(key)[0].sha256
+    first = service.create(StructureCreateCommand(
+        product_key=key, expected_revision_id=before.revision_id,
+        kind="variant", style_id="style-calzas", name_es="Azul única",
+        dimensions={"color": "azul", "size": "one_size"},
+        media_sha256=(image,),
+    ), context("archive-one-size-create"))
+    archived = service.archive_variant(ArchiveVariantCommand(
+        product_key=key, expected_revision_id=first.mutation.revision_id,
+        variant_id=first.variant_id, change_reason="replace alias",
+    ), context("archive-one-size"))
+    with pytest.raises(CommerceOpsError) as caught:
+        service.create(StructureCreateCommand(
+            product_key=key, expected_revision_id=archived.mutation.revision_id,
+            kind="variant", style_id="style-calzas", name_es="Azul talla única",
+            dimensions={"color": "azul", "size": "talla única"},
+            media_sha256=(image,),
+        ), context("create-archived-one-size-alias"))
+    assert caught.value.details["reason"] == "duplicate_identity"
 
 
 @pytest.mark.parametrize('change,reason',[

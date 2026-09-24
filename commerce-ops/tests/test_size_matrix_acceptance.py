@@ -76,6 +76,35 @@ def one_size_fixture(tmp_path, monkeypatch):
     return runtime, service, variants
 
 
+def alias_size_fixture(tmp_path, monkeypatch):
+    runtime, service = _fixture(tmp_path, monkeypatch)
+    key = "alias-size-shirt"
+    image = _MediaRegistrar(runtime).register(key, "alias-size-shirt")
+    monkeypatch.setitem(_DIMENSION_CODES, "talla única", "TUN")
+    monkeypatch.setitem(_DIMENSION_CODES, "unica", "UNI")
+    variants = (
+        Variant("alias-source", "alias-source", name="Fuente",
+                dimensions=VariantDims(color="azul"),
+                detail_media_refs=(MediaRef(sha256=image, filename="alias.png"),)),
+        Variant("alias-existing-1", "alias-existing-1", name="Talla única",
+                dimensions=VariantDims(color="azul", size="talla única"),
+                detail_media_refs=(MediaRef(sha256=image, filename="alias.png"),)),
+        Variant("alias-existing-2", "alias-existing-2", name="Única",
+                dimensions=VariantDims(color="azul", size="unica"),
+                detail_media_refs=(MediaRef(sha256=image, filename="alias.png"),)),
+    )
+    _seed_revision(runtime, Product(
+        product_id="p-alias-size-shirt", product_key=key,
+        name="Camiseta alias", product_type_key="calzado-deportivo",
+        adapter_version="1.0",
+        styles=[Style("style-alias", "DEFAULT", name="Base", variants=variants)],
+    ), revision_id="alias-size-source-revision", revision_number=1)
+    _seed_sku_allocation(runtime, product_key=key,
+                         revision_id="alias-size-source-revision",
+                         category_code="CAL")
+    return runtime, service, variants
+
+
 @pytest.mark.parametrize("fill_color", [False, True])
 def test_matrix_reuses_targets_retires_sources_and_replays(tmp_path, monkeypatch, fill_color):
     runtime, service, sources, expanded = matrix_fixture(tmp_path, monkeypatch, real_hero=fill_color)
@@ -168,6 +197,98 @@ def test_one_size_append_keeps_old_skus_without_explicit_retirement(tmp_path, mo
     product = service._reader.get(key, repaired.mutation.revision_id)
     assert sum(variant.status.value == "active" for style in product.styles for variant in style.variants) == 7
     assert runtime.revision_metadata_repository.latest(key).revision_id == repaired.mutation.revision_id
+
+
+def test_alias_target_reuses_explicit_existing_source_without_archive_or_revision(
+    tmp_path, monkeypatch,
+):
+    runtime, service, variants = alias_size_fixture(tmp_path, monkeypatch)
+    key = "alias-size-shirt"
+    command = SizeConfigurationCommand(
+        product_key=key, expected_revision_id="alias-size-source-revision",
+        source_variant_ids=(variants[1].variant_id,), sizes=("one size",),
+        hero_version_id="hero-source",
+    )
+    before = service._sku.get_product_allocation(key)
+    occupied_sku = next(item.internal_sku for item in before.assignments
+                        if item.variant_id == variants[1].variant_id)
+    from commerce_ops.application.inventory.allocation import ChannelMutationOutcome
+    from commerce_ops.infrastructure.sqlite.allocation_repository import SQLiteChannelAllocationRepository
+    from test_inventory_allocation_sqlite import _apply_and_commit, _change, _to_queued
+    runtime.inventory_ledger.commit_adjustment(InventoryAdjustmentRequest(
+        operation_id="alias-existing-inventory", actor_id="test",
+        reason="synthetic occupied alias SKU", idempotency_key="alias-existing-inventory",
+        occurred_at=datetime.now(timezone.utc),
+        lines=(InventoryAdjustmentLine(internal_sku=occupied_sku,
+                                       movement_type=MovementType.MANUAL_ADJUSTMENT,
+                                       quantity_delta=2),),
+    ))
+    channel_repository = SQLiteChannelAllocationRepository(runtime.database)
+    channel_change = _to_queued(channel_repository, _change(
+        "alias-existing-channel-change", "alias-existing-channel-operation",
+        "synthetic-channel", 1, sku=occupied_sku,
+    ))
+    _apply_and_commit(channel_repository, channel_change, ChannelMutationOutcome.CONFIRMED)
+    result = service.configure_sizes(command, _context("alias-explicit-source"))
+    assert result.no_op is True and result.created_count == 0
+    assert result.reused_count == 1 and result.retired_count == 0
+    assert result.assignments[0].variant_id == variants[1].variant_id
+    assert runtime.revision_metadata_repository.latest(key).revision_id == "alias-size-source-revision"
+    assert service._sku.get_product_allocation(key) == before
+    assert runtime.inventory_ledger.get_balance(occupied_sku).on_hand == 2
+    replay = service.configure_sizes(command, replace(_context("alias-explicit-source"), request_id="retry"))
+    assert replay.no_op is True and replay.assignments == result.assignments
+
+
+def test_alias_target_requires_explicit_source_when_equivalent_skus_are_ambiguous(
+    tmp_path, monkeypatch,
+):
+    runtime, service, variants = alias_size_fixture(tmp_path, monkeypatch)
+    with pytest.raises(CommerceOpsError) as caught:
+        service.configure_sizes(SizeConfigurationCommand(
+            product_key="alias-size-shirt",
+            expected_revision_id="alias-size-source-revision",
+            source_variant_ids=(variants[0].variant_id,), sizes=("one_size",),
+            hero_version_id="hero-source",
+        ), _context("alias-ambiguous"))
+    assert caught.value.details["reason"] == "ambiguous_identity"
+    assert runtime.revision_metadata_repository.latest("alias-size-shirt").revision_id == "alias-size-source-revision"
+
+
+def test_alias_equivalent_sources_cannot_be_selected_together(tmp_path, monkeypatch):
+    _, service, variants = alias_size_fixture(tmp_path, monkeypatch)
+    with pytest.raises(CommerceOpsError) as caught:
+        service.configure_sizes(SizeConfigurationCommand(
+            product_key="alias-size-shirt",
+            expected_revision_id="alias-size-source-revision",
+            source_variant_ids=(variants[1].variant_id, variants[2].variant_id),
+            sizes=("one_size",), hero_version_id="hero-source",
+        ), _context("alias-two-sources"))
+    assert caught.value.details["reason"] == "duplicate_target_source"
+
+
+def test_size_expansion_returns_reused_and_new_assignments_in_request_order(
+    tmp_path, monkeypatch,
+):
+    runtime, service, sources, expanded = matrix_fixture(tmp_path, monkeypatch)
+    result = service.expand_sizes(SizeVariantsCommand(
+        product_key="grid-shirt", expected_revision_id=expanded.mutation.revision_id,
+        source_variant_ids=(sources[0].variant_id, sources[1].variant_id),
+        sizes=("s-m", "xxl"), hero_version_id="hero-source",
+    ), _context("mixed-reuse-and-create"))
+    assert result.no_op is False
+    assert len(result.assignments) == 4
+    assert result.assignments[0].variant_id in {
+        item.variant_id for item in expanded.assignments
+        if item.source_variant_id == sources[0].variant_id
+    }
+    assert result.assignments[1].size == "xxl"
+    assert result.assignments[2].variant_id in {
+        item.variant_id for item in expanded.assignments
+        if item.source_variant_id == sources[1].variant_id
+    }
+    assert result.assignments[3].size == "xxl"
+    assert len({item.variant_id for item in result.assignments}) == 4
 
 
 def test_explicit_old_size_retirement_runs_inventory_guard_before_mutation(tmp_path, monkeypatch):
