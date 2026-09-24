@@ -1,0 +1,1405 @@
+{
+  "case_id": "P13",
+  "provenance": "实际商品脱敏样本；发布快照是用户最终状态，不是渠道VLM原始输出或正确答案。",
+  "name": "Alfombra Limpia Pie Navideña Efecto 3D",
+  "raw_user_text_redacted": null,
+  "raw_user_text_available": false,
+  "current_product_facts": {
+    "descripcion_factual": "Alfombra limpia pie con diseños navideños y efecto visual 3D.",
+    "hechos_inmutables": "Dimensiones 40x60cm, efecto visual 3D, motivos navideños.",
+    "informacion_desconocida": "material: faltante",
+    "medidas": "40x60 cm"
+  },
+  "intake_runs": [
+    {
+      "model": "google/gemma-4-31b-it",
+      "historical_intake_model_output": {
+        "name_es": "Alfombra Limpia Pie Navideña Efecto 3D",
+        "product_type_candidate": "alfombras",
+        "product_type_candidate_label_es": "ALFOMBRA LIMPIA PIE",
+        "product_fields": [
+          {
+            "field_key": "medidas",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "40x60 cm"
+              }
+            },
+            "label_zh": "尺寸",
+            "explanation_zh": "文本明确指出尺寸为40X60",
+            "confidence": "high"
+          },
+          {
+            "field_key": "descripcion_factual",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Alfombra limpia pie con diseños navideños y efecto visual 3D."
+              }
+            },
+            "label_zh": "事实描述",
+            "explanation_zh": "根据文本'伪3D视觉版'和图片视觉效果描述",
+            "confidence": "high"
+          },
+          {
+            "field_key": "informacion_desconocida",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "material: faltante"
+              }
+            },
+            "label_zh": "未知信息",
+            "explanation_zh": "未提供具体材质信息",
+            "confidence": "high"
+          },
+          {
+            "field_key": "hechos_inmutables",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Dimensiones 40x60cm, efecto visual 3D, motivos navideños."
+              }
+            },
+            "label_zh": "不可改变事实",
+            "explanation_zh": "尺寸和视觉风格为固定事实",
+            "confidence": "high"
+          }
+        ],
+        "styles": [
+          {
+            "style_id": "style-dza950",
+            "name_es": "Diseño Santa Claus Verde",
+            "variants": [
+              {
+                "variant_id": "var-dza950",
+                "review_name": "Verde / Talla única",
+                "color": {
+                  "code": "verde",
+                  "label_es": "Verde"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-dza951",
+            "name_es": "Diseño Santa Claus Rojo Clásico",
+            "variants": [
+              {
+                "variant_id": "var-dza951",
+                "review_name": "Rojo / Talla única",
+                "color": {
+                  "code": "rojo",
+                  "label_es": "Rojo"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-dza833",
+            "name_es": "Diseño Acolchado Rojo",
+            "variants": [
+              {
+                "variant_id": "var-dza833",
+                "review_name": "Rojo Acolchado / Talla única",
+                "color": {
+                  "code": "rojo",
+                  "label_es": "Rojo"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-dza829",
+            "name_es": "Diseño Santa Claus Rojo Moderno",
+            "variants": [
+              {
+                "variant_id": "var-dza829",
+                "review_name": "Rojo / Talla única",
+                "color": {
+                  "code": "rojo",
+                  "label_es": "Rojo"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          }
+        ]
+      },
+      "intake_output_available": true,
+      "draft_fields": [
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本明确指出尺寸为40X60",
+          "field_key": "medidas",
+          "label_zh": "尺寸",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"40x60 cm\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"40x60 cm\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "根据文本'伪3D视觉版'和图片视觉效果描述",
+          "field_key": "descripcion_factual",
+          "label_zh": "事实描述",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Alfombra limpia pie con diseños navideños y efecto visual 3D.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Alfombra limpia pie con diseños navideños y efecto visual 3D.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "未提供具体材质信息",
+          "field_key": "informacion_desconocida",
+          "label_zh": "未知信息",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"material: faltante\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"material: faltante\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "尺寸和视觉风格为固定事实",
+          "field_key": "hechos_inmutables",
+          "label_zh": "不可改变事实",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Dimensiones 40x60cm, efecto visual 3D, motivos navideños.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Dimensiones 40x60cm, efecto visual 3D, motivos navideños.\"}}",
+          "warning_codes": []
+        }
+      ],
+      "intake_errors": []
+    }
+  ],
+  "current_variants": [
+    {
+      "style": "Diseño Santa Claus Verde",
+      "dimensions": {
+        "color": "verde",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Santa Claus Rojo Clásico",
+      "dimensions": {
+        "color": "rojo",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Acolchado Rojo",
+      "dimensions": {
+        "color": "rojo",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Santa Claus Rojo Moderno",
+      "dimensions": {
+        "color": "rojo",
+        "size": "one_size"
+      },
+      "status": "active"
+    }
+  ],
+  "current_official_schema": {
+    "category_id": "MLC175577",
+    "attributes": [
+      {
+        "attribute_id": "BRAND",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "LINE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "MODEL",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "COLOR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Coral claro",
+          "Coral",
+          "Naranja claro",
+          "Naranja oscuro",
+          "Caqui",
+          "Verde lima",
+          "Verde musgo",
+          "Chocolate",
+          "Suela",
+          "Marrón claro",
+          "Marrón oscuro",
+          "Dorado",
+          "Rojo",
+          "Gris",
+          "Rosa",
+          "Turquesa",
+          "Terracota",
+          "Azul marino",
+          "Índigo",
+          "Bordó",
+          "Rosa chicle",
+          "Naranja",
+          "Beige",
+          "Nude",
+          "Marrón",
+          "Amarillo",
+          "Crema",
+          "Ocre",
+          "Dorado oscuro",
+          "Verde",
+          "Verde claro",
+          "Verde oscuro",
+          "Celeste",
+          "Agua",
+          "Azul petróleo",
+          "Azul",
+          "Azul claro",
+          "Azul acero",
+          "Azul oscuro",
+          "Violeta",
+          "Lavanda",
+          "Lila",
+          "Fucsia",
+          "Rosa claro",
+          "Rosa pálido",
+          "Violeta oscuro",
+          "Negro",
+          "Gris oscuro",
+          "Plateado",
+          "Blanco",
+          "Cian"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "PATTERN_NAME",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Geométrico",
+          "Lisa"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "SALE_FORMAT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Unidad",
+          "Pack"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "UNITS_PER_PACK",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "SHAPE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Rectangular",
+          "Circular",
+          "Cuadrada"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "DIAMETER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "EMPTY_GTIN_REASON",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "El producto es una pieza artesanal",
+          "El producto es un kit o un pack",
+          "El producto no tiene código registrado",
+          "Otra razón"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "VERTICAL_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "is_tom_brand",
+          "is_polos",
+          "is_social_brands",
+          "is_beauty_premium",
+          "has_dimensions_images"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IMPORT_DECLARATION_NUMBER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "INVOICE_PRODUCT_NAME",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SAT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_DESCRIPTION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IVA_FOR_RESALE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exento",
+          "0%",
+          "8%",
+          "16%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IEPS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0%",
+          "3%",
+          "6%",
+          "7%",
+          "8%",
+          "9%",
+          "25%",
+          "26.5%",
+          "30%",
+          "30.4%",
+          "50%",
+          "53%",
+          "160%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MATERIALS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Algodón",
+          "Poliéster"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "MAX_CLEANING_TEMPERATURE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_NON_SLIP",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_WASHING_MACHINE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_DRYER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_IRONING",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_BLEACH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_REVERSIBLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_HYPOALLERGENIC_PRODUCT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_ABSORBENT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "MAIN_COLOR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Negro",
+          "Azul",
+          "Rojo",
+          "Violeta",
+          "Marrón",
+          "Verde",
+          "Naranja",
+          "Celeste",
+          "Rosa",
+          "Dorado",
+          "Plateado",
+          "Amarillo",
+          "Gris",
+          "Blanco",
+          "Multicolor",
+          "Beige"
+        ],
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "GTIN",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "AGID",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "ITEM_CONDITION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Nuevo",
+          "Usado"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "WITH_EXPIRATION_DATE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "MPN",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "VALUE_ADDED_TAX",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IMPORT_DUTY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0 %",
+          "1 %",
+          "2.5 %",
+          "4 %",
+          "5 %",
+          "8 %",
+          "9.5 %",
+          "10 %",
+          "14 %",
+          "15 %",
+          "18 %",
+          "19 %",
+          "20 %",
+          "23 %",
+          "25 %",
+          "26 %",
+          "70 %"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_SKU",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAZMAT_TRANSPORTABILITY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exceptuado",
+          "Limitado",
+          "Excedido",
+          "Indeterminado",
+          "Notificado"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_KIT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "DESCRIPTIVE_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_CHEMICAL_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Inflamable",
+          "Aerosol",
+          "Oxidante",
+          "Corrosivo",
+          "Explosivo",
+          "Tóxico o infeccioso"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "FOODS_AND_DRINKS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos",
+          "Para animales"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEDICINES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos con receta médica",
+          "Para humanos sin receta médica",
+          "Para animales con receta médica",
+          "Para animales sin receta médica"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "BATTERIES_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "De litio stand-alone (sueltas o aisladas)",
+          "De litio instaladas",
+          "Para autos (ácido-plomo)"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SHIPMENT_PACKING",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Bolsa",
+          "Caja",
+          "Sobre",
+          "Auto-despachable",
+          "BEX"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "ADDITIONAL_INFO_REQUIRED",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Tiene IMEI",
+          "Tiene número de serie"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "EXCLUDED_PLATFORMS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Android",
+          "iOS",
+          "Desktop",
+          "Mobile"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_SHIPMENT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "LIMITED_MARKETPLACE_VISIBILITY_REASONS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Pharma"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAS_COMPATIBILITIES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "CATALOG_TITLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SEARCH_ENHANCEMENT_FIELDS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Contiene líquido",
+          "Frágil",
+          "Con vencimiento",
+          "Sin vencimiento",
+          "Desinfectante y sanitizante",
+          "Voluminoso",
+          "No volable",
+          "No rotable",
+          "Plegable",
+          "Magnético",
+          "Puede rodar"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_NEW_OFFER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SYI_PYMES_ID",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_FLAMMABLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "WITH_POSITIVE_IMPACT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      }
+    ]
+  },
+  "distinct_saved_contents": [
+    {
+      "plan_number": 1,
+      "snapshot_seq": 1,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Casaideas",
+          "CARPET_STYLE": "Moderno",
+          "FABRIC_DESIGN": "Animal print",
+          "IS_HANDMADE": "No",
+          "IS_PERSONALIZABLE_PRODUCT": "No",
+          "IS_SANITIZING": "No",
+          "MODEL": "case-13",
+          "RECOMMENDED_AMBIENTS": "Entrada"
+        },
+        "category_id": "MLC2514",
+        "description": "Alfombra limpia pie con diseños navideños y efecto visual 3D.",
+        "title": "Alfombra Limpia Pie Navideña Efecto 3D",
+        "variation_attributes": {
+          "CASE13-SKU01": {
+            "COLOR": "Verde - Santa Claus",
+            "LENGTH": "60cm",
+            "MAIN_COLOR": "Verde",
+            "WIDTH": "40cm"
+          },
+          "CASE13-SKU02": {
+            "COLOR": "Rojo - Santa Claus Moderno",
+            "LENGTH": "60cm",
+            "MAIN_COLOR": "Rojo",
+            "WIDTH": "40cm"
+          },
+          "CASE13-SKU03": {
+            "COLOR": "Rojo - Santa Claus Clásico",
+            "LENGTH": "60cm",
+            "MAIN_COLOR": "Rojo",
+            "WIDTH": "40cm"
+          },
+          "CASE13-SKU04": {
+            "COLOR": "Rojo - Acolchado",
+            "LENGTH": "60cm",
+            "MAIN_COLOR": "Rojo",
+            "WIDTH": "40cm"
+          }
+        }
+      }
+    },
+    {
+      "plan_number": 1,
+      "snapshot_seq": 4,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Casaideas",
+          "CARPET_STYLE": "Moderno",
+          "FABRIC_DESIGN": "Animal print",
+          "IS_HANDMADE": "No",
+          "IS_PERSONALIZABLE_PRODUCT": "No",
+          "IS_SANITIZING": "No",
+          "MATERIALS": "Algodón",
+          "MODEL": "case-13",
+          "RECOMMENDED_AMBIENTS": "Entrada"
+        },
+        "category_id": "MLC2514",
+        "description": "Alfombra limpia pie con diseños navideños y efecto visual 3D.",
+        "title": "Alfombra Limpia Pie Navideña Efecto 3D",
+        "variation_attributes": {
+          "CASE13-SKU01": {
+            "COLOR": "Verde - Santa Claus",
+            "LENGTH": "60cm",
+            "MAIN_COLOR": "Verde",
+            "WIDTH": "40cm"
+          },
+          "CASE13-SKU02": {
+            "COLOR": "Rojo - Santa Claus Moderno",
+            "LENGTH": "60cm",
+            "MAIN_COLOR": "Rojo",
+            "WIDTH": "40cm"
+          },
+          "CASE13-SKU03": {
+            "COLOR": "Rojo - Santa Claus Clásico",
+            "LENGTH": "60cm",
+            "MAIN_COLOR": "Rojo",
+            "WIDTH": "40cm"
+          },
+          "CASE13-SKU04": {
+            "COLOR": "Rojo - Acolchado",
+            "LENGTH": "60cm",
+            "MAIN_COLOR": "Rojo",
+            "WIDTH": "40cm"
+          }
+        }
+      }
+    },
+    {
+      "plan_number": 1,
+      "snapshot_seq": 6,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Genérica",
+          "IS_ABSORBENT": "Sí",
+          "IS_NON_SLIP": "Sí",
+          "IS_REVERSIBLE": "No",
+          "IS_SUITABLE_FOR_BLEACH": "No",
+          "IS_SUITABLE_FOR_DRYER": "No",
+          "IS_SUITABLE_FOR_IRONING": "No",
+          "IS_SUITABLE_FOR_WASHING_MACHINE": "Sí",
+          "LENGTH": "60 cm",
+          "MATERIALS": "Poliéster",
+          "MODEL": "case-13",
+          "SALE_FORMAT": "Unidad",
+          "SHAPE": "Rectangular",
+          "UNITS_PER_PACK": "1",
+          "WIDTH": "40 cm"
+        },
+        "category_id": "MLC175577",
+        "description": "Alfombra limpia pie con diseños navideños y efecto visual 3D.",
+        "title": "Alfombra Limpia Pie Navideña Efecto 3D",
+        "variation_attributes": {
+          "CASE13-SKU01": {
+            "COLOR": "Verde - Santa Claus",
+            "MAIN_COLOR": "Verde",
+            "PATTERN_NAME": "Geométrico"
+          },
+          "CASE13-SKU02": {
+            "COLOR": "Rojo - Santa Claus Moderno",
+            "MAIN_COLOR": "Rojo",
+            "PATTERN_NAME": "Geométrico"
+          },
+          "CASE13-SKU03": {
+            "COLOR": "Rojo - Santa Claus Clásico",
+            "MAIN_COLOR": "Rojo",
+            "PATTERN_NAME": "Geométrico"
+          },
+          "CASE13-SKU04": {
+            "COLOR": "Rojo - Acolchado",
+            "MAIN_COLOR": "Rojo",
+            "PATTERN_NAME": "Geométrico"
+          }
+        }
+      }
+    }
+  ],
+  "historical_channel_vlm_raw_response": null,
+  "historical_channel_vlm_request": null,
+  "images_included": false
+}

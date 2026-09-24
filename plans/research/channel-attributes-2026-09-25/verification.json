@@ -1,0 +1,48 @@
+{
+  "baseline": {
+    "schema_cases": 14,
+    "blank_brand": 10,
+    "required_gender_blank": 11,
+    "browser_brand": "empty despite Generic in suggestions",
+    "backend_color_size_tests": 2
+  },
+  "brand_fix": {
+    "tests_passed": 86,
+    "command": "python /private/tmp/size-identity-tests.py SOURCE PYTHON OUT test_channel_content_prefill.py test_channel_optional_attributes_frontend.py test_channel_frontend_contracts.py",
+    "exit_code": 0,
+    "browser": {
+      "port": 8931,
+      "synthetic_only": true,
+      "steps": [
+        "Next",
+        "search calzas",
+        "select MLC1051",
+        "BRAND automatically Generic",
+        "edit BRAND Acme",
+        "query size grids",
+        "BRAND stays Acme, source manual"
+      ]
+    }
+  },
+  "limits": [
+    "No production VLM replay",
+    "No channel raw response recovered",
+    "New SKU loss reproduced using actual matcher and callback reduction, not full browser size flow"
+  ],
+  "cases_sha256": {
+    "P01.json": "9c800b53a7e0c70b91efc5b90357c61bc4e2cd7d30f726a25ed4c14c33f7f615",
+    "P02.json": "2d7855ff2c56fd47540ae6844db0256c1e5891ac3bd8bee1ebe4d60afff97189",
+    "P03.json": "3d5ad250a2c3d90a1357f0b691a2bad56a32330165be7ff2096e225584afe0ae",
+    "P04.json": "6b3207c55b8d6db59ed0e18254ee1366d11758594cb5db4683725c4337005663",
+    "P05.json": "5326dab633ee217ff2597c94430d9c033729f22e523ee97e69ead917326fc61d",
+    "P06.json": "4845d4f4cbb02f7b23a4731a0d882d0cb95cc6a5b23b47735db8a95463f267fe",
+    "P07.json": "ef3e6f9c4d3b2e1f7b044e8d1744501905d5d9a184be295714eda9dbf9d6e529",
+    "P08.json": "6901fa21f9b293b0739da48d4186d8b5fd7bdebbf87d96b827c7413b36a7cfb3",
+    "P09.json": "0fbc1685dc444493fc837d81ee2cc8b60e2bc58e6c4005402984f6efe076664b",
+    "P10.json": "5ea375cfaa089cebde0c11db3e6c46cbc0607e87b2beb8c01d35b735a011f9a0",
+    "P11.json": "94fe703fbe143b71d613cf3760b0132408b60efc5f8ac204a3bec822f2ddc7df",
+    "P12.json": "18d73fc77b9998647b978125f1728a989ac97da1f1942b33c2132fef4ef46187",
+    "P13.json": "fe6de8e99bec5ead99fc92e2473416c61e20e5f3c8f9c7ac9cba36ccef623f90",
+    "P14.json": "96a580198163b7555921648df0b3e2b9b9bc09afc2a72a6edf2573362014bee4"
+  }
+}

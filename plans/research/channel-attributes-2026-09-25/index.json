@@ -1,0 +1,128 @@
+[
+  {
+    "case_id": "P01",
+    "name": "Calzón de Seda de Leche para Mujer",
+    "raw_user_text_available": true,
+    "intake_raw_available": true,
+    "plans": 1,
+    "snapshots": 4,
+    "category": "MLC6428"
+  },
+  {
+    "case_id": "P02",
+    "name": "Pack 5X Bóxers de microfibra para hombre con diseño deportivo",
+    "raw_user_text_available": true,
+    "intake_raw_available": true,
+    "plans": 1,
+    "snapshots": 6,
+    "category": "MLC440330"
+  },
+  {
+    "case_id": "P03",
+    "name": "Pack 5X Bóxers de microfibra para hombre",
+    "raw_user_text_available": true,
+    "intake_raw_available": true,
+    "plans": 1,
+    "snapshots": 4,
+    "category": "MLC440330"
+  },
+  {
+    "case_id": "P04",
+    "name": "Sujetador Deportivo para Mujer",
+    "raw_user_text_available": true,
+    "intake_raw_available": true,
+    "plans": 1,
+    "snapshots": 4,
+    "category": "MLC417376"
+  },
+  {
+    "case_id": "P05",
+    "name": "Bóxers de microfibra sin costuras para hombre",
+    "raw_user_text_available": false,
+    "intake_raw_available": true,
+    "plans": 1,
+    "snapshots": 6,
+    "category": "MLC440330"
+  },
+  {
+    "case_id": "P06",
+    "name": "Bóxers de microfibra sin costuras para hombre",
+    "raw_user_text_available": false,
+    "intake_raw_available": true,
+    "plans": 1,
+    "snapshots": 6,
+    "category": "MLC440330"
+  },
+  {
+    "case_id": "P07",
+    "name": "Camiseta de tirantes para mujer",
+    "raw_user_text_available": false,
+    "intake_raw_available": true,
+    "plans": 1,
+    "snapshots": 4,
+    "category": "MLC158467"
+  },
+  {
+    "case_id": "P08",
+    "name": "Camiseta de tirantes anchos para mujer",
+    "raw_user_text_available": true,
+    "intake_raw_available": true,
+    "plans": 1,
+    "snapshots": 4,
+    "category": "MLC158467"
+  },
+  {
+    "case_id": "P09",
+    "name": "Packs de calzones para mujer de seda de leche",
+    "raw_user_text_available": false,
+    "intake_raw_available": false,
+    "plans": 2,
+    "snapshots": 22,
+    "category": "MLC6428"
+  },
+  {
+    "case_id": "P10",
+    "name": "Toalla de Playa Microfibra Colo-Colo",
+    "raw_user_text_available": true,
+    "intake_raw_available": true,
+    "plans": 1,
+    "snapshots": 4,
+    "category": "MLC446854"
+  },
+  {
+    "case_id": "P11",
+    "name": "Camisola para mujer con encaje",
+    "raw_user_text_available": true,
+    "intake_raw_available": true,
+    "plans": 2,
+    "snapshots": 5,
+    "category": "MLC158467"
+  },
+  {
+    "case_id": "P12",
+    "name": "Camisola para mujer",
+    "raw_user_text_available": true,
+    "intake_raw_available": true,
+    "plans": 1,
+    "snapshots": 11,
+    "category": "MLC158467"
+  },
+  {
+    "case_id": "P13",
+    "name": "Alfombra Limpia Pie Navideña Efecto 3D",
+    "raw_user_text_available": false,
+    "intake_raw_available": true,
+    "plans": 1,
+    "snapshots": 8,
+    "category": "MLC175577"
+  },
+  {
+    "case_id": "P14",
+    "name": "Set de 2 Alfombras Navideñas Antideslizantes para Cocina y Baño",
+    "raw_user_text_available": true,
+    "intake_raw_available": true,
+    "plans": 4,
+    "snapshots": 28,
+    "category": "MLC175577"
+  }
+]

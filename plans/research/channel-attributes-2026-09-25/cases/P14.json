@@ -1,0 +1,1719 @@
+{
+  "case_id": "P14",
+  "provenance": "实际商品脱敏样本；发布快照是用户最终状态，不是渠道VLM原始输出或正确答案。",
+  "name": "Set de 2 Alfombras Navideñas Antideslizantes para Cocina y Baño",
+  "raw_user_text_redacted": "[已移除价格、库存或外部链接信息]",
+  "raw_user_text_available": true,
+  "current_product_facts": {
+    "categoria": "Alfombras",
+    "descripcion_factual": "Set de dos alfombras decorativas con temática navideña, incluye una pieza de 40x60cm y otra de 40x120cm. Cuentan con base antideslizante y diseños con motivos de Navidad.",
+    "estructura": "Set de dos piezas: una alfombra pequeña y una alfombra larga (pasillera).",
+    "funcion": "Antideslizante",
+    "hechos_inmutables": "Set de 2 piezas, dimensiones 40x60cm y 40x120cm, texto 'Merry Christmas and Happy New Year', temática navideña.",
+    "informacion_desconocida": "Material exacto: faltante",
+    "logo_texto": "\"Merry Christmas and Happy New Year\"",
+    "medidas": "Alfombra pequeña: 40x60cm; Alfombra grande: 40x120cm"
+  },
+  "intake_runs": [
+    {
+      "model": "google/gemma-4-31b-it",
+      "historical_intake_model_output": {
+        "name_es": "Set de 2 Alfombras Navideñas Antideslizantes para Cocina y Baño",
+        "product_type_candidate": "alfombras",
+        "product_type_candidate_label_es": "ALFOMBRA LIMPIA PIE",
+        "product_fields": [
+          {
+            "field_key": "categoria",
+            "label_zh": "类别",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Alfombras"
+              }
+            },
+            "explanation_zh": "根据输入文本'圣诞款厨房地垫套装'确定为地垫类别。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "estructura",
+            "label_zh": "结构",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Set de dos piezas: una alfombra pequeña y una alfombra larga (pasillera)."
+              }
+            },
+            "explanation_zh": "文本提到'套装'且包含小地垫和大地垫。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "medidas",
+            "label_zh": "尺寸",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Alfombra pequeña: 40x60cm; Alfombra grande: 40x120cm"
+              }
+            },
+            "explanation_zh": "文本明确给出尺寸：小地垫40x60cm，大地垫40x120cm。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "funcion",
+            "label_zh": "功能",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Antideslizante"
+              }
+            },
+            "explanation_zh": "参考标题中明确提到'Antideslizante'。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "logo_texto",
+            "label_zh": "Logo/文字",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "\"Merry Christmas and Happy New Year\""
+              }
+            },
+            "explanation_zh": "图片中清晰可见该英文祝福语。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "descripcion_factual",
+            "label_zh": "事实描述",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Set de dos alfombras decorativas con temática navideña, incluye una pieza de 40x60cm y otra de 40x120cm. Cuentan con base antideslizante y diseños con motivos de Navidad."
+              }
+            },
+            "explanation_zh": "基于文本和图片的客观事实汇总。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "informacion_desconocida",
+            "label_zh": "未知信息",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Material exacto: faltante"
+              }
+            },
+            "explanation_zh": "上下文中未提及具体材质（如聚酯纤维、PVC等）。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "hechos_inmutables",
+            "label_zh": "不可改变事实",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Set de 2 piezas, dimensiones 40x60cm y 40x120cm, texto 'Merry Christmas and Happy New Year', temática navideña."
+              }
+            },
+            "explanation_zh": "这些是产品定义的核心物理属性。",
+            "confidence": "high"
+          }
+        ],
+        "styles": [
+          {
+            "style_id": "style-christmas-red-1",
+            "name_es": "Diseño Rojo Clásico con Regalos y Copos",
+            "variants": [
+              {
+                "variant_id": "var-red-1",
+                "review_name": "Rojo Clásico / Talla única",
+                "color": {
+                  "code": "rojo",
+                  "label_es": "Rojo"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-christmas-red-2",
+            "name_es": "Diseño Rojo con Guirnaldas y Luces",
+            "variants": [
+              {
+                "variant_id": "var-red-2",
+                "review_name": "Rojo Guirnaldas / Talla única",
+                "color": {
+                  "code": "rojo",
+                  "label_es": "Rojo"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-christmas-red-3",
+            "name_es": "Diseño Rojo con Flores de Pascua y Copos",
+            "variants": [
+              {
+                "variant_id": "var-red-3",
+                "review_name": "Rojo Poinsettia / Talla única",
+                "color": {
+                  "code": "rojo",
+                  "label_es": "Rojo"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-christmas-red-4",
+            "name_es": "Diseño Rojo con Regalos Minimalistas",
+            "variants": [
+              {
+                "variant_id": "var-red-4",
+                "review_name": "Rojo Regalos / Talla única",
+                "color": {
+                  "code": "rojo",
+                  "label_es": "Rojo"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-christmas-red-5",
+            "name_es": "Diseño Rojo con Bordes de Acebo",
+            "variants": [
+              {
+                "variant_id": "var-red-5",
+                "review_name": "Rojo Acebo / Talla única",
+                "color": {
+                  "code": "rojo",
+                  "label_es": "Rojo"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          }
+        ]
+      },
+      "intake_output_available": true,
+      "draft_fields": [
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "根据输入文本'圣诞款厨房地垫套装'确定为地垫类别。",
+          "field_key": "categoria",
+          "label_zh": "类别",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Alfombras\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Alfombras\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本提到'套装'且包含小地垫和大地垫。",
+          "field_key": "estructura",
+          "label_zh": "结构",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Set de dos piezas: una alfombra pequeña y una alfombra larga (pasillera).\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Set de dos piezas: una alfombra pequeña y una alfombra larga (pasillera).\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本明确给出尺寸：小地垫40x60cm，大地垫40x120cm。",
+          "field_key": "medidas",
+          "label_zh": "尺寸",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Alfombra pequeña: 40x60cm; Alfombra grande: 40x120cm\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Alfombra pequeña: 40x60cm; Alfombra grande: 40x120cm\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "参考标题中明确提到'Antideslizante'。",
+          "field_key": "funcion",
+          "label_zh": "功能",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Antideslizante\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Antideslizante\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "图片中清晰可见该英文祝福语。",
+          "field_key": "logo_texto",
+          "label_zh": "Logo/文字",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"\\\"Merry Christmas and Happy New Year\\\"\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"\\\"Merry Christmas and Happy New Year\\\"\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "基于文本和图片的客观事实汇总。",
+          "field_key": "descripcion_factual",
+          "label_zh": "事实描述",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Set de dos alfombras decorativas con temática navideña, incluye una pieza de 40x60cm y otra de 40x120cm. Cuentan con base antideslizante y diseños con motivos de Navidad.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Set de dos alfombras decorativas con temática navideña, incluye una pieza de 40x60cm y otra de 40x120cm. Cuentan con base antideslizante y diseños con motivos de Navidad.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "上下文中未提及具体材质（如聚酯纤维、PVC等）。",
+          "field_key": "informacion_desconocida",
+          "label_zh": "未知信息",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Material exacto: faltante\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Material exacto: faltante\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "这些是产品定义的核心物理属性。",
+          "field_key": "hechos_inmutables",
+          "label_zh": "不可改变事实",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Set de 2 piezas, dimensiones 40x60cm y 40x120cm, texto 'Merry Christmas and Happy New Year', temática navideña.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Set de 2 piezas, dimensiones 40x60cm y 40x120cm, texto 'Merry Christmas and Happy New Year', temática navideña.\"}}",
+          "warning_codes": []
+        }
+      ],
+      "intake_errors": []
+    }
+  ],
+  "current_variants": [
+    {
+      "style": "Diseño Rojo Clásico con Regalos y Copos",
+      "dimensions": {
+        "color": "rojo",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Rojo con Guirnaldas y Luces",
+      "dimensions": {
+        "color": "rojo",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Rojo con Flores de Pascua y Copos",
+      "dimensions": {
+        "color": "rojo",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Rojo con Regalos Minimalistas",
+      "dimensions": {
+        "color": "rojo",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Rojo con Bordes de Acebo",
+      "dimensions": {
+        "color": "rojo",
+        "size": "one_size"
+      },
+      "status": "active"
+    }
+  ],
+  "current_official_schema": {
+    "category_id": "MLC175577",
+    "attributes": [
+      {
+        "attribute_id": "BRAND",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "LINE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "MODEL",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "COLOR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Coral claro",
+          "Coral",
+          "Naranja claro",
+          "Naranja oscuro",
+          "Caqui",
+          "Verde lima",
+          "Verde musgo",
+          "Chocolate",
+          "Suela",
+          "Marrón claro",
+          "Marrón oscuro",
+          "Dorado",
+          "Rojo",
+          "Gris",
+          "Rosa",
+          "Turquesa",
+          "Terracota",
+          "Azul marino",
+          "Índigo",
+          "Bordó",
+          "Rosa chicle",
+          "Naranja",
+          "Beige",
+          "Nude",
+          "Marrón",
+          "Amarillo",
+          "Crema",
+          "Ocre",
+          "Dorado oscuro",
+          "Verde",
+          "Verde claro",
+          "Verde oscuro",
+          "Celeste",
+          "Agua",
+          "Azul petróleo",
+          "Azul",
+          "Azul claro",
+          "Azul acero",
+          "Azul oscuro",
+          "Violeta",
+          "Lavanda",
+          "Lila",
+          "Fucsia",
+          "Rosa claro",
+          "Rosa pálido",
+          "Violeta oscuro",
+          "Negro",
+          "Gris oscuro",
+          "Plateado",
+          "Blanco",
+          "Cian"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "PATTERN_NAME",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Geométrico",
+          "Lisa"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "SALE_FORMAT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Unidad",
+          "Pack"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "UNITS_PER_PACK",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "SHAPE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Rectangular",
+          "Circular",
+          "Cuadrada"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "DIAMETER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "EMPTY_GTIN_REASON",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "El producto es una pieza artesanal",
+          "El producto es un kit o un pack",
+          "El producto no tiene código registrado",
+          "Otra razón"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "VERTICAL_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "is_tom_brand",
+          "is_polos",
+          "is_social_brands",
+          "is_beauty_premium",
+          "has_dimensions_images"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IMPORT_DECLARATION_NUMBER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "INVOICE_PRODUCT_NAME",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SAT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_DESCRIPTION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IVA_FOR_RESALE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exento",
+          "0%",
+          "8%",
+          "16%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IEPS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0%",
+          "3%",
+          "6%",
+          "7%",
+          "8%",
+          "9%",
+          "25%",
+          "26.5%",
+          "30%",
+          "30.4%",
+          "50%",
+          "53%",
+          "160%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MATERIALS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Algodón",
+          "Poliéster"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "MAX_CLEANING_TEMPERATURE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_NON_SLIP",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_WASHING_MACHINE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_DRYER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_IRONING",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_BLEACH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_REVERSIBLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_HYPOALLERGENIC_PRODUCT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_ABSORBENT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "MAIN_COLOR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Negro",
+          "Azul",
+          "Rojo",
+          "Violeta",
+          "Marrón",
+          "Verde",
+          "Naranja",
+          "Celeste",
+          "Rosa",
+          "Dorado",
+          "Plateado",
+          "Amarillo",
+          "Gris",
+          "Blanco",
+          "Multicolor",
+          "Beige"
+        ],
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "GTIN",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "AGID",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "ITEM_CONDITION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Nuevo",
+          "Usado"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "WITH_EXPIRATION_DATE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "MPN",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "VALUE_ADDED_TAX",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IMPORT_DUTY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0 %",
+          "1 %",
+          "2.5 %",
+          "4 %",
+          "5 %",
+          "8 %",
+          "9.5 %",
+          "10 %",
+          "14 %",
+          "15 %",
+          "18 %",
+          "19 %",
+          "20 %",
+          "23 %",
+          "25 %",
+          "26 %",
+          "70 %"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_SKU",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAZMAT_TRANSPORTABILITY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exceptuado",
+          "Limitado",
+          "Excedido",
+          "Indeterminado",
+          "Notificado"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_KIT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "DESCRIPTIVE_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_CHEMICAL_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Inflamable",
+          "Aerosol",
+          "Oxidante",
+          "Corrosivo",
+          "Explosivo",
+          "Tóxico o infeccioso"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "FOODS_AND_DRINKS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos",
+          "Para animales"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEDICINES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos con receta médica",
+          "Para humanos sin receta médica",
+          "Para animales con receta médica",
+          "Para animales sin receta médica"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "BATTERIES_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "De litio stand-alone (sueltas o aisladas)",
+          "De litio instaladas",
+          "Para autos (ácido-plomo)"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SHIPMENT_PACKING",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Bolsa",
+          "Caja",
+          "Sobre",
+          "Auto-despachable",
+          "BEX"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "ADDITIONAL_INFO_REQUIRED",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Tiene IMEI",
+          "Tiene número de serie"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "EXCLUDED_PLATFORMS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Android",
+          "iOS",
+          "Desktop",
+          "Mobile"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_SHIPMENT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "LIMITED_MARKETPLACE_VISIBILITY_REASONS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Pharma"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAS_COMPATIBILITIES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "CATALOG_TITLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SEARCH_ENHANCEMENT_FIELDS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Contiene líquido",
+          "Frágil",
+          "Con vencimiento",
+          "Sin vencimiento",
+          "Desinfectante y sanitizante",
+          "Voluminoso",
+          "No volable",
+          "No rotable",
+          "Plegable",
+          "Magnético",
+          "Puede rodar"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_NEW_OFFER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SYI_PYMES_ID",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_FLAMMABLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "WITH_POSITIVE_IMPACT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      }
+    ]
+  },
+  "distinct_saved_contents": [
+    {
+      "plan_number": 1,
+      "snapshot_seq": 1,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Genérica",
+          "CATALOG_TITLE": "Set de 2 Alfombras Navideñas Antideslizantes para Cocina y Baño",
+          "COLOR": "Rojo",
+          "DESCRIPTIVE_TAGS": "navideñas, antideslizantes, cocina, baño",
+          "HAS_COMPATIBILITIES": "No",
+          "HAZMAT_TRANSPORTABILITY": "Exceptuado",
+          "IEPS": "0%",
+          "IMPORT_DUTY": "0 %",
+          "INVOICE_PRODUCT_NAME": "Set de 2 Alfombras Navideñas Antideslizantes",
+          "IS_ABSORBENT": "Sí",
+          "IS_FLAMMABLE": "No",
+          "IS_HYPOALLERGENIC_PRODUCT": "No",
+          "IS_KIT": "Sí",
+          "IS_NEW_OFFER": "Sí",
+          "IS_NON_SLIP": "Sí",
+          "IS_REVERSIBLE": "No",
+          "IS_SUITABLE_FOR_BLEACH": "No",
+          "IS_SUITABLE_FOR_DRYER": "No",
+          "IS_SUITABLE_FOR_IRONING": "No",
+          "IS_SUITABLE_FOR_SHIPMENT": "Sí",
+          "IS_SUITABLE_FOR_WASHING_MACHINE": "Sí",
+          "ITEM_CONDITION": "Nuevo",
+          "IVA_FOR_RESALE": "16%",
+          "LENGTH": "120 cm",
+          "LINE": "Alfombras decorativas navideñas",
+          "MEASURE_UNIT_DESCRIPTION": "Centímetros",
+          "MEASURE_UNIT_KEY": "No existe en el catálogo",
+          "MODEL": "case-14",
+          "PRODUCT_FEATURES": "Sin vencimiento",
+          "SALE_FORMAT": "Pack",
+          "SAT_KEY": "No existe en el catálogo",
+          "SEARCH_ENHANCEMENT_FIELDS": "tapete navideño, alfombra pasillera navidad",
+          "SHAPE": "Rectangular",
+          "SHIPMENT_PACKING": "Bolsa",
+          "UNITS_PER_PACK": "2",
+          "VALUE_ADDED_TAX": "16%",
+          "VERTICAL_TAGS": "has_dimensions_images",
+          "WIDTH": "40 cm",
+          "WITH_EXPIRATION_DATE": "No",
+          "WITH_POSITIVE_IMPACT": "No"
+        },
+        "category_id": "MLC175577",
+        "description": "## Set de 2 Alfombras de Navidad\n\nDecora tus espacios esta Navidad con este set de 2 alfombras de diseño navideño.\n\nSu formato permite utilizarlas en distintos espacios del hogar, como la cocina, el baño o la entrada, aportando un detalle decorativo acorde con la temporada.\n\n### Características\n\n* Set de 2 alfombras.\n* Diseño temático de Navidad.\n* Adecuadas para cocina, baño y entrada.\n* Fáciles de combinar con diferentes estilos de decoración navideña.\n* Ideales para complementar la decoración del hogar durante la temporada de Navidad.\n\n### Contenido del paquete\n\n* 2 alfombras de Navidad.\n\nLas características visuales, colores y diseños pueden variar según la opción seleccionada. Revisa las imágenes de la publicación para conocer el diseño correspondiente.",
+        "title": "Set 2 Alfombras Navidad Para Cocina Baño Y Entrada",
+        "variation_attributes": {}
+      }
+    },
+    {
+      "plan_number": 2,
+      "snapshot_seq": 1,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Genérica",
+          "CATALOG_TITLE": "Set de 2 Alfombras Navideñas Antideslizantes",
+          "COLOR": "Rojo",
+          "DESCRIPTIVE_TAGS": "alfombras navideñas, set de alfombras, antideslizante, decoración de navidad",
+          "HAS_COMPATIBILITIES": "No",
+          "HAZMAT_TRANSPORTABILITY": "Exceptuado",
+          "IEPS": "0%",
+          "IMPORT_DUTY": "0 %",
+          "INVOICE_PRODUCT_NAME": "Set de 2 Alfombras Navideñas Antideslizantes",
+          "IS_ABSORBENT": "Sí",
+          "IS_FLAMMABLE": "No",
+          "IS_HYPOALLERGENIC_PRODUCT": "No",
+          "IS_KIT": "Sí",
+          "IS_NEW_OFFER": "Sí",
+          "IS_NON_SLIP": "Sí",
+          "IS_REVERSIBLE": "No",
+          "IS_SUITABLE_FOR_BLEACH": "No",
+          "IS_SUITABLE_FOR_DRYER": "No",
+          "IS_SUITABLE_FOR_IRONING": "No",
+          "IS_SUITABLE_FOR_SHIPMENT": "Sí",
+          "IS_SUITABLE_FOR_WASHING_MACHINE": "Sí",
+          "ITEM_CONDITION": "Nuevo",
+          "IVA_FOR_RESALE": "16%",
+          "LENGTH": "120 cm",
+          "LINE": "Alfombras Decorativas",
+          "MATERIALS": "Poliéster",
+          "MAX_CLEANING_TEMPERATURE": "30°C",
+          "MEASURE_UNIT_DESCRIPTION": "Centímetros",
+          "MEASURE_UNIT_KEY": "No existe en el catálogo",
+          "MODEL": "case-14",
+          "PACKAGE_DATA_SOURCE": "Seller",
+          "PRODUCT_DATA_SOURCE": "Seller",
+          "PRODUCT_FEATURES": "Sin vencimiento",
+          "SALE_FORMAT": "Pack",
+          "SAT_KEY": "No existe en el catálogo",
+          "SEARCH_ENHANCEMENT_FIELDS": "alfombra de cocina, alfombra de baño, pasillera navideña",
+          "SHAPE": "Rectangular",
+          "SHIPMENT_PACKING": "Bolsa",
+          "UNITS_PER_PACK": "2",
+          "VALUE_ADDED_TAX": "16%",
+          "VERTICAL_TAGS": "has_dimensions_images",
+          "WIDTH": "40 cm",
+          "WITH_EXPIRATION_DATE": "No",
+          "WITH_POSITIVE_IMPACT": "No"
+        },
+        "category_id": "MLC175577",
+        "description": "## Set de 2 Alfombras de Navidad\n\nDecora tus espacios esta Navidad con este set de 2 alfombras de diseño navideño.\n\nSu formato permite utilizarlas en distintos espacios del hogar, como la cocina, el baño o la entrada, aportando un detalle decorativo acorde con la temporada.\n\n### Características\n\n* Set de 2 alfombras.\n* Diseño temático de Navidad.\n* Adecuadas para cocina, baño y entrada.\n* Fáciles de combinar con diferentes estilos de decoración navideña.\n* Ideales para complementar la decoración del hogar durante la temporada de Navidad.\n\n### Contenido del paquete\n\n* 2 alfombras de Navidad.\n\nLas características visuales, colores y diseños pueden variar según la opción seleccionada. Revisa las imágenes de la publicación para conocer el diseño correspondiente.",
+        "title": "Set 2 Alfombras Navidad Para Cocina Baño Y Entrada",
+        "variation_attributes": {}
+      }
+    },
+    {
+      "plan_number": 3,
+      "snapshot_seq": 1,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Genérica",
+          "CATALOG_TITLE": "Set de 2 Alfombras Navideñas Antideslizantes",
+          "COLOR": "Rojo",
+          "DESCRIPTIVE_TAGS": "Navidad, decorativo, cocina, baño",
+          "HAS_COMPATIBILITIES": "No",
+          "HAZMAT_TRANSPORTABILITY": "Exceptuado",
+          "IEPS": "0%",
+          "IMPORT_DUTY": "0 %",
+          "INVOICE_PRODUCT_NAME": "Set de 2 Alfombras Navideñas Antideslizantes",
+          "IS_ABSORBENT": "Sí",
+          "IS_FLAMMABLE": "No",
+          "IS_HYPOALLERGENIC_PRODUCT": "No",
+          "IS_KIT": "Sí",
+          "IS_NEW_OFFER": "Sí",
+          "IS_NON_SLIP": "Sí",
+          "IS_REVERSIBLE": "No",
+          "IS_SUITABLE_FOR_BLEACH": "No",
+          "IS_SUITABLE_FOR_DRYER": "No",
+          "IS_SUITABLE_FOR_IRONING": "No",
+          "IS_SUITABLE_FOR_SHIPMENT": "Sí",
+          "IS_SUITABLE_FOR_WASHING_MACHINE": "Sí",
+          "ITEM_CONDITION": "Nuevo",
+          "IVA_FOR_RESALE": "16%",
+          "LENGTH": "120 cm",
+          "LINE": "Alfombras",
+          "MEASURE_UNIT_DESCRIPTION": "Centímetros",
+          "MEASURE_UNIT_KEY": "No existe en el catálogo",
+          "MODEL": "case-14",
+          "PRODUCT_FEATURES": "Sin vencimiento",
+          "SALE_FORMAT": "Pack",
+          "SAT_KEY": "No existe en el catálogo",
+          "SEARCH_ENHANCEMENT_FIELDS": "tapete navideño, alfombra pasillera",
+          "SHAPE": "Rectangular",
+          "SHIPMENT_PACKING": "Bolsa",
+          "UNITS_PER_PACK": "2",
+          "VALUE_ADDED_TAX": "16%",
+          "VERTICAL_TAGS": "has_dimensions_images",
+          "WIDTH": "40 cm",
+          "WITH_EXPIRATION_DATE": "No",
+          "WITH_POSITIVE_IMPACT": "No"
+        },
+        "category_id": "MLC175577",
+        "description": "## Set de 2 Alfombras de Navidad\n\nDecora tus espacios esta Navidad con este set de 2 alfombras de diseño navideño.\n\nSu formato permite utilizarlas en distintos espacios del hogar, como la cocina, el baño o la entrada, aportando un detalle decorativo acorde con la temporada.\n\n### Características\n\n* Set de 2 alfombras.\n* Diseño temático de Navidad.\n* Adecuadas para cocina, baño y entrada.\n* Fáciles de combinar con diferentes estilos de decoración navideña.\n* Ideales para complementar la decoración del hogar durante la temporada de Navidad.\n\n### Contenido del paquete\n\n* 2 alfombras de Navidad.\n\nLas características visuales, colores y diseños pueden variar según la opción seleccionada. Revisa las imágenes de la publicación para conocer el diseño correspondiente.",
+        "title": "Set 2 Alfombras Navidad Para Cocina Baño Y Entrada",
+        "variation_attributes": {}
+      }
+    },
+    {
+      "plan_number": 3,
+      "snapshot_seq": 11,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Genérica",
+          "CATALOG_TITLE": "Set de 2 Alfombras Navideñas Antideslizantes",
+          "DESCRIPTIVE_TAGS": "Navidad, decorativo, cocina, baño",
+          "HAS_COMPATIBILITIES": "No",
+          "HAZMAT_TRANSPORTABILITY": "Exceptuado",
+          "IEPS": "0%",
+          "IMPORT_DUTY": "0 %",
+          "INVOICE_PRODUCT_NAME": "Set de 2 Alfombras Navideñas Antideslizantes",
+          "IS_ABSORBENT": "Sí",
+          "IS_FLAMMABLE": "No",
+          "IS_HYPOALLERGENIC_PRODUCT": "No",
+          "IS_KIT": "Sí",
+          "IS_NEW_OFFER": "Sí",
+          "IS_NON_SLIP": "Sí",
+          "IS_REVERSIBLE": "No",
+          "IS_SUITABLE_FOR_BLEACH": "No",
+          "IS_SUITABLE_FOR_DRYER": "No",
+          "IS_SUITABLE_FOR_IRONING": "No",
+          "IS_SUITABLE_FOR_SHIPMENT": "Sí",
+          "IS_SUITABLE_FOR_WASHING_MACHINE": "Sí",
+          "ITEM_CONDITION": "Nuevo",
+          "IVA_FOR_RESALE": "16%",
+          "LENGTH": "120 cm",
+          "LINE": "Alfombras",
+          "MEASURE_UNIT_DESCRIPTION": "Centímetros",
+          "MEASURE_UNIT_KEY": "No existe en el catálogo",
+          "MODEL": "case-14",
+          "PRODUCT_FEATURES": "Sin vencimiento",
+          "SALE_FORMAT": "Pack",
+          "SAT_KEY": "No existe en el catálogo",
+          "SEARCH_ENHANCEMENT_FIELDS": "tapete navideño, alfombra pasillera",
+          "SHAPE": "Rectangular",
+          "SHIPMENT_PACKING": "Bolsa",
+          "UNITS_PER_PACK": "2",
+          "VALUE_ADDED_TAX": "16%",
+          "VERTICAL_TAGS": "has_dimensions_images",
+          "WIDTH": "40 cm",
+          "WITH_EXPIRATION_DATE": "No",
+          "WITH_POSITIVE_IMPACT": "No"
+        },
+        "category_id": "MLC175577",
+        "description": "## Set de 2 Alfombras de Navidad\n\nDecora tus espacios esta Navidad con este set de 2 alfombras de diseño navideño.\n\nSu formato permite utilizarlas en distintos espacios del hogar, como la cocina, el baño o la entrada, aportando un detalle decorativo acorde con la temporada.\n\n### Características\n\n* Set de 2 alfombras.\n* Diseño temático de Navidad.\n* Adecuadas para cocina, baño y entrada.\n* Fáciles de combinar con diferentes estilos de decoración navideña.\n* Ideales para complementar la decoración del hogar durante la temporada de Navidad.\n\n### Contenido del paquete\n\n* 2 alfombras de Navidad.\n\nLas características visuales, colores y diseños pueden variar según la opción seleccionada. Revisa las imágenes de la publicación para conocer el diseño correspondiente.",
+        "title": "Set 2 Alfombras Navidad Para Cocina Baño Y Entrada",
+        "variation_attributes": {
+          "CASE14-SKU01": {
+            "COLOR": "Rojo - guirnaldas"
+          },
+          "CASE14-SKU02": {
+            "COLOR": "Rojo - acebo"
+          },
+          "CASE14-SKU03": {
+            "COLOR": "Rojo - flores de Pascua"
+          },
+          "CASE14-SKU04": {
+            "COLOR": "Rojo - regalos"
+          },
+          "CASE14-SKU05": {
+            "COLOR": "Rojo - regalos minimalistas"
+          }
+        }
+      }
+    },
+    {
+      "plan_number": 3,
+      "snapshot_seq": 13,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Genérica",
+          "IS_ABSORBENT": "Sí",
+          "IS_HYPOALLERGENIC_PRODUCT": "No",
+          "IS_REVERSIBLE": "No",
+          "IS_SUITABLE_FOR_BLEACH": "No",
+          "IS_SUITABLE_FOR_DRYER": "No",
+          "IS_SUITABLE_FOR_IRONING": "No",
+          "IS_SUITABLE_FOR_WASHING_MACHINE": "Sí",
+          "LENGTH": "120 cm",
+          "LINE": "Alfombras",
+          "MODEL": "case-14",
+          "SALE_FORMAT": "Pack",
+          "SHAPE": "Rectangular",
+          "UNITS_PER_PACK": "2",
+          "WIDTH": "40 cm"
+        },
+        "category_id": "MLC175577",
+        "description": "## Set de 2 Alfombras de Navidad\n\nDecora tus espacios esta Navidad con este set de 2 alfombras de diseño navideño.\n\nSu formato permite utilizarlas en distintos espacios del hogar, como la cocina, el baño o la entrada, aportando un detalle decorativo acorde con la temporada.\n\n### Características\n\n* Set de 2 alfombras.\n* Diseño temático de Navidad.\n* Adecuadas para cocina, baño y entrada.\n* Fáciles de combinar con diferentes estilos de decoración navideña.\n* Ideales para complementar la decoración del hogar durante la temporada de Navidad.\n\n### Contenido del paquete\n\n* 2 alfombras de Navidad.\n\nLas características visuales, colores y diseños pueden variar según la opción seleccionada. Revisa las imágenes de la publicación para conocer el diseño correspondiente.",
+        "title": "Set 2 Alfombras Navidad Para Cocina Baño Y Entrada",
+        "variation_attributes": {
+          "CASE14-SKU01": {
+            "COLOR": "Rojo - guirnaldas"
+          },
+          "CASE14-SKU02": {
+            "COLOR": "Rojo - acebo"
+          },
+          "CASE14-SKU03": {
+            "COLOR": "Rojo - flores de Pascua"
+          },
+          "CASE14-SKU04": {
+            "COLOR": "Rojo - regalos"
+          },
+          "CASE14-SKU05": {
+            "COLOR": "Rojo - regalos minimalistas"
+          }
+        }
+      }
+    },
+    {
+      "plan_number": 4,
+      "snapshot_seq": 1,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Genérica",
+          "IS_ABSORBENT": "Sí",
+          "IS_NON_SLIP": "Sí",
+          "IS_REVERSIBLE": "No",
+          "IS_SUITABLE_FOR_BLEACH": "No",
+          "IS_SUITABLE_FOR_DRYER": "Sí",
+          "IS_SUITABLE_FOR_IRONING": "No",
+          "IS_SUITABLE_FOR_WASHING_MACHINE": "Sí",
+          "LENGTH": "120 cm",
+          "MATERIALS": "Poliéster",
+          "MODEL": "case-14",
+          "SALE_FORMAT": "Pack",
+          "SHAPE": "Rectangular",
+          "UNITS_PER_PACK": "2",
+          "WIDTH": "40 cm"
+        },
+        "category_id": "MLC175577",
+        "description": "## Set de 2 Alfombras de Navidad\n\nDecora tus espacios esta Navidad con este set de 2 alfombras de diseño navideño.\n\nSu formato permite utilizarlas en distintos espacios del hogar, como la cocina, el baño o la entrada, aportando un detalle decorativo acorde con la temporada.\n\n### Características\n\n* Set de 2 alfombras.\n* Diseño temático de Navidad.\n* Adecuadas para cocina, baño y entrada.\n* Fáciles de combinar con diferentes estilos de decoración navideña.\n* Ideales para complementar la decoración del hogar durante la temporada de Navidad.\n\n### Contenido del paquete\n\n* 2 alfombras de Navidad.\n\nLas características visuales, colores y diseños pueden variar según la opción seleccionada. Revisa las imágenes de la publicación para conocer el diseño correspondiente.",
+        "title": "Set 2 Alfombras Navidad Para Cocina Baño Y Entrada",
+        "variation_attributes": {
+          "CASE14-SKU01": {
+            "COLOR": "Rojo - guirnaldas",
+            "MAIN_COLOR": "Rojo",
+            "PATTERN_NAME": "Geométrico"
+          },
+          "CASE14-SKU02": {
+            "COLOR": "Rojo - acebo",
+            "MAIN_COLOR": "Rojo",
+            "PATTERN_NAME": "Geométrico"
+          },
+          "CASE14-SKU03": {
+            "COLOR": "Rojo - flores de Pascua",
+            "MAIN_COLOR": "Rojo",
+            "PATTERN_NAME": "Geométrico"
+          },
+          "CASE14-SKU04": {
+            "COLOR": "Rojo - regalos",
+            "MAIN_COLOR": "Rojo",
+            "PATTERN_NAME": "Geométrico"
+          },
+          "CASE14-SKU05": {
+            "COLOR": "Rojo - regalos minimalistas",
+            "MAIN_COLOR": "Rojo",
+            "PATTERN_NAME": "Geométrico"
+          }
+        }
+      }
+    }
+  ],
+  "historical_channel_vlm_raw_response": null,
+  "historical_channel_vlm_request": null,
+  "images_included": false
+}

@@ -1,0 +1,114 @@
+[
+  {
+    "case_id": "P01",
+    "brand_custom": true,
+    "brand_domain_count": 13,
+    "actual_default_brand": "",
+    "gender_required": true,
+    "gender_with_matching_fact": ""
+  },
+  {
+    "case_id": "P02",
+    "brand_custom": true,
+    "brand_domain_count": 39,
+    "actual_default_brand": "",
+    "gender_required": true,
+    "gender_with_matching_fact": ""
+  },
+  {
+    "case_id": "P03",
+    "brand_custom": true,
+    "brand_domain_count": 39,
+    "actual_default_brand": "",
+    "gender_required": true,
+    "gender_with_matching_fact": ""
+  },
+  {
+    "case_id": "P04",
+    "brand_custom": true,
+    "brand_domain_count": 0,
+    "actual_default_brand": "Genérica",
+    "gender_required": true,
+    "gender_with_matching_fact": ""
+  },
+  {
+    "case_id": "P05",
+    "brand_custom": true,
+    "brand_domain_count": 39,
+    "actual_default_brand": "",
+    "gender_required": true,
+    "gender_with_matching_fact": ""
+  },
+  {
+    "case_id": "P06",
+    "brand_custom": true,
+    "brand_domain_count": 39,
+    "actual_default_brand": "",
+    "gender_required": true,
+    "gender_with_matching_fact": ""
+  },
+  {
+    "case_id": "P07",
+    "brand_custom": true,
+    "brand_domain_count": 73,
+    "actual_default_brand": "",
+    "gender_required": true,
+    "gender_with_matching_fact": ""
+  },
+  {
+    "case_id": "P08",
+    "brand_custom": true,
+    "brand_domain_count": 73,
+    "actual_default_brand": "",
+    "gender_required": true,
+    "gender_with_matching_fact": ""
+  },
+  {
+    "case_id": "P09",
+    "brand_custom": true,
+    "brand_domain_count": 13,
+    "actual_default_brand": "",
+    "gender_required": true,
+    "gender_with_matching_fact": ""
+  },
+  {
+    "case_id": "P10",
+    "brand_custom": true,
+    "brand_domain_count": 0,
+    "actual_default_brand": "Genérica",
+    "gender_required": false,
+    "gender_with_matching_fact": null
+  },
+  {
+    "case_id": "P11",
+    "brand_custom": true,
+    "brand_domain_count": 73,
+    "actual_default_brand": "",
+    "gender_required": true,
+    "gender_with_matching_fact": ""
+  },
+  {
+    "case_id": "P12",
+    "brand_custom": true,
+    "brand_domain_count": 73,
+    "actual_default_brand": "",
+    "gender_required": true,
+    "gender_with_matching_fact": ""
+  },
+  {
+    "case_id": "P13",
+    "brand_custom": true,
+    "brand_domain_count": 0,
+    "actual_default_brand": "Genérica",
+    "gender_required": false,
+    "gender_with_matching_fact": null
+  },
+  {
+    "case_id": "P14",
+    "brand_custom": true,
+    "brand_domain_count": 0,
+    "actual_default_brand": "Genérica",
+    "gender_required": false,
+    "gender_with_matching_fact": null
+  }
+]

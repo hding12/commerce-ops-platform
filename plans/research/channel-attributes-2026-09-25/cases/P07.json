@@ -1,0 +1,1924 @@
+{
+  "case_id": "P07",
+  "provenance": "实际商品脱敏样本；发布快照是用户最终状态，不是渠道VLM原始输出或正确答案。",
+  "name": "Camiseta de tirantes para mujer",
+  "raw_user_text_redacted": null,
+  "raw_user_text_available": false,
+  "current_product_facts": {
+    "descripcion_factual": "Camiseta de tirantes para mujer con cuello redondo y tirantes elásticos, disponible en talla única y diversos estampados.",
+    "estructura": "Cuello redondo, tirantes elásticos",
+    "funcion": "Uso diario, ropa de casa o salida de verano",
+    "hechos_inmutables": "Camiseta sin mangas con tirantes finos, cuello redondo, diversos estampados según variante.",
+    "informacion_desconocida": "Material exacto: conflicto entre fibra de leche y algodón elástico",
+    "material_visual": "Tejido de fibra de leche / Algodón elástico",
+    "medidas": "Talla única"
+  },
+  "intake_runs": [
+    {
+      "model": "google/gemma-4-31b-it",
+      "historical_intake_model_output": {
+        "name_es": "Camiseta de tirantes para mujer",
+        "product_type_candidate": "camiseta-tirantes",
+        "product_type_candidate_label_es": "Camiseta de tirantes",
+        "product_type_confidence": "high",
+        "product_type_reason": "El producto es claramente una camiseta de tirantes para mujer según el texto y las imágenes.",
+        "product_fields": [
+          {
+            "field_key": "estructura",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Cuello redondo, tirantes elásticos"
+              }
+            },
+            "label_zh": "结构",
+            "explanation_zh": "文本提到圆领设计和弹性肩带。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "material_visual",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Tejido de fibra de leche / Algodón elástico"
+              }
+            },
+            "label_zh": "视觉材质/纹理",
+            "explanation_zh": "文本中同时提到了牛奶丝面料和弹力棉面料，存在冲突。",
+            "confidence": "medium"
+          },
+          {
+            "field_key": "medidas",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Talla única"
+              }
+            },
+            "label_zh": "尺寸",
+            "explanation_zh": "文本明确指出尺码为均码。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "funcion",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Uso diario, ropa de casa o salida de verano"
+              }
+            },
+            "label_zh": "功能",
+            "explanation_zh": "文本描述适合居家或夏季外出穿着。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "informacion_desconocida",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Material exacto: conflicto entre fibra de leche y algodón elástico"
+              }
+            },
+            "label_zh": "未知信息",
+            "explanation_zh": "文本中关于材质的描述不一致。",
+            "confidence": "medium"
+          },
+          {
+            "field_key": "hechos_inmutables",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Camiseta sin mangas con tirantes finos, cuello redondo, diversos estampados según variante."
+              }
+            },
+            "label_zh": "不可改变事实",
+            "explanation_zh": "基于图像确认的结构特征。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "descripcion_factual",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Camiseta de tirantes para mujer con cuello redondo y tirantes elásticos, disponible en talla única y diversos estampados."
+              }
+            },
+            "label_zh": "事实描述",
+            "explanation_zh": "基于文本和图像的客观描述。",
+            "confidence": "high"
+          }
+        ],
+        "styles": [
+          {
+            "style_id": "style-pattern-1",
+            "name_es": "Estampado Renos Blanco y Negro",
+            "variants": [
+              {
+                "variant_id": "var-1",
+                "review_name": "Renos Blanco y Negro / Talla única",
+                "color": {
+                  "code": "blanco_negro",
+                  "label_es": "Blanco y Negro"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-pattern-2",
+            "name_es": "Estampado Geométrico Multicolor",
+            "variants": [
+              {
+                "variant_id": "var-2",
+                "review_name": "Geométrico Multicolor / Talla única",
+                "color": {
+                  "code": "multicolor",
+                  "label_es": "Multicolor"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-pattern-3",
+            "name_es": "Estampado Étnico Elefantes Negro",
+            "variants": [
+              {
+                "variant_id": "var-3",
+                "review_name": "Étnico Elefantes Negro / Talla única",
+                "color": {
+                  "code": "negro_multicolor",
+                  "label_es": "Negro Multicolor"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-pattern-4",
+            "name_es": "Estampado Paisley Negro",
+            "variants": [
+              {
+                "variant_id": "var-4",
+                "review_name": "Paisley Negro / Talla única",
+                "color": {
+                  "code": "negro_beige",
+                  "label_es": "Negro y Beige"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-pattern-5",
+            "name_es": "Estampado Floral Amarillo sobre Negro",
+            "variants": [
+              {
+                "variant_id": "var-5",
+                "review_name": "Floral Amarillo / Talla única",
+                "color": {
+                  "code": "negro_amarillo",
+                  "label_es": "Negro y Amarillo"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-pattern-6",
+            "name_es": "Estampado Elefantes Azul",
+            "variants": [
+              {
+                "variant_id": "var-6",
+                "review_name": "Elefantes Azul / Talla única",
+                "color": {
+                  "code": "azul",
+                  "label_es": "Azul"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-pattern-7",
+            "name_es": "Estampado Mandalas Azul",
+            "variants": [
+              {
+                "variant_id": "var-7",
+                "review_name": "Mandalas Azul / Talla única",
+                "color": {
+                  "code": "azul_blanco",
+                  "label_es": "Azul y Blanco"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-pattern-8",
+            "name_es": "Estampado Floral Calavera Negro",
+            "variants": [
+              {
+                "variant_id": "var-8",
+                "review_name": "Calavera Floral Negro / Talla única",
+                "color": {
+                  "code": "negro_blanco",
+                  "label_es": "Negro y Blanco"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          }
+        ]
+      },
+      "intake_output_available": true,
+      "draft_fields": [
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本提到圆领设计和弹性肩带。",
+          "field_key": "estructura",
+          "label_zh": "结构",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Cuello redondo, tirantes elásticos\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Cuello redondo, tirantes elásticos\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "medium",
+          "evidence": [],
+          "explanation_zh": "文本中同时提到了牛奶丝面料和弹力棉面料，存在冲突。",
+          "field_key": "material_visual",
+          "label_zh": "视觉材质/纹理",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Tejido de fibra de leche / Algodón elástico\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Tejido de fibra de leche / Algodón elástico\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本明确指出尺码为均码。",
+          "field_key": "medidas",
+          "label_zh": "尺寸",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Talla única\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Talla única\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本描述适合居家或夏季外出穿着。",
+          "field_key": "funcion",
+          "label_zh": "功能",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Uso diario, ropa de casa o salida de verano\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Uso diario, ropa de casa o salida de verano\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "medium",
+          "evidence": [],
+          "explanation_zh": "文本中关于材质的描述不一致。",
+          "field_key": "informacion_desconocida",
+          "label_zh": "未知信息",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Material exacto: conflicto entre fibra de leche y algodón elástico\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Material exacto: conflicto entre fibra de leche y algodón elástico\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "基于图像确认的结构特征。",
+          "field_key": "hechos_inmutables",
+          "label_zh": "不可改变事实",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Camiseta sin mangas con tirantes finos, cuello redondo, diversos estampados según variante.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Camiseta sin mangas con tirantes finos, cuello redondo, diversos estampados según variante.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "基于文本和图像的客观描述。",
+          "field_key": "descripcion_factual",
+          "label_zh": "事实描述",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Camiseta de tirantes para mujer con cuello redondo y tirantes elásticos, disponible en talla única y diversos estampados.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Camiseta de tirantes para mujer con cuello redondo y tirantes elásticos, disponible en talla única y diversos estampados.\"}}",
+          "warning_codes": []
+        }
+      ],
+      "intake_errors": []
+    }
+  ],
+  "current_variants": [
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "blanco_negro",
+        "size": "one_size"
+      },
+      "status": "archived"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "multicolor",
+        "size": "one_size"
+      },
+      "status": "archived"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "negro_multicolor",
+        "size": "one_size"
+      },
+      "status": "archived"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "negro_beige",
+        "size": "one_size"
+      },
+      "status": "archived"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "negro_amarillo",
+        "size": "one_size"
+      },
+      "status": "archived"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "azul",
+        "size": "one_size"
+      },
+      "status": "archived"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "azul_blanco",
+        "size": "one_size"
+      },
+      "status": "archived"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "negro_blanco",
+        "size": "one_size"
+      },
+      "status": "archived"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "blanco_negro",
+        "size": "m"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "multicolor",
+        "size": "m"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "negro_multicolor",
+        "size": "m"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "negro_beige",
+        "size": "m"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "negro_amarillo",
+        "size": "m"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "azul",
+        "size": "m"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Estampado Renos Blanco y Negro",
+      "dimensions": {
+        "color": "azul_blanco",
+        "size": "m"
+      },
+      "status": "active"
+    }
+  ],
+  "current_official_schema": {
+    "category_id": "MLC158467",
+    "attributes": [
+      {
+        "attribute_id": "BRAND",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "AY Not Dead",
+          "Abercrombie & Fitch",
+          "Admit One",
+          "Airborn",
+          "Altamont",
+          "Armani",
+          "Ayres",
+          "Aéropostale",
+          "Bolivia",
+          "Brooks",
+          "Brooksfield",
+          "Bross",
+          "Burton",
+          "Converse",
+          "Cultura",
+          "DC",
+          "Daniel Hechter",
+          "Diesel",
+          "Disney",
+          "Dolce & Gabbana",
+          "Ed Hardy",
+          "Emerica",
+          "Fox Head",
+          "GAP",
+          "Garzon García",
+          "Generic",
+          "GoodPeople",
+          "Grisino",
+          "Guess",
+          "Hollister",
+          "Inkpronta",
+          "Inside",
+          "Jazmin Chebar",
+          "John L. Cook",
+          "Kosiuko",
+          "Lacoste",
+          "Lee",
+          "Levi's",
+          "Mistral",
+          "Nike",
+          "No Fear",
+          "Old Navy",
+          "Ona Saez",
+          "Ossira",
+          "Paula Cahen D'Anvers",
+          "Penguin",
+          "Polo Ralph Lauren",
+          "Pony",
+          "Prototype",
+          "Puma",
+          "Quiksilver",
+          "Reebok",
+          "Reef",
+          "Rever Pass",
+          "Rip Curl",
+          "Rusty",
+          "Siamo Fuori",
+          "Sismo",
+          "Soho",
+          "Stone",
+          "Sweet",
+          "Tannery",
+          "Tascani",
+          "Tommy Hilfiger",
+          "Topper",
+          "Tucci",
+          "Under Armour",
+          "Vans",
+          "Wanama",
+          "Wrangler",
+          "X Games",
+          "Zara",
+          "adidas"
+        ],
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "LINE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "MODEL",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "GENDER",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Mujer",
+          "Hombre",
+          "Niñas",
+          "Niños",
+          "Bebés",
+          "Sin género infantil",
+          "Sin género"
+        ],
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "AGE_GROUP",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Adultos",
+          "Niños",
+          "Bebés"
+        ],
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "GARMENT_TYPE",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Remera",
+          "Chomba"
+        ],
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "SALE_FORMAT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Unidad",
+          "Pack"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "COLOR",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Coral claro",
+          "Coral",
+          "Naranja claro",
+          "Naranja oscuro",
+          "Caqui",
+          "Verde lima",
+          "Verde musgo",
+          "Chocolate",
+          "Suela",
+          "Marrón claro",
+          "Marrón oscuro",
+          "Dorado",
+          "Rojo",
+          "Gris",
+          "Rosa",
+          "Turquesa",
+          "Terracota",
+          "Azul marino",
+          "Índigo",
+          "Bordó",
+          "Rosa chicle",
+          "Naranja",
+          "Beige",
+          "Nude",
+          "Marrón",
+          "Amarillo",
+          "Crema",
+          "Ocre",
+          "Dorado oscuro",
+          "Verde",
+          "Verde claro",
+          "Verde oscuro",
+          "Celeste",
+          "Agua",
+          "Azul petróleo",
+          "Azul",
+          "Azul claro",
+          "Azul acero",
+          "Azul oscuro",
+          "Violeta",
+          "Lavanda",
+          "Lila",
+          "Fucsia",
+          "Rosa claro",
+          "Rosa pálido",
+          "Violeta oscuro",
+          "Negro",
+          "Gris oscuro",
+          "Plateado",
+          "Blanco",
+          "Cian"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "PRINT_DESIGN",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Calavera",
+          "Galaxia",
+          "Lobo"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "SIZE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "11",
+          "5",
+          "7",
+          "4",
+          "1",
+          "3",
+          "16",
+          "10",
+          "6",
+          "XXXXXL",
+          "12",
+          "15",
+          "L",
+          "14",
+          "M",
+          "18",
+          "XL",
+          "2",
+          "13",
+          "S",
+          "8",
+          "XXL",
+          "XXXL",
+          "XS",
+          "XXXXG",
+          "9"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "FABRIC_DESIGN",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Lisa",
+          "Estampa localizada",
+          "Personalizado",
+          "Bordado"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "SIZE_GRID_ROW_ID",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "grid_row_id",
+        "allow_custom_value": false,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "UNITS_PER_PACK",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "DETAILED_MODEL",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "MAIN_COLOR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Negro",
+          "Azul",
+          "Rojo",
+          "Violeta",
+          "Marrón",
+          "Verde",
+          "Naranja",
+          "Celeste",
+          "Rosa",
+          "Dorado",
+          "Plateado",
+          "Amarillo",
+          "Gris",
+          "Blanco",
+          "Multicolor",
+          "Beige"
+        ],
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "SIZE_GRID_ID",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "grid_id",
+        "allow_custom_value": false,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_SPORTIVE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "RECOMMENDED_USES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Tenis",
+          "Golf"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "FABRIC_TYPE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Gabardina",
+          "Jean"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "COMPOSITION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Algodón",
+          "Poliéster"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "SLEEVE_TYPE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Corta",
+          "Larga",
+          "3/4",
+          "Strapless",
+          "Sin mangas"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "T_SHIRT_COLLAR_TYPE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Redondo",
+          "Polo",
+          "Escote V",
+          "Botones",
+          "Alto",
+          "Bote"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "WEDGE_SHAPE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Regular",
+          "Classic",
+          "Slim",
+          "Oversized"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_PREGNACY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "MAIN_MATERIAL",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Lentejuelas",
+          "Raso",
+          "Algodón",
+          "Viscolycra",
+          "Microfibra",
+          "Tul",
+          "Lycra",
+          "Bambú",
+          "Seda",
+          "Algodón pima",
+          "Poliéster",
+          "Poliamida",
+          "Lana",
+          "Nailon",
+          "Lino",
+          "Denim",
+          "Piquet",
+          "Viscosa",
+          "Gamuza",
+          "Cirré",
+          "Crepé",
+          "Crochet",
+          "Elastano",
+          "Punto",
+          "Felpa",
+          "Encaje",
+          "Tejido de punto"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "WITH_RECYCLED_MATERIALS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "GTIN",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "EMPTY_GTIN_REASON",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "El producto es una pieza artesanal",
+          "El producto es un kit o un pack",
+          "El producto no tiene código registrado",
+          "Otra razón"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "VERTICAL_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "is_tom_brand",
+          "is_polos",
+          "is_social_brands",
+          "is_beauty_premium",
+          "has_dimensions_images"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "WITH_VIRTUAL_TRY_ON",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IMPORT_DECLARATION_NUMBER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "INVOICE_PRODUCT_NAME",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SAT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_DESCRIPTION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IVA_FOR_RESALE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exento",
+          "0%",
+          "8%",
+          "16%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IEPS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0%",
+          "3%",
+          "6%",
+          "7%",
+          "8%",
+          "9%",
+          "25%",
+          "26.5%",
+          "30%",
+          "30.4%",
+          "50%",
+          "53%",
+          "160%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_LACTANTING_PEOPLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "RELEASE_SEASON",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Primavera/Verano",
+          "Otoño/Invierno"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "RELEASE_YEAR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "WITH_EMBROIDERY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "WITH_POSITIVE_IMPACT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "MPN",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "SIZE_COVERAGE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Limited coverage",
+          "Partial coverage",
+          "Balanced coverage",
+          "Extended coverage"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "FILTRABLE_GENDER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Hombre",
+          "Mujer",
+          "Niñas",
+          "Niños",
+          "Bebés"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "FILTRABLE_SIZE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "3XS",
+          "2XS",
+          "XS",
+          "S",
+          "M",
+          "L",
+          "XL",
+          "2XL",
+          "3XL",
+          "4XL",
+          "5XL",
+          "7XL",
+          "8XL",
+          "9XL",
+          "10XL",
+          "6XL",
+          "1 año",
+          "2 años",
+          "3 años",
+          "4 años",
+          "5 años",
+          "6 años",
+          "7 años",
+          "8 años",
+          "9 años",
+          "10 años",
+          "11 años",
+          "12 años",
+          "13 años",
+          "14 años",
+          "15 años",
+          "16 años",
+          "Prematuro",
+          "0-3 meses",
+          "3-6 meses",
+          "6-9 meses",
+          "9-12 meses",
+          "12-18 meses",
+          "18-24 meses",
+          "24-36 meses"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "ITEM_CONDITION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Nuevo",
+          "Usado"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_TOM_BRAND",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_EMERGING_BRAND",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_HIGHLIGHT_BRAND",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "VALUE_ADDED_TAX",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IMPORT_DUTY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0 %",
+          "1 %",
+          "2.5 %",
+          "4 %",
+          "5 %",
+          "8 %",
+          "9.5 %",
+          "10 %",
+          "14 %",
+          "15 %",
+          "18 %",
+          "19 %",
+          "20 %",
+          "23 %",
+          "25 %",
+          "26 %",
+          "70 %"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_SKU",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAZMAT_TRANSPORTABILITY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exceptuado",
+          "Limitado",
+          "Excedido",
+          "Indeterminado",
+          "Notificado"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_KIT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "DESCRIPTIVE_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_CHEMICAL_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Inflamable",
+          "Aerosol",
+          "Oxidante",
+          "Corrosivo",
+          "Explosivo",
+          "Tóxico o infeccioso"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "FOODS_AND_DRINKS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos",
+          "Para animales"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEDICINES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos con receta médica",
+          "Para humanos sin receta médica",
+          "Para animales con receta médica",
+          "Para animales sin receta médica"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "BATTERIES_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "De litio stand-alone (sueltas o aisladas)",
+          "De litio instaladas",
+          "Para autos (ácido-plomo)"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SHIPMENT_PACKING",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Bolsa",
+          "Caja",
+          "Sobre",
+          "Auto-despachable",
+          "BEX"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "ADDITIONAL_INFO_REQUIRED",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Tiene IMEI",
+          "Tiene número de serie"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "EXCLUDED_PLATFORMS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Android",
+          "iOS",
+          "Desktop",
+          "Mobile"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_SHIPMENT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "LIMITED_MARKETPLACE_VISIBILITY_REASONS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Pharma"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAS_COMPATIBILITIES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "CATALOG_TITLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SEARCH_ENHANCEMENT_FIELDS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Contiene líquido",
+          "Frágil",
+          "Con vencimiento",
+          "Sin vencimiento",
+          "Desinfectante y sanitizante",
+          "Voluminoso",
+          "No volable",
+          "No rotable",
+          "Plegable",
+          "Magnético",
+          "Puede rodar"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_NEW_OFFER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SYI_PYMES_ID",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_FLAMMABLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      }
+    ]
+  },
+  "distinct_saved_contents": [
+    {
+      "plan_number": 1,
+      "snapshot_seq": 1,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Generic",
+          "COMPOSITION": "Algodón",
+          "GARMENT_TYPE": "Remera",
+          "GENDER": "Mujer",
+          "IS_SPORTIVE": "No",
+          "IS_SUITABLE_FOR_PREGNACY": "No",
+          "MAIN_MATERIAL": "Poliéster",
+          "MODEL": "case-07",
+          "SALE_FORMAT": "Unidad",
+          "SLEEVE_TYPE": "Sin mangas",
+          "T_SHIRT_COLLAR_TYPE": "Redondo",
+          "UNITS_PER_PACK": "1",
+          "WEDGE_SHAPE": "Regular",
+          "WITH_RECYCLED_MATERIALS": "No"
+        },
+        "category_id": "MLC158467",
+        "description": "Polera pabilo para mujer con diseño estampado, cuello redondo y tirantes elásticos.\n\nDisponible en talla única y en diversos estampados, según la variante seleccionada.\n\nCaracterísticas:\n\n- Polera para mujer\n- Diseño sin mangas\n- Tirantes tipo pabilo\n- Tirantes elásticos\n- Cuello redondo\n- Diseño estampado\n- Talla única\n- Disponible en diferentes estampados\n\nSelecciona el diseño disponible que prefieras antes de realizar la compra.",
+        "title": "Polera Pabilo Mujer Estampada Sin Mangas Talla Única",
+        "variation_attributes": {
+          "CASE07-SKU01": {
+            "COLOR": "Negro amarillo",
+            "MAIN_COLOR": "Negro",
+            "SIZE": "M"
+          },
+          "CASE07-SKU02": {
+            "COLOR": "Multicolor",
+            "MAIN_COLOR": "Multicolor",
+            "SIZE": "M"
+          },
+          "CASE07-SKU03": {
+            "COLOR": "Blanco negro",
+            "MAIN_COLOR": "Blanco",
+            "SIZE": "M"
+          },
+          "CASE07-SKU04": {
+            "COLOR": "Negro beige",
+            "MAIN_COLOR": "Negro",
+            "SIZE": "M"
+          },
+          "CASE07-SKU05": {
+            "COLOR": "Azul blanco",
+            "MAIN_COLOR": "Azul",
+            "SIZE": "M"
+          },
+          "CASE07-SKU06": {
+            "COLOR": "Negro multicolor",
+            "MAIN_COLOR": "Negro",
+            "SIZE": "M"
+          },
+          "CASE07-SKU07": {
+            "COLOR": "Azul",
+            "MAIN_COLOR": "Azul",
+            "SIZE": "M"
+          }
+        }
+      }
+    }
+  ],
+  "historical_channel_vlm_raw_response": null,
+  "historical_channel_vlm_request": null,
+  "images_included": false
+}

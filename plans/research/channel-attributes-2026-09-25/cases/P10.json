@@ -1,0 +1,1389 @@
+{
+  "case_id": "P10",
+  "provenance": "实际商品脱敏样本；发布快照是用户最终状态，不是渠道VLM原始输出或正确答案。",
+  "name": "Toalla de Playa Microfibra Colo-Colo",
+  "raw_user_text_redacted": "品名：超纤智利科洛科洛足球俱乐部图案沙滩巾\r\n材质： micro fibra\r\n尺码：70CM X 140 CM\r\n目标人群：全年龄段科洛科洛球迷\r\n用途：适合居家，或者夏季外出于泳池，湖边，河边，海边度假使用\r\n[已移除价格、库存或外部链接信息]\n产品描述：Colo-Colo 沙滩巾是您在阳光明媚的日子里追求舒适与时尚的理想之选。\r\n\r\n这款沙滩巾尺寸宽大，长 140 厘米，宽 70 厘米，为您提供充足的空间，让您在沙滩上放松身心，或在畅游大海或泳池后迅速擦干身体。\r\n\r\n它采用 100% 超细纤维制成，轻盈吸水，带来舒适的使用体验，快速擦干肌肤，同时节省空间，方便收纳。\r\n\r\n其优雅实用的设计使其成为您海滩度假的必备单品，让您随时准备好享受阳光。\r\n\r\nColo-Colo 沙滩巾是注重产品品质和性能人士的理想之选。其贴心的设计和对细节的关注，让您在海滩的每一天都更加难忘，与亲朋好友共度美好时光。\r\nLa Toalla de Playa Colo-Colo de  es la elección perfecta para quienes buscan comodidad y estilo en sus días de sol.\r\n\r\nCon unas dimensiones generosas de 140 cm de largo y 70 cm de ancho, esta toalla ofrece un amplio espacio para relajarse en la arena o secarse después de un refrescante baño en el mar o piscina.\r\n\r\nFabricada en 100% microfibra, su material ligero y absorbente garantiza una experiencia placentera, secando rápidamente la piel y ocupando poco espacio en tu bolso.\r\n\r\nSu diseño elegante y funcional la convierte en un accesorio imprescindible para tus escapadas a la playa, asegurando que siempre estés listo para disfrutar del sol.\r\n\r\nLa Toalla de Playa Colo-Colo es ideal para quienes valoran la calidad y el rendimiento en sus productos. Su cuidado diseño y la atención a los detalles hacen que cada día de playa sea aún más especial, permitiéndote disfrutar de momentos inolvidables con amigos y familiares.",
+  "raw_user_text_available": true,
+  "current_product_facts": {
+    "categoria": "Toalla de Playa",
+    "descripcion_factual": "Toalla de playa fabricada en 100% microfibra, con dimensiones de 70x140 cm. Presenta diversos diseños inspirados en el club Colo-Colo, caracterizada por ser ligera y absorbente.",
+    "estructura": "Rectangular",
+    "funcion": "Secado rápido y absorbente para playa, piscina o uso doméstico",
+    "hechos_inmutables": "Forma rectangular, dimensiones 70x140cm, material microfibra, logos y textos de Colo-Colo.",
+    "logo_texto": "Colo-Colo, Carra Blanca, Eterno Campeón, Somos Chile",
+    "material_visual": "100% Microfibra",
+    "medidas": "70 cm x 140 cm"
+  },
+  "intake_runs": [
+    {
+      "model": "google/gemma-4-31b-it",
+      "historical_intake_model_output": {
+        "name_es": "Toalla de Playa Microfibra Colo-Colo",
+        "product_fields": [
+          {
+            "field_key": "categoria",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Toalla de Playa"
+              }
+            },
+            "label_zh": "类别",
+            "explanation_zh": "根据产品名称和描述，这是一个沙滩巾。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "estructura",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Rectangular"
+              }
+            },
+            "label_zh": "结构",
+            "explanation_zh": "图片显示为标准的矩形毛巾形状。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "material_visual",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "100% Microfibra"
+              }
+            },
+            "label_zh": "视觉材质/纹理",
+            "explanation_zh": "文本明确指出材质为100%超细纤维 (micro fibra)。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "medidas",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "70 cm x 140 cm"
+              }
+            },
+            "label_zh": "尺寸",
+            "explanation_zh": "文本明确提供尺寸为 70CM X 140 CM。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "funcion",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Secado rápido y absorbente para playa, piscina o uso doméstico"
+              }
+            },
+            "label_zh": "功能",
+            "explanation_zh": "文本描述其轻盈吸水，适用于海边、泳池或居家使用。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "logo_texto",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Colo-Colo, Carra Blanca, Eterno Campeón, Somos Chile"
+              }
+            },
+            "label_zh": "Logo/文字",
+            "explanation_zh": "图片和文本中多次出现 Colo-Colo 俱乐部名称及相关口号。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "descripcion_factual",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Toalla de playa fabricada en 100% microfibra, con dimensiones de 70x140 cm. Presenta diversos diseños inspirados en el club Colo-Colo, caracterizada por ser ligera y absorbente."
+              }
+            },
+            "label_zh": "事实描述",
+            "explanation_zh": "基于提供的文本和图片进行的客观描述。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "hechos_inmutables",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Forma rectangular, dimensiones 70x140cm, material microfibra, logos y textos de Colo-Colo."
+              }
+            },
+            "label_zh": "不可改变事实",
+            "explanation_zh": "这些是产品定义的核心物理属性。",
+            "confidence": "high"
+          }
+        ],
+        "product_type_candidate": "toalla-playa",
+        "product_type_candidate_label_es": "Toalla de Playa",
+        "product_type_confidence": "high",
+        "product_type_reason": "El producto es explícitamente descrito como una toalla de playa (沙滩巾).",
+        "styles": [
+          {
+            "style_id": "style-black-warrior",
+            "name_es": "Diseño Guerrero Negro",
+            "variants": [
+              {
+                "variant_id": "var-black-warrior",
+                "review_name": "Negro Guerrero / Talla única",
+                "color": {
+                  "code": "negro",
+                  "label_es": "Negro"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-white-classic",
+            "name_es": "Diseño Clásico Blanco",
+            "variants": [
+              {
+                "variant_id": "var-white-classic",
+                "review_name": "Blanco Clásico / Talla única",
+                "color": {
+                  "code": "blanco",
+                  "label_es": "Blanco"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-black-gold-shield",
+            "name_es": "Diseño Escudo Dorado",
+            "variants": [
+              {
+                "variant_id": "var-black-gold",
+                "review_name": "Negro Dorado / Talla única",
+                "color": {
+                  "code": "negro",
+                  "label_es": "Negro"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-black-red-blue",
+            "name_es": "Diseño Somos Chile",
+            "variants": [
+              {
+                "variant_id": "var-black-multicolor",
+                "review_name": "Negro Multicolor / Talla única",
+                "color": {
+                  "code": "negro",
+                  "label_es": "Negro"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          },
+          {
+            "style_id": "style-black-white-sketch",
+            "name_es": "Diseño Boceto Blanco y Negro",
+            "variants": [
+              {
+                "variant_id": "var-black-white-sketch",
+                "review_name": "Negro Blanco / Talla única",
+                "color": {
+                  "code": "negro",
+                  "label_es": "Negro"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          }
+        ]
+      },
+      "intake_output_available": true,
+      "draft_fields": [
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "根据产品名称和描述，这是一个沙滩巾。",
+          "field_key": "categoria",
+          "label_zh": "类别",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Toalla de Playa\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Toalla de Playa\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "图片显示为标准的矩形毛巾形状。",
+          "field_key": "estructura",
+          "label_zh": "结构",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Rectangular\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Rectangular\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本明确指出材质为100%超细纤维 (micro fibra)。",
+          "field_key": "material_visual",
+          "label_zh": "视觉材质/纹理",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"100% Microfibra\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"100% Microfibra\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本明确提供尺寸为 70CM X 140 CM。",
+          "field_key": "medidas",
+          "label_zh": "尺寸",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"70 cm x 140 cm\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"70 cm x 140 cm\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本描述其轻盈吸水，适用于海边、泳池或居家使用。",
+          "field_key": "funcion",
+          "label_zh": "功能",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Secado rápido y absorbente para playa, piscina o uso doméstico\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Secado rápido y absorbente para playa, piscina o uso doméstico\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "图片和文本中多次出现 Colo-Colo 俱乐部名称及相关口号。",
+          "field_key": "logo_texto",
+          "label_zh": "Logo/文字",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Colo-Colo, Carra Blanca, Eterno Campeón, Somos Chile\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Colo-Colo, Carra Blanca, Eterno Campeón, Somos Chile\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "基于提供的文本和图片进行的客观描述。",
+          "field_key": "descripcion_factual",
+          "label_zh": "事实描述",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Toalla de playa fabricada en 100% microfibra, con dimensiones de 70x140 cm. Presenta diversos diseños inspirados en el club Colo-Colo, caracterizada por ser ligera y absorbente.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Toalla de playa fabricada en 100% microfibra, con dimensiones de 70x140 cm. Presenta diversos diseños inspirados en el club Colo-Colo, caracterizada por ser ligera y absorbente.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "这些是产品定义的核心物理属性。",
+          "field_key": "hechos_inmutables",
+          "label_zh": "不可改变事实",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Forma rectangular, dimensiones 70x140cm, material microfibra, logos y textos de Colo-Colo.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Forma rectangular, dimensiones 70x140cm, material microfibra, logos y textos de Colo-Colo.\"}}",
+          "warning_codes": []
+        }
+      ],
+      "intake_errors": []
+    }
+  ],
+  "current_variants": [
+    {
+      "style": "Diseño Guerrero Negro",
+      "dimensions": {
+        "color": "negro",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Clásico Blanco",
+      "dimensions": {
+        "color": "blanco",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Escudo Dorado",
+      "dimensions": {
+        "color": "negro",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Somos Chile",
+      "dimensions": {
+        "color": "negro",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Boceto Blanco y Negro",
+      "dimensions": {
+        "color": "negro",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Escudo Negro y Dorado",
+      "dimensions": {
+        "color": "negro",
+        "size": "one_size"
+      },
+      "status": "active"
+    }
+  ],
+  "current_official_schema": {
+    "category_id": "MLC446854",
+    "attributes": [
+      {
+        "attribute_id": "BRAND",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "LINE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "MODEL",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "TOWEL_TYPE",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Toalla",
+          "Toallon",
+          "Toalla y toallon"
+        ],
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "COLOR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Coral claro",
+          "Coral",
+          "Naranja claro",
+          "Naranja oscuro",
+          "Caqui",
+          "Verde lima",
+          "Verde musgo",
+          "Chocolate",
+          "Suela",
+          "Marrón claro",
+          "Marrón oscuro",
+          "Dorado",
+          "Rojo",
+          "Gris",
+          "Rosa",
+          "Turquesa",
+          "Terracota",
+          "Azul marino",
+          "Índigo",
+          "Bordó",
+          "Rosa chicle",
+          "Naranja",
+          "Beige",
+          "Nude",
+          "Marrón",
+          "Amarillo",
+          "Crema",
+          "Ocre",
+          "Dorado oscuro",
+          "Verde",
+          "Verde claro",
+          "Verde oscuro",
+          "Celeste",
+          "Agua",
+          "Azul petróleo",
+          "Azul",
+          "Azul claro",
+          "Azul acero",
+          "Azul oscuro",
+          "Violeta",
+          "Lavanda",
+          "Lila",
+          "Fucsia",
+          "Rosa claro",
+          "Rosa pálido",
+          "Violeta oscuro",
+          "Negro",
+          "Gris oscuro",
+          "Plateado",
+          "Blanco",
+          "Cian"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "PATTERN_NAME",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Lisa",
+          "Rayas"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "SALE_FORMAT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Unidad",
+          "Pack"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "UNITS_PER_PACK",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "BATH_TOWELS_PER_PACKAGE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "BATH_TOWEL_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "MAIN_COLOR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Negro",
+          "Azul",
+          "Rojo",
+          "Violeta",
+          "Marrón",
+          "Verde",
+          "Naranja",
+          "Celeste",
+          "Rosa",
+          "Dorado",
+          "Plateado",
+          "Amarillo",
+          "Gris",
+          "Blanco",
+          "Multicolor",
+          "Beige"
+        ],
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "UNIT_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "RECOMMENDED_USE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Baño",
+          "Manos",
+          "Playa",
+          "Pelo",
+          "Piso"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "COMPOSITION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Microfibra",
+          "Algodón"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "TOWEL_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "TOWEL_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "WITH_EMBROIDERY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_ASSORTED_SIZES_PACKAGE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "GTIN",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "EMPTY_GTIN_REASON",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "El producto es una pieza artesanal",
+          "El producto es un kit o un pack",
+          "El producto no tiene código registrado",
+          "Otra razón"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "VERTICAL_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "is_tom_brand",
+          "is_polos",
+          "is_social_brands",
+          "is_beauty_premium",
+          "has_dimensions_images"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "BATH_TOWEL_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "AGID",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "IMPORT_DECLARATION_NUMBER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "INVOICE_PRODUCT_NAME",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SAT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_DESCRIPTION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IVA_FOR_RESALE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exento",
+          "0%",
+          "8%",
+          "16%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IEPS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0%",
+          "3%",
+          "6%",
+          "7%",
+          "8%",
+          "9%",
+          "25%",
+          "26.5%",
+          "30%",
+          "30.4%",
+          "50%",
+          "53%",
+          "160%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MPN",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "ITEM_CONDITION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Nuevo",
+          "Usado"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "VALUE_ADDED_TAX",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IMPORT_DUTY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0 %",
+          "1 %",
+          "2.5 %",
+          "4 %",
+          "5 %",
+          "8 %",
+          "9.5 %",
+          "10 %",
+          "14 %",
+          "15 %",
+          "18 %",
+          "19 %",
+          "20 %",
+          "23 %",
+          "25 %",
+          "26 %",
+          "70 %"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_SKU",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAZMAT_TRANSPORTABILITY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exceptuado",
+          "Limitado",
+          "Excedido",
+          "Indeterminado",
+          "Notificado"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_KIT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "DESCRIPTIVE_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_CHEMICAL_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Inflamable",
+          "Aerosol",
+          "Oxidante",
+          "Corrosivo",
+          "Explosivo",
+          "Tóxico o infeccioso"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "FOODS_AND_DRINKS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos",
+          "Para animales"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEDICINES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos con receta médica",
+          "Para humanos sin receta médica",
+          "Para animales con receta médica",
+          "Para animales sin receta médica"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "BATTERIES_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "De litio stand-alone (sueltas o aisladas)",
+          "De litio instaladas",
+          "Para autos (ácido-plomo)"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SHIPMENT_PACKING",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Bolsa",
+          "Caja",
+          "Sobre",
+          "Auto-despachable",
+          "BEX"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "ADDITIONAL_INFO_REQUIRED",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Tiene IMEI",
+          "Tiene número de serie"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "EXCLUDED_PLATFORMS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Android",
+          "iOS",
+          "Desktop",
+          "Mobile"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_SHIPMENT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "LIMITED_MARKETPLACE_VISIBILITY_REASONS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Pharma"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAS_COMPATIBILITIES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "CATALOG_TITLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SEARCH_ENHANCEMENT_FIELDS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Contiene líquido",
+          "Frágil",
+          "Con vencimiento",
+          "Sin vencimiento",
+          "Desinfectante y sanitizante",
+          "Voluminoso",
+          "No volable",
+          "No rotable",
+          "Plegable",
+          "Magnético",
+          "Puede rodar"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_NEW_OFFER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SYI_PYMES_ID",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_FLAMMABLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "WITH_POSITIVE_IMPACT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      }
+    ]
+  },
+  "distinct_saved_contents": [
+    {
+      "plan_number": 1,
+      "snapshot_seq": 1,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BATH_TOWELS_PER_PACKAGE": "1",
+          "BATH_TOWEL_LENGTH": "140 cm",
+          "BATH_TOWEL_WIDTH": "70 cm",
+          "BRAND": "Genérica",
+          "COMPOSITION": "Microfibra",
+          "IS_ASSORTED_SIZES_PACKAGE": "No",
+          "LINE": "Colo-Colo",
+          "MODEL": "case-10",
+          "RECOMMENDED_USE": "Playa",
+          "SALE_FORMAT": "Unidad",
+          "TOWEL_LENGTH": "140 cm",
+          "TOWEL_TYPE": "Toallon",
+          "TOWEL_WIDTH": "70 cm",
+          "UNITS_PER_PACK": "1",
+          "WITH_EMBROIDERY": "No"
+        },
+        "category_id": "MLC446854",
+        "description": "Toalla de playa Colo Colo fabricada en 100% microfibra, ideal para llevar a la playa o piscina.\n\nSus medidas de 140 x 70 cm ofrecen un amplio espacio para descansar sobre la arena o secarse cómodamente después de entrar al mar o la piscina.\n\nLa microfibra es ligera y absorbente, ayudando a secar la piel de forma rápida. Además, su formato liviano ocupa poco espacio al guardarla y facilita su transporte.\n\nCaracterísticas:\n\n- Toalla de playa Colo Colo\n- Material: 100% microfibra\n- Medidas: 140 cm de largo x 70 cm de ancho\n- Material ligero y absorbente\n- Fácil de guardar y transportar\n- Ideal para playa y piscina\n- Diseño inspirado en el equipo de fútbol Colo Colo\n\nUna opción práctica para disfrutar de días de playa o piscina y llevar el estilo de Colo Colo contigo.",
+        "title": "Toalla De Playa Colo Colo Microfibra 70x140 Cm Equipo Futbol",
+        "variation_attributes": {
+          "CASE10-SKU01": {
+            "COLOR": "Negro - Escudo Negro y Dorado",
+            "MAIN_COLOR": "Negro",
+            "PATTERN_NAME": "Lisa"
+          },
+          "CASE10-SKU02": {
+            "COLOR": "Blanco",
+            "MAIN_COLOR": "Blanco",
+            "PATTERN_NAME": "Lisa"
+          },
+          "CASE10-SKU03": {
+            "COLOR": "Negro - Boceto Blanco y Negro",
+            "MAIN_COLOR": "Negro",
+            "PATTERN_NAME": "Lisa"
+          },
+          "CASE10-SKU04": {
+            "COLOR": "Negro - Escudo Dorado",
+            "MAIN_COLOR": "Negro",
+            "PATTERN_NAME": "Lisa"
+          },
+          "CASE10-SKU05": {
+            "COLOR": "Negro - Somos Chile",
+            "MAIN_COLOR": "Negro",
+            "PATTERN_NAME": "Lisa"
+          },
+          "CASE10-SKU06": {
+            "COLOR": "Negro - Guerrero Negro",
+            "MAIN_COLOR": "Negro",
+            "PATTERN_NAME": "Lisa"
+          }
+        }
+      }
+    }
+  ],
+  "historical_channel_vlm_raw_response": null,
+  "historical_channel_vlm_request": null,
+  "images_included": false
+}

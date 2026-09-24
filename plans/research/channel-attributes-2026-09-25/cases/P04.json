@@ -1,0 +1,1356 @@
+{
+  "case_id": "P04",
+  "provenance": "实际商品脱敏样本；发布快照是用户最终状态，不是渠道VLM原始输出或正确答案。",
+  "name": "Sujetador Deportivo para Mujer",
+  "raw_user_text_redacted": "品名：女士运动背心\r\n材质：96% nailon + 4% spandex\r\n尺码：S-M-L-XL\r\n目标人群：中青年女性\r\n用途：适合居家，或者夏季外出穿着\r\n[已移除价格、库存或外部链接信息]\n产品描述这款产品柔软舒适，透气性极佳，吸汗速干，是运动的理想之选。\r\n\r\n----------------------------------------------------------------------------------\r\n\r\n1. 可选尺码：S、M、L、XL、XXL（详情请参考尺码表）\r\n\r\n2. 产品材质：96% 尼龙 + 4% 氨纶\r\n\r\n3. 颜色：白色、黑色、米色、红色、浅紫色\r\n\r\n4. 包装包含：1 件运动内衣\r\n\r\n5. 适用场景：跑步、运动、健身、健美\r\n\r\n----------------------------------------------------------------------------------\r\n\r\n1. [优质面料]：这款运动内衣采用特殊的吸汗透气面料，具有透气、速干和吸湿排汗功能。它能有效快速地排出运动过程中产生的汗水，保持胸部干爽舒适。\r\n\r\n2. [独特设计]：这款运动内衣设计简约美观，采用 3D 镂空网眼图案，无钢圈、无系带，方便穿脱。\r\n\r\n3. [冲击吸收]：\r\n\r\n防止下垂和摩擦损伤。\r\n\r\n4. [易于清洁]：\r\n\r\n可拆卸胸垫，方便清洗。\r\n\r\n5. [舒适]：\r\n\r\n加宽肩带，增加安全性和舒适度。\r\n\r\n\r\n\r\nNombre del producto: Camisola para mujer\r\n\r\nMaterial: Tela de seda de leche (tejido de fibra de leche)\r\n\r\nTalla: Talla única\r\n\r\nPúblico objetivo: Mujeres de mediana edad y jóvenes\r\n\r\nUso: Ideal para estar en casa o en verano\r\n\r\n[已移除价格、库存或外部链接信息]\n\r\nDescripción del producto:Este producto es suave y cómodo, tiene una fuerte permeabilidad al aire, puede absorber el sudor y es muy adecuado para los deportes.\r\n------------------------------------------------------------------------------------\r\n1. Tamaños disponibles: S, M, L, XL, XXL (consulte la tabla de tallas para obtener más detalles)\r\n2. Material del producto: 96% nailon + 4% spandex\r\n3. Color:blanco, negro, beige, rojo, morado claro\r\n4. El paquete incluye: 1 top (sujetador)\r\n5. Adecuado para escenas: correr deportes, fitness y cuerpo.\r\n------------------------------------------------------------------------------------\r\n1. [Tela de alta calidad]: esta ropa interior deportiva está hecha de tela especial que absorbe el sudor y es transpirable, y tiene las características de transpirabilidad, secado rápido y transpiración. Puede disipar con eficacia y rapidez el sudor producido durante el ejercicio, manteniendo el pecho seco y cómodo.\r\n\r\n2. [Diseño único]:\r\nEste sujetador deportivo tiene un diseño simple y hermoso, diseño de malla hueca 3D, sin aros, sin ataduras, fácil de poner y quitar.\r\n\r\n3. [Absorción de impactos]:\r\nEvita la flacidez y las lesiones por fricción.\r\n\r\n4. [Fácil de limpiar]:\r\nAlmohadilla extraíble en el pecho para facilitar la limpieza.\r\n\r\n5. [Cómodo]:\r\nCorreas de hombro ensanchadas para mayor seguridad y comodidad.",
+  "raw_user_text_available": true,
+  "current_product_facts": {
+    "descripcion_factual": "Sujetador deportivo para mujer confeccionado en nailon y spandex, con diseño de malla 3D, tiras anchas y copas extraíbles, optimizado para actividades físicas como running y fitness.",
+    "embalaje_accesorios": "1 sujetador deportivo.",
+    "estructura": "Diseño sin aros ni ataduras, con tiras de hombro ensanchadas, malla hueca 3D y almohadillas extraíbles.",
+    "funcion": "Absorción de impactos, transpirabilidad, secado rápido y absorción de humedad.",
+    "hechos_inmutables": "Estructura sin aros, tiras ensanchadas, composición 96% nailon 4% spandex, colores disponibles: blanco, negro, beige, rojo, morado claro.",
+    "informacion_desconocida": "Medidas exactas de cada talla: faltante.",
+    "material_visual": "96% nailon y 4% spandex; tela transpirable y de secado rápido."
+  },
+  "intake_runs": [
+    {
+      "model": "google/gemma-4-31b-it",
+      "historical_intake_model_output": {
+        "name_es": "Sujetador Deportivo para Mujer",
+        "product_type_candidate": "sports-bra",
+        "product_type_candidate_label_es": "Sujetador Deportivo",
+        "product_type_confidence": "high",
+        "product_type_reason": "El texto describe explícitamente el producto como '运动内衣' (ropa interior deportiva) y 'sujetador deportivo', diseñado para actividades como correr y fitness.",
+        "product_fields": [
+          {
+            "field_key": "estructura",
+            "label_zh": "结构",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Diseño sin aros ni ataduras, con tiras de hombro ensanchadas, malla hueca 3D y almohadillas extraíbles."
+              }
+            },
+            "explanation_zh": "文本提到无钢圈、无系带、加宽肩带、3D镂空网眼图案以及可拆卸胸垫。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "material_visual",
+            "label_zh": "视觉材质/纹理",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "96% nailon y 4% spandex; tela transpirable y de secado rápido."
+              }
+            },
+            "explanation_zh": "文本明确列出材质为96% nailon + 4% spandex，并描述为吸汗透气面料。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "funcion",
+            "label_zh": "功能",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Absorción de impactos, transpirabilidad, secado rápido y absorción de humedad."
+              }
+            },
+            "explanation_zh": "文本提到冲击吸收、透气、速干和吸湿排汗功能。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "embalaje_accesorios",
+            "label_zh": "包装附件",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "1 sujetador deportivo."
+              }
+            },
+            "explanation_zh": "包装包含：1 件运动内衣。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "descripcion_factual",
+            "label_zh": "事实描述",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Sujetador deportivo para mujer confeccionado en nailon y spandex, con diseño de malla 3D, tiras anchas y copas extraíbles, optimizado para actividades físicas como running y fitness."
+              }
+            },
+            "explanation_zh": "基于产品名称、材质、设计特点和适用场景的客观总结。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "informacion_desconocida",
+            "label_zh": "未知信息",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Medidas exactas de cada talla: faltante."
+              }
+            },
+            "explanation_zh": "虽然提供了尺码范围，但没有具体的尺寸测量表。",
+            "confidence": "medium"
+          },
+          {
+            "field_key": "hechos_inmutables",
+            "label_zh": "不可改变事实",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Estructura sin aros, tiras ensanchadas, composición 96% nailon 4% spandex, colores disponibles: blanco, negro, beige, rojo, morado claro."
+              }
+            },
+            "explanation_zh": "这些是产品定义的核心物理属性。",
+            "confidence": "high"
+          }
+        ],
+        "styles": [
+          {
+            "style_id": "style-sport-bra-01",
+            "name_es": "Sujetador Deportivo Malla 3D",
+            "fields": [],
+            "variants": [
+              {
+                "variant_id": "var-black-purple",
+                "review_name": "Negro con detalles morados / S-XXL",
+                "color": {
+                  "code": "negro",
+                  "label_es": "Negro"
+                },
+                "size": {
+                  "code": "S",
+                  "label_es": "S"
+                },
+                "fields": []
+              },
+              {
+                "variant_id": "var-white-black",
+                "review_name": "Blanco con detalles negros / S-XXL",
+                "color": {
+                  "code": "blanco",
+                  "label_es": "Blanco"
+                },
+                "size": {
+                  "code": "S",
+                  "label_es": "S"
+                },
+                "fields": []
+              }
+            ]
+          }
+        ]
+      },
+      "intake_output_available": true,
+      "draft_fields": [
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本提到无钢圈、无系带、加宽肩带、3D镂空网眼图案以及可拆卸胸垫。",
+          "field_key": "estructura",
+          "label_zh": "结构",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Diseño sin aros ni ataduras, con tiras de hombro ensanchadas, malla hueca 3D y almohadillas extraíbles.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Diseño sin aros ni ataduras, con tiras de hombro ensanchadas, malla hueca 3D y almohadillas extraíbles.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本明确列出材质为96% nailon + 4% spandex，并描述为吸汗透气面料。",
+          "field_key": "material_visual",
+          "label_zh": "视觉材质/纹理",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"96% nailon y 4% spandex; tela transpirable y de secado rápido.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"96% nailon y 4% spandex; tela transpirable y de secado rápido.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本提到冲击吸收、透气、速干和吸湿排汗功能。",
+          "field_key": "funcion",
+          "label_zh": "功能",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Absorción de impactos, transpirabilidad, secado rápido y absorción de humedad.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Absorción de impactos, transpirabilidad, secado rápido y absorción de humedad.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "包装包含：1 件运动内衣。",
+          "field_key": "embalaje_accesorios",
+          "label_zh": "包装附件",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"1 sujetador deportivo.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"1 sujetador deportivo.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "基于产品名称、材质、设计特点和适用场景的客观总结。",
+          "field_key": "descripcion_factual",
+          "label_zh": "事实描述",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Sujetador deportivo para mujer confeccionado en nailon y spandex, con diseño de malla 3D, tiras anchas y copas extraíbles, optimizado para actividades físicas como running y fitness.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Sujetador deportivo para mujer confeccionado en nailon y spandex, con diseño de malla 3D, tiras anchas y copas extraíbles, optimizado para actividades físicas como running y fitness.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "medium",
+          "evidence": [],
+          "explanation_zh": "虽然提供了尺码范围，但没有具体的尺寸测量表。",
+          "field_key": "informacion_desconocida",
+          "label_zh": "未知信息",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Medidas exactas de cada talla: faltante.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Medidas exactas de cada talla: faltante.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "这些是产品定义的核心物理属性。",
+          "field_key": "hechos_inmutables",
+          "label_zh": "不可改变事实",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Estructura sin aros, tiras ensanchadas, composición 96% nailon 4% spandex, colores disponibles: blanco, negro, beige, rojo, morado claro.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Estructura sin aros, tiras ensanchadas, composición 96% nailon 4% spandex, colores disponibles: blanco, negro, beige, rojo, morado claro.\"}}",
+          "warning_codes": []
+        }
+      ],
+      "intake_errors": []
+    }
+  ],
+  "current_variants": [
+    {
+      "style": "Sujetador Deportivo Malla 3D",
+      "dimensions": {
+        "color": "negro",
+        "size": "s"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Sujetador Deportivo Malla 3D",
+      "dimensions": {
+        "color": "blanco",
+        "size": "s"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Sujetador Deportivo Malla 3D",
+      "dimensions": {
+        "color": "negro",
+        "size": "m"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Sujetador Deportivo Malla 3D",
+      "dimensions": {
+        "color": "negro",
+        "size": "l"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Sujetador Deportivo Malla 3D",
+      "dimensions": {
+        "color": "negro",
+        "size": "xl"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Sujetador Deportivo Malla 3D",
+      "dimensions": {
+        "color": "negro",
+        "size": "2xl"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Sujetador Deportivo Malla 3D",
+      "dimensions": {
+        "color": "blanco",
+        "size": "m"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Sujetador Deportivo Malla 3D",
+      "dimensions": {
+        "color": "blanco",
+        "size": "l"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Sujetador Deportivo Malla 3D",
+      "dimensions": {
+        "color": "blanco",
+        "size": "xl"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Sujetador Deportivo Malla 3D",
+      "dimensions": {
+        "color": "blanco",
+        "size": "2xl"
+      },
+      "status": "active"
+    }
+  ],
+  "current_official_schema": {
+    "category_id": "MLC417376",
+    "attributes": [
+      {
+        "attribute_id": "BRAND",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "MODEL",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "AGE_GROUP",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Adultos",
+          "Niños",
+          "Bebés"
+        ],
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "COLOR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Coral claro",
+          "Coral",
+          "Naranja claro",
+          "Naranja oscuro",
+          "Caqui",
+          "Verde lima",
+          "Verde musgo",
+          "Chocolate",
+          "Suela",
+          "Marrón claro",
+          "Marrón oscuro",
+          "Dorado",
+          "Rojo",
+          "Gris",
+          "Rosa",
+          "Turquesa",
+          "Terracota",
+          "Azul marino",
+          "Índigo",
+          "Bordó",
+          "Rosa chicle",
+          "Naranja",
+          "Beige",
+          "Nude",
+          "Marrón",
+          "Amarillo",
+          "Crema",
+          "Ocre",
+          "Dorado oscuro",
+          "Verde",
+          "Verde claro",
+          "Verde oscuro",
+          "Celeste",
+          "Agua",
+          "Azul petróleo",
+          "Azul",
+          "Azul claro",
+          "Azul acero",
+          "Azul oscuro",
+          "Violeta",
+          "Lavanda",
+          "Lila",
+          "Fucsia",
+          "Rosa claro",
+          "Rosa pálido",
+          "Violeta oscuro",
+          "Negro",
+          "Gris oscuro",
+          "Plateado",
+          "Blanco",
+          "Cian"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "FABRIC_DESIGN",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Rayas",
+          "Floreado",
+          "Lisa"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "SIZE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "UNITS_PER_PACKAGE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "MAIN_COLOR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Negro",
+          "Azul",
+          "Rojo",
+          "Violeta",
+          "Marrón",
+          "Verde",
+          "Naranja",
+          "Celeste",
+          "Rosa",
+          "Dorado",
+          "Plateado",
+          "Amarillo",
+          "Gris",
+          "Blanco",
+          "Multicolor",
+          "Beige"
+        ],
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "MAIN_MATERIAL",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Algodón",
+          "Lycra"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "COMPOSITION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "GENDER",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Mujer",
+          "Niñas",
+          "Sin género",
+          "Sin género infantil"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "WITH_RECYCLED_MATERIALS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "GTIN",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "EMPTY_GTIN_REASON",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "El producto es una pieza artesanal",
+          "El producto es un kit o un pack",
+          "El producto no tiene código registrado",
+          "Otra razón"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "VERTICAL_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "is_tom_brand",
+          "is_polos",
+          "is_social_brands",
+          "is_beauty_premium",
+          "has_dimensions_images"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IMPORT_DECLARATION_NUMBER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "INVOICE_PRODUCT_NAME",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SAT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_DESCRIPTION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IVA_FOR_RESALE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exento",
+          "0%",
+          "8%",
+          "16%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IEPS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0%",
+          "3%",
+          "6%",
+          "7%",
+          "8%",
+          "9%",
+          "25%",
+          "26.5%",
+          "30%",
+          "30.4%",
+          "50%",
+          "53%",
+          "160%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "BRA_SIZE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "CHEST_CIRCUMFERENCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "WITH_PADDING",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "ITEM_CONDITION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Nuevo",
+          "Usado"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MPN",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "WITH_POSITIVE_IMPACT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "FILTRABLE_GENDER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Hombre",
+          "Mujer",
+          "Niñas",
+          "Niños",
+          "Bebés"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_EMERGING_BRAND",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_TOM_BRAND",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_HIGHLIGHT_BRAND",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "VALUE_ADDED_TAX",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IMPORT_DUTY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0 %",
+          "1 %",
+          "2.5 %",
+          "4 %",
+          "5 %",
+          "8 %",
+          "9.5 %",
+          "10 %",
+          "14 %",
+          "15 %",
+          "18 %",
+          "19 %",
+          "20 %",
+          "23 %",
+          "25 %",
+          "26 %",
+          "70 %"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_SKU",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAZMAT_TRANSPORTABILITY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exceptuado",
+          "Limitado",
+          "Excedido",
+          "Indeterminado",
+          "Notificado"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_KIT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "DESCRIPTIVE_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_CHEMICAL_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Inflamable",
+          "Aerosol",
+          "Oxidante",
+          "Corrosivo",
+          "Explosivo",
+          "Tóxico o infeccioso"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "FOODS_AND_DRINKS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos",
+          "Para animales"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEDICINES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos con receta médica",
+          "Para humanos sin receta médica",
+          "Para animales con receta médica",
+          "Para animales sin receta médica"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "BATTERIES_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "De litio stand-alone (sueltas o aisladas)",
+          "De litio instaladas",
+          "Para autos (ácido-plomo)"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SHIPMENT_PACKING",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Bolsa",
+          "Caja",
+          "Sobre",
+          "Auto-despachable",
+          "BEX"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "ADDITIONAL_INFO_REQUIRED",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Tiene IMEI",
+          "Tiene número de serie"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "EXCLUDED_PLATFORMS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Android",
+          "iOS",
+          "Desktop",
+          "Mobile"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_SHIPMENT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "LIMITED_MARKETPLACE_VISIBILITY_REASONS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Pharma"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAS_COMPATIBILITIES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "CATALOG_TITLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SEARCH_ENHANCEMENT_FIELDS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Contiene líquido",
+          "Frágil",
+          "Con vencimiento",
+          "Sin vencimiento",
+          "Desinfectante y sanitizante",
+          "Voluminoso",
+          "No volable",
+          "No rotable",
+          "Plegable",
+          "Magnético",
+          "Puede rodar"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_NEW_OFFER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SYI_PYMES_ID",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_FLAMMABLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      }
+    ]
+  },
+  "distinct_saved_contents": [
+    {
+      "plan_number": 1,
+      "snapshot_seq": 1,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Genérica",
+          "COMPOSITION": "96% nailon, 4% spandex",
+          "GENDER": "Mujer",
+          "MODEL": "case-04",
+          "UNITS_PER_PACKAGE": "1",
+          "WITH_RECYCLED_MATERIALS": "No"
+        },
+        "category_id": "MLC417376",
+        "description": "Sostén deportivo para mujer confeccionado en 96% nailon y 4% spandex, diseñado para actividades físicas como running y fitness.\n\nCuenta con diseño de malla 3D, tirantes anchos y copas extraíbles, ofreciendo una estructura práctica para el entrenamiento y el uso deportivo.\n\nCaracterísticas:\n\n- Sostén deportivo para mujer\n- Material: 96% nailon y 4% spandex\n- Diseño de malla 3D\n- Tirantes anchos\n- Copas extraíbles\n- Ideal para running y fitness\n- Disponible en diferentes variantes\n\nGuía de tallas:\n\nContorno de pecho de la prenda, medido en plano:\n\n- S: 68–72 cm\n- M: 73–77 cm\n- L: 78–82 cm\n- XL: 83–88 cm\n- 2XL: 89–95 cm\n\nLas medidas indicadas corresponden al contorno total de pecho de la prenda y no al contorno corporal.\n\nRecomendamos comparar estas medidas con una prenda similar que te quede bien antes de elegir la talla.\n\nSelecciona la talla y variante disponibles antes de finalizar la compra.",
+        "title": "Sostén Deportivo Mujer Peto Sujetador Running Fitness",
+        "variation_attributes": {
+          "CASE04-SKU01": {
+            "COLOR": "Blanco",
+            "FABRIC_DESIGN": "Lisa",
+            "MAIN_COLOR": "Blanco",
+            "SIZE": "L"
+          },
+          "CASE04-SKU02": {
+            "COLOR": "Blanco",
+            "FABRIC_DESIGN": "Lisa",
+            "MAIN_COLOR": "Blanco",
+            "SIZE": "XL"
+          },
+          "CASE04-SKU03": {
+            "COLOR": "Blanco",
+            "FABRIC_DESIGN": "Lisa",
+            "MAIN_COLOR": "Blanco",
+            "SIZE": "M"
+          },
+          "CASE04-SKU04": {
+            "COLOR": "Blanco",
+            "FABRIC_DESIGN": "Lisa",
+            "MAIN_COLOR": "Blanco",
+            "SIZE": "2XL"
+          },
+          "CASE04-SKU05": {
+            "COLOR": "Blanco",
+            "FABRIC_DESIGN": "Lisa",
+            "MAIN_COLOR": "Blanco",
+            "SIZE": "S"
+          },
+          "CASE04-SKU06": {
+            "COLOR": "Negro",
+            "FABRIC_DESIGN": "Lisa",
+            "MAIN_COLOR": "Negro",
+            "SIZE": "L"
+          },
+          "CASE04-SKU07": {
+            "COLOR": "Negro",
+            "FABRIC_DESIGN": "Lisa",
+            "MAIN_COLOR": "Negro",
+            "SIZE": "XL"
+          },
+          "CASE04-SKU08": {
+            "COLOR": "Negro",
+            "FABRIC_DESIGN": "Lisa",
+            "MAIN_COLOR": "Negro",
+            "SIZE": "M"
+          },
+          "CASE04-SKU09": {
+            "COLOR": "Negro",
+            "FABRIC_DESIGN": "Lisa",
+            "MAIN_COLOR": "Negro",
+            "SIZE": "2XL"
+          },
+          "CASE04-SKU10": {
+            "COLOR": "Negro",
+            "FABRIC_DESIGN": "Lisa",
+            "MAIN_COLOR": "Negro",
+            "SIZE": "S"
+          }
+        }
+      }
+    }
+  ],
+  "historical_channel_vlm_raw_response": null,
+  "historical_channel_vlm_request": null,
+  "images_included": false
+}

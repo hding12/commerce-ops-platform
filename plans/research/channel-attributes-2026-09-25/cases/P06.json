@@ -1,0 +1,1568 @@
+{
+  "case_id": "P06",
+  "provenance": "实际商品脱敏样本；发布快照是用户最终状态，不是渠道VLM原始输出或正确答案。",
+  "name": "Bóxers de microfibra sin costuras para hombre",
+  "raw_user_text_redacted": null,
+  "raw_user_text_available": false,
+  "current_product_facts": {
+    "descripcion_factual": "Bóxers de microfibra para hombre con diseño de tiro medio y tecnología sin costuras en las piernas. Incluye soporte de compresión y propiedades de secado rápido. Presenta un estampado de balón de fútbol y la palabra 'MEN' en el lateral.",
+    "embalaje_accesorios": "Paquete de 3 unidades.",
+    "estructura": "Tiro medio, construcción sin costuras en las piernas, cintura elástica.",
+    "funcion": "Evacuación de humedad, prevención de fricción, compresión localizada, transpirable y secado rápido.",
+    "hechos_inmutables": "Estructura de bóxer tiro medio, material de poliamida/elastano, estampado de balón de fútbol con texto 'MEN', cintura elástica con patrón geométrico.",
+    "logo_texto": "Gráfico de balón de fútbol y texto 'MEN'.",
+    "material_visual": "93% Poliamida, 7% Elastano (Microfibra).",
+    "medidas": "Cintura: 70 cm – 107 cm; Cadera: 85 cm – 110 cm."
+  },
+  "intake_runs": [
+    {
+      "model": "google/gemma-4-31b-it",
+      "historical_intake_model_output": {
+        "name_es": "Bóxers de microfibra sin costuras para hombre",
+        "product_type_candidate": "boys_briefs",
+        "product_type_candidate_label_es": "boxer niño",
+        "product_type_confidence": "medium",
+        "product_type_reason": "El producto es un bóxer para hombre adulto, pero el catálogo controlado solo ofrece 'boys_briefs' (boxer niño). Se selecciona por similitud de prenda aunque el público sea adulto.",
+        "product_fields": [
+          {
+            "field_key": "estructura",
+            "label_zh": "结构",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Tiro medio, construcción sin costuras en las piernas, cintura elástica."
+              }
+            },
+            "explanation_zh": "描述中提到中腰设计和无缝腿部技术。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "material_visual",
+            "label_zh": "视觉材质/纹理",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "93% Poliamida, 7% Elastano (Microfibra)."
+              }
+            },
+            "explanation_zh": "文本明确列出材质成分。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "medidas",
+            "label_zh": "尺寸",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Cintura: 70 cm – 107 cm; Cadera: 85 cm – 110 cm."
+              }
+            },
+            "explanation_zh": "文本提供了具体的腰围和臀围范围。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "funcion",
+            "label_zh": "功能",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Evacuación de humedad, prevención de fricción, compresión localizada, transpirable y secado rápido."
+              }
+            },
+            "explanation_zh": "描述中强调了吸湿排汗、防止摩擦和压缩支撑功能。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "logo_texto",
+            "label_zh": "Logo/文字",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Gráfico de balón de fútbol y texto 'MEN'."
+              }
+            },
+            "explanation_zh": "图片显示每款产品都有足球图案和'MEN'字样。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "embalaje_accesorios",
+            "label_zh": "包装附件",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Paquete de 3 unidades."
+              }
+            },
+            "explanation_zh": "文本提到'Paquete de 3'和'三件装'。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "descripcion_factual",
+            "label_zh": "事实描述",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Bóxers de microfibra para hombre con diseño de tiro medio y tecnología sin costuras en las piernas. Incluye soporte de compresión y propiedades de secado rápido. Presenta un estampado de balón de fútbol y la palabra 'MEN' en el lateral."
+              }
+            },
+            "explanation_zh": "基于产品描述和图片的客观总结。",
+            "confidence": "high"
+          },
+          {
+            "field_key": "hechos_inmutables",
+            "label_zh": "不可改变事实",
+            "value": {
+              "state": "value",
+              "value": {
+                "locale": "es-CL",
+                "value": "Estructura de bóxer tiro medio, material de poliamida/elastano, estampado de balón de fútbol con texto 'MEN', cintura elástica con patrón geométrico."
+              }
+            },
+            "explanation_zh": "这些是产品外观和结构的核心事实。",
+            "confidence": "high"
+          }
+        ],
+        "styles": [
+          {
+            "style_id": "style-soccer-men",
+            "name_es": "Diseño Deportivo Fútbol MEN",
+            "variants": [
+              {
+                "variant_id": "var-blue",
+                "review_name": "Azul / Talla única",
+                "color": {
+                  "code": "azul",
+                  "label_es": "Azul"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              },
+              {
+                "variant_id": "var-dark-blue",
+                "review_name": "Azul Marino / Talla única",
+                "color": {
+                  "code": "azul_marino",
+                  "label_es": "Azul Marino"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              },
+              {
+                "variant_id": "var-grey",
+                "review_name": "Gris / Talla única",
+                "color": {
+                  "code": "gris",
+                  "label_es": "Gris"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              },
+              {
+                "variant_id": "var-red",
+                "review_name": "Rojo / Talla única",
+                "color": {
+                  "code": "rojo",
+                  "label_es": "Rojo"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              },
+              {
+                "variant_id": "var-black",
+                "review_name": "Negro / Talla única",
+                "color": {
+                  "code": "negro",
+                  "label_es": "Negro"
+                },
+                "size": {
+                  "code": "one_size",
+                  "label_es": "Talla única"
+                },
+                "fields": []
+              }
+            ]
+          }
+        ]
+      },
+      "intake_output_available": true,
+      "draft_fields": [
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "描述中提到中腰设计和无缝腿部技术。",
+          "field_key": "estructura",
+          "label_zh": "结构",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Tiro medio, construcción sin costuras en las piernas, cintura elástica.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Tiro medio, construcción sin costuras en las piernas, cintura elástica.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本明确列出材质成分。",
+          "field_key": "material_visual",
+          "label_zh": "视觉材质/纹理",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"93% Poliamida, 7% Elastano (Microfibra).\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"93% Poliamida, 7% Elastano (Microfibra).\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本提供了具体的腰围和臀围范围。",
+          "field_key": "medidas",
+          "label_zh": "尺寸",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Cintura: 70 cm – 107 cm; Cadera: 85 cm – 110 cm.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Cintura: 70 cm – 107 cm; Cadera: 85 cm – 110 cm.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "描述中强调了吸湿排汗、防止摩擦和压缩支撑功能。",
+          "field_key": "funcion",
+          "label_zh": "功能",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Evacuación de humedad, prevención de fricción, compresión localizada, transpirable y secado rápido.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Evacuación de humedad, prevención de fricción, compresión localizada, transpirable y secado rápido.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "图片显示每款产品都有足球图案和'MEN'字样。",
+          "field_key": "logo_texto",
+          "label_zh": "Logo/文字",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Gráfico de balón de fútbol y texto 'MEN'.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Gráfico de balón de fútbol y texto 'MEN'.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "文本提到'Paquete de 3'和'三件装'。",
+          "field_key": "embalaje_accesorios",
+          "label_zh": "包装附件",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Paquete de 3 unidades.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Paquete de 3 unidades.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "基于产品描述和图片的客观总结。",
+          "field_key": "descripcion_factual",
+          "label_zh": "事实描述",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Bóxers de microfibra para hombre con diseño de tiro medio y tecnología sin costuras en las piernas. Incluye soporte de compresión y propiedades de secado rápido. Presenta un estampado de balón de fútbol y la palabra 'MEN' en el lateral.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Bóxers de microfibra para hombre con diseño de tiro medio y tecnología sin costuras en las piernas. Incluye soporte de compresión y propiedades de secado rápido. Presenta un estampado de balón de fútbol y la palabra 'MEN' en el lateral.\"}}",
+          "warning_codes": []
+        },
+        {
+          "confidence": "high",
+          "evidence": [],
+          "explanation_zh": "这些是产品外观和结构的核心事实。",
+          "field_key": "hechos_inmutables",
+          "label_zh": "不可改变事实",
+          "manually_edited": false,
+          "original_ai_value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Estructura de bóxer tiro medio, material de poliamida/elastano, estampado de balón de fútbol con texto 'MEN', cintura elástica con patrón geométrico.\"}}",
+          "value_json": "{\"state\":\"value\",\"value\":{\"locale\":\"es-CL\",\"value\":\"Estructura de bóxer tiro medio, material de poliamida/elastano, estampado de balón de fútbol con texto 'MEN', cintura elástica con patrón geométrico.\"}}",
+          "warning_codes": []
+        }
+      ],
+      "intake_errors": []
+    }
+  ],
+  "current_variants": [
+    {
+      "style": "Diseño Deportivo Fútbol MEN",
+      "dimensions": {
+        "color": "azul",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Deportivo Fútbol MEN",
+      "dimensions": {
+        "color": "azul_marino",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Deportivo Fútbol MEN",
+      "dimensions": {
+        "color": "gris",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Deportivo Fútbol MEN",
+      "dimensions": {
+        "color": "rojo",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Deportivo Fútbol MEN",
+      "dimensions": {
+        "color": "negro",
+        "size": "one_size"
+      },
+      "status": "active"
+    },
+    {
+      "style": "Diseño Deportivo Fútbol MEN",
+      "dimensions": {},
+      "status": "active"
+    }
+  ],
+  "current_official_schema": {
+    "category_id": "MLC440330",
+    "attributes": [
+      {
+        "attribute_id": "BRAND",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Airborn",
+          "Andrew Christian",
+          "Andros",
+          "Barcode",
+          "Bcnu",
+          "Bonplan",
+          "Calvin Klein",
+          "Candyman",
+          "Cell Bolck 13",
+          "Clever",
+          "Cover Male",
+          "Diesel",
+          "Doreanse",
+          "Dufour",
+          "Emporio Armani",
+          "Ergowear",
+          "Eyelit",
+          "Gregg Homme",
+          "Intymen",
+          "Joe Snyder",
+          "Jor",
+          "Leo",
+          "Manstore",
+          "Olaf Benz",
+          "Ona Saez",
+          "Pikante",
+          "Rounderbum",
+          "SafeTGard",
+          "Silver",
+          "Slip Hombre  Palm",
+          "Stone",
+          "Timoteo",
+          "Tommy Hilfiger",
+          "Turbo",
+          "V-Tops",
+          "Wellington Polo Club",
+          "Wide",
+          "Wildmant",
+          "Zorba"
+        ],
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "MODEL",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "AGE_GROUP",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Adultos",
+          "Niños"
+        ],
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "GENDER",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Hombre",
+          "Niños",
+          "Sin género infantil",
+          "Sin género"
+        ],
+        "hierarchy": "PARENT_PK"
+      },
+      {
+        "attribute_id": "COLOR",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Coral claro",
+          "Coral",
+          "Naranja claro",
+          "Naranja oscuro",
+          "Caqui",
+          "Verde lima",
+          "Verde musgo",
+          "Chocolate",
+          "Suela",
+          "Marrón claro",
+          "Marrón oscuro",
+          "Dorado",
+          "Rojo",
+          "Gris",
+          "Rosa",
+          "Turquesa",
+          "Terracota",
+          "Azul marino",
+          "Índigo",
+          "Bordó",
+          "Rosa chicle",
+          "Naranja",
+          "Beige",
+          "Nude",
+          "Marrón",
+          "Amarillo",
+          "Crema",
+          "Ocre",
+          "Dorado oscuro",
+          "Verde",
+          "Verde claro",
+          "Verde oscuro",
+          "Celeste",
+          "Agua",
+          "Azul petróleo",
+          "Azul",
+          "Azul claro",
+          "Azul acero",
+          "Azul oscuro",
+          "Violeta",
+          "Lavanda",
+          "Lila",
+          "Fucsia",
+          "Rosa claro",
+          "Rosa pálido",
+          "Violeta oscuro",
+          "Negro",
+          "Gris oscuro",
+          "Plateado",
+          "Blanco",
+          "Cian"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "SALE_FORMAT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Unidad",
+          "Pack"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "UNITS_PER_PACK",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "FABRIC_DESIGN",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Animal print",
+          "Liso",
+          "Rayas",
+          "Estampado",
+          "Geométrico",
+          "Camuflado",
+          "Floreado",
+          "Cuadros",
+          "Punteado",
+          "Abstracto"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "SIZE",
+        "required": true,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "XL",
+          "S",
+          "XXL",
+          "L",
+          "M"
+        ],
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "SIZE_GRID_ROW_ID",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "grid_row_id",
+        "allow_custom_value": false,
+        "domain": null,
+        "hierarchy": "CHILD_PK"
+      },
+      {
+        "attribute_id": "MAIN_COLOR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Negro",
+          "Azul",
+          "Rojo",
+          "Violeta",
+          "Marrón",
+          "Verde",
+          "Naranja",
+          "Celeste",
+          "Rosa",
+          "Dorado",
+          "Plateado",
+          "Amarillo",
+          "Gris",
+          "Blanco",
+          "Multicolor",
+          "Beige"
+        ],
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "CHILD_DEPENDENT"
+      },
+      {
+        "attribute_id": "MALE_UNDERWEAR_TYPE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Tanga",
+          "Boxer",
+          "Boxer Briefs",
+          "Slip",
+          "Sunga",
+          "Bikini",
+          "Boxer Largo",
+          "Clásico",
+          "Retro",
+          "Boxer sin costura",
+          "Deportivo",
+          "Con relleno",
+          "Suspensorio"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "COMPOSITION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "MAIN_MATERIAL",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Microfibra",
+          "Encaje",
+          "Viscosa",
+          "Lycra",
+          "Lino",
+          "Bambú",
+          "Modal",
+          "Poliéster",
+          "Algodón",
+          "Satin",
+          "Poliamida",
+          "Nailon",
+          "Elastano"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "SIZE_GRID_ID",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "grid_id",
+        "allow_custom_value": false,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "UNDERPANTS_RISE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": false,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Alto",
+          "Medio",
+          "Bajo"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "GTIN",
+        "required": false,
+        "conditional_required": true,
+        "allow_variations": true,
+        "read_only": false,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "VERTICAL_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "is_tom_brand",
+          "is_polos",
+          "is_social_brands",
+          "is_beauty_premium",
+          "has_dimensions_images"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IMPORT_DECLARATION_NUMBER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "INVOICE_PRODUCT_NAME",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SAT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_KEY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "No existe en el catálogo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEASURE_UNIT_DESCRIPTION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IVA_FOR_RESALE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exento",
+          "0%",
+          "8%",
+          "16%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IEPS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0%",
+          "3%",
+          "6%",
+          "7%",
+          "8%",
+          "9%",
+          "25%",
+          "26.5%",
+          "30%",
+          "30.4%",
+          "50%",
+          "53%",
+          "160%"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "RELEASE_SEASON",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Primavera/Verano",
+          "Otoño/Invierno"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "RELEASE_YEAR",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_WASHING_MACHINE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "MPN",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "PRODUCT_IDENTIFIER"
+      },
+      {
+        "attribute_id": "FILTRABLE_SIZE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "3XS",
+          "2XS",
+          "XS",
+          "S",
+          "M",
+          "L",
+          "XL",
+          "2XL",
+          "3XL",
+          "4XL",
+          "5XL",
+          "6XL",
+          "7XL",
+          "8XL",
+          "9XL",
+          "10XL",
+          "2",
+          "4",
+          "6",
+          "8",
+          "10",
+          "12",
+          "14",
+          "16",
+          "18",
+          "20"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "ITEM_CONDITION",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Nuevo"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "WITH_POSITIVE_IMPACT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "FILTRABLE_GENDER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Hombre",
+          "Niños"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_EMERGING_BRAND",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_TOM_BRAND",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_HIGHLIGHT_BRAND",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "VALUE_ADDED_TAX",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IMPORT_DUTY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "0 %",
+          "1 %",
+          "2.5 %",
+          "4 %",
+          "5 %",
+          "8 %",
+          "9.5 %",
+          "10 %",
+          "14 %",
+          "15 %",
+          "18 %",
+          "19 %",
+          "20 %",
+          "23 %",
+          "25 %",
+          "26 %",
+          "70 %"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_SKU",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": true,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WIDTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_LENGTH",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_HEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SELLER_PACKAGE_WEIGHT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "number_unit",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAZMAT_TRANSPORTABILITY",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Exceptuado",
+          "Limitado",
+          "Excedido",
+          "Indeterminado",
+          "Notificado"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_KIT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "DESCRIPTIVE_TAGS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_CHEMICAL_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Inflamable",
+          "Aerosol",
+          "Oxidante",
+          "Corrosivo",
+          "Explosivo",
+          "Tóxico o infeccioso"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "FOODS_AND_DRINKS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos",
+          "Para animales"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "MEDICINES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Para humanos con receta médica",
+          "Para humanos sin receta médica",
+          "Para animales con receta médica",
+          "Para animales sin receta médica"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "BATTERIES_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "De litio stand-alone (sueltas o aisladas)",
+          "De litio instaladas",
+          "Para autos (ácido-plomo)"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SHIPMENT_PACKING",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Bolsa",
+          "Caja",
+          "Sobre",
+          "Auto-despachable",
+          "BEX"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "ADDITIONAL_INFO_REQUIRED",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Tiene IMEI",
+          "Tiene número de serie"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "EXCLUDED_PLATFORMS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Android",
+          "iOS",
+          "Desktop",
+          "Mobile"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_SUITABLE_FOR_SHIPMENT",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "LIMITED_MARKETPLACE_VISIBILITY_REASONS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": [
+          "Pharma"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "HAS_COMPATIBILITIES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "CATALOG_TITLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SEARCH_ENHANCEMENT_FIELDS",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "PRODUCT_FEATURES",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "list",
+        "allow_custom_value": false,
+        "domain": [
+          "Contiene líquido",
+          "Frágil",
+          "Con vencimiento",
+          "Sin vencimiento",
+          "Desinfectante y sanitizante",
+          "Voluminoso",
+          "No volable",
+          "No rotable",
+          "Plegable",
+          "Magnético",
+          "Puede rodar"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_NEW_OFFER",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "SYI_PYMES_ID",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "ITEM"
+      },
+      {
+        "attribute_id": "IS_FLAMMABLE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "boolean",
+        "allow_custom_value": false,
+        "domain": [
+          "No",
+          "Sí"
+        ],
+        "hierarchy": "FAMILY"
+      },
+      {
+        "attribute_id": "PACKAGE_DATA_SOURCE",
+        "required": false,
+        "conditional_required": false,
+        "allow_variations": false,
+        "read_only": true,
+        "value_type": "string",
+        "allow_custom_value": true,
+        "domain": null,
+        "hierarchy": "FAMILY"
+      }
+    ]
+  },
+  "distinct_saved_contents": [
+    {
+      "plan_number": 1,
+      "snapshot_seq": 1,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Generic",
+          "COMPOSITION": "93% Poliamida, 7% Elastano",
+          "GENDER": "Hombre",
+          "MAIN_MATERIAL": "Microfibra",
+          "MALE_UNDERWEAR_TYPE": "Boxer",
+          "MODEL": "case-06",
+          "SALE_FORMAT": "Pack",
+          "UNDERPANTS_RISE": "Medio",
+          "UNITS_PER_PACK": "3"
+        },
+        "category_id": "MLC440330",
+        "description": "Pack de 3 bóxers de microfibra para hombre, diseñados para brindar comodidad en el uso diario.\n\nSu diseño de tiro medio incorpora terminación sin costuras en las piernas, soporte de compresión y propiedades de secado rápido.\n\nCaracterísticas:\n\n- Pack de 3 unidades\n- Bóxer para hombre\n- Material: microfibra\n- Tiro medio\n- Diseño sin costuras en las piernas\n- Soporte de compresión\n- Secado rápido\n- Estampado gráfico lateral\n\nUna opción práctica para el uso diario gracias a su diseño ajustado, ligero y de secado rápido.",
+        "title": "Pack 3 Bóxer Hombre Microfibra Sin Costuras Secado Rápido",
+        "variation_attributes": {
+          "CASE06-SKU01": {
+            "COLOR": "Azul marino - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Azul",
+            "SIZE": "M"
+          },
+          "CASE06-SKU02": {
+            "COLOR": "Azul - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Azul",
+            "SIZE": "M"
+          },
+          "CASE06-SKU03": {
+            "COLOR": "Gris - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Gris",
+            "SIZE": "M"
+          },
+          "CASE06-SKU04": {
+            "COLOR": "Negro - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Negro",
+            "SIZE": "M"
+          },
+          "CASE06-SKU05": {
+            "COLOR": "Rojo - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Rojo",
+            "SIZE": "M"
+          },
+          "CASE06-SKU06": {
+            "COLOR": "Gris2 - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Gris",
+            "SIZE": "M"
+          }
+        }
+      }
+    },
+    {
+      "plan_number": 1,
+      "snapshot_seq": 4,
+      "status": "draft",
+      "content": {
+        "attributes": {
+          "BRAND": "Generic",
+          "COMPOSITION": "93% Poliamida, 7% Elastano",
+          "GENDER": "Hombre",
+          "MAIN_MATERIAL": "Microfibra",
+          "MALE_UNDERWEAR_TYPE": "Boxer",
+          "MODEL": "case-06",
+          "SALE_FORMAT": "Pack",
+          "UNDERPANTS_RISE": "Medio",
+          "UNITS_PER_PACK": "3"
+        },
+        "category_id": "MLC440330",
+        "description": "Pack de 3 bóxers de microfibra para hombre, diseñados para brindar comodidad en el uso diario.\n\nSu diseño de tiro medio incorpora terminación sin costuras en las piernas, soporte de compresión y propiedades de secado rápido.\n\nCaracterísticas:\n\n- Pack de 3 unidades\n- Bóxer para hombre\n- Material: microfibra\n- Tiro medio\n- Diseño sin costuras en las piernas\n- Soporte de compresión\n- Secado rápido\n- Estampado gráfico lateral\n\nUna opción práctica para el uso diario gracias a su diseño ajustado, ligero y de secado rápido.",
+        "title": "Pack 3 Bóxer Hombre Microfibra Sin Costuras Secado Rápido",
+        "variation_attributes": {
+          "CASE06-SKU01": {
+            "COLOR": "Azul marino - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Azul",
+            "SIZE": "Única"
+          },
+          "CASE06-SKU02": {
+            "COLOR": "Azul - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Azul",
+            "SIZE": "Única"
+          },
+          "CASE06-SKU03": {
+            "COLOR": "Gris - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Gris",
+            "SIZE": "Única"
+          },
+          "CASE06-SKU04": {
+            "COLOR": "Negro - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Negro",
+            "SIZE": "Única"
+          },
+          "CASE06-SKU05": {
+            "COLOR": "Rojo - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Rojo",
+            "SIZE": "Única"
+          },
+          "CASE06-SKU06": {
+            "COLOR": "Gris2 - balón de fútbol",
+            "FABRIC_DESIGN": "Estampado",
+            "MAIN_COLOR": "Gris",
+            "SIZE": "Única"
+          }
+        }
+      }
+    }
+  ],
+  "historical_channel_vlm_raw_response": null,
+  "historical_channel_vlm_request": null,
+  "images_included": false
+}
