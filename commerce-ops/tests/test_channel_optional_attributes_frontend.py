@@ -413,6 +413,47 @@ state.planView={};state.variationDims=['COLOR'];state.loadedCategoryId='';await 
     assert result.returncode == 0, result.stderr
 
 
+def test_size_alias_matching_preserves_rows_and_reports_ambiguity(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'size-alias.mjs'
+    driver.write_text(r'''
+import assert from 'node:assert/strict';
+import {canonicalSizeKey, duplicateColorSkus, matchSizeGridRows} from './channel.mjs';
+for (const value of ['one_size','onesize','one size','unica','única','talla unica','talla única']) assert.equal(canonicalSizeKey(value),'one_size');
+assert.equal(canonicalSizeKey(null),'');
+const selected=[{internal_sku:'SKU-A'},{internal_sku:'SKU-B'},{internal_sku:'SKU-C'}];
+const options=[
+  {internal_sku:'SKU-A',dimensions:{size:'one_size'}},
+  {internal_sku:'SKU-B',dimensions:{size:'M'}},
+  {internal_sku:'SKU-C',dimensions:{size:'M'}},
+];
+const attrs={'SKU-A':{},'SKU-B':{SIZE_GRID_ROW_ID:'grid:9',SIZE:'M'},'SKU-C':{}};
+const sources={};
+const unique={rows:[{size:'Única',row_id:'grid:1'},{size:'M',row_id:'grid:2'}]};
+let result=matchSizeGridRows({grid:unique,selected,options,variationAttributes:attrs,variationAttributeSources:sources});
+assert.deepEqual(result,{matched:2,ambiguous:0});
+assert.deepEqual(attrs['SKU-A'],{SIZE:'Única',SIZE_GRID_ROW_ID:'grid:1'});
+assert.deepEqual(attrs['SKU-B'],{SIZE_GRID_ROW_ID:'grid:9',SIZE:'M'});
+assert.deepEqual(attrs['SKU-C'],{SIZE:'M',SIZE_GRID_ROW_ID:'grid:2'});
+const restored={'SKU-B':{SIZE_GRID_ROW_ID:'grid:2'}};
+result=matchSizeGridRows({grid:unique,selected:[selected[1]],options,variationAttributes:restored,variationAttributeSources:{}});
+assert.deepEqual(result,{matched:0,ambiguous:0});
+assert.deepEqual(restored['SKU-B'],{SIZE_GRID_ROW_ID:'grid:2',SIZE:'M'});
+const ambiguous={rows:[{size:'one_size',row_id:'grid:1'},{size:'Única',row_id:'grid:2'}]};
+const pending={'SKU-A':{}};
+result=matchSizeGridRows({grid:ambiguous,selected:[selected[0]],options,variationAttributes:pending,variationAttributeSources:{}});
+assert.deepEqual(result,{matched:0,ambiguous:1});
+assert.deepEqual(pending,{'SKU-A':{}});
+const duplicate=duplicateColorSkus({A:{COLOR:'Rojo',SIZE:'one_size'},B:{COLOR:'rojo',SIZE:'Única'}},[{internal_sku:'A'},{internal_sku:'B'}]);
+assert.deepEqual([...duplicate].sort(),['A','B']);
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 def test_read_only_attributes_excluded_from_prefill_and_saved_draft(tmp_path):
     node = shutil.which('node')
     if not node:

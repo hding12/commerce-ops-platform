@@ -1,10 +1,11 @@
 /* 商品详情页批量配置尺码：只编排既有只读媒体投影和 configure-sizes 写入口。 */
 import {createSubmissionKey} from "/static/js/structure_editor.js";
-import {groupSizeSources, retirableSizeVariants, automaticSizeRetireVariantIds, explicitAutomaticSizeRetireVariantIds} from "/static/js/size_variant_editor.js?v=size-reconcile-20260922";
+import {canonicalSizeKey, groupSizeSources, hasDuplicateSizeSources, retirableSizeVariants, automaticSizeRetireVariantIds, explicitAutomaticSizeRetireVariantIds} from "/static/js/size_variant_editor.js?v=size-reconcile-20260924";
 
 export const PRODUCT_SIZE_PENDING_PREFIX = "commerce:product-size-variants:";
 const text = value => String(value ?? "").normalize("NFKC").trim();
-const sizeKey = value => text(value).toLocaleLowerCase("es");
+const sizeKey = canonicalSizeKey;
+const colorKey = value => text(value).toLocaleLowerCase("es");
 const dataOf = payload => payload && typeof payload === "object" && payload.data !== undefined ? payload.data : payload;
 
 function dims(value) {
@@ -112,7 +113,8 @@ export function safeRejection(status, reason) {
   ]).has(reason);
 }
 export function parseProductSizes(value) {
-  const sizes = text(value).split(/[\s,，;；、]+/u).filter(Boolean);
+  const sizes = text(value).split(/[,，;；、\n]+/u).map(chunk => chunk.trim()).filter(Boolean)
+    .flatMap(chunk => canonicalSizeKey(chunk) === "one_size" ? [chunk] : chunk.split(/\s+/u).filter(Boolean));
   if (!sizes.length) throw new Error("请填写尺码，例如 S M L XL 2XL。");
   if (sizes.some(size => size.length > 80) || sizes.length > 200) throw new Error("尺码过多或名称过长。");
   if (new Set(sizes.map(sizeKey)).size !== sizes.length) throw new Error("尺码不能重复，请合并重复项。");
@@ -120,6 +122,7 @@ export function parseProductSizes(value) {
 }
 export function sizePreview(options, sources, sizes, retireIds = []) {
   if (!sources.length) throw new Error("请至少选择一组款式与颜色。");
+  if (hasDuplicateSizeSources(sources)) throw new Error("同一款式与颜色已选择多个等价尺码 SKU，请二选一后再继续。");
   if (sources.length * sizes.length > 200) throw new Error("一次最多生成 200 个目标 SKU。");
   const candidates = retirableSizeVariants({sources, existingOptions:options, sizes});
   const eligible = new Set(candidates.map(x => x.variant_id));
@@ -128,7 +131,7 @@ export function sizePreview(options, sources, sizes, retireIds = []) {
   const retired = new Set([...auto, ...optional]).size;
   let reused = 0;
   for (const source of sources) for (const size of sizes) {
-    if (options.some(x => x.style_key === source.style_key && sizeKey(x.dimensions.color) === sizeKey(source.dimensions.color)
+    if (options.some(x => x.style_key === source.style_key && colorKey(x.dimensions.color) === colorKey(source.dimensions.color)
       && sizeKey(x.dimensions.size) === sizeKey(size))) reused++;
   }
   const target = sources.length * sizes.length, created = target - reused;
@@ -173,10 +176,17 @@ export async function initProductSizeEditor() {
       const scope = node("fieldset"), legend = node("legend", "应用到款式与颜色（默认全选）"); scope.append(legend);
       const checks = groups.map(source => {
         const label = node("label"), check = node("input"); check.type = "checkbox"; check.checked = true;
-        label.append(check, ` ${source.style_name || source.style_key} · ${source.dimensions.color || "未设置颜色"}`); scope.append(label, node("br")); return {source,check};
+        const size = text(source.dimensions?.size);
+        const sku = text(source.internal_sku || source.variant_id);
+        label.append(check, ` ${source.style_name || source.style_key} · ${source.dimensions.color || "未设置颜色"}${size ? ` · ${size}` : ""}${sku ? ` · ${sku}` : ""}`); scope.append(label, node("br")); return {source,check};
       });
       const label = node("label", "尺码（逗号、空格或换行分隔）", "structure-field"), input = node("textarea"); input.rows=3; input.maxLength=1600;
-      input.value = (pending?.body.sizes || [...new Set(options.map(x => x.dimensions.size).filter(Boolean))]).join(", "); input.placeholder="S M L XL 2XL";label.append(input);
+      const defaultSizes = [], seenSizes = new Set();
+      for (const option of options) {
+        const value = text(option.dimensions?.size), key = canonicalSizeKey(value);
+        if (value && key && !seenSizes.has(key)) { seenSizes.add(key); defaultSizes.push(value); }
+      }
+      input.value = (pending?.body.sizes || defaultSizes).join(", "); input.placeholder="S M L XL 2XL";label.append(input);
       const heroLabel = node("label", "沿用主图版本", "structure-field"), select = node("select");
       if (heroes.length > 1 && !pending) { const empty = node("option", "请选择主图版本");empty.value="";select.append(empty); }
       for (const hero of heroes) {const option=node("option",hero.version_name);option.value=hero.hero_version_id;select.append(option);}

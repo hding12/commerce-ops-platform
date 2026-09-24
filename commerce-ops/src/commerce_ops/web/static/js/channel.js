@@ -820,6 +820,57 @@ export function sizeGridRowLabel(row) {
   return [row.size, ...measures].join(" · ");
 }
 
+const ONE_SIZE_ALIASES = new Set([
+  "one_size", "onesize", "one size", "unica", "única", "talla unica", "talla única",
+]);
+
+/** Stable size identity for matching; callers retain the original row/display value. */
+export function canonicalSizeKey(value) {
+  if (value == null) return "";
+  const key = String(value).normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("es");
+  return ONE_SIZE_ALIASES.has(key) ? "one_size" : key;
+}
+
+/** Fill only unassigned selected SKUs when exactly one canonical size row matches. */
+export function matchSizeGridRows({grid = null, selected = [], options = [], variationAttributes = {}, variationAttributeSources = {}} = {}) {
+  const rows = Array.isArray(grid?.rows) ? grid.rows : [];
+  const bySku = new Map((Array.isArray(options) ? options : []).map(option => [option.internal_sku, option]));
+  let matched = 0, ambiguous = 0;
+  for (const member of Array.isArray(selected) ? selected : []) {
+    const sku = member?.internal_sku;
+    if (!sku) continue;
+    const attrs = variationAttributes[sku] || {};
+    const existingRowId = typeof attrs.SIZE_GRID_ROW_ID === "string" ? attrs.SIZE_GRID_ROW_ID.trim() : "";
+    if (existingRowId) {
+      const selectedRow = rows.find(row => row?.row_id === existingRowId);
+      if (selectedRow?.size && attrs.SIZE !== selectedRow.size) {
+        attrs.SIZE = selectedRow.size;
+        variationAttributes[sku] = attrs;
+        const sources = variationAttributeSources[sku] || (variationAttributeSources[sku] = {});
+        sources.SIZE = "manual";
+      }
+      continue;
+    }
+    const option = bySku.get(sku);
+    const size = attrs.SIZE || option?.dimensions?.size || option?.dimensions?.SIZE || "";
+    const key = canonicalSizeKey(size);
+    if (!key) continue;
+    const candidates = rows.filter(row => canonicalSizeKey(row?.size) === key);
+    if (candidates.length !== 1) {
+      if (candidates.length > 1) ambiguous++;
+      continue;
+    }
+    const row = candidates[0];
+    attrs.SIZE = row.size;
+    attrs.SIZE_GRID_ROW_ID = row.row_id;
+    variationAttributes[sku] = attrs;
+    const sources = variationAttributeSources[sku] || (variationAttributeSources[sku] = {});
+    sources.SIZE = sources.SIZE_GRID_ROW_ID = "manual";
+    matched++;
+  }
+  return {matched, ambiguous};
+}
+
 export function attributeAllowsCustom(attr) {
   if (!attr || typeof attr !== "object") return false;
   if (typeof attr.allow_custom_value === "boolean") return attr.allow_custom_value;
@@ -1247,7 +1298,7 @@ export function duplicateColorSkus(rows = {}, selected = []) {
     const normalized = value.trim().replace(/\s+/g, " ").toLowerCase();
     const row = rows[item.internal_sku] || {};
     // 同色多尺码是合法的 SKU 组合；只有颜色与尺码都相同才构成重复。
-    const size = String(row.SIZE || row.TALLA || row.SIZE_GRID_ROW_ID || "").trim().toLowerCase();
+    const size = canonicalSizeKey(row.SIZE || row.TALLA || row.SIZE_GRID_ROW_ID || "");
     const key = `${normalized}\u001f${size}`;
     const group = groups.get(key) || []; group.push(item.internal_sku); groups.set(key, group);
   }
@@ -3224,7 +3275,7 @@ async function initPlanPage() {
     const revision = state.targetRevision;
     const previous = Array.isArray(pending?.previous) ? pending.previous : state.selected.slice();
     try {
-      const {openSizeVariantEditor, groupSizeSources} = await import("/static/js/size_variant_editor.js?v=size-reconcile-20260922");
+      const {openSizeVariantEditor, groupSizeSources} = await import("/static/js/size_variant_editor.js?v=size-reconcile-20260924");
       if (!pending && state.targetAccount?.channel === "mercado_libre"
         && (!state.category?.category_id || state.loadedCategoryId !== state.category.category_id)) {
         throw new Error("请先选择类目并加载官方属性，再根据尺码表配置 SKU。");
@@ -3303,13 +3354,11 @@ async function initPlanPage() {
           if (appliedGrid) {
             state.attributes.SIZE_GRID_ID = appliedGrid.grid_id;
             state.attributeSources.SIZE_GRID_ID = "manual";
-            for (const option of options.filter(option => created.has(option.internal_sku))) {
-              const row = appliedGrid.rows.find(row => row.size.normalize("NFKC").trim().toLowerCase() === String(option.dimensions?.size || "").normalize("NFKC").trim().toLowerCase());
-              if (row) {
-                state.variationAttributes[option.internal_sku] = {...state.variationAttributes[option.internal_sku], SIZE:row.size, SIZE_GRID_ROW_ID:row.row_id};
-                state.variationAttributeSources[option.internal_sku] = {...state.variationAttributeSources[option.internal_sku], SIZE:"manual", SIZE_GRID_ROW_ID:"manual"};
-              }
-            }
+            matchSizeGridRows({
+              grid: appliedGrid, selected: state.selected, options,
+              variationAttributes: state.variationAttributes,
+              variationAttributeSources: state.variationAttributeSources,
+            });
           }
           const colorSchema = state.categorySchema.find(attr => attr.attribute_id === "COLOR");
           if (colorSchema && state.variationDims.includes("COLOR")) for (const option of options.filter(option => created.has(option.internal_sku))) {
@@ -4801,14 +4850,13 @@ async function initPlanPage() {
       if (request !== sizeGridRequest || context !== sizeGridContext()) return;
       state.sizeGrids = { context, status: "success", grids: Array.isArray(result.grids) ? result.grids : [], required: result.required === true, error: "" };
       const chart = selectedSizeGrid();
-      if (chart) for (const member of state.selected) {
-        const attrs = state.variationAttributes[member.internal_sku];
-        const row = chart.rows.find(row => row.row_id === attrs?.SIZE_GRID_ROW_ID);
-        if (row?.size) {
-          attrs.SIZE = row.size;
-          const sources = state.variationAttributeSources[member.internal_sku] || (state.variationAttributeSources[member.internal_sku] = {});
-          sources.SIZE = "manual";
-        }
+      if (chart) {
+        matchSizeGridRows({
+          grid: chart, selected: state.selected, options: state.options,
+          variationAttributes: state.variationAttributes,
+          variationAttributeSources: state.variationAttributeSources,
+        });
+        rememberSizeSelection(true);
       }
     } catch (err) {
       if (request !== sizeGridRequest || context !== sizeGridContext()) return;
@@ -4836,6 +4884,15 @@ async function initPlanPage() {
       choices.addEventListener("change", () => {
         state.attributes.SIZE_GRID_ID = choices.value;
         state.attributeSources.SIZE_GRID_ID = "manual";
+        const grid = selectedSizeGrid();
+        if (grid) {
+          matchSizeGridRows({
+            grid, selected: state.selected, options: state.options,
+            variationAttributes: state.variationAttributes,
+            variationAttributeSources: state.variationAttributeSources,
+          });
+          rememberSizeSelection(true);
+        }
         paintCategoryAttributes($("category-attributes"));
       });
       if (state.sizeGrids.grids.length) host.append(choices);
@@ -4911,23 +4968,14 @@ async function initPlanPage() {
     if (chart) {
       const matchStatus = el("span", { role: "status", class: "hint" });
       const match = button("按 SKU 尺码匹配空行", "button-ghost", () => {
-        let matched = 0;
-        for (const member of state.selected) {
-          const option = state.options.find(item => item.internal_sku === member.internal_sku);
-          const attrs = state.variationAttributes[member.internal_sku] || {};
-          if (attrs.SIZE_GRID_ROW_ID) continue;
-          const size = String(attrs.SIZE || option?.dimensions?.size || "").trim().toLocaleLowerCase();
-          if (!size) continue;
-          const rows = chart.rows.filter(row => typeof row.size === "string" && row.size.trim().toLocaleLowerCase() === size);
-          if (rows.length !== 1) continue;
-          attrs.SIZE_GRID_ROW_ID = rows[0].row_id;
-          attrs.SIZE = rows[0].size;
-          state.variationAttributes[member.internal_sku] = attrs;
-          matched++;
-        }
+        const result = matchSizeGridRows({
+          grid: chart, selected: state.selected, options: state.options,
+          variationAttributes: state.variationAttributes,
+          variationAttributeSources: state.variationAttributeSources,
+        });
         paintVariationPanel();
         const notice = $("plan-variation-block").querySelector("[data-grid-match-status]");
-        if (notice) notice.textContent = `已匹配 ${matched} 个空行。请核对尺码与测量值；未匹配的请手动选择。`;
+        if (notice) notice.textContent = `已匹配 ${result.matched} 个空行${result.ambiguous ? `；${result.ambiguous} 个 SKU 存在多个同义尺码行，未自动选择` : ""}。请核对尺码与测量值；未匹配的请手动选择。`;
       });
       matchStatus.setAttribute("data-grid-match-status", "");
       host.append(el("div", { class: "sku-bulk-toolbar" }, [match, matchStatus]));

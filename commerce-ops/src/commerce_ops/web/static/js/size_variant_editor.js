@@ -1,9 +1,20 @@
 /* Target color/size configuration. Product writes are owned by the caller. */
+const ONE_SIZE_ALIASES = new Set([
+  "one_size", "onesize", "one size", "unica", "única", "talla unica", "talla única",
+]);
+
+/** Stable identity for size comparison; keeps the original value for display/payloads. */
+export function canonicalSizeKey(value) {
+  if (value == null) return "";
+  const key = String(value).normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("es");
+  return ONE_SIZE_ALIASES.has(key) ? "one_size" : key;
+}
+
 export function parseSizes(text) {
   const values = String(text || "").split(/[,，;；\n]+/u).map(value => value.normalize("NFKC").trim()).filter(Boolean);
   if (!values.length) throw new Error("请填写至少一个真实尺码，例如 S, M。");
   if (values.some(value => value.length > 80)) throw new Error("单个尺码最多 80 个字符。");
-  const keys = values.map(value => value.toLocaleLowerCase("es"));
+  const keys = values.map(canonicalSizeKey);
   if (new Set(keys).size !== keys.length) throw new Error("尺码不能重复，请合并重复项。");
   return values;
 }
@@ -11,33 +22,58 @@ export function sizesFromGridRows(rows) {
   if (!rows.length) throw new Error("请至少选择一个要销售的尺码。");
   if (rows.some(row => typeof row.size !== "string" || !row.size.trim() || !row.row_id)) throw new Error("尺码表行缺少尺码或行 ID，请修正尺码表后重试。");
   const sizes = rows.map(row => row.size.normalize("NFKC").trim());
-  if (sizes.some(size => size.length > 80) || new Set(sizes.map(size => size.toLocaleLowerCase("es"))).size !== sizes.length
+  if (sizes.some(size => size.length > 80) || new Set(sizes.map(canonicalSizeKey)).size !== sizes.length
     || new Set(rows.map(row => row.row_id)).size !== rows.length) throw new Error("尺码表包含重复或无效的尺码行，请选择唯一的尺码。");
   return sizes;
 }
 export function groupSizeSources(options) {
   const groups = new Map();
   for (const option of options) {
-    const key = JSON.stringify([option.style_key, String(option.dimensions?.color || "").normalize("NFKC").trim().toLocaleLowerCase("es")]);
-    const previous = groups.get(key);
-    if (!previous || (previous.dimensions?.size && !option.dimensions?.size)) groups.set(key, option);
+    const key = JSON.stringify([option.style_key, colorKey(option.dimensions?.color)]);
+    const group = groups.get(key) || [];
+    group.push(option); groups.set(key, group);
   }
-  return [...groups.values()];
+  const out = [];
+  for (const optionsInGroup of groups.values()) {
+    const bySize = new Map();
+    for (const option of optionsInGroup) {
+      const size = canonicalSizeKey(option?.dimensions?.size);
+      const candidates = bySize.get(size) || [];
+      candidates.push(option); bySize.set(size, candidates);
+    }
+    const equivalent = [...bySize.values()].find(candidates => candidates.length > 1);
+    if (equivalent) { out.push(...equivalent); continue; }
+    const unsized = optionsInGroup.filter(option => !canonicalSizeKey(option?.dimensions?.size));
+    out.push(unsized[0] || optionsInGroup[0]);
+  }
+  return out;
 }
-function sizeKey(value) {
-  return String(value || "").normalize("NFKC").trim().toLocaleLowerCase("es");
+const sizeKey = canonicalSizeKey;
+const colorKey = value => String(value ?? "").normalize("NFKC").trim().toLocaleLowerCase("es");
+
+export function hasDuplicateSizeSources(sources = []) {
+  const groups = new Map();
+  for (const source of sources) {
+    const size = canonicalSizeKey(source?.dimensions?.size);
+    if (!size) continue;
+    const key = JSON.stringify([source?.style_key || "", colorKey(source?.dimensions?.color)]);
+    const values = groups.get(key) || new Map();
+    const ids = values.get(size) || []; ids.push(source?.variant_id); values.set(size, ids);
+    groups.set(key, values);
+  }
+  return [...groups.values()].some(values => [...values.values()].some(ids => ids.length > 1));
 }
 /** 活动的旧尺码 SKU；只返回当前选定款式/原色组中不在目标尺码的组合。 */
 export function retirableSizeVariants({sources = [], existingOptions = [], sizes = [], sourceColors = {}} = {}) {
   const targetSizes = new Set(sizes.map(sizeKey));
   const sourceGroups = new Set(sources.map(source => JSON.stringify([
-    source.style_key || "", sizeKey(source.dimensions?.color),
+    source.style_key || "", colorKey(source.dimensions?.color),
   ])));
   const out = [], seen = new Set();
   for (const option of existingOptions) {
     if (!option?.variant_id || seen.has(option.variant_id)) continue;
     const size = option.dimensions?.size;
-    const group = JSON.stringify([option.style_key || "", sizeKey(option.dimensions?.color)]);
+    const group = JSON.stringify([option.style_key || "", colorKey(option.dimensions?.color)]);
     if (!sourceGroups.has(group) || !size || targetSizes.has(sizeKey(size))) continue;
     seen.add(option.variant_id); out.push(option);
   }
@@ -75,13 +111,18 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
   const title = node("h2", "配置颜色与尺码组合"); title.id = "size-variant-title";
   const intro = node("p", `已选择 ${sources.length} 组款式与颜色。已有尺码组合直接复用，只创建缺少的组合，并沿用图片。`, "muted");
   const label = node("label", "尺码（以逗号或换行分隔）");
-  const input = node("textarea"); input.rows = 2; input.placeholder = "例如：S, M"; input.maxLength = 1600; input.value = initialSizes.join(", "); input.disabled = resumePending; label.append(input);
+  const seenInitialSizes = new Set(), displayInitialSizes = [];
+  for (const value of initialSizes) {
+    const key = canonicalSizeKey(value);
+    if (key && !seenInitialSizes.has(key)) { seenInitialSizes.add(key); displayInitialSizes.push(value); }
+  }
+  const input = node("textarea"); input.rows = 2; input.placeholder = "例如：S, M"; input.maxLength = 1600; input.value = displayInitialSizes.join(", "); input.disabled = resumePending; label.append(input);
   const gridFields = node("fieldset", null, "size-grid-choices"), gridInputs = [];
   if (sizeGrid) {
     gridFields.append(node("legend", `尺码表：${sizeGrid.name || sizeGrid.grid_id}`));
     for (const row of sizeGrid.rows || []) {
       const choice = node("label"), check = node("input");
-      check.type = "checkbox"; check.checked = !resumePending || initialSizes.includes(row.size);
+      check.type = "checkbox"; check.checked = !resumePending || new Set(initialSizes.map(canonicalSizeKey)).has(canonicalSizeKey(row.size));
       check.disabled = resumePending; check.value = row.row_id;
       choice.append(check, document.createTextNode(` ${row.size} · ${row.row_id}`));
       gridFields.append(choice); gridInputs.push({check, row});
@@ -158,6 +199,7 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
   function render() {
     error.textContent = ""; preview.replaceChildren();
     try {
+      if (hasDuplicateSizeSources(sources)) throw new Error("同一款式与颜色已选择多个等价尺码 SKU，请回到 SKU 列表二选一后重试。");
       const sourceColors = colors();
       const sizes = sizesValue(), count = sources.length * sizes.length;
       if (!sources.length || count > 200) throw new Error("一次最多配置 200 个 SKU，请减少颜色或尺码。");
@@ -169,8 +211,8 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
       for (const source of sources) for (const size of sizes) {
         const color = sourceColors[source.variant_id] || source.dimensions?.color || "";
         if (existingOptions.some(option => option.style_key === source.style_key
-          && String(option.dimensions?.color || "").toLowerCase() === color.toLowerCase()
-          && String(option.dimensions?.size || "").toLowerCase() === size.toLowerCase())) reused++;
+          && colorKey(option.dimensions?.color) === colorKey(color)
+          && canonicalSizeKey(option.dimensions?.size) === canonicalSizeKey(size))) reused++;
       }
       const created = count - reused;
       const optionalRetireIds = selectedOptionalRetireIds(retireCandidates);
