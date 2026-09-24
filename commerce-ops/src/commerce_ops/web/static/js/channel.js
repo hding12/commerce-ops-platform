@@ -3311,6 +3311,7 @@ async function initPlanPage() {
               retirement_blocked:"旧 SKU 仍有库存、分配或渠道关联，请先处理这些记录再配置尺码。",
               variant_in_use:"旧 SKU 仍有库存或渠道关联，不能直接归档。",
               duplicate_identity:"这些款式、颜色和尺码已有 SKU，请选择已有组合或填写其它尺码。",
+              ambiguous_identity:"目标尺码组合已有多个同义 SKU，请回到 SKU 列表明确选择要复用的已有 SKU。",
               duplicate_variant_name:"生成的变体名称已存在，请检查来源变体和尺码。",
               hero_coverage_missing:"所选主图版本没有覆盖来源变体，请先补齐对应主图。",
               detail_media_missing:"来源变体缺少详情图，请先补充详情图后再添加尺码。",

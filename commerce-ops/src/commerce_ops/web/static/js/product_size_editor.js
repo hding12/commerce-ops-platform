@@ -71,6 +71,7 @@ function apiError(payload, fallback) {
     channel_submission_active:"旧 SKU 仍有未完成的渠道提交，请先完成对账。",
     archived_identity:"目标尺码组合已有历史 SKU，请先核对历史记录，不能重复创建。",
     duplicate_identity:"这些款式、颜色和尺码已有 SKU，请刷新商品资料后重新选择。",
+    ambiguous_identity:"目标尺码组合已有多个同义 SKU，请回到 SKU 列表明确选择要复用的已有 SKU。",
     hero_coverage_missing:"所选主图版本没有覆盖来源变体，请选择其它 READY 主图或先补齐主图。",
     detail_media_missing:"来源变体缺少详情图，请先补充详情图后再添加尺码。",
     hero_coverage_incomplete:"尺码 SKU 已保存，主图尚未准备完成。请重试继续同一次操作。",
@@ -107,7 +108,7 @@ function node(tag, value, cls) { const item = document.createElement(tag); if (v
 export function safeRejection(status, reason) {
   return status >= 400 && status < 500 && new Set([
     "inventory_not_zero", "channel_allocation_active", "channel_listing_active", "channel_plan_active",
-    "channel_submission_active", "archived_identity", "duplicate_identity", "duplicate_variant_name",
+    "channel_submission_active", "archived_identity", "duplicate_identity", "ambiguous_identity", "duplicate_variant_name",
     "hero_coverage_missing", "detail_media_missing", "revision_chain_mismatch", "revision_conflict",
     "variant_missing", "variant_inactive", "maintenance_read_only", "too_many", "invalid_value",
   ]).has(reason);

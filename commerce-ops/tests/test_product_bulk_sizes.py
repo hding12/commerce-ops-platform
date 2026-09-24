@@ -13,12 +13,13 @@ def test_bulk_sizes_behavior():
     static=ROOT/'src/commerce_ops/web/static/js'
     def module(s):return 'data:text/javascript;base64,'+base64.b64encode(s.encode()).decode()
     source=(static/'product_size_editor.js').read_text()
-    for name,version in [('structure_editor.js',''),('size_variant_editor.js','?v=size-reconcile-20260922')]:
+    for name,version in [('structure_editor.js',''),('size_variant_editor.js','?v=size-reconcile-20260924')]:
         source=source.replace('/static/js/'+name+version,module((static/name).read_text()))
     js='''
 import assert from 'node:assert/strict';
 const {parseProductSizes,normalizeSizeWorkspace,normalizeSizeHeroes,sizePreview,safeRejection,validateSizeResult}=await import(MODULE);
 assert.deepEqual(parseProductSizes('S M，L、XL\\n2XL'),['S','M','L','XL','2XL']);
+assert.deepEqual(parseProductSizes('Talla única'),['Talla única']);
 assert.deepEqual(parseProductSizes('S-M L-XL'),['S-M','L-XL']);
 for(const s of ['', 'M m','Ｍ M'])assert.throws(()=>parseProductSizes(s));
 const raw={product_key:'demo',revision_id:'r1',styles:[{style_id:'a',style_key:'A',status:'active',variants:[
@@ -30,6 +31,10 @@ assert.equal(normalizeSizeWorkspace(raw,'wrong'),null);
 const sizes=parseProductSizes('S M L XL 2XL'),p=sizePreview(w.options,w.options,sizes);
 assert.deepEqual([p.target,p.reused,p.created,p.retired,p.final],[10,2,8,0,10]);
 const one=sizePreview(w.options,[w.options[0]],sizes);assert.deepEqual([one.target,one.created,one.final],[5,4,6]);
+const crossColor={...w.options[0],dimensions:{...w.options[0].dimensions,color:'azul',size:'s'}};
+assert.equal(sizePreview(w.options,[crossColor],['S']).reused,0);
+const sameAlias=[{...w.options[0],variant_id:'one-a',dimensions:{...w.options[0].dimensions,size:'one_size'}},{...w.options[0],variant_id:'one-b',dimensions:{...w.options[0].dimensions,size:'Única'}}];
+assert.throws(()=>sizePreview(w.options,sameAlias,['one_size']),/二选一/);
 const populated=w.options.flatMap(v=>sizes.map(s=>({...v,variant_id:v.variant_id+s,dimensions:{...v.dimensions,size:s}})));
 const again=sizePreview(populated,[populated[0],populated[5]],sizes);assert.equal(again.created,0);assert.equal(again.final,10);
 const more=[...w.options,{...w.options[0],variant_id:'other-style',style_key:'B'}];
@@ -39,7 +44,7 @@ assert.equal(sizePreview(w.options,w.options,['M'],['black-s','white-s']).retire
 assert.throws(()=>sizePreview(w.options,[],sizes));
 assert.throws(()=>sizePreview(w.options,w.options,Array.from({length:101},(_,i)=>String(i))));
 for(const [status,reason] of [[503,'inventory_not_zero'],[200,'revision_conflict'],[409,'pending_recovery_required'],[409,'hero_coverage_incomplete'],[400,'unknown']])assert.equal(safeRejection(status,reason),false);
-assert.equal(safeRejection(409,'inventory_not_zero'),true);assert.equal(safeRejection(409,'revision_conflict'),true);
+assert.equal(safeRejection(409,'inventory_not_zero'),true);assert.equal(safeRejection(409,'revision_conflict'),true);assert.equal(safeRejection(409,'ambiguous_identity'),true);
 assert.deepEqual(normalizeSizeHeroes([{product_key:'demo',status:'draft',hero_version_id:'x'}],'demo'),[]);
 for(const bad of [{},{assignments:[]},{assignments:[{}],revision_id:'r'}])assert.throws(()=>validateSizeResult(bad));
 '''.replace('MODULE',repr(module(source)))

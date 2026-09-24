@@ -418,11 +418,15 @@ def test_size_alias_matching_preserves_rows_and_reports_ambiguity(tmp_path):
     if not node:
         pytest.skip('node unavailable')
     (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    size_js = Path(__file__).parents[1] / 'src/commerce_ops/web/static/js/size_variant_editor.js'
+    (tmp_path / 'size_variant_editor.js').write_bytes(size_js.read_bytes())
     driver = tmp_path / 'size-alias.mjs'
     driver.write_text(r'''
 import assert from 'node:assert/strict';
 import {canonicalSizeKey, duplicateColorSkus, matchSizeGridRows} from './channel.mjs';
+import {canonicalSizeKey as sharedCanonicalSizeKey} from './size_variant_editor.js';
 for (const value of ['one_size','onesize','one size','unica','única','talla unica','talla única']) assert.equal(canonicalSizeKey(value),'one_size');
+for (const value of ['one_size','onesize','one size','unica','única','talla unica','talla única','未知']) assert.equal(canonicalSizeKey(value),sharedCanonicalSizeKey(value));
 assert.equal(canonicalSizeKey(null),'');
 const selected=[{internal_sku:'SKU-A'},{internal_sku:'SKU-B'},{internal_sku:'SKU-C'}];
 const options=[
