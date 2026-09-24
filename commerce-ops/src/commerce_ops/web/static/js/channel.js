@@ -4974,6 +4974,7 @@ async function initPlanPage() {
           variationAttributeSources: state.variationAttributeSources,
         });
         rememberSizeSelection(true);
+        paintMembersTable();
       }
     } catch (err) {
       if (request !== sizeGridRequest || context !== sizeGridContext()) return;
@@ -4996,11 +4997,15 @@ async function initPlanPage() {
   }
 
   function clearResolvedSchemaSizeNotice() {
-    if (!noticeNode?.textContent?.startsWith("官方属性 Schema 已更新：")) return;
+    if (noticeNode?.textContent !== "官方属性 Schema 已更新：SIZE 不再适用的每 SKU 变体值已清除（不自动代填），请重新填写。") return;
     const gridId = typeof state.attributes.SIZE_GRID_ID === "string"
       ? state.attributes.SIZE_GRID_ID.trim() : "";
     if (!gridId || !selectedSizeGrid()) return;
-    if (sizeGridRowProblemSkus(gridId, state.variationAttributes, state.selected).length === 0) {
+    const chart = selectedSizeGrid();
+    if (state.selected.length && state.selected.every(member => {
+      const attrs = state.variationAttributes[member.internal_sku] || {};
+      return chart.rows.some(row => row.row_id === attrs.SIZE_GRID_ROW_ID && row.size === attrs.SIZE);
+    })) {
       setNotice("");
     }
   }
@@ -5032,6 +5037,7 @@ async function initPlanPage() {
             variationAttributeSources: state.variationAttributeSources,
           });
           rememberSizeSelection(true);
+          paintMembersTable();
         }
         paintCategoryAttributes($("category-attributes"));
       });
@@ -5058,6 +5064,7 @@ async function initPlanPage() {
                   variationAttributeSources: state.variationAttributeSources,
                 });
                 rememberSizeSelection(true);
+                paintMembersTable();
                 paintCategoryAttributes($("category-attributes"));
               }));
             }

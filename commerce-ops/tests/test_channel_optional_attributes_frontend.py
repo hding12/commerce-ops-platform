@@ -588,7 +588,7 @@ const sizeSelectionKey=()=> 'size-selection';
 const $=()=>({}); const paintCategoryAttributes=()=>{painted++};
 const apiFetch=async url=>{requests++;assert.match(url,/grid_id=grid-1/);return {data:{required:true,grids:[{grid_id:'grid-1',name:'official',rows:[{row_id:'grid-1:1',size:'Única'}]}]}}};
 const requireObject=x=>x.data; const isOpaqueToken=x=>typeof x==='string'&&x.length>0;
-const sizeGridRowIssue=()=>''; const rememberSizeSelection=()=>{};
+const sizeGridRowIssue=()=>''; const rememberSizeSelection=()=>{}; globalThis.paintMembersTable=()=>{};
 const run=new Function('state','sessionStorage','sizeSelectionKey','isOpaqueToken','sizeGridRowIssue','rememberSizeSelection','matchSizeGridRows','sizeGridRequest','$','paintCategoryAttributes','apiFetch','requireObject',restore+gridFns+';return {restoreSizeSelection,restoreExplicitSizeGrid};');
 const {restoreSizeSelection,restoreExplicitSizeGrid}=run(state,sessionStorage,sizeSelectionKey,isOpaqueToken,sizeGridRowIssue,rememberSizeSelection,matchSizeGridRows,sizeGridRequest,$,paintCategoryAttributes,apiFetch,requireObject);
 assert.equal(restoreSizeSelection({revision_id:'rev'}),true);
@@ -627,3 +627,24 @@ assert.equal(syncs,1);assert.equal(paints,1);assert.equal(focuses,1);assert.equa
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_grid_restore_only_clears_resolved_size_notice(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    fn = source[source.index('  function clearResolvedSchemaSizeNotice('):source.index('  function renderSizeGridBlock(')]
+    driver = tmp_path / 'size-notice.cjs'
+    driver.write_text(r'''const assert=require('node:assert/strict');
+const state={attributes:{SIZE_GRID_ID:'g'},selected:[{internal_sku:'A'}],variationAttributes:{A:{SIZE_GRID_ROW_ID:'g:1',SIZE:'Única'}}};
+const noticeNode={textContent:''};const selectedSizeGrid=()=>({rows:[{row_id:'g:1',size:'Única'}]});
+const setNotice=value=>{noticeNode.textContent=value;};
+''' + fn + r'''
+const message=keys=>`官方属性 Schema 已更新：${keys} 不再适用的每 SKU 变体值已清除（不自动代填），请重新填写。`;
+noticeNode.textContent=message('COLOR、SIZE');clearResolvedSchemaSizeNotice();assert.equal(noticeNode.textContent,message('COLOR、SIZE'));
+noticeNode.textContent=message('SIZE');state.variationAttributes.A.SIZE='';clearResolvedSchemaSizeNotice();assert.equal(noticeNode.textContent,message('SIZE'));
+state.variationAttributes.A.SIZE='Única';clearResolvedSchemaSizeNotice();assert.equal(noticeNode.textContent,'');
+''')
+    result=subprocess.run([node,str(driver)],capture_output=True,text=True,timeout=30)
+    assert result.returncode==0,result.stderr
