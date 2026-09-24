@@ -183,6 +183,21 @@ out.value = {
   modelPerSku: m.attributePrefillValue(model, { mode: "one_listing_per_sku", facts: {}, productKey: "prod-1" }),
 };
 
+out.brandRules = [
+  [{domain: ["Generic", "Genérica"], allow_custom_value: false}, {}, "Genérica"],
+  [{domain: ["Generic", "Acme"], allow_custom_value: false}, {}, "Generic"],
+  [{domain: ["GENÉRICO"], allow_custom_value: false}, {}, "GENÉRICO"],
+  [{domain: ["Acme"], allow_custom_value: true}, {}, "Genérica"],
+  [{domain: ["Acme"], allow_custom_value: false}, {}, ""],
+  [{domain: ["Generic Athletics"], allow_custom_value: false}, {}, ""],
+  [{domain: ["Acme"], allow_custom_value: true}, {marca: "Otra"}, "Otra"],
+  [{domain: ["Generic"], allow_custom_value: true}, {marca: "Otra"}, "Otra"],
+  [{domain: ["Genérica"], allow_custom_value: false}, {marca: "Generic"}, "Genérica"],
+].map(([attr, facts, expected]) => ({
+  actual: m.attributePrefillValue({attribute_id: "BRAND", ...attr}, {facts}).value,
+  expected,
+}));
+
 // ---- 预填整体：人工值保护 / 自动重算 / 变体维度跳过 / 换类目丢弃 ----
 const base = m.prefillChannelAttributes({
   schema, existing: {}, auto: [], mode: "one_listing_with_variations", facts: {}, productKey: "prod-1",
@@ -526,3 +541,8 @@ def test_channel_css_prefill_layout_classes() -> None:
                    "effective-model"):
         assert needle in css, needle
     assert "http" not in css
+
+
+def test_brand_official_aliases_and_custom_fallback(facts: dict[str, Any]) -> None:
+    for case in facts["brandRules"]:
+        assert case["actual"] == case["expected"], case

@@ -1180,18 +1180,18 @@ export function attributePrefillValue(attr, { mode, facts, productKey } = {}) {
   const fact = productFactValue(facts, semantic);
   const official = (value) => matchDomainValue(domain, value);
   if (semantic === "brand") {
-    if (fact) {
-      if (domain.length === 0) return { value: fact, source: "product", auto: true };
-      const hit = official(fact);
-      return hit ? { value: hit, source: "product", auto: true }
-        : { value: "", source: "missing", auto: true };
+    // Generic aliases describe the fallback, not a distinct manufacturer.
+    const genericAliases = [DEFAULT_BRAND_TEXT, "Generic", "Genérico"];
+    const genericFact = genericAliases.some((value) => normalizeFactToken(value) === normalizeFactToken(fact));
+    const explicitFact = fact && !genericFact;
+    const hit = explicitFact ? official(fact)
+      : genericAliases.map(official).find(Boolean);
+    if (hit) return { value: hit, source: explicitFact ? "product" : "default_brand", auto: true };
+    if (domain.length === 0 || attributeAllowsCustom(attr)) {
+      return { value: explicitFact ? fact : DEFAULT_BRAND_TEXT,
+        source: explicitFact ? "product" : "default_brand", auto: true };
     }
-    if (domain.length === 0) {
-      return { value: DEFAULT_BRAND_TEXT, source: "default_brand", auto: true };
-    }
-    const hit = official(DEFAULT_BRAND_TEXT);
-    return hit ? { value: hit, source: "default_brand", auto: true }
-      : { value: "", source: "missing", auto: true };
+    return { value: "", source: "missing", auto: true };
   }
   if (semantic === "model") {
     if (fact) {
@@ -1225,7 +1225,7 @@ export function attributePrefillValue(attr, { mode, facts, productKey } = {}) {
  * - 不在 ``auto`` 中、但 ``existing`` 里存在的值视为人工值（含手动清空）或服务端
  *   已存草稿值，**原样保留**，绝不被重新映射覆盖；
  * - 新 Schema 之外的旧属性一律丢弃（换类目后非法残留不保留）；
- * - 缺省品牌 Genérica 按官方值域重音不敏感匹配；未知事实留空（“待补充”）。
+ * - 缺省品牌优先匹配官方通用品牌别名，允许自定义时回退 Genérica；未知事实留空（“待补充”）。
  *
  * 返回 ``{values, sources, auto}``：``sources`` 为来源 token，``auto`` 为本次自动
  * 预填的属性 id 列表（下一次预填可重算，人工值不在其中）。
