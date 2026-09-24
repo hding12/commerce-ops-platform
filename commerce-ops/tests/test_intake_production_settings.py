@@ -69,7 +69,7 @@ def test_code_controlled_constants_frozen() -> None:
     assert s.INTAKE_PROFILE_KEY == "intake_production_v1"
     assert s.INTAKE_PROVIDER_KIND == "openai_compatible"
     assert s.INTAKE_CAPABILITIES == ("text", "vision")
-    assert s.INTAKE_PROMPT_VERSION == "v1"
+    assert s.INTAKE_PROMPT_VERSION == "v2"
     assert s.INTAKE_SCHEMA_VERSION == "v1"
     assert s.INTAKE_TIMEOUT_SECONDS == 60.0
     # env 键集只含三项引用值：不允许 env 注入 prompt 或 secret
@@ -149,6 +149,12 @@ def test_controlled_prompt_language_and_prohibitions() -> None:
     assert "detail_media_ids" in prompt
     assert "unused_media_ids" in prompt
     assert "Está prohibido omitir un media_id" in prompt
+    assert "Opaque media_id=ID" in prompt
+    assert "64 dígitos hexadecimales minúsculos" in prompt
+    assert "cada ID de context.media[].media_id" in prompt
+    assert "un Hero por Variant" in prompt
+    assert "solo cuando sea claramente ajena" in prompt
+    assert "tonos claramente distintos" in prompt
     # 品类纪律：先判定通用初始品类；未命中给 machine token 候选（不是渠道 ID）；
     # 命中已登记类型时用户选择的正式类型优先。
     assert "product_type_candidate" in prompt

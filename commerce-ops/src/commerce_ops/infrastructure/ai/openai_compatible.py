@@ -19,9 +19,11 @@ HTTP 传输经注入 ``HttpTransport`` 提供，测试使用 fake transport（�
   key / 含空白或控制字符的 key → ``ProviderCredentialError``（不回显 ref/key）。
 - 显式 ``timeout_seconds`` 原样传给 Transport（fake 记录断言）。
 - text 输入为 user 文本（prompt + 可选 Structured context JSON）；vision 媒体按
-  输入顺序转 ``image_url`` data URL（``data:<mime>;base64,...``）。
+  输入顺序转 ``image_url`` data URL（``data:<mime>;base64,...``），并在每条图片
+  前插入紧邻的 opaque ``media_id`` 文本标签；其它 vision 调用仍保持输入顺序与
+  图片 MIME/data URL 语义不变。
 - **传输层内存压缩**：每张 vision 媒体发出的**压缩后二进制副本**严格小于
-  ``MAX_VISION_IMAGE_BYTES``（500000 bytes，不含 Base64/data URL 前缀开销）。
+  ``MAX_VISION_IMAGE_BYTES``（150000 bytes，不含 Base64/data URL 前缀开销）。
   原始 ``AiRunMedia.content`` / ``mime_type`` / ``sha256`` / ``media_id``
   一律不被读取后修改，也不写入任何落盘位置（manifest、临时存储、Apply 输入都不
   受影响）；原二进制已在字节上限内时按原字节发出，超限时才在**内存中**生成压缩
@@ -83,7 +85,7 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 #: 前缀与 Base64 的约 4/3 编码开销）。超限时 Provider 只在内存中生成压缩副本；
 #: 原始媒体始终原样保留。整批请求体（含全部 Base64 data URL）另行由
 #: ``_MAX_BODY_BYTES`` 单独校验。
-MAX_VISION_IMAGE_BYTES = 500_000
+MAX_VISION_IMAGE_BYTES = 150_000
 
 #: 受支持 MIME → Pillow 目标格式（AiRunMedia 已在合同层限定白名单）。
 _MIME_TO_IMAGE_FORMAT = {
@@ -300,6 +302,18 @@ class OpenAICompatibleProvider:
             return messages
         content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
         for media in request.media:
+            # Keep the opaque key immediately adjacent to its image. The model
+            # must copy this exact key into the proposal instead of inferring an
+            # identity from image order or visual content.
+            content.append(
+                {
+                    "type": "text",
+                    "text": (
+                        f"Opaque media_id={media.media_id}. The immediately following "
+                        "image has this media_id."
+                    ),
+                }
+            )
             content.append(
                 {
                     "type": "image_url",

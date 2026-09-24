@@ -271,7 +271,13 @@ def _context_media(payload: dict[str, object]) -> list[dict[str, object]]:
                  if isinstance(part, dict) and part.get("type") == "text"
                  and isinstance(part.get("text"), str)]
         assert texts
-        user_text = texts[-1]
+        # Vision requests now place an opaque media label immediately before
+        # every image, so the structured context is the text part containing
+        # its marker rather than necessarily the last text part.
+        user_text = next(
+            (text for text in texts if "\n\nStructured context:\n" in text),
+            texts[0],
+        )
     else:
         raise AssertionError("unexpected user content shape")
     marker = "\n\nStructured context:\n"

@@ -322,10 +322,13 @@ def test_vision_media_is_sent_as_image_data_url() -> None:
     messages = transport.last_payload["messages"]
     user = messages[-1]
     assert isinstance(user["content"], list)
-    assert [part["type"] for part in user["content"]] == ["text", "image_url"]
+    assert [part["type"] for part in user["content"]] == ["text", "text", "image_url"]
     text_part = user["content"][0]
     assert "Describe el calzado." in text_part["text"]
-    image_part = user["content"][1]["image_url"]["url"]
+    assert user["content"][1]["text"] == (
+        "Opaque media_id=m-0001. The immediately following image has this media_id."
+    )
+    image_part = user["content"][2]["image_url"]["url"]
     assert image_part.startswith("data:image/png;base64,")
     encoded = image_part[len("data:image/png;base64,") :]
     assert base64.b64decode(encoded) == _PNG_BYTES
@@ -352,10 +355,10 @@ _MIME_BY_IMAGE_FORMAT = {
 
 
 def test_oversized_vision_media_is_compressed_in_memory_under_byte_limit() -> None:
-    """超限 PNG 只在内存重编码：**二进制副本** < 500000 bytes，声明 mime 与实际编码一致。
+    """超限 PNG 只在内存重编码：**二进制副本** < 150000 bytes，声明 mime 与实际编码一致。
 
-    单位口径：500000 是压缩后**二进制图片字节**上限（不含 Base64/data URL 前缀）；
-    data URL 因约 4/3 编码开销必然不小于其二进制副本，但不强制大于 500000
+    单位口径：150000 是压缩后**二进制图片字节**上限（不含 Base64/data URL 前缀）；
+    data URL 因约 4/3 编码开销必然不小于其二进制副本，但不强制大于 150000
     （压缩结果远低于上限时 URL 本身也可能小于上限）。
     """
     media = _oversized_media("image/png", "PNG", "m-big", size=(700, 700))
@@ -370,13 +373,34 @@ def test_oversized_vision_media_is_compressed_in_memory_under_byte_limit() -> No
     assert len(urls) == 1
     # 硬上限落在二进制副本上，而不是 Base64 字符串上。
     assert _decoded_image_size(urls[0]) < MAX_VISION_IMAGE_BYTES
-    # data URL 必然不小于其二进制副本（Base64 前缀开销）；不要求 URL > 500000。
+    # data URL 必然不小于其二进制副本（Base64 前缀开销）；不要求 URL > 150000。
     assert len(urls[0]) >= _decoded_image_size(urls[0])
     # data URL 声明的 mime 必须与真实编码格式一致（可被 Pillow 真实解码）。
     assert _MIME_BY_IMAGE_FORMAT[_declared_mime(urls[0])] == _decoded_image_format(urls[0])
     # 原始 AiRunMedia 一律不被修改（content / mime / sha / media_id）。
     assert media.content == original_content
     assert (media.media_id, media.mime_type, media.sha256) == original_meta
+
+
+def test_150k_cap_applies_before_legacy_500k_boundary() -> None:
+    """150k policy is exercised with a source image between 150k and 500k."""
+    media = next(
+        candidate
+        for candidate in (
+            _oversized_media("image/jpeg", "JPEG", "m-medium-400", size=(400, 400), seed=21),
+            _oversized_media("image/jpeg", "JPEG", "m-medium-500", size=(500, 500), seed=22),
+            _oversized_media("image/jpeg", "JPEG", "m-medium-600", size=(600, 600), seed=23),
+        )
+        if 150_000 <= len(candidate.content) < 500_000
+    )
+    original = media.content
+    transport = FakeTransport()
+
+    _complete(transport=transport, request=_request(media=(media,)))
+
+    sent = _image_data_urls(transport)[0]
+    assert _decoded_image_size(sent) < 150_000
+    assert media.content == original
 
 
 def test_oversized_media_compression_is_deterministic() -> None:
@@ -405,6 +429,32 @@ def test_mixed_media_keep_input_order_and_media_ids() -> None:
     assert _decoded_image_size(urls[1]) < MAX_VISION_IMAGE_BYTES
     assert base64.b64decode(urls[2].split(",", 1)[1]) == png_small.content
     assert [item.media_id for item in request.media] == ["m-jpeg", "m-webp", "m-0001"]
+
+
+def test_each_opaque_media_id_is_immediately_before_its_image() -> None:
+    first = _small_png_media("m_" + "a" * 64)
+    second = _small_png_media("m_" + "b" * 64)
+    request = _request(media=(first, second))
+    transport = FakeTransport()
+
+    _complete(transport=transport, request=request)
+
+    content = transport.last_payload["messages"][-1]["content"]
+    assert isinstance(content, list)
+    assert content[0]["type"] == "text"
+    pairs = content[1:]
+    assert len(pairs) == 4
+    for offset, media in enumerate(request.media):
+        label = pairs[offset * 2]
+        image = pairs[offset * 2 + 1]
+        assert label == {
+            "type": "text",
+            "text": (
+                f"Opaque media_id={media.media_id}. The immediately following "
+                "image has this media_id."
+            ),
+        }
+        assert image["type"] == "image_url"
 
 
 def test_whole_batch_body_limit_is_enforced_separately(
