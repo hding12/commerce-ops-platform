@@ -4,12 +4,13 @@
 支持的默认类目：
 
 * ``MLC158467 / MLC-T_SHIRTS``：胸围或衣服胸宽；
+* ``MLC4964 / MLC-BRAS``：胸围（bust），BODY_MEASURE；
 * ``MLC6428 / MLC-PANTIES``：腰围 + 臀围；
 * ``MLC440330 / MLC-UNDERPANTS``：腰围 + 臀围；
 * ``MLC-LEGGINGS`` 域：腰围 + 臀围。
 
 ``--rows-file`` 的 rows 仍支持原来的 ``chest_*_cm`` 字段，并新增
-``waist_*_cm`` 与 ``hip_*_cm`` 字段。
+``bust_*_cm``、``waist_*_cm`` 与 ``hip_*_cm`` 字段。
 """
 
 import argparse
@@ -33,6 +34,10 @@ MEASURE_PROFILES = {
         "default_type": "CLOTHING_MEASURE",
         "measurements": ("chest",),
     },
+    "MLC-BRAS": {
+        "default_type": "BODY_MEASURE",
+        "measurements": ("bust",),
+    },
     "MLC-PANTIES": {
         "default_type": "BODY_MEASURE",
         "measurements": ("waist", "hip"),
@@ -50,6 +55,7 @@ MEASURE_PROFILES = {
 MEASURE_FIELD_IDS = {
     "BODY_MEASURE": {
         "chest": ("CHEST_CIRCUMFERENCE_FROM", "CHEST_CIRCUMFERENCE_TO"),
+        "bust": ("BUST_CIRCUMFERENCE_FROM", "BUST_CIRCUMFERENCE_TO"),
         "waist": ("WAIST_CIRCUMFERENCE_FROM", "WAIST_CIRCUMFERENCE_TO"),
         "hip": ("HIP_CIRCUMFERENCE_FROM", "HIP_CIRCUMFERENCE_TO"),
     },
@@ -60,6 +66,7 @@ MEASURE_FIELD_IDS = {
 
 ROW_MEASURE_FIELDS = {
     "chest": ("chest_from_cm", "chest_to_cm"),
+    "bust": ("bust_from_cm", "bust_to_cm"),
     "waist": ("waist_from_cm", "waist_to_cm"),
     "hip": ("hip_from_cm", "hip_to_cm"),
 }
@@ -628,6 +635,9 @@ def main():
     parser.add_argument("--chest-to-cm", type=float, help="胸围或衣服胸宽范围上限，单位 cm")
     parser.add_argument("--chest-width-cm", type=float,
                         help="兼容参数：单个衣服胸宽，等同 CLOTHING_MEASURE 的 --chest-from-cm")
+    parser.add_argument("--bust-from-cm", type=float,
+                        help="胸围范围下限，单位 cm（BODY_MEASURE，如 MLC-BRAS）")
+    parser.add_argument("--bust-to-cm", type=float, help="胸围范围上限，单位 cm（BODY_MEASURE）")
     parser.add_argument("--waist-from-cm", type=float, help="腰围范围下限，单位 cm")
     parser.add_argument("--waist-to-cm", type=float, help="腰围范围上限，单位 cm")
     parser.add_argument("--hip-from-cm", type=float, help="臀围范围下限，单位 cm")
@@ -647,7 +657,8 @@ def main():
         if args.inspect_category:
             if args.rows_file is not None or any(value is not None for value in
                                                  (args.chest_width_cm, args.chest_from_cm,
-                                                  args.chest_to_cm, args.waist_from_cm,
+                                                  args.chest_to_cm, args.bust_from_cm,
+                                                  args.bust_to_cm, args.waist_from_cm,
                                                   args.waist_to_cm, args.hip_from_cm,
                                                   args.hip_to_cm)) or args.apply:
                 raise RuntimeError("品类检查不能与建表参数同时使用")
@@ -657,6 +668,7 @@ def main():
             if args.template or args.rows_file is not None or args.apply or any(
                     value is not None for value in
                     (args.chest_width_cm, args.chest_from_cm, args.chest_to_cm,
+                     args.bust_from_cm, args.bust_to_cm,
                      args.waist_from_cm, args.waist_to_cm, args.hip_from_cm,
                      args.hip_to_cm)):
                 raise RuntimeError("尺码表查询不能与检查模板或建表参数同时使用")
@@ -672,6 +684,7 @@ def main():
             raise RuntimeError("--template 仅用于 --inspect-category")
         measure_args = (
             args.chest_width_cm, args.chest_from_cm, args.chest_to_cm,
+            args.bust_from_cm, args.bust_to_cm,
             args.waist_from_cm, args.waist_to_cm, args.hip_from_cm, args.hip_to_cm,
         )
         if args.rows_file is not None:
@@ -690,6 +703,8 @@ def main():
             direct_measurements = {
                 "chest_from_cm": chest_from,
                 "chest_to_cm": args.chest_to_cm,
+                "bust_from_cm": args.bust_from_cm,
+                "bust_to_cm": args.bust_to_cm,
                 "waist_from_cm": args.waist_from_cm,
                 "waist_to_cm": args.waist_to_cm,
                 "hip_from_cm": args.hip_from_cm,
@@ -699,7 +714,7 @@ def main():
                 if args.refresh_token and not args.apply:
                     return 0
                 raise RuntimeError(
-                    "建表需要 --rows-file 或至少一个 chest/waist/hip 测量参数"
+                    "建表需要 --rows-file 或至少一个 chest/bust/waist/hip 测量参数"
                 )
             filtrable_sizes = None
             if args.filtrable_sizes is not None:
