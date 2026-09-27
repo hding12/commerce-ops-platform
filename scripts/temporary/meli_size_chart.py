@@ -5,6 +5,7 @@
 
 * ``MLC158467 / MLC-T_SHIRTS``：胸围或衣服胸宽；
 * ``MLC4964 / MLC-BRAS``：胸围（bust），BODY_MEASURE；
+* ``MLC158307 / MLC-SHORTS``：腰围 + 臀围，BODY_MEASURE；
 * ``MLC6428 / MLC-PANTIES``：腰围 + 臀围；
 * ``MLC440330 / MLC-UNDERPANTS``：腰围 + 臀围；
 * ``MLC-LEGGINGS`` 域：腰围 + 臀围。
@@ -47,6 +48,10 @@ MEASURE_PROFILES = {
         "measurements": ("waist", "hip"),
     },
     "MLC-LEGGINGS": {
+        "default_type": "BODY_MEASURE",
+        "measurements": ("waist", "hip"),
+    },
+    "MLC-SHORTS": {
         "default_type": "BODY_MEASURE",
         "measurements": ("waist", "hip"),
     },
