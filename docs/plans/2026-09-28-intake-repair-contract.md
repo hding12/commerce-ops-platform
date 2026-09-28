@@ -1,6 +1,6 @@
 # 入库修正实施合同
 
-2026-09-28，用户已同意通用方案；Codex 冻结下列增量，实施中，未部署。
+2026-09-29：已验收并部署，运行源码 `5065a52`，schema 19；写入已恢复。交付证据见 `2026-09-29-intake-repair-delivery.md`。
 
 ## 事实作用域
 
@@ -38,7 +38,7 @@ pi-web 在沙箱外探测 `127.0.0.1:8505` 返回 curl 退出码 7，按仓库�
 
 ### 2026-09-29 部署前新增阻塞（用户已批准补齐）
 
-当前失败返审实现不能直接部署收尾：`RuntimeHealthSource` 统计全部 `mutation_journal.needs_review`，`WriteAuthorizationService` 要求 pending/needs_review 均为零；而返审服务要求原事务为 needs_review 且写门禁已开放。原方案仅创建 child、保留原 journal，未提供失败事务终止机制，会导致升级后无法重新 enable-writes。线上尚未部署本补丁，当前 write_enabled 未改动。
+当时发现（已由下述受控终止流程解决）：`RuntimeHealthSource` 统计全部 `mutation_journal.needs_review`，`WriteAuthorizationService` 要求 pending/needs_review 均为零；而返审服务要求原事务为 needs_review 且写门禁已开放。原方案仅创建 child、保留原 journal，未提供失败事务终止机制，会导致升级后无法重新 enable-writes。该段记录部署前诊断；最终运行态见交付证据。
 
 建议增量：增加保留完整失败证据的“失败已终止”事务终态；新增仅 Admin 可在维护模式执行的受控失败入库处置入口，在全局锁与单事务内复核指定 Apply 的无正式副作用证明、原版本与 intent/journal 一致性，然后原子写终止状态、关联 REVIEW 子会话和审计。原 Session、promoted 文件和原始证据不删除，不能伪造 COMPLETED；未处置 pending/needs_review 继续阻断开放写入。重复执行复用同一结果。该增量涉及冻结三值状态合同、数据库迁移和维护模式授权路径；用户已明确同意补充后部署。不得用原始 SQL 修改正式状态或放宽现有 gate 绕过。
 
