@@ -227,7 +227,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - 全局写锁：耗时工作在锁外完成（AI 推理、上传、渠道 API、读取均不得持锁）；最终本地提交前取锁并重新校验 Revision/库存，提交后释放；竞争显示“等待其他操作完成”并记录锁等待时间。
 - 未来真实出现明显竞争时再评估从全局写锁升级为按聚合加锁（延期项）。
 - 乐观并发控制：审核稿/编辑记录 `source_revision_id`；Apply 或保存时若正式商品已有更新 Revision 则拒绝并提示重新加载；不做整商品编辑锁、不做自动合并；冲突后可展示字段差异，由用户重新编辑后 Apply。
-- Mutation Journal 是崩溃恢复依据；journal 记录 pending/completed，恢复未完成操作，避免半成品。
+- Mutation Journal 是崩溃恢复依据；journal 使用 pending/completed/needs_review。2026-09-29 用户批准增加 aborted：仅对已证明没有正式副作用的失败 product.apply，在同一事务记录终止、关联返审会话和审计，保留原失败原因、intent 与文件证据，不伪造完成。维护模式处置仅通过 OS 授权 Admin 专用入口；普通业务仍受写门禁约束，未处置 pending/needs_review 仍阻断重新开放写入。
 
 ### 6.3 Product Revision 合同
 

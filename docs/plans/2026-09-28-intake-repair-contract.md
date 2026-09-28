@@ -35,3 +35,13 @@ pi-web 在沙箱外探测 `127.0.0.1:8505` 返回 curl 退出码 7，按仓库�
 首批集成：预检、通用新旧定义、Schema/生成请求及旧多 Style 身份兼容。直接编译/生产 Port/SKU 预检/generic adapter/scope tests 124 项通过；Schema/旧版本身份/类型候选 12 项通过；生产 composition 17 项通过。均使用临时数据/凭证目录。尚不构成完整浏览器、返审恢复或部署验收。
 
 可整理字段键的生成约束仍进入模型 Schema；Intake 专用输出校验器只将三种已知字段位置的键枚举偏差交由 REVIEW 整理，值形状和其它枚举继续拒绝。精确 Registry 与 compile 仍阻断未知或错位字段；渠道 AI 校验不改变。
+
+### 2026-09-29 部署前新增阻塞（用户已批准补齐）
+
+当前失败返审实现不能直接部署收尾：`RuntimeHealthSource` 统计全部 `mutation_journal.needs_review`，`WriteAuthorizationService` 要求 pending/needs_review 均为零；而返审服务要求原事务为 needs_review 且写门禁已开放。原方案仅创建 child、保留原 journal，未提供失败事务终止机制，会导致升级后无法重新 enable-writes。线上尚未部署本补丁，当前 write_enabled 未改动。
+
+建议增量：增加保留完整失败证据的“失败已终止”事务终态；新增仅 Admin 可在维护模式执行的受控失败入库处置入口，在全局锁与单事务内复核指定 Apply 的无正式副作用证明、原版本与 intent/journal 一致性，然后原子写终止状态、关联 REVIEW 子会话和审计。原 Session、promoted 文件和原始证据不删除，不能伪造 COMPLETED；未处置 pending/needs_review 继续阻断开放写入。重复执行复用同一结果。该增量涉及冻结三值状态合同、数据库迁移和维护模式授权路径；用户已明确同意补充后部署。不得用原始 SQL 修改正式状态或放宽现有 gate 绕过。
+
+冻结实施：`MutationStatus.ABORTED=aborted` 仅 product.apply，保留 needs_review_reason 且 completed_at 为空；schema 19 原子重建 journal、校验所有外键、保留旧迁移 checksum。普通返审继续通过原 PRODUCT_WRITE 与维护 gate；成功返审时同事务终止源 journal。新增 `system resolve-failed-intake --session-id --expected-version --reason [--json]`，OS 操作员最先授权，actor 不可指定，经 Admin+CLI 专用 Application 方法在维护模式执行同样严格的无副作用证明。两条路径均不改原 Session，不自动 Apply，也不开启写入；终止源只允许在关联 child+audit 证据完整时幂等重读。
+
+已完成的浏览器合成验收：字段自动归位、显式映射/备注/忽略、刷新历史持久化、正常 Apply 保持两条 SKU，以及失败创建关联返审稿、修正显式维度后 Apply、重复返审复用既有 child。发现并修正前端 action 白名单遗漏、品牌补全覆盖已归位商品事实。最终未保存有效身份维度的历史根因仍按用户要求排后。

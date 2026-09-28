@@ -131,7 +131,7 @@ S2-04B 确定性转换计划已经完成；后续实现必须遵守以下边界�
 ### 3.4 Revision / Mutation Journal 元数据
 
 - `RevisionMetadata` 必填字段（V2 6.3）：`revision_id`、`product_key`、`revision_number`、`parent_revision_id`、`product_sha256`、`media_manifest_sha256`、`mutation_id`、`changed_by`、`change_reason`、`created_at`；外加回滚链 `restored_from_revision_id`。sha256 统一小写 64 位十六进制。
-- `MutationStatus` 只含：`pending`、`completed`、`needs_review`。
+- `MutationStatus` 含：`pending`、`completed`、`needs_review`、`aborted`。2026-09-29 用户批准的 `aborted` 仅用于已证明无正式副作用的失败 `product.apply`；从 `needs_review` 受控终止，保留原失败原因、intent、原会话和文件证据，`completed_at` 仍为空。终止、关联返审稿与审计必须原子提交；不能作为成功重播或恢复执行。维护模式仅允许 OS 授权管理员经专用 CLI/Application 入口处置，普通写门禁不放宽。
 - `MutationJournalRecord` 不可变：`mutation_id`、`operation`、`status`、`idempotency_key`、`payload_ref`、`created_at`、`updated_at`、`completed_at`、`needs_review_reason`；状态迁移返回新实例。
 
 ### 3.5 Repository Port
