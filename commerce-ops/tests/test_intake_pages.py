@@ -839,7 +839,7 @@ def test_intake_js_viewer_safe_init_and_readonly_fields_sources() -> None:
     assert "if (!form || !alert) return;" in js
     # 2) 编辑锁：allowed = canWrite && enabled；只读永不解锁
     assert "const allowed = editAllowed(canWrite, enabled);" in js
-    assert "n.disabled = !allowed;" in js
+    assert "applyEditPermission(n, allowed);" in js
     assert "lock.hidden = !lockNoteVisible(canWrite, enabled);" in js
     assert "export function editAllowed(" in js
     assert "export function lockNoteVisible(" in js
@@ -942,10 +942,26 @@ def test_intake_js_recovery_link_and_safe_reason_mapping(tmp_path: Path) -> None
     driver = tmp_path / "recovery.mjs"
     driver.write_text(
         """import assert from 'node:assert/strict';
-import {recoverySourceUrl, safeErrorText} from './intake.mjs';
+import {recoverySourceUrl, safeErrorText, applyEditPermission} from './intake.mjs';
 assert.equal(recoverySourceUrl('source-0001'), '/intake/source-0001');
 assert.equal(recoverySourceUrl('../source'), '');
 assert.equal(safeErrorText({error: {code: 'invalid_state', details: {reason: 'formal_apply_side_effect_detected'}}}), '当前入库状态仍需恢复检查，暂不能创建返审会话');
+assert.equal(safeErrorText({error: {code: 'conflict', details: {reason: 'mutation_not_needs_review'}}}), '当前失败入库仍待恢复检查，暂不能创建返审会话');
+
+class FakeButton {
+  constructor() { this.attrs = new Map(); this.disabled = false; }
+  setAttribute(name, value) { this.attrs.set(name, String(value)); }
+  getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
+}
+const button = new FakeButton();
+button.setAttribute('data-business-disabled', '1');
+applyEditPermission(button, true);
+assert.equal(button.disabled, true, 'permission unlock must preserve business disabled');
+button.setAttribute('data-business-disabled', '0');
+applyEditPermission(button, true);
+assert.equal(button.disabled, false, 'permission unlock may enable a business-allowed button');
+applyEditPermission(button, false);
+assert.equal(button.disabled, true, 'permission lock must disable the button');
 """,
         encoding="utf-8",
     )
@@ -962,7 +978,9 @@ def test_intake_js_apply_button_blocks_error_diagnostics_source() -> None:
     start = js.index("function blocked() {")
     segment = js[start: js.index("warnInput.addEventListener", start)]
     assert "errorCodes.length > 0" in segment
-    assert "applyBtn.disabled = blocked();" in segment
+    assert 'setApplyDisabled(blocked());' in segment
+    assert 'data-business-disabled' in segment
+    assert 'applyBtn.disabled = false;' not in js
 
 
 # ---------------------------------------------------------------------------

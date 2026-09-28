@@ -173,6 +173,18 @@ const ERROR_REASON_TEXT = Object.freeze({
   source_session_missing: "未找到待恢复的失败入库会话",
   source_session_changed: "失败入库状态已变化，请重新读取会话状态",
   missing_apply_identity: "失败入库缺少恢复身份，当前记录仍待恢复检查",
+  missing_source_apply_checkpoint: "失败入库缺少完整恢复检查点，暂不能创建返审会话",
+  missing_mutation_journal: "失败入库缺少变更记录，暂不能创建返审会话",
+  mutation_not_needs_review: "当前失败入库仍待恢复检查，暂不能创建返审会话",
+  mutation_checkpoint_mismatch: "失败入库恢复检查点不一致，暂不能创建返审会话",
+  missing_mutation_intent: "失败入库缺少变更意图，暂不能创建返审会话",
+  missing_product_apply_intent: "失败入库缺少商品入库意图，暂不能创建返审会话",
+  invalid_product_apply_intent: "失败入库意图无效，暂不能创建返审会话",
+  missing_initial_hero_intent: "失败入库缺少主图意图，暂不能创建返审会话",
+  invalid_initial_hero_intent: "失败入库主图意图无效，暂不能创建返审会话",
+  corrupt_stored_record: "失败入库恢复记录损坏，暂不能创建返审会话",
+  storage_failure: "失败入库恢复存储不可用，请稍后重试",
+  schema_not_initialized: "失败入库恢复存储尚未初始化，请联系管理员",
   formal_apply_side_effect_detected: "当前入库状态仍需恢复检查，暂不能创建返审会话",
   child_association_mismatch: "返审会话关联不一致，暂不能继续操作",
   missing_recovery_audit: "返审记录不完整，暂不能继续操作",
@@ -397,6 +409,13 @@ export function editAllowed(canWrite, enabled) {
 //: 编辑锁提示只在 canWrite 且编辑被锁定（VLM 运行中）时显示。
 export function lockNoteVisible(canWrite, enabled) {
   return Boolean(canWrite) && !Boolean(enabled);
+}
+
+//: 权限锁只能增加 disabled；业务门禁通过显式 data-business-disabled 标记保留。
+//: 单独导出以便用最小 DOM 桩覆盖实际 disabled 结果。
+export function applyEditPermission(node, allowed) {
+  if (!node || typeof node.getAttribute !== "function") return;
+  node.disabled = !allowed || node.getAttribute("data-business-disabled") === "1";
 }
 
 //: product_types 公开面 [{product_type_key,label_es}] → 下拉项 {value,label}。
@@ -1456,7 +1475,9 @@ function initSessionPage() {
     // 只读角色永远不被前端解锁：allowed = canWrite && enabled。
     const allowed = editAllowed(canWrite, enabled);
     document.querySelectorAll("#step-panels textarea, #step-panels input, #step-panels select, .write-action").forEach((n) => {
-      n.disabled = !allowed;
+      // 业务门禁（例如诊断错误或未确认警告）比编辑权限更严格；权限解锁
+      // 只能减少可操作范围，不能覆盖业务按钮已经设置的 disabled 状态。
+      applyEditPermission(n, allowed);
     });
     // 锁定提示只在 canWrite 且编辑被锁定（VLM 运行中）时显示。
     const lock = document.getElementById("edit-lock-note");
@@ -2575,14 +2596,18 @@ function initSessionPage() {
         || errorCodes.length > 0
         || (warningCodes.length > 0 && !warnInput.checked);
     }
-    applyBtn.disabled = blocked();
+    function setApplyDisabled(disabled) {
+      applyBtn.setAttribute("data-business-disabled", disabled ? "1" : "0");
+      applyBtn.disabled = disabled;
+    }
+    setApplyDisabled(blocked());
     warnInput.addEventListener("change", () => {
-      applyBtn.disabled = blocked();
+      setApplyDisabled(blocked());
     });
     applyBtn.addEventListener("click", async () => {
       if (blocked()) return;
       announce(alert, "正在入库，请勿重复提交…");
-      applyBtn.disabled = true;
+      setApplyDisabled(true);
       try {
         // Apply 前重新刷新一次确定性诊断，清除用户补图后仍留在 Proposal 上的旧结构码。
         // 新增 warning 不自动确认；成功校验且 warning 未变化时沿用用户当前确认。
@@ -2650,7 +2675,6 @@ function initSessionPage() {
           : "未能确认最新入库状态，请稍后重试。";
         clearError(alert);
         renderAll();
-        applyBtn.disabled = false;
       }
     });
     gate.append(applyBtn);
