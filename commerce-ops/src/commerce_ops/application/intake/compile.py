@@ -121,6 +121,7 @@ from .contracts import (
     ProposalField,
     collapse_ai_singleton_styles,
 )
+from .sku_preflight import preflight_sku_allocation
 
 # ---------------------------------------------------------------------------
 # 稳定 details.reason（追加须 Codex 审核；错误不回显输入正文）
@@ -854,6 +855,25 @@ def compile_intake_apply(
         style_rows=style_rows,
         variant_rows=variant_rows,
     )
+    sku_preflight = preflight_sku_allocation(
+        category_code=sku_request.category_code,
+        variants=sku_request.variants,
+    )
+    if not sku_preflight.ok:
+        issues = [
+            FieldIssue(
+                field=f"variants[{variant_id}]",
+                code=sku_preflight.code,
+                message="active variants resolve to the same internal SKU",
+            )
+            for collision in sku_preflight.collisions
+            for variant_id in collision.variant_ids
+        ]
+        raise ValidationFailedError(
+            "the compiled active variants do not have unique SKU identities",
+            issues=issues,
+            details={"reason": sku_preflight.code},
+        )
     snapshot = _make_snapshot(snapshot_factory, product,
                               request.identity_plan.revision_id)
     # S3-03D1a：先装配 Hero intent，再把它作为 ProductApplyRequest 的可选

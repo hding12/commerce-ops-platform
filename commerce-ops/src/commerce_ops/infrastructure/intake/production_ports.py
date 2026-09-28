@@ -128,6 +128,11 @@ from commerce_ops.application.intake.compile import (
     StyleIdentity,
     VariantIdentity,
 )
+from commerce_ops.application.intake.sku_preflight import (
+    SKU_PREFLIGHT_DUPLICATE_CODE,
+    SkuPreflightResult,
+    preflight_sku_allocation,
+)
 from commerce_ops.application.intake.generic_adapter import (
     GENERIC_ADAPTER_VERSION,
     GENERIC_FACT_GROUPS,
@@ -163,6 +168,11 @@ from commerce_ops.application.intake.category_catalog import (
 from commerce_ops.application.intake.workflow_validation import (
     IntakeProposalValidationPort,
     ValidationFindings,
+)
+from commerce_ops.application.product.sku import (
+    DEFAULT_STYLE_KEY,
+    SkuGenerationBasis,
+    SkuVariantRequest,
 )
 
 __all__ = [
@@ -207,6 +217,7 @@ __all__ = [
     "ISSUE_TEXT_TOO_LONG",
     "ISSUE_DIMENSION_REQUIRED",
     "ISSUE_DIMENSION_NOT_ALLOWED",
+    "SKU_PREFLIGHT_DUPLICATE_CODE",
 ]
 
 # ---------------------------------------------------------------------------
@@ -501,7 +512,40 @@ class IntakeProposalValidationAdapter:
             )
             if missing:
                 warnings = (ISSUE_GENERIC_MISSING_FACTS,)
+        preflight = self.preflight_proposal_sku(proposal, definition=definition)
+        if preflight is not None and not preflight.ok:
+            codes.extend(
+                SKU_PREFLIGHT_DUPLICATE_CODE
+                for _ in preflight.collisions
+            )
         return ValidationFindings(errors=tuple(codes), warnings=warnings)
+
+    def preflight_proposal_sku(
+        self,
+        proposal: ProposalDraft,
+        *,
+        definition: ProductTypeDefinition | None = None,
+    ) -> SkuPreflightResult | None:
+        """Return stable SKU collision diagnostics for a reviewed Proposal.
+
+        This is an additive adapter helper for callers that need the affected
+        stable variant IDs.  ``ValidationFindings`` remains code-only; the
+        validation port adds ``sku_preflight_duplicate`` when a collision is
+        present.  Unsupported formal identity shapes are left to compile's
+        existing fail-closed identity checks.
+        """
+        if definition is None:
+            definition = self._resolve_definition(proposal)
+        if definition is None:
+            return None
+        normalized = collapse_ai_singleton_styles(proposal)
+        try:
+            style_rows, variant_rows = IntakeSubmissionPreparationAdapter._identity_rows(
+                normalized, "review-preflight")
+        except InvalidStateError:
+            return None
+        return _preflight_proposal_sku_from_rows(
+            normalized, definition, style_rows, variant_rows)
 
     def _is_value_document(self, field: ProposalField) -> bool:
         """字段文档是否为可确定解码的 ``state == value`` 声明。"""
@@ -711,6 +755,53 @@ def _coerce_field_state(token: str) -> FieldState | None:
         if member.value == token:
             return member
     return None
+
+
+def _preflight_proposal_sku_from_rows(
+    proposal: ProposalDraft,
+    definition: ProductTypeDefinition,
+    style_rows: tuple[StyleIdentity, ...],
+    variant_rows: tuple[VariantIdentity, ...],
+) -> SkuPreflightResult:
+    """Build the same final feature-code basis used by submission preparation."""
+    style_by_id = {row.draft_style_id: row for row in style_rows}
+    variant_by_id = {row.draft_variant_id: row for row in variant_rows}
+    sku_variants: list[SkuVariantRequest] = []
+    for draft_style in proposal.styles:
+        style_row = style_by_id[draft_style.style_id]
+        for draft_variant in draft_style.variants:
+            variant_row = variant_by_id[draft_variant.variant_id]
+            color = _dimension_code(draft_variant, "color")
+            size = _dimension_code(draft_variant, "size")
+            if style_row.style_key == DEFAULT_KEY:
+                basis = SkuGenerationBasis(
+                    style_key=DEFAULT_STYLE_KEY,
+                    color=color,
+                    color_code=_feature_code(color, field="color_code"),
+                    size=size,
+                    size_code=_feature_code(size, field="size_code"),
+                )
+            else:
+                basis = SkuGenerationBasis(
+                    style_key=style_row.style_key,
+                    style_code=style_row.style_code,
+                    color=color,
+                    color_code=_feature_code(color, field="color_code"),
+                    size=size,
+                    size_code=_feature_code(size, field="size_code"),
+                )
+            sku_variants.append(SkuVariantRequest(
+                # Review diagnostics point at the proposal's stable draft ID;
+                # compile diagnostics use the final identity from its request.
+                variant_id=draft_variant.variant_id,
+                variant_key=variant_row.variant_key,
+                basis=basis,
+                variant_legacy_key=False,
+            ))
+    return preflight_sku_allocation(
+        category_code=definition.sku_category_code,
+        variants=sku_variants,
+    )
 
 
 # ===========================================================================

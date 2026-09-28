@@ -753,6 +753,28 @@ def test_validator_deterministic_repeat_calls() -> None:
     assert first.errors == ("dimension_required",)
 
 
+def test_validator_preflights_final_sku_traits_and_keeps_variant_ids() -> None:
+    proposal = pproposal(styles=(pstyle(variants=(
+        pvariant(
+            "va_1", "Rojo / M", color_dimension=pdim("red", "Rojo"),
+            size_dimension=pdim("m", "M"),
+        ),
+        pvariant(
+            "va_2", "Rojo / M", color_dimension=pdim("RED", "Rojo"),
+            size_dimension=pdim("m", "M"),
+        ),
+    )),))
+    adapter = validator(registry(calzas_definition()))
+
+    findings = adapter.validate(session(proposal))
+    assert findings.errors == ("sku_preflight_duplicate",)
+    first = adapter.preflight_proposal_sku(proposal)
+    second = adapter.preflight_proposal_sku(proposal)
+    assert first == second
+    assert first is not None and len(first.collisions) == 1
+    assert first.collisions[0].variant_ids == ("va_1", "va_2")
+
+
 # ---------------------------------------------------------------------------
 # 5. 错误卫生与依赖门禁
 # ---------------------------------------------------------------------------

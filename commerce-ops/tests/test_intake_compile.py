@@ -121,6 +121,9 @@ from commerce_ops.application.intake.compile import (
     _REASON_SOURCE_REVISION_NOT_ALLOWED,
     _REASON_WARNINGS_NOT_CONFIRMED,
 )
+from commerce_ops.application.intake.sku_preflight import (
+    SKU_PREFLIGHT_DUPLICATE_CODE,
+)
 
 UTC = timezone.utc
 T0 = datetime(2026, 9, 5, 8, 0, 0, tzinfo=UTC)
@@ -1604,6 +1607,39 @@ def test_compile_no_dimension_product() -> None:
     assert basis.color is None and basis.size is None
     assert basis.style_code is None and basis.color_code is None
     assert basis.size_code is None
+
+
+def test_compile_preflights_final_sku_traits_before_snapshot() -> None:
+    compresion = {
+        "state": "value",
+        "value": {"kind": "enum", "code": "media",
+                  "label_es": {"locale": "es-CL",
+                               "value": "Compresión media"}},
+    }
+    proposal = pproposal(styles=(pstyle(variants=(
+        pvariant("va_1", "Rojo / M", "rojo", "m",
+                 fields=(pfield("nivel_compresion", compresion),)),
+        pvariant("va_2", "Azul / M", "azul", "m",
+                 fields=(pfield("nivel_compresion", compresion),)),
+    )),))
+    plan = identity_plan(variants=(
+        VariantIdentity("va_1", "v-9001", "rojo-m",
+                        color_code="ROJ", size_code="M"),
+        VariantIdentity("va_2", "v-9002", "azul-m",
+                        color_code="ROJ", size_code="M"),
+    ))
+
+    with pytest.raises(ValidationFailedError) as exc:
+        compile_ok(proposal=proposal, plan=plan)
+
+    assert [issue["code"] for issue in exc.value.details["fields"]] == [
+        SKU_PREFLIGHT_DUPLICATE_CODE,
+        SKU_PREFLIGHT_DUPLICATE_CODE,
+    ]
+    assert [issue["field"] for issue in exc.value.details["fields"]] == [
+        "variants[v-9001]",
+        "variants[v-9002]",
+    ]
 
 
 def test_compile_named_style_without_code_blocked() -> None:
