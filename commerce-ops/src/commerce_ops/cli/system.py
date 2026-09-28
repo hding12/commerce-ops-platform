@@ -1,17 +1,17 @@
 """S7-01 A5 ``system status`` / ``system doctor`` + S7-05A ``system enable-writes``
 命令模块（``cli.system``）。
 
-定位与边界（本文件即 A5 契约面；S7-05A 追加唯一写叶）：
+定位与边界（本文件即 A5 契约面；S7-05A 追加写叶与失败入库受控返审叶）：
 
 - 提供可由最终 registrar 接线的 ``system`` 子树：``register(registrar)`` 把
   ``Command(name="system")`` 注册进 ``cli.main.Registrar``，configure 追加
-  ``status`` / ``doctor`` 两个只读叶（均支持 ``--json``）与 **S7-05A
-  ``enable-writes`` 写叶**（Admin 显式授权；本文件不直接修改 main.py，最终
-  接线由 Codex 在正式树合并）。
+  ``status`` / ``doctor`` 两个只读叶（均支持 ``--json``）、**S7-05A
+  ``enable-writes`` 写叶**与失败入库受控返审叶（Admin 显式授权；本文件不直接
+  修改 main.py，最终接线由 Codex 在正式树合并）。
 - ``status`` / ``doctor`` 两叶**绝对只读**：不创建/迁移/写入任何数据、不修改
   模式/审计/数据库/文件，不读取锁（flock 探测不创建文件、取得即释放），不调用
   渠道 API，不读取任何 secret 值。
-- ``enable-writes``（S7-05A）是 subtree 内唯一的写叶，经
+- ``enable-writes``（S7-05A）经
   ``application.system.WriteAuthorizationService`` 执行**证据驱动授权**：只接受
   CLI Admin（先经 ``SystemOperatorAuthorization`` OS 用户/root 门禁，审计 actor
   由 ``principal_username()`` 取当前 OS 主身份，**不接受任何调用方伪造的
@@ -1275,6 +1275,7 @@ _CONFIG_FAILURE_ZH: dict[str, str] = {
 _SCHEMA_STATUS_ZH: dict[str, str] = {
     "not_initialized": "数据根尚未初始化",
     "missing_database": "数据库文件缺失",
+    "fresh": "数据库尚未完成 schema 初始化",
     "behind": "数据库 schema 落后于注册表（需显式迁移）",
     "unreadable": "数据库文件不可读或无法识别",
 }
@@ -1404,6 +1405,174 @@ def _enable_os_user_denied_text() -> str:
     )
 
 
+_FAILED_INTAKE_REASON_ZH: dict[str, str] = {
+    "source_session_missing": "原入库会话不存在",
+    "source_not_applying": "原入库会话当前不处于待处置状态",
+    "source_session_changed": "原入库会话版本已变化，请重新核对版本",
+    "missing_apply_identity": "原入库会话缺少完整失败凭据",
+    "child_association_mismatch": "返审会话关联关系不一致",
+    "mutation_not_needs_review": "原入库会话当前不满足受控处置条件",
+    "maintenance_read_only": "当前维护模式不允许该处置",
+    "product_write_required": "当前身份缺少商品写入能力",
+}
+
+
+def _resolve_failed_intake_error_text(exc: CommerceOpsError) -> str:
+    """把失败入库处置的受控错误转换为脱敏中文文案。"""
+    reason = _error_reason(exc)
+    return f"失败入库处置未完成：{_FAILED_INTAKE_REASON_ZH.get(reason, '服务拒绝了该处置请求')}。"
+
+
+def _non_negative_int(value: str) -> int:
+    """argparse 的非负整数类型，避免把 ValueError 暴露到 CLI。"""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("必须是非负整数") from None
+    if parsed < 0:
+        raise ValueError("必须是非负整数")
+    return parsed
+
+
+def _build_failed_apply_review_service(runtime: Any) -> Any:
+    """组装受控失败入库处置服务，不复用 Web/AI 组合根。"""
+    from commerce_ops.application.intake.recovery_review import (
+        IntakeFailedApplyReviewService,
+    )
+    from commerce_ops.infrastructure.intake import IntakeUploadAdapter
+    from commerce_ops.infrastructure.sqlite import SQLiteIntakeSessionRepository
+    from commerce_ops.infrastructure.sqlite.intake_recovery import (
+        SQLiteIntakeRecoveryRepository,
+    )
+
+    return IntakeFailedApplyReviewService(
+        sessions=SQLiteIntakeSessionRepository(runtime.database),
+        commit=SQLiteIntakeRecoveryRepository(runtime.database),
+        media=IntakeUploadAdapter(runtime.data_paths),
+        maintenance_gate=runtime.maintenance_gate,
+        write_lock=runtime.lock,
+    )
+
+
+def _public_recovery_result(result: Any) -> dict[str, Any]:
+    """只投影受控返审结果的稳定、无路径公开字段。"""
+    child = getattr(result, "child_session", None)
+    if child is None:
+        raise ConfigurationError(
+            "recovery service returned no child session",
+            details={"reason": "invalid_recovery_result"},
+        )
+    session_id = getattr(child, "session_id", None)
+    source_session_id = getattr(child, "recovery_of_session_id", None)
+    if not all(
+        isinstance(value, str)
+        and bool(value)
+        and len(value) <= 256
+        and all(
+            ord(char) >= 0x20 and ord(char) != 0x7F and char not in "/\\"
+            for char in value
+        )
+        for value in (session_id, source_session_id)
+    ):
+        raise ConfigurationError(
+            "recovery service returned invalid session identifiers",
+            details={"reason": "invalid_recovery_result"},
+        )
+    status = getattr(child, "status", None)
+    status_value = getattr(status, "value", status)
+    if not isinstance(status_value, str) or not status_value:
+        raise ConfigurationError(
+            "recovery service returned an invalid session status",
+            details={"reason": "invalid_recovery_result"},
+        )
+    version = getattr(child, "version", None)
+    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+        raise ConfigurationError(
+            "recovery service returned an invalid session version",
+            details={"reason": "invalid_recovery_result"},
+        )
+    created = getattr(result, "created", None)
+    if not isinstance(created, bool):
+        raise ConfigurationError(
+            "recovery service returned an invalid creation flag",
+            details={"reason": "invalid_recovery_result"},
+        )
+    return {
+        "session_id": session_id,
+        "status": status_value,
+        "version": version,
+        "created": created,
+        "source_session_id": source_session_id,
+        "review_url": f"/intake/{session_id}",
+    }
+
+
+def _run_resolve_failed_intake(namespace: Any) -> int:
+    """``system resolve-failed-intake``：Admin 受控终止并建立返审会话。"""
+    # OS 用户门禁必须先于任何配置、数据库或运行时读取。
+    try:
+        authorization = _system_operator_authorization_factory()
+        authorization.require_system_operator()
+        principal = authorization.principal_username()
+    except CommerceOpsError:
+        sys.stderr.write(_enable_os_user_denied_text() + "\n")
+        return int(ExitCode.CONFIGURATION)
+
+    source_session_id = str(getattr(namespace, "session_id", "")).strip()
+    expected_version = getattr(namespace, "expected_version", None)
+    reason = str(getattr(namespace, "reason", "")).strip()
+    if not source_session_id or not reason:
+        sys.stderr.write("用法错误：session-id 与 reason 不能为空。\n")
+        return int(ExitCode.USAGE)
+    if (
+        isinstance(expected_version, bool)
+        or not isinstance(expected_version, int)
+        or expected_version < 0
+    ):
+        sys.stderr.write("用法错误：expected-version 必须是非负整数。\n")
+        return int(ExitCode.USAGE)
+
+    try:
+        config = bootstrap.resolve_config(None)
+        facts = bootstrap.inspect_runtime(config)
+        if facts.schema_status is not bootstrap.SchemaStatus.CURRENT:
+            sys.stderr.write(_enable_schema_refusal_text(facts.schema_status.value) + "\n")
+            return int(ExitCode.ERROR)
+        runtime = bootstrap.open_runtime(config)
+        service = _build_failed_apply_review_service(runtime)
+        result = service.resolve_failed_apply(
+            source_session_id=source_session_id,
+            context=_enable_admin_context(principal),
+            expected_source_version=expected_version,
+            reason=reason,
+        )
+        payload = _public_recovery_result(result)
+    except ConfigurationError as exc:
+        sys.stderr.write(_config_error_text(exc) + "\n")
+        return int(ExitCode.CONFIGURATION)
+    except CommerceOpsError as exc:
+        sys.stderr.write(_resolve_failed_intake_error_text(exc) + "\n")
+        return int(ExitCode.ERROR)
+    except Exception:  # noqa: BLE001 - CLI 安全面禁止异常 repr/路径
+        sys.stderr.write("失败入库处置未完成：发生未预期的受控错误。\n")
+        return int(ExitCode.ERROR)
+
+    if bool(getattr(namespace, "json", False)):
+        sys.stdout.write(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        )
+    else:
+        created_text = "已创建" if payload["created"] else "已存在并复用"
+        sys.stdout.write(
+            "失败入库处置完成（commerce-ops system resolve-failed-intake）\n"
+            f"- 返审会话：{payload['session_id']}（{created_text}）\n"
+            f"- 状态：{payload['status']}，版本：{payload['version']}\n"
+            f"- 原会话：{payload['source_session_id']}\n"
+            f"- 审核入口：{payload['review_url']}\n"
+        )
+    return int(ExitCode.OK)
+
+
 def _run_enable_writes(namespace: Any) -> int:
     """``system enable-writes`` 分派：Admin 显式授权（绝不执行生产渠道动作）。
 
@@ -1510,22 +1679,26 @@ def _run_cli(command: str, as_json: bool) -> int:
 
 
 def _system_handler(namespace: Any) -> int:
-    """``system`` 叶分派（``status`` / ``doctor`` / ``enable-writes``；required 保证）。"""
+    """``system`` 叶分派（状态、授权与失败入库处置；required 保证）。"""
     leaf = getattr(namespace, "system_leaf", None)
     if leaf == "enable-writes":
         return _run_enable_writes(namespace)
+    if leaf == "resolve-failed-intake":
+        return _run_resolve_failed_intake(namespace)
     as_json = bool(getattr(namespace, "json", False))
     if leaf == "status":
         return _run_cli(STATUS_COMMAND, as_json)
     if leaf == "doctor":
         return _run_cli(DOCTOR_COMMAND, as_json)
     # 理论不可达（叶 required=True）；防御性 fallback 为用法错误。
-    sys.stderr.write("用法错误：system 需要 status、doctor 或 enable-writes 子命令。\n")
+    sys.stderr.write(
+        "用法错误：system 需要 status、doctor、enable-writes 或 resolve-failed-intake 子命令。\n"
+    )
     return int(ExitCode.USAGE)
 
 
 def _configure_system(parser: Any) -> None:
-    """为 ``system`` 追加 status/doctor（只读）与 enable-writes（S7-05A 写叶）。"""
+    """为 ``system`` 追加状态、授权与失败入库处置叶。"""
     leaves = parser.add_subparsers(
         dest="system_leaf",
         metavar="LEAF",
@@ -1588,6 +1761,36 @@ def _configure_system(parser: Any) -> None:
         metavar="ISO8601",
         default=None,
         help="授权时间（缺省当前 UTC；显式传入便于确定性复现）。",
+    )
+    recovery_parser = leaves.add_parser(
+        "resolve-failed-intake",
+        help="Admin 受控终止失败入库并建立返审会话",
+        description=(
+            "仅授权系统用户可执行。严格校验原会话版本，在维护门禁与写锁保护下"
+            "建立一个可审核的返审会话；不会重放原入库、不接受 actor 参数。"
+        ),
+    )
+    recovery_parser.add_argument(
+        "--session-id",
+        metavar="ID",
+        required=True,
+        help="失败入库原会话 ID。",
+    )
+    recovery_parser.add_argument(
+        "--expected-version",
+        metavar="N",
+        required=True,
+        type=_non_negative_int,
+        help="原会话的严格版本号（非负整数）。",
+    )
+    recovery_parser.add_argument(
+        "--reason",
+        metavar="TEXT",
+        required=True,
+        help="人工处置原因（仅传给受控服务，不回显到公开结果）。",
+    )
+    recovery_parser.add_argument(
+        "--json", action="store_true", help="以白名单 JSON 输出返审会话摘要。"
     )
 
 
