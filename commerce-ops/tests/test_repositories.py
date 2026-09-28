@@ -67,7 +67,7 @@ def test_protocols_reference_frozen_dto_types() -> None:
     assert hints["record"] is MutationJournalRecord
     assert hints["return"] is MutationJournalRecord
     status_hints = MutationStatus.__members__
-    assert set(status_hints) == {"PENDING", "COMPLETED", "NEEDS_REVIEW"}
+    assert set(status_hints) == {"PENDING", "COMPLETED", "NEEDS_REVIEW", "ABORTED"}
     revision_hints = get_type_hints(RevisionMetadataRepository.create)
     assert revision_hints["metadata"] is RevisionMetadata
     assert _MutationStatus is MutationStatus

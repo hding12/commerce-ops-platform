@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
 
@@ -145,6 +146,28 @@ def _no_external_resources(text: str) -> None:
     assert "http://" not in low and "https://" not in low
     assert 'src="//' not in text and 'href="//' not in text
     assert "cdn" not in low
+
+
+def _module_script_sources(text: str) -> list[str]:
+    """返回页面声明的 ES module src，保留 query 供静态缓存版本使用。"""
+    return re.findall(
+        r'<script\s+type="module"\s+src="([^"]+)"></script>',
+        text,
+    )
+
+
+def _assert_local_module_path(text: str, filename: str) -> list[str]:
+    """按 URL path 校验指定模块是本地资源，允许 query cache version。"""
+    expected_path = f"/static/js/{filename}"
+    sources = _module_script_sources(text)
+    matches: list[str] = []
+    for source in sources:
+        parsed = urlsplit(source)
+        assert parsed.scheme == "" and parsed.netloc == ""
+        if parsed.path == expected_path:
+            matches.append(source)
+    assert len(matches) == 1
+    return matches
 
 
 # ---------------------------------------------------------------------------
@@ -400,8 +423,7 @@ def test_media_detail_page_keeps_v2_shell_and_other_panels() -> None:
         positions = [image_group.index(SECTION_TITLE[sec])
                      for sec in ("hero", "detail", "gallery")]
         assert positions == sorted(positions), image_group
-        assert ('<script type="module" src="/static/js/media_preview.js"></script>'
-                in text)
+        _assert_local_module_path(text, "media_preview.js")
         assert '/static/css/media_preview.css' in text
         for ident in ("panel-hero", "hero-list", "hero-editor",
                       "panel-gallery", "gallery-grid", "panel-diagnostics",
@@ -457,10 +479,12 @@ def test_media_page_no_global_write_controls_and_no_old_term() -> None:
         assert 'type="file"' not in text
         # 唯一脚本引用是随包本地 ES Module（无内联脚本内容/属性），
         # 且共享预览层先于页面模块加载。
-        assert '<script type="module" src="/static/js/media_preview.js"></script>' in text
-        assert '<script type="module" src="/static/js/media.js"></script>' in text
-        assert text.count('<script type="module"') == 2
-        assert text.index("/static/js/media_preview.js") < text.index("/static/js/media.js")
+        module_sources = _module_script_sources(text)
+        assert len(module_sources) == 2
+        _assert_local_module_path(text, "media_preview.js")
+        _assert_local_module_path(text, "media.js")
+        assert urlsplit(module_sources[0]).path == "/static/js/media_preview.js"
+        assert urlsplit(module_sources[1]).path == "/static/js/media.js"
         assert "<script>" not in text  # 不存在无 src 的内联脚本块
         assert "onclick=" not in text
         assert "javascript:" not in text
@@ -478,8 +502,12 @@ def test_media_local_es_module_reference_on_every_section() -> None:
             # 本地模块各引用恰好一处；无任何外部/协议相对资源
             assert text.count("/static/js/media_preview.js") == 1
             assert text.count("/static/js/media.js") == 1
-            assert '<script type="module" src="/static/js/media_preview.js"></script>' in text
-            assert '<script type="module" src="/static/js/media.js"></script>' in text
+            module_sources = _module_script_sources(text)
+            assert len(module_sources) == 2
+            _assert_local_module_path(text, "media_preview.js")
+            _assert_local_module_path(text, "media.js")
+            assert urlsplit(module_sources[0]).path == "/static/js/media_preview.js"
+            assert urlsplit(module_sources[1]).path == "/static/js/media.js"
             _no_external_resources(text)
 
 
