@@ -89,8 +89,12 @@ def _scoped_proposal():
                 "locale": "es-CL", "value": "tejida"}}),),
             variants=(
                 pvariant(
-                    fields=(pfield("material", {"state": "value", "value": {
-                        "locale": "es-CL", "value": "algodón"}}),),
+                    fields=(
+                        pfield("material", {"state": "value", "value": {
+                            "locale": "es-CL", "value": "algodón"}}),
+                        pfield("color", {"state": "value", "value": {
+                            "locale": "es-CL", "value": "azul marino"}}),
+                    ),
                 ),
                 pvariant(
                     variant_id="va_2",
@@ -119,6 +123,10 @@ def test_compile_and_codecs_preserve_style_variant_generic_facts() -> None:
     assert document["fields"]["categoria"]["value"]["value"] == "Alfombra"
     assert document["styles"][0]["fields"]["estructura"]["value"]["value"] == "tejida"
     assert document["styles"][0]["variants"][0]["fields"]["material"]["value"]["value"] == "algodón"
+    assert document["styles"][0]["variants"][0]["fields"]["color"]["value"]["value"] == "azul marino"
+    # Plain colour text is explanatory fact only; SKU identity remains the
+    # controlled dimension supplied by the review/identity plan.
+    assert prepared.apply_request.sku_request.variants[0].basis.color == "rojo"
 
     decoded_product = decode_product_revision_documents(
         prepared.apply_request.snapshot.product_json,
