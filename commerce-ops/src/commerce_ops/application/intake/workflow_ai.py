@@ -497,9 +497,23 @@ def _normalize_resolved_brand(
     normalized, _warnings = normalize_intake_output(
         value=dict(proposal), schema=target_request.schema,
     )
-    return replace(draft, product_fields=_fields_from_ai(
+    normalized_fields = _fields_from_ai(
         normalized.get("product_fields"), where="proposal.product_fields",
-    ))
+    )
+    # Brand normalization may be based on the original model document, while
+    # ``draft`` may already contain deterministic field repair results. Merge
+    # by the target field key so the normalized brand replaces its prior value
+    # without discarding repaired facts or their history.
+    merged = list(draft.product_fields)
+    indexes = {field.field_key: index for index, field in enumerate(merged)}
+    for field in normalized_fields:
+        index = indexes.get(field.field_key)
+        if index is None:
+            indexes[field.field_key] = len(merged)
+            merged.append(field)
+        else:
+            merged[index] = field
+    return replace(draft, product_fields=tuple(merged))
 
 
 def _normalize_review_fields(draft: ProposalDraft, resolver: object) -> ProposalDraft:

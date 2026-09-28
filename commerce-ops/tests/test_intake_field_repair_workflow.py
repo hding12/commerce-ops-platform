@@ -42,6 +42,10 @@ from commerce_ops.application.intake.workflow_review import (
     ReviewAction,
     ReviewCommand,
 )
+from commerce_ops.infrastructure.intake.production_ports import (
+    ConfiguredIntakeGenerationResolver,
+    IntakeGenerationSettings,
+)
 from test_intake_workflow_ai import (
     _FakeProvider as _AiFakeProvider,
     _Repo as _AiRepo,
@@ -231,13 +235,6 @@ def test_pending_ai_workflow_runs_normalization_hook_before_review():
     from commerce_ops.application.ai.service import AiService
     from commerce_ops.application.intake.workflow_ai import IntakeAiWorkflowService
 
-    class _PendingResolver:
-        def normalize_review_proposal(self, draft):
-            return normalize_review_proposal(draft, _pending_registry())
-
-        def resolve_product_type_candidate(self, candidate):
-            return None
-
     data = _ai_proposal(
         product_type_candidate="producto_nuevo",
         styles=[{
@@ -262,10 +259,20 @@ def test_pending_ai_workflow_runs_normalization_hook_before_review():
     repo = _AiRepo()
     _ai_draft_session(repo)
     provider = _AiFakeProvider(raw_text=json.dumps(data))
+    settings = IntakeGenerationSettings(
+        profile_key="intake_proposal_e2e",
+        provider_kind="openai_compatible",
+        base_url="https://models.example.invalid/v1",
+        model="intake-model",
+        capabilities=("text", "vision"),
+        prompt="Devuelve el Proposal JSON de prueba.",
+        adapter_versions={PENDING_PRODUCT_TYPE_KEY: GENERIC_ADAPTER_VERSION},
+    )
     service = IntakeAiWorkflowService(
         sessions=repo,
         ai_service=AiService(provider=provider),
-        product_type_defaults=_PendingResolver(),
+        product_type_defaults=ConfiguredIntakeGenerationResolver(
+            settings, _pending_registry()),
     )
     service.start(
         session_id="isn_1", expected_version=0, context=_ai_editor(),
